@@ -115,7 +115,11 @@ def _write_report(error=""):
 try:
     _install_param_start()
 except Exception:  # noqa: BLE001 - 绝不阻断 OK-WW 正常启动
-    _skipped.append({"what": f"StartController._do_start（{PARAM_START}）", "why": traceback.format_exc()[-300:]})
+    _skipped.append({
+        "what": f"StartController._do_start（{PARAM_START}）",
+        "why": "安装命令行待启动挂钩时发生异常",
+        "detail": traceback.format_exc()[-300:],
+    })
 try:
     _install_hooks()
     _install_teleport()

@@ -99,7 +99,7 @@ def _install_nest():
     upstream_find = getattr(NightmareNestTask, "find_nest", None)
     top = _upstream_nest_top(upstream_find)
     top_unread = "" if top is not None else (
-        "上游 find_nest 里读不到点位列表识字区的上沿（写法变了，或读到的值不在 0 到 0.6 之间），"
+        "上游梦魇巢穴定位里读不到点位列表识字区的上沿（写法变了，或读到的值不在 0 到 0.6 之间），"
         "不拿猜的值去点，这一轮不刷巢穴")
     upstream_denoms = _upstream_nest_denominators(upstream_find, NightmareNestTask)
 

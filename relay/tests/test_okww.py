@@ -224,8 +224,8 @@ def _part_okww_drift():
     line = okww_overlay.drift_line(okww(V372), state)
     check("纯适配项不含「对不上」", "对不上" in line, False)
     check("说了会按新版适配", "按新版适配" in line)
-    check("点名了方法", "NightmareNestTask.find_nest" in line)
     from ark_relay.core import texts
+    check("点名了纯中文目标且过人话门禁", "梦魇巢穴定位" in line and texts.plain(line) == [])
     check("纯适配项标题是 🩹", texts.patches(1, [line]).startswith("🩹"), True)
     check("同一处第二次开机不再说", okww_overlay.drift_line(okww(V372), state), "")
 
@@ -234,14 +234,14 @@ def _part_okww_drift():
             "        return 'changed upstream'\n")
     state = tmpdir()
     first = okww_overlay.drift_line(okww(VINST, {"FarmEchoTask.py": farm}), state)
-    check("首次开机报警点名契约不匹配",
-          "FarmEchoTask.click_team_challenge" in first and "对不上" in first)
+    check("首次开机报警点名纯中文目标且过人话门禁",
+          "声骸刷图进挑战" in first and "对不上" in first and texts.plain(first) == [])
     again = okww_overlay.drift_line(okww(VINST, {"FarmEchoTask.py": farm}), state)
     check("第二次开机照样报警", again, first)
     check("报警计为 1 处对不上", "有 1 处和新版契约对不上" in first, True)
     both = okww_overlay.drift_line(okww(V372, {"FarmEchoTask.py": farm}), tmpdir())
     check("跳过＋适配并存：只计数不可适配的 1 处", "有 1 处和新版契约对不上" in both, True)
-    check("跳过＋适配并存：适配项仍附带说明", "NightmareNestTask.find_nest" in both, True)
+    check("跳过＋适配并存：适配项仍附带纯中文说明", "梦魇巢穴定位" in both and texts.plain(both) == [], True)
 
     print("\n[方法在父类里：顺着父类找]")
     base = "class BaseWWTask:\n    def get_stamina(self):\n        return 1\n"
@@ -259,7 +259,8 @@ def _part_okww_drift():
     print("\n[运行时报告里的「已适配」也说成人话]")
     okww_overlay.REPORT = tmpdir() / "r.json"
     okww_overlay.REPORT.write_text('{"applied": [], "skipped": [], "adapted": [{"what": "NightmareNestTask.find_nest", "why": "x"}], "error": ""}', encoding="utf-8")
-    check("说了已按新版适配", "已按新版适配：NightmareNestTask.find_nest" in okww_overlay.report_line())
+    rep_ad = okww_overlay.report_line()
+    check("说了已按新版适配（纯中文）", "已按新版适配：梦魇巢穴定位" in rep_ad and texts.plain(rep_ad) == [])
 
 
 def _part_okww_error_event():
@@ -4961,8 +4962,8 @@ def _part_okww_nest_v373():
             line = okww_overlay.report_line()
         finally:
             okww_overlay.REPORT = real_report
-        check(f"{label}：开机推送里有 find_nest 没贴上",
-              "没贴上" in line and "NightmareNestTask.find_nest" in line and "上沿" in line)
+        check(f"{label}：开机推送里有梦魇巢穴定位没贴上（纯中文）",
+              "没贴上" in line and "梦魇巢穴定位" in line and "上沿" in line and texts.plain(line) == [])
         check(f"{label}：推送标题是没贴上", texts.patches(1, [line]), "⚠️ OK-WW 补丁有 1 条没贴上（共 1 条）")
 
     print("\n[daily: ensure_main is upstream's no-op lambda; an unreachable nest leaves the map open -> one back before the book]")
@@ -5815,22 +5816,25 @@ def _part_okww_overlay_main():
             {"applied": [], "skipped": [{"what": "FarmEchoTask.revive_action",
                                          "why": "上游没有这个方法了（改名或删了）"}]}),
             encoding="utf-8")
+        from ark_relay.core import texts as _texts_ov
         line = okww_overlay.report_line()
-        check("点名是哪一条没贴上", "revive_action" in line)
+        check("点名是哪一条没贴上（纯中文兜底名）", "某处鸣潮衔接点" in line and _texts_ov.plain(line) == [])
         check("说了为什么", "改名" in line)
         okww_overlay.REPORT.write_text(json.dumps({"error": "Traceback ... ImportError"}),
                                        encoding="utf-8")
-        check("整个文件炸了也要说", "一条都没生效" in okww_overlay.report_line())
+        err_all = okww_overlay.report_line()
+        check("整个文件炸了也要说且纯中文", "一条都没生效" in err_all and _texts_ov.plain(err_all) == [])
         okww_overlay.REPORT.write_text(json.dumps(
             {"applied": ["FarmEchoTask.revive_action", "FarmEchoTask.handle_claim_button"],
              "skipped": [], "error": "Traceback ... KeyError"}), encoding="utf-8")
         line = okww_overlay.report_line()
         check("part-way: not 「一条都没生效」", "一条都没生效" in line, False)
-        check("part-way: names what applied", "已生效 2 条" in line and "handle_claim_button" in line, True)
-        check("part-way: names what did not", "没生效" in line and "NightmareNestTask.find_nest" in line, True)
+        check("part-way: names what applied in Chinese", "已生效 2 条" in line and "周本领奖确认" in line, True)
+        check("part-way: names what did not in Chinese", "没生效" in line and "梦魇巢穴定位" in line, True)
         check("part-way: an applied one is not listed as not applied",
-              "revive_action" not in line.split("没生效")[1], True)
-        check("part-way: still the error and its trouble words", "KeyError" in line and "自己报错了" in line, True)
+              "周本领奖确认" not in line.split("没生效")[1], True)
+        check("part-way: trouble words without raw English traceback",
+              "自己报错了" in line and "KeyError" not in line and _texts_ov.plain(line) == [], True)
         import os
         stale_root = tmpdir()
         dest = okww_overlay.target(stale_root)
@@ -5843,8 +5847,9 @@ def _part_okww_overlay_main():
         os.utime(okww_overlay.REPORT, (now - 60, now - 60))
         check("report older than freshly installed overrides is ignored", okww_overlay.report_line(stale_root), "")
         os.utime(okww_overlay.REPORT, (now + 5, now + 5))
-        check("report written after current overrides is still reported",
-              "DailyTask.get_total_daily_points" in okww_overlay.report_line(stale_root), True)
+        fresh_line = okww_overlay.report_line(stale_root)
+        check("report written after current overrides is still reported (pure Chinese)",
+              "每日活跃度读取" in fresh_line and _texts_ov.plain(fresh_line) == [], True)
     finally:
         okww_overlay.REPORT = real
 
@@ -5920,7 +5925,8 @@ def _part_okww_overlay_main():
 
     applied, why = gate("run", lambda self: "ours")
     check("ours run(self) vs upstream run(self, retries=3): not bound", applied, [])
-    check("listed as skipped, naming the parameter", len(why) == 1 and "参数变了" in why[0] and "retries" in why[0], True)
+    check("listed as skipped with pure-Chinese mismatch reason",
+          len(why) == 1 and "参数变了" in why[0] and "位置参数数量不够" in why[0], True)
     check("upstream's own run left in place", Up2().run(2), "upstream 2")
     applied, _ = gate("run", lambda self, retries: "required")
     check("ours requiring what upstream leaves optional is not bound", applied, [])
@@ -5936,7 +5942,8 @@ def _part_okww_overlay_main():
     check("ours requiring a parameter upstream lacks is not bound", applied, [])
     applied, why = gate("free", lambda self: "plain")
     check("upstream *a/**kw without *a/**kw in ours is not bound", applied, [])
-    check("skipped reason names *a and **kw", len(why) == 1 and "*a" in why[0] and "**kw" in why[0], True)
+    check("skipped reason names missing varargs and varkw in pure Chinese",
+          len(why) == 1 and "不收可变位置参数" in why[0] and "不收可变关键字参数" in why[0], True)
     applied, _ = gate("free", lambda self, *a, **kw: "passthrough")
     check("upstream *a/**kw with *a/**kw in ours is bound", applied, ["Up2.free"])
 
@@ -8564,7 +8571,7 @@ def _part_okww_overlay_sha_freshness():
         later = time.time() + 30.0
         os.utime(dest, (later, later))
         check("overlay_sha 严格匹配且仅文件 mtime 被 touch：仍正常报出 skipped",
-              "DailyTask.claim_daily" in okww_overlay.report_line(root), True)
+              "每日活跃领奖" in okww_overlay.report_line(root), True)
         check("overlay_sha 严格匹配且仅文件 mtime 被 touch：nest_patch_present 仍返 True",
               okww_overlay.nest_patch_present(root), True)
         os.utime(dest, (dest_mtime, dest_mtime))
@@ -8603,7 +8610,7 @@ def _part_okww_overlay_sha_freshness():
         okww_overlay.REPORT.write_text(json.dumps(raw_rep, ensure_ascii=False), encoding="utf-8")
         os.utime(okww_overlay.REPORT, (now_after, now_after))
         check("匹配的鲜活报告正常报出 skipped",
-              "FarmEchoTask.click_team_challenge" in okww_overlay.report_line(root), True)
+              "声骸刷图进挑战" in okww_overlay.report_line(root), True)
         check("匹配的鲜活报告 nest_patch_present 正常返 True", okww_overlay.nest_patch_present(root), True)
         snap = okww_overlay.report_snapshot()
         check("report_snapshot 携带 overlay_sha 与 written_ts",
@@ -8835,7 +8842,6 @@ def _part_okww_dynamic_config_constants():
 def _part_okww_audit_regressions():
     """红队审计 6 项定点回归（4 硬伤 + 2 中等隐患）。"""
     import ast
-    import io
     import json
     import logging
     import os
@@ -8981,40 +8987,52 @@ def _part_okww_audit_regressions():
         ov.REPORT = real_rep
         ov.master_config_dir = real_mcd
 
-    print("\n[3. 硬伤 3：本地对照表 JSON 坏了或非字典时打明确 log.warning 并安全回退默认表]")
+    print("\n[3. 硬伤 3：本地对照表 JSON 坏了或非字典时打纯中文 WARNING（原文仅进 DEBUG）并安全回退默认表]")
     bad_okww = tmpdir("okww-bad-tbl-")
     cfg_path = bad_okww.joinpath(*wuwa_tables._CFG_REL)
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     cfg_path.write_text("{not valid json", encoding="utf-8")
-    buf = io.StringIO()
-    h = logging.StreamHandler(buf)
+    rec_list: list[tuple[int, str]] = []
+
+    class _Cap(logging.Handler):
+        def emit(self, record):
+            rec_list.append((record.levelno, record.getMessage()))
+
+    h = _Cap()
     root_log = logging.getLogger()
     old_lvl = root_log.level
     root_log.addHandler(h)
     root_log.setLevel(logging.DEBUG)
     try:
         lb1 = wuwa_tables.wuwa_boss.label(1, okww_dir=bad_okww)
-        warn1 = buf.getvalue()
+        snap1 = list(rec_list)
         lb2 = wuwa_tables.wuwa_boss.label(2, okww_dir=bad_okww)
-        warn2 = buf.getvalue()
-        check("坏 JSON 回退默认表且发出带文件名告警",
-              (lb1, lb2, cfg_path.name in warn1 and "JSONDecodeError" in warn1),
-              ("天傀劫煞", "万囿牢·朽躯", True))
-        check("同一份未改动的坏文件不重复刷屏告警", warn2, warn1)
-        body = texts.relay_error_body("ark.wuwa_tables", warn1.strip(), "09:00")
+        snap2 = list(rec_list)
+        warns1 = [m for lv, m in snap1 if lv == logging.WARNING]
+        debugs1 = [m for lv, m in snap1 if lv == logging.DEBUG]
+        check("坏 JSON 回退默认表且首条日志为纯中文 WARNING（DEBUG 保留原始错误）",
+              (lb1, lb2, len(warns1) == 1 and "格式坏了" in warns1[0] and "第 1 行" in warns1[0],
+               texts.plain(warns1[0]) if warns1 else ["missing"],
+               snap1[0][0] == logging.WARNING,
+               any(cfg_path.name in d and "JSONDecodeError" in d for d in debugs1)),
+              ("天傀劫煞", "万囿牢·朽躯", True, [], True, True))
+        check("同一份未改动的坏文件不重复刷屏告警", snap2, snap1)
+        body = texts.relay_error_body("ark.wuwa_tables", warns1[0], "09:00")
         check("坏对照表告警经群推送文案翻译后全白话无英文",
-              ("鸣潮对照表" in body and "数据格式是坏的" in body, texts.plain(body)),
+              ("鸣潮对照表" in body and "格式坏了" in body, texts.plain(body)),
               (True, []))
 
-        # 顶层不是字典对象（如 JSON 数组）同样告警并回退
-        buf.seek(0)
-        buf.truncate(0)
+        # 顶层不是字典对象（如 JSON 数组）同样打纯中文 WARNING 并回退
+        rec_list.clear()
         cfg_path.write_text('["not", "a", "dict"]', encoding="utf-8")
         lb3 = wuwa_tables.wuwa_boss.label(1, okww_dir=bad_okww)
-        warn_list = buf.getvalue()
-        check("顶层为 JSON 数组时回退默认表并打告警",
-              (lb3, cfg_path.name in warn_list and "list" in warn_list),
-              ("天傀劫煞", True))
+        warns_list = [m for lv, m in rec_list if lv == logging.WARNING]
+        debugs_list = [m for lv, m in rec_list if lv == logging.DEBUG]
+        check("顶层为 JSON 数组时回退默认表并打纯中文 WARNING（DEBUG 含 list）",
+              (lb3, len(warns_list) == 1 and "顶层不是键值表" in warns_list[0],
+               texts.plain(warns_list[0]) if warns_list else ["missing"],
+               any(cfg_path.name in d and "list" in d for d in debugs_list)),
+              ("天傀劫煞", True, [], True))
     finally:
         root_log.removeHandler(h)
         root_log.setLevel(old_lvl)
@@ -9071,8 +9089,8 @@ def _part_okww_audit_regressions():
         }), encoding="utf-8")
         later = time.time() + 60.0
         os.utime(dest, (later, later))
-        check("同 sha 但 dest 被 touch 更新 mtime：照样报出 skipped",
-              "DailyTask.claim_daily" in ov.report_line(sha_dir), True)
+        check("同 sha 但 dest 被 touch 更新 mtime：照样报出 skipped（纯中文）",
+              "每日活跃领奖" in ov.report_line(sha_dir) and texts.plain(ov.report_line(sha_dir)) == [], True)
     finally:
         ov.REPORT, ov.okww_running = real_r2, real_run
 
@@ -9102,13 +9120,15 @@ def _part_okww_audit_regressions():
         return list(ns_rt["_applied"]), list(ns_rt["_skipped"])
 
     ap_s, sk_s = _try_override("with_star", lambda self: "ours")
-    check("运行期 @override 遇上游 *args：精准跳过记 skipped",
-          (ap_s, len(sk_s) == 1 and "*args" in sk_s[0]["why"]), ([], True))
+    check("运行期 @override 遇上游 *args：精准跳过记 skipped（纯中文）",
+          (ap_s, len(sk_s) == 1 and "不收可变位置参数" in sk_s[0]["why"] and texts.plain(sk_s[0]["why"]) == []),
+          ([], True))
     check("上游 with_star 原方法保持原样", _UpStarKw().with_star(1, 2), ("up_star", (1, 2)))
 
     ap_k, sk_k = _try_override("with_kw", lambda self: "ours")
-    check("运行期 @override 遇上游 **kw：精准跳过记 skipped",
-          (ap_k, len(sk_k) == 1 and "**kw" in sk_k[0]["why"]), ([], True))
+    check("运行期 @override 遇上游 **kw：精准跳过记 skipped（纯中文）",
+          (ap_k, len(sk_k) == 1 and "不收可变关键字参数" in sk_k[0]["why"] and texts.plain(sk_k[0]["why"]) == []),
+          ([], True))
     check("上游 with_kw 原方法保持原样", _UpStarKw().with_kw(a=1), ("up_kw", {"a": 1}))
 
     ap_cs, sk_cs = _try_override("plain", lambda self, *a: "ours", contract={"params": ("self", "*args")})
@@ -9121,11 +9141,11 @@ def _part_okww_audit_regressions():
 
     ap_req_s, sk_req_s = _try_override("with_star", lambda self, need, *a: "ours")
     check("上游 *args 可为空时，覆盖函数强求必传位置参数：拦下记 skipped",
-          (ap_req_s, len(sk_req_s) == 1 and "need" in sk_req_s[0]["why"]), ([], True))
+          (ap_req_s, len(sk_req_s) == 1 and "要求了上游可不传的必填参数" in sk_req_s[0]["why"]), ([], True))
 
     ap_req_k, sk_req_k = _try_override("with_kw", lambda self, *, need, **kw: "ours")
     check("上游 **kw 可为空时，覆盖函数强求必传关键字参数：拦下记 skipped",
-          (ap_req_k, len(sk_req_k) == 1 and "need" in sk_req_k[0]["why"]), ([], True))
+          (ap_req_k, len(sk_req_k) == 1 and "要求了上游可不传的必填参数" in sk_req_k[0]["why"]), ([], True))
 
     ap_wrap, sk_wrap = _try_override("with_opt", lambda self, *a, **kw: "wrap")
     check("透传包装器 (self, *a, **kw) 覆盖普通上游方法：正常挂载不误伤",
@@ -9165,5 +9185,395 @@ def _part_okww_audit_regressions():
     check("C1 范围全量清零 .isdigit()", leftover_isdigit, [])
 
 
+def _sig_fuzz_build_items(ov):
+    """生成覆盖全部 5 类参数（PO/PK/VP/KO/VK，必填与可选）的标准签名、AST 签名与真 Python 函数。"""
+    import ast
+    import inspect
+    import itertools
+
+    P = inspect.Parameter
+    PO, PK, VP, KO, VK = (
+        P.POSITIONAL_ONLY,
+        P.POSITIONAL_OR_KEYWORD,
+        P.VAR_POSITIONAL,
+        P.KEYWORD_ONLY,
+        P.VAR_KEYWORD,
+    )
+    pos_specs: list[list[inspect.Parameter]] = [[]]
+    for n in (1, 2):
+        for names in itertools.permutations(("a", "b"), n):
+            for kinds in itertools.product((PO, PK), repeat=n):
+                if any(kinds[k] == PO and kinds[k - 1] == PK for k in range(1, n)):
+                    continue
+                for reqs in itertools.product((True, False), repeat=n):
+                    if any(reqs[k] and not reqs[k - 1] for k in range(1, n)):
+                        continue
+                    pos_specs.append([P(nm, kd, default=(P.empty if rq else 0))
+                                      for nm, kd, rq in zip(names, kinds, reqs, strict=True)])
+
+    all_items = []
+    for pos in pos_specs:
+        used = {p.name for p in pos}
+        rem = [nm for nm in ("a", "b") if nm not in used]
+        ko_combos: list[list[inspect.Parameter]] = [[]]
+        for r in range(1, len(rem) + 1):
+            for subset in itertools.combinations(rem, r):
+                for reqs in itertools.product((True, False), repeat=r):
+                    ko_combos.append([P(nm, KO, default=(P.empty if rq else 0))
+                                      for nm, rq in zip(subset, reqs, strict=True)])
+        for has_star in (False, True):
+            for ko in ko_combos:
+                for has_kw in (False, True):
+                    ps = list(pos)
+                    if has_star:
+                        ps.append(P("args", VP))
+                    ps.extend(ko)
+                    if has_kw:
+                        ps.append(P("kw", VK))
+                    sig = inspect.Signature(ps)
+                    src_f = f"def _f{sig}: pass"
+                    fn_ast = ast.parse(src_f).body[0]
+                    ast_sig = ov._ast_func_to_signature(fn_ast)
+                    loc_m: dict = {}
+                    exec(src_f, {}, loc_m)
+                    all_items.append((sig, ast_sig, loc_m["_f"]))
+    return all_items
+
+
+def _sig_fuzz_valid_calls(sig, fn_obj):
+    """枚举 `sig` 的全部代表性合法调用 (pos_args, kw_args)。"""
+    import inspect
+    import itertools
+
+    P = inspect.Parameter
+    ps = list(sig.parameters.values())
+    has_star = any(p.kind == P.VAR_POSITIONAL for p in ps)
+    has_kw = any(p.kind == P.VAR_KEYWORD for p in ps)
+    max_n = 4 if has_star else sum(1 for p in ps if p.kind in (P.POSITIONAL_ONLY, P.POSITIONAL_OR_KEYWORD))
+    kw_pool = {p.name for p in ps if p.kind in (P.POSITIONAL_OR_KEYWORD, P.KEYWORD_ONLY)}
+    if has_kw:
+        kw_pool.update({"a", "b", "c"})
+    kw_list = sorted(kw_pool)
+    out_calls = []
+    for n in range(max_n + 1):
+        pa = tuple(range(n))
+        for r in range(len(kw_list) + 1):
+            for ks in itertools.combinations(kw_list, r):
+                ka = {k: 100 + idx for idx, k in enumerate(ks)}
+                try:
+                    fn_obj(*pa, **ka)
+                    out_calls.append((pa, ka))
+                except TypeError:
+                    pass
+    return out_calls
+
+
+def _sig_fuzz_run_matrix(ov, rt_compat, texts):
+    """在穷举 5×5 签名矩阵上核验动静态一致、数学真值零偏差与纯中文零漏英。"""
+    import inspect
+
+    P = inspect.Parameter
+    all_items = _sig_fuzz_build_items(ov)
+    calls_cache = [_sig_fuzz_valid_calls(sig, fn_obj) for sig, _asig, fn_obj in all_items]
+    pos_pk_idx = [
+        {p.name: i for i, p in enumerate(
+            p for p in sig.parameters.values() if p.kind in (P.POSITIONAL_ONLY, P.POSITIONAL_OR_KEYWORD)
+        ) if p.kind == P.POSITIONAL_OR_KEYWORD}
+        for sig, _a, _f in all_items
+    ]
+    parity_diffs = truth_diffs = non_plain = total_pairs = 0
+    step = max(1, len(all_items) // 84)
+    sample_idx = list(range(0, len(all_items), step))
+    for iu in sample_idx:
+        u_sig, u_ast_sig, _u_fn = all_items[iu]
+        u_calls = calls_cache[iu]
+        u_pk = pos_pk_idx[iu]
+        for io_idx in sample_idx:
+            o_sig, o_ast_sig, o_fn = all_items[io_idx]
+            o_pk = pos_pk_idx[io_idx]
+            total_pairs += 1
+            s_why = ov.check_sig_compat(u_ast_sig, o_ast_sig)
+            r_why = rt_compat(u_sig, o_sig)
+            if s_why != r_why:
+                parity_diffs += 1
+            if s_why and texts.plain(s_why):
+                non_plain += 1
+            idx_shift = any(o_pk[nm] != i for nm, i in u_pk.items() if nm in o_pk)
+            truth = not idx_shift
+            if truth:
+                for pa, ka in u_calls:
+                    try:
+                        o_fn(*pa, **ka)
+                    except TypeError:
+                        truth = False
+                        break
+            if (s_why == "") != truth:
+                truth_diffs += 1
+    return total_pairs, parity_diffs, truth_diffs, non_plain
+
+
+def _part_okww_sig_compat_fuzz_gate():
+    """结构替换 1 数学门禁：全 5 类形参穷举真调用校验＋动静态引擎 100% 逐对等价＋N1–N5 全覆盖。"""
+    import ast
+
+    from ark_relay.core import texts
+    from ark_relay.features import okww_overlay as ov
+
+    ns_rt: dict = {"__name__": "ark_overrides_sig_gate"}
+    exec(compile(ov.source_text(), "ark_overrides.py", "exec"), ns_rt)
+    rt_compat = ns_rt["check_sig_compat"]
+
+    print("[1. N1–N5 与高危冲突定向门禁（静态 AST 与运行期双重校验）]")
+
+    def _dual(up_src: str, ours_src: str):
+        up_ast = ast.parse(up_src).body[0]
+        ours_ast = ast.parse(ours_src).body[0]
+        loc: dict = {}
+        exec(up_src, {}, loc)
+        loc2: dict = {}
+        exec(ours_src, {}, loc2)
+        return ov._ast_sig_mismatch(up_ast, ours_ast), ns_rt["_sig_mismatch"](loc["f"], loc2["f"])
+
+    targeted = [
+        ("N1 上游 *args vs 我们 (self)", "def f(self, *args): pass", "def f(self): pass", False),
+        ("N2 上游 **kw vs 我们 (self)", "def f(self, **kw): pass", "def f(self): pass", False),
+        ("N3 上游 tries vs 我们 retries", "def f(self, tries): pass", "def f(self, retries): pass", False),
+        ("N5-i 上游 (self, x, /) vs 我们 (self, y)", "def f(self, x, /): pass", "def f(self, y): pass", True),
+        ("N5-ii 上游 (self, *, x) vs 我们 (self, x)", "def f(self, *, x): pass", "def f(self, x): pass", True),
+        ("上游 (self, a=1, *, x) vs 我们 (self, a=1, x=None)", "def f(self, a=1, *, x): pass", "def f(self, a=1, x=None): pass", True),
+        ("上游 (self, a=1, *, x) vs 我们 (self, x, a=1) 冲突", "def f(self, a=1, *, x): pass", "def f(self, x, a=1): pass", False),
+        ("上游 (self, *a, **kw) vs 我们 (self, x=1, *a, **kw) 冲突", "def f(self, *a, **kw): pass", "def f(self, x=1, *a, **kw): pass", False),
+        ("上游 (self, *a, **kw) vs 我们 (self, *a, x=1, **kw) 合法", "def f(self, *a, **kw): pass", "def f(self, *a, x=1, **kw): pass", True),
+        ("上游 (self, x) vs 我们 (self, x, /, **kw) 必传仅位置不合法", "def f(self, x): pass", "def f(self, x, /, **kw): pass", False),
+        ("上游 (self, x) vs 我们 (self, *, x) 位置调用不合法", "def f(self, x): pass", "def f(self, *, x): pass", False),
+        ("上游 (self, a=1, b=2) vs 我们 (self, a=1, c=0, b=2) 跨下标错位", "def f(self, a=1, b=2): pass", "def f(self, a=1, c=0, b=2): pass", False),
+        ("上游 (self, a, /, **kw) vs 我们 (self, y, /, **kw) 合法", "def f(self, a, /, **kw): pass", "def f(self, y, /, **kw): pass", True),
+        ("上游 (self, a, /, **kw) vs 我们 (self, y, **kw) 冲突", "def f(self, a, /, **kw): pass", "def f(self, y, **kw): pass", False),
+    ]
+    for title, u_src, o_src, expect_ok in targeted:
+        sw, rw = _dual(u_src, o_src)
+        check(f"{title}（动静态一致且结论精确）",
+              (sw == rw, (sw == "") == expect_ok, texts.plain(sw)),
+              (True, True, []))
+
+    print("\n[2. N4 真实上游 80+ 方法签名 × 透传包装器 (self, *a, **kw)：动静态 100% 全过]")
+    inst_dir = fx_dir(Path(__file__), "gamesim") / "upstream" / "okww-v3.7.14-beta.2" / "src" / "task"
+    pass_ast = ast.parse("def _wrap(self, *a, **kw): pass").body[0]
+    pass_fn = lambda self, *a, **kw: None  # noqa: E731
+    real_checked = 0
+    real_bad: list[tuple[str, str, str]] = []
+    for fname in ("BaseWWTask", "FarmEchoTask", "NightmareNestTask", "DailyTask"):
+        tree = ast.parse((inst_dir / f"{fname}.py.txt").read_text(encoding="utf-8"))
+        for cls_node in (n for n in tree.body if isinstance(n, ast.ClassDef)):
+            for fn_node in (f for f in cls_node.body if isinstance(f, ast.FunctionDef)):
+                loc_r: dict = {}
+                try:
+                    exec(f"def _f({ast.unparse(fn_node.args)}): pass", {}, loc_r)
+                except Exception:  # noqa: BLE001 - 忽略依赖上游常量表达式的默认值
+                    continue
+                real_checked += 1
+                s_res = ov._ast_sig_mismatch(fn_node, pass_ast)
+                r_res = ns_rt["_sig_mismatch"](loc_r["_f"], pass_fn)
+                if s_res or r_res:
+                    real_bad.append((f"{cls_node.name}.{fn_node.name}", s_res, r_res))
+    check(f"实测 {real_checked} 个真实上游方法签名 × 透传包装器全部放行", (real_checked >= 80, real_bad), (True, []))
+
+    print("\n[3. 全 5 类参数穷举矩阵（生成真实 Python 函数并实测全部合法调用）：零误放、零误杀、动静态逐对一致]")
+    total_pairs, parity_diffs, truth_diffs, non_plain = _sig_fuzz_run_matrix(ov, rt_compat, texts)
+    check(f"穷举 {total_pairs} 组 5×5 签名对：动静态 100% 逐对等价、真值 0 偏差、纯中文 0 漏英",
+          (total_pairs >= 4000, parity_diffs, truth_diffs, non_plain),
+          (True, 0, 0, 0))
+
+
+def _part_okww_plain_chinese_gate():
+    """结构替换 2 封闭纯中文与预安装编译门禁：穷举所有报错/警告/漂移/汇报路径，全部 texts.plain() == []。"""
+    import json
+    import logging
+    import shutil
+
+    from ark_relay.core import texts, wuwa_tables
+    from ark_relay.features import okww_overlay as ov
+
+    print("[1. 全部 27 处挂载点均在 _TARGET_CN 登记且每条展示名 100% 纯中文]")
+    sites = [f"{c}.{m}" for c, m in ov._SITE.findall(ov.assemble_source())]
+    check("覆盖层挂载点总数严格为 27 处", len(sites), 27)
+    missing_cn = [s for s in sites if s not in ov._TARGET_CN]
+    bad_cn = {k: texts.plain(v) for k, v in ov._TARGET_CN.items() if texts.plain(v)}
+    check("27 处挂载点全部登记纯中文展示名且无英文/术语/模糊词", (missing_cn, bad_cn), ([], {}))
+
+    print("\n[2. install() 预编译门禁 N6 + 全部 OverlayTrouble 路径 N7：拒装坏文件且 100% 纯中文]")
+    parts_copy = tmpdir("okww-plain-parts-") / "parts"
+    shutil.copytree(ov._PARTS_DIR, parts_copy)
+    real_parts = ov._PARTS_DIR
+    real_run = ov.okww_running
+    real_write = ov.atomic_write_text
+    real_ptr = ov.MASTER_POINTER
+    real_mcd = ov.master_config_dir
+    real_rep = ov.REPORT
+    ov.okww_running = lambda: False
+    try:
+        ov._PARTS_DIR = parts_copy
+        target_p = parts_copy / "echo_nest.py.txt"
+        bak = target_p.read_bytes()
+
+        # N6: parts 语法错 → 拒装、不落盘、抛纯中文 OverlayTrouble
+        target_p.write_bytes(bak + b"\ndef broken_syntax(:\n")
+        syn_dir = tmpdir("okww-n6-")
+        syn_dest = ov.target(syn_dir)
+        syn_msg = ""
+        try:
+            ov.install(syn_dir)
+        except ov.OverlayTrouble as exc:
+            syn_msg = str(exc)
+        finally:
+            target_p.write_bytes(bak)
+        check("N6 语法错拒装且未写入目标文件", (bool(syn_msg), syn_dest.exists()), (True, False))
+        check("N6 语法错告警纯中文（texts.plain == []）", texts.plain(syn_msg), [])
+
+        # N7-a: parts 非 UTF-8 编码错
+        target_p.write_bytes(b"\xff\xfe" + bak)
+        enc_msg = ""
+        try:
+            ov.install(tmpdir("okww-n7a-"))
+        except ov.OverlayTrouble as exc:
+            enc_msg = str(exc)
+        finally:
+            target_p.write_bytes(bak)
+        check("N7 编码错抛 OverlayTrouble 且纯中文", (bool(enc_msg), texts.plain(enc_msg)), (True, []))
+
+        # N7-b: parts 缺文件
+        target_p.unlink()
+        miss_msg = ""
+        try:
+            ov.install(tmpdir("okww-n7b-"))
+        except ov.OverlayTrouble as exc:
+            miss_msg = str(exc)
+        finally:
+            target_p.write_bytes(bak)
+        check("N7 缺组件文件抛 OverlayTrouble 且纯中文", (bool(miss_msg), texts.plain(miss_msg)), (True, []))
+
+        # 写盘 PermissionError / OSError（install 与 write_master_pointer）
+        ov.atomic_write_text = lambda *_a, **_k: (_ for _ in ()).throw(PermissionError(13, "Access is denied"))
+        perm_msg = ""
+        try:
+            ov.install(tmpdir("okww-perm-"))
+        except ov.OverlayTrouble as exc:
+            perm_msg = str(exc)
+        check("install PermissionError 抛纯中文 OverlayTrouble", (bool(perm_msg), texts.plain(perm_msg)), (True, []))
+
+        ov.MASTER_POINTER = tmpdir("okww-ptr-perm-") / "ptr.txt"
+        ov.master_config_dir = lambda _a, _m: tmpdir("okww-m-")
+        ptr_msg = ""
+        try:
+            ov.write_master_pointer(tmpdir("okww-am-"))
+        except ov.OverlayTrouble as exc:
+            ptr_msg = str(exc)
+        check("write_master_pointer PermissionError 抛纯中文 OverlayTrouble",
+              (bool(ptr_msg), texts.plain(ptr_msg)), (True, []))
+    finally:
+        ov._PARTS_DIR = real_parts
+        ov.okww_running = real_run
+        ov.atomic_write_text = real_write
+        ov.MASTER_POINTER = real_ptr
+        ov.master_config_dir = real_mcd
+        ov.REPORT = real_rep
+
+    print("\n[3. wuwa_tables 全部异常路径（坏 JSON / 非法 UTF-8 / 非字典根 / 不可读）：WARNING 首行且 100% 纯中文]")
+    logs_wt: list[tuple[int, str]] = []
+
+    class _WtCap(logging.Handler):
+        def emit(self, record):
+            logs_wt.append((record.levelno, record.getMessage()))
+
+    h_wt = _WtCap()
+    root_log = logging.getLogger()
+    old_lvl = root_log.level
+    root_log.addHandler(h_wt)
+    root_log.setLevel(logging.DEBUG)
+    try:
+        wt_cases = [
+            ("坏 JSON", lambda p: p.write_text("{bad", encoding="utf-8")),
+            ("坏编码", lambda p: p.write_bytes(b"\xff\xfe\x80")),
+            ("数组根", lambda p: p.write_text("[1, 2, 3]", encoding="utf-8")),
+            ("不可读(OSError)", lambda p: p.mkdir()),
+        ]
+        for label, writer in wt_cases:
+            logs_wt.clear()
+            d_wt = tmpdir("okww-wt-")
+            p_wt = d_wt.joinpath(*wuwa_tables._CFG_REL)
+            p_wt.parent.mkdir(parents=True, exist_ok=True)
+            writer(p_wt)
+            wuwa_tables.wuwa_boss.label(1, okww_dir=d_wt)
+            warns = [m for lv, m in logs_wt if lv == logging.WARNING]
+            check(f"wuwa_tables {label}：首条为 WARNING 且 texts.plain == []",
+                  (bool(warns), logs_wt[0][0] == logging.WARNING,
+                   texts.plain(warns[0]) if warns else ["missing"],
+                   texts.plain(texts.relay_error_body("ark.wuwa_tables", warns[0], "09:00")) if warns else ["missing"]),
+                  (True, True, [], []))
+    finally:
+        root_log.removeHandler(h_wt)
+        root_log.setLevel(old_lvl)
+
+    print("\n[4. drift_line 全部漂移类型（class-missing/decode-error/syntax-error/missing/sig/missing-hook/top/adapt/杂文件）全纯中文]")
+    inst_dir = fx_dir(Path(__file__), "gamesim") / "upstream" / "okww-v3.7.14-beta.2" / "src" / "task"
+    base_ww = (inst_dir / "BaseWWTask.py.txt").read_text(encoding="utf-8")
+    farm_txt = (inst_dir / "FarmEchoTask.py.txt").read_text(encoding="utf-8")
+    nest_txt = (inst_dir / "NightmareNestTask.py.txt").read_text(encoding="utf-8")
+    daily_txt = (fx_dir(Path(__file__), "gamesim") / "upstream" / "okww-v3.8.18" / "src" / "task"
+                 / "DailyTask.py.txt").read_text(encoding="utf-8")
+
+    def _mk(overrides=None, raw=None):
+        root = tmpdir("okww-dl-plain-")
+        sdir = root.joinpath(*ov._SRC, "task")
+        sdir.mkdir(parents=True)
+        files = {
+            "BaseWWTask.py": base_ww,
+            "FarmEchoTask.py": farm_txt,
+            "DailyTask.py": daily_txt,
+            "NightmareNestTask.py": nest_txt,
+        }
+        files.update(overrides or {})
+        for nm, txt in files.items():
+            if txt is not None:
+                (sdir / nm).write_text(txt, encoding="utf-8")
+        for nm, dat in (raw or {}).items():
+            (sdir / nm).write_bytes(dat)
+        return root
+
+    drift_cases = [
+        ("class-missing", _mk({"FarmEchoTask.py": None})),
+        ("decode-error", _mk({"FarmEchoTask.py": None}, raw={"FarmEchoTask.py": "# 中文".encode("gbk")})),
+        ("syntax-error", _mk({"NightmareNestTask.py": nest_txt + "\ndef broken(:\n"})),
+        ("missing-method", _mk({"DailyTask.py": daily_txt.replace("def claim_daily(self):", "def claim_daily_v2(self):", 1)})),
+        ("sig-mismatch", _mk({"DailyTask.py": daily_txt.replace("def claim_battle_pass(self):", "def claim_battle_pass(self, **kw):", 1)})),
+        ("missing-hook", _mk({"NightmareNestTask.py": nest_txt.replace("def _make_nest_cache_key(", "def _gone_key(", 1)})),
+        ("top-unread", _mk({"NightmareNestTask.py": nest_txt.replace("self.ocr(0.35, 0.25, 1, 0.96", "self.ocr(0.1, 0.9, 1, 0.96")})),
+        ("adapt-top", _mk({"NightmareNestTask.py": nest_txt.replace("self.ocr(0.35, 0.25, 1, 0.96", "self.ocr(0.35, 0.13, 1, 0.96")})),
+        ("extra-broken-file", _mk({"OtherBroken.py": "def bad(:\n"})),
+    ]
+    for kind, tree_root in drift_cases:
+        dl = ov.drift_line(tree_root, tmpdir("okww-dl-st-"))
+        check(f"drift_line({kind}) 非空且 texts.plain == []", (bool(dl), texts.plain(dl)), (True, []))
+
+    print("\n[5. report_line 全部形态（正常跳过/含旧英文跳过/已适配/全报错/半路报错）100% 纯中文]")
+    real_rep2 = ov.REPORT
+    try:
+        ov.REPORT = tmpdir("okww-rl-plain-") / "r.json"
+        rep_cases = [
+            ("skipped-cn", {"applied": [], "skipped": [{"what": "DailyTask.claim_daily", "why": "上游参数变了（不收可变关键字参数）"}], "adapted": [], "error": ""}),
+            ("skipped-raw-english", {"applied": [], "skipped": [{"what": "FarmEchoTask.click_team_challenge", "why": "TypeError: unexpected keyword argument 'mode'"}], "adapted": [], "error": ""}),
+            ("skipped-unknown-target", {"applied": [], "skipped": [{"what": "UnknownTask.mystery_fn", "why": "raw English error"}], "adapted": [], "error": ""}),
+            ("adapted", {"applied": ["NightmareNestTask.find_nest"], "skipped": [], "adapted": [{"what": "NightmareNestTask.find_nest", "why": "top=0.13"}], "error": ""}),
+            ("error-all", {"applied": [], "skipped": [], "adapted": [], "error": "Traceback (most recent call last):\nImportError: no module named ok"}),
+            ("error-partial", {"applied": ["FarmEchoTask.handle_claim_button"], "skipped": [], "adapted": [], "error": "Traceback:\nKeyError: 'foo'"}),
+        ]
+        for label, payload in rep_cases:
+            ov.REPORT.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            rl = ov.report_line()
+            check(f"report_line({label}) 非空且 texts.plain == []", (bool(rl), texts.plain(rl)), (True, []))
+    finally:
+        ov.REPORT = real_rep2
+
+
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_okww_alive_cache, _part_okww_drift, _part_okww_error_event, _part_okww_error_reason, _part_okww_exit_race, _part_okww_failed_reason, _part_okww_i18n, _part_okww_landed, _part_okww_names_not_numbers, _part_okww_python_filter, _part_okww_quiesce_order, _part_okww_report, _part_okww_structured, _part_okww_battle_pass, _part_okww_battle_pass_claim, _part_okww_claim_readback, _part_okww_daily_chests, _part_okww_farm_hook, _part_okww_merge_step, _part_okww_plan_bits, _part_okww_revive_and_retry, _part_okww_stamina_end, _part_okww_stamina_nest_verdict, _part_okww_upstream_no_farm, _part_okww_nest_capture, _part_okww_nest_expected, _part_okww_nest_fought_then_full, _part_okww_nest_names, _part_okww_nest_travel_retry, _part_okww_nest_v373, _part_okww_no_challenge_window, _part_okww_weekly_boss_step, _part_okww_weekly_entry_paths, _part_okww_weekly_spend, _part_okww_overlay_main, _part_okww_overlay_faults, _part_okww_overlay_install_guard, _part_okww_overlay_pending, _part_okww_overlay_param_start, _part_okww_overlay_copies, _part_okww_battle_pass_alt_finally, _part_okww_report_atomic, _part_echo_farm_main, _part_echo_farm_stop_and_backlog, _part_echo_farm_stall_and_schtasks, _part_okww_walking_timeout_and_unknown_plain, _part_okww_contract_probe_and_no_false_alarm, _part_okww_overlay_sha_freshness, _part_okww_single_file_blocker04, _part_okww_dynamic_config_constants, _part_okww_audit_regressions]))
+    sys.exit(run_parts([_part_okww_alive_cache, _part_okww_drift, _part_okww_error_event, _part_okww_error_reason, _part_okww_exit_race, _part_okww_failed_reason, _part_okww_i18n, _part_okww_landed, _part_okww_names_not_numbers, _part_okww_python_filter, _part_okww_quiesce_order, _part_okww_report, _part_okww_structured, _part_okww_battle_pass, _part_okww_battle_pass_claim, _part_okww_claim_readback, _part_okww_daily_chests, _part_okww_farm_hook, _part_okww_merge_step, _part_okww_plan_bits, _part_okww_revive_and_retry, _part_okww_stamina_end, _part_okww_stamina_nest_verdict, _part_okww_upstream_no_farm, _part_okww_nest_capture, _part_okww_nest_expected, _part_okww_nest_fought_then_full, _part_okww_nest_names, _part_okww_nest_travel_retry, _part_okww_nest_v373, _part_okww_no_challenge_window, _part_okww_weekly_boss_step, _part_okww_weekly_entry_paths, _part_okww_weekly_spend, _part_okww_overlay_main, _part_okww_overlay_faults, _part_okww_overlay_install_guard, _part_okww_overlay_pending, _part_okww_overlay_param_start, _part_okww_overlay_copies, _part_okww_battle_pass_alt_finally, _part_okww_report_atomic, _part_echo_farm_main, _part_echo_farm_stop_and_backlog, _part_echo_farm_stall_and_schtasks, _part_okww_walking_timeout_and_unknown_plain, _part_okww_contract_probe_and_no_false_alarm, _part_okww_overlay_sha_freshness, _part_okww_single_file_blocker04, _part_okww_dynamic_config_constants, _part_okww_audit_regressions, _part_okww_sig_compat_fuzz_gate, _part_okww_plain_chinese_gate]))

@@ -116,108 +116,151 @@ _CONTRACTS = {
 }
 
 
-def _sig_mismatch(old, fn) -> str:
-    """校验我们的覆盖函数 `fn` 能否按调用签名顶替上游 `old`；兼容返回空串，否则返回白话原因。
+def _params_to_signature(expected_params) -> inspect.Signature:
+    """将契约参数元组（如 ('self',) 或 ('self', '*args', '**kw')）转为标准 inspect.Signature。"""
+    P = inspect.Parameter
+    params = []
+    seen_star = False
+    for raw in expected_params:
+        if raw == "/":
+            params = [
+                p.replace(kind=P.POSITIONAL_ONLY) if p.kind == P.POSITIONAL_OR_KEYWORD else p
+                for p in params
+            ]
+        elif raw == "*":
+            seen_star = True
+        elif raw.startswith("**"):
+            params.append(P(raw[2:] or "kw", P.VAR_KEYWORD))
+        elif raw.startswith("*"):
+            params.append(P(raw[1:] or "args", P.VAR_POSITIONAL))
+            seen_star = True
+        else:
+            kind = P.KEYWORD_ONLY if seen_star else P.POSITIONAL_OR_KEYWORD
+            params.append(P(raw, kind))
+    return inspect.Signature(params)
 
-    上游调用方按上游形参传参（例如 FarmEchoTask.run 重试会传 `self.run(retries - 1)`）；
-    若我们漏接上游位置/关键字/可变参数，或强求上游本来可省略的参数，绑上去就会必抛 TypeError。
-    透传包装器 `(self, *a, **kw)` 可兼容无可变参数的上游方法，但上游带 `*args`/`**kw` 时覆盖函数必须同样承接。
+
+def check_sig_compat(up_sig: inspect.Signature, ours_sig: inspect.Signature, *, reverse: bool = False) -> str:
+    """统一签名兼容校验引擎（与 `okww_overlay.py` 完全一致，覆盖全部 5 种参数形态）。
+
+    判定 `ours_sig` 能否安全承接 `up_sig` 全部合法调用且不发生跨下标错位绑定：
+    1. 位置参数上限；2. 关键字允许集；3. 位置与关键字冲突；4. 必填参数保底满足。
+    兼容返回空串；不兼容返回纯中文原因（绝不夹带英文标识符）。
     """
-    try:
-        up = list(inspect.signature(old).parameters.values())
-        ours = list(inspect.signature(fn).parameters.values())
-    except (TypeError, ValueError):
-        return ""
     P = inspect.Parameter
-    positional = (P.POSITIONAL_ONLY, P.POSITIONAL_OR_KEYWORD)
-    ours_pos = [q for q in ours if q.kind in positional]
-    ours_names = {q.name for q in ours if q.kind in (P.POSITIONAL_OR_KEYWORD, P.KEYWORD_ONLY)}
-    ours_star = next((q for q in ours if q.kind == P.VAR_POSITIONAL), None)
-    ours_kw = next((q for q in ours if q.kind == P.VAR_KEYWORD), None)
-    up_pos = [q for q in up if q.kind in positional]
-    up_star = next((q for q in up if q.kind == P.VAR_POSITIONAL), None)
-    up_kw = next((q for q in up if q.kind == P.VAR_KEYWORD), None)
+    PO, PK, VP, KO, VK = (
+        P.POSITIONAL_ONLY,
+        P.POSITIONAL_OR_KEYWORD,
+        P.VAR_POSITIONAL,
+        P.KEYWORD_ONLY,
+        P.VAR_KEYWORD,
+    )
+    up = list(up_sig.parameters.values())
+    ours = list(ours_sig.parameters.values())
+    up_pos = [p for p in up if p.kind in (PO, PK)]
+    ours_pos = [p for p in ours if p.kind in (PO, PK)]
+    up_star = next((p for p in up if p.kind == VP), None)
+    ours_star = next((p for p in ours if p.kind == VP), None)
+    up_kw = next((p for p in up if p.kind == VK), None)
+    ours_kw = next((p for p in ours if p.kind == VK), None)
+
+    up_pos_pk = {p.name: (i, p) for i, p in enumerate(up_pos) if p.kind == PK}
+    up_kwonly = {p.name: p for p in up if p.kind == KO}
+    up_kw_accept = {p.name for p in up if p.kind in (PK, KO)}
+    ours_kw_accept = {p.name for p in ours if p.kind in (PK, KO)}
+    n_min_up = sum(1 for p in up_pos if p.kind == PO and p.default is P.empty)
+
     gaps = []
-    for i, q in enumerate(up_pos):
-        if i >= len(ours_pos) and ours_star is None:
-            gaps.append(f"不收第 {i + 1} 个参数 {q.name}")
-        elif q.kind == P.POSITIONAL_OR_KEYWORD and q.name not in ours_names and ours_kw is None:
-            gaps.append(f"不收按名字传的 {q.name}")
-        elif (i < len(ours_pos) and q.kind == P.POSITIONAL_OR_KEYWORD
-              and ours_pos[i].kind == P.POSITIONAL_OR_KEYWORD and ours_pos[i].name != q.name):
-            gaps.append(f"第 {i + 1} 个参数改名为 {q.name}")
-    for q in up:
-        if q.kind == P.KEYWORD_ONLY and q.name not in ours_names and ours_kw is None:
-            gaps.append(f"不收按名字传的 {q.name}")
+
+    def add(msg):
+        if msg not in gaps:
+            gaps.append(msg)
+
     if up_star is not None and ours_star is None:
-        gaps.append(f"不收可变位置参数 *{up_star.name}")
+        add("缺少可变位置参数" if reverse else "不收可变位置参数")
+    elif up_star is None and ours_star is None and len(up_pos) > len(ours_pos):
+        add("缺少位置参数" if reverse else "位置参数数量不够")
+
     if up_kw is not None and ours_kw is None:
-        gaps.append(f"不收可变关键字参数 **{up_kw.name}")
-    for i, q in enumerate(ours_pos):
-        if q.default is P.empty and (i >= len(up_pos) or up_pos[i].default is not P.empty):
-            gaps.append(f"要求上游可不传的 {q.name}")
-    up_names = {q.name: q for q in up}
+        add("缺少可变关键字参数" if reverse else "不收可变关键字参数")
+    elif up_kw is None and ours_kw is None:
+        if any(name not in ours_kw_accept for name in up_kw_accept):
+            add("缺少按名字传的参数" if reverse else "有按名字传的参数接不住")
+
+    for j, q in enumerate(ours_pos):
+        if q.kind != PK:
+            continue
+        x = q.name
+        if x in up_pos_pk:
+            i, _ = up_pos_pk[x]
+            if j != i:
+                add("位置参数和按名字传参顺序冲突")
+        elif x in up_kwonly:
+            if up_star is not None or j < len(up_pos):
+                add("位置参数和按名字传参顺序冲突")
+        elif up_kw is not None and (up_star is not None or j < len(up_pos)):
+            add("位置参数和按名字传参顺序冲突")
+
+    req_msg = "多出了契约未约定的必填参数" if reverse else "要求了上游可不传的必填参数"
+    for j, q in enumerate(ours_pos):
+        if q.default is not P.empty:
+            continue
+        if q.kind == PO:
+            if j >= n_min_up:
+                add(req_msg)
+        else:
+            x = q.name
+            ok_by_po = j < n_min_up
+            ok_by_ko = x in up_kwonly and up_kwonly[x].default is P.empty
+            ok_by_pk = x in up_pos_pk and up_pos_pk[x][1].default is P.empty and j <= up_pos_pk[x][0]
+            if not (ok_by_po or ok_by_ko or ok_by_pk):
+                add(req_msg)
+
     for q in ours:
-        if q.kind == P.KEYWORD_ONLY and q.default is P.empty and (
-                q.name not in up_names or up_names[q.name].default is not P.empty):
-            gaps.append(f"要求上游可不传的 {q.name}")
-    if not gaps:
-        return ""
-    return f"上游参数变了（上游 {inspect.signature(old)}，我们 {inspect.signature(fn)}：{'；'.join(gaps)}）"
+        if q.kind == KO and q.default is P.empty:
+            if not (q.name in up_kwonly and up_kwonly[q.name].default is P.empty):
+                add(req_msg)
 
-
-def _contract_params_mismatch(old, expected_params) -> str:
-    """按契约声明的 `params` 严格对称校验上游签名（含 `*args`/`**kw` 增删，与静态探针 100% 对齐）。"""
-    try:
-        up = list(inspect.signature(old).parameters.values())
-    except (TypeError, ValueError):
-        return ""
-    P = inspect.Parameter
-    expect_vararg = any(p.startswith("*") and not p.startswith("**") for p in expected_params)
-    expect_kwarg = any(p.startswith("**") for p in expected_params)
-    exp_pos = tuple(p for p in expected_params if not p.startswith("*"))
-    up_pos = [q.name for q in up if q.kind in (P.POSITIONAL_ONLY, P.POSITIONAL_OR_KEYWORD)]
-    up_kwonly = [q.name for q in up if q.kind == P.KEYWORD_ONLY]
-    up_star = next((q for q in up if q.kind == P.VAR_POSITIONAL), None)
-    up_kw = next((q for q in up if q.kind == P.VAR_KEYWORD), None)
-    gaps = []
-    for i, pname in enumerate(up_pos):
-        if i >= len(exp_pos):
-            gaps.append(f"多出位置参数 {pname}")
-        elif pname != exp_pos[i]:
-            gaps.append(f"第 {i + 1} 个参数改名为 {pname}")
-    for i, ename in enumerate(exp_pos):
-        if i >= len(up_pos) and up_star is None:
-            gaps.append(f"缺少参数 {ename}")
-    for kname in up_kwonly:
-        if kname not in exp_pos:
-            gaps.append(f"多出关键字参数 {kname}")
-    if up_star is not None and not expect_vararg:
-        gaps.append(f"多出可变位置参数 *{up_star.name}")
-    elif up_star is None and expect_vararg:
-        gaps.append("缺少可变位置参数")
-    if up_kw is not None and not expect_kwarg:
-        gaps.append(f"多出可变关键字参数 **{up_kw.name}")
-    elif up_kw is None and expect_kwarg:
-        gaps.append("缺少可变关键字参数")
     return f"上游参数变了（{'；'.join(gaps)}）" if gaps else ""
 
 
+def _sig_mismatch(old, fn) -> str:
+    """校验我们的覆盖函数 `fn` 能否安全承接上游 `old` 的全部合法调用；兼容返空串，否则返纯中文原因。"""
+    try:
+        up_sig = inspect.signature(old)
+        ours_sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return ""
+    return check_sig_compat(up_sig, ours_sig)
+
+
+def _contract_params_mismatch(old, expected_params) -> str:
+    """通过统一签名引擎按契约 `params` 双向核验上游签名（与静态探针 100% 对齐）。"""
+    try:
+        up_sig = inspect.signature(old)
+    except (TypeError, ValueError):
+        return ""
+    contract_sig = _params_to_signature(tuple(expected_params))
+    if why := check_sig_compat(up_sig, contract_sig):
+        return why
+    return check_sig_compat(contract_sig, up_sig, reverse=True)
+
+
 def _probe_contract_hooks(cls, contract, old=None) -> str:
-    """检查目标类是否满足结构契约中的必调支撑方法与参数契约；通过返回空串，缺失则返回白话原因。"""
+    """检查目标类是否满足结构契约中的必调支撑方法与参数契约；通过返回空串，缺失则返回纯中文原因。"""
     if not contract:
         return ""
     if callable(contract):
         return str(contract(cls) or "")
     spec = _CONTRACTS.get(contract) if isinstance(contract, str) else contract
     if not isinstance(spec, dict):
-        return f"未知的契约定义（{contract!r}）"
+        return "未登记的契约定义"
     if old is not None and "params" in spec:
         if why := _contract_params_mismatch(old, spec["params"]):
             return why
     missing = [m for m in spec.get("required_methods", ()) if not callable(getattr(cls, m, None))]
     if missing:
-        return f"上游结构契约不满足：缺少必调支撑方法（{'、'.join(missing)}）"
+        return f"上游结构契约不满足：缺少必调支撑方法（共 {len(missing)} 个）"
     return ""
 
 
@@ -1934,7 +1977,7 @@ def _install_nest():
     upstream_find = getattr(NightmareNestTask, "find_nest", None)
     top = _upstream_nest_top(upstream_find)
     top_unread = "" if top is not None else (
-        "上游 find_nest 里读不到点位列表识字区的上沿（写法变了，或读到的值不在 0 到 0.6 之间），"
+        "上游梦魇巢穴定位里读不到点位列表识字区的上沿（写法变了，或读到的值不在 0 到 0.6 之间），"
         "不拿猜的值去点，这一轮不刷巢穴")
     upstream_denoms = _upstream_nest_denominators(upstream_find, NightmareNestTask)
 
@@ -2326,7 +2369,11 @@ def _write_report(error=""):
 try:
     _install_param_start()
 except Exception:  # noqa: BLE001 - 绝不阻断 OK-WW 正常启动
-    _skipped.append({"what": f"StartController._do_start（{PARAM_START}）", "why": traceback.format_exc()[-300:]})
+    _skipped.append({
+        "what": f"StartController._do_start（{PARAM_START}）",
+        "why": "安装命令行待启动挂钩时发生异常",
+        "detail": traceback.format_exc()[-300:],
+    })
 try:
     _install_hooks()
     _install_teleport()

@@ -192,12 +192,23 @@ def _load_local_overrides(okww_dir=None) -> dict:
             return cached[1]
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
+        except json.JSONDecodeError as exc:
             _JSON_CACHE.pop(key, None)
             if _BAD_WARNED.get(key) != sig:
                 _BAD_WARNED[key] = sig
-                log.warning("鸣潮本地对照表 %s 读不出或格式损坏，已回退默认表 ｜ %s: %s",
-                            p, type(exc).__name__, exc)
+                # WARNING 经 errwatch 直推企微群，严禁夹带路径或英文异常原文；原文仅记入 debug 日志。
+                log.warning("鸣潮本地对照表格式坏了（第 %d 行附近），已改用内置默认表", exc.lineno)
+                log.debug("鸣潮本地对照表解析失败：%s ｜ %s: %s", p, type(exc).__name__, exc)
+            continue
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            _JSON_CACHE.pop(key, None)
+            if _BAD_WARNED.get(key) != sig:
+                _BAD_WARNED[key] = sig
+                if isinstance(exc, UnicodeDecodeError):
+                    log.warning("鸣潮本地对照表编码坏了，已改用内置默认表")
+                else:
+                    log.warning("鸣潮本地对照表读不出，已改用内置默认表")
+                log.debug("鸣潮本地对照表读取失败：%s ｜ %s: %s", p, type(exc).__name__, exc)
             continue
         if isinstance(data, dict):
             _BAD_WARNED.pop(key, None)
@@ -206,8 +217,8 @@ def _load_local_overrides(okww_dir=None) -> dict:
         _JSON_CACHE.pop(key, None)
         if _BAD_WARNED.get(key) != sig:
             _BAD_WARNED[key] = sig
-            log.warning("鸣潮本地对照表 %s 顶层不是键值表，已回退默认表 ｜ ValueError: root is %s",
-                        p, type(data).__name__)
+            log.warning("鸣潮本地对照表内容结构不对（顶层不是键值表），已改用内置默认表")
+            log.debug("鸣潮本地对照表顶层类型错误：%s ｜ root=%s", p, type(data).__name__)
     return {}
 
 

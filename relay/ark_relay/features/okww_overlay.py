@@ -18,9 +18,95 @@ import logging
 import re
 from pathlib import Path
 
+from ark_relay.core import texts
 from ark_relay.core.config import atomic_write_text, master_config_dir, programdata_path
 
 log = logging.getLogger("ark.okww_overlay")
+
+# 全部 27 处覆盖挂载点与命令行待启动挂钩的封闭纯中文展示名（面向企微群与启动通知，绝不透出英文类名/方法名）。
+_TARGET_CN: dict[str, str] = {
+    "StartController._do_start": "命令行带起任务防取消",
+    "DailyTask.claim_battle_pass": "战令领奖",
+    "DailyTask.claim_daily": "每日活跃领奖",
+    "DailyTask.get_total_daily_points": "每日活跃度读取",
+    "DailyTask.open_daily": "每日活跃面板打开",
+    "DailyTask.run": "每日任务主流程",
+    "DailyTask.run_additional_tasks": "每日附加任务",
+    "BaseWWTask.get_stamina": "体力数值读取",
+    "BaseWWTask.click_on_book_target": "图鉴目标点击",
+    "FarmEchoTask.click_team_challenge": "声骸刷图进挑战",
+    "FarmEchoTask.click_solo_challenge": "周本单人挑战",
+    "FarmEchoTask.click_configured_boss_level": "周本难度选择",
+    "FarmEchoTask.combat_once": "周本战斗收尾",
+    "FarmEchoTask.handle_claim_button": "周本领奖确认",
+    "FarmEchoTask.incr_drop": "周本掉落计数",
+    "FarmEchoTask.run": "周本与刷声骸主流程",
+    "FarmEchoTask.teleport_to_configured_boss": "周本传送定位",
+    "FarmEchoTask.teleport_to_configured_boss_and_prepare": "周本传送准备",
+    "TacetTask.farm_tacet": "无音区刷图",
+    "TacetTask.use_stamina": "无音区体力消耗",
+    "ForgeryTask.farm_forgery": "凝素领域刷图",
+    "SimulationTask.farm_simulation": "模拟领域刷图",
+    "NightmareNestTask.find_nest": "梦魇巢穴定位",
+    "NightmareNestTask.get_nest_to_go": "梦魇巢穴目标选取",
+    "NightmareNestTask.combat_nest": "梦魇巢穴战斗",
+    "NightmareNestTask._travel_to_nest_or_skip": "梦魇巢穴传送跳过",
+    "NightmareNestTask.run": "梦魇巢穴主流程",
+    "NightmareNestTask.run_capture_mode": "梦魇巢穴捕获模式",
+}
+
+
+def _target_cn(raw: str) -> str:
+    """把内部目标标识（如 FarmEchoTask.click_team_challenge 或 src/...）映射为封闭纯中文名。"""
+    key = str(raw or "").strip()
+    if key in _TARGET_CN:
+        return _TARGET_CN[key]
+    base = key.split("（", 1)[0].strip()
+    if base in _TARGET_CN:
+        return _TARGET_CN[base]
+    if key.startswith("src/"):
+        return "某份上游脚本文件"
+    return "某处鸣潮衔接点"
+
+
+def _reason_cn(why: str) -> str:
+    """将跳过或违约说明收口为纯中文：本身过纯白话校验则保留，否则按特征折算为封闭中文短语。"""
+    text = str(why or "").strip()
+    if not text:
+        return "上游写法和预期不一致"
+    if not texts.plain(text):
+        return text
+    log.debug("覆盖层原始跳过原因含非白话内容，已折算为中文：%s", text)
+    if "参数" in text:
+        return "上游参数变了"
+    if "支撑方法" in text:
+        return "上游缺少必调支撑方法"
+    if "上沿" in text:
+        return "上游识字区上沿读不出"
+    if "没有这个方法" in text:
+        return "上游没有这个方法了"
+    if "没有这个类" in text:
+        return "上游没有这个类了"
+    if "编码" in text:
+        return "上游脚本文件编码读不出"
+    if "语法" in text:
+        return "上游脚本文件语法有错读不出"
+    return "上游写法和预期不一致"
+
+
+def _overlay_exc_cn(exc: BaseException) -> str:
+    """把拼装/校验/写盘异常折算为封闭纯中文短语，原始异常仅记入 debug 日志。"""
+    if isinstance(exc, FileNotFoundError):
+        return "少了必需的组件文件"
+    if isinstance(exc, UnicodeDecodeError):
+        return "组件文件编码坏了"
+    if isinstance(exc, SyntaxError):
+        return "拼出来的改动文件有语法错"
+    if isinstance(exc, PermissionError):
+        return "目标文件被占用或没权限写"
+    if isinstance(exc, IsADirectoryError):
+        return "目标位置被文件夹占着"
+    return "读写文件失败"
 
 # ok-script 按工作目录查找 ok_tasks/，OK-WW 始终从该目录启动。
 _WORKING = ("data", "apps", "ok-ww", "working")
@@ -99,7 +185,15 @@ def install(okww_dir) -> str:
     try:
         want = source_text()
     except (OSError, UnicodeDecodeError) as exc:
-        raise OverlayTrouble(f"**中继的改动文件拼不起来（{exc}）**，OK-WW 会按原版跑") from exc
+        cause = _overlay_exc_cn(exc)
+        log.debug("拼装 OK-WW 改动文件失败：%s: %s", type(exc).__name__, exc)
+        raise OverlayTrouble(f"**中继的改动文件拼不起来（{cause}）**，OK-WW 会按原版跑") from exc
+    # 安装前先做完整语法编译校验：任一子模块写坏时当场拒装，绝不把编译不过的覆盖层写进 OK-WW。
+    try:
+        compile(want, str(dest), "exec")
+    except SyntaxError as exc:
+        log.debug("OK-WW 改动文件语法校验未通过（%s 第 %s 行）：%s", dest, exc.lineno, exc.msg)
+        raise OverlayTrouble("**中继的改动文件语法校验没过**，已阻止安装，原版脚本不受影响") from exc
     data = want.encode("utf-8")          # atomic_write_text 原样写出这些 UTF-8 字节
     try:
         # 逐字节比对：内容完全一致时不写入、不触碰 mtime，避免 ok-script 监听 ok_tasks/ 热重载重复套壳。
@@ -116,7 +210,9 @@ def install(okww_dir) -> str:
         if dest.read_bytes() != data:
             raise OverlayTrouble("**中继的改动文件写下去了，但读出来和写的不一样**，OK-WW 会按原版跑")
     except OSError as exc:
-        raise OverlayTrouble(f"**中继的改动文件装不上（{exc}）**，OK-WW 会按原版跑") from exc
+        cause = _overlay_exc_cn(exc)
+        log.debug("安装 OK-WW 改动文件到 %s 失败：%s: %s", dest, type(exc).__name__, exc)
+        raise OverlayTrouble(f"**中继的改动文件装不上（{cause}）**，OK-WW 会按原版跑") from exc
     _pending.clear()
     return f"中继给 OK-WW 的改动文件已装到 {dest}"
 
@@ -171,7 +267,9 @@ def write_master_pointer(automas_dir) -> str:
         if MASTER_POINTER.read_text(encoding="utf-8").strip() != str(d):
             raise OverlayTrouble("母本目录的指路文件写下去了，但读出来和写的不一样，「只刷指定残象聚落」这项设置 OK-WW 跑的时候读不到")
     except OSError as exc:
-        raise OverlayTrouble(f"母本目录的指路文件写不了（{exc}），「只刷指定残象聚落」这项设置 OK-WW 跑的时候读不到") from exc
+        cause = _overlay_exc_cn(exc)
+        log.debug("写出母本指路文件 %s 失败：%s: %s", MASTER_POINTER, type(exc).__name__, exc)
+        raise OverlayTrouble(f"母本目录的指路文件写不了（{cause}），「只刷指定残象聚落」这项设置 OK-WW 跑的时候读不到") from exc
     return ""
 
 
@@ -244,7 +342,7 @@ def report_snapshot() -> dict:
 
 
 def report_line(okww_dir=None) -> str:
-    """有未贴上/报错/已适配项时返回白话中文说明，全部正常或报告已过期返回空串。"""
+    """有未贴上/报错/已适配项时返回纯中文说明，全部正常或报告已过期返回空串。"""
     got = last_report()
     if not got:
         return ""
@@ -256,11 +354,22 @@ def report_line(okww_dir=None) -> str:
     adapted = got.get("adapted") or []
     parts = []
     if skipped:
-        parts.append("OK-WW 有改动没贴上（上游契约和预期不一致）：" +
-                     "；".join(f"{s.get('what')}（{s.get('why')}）" for s in skipped))
+        items = []
+        for s in skipped:
+            if not isinstance(s, dict):
+                continue
+            raw_what = str(s.get("what") or "")
+            raw_why = str(s.get("why") or "")
+            log.debug("OK-WW 覆盖层未贴上项：%s ｜ %s", raw_what, raw_why)
+            items.append(f"{_target_cn(raw_what)}（{_reason_cn(raw_why)}）")
+        if items:
+            parts.append("OK-WW 有改动没贴上（上游契约和预期不一致）：" + "；".join(items))
     if adapted:
-        parts.append("OK-WW 升级改了这几处，中继已按新版适配：" +
-                     "、".join(str(a.get("what")) for a in adapted))
+        ad_names = list(dict.fromkeys(
+            _target_cn(str(a.get("what") or "")) for a in adapted if isinstance(a, dict)
+        ))
+        if ad_names:
+            parts.append("OK-WW 升级改了这几处，中继已按新版适配：" + "、".join(ad_names))
     return "\n".join(parts)
 
 
@@ -269,21 +378,24 @@ _SITE = re.compile(r'(?:@override|_farm_hook)\((\w+), "(\w+)"')
 
 
 def _error_line(got: dict, err: str) -> str:
-    """覆盖层执行到半路抛异常时，点名哪些已生效、哪些未生效。"""
-    applied = [str(a) for a in (got.get("applied") or [])]
-    if not applied:
-        return "中继给 OK-WW 的改动文件自己报错了，改动一条都没生效：" + err[-300:]
-    done = applied + [str(s.get("what", "")).split("（")[0] for s in (got.get("skipped") or [])
-                      if isinstance(s, dict)]
+    """覆盖层执行到半路抛异常时，用纯中文点名已生效/未生效项，原始报错仅记 debug 日志。"""
+    log.debug("OK-WW 覆盖层启动报错原文：%s", err)
+    applied_raw = [str(a) for a in (got.get("applied") or [])]
+    if not applied_raw:
+        return "中继给 OK-WW 的改动文件自己报错了，改动一条都没生效，报错详情已记在中继日志里"
+    done = applied_raw + [str(s.get("what", "")).split("（")[0] for s in (got.get("skipped") or [])
+                          if isinstance(s, dict)]
     try:
         sites = [f"{c}.{m}" for c, m in _SITE.findall(source_text())]
     except (OSError, UnicodeDecodeError):
         sites = []
-    missing = [t for t in dict.fromkeys(sites)
-               if not any(a == t or a.endswith("." + t) for a in done)]
-    line = (f"中继给 OK-WW 的改动文件自己报错了，停在半路：已生效 {len(applied)} 条（{'、'.join(applied)}）"
-            + (f"；没生效 {len(missing)} 条（{'、'.join(missing)}）" if missing else "；之后的没装上"))
-    return line + "。报错：" + err[-300:]
+    missing_raw = [t for t in dict.fromkeys(sites)
+                   if not any(a == t or a.endswith("." + t) for a in done)]
+    applied_cn = list(dict.fromkeys(_target_cn(a) for a in applied_raw))
+    missing_cn = list(dict.fromkeys(_target_cn(t) for t in missing_raw))
+    line = (f"中继给 OK-WW 的改动文件自己报错了，停在半路：已生效 {len(applied_raw)} 条（{'、'.join(applied_cn)}）"
+            + (f"；没生效 {len(missing_raw)} 条（{'、'.join(missing_cn)}）" if missing_raw else "；之后的没装上"))
+    return line + "，报错详情已记在中继日志里"
 
 
 def nest_patch_present(okww_dir) -> bool | None:
@@ -354,40 +466,47 @@ def contracts(text: str | None = None) -> dict:
 def _classes(src_dir: Path, *, errors: "list[dict] | None" = None) -> dict:
     """扫描 `src_dir/**/*.py`，返回 `{类名: (源码行列表, {方法名: (起始行号, AST节点)}, 父类名列表)}`。
 
-    传入 `errors` 列表时，把不可读、编码坏或语法有错的上游文件显式登记下来，绝不静默跳过。
+    传入 `errors` 列表时，把不可读、编码坏或语法有错的上游文件显式登记下来，绝不静默跳过；
+    `why` 保持纯中文，具体相对路径放在结构化 `file` 字段与 debug 日志里。
     """
     out = {}
     for f in sorted(src_dir.rglob("*.py")):
         rel = f.relative_to(src_dir).as_posix()
         try:
             text = f.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
+        except UnicodeDecodeError as exc:
+            log.debug("上游文件 src/%s 编码读不出：%s", rel, exc)
             if errors is not None:
                 errors.append({
                     "file": rel,
                     "stem": f.stem,
                     "got": "decode-error",
-                    "why": f"上游文件 src/{rel} 编码读不出",
+                    "why": "上游脚本文件编码读不出",
+                    "detail": f"src/{rel}",
                 })
             continue
-        except OSError:
+        except OSError as exc:
+            log.debug("上游文件 src/%s 读不了：%s", rel, exc)
             if errors is not None:
                 errors.append({
                     "file": rel,
                     "stem": f.stem,
                     "got": "read-error",
-                    "why": f"上游文件 src/{rel} 读不了",
+                    "why": "上游脚本文件读不了",
+                    "detail": f"src/{rel}",
                 })
             continue
         try:
             tree = ast.parse(text)
-        except (SyntaxError, ValueError):
+        except (SyntaxError, ValueError) as exc:
+            log.debug("上游文件 src/%s 语法有错：%s", rel, exc)
             if errors is not None:
                 errors.append({
                     "file": rel,
                     "stem": f.stem,
                     "got": "syntax-error",
-                    "why": f"上游文件 src/{rel} 语法有错读不出",
+                    "why": "上游脚本文件语法有错读不出",
+                    "detail": f"src/{rel}",
                 })
             continue
         lines = text.splitlines(keepends=True)
@@ -424,35 +543,160 @@ def _find_method(classes: dict, cls: str, name: str, seen=None) -> "tuple[str, a
     return "", None
 
 
-def _ast_sig_mismatch(fn_node, expected_params: tuple[str, ...]) -> str:
-    """静态校验上游方法 AST 参数列表能否由我们按 `expected_params` 签名的覆盖函数安全顶替。"""
-    args = fn_node.args
-    expect_vararg = any(p.startswith("*") and not p.startswith("**") for p in expected_params)
-    expect_kwarg = any(p.startswith("**") for p in expected_params)
-    exp_pos = tuple(p for p in expected_params if not p.startswith("*"))
-    up_pos = [a.arg for a in list(args.posonlyargs) + list(args.args)]
-    up_kwonly = [a.arg for a in args.kwonlyargs]
-    gaps = []
-    for i, pname in enumerate(up_pos):
-        if i >= len(exp_pos):
-            gaps.append(f"多出位置参数 {pname}")
-        elif pname != exp_pos[i]:
-            gaps.append(f"第 {i + 1} 个参数改名为 {pname}")
-    for i, ename in enumerate(exp_pos):
-        if i >= len(up_pos) and args.vararg is None:
-            gaps.append(f"缺少参数 {ename}")
-    for kname in up_kwonly:
-        if kname not in exp_pos:
-            gaps.append(f"多出关键字参数 {kname}")
-    if args.vararg is not None and not expect_vararg:
-        gaps.append(f"多出可变位置参数 *{args.vararg.arg}")
-    elif args.vararg is None and expect_vararg:
-        gaps.append("缺少可变位置参数")
-    if args.kwarg is not None and not expect_kwarg:
-        gaps.append(f"多出可变关键字参数 **{args.kwarg.arg}")
-    elif args.kwarg is None and expect_kwarg:
-        gaps.append("缺少可变关键字参数")
+_HAS_DEFAULT = object()
+
+
+def _ast_func_to_signature(fn: "ast.FunctionDef | ast.AsyncFunctionDef") -> inspect.Signature:
+    """将上游方法 AST 节点无损转为标准 inspect.Signature，交由统一兼容引擎校验。"""
+    a = fn.args
+    P = inspect.Parameter
+    params: list[inspect.Parameter] = []
+    pos_all = list(a.posonlyargs) + list(a.args)
+    n_posonly = len(a.posonlyargs)
+    first_default = len(pos_all) - len(a.defaults)
+    for idx, arg in enumerate(pos_all):
+        kind = P.POSITIONAL_ONLY if idx < n_posonly else P.POSITIONAL_OR_KEYWORD
+        default = _HAS_DEFAULT if idx >= first_default else P.empty
+        params.append(P(arg.arg, kind, default=default))
+    if a.vararg is not None:
+        params.append(P(a.vararg.arg, P.VAR_POSITIONAL))
+    for arg, kw_def in zip(a.kwonlyargs, a.kw_defaults, strict=True):
+        default = _HAS_DEFAULT if kw_def is not None else P.empty
+        params.append(P(arg.arg, P.KEYWORD_ONLY, default=default))
+    if a.kwarg is not None:
+        params.append(P(a.kwarg.arg, P.VAR_KEYWORD))
+    return inspect.Signature(params)
+
+
+def _params_to_signature(expected_params: "tuple[str, ...]") -> inspect.Signature:
+    """将契约参数元组（如 ('self',) 或 ('self', '*args', '**kw')）转为标准 inspect.Signature。"""
+    P = inspect.Parameter
+    params: list[inspect.Parameter] = []
+    seen_star = False
+    for raw in expected_params:
+        if raw == "/":
+            params = [
+                p.replace(kind=P.POSITIONAL_ONLY) if p.kind == P.POSITIONAL_OR_KEYWORD else p
+                for p in params
+            ]
+        elif raw == "*":
+            seen_star = True
+        elif raw.startswith("**"):
+            params.append(P(raw[2:] or "kw", P.VAR_KEYWORD))
+        elif raw.startswith("*"):
+            params.append(P(raw[1:] or "args", P.VAR_POSITIONAL))
+            seen_star = True
+        else:
+            kind = P.KEYWORD_ONLY if seen_star else P.POSITIONAL_OR_KEYWORD
+            params.append(P(raw, kind))
+    return inspect.Signature(params)
+
+
+def check_sig_compat(
+    up_sig: inspect.Signature,
+    ours_sig: inspect.Signature,
+    *,
+    reverse: bool = False,
+) -> str:
+    """统一签名兼容校验引擎（与 `parts/common.py.txt` 逐逻辑完全一致，覆盖全部 5 种参数形态）。
+
+    判定 `ours_sig` 能否安全承接 `up_sig` 全部合法调用且不发生跨下标错位绑定：
+    1. 位置参数上限；2. 关键字允许集；3. 位置与关键字冲突；4. 必填参数保底满足。
+    兼容返回空串；不兼容返回纯中文原因。
+    """
+    P = inspect.Parameter
+    PO, PK, VP, KO, VK = (
+        P.POSITIONAL_ONLY,
+        P.POSITIONAL_OR_KEYWORD,
+        P.VAR_POSITIONAL,
+        P.KEYWORD_ONLY,
+        P.VAR_KEYWORD,
+    )
+    up = list(up_sig.parameters.values())
+    ours = list(ours_sig.parameters.values())
+    up_pos = [p for p in up if p.kind in (PO, PK)]
+    ours_pos = [p for p in ours if p.kind in (PO, PK)]
+    up_star = next((p for p in up if p.kind == VP), None)
+    ours_star = next((p for p in ours if p.kind == VP), None)
+    up_kw = next((p for p in up if p.kind == VK), None)
+    ours_kw = next((p for p in ours if p.kind == VK), None)
+
+    up_pos_pk = {p.name: (i, p) for i, p in enumerate(up_pos) if p.kind == PK}
+    up_kwonly = {p.name: p for p in up if p.kind == KO}
+    up_kw_accept = {p.name for p in up if p.kind in (PK, KO)}
+    ours_kw_accept = {p.name for p in ours if p.kind in (PK, KO)}
+    n_min_up = sum(1 for p in up_pos if p.kind == PO and p.default is P.empty)
+
+    gaps: list[str] = []
+
+    def add(msg: str) -> None:
+        if msg not in gaps:
+            gaps.append(msg)
+
+    if up_star is not None and ours_star is None:
+        add("缺少可变位置参数" if reverse else "不收可变位置参数")
+    elif up_star is None and ours_star is None and len(up_pos) > len(ours_pos):
+        add("缺少位置参数" if reverse else "位置参数数量不够")
+
+    if up_kw is not None and ours_kw is None:
+        add("缺少可变关键字参数" if reverse else "不收可变关键字参数")
+    elif up_kw is None and ours_kw is None:
+        if any(name not in ours_kw_accept for name in up_kw_accept):
+            add("缺少按名字传的参数" if reverse else "有按名字传的参数接不住")
+
+    for j, q in enumerate(ours_pos):
+        if q.kind != PK:
+            continue
+        x = q.name
+        if x in up_pos_pk:
+            i, _ = up_pos_pk[x]
+            if j != i:
+                add("位置参数和按名字传参顺序冲突")
+        elif x in up_kwonly:
+            if up_star is not None or j < len(up_pos):
+                add("位置参数和按名字传参顺序冲突")
+        elif up_kw is not None and (up_star is not None or j < len(up_pos)):
+            add("位置参数和按名字传参顺序冲突")
+
+    req_msg = "多出了契约未约定的必填参数" if reverse else "要求了上游可不传的必填参数"
+    for j, q in enumerate(ours_pos):
+        if q.default is not P.empty:
+            continue
+        if q.kind == PO:
+            if j >= n_min_up:
+                add(req_msg)
+        else:
+            x = q.name
+            ok_by_po = j < n_min_up
+            ok_by_ko = x in up_kwonly and up_kwonly[x].default is P.empty
+            ok_by_pk = x in up_pos_pk and up_pos_pk[x][1].default is P.empty and j <= up_pos_pk[x][0]
+            if not (ok_by_po or ok_by_ko or ok_by_pk):
+                add(req_msg)
+
+    for q in ours:
+        if q.kind == KO and q.default is P.empty:
+            if not (q.name in up_kwonly and up_kwonly[q.name].default is P.empty):
+                add(req_msg)
+
     return f"上游参数变了（{'；'.join(gaps)}）" if gaps else ""
+
+
+def _contract_params_mismatch(up_sig: inspect.Signature, expected_params) -> str:
+    """通过统一签名引擎按契约 `params` 双向核验上游签名。"""
+    contract_sig = _params_to_signature(tuple(expected_params))
+    if why := check_sig_compat(up_sig, contract_sig):
+        return why
+    return check_sig_compat(contract_sig, up_sig, reverse=True)
+
+
+def _ast_sig_mismatch(fn_node, ours_or_params) -> str:
+    """静态校验上游方法 AST 参数签名：经 `_ast_func_to_signature` 统一走 `check_sig_compat`。"""
+    up_sig = _ast_func_to_signature(fn_node)
+    if isinstance(ours_or_params, inspect.Signature):
+        return check_sig_compat(up_sig, ours_or_params)
+    if isinstance(ours_or_params, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return check_sig_compat(up_sig, _ast_func_to_signature(ours_or_params))
+    return _contract_params_mismatch(up_sig, ours_or_params)
 
 
 def _extract_nest_top(method_src: str) -> "float | None":
@@ -473,21 +717,33 @@ def _check_one_contract(
     err_by_stem: "dict[str, dict] | None" = None,
     used_errors: "set[str] | None" = None,
 ) -> "dict | None":
-    """对单条契约做静态结构探针校验；通过返回 None，类缺失/文件读不出/违约或坐标变化返回说明字典。"""
+    """对单条契约做静态结构探针校验；通过返回 None，违约或坐标变化返回结构化字典（why 保证纯中文）。"""
     cls, name = label.split(".", 1)
     if cls not in classes:
         if err_by_stem and cls in err_by_stem:
             err = err_by_stem[cls]
             if used_errors is not None:
                 used_errors.add(err["file"])
-            return {"what": label, "why": err["why"], "got": err["got"], "adapt": False}
+            return {
+                "what": label,
+                "why": err["why"],
+                "got": err["got"],
+                "adapt": False,
+                "detail": err.get("detail", ""),
+            }
         return {"what": label, "why": "上游没有这个类了（文件缺失或类已改名）", "got": "class-missing", "adapt": False}
     method_src, fn_node = _find_method(classes, cls, name)
     if fn_node is None:
         return {"what": label, "why": "上游没有这个方法了（改名或删了）", "got": "missing", "adapt": False}
     expected_params = tuple(spec.get("params", ("self",)))
     if why := _ast_sig_mismatch(fn_node, expected_params):
-        return {"what": label, "why": why, "got": "sig", "adapt": False}
+        return {
+            "what": label,
+            "why": why,
+            "got": "sig",
+            "adapt": False,
+            "detail": f"up={_ast_func_to_signature(fn_node)} expect={expected_params}",
+        }
     # 校验位于 OK-WW 自有 src/ 内的必调支撑方法。
     missing_hooks = []
     for req in spec.get("src_methods", ()):
@@ -497,14 +753,15 @@ def _check_one_contract(
     if missing_hooks:
         return {
             "what": label,
-            "why": f"上游缺少必调支撑方法（{'、'.join(missing_hooks)}）",
+            "why": f"上游缺少必调支撑方法（共 {len(missing_hooks)} 个）",
             "got": "missing-hook:" + ",".join(missing_hooks),
             "adapt": False,
+            "detail": ",".join(missing_hooks),
         }
     if label == "NightmareNestTask.find_nest":
         top = _extract_nest_top(method_src)
         if top is None:
-            return {"what": label, "why": "上游 find_nest 里读不到点位列表识字区的上沿",
+            return {"what": label, "why": "上游梦魇巢穴定位里读不到点位列表识字区的上沿",
                     "got": "top=unread", "adapt": False}
         if abs(top - _NEST_TOP_BASELINE) > 1e-6:
             return {"what": label, "why": f"上游识字区上沿调整为 {top}", "got": f"top={top}", "adapt": True}
@@ -538,16 +795,17 @@ def drift(okww_dir) -> list[dict]:
                 "why": err["why"],
                 "got": err["got"],
                 "adapt": False,
+                "detail": err.get("detail", ""),
             })
     return out
 
 
 def drift_line(okww_dir, state_dir=None) -> str:
-    """把静态契约探针发现的问题拼成一句白话中文；全部正常或纯适配项已报过时返回空串。"""
+    """把静态契约探针发现的问题拼成一句纯中文；全部正常或纯适配项已报过时返回空串。"""
     found = drift(okww_dir)
     if not found:
         return ""
-    adapted = [d["what"] for d in found if d.get("adapt")]
+    adapted = [d for d in found if d.get("adapt")]
     skipped = [d for d in found if not d.get("adapt")]
     sig = ";".join(f"{d['what']}={d['got']}" for d in found)
     mark = Path(state_dir) / "okww-drift.txt" if state_dir else None
@@ -559,13 +817,17 @@ def drift_line(okww_dir, state_dir=None) -> str:
             atomic_write_text(mark, sig)
     except OSError:
         pass
+    for d in found:
+        log.debug("OK-WW 静态探针命中：what=%s got=%s adapt=%s detail=%s",
+                  d.get("what"), d.get("got"), d.get("adapt"), d.get("detail", ""))
+    adapt_names = list(dict.fromkeys(_target_cn(d["what"]) for d in adapted))
     adapt_part = (
-        f"OK-WW 升级改了 {'、'.join(adapted)}，中继会按新版适配后换上，适配不了就不换，并另外报出来"
-        if adapted else ""
+        f"OK-WW 升级改了{'、'.join(adapt_names)}，中继会按新版适配后换上，适配不了就不换，并另外报出来"
+        if adapt_names else ""
     )
     if not skipped:
         return adapt_part
-    skipped_names = "、".join(f"{d['what']}（{d['why']}）" for d in skipped)
+    skipped_names = "、".join(f"{_target_cn(d['what'])}（{_reason_cn(d['why'])}）" for d in skipped)
     line = (f"OK-WW 升级后，中继的改动有 {len(skipped)} 处和新版契约对不上："
             f"{skipped_names}，这一处先按 OK-WW 新版跑，等我们适配")
     return line + (f"；另外 {adapt_part}" if adapt_part else "")
