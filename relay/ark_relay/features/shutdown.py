@@ -1,6 +1,6 @@
 """Shutdown decision: should this round power the machine off, and why.
 
-`decide` judges and writes nothing; `_maybe_shutdown` does what follows a "go" (the
+`decide` judges and writes nothing; `execute_tick` (`ShutdownExecutionFSM`) does what follows a "go" (the
 command itself is Engine._power_off); `abort_countdown` cancels the relay's own
 countdown when a phone order asks for it.
 """
@@ -112,7 +112,7 @@ def _shift_queues(eng, now: datetime, booted: datetime) -> list[dict]:
 
 BOOT_UNKNOWN = "看不出这次是什么时候开的机"
 LANDING_UNSEEN = "这趟跑完以后中继重启过，重启前后都没看到这趟跑完"
-# Stay-on reasons that are the relay losing track, not a state: _maybe_shutdown logs them as WARNING.
+# Stay-on reasons that are the relay losing track, not a state: ShutdownExecutionFSM._log_wait_change logs them as WARNING.
 RELAY_LOST_TRACK = (BOOT_UNKNOWN, LANDING_UNSEEN)
 
 
@@ -1177,10 +1177,10 @@ def _say_if_moment_passed(eng, now: datetime, v) -> None:
     Every other reason the machine stays on is a state with its own push path, so it
     goes to relay.log only (why each is not a fault: USER-SWITCHES.txt at
     shutdown.py:_say_if_moment_passed); the two that are the relay losing track
-    (RELAY_LOST_TRACK) are a WARNING in _maybe_shutdown.
+    (RELAY_LOST_TRACK) are a WARNING in ShutdownExecutionFSM._log_wait_change.
     """
     if not v.say:
-        return        # _maybe_shutdown has logged the reason
+        return        # ShutdownExecutionFSM._log_wait_change has logged the reason
     at = getattr(eng, "_shutdown_issued_at", None)
     # one fault, one push: one per power-off command
     if getattr(eng, "_cancel_noted", None) == at:
@@ -1646,17 +1646,17 @@ class ShutdownExecutionFSM(StateMachine):
             self._blocked = True
 
     def on_enter_staging(self) -> None:
-        from pathlib import Path  # noqa: PLC0415
-        from ark_relay.core.statestore import prune_evidence_dir  # noqa: PLC0415
-        from ark_relay.features import evidence as error_evidence  # noqa: PLC0415
         try:
+            from ark_relay.features import evidence as error_evidence  # noqa: PLC0415
             up = error_evidence.upload_daily_logs(self.eng.cfg, force=True)
-        except Exception as exc:  # noqa: BLE001 - 证据上传问题绝不拖延关机
+        except Exception as exc:  # noqa: BLE001 - 证据上传问题（含模块导入失败）绝不拖延关机
             up = {"errors": [f"upload raised {type(exc).__name__}: {exc}"]}
         for err in (up or {}).get("errors") or []:
             log.warning("关机前证据上传失败：%s", err)
         try:
             if sd := getattr(self.eng.cfg, "state_dir", None):
+                from pathlib import Path  # noqa: PLC0415
+                from ark_relay.core.statestore import prune_evidence_dir  # noqa: PLC0415
                 prune_evidence_dir(Path(sd) / "evidence")
         except Exception:
             log.warning("关机前轮转清理证据目录失败，继续关机", exc_info=True)
@@ -1681,10 +1681,6 @@ class ShutdownExecutionFSM(StateMachine):
 def execute_tick(eng, now: datetime | None = None) -> bool:
     """以端到端有限状态机 ShutdownExecutionFSM 执行一轮完整关机判定与副作用。"""
     return ShutdownExecutionFSM.run_tick(eng, now).powered_off
-
-
-def _maybe_shutdown(eng, now: datetime | None = None) -> bool:
-    return execute_tick(eng, now)
 
 
 def _give_up_poweroff(eng, now: datetime, v: "Verdict") -> None:

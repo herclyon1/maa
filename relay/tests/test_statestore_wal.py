@@ -539,15 +539,15 @@ def _part_shutdown_fsm_16_priority_truth_table():
         vc = shutdown.decide(eng, at(22, 11))
         check("顶层2 满 10m 查到 1075 -> cancelled 且给出一句简洁群报",
               (vc.go, vc.code, vc.say), (False, "cancelled", "关机被取消（22:01）"))
-        # _maybe_shutdown 推送 1 句并 forfeit 本班，之后即使去掉硬锁永不再关
+        # shutdown.execute_tick 推送 1 句并 forfeit 本班，之后即使去掉硬锁永不再关
         (sd / hardlock.LOCK_FILE).unlink()
         eng.state.store.pop("modes", "hardlock")
-        shutdown._maybe_shutdown(eng, at(22, 11))
+        shutdown.execute_tick(eng, at(22, 11))
         check("1075 仅进群推 1 句", len(eng.notifier.sent), 1)
         check("1075 后清空 _shutdown_issued 并 forfeit，后续判定永不再关",
               (eng._shutdown_issued, shutdown.decide(eng, at(22, 20)).code), (False, "not-shift"))
-        check("再次 _maybe_shutdown 也不再推群、不再关机",
-              (shutdown._maybe_shutdown(eng, at(22, 25)), len(eng.notifier.sent)), (False, 1))
+        check("再次 shutdown.execute_tick 也不再推群、不再关机",
+              (shutdown.execute_tick(eng, at(22, 25)), len(eng.notifier.sent)), (False, 1))
 
     eng2, _ = build_env()
     eng2._shutdown_issued = True
@@ -1378,7 +1378,7 @@ def _part_corrupt_db_engine_shutdown_lifecycle():
         print("\n[2. 损坏 state.db + report_before_shutdown=True：08:30 GO_CUT 必须成功软关机]")
         with mock.patch("ark_relay.features.evidence.upload_daily_logs", lambda *a, **k: {"errors": []}):
             v_cut = shutdown.decide(eng1, t_cut)
-            did_cut = shutdown._maybe_shutdown(eng1, t_cut)
+            did_cut = shutdown.execute_tick(eng1, t_cut)
         check("08:30 GO_CUT 判定通过并真正执行 _power_off（0 崩溃）",
               (v_cut.go, v_cut.code, did_cut, len(poweroffs1), eng1._shutdown_issued),
               (True, hardlock.GO_CUT, True, 1, True))
@@ -1405,7 +1405,7 @@ def _part_corrupt_db_engine_shutdown_lifecycle():
             boot_at=t_boot_am, shutdown_on=True, report_before=True, morning_done=True,
         )
         v_1000 = shutdown.decide(eng2, t_1000)
-        did_1000 = shutdown._maybe_shutdown(eng2, t_1000)
+        did_1000 = shutdown.execute_tick(eng2, t_1000)
         check("10:00 损坏 state.db fail-closed 拒关机且 0 崩溃",
               (v_1000.go, did_1000, len(poweroffs2)), (False, False, 0))
         check("10:00 fail-closed Verdict.reason 过 texts.plain()", texts.plain(v_1000.reason), [])
@@ -1413,7 +1413,7 @@ def _part_corrupt_db_engine_shutdown_lifecycle():
         # 额外撞击：就算强行绕过 hardlock，正常支路 + debug/alarm-hold/take_skip/report_before_shutdown 全部 fail-closed 0 崩溃
         with mock.patch.object(hardlock, "active", lambda *_a, **_k: False):
             v_norm = shutdown.decide(eng2, t_1000)
-            did_norm = shutdown._maybe_shutdown(eng2, t_1000)
+            did_norm = shutdown.execute_tick(eng2, t_1000)
         check("绕过 hardlock 后正常支路仍 fail-closed 拒关机且 0 崩溃",
               (v_norm.go, did_norm, len(poweroffs2), texts.plain(v_norm.reason)),
               (False, False, 0, []))
@@ -1421,10 +1421,10 @@ def _part_corrupt_db_engine_shutdown_lifecycle():
         check("_handle_alarm_hold_side_effects 坏库 0 崩溃",
               shutdown._handle_alarm_hold_side_effects(eng2, t_1000), False)
         with mock.patch.object(shutdown, "decide", lambda *_a, **_k: shutdown.Verdict(False, "debug", "调试模式开着，这一次关机跳过")):
-            check("_maybe_shutdown(debug) 坏库 0 崩溃", shutdown._maybe_shutdown(eng2, t_1000), False)
+            check("shutdown.execute_tick(debug) 坏库 0 崩溃", shutdown.execute_tick(eng2, t_1000), False)
         with mock.patch.object(shutdown, "decide", lambda *_a, **_k: shutdown.Verdict(True, "go", "本轮已处理完毕")):
-            check("_maybe_shutdown(普通 go + report_before_shutdown) 坏库 fail-closed 拒关机且 0 崩溃",
-                  (shutdown._maybe_shutdown(eng2, t_1000), len(poweroffs2)), (False, 0))
+            check("shutdown.execute_tick(普通 go + report_before_shutdown) 坏库 fail-closed 拒关机且 0 崩溃",
+                  (shutdown.execute_tick(eng2, t_1000), len(poweroffs2)), (False, 0))
 
         print("\n[4. 损坏 state.db：挂起事件 1075 取消关机时仍能干净进群推 1 句通知（0 崩溃）]")
         eng3, _sd3, sent3, _poweroffs3 = _mk_corrupt_env(
@@ -1438,7 +1438,7 @@ def _part_corrupt_db_engine_shutdown_lifecycle():
             '<EventData><Data Name="param1">PC</Data><Data Name="param2">PC\\User</Data></EventData></Event>'
         )
         with mock.patch.object(shutdown, "shutdown_event_xml", lambda *_a, **_k: [xml_1075]):
-            did_1075 = shutdown._maybe_shutdown(eng3, t_1000)
+            did_1075 = shutdown.execute_tick(eng3, t_1000)
         check("损坏 state.db 下 1075 取消关机照常进群推 1 句且重置 _shutdown_issued（0 崩溃）",
               (did_1075, eng3._shutdown_issued, len(sent3), sent3[0][0] if sent3 else ""),
               (False, False, 1, texts.SHUTDOWN_CANCELLED))
@@ -1450,8 +1450,8 @@ def _part_corrupt_db_engine_shutdown_lifecycle():
             boot_at=t_boot_am, shutdown_on=False, report_before=False, morning_done=False,
         )
         t_overdue = datetime(2026, 11, 29, 13, 30, tzinfo=SERVER_TZ)
-        shutdown._maybe_shutdown(eng4, t_overdue)
-        shutdown._maybe_shutdown(eng4, t_overdue + timedelta(minutes=1))
+        shutdown.execute_tick(eng4, t_overdue)
+        shutdown.execute_tick(eng4, t_overdue + timedelta(minutes=1))
         check("损坏 state.db 下班次超时告警准确推送 1 次且二轮内存去重不刷屏", len(sent4), 1)
         check("班次超时告警标题与正文全部过 texts.plain()",
               (texts.plain(sent4[0][0]), texts.plain(sent4[0][1])), ([], []))
@@ -1934,7 +1934,7 @@ def _part_claude_audit_regressions():
     with mock.patch.object(hardlock, "active", lambda *a, **k: True), \
             mock.patch("ark_relay.features.evidence.upload_daily_logs", lambda *a, **k: {"errors": []}):
         v_ok = shutdown.decide(eng_ok, t_cut)
-        did_ok = shutdown._maybe_shutdown(eng_ok, t_cut)
+        did_ok = shutdown.execute_tick(eng_ok, t_cut)
     check("健康库 08:30 GO_CUT：补发进度 1 次（mark=False）且软关机 1 次且记录 interim",
           (v_ok.code, did_ok, len(offs_ok), daily_ok, eng_ok.state.interim_sent("2026-11-29")),
           (hardlock.GO_CUT, True, 1, [False], True))
@@ -1943,7 +1943,7 @@ def _part_claude_audit_regressions():
     eng_empty, offs_empty, daily_empty = _build_cut_env(corrupt_db=False, has_ledger=False)
     with mock.patch.object(hardlock, "active", lambda *a, **k: True), \
             mock.patch("ark_relay.features.evidence.upload_daily_logs", lambda *a, **k: {"errors": []}):
-        did_empty = shutdown._maybe_shutdown(eng_empty, t_cut)
+        did_empty = shutdown.execute_tick(eng_empty, t_cut)
     check("健康库 08:30 GO_CUT（当日无记录）：0 次补发且软关机 1 次",
           (did_empty, len(offs_empty), daily_empty), (True, 1, []))
 
@@ -1952,15 +1952,15 @@ def _part_claude_audit_regressions():
     with mock.patch.object(hardlock, "active", lambda *a, **k: True), \
             mock.patch("ark_relay.features.evidence.upload_daily_logs", lambda *a, **k: {"errors": []}):
         v_bad = shutdown.decide(eng_bad, t_cut)
-        did_bad = shutdown._maybe_shutdown(eng_bad, t_cut)
+        did_bad = shutdown.execute_tick(eng_bad, t_cut)
     check("损坏库 08:30 GO_CUT：0 崩溃、跳过补发并直接软关机 1 次",
           (v_bad.code, did_bad, len(offs_bad), daily_bad), (hardlock.GO_CUT, True, 1, []))
 
-    # 1d. ShutdownExecutionFSM 真状态机替代验证（彻底删除 ShutdownRunner 与旧 6 个过程函数，engine 直调 execute_tick）
+    # 1d. ShutdownExecutionFSM 真状态机替代验证（彻底删除 ShutdownRunner、旧 _maybe_shutdown 壳与旧 6 个过程函数，engine 直调 execute_tick）
     from statemachine import StateMachine
-    for old_proc in ("ShutdownRunner", "_maybe_report_before_shutdown", "_expire_debug_for_shutdown",
-                     "_prune_evidence_before_shutdown", "_note_debug_skip",
-                     "_run_before_shutdown_hook", "_take_human_skip_if_armed"):
+    for old_proc in ("ShutdownRunner", "_maybe_shutdown", "_maybe_report_before_shutdown",
+                     "_expire_debug_for_shutdown", "_prune_evidence_before_shutdown",
+                     "_note_debug_skip", "_run_before_shutdown_hook", "_take_human_skip_if_armed"):
         check(f"旧过程式实现 {old_proc} 已随 ShutdownExecutionFSM 重构彻底拔除", hasattr(shutdown, old_proc), False)
     check("ShutdownExecutionFSM 继承 python-statemachine.StateMachine 且具备核心终态与拓扑通道",
           (issubclass(shutdown.ShutdownExecutionFSM, StateMachine),
@@ -2295,6 +2295,126 @@ def _part_claude_audit_regressions():
           (True, True, True, True, True))
 
 
+def _part_evidence_import_error_shutdown():
+    """⑩ evidence 模块导入失败（ImportError）绝不阻塞 08:30 GO_CUT 或正常关机（on_enter_staging import 在 try 内）。"""
+    import ark_relay.features as feats_pkg
+    from ark_relay.core import engine as engine_mod
+    from ark_relay.core.config import SERVER_TZ, Config
+    from ark_relay.core.ledger import State
+    from ark_relay.features import hardlock, shutdown
+
+    def _build_env(*, boot_at: datetime, ledger_entry: dict, mark_report: bool = False):
+        base = tmpdir("evidence-import-err-")
+        mas = base / "AUTO-MAS"
+        (mas / "config").mkdir(parents=True)
+        sd = base / "state"
+        sd.mkdir()
+        (mas / "config" / "QueueConfig.json").write_text(json.dumps({
+            "instances": [{"uid": "qa"}],
+            "qa": {
+                "Info": {"Name": "早班", "TimeEnabled": True, "AfterAccomplish": "NoAction"},
+                "SubConfigsInfo": {
+                    "TimeSet": {"t": {"Info": {"Enabled": True, "Time": "09:00"}}},
+                    "QueueItem": {"i": {"Info": {"ScriptId": "s1"}}},
+                },
+            },
+        }), encoding="utf-8")
+        (mas / "config" / "ScriptConfig.json").write_text(json.dumps({
+            "instances": [{"uid": "s1"}],
+            "s1": {
+                "Info": {"Name": "MAA", "Path": r"D:\MAA"},
+                "type": "MaaConfig",
+                "SubConfigsInfo": {"UserData": {"u1": {"Info": {"Name": "ark"}}}},
+            },
+        }), encoding="utf-8")
+        st = State(sd)
+        st.ledger_path("2026-11-29").write_text(json.dumps(ledger_entry) + "\n", encoding="utf-8")
+        if mark_report:
+            st.mark_report_sent("2026-11-29")
+        cfg = Config(
+            history_dir=base / "hist", state_dir=sd, automas_dir=mas,
+            shutdown_after_run=True, shutdown_min_uptime=600, report_before_shutdown=True,
+        )
+        offs: list[int] = []
+        eng = engine_mod.Engine(
+            cfg,
+            source=types.SimpleNamespace(fetch=lambda _s: []),
+            state=st,
+            notifier=types.SimpleNamespace(send=lambda *a, **k: []),
+        )
+        eng._pending_restored = True
+        eng._handled_any = True
+        eng._started_at = boot_at
+        eng._boot_time = lambda _n=None: boot_at
+        eng._scripts_running = lambda: False
+        eng._power_off = lambda: (offs.append(1), True)[1]
+        eng._abort_power_off = lambda: 0
+        eng.send_daily_now = lambda mark=True, label="": True
+        return eng, offs
+
+    def _run_with_broken_evidence(fn):
+        warns: list[str] = []
+
+        class _WarnCap(logging.Handler):
+            def emit(self, record):
+                if record.levelno == logging.WARNING:
+                    warns.append(record.getMessage())
+
+        wcap = _WarnCap()
+        had_attr = hasattr(feats_pkg, "evidence")
+        saved_attr = getattr(feats_pkg, "evidence", None)
+        if had_attr:
+            delattr(feats_pkg, "evidence")
+        shutdown.log.addHandler(wcap)
+        try:
+            with mock.patch.dict(sys.modules, {"ark_relay.features.evidence": None}), \
+                    mock.patch("ark_relay.features.collect_retry.maybe_run", lambda *a, **k: False):
+                return fn(), warns
+        finally:
+            shutdown.log.removeHandler(wcap)
+            if had_attr:
+                feats_pkg.evidence = saved_attr
+
+    print("[1. 08:30 GO_CUT：sys.modules['ark_relay.features.evidence']=None（ImportError）仍调用 _power_off]")
+    t_cut = datetime(2026, 11, 29, 8, 30, tzinfo=SERVER_TZ)
+    eng_cut, offs_cut = _build_env(
+        boot_at=datetime(2026, 11, 28, 21, 20, tzinfo=SERVER_TZ),
+        ledger_entry={
+            "script": "MAA", "user": "ark", "run_id": "2026-11-29/ark/MAA-03-00-00",
+            "started": datetime(2026, 11, 29, 3, 0, tzinfo=SERVER_TZ).isoformat(),
+            "finished": datetime(2026, 11, 29, 3, 40, tzinfo=SERVER_TZ).isoformat(),
+            "ok": True,
+        },
+    )
+    with mock.patch.object(hardlock, "active", lambda *a, **k: True):
+        v_cut = shutdown.decide(eng_cut, t_cut)
+        did_cut, warns_cut = _run_with_broken_evidence(lambda: shutdown.execute_tick(eng_cut, t_cut))
+    check("evidence 导入失败（ImportError）：08:30 GO_CUT 仍调用 _power_off 并记 WARNING",
+          (v_cut.code, did_cut, len(offs_cut),
+           any("关机前证据上传失败：" in m and "ModuleNotFoundError" in m for m in warns_cut)),
+          (hardlock.GO_CUT, True, 1, True))
+
+    print("\n[2. 正常早班结束：sys.modules['ark_relay.features.evidence']=None（ImportError）同样调用 _power_off]")
+    t_norm = datetime(2026, 11, 29, 9, 35, tzinfo=SERVER_TZ)
+    eng_norm, offs_norm = _build_env(
+        boot_at=datetime(2026, 11, 29, 8, 45, tzinfo=SERVER_TZ),
+        ledger_entry={
+            "script": "MAA", "user": "ark", "run_id": "2026-11-29/ark/MAA-09-00-00",
+            "started": datetime(2026, 11, 29, 9, 0, tzinfo=SERVER_TZ).isoformat(),
+            "finished": datetime(2026, 11, 29, 9, 20, tzinfo=SERVER_TZ).isoformat(),
+            "ok": True,
+        },
+        mark_report=True,
+    )
+    with mock.patch.object(hardlock, "active", lambda *a, **k: False):
+        v_norm = shutdown.decide(eng_norm, t_norm)
+        did_norm, warns_norm = _run_with_broken_evidence(lambda: shutdown.execute_tick(eng_norm, t_norm))
+    check("evidence 导入失败（ImportError）：正常关机仍调用 _power_off 并记 WARNING",
+          (v_norm.code, did_norm, len(offs_norm),
+           any("关机前证据上传失败：" in m and "ModuleNotFoundError" in m for m in warns_norm)),
+          ("go", True, 1, True))
+
+
 if __name__ == "__main__":
     sys.exit(run_parts([
         _part_wal_concurrency_and_migration,
@@ -2307,4 +2427,5 @@ if __name__ == "__main__":
         _part_corrupt_db_engine_shutdown_lifecycle,
         _part_kernel_lock_singleton_stress,
         _part_claude_audit_regressions,
+        _part_evidence_import_error_shutdown,
     ]))

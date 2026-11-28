@@ -2904,7 +2904,7 @@ def _part_dispatch_guard_test_debug():
     can_tag = "by_debug" in inspect.signature(modes.mark_shutdown_skipped).parameters
     check("debug mode's own skip is told apart from the mark's", can_tag, True)
     if can_tag:
-        modes.mark_shutdown_skipped(state, "2026-10-13:4", by_debug=True)   # shutdown._maybe_shutdown, verdict "debug"
+        modes.mark_shutdown_skipped(state, "2026-10-13:4", by_debug=True)   # shutdown.execute_tick / ShutdownExecutionFSM, verdict "debug"
         run(g.test_off)
         check("test-off: debug mode's own skip is cleared", modes.shutdown_skipped(state), "")
 

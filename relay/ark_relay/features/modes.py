@@ -92,7 +92,7 @@ def skip_armed(state_dir: Path) -> bool:
 
 The control for a **human**: the phone page and the desktop
     `中继关机开关.bat` both set it. It is a one-time mark, not a state, and it
-    carries no time. What happens to it (shutdown._maybe_shutdown, take_skip):
+    carries no time. What happens to it (shutdown.execute_tick / ShutdownExecutionFSM, take_skip):
 
 * It is spent at the first shutdown attempt that passes every gate, i.e.
       when a scheduled 早班/晚班 queue run has finished. Spending it records that

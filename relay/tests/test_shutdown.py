@@ -161,7 +161,7 @@ def _part_shutdown_main():
     E._last_round_manual = lambda now, entries: False
     E._unfinished_queues = lambda now, entries: []
 
-    # ShutdownFSM.n13_debug_active 与 _maybe_shutdown 均统一传入判定时钟 now，到期点按测试时钟写即可。
+    # ShutdownFSM.n13_debug_active 与 Engine._maybe_shutdown 均统一传入判定时钟 now，到期点按测试时钟写即可。
     store = StateStore(STATE)                    # 开关都在 state.db 的 modes 段
     def dbg_set(v): store.set("modes", "debug_until", v)
     def dbg_clear(): store.pop("modes", "debug_until")
@@ -600,15 +600,15 @@ def _part_shutdown_after_restart():
     _lg.setLevel(logging.DEBUG)              # INFO must reach the handler to be told from WARNING
     _lg.addHandler(grab)
     e._last_wait_note = ""
-    check("a shift that landed unseen -> stays on", shutdown._maybe_shutdown(e, at(17, 55)), False)
+    check("a shift that landed unseen -> stays on", shutdown.execute_tick(e, at(17, 55)), False)
     check("...and says so as a WARNING", [lv for lv, m in grab.got if shutdown.LANDING_UNSEEN in m], ["WARNING"])
-    shutdown._maybe_shutdown(e, at(17, 56))
+    shutdown.execute_tick(e, at(17, 56))
     check("once per change, not every tick", len([1 for _, m in grab.got if shutdown.LANDING_UNSEEN in m]), 1)
     BOOT[0] = None
-    shutdown._maybe_shutdown(e, at(17, 57))
+    shutdown.execute_tick(e, at(17, 57))
     check("boot time unreadable -> a WARNING", [lv for lv, m in grab.got if shutdown.BOOT_UNKNOWN in m], ["WARNING"])
     BOOT[0] = at(17, 30)                    # booted by hand after the runs: a person's state
-    shutdown._maybe_shutdown(e, at(17, 58))
+    shutdown.execute_tick(e, at(17, 58))
     check("a boot by hand stays INFO", grab.got[-1][0], "INFO")
     _lg.removeHandler(grab)
     _lg.setLevel(_lg_level)
@@ -641,7 +641,7 @@ def _part_shutdown_after_restart():
 
     _ul = shutdown.log
     _ul.addHandler(UpGrab())
-    shutdown._maybe_shutdown(e, at(17, 55))
+    shutdown.execute_tick(e, at(17, 55))
     check("the upload failure is logged once, a WARNING, not marked recovered",
           [(lv, keys) for lv, _, keys in up_logs], [("WARNING", [])])
     error_evidence.upload_daily_logs, collect_retry.maybe_run, e._power_off = _saved
@@ -946,7 +946,7 @@ def _part_shutdown_held_past_shift():
         shutil.rmtree(STATE / "makeup", ignore_errors=True)
 
     def tick(now):
-        shutdown._maybe_shutdown(e, now)
+        shutdown.execute_tick(e, now)
         return shutdown.decide(e, now)
 
     print("[2026-10-15: shift done, update / make-up held the power-off, then let go: stays on]")
@@ -993,7 +993,7 @@ def _part_shutdown_held_past_shift():
     print("\n[a plain morning: the shift finishes, nothing holds it -> powered off]")
     fresh()
     ledger(MORNING)
-    check("09:32 -> power-off issued", (shutdown._maybe_shutdown(e, at(9, 32)), powered), (True, [1]))
+    check("09:32 -> power-off issued", (shutdown.execute_tick(e, at(9, 32)), powered), (True, [1]))
 
     print("\n[make-up held it (no update), then the make-up landed: stays on]")
     fresh()
@@ -1020,7 +1020,7 @@ def _part_shutdown_held_past_shift():
     print("\n[why the machine went off: kept with the relay's power-off, carried on the last COS beat]")
     fresh()
     ledger(MORNING)
-    shutdown._maybe_shutdown(e, at(9, 32))
+    shutdown.execute_tick(e, at(9, 32))
     why = e.state.store.get("marks", "relay_poweroff_why") or {}
     check("the reason names the shift", "早班" in str(why.get("why")), True)
     check("…its time and when it finished", ("08:50" in str(why.get("why")), "09:31" in str(why.get("why"))), (True, True))
@@ -1252,14 +1252,14 @@ def _part_shutdown_notice():
 
     print("[debug mode eats this power-off: recorded, nothing pushed]")
     # decide() answers "debug" only at a real opportunity (after every other gate); that is
-    # tests/test_shutdown.py's job on a real engine. Here only what _maybe_shutdown does with it.
+    # tests/test_shutdown.py's job on a real engine. Here only what shutdown.execute_tick does with it.
     e = engine(CUTOFF)
     e.state.dir = tmpdir()
     e._last_wait_note = ""
     real_decide = shutdown.decide
     shutdown.decide = lambda eng, now: shutdown.Verdict(False, "debug", "调试模式开着，这一次关机跳过")
     try:
-        got = shutdown._maybe_shutdown(e, NIGHT)
+        got = shutdown.execute_tick(e, NIGHT)
     finally:
         shutdown.decide = real_decide
     check("debug: no power-off", got, False)
@@ -1277,7 +1277,7 @@ def _part_shutdown_notice():
     e._boot_time = lambda now: None; e._last_wait_note = ""
     _ew.mark_stopping()
     e.cfg.shutdown_after_run = True
-    shutdown._maybe_shutdown(e, NIGHT + timedelta(minutes=STUCK_MIN))
+    shutdown.execute_tick(e, NIGHT + timedelta(minutes=STUCK_MIN))
     check("没关下去：发出状态清掉", (e._shutdown_issued, e._shutdown_issued_at), (False, None))
     check("没关下去：errwatch 不再当成正在关机", _ew._stopping.is_set(), False)
     check("没关下去：群里照样推了一条", len(e.sent), 1)
@@ -1788,10 +1788,10 @@ def _part_shutdown_whitelist():
     check("the loop is woken at that moment (nothing else wakes it with AUTO-MAS silent)",
           [m for m, _ in shutdown.overdue_moments(e, at(9, 50))], [deadline])
     for now in (at(9, 50), deadline - timedelta(minutes=1)):
-        shutdown._maybe_shutdown(e, now)
+        shutdown.execute_tick(e, now)
     check(f"still within {limit}+{runwatch.OVERRUN_SLACK_MIN} min of 09:00: nothing pushed", e.notifier.sent, [])
     past = deadline + timedelta(minutes=1)
-    shutdown._maybe_shutdown(e, past)
+    shutdown.execute_tick(e, past)
     check("past it: exactly one alarm", len(e.notifier.sent), 1)
     title, body, alert = e.notifier.sent[0] if e.notifier.sent else ("", "", None)
     check("…sent as an alarm (group)", alert, True)
@@ -1806,17 +1806,17 @@ def _part_shutdown_whitelist():
     check("AUTO-MAS answers again a minute later, task unfinished: check_overrun does not push the same run",
           len(e.notifier.sent), 1)
     for later in (deadline + timedelta(minutes=2), deadline + timedelta(hours=3)):
-        shutdown._maybe_shutdown(e, later)
+        shutdown.execute_tick(e, later)
     check("re-checked later: still one push for this shift", len(e.notifier.sent), 1)
     check("…and no more wake-ups for it", shutdown.overdue_moments(e, deadline + timedelta(minutes=3)), [])
     e.state.store.pop("marks", f"alerted:{due:%Y-%m-%d}")
     handle._mark_alerted(e, f"{due:%Y-%m-%d}", "队列超时|早班|09:00")
     e.notifier.sent.clear()
-    shutdown._maybe_shutdown(e, deadline + timedelta(minutes=5))
+    shutdown.execute_tick(e, deadline + timedelta(minutes=5))
     check("the overrun alarm already went for this run: not pushed twice", e.notifier.sent, [])
     e.state.store.pop("marks", f"alerted:{due:%Y-%m-%d}")
     cfg.shutdown_after_run = False
-    shutdown._maybe_shutdown(e, deadline + timedelta(minutes=5))
+    shutdown.execute_tick(e, deadline + timedelta(minutes=5))
     check("the relay's power-off switched off: the fault is pushed all the same", len(e.notifier.sent), 1)
     cfg.shutdown_after_run = True
     e.state.store.pop("marks", f"alerted:{due:%Y-%m-%d}")

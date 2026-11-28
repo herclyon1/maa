@@ -6,7 +6,7 @@ Prints 「可以关」 and exits 0, or 「先别关」 with each reason and exit
 
 Why (2026-10-22, ledger #110): after a manual job we turned 调试模式 off and powered off by
 hand half a minute later. Debug mode had been holding the shutdown decision all day, and that
-decision starts the day's gathering retry before it powers off (shutdown._maybe_shutdown ->
+decision starts the day's gathering retry before it powers off (shutdown.execute_tick ->
 collect_retry.maybe_run). The retry started 2 s after debug mode went off and the hand
 power-off cut it; the relay found the cut-off retry at the evening boot, ran it again and the
 group got 「中继自己报错了」. With debug mode off the relay powers off by itself once its own

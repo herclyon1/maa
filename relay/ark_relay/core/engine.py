@@ -1348,7 +1348,7 @@ class Engine:
 
         True only when Windows accepted the command (exit code 0). A refusal (1190
         "a shutdown is already scheduled", no privilege) returns False, which sends
-        the caller (shutdown._maybe_shutdown) back to deciding on the next tick; the
+        the caller (shutdown.execute_tick / ShutdownExecutionFSM) back to deciding on the next tick; the
         ERROR line is the alarm (errwatch). The 「60 秒后关机」 line is written only
         after the command was accepted: machine checks #37/#38
         (machinechecks/system.py POWER_OFF) read it as proof the relay powered the
