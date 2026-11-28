@@ -1722,8 +1722,9 @@ def _c2_verify_uia_guards(desk, ctrl_cls, invoked, winproc):
           (desk.click_uia("更新游戏", focus="Games", uia=prefix_uia), invoked),
           (True, ["立即更新游戏"]))
 
-    # 中等隐患 2 回归：进程表 UNKNOWN 时，国产浏览器标题同样全部排除
+    # 中等隐患 2 / 三振重建回归：进程表 UNKNOWN 时，结构化窗口类、进程形态与严格标题后缀全覆盖且零误杀游戏标题
     winproc.find_by_name = lambda *_a, **_k: (winproc.ProcState.UNKNOWN, [])
+    winproc.snapshot = lambda: (winproc.ProcState.UNKNOWN, [])
     cn_browser_titles = (
         "鹰角网络 - 360安全浏览器 15.0",
         "鹰角网络 - 360极速浏览器X",
@@ -1740,6 +1741,9 @@ def _c2_verify_uia_guards(desk, ctrl_cls, invoked, winproc):
         "鹰角网络 - 联想浏览器",
         "鹰角网络 - 华为浏览器",
         "鹰角网络 - Cent Browser",
+        "鹰角网络 - Google Chrome",
+        "鹰角网络 - Microsoft Edge",
+        "鹰角网络 — Mozilla Firefox",
     )
     cn_hits = []
     for title in cn_browser_titles:
@@ -1749,7 +1753,43 @@ def _c2_verify_uia_guards(desk, ctrl_cls, invoked, winproc):
             ]))})
         if desk.click_uia("确定", focus="title:鹰角网络", uia=u_cn):
             cn_hits.append(title)
-    check("中等隐患 2：15 款国内外浏览器（含傲游/世界之窗/联想/华为/Cent）在 title: 模式下 0 次误点", cn_hits, [])
+    check("三振重建：18 款国内外浏览器在 title: 模式下 0 次误点", cn_hits, [])
+
+    # 结构化窗口类守卫：即便标题完全不含浏览器字样、进程表不可读，通用引擎窗类仍直接拦截
+    cls_hits = []
+    for cls_name in ("Chrome_WidgetWin_1", "Chrome_WidgetWin_0", "MozillaWindowClass", "IEFrame", "TheWorld_MainFrame"):
+        u_cls = type("_ClsUia", (), {"GetRootControl": staticmethod(
+            lambda cn=cls_name: ctrl_cls("Desktop", "PaneControl", children=[
+                ctrl_cls("鹰角活动页", "WindowControl", cname=cn, children=[ctrl_cls("确定", "ButtonControl", invoke=True)])
+            ]))})
+        if desk.click_uia("确定", focus="title:鹰角活动页", uia=u_cls):
+            cls_hits.append(cls_name)
+    check("结构化 OS 窗口类守卫拦截 Chromium/Gecko/Trident/TheWorld 窗类", cls_hits, [])
+
+    # 结构化进程名守卫：常见国内外浏览器可执行名一律拦截
+    exe_hits = []
+    for pname in ("360se", "qqbrowser.exe", "sogouexplorer", "quark", "baidubrowser",
+                  "2345explorer", "ucbrowser", "liebao", "maxthon", "theworld",
+                  "lenovobrowser", "huaweibrowser", "centbrowser.exe"):
+        u_exe = type("_ExeUia", (), {"GetRootControl": staticmethod(
+            lambda pn=pname: ctrl_cls("Desktop", "PaneControl", children=[
+                ctrl_cls("鹰角活动页", "WindowControl", pname=pn, children=[ctrl_cls("确定", "ButtonControl", invoke=True)])
+            ]))})
+        if desk.click_uia("确定", focus="title:鹰角活动页", uia=u_exe):
+            exe_hits.append(pname)
+    check("结构化进程形态守卫拦截 13 类国内外浏览器进程名", exe_hits, [])
+
+    # 零误杀校验：「终末地 - Edge of Dawn」「终末地 - Edge of Dawn 活动」「Browser 游戏中心」绝不误判为浏览器
+    game_allowed = []
+    for gtitle in ("终末地 - Edge of Dawn", "终末地 - Edge of Dawn 活动", "Browser 游戏中心"):
+        u_game = type("_GameUia", (), {"GetRootControl": staticmethod(
+            lambda gt=gtitle: ctrl_cls("Desktop", "PaneControl", children=[
+                ctrl_cls(gt, "WindowControl", children=[ctrl_cls("确定", "ButtonControl", invoke=True)])
+            ]))})
+        if desk.click_uia("确定", focus=f"title:{gtitle[:4]}", uia=u_game):
+            game_allowed.append(gtitle)
+    check("游戏/启动器标题（Edge of Dawn / Browser 游戏中心）不被误判为浏览器",
+          game_allowed, ["终末地 - Edge of Dawn", "终末地 - Edge of Dawn 活动", "Browser 游戏中心"])
 
 
 def _part_c2_desktop_lock():
@@ -1881,7 +1921,7 @@ def _part_c2_uia():
 
     class _Ctrl:
         def __init__(self, name, ctype, children=(), *, invoke=False, click=True,
-                     pname="", pid=0, enabled=True):
+                     pname="", pid=0, enabled=True, cname=""):
             self.Name = name
             self.ControlTypeName = ctype
             self._children = list(children)
@@ -1890,6 +1930,7 @@ def _part_c2_uia():
             self.ProcessName = pname
             self.ProcessId = pid
             self.IsEnabled = enabled
+            self.ClassName = cname
             self.BoundingRectangle = _Rect()
 
         def GetChildren(self):  # noqa: N802
@@ -1966,8 +2007,14 @@ def _part_c2_uia():
             hit.extend(fake_procs.get(str(n).lower(), []))
         return (winproc.ProcState.ALIVE, hit) if hit else (winproc.ProcState.GONE, [])
 
+    def fake_snapshot():
+        rows = [p for plist in fake_procs.values() for p in plist]
+        return (winproc.ProcState.ALIVE, rows)
+
     orig_find = winproc.find_by_name
+    orig_snap = winproc.snapshot
     winproc.find_by_name = fake_find_by_name
+    winproc.snapshot = fake_snapshot
     try:
         desk = D.Desktop(tmpdir("c2-uia-"))
         check("单窗口 COM 读 ProcessId 抛错不影响找到后续真 Games(PID 4101) 并点击「开始游戏」",
@@ -1996,6 +2043,7 @@ def _part_c2_uia():
               desk.click_uia("开始游戏", focus="Games", uia=_FakeUia), False)
     finally:
         winproc.find_by_name = orig_find
+        winproc.snapshot = orig_snap
 
 
 def _part_c2_wakepy_and_taskshots():

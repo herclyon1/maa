@@ -453,7 +453,7 @@ def _js_parser():
 
 
 def _decode_js_escapes(raw: str) -> str:
-    """解码 JS 字符串/静态模板串/标识符中的转义序列（支持 \\uHHHH、\\u{H...}、\\xHH 与续行符）。"""
+    """解码 JS 字符串/静态模板串/标识符中的转义序列（支持 \\uHHHH、UTF-16 代理对、\\u{H...}、\\xHH 与续行符）。"""
     if "\\" not in raw:
         return raw
 
@@ -470,7 +470,11 @@ def _decode_js_escapes(raw: str) -> str:
             return ""  # 反斜杠续行符 \\\n / \\\r\n
         return _JS_SIMPLE_ESCAPES.get(other, other)
 
-    return _JS_ESC_RE.sub(_rep, raw)
+    out = _JS_ESC_RE.sub(_rep, raw)
+    # 合并 UTF-16 代理对（如 \ud83d\ude00 -> 😀），孤立代理码安全替换为 U+FFFD，确保 UTF-8 编码永不抛错
+    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in out):
+        out = out.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    return out
 
 
 def _decode_js_string_node(node) -> "str | None":

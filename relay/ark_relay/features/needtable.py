@@ -197,7 +197,13 @@ _ALLOWED_DOMESTIC_DOMAINS = (
     "hycdn.cn",
     "prts.wiki",
     "cnb.cool",
-    "myqcloud.com",
+    # 腾讯云 COS 仅收窄至中国大陆地域，严禁放行硅谷/新加坡等海外地域桶
+    "cos.ap-shanghai.myqcloud.com",
+    "cos.ap-guangzhou.myqcloud.com",
+    "cos.ap-beijing.myqcloud.com",
+    "cos.ap-nanjing.myqcloud.com",
+    "cos.ap-chengdu.myqcloud.com",
+    "cos.ap-chongqing.myqcloud.com",
     "auto-mas.top",
     "mirrorchyan.com",
 )
@@ -240,15 +246,48 @@ def _matches_overseas_blocklist(host: str) -> bool:
     return any(tok in lbl for lbl in labels for tok in _FORBIDDEN_OVERSEAS_LABEL_TOKENS)
 
 
+_VALID_DOMESTIC_HOST_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
+)
+
+
+def _extract_clean_authority(raw: str) -> str:
+    """在解析主机名前截取 URL 原始 authority 段；含反斜杠、%2f/%5c 或任意百分号编码、@ 与控制字符一律拒收。"""
+    sep = raw.find("://")
+    if sep <= 0:
+        return ""
+    rest = raw[sep + 3 :]
+    end = len(rest)
+    for mark in ("/", "?", "#"):
+        idx = rest.find(mark)
+        if 0 <= idx < end:
+            end = idx
+    auth = rest[:end]
+    if not auth or "\\" in auth or "%" in auth or "@" in auth:
+        return ""
+    if any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in auth):
+        return ""
+    return auth
+
+
+def _decode_utf8_body(raw: bytes) -> str:
+    """将远端响应字节按 UTF-8 解码；遇到坏字节抛出纯中文 ValueError（通过 texts.plain() 门禁）。"""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("返回内容编码损坏，无法按文本解析") from exc
+
+
 def is_allowed_domestic_url(url: str) -> bool:
     """严格国内域名白名单校验（默认全拒）：仅允许 http/https 且主机名落在国内白名单或本机回环内。
 
-    - 拒绝非 http/https 协议、userinfo `@` 伪装、非法端口、全角句点等非 ASCII 字符与控制字符；
-    - 主机名统一转小写并去除尾部句点；
+    - 解析主机名前先核验原始 authority：拒绝反斜杠 `\\`、百分号编码 `%2f`/`%5c` 等、userinfo `@` 与控制字符；
+    - 拒绝非 http/https 协议、非法端口、全角句点等非 ASCII 字符与畸形主机名；
+    - 腾讯云 COS 仅放行中国大陆六大地域（上海/广州/北京/南京/成都/重庆），拒绝海外地域；
     - 叠加境外黑名单作纵深防御，未在白名单内的任意未知外部域一律判为不允许。
     """
     raw = str(url or "").strip()
-    if not raw:
+    if not raw or not _extract_clean_authority(raw):
         return False
     try:
         parts = urllib.parse.urlsplit(raw)
@@ -266,6 +305,8 @@ def is_allowed_domestic_url(url: str) -> bool:
         return False
     if host in _ALLOWED_DOMESTIC_LOOPBACK:
         return True
+    if not _VALID_DOMESTIC_HOST_RE.fullmatch(host):
+        return False
     return any(host == dom or host.endswith("." + dom) for dom in _ALLOWED_DOMESTIC_DOMAINS)
 
 
@@ -280,7 +321,7 @@ def _is_forbidden_overseas(url: str) -> bool:
 def _is_offline_mock_stub_url(url: str) -> bool:
     """仅当单测已替换 urllib.request.urlopen 时，放行离线单测占位地址（如 *.invalid 或单标签桩名）。"""
     raw = str(url or "").strip()
-    if not raw:
+    if not raw or not _extract_clean_authority(raw):
         return False
     try:
         parts = urllib.parse.urlsplit(raw)
@@ -660,7 +701,7 @@ class RulesSource:
                 raise
             if raw[:2] == b"\x1f\x8b":
                 raw = gzip.decompress(raw)
-            return json.loads(raw.decode("utf-8"))
+            return json.loads(_decode_utf8_body(raw))
 
         d = _retry(once)
         if d.get("code") not in (0, None):
@@ -756,7 +797,7 @@ class RulesSource:
             def once():
                 req = urllib.request.Request(raw_url, headers={"User-Agent": "ark-need-table"})
                 with open_domestic_url(req, timeout=30, opener=urllib.request.urlopen) as r:
-                    return loads(r.read().decode("utf-8"))
+                    return loads(_decode_utf8_body(r.read()))
 
             data = _retry(once, tries=2)
 
@@ -774,7 +815,7 @@ class RulesSource:
         name, rel = what
         if name in self._memo:
             return self._memo[name]
-        from ark_relay.core.mastercfg import _strip_jsonc  # noqa: PLC0415 - only this read needs it
+        from ark_relay.core.mastercfg import _jsonc  # noqa: PLC0415 - only this read needs it
         if self.offline is not None:
             self.maaend_from[name] = "保存的应答"
             return self.get_url(name, "")
@@ -784,7 +825,7 @@ class RulesSource:
             raise FileNotFoundError(
                 f"本机 MaaEnd 目录未配置或缺少文件 {rel}（maaend_dir={md!r}），不再绕 GitHub 拉取"
             )
-        data = json.loads(_strip_jsonc(f.read_text(encoding="utf-8")))
+        data = _jsonc(f)
         data = trim(data) if trim else data
         self._store(name, data)
         self._memo[name] = data

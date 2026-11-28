@@ -354,6 +354,17 @@ def _part_mastercfg_jsonc_strings():
                 repr(got_plain))
         require("a JSONC file is walked and reads back", len(walked) == 1 and got_jsonc == {"a": False, "b": [1, 2]},
                 repr(got_jsonc))
+        # 热路径缓存命中：同文件复读不重走 json5，且返回独立字典；文件内容变更后自动失效重读
+        got_jsonc["b"].append(99)
+        got_jsonc_cached = mastercfg._jsonc(jsonc)
+        require("JSONC 缓存命中不重走 json5 且返回独立副本",
+                len(walked) == 1 and got_jsonc_cached == {"a": False, "b": [1, 2]},
+                f"walked={len(walked)} got={got_jsonc_cached!r}")
+        jsonc.write_text('{"a": true, // 已改盘\n "b": [3, 4, ], }', encoding="utf-8")
+        got_jsonc_updated = mastercfg._jsonc(jsonc)
+        require("JSONC 文件改盘后缓存自动失效并读回新值",
+                len(walked) == 2 and got_jsonc_updated == {"a": True, "b": [3, 4]},
+                f"walked={len(walked)} got={got_jsonc_updated!r}")
         files = sorted(FX.rglob("*.json"))
         same = [f.name for f in files if mastercfg._jsonc(f) == json.loads(real_strip(f.read_text(encoding="utf-8")))]
         require("every fixture definition reads the same as through the walker", len(same) == len(files) > 0,
@@ -4900,9 +4911,9 @@ def _part_c2_ruamel_yaml_roundtrip():
         a1 = sp.read_bytes().decode("utf-8")
         d1 = line_diffs(b0, a1)
         bare_lf1 = len(a1.replace("\r\n", "").split("\n")) - 1
-        check("_set_stage 成功且精准单行 diff（保留行内注释与对齐）",
+        check("_set_stage 成功且精准单行 diff（保留行内注释与原多空格间距）",
               (ok1, len(d1), d1[0][1].strip() if d1 else "", d1[0][2].strip() if d1 else "", bare_lf1),
-              (True, 1, "Stage: 1-7  # 当前刷取关卡", "Stage: TO-5 # 当前刷取关卡", 0))
+              (True, 1, "Stage: 1-7  # 当前刷取关卡", "Stage: TO-5  # 当前刷取关卡", 0))
         check("注释、users: 键名、LauncherPath: null 与 StaminaPipelineBackup 嵌套 JSON 完整无损",
               ("# AUTO-MAS v5.10 scripts config (preserve comment)\r\n" in a1,
                "    users:\r\n" in a1,
@@ -4954,18 +4965,18 @@ def _part_c2_ruamel_yaml_roundtrip():
             "      - a\r\n"
             "      - b\r\n"
         )
-        mixed_out = commands._yaml_set_unique_scalar(mixed_yml, "Stage", "TO-5")
+        mixed_out = commands._yaml_replace_scalar_by_lc(mixed_yml, "Stage", "TO-5")
         mixed_diffs = line_diffs(mixed_yml, mixed_out)
-        check("BOM + ~/空值/null 三种空写法 + 6 格列表缩进 + CRLF 全部无损，仅改 Stage 一行",
+        check("BOM + ~/空值/null 三种空写法 + 6 格列表缩进 + 多空格注释 + CRLF 全部无损，仅改 Stage 一行",
               (mixed_out.startswith("\ufeff"),
                len(mixed_diffs),
-               "TO-5" in mixed_diffs[0][2] if mixed_diffs else False,
+               mixed_diffs[0][2] if mixed_diffs else "",
                "      Note: ~\r\n" in mixed_out,
                "      Empty:\r\n" in mixed_out,
                "      Tag: null\r\n" in mixed_out,
                "      - a\r\n      - b\r\n" in mixed_out,
                "\n" not in mixed_out.replace("\r\n", "")),
-              (True, 1, True, True, True, True, True, True))
+              (True, 1, '      Stage: "TO-5"   # 关卡\r\n', True, True, True, True, True))
 
         # 端到端 _set_stage 写回带 UTF-8 BOM 的 scripts.yaml，BOM 与原有内容均完整保留
         bom_v510 = "\ufeff" + SCRIPTS_V510_CRLF
@@ -4980,28 +4991,36 @@ def _part_c2_ruamel_yaml_roundtrip():
         # 同一映射出现重复键时 ruamel.yaml 拒绝解析（不静默覆盖）
         dup_key_rejected = False
         try:
-            commands._yaml_set_unique_scalar("a:\n  Stage: 1-7\n  Stage: CE-6\n", "Stage", "TO-5")
+            commands._yaml_replace_scalar_by_lc("a:\n  Stage: 1-7\n  Stage: CE-6\n", "Stage", "TO-5")
         except Exception:  # noqa: BLE001
             dup_key_rejected = True
         check("同一映射出现重复键直接拒改", dup_key_rejected, True)
 
-        # 低 3 / 低隐患 2 回归：列表裸 `-`、流式 `{x: , y: ~}`、列表首键 `- Stage: 1`、块标量 `Stage: |` 与流式 `{Stage: 1, x: }` 全保真
+        # Y1-Y4 回归：列表裸 `-`、流式 `{x: , y: ~}`、列表首键 `- Stage: 1`、块标量 `Stage: |`/`>` 与流式 `{Stage: 1, x: }` 全保真
         l3_in = "a:\n  Stage: 1\n  L:\n  -\n  O: {x: , y: ~}\n"
-        l3_out = commands._yaml_set_unique_scalar(l3_in, "Stage", "2")
+        l3_out = commands._yaml_replace_scalar_by_lc(l3_in, "Stage", "2")
         check("低 3 回归：裸 `-` 与流式空值 `{x: , y: ~}` 逐字节无损",
               l3_out, "a:\n  Stage: '2'\n  L:\n  -\n  O: {x: , y: ~}\n")
         list_first_in = "items:\n  - Stage: 1\n    L:\n    -\n    O: {x: , y: ~}\n"
-        check("低隐患 2 回归：列表项首键 `- Stage: 1` 精准拼回，其余 `-` 与 `{x: , y: ~}` 无损",
-              commands._yaml_set_unique_scalar(list_first_in, "Stage", "2"),
+        check("Y1 回归：列表项首键 `- Stage: 1` 定点替换，其余 `-` 与 `{x: , y: ~}` 逐字节无损",
+              commands._yaml_replace_scalar_by_lc(list_first_in, "Stage", "2"),
               "items:\n  - Stage: '2'\n    L:\n    -\n    O: {x: , y: ~}\n")
-        block_in = "a:\n  Stage: |\n    1-7\n  L:\n  -\n  O: {x: , y: ~}\n"
-        check("低隐患 2 回归：块标量 `Stage: |` 精准替换为单行，其余 `-` 与 `{x: , y: ~}` 无损",
-              commands._yaml_set_unique_scalar(block_in, "Stage", "TO-5"),
+        block_lit_in = "a:\n  Stage: |\n    1-7\n  L:\n  -\n  O: {x: , y: ~}\n"
+        check("Y2 回归：块标量 `Stage: |` 定点替换为单行，其余 `-` 与 `{x: , y: ~}` 逐字节无损",
+              commands._yaml_replace_scalar_by_lc(block_lit_in, "Stage", "TO-5"),
+              "a:\n  Stage: TO-5\n  L:\n  -\n  O: {x: , y: ~}\n")
+        block_fold_in = "a:\n  Stage: >\n    1-7\n  L:\n  -\n  O: {x: , y: ~}\n"
+        check("Y3 回归：折叠块标量 `Stage: >` 定点替换为单行，其余 `-` 与 `{x: , y: ~}` 逐字节无损",
+              commands._yaml_replace_scalar_by_lc(block_fold_in, "Stage", "TO-5"),
               "a:\n  Stage: TO-5\n  L:\n  -\n  O: {x: , y: ~}\n")
         flow_in = "a:\n  O: {Stage: 1, x: }\n"
-        check("低隐患 2 回归：流式映射 `{Stage: 1, x: }` 仅替换 Stage 值，保留空值 `x: `",
-              commands._yaml_set_unique_scalar(flow_in, "Stage", "2"),
+        check("Y4 回归：流式映射 `{Stage: 1, x: }` 仅替换 Stage 值，保留空值 `x: `",
+              commands._yaml_replace_scalar_by_lc(flow_in, "Stage", "2"),
               "a:\n  O: {Stage: '2', x: }\n")
+        empty_in = "a:\n  Stage:\n  L:\n  -\n"
+        check("空标量 `Stage:` 定点写入，不伤后续行",
+              commands._yaml_replace_scalar_by_lc(empty_in, "Stage", "TO-5"),
+              "a:\n  Stage: TO-5\n  L:\n  -\n")
     finally:
         commands._backend_scripts = orig_backend
         commands._stage_refusal = orig_refusal

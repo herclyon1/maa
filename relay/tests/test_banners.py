@@ -5025,6 +5025,18 @@ def _part_c2_wuwa_3door_and_yituliu_domestic():
     check(f"低 2 回归：8000 个未闭合正则起点线性时间完成（实测 {elapsed_l2:.3f}s < 0.2s）",
           elapsed_l2 < 0.2, True)
 
+    # 回归：UTF-16 代理对（emoji / 扩展区生僻字）合并为合法 Unicode，孤立代理码替换为 U+FFFD，UTF-8 编码绝不抛错
+    surr_js = (
+        r'x=[{name:"\ud83d\ude00甲",startDate:"2027-03-04"},'
+        r'{name:"\ud842\udfb7乙",startDate:"2027-03-05"},'
+        r'{name:"\ud83d丙\ude00",startDate:"2027-03-06"}]'
+    )
+    surr_names = [r[0] for r in _b.parse_ak_schedule(surr_js)]
+    surr_utf8_ok = all(isinstance(s.encode("utf-8"), bytes) for s in surr_names)
+    check("UTF-16 代理对正确解为 emoji/生僻字、孤立代理码替换且全量可 UTF-8 编码",
+          (surr_names, surr_utf8_ok),
+          (["😀甲", "𠮷乙", "\ufffd丙\ufffd"], True))
+
     # 硬伤 1b 回归：官网正文 <img> 严拒 GitHub/jsDelivr/非库洛外链
     check("官网 _site_images 严拒 GitHub / jsDelivr / 代理图片外链",
           wuwa._site_images(

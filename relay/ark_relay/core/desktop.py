@@ -1004,40 +1004,43 @@ class Desktop:
 
 
 _UIA_MAX_NODES = 500
-# 国内外常见浏览器可执行名与标题特征：UIA 按 title: 查找时一律跳过，避免误点网页标签页
-_UIA_BROWSER_EXES = (
-    "chrome.exe",
-    "chromium.exe",
-    "msedge.exe",
-    "firefox.exe",
-    "brave.exe",
-    "opera.exe",
-    "vivaldi.exe",
-    "iexplore.exe",
-    "360se.exe",
-    "360chrome.exe",
-    "360chromex.exe",
-    "qqbrowser.exe",
-    "sogouexplorer.exe",
-    "quark.exe",
-    "baidubrowser.exe",
-    "2345explorer.exe",
-    "ucbrowser.exe",
-    "liebao.exe",
-    "maxthon.exe",
-    "centbrowser.exe",
-    "theworld.exe",
-    "lenovobrowser.exe",
-    "huaweibrowser.exe",
+# [3STRIKE-REBUILD] 结构化浏览器识别规则：
+# 1) 优先按 Windows 通用浏览器引擎窗口类（Chromium/Gecko/Trident 及主流壳窗类）判定；
+# 2) 其次按进程可执行路径/内核 DLL/通用命名形态判定；
+# 3) 仅在缺失 ClassName（如合成替身）时按严格浏览器后缀标题规则兜底，绝不误伤游戏标题。
+_BROWSER_CLASS_EXACT = frozenset({
+    "mozillawindowclass",  # Gecko / Firefox 通用顶层窗口类
+    "ieframe",             # Trident / IE 通用顶层窗口类
+})
+_BROWSER_CLASS_PREFIXES = (
+    "chrome_widgetwin_",     # Chromium/Blink 通用窗口类（覆盖 Chrome/Edge/360/QQ/搜狗/夸克/百度/2345/UC/猎豹/傲游/联想/华为/Cent/Brave/Opera/Vivaldi）
+    "qqbrowser_widgetwin_",  # QQ 浏览器定制 Chromium 窗口类
+    "360se",                 # 360 安全浏览器壳窗口类（如 360se6_Frame）
+    "se_sogouexplorer",      # 搜狗高速浏览器壳窗口类
+    "maxthon",               # 傲游壳窗口类
+    "theworld",              # 世界之窗壳窗口类
 )
-_UIA_BROWSER_STEMS = frozenset(exe.removesuffix(".exe") for exe in _UIA_BROWSER_EXES)
-_UIA_BROWSER_TITLE_RE = re.compile(
-    r"(?:浏览器|\bbrowser\b|"
-    r"[-—–|]\s*(?:google\s+chrome|chrome|chromium|microsoft\s*\u200b?\s*edge|edge|"
-    r"mozilla\s+firefox|firefox|brave|opera|vivaldi|maxthon|cent|theworld|"
-    r"傲游|世界之窗|夸克|2345)(?=\s|$|[\d.(（\-—])|"
-    r"^(?:google\s+chrome|chromium|microsoft\s*\u200b?\s*edge|mozilla\s+firefox|"
-    r"brave|maxthon|傲游|世界之窗|夸克)$)",
+_BROWSER_ENGINE_DLLS = ("chrome_elf.dll", "msedge_elf.dll", "xul.dll")
+_BROWSER_ENGINE_STEMS = frozenset({
+    "chrome", "chromium", "msedge", "firefox", "iexplore",
+    "brave", "opera", "vivaldi", "maxthon", "theworld", "quark", "liebao",
+})
+_BROWSER_DIR_NAMES = frozenset({
+    "chrome", "chromium", "edge", "firefox", "brave-browser", "opera", "vivaldi",
+    "maxthon", "theworld", "quark", "liebao", "sogouexplorer", "2345explorer", "360se6", "360chrome",
+})
+_BROWSER_TITLE_SUFFIX_RE = re.compile(
+    r"(?:"
+    r"浏览器"
+    r"|\bbrowser(?:\s+v?[\d.]+)?$"
+    r"|(?:[-—–|]\s*|^)(?:"
+    r"google\s+chrome|chrome|chromium"
+    r"|microsoft\s*\u200b?\s*edge(?:\s*[-—–|]\s*\S+)*|edge"
+    r"|mozilla\s+firefox|firefox"
+    r"|brave|opera|vivaldi|maxthon|cent(?:\s+browser)?|theworld"
+    r"|傲游|世界之窗|夸克"
+    r")(?:\s*(?:v?[\d.]+|[（(][^）)]*[）)]))?$"
+    r")",
     re.I,
 )
 _UIA_PUNCT_RE = re.compile(r"[\s\u3000·•.,，。!！?？:：;；…()（）\[\]【】「」『』<>《》\"'`]+")
@@ -1047,15 +1050,15 @@ _UIA_REJECT_TOKENS = (
 )
 
 
-def _uia_browser_pids() -> set[int]:
-    """查询当前在跑的常见浏览器 PID 集合，供显式 title: 窗口定位排除浏览器。"""
+def _uia_pid_map() -> dict[int, winproc.ProcInfo]:
+    """通过 winproc.snapshot() 抓取当前活跃进程 PID -> ProcInfo 映射，供结构化浏览器身份核验。"""
     try:
-        state, infos = winproc.find_by_name(_UIA_BROWSER_EXES)
+        state, infos = winproc.snapshot()
         if state is winproc.ProcState.ALIVE:
-            return {int(p.pid) for p in infos if int(p.pid) > 0}
-    except Exception:  # noqa: BLE001 - 进程表暂不可读时仍保留进程名与标题后缀兜底过滤
+            return {int(p.pid): p for p in infos if int(p.pid) > 0}
+    except Exception:  # noqa: BLE001 - 进程表暂不可读时仍保留窗口类/进程名/标题判定
         pass
-    return set()
+    return {}
 
 
 def _uia_win_pid(win) -> int:
@@ -1074,23 +1077,68 @@ def _uia_win_str(win, attr: str) -> str:
         return ""
 
 
-def _uia_is_browser_window(win, browser_pids: set[int]) -> bool:
-    """判断一个 UIA 顶层窗口是否属于浏览器（PID、ProcessName、标题特征三重识别）。"""
+def _is_browser_stem(stem: str) -> bool:
+    """按内核可执行名与通用命名形态判定进程主干是否属于浏览器（覆盖任意 *browser / *explorer / 360*）。"""
+    if not stem or stem == "explorer":
+        return False
+    return (
+        stem in _BROWSER_ENGINE_STEMS
+        or "browser" in stem
+        or stem.endswith("explorer")
+        or stem.startswith(("360se", "360chrome"))
+    )
+
+
+def _is_browser_exe(proc_name: str, exe_path: str = "") -> bool:
+    """按进程可执行名、安装目录结构与同目录浏览器引擎库综合识别浏览器进程。"""
+    if exe_path:
+        try:
+            parent = Path(exe_path).parent
+            if parent.is_dir() and any((parent / dll).is_file() for dll in _BROWSER_ENGINE_DLLS):
+                return True
+        except OSError:
+            pass
+    stem = proc_name.strip().lower().removesuffix(".exe")
+    if not stem and exe_path:
+        stem = exe_path.replace("/", "\\").rsplit("\\", 1)[-1].lower().removesuffix(".exe")
+    if _is_browser_stem(stem):
+        return True
+    if exe_path:
+        dir_parts = [seg.lower() for seg in exe_path.replace("/", "\\").split("\\")[:-1] if seg]
+        if any("browser" in seg or seg in _BROWSER_DIR_NAMES for seg in dir_parts):
+            return True
+    return False
+
+
+def _is_browser_window(win, pid_map: dict[int, winproc.ProcInfo]) -> bool:
+    """[3STRIKE-REBUILD] 结构化浏览器窗口守卫：先查 OS 窗口类与实时进程身份，缺省窗口类时再查标题后缀。"""
+    cls_name = _uia_win_str(win, "ClassName").lower()
+    if cls_name and (
+        cls_name in _BROWSER_CLASS_EXACT
+        or any(cls_name.startswith(pref) for pref in _BROWSER_CLASS_PREFIXES)
+    ):
+        return True
+
     pid = _uia_win_pid(win)
-    if pid > 0 and pid in browser_pids:
+    info = pid_map.get(pid) if pid > 0 else None
+    pname = _uia_win_str(win, "ProcessName")
+    exe_path = info.exe if info is not None else ""
+    if info is not None and not pname:
+        pname = info.name
+    if _is_browser_exe(pname, exe_path):
         return True
-    pname = _uia_win_str(win, "ProcessName").lower().removesuffix(".exe")
-    if pname and pname in _UIA_BROWSER_STEMS:
-        return True
-    wname = _uia_win_str(win, "Name")
-    return bool(wname and _UIA_BROWSER_TITLE_RE.search(wname))
+
+    if not cls_name:
+        wname = _uia_win_str(win, "Name")
+        return bool(wname and _BROWSER_TITLE_SUFFIX_RE.search(wname))
+    return False
 
 
 def _uia_find_window(uia, focus: str | None):
     """在 UIA 顶层窗口里按 focus（'title:标题子串' 或进程名）定位目标窗口，找不到严格返回 None。
 
     安全红线（fail-closed）：
-    1. 显式 `title:` 匹配自动跳过国内外常见浏览器进程与浏览器窗口，绝不点进网页标签页；
+    1. 显式 `title:` 匹配经结构化浏览器守卫（OS 窗口类 + 实时进程 exe 身份 + 严格标题后缀）跳过浏览器，绝不点进网页标签页；
     2. 按进程名定位时严格通过原生 winproc 查询真实在跑 PID：目标进程未运行或拿不到 PID 一律返回 None，
        绝不退回宽泛窗口标题子串去误点标题恰好含进程名的浏览器窗口；
     3. 单个损坏/关闭中窗口读取 COM 属性失败只跳过该窗口，绝不中断后续真窗口查找。
@@ -1104,9 +1152,9 @@ def _uia_find_window(uia, focus: str | None):
         want = focus[6:]
         if not want:
             return None
-        browser_pids = _uia_browser_pids()
+        pid_map = _uia_pid_map()
         for w in children:
-            if _uia_is_browser_window(w, browser_pids):
+            if _is_browser_window(w, pid_map):
                 continue
             if want in _uia_win_str(w, "Name"):
                 return w

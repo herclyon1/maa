@@ -153,13 +153,15 @@ def _part_needtable_local_and_no_github():
                 plain_errs.extend(_texts.plain(str(exc)))
         check("20 类海外/未知代理/伪装 URL 全部触发 ForbiddenOverseasError、纯中文报错且 0 外网请求",
               (rejected, plain_errs, net_calls), (len(bad_urls), [], []))
-        check("严格国内白名单：官方国内域与本机回环放行，未知外部域默认拒绝",
+        check("严格国内白名单：官方国内域与本机回环放行，未知外部域/海外 COS/畸形主机默认拒绝",
               ([nt.is_allowed_domestic_url(u) for u in (
                   "https://ark.yituliu.cn/assets/main.js",
                   "https://zonai.skland.com/web/v1/wiki/item/catalog",
                   "https://media-cdn-mingchao.kurogame.com/a.png",
                   "https://prts.wiki/api.php",
                   "https://fp-it.portal101.cn/deviceprofile/v4",
+                  "https://b-1250000000.cos.ap-shanghai.myqcloud.com/a.json",
+                  "https://b-1250000000.cos.ap-guangzhou.myqcloud.com/a.json",
                   "http://127.0.0.1:8080/ok",
               )],
                [nt._is_forbidden_overseas(u) for u in (
@@ -167,8 +169,15 @@ def _part_needtable_local_and_no_github():
                    "https://github.com.cn/a.json",
                    "https://github.moeyy.xyz/a.json",
                    "ftp://ark.yituliu.cn/a.json",
+                   "https://x-125.cos.na-siliconvalley.myqcloud.com/a.json",
+                   "https://anyone-1250000000.cos.ap-singapore.myqcloud.com/a.json",
+                   "https://x-125.cos.ap-hongkong.myqcloud.com/a.json",
+                   "https://evil.myqcloud.com/a.json",
+                   r"https://evil.com\.yituliu.cn/x",
+                   "https://evil.com%2f.yituliu.cn/x",
+                   "https://evil.com%5c.yituliu.cn/x",
                )]),
-              ([True, True, True, True, True, True], [True, True, True, True]))
+              ([True] * 8, [True] * 11))
     finally:
         nt.urllib.request.urlopen = real_urlopen
 
@@ -185,7 +194,12 @@ def _part_needtable_redirect_guard():
         "/r303": (303, "https://gh-proxy.com/https://github.com/a/b.json", b""),
         "/r307": (307, "//RAW.GitHubUserContent.com/a/b.json", b""),
         "/r308": (308, "https://github.com:443/a/b.json", b""),
+        "/rcos_us": (302, "https://x-125.cos.na-siliconvalley.myqcloud.com/a.json", b""),
+        "/rcos_sg": (307, "https://anyone-1250000000.cos.ap-singapore.myqcloud.com/a.json", b""),
+        "/rmal_bs": (302, r"https://evil.com\.yituliu.cn/x", b""),
+        "/rmal_pct": (302, "https://evil.com%2f.yituliu.cn/x", b""),
         "/hop1": (302, "/r302", b""),
+        "/bad_utf8": (200, "", b"\xff\xfe\x80\x81bad"),
         "/ok_redir": (302, "/ok_final", b""),
         "/ok_final": (200, "", b'{"ok": true}'),
     }
@@ -231,14 +245,31 @@ def _part_needtable_redirect_guard():
         src.maaend_dir, src.state_dir = None, None
 
         blocked = []
-        for path in ("/r301", "/r302", "/r303", "/r307", "/r308", "/hop1"):
+        block_paths = ("/r301", "/r302", "/r303", "/r307", "/r308", "/rcos_us", "/rcos_sg", "/rmal_bs", "/rmal_pct", "/hop1")
+        for path in block_paths:
             try:
                 src.get_url(f"redir-{path}", f"http://127.0.0.1:{srv.server_port}{path}")
             except nt.ForbiddenOverseasError:
                 blocked.append(path)
-        check("301/302/303/307/308 及两跳海外重定向全部被拦截且 0 次代理 CONNECT",
+        check("301/302/303/307/308 及海外 COS/畸形主机/两跳重定向全部被拦截且 0 次代理 CONNECT",
               (blocked, proxy_connects),
-              (["/r301", "/r302", "/r303", "/r307", "/r308", "/hop1"], []))
+              (list(block_paths), []))
+
+        # 非 UTF-8 响应正文抛出纯中文异常（texts.plain() == []）
+        from ark_relay.core import texts as _texts  # noqa: PLC0415
+
+        real_sleep = nt.time.sleep
+        nt.time.sleep = lambda _s: None
+        bad_utf8_err = ""
+        try:
+            src.get_url("bad-utf8", f"http://127.0.0.1:{srv.server_port}/bad_utf8")
+        except ValueError as exc:
+            bad_utf8_err = str(exc)
+        finally:
+            nt.time.sleep = real_sleep
+        check("非 UTF-8 响应正文抛出纯中文异常且通过人话门禁",
+              (bool(bad_utf8_err), _texts.plain(bad_utf8_err)),
+              (True, []))
 
         ok_data = src.get_url("redir-ok", f"http://127.0.0.1:{srv.server_port}/ok_redir")
         check("合法本地/国内 302 重定向照常通过", ok_data, {"ok": True})
