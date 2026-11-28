@@ -6561,7 +6561,7 @@ def _part_wire_audit_final_race_and_hazards():  # noqa: C901
                     recs5.append(record.getMessage())
 
         wh5 = _WarnCap(logging.WARNING)
-        logging.getLogger("ark").addHandler(wh5)
+        wire.log.addHandler(wh5)
         try:
             c5 = _RaceCos()
             for i in range(50):
@@ -6570,7 +6570,7 @@ def _part_wire_audit_final_race_and_hazards():  # noqa: C901
                 ).encode("utf-8")
             out5, _, err5 = wire.fetch_cos_cmds(c5, PIN, set(), now=NOW, auto_delete=False)
         finally:
-            logging.getLogger("ark").removeHandler(wh5)
+            wire.log.removeHandler(wh5)
         check("P4：50 个错 PIN 对象全部删净且只产生 1 条纯中文汇总 WARNING",
               (err5, out5, len(c5.o), len(recs5), texts.plain(recs5[0]) if recs5 else ["missing"]),
               ("", [], 0, 1, []))
@@ -6744,5 +6744,261 @@ def _part_wire_audit_final_race_and_hazards():  # noqa: C901
         phone.urllib = saved_urllib
 
 
+def _part_d2_signoff_fixes():
+    """终审 3 项整改实测：msgspec 拒 1e400 溢出全链路、OrderLedger 远未来防毒化与容错、order-now.sh ElementTree 顶层 409 与中文拒发。"""
+    import base64
+    import gzip
+    import json
+    import logging
+    import os
+    import time
+    import types
+    import urllib.error
+    import urllib.request
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from ark_relay.core import statestore as ss, texts
+    from ark_relay.features.phone_parts import channel, order_ledger, wire
+
+    PIN = "9527"
+    NOW = int(time.time())
+
+    class _Empty:
+        def read(self):
+            return b""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    class _MemCos:
+        def __init__(self):
+            self.o: dict[str, bytes] = {}
+
+        def list_objects(self, prefix, timeout=8):
+            return [k for k in self.o if k.startswith(prefix)]
+
+        def get_object(self, key, timeout=8):
+            return self.o.get(key)
+
+        def delete_object(self, key, timeout=8):
+            self.o.pop(key, None)
+
+    def _env(ts, cid, body):
+        return json.dumps({"v": 1, "kind": "cmd", "pin": PIN, "ts": ts, "cmd_id": cid, "body": body}, ensure_ascii=False)
+
+    def _line(mid, ts, raw):
+        return json.dumps({"id": mid, "time": ts, "event": "message", "message": raw})
+
+    def _master(v):
+        return {"action": "set_master", "confirmed": True, "game": "MAA", "path": "关卡", "value": v}
+
+    def _wrap_deep(tok, depth):
+        s = tok
+        for i in range(depth):
+            s = f"[{s}]" if i % 2 == 0 else f'{{"k":{s}}}'
+        return s
+
+    saved_urllib = channel.urllib
+    channel.urllib = types.SimpleNamespace(
+        request=types.SimpleNamespace(Request=urllib.request.Request, urlopen=lambda r, timeout=None: _Empty()),
+        error=urllib.error,
+    )
+    try:
+        print("[1. Finding #1：msgspec.json.decode + 全深度有限数守卫拒 1e400 / -1e400 / 1E999 / NaN / ±Inf]")
+        raw_q1 = (
+            '{"v":1,"kind":"cmd","pin":"9527","ts":' + str(NOW)
+            + ',"cmd_id":"' + str(NOW * 1000) + '-0000dddd","body":{"action":"set_master","confirmed":true,'
+            + '"game":"MAA","path":"x","value":[[{"a":1e400}],-1e400]}}'
+        )
+        check("unpack 拒嵌套 1e400/-1e400", wire.unpack(PIN, raw_q1, now=NOW), None)
+        sd1 = tmpdir("signoff-f1-")
+        all_rejected = True
+        for tok in ("1e400", "-1e400", "1E999", "NaN", "Infinity", "-Infinity"):
+            deep = _wrap_deep(tok, 50)
+            raw_d = (
+                f'{{"v":1,"kind":"cmd","pin":"{PIN}","ts":{NOW},"cmd_id":"{NOW * 1000}-bad00001",'
+                f'"body":{{"action":"set_master","confirmed":true,"game":"MAA","path":"x","value":{deep}}}}}'
+            )
+            gz_b = base64.b64encode(gzip.compress(f'{{"action":"set_master","value":{deep}}}'.encode())).decode("ascii")
+            raw_gz = json.dumps({"v": 1, "kind": "cmd", "pin": PIN, "ts": NOW, "gz": gz_b})
+            cos1 = _MemCos()
+            cos1.o[f"cmd/{NOW}-f1a.json"] = raw_d.encode("utf-8")
+            cos1.o[f"cmd/{NOW}-f1b.json"] = raw_gz.encode("utf-8")
+            out_c, _, _ = wire.fetch_cos_cmds(cos1, PIN, set(), now=NOW)
+            ran1: list[dict] = []
+            b1 = channel.Mailbox("t-f1", PIN, sd1)
+            b1._handle_stream_line(_line(f"m-{tok}", NOW, raw_d), ran1.append)
+            b1.close()
+            if (wire.unpack(PIN, raw_d, now=NOW) is not None
+                    or wire.unpack(PIN, raw_gz, now=NOW) is not None
+                    or wire.stale_cmd(PIN, raw_d, now=NOW + 999999)
+                    or out_c or cos1.o or ran1):
+                all_rejected = False
+        check("unpack / gz / stale_cmd / COS / 实时流全链路严拒 50 层 1e400/-1e400/1E999/NaN/±Inf", all_rejected, True)
+
+        print("\n[2. Finding #2：OrderLedger 异常落盘容错 + +20h 偏快时钟不毒化 phone_order + 纯中文告警]")
+        ledger = order_ledger.OrderLedger(keep=256, now_ms=lambda: NOW * 1000)
+        loaded = ledger.load_dict({
+            "set_master|MAA:好": NOW * 1000,
+            "set_master|MAA:远未来": (NOW + 20 * 3600) * 1000,
+            "set_master|MAA:负数": -10,
+            "set_master|MAA:零": 0,
+            "set_master|MAA:布尔": True,
+            "set_master|MAA:浮点": 1.5,
+            "set_master|MAA:字串": "123",
+            "no_pipe": NOW * 1000,
+            "|empty": NOW * 1000,
+        })
+        check("OrderLedger.load_dict 仅保留合法有限正整数且 <= now+5m", loaded, {("set_master", "MAA:好"): NOW * 1000})
+        check("OrderLedger.sanitize_ts 拒远未来返回 None",
+              (ledger.sanitize_ts((NOW + 3600) * 1000, warn=False), ledger.sanitize_ts(NOW * 1000, warn=False)),
+              (None, NOW * 1000))
+
+        # V2a：6 种异常 state.json 均不阻拦正常指令，且写盘自动洗净
+        v2a_ok = True
+        for tag, bad_val in (
+            ("list", [1, 2]),
+            ("str", "corrupt"),
+            ("mixed", {"set_master|MAA:关卡": "123", "bad": NOW * 1000, "|x": NOW * 1000, "set_master|MAA:b": True}),
+            ("neg", {"set_master|MAA:关卡": -500}),
+            ("zero", {"set_master|MAA:关卡": 0}),
+            ("future", {"set_master|MAA:关卡": (NOW + 20 * 3600) * 1000}),
+        ):
+            sd_a = tmpdir(f"signoff-v2a-{tag}-")
+            ss.StateStore(sd_a).set("queues", "phone_order", bad_val)
+            got_a: list[str] = []
+            ba = channel.Mailbox("t-v2a", PIN, sd_a)
+            ba._handle_stream_line(_line("nA", NOW, _env(NOW, f"{NOW * 1000}-a0a00001", _master("正常新值"))),
+                                   lambda x: got_a.append(x["value"]))
+            ba.close()
+            if got_a != ["正常新值"] or ss.StateStore(sd_a).get("queues", "phone_order") != {"set_master|MAA:关卡": NOW * 1000}:
+                v2a_ok = False
+        check("V2a：6 种异常/远未来 phone_order 落盘均不拦正常指令且自动洗净", v2a_ok, True)
+
+        # V2b：+20h 偏快时钟指令告警 1 次纯中文，不毒化 phone_order，后续正常与重启后指令照常执行，旧指令仍被拦
+        sd_b = tmpdir("signoff-v2b-")
+        warns_b: list[str] = []
+
+        class _WCap(logging.Handler):
+            def emit(self, rec):
+                if rec.levelno >= logging.WARNING:
+                    warns_b.append(rec.getMessage())
+
+        wh_b = _WCap(logging.WARNING)
+        order_ledger.log.addHandler(wh_b)
+        try:
+            got_b: list[str] = []
+            fut = NOW + 20 * 3600
+            b_f = channel.Mailbox("t-v2b", PIN, sd_b)
+            b_f._handle_stream_line(_line("nF", fut, _env(fut, f"{fut * 1000}-f0f09999", _master("时钟快20小时"))),
+                                    lambda x: got_b.append(x["value"]))
+            b_f._handle_stream_line(_line("nN", NOW, _env(NOW, f"{NOW * 1000}-n0n09999", _master("正常新值"))),
+                                    lambda x: got_b.append(x["value"]))
+            b_f.close()
+            b_re = channel.Mailbox("t-v2b", PIN, sd_b)
+            b_re._handle_stream_line(_line("nN2", NOW + 1, _env(NOW + 1, f"{(NOW + 1) * 1000}-n2n29999", _master("重启后新值"))),
+                                     lambda x: got_b.append(x["value"]))
+            b_re._handle_stream_line(_line("nOld", NOW - 60, _env(NOW - 60, f"{(NOW - 60) * 1000}-o0o09999", _master("更旧值"))),
+                                     lambda x: got_b.append(x["value"]))
+            b_re.close()
+        finally:
+            order_ledger.log.removeHandler(wh_b)
+        saved_b = ss.StateStore(sd_b).get("queues", "phone_order")
+        check("V2b：+20h 偏快不锁死后续/重启后正常指令且旧指令仍被拦",
+              (got_b, saved_b, len(warns_b), texts.plain(warns_b[0]) if warns_b else ["missing"]),
+              (["时钟快20小时", "正常新值", "重启后新值"], {"set_master|MAA:关卡": (NOW + 1) * 1000}, 1, []))
+
+        print("\n[3. Finding #3：order-now.sh ElementTree 顶层 <Error>/<Code> 校验与 1e400 纯中文无栈拒发]")
+        if os.name == "posix":
+            _verify_signoff_order_now(_wrap_deep, texts)
+    finally:
+        channel.urllib = saved_urllib
+
+
+def _verify_signoff_order_now(wrap_deep, texts):
+    """核验 order-now.sh 使用 ElementTree 仅认顶层 <Error>/<Code> 且以纯中文无栈拒发 1e400/NaN/Inf。"""
+    import http.server
+    import json
+    import os
+    import subprocess
+    import threading
+
+    order_script = Path(__file__).resolve().parents[2] / "scripts" / "mac" / "order-now.sh"
+    case_resp = {"POST": (429, b'{"code":42908}'), "PUT": (409, b"")}
+    hits3: list[str] = []
+
+    class _H3(http.server.BaseHTTPRequestHandler):
+        def _go(self):
+            _ = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            hits3.append(self.command)
+            code, body = case_resp[self.command]
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            self._go()
+
+        def do_PUT(self):
+            self._go()
+
+        def log_message(self, fmt, *a):
+            pass
+
+    srv3 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H3)
+    threading.Thread(target=srv3.serve_forever, daemon=True).start()
+    try:
+        home3 = tmpdir("signoff-f3-")
+        (home3 / ".config" / "ark").mkdir(parents=True)
+        (home3 / ".config" / "ark" / "push.env").write_text(
+            "ARK_PHONE_TOPIC=t-f3\nARK_PHONE_PIN=9527\n", encoding="utf-8",
+        )
+        base3 = f"http://127.0.0.1:{srv3.server_address[1]}"
+        env3 = {
+            **os.environ, "HOME": str(home3),
+            "ARK_NTFY_BASE": base3, "ARK_CMD_COS_BASE": base3,
+            "ARK_ACTION_LOG": "/dev/null", "MAC_PY": sys.executable,
+        }
+        good3 = json.dumps({"action": "tacet_shots", "on": False})
+        for name3, body3, want3 in (
+            ("内嵌假码在前顶层 OperationAborted 在后（Message）",
+             b"<Error><Message><Code>FileAlreadyExists</Code></Message><Code>OperationAborted</Code></Error>", False),
+            ("内嵌假码在前顶层 OperationAborted 在后（Nested）",
+             b"<Error><Nested><Code>FileAlreadyExists</Code></Nested><Code>OperationAborted</Code></Error>", False),
+            ("双顶层 Code 冲突",
+             b"<Error><Code>FileAlreadyExists</Code><Code>OperationAborted</Code></Error>", False),
+            ("XML 注释假码在前",
+             b"<Error><!-- <Code>FileAlreadyExists</Code> --><Code>OperationAborted</Code></Error>", False),
+            ("命名空间前缀拒收",
+             b'<Error xmlns="http://cos.myqcloud.com"><Code>FileAlreadyExists</Code></Error>', False),
+            ("UTF-8 BOM 真冲突 XML",
+             b"\xef\xbb\xbf<Error><Code>\n  FileAlreadyExists \n</Code></Error>", True),
+            ("UTF-8 BOM JSON 数字 code + 字符串 Code",
+             b'\xef\xbb\xbf{"code":409,"Code":"KeyAlreadyExists"}', True),
+            ("1MB 填充后顶层真冲突",
+             b"<Error><Message>" + b"x" * (1024 * 1024) + b"</Message><Code>FileAlreadyExists</Code></Error>", True),
+        ):
+            case_resp["PUT"] = (409, body3)
+            r3 = subprocess.run(["bash", str(order_script), "--no-abort", good3],
+                                capture_output=True, text=True, env=env3, timeout=20)
+            check(f"order-now.sh 顶层 409：{name3}", r3.returncode == 0, want3)
+        for tok3 in ("1e400", "-1e400", "1E999", "NaN", "Infinity"):
+            hits3.clear()
+            bad_p = f'{{"action":"tacet_shots","on":false,"x":{wrap_deep(tok3, 40)}}}'
+            r_bad = subprocess.run(["bash", str(order_script), "--no-abort", bad_p],
+                                   capture_output=True, text=True, env=env3, timeout=20)
+            err_txt = (r_bad.stdout + r_bad.stderr).strip()
+            check(f"order-now.sh 拒 {tok3}：0 外发、纯中文、无 Python 栈",
+                  (r_bad.returncode != 0, hits3, "Traceback" in err_txt, texts.plain(err_txt.lstrip("✗ "))),
+                  (True, [], False, []))
+    finally:
+        srv3.shutdown()
+        srv3.server_close()
+
+
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_phone_main, _part_phone_channel_boot, _part_phone_cmd_gate, _part_phone_cmd_queue, _part_phone_drained_failure_pushed, _part_phone_gzip, _part_phone_order_failed_pushed, _part_phone_quiet, _part_phone_receipts, _part_phone_sent, _part_phone_silent, _part_phone_stale_cmd, _part_phone_state, _part_phone_state_cos, _part_receipt_target, _part_channel_down, _part_cli_commands, _part_cmd_test_channels, _part_command_table, _part_commands_gates, _part_mailbox_close_windows, _part_payload_roundtrip, _part_test_windows, _part_heartbeat_main, _part_heartbeat_cos, _part_resources, _part_snapshot, _part_inbox_poll, _part_monthcard_concurrency_and_io, _part_state_pusher_concurrency, _part_stage_paths_v57_and_estop_kill, _part_snapshot_runtime_csv, _part_blocker02_cos_cmd_and_dual_write, _part_wire_audit_h1_m1_m2_m3_low, _part_wire_audit_final_race_and_hazards]))
+    sys.exit(run_parts([_part_phone_main, _part_phone_channel_boot, _part_phone_cmd_gate, _part_phone_cmd_queue, _part_phone_drained_failure_pushed, _part_phone_gzip, _part_phone_order_failed_pushed, _part_phone_quiet, _part_phone_receipts, _part_phone_sent, _part_phone_silent, _part_phone_stale_cmd, _part_phone_state, _part_phone_state_cos, _part_receipt_target, _part_channel_down, _part_cli_commands, _part_cmd_test_channels, _part_command_table, _part_commands_gates, _part_mailbox_close_windows, _part_payload_roundtrip, _part_test_windows, _part_heartbeat_main, _part_heartbeat_cos, _part_resources, _part_snapshot, _part_inbox_poll, _part_monthcard_concurrency_and_io, _part_state_pusher_concurrency, _part_stage_paths_v57_and_estop_kill, _part_snapshot_runtime_csv, _part_blocker02_cos_cmd_and_dual_write, _part_wire_audit_h1_m1_m2_m3_low, _part_wire_audit_final_race_and_hazards, _part_d2_signoff_fixes]))

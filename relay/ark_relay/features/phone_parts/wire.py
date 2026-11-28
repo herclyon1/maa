@@ -104,14 +104,45 @@ def _cos_cmd_key_priority(key: str, now: float) -> "tuple[int, int, str]":
     return (2, 0, key)
 
 
-def _reject_non_finite(token: str):
-    """严格拒绝标准 JSON 之外的 NaN / Infinity / -Infinity 数值字面量。"""
-    raise ValueError(f"非法非有限数字：{token}")
+def _assert_all_finite(obj) -> None:
+    """深度遍历解析后的任意层级对象，严拒 NaN / Infinity / -Infinity 等非有限浮点数。"""
+    import math  # noqa: PLC0415
+    stack = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, float):
+            if not math.isfinite(cur):
+                raise ValueError(f"非法非有限数字：{cur}")
+        elif isinstance(cur, dict):
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
 
 
 def _loads_strict(raw: str):
-    """按 RFC 8259 严格解析 JSON，杜绝 NaN / ±Infinity 混入手机或云端指令正文。"""
-    return json.loads(raw, parse_constant=_reject_non_finite)
+    """按 RFC 8259 严格解析 JSON（基于 msgspec.json.decode + 全深度有限数守卫），杜绝 NaN / ±Infinity 及 1e400 溢出数值。"""
+    if not isinstance(raw, (str, bytes, bytearray)):
+        raise TypeError(f"文本类型不对：{type(raw).__name__}")
+    try:
+        import msgspec  # noqa: PLC0415
+    except ImportError:
+        import math  # noqa: PLC0415
+
+        def _bad_const(tok: str):
+            raise ValueError(f"非法非有限数字：{tok}")
+
+        def _finite_float(tok: str) -> float:
+            val = float(tok)
+            if not math.isfinite(val):
+                raise ValueError(f"非法非有限数字：{tok}")
+            return val
+
+        text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+        obj = json.loads(text, parse_constant=_bad_const, parse_float=_finite_float)
+    else:
+        obj = msgspec.json.decode(raw)
+    _assert_all_finite(obj)
+    return obj
 
 
 def cos_action_max_age(action: str) -> int:

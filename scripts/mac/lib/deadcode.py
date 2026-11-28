@@ -120,6 +120,7 @@ ALLOW = {
     "relay/ark_relay/features/phone_parts/heartbeat.py": "ark.phone",
     "relay/ark_relay/features/phone_parts/monthcard.py": ("ark.monthcard", "ark.phone"),
     "relay/ark_relay/features/phone_parts/channel.py": "ark.phone",
+    "relay/ark_relay/features/phone_parts/order_ledger.py": "ark.phone",
     "relay/ark_relay/features/procwatch.py": "ark.service",
     "relay/ark_relay/features/redbutton.py": "ark.commands",
     "relay/ark_relay/features/selfcheck.py": ("ark.shiftcheck", "ark.tape"),

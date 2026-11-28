@@ -98,21 +98,9 @@ def _cmd_order_key(body: "dict | None") -> "tuple[str, str] | None":
 
 
 def _cmd_order_ts(body: "dict | None") -> "int | None":
-    """提取指令发出时刻（毫秒级整数）：优先取与 `sent` 一致的 `cmd_id` 13 位毫秒前缀，否则用 `sent * 1000`。"""
-    meta = (body or {}).get("_meta") or {}
-    sent = meta.get("sent")
-    if not isinstance(sent, int) or isinstance(sent, bool):
-        nt = meta.get("ntfy_time")
-        sent = nt if isinstance(nt, int) and not isinstance(nt, bool) else None
-    if sent is None:
-        return None
-    cid = str(meta.get("cmd_id") or "").strip()
-    head = cid.split("-", 1)[0] if "-" in cid else ""
-    if len(head) == 13 and head.isdigit():
-        ms = int(head)
-        if ms // 1000 == sent:
-            return ms
-    return sent * 1000
+    """提取指令发出时刻（毫秒级整数）：委派给 OrderLedger 核验 5 分钟远未来偏斜，防止偏快手机时钟毒化顺序账。"""
+    from ark_relay.features.phone_parts.order_ledger import sanitize_cmd_ts  # noqa: PLC0415
+    return sanitize_cmd_ts(body)
 
 
 class Mailbox:
@@ -256,6 +244,7 @@ class Mailbox:
     def _ensure_seen(self) -> None:
         if self._seen_loaded:
             return
+        from ark_relay.features.phone_parts.order_ledger import OrderLedger  # noqa: PLC0415
         store = self._store()
         try:
             data = store.get("queues", "phone_seen", fresh=True)
@@ -263,37 +252,24 @@ class Mailbox:
             raise SeenUnread(f"{SEEN_WAIT_WHY}（{type(exc).__name__}）") from exc
         disk = [str(x) for x in data] if isinstance(data, list) else []
         self._seen = list(dict.fromkeys([*disk, *self._seen]))[-SEEN_KEEP:]
-        # 同一次 state.json 刷新顺手加载持久化的防乱序账，重启后也能拦住只留在 COS 上的旧配置指令
-        raw_order = store.get("queues", "phone_order")
-        if isinstance(raw_order, dict):
-            for rk, rv in raw_order.items():
-                dk = self._decode_order_key(rk)
-                if dk is not None and isinstance(rv, int) and not isinstance(rv, bool):
-                    prev = self._applied_order.get(dk)
-                    if prev is None or rv > prev:
-                        self._applied_order[dk] = rv
+        # 同一次 state.json 刷新顺手加载防乱序账（由 OrderLedger 自动丢弃非法值与超 5 分钟远未来条目）
+        loaded = OrderLedger(keep=self.ORDER_KEEP).load_dict(store.get("queues", "phone_order"))
+        for dk, rv in loaded.items():
+            prev = self._applied_order.get(dk)
+            if prev is None or rv > prev:
+                self._applied_order[dk] = rv
         self._seen_loaded = True
 
     def _save_order(self) -> None:
         """把配置/开关主键已执行的最新毫秒时刻合并写入 state.json（queues/phone_order），防重启后旧指令回盖。"""
         if not self._seen_loaded:
             return
-        snap = {self._encode_order_key(k): int(v) for k, v in self._applied_order.items()}
+        from ark_relay.features.phone_parts.order_ledger import OrderLedger  # noqa: PLC0415
+        ledger = OrderLedger(keep=self.ORDER_KEEP)
+        snap = dict(self._applied_order)
 
         def _merge(cur):
-            merged: dict[str, int] = {}
-            if isinstance(cur, dict):
-                for k, v in cur.items():
-                    if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool):
-                        merged[k] = v
-            for k, v in snap.items():
-                prev = merged.get(k)
-                if prev is None or v > prev:
-                    merged[k] = v
-            if len(merged) > self.ORDER_KEEP:
-                top = sorted(merged.items(), key=lambda kv: kv[1], reverse=True)[:self.ORDER_KEEP]
-                merged = dict(top)
-            return merged
+            return ledger.merge_snapshot(cur, snap)
 
         try:
             self._store().update("queues", "phone_order", _merge)
