@@ -1292,10 +1292,13 @@ def _handle_alarm_hold_side_effects(eng, now: datetime) -> bool:
         log.error("故障留机阶段读写跳过关机标记失败（%s），继续保守留机", exc)
     if getattr(eng, "_alarm_retry_key", None) != key:
         eng._alarm_retry_key = key
-        from ark_relay.features import collect_retry  # noqa: PLC0415
-        if collect_retry.maybe_run(eng, now):
-            log.info("补跑刚做完，这一轮关机判断从头再来")
-            return True
+        try:
+            from ark_relay.features import collect_retry  # noqa: PLC0415
+            if collect_retry.maybe_run(eng, now):
+                log.info("补跑刚做完，这一轮关机判断从头再来")
+                return True
+        except Exception:
+            log.exception("故障留机阶段采集补跑步骤异常，跳过本次补跑继续补发当前进度")
     day = now.strftime("%Y-%m-%d")
     try:
         need_interim = (eng.cfg.report_before_shutdown and not eng.state.report_sent(day)

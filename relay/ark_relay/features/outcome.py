@@ -54,12 +54,20 @@ _CONCAT_END = (" ", ":", "：")
 
 
 def _unquote(s: str) -> str:
-    """A PO string body without its quotes: C escapes \\n \\t \\" \\\\ resolved."""
-    return re.sub(r'\\(.)', lambda m: {"n": "\n", "t": "\t"}.get(m.group(1), m.group(1)), s)
+    """A PO string body without its quotes: C escapes \\n \\r \\t \\" \\\\ resolved."""
+    return re.sub(
+        r"\\(.)",
+        lambda m: {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\"}.get(m.group(1), m.group(1)),
+        s,
+    )
+
+
+_PO_ENTRY_RE = re.compile(r'^(msgctxt|msgid_plural|msgid|msgstr(?:\[\d+\])?)\s+"((?:\\.|[^"\\])*)"$')
+_PO_CONT_RE = re.compile(r'^"((?:\\.|[^"\\])*)"$')
 
 
 def _po_pairs_fallback(text: str) -> list[tuple[str, str]]:
-    """无 polib 时的纯标准库兜底解析（兼容无虚拟环境的裸 Mac Python），同样过滤 fuzzy/obsolete/plural。"""
+    """无 polib 时的纯标准库兜底解析（兼容无虚拟环境的裸 Mac Python），严格按条目边界过滤 fuzzy/obsolete/plural。"""
     pairs: list[tuple[str, str]] = []
     cur: dict[str, str] = {}
     key = ""
@@ -78,18 +86,29 @@ def _po_pairs_fallback(text: str) -> list[tuple[str, str]]:
             fuzzy = False
             continue
         if line.startswith("#"):
-            if line.startswith("#,") and "fuzzy" in {t.strip() for t in line[2:].split(",")}:
+            # PO 注释行永远属于紧随其后的新条目：必须先落盘前一条再更新 fuzzy，绝不反向污染前一条。
+            if cur:
+                flush()
+                cur, key, fuzzy = {}, "", False
+            if line.startswith("#~"):
+                fuzzy = False
+            elif line.startswith("#,") and "fuzzy" in {t.strip() for t in line[2:].split(",")}:
                 fuzzy = True
             continue
-        m = re.match(r'^(msgctxt|msgid_plural|msgid|msgstr(?:\[\d+\])?)\s+"(.*)"$', line)
+        m = _PO_ENTRY_RE.match(line)
         if m:
-            if m.group(1) == "msgid" and "msgid" in cur:
+            field = m.group(1)
+            if (field == "msgctxt" and cur) or (field == "msgid" and "msgid" in cur):
                 flush()
                 cur, fuzzy = {}, False
-            key = m.group(1)
+            key = field
             cur[key] = _unquote(m.group(2))
-        elif line.startswith('"') and line.endswith('"') and key:
-            cur[key] = cur.get(key, "") + _unquote(line[1:-1])
+            continue
+        mc = _PO_CONT_RE.match(line)
+        if mc and key:
+            cur[key] = cur.get(key, "") + _unquote(mc.group(1))
+        else:
+            key = ""
     if cur:
         flush()
     return pairs

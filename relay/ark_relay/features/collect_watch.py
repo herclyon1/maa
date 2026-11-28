@@ -11,7 +11,6 @@ import gzip
 import logging
 import re
 import threading
-import time
 import zlib
 from pathlib import Path
 
@@ -256,6 +255,22 @@ class Watcher:
         return self.feed(text)
 
 
+_ACTIVE_LOCK = threading.Lock()
+_ACTIVE: list[tuple[threading.Event, threading.Event, threading.Thread]] = []
+
+
+def stop_all(timeout: float = 1.5) -> None:
+    """优雅停止全部由 start() 启动的 MaaEnd 采集日志监听线程（供退出或单测回收）。"""
+    with _ACTIVE_LOCK:
+        items = list(_ACTIVE)
+    for stop_ev, wake, _th in items:
+        stop_ev.set()
+        wake.set()
+    for _stop_ev, _wake, th in items:
+        if th.is_alive() and threading.current_thread() is not th:
+            th.join(timeout=timeout)
+
+
 def start(cfg, notifier) -> bool:
     """启动双目录 MaaEnd 日志监听与看门狗线程；未配置目录或目录不存在时返回 False。"""
     from ark_relay.features import task_shots  # noqa: PLC0415
@@ -291,22 +306,41 @@ def start(cfg, notifier) -> bool:
     if not config.IS_WINDOWS and cpp_debug.is_dir():
         watch.start(cpp_debug, wake)
 
-    def run() -> None:
-        while True:
-            if wake.wait(timeout=TICK_SECONDS):
-                wake.clear()
-                time.sleep(COALESCE_SECONDS)     # MaaFW 每秒写数千行，合并 2 秒再批量读
-            try:
-                w.poll()
-            except Exception:
-                log.exception("盯采集日志出错，继续")
-            # 独立异常保护：看门狗异常绝不能停掉日志读取
-            try:
-                dog.tick(w.lines_seen, w.last_stamp, w.agreement_seen, w.logout_seen)
-            except Exception:
-                log.exception("MaaEnd 卡死看门狗出错，继续")
+    stop_ev = threading.Event()
+    item_ref: list = []
 
-    threading.Thread(target=run, name="collect-watch", daemon=True).start()
+    def run() -> None:
+        try:
+            while not stop_ev.is_set():
+                if wake.wait(timeout=TICK_SECONDS):
+                    wake.clear()
+                    if stop_ev.is_set():
+                        break
+                    if stop_ev.wait(timeout=COALESCE_SECONDS):     # MaaFW 每秒写数千行，合并 2 秒再批量读
+                        break
+                if stop_ev.is_set():
+                    break
+                try:
+                    w.poll()
+                except Exception:
+                    log.exception("盯采集日志出错，继续")
+                # 独立异常保护：看门狗异常绝不能停掉日志读取
+                try:
+                    dog.tick(w.lines_seen, w.last_stamp, w.agreement_seen, w.logout_seen)
+                except Exception:
+                    log.exception("MaaEnd 卡死看门狗出错，继续")
+        finally:
+            with _ACTIVE_LOCK:
+                for entry in item_ref:
+                    if entry in _ACTIVE:
+                        _ACTIVE.remove(entry)
+
+    th = threading.Thread(target=run, name="collect-watch", daemon=True)
+    entry = (stop_ev, wake, th)
+    item_ref.append(entry)
+    with _ACTIVE_LOCK:
+        _ACTIVE.append(entry)
+    th.start()
     log.info("已挂上 MaaEnd 双目录日志监听：记下没走通的采集路线；MaaEnd 卡死就结束它%s",
              "；每个任务结束截一张桌面" if shots is not None else "")
     return True

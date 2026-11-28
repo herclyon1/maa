@@ -611,10 +611,12 @@ def _part_r10_bili_risk_control():
     from ark_relay.features.banners import Trace
     from ark_relay.core.desktop import Line
     orig_kuro = hub._kuro_poster
+    orig_site = hub._site_poster
     orig_json = hub._json
     orig_pause = hub._pause
     try:
         hub._kuro_poster = lambda ver, now, get=None: None
+        hub._site_poster = lambda ver, now, site=None: None
         hub._pause = lambda _s: None
 
         def prod_json(url, ua="", data=None, headers=None, timeout=25):
@@ -636,6 +638,7 @@ def _part_r10_bili_risk_control():
         span = wuwa._wuwa_poster_span("3.8", "星辉漫落之时", "千咲", now, read_img, tr)
     finally:
         hub._kuro_poster = orig_kuro
+        hub._site_poster = orig_site
         hub._json = orig_json
         hub._pause = orig_pause
     check("end-to-end production _wuwa_poster_span extracts exact dates via auto opus fallback",

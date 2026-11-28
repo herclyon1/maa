@@ -25,8 +25,8 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
-import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
@@ -95,11 +95,78 @@ def next_queue_time(automas_dir, after: datetime) -> "datetime | None":
     return best
 
 
+# 鸣潮国服每日刷新线（北京时间 UTC+8 凌晨 04:00）与允许的最大服务器时钟向前偏移
+_WUWA_RESET_HOUR = 4
+_KURO_MAX_FUTURE_SKEW = timedelta(minutes=15)
+
+
 def _safe_int(raw) -> "int | None":
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return None
+        try:
+            return int(s)
+        except ValueError:
+            pass
     try:
-        return int(float(raw)) if raw is not None and not isinstance(raw, bool) else None
+        val = float(raw)
     except (TypeError, ValueError):
         return None
+    if not math.isfinite(val):
+        return None
+    return int(val)
+
+
+def _wuwa_reset_boundary(ref: datetime) -> datetime:
+    """计算 ref 所在鸣潮游戏日的最近一次 04:00（北京时间 UTC+8）每日刷新边界。"""
+    local = ref.astimezone(SERVER_TZ)
+    boundary = local.replace(hour=_WUWA_RESET_HOUR, minute=0, second=0, microsecond=0)
+    if local.hour < _WUWA_RESET_HOUR:
+        boundary -= timedelta(days=1)
+    return boundary
+
+
+def _parse_server_time(raw) -> "tuple[int | None, datetime | None]":
+    """解析库街区 serverTime（兼容秒级与毫秒级时间戳），非法或非有限值返回 (None, None)。"""
+    ts = _safe_int(raw)
+    if ts is None or ts <= 0:
+        return None, None
+    sec = ts / 1000.0 if ts >= 10**12 else float(ts)
+    try:
+        dt = datetime.fromtimestamp(sec, tz=SERVER_TZ)
+    except (OSError, OverflowError, ValueError):
+        return None, None
+    return int(sec), dt
+
+
+def _widget_usable_for_day(widget: "dict | None", now: datetime, rec=None) -> "tuple[bool, str]":
+    """核验库街区小组件快照是否确属当前鸣潮游戏日（>= 今日 04:00 UTC+8 且未超前异常时钟）。
+
+    宁可不误吞、绝不漏补：缺少可信时间戳、早于今日 04:00 刷新线、或记录与当前不在同一游戏日时一律拒用。
+    """
+    if not isinstance(widget, dict):
+        return False, "快照为空"
+    now_bj = now.astimezone(SERVER_TZ)
+    reset_at = _wuwa_reset_boundary(now_bj)
+    rec_at = getattr(rec, "finished", None) or getattr(rec, "started", None) if rec is not None else None
+    if isinstance(rec_at, datetime) and _wuwa_reset_boundary(rec_at) != reset_at:
+        return False, "历史记录与当前不在同一鸣潮游戏日"
+    raw_ts = widget.get("server_time")
+    if raw_ts is None:
+        raw_ts = widget.get("serverTime")
+    _sec, snap_dt = _parse_server_time(raw_ts)
+    if snap_dt is None:
+        return False, "缺少可信服务器时间戳"
+    if snap_dt < reset_at:
+        return False, f"记录时间 {snap_dt:%m-%d %H:%M} 早于今日 04:00 刷新线"
+    if snap_dt > now_bj + _KURO_MAX_FUTURE_SKEW:
+        return False, f"服务器时间 {snap_dt:%Y-%m-%d %H:%M} 异常超前"
+    return True, ""
 
 
 def _kuro_post(path: str, headers: dict[str, str], form_pairs: list[tuple[str, str]],
@@ -137,17 +204,21 @@ def fetch_wuwa_widget(
     refresh: bool = False,
     timeout: float = 10.0,
     opener=None,
+    now: "datetime | None" = None,
 ) -> "dict | None":
     """只读查询库街区官方鸣潮小组件（活跃度、结晶波片、备用波片与周常积分）。
 
-    未配齐 `did`/`token`、接口不可达或响应异常时一律返回 None（绝不抛异常，平滑回落 OK-WW 日志）。
-    优先读缓存接口 `/gamer/widget/game3/getData`；仅缓存超 10 分钟或显式 `refresh=True` 时
-    尝试 `/gamer/widget/game3/refresh`（被限流时仍保留缓存数据）。
+    未配齐 `did`/`token`、接口不可达、响应异常、或 `/refresh` 失败后仅剩跨日/缺时间戳旧缓存时
+    一律返回 None（绝不抛异常、绝不拿昨日缓存误核销今日活跃度，平滑回落 OK-WW 日志）。
+    优先读缓存接口 `/gamer/widget/game3/getData`；仅缓存超 10 分钟、早于今日 04:00 刷新线、缺时间戳
+    或显式 `refresh=True` 时尝试 `/gamer/widget/game3/refresh`。
     """
     did_s = str(did or "").strip()
     tok_s = str(token or "").strip()
     if not did_s or not tok_s:
         return None
+    now_dt = (now.astimezone(SERVER_TZ) if now is not None else datetime.now(tz=SERVER_TZ))
+    reset_at = _wuwa_reset_boundary(now_dt)
     try:
         rid, sid = str(role_id or "").strip(), str(server_id or "").strip()
         if not rid or not sid:
@@ -174,15 +245,29 @@ def fetch_wuwa_widget(
         widget = _kuro_post("/gamer/widget/game3/getData", hdr, args, timeout=timeout, opener=opener)
         if not isinstance(widget, dict):
             return None
-        srv_ts = _safe_int(widget.get("serverTime"))
-        stale = srv_ts is None or (time.time() - srv_ts) > _KURO_CACHE_STALE_S
+        srv_sec, snap_dt = _parse_server_time(widget.get("serverTime"))
+        stale = (
+            snap_dt is None
+            or snap_dt < reset_at
+            or (now_dt.timestamp() - float(srv_sec)) > _KURO_CACHE_STALE_S
+        )
+        refreshed = False
         if refresh or stale:
             try:
                 fresh = _kuro_post("/gamer/widget/game3/refresh", hdr, args, timeout=timeout, opener=opener)
                 if isinstance(fresh, dict):
                     widget = fresh
-            except Exception:  # noqa: BLE001 - 刷新接口频控时保留 getData 缓存数据
-                pass
+                    refreshed = True
+                    srv_sec, snap_dt = _parse_server_time(widget.get("serverTime"))
+            except Exception as exc:  # noqa: BLE001 - 刷新接口频控或失败时，仅在原缓存可证属今日有效快照时才采用
+                log.info("库街区鸣潮小组件刷新未成功（%s），核验原缓存时效", type(exc).__name__)
+        # 防跨日旧缓存误吞晚班补：最终快照必须具备可信的当期游戏日（>= 今日 04:00 UTC+8）服务器时间
+        if snap_dt is None or snap_dt < reset_at or snap_dt > now_dt + _KURO_MAX_FUTURE_SKEW:
+            log.info(
+                "库街区鸣潮小组件快照不可证属今日有效数据（%s），放弃采用，回落 OK-WW 日志",
+                snap_dt.strftime("%Y-%m-%d %H:%M") if snap_dt else "缺少 serverTime",
+            )
+            return None
         energy = widget.get("energyData") if isinstance(widget.get("energyData"), dict) else {}
         reserve = widget.get("storeEnergyData") if isinstance(widget.get("storeEnergyData"), dict) else {}
         liveness = widget.get("livenessData") if isinstance(widget.get("livenessData"), dict) else {}
@@ -190,6 +275,9 @@ def fetch_wuwa_widget(
         return {
             "role_id": rid,
             "server_id": sid,
+            "server_time": srv_sec,
+            "snapshot_at": snap_dt.isoformat(),
+            "refreshed": refreshed,
             "waveplates": _safe_int(energy.get("cur")),
             "waveplates_max": _safe_int(energy.get("total")),
             "reserve": _safe_int(reserve.get("cur")),
@@ -209,10 +297,15 @@ def morning(eng, rec, text: str, checks: list) -> None:
     i = next((k for k, c in enumerate(checks) if c.label == LABEL and not c.ok), None)
     if i is None:
         return
-    # 若已配置库街区小组件凭证，先只读交叉核验官服真实活跃度：官服已满 100 直接按已满核销，否则回落日志。
+    # 若已配置库街区小组件凭证，先只读交叉核验官服真实活跃度：仅当快照可证实属今日有效数据且已满 100 时核销，否则回落日志。
     k_did = str(getattr(eng.cfg, "kurobbs_did", "") or "").strip()
     k_tok = str(getattr(eng.cfg, "kurobbs_token", "") or "").strip()
     widget = fetch_wuwa_widget(k_did, k_tok) if (k_did and k_tok) else None
+    if widget is not None:
+        usable, why_skip = _widget_usable_for_day(widget, datetime.now(tz=SERVER_TZ), rec=rec)
+        if not usable:
+            log.info("库街区鸣潮小组件快照未通过今日时效校验（%s），回落 OK-WW 日志判定", why_skip)
+            widget = None
     if widget is not None and (widget.get("activity") or 0) >= (widget.get("activity_max") or 100):
         act_v = widget.get("activity")
         act_m = widget.get("activity_max") or 100

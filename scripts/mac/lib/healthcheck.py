@@ -12,6 +12,7 @@
   不能算失败——把它和真正的未确认项分开。
 """
 import json
+import sqlite3
 import urllib.request
 from pathlib import Path
 
@@ -49,6 +50,23 @@ def annihilation_check(info: dict, data: dict, week: str) -> tuple:
     switch, done = info.get("Annihilation"), data.get("AnnihilationCompletedWeek")
     ok = switch != "Close" or done == week
     return ok, f"开关 {switch!r}，本周 {week}，调度程序记的已打满周 {done!r}"
+
+
+def read_modes(state_dir: Path) -> dict:
+    """只读读取状态库里的 modes；未装 ark_relay 或 state.db 损坏时安全回退读取完好的 state.json。"""
+    try:
+        from ark_relay.core import statestore as _ss  # noqa: PLC0415
+        got = _ss.StateStore(state_dir, read_only=True).section("modes")
+        return got if isinstance(got, dict) else {}
+    except (ImportError, OSError, sqlite3.Error, ValueError, RuntimeError) as _db_exc:
+        fallback = state_dir / "state.json"
+        if not fallback.is_file():
+            raise _db_exc
+        _st = json.loads(fallback.read_text(encoding="utf-8"))
+        if not isinstance(_st, dict):
+            raise ValueError(f"state.json 顶层不是对象：{type(_st).__name__}") from _db_exc
+        _modes = _st.get("modes")
+        return _modes if isinstance(_modes, dict) else {}
 
 
 def post(path, body=None):
@@ -199,12 +217,7 @@ print("\n=== 6. 会让机器整夜不关的一次性开关 ===")
 # 「下次跑完不关机」 is spent at the next queue run's shutdown and never expires, so it is checked before signing off.
 try:
     _state_dir = Path(r"C:\ProgramData\ark-relay\state")
-    try:
-        from ark_relay.core import statestore as _ss
-        _modes = _ss.StateStore(_state_dir, read_only=True).section("modes")
-    except ImportError:
-        _st = json.loads((_state_dir / "state.json").read_text(encoding="utf-8"))
-        _modes = _st.get("modes") or {}
+    _modes = read_modes(_state_dir)
     check("「下次跑完不关机」没留着", not _modes.get("skip_next_shutdown"),
           "留着！下一趟早班/晚班跑完不会关机，机器开到再下一趟跑完——不想要就趁还没用上用手机页或 order.sh 撤回")
     check("调试模式没留着", not _modes.get("debug_until"),

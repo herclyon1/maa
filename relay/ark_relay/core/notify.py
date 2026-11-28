@@ -5,6 +5,7 @@ Plain HTTP with urllib; no push library.
 """
 from __future__ import annotations
 
+import functools
 import ipaddress
 import json
 import re
@@ -803,11 +804,28 @@ _REAL_URLOPEN = urllib.request.urlopen
 
 
 def is_real_urlopen(fn) -> bool:
-    """判断 opener 是否为标准库原版 urllib.request.urlopen（即使在单测替换后才首次导入本模块也不误认桩函数）。"""
-    return (
-        getattr(fn, "__module__", "") == "urllib.request"
-        and getattr(fn, "__qualname__", "") == "urlopen"
-    )
+    """判断 opener 是否为标准库原版 urllib.request.urlopen（含 functools.partial/__wrapped__ 包装与 OpenerDirector.open）。
+
+    即便在单测替换后才首次导入本模块也不误认桩函数，同时防止 partial/装饰器绕过
+    open_domestic_url 的 httpx 国内白名单逐跳重定向护栏。
+    """
+    seen: set[int] = set()
+    cur = fn
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, functools.partial):
+            cur = cur.func
+            continue
+        wrapped = getattr(cur, "__wrapped__", None)
+        if wrapped is not None and wrapped is not cur:
+            cur = wrapped
+            continue
+        break
+    if cur is None:
+        return False
+    mod = getattr(cur, "__module__", "")
+    qual = getattr(cur, "__qualname__", "")
+    return mod == "urllib.request" and qual in ("urlopen", "OpenerDirector.open")
 
 
 def _pinned_create(pin_host: str, pin_ip: str):

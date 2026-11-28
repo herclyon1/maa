@@ -252,9 +252,11 @@ def main(argv: "list[str] | None" = None) -> None:
     print(f"SMOKE 导入 {len(mods_to_import)} 个模块（共 {len(mods)} 个），失败 {sum(1 for b in bad if b.startswith('import'))} 个")
 
     # 2. The registry that every state write is checked against must still parse.
+    # 优先读 data/state（避免独立目录 --root 未建目录联接时静默读空库），不存在再退回 root/state。
     try:
         from ark_relay.core import statestore  # noqa: PLC0415
-        store = statestore.StateStore(root / "state", read_only=True)
+        state_dir = (data / "state") if (data / "state").exists() else (root / "state")
+        store = statestore.StateStore(state_dir, read_only=True)
         for sec in statestore.SECTIONS:
             store.section(sec)
         print(f"SMOKE 状态表 {len(statestore.SECTIONS)} 段全部可读")

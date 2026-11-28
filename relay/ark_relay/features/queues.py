@@ -364,6 +364,43 @@ def _enabled_via_backend(name: str, enabled: bool) -> tuple[bool, str] | None:
     return True, f"队列「{name}」：定时{word}（调度程序已确认）"
 
 
+def _find_queue_in_file_data(
+    data, path_name: str, name: str,
+) -> "tuple[dict | None, str, list, str | None]":
+    """校验并从 QueueConfig 文件解析结果中定位目标队列；结构损坏时返回中文错误文案。"""
+    if not isinstance(data, dict):
+        log.warning("读取 %s 失败：顶层不是对象（%s）", path_name, type(data).__name__)
+        return None, "", [], f"读不了 {path_name}（配置文件格式损坏）"
+    raw_instances = data.get("instances", [])
+    if not isinstance(raw_instances, list):
+        log.warning("读取 %s 失败：instances 字段不是列表（%s）", path_name, type(raw_instances).__name__)
+        return None, "", [], f"读不了 {path_name}（配置文件格式损坏）"
+
+    target = None
+    target_uid = ""
+    have = []
+    for inst in raw_instances:
+        if not isinstance(inst, dict):
+            log.warning("%s 里有一条队列索引不是对象（%s），已跳过", path_name, type(inst).__name__)
+            continue
+        uid = str(inst.get("uid") or "")
+        node = data.get(uid)
+        if not isinstance(node, dict):
+            if node is not None:
+                log.warning("%s 里队列 %s 的配置不是对象（%s），已跳过", path_name, uid, type(node).__name__)
+            continue
+        info = node.get("Info")
+        if info is not None and not isinstance(info, dict):
+            log.warning("%s 里队列 %s 的 Info 字段不是对象（%s），已跳过", path_name, uid, type(info).__name__)
+            continue
+        qn = (info or {}).get("Name")
+        have.append(qn)
+        if qn == name:
+            target = node
+            target_uid = uid
+    return target, target_uid, have, None
+
+
 def apply(automas_dir: Path, name: str, enabled: bool | None = None,
           scripts: list[str] | None = None, state_dir: Path | None = None) -> tuple[bool, str]:
     """Enable/disable a queue and/or set which scripts it runs today."""
@@ -396,19 +433,9 @@ def apply(automas_dir: Path, name: str, enabled: bool | None = None,
         log.warning("读取 %s 失败：%s: %s", path.name, type(exc).__name__, exc)
         return False, f"读不了 {path.name}（{_why_zh(exc, file_op=True)}）"
 
-    target = None
-    target_uid = ""
-    # Not called `names`: that is the module used by names.canonical() above, and a
-    # local of the same name would make that call raise UnboundLocalError.
-    have = []
-    for inst in data.get("instances", []):
-        uid = str(inst.get("uid") or "")
-        node = data.get(uid) or {}
-        qn = (node.get("Info") or {}).get("Name")
-        have.append(qn)
-        if qn == name:
-            target = node
-            target_uid = uid
+    target, target_uid, have, fmt_err = _find_queue_in_file_data(data, path.name, name)
+    if fmt_err is not None:
+        return False, fmt_err
     if target is None:
         return False, f"没有叫「{name}」的队列（现有：{'、'.join(n for n in have if n)}）"
 

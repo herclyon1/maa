@@ -3108,6 +3108,7 @@ def _part_oss_kuro_polib_structlog_tenacity():
     import io
     import json
     import ssl
+    import time
     import types
     import urllib.error
 
@@ -3214,7 +3215,7 @@ def _part_oss_kuro_polib_structlog_tenacity():
             }})
         if req.full_url.endswith("/gamer/widget/game3/refresh"):
             return _resp({"success": True, "code": 200, "data": {
-                "serverTime": 9999999999,
+                "serverTime": int(time.time()),
                 "energyData": {"cur": 40, "total": 240},
                 "storeEnergyData": {"cur": 10, "total": 480},
                 "livenessData": {"cur": 100, "total": 100},
@@ -3229,10 +3230,13 @@ def _part_oss_kuro_polib_structlog_tenacity():
     check("库街区请求全部命中 api.kurobbs.com 国内白名单",
           all(needtable.is_allowed_domestic_url(u) for u in seen_urls), True)
 
-    # 早班交叉核验：官服小组件已满 100 时直接核销，不误约晚班补
+    # 早班交叉核验：官服小组件具备今日有效时间戳且已满 100 时直接核销，不误约晚班补
     saved_fetch = activity.fetch_wuwa_widget
     try:
-        activity.fetch_wuwa_widget = lambda did, tok: {"activity": 100, "activity_max": 100, "waveplates": 40, "waveplates_max": 240}
+        activity.fetch_wuwa_widget = lambda did, tok: {
+            "activity": 100, "activity_max": 100, "waveplates": 40, "waveplates_max": 240,
+            "server_time": int(time.time()),
+        }
         chk = [outcome.Check(activity.LABEL, False, "今天活跃 80 分")]
         eng = types.SimpleNamespace(
             cfg=types.SimpleNamespace(kurobbs_did="d", kurobbs_token="t", state_dir=tmpdir("kuro-act-"), automas_dir=None),
@@ -3245,5 +3249,476 @@ def _part_oss_kuro_polib_structlog_tenacity():
         activity.fetch_wuwa_widget = saved_fetch
 
 
+def _part_preaudit_p0_p1_fixes():
+    """回归覆盖主干预审全部 6 项 P0/P1 硬伤（$TMPDIR 零泄漏、structlog 全通道脱敏、partial 拦截、watchdog 回收与重建、queues 坏 JSON）。"""
+    import functools
+    import io
+    import json
+    import shutil
+    import threading
+    import time
+    import urllib.request
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from ark_relay import __main__ as relay_main
+    from ark_relay.core import notify, statestore, watch
+    from ark_relay.features import needtable, queues
+
+    print("[1. P0-B2: statestore.tech_dir 不越界污染 $TMPDIR/tech，同时保留 state/ 嵌套目录语义]")
+    raw_tmp = tmpdir("b2-direct-")
+    check("裸临时目录作 state_dir 时 tech_dir 留在其内部",
+          statestore.tech_dir(raw_tmp), raw_tmp.resolve() / "tech")
+    nested_state = tmpdir("b2-nested-") / "state"
+    nested_state.mkdir()
+    check("嵌套 state/ 子目录仍写到同级 ../tech",
+          statestore.tech_dir(nested_state), nested_state.resolve().parent / "tech")
+
+    print("[2. P0-B3 & P3-3: structlog 全通道脱敏（pin/Bearer/Authorization/JSON/嵌套/exc_info）且不吞中文]")
+    buf = io.StringIO()
+    stream_h = logging.StreamHandler(buf)
+    stream_h.setFormatter(logging.Formatter("%(levelname)s %(name)s %(message)s"))
+    cap_recs = []
+
+    class _RecCap(logging.Handler):
+        def emit(self, r):
+            cap_recs.append(r)
+
+    rec_h = _RecCap()
+    lg = logging.getLogger("ark.test_makeup")
+    saved_lvl, saved_prop = lg.level, lg.propagate
+    lg.setLevel(logging.INFO)
+    lg.propagate = False
+    lg.addHandler(stream_h)
+    lg.addHandler(rec_h)
+    try:
+        relay_main._configure_structlog()
+        slog = relay_main.get_struct_logger("ark.test_makeup")
+        slog.info("GET %s", "https://x.cn/a?pin=PIN_U4&foo=1")
+        slog.info("Header Authorization: Bearer BEARER_S5 与普通中文")
+        slog.info('{"token":"JSON_TOK_6","secret":"JSON_SEC_7","pin":"JSON_PIN_8","Authorization":"Bearer JSON_B9"}')
+        slog.info("请求失败 token=ABC123，准备重试 pin=998877后续正文 monkey=keep spin=ok")
+        slog.info("嵌套容器", payload={"nested": [{"secret": "NEST_SEC_1", "note": "Bearer NEST_B2，不吞"}]},
+                  items=("pin=TUP_PIN_3", "正常"))
+        try:
+            raise RuntimeError("boom token=EXC_TOK_99 secret=EXC_SEC_99 Authorization: Bearer EXC_BEARER_99 pin=EXC_PIN_99")
+        except RuntimeError:
+            slog.exception("调用异常", extra={"ark_title": "告警标题", "token": "EXTRA_TOK_7"})
+    finally:
+        lg.removeHandler(stream_h)
+        lg.removeHandler(rec_h)
+        lg.setLevel(saved_lvl)
+        lg.propagate = saved_prop
+
+    rendered = buf.getvalue()
+    leaked = [s for s in (
+        "PIN_U4", "BEARER_S5", "JSON_TOK_6", "JSON_SEC_7", "JSON_PIN_8", "JSON_B9",
+        "ABC123", "998877", "NEST_SEC_1", "NEST_B2", "TUP_PIN_3",
+        "EXC_TOK_99", "EXC_SEC_99", "EXC_BEARER_99", "EXC_PIN_99", "EXTRA_TOK_7",
+    ) if s in rendered]
+    check("全通道脱敏零明文泄漏（含 exc_info 异常消息与堆栈）", leaked, [])
+    check("不吞无空格中文且保留非敏感键",
+          ("token=***，准备重试" in rendered, "pin=***后续正文" in rendered,
+           "monkey=keep" in rendered, "spin=ok" in rendered, "，不吞" in rendered),
+          (True, True, True, True, True))
+    json_line = cap_recs[2].getMessage()
+    parsed_json = json.loads(json_line)
+    check("JSON 载荷脱敏后仍保持合法 JSON 结构",
+          (parsed_json["token"], parsed_json["secret"], parsed_json["pin"], parsed_json["Authorization"]),
+          ("***", "***", "***", "***"))
+    exc_rec = cap_recs[-1]
+    check("exc_info 保留异常类与 extra 透传且不泄明文",
+          (bool(exc_rec.exc_info), exc_rec.exc_info[0] is RuntimeError,
+           getattr(exc_rec, "ark_title", ""), getattr(exc_rec, "token", ""),
+           "EXC_TOK_99" not in str(exc_rec.exc_info[1]),
+           "Traceback" in rendered),
+          (True, True, "告警标题", "***", True, True))
+
+    print("[3. P0-B4: is_real_urlopen 解包 partial/__wrapped__，拦截 301->307 跳海外]")
+    def _custom_stub(req, timeout=None):
+        return None
+
+    @functools.wraps(urllib.request.urlopen)
+    def _wrapped_real(*a, **k):
+        return urllib.request.urlopen(*a, **k)
+
+    check("is_real_urlopen 识别原版/多层 partial/wraps/OpenerDirector.open 且不误杀单测桩",
+          (notify.is_real_urlopen(urllib.request.urlopen),
+           notify.is_real_urlopen(functools.partial(urllib.request.urlopen)),
+           notify.is_real_urlopen(functools.partial(functools.partial(urllib.request.urlopen, cafile=None))),
+           notify.is_real_urlopen(_wrapped_real),
+           notify.is_real_urlopen(urllib.request.build_opener().open),
+           notify.is_real_urlopen(_custom_stub),
+           notify.is_real_urlopen(functools.partial(_custom_stub))),
+          (True, True, True, True, True, False, False))
+
+    class _RedirH(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/hop1":
+                self.send_response(301)
+                self.send_header("Location", "/hop2")
+                self.end_headers()
+            else:
+                self.send_response(307)
+                self.send_header("Location", "http://overseas-blocked.invalid/secret")
+                self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _RedirH)
+    srv.daemon_threads = True
+    srv_t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+    srv_t.start()
+    orig_allow = needtable.is_allowed_domestic_url
+    try:
+        needtable.is_allowed_domestic_url = lambda u: (
+            u.startswith(f"http://127.0.0.1:{srv.server_address[1]}/") or orig_allow(u)
+        )
+        blocked_err = ""
+        try:
+            needtable.open_domestic_url(
+                f"http://127.0.0.1:{srv.server_address[1]}/hop1",
+                timeout=3,
+                opener=functools.partial(urllib.request.urlopen),
+            )
+        except needtable.ForbiddenOverseasError as exc:
+            blocked_err = str(exc)
+        check("partial(urlopen) 走 httpx 逐跳白名单，301->307 跳海外必抛 ForbiddenOverseasError",
+              bool(blocked_err), True)
+    finally:
+        needtable.is_allowed_domestic_url = orig_allow
+        srv.shutdown()
+        srv.server_close()
+        srv_t.join(2.0)
+
+    print("[4. P1-B5: watchdog 支持显式 stop 回收零泄漏 + 目录删除重建自动重挂]")
+    wdir = tmpdir("b5-watch-") / "watched"
+    wdir.mkdir()
+    wake = threading.Event()
+    stop_ev = threading.Event()
+    saved_wcfg = (watch._WATCHDOG_CHECK_S, watch._WATCHDOG_REBUILD_DELAY_S)
+    try:
+        watch._WATCHDOG_CHECK_S = 0.04
+        watch._WATCHDOG_REBUILD_DELAY_S = 0.05
+        check("watch.start 启动成功", watch.start(wdir, wake, stop_event=stop_ev), True)
+        check("活跃监听器计数为 1", watch.active_count(), 1)
+        sub = wdir / "nested"
+        sub.mkdir()
+        wake.clear()
+        (sub / "a.txt").write_text("1", encoding="utf-8")
+        check("嵌套子目录写入触发 wake", wake.wait(2.0), True)
+        # 删除并重建目录：监控线程自动销毁旧 Observer 并在新目录重挂
+        shutil.rmtree(wdir)
+        time.sleep(0.08)
+        wdir.mkdir()
+        time.sleep(0.18)
+        wake.clear()
+        (wdir / "after_rebuild.txt").write_text("2", encoding="utf-8")
+        check("目录删除重建后重挂生效，写入触发 wake", wake.wait(2.0), True)
+        stopped_n = watch.stop(wdir, timeout=2.0)
+        check("watch.stop 彻底回收，活跃计数归零", (stopped_n, watch.active_count()), (1, 0))
+    finally:
+        watch.stop_all(timeout=2.0)
+        watch._WATCHDOG_CHECK_S, watch._WATCHDOG_REBUILD_DELAY_S = saved_wcfg
+
+    print("[5. P1-B6: queues.apply 文件回退对损坏 JSON 结构返回中文错误，0 AttributeError]")
+    from ark_relay.features import commands as _cmds
+    orig_mas = _cmds._mas
+
+    def _refused(*a, **k):
+        raise ConnectionRefusedError("backend down")
+
+    _cmds._mas = _refused
+    try:
+        for idx, raw_cfg in enumerate((
+            "null",
+            '["not","a","dict"]',
+            '{"instances": "bad"}',
+            '{"instances": [123, null, {"uid": "Q1"}], "Q1": "bad"}',
+            '{"instances": [{"uid": "Q1"}], "Q1": {"Info": "bad"}}',
+        )):
+            qroot = tmpdir(f"b6-q-{idx}-")
+            (qroot / "config").mkdir()
+            (qroot / "config" / "QueueConfig.json").write_text(raw_cfg, encoding="utf-8")
+            ok_q, msg_q = queues.apply(qroot, "早班", enabled=False)
+            check(f"queues.apply 坏 JSON #{idx} 安全返回 False 且无崩溃", ok_q, False)
+    finally:
+        _cmds._mas = orig_mas
+
+
+def _part_preaudit_p2_p3_fixes():
+    """回归覆盖主干预审全部 5 项 P2 中危 + P3 低危根治项（polib 降级、库街区跨日防误吞、UIA COM、healthcheck/shutdown/winproc/trigger/banners/smoke）。"""
+    import ast
+    import io
+    import json
+    import sqlite3
+    import threading
+    import types
+    import urllib.error
+    from datetime import datetime, timedelta
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from ark_relay.core import config, desktop, plan, texts, winproc
+    from ark_relay.core.config import SERVER_TZ
+    from ark_relay.features import activity, banners, collect_retry, outcome, shutdown, trigger
+
+    print("[6. P2-1: polib 与纯标准库降级分支对无空行紧邻 fuzzy 与 \\r 完全一致]")
+    adj_po = (
+        'msgid "CleanFirst"\n'
+        'msgstr "第一条干净"\n'
+        '#, fuzzy\n'
+        'msgid "DirtyMiddle"\n'
+        'msgstr "中间模糊"\n'
+        'msgid "CleanLast"\n'
+        'msgstr "最后\\r\\n干净"\n'
+        '#, fuzzy\n'
+        '#~ msgid "Obsolete"\n'
+        '#~ msgstr "废弃"\n'
+        'msgid "AfterObsolete"\n'
+        'msgstr "废弃后干净"\n'
+    )
+    want_pairs = [
+        ("CleanFirst", "第一条干净"),
+        ("CleanLast", "最后\r\n干净"),
+        ("AfterObsolete", "废弃后干净"),
+    ]
+    check("polib 与降级分支输出 100% 一致",
+          (outcome.po_pairs(adj_po), outcome._po_pairs_fallback(adj_po)),
+          (want_pairs, want_pairs))
+    po_dir2 = tmpdir("p2-1-plan-")
+    pf2 = po_dir2 / "data" / "apps" / "ok-ww" / "working" / "i18n" / "zh_CN" / "LC_MESSAGES" / "ok.po"
+    pf2.parent.mkdir(parents=True)
+    pf2.write_text(adj_po, encoding="utf-8")
+    saved_cache2 = plan._OKWW_PO_CACHE
+    try:
+        plan._OKWW_PO_CACHE = None
+        check("plan._okww_zh 复用统一解析结果完全一致", plan._okww_zh(po_dir2), dict(want_pairs))
+    finally:
+        plan._OKWW_PO_CACHE = saved_cache2
+
+    print("[7. P2-2 & P3-1: 库街区跨日/04:00 前/缺时间戳旧缓存 + 429 拒吞晚班补，_safe_int 防 inf/nan]")
+    check("_safe_int 安全拒绝 inf/-inf/nan/bool",
+          [activity._safe_int(x) for x in ("inf", "-inf", "nan", float("inf"), True, False, None)],
+          [None] * 7)
+    ref_morning = datetime(2026, 11, 29, 9, 10, tzinfo=SERVER_TZ)
+    yday_ts = int(datetime(2026, 11, 28, 22, 0, tzinfo=SERVER_TZ).timestamp())
+    pre_reset_ts = int(datetime(2026, 11, 29, 3, 50, tzinfo=SERVER_TZ).timestamp())
+    fresh_today_ts = int(datetime(2026, 11, 29, 9, 5, tzinfo=SERVER_TZ).timestamp())
+
+    def _resp(obj):
+        raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+
+        class _R(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        return _R(raw)
+
+    def _mk_kuro(get_srv_ts, *, refresh_429=True):
+        def _op(req, timeout=10):
+            if req.full_url.endswith("/gamer/role/list"):
+                return _resp({"success": True, "code": 200, "data": [{"gameId": 3, "roleId": "1001", "serverId": "s1"}]})
+            if req.full_url.endswith("/gamer/widget/game3/getData"):
+                data_obj = {
+                    "energyData": {"cur": 40, "total": 240},
+                    "storeEnergyData": {"cur": 0, "total": 480},
+                    "livenessData": {"cur": 100, "total": 100},
+                    "weeklyData": {"cur": 160, "total": 160},
+                }
+                if get_srv_ts is not None:
+                    data_obj["serverTime"] = get_srv_ts
+                return _resp({"success": True, "code": 200, "data": data_obj})
+            if req.full_url.endswith("/gamer/widget/game3/refresh"):
+                if refresh_429:
+                    raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, None)
+                return _resp({"success": True, "code": 200, "data": {
+                    "serverTime": fresh_today_ts,
+                    "livenessData": {"cur": 100, "total": 100},
+                }})
+            raise AssertionError(req.full_url)
+        return _op
+
+    check("昨日缓存 + refresh 429 返回 None（绝不误吞晚班补）",
+          activity.fetch_wuwa_widget("d", "t", opener=_mk_kuro(yday_ts), now=ref_morning), None)
+    check("今日 04:00 刷新线前缓存 + refresh 429 返回 None",
+          activity.fetch_wuwa_widget("d", "t", opener=_mk_kuro(pre_reset_ts), now=ref_morning), None)
+    check("缺少 serverTime + refresh 429 返回 None",
+          activity.fetch_wuwa_widget("d", "t", opener=_mk_kuro(None), now=ref_morning), None)
+    w_ok = activity.fetch_wuwa_widget("d", "t", opener=_mk_kuro(fresh_today_ts), now=ref_morning)
+    check("今日 04:00 后有效缓存正常采用",
+          (w_ok is not None and w_ok["activity"], w_ok is not None and w_ok["server_time"]),
+          (100, fresh_today_ts))
+
+    # morning() 对缺少 server_time 或昨日 server_time 的返回绝不核销，正常走 OK-WW 日志约晚班补
+    saved_fetch2, saved_nextq = activity.fetch_wuwa_widget, activity.next_queue_time
+    try:
+        activity.next_queue_time = lambda d, after: datetime.now(tz=SERVER_TZ) + timedelta(hours=2)
+        for tag, bad_w in (
+            ("缺时间戳", {"activity": 100, "activity_max": 100}),
+            ("昨日时间戳", {"activity": 100, "activity_max": 100,
+                       "server_time": int((datetime.now(tz=SERVER_TZ) - timedelta(days=1)).timestamp())}),
+        ):
+            activity.fetch_wuwa_widget = lambda did, tok, _w=bad_w: dict(_w)
+            sd_act = tmpdir(f"p2-2-{tag}-") / "state"
+            sd_act.mkdir()
+            chk_m = [outcome.Check(activity.LABEL, False, "今天活跃 80 分")]
+            rec_m = types.SimpleNamespace(
+                run_id="r-stale", started=datetime.now(tz=SERVER_TZ), finished=datetime.now(tz=SERVER_TZ),
+            )
+            eng_m = types.SimpleNamespace(
+                cfg=types.SimpleNamespace(kurobbs_did="d", kurobbs_token="t", state_dir=sd_act, automas_dir=None),
+                notifier=types.SimpleNamespace(send_group=lambda *a, **k: []),
+            )
+            activity.morning(eng_m, rec_m, "2026-11-29 09:05:00,000 INFO x y: used all stamina", chk_m)
+            booked = activity.read(sd_act, datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d"))
+            check(f"morning() 拒用{tag}缓存并正常预约晚班补",
+                  ("库街区核验" in chk_m[0].detail, booked.get("result")),
+                  (False, "booked"))
+    finally:
+        activity.fetch_wuwa_widget, activity.next_queue_time = saved_fetch2, saved_nextq
+
+    print("[8. P2-3 & P3-5: Windows 后台线程 UIA 自动初始化 COM + desktop 动态读取 config.IS_WINDOWS]")
+    com_events: list[str] = []
+
+    class _FakeInit:
+        def __enter__(self):
+            com_events.append("enter")
+            return self
+
+        def __exit__(self, *a):
+            com_events.append("exit")
+            return False
+
+    fake_btn = types.SimpleNamespace(
+        Name="开始更新",
+        ControlTypeName="ButtonControl",
+        IsEnabled=True,
+        GetChildren=lambda: [],
+        GetInvokePattern=lambda: types.SimpleNamespace(Invoke=lambda: com_events.append("invoke")),
+    )
+    fake_win = types.SimpleNamespace(
+        Name="鸣潮启动器",
+        ControlTypeName="WindowControl",
+        ClassName="LauncherWnd",
+        IsEnabled=True,
+        GetChildren=lambda: [fake_btn],
+    )
+    fake_root = types.SimpleNamespace(
+        GetChildren=lambda: (com_events.append("enum"), [fake_win])[1],
+    )
+    fake_uia = types.SimpleNamespace(
+        UIAutomationInitializerInThread=_FakeInit,
+        GetRootControl=lambda: fake_root,
+    )
+    uia_res: list = []
+    wt = threading.Thread(target=lambda: uia_res.append(desktop.uia_click_button("title:鸣潮", "开始更新", uia=fake_uia)))
+    wt.start()
+    wt.join(3.0)
+    check("后台线程 UIA 按序 enter -> enum -> invoke -> exit 初始化并释放 COM",
+          (uia_res[0][0], com_events), (True, ["enter", "enum", "invoke", "exit"]))
+
+    class _BoomInit:
+        def __enter__(self):
+            raise OSError("COMError -2147417850")
+
+        def __exit__(self, *a):
+            return False
+
+    ok_boom, msg_boom = desktop.uia_click_button(
+        "title:鸣潮", "开始更新",
+        uia=types.SimpleNamespace(UIAutomationInitializerInThread=_BoomInit, GetRootControl=lambda: fake_root),
+    )
+    check("COM 初始化抛错安全返回 False 回退 OCR", (ok_boom, "COM" in msg_boom), (False, True))
+    saved_is_win = config.IS_WINDOWS
+    try:
+        config.IS_WINDOWS = False
+        check("desktop 动态读取 config.IS_WINDOWS=False",
+              desktop.uia_click_button("title:鸣潮", "开始更新")[1], "非 Windows 环境跳过 UIA")
+    finally:
+        config.IS_WINDOWS = saved_is_win
+
+    print("[9. P2-4/5 & P3-2/4/5: healthcheck 坏库回退、shutdown 兜底、winproc 纯中文、trigger strip、banners 线程私有、smoke state_dir]")
+    # healthcheck.read_modes 坏 state.db 回退完好 state.json
+    hc_src = (Path(__file__).resolve().parents[2] / "scripts" / "mac" / "lib" / "healthcheck.py").read_text(encoding="utf-8")
+    hc_tree = ast.parse(hc_src)
+    rm_node = next(n for n in hc_tree.body if isinstance(n, ast.FunctionDef) and n.name == "read_modes")
+    hc_ns = {"json": json, "sqlite3": sqlite3, "Path": Path}
+    exec(compile(ast.Module(body=[rm_node], type_ignores=[]), "healthcheck.py", "exec"), hc_ns)
+    hc_dir = tmpdir("p2-4-hc-") / "state"
+    hc_dir.mkdir()
+    (hc_dir / "state.db").write_bytes(b"corrupt-sqlite-bytes-not-a-db")
+    (hc_dir / "state.json").write_text(json.dumps({"modes": {"debug_until": "2026-11-29T12:00:00+08:00"}}), encoding="utf-8")
+    check("healthcheck.read_modes 坏 state.db 时回退读完好 state.json",
+          hc_ns["read_modes"](hc_dir), {"debug_until": "2026-11-29T12:00:00+08:00"})
+
+    # shutdown._handle_alarm_hold_side_effects 捕 collect_retry 异常并继续补发进度
+    orig_cr = collect_retry.maybe_run
+    try:
+        def _cr_boom(*a, **k):
+            raise RuntimeError("collect retry exploded")
+
+        collect_retry.maybe_run = _cr_boom
+        sd_sh = tmpdir("p2-5-sh-") / "state"
+        sd_sh.mkdir()
+        sent_interim = []
+        eng_sh = types.SimpleNamespace(
+            _shutdown_key=lambda now: "2026-11-29:morning",
+            cfg=types.SimpleNamespace(report_before_shutdown=True),
+            state=types.SimpleNamespace(
+                dir=sd_sh,
+                report_sent=lambda d: False,
+                interim_sent=lambda d: False,
+                read_ledger=lambda d: [{"run_id": "x"}],
+                mark_interim_sent=lambda d, n: sent_interim.append((d, n)),
+            ),
+            send_daily_now=lambda mark=False: True,
+        )
+        res_sh = shutdown._handle_alarm_hold_side_effects(eng_sh, datetime(2026, 11, 29, 9, 30, tzinfo=SERVER_TZ))
+        check("collect_retry 抛错时不阻断故障留机补发当前进度",
+              (res_sh, sent_interim), (False, [("2026-11-29", 1)]))
+    finally:
+        collect_retry.maybe_run = orig_cr
+
+    # winproc.terminate_pid(True) 不漏英文
+    for bad_pid in (True, False, "abc", None):
+        ok_p, msg_p = winproc.terminate_pid(bad_pid)  # type: ignore[arg-type]
+        check(f"terminate_pid({bad_pid!r}) 拒绝且无英文", (ok_p, texts.plain(msg_p)), (False, []))
+
+    # trigger._same_task 内部 strip
+    check("trigger._same_task 自动去首尾空白匹配",
+          (trigger._same_task("  abcd1234  ", "abcd1234-ef56\n"), trigger._same_task("  ", "abcd1234")),
+          (True, False))
+
+    # banners._js_parser 线程隔离（双线程屏障并发，持有对象引用防 GC 地址复用）
+    parsers_seen: list = []
+    parse_ok: list[bool] = []
+    bar = threading.Barrier(2)
+
+    def _run_parse():
+        p = banners._js_parser()
+        parsers_seen.append(p)
+        bar.wait(3.0)
+        tree = p.parse(b"const x = {a: 1, b: 'ok'};")
+        parse_ok.append(tree.root_node.type == "program")
+
+    t1 = threading.Thread(target=_run_parse)
+    t2 = threading.Thread(target=_run_parse)
+    t1.start()
+    t2.start()
+    t1.join(3.0)
+    t2.join(3.0)
+    check("banners._js_parser 多线程各自独立实例且解析无竞态",
+          (len({id(p) for p in parsers_seen}), parse_ok), (2, [True, True]))
+
+    # smoke.py 状态目录优先读 data/state
+    smoke_src = (Path(__file__).resolve().parents[2] / "scripts" / "windows" / "smoke.py").read_text(encoding="utf-8")
+    check("smoke.py 状态目录优先 data/state 并兼容 root/state",
+          '(data / "state") if (data / "state").exists() else (root / "state")' in smoke_src, True)
+
+
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_collect_history_db, _part_collect_main, _part_collect_blocked, _part_collect_retry_cutoff, _part_collect_retry_robustness, _part_collect_watch, _part_makeup_main, _part_hand_started_retry, _part_makeup_midnight, _part_hand_started_runs, _part_retry_note_time, _part_makeup_outcome_undone_reverts_marker, _part_oss_kuro_polib_structlog_tenacity]))
+    sys.exit(run_parts([_part_collect_history_db, _part_collect_main, _part_collect_blocked, _part_collect_retry_cutoff, _part_collect_retry_robustness, _part_collect_watch, _part_makeup_main, _part_hand_started_retry, _part_makeup_midnight, _part_hand_started_runs, _part_retry_note_time, _part_makeup_outcome_undone_reverts_marker, _part_oss_kuro_polib_structlog_tenacity, _part_preaudit_p0_p1_fixes, _part_preaudit_p2_p3_fixes]))

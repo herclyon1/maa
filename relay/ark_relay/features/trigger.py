@@ -166,7 +166,7 @@ OPEN_CAP = timedelta(hours=24)
 def _same_task(a: str, b: str) -> bool:
     """两个 taskId 是不是同一个任务：完全相同，或者一方是另一方至少 8 位的前缀
     （runtime-snapshot 和日志里偶尔只给前一段）。"""
-    a, b = str(a or "").lower(), str(b or "").lower()
+    a, b = str(a or "").strip().lower(), str(b or "").strip().lower()
     if not a or not b:
         return False
     if a == b:

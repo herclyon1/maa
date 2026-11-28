@@ -32,6 +32,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -343,7 +344,9 @@ _JS_SIMPLE_ESCAPES = {
     "v": "\v", "0": "\0", "\\": "\\", "'": "'", '"': '"', "`": "`", "/": "/",
 }
 _JS_ESC_RE = re.compile(r"\\(?:u\{([0-9A-Fa-f]+)\}|u([0-9A-Fa-f]{4})|x([0-9A-Fa-f]{2})|\r\n|\n|\r|(.))", re.S)
-_JS_PARSER_CACHE: list = []
+_JS_LANG_LOCK = threading.Lock()
+_JS_LANG: list = []
+_JS_PARSER_LOCAL = threading.local()
 
 def _json(url: str, ua: str, data: "bytes | None" = None,
           headers: "dict | None" = None, timeout: int = 20) -> dict:
@@ -443,13 +446,19 @@ def _is_allowed_yituliu_url(url: str, base: str) -> bool:
 
 
 def _js_parser():
-    """懒加载并缓存 tree-sitter-javascript 纯 C 解析器（零手写正则/词法状态机）。"""
-    if not _JS_PARSER_CACHE:
+    """懒加载线程私有 tree-sitter-javascript 纯 C 解析器（共享只读 Language，避免多线程竞态）。"""
+    parser = getattr(_JS_PARSER_LOCAL, "parser", None)
+    if parser is None:
         import tree_sitter  # noqa: PLC0415
         import tree_sitter_javascript as tsjs  # noqa: PLC0415
 
-        _JS_PARSER_CACHE.append(tree_sitter.Parser(tree_sitter.Language(tsjs.language())))
-    return _JS_PARSER_CACHE[0]
+        with _JS_LANG_LOCK:
+            if not _JS_LANG:
+                _JS_LANG.append(tree_sitter.Language(tsjs.language()))
+            lang = _JS_LANG[0]
+        parser = tree_sitter.Parser(lang)
+        _JS_PARSER_LOCAL.parser = parser
+    return parser
 
 
 def _decode_js_escapes(raw: str) -> str:

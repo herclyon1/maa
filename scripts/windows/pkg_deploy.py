@@ -107,7 +107,7 @@ PROBE = ("import json, platform, sqlite3, importlib.metadata as m\n"
          "import selectolax, statemachine, structlog, tenacity, tree_sitter, tree_sitter_javascript, wakepy, watchdog.observers\n"
          "import comtypes, pythoncom, pywintypes, uiautomation\n"
          "import win32api, win32event, win32service, win32serviceutil, win32ts\n"
-         "import winrt.windows.media.ocr\n"
+         "import winrt.windows.globalization, winrt.windows.graphics.imaging, winrt.windows.media.ocr, winrt.windows.storage\n"
          "print(json.dumps({'py': platform.python_version(),"
          " 'pkgs': {d.metadata['Name']: d.version for d in m.distributions()}}))\n")
 

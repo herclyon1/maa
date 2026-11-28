@@ -323,9 +323,11 @@ nothing is dropped when the group refuses; nothing loops back from the push path
         n = _Notifier(fail=1000)
         h = make(n, H, retry=(10,))
         eng.error("重启前没送出去的错")
-        time.sleep(0.2)
-        drop(h)
         QH = H / getattr(errwatch, "QUEUE_FILE", "errwatch-queue.json")
+        t0 = time.monotonic()
+        while (not QH.exists() or not n.tries) and time.monotonic() - t0 < 1.0:
+            time.sleep(0.01)
+        drop(h)
         check("还在盘上", QH.exists() and [x["line"] for x in json.loads(QH.read_text(encoding="utf-8"))],
               ["重启前没送出去的错"])
         n2 = _Notifier()
@@ -655,7 +657,7 @@ nothing is dropped when the group refuses; nothing loops back from the push path
 
         class _Slow(_Notifier):
             def send(self, title, body, *, alert=False, daily=False):
-                time.sleep(0.3)
+                time.sleep(0.2)
                 return super().send(title, body, alert=alert, daily=daily)
 
         D = TMP / "drain"
@@ -1593,6 +1595,7 @@ def _part_alertlog_main():
     import json
     import logging
     import os
+    import threading
     import time
     import urllib.error
     import urllib.request
@@ -1752,18 +1755,20 @@ def _part_alertlog_main():
     n = Notifier(cfg)
     n._fan_out = lambda title, body, **kw: (["企业微信机器人"], {})
     fake = FakeCos()
-    fake.delay = 0.8
+    fake.delay = 0.25
     n._alerts = alertlog.AlertLog(cfg.state_dir, put=fake.put, get=fake.get)
     t0 = time.monotonic()
     check("报警送达", n.send(texts.ROUND_INCOMPLETE, WW_BODY, alert=True), [])
-    check("COS 慢 0.8 秒，推送不等它", time.monotonic() - t0 < 0.5)
+    check("COS 慢 0.25 秒，推送不等它", time.monotonic() - t0 < 0.15)
     n.send("📋 10-05 · 全绿 ✅", "正文", daily=True)
     n.send("🆕 游戏更新", "正文")
     n.send("🔄 中继已更新", "正文", alert=True)
     n.send_group("📣 明天开卡池", "正文")
     fake.delay = 0.0
     wait_puts(fake, 2)
-    time.sleep(0.3)
+    for _t in list(threading.enumerate()):
+        if _t.name in ("alarm-copy", "alarm-mac"):
+            _t.join(3.0)
     key = alertlog.key_for(alertlog.beijing().strftime("%Y%m%d"))
     got = lines(fake, key)
     check("群报警和 send_group 抄了，日报、普通信息、只记日志的没抄", [x["title"] for x in got],
@@ -1771,7 +1776,9 @@ def _part_alertlog_main():
     check("版本是这台机器正在跑的代码版本", got and got[0]["version"], "20261005153900")
     n._fan_out = lambda title, body, **kw: ([], {"企业微信机器人": "60020"})
     n.send("❌ OK-WW 失败", "没送到", alert=True)
-    time.sleep(0.3)
+    for _t in list(threading.enumerate()):
+        if _t.name in ("alarm-copy", "alarm-mac"):
+            _t.join(3.0)
     check("没送到的报警不抄（调用方每轮重发，抄了就是一串重复）",
           [x["title"] for x in lines(fake, key)][-1], "📣 明天开卡池")
 
@@ -2036,6 +2043,8 @@ def _part_macpush():  # noqa: C901
     from ark_relay.core.notify import Notifier
     from ark_relay.core.statestore import StateStore
 
+    _macs: list = []
+
     class Mac:
         """A stand-in for the Mac's listener: keeps every body it was POSTed."""
 
@@ -2071,8 +2080,21 @@ def _part_macpush():  # noqa: C901
 
             self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
             self.srv.daemon_threads = True
-            threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+            self._thread = threading.Thread(
+                target=self.srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True,
+            )
+            self._thread.start()
             self.url = f"http://127.0.0.1:{self.srv.server_address[1]}/alert"
+            _macs.append(self)
+
+        def close(self):
+            self.release.set()
+            try:
+                self.srv.shutdown()
+                self.srv.server_close()
+            except OSError:
+                pass
+            self._thread.join(2.0)
 
         def titles(self):
             return [x.get("title") for x in self.got]
@@ -2159,8 +2181,8 @@ def _part_macpush():  # noqa: C901
     join(th0)
     check("放行后送到，队列空", (gate.titles(), mp0.pending()), (["⚠️ 卡住的"], []))
     slow = Mac()
-    slow.delay = 1.0
-    mp = macpush.MacPush(TMP / "slow", slow.url, timeout=0.3)
+    slow.delay = 0.35
+    mp = macpush.MacPush(TMP / "slow", slow.url, timeout=0.1)
     th = mp.push(alertlog.row("⚠️ 慢的", "a"))
     join(th)
     check("超时的留在队列里", [x["title"] for x in mp.pending()], ["⚠️ 慢的"])
@@ -2246,7 +2268,7 @@ def _part_macpush():  # noqa: C901
 
     print("\n[同时来几条：只有一个在发，后来的不丢]")
     mac4 = Mac()
-    mac4.delay = 0.2
+    mac4.delay = 0.05
     mp = macpush.MacPush(TMP / "burst", mac4.url)
     ts = [mp.push(alertlog.row(f"⚠️ {i}", "")) for i in range(5)]
     for t in ts:
@@ -2305,6 +2327,9 @@ def _part_macpush():  # noqa: C901
     check("queued row sent after the network came back", _got, ["08:22 queued"])
     check("queue empty after", _shared.pending(), [])
     check("switched off (no URL): nothing", macpush.flush_after_network_ok(_Cfg(TMP / "netoff", "")), None)
+
+    for _m in _macs:
+        _m.close()
 
     if fails:
         print("FAILED:", fails)

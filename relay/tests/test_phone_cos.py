@@ -345,7 +345,7 @@ def _part_blocker02_cos_cmd_and_dual_write():
                 pass
 
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _StubHandler)
-        t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+        t_srv = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         t_srv.start()
         try:
             home = tmpdir("b02-ordernow-")
@@ -1062,7 +1062,8 @@ def _verify_signoff_order_now(wrap_deep, texts):
             pass
 
     srv3 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H3)
-    threading.Thread(target=srv3.serve_forever, daemon=True).start()
+    t_srv3 = threading.Thread(target=srv3.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+    t_srv3.start()
     try:
         home3 = tmpdir("signoff-f3-")
         (home3 / ".config" / "ark").mkdir(parents=True)
@@ -1110,6 +1111,7 @@ def _verify_signoff_order_now(wrap_deep, texts):
     finally:
         srv3.shutdown()
         srv3.server_close()
+        t_srv3.join(2.0)
 
 
 if __name__ == "__main__":

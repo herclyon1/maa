@@ -16,8 +16,8 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from ark_relay.core import winproc
-from ark_relay.core.config import IS_WINDOWS, atomic_write_text, atomic_write_bytes
+from ark_relay.core import config as _config, winproc
+from ark_relay.core.config import atomic_write_text, atomic_write_bytes
 
 _log_procs = logging.getLogger("ark.procs")
 
@@ -176,7 +176,7 @@ def acquire_desktop_lock(timeout: float = 90.0, *, name: str = DESKTOP_LOCK_NAME
         raise TimeoutError("桌面操作排他锁等待超时")
     win_handle = 0
     try:
-        if IS_WINDOWS or _WIN_LOCK_BACKEND is not None:
+        if (_config.IS_WINDOWS and sys.platform == "win32") or _WIN_LOCK_BACKEND is not None:
             left = max(0.0, deadline - time.monotonic())
             win_handle = _win_lock_acquire(name, left)
         _DESKTOP_LOCK_TL.depth = 1
@@ -204,7 +204,7 @@ def resolve_pwsh() -> Path:
     2. 滚动安装路径 C:\\Program Files\\PowerShell\\7\\pwsh.exe；
     3. PATH 中的 pwsh / pwsh.exe。
     """
-    if IS_WINDOWS:
+    if _config.IS_WINDOWS:
         try:
             import winreg  # noqa: PLC0415 - 仅在 Windows 上存在
 
@@ -1269,6 +1269,17 @@ def _uia_invoke_or_click(win, ctrl) -> str:
     return "Click"
 
 
+@contextmanager
+def _uia_com_scope(uia):
+    """在 Windows 后台线程初始化 UIA COM 环境（兼容无 UIAutomationInitializerInThread 的离线替身）。"""
+    init_cls = getattr(uia, "UIAutomationInitializerInThread", None)
+    if callable(init_cls):
+        with init_cls():
+            yield
+        return
+    yield
+
+
 def uia_click_button(focus: str | None, texts: "str | tuple[str, ...] | list[str]", *,
                      timeout: float = 5.0, uia=None) -> tuple[bool, str]:
     """基于 uiautomation 控件树在指定窗口内查找并点击按钮，彻底告别斜图 40px OCR 偏移误点。
@@ -1280,7 +1291,7 @@ def uia_click_button(focus: str | None, texts: "str | tuple[str, ...] | list[str
     if not wants:
         return False, "未指定目标按钮文字"
     if uia is None:
-        if not IS_WINDOWS:
+        if not _config.IS_WINDOWS:
             return False, "非 Windows 环境跳过 UIA"
         try:
             import uiautomation as uia  # noqa: PLC0415 - Windows 专用可选依赖
@@ -1289,38 +1300,42 @@ def uia_click_button(focus: str | None, texts: "str | tuple[str, ...] | list[str
 
     deadline = time.monotonic() + max(0.2, float(timeout))
     try:
-        win = _uia_find_window(uia, focus)
-    except Exception as exc:  # noqa: BLE001
-        return False, f"枚举 UIA 窗口失败：{type(exc).__name__}: {exc}"
-    if win is None:
-        return False, f"UIA 没找到 {focus} 的窗口"
+        with _uia_com_scope(uia):
+            try:
+                win = _uia_find_window(uia, focus)
+            except Exception as exc:  # noqa: BLE001
+                return False, f"枚举 UIA 窗口失败：{type(exc).__name__}: {exc}"
+            if win is None:
+                return False, f"UIA 没找到 {focus} 的窗口"
 
-    # 广度优先遍历目标窗口内的控件树（上限 500 节点 + 超时截断），仅匹配可用 ButtonControl
-    best: tuple[tuple[int, int], object, str, str] | None = None
-    queue: list = [win]
-    visited = 0
-    while queue and visited < _UIA_MAX_NODES and time.monotonic() < deadline:
-        node = queue.pop(0)
-        visited += 1
-        info = _uia_node_info(node)
-        if info is None or not info[0]:
-            continue
-        _enabled, cname, ctype = info
-        rank = _uia_match_rank(cname, ctype, wants)
-        if rank is not None and (best is None or rank < best[0]):
-            best = (rank, node, cname, ctype)
-            if rank == (0, 0):  # 精确命中的首个目标 ButtonControl 直接锁定
-                break
-        queue.extend(_uia_node_children(node))
+            # 广度优先遍历目标窗口内的控件树（上限 500 节点 + 超时截断），仅匹配可用 ButtonControl
+            best: tuple[tuple[int, int], object, str, str] | None = None
+            queue: list = [win]
+            visited = 0
+            while queue and visited < _UIA_MAX_NODES and time.monotonic() < deadline:
+                node = queue.pop(0)
+                visited += 1
+                info = _uia_node_info(node)
+                if info is None or not info[0]:
+                    continue
+                _enabled, cname, ctype = info
+                rank = _uia_match_rank(cname, ctype, wants)
+                if rank is not None and (best is None or rank < best[0]):
+                    best = (rank, node, cname, ctype)
+                    if rank == (0, 0):  # 精确命中的首个目标 ButtonControl 直接锁定
+                        break
+                queue.extend(_uia_node_children(node))
 
-    if best is None:
-        return False, f"窗口内扫描 {visited} 个控件未找到「{'/'.join(wants)}」"
-    _rank, target, cname, ctype = best
-    try:
-        how = _uia_invoke_or_click(win, target)
-    except Exception as exc:  # noqa: BLE001
-        return False, f"命中「{cname}」({ctype}) 但触发失败：{type(exc).__name__}: {exc}"
-    return True, f"命中「{cname}」({ctype}，方式 {how})"
+            if best is None:
+                return False, f"窗口内扫描 {visited} 个控件未找到「{'/'.join(wants)}」"
+            _rank, target, cname, ctype = best
+            try:
+                how = _uia_invoke_or_click(win, target)
+            except Exception as exc:  # noqa: BLE001
+                return False, f"命中「{cname}」({ctype}) 但触发失败：{type(exc).__name__}: {exc}"
+            return True, f"命中「{cname}」({ctype}，方式 {how})"
+    except Exception as exc:  # noqa: BLE001 - 后台线程 COM 初始化失败时安全返回 False 回退 OCR
+        return False, f"初始化 UIA COM 环境失败：{type(exc).__name__}: {exc}"
 
 
 def ocr_image_file(path: Path, timeout: float = 15.0) -> "str | None":
@@ -1328,7 +1343,7 @@ def ocr_image_file(path: Path, timeout: float = 15.0) -> "str | None":
 
     成功返回按行拼接的文本（可能为空串）；非 Windows、文件缺失、超时或 OCR 出错时返回 None。
     """
-    if not IS_WINDOWS or not Path(path).is_file():
+    if not _config.IS_WINDOWS or not Path(path).is_file():
         return None
     target = Path(path).resolve()
     pool = ThreadPoolExecutor(max_workers=1)

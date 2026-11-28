@@ -292,6 +292,18 @@ def _settle(s: dict) -> None:
             h.close()
         except Exception:  # noqa: BLE001
             pass
+    wmod = sys.modules.get("ark_relay.core.watch")
+    if wmod is not None and callable(getattr(wmod, "stop_all", None)):
+        try:
+            wmod.stop_all(timeout=1.5)
+        except Exception:  # noqa: BLE001
+            pass
+    cwmod = sys.modules.get("ark_relay.features.collect_watch")
+    if cwmod is not None and callable(getattr(cwmod, "stop_all", None)):
+        try:
+            cwmod.stop_all(timeout=1.5)
+        except Exception:  # noqa: BLE001
+            pass
     end = time.monotonic() + SETTLE_S
     for t in [t for t in threading.enumerate() if t not in s["threads"]]:
         t.join(max(0.0, end - time.monotonic()))

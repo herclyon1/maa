@@ -18,6 +18,7 @@ import re
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 
 from filelock import FileLock, Timeout as FileLockTimeout
@@ -61,22 +62,186 @@ def log_file_error() -> "OSError | None":
 
 
 _SENSITIVE_KEY_RE = re.compile(
-    r"(?i)(token|secret|password|passwd|apikey|api_key|authorization|cookie|pin)"
+    r"(?i)(?:token|secret|password|passwd|apikey|api_key|authorization|cookie|(?:^|_)(?:key|pin)(?:_code)?$)"
 )
-_SENSITIVE_VAL_RE = re.compile(r"(?i)(key=|secret=|token=)([^&\s]+)")
+# JSON / Python 字典文本中的敏感字段脱敏（兼容双引号、单引号与纯数字 pin，保留原有引号格式）
+_SENSITIVE_JSON_RE = re.compile(
+    r'(?i)(["\'](?:[A-Za-z0-9_]*(?:token|secret|password|passwd|apikey|api_key|authorization|cookie)'
+    r'|(?:[A-Za-z0-9_]+_)?(?:key|pin)(?:_code)?)["\']\s*:\s*)'
+    r'("(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\'|\d+(?:\.\d+)?)'
+)
+# Authorization 头脱敏（含 Authorization: Bearer/Basic <tok> 或原始签名串），值仅限 ASCII，绝不吞后续中文
+_SENSITIVE_AUTH_HDR_RE = re.compile(
+    r'(?i)(?<![A-Za-z0-9_])(authorization\s*[:=]\s*)'
+    r'(?:(Bearer|Basic)\s+)?'
+    r'("(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\'|[A-Za-z0-9._~+/=%&-]+)'
+)
+# 独立 Bearer / Basic 令牌脱敏（仅限 ASCII 凭据字符，不跨中文/空格/标点误吞）
+_SENSITIVE_BEARER_RE = re.compile(
+    r"(?i)\b(Bearer|Basic)(\s+)[A-Za-z0-9._~+/=%-]+"
+)
+# URL 查询参数与键值文本脱敏（key=/secret=/token=/pin=/password=...）：仅匹配 ASCII 凭据字符集或引号串，绝不吞无空格中文
+_SENSITIVE_KV_RE = re.compile(
+    r'(?i)(?<![A-Za-z0-9_])('
+    r'(?:[A-Za-z0-9_]*(?:secret|token|password|passwd|apikey|api_key|cookie)'
+    r'|(?:[A-Za-z0-9_]+_)?(?:key|pin)(?:_code)?)'
+    r'\s*=\s*)'
+    r'("(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\'|[A-Za-z0-9._~+/=%-]+)'
+)
+
+
+class _RedactedException(Exception):
+    """脱敏后的异常替身：保留异常文本供 errwatch/Formatter 读取，彻底剥离原始敏感载荷。"""
+
+
+class _RedactLogFilter(logging.Filter):
+    """将 structlog 脱敏后的异常堆栈写入 LogRecord.exc_text，避免 Formatter 回读原始堆栈。"""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        tb_text = getattr(record, "_ark_redacted_exc_text", None)
+        if tb_text is not None:
+            if not record.exc_text:
+                record.exc_text = tb_text
+            try:
+                delattr(record, "_ark_redacted_exc_text")
+            except AttributeError:
+                pass
+        return True
+
+
+def _attach_redact_filter(target) -> None:
+    """幂等挂载 _RedactLogFilter 到 logger 或 handler，不重复叠加。"""
+    if not any(isinstance(f, _RedactLogFilter) for f in getattr(target, "filters", ())):
+        target.addFilter(_RedactLogFilter())
+
+
+def _redact_text(text: str) -> str:
+    """对任意文本执行全通道脱敏：JSON 字段、Authorization/Bearer/Basic、URL/键值敏感参数，且绝不吞无空格中文。"""
+    if not text:
+        return text
+
+    def _sub_json(m: re.Match) -> str:
+        val = m.group(2)
+        if val.startswith("'"):
+            return f"{m.group(1)}'***'"
+        return f'{m.group(1)}"***"'
+
+    def _sub_auth(m: re.Match) -> str:
+        scheme = m.group(2)
+        val = m.group(3)
+        if scheme:
+            return f"{m.group(1)}{scheme} ***"
+        if val.startswith('"'):
+            return f'{m.group(1)}"***"'
+        if val.startswith("'"):
+            return f"{m.group(1)}'***'"
+        return f"{m.group(1)}***"
+
+    def _sub_kv(m: re.Match) -> str:
+        val = m.group(2)
+        if val.startswith('"'):
+            return f'{m.group(1)}"***"'
+        if val.startswith("'"):
+            return f"{m.group(1)}'***'"
+        return f"{m.group(1)}***"
+
+    out = _SENSITIVE_JSON_RE.sub(_sub_json, text)
+    out = _SENSITIVE_AUTH_HDR_RE.sub(_sub_auth, out)
+    out = _SENSITIVE_BEARER_RE.sub(r"\1\2***", out)
+    out = _SENSITIVE_KV_RE.sub(_sub_kv, out)
+    return out
+
+
+def _redact_value(val, _depth: int = 0):
+    """递归脱敏字符串与嵌套 dict/list/tuple/set 容器值（限制最大深度防循环引用）。"""
+    if isinstance(val, str):
+        return _redact_text(val)
+    if _depth >= 8:
+        return val
+    if isinstance(val, dict):
+        out = {}
+        for k, v in val.items():
+            if _SENSITIVE_KEY_RE.search(str(k)):
+                out[k] = "***"
+            else:
+                out[k] = _redact_value(v, _depth + 1)
+        return out
+    if isinstance(val, list):
+        return [_redact_value(item, _depth + 1) for item in val]
+    if isinstance(val, tuple):
+        return tuple(_redact_value(item, _depth + 1) for item in val)
+    if isinstance(val, set):
+        return {_redact_value(item, _depth + 1) for item in val}
+    if isinstance(val, frozenset):
+        return frozenset(_redact_value(item, _depth + 1) for item in val)
+    return val
+
+
+def _sanitize_exc_info(exc_info):
+    """解析并脱敏 exc_info（兼容 True / Exception / 三元组），返回 (脱敏三元组, 脱敏堆栈文本)。"""
+    if not exc_info:
+        return None, None
+    if exc_info is True:
+        typ, val, tb = sys.exc_info()
+    elif isinstance(exc_info, BaseException):
+        typ, val, tb = type(exc_info), exc_info, exc_info.__traceback__
+    elif isinstance(exc_info, tuple) and len(exc_info) == 3:
+        typ, val, tb = exc_info
+    else:
+        return None, None
+    if typ is None:
+        return None, None
+    try:
+        raw_tb = "".join(traceback.format_exception(typ, val, tb)).rstrip("\r\n")
+    except Exception:  # noqa: BLE001 - 极端异常对象无法 format_exception 时安全退回短描述
+        raw_tb = f"{typ.__name__}: {val}"
+    tb_text = _redact_text(raw_tb)
+    safe_msg = _redact_text("" if val is None else str(val))
+    safe_val = _RedactedException(safe_msg)
+    # 置 tb=None 避免任何下游直接 format_exception(*record.exc_info) 漏出源码行明文；
+    # 完整脱敏堆栈已通过 _ark_redacted_exc_text -> record.exc_text 交给 Formatter 落盘。
+    return (typ, safe_val, None), tb_text
 
 
 def _redact_structlog(_logger, _method_name: str, event_dict: dict) -> dict:
-    """统一脱敏处理器：屏蔽结构化日志字段中的密钥/令牌与 URL 查询参数敏感值。"""
+    """统一脱敏处理器：覆盖 event、嵌套容器、extra 及 exc_info 异常消息与堆栈全通道。"""
     for k in list(event_dict.keys()):
         if k == "event":
             if isinstance(event_dict[k], str):
-                event_dict[k] = _SENSITIVE_VAL_RE.sub(r"\1***", event_dict[k])
+                event_dict[k] = _redact_text(event_dict[k])
+            else:
+                event_dict[k] = _redact_value(event_dict[k])
+            continue
+        if k == "exc_info":
+            sanitized, tb_text = _sanitize_exc_info(event_dict[k])
+            if sanitized is not None:
+                event_dict["exc_info"] = sanitized
+                if tb_text:
+                    cur_extra = event_dict.get("extra")
+                    merged = dict(cur_extra) if isinstance(cur_extra, dict) else {}
+                    merged["_ark_redacted_exc_text"] = tb_text
+                    event_dict["extra"] = merged
+            else:
+                event_dict[k] = None
+            continue
+        if k == "extra":
+            if isinstance(event_dict[k], dict):
+                red_extra = {}
+                for ek, ev in event_dict[k].items():
+                    if ek == "_ark_redacted_exc_text":
+                        red_extra[ek] = ev
+                    elif _SENSITIVE_KEY_RE.search(str(ek)):
+                        red_extra[ek] = "***"
+                    else:
+                        red_extra[ek] = _redact_value(ev)
+                event_dict[k] = red_extra
+            continue
+        if k in ("logger", "level", "stack_info"):
             continue
         if _SENSITIVE_KEY_RE.search(str(k)):
             event_dict[k] = "***"
-        elif isinstance(event_dict[k], str):
-            event_dict[k] = _SENSITIVE_VAL_RE.sub(r"\1***", event_dict[k])
+        else:
+            event_dict[k] = _redact_value(event_dict[k])
     return event_dict
 
 
@@ -109,6 +274,13 @@ def _configure_structlog() -> bool:
         import structlog  # noqa: PLC0415
     except ImportError:
         return False
+
+    class _RedactingLoggerFactory(structlog.stdlib.LoggerFactory):
+        def __call__(self, *args):
+            lg = super().__call__(*args)
+            _attach_redact_filter(lg)
+            return lg
+
     structlog.configure(
         processors=[
             structlog.contextvars.merge_contextvars,
@@ -118,7 +290,7 @@ def _configure_structlog() -> bool:
             _render_stdlib_kwargs,
         ],
         wrapper_class=structlog.stdlib.BoundLogger,
-        logger_factory=structlog.stdlib.LoggerFactory(),
+        logger_factory=_RedactingLoggerFactory(),
         cache_logger_on_first_use=False,
     )
     return True
@@ -151,6 +323,8 @@ def _setup_logging(verbose: bool) -> None:
             handlers.append(RelayLogHandler(path))
         except OSError as exc:
             _LOG_FILE_ERROR[0] = exc    # a missing log file must not stop the relay
+    for _h in handlers:
+        _attach_redact_filter(_h)
     logging.basicConfig(
         level=logging.DEBUG if verbose else logging.INFO,
         format="%(asctime)s %(levelname)-7s %(name)s  %(message)s",

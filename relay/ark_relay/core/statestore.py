@@ -181,10 +181,37 @@ RED_LINE = re.compile(r"^🔴 (R-\d{8}-\d{4}-\d+) (.*)$")
 DONE_LINE = re.compile(r"^✅ (R-\d{8}-\d{4}-\d+) 已处理（(.+?)）")
 
 
+def _tmp_roots() -> set[Path]:
+    """收集当前进程可能使用的临时目录根（解析符号链接），防止将临时根目录直接作 state_dir 时越界写 $TMPDIR/tech。"""
+    roots: set[Path] = set()
+    candidates = [
+        tempfile.gettempdir(),
+        os.environ.get("TMPDIR", ""),
+        os.environ.get("TEMP", ""),
+        os.environ.get("TMP", ""),
+        "/tmp",
+    ]
+    for raw in candidates:
+        if not raw:
+            continue
+        try:
+            roots.add(Path(raw).resolve())
+        except OSError:
+            pass
+    return roots
+
+
 def tech_dir(state_dir: "Path | str | None" = None) -> Path:
-    """<state dir>/../tech - next to state/ and relay.log on the machine."""
-    base = Path(state_dir or os.environ.get("ARK_STATE_DIR", "./ark-state"))
-    return base.resolve().parent / "tech"
+    """<state dir>/../tech - next to state/ and relay.log on the machine.
+
+    当 state_dir 本身就是系统临时目录根或其一级子目录（如单测直接把 mkdtemp() 根目录当作 state_dir）时，
+    落到 <state dir>/tech，杜绝越界污染 $TMPDIR/tech。
+    """
+    base = Path(state_dir or os.environ.get("ARK_STATE_DIR", "./ark-state")).resolve()
+    roots = _tmp_roots()
+    if base in roots or base.parent in roots:
+        return base / "tech"
+    return base.parent / "tech"
 
 
 def path_for(day: str, state_dir=None) -> Path:

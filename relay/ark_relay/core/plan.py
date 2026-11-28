@@ -309,26 +309,10 @@ def _okww_zh(okww_dir: Path | None) -> dict[str, str]:
         text = po.read_text(encoding="utf-8-sig", errors="replace")
     except OSError:
         return _OKWW_PO_CACHE
-    clean = text.lstrip("\ufeff")
-    try:
-        import polib  # noqa: PLC0415
-    except ImportError:
-        from ark_relay.features.outcome import po_pairs  # noqa: PLC0415
-        for src, dst in po_pairs(clean):
-            _OKWW_PO_CACHE[src] = dst
-        return _OKWW_PO_CACHE
-    try:
-        if "\n" in clean or "\r" in clean:
-            catalog = polib.pofile(clean)
-            for entry in catalog:
-                if (not entry.obsolete and not entry.fuzzy and not entry.msgid_plural
-                        and entry.msgid and entry.msgstr):
-                    _OKWW_PO_CACHE[entry.msgid] = entry.msgstr
-            return _OKWW_PO_CACHE
-    except (OSError, ValueError):
-        from ark_relay.features.outcome import po_pairs  # noqa: PLC0415
-        for src, dst in po_pairs(clean):
-            _OKWW_PO_CACHE[src] = dst
+    # 统一复用 outcome.po_pairs（polib 主路径 + 条目边界对齐的纯标准库降级兜底），保持两处解析 100% 一致
+    from ark_relay.features.outcome import po_pairs  # noqa: PLC0415
+    for src, dst in po_pairs(text):
+        _OKWW_PO_CACHE[src] = dst
     return _OKWW_PO_CACHE
 
 

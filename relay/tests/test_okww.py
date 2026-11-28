@@ -1315,7 +1315,6 @@ def _part_okww_battle_pass_claim():
     """OK-WW's battle pass (先约电台): a page that did not open is tried once more, then reported."""
     import ast
     import re
-    import tempfile
     import textwrap
     import types
 
@@ -1483,12 +1482,16 @@ def _part_okww_battle_pass_claim():
             if m not in drop_hooks
         }
         mod.DailyTask = type("DailyTask", (), base_attrs)
-        # inspect.getsource needs the function to come from a file; give it the fixture's text.
-        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as fh:
-            fh.write("import re\n\n\nclass DailyTask:\n" + "".join(
-                text.splitlines(keepends=True)[_span(text)[0]:_span(text)[1]]))
+        # inspect.getsource needs the function to come from a file; give it the fixture's text
+        # inside a managed tmpdir so _parts._cleanup removes it on exit (0 $TMPDIR leak).
+        src_file = tmpdir("okww-bp-") / "daily_task_fixture.py"
+        src_file.write_text(
+            "import re\n\n\nclass DailyTask:\n" + "".join(
+                text.splitlines(keepends=True)[_span(text)[0]:_span(text)[1]]),
+            encoding="utf-8",
+        )
         scope = {}
-        exec(compile(Path(fh.name).read_text(encoding="utf-8"), fh.name, "exec"), scope)
+        exec(compile(src_file.read_text(encoding="utf-8"), str(src_file), "exec"), scope)
         mod.DailyTask.claim_battle_pass = scope["DailyTask"].claim_battle_pass
         sys.modules.update({"src": _fake_module("src"), "src.task": _fake_module("src.task"),
                             "src.task.DailyTask": mod})

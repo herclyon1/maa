@@ -244,7 +244,9 @@ def terminate_pid(
     timeout: float = 10.0,
 ) -> tuple[bool, str]:
     """按 PID 终止单个进程（可选校验进程名防 PID 复用误杀、可选先收子进程树并等待真正退出）。"""
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+    if isinstance(pid, bool) or not isinstance(pid, int):
+        return False, "无效编号"
+    if pid <= 0:
         return False, f"无效编号：{pid}"
     if psutil is None:
         return False, "缺少系统程序管理组件"
