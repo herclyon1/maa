@@ -1135,9 +1135,22 @@ def _part_preupdate_once():
         check(f"隔了 {RETRY_MIN} 分钟 → 允许重试一次",
               should_run(d, now + timedelta(minutes=RETRY_MIN)), True)
 
-        # 记账文件坏掉不能变成「从此不跑」
-        (d / "state.json").write_text("{坏的", encoding="utf-8")     # 状态文件整个坏掉
-        check("记账文件损坏 → 照跑", should_run(d, now), True)
+        # 记账文件坏掉不能变成「从此不跑」——同时保留 .corrupt-* 备份且不静默清盘覆写
+        d_bad_db = tmpdir()
+        mark_run(d_bad_db, now, clean=True)
+        bad_db_bytes = b"not-a-valid-sqlite-database-file"
+        (d_bad_db / "state.db").write_bytes(bad_db_bytes)
+        check("记账文件损坏（state.db）→ 照跑", should_run(d_bad_db, now), True)
+        check("损坏 state.db 留存 .corrupt-* 备份且原件未被覆写清盘",
+              (bool(list(d_bad_db.glob("state.db.corrupt-*"))), (d_bad_db / "state.db").read_bytes()),
+              (True, bad_db_bytes))
+        d_bad_json = tmpdir()
+        (d_bad_json / "state.json").write_text("{坏的", encoding="utf-8")     # 旧状态文件损坏
+        check("旧记账文件损坏（state.json）→ 照跑", should_run(d_bad_json, now), True)
+        check("损坏旧 state.json 留存 .corrupt-* 备份且原件未被覆写",
+              (bool(list(d_bad_json.glob("state.json.corrupt-*"))),
+               (d_bad_json / "state.json").read_text(encoding="utf-8")),
+              (True, "{坏的"))
         StateStore(d).set("updates", "preupdate", {"day": "2026-08-31"})   # 缺 at
         check("记账缺时间戳 → 照跑", should_run(d, now), True)
 

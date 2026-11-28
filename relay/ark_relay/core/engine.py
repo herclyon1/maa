@@ -28,6 +28,7 @@ from ark_relay.features import report
 from ark_relay.features import shutdown
 from ark_relay.core.config import SERVER_TZ, Config, RunRecord
 from ark_relay.core.ledger import State
+from ark_relay.core.statestore import StateCorruptError
 from ark_relay.features.handle import MISSED_GRACE_MIN
 from ark_relay.core.notify import Notifier
 from ark_relay.core.collector import Source
@@ -337,7 +338,8 @@ def _note_other_modes_in(state_dir: Path, automas_dir, snap, busy: bool, now: da
                          app_tasks: "list | None" = None) -> None:
     import json  # noqa: PLC0415
     from ark_relay.core.config import atomic_write_text  # noqa: PLC0415
-    at = now.strftime("%m-%d %H:%M:%S")
+    # 统一使用带年份的完整 ISO-8601 时间戳（避免跨年歧义）
+    at = now.strftime("%Y-%m-%d %H:%M:%S")
     found: list[dict] = []
     for task in (snap or {}).get("tasks") or []:
         tid = str((task or {}).get("taskId") or "")
@@ -360,10 +362,25 @@ def _note_other_modes_in(state_dir: Path, automas_dir, snap, busy: bool, now: da
         return
     path = state_dir / BUSY_FILE
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
         data = {}
-    seen = data.get("seen") if isinstance(data, dict) and isinstance(data.get("seen"), list) else []
+    except OSError as exc:
+        # 已有记录文件读失败时显式报 ERROR 并 fail-closed 退出，绝不按空覆写清盘
+        log.error("读取非代理任务记录文件 %s 失败（%s: %s），拒绝按空覆写清盘",
+                  path.name, type(exc).__name__, exc, exc_info=True)
+        return
+    else:
+        try:
+            data = json.loads(raw)
+        except ValueError as exc:
+            log.error("非代理任务记录文件 %s JSON 已损坏（%s），拒绝按空覆写清盘",
+                      path.name, exc, exc_info=True)
+            return
+        if not isinstance(data, dict):
+            log.error("非代理任务记录文件 %s 格式异常（非 JSON 对象），拒绝按空覆写清盘", path.name)
+            return
+    seen = data.get("seen") if isinstance(data.get("seen"), list) else []
     known = {(o.get("task"), o.get("busy")) for o in seen if isinstance(o, dict)}
     new = [o for o in found if (o["task"], o["busy"]) not in known]
     if new:
@@ -380,9 +397,14 @@ SKIP_FAILED = texts.SKIP_FAILED
 def skip_failed(state_dir, msg: str) -> bool:
     """Whether a message of modes.process_skip is a failure: modes writes every failed
     engage or restore as a red receipt (ok false) with the same words, for the phone
-    page; an acknowledgement is a green receipt or none."""
+    page; an acknowledgement is a green receipt or none.
+
+    若 phone-receipts.json 损坏或读不出，modes._skip_receipt 会把失败回执暂存于内存 _UNWRITTEN；
+    这里经由 modes.receipts_with_fallback 查询，确保磁盘损坏时仍能认出失败并推进群报警。
+    """
     text = str(msg)[:200]
-    return any(r.get("ok") is False and r.get("text") == text for r in modes.receipts(state_dir))
+    return any(r.get("ok") is False and r.get("text") == text
+               for r in modes.receipts_with_fallback(state_dir))
 
 
 class Engine:
@@ -475,6 +497,8 @@ class Engine:
                         # group takes it), and a failure said again next tick is pushed again.
                         self._mode_notified.discard(msg)
                         log.warning("%s：%s（报警没推出去：%s）", SKIP_FAILED, msg, "；".join(errs))
+        except StateCorruptError as exc:
+            log.error("跳过模式读取状态库失败（%s），本轮暂不改动队列", exc)
         except Exception:
             log.exception("跳过模式处理出错")
         if fresh and self._push_state is not None:
@@ -482,13 +506,22 @@ class Engine:
                 self._push_state("跳过队列")
             except Exception:
                 log.exception("跳过队列后状态没能上报到手机")
-        if expired_until := modes.expire_debug_if_due(self.state.dir):
+        try:
+            expired_until = modes.expire_debug_if_due(self.state.dir)
+        except StateCorruptError as exc:
+            log.error("检查调试模式到期失败（%s），保守按未到期处理", exc)
+            expired_until = None
+        if expired_until:
             log.info("🔧 调试模式（至 %s）已到期，释放被吞的关机机会，本轮重新判关机", expired_until)
         active = modes.debug_active(self.state.dir)
         if active != self._debug_last:
             if active:
-                log.info("🔧 调试模式生效（至 %s）：这一轮跑完不关机",
-                         modes.debug_until(self.state.dir))
+                try:
+                    until_s = modes.debug_until(self.state.dir) or "未知"
+                except StateCorruptError as exc:
+                    log.error("读取调试模式截止时刻失败（%s），保守按调试模式生效记录", exc)
+                    until_s = "状态记录暂时读不出"
+                log.info("🔧 调试模式生效（至 %s）：这一轮跑完不关机", until_s)
             elif self._debug_last is not None:
                 log.info("🔧 调试模式已结束，恢复正常判定")
             self._debug_last = active
@@ -513,6 +546,9 @@ class Engine:
         from ark_relay.core.collector import payload_to_record  # noqa: PLC0415 - avoid cycle
         try:
             data = self.state.load_pending(fresh=True)
+        except StateCorruptError as exc:
+            log.error("开机读取状态库发现损坏（%s），未送达告警暂不恢复且拒绝覆盖状态库", exc)
+            return False
         except OSError as exc:
             log.info("开机读不到 state.json（%s），未送达的告警暂不恢复，读回来之前跳过依赖它的步骤",
                      type(exc).__name__)
@@ -690,8 +726,18 @@ class Engine:
             ("留机锁到期", self._check_alarm_hold_expiry),
             ("关机", self._maybe_shutdown),
         ):
-            if (locked and what in LOCKED_STEPS) or (skip_unread and what in self._UNREAD_SKIP_STEPS):
+            if locked and what in LOCKED_STEPS:
                 continue
+            if skip_unread and what in self._UNREAD_SKIP_STEPS:
+                # 即使状态库开机未读回/已损坏，也必须放行：
+                # 1) 已发出关机的事件 1075 取消群报收尾；
+                # 2) 08:25-08:40 断电前硬锁软关机窗（GO_CUT），防止 08:40 智能插座硬断电。
+                allow_shutdown = (
+                    what == "关机"
+                    and (self._shutdown_issued or (locked and hardlock.before_power_cut(datetime.now(tz=SERVER_TZ))))
+                )
+                if not allow_shutdown:
+                    continue
             try:
                 step()
             except Exception:
@@ -721,7 +767,11 @@ class Engine:
     def _echo_farm_deadline(self) -> None:
         """End a 「farm until HH:MM」 run when its moment arrives."""
         from ark_relay.features import echofarm  # noqa: PLC0415
-        note, failed = echofarm.tick_result(self.cfg)
+        try:
+            note, failed = echofarm.tick_result(self.cfg)
+        except StateCorruptError as exc:
+            log.error("刷声骸到点检查读取状态库失败（%s），本轮跳过", exc)
+            return
         if not note:
             return
         log.info("刷声骸：%s", note)
@@ -1030,8 +1080,13 @@ class Engine:
         # An echo farm: its deadline, and a look every RESTART_QUIET_MINUTES while
         # it runs to notice the task has died.
         from ark_relay.features import echofarm  # noqa: PLC0415
-        if rec := echofarm.current(self.cfg.state_dir):
-            if until := echofarm.deadline_of(rec):
+        try:
+            farm_rec = echofarm.current(self.cfg.state_dir)
+        except StateCorruptError as exc:
+            log.error("计算刷声骸收工时刻读取状态库失败（%s），跳过该项", exc)
+            farm_rec = None
+        if farm_rec:
+            if until := echofarm.deadline_of(farm_rec):
                 cands.append((until, "刷声骸到点收工"))
             cands.append((now + timedelta(minutes=echofarm.RESTART_QUIET_MINUTES),
                           "看一眼刷声骸还活着没"))
@@ -1085,7 +1140,12 @@ class Engine:
         except Exception:
             log.exception("算补跑的时刻出错，跳过")
 
-        if not self.state.report_sent(now.strftime("%Y-%m-%d")):
+        try:
+            report_done = self.state.report_sent(now.strftime("%Y-%m-%d"))
+        except StateCorruptError as exc:
+            log.error("计算日报截止时刻读取状态库失败（%s），跳过该项", exc)
+            report_done = True
+        if not report_done:
             cutoff = self._report_cutoff(now)
             if cutoff > now:
                 cands.append((cutoff, "日报截止"))
@@ -1281,14 +1341,14 @@ class Engine:
         return shutdown._shutdown_key(self, now)
 
     def _maybe_shutdown(self, now: datetime | None = None) -> bool:
-        return shutdown._maybe_shutdown(self, now)
+        return shutdown.execute_tick(self, now)
 
     def _power_off(self) -> bool:
         """Issue the actual shutdown command. It lives here so tests can swap out subprocess.
 
         True only when Windows accepted the command (exit code 0). A refusal (1190
         "a shutdown is already scheduled", no privilege) returns False, which sends
-        the caller (shutdown._maybe_shutdown) back to deciding on the next tick; the
+        the caller (shutdown.execute_tick / ShutdownExecutionFSM) back to deciding on the next tick; the
         ERROR line is the alarm (errwatch). The 「60 秒后关机」 line is written only
         after the command was accepted: machine checks #37/#38
         (machinechecks/system.py POWER_OFF) read it as proof the relay powered the

@@ -40,7 +40,7 @@ import shutil
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 SERVICE = "ark-relay"
@@ -67,25 +67,57 @@ HANDLE = "已挂上 AUTO-MAS 进程句柄"
 # The boot pre-update's lines (relay/ark_relay/features/preupdate: every line starts so).
 PREUPDATE = "预更新："
 VERSION = re.compile(r"中继代码版本 (\S+)")
-_TS = re.compile(r"^(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d) ")
+# 优先解析带年份完整 ISO-8601 时间戳，同时向后兼容历史无年份 MM-DD HH:MM:SS 日志行
+_TS_FULL = re.compile(r"^(\d{4})-(\d\d)-(\d\d)[ T](\d\d):(\d\d):(\d\d)")
+_TS_SHORT = re.compile(r"^(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d) ")
+_TS = re.compile(r"^(?:(\d{4})-)?(\d\d)-(\d\d)[ T](\d\d):(\d\d):(\d\d)")
 
 
 # ---------- judging (pure, tested on the Mac) ----------
 
+def _resolve_short_year(mo: int, d: int, h: int, mi: int, s: int, ref: datetime,
+                        future_horizon_days: int = 7) -> datetime | None:
+    """将无年份旧行 MM-DD HH:MM:SS 相对 since 正确推算跨年年份（12-31 → 01-01 零误判、零误回滚；兼容 tz-aware ref）。"""
+    ref_naive = ref.replace(tzinfo=None)
+    horizon = ref_naive + timedelta(days=future_horizon_days)
+    cands: list[datetime] = []
+    for y in (ref_naive.year - 1, ref_naive.year, ref_naive.year + 1):
+        try:
+            cands.append(datetime(y, mo, d, h, mi, s))
+        except ValueError:
+            continue
+    if not cands:
+        return None
+    le_horizon = [c for c in cands if c <= horizon]
+    return max(le_horizon) if le_horizon else min(cands)
+
+
+def parse_line_ts(line: str, ref: datetime) -> datetime | None:
+    """解析单行 relay.log 时间戳：带年份行直读精确年份，旧无年份行按跨年推算。"""
+    if m := _TS_FULL.match(line):
+        y, mo, d, h, mi, s = (int(g) for g in m.groups())
+        try:
+            return datetime(y, mo, d, h, mi, s)
+        except ValueError:
+            return None
+    if m := _TS_SHORT.match(line):
+        mo, d, h, mi, s = (int(g) for g in m.groups())
+        return _resolve_short_year(mo, d, h, mi, s, ref)
+    return None
+
+
 def lines_since(text: str, since: datetime) -> list[str]:
-    """relay.log lines stamped at or after `since` (the log has no year; `since` gives it).
-    A line without a stamp (a traceback) goes with the stamped line above it."""
+    """返回 relay.log 中时刻 >= since 的行（支持带年份 ISO-8601 与旧无年份跨年行；兼容 tz-aware since；续行跟随上一行）。"""
+    since_naive = since.replace(tzinfo=None)
     out, keep = [], False
     for line in text.splitlines():
-        m = _TS.match(line)
-        if m:
-            mo, d, h, mi, s = (int(g) for g in m.groups())
-            try:
-                at = datetime(since.year, mo, d, h, mi, s)
-            except ValueError:
+        has_stamp = bool(_TS_FULL.match(line) or _TS_SHORT.match(line))
+        if has_stamp:
+            at = parse_line_ts(line, since_naive)
+            if at is None:
                 keep = False
                 continue
-            keep = at >= since
+            keep = at >= since_naive
         if keep:
             out.append(line)
     return out

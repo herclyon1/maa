@@ -255,7 +255,7 @@ def main(argv: "list[str] | None" = None) -> None:
     # 2. The registry that every state write is checked against must still parse.
     try:
         from ark_relay.core import statestore  # noqa: PLC0415
-        store = statestore.StateStore(root / "state")
+        store = statestore.StateStore(root / "state", read_only=True)
         for sec in statestore.SECTIONS:
             store.section(sec)
         print(f"SMOKE 状态表 {len(statestore.SECTIONS)} 段全部可读")

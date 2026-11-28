@@ -101,9 +101,10 @@ RUNTIME_FREE_S = 30                    # after the stops, how long until nothing
 RENAME_TRIES = 10                      # a folder rename right after the processes ended can
                                        # meet a handle not yet closed (antivirus, the loader)
 HELPER_LIKE = "*launch.py*relaunch*"   # packaging/switch.py HELPER_LIKE
-# 试跑探针：验证新运行环境能正常导入 Pillow、psutil、pywin32 与 WinRT OCR（全部是中继运行必需依赖）。
-PROBE = ("import json, platform, importlib.metadata as m\n"
-         "import PIL.Image, psutil, pythoncom, pywintypes, win32api, win32event, win32service, win32serviceutil, win32ts\n"
+# 试跑探针：验证新运行环境能正常导入 Pillow、psutil、filelock、statemachine、sqlite3、pywin32 与 WinRT OCR（全部是中继运行必需依赖）。
+PROBE = ("import json, platform, sqlite3, importlib.metadata as m\n"
+         "import PIL.Image, filelock, psutil, statemachine\n"
+         "import pythoncom, pywintypes, win32api, win32event, win32service, win32serviceutil, win32ts\n"
          "import winrt.windows.media.ocr\n"
          "print(json.dumps({'py': platform.python_version(),"
          " 'pkgs': {d.metadata['Name']: d.version for d in m.distributions()}}))\n")
@@ -124,13 +125,26 @@ def _drop(folder: Path) -> None:
 
 
 def _state_dir() -> Path:
-    """What the relay uses (relay/app_main.py _prepare_env): ARK_STATE_DIR from .env,
-    else <data>\\state."""
+    """按与中继主入口一致的 Windows 安全规则读取 .env 中的 ARK_STATE_DIR（否则退回 <data>\\state）。"""
     try:
-        for line in (DATA / ".env").read_text(encoding="utf-8").splitlines():
-            key, _, value = line.strip().partition("=")
-            if key.strip() == "ARK_STATE_DIR" and value.strip():
-                p = Path(value.split("#")[0].strip().strip('"').strip("'"))
+        text = (DATA / ".env").read_text(encoding="utf-8-sig").removeprefix("\ufeff")
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, raw_val = line.partition("=")
+            key = key.strip()
+            if key != "ARK_STATE_DIR" or any(ch.isspace() for ch in key):
+                continue
+            v = raw_val.strip()
+            if v[:1] in ('"', "'"):
+                val = v[1:end] if (end := v.find(v[0], 1)) > 0 else v.strip('"').strip("'")
+            elif v.startswith("#"):
+                val = ""
+            else:
+                val = re.split(r"\s#", v, maxsplit=1)[0].strip()
+            if val:
+                p = Path(val)
                 return p if p.is_absolute() else DATA / p   # pkg_layout.state_dir
     except OSError:
         pass

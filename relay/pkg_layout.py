@@ -30,8 +30,11 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
+import tempfile
+import time
 from pathlib import Path
 
 log = logging.getLogger("ark.pkg")
@@ -59,16 +62,28 @@ def current(app: Path) -> str:
 
 
 def _write_whole(path: Path, text: str) -> None:
-    """Temp file + fsync + os.replace: a power cut leaves the old file or the new one,
-    never a truncated one (a truncated pin reads as 0 and the rollback is forgotten).
-    Local, not config.atomic_write_text: scripts/windows/pkg_deploy.py loads this module
-    without the ark_relay package."""
-    tmp = path.with_name(path.name + ".tmp")
-    with open(tmp, "w", encoding="ascii") as f:
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    """同目录唯一临时文件 + fsync + os.replace 原子落盘：防止并发写撞固定 .tmp 名与断电截断。
+
+    本地独立实现，不依赖 ark_relay.core.config（scripts/windows/pkg_deploy.py 会脱离包直接加载本模块）。
+    """
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        for attempt in range(6):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 5:
+                    raise
+                time.sleep(0.01)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _flush_tree(folder: Path) -> None:
@@ -181,13 +196,28 @@ def _is_link(p: Path) -> bool:
 
 
 def _dotenv_value(env_file: Path, key: str) -> str:
+    """按与 ark_relay.__main__ 一致的 Windows 安全规则读取 .env 同名首条非空值。"""
     try:
-        for line in env_file.read_text(encoding="utf-8").splitlines():
-            k, _, v = line.strip().partition("=")
-            if k.strip() == key and v.strip():
-                return v.split("#")[0].strip().strip('"').strip("'")
+        text = env_file.read_text(encoding="utf-8-sig").removeprefix("\ufeff")
     except OSError:
-        pass
+        return ""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, _, raw_val = line.partition("=")
+        k = k.strip()
+        if k != key or any(ch.isspace() for ch in k):
+            continue
+        v = raw_val.strip()
+        if v[:1] in ('"', "'"):
+            val = v[1:end] if (end := v.find(v[0], 1)) > 0 else v.strip('"').strip("'")
+        elif v.startswith("#"):
+            val = ""
+        else:
+            val = re.split(r"\s#", v, maxsplit=1)[0].strip()
+        if val:
+            return val
     return ""
 
 

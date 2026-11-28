@@ -43,6 +43,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -208,12 +209,26 @@ def start_main() -> bool:
 
 
 def _env(name: str) -> str:
-    """A value from the relay's .env, read each time (no restart needed after an edit)."""
+    """按与中继主入口一致的 Windows 安全规则实时读取 .env 同名首条非空值（改完即生效，无需重启）。"""
     try:
-        for line in (DATA / ".env").read_text(encoding="utf-8").splitlines():
-            key, _, value = line.strip().partition("=")
-            if key.strip() == name:
-                return value.split("#")[0].strip().strip('"').strip("'")
+        text = (DATA / ".env").read_text(encoding="utf-8-sig").removeprefix("\ufeff")
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, raw_val = line.partition("=")
+            key = key.strip()
+            if key != name or any(ch.isspace() for ch in key):
+                continue
+            v = raw_val.strip()
+            if v[:1] in ('"', "'"):
+                val = v[1:end] if (end := v.find(v[0], 1)) > 0 else v.strip('"').strip("'")
+            elif v.startswith("#"):
+                val = ""
+            else:
+                val = re.split(r"\s#", v, maxsplit=1)[0].strip()
+            if val:
+                return val
     except OSError:
         pass
     return os.environ.get(name, "")

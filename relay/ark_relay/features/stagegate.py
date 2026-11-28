@@ -458,20 +458,45 @@ def note_pull(state_dir, rec: dict, *, due: datetime, stage: str, why: str, othe
 
 
 def excused(state_dir, queue: str, due: datetime) -> bool:
-    """Did the gate take MAA out of this queue run (`due` = that run's time)?"""
-    return bool(state_dir) and _row(state_dir, queue, due).get("pulled") is True
+    """Did the gate take MAA out of this queue run (`due` = that run's time)?
+
+    状态库损坏时 fail-closed 返回 False：不把缺失脚本误当成已豁免，也不中断关机/超时巡查。
+    """
+    if not state_dir:
+        return False
+    from ark_relay.core.statestore import StateCorruptError  # noqa: PLC0415
+    try:
+        return _row(state_dir, queue, due).get("pulled") is True
+    except StateCorruptError as exc:
+        log.error("关卡门查询豁免标记时状态库损坏（%s），保守按未豁免处理", exc)
+        return False
 
 
 def settled_alone(state_dir, queue: str, due: datetime) -> bool:
     """... and was MAA all that run had (an MAA-only shift: nothing was left to run)?"""
-    row = _row(state_dir, queue, due) if state_dir else {}
+    if not state_dir:
+        return False
+    from ark_relay.core.statestore import StateCorruptError  # noqa: PLC0415
+    try:
+        row = _row(state_dir, queue, due)
+    except StateCorruptError as exc:
+        log.error("关卡门查询单脚本班次标记时状态库损坏（%s），保守按未撤出处理", exc)
+        return False
     return row.get("pulled") is True and not row.get("others")
 
 
 def recent_pulled(state_dir, now: datetime, window_min: int = 120) -> list[dict]:
     """Shifts the gate emptied within the last `window_min`, shaped like plan.recent_due_queues."""
+    if not state_dir:
+        return []
+    from ark_relay.core.statestore import StateCorruptError  # noqa: PLC0415
+    try:
+        dues = _dues(state_dir)
+    except StateCorruptError as exc:
+        log.error("关卡门查询已撤出班次时状态库损坏（%s），保守按无撤出处理", exc)
+        return []
     out = []
-    for day, rows in _dues(state_dir).items() if state_dir else ():
+    for day, rows in dues.items():
         for key, row in (rows or {}).items():
             if not (isinstance(row, dict) and row.get("pulled") is True and not row.get("others")):
                 continue

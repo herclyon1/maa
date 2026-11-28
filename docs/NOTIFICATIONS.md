@@ -327,7 +327,7 @@ each with its source. Work that is ours rather than his - 「上游导出代码�
 - is a red item in the technical log, and its WARNING still reaches the group every boot until the
 pin is renewed. A relay.log upload that failed while an errwatch push went out is said inside that
 push (texts.EVIDENCE_UPLOAD_FAILED), and the final upload before
-power-off failing is a plain WARNING (`shutdown._maybe_shutdown`).
+power-off failing is a plain WARNING (`shutdown.ShutdownExecutionFSM.on_enter_staging`).
 
 | Title (relay.log only) | The daily report shows it as | Not recovered: what goes to the group |
 |---|---|---|

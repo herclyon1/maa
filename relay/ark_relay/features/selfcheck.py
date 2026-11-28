@@ -83,8 +83,19 @@ def read(eng, now: datetime) -> list[Check]:
     except Exception as exc:  # noqa: BLE001 - an unreadable switch is a 「判不了」, not a crash
         _log_shiftcheck.warning("收工体检：剿灭开关读不到（%s: %s）", type(exc).__name__, exc)
         ann = None
-    return judge(ann, modes.skip_armed(state_dir), modes.debug_active(state_dir, now),
-                 modes.debug_until(state_dir), report.test_windows(state_dir))
+    from ark_relay.core.statestore import StateCorruptError  # noqa: PLC0415
+    try:
+        armed = modes.skip_armed(state_dir)
+    except StateCorruptError as exc:
+        _log_shiftcheck.error("收工体检读取跳过关机标记失败（%s），保守按未挂标记继续", exc)
+        armed = False
+    dbg_on = modes.debug_active(state_dir, now)
+    try:
+        dbg_until = modes.debug_until(state_dir)
+    except StateCorruptError as exc:
+        _log_shiftcheck.error("收工体检读取调试模式截止时刻失败（%s），按未知展示", exc)
+        dbg_until = "状态记录暂时读不出"
+    return judge(ann, armed, dbg_on, dbg_until, report.test_windows(state_dir))
 
 
 def finished_shift(eng, now: datetime) -> "dict | None":
@@ -837,7 +848,7 @@ def report(cfg, notifier, log_=None, mas_waited: float = 0.0) -> list[Check]:
 
 # ---------- the daily report's 「中继体检」 lines ----------
 
-_TS = re.compile(r"^(\d\d-\d\d) (\d\d:\d\d):\d\d (\w+)\s+(\S+)\s+(.*)$")
+_TS = re.compile(r"^(?:(\d{4})-)?(\d\d-\d\d) (\d\d:\d\d):\d\d (\w+)\s+(\S+)\s+(.*)$")
 # A start that ends on purpose before the AUTO-MAS step: the self-update restart
 # (boot_stages._stage_selfupdate / app_main.SELF_UPDATE_LINE) and a stop that came
 # in mid-boot (service.ArkRelayService._stop_in_boot).
@@ -856,7 +867,7 @@ def daily_lines(day: str, log_text: str) -> list[str]:
     AUTO-MAS start-up is summarised: came up by itself, had to be killed and
     relaunched, or never came up.
     """
-    md = day[5:]
+    yr, md = day[:4], day[5:]
     errors: list[tuple[str, str, str]] = []
     boots: list[str] = []
     shifts: list[str] = []      # the after-shift check's one line per shift (shiftcheck.py)
@@ -864,9 +875,9 @@ def daily_lines(day: str, log_text: str) -> list[str]:
     reached = False
     for line in log_text.splitlines():
         m = _TS.match(line)
-        if not m or m.group(1) != md:
+        if not m or m.group(2) != md or (m.group(1) and m.group(1) != yr):
             continue
-        hhmm, level, name, msg = m.group(2), m.group(3), m.group(4), m.group(5)
+        hhmm, level, name, msg = m.group(3), m.group(4), m.group(5), m.group(6)
         if level == "ERROR":
             errors.append((hhmm, name, msg))
         if name == "ark.shiftcheck" and msg.startswith(texts.SHIFTCHECK_HEAD):
@@ -942,7 +953,7 @@ def daily_section(day: str, log_file: "str | None" = None) -> str:
 # A relay.log line: 「MM-DD HH:MM:SS LEVEL  ark.name  message」. LEVEL is padded
 # with spaces to the width of WARNING; the name is always an ark.* logger. The
 # bare 「diag:」 and traceback lines have no leading timestamp and are skipped.
-_LINE = re.compile(r"^\d{2}-\d{2} \d{2}:\d{2}:\d{2}\s+(WARNING|ERROR)\s+(ark\.[\w.]+)\s+(.*)$")
+_LINE = re.compile(r"^(?:\d{4}-)?\d{2}-\d{2} \d{2}:\d{2}:\d{2}\s+(WARNING|ERROR)\s+(ark\.[\w.]+)\s+(.*)$")
 
 _CAL_MISS = re.compile(r"^鸣潮 (\S+) 版本活动日历读了 \d+ 行，没找到「(.+?)」的日期：(.*)$")
 _CAL_IMG = re.compile(r"^这条公告只有图，没读到字：.*activity id=(\d+)「(\S+?)版本活动日历」(\S+)")

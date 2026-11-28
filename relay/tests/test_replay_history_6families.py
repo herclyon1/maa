@@ -382,13 +382,16 @@ def _part_f5_state_locks_shutdown():
         failed_tasks=["基质刷取"],
     )
     ledger.State(sd).save_pending({"pending": [record_to_payload(rec)], "recovered": [], "unsent": []})
+    import sqlite3
     sf = sd / statestore.FILE
+    db_file = sd / statestore.DB_FILE
     before_bytes = sf.read_bytes()
-    statestore._LAST_GOOD.pop(str(sf), None)
-    statestore._UNREAD.pop(str(sf), None)
-    orig_read = Path.read_text
+    for p_clear in (sf, db_file):
+        statestore._LAST_GOOD.pop(str(p_clear), None)
+        statestore._UNREAD.pop(str(p_clear), None)
+    orig_open = statestore._open_conn
     orig_waits = statestore.LOCK_WAITS
-    Path.read_text = lambda self, *a, **kw: (_ for _ in ()).throw(PermissionError("locked")) if self == sf else orig_read(self, *a, **kw)
+    statestore._open_conn = lambda p, *a, **kw: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")) if Path(p) == db_file else orig_open(p, *a, **kw)
     statestore.LOCK_WAITS = (0.0,)
     try:
         cfg = config.Config()
@@ -403,10 +406,13 @@ def _part_f5_state_locks_shutdown():
         check("boot read-lock refuses empty overwrite and keeps disk state intact",
               (refused, sf.read_bytes() == before_bytes), (True, True))
     finally:
-        Path.read_text = orig_read
+        statestore._open_conn = orig_open
         statestore.LOCK_WAITS = orig_waits
-        statestore._LAST_GOOD.pop(str(sf), None)
-        statestore._UNREAD.pop(str(sf), None)
+        for p_clear in (sf, db_file):
+            statestore._LAST_GOOD.pop(str(p_clear), None)
+            statestore._UNREAD.pop(str(p_clear), None)
+    check("after unlock, state.db still holds the seeded pending alarm",
+          len((statestore.StateStore(sd).get("queues", "pending") or {}).get("pending", [])), 1)
 
     print("[F5.2 #173: planned farm poweroff vs unexpected shutdown]")
     pdir = tmpdir("f5-173-")

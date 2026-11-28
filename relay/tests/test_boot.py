@@ -820,7 +820,7 @@ def _part_keeper_exit():  # noqa: C901
         check("one WARNING (pushed): AUTO-MAS is not running", [("没在运行" in m) for m in rec.at(logging.WARNING)], [True])
 
         # 清单-1108 A-06: the relay issues its power-off from this same loop thread
-        # (engine.tick -> shutdown._maybe_shutdown), so nothing can set the flag while the
+        # (engine.tick -> shutdown.execute_tick), so nothing can set the flag while the
         # keeper rules on an exit there; the 15 s settle wait only held the loop.
         print("\n[a power-off 2 s after the exit cannot come from another thread: the keeper does not wait]")
         rec, rv, k = run_exit(1, down_after=2.0, down_after_fn=relay_poweroff)

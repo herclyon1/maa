@@ -10,8 +10,8 @@ python -m ark_relay check     self-check: config, directories, push channels
 from __future__ import annotations
 
 import argparse
-import json
 import atexit
+import json
 import logging
 import os
 import re
@@ -19,6 +19,8 @@ import sys
 import threading
 import time
 from pathlib import Path
+
+from filelock import FileLock, Timeout as FileLockTimeout
 
 from ark_relay.core import watch, winproc
 
@@ -79,27 +81,13 @@ def _setup_logging(verbose: bool) -> None:
     logging.basicConfig(
         level=logging.DEBUG if verbose else logging.INFO,
         format="%(asctime)s %(levelname)-7s %(name)s  %(message)s",
-        datefmt="%m-%d %H:%M:%S",
+        datefmt="%Y-%m-%d %H:%M:%S",
         handlers=handlers,
     )
 
 
-def _load_dotenv(path: Path) -> None:
-    """Minimal .env loader - avoids a dependency for six variables."""
-    if not path.exists():
-        return
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        key, value = key.strip(), _dotenv_value(value)
-        if key and value and key not in os.environ:
-            os.environ[key] = value
-
-
-def _dotenv_value(raw: str) -> str:
-    """One .env value, read the way python-dotenv reads it."""
+def _parse_dotenv_value(raw: str) -> str:
+    """解析单条 .env 值：原样保留 Windows 路径反斜杠、引号内 # 与 ${...}，不做 C 转义解码或变量展开。"""
     v = raw.strip()
     if v[:1] in ('"', "'"):
         if (end := v.find(v[0], 1)) > 0:
@@ -108,6 +96,42 @@ def _dotenv_value(raw: str) -> str:
     if v.startswith("#"):
         return ""
     return re.split(r"\s#", v, maxsplit=1)[0].strip()
+
+
+def _parse_dotenv_text(text: str) -> dict[str, str]:
+    """按 Windows 语义解析 .env：去 UTF-8 BOM、支持 CRLF、原样反斜杠、同名首条生效、拒绝 export 前缀。
+
+    技术阻塞说明：实测 python-dotenv==1.2.4 的 dotenv.parser.parse_value() 无条件对双引号做
+    C 转义解码（会将 "C:\\ProgramData\\ark-relay\\new_state" 破坏为 BEL/换行），无开关可关；
+    且强制剥离 export、未闭合引号跨行吞噬后续键、同名键后条覆盖且默认展开 ${VAR}，
+    与看门狗/部署脚本/pkg_layout 语义冲突，故统一使用本 Windows 安全解析器。
+    """
+    parsed: dict[str, str] = {}
+    for raw_line in text.removeprefix("\ufeff").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, raw_val = line.partition("=")
+        key = key.strip()
+        if not key or any(ch.isspace() for ch in key):
+            continue
+        val = _parse_dotenv_value(raw_val)
+        if val and key not in parsed:
+            parsed[key] = val
+    return parsed
+
+
+def _load_dotenv(path: Path) -> None:
+    """加载 .env（支持 UTF-8 BOM、CRLF、引号内 #、Windows 原样反斜杠与首条生效），仅填充尚未设置的环境变量。"""
+    if not path.is_file():
+        return
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return
+    for key, value in _parse_dotenv_text(text).items():
+        if key not in os.environ:
+            os.environ[key] = value
 
 
 # ---------- commands ----------
@@ -289,37 +313,99 @@ def cmd_banners(cfg: Config) -> int:
     return 0 if not failed and not tr.withheld else 1
 
 
-def _acquire_singleton(cfg: Config) -> object | None:
-    """Refuse to start twice.
+class _SingletonLock:
+    """基于 filelock 的跨平台 OS 内核非阻塞单实例锁句柄（持久保留 relay.lock，绝不 unlink）。"""
 
-    Two relays watching the same directory means every alert and every daily
-    report goes out twice. Restarting via the scheduler is easy to do
-    accidentally, so guard it here rather than relying on discipline.
+    def __init__(self, lock: FileLock, path: Path) -> None:
+        self._lock: FileLock | None = lock
+        self.path = path
+        self._guard = threading.Lock()
+        atexit.register(self.release)
+
+    def release(self) -> None:
+        """幂等释放内核文件锁（保留 relay.lock 文件本身，杜绝 unlink TOCTOU 竞态）。"""
+        with self._guard:
+            lock = self._lock
+            if lock is None:
+                return
+            self._lock = None
+        try:
+            atexit.unregister(self.release)
+        except Exception:  # noqa: BLE001 - 解释器退出阶段忽略注销异常
+            pass
+        try:
+            lock.release()
+        except OSError:
+            pass
+
+    # 兼容既有调用方与测试的 .close() 释放接口
+    close = release
+
+    def __enter__(self) -> _SingletonLock:
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.release()
+
+
+def _write_lock_pid(fd: int) -> None:
+    """在已持有内核锁的文件描述符上覆写当前进程编号并刷盘（作为 filelock on_acquired 回调）。"""
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.ftruncate(fd, 0)
+    payload = f"{os.getpid()}\n".encode("ascii")
+    view = memoryview(payload)
+    written = 0
+    while written < len(payload):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError("写入中继锁文件返回 0 字节")
+        written += n
+    os.fsync(fd)
+
+
+def _read_lock_pid(path: Path) -> int:
+    """尽力从锁文件读取当前持锁编号；读不到（含 Windows 字节锁拒读）或格式非法返回 0。"""
+    try:
+        raw = path.read_text(encoding="ascii", errors="ignore").strip()
+        pid = int(raw) if raw else 0
+        return pid if pid > 0 else 0
+    except (OSError, ValueError):
+        return 0
+
+
+def _acquire_singleton(cfg: Config) -> _SingletonLock | None:
+    """本机模式单实例锁：使用开源 filelock.FileLock（POSIX flock / Windows LockFileEx）持久锁 relay.lock。
+
+    - thread_local=False：每次调用创建独立 FileLock 实例，同进程多线程并发抢锁仍经独立 OS 描述符严格互斥，
+      同时支持跨线程或退出钩子可靠调用 release()/close() 释放；
+    - preserve_lock_file=True：释放锁时绝不删除 relay.lock，彻底根治「查死 PID 再 unlink」的 TOCTOU 竞态；
+    - on_acquired=_write_lock_pid：持锁后立刻覆写当前编号并刷盘，写失败由 filelock 自动回滚释放。
     """
     cfg.state_dir.mkdir(parents=True, exist_ok=True)
-    lock = cfg.state_dir / "relay.lock"
+    lock_path = cfg.state_dir / "relay.lock"
+    lock = FileLock(
+        str(lock_path),
+        timeout=0,
+        mode=0o600,
+        thread_local=False,
+        blocking=False,
+        preserve_lock_file=True,
+        on_acquired=_write_lock_pid,
+    )
     try:
-        # Exclusive create: fails if another instance already holds it.
-        fh = lock.open("x")
-    except FileExistsError:
-        try:
-            pid = int(lock.read_text().strip() or 0)
-        except (OSError, ValueError):
-            pid = 0
-        if pid and _pid_alive(pid):
-            print(f"✗ 已有中继在运行（pid {pid}），本次不启动", file=sys.stderr)
-            return None
-        # Stale lock from a machine that was powered off mid-run.
-        lock.unlink(missing_ok=True)
-        fh = lock.open("x")
-    fh.write(str(os.getpid()))
-    fh.flush()
-    atexit.register(lambda: lock.unlink(missing_ok=True))
-    return fh
+        lock.acquire(timeout=0)
+    except FileLockTimeout:
+        pid = _read_lock_pid(lock_path)
+        if pid > 0:
+            print(f"✗ 已有中继在运行（编号 {pid}），本次不启动", file=sys.stderr)
+        else:
+            print("✗ 已有中继在运行，本次不启动", file=sys.stderr)
+        return None
+    return _SingletonLock(lock, lock_path)
 
 
 def _pid_alive(pid: int) -> bool:
-    """检查锁文件里的 PID 是否还活着（fail-closed：读不到状态 UNKNOWN 一律按存活算，绝不误删活 relay.lock）。"""
+    """检查锁文件里的 PID 是否还活着（fail-closed：读不到状态 UNKNOWN 一律按存活算）。"""
     return winproc.pid_state(pid) is not winproc.ProcState.GONE
 
 
@@ -329,8 +415,10 @@ def cmd_local(cfg: Config) -> int:
         for p in problems:
             print(f"✗ {p}", file=sys.stderr)
         return 1
+    _singleton_lock: _SingletonLock | None = None
     try:
-        if _acquire_singleton(cfg) is None:
+        _singleton_lock = _acquire_singleton(cfg)
+        if _singleton_lock is None:
             return 1
     except Exception:
         # The lock is a convenience, not a precondition. A relay that refuses

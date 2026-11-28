@@ -2724,13 +2724,15 @@ phone_channel.receipt_target).
     check("秒戳分得开", [r["ts"] for r in got], [T, T + 1])
     check("目标分得开", [r["target"] for r in got], ["终末地:AutoEssence/AutoEssenceMenu",
                                                    "终末地:AutoEssence/AutoEssenceObtainMode"])
-    check("原来的键都还在", sorted(got[0]), sorted(["at", "action", "ok", "text", "sent", "ts", "target"]))
+    check("原来的键都还在（并增量附带 at_iso / sent_iso）", sorted(got[0]),
+          sorted(["at", "at_iso", "action", "ok", "text", "sent", "sent_iso", "ts", "target"]))
 
     print("\n[没有发送时间、没有目标：不写这两项（形状和以前一样）]")
     sd = tmpdir()
     modes.add_receipt(sd, "refresh", True, "已刷新")
-    check("只有原来的键", sorted(json.loads((sd / modes._RECEIPTS).read_text(encoding="utf-8"))[0]),
-          sorted(["at", "action", "ok", "text"]))
+    check("只有原来的键（外加 at_iso，不含 sent/sent_iso/ts/target）",
+          sorted(json.loads((sd / modes._RECEIPTS).read_text(encoding="utf-8"))[0]),
+          sorted(["at", "at_iso", "action", "ok", "text"]))
 
     print("\n[哪种指令的目标是什么]")
     rt = phone_channel.receipt_target

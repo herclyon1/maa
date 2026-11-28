@@ -61,7 +61,8 @@ SHUTDOWN_CANCELLED = "中继不会再自己关机"   # features/shutdown/shutdow
 WMI_BACK = re.compile(r"^系统的程序启动通知(断过|订不上的情况持续了).*已经自己")   # procwatch._ProcessWatch._subscribed
 PROC_WATCH_DOWN = re.compile(r"^系统的程序启动通知.*(没重新订上|还没重新订上)")       # procwatch._ProcessWatch 持久掉线 ERROR
 TAIL_BYTES = 4_000_000
-_LINE = re.compile(r"^(\d\d-\d\d) (\d\d:\d\d:\d\d) (\w+)\s+(\S+)\s+(.*)$")
+_LINE = re.compile(r"^(?:(\d{4})-)?(\d\d-\d\d) (\d\d:\d\d:\d\d) (\w+)\s+(\S+)\s+(.*)$")
+_YMD_RE = re.compile(r"^\d{4}-\d\d-\d\d$")
 
 
 @dataclass
@@ -73,6 +74,7 @@ class Rec:
     name: str
     msg: str
     more: list = field(default_factory=list)
+    year: str = ""
 
     def show(self) -> str:
         return f"{self.md} {self.hms} {self.msg}"
@@ -96,7 +98,8 @@ def records(text: str) -> list[Rec]:
     out: list[Rec] = []
     for line in text.splitlines():
         if m := _LINE.match(line):
-            out.append(Rec(*m.groups()))
+            year, md, hms, level, name, msg = m.groups()
+            out.append(Rec(md=md, hms=hms, level=level, name=name, msg=msg, year=year or ""))
         elif out:
             out[-1].more.append(line)
     return out
@@ -158,10 +161,21 @@ def _sys_now(ctx) -> datetime:
     return (ctx.get("now") or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
 
 
-def _day_of(md: str, now: datetime) -> str:
-    """YYYY-MM-DD of a relay.log MM-DD stamp (the log has no year; a date after today is last year's)."""
-    year = now.year - (1 if md > now.strftime("%m-%d") else 0)
-    return f"{year}-{md}"
+def _day_of(md: "str | Rec", now: datetime, year: "str | int | None" = None) -> str:
+    """YYYY-MM-DD of a relay.log record or date stamp.
+
+    带显式 4 位年份（Rec.year、YYYY-MM-DD 字符串或 year 参数）时直接采用该年份，
+    严禁按 now.year 覆盖导致去年同月日误算进今年；仅旧版无年份 MM-DD 才按 now 推算。
+    """
+    if isinstance(md, Rec):
+        year = md.year if year is None else year
+        md = md.md
+    if _YMD_RE.match(md):
+        return md
+    if year:
+        return f"{year}-{md}"
+    inferred = now.year - (1 if md > now.strftime("%m-%d") else 0)
+    return f"{inferred}-{md}"
 
 
 def _once(ctx, cid: str, result: mc.Result) -> "mc.Result | None":
@@ -437,7 +451,7 @@ def _wmi_recovered(ctx):
     now = _sys_now(ctx)
     good = ""
     for r in back:
-        day = _day_of(r.md, now)
+        day = _day_of(r, now)
         needle = r.msg.strip()[:60]      # errwatch 推送会引用日志首行前 160 字
         n = sum(1 for x in mc.alert_rows(ctx.get("state_dir"), day.replace("-", ""))
                 if needle in str(x.get("text") or "") and r.hms in str(x.get("text") or ""))
@@ -2424,8 +2438,10 @@ def _relay_today(now: datetime) -> list[str]:
         raw = tail_bytes(path, RELAY_TAIL)[0].decode("utf-8", errors="replace")
     except OSError:
         return []
-    day = now.strftime("%m-%d")
-    return [ln for ln in raw.splitlines() if ln.startswith(day + " ")]
+    day_iso = now.strftime("%Y-%m-%d")
+    day_md = now.strftime("%m-%d")
+    return [ln for ln in raw.splitlines()
+            if ln.startswith(day_iso + " ") or ln.startswith(day_md + " ")]
 
 
 @mc.check("#24b", "三处误报修复之二：预更新某项没给出结论就再试一次，还没结论就进群", "B", "run")
@@ -2436,7 +2452,8 @@ def _c24b(ctx):
     left = [ln for ln in lines if _PRE_LEFT.search(ln)]
     if not first and not left:
         return None
-    stamp = (first or left)[0][:14]
+    head_line = (first or left)[0]
+    stamp = head_line[:19] if head_line[4:5] == "-" else head_line[:14]
     seen = (mc.read(ctx.get("state_dir")).get("#24b") or {}).get("evidence", "")
     if seen.startswith(stamp):
         return None          # this pre-update was judged already
