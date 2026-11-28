@@ -842,8 +842,13 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
 
 
 def response_peer_ip(resp) -> str:
-    """Peer IP of an open urllib response, or '' if unavailable (e.g. test mock)."""
-    sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+    """读取已打开 HTTP 响应（urllib 或 httpx 包装对象）的对端 IP；拿不到时返回 ''。"""
+    direct = getattr(resp, "peer_ip", "")
+    if isinstance(direct, str) and direct:
+        return direct
+    sock = getattr(resp, "_sock", None)
+    if sock is None:
+        sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
     if sock is None:
         return ""
     try:

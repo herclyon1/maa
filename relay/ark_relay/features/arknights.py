@@ -2,7 +2,6 @@
 Yituliu's schedule, and the banner history kept for the phone page."""
 from __future__ import annotations
 
-import html
 import json
 import re
 import urllib.parse
@@ -54,39 +53,51 @@ def parse_arknights(wt: str) -> list[Banner]:
 
 
 _PRTS_PAGE = "https://prts.wiki/w/"
-_AK_HTML_TIME = _AK_TIME
-_AK_HTML_NAME = re.compile(r'<a href="/w/[^"]*" title="[^"]*">([^<]+)</a>')
-_AK_HTML_CHAR = re.compile(r'<a href="/w/[^"]*" title="([^"]+)"><span[^>]*><img id="charicon"[^>]*/>'
-                           r'<img id="levlicon"[^>]*?src="[^"]*?(?:稀有度|%E7%A8%80%E6%9C%89%E5%BA%A6)_'
-                           r'(?:黄|%E9%BB%84)_(\d)\.png')
+_AK_HTML_TIME_TEXT = re.compile(
+    r"(\d{4}-\d{1,2}-\d{1,2} \d{1,2}:\d\d)\s*~\s*(\d{4}-\d{1,2}-\d{1,2} \d{1,2}:\d\d)"
+)
+_AK_HTML_RARITY_SRC = re.compile(r"(?:稀有度|%E7%A8%80%E6%9C%89%E5%BA%A6)_(?:黄|%E9%BB%84)_(\d)\.png")
 
 
 def parse_arknights_html(page: str) -> "tuple[list[Banner], dict[str, int]]":
-    """The rendered banner table: the rows `parse_arknights` gives, plus each
-    operator's rarity from its icon (so no per-operator API call is needed)."""
+    """用 selectolax (Lexbor HTML5) 解析 PRTS 渲染卡池表：提取卡池行及头像角标星级，淘汰字符串切分。"""
+    from selectolax.lexbor import LexborHTMLParser  # noqa: PLC0415
+
     out: list[Banner] = []
     rarity: dict[str, int] = {}
-    for row in page.split("<tr")[1:]:
-        row = row.split("</tr>", 1)[0]
-        m = _AK_HTML_TIME.search(row)
-        cells = row.split("<td")
-        if not m or len(cells) < 4:
+    tree = LexborHTMLParser(page or "")
+    for row in tree.css("tr"):
+        tds = row.css("td")
+        if len(tds) < 3:
             continue
-        names = _AK_HTML_NAME.findall(cells[1])
+        m = _AK_HTML_TIME_TEXT.search(row.text(separator=" "))
+        if not m:
+            continue
+        names = [
+            t for a in tds[0].css('a[href^="/w/"]')
+            if (t := a.text(strip=True))
+        ]
         if not names:
             continue
-        chars = []
-        for who, r in _AK_HTML_CHAR.findall(row):
-            who = html.unescape(who).strip()
-            rarity.setdefault(who, int(r))
+        chars: list[str] = []
+        for a in row.css('a[href^="/w/"]'):
+            who = (a.attributes.get("title") or "").strip()
+            if not who or not a.css_first("img#charicon"):
+                continue
+            li = a.css_first("img#levlicon")
+            src = (li.attributes.get("src") or "") if li is not None else ""
+            rm = _AK_HTML_RARITY_SRC.search(src)
+            if not rm:
+                continue
+            rarity.setdefault(who, int(rm.group(1)))
             if who not in chars:
                 chars.append(who)
         try:
-            a = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M")
-            b = datetime.strptime(m.group(2), "%Y-%m-%d %H:%M")
+            a_dt = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M")
+            b_dt = datetime.strptime(m.group(2), "%Y-%m-%d %H:%M")
         except ValueError:
             continue
-        out.append(Banner("明日方舟", html.unescape(names[-1]).strip(), tuple(chars), a, b))
+        out.append(Banner("明日方舟", names[-1], tuple(chars), a_dt, b_dt))
     out.sort(key=lambda x: x.start)
     return out, rarity
 

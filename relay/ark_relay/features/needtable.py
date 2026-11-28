@@ -52,8 +52,11 @@ hers, else her weapon's, else the first listed weapon's (`coverage.sources.level
 from __future__ import annotations
 
 import sys as _sys
+import email.message
 import gzip
 import hashlib
+import http.client
+import io
 import json
 import re
 import time
@@ -174,7 +177,31 @@ def section_of(name: str, kind: str) -> str | None:
     return "通用"
 
 
-# 严禁国产游戏数据抓取命中的境外域名后缀（含 GitHub / GitHub Pages / jsDelivr / 各类 GitHub 代理换皮域）
+# 本机回环测试地址（仅限本地测试桩与本机回环）
+_ALLOWED_DOMESTIC_LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1"})
+# 国产游戏数据与国内基础设施严格域名白名单（默认全拒，仅显式列入的官方/国内域名放行）
+_ALLOWED_DOMESTIC_DOMAINS = (
+    "yituliu.cn",
+    "kurobbs.com",
+    "kurogame.com",
+    "kurogames.com",
+    "aki-game.com",
+    "bilibili.com",
+    "biliapi.net",
+    "hdslb.com",
+    "bilivideo.com",
+    "biligame.com",
+    "hypergryph.com",
+    "skland.com",
+    "portal101.cn",
+    "hycdn.cn",
+    "prts.wiki",
+    "cnb.cool",
+    "myqcloud.com",
+    "auto-mas.top",
+    "mirrorchyan.com",
+)
+# 纵深防御境外黑名单（即使在白名单之外仍作双重兜底拦截，覆盖 GitHub / jsDelivr / 各类代理换皮域）
 _FORBIDDEN_OVERSEAS_SUFFIXES = (
     "githubusercontent.com",
     "github.com",
@@ -193,44 +220,229 @@ _FORBIDDEN_OVERSEAS_SUFFIXES = (
     "ghp.ci",
     "ghps.cc",
 )
-# 域名任意标签命中以下关键词一律视作 GitHub 代理换皮站（绝不误伤 notgithub.com / github.com.cn 等非代理域名）
 _FORBIDDEN_OVERSEAS_LABEL_TOKENS = (
     "ghproxy",
     "gh-proxy",
 )
+_REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
+_MAX_DOMESTIC_REDIRECTS = 10
 
 
 class ForbiddenOverseasError(ValueError):
-    """运行期硬护栏异常：命中境外站点或 GitHub 代理域名（含重定向目标）时立即阻断，不做重试。"""
+    """运行期硬护栏异常：地址不在国内允许名单内或命中境外/代理域名（含重定向目标）时立即阻断，不做重试。"""
 
 
-def _is_forbidden_overseas(url: str) -> bool:
-    """运行期硬护栏：拒绝向境外站点及 GitHub 代理域名发任何国产游戏数据请求。"""
-    raw = str(url or "").strip()
-    if not raw:
-        return False
-    host = (urllib.parse.urlsplit(raw).hostname or "").lower().rstrip(".")
-    if not host:
-        return False
+def _matches_overseas_blocklist(host: str) -> bool:
+    """纵深防御：检查规范化后的主机名是否命中已知境外或 GitHub 代理黑名单。"""
     if any(host == suf or host.endswith("." + suf) for suf in _FORBIDDEN_OVERSEAS_SUFFIXES):
         return True
     labels = host.split(".")
     return any(tok in lbl for lbl in labels for tok in _FORBIDDEN_OVERSEAS_LABEL_TOKENS)
 
 
+def is_allowed_domestic_url(url: str) -> bool:
+    """严格国内域名白名单校验（默认全拒）：仅允许 http/https 且主机名落在国内白名单或本机回环内。
+
+    - 拒绝非 http/https 协议、userinfo `@` 伪装、非法端口、全角句点等非 ASCII 字符与控制字符；
+    - 主机名统一转小写并去除尾部句点；
+    - 叠加境外黑名单作纵深防御，未在白名单内的任意未知外部域一律判为不允许。
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    try:
+        parts = urllib.parse.urlsplit(raw)
+        _ = parts.port
+    except ValueError:
+        return False
+    if (parts.scheme or "").lower() not in ("http", "https"):
+        return False
+    if parts.username is not None or parts.password is not None or "@" in (parts.netloc or ""):
+        return False
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if not host or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in host):
+        return False
+    if _matches_overseas_blocklist(host):
+        return False
+    if host in _ALLOWED_DOMESTIC_LOOPBACK:
+        return True
+    return any(host == dom or host.endswith("." + dom) for dom in _ALLOWED_DOMESTIC_DOMAINS)
+
+
+def _is_forbidden_overseas(url: str) -> bool:
+    """运行期硬护栏：凡非空地址不在国内白名单内一律视为禁连（含未知境外域与 GitHub 代理换皮站）。"""
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    return not is_allowed_domestic_url(raw)
+
+
+def _is_offline_mock_stub_url(url: str) -> bool:
+    """仅当单测已替换 urllib.request.urlopen 时，放行离线单测占位地址（如 *.invalid 或单标签桩名）。"""
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    try:
+        parts = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return False
+    if (parts.scheme or "").lower() not in ("http", "https"):
+        return False
+    if parts.username is not None or parts.password is not None or "@" in (parts.netloc or ""):
+        return False
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if not host or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in host):
+        return False
+    if _matches_overseas_blocklist(host):
+        return False
+    return host == "invalid" or host.endswith(".invalid") or "." not in host
+
+
+def _build_email_headers(httpx_headers, *, drop_content_encoding: bool = False) -> email.message.Message:
+    """把 httpx 响应头转为标准 email.message.Message（兼容 urllib / skland / selfcheck 读法）。"""
+    msg = email.message.Message()
+    for k, v in httpx_headers.multi_items():
+        if drop_content_encoding and k.lower() == "content-encoding":
+            continue
+        msg.add_header(k, v)
+    return msg
+
+
+def _translate_httpx_error(exc: Exception) -> Exception:
+    """把 httpx 底层网络异常转为标准库等价异常，保持上层瞬态重试与报错分类完全一致。"""
+    import httpx  # noqa: PLC0415
+
+    if isinstance(exc, httpx.TimeoutException):
+        return TimeoutError(str(exc))
+    if isinstance(exc, httpx.RemoteProtocolError):
+        cause = getattr(exc, "__cause__", None)
+        if isinstance(cause, ConnectionError):
+            return cause
+        return http.client.IncompleteRead(b"")
+    if isinstance(exc, (httpx.NetworkError, httpx.ProxyError, httpx.ProtocolError)):
+        cause = getattr(exc, "__cause__", None)
+        if isinstance(cause, (TimeoutError, ConnectionError)):
+            return cause
+        return urllib.error.URLError(exc)
+    return urllib.error.URLError(exc)
+
+
+class _HttpxResponse:
+    """兼容 urllib 响应接口的 httpx 流式响应包装器（支持 with / read / read1 / status / headers / peer_ip）。"""
+
+    def __init__(self, client, stream_cm, resp):
+        self._client = client
+        self._stream_cm = stream_cm
+        self._resp = resp
+        self.status = int(resp.status_code)
+        self.code = self.status
+        self.url = str(resp.url)
+        # httpx 的 iter_bytes/read 已自动解压 gzip/deflate，去掉 Content-Encoding 防止上层重复解压
+        self.headers = _build_email_headers(resp.headers, drop_content_encoding=True)
+        ns = resp.extensions.get("network_stream")
+        self._sock = ns.get_extra_info("socket") if ns is not None else None
+        self.peer_ip = ""
+        if self._sock is not None:
+            try:
+                peer = self._sock.getpeername()
+                if peer:
+                    self.peer_ip = str(peer[0])
+            except OSError:
+                pass
+        # chunk_size=None 保证每个网络包到达立刻产出，供 maintenance 慢速滴流超时即时截断
+        self._iter = resp.iter_bytes()
+        self._buf = bytearray()
+        self._closed = False
+
+    def isclosed(self) -> bool:
+        return self._closed
+
+    def read1(self, _size: int = 65536) -> bytes:
+        if self._closed:
+            return b""
+        if self._buf:
+            out = bytes(self._buf)
+            self._buf.clear()
+            return out
+        import httpx  # noqa: PLC0415
+
+        try:
+            return next(self._iter, b"")
+        except httpx.HTTPError as exc:
+            raise _translate_httpx_error(exc) from exc
+
+    def read(self, amt: int = -1) -> bytes:
+        if self._closed:
+            return b""
+        import httpx  # noqa: PLC0415
+
+        try:
+            if amt is None or amt < 0:
+                parts = [bytes(self._buf)] if self._buf else []
+                self._buf.clear()
+                parts.extend(self._iter)
+                return b"".join(parts)
+            while len(self._buf) < amt:
+                chunk = next(self._iter, b"")
+                if not chunk:
+                    break
+                self._buf.extend(chunk)
+            out = bytes(self._buf[:amt])
+            del self._buf[:amt]
+            return out
+        except httpx.HTTPError as exc:
+            raise _translate_httpx_error(exc) from exc
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._stream_cm.__exit__(None, None, None)
+        except Exception:  # noqa: BLE001 - 关闭清理阶段绝不掩盖业务异常
+            pass
+        try:
+            self._client.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+
+def _attach_pinned_backend(client, pin_host: str, pin_ip: str) -> None:
+    """在 httpx 直连传输层挂接指定 IP 拨号后端（保留原 Host 头与 TLS SNI，不动代理挂载）。"""
+    import httpcore  # noqa: PLC0415
+
+    class _PinnedSyncBackend(httpcore.SyncBackend):
+        def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+            target = pin_ip if (host or "").lower() == pin_host else host
+            return super().connect_tcp(
+                target, port, timeout=timeout,
+                local_address=local_address, socket_options=socket_options,
+            )
+
+    pool = getattr(getattr(client, "_transport", None), "_pool", None)
+    if pool is not None:
+        pool._network_backend = _PinnedSyncBackend()
+
+
 class _DomesticRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """防境外重定向护栏：对每次 301/302/303/307/308 跳转目标复查境外域名，命中立刻拦截抛错。"""
+    """兼容旧 urllib 调用方的防境外重定向护栏：对每次 3xx 跳转目标复查国内白名单。"""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        # urllib 在进入本钩子前已按当前请求地址把相对/协议相对 Location 拼成完整 newurl
         target = str(newurl or "").strip()
-        if _is_forbidden_overseas(target):
+        if not is_allowed_domestic_url(target):
             try:
                 fp.close()
-            except Exception:  # noqa: BLE001 - 关闭旧响应流失败不影响拦截抛错
+            except Exception:  # noqa: BLE001
                 pass
-            log.debug("重定向目标指向境外站点，已按规则拦截：%s", target)
-            raise ForbiddenOverseasError("地址指向境外站点，已按规则拦截")
+            log.debug("重定向目标不在国内允许名单内，已按规则拦截：%s", target)
+            raise ForbiddenOverseasError("重定向地址不在国内允许名单内，已按规则拦截")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -240,25 +452,99 @@ def open_domestic_url(
     *,
     opener=None,
     handlers=(),
+    pin_ip: str = "",
 ):
-    """统一国内游戏数据 HTTP(S) 拉取入口（首跳与 301/302/303/307/308 重定向双护栏）。
+    """统一国内游戏数据 HTTP(S) 拉取入口（基于 httpx + 严格国内域名白名单 + 逐跳重定向拦截）。
 
     - 同时接受 `str` 与 `urllib.request.Request`；
-    - 首跳或任意跳转命中境外域名时立即抛出 `ForbiddenOverseasError` 且零重试；
-    - 若单测替换了 `urllib.request.urlopen`（或显式传入自定义 `opener`），仍走测试替身；
-    - 实网请求一律用挂载 `_DomesticRedirectHandler` 的独立 opener，不受全局默认 opener 影响。
+    - 首跳与任意 301/302/303/307/308 跳转目标在建连/发 CONNECT 之前一律按国内白名单复查，
+      未列入白名单立即抛出纯中文 `ForbiddenOverseasError` 且零重试；
+    - 支持 `pin_ip` 指定边缘节点 IP（保留 Host 与 TLS SNI）及 `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`；
+    - 若单测替换了 `urllib.request.urlopen`（或显式传入自定义 `opener`），仍走测试替身。
     """
+    _ = handlers  # 保留参数签名兼容既有调用方；httpx 路径内置逐跳白名单校验
     url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
-    if _is_forbidden_overseas(url):
-        log.debug("请求地址指向境外站点，已按规则拦截：%s", url)
-        raise ForbiddenOverseasError("地址指向境外站点，已按规则拦截")
     base = opener if opener is not None else urllib.request.urlopen
     if base is not netretry._REAL_URLOPEN:
+        if not is_allowed_domestic_url(url) and not _is_offline_mock_stub_url(url):
+            log.debug("请求地址不在国内允许名单内，已按规则拦截：%s", url)
+            raise ForbiddenOverseasError("地址不在国内允许名单内，已按规则拦截")
         return base(req, timeout=timeout)
-    hlist = list(handlers)
-    if not any(isinstance(h, _DomesticRedirectHandler) for h in hlist):
-        hlist.insert(0, _DomesticRedirectHandler())
-    return urllib.request.build_opener(*hlist).open(req, timeout=timeout)
+
+    if not is_allowed_domestic_url(url):
+        log.debug("请求地址不在国内允许名单内，已按规则拦截：%s", url)
+        raise ForbiddenOverseasError("地址不在国内允许名单内，已按规则拦截")
+
+    import httpx  # noqa: PLC0415
+
+    method = req.get_method() if isinstance(req, urllib.request.Request) else "GET"
+    headers = dict(req.header_items()) if isinstance(req, urllib.request.Request) else {}
+    if not any(k.lower() == "connection" for k in headers):
+        headers["Connection"] = "close"
+    content = req.data if isinstance(req, urllib.request.Request) else None
+    pin_host = (urllib.parse.urlsplit(url).hostname or "").lower().rstrip(".")
+
+    client = httpx.Client(follow_redirects=False, trust_env=True, timeout=httpx.Timeout(timeout))
+    if pin_ip and pin_host:
+        _attach_pinned_backend(client, pin_host, pin_ip)
+
+    cur_url = url
+    cur_method = method
+    cur_headers = dict(headers)
+    cur_content = content
+    try:
+        for _hop in range(_MAX_DOMESTIC_REDIRECTS + 1):
+            stream_cm = client.stream(cur_method, cur_url, headers=cur_headers, content=cur_content)
+            resp = stream_cm.__enter__()
+            status = int(resp.status_code)
+            if status in _REDIRECT_CODES and resp.headers.get("location"):
+                loc = resp.headers["location"].strip()
+                stream_cm.__exit__(None, None, None)
+                next_url = urllib.parse.urljoin(cur_url, loc)
+                if not is_allowed_domestic_url(next_url):
+                    log.debug("重定向目标不在国内允许名单内，已按规则拦截：%s", next_url)
+                    raise ForbiddenOverseasError("重定向地址不在国内允许名单内，已按规则拦截")
+                old_origin = (urllib.parse.urlsplit(cur_url).scheme.lower(),
+                              (urllib.parse.urlsplit(cur_url).netloc or "").lower())
+                new_origin = (urllib.parse.urlsplit(next_url).scheme.lower(),
+                              (urllib.parse.urlsplit(next_url).netloc or "").lower())
+                if old_origin != new_origin:
+                    cur_headers = {
+                        k: v for k, v in cur_headers.items()
+                        if k.lower() not in ("authorization", "cookie", "host")
+                    }
+                if status == 303 or (status in (301, 302) and cur_method.upper() == "POST"):
+                    cur_method = "GET"
+                    cur_content = None
+                    cur_headers = {
+                        k: v for k, v in cur_headers.items()
+                        if k.lower() not in ("content-length", "content-type")
+                    }
+                cur_url = next_url
+                continue
+            if status >= 400:
+                try:
+                    err_body = resp.read()
+                finally:
+                    stream_cm.__exit__(None, None, None)
+                hdrs = _build_email_headers(resp.headers, drop_content_encoding=True)
+                client.close()
+                raise urllib.error.HTTPError(
+                    cur_url, status, resp.reason_phrase or "", hdrs, io.BytesIO(err_body),
+                )
+            return _HttpxResponse(client, stream_cm, resp)
+        raise urllib.error.URLError("重定向次数过多")
+    except ForbiddenOverseasError:
+        client.close()
+        raise
+    except urllib.error.HTTPError:
+        raise
+    except httpx.HTTPError as exc:
+        client.close()
+        raise _translate_httpx_error(exc) from exc
+    except Exception:
+        client.close()
+        raise
 
 
 def _retry(fn, tries=4, wait=2):
@@ -358,9 +644,8 @@ class RulesSource:
             req = urllib.request.Request(url, headers=self.skland.sign_headers(self.cred, url))
             peer_ip = ""
             try:
-                with netretry.open_pinned(
-                    req, 30, pin[0], opener=urllib.request.urlopen,
-                    handlers=(_DomesticRedirectHandler(),),
+                with open_domestic_url(
+                    req, timeout=30, pin_ip=pin[0], opener=urllib.request.urlopen,
                 ) as r:
                     peer_ip = netretry.response_peer_ip(r)
                     raw = r.read()
@@ -464,13 +749,13 @@ class RulesSource:
                 raise FileNotFoundError(f"本地数据文件不存在：{fp}")
             data = loads(fp.read_text(encoding="utf-8"))
         else:
-            if _is_forbidden_overseas(raw_url):
-                log.debug("需求表请求地址指向境外站点，已按规则拦截：%s", raw_url)
-                raise ForbiddenOverseasError("地址指向境外站点，已按规则拦截")
+            if not is_allowed_domestic_url(raw_url):
+                log.debug("需求表请求地址不在国内允许名单内，已按规则拦截：%s", raw_url)
+                raise ForbiddenOverseasError("地址不在国内允许名单内，已按规则拦截")
 
             def once():
                 req = urllib.request.Request(raw_url, headers={"User-Agent": "ark-need-table"})
-                with open_domestic_url(req, timeout=30) as r:
+                with open_domestic_url(req, timeout=30, opener=urllib.request.urlopen) as r:
                     return loads(r.read().decode("utf-8"))
 
             data = _retry(once, tries=2)

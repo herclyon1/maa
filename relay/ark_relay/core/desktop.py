@@ -1007,6 +1007,7 @@ _UIA_MAX_NODES = 500
 # 国内外常见浏览器可执行名与标题特征：UIA 按 title: 查找时一律跳过，避免误点网页标签页
 _UIA_BROWSER_EXES = (
     "chrome.exe",
+    "chromium.exe",
     "msedge.exe",
     "firefox.exe",
     "brave.exe",
@@ -1023,15 +1024,20 @@ _UIA_BROWSER_EXES = (
     "2345explorer.exe",
     "ucbrowser.exe",
     "liebao.exe",
+    "maxthon.exe",
+    "centbrowser.exe",
+    "theworld.exe",
+    "lenovobrowser.exe",
+    "huaweibrowser.exe",
 )
 _UIA_BROWSER_STEMS = frozenset(exe.removesuffix(".exe") for exe in _UIA_BROWSER_EXES)
 _UIA_BROWSER_TITLE_RE = re.compile(
-    r"(?:[-—–|]\s*(?:google\s+chrome|chrome|microsoft\s*\u200b?\s*edge|edge|"
-    r"mozilla\s+firefox|firefox|brave|opera|vivaldi|夸克|2345)(?=\s|$|[\d.(（\-—])|"
-    r"(?:360安全浏览器|360极速浏览器|360浏览器|qq浏览器|"
-    r"搜狗高速浏览器|搜狗浏览器|夸克浏览器|百度浏览器|"
-    r"2345[^\s]{0,6}浏览器|uc浏览器|猎豹(?:安全)?浏览器)|"
-    r"^(?:google\s+chrome|microsoft\s*\u200b?\s*edge|mozilla\s+firefox|brave|夸克)$)",
+    r"(?:浏览器|\bbrowser\b|"
+    r"[-—–|]\s*(?:google\s+chrome|chrome|chromium|microsoft\s*\u200b?\s*edge|edge|"
+    r"mozilla\s+firefox|firefox|brave|opera|vivaldi|maxthon|cent|theworld|"
+    r"傲游|世界之窗|夸克|2345)(?=\s|$|[\d.(（\-—])|"
+    r"^(?:google\s+chrome|chromium|microsoft\s*\u200b?\s*edge|mozilla\s+firefox|"
+    r"brave|maxthon|傲游|世界之窗|夸克)$)",
     re.I,
 )
 _UIA_PUNCT_RE = re.compile(r"[\s\u3000·•.,，。!！?？:：;；…()（）\[\]【】「」『』<>《》\"'`]+")

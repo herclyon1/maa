@@ -3880,18 +3880,73 @@ class OkwwUserConfig(DomainEntry):
               named(w.compare(partial_split, end_items, masuser.MOVED, version="v5.8.0",
                               split_keys=masuser.SPLIT_USER_KEYS)),
               ["MaaEndUserConfig Task.IfAutoEssence"])
-        # 已彻底淘汰 GitHub 远程爬源码，纯离线校验本机 AUTO-MAS 目录
-        check("GitHub 爬虫函数与 ADAPTER_REPOS 均已移除",
-              (hasattr(w, "_gh"), hasattr(w, "_http"), hasattr(w, "newest_tag"),
-               hasattr(w, "fetch_config"), hasattr(w, "ADAPTER_REPOS")),
-              (False, False, False, False, False))
+        # 恢复装前上游预检能力，且全量切换至国内 CNB 镜像与清华 TUNA PyPI（零 GitHub 外链）
+        check("上游预检符号全部保留且指向国内 CNB + TUNA PyPI（零 GitHub）",
+              (hasattr(w, "newest_tag"), hasattr(w, "fetch_config"), hasattr(w, "fetch_api"),
+               hasattr(w, "_fetch_plugin_adapters"), hasattr(w, "ADAPTER_REPOS"),
+               "cnb.cool" in w.CNB_BASE, "tuna.tsinghua.edu.cn" in w.PYPI_SIMPLE_BASE,
+               hasattr(w, "_gh")),
+              (True, True, True, True, True, True, True, False))
+
+        # 离线桩验证 CNB 上游预检：releases -> tree -> raw -> 404 回退旧版 config.py + TUNA 插件轮子
+        import json as _json, urllib.error as _ue, zipfile as _zf
+        seen_cnb: list[str] = []
+        orig_http, orig_bytes = w._http, w._http_bytes
+        beta4_src = BETA4.read_text(encoding="utf-8")
+
+        def _fake_cnb_http(url: str, accept: str = "application/json") -> str:
+            seen_cnb.append(url)
+            if url.endswith("/-/releases"):
+                return _json.dumps([
+                    {"tag_name": "v5.7.0-beta.4", "published_at": "2026-10-15T00:00:00Z", "is_draft": False},
+                    {"tag_name": "v5.7.0-beta.3", "published_at": "2026-10-13T00:00:00Z", "is_draft": False},
+                ])
+            if "/-/tree/v5.7.0-beta.4/" in url or url.endswith("/app/models/config/__init__.py"):
+                raise _ue.HTTPError(url, 404, "not found", {}, None)
+            if url.endswith("/-/git/raw/v5.7.0-beta.4/app/models/config.py"):
+                return beta4_src
+            if "/-/git/raw/v5.7.0-beta.4/app/api/" in url:
+                raise _ue.HTTPError(url, 404, "not found", {}, None)
+            if url.endswith("/simple/auto-mas-maa-adapter/"):
+                return '<a href="../../packages/auto_mas_maa_adapter-0.1.7-py3-none-any.whl">whl</a>'
+            raise _ue.HTTPError(url, 404, "not found", {}, None)
+
+        whl_buf = io.BytesIO()
+        with _zf.ZipFile(whl_buf, "w") as zf:
+            zf.writestr("maa_adapter/config/user.py", pyd_script)
+
+        w._http = _fake_cnb_http
+        w._http_bytes = lambda _u: whl_buf.getvalue()
+        try:
+            check("newest_tag 从 CNB releases 取最新标签", w.newest_tag(), "v5.7.0-beta.4")
+            cfg_fb = w.fetch_config("v5.7.0-beta.4")
+            check("fetch_config 遇 404 目录时平滑回退旧版 app/models/config.py",
+                  any(k.endswith("app/models/config.py") for k in cfg_fb), True)
+            adapter_srcs = w._fetch_plugin_adapters(
+                {"AUTO-MAS:app/models/config/plugin.py": "class P: pass"},
+                {}, mascontract.CONTRACT,
+            )
+            check("_fetch_plugin_adapters 经清华 TUNA 轮子补齐 MaaUserConfig",
+                  "MaaUserConfig" in w.parse(adapter_srcs), True)
+            import os as _os
+            saved_env = _os.environ.pop("ARK_AUTOMAS_DIR", None)
+            try:
+                code_up, text_up = run_main()
+            finally:
+                if saved_env is not None:
+                    _os.environ["ARK_AUTOMAS_DIR"] = saved_env
+            check("不传 --dir/--file 时默认走 CNB 装前预检并返回 exit 0",
+                  (code_up, "v5.7.0-beta.4" in text_up, all("github.com" not in u for u in seen_cnb)),
+                  (0, True, True))
+        finally:
+            w._http, w._http_bytes = orig_http, orig_bytes
 
         # 本机目录（含 res/version.json + 旧版单文件 app/models/config.py）自动识别版本并校验
         local_legacy = tmpdir("contract-local-legacy-")
         (local_legacy / "res").mkdir()
         (local_legacy / "res" / "version.json").write_text('{"version": "5.7.0-beta.4"}', encoding="utf-8")
         (local_legacy / "app" / "models").mkdir(parents=True)
-        (local_legacy / "app" / "models" / "config.py").write_text(BETA4.read_text(encoding="utf-8"), encoding="utf-8")
+        (local_legacy / "app" / "models" / "config.py").write_text(beta4_src, encoding="utf-8")
         check("detect_local_version 自动识别 res/version.json 版本",
               w.detect_local_version(local_legacy), "v5.7.0-beta.4")
         code_l, text_l = run_main("--dir", str(local_legacy))
@@ -3908,14 +3963,17 @@ class OkwwUserConfig(DomainEntry):
             mascontract.CONTRACT = orig
         check("something changed: exit 2", code, 2)
         check("and it is printed", "Info.Stage: moved to Stage.Stage" in text)
-        import os as _os
-        saved_env = _os.environ.pop("ARK_AUTOMAS_DIR", None)
+        orig_http2 = w._http
+        w._http = lambda _u, accept="application/json": (_ for _ in ()).throw(_ue.URLError("offline"))
+        import os as _os2
+        saved_env2 = _os2.environ.pop("ARK_AUTOMAS_DIR", None)
         try:
             code, text = run_main()
         finally:
-            if saved_env is not None:
-                _os.environ["ARK_AUTOMAS_DIR"] = saved_env
-        check("未传本机目录且未设 ARK_AUTOMAS_DIR: exit 3（不再连 GitHub）", code, 3)
+            w._http = orig_http2
+            if saved_env2 is not None:
+                _os2.environ["ARK_AUTOMAS_DIR"] = saved_env2
+        check("CNB 上游不可达时明确报错并退出 3", (code, "CNB 上游源读取失败" in text), (3, True))
 
         print("\n[HTTP endpoint contract check: parse_api_routes + compare_endpoints + local dir]")
         api_tree = {

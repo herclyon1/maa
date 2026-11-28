@@ -1734,6 +1734,12 @@ def _c2_verify_uia_guards(desk, ctrl_cls, invoked, winproc):
         "鹰角网络 - 2345加速浏览器",
         "鹰角网络 - UC浏览器",
         "鹰角网络 - 猎豹浏览器",
+        "鹰角网络 - 傲游浏览器",
+        "鹰角网络 - Maxthon",
+        "鹰角网络 - 世界之窗浏览器",
+        "鹰角网络 - 联想浏览器",
+        "鹰角网络 - 华为浏览器",
+        "鹰角网络 - Cent Browser",
     )
     cn_hits = []
     for title in cn_browser_titles:
@@ -1743,7 +1749,7 @@ def _c2_verify_uia_guards(desk, ctrl_cls, invoked, winproc):
             ]))})
         if desk.click_uia("确定", focus="title:鹰角网络", uia=u_cn):
             cn_hits.append(title)
-    check("中等隐患 2：9 款国产浏览器在 title: 模式下 0 次误点", cn_hits, [])
+    check("中等隐患 2：15 款国内外浏览器（含傲游/世界之窗/联想/华为/Cent）在 title: 模式下 0 次误点", cn_hits, [])
 
 
 def _part_c2_desktop_lock():
@@ -1901,13 +1907,10 @@ def _part_c2_uia():
             clicked.append((self.Name, simulateMove))
 
     class _BrokenWin(_Ctrl):
-        @property
-        def ProcessId(self):  # noqa: N802
-            raise RuntimeError("COM 窗口已关闭")
-
-        @ProcessId.setter
-        def ProcessId(self, _v):  # noqa: N802
-            pass
+        def __getattribute__(self, item):
+            if item == "ProcessId":
+                raise RuntimeError("COM 窗口已关闭")
+            return super().__getattribute__(item)
 
     from ark_relay.core import winproc
 

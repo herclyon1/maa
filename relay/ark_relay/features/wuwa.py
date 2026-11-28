@@ -14,7 +14,7 @@ from ark_relay.core.config import SERVER_TZ
 from ark_relay.features.banners import record_history, _UA_BROWSER, log, _stamps, Trace, Banner, crosscheck_fix, newest_version, _SWAP, upcoming
 from ark_relay.features.needtable import (
     ForbiddenOverseasError,
-    _is_forbidden_overseas,
+    is_allowed_domestic_url,
     open_domestic_url,
 )
 
@@ -27,7 +27,7 @@ def wuwa_maint_window(articles: list, article_text, ver: str) -> "tuple[datetime
     for a in articles or []:
         if re.search(rf"(?<![\d.]){re.escape(ver)}版本更新维护预告", str(a.get("articleTitle") or "")):
             body = json.loads(article_text(a.get("articleId"))).get("articleContent") or ""
-            txt = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", body).replace("&nbsp;", " "))
+            txt = hub._html_plain_text(body)
             w = _WW_MAINT.search(txt)
             if w:
                 g = [int(x) for x in w.groups()]
@@ -116,7 +116,7 @@ def update_wuwa_history(state_dir, now: datetime, get=None, article_get=None, bu
             if str(a.get("articleId")) not in art_texts and budget > 0:
                 budget -= 1
                 body = json.loads(article_get(_WW_SITE_ARTICLE.format(id=a.get("articleId")))).get("articleContent") or ""
-                art_texts[str(a.get("articleId"))] = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", body).replace("&nbsp;", " "))
+                art_texts[str(a.get("articleId"))] = hub._html_plain_text(body)
         for e in gacha:
             pid = str(e.get("postId"))
             if pid not in texts and budget > 0:
@@ -142,10 +142,7 @@ _WW_SITE_ARTICLES = "https://media-cdn-mingchao.kurogame.com/akiwebsite/website2
 
 _WW_SITE_ARTICLE = "https://media-cdn-mingchao.kurogame.com/akiwebsite/website2.0/json/G152/zh/article/{id}.json"
 _WW_SITE_POST_URL = "https://mc.kurogames.com/main/news/detail/{id}"
-_WW_SITE_IMG_TAG = re.compile(r"<img\b[^>]*>", re.I)
-_WW_SITE_SRC = re.compile(r"""\bsrc\s*=\s*["']([^"']+)["']""", re.I)
-_WW_SITE_W = re.compile(r"""\bwidth\s*=\s*["']?(\d+)""", re.I)
-_WW_SITE_H = re.compile(r"""\bheight\s*=\s*["']?(\d+)""", re.I)
+_WW_SITE_DIM_RE = re.compile(r"^\s*(\d+)")
 _WW_MAINT = re.compile(r"更新维护时间[：:\s]*(\d{4})年(\d{1,2})月(\d{1,2})日(\d{1,2}):(\d{2})\s*[~～-]\s*(\d{4})年(\d{1,2})月(\d{1,2})日(\d{1,2}):(\d{2})")
 
 
@@ -182,32 +179,37 @@ _WW_SITE_IMG_DOMAINS = (
 
 
 def _is_allowed_wuwa_site_img(url: str) -> bool:
-    """鸣潮官网海报图域名白名单：仅收库洛官方国内图床，严拒境外站点与 GitHub/jsDelivr/代理外链。"""
-    if _is_forbidden_overseas(url):
+    """鸣潮官网海报图域名白名单：须同时通过国内白名单且属于库洛官方图床，严拒外部与境外图链。"""
+    if not is_allowed_domestic_url(url):
         return False
     parts = urllib.parse.urlsplit(str(url or "").strip())
-    if parts.scheme.lower() not in ("http", "https"):
-        return False
     host = (parts.hostname or "").lower().rstrip(".")
     if not host:
         return False
     return any(host == dom or host.endswith("." + dom) for dom in _WW_SITE_IMG_DOMAINS)
 
 
-def _site_images(article_html: str) -> "list[tuple[str, int, int]]":
-    """从鸣潮官网文章正文 HTML 提取所有海报图片 [(https 地址, 宽, 高)]。
+def _parse_img_dim(raw: "str | None") -> int:
+    m = _WW_SITE_DIM_RE.match(str(raw or ""))
+    return int(m.group(1)) if m else 0
 
-    仅接受库洛官方国内图床域名（自动拒绝境外站点与 GitHub/jsDelivr/代理外链）；
+
+def _site_images(article_html: str) -> "list[tuple[str, int, int]]":
+    """用 selectolax (Lexbor HTML5) 从鸣潮官网文章正文提取海报图片 [(https 地址, 宽, 高)]。
+
+    仅接受库洛官方国内图床域名（自动拒绝境外站点与未知外部图链）；
     若 img 标签带 width/height 则按原值传给长图筛子（自动跳过封面横图/方图）；
     若 HTML 没写宽高则兜底标记为 (1, 3) 交由后续 OCR 判断，避免漏掉合法长海报。
     """
+    from selectolax.lexbor import LexborHTMLParser  # noqa: PLC0415
+
     out: list[tuple[str, int, int]] = []
     seen: set[str] = set()
-    for tag in _WW_SITE_IMG_TAG.findall(article_html or ""):
-        ms = _WW_SITE_SRC.search(tag)
-        if not ms:
+    for img in LexborHTMLParser(article_html or "").css("img"):
+        src = (img.attributes.get("src") or "").strip()
+        if not src:
             continue
-        url = html.unescape(ms.group(1)).strip()
+        url = src
         # 官网正文常见协议相对地址 //media-cdn... 以及明文 http://，统一规范为 https://
         if url.startswith("//"):
             url = "https:" + url
@@ -216,9 +218,8 @@ def _site_images(article_html: str) -> "list[tuple[str, int, int]]":
         if not url or url in seen or not _is_allowed_wuwa_site_img(url):
             continue
         seen.add(url)
-        mw, mh = _WW_SITE_W.search(tag), _WW_SITE_H.search(tag)
-        w = int(mw.group(1)) if mw else 0
-        h = int(mh.group(1)) if mh else 0
+        w = _parse_img_dim(img.attributes.get("width"))
+        h = _parse_img_dim(img.attributes.get("height"))
         if w == 0 and h == 0:
             w, h = 1, 3
         out.append((url, w, h))
@@ -294,7 +295,7 @@ def wuwa_maint_notice(articles: list, now: datetime, get=None) -> "tuple[str, da
         return None
     _at, ver, aid = max(cands)
     body = json.loads(get(_WW_SITE_ARTICLE.format(id=aid))).get("articleContent") or ""
-    txt = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", body).replace("&nbsp;", " "))
+    txt = hub._html_plain_text(body)
     w = _WW_MAINT.search(txt)
     if not w:
         return None
@@ -759,8 +760,8 @@ _WW_GACHA_CHECKED = "2.6–3.6 九期第一期结束 09:59、第二期同日 10:
 
 
 def _kuro_text(detail: dict) -> str:
-    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", " ".join(
-        str(c.get("content") or "") for c in detail.get("postContent") or [] if c.get("contentType") != 2))))
+    return hub._html_plain_text(" ".join(
+        str(c.get("content") or "") for c in detail.get("postContent") or [] if c.get("contentType") != 2))
 
 
 def wuwa_gacha_notice(events: list, detail_of, ver: "str | None", pool: str, now: datetime
@@ -1198,7 +1199,7 @@ def parse_wuwa_preview(content: str) -> "list[tuple[str, str]]":
 
     Only the 「全新角色」 section is sliced out, and reruns are not in it.
     """
-    text = re.sub(r"<[^>]+>", "", content or "").replace("&nbsp;", "")
+    text = hub._html_plain_text(content or "", sep="")
     i = text.find("全新角色")
     if i < 0:
         return []
@@ -1237,8 +1238,7 @@ def parse_wuwa_notice_banners(notice: dict) -> list[Banner]:
         tm = _WW_NOTICE_TITLE.search(title)
         if not tm:
             continue
-        txt = re.sub(r"<[^>]+>", " ", str(n.get("content") or "")).replace("&nbsp;", " ")
-        txt = re.sub(r"\s+", " ", txt)
+        txt = hub._html_plain_text(str(n.get("content") or ""))
         up = _WW_NOTICE_UP.search(txt)
         sp = _WW_NOTICE_SPAN.search(txt)
         if not up or not sp:

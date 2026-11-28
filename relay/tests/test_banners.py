@@ -5014,6 +5014,10 @@ def _part_c2_wuwa_3door_and_yituliu_domestic():
            [r[0] for r in _b.parse_ak_schedule('[{desc:"name:\'假\'",name:"真",startDate:"2027-01-18"}]')],
            [r[0] for r in _b.parse_ak_schedule('[{name:"真子",startDate:"2027-01-17",sub:{name:"内子",startDate:"2027-09-09"}}]')]),
           (["真丁"], ["真"], ["真子"]))
+    check("tree-sitter AST 回归：J3-W3 条件后正则与 J3-W4 外层容器包排期数组均全量读出",
+          ([r[0] for r in _b.parse_ak_schedule('p=[{name:"乙",startDate:"2027-01-02"}];if(a)/\'/.test(b);o=[{name:"甲",startDate:"2027-01-03",tags:{l:!0}}];')],
+           [r[0] for r in _b.parse_ak_schedule('{name:"4.0版本",startDate:"2027-01-01",pools:[{name:"甲",startDate:"2027-01-02"},{name:"乙",startDate:"2027-01-03"}]}')]),
+          (["乙", "甲"], ["甲", "乙"]))
     import time as _t
     t_l2 = _t.monotonic()
     _b.parse_ak_schedule("(/[" * 8000)

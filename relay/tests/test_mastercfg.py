@@ -4985,11 +4985,23 @@ def _part_c2_ruamel_yaml_roundtrip():
             dup_key_rejected = True
         check("同一映射出现重复键直接拒改", dup_key_rejected, True)
 
-        # 低 3 回归：列表裸 `-` 不多空格，流式 `{x: , y: ~}` 不改写为 `{x: null, y: ~}`
+        # 低 3 / 低隐患 2 回归：列表裸 `-`、流式 `{x: , y: ~}`、列表首键 `- Stage: 1`、块标量 `Stage: |` 与流式 `{Stage: 1, x: }` 全保真
         l3_in = "a:\n  Stage: 1\n  L:\n  -\n  O: {x: , y: ~}\n"
         l3_out = commands._yaml_set_unique_scalar(l3_in, "Stage", "2")
         check("低 3 回归：裸 `-` 与流式空值 `{x: , y: ~}` 逐字节无损",
               l3_out, "a:\n  Stage: '2'\n  L:\n  -\n  O: {x: , y: ~}\n")
+        list_first_in = "items:\n  - Stage: 1\n    L:\n    -\n    O: {x: , y: ~}\n"
+        check("低隐患 2 回归：列表项首键 `- Stage: 1` 精准拼回，其余 `-` 与 `{x: , y: ~}` 无损",
+              commands._yaml_set_unique_scalar(list_first_in, "Stage", "2"),
+              "items:\n  - Stage: '2'\n    L:\n    -\n    O: {x: , y: ~}\n")
+        block_in = "a:\n  Stage: |\n    1-7\n  L:\n  -\n  O: {x: , y: ~}\n"
+        check("低隐患 2 回归：块标量 `Stage: |` 精准替换为单行，其余 `-` 与 `{x: , y: ~}` 无损",
+              commands._yaml_set_unique_scalar(block_in, "Stage", "TO-5"),
+              "a:\n  Stage: TO-5\n  L:\n  -\n  O: {x: , y: ~}\n")
+        flow_in = "a:\n  O: {Stage: 1, x: }\n"
+        check("低隐患 2 回归：流式映射 `{Stage: 1, x: }` 仅替换 Stage 值，保留空值 `x: `",
+              commands._yaml_set_unique_scalar(flow_in, "Stage", "2"),
+              "a:\n  O: {Stage: '2', x: }\n")
     finally:
         commands._backend_scripts = orig_backend
         commands._stage_refusal = orig_refusal

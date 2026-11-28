@@ -664,17 +664,19 @@ def nodes_by_level(cfg_dir: Path, unreadable: list) -> dict[tuple[str, str], lis
     return out
 
 
-_VERSION = re.compile(r"v?(\d+)\.(\d+)\.(\d+)(?:-beta\.(\d+))?$")
+def version_key(version: str):
+    """用 packaging.version.Version 解析 AUTO-MAS 版本号（原生支持 beta/rc/正式版排序）；
+    无法识别或不足三段版本号返回 None。"""
+    from packaging.version import InvalidVersion, Version  # noqa: PLC0415
 
-
-def version_key(version: str) -> "tuple[int, ...] | None":
-    """v5.7.0-beta.4 -> (5, 7, 0, 0, 4); v5.7.0 -> (5, 7, 0, 1, 0), after its betas; None
-    when it does not read as an AUTO-MAS version."""
-    m = _VERSION.match(str(version or "").strip())
-    if not m:
+    raw = str(version or "").strip()
+    if not raw:
         return None
-    major, minor, patch, beta = m.groups()
-    return (int(major), int(minor), int(patch), 0 if beta else 1, int(beta or 0))
+    try:
+        parsed = Version(raw)
+    except InvalidVersion:
+        return None
+    return parsed if len(parsed.release) >= 3 else None
 
 
 def check(automas_dir, version: str = "") -> Result:
@@ -1371,71 +1373,13 @@ _HAN = re.compile(r"[一-鿿]")
 
 
 def _strip_jsonc(text: str) -> str:
-    """Remove // and /* */ comments and trailing commas, leaving strings alone.
+    """用成熟开源 json5 解析带 // / /* */ 注释与尾逗号的 JSONC 文本，并输出标准 JSON 串。
 
-    Regex stripping is not enough: MaaEnd writes `"enabled": false //不购买任意物品`
-    - a comment after a value on the same line - and CreditShopping.json and
-    PuzzleSolver.json failed to parse on that, so the tasks they declare
-    (CreditShoppingN2) were reported as orphans. A regex that removes `//.*`
-    anywhere would eat "https://" inside strings, so this walks the text.
-    Trailing commas are dropped by a second walk for the same reason: a regex
-    over the whole text also turned the `\\d{6,}` inside AutoStockStaple.json's
-    verify rules into `\\d{6}`.
+    完整保留字符串内的 `https://`、`,}` 与正则量词 `\\d{6,}`，彻底淘汰手写字符状态机。
     """
-    return _strip_trailing_commas(_strip_comments(text))
+    import json5  # noqa: PLC0415
 
-
-def _strip_comments(text: str) -> str:
-    out = []
-    i, n = 0, len(text)
-    in_str = False
-    while i < n:
-        c = text[i]
-        if in_str:
-            out.append(c)
-            if c == "\\" and i + 1 < n:
-                out.append(text[i + 1]); i += 2; continue
-            if c == '"':
-                in_str = False
-            i += 1; continue
-        if c == '"':
-            in_str = True; out.append(c); i += 1; continue
-        if text.startswith("//", i):
-            j = text.find("\n", i)
-            i = n if j == -1 else j
-            continue
-        if text.startswith("/*", i):
-            j = text.find("*/", i + 2)
-            i = n if j == -1 else j + 2
-            continue
-        out.append(c); i += 1
-    return "".join(out)
-
-
-def _strip_trailing_commas(text: str) -> str:
-    """Drop a comma outside strings whose next non-space character is } or ]."""
-    out = []
-    i, n = 0, len(text)
-    in_str = False
-    while i < n:
-        c = text[i]
-        if in_str:
-            out.append(c)
-            if c == "\\" and i + 1 < n:
-                out.append(text[i + 1]); i += 2; continue
-            if c == '"':
-                in_str = False
-            i += 1; continue
-        if c == '"':
-            in_str = True
-        elif c == ",":
-            j = i + 1
-            while j < n and text[j] in " \t\r\n":
-                j += 1
-            if j < n and text[j] in "}]":
-                i += 1; continue
-        out.append(c); i += 1
-    return "".join(out)
+    return json.dumps(json5.loads(text), ensure_ascii=False)
 
 
 def _jsonc(path: Path) -> dict:

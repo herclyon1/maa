@@ -269,6 +269,104 @@ def _detect_yaml_indent(text: str) -> tuple[int, int, int]:
     return mapping, sequence, offset
 
 
+def _yaml_flow_val_end(line: str, start: int) -> int:
+    """在单行流式 YAML 映射 `{Stage: 1, x: }` 中定位从 start 开始的标量值结束下标（尊重引号）。"""
+    pos = start
+    n_ln = len(line)
+    quote = ""
+    while pos < n_ln:
+        ch = line[pos]
+        if quote:
+            if quote == '"' and ch == "\\" and pos + 1 < n_ln:
+                pos += 2
+                continue
+            if quote == "'" and ch == "'" and pos + 1 < n_ln and line[pos + 1] == "'":
+                pos += 2
+                continue
+            if ch == quote:
+                quote = ""
+            pos += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            pos += 1
+            continue
+        if ch in (",", "}", "\n", "\r"):
+            break
+        pos += 1
+    return pos
+
+
+def _yaml_render_scalar_rhs(yml, key: str, value: Any) -> str:
+    """用 ruamel.yaml 单独渲染某键的新标量值（含冒号后引导空格，不含尾换行）。"""
+    from io import StringIO  # noqa: PLC0415
+
+    sbuf = StringIO()
+    yml.dump({key: value}, sbuf)
+    return sbuf.getvalue().rstrip("\n").split(":", 1)[1]
+
+
+def _yaml_splice_candidate(
+    yml, norm: str, out: str, lc_row: Any, key: str, value: Any, old_val: Any,
+) -> str:
+    """尝试在原文中仅替换目标键的局部片段，保留其余未动行（裸 `-`、`{x: , y: ~}` 等）逐字节原貌。"""
+    norm_lines = norm.splitlines(keepends=True)
+    dump_lines = out.splitlines(keepends=True)
+    if not (isinstance(lc_row, list) and len(lc_row) >= 4 and 0 <= lc_row[0] < len(norm_lines)):
+        return ""
+    k_line, k_col, v_line, v_col = lc_row[0], lc_row[1], lc_row[2], lc_row[3]
+    orig_ln = norm_lines[k_line]
+    prefixes = (f"{key}:", f'"{key}":', f"'{key}':")
+    key_slice = orig_ln[k_col:] if 0 <= k_col < len(orig_ln) else ""
+    matched_pref = next((p for p in prefixes if key_slice.startswith(p)), "")
+    if not matched_pref:
+        return ""
+    orig_prefix = orig_ln[:k_col]
+    in_flow = orig_prefix.count("{") > orig_prefix.count("}")
+    if in_flow:
+        if v_line != k_line or not (0 <= v_col <= len(orig_ln)):
+            return ""
+        val_txt = _yaml_render_scalar_rhs(yml, key, value).strip()
+        pos = _yaml_flow_val_end(orig_ln, v_col)
+        cand_lines = list(norm_lines)
+        cand_lines[k_line] = orig_ln[:v_col] + val_txt + orig_ln[pos:]
+        return "".join(cand_lines)
+
+    # 块映射/列表项首键：计算该键在原文占用的行区间 [k_line, end_line)
+    end_line = k_line + 1
+    after_colon = key_slice[len(matched_pref):].lstrip(" ")
+    is_block_or_multi = (
+        after_colon.startswith(("|", ">"))
+        or (v_line > k_line and not isinstance(old_val, _YamlNullScalar))
+        or (after_colon.startswith(('"', "'")) and not after_colon.rstrip().endswith(after_colon[0]))
+    )
+    if is_block_or_multi:
+        last_content = k_line
+        for j in range(k_line + 1, len(norm_lines)):
+            ln = norm_lines[j]
+            if not ln.strip():
+                continue
+            if (len(ln) - len(ln.lstrip(" "))) > k_col:
+                last_content = j
+            else:
+                break
+        end_line = last_content + 1
+
+    # 优先取 ruamel 同行渲染结果（天然保留行内注释与对齐）；行数变化时用单键渲染拼回
+    spliced_ln = ""
+    if end_line == k_line + 1 and len(norm_lines) == len(dump_lines):
+        new_body = dump_lines[k_line].lstrip(" ")
+        if orig_prefix.rstrip(" ").endswith("-") and new_body.startswith("- "):
+            new_body = new_body[2:].lstrip(" ")
+        if new_body.startswith(prefixes):
+            spliced_ln = orig_prefix + new_body
+    if not spliced_ln:
+        rendered_val = _yaml_render_scalar_rhs(yml, key, value)
+        eol = "\n" if norm_lines[end_line - 1].endswith("\n") else ""
+        spliced_ln = f"{orig_prefix}{matched_pref}{rendered_val}{eol}"
+    return "".join(norm_lines[:k_line] + [spliced_ln] + norm_lines[end_line:])
+
+
 def _yaml_set_unique_scalar(raw: str, key: str, value: Any) -> str:
     """用 ruamel.yaml 无损回写 YAML 配置里唯一标量项，完整保留 UTF-8 BOM、注释、键序、
     原列表/映射缩进、users: 原键名、null/`~`/空值各自原写法、StaminaPipelineBackup 嵌套 JSON 串
@@ -328,32 +426,13 @@ def _yaml_set_unique_scalar(raw: str, key: str, value: Any) -> str:
     yml.dump(doc, buf)
     out = buf.getvalue()
 
-    # 若仅变更单个标量行，则用 ruamel.yaml 渲染出的新行精准替换该行，让其余未动行
-    # （如列表裸 `-`、流式空值 `{x: , y: ~}` 等）保持逐字节原貌，并用二次反解析证明等价。
-    norm_lines = norm.splitlines(keepends=True)
-    dump_lines = out.splitlines(keepends=True)
-    if (
-        isinstance(lc_row, list)
-        and len(lc_row) >= 4
-        and len(norm_lines) == len(dump_lines)
-        and 0 <= lc_row[0] < len(norm_lines)
-        and (lc_row[2] == lc_row[0] or (lc_row[2] == lc_row[0] + 1 and isinstance(old_val, _YamlNullScalar)))
-    ):
-        k_line = lc_row[0]
-        orig_ln = norm_lines[k_line]
-        new_ln = dump_lines[k_line]
-        prefixes = (f"{key}:", f'"{key}":', f"'{key}':")
-        if orig_ln.lstrip(" ").startswith(prefixes) and new_ln.lstrip(" ").startswith(prefixes):
-            orig_lead = len(orig_ln) - len(orig_ln.lstrip(" "))
-            spliced_ln = (" " * orig_lead) + new_ln.lstrip(" ")
-            cand_lines = list(norm_lines)
-            cand_lines[k_line] = spliced_ln
-            cand = "".join(cand_lines)
-            try:
-                if yml.load(cand) == doc:
-                    out = cand
-            except Exception:  # noqa: BLE001 - 反解析校验不通过时安全退回整份 ruamel.yaml 输出
-                pass
+    cand = _yaml_splice_candidate(yml, norm, out, lc_row, key, value, old_val)
+    if cand:
+        try:
+            if yml.load(cand) == doc:
+                out = cand
+        except Exception:  # noqa: BLE001 - 反解析校验不通过时安全退回整份 ruamel.yaml 输出
+            pass
 
     if use_crlf:
         out = out.replace("\r\n", "\n").replace("\n", "\r\n")

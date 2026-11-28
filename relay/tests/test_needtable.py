@@ -132,6 +132,16 @@ def _part_needtable_local_and_no_github():
             "https://ghp.ci/https://raw.githubusercontent.com/a/b.json",
             "https://gh-proxy.org/https://raw.githubusercontent.com/a/b.json",
             "https://sub.myghproxy.xyz/a.json",
+            "https://github.moeyy.xyz/https://raw.githubusercontent.com/x/y.json",
+            "https://raw.kkgithub.com/x/y/main/a.json",
+            "https://raw.gitmirror.com/x/y/main/a.json",
+            "https://gh.llkk.cc/https://raw.githubusercontent.com/x/y.json",
+            "https://ghgo.xyz/https://raw.githubusercontent.com/x/y.json",
+            "https://cdn.statically.io/gh/x/y/main/a.json",
+            "https://jsdelivr.b-cdn.net/gh/x/y/a.json",
+            "https://cdn.jsdmirror.com/gh/x/y/a.json",
+            "https://ark.yituliu.cn@ghfast.top/a.json",
+            "https://raw。githubusercontent。com/a/b.json",
         )
         rejected = 0
         plain_errs = []
@@ -141,15 +151,24 @@ def _part_needtable_local_and_no_github():
             except nt.ForbiddenOverseasError as exc:
                 rejected += 1
                 plain_errs.extend(_texts.plain(str(exc)))
-        check("10 类海外及换皮代理 URL 全部触发 ForbiddenOverseasError、纯中文报错且 0 外网请求",
+        check("20 类海外/未知代理/伪装 URL 全部触发 ForbiddenOverseasError、纯中文报错且 0 外网请求",
               (rejected, plain_errs, net_calls), (len(bad_urls), [], []))
-        check("非境外相似域（notgithub.com / github.com.cn / ark.yituliu.cn）不误伤",
-              [nt._is_forbidden_overseas(u) for u in (
-                  "https://notgithub.com/a.json",
-                  "https://github.com.cn/a.json",
+        check("严格国内白名单：官方国内域与本机回环放行，未知外部域默认拒绝",
+              ([nt.is_allowed_domestic_url(u) for u in (
                   "https://ark.yituliu.cn/assets/main.js",
+                  "https://zonai.skland.com/web/v1/wiki/item/catalog",
+                  "https://media-cdn-mingchao.kurogame.com/a.png",
+                  "https://prts.wiki/api.php",
+                  "https://fp-it.portal101.cn/deviceprofile/v4",
+                  "http://127.0.0.1:8080/ok",
               )],
-              [False, False, False])
+               [nt._is_forbidden_overseas(u) for u in (
+                   "https://notgithub.com/a.json",
+                   "https://github.com.cn/a.json",
+                   "https://github.moeyy.xyz/a.json",
+                   "ftp://ark.yituliu.cn/a.json",
+               )]),
+              ([True, True, True, True, True, True], [True, True, True, True]))
     finally:
         nt.urllib.request.urlopen = real_urlopen
 

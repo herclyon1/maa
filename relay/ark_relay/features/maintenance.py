@@ -11,7 +11,6 @@ import json
 import re
 import urllib.request
 import contextvars
-import html as _html
 import logging
 import threading
 import time
@@ -20,6 +19,7 @@ from datetime import datetime
 from ark_relay.core import notify as netretry
 from ark_relay.core.config import SERVER_TZ
 from ark_relay.features import selfcheck as tape
+from ark_relay.features.needtable import ForbiddenOverseasError, open_domestic_url
 
 _URL = ("https://game-hub.hypergryph.com/bulletin/v2/aggregate"
         "?lang=zh-cn&platform=Windows&channel=1&type=0"
@@ -56,7 +56,9 @@ def update_hint(now: datetime | None = None, fetch=None, strict: bool = False) -
             def once(left):
                 peer_ip = ""
                 try:
-                    with netretry.open_pinned(req, left, pin[0], opener=urllib.request.urlopen) as r:
+                    with open_domestic_url(
+                        req, timeout=left, pin_ip=pin[0], opener=urllib.request.urlopen,
+                    ) as r:
                         peer_ip = netretry.response_peer_ip(r)
                         got["resp"] = r
                         return r.read()
@@ -127,16 +129,17 @@ def _limit(timeout: float) -> float:
 def _read_whole(req, end: float, limit: float, *,
                 pin_ip: str = "", peer_box: "list[str] | None" = None) -> str:
     """One request, read to the end unless time.monotonic() passes `end` first."""
-    with netretry.open_pinned(req, limit, pin_ip, opener=urllib.request.urlopen) as r:
+    with open_domestic_url(req, timeout=limit, pin_ip=pin_ip, opener=urllib.request.urlopen) as r:
         req.status = getattr(r, "status", None)     # for the day's tape (_get)
         if peer_box is not None:
             peer_box[0] = netretry.response_peer_ip(r)
         read1 = getattr(r, "read1", None)
         if read1 is None:                      # a plain file-like answer
             return r.read().decode("utf-8", "replace")
-        # Each socket read waits at most the time left (CPython's SocketIO keeps the
-        # socket in ._sock; without it a read still ends at `limit`).
-        sock = getattr(getattr(r.fp, "raw", None), "_sock", None)
+        # Each socket read waits at most the time left (supports both httpx wrapper and CPython urllib).
+        sock = getattr(r, "_sock", None)
+        if sock is None:
+            sock = getattr(getattr(getattr(r, "fp", None), "raw", None), "_sock", None)
         parts: list[bytes] = []
         while True:
             left = end - time.monotonic()
@@ -200,6 +203,9 @@ def _get(url: str, timeout: "float | None" = None) -> str:
         peer_box = [""]
         try:
             page = _try(req, _limit(timeout), pin_ip=pin_ip, peer_box=peer_box)
+        except ForbiddenOverseasError as exc:
+            tape.answer("web", url, error=exc)
+            raise
         except urllib.error.HTTPError as exc:
             # The site's answer is not tried again; a gateway's 502 / 503 / 504 is the
             # network in front of it and is (netretry.transient; dispatch
@@ -236,7 +242,10 @@ def _get(url: str, timeout: "float | None" = None) -> str:
 
 
 def _text(page: str) -> str:
-    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", _html.unescape(page)))
+    """用 selectolax (Lexbor HTML5) 提取维护公告页面纯文本，替代脆弱正则去标签。"""
+    from selectolax.lexbor import LexborHTMLParser  # noqa: PLC0415
+
+    return re.sub(r"\s+", " ", LexborHTMLParser(page or "").text(separator=" "))
 
 
 def _dt(y: int, mo: int, d: int, hh: int, mm: int) -> datetime:
