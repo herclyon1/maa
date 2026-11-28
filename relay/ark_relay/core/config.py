@@ -193,30 +193,32 @@ class Config:
     # above, which answers errcode=60020 the day the IP changes.
     # The URL contains its own key: treat the whole thing as a secret.
     wecom_bot_url: str = field(default_factory=lambda: _env("WECOM_BOT_URL"))
-    # Tencent Cloud COS for evidence bundles (evidence.py). All four or nothing:
-    # bucket in the 「name-appid」 form (ark-evidence-1250000000), region such as
-    # ap-shanghai. Without them evidence goes out through the WeCom app as file
-    # messages (20 MB parts, media kept 3 days), and gofile only as a last resort.
+    # 腾讯云 COS 证据与状态存储凭证：全部四项配齐才生效；
+    # 桶名形如「名称-appid」（如 ark-evidence-1250000000），地域如 ap-shanghai。
     cos_secret_id: str = field(default_factory=lambda: _env("COS_SECRET_ID"))
     cos_secret_key: str = field(default_factory=lambda: _env("COS_SECRET_KEY"))
     cos_bucket: str = field(default_factory=lambda: _env("COS_BUCKET"))
     cos_region: str = field(default_factory=lambda: _env("COS_REGION"))
+    # 离线手机指令与诊断日志只写桶：App / order-now.sh 匿名写入 cmd/<ts>-<cmd_id>.json，
+    # 中继用同一套 COS 密钥签名 LIST/GET/DELETE 补收 7 天内的离线指令。
+    cos_diag_bucket: str = field(
+        default_factory=lambda: (
+            _env("ARK_COS_DIAG_BUCKET")
+            or _env("COS_DIAG_BUCKET")
+            or "ark-diag-1315873325"
+        )
+    )
     # Where each group alarm is also POSTed, as JSON, so the Mac gets it without
     # polling (macpush.py): the Mac's Tailscale address and the acceptance
     # session's port 8931. Empty turns it off.
     alert_push_url: str = field(
         default_factory=lambda: _env("ARK_ALERT_PUSH_URL", "http://100.110.87.36:8931/alert"))
 
-    # Wording only - never judgment. See relay/README.md, "Where the model's
-    # authority ends".
-    # "openai" covers DeepSeek and anything else speaking the OpenAI chat API;
-    # "anthropic" is api.anthropic.com, which mainland China cannot reach.
+    # 可选措辞润色模型配置（仅用于文字润色，绝不参与故障判定；全部显式经环境变量配置，不写死任何废弃第三方模型）
     llm_provider: str = field(default_factory=lambda: _env("ARK_LLM_PROVIDER", "openai"))
-    llm_base_url: str = field(
-        default_factory=lambda: _env("ARK_LLM_BASE_URL", "https://api.deepseek.com")
-    )
+    llm_base_url: str = field(default_factory=lambda: _env("ARK_LLM_BASE_URL"))
     llm_key: str = field(default_factory=lambda: _env("ARK_LLM_KEY"))
-    llm_model: str = field(default_factory=lambda: _env("ARK_LLM_MODEL", "deepseek-chat"))
+    llm_model: str = field(default_factory=lambda: _env("ARK_LLM_MODEL"))
 
     # Take over shutdown from AUTO-MAS: AUTO-MAS's own AfterAccomplish powers the
     # box off within seconds of a queue finishing, before the daily report is
