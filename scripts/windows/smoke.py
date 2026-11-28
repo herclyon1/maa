@@ -183,14 +183,13 @@ def select_modules(root: pathlib.Path, mods: list[str], changed: set[str]) -> li
 
 def _load_missing_cos_env(env_text: str) -> None:
     """只读解析 data/.env 中的 COS_* 凭证并按 setdefault 补入进程环境，
-    让 SSH 冒烟检查待办通道时能走与常驻服务一致的 COS 通道（不改磁盘文件，不覆盖已有环境变量）。
+    与常驻服务 `ark_relay.__main__._load_dotenv` 保持 100% 相同解析口径（不剥 `export ` 前缀，
+    防止 `.env` 写法不合法时冒烟误报绿灯；不改磁盘文件，不覆盖已有环境变量）。
     """
     for raw_line in env_text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
-        # 兼容 shell 风格的 `export COS_X=...` 前缀写法（export 后须有空白符）
-        line = re.sub(r"^export\s+", "", line)
         key, _, raw_val = line.partition("=")
         key = key.strip()
         if not key.startswith("COS_"):

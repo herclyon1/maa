@@ -90,8 +90,9 @@ def _taskkill(pid: int, image: str) -> "tuple[bool, str]":
     try:
         ok, why = winproc.terminate_pid(pid, expected_name=image, tree=False, timeout=30.0)
     except Exception as exc:
-        log.exception("结束 PID %s（%s）异常", pid, image)
-        return False, f"结束命令异常（{type(exc).__name__}）"
+        log.debug("结束 PID %s（%s）原始异常（%s）", pid, image, type(exc).__name__, exc_info=True)
+        log.warning("结束 %s 失败：结束命令执行失败", image)
+        return False, "结束命令执行失败"
     if ok:
         return True, ""
     # 复核是否属于进程刚退出导致的短暂竞态（例如插件在 MaaEnd 退出后几毫秒自行中止）

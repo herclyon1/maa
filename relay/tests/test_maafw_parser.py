@@ -497,6 +497,21 @@ def _part_outcome_echofarm_activity_zh():
               ("TacetTask:体力已用尽" in outcome.normalize_okww_log(v7_recover).splitlines()[2],
                _run_morning(v7_recover)),
               (True, (True, True, 1)))
+        # 回归 B2：切片从缩进代码行 / Python 3.11+ 插入符行 / [Previous line repeated ...] 开头均进入 ERROR 上下文
+        for label, head in (
+            ("缩进代码行", "    self.check()\n"),
+            ("3.11 插入符行", "    ^^^^^^^^^^^^\n"),
+            ("缩进重复帧提示", "  [Previous line repeated 996 more times]\n"),
+            ("顶格重复帧提示", "[Previous line repeated 12 more times]\n"),
+        ):
+            b2_slice = head + "TacetTask:体力已用尽\n"
+            check(f"B2 ({label}): 堆栈续行切片后裸体力词 -> 不译且 0 晚班补",
+                  ("used all stamina" in outcome.normalize_okww_log(b2_slice), _run_morning(b2_slice)),
+                  (False, (False, False, 0)))
+        check("B2 正向对照: 无前置缩进的纯裸体力行仍正常触发晚班补",
+              ("used all stamina" in outcome.normalize_okww_log("TacetTask:体力已用尽\n"),
+               _run_morning("TacetTask:体力已用尽\n")),
+              (True, (True, True, 1)))
         n3_recover = (
             "2026-11-28 09:35:00,100 ERROR TaskExecutor TacetTask:异常如下\n"
             "TacetTask:体力已用尽\n"
@@ -656,6 +671,24 @@ def _part_maaend_watchdog_antilivelock():
           (killed, sent),
           ([(21260, "MaaEnd.exe"), (21940, "cpp-algo.exe")], [texts.MAAEND_STUCK_KILLED]))
 
+    # 回归 B3：_taskkill 调用 terminate_pid 抛异常时绝不把原始英文异常类名泄漏到对外文案（过 texts.plain()）
+    from ark_relay.core import winproc as _wp
+    orig_term = _wp.terminate_pid
+    try:
+        def _boom(*_a, **_kw):
+            raise OSError("Access is denied")
+        _wp.terminate_pid = _boom
+        ok_b3, why_b3 = maaend_watchdog._taskkill(21260, "MaaEnd.exe")
+        check("B3: _taskkill 异常返回纯白话原因，不含 OSError 且双方看门狗正文均过 texts.plain()",
+              (ok_b3,
+               "OSError" in why_b3,
+               texts.plain(why_b3),
+               texts.plain(texts.maa_start_stuck_body("09:00", 25, 0, ok_b3, why_b3, 20)),
+               texts.plain(texts.maaend_stuck_body(texts.maaend_stall_reason(10, "15:30:03"), ok_b3, why_b3))),
+              (False, False, [], [], []))
+    finally:
+        _wp.terminate_pid = orig_term
+
 
 # ---------------------------------------------------------------------------
 # 5. maa_start_watchdog 三信号热更新抗误杀 + 真冻屏精准介入
@@ -724,7 +757,7 @@ def _part_maa_start_watchdog_3signals():
     dog2.tick()  # t=0 建立基线
     for m in range(1, 13):
         now2[0] = T0 + timedelta(minutes=m)
-        io_bytes[0] += 2 * 1024 * 1024  # 每分钟下载 2 MB
+        io_bytes[0] += 5 * 1024 * 1024  # 每分钟下载 5 MiB（高于 2 MiB/30s 速率阈值）
         dog2.tick()
     check("模拟器 I/O 持续增长 12 分钟 -> 判定正在下载热更新，0 误杀", kills2, [])
 
@@ -860,22 +893,22 @@ def _part_maa_start_watchdog_3signals():
     rogue = _run_seq([10e6 + i * 10e6 for i in range(28)], start_offset_min=0, step_sec=60)
     check("D-41: 纯 I/O 连续增长受 20 分钟封顶（第 20 分钟不误杀，满 25 分钟兜底介入）",
           (rogue[20], rogue[25]), (0, 1))
-    # 结构校验：确认旧多变量补丁已彻底清除，只保留单令牌漏桶 3 字段
-    check("单令牌漏桶结构校验：仅保留 io_bytes / io_active_streak / io_drop_token，无旧补丁字段",
+    # 结构校验：确认旧多变量补丁已彻底清除，只保留单令牌漏桶 + 速率缩放 4 字段
+    check("单令牌漏桶结构校验：仅保留 io_bytes / io_ts / io_active_streak / io_drop_token，无旧补丁字段",
           (hasattr(msw, "MAX_IO_DROP_RESETS"),
            "io_drop_resets" in msw.Start.__slots__,
            "io_high_water" in msw.Start.__slots__,
            "io_post_drop_streak" in msw.Start.__slots__,
-           {"io_bytes", "io_active_streak", "io_drop_token"}.issubset(set(msw.Start.__slots__))),
+           {"io_bytes", "io_ts", "io_active_streak", "io_drop_token"}.issubset(set(msw.Start.__slots__))),
           (False, False, False, False, True))
-    # V5b: 模拟器先后重启两次（中间有连续 2 拍真下载补回令牌），第二次掉到 30 MiB 后持续 10 MiB/拍 -> 全程 0 误杀
+    # V5b: 模拟器先后重启两次（中间有累计 2 拍真下载补回令牌），第二次掉到 30 MiB 后持续 10 MiB/拍 -> 全程 0 误杀
     MiB = 1024 * 1024
     v5b_seq = [5000 * MiB, 200 * MiB, 210 * MiB, 220 * MiB, 30 * MiB] + [30 * MiB + 10 * MiB * i for i in range(1, 30)]
     v5b = _run_seq(v5b_seq, start_offset_min=6, step_sec=30)
-    check("V5b: 模拟器先后重启两次后再持续下载 10 MiB/拍 -> 令牌经连涨 2 拍补回，0 误杀",
+    check("V5b: 模拟器先后重启两次后再持续下载 10 MiB/拍 -> 令牌经累计 2 拍补回，0 误杀",
           v5b[-1], 0)
     # V5c: 连续两拍掉数 [5000, 200, 30, 40, 50, ...]
-    # - 正常 5 分钟窗口内（start_offset_min=0）：基线照常落到 30，随后 40->50 连涨恢复，不误杀
+    # - 正常 5 分钟窗口内（start_offset_min=0）：基线照常落到 30，随后 40->50 恢复，不误杀
     # - 已过 5 分钟超时后（start_offset_min=6）：连续掉数不给无限宽限，第 2 拍（索引 2）立即杀
     v5c_seq = [5000 * MiB, 200 * MiB, 30 * MiB] + [30 * MiB + 10 * MiB * i for i in range(1, 15)]
     v5c_early = _run_seq(v5c_seq, start_offset_min=0, step_sec=30)
@@ -883,6 +916,71 @@ def _part_maa_start_watchdog_3signals():
     check("V5c: 正常窗口内连续两拍回落也能降基线并在真下载后恢复；超时后连续回落第 2 拍即杀",
           (v5c_early[-1], v5c_late[0], v5c_late[1], v5c_late[2]),
           (0, 0, 0, 1))
+    # 回归 H2：单次回落后隔拍交替下载 [3 MiB, 1 MiB]（静默拍不清零累计增长拍数）-> 20 分钟上限内 0 误杀；
+    # 同时 A3d（回落 -> 单拍暴涨 100 MiB -> 0.5 MiB 噪音）仍满 5 分钟即杀
+    h2_base = [100 * MiB + 10 * MiB * i for i in range(6)]
+    h2_v = 20 * MiB
+    h2_seq = h2_base + [h2_v]
+    for j in range(32):
+        h2_v += (3 * MiB) if j % 2 == 0 else (1 * MiB)
+        h2_seq.append(h2_v)
+    h2_counts = _run_seq(h2_seq[:38], start_offset_min=0, step_sec=30)
+    a3d_seq = [100 * MiB, 50 * MiB, 150 * MiB] + [150 * MiB + int(0.5 * MiB) * i for i in range(1, 20)]
+    a3d_counts = _run_seq(a3d_seq, start_offset_min=0, step_sec=30)
+    check("H2: 单次回落后隔拍 [3 MiB, 1 MiB] 下载累计 2 拍补回令牌 0 误杀；单拍暴涨+0.5 MiB 噪音仍满 5 分钟即杀",
+          (h2_counts[-1], a3d_counts[9], a3d_counts[10]),
+          (0, 0, 1))
+
+    # 回归 B1：冻屏背景写盘 1.5 MiB/30s 且每隔一拍采样失败（UNKNOWN / OSError / GONE），
+    # 跨 60 秒时速率阈值等比放大至 4 MiB（3 MiB < 4 MiB），必须和读数全程正常一样第 10 拍（满 5 分钟）即杀
+    def _run_raw_io(samples):
+        d = tmpdir("msw-b1-")
+        (d / "debug").mkdir()
+        (d / "debug" / "asst.log").write_bytes(_ln(T0, _chain("TaskChainStart")))
+        now_box = [T0]
+        it = iter(samples)
+        kills = []
+
+        def _emu():
+            val = next(it)
+            if isinstance(val, BaseException):
+                raise val
+            return val
+
+        dog = msw.Watchdog(
+            types.SimpleNamespace(send=lambda *a, **k: []),
+            d,
+            now=lambda: now_box[0],
+            snapshot=lambda: SNAP,
+            processes=lambda: PROCS,
+            kill=lambda pid, img: (kills.append((pid, img)), (True, ""))[1],
+            active=True,
+            emu_io=_emu,
+        )
+        for idx in range(len(samples)):
+            dog.tick()
+            if kills:
+                return idx
+            now_box[0] += timedelta(seconds=30)
+        return None
+
+    b1_step = int(1.5 * MiB)
+    b1_ctrl = _run_raw_io([(winproc.ProcState.ALIVE, 100 * MiB + i * b1_step) for i in range(25)])
+    b1_unk = _run_raw_io(
+        [(winproc.ProcState.ALIVE, 100 * MiB + i * b1_step) if i % 2 == 0 else (winproc.ProcState.UNKNOWN, 0)
+         for i in range(25)]
+    )
+    b1_exc = _run_raw_io(
+        [(winproc.ProcState.ALIVE, 100 * MiB + i * b1_step) if i % 2 == 0 else OSError("io read failed")
+         for i in range(25)]
+    )
+    b1_gone = _run_raw_io(
+        [(winproc.ProcState.ALIVE, 100 * MiB + i * b1_step) if i % 2 == 0 else (winproc.ProcState.GONE, 0)
+         for i in range(25)]
+    )
+    check("B1: 1.5 MiB/30s 冻屏背景噪音遇隔拍读失败（UNKNOWN/OSError/GONE）仍按速率阈值第 10 拍精准介入",
+          (b1_ctrl, b1_unk, b1_exc, b1_gone),
+          (10, 10, 10, 10))
 
 
 # ---------------------------------------------------------------------------
@@ -976,38 +1074,76 @@ def _part_smoke_ast_and_runprobe_db():
            "ark_relay.features.goodbom" in picked4),
           (True, True, True, True))
 
-    # 回归 L12：_load_missing_cos_env 只读解析 .env 中的 COS_* 凭证（含 export 前缀）且不覆盖已有环境变量
+    # 回归 L12 & H1：_load_missing_cos_env 与常驻服务 __main__._load_dotenv 保持 100% 相同解析口径
+    # （不剥 export 前缀，防止非法 .env 写法在冒烟里假绿，同时补齐合法缺失 COS_* 且不覆盖已有环境变量）
+    from ark_relay import __main__ as relay_main
+    from ark_relay.features import selfupdate as _selfupdate
+
     cos_keys = ("COS_SECRET_ID", "COS_SECRET_KEY", "COS_BUCKET", "COS_REGION", "COS_F", "COS_G")
-    saved_cos = {k: os.environ.get(k) for k in cos_keys}
+    saved_env = {k: v for k, v in os.environ.items() if k.startswith("COS_") or k.startswith("export ") or k == "ARK_OTHER"}
+
+    def _clear_cos_env() -> None:
+        for k in list(os.environ):
+            if k.startswith("COS_") or k.startswith("export ") or k == "ARK_OTHER":
+                os.environ.pop(k, None)
+
     try:
-        for k in cos_keys:
-            os.environ.pop(k, None)
+        _clear_cos_env()
         os.environ["COS_SECRET_ID"] = "already-set"
-        smoke._load_missing_cos_env(
-            '# COS_SECRET_KEY=ignored\n'
-            'export COS_SECRET_ID="should-not-override"\n'
+        mixed_env = (
+            "# COS_SECRET_KEY=ignored\n"
+            'COS_SECRET_ID="should-not-override"\n'
             "COS_SECRET_KEY='k-secret'\n"
             "COS_BUCKET=my-bucket # trailing comment\n"
             "COS_REGION=ap-shanghai\n"
             "export COS_F=导出写法\n"
-            "  export   COS_G = \"带空格与引号\"  \n"
-            "export ARK_OTHER=skip-me\n"
+            '  export   COS_G = "带空格与引号"  \n'
+            "ARK_OTHER=skip-me\n"
         )
-        check("L12: _load_missing_cos_env 补齐缺失 COS_*（兼容 export 前缀）且不覆盖已有变量也不导入非 COS 键",
-              (os.environ.get("COS_SECRET_ID"),
-               os.environ.get("COS_SECRET_KEY"),
-               os.environ.get("COS_BUCKET"),
-               os.environ.get("COS_REGION"),
-               os.environ.get("COS_F"),
-               os.environ.get("COS_G"),
-               "ARK_OTHER" in os.environ),
-              ("already-set", "k-secret", "my-bucket", "ap-shanghai", "导出写法", "带空格与引号", False))
+        smoke._load_missing_cos_env(mixed_env)
+        smk_mixed = {k: os.environ.get(k) for k in cos_keys}
+        smk_other = "ARK_OTHER" in os.environ
+        # 用同一份 .env 跑常驻服务 _load_dotenv 核对 COS_* 键 100% 一致
+        env_dir = tmpdir("smoke-env-parity-")
+        env_mixed = env_dir / "mixed.env"
+        env_mixed.write_text(mixed_env, encoding="utf-8")
+        _clear_cos_env()
+        os.environ["COS_SECRET_ID"] = "already-set"
+        relay_main._load_dotenv(env_mixed)
+        svc_mixed = {k: os.environ.get(k) for k in cos_keys}
+        check("L12/H1: _load_missing_cos_env 与 __main__._load_dotenv 读出 COS_* 完全一致，不覆盖已有变量也不导入非 COS 键",
+              (smk_mixed, smk_other, smk_mixed == svc_mixed),
+              ({"COS_SECRET_ID": "already-set",
+                "COS_SECRET_KEY": "k-secret",
+                "COS_BUCKET": "my-bucket",
+                "COS_REGION": "ap-shanghai",
+                "COS_F": None,
+                "COS_G": None},
+               False,
+               True))
+
+        # H1 关键对抗：全用 export 写 4 个 COS 键时，服务与冒烟均无 COS 门（绝不假绿）
+        env_export = env_dir / "export.env"
+        env_export.write_text(
+            "export COS_SECRET_ID=AKIDxxxx\n"
+            "export COS_SECRET_KEY=yyyy\n"
+            "export COS_BUCKET=bkt-1250000000\n"
+            "export COS_REGION=ap-shanghai\n",
+            encoding="utf-8",
+        )
+        _clear_cos_env()
+        relay_main._load_dotenv(env_export)
+        service_has_cos = _selfupdate._cos() is not None
+        _clear_cos_env()
+        smoke._load_missing_cos_env(env_export.read_text(encoding="utf-8"))
+        smoke_has_cos = _selfupdate._cos() is not None
+        check("H1: export 前缀 .env 在常驻服务与冒烟两侧均不可用（service_has_cos == smoke_has_cos == False），杜绝假绿",
+              (service_has_cos, smoke_has_cos),
+              (False, False))
     finally:
-        for k, v in saved_cos.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
+        _clear_cos_env()
+        for k, v in saved_env.items():
+            os.environ[k] = v
 
     print("[6.2 scripts/windows/run-probe.py 优先读 SQLite data/history.db（UTC+4 对齐），缺表/无库回退 JSON]")
     probe = _load_script("run_probe_db_test", ROOT / "scripts" / "windows" / "run-probe.py")

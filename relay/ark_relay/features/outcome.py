@@ -513,8 +513,12 @@ _OKWW_TB_HEADER_OR_EXC = re.compile(
     r"(?:[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Warning|Exit|Interrupt)|"
     r"(?:[A-Za-z_][A-Za-z0-9_.]*\.)?Stop(?:Async)?Iteration)\b(?::|\s*$))"
 )
-# Python 堆栈帧行（即使日志切片恰好从堆栈中间截入、没有前置行头或 Traceback 标题，也视为进入 ERROR 上下文）
-_OKWW_STACK_FRAME = re.compile(r'^\s+File\s+"[^"]+",\s+line\s+\d+')
+# Python 堆栈帧行与重复帧省略行（即使日志切片恰好从堆栈中间截入、没有前置行头或 Traceback 标题，也视为进入 ERROR 上下文）
+_OKWW_STACK_FRAME = re.compile(
+    r'^(?:\s+File\s+"[^"]+",\s+line\s+\d+|[ \t]*\[Previous line repeated \d+ more times\])'
+)
+# Python 堆栈续行形态（切片从缩进代码行/3.11+ 插入符行开头且当前无前置级别时，视为进入 ERROR 上下文）
+_OKWW_TB_CONT = re.compile(r"^(?:[ \t]+\S|\[Previous line repeated \d+ more times\])")
 # 无时间戳但带任务/模块前缀的精简测试行（如 DailyTask:每日任务已完成；严禁匹配 RuntimeError: ...）
 _OKWW_BARE_TASK_LINE = re.compile(
     r"^((?:[A-Za-z][A-Za-z0-9_]*Task|CombatCheck|BaseCombatTask|TaskExecutor|start_controller|ok):)(.*)$"
@@ -559,6 +563,7 @@ def _advance_record_level(body: str, cur_level: "str | None") -> "tuple[str | No
         "Traceback (most recent call last):" in body
         or _OKWW_TB_HEADER_OR_EXC.match(body)
         or _OKWW_STACK_FRAME.match(body)
+        or (cur_level is None and _OKWW_TB_CONT.match(body))
     ):
         return "ERROR", False, None
     if _TB_OR_EXC_LINE.match(body) or _OCR_RAW_LINE.search(body):
