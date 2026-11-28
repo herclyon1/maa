@@ -760,9 +760,15 @@ def _record_mirror_exported(conn: sqlite3.Connection, rev: int, data: dict) -> N
 
 
 def _read_mirror_baseline(conn: sqlite3.Connection) -> tuple[int, int, dict | None]:
-    """读取主库代次 mirror_rev、最近成功导出代次 mirror_exported_rev 及导出基线 6 分区。"""
+    """读取主库代次 mirror_rev、最近成功导出代次 mirror_exported_rev 及导出基线 6 分区。
+
+    有效基线要求同时具备正整数导出代次（mirror_exported_rev > 0）与合法的 6 分区字典；
+    任一项缺失、损坏或类型异常均返回 base_sections=None，由对账层走 fail-safe 主库优先。
+    """
     db_rev = _read_meta_int(conn, "mirror_rev")
     exp_rev = _read_meta_int(conn, "mirror_exported_rev")
+    if exp_rev <= 0:
+        return db_rev, exp_rev, None
     base_sections: dict | None = None
     try:
         row = conn.execute("SELECT v FROM meta WHERE k='mirror_exported_json'").fetchone()
@@ -984,14 +990,18 @@ class StateStore:
 
         启动时同时存在 state.db 与 state.json，用三份状态做确定性判定：
         - DB：state.db 当前 6 分区状态与单调写入代次 mirror_rev；
-        - BASE：主库 meta 记录的最近一次成功导出到 state.json 的 6 分区基线；
+        - BASE：主库 meta 记录的最近一次成功导出到 state.json 的 6 分区基线与 mirror_exported_rev；
         - JSON：磁盘上当前 state.json 的 6 分区内容与写入代次印章 _db_mirror_rev。
 
-        1. JSON == DB：双边内容完全一致 → 立即跳过（正常重启、touch、时钟偏移均 0 备份、0 写入）；
-        2. JSON != DB 且 JSON == BASE：state.json 仍是本程序上次导出的未改动滞后镜像（如上次写盘遇杀软锁住）
-           → 绝不拿滞后镜像覆写主库，只按主库最新态补写 state.json 并推进导出基线；
-        3. JSON != DB 且 JSON != BASE：证明 state.json 曾被旧版中继或外部写入改过（即使旧版保留了原 _db_mirror_rev、
-           即使改回早期历史状态 S0、即使修改时间相同或时钟倒拨）
+        1. JSON == DB：双边内容完全一致 → 立即跳过（正常重启、touch、时钟偏移均 0 备份、0 写入；若升级初启
+           尚无基线则顺手补建基线）；
+        2. BASE 缺失、损坏、代次倒挂或落后于 state.json 自带的本库代次（exp_rev < json_rev <= db_rev）：
+           无法证明 state.json 经外部改写（含老版升级遇杀软锁盘、基线写盘失败后又遇锁盘等）
+           → fail-safe 主库必胜！记中文 WARNING，按主库刷新 state.json 并补齐/修复基线（0 备份）；
+        3. BASE 有效且 JSON == BASE：state.json 仍是本程序上次导出的未改动滞后镜像（如上次写盘遇杀软锁住）
+           → 绝不拿滞后镜像覆写主库，只按主库最新态补写 state.json 并推进导出基线（0 备份）；
+        4. BASE 有效且 JSON != DB 且 JSON != BASE：数学上确证 state.json 曾被旧版中继或外部写入改过
+           （即使旧版保留了原 _db_mirror_rev、即使改回早期历史状态 S0、即使修改时间相同或时钟倒拨）
            → 先用在线备份把主库连同未合并日志页完整存进 .pre-reimport-*.bak，
              再并集保留 phone_seen / alerted:* 合并迁入主库、递增 mirror_rev 并回写新代次快照。
         """
@@ -1018,28 +1028,46 @@ class StateStore:
             return False
 
         json_sections = _normalize_sections(parsed)
-        json_rev = parsed.get(MIRROR_REV_KEY)
+        raw_rev = parsed.get(MIRROR_REV_KEY)
+        json_rev = raw_rev if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) else None
 
         conn = _open_conn(self.db_path, init=False)
         try:
             db_rev, exp_rev, base_sections = _read_mirror_baseline(conn)
             db_sections = _read_kv(conn)
 
-            # 情形 1：双边 6 分区完全一致，直接跳过（免疫 touch 与时钟偏移）
+            # 情形 1：双边 6 分区完全一致，直接跳过（免疫 touch 与时钟偏移；缺基线或基线落后时顺手对齐）
             if json_sections == db_sections:
-                if db_rev > 0 and (exp_rev != db_rev or base_sections != db_sections) and json_rev == db_rev:
+                if db_rev <= 0:
+                    conn.execute("BEGIN IMMEDIATE")
+                    db_rev = _bump_mirror_rev(conn)
+                    _record_mirror_exported(conn, db_rev, db_sections)
+                    conn.execute("COMMIT")
+                elif base_sections is None or ((exp_rev != db_rev or base_sections != db_sections) and json_rev == db_rev):
                     self._save_mirror_baseline(conn, db_rev, db_sections)
                 return False
 
-            # 情形 2：state.json 与上次本程序成功导出基线一致 → 未被外部改动，仅滞后于主库，按主库补齐
-            if base_sections is not None and json_sections == base_sections:
-                if self._mirror_json_best_effort(db_sections, rev=db_rev or None):
-                    if db_rev > 0:
-                        self._save_mirror_baseline(conn, db_rev, db_sections)
+            # 情形 2：基线缺失、损坏、代次倒挂，或 state.json 携带本库更高代次（上次写基线失败后又遇锁盘）
+            # 无法证明外部改写 → fail-safe 主库必胜，记中文 WARNING 并按主库重新对齐镜像与基线（0 备份）
+            base_behind_json = json_rev is not None and exp_rev < json_rev <= db_rev
+            if base_sections is None or db_rev <= 0 or exp_rev > db_rev or base_behind_json:
+                log.warning("状态镜像基线缺失或已损坏，以主状态库为准并重新对齐镜像")
+                if db_rev <= 0:
+                    conn.execute("BEGIN IMMEDIATE")
+                    db_rev = _bump_mirror_rev(conn)
+                    conn.execute("COMMIT")
+                if self._mirror_json_best_effort(db_sections, rev=db_rev):
+                    self._save_mirror_baseline(conn, db_rev, db_sections)
+                return False
+
+            # 情形 3：state.json 与上次本程序成功导出基线一致 → 未被外部改动，仅滞后于主库，按主库补齐
+            if json_sections == base_sections:
+                if self._mirror_json_best_effort(db_sections, rev=db_rev):
+                    self._save_mirror_baseline(conn, db_rev, db_sections)
                 log.info("兼容快照 %s 仍是本程序上次导出的旧镜像，已按主库 %s 补齐同步", FILE, DB_FILE)
                 return False
 
-            # 情形 3：JSON != DB 且 JSON != BASE → 确认为回退旧版或外部修改，完整备份并合并
+            # 情形 4：BASE 有效且 JSON != DB 且 JSON != BASE → 确认为回退旧版或外部修改，完整备份并合并
             stamp = datetime.now(tz=SERVER_TZ).strftime("%Y%m%d-%H%M%S")
             db_bak = self.dir / f"{DB_FILE}.pre-reimport-{stamp}.bak"
             try:
@@ -1121,7 +1149,7 @@ class StateStore:
                 conn.execute("ROLLBACK")
             except sqlite3.Error:
                 pass
-            log.debug("记录兼容快照基线失败（%s），主库 %s 已安全保存", exc, DB_FILE)
+            log.warning("记录状态镜像基线失败（%s），主状态库已安全保存", exc)
 
     # ---------- 读操作 ----------
 

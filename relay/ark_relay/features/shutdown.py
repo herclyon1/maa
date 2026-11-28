@@ -1404,197 +1404,242 @@ def _issue_poweroff(eng, now: datetime, live_clock: bool, gen0: int, why: dict) 
 _CUT = "go-cut"
 
 
-def _expire_debug_for_shutdown(eng, now: datetime | None = None) -> None:
-    """关机判定前释放已到期的调试模式；状态库损坏时保守按未到期处理，绝不打断后续判定与 GO_CUT。"""
-    try:
-        expired_until = modes.expire_debug_if_due(eng.state.dir, now)
-    except StateCorruptError as exc:
-        log.error("关机前检查调试模式到期失败（%s），保守按未到期处理", exc)
-        return
-    if expired_until:
-        log.info("🔧 调试模式（至 %s）已到期，释放被吞的关机机会并重新判关机", expired_until)
+class ShutdownRunner:
+    """声明式四阶段关机执行器（替代原过程式 _maybe_shutdown 及其零散辅助函数）。
 
-
-def _prune_evidence_before_shutdown(eng) -> None:
-    """关机前按「14 天 + 2 GiB」上限轮转清理本地证据目录，出错仅记告警绝不阻断正常关机。"""
-    try:
-        from pathlib import Path  # noqa: PLC0415
-        from ark_relay.core.statestore import prune_evidence_dir  # noqa: PLC0415
-        sd = getattr(eng.cfg, "state_dir", None)
-        if sd:
-            prune_evidence_dir(Path(sd) / "evidence")
-    except Exception:
-        log.warning("关机前轮转清理证据目录失败，继续关机", exc_info=True)
-
-
-def _note_debug_skip(eng, now: datetime) -> None:
-    """在调试模式留机时记录 |debug 跳过标记；状态库损坏时记错不崩溃。"""
-    key = eng._shutdown_key(now)
-    try:
-        raw_skip = modes.shutdown_skipped_raw(eng.state.dir)
-        if raw_skip not in (key, key + modes.DEBUG_SKIP_TAG):
-            modes.mark_shutdown_skipped(eng.state.dir, key, by_debug=True)
-            log.info("🔧 调试模式：这一次关机暂缓（%s）；"
-                     "到期或关闭后会释放机会重新判关机", key)
-    except StateCorruptError as exc:
-        log.error("调试模式留机期间读写跳过关机标记失败（%s），继续保守不关机", exc)
-
-
-def _maybe_report_before_shutdown(eng, now: datetime, *, is_cut: bool = False) -> bool:
-    """关机前按配置补发当前进度（含 08:25-08:40 断电前软关机健康库补发）；
-    状态库损坏时：普通关机 fail-closed 返回 False，断电前软关机（is_cut=True）记错后继续软关机。
+    生命周期严格分为四个单一职责阶段：
+      1. prepare_modes      —— 释放已到期的调试模式（坏库保守按未到期处理）；
+      2. decide_via_fsm     —— 经 16 级 ShutdownFSM 裁决并处理非放行副作用与采集补跑；
+      3. dispatch_pre_report—— 关机前补发当前进度（断电前软关机 GO_CUT 捕获一切异常绝不阻塞）；
+      4. execute_poweroff   —— 待办钩子、留机复核、证据上传轮转、整理关机原因并发出关机指令。
     """
-    if not eng.cfg.report_before_shutdown:
-        return True
-    day = now.strftime("%Y-%m-%d")
-    try:
-        need_report = (not eng.state.report_sent(day)
-                       and not eng.state.interim_sent(day)
-                       and eng.state.read_ledger(day))
-    except StateCorruptError as exc:
-        if is_cut:
-            # 08:25-08:40 断电前软关机绝不因状态库损坏阻塞，记错后直接继续软关机
-            log.error("断电前软关机读取日报状态失败（%s），跳过补发继续软关机", exc)
-            return True
-        # 普通关机关卡遇状态库损坏必须 fail-closed 放弃关机，防止漏判留机状态误关机
-        log.error("关机前读取日报状态失败（%s），保守取消本次普通关机", exc)
-        return False
-    if need_report:
-        log.info("关机前补发一份当前进度")
+
+    def __init__(self, eng, now: datetime | None = None) -> None:
+        self.eng = eng
+        self.live_clock = now is None
+        self.now = (datetime.now(tz=SERVER_TZ) if self.live_clock else now).astimezone(SERVER_TZ)
+        self.verdict: Verdict | None = None
+        self.is_cut: bool = False
+
+    def prepare_modes(self) -> None:
+        """阶段 1：关机判定前释放已到期的调试模式；状态库损坏时保守按未到期处理，绝不打断后续判定与 GO_CUT。"""
         try:
-            sent_ok = eng.send_daily_now(mark=False)
+            expired_until = modes.expire_debug_if_due(self.eng.state.dir, self.now)
         except StateCorruptError as exc:
-            if is_cut:
-                log.error("断电前软关机补发当前进度时状态库损坏（%s），跳过补发继续软关机", exc)
-                return True
-            log.error("关机前补发当前进度时状态库损坏（%s），保守取消本次普通关机", exc)
-            return False
-        if sent_ok:
-            try:
-                eng.state.mark_interim_sent(day, len(eng.state.read_ledger(day)))
-            except StateCorruptError as exc:
-                log.error("关机前补发当前进度后写入标记失败（%s）", exc)
-    return True
+            log.error("关机前检查调试模式到期失败（%s），保守按未到期处理", exc)
+            return
+        if expired_until:
+            log.info("🔧 调试模式（至 %s）已到期，释放被吞的关机机会并重新判关机", expired_until)
 
-
-def _run_before_shutdown_hook(eng, now: datetime, is_cut: bool) -> bool:
-    """执行关机前待办拉取并复核刚到达的调试/留机/新任务；返回 False 表示拦截本次关机。"""
-    if eng._before_shutdown is None:
-        return True
-    try:
-        eng._before_shutdown()
-    except Exception:
-        log.warning("关机前的待办检查失败", exc_info=True)
-    if not is_cut and modes.debug_active(eng.state.dir, now):
-        key = eng._shutdown_key(now)
+    def _note_debug_skip(self) -> None:
+        """在调试模式留机时记录 |debug 跳过标记；状态库损坏时记错不崩溃。"""
+        key = self.eng._shutdown_key(self.now)
         try:
-            raw_skip = modes.shutdown_skipped_raw(eng.state.dir)
+            raw_skip = modes.shutdown_skipped_raw(self.eng.state.dir)
             if raw_skip not in (key, key + modes.DEBUG_SKIP_TAG):
-                modes.mark_shutdown_skipped(eng.state.dir, key, by_debug=True)
+                modes.mark_shutdown_skipped(self.eng.state.dir, key, by_debug=True)
+                log.info("🔧 调试模式：这一次关机暂缓（%s）；"
+                         "到期或关闭后会释放机会重新判关机", key)
         except StateCorruptError as exc:
-            log.error("关机前调试模式写入跳过标记失败（%s），继续保守不关机", exc)
-        log.info("🔧 关机前刚收到调试模式：这一次关机跳过（%s）", key)
-        return False
-    if not is_cut and modes.alarm_hold_info(eng.state.dir, now):
-        key = eng._shutdown_key(now)
-        try:
-            if modes.shutdown_skipped(eng.state.dir) != key:
-                modes.mark_shutdown_skipped(eng.state.dir, key, by_alarm=True)
-        except StateCorruptError as exc:
-            log.error("关机前故障留机写入跳过标记失败（%s），继续保守不关机", exc)
-        log.info("🚨 关机前刚挂上故障留机锁：先不关机（%s）", key)
-        return False
-    if eng._scripts_running():
-        log.info("关机前刚派了脚本：先不关机，等它跑完再判")
-        return False
-    return True
+            log.error("调试模式留机期间读写跳过关机标记失败（%s），继续保守不关机", exc)
 
-
-def _take_human_skip_if_armed(eng, now: datetime) -> bool:
-    """消耗一次性「下次跑完不关机」标记；已消耗或状态库损坏时 fail-closed 返回 True 拦截本次普通关机。"""
-    try:
-        took_skip = modes.take_skip(eng.state.dir)
-    except StateCorruptError as exc:
-        log.error("关机前读取「下次跑完不关机」标记失败（%s），保守取消本次普通关机", exc)
+    def decide_via_fsm(self) -> bool:
+        """阶段 2：调用 16 级 ShutdownFSM 判定并处理非放行分支与采集补跑；返回 True 表示放行进入补发与关机。"""
+        v = decide(self.eng, self.now)
+        self.verdict = v
+        self.is_cut = v.code == _CUT
+        if v.code == "debug":
+            self._note_debug_skip()
+        if v.code == "alarm-hold" and _handle_alarm_hold_side_effects(self.eng, self.now):
+            return False
+        if not v.go:
+            # "off": a shift that never records is a fault whether or not the relay powers off.
+            if v.code in ("shift-running", "off"):
+                _alarm_shift_overdue(self.eng, self.now)
+            # A make-up or client update holding the machine past the shift's end spends
+            # that shift's opportunity (HELD_PAST_SHIFT); the next decision says not-shift.
+            if hold := _held_past_shift(self.eng, v):
+                _note_forfeit(self.eng, self.now, hold)
+            # One log line whenever the reason changes, for every reason. Two reasons are
+            # the relay failing its own job rather than a state, so they are a WARNING
+            # (pushed, once per change): the boot time unreadable (GetTickCount64 failed,
+            # _boot_time) and a shift whose records landed while no relay process saw them
+            # (_seen_landing) - either way the machine stays on all night after a shift.
+            if v.reason != self.eng._last_wait_note:
+                self.eng._last_wait_note = v.reason
+                (log.warning if any(r in v.reason for r in RELAY_LOST_TRACK) else log.info)("不关机：%s", v.reason)
+            _say_if_moment_passed(self.eng, self.now, v)
+            if v.code in ("cancelled", "not-down"):
+                _give_up_poweroff(self.eng, self.now, v)
+            return False
+        self.eng._last_wait_note = ""
+        from ark_relay.features import collect_retry  # noqa: PLC0415
+        if collect_retry.maybe_run(self.eng, self.now):
+            log.info("补跑刚做完，这一轮关机判断从头再来")
+            return False
         return True
-    if not took_skip:
-        return False
-    key = eng._shutdown_key(now)
-    try:
-        modes.mark_shutdown_skipped(eng.state.dir, key)
-    except StateCorruptError as exc:
-        log.error("消耗「下次跑完不关机」后写入跳过标记失败（%s），继续保守不关机", exc)
-    log.info("⏸ 「下次跑完不关机」用掉了：这一次关机跳过（%s），"
-             "机器开着，等下一趟早班/晚班跑完照常关机", key)
-    return True
+
+    def dispatch_pre_report(self, *, is_cut: bool | None = None) -> bool:
+        """阶段 3：关机前按配置补发当前进度。
+
+        - 断电前软关机（is_cut=True，08:25–08:40 GO_CUT）：读状态、补发日报、写标记全链路捕获一切 Exception，
+          用 log.exception 打完整堆栈并推群告警，但始终返回 True，绝不让任何异常拖到 08:40 插座硬断电；
+        - 普通关机（is_cut=False）：遇 StateCorruptError 保持 fail-closed 返回 False，健康库照常补发并记标。
+        """
+        cut = self.is_cut if is_cut is None else bool(is_cut)
+        if not self.eng.cfg.report_before_shutdown:
+            return True
+        day = self.now.strftime("%Y-%m-%d")
+        if cut:
+            try:
+                need_report = (
+                    not self.eng.state.report_sent(day)
+                    and not self.eng.state.interim_sent(day)
+                    and self.eng.state.read_ledger(day)
+                )
+            except Exception:
+                log.exception("断电前软关机读取日报状态失败，跳过补发并继续软关机")
+                return True
+            if need_report:
+                log.info("关机前补发一份当前进度")
+                try:
+                    sent_ok = self.eng.send_daily_now(mark=False)
+                except Exception:
+                    log.exception("断电前软关机补发当前进度失败，跳过补发并继续软关机")
+                    return True
+                if sent_ok:
+                    try:
+                        self.eng.state.mark_interim_sent(day, len(self.eng.state.read_ledger(day)))
+                    except Exception:
+                        log.exception("断电前软关机补发当前进度后写入标记失败，继续软关机")
+            return True
+
+        try:
+            need_report = (
+                not self.eng.state.report_sent(day)
+                and not self.eng.state.interim_sent(day)
+                and self.eng.state.read_ledger(day)
+            )
+        except StateCorruptError as exc:
+            log.error("关机前读取日报状态失败（%s），保守取消本次普通关机", exc)
+            return False
+        if need_report:
+            log.info("关机前补发一份当前进度")
+            try:
+                sent_ok = self.eng.send_daily_now(mark=False)
+            except StateCorruptError as exc:
+                log.error("关机前补发当前进度时状态库损坏（%s），保守取消本次普通关机", exc)
+                return False
+            if sent_ok:
+                try:
+                    self.eng.state.mark_interim_sent(day, len(self.eng.state.read_ledger(day)))
+                except StateCorruptError as exc:
+                    log.error("关机前补发当前进度后写入标记失败（%s）", exc)
+        return True
+
+    def _run_before_hook(self) -> bool:
+        """执行关机前待办拉取并复核刚到达的调试/留机/新任务；返回 False 表示拦截本次关机。"""
+        if self.eng._before_shutdown is None:
+            return True
+        try:
+            self.eng._before_shutdown()
+        except Exception:
+            log.warning("关机前的待办检查失败", exc_info=True)
+        if not self.is_cut and modes.debug_active(self.eng.state.dir, self.now):
+            key = self.eng._shutdown_key(self.now)
+            try:
+                raw_skip = modes.shutdown_skipped_raw(self.eng.state.dir)
+                if raw_skip not in (key, key + modes.DEBUG_SKIP_TAG):
+                    modes.mark_shutdown_skipped(self.eng.state.dir, key, by_debug=True)
+            except StateCorruptError as exc:
+                log.error("关机前调试模式写入跳过标记失败（%s），继续保守不关机", exc)
+            log.info("🔧 关机前刚收到调试模式：这一次关机跳过（%s）", key)
+            return False
+        if not self.is_cut and modes.alarm_hold_info(self.eng.state.dir, self.now):
+            key = self.eng._shutdown_key(self.now)
+            try:
+                if modes.shutdown_skipped(self.eng.state.dir) != key:
+                    modes.mark_shutdown_skipped(self.eng.state.dir, key, by_alarm=True)
+            except StateCorruptError as exc:
+                log.error("关机前故障留机写入跳过标记失败（%s），继续保守不关机", exc)
+            log.info("🚨 关机前刚挂上故障留机锁：先不关机（%s）", key)
+            return False
+        if self.eng._scripts_running():
+            log.info("关机前刚派了脚本：先不关机，等它跑完再判")
+            return False
+        return True
+
+    def _take_human_skip(self) -> bool:
+        """消耗一次性「下次跑完不关机」标记；已消耗或状态库损坏时 fail-closed 返回 True 拦截本次普通关机。"""
+        try:
+            took_skip = modes.take_skip(self.eng.state.dir)
+        except StateCorruptError as exc:
+            log.error("关机前读取「下次跑完不关机」标记失败（%s），保守取消本次普通关机", exc)
+            return True
+        if not took_skip:
+            return False
+        key = self.eng._shutdown_key(self.now)
+        try:
+            modes.mark_shutdown_skipped(self.eng.state.dir, key)
+        except StateCorruptError as exc:
+            log.error("消耗「下次跑完不关机」后写入跳过标记失败（%s），继续保守不关机", exc)
+        log.info("⏸ 「下次跑完不关机」用掉了：这一次关机跳过（%s），"
+                 "机器开着，等下一趟早班/晚班跑完照常关机", key)
+        return True
+
+    def _prune_evidence(self) -> None:
+        """关机前按「14 天 + 2 GiB」上限轮转清理本地证据目录，出错仅记告警绝不阻断正常关机。"""
+        try:
+            from pathlib import Path  # noqa: PLC0415
+            from ark_relay.core.statestore import prune_evidence_dir  # noqa: PLC0415
+            sd = getattr(self.eng.cfg, "state_dir", None)
+            if sd:
+                prune_evidence_dir(Path(sd) / "evidence")
+        except Exception:
+            log.warning("关机前轮转清理证据目录失败，继续关机", exc_info=True)
+
+    def execute_poweroff(self) -> bool:
+        """阶段 4：执行待办复核、留机终审、证据上传轮转、整理关机原因并发出关机命令。"""
+        if not self._run_before_hook():
+            return False
+        with _SHUTDOWN_COND:
+            gen0 = _ISSUE_STATE["gen"]
+        if not self.is_cut and modes.alarm_hold_info(self.eng.state.dir, self.now):
+            log.info("🚨 故障留机锁刚挂上：先不关机")
+            return False
+        if not self.is_cut and self._take_human_skip():
+            return False
+        try:
+            from ark_relay.features import evidence as error_evidence  # noqa: PLC0415
+            _up = error_evidence.upload_daily_logs(self.eng.cfg, force=True)
+        except Exception as _exc:  # noqa: BLE001 - an evidence problem never delays the power-off
+            _up = {"errors": [f"upload raised {type(_exc).__name__}: {_exc}"]}
+        for _e in (_up or {}).get("errors") or []:
+            log.warning("关机前证据上传失败：%s", _e)
+        self._prune_evidence()
+        try:
+            why = _poweroff_why(self.eng, self.now)
+        except Exception:  # the reason is for the user to read; the power-off goes on
+            log.warning("关机原因没整理出来", exc_info=True)
+            why = {"why": f"中继 {self.now:%H:%M} 判定本轮已处理完毕，发出关机"}
+        if not self.is_cut and modes.alarm_hold_info(self.eng.state.dir, self.now):
+            log.info("🚨 关机前发现故障留机锁：取消本次关机")
+            return False
+        return _issue_poweroff(self.eng, self.now, self.live_clock, gen0, why)
+
+    def run(self) -> bool:
+        """按四阶段顺序执行完整关机生命周期。"""
+        self.prepare_modes()
+        if not self.decide_via_fsm():
+            return False
+        if not self.dispatch_pre_report():
+            return False
+        return self.execute_poweroff()
 
 
 def _maybe_shutdown(eng, now: datetime | None = None) -> bool:
-    """Decision plus side effects. decide() judges; this does what follows a "go"."""
-    live_clock = now is None
-    now = (datetime.now(tz=SERVER_TZ) if live_clock else now).astimezone(SERVER_TZ)
-    _expire_debug_for_shutdown(eng, now)
-    v = decide(eng, now)
-    if v.code == "debug":
-        _note_debug_skip(eng, now)
-    if v.code == "alarm-hold" and _handle_alarm_hold_side_effects(eng, now):
-        return False
-    if not v.go:
-        # "off": a shift that never records is a fault whether or not the relay powers off.
-        if v.code in ("shift-running", "off"):
-            _alarm_shift_overdue(eng, now)
-        # A make-up or client update holding the machine past the shift's end spends
-        # that shift's opportunity (HELD_PAST_SHIFT); the next decision says not-shift.
-        if hold := _held_past_shift(eng, v):
-            _note_forfeit(eng, now, hold)
-        # One log line whenever the reason changes, for every reason. Two reasons are
-        # the relay failing its own job rather than a state, so they are a WARNING
-        # (pushed, once per change): the boot time unreadable (GetTickCount64 failed,
-        # _boot_time) and a shift whose records landed while no relay process saw them
-        # (_seen_landing) - either way the machine stays on all night after a shift.
-        if v.reason != eng._last_wait_note:
-            eng._last_wait_note = v.reason
-            (log.warning if any(r in v.reason for r in RELAY_LOST_TRACK) else log.info)("不关机：%s", v.reason)
-        _say_if_moment_passed(eng, now, v)
-        if v.code in ("cancelled", "not-down"):
-            _give_up_poweroff(eng, now, v)
-        return False
-    eng._last_wait_note = ""
-    from ark_relay.features import collect_retry  # noqa: PLC0415
-    if collect_retry.maybe_run(eng, now):
-        log.info("补跑刚做完，这一轮关机判断从头再来")
-        return False
-    is_cut = v.code == _CUT
-    # 含 08:25-08:40 断电前软关机（GO_CUT）在内的所有关机路径：健康库照常补发当前进度；
-    # 状态库损坏时普通关机 fail-closed 拦下，断电前软关机记错后直接继续软关机。
-    if not _maybe_report_before_shutdown(eng, now, is_cut=is_cut):
-        return False
-    if not _run_before_shutdown_hook(eng, now, is_cut):
-        return False
-    with _SHUTDOWN_COND:
-        gen0 = _ISSUE_STATE["gen"]
-    if not is_cut and modes.alarm_hold_info(eng.state.dir, now):
-        log.info("🚨 故障留机锁刚挂上：先不关机")
-        return False
-    if not is_cut and _take_human_skip_if_armed(eng, now):
-        return False
-    try:
-        from ark_relay.features import evidence as error_evidence  # noqa: PLC0415
-        _up = error_evidence.upload_daily_logs(eng.cfg, force=True)
-    except Exception as _exc:  # noqa: BLE001 - an evidence problem never delays the power-off
-        _up = {"errors": [f"upload raised {type(_exc).__name__}: {_exc}"]}
-    for _e in (_up or {}).get("errors") or []:
-        log.warning("关机前证据上传失败：%s", _e)
-    _prune_evidence_before_shutdown(eng)
-    try:
-        why = _poweroff_why(eng, now)
-    except Exception:  # the reason is for the user to read; the power-off goes on
-        log.warning("关机原因没整理出来", exc_info=True)
-        why = {"why": f"中继 {now:%H:%M} 判定本轮已处理完毕，发出关机"}
-    if not is_cut and modes.alarm_hold_info(eng.state.dir, now):
-        log.info("🚨 关机前发现故障留机锁：取消本次关机")
-        return False
-    return _issue_poweroff(eng, now, live_clock, gen0, why)
+    """Decision plus side effects. decide() judges; ShutdownRunner runs the four lifecycle stages."""
+    return ShutdownRunner(eng, now).run()
 
 
 def _give_up_poweroff(eng, now: datetime, v: "Verdict") -> None:

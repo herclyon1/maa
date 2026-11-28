@@ -10,15 +10,18 @@ python -m ark_relay check     self-check: config, directories, push channels
 from __future__ import annotations
 
 import argparse
-import json
 import atexit
+import json
 import logging
 import os
-import re
 import sys
 import threading
 import time
 from pathlib import Path
+
+from dotenv import dotenv_values
+from dotenv.parser import parse_stream
+from filelock import FileLock, Timeout as FileLockTimeout
 
 from ark_relay.core import watch, winproc
 
@@ -85,29 +88,27 @@ def _setup_logging(verbose: bool) -> None:
 
 
 def _load_dotenv(path: Path) -> None:
-    """Minimal .env loader - avoids a dependency for six variables."""
-    if not path.exists():
+    """使用 python-dotenv 解析 .env（支持 UTF-8 BOM、引号内 # 与行尾注释），仅填充尚未设置的环境变量。"""
+    if not path.is_file():
         return
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        key, value = key.strip(), _dotenv_value(value)
+    for key, value in dotenv_values(path, encoding="utf-8-sig").items():
         if key and value and key not in os.environ:
             os.environ[key] = value
-
-
-def _dotenv_value(raw: str) -> str:
-    """One .env value, read the way python-dotenv reads it."""
-    v = raw.strip()
-    if v[:1] in ('"', "'"):
-        if (end := v.find(v[0], 1)) > 0:
-            return v[1:end]
-        return v.strip('"').strip("'")
-    if v.startswith("#"):
-        return ""
-    return re.split(r"\s#", v, maxsplit=1)[0].strip()
+    # 兼容历史手写 .env 中遗漏闭合引号的单行（python-dotenv 将其标为解析错误跳过）
+    try:
+        with path.open(encoding="utf-8-sig") as fh:
+            for binding in parse_stream(fh):
+                if not binding.error:
+                    continue
+                raw_line = binding.original.string.strip()
+                if "\n" in raw_line or "=" not in raw_line:
+                    continue
+                k, _, v = raw_line.partition("=")
+                k, v = k.strip(), v.strip().strip('"').strip("'")
+                if k and v and k not in os.environ:
+                    os.environ[k] = v
+    except OSError:
+        pass
 
 
 # ---------- commands ----------
@@ -290,28 +291,27 @@ def cmd_banners(cfg: Config) -> int:
 
 
 class _SingletonLock:
-    """OS 内核非阻塞文件锁句柄：持久锁定 relay.lock（绝不 unlink），退出或主动释放时解锁并关 fd。"""
+    """基于 filelock 的跨平台 OS 内核非阻塞单实例锁句柄（持久保留 relay.lock，绝不 unlink）。"""
 
-    def __init__(self, fd: int, path: Path) -> None:
-        self._fd: int | None = fd
+    def __init__(self, lock: FileLock, path: Path) -> None:
+        self._lock: FileLock | None = lock
         self.path = path
         self._guard = threading.Lock()
         atexit.register(self.release)
 
     def release(self) -> None:
-        """幂等释放内核锁并关闭文件描述符（绝不删除 relay.lock，彻底杜绝 unlink TOCTOU 竞态）。"""
+        """幂等释放内核文件锁（保留 relay.lock 文件本身，杜绝 unlink TOCTOU 竞态）。"""
         with self._guard:
-            fd = self._fd
-            if fd is None:
+            lock = self._lock
+            if lock is None:
                 return
-            self._fd = None
+            self._lock = None
         try:
             atexit.unregister(self.release)
         except Exception:  # noqa: BLE001 - 解释器退出阶段忽略注销异常
             pass
-        _unlock_fd(fd)
         try:
-            os.close(fd)
+            lock.release()
         except OSError:
             pass
 
@@ -325,25 +325,25 @@ class _SingletonLock:
         self.release()
 
 
-def _unlock_fd(fd: int) -> None:
-    """释放单个已打开文件描述符上的 OS 内核排他锁（跨 POSIX / Windows）。"""
-    try:
-        if sys.platform.startswith("win"):
-            import msvcrt  # noqa: PLC0415
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl  # noqa: PLC0415
-            fcntl.flock(fd, fcntl.LOCK_UN)
-    except OSError:
-        pass
+def _write_lock_pid(fd: int) -> None:
+    """在已持有内核锁的文件描述符上覆写当前进程编号并刷盘（作为 filelock on_acquired 回调）。"""
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.ftruncate(fd, 0)
+    payload = f"{os.getpid()}\n".encode("ascii")
+    view = memoryview(payload)
+    written = 0
+    while written < len(payload):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError("写入中继锁文件返回 0 字节")
+        written += n
+    os.fsync(fd)
 
 
-def _read_lock_pid(fd: int) -> int:
-    """尽力从已打开的锁文件读取当前持锁编号；读不到或格式非法返回 0。"""
+def _read_lock_pid(path: Path) -> int:
+    """尽力从锁文件读取当前持锁编号；读不到（含 Windows 字节锁拒读）或格式非法返回 0。"""
     try:
-        os.lseek(fd, 0, os.SEEK_SET)
-        raw = os.read(fd, 64).decode("ascii", errors="ignore").strip()
+        raw = path.read_text(encoding="ascii", errors="ignore").strip()
         pid = int(raw) if raw else 0
         return pid if pid > 0 else 0
     except (OSError, ValueError):
@@ -351,53 +351,34 @@ def _read_lock_pid(fd: int) -> int:
 
 
 def _acquire_singleton(cfg: Config) -> _SingletonLock | None:
-    """本机模式单实例锁：基于持久 relay.lock 的 OS 内核非阻塞排他锁（POSIX flock / Windows msvcrt.locking）。
+    """本机模式单实例锁：使用开源 filelock.FileLock（POSIX flock / Windows LockFileEx）持久锁 relay.lock。
 
-    绝不 unlink relay.lock：进程异常退出或断电后内核自动释放锁，彻底根治「查死 PID 再 unlink」导致的 TOCTOU 竞态。
+    - thread_local=False：每次调用创建独立 FileLock 实例，同进程多线程并发抢锁仍经独立 OS 描述符严格互斥，
+      同时支持跨线程或退出钩子可靠调用 release()/close() 释放；
+    - preserve_lock_file=True：释放锁时绝不删除 relay.lock，彻底根治「查死 PID 再 unlink」的 TOCTOU 竞态；
+    - on_acquired=_write_lock_pid：持锁后立刻覆写当前编号并刷盘，写失败由 filelock 自动回滚释放。
     """
     cfg.state_dir.mkdir(parents=True, exist_ok=True)
-    lock = cfg.state_dir / "relay.lock"
-    fd = os.open(str(lock), os.O_CREAT | os.O_RDWR, 0o600)
+    lock_path = cfg.state_dir / "relay.lock"
+    lock = FileLock(
+        str(lock_path),
+        timeout=0,
+        mode=0o600,
+        thread_local=False,
+        blocking=False,
+        preserve_lock_file=True,
+        on_acquired=_write_lock_pid,
+    )
     try:
-        if sys.platform.startswith("win"):
-            import msvcrt  # noqa: PLC0415
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl  # noqa: PLC0415
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except (BlockingIOError, OSError):
-        pid = _read_lock_pid(fd)
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        lock.acquire(timeout=0)
+    except FileLockTimeout:
+        pid = _read_lock_pid(lock_path)
         if pid > 0:
             print(f"✗ 已有中继在运行（编号 {pid}），本次不启动", file=sys.stderr)
         else:
             print("✗ 已有中继在运行，本次不启动", file=sys.stderr)
         return None
-    try:
-        # 持锁后再覆盖写入当前进程编号并刷盘，确保竞争者绝不会覆盖活锁内容
-        os.lseek(fd, 0, os.SEEK_SET)
-        os.ftruncate(fd, 0)
-        payload = f"{os.getpid()}\n".encode("ascii")
-        view = memoryview(payload)
-        written = 0
-        while written < len(payload):
-            n = os.write(fd, view[written:])
-            if n <= 0:
-                raise OSError("写入中继锁文件返回 0 字节")
-            written += n
-        os.fsync(fd)
-    except BaseException:
-        _unlock_fd(fd)
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-        raise
-    return _SingletonLock(fd, lock)
+    return _SingletonLock(lock, lock_path)
 
 
 def _pid_alive(pid: int) -> bool:

@@ -1563,40 +1563,52 @@ def _part_kernel_lock_singleton_stress():
     bad_stderr = [(ln, texts.plain(ln)) for ln in stderr_lines if texts.plain(ln)]
     check("10 轮并发全部拒启 stderr 输出 100% 过 texts.plain()", bad_stderr, [])
 
-    # Windows msvcrt.locking(LK_NBLCK / LK_UNLCK) 路径契约校验（在 macOS 上用内存模拟内核字节 0 锁）
-    d_win_lock = tmpdir("singleton-win-sim-")
-    cfg_win = Config(state_dir=d_win_lock)
-    win_held: dict[int, bool] = {}
-
-    class _FakeMsvcrt:
-        LK_NBLCK = 2
-        LK_UNLCK = 0
-
-        @staticmethod
-        def locking(fd: int, mode: int, nbytes: int) -> None:
-            if nbytes != 1:
-                raise AssertionError(f"unexpected nbytes={nbytes}")
-            if mode == _FakeMsvcrt.LK_NBLCK:
-                if win_held:
-                    raise PermissionError(13, "locked")
-                win_held[fd] = True
-            elif mode == _FakeMsvcrt.LK_UNLCK:
-                win_held.pop(fd, None)
-
-    with mock.patch.object(sys, "platform", "win32"), mock.patch.dict(sys.modules, {"msvcrt": _FakeMsvcrt}):
-        hw1 = cli_main._acquire_singleton(cfg_win)
-        buf_win = io.StringIO()
-        with contextlib.redirect_stderr(buf_win):
-            hw2 = cli_main._acquire_singleton(cfg_win)
-        check("Windows msvcrt 路径：首个成功、第二个被拒、文案过 texts.plain()",
-              (hw1 is not None, hw2 is None, texts.plain(buf_win.getvalue().strip())),
+    # 开源 filelock.FileLock 跨进程 SIGKILL 秒级接管验证（零 hand-rolled fcntl/msvcrt，且 preserve_lock_file=True 不 unlink）
+    import signal
+    import subprocess
+    d_sigkill = tmpdir("singleton-sigkill-")
+    cfg_sk = Config(state_dir=d_sigkill)
+    lock_sk = d_sigkill / "relay.lock"
+    child_py = (
+        f"import sys, time; sys.path.insert(0, {str(_RELAY)!r}); "
+        f"from pathlib import Path; from ark_relay.core.config import Config; "
+        f"from ark_relay import __main__ as m; "
+        f"h = m._acquire_singleton(Config(state_dir=Path({str(d_sigkill)!r}))); "
+        f"assert h is not None; print('LOCKED', flush=True); time.sleep(60)"
+    )
+    child = subprocess.Popen([sys.executable, "-B", "-c", child_py], stdout=subprocess.PIPE, text=True)
+    try:
+        ready = child.stdout.readline().strip() if child.stdout else ""
+        require("子进程成功持有 filelock 单实例锁", ready == "LOCKED")
+        ino_sk = lock_sk.stat().st_ino
+        buf_sk = io.StringIO()
+        with contextlib.redirect_stderr(buf_sk):
+            rejected = cli_main._acquire_singleton(cfg_sk)
+        check("子进程存活期间父进程抢锁被 filelock 拒绝且提示子进程编号（过 texts.plain()）",
+              (rejected is None, f"编号 {child.pid}" in buf_sk.getvalue(), texts.plain(buf_sk.getvalue().strip())),
               (True, True, []))
-        hw1.release()
-        hw3 = cli_main._acquire_singleton(cfg_win)
-        check("Windows msvcrt 路径：release() 解锁后可立刻重新拿锁且不 unlink",
-              (hw3 is not None, (d_win_lock / "relay.lock").is_file()), (True, True))
-        if hw3 is not None:
-            hw3.release()
+        os.kill(child.pid, signal.SIGKILL)
+        child.wait(timeout=5)
+        taken = cli_main._acquire_singleton(cfg_sk)
+        try:
+            check("子进程 SIGKILL 猝死后父进程立刻接管且 inode 恒定（零 unlink）",
+                  (taken is not None, lock_sk.stat().st_ino == ino_sk,
+                   lock_sk.read_text(encoding="utf-8").strip() == str(os.getpid())),
+                  (True, True, True))
+        finally:
+            if taken is not None:
+                taken.release()
+        check("release() 后 relay.lock 仍保留且 inode 恒定",
+              (lock_sk.is_file(), lock_sk.stat().st_ino == ino_sk), (True, True))
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
+    main_src = (_RELAY / "ark_relay" / "__main__.py").read_text(encoding="utf-8")
+    check("__main__.py 已彻底拔除手写 fcntl/msvcrt 与 _dotenv_value，改用开源 filelock 与 python-dotenv",
+          ("fcntl" in main_src, "msvcrt" in main_src, "def _dotenv_value" in main_src,
+           "from filelock import FileLock" in main_src, "from dotenv import dotenv_values" in main_src),
+          (False, False, False, True, True))
 
     print("\n[3. LOW-1 回归：_reconcile_mirror_json 备份包含未 checkpoint 的 -wal 提交页]")
     d_wal_src = tmpdir("reimport-wal-src-")
@@ -1639,6 +1651,120 @@ def _part_kernel_lock_singleton_stress():
     check("LOW-1：.pre-reimport-*.bak 独立包含原未 checkpoint 的 -wal 提交页",
           (row[0] if row else None, s_merged.get("marks", "alerted:2026-11-29")),
           ('["wal-only-alert"]', ["wal-only-alert"]))
+
+
+def _check_base_failsafe_and_dotenv(statestore, StateStore, _block_json, real_write) -> None:
+    """Finding #2（Claude N1/N2/N4b/N7）基线缺失/损坏/双故障/38bcf804 升级主库必胜 ＋ python-dotenv 回归。"""
+    def _reopen_fresh(d: Path) -> StateStore:
+        for cache in (statestore._DB_INITIALIZED, statestore._SWEPT):
+            cache.discard(str(d / statestore.DB_FILE))
+            cache.discard(str(d))
+        statestore._LAST_GOOD.pop(str(d / statestore.DB_FILE), None)
+        return StateStore(d)
+
+    def _with_av_lock(fn):
+        statestore.atomic_write_text = _block_json
+        try:
+            fn()
+        finally:
+            statestore.atomic_write_text = real_write
+
+    # N1: 基线两行缺失 + 杀软锁盘滞后镜像 → 主库 True 保留，0 备份，镜像与基线对齐
+    d_n1 = tmpdir("d31-n1-missing-base-")
+    s_n1 = StateStore(d_n1)
+    s_n1.set("modes", "skip_next_shutdown", False)
+    _with_av_lock(lambda: s_n1.set("modes", "skip_next_shutdown", True))
+    c_n1 = sqlite3.connect(str(d_n1 / statestore.DB_FILE))
+    try:
+        c_n1.execute("DELETE FROM meta WHERE k IN ('mirror_exported_json','mirror_exported_rev')")
+        c_n1.commit()
+    finally:
+        c_n1.close()
+    s_n1_re = _reopen_fresh(d_n1)
+    check("N1 基线缺失 + 滞后镜像：主库 True 必胜、0 .bak、镜像自动补齐为 True",
+          (s_n1_re.get("modes", "skip_next_shutdown", fresh=True),
+           list(d_n1.glob("state.db.pre-reimport-*.bak")),
+           json.loads((d_n1 / statestore.FILE).read_text(encoding="utf-8"))["modes"]["skip_next_shutdown"]),
+          (True, [], True))
+
+    # N2: 基线损坏为非法 JSON + 滞后镜像 → 主库 True 必胜，0 备份，基线自愈
+    d_n2 = tmpdir("d31-n2-corrupt-base-")
+    s_n2 = StateStore(d_n2)
+    s_n2.set("modes", "skip_next_shutdown", False)
+    _with_av_lock(lambda: s_n2.set("modes", "skip_next_shutdown", True))
+    c_n2 = sqlite3.connect(str(d_n2 / statestore.DB_FILE))
+    try:
+        c_n2.execute("UPDATE meta SET v = '{坏的基线' WHERE k = 'mirror_exported_json'")
+        c_n2.commit()
+    finally:
+        c_n2.close()
+    s_n2_re = _reopen_fresh(d_n2)
+    check("N2 基线损坏 + 滞后镜像：主库 True 必胜、0 .bak、镜像补齐为 True",
+          (s_n2_re.get("modes", "skip_next_shutdown", fresh=True),
+           list(d_n2.glob("state.db.pre-reimport-*.bak")),
+           json.loads((d_n2 / statestore.FILE).read_text(encoding="utf-8"))["modes"]["skip_next_shutdown"]),
+          (True, [], True))
+
+    # N4b (P2): 基线写入失败一次 + 下一次写遇杀软锁盘 → 主库 False 必胜，0 备份
+    d_n4b = tmpdir("d31-n4b-double-fault-")
+    s_n4b = StateStore(d_n4b)
+    s_n4b.set("modes", "skip_next_shutdown", False)
+    orig_save_base = StateStore._save_mirror_baseline
+    StateStore._save_mirror_baseline = lambda *a, **k: None
+    try:
+        s_n4b.set("modes", "skip_next_shutdown", True)
+    finally:
+        StateStore._save_mirror_baseline = orig_save_base
+    _with_av_lock(lambda: s_n4b.set("modes", "skip_next_shutdown", False))
+    s_n4b_re = _reopen_fresh(d_n4b)
+    check("N4b 基线写失败 + 下次杀软锁盘：主库 False 必胜、0 .bak、镜像补齐为 False",
+          (s_n4b_re.get("modes", "skip_next_shutdown", fresh=True),
+           list(d_n4b.glob("state.db.pre-reimport-*.bak")),
+           json.loads((d_n4b / statestore.FILE).read_text(encoding="utf-8"))["modes"]["skip_next_shutdown"]),
+          (False, [], False))
+
+    # N7: 模拟从 38bcf804（无 mirror_rev / 无基线）升级上来且升级前镜像被杀软锁住 → 主库 True 必胜并建立基线
+    d_n7 = tmpdir("d31-n7-upgrade-38bcf804-")
+    s_n7 = StateStore(d_n7)
+    s_n7.set("modes", "skip_next_shutdown", False)
+    s_n7.set("queues", "phone_seen", ["A"])
+    _with_av_lock(lambda: (s_n7.set("modes", "skip_next_shutdown", True),
+                           s_n7.set("queues", "phone_seen", ["A", "B-旧中继新收"])))
+    c_n7 = sqlite3.connect(str(d_n7 / statestore.DB_FILE))
+    try:
+        c_n7.execute("DELETE FROM meta WHERE k IN ('mirror_rev','mirror_exported_json','mirror_exported_rev')")
+        c_n7.commit()
+    finally:
+        c_n7.close()
+    jp_n7 = d_n7 / statestore.FILE
+    pl_n7 = json.loads(jp_n7.read_text(encoding="utf-8"))
+    pl_n7.pop(statestore.MIRROR_REV_KEY, None)
+    jp_n7.write_text(json.dumps(pl_n7, ensure_ascii=False, indent=1), encoding="utf-8")
+    s_n7_re = _reopen_fresh(d_n7)
+    check("N7 从 38bcf804 升级遇滞后镜像：主库 True 与 phone_seen 必胜、0 .bak 且补齐代次与镜像",
+          (s_n7_re.get("modes", "skip_next_shutdown", fresh=True),
+           s_n7_re.get("queues", "phone_seen", fresh=True),
+           list(d_n7.glob("state.db.pre-reimport-*.bak")),
+           json.loads(jp_n7.read_text(encoding="utf-8"))["modes"]["skip_next_shutdown"],
+           isinstance(json.loads(jp_n7.read_text(encoding="utf-8")).get(statestore.MIRROR_REV_KEY), int)),
+          (True, ["A", "B-旧中继新收"], [], True, True))
+
+    # 开源 python-dotenv: UTF-8 BOM + 空值跳过 + 不覆盖既有环境变量
+    from ark_relay import __main__ as cli_main_mod
+    d_env = tmpdir("dotenv-oss-")
+    env_p = d_env / ".env"
+    env_p.write_bytes(b'\xef\xbb\xbfARK_DOTENV_BOM="ok#1"  # note\nARK_DOTENV_EMPTY=\nARK_DOTENV_PRE=from_file\n')
+    os.environ.pop("ARK_DOTENV_BOM", None)
+    os.environ.pop("ARK_DOTENV_EMPTY", None)
+    os.environ["ARK_DOTENV_PRE"] = "from_env"
+    try:
+        cli_main_mod._load_dotenv(env_p)
+        check("python-dotenv 支持 UTF-8 BOM、引号内 #、空值跳过与既有环境优先",
+              (os.environ.get("ARK_DOTENV_BOM"), os.environ.get("ARK_DOTENV_EMPTY"), os.environ.get("ARK_DOTENV_PRE")),
+              ("ok#1", None, "from_env"))
+    finally:
+        for _k in ("ARK_DOTENV_BOM", "ARK_DOTENV_EMPTY", "ARK_DOTENV_PRE"):
+            os.environ.pop(_k, None)
 
 
 def _part_claude_audit_regressions():
@@ -1739,18 +1865,51 @@ def _part_claude_audit_regressions():
     check("损坏库 08:30 GO_CUT：0 崩溃、跳过补发并直接软关机 1 次",
           (v_bad.code, did_bad, len(offs_bad), daily_bad), (hardlock.GO_CUT, True, 1, []))
 
-    # 1d. send_daily_now 自身抛 StateCorruptError：GO_CUT 放行软关机，普通关机 fail-closed 拦下
+    # 1d. ShutdownRunner 结构替代验证 + send_daily_now 抛任意异常：GO_CUT 全放行软关机，普通关机坏库 fail-closed 拦下
+    for old_proc in ("_maybe_report_before_shutdown", "_expire_debug_for_shutdown",
+                     "_prune_evidence_before_shutdown", "_note_debug_skip",
+                     "_run_before_shutdown_hook", "_take_human_skip_if_armed"):
+        check(f"旧过程式辅助函数 {old_proc} 已随 ShutdownRunner 重构拔除", hasattr(shutdown, old_proc), False)
+    check("ShutdownRunner 四阶段声明式接口齐全",
+          all(callable(getattr(shutdown.ShutdownRunner, m, None))
+              for m in ("prepare_modes", "decide_via_fsm", "dispatch_pre_report", "execute_poweroff", "run")),
+          True)
+
     eng_throw, offs_throw, _ = _build_cut_env(corrupt_db=False, has_ledger=True)
     eng_throw.send_daily_now = lambda **_k: (_ for _ in ()).throw(StateCorruptError("mid-send corrupt"))
     check("send_daily_now 抛 StateCorruptError：普通关机 fail-closed 返 False",
-          shutdown._maybe_report_before_shutdown(eng_throw, t_cut, is_cut=False), False)
+          shutdown.ShutdownRunner(eng_throw, t_cut).dispatch_pre_report(is_cut=False), False)
     check("send_daily_now 抛 StateCorruptError：GO_CUT 记错后仍放行返 True",
-          shutdown._maybe_report_before_shutdown(eng_throw, t_cut, is_cut=True), True)
+          shutdown.ShutdownRunner(eng_throw, t_cut).dispatch_pre_report(is_cut=True), True)
     with mock.patch.object(hardlock, "active", lambda *a, **k: True), \
             mock.patch("ark_relay.features.evidence.upload_daily_logs", lambda *a, **k: {"errors": []}):
         did_throw = shutdown._maybe_shutdown(eng_throw, t_cut)
     check("send_daily_now 抛 StateCorruptError：GO_CUT 最终仍执行 _power_off",
           (did_throw, len(offs_throw)), (True, 1))
+
+    # 1e. G3' 修复：GO_CUT 补发阶段抛 RuntimeError / OSError / TimeoutError / StateCorruptError 均打异常日志且首轮软关机
+    for exc_cls in (RuntimeError, OSError, TimeoutError, StateCorruptError):
+        eng_g3, offs_g3, _ = _build_cut_env(corrupt_db=False, has_ledger=True)
+        eng_g3.send_daily_now = lambda _c=exc_cls, **_k: (_ for _ in ()).throw(_c("simulated send error"))
+        g3_errs: list[tuple[str, bool]] = []
+
+        class _ErrCap(logging.Handler):
+            def emit(self, record):
+                if record.levelno >= logging.ERROR:
+                    g3_errs.append((record.getMessage(), record.exc_info is not None))
+
+        ecap = _ErrCap()
+        logging.getLogger("ark.shutdown").addHandler(ecap)
+        try:
+            with mock.patch.object(hardlock, "active", lambda *a, **k: True), \
+                    mock.patch("ark_relay.features.evidence.upload_daily_logs", lambda *a, **k: {"errors": []}):
+                did_g3 = shutdown._maybe_shutdown(eng_g3, t_cut)
+        finally:
+            logging.getLogger("ark.shutdown").removeHandler(ecap)
+        check(f"GO_CUT 补发抛 {exc_cls.__name__}：首轮软关机成功、记完整堆栈 ERROR 且文案过 texts.plain()",
+              (did_g3, len(offs_g3), bool(g3_errs), all(has_tb for _, has_tb in g3_errs),
+               [texts.plain(m) for m, _ in g3_errs]),
+              (True, 1, True, True, [[] for _ in g3_errs]))
 
     print("\n[2. Finding #3: machinechecks._LINE 捕获显式年份 ＋ _day_of 不把 2025 同月日算进 2026]")
     now_yr = datetime(2026, 11, 29, 10, 30, tzinfo=SERVER_TZ)
@@ -1955,6 +2114,9 @@ def _part_claude_audit_regressions():
            s_ws_re.get("queues", "phone_seen")),
           (True, ["A", "B-in-wal"], False, ["A", "B-in-wal", "C-rollback"]))
 
+    # 3e. Finding #2 回归（Claude N1/N2/N4b/N7）＋ python-dotenv 回归
+    _check_base_failsafe_and_dotenv(statestore, StateStore, _block_json, real_write)
+
     print("\n[4. 原文纯白话零术语（不经 format_fault_reason 过滤，原串直接过 texts.plain() == []）]")
     raw_logs: list[tuple[str, str]] = []
 
@@ -1972,8 +2134,31 @@ def _part_claude_audit_regressions():
         fake_eng = types.SimpleNamespace(state=types.SimpleNamespace(store=StateStore(d_raw)))
         handle._already_alerted(fake_eng, "2026-11-29", "k1")
         handle._mark_alerted(fake_eng, "2026-11-29", "k1")
-        shutdown._maybe_report_before_shutdown(eng_bad, t_cut, is_cut=True)
-        shutdown._maybe_report_before_shutdown(eng_bad, t_cut, is_cut=False)
+        shutdown.ShutdownRunner(eng_bad, t_cut).dispatch_pre_report(is_cut=True)
+        shutdown.ShutdownRunner(eng_bad, t_cut).dispatch_pre_report(is_cut=False)
+        # 触发缺失基线 WARNING 与 _save_mirror_baseline 写失败 WARNING
+        d_warn = tmpdir("raw-plain-base-warn-")
+        s_w = StateStore(d_warn)
+        s_w.set("modes", "skip_next_shutdown", False)
+        statestore.atomic_write_text = _block_json
+        try:
+            s_w.set("modes", "skip_next_shutdown", True)
+        finally:
+            statestore.atomic_write_text = real_write
+        c_w = sqlite3.connect(str(d_warn / statestore.DB_FILE))
+        try:
+            c_w.execute("DELETE FROM meta WHERE k IN ('mirror_exported_json','mirror_exported_rev')")
+            c_w.commit()
+        finally:
+            c_w.close()
+        statestore._SWEPT.discard(str(d_warn))
+        statestore._LAST_GOOD.pop(str(d_warn / statestore.DB_FILE), None)
+        StateStore(d_warn)
+        # 触发 _save_mirror_baseline 写失败 WARNING（非静默 debug）
+        class _FailConn:
+            def execute(self, *_a, **_k):
+                raise sqlite3.OperationalError("database is locked")
+        s_w._save_mirror_baseline(_FailConn(), 1, {sec: {} for sec in statestore.SECTIONS})
         # 触发 _reconcile_mirror_json 在线备份失败分支的原始 WARNING
         d_fb = tmpdir("raw-plain-fb-")
         StateStore(d_fb).set("versions", "code", "v1")
@@ -1999,7 +2184,7 @@ def _part_claude_audit_regressions():
     import re as _re
     bad_raw = []
     for lg_name, msg in raw_logs:
-        if lg_name == "ark.statestore" and ("已损坏" in msg or "处于损坏状态" in msg):
+        if lg_name == "ark.statestore" and ("已损坏" in msg or "处于损坏状态" in msg) and "基线" not in msg:
             continue
         tmpl = msg.split("（", 1)[0] + ("）" + msg.split("）", 1)[1] if "）" in msg else "")
         tmpl_clean = _re.sub(r"state\.db[^\s]*|state\.json[^\s]*", "状态文件", tmpl)
@@ -2008,11 +2193,13 @@ def _part_claude_audit_regressions():
             bad_raw.append((lg_name, msg, viol))
     check("handle / statestore / shutdown 新增与修正日志原文全部过 texts.plain() == []（无 WAL / 进程）",
           bad_raw, [])
-    check("已实测捕获到 handle 与 statestore 的目标日志",
+    check("已实测捕获到 handle 与 statestore 的目标日志（含基线缺失与写失败 WARNING）",
           (any("改查本程序内存去重表" in m for _, m in raw_logs),
            any("已改记本程序内存去重表" in m for _, m in raw_logs),
-           any("附带状态库日志副文件" in m for _, m in raw_logs)),
-          (True, True, True))
+           any("附带状态库日志副文件" in m for _, m in raw_logs),
+           any("状态镜像基线缺失或已损坏" in m for _, m in raw_logs),
+           any("记录状态镜像基线失败" in m for _, m in raw_logs)),
+          (True, True, True, True, True))
 
 
 if __name__ == "__main__":
