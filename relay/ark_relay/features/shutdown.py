@@ -1440,8 +1440,10 @@ def _note_debug_skip(eng, now: datetime) -> None:
         log.error("调试模式留机期间读写跳过关机标记失败（%s），继续保守不关机", exc)
 
 
-def _maybe_report_before_shutdown(eng, now: datetime) -> bool:
-    """普通关机前按配置补发当前进度；读库损坏时 fail-closed 返回 False 取消普通关机，绝不崩溃。"""
+def _maybe_report_before_shutdown(eng, now: datetime, *, is_cut: bool = False) -> bool:
+    """关机前按配置补发当前进度（含 08:25-08:40 断电前软关机健康库补发）；
+    状态库损坏时：普通关机 fail-closed 返回 False，断电前软关机（is_cut=True）记错后继续软关机。
+    """
     if not eng.cfg.report_before_shutdown:
         return True
     day = now.strftime("%Y-%m-%d")
@@ -1450,12 +1452,24 @@ def _maybe_report_before_shutdown(eng, now: datetime) -> bool:
                        and not eng.state.interim_sent(day)
                        and eng.state.read_ledger(day))
     except StateCorruptError as exc:
+        if is_cut:
+            # 08:25-08:40 断电前软关机绝不因状态库损坏阻塞，记错后直接继续软关机
+            log.error("断电前软关机读取日报状态失败（%s），跳过补发继续软关机", exc)
+            return True
         # 普通关机关卡遇状态库损坏必须 fail-closed 放弃关机，防止漏判留机状态误关机
         log.error("关机前读取日报状态失败（%s），保守取消本次普通关机", exc)
         return False
     if need_report:
         log.info("关机前补发一份当前进度")
-        if eng.send_daily_now(mark=False):
+        try:
+            sent_ok = eng.send_daily_now(mark=False)
+        except StateCorruptError as exc:
+            if is_cut:
+                log.error("断电前软关机补发当前进度时状态库损坏（%s），跳过补发继续软关机", exc)
+                return True
+            log.error("关机前补发当前进度时状态库损坏（%s），保守取消本次普通关机", exc)
+            return False
+        if sent_ok:
             try:
                 eng.state.mark_interim_sent(day, len(eng.state.read_ledger(day)))
             except StateCorruptError as exc:
@@ -1551,8 +1565,9 @@ def _maybe_shutdown(eng, now: datetime | None = None) -> bool:
         log.info("补跑刚做完，这一轮关机判断从头再来")
         return False
     is_cut = v.code == _CUT
-    # 08:25-08:40 断电前紧急软关机（GO_CUT）直接跳过关机前补发，严禁因状态库损坏或读取异常拖死软关机
-    if not is_cut and not _maybe_report_before_shutdown(eng, now):
+    # 含 08:25-08:40 断电前软关机（GO_CUT）在内的所有关机路径：健康库照常补发当前进度；
+    # 状态库损坏时普通关机 fail-closed 拦下，断电前软关机记错后直接继续软关机。
+    if not _maybe_report_before_shutdown(eng, now, is_cut=is_cut):
         return False
     if not _run_before_shutdown_hook(eng, now, is_cut):
         return False

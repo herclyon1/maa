@@ -45,19 +45,19 @@ def _alerted_file(eng, day: str) -> Path:
 
 
 def _already_alerted(eng, day: str, key: str) -> bool:
-    """查询当天该告警是否已推过；状态库损坏时回退到本进程内存去重表，不压掉真告警也不崩巡查。"""
+    """查询当天该告警是否已推过；状态库损坏时回退到本程序内存去重表，不压掉真告警也不崩巡查。"""
     from ark_relay.core.statestore import StateCorruptError  # noqa: PLC0415
     try:
         got = eng.state.store.get("marks", f"alerted:{day}")
     except StateCorruptError as exc:
-        # 磁盘状态库损坏：查本进程内存去重表（未发过仍照常报 1 次，发过后不每轮刷屏）
-        log.error("读取已告警标记时状态库损坏（%s），改查本进程内存去重表继续告警检查", exc)
+        # 磁盘状态库损坏：查本程序内存去重表（未发过仍照常报 1 次，发过后不每轮刷屏）
+        log.error("读取已告警标记时状态库损坏（%s），改查本程序内存去重表继续告警检查", exc)
         return (day, key) in getattr(eng, "_mem_alerted", ())
     return key in got if isinstance(got, list) else False
 
 
 def _mark_alerted(eng, day: str, key: str) -> None:
-    """原子记录当天已告警标识；状态库损坏时改记本进程内存去重表，防止重发刷屏或崩掉后续步骤。"""
+    """记录当天已告警标识；状态库损坏时改记本程序内存去重表，防止重发刷屏或崩掉后续步骤。"""
     from ark_relay.core.statestore import StateCorruptError  # noqa: PLC0415
 
     def _add(got):
@@ -68,7 +68,7 @@ def _mark_alerted(eng, day: str, key: str) -> None:
     try:
         eng.state.store.update("marks", f"alerted:{day}", _add)
     except StateCorruptError as exc:
-        log.error("写入已告警标记时状态库损坏（%s），已改记本进程内存去重表避免重复刷屏", exc)
+        log.error("写入已告警标记时状态库损坏（%s），已改记本程序内存去重表避免重复刷屏", exc)
         mem = getattr(eng, "_mem_alerted", None)
         if mem is None:
             mem = set()

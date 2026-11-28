@@ -32,7 +32,6 @@ from __future__ import annotations
 
 import copy
 import fnmatch
-import hashlib
 import json
 import logging.handlers
 import os
@@ -273,6 +272,7 @@ log = logging.getLogger("ark.statestore")
 FILE = "state.json"
 DB_FILE = "state.db"
 JSON_BACKUP_FILE = "state.json.pre-wal.bak"
+MIRROR_REV_KEY = "_db_mirror_rev"
 STRAY_TMP_AGE_S = 24 * 3600
 SECTIONS = ("marks", "modes", "weekly", "versions", "updates", "queues")
 # SQLite WAL 事务配置（单文件并发读写、避免 Windows WinError 32 锁冲突、断电不丢已提交状态）
@@ -714,47 +714,65 @@ def _read_kv(conn: sqlite3.Connection) -> dict:
     return data
 
 
-def _serialize_mirror_json(data: dict) -> str:
-    """将状态表序列化为规范 JSON 快照文本（与 state.json 兼容快照保持逐字节一致）。"""
-    return json.dumps(data, ensure_ascii=False, indent=1)
+def _normalize_sections(raw: dict) -> dict:
+    """规范化提取全部 6 个正式分区字典，忽略顶层元数据标记键（如 _db_mirror_rev）。"""
+    return {sec: raw[sec] if isinstance(raw.get(sec), dict) else {} for sec in SECTIONS}
 
 
-def _text_sha256(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+def _canonical_sections_json(data: dict) -> str:
+    """将 6 分区状态序列化为与键序/缩进无关的紧凑 JSON，用于主库三方对账基线存档。"""
+    return json.dumps(_normalize_sections(data), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def _last_mirror_hash(conn: sqlite3.Connection) -> str:
-    """读取本库当前态对应的最新导出快照 state.json 的唯一 SHA-256 指纹（不留历史列表）。"""
+def _serialize_mirror_json(data: dict, *, rev: int | None = None) -> str:
+    """将状态表序列化为只读兼容快照 state.json（附带单调写入代次 _db_mirror_rev 供回退对账）。"""
+    payload: dict = {}
+    if rev is not None and rev > 0:
+        payload[MIRROR_REV_KEY] = int(rev)
+    for sec in SECTIONS:
+        payload[sec] = data[sec] if isinstance(data.get(sec), dict) else {}
+    return json.dumps(payload, ensure_ascii=False, indent=1)
+
+
+def _read_meta_int(conn: sqlite3.Connection, key: str) -> int:
+    """从 meta 表读取整数代次；缺失或非数字返回 0。"""
     try:
-        row = conn.execute("SELECT v FROM meta WHERE k='last_mirror_json_sha256'").fetchone()
-        if row and row[0]:
-            return str(row[0])
-    except sqlite3.Error:
-        return ""
-    return ""
+        row = conn.execute("SELECT v FROM meta WHERE k=?", (key,)).fetchone()
+        return int(row[0]) if row and row[0] is not None else 0
+    except (sqlite3.Error, ValueError, TypeError):
+        return 0
 
 
-def _record_mirror_hash(conn: sqlite3.Connection, sha: str) -> None:
-    """在写事务内覆盖写入当前库对应导出快照的唯一 SHA-256 指纹（meta.last_mirror_json_sha256）。"""
-    if not sha:
-        return
+def _bump_mirror_rev(conn: sqlite3.Connection) -> int:
+    """在当前 SQLite 写事务内单调递增写入代次 mirror_rev 并返回新代次。"""
+    rev = _read_meta_int(conn, "mirror_rev") + 1
+    conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('mirror_rev', ?)", (str(rev),))
+    return rev
+
+
+def _record_mirror_exported(conn: sqlite3.Connection, rev: int, data: dict) -> None:
+    """记录最近一次成功导出到 state.json 的写入代次与 6 分区基线快照（三方对账唯一基线）。"""
+    conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('mirror_exported_rev', ?)", (str(int(rev)),))
     conn.execute(
-        "INSERT OR REPLACE INTO meta(k, v) VALUES ('last_mirror_json_sha256', ?)",
-        (sha,),
+        "INSERT OR REPLACE INTO meta(k, v) VALUES ('mirror_exported_json', ?)",
+        (_canonical_sections_json(data),),
     )
 
 
-def _db_latest_mtime_ns(db_path: Path) -> int:
-    """返回 state.db 及其 -wal 文件中较新的纳秒级修改时间。"""
-    latest = 0
-    for cand in (db_path, db_path.with_name(db_path.name + "-wal")):
-        try:
-            mt = cand.stat().st_mtime_ns
-            if mt > latest:
-                latest = mt
-        except OSError:
-            pass
-    return latest
+def _read_mirror_baseline(conn: sqlite3.Connection) -> tuple[int, int, dict | None]:
+    """读取主库代次 mirror_rev、最近成功导出代次 mirror_exported_rev 及导出基线 6 分区。"""
+    db_rev = _read_meta_int(conn, "mirror_rev")
+    exp_rev = _read_meta_int(conn, "mirror_exported_rev")
+    base_sections: dict | None = None
+    try:
+        row = conn.execute("SELECT v FROM meta WHERE k='mirror_exported_json'").fetchone()
+        if row and row[0]:
+            loaded = json.loads(str(row[0]))
+            if isinstance(loaded, dict):
+                base_sections = _normalize_sections(loaded)
+    except (sqlite3.Error, ValueError):
+        base_sections = None
+    return db_rev, exp_rev, base_sections
 
 
 def _union_list(old_val, new_val) -> list:
@@ -938,14 +956,11 @@ class StateStore:
                 (now_s,),
             )
             conn.execute(
-                "INSERT OR REPLACE INTO meta(k, v) VALUES ('migrated_json_sha256', ?)",
-                (_text_sha256(raw_text),),
-            )
-            conn.execute(
                 "INSERT OR REPLACE INTO meta(k, v) VALUES ('schema_version', '1')"
             )
             data = _read_kv(conn)
-            _record_mirror_hash(conn, _text_sha256(_serialize_mirror_json(data)))
+            rev = _bump_mirror_rev(conn)
+            _record_mirror_exported(conn, rev, data)
             conn.execute("COMMIT")
         except BaseException:
             try:
@@ -964,58 +979,78 @@ class StateStore:
         log.info("状态已从 %s 平滑迁入 SQLite WAL（%s），原备份保留为 %s", FILE, DB_FILE, bak.name)
         return True
 
-    def _reimport_newer_json_if_needed(self) -> bool:
-        """D-31 回退旧版再升级保护：若 state.json 新于 state.db 且非本版自写快照，留备份并安全合并迁入。"""
+    def _reconcile_mirror_json(self) -> bool:
+        """D-31 三方对账与代次印章回退重迁（零 mtime 比较、零哈希猜谜，免疫时钟偏移或同时间戳）。
+
+        启动时同时存在 state.db 与 state.json，用三份状态做确定性判定：
+        - DB：state.db 当前 6 分区状态与单调写入代次 mirror_rev；
+        - BASE：主库 meta 记录的最近一次成功导出到 state.json 的 6 分区基线；
+        - JSON：磁盘上当前 state.json 的 6 分区内容与写入代次印章 _db_mirror_rev。
+
+        1. JSON == DB：双边内容完全一致 → 立即跳过（正常重启、touch、时钟偏移均 0 备份、0 写入）；
+        2. JSON != DB 且 JSON == BASE：state.json 仍是本程序上次导出的未改动滞后镜像（如上次写盘遇杀软锁住）
+           → 绝不拿滞后镜像覆写主库，只按主库最新态补写 state.json 并推进导出基线；
+        3. JSON != DB 且 JSON != BASE：证明 state.json 曾被旧版中继或外部写入改过（即使旧版保留了原 _db_mirror_rev、
+           即使改回早期历史状态 S0、即使修改时间相同或时钟倒拨）
+           → 先用在线备份把主库连同未合并日志页完整存进 .pre-reimport-*.bak，
+             再并集保留 phone_seen / alerted:* 合并迁入主库、递增 mirror_rev 并回写新代次快照。
+        """
         if self._read_only or not self.db_path.is_file() or not self.json_path.is_file():
             return False
         jst, jerr = self._stat_path(self.json_path, ())
         dst, derr = self._stat_path(self.db_path, ())
         if jerr is not None or derr is not None or jst is None or dst is None or dst.st_size == 0:
             return False
-        if jst.st_mtime_ns <= _db_latest_mtime_ns(self.db_path):
-            return False
         try:
             raw_text = self.json_path.read_text(encoding="utf-8")
         except OSError:
             return False
-        jsha = _text_sha256(raw_text)
+        try:
+            parsed = json.loads(raw_text)
+        except ValueError as exc:
+            log.warning("兼容快照 %s 无法解析（%s），保留主库 %s 不重迁", FILE, exc, DB_FILE)
+            return False
+        if not isinstance(parsed, dict) or not any(sec in parsed for sec in SECTIONS):
+            log.warning("兼容快照 %s 结构异常，保留主库 %s 不重迁", FILE, DB_FILE)
+            return False
+        if any(sec in parsed and not isinstance(parsed[sec], dict) for sec in SECTIONS):
+            log.warning("兼容快照 %s 分区格式异常，保留主库 %s 不重迁", FILE, DB_FILE)
+            return False
+
+        json_sections = _normalize_sections(parsed)
+        json_rev = parsed.get(MIRROR_REV_KEY)
+
         conn = _open_conn(self.db_path, init=False)
         try:
-            # 仅比对当前 state.db 对应的最新导出快照指纹：正常重启 100% 命中跳过；
-            # 若回退旧版期间把状态改回了早前的某一历史快照（如撤回 skip_next_shutdown 回到 S0），
-            # 当前指纹必定不等，确保准确识别回退修改而不被历史指纹列表掩盖。
-            last_sha = _last_mirror_hash(conn)
-            if last_sha and jsha == last_sha:
+            db_rev, exp_rev, base_sections = _read_mirror_baseline(conn)
+            db_sections = _read_kv(conn)
+
+            # 情形 1：双边 6 分区完全一致，直接跳过（免疫 touch 与时钟偏移）
+            if json_sections == db_sections:
+                if db_rev > 0 and (exp_rev != db_rev or base_sections != db_sections) and json_rev == db_rev:
+                    self._save_mirror_baseline(conn, db_rev, db_sections)
                 return False
-            try:
-                parsed = json.loads(raw_text)
-            except ValueError as exc:
-                log.warning("兼容快照 %s 较新但 JSON 无效（%s），保留主库 %s 不重迁", FILE, exc, DB_FILE)
+
+            # 情形 2：state.json 与上次本程序成功导出基线一致 → 未被外部改动，仅滞后于主库，按主库补齐
+            if base_sections is not None and json_sections == base_sections:
+                if self._mirror_json_best_effort(db_sections, rev=db_rev or None):
+                    if db_rev > 0:
+                        self._save_mirror_baseline(conn, db_rev, db_sections)
+                log.info("兼容快照 %s 仍是本程序上次导出的旧镜像，已按主库 %s 补齐同步", FILE, DB_FILE)
                 return False
-            if not isinstance(parsed, dict) or not any(sec in parsed for sec in SECTIONS):
-                log.warning("兼容快照 %s 结构异常，保留主库 %s 不重迁", FILE, DB_FILE)
-                return False
-            if any(sec in parsed and not isinstance(parsed[sec], dict) for sec in SECTIONS):
-                log.warning("兼容快照 %s 分区格式异常，保留主库 %s 不重迁", FILE, DB_FILE)
-                return False
-            db_data = _read_kv(conn)
-            normalized_json = {
-                sec: parsed[sec] if isinstance(parsed.get(sec), dict) else {}
-                for sec in SECTIONS
-            }
-            if normalized_json == db_data:
-                return False
+
+            # 情形 3：JSON != DB 且 JSON != BASE → 确认为回退旧版或外部修改，完整备份并合并
             stamp = datetime.now(tz=SERVER_TZ).strftime("%Y%m%d-%H%M%S")
             db_bak = self.dir / f"{DB_FILE}.pre-reimport-{stamp}.bak"
             try:
-                # 优先用 SQLite 在线备份接口导出完整独立备份，连同尚未 checkpoint 的 -wal 提交页一并保全
+                # 优先使用 SQLite 在线备份接口产出独立单文件备份，连同尚未合并的日志副文件提交页一并保全
                 bak_conn = sqlite3.connect(str(db_bak))
                 try:
                     conn.backup(bak_conn)
                 finally:
                     bak_conn.close()
             except (sqlite3.Error, OSError) as exc:
-                log.warning("回退重迁前在线备份 %s 失败（%s），改用文件拷贝并附带 WAL", db_bak.name, exc)
+                log.warning("回退重迁前在线备份 %s 失败（%s），改用文件拷贝并附带状态库日志副文件", db_bak.name, exc)
                 try:
                     shutil.copy2(self.db_path, db_bak)
                     wal_src = self.dir / f"{DB_FILE}-wal"
@@ -1028,9 +1063,9 @@ class StateStore:
                 shutil.copy2(self.json_path, json_bak)
             except OSError as exc:
                 log.warning("回退重迁前留存备份 %s 失败（%s），继续安全合并", json_bak.name, exc)
-            merged = _merge_rollback_state(db_data, parsed)
+
+            merged = _merge_rollback_state(db_sections, json_sections)
             now_s = _now_iso()
-            mirror_text = _serialize_mirror_json(merged)
             conn.execute("BEGIN IMMEDIATE")
             conn.execute("DELETE FROM kv")
             for sec in SECTIONS:
@@ -1039,12 +1074,14 @@ class StateStore:
                         "INSERT INTO kv(section, key, value, updated_at) VALUES (?, ?, ?, ?)",
                         (sec, str(k), json.dumps(v, ensure_ascii=False), now_s),
                     )
-            _record_mirror_hash(conn, _text_sha256(mirror_text))
+            new_rev = _bump_mirror_rev(conn)
             conn.execute(
                 "INSERT OR REPLACE INTO meta(k, v) VALUES ('reimported_from_json', ?)",
                 (now_s,),
             )
             conn.execute("COMMIT")
+            if self._mirror_json_best_effort(merged, rev=new_rev):
+                self._save_mirror_baseline(conn, new_rev, merged)
         except BaseException:
             try:
                 conn.execute("ROLLBACK")
@@ -1053,20 +1090,38 @@ class StateStore:
             raise
         finally:
             conn.close()
-        self._finish_write(merged, mirror_text=mirror_text)
-        log.info("检测到回退旧版期间更新的 %s（新于 %s），已留备份并安全合并迁入 SQLite WAL", FILE, DB_FILE)
+
+        self._finish_write(merged)
+        log.info("检测到回退旧版期间改写的 %s，已留存备份并安全合并迁入状态库 %s", FILE, DB_FILE)
         return True
 
-    def _mirror_json_best_effort(self, data: dict, *, mirror_text: str | None = None) -> None:
-        """SQLite WAL 主库提交成功后，尽力导出只读兼容快照 state.json（供外部脚本查询）。
+    def _mirror_json_best_effort(self, data: dict, *, rev: int | None = None) -> bool:
+        """状态库提交成功后，尽力导出带代次印章的只读兼容快照 state.json（供外部脚本查询）。
 
-        若 state.json 恰好被杀软锁住（WinError 32），仅记 debug 日志、绝不反过来导致主库写入失败。
+        若 state.json 恰好被杀软锁住（WinError 32），返回 False 且绝不反过来导致主库写入失败。
         """
         try:
-            text = _serialize_mirror_json(data) if mirror_text is None else mirror_text
+            text = _serialize_mirror_json(data, rev=rev)
             atomic_write_text(self.json_path, text)
+            return True
         except OSError as exc:
-            log.debug("兼容快照 %s 写入被跳过（%s），主库 %s 已安全落盘", FILE, exc, DB_FILE)
+            log.debug("兼容快照 %s 写入被跳过（%s），主库 %s 已安全保存", FILE, exc, DB_FILE)
+            return False
+
+    def _save_mirror_baseline(self, conn: sqlite3.Connection, rev: int, data: dict) -> None:
+        """在兼容快照 state.json 成功写盘后，将导出代次与 6 分区基线记入主库 meta。"""
+        if rev <= 0:
+            return
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            _record_mirror_exported(conn, rev, data)
+            conn.execute("COMMIT")
+        except (sqlite3.Error, OSError) as exc:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            log.debug("记录兼容快照基线失败（%s），主库 %s 已安全保存", exc, DB_FILE)
 
     # ---------- 读操作 ----------
 
@@ -1266,8 +1321,8 @@ class StateStore:
                 raise
         raise PermissionError(13, "state.db 写锁超时")
 
-    def _finish_write(self, data: dict, *, mirror_text: str | None = None) -> None:
-        """SQLite 事务提交后刷新本进程状态缓存并尽力更新只读 state.json 快照。"""
+    def _finish_write(self, data: dict) -> None:
+        """SQLite 主库提交并关闭连接后刷新本进程状态缓存与写入序号。"""
         key = str(self.db_path)
         _CORRUPT_SAID.pop(key, None)
         _read_back(self.db_path)
@@ -1278,7 +1333,15 @@ class StateStore:
         self._data = data
         _WRITE_SEQ[key] = self._seq = _WRITE_SEQ.get(key, 0) + 1
         _LAST_GOOD[key] = data
-        self._mirror_json_best_effort(data, mirror_text=mirror_text)
+
+    def _finalize_committed_write(self, conn: sqlite3.Connection, data: dict, rev: int) -> None:
+        """主库事务提交后尽力导出带代次印章的 state.json 并推进三方基线，随后关闭连接并刷新缓存。"""
+        try:
+            if self._mirror_json_best_effort(data, rev=rev):
+                self._save_mirror_baseline(conn, rev, data)
+        finally:
+            conn.close()
+        self._finish_write(data)
 
     def set(self, section: str, key: str, value) -> None:
         if self._read_only:
@@ -1290,15 +1353,17 @@ class StateStore:
             _WRITE_DEPTH.n = getattr(_WRITE_DEPTH, "n", 0) + 1
             try:
                 conn, data = self._prepare_write_conn()
+                committed = False
+                rev = 0
                 try:
                     data[section][key] = json.loads(encoded)
-                    mirror_text = _serialize_mirror_json(data)
                     conn.execute(
                         "INSERT OR REPLACE INTO kv(section, key, value, updated_at) VALUES (?, ?, ?, ?)",
                         (section, key, encoded, _now_iso()),
                     )
-                    _record_mirror_hash(conn, _text_sha256(mirror_text))
+                    rev = _bump_mirror_rev(conn)
                     conn.execute("COMMIT")
+                    committed = True
                 except BaseException:
                     try:
                         conn.execute("ROLLBACK")
@@ -1306,8 +1371,9 @@ class StateStore:
                         pass
                     raise
                 finally:
-                    conn.close()
-                self._finish_write(data, mirror_text=mirror_text)
+                    if not committed:
+                        conn.close()
+                self._finalize_committed_write(conn, data, rev)
             finally:
                 _WRITE_DEPTH.n -= 1
 
@@ -1321,17 +1387,19 @@ class StateStore:
             _WRITE_DEPTH.n = getattr(_WRITE_DEPTH, "n", 0) + 1
             try:
                 conn, data = self._prepare_write_conn()
+                committed = False
+                rev = 0
                 try:
                     new_val = change(copy.deepcopy(data[section].get(key)))
                     encoded = json.dumps(new_val, ensure_ascii=False)
                     data[section][key] = json.loads(encoded)
-                    mirror_text = _serialize_mirror_json(data)
                     conn.execute(
                         "INSERT OR REPLACE INTO kv(section, key, value, updated_at) VALUES (?, ?, ?, ?)",
                         (section, key, encoded, _now_iso()),
                     )
-                    _record_mirror_hash(conn, _text_sha256(mirror_text))
+                    rev = _bump_mirror_rev(conn)
                     conn.execute("COMMIT")
+                    committed = True
                 except BaseException:
                     try:
                         conn.execute("ROLLBACK")
@@ -1339,8 +1407,9 @@ class StateStore:
                         pass
                     raise
                 finally:
-                    conn.close()
-                self._finish_write(data, mirror_text=mirror_text)
+                    if not committed:
+                        conn.close()
+                self._finalize_committed_write(conn, data, rev)
             finally:
                 _WRITE_DEPTH.n -= 1
 
@@ -1352,13 +1421,12 @@ class StateStore:
             try:
                 conn, data = self._prepare_write_conn()
                 changed = False
-                mirror_text = None
+                rev = 0
                 try:
                     if key in data.get(section, {}):
                         del data[section][key]
-                        mirror_text = _serialize_mirror_json(data)
                         conn.execute("DELETE FROM kv WHERE section=? AND key=?", (section, key))
-                        _record_mirror_hash(conn, _text_sha256(mirror_text))
+                        rev = _bump_mirror_rev(conn)
                         conn.execute("COMMIT")
                         changed = True
                     else:
@@ -1370,9 +1438,10 @@ class StateStore:
                         pass
                     raise
                 finally:
-                    conn.close()
+                    if not changed:
+                        conn.close()
                 if changed:
-                    self._finish_write(data, mirror_text=mirror_text)
+                    self._finalize_committed_write(conn, data, rev)
             finally:
                 _WRITE_DEPTH.n -= 1
 
@@ -1387,7 +1456,7 @@ class StateStore:
             try:
                 conn, data = self._prepare_write_conn()
                 changed = False
-                mirror_text = None
+                rev = 0
                 try:
                     sec = data[section]
                     before = copy.deepcopy(sec)
@@ -1409,8 +1478,7 @@ class StateStore:
                                     (section, k, json.dumps(v, ensure_ascii=False), now_s),
                                 )
                         data[section] = copy.deepcopy(sec)
-                        mirror_text = _serialize_mirror_json(data)
-                        _record_mirror_hash(conn, _text_sha256(mirror_text))
+                        rev = _bump_mirror_rev(conn)
                         conn.execute("COMMIT")
                         changed = True
                     else:
@@ -1422,9 +1490,10 @@ class StateStore:
                         pass
                     raise
                 finally:
-                    conn.close()
+                    if not changed:
+                        conn.close()
                 if changed:
-                    self._finish_write(data, mirror_text=mirror_text)
+                    self._finalize_committed_write(conn, data, rev)
                 return res
             finally:
                 _WRITE_DEPTH.n -= 1
@@ -1443,7 +1512,8 @@ class StateStore:
                 conn, _cur = self._prepare_write_conn()
                 now_s = _now_iso()
                 clean = {sec: dict(data.get(sec) or {}) for sec in SECTIONS}
-                mirror_text = _serialize_mirror_json(clean)
+                committed = False
+                rev = 0
                 try:
                     conn.execute("DELETE FROM kv")
                     for sec in SECTIONS:
@@ -1452,8 +1522,9 @@ class StateStore:
                                 "INSERT INTO kv(section, key, value, updated_at) VALUES (?, ?, ?, ?)",
                                 (sec, k, json.dumps(v, ensure_ascii=False), now_s),
                             )
-                    _record_mirror_hash(conn, _text_sha256(mirror_text))
+                    rev = _bump_mirror_rev(conn)
                     conn.execute("COMMIT")
+                    committed = True
                 except BaseException:
                     try:
                         conn.execute("ROLLBACK")
@@ -1461,8 +1532,9 @@ class StateStore:
                         pass
                     raise
                 finally:
-                    conn.close()
-                self._finish_write(clean, mirror_text=mirror_text)
+                    if not committed:
+                        conn.close()
+                self._finalize_committed_write(conn, clean, rev)
             finally:
                 _WRITE_DEPTH.n -= 1
 
@@ -1476,11 +1548,11 @@ class StateStore:
         if not self.dir.is_dir():
             return
         # 第一步：优先将既有 state.json 平滑迁入 state.db（保留 state.json.pre-wal.bak 备份）；
-        # 若两者皆在且 state.json 为回退旧版后写入的较新版本（D-31），留备份并安全合并迁入。
+        # 若两者皆在，走 D-31 三方对账与代次印章校验，识别回退旧版或外部修改并安全合并迁入。
         if not self.db_path.is_file() and self.json_path.is_file():
             self._migrate_json_if_needed(fresh=True)
         elif self.db_path.is_file() and self.json_path.is_file():
-            self._reimport_newer_json_if_needed()
+            self._reconcile_mirror_json()
 
         data = None
         moved = []
