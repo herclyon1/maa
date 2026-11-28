@@ -38,7 +38,32 @@ DAY="${1:-$(TZ=Asia/Shanghai date +%F)}"
 INTERVAL="${WATCH_INTERVAL:-120}"
 
 remote() {
+  ssh -n -o ConnectTimeout=10 -o BatchMode=yes "$USER_AT" "$1" 2>/dev/null | tr -d '\r'
+}
+
+remote_stdin() {
   ssh -o ConnectTimeout=10 -o BatchMode=yes "$USER_AT" "$1" 2>/dev/null | tr -d '\r'
+}
+
+# Same list as BUSY_PROCS in relay/ark_relay/core/config.py; test_host.py pins
+# them together. Feed the probe script over stdin so the Windows OpenSSH
+# cmd.exe /c command line holds strictly 2 double quotes (cmd /? strips outer
+# quotes once >2 appear, splitting C:\Program Files; see scripts/mac/lib/deploy-pkg.sh).
+# Walk ArkRelay\runtime\python (psutil) for exact full process names without
+# 25-column truncation (Client-Win64-Shipping.exe); empty process list or read
+# failure exits non-zero with empty stdout (fail-closed, never IDLE).
+probe_busy() {
+  remote_stdin "\"$PY_EXE\" -X utf8 - MAA.exe MaaEnd.exe Endfield.exe Client-Win64-Shipping.exe ok-ww.exe dnplayer.exe" <<'PY'
+import sys
+import psutil
+
+want = {n.lower() for n in sys.argv[1:]}
+names = [(p.info.get("name") or "").lower() for p in psutil.process_iter(["name"])]
+names = [n for n in names if n]
+if not names:
+    sys.exit(1)
+print("RUN" if any(n in want for n in names) else "IDLE")
+PY
 }
 
 if ! scp -q -o ConnectTimeout=10 "$HERE/windows/run-probe.py" \
@@ -88,10 +113,8 @@ while true; do
     fi
   done <<< "$out"
 
-  # Same list as BUSY_PROCS in relay/ark_relay/core/config.py; test_host.py pins
-  # them together. Walk ArkRelay\runtime\python (psutil) for exact full process names
-  # without 25-column truncation (Client-Win64-Shipping.exe); unreadable -> fail-closed (not IDLE).
-  busy=$(remote "\"$PY_EXE\" -X utf8 -c \"import psutil,sys; want={n.lower() for n in sys.argv[1:]}; print('RUN' if any((p.info.get('name') or '').lower() in want for p in psutil.process_iter(['name'])) else 'IDLE')\" MAA.exe MaaEnd.exe Endfield.exe Client-Win64-Shipping.exe ok-ww.exe dnplayer.exe")
+  # Check busy game processes via stdin probe (strictly 2 quotes for cmd.exe /c; fail-closed on empty/error).
+  busy=$(probe_busy)
   if [ "$busy" = "IDLE" ] && [ -n "$seen" ]; then
     idle=$((idle + 1))
     if [ "$idle" -ge 3 ]; then

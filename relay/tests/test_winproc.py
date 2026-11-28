@@ -7,17 +7,22 @@
 4. proc_io_bytes 读写字节汇总与不可读 fail-closed；
 5. procwatch._SnapshotSource 与 _start_process_watch 无 WMI 唤醒与干净取消；
 6. T18 回归：_start_process_watch 经历瞬态 UNKNOWN 恢复后线程存活且继续捕获新进程；
-7. T19 回归：dispatch_guard / pkg_deploy / switch / winrun 64 位 Win32 ctypes 原型声明与 fail-closed。
+7. T19 回归：dispatch_guard / pkg_deploy / switch / winrun 64 位 Win32 ctypes 原型声明与 fail-closed；
+8. B07/B08 回归：scripts/mac/watch-run.sh 经 stdin 探测（cmd.exe /c 严格 2 双引号 + 空进程表 fail-closed）。
 """
 from __future__ import annotations
 
 import ast
+import contextlib
 import ctypes
 from ctypes import wintypes
 import importlib.util
+import io
 import logging
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -634,6 +639,139 @@ def _part_t19_win32_ctypes_64bit_and_fail_closed():
           (5, False, wintypes.HANDLE))
 
 
+def _run_watch_probe(probe_code: str, targets: list[str], *, iter_return=None, iter_exc=None):
+    """在受控 psutil.process_iter 下执行 watch-run.sh 抽取出的 stdin 探测脚本，返回 (rc, stdout, exc_name)。"""
+    buf = io.StringIO()
+    patch_kw = {"side_effect": iter_exc} if iter_exc is not None else {"return_value": iter_return}
+    rc = 0
+    exc_name = ""
+    with mock.patch.object(sys, "argv", ["-", *targets]), \
+         mock.patch.object(winproc.psutil, "process_iter", **patch_kw), \
+         contextlib.redirect_stdout(buf):
+        try:
+            exec(compile(probe_code, "watch-run.sh:probe_busy", "exec"), {"__name__": "__main__"})
+        except SystemExit as e:
+            rc = e.code if isinstance(e.code, int) else (1 if e.code else 0)
+        except OSError as e:
+            rc = 1
+            exc_name = type(e).__name__
+    return rc, buf.getvalue(), exc_name
+
+
+def _part_b07_b08_watch_run_cmd_and_fail_closed():
+    """B07/B08 回归：watch-run.sh 经 stdin 执行探测（cmd.exe /c 严格 2 双引号）且空进程表/异常严格 fail-closed。"""
+    watch_path = ROOT / "scripts" / "mac" / "watch-run.sh"
+    txt = watch_path.read_text(encoding="utf-8")
+    check("B07 watch-run.sh: 零 tasklist 残留且走 stdin heredoc（非 -c 内联引号）",
+          ("tasklist" in txt.lower(), " -c " in txt.split("probe_busy()", 1)[-1].split("\n}\n", 1)[0], "<<'PY'" in txt),
+          (False, False, True))
+
+    m_py = re.search(r"^PY_EXE='([^']+)'$", txt, re.M)
+    require("B07 watch-run.sh: 解析到 PY_EXE 定义", m_py is not None)
+    py_exe = m_py.group(1)
+
+    m_probe = re.search(
+        r"""remote_stdin\s+"(\\"\$PY_EXE\\"\s+-X\s+utf8\s+-\s+[^"]+)"\s+<<'PY'\n(.*?)\nPY\n""",
+        txt,
+        re.S,
+    )
+    require("B07 watch-run.sh: 解析到 probe_busy 的 remote_stdin 命令行与 <<'PY' 脚本体", m_probe is not None)
+    raw_cmd_tpl = m_probe.group(1)
+    probe_code = m_probe.group(2)
+    expanded_cmd = raw_cmd_tpl.replace(r'\"', '"').replace("$PY_EXE", py_exe)
+
+    # B07: 传给 Windows OpenSSH cmd.exe /c 的命令行必须严格只有 2 个双引号，且完整包住含空格的 PY_EXE
+    check("B07 watch-run.sh: 远端 cmd.exe /c 命令行严格只有 2 个双引号",
+          expanded_cmd.count('"'), 2)
+    quoted_seg = expanded_cmd.split('"')[1]
+    check("B07 watch-run.sh: 唯二双引号严密包住 PY_EXE 且不含 cmd 特殊符",
+          (quoted_seg == py_exe, " " in quoted_seg, any(c in quoted_seg for c in "&<>()@^|")),
+          (True, True, False))
+    expected_targets = [
+        "MAA.exe", "MaaEnd.exe", "Endfield.exe",
+        "Client-Win64-Shipping.exe", "ok-ww.exe", "dnplayer.exe",
+    ]
+    tail_args = expanded_cmd.split(" -X utf8 - ", 1)[1].split()
+    check("B07 watch-run.sh: 探测参数涵盖全部 6 个 BUSY_PROCS 目标名", tail_args, expected_targets)
+
+    # 同步核验 bash（macOS 实测 /bin/bash 3.2）真实展开 probe_busy 传给 ssh 的命令行与 stdin
+    bash_bin = "/bin/bash" if Path("/bin/bash").exists() else shutil.which("bash")
+    if bash_bin:
+        r_syn = subprocess.run([bash_bin, "-n", str(watch_path)], capture_output=True, text=True, timeout=10)
+        check("B07 watch-run.sh: bash -n 语法检查通过", r_syn.returncode, 0)
+
+        m_fn = re.search(r"^(PY_EXE=.*?)^if ! scp ", txt, re.M | re.S)
+        require("B07 watch-run.sh: 抽取 PY_EXE + probe_busy 定义段", m_fn is not None)
+        harness = (
+            "set -uo pipefail\n"
+            "USER_AT='Administrator@127.0.0.1'\n"
+            "ssh() {\n"
+            "  local last=''\n"
+            "  for a in \"$@\"; do last=\"$a\"; done\n"
+            "  printf 'CMD=%s\\n' \"$last\"\n"
+            "  printf '===STDIN===\\n'\n"
+            "  cat\n"
+            "}\n"
+            f"{m_fn.group(1)}\n"
+            "probe_busy\n"
+        )
+        r_run = subprocess.run([bash_bin, "-c", harness], capture_output=True, text=True, timeout=10)
+        require("B07 watch-run.sh: bash 实跑 probe_busy 成功", r_run.returncode == 0, r_run.stderr)
+        cmd_part, stdin_part = r_run.stdout.split("===STDIN===\n", 1)
+        real_cmd = cmd_part.removeprefix("CMD=").rstrip("\n")
+        check("B07 watch-run.sh: bash 实跑传给 ssh 的远端命令严格 == 2 双引号且与预期一致",
+              (real_cmd.count('"'), real_cmd),
+              (2, expanded_cmd))
+        check("B07 watch-run.sh: bash 实跑经 stdin 送出的 Python 脚本与源码一致",
+              stdin_part.rstrip("\n"), probe_code)
+
+    # B08: 实测探测脚本在空进程表 / 全空进程名 / 枚举异常下严格 fail-closed（空输出 + 非零退出，绝不判 IDLE）
+    require("B08: psutil 在测试环境可用", winproc.psutil is not None)
+    rc_empty, out_empty, _ = _run_watch_probe(probe_code, expected_targets, iter_return=[])
+    check("B08 watch-run.sh: 空进程表 [] -> 非零退出且输出为空（绝不判 IDLE）",
+          (rc_empty != 0, out_empty), (True, ""))
+
+    rc_blank, out_blank, _ = _run_watch_probe(
+        probe_code, expected_targets,
+        iter_return=[_fake_proc_entry(1, ""), types.SimpleNamespace(info={"name": None})],
+    )
+    check("B08 watch-run.sh: 全空/None 进程名 -> 非零退出且输出为空（绝不判 IDLE）",
+          (rc_blank != 0, out_blank), (True, ""))
+
+    rc_err, out_err, exc_err = _run_watch_probe(
+        probe_code, expected_targets, iter_exc=OSError("CreateToolhelp32Snapshot failed"),
+    )
+    check("B08 watch-run.sh: process_iter 抛 OSError -> 非零退出且输出为空（绝不判 IDLE）",
+          (rc_err != 0, out_err, exc_err), (True, "", "OSError"))
+
+    # 正常非空进程表：无命中（含子串干扰项）-> IDLE；命中 25 字符长进程名（混排大小写）-> RUN
+    rc_idle, out_idle, _ = _run_watch_probe(
+        probe_code, expected_targets,
+        iter_return=[_fake_proc_entry(10, "explorer.exe"), _fake_proc_entry(20, "EpicMAA.exe")],
+    )
+    check("B08 watch-run.sh: 非空进程表且无目标命中 -> IDLE（不被子串误匹配）",
+          (rc_idle, out_idle.strip()), (0, "IDLE"))
+
+    rc_run, out_run, _ = _run_watch_probe(
+        probe_code, expected_targets,
+        iter_return=[_fake_proc_entry(10, "explorer.exe"), _fake_proc_entry(30, "client-win64-shipping.exe")],
+    )
+    check("B08 watch-run.sh: 命中 25 字符鸣潮进程名（大小写不敏感）-> RUN",
+          (rc_run, out_run.strip()), (0, "RUN"))
+
+    # 真实子进程 `python -X utf8 - <targets>` 经 stdin 执行端到端验证
+    r_sub = subprocess.run(
+        [sys.executable, "-X", "utf8", "-", *expected_targets],
+        input=probe_code,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    check("B07/B08 watch-run.sh: 真实 python -X utf8 - stdin 端到端执行成功",
+          (r_sub.returncode, r_sub.stdout.strip() in ("IDLE", "RUN")),
+          (0, True))
+
+
 if __name__ == "__main__":
     sys.exit(run_parts([
         _part_winproc_states_and_fail_closed,
@@ -643,4 +781,5 @@ if __name__ == "__main__":
         _part_procwatch_snapshot_no_wmi,
         _part_t18_procwatch_transient_unknown_recovery,
         _part_t19_win32_ctypes_64bit_and_fail_closed,
+        _part_b07_b08_watch_run_cmd_and_fail_closed,
     ]))
