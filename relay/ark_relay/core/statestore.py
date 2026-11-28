@@ -333,6 +333,7 @@ FIELDS: dict[str, dict[str, str]] = {
         "echo_farm": "正在刷的声骸 boss：{boss, name, weekly, until, started, started_s（到秒）, saved, restarts, restarted；按主词条刷时还有 target_stat, target_set, target_count 和 tick 写的 已出, 总捡, 未读出, 参考剩余分钟}",
         "pending": "还没推出去的失败告警：{脚本|账号: 记录}",
         "phone_seen": "手机指令去重用的消息 id 列表",
+        "phone_order": "手机配置类指令各目标键已执行的最新发出时刻（毫秒），防止跨通道或重启后旧指令覆写新设置",
         "phone_mark": "手机信箱读到的最新 ntfy 时间（unix 秒），下次开机据此算读不到的时段",
         "phone_blind": "手机信箱读不到的时段（关机超过 ntfy 12 小时缓存）：[{from, to, boot}]，最多留 10 段",
         "inbox_version": "待办清单处理到哪一版",

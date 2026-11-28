@@ -102,7 +102,8 @@ def _fetch(url: str, timeout: int = 20, attempts: int = 3) -> dict | None:
         urls.sort(key=lambda u: _netloc(u) != _last_good)
     doors = ([COS_DOOR] if cos is not None else []) + urls
     if not doors:
-        _log_inbox.warning("待办文件没配腾讯云 COS，且未开启 %s=1，不请求海外 GitHub 门", GITHUB_FALLBACK_ENV)
+        _log_inbox.debug("待办文件未配置腾讯云 COS 且未开启 %s=1，不请求海外备用源", GITHUB_FALLBACK_ENV)
+        _log_inbox.warning("待办文件没配腾讯云存储，也未开启海外备用开关，本次不拉取")
         return None
     errors: list[str] = []
     cos_not_found = False

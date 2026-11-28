@@ -217,6 +217,8 @@ def _start_phone_channel(svc, cfg, engine, notifier, log):
         box.cmd_cos = diag_cos(cfg)
     if hasattr(box, "_defer_cos_delete"):
         box._defer_cos_delete = True
+    if hasattr(box, "_defer_claim"):
+        box._defer_claim = True
     svc._mailbox = box
     clear_stop_pushed(cfg.state_dir)
 
@@ -278,6 +280,9 @@ def _start_phone_channel(svc, cfg, engine, notifier, log):
 
     def run_backlog(cmds) -> None:
         with push_state.held():
+            if hasattr(box, "dispatch_backlog"):
+                box.dispatch_backlog(cmds, run_phone_cmd, started=started, log=log)
+                return
             kept = boot_backlog(cmds, log, started)
             kept_ids = {id(b) for b in kept}
             for body in cmds:
@@ -304,7 +309,7 @@ def _start_phone_channel(svc, cfg, engine, notifier, log):
             try:
                 run_backlog(box.fetch())
             except Exception:
-                log.exception("开机补收手机离线积压指令出错，实时监听照常运行")
+                log.exception("开机补收手机离线积压指令没成功，实时通道照常运行")
             finally:
                 if hasattr(box, "_boot_async"):
                     box._boot_async = False

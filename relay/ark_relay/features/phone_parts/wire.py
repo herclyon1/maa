@@ -9,6 +9,7 @@ import gzip
 import hashlib
 import json
 import logging
+import re
 import threading
 import time
 import urllib.error
@@ -68,12 +69,49 @@ def cos_cmd_key(ts: "int | None", cmd_id: "str | None") -> str:
     return f"{COS_CMD_PREFIX}{ts}-{cid}.json"
 
 
+# 严格对齐 BLOCKER-02 协议的真实离线指令键名：cmd/<10位秒>-<13位毫秒>-<8位小写十六进制>.json
+_STRICT_COS_KEY_RE = re.compile(r"^cmd/(\d{10})-(\d{13})-[0-9a-f]{8}\.json$")
+# 带秒级时间戳前缀的兼容键名（如旧版或测试键 cmd/<秒>-<id>.json）
+_TS_PREFIX_COS_KEY_RE = re.compile(r"^cmd/(\d{9,11})-.+\.json$")
+
+
 def _is_safe_cos_cmd_key(key: str) -> bool:
     """仅接受严格位于 `cmd/` 单层目录下的 `.json` 对象键，拦截 `cmd/../` 等路径穿越键。"""
     if not isinstance(key, str) or not key.startswith(COS_CMD_PREFIX) or not key.endswith(".json"):
         return False
     rel = key[len(COS_CMD_PREFIX):]
     return len(rel) > len(".json") and "/" not in rel and "\\" not in rel and ".." not in rel
+
+
+def _cos_cmd_key_priority(key: str, now: float) -> "tuple[int, int, str]":
+    """给 COS `cmd/*.json` 键排出补收优先级，防止字典序靠前的匿名垃圾键（如 cmd/0...）把真指令挤出时间预算。
+
+    - 第 0 梯队：严格匹配 `<10位秒>-<13位毫秒>-<8位hex>.json` 且时间戳在 7 天有效期内的真实指令键；
+    - 第 1 梯队：带秒级时间戳前缀且在 7 天有效期内的兼容指令键；
+    - 第 2 梯队：超期或非规范命名的垃圾键（仍在剩余预算内顺手删净，绝不饿死真指令）。
+    """
+    m = _STRICT_COS_KEY_RE.match(key)
+    if m:
+        ts = int(m.group(1))
+        ms = int(m.group(2))
+        if ms // 1000 == ts and abs(now - ts) <= COS_CMD_MAX_AGE:
+            return (0, ts, key)
+    m2 = _TS_PREFIX_COS_KEY_RE.match(key)
+    if m2:
+        ts = int(m2.group(1))
+        if abs(now - ts) <= COS_CMD_MAX_AGE:
+            return (1, ts, key)
+    return (2, 0, key)
+
+
+def _reject_non_finite(token: str):
+    """严格拒绝标准 JSON 之外的 NaN / Infinity / -Infinity 数值字面量。"""
+    raise ValueError(f"非法非有限数字：{token}")
+
+
+def _loads_strict(raw: str):
+    """按 RFC 8259 严格解析 JSON，杜绝 NaN / ±Infinity 混入手机或云端指令正文。"""
+    return json.loads(raw, parse_constant=_reject_non_finite)
 
 
 def cos_action_max_age(action: str) -> int:
@@ -98,31 +136,31 @@ def pack(pin: str, body: dict, kind: str = "cmd", *, gz: bool = False, cmd_id: "
     if cmd_id:
         env["cmd_id"] = str(cmd_id)
     if gz:
-        raw = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+        raw = json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         env["gz"] = base64.b64encode(gzip.compress(raw.encode("utf-8"))).decode("ascii")
     else:
         env["body"] = body
-    return json.dumps(env, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(env, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
 def pack_chunks(pin: str, body: dict, kind: str, room: int) -> "list[str]":
     """当状态过大无法单条发出时，切成多条普通消息（共享 sid，带片号 i/n，便于手机端拼完整后再渲染）。"""
-    raw = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+    raw = json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     blob = base64.b64encode(gzip.compress(raw.encode("utf-8"))).decode("ascii")
     sid = hashlib.sha1(f"{time.time()}{len(blob)}".encode()).hexdigest()[:10]
     slices = [blob[i:i + room] for i in range(0, len(blob), room)] or [""]
     now = int(time.time())
     return [json.dumps({"v": 1, "kind": kind, "pin": pin, "ts": now,
                         "sid": sid, "i": i, "n": len(slices), "gzp": s},
-                       ensure_ascii=False, separators=(",", ":"))
+                       ensure_ascii=False, separators=(",", ":"), allow_nan=False)
             for i, s in enumerate(slices)]
 
 
 def unpack(pin: str, raw: str, *, now: "float | None" = None, max_age: int = MAX_AGE) -> "dict | None":
     """拆开信封并核验 PIN 与有效期（ntfy 通道默认 24 小时，COS cmd/* 通道传 7 天 COS_CMD_MAX_AGE）。"""
     try:
-        msg = json.loads(raw)
-    except (json.JSONDecodeError, TypeError):
+        msg = _loads_strict(raw)
+    except (json.JSONDecodeError, TypeError, ValueError):
         return None
     if not isinstance(msg, dict):
         return None
@@ -137,7 +175,7 @@ def unpack(pin: str, raw: str, *, now: "float | None" = None, max_age: int = MAX
         return None
     if "gz" in msg and "body" not in msg:
         try:
-            msg["body"] = json.loads(
+            msg["body"] = _loads_strict(
                 gzip.decompress(base64.b64decode(msg["gz"])).decode("utf-8"))
         except Exception:
             log.warning("信箱里那条消息解压失败，丢弃", exc_info=True)
@@ -148,8 +186,8 @@ def unpack(pin: str, raw: str, *, now: "float | None" = None, max_age: int = MAX
 def stale_cmd(pin: str, raw: str, *, now: "float | None" = None, max_age: int = MAX_AGE) -> bool:
     """判断一条匹配本机 PIN 的指令是否已超过当前通道有效期（超期后标已处理或清理，防止反复重读刷屏）。"""
     try:
-        msg = json.loads(raw)
-    except (json.JSONDecodeError, TypeError):
+        msg = _loads_strict(raw)
+    except (json.JSONDecodeError, TypeError, ValueError):
         return False
     if not isinstance(msg, dict) or str(msg.get("pin") or "") != pin or msg.get("kind") != "cmd":
         return False
@@ -325,8 +363,8 @@ def _inspect_cos_cmd(pin: str, raw: str, *, now: float) -> "tuple[dict | None, s
     返回 `(合法信封字典, "")` 或 `(None, 拒绝原因码)`；凡返回 None 的对象均永远不可能变合法，应立即清理出 COS。
     """
     try:
-        msg = json.loads(raw)
-    except (json.JSONDecodeError, TypeError):
+        msg = _loads_strict(raw)
+    except (json.JSONDecodeError, TypeError, ValueError):
         return None, "malformed_json"
     if not isinstance(msg, dict):
         return None, "not_object"
@@ -343,10 +381,10 @@ def _inspect_cos_cmd(pin: str, raw: str, *, now: float) -> "tuple[dict | None, s
         return None, "expired"
     if "gz" in msg and "body" not in msg:
         try:
-            msg["body"] = json.loads(
+            msg["body"] = _loads_strict(
                 gzip.decompress(base64.b64decode(msg["gz"])).decode("utf-8"))
         except Exception:
-            log.warning("COS 离线指令解压失败，丢弃并清理", exc_info=True)
+            log.warning("云端离线指令解压失败，已丢弃并清理", exc_info=True)
             return None, "bad_gz"
     body = msg.get("body")
     if not isinstance(body, dict):
@@ -358,6 +396,21 @@ def _inspect_cos_cmd(pin: str, raw: str, *, now: float) -> "tuple[dict | None, s
                  action or "?", limit / 3600, _bj(ts), age / 3600)
         return None, "expired"
     return msg, ""
+
+
+def _cos_sort_ts(body: "dict | None") -> int:
+    """按毫秒级发出时刻排列已补收指令（优先取与 sent 对齐的 13 位毫秒 cmd_id 前缀，否则用 sent * 1000）。"""
+    meta = (body or {}).get("_meta") or {}
+    sent = meta.get("sent")
+    if not isinstance(sent, int) or isinstance(sent, bool):
+        return 0
+    cid = str(meta.get("cmd_id") or "").strip()
+    head = cid.split("-", 1)[0] if "-" in cid else ""
+    if len(head) == 13 and head.isdigit():
+        ms = int(head)
+        if ms // 1000 == sent:
+            return ms
+    return sent * 1000
 
 
 def fetch_cos_cmds(
@@ -373,19 +426,25 @@ def fetch_cos_cmds(
     """从 COS 离线指令桶补收 `cmd/*.json`（配置 7 天、即时开跑 12 小时、跨通道按 cmd_id 去重）。
 
     - 路径穿越键（如 `cmd/../`）：直接忽略，绝不读也不删；
+    - 优先读取合法近期指令键，再清理匿名垃圾/超期键，避免低字典序垃圾把真指令挤出时间预算；
     - 已在 `seen` 里的重复指令：不返回执行，且立即 `DELETE` 清理云端残留；
-    - 畸形 JSON / 坏信封 / 错 PIN / 非 cmd / 已超期（7 天或 12 小时）：记日志后立即 `DELETE` 清理，避免垃圾堆积反复下载；
-    - 有效新指令：按时间先后顺序返回；`auto_delete=True` 时当场删掉，`False` 时由调用方执行完后调 `ack_cos_cmd` 删除；
+    - 畸形 JSON / 坏信封 / 错 PIN / 非 cmd / 已超期（7 天或 12 小时）：立即 `DELETE` 清理；
+      单轮错 PIN 仅在结尾汇总记 1 条纯中文 WARNING，防止匿名写入刷爆企微群；
+    - 有效新指令：按发出时刻升序返回；`auto_delete=True` 时当场删掉，`False` 时由调用方执行完后调 `ack_cos_cmd` 删除；
     - 单次调用受 `max_sec` 墙钟预算限制，防止异常堆积时无限阻塞开机或关机。
     """
     keys, err = cos_list(cos, COS_CMD_PREFIX, timeout)
     if keys is None:
         return [], [], err
-    obj_keys = sorted(k for k in keys if _is_safe_cos_cmd_key(k))
+    check_now = time.time() if now is None else now
+    obj_keys = sorted(
+        (k for k in keys if _is_safe_cos_cmd_key(k)),
+        key=lambda k: _cos_cmd_key_priority(k, check_now),
+    )
     out: list[dict] = []
     fresh: list[str] = []
+    bad_pin_count = 0
     deadline = (_monotonic() + max_sec) if (max_sec and max_sec > 0) else None
-    check_now = time.time() if now is None else now
     for idx, key in enumerate(obj_keys):
         if deadline is not None and _monotonic() >= deadline:
             log.info("本次 COS 离线指令补收达到 %.0f 秒预算上限（已处理 %d/%d 个），剩余留待下一轮巡检继续",
@@ -400,7 +459,8 @@ def fetch_cos_cmds(
         msg, bad_reason = _inspect_cos_cmd(pin, raw_msg, now=check_now)
         if msg is None:
             if bad_reason == "bad_pin":
-                log.warning("COS 离线指令对象 %s 的 PIN 不匹配，拒绝执行并立即清理", key)
+                bad_pin_count += 1
+                log.debug("云端离线指令对象 %s 口令不匹配，拒绝执行并立即清理", key)
             elif bad_reason != "expired":
                 log.info("COS 离线指令对象 %s 格式非法（%s），立即清理", key, bad_reason)
             if derr := cos_delete(cos, key, timeout):
@@ -419,7 +479,10 @@ def fetch_cos_cmds(
         if auto_delete:
             if derr := cos_delete(cos, key, timeout):
                 log.info("删除已补收 COS 离线指令 %s 没成（%s），已登记去重不会重跑", key, derr)
-    out.sort(key=lambda b: int(((b or {}).get("_meta") or {}).get("sent") or 0))
+    if bad_pin_count:
+        # 匿名只写桶允许外部写入，每轮最多汇总 1 条纯中文告警，杜绝错口令对象逐条刷群
+        log.warning("云端补收发现 %d 条口令不对的离线指令，已忽略并清理", bad_pin_count)
+    out.sort(key=_cos_sort_ts)
     return out, fresh, ""
 
 
@@ -467,7 +530,8 @@ class Quota:
         except FileNotFoundError:
             return {}
         except (OSError, ValueError) as exc:
-            log.warning("ntfy 每日计数账本读不出来（%s）：%s", path, exc)
+            log.debug("手机信箱每日计数账本读取失败（%s）：%s", path, exc)
+            log.warning("手机信箱每日计数账本读不出来，按空重新计数")
             return {}
         return data if isinstance(data, dict) else {}
 
@@ -479,7 +543,8 @@ class Quota:
             from ark_relay.core.config import atomic_write_text  # noqa: PLC0415
             atomic_write_text(path, json.dumps(data, ensure_ascii=False))
         except OSError as exc:
-            log.warning("ntfy 每日计数账本写不进去（%s）：%s", path, exc)
+            log.debug("手机信箱每日计数账本写入失败（%s）：%s", path, exc)
+            log.warning("手机信箱每日计数账本写不进去，本次用量未记账")
 
     def add(self, kind: str, n: int = 1) -> None:
         with self._lock:

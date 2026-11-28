@@ -32,7 +32,19 @@ if [ "${1:-}" = "--no-abort" ]; then
   shift
 fi
 BODY="${1:?用法: order-now.sh [--no-abort] '{\"action\":...}'}"
-"$MAC_PY" -c "import json,sys; json.loads(sys.argv[1])" "$BODY"
+"$MAC_PY" - "$BODY" <<'PY' || exit 1
+import json, sys
+
+def _no_nan(tok):
+    raise ValueError(f"非法非有限数字: {tok}")
+
+try:
+    obj = json.loads(sys.argv[1], parse_constant=_no_nan)
+except ValueError as exc:
+    sys.exit(f"✗ 指令 JSON 非法（含无效数字或格式错误，拒绝发送）：{exc}")
+if not isinstance(obj, dict):
+    sys.exit("✗ 指令正文必须是 JSON 对象")
+PY
 # A changing order without "confirmed": true is refused by the relay (commands.py, gate 2),
 # and that refusal goes to the group as 「📱 配置没改成」: on 10-10 04:16:12 a set_master sent
 # from here without it did exactly that. Refuse it here, before anything is sent. The list
@@ -41,7 +53,11 @@ RELAY_DIR="$(cd "$(dirname "$0")/../../relay" && pwd)"
 PYTHONPATH="$RELAY_DIR" "$MAC_PY" - "$BODY" <<'PY' || exit 1
 import json, sys
 from ark_relay.features.commands import MUTATING
-b = json.loads(sys.argv[1])
+
+def _no_nan(tok):
+    raise ValueError(f"非法非有限数字: {tok}")
+
+b = json.loads(sys.argv[1], parse_constant=_no_nan)
 if b.get("action") in MUTATING and not b.get("confirmed"):
     sys.exit(f'✗ {b["action"]} changes something and needs "confirmed": true; without it the relay '
              'refuses it and pushes 「📱 配置没改成」 to the group. Not sent.')
@@ -72,6 +88,10 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 META_OUT="$("$MAC_PY" - "$PIN" "$BODY" "$TMP_DIR/msg.json" <<'PY'
 import json, sys, time, uuid
 from pathlib import Path
+
+def _no_nan(tok):
+    raise ValueError(f"非法非有限数字: {tok}")
+
 ts_ms = time.time_ns() // 1_000_000
 ts = ts_ms // 1000
 cmd_id = f"{ts_ms}-{uuid.uuid4().hex[:8]}"
@@ -81,9 +101,9 @@ env = {
     "pin": sys.argv[1],
     "ts": ts,
     "cmd_id": cmd_id,
-    "body": json.loads(sys.argv[2]),
+    "body": json.loads(sys.argv[2], parse_constant=_no_nan),
 }
-raw = json.dumps(env, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+raw = json.dumps(env, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
 Path(sys.argv[3]).write_bytes(raw)
 print(f"{ts} {cmd_id} cmd/{ts}-{cmd_id}.json")
 PY
@@ -100,7 +120,7 @@ unset _TS
 PID_NTFY=$!
 
 (
-  c="$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' \
+  c="$(curl -s --max-time 10 -o "$TMP_DIR/cos.body" -w '%{http_code}' \
     -X PUT \
     -H "Content-Type: application/json" \
     -H "x-cos-forbid-overwrite: true" \
@@ -120,8 +140,35 @@ if [[ "$ntfy_code" =~ ^2[0-9][0-9]$ ]]; then
   ntfy_ok=1
 fi
 cos_ok=0
-if [[ "$cos_code" =~ ^2[0-9][0-9]$ || "$cos_code" == "409" ]]; then
+if [[ "$cos_code" =~ ^2[0-9][0-9]$ ]]; then
   cos_ok=1
+elif [ "$cos_code" = "409" ]; then
+  # 严格校验 409 响应体：仅认 x-cos-forbid-overwrite 触发的覆盖冲突码，拒绝 OperationAborted/PathConflict/空响应体
+  if "$MAC_PY" - "$TMP_DIR/cos.body" <<'PY'
+import json, re, sys
+from pathlib import Path
+
+CODES = {"FileAlreadyExists", "ObjectAlreadyExists", "KeyAlreadyExists", "ForbidOverwrite"}
+p = Path(sys.argv[1])
+raw = p.read_bytes().decode("utf-8", "replace").strip() if p.is_file() else ""
+ok = False
+if raw:
+    m = re.search(r"<Code>(.*?)</Code>", raw, re.S)
+    if m:
+        ok = m.group(1).strip() in CODES
+    else:
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict):
+            code = obj.get("code") if isinstance(obj.get("code"), str) else obj.get("Code")
+            ok = isinstance(code, str) and code.strip() in CODES
+sys.exit(0 if ok else 1)
+PY
+  then
+    cos_ok=1
+  fi
 fi
 
 if [ "$ntfy_ok" = 0 ] && [ "$cos_ok" = 0 ]; then
@@ -144,6 +191,7 @@ fi
 abort_wait="$("$MAC_PY" -c 'import json,sys; b=json.loads(sys.argv[1]); a=b.get("action"); print("8" if a=="skip_shutdown" and not b.get("off") and b.get("on") is not False else ("5" if a=="alarm_hold" and b.get("on") and not b.get("off") else ""))' "$BODY")"
 if [ -n "$abort_wait" ]; then
   sleep "$abort_wait"
+  # shellcheck disable=SC2016
   out="$("$(dirname "$0")/winps.sh" 'shutdown /a 2>$null; "exit=$LASTEXITCODE"' 2>&1 | tr -d '\r' | grep -o 'exit=[0-9]*' | tail -1)"
   case "$out" in
     exit=0)    echo "▶ 机器正在关机倒数，已当场叫停（shutdown /a）" ;;
