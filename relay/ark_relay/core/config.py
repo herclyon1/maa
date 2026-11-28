@@ -181,6 +181,10 @@ class Config:
     # The Wuthering Waves and Arknights banners need no token at all, see
     # banners.py.
     skland_token: str = field(default_factory=lambda: _env("SKLAND_TOKEN"))
+    # 库街区（鸣潮官方国内小组件）可选凭证：用于早班鸣潮活跃度与结晶波片只读交叉核验；
+    # 未配置时保持空串，100% 优雅回落至 OK-WW 日志判定，零副作用。
+    kurobbs_did: str = field(default_factory=lambda: _env("KUROBBS_DID"))
+    kurobbs_token: str = field(default_factory=lambda: _env("KUROBBS_TOKEN"))
 
     # Push channels. Empty string = channel disabled.
     serverchan_key: str = field(default_factory=lambda: _env("SERVERCHAN_KEY"))

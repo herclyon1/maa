@@ -1597,8 +1597,12 @@ class ShutdownExecutionFSM(StateMachine):
 
     def on_enter_retrying(self) -> None:
         self.eng._last_wait_note = ""
-        from ark_relay.features import collect_retry  # noqa: PLC0415
-        self._retry_ran = bool(collect_retry.maybe_run(self.eng, self.now))
+        try:
+            from ark_relay.features import collect_retry  # noqa: PLC0415
+            self._retry_ran = bool(collect_retry.maybe_run(self.eng, self.now))
+        except Exception:
+            log.exception("关机前采集补跑步骤异常，跳过本次补跑继续关机流程")
+            self._retry_ran = False
 
     def on_enter_retry_deferred(self) -> None:
         log.info("补跑刚做完，这一轮关机判断从头再来")

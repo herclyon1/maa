@@ -2271,7 +2271,6 @@ def _part_procwatch_drop():  # noqa: C901
 def _part_wmi_listener():
     """_ProcessWatch 与真实 errwatch 联调：恢复报群、10 分钟长时故障、停机未恢复与自发关机不误报。"""
     import logging
-    import tempfile
     import time
     from datetime import datetime
 
@@ -2329,7 +2328,7 @@ def _part_wmi_listener():
             return []
 
     def setup(name):
-        state = Path(tempfile.mkdtemp(prefix="procwatch-listener-"))
+        state = tmpdir("procwatch-listener-")
         rec, pushes = Records(), Pushes()
         lg = logging.getLogger(f"ark.test_wmi_listener.{name}")
         lg.propagate = False

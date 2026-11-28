@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import re
+import ssl
 import time
 import urllib.error
 import urllib.request
@@ -353,36 +354,70 @@ def parse_activity_bulletin(cid: str, title: str, body_html_or_text: str,
 
 
 def _transient(exc: BaseException) -> bool:
-    """值得重试的失败：网络抖动、超时、连接断开、读到一半、服务器 5xx。
+    """值得重试的失败：网络抖动、超时、TLS 握手异常、连接断开、读到一半、服务器 5xx。
 
     4xx（地址不对、被拒）与海外域名拦截（ForbiddenOverseasError）重试也没用，
     直接放弃；解析错（不是网络问题）也不重试。"""
+    from ark_relay.features.needtable import ForbiddenOverseasError  # noqa: PLC0415
+
+    if isinstance(exc, ForbiddenOverseasError):
+        return False
     if isinstance(exc, urllib.error.HTTPError):
         return exc.code >= 500
-    return isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError,
+    return isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError, ssl.SSLError,
                             http.client.IncompleteRead, http.client.RemoteDisconnected))
 
 
 def _http_text(url: str, timeout: float = 12.0, *, attempts: int = NEWS_HTTP_ATTEMPTS,
                sleep=time.sleep) -> str:
     """GET 一个方舟官网活动公告网址，统一经国内域名白名单与逐跳防跳转护栏，返回正文文字；
-    网络类失败按 NEWS_HTTP_BACKOFF_S 等一等再试，一共最多 attempts 次，最后一次还失败
-    就把那次的错误原样抛出去（调用方会记日志）。"""
+    网络类失败通过 tenacity 按 NEWS_HTTP_BACKOFF_S 退避重试，一共最多 attempts 次，
+    绝不重试 4xx 与境外域名拦截，最后一次仍失败则原样抛出。"""
     from ark_relay.features.needtable import open_domestic_url  # noqa: PLC0415
 
     tries = max(1, int(attempts))
-    for n in range(1, tries + 1):
+
+    def _once() -> str:
         req = urllib.request.Request(url, headers={"User-Agent": _UA_BROWSER})
-        try:
-            with open_domestic_url(req, timeout=timeout, opener=urllib.request.urlopen) as resp:
-                return resp.read().decode("utf-8", errors="replace")
-        except Exception as exc:  # 是否重试由 _transient 判断，其余原样抛出
-            if n >= tries or not _transient(exc):
-                raise
-            wait = NEWS_HTTP_BACKOFF_S[min(n - 1, len(NEWS_HTTP_BACKOFF_S) - 1)]
-            log.info("方舟官网 %s 第 %d 次没拉到（%s），%.0f 秒后再试", url, n, type(exc).__name__, wait)
-            sleep(wait)
-    raise AssertionError("unreachable")  # 上面的循环要么 return 要么 raise
+        with open_domestic_url(req, timeout=timeout, opener=urllib.request.urlopen) as resp:
+            return resp.read().decode("utf-8", errors="replace")
+
+    try:
+        from tenacity import Retrying, retry_if_exception, stop_after_attempt  # noqa: PLC0415
+    except ImportError:
+        Retrying = None  # type: ignore[assignment]
+        retry_if_exception = stop_after_attempt = None  # type: ignore[assignment]
+    if Retrying is None:
+        for n in range(1, tries + 1):
+            try:
+                return _once()
+            except Exception as exc:  # 是否重试由 _transient 判断，其余原样抛出
+                if n >= tries or not _transient(exc):
+                    raise
+                wait = NEWS_HTTP_BACKOFF_S[min(n - 1, len(NEWS_HTTP_BACKOFF_S) - 1)]
+                log.info("方舟官网 %s 第 %d 次没拉到（%s），%.0f 秒后再试", url, n, type(exc).__name__, wait)
+                sleep(wait)
+        raise AssertionError("unreachable")
+
+    def _backoff(retry_state) -> float:
+        idx = max(0, min(retry_state.attempt_number - 1, len(NEWS_HTTP_BACKOFF_S) - 1))
+        return float(NEWS_HTTP_BACKOFF_S[idx])
+
+    def _before_sleep(retry_state) -> None:
+        exc = retry_state.outcome.exception() if retry_state.outcome else None
+        wait = retry_state.next_action.sleep if retry_state.next_action else 0.0
+        log.info("方舟官网 %s 第 %d 次没拉到（%s），%.0f 秒后再试",
+                 url, retry_state.attempt_number, type(exc).__name__ if exc else "Error", wait)
+
+    retrying = Retrying(
+        stop=stop_after_attempt(tries),
+        wait=_backoff,
+        retry=retry_if_exception(_transient),
+        before_sleep=_before_sleep,
+        sleep=sleep,
+        reraise=True,
+    )
+    return retrying(_once)
 
 
 def _fetch_post_body(get, cid: str, post_text=None) -> str:

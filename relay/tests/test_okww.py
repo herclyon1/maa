@@ -65,7 +65,6 @@ def _part_okww_alive_cache():
     """OK-WW's python check on a phone publish: cached, and never asked by the stop push."""
     import contextlib
     import subprocess
-    import tempfile
     import types
 
     from ark_relay.features import phone, redbutton, snapshot
@@ -89,7 +88,7 @@ def _part_okww_alive_cache():
             return True
 
     def tmp():
-        return tempfile.mkdtemp()
+        return str(tmpdir())
 
     cfg = types.SimpleNamespace(automas_dir=tmp(), maaend_dir=tmp(), okww_dir=tmp(), state_dir=tmp())
     saved = (redbutton._okww_python_alive, subprocess.run, dict(CACHE))
@@ -5602,8 +5601,7 @@ def _part_okww_weekly_entry_paths():  # noqa: C901
     check("level, 开启挑战; no 确认/取消", entered(t), ["level", "start"])
 
     print("\n[echo farm on the weekly config (no-claim flag): upstream's click_solo_challenge runs, tick and all]")
-    import tempfile
-    flag = Path(tempfile.mkdtemp(prefix="ark-entry-")) / "ark-okww-farm.no-claim"
+    flag = tmpdir("ark-entry-") / "ark-okww-farm.no-claim"
     flag.write_text("")
     real_flag, ns["NO_CLAIM"] = ns["NO_CLAIM"], str(flag)
     try:

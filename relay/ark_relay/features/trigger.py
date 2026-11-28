@@ -315,8 +315,9 @@ def hand_started_at(tasks: list[Task], when: datetime, state_dir, task_id: str =
 
     task_id：调用方知道这次尝试属于哪个 AUTO-MAS 任务时给出；在 tasks 里找到它就只按它判，
     旁边同时开着的别的任务不再牵连（D-50）。找不到时退回上面的保守判法。"""
-    if str(task_id or "").strip():
-        mine = [t for t in tasks if _same_task(t.id, task_id)]
+    tid = str(task_id or "").strip()
+    if tid:
+        mine = [t for t in tasks if _same_task(t.id, tid)]
         if mine:
             t = mine[-1]
             return t if hand_started_task(t, state_dir, tasks) else None

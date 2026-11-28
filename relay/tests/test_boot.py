@@ -385,7 +385,6 @@ def _part_boot_restore_recovered():
     """boot_stages._stage_reenable_maaend: a narrowed MaaEnd master left over from the
 last session and put back at boot is a fault the relay got over by itself.
     """
-    import tempfile
     import time
     from datetime import datetime
 
@@ -409,7 +408,7 @@ last session and put back at boot is a fault the relay got over by itself.
 
     def run(restore_master, try_restore):
         """One pass of the stage with the two restores faked; (records, pushes, state dir)."""
-        state = Path(tempfile.mkdtemp(prefix="boot-restore-"))
+        state = tmpdir("boot-restore-")
         rec, pushes = Records(), _Pushes()
         lg = logging.getLogger(f"ark.test_boot_restore.{id(rec)}")
         lg.propagate = False
@@ -555,7 +554,6 @@ def _part_keeper_exit():  # noqa: C901
     """The AUTO-MAS keeper: an exit while the machine goes down is INFO with its reason; any other exit is decided by whether the backend comes back.
     """
     import subprocess
-    import tempfile
     import time
     from datetime import datetime
 
@@ -740,7 +738,7 @@ def _part_keeper_exit():  # noqa: C901
         log.propagate = False
         log.setLevel(logging.DEBUG)
         log.addHandler(rec)
-        rec.state, rec.pushes = Path(tempfile.mkdtemp(prefix="keeper-exit-")), _Pushes()
+        rec.state, rec.pushes = tmpdir("keeper-exit-"), _Pushes()
         rec.errwatch = errwatch.ErrorKindAlert(rec.pushes, state_dir=rec.state, known={}, pace=0, retry=(0.05,))
         log.addHandler(rec.errwatch)
         automas_procs._automas_handle = lambda: handle

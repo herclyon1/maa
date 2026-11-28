@@ -567,7 +567,6 @@ def _part_evidence_archive():  # noqa: C901
 
     import logging
     import os
-    import tempfile
     from datetime import datetime, timedelta
     from types import SimpleNamespace
 
@@ -585,7 +584,7 @@ def _part_evidence_archive():  # noqa: C901
     def _run_check(started, files, ew=None):
         """Records _warn_if_evidence_stale logs for debug logs {name: mtime}, captured from INFO up.
         """
-        d = pathlib.Path(tempfile.mkdtemp(prefix="arktest-stale-"))
+        d = tmpdir("arktest-stale-")
         for name, mtime in files.items():
             f = d / name
             f.write_text("x", encoding="utf-8")
@@ -1213,7 +1212,6 @@ def _part_evidence_saved_count():
 
 def _part_evidence_sources_unreachable():
     """The upstream-source check says why it could not fetch, and when it tries again."""
-    import tempfile
     import types
     import urllib.error
     import urllib.request
@@ -1231,7 +1229,7 @@ def _part_evidence_sources_unreachable():
     saved, urllib.request.urlopen = urllib.request.urlopen, down
     try:
         log = _Log()
-        boot_stages._stage_evidence_sources(types.SimpleNamespace(state_dir=Path(tempfile.mkdtemp())), None, log)
+        boot_stages._stage_evidence_sources(types.SimpleNamespace(state_dir=tmpdir()), None, log)
     finally:
         urllib.request.urlopen = saved
     line = next((ln for ln in log.lines if ln.startswith("上游导出代码核对")), "")
@@ -2387,10 +2385,6 @@ def _part_self_attrs_main():  # noqa: C901
         "RelayLogHandler": {
             # logging.handlers.RotatingFileHandler (logfile.py doRollover)
             "stream", "_open", "backupCount", "baseFilename", "delay", "rotate",
-        },
-        "_WordsOut": {
-            # ast.NodeTransformer (okww_overlay.py, the shape of an OK-WW method)
-            "generic_visit",
         },
     }
 

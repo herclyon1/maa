@@ -198,8 +198,13 @@ check("今天每次开机 AUTO-MAS 都自己起来了（没等到要杀重拉）
 print("\n=== 6. 会让机器整夜不关的一次性开关 ===")
 # 「下次跑完不关机」 is spent at the next queue run's shutdown and never expires, so it is checked before signing off.
 try:
-    _st = json.loads(Path(r"C:\ProgramData\ark-relay\state\state.json").read_text(encoding="utf-8"))
-    _modes = _st.get("modes") or {}
+    _state_dir = Path(r"C:\ProgramData\ark-relay\state")
+    try:
+        from ark_relay.core import statestore as _ss
+        _modes = _ss.StateStore(_state_dir, read_only=True).section("modes")
+    except ImportError:
+        _st = json.loads((_state_dir / "state.json").read_text(encoding="utf-8"))
+        _modes = _st.get("modes") or {}
     check("「下次跑完不关机」没留着", not _modes.get("skip_next_shutdown"),
           "留着！下一趟早班/晚班跑完不会关机，机器开到再下一趟跑完——不想要就趁还没用上用手机页或 order.sh 撤回")
     check("调试模式没留着", not _modes.get("debug_until"),
@@ -208,7 +213,7 @@ try:
     check("故障留机锁没留着", not _ah,
           f"留着，到 {_ah.get('until') if isinstance(_ah, dict) else _ah}——未修完故障期间不关机")
 except Exception as _exc:  # noqa: BLE001
-    check("读得到 state.json 的 modes", False, f"{type(_exc).__name__}: {_exc}")
+    check("读得到状态库里的 modes", False, f"{type(_exc).__name__}: {_exc}")
 # A test window left open turns the user's own manual runs into 「test, not
 # counted」 in the daily report (run-one.sh --test / test-off, 2026-09-14).
 try:

@@ -31,13 +31,44 @@ _monotonic = time.monotonic
 log = logging.getLogger("ark.watch")
 
 
+def _watchdog(path: str, wake: threading.Event) -> bool:
+    """使用 watchdog.observers.Observer 跨平台递归监听目录变更（Windows ReadDirectoryChangesW / macOS FSEvents）。"""
+    if not os.path.isdir(path):
+        return False
+    from watchdog.events import FileSystemEventHandler  # noqa: PLC0415
+    from watchdog.observers import Observer  # noqa: PLC0415
+
+    class _WakeHandler(FileSystemEventHandler):
+        def __init__(self, ev: threading.Event) -> None:
+            self._wake = ev
+
+        def on_any_event(self, _event) -> None:
+            self._wake.set()
+
+    observer = Observer()
+    observer.daemon = True
+    observer.schedule(_WakeHandler(wake), path, recursive=True)
+    observer.start()
+    return True
+
+
 def start(path, wake: threading.Event) -> bool:
     """Set `wake` whenever `path` changes. True when a watcher is live."""
+    target = str(path)
+    if not os.path.isdir(target):
+        return False
+    try:
+        if _watchdog(target, wake):
+            return True
+    except ImportError:
+        pass
+    except Exception:
+        log.debug("watchdog 目录监听启动失败，退回原生目录监听", exc_info=True)
     try:
         if config.IS_WINDOWS:
-            return _windows(str(path), wake)
+            return _windows(target, wake)
         if hasattr(select, "kqueue"):
-            return _kqueue(str(path), wake)
+            return _kqueue(target, wake)
     except Exception:
         log.exception("目录监听启动失败，退回定时扫描")
     return False

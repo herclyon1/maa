@@ -27,7 +27,7 @@ Shared parts live in `ark_relay/core/`, feature modules live flat in `ark_relay/
 | `automas_keeper.py` | 主循环唤醒、历史目录监听、跨零点恢复与历史日志补传、AUTO-MAS 后端保活与补丁维护（`automas_files/`） |
 | `procwatch.py` | Win32 原生程序启动监听（`winproc` 快照差量）、掉线诊断与系统关机事件（1074 / 1075 `EvtSubscribe`）拦截 |
 | `config.py` | 环境变量与路径配置读取、原子落盘工具、队列名归一 |
-| `statestore.py` | 唯一状态档案 `state/state.json`、`relay.log` 大小轮转与跨卷读取、每日技术日志 `tech/<day>.md` |
+| `statestore.py` | 唯一状态档案（SQLite WAL 主库 + `state/state.json` 三方镜像防回滚，支持只读校验）、`relay.log` 大小轮转与跨卷读取、每日技术日志 `tech/<day>.md` |
 | `ledger.py` | 运行账本（`State`）、各游戏记录行转换、失败消息与日报正文拼装 |
 | `summary.py` | 摘要文案整理（含可选补充行） |
 | `collector.py` | 扫描 AUTO-MAS 的 `history` 目录、汇总各游戏日志解析器与 HTTP 读取辅助 |
@@ -51,7 +51,7 @@ Shared parts live in `ark_relay/core/`, feature modules live flat in `ark_relay/
 | `wuwa.py` | 鸣潮卡池、版本资讯海报读图与历史台账核对 |
 | `echofarm.py` | 鸣潮 4C 声骸定时刷取与配置自动还原 |
 | `essence.py` | 终末地基质刷取目标集齐后自动切刷垫子模式并入队好友微信提醒 |
-| `evidence.py` | 运行故障证据包打包上传与每日完整日志备份上传 |
+| `evidence.py` | 运行故障证据包打包与腾讯云 COS 直传（零第三方临时图床）及每日完整日志备份上传 |
 | `task_shots.py` | 终末地每个子任务结束时的桌面截图留档 |
 | `gameupdate.py` | 队列后游戏客户端更新调度与终末地母本开关核对 |
 | `gameupdate_games.py` | 三游戏客户端启动器更新动作实现 |
@@ -67,15 +67,15 @@ Shared parts live in `ark_relay/core/`, feature modules live flat in `ark_relay/
 | `modes.py` | 调试模式与「下次跑完不关机」开关读写 |
 | `hardlock.py` | 硬锁（11-26 用户令）：锁着不派发、不补跑、不收信箱指令（调试模式除外）、不自更新；定时开机按设计关机；只有两步合格的解锁记录才解除 |
 | `needtable.py` | App 库存页最新六星满练需求表重算与上传 |
-| `okww_overlay.py` | 鸣潮 `ok_tasks/` 扩展补丁安装与上游源码锚点核对（`okww_files/`） |
-| `phone.py` | 手机遥控状态组装、信箱长连接与命令队列、开机 `queue/config.json` 收件、COS 与 ntfy 同步、心跳与月卡提醒 |
+| `okww_overlay.py` | 鸣潮 `ok_tasks/` 单文件原子组装补丁（源自 `okww_files/parts/`）与上游结构契约＋参数签名探针核对 |
+| `phone.py` | 手机遥控总入口，委托 `phone_parts/`（`wire` / `inbox` / `channel` / `order_ledger` / `heartbeat` / `mas_options` / `monthcard`）完成 COS 优先命中即止收件、COS `cmd/*` 离线补收与跨重启指令序防覆盖、ntfy 长连接与月卡提醒 |
 | `resources.py` | 手机页森空岛会话与当日运行次数统计 |
 | `commands.py` | 远端命令白名单、参数校验与结构化回滚保护 |
 | `redbutton.py` | 紧急停止按钮（estop）执行与 AUTO-MAS 接口调用封装 |
 | `snapshot.py` | 手机端展示用的全量脚本与队列配置快照 |
 | `preupdate.py` | 开机窗口预更新总控、AUTO-MAS 自更新与鸣潮 OK-WW 脚本更新及依赖补齐 |
 | `report.py` | 每日战报汇总发送与各代码版本战绩计分板 |
-| `runwatch.py` | 在跑任务超时巡查与整条队列超时告警 |
+| `runwatch.py` | 在跑任务超时巡查与整条队列超时告警（含状态库故障防刷屏保护） |
 | `collect_watch.py` | 实时盯 MaaEnd 框架日志记录采集路线成败并驱动截图与看门狗 |
 | `display_wake.py` | 启动器拉起终末地期间定时唤醒显示器防止黑屏卡窗 |
 | `maa_start_watchdog.py` | 明日方舟开游戏卡死 5 分钟看门狗 |
@@ -85,7 +85,7 @@ Shared parts live in `ark_relay/core/`, feature modules live flat in `ark_relay/
 | `selfcheck.py` | 开机 12 项自检、早晚班收工体检、运行输入留档与发版前误报回放闸 |
 | `machinecheck.py` | 部署后上机自动核对注册与触发框架（核对项见 machinechecks） |
 | `selfupdate.py` | 按 `relay/manifest.json` 比对哈希自更新代码 |
-| `shutdown.py` | 早晚班收工自动关机判定与关机被取消告警 |
+| `shutdown.py` | 早晚班收工自动关机显式有限状态机（`ShutdownFSM` / `ShutdownExecutionFSM`）与系统事件 1075 取消关机群报 |
 | `collector_maa.py` | 明日方舟 MAA 运行日志与掉落解析 |
 | `collector_maaend.py` | 终末地 MaaEnd 历史日志与框架日志任务轨迹解析 |
 | `outcome.py` | 运行结果逐项核对、鸣潮中英文日志归一与游戏日志未知报错拦截 |
@@ -117,7 +117,7 @@ the TCP layer at all.
 |---|---|
 | boot / shutdown supervision | GitHub Actions reads Tailscale `lastSeen`. tailscaled connecting at boot and dropping at shutdown is a signal the machine already sends |
 | heartbeat timeout alarm | none - by the 2026-08-18 decision there is no periodic heartbeat, only those two events plus scheduled checks |
-| command queue from the phone | the inbox: edit `queue/config.json` in this repo, the machine fetches it at boot |
+| command queue from the phone | COS 离线指令桶（`cmd/*` 持久化防丢）+ 仓库 `queue/config.json` 经 COS 优先命中即止收件，辅以 ntfy 实时通道 |
 | collect, judge, push | local mode already did this |
 | status web page | reports and alarms go to WeChat; the rest is the GitHub web UI |
 

@@ -327,9 +327,12 @@ def _enabled_via_backend(name: str, enabled: bool) -> tuple[bool, str] | None:
         return False, (f"队列「{name}」定时{word}没改：调度程序{_no_answer(exc, QUEUE_READ_TIMEOUT_S)}"
                        "；它开着时改文件，会被它用自己记着的那份盖回去")
     qid = next((k for k, q in have.items()
-                if (q.get("Info") or {}).get("Name") == name), None)
+                if isinstance(q, dict) and (q.get("Info") or {}).get("Name") == name), None)
     if qid is None:
-        listed = "、".join(str((q.get("Info") or {}).get("Name") or "") for q in have.values())
+        listed = "、".join(
+            str((q.get("Info") or {}).get("Name") or "")
+            for q in have.values() if isinstance(q, dict)
+        )
         return False, f"没有叫「{name}」的队列（现有：{listed}）"
     if bool((have[qid].get("Info") or {}).get("TimeEnabled")) == enabled:
         return True, "已经是这个状态，无需改动"
@@ -431,12 +434,19 @@ def apply(automas_dir: Path, name: str, enabled: bool | None = None,
 
     stamp = datetime.now(tz=SERVER_TZ)
     backup = path.with_suffix(f".bak-{stamp:%Y%m%d-%H%M%S}{path.suffix}")
-    shutil.copy2(path, backup)
+    try:
+        shutil.copy2(path, backup)
+    except OSError as exc:
+        log.warning("备份 %s 失败：%s: %s", path.name, type(exc).__name__, exc)
+        return False, f"备份 {path.name} 失败，已放弃改动（{_why_zh(exc, file_op=True)}）"
     try:
         atomic_write_text(path, updated)
     except OSError as exc:
         log.warning("写入 %s 失败，已回滚：%s: %s", path.name, type(exc).__name__, exc)
-        shutil.copy2(backup, path)
+        try:
+            shutil.copy2(backup, path)
+        except OSError as rb_exc:
+            log.warning("回滚 %s 失败：%s: %s", path.name, type(rb_exc).__name__, rb_exc)
         return False, f"写入失败，已回滚（{_why_zh(exc, file_op=True)}）"
     # 写成功之后才清旧备份（写失败要回滚时一份都不动），刚留的这份一定在保留之列。
     if dropped := _prune_backups(path):

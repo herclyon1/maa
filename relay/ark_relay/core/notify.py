@@ -802,6 +802,14 @@ def call(fn, what: str, limit: float, *, detail: str = "", clock=None, sleep=Non
 _REAL_URLOPEN = urllib.request.urlopen
 
 
+def is_real_urlopen(fn) -> bool:
+    """判断 opener 是否为标准库原版 urllib.request.urlopen（即使在单测替换后才首次导入本模块也不误认桩函数）。"""
+    return (
+        getattr(fn, "__module__", "") == "urllib.request"
+        and getattr(fn, "__qualname__", "") == "urlopen"
+    )
+
+
 def _pinned_create(pin_host: str, pin_ip: str):
     def create(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None):
         host, port = address
@@ -891,7 +899,7 @@ def resolve_ips(url: str) -> list[str]:
 def next_cdn_ip(url: str, tried_ips: set[str], peer_ip: str, pin_ip: str, *,
                 opener=None, resolve=None) -> str:
     """Record a failed edge IP in `tried_ips` and return another resolved IP, else ''."""
-    if opener is not None and opener is not _REAL_URLOPEN:
+    if opener is not None and not is_real_urlopen(opener):
         return ""
     ips = (resolve or resolve_ips)(url)
     if len(ips) < 2:
@@ -915,7 +923,7 @@ def open_pinned(req: urllib.request.Request, timeout: float,
     `handlers` 可附带额外 urllib 处理器（如防海外重定向护栏），仅在实网请求（未替换 urlopen）时挂载。
     """
     base = opener or urllib.request.urlopen
-    if base is not _REAL_URLOPEN:
+    if not is_real_urlopen(base):
         return base(req, timeout=timeout)
     if not pin_ip:
         if handlers:

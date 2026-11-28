@@ -748,8 +748,7 @@ def _part_banners():  # noqa: C901
         check("2019 官网写 04:00、PRTS 写 03:59", by["银灰色的荣耀"].check, "结束 官网 2019-05-30 04:00 / PRTS 2019-05-30 03:59")
         check("复刻节标出来", [n for n, h in by.items() if h.rerun], ["不羁逆流"])
         check("PRTS 的其余行照样在（来源只写 PRTS）", len(hist) - len(off), 164 - (len(off) - 2))
-        import tempfile
-        sd = Path(tempfile.mkdtemp())
+        sd = tmpdir()
         asked: list = []
 
         def counted(u):
@@ -762,7 +761,7 @@ def _part_banners():  # noqa: C901
         n1 = len([u for u in asked if "/api/news" not in u])
         _b.update_arknights_history(sd, counted, parse_arknights(wt), budget=1000, max_pages=len(order))
         check("方舟往期记账：第二次不再取帖子正文", len([u for u in asked if "/api/news" not in u]) - n1, 0)
-        sd2 = Path(tempfile.mkdtemp())
+        sd2 = tmpdir()
         (sd2 / "banners").mkdir(parents=True)
         old_cache = {f"{_b._AK_NEWS}/{c}": _b._ak_article_text(h) for c, h in arts.items()}
         (sd2 / "banners" / "ak-posts.json").write_text(json.dumps(old_cache, ensure_ascii=False), encoding="utf-8")
@@ -1217,8 +1216,7 @@ def _part_banners():  # noqa: C901
         check("每段都有起止、开始早于结束", [h["ver"] for h in hist if not (h["start"] and h["start"] < h["end"])], [])
         check("版本依次排好，没有哪一版缺第一期（1.0 只有第二期留着）",
               sorted({h["ver"] for h in hist if h["part"] == "第二期"} - {h["ver"] for h in hist if h["part"] == "第一期"}), ["1.0"])
-        import tempfile
-        hd = Path(tempfile.mkdtemp())
+        hd = tmpdir()
         check("记账：第一次记下，没有变化", _b.record_history(hd, "鸣潮", hist), [])
         check("记账：同一份再记，没有变化", _b.record_history(hd, "鸣潮", hist), [])
         bad = [dict(h, end=h["end"] + timedelta(hours=1)) if (h["ver"], h["part"]) == ("3.6", "第二期") else h for h in hist]
@@ -1239,7 +1237,7 @@ def _part_banners():  # noqa: C901
                 return json.dumps(hx["articles"])
             aid = url.rsplit("/", 1)[1].split(".")[0]
             return json.dumps({"articleContent": hx["article_text"][aid]})
-        sd = Path(tempfile.mkdtemp())
+        sd = tmpdir()
         got, chg = _b.update_wuwa_history(sd, datetime(2026, 10, 6, 12, 0), hist_get, aget, budget=1000)
         check("每日这一步：一次取全、记下 42 段", (len(got), chg), (42, []))
         n1 = len(fetched)
@@ -1539,8 +1537,7 @@ def _part_banners():  # noqa: C901
                ("向渊行", "梨诺「晨星于此闪耀」", "08-09 12:00", "09-02 06:00"),
                ("雪凇幽梦", "提弗洛斯「冬猎」", "09-02 12:00", "09-30 11:59")])
         check("往期每行都带官网出处", all(src.startswith(_b._EF_NEWS + "/") for *_, src in rows), True)
-        import tempfile
-        sd = Path(tempfile.mkdtemp())
+        sd = tmpdir()
         got_rows, chg = _b.update_endfield_history(sd, get)
         check("终末地往期记账：第一次记下 11 期，没有变化", (len(got_rows), chg), (11, []))
         check("终末地往期记账：同一份再记，没有变化", _b.update_endfield_history(sd, get)[1], [])
@@ -2605,8 +2602,7 @@ def _part_banners():  # noqa: C901
         check("1108 ww: a name found nowhere is the plain WARNING", len(_warned_msgs(recs, "102 查不到名字")), 1)
 
     def _audit_1108_gate() -> None:
-        import tempfile
-        sd = Path(tempfile.mkdtemp())
+        sd = tmpdir()
         (sd / "banners").mkdir()
 
         def snap(day, nxt, until=None, raw=None):
@@ -2681,7 +2677,7 @@ def _part_banners():  # noqa: C901
         check("1108 gate: collect runs it when given the state dir (终末地 is already not read there)",
               [r[:2] for r in tr.continuity], [["明日方舟", "lost"]])
         tr.until["明日方舟"] = datetime(2026, 11, 21, 3, 59)
-        sd2 = Path(tempfile.mkdtemp())
+        sd2 = tmpdir()
         with _logs():
             _b.save_trace(sd2, EF_NOW, "🎴", tr)
         saved = json.loads((sd2 / "banners" / f"{EF_NOW:%Y-%m-%d}.json").read_text(encoding="utf-8"))
@@ -2786,7 +2782,6 @@ def _part_banner_post_miss():
     """The Wuthering Waves version-news post: a door's miss is INFO, no door is one WARNING."""
     import json
     import logging
-    import tempfile
     import time
     from datetime import datetime
 
@@ -2820,7 +2815,7 @@ def _part_banner_post_miss():
             self.sent.append((title, body))
             return []
 
-    STATE = Path(tempfile.mkdtemp(prefix="banner-post-miss-"))
+    STATE = tmpdir("banner-post-miss-")
     PUSHES = Pushes()
     WATCH = errwatch.ErrorKindAlert(PUSHES, state_dir=STATE, known={}, pace=0, retry=(0.05,))
 

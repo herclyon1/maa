@@ -1983,8 +1983,6 @@ def _part_nest_patch_visible():
 
 def _part_nest_source_pristine():
     """The health check's 「nest source = upstream's own」 item follows OK-WW's updates."""
-    import tempfile
-
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from ark_relay.features import okww_overlay as O
 
@@ -1996,7 +1994,7 @@ def _part_nest_source_pristine():
 
 
     def machine(work, repo=None):
-        root = Path(tempfile.mkdtemp())
+        root = tmpdir()
         for parts, data in ((WORK, work), (REPO, repo)):
             if data is not None:
                 f = root.joinpath(*parts, "NightmareNestTask.py")
@@ -2402,8 +2400,10 @@ def _part_boss_table_matches():
     check("天傀劫煞 is listed under 瑝珑·梦州 (2026-09-30 re-read)", wuwa_boss.BOSSES[1], ("天傀劫煞", "瑝珑·梦州"))
 
     print("\n[状态包里不许再带这张表——放进去当天就撑爆了 ntfy 的上限]")
-    phone = (Path(__file__).resolve().parents[1] / "ark_relay" / "features" / "phone.py").read_text(encoding="utf-8")
-    check("phone.py 不发 bosses", '"bosses"' in phone, False)
+    feat_dir = Path(__file__).resolve().parents[1] / "ark_relay" / "features"
+    phone_files = [feat_dir / "phone.py", *sorted((feat_dir / "phone_parts").glob("*.py"))]
+    bosses_hits = [p.name for p in phone_files if '"bosses"' in p.read_text(encoding="utf-8")]
+    check("phone.py 及 phone_parts/*.py 均不发 bosses", bosses_hits, [])
 
     print("\n" + ("FAILED: " + ", ".join(fails) if fails else "all checks passed"))
     sys.exit(1 if fails else 0)

@@ -306,13 +306,28 @@ def _okww_zh(okww_dir: Path | None) -> dict[str, str]:
     if not po.is_file():
         return _OKWW_PO_CACHE
     try:
-        text = po.read_text(encoding="utf-8", errors="replace")
+        text = po.read_text(encoding="utf-8-sig", errors="replace")
     except OSError:
         return _OKWW_PO_CACHE
-    for m in re.finditer(r'msgid "((?:[^"\\]|\\.)*)"\s*\nmsgstr "((?:[^"\\]|\\.)*)"',
-                         text):
-        src, dst = m.group(1), m.group(2)
-        if src and dst:
+    clean = text.lstrip("\ufeff")
+    try:
+        import polib  # noqa: PLC0415
+    except ImportError:
+        from ark_relay.features.outcome import po_pairs  # noqa: PLC0415
+        for src, dst in po_pairs(clean):
+            _OKWW_PO_CACHE[src] = dst
+        return _OKWW_PO_CACHE
+    try:
+        if "\n" in clean or "\r" in clean:
+            catalog = polib.pofile(clean)
+            for entry in catalog:
+                if (not entry.obsolete and not entry.fuzzy and not entry.msgid_plural
+                        and entry.msgid and entry.msgstr):
+                    _OKWW_PO_CACHE[entry.msgid] = entry.msgstr
+            return _OKWW_PO_CACHE
+    except (OSError, ValueError):
+        from ark_relay.features.outcome import po_pairs  # noqa: PLC0415
+        for src, dst in po_pairs(clean):
             _OKWW_PO_CACHE[src] = dst
     return _OKWW_PO_CACHE
 

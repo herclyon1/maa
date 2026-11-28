@@ -99,8 +99,10 @@ jobs:
       #   test_need_table.py - until 2026-11-17 it ran the phone page's inventory.js in macOS
       #     JavaScriptCore (osascript -l JavaScript; none on Windows). That part went with the
       #     page; the rest has not been run on Windows yet, so the file stays left out.
-      # Install the relay's runtime pins (Pillow, psutil, filelock, python-statemachine,
-      # pywin32, winrt-*) plus NumPy for test_okww_daily's image fixtures.
+      # Install all 28 relay runtime pins (17 cross-platform: Pillow, psutil, ruamel.yaml,
+      # python-statemachine, watchdog, wakepy, httpx, msgspec, structlog, filelock, tenacity,
+      # tree-sitter, tree-sitter-javascript, polib, selectolax, json5, packaging;
+      # 11 win32: pywin32, 8 winrt-*, uiautomation, comtypes) plus NumPy for test fixtures.
       - name: Install relay runtime dependencies and NumPy for test fixtures
         run: python3 -m pip install --disable-pip-version-check -r relay/requirements.txt numpy
 

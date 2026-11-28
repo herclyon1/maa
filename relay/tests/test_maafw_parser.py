@@ -1260,13 +1260,20 @@ def _part_smoke_ast_and_runprobe_db():
         )
         env_lower.write_text(lower_text, encoding="utf-8")
 
-        # POSIX 口径：两边均不认小写键作为 COS_SECRET_ID（同 False），且已有大写变量不被覆写
+        # POSIX 口径：与 __main__._load_dotenv 保持 100% 相同（按 key not in os.environ 判定，大小写敏感，
+        # 两边均不认小写键作为 COS_SECRET_ID，且已有精确键不被覆写）
         _clear_cos_env()
         relay_main._load_dotenv(env_lower)
         posix_svc_cos = _selfupdate._cos() is not None
         _clear_cos_env()
         smoke._load_missing_cos_env(lower_text)
         posix_smk_cos = _selfupdate._cos() is not None
+        _clear_cos_env()
+        os.environ["COS_SECRET_ID"] = "pre-set"
+        env_case = env_dir / "case.env"
+        env_case.write_text("cos_secret_id=overwrite-me\n", encoding="utf-8")
+        relay_main._load_dotenv(env_case)
+        svc_posix_keep = (os.environ.get("COS_SECRET_ID"), os.environ.get("cos_secret_id"))
         _clear_cos_env()
         os.environ["COS_SECRET_ID"] = "pre-set"
         smoke._load_missing_cos_env("cos_secret_id=overwrite-me\n")
@@ -1289,10 +1296,10 @@ def _part_smoke_ast_and_runprobe_db():
             smoke._load_missing_cos_env("cos_secret_id=overwrite-me\n")
             win_keep = os.environ.get("COS_SECRET_ID")
 
-        check("B5: 小写 cos_* 在 Windows/POSIX 口径下与 __main__._load_dotenv 一致，不覆写已有键且仍拒 export",
-              (posix_svc_cos, posix_smk_cos, posix_keep,
+        check("B5/B8: 小写 cos_* 在 Windows/POSIX 口径下与 __main__._load_dotenv 100% 一致，不覆写已有键且仍拒 export",
+              (posix_svc_cos, posix_smk_cos, posix_keep, posix_keep == svc_posix_keep,
                win_svc_cos, win_smk_cos, win_svc_export, win_smk_export, win_keep),
-              (False, False, ("pre-set", None),
+              (False, False, ("pre-set", "overwrite-me"), True,
                True, True, False, False, "pre-set"))
     finally:
         _clear_cos_env()

@@ -26,6 +26,9 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
+import urllib.parse
+import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -36,6 +39,9 @@ log = logging.getLogger("ark.activity")
 
 SCRIPT = "OK-WW"
 LABEL = "每日活跃满 100"          # outcome.daily_reward_checks
+# 库街区官方国内接口（api.kurobbs.com 已列入国内严格白名单，与 ark-remote/Stamina.swift 协议一致）
+KUROBBS_BASE = "https://api.kurobbs.com"
+_KURO_CACHE_STALE_S = 600.0
 # 兼容英文原句及 zh_CN 归一化后的体力耗尽信号（体力已用尽 -> used all stamina，体力不足 -> not enough stamina）
 _STAMINA_OUT = re.compile(r"not enough to continue|used all stamina|not enough stamina")
 _POINTS = re.compile(r"今天活跃 (\d+) 分")
@@ -89,10 +95,130 @@ def next_queue_time(automas_dir, after: datetime) -> "datetime | None":
     return best
 
 
+def _safe_int(raw) -> "int | None":
+    try:
+        return int(float(raw)) if raw is not None and not isinstance(raw, bool) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _kuro_post(path: str, headers: dict[str, str], form_pairs: list[tuple[str, str]],
+               *, timeout: float = 10.0, opener=None):
+    """向库街区官方国内接口发起只读表单 POST（统一经 open_domestic_url 白名单护栏）。"""
+    from ark_relay.features.needtable import open_domestic_url  # noqa: PLC0415
+
+    hdrs = {
+        "source": "android",
+        "version": "3.1.3",
+        "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
+        **headers,
+    }
+    body = urllib.parse.urlencode(form_pairs).encode("utf-8")
+    req = urllib.request.Request(KUROBBS_BASE + path, data=body, headers=hdrs, method="POST")
+    with open_domestic_url(req, timeout=timeout, opener=opener or urllib.request.urlopen) as resp:
+        payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+    if not isinstance(payload, dict) or not payload.get("success") or payload.get("code") != 200:
+        raise ValueError(f"库街区返回不对（状态码 {payload.get('code') if isinstance(payload, dict) else '?'}）")
+    data = payload.get("data")
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except ValueError:
+            pass
+    return data
+
+
+def fetch_wuwa_widget(
+    did: str,
+    token: str,
+    *,
+    role_id: str = "",
+    server_id: str = "",
+    refresh: bool = False,
+    timeout: float = 10.0,
+    opener=None,
+) -> "dict | None":
+    """只读查询库街区官方鸣潮小组件（活跃度、结晶波片、备用波片与周常积分）。
+
+    未配齐 `did`/`token`、接口不可达或响应异常时一律返回 None（绝不抛异常，平滑回落 OK-WW 日志）。
+    优先读缓存接口 `/gamer/widget/game3/getData`；仅缓存超 10 分钟或显式 `refresh=True` 时
+    尝试 `/gamer/widget/game3/refresh`（被限流时仍保留缓存数据）。
+    """
+    did_s = str(did or "").strip()
+    tok_s = str(token or "").strip()
+    if not did_s or not tok_s:
+        return None
+    try:
+        rid, sid = str(role_id or "").strip(), str(server_id or "").strip()
+        if not rid or not sid:
+            roles = _kuro_post(
+                "/gamer/role/list",
+                {"token": tok_s, "devCode": did_s},
+                [("gameId", "3")],
+                timeout=timeout,
+                opener=opener,
+            )
+            hit = next(
+                (r for r in (roles if isinstance(roles, list) else [])
+                 if isinstance(r, dict) and _safe_int(r.get("gameId")) == 3),
+                None,
+            )
+            if not hit:
+                return None
+            rid = str(hit.get("roleId") or "").strip()
+            sid = str(hit.get("serverId") or "").strip()
+            if not rid or not sid:
+                return None
+        args = [("gameId", "3"), ("serverId", sid), ("roleId", rid), ("type", "1"), ("sizeType", "1")]
+        hdr = {"token": tok_s, "did": did_s}
+        widget = _kuro_post("/gamer/widget/game3/getData", hdr, args, timeout=timeout, opener=opener)
+        if not isinstance(widget, dict):
+            return None
+        srv_ts = _safe_int(widget.get("serverTime"))
+        stale = srv_ts is None or (time.time() - srv_ts) > _KURO_CACHE_STALE_S
+        if refresh or stale:
+            try:
+                fresh = _kuro_post("/gamer/widget/game3/refresh", hdr, args, timeout=timeout, opener=opener)
+                if isinstance(fresh, dict):
+                    widget = fresh
+            except Exception:  # noqa: BLE001 - 刷新接口频控时保留 getData 缓存数据
+                pass
+        energy = widget.get("energyData") if isinstance(widget.get("energyData"), dict) else {}
+        reserve = widget.get("storeEnergyData") if isinstance(widget.get("storeEnergyData"), dict) else {}
+        liveness = widget.get("livenessData") if isinstance(widget.get("livenessData"), dict) else {}
+        weekly = widget.get("weeklyData") if isinstance(widget.get("weeklyData"), dict) else {}
+        return {
+            "role_id": rid,
+            "server_id": sid,
+            "waveplates": _safe_int(energy.get("cur")),
+            "waveplates_max": _safe_int(energy.get("total")),
+            "reserve": _safe_int(reserve.get("cur")),
+            "reserve_max": _safe_int(reserve.get("total")),
+            "activity": _safe_int(liveness.get("cur")),
+            "activity_max": _safe_int(liveness.get("total")),
+            "weekly": _safe_int(weekly.get("cur")),
+            "weekly_max": _safe_int(weekly.get("total")),
+        }
+    except Exception as exc:  # noqa: BLE001 - 官方小组件仅作可选交叉核验，不可达时平滑回落
+        log.info("库街区鸣潮小组件交叉核验未取到（%s），继续按 OK-WW 日志判定", type(exc).__name__)
+        return None
+
+
 def morning(eng, rec, text: str, checks: list) -> None:
     """Turn a waveplate-short 「每日活跃满 100」 into 「晚班补」 and book the top-up (see above)."""
     i = next((k for k, c in enumerate(checks) if c.label == LABEL and not c.ok), None)
     if i is None:
+        return
+    # 若已配置库街区小组件凭证，先只读交叉核验官服真实活跃度：官服已满 100 直接按已满核销，否则回落日志。
+    k_did = str(getattr(eng.cfg, "kurobbs_did", "") or "").strip()
+    k_tok = str(getattr(eng.cfg, "kurobbs_token", "") or "").strip()
+    widget = fetch_wuwa_widget(k_did, k_tok) if (k_did and k_tok) else None
+    if widget is not None and (widget.get("activity") or 0) >= (widget.get("activity_max") or 100):
+        act_v = widget.get("activity")
+        act_m = widget.get("activity_max") or 100
+        checks[i] = type(checks[i])(LABEL, True, f"库街区核验今日活跃已满 {act_v}/{act_m}")
+        log.info("库街区小组件核验鸣潮活跃已满（%s/%s，波片 %s/%s），无需晚班补",
+                 act_v, act_m, widget.get("waveplates"), widget.get("waveplates_max"))
         return
     # 先走有状态行级中→英归一化，并只在 INFO/DEBUG 记录有效行里匹配体力用尽信号；
     # 严禁对包含 ERROR/WARNING/CRITICAL/堆栈/异常行的整段原文裸扫 _STAMINA_OUT，杜绝报错文案误触发晚班补
@@ -110,7 +236,7 @@ def morning(eng, rec, text: str, checks: list) -> None:
         log.info("鸣潮活跃没满（%s），今天后面没有排期，补不了，照常报", checks[i].detail)
         return
     m = _POINTS.search(checks[i].detail)
-    points = int(m.group(1)) if m else None
+    points = int(m.group(1)) if m else (widget.get("activity") if widget else None)
     _write(state_dir, day, {"booked": datetime.now(tz=SERVER_TZ).isoformat(), "run_id": rec.run_id,
                             "points": points, "due": due.isoformat(), "tries": 0, "result": "booked"})
     checks[i] = type(checks[i])(LABEL, True, texts.activity_topup_detail(points, due))

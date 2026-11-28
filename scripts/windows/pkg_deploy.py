@@ -101,10 +101,12 @@ RUNTIME_FREE_S = 30                    # after the stops, how long until nothing
 RENAME_TRIES = 10                      # a folder rename right after the processes ended can
                                        # meet a handle not yet closed (antivirus, the loader)
 HELPER_LIKE = "*launch.py*relaunch*"   # packaging/switch.py HELPER_LIKE
-# 试跑探针：验证新运行环境能正常导入 Pillow、psutil、filelock、statemachine、sqlite3、pywin32 与 WinRT OCR（全部是中继运行必需依赖）。
+# 试跑探针：验证新运行环境能正常导入全部 17 项跨平台核心依赖 + sqlite3 + 11 项 Windows 原生依赖（pywin32 / WinRT OCR / UIA）。
 PROBE = ("import json, platform, sqlite3, importlib.metadata as m\n"
-         "import PIL.Image, filelock, psutil, statemachine\n"
-         "import pythoncom, pywintypes, win32api, win32event, win32service, win32serviceutil, win32ts\n"
+         "import PIL.Image, filelock, httpx, json5, msgspec, packaging, polib, psutil, ruamel.yaml\n"
+         "import selectolax, statemachine, structlog, tenacity, tree_sitter, tree_sitter_javascript, wakepy, watchdog.observers\n"
+         "import comtypes, pythoncom, pywintypes, uiautomation\n"
+         "import win32api, win32event, win32service, win32serviceutil, win32ts\n"
          "import winrt.windows.media.ocr\n"
          "print(json.dumps({'py': platform.python_version(),"
          " 'pkgs': {d.metadata['Name']: d.version for d in m.distributions()}}))\n")

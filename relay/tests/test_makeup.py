@@ -3103,5 +3103,147 @@ def _part_makeup_outcome_undone_reverts_marker():
         _mc.CHECKS.update(saved[4])
 
 
+def _part_oss_kuro_polib_structlog_tenacity():
+    """验证 Step 2 开源收口：polib 过滤 fuzzy/BOM、structlog 脱敏与 exc_info 透传、tenacity 拒海外/4xx、库街区小组件交叉核验。"""
+    import io
+    import json
+    import ssl
+    import types
+    import urllib.error
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from ark_relay import __main__ as relay_main
+    from ark_relay.core import plan, texts
+    from ark_relay.features import activity, ak_activity, needtable, outcome
+
+    print("[1. polib: outcome.po_pairs 与 plan._okww_zh 过滤 fuzzy/废弃并支持 BOM 与多行]")
+    po_text = (
+        '\ufeffmsgid ""\nmsgstr ""\n"Content-Type: text/plain; charset=UTF-8\\n"\n\n'
+        '#, fuzzy\nmsgid "Fuzzy Task"\nmsgstr "模糊任务"\n\n'
+        '#~ msgid "Old Task"\n#~ msgstr "旧任务"\n\n'
+        'msgid ""\n"Forgery "\n"Challenge"\nmsgstr "凝素领域"\n'
+    )
+    pairs = dict(outcome.po_pairs(po_text))
+    check("polib 保留多行与 BOM，过滤 fuzzy 与废弃项",
+          (pairs.get("Forgery Challenge"), "Fuzzy Task" in pairs, "Old Task" in pairs),
+          ("凝素领域", False, False))
+    po_root = tmpdir("polib-plan-")
+    po_file = po_root / "data" / "apps" / "ok-ww" / "working" / "i18n" / "zh_CN" / "LC_MESSAGES" / "ok.po"
+    po_file.parent.mkdir(parents=True)
+    po_file.write_text(po_text, encoding="utf-8")
+    saved_po_cache = plan._OKWW_PO_CACHE
+    try:
+        plan._OKWW_PO_CACHE = None
+        zh = plan._okww_zh(po_root)
+        check("plan._okww_zh 复用 polib 过滤 fuzzy 且读出多行译文",
+              (zh.get("Forgery Challenge"), "Fuzzy Task" in zh), ("凝素领域", False))
+    finally:
+        plan._OKWW_PO_CACHE = saved_po_cache
+
+    print("[2. structlog: 包装 stdlib logging，脱敏敏感字段并完整保留 exc_info 与 extra]")
+    captured = []
+
+    class _Cap(logging.Handler):
+        def emit(self, r):
+            captured.append((r.name, r.levelname, r.getMessage(), bool(r.exc_info), getattr(r, "ark_title", "")))
+
+    cap = _Cap()
+    ark_lg = activity.log
+    ark_lg.addHandler(cap)
+    saved_level = ark_lg.level
+    ark_lg.setLevel(logging.INFO)
+    try:
+        relay_main._configure_structlog()
+        slog = relay_main.get_struct_logger("ark.activity")
+        slog.info("同步配置 %s", "完成", token="sec999", url="https://qyapi.weixin.qq.com/send?key=abc123")
+        try:
+            raise ValueError("boom")
+        except ValueError:
+            slog.error("执行异常", step="sync", exc_info=True, extra={"ark_title": "告警标题"})
+    finally:
+        ark_lg.removeHandler(cap)
+        ark_lg.setLevel(saved_level)
+    check("structlog 脱敏 token 与 url key 参数",
+          len(captured) == 2 and "sec999" not in captured[0][2] and "abc123" not in captured[0][2]
+          and "token=***" in captured[0][2] and "key=***" in captured[0][2],
+          True)
+    check("structlog 完整透传 exc_info 与 extra 给 errwatch",
+          (captured[1][0], captured[1][1], captured[1][3], captured[1][4]),
+          ("ark.activity", "ERROR", True, "告警标题"))
+
+    print("[3. tenacity + ssl.SSLError: 放行瞬态/SSL/5xx，严禁重试 ForbiddenOverseasError 与 4xx]")
+    check("ak_activity._transient 放行 ssl.SSLError，拦截境外错误与 404",
+          (ak_activity._transient(ssl.SSLError("tls")),
+           ak_activity._transient(needtable.ForbiddenOverseasError("blocked")),
+           ak_activity._transient(urllib.error.HTTPError("u", 404, "x", {}, None)),
+           ak_activity._transient(urllib.error.HTTPError("u", 503, "x", {}, None))),
+          (True, False, False, True))
+    check("needtable._is_retryable_needtable_error 拦截境外错误与 404，放行 503",
+          (needtable._is_retryable_needtable_error(needtable.ForbiddenOverseasError("blocked")),
+           needtable._is_retryable_needtable_error(urllib.error.HTTPError("u", 404, "x", {}, None)),
+           needtable._is_retryable_needtable_error(urllib.error.HTTPError("u", 503, "x", {}, None))),
+          (False, False, True))
+
+    print("[4. 库街区官方国内小组件：未配返 None，配齐查 getData/refresh 并支持早班交叉核验]")
+    check("未配凭证静默返回 None", activity.fetch_wuwa_widget("", ""), None)
+    seen_urls: list[str] = []
+
+    def _resp(obj):
+        raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+
+        class _R(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        return _R(raw)
+
+    def fake_kuro(req, timeout=10):
+        seen_urls.append(req.full_url)
+        if req.full_url.endswith("/gamer/role/list"):
+            return _resp({"success": True, "code": 200, "data": [{"gameId": 3, "roleId": "1001", "serverId": "76402e"}]})
+        if req.full_url.endswith("/gamer/widget/game3/getData"):
+            return _resp({"success": True, "code": 200, "data": {
+                "serverTime": 1,
+                "energyData": {"cur": 120, "total": 240},
+                "storeEnergyData": {"cur": 10, "total": 480},
+                "livenessData": {"cur": 80, "total": 100},
+                "weeklyData": {"cur": 160, "total": 160},
+            }})
+        if req.full_url.endswith("/gamer/widget/game3/refresh"):
+            return _resp({"success": True, "code": 200, "data": {
+                "serverTime": 9999999999,
+                "energyData": {"cur": 40, "total": 240},
+                "storeEnergyData": {"cur": 10, "total": 480},
+                "livenessData": {"cur": 100, "total": 100},
+                "weeklyData": {"cur": 160, "total": 160},
+            }})
+        raise AssertionError(req.full_url)
+
+    w = activity.fetch_wuwa_widget("did-1", "tok-1", opener=fake_kuro)
+    check("库街区小组件解析角色与刷新后的活跃/波片",
+          (w["role_id"], w["activity"], w["waveplates"], len(seen_urls)),
+          ("1001", 100, 40, 3))
+    check("库街区请求全部命中 api.kurobbs.com 国内白名单",
+          all(needtable.is_allowed_domestic_url(u) for u in seen_urls), True)
+
+    # 早班交叉核验：官服小组件已满 100 时直接核销，不误约晚班补
+    saved_fetch = activity.fetch_wuwa_widget
+    try:
+        activity.fetch_wuwa_widget = lambda did, tok: {"activity": 100, "activity_max": 100, "waveplates": 40, "waveplates_max": 240}
+        chk = [outcome.Check(activity.LABEL, False, "今天活跃 80 分")]
+        eng = types.SimpleNamespace(
+            cfg=types.SimpleNamespace(kurobbs_did="d", kurobbs_token="t", state_dir=tmpdir("kuro-act-"), automas_dir=None),
+            notifier=types.SimpleNamespace(send_group=lambda *a, **k: []),
+        )
+        activity.morning(eng, types.SimpleNamespace(run_id="r1"), "2026-11-28 09:05:00,000 INFO x y: used all stamina", chk)
+        check("库街区核验满 100 直接标通过且文案纯中文",
+              (chk[0].ok, texts.plain(chk[0].detail)), (True, []))
+    finally:
+        activity.fetch_wuwa_widget = saved_fetch
+
+
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_collect_history_db, _part_collect_main, _part_collect_blocked, _part_collect_retry_cutoff, _part_collect_retry_robustness, _part_collect_watch, _part_makeup_main, _part_hand_started_retry, _part_makeup_midnight, _part_hand_started_runs, _part_retry_note_time, _part_makeup_outcome_undone_reverts_marker]))
+    sys.exit(run_parts([_part_collect_history_db, _part_collect_main, _part_collect_blocked, _part_collect_retry_cutoff, _part_collect_retry_robustness, _part_collect_watch, _part_makeup_main, _part_hand_started_retry, _part_makeup_midnight, _part_hand_started_runs, _part_retry_note_time, _part_makeup_outcome_undone_reverts_marker, _part_oss_kuro_polib_structlog_tenacity]))

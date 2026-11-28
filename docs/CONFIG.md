@@ -441,6 +441,8 @@ no `.env.example`.
 | `ARK_PHONE_PIN` | the remote's passphrase. A command is only accepted when it carries the right one; leaving it unset means anyone who learns the topic name can issue commands |
 | `ARK_INBOX_URL` | the address of the repository inbox's `queue/config.json`. Unset, it uses the built-in GitHub address; change it only when moving to another repository. Since 2026-10-07 the relay asks the COS bucket's `relay/queue/config.json` first (written by `scripts/mac/order.sh`; needs the `COS_*` variables) and takes the highest version over COS and the GitHub doors |
 | `SKLAND_TOKEN` | the 森空岛 login credential. Sanity, banners and investment levels in the daily report all depend on it; when it expires those sections quietly go empty |
+| `KUROBBS_DID` | optional 库街区 device id (`did` / `devCode`) for read-only domestic WuWa widget cross-check (`api.kurobbs.com`); empty falls back cleanly to OK-WW logs |
+| `KUROBBS_TOKEN` | optional 库街区 auth token paired with `KUROBBS_DID` for read-only WuWa activity/waveplates verification; empty disables the widget query with zero error |
 | `WECOM_TOUSER` | who WeCom pushes to, default `@all`. The self-built app channel is unusable because of 60020 ([BACKLOG.md](BACKLOG.md)) |
 | `ARK_LLM_KEY` | the model key for the one plain-language summary sentence at the top of the daily report. **Leaving it unset raises no error**, it just drops that sentence |
 | `ARK_LLM_BASE_URL` | OpenAI-compatible model endpoint URL (empty by default; must be set explicitly alongside `ARK_LLM_KEY` and `ARK_LLM_MODEL`) |

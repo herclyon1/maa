@@ -53,20 +53,20 @@ def _part_maintenance_deadline():
             hits.append(self.path)
             try:
                 if self.path.startswith("/dribble"):
-                    # A byte every 0.2 s: each socket read gets data, the whole takes 6 s.
+                    # A byte every 0.1 s: each socket read gets data, the whole takes 3 s (> GET_TIMEOUT).
                     self.send_response(200)
                     self.send_header("Content-Length", "30")
                     self.end_headers()
                     for _ in range(30):
                         self.wfile.write(b"x")
                         self.wfile.flush()
-                        time.sleep(0.2)
+                        time.sleep(0.1)
                 elif self.path.startswith("/headers"):
                     self.wfile.write(b"HTTP/1.1 200 OK\r\n")
                     for i in range(30):
                         self.wfile.write(f"X-Slow-{i}: 1\r\n".encode())
                         self.wfile.flush()
-                        time.sleep(0.2)
+                        time.sleep(0.1)
                     self.wfile.write(b"Content-Length: 2\r\n\r\nok")
                 elif self.path.startswith("/big"):
                     self.send_response(200)
@@ -92,7 +92,7 @@ def _part_maintenance_deadline():
 
     slept: list[float] = []
     M._sleep = slept.append
-    M.GET_TIMEOUT = 1
+    M.GET_TIMEOUT = 0.5
     NOW = datetime(2026, 10, 14, 8, 46, tzinfo=SERVER_TZ)
 
 
@@ -160,14 +160,14 @@ def _part_maintenance_deadline():
 
         print("[4. today()'s real reads together stop at TODAY_BUDGET]")
         reset()
-        M.TODAY_BUDGET = 2.5
+        M.TODAY_BUDGET = 1.2
         M.SOURCES = {g: (lambda now: (M._get(BASE + "/dribble"), M._get(BASE + "/dribble"), None)[2])
                      for g in M.SOURCES}
         failed = []
         t0 = time.monotonic()
         M.today(NOW, failed=failed)
         took = time.monotonic() - t0
-        check(f"took {took:.1f} s (< 4.5 s; six 1 s reads without the budget)", took < 4.5)
+        check(f"took {took:.1f} s (< 2.8 s; six 0.5 s reads without the budget)", took < 2.8)
         check("every game failed, each with today()'s WARNING", (sorted(failed), warned()),
               (sorted(M.SOURCES), sorted(f"维护公告：{g} 官方公告取不到" for g in M.SOURCES)))
         check(f"at most three requests made ({len(hits)})", len(hits) <= 3)
@@ -312,7 +312,6 @@ def _part_maintenance_main():
 def _part_maintenance_cache():  # noqa: C901
     """The official maintenance bulletins: one retry, a cache, one WARNING per real failure."""
     import logging
-    import tempfile
     import time
     import types
     import urllib.error
@@ -349,7 +348,7 @@ def _part_maintenance_cache():  # noqa: C901
             return []
 
 
-    STATE = Path(tempfile.mkdtemp(prefix="maint-cache-"))
+    STATE = tmpdir("maint-cache-")
     PUSHES = Pushes()
     WATCH = errwatch.ErrorKindAlert(PUSHES, state_dir=STATE, known={}, pace=0, retry=(0.05,))
 

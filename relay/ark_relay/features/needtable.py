@@ -506,7 +506,7 @@ def open_domestic_url(
     _ = handlers  # 保留参数签名兼容既有调用方；httpx 路径内置逐跳白名单校验
     url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
     base = opener if opener is not None else urllib.request.urlopen
-    if base is not netretry._REAL_URLOPEN:
+    if not netretry.is_real_urlopen(base):
         if not is_allowed_domestic_url(url) and not _is_offline_mock_stub_url(url):
             log.debug("请求地址不在国内允许名单内，已按规则拦截：%s", url)
             raise ForbiddenOverseasError("地址不在国内允许名单内，已按规则拦截")
@@ -588,27 +588,44 @@ def open_domestic_url(
         raise
 
 
+def _is_retryable_needtable_error(exc: BaseException) -> bool:
+    """判定需求表网络调用是否可重试：严禁重试境外域名拦截与 HTTP 4xx，仅放行 5xx 与网络/瞬态异常。"""
+    if isinstance(exc, ForbiddenOverseasError):
+        return False
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code >= 500
+    return isinstance(exc, Exception)
+
+
 def _retry(fn, tries=4, wait=2):
-    """Tokyo -> Shanghai wobbles; a first TLS handshake timing out is routine. A 4xx is
-    the server's answer (a 404 stays a 404) and is raised at once, not asked again
-    `tries` times (dispatch relay-opt-round3-1108 O-03)."""
-    last = None
-    for i in range(tries):
-        try:
-            return fn()
-        except ForbiddenOverseasError:
-            raise
-        except urllib.error.HTTPError as e:
-            if e.code < 500:
-                raise
-            last = e
-            if i < tries - 1:
-                time.sleep(wait)
-        except Exception as e:  # noqa: BLE001 - whatever it was, the next try may pass
-            last = e
-            if i < tries - 1:
-                time.sleep(wait)
-    raise last
+    """Tokyo -> Shanghai wobbles; a first TLS handshake timing out is routine. A 4xx or
+    ForbiddenOverseasError is raised at once without retry (dispatch relay-opt-round3-1108 O-03)."""
+    attempts = max(1, int(tries))
+    try:
+        from tenacity import Retrying, retry_if_exception, stop_after_attempt, wait_fixed  # noqa: PLC0415
+    except ImportError:
+        Retrying = None  # type: ignore[assignment]
+        retry_if_exception = stop_after_attempt = wait_fixed = None  # type: ignore[assignment]
+    if Retrying is None:
+        last = None
+        for i in range(attempts):
+            try:
+                return fn()
+            except Exception as e:
+                if not _is_retryable_needtable_error(e):
+                    raise
+                last = e
+                if i < attempts - 1:
+                    time.sleep(wait)
+        raise last  # type: ignore[misc]
+    retrying = Retrying(
+        stop=stop_after_attempt(attempts),
+        wait=wait_fixed(wait),
+        retry=retry_if_exception(_is_retryable_needtable_error),
+        sleep=lambda s: time.sleep(s),
+        reraise=True,
+    )
+    return retrying(fn)
 
 
 class RulesSource:

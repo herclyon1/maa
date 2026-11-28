@@ -231,11 +231,26 @@ if [ -n "$APP_CHANGED" ]; then pkg_appfiles_step && echo STEP_OK || echo "STEP_F
     want_py = pa.py_version(build)
     pins, loose = pa.pins(req)
     want_pins = {
+        "comtypes": "1.5.0",
         "filelock": "4.3.2",
+        "httpx": "0.29.0",
+        "json5": "0.17.3",
+        "msgspec": "0.22.0",
+        "packaging": "26.4",
         "pillow": "12.3.0",
+        "polib": "1.2.0",
         "psutil": "7.2.2",
         "python-statemachine": "3.2.2",
         "pywin32": "312",
+        "ruamel-yaml": "0.19.1",
+        "selectolax": "1.0.2",
+        "structlog": "26.1.0",
+        "tenacity": "9.2.1",
+        "tree-sitter": "0.27.0",
+        "tree-sitter-javascript": "0.25.0",
+        "uiautomation": "2.0.29",
+        "wakepy": "1.0.0",
+        "watchdog": "7.1.1",
         "winrt-runtime": "4.2.1",
         "winrt-windows-foundation": "4!10.0.28000.2957",
         "winrt-windows-foundation-collections": "4!10.0.28000.2957",
@@ -245,7 +260,7 @@ if [ -n "$APP_CHANGED" ]; then pkg_appfiles_step && echo STEP_OK || echo "STEP_F
         "winrt-windows-storage": "4!10.0.28000.2957",
         "winrt-windows-storage-streams": "4!10.0.28000.2957",
     }
-    check("requirements.txt pins read (pywin32 & 8 winrt win32 markers kept)", (pins, loose), (want_pins, []))
+    check("requirements.txt pins read (17 cross-platform + 11 win32 markers kept)", (pins, loose), (want_pins, []))
     check("build.py PY_VERSION read", want_py, "3.14.8")
     good = ("RUNTIME_PY=3.14.8\n"
             + "".join(f"RUNTIME_PKG {k}=={v}\n" for k, v in sorted(want_pins.items()))
@@ -461,11 +476,17 @@ def _part_pkg_runtime_update():  # noqa: C901
     print("[build.py: what the runtime is built from]")
     check("PY_VERSION", build.PY_VERSION, "3.14.8")
     check("the embeddable zip of that version", build.EMBED_URL.endswith(f"/{build.PY_VERSION}/python-{build.PY_VERSION}-embed-amd64.zip"), True)
-    check("pins from requirements.txt's Windows lines (filelock, psutil, python-statemachine, pywin32 & 8 winrt included)",
+    check("pins from requirements.txt's Windows lines (all 28 runtime pins included)",
           ("filelock==4.3.2" in PINS, "pillow==12.3.0" in PINS, "psutil==7.2.2" in PINS,
-           "python-statemachine==3.2.2" in PINS, "pywin32==312" in PINS,
+           "python-statemachine==3.2.2" in PINS, "httpx==0.29.0" in PINS, "msgspec==0.22.0" in PINS,
+           "structlog==26.1.0" in PINS, "tenacity==9.2.1" in PINS, "polib==1.2.0" in PINS,
+           "ruamel-yaml==0.19.1" in PINS, "watchdog==7.1.1" in PINS, "wakepy==1.0.0" in PINS,
+           "tree-sitter==0.27.0" in PINS, "tree-sitter-javascript==0.25.0" in PINS,
+           "selectolax==1.0.2" in PINS, "json5==0.17.3" in PINS, "packaging==26.4" in PINS,
+           "pywin32==312" in PINS, "uiautomation==2.0.29" in PINS, "comtypes==1.5.0" in PINS,
            "winrt-windows-media-ocr==4!10.0.28000.2957" in PINS, len(PINS)),
-          (True, True, True, True, True, True, 13))
+          (True, True, True, True, True, True, True, True, True, True, True, True,
+           True, True, True, True, True, True, True, True, True, 28))
     for wf in ("relay-windows.yml", "package-windows.yml", "package-switch.yml"):
         got = re.findall(r"python-version: '([^']+)'", (ROOT / ".github/workflows" / wf).read_text(encoding="utf-8"))
         # relay-windows.yml sets it up once per job (tests, day-replay); each must be the same.
@@ -514,8 +535,15 @@ def _part_pkg_runtime_update():  # noqa: C901
         return py, dict(pkgs)
 
 
-    BASE_PKGS = {"filelock": "4.3.2", "Pillow": "12.3.0", "psutil": "7.2.2", "python-statemachine": "3.2.2",
-                 "pywin32": "312", **WINRT_PKGS}
+    BASE_PKGS = {
+        "comtypes": "1.5.0", "filelock": "4.3.2", "httpx": "0.29.0", "json5": "0.17.3",
+        "msgspec": "0.22.0", "packaging": "26.4", "Pillow": "12.3.0", "polib": "1.2.0",
+        "psutil": "7.2.2", "python-statemachine": "3.2.2", "pywin32": "312",
+        "ruamel.yaml": "0.19.1", "selectolax": "1.0.2", "structlog": "26.1.0",
+        "tenacity": "9.2.1", "tree-sitter": "0.27.0", "tree-sitter-javascript": "0.25.0",
+        "uiautomation": "2.0.29", "wakepy": "1.0.0", "watchdog": "7.1.1",
+        **WINRT_PKGS,
+    }
     GOOD = probe_json(WANT_PY, {**BASE_PKGS, "pip": "25.0"})
     OLD = probe_json("3.14.7", {**BASE_PKGS, "pywin32": "311"})
 
@@ -627,8 +655,11 @@ def _part_pkg_runtime_update():  # noqa: C901
             rc, out = _quiet(pd.runtime_check, app, WANT_PY, PINS, ops)
             check(f"{label}: refused", (rc, want in out[-1]), (1, True))
     check("names compared as PEP 503",
-          pd.runtime_gaps(probe_json(WANT_PY, {"FileLock": "4.3.2", "PILLOW": "12.3.0", "PSUTIL": "7.2.2",
-                                               "Python_StateMachine": "3.2.2", "PyWin32": "312", **WINRT_PKGS}), WANT_PY, PINS), [])
+          pd.runtime_gaps(probe_json(WANT_PY, {
+              **BASE_PKGS, "FileLock": "4.3.2", "PILLOW": "12.3.0", "PSUTIL": "7.2.2",
+              "Python_StateMachine": "3.2.2", "PyWin32": "312", "Ruamel_YAML": "0.19.1",
+              "Tree_Sitter": "0.27.0", "Tree_Sitter_JavaScript": "0.25.0",
+          }), WANT_PY, PINS), [])
 
     print("[runtime: different = copy beside, stop, two renames, verify, watchdog on the new one]")
     with tempfile.TemporaryDirectory() as td:

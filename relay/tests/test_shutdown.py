@@ -1288,7 +1288,6 @@ def _part_shutdown_open_test_window():
     """A test window can never swallow a 早班/晚班, even when test-off is never run."""
     import json
     import shutil
-    import tempfile
     from datetime import datetime
     from types import SimpleNamespace
 
@@ -1308,7 +1307,7 @@ def _part_shutdown_open_test_window():
     def state_dir(windows, extra=(), strip_hand=()):
         """A copy of the fixture state with `windows` as test-windows.json, `extra` records
     appended to their day's ledger, and raw.hand_started dropped from run ids `strip_hand`."""
-        d = Path(tempfile.mkdtemp(prefix="shutdown-open-window-"))
+        d = tmpdir("shutdown-open-window-")
         for p in FIX.iterdir():
             shutil.copy(p, d / p.name)
         (d / "test-windows.json").write_text(json.dumps(windows), encoding="utf-8")

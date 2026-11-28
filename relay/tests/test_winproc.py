@@ -156,22 +156,23 @@ def _part_winproc_terminate_and_tree():
     psutil = winproc.psutil
     require("psutil 可用", psutil is not None)
 
-    # 1. PID 复用防误杀：expected_name 与实际进程名不一致时必须拒绝终止
+    # 1. PID 复用防误杀：expected_name 与实际进程名不一致时必须拒绝终止，且返回纯中文（过 texts.plain 门禁）
+    from ark_relay.core import texts  # noqa: PLC0415
     fake_proc = mock.Mock(pid=4242)
     fake_proc.name.return_value = "notepad.exe"
     with mock.patch.object(psutil, "Process", return_value=fake_proc):
         ok, msg = winproc.terminate_pid(4242, expected_name="MaaEnd.exe", tree=False, timeout=2.0)
-        check("PID 复用进程名不匹配 -> 拒绝误杀", (ok, "不匹配" in msg), (False, True))
+        check("PID 复用进程名不匹配 -> 拒绝误杀且纯中文", (ok, "不匹配" in msg, texts.plain(msg)), (False, True, []))
         check("拒绝误杀时未调用 terminate/kill", (fake_proc.terminate.called, fake_proc.kill.called), (False, False))
 
     # 2. 目标已退出（NoSuchProcess）-> 视为已结束返回 True
     with mock.patch.object(psutil, "Process", side_effect=psutil.NoSuchProcess(4243)):
         check("NoSuchProcess -> (True, '')", winproc.terminate_pid(4243, expected_name="MAA.exe"), (True, ""))
 
-    # 3. AccessDenied -> 返回 False 且说明拒绝访问
+    # 3. AccessDenied -> 返回 False 且纯中文说明拒绝访问
     with mock.patch.object(psutil, "Process", side_effect=psutil.AccessDenied(4244)):
         ok_d, msg_d = winproc.terminate_pid(4244, expected_name="MAA.exe")
-        check("AccessDenied -> (False, 含拒绝访问)", (ok_d, "拒绝访问" in msg_d), (False, True))
+        check("AccessDenied -> (False, 含拒绝访问且纯中文)", (ok_d, "拒绝访问" in msg_d, texts.plain(msg_d)), (False, True, []))
 
     # 4. tree=True 顺序验证：先 terminate 子进程，再 terminate 父进程，并经 wait_procs 核实退出
     order: list[int] = []

@@ -184,9 +184,11 @@ def _terminate_targets(
             # 发出终止前进程已自行退出，属正常竞态，不算失败
             continue
         except psutil.AccessDenied:
-            denied.append(f"PID {proc.pid}")
+            log.debug("温和结束 PID %s 拒绝访问", proc.pid)
+            denied.append(f"编号 {proc.pid}")
         except (psutil.Error, OSError) as exc:
-            errors.append(f"PID {proc.pid}: {type(exc).__name__}: {exc}")
+            log.debug("温和结束 PID %s 失败：%s: %s", proc.pid, type(exc).__name__, exc)
+            errors.append(f"结束编号 {proc.pid} 失败")
 
     budget = max(0.0, float(timeout))
     deadline = time.monotonic() + budget
@@ -196,7 +198,8 @@ def _terminate_targets(
         try:
             _gone, alive = psutil.wait_procs(active, timeout=first_wait)
         except (psutil.Error, OSError) as exc:
-            errors.append(f"等待退出失败: {type(exc).__name__}: {exc}")
+            log.debug("等待程序退出失败：%s: %s", type(exc).__name__, exc)
+            errors.append("等待程序退出失败")
             alive = list(active)
 
     if alive:
@@ -208,16 +211,19 @@ def _terminate_targets(
             except (psutil.NoSuchProcess, psutil.ZombieProcess):
                 continue
             except psutil.AccessDenied:
-                denied.append(f"PID {proc.pid}")
+                log.debug("强制结束 PID %s 拒绝访问", proc.pid)
+                denied.append(f"编号 {proc.pid}")
             except (psutil.Error, OSError) as exc:
-                errors.append(f"强杀 PID {proc.pid} 失败: {type(exc).__name__}: {exc}")
+                log.debug("强制结束 PID %s 失败：%s: %s", proc.pid, type(exc).__name__, exc)
+                errors.append(f"强制结束编号 {proc.pid} 失败")
         alive = []
         if still_killable:
             left = max(0.0, deadline - time.monotonic())
             try:
                 _gone2, alive = psutil.wait_procs(still_killable, timeout=left)
             except (psutil.Error, OSError) as exc:
-                errors.append(f"强杀后等待退出失败: {type(exc).__name__}: {exc}")
+                log.debug("强制结束后等待退出失败：%s: %s", type(exc).__name__, exc)
+                errors.append("强制结束后等待退出失败")
                 alive = still_killable
 
     if denied:
@@ -226,7 +232,7 @@ def _terminate_targets(
         return False, "；".join(errors)
     if alive:
         rem = "、".join(str(p.pid) for p in alive)
-        return False, f"等待 {budget:.1f} 秒后仍未退出（残留 PID：{rem}）"
+        return False, f"等待 {budget:.1f} 秒后仍未退出（残留编号：{rem}）"
     return True, ""
 
 
@@ -248,9 +254,11 @@ def terminate_pid(
         # 目标本来就已经不在，按已结束处理
         return True, ""
     except psutil.AccessDenied:
-        return False, f"拒绝访问（PID {pid}）"
+        log.debug("打开 PID %s 拒绝访问", pid)
+        return False, f"拒绝访问（编号 {pid}）"
     except Exception as exc:  # noqa: BLE001
-        return False, f"打开 PID {pid} 失败：{type(exc).__name__}: {exc}"
+        log.debug("打开 PID %s 失败：%s: %s", pid, type(exc).__name__, exc)
+        return False, f"打开编号 {pid} 失败"
 
     if expected_name is not None:
         try:
@@ -258,11 +266,15 @@ def terminate_pid(
         except (psutil.NoSuchProcess, psutil.ZombieProcess):
             return True, ""
         except psutil.AccessDenied:
-            return False, f"拒绝访问，无法核验 PID {pid} 的程序名"
+            log.debug("拒绝访问，无法核验 PID %s 的程序名", pid)
+            return False, f"拒绝访问，无法核验编号 {pid} 的程序名"
         except Exception as exc:  # noqa: BLE001
-            return False, f"无法核验 PID {pid} 的程序名：{type(exc).__name__}"
+            log.debug("无法核验 PID %s 的程序名：%s: %s", pid, type(exc).__name__, exc)
+            return False, f"无法核验编号 {pid} 的程序名"
         if actual_name.lower() != expected_name.lower():
-            return False, f"PID {pid} 程序名不匹配（实际 {actual_name}，期望 {expected_name}），防复用拒绝误杀"
+            log.debug("PID %s 程序名不匹配（实际 %s，期望 %s），防复用拒绝误杀",
+                      pid, actual_name, expected_name)
+            return False, f"编号 {pid} 程序名不匹配，防复用拒绝误杀"
 
     targets: list[psutil.Process] = []
     if tree:
@@ -313,9 +325,12 @@ def terminate_by_name(
             # 刚退出，直接视为已结束
             continue
         except psutil.AccessDenied:
-            pre_denied.append(f"PID {info.pid}({info.name})")
+            log.debug("按名结束时拒绝访问 PID %s (%s)", info.pid, info.name)
+            pre_denied.append(f"编号 {info.pid}")
         except (psutil.Error, OSError) as exc:
-            pre_denied.append(f"PID {info.pid}({type(exc).__name__})")
+            log.debug("按名结束时打开 PID %s (%s) 失败：%s: %s",
+                      info.pid, info.name, type(exc).__name__, exc)
+            pre_denied.append(f"编号 {info.pid}")
 
     if not targets and not pre_denied:
         return True, ""

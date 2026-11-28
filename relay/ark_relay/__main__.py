@@ -60,6 +60,79 @@ def log_file_error() -> "OSError | None":
     return _LOG_FILE_ERROR[0]
 
 
+_SENSITIVE_KEY_RE = re.compile(
+    r"(?i)(token|secret|password|passwd|apikey|api_key|authorization|cookie|pin)"
+)
+_SENSITIVE_VAL_RE = re.compile(r"(?i)(key=|secret=|token=)([^&\s]+)")
+
+
+def _redact_structlog(_logger, _method_name: str, event_dict: dict) -> dict:
+    """统一脱敏处理器：屏蔽结构化日志字段中的密钥/令牌与 URL 查询参数敏感值。"""
+    for k in list(event_dict.keys()):
+        if k == "event":
+            if isinstance(event_dict[k], str):
+                event_dict[k] = _SENSITIVE_VAL_RE.sub(r"\1***", event_dict[k])
+            continue
+        if _SENSITIVE_KEY_RE.search(str(k)):
+            event_dict[k] = "***"
+        elif isinstance(event_dict[k], str):
+            event_dict[k] = _SENSITIVE_VAL_RE.sub(r"\1***", event_dict[k])
+    return event_dict
+
+
+def _render_stdlib_kwargs(_logger, _method_name: str, event_dict: dict):
+    """将结构化上下文渲染为标准库 logging 参数，完整保留 exc_info/extra 供 errwatch 与 relay.log 使用。"""
+    exc_info = event_dict.pop("exc_info", None)
+    extra = event_dict.pop("extra", None)
+    stack_info = event_dict.pop("stack_info", False)
+    event = str(event_dict.pop("event", ""))
+    event_dict.pop("logger", None)
+    event_dict.pop("level", None)
+    if event_dict:
+        extras = " ".join(f"{k}={v}" for k, v in event_dict.items())
+        msg = f"{event} | {extras}" if event else extras
+    else:
+        msg = event
+    kw: dict = {}
+    if exc_info is not None:
+        kw["exc_info"] = exc_info
+    if extra is not None:
+        kw["extra"] = extra
+    if stack_info:
+        kw["stack_info"] = stack_info
+    return (msg,), kw
+
+
+def _configure_structlog() -> bool:
+    """配置 structlog 包装标准库 logging：100% 保留既有 errwatch 管道与 relay.log 行格式。"""
+    try:
+        import structlog  # noqa: PLC0415
+    except ImportError:
+        return False
+    structlog.configure(
+        processors=[
+            structlog.contextvars.merge_contextvars,
+            structlog.stdlib.filter_by_level,
+            structlog.stdlib.PositionalArgumentsFormatter(),
+            _redact_structlog,
+            _render_stdlib_kwargs,
+        ],
+        wrapper_class=structlog.stdlib.BoundLogger,
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        cache_logger_on_first_use=False,
+    )
+    return True
+
+
+def get_struct_logger(name: str = "ark"):
+    """返回绑定至标准库 logging 的 structlog 记录器（缺依赖时优雅退回标准 logging.Logger）。"""
+    try:
+        import structlog  # noqa: PLC0415
+    except ImportError:
+        return logging.getLogger(name)
+    return structlog.stdlib.get_logger(name)
+
+
 def _setup_logging(verbose: bool) -> None:
     """Log to stderr, and to a UTF-8 file when ARK_LOG_FILE is set.
 
@@ -84,6 +157,7 @@ def _setup_logging(verbose: bool) -> None:
         datefmt="%Y-%m-%d %H:%M:%S",
         handlers=handlers,
     )
+    _configure_structlog()
 
 
 def _parse_dotenv_value(raw: str) -> str:
@@ -425,7 +499,7 @@ def cmd_local(cfg: Config) -> int:
         # to start because its own guard misbehaved is worse than two relays.
         logging.getLogger("ark").exception("单实例锁异常，忽略并继续启动")
     engine = _build_local_engine(cfg)
-    log = logging.getLogger("ark")
+    log = get_struct_logger("ark")
     log.info("本机模式启动，监视 %s", cfg.history_dir)
     engine.bootstrap()  # never replay pre-existing history as fresh alerts
     log.info("注意：本机模式无法监督「机器没开机」——它自己也在这台机器上")

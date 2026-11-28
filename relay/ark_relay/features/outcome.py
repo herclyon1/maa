@@ -58,29 +58,34 @@ def _unquote(s: str) -> str:
     return re.sub(r'\\(.)', lambda m: {"n": "\n", "t": "\t"}.get(m.group(1), m.group(1)), s)
 
 
-def po_pairs(text: str) -> list[tuple[str, str]]:
-    """(msgid, msgstr) of a gettext .po file: multi-line strings joined, obsolete (#~) entries,
-    plural forms and empty translations left out."""
+def _po_pairs_fallback(text: str) -> list[tuple[str, str]]:
+    """无 polib 时的纯标准库兜底解析（兼容无虚拟环境的裸 Mac Python），同样过滤 fuzzy/obsolete/plural。"""
     pairs: list[tuple[str, str]] = []
     cur: dict[str, str] = {}
     key = ""
+    fuzzy = False
 
     def flush() -> None:
-        if cur.get("msgid") and cur.get("msgstr") and "msgid_plural" not in cur:
+        if not fuzzy and cur.get("msgid") and cur.get("msgstr") and "msgid_plural" not in cur:
             pairs.append((cur["msgid"], cur["msgstr"]))
 
     for raw in text.splitlines():
         line = raw.strip()
-        if not line or line.startswith("#"):
-            if not line and cur:
+        if not line:
+            if cur:
                 flush()
                 cur, key = {}, ""
+            fuzzy = False
+            continue
+        if line.startswith("#"):
+            if line.startswith("#,") and "fuzzy" in {t.strip() for t in line[2:].split(",")}:
+                fuzzy = True
             continue
         m = re.match(r'^(msgctxt|msgid_plural|msgid|msgstr(?:\[\d+\])?)\s+"(.*)"$', line)
         if m:
             if m.group(1) == "msgid" and "msgid" in cur:
                 flush()
-                cur = {}
+                cur, fuzzy = {}, False
             key = m.group(1)
             cur[key] = _unquote(m.group(2))
         elif line.startswith('"') and line.endswith('"') and key:
@@ -88,6 +93,27 @@ def po_pairs(text: str) -> list[tuple[str, str]]:
     if cur:
         flush()
     return pairs
+
+
+def po_pairs(text: str) -> list[tuple[str, str]]:
+    """用 polib 解析 gettext .po 的 (msgid, msgstr) 对：保留 BOM 与多行拼接，自动过滤 fuzzy、废弃(#~)、复数与空译文。"""
+    clean = str(text or "").lstrip("\ufeff")
+    if "\n" not in clean and "\r" not in clean:
+        return []
+    try:
+        import polib  # noqa: PLC0415
+    except ImportError:
+        return _po_pairs_fallback(clean)
+    try:
+        catalog = polib.pofile(clean)
+    except (OSError, ValueError):
+        return _po_pairs_fallback(clean)
+    return [
+        (entry.msgid, entry.msgstr)
+        for entry in catalog
+        if not entry.obsolete and not entry.fuzzy and not entry.msgid_plural
+        and entry.msgid and entry.msgstr
+    ]
 
 
 def ts_pairs(text: str) -> list[tuple[str, str]]:
