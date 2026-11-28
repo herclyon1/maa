@@ -10,26 +10,23 @@ collector_maaend re-exports the readers it used to hold, under their old names.
 """
 from __future__ import annotations
 
-import gzip
 import json
 import logging
 import re
 import threading
-import zlib
 from datetime import datetime, timedelta
 from pathlib import Path
 from collections import Counter
+from ark_relay.core import maafw_parser
 from ark_relay.core.config import SERVER_TZ
 
 log = logging.getLogger("ark.collector_maaend")
 
-# The game's storage-full notice as MaaEnd's OCR logs it.
+# 游戏内「仓储空间已满」提示词（只认真实 OCR 识别结果，绝不从 [param_.expected=...] 裸搜）
 _END_STORAGE_FULL = "仓储空间已满"
 
-# Strips the process / thread / source-file brackets between a framework line's
-# stamp+level and its message.
-_FW_META = re.compile(r"^(\[[^\]]+\]\[[A-Z]{3}\])(?:\[Px\d+\]\[Tx\d+\](?:\[[^\]]*\])?(?:\[L\d+\])?(?:\[[^\]]*\])?)?\s*")
-# Framework event lines and ERR / WRN lines.
+# 复用 maafw_parser 唯一结构化规则（保留历史模块级常量名，供既有调用方与测试引用）
+_FW_META = maafw_parser._FW_META
 _FW_PICK = re.compile(r"\[msg=|^\[[^\]]+\]\[(?:ERR|WRN)\]")
 
 _MXU_STAMP = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) ")
@@ -40,129 +37,61 @@ _MXU_INSTALLED = "更新安装完成"
 UPDATE_AT_START_S = (-2, 30)
 UPDATE_INSTALL_S = 30
 
-
-# MaaFW rotates maafw.log to maafw.bak.<YYYY.MM.DD-HH.MM.SS.mmm>.log and gzips it (….log.gz; one
-# still being written ends in .tmp and is left alone). The stamp is the moment of the rotation, so
-# a file holds what was logged before it. 2026-11-20 the 09:34-10:46 part of the 早班 was in three
-# such files (09.40.02.867, 10.13.19.711, 10.46.38.827) and maafw.log began at 10:46:38: read
-# without them, the 「协议更新」 dialog of 09:34:28 was not there for _dialog_seen.
-_BAK_END = re.compile(r"maafw\.bak\.(\d{4})\.(\d{2})\.(\d{2})-(\d{2})\.(\d{2})\.(\d{2})(?:\.(\d{1,6}))?")
+_BAK_END = maafw_parser._BAK_END
 
 
 def _naive(t: datetime) -> datetime:
-    """`t` on the machine's clock (MaaFW stamps its lines in it) without a zone."""
-    return t.astimezone(SERVER_TZ).replace(tzinfo=None) if t.tzinfo else t
+    """将时间转为游戏机本地时钟（北京时间，不带时区），与 maafw.log 行头一致。"""
+    return maafw_parser._naive(t)
 
 
 def _bak_time(name: str) -> "datetime | None":
-    """Rotation stamp parsed from a maafw.bak.<stamp>.log[.gz] name; None if invalid."""
-    m = _BAK_END.search(name)
-    if not m:
-        return None
-    try:
-        base = datetime(*map(int, m.groups()[:6]))
-    except ValueError:
-        return None
-    frac = m.group(7) or ""
-    if not frac:
-        return base
-    # Unpadded milliseconds, matching shot_time (17/160 maafw.bak names have 2 digits, e.g. .93 = 93 ms).
-    return base + (timedelta(milliseconds=int(frac)) if len(frac) <= 3
-                   else timedelta(microseconds=int(frac[:6].ljust(6, "0"))))
-
-
-def _bak_stem(f: Path) -> str:
-    return f.name[:-3] if f.suffix == ".gz" else f.name
+    """解析轮转文件名 `maafw.bak.<stamp>.log[.gz]` 的轮转时刻（委派给 maafw_parser）。"""
+    return maafw_parser.bak_time(name)
 
 
 def _fw_files(maaend_dir, t0: "datetime | None" = None, t1: "datetime | None" = None,
               *, include_gz: bool = False) -> list[Path]:
-    """MaaFW's logs (main debug/ and cpp-algo/debug/, each rotated independently).
-    Without a window: the plain ones (or plain + gzipped when `include_gz`), preferring plain
-    when both exist for one rotation. With one: maafw.log plus, per directory, the rotated
-    ones (plain or gzipped) covering [t0, t1] - each ending at or after t0, up to the first
-    ending after t1."""
-    debug = Path(maaend_dir) / "debug"
-    dirs = (debug, debug / "cpp-algo" / "debug")
-    if t0 is None or t1 is None:
-        if not include_gz:
-            return sorted(f for d in dirs for f in d.glob("maafw*.log"))
-        files: list[Path] = []
-        for d in dirs:
-            plain = list(d.glob("maafw*.log"))
-            files.extend(f for f in plain if not _BAK_END.search(f.name))
-            rot = []
-            for f in [*plain, *d.glob("maafw.bak.*.log.gz")]:
-                if (end := _bak_time(f.name)) is not None:
-                    rot.append((end, f.suffix == ".gz", _bak_stem(f), f))
-            rot.sort()
-            seen: set[str] = set()
-            for _end, _is_gz, stem, f in rot:
-                if stem not in seen:
-                    seen.add(stem)
-                    files.append(f)
-        return sorted(files)
-    lo, hi = _naive(t0).replace(microsecond=0), _naive(t1)
-    files = []
-    for d in dirs:
-        plain = list(d.glob("maafw*.log"))
-        files.extend(f for f in plain if not _BAK_END.search(f.name))
-        rotated = []
-        for f in [*plain, *d.glob("maafw.bak.*.log.gz")]:
-            if (end := _bak_time(f.name)) is not None:
-                rotated.append((end, f.suffix == ".gz", _bak_stem(f), f))
-        rotated.sort()
-        seen = set()     # 11-15 left both maafw.bak.<stamp>.log and its .log.gz: the same lines once
-        for end, _is_gz, stem, f in rotated:
-            if stem in seen or end < lo:
-                continue
-            seen.add(stem)
-            files.append(f)
-            if end.replace(microsecond=0) > hi:
-                break
-    return sorted(files)
+    """列出双目录 MaaFW 日志文件（委派给 maafw_parser；给时间窗时默认含 .log.gz）。"""
+    want_gz = True if (t0 is not None and t1 is not None) else include_gz
+    return maafw_parser.fw_files(maaend_dir, t0, t1, include_gz=want_gz)
 
 
 def _fw_lines(files: list[Path], t0: datetime, t1: datetime, want=None) -> list[str]:
-    """Lines of `files` stamped from t0 to t1 (whole seconds) for which `want(line)`
-    holds (every line when `want` is None), trailing newline removed. A .gz is read
-    through gzip. Unreadable or corrupt files are skipped."""
+    """从指定文件列表读取 `[t0, t1]`（整秒）内的行，损坏或不可读文件自动跳过。"""
     lo, hi = f"[{_naive(t0):%Y-%m-%d %H:%M:%S}", f"[{_naive(t1):%Y-%m-%d %H:%M:%S}~"
     out: list[str] = []
     for f in files:
-        try:
-            opener = gzip.open(f, "rt", encoding="utf-8", errors="replace") if f.suffix == ".gz" \
-                else f.open(encoding="utf-8", errors="replace")
-            with opener as fh:
-                out.extend(line.rstrip("\n") for line in fh
-                           if lo <= line[:24] <= hi and (want is None or want(line)))
-        except (OSError, EOFError, zlib.error):
-            continue
+        lines = maafw_parser._read_file_lines(f, lo, hi)
+        if want is None:
+            out.extend(lines)
+        else:
+            out.extend(line for line in lines if want(line))
     return out
 
 
 def _short(line: str) -> "tuple[str, str]":
-    """(the line without the bracket metadata, its message body)."""
-    short = _FW_META.sub(r"\1 ", line)
-    return short, short.split("]", 2)[-1]
+    """剥离行头方括号元数据，返回 `(精简行, 正文)`。"""
+    return maafw_parser.strip_fw_meta(line)
 
 
 def maafw_text(maaend_dir, t0: "datetime | None" = None, t1: "datetime | None" = None) -> str:
-    """The storage-full lines of MaaEnd's framework logs (including rotated .log.gz),
-    or "" when there is no directory or nothing to read."""
+    """读取 MaaEnd 双目录框架日志（含轮转 .log.gz）中真实 OCR 命中「仓储空间已满」的行。
+
+    走 maafw_parser.find_ocr_hits 物理隔离 [param_.expected=...] 规则配置区，
+    绝不再用裸子串搜 `_END_STORAGE_FULL`。
+    """
     if not maaend_dir:
         return ""
-    files = _fw_files(maaend_dir, t0, t1) if (t0 is not None and t1 is not None) else _fw_files(maaend_dir, include_gz=True)
-    out: list[str] = []
-    for f in files:
-        try:
-            opener = gzip.open(f, "rt", encoding="utf-8", errors="replace") if f.suffix == ".gz" \
-                else f.open(encoding="utf-8", errors="replace")
-            with opener as fh:
-                out.extend(line for line in fh if _END_STORAGE_FULL in line)
-        except (OSError, EOFError, zlib.error):
-            continue
-    return "".join(out)
+    hits = maafw_parser.find_ocr_hits(
+        maaend_dir,
+        (_END_STORAGE_FULL,),
+        t0=t0,
+        t1=t1,
+        include_gz=True,
+        dedup=False,
+    )
+    return "".join(h.line + "\n" for h in hits)
 
 
 def maafw_window(maaend_dir, t0: datetime, t1: datetime) -> tuple[list[str], str]:
@@ -249,34 +178,28 @@ def update_restart_version(maaend_dir, started) -> str:
     return ""
 
 
-_FW_EVENT = re.compile(r"\[msg=(Tasker\.Task\.\w+|Node\.PipelineNode\.Succeeded)\]\s*\[details=(\{.*\})\]\s*$")
-_FW_AT = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?)\]")
 TRAIL_SLACK_S = 5
 
 
 def task_events(maaend_dir, t0: datetime, t1: datetime) -> list:
-    """MaaFW's task and node events from t0 - TRAIL_SLACK_S to t1 + TRAIL_SLACK_S,
-    as (time, "Tasker.Task.Starting" | ... | "Node.PipelineNode.Succeeded", details),
-    oldest first; [] when there is no directory or nothing there. Read once and
-    handed to task_trail for each task of a run: the rotated files are tens of MB each."""
+    """读取 `[t0 - TRAIL_SLACK_S, t1 + TRAIL_SLACK_S]` 内的任务与节点事件。
+
+    走 maafw_parser 唯一结构化事件解析层，返回按时间升序排列的
+    `(time, "Tasker.Task.Starting" | ... | "Node.PipelineNode.Succeeded", details)`。
+    """
     if not maaend_dir:
         return []
     lo = t0 - timedelta(seconds=TRAIL_SLACK_S)
     hi = t1 + timedelta(seconds=TRAIL_SLACK_S)
-    lines = _fw_lines(_fw_files(maaend_dir, lo, hi), lo, hi,
-                      lambda line: "[msg=Tasker.Task." in line or "[msg=Node.PipelineNode.Succeeded]" in line)
     events = []
-    for line in lines:
-        m, at = _FW_EVENT.search(line), _FW_AT.match(line)
-        if not m or not at:
+    for line in maafw_parser.iter_fw_lines(maaend_dir, lo, hi, include_gz=True, dedup=False):
+        if "[msg=Tasker.Task." not in line and "[msg=Node.PipelineNode.Succeeded]" not in line:
             continue
-        try:
-            details = json.loads(m.group(2))
-            when = datetime.fromisoformat(at.group(1))
-        except ValueError:
+        ev = maafw_parser.parse_event_line(line)
+        if ev is None or ev.timestamp is None:
             continue
-        if isinstance(details, dict):
-            events.append((when, m.group(1), details))
+        if ev.msg.startswith("Tasker.Task.") or ev.msg == "Node.PipelineNode.Succeeded":
+            events.append((ev.timestamp, ev.msg, ev.details))
     events.sort(key=lambda e: e[0])
     return events
 
@@ -928,10 +851,37 @@ def _stamp(line: str) -> "datetime | None":
         return None
 
 
-def _storage_full_times(text: str) -> list[datetime]:
-    """When the game's storage-full notice was on screen, from any log lines."""
-    return [t for line in text.splitlines()
-            if _END_STORAGE_FULL in line and (t := _stamp(line)) is not None]
+def _is_fw_log_line(line: str) -> bool:
+    """判断一行是否属于 MaaFW 框架日志（含规则配置区/OCR JSON/事件行），用于隔离裸子串投毒。"""
+    return bool(
+        _END_FW_LINE.match(line)
+        or "[param_." in line
+        or "[all_results_=" in line
+        or "[filtered_results_=" in line
+        or "[best_result_=" in line
+        or "[msg=" in line
+    )
+
+
+def _line_has_storage_full(line: str, *, from_fw: bool = False) -> bool:
+    """判断单行日志是否真实命中「仓储空间已满」（供 collector_maaend 与 machinechecks #30 共用的唯一口径）。
+
+    - 框架日志行（`from_fw=True` 或 `_is_fw_log_line(line)`）：严格走 `maafw_parser.ocr_hit_contains`，
+      物理排除 `[param_.expected=["仓储空间已满"]]` 规则投毒，同时保留真实框架 OCR 命中；
+    - AUTO-MAS 运行日志中的普通中文提示行：保留直接匹配。
+    """
+    if from_fw or _is_fw_log_line(line):
+        return maafw_parser.ocr_hit_contains(line, (_END_STORAGE_FULL,))
+    return _END_STORAGE_FULL in line
+
+
+def _storage_full_times(text: str, *, from_fw: bool = False) -> list[datetime]:
+    """提取日志中「仓储空间已满」真实出现的时间戳列表（复用 `_line_has_storage_full` 唯一口径）。"""
+    out: list[datetime] = []
+    for line in (text or "").splitlines():
+        if _line_has_storage_full(line, from_fw=from_fw) and (t := _stamp(line)) is not None:
+            out.append(t)
+    return out
 
 
 def _claim_failures(lines: list[str]) -> list[tuple[str, int, int]]:
@@ -951,15 +901,12 @@ def _claim_failures(lines: list[str]) -> list[tuple[str, int, int]]:
 
 
 def _maaend_fail_causes(text: str, fw_text: str = "") -> dict:
-    """{failed task name: BAG_FULL} for essence failures proven to be a full bag.
+    """识别基质刷取「点了确认领取后失败」是否确由背包满导致，返回 `{任务名: BAG_FULL}`。
 
-    An essence failure right after the claim click is a full bag only when the
-    storage-full notice shows up (in this log or in `fw_text`, MaaEnd's
-    framework log) between the click and _STORAGE_FULL_AFTER_S after the
-    failure. Without the notice no cause is named (claim_lines carries the raw
-    lines instead)."""
+    `fw_text` 一律走结构化 OCR 命中检测（绝不裸搜子串），彻底免疫 `[param_.expected=...]` 投毒。
+    """
     causes: dict = {}
-    notices = _storage_full_times(text + "\n" + fw_text)
+    notices = _storage_full_times(text, from_fw=False) + _storage_full_times(fw_text, from_fw=True)
     lines = text.splitlines()
     for name, ci, fi in _claim_failures(lines):
         click, failed = _stamp(lines[ci]), _stamp(lines[fi])
@@ -981,23 +928,10 @@ LOGGED_OUT = "这个号在别的设备上登录了，游戏弹「登录认证已
 AGREEMENT_TEXT = "请您仔细阅读并同意以下协议"
 AGREEMENT = "游戏停在「协议更新」窗口，要人点同意"
 
-# Recognized OCR text always sits inside a JSON `"text":"..."` value (OCRer.cpp
-# [all_results_=...] / Recognizer.cpp detail.all), never inside `[param_.expected=[...]]`.
-# MaaEnd v3.3.0 added `"登录认证已失效"` to param_.expected on normal-gameplay checks;
-# 2026-11-28 09:32/09:33 (#209/#212) raw substring search matched param_.expected with
-# filtered_results_=[] and killed two healthy MaaEnd runs in a row.
-_OCR_TEXT_VAL = re.compile(r'"text"\s*:\s*"((?:[^"\\]|\\.)*)"')
-
 
 def ocr_read_has(line: str, forms: "tuple[str, ...]") -> bool:
-    """True only when one of `forms` appears inside an OCR `"text":"..."` value on `line`
-    (never in `[param_.expected=[...]]` or pipeline node configs)."""
-    if not any(x in line for x in forms):
-        return False
-    head = line.split("[param_.", 1)[0]
-    if not any(x in head for x in forms):
-        return False
-    return any(any(x in m.group(1) for x in forms) for m in _OCR_TEXT_VAL.finditer(head))
+    """判断单行框架日志的真实 OCR 识别结果是否命中任一词条（委派给 maafw_parser，物理隔离 [param_.）。"""
+    return maafw_parser.ocr_hit_contains(line, forms)
 
 
 # A dialog read this long before the task's own 「任务开始」 line still counts as read during it:
@@ -1047,11 +981,7 @@ def _causes_from_reads(text: str, reads: list[datetime], cause: str, *, during: 
 
 
 def _add_logged_out(text: str, maaend_dir, failed: list[str], causes: dict, out: dict) -> dict:
-    """`causes` with LOGGED_OUT for the tasks that failed at or after that dialog and
-    AGREEMENT for those with a read during the task, out["maaend_logged_out_at"] /
-    out["maaend_agreement_at"] set; unchanged when nothing failed or neither was seen.
-    A cause already proven (a full bag) stays; for a task after both, the logout is named.
-    Scans the framework logs once for both dialogs (~90 MB a file)."""
+    """结合双目录框架日志真实 OCR 命中，补充「被顶下线」与「协议更新」失败原因（单遍扫描）。"""
     if not failed or not maaend_dir:
         return causes
     stamps = [t for line in text.splitlines() if (t := _line_or_stamp(line))]
@@ -1059,12 +989,24 @@ def _add_logged_out(text: str, maaend_dir, failed: list[str], causes: dict, out:
         return causes
     t0, t1 = min(stamps), max(stamps)
     q0 = t0 - timedelta(seconds=TASK_START_SLACK_S)
-    out_forms = (LOGGED_OUT_TEXT, json.dumps(LOGGED_OUT_TEXT).strip('"'))
-    agr_forms = (AGREEMENT_TEXT, json.dumps(AGREEMENT_TEXT).strip('"'))
-    hits = _fw_lines(_fw_files(maaend_dir, q0, t1), q0, t1,
-                     lambda line: ocr_read_has(line, out_forms) or ocr_read_has(line, agr_forms))
-    out_reads = sorted(t for h in hits if ocr_read_has(h, out_forms) and (t := _line_or_stamp(h)) and t >= t0)
-    agr_reads = sorted(t for h in hits if ocr_read_has(h, agr_forms) and (t := _line_or_stamp(h)) and t >= q0)
+    hits = maafw_parser.find_ocr_hits(
+        maaend_dir,
+        (LOGGED_OUT_TEXT, AGREEMENT_TEXT),
+        t0=q0,
+        t1=t1,
+        include_gz=True,
+        dedup=False,
+    )
+    out_reads = sorted(
+        h.timestamp for h in hits
+        if h.timestamp is not None and h.timestamp >= t0
+        and any(LOGGED_OUT_TEXT in seg for seg in h.texts)
+    )
+    agr_reads = sorted(
+        h.timestamp for h in hits
+        if h.timestamp is not None and h.timestamp >= q0
+        and any(AGREEMENT_TEXT in seg for seg in h.texts)
+    )
     at, lost = _causes_from_reads(text, out_reads, LOGGED_OUT, during=False)
     if at:
         out["maaend_logged_out_at"] = at

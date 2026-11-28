@@ -884,7 +884,7 @@ def _part_r11_ledger_15_and_boot_lock():
         "[2026-11-20 09:11:00] 点击确认领取按钮\n"
         "[2026-11-20 09:11:02] 任务失败: 基质刷取\n"
     )
-    fw_bag = "[2026-11-20 09:11:01.000][INF] OCR: 仓储空间已满\n"
+    fw_bag = '[2026-11-20 09:11:01.000][DBG][Px1][Tx1][OCRer.cpp] [all_results_=[{"text":"仓储空间已满"}]] [param_.expected=[]]\n'
     causes30 = collector_maaend._maaend_fail_causes(bag_log, fw_bag)
     check("#30 detects 背包满了 cause when 仓储空间已满 near claim failure",
           causes30.get("基质刷取"), collector_maaend.BAG_FULL)

@@ -1895,9 +1895,12 @@ def _part_maaend_agreement():
     lines = C._fw_lines(sel, datetime(2026, 11, 20, 9, 30), datetime(2026, 11, 20, 10, 0))
     check("损坏 deflate 体（zlib.error）跳过不崩，正常文件仍读出",
           any(C.AGREEMENT_TEXT in x for x in lines), True)
-    # N2: maafw_text reads rotated .log.gz
+    # N2: maafw_text reads rotated .log.gz (真实结构化 OCR 命中，拒绝 param_.expected 裸子串)
     (d_edge / "debug" / "maafw.bak.2026.11.20-10.30.00.000.log.gz").write_bytes(
-        gzip.compress(b"[2026-11-20 09:36:00.000] \xe4\xbb\x93\xe5\x82\xa8\xe7\xa9\xba\xe9\x97\xb4\xe5\xb7\xb2\xe6\xbb\xa1\n"))
+        gzip.compress(
+            '[2026-11-20 09:36:00.000][DBG][Px1][Tx1][OCRer.cpp] [all_results_=[{"text":"因仓储空间已满，部分物品未能完全领取"}]] [param_.expected=[]]\n'
+            .encode("utf-8")
+        ))
     check("maafw_text 也能从 .log.gz 读到仓储空间已满", "仓储空间已满" in C.maafw_text(d_edge), True)
     # M5: adjacent task boundary (0.15s apart), millisecond precision, first-line slack, and no false stamp
     h_adj = (
