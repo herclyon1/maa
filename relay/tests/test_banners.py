@@ -1352,8 +1352,9 @@ def _part_banners():  # noqa: C901
         img3 = ("https://i0.hdslb.com/bfs/new_dyn/e1826ff7fe229d2f29d8a715a4ee4eee1955897084.jpg", 1080, 14717)
 
         def fake(feed):
-            """A get() serving spi / nav, and `feed(n, offset)` for the n-th feed request."""
-            asked = {"spi": 0, "feed": []}
+            """A get() serving spi / nav, and `feed(n, offset)` for the n-th WBI space feed request.
+            opus/feed/space 请求单记到 asked['opus'] 并返回空（或旧格式）以便验证 WBI 次兜底逻辑。"""
+            asked = {"spi": 0, "feed": [], "opus": []}
 
             def get(url, cookie):
                 if "finger/spi" in url:
@@ -1362,6 +1363,9 @@ def _part_banners():  # noqa: C901
                 if "/nav" in url:
                     return nav
                 q = dict(urllib.parse.parse_qsl(url.split("?", 1)[1], keep_blank_values=True))
+                if "opus/feed/space" in url:
+                    asked["opus"].append((q, cookie))
+                    return empty
                 asked["feed"].append((q, cookie))
                 return feed(len(asked["feed"]), q["offset"])
             return get, asked
@@ -1371,10 +1375,11 @@ def _part_banners():  # noqa: C901
         slept: list = []
         get, asked = fake(lambda n, off: by_offset[off])
         got = _b._bili_poster("3.7", now, get, slept.append, lambda: next(ticks))
-        check("B 站（真实三页）：第 3 页找到 3.7 版本资讯，第 3 张是 1080x14717 长图",
+        check("B 站（真实三页）：opus 失败退回 WBI，第 3 页找到 3.7 版本资讯，第 3 张是 1080x14717 长图",
               (got[0], got[2][2], "3.7版本" in got[1]) if got else None, (post, img3, True))
-        check("B 站：按 offset 翻页，每页都签名", [(q["offset"], "w_rid" in q and "wts" in q) for q, _c in asked["feed"]],
-              [("", True), (pages[0]["data"]["offset"], True), (pages[1]["data"]["offset"], True)])
+        check("B 站：先试 opus 主路径再退回 WBI 按 offset 翻页，每页都签名",
+              (len(asked["opus"]) >= 1, [(q["offset"], "w_rid" in q and "wts" in q) for q, _c in asked["feed"]]),
+              (True, [("", True), (pages[0]["data"]["offset"], True), (pages[1]["data"]["offset"], True)]))
         check("B 站：nav 的 WBI 键", _b.bili_wbi_keys(nav),
               ("7cd084941338484aae1ad9425b84077c", "4932caff0ff746eab6f01bf08b70ac45"))
 
@@ -1382,9 +1387,11 @@ def _part_banners():  # noqa: C901
         get, asked = fake(lambda n, off: empty if n <= 2 else by_offset[off])
         got = _b._bili_poster("3.7", now, get, slept.append, lambda: next(ticks))
         check("B 站：空列表（风控）换新 buvid 重试后照样找到", got[0] if got else None, post)
-        check("B 站：每次重试都换 buvid、重新签 wts",
-              (asked["spi"], len({c for _q, c in asked["feed"][:3]}), len({q["wts"] for q, _c in asked["feed"][:3]})),
-              (3, 3, 3))
+        check("B 站：opus 重试与 WBI 重试每次都换新 buvid、重新签 wts",
+              (len({c for _q, c in asked["opus"]}),
+               len({c for _q, c in asked["feed"][:3]}),
+               len({q["wts"] for q, _c in asked["feed"][:3]})),
+              (len(asked["opus"]), 3, 3))
 
         # every try empty: a source problem with the raw shape, not "no post"
         get, asked = fake(lambda n, off: empty)
@@ -1473,10 +1480,12 @@ def _part_banners():  # noqa: C901
             check("库街区没帖、B 站被风控：没有时间（不编）",
                   _b._wuwa_poster_span("3.7", "余心所向九死未悔", "锁暝", now, lambda u: [], tr,
                                        lambda p, d: {"data": {"list": []}}, get), None)
-            check("B 站的问题记进来源记录，带原始形状", tr.problems,
-                  ['鸣潮｜版本资讯｜B 站｜BiliFeedProblem: space feed page 1 listed nothing in 5 tries (risk control, '
-               'not "no post"): {"code": 0, "message": "0", "data": {"update_num": "0", "update_baseline": "", '
-               '"offset": "", "has_more": false, "total": "0", "items": "<0 items>"}, "ttl": 1}'])
+            check("B 站的问题记进来源记录，带原始形状（opus 主路径与 WBI 次兜底双记录）",
+                  (len(tr.problems),
+                   tr.problems[0].startswith("鸣潮｜版本资讯｜B 站｜BiliFeedProblem: opus feed page 1 listed nothing"),
+                   "space fallback failed: space feed page 1 listed nothing in 5 tries" in tr.problems[0],
+                   '"items": "<0 items>"' in tr.problems[0]),
+                  (1, True, True, True))
             import tempfile
             with tempfile.TemporaryDirectory() as sd:
                 _b.save_trace(Path(sd), now, "x", tr)
@@ -2872,7 +2881,8 @@ def _part_banner_post_miss():
     check("还是拿到时间", got, span)
     warns = logs.warnings()
     check("one plain WARNING pushed straight to group: a door failed, the other gave the time",
-          [("哔哩哔哩那一帖给出了" in m, "KuroListProblem" in m) for m in warns], [(True, True)])
+          [("哔哩哔哩那一帖给出了" in m, "库街区取不到" in m, texts.plain(m)) for m in warns],
+          [(True, True, [])])
     check("its first line is plain",
           [texts.plain(m.splitlines()[0]) for m in warns], [[]])
     check("pushed to group", len(pushed(want=1)) >= 1, True)
@@ -2891,8 +2901,11 @@ def _part_banner_post_miss():
     check("没有时间（不编）", got, None)
     warns = logs.warnings()
     check("只有一条 WARNING", len(warns), 1)
-    check("……点名两边", ("库街区没有这一帖" in (warns or [""])[0], "B 站没有这一帖" in (warns or [""])[0]),
-          (True, True))
+    check("……点名两边且整句纯中文",
+          ("库街区没有这一帖" in (warns or [""])[0],
+           "哔哩哔哩没有这一帖" in (warns or [""])[0],
+           texts.plain((warns or [""])[0])),
+          (True, True, []))
 
     print("\n[PRTS 接口不通、页面读到了：真实接口异常照常推群；页面也不通：同样报群]")
     page = (FX / "prts_limited_page.html").read_text(encoding="utf-8")
@@ -3000,6 +3013,8 @@ def _part_bili_pinned_post():
             return {"code": 0, "data": {"b_3": "B3", "b_4": "B4=="}}
         if "/nav" in url:
             return nav
+        if "opus/feed/space" in url:
+            return {"code": 0, "data": {"items": [], "has_more": False, "offset": ""}}
         off = dict(urllib.parse.parse_qsl(url.split("?", 1)[1], keep_blank_values=True))["offset"]
         asked.append(off)
         return by_offset[off]
@@ -3833,12 +3848,8 @@ def _part_needtable_trims():
     check("origin keeps the 物品来源 chapter's blocks in order", build.trim_wiki_origin(origin),
           {"itemId": "9", "name": "O", "lines": ["采集：四号谷地"]})
 
-    raw = "https://raw.githubusercontent.com/MaaEnd/MaaEnd/v2/assets/locales/interface/zh_cn.json"
-    check("doors: three jsDelivr mirrors, then raw", build.github_doors(raw), [
-        "https://fastly.jsdelivr.net/gh/MaaEnd/MaaEnd@v2/assets/locales/interface/zh_cn.json",
-        "https://cdn.jsdelivr.net/gh/MaaEnd/MaaEnd@v2/assets/locales/interface/zh_cn.json",
-        "https://gcore.jsdelivr.net/gh/MaaEnd/MaaEnd@v2/assets/locales/interface/zh_cn.json", raw])
-    check("another URL is its own door", build.github_doors("https://example.invalid/x"), ["https://example.invalid/x"])
+    check("github_doors 与 MAAEND_RAW 已彻底删除",
+          (hasattr(build, "github_doors"), hasattr(build, "MAAEND_RAW")), (False, False))
     tried = []
 
     class _Resp:
@@ -3856,8 +3867,6 @@ def _part_needtable_trims():
 
     def _urlopen(req, timeout=None):
         tried.append(req.full_url)
-        if "gcore" not in req.full_url:
-            raise ConnectionResetError(10054, "reset")
         return _Resp('{"iconRecognition.name.item_gold": "折金票"}'.encode("utf-8"))
 
     real = build.urllib.request.urlopen
@@ -3865,13 +3874,37 @@ def _part_needtable_trims():
     try:
         src = build.RulesSource.__new__(build.RulesSource)
         src.offline, src._store, src._memo = None, (lambda name, data: None), {}
-        got = src.get_url("client-item-names", raw, build.trim_item_names)
+        blocked_overseas = []
+        for bad_url in (
+            "https://raw.githubusercontent.com/MaaEnd/MaaEnd/v2/assets/locales/interface/zh_cn.json",
+            "https://cdn.jsdelivr.net/gh/MaaEnd/MaaEnd@v2/assets/locales/interface/zh_cn.json",
+            "https://gh-proxy.com/https://raw.githubusercontent.com/x/y/z.json",
+        ):
+            try:
+                src.get_url(f"bad-{len(blocked_overseas)}", bad_url, build.trim_item_names)
+            except ValueError:
+                blocked_overseas.append(bad_url)
+        check("海外 GitHub/jsDelivr/gh-proxy 地址被硬护栏拦截且 0 发包",
+              (len(blocked_overseas), len(tried)), (3, 0))
+
+        domestic = "https://ef.yituliu.cn/api/mock-item-names.json"
+        got = src.get_url("client-item-names-domestic", domestic, build.trim_item_names)
+        check("国内可达地址正常请求并缓存（不再二次请求）",
+              (got, src.get_url("client-item-names-domestic", domestic, build.trim_item_names), len(tried)),
+              ({"item_gold": "折金票"}, {"item_gold": "折金票"}, 1))
+
+        # 本机 <maaend_dir>/assets/locales/interface/zh_cn.json 直读（0 外网）
+        d_local = tmpdir("needtable-local-")
+        zh = d_local / "assets" / "locales" / "interface" / "zh_cn.json"
+        zh.parent.mkdir(parents=True)
+        zh.write_text('{"iconRecognition.name.item_gold": "折金票"}', encoding="utf-8")
+        src2 = build.RulesSource.__new__(build.RulesSource)
+        src2.offline, src2._store, src2._memo, src2.maaend_dir = None, (lambda n, d: None), {}, d_local
+        got_local = src2.get_url("client-item-names", build.ITEM_NAMES_URL, build.trim_item_names)
+        check("ITEM_NAMES_URL 直读本机 zh_cn.json 且 0 发网",
+              (got_local, len(tried)), ({"item_gold": "折金票"}, 1))
     finally:
         build.urllib.request.urlopen = real
-    check("a reset door is skipped, the next answers", (got, [u.split("/")[2] for u in tried]),
-          ({"item_gold": "折金票"}, ["fastly.jsdelivr.net", "cdn.jsdelivr.net", "gcore.jsdelivr.net"]))
-    check("an answer is kept for the rest of the build (no second request)",
-          (src.get_url("client-item-names", raw, build.trim_item_names), len(tried)), ({"item_gold": "折金票"}, 3))
 
     check("essence weapons: code -> CN name, CN skills, type, rarity", build.trim_essence_weapons(
         {"wpn_claym_0018": {"internal_id": "wpn_claym_0018", "weapon_type": "Claymores", "rarity": 6, "icon_path": "x.png",
@@ -4718,5 +4751,356 @@ def _part_slice_m_endfield():
     print("all checks passed")
 
 
+def _part_c2_wuwa_3door_and_yituliu_domestic():
+    """C2 专项验收：鸣潮三门瀑布架构（库街区→官网 ArticleMenu.json→B 站 opus 主路径+刷新 buvid→WBI 兜底）
+    + 方舟/终末地国内一图流官网动态 chunk 解析 + 零 gh-proxy/GitHub/jsDelivr 静态检查。"""
+    import json
+    from datetime import datetime
+
+    from ark_relay.core.desktop import Line
+    from ark_relay.features import banners as _b, wuwa
+
+    now = datetime(2026, 11, 20, 12, 0)
+    span_want = (datetime(2026, 12, 3, 10, 0), datetime(2026, 12, 24, 11, 59))
+    poster_lines = [
+        Line("2026年12月3日10:00~2026年12月24日11:59（服务器时间）", 10, 100, 400, 20),
+        Line("「星辉漫落之时」角色活动唤取", 10, 140, 260, 20),
+    ]
+
+    print("[1. 鸣潮官网二门 ArticleMenu.json：兼容 articleType 51/52，跳过封面、保留长图与无宽高兜底]")
+    menu_51 = [
+        {"articleId": 5748, "articleType": 51, "articleTitle": "《鸣潮》版本资讯 | 3.8版本「旧梦凋零的百合」",
+         "startTime": "2026-11-08 18:00:00"},
+    ]
+    menu_52 = [
+        {"articleId": 5324, "articleType": 52, "articleTitle": "《鸣潮》版本资讯 | 3.6版本更新内容说明",
+         "startTime": "2026-08-18 18:00:00"},
+    ]
+    check("articleType 51 命中 3.8 版本资讯", wuwa.wuwa_site_post(menu_51, "3.8", now)[0], "5748")
+    check("articleType 52 命中 3.6 版本资讯", wuwa.wuwa_site_post(menu_52, "3.6", now)[0], "5324")
+    check("版本号前缀不误匹配（3.8 不匹配 13.8）",
+          wuwa.wuwa_site_post([{"articleId": 9999, "articleType": 51, "articleTitle": "13.8版本资讯",
+                                "startTime": "2026-11-08 18:00:00"}], "3.8", now), None)
+
+    site_html = (
+        '<p><img src="http://media-cdn-mingchao.kurogame.com/cover.png" width="720" height="1111" /></p>'
+        '<p><img src="https://media-cdn-mingchao.kurogame.com/long-banner.png" width="720" height="9247" /></p>'
+        '<p><img src="https://media-cdn-mingchao.kurogame.com/no-dims.png" /></p>'
+    )
+    imgs = wuwa._site_images(site_html)
+    check("官网 HTML 图片提取：http 升 https、保留宽高、缺宽高按 (1,3) 兜底",
+          imgs, [
+              ("https://media-cdn-mingchao.kurogame.com/cover.png", 720, 1111),
+              ("https://media-cdn-mingchao.kurogame.com/long-banner.png", 720, 9247),
+              ("https://media-cdn-mingchao.kurogame.com/no-dims.png", 1, 3),
+          ])
+    proto_rel_imgs = wuwa._site_images(
+        '<img src="//media-cdn-mingchao.kurogame.com/a.png">'
+        '<img src="https://media-cdn-mingchao.kurogame.com/a.png">'
+        '<img src="HTTP://media-cdn-mingchao.kurogame.com/b.png" width="1920" height="1080">'
+    )
+    check("中等隐患 3 回归：协议相对 // 自动补 https:、去重并兼容大写 HTTP://",
+          proto_rel_imgs, [
+              ("https://media-cdn-mingchao.kurogame.com/a.png", 1, 3),
+              ("https://media-cdn-mingchao.kurogame.com/b.png", 1920, 1080),
+          ])
+
+    print("\n[2. 三门瀑布：库街区失败 -> 官网二门直接给出，绝不打扰 B 站三门]")
+    calls: list[str] = []
+
+    def kuro_fail(path, payload):
+        calls.append("kuro")
+        raise OSError("kuro timeout")
+
+    def site_ok(url):
+        calls.append("site:" + url)
+        if "ArticleMenu.json" in url:
+            return json.dumps(menu_51, ensure_ascii=False)
+        if "5748.json" in url:
+            return json.dumps({"articleContent": site_html}, ensure_ascii=False)
+        raise AssertionError(url)
+
+    def bili_forbidden(url, cookie):
+        calls.append("bili")
+        raise AssertionError("官网二门命中时绝不该调 B 站三门")
+
+    ocr_seen: list[str] = []
+
+    def read_site_img(url):
+        ocr_seen.append(url)
+        return poster_lines if "long-banner.png" in url else []
+
+    tr2 = _b.Trace.new()
+    got2 = _b._wuwa_poster_span("3.8", "星辉漫落之时", "千咲", now, read_site_img, tr2,
+                                kuro_fail, bili_forbidden, site=site_ok)
+    check("二门官网命中返回精确起止", got2, span_want)
+    check("封面(720x1111)被过滤，直接读长图且未调 B 站",
+          (ocr_seen, "bili" in calls,
+           any("鸣潮｜版本资讯门｜鸣潮官网｜给出了" in s for s in tr2.sources)),
+          (["https://media-cdn-mingchao.kurogame.com/long-banner.png"], False, True))
+
+    print("\n[3. 三门瀑布：库街区+官网均失 -> B 站 opus 主路径(attempt>0 刷新 buvid) -> WBI 兜底]")
+    pub_ts = int(datetime(2026, 11, 10, 11, 0).timestamp())
+    opus_cookies: list[str] = []
+    spi_n = [0]
+    wbi_called = [False]
+
+    def bili_opus_retry(url, cookie):
+        if "finger/spi" in url:
+            spi_n[0] += 1
+            return {"code": 0, "data": {"b_3": f"B3_NEW_{spi_n[0]}", "b_4": f"B4_NEW_{spi_n[0]}"}}
+        if "/nav" in url or ("feed/space" in url and "opus/feed/space" not in url):
+            wbi_called[0] = True
+            raise AssertionError("opus 主路径成功时不应走 WBI 兜底")
+        if "opus/feed/space" in url:
+            opus_cookies.append(cookie)
+            if len(opus_cookies) == 1:
+                return {"code": 0, "data": {"items": [], "has_more": False, "offset": ""}}
+            return {"code": 0, "data": {
+                "has_more": False, "offset": "",
+                "items": [{"opus_id": "889900", "content": "《鸣潮》版本资讯 | 3.8版本"}],
+            }}
+        if "/detail?" in url:
+            return {"code": 0, "data": {"item": {
+                "id_str": "889900",
+                "modules": {
+                    "module_author": {"pub_ts": pub_ts},
+                    "module_dynamic": {"major": {"opus": {
+                        "summary": {"text": "《鸣潮》版本资讯 | 3.8版本\n详情"},
+                        "pics": [{"url": "https://i0.hdslb.com/opus-long.jpg", "width": 1080, "height": 5000}],
+                    }}},
+                },
+            }}}
+        raise AssertionError(url)
+
+    orig_pause = _b._pause
+    _b._pause = lambda _s: None
+    try:
+        tr3 = _b.Trace.new()
+        got3 = _b._wuwa_poster_span(
+            "3.8", "星辉漫落之时", "千咲", now,
+            lambda u: poster_lines if "opus-long.jpg" in u else [],
+            tr3, lambda p, d: {"data": {"list": []}}, bili_opus_retry,
+            site=lambda u: "[]",
+        )
+    finally:
+        _b._pause = orig_pause
+    check("三门 B 站 opus 主路径重试后命中（零调用 WBI）", (got3, wbi_called[0]), (span_want, False))
+    check("修复 bug：opus 重试 attempt>0 确实刷新了不同的 buvid3/buvid4 Cookie",
+          (len(opus_cookies), len(set(opus_cookies)), spi_n[0] >= 2),
+          (2, 2, True))
+    check("trace 按三门顺序记录了 库街区 -> 鸣潮官网 -> B 站",
+          [s.split("｜")[2] for s in tr3.sources if "｜版本资讯门｜" in s],
+          ["库街区", "鸣潮官网", "B 站"])
+
+    print("\n[4. 国内一图流官网动态 hash 提取 + Vite !0/!1 压缩解析 + 零 gh-proxy/GitHub/jsDelivr]")
+    check("banners.gh_raw 已彻底移除", hasattr(_b, "gh_raw"), False)
+    feat_dir = Path(__file__).resolve().parents[1] / "ark_relay" / "features"
+    overseas_hits = []
+    for fname in ("banners.py", "wuwa.py", "arknights.py", "endfield.py"):
+        txt = (feat_dir / fname).read_text(encoding="utf-8")
+        for tok in ("gh-proxy.com", "fastly.jsdelivr.net", "cdn.jsdelivr.net", "raw.githubusercontent.com"):
+            if tok in txt:
+                overseas_hits.append(f"{fname}:{tok}")
+    check("方舟/鸣潮/终末地卡池源码零海外镜像与 GitHub 死链", overseas_hits, [])
+
+    ak_html = (
+        '<html><head><link rel="modulepreload" href="/assets/vendor-999.js">'
+        '<script type="module" crossorigin src="/assets/main-AbCd1234.js"></script></head></html>'
+    )
+    ak_js = (
+        'const g=[{id:"old",name:"已关闭池",startDate:"2027-01-01",disabled:!0,accuracyFlag:!0},'
+        '{id:"cn_new",name:"新年限定",startDate:"2027-02-01",disabled:!1,accuracyFlag:!1},'
+        '{"id":"ann","name":"官宣活动池","startDate":"2027-03-15","disabled":false,"accuracyFlag":!0}];'
+    )
+    ak_urls = _b.extract_ak_schedule_urls(ak_html)
+    check("方舟首页动态提取 main-<hash>.js 并排在首位",
+          ak_urls, ["https://ark.yituliu.cn/assets/main-AbCd1234.js", "https://ark.yituliu.cn/assets/vendor-999.js"])
+    ak_src, ak_rows = _b._fetch_ak_schedule(get=lambda u: ak_html if u == _b._AK_YITULIU_HOME else ak_js)
+    check("方舟一图流动态抓取并正确解析 Vite !0/!1 与带/不带引号键名",
+          (ak_src, ak_rows),
+          ("https://ark.yituliu.cn/assets/main-AbCd1234.js",
+           [("新年限定", datetime(2027, 2, 1), False), ("官宣活动池", datetime(2027, 3, 15), True)]))
+
+    ef_html = '<html><head><script type="module" src="/_nuxt/EntryHash.js"></script></head></html>'
+    ef_entry = 'const r=[{path:"/tools/gacha-calculator",component:()=>be(()=>import("./CalcRoute.js"),[])}];'
+    ef_route = 'import{p as tbl}from"./PoolTableData.js";console.log(tbl);'
+    ef_data = (
+        'const e=[{poolName:"小刻",character:"小刻",poolStart:"2026/11/25 12:00:00",poolEnd:"2026/12/23 12:00:00"},'
+        '{"poolName":"未来池","character":"新干员","poolStart":"2026-12-23 12:00:00","poolEnd":"2027-01-14 06:00:00"}];'
+    )
+    ef_map = {
+        _b._EF_YITULIU_PAGE: ef_html,
+        "https://ef.yituliu.cn/_nuxt/EntryHash.js": ef_entry,
+        "https://ef.yituliu.cn/_nuxt/CalcRoute.js": ef_route,
+        "https://ef.yituliu.cn/_nuxt/PoolTableData.js": ef_data,
+    }
+    ef_src, ef_rows = _b._fetch_ef_yituliu(get=lambda u: ef_map[u])
+    check("终末地一图流动态追踪 Nuxt 入口 -> 路由 -> 数据 chunk 解析 pool_info_table",
+          (ef_src, ef_rows),
+          ("https://ef.yituliu.cn/_nuxt/PoolTableData.js",
+           [("小刻", "小刻", datetime(2026, 11, 25, 12, 0), datetime(2026, 12, 23, 12, 0)),
+            ("新干员", "未来池", datetime(2026, 12, 23, 12, 0), datetime(2027, 1, 14, 6, 0))]))
+
+    print("\n[5. 硬伤 2/4 与中等隐患 1 回归：一图流同源白名单、302 重定向防海外穿透、嵌套大括号与词边界]")
+    bad_ak_html = (
+        '<script src="https://cdn.jsdelivr.net/npm/x@1/assets/main-bad.js"></script>'
+        '<script src="//cdn.jsdelivr.net/npm/x@1/assets/main-bad2.js"></script>'
+        '<script src="https://ark.yituliu.cn.evil.com/assets/main-spoof.js"></script>'
+        '<script src="https://unpkg.com/pkg/assets/main-ext.js"></script>'
+        '<script src="https://cdn.yituliu.cn/assets/vendor-sub.js"></script>'
+        '<script src="/assets/index-ok.js"></script>'
+    )
+    check("方舟 chunk 提取仅放行同源与 *.yituliu.cn，严拒 jsDelivr 与外站/仿冒域",
+          _b.extract_ak_schedule_urls(bad_ak_html),
+          ["https://ark.yituliu.cn/assets/index-ok.js", "https://cdn.yituliu.cn/assets/vendor-sub.js"])
+
+    bad_ef_html = (
+        '<script src="https://cdn.jsdelivr.net/_nuxt/bad.js"></script>'
+        '<script src="https://evil.example/_nuxt/bad2.js"></script>'
+        '<script src="/_nuxt/EntryOk.js"></script>'
+    )
+    check("终末地 Nuxt chunk 提取仅放行同源与 *.yituliu.cn",
+          _b.extract_ef_nuxt_chunks(bad_ef_html),
+          ["https://ef.yituliu.cn/_nuxt/EntryOk.js"])
+
+    bad_ef_route = (
+        'const r=[{path:"/tools/gacha-calculator",component:()=>import("https://cdn.jsdelivr.net/evil.js")},'
+        '{path:"/tools/gacha-calculator",component:()=>import("./SafeCalc.js")}];'
+    )
+    check("终末地路由 chunk 提取拒收外域 import，仅留同源 ./SafeCalc.js",
+          _b.extract_ef_gacha_chunks(bad_ef_route, "https://ef.yituliu.cn/_nuxt/EntryOk.js"),
+          ["https://ef.yituliu.cn/_nuxt/SafeCalc.js"])
+
+    # 硬伤 4 + 中等隐患 1：函数包裹、正则字面量 /"/g、多层嵌套对象、字符串内花括号、nickname 词边界
+    tricky_ak_js = (
+        '(function(){const s=x.replace(/"/g,"\'");return {data:['
+        '{nickname:"别名","nickname":"双引号别名",sub_name:"子名",is_disabled:!0,'
+        'tags:{name:"内部假名",disabled:!0,deep:{k:"v"}},'
+        'name:"限定·丁{特别}",startDate:"2027-01-05",accuracyFlag:!0},'
+        '{name:"常驻·戊",startDate:"2027-02-01",tags:{limited:!1},accuracyFlag:!1}'
+        ']};})();'
+    )
+    check("方舟排期支持嵌套对象、函数包裹、字符串花括号、正则 /\"/g 且不被 nickname/嵌套键误伤",
+          _b.parse_ak_schedule(tricky_ak_js),
+          [("限定·丁{特别}", datetime(2027, 1, 5), True),
+           ("常驻·戊", datetime(2027, 2, 1), False)])
+
+    tricky_ef_js = (
+        'const m=()=>{return [{sub_character:"假",meta:{character:"内假",poolName:"内池"},'
+        'character:"真干员",poolName:"真卡池",poolStart:"2027-01-01 12:00:00",poolEnd:"2027-01-20 11:59:59"}]};'
+    )
+    check("终末地一图流解析支持嵌套对象与词边界",
+          _b.parse_ef_yituliu(tricky_ef_js),
+          [("真干员", "真卡池", datetime(2027, 1, 1, 12, 0), datetime(2027, 1, 20, 11, 59, 59))])
+
+    # 硬伤 2 + 中等隐患 4 + 低 2 回归：箭头函数正则、嵌套模板串、字符串内假键、嵌套子对象、线性耗时
+    arrow_ak = (
+        'o=[{name:"前半甲",startDate:"2027-01-05"}];'
+        'const u=e=>/^https?:\\/\\//.test(e),q=x=>/["\']/.test(x);'
+        'p=[{name:"后半乙",startDate:"2027-01-06"}];'
+    )
+    check("硬伤 2 回归：箭头函数正则含 \\/\\/ 与引号不吞后续排期",
+          [r[0] for r in _b.parse_ak_schedule(arrow_ak)], ["前半甲", "后半乙"])
+    arrow_ef = (
+        'const u=e=>/^https?:\\/\\//.test(e);'
+        'const e=[{character:"真甲",poolName:"池甲",poolStart:"2027-01-01 12:00:00",poolEnd:"2027-01-20 11:59:59",'
+        'sub:{character:"内假",poolName:"内池",poolStart:"2027-09-01 12:00:00",poolEnd:"2027-09-20 11:59:59"}}];'
+    )
+    check("终末地 chunk 兼容箭头函数正则且不把嵌套 sub 子对象拆成独立排期",
+          [(r[0], r[1]) for r in _b.parse_ef_yituliu(arrow_ef)], [("真甲", "池甲")])
+    check("中等隐患 4 回归：嵌套模板串、字符串内 name:'假'、嵌套子对象全数精准解析",
+          ([r[0] for r in _b.parse_ak_schedule('[{name:"真丁",desc:`${x?`}`:""}`,startDate:"2027-01-08"}]')],
+           [r[0] for r in _b.parse_ak_schedule('[{desc:"name:\'假\'",name:"真",startDate:"2027-01-18"}]')],
+           [r[0] for r in _b.parse_ak_schedule('[{name:"真子",startDate:"2027-01-17",sub:{name:"内子",startDate:"2027-09-09"}}]')]),
+          (["真丁"], ["真"], ["真子"]))
+    check("tree-sitter AST 回归：J3-W3 条件后正则与 J3-W4 外层容器包排期数组均全量读出",
+          ([r[0] for r in _b.parse_ak_schedule('p=[{name:"乙",startDate:"2027-01-02"}];if(a)/\'/.test(b);o=[{name:"甲",startDate:"2027-01-03",tags:{l:!0}}];')],
+           [r[0] for r in _b.parse_ak_schedule('{name:"4.0版本",startDate:"2027-01-01",pools:[{name:"甲",startDate:"2027-01-02"},{name:"乙",startDate:"2027-01-03"}]}')]),
+          (["乙", "甲"], ["甲", "乙"]))
+    import time as _t
+    t_l2 = _t.monotonic()
+    _b.parse_ak_schedule("(/[" * 8000)
+    elapsed_l2 = _t.monotonic() - t_l2
+    check(f"低 2 回归：8000 个未闭合正则起点线性时间完成（实测 {elapsed_l2:.3f}s < 0.2s）",
+          elapsed_l2 < 0.2, True)
+
+    # 回归：UTF-16 代理对（emoji / 扩展区生僻字）合并为合法 Unicode，孤立代理码替换为 U+FFFD，UTF-8 编码绝不抛错
+    surr_js = (
+        r'x=[{name:"\ud83d\ude00甲",startDate:"2027-03-04"},'
+        r'{name:"\ud842\udfb7乙",startDate:"2027-03-05"},'
+        r'{name:"\ud83d丙\ude00",startDate:"2027-03-06"}]'
+    )
+    surr_names = [r[0] for r in _b.parse_ak_schedule(surr_js)]
+    surr_utf8_ok = all(isinstance(s.encode("utf-8"), bytes) for s in surr_names)
+    check("UTF-16 代理对正确解为 emoji/生僻字、孤立代理码替换且全量可 UTF-8 编码",
+          (surr_names, surr_utf8_ok),
+          (["😀甲", "𠮷乙", "\ufffd丙\ufffd"], True))
+
+    # 硬伤 1b 回归：官网正文 <img> 严拒 GitHub/jsDelivr/非库洛外链
+    check("官网 _site_images 严拒 GitHub / jsDelivr / 代理图片外链",
+          wuwa._site_images(
+              '<img src="https://raw.githubusercontent.com/x/l.png" width="10" height="100">'
+              '<img src="https://cdn.jsdelivr.net/gh/x/p.png" width="10" height="100">'
+              '<img src="https://mirror.ghproxy.com/https://a/b.png" width="10" height="100">'
+              '<img src="https://media-cdn-mingchao.kurogame.com/ok.png" width="10" height="100">'
+          ),
+          [("https://media-cdn-mingchao.kurogame.com/ok.png", 10, 100)])
+
+    # 硬伤 2：一图流/卡池 _text 遇 302 跳转至海外域名一律拦截，零 CONNECT
+    import os
+    import threading
+    import urllib.request as _ur
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    seen_connects: list[str] = []
+
+    class _Redir302(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", "https://cdn.jsdelivr.net/npm/fake/assets/main.js")
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    class _Proxy302(BaseHTTPRequestHandler):
+        def do_CONNECT(self):
+            seen_connects.append(self.path)
+            self.send_response(403)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    sa = HTTPServer(("127.0.0.1", 0), _Redir302)
+    sp = HTTPServer(("127.0.0.1", 0), _Proxy302)
+    for srv in (sa, sp):
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+    env_keys = ("HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy")
+    saved_env = {k: os.environ.get(k) for k in env_keys}
+    try:
+        os.environ["HTTPS_PROXY"] = os.environ["https_proxy"] = f"http://127.0.0.1:{sp.server_port}"
+        os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1,localhost"
+        _ur.install_opener(_ur.build_opener())
+        blocked_302 = False
+        try:
+            _b._text(f"http://127.0.0.1:{sa.server_port}/assets/main.js", _b._UA_BROWSER, timeout=5)
+        except _b.ForbiddenOverseasError:
+            blocked_302 = True
+        check("一图流拉取遇 302 跳往 jsDelivr 被护栏当场拦截且 0 次代理 CONNECT",
+              (blocked_302, seen_connects), (True, []))
+    finally:
+        sa.shutdown()
+        sp.shutdown()
+        sa.server_close()
+        sp.server_close()
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_banners, _part_banner_post_miss, _part_bili_pinned_post, _part_event_expiry, _part_skland_api, _part_skland_http_error_body, _part_skland_role, _part_skland_sign, _part_skland_sync_guard, _part_skland_arknights_annihilation, _part_needtable_publish, _part_needtable_trims, _part_need_table, _part_needtable_fallback, _part_wuwa_history_missing_start, _part_slice_m_arknights, _part_slice_m_endfield]))
+    sys.exit(run_parts([_part_banners, _part_banner_post_miss, _part_bili_pinned_post, _part_event_expiry, _part_skland_api, _part_skland_http_error_body, _part_skland_role, _part_skland_sign, _part_skland_sync_guard, _part_skland_arknights_annihilation, _part_needtable_publish, _part_needtable_trims, _part_need_table, _part_needtable_fallback, _part_wuwa_history_missing_start, _part_slice_m_arknights, _part_slice_m_endfield, _part_c2_wuwa_3door_and_yituliu_domestic]))

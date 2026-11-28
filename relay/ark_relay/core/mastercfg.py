@@ -17,6 +17,7 @@ import os
 import re
 import json
 import logging
+import threading
 from datetime import datetime
 from pathlib import Path
 from dataclasses import dataclass
@@ -664,17 +665,19 @@ def nodes_by_level(cfg_dir: Path, unreadable: list) -> dict[tuple[str, str], lis
     return out
 
 
-_VERSION = re.compile(r"v?(\d+)\.(\d+)\.(\d+)(?:-beta\.(\d+))?$")
+def version_key(version: str):
+    """用 packaging.version.Version 解析 AUTO-MAS 版本号（原生支持 beta/rc/正式版排序）；
+    无法识别或不足三段版本号返回 None。"""
+    from packaging.version import InvalidVersion, Version  # noqa: PLC0415
 
-
-def version_key(version: str) -> "tuple[int, ...] | None":
-    """v5.7.0-beta.4 -> (5, 7, 0, 0, 4); v5.7.0 -> (5, 7, 0, 1, 0), after its betas; None
-    when it does not read as an AUTO-MAS version."""
-    m = _VERSION.match(str(version or "").strip())
-    if not m:
+    raw = str(version or "").strip()
+    if not raw:
         return None
-    major, minor, patch, beta = m.groups()
-    return (int(major), int(minor), int(patch), 0 if beta else 1, int(beta or 0))
+    try:
+        parsed = Version(raw)
+    except InvalidVersion:
+        return None
+    return parsed if len(parsed.release) >= 3 else None
 
 
 def check(automas_dir, version: str = "") -> Result:
@@ -1370,89 +1373,76 @@ MAAEND_TREE_GROUP = "sanity_sink"
 _HAN = re.compile(r"[一-鿿]")
 
 
+_MSGSPEC_DECODE_BOX: list = []  # 首次按需探测 msgspec.json.decode，保持裸 Mac 零启动硬依赖
+_JSONC_CACHE: dict[tuple[str, int, int], bytes] = {}
+_JSONC_CACHE_MAX = 256
+_JSONC_CACHE_LOCK = threading.Lock()
+
+
+def _fast_json_decode(raw: bytes | str):
+    """优先用 C 速 msgspec.json.decode 解析严格 JSON；裸 Mac 无 msgspec 时自动退回标准库 json.loads。"""
+    if not _MSGSPEC_DECODE_BOX:
+        try:
+            import msgspec  # noqa: PLC0415
+
+            _MSGSPEC_DECODE_BOX.append(msgspec.json.decode)
+        except ImportError:
+            _MSGSPEC_DECODE_BOX.append(None)
+    dec = _MSGSPEC_DECODE_BOX[0]
+    if dec is not None:
+        return dec(raw)
+    return json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
+
+
 def _strip_jsonc(text: str) -> str:
-    """Remove // and /* */ comments and trailing commas, leaving strings alone.
+    """用 C 速严格 JSON 快路径 + 成熟开源 json5 回退解析带 // / /* */ 注释与尾逗号的 JSONC 文本，并输出标准 JSON 串。
 
-    Regex stripping is not enough: MaaEnd writes `"enabled": false //不购买任意物品`
-    - a comment after a value on the same line - and CreditShopping.json and
-    PuzzleSolver.json failed to parse on that, so the tasks they declare
-    (CreditShoppingN2) were reported as orphans. A regex that removes `//.*`
-    anywhere would eat "https://" inside strings, so this walks the text.
-    Trailing commas are dropped by a second walk for the same reason: a regex
-    over the whole text also turned the `\\d{6,}` inside AutoStockStaple.json's
-    verify rules into `\\d{6}`.
+    完整保留字符串内的 `https://`、`,}` 与正则量词 `\\d{6,}`，彻底淘汰手写字符状态机。
     """
-    return _strip_trailing_commas(_strip_comments(text))
+    try:
+        _fast_json_decode(text)
+        return text
+    except ValueError:
+        pass
+    import json5  # noqa: PLC0415
 
-
-def _strip_comments(text: str) -> str:
-    out = []
-    i, n = 0, len(text)
-    in_str = False
-    while i < n:
-        c = text[i]
-        if in_str:
-            out.append(c)
-            if c == "\\" and i + 1 < n:
-                out.append(text[i + 1]); i += 2; continue
-            if c == '"':
-                in_str = False
-            i += 1; continue
-        if c == '"':
-            in_str = True; out.append(c); i += 1; continue
-        if text.startswith("//", i):
-            j = text.find("\n", i)
-            i = n if j == -1 else j
-            continue
-        if text.startswith("/*", i):
-            j = text.find("*/", i + 2)
-            i = n if j == -1 else j + 2
-            continue
-        out.append(c); i += 1
-    return "".join(out)
-
-
-def _strip_trailing_commas(text: str) -> str:
-    """Drop a comma outside strings whose next non-space character is } or ]."""
-    out = []
-    i, n = 0, len(text)
-    in_str = False
-    while i < n:
-        c = text[i]
-        if in_str:
-            out.append(c)
-            if c == "\\" and i + 1 < n:
-                out.append(text[i + 1]); i += 2; continue
-            if c == '"':
-                in_str = False
-            i += 1; continue
-        if c == '"':
-            in_str = True
-        elif c == ",":
-            j = i + 1
-            while j < n and text[j] in " \t\r\n":
-                j += 1
-            if j < n and text[j] in "}]":
-                i += 1; continue
-        out.append(c); i += 1
-    return "".join(out)
+    return json.dumps(json5.loads(text), ensure_ascii=False)
 
 
 def _jsonc(path: Path) -> dict:
-    """MaaEnd task definitions are JSON with comments and trailing commas.
+    """读取 MaaEnd JSON / JSONC 定义文件：热路径走 (path, mtime_ns, size) 有界缓存 + C 速 msgspec.json.decode。
 
-    A file that already parses as JSON is taken as it is: JSON has no comments and no
-    trailing commas outside strings, so _strip_jsonc would hand it back unchanged.
-    Only the rest goes through the character walker. Measured 2026-10-16 on the 10-12
-    machine's MaaEnd (daysim): of interface.json and the 68 files it imports, 63 (4.4 of
-    4.7 MB) are plain JSON; walking every file made one _read_maaend_defs take 0.33 s,
-    about five reads a relay boot, and with this 0.03 s.
+    - 严格 JSON 文件直接由 msgspec.json.decode（缺依赖时退回 json.loads）毫秒级解析，绝不进入 json5；
+    - 仅当严格 JSON 解析抛 ValueError/DecodeError（确实含 // 注释或尾逗号）时回退 _strip_jsonc（json5），
+      并将规范化后的标准 JSON 字节按 (path_str, mtime_ns, size) 缓存（文件任意变更自动失效）；
+    - 缓存只存标准 JSON 字节，每次命中再 C 速解码成独立 dict，零共享可变对象污染且 336KB 仅 ~1 ms。
     """
-    text = path.read_text(encoding="utf-8")
+    p = Path(path)
+    st = p.stat()
+    path_str = str(p)
+    cache_key = (path_str, st.st_mtime_ns, st.st_size)
+    with _JSONC_CACHE_LOCK:
+        cached = _JSONC_CACHE.get(cache_key)
+    if cached is not None:
+        return _fast_json_decode(cached)
+
+    raw = p.read_bytes()
     try:
-        return json.loads(text)
+        data = _fast_json_decode(raw)
+        norm_bytes = raw
     except ValueError:
-        return json.loads(_strip_jsonc(text))
+        text = raw.decode("utf-8")
+        norm_bytes = _strip_jsonc(text).encode("utf-8")
+        data = _fast_json_decode(norm_bytes)
+
+    with _JSONC_CACHE_LOCK:
+        stale = [k for k in _JSONC_CACHE if k[0] == path_str and k != cache_key]
+        for k in stale:
+            _JSONC_CACHE.pop(k, None)
+        if len(_JSONC_CACHE) >= _JSONC_CACHE_MAX and cache_key not in _JSONC_CACHE:
+            _JSONC_CACHE.pop(next(iter(_JSONC_CACHE)), None)
+        _JSONC_CACHE[cache_key] = norm_bytes
+    return data
 
 
 class _Locale:

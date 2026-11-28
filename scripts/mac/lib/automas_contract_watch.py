@@ -1,50 +1,43 @@
-"""Does the newest AUTO-MAS release (betas included) still keep every setting the relay reads?
+"""校验 AUTO-MAS 最新上游版本（含测试版）或本机已装目录是否完整保留中继依赖的配置项与 HTTP 接口契约。
 
-AUTO-MAS installs its own updates on the game machine from the beta channel (the relay's
-pre-update asks its backend, boot_stages._stage_preupdate). v5.7.0-beta.3, published
-2026-10-13 07:23 UTC and installed there 10-14 08:46 Beijing, moved the MAA user's stage items
-from Info to a new Stage group (relay/ark_relay/core/mastercfg.py); the relay read nothing for
-13 hours. This tool looks at a release before the machine installs it, from this Mac:
+默认从国内 CNB 镜像（https://cnb.cool/AUTO-MAS-Project/AUTO-MAS）与清华 TUNA PyPI 插件轮子
+在游戏机安装新版之前提前核对契约（零 GitHub 依赖）；同时保留 `--dir` / `--file` / `ARK_AUTOMAS_DIR`
+本机离线目录核对模式：
+1. 上游预检模式（默认或 `--tag vX.Y.Z`）：
+   - 通过 CNB Releases 接口（兜底 MirrorChyan）获取最新版本号（含 beta）；
+   - 通过 CNB 源码拉取 v5.8+/v5.10+ `app/models/config/*.py`（404 时回退旧版 `app/models/config.py`）
+     以及 `app/api/*.py` 路由源码；
+   - v5.10+ 插件化版本缺省内置适配器时，从清华 TUNA PyPI 拉取 `auto-mas-maa-adapter` 轮子里的配置模型；
+2. 本机目录模式（`--dir` / `--file` / `ARK_AUTOMAS_DIR`）：
+   - 纯离线读取本机 AUTO-MAS 安装目录（含 `plugins/pypi/site-packages/*/config/*.py`）与本地路由源码；
+3. 与 `relay/ark_relay/core/mastercfg.py`（CONTRACT）及 `preupdate.py` 端点清单逐项比对。
 
-1. asks GitHub for the newest release of AUTO-MAS-Project/AUTO-MAS, prereleases included
-   (GET /repos/{repo}/releases, no token; `gh api` when it is installed and logged in);
-2. fetches the model definitions at that tag:
-   - AUTO-MAS v5.8+: app/models/config/*.py (Pydantic ConfigGroup / DomainEntry models,
-     including cross-file inheritance such as OkwwTaskFields and Annotated[..., legacy(...)]);
-   - AUTO-MAS v5.10+: also fetches extracted adapter repositories (e.g. AUTO-MAS-MAA-Adapter
-     for MaaConfig / MaaUserConfig / MaaPlanConfig) when the release uses the plugin host;
-   - pre-v5.8 fallback: app/models/config.py (ConfigItem + module helpers + base classes);
-3. compares them with the relay's list (relay/ark_relay/core/mastercfg.py CONTRACT) and
-   prints every listed item the release no longer defines where the relay looks, and items
-   that moved (the release defines the key elsewhere with legacy / legacy_group / legacy_name
-   pointing at the old place).
+用法：
+    /opt/homebrew/bin/python3 scripts/mac/lib/automas_contract_watch.py [--tag vX.Y.Z]
+    /opt/homebrew/bin/python3 scripts/mac/lib/automas_contract_watch.py --dir <AUTO-MAS目录> [--tag vX.Y.Z]
+    /opt/homebrew/bin/python3 scripts/mac/lib/automas_contract_watch.py --file <模型文件或目录> [--tag vX.Y.Z]
 
-An item counts as kept when the class defines Group.Key, or - for a key masuser.MOVED knows -
-Info.Key (the relay reads both, older AUTO-MAS kept them in Info), or - for a key
-mastercfg.SPLIT_USER_KEYS knows - the legacy pre-split key when none of the split keys exist.
-A ConfigItem whose group or key is not a string literal (MaaPlanConfig's per-day rows, built in
-a loop) is kept as a wildcard and matches any group / key, an f-string key as a pattern
-(MaaEndUserConfig's f"If{task}" -> "If*"): such an item cannot be told apart from source alone.
-
-    python3 scripts/mac/lib/automas_contract_watch.py [--tag vX.Y.Z] [--file path]
-Exit 0 = nothing the relay reads changed, 2 = something did (printed), 3 = GitHub could not
-be read (or the file had no config classes). Output is for us; nothing is scheduled to run
-it (the acceptance session decides that).
+退出码：0 = 契约完全一致；2 = 发现配置项或接口变动；3 = 上游镜像或本机目录不可读 / 未解析到配置类。
 """
 from __future__ import annotations
 
 import ast
 import fnmatch
+import io
 import json
+import os
 import re
-import shutil
-import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
+import zipfile
 from pathlib import Path
 
 REPO = "AUTO-MAS-Project/AUTO-MAS"
+CNB_BASE = "https://cnb.cool"
+PYPI_SIMPLE_BASE = "https://pypi.tuna.tsinghua.edu.cn/simple"
+MIRRORCHYAN_LATEST_URL = "https://mirrorchyan.com/api/resources/AUTO_MAS/latest?channel=beta&os=win&arch=x64"
 CONFIG_DIR = "app/models/config"
 CONFIG_PATH = "app/models/config.py"
 API_DIR = "app/api"
@@ -61,15 +54,13 @@ API_SCRIPTS_FILES = (
     "app/api/scripts/users.py",
 )
 API_SCRIPTS_LEGACY = "app/api/scripts.py"
-# AUTO-MAS v5.10+ moved built-in adapters out of app/models/config/ into separate plugin
-# repositories (declared in AUTO-MAS app/core/config/plugin_upgrade.py _ADAPTER_PLUGINS).
+# AUTO-MAS v5.10+ 将内置 MAA 适配器拆分至独立插件包，上游预检经国内清华 TUNA PyPI 轮子读取其配置模型
 ADAPTER_REPOS: dict[str, tuple[str, str]] = {
-    "MaaConfig": ("AUTO-MAS-Project/AUTO-MAS-MAA-Adapter", "src/maa_adapter/config"),
-    "MaaUserConfig": ("AUTO-MAS-Project/AUTO-MAS-MAA-Adapter", "src/maa_adapter/config"),
-    "MaaPlanConfig": ("AUTO-MAS-Project/AUTO-MAS-MAA-Adapter", "src/maa_adapter/config"),
+    "MaaConfig": ("auto-mas-maa-adapter", "maa_adapter/config"),
+    "MaaUserConfig": ("auto-mas-maa-adapter", "maa_adapter/config"),
+    "MaaPlanConfig": ("auto-mas-maa-adapter", "maa_adapter/config"),
 }
 _RELAY = Path(__file__).resolve().parents[3] / "relay"
-# Seconds per GitHub request.
 _TIMEOUT = 30
 
 _CLASS = re.compile(r"^class\s+(\w+)\s*(?:\(([^)]*)\))?\s*:", re.M)
@@ -596,49 +587,92 @@ def compare(classes: dict[str, dict], contract, moved: "dict[str, str] | None" =
     return out
 
 
-# ------------------------------------------------------------------ GitHub
+# ------------------------------------------------------------------ 国内 CNB 镜像与清华 TUNA 上游预检
 
-def _gh(path: str) -> "str | None":
-    """`gh api <path>` output, or None when gh is missing or fails."""
-    gh = shutil.which("gh") or next(
-        (p for p in ("/opt/homebrew/bin/gh", "/usr/local/bin/gh") if Path(p).is_file()), None)
-    if not gh:
-        return None
-    try:
-        r = subprocess.run([gh, "api", path], capture_output=True, text=True, timeout=_TIMEOUT)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return r.stdout if r.returncode == 0 else None
-
-
-def _http(url: str) -> str:
-    req = urllib.request.Request(url, headers={"User-Agent": "ark-relay-contract-watch",
-                                               "Accept": "application/vnd.github+json"})
+def _http(url: str, accept: str = "application/json") -> str:
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "ark-relay-contract-watch", "Accept": accept},
+    )
     with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
         return resp.read().decode("utf-8", "replace")
 
 
+def _http_bytes(url: str) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": "ark-relay-contract-watch"})
+    with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
+        return resp.read()
+
+
 def newest_tag(repo: str = REPO) -> str:
-    """The newest release's tag, prereleases included (the list is newest first)."""
-    path = f"repos/{repo}/releases?per_page=10"
-    raw = _gh(path) or _http(f"https://api.github.com/{path}")
-    rels = [r for r in json.loads(raw) if isinstance(r, dict) and not r.get("draft")]
-    if not rels:
-        raise ValueError(f"no releases listed for {repo}")
-    rels.sort(key=lambda r: str(r.get("published_at") or ""), reverse=True)
-    return str(rels[0]["tag_name"])
+    """从国内 CNB 镜像获取最新正式/测试发布标签（CNB 不可用时对主仓回退 MirrorChyan）。"""
+    cnb_err: Exception | None = None
+    try:
+        raw = _http(f"{CNB_BASE}/{repo}/-/releases", accept="application/json")
+        rels = [
+            r for r in json.loads(raw)
+            if isinstance(r, dict) and not r.get("is_draft") and not r.get("draft") and r.get("tag_name")
+        ]
+        if rels:
+            rels.sort(
+                key=lambda r: (str(r.get("published_at") or r.get("created_at") or ""), _ver_key(str(r.get("tag_name") or "")) or ()),
+                reverse=True,
+            )
+            return str(rels[0]["tag_name"])
+    except (OSError, ValueError, KeyError, urllib.error.URLError) as exc:
+        cnb_err = exc
+    if repo == REPO:
+        try:
+            mc = json.loads(_http(MIRRORCHYAN_LATEST_URL, accept="application/json"))
+            ver = str((mc.get("data") or {}).get("version_name") or "").strip()
+            if ver:
+                return ver if ver.startswith(("v", "V")) else f"v{ver}"
+        except (OSError, ValueError, KeyError, urllib.error.URLError):
+            pass
+    if cnb_err is not None:
+        raise cnb_err
+    raise ValueError(f"no releases listed for {repo}")
+
+
+def _cnb_raw_url(repo: str, ref: str, path: str) -> str:
+    return f"{CNB_BASE}/{repo}/-/git/raw/{ref}/{path.lstrip('/')}"
 
 
 def _list_py_files(repo: str, dir_path: str, ref: str) -> list[str]:
-    path = f"repos/{repo}/contents/{dir_path}?ref={ref}"
-    raw = _gh(path) or _http(f"https://api.github.com/{path}")
-    entries = json.loads(raw)
-    if not isinstance(entries, list):
-        raise ValueError(f"{repo}/{dir_path}@{ref} is not a directory listing")
-    return sorted(
-        str(e["path"]) for e in entries
-        if isinstance(e, dict) and e.get("type") == "file" and str(e.get("path", "")).endswith(".py")
-    )
+    """列出 CNB 仓库指定目录在 `ref` 下的所有 `.py` 文件路径（优先目录页，兜底解析 `__init__.py` 相对导入）。"""
+    clean_dir = dir_path.strip("/")
+    tree_err: Exception | None = None
+    try:
+        html_page = _http(f"{CNB_BASE}/{repo}/-/tree/{ref}/{clean_dir}", accept="text/html")
+        pat = re.compile(rf"{re.escape(clean_dir)}/[A-Za-z0-9_]+\.py")
+        found = sorted(set(pat.findall(html_page)))
+        if found:
+            return found
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            tree_err = exc
+        else:
+            raise
+    except (OSError, urllib.error.URLError) as exc:
+        tree_err = exc
+
+    # 兜底：直接读取 <dir>/__init__.py 的相对导入（from .xxx import ...），零依赖网页结构
+    init_src = _http(_cnb_raw_url(repo, ref, f"{clean_dir}/__init__.py"), accept="text/plain")
+    mods: set[str] = set()
+    try:
+        parsed = ast.parse(init_src)
+    except SyntaxError as exc:
+        if tree_err is not None:
+            raise tree_err from exc
+        raise ValueError(f"{repo}/{clean_dir}@{ref} has invalid __init__.py") from exc
+    for stmt in parsed.body:
+        if isinstance(stmt, ast.ImportFrom) and stmt.level == 1 and stmt.module:
+            mods.add(stmt.module.split(".", 1)[0])
+    if not mods:
+        if tree_err is not None:
+            raise tree_err
+        raise ValueError(f"{repo}/{clean_dir}@{ref} has no python modules")
+    return sorted(f"{clean_dir}/{m}.py" for m in mods)
 
 
 def _fetch_dir_sources(repo: str, dir_path: str, ref: str) -> dict[str, str]:
@@ -646,13 +680,12 @@ def _fetch_dir_sources(repo: str, dir_path: str, ref: str) -> dict[str, str]:
     for p in _list_py_files(repo, dir_path, ref):
         if p.endswith("/__init__.py"):
             continue
-        out[f"{repo}:{p}"] = _http(f"https://raw.githubusercontent.com/{repo}/{ref}/{p}")
+        out[f"{repo}:{p}"] = _http(_cnb_raw_url(repo, ref, p), accept="text/plain")
     return out
 
 
 def fetch_config(tag: str) -> dict[str, str]:
-    """Fetch AUTO-MAS model source files for `tag`: v5.8+ app/models/config/*.py, falling back
-    to pre-v5.8 single-file app/models/config.py when the directory does not exist (404)."""
+    """从 CNB 拉取指定标签的 AUTO-MAS 配置模型源码：v5.8+ `app/models/config/*.py`，404 回退旧版 `app/models/config.py`。"""
     try:
         sources = _fetch_dir_sources(REPO, CONFIG_DIR, tag)
         if sources:
@@ -660,12 +693,67 @@ def fetch_config(tag: str) -> dict[str, str]:
     except urllib.error.HTTPError as exc:
         if exc.code != 404:
             raise
-    return {f"{REPO}:{CONFIG_PATH}": _http(f"https://raw.githubusercontent.com/{REPO}/{tag}/{CONFIG_PATH}")}
+    return {f"{REPO}:{CONFIG_PATH}": _http(_cnb_raw_url(REPO, tag, CONFIG_PATH), accept="text/plain")}
+
+
+def fetch_api(tag: str) -> dict[str, str]:
+    """从 CNB 拉取中继依赖的 AUTO-MAS FastAPI 路由模块源码（v5.8+ 拆分目录与旧版单文件均兼容）。"""
+    out: dict[str, str] = {}
+    for p in API_ROUTE_FILES:
+        try:
+            out[f"{REPO}:{p}"] = _http(_cnb_raw_url(REPO, tag, p), accept="text/plain")
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise
+    scripts_loaded = False
+    for p in API_SCRIPTS_FILES:
+        try:
+            out[f"{REPO}:{p}"] = _http(_cnb_raw_url(REPO, tag, p), accept="text/plain")
+            scripts_loaded = True
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise
+    if not scripts_loaded:
+        try:
+            out[f"{REPO}:{API_SCRIPTS_LEGACY}"] = _http(
+                _cnb_raw_url(REPO, tag, API_SCRIPTS_LEGACY), accept="text/plain",
+            )
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise
+    return out
+
+
+def _wheel_ver_key(filename: str) -> tuple[int, ...]:
+    """从 wheel 文件名提取数字版本排序键（如 auto_mas_maa_adapter-0.1.7-py3-none-any.whl -> (0, 1, 7)）。"""
+    m = re.search(r"-(\d+(?:\.\d+)*)(?:[a-zA-Z0-9._+-]*)?-[^-]+-[^-]+-[^-]+\.whl$", filename)
+    if not m:
+        return (0,)
+    return tuple(int(x) for x in m.group(1).split("."))
+
+
+def _fetch_adapter_wheel_sources(pkg_name: str, config_dir: str) -> dict[str, str]:
+    """从国内清华 TUNA PyPI 镜像下载适配器最新 wheel 并在内存中解出其配置模型 `.py` 源码。"""
+    index_url = f"{PYPI_SIMPLE_BASE}/{pkg_name}/"
+    page = _http(index_url, accept="text/html")
+    hrefs = re.findall(r'href=["\']([^"\']+\.whl)(?:#[^"\']*)?["\']', page)
+    if not hrefs:
+        raise ValueError(f"no wheel listed for {pkg_name} on {index_url}")
+    best_href = max(hrefs, key=lambda h: _wheel_ver_key(h.rsplit("/", 1)[-1]))
+    whl_url = urllib.parse.urljoin(index_url, best_href)
+    raw_whl = _http_bytes(whl_url)
+    prefix = config_dir.strip("/") + "/"
+    out: dict[str, str] = {}
+    with zipfile.ZipFile(io.BytesIO(raw_whl)) as zf:
+        for member in sorted(zf.namelist()):
+            if not member.startswith(prefix) or not member.endswith(".py") or member.endswith("/__init__.py"):
+                continue
+            out[f"{pkg_name}:{member}"] = zf.read(member).decode("utf-8", "replace")
+    return out
 
 
 def _fetch_plugin_adapters(sources: dict[str, str], classes: dict[str, dict], contract) -> dict[str, str]:
-    """For plugin-host releases (v5.10+, which ship app/models/config/plugin*.py), fetch
-    official extracted adapter repos for any contract owner missing from the core config dir."""
+    """v5.10+ 插件化版本缺失内置适配器类时，从国内清华 TUNA PyPI 拉取对应插件轮子里的配置模型。"""
     if not any(k.endswith(("/plugin.py", "/plugin_script.py")) for k in sources):
         return sources
     needed: dict[tuple[str, str], None] = {}
@@ -675,15 +763,43 @@ def _fetch_plugin_adapters(sources: dict[str, str], classes: dict[str, dict], co
     if not needed:
         return sources
     merged = dict(sources)
-    for adapter_repo, adapter_dir in needed:
-        atag = newest_tag(adapter_repo)
-        merged.update(_fetch_dir_sources(adapter_repo, adapter_dir, atag))
+    for pkg_name, adapter_dir in needed:
+        merged.update(_fetch_adapter_wheel_sources(pkg_name, adapter_dir))
     return merged
 
 
+# ------------------------------------------------------------------ 本机已安装 AUTO-MAS 目录契约校验
+
+def detect_local_version(path: Path) -> str:
+    """从本机 AUTO-MAS 目录自动识别已安装版本号（res/version.json 或 pyproject.toml）。"""
+    if not path.is_dir():
+        return ""
+    for cand in (path / "res" / "version.json", path / "repo" / "res" / "version.json"):
+        if cand.is_file():
+            try:
+                data = json.loads(cand.read_text(encoding="utf-8"))
+                ver = str(data.get("version") or "").strip()
+                if ver:
+                    return ver if ver.startswith(("v", "V")) else f"v{ver}"
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass
+    for cand in (path / "repo" / "pyproject.toml", path / "pyproject.toml"):
+        if cand.is_file():
+            try:
+                m = re.search(r'(?m)^\s*version\s*=\s*["\']([^"\']+)["\']', cand.read_text(encoding="utf-8", errors="replace"))
+                if m:
+                    ver = m.group(1).strip()
+                    ver = re.sub(r"b(\d+)$", r"-beta.\1", ver)
+                    return ver if ver.startswith(("v", "V")) else f"v{ver}"
+            except OSError:
+                pass
+    return ""
+
+
 def _read_local(path: Path) -> dict[str, str]:
+    """读取本机 AUTO-MAS 模型源码：支持单文件、v5.8+/v5.10+ 多文件目录（含插件适配器）及旧版单文件 config.py。"""
     if path.is_file():
-        return {path.name: path.read_text(encoding="utf-8")}
+        return {path.name: path.read_text(encoding="utf-8", errors="replace")}
     if not path.is_dir():
         raise FileNotFoundError(str(path))
     roots: list[Path] = []
@@ -693,6 +809,10 @@ def _read_local(path: Path) -> dict[str, str]:
             roots.append(cand)
             break
     else:
+        for legacy in (path / "repo" / "app" / "models" / "config.py",
+                       path / "app" / "models" / "config.py"):
+            if legacy.is_file():
+                return {str(legacy): legacy.read_text(encoding="utf-8", errors="replace")}
         roots.append(path)
     sp = path / "plugins" / "pypi" / "site-packages"
     if sp.is_dir():
@@ -710,35 +830,8 @@ def _read_local(path: Path) -> dict[str, str]:
     return out
 
 
-def fetch_api(tag: str) -> dict[str, str]:
-    """Fetch AUTO-MAS FastAPI route modules the relay depends on for `tag`."""
-    out: dict[str, str] = {}
-    for p in API_ROUTE_FILES:
-        try:
-            out[f"{REPO}:{p}"] = _http(f"https://raw.githubusercontent.com/{REPO}/{tag}/{p}")
-        except urllib.error.HTTPError as exc:
-            if exc.code != 404:
-                raise
-    scripts_loaded = False
-    for p in API_SCRIPTS_FILES:
-        try:
-            out[f"{REPO}:{p}"] = _http(f"https://raw.githubusercontent.com/{REPO}/{tag}/{p}")
-            scripts_loaded = True
-        except urllib.error.HTTPError as exc:
-            if exc.code != 404:
-                raise
-    if not scripts_loaded:
-        try:
-            out[f"{REPO}:{API_SCRIPTS_LEGACY}"] = _http(
-                f"https://raw.githubusercontent.com/{REPO}/{tag}/{API_SCRIPTS_LEGACY}")
-        except urllib.error.HTTPError as exc:
-            if exc.code != 404:
-                raise
-    return out
-
-
 def _read_local_api(path: Path) -> dict[str, str]:
-    """Read local app/api/*.py when `path` is an AUTO-MAS checkout/install directory."""
+    """读取本机 AUTO-MAS 目录下的 app/api/*.py 路由源码，用于核对中继依赖的 HTTP 接口。"""
     if not path.is_dir():
         return {}
     api_root = None
@@ -774,25 +867,35 @@ def _relay_endpoints():
 
 
 def main(argv: list[str]) -> int:
-    tag, file = "", ""
+    """入口：默认走国内 CNB 镜像预检最新上游版本，传 `--dir` / `--file` 时走本机离线目录校验。"""
+    tag, target = "", ""
+    explicit_tag = False
     args = list(argv)
     while args:
         a = args.pop(0)
         if a == "--tag" and args:
             tag = args.pop(0)
-        elif a == "--file" and args:
-            file = args.pop(0)
+            explicit_tag = True
+        elif a in ("--file", "--dir") and args:
+            target = args.pop(0)
+        elif not a.startswith("-") and not target:
+            target = a
         else:
             print(__doc__)
             return 3
+    if not target and not explicit_tag:
+        target = os.environ.get("ARK_AUTOMAS_DIR", "").strip()
+
     contract, moved, split_keys = _relay_contract()
     core_eps, v510_eps, legacy_eps = _relay_endpoints()
     api_sources: dict[str, str] = {}
     try:
-        if file:
-            p = Path(file)
-            sources, tag = _read_local(p), tag or file
+        if target:
+            p = Path(target)
+            sources = _read_local(p)
             api_sources = _read_local_api(p)
+            detected = detect_local_version(p)
+            tag = tag or detected or target
             classes = parse(sources)
         else:
             tag = tag or newest_tag()
@@ -802,11 +905,12 @@ def main(argv: list[str]) -> int:
             expanded = _fetch_plugin_adapters(sources, classes, contract)
             if len(expanded) > len(sources):
                 classes = parse(expanded)
-    except (OSError, ValueError, KeyError, urllib.error.URLError) as exc:
-        print(f"GitHub could not be read: {type(exc).__name__}: {exc}")
+    except (OSError, ValueError, KeyError, urllib.error.URLError, zipfile.BadZipFile) as exc:
+        where = "本机 AUTO-MAS 目录不可读" if target else "CNB 上游源读取失败"
+        print(f"{where}：{type(exc).__name__}: {exc}")
         return 3
     if not classes:
-        print(f"{tag}: {CONFIG_DIR} / {CONFIG_PATH} has no config classes - not the source expected")
+        print(f"{tag}: {CONFIG_DIR} / {CONFIG_PATH} 未解析到配置模型类，请确认目标是否为 AUTO-MAS 源码或安装目录")
         return 3
     gaps = compare(classes, contract, moved, version=tag, split_keys=split_keys)
     ep_count = 0

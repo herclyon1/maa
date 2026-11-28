@@ -354,6 +354,17 @@ def _part_mastercfg_jsonc_strings():
                 repr(got_plain))
         require("a JSONC file is walked and reads back", len(walked) == 1 and got_jsonc == {"a": False, "b": [1, 2]},
                 repr(got_jsonc))
+        # 热路径缓存命中：同文件复读不重走 json5，且返回独立字典；文件内容变更后自动失效重读
+        got_jsonc["b"].append(99)
+        got_jsonc_cached = mastercfg._jsonc(jsonc)
+        require("JSONC 缓存命中不重走 json5 且返回独立副本",
+                len(walked) == 1 and got_jsonc_cached == {"a": False, "b": [1, 2]},
+                f"walked={len(walked)} got={got_jsonc_cached!r}")
+        jsonc.write_text('{"a": true, // 已改盘\n "b": [3, 4, ], }', encoding="utf-8")
+        got_jsonc_updated = mastercfg._jsonc(jsonc)
+        require("JSONC 文件改盘后缓存自动失效并读回新值",
+                len(walked) == 2 and got_jsonc_updated == {"a": True, "b": [3, 4]},
+                f"walked={len(walked)} got={got_jsonc_updated!r}")
         files = sorted(FX.rglob("*.json"))
         same = [f.name for f in files if mastercfg._jsonc(f) == json.loads(real_strip(f.read_text(encoding="utf-8")))]
         require("every fixture definition reads the same as through the walker", len(same) == len(files) > 0,
@@ -4835,5 +4846,191 @@ data:
             os.environ["ARK_AUTOMAS_DIR"] = orig_env
 
 
+def _part_c2_ruamel_yaml_roundtrip():
+    """C2 专项验收：commands.py 用 ruamel.yaml 无损回写实机 v5.10 CRLF scripts.yaml（精准单行 diff）。"""
+    import os
+    from ark_relay.features import commands
+
+    # 实机 AUTO-MAS v5.10 CRLF scripts.yaml：含顶部/行内注释、null、单引号、users: 原键名、
+    # Stage 分组头与标量 Stage、以及嵌套了 "Stage"/"MedicineNumb" 的 StaminaPipelineBackup JSON 串
+    SCRIPTS_V510_CRLF = (
+        "# AUTO-MAS v5.10 scripts config (preserve comment)\r\n"
+        "order:\r\n"
+        "- uid: maa-1\r\n"
+        "  type: MaaConfig\r\n"
+        "- uid: end-1\r\n"
+        "  type: MaaEndConfig\r\n"
+        "data:\r\n"
+        "  maa-1:\r\n"
+        "    Info:\r\n"
+        "      Name: MAA\r\n"
+        "      Path: D:\\ark\\maa\r\n"
+        "    users:\r\n"
+        "      order:\r\n"
+        "      - uid: u-maa\r\n"
+        "        type: MaaUserConfig\r\n"
+        "      data:\r\n"
+        "        u-maa:\r\n"
+        "          Info:\r\n"
+        "            Name: arknights\r\n"
+        "            Status: true\r\n"
+        "          Stage:\r\n"
+        "            Stage: 1-7  # 当前刷取关卡\r\n"
+        "            StageMode: Fixed\r\n"
+        "            MedicineNumb: 0\r\n"
+        "          Data:\r\n"
+        '            StaminaPipelineBackup: \'{"Stage":"OF-1","MedicineNumb":99,"WaitTime":90}\'\r\n'
+        "  end-1:\r\n"
+        "    Info:\r\n"
+        "      Name: MaaEnd\r\n"
+        "    Game:\r\n"
+        "      LauncherPath: null\r\n"
+        "      WaitTime: 120\r\n"
+    )
+
+    root = tmpdir("c2-ruamel-")
+    cfg = root / "config"
+    cfg.mkdir()
+    sp = cfg / "scripts.yaml"
+    sp.write_bytes(SCRIPTS_V510_CRLF.encode("utf-8"))
+
+    orig_env = os.environ.get("ARK_AUTOMAS_DIR")
+    orig_backend = commands._backend_scripts
+    orig_refusal = commands._stage_refusal
+    try:
+        os.environ["ARK_AUTOMAS_DIR"] = str(root)
+        commands._backend_scripts = lambda: (None, "")
+        commands._stage_refusal = lambda _s: ""
+
+        def line_diffs(before_s: str, after_s: str) -> list[tuple[int, str, str]]:
+            a = before_s.splitlines(keepends=True)
+            b = after_s.splitlines(keepends=True)
+            return [(i + 1, x, y) for i, (x, y) in enumerate(zip(a, b, strict=True)) if x != y]
+
+        # 1) _set_stage("TO-5")
+        b0 = sp.read_bytes().decode("utf-8")
+        ok1, msg1 = commands._set_stage("TO-5")
+        a1 = sp.read_bytes().decode("utf-8")
+        d1 = line_diffs(b0, a1)
+        bare_lf1 = len(a1.replace("\r\n", "").split("\n")) - 1
+        check("_set_stage 成功且精准单行 diff（保留行内注释与原多空格间距）",
+              (ok1, len(d1), d1[0][1].strip() if d1 else "", d1[0][2].strip() if d1 else "", bare_lf1),
+              (True, 1, "Stage: 1-7  # 当前刷取关卡", "Stage: TO-5  # 当前刷取关卡", 0))
+        check("注释、users: 键名、LauncherPath: null 与 StaminaPipelineBackup 嵌套 JSON 完整无损",
+              ("# AUTO-MAS v5.10 scripts config (preserve comment)\r\n" in a1,
+               "    users:\r\n" in a1,
+               "      LauncherPath: null\r\n" in a1,
+               'StaminaPipelineBackup: \'{"Stage":"OF-1","MedicineNumb":99,"WaitTime":90}\'\r\n' in a1),
+              (True, True, True, True))
+
+        # 2) _set_medicine(3)
+        ok2, msg2 = commands._set_medicine(3)
+        a2 = sp.read_bytes().decode("utf-8")
+        d2 = line_diffs(a1, a2)
+        bare_lf2 = len(a2.replace("\r\n", "").split("\n")) - 1
+        check("_set_medicine 成功且精准单行 diff（不误改备份 JSON 里 MedicineNumb:99）",
+              (ok2, len(d2), d2[0][1].strip() if d2 else "", d2[0][2].strip() if d2 else "", bare_lf2,
+               '"MedicineNumb":99' in a2),
+              (True, 1, "MedicineNumb: 0", "MedicineNumb: 3", 0, True))
+
+        # 3) _set_wait_time(180)
+        ok3, msg3 = commands._set_wait_time(180)
+        a3 = sp.read_bytes().decode("utf-8")
+        d3 = line_diffs(a2, a3)
+        bare_lf3 = len(a3.replace("\r\n", "").split("\n")) - 1
+        check("_set_wait_time 成功且精准单行 diff（不误改备份 JSON 里 WaitTime:90）",
+              (ok3, len(d3), d3[0][1].strip() if d3 else "", d3[0][2].strip() if d3 else "", bare_lf3,
+               '"WaitTime":90' in a3),
+              (True, 1, "WaitTime: 120", "WaitTime: 180", 0, True))
+
+        # 4) 负向用例：文件里出现两处标量 Stage 时拒绝改盘
+        dup = a3 + "  maa-2:\r\n    Stage:\r\n      Stage: CE-6\r\n"
+        sp.write_bytes(dup.encode("utf-8"))
+        ok_dup, msg_dup = commands._set_stage("LS-6")
+        check("存在两处标量 Stage 时拒绝写盘且原文件不动",
+              (ok_dup, "预期恰好 1 处" in msg_dup, sp.read_bytes().decode("utf-8") == dup),
+              (False, True, True))
+
+        # 5) 中等隐患 2 回归：BOM 保留 + ~ / 空值 / null 三种风格共存 + 6 格列表缩进精准单行 diff + 重复键拒绝
+        mixed_yml = (
+            "\ufeff# 顶部注释\r\n"
+            "users:\r\n"
+            "  甲:\r\n"
+            "    Info:\r\n"
+            '      Stage: "1-7"   # 关卡\r\n'
+            "      Note: ~\r\n"
+            "      Empty:\r\n"
+            "      Tag: null\r\n"
+            '    StaminaPipelineBackup: \'{"Stage": "CE-6", "x": [1, 2]}\'\r\n'
+            "  乙:\r\n"
+            "    Plan:\r\n"
+            "      - a\r\n"
+            "      - b\r\n"
+        )
+        mixed_out = commands._yaml_replace_scalar_by_lc(mixed_yml, "Stage", "TO-5")
+        mixed_diffs = line_diffs(mixed_yml, mixed_out)
+        check("BOM + ~/空值/null 三种空写法 + 6 格列表缩进 + 多空格注释 + CRLF 全部无损，仅改 Stage 一行",
+              (mixed_out.startswith("\ufeff"),
+               len(mixed_diffs),
+               mixed_diffs[0][2] if mixed_diffs else "",
+               "      Note: ~\r\n" in mixed_out,
+               "      Empty:\r\n" in mixed_out,
+               "      Tag: null\r\n" in mixed_out,
+               "      - a\r\n      - b\r\n" in mixed_out,
+               "\n" not in mixed_out.replace("\r\n", "")),
+              (True, 1, '      Stage: "TO-5"   # 关卡\r\n', True, True, True, True, True))
+
+        # 端到端 _set_stage 写回带 UTF-8 BOM 的 scripts.yaml，BOM 与原有内容均完整保留
+        bom_v510 = "\ufeff" + SCRIPTS_V510_CRLF
+        sp.write_bytes(bom_v510.encode("utf-8"))
+        ok_bom, _msg_bom = commands._set_stage("CE-6")
+        after_bom = sp.read_bytes().decode("utf-8")
+        check("端到端 _set_stage 修改带 BOM 的 scripts.yaml 后 BOM 保留且精准单行 diff",
+              (ok_bom, after_bom.startswith("\ufeff"), len(line_diffs(bom_v510, after_bom)),
+               "Stage: CE-6" in after_bom),
+              (True, True, 1, True))
+
+        # 同一映射出现重复键时 ruamel.yaml 拒绝解析（不静默覆盖）
+        dup_key_rejected = False
+        try:
+            commands._yaml_replace_scalar_by_lc("a:\n  Stage: 1-7\n  Stage: CE-6\n", "Stage", "TO-5")
+        except Exception:  # noqa: BLE001
+            dup_key_rejected = True
+        check("同一映射出现重复键直接拒改", dup_key_rejected, True)
+
+        # Y1-Y4 回归：列表裸 `-`、流式 `{x: , y: ~}`、列表首键 `- Stage: 1`、块标量 `Stage: |`/`>` 与流式 `{Stage: 1, x: }` 全保真
+        l3_in = "a:\n  Stage: 1\n  L:\n  -\n  O: {x: , y: ~}\n"
+        l3_out = commands._yaml_replace_scalar_by_lc(l3_in, "Stage", "2")
+        check("低 3 回归：裸 `-` 与流式空值 `{x: , y: ~}` 逐字节无损",
+              l3_out, "a:\n  Stage: '2'\n  L:\n  -\n  O: {x: , y: ~}\n")
+        list_first_in = "items:\n  - Stage: 1\n    L:\n    -\n    O: {x: , y: ~}\n"
+        check("Y1 回归：列表项首键 `- Stage: 1` 定点替换，其余 `-` 与 `{x: , y: ~}` 逐字节无损",
+              commands._yaml_replace_scalar_by_lc(list_first_in, "Stage", "2"),
+              "items:\n  - Stage: '2'\n    L:\n    -\n    O: {x: , y: ~}\n")
+        block_lit_in = "a:\n  Stage: |\n    1-7\n  L:\n  -\n  O: {x: , y: ~}\n"
+        check("Y2 回归：块标量 `Stage: |` 定点替换为单行，其余 `-` 与 `{x: , y: ~}` 逐字节无损",
+              commands._yaml_replace_scalar_by_lc(block_lit_in, "Stage", "TO-5"),
+              "a:\n  Stage: TO-5\n  L:\n  -\n  O: {x: , y: ~}\n")
+        block_fold_in = "a:\n  Stage: >\n    1-7\n  L:\n  -\n  O: {x: , y: ~}\n"
+        check("Y3 回归：折叠块标量 `Stage: >` 定点替换为单行，其余 `-` 与 `{x: , y: ~}` 逐字节无损",
+              commands._yaml_replace_scalar_by_lc(block_fold_in, "Stage", "TO-5"),
+              "a:\n  Stage: TO-5\n  L:\n  -\n  O: {x: , y: ~}\n")
+        flow_in = "a:\n  O: {Stage: 1, x: }\n"
+        check("Y4 回归：流式映射 `{Stage: 1, x: }` 仅替换 Stage 值，保留空值 `x: `",
+              commands._yaml_replace_scalar_by_lc(flow_in, "Stage", "2"),
+              "a:\n  O: {Stage: '2', x: }\n")
+        empty_in = "a:\n  Stage:\n  L:\n  -\n"
+        check("空标量 `Stage:` 定点写入，不伤后续行",
+              commands._yaml_replace_scalar_by_lc(empty_in, "Stage", "TO-5"),
+              "a:\n  Stage: TO-5\n  L:\n  -\n")
+    finally:
+        commands._backend_scripts = orig_backend
+        commands._stage_refusal = orig_refusal
+        if orig_env is None:
+            os.environ.pop("ARK_AUTOMAS_DIR", None)
+        else:
+            os.environ["ARK_AUTOMAS_DIR"] = orig_env
+
+
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_mastercfg_main, _part_mastercfg_jsonc_strings, _part_mastercfg_protocolspace, _part_maaend_controller_cache, _part_maaend_defs_228, _part_maaend_migrate_options, _part_maaend_migrate_stock_switch, _part_maaend_migrate_unread_defs, _part_maaend_name_mismatch, _part_maaend_phone_page_beta5, _part_maaend_schedule_skip, _part_maaend_skipped_report, _part_maaend_write_readback, _part_maaend_watchdog_main, _part_maaend_no_d3d11_alarm, _part_maaend_essence_met, _part_maaend_essence_stamina_out, _part_maaend_full_at_anchor, _part_maaend_round_upper_bound, _part_maaend_sanity, _part_maaend_sanity_fit, _part_maaend_sanity_one_formula, _part_maaend_update_after_done, _part_maaend_update_record, _part_maaend_update_restart, _part_maaend_update_restart_never_final, _part_maaend_watchdog_onepush, _part_spmed_kept_off_push, _part_spmed_v232, _part_spmed_v233_rc1, _part_essence_filler_main, _part_essence_filler_pushes_state, _part_scriptconfig_race_and_protocolspace_guard, _part_automas_v510_maa_users_schema]))
+    sys.exit(run_parts([_part_mastercfg_main, _part_mastercfg_jsonc_strings, _part_mastercfg_protocolspace, _part_maaend_controller_cache, _part_maaend_defs_228, _part_maaend_migrate_options, _part_maaend_migrate_stock_switch, _part_maaend_migrate_unread_defs, _part_maaend_name_mismatch, _part_maaend_phone_page_beta5, _part_maaend_schedule_skip, _part_maaend_skipped_report, _part_maaend_write_readback, _part_maaend_watchdog_main, _part_maaend_no_d3d11_alarm, _part_maaend_essence_met, _part_maaend_essence_stamina_out, _part_maaend_full_at_anchor, _part_maaend_round_upper_bound, _part_maaend_sanity, _part_maaend_sanity_fit, _part_maaend_sanity_one_formula, _part_maaend_update_after_done, _part_maaend_update_record, _part_maaend_update_restart, _part_maaend_update_restart_never_final, _part_maaend_watchdog_onepush, _part_spmed_kept_off_push, _part_spmed_v232, _part_spmed_v233_rc1, _part_essence_filler_main, _part_essence_filler_pushes_state, _part_scriptconfig_race_and_protocolspace_guard, _part_automas_v510_maa_users_schema, _part_c2_ruamel_yaml_roundtrip]))

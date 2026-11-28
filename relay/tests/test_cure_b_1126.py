@@ -543,15 +543,16 @@ def _part_r10_bili_risk_control():
         raise AssertionError(f"unexpected url: {url}")
 
     got = hub._bili_poster("3.8", now, get=get_risk_controlled, sleep=lambda _s: None, opus_get=opus_ok)
-    check("recovered poster URL via opus fallback",
+    check("recovered poster URL via opus primary path",
           got[0] if got else None, "https://www.bilibili.com/opus/1268655173042962432")
     check("recovered title and pic URLs",
           (got[1].startswith("《鸣潮》版本资讯"), [u for u, _w, _h in got[2]]),
           (True, ["https://i0.hdslb.com/bfs/new_dyn/p1.jpg",
                   "https://i0.hdslb.com/bfs/new_dyn/p2.jpg"]))
-    check("hit both space and opus+detail", (calls["space"] >= 1, calls["opus"], calls["detail"]), (True, 1, 1))
+    check("opus primary succeeds without hitting WBI space fallback",
+          (calls["space"], calls["opus"], calls["detail"]), (0, 1, 1))
 
-    print("\n[2. BOTH feed/space and opus/feed/space return code=0 empty -> raises BiliFeedProblem]")
+    print("\n[2. BOTH opus/feed/space and feed/space return code=0 empty -> raises BiliFeedProblem]")
     def opus_also_empty(url, cookie):
         if "finger/spi" in url:
             return {"code": 0, "data": {"b_3": "B3", "b_4": "B4"}}
@@ -562,8 +563,9 @@ def _part_r10_bili_risk_control():
         hub._bili_poster("3.8", now, get=get_risk_controlled, sleep=lambda _s: None, opus_get=opus_also_empty)
     except wuwa.BiliFeedProblem as exc:
         err_double = str(exc)
-    check("double empty raises BiliFeedProblem (never misclassified as no-post)",
-          err_double is not None and "risk control" in err_double and "opus fallback failed" in err_double, True)
+    check("double empty hits WBI space fallback and raises BiliFeedProblem (never misclassified as no-post)",
+          calls["space"] >= 1 and err_double is not None and "risk control" in err_double
+          and "space fallback failed" in err_double, True)
 
     print("\n[3. risk-control code=-352 and malformed spi raise BiliFeedProblem]")
     def opus_352(url, cookie):

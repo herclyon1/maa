@@ -131,7 +131,7 @@ def _safe_rewrite(path: Path, mutate: Callable[[str], str],
     with path.open("r", encoding="utf-8", newline="") as fh:
         original = fh.read()
     try:
-        before = masconfig.parse_text(path, original)
+        before = masconfig.parse_text(path, original.lstrip("\ufeff"))
     except ValueError as exc:
         return False, f"原文件已经不是合法 JSON，拒绝改动: {exc}"
 
@@ -141,7 +141,7 @@ def _safe_rewrite(path: Path, mutate: Callable[[str], str],
         return False, f"生成改动失败: {exc}"
 
     try:
-        after = masconfig.parse_text(path, updated)
+        after = masconfig.parse_text(path, updated.lstrip("\ufeff"))
     except ValueError as exc:
         return False, f"改动后 JSON 非法，已放弃: {exc}"
 
@@ -212,6 +212,162 @@ def _is_maa(script: str) -> bool:
     return script.lower() == "maa"
 
 
+def _yaml_format_scalar(value: Any, *, flow: bool, quote_style: str | None) -> str:
+    """用 ruamel.yaml 仅序列化单个标量值（绝不 dump 整份文档），尊重流式语法与原有引号风格。"""
+    from io import StringIO  # noqa: PLC0415
+    from ruamel.yaml import YAML  # noqa: PLC0415
+    from ruamel.yaml.scalarstring import DoubleQuotedScalarString, SingleQuotedScalarString  # noqa: PLC0415
+
+    val = value
+    if isinstance(value, str) and "\n" not in value and "\r" not in value:
+        if quote_style == '"':
+            val = DoubleQuotedScalarString(value)
+        elif quote_style == "'":
+            val = SingleQuotedScalarString(value)
+
+    y = YAML(typ="rt")
+    y.width = 4096
+    buf = StringIO()
+    if flow:
+        y.default_flow_style = True
+        y.dump([val], buf)
+        return buf.getvalue().strip()[1:-1].strip()
+    y.dump({"_": val}, buf)
+    return buf.getvalue().rstrip("\n").split(":", 1)[1].lstrip(" ")
+
+
+def _yaml_find_span_by_lc(root_node, key_pos: tuple[int, int]):
+    """在 ruamel.yaml compose 节点树里按 (key_line, key_col) 精准定位 (MappingNode, KeyNode, ValNode)。"""
+    from ruamel.yaml.nodes import MappingNode, SequenceNode  # noqa: PLC0415
+
+    seen: set[int] = set()
+
+    def _walk(node):
+        nid = id(node)
+        if nid in seen:
+            return None
+        seen.add(nid)
+        if isinstance(node, MappingNode):
+            for k_node, v_node in node.value:
+                if (k_node.start_mark.line, k_node.start_mark.column) == key_pos:
+                    return node, k_node, v_node
+                hit = _walk(v_node)
+                if hit is not None:
+                    return hit
+        elif isinstance(node, SequenceNode):
+            for item in node.value:
+                hit = _walk(item)
+                if hit is not None:
+                    return hit
+        return None
+
+    return _walk(root_node)
+
+
+def _yaml_replace_scalar_by_lc(raw: str, key: str, value: Any) -> str:
+    """[3STRIKE-REBUILD] 基于 ruamel.yaml AST + lc.data 精确坐标的定点标量区间替换器。
+
+    彻底淘汰整份 yml.dump() 再按行拼回的旧机制：
+    1. 用 YAML(typ="rt") 解析整份文档（自动拒绝同映射重复键），定位唯一标量叶子项；
+    2. 直接读取 mapping.lc.data[key] 的 (key_line, key_col, val_line, val_col) 坐标，
+       通过 yml.compose() 取出该标量值节点的精确字符区间 [start_mark.index, end_mark.index]；
+    3. 仅替换该标量区间本身——行内 # 注释、多空格注释对齐、裸 `-`、流式空值 `{x: , y: ~}`、
+       6 格列表缩进、null/`~`/空值原风格、CRLF 与 UTF-8 BOM 等其余全部字节 100% 原样不动；
+    4. 二次 yml.load(candidate) 强校验新文档与内存变更后的 AST 完全一致（含值类型一致）。
+    """
+    from ruamel.yaml import YAML  # noqa: PLC0415
+
+    has_bom = raw.startswith("\ufeff")
+    body = raw[1:] if has_bom else raw
+    use_crlf = "\r\n" in body
+    norm = body.replace("\r\n", "\n") if use_crlf else body
+
+    yml = YAML(typ="rt")
+    doc = yml.load(norm)
+
+    hits: list[dict] = []
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if k == key and not isinstance(v, (dict, list)):
+                    hits.append(node)
+                else:
+                    _walk(v)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    _walk(doc)
+    if len(hits) != 1:
+        raise ValueError(f'找到 {len(hits)} 处 "{key}"，预期恰好 1 处')
+
+    target_map = hits[0]
+    lc_info = getattr(target_map, "lc", None)
+    lc_row = lc_info.data.get(key) if lc_info and hasattr(lc_info, "data") else None
+    if not (isinstance(lc_row, list) and len(lc_row) >= 4):
+        raise ValueError(f'无法获取 "{key}" 的配置位置')
+    k_line, k_col, v_line, v_col = lc_row[0], lc_row[1], lc_row[2], lc_row[3]
+
+    root_node = yml.compose(norm)
+    found = _yaml_find_span_by_lc(root_node, (k_line, k_col))
+    if found is None:
+        raise ValueError(f'无法在配置原文里定位 "{key}" 的值区间')
+    map_node, key_node, val_node = found
+    if (val_node.start_mark.line, val_node.start_mark.column) != (v_line, v_col):
+        raise ValueError(f'"{key}" 的值位置核对不一致，已拒绝改写')
+
+    in_flow = bool(getattr(map_node, "flow_style", False))
+    val_style = getattr(val_node, "style", None)
+    quote_style = val_style if val_style in ('"', "'") else None
+    rendered = _yaml_format_scalar(value, flow=in_flow, quote_style=quote_style)
+
+    v_start = val_node.start_mark.index
+    v_end = val_node.end_mark.index
+    if v_start < v_end:
+        if val_style in ("|", ">"):
+            old_span = norm[v_start:v_end]
+            trailing_nls = len(old_span) - len(old_span.rstrip("\n"))
+            replacement = rendered + ("\n" * trailing_nls)
+        else:
+            replacement = rendered
+        cand = norm[:v_start] + replacement + norm[v_end:]
+    else:
+        colon_idx = norm.find(":", key_node.end_mark.index)
+        if colon_idx < 0:
+            raise ValueError(f'无法定位 "{key}" 后的冒号分隔符')
+        after = norm[colon_idx + 1 :]
+        if after.startswith(" "):
+            pad = "" if (len(after) == 1 or after[1] in (" ", "\t", "\n", ",", "}")) else " "
+            cand = norm[: colon_idx + 2] + rendered + pad + norm[colon_idx + 2 :]
+        else:
+            cand = norm[: colon_idx + 1] + " " + rendered + norm[colon_idx + 1 :]
+
+    target_map[key] = value
+    reloaded = yml.load(cand)
+    if reloaded != doc:
+        raise ValueError(f'"{key}" 改写后的配置内容核对不一致，已拒绝改写')
+    reloaded_vals: list[Any] = []
+
+    def _collect(node: Any) -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if k == key and not isinstance(v, (dict, list)):
+                    reloaded_vals.append(v)
+                else:
+                    _collect(v)
+        elif isinstance(node, list):
+            for item in node:
+                _collect(item)
+
+    _collect(reloaded)
+    if len(reloaded_vals) != 1 or type(reloaded_vals[0]) is not type(value):
+        raise ValueError(f'"{key}" 改写后的值类型核对未通过，已拒绝改写')
+
+    out = cand.replace("\n", "\r\n") if use_crlf else cand
+    return ("\ufeff" + out) if has_bom else out
+
+
 def _set_stage(value: str) -> tuple[bool, str]:
     stage = str(value).strip().upper()
     if not _STAGE_RE.match(stage):
@@ -229,14 +385,9 @@ def _set_stage(value: str) -> tuple[bool, str]:
         return _user_item_report("MAA", "Info.Stage", stage)
 
     def mutate(raw: str) -> str:
-        # YAML 与 JSON 分开匹配：v5.10 scripts.yaml 里 Data.StaminaPipelineBackup 嵌套了带
-        # "Stage": "..." 的 JSON 字符串，且 Stage: 分组头后面紧跟换行；
-        # 只按行内水平空白匹配真实 YAML 标量行，既避免误改备份串，也原样保留 users/UserData 键名。
+        # 非 JSON（scripts.yaml）一律走 ruamel.yaml 无损回写，淘汰易误伤嵌套 JSON/注释的正则
         if masuser.source(_script_config()).suffix != ".json":
-            yhits = re.findall(r"(?m)^[ \t]*Stage:[ \t]+[^\s\r\n][^\r\n]*\r?$", raw)
-            if len(yhits) == 1:
-                return re.sub(r"(?m)^([ \t]*Stage:[ \t]+)[^\s\r\n][^\r\n]*?(\r?)$", rf"\g<1>{stage}\2", raw, count=1)
-            raise ValueError(f'找到 {len(yhits)} 处 "Stage"，预期恰好 1 处')
+            return _yaml_replace_scalar_by_lc(raw, "Stage", stage)
         hits = re.findall(r'"Stage":\s*"[^"]*"', raw)
         if len(hits) == 1:
             return re.sub(r'("Stage":\s*)"[^"]*"', rf'\1"{stage}"', raw, count=1)
@@ -264,12 +415,9 @@ def _set_medicine(value: Any) -> tuple[bool, str]:
         return _user_item_report("MAA", "Info.MedicineNumb", n)
 
     def mutate(raw: str) -> str:
-        # 同 _set_stage：YAML 绝不落入 JSON 正则，避免误改 StaminaPipelineBackup 里的旧备份值
+        # 同 _set_stage：YAML 走 ruamel.yaml 无损回写，绝不误伤 StaminaPipelineBackup 嵌套串
         if masuser.source(_script_config()).suffix != ".json":
-            yhits = re.findall(r"(?m)^[ \t]*MedicineNumb:[ \t]+\d+[ \t]*\r?$", raw)
-            if len(yhits) == 1:
-                return re.sub(r"(?m)^([ \t]*MedicineNumb:[ \t]+)\d+[ \t]*(\r?)$", rf"\g<1>{n}\2", raw, count=1)
-            raise ValueError(f'找到 {len(yhits)} 处 "MedicineNumb"，预期恰好 1 处')
+            return _yaml_replace_scalar_by_lc(raw, "MedicineNumb", n)
         hits = re.findall(r'"MedicineNumb":\s*\d+', raw)
         if len(hits) == 1:
             return re.sub(r'("MedicineNumb":\s*)\d+', rf"\g<1>{n}", raw, count=1)
@@ -307,11 +455,9 @@ def _set_wait_time(value: Any) -> tuple[bool, str]:
         return _script_item_via_api(scripts, "MaaEnd", "Game.WaitTime", n)
 
     def mutate(raw: str) -> str:
+        # 同 _set_stage：YAML 走 ruamel.yaml 无损回写，保留原注释/键序/CRLF
         if masuser.source(_script_config()).suffix != ".json":
-            yhits = re.findall(r"(?m)^[ \t]*WaitTime:[ \t]+\d+[ \t]*\r?$", raw)
-            if len(yhits) == 1:
-                return re.sub(r"(?m)^([ \t]*WaitTime:[ \t]+)\d+[ \t]*(\r?)$", rf"\g<1>{n}\2", raw, count=1)
-            raise ValueError(f'找到 {len(yhits)} 处 "WaitTime"，预期恰好 1 处')
+            return _yaml_replace_scalar_by_lc(raw, "WaitTime", n)
         hits = re.findall(r'"WaitTime":\s*\d+', raw)
         if len(hits) == 1:
             return re.sub(r'("WaitTime":\s*)\d+', rf"\g<1>{n}", raw, count=1)

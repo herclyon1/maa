@@ -132,6 +132,8 @@ def _open(req: urllib.request.Request) -> dict:
     the only clue to what went wrong (10001 / 10003 come back as 403 / 401), and
     urllib's bare HTTPError dropped it, so the log and the phone tile said only
     「HTTP Error 403」 (audit s6 #5)."""
+    from ark_relay.features.needtable import open_domestic_url  # noqa: PLC0415
+
     url = req.full_url
     safe_url = url.split("?", 1)[0]
     tried_ips: set[str] = set()
@@ -140,7 +142,9 @@ def _open(req: urllib.request.Request) -> dict:
     while True:
         peer_box = [""]
         try:
-            with netretry.open_pinned(req, _TIMEOUT, pin_ip, opener=urllib.request.urlopen) as r:
+            with open_domestic_url(
+                req, timeout=_TIMEOUT, pin_ip=pin_ip, opener=urllib.request.urlopen,
+            ) as r:
                 peer_box[0] = netretry.response_peer_ip(r)
                 return _read(r)
         except urllib.error.HTTPError as e:

@@ -338,8 +338,11 @@ def parse_activity_bulletin(cid: str, title: str, body_html_or_text: str,
 
 
 def _http_text(url: str, timeout: float = 12.0) -> str:
+    """拉取方舟官网活动公告接口，统一经国内域名白名单与逐跳防跳转护栏。"""
+    from ark_relay.features.needtable import open_domestic_url  # noqa: PLC0415
+
     req = urllib.request.Request(url, headers={"User-Agent": _UA_BROWSER})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with open_domestic_url(req, timeout=timeout, opener=urllib.request.urlopen) as resp:
         return resp.read().decode("utf-8", errors="replace")
 
 

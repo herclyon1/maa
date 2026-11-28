@@ -17,22 +17,116 @@ breaks the flow without an error.
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
+import urllib.request
 from pathlib import Path
 
-from ark_relay.core.desktop import Desktop, kill
+from ark_relay.core.desktop import Desktop, acquire_desktop_lock, kill
+from ark_relay.features.needtable import open_domestic_url
 from ark_relay.features.preupdate import _note
 
 log = logging.getLogger("ark.gameupdate")
+
+# 鹰角终末地官方版本预检接口（国内直连实测 ~0.17s）：启动器更新前先比对本机版本，同版直接跳过，
+# 避免无更新时白白唤醒桌面拉起启动器跑 OCR。
+EF_LATEST_API = "https://launcher.hypergryph.com/api/game/get_latest?appcode=6LL0KJuqHBVz33WK&channel=1&sub_channel=1"
+_EF_LATEST_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ArkRelay/1.0"
+_EF_VER_RE = re.compile(r"^\s*(?:game_version|client_version|res_version|version)\s*=\s*([^\r\n#;]+)", re.M | re.I)
+
+
+def _norm_ef_version(raw: str) -> str:
+    """规范化版本号文本（去空白、引号与前导 v/V），空或无法识别返回 ''。"""
+    s = str(raw or "").strip().strip('"').strip("'").lstrip("vV").strip()
+    return s if s and any(ch.isdigit() for ch in s) else ""
+
+
+def read_endfield_local_version(game: Path | None, launcher: Path | None = None) -> str:
+    """从终末地本机安装目录读取已装客户端版本号；文件不存在或读不出返回 ''。"""
+    cands: list[Path] = []
+    if game:
+        gdir = Path(game).parent
+        cands.extend([
+            gdir / "config.ini",
+            gdir / "version.json",
+            gdir / "Endfield_Data" / "StreamingAssets" / "version.json",
+        ])
+    if launcher:
+        ldir = Path(launcher).parent
+        cands.extend([ldir / "config.ini", ldir / "version.json"])
+    for fp in cands:
+        if not fp.is_file():
+            continue
+        try:
+            text = fp.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if fp.suffix.lower() == ".json":
+            try:
+                obj = json.loads(text)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                for key in ("version", "client_version", "game_version", "resVersion"):
+                    if ver := _norm_ef_version(str(obj.get(key) or "")):
+                        return ver
+        else:
+            if m := _EF_VER_RE.search(text):
+                if ver := _norm_ef_version(m.group(1)):
+                    return ver
+    return ""
+
+
+def fetch_endfield_latest_version(get=None, timeout: float = 8.0) -> str:
+    """请求鹰角官方 get_latest 地址获取终末地最新版本号（如 '1.7.2'），全程走国内域名防跳转护栏。"""
+    if get is not None:
+        raw = get(EF_LATEST_API)
+        payload = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+    else:
+        req = urllib.request.Request(EF_LATEST_API, headers={"User-Agent": _EF_LATEST_UA})
+        with open_domestic_url(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8", "replace"))
+    if not isinstance(payload, dict):
+        log.debug("鹰角官方版本查询返回的不是对象：%s", type(payload).__name__)
+        raise ValueError("官方版本查询返回格式不对")
+    box = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    for key in ("version", "client_version"):
+        if ver := _norm_ef_version(str(box.get(key) or "")):
+            return ver
+    log.debug("鹰角官方版本查询结果缺少版本号：%s", str(payload)[:200])
+    raise ValueError("官方版本查询结果里没有版本号")
+
+
+def endfield_needs_update(game: Path | None, launcher: Path | None = None, *,
+                          fetch_latest=None) -> tuple[bool | None, str, str]:
+    """用鹰角官方接口做 0.2s 预检：返回 (是否需要更新/None不确定, 本机版本, 官方最新版本)。
+
+    - 本机找不到版本文件时返回 (None, '', '') 且不发网络请求，回退到启动器判断；
+    - 官方接口超时或异常时返回 (None, local_ver, '')，宁可退回启动器也绝不漏更；
+    - 本机版本与官方版本一致时返回 (False, local_ver, remote_ver)，直接跳过启动器。
+    """
+    local_ver = read_endfield_local_version(game, launcher)
+    if not local_ver:
+        return None, "", ""
+    try:
+        remote_ver = _norm_ef_version((fetch_latest or fetch_endfield_latest_version)())
+    except Exception as exc:  # noqa: BLE001 - 网络预检失败一律回退启动器，绝不静默跳过更新
+        log.info("游戏更新：终末地官方版本预检失败（%s: %s），退回拉起启动器检查", type(exc).__name__, exc)
+        return None, local_ver, ""
+    if not remote_ver:
+        return None, local_ver, ""
+    return (local_ver != remote_ver), local_ver, remote_ver
 
 
 # ─────────────────────────── common ───────────────────────────
 
 def _spawn(exe: Path, cwd: Path | None = None) -> bool:
+    """在全局桌面排他锁保护下把游戏启动器拉到交互桌面。"""
     from ark_relay.features.preupdate import _spawn_interactive  # noqa: PLC0415
-    return _spawn_interactive(exe, cwd or exe.parent, require_console=True)
+    with acquire_desktop_lock(timeout=30.0):
+        return _spawn_interactive(exe, cwd or exe.parent, require_console=True)
 
 
 def _focus_missing(scr) -> bool:
@@ -150,11 +244,21 @@ def _read_quiet(desk, focus: str, *, wait_at: float | None = None,
     return scr
 
 
-def _click_text_quiet(desk, text: str, focus: str) -> bool:
-    """Click `text` in `focus` without firing a WARNING when the window is not up yet."""
+def _click_uia_first(desk, text: str, focus: str, *, warn_missing: bool = True) -> tuple[bool, str]:
+    """点击按钮时优先走 UIAutomation 控件树（免疫 40px 斜图 OCR 偏移），未命中再回退 WinRT OCR。"""
+    click_uia = getattr(desk, "click_uia", None)
+    if callable(click_uia) and click_uia(text, focus=focus):
+        return True, "UIA 控件树"
     if isinstance(desk, Desktop):
-        return desk.click_text(text, focus=focus, warn_missing=False)
-    return desk.click_text(text, focus=focus)
+        ok = desk.click_text(text, focus=focus, warn_missing=warn_missing)
+    else:
+        ok = desk.click_text(text, focus=focus)
+    return bool(ok), ("按字" if ok else "")
+
+
+def _click_text_quiet(desk, text: str, focus: str) -> bool:
+    """Click `text` in `focus` (UIA first, then OCR) without firing a WARNING when the window is not up yet."""
+    return _click_uia_first(desk, text, focus, warn_missing=False)[0]
 
 _EF_SPACE_WORDS = ("系统提示", "所需空间", "剩余空间")
 # Neither OCR pass reads 「确认」 (white button, dark text; nor 「取消」), so the button is
@@ -172,9 +276,10 @@ def _space_dialog(scr) -> bool:
 
 
 def _confirm_space(desk, scr) -> str:
-    """Click 「确认」 on the disk-space confirm; how it was clicked, or "" when not."""
-    if desk.click_text("确认", focus="Games"):
-        return "按字"
+    """点击磁盘空间确认框里的「确认」：优先 UIA 控件树，找不到再回退 WinRT OCR 与锚点偏移。"""
+    ok, how = _click_uia_first(desk, "确认", "Games")
+    if ok:
+        return how
     for word, dx, dy in _EF_CONFIRM_FROM:
         line = scr.find(word)
         if line is not None and desk.click(line.x + dx, line.y + dy, focus="Games"):
@@ -208,7 +313,7 @@ def _wait_endfield_title(desk, launcher: Path, *, poll_s: float,
                     missing_runs = 0
                     log.info("游戏更新：还没找到终末地窗口，启动器还停在「开始游戏」，补点一次（第 %d 次）",
                              start_retries)
-                    desk.click_text("开始游戏", focus="Games")
+                    _click_uia_first(desk, "开始游戏", "Games")
                     sleep(60)
                     continue
             if not seen_game and start_retries >= _EF_START_RETRIES and missing_runs >= 2:
@@ -221,7 +326,7 @@ def _wait_endfield_title(desk, launcher: Path, *, poll_s: float,
             seen_game = True
             missing_runs = 0
         if scr.has("请重启游戏") and not restarted:
-            if not desk.click_text("确认", focus="Endfield"):
+            if not _click_uia_first(desk, "确认", "Endfield")[0]:
                 # The kill below closes the game either way; only say it.
                 log.warning("游戏更新：终末地「请重启游戏」的「确认」没点上，直接关掉重开")
             sleep(8)
@@ -230,7 +335,7 @@ def _wait_endfield_title(desk, launcher: Path, *, poll_s: float,
             if not _click_text_quiet(desk, "开始游戏", "Games"):
                 _spawn(launcher)
                 sleep(25)
-                if not desk.click_text("开始游戏", focus="Games"):
+                if not _click_uia_first(desk, "开始游戏", "Games")[0]:
                     log.warning("游戏更新：终末地「请重启游戏」后启动器的「开始游戏」没点上，等它自己到标题画面")
             restarted = True
             sleep(60)
@@ -295,8 +400,18 @@ def _wait_endfield_download(desk: Desktop, launcher: Path, *, budget_s: float, p
 
 def update_endfield(desk: Desktop, game: Path, launcher: Path, *,
                     budget_s: float = 2400, poll_s: float = 30,
-                    problems: list[str] | None = None, sleep=time.sleep) -> str:
-    """Returns one sentence for a human; empty string when nothing was updated."""
+                    problems: list[str] | None = None, sleep=time.sleep,
+                    fetch_latest=None) -> str:
+    """终末地客户端更新：先调鹰角官方 get_latest 做 0.2s 版本预检，同版直接跳过启动器；
+    有新版本或预检不确定时，再拉起启动器并按 UIA 优先 + WinRT OCR 兜底完成更新与预热。"""
+    needs, local_ver, remote_ver = endfield_needs_update(game, launcher, fetch_latest=fetch_latest)
+    if needs is False:
+        log.info("游戏更新：终末地官方版本预检已是最新（本机 %s == 官方 %s），跳过拉起启动器",
+                 local_ver, remote_ver)
+        return ""
+    if needs is True:
+        log.info("游戏更新：终末地官方版本预检发现新版本（本机 %s → 官方 %s），拉起启动器更新",
+                 local_ver, remote_ver)
     kill("Endfield.exe")
     if not _spawn(launcher):
         _note(problems, "终末地：启动器没能在桌面会话里起来")
@@ -330,7 +445,7 @@ def update_endfield(desk: Desktop, game: Path, launcher: Path, *,
         # under words not in _EF_BUSY, and killing it throws the download away.
         _note(problems, f"终末地：启动器画面没读到按钮，启动器没关（截图 {scr.shot}）：{scr.dump(12)}")
         return ""
-    elif not desk.click_text("更新游戏", focus="Games"):
+    elif not _click_uia_first(desk, "更新游戏", "Games")[0]:
         _note(problems, "终末地：点「更新游戏」没点上")
         kill("Games.exe")
         return ""
@@ -348,7 +463,7 @@ def update_endfield(desk: Desktop, game: Path, launcher: Path, *,
         return ""
     # Installed. Start the game once so 「资源初始化」 and shader compilation are done
     # before the next round.
-    if not desk.click_text("开始游戏", focus="Games"):
+    if not _click_uia_first(desk, "开始游戏", "Games")[0]:
         # Said in the returned sentence, not as a problem: the update is installed,
         # and a problem would make _prepare_until_ready redo the update, which would
         # then read 「开始游戏」 as "no update needed".

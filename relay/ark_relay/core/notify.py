@@ -842,8 +842,13 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
 
 
 def response_peer_ip(resp) -> str:
-    """Peer IP of an open urllib response, or '' if unavailable (e.g. test mock)."""
-    sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+    """读取已打开 HTTP 响应（urllib 或 httpx 包装对象）的对端 IP；拿不到时返回 ''。"""
+    direct = getattr(resp, "peer_ip", "")
+    if isinstance(direct, str) and direct:
+        return direct
+    sock = getattr(resp, "_sock", None)
+    if sock is None:
+        sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
     if sock is None:
         return ""
     try:
@@ -904,16 +909,26 @@ def next_cdn_ip(url: str, tried_ips: set[str], peer_ip: str, pin_ip: str, *,
 
 
 def open_pinned(req: urllib.request.Request, timeout: float,
-                pin_ip: str = "", *, opener=None):
-    """Open `req`, optionally pinning TCP to `pin_ip` while keeping Host and TLS SNI."""
+                pin_ip: str = "", *, opener=None, handlers=()):
+    """Open `req`, optionally pinning TCP to `pin_ip` while keeping Host and TLS SNI.
+
+    `handlers` 可附带额外 urllib 处理器（如防海外重定向护栏），仅在实网请求（未替换 urlopen）时挂载。
+    """
     base = opener or urllib.request.urlopen
-    if not pin_ip or base is not _REAL_URLOPEN:
+    if base is not _REAL_URLOPEN:
+        return base(req, timeout=timeout)
+    if not pin_ip:
+        if handlers:
+            return urllib.request.build_opener(*handlers).open(req, timeout=timeout)
         return base(req, timeout=timeout)
     host = (urllib.parse.urlsplit(req.full_url).hostname or "").lower()
     if not host:
+        if handlers:
+            return urllib.request.build_opener(*handlers).open(req, timeout=timeout)
         return base(req, timeout=timeout)
     built = urllib.request.build_opener(
         _PinnedHTTPHandler(host, pin_ip),
         _PinnedHTTPSHandler(host, pin_ip),
+        *handlers,
     )
     return built.open(req, timeout=timeout)

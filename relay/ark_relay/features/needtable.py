@@ -52,12 +52,16 @@ hers, else her weapon's, else the first listed weapon's (`coverage.sources.level
 from __future__ import annotations
 
 import sys as _sys
+import email.message
 import gzip
 import hashlib
+import http.client
+import io
 import json
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import logging
 import threading
@@ -74,14 +78,13 @@ ZONAI = "https://zonai.skland.com"
 # and the Windows zone name on the other): server time, a fixed suffix. The App reads
 # the date part.
 BUILT_FORMAT = "%Y-%m-%d %H:%M UTC+8"
-# Third-party mirrors of client data, used only when neither the calculator nor the
-# wiki entry has the operator's numbers yet (source 3 above).
-FORESIGHT_URL = "https://raw.githubusercontent.com/rmxlinux/EndfieldData/main/TableCfg/ForesightCharGrowthTable.json"
-ITEM_NAMES_URL = "https://raw.githubusercontent.com/MaaEnd/MaaEnd/v2/assets/locales/interface/zh_cn.json"
-# MaaEnd's essence data (the essence advice above): (fixture name, path inside an installed
-# MaaEnd). A release is the repo's assets/ flattened (relay/tests/gamesim/upstream/*/SOURCE.txt,
-# "prefix assets/"), so the GitHub copy is MAAEND_RAW + the same path.
-MAAEND_RAW = "https://raw.githubusercontent.com/MaaEnd/MaaEnd/v2/assets/"
+# 第 3 顺位超前预览与物品译名（全切游戏机本机/本地缓存，彻底清零运行期海外 GitHub/jsDelivr 请求）：
+# 1 顺位森空岛养成计算器 -> 2 顺位森空岛官网百科卡片 -> 3 顺位本机客户端/本地缓存预览表（缺失时返回空优雅兜底）。
+FORESIGHT_LOCAL_FILE = "ForesightCharGrowthTable.json"
+FORESIGHT_URL = "local://foresight/ForesightCharGrowthTable.json"
+ITEM_NAMES_REL = "locales/interface/zh_cn.json"
+ITEM_NAMES_URL = "local://maaend/assets/locales/interface/zh_cn.json"
+# MaaEnd 基质数据：一律直读本机已装 MaaEnd 目录（兼容源码 assets/ 子目录与发布版平铺目录，不再静默绕海外拉取）。
 ESSENCE_WEAPONS = ("maaend-essence-weapons", "data/EssenceFilter/weapons_output.json")
 ESSENCE_POOLS = ("maaend-essence-pools", "data/EssenceFilter/skill_pools.json")
 ESSENCE_LOCATIONS = ("maaend-essence-locations", "data/EssenceFilter/locations.json")
@@ -174,19 +177,415 @@ def section_of(name: str, kind: str) -> str | None:
     return "通用"
 
 
-def github_doors(url: str) -> list[str]:
-    """One raw.githubusercontent.com URL as the doors the game PC can reach: the three
-    jsDelivr mirrors of the same repo path (order and figures in
-    selfupdate._alternates, measured from the PC 2026-08-21), then the URL itself; any
-    other URL is its own only door."""
-    prefix = "https://raw.githubusercontent.com/"
-    parts = url[len(prefix):].split("/", 3) if url.startswith(prefix) else []
-    if len(parts) < 4:
-        return [url]
-    owner, repo, branch, path = parts
-    ref = f"gh/{owner}/{repo}@{branch}/{path}"
-    return [f"https://fastly.jsdelivr.net/{ref}", f"https://cdn.jsdelivr.net/{ref}",
-            f"https://gcore.jsdelivr.net/{ref}", url]
+# 本机回环测试地址（仅限本地测试桩与本机回环）
+_ALLOWED_DOMESTIC_LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1"})
+# 国产游戏数据与国内基础设施严格域名白名单（默认全拒，仅显式列入的官方/国内域名放行）
+_ALLOWED_DOMESTIC_DOMAINS = (
+    "yituliu.cn",
+    "kurobbs.com",
+    "kurogame.com",
+    "kurogames.com",
+    "aki-game.com",
+    "bilibili.com",
+    "biliapi.net",
+    "hdslb.com",
+    "bilivideo.com",
+    "biligame.com",
+    "hypergryph.com",
+    "skland.com",
+    "portal101.cn",
+    "hycdn.cn",
+    "prts.wiki",
+    "cnb.cool",
+    # 腾讯云 COS 仅收窄至中国大陆地域，严禁放行硅谷/新加坡等海外地域桶
+    "cos.ap-shanghai.myqcloud.com",
+    "cos.ap-guangzhou.myqcloud.com",
+    "cos.ap-beijing.myqcloud.com",
+    "cos.ap-nanjing.myqcloud.com",
+    "cos.ap-chengdu.myqcloud.com",
+    "cos.ap-chongqing.myqcloud.com",
+    "auto-mas.top",
+    "mirrorchyan.com",
+)
+# 纵深防御境外黑名单（即使在白名单之外仍作双重兜底拦截，覆盖 GitHub / jsDelivr / 各类代理换皮域）
+_FORBIDDEN_OVERSEAS_SUFFIXES = (
+    "githubusercontent.com",
+    "github.com",
+    "github.io",
+    "githubassets.com",
+    "jsdelivr.net",
+    "gh-proxy.com",
+    "gh-proxy.org",
+    "gh-proxy.net",
+    "ghproxy.com",
+    "ghproxy.net",
+    "ghproxy.cc",
+    "ghproxy.org",
+    "ghproxy.cn",
+    "ghfast.top",
+    "ghp.ci",
+    "ghps.cc",
+)
+_FORBIDDEN_OVERSEAS_LABEL_TOKENS = (
+    "ghproxy",
+    "gh-proxy",
+)
+_REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
+_MAX_DOMESTIC_REDIRECTS = 10
+
+
+class ForbiddenOverseasError(ValueError):
+    """运行期硬护栏异常：地址不在国内允许名单内或命中境外/代理域名（含重定向目标）时立即阻断，不做重试。"""
+
+
+def _matches_overseas_blocklist(host: str) -> bool:
+    """纵深防御：检查规范化后的主机名是否命中已知境外或 GitHub 代理黑名单。"""
+    if any(host == suf or host.endswith("." + suf) for suf in _FORBIDDEN_OVERSEAS_SUFFIXES):
+        return True
+    labels = host.split(".")
+    return any(tok in lbl for lbl in labels for tok in _FORBIDDEN_OVERSEAS_LABEL_TOKENS)
+
+
+_VALID_DOMESTIC_HOST_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
+)
+
+
+def _extract_clean_authority(raw: str) -> str:
+    """在解析主机名前截取 URL 原始 authority 段；含反斜杠、%2f/%5c 或任意百分号编码、@ 与控制字符一律拒收。"""
+    sep = raw.find("://")
+    if sep <= 0:
+        return ""
+    rest = raw[sep + 3 :]
+    end = len(rest)
+    for mark in ("/", "?", "#"):
+        idx = rest.find(mark)
+        if 0 <= idx < end:
+            end = idx
+    auth = rest[:end]
+    if not auth or "\\" in auth or "%" in auth or "@" in auth:
+        return ""
+    if any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in auth):
+        return ""
+    return auth
+
+
+def _decode_utf8_body(raw: bytes) -> str:
+    """将远端响应字节按 UTF-8 解码；遇到坏字节抛出纯中文 ValueError（通过 texts.plain() 门禁）。"""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("返回内容编码损坏，无法按文本解析") from exc
+
+
+def is_allowed_domestic_url(url: str) -> bool:
+    """严格国内域名白名单校验（默认全拒）：仅允许 http/https 且主机名落在国内白名单或本机回环内。
+
+    - 解析主机名前先核验原始 authority：拒绝反斜杠 `\\`、百分号编码 `%2f`/`%5c` 等、userinfo `@` 与控制字符；
+    - 拒绝非 http/https 协议、非法端口、全角句点等非 ASCII 字符与畸形主机名；
+    - 腾讯云 COS 仅放行中国大陆六大地域（上海/广州/北京/南京/成都/重庆），拒绝海外地域；
+    - 叠加境外黑名单作纵深防御，未在白名单内的任意未知外部域一律判为不允许。
+    """
+    raw = str(url or "").strip()
+    if not raw or not _extract_clean_authority(raw):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(raw)
+        _ = parts.port
+    except ValueError:
+        return False
+    if (parts.scheme or "").lower() not in ("http", "https"):
+        return False
+    if parts.username is not None or parts.password is not None or "@" in (parts.netloc or ""):
+        return False
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if not host or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in host):
+        return False
+    if _matches_overseas_blocklist(host):
+        return False
+    if host in _ALLOWED_DOMESTIC_LOOPBACK:
+        return True
+    if not _VALID_DOMESTIC_HOST_RE.fullmatch(host):
+        return False
+    return any(host == dom or host.endswith("." + dom) for dom in _ALLOWED_DOMESTIC_DOMAINS)
+
+
+def _is_forbidden_overseas(url: str) -> bool:
+    """运行期硬护栏：凡非空地址不在国内白名单内一律视为禁连（含未知境外域与 GitHub 代理换皮站）。"""
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    return not is_allowed_domestic_url(raw)
+
+
+def _is_offline_mock_stub_url(url: str) -> bool:
+    """仅当单测已替换 urllib.request.urlopen 时，放行离线单测占位地址（如 *.invalid 或单标签桩名）。"""
+    raw = str(url or "").strip()
+    if not raw or not _extract_clean_authority(raw):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return False
+    if (parts.scheme or "").lower() not in ("http", "https"):
+        return False
+    if parts.username is not None or parts.password is not None or "@" in (parts.netloc or ""):
+        return False
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if not host or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in host):
+        return False
+    if _matches_overseas_blocklist(host):
+        return False
+    return host == "invalid" or host.endswith(".invalid") or "." not in host
+
+
+def _build_email_headers(httpx_headers, *, drop_content_encoding: bool = False) -> email.message.Message:
+    """把 httpx 响应头转为标准 email.message.Message（兼容 urllib / skland / selfcheck 读法）。"""
+    msg = email.message.Message()
+    for k, v in httpx_headers.multi_items():
+        if drop_content_encoding and k.lower() == "content-encoding":
+            continue
+        msg.add_header(k, v)
+    return msg
+
+
+def _translate_httpx_error(exc: Exception) -> Exception:
+    """把 httpx 底层网络异常转为标准库等价异常，保持上层瞬态重试与报错分类完全一致。"""
+    import httpx  # noqa: PLC0415
+
+    if isinstance(exc, httpx.TimeoutException):
+        return TimeoutError(str(exc))
+    if isinstance(exc, httpx.RemoteProtocolError):
+        cause = getattr(exc, "__cause__", None)
+        if isinstance(cause, ConnectionError):
+            return cause
+        return http.client.IncompleteRead(b"")
+    if isinstance(exc, (httpx.NetworkError, httpx.ProxyError, httpx.ProtocolError)):
+        cause = getattr(exc, "__cause__", None)
+        if isinstance(cause, (TimeoutError, ConnectionError)):
+            return cause
+        return urllib.error.URLError(exc)
+    return urllib.error.URLError(exc)
+
+
+class _HttpxResponse:
+    """兼容 urllib 响应接口的 httpx 流式响应包装器（支持 with / read / read1 / status / headers / peer_ip）。"""
+
+    def __init__(self, client, stream_cm, resp):
+        self._client = client
+        self._stream_cm = stream_cm
+        self._resp = resp
+        self.status = int(resp.status_code)
+        self.code = self.status
+        self.url = str(resp.url)
+        # httpx 的 iter_bytes/read 已自动解压 gzip/deflate，去掉 Content-Encoding 防止上层重复解压
+        self.headers = _build_email_headers(resp.headers, drop_content_encoding=True)
+        ns = resp.extensions.get("network_stream")
+        self._sock = ns.get_extra_info("socket") if ns is not None else None
+        self.peer_ip = ""
+        if self._sock is not None:
+            try:
+                peer = self._sock.getpeername()
+                if peer:
+                    self.peer_ip = str(peer[0])
+            except OSError:
+                pass
+        # chunk_size=None 保证每个网络包到达立刻产出，供 maintenance 慢速滴流超时即时截断
+        self._iter = resp.iter_bytes()
+        self._buf = bytearray()
+        self._closed = False
+
+    def isclosed(self) -> bool:
+        return self._closed
+
+    def read1(self, _size: int = 65536) -> bytes:
+        if self._closed:
+            return b""
+        if self._buf:
+            out = bytes(self._buf)
+            self._buf.clear()
+            return out
+        import httpx  # noqa: PLC0415
+
+        try:
+            return next(self._iter, b"")
+        except httpx.HTTPError as exc:
+            raise _translate_httpx_error(exc) from exc
+
+    def read(self, amt: int = -1) -> bytes:
+        if self._closed:
+            return b""
+        import httpx  # noqa: PLC0415
+
+        try:
+            if amt is None or amt < 0:
+                parts = [bytes(self._buf)] if self._buf else []
+                self._buf.clear()
+                parts.extend(self._iter)
+                return b"".join(parts)
+            while len(self._buf) < amt:
+                chunk = next(self._iter, b"")
+                if not chunk:
+                    break
+                self._buf.extend(chunk)
+            out = bytes(self._buf[:amt])
+            del self._buf[:amt]
+            return out
+        except httpx.HTTPError as exc:
+            raise _translate_httpx_error(exc) from exc
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._stream_cm.__exit__(None, None, None)
+        except Exception:  # noqa: BLE001 - 关闭清理阶段绝不掩盖业务异常
+            pass
+        try:
+            self._client.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+
+def _attach_pinned_backend(client, pin_host: str, pin_ip: str) -> None:
+    """在 httpx 直连传输层挂接指定 IP 拨号后端（保留原 Host 头与 TLS SNI，不动代理挂载）。"""
+    import httpcore  # noqa: PLC0415
+
+    class _PinnedSyncBackend(httpcore.SyncBackend):
+        def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+            target = pin_ip if (host or "").lower() == pin_host else host
+            return super().connect_tcp(
+                target, port, timeout=timeout,
+                local_address=local_address, socket_options=socket_options,
+            )
+
+    pool = getattr(getattr(client, "_transport", None), "_pool", None)
+    if pool is not None:
+        pool._network_backend = _PinnedSyncBackend()
+
+
+class _DomesticRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """兼容旧 urllib 调用方的防境外重定向护栏：对每次 3xx 跳转目标复查国内白名单。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = str(newurl or "").strip()
+        if not is_allowed_domestic_url(target):
+            try:
+                fp.close()
+            except Exception:  # noqa: BLE001
+                pass
+            log.debug("重定向目标不在国内允许名单内，已按规则拦截：%s", target)
+            raise ForbiddenOverseasError("重定向地址不在国内允许名单内，已按规则拦截")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def open_domestic_url(
+    req: urllib.request.Request | str,
+    timeout: float = 30,
+    *,
+    opener=None,
+    handlers=(),
+    pin_ip: str = "",
+):
+    """统一国内游戏数据 HTTP(S) 拉取入口（基于 httpx + 严格国内域名白名单 + 逐跳重定向拦截）。
+
+    - 同时接受 `str` 与 `urllib.request.Request`；
+    - 首跳与任意 301/302/303/307/308 跳转目标在建连/发 CONNECT 之前一律按国内白名单复查，
+      未列入白名单立即抛出纯中文 `ForbiddenOverseasError` 且零重试；
+    - 支持 `pin_ip` 指定边缘节点 IP（保留 Host 与 TLS SNI）及 `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`；
+    - 若单测替换了 `urllib.request.urlopen`（或显式传入自定义 `opener`），仍走测试替身。
+    """
+    _ = handlers  # 保留参数签名兼容既有调用方；httpx 路径内置逐跳白名单校验
+    url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
+    base = opener if opener is not None else urllib.request.urlopen
+    if base is not netretry._REAL_URLOPEN:
+        if not is_allowed_domestic_url(url) and not _is_offline_mock_stub_url(url):
+            log.debug("请求地址不在国内允许名单内，已按规则拦截：%s", url)
+            raise ForbiddenOverseasError("地址不在国内允许名单内，已按规则拦截")
+        return base(req, timeout=timeout)
+
+    if not is_allowed_domestic_url(url):
+        log.debug("请求地址不在国内允许名单内，已按规则拦截：%s", url)
+        raise ForbiddenOverseasError("地址不在国内允许名单内，已按规则拦截")
+
+    import httpx  # noqa: PLC0415
+
+    method = req.get_method() if isinstance(req, urllib.request.Request) else "GET"
+    headers = dict(req.header_items()) if isinstance(req, urllib.request.Request) else {}
+    if not any(k.lower() == "connection" for k in headers):
+        headers["Connection"] = "close"
+    content = req.data if isinstance(req, urllib.request.Request) else None
+    pin_host = (urllib.parse.urlsplit(url).hostname or "").lower().rstrip(".")
+
+    client = httpx.Client(follow_redirects=False, trust_env=True, timeout=httpx.Timeout(timeout))
+    if pin_ip and pin_host:
+        _attach_pinned_backend(client, pin_host, pin_ip)
+
+    cur_url = url
+    cur_method = method
+    cur_headers = dict(headers)
+    cur_content = content
+    try:
+        for _hop in range(_MAX_DOMESTIC_REDIRECTS + 1):
+            stream_cm = client.stream(cur_method, cur_url, headers=cur_headers, content=cur_content)
+            resp = stream_cm.__enter__()
+            status = int(resp.status_code)
+            if status in _REDIRECT_CODES and resp.headers.get("location"):
+                loc = resp.headers["location"].strip()
+                stream_cm.__exit__(None, None, None)
+                next_url = urllib.parse.urljoin(cur_url, loc)
+                if not is_allowed_domestic_url(next_url):
+                    log.debug("重定向目标不在国内允许名单内，已按规则拦截：%s", next_url)
+                    raise ForbiddenOverseasError("重定向地址不在国内允许名单内，已按规则拦截")
+                old_origin = (urllib.parse.urlsplit(cur_url).scheme.lower(),
+                              (urllib.parse.urlsplit(cur_url).netloc or "").lower())
+                new_origin = (urllib.parse.urlsplit(next_url).scheme.lower(),
+                              (urllib.parse.urlsplit(next_url).netloc or "").lower())
+                if old_origin != new_origin:
+                    cur_headers = {
+                        k: v for k, v in cur_headers.items()
+                        if k.lower() not in ("authorization", "cookie", "host")
+                    }
+                if status == 303 or (status in (301, 302) and cur_method.upper() == "POST"):
+                    cur_method = "GET"
+                    cur_content = None
+                    cur_headers = {
+                        k: v for k, v in cur_headers.items()
+                        if k.lower() not in ("content-length", "content-type")
+                    }
+                cur_url = next_url
+                continue
+            if status >= 400:
+                try:
+                    err_body = resp.read()
+                finally:
+                    stream_cm.__exit__(None, None, None)
+                hdrs = _build_email_headers(resp.headers, drop_content_encoding=True)
+                client.close()
+                raise urllib.error.HTTPError(
+                    cur_url, status, resp.reason_phrase or "", hdrs, io.BytesIO(err_body),
+                )
+            return _HttpxResponse(client, stream_cm, resp)
+        raise urllib.error.URLError("重定向次数过多")
+    except ForbiddenOverseasError:
+        client.close()
+        raise
+    except urllib.error.HTTPError:
+        raise
+    except httpx.HTTPError as exc:
+        client.close()
+        raise _translate_httpx_error(exc) from exc
+    except Exception:
+        client.close()
+        raise
 
 
 def _retry(fn, tries=4, wait=2):
@@ -197,6 +596,8 @@ def _retry(fn, tries=4, wait=2):
     for i in range(tries):
         try:
             return fn()
+        except ForbiddenOverseasError:
+            raise
         except urllib.error.HTTPError as e:
             if e.code < 500:
                 raise
@@ -221,12 +622,13 @@ class RulesSource:
 
     MERGED = {"wiki-item-": "wiki-items.json", "wiki-doc-": "wiki-docs.json", "wiki-origin-": "wiki-origins.json"}
 
-    def __init__(self, offline: Path | None, save: Path | None, token: str = "", maaend_dir: Path | None = None):
-        """Live needs `token` (the Skland token: the machine's cfg.skland_token, or
-        SKLAND_TOKEN of the Mac's .env read by the wrapper). `maaend_dir`: the installed
-        MaaEnd (the machine's cfg.maaend_dir); None on the Mac."""
+    def __init__(self, offline: Path | None, save: Path | None, token: str = "",
+                 maaend_dir: Path | None = None, state_dir: Path | None = None):
+        """在线模式需传森空岛令牌 `token`；`maaend_dir` 指向游戏机已装 MaaEnd 根目录；
+        `state_dir` 可选，用于查找本地缓存的超前预览表（零海外请求）。"""
         self.offline, self.save = offline, save
         self.maaend_dir = Path(maaend_dir) if maaend_dir else None
+        self.state_dir = Path(state_dir) if state_dir else None
         self.cred = None
         self._memo: dict = {}
         # Where each MaaEnd file came from (fixture name -> words for `essence.source`).
@@ -283,7 +685,9 @@ class RulesSource:
             req = urllib.request.Request(url, headers=self.skland.sign_headers(self.cred, url))
             peer_ip = ""
             try:
-                with netretry.open_pinned(req, 30, pin[0], opener=urllib.request.urlopen) as r:
+                with open_domestic_url(
+                    req, timeout=30, pin_ip=pin[0], opener=urllib.request.urlopen,
+                ) as r:
                     peer_ip = netretry.response_peer_ip(r)
                     raw = r.read()
             except Exception as exc:
@@ -297,7 +701,7 @@ class RulesSource:
                 raise
             if raw[:2] == b"\x1f\x8b":
                 raw = gzip.decompress(raw)
-            return json.loads(raw.decode("utf-8"))
+            return json.loads(_decode_utf8_body(raw))
 
         d = _retry(once)
         if d.get("code") not in (0, None):
@@ -308,53 +712,125 @@ class RulesSource:
         self._memo[name] = data
         return data
 
+    def _resolve_maaend_file(self, rel: str) -> Path | None:
+        """在游戏机本机 MaaEnd 目录查找相对路径文件：优先 <maaend_dir>/assets/<rel>，其次平铺 <maaend_dir>/<rel>。"""
+        base = getattr(self, "maaend_dir", None)
+        if not base:
+            return None
+        base = Path(base)
+        rel_clean = str(rel or "").lstrip("/")
+        cands = [base / "assets" / rel_clean, base / rel_clean]
+        if rel_clean.startswith("assets/"):
+            cands.insert(0, base / rel_clean)
+            cands.append(base / rel_clean[len("assets/"):])
+        for p in cands:
+            if p.is_file():
+                return p
+        return None
+
+    def _resolve_local_foresight(self) -> Path | None:
+        """查找本机客户端或本地状态目录缓存的超前预览表 ForesightCharGrowthTable.json（零外网）。"""
+        cands: list[Path] = []
+        sd = getattr(self, "state_dir", None)
+        if sd:
+            sd_p = Path(sd)
+            cands.extend([
+                sd_p / "needtable" / FORESIGHT_LOCAL_FILE,
+                sd_p / FORESIGHT_LOCAL_FILE,
+            ])
+        md = getattr(self, "maaend_dir", None)
+        if md:
+            md_p = Path(md)
+            cands.extend([
+                md_p / "assets" / "TableCfg" / FORESIGHT_LOCAL_FILE,
+                md_p / "TableCfg" / FORESIGHT_LOCAL_FILE,
+                md_p / "data" / FORESIGHT_LOCAL_FILE,
+            ])
+        for p in cands:
+            if p.is_file():
+                return p
+        return None
+
     def get_url(self, name: str, url: str, trim=None, loads=json.loads) -> dict:
-        """A plain JSON document from elsewhere (the client-data mirrors, MaaEnd's files)."""
+        """读取辅助 JSON 数据（本机文件、本地缓存或国内可达地址），严禁发出海外 GitHub/jsDelivr 请求。
+
+        保留原有函数签名以兼容全部调用方与离线测试：
+        - 离线夹具模式（offline != None）：仍走已保存的本地夹具；
+        - local://maaend/... 或 client-item-names：直读游戏机本机 <maaend_dir> 的 zh_cn.json（0 外网）；
+        - local://foresight/... 或 client-foresight：优先读本机客户端/本地缓存预览表，无缓存时优雅返回 {}；
+        - 本地文件路径：直接读盘；
+        - 国内 http(s) 地址：经海外域名硬护栏校验后直接请求。
+        """
         if name in self._memo:
             return self._memo[name]
         if self.offline is not None:
             self._memo[name] = self._load(name)
             return self._memo[name]
 
-        def once():
-            err: Exception = RuntimeError("no door answered")
-            for door in github_doors(url):
-                try:
-                    with urllib.request.urlopen(urllib.request.Request(door, headers={"User-Agent": "ark-need-table"}),
-                                                timeout=60) as r:
-                        return loads(r.read().decode("utf-8"))
-                except Exception as e:  # noqa: BLE001 - the next door may answer
-                    err = e
-            raise err
+        raw_url = str(url or "").strip()
+        if raw_url.startswith("local://maaend/") or (name == "client-item-names" and not raw_url.startswith(("http://", "https://"))):
+            rel = raw_url[len("local://maaend/"):] if raw_url.startswith("local://maaend/") else ITEM_NAMES_REL
+            f = self._resolve_maaend_file(rel)
+            if f is None:
+                md = getattr(self, "maaend_dir", None)
+                raise FileNotFoundError(
+                    f"本机 MaaEnd 目录未配置或缺少 {rel}（maaend_dir={md!r}），禁止绕海外拉取"
+                )
+            data = loads(f.read_text(encoding="utf-8"))
+        elif raw_url.startswith("local://foresight/") or (name == "client-foresight" and not raw_url.startswith(("http://", "https://"))):
+            f = self._resolve_local_foresight()
+            if f is None:
+                log.info("需求表：本机未找到 %s 本地预览缓存，按未收录优雅跳过（不连海外源）", FORESIGHT_LOCAL_FILE)
+                data = {}
+            else:
+                data = loads(f.read_text(encoding="utf-8"))
+        elif not raw_url.startswith(("http://", "https://")):
+            fp = Path(raw_url)
+            if not fp.is_file():
+                raise FileNotFoundError(f"本地数据文件不存在：{fp}")
+            data = loads(fp.read_text(encoding="utf-8"))
+        else:
+            if not is_allowed_domestic_url(raw_url):
+                log.debug("需求表请求地址不在国内允许名单内，已按规则拦截：%s", raw_url)
+                raise ForbiddenOverseasError("地址不在国内允许名单内，已按规则拦截")
 
-        data = _retry(once, tries=2)
+            def once():
+                req = urllib.request.Request(raw_url, headers={"User-Agent": "ark-need-table"})
+                with open_domestic_url(req, timeout=30, opener=urllib.request.urlopen) as r:
+                    return loads(_decode_utf8_body(r.read()))
+
+            data = _retry(once, tries=2)
+
         data = trim(data) if trim else data
         self._store(name, data)
         self._memo[name] = data
         return data
 
     def get_maaend(self, what: tuple[str, str], trim=None) -> dict:
-        """One of MaaEnd's files, `what` = (fixture name, path inside a MaaEnd install):
-        the installed one when `maaend_dir` has it (MaaEnd farms with that copy), else
-        MaaEnd's GitHub `v2` branch. Both are read as JSON with comments (MaaEnd's
-        task files carry them; mastercfg._strip_jsonc)."""
+        """读取本机已安装 MaaEnd 的数据文件（what = (夹具名, MaaEnd 内相对路径)）。
+
+        仅读本机 <maaend_dir>/assets/<rel> 或 <maaend_dir>/<rel>（支持 JSONC 注释）；
+        本机目录缺失或文件不存在时直接抛出 FileNotFoundError，绝不静默去爬海外 GitHub。
+        """
         name, rel = what
         if name in self._memo:
             return self._memo[name]
-        from ark_relay.core.mastercfg import _strip_jsonc  # noqa: PLC0415 - only this read needs it
+        from ark_relay.core.mastercfg import _jsonc  # noqa: PLC0415 - only this read needs it
         if self.offline is not None:
             self.maaend_from[name] = "保存的应答"
             return self.get_url(name, "")
-        f = self.maaend_dir / rel if self.maaend_dir else None
-        if f is not None and f.is_file():
-            data = json.loads(_strip_jsonc(f.read_text(encoding="utf-8")))
-            data = trim(data) if trim else data
-            self._store(name, data)
-            self._memo[name] = data
-            self.maaend_from[name] = "游戏机上装着的 MaaEnd"
-            return data
-        self.maaend_from[name] = "MaaEnd 的 GitHub v2 分支"
-        return self.get_url(name, MAAEND_RAW + rel, trim, loads=lambda t: json.loads(_strip_jsonc(t)))
+        f = self._resolve_maaend_file(rel)
+        if f is None:
+            md = getattr(self, "maaend_dir", None)
+            raise FileNotFoundError(
+                f"本机 MaaEnd 目录未配置或缺少文件 {rel}（maaend_dir={md!r}），不再绕 GitHub 拉取"
+            )
+        data = _jsonc(f)
+        data = trim(data) if trim else data
+        self._store(name, data)
+        self._memo[name] = data
+        self.maaend_from[name] = "游戏机上装着的 MaaEnd"
+        return data
 
 
 # ── trims: what each response is cut down to when saved as a fixture ──────────
@@ -1302,9 +1778,16 @@ def next_moment(state_dir, now: datetime) -> "tuple[datetime, str] | None":
 
 def _live_table(cfg) -> dict:
     _self_build = _sys.modules[__name__]
-    # maaend_dir: the essence advice reads the installed MaaEnd's own data (build.essence_advice).
-    return _self_build.make(_self_build.RulesSource(None, None, getattr(cfg, "skland_token", "") or "",
-                                        maaend_dir=getattr(cfg, "maaend_dir", None)))
+    # 传入 maaend_dir 并在实例上挂载 state_dir：基质与译名直读游戏机本机 MaaEnd，
+    # 预览表优先读本地缓存（零海外请求），同时兼容仅接收 maaend_dir 的测试桩构造函数。
+    src = _self_build.RulesSource(
+        None, None, getattr(cfg, "skland_token", "") or "",
+        maaend_dir=getattr(cfg, "maaend_dir", None),
+    )
+    sd = getattr(cfg, "state_dir", None)
+    if sd and hasattr(src, "state_dir"):
+        src.state_dir = Path(sd)
+    return _self_build.make(src)
 
 
 def refresh(cfg, now: "datetime | None" = None, *, make=None, cos=None, put=cos_put) -> bool:

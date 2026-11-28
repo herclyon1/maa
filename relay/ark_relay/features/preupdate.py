@@ -411,7 +411,22 @@ def _spawn_interactive(exe: Path, cwd: Path,
 
     The installed relay already runs elevated on the desktop: it starts the program itself
     (_spawn_here) and none of the above is needed.
+    非隐藏的交互式 GUI 启动统一持全局桌面排他锁 Global\\ArkRelayDesktopLock，避免与启动器 OCR/截图抢焦点。
     """
+    from contextlib import nullcontext  # noqa: PLC0415
+    from ark_relay.core import desktop as _desk  # noqa: PLC0415
+
+    guard = nullcontext() if hidden else _desk.acquire_desktop_lock(timeout=30.0)
+    with guard:
+        return _spawn_interactive_unlocked(
+            exe, cwd, args, require_console=require_console, minimized=minimized, hidden=hidden)
+
+
+def _spawn_interactive_unlocked(exe: Path, cwd: Path,
+                                args: tuple[str, ...] = (),
+                                *, require_console: bool = False,
+                                minimized: bool = False, hidden: bool = False) -> bool:
+    """在调用方已做好桌面互斥保护后，把目标程序拉到交互桌面会话（保留 Batch 3A 与计划任务安全兜底）。"""
     if _spawn_here(exe, cwd, args, minimized=minimized, hidden=hidden):
         return True
     try:
@@ -495,17 +510,14 @@ MAS_WAIT_SECONDS = 180
 MAS_INSTALL_WAIT_SECONDS = 150
 _MAS_CLOSE_WAIT_SECONDS = 20
 
-# AUTO-MAS v5.10+ moved self-update out of FastAPI /api/update/{check,download,install}
-# into Electron IPC (appUpdateService.js). The relay mirrors that flow when the legacy
-# endpoint returns HTTP 404 so unattended boot pre-updates stay intact.
+# AUTO-MAS v5.10+ 更新源锁定国内三通道（MirrorChyan + CNB + data.auto-mas.top），
+# 彻底剔除海外 GitHub 死链与 20 秒无效预检超时。
 _MAS_MIRRORCHYAN_URL = "https://mirrorchyan.com/api/resources/AUTO_MAS/latest"
 _MAS_PRECHECK_SOURCES = (
     "https://cnb.cool/AUTO-MAS-Project/AUTO-MAS/-/git/raw/{rev}/",
-    "https://raw.githubusercontent.com/AUTO-MAS-Project/AUTO-MAS/{rev}/",
 )
 _MAS_PRECHECK_FILES = ("pyproject.toml", "uv.lock", ".python-version")
 _MAS_RELEASE_CNB = "https://cnb.cool/AUTO-MAS-Project/AUTO-MAS/-/releases/download/{ver}/{asset}"
-_MAS_RELEASE_GITHUB = "https://github.com/AUTO-MAS-Project/AUTO-MAS/releases/download/{ver}/{asset}"
 _MAS_RELEASE_AUTOSITE = "https://data.auto-mas.top/api/v1/files/auto-mas/Release/{ch}/download"
 _MAS_SETUP_EXE = "AUTO-MAS-Setup.exe"
 _MAS_STAGE_PREFIX = "ark-automas-update-"
@@ -809,14 +821,12 @@ def _mas_query_mirrorchyan(version: str, settings: dict[str, str],
 
 
 def _mas_precheck_v510(latest: str, settings: dict[str, str], stopping) -> tuple[str, str]:
-    """Fetch target version's dependency manifests and call POST /api/update/precheck.
+    """从国内 CNB 源拉取目标版本依赖清单并调 POST /api/update/precheck（不再尝试海外 GitHub）。
 
-    Returns ('ok', ''), ('stopped', ''), ('fetch_failed', detail), or ('conflict', detail).
+    返回 ('ok', '') / ('stopped', '') / ('fetch_failed', 详情) / ('conflict', 详情)。
     """
-    import tomllib  # noqa: PLC0415 - stdlib 3.11+ (relay runs 3.14); keeps module importable on 3.9 tools
+    import tomllib  # noqa: PLC0415 - stdlib 3.11+
     sources = list(_MAS_PRECHECK_SOURCES)
-    if settings.get("source") == "GitHub":
-        sources.reverse()
     target: dict[str, str] | None = None
     last_err = ""
     expected_core = _mas_expected_core_version(latest)
@@ -869,10 +879,9 @@ def _mas_precheck_v510(latest: str, settings: dict[str, str], stopping) -> tuple
 
 
 def _mas_download_urls_v510(version: str, latest: str, settings: dict[str, str]) -> list[str]:
-    """Candidate download URLs for AUTO-MAS-Setup-<latest>-x64.zip, matching appUpdateService.js."""
+    """生成 AUTO-MAS-Setup-<latest>-x64.zip 的国内候选下载地址（锁定 MirrorChyan + CNB + data.auto-mas.top）。"""
     asset = f"AUTO-MAS-Setup-{latest}-x64.zip"
     cnb_url = _MAS_RELEASE_CNB.format(ver=latest, asset=asset)
-    gh_url = _MAS_RELEASE_GITHUB.format(ver=latest, asset=asset)
     auto_url = _MAS_RELEASE_AUTOSITE.format(ch="beta" if "beta" in latest.lower() else "stable")
     src = settings.get("source") or "CNB"
     urls: list[str] = []
@@ -883,16 +892,18 @@ def _mas_download_urls_v510(version: str, latest: str, settings: dict[str, str])
             rel_url = str(rel.get("url") or "").strip()
             if rel_ver == latest and rel_url:
                 urls.append(rel_url)
-        except Exception as e:  # noqa: BLE001 - fall back to CNB release
-            log.info("预更新：MirrorChyan 取下载地址失败（%s: %s），尝试备用源", type(e).__name__, e)
-        urls.append(cnb_url)
-    elif src == "GitHub":
-        urls.extend([gh_url, cnb_url])
+        except Exception as e:  # noqa: BLE001 - MirrorChyan 拿不到地址时切 CNB / 官网镜像
+            log.info("预更新：MirrorChyan 取下载地址失败（%s: %s），改走国内 CNB/官网源", type(e).__name__, e)
+        urls.extend([cnb_url, auto_url])
     elif src == "CNB":
-        urls.append(cnb_url)
+        urls.extend([cnb_url, auto_url])
     else:
-        urls.extend([auto_url, cnb_url])
-    return urls
+        if src == "GitHub":
+            log.info("预更新：游戏机位于国内，忽略旧配置中的海外 GitHub 源，改走 CNB 与 data.auto-mas.top")
+            urls.extend([cnb_url, auto_url])
+        else:
+            urls.extend([auto_url, cnb_url])
+    return list(dict.fromkeys(urls))
 
 
 def _mas_cleanup_old_stages(root: Path, keep_name: str) -> None:

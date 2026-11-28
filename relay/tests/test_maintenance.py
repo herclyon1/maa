@@ -754,7 +754,7 @@ def _part_cdn_ip_rotation():
     def fake_create(addr, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None):
         host, port = addr
         targets.append(host)
-        if host in ("fake-cdn.invalid", "203.0.113.1", "203.0.113.2"):
+        if host in ("cdn-test.ak.hypergryph.com", "203.0.113.1", "203.0.113.2"):
             return real_create(("127.0.0.1", bad_port), timeout, source_address)
         if host == "203.0.113.9":
             return real_create(("127.0.0.1", good_port), timeout, source_address)
@@ -773,11 +773,11 @@ def _part_cdn_ip_rotation():
     M.log.setLevel(logging.INFO)
     try:
         print("[1. open_pinned keeps Host header while connecting TCP to pinned IP]")
-        req = urllib.request.Request(f"http://fake-cdn.invalid:{good_port}/notice", headers={"User-Agent": "t"})
+        req = urllib.request.Request(f"http://cdn-test.ak.hypergryph.com:{good_port}/notice", headers={"User-Agent": "t"})
         with N.open_pinned(req, 5, pin_ip="127.0.0.1") as r:
             body = r.read().decode("utf-8")
         check("open_pinned returned body", '"healthy"' in body, True)
-        check("Host header kept original domain", seen_hosts[-1], f"fake-cdn.invalid:{good_port}")
+        check("Host header kept original domain", seen_hosts[-1], f"cdn-test.ak.hypergryph.com:{good_port}")
 
         print("[2. maintenance._get rotates away from resetting edge IP (2-IP pool)]")
         socket.create_connection = fake_create
@@ -786,13 +786,13 @@ def _part_cdn_ip_rotation():
         B._pause = lambda s: None
         M.GET_ATTEMPTS = 2
         M.GET_TIMEOUT = 5
-        url = f"http://fake-cdn.invalid:{good_port}/zh-Hans.json"
+        url = f"http://cdn-test.ak.hypergryph.com:{good_port}/zh-Hans.json"
         dns_map[url] = ["203.0.113.1", "203.0.113.9"]
         targets.clear()
         logs.recs.clear()
         got = M._get(url)
         check("recovered via healthy 2nd IP", '"healthy"' in got, True)
-        check("rotated from hostname to 2nd IP", targets, ["fake-cdn.invalid", "203.0.113.9"])
+        check("rotated from hostname to 2nd IP", targets, ["cdn-test.ak.hypergryph.com", "203.0.113.9"])
         warns = [m for lv, m, _ in logs.recs if lv >= logging.WARNING]
         infos = [m for lv, m, _ in logs.recs if lv == logging.INFO and m.startswith("停服维护公告的官网第一次没响应")]
         check("single transient retry logs INFO only (zero WARNING)", (len(warns), len(infos)), (0, 1))
@@ -802,7 +802,7 @@ def _part_cdn_ip_rotation():
         targets.clear()
         got3 = M._get(url)
         check("3-IP rotation succeeded on 3rd IP", '"healthy"' in got3, True)
-        check("tried bad1 -> bad2 -> good", targets, ["fake-cdn.invalid", "203.0.113.2", "203.0.113.9"])
+        check("tried bad1 -> bad2 -> good", targets, ["cdn-test.ak.hypergryph.com", "203.0.113.2", "203.0.113.9"])
 
         print("[4. GET_ATTEMPTS=1 still stops after 1 try even on multi-IP host]")
         M.GET_ATTEMPTS = 1
@@ -820,7 +820,7 @@ def _part_cdn_ip_rotation():
         req2 = urllib.request.Request(url, headers={"User-Agent": "t"})
         raw_b = B._read(req2, url, None, 5)
         check("banners._read recovered via 3rd IP", b'"healthy"' in raw_b, True)
-        check("banners._read tried bad1 -> bad2 -> good", targets, ["fake-cdn.invalid", "203.0.113.2", "203.0.113.9"])
+        check("banners._read tried bad1 -> bad2 -> good", targets, ["cdn-test.ak.hypergryph.com", "203.0.113.2", "203.0.113.9"])
 
         print("[6. maintenance.update_hint rotates away from resetting edge IP]")
         from datetime import datetime
@@ -837,24 +837,24 @@ def _part_cdn_ip_rotation():
             N._sleep = lambda s: None
             skland._sleep = lambda s: None
             NT.time.sleep = lambda s: None
-            burl = f"http://fake-cdn.invalid:{good_port}/bulletin"
+            burl = f"http://cdn-test.ak.hypergryph.com:{good_port}/bulletin"
             dns_map[burl] = ["203.0.113.1", "203.0.113.2", "203.0.113.9"]
             M._URL = burl
             targets.clear()
             hint = M.update_hint(datetime(2026, 11, 26, 9, 0, tzinfo=SERVER_TZ), strict=True)
             check("update_hint recovered via 3rd IP", "「测试」版本更新" in hint, True)
-            check("update_hint tried bad1 -> bad2 -> good", targets, ["fake-cdn.invalid", "203.0.113.2", "203.0.113.9"])
+            check("update_hint tried bad1 -> bad2 -> good", targets, ["cdn-test.ak.hypergryph.com", "203.0.113.2", "203.0.113.9"])
 
             print("[7. skland._open rotates away from resetting edge IP]")
-            surl = f"http://fake-cdn.invalid:{good_port}/skland/card"
+            surl = f"http://cdn-test.ak.hypergryph.com:{good_port}/skland/card"
             dns_map[surl] = ["203.0.113.1", "203.0.113.2", "203.0.113.9"]
             targets.clear()
             got_sk = skland._get(surl, {"User-Agent": "t"})
             check("skland._get recovered via 3rd IP", (got_sk.get("data") or {}).get("msg"), "healthy")
-            check("skland._get tried bad1 -> bad2 -> good", targets, ["fake-cdn.invalid", "203.0.113.2", "203.0.113.9"])
+            check("skland._get tried bad1 -> bad2 -> good", targets, ["cdn-test.ak.hypergryph.com", "203.0.113.2", "203.0.113.9"])
 
             print("[8. needtable.RulesSource.get rotates away from resetting edge IP]")
-            NT.ZONAI = f"http://fake-cdn.invalid:{good_port}"
+            NT.ZONAI = f"http://cdn-test.ak.hypergryph.com:{good_port}"
             nurl = f"{NT.ZONAI}/skland/rules"
             dns_map[nurl] = ["203.0.113.1", "203.0.113.2", "203.0.113.9"]
             src = NT.RulesSource.__new__(NT.RulesSource)
@@ -864,7 +864,7 @@ def _part_cdn_ip_rotation():
             targets.clear()
             got_nt = src.get("rot-test", "/skland/rules")
             check("RulesSource.get recovered via 3rd IP", got_nt.get("msg"), "healthy")
-            check("RulesSource.get tried bad1 -> bad2 -> good", targets, ["fake-cdn.invalid", "203.0.113.2", "203.0.113.9"])
+            check("RulesSource.get tried bad1 -> bad2 -> good", targets, ["cdn-test.ak.hypergryph.com", "203.0.113.2", "203.0.113.9"])
         finally:
             M._URL = real_url
             N._sleep = real_nsleep

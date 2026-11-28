@@ -3893,22 +3893,77 @@ class OkwwUserConfig(DomainEntry):
               named(w.compare(partial_split, end_items, masuser.MOVED, version="v5.8.0",
                               split_keys=masuser.SPLIT_USER_KEYS)),
               ["MaaEndUserConfig Task.IfAutoEssence"])
-        # Legacy pre-v5.8 tag: 404 on app/models/config dir falls back cleanly to app/models/config.py.
-        real_gh, real_http2 = w._gh, w._http
+        # 恢复装前上游预检能力，且全量切换至国内 CNB 镜像与清华 TUNA PyPI（零 GitHub 外链）
+        check("上游预检符号全部保留且指向国内 CNB + TUNA PyPI（零 GitHub）",
+              (hasattr(w, "newest_tag"), hasattr(w, "fetch_config"), hasattr(w, "fetch_api"),
+               hasattr(w, "_fetch_plugin_adapters"), hasattr(w, "ADAPTER_REPOS"),
+               "cnb.cool" in w.CNB_BASE, "tuna.tsinghua.edu.cn" in w.PYPI_SIMPLE_BASE,
+               hasattr(w, "_gh")),
+              (True, True, True, True, True, True, True, False))
+
+        # 离线桩验证 CNB 上游预检：releases -> tree -> raw -> 404 回退旧版 config.py + TUNA 插件轮子
+        import json as _json, urllib.error as _ue, zipfile as _zf
+        seen_cnb: list[str] = []
+        orig_http, orig_bytes = w._http, w._http_bytes
+        beta4_src = BETA4.read_text(encoding="utf-8")
+
+        def _fake_cnb_http(url: str, accept: str = "application/json") -> str:
+            seen_cnb.append(url)
+            if url.endswith("/-/releases"):
+                return _json.dumps([
+                    {"tag_name": "v5.7.0-beta.4", "published_at": "2026-10-15T00:00:00Z", "is_draft": False},
+                    {"tag_name": "v5.7.0-beta.3", "published_at": "2026-10-13T00:00:00Z", "is_draft": False},
+                ])
+            if "/-/tree/v5.7.0-beta.4/" in url or url.endswith("/app/models/config/__init__.py"):
+                raise _ue.HTTPError(url, 404, "not found", {}, None)
+            if url.endswith("/-/git/raw/v5.7.0-beta.4/app/models/config.py"):
+                return beta4_src
+            if "/-/git/raw/v5.7.0-beta.4/app/api/" in url:
+                raise _ue.HTTPError(url, 404, "not found", {}, None)
+            if url.endswith("/simple/auto-mas-maa-adapter/"):
+                return '<a href="../../packages/auto_mas_maa_adapter-0.1.7-py3-none-any.whl">whl</a>'
+            raise _ue.HTTPError(url, 404, "not found", {}, None)
+
+        whl_buf = io.BytesIO()
+        with _zf.ZipFile(whl_buf, "w") as zf:
+            zf.writestr("maa_adapter/config/user.py", pyd_script)
+
+        w._http = _fake_cnb_http
+        w._http_bytes = lambda _u: whl_buf.getvalue()
         try:
-            w._gh = lambda path: None
-            def fake_legacy_http(url):
-                if "/contents/app/models/config?" in url:
-                    raise w.urllib.error.HTTPError(url, 404, "Not Found", {}, None)
-                if url.endswith("/v5.7.0-beta.4/app/models/config.py"):
-                    return BETA4.read_text(encoding="utf-8")
-                raise AssertionError(url)
-            w._http = fake_legacy_http
-            got_legacy = w.fetch_config("v5.7.0-beta.4")
-            check("fetch_config falls back to app/models/config.py on 404 for pre-v5.8 tags",
-                  list(got_legacy.keys()), [f"{w.REPO}:{w.CONFIG_PATH}"])
+            check("newest_tag 从 CNB releases 取最新标签", w.newest_tag(), "v5.7.0-beta.4")
+            cfg_fb = w.fetch_config("v5.7.0-beta.4")
+            check("fetch_config 遇 404 目录时平滑回退旧版 app/models/config.py",
+                  any(k.endswith("app/models/config.py") for k in cfg_fb), True)
+            adapter_srcs = w._fetch_plugin_adapters(
+                {"AUTO-MAS:app/models/config/plugin.py": "class P: pass"},
+                {}, mascontract.CONTRACT,
+            )
+            check("_fetch_plugin_adapters 经清华 TUNA 轮子补齐 MaaUserConfig",
+                  "MaaUserConfig" in w.parse(adapter_srcs), True)
+            import os as _os
+            saved_env = _os.environ.pop("ARK_AUTOMAS_DIR", None)
+            try:
+                code_up, text_up = run_main()
+            finally:
+                if saved_env is not None:
+                    _os.environ["ARK_AUTOMAS_DIR"] = saved_env
+            check("不传 --dir/--file 时默认走 CNB 装前预检并返回 exit 0",
+                  (code_up, "v5.7.0-beta.4" in text_up, all("github.com" not in u for u in seen_cnb)),
+                  (0, True, True))
         finally:
-            w._gh, w._http = real_gh, real_http2
+            w._http, w._http_bytes = orig_http, orig_bytes
+
+        # 本机目录（含 res/version.json + 旧版单文件 app/models/config.py）自动识别版本并校验
+        local_legacy = tmpdir("contract-local-legacy-")
+        (local_legacy / "res").mkdir()
+        (local_legacy / "res" / "version.json").write_text('{"version": "5.7.0-beta.4"}', encoding="utf-8")
+        (local_legacy / "app" / "models").mkdir(parents=True)
+        (local_legacy / "app" / "models" / "config.py").write_text(beta4_src, encoding="utf-8")
+        check("detect_local_version 自动识别 res/version.json 版本",
+              w.detect_local_version(local_legacy), "v5.7.0-beta.4")
+        code_l, text_l = run_main("--dir", str(local_legacy))
+        check("本机旧版单文件目录零联网校验通过 (exit 0)", (code_l, "v5.7.0-beta.4" in text_l), (0, True))
 
         print("\n[exit codes]")
         code, text = run_main("--file", str(BETA4))
@@ -3921,19 +3976,17 @@ class OkwwUserConfig(DomainEntry):
             mascontract.CONTRACT = orig
         check("something changed: exit 2", code, 2)
         check("and it is printed", "Info.Stage: moved to Stage.Stage" in text)
-        real_http = w._http
-        real_gh2 = w._gh
-        w._gh = lambda path: None
-
-        def offline(url):
-            raise w.urllib.error.URLError("offline")
-        w._http = offline
+        orig_http2 = w._http
+        w._http = lambda _u, accept="application/json": (_ for _ in ()).throw(_ue.URLError("offline"))
+        import os as _os2
+        saved_env2 = _os2.environ.pop("ARK_AUTOMAS_DIR", None)
         try:
             code, text = run_main()
         finally:
-            w._http = real_http
-            w._gh = real_gh2
-        check("GitHub cannot be read: exit 3", code, 3)
+            w._http = orig_http2
+            if saved_env2 is not None:
+                _os2.environ["ARK_AUTOMAS_DIR"] = saved_env2
+        check("CNB 上游不可达时明确报错并退出 3", (code, "CNB 上游源读取失败" in text), (3, True))
 
         print("\n[HTTP endpoint contract check: parse_api_routes + compare_endpoints + local dir]")
         api_tree = {
@@ -6221,5 +6274,171 @@ def _part_preupdate_automas_v510():
         ) = saved
 
 
+def _part_c2_preupdate_domestic_and_gameupdate():
+    """C2 专项验收：
+    1) gameupdate_games.py 鹰角 0.17s 官方版本预检命中同版本直接跳过启动器 + UIA 优先点击（失败回退 OCR）；
+    2) preupdate.py 锁定 CNB + MirrorChyan + data.auto-mas.top 国内源、0 GitHub；
+    3) boot_stages.py 开机路径移除 evidence.check_sources() 外网拉取，保留本地过期证据清理。
+    """
+    import types
+    import boot_stages
+    from ark_relay.core.desktop import Line, Screen
+    from ark_relay.features import evidence, gameupdate_games as gg, preupdate as P
+
+    print("[1. 鹰角 0.17s 官方版本预检：同版本直接跳过启动器，旧版本/失败正常拉启动器]")
+    ef_dir = tmpdir("c2-ef-ver-")
+    game_dir = ef_dir / "games" / "Endfield Game"
+    game_dir.mkdir(parents=True)
+    game_exe = game_dir / "Endfield.exe"
+    launcher_exe = ef_dir / "Launcher.exe"
+    game_exe.write_bytes(b"")
+    launcher_exe.write_bytes(b"")
+    (game_dir / "config.ini").write_text("[General]\ngame_version=1.7.2\n", encoding="utf-8")
+
+    check("read_endfield_local_version 读取 config.ini 版本",
+          gg.read_endfield_local_version(game_exe, launcher_exe), "1.7.2")
+    check("fetch_endfield_latest_version 解析官方 get_latest JSON",
+          gg.fetch_endfield_latest_version(get=lambda _u: '{"version":"1.7.2","client_version":"1.7.2"}'), "1.7.2")
+
+    # 1a. 同版本：0 次 kill、0 次 _spawn、0 次 desk.read
+    class _ForbiddenDesk:
+        def read(self, *a, **k):
+            raise AssertionError("同版本跳过启动器时绝不该读屏")
+
+        def click_uia(self, *a, **k):
+            raise AssertionError("同版本跳过启动器时绝不该点击")
+
+        def click_text(self, *a, **k):
+            raise AssertionError("同版本跳过启动器时绝不该点击")
+
+    killed: list = []
+    spawned: list = []
+    orig_kill, orig_spawn = gg.kill, gg._spawn
+    gg.kill = lambda *names: killed.extend(names) or True
+    gg._spawn = lambda exe, cwd=None: spawned.append(exe) or True
+    try:
+        probs: list[str] = []
+        out_same = gg.update_endfield(
+            _ForbiddenDesk(), game_exe, launcher_exe,
+            problems=probs, sleep=lambda _s: None, fetch_latest=lambda: "1.7.2",
+        )
+        check("本机 1.7.2 == 官方 1.7.2：直接跳过启动器（0 kill / 0 spawn / 0 problems）",
+              (out_same, killed, spawned, probs), ("", [], [], []))
+
+        # 1b. 有新版本（1.7.2 -> 1.8.0）+ UIA 控件树优先点击（「更新游戏」/「确认」/「开始游戏」）
+        uia_clicks: list[tuple[str, str]] = []
+        ocr_clicks: list[tuple[str, str]] = []
+
+        class _UiaDesk:
+            def __init__(self, screens):
+                self._screens = list(screens)
+
+            def read(self, focus=None, **_k):
+                return self._screens.pop(0) if self._screens else Screen([])
+
+            def click_uia(self, text, focus=None):
+                uia_clicks.append((focus, text))
+                return True
+
+            def click_text(self, text, focus=None, **_k):
+                ocr_clicks.append((focus, text))
+                return True
+
+            def click(self, x, y, focus=None):
+                ocr_clicks.append((focus, f"{x},{y}"))
+                return True
+
+        desk_uia = _UiaDesk([
+            Screen([Line("更新游戏", 800, 600, 120, 40)]),
+            Screen([Line("系统提示", 929, 416, 80, 24), Line("所需空间：5 GB", 749, 475, 160, 24)]),
+            Screen([Line("开始游戏", 800, 600, 120, 40)]),
+            Screen([Line("点击任意位置继续", 500, 800, 200, 30)]),
+        ])
+        probs2: list[str] = []
+        out_upd = gg.update_endfield(
+            desk_uia, game_exe, launcher_exe,
+            problems=probs2, sleep=lambda _s: None, fetch_latest=lambda: "1.8.0",
+        )
+        check("有新版本 1.8.0 时正常拉起启动器并完成更新",
+              (out_upd, len(spawned), probs2), ("终末地 客户端已通过启动器更新", 1, []))
+        check("全部按钮优先走 UIA 控件树命中，0 次回退 OCR 点击",
+              (uia_clicks, ocr_clicks),
+              ([("Games", "更新游戏"), ("Games", "确认"), ("Games", "开始游戏")], []))
+
+        # 1c. UIA 返回 False 时平滑回退 WinRT OCR 点击（及锚点偏移）
+        fb_uia: list[tuple[str, str]] = []
+        fb_ocr: list[tuple[str, str]] = []
+
+        class _FallbackDesk:
+            def click_uia(self, text, focus=None):
+                fb_uia.append((focus, text))
+                return False
+
+            def click_text(self, text, focus=None, **_k):
+                fb_ocr.append((focus, text))
+                return text != "确认"
+
+            def click(self, x, y, focus=None):
+                fb_ocr.append((focus, f"pt:{x},{y}"))
+                return True
+
+        scr_dlg = Screen([Line("系统提示", 929, 416, 80, 24), Line("所需空间：2 GB", 749, 475, 160, 24)])
+        how_fb = gg._confirm_space(_FallbackDesk(), scr_dlg)
+        check("UIA 失败时 _confirm_space 依次回退 OCR 与锚点坐标",
+              (how_fb, fb_uia, fb_ocr),
+              ("按「系统提示」的位置", [("Games", "确认")], [("Games", "确认"), ("Games", "pt:1069,606")]))
+
+        # 1d. 官方接口网络异常时 fail-open 退回启动器判断（不漏更）
+        needs_err, lv_err, rv_err = gg.endfield_needs_update(
+            game_exe, launcher_exe, fetch_latest=lambda: (_ for _ in ()).throw(OSError("timeout")))
+        check("官方版本预检网络异常时返回 None 退回启动器（不漏更）",
+              (needs_err, lv_err, rv_err), (None, "1.7.2", ""))
+    finally:
+        gg.kill, gg._spawn = orig_kill, orig_spawn
+
+    print("\n[2. preupdate.py 源锁定国内：CNB + MirrorChyan + data.auto-mas.top，零 GitHub]")
+    check("_MAS_PRECHECK_SOURCES 仅保留国内 CNB（零 raw.githubusercontent.com）",
+          (len(P._MAS_PRECHECK_SOURCES), all("cnb.cool" in u and "github" not in u.lower() for u in P._MAS_PRECHECK_SOURCES)),
+          (1, True))
+    check("_MAS_RELEASE_GITHUB 已删除", hasattr(P, "_MAS_RELEASE_GITHUB"), False)
+    for src_name in ("CNB", "GitHub", "AutoSite"):
+        urls = P._mas_download_urls_v510("v5.10.0-beta.1", "v5.10.0-beta.2", {"source": src_name})
+        check(f"source={src_name} 候选下载源全为国内源（零 github.com）",
+              (len(urls) >= 2, all("github.com" not in u.lower() for u in urls),
+               any("cnb.cool" in u for u in urls), any("data.auto-mas.top" in u for u in urls)),
+              (True, True, True, True))
+
+    print("\n[3. boot_stages._stage_evidence_sources 完整保留上游核对与本地过期证据清理（零砍功能）]")
+    import os as _os, time as _time
+    sd = tmpdir("c2-boot-ev-")
+    old_ev = sd / "evidence" / "2020-01-01"
+    old_ev.mkdir(parents=True)
+    (old_ev / "stale.txt").write_text("old", encoding="utf-8")
+    old_ts = _time.time() - 40 * 86400
+    _os.utime(old_ev, (old_ts, old_ts))
+    orig_check = evidence.check_sources
+    checked_calls = [0]
+    evidence.check_sources = lambda: (checked_calls.__setitem__(0, checked_calls[0] + 1) or ([], []))
+    logs: list[str] = []
+
+    class _CapLog:
+        def info(self, msg, *args):
+            logs.append(msg % args if args else msg)
+
+        def warning(self, msg, *args):
+            logs.append("WARN:" + (msg % args if args else msg))
+
+        def exception(self, msg, *args):
+            logs.append("EXC:" + (msg % args if args else msg))
+
+    try:
+        boot_stages._stage_evidence_sources(types.SimpleNamespace(state_dir=sd), None, _CapLog())
+    finally:
+        evidence.check_sources = orig_check
+    check("开机路径保留 evidence.check_sources 且正常清理 >30 天过期证据目录",
+          (checked_calls[0], old_ev.exists(), any("清掉 1 个超过 30 天的本地证据目录" in ln for ln in logs)),
+          (1, False, True))
+
+
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_preupdate_main, _part_preupdate_automas_carry, _part_preupdate_mas_force, _part_preupdate_not_alarm, _part_main_2, _part_okww_deps, _part_preupdate_once, _part_preupdate_problems, _part_preupdate_session, _part_preupdate_span, _part_preupdate_token, _part_preupdate_unknown_not_fine, _part_okww_shape, _part_gameupdate_main, _part_gameupdate_wait_open, _part_gameupdate_restore_paths, _part_efstart_main, _part_maaend_windowed_start, _part_automas_backend_match, _part_automas_boot_one_alarm, _part_automas_boot_revival, _part_automas_contract_watch, _part_automas_handover, _part_automas_jobfix, _part_automas_ld_adb, _part_mas_address, _part_mas_api_silent, _part_mas_labels, _part_mas_user_pick, _part_masconfig_yaml, _part_mascontract, _part_masuser_beta3, _part_preupdate_pack_vanished, _part_maaend_v58_sanity_split, _part_preupdate_automas_v510]))
+    sys.exit(run_parts([_part_preupdate_main, _part_preupdate_automas_carry, _part_preupdate_mas_force, _part_preupdate_not_alarm, _part_main_2, _part_okww_deps, _part_preupdate_once, _part_preupdate_problems, _part_preupdate_session, _part_preupdate_span, _part_preupdate_token, _part_preupdate_unknown_not_fine, _part_okww_shape, _part_gameupdate_main, _part_gameupdate_wait_open, _part_gameupdate_restore_paths, _part_efstart_main, _part_maaend_windowed_start, _part_automas_backend_match, _part_automas_boot_one_alarm, _part_automas_boot_revival, _part_automas_contract_watch, _part_automas_handover, _part_automas_jobfix, _part_automas_ld_adb, _part_mas_address, _part_mas_api_silent, _part_mas_labels, _part_mas_user_pick, _part_masconfig_yaml, _part_mascontract, _part_masuser_beta3, _part_preupdate_pack_vanished, _part_maaend_v58_sanity_split, _part_preupdate_automas_v510, _part_c2_preupdate_domestic_and_gameupdate]))
