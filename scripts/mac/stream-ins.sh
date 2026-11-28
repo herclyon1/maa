@@ -15,7 +15,13 @@ fi
 
 # 允许单测通过 ARK_MOONLIGHT_BIN 注入桩程序，避免测试误启真实 Moonlight 串流
 MOON="${ARK_MOONLIGHT_BIN:-/Applications/Moonlight.app/Contents/MacOS/Moonlight}"
-MOON_HOST="${ARK_HOST:-100.65.39.119}"
+# 游戏机地址统一从 lib/host_env.sh 取（找不到该文件时保留原默认值，单独拷走的脚本照样能跑）
+ARK_HOST_ENV_LIB="$(dirname "${BASH_SOURCE[0]}")/lib/host_env.sh"
+if [ -f "$ARK_HOST_ENV_LIB" ]; then
+  # shellcheck source=lib/host_env.sh
+  . "$ARK_HOST_ENV_LIB"
+fi
+MOON_HOST="${ARK_GAME_HOST:-${ARK_HOST:-100.65.39.119}}"
 MOON_APP=Desktop
 MOON_RES=2880x1864
 MOON_BITRATE=70000

@@ -12,7 +12,9 @@ from __future__ import annotations
 import logging
 import os
 import json
+import re
 import shutil
+import urllib.error
 from datetime import datetime
 from ark_relay.core import texts, config as names
 from ark_relay.core.config import SERVER_TZ, atomic_write_text
@@ -92,6 +94,57 @@ def step(eng, now: "datetime | None" = None) -> None:
 
 log = logging.getLogger("ark.queues")
 
+# 队列开关走调度程序（AUTO-MAS）接口时每一步各自的等待上限（秒）。
+# 读列表、写开关、写完读回分开计时：一步慢不会把整次操作拖到默认的 20 秒，
+# 超时时回执也能说清是哪一步慢、改动落没落地（D-48）。
+QUEUE_READ_TIMEOUT_S = 5
+QUEUE_UPDATE_TIMEOUT_S = 15
+QUEUE_READBACK_TIMEOUT_S = 10
+
+# 改 QueueConfig 文件前留的 .bak-时间戳 备份最多留几份（含刚留的这份）。
+# 每次改都留一份、从来不删，几个月就在 config 目录里堆出几百个文件（D-48）。
+BACKUP_KEEP = 10
+
+
+def _timed_out(exc: BaseException) -> bool:
+    """这次调用是不是「等太久超时」：直接的 TimeoutError（socket.timeout 也是它），
+    或 urllib 包了一层、原因是超时的 URLError。连接被拒、HTTP 报错都不算。"""
+    if isinstance(exc, TimeoutError):
+        return True
+    return isinstance(exc, urllib.error.URLError) and isinstance(getattr(exc, "reason", None), TimeoutError)
+
+
+def _no_answer(exc: BaseException, seconds: "int | None" = None) -> str:
+    """调度程序没应答时回执里的那半句：超时就明说「N 秒慢响应超时」，其余照原样带上错误类型。"""
+    if _timed_out(exc):
+        # 「没应答」三个字紧跟在「调度程序」后面不拆开：回执和测试都按「调度程序没应答」认这类失败。
+        within = f"等了 {seconds} 秒，" if seconds else ""
+        return f"没应答（{within}慢响应超时：{type(exc).__name__}: {exc}）"
+    return f"没应答（{type(exc).__name__}: {exc}）"
+
+
+def _prune_backups(path: Path, keep: int = BACKUP_KEEP) -> list[str]:
+    """只留最新的 keep 份 `<名>.bak-YYYYMMDD-HHMMSS<后缀>` 备份，更旧的删掉，返回删掉的文件名。
+
+    只认 apply() 自己留的这一种名字（别的模块的 .bak-orphans-*、.bak-migrate-* 之类一律不碰）。
+    新旧按文件名里的时间戳排，不按修改时间：shutil.copy2 会把原文件的修改时间抄过来，
+    备份的修改时间不代表它是什么时候留的。删不掉的只记一行日志，不影响这次改队列。
+    """
+    pat = re.compile(rf"^{re.escape(path.stem)}\.bak-\d{{8}}-\d{{6}}{re.escape(path.suffix)}$")
+    try:
+        found = sorted(p for p in path.parent.iterdir() if pat.match(p.name) and p.is_file())
+    except OSError as exc:
+        log.info("清理 %s 的旧备份时列不出目录（%s），这次先不清", path.name, exc)
+        return []
+    dropped: list[str] = []
+    for old in found[:max(0, len(found) - max(1, keep))]:
+        try:
+            old.unlink()
+            dropped.append(old.name)
+        except OSError as exc:
+            log.info("旧备份 %s 删不掉（%s），留着下次再清", old.name, exc)
+    return dropped
+
 
 def _path(automas_dir: Path) -> Path:
     return Path(automas_dir) / "config" / "QueueConfig.json"
@@ -161,7 +214,7 @@ def _apply_scripts(state_dir: Path | None, name: str, scripts: list[str],
     except KeyError as exc:
         return False, str(exc.args[0] if exc.args else exc)
     except Exception as exc:  # noqa: BLE001
-        return False, f"队列「{name}」没改：调度程序没应答（{type(exc).__name__}: {exc}）"
+        return False, f"队列「{name}」没改：调度程序{_no_answer(exc)}"
     by_lower = {k.lower(): k for k in known}
     if unknown := [s for s in scripts if s.lower() not in by_lower]:
         return False, f"认不出脚本 {'、'.join(unknown)}（可用：{'、'.join(k for k in known if k)}）"
@@ -222,7 +275,7 @@ def _enabled_via_backend(name: str, enabled: bool) -> tuple[bool, str] | None:
     from ark_relay.features.commands import _mas  # noqa: PLC0415 - avoids an import cycle
     word = "开启" if enabled else "关闭"
     try:
-        have = _mas("/api/queue/get", timeout=5)["data"]
+        have = _mas("/api/queue/get", timeout=QUEUE_READ_TIMEOUT_S)["data"]
         if not isinstance(have, dict):
             raise TypeError(f"队列列表不是字典：{type(have).__name__}")
     except Exception as exc:  # noqa: BLE001
@@ -230,8 +283,8 @@ def _enabled_via_backend(name: str, enabled: bool) -> tuple[bool, str] | None:
             return None
         # Something answered, or accepted the connection and hung: a file edit now
         # is overwritten from AUTO-MAS's memory (see the docstring).
-        return False, (f"队列「{name}」定时{word}没改：调度程序没应答"
-                       f"（{type(exc).__name__}: {exc}）；它开着时改文件，会被它用自己记着的那份盖回去")
+        return False, (f"队列「{name}」定时{word}没改：调度程序{_no_answer(exc, QUEUE_READ_TIMEOUT_S)}"
+                       "；它开着时改文件，会被它用自己记着的那份盖回去")
     qid = next((k for k, q in have.items()
                 if (q.get("Info") or {}).get("Name") == name), None)
     if qid is None:
@@ -239,10 +292,22 @@ def _enabled_via_backend(name: str, enabled: bool) -> tuple[bool, str] | None:
         return False, f"没有叫「{name}」的队列（现有：{listed}）"
     if bool((have[qid].get("Info") or {}).get("TimeEnabled")) == enabled:
         return True, "已经是这个状态，无需改动"
+    # 写开关、写完读回各有自己的等待上限；超时和别的报错分开说（D-48）。
     try:
-        _mas("/api/queue/update", {"queueId": qid, "data": {"Info": {"TimeEnabled": enabled}}})
-        back = (_mas("/api/queue/get")["data"].get(qid) or {}).get("Info") or {}
+        _mas("/api/queue/update", {"queueId": qid, "data": {"Info": {"TimeEnabled": enabled}}},
+             timeout=QUEUE_UPDATE_TIMEOUT_S)
     except Exception as exc:  # noqa: BLE001
+        if _timed_out(exc):
+            # 请求可能已经被它收下、只是回得慢：改没改上不确定，不能说成「没改」。
+            return False, (f"队列「{name}」定时{word}没确认：调度程序 {QUEUE_UPDATE_TIMEOUT_S} 秒内"
+                           f"没回写入结果（慢响应超时：{type(exc).__name__}），改没改上要等下一次读回才知道")
+        return False, f"队列「{name}」定时{word}失败：调度程序报错（{exc}）"
+    try:
+        back = (_mas("/api/queue/get", timeout=QUEUE_READBACK_TIMEOUT_S)["data"].get(qid) or {}).get("Info") or {}
+    except Exception as exc:  # noqa: BLE001
+        if _timed_out(exc):
+            return False, (f"队列「{name}」定时{word}没确认：写入已发出，但读回时调度程序 "
+                           f"{QUEUE_READBACK_TIMEOUT_S} 秒内没应答（慢响应超时：{type(exc).__name__}），没法确认生效")
         return False, f"队列「{name}」定时{word}失败：调度程序报错（{exc}）"
     if back.get("TimeEnabled") is not enabled:
         return False, (f"队列「{name}」定时{word}没生效：调度程序里它仍是"
@@ -274,7 +339,6 @@ def apply(automas_dir: Path, name: str, enabled: bool | None = None,
         if (via := _enabled_via_backend(name, enabled)) is not None:
             return via
     from ark_relay.core import mastercfg as masconfig  # noqa: PLC0415
-    import re  # noqa: PLC0415
     path = masconfig.source(_path(automas_dir))
     try:
         original = path.read_text(encoding="utf-8")
@@ -325,4 +389,7 @@ def apply(automas_dir: Path, name: str, enabled: bool | None = None,
     except OSError as exc:
         shutil.copy2(backup, path)
         return False, f"写入失败，已回滚: {exc}"
+    # 写成功之后才清旧备份（写失败要回滚时一份都不动），刚留的这份一定在保留之列。
+    if dropped := _prune_backups(path):
+        log.info("QueueConfig 旧备份超过 %d 份，清掉最旧的 %d 份：%s", BACKUP_KEEP, len(dropped), "、".join(dropped))
     return True, f"队列「{name}」：{'；'.join(changes)}（备份 {backup.name}）"

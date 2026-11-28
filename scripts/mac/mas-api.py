@@ -29,7 +29,6 @@ again:
   it twice or you get `TypeError: string indices must be integers`.
 """
 import json
-import os
 import sys
 import urllib.error
 import urllib.request
@@ -39,11 +38,13 @@ _LIB_DIR = str(Path(__file__).resolve().parent / "lib")
 if _LIB_DIR not in sys.path:
     sys.path.insert(0, _LIB_DIR)
 import powercut_guard as _pcg  # noqa: E402
+import host_env as _host_env  # noqa: E402  游戏机地址与端口的唯一出处（lib/host_env.py）
 
 
-HOST = os.environ.get("ARK_HOST", "100.65.39.119")
-PORT = os.environ.get("ARK_MAS_PORT", "36163")
-BASE = f"http://{HOST}:{PORT}"
+# 地址与端口统一由 lib/host_env.py 给出：认 ARK_HOST / ARK_MAS_PORT，没设、为空或端口写错都回落默认值
+HOST = _host_env.game_host()
+PORT = str(_host_env.mas_port())
+BASE = _host_env.mas_base(HOST)
 
 
 def call(path, body=None, method="POST"):

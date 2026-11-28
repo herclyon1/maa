@@ -40,6 +40,7 @@ _MAC_LIB = str(Path(__file__).resolve().parent / "lib")
 if _MAC_LIB not in sys.path:
     sys.path.insert(0, _MAC_LIB)
 import powercut_guard as _pcg  # noqa: E402
+import host_env as _host_env  # noqa: E402  游戏机地址的唯一出处（lib/host_env.py）
 from ark_relay.features.evidence import Cos  # noqa: E402
 from ark_relay.features.selfupdate import COS_BUNDLE, COS_LATEST, COS_PREFIX  # noqa: E402
 
@@ -121,7 +122,8 @@ def stale_files(manifest: dict) -> list[str]:
             or hashlib.sha1((RELAY / rel).read_bytes()).hexdigest() != sha]
 
 
-DEFAULT_GAME_HOST = "100.65.39.119"
+# 默认地址只在 lib/host_env.py 写一份，这里沿用原名字给旧引用用
+DEFAULT_GAME_HOST = _host_env.DEFAULT_GAME_HOST
 _LAST_PROBE = [""]
 
 
@@ -170,7 +172,7 @@ def _online_check(manifest_ver: int) -> "str | None":
     """
     # 第 1 层北京时间断电硬锁：08:40–08:45 严禁对游戏机发起 TCP/SSH 探活（RC=78）
     _pcg.guard_or_exit(1, "publish-cos.py")
-    host = os.environ.get("ARK_HOST") or DEFAULT_GAME_HOST
+    host = _host_env.game_host()
     try:
         with socket.create_connection((host, 22), timeout=2):
             pass

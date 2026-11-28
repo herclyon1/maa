@@ -17,11 +17,13 @@ future rerun that reuses a generic slot key like `SSReopen`.
 from __future__ import annotations
 
 import html
+import http.client
 import json
 import logging
 import os
 import re
 import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -42,6 +44,19 @@ _UA_BROWSER = (
 
 NEWS_CHECK_INTERVAL_S = 1800.0
 NEWS_MAX_PAGES = 2
+# 官网拉取失败（重试也没成）后，隔多久再试一次：不用等满 30 分钟，也不会每一跳都去拉。
+NEWS_RETRY_AFTER_FAIL_S = 300.0
+# 单个网址的重试：一共试几次、每次失败后等几秒（只对网络抖动、超时、5xx 重试，4xx 不重试）。
+NEWS_HTTP_ATTEMPTS = 3
+NEWS_HTTP_BACKOFF_S = (1.0, 3.0)
+# 上次去官网拉列表的时刻（unix 秒）存在 state.json 的这一条 marks 里，中继重启后接着节流，
+# 不会每重启一次就去官网拉一遍（D-49）。键名带 @，任何活动的标识都不会长这样。
+NEWS_POLL_MARK = "ak_activity:@news_poll"
+# 存下的时刻比现在还晚超过这么多秒，说明那时或现在的时钟拨错了：这条记录作废，照常去拉，
+# 不让一条将来时刻的记录把官网检查永远挡住。
+NEWS_POLL_FUTURE_SLACK_S = 120.0
+# 官网 displayTime 偶尔是毫秒；大于这个数就按毫秒读（秒数要到 5138 年才会这么大）。
+_MS_EPOCH_THRESHOLD = 1e11
 DEFAULT_ACTIVITY_SPAN_DAYS = 14
 
 _REUSABLE_STAGE_KEYS = frozenset({"ssreopen", "reopen", "rerun", "sidestoryreopen"})
@@ -337,10 +352,33 @@ def parse_activity_bulletin(cid: str, title: str, body_html_or_text: str,
     )
 
 
-def _http_text(url: str, timeout: float = 12.0) -> str:
-    req = urllib.request.Request(url, headers={"User-Agent": _UA_BROWSER})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", errors="replace")
+def _transient(exc: BaseException) -> bool:
+    """值得重试的失败：网络抖动、超时、连接断开、读到一半、服务器 5xx。
+
+    4xx（地址不对、被拒）重试也没用，直接放弃；解析错（不是网络问题）也不重试。"""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code >= 500
+    return isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError,
+                            http.client.IncompleteRead, http.client.RemoteDisconnected))
+
+
+def _http_text(url: str, timeout: float = 12.0, *, attempts: int = NEWS_HTTP_ATTEMPTS,
+               sleep=time.sleep) -> str:
+    """GET 一个官网网址，返回正文文字；网络类失败按 NEWS_HTTP_BACKOFF_S 等一等再试，
+    一共最多 attempts 次，最后一次还失败就把那次的错误原样抛出去（调用方会记日志）。"""
+    tries = max(1, int(attempts))
+    for n in range(1, tries + 1):
+        req = urllib.request.Request(url, headers={"User-Agent": _UA_BROWSER})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read().decode("utf-8", errors="replace")
+        except Exception as exc:  # 是否重试由 _transient 判断，其余原样抛出
+            if n >= tries or not _transient(exc):
+                raise
+            wait = NEWS_HTTP_BACKOFF_S[min(n - 1, len(NEWS_HTTP_BACKOFF_S) - 1)]
+            log.info("方舟官网 %s 第 %d 次没拉到（%s），%.0f 秒后再试", url, n, type(exc).__name__, wait)
+            sleep(wait)
+    raise AssertionError("unreachable")  # 上面的循环要么 return 要么 raise
 
 
 def _fetch_post_body(get, cid: str, post_text=None) -> str:
@@ -361,28 +399,72 @@ def _parse_news_item(get, post_text, cid: str, title: str, posted: datetime) -> 
         return None
 
 
+def _posted_at(raw: Any) -> datetime:
+    """公告的发布时刻（北京时间）。官网的 displayTime 是 unix 秒；是毫秒、是字符串、
+    缺了、是负数或大到算不出日期时，都退回「现在」（它只用来推断「11月22日」是哪一年），
+    不让一条怪数据把整页公告都丢掉。"""
+    try:
+        ts = float(raw)
+    except (TypeError, ValueError):
+        return datetime.now(tz=SERVER_TZ)
+    if ts > _MS_EPOCH_THRESHOLD:
+        ts /= 1000.0
+    if not ts > 0:      # 0、负数、NaN 都算没有
+        return datetime.now(tz=SERVER_TZ)
+    try:
+        return datetime.fromtimestamp(ts, tz=SERVER_TZ)
+    except (OverflowError, OSError, ValueError):
+        return datetime.now(tz=SERVER_TZ)
+
+
+def _news_page(getter, page: int) -> tuple[list, bool]:
+    """拉官网活动列表第 page 页，返回 (公告条目列表, 是不是最后一页)。
+
+    返回的不是 JSON、不是对象、code 不是 0 都抛 ValueError（说清是第几页）；
+    list 不是列表时当这一页是空的。"""
+    try:
+        d = json.loads(getter(AK_NEWS_API.format(page=page)))
+    except ValueError as exc:
+        raise ValueError(f"方舟官网活动列表第 {page} 页不是合法 JSON（{exc}）") from exc
+    if not isinstance(d, dict):
+        raise ValueError(f"方舟官网活动列表第 {page} 页返回的不是对象（{type(d).__name__}）")
+    if d.get("code") != 0:
+        raise ValueError(f"方舟官网活动列表第 {page} 页返回异常 code={d.get('code')!r}")
+    data = d.get("data")
+    data = data if isinstance(data, dict) else {}
+    items = data.get("list")
+    items = items if isinstance(items, list) else []
+    return items, bool(data.get("end")) or not items
+
+
 def fetch_official_activities(*, get=None, post_text=None, max_pages: int = NEWS_MAX_PAGES) -> list[AkActivity]:
-    """Fetch recent Arknights activity announcements from `ak.hypergryph.com/api/news`."""
+    """Fetch recent Arknights activity announcements from `ak.hypergryph.com/api/news`.
+
+    第 1 页拉不到就整体失败（抛错，调用方本轮只用本地活动表）；第 2 页往后拉不到时，
+    已经拿到的前几页照样用，只记一行日志（D-49）。"""
     getter = get or _http_text
     out: list[AkActivity] = []
     seen_cids: set[str] = set()
     for page in range(1, max_pages + 1):
-        d = json.loads(getter(AK_NEWS_API.format(page=page)))
-        if d.get("code") != 0:
-            raise ValueError(f"方舟官网活动列表第 {page} 页返回异常 code={d.get('code')!r}")
-        data = d.get("data") or {}
-        items = data.get("list") or []
+        try:
+            items, last = _news_page(getter, page)
+        except Exception as exc:  # 后面的页坏了不该连累已拿到的前几页（第 1 页照样抛出）
+            if page == 1:
+                raise
+            log.info("方舟官网活动列表第 %d 页没拉到（%s），本轮先用前 %d 页", page, exc, page - 1)
+            break
         for it in items:
+            if not isinstance(it, dict):
+                continue
             cid = str(it.get("cid") or "").strip()
             title = str(it.get("title") or "").strip()
             if not cid or cid in seen_cids or not is_activity_news_title(title):
                 continue
             seen_cids.add(cid)
-            ts = int(it.get("displayTime") or 0)
-            posted = datetime.fromtimestamp(ts, tz=SERVER_TZ)
+            posted = _posted_at(it.get("displayTime"))
             if act := _parse_news_item(getter, post_text, cid, title, posted):
                 out.append(act)
-        if data.get("end") or not items:
+        if last:
             break
     return out
 
@@ -456,8 +538,8 @@ def _recorded_ids(store) -> set[str]:
     out: set[str] = set()
     marks = store.section("marks")
     for k, val in marks.items():
-        if not k.startswith("ak_activity:"):
-            continue
+        if not k.startswith("ak_activity:") or k == NEWS_POLL_MARK:
+            continue      # 官网节流时刻那一条不是活动
         out.add(k.removeprefix("ak_activity:"))
         if isinstance(val, dict):
             for alias in val.get("ids") or ():
@@ -511,17 +593,69 @@ def format_notice(act: AkActivity, now: datetime) -> tuple[str, str]:
     return texts.AK_ACTIVITY_OPEN, body
 
 
-def _should_poll_news(state_key: str, *, get, force_news: bool) -> bool:
+def _stored_poll_at(store) -> float | None:
+    """state.json 里记的上次拉官网时刻（unix 秒）；没记、记坏了、读不出来都是 None。"""
+    if store is None:
+        return None
+    try:
+        val = store.get("marks", NEWS_POLL_MARK)
+    except Exception:  # noqa: BLE001 - 状态文件读不出来时照常节流（只是不跨重启）
+        return None
+    at = val.get("at") if isinstance(val, dict) else None
+    try:
+        return float(at) if at is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _store_poll_at(store, at: float) -> None:
+    """把这次拉官网的时刻写进 state.json；写不进去只记日志（内存里的节流照样生效）。"""
+    if store is None:
+        return
+    try:
+        store.set("marks", NEWS_POLL_MARK, {
+            "at": round(at, 3),
+            "when": datetime.fromtimestamp(at, tz=SERVER_TZ).isoformat(timespec="seconds"),
+        })
+    except Exception:  # 记不下来最多是重启后多拉一次，不能挡住提醒本身
+        log.info("没能把这次拉方舟官网的时刻记进状态文件，重启后可能会提前再拉一次", exc_info=True)
+
+
+def _should_poll_news(state_key: str, *, get, force_news: bool, store=None,
+                      wall: float | None = None) -> bool:
+    """这一跳要不要去官网拉活动列表（每 NEWS_CHECK_INTERVAL_S 最多一次）。
+
+    两层节流：进程内按单调时钟记（不怕改系统时间）；同时把时刻写进 state.json，
+    中继重启后读回来接着算，重启再多也不会一启动就去拉（D-49）。
+    存下的时刻比现在还晚太多（时钟拨乱了）就当没记过。传了 get（测试/手动）、或
+    force_news 时照拉；ARK_AK_ACTIVITY_NO_NET=1 时一律不拉。"""
     if get is not None:
         return True
     if os.environ.get("ARK_AK_ACTIVITY_NO_NET") == "1":
         return False
     now_m = time.monotonic()
-    last = _last_news_poll.get(state_key, -1e9)
-    if not force_news and now_m - last < NEWS_CHECK_INTERVAL_S:
-        return False
+    now_w = time.time() if wall is None else wall
+    if not force_news:
+        last = _last_news_poll.get(state_key)
+        if last is not None and now_m - last < NEWS_CHECK_INTERVAL_S:
+            return False
+        stored = _stored_poll_at(store)
+        if stored is not None and stored - now_w <= NEWS_POLL_FUTURE_SLACK_S \
+                and now_w - stored < NEWS_CHECK_INTERVAL_S:
+            # 重启前刚拉过：按那次的时刻接着等，把剩下的等待换算到单调时钟上
+            _last_news_poll[state_key] = now_m - max(0.0, now_w - stored)
+            return False
     _last_news_poll[state_key] = now_m
+    _store_poll_at(store, now_w)
     return True
+
+
+def _note_news_failed(state_key: str, store=None, wall: float | None = None) -> None:
+    """这次官网没拉成：把节流时刻往前挪，NEWS_RETRY_AFTER_FAIL_S 秒后就再试一次，
+    不用干等满 30 分钟（内存与 state.json 两处一起挪）。"""
+    back = NEWS_CHECK_INTERVAL_S - NEWS_RETRY_AFTER_FAIL_S
+    _last_news_poll[state_key] = time.monotonic() - back
+    _store_poll_at(store, (time.time() if wall is None else wall) - back)
 
 
 def _emit_friend_activity(eng, act: AkActivity, title: str, body: str, now_bj: datetime,
@@ -557,11 +691,15 @@ def step(eng, now: datetime | None = None, *, cache_path: Path | None = None,
     )
     news_acts: list[AkActivity] = []
     state_key = str(getattr(eng.cfg, "state_dir", ""))
-    if _should_poll_news(state_key, get=get, force_news=force_news):
+    store = getattr(getattr(eng, "state", None), "store", None)
+    if _should_poll_news(state_key, get=get, force_news=force_news, store=store):
         try:
             news_acts = fetch_official_activities(get=get, post_text=post_text)
         except Exception as exc:  # noqa: BLE001 - local MAA source still works when news API fails
-            log.info("拉取明日方舟官网活动列表失败（%s），本轮仅用本地活动表", exc)
+            log.info("拉取明日方舟官网活动列表失败（%s），本轮仅用本地活动表，%d 秒后再试",
+                     exc, int(NEWS_RETRY_AFTER_FAIL_S))
+            if get is None:
+                _note_news_failed(state_key, store)
     all_acts = merge_activities(cache_acts, news_acts)
     notified: list[AkActivity] = []
     for act in all_acts:

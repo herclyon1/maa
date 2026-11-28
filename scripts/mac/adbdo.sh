@@ -43,7 +43,13 @@ case "${1:-}" in
     ;;
 esac
 
-HOST="${ARK_HOST:-100.65.39.119}"
+# 游戏机地址统一从 lib/host_env.sh 取（找不到该文件时保留原默认值，单独拷走的脚本照样能跑）
+ARK_HOST_ENV_LIB="$(dirname "${BASH_SOURCE[0]}")/lib/host_env.sh"
+if [ -f "$ARK_HOST_ENV_LIB" ]; then
+  # shellcheck source=lib/host_env.sh
+  . "$ARK_HOST_ENV_LIB"
+fi
+HOST="${ARK_GAME_HOST:-${ARK_HOST:-100.65.39.119}}"
 USER_AT="Administrator@${HOST}"
 # 连接复用交给 ~/.ssh/config 里的 `Host ins` 那一段（ControlMaster/ControlPath/
 # ControlPersist 都在那儿）。**这里不许再自带 ControlPath**：自带等于另开一条主连接，
@@ -63,6 +69,7 @@ run() {
     # `-O exit` 让 ssh 自己按配置里的 ControlPath 去关掉那条主连接，
     # 不用我们知道它在哪——路径现在归 ~/.ssh/config 管。
     ssh -O exit "$USER_AT" 2>/dev/null || true
+    # shellcheck disable=SC2029  # 命令本来就要在 Mac 这边拼好再整段送到游戏机上跑
     ssh "${SSH_OPTS[@]}" "$USER_AT" "$@"
   fi
 }
@@ -70,6 +77,8 @@ run() {
 # 一条命令里先 connect 再干活，省一趟往返。
 with_connect() { run "\"$ADB\" connect $DEV >nul 2>&1 & $*"; }
 
+# 下面几处 tr '\\' '/' 是把 Windows 反斜杠路径换成 scp 认的正斜杠，不是想转义单引号
+# shellcheck disable=SC1003
 fetch_shot() {
   local dest="${1:-shot.png}"
   with_connect "\"$ADB\" -s $DEV shell screencap -p /sdcard/ark.png & \
@@ -94,6 +103,7 @@ case "${1:-}" in
     cmd=""
     want_shot=""
     for step in "$@"; do
+      # shellcheck disable=SC2086  # 故意按空格拆开：每一步是「动作 参数...」一整串
       set -- $step
       case "$1" in
         tap)   cmd+="\"$ADB\" -s $DEV shell input tap $2 $3 & " ;;
@@ -107,6 +117,7 @@ case "${1:-}" in
       esac
     done
     with_connect "$cmd echo done" >/dev/null
+    # shellcheck disable=SC1003  # 同 fetch_shot：反斜杠换正斜杠
     [ -n "$want_shot" ] && scp -q "${SSH_OPTS[@]}" \
       "${USER_AT}:$(printf '%s' "$REMOTE_PNG" | tr '\\' '/')" "${ARK_SHOT:-shot.png}" \
       && printf '%s  %s 字节\n' "${ARK_SHOT:-shot.png}" \

@@ -75,6 +75,7 @@ _MAC_LIB = str(Path(__file__).resolve().parent / "lib")
 if _MAC_LIB not in sys.path:
     sys.path.insert(0, _MAC_LIB)
 import powercut_guard as _pcg  # noqa: E402
+import host_env as _host_env  # noqa: E402  游戏机地址的唯一出处（lib/host_env.py）
 
 # The format - identical to relay/ark_relay/core/statestore.py (ac38f466).
 RED_LINE = re.compile(r"^🔴 (R-\d{8}-\d{4}-\d+) (.*)$")
@@ -88,7 +89,8 @@ def handled_line(item_id: str, commit: str) -> str:
 REMOTE_DIR = os.environ.get("TECHLOG_REMOTE_DIR", r"C:\ProgramData\ark-relay\tech")
 FETCH_TIMEOUT = float(os.environ.get("TECHLOG_FETCH_TIMEOUT", "15"))
 WRITE_TIMEOUT = 90
-PROBE = os.environ.get("TECHLOG_PROBE") or f"{os.environ.get('ARK_HOST', '100.65.39.119')}:22"
+# 探活地址：TECHLOG_PROBE 优先，否则游戏机地址（ARK_HOST 或 lib/host_env.py 的默认值）的 22 端口
+PROBE = os.environ.get("TECHLOG_PROBE") or f"{_host_env.game_host()}:22"
 PROBE_TIMEOUT = float(os.environ.get("TECHLOG_PROBE_TIMEOUT", "3"))
 UNREACHABLE = 3
 READ_FAILED = 2
