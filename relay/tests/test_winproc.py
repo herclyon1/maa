@@ -1,14 +1,20 @@
-"""Win32 原生 fail-closed 进程模块（winproc.py）与无 WMI 进程监听单元测试。
+"""Win32 原生 fail-closed 进程模块（winproc.py）、无 WMI 进程监听与 64 位 ctypes 兜底单元测试。
 
 覆盖：
 1. 三态（ALIVE / GONE / UNKNOWN）与全链路 fail-closed 异常注入；
 2. 超过 25 字符的长进程名、大小写混排、防子串误匹配、cmdline_sub 与 exe_under 目录边界过滤；
 3. terminate_pid（含 PID 复用防误杀、AccessDenied、进程树递归终止 + 真子进程树实测）与 terminate_by_name；
 4. proc_io_bytes 读写字节汇总与不可读 fail-closed；
-5. procwatch._SnapshotSource 与 _start_process_watch 无 WMI 唤醒与干净取消。
+5. procwatch._SnapshotSource 与 _start_process_watch 无 WMI 唤醒与干净取消；
+6. T18 回归：_start_process_watch 经历瞬态 UNKNOWN 恢复后线程存活且继续捕获新进程；
+7. T19 回归：dispatch_guard / pkg_deploy / switch / winrun 64 位 Win32 ctypes 原型声明与 fail-closed。
 """
 from __future__ import annotations
 
+import ast
+import ctypes
+from ctypes import wintypes
+import importlib.util
 import logging
 import os
 from pathlib import Path
@@ -299,14 +305,18 @@ def _part_procwatch_snapshot_no_wmi():
         idx[0] += 1
         return seq[i]
 
-    stop = threading.Event()
-    src = procwatch._SnapshotSource(stop, snapshot_fn=_snap, interval=0.01)
+    outer_stop = threading.Event()
+    src = procwatch._SnapshotSource(outer_stop, snapshot_fn=_snap, interval=0.01)
     check("无关进程略过，新 pythonw.exe 触发 event", src.wait(), "event")
     check("同 PID 新 create_time 触发 event（不漏检 PID 复用）", src.wait(), "event")
     got_fail = src.wait()
     check("快照变 UNKNOWN 立即返回 done 故障元祖", (got_fail[0], "程序列表" in got_fail[1][0]), ("done", True))
     src.cancel()
-    check("cancel 后再次 wait 立即返回 stop", src.wait(), "stop")
+    check("cancel 只置位本轮取消事件，绝不置位外层 outer_stop", outer_stop.is_set(), False)
+    got_cancel = src.wait()
+    check("本轮 cancel 后 wait 返回 done 退出本轮（不误返 stop 杀掉外层线程）", got_cancel[0], "done")
+    outer_stop.set()
+    check("外层 outer_stop 置位后 wait 立即返回 stop", src.wait(), "stop")
 
     # 2. _start_process_watch 端到端唤醒主循环事件并干净停线程（零 WMI / 零 COM）
     evt = threading.Event()
@@ -340,6 +350,290 @@ def _part_procwatch_snapshot_no_wmi():
         procwatch.POLL_INTERVAL_SECONDS = real_poll
 
 
+def _part_t18_procwatch_transient_unknown_recovery():
+    """T18 回归：真实 _start_process_watch 遇瞬态 UNKNOWN -> 重连恢复后线程仍存活且继续唤醒新进程。"""
+    state_lock = threading.Lock()
+    state = {"calls": 0, "spawn_after_recovery": False}
+    warn_msgs: list[str] = []
+
+    class _CapHandler(logging.Handler):
+        def emit(self, record):
+            if record.levelno >= logging.WARNING:
+                warn_msgs.append(record.getMessage())
+
+    def _flaky_snap():
+        with state_lock:
+            state["calls"] += 1
+            n = state["calls"]
+            spawn = state["spawn_after_recovery"]
+        # 1: 启动探活 ALIVE；2: 第 1 轮基线 ALIVE；3: 第 1 轮轮询遇瞬态 UNKNOWN；>=4: 恢复 ALIVE
+        if n == 3:
+            return winproc.ProcState.UNKNOWN, []
+        rows = [winproc.ProcInfo(100, "explorer.exe", "", (), 1.0)]
+        if spawn:
+            rows.append(winproc.ProcInfo(9527, "python.exe", "", ("python.exe", "main.py"), 42.0))
+        return winproc.ProcState.ALIVE, rows
+
+    test_log = logging.getLogger("ark.test_winproc")
+    test_log.setLevel(logging.DEBUG)
+    test_log.propagate = False
+    cap = _CapHandler()
+    test_log.addHandler(cap)
+
+    evt = threading.Event()
+    alive: dict = {"ok": True}
+    real_sleep = time.sleep
+    orig_settle = procwatch.GOING_DOWN_SETTLE_SECONDS
+    orig_step = procwatch._SETTLE_STEP
+    watch = None
+    try:
+        procwatch.GOING_DOWN_SETTLE_SECONDS = 0.01
+        procwatch._SETTLE_STEP = 0.005
+        # 仅压短退避 sleep，保留 100% 真实 _start_process_watch / _ProcessWatch / _SnapshotSource 接线
+        with mock.patch.object(procwatch.time, "sleep", side_effect=lambda s: real_sleep(min(float(s), 0.01))):
+            started = procwatch._start_process_watch(evt, alive, test_log, snapshot_fn=_flaky_snap, interval=0.01)
+            check("T18: _start_process_watch 启动返回 True", started, True)
+            watch = alive.get("watch")
+            require("T18: alive['watch'] 已挂载", watch is not None)
+
+            # 等待第 1 轮 UNKNOWN 触发退避并重连恢复，再额外多跑几轮快照证明线程未暴毙
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                with state_lock:
+                    c = state["calls"]
+                if len(warn_msgs) >= 1 and alive.get("ok") is True and c >= 6:
+                    break
+                real_sleep(0.01)
+
+            with state_lock:
+                calls_after = state["calls"]
+            thread_still_alive = any(
+                t.name == "proc-watch" and t.is_alive() for t in threading.enumerate()
+            )
+            check("T18: 恢复后记 1 条 WARNING 且带 winproc-snapshot 诊断",
+                  (len(warn_msgs) >= 1, any("backend: winproc-snapshot" in m for m in warn_msgs)),
+                  (True, True))
+            check("T18: 恢复后持续轮询且线程仍存活（绝不假恢复后静默暴毙）",
+                  (calls_after >= 6, alive.get("ok"), thread_still_alive, watch.ended.is_set()),
+                  (True, True, True, False))
+
+            # 清空掉线期间唤醒的 evt，再注入新 python.exe，验证恢复后仍能真实唤醒主循环
+            evt.clear()
+            with state_lock:
+                state["spawn_after_recovery"] = True
+            check("T18: 恢复后新 python.exe 启动照常唤醒 evt", evt.wait(1.0), True)
+            check("T18: 唤醒后 alive['ok'] 仍为 True 且事件计数累加",
+                  (alive.get("ok"), bool(watch.sub and watch.sub["events"] >= 1)),
+                  (True, True))
+
+            watch.stopping()
+            check("T18: stopping() 后监听线程干净退出", watch.ended.wait(1.0), True)
+    finally:
+        if watch is not None and not watch.ended.is_set():
+            watch.stopping()
+            watch.ended.wait(1.0)
+        procwatch.GOING_DOWN_SETTLE_SECONDS = orig_settle
+        procwatch._SETTLE_STEP = orig_step
+        test_log.removeHandler(cap)
+
+    # 同步核验 automas_keeper.py 启动日志已去除过时 WMI 文案
+    keeper_src = (ROOT / "relay" / "ark_relay" / "features" / "automas_keeper.py").read_text(encoding="utf-8")
+    check("T18: automas_keeper.py 使用 Win32 快照监听文案且无过时 WMI 内核 trace 文案",
+          ("已启动 Win32 进程快照监听（无 WMI）" in keeper_src, "WMI 内核 trace" in keeper_src),
+          (True, False))
+
+
+def _load_standalone_module(mod_name: str, path: Path):
+    """独立加载 scripts/windows 或 packaging 下的脚本模块。"""
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"无法加载 {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class _FakeWinFunc:
+    """记录 Win32 ctypes 函数声明（argtypes/restype）与实际实参的桩对象。"""
+
+    def __init__(self, impl):
+        self._impl = impl
+        self.argtypes = None
+        self.restype = None
+        self.calls: list[tuple] = []
+
+    def __call__(self, *args):
+        self.calls.append(args)
+        return self._impl(*args)
+
+
+def _make_fake_windll(
+    *,
+    snap_ret=None,
+    first_ret: int = 0,
+    open_ret=0x1_0000_0004,
+    term_ret: int = 1,
+    raise_on_snap: Exception | None = None,
+):
+    """构造 64 位 Windows kernel32/ntdll 桩，默认 CreateToolhelp32Snapshot 返回 64 位 INVALID_HANDLE_VALUE。"""
+    invalid_handle = wintypes.HANDLE(-1).value
+    actual_snap = invalid_handle if snap_ret is None else snap_ret
+
+    def _snap(_flags, _pid):
+        if raise_on_snap is not None:
+            raise raise_on_snap
+        return actual_snap
+
+    k32 = types.SimpleNamespace(
+        CreateToolhelp32Snapshot=_FakeWinFunc(_snap),
+        Process32FirstW=_FakeWinFunc(lambda _s, _pe: first_ret),
+        Process32NextW=_FakeWinFunc(lambda _s, _pe: 0),
+        OpenProcess=_FakeWinFunc(lambda _acc, _inh, _pid: open_ret),
+        GetProcessTimes=_FakeWinFunc(lambda *_a: 0),
+        QueryFullProcessImageNameW=_FakeWinFunc(lambda *_a: 0),
+        TerminateProcess=_FakeWinFunc(lambda _h, _code: term_ret),
+        WaitForSingleObject=_FakeWinFunc(lambda _h, _ms: 0),
+        CloseHandle=_FakeWinFunc(lambda _h: 1),
+    )
+    ntdll = types.SimpleNamespace(
+        NtQueryInformationProcess=_FakeWinFunc(lambda *_a: -1),
+    )
+    return types.SimpleNamespace(kernel32=k32, ntdll=ntdll)
+
+
+def _part_t19_win32_ctypes_64bit_and_fail_closed():
+    """T19 回归：验证 3 处 Win32 ctypes 64 位原型声明、_UNICODE_STRING.Buffer=c_void_p 与 pkg_deploy/winrun fail-closed。"""
+    # 1. AST 核验三处 _UNICODE_STRING.Buffer 全部使用 ctypes.c_void_p（禁止 wintypes.LPWSTR）
+    three_paths = (
+        ROOT / "scripts" / "windows" / "dispatch_guard.py",
+        ROOT / "scripts" / "windows" / "pkg_deploy.py",
+        ROOT / "packaging" / "switch.py",
+    )
+    for fp in three_paths:
+        src = fp.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(fp))
+        us_nodes = [n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == "_UNICODE_STRING"]
+        require(f"T19 AST: {fp.name} 存在 _UNICODE_STRING", len(us_nodes) == 1)
+        seg = ast.get_source_segment(src, us_nodes[0]) or ""
+        check(f"T19 AST: {fp.name} _UNICODE_STRING.Buffer 使用 c_void_p 而非 LPWSTR",
+              ("c_void_p" in seg, "LPWSTR" in seg), (True, False))
+
+    # 2. 运行时实测 dispatch_guard.py（64 位 HANDLE + INVALID_HANDLE_VALUE 返 None + kill 保留 64 位句柄）
+    dg = _load_standalone_module("t19_dispatch_guard", three_paths[0])
+    fake_dg = _make_fake_windll()
+    with mock.patch.object(dg.os, "name", "nt"), \
+         mock.patch.object(ctypes, "windll", fake_dg, create=True):
+        check("T19 dispatch_guard: INVALID_HANDLE_VALUE -> None", dg._ctypes_list_procs(), None)
+        check("T19 dispatch_guard: CreateToolhelp32Snapshot/OpenProcess restype == wintypes.HANDLE",
+              (fake_dg.kernel32.CreateToolhelp32Snapshot.restype, fake_dg.kernel32.OpenProcess.restype),
+              (wintypes.HANDLE, wintypes.HANDLE))
+        check("T19 dispatch_guard: 全量 Win32 原型 argtypes/restype 非空",
+              all(getattr(fake_dg.kernel32, nm).argtypes is not None and getattr(fake_dg.kernel32, nm).restype is not None
+                  for nm in ("CreateToolhelp32Snapshot", "Process32FirstW", "Process32NextW", "OpenProcess",
+                             "GetProcessTimes", "TerminateProcess", "WaitForSingleObject", "CloseHandle"))
+              and fake_dg.ntdll.NtQueryInformationProcess.argtypes is not None
+              and fake_dg.ntdll.NtQueryInformationProcess.restype is ctypes.c_long,
+              True)
+        dg._ctypes_kill_tree([1234])
+        check("T19 dispatch_guard: _ctypes_kill_tree 完整透传 64 位句柄不截断",
+              fake_dg.kernel32.TerminateProcess.calls[-1][0], 0x1_0000_0004)
+
+    # 3. 运行时实测 pkg_deploy.py（64 位 HANDLE + 失败全返 None + holders() fail-closed + helpers 不崩）
+    pd = _load_standalone_module("t19_pkg_deploy", three_paths[1])
+    fake_pd_inv = _make_fake_windll()
+    with mock.patch.object(pd.os, "name", "nt"), \
+         mock.patch.object(ctypes, "windll", fake_pd_inv, create=True):
+        check("T19 pkg_deploy: INVALID_HANDLE_VALUE -> None（绝不返 []）", pd._ctypes_list_procs(), None)
+        check("T19 pkg_deploy: CreateToolhelp32Snapshot/OpenProcess restype == wintypes.HANDLE",
+              (fake_pd_inv.kernel32.CreateToolhelp32Snapshot.restype, fake_pd_inv.kernel32.OpenProcess.restype),
+              (wintypes.HANDLE, wintypes.HANDLE))
+        check("T19 pkg_deploy: 全量 Win32 原型 argtypes/restype 非空",
+              all(getattr(fake_pd_inv.kernel32, nm).argtypes is not None and getattr(fake_pd_inv.kernel32, nm).restype is not None
+                  for nm in ("CreateToolhelp32Snapshot", "Process32FirstW", "Process32NextW", "OpenProcess",
+                             "QueryFullProcessImageNameW", "TerminateProcess", "WaitForSingleObject", "CloseHandle"))
+              and fake_pd_inv.ntdll.NtQueryInformationProcess.argtypes is not None
+              and fake_pd_inv.ntdll.NtQueryInformationProcess.restype is ctypes.c_long,
+              True)
+        pd._ctypes_terminate_pid(5678)
+        check("T19 pkg_deploy: _ctypes_terminate_pid 完整透传 64 位句柄",
+              fake_pd_inv.kernel32.TerminateProcess.calls[-1][0], 0x1_0000_0004)
+
+    fake_pd_first0 = _make_fake_windll(snap_ret=0x1_0000_0099, first_ret=0)
+    with mock.patch.object(pd.os, "name", "nt"), \
+         mock.patch.object(ctypes, "windll", fake_pd_first0, create=True):
+        check("T19 pkg_deploy: Process32FirstW 失败 -> None 且关闭快照句柄",
+              (pd._ctypes_list_procs(), fake_pd_first0.kernel32.CloseHandle.calls[-1][0]),
+              (None, 0x1_0000_0099))
+
+    fake_pd_exc = _make_fake_windll(raise_on_snap=OSError("boom"))
+    with mock.patch.object(pd.os, "name", "nt"), \
+         mock.patch.object(ctypes, "windll", fake_pd_exc, create=True):
+        check("T19 pkg_deploy: 枚举抛异常 -> None", pd._ctypes_list_procs(), None)
+
+    with mock.patch.dict(sys.modules, {"psutil": None}), \
+         mock.patch.object(pd, "_ctypes_list_procs", return_value=None):
+        rt = pd.WinRuntime(Path(r"C:\Program Files\ArkRelay"))
+        check("T19 pkg_deploy: 无 psutil 且 ctypes 失败时 holders() 严格 fail-closed",
+              rt.holders(), ["? process-list-unreadable"])
+        pd._stop_relaunch_helpers()  # 遇到 None 不应抛 TypeError
+
+    # 4. 运行时实测 packaging/switch.py（64 位 HANDLE + 失败返 None + terminate 透传 64 位句柄）
+    sw = _load_standalone_module("t19_switch", three_paths[2])
+    fake_sw = _make_fake_windll(open_ret=0x1_0000_0008)
+    with mock.patch.object(sw.os, "name", "nt"), \
+         mock.patch.object(ctypes, "windll", fake_sw, create=True):
+        check("T19 switch: INVALID_HANDLE_VALUE -> None", sw._iter_relaunch_helpers_ctypes(), None)
+        check("T19 switch: CreateToolhelp32Snapshot/OpenProcess restype == wintypes.HANDLE",
+              (fake_sw.kernel32.CreateToolhelp32Snapshot.restype, fake_sw.kernel32.OpenProcess.restype),
+              (wintypes.HANDLE, wintypes.HANDLE))
+        check("T19 switch: 全量 Win32 原型 argtypes/restype 非空",
+              all(getattr(fake_sw.kernel32, nm).argtypes is not None and getattr(fake_sw.kernel32, nm).restype is not None
+                  for nm in ("CreateToolhelp32Snapshot", "Process32FirstW", "Process32NextW", "OpenProcess",
+                             "TerminateProcess", "WaitForSingleObject", "CloseHandle"))
+              and fake_sw.ntdll.NtQueryInformationProcess.argtypes is not None
+              and fake_sw.ntdll.NtQueryInformationProcess.restype is ctypes.c_long,
+              True)
+        check("T19 switch: _terminate_pid_ctypes 成功且透传 64 位句柄",
+              (sw._terminate_pid_ctypes(9001), fake_sw.kernel32.TerminateProcess.calls[-1][0]),
+              (True, 0x1_0000_0008))
+
+    with mock.patch.dict(sys.modules, {"psutil": None}), \
+         mock.patch.object(sw, "_iter_relaunch_helpers_ctypes", return_value=None):
+        check("T19 switch: 无 psutil 且 ctypes 枚举失败时 end_relaunch_helpers 返回 1",
+              sw.end_relaunch_helpers(), 1)
+
+    # 5. 实测 scripts/mac/winrun.sh 内嵌关机守卫：零 tasklist + 64 位 ctypes 兜底 + 枚举失败 fail-closed 禁关机
+    winrun_txt = (ROOT / "scripts" / "mac" / "winrun.sh").read_text(encoding="utf-8")
+    check("T19 winrun.sh: 零 tasklist 残留且声明 64 位 HANDLE restype",
+          ("tasklist" in winrun_txt.lower(), "CreateToolhelp32Snapshot.restype = _wt.HANDLE" in winrun_txt),
+          (False, True))
+    start_tag = "cat >> \"$TMP.guard\" <<'PYGUARD'\n"
+    idx0 = winrun_txt.index(start_tag) + len(start_tag)
+    idx1 = winrun_txt.index("\nPYGUARD", idx0)
+    guard_lines = [ln[4:] if ln.startswith("    ") else ln for ln in winrun_txt[idx0:idx1].splitlines()]
+    # 截断到 runpy.run_path( 前，测试完整 _guard_list_names + fail-closed 判定逻辑
+    cut = next(i for i, ln in enumerate(guard_lines) if "runpy.run_path(" in ln)
+    guard_code = "\n".join(guard_lines[:cut] + ["    _ran = True"])
+
+    # 5a. psutil.process_iter 抛异常 -> 必须 fail-closed 拒绝关机（_rc=5）
+    ns_err = {"os": os, "_rc": 0, "_ran": False}
+    with mock.patch.object(winproc.psutil, "process_iter", side_effect=OSError("snapshot failed")):
+        exec(guard_code, ns_err)
+    check("T19 winrun.sh: psutil 枚举抛异常时 fail-closed 拒绝关机",
+          (ns_err["_rc"], ns_err["_ran"], bool(ns_err["_refuse"])),
+          (5, False, True))
+
+    # 5b. 无 psutil 且 64 位 ctypes 返回 INVALID_HANDLE_VALUE -> 必须 fail-closed 拒绝关机（_rc=5）
+    fake_wr = _make_fake_windll()
+    ns_ct = {"os": types.SimpleNamespace(name="nt", path=os.path), "_rc": 0, "_ran": False}
+    with mock.patch.dict(sys.modules, {"psutil": None}), \
+         mock.patch.object(ctypes, "windll", fake_wr, create=True):
+        exec(guard_code, ns_ct)
+    check("T19 winrun.sh: 无 psutil 且 INVALID_HANDLE_VALUE 时 fail-closed 拒绝关机",
+          (ns_ct["_rc"], ns_ct["_ran"], fake_wr.kernel32.CreateToolhelp32Snapshot.restype),
+          (5, False, wintypes.HANDLE))
+
+
 if __name__ == "__main__":
     sys.exit(run_parts([
         _part_winproc_states_and_fail_closed,
@@ -347,4 +641,6 @@ if __name__ == "__main__":
         _part_winproc_terminate_and_tree,
         _part_winproc_io_bytes,
         _part_procwatch_snapshot_no_wmi,
+        _part_t18_procwatch_transient_unknown_recovery,
+        _part_t19_win32_ctypes_64bit_and_fail_closed,
     ]))

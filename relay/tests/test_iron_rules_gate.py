@@ -19,7 +19,7 @@
 - G6 (D213 私有工具禁加密)：跨 3 私有仓（maa-automation / ark-remote / transit-app）零 Keystore/Tink/AEAD/Fernet。
 - G7 (Batch 3A 原生 winproc / 去 WMI COM / 零无超时 subprocess)：全仓生产代码零 WbemScripting/winmgmts/Win32_Process、
   断言 procwatch.ShutdownGuardWatch 与 EvtSubscribe 完好存在、全仓零缺 timeout= 的 subprocess 调用、
-  全仓零裸 tasklist/taskkill 调用（仅显式白名单豁免 echofarm._kill_on_desktop 的 Session 1 bat 文本）。
+  全仓（含 scripts/mac/）零裸 tasklist/taskkill 调用（仅显式白名单豁免 echofarm._kill_on_desktop 的 Session 1 bat 文本）。
 """
 from __future__ import annotations
 
@@ -1240,6 +1240,12 @@ _G6_CRYPTO_RE = re.compile(
     r"cryptography\.fernet|\bFernet\b|Crypto\.Cipher|nacl\.secret|"
     r"SecItemAdd|kSecClassGenericPassword|\bTink\b|\bAEAD\b)"
 )
+# 按「仓名/相对路径 -> 精准行特征」豁免兄弟仓自身 D213 禁加密单测里的禁用词表定义行（严禁整文件/目录豁免）
+_G6_GUARD_LINE_MARKERS: dict[str, tuple[str, ...]] = {
+    "ark-remote/Tests/ArkRemoteTests/CmdDualWriteTests.swift": (
+        'for forbidden in ["import CryptoKit", "import CommonCrypto", "import Security", "SecItem", "AES.GCM"]',
+    ),
+}
 
 
 def _part_g6_d213_no_crypto_private_repos():
@@ -1273,9 +1279,13 @@ def _part_g6_d213_no_crypto_private_repos():
                     txt = p.read_text(encoding="utf-8", errors="ignore")
                 except OSError:
                     continue
+                rel_key = f"{repo.name}/{p.relative_to(repo).as_posix()}"
+                guard_markers = _G6_GUARD_LINE_MARKERS.get(rel_key, ())
                 for idx, ln in enumerate(txt.splitlines(), 1):
+                    if guard_markers and any(mk in ln for mk in guard_markers):
+                        continue
                     if m := _G6_CRYPTO_RE.search(ln):
-                        hits.append(f"{repo.name}/{p.relative_to(repo).as_posix()}:{idx}: {m.group(0)}")
+                        hits.append(f"{rel_key}:{idx}: {m.group(0)}")
     check("G6 D213: 私有工具仓零 Keystore/Tink/AEAD/Fernet 加密防护", hits, [])
 
 
@@ -1356,7 +1366,7 @@ def _g7_is_exec_call(call: ast.Call, mod_names: set[str], fn_names: set[str]) ->
     return False
 
 
-def _g7_scan_file(rel: str, path: Path, hits: dict[str, list[str]]) -> None:
+def _g7_scan_file(rel: str, path: Path, hits: dict[str, list[str]], *, check_timeout: bool = True) -> None:
     """对单个生产 Python 文件执行 Batch 3A 四项 AST 检查（WMI / timeout / tasklist+taskkill）。"""
     src = path.read_text(encoding="utf-8", errors="replace")
     try:
@@ -1397,16 +1407,17 @@ def _g7_scan_file(rel: str, path: Path, hits: dict[str, list[str]]) -> None:
 
         # 2. subprocess.{run,check_output,call,check_call} 必须显式传非 None 的 timeout=
         if isinstance(node, ast.Call):
-            fn = node.func
-            is_subproc = (
-                (isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name)
-                 and fn.value.id in mod_names and fn.attr in _G7_SUBPROC_FNS)
-                or (isinstance(fn, ast.Name) and fn.id in fn_names)
-            )
-            if is_subproc:
-                to_kw = next((kw for kw in node.keywords if kw.arg == "timeout"), None)
-                if to_kw is None or (isinstance(to_kw.value, ast.Constant) and to_kw.value.value is None):
-                    hits["no_timeout"].append(f"{rel}:{ln}: subprocess call 缺少有效 timeout=")
+            if check_timeout:
+                fn = node.func
+                is_subproc = (
+                    (isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name)
+                     and fn.value.id in mod_names and fn.attr in _G7_SUBPROC_FNS)
+                    or (isinstance(fn, ast.Name) and fn.id in fn_names)
+                )
+                if is_subproc:
+                    to_kw = next((kw for kw in node.keywords if kw.arg == "timeout"), None)
+                    if to_kw is None or (isinstance(to_kw.value, ast.Constant) and to_kw.value.value is None):
+                        hits["no_timeout"].append(f"{rel}:{ln}: subprocess call 缺少有效 timeout=")
 
             # 3a. 任何命令执行调用严禁传入 tasklist/taskkill（全仓无例外）
             if _g7_is_exec_call(node, mod_names, fn_names):
@@ -1465,7 +1476,7 @@ def _g7_check_preserved_guards(root: Path) -> None:
 
 
 def _part_g7_batch3a_winproc_and_timeouts():
-    """G7：Batch 3A AST 硬门禁——零 WMI COM、保留 EvtSubscribe 关机卫兵、全量 subprocess timeout=、零裸 tasklist/taskkill。"""
+    """G7：Batch 3A AST 硬门禁——零 WMI COM、保留 EvtSubscribe 关机卫兵、全量 subprocess timeout=、全仓（含 scripts/mac/）零裸 tasklist/taskkill。"""
     root = _gate_root()
     hits: dict[str, list[str]] = {"wmi": [], "no_timeout": [], "bare_tk": []}
     prod_files = _g7_iter_prod_py(root)
@@ -1473,7 +1484,19 @@ def _part_g7_batch3a_winproc_and_timeouts():
     for rel, path in prod_files:
         _g7_scan_file(rel, path, hits)
 
-    # 同步检查 scripts/ 下非 Python 脚本不含 WbemScripting / winmgmts
+    # 同步覆盖 scripts/mac/ 生产 Python 文件（严禁 WMI COM 与裸 tasklist/taskkill）
+    mac_dir = root / "scripts" / "mac"
+    if mac_dir.is_dir():
+        for cur_dir, dirs, files in os.walk(mac_dir):
+            dirs[:] = [d for d in dirs if d not in _G7_SKIP_DIRS and not d.startswith(".venv")]
+            for fn in sorted(files):
+                if not fn.endswith(".py"):
+                    continue
+                p = Path(cur_dir) / fn
+                _g7_scan_file(p.relative_to(root).as_posix(), p, hits, check_timeout=False)
+
+    # 同步检查 scripts/ 下非 Python 脚本不含 WbemScripting / winmgmts，
+    # 且 scripts/mac/ 与 scripts/windows/ 生产脚本零裸 tasklist / taskkill（含内嵌 heredoc）
     scripts_dir = root / "scripts"
     if scripts_dir.is_dir():
         for cur_dir, dirs, files in os.walk(scripts_dir):
@@ -1483,17 +1506,20 @@ def _part_g7_batch3a_winproc_and_timeouts():
                 if p.suffix not in {".sh", ".ps1", ".cmd", ".bat"}:
                     continue
                 rel = p.relative_to(root).as_posix()
+                check_shell_tk = rel.startswith(("scripts/mac/", "scripts/windows/"))
                 for idx, raw in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
                     st = raw.strip()
                     if not st or st.startswith("#") or st.lower().startswith("rem "):
                         continue
                     if re.search(r"(?i)(WbemScripting|winmgmts)", raw):
                         hits["wmi"].append(f"{rel}:{idx}: {st[:80]}")
+                    if check_shell_tk and _G7_TK_ANY_RE.search(raw):
+                        hits["bare_tk"].append(f"{rel}:{idx}: {st[:80]}")
 
     check("G7 AST: 全仓生产代码零 WbemScripting / winmgmts / Win32_Process", hits["wmi"], [])
     check("G7 AST: relay/ + packaging/ + scripts/windows/ 零缺 timeout= 的 subprocess 调用",
           hits["no_timeout"], [])
-    check("G7 AST: 全仓生产代码零裸 tasklist / taskkill 调用（仅显式白名单 echofarm._kill_on_desktop）",
+    check("G7 AST: 全仓生产代码（含 scripts/mac/）零裸 tasklist / taskkill 调用（仅显式白名单 echofarm._kill_on_desktop）",
           hits["bare_tk"], [])
     _g7_check_preserved_guards(root)
 

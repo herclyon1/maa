@@ -278,8 +278,34 @@ def start_watchdog() -> int:
     return 1
 
 
-def _iter_relaunch_helpers_ctypes() -> "list[int]":
-    """标准库 Win32 ctypes 兜底：无 psutil 时通过 Toolhelp32 + NtQueryInformationProcess 查 pythonw.exe 助手 PID。"""
+def _bind_win32_proc_apis(k32, ntdll=None) -> None:
+    """显式声明 64 位安全 Win32 ctypes 原型（防止默认 32 位 c_int 截断 HANDLE 或漏判 INVALID_HANDLE_VALUE）。"""
+    import ctypes  # noqa: PLC0415
+    from ctypes import wintypes  # noqa: PLC0415
+
+    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+    k32.Process32FirstW.restype = wintypes.BOOL
+    k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+    k32.Process32NextW.restype = wintypes.BOOL
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k32.TerminateProcess.restype = wintypes.BOOL
+    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k32.WaitForSingleObject.restype = wintypes.DWORD
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    if ntdll is not None:
+        ntdll.NtQueryInformationProcess.argtypes = [
+            wintypes.HANDLE, wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG),
+        ]
+        ntdll.NtQueryInformationProcess.restype = ctypes.c_long
+
+
+def _iter_relaunch_helpers_ctypes() -> "list[int] | None":
+    """标准库 Win32 ctypes 兜底：无 psutil 时通过 Toolhelp32 + NtQueryInformationProcess 查 pythonw.exe 助手 PID；失败返回 None。"""
     if os.name != "nt":
         return []
     import ctypes  # noqa: PLC0415
@@ -303,42 +329,46 @@ def _iter_relaunch_helpers_ctypes() -> "list[int]":
         _fields_ = [
             ("Length", wintypes.USHORT),
             ("MaximumLength", wintypes.USHORT),
-            ("Buffer", wintypes.LPWSTR),
+            ("Buffer", ctypes.c_void_p),
         ]
 
-    k32 = ctypes.windll.kernel32
-    ntdll = ctypes.windll.ntdll
-    snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
-    if snap == wintypes.HANDLE(-1).value:
-        return []
-    found: list[int] = []
     try:
-        pe = _PROCESSENTRY32W()
-        pe.dwSize = ctypes.sizeof(pe)
-        if not k32.Process32FirstW(snap, ctypes.byref(pe)):
-            return []
-        while True:
-            if pe.szExeFile.lower() == "pythonw.exe":
-                pid = int(pe.th32ProcessID)
-                h = k32.OpenProcess(0x1000, False, pid)
-                if h:
-                    try:
-                        ret_len = wintypes.ULONG(0)
-                        ntdll.NtQueryInformationProcess(h, 60, None, 0, ctypes.byref(ret_len))
-                        if ret_len.value > 0:
-                            buf = ctypes.create_string_buffer(ret_len.value)
-                            if ntdll.NtQueryInformationProcess(h, 60, buf, ret_len.value, ctypes.byref(ret_len)) == 0:
-                                us = _UNICODE_STRING.from_buffer(buf)
-                                cmdline = ctypes.wstring_at(us.Buffer, us.Length // 2) if us.Buffer and us.Length else ""
-                                if fnmatch.fnmatchcase(cmdline.lower(), HELPER_LIKE.lower()):
-                                    found.append(pid)
-                    finally:
-                        k32.CloseHandle(h)
-            if not k32.Process32NextW(snap, ctypes.byref(pe)):
-                break
-    finally:
-        k32.CloseHandle(snap)
-    return found
+        k32 = ctypes.windll.kernel32
+        ntdll = ctypes.windll.ntdll
+        _bind_win32_proc_apis(k32, ntdll)
+        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if not snap or snap == wintypes.HANDLE(-1).value:
+            return None
+        found: list[int] = []
+        try:
+            pe = _PROCESSENTRY32W()
+            pe.dwSize = ctypes.sizeof(pe)
+            if not k32.Process32FirstW(snap, ctypes.byref(pe)):
+                return None
+            while True:
+                if pe.szExeFile.lower() == "pythonw.exe":
+                    pid = int(pe.th32ProcessID)
+                    h = k32.OpenProcess(0x1000, False, pid)
+                    if h:
+                        try:
+                            ret_len = wintypes.ULONG(0)
+                            ntdll.NtQueryInformationProcess(h, 60, None, 0, ctypes.byref(ret_len))
+                            if ret_len.value > 0:
+                                buf = ctypes.create_string_buffer(ret_len.value)
+                                if ntdll.NtQueryInformationProcess(h, 60, buf, ret_len.value, ctypes.byref(ret_len)) == 0:
+                                    us = _UNICODE_STRING.from_buffer(buf)
+                                    cmdline = ctypes.wstring_at(us.Buffer, us.Length // 2) if us.Buffer and us.Length else ""
+                                    if fnmatch.fnmatchcase(cmdline.lower(), HELPER_LIKE.lower()):
+                                        found.append(pid)
+                        finally:
+                            k32.CloseHandle(h)
+                if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                    break
+        finally:
+            k32.CloseHandle(snap)
+        return found
+    except Exception:  # noqa: BLE001 - Win32 枚举异常返回 None
+        return None
 
 
 def _terminate_pid_ctypes(pid: int) -> bool:
@@ -347,6 +377,7 @@ def _terminate_pid_ctypes(pid: int) -> bool:
         return False
     import ctypes  # noqa: PLC0415
     k32 = ctypes.windll.kernel32
+    _bind_win32_proc_apis(k32)
     h = k32.OpenProcess(0x0001 | 0x00100000, False, int(pid))
     if not h:
         return False
@@ -365,7 +396,11 @@ def end_relaunch_helpers() -> int:
     try:
         import psutil  # noqa: PLC0415
     except ImportError:
-        for pid in _iter_relaunch_helpers_ctypes():
+        pids = _iter_relaunch_helpers_ctypes()
+        if pids is None:
+            print("end_relaunch_helpers ctypes scan error")
+            return 1
+        for pid in pids:
             if _terminate_pid_ctypes(pid):
                 print(f"helper ended: {pid}")
         return 0

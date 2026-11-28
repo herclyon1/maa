@@ -189,17 +189,22 @@ class _SnapshotSource:
     每次创建时先抓一份初始基线快照；之后每隔 interval 秒对比一次目标进程集合
     (pid, 小写进程名, create_time)，一旦出现新进程或目标变化立即返回 "event" 唤醒主循环；
     若某次快照返回 ProcState.UNKNOWN（fail-closed），立即上报 ("done", ...) 触发退避与告警。
+
+    事件严格拆分：
+    - outer_stop：整条 proc-watch 线程停机事件，仅由 _ProcessWatch.stopping() 触发；
+    - self._cancelled：单轮订阅取消事件，cancel() 只置位本轮事件，绝不置位 outer_stop。
     """
 
     def __init__(
         self,
-        stop: threading.Event,
+        outer_stop: threading.Event,
         *,
         snapshot_fn=None,
         targets: "tuple[str, ...]" = WATCH_TARGETS,
         interval: float = POLL_INTERVAL_SECONDS,
     ) -> None:
-        self._stop = stop
+        self._outer_stop = outer_stop
+        self._cancelled = threading.Event()
         self._snapshot_fn = snapshot_fn or winproc.snapshot
         self._targets = {t.lower() for t in targets if t}
         self._interval = max(0.01, float(interval))
@@ -217,11 +222,31 @@ class _SnapshotSource:
                 out.add((int(p.pid), low, float(p.create_time)))
         return out
 
-    def wait(self):
-        """阻塞等待直到：① 收到停止信号 -> "stop"；② 发现新目标进程 -> "event"；③ 快照失败 -> ("done", ...)。"""
+    def _wait_interval(self) -> "str | None":
+        """按轮询间隔等待：外层停机立刻返回 'stop'，本轮取消返回 'cancelled'，到期返回 None。"""
+        if self._outer_stop.is_set():
+            return "stop"
+        if self._cancelled.is_set():
+            return "cancelled"
+        # 分段等待（上限 0.2s）：既保证外层停机零延迟唤醒，也保证并发调用单轮 cancel() 能及时退出当前轮次。
+        deadline = time.monotonic() + self._interval
         while True:
-            if self._stop.wait(self._interval):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            if self._outer_stop.wait(min(left, 0.2)):
                 return "stop"
+            if self._cancelled.is_set():
+                return "cancelled"
+
+    def wait(self):
+        """阻塞等待直到：① 外层停机 -> 'stop'；② 本轮取消/快照失败 -> ('done', ...)；③ 发现新目标进程 -> 'event'。"""
+        while True:
+            stop_kind = self._wait_interval()
+            if stop_kind == "stop":
+                return "stop"
+            if stop_kind == "cancelled":
+                return "done", ("本轮程序启动通知已取消", "snapshot source cancelled")
             state, rows = self._snapshot_fn()
             if state is winproc.ProcState.UNKNOWN:
                 return "done", ("读取系统程序列表失败", "winproc.snapshot returned ProcState.UNKNOWN")
@@ -232,8 +257,8 @@ class _SnapshotSource:
                 return "event"
 
     def cancel(self) -> None:
-        """停止监听源（幂等、无 COM 句柄、永不抛异常）。"""
-        self._stop.set()
+        """仅置位本轮订阅取消事件，绝不置位外层 outer_stop（幂等、无 COM 句柄、永不抛异常）。"""
+        self._cancelled.set()
 
 
 # 沿用 ark.service 日志名，与主循环、上机核对 #59 和既有日志查询口径保持一致。
@@ -471,11 +496,13 @@ def _start_process_watch(evt, alive: dict, log, *, snapshot_fn=None,
     if state is winproc.ProcState.UNKNOWN:
         return False
 
-    stop = threading.Event()
+    # 外层整线程停机事件：仅在 stopping() 时通过 wake 置位；单轮 _SnapshotSource.cancel() 绝不触碰它，
+    # 防止遇到 1 次瞬态 UNKNOWN 后误置位停机事件导致重连假恢复并永久退出监听线程。
+    outer_stop = threading.Event()
     watch = _ProcessWatch(
         evt, alive, log,
-        lambda: _SnapshotSource(stop, snapshot_fn=snap, interval=interval),
-        wake=stop.set,
+        lambda: _SnapshotSource(outer_stop, snapshot_fn=snap, interval=interval),
+        wake=outer_stop.set,
     )
     alive["watch"] = watch      # automas_keeper.stopping() 通过这里取消监听并回收线程
 

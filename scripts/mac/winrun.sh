@@ -394,32 +394,93 @@ try:
 GUARD
   if [ "$PY_IS_SHUTDOWN" = 1 ] && [ -z "${ARK_SHUTDOWN_OVERRIDE:-}" ]; then
     cat >> "$TMP.guard" <<'PYGUARD'
-    import datetime as _dt, json as _json, subprocess as _sp
+    import datetime as _dt, json as _json
     _busy_want = {"maa.exe", "maaend.exe", "endfield.exe", "ok-ww.exe", "client-win64-shipping.exe", "dnplayer.exe"}
+    def _guard_list_names():
+        try:
+            import psutil as _psutil
+        except ImportError:
+            _psutil = None
+        if _psutil is not None:
+            _out = []
+            for _p in _psutil.process_iter(attrs=("name",)):
+                try:
+                    _nm = str((_p.info or {}).get("name") or "")
+                    if _nm:
+                        _out.append(_nm)
+                except (_psutil.NoSuchProcess, _psutil.ZombieProcess):
+                    continue
+            return _out
+        if os.name != "nt":
+            return None
+        import ctypes as _ct
+        from ctypes import wintypes as _wt
+        class _PE32W(_ct.Structure):
+            _fields_ = [
+                ("dwSize", _wt.DWORD),
+                ("cntUsage", _wt.DWORD),
+                ("th32ProcessID", _wt.DWORD),
+                ("th32DefaultHeapID", _ct.c_void_p),
+                ("th32ModuleID", _wt.DWORD),
+                ("cntThreads", _wt.DWORD),
+                ("th32ParentProcessID", _wt.DWORD),
+                ("pcPriClassBase", _ct.c_long),
+                ("dwFlags", _wt.DWORD),
+                ("szExeFile", _wt.WCHAR * 260),
+            ]
+        _k32 = _ct.windll.kernel32
+        _k32.CreateToolhelp32Snapshot.argtypes = [_wt.DWORD, _wt.DWORD]
+        _k32.CreateToolhelp32Snapshot.restype = _wt.HANDLE
+        _k32.Process32FirstW.argtypes = [_wt.HANDLE, _ct.c_void_p]
+        _k32.Process32FirstW.restype = _wt.BOOL
+        _k32.Process32NextW.argtypes = [_wt.HANDLE, _ct.c_void_p]
+        _k32.Process32NextW.restype = _wt.BOOL
+        _k32.CloseHandle.argtypes = [_wt.HANDLE]
+        _k32.CloseHandle.restype = _wt.BOOL
+        _snap = _k32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if not _snap or _snap == _wt.HANDLE(-1).value:
+            return None
+        _names = []
+        try:
+            _pe = _PE32W()
+            _pe.dwSize = _ct.sizeof(_pe)
+            if not _k32.Process32FirstW(_snap, _ct.byref(_pe)):
+                return None
+            while True:
+                if _pe.szExeFile:
+                    _names.append(str(_pe.szExeFile))
+                if not _k32.Process32NextW(_snap, _ct.byref(_pe)):
+                    break
+        finally:
+            _k32.CloseHandle(_snap)
+        return _names
     _refuse = ""
     try:
-        _tl = _sp.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=10)
-        _hits = sorted({ln.split(",", 1)[0].strip().strip('"') for ln in (_tl.stdout or "").splitlines()
-                        if ln.strip() and ln.split(",", 1)[0].strip().strip('"').lower() in _busy_want})
-        if _hits:
-            _refuse = "任务在跑: " + ", ".join(_hits)
+        _all_names = _guard_list_names()
+        if not _all_names:
+            _refuse = "进程表不可读（fail-closed 按有游戏在跑禁止关机）"
         else:
-            _sf = r"C:\ProgramData\ark-relay\state\state.json"
-            if os.path.exists(_sf):
-                _st = _json.loads(open(_sf, encoding="utf-8").read())
-                _ah = (_st.get("modes") or {}).get("alarm_hold") if isinstance(_st, dict) else None
-                if _ah is not None:
-                    if not isinstance(_ah, dict) or not str(_ah.get("until") or "").strip():
-                        _refuse = "故障留机锁状态损坏(缺少 until)"
-                    else:
-                        _u = _dt.datetime.fromisoformat(str(_ah["until"]).strip())
-                        _bj = _dt.timezone(_dt.timedelta(hours=8))
-                        _u = _u.replace(tzinfo=_bj) if _u.tzinfo is None else _u.astimezone(_bj)
-                        if _dt.datetime.now(_bj) < _u:
-                            _why = str(_ah.get("reason") or "有未修完的故障报警")
-                            _refuse = f"故障留机锁生效至 {_u.strftime('%Y-%m-%d %H:%M')} ({_why})"
+            _hits = sorted({_nm for _nm in _all_names if _nm.lower() in _busy_want})
+            if _hits:
+                _refuse = "任务在跑: " + ", ".join(_hits)
+            else:
+                _sf = r"C:\ProgramData\ark-relay\state\state.json"
+                if os.path.exists(_sf):
+                    with open(_sf, encoding="utf-8") as _fh:
+                        _st = _json.loads(_fh.read())
+                    _ah = (_st.get("modes") or {}).get("alarm_hold") if isinstance(_st, dict) else None
+                    if _ah is not None:
+                        if not isinstance(_ah, dict) or not str(_ah.get("until") or "").strip():
+                            _refuse = "故障留机锁状态损坏(缺少 until)"
+                        else:
+                            _u = _dt.datetime.fromisoformat(str(_ah["until"]).strip())
+                            _bj = _dt.timezone(_dt.timedelta(hours=8))
+                            _u = _u.replace(tzinfo=_bj) if _u.tzinfo is None else _u.astimezone(_bj)
+                            if _dt.datetime.now(_bj) < _u:
+                                _why = str(_ah.get("reason") or "有未修完的故障报警")
+                                _refuse = f"故障留机锁生效至 {_u.strftime('%Y-%m-%d %H:%M')} ({_why})"
     except Exception as _gexc:
-        _refuse = f"状态文件读不出或损坏: {type(_gexc).__name__}: {_gexc}"
+        _refuse = f"关机前检查失败（按有游戏在跑或状态异常禁止关机）: {type(_gexc).__name__}: {_gexc}"
     if _refuse:
         print("WINPS_REFUSED: " + _refuse, flush=True)
         _rc = 5

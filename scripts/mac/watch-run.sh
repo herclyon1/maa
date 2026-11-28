@@ -88,10 +88,10 @@ while true; do
     fi
   done <<< "$out"
 
-  # Same list as BUSY_PROCS in relay/ark_relay/core/config.py; test_procnames.py pins
-  # them together. This had three names, so a solo Wuthering Waves run read as
-  # IDLE the whole way through and was called finished after six minutes.
-  busy=$(remote 'tasklist /NH | findstr /i "MAA.exe MaaEnd.exe Endfield.exe Client-Win64-Shipping.exe ok-ww.exe dnplayer.exe" >nul 2>&1 && echo RUN || echo IDLE')
+  # Same list as BUSY_PROCS in relay/ark_relay/core/config.py; test_host.py pins
+  # them together. Walk ArkRelay\runtime\python (psutil) for exact full process names
+  # without 25-column truncation (Client-Win64-Shipping.exe); unreadable -> fail-closed (not IDLE).
+  busy=$(remote "\"$PY_EXE\" -X utf8 -c \"import psutil,sys; want={n.lower() for n in sys.argv[1:]}; print('RUN' if any((p.info.get('name') or '').lower() in want for p in psutil.process_iter(['name'])) else 'IDLE')\" MAA.exe MaaEnd.exe Endfield.exe Client-Win64-Shipping.exe ok-ww.exe dnplayer.exe")
   if [ "$busy" = "IDLE" ] && [ -n "$seen" ]; then
     idle=$((idle + 1))
     if [ "$idle" -ge 3 ]; then

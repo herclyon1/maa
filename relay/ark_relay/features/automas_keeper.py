@@ -577,7 +577,7 @@ Two of the four things that can wake the loop live here: the backend dying,
         # with True - the loop then trusted a listener that was down.
         self.wmi_alive = {"ok": True}
         if procwatch._start_process_watch(self.proc_evt, self.wmi_alive, log):
-            log.info("已订阅进程启动事件（WMI 内核 trace），AUTO-MAS 一启动立即挂句柄")
+            log.info("已启动 Win32 进程快照监听（无 WMI），AUTO-MAS 一启动立即挂句柄")
         else:
             self.wmi_alive["ok"] = False
             log.warning("系统的程序启动通知用不了，AUTO-MAS 在不在改为每 %d 秒查一次",

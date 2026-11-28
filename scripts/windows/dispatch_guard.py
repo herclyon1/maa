@@ -87,6 +87,36 @@ def _is_okww_cmdline(cmdline: str) -> bool:
     return OKWW_CMD_SUB in str(cmdline or "").replace("/", "\\").lower()
 
 
+def _bind_win32_proc_apis(k32, ntdll=None) -> None:
+    """显式声明 64 位安全 Win32 ctypes 原型（防止默认 32 位 c_int 截断 HANDLE 或漏判 INVALID_HANDLE_VALUE）。"""
+    import ctypes  # noqa: PLC0415
+    from ctypes import wintypes  # noqa: PLC0415
+
+    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+    k32.Process32FirstW.restype = wintypes.BOOL
+    k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+    k32.Process32NextW.restype = wintypes.BOOL
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    k32.GetProcessTimes.restype = wintypes.BOOL
+    k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k32.TerminateProcess.restype = wintypes.BOOL
+    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k32.WaitForSingleObject.restype = wintypes.DWORD
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    if ntdll is not None:
+        ntdll.NtQueryInformationProcess.argtypes = [
+            wintypes.HANDLE, wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG),
+        ]
+        ntdll.NtQueryInformationProcess.restype = ctypes.c_long
+
+
 def _ctypes_list_procs() -> "list[tuple[int, str, str, float, int]] | None":
     """标准库 Win32 ctypes 兜底：裸系统 Python 无 psutil 时枚举 (pid, name, cmdline, create_time, ppid)。"""
     if os.name != "nt":
@@ -112,54 +142,58 @@ def _ctypes_list_procs() -> "list[tuple[int, str, str, float, int]] | None":
         _fields_ = [
             ("Length", wintypes.USHORT),
             ("MaximumLength", wintypes.USHORT),
-            ("Buffer", wintypes.LPWSTR),
+            ("Buffer", ctypes.c_void_p),
         ]
 
     class _FILETIME(ctypes.Structure):
         _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
 
-    k32 = ctypes.windll.kernel32
-    ntdll = ctypes.windll.ntdll
-    snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
-    if snap == wintypes.HANDLE(-1).value:
-        return None
-    rows: list[tuple[int, str, str, float, int]] = []
     try:
-        pe = _PROCESSENTRY32W()
-        pe.dwSize = ctypes.sizeof(pe)
-        if not k32.Process32FirstW(snap, ctypes.byref(pe)):
+        k32 = ctypes.windll.kernel32
+        ntdll = ctypes.windll.ntdll
+        _bind_win32_proc_apis(k32, ntdll)
+        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if not snap or snap == wintypes.HANDLE(-1).value:
             return None
-        while True:
-            pid = int(pe.th32ProcessID)
-            ppid = int(pe.th32ParentProcessID)
-            name = str(pe.szExeFile or "")
-            cmdline = ""
-            ctime = 0.0
-            h = k32.OpenProcess(0x1000, False, pid)
-            if h:
-                try:
-                    ct, et, kt, ut = _FILETIME(), _FILETIME(), _FILETIME(), _FILETIME()
-                    if k32.GetProcessTimes(h, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
-                        ft100 = (ct.dwHighDateTime << 32) | ct.dwLowDateTime
-                        # FILETIME (1601-01-01 起百纳秒) 转 Unix 秒
-                        ctime = max(0.0, (ft100 - 116444736000000000) / 10_000_000.0)
-                    if name.lower() in OKWW_PY_HOSTS:
-                        ret_len = wintypes.ULONG(0)
-                        ntdll.NtQueryInformationProcess(h, 60, None, 0, ctypes.byref(ret_len))
-                        if ret_len.value > 0:
-                            buf = ctypes.create_string_buffer(ret_len.value)
-                            if ntdll.NtQueryInformationProcess(h, 60, buf, ret_len.value, ctypes.byref(ret_len)) == 0:
-                                us = _UNICODE_STRING.from_buffer(buf)
-                                if us.Buffer and us.Length:
-                                    cmdline = ctypes.wstring_at(us.Buffer, us.Length // 2)
-                finally:
-                    k32.CloseHandle(h)
-            rows.append((pid, name, cmdline, ctime, ppid))
-            if not k32.Process32NextW(snap, ctypes.byref(pe)):
-                break
-    finally:
-        k32.CloseHandle(snap)
-    return rows
+        rows: list[tuple[int, str, str, float, int]] = []
+        try:
+            pe = _PROCESSENTRY32W()
+            pe.dwSize = ctypes.sizeof(pe)
+            if not k32.Process32FirstW(snap, ctypes.byref(pe)):
+                return None
+            while True:
+                pid = int(pe.th32ProcessID)
+                ppid = int(pe.th32ParentProcessID)
+                name = str(pe.szExeFile or "")
+                cmdline = ""
+                ctime = 0.0
+                h = k32.OpenProcess(0x1000, False, pid)
+                if h:
+                    try:
+                        ct, et, kt, ut = _FILETIME(), _FILETIME(), _FILETIME(), _FILETIME()
+                        if k32.GetProcessTimes(h, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
+                            ft100 = (ct.dwHighDateTime << 32) | ct.dwLowDateTime
+                            # FILETIME (1601-01-01 起百纳秒) 转 Unix 秒
+                            ctime = max(0.0, (ft100 - 116444736000000000) / 10_000_000.0)
+                        if name.lower() in OKWW_PY_HOSTS:
+                            ret_len = wintypes.ULONG(0)
+                            ntdll.NtQueryInformationProcess(h, 60, None, 0, ctypes.byref(ret_len))
+                            if ret_len.value > 0:
+                                buf = ctypes.create_string_buffer(ret_len.value)
+                                if ntdll.NtQueryInformationProcess(h, 60, buf, ret_len.value, ctypes.byref(ret_len)) == 0:
+                                    us = _UNICODE_STRING.from_buffer(buf)
+                                    if us.Buffer and us.Length:
+                                        cmdline = ctypes.wstring_at(us.Buffer, us.Length // 2)
+                    finally:
+                        k32.CloseHandle(h)
+                rows.append((pid, name, cmdline, ctime, ppid))
+                if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                    break
+        finally:
+            k32.CloseHandle(snap)
+        return rows
+    except Exception:  # noqa: BLE001 - Win32 枚举异常时返回 None（fail-closed）
+        return None
 
 
 def _list_procs() -> "list[tuple[int, str, str, float]] | None":
@@ -208,6 +242,7 @@ def _ctypes_kill_tree(root_pids: "list[int]") -> None:
             stack.append(ch)
         order.append(cur)
     k32 = ctypes.windll.kernel32
+    _bind_win32_proc_apis(k32)
     # 先子后父结束
     for pid in reversed(order):
         h = k32.OpenProcess(0x0001 | 0x00100000, False, int(pid))
