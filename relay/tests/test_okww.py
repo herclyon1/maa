@@ -5922,20 +5922,23 @@ def _part_okww_overlay_main():
     check("ours run(self) vs upstream run(self, retries=3): not bound", applied, [])
     check("listed as skipped, naming the parameter", len(why) == 1 and "参数变了" in why[0] and "retries" in why[0], True)
     check("upstream's own run left in place", Up2().run(2), "upstream 2")
-    applied, _ = gate("run", lambda self, *a, **kw: "wrapper")
-    check("a (self, *a, **kw) wrapper is bound", applied, ["Up2.run"])
+    applied, _ = gate("run", lambda self, retries: "required")
+    check("ours requiring what upstream leaves optional is not bound", applied, [])
     applied, _ = gate("run", lambda self, retries=3: "same")
     check("the same shape is bound", applied, ["Up2.run"])
+    applied, _ = gate("run", lambda self, *a, **kw: "wrapper")
+    check("a (self, *a, **kw) wrapper is bound", applied, ["Up2.run"])
     applied, why = gate("pick", lambda self, b, *, near=None: "renamed")
     check("a renamed parameter (box -> b) is not bound: callers may pass box=", applied, [])
     applied, why = gate("pick", lambda self, box: "no near")
     check("a dropped keyword-only parameter is not bound", applied, [])
     applied, why = gate("pick", lambda self, box, extra, *, near=None: "needs more")
     check("ours requiring a parameter upstream lacks is not bound", applied, [])
-    applied, _ = gate("run", lambda self, retries: "required")
-    check("ours requiring what upstream leaves optional is not bound", applied, [])
-    applied, _ = gate("free", lambda self: "plain")
-    check("upstream *a/**kw constrains nothing (the fakes' shape)", applied, ["Up2.free"])
+    applied, why = gate("free", lambda self: "plain")
+    check("upstream *a/**kw without *a/**kw in ours is not bound", applied, [])
+    check("skipped reason names *a and **kw", len(why) == 1 and "*a" in why[0] and "**kw" in why[0], True)
+    applied, _ = gate("free", lambda self, *a, **kw: "passthrough")
+    check("upstream *a/**kw with *a/**kw in ours is bound", applied, ["Up2.free"])
 
     print("\n[体力读数：数/数 没读到是「没读到」，不是 0]")
     parse = ns["_parse_stamina"]
@@ -8375,6 +8378,22 @@ def _part_okww_contract_probe_and_no_false_alarm():
         exec(compile(nest_src, str(f_nest), "exec"), sc)
 
         base_dict = {m: (lambda self, *a, **k: None) for m in hook_names}
+        # 还原被直接覆盖方法的真实上游签名（不含 *a/**k），使运行期严格签名校验真实生效。
+        for m in (
+            "handle_claim_button", "teleport_to_configured_boss", "teleport_to_configured_boss_and_prepare",
+            "click_configured_boss_level", "click_solo_challenge", "open_daily", "run_additional_tasks",
+            "get_nest_to_go", "run_capture_mode", "run",
+        ):
+            base_dict[m] = lambda self: None
+        base_dict["incr_drop"] = lambda self, dropped: None
+        base_dict["click_on_book_target"] = lambda self, serial_number, total_number, structure=None: None
+        base_dict["combat_nest"] = lambda self, nest: None
+        base_dict["_travel_to_nest_or_skip"] = lambda self, nest: None
+        base_dict["combat_once"] = lambda self, wait_combat_time=200, raise_if_not_found=True, target=False: None
+        base_dict["use_stamina"] = lambda self, once, must_use=0: (True, 0)
+        base_dict["farm_tacet"] = lambda self, daily=False, used_stamina=0, config=None: None
+        base_dict["farm_forgery"] = lambda self, daily=False, used_stamina=0, config=None: None
+        base_dict["farm_simulation"] = lambda self, daily=False, used_stamina=0, config=None: None
         base_dict["get_stamina"] = sig_override.get("BaseWWTask.get_stamina", lambda self: (120, 0, 120))
         base_dict["click_team_challenge"] = sig_override.get("FarmEchoTask.click_team_challenge", lambda self: None)
         for m in drop_on.get("BaseWWTask", ()):
@@ -9056,6 +9075,94 @@ def _part_okww_audit_regressions():
               "DailyTask.claim_daily" in ov.report_line(sha_dir), True)
     finally:
         ov.REPORT, ov.okww_running = real_r2, real_run
+
+    print("\n[7. VC1-v2 回归：运行期 _sig_mismatch 拦截 *args/**kw + 全量清零 .isdigit() 上标 ² 防崩]")
+    from ark_relay.features import weeklyboss
+
+    ns_rt = {}
+    exec(compile(ov.source_text(), "ark_overrides.py", "exec"), ns_rt)
+
+    class _UpStarKw:
+        def with_star(self, *args):
+            return ("up_star", args)
+
+        def with_kw(self, **kw):
+            return ("up_kw", kw)
+
+        def plain(self):
+            return "up_plain"
+
+        def with_opt(self, retries=3):
+            return ("up_opt", retries)
+
+    def _try_override(name, fn, *, contract=None):
+        ns_rt["_applied"].clear()
+        ns_rt["_skipped"].clear()
+        ns_rt["override"](_UpStarKw, name, contract=contract)(fn)
+        return list(ns_rt["_applied"]), list(ns_rt["_skipped"])
+
+    ap_s, sk_s = _try_override("with_star", lambda self: "ours")
+    check("运行期 @override 遇上游 *args：精准跳过记 skipped",
+          (ap_s, len(sk_s) == 1 and "*args" in sk_s[0]["why"]), ([], True))
+    check("上游 with_star 原方法保持原样", _UpStarKw().with_star(1, 2), ("up_star", (1, 2)))
+
+    ap_k, sk_k = _try_override("with_kw", lambda self: "ours")
+    check("运行期 @override 遇上游 **kw：精准跳过记 skipped",
+          (ap_k, len(sk_k) == 1 and "**kw" in sk_k[0]["why"]), ([], True))
+    check("上游 with_kw 原方法保持原样", _UpStarKw().with_kw(a=1), ("up_kw", {"a": 1}))
+
+    ap_cs, sk_cs = _try_override("plain", lambda self, *a: "ours", contract={"params": ("self", "*args")})
+    check("运行期契约期望 *args 但上游删掉 *args：精准跳过记 skipped",
+          (ap_cs, len(sk_cs) == 1 and "缺少可变位置参数" in sk_cs[0]["why"]), ([], True))
+
+    ap_ck, sk_ck = _try_override("plain", lambda self, **kw: "ours", contract={"params": ("self", "**kw")})
+    check("运行期契约期望 **kw 但上游删掉 **kw：精准跳过记 skipped",
+          (ap_ck, len(sk_ck) == 1 and "缺少可变关键字参数" in sk_ck[0]["why"]), ([], True))
+
+    ap_req_s, sk_req_s = _try_override("with_star", lambda self, need, *a: "ours")
+    check("上游 *args 可为空时，覆盖函数强求必传位置参数：拦下记 skipped",
+          (ap_req_s, len(sk_req_s) == 1 and "need" in sk_req_s[0]["why"]), ([], True))
+
+    ap_req_k, sk_req_k = _try_override("with_kw", lambda self, *, need, **kw: "ours")
+    check("上游 **kw 可为空时，覆盖函数强求必传关键字参数：拦下记 skipped",
+          (ap_req_k, len(sk_req_k) == 1 and "need" in sk_req_k[0]["why"]), ([], True))
+
+    ap_wrap, sk_wrap = _try_override("with_opt", lambda self, *a, **kw: "wrap")
+    check("透传包装器 (self, *a, **kw) 覆盖普通上游方法：正常挂载不误伤",
+          (ap_wrap, sk_wrap), (["_UpStarKw.with_opt"], []))
+
+    wb_gate = weeklyboss.WeeklyBossGate(tmpdir("wb-sup-"), None)
+    for bad_idx in ("²", "½", "9" * 5000):
+        ok_wb, msg_wb = wb_gate.configure(index=bad_idx)
+        check(f"WeeklyBossGate.configure(index={bad_idx[:8]!r}) 不崩溃且返回 False",
+              (ok_wb, "不像话" in msg_wb), (False, True))
+
+    check("_parse_denominators(['²', '21']) 不崩溃且过滤上标",
+          ns_rt["_parse_denominators"](["²", "21"]), ("21",))
+    check("_parse_denominators 含上标/分数/超长串不崩溃",
+          ns_rt["_parse_denominators"](["²", "½", "9" * 5000, "24", "36"]), ("24", "36"))
+    check("_parse_stamina(['²', '120/240']) 不崩溃且备用归 0",
+          ns_rt["_parse_stamina"](["²", "120/240"]), (120, 0))
+    tier_boxes = [
+        types.SimpleNamespace(name="²", x=10, y=900, width=20, height=20),
+        types.SimpleNamespace(name="20", x=100, y=900, width=20, height=20),
+    ]
+    check("tier_labels 遇上标 ² 不崩溃并保留合法档位",
+          list(ns_rt["tier_labels"](tier_boxes, 1080).keys()), [20])
+
+    # 同步核对：assemble_source() 与磁盘 ark_overrides.tasks.py 逐字节一致，且 C1 范围零 .isdigit(
+    assembled = ov.assemble_source()
+    check("assemble_source() 与 ark_overrides.tasks.py 逐字节一致",
+          assembled == ov._SOURCE.read_text(encoding="utf-8"), True)
+    c1_files = [
+        Path(ov.__file__),
+        Path(weeklyboss.__file__),
+        Path(wuwa_tables.__file__),
+        ov._SOURCE,
+        *sorted(ov._PARTS_DIR.glob("*.py.txt")),
+    ]
+    leftover_isdigit = [p.name for p in c1_files if ".isdigit(" in p.read_text(encoding="utf-8")]
+    check("C1 范围全量清零 .isdigit()", leftover_isdigit, [])
 
 
 if __name__ == "__main__":

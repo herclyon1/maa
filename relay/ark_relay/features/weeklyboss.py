@@ -14,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ark_relay.core.config import SERVER_TZ, atomic_write_text, okww_root
-from ark_relay.core.wuwa_tables import read_okww_boss_levels, read_okww_int
+from ark_relay.core.wuwa_tables import _to_pos_int, read_okww_boss_levels, read_okww_int
 from ark_relay.features import outcome
 from ark_relay.features.annihilation import DAILY, KEY, WeekGate, master_file, week_key
 
@@ -160,7 +160,7 @@ class WeeklyBossGate(WeekGate):
         s = self._load()
         week = week_key(now or datetime.now(tz=SERVER_TZ))
         return {"名字": str(s.get("name") or ""),
-                "第几个周本": int(s.get("index") or 1),
+                "第几个周本": _to_pos_int(s.get("index")) or 1,
                 "打几次": COUNT,
                 "难度等级": max_boss_level(automas_dir=self.automas_dir),
                 "本周已打": s.get("done_week") == week}
@@ -169,11 +169,12 @@ class WeeklyBossGate(WeekGate):
         s = self._load()
         limit = weekly_boss_count(automas_dir=self.automas_dir)
         if index is not None:
-            if isinstance(index, bool) or not isinstance(index, (int, str)) or not str(index).strip().isdigit():
+            parsed = _to_pos_int(index) if isinstance(index, (int, str)) and not isinstance(index, bool) else None
+            if parsed is None:
                 return False, f"周本序号 {index!r} 不像话（应在 1~{limit}）"
-            if not 1 <= int(index) <= limit:
+            if not 1 <= parsed <= limit:
                 return False, f"周本序号 {index} 不像话（应在 1~{limit}）"
-            s["index"] = int(index)
+            s["index"] = parsed
         self._save(s)
         return True, f"周本：打第 {self.settings()['第几个周本']} 个"
 
@@ -234,7 +235,7 @@ class WeeklyBossGate(WeekGate):
             farm_f = _file(self.automas_dir, FARM)
             farm = _read(farm_f)
             want = {"Teleport to Boss": WEEKLY,
-                    "Which Weekly Boss to Teleport": int(s.get("index") or 1),
+                    "Which Weekly Boss to Teleport": _to_pos_int(s.get("index")) or 1,
                     "Repeat Farm Count": COUNT,
                     "Boss Level": max_boss_level(automas_dir=self.automas_dir)}
             if farm is None:

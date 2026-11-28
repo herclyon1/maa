@@ -29,6 +29,20 @@ def _upstream_nest_top(fn) -> "float | None":
     return top if top is not None and 0.0 < top < 0.6 else None
 
 
+def _parse_pos_int_str(raw) -> "str | None":
+    """把单项安全规范为正整数十进制串；布尔、None、上标字符（如 `²`）、超长串或 `<= 0` 一律返回 None。"""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    s = str(raw).strip()
+    if not s or not s.isdecimal():
+        return None
+    try:
+        val = int(s)
+    except ValueError:
+        return None
+    return str(val) if val > 0 else None
+
+
 def _parse_denominators(raw) -> "tuple[str, ...]":
     """把配置值（列表/元组/集合或逗号分隔文本）规范化为去重后的正整数数字串元组。"""
     if raw is None or isinstance(raw, bool):
@@ -38,10 +52,7 @@ def _parse_denominators(raw) -> "tuple[str, ...]":
     )
     out = []
     for item in items:
-        if isinstance(item, bool):
-            continue
-        s = str(item).strip()
-        if s.isdigit() and int(s) > 0 and s not in out:
+        if (s := _parse_pos_int_str(item)) is not None and s not in out:
             out.append(s)
     return tuple(out)
 
@@ -70,12 +81,10 @@ def _upstream_nest_denominators(fn, cls=None) -> "tuple[str, ...]":
             vals = []
             all_num = True
             for elt in comp.elts:
-                if isinstance(elt, ast.Constant) and not isinstance(elt.value, bool):
-                    s = str(elt.value).strip()
-                    if s.isdigit() and int(s) > 0:
-                        if s not in vals:
-                            vals.append(s)
-                        continue
+                if isinstance(elt, ast.Constant) and (s := _parse_pos_int_str(elt.value)) is not None:
+                    if s not in vals:
+                        vals.append(s)
+                    continue
                 all_num = False
                 break
             if all_num and vals and (left_is_denom or len(vals) >= 2):

@@ -120,7 +120,8 @@ def _sig_mismatch(old, fn) -> str:
     """校验我们的覆盖函数 `fn` 能否按调用签名顶替上游 `old`；兼容返回空串，否则返回白话原因。
 
     上游调用方按上游形参传参（例如 FarmEchoTask.run 重试会传 `self.run(retries - 1)`）；
-    若我们漏接上游位置/关键字参数，或强求上游本来可省略的参数，绑上去就会必抛 TypeError。
+    若我们漏接上游位置/关键字/可变参数，或强求上游本来可省略的参数，绑上去就会必抛 TypeError。
+    透传包装器 `(self, *a, **kw)` 可兼容无可变参数的上游方法，但上游带 `*args`/`**kw` 时覆盖函数必须同样承接。
     """
     try:
         up = list(inspect.signature(old).parameters.values())
@@ -131,26 +132,33 @@ def _sig_mismatch(old, fn) -> str:
     positional = (P.POSITIONAL_ONLY, P.POSITIONAL_OR_KEYWORD)
     ours_pos = [q for q in ours if q.kind in positional]
     ours_names = {q.name for q in ours if q.kind in (P.POSITIONAL_OR_KEYWORD, P.KEYWORD_ONLY)}
-    ours_star = any(q.kind == P.VAR_POSITIONAL for q in ours)
-    ours_kw = any(q.kind == P.VAR_KEYWORD for q in ours)
+    ours_star = next((q for q in ours if q.kind == P.VAR_POSITIONAL), None)
+    ours_kw = next((q for q in ours if q.kind == P.VAR_KEYWORD), None)
     up_pos = [q for q in up if q.kind in positional]
-    up_star = any(q.kind == P.VAR_POSITIONAL for q in up)
-    up_kw = any(q.kind == P.VAR_KEYWORD for q in up)
+    up_star = next((q for q in up if q.kind == P.VAR_POSITIONAL), None)
+    up_kw = next((q for q in up if q.kind == P.VAR_KEYWORD), None)
     gaps = []
     for i, q in enumerate(up_pos):
-        if i >= len(ours_pos) and not ours_star:
+        if i >= len(ours_pos) and ours_star is None:
             gaps.append(f"不收第 {i + 1} 个参数 {q.name}")
-        elif q.kind == P.POSITIONAL_OR_KEYWORD and q.name not in ours_names and not ours_kw:
+        elif q.kind == P.POSITIONAL_OR_KEYWORD and q.name not in ours_names and ours_kw is None:
             gaps.append(f"不收按名字传的 {q.name}")
+        elif (i < len(ours_pos) and q.kind == P.POSITIONAL_OR_KEYWORD
+              and ours_pos[i].kind == P.POSITIONAL_OR_KEYWORD and ours_pos[i].name != q.name):
+            gaps.append(f"第 {i + 1} 个参数改名为 {q.name}")
     for q in up:
-        if q.kind == P.KEYWORD_ONLY and q.name not in ours_names and not ours_kw:
+        if q.kind == P.KEYWORD_ONLY and q.name not in ours_names and ours_kw is None:
             gaps.append(f"不收按名字传的 {q.name}")
+    if up_star is not None and ours_star is None:
+        gaps.append(f"不收可变位置参数 *{up_star.name}")
+    if up_kw is not None and ours_kw is None:
+        gaps.append(f"不收可变关键字参数 **{up_kw.name}")
     for i, q in enumerate(ours_pos):
-        if q.default is P.empty and not up_star and (i >= len(up_pos) or up_pos[i].default is not P.empty):
+        if q.default is P.empty and (i >= len(up_pos) or up_pos[i].default is not P.empty):
             gaps.append(f"要求上游可不传的 {q.name}")
     up_names = {q.name: q for q in up}
     for q in ours:
-        if q.kind == P.KEYWORD_ONLY and q.default is P.empty and not up_kw and (
+        if q.kind == P.KEYWORD_ONLY and q.default is P.empty and (
                 q.name not in up_names or up_names[q.name].default is not P.empty):
             gaps.append(f"要求上游可不传的 {q.name}")
     if not gaps:
@@ -158,8 +166,45 @@ def _sig_mismatch(old, fn) -> str:
     return f"上游参数变了（上游 {inspect.signature(old)}，我们 {inspect.signature(fn)}：{'；'.join(gaps)}）"
 
 
-def _probe_contract_hooks(cls, contract) -> str:
-    """检查目标类是否满足结构契约中的必调支撑方法；通过返回空串，缺失则返回白话原因。"""
+def _contract_params_mismatch(old, expected_params) -> str:
+    """按契约声明的 `params` 严格对称校验上游签名（含 `*args`/`**kw` 增删，与静态探针 100% 对齐）。"""
+    try:
+        up = list(inspect.signature(old).parameters.values())
+    except (TypeError, ValueError):
+        return ""
+    P = inspect.Parameter
+    expect_vararg = any(p.startswith("*") and not p.startswith("**") for p in expected_params)
+    expect_kwarg = any(p.startswith("**") for p in expected_params)
+    exp_pos = tuple(p for p in expected_params if not p.startswith("*"))
+    up_pos = [q.name for q in up if q.kind in (P.POSITIONAL_ONLY, P.POSITIONAL_OR_KEYWORD)]
+    up_kwonly = [q.name for q in up if q.kind == P.KEYWORD_ONLY]
+    up_star = next((q for q in up if q.kind == P.VAR_POSITIONAL), None)
+    up_kw = next((q for q in up if q.kind == P.VAR_KEYWORD), None)
+    gaps = []
+    for i, pname in enumerate(up_pos):
+        if i >= len(exp_pos):
+            gaps.append(f"多出位置参数 {pname}")
+        elif pname != exp_pos[i]:
+            gaps.append(f"第 {i + 1} 个参数改名为 {pname}")
+    for i, ename in enumerate(exp_pos):
+        if i >= len(up_pos) and up_star is None:
+            gaps.append(f"缺少参数 {ename}")
+    for kname in up_kwonly:
+        if kname not in exp_pos:
+            gaps.append(f"多出关键字参数 {kname}")
+    if up_star is not None and not expect_vararg:
+        gaps.append(f"多出可变位置参数 *{up_star.name}")
+    elif up_star is None and expect_vararg:
+        gaps.append("缺少可变位置参数")
+    if up_kw is not None and not expect_kwarg:
+        gaps.append(f"多出可变关键字参数 **{up_kw.name}")
+    elif up_kw is None and expect_kwarg:
+        gaps.append("缺少可变关键字参数")
+    return f"上游参数变了（{'；'.join(gaps)}）" if gaps else ""
+
+
+def _probe_contract_hooks(cls, contract, old=None) -> str:
+    """检查目标类是否满足结构契约中的必调支撑方法与参数契约；通过返回空串，缺失则返回白话原因。"""
     if not contract:
         return ""
     if callable(contract):
@@ -167,6 +212,9 @@ def _probe_contract_hooks(cls, contract) -> str:
     spec = _CONTRACTS.get(contract) if isinstance(contract, str) else contract
     if not isinstance(spec, dict):
         return f"未知的契约定义（{contract!r}）"
+    if old is not None and "params" in spec:
+        if why := _contract_params_mismatch(old, spec["params"]):
+            return why
     missing = [m for m in spec.get("required_methods", ()) if not callable(getattr(cls, m, None))]
     if missing:
         return f"上游结构契约不满足：缺少必调支撑方法（{'、'.join(missing)}）"
@@ -177,7 +225,7 @@ def override(cls, name, *, contract=None, adapt=False):
     """在通过存在性、可调用性、参数签名与结构契约探针校验后，将方法重绑到 `cls.name`。
 
     - 普通包装器（`contract=None`）：校验目标类、目标方法存在且可调用、参数签名兼容；
-    - 替换型覆盖（`contract=...`）：额外校验 `_CONTRACTS` 中登记的必调支撑方法全部存在且可调用；
+    - 替换型覆盖（`contract=...`）：额外校验 `_CONTRACTS` 中登记的必调支撑方法与参数契约全部满足；
       不再比对方法体全文 SHA，上游加注释、改空行、包 `self.tr()` 或微调无关实现均 0 误报；
     - 任意一项硬契约不满足均明确记入 `_skipped`，绝不静默失效。
     """
@@ -203,7 +251,7 @@ def override(cls, name, *, contract=None, adapt=False):
             _skipped.append({"what": label, "why": why})
             return fn
         if contract is not None:
-            if why := _probe_contract_hooks(cls, contract):
+            if why := _probe_contract_hooks(cls, contract, old=old):
                 _skipped.append({"what": label, "why": why})
                 return fn
         setattr(cls, name, fn)
@@ -1071,6 +1119,19 @@ _STAMINA_PAIR = re.compile(r"(\d+)/(\d+)")
 _STAMINA_DIALOG_READS = 5   # 领奖框内每 1 秒重读一次，最多 5 次
 
 
+def _safe_nonneg_int(text) -> "int | None":
+    """安全解析十进制非负整数；上标字符（如 `²`）、非十进制或超长串返回 None，绝不抛 ValueError。"""
+    if isinstance(text, bool) or text is None:
+        return None
+    s = str(text).strip()
+    if not s or not s.isdecimal():
+        return None
+    try:
+        return int(s)
+    except ValueError:
+        return None
+
+
 def _parse_stamina(names):
     """按从左到右的文本块解析 (当前波片, 备用体力)；拼不出「数/数」时返回 None（不当 0）。"""
     names = [str(n).replace(" ", "") for n in names]
@@ -1079,8 +1140,12 @@ def _parse_stamina(names):
             joined = "".join(names[i:i + span])
             m = _STAMINA_PAIR.search(joined) if span == 1 else _STAMINA_PAIR.fullmatch(joined)
             if m:
+                cur = _safe_nonneg_int(m.group(1))
+                if cur is None:
+                    continue
                 left = names[i - 1] if i else ""
-                return int(m.group(1)), int(left) if left.isdigit() else 0
+                backup = _safe_nonneg_int(left)
+                return cur, backup if backup is not None else 0
     return None
 
 
@@ -1154,8 +1219,9 @@ def tier_labels(boxes, frame_h):
     got = []
     for b in boxes or []:
         name = str(getattr(b, "name", "")).strip()
-        if name.isdigit() and int(name) in DAILY_TIERS:
-            got.append((int(name), b.x + b.width - b.width / len(name), b.y + b.height / 2))
+        val = _safe_nonneg_int(name)
+        if val in DAILY_TIERS:
+            got.append((val, b.x + b.width - b.width / len(name), b.y + b.height / 2))
     if not got:
         return {}
     ys = sorted(y for _, _, y in got)
@@ -1798,6 +1864,20 @@ def _upstream_nest_top(fn) -> "float | None":
     return top if top is not None and 0.0 < top < 0.6 else None
 
 
+def _parse_pos_int_str(raw) -> "str | None":
+    """把单项安全规范为正整数十进制串；布尔、None、上标字符（如 `²`）、超长串或 `<= 0` 一律返回 None。"""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    s = str(raw).strip()
+    if not s or not s.isdecimal():
+        return None
+    try:
+        val = int(s)
+    except ValueError:
+        return None
+    return str(val) if val > 0 else None
+
+
 def _parse_denominators(raw) -> "tuple[str, ...]":
     """把配置值（列表/元组/集合或逗号分隔文本）规范化为去重后的正整数数字串元组。"""
     if raw is None or isinstance(raw, bool):
@@ -1807,10 +1887,7 @@ def _parse_denominators(raw) -> "tuple[str, ...]":
     )
     out = []
     for item in items:
-        if isinstance(item, bool):
-            continue
-        s = str(item).strip()
-        if s.isdigit() and int(s) > 0 and s not in out:
+        if (s := _parse_pos_int_str(item)) is not None and s not in out:
             out.append(s)
     return tuple(out)
 
@@ -1839,12 +1916,10 @@ def _upstream_nest_denominators(fn, cls=None) -> "tuple[str, ...]":
             vals = []
             all_num = True
             for elt in comp.elts:
-                if isinstance(elt, ast.Constant) and not isinstance(elt.value, bool):
-                    s = str(elt.value).strip()
-                    if s.isdigit() and int(s) > 0:
-                        if s not in vals:
-                            vals.append(s)
-                        continue
+                if isinstance(elt, ast.Constant) and (s := _parse_pos_int_str(elt.value)) is not None:
+                    if s not in vals:
+                        vals.append(s)
+                    continue
                 all_num = False
                 break
             if all_num and vals and (left_is_denom or len(vals) >= 2):

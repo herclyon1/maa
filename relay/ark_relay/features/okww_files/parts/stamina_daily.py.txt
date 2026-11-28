@@ -8,6 +8,19 @@ _STAMINA_PAIR = re.compile(r"(\d+)/(\d+)")
 _STAMINA_DIALOG_READS = 5   # 领奖框内每 1 秒重读一次，最多 5 次
 
 
+def _safe_nonneg_int(text) -> "int | None":
+    """安全解析十进制非负整数；上标字符（如 `²`）、非十进制或超长串返回 None，绝不抛 ValueError。"""
+    if isinstance(text, bool) or text is None:
+        return None
+    s = str(text).strip()
+    if not s or not s.isdecimal():
+        return None
+    try:
+        return int(s)
+    except ValueError:
+        return None
+
+
 def _parse_stamina(names):
     """按从左到右的文本块解析 (当前波片, 备用体力)；拼不出「数/数」时返回 None（不当 0）。"""
     names = [str(n).replace(" ", "") for n in names]
@@ -16,8 +29,12 @@ def _parse_stamina(names):
             joined = "".join(names[i:i + span])
             m = _STAMINA_PAIR.search(joined) if span == 1 else _STAMINA_PAIR.fullmatch(joined)
             if m:
+                cur = _safe_nonneg_int(m.group(1))
+                if cur is None:
+                    continue
                 left = names[i - 1] if i else ""
-                return int(m.group(1)), int(left) if left.isdigit() else 0
+                backup = _safe_nonneg_int(left)
+                return cur, backup if backup is not None else 0
     return None
 
 
@@ -91,8 +108,9 @@ def tier_labels(boxes, frame_h):
     got = []
     for b in boxes or []:
         name = str(getattr(b, "name", "")).strip()
-        if name.isdigit() and int(name) in DAILY_TIERS:
-            got.append((int(name), b.x + b.width - b.width / len(name), b.y + b.height / 2))
+        val = _safe_nonneg_int(name)
+        if val in DAILY_TIERS:
+            got.append((val, b.x + b.width - b.width / len(name), b.y + b.height / 2))
     if not got:
         return {}
     ys = sorted(y for _, _, y in got)
