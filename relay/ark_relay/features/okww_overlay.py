@@ -96,7 +96,10 @@ def install(okww_dir) -> str:
     dest = target(okww_dir)
     if dest is None:
         raise OverlayTrouble("找不到 OK-WW 目录，中继的改动文件没装上，OK-WW 会按原版跑")
-    want = source_text()
+    try:
+        want = source_text()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise OverlayTrouble(f"**中继的改动文件拼不起来（{exc}）**，OK-WW 会按原版跑") from exc
     data = want.encode("utf-8")          # atomic_write_text 原样写出这些 UTF-8 字节
     try:
         # 逐字节比对：内容完全一致时不写入、不触碰 mtime，避免 ok-script 监听 ok_tasks/ 热重载重复套壳。
@@ -181,10 +184,14 @@ def last_report() -> dict:
 
 
 def _report_is_stale(got: dict, okww_dir) -> bool:
-    """校验磁盘报告是否已过期（#208）：先严校 overlay_sha，再校 mtime 与 written_ts。
+    """校验磁盘报告是否已过期（#208）：优先严校 overlay_sha，无该字段的旧报告才按 mtime/written_ts 判过期。
 
-    只要当前已安装的 `ark_overrides.py` 与报告内 `overlay_sha` 不匹配，即使两者落在同一秒或
-    文件保留了旧/新时间戳，也坚决判为旧报告并拒绝误读。
+    - 报告带 `overlay_sha`：
+      - 与当前已安装 `ark_overrides.py` 的 SHA 不一致 → 立即判过期（即便同秒或时间戳更新）；
+      - 与当前已安装文件的 SHA 严格一致 → 就是同一份代码写下的有效报告，不因单纯 touch mtime 误判过期；
+    - 报告缺 `overlay_sha`（旧格式）：
+      - 已安装文件已支持写出 `overlay_sha` → 必为升级前遗留旧报告，直接判过期；
+      - 否则退回按文件 `mtime` 与 `written_ts` 判过期。
     """
     if okww_dir is None:
         return False
@@ -193,20 +200,21 @@ def _report_is_stale(got: dict, okww_dir) -> bool:
         return False
     try:
         dest_bytes = dest.read_bytes()
-        dest_mtime = dest.stat().st_mtime
-        rep_mtime = REPORT.stat().st_mtime
     except OSError:
         return False
     cur_sha = hashlib.sha256(dest_bytes).hexdigest()[:16]
     rep_sha = str(got.get("overlay_sha") or "").strip()
     if rep_sha:
-        if rep_sha != cur_sha:
-            return True
-    else:
-        # 新版覆盖层启动后必写 overlay_sha；若已安装文件支持该字段而报告缺失，必为升级前遗留旧报告。
-        if b'"overlay_sha"' in dest_bytes or rep_mtime <= dest_mtime:
-            return True
-    if rep_mtime < dest_mtime:
+        return rep_sha != cur_sha
+    # 无 overlay_sha 的旧格式报告：若当前覆盖层已支持写出 overlay_sha，必为升级前遗留旧报告。
+    if b'"overlay_sha"' in dest_bytes:
+        return True
+    try:
+        dest_mtime = dest.stat().st_mtime
+        rep_mtime = REPORT.stat().st_mtime
+    except OSError:
+        return False
+    if rep_mtime <= dest_mtime:
         return True
     written_ts = got.get("written_ts")
     if isinstance(written_ts, (int, float)) and not isinstance(written_ts, bool):
@@ -269,7 +277,7 @@ def _error_line(got: dict, err: str) -> str:
                       if isinstance(s, dict)]
     try:
         sites = [f"{c}.{m}" for c, m in _SITE.findall(source_text())]
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         sites = []
     missing = [t for t in dict.fromkeys(sites)
                if not any(a == t or a.endswith("." + t) for a in done)]
@@ -322,8 +330,12 @@ def nest_source_pristine(okww_dir) -> "tuple[bool, str]":
 # -- 开跑前静态结构契约探针（彻底替代 6 处全文源码 SHA 校验） ------------------------
 
 def contracts(text: str | None = None) -> dict:
-    """从覆盖层源码解析 `_CONTRACTS` 结构契约表；解析不到返回 {}。"""
-    text = source_text() if text is None else text
+    """从覆盖层源码解析 `_CONTRACTS` 结构契约表；解析不到或部件读不出返回 {}。"""
+    if text is None:
+        try:
+            text = source_text()
+        except (OSError, UnicodeDecodeError):
+            return {}
     try:
         tree = ast.parse(text)
     except (SyntaxError, ValueError):
@@ -339,14 +351,44 @@ def contracts(text: str | None = None) -> dict:
     return {}
 
 
-def _classes(src_dir: Path) -> dict:
-    """扫描 `src_dir/**/*.py`，返回 `{类名: (源码行列表, {方法名: (起始行号, AST节点)}, 父类名列表)}`。"""
+def _classes(src_dir: Path, *, errors: "list[dict] | None" = None) -> dict:
+    """扫描 `src_dir/**/*.py`，返回 `{类名: (源码行列表, {方法名: (起始行号, AST节点)}, 父类名列表)}`。
+
+    传入 `errors` 列表时，把不可读、编码坏或语法有错的上游文件显式登记下来，绝不静默跳过。
+    """
     out = {}
     for f in sorted(src_dir.rglob("*.py")):
+        rel = f.relative_to(src_dir).as_posix()
         try:
             text = f.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            if errors is not None:
+                errors.append({
+                    "file": rel,
+                    "stem": f.stem,
+                    "got": "decode-error",
+                    "why": f"上游文件 src/{rel} 编码读不出",
+                })
+            continue
+        except OSError:
+            if errors is not None:
+                errors.append({
+                    "file": rel,
+                    "stem": f.stem,
+                    "got": "read-error",
+                    "why": f"上游文件 src/{rel} 读不了",
+                })
+            continue
+        try:
             tree = ast.parse(text)
-        except (OSError, SyntaxError, ValueError):
+        except (SyntaxError, ValueError):
+            if errors is not None:
+                errors.append({
+                    "file": rel,
+                    "stem": f.stem,
+                    "got": "syntax-error",
+                    "why": f"上游文件 src/{rel} 语法有错读不出",
+                })
             continue
         lines = text.splitlines(keepends=True)
         for node in tree.body:
@@ -385,20 +427,31 @@ def _find_method(classes: dict, cls: str, name: str, seen=None) -> "tuple[str, a
 def _ast_sig_mismatch(fn_node, expected_params: tuple[str, ...]) -> str:
     """静态校验上游方法 AST 参数列表能否由我们按 `expected_params` 签名的覆盖函数安全顶替。"""
     args = fn_node.args
+    expect_vararg = any(p.startswith("*") and not p.startswith("**") for p in expected_params)
+    expect_kwarg = any(p.startswith("**") for p in expected_params)
+    exp_pos = tuple(p for p in expected_params if not p.startswith("*"))
     up_pos = [a.arg for a in list(args.posonlyargs) + list(args.args)]
     up_kwonly = [a.arg for a in args.kwonlyargs]
     gaps = []
     for i, pname in enumerate(up_pos):
-        if i >= len(expected_params):
+        if i >= len(exp_pos):
             gaps.append(f"多出位置参数 {pname}")
-        elif pname != expected_params[i]:
+        elif pname != exp_pos[i]:
             gaps.append(f"第 {i + 1} 个参数改名为 {pname}")
-    for i, ename in enumerate(expected_params):
+    for i, ename in enumerate(exp_pos):
         if i >= len(up_pos) and args.vararg is None:
             gaps.append(f"缺少参数 {ename}")
     for kname in up_kwonly:
-        if kname not in expected_params:
+        if kname not in exp_pos:
             gaps.append(f"多出关键字参数 {kname}")
+    if args.vararg is not None and not expect_vararg:
+        gaps.append(f"多出可变位置参数 *{args.vararg.arg}")
+    elif args.vararg is None and expect_vararg:
+        gaps.append("缺少可变位置参数")
+    if args.kwarg is not None and not expect_kwarg:
+        gaps.append(f"多出可变关键字参数 **{args.kwarg.arg}")
+    elif args.kwarg is None and expect_kwarg:
+        gaps.append("缺少可变关键字参数")
     return f"上游参数变了（{'；'.join(gaps)}）" if gaps else ""
 
 
@@ -413,25 +466,31 @@ def _extract_nest_top(method_src: str) -> "float | None":
     return top if 0.0 < top < 0.6 else None
 
 
-def _check_one_contract(classes: dict, label: str, spec: dict) -> "dict | None":
-    """对单条契约做静态结构探针校验；通过返回 None，违约或坐标变化返回说明字典。"""
+def _check_one_contract(
+    classes: dict,
+    label: str,
+    spec: dict,
+    err_by_stem: "dict[str, dict] | None" = None,
+    used_errors: "set[str] | None" = None,
+) -> "dict | None":
+    """对单条契约做静态结构探针校验；通过返回 None，类缺失/文件读不出/违约或坐标变化返回说明字典。"""
     cls, name = label.split(".", 1)
     if cls not in classes:
-        return None
+        if err_by_stem and cls in err_by_stem:
+            err = err_by_stem[cls]
+            if used_errors is not None:
+                used_errors.add(err["file"])
+            return {"what": label, "why": err["why"], "got": err["got"], "adapt": False}
+        return {"what": label, "why": "上游没有这个类了（文件缺失或类已改名）", "got": "class-missing", "adapt": False}
     method_src, fn_node = _find_method(classes, cls, name)
     if fn_node is None:
-        # FarmEchoTask.click_team_challenge 在上游定义于 BaseWWTask；若目录仅放单文件则跳过误报。
-        if cls == "FarmEchoTask" and name == "click_team_challenge" and "BaseWWTask" not in classes:
-            return None
         return {"what": label, "why": "上游没有这个方法了（改名或删了）", "got": "missing", "adapt": False}
     expected_params = tuple(spec.get("params", ("self",)))
     if why := _ast_sig_mismatch(fn_node, expected_params):
         return {"what": label, "why": why, "got": "sig", "adapt": False}
-    # 校验位于 OK-WW 自有 src/ 内的必调支撑方法（仅在对应类树完整出现时校验，避免局部目录误报）。
+    # 校验位于 OK-WW 自有 src/ 内的必调支撑方法。
     missing_hooks = []
     for req in spec.get("src_methods", ()):
-        if cls != "NightmareNestTask" and "BaseWWTask" not in classes:
-            continue
         _, req_node = _find_method(classes, cls, req)
         if req_node is None:
             missing_hooks.append(req)
@@ -459,13 +518,27 @@ def drift(okww_dir) -> list[dict]:
     src = Path(okww_dir).joinpath(*_SRC)
     if not src.is_dir():
         return []
-    classes = _classes(src)
-    if not classes:
+    scan_errors: list[dict] = []
+    classes = _classes(src, errors=scan_errors)
+    if not classes and not scan_errors:
         return []
+    err_by_stem: dict[str, dict] = {}
+    for err in scan_errors:
+        err_by_stem.setdefault(err["stem"], err)
+    used_error_files: set[str] = set()
     out = []
     for label, spec in contracts().items():
-        if hit := _check_one_contract(classes, label, spec):
+        if hit := _check_one_contract(classes, label, spec, err_by_stem, used_error_files):
             out.append(hit)
+    # 未对应到具体契约类名的坏文件（如改名或非契约文件名但读不出/语法错）同样显式报出。
+    for err in scan_errors:
+        if err["file"] not in used_error_files:
+            out.append({
+                "what": f"src/{err['file']}",
+                "why": err["why"],
+                "got": err["got"],
+                "adapt": False,
+            })
     return out
 
 

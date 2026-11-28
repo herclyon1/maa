@@ -7,15 +7,20 @@ from __future__ import annotations
 
 import ast
 import json
+import logging
 import os
 import types
 from pathlib import Path
 
 from ark_relay.core.config import okww_root
 
+log = logging.getLogger("ark.wuwa_tables")
+
 _TASK_REL = ("data", "apps", "ok-ww", "working", "src", "task")
 _CFG_REL = ("data", "apps", "ok-ww", "working", "configs", "ark_wuwa_tables.json")
 _JSON_CACHE: dict[str, tuple[tuple[int, int], dict]] = {}
+# 按 (路径, (mtime_ns, size)) 记录已告警的损坏对照表，避免每次查询刷屏重复报警。
+_BAD_WARNED: dict[str, tuple[int, int]] = {}
 
 
 def _okww_from_automas(automas_dir) -> "Path | None":
@@ -153,7 +158,7 @@ def read_okww_boss_levels(
         except (ValueError, SyntaxError):
             continue
         if isinstance(val, dict) and isinstance(val.get("options"), (list, tuple)):
-            opts = [str(x).strip() for x in val["options"] if not isinstance(x, bool) and str(x).strip().isdigit()]
+            opts = [str(n) for x in val["options"] if (n := _to_pos_int(x)) is not None]
             if opts:
                 return tuple(sorted(dict.fromkeys(opts), key=int))
     return default
@@ -174,7 +179,7 @@ def _local_override_paths(okww_dir=None) -> list[Path]:
 
 
 def _load_local_overrides(okww_dir=None) -> dict:
-    """读取首个存在且合法的本地 JSON 对照表覆写（带 mtime/size 缓存），无文件或坏文件返 {}。"""
+    """读取首个存在且合法的本地 JSON 对照表覆写（带 mtime/size 缓存）；损坏或非字典对象时告警再回退默认表。"""
     for p in _local_override_paths(okww_dir):
         try:
             st = p.stat()
@@ -187,19 +192,39 @@ def _load_local_overrides(okww_dir=None) -> dict:
             return cached[1]
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            _JSON_CACHE.pop(key, None)
+            if _BAD_WARNED.get(key) != sig:
+                _BAD_WARNED[key] = sig
+                log.warning("鸣潮本地对照表 %s 读不出或格式损坏，已回退默认表 ｜ %s: %s",
+                            p, type(exc).__name__, exc)
             continue
         if isinstance(data, dict):
+            _BAD_WARNED.pop(key, None)
             _JSON_CACHE[key] = (sig, data)
             return data
+        _JSON_CACHE.pop(key, None)
+        if _BAD_WARNED.get(key) != sig:
+            _BAD_WARNED[key] = sig
+            log.warning("鸣潮本地对照表 %s 顶层不是键值表，已回退默认表 ｜ ValueError: root is %s",
+                        p, type(data).__name__)
     return {}
 
 
 def _to_pos_int(index) -> "int | None":
-    if isinstance(index, bool):
+    """把序号安全转成正整数；布尔值、None、上标字符（如 `²`）、非十进制或 `<= 0` 一律返回 None。"""
+    if isinstance(index, bool) or index is None:
         return None
+    if isinstance(index, int):
+        return index if index > 0 else None
     s = str(index).strip()
-    return int(s) if s.isdigit() and int(s) > 0 else None
+    if not s or not s.isdecimal():
+        return None
+    try:
+        val = int(s)
+    except ValueError:
+        return None
+    return val if val > 0 else None
 
 
 def _make_wuwa_boss():
