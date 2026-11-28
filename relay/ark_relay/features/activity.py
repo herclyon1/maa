@@ -94,10 +94,11 @@ def morning(eng, rec, text: str, checks: list) -> None:
     i = next((k for k, c in enumerate(checks) if c.label == LABEL and not c.ok), None)
     if i is None:
         return
-    # 先走安全行级中→英归一化，支持纯中文 zh_CN 日志里的「体力已用尽」/「体力不足」（同时免疫 ERROR 堆栈洗绿）
+    # 先走有状态行级中→英归一化，并只在 INFO/DEBUG 记录有效行里匹配体力用尽信号；
+    # 严禁对包含 ERROR/WARNING/CRITICAL/堆栈/异常行的整段原文裸扫 _STAMINA_OUT，杜绝报错文案误触发晚班补
     from ark_relay.features import outcome  # noqa: PLC0415
     norm_text = outcome.normalize_okww_log(text)
-    if not _STAMINA_OUT.search(norm_text):
+    if not any(_STAMINA_OUT.search(ln) for ln in outcome.iter_okww_info_lines(norm_text)):
         return
     from ark_relay.features.handle import run_day  # noqa: PLC0415
     day = run_day(rec)

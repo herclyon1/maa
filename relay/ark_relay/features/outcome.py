@@ -46,7 +46,9 @@ _LINE = re.compile(
 # OCR 原文转储与堆栈/异常行特征：禁止将其中任何中文状态词洗成英文成功标记
 _OCR_RAW_LINE = re.compile(r"Box\(|整屏读到|原文[:：]|boss_string is \[|\bocr(?:_result)?\s*[:=(]", re.I)
 _TB_OR_EXC_LINE = re.compile(
-    r"^(?:\s+|Traceback \(most recent call last\):|[A-Za-z_][\w.]*(?:Error|Exception|Warning|Exit|Interrupt)\b(?::|\s*$))"
+    r"^(?:\s+|Traceback \(most recent call last\):|"
+    r"(?:[A-Za-z_][\w.]*(?:Error|Exception|Warning|Exit|Interrupt)|"
+    r"(?:[A-Za-z_][\w.]*\.)?Stop(?:Async)?Iteration)\b(?::|\s*$))"
 )
 _CONCAT_END = (" ", ":", "：")
 
@@ -500,10 +502,76 @@ _OKWW_ZH_TO_EN = _OKWW_STATUS_PREFIX + _OKWW_STATUS_EXACT + _OKWW_ERROR_ZH_TO_EN
 _OKWW_STRUCT_LINE = re.compile(
     r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d[,.]\d+ +)(DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL)( +\S+ +(?:[^\s:]+:)?)(.*)$"
 )
+# 任意时间戳行头（含无毫秒、ISO T、带方括号或大小写/未知级别），用于跨行跟踪日志记录归属级别
+_OKWW_ANY_TS_LINE = re.compile(r"^\[?\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d")
+_OKWW_ANY_TS_LEVEL = re.compile(r"^\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(?:[,.]\d+)? +([A-Za-z]+)\b")
+# Python Traceback 行头、异常链过渡句及顶层异常行（命中即把当前记录切换为 ERROR，阻断后续续行被误判）
+_OKWW_TB_HEADER_OR_EXC = re.compile(
+    r"^(?:Traceback \(most recent call last\):|"
+    r"During handling of the above exception, another exception occurred:|"
+    r"The above exception was the direct cause of the following exception:|"
+    r"(?:[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Warning|Exit|Interrupt)|"
+    r"(?:[A-Za-z_][A-Za-z0-9_.]*\.)?Stop(?:Async)?Iteration)\b(?::|\s*$))"
+)
 # 无时间戳但带任务/模块前缀的精简测试行（如 DailyTask:每日任务已完成；严禁匹配 RuntimeError: ...）
 _OKWW_BARE_TASK_LINE = re.compile(
     r"^((?:[A-Za-z][A-Za-z0-9_]*Task|CombatCheck|BaseCombatTask|TaskExecutor|start_controller|ok):)(.*)$"
 )
+
+
+def _advance_record_level(body: str, cur_level: "str | None") -> "tuple[str | None, bool, re.Match[str] | None]":
+    """按有状态日志记录机推进单行 OK-WW 日志的归属级别。
+
+    返回 `(next_level, is_info_like, struct_match)`：
+    - `next_level`：供下一行继承的记录级别（如 INFO/DEBUG/ERROR/WARNING/CRITICAL/UNKNOWN/OCR_RAW）；
+      空行保持原级别，避免 ERROR 记录中的空行把状态洗回 None；
+    - `is_info_like`：仅当本行属于真实 INFO/DEBUG 记录（或无前置行头的精简非异常测试行）且不是
+      OCR 原文转储、堆栈/异常行或缩进代码帧时为 True；
+    - `struct_match`：命中标准 `_OKWW_STRUCT_LINE` 时的正则匹配对象，否则为 None。
+    """
+    if not body.strip():
+        return cur_level, False, None
+    if m := _OKWW_STRUCT_LINE.match(body):
+        level, msg = m.group(2), m.group(4)
+        if level in ("INFO", "DEBUG"):
+            if "Traceback (most recent call last):" in msg or _OKWW_TB_HEADER_OR_EXC.match(msg.lstrip()):
+                return "ERROR", False, m
+            if _OCR_RAW_LINE.search(msg):
+                return "OCR_RAW", False, m
+            return level, True, m
+        return level, False, m
+    if _OKWW_ANY_TS_LINE.match(body):
+        # 带时间戳但不符合标准 OK-WW 行头的行（如无毫秒、小写 error/warn/info、未知级别或管道分隔）：
+        # 严格只把大写 INFO/DEBUG 视为信息行，其余一律标为大写报错级别或 UNKNOWN，防止其续行被洗绿
+        if mt := _OKWW_ANY_TS_LEVEL.match(body):
+            raw_lv = mt.group(1)
+            if raw_lv in ("INFO", "DEBUG") and "Traceback (most recent call last):" not in body:
+                if _OCR_RAW_LINE.search(body):
+                    return "OCR_RAW", False, None
+                return raw_lv, True, None
+            lv_up = raw_lv.upper()
+            return (lv_up if lv_up in ("WARNING", "WARN", "ERROR", "CRITICAL", "FATAL") else "UNKNOWN"), False, None
+        return "UNKNOWN", False, None
+    # 非时间戳续行 / 堆栈行 / 无行头精简测试行
+    if "Traceback (most recent call last):" in body or _OKWW_TB_HEADER_OR_EXC.match(body):
+        return "ERROR", False, None
+    if _TB_OR_EXC_LINE.match(body) or _OCR_RAW_LINE.search(body):
+        return cur_level, False, None
+    return cur_level, cur_level in (None, "INFO", "DEBUG"), None
+
+
+def iter_okww_info_lines(text: str):
+    """只产出 OK-WW 日志中属于 INFO/DEBUG 记录的有效文本行（含无前置行头的非异常精简单测行）。
+
+    彻底过滤掉 ERROR/WARNING/WARN/CRITICAL/UNKNOWN 记录及其全部续行、Python 堆栈、异常行与 OCR 原文转储，
+    供 activity.morning 等业务信号匹配共用，避免把报错文案误当正常状态。
+    """
+    cur_level: str | None = None
+    for raw in (text or "").splitlines():
+        body = raw.rstrip("\r\n")
+        cur_level, is_info_like, _ = _advance_record_level(body, cur_level)
+        if is_info_like:
+            yield body
 
 
 def _normalize_error_msg(msg: str) -> str:
@@ -537,40 +605,45 @@ def _normalize_status_msg(msg: str) -> str:
     return _normalize_error_msg(msg)
 
 
-def _normalize_okww_line(line: str) -> str:
-    """按日志行结构化归一化单行 OK-WW 日志：
-    - 堆栈/异常行/缩进代码帧/无日志头裸文本：原样保留，0 改写；
-    - INFO/DEBUG 级真实任务消息（非 OCR 原文、非 Traceback）：先由词表处理，再走状态消息整句/前缀归一；
-    - ERROR/CRITICAL/WARNING 行：严禁改写任何成功/完成/体力/进度状态词，仅对纯报错文案做报错侧归一。
+def _normalize_okww_line(line: str, cur_level: "str | None" = None) -> "tuple[str, str | None]":
+    """按有状态日志行结构化归一化单行 OK-WW 日志，返回 `(新行, 更新后的当前记录级别)`：
+    - 无论本行是否含中文，先推进当前记录级别，确保纯英文 ERROR 行后的中文续行同样被锁在 ERROR 状态；
+    - 堆栈/异常行/缩进代码帧/非标准时间戳行/非 INFO·DEBUG 续行：原样保留，0 改写；
+    - 标准 INFO/DEBUG 行（非 OCR 原文、非 Traceback/异常）：走状态消息整句/前缀归一；
+    - 标准 ERROR/CRITICAL/WARNING 行：严禁改写任何成功/完成/体力/进度状态词，仅对纯报错文案做报错侧归一；
+    - 裸 `XxxTask:...` 续行：仅当当前记录级别为 None/INFO/DEBUG 时才走状态归一。
     """
     body = line.rstrip("\r\n")
     eol = line[len(body):]
-    if not body or not _HAN.search(body) or _TB_OR_EXC_LINE.match(body):
-        return line
-    if m := _OKWW_STRUCT_LINE.match(body):
-        prefix = m.group(1) + m.group(2) + m.group(3)
-        level = m.group(2)
-        msg = m.group(4)
-        if level in ("INFO", "DEBUG"):
+    next_level, is_info_like, struct_m = _advance_record_level(body, cur_level)
+    if not body or not _HAN.search(body):
+        return line, next_level
+    if struct_m is not None:
+        prefix = struct_m.group(1) + struct_m.group(2) + struct_m.group(3)
+        level = struct_m.group(2)
+        msg = struct_m.group(4)
+        if level in ("INFO", "DEBUG") and is_info_like:
             new_msg = _normalize_status_msg(msg)
-        elif not _OCR_RAW_LINE.search(msg):
+        elif level not in ("INFO", "DEBUG") and not _OCR_RAW_LINE.search(msg):
             # ERROR / CRITICAL / WARNING：仅做纯报错短语归一，绝对不触碰任何完成/进度/体力状态词
             new_msg = _normalize_error_msg(msg)
         else:
             new_msg = msg
-        return (prefix + new_msg + eol) if new_msg != msg else line
-    if m := _OKWW_BARE_TASK_LINE.match(body):
+        return ((prefix + new_msg + eol) if new_msg != msg else line), next_level
+    if is_info_like and (m := _OKWW_BARE_TASK_LINE.match(body)):
+        # 仅在当前记录属于 INFO/DEBUG 或无前置行头的裸单测行时翻译裸任务行；
+        # ERROR/WARNING/CRITICAL/UNKNOWN/Traceback 续行绝不翻译
         new_msg = _normalize_status_msg(m.group(2))
-        return (m.group(1) + new_msg + eol) if new_msg != m.group(2) else line
-    return line
+        return ((m.group(1) + new_msg + eol) if new_msg != m.group(2) else line), next_level
+    return line, next_level
 
 
 def normalize_okww_log(text: str) -> str:
-    """按日志行结构化把 zh_CN OK-WW 日志还原为规范上游英文消息，彻底杜绝全文替换洗绿报错。
+    """按日志行结构化把 zh_CN OK-WW 日志还原为规范上游英文消息，彻底杜绝全文替换与续行洗绿报错。
 
     1. 优先用本机 OK-WW 词表（ok.po / zh_CN.ts）按整句安全还原 INFO/DEBUG 行（非 INFO/DEBUG 行彻底禁止词表改写，仅走报错白名单）；
-    2. 再逐行按 `<ts> <LEVEL> <thread> <logger>:<msg>` 解析：严禁改写 ERROR/CRITICAL/Traceback/
-       异常堆栈/OCR 原文中的任何状态词，仅对 INFO/DEBUG 真实任务消息做中→英规范化。
+    2. 再逐行按有状态记录机解析：跨行跟踪当前记录级别，严禁改写 ERROR/WARNING/CRITICAL/UNKNOWN/
+       Traceback/异常堆栈/OCR 原文及其续行中的任何状态词，仅对 INFO/DEBUG 真实任务消息做中→英规范化。
     """
     if not text or not _HAN.search(text):
         return text
@@ -582,8 +655,9 @@ def normalize_okww_log(text: str) -> str:
         return text
     out: list[str] = []
     changed = False
+    cur_level: str | None = None
     for line in text.splitlines(keepends=True):
-        new_line = _normalize_okww_line(line)
+        new_line, cur_level = _normalize_okww_line(line, cur_level)
         if new_line != line:
             changed = True
         out.append(new_line)

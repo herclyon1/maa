@@ -44,9 +44,13 @@ def _load_script(name: str, path: Path):
 # ---------------------------------------------------------------------------
 
 def _part_maafw_parser_and_poison_immunity():
-    from ark_relay.core import maafw_parser as mp
+    from ark_relay.core import maafw_parser as mp, texts
     from ark_relay.core.config import RunRecord, SERVER_TZ
     from ark_relay.features import collector_maaend as cm, machinechecks as mc_runs
+
+    check("K2: maafw_parser 日志器严格遵循 ark.<模块名> 并在 texts._RELAY_PARTS 登记",
+          (mp.log.name, mp.log.name in texts._RELAY_PARTS),
+          ("ark.maafw_parser", True))
 
     print("[1.1 param_.expected 投毒免疫（仓储空间已满 / 登录认证已失效 / 协议更新）]")
     poison_ocr = (
@@ -437,6 +441,61 @@ def _part_outcome_echofarm_activity_zh():
               _run_morning(err_cont), (False, False, 0))
         check("INFO 体力不足以继续 仍正常通过 ok.po 还原并触发晚班补",
               _run_morning(info_cont), (True, True, 1))
+
+        # 回归 N1/N2/N3/N4：有状态记录级别过滤（英文原版 ERROR、Traceback 异常行、ERROR/WARNING/小写级别续行）
+        check("N1: 英文原版 ERROR 行含 not enough to continue -> 0 晚班补",
+              _run_morning("2026-11-28 09:35:00,100 ERROR TaskExecutor TacetTask:current stamina: 19 not enough to continue\n"),
+              (False, False, 0))
+        check("N1 扩展: WARNING/WARN/CRITICAL 英文体力词 -> 全部 0 晚班补",
+              [_run_morning(f"2026-11-28 09:35:00,100 {lv} TaskExecutor TacetTask:used all stamina\n")
+               for lv in ("WARNING", "WARN", "CRITICAL")],
+              [(False, False, 0)] * 3)
+        check("N2: Traceback 末行 RuntimeError 含 used all stamina -> 0 晚班补",
+              _run_morning(
+                  "2026-11-28 09:35:00,100 ERROR TaskExecutor TacetTask:任务异常\n"
+                  "Traceback (most recent call last):\n"
+                  '  File "x.py", line 1\n'
+                  "RuntimeError: used all stamina guard tripped\n"
+              ),
+              (False, False, 0))
+        check("N2 扩展: 无行头裸 RuntimeError / StopIteration -> 0 晚班补",
+              (_run_morning("RuntimeError: used all stamina\n"),
+               _run_morning("StopIteration: not enough stamina\n")),
+              ((False, False, 0), (False, False, 0)))
+
+        n3_raw = "2026-11-28 09:35:00,100 ERROR TaskExecutor TacetTask:异常如下\nTacetTask:体力已用尽\n"
+        check("N3: ERROR 续行裸任务行 TacetTask:体力已用尽 原样保留不译且 0 晚班补",
+              ("used all stamina" in outcome.normalize_okww_log(n3_raw), _run_morning(n3_raw)),
+              (False, (False, False, 0)))
+        n3_en_hdr = "2026-11-28 09:35:00,100 ERROR TaskExecutor TacetTask:something failed\n\nTacetTask:体力已用尽\n"
+        check("N3 扩展: 纯英文 ERROR 行 + 空行后的中文裸任务续行同样原样保留且 0 晚班补",
+              ("used all stamina" in outcome.normalize_okww_log(n3_en_hdr), _run_morning(n3_en_hdr)),
+              (False, (False, False, 0)))
+        n3_lower = "2026-11-28 09:35:00,100 error TaskExecutor TacetTask:oops\nTacetTask:体力已用尽\n"
+        n3_lower_info = "2026-11-28 09:35:00,100 info TaskExecutor TacetTask:oops\nTacetTask:体力已用尽\n"
+        check("N4 扩展: 小写 error / info 行头及其裸续行一律不译且 0 晚班补",
+              ("used all stamina" in outcome.normalize_okww_log(n3_lower),
+               "used all stamina" in outcome.normalize_okww_log(n3_lower_info),
+               _run_morning(n3_lower),
+               _run_morning(n3_lower_info)),
+              (False, False, (False, False, 0), (False, False, 0)))
+        n3_tb_bare = "Traceback (most recent call last):\n  File \"a.py\", line 1\nTacetTask:体力已用尽\n"
+        check("N3 扩展: 裸 Traceback 后的裸任务续行同样不译且 0 晚班补",
+              ("used all stamina" in outcome.normalize_okww_log(n3_tb_bare), _run_morning(n3_tb_bare)),
+              (False, (False, False, 0)))
+        n3_recover = (
+            "2026-11-28 09:35:00,100 ERROR TaskExecutor TacetTask:异常如下\n"
+            "TacetTask:体力已用尽\n"
+            "2026-11-28 09:36:00,100 INFO TaskExecutor DailyTask:每日任务已完成\n"
+            "2026-11-28 09:36:01,100 INFO TaskExecutor TacetTask:体力已用尽\n"
+        )
+        n3_rec_norm = outcome.normalize_okww_log(n3_recover)
+        check("ERROR 续行之后出现新的真实 INFO 行：前段续行保持中文、后段新 INFO 行正常翻译并触发晚班补",
+              ("TacetTask:体力已用尽" in n3_rec_norm,
+               "Daily Task Completed" in n3_rec_norm,
+               "INFO TaskExecutor TacetTask:used all stamina" in n3_rec_norm,
+               _run_morning(n3_recover)),
+              (True, True, True, (True, True, 1)))
     finally:
         if old_env2 is None:
             os.environ.pop("ARK_OKWW_DIR", None)
@@ -500,6 +559,13 @@ def _part_handle_nothing_to_run_stub():
            handle._is_maaend_nothing_to_run_stub("[送货] MaaEnd 没有可执行任务，请检查任务配置, 无日志记录"),
            handle._is_maaend_nothing_to_run_stub("[更新] 没有可执行任务")),
           (True, True, True))
+    # 回归 N8：带 UTF-8 BOM + CRLF + 空行的合法存根照常识别，BOM 后跟时间戳或纯 BOM 空文件仍拒绝
+    check("N8: 带前导 UTF-8 BOM 与 CRLF 的合法存根照常识别；BOM+时间戳/纯 BOM 仍拒绝",
+          (handle._is_maaend_nothing_to_run_stub("\ufeff没有可执行任务\r\n"),
+           handle._is_maaend_nothing_to_run_stub("\ufeff\r\n[日常] 没有可执行任务\r\n"),
+           handle._is_maaend_nothing_to_run_stub("\ufeff[2026-11-28 09:05:12] MaaEnd 没有可执行任务，请检查任务配置\r\n"),
+           handle._is_maaend_nothing_to_run_stub("\ufeff")),
+          (True, True, False, False))
 
 
 # ---------------------------------------------------------------------------
@@ -739,6 +805,48 @@ def _part_maa_start_watchdog_3signals():
     check("真冻屏冷接管次拍确认零 I/O 增量 -> 立即精准介入",
           (dog5.tick(), kills5), (texts.MAA_START_STUCK_KILLED, [(PID, "MAA.exe")]))
 
+    print("[5.5 回归 N5/N5b & D-41：回落宽限封顶 1 次、抗震荡、过滤 500 KB/30s 噪音与 20 分钟纯 I/O 上限]")
+    def _run_seq(io_seq, *, start_offset_min=6, step_sec=30):
+        d = tmpdir("msw-seq-")
+        (d / "debug").mkdir()
+        (d / "debug" / "asst.log").write_bytes(_ln(T0, _chain("TaskChainStart")))
+        now_box = [T0 + timedelta(minutes=start_offset_min)]
+        it = iter(io_seq)
+        kills = []
+        dog = msw.Watchdog(
+            types.SimpleNamespace(send=lambda *a, **k: []),
+            d,
+            now=lambda: now_box[0],
+            snapshot=lambda: SNAP,
+            processes=lambda: PROCS,
+            kill=lambda pid, img: (kills.append((pid, img)), (True, ""))[1],
+            active=True,
+            emu_io=lambda: (winproc.ProcState.ALIVE, next(it)),
+        )
+        counts = []
+        for _ in range(len(io_seq)):
+            dog.tick()
+            counts.append(len(kills))
+            now_box[0] += timedelta(seconds=step_sec)
+        return counts
+
+    # N5: 100→50→99.999→40→90 反复震荡无净高水位突破 -> 第 4 拍（索引 3）即杀
+    osc = _run_seq([100e6, 50e6, 100e6 - 1, 40e6, 90e6, 30e6, 80e6, 20e6, 70e6, 10e6, 60e6, 5e6])
+    check("N5: I/O 来回震荡无净进展 -> 迅速杀掉，不无限推迟", (osc[0], osc[-1]), (0, 1))
+    # N5b: 每拍回落 1 MB -> 仅宽限 1 次后第 3 拍（索引 2）即杀
+    drop = _run_seq([100e6 - i * 1e6 for i in range(12)])
+    check("N5b: I/O 连续回落 -> 最多宽限 1 次，第 3 拍立即杀掉", (drop[0], drop[1], drop[2]), (0, 0, 1))
+    # 单次真模拟器重启后连续真下载（5→15→25→35→45 MB）-> 0 误杀
+    restart_dl = _run_seq([100e6, 5e6, 15e6, 25e6, 35e6, 45e6])
+    check("单次模拟器重启后持续真下载 -> 0 误杀", restart_dl, [0, 0, 0, 0, 0, 0])
+    # D-41: 冻屏模拟器 500 KB/30s 背景噪音（低于 2 MiB 且逐拍滚基线，不跨拍累加）-> 满 5 分钟照常杀
+    noise = _run_seq([10e6 + i * 500_000 for i in range(12)], start_offset_min=0, step_sec=30)
+    check("D-41: 冻屏模拟器 500 KB/30s 背景写盘噪音 -> 满 5 分钟照常介入", (noise[9], noise[10]), (0, 1))
+    # D-41: 纯 I/O 无日志推进满 20 分钟宽限封顶 -> 20 分钟内保护真热更新，满 25 分钟必杀防异常写盘死循环
+    rogue = _run_seq([10e6 + i * 10e6 for i in range(28)], start_offset_min=0, step_sec=60)
+    check("D-41: 纯 I/O 连续增长受 20 分钟封顶（第 20 分钟不误杀，满 25 分钟兜底介入）",
+          (rogue[20], rogue[25]), (0, 1))
+
 
 # ---------------------------------------------------------------------------
 # 6. smoke.py AST 导入图追踪 + run-probe.py SQLite history.db / JSON 回退
@@ -808,6 +916,57 @@ def _part_smoke_ast_and_runprobe_db():
     picked_full = smoke.select_modules(tree, mods3, {"manifest.json"})
     check("全量模式：无子模块的损坏子包 __init__.py 同样纳入冒烟",
           "ark_relay.features.badempty" in picked_full, True)
+
+    # 回归 N9 / N10：原始 bytes 喂 ast.parse，精确捕获非法 UTF-8、NUL 字节与无效 PEP 263 编码声明
+    badutf8 = tree / "ark_relay" / "features" / "badutf8"
+    badutf8.mkdir()
+    (badutf8 / "__init__.py").write_bytes(b"# \xff\xfe bad bytes\nX = 1\n")
+    (badutf8 / "sub.py").write_text("V = 1\n", encoding="utf-8")
+    badnul = tree / "ark_relay" / "features" / "badnul"
+    badnul.mkdir()
+    (badnul / "__init__.py").write_bytes(b"X = 1\x00\n")
+    badcodec = tree / "ark_relay" / "features" / "badcodec"
+    badcodec.mkdir()
+    (badcodec / "__init__.py").write_bytes(b"# -*- coding: no_such_codec_999 -*-\nX = 1\n")
+    goodbom = tree / "ark_relay" / "features" / "goodbom.py"
+    goodbom.write_bytes(b"\xef\xbb\xbffrom ..core import alpha\n")
+    mods4 = sorted([*mods3, "ark_relay.features.badutf8.sub", "ark_relay.features.goodbom"])
+    picked4 = smoke.select_modules(tree, mods4, {"ark_relay/core/alpha.py"})
+    check("N9/N10: 非法 UTF-8 / NUL 字节 / 无效编码声明子包 __init__.py 全部强制纳入冒烟，合法 BOM 模块正常追踪依赖",
+          ("ark_relay.features.badutf8" in picked4,
+           "ark_relay.features.badnul" in picked4,
+           "ark_relay.features.badcodec" in picked4,
+           "ark_relay.features.goodbom" in picked4),
+          (True, True, True, True))
+
+    # 回归 L12：_load_missing_cos_env 只读解析 .env 中的 COS_* 凭证且不覆盖已有环境变量
+    cos_keys = ("COS_SECRET_ID", "COS_SECRET_KEY", "COS_BUCKET", "COS_REGION")
+    saved_cos = {k: os.environ.get(k) for k in cos_keys}
+    try:
+        for k in cos_keys:
+            os.environ.pop(k, None)
+        os.environ["COS_SECRET_ID"] = "already-set"
+        smoke._load_missing_cos_env(
+            '# COS_SECRET_KEY=ignored\n'
+            'COS_SECRET_ID="should-not-override"\n'
+            "COS_SECRET_KEY='k-secret'\n"
+            "COS_BUCKET=my-bucket # trailing comment\n"
+            "COS_REGION=ap-shanghai\n"
+            "ARK_OTHER=skip-me\n"
+        )
+        check("L12: _load_missing_cos_env 补齐缺失 COS_* 凭证且不覆盖已有变量也不导入非 COS 键",
+              (os.environ.get("COS_SECRET_ID"),
+               os.environ.get("COS_SECRET_KEY"),
+               os.environ.get("COS_BUCKET"),
+               os.environ.get("COS_REGION"),
+               "ARK_OTHER" in os.environ),
+              ("already-set", "k-secret", "my-bucket", "ap-shanghai", False))
+    finally:
+        for k, v in saved_cos.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
     print("[6.2 scripts/windows/run-probe.py 优先读 SQLite data/history.db（UTC+4 对齐），缺表/无库回退 JSON]")
     probe = _load_script("run_probe_db_test", ROOT / "scripts" / "windows" / "run-probe.py")

@@ -46,8 +46,13 @@ EMULATOR_PROCS = (
     "MuMuNxMain.exe",
 )
 EMULATOR_PREFIXES = ("mumu",)
-# 判定模拟器正在持续下载热更新的最低 I/O 增量（256 KiB，过滤冻屏时的零星心跳写盘）
-IO_ACTIVE_DELTA_BYTES = 256 * 1024
+# 判定模拟器正在持续下载热更新的最低单拍 I/O 增量（2 MiB/拍 ≈ 68 KiB/s；
+# 真热更新通常在 MB/s 级，而冻屏模拟器的系统/SQLite 背景写盘噪音一般低于 500 KiB/30s）
+IO_ACTIVE_DELTA_BYTES = 2 * 1024 * 1024
+# 单次开游戏过程最多允许 1 次 I/O 计数回落重建基线（防模拟器子进程反复崩溃/读数抖动无限推迟介入）
+MAX_IO_DROP_RESETS = 1
+# 纯靠模拟器 I/O（无任何 asst.log 节点推进）单次开游戏最多可延长的宽限上限（20 分钟），防止异常写盘死循环永久挡杀
+MAX_IO_ONLY_GRACE_SECONDS = 20 * 60
 _HEAD_BYTES = 64
 
 _LINE = re.compile(rb"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\.\d+\]\[[A-Z]+\]\[Px(\d+)\]\[Tx\d+\] (.*)$")
@@ -68,17 +73,32 @@ _HOT_UPDATE_MARKS = (
 
 
 class Start:
-    """一次尚未结束的开游戏过程：记录 MAA PID、开始时刻、最近推进时刻、点唤醒次数、热更新与 I/O 基线。"""
+    """一次尚未结束的开游戏过程：记录 MAA PID、开始时刻、日志/总进度时刻、点唤醒次数、热更新与 I/O 状态。"""
 
-    __slots__ = ("pid", "at", "progress", "presses", "hot_update", "io_bytes")
+    __slots__ = (
+        "pid",
+        "at",
+        "progress",
+        "log_progress",
+        "presses",
+        "hot_update",
+        "io_bytes",
+        "io_high_water",
+        "io_drop_resets",
+        "io_post_drop_streak",
+    )
 
     def __init__(self, pid: int, at: datetime):
         self.pid = pid
         self.at = at
         self.progress = at
+        self.log_progress = at
         self.presses = 0
         self.hot_update = False
-        self.io_bytes: int | None = None
+        self.io_bytes: int | float | None = None
+        self.io_high_water: int | float | None = None
+        self.io_drop_resets = 0
+        self.io_post_drop_streak = 0
 
 
 def _maa_running(snap) -> bool:
@@ -163,11 +183,15 @@ class Watchdog:
         self._handled: set = set()
 
     def _sample_emulator_io(self, s: Start, now: datetime) -> bool:
-        """信号③：采样模拟器累计读写 I/O，增量达到阈值说明正在下载热更新，刷新进度时钟。
+        """信号③：采样模拟器累计读写 I/O，单拍有效增量达到阈值且在宽限上限内说明正在下载热更新，刷新进度时钟。
 
-        返回值：True 表示本拍刚建立或重建初始 I/O 基线（尚无两拍之间的真实差分样本），
-        调用方须在本拍暂缓出手，等下一拍拿到真实 I/O 增量后再裁决是否真冻屏，
-        守住「重启中继冷接管不影响正在热更新的在跑队列」。
+        返回值：True 表示本拍仅在建立基线或进行回落后单拍确认（尚无可靠增量裁决），调用方本拍暂缓出手：
+        - 首次冷接管采样：建初始基线并暂缓本拍（守住「重启中继冷接管不误杀正在热更新的在跑队列」）；
+        - 计数器回落：同一次开游戏最多允许 `MAX_IO_DROP_RESETS`（1）次重建基线并暂缓 1 拍；超过上限后绝不降基线、
+          绝不暂缓出手，防止计数器连续下降或来回震荡（100→50→99→40）把看门狗无限拖死；
+        - 回落后尚未净超过历史高水位时，须连续 2 拍有效增长才确认真下载（挡住单拍假反弹）；
+        - 每拍滚动推进基线，杜绝冻屏模拟器慢速背景写盘跨多拍累加骗过阈值；
+        - 纯 I/O 延长进度受 `MAX_IO_ONLY_GRACE_SECONDS`（20 分钟）封顶，异常写盘死循环无法永久阻挡介入。
         """
         if self.emu_io is None:
             return False
@@ -177,14 +201,42 @@ class Watchdog:
             return False
         if io_state is not winproc.ProcState.ALIVE:
             return False
-        if s.io_bytes is None or cur_bytes < s.io_bytes:
-            # 首次冷接管采样或模拟器重启后计数回落：只建基线并要求本拍暂缓出手，待下一拍取真实增量
+        cap = s.log_progress + timedelta(seconds=MAX_IO_ONLY_GRACE_SECONDS)
+        if s.io_bytes is None:
+            # 首次冷接管采样：只建初始基线与高水位，要求本拍暂缓出手，待下一拍取真实差分样本
             s.io_bytes = cur_bytes
-            return True
-        if cur_bytes - s.io_bytes >= IO_ACTIVE_DELTA_BYTES:
-            s.io_bytes = cur_bytes
-            if now > s.progress:
-                s.progress = now
+            s.io_high_water = cur_bytes
+            return now <= cap
+        if cur_bytes < s.io_bytes:
+            # 计数器回落：清空回落后连续增长计数；同一次开游戏最多宽限 MAX_IO_DROP_RESETS 次重建基线，
+            # 超过后既不降低基线也不推迟出手，按无进展直接进入超时裁决
+            s.io_post_drop_streak = 0
+            if s.io_drop_resets < MAX_IO_DROP_RESETS and now <= cap:
+                s.io_drop_resets += 1
+                s.io_bytes = cur_bytes
+                return True
+            return False
+        # 计数器未回落：按单拍真实增量判定，并始终把基线滚到本拍值以防低速噪音跨多拍累计触发
+        delta = cur_bytes - s.io_bytes
+        s.io_bytes = cur_bytes
+        prev_hw = s.io_high_water if s.io_high_water is not None else cur_bytes
+        if cur_bytes > prev_hw:
+            s.io_high_water = cur_bytes
+        if delta < IO_ACTIVE_DELTA_BYTES:
+            s.io_post_drop_streak = 0
+            return False
+        if now > cap:
+            # 距上次真实 asst.log 节点推进已超过纯 I/O 宽限上限（20 分钟）：不再延长进度也不给确认宽限
+            return False
+        if s.io_drop_resets > 0 and cur_bytes < prev_hw + IO_ACTIVE_DELTA_BYTES:
+            # 发生过回落且尚未净超历史高水位：第 1 拍只进入观察暂缓（不刷新 progress），
+            # 须连续第 2 拍继续真下载才刷新进度，挡住 100→50→99→40 震荡假进展
+            s.io_post_drop_streak += 1
+            if s.io_post_drop_streak < 2:
+                return True
+        effective = min(now, cap)
+        if effective > s.progress:
+            s.progress = effective
         return False
 
     def tick(self) -> "str | None":
@@ -304,7 +356,9 @@ class Watchdog:
                 if kind == b"SubTaskStart":
                     s.presses += 1
             elif task:
-                # 信号①：任意合法子节点推进（不再写死只认两个旧节点名）均刷新进度时钟
+                # 信号①：任意合法子节点推进（不再写死只认两个旧节点名）均刷新日志进度时钟与总进度时钟
+                if at > s.log_progress:
+                    s.log_progress = at
                 if at > s.progress:
                     s.progress = at
             return

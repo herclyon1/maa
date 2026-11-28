@@ -17,23 +17,32 @@ nothing here may dispatch a queue or spend the user's stamina.
 import ast
 from collections import deque
 import importlib
+import os
 import pathlib
 import re
 import sys
 
 
-def _resolve_imports(mod_name: str, src: str, known_mods: set[str], *, is_pkg: bool = False) -> "set[str] | None":
+def _resolve_imports(
+    mod_name: str,
+    src: "bytes | str",
+    known_mods: set[str],
+    *,
+    is_pkg: bool = False,
+    filename: "str | None" = None,
+) -> "set[str] | None":
     """用真实 `ast.parse` 提取单个模块导入的全部仓内模块名（完整支持子包绝对导入与相对导入）。
 
     覆盖语法形态：
     - `import a.b` / `import a.b as c`
     - `from a.b import c` / `from a.b.c import sym` / 多行括号导入
     - `from . import x` / `from .sub import y` / `from ..core import z` / `from .. import w`
-    源码存在语法错误时返回 None，调用方必须强制把该模块纳入冒烟导入清单以便暴露真实错误。
+    传入原始 `bytes` 时直接复用 Python 解释器自己的导入解码规则（含 PEP 263 编码声明、
+    非法 UTF-8 字节与 NUL 字节检测）；任何语法或编码异常均返回 None，由调用方强制纳入冒烟清单。
     """
     try:
-        tree = ast.parse(src, filename=mod_name)
-    except SyntaxError:
+        tree = ast.parse(src, filename=filename or mod_name)
+    except (SyntaxError, ValueError, UnicodeDecodeError):
         return None
 
     deps: set[str] = set()
@@ -131,14 +140,16 @@ def select_modules(root: pathlib.Path, mods: list[str], changed: set[str]) -> li
 
     def _index_file(mod_name: str, file_path: pathlib.Path, *, is_pkg: bool) -> None:
         try:
-            src = file_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            # 无论普通模块还是子包 __init__.py，读取失败一律强制纳入冒烟以便暴露真实错误
+            # 直接按原始字节读取并交给 ast.parse，100% 复用 Python 解释器导入时的严格解码规则，
+            # 杜绝 errors="replace" 掩盖非法 UTF-8 字节导致真机 import SyntaxError 漏网
+            raw = file_path.read_bytes()
+            deps = _resolve_imports(mod_name, raw, known, is_pkg=is_pkg, filename=str(file_path))
+        except (OSError, SyntaxError, ValueError, UnicodeDecodeError):
+            # 无论普通模块还是子包 __init__.py，读取/编码/语法损坏一律强制纳入冒烟以便暴露真实错误
             forced.add(mod_name)
             return
-        deps = _resolve_imports(mod_name, src, known, is_pkg=is_pkg)
         if deps is None:
-            # 语法错误时无论 is_pkg 为 True 还是 False 一律加入 forced（importlib 支持直接导子包名）
+            # 语法/编码/NUL 字节损坏时无论 is_pkg 为 True 还是 False 一律加入 forced（importlib 支持直接导子包名）
             forced.add(mod_name)
             return
         for dep in deps:
@@ -168,6 +179,30 @@ def select_modules(root: pathlib.Path, mods: list[str], changed: set[str]) -> li
     mod_set = set(mods)
     pick = (visited & mod_set) | forced
     return sorted(pick)
+
+
+def _load_missing_cos_env(env_text: str) -> None:
+    """只读解析 data/.env 中的 COS_* 凭证并按 setdefault 补入进程环境，
+    让 SSH 冒烟检查待办通道时能走与常驻服务一致的 COS 通道（不改磁盘文件，不覆盖已有环境变量）。
+    """
+    for raw_line in env_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, raw_val = line.partition("=")
+        key = key.strip()
+        if not key.startswith("COS_"):
+            continue
+        val = raw_val.strip()
+        if val[:1] in ('"', "'"):
+            end = val.find(val[0], 1)
+            val = val[1:end] if end > 0 else val.strip('"').strip("'")
+        elif val.startswith("#"):
+            val = ""
+        else:
+            val = re.split(r"\s#", val, maxsplit=1)[0].strip()
+        if val:
+            os.environ.setdefault(key, val)
 
 
 def main(argv: "list[str] | None" = None) -> None:
@@ -249,6 +284,7 @@ def main(argv: "list[str] | None" = None) -> None:
     try:
         from ark_relay.features import phone as _inbox  # noqa: PLC0415
         _env = (data / ".env").read_text(encoding="utf-8", errors="replace")
+        _load_missing_cos_env(_env)
         _m = re.search(r"^ARK_INBOX_URL=(.*)$", _env, re.M)
         _url = (_m.group(1).strip().strip('"') if _m else "") or _inbox.DEFAULT_URL
         if _inbox._fetch(_url) is None:

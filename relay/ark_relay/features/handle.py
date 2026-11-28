@@ -130,7 +130,9 @@ _MAAEND_NOTHING_STUB_RE = re.compile(
 
 def _is_maaend_nothing_to_run_stub(text: str) -> bool:
     """仅当整条日志有效非空内容就是 AUTO-MAS 无任务存根时返回 True；真实时间戳行或夹带任务步骤/报错绝不跳过核对。"""
-    non_empty = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    # 剥离文件头可能自带的 UTF-8 BOM（\ufeff），避免带 BOM 的合法无任务存根被误判为非存根
+    cleaned = (text or "").lstrip("\ufeff")
+    non_empty = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
     if len(non_empty) != 1:
         return False
     only = non_empty[0]

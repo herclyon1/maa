@@ -27,8 +27,8 @@ import zlib
 
 from ark_relay.core.config import SERVER_TZ
 
-# 复用已登记的终末地日志解析日志器（无需改动 texts.py 注册表）
-log = logging.getLogger("ark.collector_maaend")
+# 按仓库规范 ark.<模块名> 命名日志器（已在 texts._RELAY_PARTS 登记中文部件名）
+log = logging.getLogger("ark.maafw_parser")
 
 # MaaFramework 日志行头：[YYYY-MM-DD HH:MM:SS(.mmm)][LVL][Px...][Tx...]
 _LINE_HEAD = re.compile(
