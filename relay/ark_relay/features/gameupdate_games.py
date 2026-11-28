@@ -24,7 +24,8 @@ import time
 import urllib.request
 from pathlib import Path
 
-from ark_relay.core.desktop import Desktop, desktop_mutex, kill
+from ark_relay.core.desktop import Desktop, acquire_desktop_lock, kill
+from ark_relay.features.needtable import open_domestic_url
 from ark_relay.features.preupdate import _note
 
 log = logging.getLogger("ark.gameupdate")
@@ -79,21 +80,23 @@ def read_endfield_local_version(game: Path | None, launcher: Path | None = None)
 
 
 def fetch_endfield_latest_version(get=None, timeout: float = 8.0) -> str:
-    """请求鹰角官方 get_latest 接口获取终末地最新版本号（如 '1.7.2'）。"""
+    """请求鹰角官方 get_latest 地址获取终末地最新版本号（如 '1.7.2'），全程走国内域名防跳转护栏。"""
     if get is not None:
         raw = get(EF_LATEST_API)
         payload = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
     else:
         req = urllib.request.Request(EF_LATEST_API, headers={"User-Agent": _EF_LATEST_UA})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with open_domestic_url(req, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8", "replace"))
     if not isinstance(payload, dict):
-        raise ValueError(f"鹰角版本接口返回的不是 JSON 对象：{type(payload).__name__}")
+        log.debug("鹰角官方版本查询返回的不是对象：%s", type(payload).__name__)
+        raise ValueError("官方版本查询返回格式不对")
     box = payload.get("data") if isinstance(payload.get("data"), dict) else payload
     for key in ("version", "client_version"):
         if ver := _norm_ef_version(str(box.get(key) or "")):
             return ver
-    raise ValueError(f"鹰角版本接口缺少 version 字段：{str(payload)[:200]}")
+    log.debug("鹰角官方版本查询结果缺少版本号：%s", str(payload)[:200])
+    raise ValueError("官方版本查询结果里没有版本号")
 
 
 def endfield_needs_update(game: Path | None, launcher: Path | None = None, *,
@@ -120,9 +123,9 @@ def endfield_needs_update(game: Path | None, launcher: Path | None = None, *,
 # ─────────────────────────── common ───────────────────────────
 
 def _spawn(exe: Path, cwd: Path | None = None) -> bool:
-    """在全局桌面互斥体保护下把游戏启动器拉到交互桌面。"""
+    """在全局桌面排他锁保护下把游戏启动器拉到交互桌面。"""
     from ark_relay.features.preupdate import _spawn_interactive  # noqa: PLC0415
-    with desktop_mutex(timeout=30.0):
+    with acquire_desktop_lock(timeout=30.0):
         return _spawn_interactive(exe, cwd or exe.parent, require_console=True)
 
 

@@ -319,10 +319,42 @@ def _yaml_set_unique_scalar(raw: str, key: str, value: Any) -> str:
     if len(hits) != 1:
         raise ValueError(f'找到 {len(hits)} 处 "{key}"，预期恰好 1 处')
 
+    old_val = hits[0][key]
+    lc_info = getattr(hits[0], "lc", None)
+    lc_row = lc_info.data.get(key) if lc_info and hasattr(lc_info, "data") else None
+
     hits[0][key] = value
     buf = StringIO()
     yml.dump(doc, buf)
     out = buf.getvalue()
+
+    # 若仅变更单个标量行，则用 ruamel.yaml 渲染出的新行精准替换该行，让其余未动行
+    # （如列表裸 `-`、流式空值 `{x: , y: ~}` 等）保持逐字节原貌，并用二次反解析证明等价。
+    norm_lines = norm.splitlines(keepends=True)
+    dump_lines = out.splitlines(keepends=True)
+    if (
+        isinstance(lc_row, list)
+        and len(lc_row) >= 4
+        and len(norm_lines) == len(dump_lines)
+        and 0 <= lc_row[0] < len(norm_lines)
+        and (lc_row[2] == lc_row[0] or (lc_row[2] == lc_row[0] + 1 and isinstance(old_val, _YamlNullScalar)))
+    ):
+        k_line = lc_row[0]
+        orig_ln = norm_lines[k_line]
+        new_ln = dump_lines[k_line]
+        prefixes = (f"{key}:", f'"{key}":', f"'{key}':")
+        if orig_ln.lstrip(" ").startswith(prefixes) and new_ln.lstrip(" ").startswith(prefixes):
+            orig_lead = len(orig_ln) - len(orig_ln.lstrip(" "))
+            spliced_ln = (" " * orig_lead) + new_ln.lstrip(" ")
+            cand_lines = list(norm_lines)
+            cand_lines[k_line] = spliced_ln
+            cand = "".join(cand_lines)
+            try:
+                if yml.load(cand) == doc:
+                    out = cand
+            except Exception:  # noqa: BLE001 - 反解析校验不通过时安全退回整份 ruamel.yaml 输出
+                pass
+
     if use_crlf:
         out = out.replace("\r\n", "\n").replace("\n", "\r\n")
     if has_bom:

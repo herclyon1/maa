@@ -237,7 +237,7 @@ def start(cfg) -> bool:
     if not debug.is_dir():
         log.info("调度程序的 debug 目录不存在（%s），终末地开游戏时不叫醒屏幕", debug)
         return False
-    from ark_relay.core.desktop import Desktop, desktop_mutex  # noqa: PLC0415 - Windows-only helper
+    from ark_relay.core.desktop import Desktop, acquire_desktop_lock  # noqa: PLC0415 - Windows-only helper
     desk = Desktop(Path(cfg.state_dir))
     waker, tail = Waker(), Tail(debug / "app.log")
     guard = KeepAwakeGuard()
@@ -245,7 +245,7 @@ def start(cfg) -> bool:
     watching = watch.start(debug, changed)
 
     def _wake_locked() -> bool:
-        with desktop_mutex(timeout=30.0):
+        with acquire_desktop_lock(timeout=30.0):
             return desk.wake()
 
     def run() -> None:

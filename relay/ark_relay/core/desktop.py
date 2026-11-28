@@ -81,23 +81,23 @@ log = logging.getLogger("ark.desktop")
 
 # PowerShell 7 默认安装路径（零 PowerShell 5.1 回退；Windows 侧优先从注册表动态取最高版本）
 PWSH = Path(r"C:\Program Files\PowerShell\7\pwsh.exe")
-# Windows 全局跨进程互斥体名：统一串行化桌面读屏/点击/截图/启动器/亮屏，防止多进程互相抢前台焦点
-DESKTOP_MUTEX_NAME = r"Global\ArkRelayDesktopMutex"
+# Windows 全局跨进程桌面排他锁名：统一串行化桌面读屏/点击/截图/启动器/亮屏，防止多进程互相抢前台焦点
+DESKTOP_LOCK_NAME = r"Global\ArkRelayDesktopLock"
 _WAIT_OBJECT_0 = 0x00000000
 _WAIT_ABANDONED = 0x00000080
 _WAIT_TIMEOUT = 0x00000102
 _ERROR_ACCESS_DENIED = 5
 _SYNCHRONIZE = 0x00100000
 _RUN_LOCK = threading.Lock()
-_MUTEX_TL = threading.local()
-# 测试可替换此钩子模拟 Windows kernel32 命名互斥体行为
-_WIN_MUTEX_BACKEND = None
+_DESKTOP_LOCK_TL = threading.local()
+# 测试可替换此钩子模拟 Windows kernel32 跨进程排他锁行为
+_WIN_LOCK_BACKEND = None
 
 
 def _win_kernel32():
     """返回绑定好原型声明的 kernel32 句柄（支持单测注入桩后端）。"""
-    if _WIN_MUTEX_BACKEND is not None:
-        return _WIN_MUTEX_BACKEND
+    if _WIN_LOCK_BACKEND is not None:
+        return _WIN_LOCK_BACKEND
     import ctypes  # noqa: PLC0415
     from ctypes import wintypes  # noqa: PLC0415
 
@@ -115,32 +115,35 @@ def _win_kernel32():
     return k32
 
 
-def _win_mutex_acquire(name: str, timeout: float) -> int:
-    """在 Windows 上创建或打开跨进程命名互斥体并等待持有，超时抛 TimeoutError。"""
+def _win_lock_acquire(name: str, timeout: float) -> int:
+    """在 Windows 上创建或打开跨进程桌面排他锁并等待持有，超时抛 TimeoutError。"""
     import ctypes  # noqa: PLC0415
 
     k32 = _win_kernel32()
     handle = k32.CreateMutexW(None, False, name)
     if not handle:
-        err = ctypes.get_last_error() if _WIN_MUTEX_BACKEND is None else getattr(k32, "last_error", 0)
+        err = ctypes.get_last_error() if _WIN_LOCK_BACKEND is None else getattr(k32, "last_error", 0)
         if err == _ERROR_ACCESS_DENIED:
             handle = k32.OpenMutexW(_SYNCHRONIZE, False, name)
         if not handle:
-            raise OSError(f"无法创建或打开全局桌面互斥体 {name}（错误码 {err}）")
+            log.debug("无法创建或打开桌面排他锁 %s（错误码 %s）", name, err)
+            raise OSError("无法打开桌面操作排他锁")
     ms = int(max(0.0, float(timeout)) * 1000)
     res = k32.WaitForSingleObject(handle, ms)
     if res in (_WAIT_OBJECT_0, _WAIT_ABANDONED):
         if res == _WAIT_ABANDONED:
-            log.info("桌面互斥体：上次持有进程异常退出，已安全接管 %s", name)
+            log.info("桌面操作排他锁：上次持有方异常退出，已安全接管")
         return handle
     k32.CloseHandle(handle)
     if res == _WAIT_TIMEOUT:
-        raise TimeoutError(f"等待全局桌面互斥体 {name} 超时（{timeout:.1f} 秒）")
-    raise OSError(f"等待全局桌面互斥体 {name} 失败（返回值 0x{res:X}）")
+        log.debug("等待桌面排他锁 %s 超时（%.1f 秒）", name, timeout)
+        raise TimeoutError("桌面操作排他锁等待超时")
+    log.debug("等待桌面排他锁 %s 失败（返回值 0x%X）", name, res)
+    raise OSError("等待桌面操作排他锁失败")
 
 
-def _win_mutex_release(handle: int) -> None:
-    """释放并关闭 Windows 命名互斥体句柄。"""
+def _win_lock_release(handle: int) -> None:
+    """释放并关闭 Windows 跨进程桌面排他锁句柄。"""
     if not handle:
         return
     try:
@@ -148,41 +151,42 @@ def _win_mutex_release(handle: int) -> None:
         k32.ReleaseMutex(handle)
         k32.CloseHandle(handle)
     except Exception:
-        log.debug("释放全局桌面互斥体句柄失败", exc_info=True)
+        log.debug("释放桌面操作排他锁句柄失败", exc_info=True)
 
 
 @contextmanager
-def desktop_mutex(timeout: float = 90.0, *, name: str = DESKTOP_MUTEX_NAME):
-    """全局跨进程桌面互斥体（同线程可重入，跨线程与跨进程严格串行）。
+def acquire_desktop_lock(timeout: float = 90.0, *, name: str = DESKTOP_LOCK_NAME):
+    """全局跨进程桌面排他锁（同线程可重入，跨线程与跨进程严格串行）。
 
-    - Windows 生产环境：先取进程内互斥锁，再持 Win32 命名互斥体 Global\\ArkRelayDesktopMutex；
-    - 非 Windows（macOS/Linux 单测环境）：自动降级为进程内互斥锁并严格支持 timeout 超时。
+    - Windows 生产环境：先取进程内锁，再持 Win32 命名排他锁 Global\\ArkRelayDesktopLock；
+    - 非 Windows（macOS/Linux 单测环境）：自动降级为进程内锁并严格支持 timeout 超时。
     """
-    depth = getattr(_MUTEX_TL, "depth", 0)
+    depth = getattr(_DESKTOP_LOCK_TL, "depth", 0)
     if depth > 0:
-        _MUTEX_TL.depth = depth + 1
+        _DESKTOP_LOCK_TL.depth = depth + 1
         try:
             yield
         finally:
-            _MUTEX_TL.depth = depth
+            _DESKTOP_LOCK_TL.depth = depth
         return
 
     deadline = time.monotonic() + max(0.0, float(timeout))
     if not _RUN_LOCK.acquire(timeout=max(0.0, float(timeout))):
-        raise TimeoutError(f"等待桌面互斥锁超时（{timeout:.1f} 秒）")
+        log.debug("进程内桌面排他锁等待超时（%.1f 秒）", timeout)
+        raise TimeoutError("桌面操作排他锁等待超时")
     win_handle = 0
     try:
-        if IS_WINDOWS or _WIN_MUTEX_BACKEND is not None:
+        if IS_WINDOWS or _WIN_LOCK_BACKEND is not None:
             left = max(0.0, deadline - time.monotonic())
-            win_handle = _win_mutex_acquire(name, left)
-        _MUTEX_TL.depth = 1
+            win_handle = _win_lock_acquire(name, left)
+        _DESKTOP_LOCK_TL.depth = 1
         try:
             yield
         finally:
-            _MUTEX_TL.depth = 0
+            _DESKTOP_LOCK_TL.depth = 0
     finally:
         if win_handle:
-            _win_mutex_release(win_handle)
+            _win_lock_release(win_handle)
         _RUN_LOCK.release()
 
 
@@ -839,11 +843,12 @@ class Desktop:
             timeout: float | None = None, *, warn_error: bool = True) -> dict:
         wait_s = float(timeout or self.timeout)
         try:
-            with desktop_mutex(timeout=wait_s):
+            with acquire_desktop_lock(timeout=wait_s):
                 data = self._run(actions, focus, timeout, warn_error=warn_error)
         except TimeoutError as exc:
-            (log.warning if warn_error else log.info)("桌面助手等待全局互斥体超时：%s", exc)
-            data = {"ok": False, "log": [f"互斥体超时：{exc}"], "ocr": [], "shot": ""}
+            log.debug("桌面操作排他锁等待超时详情：%s", exc)
+            (log.warning if warn_error else log.info)("桌面操作排他锁等待超时，本次跳过操作")
+            data = {"ok": False, "log": ["桌面操作排他锁等待超时，本次跳过操作"], "ocr": [], "shot": ""}
         try:
             self._remember(actions, focus, data)
         except Exception:  # the trace is evidence only; never breaks a run
@@ -975,15 +980,16 @@ class Desktop:
                   uia=None) -> bool:
         """优先通过 Windows UIAutomation 控件树查找并点击目标按钮，找不到时安全返回 False 交由 OCR 兜底。
 
-        全程持全局桌面互斥体 Global\\ArkRelayDesktopMutex；绝不越窗误点，且两字短词强制整名相等。
+        全程持全局桌面排他锁 Global\\ArkRelayDesktopLock；绝不越窗误点，按钮文案严格防误触。
         """
         wants = [text] if isinstance(text, str) else list(text)
         label = " / ".join(str(w) for w in wants)
         try:
-            with desktop_mutex(timeout=max(float(timeout), 15.0)):
+            with acquire_desktop_lock(timeout=max(float(timeout), 15.0)):
                 ok, detail = uia_click_button(focus, wants, timeout=timeout, uia=uia)
         except TimeoutError as exc:
-            ok, detail = False, f"等待全局桌面互斥体超时：{exc}"
+            log.debug("桌面 UIA 等待排他锁超时详情：%s", exc)
+            ok, detail = False, "桌面操作排他锁等待超时，本次跳过操作"
         except Exception as exc:  # noqa: BLE001 - UIA 异常绝不中断流程，安全回退 OCR
             ok, detail = False, f"UIA 异常：{type(exc).__name__}: {exc}"
         try:
@@ -998,7 +1004,7 @@ class Desktop:
 
 
 _UIA_MAX_NODES = 500
-# 常见浏览器进程与标题特征：UIA 按 title: 查找时一律跳过，避免把浏览器标签页误认成游戏或启动器窗口
+# 国内外常见浏览器可执行名与标题特征：UIA 按 title: 查找时一律跳过，避免误点网页标签页
 _UIA_BROWSER_EXES = (
     "chrome.exe",
     "msedge.exe",
@@ -1007,17 +1013,31 @@ _UIA_BROWSER_EXES = (
     "opera.exe",
     "vivaldi.exe",
     "iexplore.exe",
-    "360chrome.exe",
     "360se.exe",
+    "360chrome.exe",
+    "360chromex.exe",
     "qqbrowser.exe",
     "sogouexplorer.exe",
+    "quark.exe",
+    "baidubrowser.exe",
+    "2345explorer.exe",
+    "ucbrowser.exe",
+    "liebao.exe",
 )
 _UIA_BROWSER_STEMS = frozenset(exe.removesuffix(".exe") for exe in _UIA_BROWSER_EXES)
 _UIA_BROWSER_TITLE_RE = re.compile(
-    r"(?:[-—]\s*(?:google\s+chrome|chrome|microsoft\s*\u200b?\s*edge|edge|"
-    r"mozilla\s+firefox|firefox|brave|opera|vivaldi)\b|"
-    r"^(?:google\s+chrome|microsoft\s*\u200b?\s*edge|mozilla\s+firefox|brave)$)",
+    r"(?:[-—–|]\s*(?:google\s+chrome|chrome|microsoft\s*\u200b?\s*edge|edge|"
+    r"mozilla\s+firefox|firefox|brave|opera|vivaldi|夸克|2345)(?=\s|$|[\d.(（\-—])|"
+    r"(?:360安全浏览器|360极速浏览器|360浏览器|qq浏览器|"
+    r"搜狗高速浏览器|搜狗浏览器|夸克浏览器|百度浏览器|"
+    r"2345[^\s]{0,6}浏览器|uc浏览器|猎豹(?:安全)?浏览器)|"
+    r"^(?:google\s+chrome|microsoft\s*\u200b?\s*edge|mozilla\s+firefox|brave|夸克)$)",
     re.I,
+)
+_UIA_PUNCT_RE = re.compile(r"[\s\u3000·•.,，。!！?？:：;；…()（）\[\]【】「」『』<>《》\"'`]+")
+_UIA_SAFE_PREFIXES = ("立即",)
+_UIA_REJECT_TOKENS = (
+    "取消", "不要", "关闭", "跳过", "拒绝", "说明", "详情", "帮助", "退出", "暂不", "以后", "稍后",
 )
 
 
@@ -1032,18 +1052,31 @@ def _uia_browser_pids() -> set[int]:
     return set()
 
 
-def _uia_is_browser_window(win, browser_pids: set[int]) -> bool:
-    """判断一个 UIA 顶层窗口是否属于浏览器（PID、ProcessName、标题后缀三重识别）。"""
+def _uia_win_pid(win) -> int:
+    """安全读取单个 UIA 顶层窗口的 ProcessId；COM 报错（如关闭中的窗口）隔离返回 0。"""
     try:
-        pid = int(getattr(win, "ProcessId", 0) or 0)
-    except (TypeError, ValueError):
-        pid = 0
+        return int(getattr(win, "ProcessId", 0) or 0)
+    except Exception:  # noqa: BLE001 - 单个即将关闭窗口的 COM 异常不得中断其他窗口遍历
+        return 0
+
+
+def _uia_win_str(win, attr: str) -> str:
+    """安全读取单个 UIA 窗口字符串属性，隔离单窗口 COM 异常。"""
+    try:
+        return str(getattr(win, attr, "") or "").strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _uia_is_browser_window(win, browser_pids: set[int]) -> bool:
+    """判断一个 UIA 顶层窗口是否属于浏览器（PID、ProcessName、标题特征三重识别）。"""
+    pid = _uia_win_pid(win)
     if pid > 0 and pid in browser_pids:
         return True
-    pname = str(getattr(win, "ProcessName", "") or "").strip().lower().removesuffix(".exe")
+    pname = _uia_win_str(win, "ProcessName").lower().removesuffix(".exe")
     if pname and pname in _UIA_BROWSER_STEMS:
         return True
-    wname = str(getattr(win, "Name", "") or "").strip()
+    wname = _uia_win_str(win, "Name")
     return bool(wname and _UIA_BROWSER_TITLE_RE.search(wname))
 
 
@@ -1051,9 +1084,10 @@ def _uia_find_window(uia, focus: str | None):
     """在 UIA 顶层窗口里按 focus（'title:标题子串' 或进程名）定位目标窗口，找不到严格返回 None。
 
     安全红线（fail-closed）：
-    1. 显式 `title:` 匹配自动跳过常见浏览器进程与浏览器窗口，绝不点进网页标签页；
+    1. 显式 `title:` 匹配自动跳过国内外常见浏览器进程与浏览器窗口，绝不点进网页标签页；
     2. 按进程名定位时严格通过原生 winproc 查询真实在跑 PID：目标进程未运行或拿不到 PID 一律返回 None，
-       绝不退回宽泛窗口标题子串去误点标题恰好含进程名的浏览器窗口。
+       绝不退回宽泛窗口标题子串去误点标题恰好含进程名的浏览器窗口；
+    3. 单个损坏/关闭中窗口读取 COM 属性失败只跳过该窗口，绝不中断后续真窗口查找。
     """
     root = uia.GetRootControl()
     if not focus:
@@ -1068,7 +1102,7 @@ def _uia_find_window(uia, focus: str | None):
         for w in children:
             if _uia_is_browser_window(w, browser_pids):
                 continue
-            if want in str(getattr(w, "Name", "") or ""):
+            if want in _uia_win_str(w, "Name"):
                 return w
         return None
     # 按进程名定位：先用 Batch 3A 原生 winproc 拿真实在跑 PID 集合，拿不到一律 fail-closed 拒点
@@ -1083,10 +1117,7 @@ def _uia_find_window(uia, focus: str | None):
     if not pids:
         return None
     for w in children:
-        try:
-            wpid = int(getattr(w, "ProcessId", 0) or 0)
-        except (TypeError, ValueError):
-            continue
+        wpid = _uia_win_pid(w)
         if wpid in pids:
             return w
     return None
@@ -1095,26 +1126,53 @@ def _uia_find_window(uia, focus: str | None):
 def _uia_match_rank(ctrl_name: str, ctrl_type: str, wants: list[str]) -> "tuple[int, int] | None":
     """评估控件与目标按钮文案的匹配优先级（越小越优）；非 ButtonControl 或不匹配返回 None。
 
-    安全规则：
-    1. 严格仅允许点击 ButtonControl（绝不点 HyperlinkControl / TextControl 等），避免误点超链接跳网页；
-    2. <=2 字短词（如「确认」「更新」）必须整名完全相等，杜绝误点长标题按钮；
-    3. >=3 字文案优先整名精确匹配，其次按钮名子串匹配。
+    严格防误触规则：
+    1. 严格仅允许点击 ButtonControl（绝不点 HyperlinkControl / TextControl 等）；
+    2. 规范化去除空白与标点后要求整名相等，严禁任意子串匹配；
+    3. 仅对 >=3 字目标额外放行正向安全前缀（如「立即更新游戏」匹配「更新游戏」）；
+    4. 显式拒绝含「取消 / 不要 / 关闭 / 跳过 / 拒绝 / 说明 / 详情 / 帮助」等否定或说明词的按钮，
+       杜绝把「开始游戏说明」当「开始游戏」、把「取消更新游戏」当「更新游戏」。
     """
     if ctrl_type != "ButtonControl":
         return None
-    got = ctrl_name.replace(" ", "")
+    got = _UIA_PUNCT_RE.sub("", ctrl_name)
     if not got:
         return None
-    for idx, want in enumerate(wants):
-        if len(want) <= 2:
-            if got == want:
-                return (0, idx)
-        else:
-            if got == want:
-                return (0, idx)
-            if want in got:
-                return (1, idx)
+    for idx, raw_want in enumerate(wants):
+        want = _UIA_PUNCT_RE.sub("", raw_want)
+        if not want:
+            continue
+        if any(bad in got and bad not in want for bad in _UIA_REJECT_TOKENS):
+            continue
+        if got == want:
+            return (0, idx)
+        if len(want) >= 3 and any(got == prefix + want for prefix in _UIA_SAFE_PREFIXES):
+            return (1, idx)
     return None
+
+
+def _uia_node_info(node) -> "tuple[bool, str, str] | None":
+    """安全读取单个 UIA 控件的 IsEnabled / Name / ControlTypeName，隔离 COM 属性异常。"""
+    try:
+        enabled = getattr(node, "IsEnabled", True)
+        if enabled is False:
+            return False, "", ""
+        cname = str(getattr(node, "Name", "") or "")
+        ctype = str(getattr(node, "ControlTypeName", "") or "")
+        return True, cname, ctype
+    except Exception:  # noqa: BLE001 - 单控件读属性抛错时不点击且不中止整棵树遍历
+        return None
+
+
+def _uia_node_children(node) -> list:
+    """安全展开单个 UIA 控件子节点，隔离 COM 枚举异常。"""
+    get_children = getattr(node, "GetChildren", None)
+    if not callable(get_children):
+        return []
+    try:
+        return list(get_children() or [])
+    except Exception:  # noqa: BLE001
+        return []
 
 
 def _uia_invoke_or_click(win, ctrl) -> str:
@@ -1190,22 +1248,16 @@ def uia_click_button(focus: str | None, texts: "str | tuple[str, ...] | list[str
     while queue and visited < _UIA_MAX_NODES and time.monotonic() < deadline:
         node = queue.pop(0)
         visited += 1
-        enabled = getattr(node, "IsEnabled", True)
-        if enabled is False:
+        info = _uia_node_info(node)
+        if info is None or not info[0]:
             continue
-        cname = str(getattr(node, "Name", "") or "")
-        ctype = str(getattr(node, "ControlTypeName", "") or "")
+        _enabled, cname, ctype = info
         rank = _uia_match_rank(cname, ctype, wants)
         if rank is not None and (best is None or rank < best[0]):
             best = (rank, node, cname, ctype)
             if rank == (0, 0):  # 精确命中的首个目标 ButtonControl 直接锁定
                 break
-        get_children = getattr(node, "GetChildren", None)
-        if callable(get_children):
-            try:
-                queue.extend(get_children() or [])
-            except Exception:  # noqa: BLE001
-                continue
+        queue.extend(_uia_node_children(node))
 
     if best is None:
         return False, f"窗口内扫描 {visited} 个控件未找到「{'/'.join(wants)}」"

@@ -174,55 +174,91 @@ def section_of(name: str, kind: str) -> str | None:
     return "通用"
 
 
+# 严禁国产游戏数据抓取命中的境外域名后缀（含 GitHub / GitHub Pages / jsDelivr / 各类 GitHub 代理换皮域）
 _FORBIDDEN_OVERSEAS_SUFFIXES = (
     "githubusercontent.com",
     "github.com",
+    "github.io",
+    "githubassets.com",
     "jsdelivr.net",
     "gh-proxy.com",
+    "gh-proxy.org",
+    "gh-proxy.net",
+    "ghproxy.com",
+    "ghproxy.net",
+    "ghproxy.cc",
+    "ghproxy.org",
+    "ghproxy.cn",
+    "ghfast.top",
+    "ghp.ci",
+    "ghps.cc",
+)
+# 域名任意标签命中以下关键词一律视作 GitHub 代理换皮站（绝不误伤 notgithub.com / github.com.cn 等非代理域名）
+_FORBIDDEN_OVERSEAS_LABEL_TOKENS = (
+    "ghproxy",
+    "gh-proxy",
 )
 
 
 class ForbiddenOverseasError(ValueError):
-    """运行期硬护栏异常：命中海外 GitHub / jsDelivr / gh-proxy 域名（含重定向目标）时立即阻断，不做重试。"""
+    """运行期硬护栏异常：命中境外站点或 GitHub 代理域名（含重定向目标）时立即阻断，不做重试。"""
 
 
 def _is_forbidden_overseas(url: str) -> bool:
-    """运行期硬护栏：拒绝向海外 GitHub / jsDelivr / gh-proxy 域名发任何国产游戏数据请求。"""
-    host = (urllib.parse.urlsplit(str(url or "")).hostname or "").lower().rstrip(".")
+    """运行期硬护栏：拒绝向境外站点及 GitHub 代理域名发任何国产游戏数据请求。"""
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    host = (urllib.parse.urlsplit(raw).hostname or "").lower().rstrip(".")
     if not host:
         return False
-    return any(host == suf or host.endswith("." + suf) for suf in _FORBIDDEN_OVERSEAS_SUFFIXES)
+    if any(host == suf or host.endswith("." + suf) for suf in _FORBIDDEN_OVERSEAS_SUFFIXES):
+        return True
+    labels = host.split(".")
+    return any(tok in lbl for lbl in labels for tok in _FORBIDDEN_OVERSEAS_LABEL_TOKENS)
 
 
 class _DomesticRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """防海外重定向护栏：对每次 301/302/303/307/308 跳转目标复查海外域名，命中立刻拦截抛错。"""
+    """防境外重定向护栏：对每次 301/302/303/307/308 跳转目标复查境外域名，命中立刻拦截抛错。"""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         # urllib 在进入本钩子前已按当前请求地址把相对/协议相对 Location 拼成完整 newurl
-        if _is_forbidden_overseas(newurl):
+        target = str(newurl or "").strip()
+        if _is_forbidden_overseas(target):
             try:
                 fp.close()
             except Exception:  # noqa: BLE001 - 关闭旧响应流失败不影响拦截抛错
                 pass
-            raise ForbiddenOverseasError(
-                f"禁止从海外 GitHub/jsDelivr 域名拉取国产游戏数据（重定向目标）：{newurl}"
-            )
+            log.debug("重定向目标指向境外站点，已按规则拦截：%s", target)
+            raise ForbiddenOverseasError("地址指向境外站点，已按规则拦截")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def open_domestic_url(req: urllib.request.Request | str, timeout: float = 30, *, opener=None):
-    """带首跳与重定向双护栏的国内 HTTP(S) 拉取入口（绝不跟随跳转连往海外域名）。
+def open_domestic_url(
+    req: urllib.request.Request | str,
+    timeout: float = 30,
+    *,
+    opener=None,
+    handlers=(),
+):
+    """统一国内游戏数据 HTTP(S) 拉取入口（首跳与 301/302/303/307/308 重定向双护栏）。
 
-    若单测替换了 `urllib.request.urlopen`（或显式传入自定义 `opener`），仍走测试替身；
-    实网请求一律用挂载 `_DomesticRedirectHandler` 的独立 opener，不受全局默认 opener 影响。
+    - 同时接受 `str` 与 `urllib.request.Request`；
+    - 首跳或任意跳转命中境外域名时立即抛出 `ForbiddenOverseasError` 且零重试；
+    - 若单测替换了 `urllib.request.urlopen`（或显式传入自定义 `opener`），仍走测试替身；
+    - 实网请求一律用挂载 `_DomesticRedirectHandler` 的独立 opener，不受全局默认 opener 影响。
     """
     url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
     if _is_forbidden_overseas(url):
-        raise ForbiddenOverseasError(f"禁止从海外 GitHub/jsDelivr 域名拉取国产游戏数据：{url}")
+        log.debug("请求地址指向境外站点，已按规则拦截：%s", url)
+        raise ForbiddenOverseasError("地址指向境外站点，已按规则拦截")
     base = opener if opener is not None else urllib.request.urlopen
     if base is not netretry._REAL_URLOPEN:
         return base(req, timeout=timeout)
-    return urllib.request.build_opener(_DomesticRedirectHandler()).open(req, timeout=timeout)
+    hlist = list(handlers)
+    if not any(isinstance(h, _DomesticRedirectHandler) for h in hlist):
+        hlist.insert(0, _DomesticRedirectHandler())
+    return urllib.request.build_opener(*hlist).open(req, timeout=timeout)
 
 
 def _retry(fn, tries=4, wait=2):
@@ -429,7 +465,8 @@ class RulesSource:
             data = loads(fp.read_text(encoding="utf-8"))
         else:
             if _is_forbidden_overseas(raw_url):
-                raise ForbiddenOverseasError(f"禁止从海外 GitHub/jsDelivr 域名拉取国产游戏数据：{raw_url}")
+                log.debug("需求表请求地址指向境外站点，已按规则拦截：%s", raw_url)
+                raise ForbiddenOverseasError("地址指向境外站点，已按规则拦截")
 
             def once():
                 req = urllib.request.Request(raw_url, headers={"User-Agent": "ark-need-table"})

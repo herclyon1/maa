@@ -326,10 +326,9 @@ _EF_ROUTE_IMPORT_RE = re.compile(
 _EF_REL_IMPORT_RE = re.compile(
     r"""(?:from\s*|import\(\s*)["'](\./[^"']+\.js)["']""")
 
+# 仅用于非静默对账粗扫（正式提取全部走顶层属性词法器，避免字符串内假键与嵌套对象串扰）
 _AK_KEY_NAME = re.compile(r"""(?<![A-Za-z0-9_$-])(?:"name"|'name'|name)\s*:\s*["']([^"']+)["']""")
 _AK_KEY_START = re.compile(r"""(?<![A-Za-z0-9_$-])(?:"startDate"|'startDate'|startDate)\s*:\s*["'](\d{4}-\d{2}-\d{2})["']""")
-_AK_KEY_DISABLED = re.compile(r"""(?<![A-Za-z0-9_$-])(?:"disabled"|'disabled'|disabled)\s*:\s*(?:true|!0)(?![\w$])""")
-_AK_KEY_INACCURATE = re.compile(r"""(?<![A-Za-z0-9_$-])(?:"accuracyFlag"|'accuracyFlag'|accuracyFlag)\s*:\s*(?:false|!1)(?![\w$])""")
 
 _EF_KEY_CHAR = re.compile(r"""(?<![A-Za-z0-9_$-])(?:"character"|'character'|character)\s*:\s*["']([^"']+)["']""")
 _EF_KEY_POOL = re.compile(r"""(?<![A-Za-z0-9_$-])(?:"poolName"|'poolName'|poolName)\s*:\s*["']([^"']+)["']""")
@@ -337,11 +336,22 @@ _EF_KEY_START = re.compile(r"""(?<![A-Za-z0-9_$-])(?:"poolStart"|'poolStart'|poo
 _EF_KEY_END = re.compile(r"""(?<![A-Za-z0-9_$-])(?:"poolEnd"|'poolEnd'|poolEnd)\s*:\s*["'](\d{4}[/-]\d{1,2}[/-]\d{1,2}\s+\d{1,2}:\d{2}:\d{2})["']""")
 
 _YITULIU_ALLOWED_DOMAIN = "yituliu.cn"
+_FLAT_OBJ_RE = re.compile(r"\{([^{}]*)\}")
+_AK_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_EF_CLOCK_RE = re.compile(r"^\d{4}[/-]\d{1,2}[/-]\d{1,2}\s+\d{1,2}:\d{2}:\d{2}$")
 _JS_INTEREST_RE = re.compile(r"""['"`/{}]""")
-_JS_REGEX_PREV_CHARS = frozenset("(,=:[!&|?{};\n\r+~^%")
+_JS_TPL_RE = re.compile(r"[\\`$]")
+_JS_VAL_RE = re.compile(r"""['"`/()\[\]{},;]""")
+# 允许后接正则字面量的前导符号（含 `>` 覆盖箭头函数 `=>/…/` 以及 `*`、`-`、`<` 等运算符；后置 `++`/`--` 单独排除）
+_JS_REGEX_PREV_CHARS = frozenset("(,=:[!&|?{};\n\r+~^%*-<>")
 _JS_REGEX_PREV_KEYWORDS = frozenset({
-    "return", "case", "throw", "in", "of", "typeof", "void", "delete", "new", "yield", "await",
+    "return", "case", "throw", "in", "of", "typeof", "void", "delete",
+    "new", "yield", "await", "else", "do", "instanceof",
 })
+_JS_SIMPLE_ESCAPES = {
+    "n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f",
+    "v": "\v", "0": "\0", "\\": "\\", "'": "'", '"': '"', "`": "`", "/": "/",
+}
 
 def _json(url: str, ua: str, data: "bytes | None" = None,
           headers: "dict | None" = None, timeout: int = 20) -> dict:
@@ -399,9 +409,10 @@ def _read(req, url: str, data: "bytes | None", timeout: int) -> bytes:
 
 def _read_once(req, url: str, data: "bytes | None", timeout: int, *,
                pin_ip: str = "", peer_box: "list[str] | None" = None) -> bytes:
-    # 国产游戏卡池与一图流一律禁连海外域名，首跳与任意 3xx 重定向目标均由护栏拦截
+    # 国产游戏卡池与一图流一律禁连境外域名，首跳与任意 3xx 重定向目标均由护栏拦截
     if _is_forbidden_overseas(url):
-        exc = ForbiddenOverseasError(f"禁止从海外域名拉取国产游戏卡池数据：{url}")
+        log.debug("卡池地址指向境外站点，已按规则拦截：%s", url)
+        exc = ForbiddenOverseasError("地址指向境外站点，已按规则拦截")
         tape.answer("web", url, req=data, error=exc)
         raise exc
     try:
@@ -447,32 +458,33 @@ def _is_allowed_yituliu_url(url: str, base: str) -> bool:
     return bool(base_host) and host == base_host
 
 
-def _skip_js_string(text: str, start: int, quote: str) -> int:
-    """从引号位置 start 跳过整段 JS 字符串字面量（尊重反斜杠转义，单/双引号遇未转义换行即止）。"""
+def _skip_js_quoted(text: str, start: int, quote: str) -> int:
+    """从单/双引号位置 start 跳过整段 JS 字符串字面量（尊重反斜杠转义，遇未转义换行即止）。"""
     n = len(text)
     i = start + 1
-    multiline = quote == "`"
     while i < n:
         ch = text[i]
         if ch == "\\":
             i += 2
             continue
-        if ch == quote:
-            return i + 1
-        if not multiline and ch in ("\n", "\r"):
+        if ch == quote or ch in ("\n", "\r"):
             return i + 1
         i += 1
     return n
 
 
 def _is_js_regex_start(text: str, slash_pos: int) -> bool:
-    """判断 slash_pos 处的 `/` 是否开启 JS 正则字面量（而非普通除法运算符）。"""
+    """判断 slash_pos 处的 `/` 是否开启 JS 正则字面量（显式覆盖箭头函数 `=>/…/` 与常见运算符，排除后置 `++`/`--`）。"""
     j = slash_pos - 1
     while j >= 0 and text[j] in " \t":
         j -= 1
     if j < 0:
         return True
     prev = text[j]
+    if prev == ">" and j > 0 and text[j - 1] == "=":
+        return True
+    if prev in ("+", "-") and j > 0 and text[j - 1] == prev:
+        return False
     if prev in _JS_REGEX_PREV_CHARS:
         return True
     if prev.isalpha() or prev in ("_", "$"):
@@ -483,75 +495,373 @@ def _is_js_regex_start(text: str, slash_pos: int) -> bool:
     return False
 
 
-def _skip_js_regex(text: str, start: int) -> int:
-    """尝试跳过单行 JS 正则字面量 `/.../`; 若同行未闭合则按普通除号仅前进 1 字节。"""
+def _skip_js_regex(text: str, start: int, rx_state: list[int]) -> int:
+    """线性时间跳过单行 JS 正则字面量 `/.../`；若同行未闭合按普通除号前进 1 字节。
+
+    `rx_state = [fail_line_end, cls_lo, cls_hi, no_slash_from]` 记录当前行最近一次未闭合扫描
+    已证实的字符类边界与无 `/` 尾段起点，保证病态输入（如 8000 个未闭合 `(/[`）严格 O(N) 完成。
+    """
     n = len(text)
+    fail_end, cls_lo, cls_hi, no_slash = rx_state
+    if start >= fail_end:
+        fail_end = cls_lo = cls_hi = no_slash = -1
     i = start + 1
     in_class = False
+    cur_lb = -1
+    closed_lb = -1
+    closed_rb = -1
+    last_exit = start + 1
     while i < n:
+        if fail_end > 0 and not in_class and no_slash >= 0 and i >= no_slash:
+            return start + 1
         ch = text[i]
         if ch == "\\":
+            if i + 1 < n and text[i + 1] in ("\n", "\r"):
+                i += 1
+                continue
             i += 2
             continue
         if ch in ("\n", "\r"):
+            if in_class:
+                rx_state[:] = [i, cur_lb, i, i]
+            else:
+                rx_state[:] = [i, closed_lb, closed_rb, last_exit]
             return start + 1
-        if ch == "[":
+        if in_class:
+            if ch == "]":
+                in_class = False
+                closed_lb, closed_rb = cur_lb, i
+                last_exit = i + 1
+            i += 1
+        elif ch == "[":
+            if fail_end > 0 and cls_lo >= 0 and cls_lo <= i < cls_hi:
+                if cls_hi >= fail_end:
+                    return start + 1
+                i = cls_hi + 1
+                last_exit = i
+                continue
             in_class = True
-        elif ch == "]" and in_class:
-            in_class = False
-        elif ch == "/" and not in_class:
+            cur_lb = i
+            i += 1
+        elif ch == "/":
             return i + 1
-        i += 1
+        else:
+            i += 1
+    if in_class:
+        rx_state[:] = [n, cur_lb, n, n]
+    else:
+        rx_state[:] = [n, closed_lb, closed_rb, last_exit]
     return start + 1
 
 
-def _iter_top_level_objects(text: str):
-    """平衡大括号扫描器：按栈提取每个 `{...}` 对象的直属内容（嵌套 `{...}` 折叠为 `{}`）。
+def _advance_js_slash(src: str, i: int, rx_state: list[int]) -> int:
+    """处理源码位置 i 处的 `/`：依次判定行注释 `//`、块注释 `/*...*/`、正则字面量 `/.../` 或普通除号。"""
+    n = len(src)
+    nxt = src[i + 1] if i + 1 < n else ""
+    if nxt == "/":
+        nl = src.find("\n", i + 2)
+        return n if nl < 0 else nl + 1
+    if nxt == "*":
+        end = src.find("*/", i + 2)
+        return n if end < 0 else end + 2
+    if _is_js_regex_start(src, i):
+        return _skip_js_regex(src, i, rx_state)
+    return i + 1
 
-    正确跳过单/双引号与模板字符串、行/块注释和正则字面量，避免字符串内 `{`/`}` 破坏配平；
-    遇到 `tags:{limited:!0}` 等任意嵌套对象时外层条目完整保留，且嵌套内同名键不会串扰外层。
+
+def _skip_js_template(src: str, start: int, rx_state: list[int]) -> int:
+    """迭代式显式状态栈跳过 JS 模板字符串（完整支持 `${x?`}`:""}` 等任意层嵌套反引号与大括号）。"""
+    n = len(src)
+    # 栈顶为 None 表示处于模板文本态；int>=0 表示处于 `${...}` 表达式态且当前额外花括号层数
+    stack: list[int | None] = [None]
+    pos = start + 1
+    while pos < n and stack:
+        top = stack[-1]
+        if top is None:
+            m = _JS_TPL_RE.search(src, pos)
+            if m is None:
+                return n
+            i = m.start()
+            ch = src[i]
+            if ch == "\\":
+                pos = i + 2
+            elif ch == "`":
+                stack.pop()
+                pos = i + 1
+            elif i + 1 < n and src[i + 1] == "{":
+                stack.append(0)
+                pos = i + 2
+            else:
+                pos = i + 1
+        else:
+            m = _JS_INTEREST_RE.search(src, pos)
+            if m is None:
+                return n
+            i = m.start()
+            ch = src[i]
+            if ch in ("'", '"'):
+                pos = _skip_js_quoted(src, i, ch)
+            elif ch == "`":
+                stack.append(None)
+                pos = i + 1
+            elif ch == "/":
+                pos = _advance_js_slash(src, i, rx_state)
+            elif ch == "{":
+                stack[-1] = top + 1
+                pos = i + 1
+            else:
+                if top == 0:
+                    stack.pop()
+                else:
+                    stack[-1] = top - 1
+                pos = i + 1
+    return pos
+
+
+def _iter_js_objects(text: str):
+    """线性单遍平衡大括号扫描器：产出每个 `{...}` 对象的 `(起点, 终点, 顶层文本)`（嵌套 `{...}` 折叠为 `{}`）。
+
+    完整跳过单/双引号串、任意嵌套模板串、行/块注释与正则字面量（含箭头函数 `=>/…/`），
+    不让字符串或嵌套结构破坏大括号配平，且单文件总工作量严格 O(N)。
     """
     src = text or ""
     n = len(src)
     pos = 0
     stack: list[list] = []
+    rx_state = [-1, -1, -1, -1]
     while pos < n:
         m = _JS_INTEREST_RE.search(src, pos)
         if m is None:
             break
         i = m.start()
         ch = src[i]
-        if ch in ("'", '"', "`"):
-            pos = _skip_js_string(src, i, ch)
+        if ch in ("'", '"'):
+            pos = _skip_js_quoted(src, i, ch)
+        elif ch == "`":
+            pos = _skip_js_template(src, i, rx_state)
         elif ch == "/":
-            nxt = src[i + 1] if i + 1 < n else ""
-            if nxt == "/":
-                nl = src.find("\n", i + 2)
-                pos = n if nl < 0 else nl + 1
-            elif nxt == "*":
-                end = src.find("*/", i + 2)
-                pos = n if end < 0 else end + 2
-            elif _is_js_regex_start(src, i):
-                pos = _skip_js_regex(src, i)
-            else:
-                pos = i + 1
+            pos = _advance_js_slash(src, i, rx_state)
         elif ch == "{":
             if stack:
-                cur, parts = stack[-1]
+                cur, parts = stack[-1][1], stack[-1][2]
                 if i > cur:
                     parts.append(src[cur:i])
-            stack.append([i + 1, []])
+            stack.append([i, i + 1, []])
             pos = i + 1
         else:
             if stack:
-                cur, parts = stack.pop()
+                open_pos, cur, parts = stack.pop()
                 if i > cur:
                     parts.append(src[cur:i])
-                yield "".join(parts)
+                yield open_pos, i, "".join(parts)
                 if stack:
-                    stack[-1][1].append("{}")
-                    stack[-1][0] = i + 1
+                    stack[-1][2].append("{}")
+                    stack[-1][1] = i + 1
             pos = i + 1
+
+
+def _skip_ws_comments(src: str, i: int) -> int:
+    """跳过位置 i 起的空白字符以及 JS 行注释/块注释。"""
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        if ch in " \t\n\r\ufeff":
+            i += 1
+        elif ch == "/" and i + 1 < n and src[i + 1] == "/":
+            nl = src.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+        elif ch == "/" and i + 1 < n and src[i + 1] == "*":
+            end = src.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+        else:
+            break
+    return i
+
+
+def _decode_js_escape(src: str, pos: int, end: int) -> "tuple[str, int]":
+    """还原单个反斜杠后的 JS 转义序列，返回 (还原字符, 新游标)。"""
+    ch = src[pos]
+    if ch in _JS_SIMPLE_ESCAPES:
+        return _JS_SIMPLE_ESCAPES[ch], pos + 1
+    if ch == "x" and pos + 3 <= end:
+        hx = src[pos + 1:pos + 3]
+        if all(c in "0123456789abcdefABCDEF" for c in hx):
+            return chr(int(hx, 16)), pos + 3
+    if ch == "u":
+        if pos + 1 < end and src[pos + 1] == "{":
+            rb = src.find("}", pos + 2, end)
+            if rb > pos + 2:
+                hx = src[pos + 2:rb]
+                if all(c in "0123456789abcdefABCDEF" for c in hx):
+                    cp = int(hx, 16)
+                    if cp <= 0x10FFFF:
+                        return chr(cp), rb + 1
+        elif pos + 5 <= end:
+            hx = src[pos + 1:pos + 5]
+            if all(c in "0123456789abcdefABCDEF" for c in hx):
+                return chr(int(hx, 16)), pos + 5
+    if ch in ("\n", "\r"):
+        nxt = pos + 2 if ch == "\r" and pos + 1 < end and src[pos + 1] == "\n" else pos + 1
+        return "", nxt
+    return ch, pos + 1
+
+
+def _decode_js_string(src: str, start: int) -> "tuple[str | None, int]":
+    """解码单/双引号 JS 字符串字面量；未闭合返回 (None, 结束位置)。"""
+    quote = src[start]
+    n = len(src)
+    i = start + 1
+    out: list[str] = []
+    while i < n:
+        ch = src[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                return None, n
+            dec, i = _decode_js_escape(src, i + 1, n)
+            out.append(dec)
+            continue
+        if ch == quote:
+            return "".join(out), i + 1
+        if ch in ("\n", "\r"):
+            return None, i + 1
+        out.append(ch)
+        i += 1
+    return None, n
+
+
+def _decode_js_template(src: str, start: int, rx_state: list[int]) -> "tuple[str | None, int]":
+    """解析或跳过 JS 模板字符串：含 `${...}` 动态插值时跳过返回 None；纯静态模板串返回文本。"""
+    end = _skip_js_template(src, start, rx_state)
+    if end <= start + 1 or src[end - 1] != "`":
+        return None, end
+    limit = end - 1
+    i = start + 1
+    out: list[str] = []
+    while i < limit:
+        ch = src[i]
+        if ch == "\\":
+            if i + 1 >= limit:
+                return None, end
+            dec, i = _decode_js_escape(src, i + 1, limit)
+            out.append(dec)
+            continue
+        if ch == "$" and i + 1 < limit and src[i + 1] == "{":
+            return None, end
+        out.append(ch)
+        i += 1
+    return "".join(out), end
+
+
+def _skip_js_value(src: str, start: int, rx_state: list[int]) -> int:
+    """在对象字面量内跳过完整顶层属性值，停在同层 `,`/`;` 或串尾。"""
+    n = len(src)
+    i = start
+    depth = 0
+    while i < n:
+        m = _JS_VAL_RE.search(src, i)
+        if m is None:
+            return n
+        p = m.start()
+        ch = src[p]
+        if ch in ("'", '"'):
+            i = _skip_js_quoted(src, p, ch)
+        elif ch == "`":
+            i = _skip_js_template(src, p, rx_state)
+        elif ch == "/":
+            i = _advance_js_slash(src, p, rx_state)
+        elif ch in "([{":
+            depth += 1
+            i = p + 1
+        elif ch in ")]}":
+            if depth > 0:
+                depth -= 1
+            i = p + 1
+        else:
+            if depth == 0:
+                return p
+            i = p + 1
+    return n
+
+
+def _parse_js_scalar_value(src: str, start: int, end: int, rx_state: list[int]) -> "str | bool | None":
+    """从顶层属性值切片提取纯字符串、静态模板串或布尔值（兼容 true/false/!0/!1）；复杂值返回 None。"""
+    if start >= end:
+        return None
+    ch = src[start]
+    if ch in ('"', "'"):
+        val, s_end = _decode_js_string(src, start)
+        return val if val is not None and _skip_ws_comments(src, s_end) >= end else None
+    if ch == "`":
+        val, t_end = _decode_js_template(src, start, rx_state)
+        return val if val is not None and _skip_ws_comments(src, t_end) >= end else None
+    if ch == "!":
+        j = _skip_ws_comments(src, start + 1)
+        if j < end and src[j] in ("0", "1") and _skip_ws_comments(src, j + 1) >= end:
+            return src[j] == "0"
+        return None
+    if src.startswith("true", start) and _skip_ws_comments(src, start + 4) >= end:
+        return True
+    if src.startswith("false", start) and _skip_ws_comments(src, start + 5) >= end:
+        return False
+    return None
+
+
+def _extract_top_level_fields(obj_body: str) -> "dict[str, str | bool]":
+    """只提取 JS 对象直属的顶层 `key: 标量值` 键值对，绝不扫进字符串内容或嵌套对象内部。"""
+    fields: dict[str, str | bool] = {}
+    n = len(obj_body)
+    i = 0
+    rx_state = [-1, -1, -1, -1]
+    while i < n:
+        i = _skip_ws_comments(obj_body, i)
+        if i >= n:
+            break
+        ch = obj_body[i]
+        if ch in (",", ";"):
+            i += 1
+            continue
+        key: str | None = None
+        if ch in ('"', "'"):
+            key, i = _decode_js_string(obj_body, i)
+        elif ch.isalpha() or ch in ("_", "$"):
+            k0 = i
+            i += 1
+            while i < n and (obj_body[i].isalnum() or obj_body[i] in ("_", "$")):
+                i += 1
+            key = obj_body[k0:i]
+        else:
+            nxt = _skip_js_value(obj_body, i, rx_state)
+            i = nxt + 1 if nxt == i else nxt
+            continue
+        i = _skip_ws_comments(obj_body, i)
+        if i >= n or obj_body[i] != ":":
+            if i < n and obj_body[i] in (",", ";"):
+                i += 1
+            else:
+                nxt = _skip_js_value(obj_body, i, rx_state)
+                i = nxt + 1 if nxt == i else nxt
+            continue
+        val_start = _skip_ws_comments(obj_body, i + 1)
+        val_end = _skip_js_value(obj_body, val_start, rx_state)
+        if key is not None:
+            val = _parse_js_scalar_value(obj_body, val_start, val_end, rx_state)
+            if val is not None:
+                fields[key] = val
+        i = val_end + 1 if val_end < n and obj_body[val_end] in (",", ";") else val_end
+    return fields
+
+
+def _filter_outermost_spans(candidates: list) -> list:
+    """按外层优先排序，丢弃完全落在一个已识别排期条目内部的子对象（例如 `sub:{name,startDate}`）。"""
+    ordered = sorted(candidates, key=lambda x: (x[0], -x[1]))
+    kept = []
+    outer_end = -1
+    for _open_pos, close_pos, payload in ordered:
+        if close_pos < outer_end:
+            continue
+        kept.append(payload)
+        outer_end = max(outer_end, close_pos)
+    return kept
 
 
 def extract_ak_schedule_urls(page_html: str, base: str = _AK_YITULIU_HOME) -> list[str]:
@@ -575,28 +885,60 @@ def extract_ak_schedule_urls(page_html: str, base: str = _AK_YITULIU_HOME) -> li
     return mains + others
 
 
-def parse_ak_schedule(js: str) -> "list[tuple[str, datetime, bool]]":
-    """解析方舟一图流 gachaScheduleOptions -> [(卡池名, 开始日期, 是否已官宣)]（按日期升序）。
+def _parse_ak_date(raw_date: str) -> "datetime | None":
+    if not _AK_DATE_RE.match(raw_date):
+        return None
+    try:
+        return datetime.strptime(raw_date, "%Y-%m-%d")
+    except ValueError:
+        return None
 
-    同时兼容原始源码格式（true/false）、Vite 压缩格式（!0/!1、单/双引号、有无引号键名）
-    以及条目内任意嵌套对象（如 `tags:{limited:!0}`）。
+
+def parse_ak_schedule(js: str) -> "list[tuple[str, datetime, bool]]":
+    r"""解析方舟一图流 gachaScheduleOptions -> [(卡池名, 开始日期, 是否已官宣)]（按日期升序）。
+
+    基于线性时间 JS 词法扫描与顶层属性提取：
+    - 兼容 true/false/!0/!1、单/双引号/静态模板串、有无引号键名；
+    - 免疫箭头函数正则（`e=>/^https?:\/\//`）、嵌套模板串、字符串内假键与嵌套子对象；
+    - 出结果后与原文粗扫条数对账，若发现异常丢失立即打纯中文 WARNING 绝不静默吞条目。
     """
+    raw = js or ""
+    candidates: list[tuple[int, int, tuple[str, datetime, bool, bool]]] = []
+    for open_pos, close_pos, blk in _iter_js_objects(raw):
+        fields = _extract_top_level_fields(blk)
+        name_val = fields.get("name")
+        start_val = fields.get("startDate")
+        if not isinstance(name_val, str) or not name_val or not isinstance(start_val, str):
+            continue
+        dt = _parse_ak_date(start_val)
+        if dt is None:
+            continue
+        # 一图流 gachaScheduleOptions 原始键名（判断排期条目是否已下架，非脚本开关）
+        is_off = "disabled" in fields and fields["disabled"] is True
+        announced = fields.get("accuracyFlag") is not False
+        candidates.append((open_pos, close_pos, (name_val, dt, announced, is_off)))
+
+    recognized = len(candidates)
+    rough = sum(
+        1 for m in _FLAT_OBJ_RE.finditer(raw)
+        if _AK_KEY_NAME.search(m.group(1)) and _AK_KEY_START.search(m.group(1))
+    )
+    if recognized < rough or (recognized == 0 and _AK_KEY_NAME.search(raw) and _AK_KEY_START.search(raw)):
+        log.warning(
+            "方舟一图流排期解析结果少于原文条目数（解析 %d 条，原文检测到 %d 条），请核查页面格式是否变化",
+            recognized, max(rough, 1),
+        )
+
     out: "list[tuple[str, datetime, bool]]" = []
     seen: set[tuple[str, datetime]] = set()
-    for blk in _iter_top_level_objects(js or ""):
-        name = _AK_KEY_NAME.search(blk)
-        start = _AK_KEY_START.search(blk)
-        if not name or not start or _AK_KEY_DISABLED.search(blk):
+    for name_val, dt, announced, disabled in _filter_outermost_spans(candidates):
+        if disabled:
             continue
-        try:
-            dt = datetime.strptime(start.group(1), "%Y-%m-%d")
-        except ValueError:
-            continue
-        key = (name.group(1), dt)
+        key = (name_val, dt)
         if key in seen:
             continue
         seen.add(key)
-        out.append((name.group(1), dt, not _AK_KEY_INACCURATE.search(blk)))
+        out.append((name_val, dt, announced))
     out.sort(key=lambda x: x[1])
     return out
 
@@ -621,7 +963,7 @@ def _fetch_ak_schedule(get=None) -> "tuple[str, list[tuple[str, datetime, bool]]
             return chunk_url, rows
     if last_err is not None:
         raise last_err
-    raise ValueError(f"方舟一图流官网未解析出排期数据（已检查 {len(chunks[:8])} 个 JS 包）")
+    raise ValueError(f"方舟一图流官网未解析出排期数据（已检查 {len(chunks[:8])} 个页面脚本）")
 
 
 def _parse_ef_clock(text: str) -> datetime:
@@ -629,12 +971,21 @@ def _parse_ef_clock(text: str) -> datetime:
     return datetime.strptime(s, "%Y/%m/%d %H:%M:%S")
 
 
+def _parse_ef_clock_safe(raw_clock: str) -> "datetime | None":
+    if not _EF_CLOCK_RE.match(raw_clock):
+        return None
+    try:
+        return _parse_ef_clock(raw_clock)
+    except ValueError:
+        return None
+
+
 def parse_ef_yituliu(rows) -> "list[tuple[str, str, datetime, datetime]]":
     """解析终末地一图流 pool_info_table -> [(干员名, 卡池名, 开始时刻, 结束时刻)]。
 
     兼容两类输入：
     1. 已解析的 list[dict]（保留既有单测与结构化调用兼容）；
-    2. 字符串形式的 JSON 数组或 Nuxt/Vite 压缩 JS chunk（支持嵌套对象与无引号键名）。
+    2. 字符串形式的 JSON 数组或 Nuxt/Vite 压缩 JS chunk（走线性顶层属性扫描并做非静默对账）。
     """
     out: "list[tuple[str, str, datetime, datetime]]" = []
     seen: set[tuple[str, str, datetime, datetime]] = set()
@@ -646,15 +997,36 @@ def parse_ef_yituliu(rows) -> "list[tuple[str, str, datetime, datetime]]":
             except ValueError:
                 pass
     if isinstance(rows, str):
-        for blk in _iter_top_level_objects(rows):
-            ch, pl = _EF_KEY_CHAR.search(blk), _EF_KEY_POOL.search(blk)
-            st, en = _EF_KEY_START.search(blk), _EF_KEY_END.search(blk)
-            if not (ch and pl and st and en):
+        candidates: list[tuple[int, int, tuple[str, str, datetime, datetime]]] = []
+        for open_pos, close_pos, blk in _iter_js_objects(rows):
+            fields = _extract_top_level_fields(blk)
+            ch, pl = fields.get("character"), fields.get("poolName")
+            st_s, en_s = fields.get("poolStart"), fields.get("poolEnd")
+            if not (isinstance(ch, str) and ch and isinstance(pl, str) and pl
+                    and isinstance(st_s, str) and isinstance(en_s, str)):
                 continue
-            try:
-                item = (ch.group(1), pl.group(1), _parse_ef_clock(st.group(1)), _parse_ef_clock(en.group(1)))
-            except ValueError:
+            st_dt, en_dt = _parse_ef_clock_safe(st_s), _parse_ef_clock_safe(en_s)
+            if st_dt is None or en_dt is None:
                 continue
+            candidates.append((open_pos, close_pos, (ch, pl, st_dt, en_dt)))
+
+        recognized = len(candidates)
+        rough = sum(
+            1 for m in _FLAT_OBJ_RE.finditer(rows)
+            if (_EF_KEY_CHAR.search(m.group(1)) and _EF_KEY_POOL.search(m.group(1))
+                and _EF_KEY_START.search(m.group(1)) and _EF_KEY_END.search(m.group(1)))
+        )
+        if recognized < rough or (
+            recognized == 0
+            and _EF_KEY_CHAR.search(rows) and _EF_KEY_POOL.search(rows)
+            and _EF_KEY_START.search(rows) and _EF_KEY_END.search(rows)
+        ):
+            log.warning(
+                "终末地一图流排期解析结果少于原文条目数（解析 %d 条，原文检测到 %d 条），请核查页面格式是否变化",
+                recognized, max(rough, 1),
+            )
+
+        for item in _filter_outermost_spans(candidates):
             if item not in seen:
                 seen.add(item)
                 out.append(item)
@@ -749,7 +1121,7 @@ def _fetch_ef_yituliu(get=None) -> "tuple[str, list[tuple[str, str, datetime, da
                     queue.append((nxt, depth + 1))
     if last_err is not None and not visited:
         raise last_err
-    raise ValueError(f"终末地一图流官网未解析出 pool_info_table（已检查 {len(visited)} 个 Nuxt 包）")
+    raise ValueError(f"终末地一图流官网未解析出排期数据（已检查 {len(visited)} 个页面脚本）")
 
 
 def _yituliu_future(game: str, now: datetime, tr: "Trace") -> "list[tuple[str, datetime, bool]]":

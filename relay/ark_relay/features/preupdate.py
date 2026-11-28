@@ -411,12 +411,12 @@ def _spawn_interactive(exe: Path, cwd: Path,
 
     The installed relay already runs elevated on the desktop: it starts the program itself
     (_spawn_here) and none of the above is needed.
-    非隐藏的交互式 GUI 启动统一持全局桌面互斥体 Global\\ArkRelayDesktopMutex，避免与启动器 OCR/截图抢焦点。
+    非隐藏的交互式 GUI 启动统一持全局桌面排他锁 Global\\ArkRelayDesktopLock，避免与启动器 OCR/截图抢焦点。
     """
     from contextlib import nullcontext  # noqa: PLC0415
     from ark_relay.core import desktop as _desk  # noqa: PLC0415
 
-    guard = nullcontext() if hidden else _desk.desktop_mutex(timeout=30.0)
+    guard = nullcontext() if hidden else _desk.acquire_desktop_lock(timeout=30.0)
     with guard:
         return _spawn_interactive_unlocked(
             exe, cwd, args, require_console=require_console, minimized=minimized, hidden=hidden)

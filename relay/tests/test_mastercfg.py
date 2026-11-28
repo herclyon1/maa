@@ -4984,6 +4984,12 @@ def _part_c2_ruamel_yaml_roundtrip():
         except Exception:  # noqa: BLE001
             dup_key_rejected = True
         check("同一映射出现重复键直接拒改", dup_key_rejected, True)
+
+        # 低 3 回归：列表裸 `-` 不多空格，流式 `{x: , y: ~}` 不改写为 `{x: null, y: ~}`
+        l3_in = "a:\n  Stage: 1\n  L:\n  -\n  O: {x: , y: ~}\n"
+        l3_out = commands._yaml_set_unique_scalar(l3_in, "Stage", "2")
+        check("低 3 回归：裸 `-` 与流式空值 `{x: , y: ~}` 逐字节无损",
+              l3_out, "a:\n  Stage: '2'\n  L:\n  -\n  O: {x: , y: ~}\n")
     finally:
         commands._backend_scripts = orig_backend
         commands._stage_refusal = orig_refusal

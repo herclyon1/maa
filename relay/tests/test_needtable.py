@@ -119,19 +119,37 @@ def _part_needtable_local_and_no_github():
         check("本地无预览表缓存时优雅返回 {}（0 外网，由上层按 unpublished 兜底）",
               (empty_fs, net_calls), ({}, []))
 
-        print("\n[5. 硬护栏：显式传海外 GitHub/jsDelivr/gh-proxy URL 一律拒绝]")
-        rejected = 0
-        for bad in (
+        print("\n[5. 硬护栏：显式传海外 GitHub/Pages/jsDelivr/各类代理 URL 一律拒绝且纯中文]")
+        from ark_relay.core import texts as _texts  # noqa: PLC0415
+        bad_urls = (
             "https://raw.githubusercontent.com/rmxlinux/EndfieldData/main/TableCfg/ForesightCharGrowthTable.json",
             "https://fastly.jsdelivr.net/gh/MaaEnd/MaaEnd@v2/assets/locales/interface/zh_cn.json",
             "https://cdn.jsdelivr.net/gh/MaaEnd/MaaEnd@v2/assets/locales/interface/zh_cn.json",
             "https://gh-proxy.com/https://raw.githubusercontent.com/a/b/c.json",
-        ):
+            "https://kengxxiao.github.io/ArknightsGameData/a.json",
+            "https://mirror.ghproxy.com/https://raw.githubusercontent.com/a/b.json",
+            "https://ghfast.top/https://raw.githubusercontent.com/a/b.json",
+            "https://ghp.ci/https://raw.githubusercontent.com/a/b.json",
+            "https://gh-proxy.org/https://raw.githubusercontent.com/a/b.json",
+            "https://sub.myghproxy.xyz/a.json",
+        )
+        rejected = 0
+        plain_errs = []
+        for bad in bad_urls:
             try:
                 s_fs_empty.get_url(f"bad-{rejected}", bad)
-            except ValueError:
+            except nt.ForbiddenOverseasError as exc:
                 rejected += 1
-        check("4 类海外 URL 全部触发 ValueError 且全程 0 网络请求", (rejected, net_calls), (4, []))
+                plain_errs.extend(_texts.plain(str(exc)))
+        check("10 类海外及换皮代理 URL 全部触发 ForbiddenOverseasError、纯中文报错且 0 外网请求",
+              (rejected, plain_errs, net_calls), (len(bad_urls), [], []))
+        check("非境外相似域（notgithub.com / github.com.cn / ark.yituliu.cn）不误伤",
+              [nt._is_forbidden_overseas(u) for u in (
+                  "https://notgithub.com/a.json",
+                  "https://github.com.cn/a.json",
+                  "https://ark.yituliu.cn/assets/main.js",
+              )],
+              [False, False, False])
     finally:
         nt.urllib.request.urlopen = real_urlopen
 

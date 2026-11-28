@@ -2881,7 +2881,8 @@ def _part_banner_post_miss():
     check("还是拿到时间", got, span)
     warns = logs.warnings()
     check("one plain WARNING pushed straight to group: a door failed, the other gave the time",
-          [("哔哩哔哩那一帖给出了" in m, "KuroListProblem" in m) for m in warns], [(True, True)])
+          [("哔哩哔哩那一帖给出了" in m, "库街区取不到" in m, texts.plain(m)) for m in warns],
+          [(True, True, [])])
     check("its first line is plain",
           [texts.plain(m.splitlines()[0]) for m in warns], [[]])
     check("pushed to group", len(pushed(want=1)) >= 1, True)
@@ -2900,8 +2901,11 @@ def _part_banner_post_miss():
     check("没有时间（不编）", got, None)
     warns = logs.warnings()
     check("只有一条 WARNING", len(warns), 1)
-    check("……点名两边", ("库街区没有这一帖" in (warns or [""])[0], "B 站没有这一帖" in (warns or [""])[0]),
-          (True, True))
+    check("……点名两边且整句纯中文",
+          ("库街区没有这一帖" in (warns or [""])[0],
+           "哔哩哔哩没有这一帖" in (warns or [""])[0],
+           texts.plain((warns or [""])[0])),
+          (True, True, []))
 
     print("\n[PRTS 接口不通、页面读到了：真实接口异常照常推群；页面也不通：同样报群]")
     page = (FX / "prts_limited_page.html").read_text(encoding="utf-8")
@@ -4989,6 +4993,43 @@ def _part_c2_wuwa_3door_and_yituliu_domestic():
     check("终末地一图流解析支持嵌套对象与词边界",
           _b.parse_ef_yituliu(tricky_ef_js),
           [("真干员", "真卡池", datetime(2027, 1, 1, 12, 0), datetime(2027, 1, 20, 11, 59, 59))])
+
+    # 硬伤 2 + 中等隐患 4 + 低 2 回归：箭头函数正则、嵌套模板串、字符串内假键、嵌套子对象、线性耗时
+    arrow_ak = (
+        'o=[{name:"前半甲",startDate:"2027-01-05"}];'
+        'const u=e=>/^https?:\\/\\//.test(e),q=x=>/["\']/.test(x);'
+        'p=[{name:"后半乙",startDate:"2027-01-06"}];'
+    )
+    check("硬伤 2 回归：箭头函数正则含 \\/\\/ 与引号不吞后续排期",
+          [r[0] for r in _b.parse_ak_schedule(arrow_ak)], ["前半甲", "后半乙"])
+    arrow_ef = (
+        'const u=e=>/^https?:\\/\\//.test(e);'
+        'const e=[{character:"真甲",poolName:"池甲",poolStart:"2027-01-01 12:00:00",poolEnd:"2027-01-20 11:59:59",'
+        'sub:{character:"内假",poolName:"内池",poolStart:"2027-09-01 12:00:00",poolEnd:"2027-09-20 11:59:59"}}];'
+    )
+    check("终末地 chunk 兼容箭头函数正则且不把嵌套 sub 子对象拆成独立排期",
+          [(r[0], r[1]) for r in _b.parse_ef_yituliu(arrow_ef)], [("真甲", "池甲")])
+    check("中等隐患 4 回归：嵌套模板串、字符串内 name:'假'、嵌套子对象全数精准解析",
+          ([r[0] for r in _b.parse_ak_schedule('[{name:"真丁",desc:`${x?`}`:""}`,startDate:"2027-01-08"}]')],
+           [r[0] for r in _b.parse_ak_schedule('[{desc:"name:\'假\'",name:"真",startDate:"2027-01-18"}]')],
+           [r[0] for r in _b.parse_ak_schedule('[{name:"真子",startDate:"2027-01-17",sub:{name:"内子",startDate:"2027-09-09"}}]')]),
+          (["真丁"], ["真"], ["真子"]))
+    import time as _t
+    t_l2 = _t.monotonic()
+    _b.parse_ak_schedule("(/[" * 8000)
+    elapsed_l2 = _t.monotonic() - t_l2
+    check(f"低 2 回归：8000 个未闭合正则起点线性时间完成（实测 {elapsed_l2:.3f}s < 0.2s）",
+          elapsed_l2 < 0.2, True)
+
+    # 硬伤 1b 回归：官网正文 <img> 严拒 GitHub/jsDelivr/非库洛外链
+    check("官网 _site_images 严拒 GitHub / jsDelivr / 代理图片外链",
+          wuwa._site_images(
+              '<img src="https://raw.githubusercontent.com/x/l.png" width="10" height="100">'
+              '<img src="https://cdn.jsdelivr.net/gh/x/p.png" width="10" height="100">'
+              '<img src="https://mirror.ghproxy.com/https://a/b.png" width="10" height="100">'
+              '<img src="https://media-cdn-mingchao.kurogame.com/ok.png" width="10" height="100">'
+          ),
+          [("https://media-cdn-mingchao.kurogame.com/ok.png", 10, 100)])
 
     # 硬伤 2：一图流/卡池 _text 遇 302 跳转至海外域名一律拦截，零 CONNECT
     import os

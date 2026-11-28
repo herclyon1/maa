@@ -12,6 +12,11 @@ from pathlib import Path
 from ark_relay.features import banners as hub
 from ark_relay.core.config import SERVER_TZ
 from ark_relay.features.banners import record_history, _UA_BROWSER, log, _stamps, Trace, Banner, crosscheck_fix, newest_version, _SWAP, upcoming
+from ark_relay.features.needtable import (
+    ForbiddenOverseasError,
+    _is_forbidden_overseas,
+    open_domestic_url,
+)
 
 _WW_HIST_TITLE = re.compile(r"^[\[「<《]([^\]」>》]+)[\]」>》](角色|武器)(?:活动|联动|忆旅)?唤取(?:——「([^」]+)」概率UP)?")
 
@@ -168,9 +173,31 @@ def wuwa_site_post(articles: list, ver: "str | None", now: datetime) -> "tuple[s
     return best
 
 
+_WW_SITE_IMG_DOMAINS = (
+    "kurogame.com",
+    "kurogames.com",
+    "kurobbs.com",
+    "aki-game.com",
+)
+
+
+def _is_allowed_wuwa_site_img(url: str) -> bool:
+    """鸣潮官网海报图域名白名单：仅收库洛官方国内图床，严拒境外站点与 GitHub/jsDelivr/代理外链。"""
+    if _is_forbidden_overseas(url):
+        return False
+    parts = urllib.parse.urlsplit(str(url or "").strip())
+    if parts.scheme.lower() not in ("http", "https"):
+        return False
+    host = (parts.hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    return any(host == dom or host.endswith("." + dom) for dom in _WW_SITE_IMG_DOMAINS)
+
+
 def _site_images(article_html: str) -> "list[tuple[str, int, int]]":
     """从鸣潮官网文章正文 HTML 提取所有海报图片 [(https 地址, 宽, 高)]。
 
+    仅接受库洛官方国内图床域名（自动拒绝境外站点与 GitHub/jsDelivr/代理外链）；
     若 img 标签带 width/height 则按原值传给长图筛子（自动跳过封面横图/方图）；
     若 HTML 没写宽高则兜底标记为 (1, 3) 交由后续 OCR 判断，避免漏掉合法长海报。
     """
@@ -186,7 +213,7 @@ def _site_images(article_html: str) -> "list[tuple[str, int, int]]":
             url = "https:" + url
         elif url.lower().startswith("http://"):
             url = "https://" + url[7:]
-        if not url or url in seen:
+        if not url or url in seen or not _is_allowed_wuwa_site_img(url):
             continue
         seen.add(url)
         mw, mh = _WW_SITE_W.search(tag), _WW_SITE_H.search(tag)
@@ -219,7 +246,8 @@ def _site_poster(ver: "str | None", now: datetime, site=None):
     if articles is None:
         raw = json.loads(get(_WW_SITE_ARTICLES))
         if not isinstance(raw, list):
-            raise ValueError(f"鸣潮官网 ArticleMenu 返回的不是列表：{json.dumps(raw, ensure_ascii=False)[:300]}")
+            log.debug("鸣潮官网文章目录返回的不是列表：%s", json.dumps(raw, ensure_ascii=False)[:300])
+            raise ValueError("鸣潮官网文章目录返回的不是列表")
         articles = raw
     hit = wuwa_site_post(articles, ver, now)
     if not hit:
@@ -228,7 +256,8 @@ def _site_poster(ver: "str | None", now: datetime, site=None):
     aid, title, _at = hit
     detail = json.loads(get(_WW_SITE_ARTICLE.format(id=aid)))
     if not isinstance(detail, dict):
-        raise ValueError(f"鸣潮官网文章 {aid} 返回的不是对象：{json.dumps(detail, ensure_ascii=False)[:300]}")
+        log.debug("鸣潮官网文章 %s 返回的不是对象：%s", aid, json.dumps(detail, ensure_ascii=False)[:300])
+        raise ValueError("鸣潮官网文章正文返回的不是对象")
     imgs = _site_images(str(detail.get("articleContent") or ""))
     return _WW_SITE_POST_URL.format(id=aid), title, imgs
 
@@ -790,12 +819,33 @@ def _kuro_gacha(ver: "str | None", pool: str, now: datetime, get=None):
 _AGENT_DOWN = object()
 
 
+def _door_zh(what: str) -> str:
+    """对外群告警用纯中文门名（把内部简称「B 站」转成「哔哩哔哩」，避免含英文字符）。"""
+    return "哔哩哔哩" if what == "B 站" else what
+
+
+def _door_err_zh(exc: BaseException) -> str:
+    """把版本资讯源异常转为纯中文白话原因，绝不把英文异常类名写进群告警。"""
+    if isinstance(exc, ForbiddenOverseasError):
+        return "境外地址已拦截"
+    if isinstance(exc, (KuroListProblem, KuroAnswerProblem)):
+        return "官方返回格式不对"
+    if isinstance(exc, BiliFeedProblem):
+        return "动态列表暂时读不到"
+    if isinstance(exc, TimeoutError):
+        return "连接超时"
+    if isinstance(exc, OSError):
+        return "网络请求失败"
+    return "读取失败"
+
+
 def _poster_read(what: str, page: str, title: str, imgs: list, pool: str, char: str, now: datetime,
                  read_image, tr: "Trace", failed: "list[str] | None" = None):
     """Read the long images of one copy of the post; the span, None, or
     _AGENT_DOWN when the OCR agent failed (each strip may wait up to 90 s, so
     nothing else is tried this run). An image that could not be read is
     appended to `failed`, in words."""
+    zh = _door_zh(what)
     for n, (url, w, h) in enumerate(imgs, 1):
         # only the long posters; the cover and the small cards carry no schedule
         if h <= 2.5 * max(w, 1):
@@ -803,14 +853,15 @@ def _poster_read(what: str, page: str, title: str, imgs: list, pool: str, char: 
         try:
             lines = read_image(url)
         except Exception as e:
+            log.debug("%s版本资讯第 %d 张图读图失败详情：%s: %s", what, n, type(e).__name__, e)
             log.info("%s版本资讯第 %d 张图读图失败", what, n, exc_info=True)
             if failed is not None:
-                failed.append(f"{what}那一帖第 {n} 张图没读下来（{type(e).__name__}）")
+                failed.append(f"{zh}那一帖第 {n} 张图没读下来（{_door_err_zh(e)}）")
             continue
         if lines is None:
-            log.warning("%s版本资讯第 %d 张图没读出来，这次不再读后面的图", what, n)
+            log.warning("%s版本资讯第 %d 张图没读出来，这次不再读后面的图", zh, n)
             if failed is not None:
-                failed.append(f"{what}那一帖第 {n} 张图没读出来（读图没有结果）")
+                failed.append(f"{zh}那一帖第 {n} 张图没读出来（读图没有结果）")
             return _AGENT_DOWN
         span = parse_wuwa_poster(lines, pool, char)
         if span and span[1] > now:
@@ -859,25 +910,27 @@ def _wuwa_poster_span(ver: "str | None", pool: str, char: str, now: datetime,
                       ) -> "tuple[datetime, datetime] | None":
     """鸣潮三门瀑布取第二期卡池精确起止时刻：
     一门库街区（原版）→ 二门鸣潮官网 ArticleMenu.json（国内静态 JSON 零风控）→ 三门 B 站（opus 主路径 + WBI 兜底）。
-    任一门成功即停，省掉多余 OCR；全门无结果时打 WARNING 进群。
+    任一门成功即停，省掉多余 OCR；全门无结果时打纯中文 WARNING 进群。
     """
     if not read_image:
         return None
     misses: list[str] = []
     failed: list[str] = []
     for what, find in _poster_doors(ver, now, get, bili, site):
+        zh = _door_zh(what)
         try:
             found = find()
         except Exception as e:
-            # 保留原始返回形状（如 BiliFeedProblem）并记入 trace，继续尝试下一门
+            # 保留原始返回形状（如 BiliFeedProblem）记入 trace 与 debug，对外群告警严格纯中文
+            log.debug("%s版本资讯帖取不到详情：%s: %s", what, type(e).__name__, e)
             log.info("%s版本资讯帖取不到", what, exc_info=True)
             tr.problems.append(f"鸣潮｜版本资讯｜{what}｜{type(e).__name__}: {e}")
-            misses.append(f"{what}取不到（{type(e).__name__}）")
+            misses.append(f"{zh}取不到（{_door_err_zh(e)}）")
             failed.append(misses[-1])
             _door(tr, what, f"取不到：{type(e).__name__}: {e}")
             continue
         if not found:
-            misses.append(f"{what}没有这一帖")
+            misses.append(f"{zh}没有这一帖")
             _door(tr, what, "没有这一帖")
             continue
         had = len(failed)
@@ -890,12 +943,12 @@ def _wuwa_poster_span(ver: "str | None", pool: str, char: str, now: datetime,
             _door(tr, what, f"给出了「{pool}」的唤取时间 {span[0]:%m-%d %H:%M}～{span[1]:%m-%d %H:%M}"
                   + (f"（{mine}）" if mine else ""))
             if failed:
-                # 部分版本资讯数据源出错靠另一源补到：属于真实接口异常，直推企微群，绝不压出群或进日报。
+                # 部分版本资讯数据源出错靠另一源补到：属于真实异常，直推企微群，绝不压出群或进日报。
                 log.warning("鸣潮 %s 版本资讯帖有 %d 处没取到，%s那一帖给出了「%s」的唤取时间\n%s",
-                            ver or "当期", len(failed), "哔哩哔哩" if what == "B 站" else what, pool,
+                            ver or "当期", len(failed), zh, pool,
                             "；".join(failed))
             return span
-        misses.append(f"{what}那一帖的长图里没读到「{pool}」")
+        misses.append(f"{zh}那一帖的长图里没读到「{pool}」")
         _door(tr, what, f"长图里没读到「{pool}」" + (f"（{mine}）" if mine else ""))
     log.warning("鸣潮 %s 版本资讯帖里没拿到「%s」的唤取时间（%s）：第二期卡池几点开，这次读不到长图上的官方时刻",
                 ver or "当期", pool, "；".join(misses))
@@ -923,7 +976,8 @@ def image_reader(state_dir):
         key = f"{url}#2x"
         if key not in cache:
             req = urllib.request.Request(url, headers={"User-Agent": _UA_BROWSER})
-            with urllib.request.urlopen(req, timeout=60) as r:
+            # 鸣潮长图下载统一走国内域名防跳转护栏，阻断首跳或 3xx 重定向连往境外站点
+            with open_domestic_url(req, timeout=60) as r:
                 raw = r.read()
             stem = f"img-{hashlib.sha1(url.encode()).hexdigest()[:10]}"
             d.mkdir(parents=True, exist_ok=True)

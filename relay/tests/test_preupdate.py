@@ -6337,7 +6337,7 @@ def _part_c2_preupdate_domestic_and_gameupdate():
                any("cnb.cool" in u for u in urls), any("data.auto-mas.top" in u for u in urls)),
               (True, True, True, True))
 
-    print("\n[3. boot_stages._stage_evidence_sources 不再开机连外网 check_sources，但保留本地过期清理]")
+    print("\n[3. boot_stages._stage_evidence_sources 完整保留上游核对与本地过期证据清理（零砍功能）]")
     import os as _os, time as _time
     sd = tmpdir("c2-boot-ev-")
     old_ev = sd / "evidence" / "2020-01-01"
@@ -6346,7 +6346,8 @@ def _part_c2_preupdate_domestic_and_gameupdate():
     old_ts = _time.time() - 40 * 86400
     _os.utime(old_ev, (old_ts, old_ts))
     orig_check = evidence.check_sources
-    evidence.check_sources = lambda: (_ for _ in ()).throw(AssertionError("开机路径严禁调 check_sources()"))
+    checked_calls = [0]
+    evidence.check_sources = lambda: (checked_calls.__setitem__(0, checked_calls[0] + 1) or ([], []))
     logs: list[str] = []
 
     class _CapLog:
@@ -6363,9 +6364,9 @@ def _part_c2_preupdate_domestic_and_gameupdate():
         boot_stages._stage_evidence_sources(types.SimpleNamespace(state_dir=sd), None, _CapLog())
     finally:
         evidence.check_sources = orig_check
-    check("开机路径 0 次调 evidence.check_sources 且正常清理 >30 天过期证据目录",
-          (old_ev.exists(), any("清掉 1 个超过 30 天的本地证据目录" in ln for ln in logs)),
-          (False, True))
+    check("开机路径保留 evidence.check_sources 且正常清理 >30 天过期证据目录",
+          (checked_calls[0], old_ev.exists(), any("清掉 1 个超过 30 天的本地证据目录" in ln for ln in logs)),
+          (1, False, True))
 
 
 if __name__ == "__main__":

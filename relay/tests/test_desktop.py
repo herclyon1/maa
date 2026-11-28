@@ -1698,33 +1698,81 @@ def _part_selfupdate_exit():
         raise SystemExit(1 if fails else 0)
 
 
-def _part_c2_desktop_mutex_and_uia():
-    """C2 专项验收：Global\\ArkRelayDesktopMutex 防并发 + uiautomation 控件树点击。"""
+def _c2_verify_uia_guards(desk, ctrl_cls, invoked, winproc):
+    """核验 UIA 中等隐患 1/2（按钮防子串误触 + 9 款国产浏览器排除）与 UNKNOWN fail-closed。"""
+    win_traps = ctrl_cls("启动器", "WindowControl", pid=4101, children=[
+        ctrl_cls("开始游戏", "ButtonControl", invoke=True, enabled=False),
+        ctrl_cls("开始游戏说明", "ButtonControl", invoke=True),
+        ctrl_cls("取消更新游戏", "ButtonControl", invoke=True),
+    ])
+    trap_uia = type("_TrapUia", (), {"GetRootControl": staticmethod(
+        lambda: ctrl_cls("Desktop", "PaneControl", children=[win_traps]))})
+    check("中等隐患 1：拒绝点击「开始游戏说明」与「取消更新游戏」",
+          (desk.click_uia("开始游戏", focus="Games", uia=trap_uia),
+           desk.click_uia("更新游戏", focus="Games", uia=trap_uia)),
+          (False, False))
+
+    win_prefix = ctrl_cls("启动器", "WindowControl", pid=4101, children=[
+        ctrl_cls("立即更新游戏", "ButtonControl", invoke=True),
+    ])
+    prefix_uia = type("_PrefUia", (), {"GetRootControl": staticmethod(
+        lambda: ctrl_cls("Desktop", "PaneControl", children=[win_prefix]))})
+    invoked.clear()
+    check("正向安全前缀「立即更新游戏」可命中「更新游戏」",
+          (desk.click_uia("更新游戏", focus="Games", uia=prefix_uia), invoked),
+          (True, ["立即更新游戏"]))
+
+    # 中等隐患 2 回归：进程表 UNKNOWN 时，国产浏览器标题同样全部排除
+    winproc.find_by_name = lambda *_a, **_k: (winproc.ProcState.UNKNOWN, [])
+    cn_browser_titles = (
+        "鹰角网络 - 360安全浏览器 15.0",
+        "鹰角网络 - 360极速浏览器X",
+        "鹰角网络 - QQ浏览器",
+        "鹰角网络 - 搜狗高速浏览器",
+        "鹰角网络 - 夸克",
+        "鹰角网络 - 百度浏览器",
+        "鹰角网络 - 2345加速浏览器",
+        "鹰角网络 - UC浏览器",
+        "鹰角网络 - 猎豹浏览器",
+    )
+    cn_hits = []
+    for title in cn_browser_titles:
+        u_cn = type("_CnUia", (), {"GetRootControl": staticmethod(
+            lambda t=title: ctrl_cls("Desktop", "PaneControl", children=[
+                ctrl_cls(t, "WindowControl", children=[ctrl_cls("确定", "ButtonControl", invoke=True)], pid=777)
+            ]))})
+        if desk.click_uia("确定", focus="title:鹰角网络", uia=u_cn):
+            cn_hits.append(title)
+    check("中等隐患 2：9 款国产浏览器在 title: 模式下 0 次误点", cn_hits, [])
+
+
+def _part_c2_desktop_lock():
+    """C2 专项验收：Global\\ArkRelayDesktopLock 跨线程与 Win32 跨进程排他锁。"""
     import threading
     import time
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from ark_relay.core import desktop as D
 
-    print("[1. Global\\ArkRelayDesktopMutex：跨线程严格串行、超时抛 TimeoutError、同线程可重入]")
-    check("全局互斥体名符合约定", D.DESKTOP_MUTEX_NAME, r"Global\ArkRelayDesktopMutex")
+    print("[1. Global\\ArkRelayDesktopLock：跨线程严格串行、超时抛 TimeoutError、同线程可重入]")
+    check("全局桌面排他锁名符合约定且无禁用词", D.DESKTOP_LOCK_NAME, r"Global\ArkRelayDesktopLock")
 
     events: list[tuple[str, float]] = []
     entered_a = threading.Event()
     release_a = threading.Event()
 
     def worker_a():
-        with D.desktop_mutex(timeout=5.0):
+        with D.acquire_desktop_lock(timeout=5.0):
             events.append(("A_in", time.monotonic()))
             entered_a.set()
             # 同线程重入不得死锁
-            with D.desktop_mutex(timeout=0.1):
+            with D.acquire_desktop_lock(timeout=0.1):
                 events.append(("A_reenter", time.monotonic()))
             release_a.wait(timeout=2.0)
             events.append(("A_out", time.monotonic()))
 
     def worker_b():
         entered_a.wait(timeout=2.0)
-        with D.desktop_mutex(timeout=5.0):
+        with D.acquire_desktop_lock(timeout=5.0):
             events.append(("B_in", time.monotonic()))
             events.append(("B_out", time.monotonic()))
 
@@ -1738,7 +1786,7 @@ def _part_c2_desktop_mutex_and_uia():
 
     def worker_c():
         try:
-            with D.desktop_mutex(timeout=0.05):
+            with D.acquire_desktop_lock(timeout=0.05):
                 pass
         except TimeoutError:
             timeout_hit[0] = True
@@ -1753,8 +1801,7 @@ def _part_c2_desktop_mutex_and_uia():
     check("跨线程严格串行零重叠（A_out 早于 B_in）",
           [k for k, _t in events], ["A_in", "A_reenter", "A_out", "B_in", "B_out"])
 
-    # 验证 Windows Win32 命名互斥体协议（CreateMutexW -> WaitForSingleObject -> ReleaseMutex -> CloseHandle）
-    # 以及 ERROR_ACCESS_DENIED 退回 OpenMutexW 与 WAIT_ABANDONED 接管
+    # 验证 Windows Win32 跨进程排他锁协议与 ERROR_ACCESS_DENIED / WAIT_ABANDONED 接管
     win_ops: list = []
 
     class _FakeKernel32:
@@ -1783,23 +1830,29 @@ def _part_c2_desktop_mutex_and_uia():
             win_ops.append(("Close", handle))
             return True
 
-    orig_backend = D._WIN_MUTEX_BACKEND
+    orig_backend = D._WIN_LOCK_BACKEND
     try:
-        D._WIN_MUTEX_BACKEND = _FakeKernel32(deny_create=True, wait_rc=D._WAIT_ABANDONED)
-        with D.desktop_mutex(timeout=2.0):
-            with D.desktop_mutex(timeout=2.0):
+        D._WIN_LOCK_BACKEND = _FakeKernel32(deny_create=True, wait_rc=D._WAIT_ABANDONED)
+        with D.acquire_desktop_lock(timeout=2.0):
+            with D.acquire_desktop_lock(timeout=2.0):
                 pass
-        check("Windows 命名互斥体：ERROR_ACCESS_DENIED 自动 OpenMutexW、WAIT_ABANDONED 安全接管且仅加解锁一次",
+        check("Windows 排他锁：ERROR_ACCESS_DENIED 自动 OpenMutexW、WAIT_ABANDONED 安全接管且仅加解锁一次",
               [(op[0], op[1]) for op in win_ops],
-              [("Create", r"Global\ArkRelayDesktopMutex"),
-               ("Open", r"Global\ArkRelayDesktopMutex"),
+              [("Create", r"Global\ArkRelayDesktopLock"),
+               ("Open", r"Global\ArkRelayDesktopLock"),
                ("Wait", 202),
                ("Release", 202),
                ("Close", 202)])
     finally:
-        D._WIN_MUTEX_BACKEND = orig_backend
+        D._WIN_LOCK_BACKEND = orig_backend
 
-    print("\n[2. uiautomation 控件树点击：InvokePattern 优先、两字短词严格相等、找不到目标窗口绝不越窗误点]")
+
+def _part_c2_uia():
+    """C2 专项验收：uiautomation 控件树点击（严格防按钮子串误触、国产浏览器排除与 COM 异常隔离）。"""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from ark_relay.core import desktop as D
+
+    print("\n[2. uiautomation 控件树点击：防按钮子串误点、国产浏览器排除与 COM 异常隔离]")
     invoked: list[str] = []
     clicked: list[tuple[str, bool]] = []
 
@@ -1847,6 +1900,15 @@ def _part_c2_desktop_mutex_and_uia():
                 raise RuntimeError("no click")
             clicked.append((self.Name, simulateMove))
 
+    class _BrokenWin(_Ctrl):
+        @property
+        def ProcessId(self):  # noqa: N802
+            raise RuntimeError("COM 窗口已关闭")
+
+        @ProcessId.setter
+        def ProcessId(self, _v):  # noqa: N802
+            pass
+
     from ark_relay.core import winproc
 
     win_games = _Ctrl("鹰角启动器", "WindowControl", pname="Games", pid=4101, children=[
@@ -1879,12 +1941,13 @@ def _part_c2_desktop_mutex_and_uia():
             _Ctrl("确定", "ButtonControl", invoke=True),
         ],
     )
+    win_broken = _BrokenWin("正在关闭的窗口", "WindowControl")
 
     class _FakeUia:
         @staticmethod
         def GetRootControl():  # noqa: N802
             return _Ctrl("Desktop", "PaneControl", children=[
-                win_other, win_chrome_endfield, win_edge_plain, win_firefox_title, win_games,
+                win_broken, win_other, win_chrome_endfield, win_edge_plain, win_firefox_title, win_games,
             ])
 
     # 模拟真实 winproc：仅 Games.exe(4101)、chrome.exe(4201)、msedge.exe(4202) 在跑；Endfield.exe 未运行
@@ -1904,7 +1967,7 @@ def _part_c2_desktop_mutex_and_uia():
     winproc.find_by_name = fake_find_by_name
     try:
         desk = D.Desktop(tmpdir("c2-uia-"))
-        check("InvokePattern 优先命中 Games(PID 4101) 里的「开始游戏」，不误点 DX11 且不移动鼠标",
+        check("单窗口 COM 读 ProcessId 抛错不影响找到后续真 Games(PID 4101) 并点击「开始游戏」",
               (desk.click_uia("开始游戏", focus="Games", uia=_FakeUia), invoked, clicked),
               (True, ["开始游戏"], []))
         check("两字短词「更新」严格整名相等，绝不误点「版本更新公告」",
@@ -1916,16 +1979,16 @@ def _part_c2_desktop_mutex_and_uia():
               desk.click_uia("确认", focus="Endfield", uia=_FakeUia), False)
         check("找不到目标进程时拒绝点击其他窗口",
               desk.click_uia("确认", focus="NoSuchApp", uia=_FakeUia), False)
-        check("中等隐患 4 回归：仅允许 ButtonControl，绝不点 HyperlinkControl（即使子串或整名匹配）",
+        check("仅允许 ButtonControl，绝不点 HyperlinkControl（即使子串或整名匹配）",
               desk.click_uia("查看开始游戏", focus="Games", uia=_FakeUia), False)
-        check("中等隐患 4 回归：不点禁用 ButtonControl",
+        check("不点禁用 ButtonControl",
               desk.click_uia("禁用按钮", focus="Games", uia=_FakeUia), False)
-        check("中等隐患 4 回归：title: 匹配按浏览器 PID(msedge) 与标题后缀(Firefox)双排除，绝不点浏览器",
+        check("title: 匹配按浏览器 PID(msedge) 与标题后缀(Firefox)双排除，绝不点浏览器",
               (desk.click_uia("确定", focus="title:鹰角官网", uia=_FakeUia),
                desk.click_uia("确定", focus="title:鹰角网络", uia=_FakeUia)),
               (False, False))
-        # winproc 返回 UNKNOWN 时同样严格 fail-closed
-        winproc.find_by_name = lambda *_a, **_k: (winproc.ProcState.UNKNOWN, [])
+
+        _c2_verify_uia_guards(desk, _Ctrl, invoked, winproc)
         check("进程表 UNKNOWN 时按进程名查找严格 fail-closed 不点击",
               desk.click_uia("开始游戏", focus="Games", uia=_FakeUia), False)
     finally:
@@ -1933,7 +1996,7 @@ def _part_c2_desktop_mutex_and_uia():
 
 
 def _part_c2_wakepy_and_taskshots():
-    """C2 专项验收：display_wake.py wakepy 原生防息屏（退化回原周期兜底）+ task_shots.py 互斥体串行化。"""
+    """C2 专项验收：display_wake.py wakepy 原生防息屏（退化回原周期兜底）+ task_shots.py 排他锁串行化。"""
     import threading
     import time
     from datetime import datetime, timedelta
@@ -1998,13 +2061,13 @@ def _part_c2_wakepy_and_taskshots():
     check("wakepy 未激活时无缝退回每 60s 周期叫醒兜底（wakes == 2）",
           (guard_fail.active, wakes2[0]), (False, 2))
 
-    print("\n[2. task_shots.py 持全局桌面互斥体串行化截图]")
+    print("\n[2. task_shots.py 持全局桌面排他锁串行化截图]")
     shot_order: list[str] = []
     hold_ev = threading.Event()
     go_ev = threading.Event()
 
     def hold_desktop():
-        with D.desktop_mutex(timeout=5.0):
+        with D.acquire_desktop_lock(timeout=5.0):
             shot_order.append("desk_start")
             hold_ev.set()
             go_ev.wait(timeout=2.0)
@@ -2022,9 +2085,9 @@ def _part_c2_wakepy_and_taskshots():
     go_ev.set()
     th_d.join(timeout=2.0)
     th_s.join(timeout=2.0)
-    check("task_shots 等待全局桌面互斥体释放后才执行截图",
+    check("task_shots 等待全局桌面排他锁释放后才执行截图",
           shot_order, ["desk_start", "desk_end", "shot:after_task"])
 
 
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_desktop_focus, _part_desktop_kill, _part_desktop_no_window, _part_desktop_screenshot, _part_desktop_workfiles, _part_spawn_direct, _part_display_wake, _part_selfupdate_atomic_sha256, _part_selfupdate_cos, _part_selfupdate_doors, _part_selfupdate_exit, _part_c2_desktop_mutex_and_uia, _part_c2_wakepy_and_taskshots]))
+    sys.exit(run_parts([_part_desktop_focus, _part_desktop_kill, _part_desktop_no_window, _part_desktop_screenshot, _part_desktop_workfiles, _part_spawn_direct, _part_display_wake, _part_selfupdate_atomic_sha256, _part_selfupdate_cos, _part_selfupdate_doors, _part_selfupdate_exit, _part_c2_desktop_lock, _part_c2_uia, _part_c2_wakepy_and_taskshots]))

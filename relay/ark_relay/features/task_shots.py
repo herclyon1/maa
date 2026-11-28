@@ -158,8 +158,8 @@ class Shooter:
     def _take(self, out_dir: Path, name: str) -> int:
         from ark_relay.core import desktop  # noqa: PLC0415
         try:
-            # 统一持全局跨进程桌面互斥体 Global\ArkRelayDesktopMutex，避免与启动器 OCR/UIA/亮屏争抢桌面
-            with desktop.desktop_mutex(timeout=45.0):
+            # 统一持全局跨进程桌面排他锁 Global\ArkRelayDesktopLock，避免与启动器 OCR/UIA/亮屏争抢桌面
+            with desktop.acquire_desktop_lock(timeout=45.0):
                 got = self._shoot(out_dir, name)
         except Exception:  # 单张截图失败绝不中断下一张任务截图
             got = None
