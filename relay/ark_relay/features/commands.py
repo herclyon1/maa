@@ -131,7 +131,7 @@ def _safe_rewrite(path: Path, mutate: Callable[[str], str],
     with path.open("r", encoding="utf-8", newline="") as fh:
         original = fh.read()
     try:
-        before = masconfig.parse_text(path, original)
+        before = masconfig.parse_text(path, original.lstrip("\ufeff"))
     except ValueError as exc:
         return False, f"原文件已经不是合法 JSON，拒绝改动: {exc}"
 
@@ -141,7 +141,7 @@ def _safe_rewrite(path: Path, mutate: Callable[[str], str],
         return False, f"生成改动失败: {exc}"
 
     try:
-        after = masconfig.parse_text(path, updated)
+        after = masconfig.parse_text(path, updated.lstrip("\ufeff"))
     except ValueError as exc:
         return False, f"改动后 JSON 非法，已放弃: {exc}"
 
@@ -212,9 +212,67 @@ def _is_maa(script: str) -> bool:
     return script.lower() == "maa"
 
 
+class _YamlNullScalar:
+    """保留 YAML 空值原始字面量（`null` / `~` / 留空），避免回写时互相覆盖。"""
+
+    __slots__ = ("text",)
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    def __hash__(self) -> int:
+        return hash(None)
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _YamlNullScalar) or other is None
+
+
+def _detect_yaml_indent(text: str) -> tuple[int, int, int]:
+    """从 YAML 原文探测 (mapping, sequence, offset) 缩进风格，回写时保留原有缩进不跑偏。"""
+    mapping = 2
+    offset = 0
+    sequence = 2
+    found_map = False
+    found_seq = False
+    prev_lines: list[tuple[int, str]] = []
+    lines = text.splitlines()
+    for idx, line in enumerate(lines):
+        stripped = line.lstrip(" ")
+        if not stripped or stripped.startswith("#"):
+            continue
+        ind = len(line) - len(stripped)
+        seq_m = re.match(r"^(-\s+|-)$", stripped) or re.match(r"^(-\s+)", stripped)
+        if seq_m and not found_seq and prev_lines:
+            p_ind, p_txt = prev_lines[-1]
+            if p_ind <= ind and p_txt.endswith(":"):
+                offset = ind - p_ind
+                step = max(2, len(seq_m.group(1)))
+                for nxt in lines[idx + 1:]:
+                    ns = nxt.lstrip(" ")
+                    if not ns or ns.startswith("#"):
+                        continue
+                    n_ind = len(nxt) - len(ns)
+                    if n_ind > ind and not re.match(r"^-(?:\s|$)", ns):
+                        step = max(2, n_ind - ind)
+                    break
+                sequence = offset + step
+                found_seq = True
+        elif not seq_m and not found_map and prev_lines:
+            p_ind, p_txt = prev_lines[-1]
+            if ind > p_ind and p_txt.endswith(":"):
+                mapping = ind - p_ind
+                found_map = True
+        no_comment = re.sub(r"\s+#.*$", "", stripped).rstrip()
+        prev_lines.append((ind, no_comment))
+        if found_map and found_seq:
+            break
+    return mapping, sequence, offset
+
+
 def _yaml_set_unique_scalar(raw: str, key: str, value: Any) -> str:
-    """用 ruamel.yaml 无损回写 YAML 配置里唯一标量项，完整保留注释、键序、users: 原键名、
-    null 写法、StaminaPipelineBackup 嵌套 JSON 串与原文件 CRLF 换行符。
+    """用 ruamel.yaml 无损回写 YAML 配置里唯一标量项，完整保留 UTF-8 BOM、注释、键序、
+    原列表/映射缩进、users: 原键名、null/`~`/空值各自原写法、StaminaPipelineBackup 嵌套 JSON 串
+    以及原文件 CRLF 换行符。
 
     只在 YAML 映射节点中匹配「键名 == key 且值为标量」的叶子项，天然跳过 Stage: 分组字典和
     字符串里的嵌套 JSON 文本；若匹配数不等于 1 直接抛 ValueError 拒绝改动。
@@ -222,16 +280,25 @@ def _yaml_set_unique_scalar(raw: str, key: str, value: Any) -> str:
     from io import StringIO  # noqa: PLC0415
     from ruamel.yaml import YAML  # noqa: PLC0415
 
-    use_crlf = "\r\n" in raw
-    norm = raw.replace("\r\n", "\n") if use_crlf else raw
+    # 先剥离 UTF-8 BOM 再交由 ruamel.yaml 解析，回写后再原样还原 BOM
+    has_bom = raw.startswith("\ufeff")
+    body = raw[1:] if has_bom else raw
+    use_crlf = "\r\n" in body
+    norm = body.replace("\r\n", "\n") if use_crlf else body
 
     yml = YAML(typ="rt")
     yml.preserve_quotes = True
     yml.width = 4096
-    # 显式保留 null 字面量，避免 ruamel 默认把 null 写为空白
+    m_ind, s_ind, o_ind = _detect_yaml_indent(norm)
+    yml.indent(mapping=m_ind, sequence=s_ind, offset=o_ind)
+    # 逐项记录每个空值节点的原始写法（null / ~ / 空），不再把 ~ 和空值强改成 null
+    yml.constructor.add_constructor(
+        "tag:yaml.org,2002:null",
+        lambda _loader, node: _YamlNullScalar(node.value),
+    )
     yml.representer.add_representer(
-        type(None),
-        lambda dumper, _data: dumper.represent_scalar("tag:yaml.org,2002:null", "null"),
+        _YamlNullScalar,
+        lambda dumper, data: dumper.represent_scalar("tag:yaml.org,2002:null", data.text),
     )
 
     doc = yml.load(norm)
@@ -258,6 +325,8 @@ def _yaml_set_unique_scalar(raw: str, key: str, value: Any) -> str:
     out = buf.getvalue()
     if use_crlf:
         out = out.replace("\r\n", "\n").replace("\n", "\r\n")
+    if has_bom:
+        out = "\ufeff" + out
     return out
 
 

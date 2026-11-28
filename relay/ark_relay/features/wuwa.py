@@ -180,7 +180,12 @@ def _site_images(article_html: str) -> "list[tuple[str, int, int]]":
         ms = _WW_SITE_SRC.search(tag)
         if not ms:
             continue
-        url = html.unescape(ms.group(1)).strip().replace("http://", "https://", 1)
+        url = html.unescape(ms.group(1)).strip()
+        # 官网正文常见协议相对地址 //media-cdn... 以及明文 http://，统一规范为 https://
+        if url.startswith("//"):
+            url = "https:" + url
+        elif url.lower().startswith("http://"):
+            url = "https://" + url[7:]
         if not url or url in seen:
             continue
         seen.add(url)

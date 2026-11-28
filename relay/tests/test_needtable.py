@@ -7,7 +7,11 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
+import threading
+import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -132,5 +136,86 @@ def _part_needtable_local_and_no_github():
         nt.urllib.request.urlopen = real_urlopen
 
 
+def _part_needtable_redirect_guard():
+    """硬伤 1 回归：HTTP 301/302/303/307/308 跳转目标命中海外域名一律拦截，零 CONNECT 落到外网代理。"""
+    from ark_relay.features import needtable as nt  # noqa: PLC0415
+
+    print("[6. HTTP 301/302/303/307/308 重定向防穿透护栏（含多跳与合法国内跳转）]")
+    proxy_connects: list[str] = []
+    routes: dict[str, tuple[int, str, bytes]] = {
+        "/r301": (301, "https://raw.githubusercontent.com/x/y/main/a.json", b""),
+        "/r302": (302, "https://cdn.jsdelivr.net/gh/a/b/c.json", b""),
+        "/r303": (303, "https://gh-proxy.com/https://github.com/a/b.json", b""),
+        "/r307": (307, "//RAW.GitHubUserContent.com/a/b.json", b""),
+        "/r308": (308, "https://github.com:443/a/b.json", b""),
+        "/hop1": (302, "/r302", b""),
+        "/ok_redir": (302, "/ok_final", b""),
+        "/ok_final": (200, "", b'{"ok": true}'),
+    }
+
+    class _RedirHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            code, loc, body = routes.get(self.path, (404, "", b""))
+            self.send_response(code)
+            if loc:
+                self.send_header("Location", loc)
+            if body:
+                self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    class _ProxyTrap(BaseHTTPRequestHandler):
+        def do_CONNECT(self):
+            proxy_connects.append(self.path)
+            self.send_response(403)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), _RedirHandler)
+    prx = HTTPServer(("127.0.0.1", 0), _ProxyTrap)
+    for s in (srv, prx):
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+
+    env_keys = ("HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy")
+    saved_env = {k: os.environ.get(k) for k in env_keys}
+    try:
+        os.environ["HTTPS_PROXY"] = os.environ["https_proxy"] = f"http://127.0.0.1:{prx.server_port}"
+        os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1,localhost"
+        urllib.request.install_opener(urllib.request.build_opener())
+
+        src = nt.RulesSource.__new__(nt.RulesSource)
+        src.offline, src.save, src._memo, src.maaend_from = None, None, {}, {}
+        src.maaend_dir, src.state_dir = None, None
+
+        blocked = []
+        for path in ("/r301", "/r302", "/r303", "/r307", "/r308", "/hop1"):
+            try:
+                src.get_url(f"redir-{path}", f"http://127.0.0.1:{srv.server_port}{path}")
+            except nt.ForbiddenOverseasError:
+                blocked.append(path)
+        check("301/302/303/307/308 及两跳海外重定向全部被拦截且 0 次代理 CONNECT",
+              (blocked, proxy_connects),
+              (["/r301", "/r302", "/r303", "/r307", "/r308", "/hop1"], []))
+
+        ok_data = src.get_url("redir-ok", f"http://127.0.0.1:{srv.server_port}/ok_redir")
+        check("合法本地/国内 302 重定向照常通过", ok_data, {"ok": True})
+    finally:
+        srv.shutdown()
+        prx.shutdown()
+        srv.server_close()
+        prx.server_close()
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_needtable_local_and_no_github]))
+    sys.exit(run_parts([_part_needtable_local_and_no_github, _part_needtable_redirect_guard]))

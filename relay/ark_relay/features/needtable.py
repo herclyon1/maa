@@ -182,12 +182,47 @@ _FORBIDDEN_OVERSEAS_SUFFIXES = (
 )
 
 
+class ForbiddenOverseasError(ValueError):
+    """运行期硬护栏异常：命中海外 GitHub / jsDelivr / gh-proxy 域名（含重定向目标）时立即阻断，不做重试。"""
+
+
 def _is_forbidden_overseas(url: str) -> bool:
     """运行期硬护栏：拒绝向海外 GitHub / jsDelivr / gh-proxy 域名发任何国产游戏数据请求。"""
     host = (urllib.parse.urlsplit(str(url or "")).hostname or "").lower().rstrip(".")
     if not host:
         return False
     return any(host == suf or host.endswith("." + suf) for suf in _FORBIDDEN_OVERSEAS_SUFFIXES)
+
+
+class _DomesticRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """防海外重定向护栏：对每次 301/302/303/307/308 跳转目标复查海外域名，命中立刻拦截抛错。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # urllib 在进入本钩子前已按当前请求地址把相对/协议相对 Location 拼成完整 newurl
+        if _is_forbidden_overseas(newurl):
+            try:
+                fp.close()
+            except Exception:  # noqa: BLE001 - 关闭旧响应流失败不影响拦截抛错
+                pass
+            raise ForbiddenOverseasError(
+                f"禁止从海外 GitHub/jsDelivr 域名拉取国产游戏数据（重定向目标）：{newurl}"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def open_domestic_url(req: urllib.request.Request | str, timeout: float = 30, *, opener=None):
+    """带首跳与重定向双护栏的国内 HTTP(S) 拉取入口（绝不跟随跳转连往海外域名）。
+
+    若单测替换了 `urllib.request.urlopen`（或显式传入自定义 `opener`），仍走测试替身；
+    实网请求一律用挂载 `_DomesticRedirectHandler` 的独立 opener，不受全局默认 opener 影响。
+    """
+    url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
+    if _is_forbidden_overseas(url):
+        raise ForbiddenOverseasError(f"禁止从海外 GitHub/jsDelivr 域名拉取国产游戏数据：{url}")
+    base = opener if opener is not None else urllib.request.urlopen
+    if base is not netretry._REAL_URLOPEN:
+        return base(req, timeout=timeout)
+    return urllib.request.build_opener(_DomesticRedirectHandler()).open(req, timeout=timeout)
 
 
 def _retry(fn, tries=4, wait=2):
@@ -198,6 +233,8 @@ def _retry(fn, tries=4, wait=2):
     for i in range(tries):
         try:
             return fn()
+        except ForbiddenOverseasError:
+            raise
         except urllib.error.HTTPError as e:
             if e.code < 500:
                 raise
@@ -285,7 +322,10 @@ class RulesSource:
             req = urllib.request.Request(url, headers=self.skland.sign_headers(self.cred, url))
             peer_ip = ""
             try:
-                with netretry.open_pinned(req, 30, pin[0], opener=urllib.request.urlopen) as r:
+                with netretry.open_pinned(
+                    req, 30, pin[0], opener=urllib.request.urlopen,
+                    handlers=(_DomesticRedirectHandler(),),
+                ) as r:
                     peer_ip = netretry.response_peer_ip(r)
                     raw = r.read()
             except Exception as exc:
@@ -389,11 +429,11 @@ class RulesSource:
             data = loads(fp.read_text(encoding="utf-8"))
         else:
             if _is_forbidden_overseas(raw_url):
-                raise ValueError(f"禁止从海外 GitHub/jsDelivr 域名拉取国产游戏数据：{raw_url}")
+                raise ForbiddenOverseasError(f"禁止从海外 GitHub/jsDelivr 域名拉取国产游戏数据：{raw_url}")
 
             def once():
                 req = urllib.request.Request(raw_url, headers={"User-Agent": "ark-need-table"})
-                with urllib.request.urlopen(req, timeout=30) as r:
+                with open_domestic_url(req, timeout=30) as r:
                     return loads(r.read().decode("utf-8"))
 
             data = _retry(once, tries=2)

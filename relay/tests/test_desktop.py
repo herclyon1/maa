@@ -1821,7 +1821,8 @@ def _part_c2_desktop_mutex_and_uia():
             return self._h
 
     class _Ctrl:
-        def __init__(self, name, ctype, children=(), *, invoke=False, click=True, pname="", pid=0):
+        def __init__(self, name, ctype, children=(), *, invoke=False, click=True,
+                     pname="", pid=0, enabled=True):
             self.Name = name
             self.ControlTypeName = ctype
             self._children = list(children)
@@ -1829,7 +1830,7 @@ def _part_c2_desktop_mutex_and_uia():
             self._click = click
             self.ProcessName = pname
             self.ProcessId = pid
-            self.IsEnabled = True
+            self.IsEnabled = enabled
             self.BoundingRectangle = _Rect()
 
         def GetChildren(self):  # noqa: N802
@@ -1846,32 +1847,89 @@ def _part_c2_desktop_mutex_and_uia():
                 raise RuntimeError("no click")
             clicked.append((self.Name, simulateMove))
 
-    win_games = _Ctrl("鹰角启动器", "WindowControl", pname="Games", children=[
+    from ark_relay.core import winproc
+
+    win_games = _Ctrl("鹰角启动器", "WindowControl", pname="Games", pid=4101, children=[
         _Ctrl("版本更新公告", "TextControl", click=True),
+        _Ctrl("查看开始游戏说明", "HyperlinkControl", invoke=True),
+        _Ctrl("确认", "TextControl", invoke=True),
         _Ctrl("DirectX 11 启动", "ButtonControl", invoke=True),
         _Ctrl("开始游戏", "ButtonControl", invoke=True),
         _Ctrl("确认", "ButtonControl", invoke=False, click=True),
+        _Ctrl("禁用按钮", "ButtonControl", invoke=True, enabled=False),
     ])
-    win_other = _Ctrl("记事本", "WindowControl", pname="notepad", children=[
+    win_other = _Ctrl("记事本", "WindowControl", pname="notepad", pid=4102, children=[
         _Ctrl("确认", "ButtonControl", invoke=True),
     ])
+    win_chrome_endfield = _Ctrl(
+        "明日方舟：终末地 Endfield 攻略 - 哔哩哔哩 - Google Chrome",
+        "WindowControl", pname="chrome", pid=4201, children=[
+            _Ctrl("确认", "ButtonControl", invoke=True),
+        ],
+    )
+    win_edge_plain = _Ctrl(
+        "鹰角官网公告",
+        "WindowControl", pid=4202, children=[
+            _Ctrl("确定", "ButtonControl", invoke=True),
+        ],
+    )
+    win_firefox_title = _Ctrl(
+        "鹰角网络 — Mozilla Firefox",
+        "WindowControl", children=[
+            _Ctrl("确定", "ButtonControl", invoke=True),
+        ],
+    )
 
     class _FakeUia:
         @staticmethod
         def GetRootControl():  # noqa: N802
-            return _Ctrl("Desktop", "PaneControl", children=[win_other, win_games])
+            return _Ctrl("Desktop", "PaneControl", children=[
+                win_other, win_chrome_endfield, win_edge_plain, win_firefox_title, win_games,
+            ])
 
-    desk = D.Desktop(tmpdir("c2-uia-"))
-    check("InvokePattern 优先命中「开始游戏」，不误点 DX11 且不移动鼠标",
-          (desk.click_uia("开始游戏", focus="Games", uia=_FakeUia), invoked, clicked),
-          (True, ["开始游戏"], []))
-    check("两字短词「更新」严格整名相等，绝不误点「版本更新公告」",
-          desk.click_uia("更新", focus="Games", uia=_FakeUia), False)
-    check("无 InvokePattern 的「确认」退回 Click(simulateMove=False) 命中 Games 窗口而非记事本",
-          (desk.click_uia("确认", focus="Games", uia=_FakeUia), invoked, clicked),
-          (True, ["开始游戏"], [("确认", False)]))
-    check("找不到目标窗口时拒绝点击其他窗口",
-          desk.click_uia("确认", focus="NoSuchApp", uia=_FakeUia), False)
+    # 模拟真实 winproc：仅 Games.exe(4101)、chrome.exe(4201)、msedge.exe(4202) 在跑；Endfield.exe 未运行
+    fake_procs = {
+        "games.exe": [winproc.ProcInfo(4101, "Games.exe", "D:\\Games.exe", (), 1.0)],
+        "chrome.exe": [winproc.ProcInfo(4201, "chrome.exe", "C:\\chrome.exe", (), 1.0)],
+        "msedge.exe": [winproc.ProcInfo(4202, "msedge.exe", "C:\\msedge.exe", (), 1.0)],
+    }
+
+    def fake_find_by_name(names, **_kw):
+        hit = []
+        for n in names:
+            hit.extend(fake_procs.get(str(n).lower(), []))
+        return (winproc.ProcState.ALIVE, hit) if hit else (winproc.ProcState.GONE, [])
+
+    orig_find = winproc.find_by_name
+    winproc.find_by_name = fake_find_by_name
+    try:
+        desk = D.Desktop(tmpdir("c2-uia-"))
+        check("InvokePattern 优先命中 Games(PID 4101) 里的「开始游戏」，不误点 DX11 且不移动鼠标",
+              (desk.click_uia("开始游戏", focus="Games", uia=_FakeUia), invoked, clicked),
+              (True, ["开始游戏"], []))
+        check("两字短词「更新」严格整名相等，绝不误点「版本更新公告」",
+              desk.click_uia("更新", focus="Games", uia=_FakeUia), False)
+        check("无 InvokePattern 的「确认」退回 Click(simulateMove=False) 命中 Games 窗口而非记事本或 Chrome",
+              (desk.click_uia("确认", focus="Games", uia=_FakeUia), invoked, clicked),
+              (True, ["开始游戏"], [("确认", False)]))
+        check("硬伤 3 回归：Endfield 未运行时严格 fail-closed，绝不越窗点标题含 Endfield 的 Chrome",
+              desk.click_uia("确认", focus="Endfield", uia=_FakeUia), False)
+        check("找不到目标进程时拒绝点击其他窗口",
+              desk.click_uia("确认", focus="NoSuchApp", uia=_FakeUia), False)
+        check("中等隐患 4 回归：仅允许 ButtonControl，绝不点 HyperlinkControl（即使子串或整名匹配）",
+              desk.click_uia("查看开始游戏", focus="Games", uia=_FakeUia), False)
+        check("中等隐患 4 回归：不点禁用 ButtonControl",
+              desk.click_uia("禁用按钮", focus="Games", uia=_FakeUia), False)
+        check("中等隐患 4 回归：title: 匹配按浏览器 PID(msedge) 与标题后缀(Firefox)双排除，绝不点浏览器",
+              (desk.click_uia("确定", focus="title:鹰角官网", uia=_FakeUia),
+               desk.click_uia("确定", focus="title:鹰角网络", uia=_FakeUia)),
+              (False, False))
+        # winproc 返回 UNKNOWN 时同样严格 fail-closed
+        winproc.find_by_name = lambda *_a, **_k: (winproc.ProcState.UNKNOWN, [])
+        check("进程表 UNKNOWN 时按进程名查找严格 fail-closed 不点击",
+              desk.click_uia("开始游戏", focus="Games", uia=_FakeUia), False)
+    finally:
+        winproc.find_by_name = orig_find
 
 
 def _part_c2_wakepy_and_taskshots():

@@ -4937,6 +4937,53 @@ def _part_c2_ruamel_yaml_roundtrip():
         check("存在两处标量 Stage 时拒绝写盘且原文件不动",
               (ok_dup, "预期恰好 1 处" in msg_dup, sp.read_bytes().decode("utf-8") == dup),
               (False, True, True))
+
+        # 5) 中等隐患 2 回归：BOM 保留 + ~ / 空值 / null 三种风格共存 + 6 格列表缩进精准单行 diff + 重复键拒绝
+        mixed_yml = (
+            "\ufeff# 顶部注释\r\n"
+            "users:\r\n"
+            "  甲:\r\n"
+            "    Info:\r\n"
+            '      Stage: "1-7"   # 关卡\r\n'
+            "      Note: ~\r\n"
+            "      Empty:\r\n"
+            "      Tag: null\r\n"
+            '    StaminaPipelineBackup: \'{"Stage": "CE-6", "x": [1, 2]}\'\r\n'
+            "  乙:\r\n"
+            "    Plan:\r\n"
+            "      - a\r\n"
+            "      - b\r\n"
+        )
+        mixed_out = commands._yaml_set_unique_scalar(mixed_yml, "Stage", "TO-5")
+        mixed_diffs = line_diffs(mixed_yml, mixed_out)
+        check("BOM + ~/空值/null 三种空写法 + 6 格列表缩进 + CRLF 全部无损，仅改 Stage 一行",
+              (mixed_out.startswith("\ufeff"),
+               len(mixed_diffs),
+               "TO-5" in mixed_diffs[0][2] if mixed_diffs else False,
+               "      Note: ~\r\n" in mixed_out,
+               "      Empty:\r\n" in mixed_out,
+               "      Tag: null\r\n" in mixed_out,
+               "      - a\r\n      - b\r\n" in mixed_out,
+               "\n" not in mixed_out.replace("\r\n", "")),
+              (True, 1, True, True, True, True, True, True))
+
+        # 端到端 _set_stage 写回带 UTF-8 BOM 的 scripts.yaml，BOM 与原有内容均完整保留
+        bom_v510 = "\ufeff" + SCRIPTS_V510_CRLF
+        sp.write_bytes(bom_v510.encode("utf-8"))
+        ok_bom, _msg_bom = commands._set_stage("CE-6")
+        after_bom = sp.read_bytes().decode("utf-8")
+        check("端到端 _set_stage 修改带 BOM 的 scripts.yaml 后 BOM 保留且精准单行 diff",
+              (ok_bom, after_bom.startswith("\ufeff"), len(line_diffs(bom_v510, after_bom)),
+               "Stage: CE-6" in after_bom),
+              (True, True, 1, True))
+
+        # 同一映射出现重复键时 ruamel.yaml 拒绝解析（不静默覆盖）
+        dup_key_rejected = False
+        try:
+            commands._yaml_set_unique_scalar("a:\n  Stage: 1-7\n  Stage: CE-6\n", "Stage", "TO-5")
+        except Exception:  # noqa: BLE001
+            dup_key_rejected = True
+        check("同一映射出现重复键直接拒改", dup_key_rejected, True)
     finally:
         commands._backend_scripts = orig_backend
         commands._stage_refusal = orig_refusal

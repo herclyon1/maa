@@ -997,19 +997,64 @@ class Desktop:
         return ok
 
 
-_UIA_TYPE_PRIORITY = {
-    "ButtonControl": 0,
-    "HyperlinkControl": 1,
-    "MenuItemControl": 2,
-    "ListItemControl": 3,
-    "CustomControl": 4,
-    "TextControl": 5,
-}
 _UIA_MAX_NODES = 500
+# 常见浏览器进程与标题特征：UIA 按 title: 查找时一律跳过，避免把浏览器标签页误认成游戏或启动器窗口
+_UIA_BROWSER_EXES = (
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "vivaldi.exe",
+    "iexplore.exe",
+    "360chrome.exe",
+    "360se.exe",
+    "qqbrowser.exe",
+    "sogouexplorer.exe",
+)
+_UIA_BROWSER_STEMS = frozenset(exe.removesuffix(".exe") for exe in _UIA_BROWSER_EXES)
+_UIA_BROWSER_TITLE_RE = re.compile(
+    r"(?:[-—]\s*(?:google\s+chrome|chrome|microsoft\s*\u200b?\s*edge|edge|"
+    r"mozilla\s+firefox|firefox|brave|opera|vivaldi)\b|"
+    r"^(?:google\s+chrome|microsoft\s*\u200b?\s*edge|mozilla\s+firefox|brave)$)",
+    re.I,
+)
+
+
+def _uia_browser_pids() -> set[int]:
+    """查询当前在跑的常见浏览器 PID 集合，供显式 title: 窗口定位排除浏览器。"""
+    try:
+        state, infos = winproc.find_by_name(_UIA_BROWSER_EXES)
+        if state is winproc.ProcState.ALIVE:
+            return {int(p.pid) for p in infos if int(p.pid) > 0}
+    except Exception:  # noqa: BLE001 - 进程表暂不可读时仍保留进程名与标题后缀兜底过滤
+        pass
+    return set()
+
+
+def _uia_is_browser_window(win, browser_pids: set[int]) -> bool:
+    """判断一个 UIA 顶层窗口是否属于浏览器（PID、ProcessName、标题后缀三重识别）。"""
+    try:
+        pid = int(getattr(win, "ProcessId", 0) or 0)
+    except (TypeError, ValueError):
+        pid = 0
+    if pid > 0 and pid in browser_pids:
+        return True
+    pname = str(getattr(win, "ProcessName", "") or "").strip().lower().removesuffix(".exe")
+    if pname and pname in _UIA_BROWSER_STEMS:
+        return True
+    wname = str(getattr(win, "Name", "") or "").strip()
+    return bool(wname and _UIA_BROWSER_TITLE_RE.search(wname))
 
 
 def _uia_find_window(uia, focus: str | None):
-    """在 UIA 顶层窗口里按 focus（'title:标题子串' 或进程名）定位唯一目标窗口，找不到返回 None。"""
+    """在 UIA 顶层窗口里按 focus（'title:标题子串' 或进程名）定位目标窗口，找不到严格返回 None。
+
+    安全红线（fail-closed）：
+    1. 显式 `title:` 匹配自动跳过常见浏览器进程与浏览器窗口，绝不点进网页标签页；
+    2. 按进程名定位时严格通过原生 winproc 查询真实在跑 PID：目标进程未运行或拿不到 PID 一律返回 None，
+       绝不退回宽泛窗口标题子串去误点标题恰好含进程名的浏览器窗口。
+    """
     root = uia.GetRootControl()
     if not focus:
         get_fg = getattr(uia, "GetForegroundControl", None)
@@ -1017,51 +1062,58 @@ def _uia_find_window(uia, focus: str | None):
     children = list(root.GetChildren() or [])
     if focus.startswith("title:"):
         want = focus[6:]
+        if not want:
+            return None
+        browser_pids = _uia_browser_pids()
         for w in children:
+            if _uia_is_browser_window(w, browser_pids):
+                continue
             if want in str(getattr(w, "Name", "") or ""):
                 return w
         return None
-    # 按进程名定位：先用 Batch 3A 原生 winproc 拿 PID 集合，避免扫错别的窗口
+    # 按进程名定位：先用 Batch 3A 原生 winproc 拿真实在跑 PID 集合，拿不到一律 fail-closed 拒点
     exe_name = focus if focus.lower().endswith(".exe") else f"{focus}.exe"
-    pids: set[int] = set()
     try:
         state, infos = winproc.find_by_name((exe_name,))
-        if state is winproc.ProcState.RUNNING:
-            pids = {int(p.pid) for p in infos}
-    except Exception:  # noqa: BLE001
-        pids = set()
-    if pids:
-        for w in children:
-            if int(getattr(w, "ProcessId", 0) or 0) in pids:
-                return w
-    # 兜底匹配显式带 ProcessName / Name 的窗口（如测试桩或无 PID 映射场景）
-    low = focus.lower().removesuffix(".exe")
+    except Exception:  # noqa: BLE001 - 进程枚举失败按保守策略返回 None
+        return None
+    if state is not winproc.ProcState.ALIVE:
+        return None
+    pids = {int(p.pid) for p in infos if int(p.pid) > 0}
+    if not pids:
+        return None
     for w in children:
-        pname = str(getattr(w, "ProcessName", "") or "").lower().removesuffix(".exe")
-        wname = str(getattr(w, "Name", "") or "").lower()
-        if pname == low or (not pids and low in wname):
+        try:
+            wpid = int(getattr(w, "ProcessId", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if wpid in pids:
             return w
     return None
 
 
 def _uia_match_rank(ctrl_name: str, ctrl_type: str, wants: list[str]) -> "tuple[int, int] | None":
-    """评估控件与目标按钮文案的匹配优先级（越小越优）；不匹配返回 None。
+    """评估控件与目标按钮文案的匹配优先级（越小越优）；非 ButtonControl 或不匹配返回 None。
 
-    安全规则与 OCR 一致：<=2 字短词（如「确认」「更新」）必须整名完全相等，杜绝误点长标题。
+    安全规则：
+    1. 严格仅允许点击 ButtonControl（绝不点 HyperlinkControl / TextControl 等），避免误点超链接跳网页；
+    2. <=2 字短词（如「确认」「更新」）必须整名完全相等，杜绝误点长标题按钮；
+    3. >=3 字文案优先整名精确匹配，其次按钮名子串匹配。
     """
+    if ctrl_type != "ButtonControl":
+        return None
     got = ctrl_name.replace(" ", "")
     if not got:
         return None
-    type_rank = _UIA_TYPE_PRIORITY.get(ctrl_type, 9)
-    for want in wants:
+    for idx, want in enumerate(wants):
         if len(want) <= 2:
             if got == want:
-                return (0, type_rank)
+                return (0, idx)
         else:
             if got == want:
-                return (0, type_rank)
+                return (0, idx)
             if want in got:
-                return (1, type_rank)
+                return (1, idx)
     return None
 
 
@@ -1131,22 +1183,23 @@ def uia_click_button(focus: str | None, texts: "str | tuple[str, ...] | list[str
     if win is None:
         return False, f"UIA 没找到 {focus} 的窗口"
 
-    # 广度优先遍历目标窗口内的控件树（上限 500 节点 + 超时截断），优先选 ButtonControl 与精确匹配
+    # 广度优先遍历目标窗口内的控件树（上限 500 节点 + 超时截断），仅匹配可用 ButtonControl
     best: tuple[tuple[int, int], object, str, str] | None = None
     queue: list = [win]
     visited = 0
     while queue and visited < _UIA_MAX_NODES and time.monotonic() < deadline:
         node = queue.pop(0)
         visited += 1
+        enabled = getattr(node, "IsEnabled", True)
+        if enabled is False:
+            continue
         cname = str(getattr(node, "Name", "") or "")
         ctype = str(getattr(node, "ControlTypeName", "") or "")
-        enabled = getattr(node, "IsEnabled", True)
-        if enabled is not False:
-            rank = _uia_match_rank(cname, ctype, wants)
-            if rank is not None and (best is None or rank < best[0]):
-                best = (rank, node, cname, ctype)
-                if rank == (0, 0):  # 精确命中的 ButtonControl 直接锁定
-                    break
+        rank = _uia_match_rank(cname, ctype, wants)
+        if rank is not None and (best is None or rank < best[0]):
+            best = (rank, node, cname, ctype)
+            if rank == (0, 0):  # 精确命中的首个目标 ButtonControl 直接锁定
+                break
         get_children = getattr(node, "GetChildren", None)
         if callable(get_children):
             try:

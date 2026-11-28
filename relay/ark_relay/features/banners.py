@@ -43,6 +43,11 @@ from pathlib import Path
 from ark_relay.core import notify as netretry
 from ark_relay.core.config import SERVER_TZ, atomic_write_text  # tests read banners.SERVER_TZ
 from ark_relay.features import selfcheck as tape
+from ark_relay.features.needtable import (
+    ForbiddenOverseasError,
+    _DomesticRedirectHandler,
+    _is_forbidden_overseas,
+)
 
 
 log = logging.getLogger("ark.banners")
@@ -321,15 +326,22 @@ _EF_ROUTE_IMPORT_RE = re.compile(
 _EF_REL_IMPORT_RE = re.compile(
     r"""(?:from\s*|import\(\s*)["'](\./[^"']+\.js)["']""")
 
-_AK_KEY_NAME = re.compile(r"""(?:["'])?name(?:["'])?\s*:\s*["']([^"']+)["']""")
-_AK_KEY_START = re.compile(r"""(?:["'])?startDate(?:["'])?\s*:\s*["'](\d{4}-\d{2}-\d{2})["']""")
-_AK_KEY_DISABLED = re.compile(r"""(?:["'])?disabled(?:["'])?\s*:\s*(?:true|!0)(?![\w$])""")
-_AK_KEY_INACCURATE = re.compile(r"""(?:["'])?accuracyFlag(?:["'])?\s*:\s*(?:false|!1)(?![\w$])""")
+_AK_KEY_NAME = re.compile(r"""(?<![A-Za-z0-9_$-])(?:"name"|'name'|name)\s*:\s*["']([^"']+)["']""")
+_AK_KEY_START = re.compile(r"""(?<![A-Za-z0-9_$-])(?:"startDate"|'startDate'|startDate)\s*:\s*["'](\d{4}-\d{2}-\d{2})["']""")
+_AK_KEY_DISABLED = re.compile(r"""(?<![A-Za-z0-9_$-])(?:"disabled"|'disabled'|disabled)\s*:\s*(?:true|!0)(?![\w$])""")
+_AK_KEY_INACCURATE = re.compile(r"""(?<![A-Za-z0-9_$-])(?:"accuracyFlag"|'accuracyFlag'|accuracyFlag)\s*:\s*(?:false|!1)(?![\w$])""")
 
-_EF_KEY_CHAR = re.compile(r"""(?:["'])?character(?:["'])?\s*:\s*["']([^"']+)["']""")
-_EF_KEY_POOL = re.compile(r"""(?:["'])?poolName(?:["'])?\s*:\s*["']([^"']+)["']""")
-_EF_KEY_START = re.compile(r"""(?:["'])?poolStart(?:["'])?\s*:\s*["'](\d{4}[/-]\d{1,2}[/-]\d{1,2}\s+\d{1,2}:\d{2}:\d{2})["']""")
-_EF_KEY_END = re.compile(r"""(?:["'])?poolEnd(?:["'])?\s*:\s*["'](\d{4}[/-]\d{1,2}[/-]\d{1,2}\s+\d{1,2}:\d{2}:\d{2})["']""")
+_EF_KEY_CHAR = re.compile(r"""(?<![A-Za-z0-9_$-])(?:"character"|'character'|character)\s*:\s*["']([^"']+)["']""")
+_EF_KEY_POOL = re.compile(r"""(?<![A-Za-z0-9_$-])(?:"poolName"|'poolName'|poolName)\s*:\s*["']([^"']+)["']""")
+_EF_KEY_START = re.compile(r"""(?<![A-Za-z0-9_$-])(?:"poolStart"|'poolStart'|poolStart)\s*:\s*["'](\d{4}[/-]\d{1,2}[/-]\d{1,2}\s+\d{1,2}:\d{2}:\d{2})["']""")
+_EF_KEY_END = re.compile(r"""(?<![A-Za-z0-9_$-])(?:"poolEnd"|'poolEnd'|poolEnd)\s*:\s*["'](\d{4}[/-]\d{1,2}[/-]\d{1,2}\s+\d{1,2}:\d{2}:\d{2})["']""")
+
+_YITULIU_ALLOWED_DOMAIN = "yituliu.cn"
+_JS_INTEREST_RE = re.compile(r"""['"`/{}]""")
+_JS_REGEX_PREV_CHARS = frozenset("(,=:[!&|?{};\n\r+~^%")
+_JS_REGEX_PREV_KEYWORDS = frozenset({
+    "return", "case", "throw", "in", "of", "typeof", "void", "delete", "new", "yield", "await",
+})
 
 def _json(url: str, ua: str, data: "bytes | None" = None,
           headers: "dict | None" = None, timeout: int = 20) -> dict:
@@ -387,8 +399,16 @@ def _read(req, url: str, data: "bytes | None", timeout: int) -> bytes:
 
 def _read_once(req, url: str, data: "bytes | None", timeout: int, *,
                pin_ip: str = "", peer_box: "list[str] | None" = None) -> bytes:
+    # 国产游戏卡池与一图流一律禁连海外域名，首跳与任意 3xx 重定向目标均由护栏拦截
+    if _is_forbidden_overseas(url):
+        exc = ForbiddenOverseasError(f"禁止从海外域名拉取国产游戏卡池数据：{url}")
+        tape.answer("web", url, req=data, error=exc)
+        raise exc
     try:
-        with netretry.open_pinned(req, timeout, pin_ip, opener=urllib.request.urlopen) as r:
+        with netretry.open_pinned(
+            req, timeout, pin_ip, opener=urllib.request.urlopen,
+            handlers=(_DomesticRedirectHandler(),),
+        ) as r:
             if peer_box is not None:
                 peer_box[0] = netretry.response_peer_ip(r)
             raw = r.read()
@@ -411,17 +431,141 @@ def _first(urls: list[str], ua: str, timeout: int = 12) -> str:
     raise err
 
 
+def _is_allowed_yituliu_url(url: str, base: str) -> bool:
+    """一图流静态资源域名白名单：仅允许同源或 *.yituliu.cn，严拒外部 CDN 与海外域名。"""
+    if _is_forbidden_overseas(url):
+        return False
+    parts = urllib.parse.urlsplit(str(url or ""))
+    if parts.scheme.lower() not in ("http", "https"):
+        return False
+    host = (parts.hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    if host == _YITULIU_ALLOWED_DOMAIN or host.endswith("." + _YITULIU_ALLOWED_DOMAIN):
+        return True
+    base_host = (urllib.parse.urlsplit(str(base or "")).hostname or "").lower().rstrip(".")
+    return bool(base_host) and host == base_host
+
+
+def _skip_js_string(text: str, start: int, quote: str) -> int:
+    """从引号位置 start 跳过整段 JS 字符串字面量（尊重反斜杠转义，单/双引号遇未转义换行即止）。"""
+    n = len(text)
+    i = start + 1
+    multiline = quote == "`"
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == quote:
+            return i + 1
+        if not multiline and ch in ("\n", "\r"):
+            return i + 1
+        i += 1
+    return n
+
+
+def _is_js_regex_start(text: str, slash_pos: int) -> bool:
+    """判断 slash_pos 处的 `/` 是否开启 JS 正则字面量（而非普通除法运算符）。"""
+    j = slash_pos - 1
+    while j >= 0 and text[j] in " \t":
+        j -= 1
+    if j < 0:
+        return True
+    prev = text[j]
+    if prev in _JS_REGEX_PREV_CHARS:
+        return True
+    if prev.isalpha() or prev in ("_", "$"):
+        k = j
+        while k >= 0 and (text[k].isalnum() or text[k] in ("_", "$")):
+            k -= 1
+        return text[k + 1:j + 1] in _JS_REGEX_PREV_KEYWORDS
+    return False
+
+
+def _skip_js_regex(text: str, start: int) -> int:
+    """尝试跳过单行 JS 正则字面量 `/.../`; 若同行未闭合则按普通除号仅前进 1 字节。"""
+    n = len(text)
+    i = start + 1
+    in_class = False
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch in ("\n", "\r"):
+            return start + 1
+        if ch == "[":
+            in_class = True
+        elif ch == "]" and in_class:
+            in_class = False
+        elif ch == "/" and not in_class:
+            return i + 1
+        i += 1
+    return start + 1
+
+
+def _iter_top_level_objects(text: str):
+    """平衡大括号扫描器：按栈提取每个 `{...}` 对象的直属内容（嵌套 `{...}` 折叠为 `{}`）。
+
+    正确跳过单/双引号与模板字符串、行/块注释和正则字面量，避免字符串内 `{`/`}` 破坏配平；
+    遇到 `tags:{limited:!0}` 等任意嵌套对象时外层条目完整保留，且嵌套内同名键不会串扰外层。
+    """
+    src = text or ""
+    n = len(src)
+    pos = 0
+    stack: list[list] = []
+    while pos < n:
+        m = _JS_INTEREST_RE.search(src, pos)
+        if m is None:
+            break
+        i = m.start()
+        ch = src[i]
+        if ch in ("'", '"', "`"):
+            pos = _skip_js_string(src, i, ch)
+        elif ch == "/":
+            nxt = src[i + 1] if i + 1 < n else ""
+            if nxt == "/":
+                nl = src.find("\n", i + 2)
+                pos = n if nl < 0 else nl + 1
+            elif nxt == "*":
+                end = src.find("*/", i + 2)
+                pos = n if end < 0 else end + 2
+            elif _is_js_regex_start(src, i):
+                pos = _skip_js_regex(src, i)
+            else:
+                pos = i + 1
+        elif ch == "{":
+            if stack:
+                cur, parts = stack[-1]
+                if i > cur:
+                    parts.append(src[cur:i])
+            stack.append([i + 1, []])
+            pos = i + 1
+        else:
+            if stack:
+                cur, parts = stack.pop()
+                if i > cur:
+                    parts.append(src[cur:i])
+                yield "".join(parts)
+                if stack:
+                    stack[-1][1].append("{}")
+                    stack[-1][0] = i + 1
+            pos = i + 1
+
+
 def extract_ak_schedule_urls(page_html: str, base: str = _AK_YITULIU_HOME) -> list[str]:
     """从方舟一图流首页 HTML 动态提取入口 JS chunk（例如 /assets/main-<hash>.js）。
 
+    仅接受同源或 *.yituliu.cn 的静态脚本，严拒外部 CDN / 海外域名外链；
     优先排列含 main 的入口包，避免硬编码构建 hash，官网发版后自动跟进。
     """
-    raw = [urllib.parse.urljoin(base, m.group(1)) for m in _AK_SCRIPT_RE.finditer(page_html or "")]
     seen: set[str] = set()
     mains: list[str] = []
     others: list[str] = []
-    for u in raw:
-        if u in seen:
+    for m in _AK_SCRIPT_RE.finditer(page_html or ""):
+        u = urllib.parse.urljoin(base, m.group(1))
+        if not _is_allowed_yituliu_url(u, base) or u in seen:
             continue
         seen.add(u)
         if "/main-" in u or "/index-" in u:
@@ -434,12 +578,12 @@ def extract_ak_schedule_urls(page_html: str, base: str = _AK_YITULIU_HOME) -> li
 def parse_ak_schedule(js: str) -> "list[tuple[str, datetime, bool]]":
     """解析方舟一图流 gachaScheduleOptions -> [(卡池名, 开始日期, 是否已官宣)]（按日期升序）。
 
-    同时兼容原始源码格式（true/false）和 Vite 压缩打包格式（!0/!1、单/双引号、有无引号键名）。
+    同时兼容原始源码格式（true/false）、Vite 压缩格式（!0/!1、单/双引号、有无引号键名）
+    以及条目内任意嵌套对象（如 `tags:{limited:!0}`）。
     """
     out: "list[tuple[str, datetime, bool]]" = []
     seen: set[tuple[str, datetime]] = set()
-    for m in re.finditer(r"\{([^{}]*)\}", js or ""):
-        blk = m.group(1)
+    for blk in _iter_top_level_objects(js or ""):
         name = _AK_KEY_NAME.search(blk)
         start = _AK_KEY_START.search(blk)
         if not name or not start or _AK_KEY_DISABLED.search(blk):
@@ -490,7 +634,7 @@ def parse_ef_yituliu(rows) -> "list[tuple[str, str, datetime, datetime]]":
 
     兼容两类输入：
     1. 已解析的 list[dict]（保留既有单测与结构化调用兼容）；
-    2. 字符串形式的 JSON 数组或 Nuxt/Vite 压缩 JS chunk（含 poolName/character/poolStart/poolEnd）。
+    2. 字符串形式的 JSON 数组或 Nuxt/Vite 压缩 JS chunk（支持嵌套对象与无引号键名）。
     """
     out: "list[tuple[str, str, datetime, datetime]]" = []
     seen: set[tuple[str, str, datetime, datetime]] = set()
@@ -502,8 +646,7 @@ def parse_ef_yituliu(rows) -> "list[tuple[str, str, datetime, datetime]]":
             except ValueError:
                 pass
     if isinstance(rows, str):
-        for m in re.finditer(r"\{([^{}]*)\}", rows):
-            blk = m.group(1)
+        for blk in _iter_top_level_objects(rows):
             ch, pl = _EF_KEY_CHAR.search(blk), _EF_KEY_POOL.search(blk)
             st, en = _EF_KEY_START.search(blk), _EF_KEY_END.search(blk)
             if not (ch and pl and st and en):
@@ -529,34 +672,37 @@ def parse_ef_yituliu(rows) -> "list[tuple[str, str, datetime, datetime]]":
 
 
 def extract_ef_nuxt_chunks(page_html: str, base: str = _EF_YITULIU_PAGE) -> list[str]:
-    """从终末地一图流页面 HTML 提取 Nuxt 入口 JS chunk 列表（/_nuxt/<hash>.js）。"""
+    """从终末地一图流页面 HTML 提取 Nuxt 入口 JS chunk 列表（仅限同源或 *.yituliu.cn）。"""
     out: list[str] = []
     seen: set[str] = set()
     for m in _EF_NUXT_RE.finditer(page_html or ""):
         u = urllib.parse.urljoin(base, m.group(1))
-        if u not in seen:
-            seen.add(u)
-            out.append(u)
+        if not _is_allowed_yituliu_url(u, base) or u in seen:
+            continue
+        seen.add(u)
+        out.append(u)
     return out
 
 
 def extract_ef_gacha_chunks(js_text: str, js_url: str) -> list[str]:
-    """从 Nuxt 入口 JS 或抽卡计算器路由 chunk 提取下游数据 chunk 地址。"""
+    """从 Nuxt 入口 JS 或抽卡计算器路由 chunk 提取下游数据 chunk 地址（仅限同源或 *.yituliu.cn）。"""
     out: list[str] = []
     seen: set[str] = set()
     # 优先匹配 /tools/gacha-calculator 路由指向的页面组件 chunk
     for m in _EF_ROUTE_IMPORT_RE.finditer(js_text or ""):
         u = urllib.parse.urljoin(js_url, m.group(1))
-        if u not in seen:
-            seen.add(u)
-            out.append(u)
+        if not _is_allowed_yituliu_url(u, js_url) or u in seen:
+            continue
+        seen.add(u)
+        out.append(u)
     # 若本身就是路由组件 chunk（没有路由表），顺着同目录静态/动态 ./xxx.js 依赖找数据表
     if not out:
         for m in _EF_REL_IMPORT_RE.finditer(js_text or ""):
             u = urllib.parse.urljoin(js_url, m.group(1))
-            if u not in seen:
-                seen.add(u)
-                out.append(u)
+            if not _is_allowed_yituliu_url(u, js_url) or u in seen:
+                continue
+            seen.add(u)
+            out.append(u)
     return out
 
 

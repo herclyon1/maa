@@ -4790,6 +4790,16 @@ def _part_c2_wuwa_3door_and_yituliu_domestic():
               ("https://media-cdn-mingchao.kurogame.com/long-banner.png", 720, 9247),
               ("https://media-cdn-mingchao.kurogame.com/no-dims.png", 1, 3),
           ])
+    proto_rel_imgs = wuwa._site_images(
+        '<img src="//media-cdn-mingchao.kurogame.com/a.png">'
+        '<img src="https://media-cdn-mingchao.kurogame.com/a.png">'
+        '<img src="HTTP://media-cdn-mingchao.kurogame.com/b.png" width="1920" height="1080">'
+    )
+    check("中等隐患 3 回归：协议相对 // 自动补 https:、去重并兼容大写 HTTP://",
+          proto_rel_imgs, [
+              ("https://media-cdn-mingchao.kurogame.com/a.png", 1, 3),
+              ("https://media-cdn-mingchao.kurogame.com/b.png", 1920, 1080),
+          ])
 
     print("\n[2. 三门瀑布：库街区失败 -> 官网二门直接给出，绝不打扰 B 站三门]")
     calls: list[str] = []
@@ -4927,6 +4937,112 @@ def _part_c2_wuwa_3door_and_yituliu_domestic():
           ("https://ef.yituliu.cn/_nuxt/PoolTableData.js",
            [("小刻", "小刻", datetime(2026, 11, 25, 12, 0), datetime(2026, 12, 23, 12, 0)),
             ("新干员", "未来池", datetime(2026, 12, 23, 12, 0), datetime(2027, 1, 14, 6, 0))]))
+
+    print("\n[5. 硬伤 2/4 与中等隐患 1 回归：一图流同源白名单、302 重定向防海外穿透、嵌套大括号与词边界]")
+    bad_ak_html = (
+        '<script src="https://cdn.jsdelivr.net/npm/x@1/assets/main-bad.js"></script>'
+        '<script src="//cdn.jsdelivr.net/npm/x@1/assets/main-bad2.js"></script>'
+        '<script src="https://ark.yituliu.cn.evil.com/assets/main-spoof.js"></script>'
+        '<script src="https://unpkg.com/pkg/assets/main-ext.js"></script>'
+        '<script src="https://cdn.yituliu.cn/assets/vendor-sub.js"></script>'
+        '<script src="/assets/index-ok.js"></script>'
+    )
+    check("方舟 chunk 提取仅放行同源与 *.yituliu.cn，严拒 jsDelivr 与外站/仿冒域",
+          _b.extract_ak_schedule_urls(bad_ak_html),
+          ["https://ark.yituliu.cn/assets/index-ok.js", "https://cdn.yituliu.cn/assets/vendor-sub.js"])
+
+    bad_ef_html = (
+        '<script src="https://cdn.jsdelivr.net/_nuxt/bad.js"></script>'
+        '<script src="https://evil.example/_nuxt/bad2.js"></script>'
+        '<script src="/_nuxt/EntryOk.js"></script>'
+    )
+    check("终末地 Nuxt chunk 提取仅放行同源与 *.yituliu.cn",
+          _b.extract_ef_nuxt_chunks(bad_ef_html),
+          ["https://ef.yituliu.cn/_nuxt/EntryOk.js"])
+
+    bad_ef_route = (
+        'const r=[{path:"/tools/gacha-calculator",component:()=>import("https://cdn.jsdelivr.net/evil.js")},'
+        '{path:"/tools/gacha-calculator",component:()=>import("./SafeCalc.js")}];'
+    )
+    check("终末地路由 chunk 提取拒收外域 import，仅留同源 ./SafeCalc.js",
+          _b.extract_ef_gacha_chunks(bad_ef_route, "https://ef.yituliu.cn/_nuxt/EntryOk.js"),
+          ["https://ef.yituliu.cn/_nuxt/SafeCalc.js"])
+
+    # 硬伤 4 + 中等隐患 1：函数包裹、正则字面量 /"/g、多层嵌套对象、字符串内花括号、nickname 词边界
+    tricky_ak_js = (
+        '(function(){const s=x.replace(/"/g,"\'");return {data:['
+        '{nickname:"别名","nickname":"双引号别名",sub_name:"子名",is_disabled:!0,'
+        'tags:{name:"内部假名",disabled:!0,deep:{k:"v"}},'
+        'name:"限定·丁{特别}",startDate:"2027-01-05",accuracyFlag:!0},'
+        '{name:"常驻·戊",startDate:"2027-02-01",tags:{limited:!1},accuracyFlag:!1}'
+        ']};})();'
+    )
+    check("方舟排期支持嵌套对象、函数包裹、字符串花括号、正则 /\"/g 且不被 nickname/嵌套键误伤",
+          _b.parse_ak_schedule(tricky_ak_js),
+          [("限定·丁{特别}", datetime(2027, 1, 5), True),
+           ("常驻·戊", datetime(2027, 2, 1), False)])
+
+    tricky_ef_js = (
+        'const m=()=>{return [{sub_character:"假",meta:{character:"内假",poolName:"内池"},'
+        'character:"真干员",poolName:"真卡池",poolStart:"2027-01-01 12:00:00",poolEnd:"2027-01-20 11:59:59"}]};'
+    )
+    check("终末地一图流解析支持嵌套对象与词边界",
+          _b.parse_ef_yituliu(tricky_ef_js),
+          [("真干员", "真卡池", datetime(2027, 1, 1, 12, 0), datetime(2027, 1, 20, 11, 59, 59))])
+
+    # 硬伤 2：一图流/卡池 _text 遇 302 跳转至海外域名一律拦截，零 CONNECT
+    import os
+    import threading
+    import urllib.request as _ur
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    seen_connects: list[str] = []
+
+    class _Redir302(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", "https://cdn.jsdelivr.net/npm/fake/assets/main.js")
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    class _Proxy302(BaseHTTPRequestHandler):
+        def do_CONNECT(self):
+            seen_connects.append(self.path)
+            self.send_response(403)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    sa = HTTPServer(("127.0.0.1", 0), _Redir302)
+    sp = HTTPServer(("127.0.0.1", 0), _Proxy302)
+    for srv in (sa, sp):
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+    env_keys = ("HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy")
+    saved_env = {k: os.environ.get(k) for k in env_keys}
+    try:
+        os.environ["HTTPS_PROXY"] = os.environ["https_proxy"] = f"http://127.0.0.1:{sp.server_port}"
+        os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1,localhost"
+        _ur.install_opener(_ur.build_opener())
+        blocked_302 = False
+        try:
+            _b._text(f"http://127.0.0.1:{sa.server_port}/assets/main.js", _b._UA_BROWSER, timeout=5)
+        except _b.ForbiddenOverseasError:
+            blocked_302 = True
+        check("一图流拉取遇 302 跳往 jsDelivr 被护栏当场拦截且 0 次代理 CONNECT",
+              (blocked_302, seen_connects), (True, []))
+    finally:
+        sa.shutdown()
+        sp.shutdown()
+        sa.server_close()
+        sp.server_close()
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 if __name__ == "__main__":
