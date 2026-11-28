@@ -671,23 +671,70 @@ def _part_maaend_watchdog_antilivelock():
           (killed, sent),
           ([(21260, "MaaEnd.exe"), (21940, "cpp-algo.exe")], [texts.MAAEND_STUCK_KILLED]))
 
-    # 回归 B3：_taskkill 调用 terminate_pid 抛异常时绝不把原始英文异常类名泄漏到对外文案（过 texts.plain()）
+    # 回归 B3 + H3：_taskkill 调用 terminate_pid 抛异常时：
+    # 1. 返回值绝不泄漏原始英文异常类名，且双方看门狗正文均过 texts.plain()；
+    # 2. 同时按 INFO 级别落 ERROR + 完整 exc_info 堆栈，errwatch 能从源头活异常提取结构化中文原因且推群全文过 texts.plain()。
+    import logging
     from ark_relay.core import winproc as _wp
+    from ark_relay.features import errwatch as _errwatch
+
     orig_term = _wp.terminate_pid
+    wlog = maaend_watchdog.log
+    orig_level, orig_prop = wlog.level, wlog.propagate
+    alert = _errwatch.ErrorKindAlert(types.SimpleNamespace(), state_dir=None)
     try:
-        def _boom(*_a, **_kw):
-            raise OSError("Access is denied")
-        _wp.terminate_pid = _boom
-        ok_b3, why_b3 = maaend_watchdog._taskkill(21260, "MaaEnd.exe")
-        check("B3: _taskkill 异常返回纯白话原因，不含 OSError 且双方看门狗正文均过 texts.plain()",
-              (ok_b3,
-               "OSError" in why_b3,
-               texts.plain(why_b3),
-               texts.plain(texts.maa_start_stuck_body("09:00", 25, 0, ok_b3, why_b3, 20)),
-               texts.plain(texts.maaend_stuck_body(texts.maaend_stall_reason(10, "15:30:03"), ok_b3, why_b3))),
-              (False, False, [], [], []))
+        wlog.setLevel(logging.INFO)
+        wlog.propagate = False
+        for exc_obj, expect_code in (
+            (PermissionError(13, "Access is denied"), "permission_denied"),
+            (RuntimeError("kill boom"), "runtime_error"),
+        ):
+            recs: list[logging.LogRecord] = []
+            handler = logging.Handler()
+            handler.emit = recs.append  # type: ignore[method-assign]
+            wlog.addHandler(handler)
+            try:
+                def _boom(*_a, _exc=exc_obj, **_kw):
+                    raise _exc
+                _wp.terminate_pid = _boom
+                ok_b3, why_b3 = maaend_watchdog._taskkill(21260, "MAA.exe")
+            finally:
+                wlog.removeHandler(handler)
+            rec = recs[0] if recs else None
+            item = (
+                alert._item(rec, _errwatch.record_signature(rec), "2026-11-29 09:06:30")
+                if rec is not None else {}
+            )
+            err_title, err_body = _errwatch.render(item) if item else ("", "")
+            check(f"B3/H3({type(exc_obj).__name__}): 返回纯白话过 plain()，且 INFO 级别记 ERROR+exc_info、errwatch 结构化推群也过 plain()",
+                  (ok_b3,
+                   why_b3,
+                   type(exc_obj).__name__ in why_b3,
+                   texts.plain(why_b3),
+                   texts.plain(texts.maa_start_stuck_body("09:00", 25, 0, ok_b3, why_b3, 20)),
+                   texts.plain(texts.maaend_stuck_body(texts.maaend_stall_reason(10, "15:30:03"), ok_b3, why_b3)),
+                   len(recs),
+                   rec.levelno if rec is not None else 0,
+                   rec is not None and rec.exc_info is not None and rec.exc_info[0] is type(exc_obj),
+                   (item.get("fault") or {}).get("code"),
+                   texts.plain(err_title),
+                   texts.plain(err_body)),
+                  (False,
+                   "结束命令执行失败",
+                   False,
+                   [],
+                   [],
+                   [],
+                   1,
+                   logging.ERROR,
+                   True,
+                   expect_code,
+                   [],
+                   []))
     finally:
         _wp.terminate_pid = orig_term
+        wlog.setLevel(orig_level)
+        wlog.propagate = orig_prop
 
 
 # ---------------------------------------------------------------------------
@@ -893,14 +940,15 @@ def _part_maa_start_watchdog_3signals():
     rogue = _run_seq([10e6 + i * 10e6 for i in range(28)], start_offset_min=0, step_sec=60)
     check("D-41: 纯 I/O 连续增长受 20 分钟封顶（第 20 分钟不误杀，满 25 分钟兜底介入）",
           (rogue[20], rogue[25]), (0, 1))
-    # 结构校验：确认旧多变量补丁已彻底清除，只保留单令牌漏桶 + 速率缩放 4 字段
-    check("单令牌漏桶结构校验：仅保留 io_bytes / io_ts / io_active_streak / io_drop_token，无旧补丁字段",
+    # 结构校验：确认旧多变量补丁与墙钟 io_ts 已彻底清除，只保留单令牌漏桶 + 拍距缩放 4 字段
+    check("单令牌漏桶结构校验：仅保留 io_bytes / io_gap_ticks / io_active_streak / io_drop_token，无旧补丁字段",
           (hasattr(msw, "MAX_IO_DROP_RESETS"),
            "io_drop_resets" in msw.Start.__slots__,
            "io_high_water" in msw.Start.__slots__,
            "io_post_drop_streak" in msw.Start.__slots__,
-           {"io_bytes", "io_ts", "io_active_streak", "io_drop_token"}.issubset(set(msw.Start.__slots__))),
-          (False, False, False, False, True))
+           "io_ts" in msw.Start.__slots__,
+           {"io_bytes", "io_gap_ticks", "io_active_streak", "io_drop_token"}.issubset(set(msw.Start.__slots__))),
+          (False, False, False, False, False, True))
     # V5b: 模拟器先后重启两次（中间有累计 2 拍真下载补回令牌），第二次掉到 30 MiB 后持续 10 MiB/拍 -> 全程 0 误杀
     MiB = 1024 * 1024
     v5b_seq = [5000 * MiB, 200 * MiB, 210 * MiB, 220 * MiB, 30 * MiB] + [30 * MiB + 10 * MiB * i for i in range(1, 30)]
@@ -978,9 +1026,42 @@ def _part_maa_start_watchdog_3signals():
         [(winproc.ProcState.ALIVE, 100 * MiB + i * b1_step) if i % 2 == 0 else (winproc.ProcState.GONE, 0)
          for i in range(25)]
     )
-    check("B1: 1.5 MiB/30s 冻屏背景噪音遇隔拍读失败（UNKNOWN/OSError/GONE）仍按速率阈值第 10 拍精准介入",
+    check("B1: 1.5 MiB/30s 冻屏背景噪音遇隔拍读失败（UNKNOWN/OSError/GONE）仍按拍距阈值第 10 拍精准介入",
           (b1_ctrl, b1_unk, b1_exc, b1_gone),
           (10, 10, 10, 10))
+
+    # 回归 B4：真下载 10 MiB/30s 途中第 12 拍系统墙钟 NTP 往前跳 +6/+10 分钟（实际仅过 1 拍），
+    # 拍距计数器 io_gap_ticks == 1 不放大阈值，绝不误杀真下载；同时隔 2 拍漏读仍按 3*2 MiB=6 MiB 精准拦截
+    def _run_wall_jump(jump_sec: int, *, step_bytes: int = 10 * MiB, ticks: int = 30):
+        d = tmpdir("msw-b4-")
+        (d / "debug").mkdir()
+        (d / "debug" / "asst.log").write_bytes(_ln(T0, _chain("TaskChainStart")))
+        now_box = [T0]
+        idx_box = [0]
+        kills = []
+        dog = msw.Watchdog(
+            types.SimpleNamespace(send=lambda *a, **k: []),
+            d,
+            now=lambda: now_box[0],
+            snapshot=lambda: SNAP,
+            processes=lambda: PROCS,
+            kill=lambda pid, img: (kills.append((pid, img)), (True, ""))[1],
+            active=True,
+            emu_io=lambda: (winproc.ProcState.ALIVE, 100 * MiB + step_bytes * idx_box[0]),
+        )
+        for idx in range(ticks):
+            idx_box[0] = idx
+            if idx == 12:
+                now_box[0] += timedelta(seconds=jump_sec)
+            dog.tick()
+            if kills:
+                return idx
+            now_box[0] += timedelta(seconds=30)
+        return None
+
+    check("B4: 真下载 10 MiB/30s 遇墙钟 NTP 前跳 +6/+10 分钟或回拨 -10 分钟均 0 误杀",
+          (_run_wall_jump(6 * 60), _run_wall_jump(10 * 60), _run_wall_jump(-10 * 60, step_bytes=3 * MiB)),
+          (None, None, None))
 
 
 # ---------------------------------------------------------------------------
@@ -1080,11 +1161,14 @@ def _part_smoke_ast_and_runprobe_db():
     from ark_relay.features import selfupdate as _selfupdate
 
     cos_keys = ("COS_SECRET_ID", "COS_SECRET_KEY", "COS_BUCKET", "COS_REGION", "COS_F", "COS_G")
-    saved_env = {k: v for k, v in os.environ.items() if k.startswith("COS_") or k.startswith("export ") or k == "ARK_OTHER"}
+    saved_env = {
+        k: v for k, v in os.environ.items()
+        if k.upper().startswith("COS_") or k.lower().startswith("export ") or k == "ARK_OTHER"
+    }
 
     def _clear_cos_env() -> None:
         for k in list(os.environ):
-            if k.startswith("COS_") or k.startswith("export ") or k == "ARK_OTHER":
+            if k.upper().startswith("COS_") or k.lower().startswith("export ") or k == "ARK_OTHER":
                 os.environ.pop(k, None)
 
     try:
@@ -1140,6 +1224,76 @@ def _part_smoke_ast_and_runprobe_db():
         check("H1: export 前缀 .env 在常驻服务与冒烟两侧均不可用（service_has_cos == smoke_has_cos == False），杜绝假绿",
               (service_has_cos, smoke_has_cos),
               (False, False))
+
+        # 回归 B5：小写 cos_* 键名在 Windows（大小写不敏感 env）与 POSIX 两种口径下均与 __main__._load_dotenv 100% 一致，
+        # 且绝不覆盖已有环境变量、仍严格拒绝 export 前缀
+        from collections.abc import MutableMapping
+
+        class _WinEnv(MutableMapping):
+            def __init__(self, initial: dict[str, str] | None = None):
+                self._d: dict[str, str] = {}
+                for ek, ev in (initial or {}).items():
+                    self._d[ek.upper()] = ev
+
+            def __getitem__(self, k: str) -> str:
+                return self._d[k.upper()]
+
+            def __setitem__(self, k: str, v: str) -> None:
+                self._d[k.upper()] = v
+
+            def __delitem__(self, k: str) -> None:
+                del self._d[k.upper()]
+
+            def __iter__(self):
+                return iter(list(self._d))
+
+            def __len__(self) -> int:
+                return len(self._d)
+
+        env_lower = env_dir / "lower.env"
+        lower_text = (
+            "cos_secret_id=ak-lower\n"
+            "cos_secret_key=sk-lower\n"
+            "cos_bucket=bkt-1250000000\n"
+            "cos_region=ap-shanghai\n"
+            "export cos_extra=nope\n"
+        )
+        env_lower.write_text(lower_text, encoding="utf-8")
+
+        # POSIX 口径：两边均不认小写键作为 COS_SECRET_ID（同 False），且已有大写变量不被覆写
+        _clear_cos_env()
+        relay_main._load_dotenv(env_lower)
+        posix_svc_cos = _selfupdate._cos() is not None
+        _clear_cos_env()
+        smoke._load_missing_cos_env(lower_text)
+        posix_smk_cos = _selfupdate._cos() is not None
+        _clear_cos_env()
+        os.environ["COS_SECRET_ID"] = "pre-set"
+        smoke._load_missing_cos_env("cos_secret_id=overwrite-me\n")
+        posix_keep = (os.environ.get("COS_SECRET_ID"), os.environ.get("cos_secret_id"))
+
+        # Windows 大小写不敏感口径：两边均有 COS 门（同 True），且已有变量不被小写键覆写、export 仍被拒
+        from unittest import mock
+
+        with mock.patch.object(os, "environ", _WinEnv()):
+            relay_main._load_dotenv(env_lower)
+            win_svc_cos = _selfupdate._cos() is not None
+            win_svc_export = "COS_EXTRA" in os.environ
+
+        with mock.patch.object(os, "environ", _WinEnv()):
+            smoke._load_missing_cos_env(lower_text)
+            win_smk_cos = _selfupdate._cos() is not None
+            win_smk_export = "COS_EXTRA" in os.environ
+
+        with mock.patch.object(os, "environ", _WinEnv({"COS_SECRET_ID": "pre-set"})):
+            smoke._load_missing_cos_env("cos_secret_id=overwrite-me\n")
+            win_keep = os.environ.get("COS_SECRET_ID")
+
+        check("B5: 小写 cos_* 在 Windows/POSIX 口径下与 __main__._load_dotenv 一致，不覆写已有键且仍拒 export",
+              (posix_svc_cos, posix_smk_cos, posix_keep,
+               win_svc_cos, win_smk_cos, win_svc_export, win_smk_export, win_keep),
+              (False, False, ("pre-set", None),
+               True, True, False, False, "pre-set"))
     finally:
         _clear_cos_env()
         for k, v in saved_env.items():

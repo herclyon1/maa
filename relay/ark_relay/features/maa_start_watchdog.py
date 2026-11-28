@@ -81,7 +81,7 @@ class Start:
         "presses",
         "hot_update",
         "io_bytes",
-        "io_ts",
+        "io_gap_ticks",
         "io_active_streak",
         "io_drop_token",
     )
@@ -93,9 +93,9 @@ class Start:
         self.log_progress = at
         self.presses = 0
         self.hot_update = False
-        # 单令牌漏桶 + 速率缩放流式差分 I/O 追踪器的 4 个状态字段：
+        # 单令牌漏桶 + 拍距缩放流式差分 I/O 追踪器的 4 个状态字段：
         self.io_bytes: int | None = None      # 上一有效采样拍的模拟器累计 I/O 字节数（每拍无条件同步为当前值）
-        self.io_ts: datetime | None = None    # 上一有效采样时刻（按实际时间跨度缩放速率阈值，防漏拍累加）
+        self.io_gap_ticks = 0                 # 距上次有效 ALIVE 采样经过的拍数（有效采样后归 0，防漏拍累加与墙钟跳变）
         self.io_active_streak = 0             # 自上次计数回落后的累计有效增长拍数（静默拍不清零，仅回落清零）
         self.io_drop_token = True             # 单次模拟器重启宽限令牌：掉数时消耗，累计满 2 拍有效增长即补回
 
@@ -182,15 +182,17 @@ class Watchdog:
         self._handled: set = set()
 
     def _sample_emulator_io(self, s: Start, now: datetime) -> bool:
-        """信号③：单令牌漏桶 + 速率缩放流式差分 I/O 追踪器，判断模拟器是否在真下载热更新。
+        """信号③：单令牌漏桶 + 拍距缩放流式差分 I/O 追踪器，判断模拟器是否在真下载热更新。
 
-        维护 4 个字段（`io_bytes` / `io_ts` / `io_active_streak` / `io_drop_token`），彻底杜绝旧高水位粘滞、
-        漏拍跨多拍累加与单次回落后的隔拍下载令牌饿死：
+        维护 4 个字段（`io_bytes` / `io_gap_ticks` / `io_active_streak` / `io_drop_token`），彻底杜绝旧高水位粘滞、
+        漏拍跨多拍累加、墙钟校时前跳误杀与单次回落后的隔拍下载令牌饿死：
         - 返回 True 表示本拍暂缓出手（冷接管首拍建基线、单次合法重启宽限、或未超 20 分钟上限的有效下载）；
         - 返回 False 表示本拍无有效 I/O 保护，由调用方按静默时长直接裁决是否介入。
         """
         if self.emu_io is None:
             return False
+        if s.io_bytes is not None:
+            s.io_gap_ticks += 1
         try:
             io_state, cur = self.emu_io()
         except Exception:  # noqa: BLE001 - I/O 采样异常不得阻断看门狗
@@ -199,35 +201,32 @@ class Watchdog:
             return False
         cap = s.log_progress + timedelta(seconds=MAX_IO_ONLY_GRACE_SECONDS)
         within_cap = now <= cap
-        # 1. 首次采样：记下冷接管基线与时刻，仅在 20 分钟纯 I/O 上限内暂缓本拍，待下一拍取真实速率增量
+        # 1. 首次采样：记下冷接管基线并清零拍距，仅在 20 分钟纯 I/O 上限内暂缓本拍，待下一拍取真实增量
         if s.io_bytes is None:
             s.io_bytes = cur
-            s.io_ts = now
+            s.io_gap_ticks = 0
             s.io_active_streak = 0
             s.io_drop_token = True
             return within_cap
-        # 2. 计数器回落：每拍无条件降基线到 cur、同步时刻并清零累计增长拍数（绝不卡死在旧峰值）；
+        # 2. 计数器回落：每拍无条件降基线到 cur、清零拍距与累计增长拍数（绝不卡死在旧峰值）；
         #    仅当持有回落令牌且未超 20 分钟上限时消耗令牌宽限 1 拍，连续回落/来回震荡 0 宽限
         if cur < s.io_bytes:
             s.io_bytes = cur
-            s.io_ts = now
+            s.io_gap_ticks = 0
             s.io_active_streak = 0
             if s.io_drop_token and within_cap:
                 s.io_drop_token = False
                 return True
             return False
         delta = cur - s.io_bytes
-        # 按距上次有效采样的实际耗时等比缩放阈值（下限 30 秒对应 2 MiB；若中间漏拍跨 60 秒则须 >= 4 MiB），
-        # 防止 1.5 MiB/30s 的冻屏背景写盘借隔拍读不到跨 60 秒累加骗过 2 MiB 阈值
-        elapsed_sec = max(
-            float(CHECK_EVERY_SECONDS),
-            (now - s.io_ts).total_seconds() if s.io_ts is not None else float(CHECK_EVERY_SECONDS),
-        )
-        need = int(IO_ACTIVE_DELTA_BYTES * (elapsed_sec / CHECK_EVERY_SECONDS))
-        # 无论是否达到阈值，基线与时刻每拍滚动到当前值，杜绝背景写盘噪音跨多拍累加
+        # 按距上次有效采样的拍数等比缩放阈值（每拍 2 MiB；若中间漏 1 拍则跨 2 拍须 >= 4 MiB），
+        # 既防 1.5 MiB/30s 的冻屏背景写盘借隔拍读不到跨拍累加骗过阈值，又不受系统墙钟校时前跳干扰
+        elapsed_ticks = max(1, s.io_gap_ticks)
+        need = IO_ACTIVE_DELTA_BYTES * elapsed_ticks
+        # 无论是否达到阈值，基线每拍滚动到当前值并清零拍距，杜绝背景写盘噪音跨多拍累加
         s.io_bytes = cur
-        s.io_ts = now
-        # 3. 有效增长（>= 速率阈值）：自上次掉数后累计满 2 拍（不要求连续）即证明真持续下载，补回回落令牌；
+        s.io_gap_ticks = 0
+        # 3. 有效增长（>= 拍距阈值）：自上次掉数后累计满 2 拍（不要求连续）即证明真持续下载，补回回落令牌；
         #    未超 20 分钟上限时，持有令牌才刷新 s.progress（回落后第 1 拍只观察暂缓，挡住降→弹→降假进展）
         if delta >= need:
             s.io_active_streak += 1
@@ -238,7 +237,7 @@ class Watchdog:
             if s.io_drop_token and now > s.progress:
                 s.progress = now
             return True
-        # 4. 停滞或低于速率阈值的静默拍：不重置 io_active_streak（仅回落或新开游戏重置，避免隔拍/分块下载
+        # 4. 停滞或低于阈值的静默拍：不重置 io_active_streak（仅回落或新开游戏重置，避免隔拍/分块下载
         #    在单次回落后永远凑不出连续 2 拍而饿死令牌），直接交由超时逻辑裁决
         return False
 

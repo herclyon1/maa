@@ -182,17 +182,20 @@ def select_modules(root: pathlib.Path, mods: list[str], changed: set[str]) -> li
 
 
 def _load_missing_cos_env(env_text: str) -> None:
-    """只读解析 data/.env 中的 COS_* 凭证并按 setdefault 补入进程环境，
+    """只读解析 data/.env 中的 COS_* 凭证并补入进程环境，
     与常驻服务 `ark_relay.__main__._load_dotenv` 保持 100% 相同解析口径（不剥 `export ` 前缀，
-    防止 `.env` 写法不合法时冒烟误报绿灯；不改磁盘文件，不覆盖已有环境变量）。
+    防止 `.env` 写法不合法时冒烟误报绿灯；前缀与已有键按大小写不敏感比对并原样写入键名，
+    在 Windows 与 POSIX 下均与常驻服务一致；不改磁盘文件，不覆盖已有环境变量）。
     """
+    existing_upper = {ek.upper() for ek in os.environ}
     for raw_line in env_text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, _, raw_val = line.partition("=")
         key = key.strip()
-        if not key.startswith("COS_"):
+        key_upper = key.upper()
+        if not key_upper.startswith("COS_"):
             continue
         val = raw_val.strip()
         if val[:1] in ('"', "'"):
@@ -202,8 +205,9 @@ def _load_missing_cos_env(env_text: str) -> None:
             val = ""
         else:
             val = re.split(r"\s#", val, maxsplit=1)[0].strip()
-        if val:
-            os.environ.setdefault(key, val)
+        if val and key not in os.environ and key_upper not in existing_upper:
+            os.environ[key] = val
+            existing_upper.add(key_upper)
 
 
 def main(argv: "list[str] | None" = None) -> None:
