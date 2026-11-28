@@ -483,6 +483,20 @@ def _part_outcome_echofarm_activity_zh():
         check("N3 扩展: 裸 Traceback 后的裸任务续行同样不译且 0 晚班补",
               ("used all stamina" in outcome.normalize_okww_log(n3_tb_bare), _run_morning(n3_tb_bare)),
               (False, (False, False, 0)))
+        v7_slice = '  File "x.py", line 3, in run\n    self.check()\nTacetTask:体力已用尽\n'
+        check("V7: 无行头/无 Traceback 标题的中间堆栈帧切片后紧跟裸体力词 -> 不译且 0 晚班补",
+              ("used all stamina" in outcome.normalize_okww_log(v7_slice), _run_morning(v7_slice)),
+              (False, (False, False, 0)))
+        v7_recover = (
+            '  File "x.py", line 3, in run\n'
+            "    self.check()\n"
+            "TacetTask:体力已用尽\n"
+            "2026-11-28 09:36:00,100 INFO TaskExecutor TacetTask:体力已用尽\n"
+        )
+        check("V7 恢复: 堆栈帧切片之后的新时间戳 INFO 行仍正常触发晚班补",
+              ("TacetTask:体力已用尽" in outcome.normalize_okww_log(v7_recover).splitlines()[2],
+               _run_morning(v7_recover)),
+              (True, (True, True, 1)))
         n3_recover = (
             "2026-11-28 09:35:00,100 ERROR TaskExecutor TacetTask:异常如下\n"
             "TacetTask:体力已用尽\n"
@@ -846,6 +860,29 @@ def _part_maa_start_watchdog_3signals():
     rogue = _run_seq([10e6 + i * 10e6 for i in range(28)], start_offset_min=0, step_sec=60)
     check("D-41: 纯 I/O 连续增长受 20 分钟封顶（第 20 分钟不误杀，满 25 分钟兜底介入）",
           (rogue[20], rogue[25]), (0, 1))
+    # 结构校验：确认旧多变量补丁已彻底清除，只保留单令牌漏桶 3 字段
+    check("单令牌漏桶结构校验：仅保留 io_bytes / io_active_streak / io_drop_token，无旧补丁字段",
+          (hasattr(msw, "MAX_IO_DROP_RESETS"),
+           "io_drop_resets" in msw.Start.__slots__,
+           "io_high_water" in msw.Start.__slots__,
+           "io_post_drop_streak" in msw.Start.__slots__,
+           {"io_bytes", "io_active_streak", "io_drop_token"}.issubset(set(msw.Start.__slots__))),
+          (False, False, False, False, True))
+    # V5b: 模拟器先后重启两次（中间有连续 2 拍真下载补回令牌），第二次掉到 30 MiB 后持续 10 MiB/拍 -> 全程 0 误杀
+    MiB = 1024 * 1024
+    v5b_seq = [5000 * MiB, 200 * MiB, 210 * MiB, 220 * MiB, 30 * MiB] + [30 * MiB + 10 * MiB * i for i in range(1, 30)]
+    v5b = _run_seq(v5b_seq, start_offset_min=6, step_sec=30)
+    check("V5b: 模拟器先后重启两次后再持续下载 10 MiB/拍 -> 令牌经连涨 2 拍补回，0 误杀",
+          v5b[-1], 0)
+    # V5c: 连续两拍掉数 [5000, 200, 30, 40, 50, ...]
+    # - 正常 5 分钟窗口内（start_offset_min=0）：基线照常落到 30，随后 40->50 连涨恢复，不误杀
+    # - 已过 5 分钟超时后（start_offset_min=6）：连续掉数不给无限宽限，第 2 拍（索引 2）立即杀
+    v5c_seq = [5000 * MiB, 200 * MiB, 30 * MiB] + [30 * MiB + 10 * MiB * i for i in range(1, 15)]
+    v5c_early = _run_seq(v5c_seq, start_offset_min=0, step_sec=30)
+    v5c_late = _run_seq([5000 * MiB, 200 * MiB, 30 * MiB, 40 * MiB, 50 * MiB], start_offset_min=6, step_sec=30)
+    check("V5c: 正常窗口内连续两拍回落也能降基线并在真下载后恢复；超时后连续回落第 2 拍即杀",
+          (v5c_early[-1], v5c_late[0], v5c_late[1], v5c_late[2]),
+          (0, 0, 0, 1))
 
 
 # ---------------------------------------------------------------------------
@@ -939,8 +976,8 @@ def _part_smoke_ast_and_runprobe_db():
            "ark_relay.features.goodbom" in picked4),
           (True, True, True, True))
 
-    # 回归 L12：_load_missing_cos_env 只读解析 .env 中的 COS_* 凭证且不覆盖已有环境变量
-    cos_keys = ("COS_SECRET_ID", "COS_SECRET_KEY", "COS_BUCKET", "COS_REGION")
+    # 回归 L12：_load_missing_cos_env 只读解析 .env 中的 COS_* 凭证（含 export 前缀）且不覆盖已有环境变量
+    cos_keys = ("COS_SECRET_ID", "COS_SECRET_KEY", "COS_BUCKET", "COS_REGION", "COS_F", "COS_G")
     saved_cos = {k: os.environ.get(k) for k in cos_keys}
     try:
         for k in cos_keys:
@@ -948,19 +985,23 @@ def _part_smoke_ast_and_runprobe_db():
         os.environ["COS_SECRET_ID"] = "already-set"
         smoke._load_missing_cos_env(
             '# COS_SECRET_KEY=ignored\n'
-            'COS_SECRET_ID="should-not-override"\n'
+            'export COS_SECRET_ID="should-not-override"\n'
             "COS_SECRET_KEY='k-secret'\n"
             "COS_BUCKET=my-bucket # trailing comment\n"
             "COS_REGION=ap-shanghai\n"
-            "ARK_OTHER=skip-me\n"
+            "export COS_F=导出写法\n"
+            "  export   COS_G = \"带空格与引号\"  \n"
+            "export ARK_OTHER=skip-me\n"
         )
-        check("L12: _load_missing_cos_env 补齐缺失 COS_* 凭证且不覆盖已有变量也不导入非 COS 键",
+        check("L12: _load_missing_cos_env 补齐缺失 COS_*（兼容 export 前缀）且不覆盖已有变量也不导入非 COS 键",
               (os.environ.get("COS_SECRET_ID"),
                os.environ.get("COS_SECRET_KEY"),
                os.environ.get("COS_BUCKET"),
                os.environ.get("COS_REGION"),
+               os.environ.get("COS_F"),
+               os.environ.get("COS_G"),
                "ARK_OTHER" in os.environ),
-              ("already-set", "k-secret", "my-bucket", "ap-shanghai", False))
+              ("already-set", "k-secret", "my-bucket", "ap-shanghai", "导出写法", "带空格与引号", False))
     finally:
         for k, v in saved_cos.items():
             if v is None:

@@ -49,8 +49,6 @@ EMULATOR_PREFIXES = ("mumu",)
 # 判定模拟器正在持续下载热更新的最低单拍 I/O 增量（2 MiB/拍 ≈ 68 KiB/s；
 # 真热更新通常在 MB/s 级，而冻屏模拟器的系统/SQLite 背景写盘噪音一般低于 500 KiB/30s）
 IO_ACTIVE_DELTA_BYTES = 2 * 1024 * 1024
-# 单次开游戏过程最多允许 1 次 I/O 计数回落重建基线（防模拟器子进程反复崩溃/读数抖动无限推迟介入）
-MAX_IO_DROP_RESETS = 1
 # 纯靠模拟器 I/O（无任何 asst.log 节点推进）单次开游戏最多可延长的宽限上限（20 分钟），防止异常写盘死循环永久挡杀
 MAX_IO_ONLY_GRACE_SECONDS = 20 * 60
 _HEAD_BYTES = 64
@@ -83,9 +81,8 @@ class Start:
         "presses",
         "hot_update",
         "io_bytes",
-        "io_high_water",
-        "io_drop_resets",
-        "io_post_drop_streak",
+        "io_active_streak",
+        "io_drop_token",
     )
 
     def __init__(self, pid: int, at: datetime):
@@ -95,10 +92,10 @@ class Start:
         self.log_progress = at
         self.presses = 0
         self.hot_update = False
-        self.io_bytes: int | float | None = None
-        self.io_high_water: int | float | None = None
-        self.io_drop_resets = 0
-        self.io_post_drop_streak = 0
+        # 单令牌漏桶流式差分 I/O 追踪器的 3 个状态字段：
+        self.io_bytes: int | None = None      # 上一拍的模拟器累计 I/O 字节数（每拍无条件同步为当前值）
+        self.io_active_streak = 0             # 距上次掉数或停滞后的连续有效增长（>= 2 MiB）拍数
+        self.io_drop_token = True             # 单次模拟器重启宽限令牌：掉数时消耗，连涨满 2 拍证明真下载才补回
 
 
 def _maa_running(snap) -> bool:
@@ -183,60 +180,53 @@ class Watchdog:
         self._handled: set = set()
 
     def _sample_emulator_io(self, s: Start, now: datetime) -> bool:
-        """信号③：采样模拟器累计读写 I/O，单拍有效增量达到阈值且在宽限上限内说明正在下载热更新，刷新进度时钟。
+        """信号③：单令牌漏桶流式差分 I/O 追踪器，判断模拟器是否在真下载热更新。
 
-        返回值：True 表示本拍仅在建立基线或进行回落后单拍确认（尚无可靠增量裁决），调用方本拍暂缓出手：
-        - 首次冷接管采样：建初始基线并暂缓本拍（守住「重启中继冷接管不误杀正在热更新的在跑队列」）；
-        - 计数器回落：同一次开游戏最多允许 `MAX_IO_DROP_RESETS`（1）次重建基线并暂缓 1 拍；超过上限后绝不降基线、
-          绝不暂缓出手，防止计数器连续下降或来回震荡（100→50→99→40）把看门狗无限拖死；
-        - 回落后尚未净超过历史高水位时，须连续 2 拍有效增长才确认真下载（挡住单拍假反弹）；
-        - 每拍滚动推进基线，杜绝冻屏模拟器慢速背景写盘跨多拍累加骗过阈值；
-        - 纯 I/O 延长进度受 `MAX_IO_ONLY_GRACE_SECONDS`（20 分钟）封顶，异常写盘死循环无法永久阻挡介入。
+        只维护 3 个字段（`io_bytes` / `io_active_streak` / `io_drop_token`），彻底杜绝旧高水位粘滞：
+        - 返回 True 表示本拍暂缓出手（冷接管首拍建基线、单次合法重启宽限、或未超 20 分钟上限的有效下载）；
+        - 返回 False 表示本拍无有效 I/O 保护，由调用方按静默时长直接裁决是否介入。
         """
         if self.emu_io is None:
             return False
         try:
-            io_state, cur_bytes = self.emu_io()
+            io_state, cur = self.emu_io()
         except Exception:  # noqa: BLE001 - I/O 采样异常不得阻断看门狗
             return False
         if io_state is not winproc.ProcState.ALIVE:
             return False
         cap = s.log_progress + timedelta(seconds=MAX_IO_ONLY_GRACE_SECONDS)
+        within_cap = now <= cap
+        # 1. 首次采样：记下冷接管基线，仅在 20 分钟纯 I/O 上限内暂缓本拍，待下一拍取真实 30 秒增量
         if s.io_bytes is None:
-            # 首次冷接管采样：只建初始基线与高水位，要求本拍暂缓出手，待下一拍取真实差分样本
-            s.io_bytes = cur_bytes
-            s.io_high_water = cur_bytes
-            return now <= cap
-        if cur_bytes < s.io_bytes:
-            # 计数器回落：清空回落后连续增长计数；同一次开游戏最多宽限 MAX_IO_DROP_RESETS 次重建基线，
-            # 超过后既不降低基线也不推迟出手，按无进展直接进入超时裁决
-            s.io_post_drop_streak = 0
-            if s.io_drop_resets < MAX_IO_DROP_RESETS and now <= cap:
-                s.io_drop_resets += 1
-                s.io_bytes = cur_bytes
+            s.io_bytes = cur
+            s.io_active_streak = 0
+            s.io_drop_token = True
+            return within_cap
+        # 2. 计数器回落：每拍无条件降基线到 cur 并清零连涨拍数（绝不卡死在旧峰值）；
+        #    仅当持有回落令牌且未超 20 分钟上限时消耗令牌宽限 1 拍，连续回落/来回震荡 0 宽限
+        if cur < s.io_bytes:
+            s.io_bytes = cur
+            s.io_active_streak = 0
+            if s.io_drop_token and within_cap:
+                s.io_drop_token = False
                 return True
             return False
-        # 计数器未回落：按单拍真实增量判定，并始终把基线滚到本拍值以防低速噪音跨多拍累计触发
-        delta = cur_bytes - s.io_bytes
-        s.io_bytes = cur_bytes
-        prev_hw = s.io_high_water if s.io_high_water is not None else cur_bytes
-        if cur_bytes > prev_hw:
-            s.io_high_water = cur_bytes
-        if delta < IO_ACTIVE_DELTA_BYTES:
-            s.io_post_drop_streak = 0
-            return False
-        if now > cap:
-            # 距上次真实 asst.log 节点推进已超过纯 I/O 宽限上限（20 分钟）：不再延长进度也不给确认宽限
-            return False
-        if s.io_drop_resets > 0 and cur_bytes < prev_hw + IO_ACTIVE_DELTA_BYTES:
-            # 发生过回落且尚未净超历史高水位：第 1 拍只进入观察暂缓（不刷新 progress），
-            # 须连续第 2 拍继续真下载才刷新进度，挡住 100→50→99→40 震荡假进展
-            s.io_post_drop_streak += 1
-            if s.io_post_drop_streak < 2:
-                return True
-        effective = min(now, cap)
-        if effective > s.progress:
-            s.progress = effective
+        delta = cur - s.io_bytes
+        # 无论是否达到阈值，基线每拍滚动到当前值，杜绝 500 KB/30s 背景写盘噪音跨多拍累加骗过 2 MiB 阈值
+        s.io_bytes = cur
+        # 3. 有效增长（>= 2 MiB/拍）：连涨满 2 拍证明真持续下载，补回回落令牌；
+        #    未超 20 分钟上限时，持有令牌才刷新 s.progress（回落后第 1 拍只观察暂缓，挡住降→弹→降假进展）
+        if delta >= IO_ACTIVE_DELTA_BYTES:
+            s.io_active_streak += 1
+            if s.io_active_streak >= 2:
+                s.io_drop_token = True
+            if not within_cap:
+                return False
+            if s.io_drop_token and now > s.progress:
+                s.progress = now
+            return True
+        # 4. 停滞或低于阈值的背景写盘噪音：清零连涨拍数，直接交由超时逻辑裁决
+        s.io_active_streak = 0
         return False
 
     def tick(self) -> "str | None":
@@ -249,16 +239,15 @@ class Watchdog:
         if s is None or (s.pid, s.at) in self._handled:
             return None
         now = self.now()
-        # 信号③：先更新模拟器 I/O 活跃度，持续下载热更新时自动刷新进度时钟；
-        # 若本拍刚建/重建 I/O 基线，本拍暂缓出手，防止中继重启冷接管正在热更新的 MAA 时首拍误杀
-        io_baseline_only = self._sample_emulator_io(s, now)
+        # 信号③：先按单令牌漏桶流式差分采样模拟器 I/O，真下载热更新时刷新进度时钟并暂缓本拍出手
+        io_hold = self._sample_emulator_io(s, now)
         # 信号②：检查 AUTO-MAS app.log 是否提示正在热更新，命中时拉长静默容忍期
         if not s.hot_update and self.automas_dir is not None:
             if _automas_hot_update_seen(self.automas_dir, s.at, now):
                 s.hot_update = True
                 log.info("明日方舟开游戏看门狗：检测到 AUTO-MAS 游戏热更新信号，静默容忍期拉长至 %d 分钟",
                          HOT_UPDATE_LIMIT_SECONDS // 60)
-        if io_baseline_only:
+        if io_hold:
             return None
         limit = HOT_UPDATE_LIMIT_SECONDS if s.hot_update else STARTUP_LIMIT_SECONDS
         quiet = (now - s.progress).total_seconds()

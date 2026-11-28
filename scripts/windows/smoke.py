@@ -189,6 +189,8 @@ def _load_missing_cos_env(env_text: str) -> None:
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
+        # 兼容 shell 风格的 `export COS_X=...` 前缀写法（export 后须有空白符）
+        line = re.sub(r"^export\s+", "", line)
         key, _, raw_val = line.partition("=")
         key = key.strip()
         if not key.startswith("COS_"):
