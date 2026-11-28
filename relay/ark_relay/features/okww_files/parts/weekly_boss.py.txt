@@ -1,0 +1,483 @@
+# -- 4C 声骸拾取：识别掉落弹窗的主词条与套装徽章 -----------------------------------
+# 主词条匹配采用去非汉字后全串精确匹配，避免局部误识导致误停。
+ECHO_STATS = ("暴击伤害", "暴击", "治疗效果加成", "攻击", "生命", "防御")
+ECHO_CARD_BOX = (0.091, 0.488, 0.220, 0.565)
+ECHO_STAT_ROW = (0.516, 0.540)
+_TOAST_STEP, _TOAST_LOOKS = 0.3, 10
+ECHO_DROP_LINE = "刷声骸掉落："
+
+# 1920x1080 下拾取提示卡片左侧 15x15 套装徽章模板（由 scripts/mac/echo-set-badges.py 生成）。
+ECHO_SET_BADGES = {
+    "长路启航之星": "AAAAlEcw/35V0mdGfT4rTCUaSCMYSCIXSCMYTCQZfT4r0mdG/35VlEgwAAAAkkcw/35VrVY7RR4TNhQKSSQZSSQZSSUaSSQZSSUaNxULRB0RrVY7/39Vk0cw/35UrVY7MBAGWzsxeVxUQBkOQx0SoIyGTCkePBQIdVhPYUI6Lw8GrVU6/35V02hHPxcLemBY7OfmzcPByr+8TyshoI2HUS8kva+szsTB7urpiHFqPhYK02hHdTQgUzYu/Pn4oo+KmIN9t6ik4dzZdVlQ2NDNvK6qmIN9nIiB//7+YkhAcTEdQBcKxru3uKqlxLi0////zsXBzcPAcFNKxbq2zMG+////zcPAsaGc1c3KRBwQPxgN0MbDqJeR29TS////////4NrYa01E1c3K////////5N7dopCL29TSRB8UQx0SVzUr3NXTl4J8y8G+saKdg2pjTCcdgWdgrJuWzsTBlH544tzbYkM5QRoPSiYbPhcMZ0g/2NDOlYB59PLx39jWaUtC1s3L+fj4lYB52dLQeFxUPBQISiYcSyQZSyccOxMHdVpRyr+8o5CK0cfFZ0hAyb67p5SPyL26g2pjOREFSycdSyQZfDwpPx8VTikeOREFfGFava+r5N/d1MzK5d/evrGtiXFqOBAETikdQB8VfDwp0GVESiQYRiIXTSgdOxMHd1tU9fPz1czK+Pf3hGtjOhIGTSgdRiIXSiQY0GRE/35Vq1M4OhwTRiIXTikdOhMGdFhQ3NXTgWhhOREFTigdRiIYOhwTq1M4/35Vk0cw/39Vq1M4SiQZQB8VSiUaQRsQpZOOSiYbRyMYQB8WSiQZq1M4/39Vk0cwAAAAlEgw/35V0GVEezwpSyQZSSQaYEA2SyccSyQZezwp0GVE/35VlEgwAAAA",
+    "斑驳粉饰之沫": "AAAAlEcw/35V0WVEfD0qTigdSCIYRiAVRyEWTiccfT4r0WVE/35VlEgwAAAAkkcw/39Vq1M4TCYbPRwSORIGRiAVUzEnSyccOxQIOBYMTCccq1M4/39Vk0cw/35Vq1M3PB8WQBoPUi4jr56a4NrYoIyH2NDOyL26a0tCOxQJPB8Xq1M4/35V0GVDTCYbQBsQXz406+blw7azdVlQel9XclZNpJGM9fLyiXFpOxQJTCcc0GRDezwpQCAWRyEV5uHgpJGMSCMYWDYsiHBpYUE4TiofcVVM+vn5bExDORcMfT4rTiccMggAo5CL2dHOSSUaXz81OxQJtqejUzEnUCwhTishoo+K2dLQNw4DSiIXRiEWdlpS////mYV/WzowUzAmk313////vK+rVTIoXz41bVBH////pZONSCMYZkY9o5CKrZyXgWhggmhhoo+K9/b2////////uqyohW1le2FZpZONsKCbeFxURSAVQBoOvK6qjndwUC0iRR8UXTwy8/DviHBpOBAEVjQpaElAzMK/WTctPhgMTygdPRYKinJr7+vqUC0iZEU7RyEWqJeRVzUqXT0zSyccwLSwxbq2OhMHTykefDwpQiEYPxYKy8G+yr+8TyshUCwiiG9oXDsxSiUamIN98u/uVjEnPRsRfT0q0GVESyUaRSAVSiUZy8G9497cn4uFhWxllH53zsTB6OPhZkY8PhgNTCYb0GRE/35Vq1M4Ox4VRSAVQhoOgmhhw7e0moZ/wraynYmDTikePxkOPB8Wq1M3/35Vk0cw/39Vq1M4SyUaQSEXPRUKOhIGRyIXPBUJOhIGPh0TTCYbq1M3/39Vk0cwAAAAlEgw/35V0GVEezwpTiccSyYbSSMYSiYbTigdfD0p0GVE/35VlEgwAAAA",
+    "听唤语义之愿": "AAAANJxvXP/EStudK39bHVE7G044VnxsG044HVI7K4BbStudXP/ENZxvAAAANJtuXf/HPbaDG044HEg1DUMsKFhD2+PgKFhDDUMsHEg1G044PbaDXf/HNJtuXP/EPbiDFkEuG0w3DkYuKFhDprqx////prqxKFhED0YuG0w3FkEuPbiDXP/EStycGk44G0w3D0Yuf5yP/f7+3eThtsa/3OTg/Pz8gJyQD0YuG0w3Gk44StycK39bHEg1DkUtfZqN////b4+BSnNiVnxrUHhndpSH////fZqODkUtHEg1K39bHVE7EkYwI1Q/////dZSHTHRjYIN0Ml9LYoV2jaebepeL////I1Q+EUYvHVE7Gk03Gk03j6ie5+3rRm9dY4Z3Bz4mFko0CUAoXIBxVXtr5evplKuhHVA6GUw2UHhn1t/b////wc/JWn9vQmxZEUYvIVI9FkozMmBMX4NzwtDK////3eXhWX5uHlA7M2FNnbOp7fHvQmxadJOFE0gxEUYvCD8nXIBwVXtr6+/toLatN2RQH1E7G1A5D0QtGEw1+Pr5hqGVbo+BeZaKPmlWYIN1THRijKWa+fr6GEw1DkMsG1A5K39bHEk1D0cvZYd4////iqSZSnJhYIN0VHpqjqec////ZYd5D0cvHEk1K39bStycGk44HE04DkUtYoR17fHv8fTzz9rV7/Px7PDuYoV2DkUtHE04Gk44StycXP/EPbiEFkEuHE04EEcvFEgxk6uh////k6uhFEgxEEcvHE04FkEuPbiEXP/ENJtuXf/HPbaDGk44HEg1EUYvK1pG3+bjK1pGEUYvHEg1Gk44PbaDXf/HNJtuAAAANJxvXP/EStudKn9bHFE6G044XoNzG044HFE6K39bStudXP/ENZxvAAAA",
+    "雪落无声之愿": "AQMELnaoN6/+Yrv6wuX++Pz/////////////+Pz/wuX+Yrv6N6/+LnaoAQMELXWnOrP/jc379vv////+////7u7udHR07+/v///////+9vv/jc37OrP/LXWnN7D/js77///////+/P3+////q6urAAAArKys/////P3+///+////js77N7D/Yrv6+v3/////////8/Pzzs7Od3d3REREeHh4z8/P8/Pz////////+v3/Yrv6xOX8////X2BhMDAwi4uLxsbGn5+fICAgoaGhxcXFi4uLMDAwX2Bh////xOX89/r7/v//lpaWISEhMjIydHR01dXVAAAA1tbWc3NzMzMzISEhl5eX/v//+Pr7////////////nJycWFhYFhYWIyMjX19fIiIiFxcXWFhYnJyc/////////////v///////Pz8tra27u7uo6OjSUlJ////RUVFpaWl7u7ut7e3/f39/////v//////////////nJycWlpaFhYWIiIiYGBgIiIiFhYWWlpanZ2d////////////9/r7/v//lpaWIiIiMzMzc3Nz1dXVAAAA1tbWc3NzMzMzIiIil5eX/v//9/r7w+X8////X2BhLy8vioqKxsbGoKCgICAgoaGhxcXFi4uLLy8vX2Bh////w+X8Yrv6+v3/////////8/Pzzs7Od3d3RUVFeHh4z8/P8/Pz////////+v3/Y7v6N7D/js77///////+/P3+////q6urAAAArKys/////P3+///+////js77N7D/LXWnOrP/js779vv////+////7u7udHNz7+/v///////+9vv/js37OrP/LXWnAQMELnaoN6/+Yrv6wuX++Pz/////////////+Pz/wuX+Yrv6N6/+LnapAQME",
+    "剪心辑梦之影": "AAAAV3Kcmsn/fKHcS2GEMT5UKTZLIS9FKTZLMT5US2GFfKHcmsn/V3KcAAAAV3Gbm8r/Z4a1LDlPICw/GCY9MT5So6myMT5SGCY9ISxALDlPZ4a1m8r/V3Gbm8n/ZoW3GyY4LDlNSVVngoqW4ePm5efp293hg4uXSlVoLDhMGyY4ZoW3m8n/c5rWXWh4yMvQ2t3h4+Xo0tXZfIWSW2V1oqixyczS3uDj3N7iyMrPW2V2c5nWSmCEHio+0NTZ293hLzxRJTJIDx42naOt4+XosbW9cnqI293hztLYHik9SmCEMD5UHCpAZ3CA6evsKjdMKDVKKDVLmZ+p////////nKKs3d/jZ3B/HStBMD5TLTlOJDJHS1Zo8/T1SFNlJzRJd4CNlZymtrvC8vP0j5Wh5+nrS1ZoJTJILTlOLTlPJDJIRlJk8fL0XWd3bXaF7O7wjpWgO0dbtLjAg4uX7O3vRVFjJTJILDlPLDlOJjRJPUld9PX2VmFyFSQ6U15ul56o3+Hk////j5ah6uvtPUldJzRKLDlOLjtRKjdMKjhN7O3vd3+MHy1DJzVKl52o////5+nrkJah5efpKjdMKjdMLjtRSWCEKTVHGypBtrvCy87TGSc+IS5FmqCq////kZijxMjNtbnBHCpBKTVHSWCEe6HdLjtQIzBFR1Nm////iZGcCBYvj5ahpKqzh4+b/f39RlFlJDFGLTtQe6Dcmsn/ZYS2JTBBHixBbHWF/v7+u8DGbneGtrrB+vr7anSEHixBJTBBZYS2msn/V3Gbm8r/ZYS0LzxRGic6TFZoyMzR+Pj5yMvRS1ZnGic7LzxRZYS0m8r/V3GbAAAAWHKcmsn/e6HcTGKGJDJIIS5EQU1gIS5EJDJJTGKGe6Dbmsn/WHKdAAAA",
+    "羽落空尘之歌": "AAAAnJyc////2trahISEUVFRTU1NTk5OTU1NUVFRhISE3d3d////nJycAAAAnJyc////w8PDXFxcQkJCTU1NTU1NTU1NTU1NTU1NRkZGTk5OsrKy////m5ub////qqqqmJiYeXl5RkZGT09PTU1NTU1NTU1NTU1NSEhIUVFRTk5OuLi4////3t7eR0dH3d3dl5eXQEBAUFBQTU1NTk5OT09PREREsrKy2dnZmpqaSkpK3t7egoKCRkZG5+fnysrKQEBATk5OUFBQTExMOzs7pKSk8vLy6Ojoi4uLOjo6hoaGT09PUlJS2tra8PDwoqKiQkJCRUVFVVVVoqKi////6+vrpaWlTU1NTExMUVFRTU1NSUlJ4ODg29vb/Pz8zc3Nb29vVVVVhYWFjIyMdnZ2RkZGTExMTk5OTU1NUFBQQ0NDsLCw7u7uv7+/////////h4eHZGRkOjo6RkZGTk5OTU1NTU1NTk5OTk5OR0dHZWVl9vb22NjYurq6////3Nzc8PDwnp6eRERET09PTU1NTU1NTU1NUVFRTU1NSkpKz8/P////0NDQtLS06urq////////dnZ2RERET09PTExMUVFRhISERkZGSkpKYGBg8PDw////5+fnsrKywsLC8vLy4eHhTExMUVFRREREhISE3d3dT09PTk5ORkZGbW1t4ODg/v7++fn509PTsbGxv7+/YGBgQkJCUFBQ3Nzc////tra2Pj4+Tk5OSUlJUFBQcXFxtLS07u7u8PDw0dHRoaGhV1dXtLS0////m5ub////tLS0T09PR0dHS0tLSEhITk5OUFBQVVVVVFRUYGBgvb29////m5ubAAAAnJyc////3Nzcg4ODUVFRTk5OTU1NS0tLTk5OgICA19fX////nZ2dAAAA",
+    "清邪荡煞之心": "AAAANZxwXP/EStydLYReGU84HE85iKKXK1pGGU43LIReStydXP/ENZxvAAAANJtuXf/FPbSCGk84Gkc0CkApla2j9Pb1HU85FEgyGkc0Gk84PbSCXf/FNJtuXP/FPbaCFT4sG0w3Fkw1OWZT////////ucjCFkozFkw1HE45FT4sPbaBXP/FSt2dGk84GUs2H1I8DUMrLl1JUXhnWX5u7/LxydXPIlM+FEozHE04Gk84SdydLINdF0QxHVE6D0UuNmNQcpKEb4+BNWJPJ1dC8vX00tzYIlM+F0w2GEYyLINdG1A5HE85D0QtWn9v8fTz////////////Zoh6cpGD////r8C5D0UuHE45G1E6G003GEw2IVI95evo////9ff2fpqOpLivzdjTUnlo/f79/P39PmlWEkcwHE44HFA6EEUuSHBf/////v7+k6qgMmBMLl1JL11JjKWb/v7+////UHdnD0QtHVA6G044FEgyNmJP+Pn5/f39WX5uxNHLsMK6f5uP9Pb2////7PDuJVZBGEs1G004G1E6HU45DkMsoLat////fpuOWX5u////////////8fTyXYFyD0UtHE85G1E5LIRdGEUyGE43HE45x9TO+/z8Ml9MLVxIaYp8b4+BNmNPD0QtHVE6F0QxLIReSt2dGk84G003Fks0G044vMvF9vj3ZIZ3VXtrNGFNDEIrH1I8GUs2Gk84SdydXP/FPbaBFT4sHE04GE42EUYvrb+3////////QGpYFUszG003FT4sPbaBXP/ENJtuXf/FPbSBGk84GkYzF0o0Fko07fHvnLKpCkApGkczG084PbSBXf/FNJtvAAAANZxwXP/FStydLIReGU84J1dCg5+THlA6GU43LYReStydXP/FNZ1wAAAA",
+    "冥途夜行之灯": "AAAAlEcw/35V0WVEfT4qSCAVOxMIPhYKOxMISCAUfT4q0GVE/35VlEgwAAAAkkcw/39Vq1M4SyYaOhgOVTMqpJKMxbq2pZONVjQqOhgOSyYbq1M4/39Vk0cw/35Vq1M4PB4WRiIYVjIn4tza////////////493cWDQpRiIXPB4Wq1M4/35V0GRDTCYaRyIXMAUAppSP////3NTSdVlR3NXT////qpiTMAQARyIXSyYa0GRDfD4qOhgOVzMooI6ImYV+oY6K0cfEclVN0cjFoY+KmYN+oI6IVzMpOhgOfD4qSCAUVjQq4tza////qZiTIgAAeF1V7erpeF1VIgAAqJaR////4dvZVTQqSCAUOhMHqJaR////29PR0MfEd1xUPRYLZkc+PhYLdltSz8bD29PR////qJaROhMHPRYKx7y5/Pv7dFhQclZN7urqZkg/NQ0CZUY87OjoclVNdlpS+/v7x7y4PRYKOhMHqJaQ////29TS0cjFeF1UPRYKZ0g/PRYKd1xT0sjF3NXT////p5aQOhMHSCAUVTMp4dvZ////qZiTIwAAeF1V7uvqeV1VIwAAqZeR////4dvZVTMpSCAUfT4rOhgOVjMooI2ImoV/o5CM0sjGclZN0cjFo5CMmoV/oI2HVjIoOhkOfT4r0GRDSyYaRyIYMAQAp5aQ////3NXTdVpS29TS////qZiTMAUARyIXSyYa0GRD/35Vq1M4PB4WRiIYVzMo4t3b////////////493cVzQpRiIXPB8Wq1M4/35Vk0cw/39Vq1M4SyYaOhgOVjQqpZOOxbq2pZOOVjQqOhgOSyYbq1M4/39Vk0cwAAAAlEgw/35V0GVEfT4qRyAUOxQIPhYKOxQIRyAUfT4q0GVE/35VlEgwAAAA",
+    "衔梦照世之心": "AAAAXT19z5T9pF3jZT2LOSJSMx5JMx5JMx5JOSJSZj2LpF7kz5T9XT19AAAAWDR+xHf/1rzsPCNULhtCNSBMNyBONyBONyBONSBMLhtCPCRU17vsxHf/WDR+xXf/fUKzxsLJiHyUJAs/OyZSNiBNOSNPNiBNOyZSJAs/iHyVxcLJfUKzxXf/qmboLhVHkIWa+/n8RjJbKxRENyFOKRJCNyFOKxRERjJb+/n8kISaLRVHqmboYzqLMR9FzMXT+/v76+jtQy9ZNiBNd2iHNiBNQy9Z6+jt+/v7zMXSMR9FYzqLPSZVIww8tKu9opmtpJuu7Onu1M/Z////1M7Y7OnupJquopqttau9Iww8PSZVNSBKLRZGWUdsnpKpEQAswrvJ////+fb4////wbrIEQAsnpOpWUdsLRZGNSBKNB9JMhtKTTlhhXiTNR5MVEJo8O7xlomh8O7xVEFnNB5MhXiTTTlhMhtKNB9JNCBKMhtKNR9Mh3uUX01xiHuV1M/YOSRQ1M/ZiHuVX0xxh3uUNR9MMhtKNCBKOSJSOyZReGmH7OnuWkdtOCNPsqm6Tjpisqm6OCJPWkht7OnueGmHOyZROSJSYzqKPi1QnpKq/v3+9/X3RzJcNiBMXkxxNh9MRzNc9/b3/v39npKpPi1QYzqLqGXnNB1NLRdETjljp56x7+3xPCZSLBVEPCdS7+3xp52xTjljLRdENB1NqGXnwnP/j1XBLBtALhlFHQM4n5WquK/AEgAtuK+/n5SqHQM4LhlFLBtAj1XBwnP/WDR9xXX/jlS/OyRSMR9GKBFBqJ2yaVh6p52xKBFAMR9FOyRSjlS/xXX/WDR9AAAAVzR9wnP/p2PkZj6NMxpLSjhdvbfESjhdMhpLZj6Np2TlwnP/VzR9AAAA",
+    "镜影流电之瞬": "AAAAWzh/tGT8unj938H/+vT///7///7///7/+vT/38H/uXf9tGT8Wzh/AAAAWzh/tmX/ypf++PH+/////////v7+/v7+/v7+///+///+9u/9yZX8tWX/Wzh/tmb/zZn//v/+/////fz+/fz9////////////////////////////zpr/tGT/s3H38O3z////+Pf5////////+vr6+/v78vLy4uLi09PTysrLycnJ5ODnvHn95Mj6ur+28vHz29vbp6eny8vLGBgYKCgoSUlJbW1toKCgwcHB2djZ9vf14sX///3/7OzrkI+Q8fHxHBwcBgYGUFBQampqYWFhZmZmfX19zs7O////////+/f//Pz9////xMTEe3t7gYGBQ0ND5eXlenp6g4ODISEhKCgov7+/8/Pz/v7+////////+/v7////gICAXl5eW1tbb29v////w8PDSEhIXl5e/////f39//////7//////////Pz8/v7+KysrU1NTwsLCkJCQUVFRMDAwV1dX/f39/Pz8////////+/j///7//Pv8////v7+/AAAAQUFBTU1NcnJyLy8v7u7u/v///f3+//7/+/j/4cT//////v3//////f393d3dLy8vHh4eiYmJhoaG/////Pz8/v3/////4cT/uXf++vb//////v3//Pz8////i4uL0NDQg4OD5eXl/v7+/fz+////+vb/uXf+tWX/ypf+/////////v3/9PT08/Pz6OjonJyc/////Pv9////////ypf+tWX/Wzh/tmX/ypf++PL////////+////vLy839/f///+///++PH/y5f+tmX/Wzh/AAAAWzh/tGT8unj938H/+fT+/fz939/f////+vX/38H/uXf9tGT8Wzh/AAAA",
+    "茜染怀想之花": "AAAAN00QoOItnNwtb5YlSFwfO0gcOUYaO0gbSl4fcJklnd4tnt8tMkcPAAAAOVERpOkvjcUrRlkeND4bOUUcNkMWrrSiSVUtND8WNT4cSFwej8krouUuNEkPoeMujMQrO0YeOkQfQ1EjMT8QdX5f////m6KMLjwNRFIkOUMePEgfj8krnuAtmtktRVceKTUMLz4MLDoLKTcHz9LI8fLv6ermO0gcKDcGMUAOKTQMRlkcnd0uZ40gQEkptLqmtLiopqyYbHZV8PHt3N/X////f4huqK6bvsO0xcq7XmVMZY4aRlcgLDkMs7in////4ePc+vr5zdDG3+LazNDG+vr55+nk/Pz74uTdNUEYRloeOkcdOUYZOEUa2dzT3uDZy87Cub6vx8u+uL6vztHG0tXL7/DsVWA7MkASPUkfOUUcPUoeNkMWPUkf3+Haxcm8ub2uOUYar7Siu7+x8/PxXWdELTsMP0whOkYbOUYcPkseLz0PnaOO8PHtztHGvsK0jpZ9vsK0y8/D6uvnwcW3O0ccOkcaO0gdRFQhLDkLe4Rm////2t3U8vPvt7yu4uTetbqs9/f12NvS////q7KeKTYJSFkiYoYhOkQi3eDV7u/s5ObftLmp7e7q3N7W9/j1tbqr4ePd7O3p8/XwVVxBYocbk9AqR1cmSVMuSFUqP0wiKTcH2tzU6Orl8vPwPksgNkQXS1gtR1EtT18rltQqpuswgrUnLzgVNUEXPkweMD0OkpmB////tLmpMT8QP00fNEAXMDoVhLgmpOgvRmMUqO4whLcqQE8eNj8cOEQZP0wg1djOWGM9Mj8SN0AdQVEeh7sqp+0wQVsTAAAARmMVpuovldEsY4QjQE8eNkIYSVQuOEQbQVAdZIYjltMspekvQl0TAAAA",
+}
+ECHO_SET_AT, ECHO_SET_SIZE = (125, 589), 15
+ECHO_SET_MIN, ECHO_SET_GAP = 0.65, 0.12
+_ECHO_SET_T = {}
+
+
+def echo_set(frame):
+    """识别拾取弹窗上的声骸套装徽章，返回 (套装名或None, 最高分, 领先次高分差值)。"""
+    import numpy as np  # noqa: PLC0415 - 仅 OK-WW 运行时可用，避免测试脱离 numpy 报错
+    if not _ECHO_SET_T:
+        import base64  # noqa: PLC0415
+        for name, b64 in ECHO_SET_BADGES.items():
+            _ECHO_SET_T[name] = np.frombuffer(base64.b64decode(b64), dtype=np.uint8).reshape(
+                ECHO_SET_SIZE, ECHO_SET_SIZE, 3).astype(np.float64)
+
+    def ncc(a, b):
+        a = a - a.mean()
+        b = b - b.mean()
+        d = float(np.sqrt((a * a).sum() * (b * b).sum()))
+        return float((a * b).sum()) / d if d else 0.0
+
+    h, w = frame.shape[:2]
+    sx, sy = w / 1920.0, h / 1080.0
+    crops = []
+    for dy in range(-3, 4):
+        for dx in range(-3, 4):
+            rows = ((ECHO_SET_AT[1] + dy + np.arange(ECHO_SET_SIZE)) * sy).astype(int)
+            cols = ((ECHO_SET_AT[0] + dx + np.arange(ECHO_SET_SIZE)) * sx).astype(int)
+            if rows.min() < 0 or cols.min() < 0 or rows.max() >= h or cols.max() >= w:
+                continue
+            crops.append(frame[np.ix_(rows, cols)][..., 2::-1].astype(np.float64))   # BGR -> RGB
+    scores = {}
+    for name, t in _ECHO_SET_T.items():
+        scores[name] = max((0.5 * ncc(c.mean(axis=2), t.mean(axis=2)) + 0.5 * ncc(c, t) for c in crops),
+                           default=-1.0)
+    ranked = sorted(scores.items(), key=lambda kv: -kv[1])
+    best, lead = ranked[0][1], ranked[0][1] - ranked[1][1]
+    name = ranked[0][0] if best >= ECHO_SET_MIN and lead >= ECHO_SET_GAP else None
+    return name, best, lead
+
+
+def echo_stat(text):
+    """提取声骸拾取弹窗第二行主词条，必须全串命中 ECHO_STATS，绝不模糊猜测。"""
+    left = re.sub(r"[^\u4e00-\u9fff]", "", text or "")
+    return left if left in ECHO_STATS else None
+
+
+def _echo_drop_stat(task):
+    """纯刷 4C 声骸拾取时轮询识别主词条与套装并写一行统计日志，绝不拖垮刷本循环。"""
+    def stop(exc):
+        return TaskDisabledException is not Exception and isinstance(exc, TaskDisabledException)
+
+    raw, stat, looks, frame = "", None, 0, None
+    try:
+        while looks < _TOAST_LOOKS:
+            looks += 1
+            try:
+                task.next_frame()
+            except Exception as exc:  # noqa: BLE001
+                if stop(exc):
+                    raise
+            frame = getattr(task, "frame", None)
+            found = task.ocr(box=task.box_of_screen(*ECHO_CARD_BOX)) or []
+            top, bottom = task.height_of_screen(ECHO_STAT_ROW[0]), task.height_of_screen(ECHO_STAT_ROW[1])
+            row = [b for b in found if getattr(b, "y", None) is not None and getattr(b, "height", None) is not None
+                   and top <= b.y + b.height / 2 <= bottom]
+            names = [str(getattr(b, "name", b)).strip() for b in row]
+            read = " ".join(names).strip()
+            raw = read or raw
+            got = {st for st in (echo_stat(n) for n in names) if st}
+            stat = got.pop() if len(got) == 1 else None
+            if stat or looks >= _TOAST_LOOKS:
+                break
+            task.sleep(_TOAST_STEP)
+    except Exception as exc:  # noqa: BLE001
+        if stop(exc):
+            raise
+        raw = f"读不出（{exc!r}）"
+    sonata, score, lead = None, 0.0, 0.0
+    if stat and frame is not None:
+        try:
+            sonata, score, lead = echo_set(frame)
+        except Exception as exc:  # noqa: BLE001
+            if stop(exc):
+                raise
+    try:
+        task.log_info(f"{ECHO_DROP_LINE}stat={stat or 'unknown'} set={sonata or 'unknown'} "
+                      f"setscore={score:.2f}/{lead:.2f} looks={looks} raw={raw[:60]!r}")
+    except Exception:  # noqa: BLE001
+        pass
+    return stat
+
+
+# -- 周本（战歌重奏）：领奖、动用备用体力、退本重进与次数回读 -------------------------
+_WEEKLY_LEFT = re.compile(r"次数[^0-9]{0,6}(\d)\s*[/／]\s*3")
+
+
+def _weekly_left(text):
+    """从进本前选等级页 OCR 文本里提取本周剩余领奖次数（0~3），读不到返回 None。"""
+    m = _WEEKLY_LEFT.search(text or "")
+    return int(m.group(1)) if m else None
+
+
+def _after_claim(task):
+    """周本领奖并点「退出副本」后走上游原路重进，顺带在选等级页回读剩余次数核对是否真领到。"""
+    before = getattr(task, "_ark_weekly_left", None)
+    task._ark_weekly_left = None      # 消费本次读数，下一趟进本前重新读
+    if before is None:
+        _stop(task, "weekly_left_unread",
+              "周本领奖：进本前没读到本周剩余次数，这次领没领到核对不了，停下不再进本")
+    if before <= 1:
+        task.log_info("周本领奖：本周三次已领满，回选等级页读一眼次数核对（读到 0/3 就不进本）")
+    else:
+        task.log_info(f"周本领奖：本周还剩 {before - 1} 次，重新进本接着打（选等级页上回读次数）")
+    task._ark_claim_before = before
+    failed = None
+    try:
+        task.teleport_to_configured_boss_and_prepare()
+    except TaskDisabledException:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 下方统一按未回读/重进失败停机
+        failed = exc
+    finally:
+        pending, task._ark_claim_before = getattr(task, "_ark_claim_before", None), None
+    if pending is not None:
+        task.log_info(f"周本领奖：重新进本没到选等级页（{failed!r}），次数没回读")
+        _stop(task, "weekly_readback_unread", "周本领奖：回读没读到本周剩余次数")
+    if failed is not None:
+        _stop(task, "weekly_reenter_failed", f"周本领奖：重新进本没做成 {failed!r}，停下")
+    return True
+
+
+def _readback(task, before, after, raw):
+    """领奖后在选等级页回读剩余次数：必须精确减 1，否则立即截图停机。"""
+    if after is None:
+        task.log_info(f"周本领奖：回读时选等级页读到 {raw}")
+        _stop(task, "weekly_readback_unread", "周本领奖：回读没读到本周剩余次数")
+    if after == before - 1:
+        task.log_info(f"周本领奖：回读确认领到，本周剩余 {before}/3→{after}/3")
+        return
+    if after == before:
+        _stop(task, "weekly_claim_unchanged", f"周本领奖：回读次数没变（{after}/3），这次没领到")
+    _stop(task, "weekly_readback_mismatch", f"周本领奖：回读对不上，本周剩余 {before}/3→{after}/3，停下")
+
+
+def _weekly(task) -> bool:
+    return str(task.config.get("Teleport to Boss") or "") == "Weekly Challenge"
+
+
+_WEEKLY_COMBAT_RESUME_MAX = 5
+
+
+def _install_claim():
+    """挂载周本领奖与走去结晶钩子（不改上游源码）。
+
+    上游在周本副本内打完后下一圈会按 ESC 退本（FarmEchoTask.py:147-152），开启传送时后续走
+    enter_configured_boss_realm_from_f，不会主动去结晶领奖；因此我们在 FarmEchoTask 的
+    handle_claim_button 与 incr_drop 上包一层：周本打完去结晶按 F、读顶栏波片与备用体力、
+    确认领奖并点退出副本，再重进回读次数；纯刷 4C 声骸模式（NO_CLAIM 存在）下完全放手给上游。
+    """
+    from src.task.FarmEchoTask import FarmEchoTask
+
+    upstream_incr = FarmEchoTask.incr_drop
+    upstream_claim = getattr(FarmEchoTask, "handle_claim_button", None)
+
+    @override(FarmEchoTask, "handle_claim_button")
+    def handle_claim_button(self):
+        if not _weekly(self) or farming_echoes():
+            return upstream_claim(self)
+        if not self.wait_until(self.has_claim, raise_if_not_found=False, time_out=1.5):
+            return None
+        self.sleep(0.5)
+        found, text = _screen_read(self)
+        if "领取奖励" not in text:
+            return upstream_claim(self)
+        # 先读顶栏波片和备用体力：两者相加不够 60 就取消跳过，绝不白耗备用体力；读不全立即停机。
+        wave, spare = _waveplates(self, found)
+        if wave is None or spare is None:
+            _stop(self, "weekly_claim_bar_unread",
+                  f"周本领奖：领奖框上顶栏的波片没读全（波片 {wave}，备用 {spare}），不点确认，停下。"
+                  f"整屏读到 {text[:400]}")
+        self.log_info(f"周本领奖：顶栏读到波片 {wave}/240，备用 {spare}")
+        if wave + spare < _CLAIM_COST:
+            self.log_info(f"结晶波片不足，取消并跳过本次周本（波片 {wave} + 备用 {spare}，"
+                          f"不够领一次的 {_CLAIM_COST}，不动备用体力）")
+            _shot(self, "weekly_short_claim")
+            self.click_dialog_left_button()
+            self.sleep(1)
+            _skip_short(self)
+        self.log_info(f"周本领奖：认出弹窗，点确认。读到 {text[:400]}")
+        btn = self.click_dialog_right_button()
+        if self.wait_feature("gem_add_stamina", horizontal_variance=0.4, vertical_variance=0.05,
+                             time_out=3, settle_time=0.5):
+            # 若顶栏明明读到 >=60 却仍弹补充框，说明读数有误，禁止点击以防误花结晶溶剂/星声。
+            if wave >= _CLAIM_COST:
+                why = (f"周本领奖：顶栏读到波片 {wave}/240 够领，游戏却弹了补充波片的框，"
+                       f"不点补充（可能动结晶溶剂），取消并停下")
+                _shot(self, "weekly_topup_unexpected")
+                self.back(after_sleep=1)
+                self.click_dialog_left_button()
+                self.log_error(why, notify=True)
+                _end_failed(self, why)
+            self.log_info("周本领奖：波片不够，动用备用体力")
+            self.click_relative(0.70, 0.71, hcenter=True, after_sleep=1)
+            self.click_relative(0.70, 0.71, hcenter=True, after_sleep=1)
+            self.back(after_sleep=1)
+            self.click(btn, after_sleep=1)
+            if self.wait_feature("gem_add_stamina", horizontal_variance=0.4, vertical_variance=0.05,
+                                 time_out=3, settle_time=0.5):
+                _shot(self, "weekly_short_claim")
+                self.log_info("结晶波片不足，取消并跳过本次周本（备用体力用上了仍不够 60，不点补充）")
+                self.back(after_sleep=1)
+                self.click_dialog_left_button()
+                _skip_short(self)
+        _shot(self, "weekly_claimed")
+        self.log_info("周本领奖：已点确认")
+        if self.wait_click_ocr(match=re.compile("退出副本"), time_out=15, raise_if_not_found=False,
+                               after_sleep=2):
+            self.log_info("周本领奖：结算页点了「退出副本」")
+            self.wait_in_team_and_world(time_out=120)
+            self._ark_claimed = True
+        else:
+            _stop(self, "weekly_no_settlement",
+                  f"周本领奖：点了确认后没等到结算页（没有「退出副本」），停下不按 ESC。"
+                  f"整屏读到 {_screen_text(self)[:400]}")
+        return True
+
+    @override(FarmEchoTask, "incr_drop")
+    def incr_drop(self, dropped):
+        if dropped and farming_echoes():
+            _echo_drop_stat(self)
+        upstream_incr(self, dropped)
+        if not _weekly(self) or farming_echoes():
+            return
+        if getattr(self, "_ark_claimed", False):
+            self._ark_claimed = False
+            _after_claim(self)
+            return
+        if not getattr(self, "_in_realm", False) or self.in_world():
+            return
+        # 拾取中途若 Boss 切阶段重新进战，先打完再找结晶领奖，并限制补打次数防死循环。
+        for _ in range(_WEEKLY_COMBAT_RESUME_MAX):
+            if not getattr(self, "_in_combat", False):
+                break
+            self.log_info("周本领奖：拾取阶段已重新进入战斗（Boss 未打完），继续打完再领奖")
+            self._in_combat = False
+            self.combat_once(wait_combat_time=5, raise_if_not_found=False)
+            if getattr(self, "is_revived", False):
+                return
+            if self.pick_echo() or self.walk_find_echo():
+                upstream_incr(self, True)
+            if getattr(self, "_ark_claimed", False):
+                self._ark_claimed = False
+                _after_claim(self)
+                return
+        if getattr(self, "_in_combat", False):
+            self.log_info(f"周本领奖：连续补打 {_WEEKLY_COMBAT_RESUME_MAX} 次后仍标记在战斗中，不再循环补打")
+            self._in_combat = False
+        if not _find_weekly_crystal(self):
+            _stop(self, "weekly_no_crystal",
+                  f"周本领奖：这一圈打完没看到结晶，不领就会被上游按 ESC 退本，停下。整屏读到 {_screen_text(self)[:400]}")
+        self.log_info("周本领奖：打完了，去结晶按 F")
+        self._ark_claimed = False
+        for attempt in range(2):
+            if attempt > 0:
+                self.log_info("周本领奖：交互后没弹出领奖框，重新找结晶再试一次")
+                if not _find_weekly_crystal(self):
+                    _stop(self, "weekly_no_crystal",
+                          f"周本领奖：交互后没弹出领奖框，再次环顾也没看到结晶，停下。整屏读到 {_screen_text(self)[:400]}")
+            try:
+                self.walk_to_treasure()
+            except TaskDisabledException:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 没走到结晶直接报错停机
+                _stop(self, "weekly_walk_failed",
+                      f"周本领奖：没走到结晶 {exc!r}，不领就会被上游按 ESC 退本，停下。整屏读到 {_screen_text(self)[:400]}")
+            self.pick_f()
+            if getattr(self, "_ark_claimed", False):
+                break
+        if not getattr(self, "_ark_claimed", False):
+            _stop(self, "weekly_claim_not_opened",
+                  f"周本领奖：走到结晶交互两次都没弹出领奖框，不让它静默退本漏领，停下。整屏读到 {_screen_text(self)[:400]}")
+        self._ark_claimed = False
+        _after_claim(self)
+
+
+class _EarlyOpen(Exception):
+    """点完「限时提前开放」确认前往后直接落入副本战斗场地。"""
+
+
+def _crystal_in_view(task) -> bool:
+    if task.find_treasure_icon():
+        return True
+    find_claim = getattr(task, "find_f_with_claim_text", None)
+    return bool(find_claim and find_claim())
+
+
+def _find_weekly_crystal(task) -> bool:
+    """找周本领奖结晶：先正前方等 5 秒，没看到就原地转视角环顾 4 次。"""
+    if task.wait_until(lambda: _crystal_in_view(task), time_out=5, raise_if_not_found=False):
+        return True
+    center = getattr(task, "center_camera", None)
+    if not center:
+        return False
+    task.log_info("周本领奖：当前视角没看到结晶，转视角环顾场地")
+    for _ in range(4):
+        task.send_key("a", down_time=0.05)
+        task.sleep(0.5)
+        center()
+        if task.wait_until(lambda: _crystal_in_view(task), time_out=1.5, raise_if_not_found=False):
+            return True
+    return False
+
+
+_BOOK_SCREENS = ['fast_travel_custom', 'gray_teleport', 'remove_custom', 'team_close']
+_ENTRY_LOOKS = 60       # 确认前往后每 2 秒看一次，共 120 秒，与上游进本上限一致
+_WORLD_LOOKS = 3        # 连续 3 次都在大世界才判定落回大世界
+
+
+def _entry_unknown(task, seen, why):
+    """进本画面认不出：截图、记录整屏文本、停机不瞎走。"""
+    _shot(task, "weekly_entry_unknown")
+    task.log_info(f"进本：{why}这一屏认不出，停下不走（不去大世界走路）。整屏读到 {seen[:600]}")
+
+
+def _after_confirm(task):
+    """点完「确认前往」后持续识别落点：队伍页/选等级页返回 True，直接入场抛 _EarlyOpen，未知停机。"""
+    seen, world = "", 0
+    weekly = str(task.config.get("Teleport to Boss") or "") == "Weekly Challenge"
+    for _ in range(_ENTRY_LOOKS):
+        task.sleep(2)
+        feature = task.wait_feature(_BOOK_SCREENS, time_out=0.5, settle_time=0, raise_if_not_found=False)
+        if feature is not None and getattr(feature, "name", "") == "team_close":
+            _shot(task, "early_open_team")
+            task.log_info("限时提前开放：确认后是队伍界面，按上游原路进本")
+            return True
+        if feature is not None:
+            if weekly:
+                _entry_unknown(task, _screen_text(task), "限时提前开放确认后出了传送地图（周本不该有），")
+                raise RuntimeError("限时提前开放确认后是传送地图，周本不走")
+            _shot(task, "early_open_map")
+            task.log_info(f"限时提前开放：确认后是传送地图（{feature.name}），按上游传送原路走")
+            return False
+        seen = _screen_text(task)
+        if "单人挑战" in seen or "推荐等级" in seen:
+            _shot(task, "early_open_team")
+            task.log_info(f"限时提前开放：确认后是这个 Boss 的选等级页，按正常进本走（选等级→单人挑战→开启挑战）。"
+                          f"整屏读到 {seen[:600]}")
+            return True
+        if task.in_team_and_world():
+            if task.in_realm():
+                _shot(task, "early_open_landed")
+                task.log_info(f"限时提前开放：确认后直接进场，in_realm=True，整屏读到 {seen[:600]}")
+                raise _EarlyOpen
+            world += 1
+            if world >= _WORLD_LOOKS:
+                break
+        else:
+            world = 0
+    _entry_unknown(task, seen, f"限时提前开放确认后（in_world={bool(task.in_world())}）")
+    raise RuntimeError("限时提前开放确认后画面认不出，停下")
+
+
+def _install_teleport():
+    """挂载图鉴传送钩子：识别限时提前开放剧情提示框、多等 15 秒传送界面、透传主动跳过信号。"""
+    from ok import TaskDisabledException
+    from src.task.BaseWWTask import BaseWWTask
+    from src.task.FarmEchoTask import FarmEchoTask
+
+    inner = BaseWWTask.click_on_book_target
+
+    @override(BaseWWTask, "click_on_book_target")
+    def click_on_book_target(self, serial_number, total_number, structure=None):
+        try:
+            return inner(self, serial_number, total_number, structure)
+        except Exception:
+            try:
+                found = self.ocr(box=self.box_of_screen(0.25, 0.40, 0.78, 0.56)) or []
+            except Exception:
+                raise
+            text = ' '.join(str(b) for b in found)
+            if '确认前往' not in text and '剧情体验' not in text:
+                self.log_info(f'传送前没认出提示框，这块屏幕读到：{text[:120]!r}')
+                again = self.wait_feature(
+                    _BOOK_SCREENS,
+                    time_out=15, settle_time=0.5, raise_if_not_found=False)
+                if not again:
+                    _entry_unknown(self, _screen_text(self), "点了前往，传送界面多等 15 秒也没来，")
+                    raise
+                self.log_info('传送界面来晚了，多等 15 秒等到了，接着走')
+                return again.name == 'team_close'
+            self.log_info(f'限时提前开放的剧情提示框，点确认前往。框里读到：{text[:160]}')
+            self.click_dialog_right_button()
+            try:
+                return _after_confirm(self)
+            except _EarlyOpen:
+                if getattr(self, "_ark_boss_teleport", False):
+                    raise _EarlyOpen from None
+                return True
+
+    outer = FarmEchoTask.teleport_to_configured_boss
+
+    @override(FarmEchoTask, "teleport_to_configured_boss")
+    def teleport_to_configured_boss(self):
+        self._ark_boss_teleport = True
+        try:
+            return outer(self)
+        except _EarlyOpen:
+            return True
+        finally:
+            self._ark_boss_teleport = False
+
+    prepare = FarmEchoTask.teleport_to_configured_boss_and_prepare
+
+    @override(FarmEchoTask, "teleport_to_configured_boss_and_prepare")
+    def teleport_to_configured_boss_and_prepare(self):
+        # 上游把内部异常全包进 RuntimeError，导致主动跳过信号 TaskDisabledException 被当失败重试；这里拆包还原。
+        try:
+            return prepare(self)
+        except RuntimeError as exc:
+            if isinstance(exc.__cause__, TaskDisabledException):
+                raise exc.__cause__ from None
+            raise
+
+
+# -- 周本/强敌进本：「单人挑战」补点与弹窗护栏常数 -----------------------------------
+SOLO_BOX = (0.60, 0.84, 0.98, 0.96)
+_SOLO_WAIT = 5          # 每次点完单人挑战后等待开启挑战的秒数
+_SOLO_RETRIES = 3       # 最多补点单人挑战次数
+_CHALLENGE_LOOKS = 6    # 点完开启挑战后轮询是否弹出未知对话框的次数
+_LEVEL_PAGE_LOOKS = 6   # 强敌传送后等待选等级页的轮询次数
+BOSS_LEVEL_LINE = "刷声骸选等级："
+_SOLO_DIALOG_WAIT = 2
+_CONFIRM_BTNS = ['confirm_btn_hcenter_vcenter', 'confirm_btn_highlight_hcenter_vcenter']
+
+
+def _confirm_solo(task):
+    """确认「单人挑战」已被游戏接住；若仍停在单人挑战页则按 OCR 坐标补点，返回补点次数。"""
+    for n in range(_SOLO_RETRIES + 1):
+        if task.wait_feature("team_start_challenge", time_out=_SOLO_WAIT, raise_if_not_found=False):
+            if n:
+                task.log_info(f"周本：补点单人挑战 {n} 次后等到了开启挑战")
+            return n
+        if n == _SOLO_RETRIES:
+            break
+        seen = task.ocr(box=task.box_of_screen(0.0, 0.0, 1.0, 1.0)) or []
+        text = " ".join(str(getattr(b, "name", b)) for b in seen)
+        solo = [b for b in (task.ocr(box=task.box_of_screen(*SOLO_BOX)) or [])
+                if "单人挑战" in str(getattr(b, "name", ""))]
+        if not solo:
+            task.log_info(f"周本：{_SOLO_WAIT} 秒没等到开启挑战，屏上也没有单人挑战，整屏读到: {text[:160]}")
+            return n
+        b = solo[0]
+        try:
+            task.screenshot(f"solo_retry_{n + 1}")
+        except Exception:
+            pass
+        task.log_info(f"周本：点单人挑战后 {_SOLO_WAIT} 秒没等到开启挑战，屏上仍是单人挑战，"
+                      f"补点第 {n + 1} 次 ({b.x + b.width // 2},{b.y + b.height // 2})")
+        task.click_box(b, after_sleep=0)
+    task.log_info(f"周本：补点单人挑战 {_SOLO_RETRIES} 次都没进开启挑战")
+    return _SOLO_RETRIES

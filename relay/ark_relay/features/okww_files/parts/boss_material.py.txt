@@ -1,0 +1,241 @@
+# -- 培养目标强敌突破材料专刷（仅当标记文件存在时接管日常体力） ---------------------
+# 每圈回到 F2「素材获取 → 培养目标」读取已有/需求数量，刷满即自动停手且不误刷无音区。
+BOSS_MATERIAL_FILE = r"C:\ProgramData\ark-okww-boss-material.json"
+BOSS_LINE = "强敌领奖："
+_BOSS_ROW_DEFAULT = "共鸣者突破材料"
+_COUNT_RE = re.compile(r"(\d{1,3})\s*[/／]\s*(\d{1,3})")
+_BOSS_MAX_LAPS = 12         # 单趟最大圈数上限，防死循环
+_BOSS_MAX_REVIVES = 3       # 倒地复活上限，与 TacetTask 保持一致
+_BOOK_MENU = ("讨伐强敌", "无音清剿", "凝素领域", "模拟领域")
+_BOSS_MAX_RETRIES = 2       # 进页或未到宝箱前的最大重进次数
+
+
+def _boss_material_want():
+    """读取培养目标强敌配置；无文件返回 None，损坏返回 {'error': ...}。"""
+    try:
+        with open(BOSS_MATERIAL_FILE, encoding="utf-8") as fh:
+            got = json.load(fh)
+    except FileNotFoundError:
+        return None
+    except Exception as exc:  # noqa: BLE001
+        return {"error": repr(exc)}
+    if not isinstance(got, dict) or not str(got.get("target") or "").strip():
+        return {"error": f"认不出的内容 {str(got)[:120]}"}
+    return {"target": str(got["target"]).strip(), "row": str(got.get("row") or _BOSS_ROW_DEFAULT).strip()}
+
+
+def _row_listed(found, row_name):
+    """培养目标右侧列表是否仍显示精确名称 `row_name`（避免左侧菜单「产出共鸣者突破材料」误匹配）。"""
+    return any(str(getattr(b, "name", b)).strip() == row_name for b in found)
+
+
+def _boss_row(found, row_name):
+    """解析培养目标页上 `row_name` 对应行的 (已有数量, 需求数量, 直接挑战按钮框)。"""
+    def name(b):
+        return str(getattr(b, "name", b)).strip()
+    label = next((b for b in found if name(b) == row_name), None)
+    if label is None:
+        return None, None, None
+    h = max(getattr(label, "height", 0) or 0, 1)
+
+    def on_line(b, below):
+        return b.x > label.x and label.y - h * 1.5 <= b.y <= label.y + h * below
+
+    counts = [(b, m) for b in found if (m := _COUNT_RE.fullmatch(name(b))) and on_line(b, 3.0)]
+    btns = [b for b in found if "直接挑战" in name(b) and on_line(b, 1.5)]
+    owned = need = btn = None
+    if counts:
+        _, m = min(counts, key=lambda c: abs(c[0].y - label.y))
+        owned, need = int(m.group(1)), int(m.group(2))
+    if btns:
+        btn = min(btns, key=lambda b: abs(b.y - label.y))
+    return owned, need, btn
+
+
+def _boss_material(task):
+    """把日常体力专刷给培养目标的强敌突破材料，返回 'off' / 'complete' / 'short' / 'laps'。"""
+    want = _boss_material_want()
+    if want is None:
+        return "off"
+    if "error" in want:
+        task.log_error(f"{BOSS_LINE}设置读不出（{BOSS_MATERIAL_FILE}：{want['error']}），体力这趟不刷")
+        return "off"
+    revives = retries = 0
+    for lap in range(_BOSS_MAX_LAPS + 1):
+        try:
+            task.openF2Book("gray_book_boss")
+        except TaskDisabledException:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            retries += 1
+            _shot(task, "boss_material_book")
+            if retries > _BOSS_MAX_RETRIES:
+                raise RuntimeError(f"{BOSS_LINE}连着 {retries} 次没打开 F2 指南，停下：{exc!r}") from exc
+            task.log_info(f"{BOSS_LINE}F2 指南没打开（{exc!r}），回主界面再试（第 {retries} 次）")
+            try:
+                task.ensure_main(time_out=180)
+            except Exception:  # noqa: BLE001
+                pass
+            continue
+        # 在左侧栏定位「培养目标」真实文字框点击，避免目标练满消失后盲点固定坐标点进模拟领域。
+        entry, menu_seen = None, 0
+        for look0 in range(3):
+            if look0:
+                task.sleep(1)
+            found0, text0 = _screen_read(task)
+            entry = next((b for b in found0 if "培养目标" in str(getattr(b, "name", b))), None)
+            if entry is not None:
+                break
+            if any(k in text0 for k in _BOOK_MENU):
+                menu_seen += 1
+        if entry is None and menu_seen >= 3:
+            task.log_info(f"{BOSS_LINE}{want['target']}的{want['row']}已经够了（素材获取左栏没有「培养目标」这一格，"
+                          f"{want['target']}练满了或培养目标已取消），体力先留着不刷（无音区关着，等定下一个刷什么）")
+            task.back(after_sleep=1)
+            return "complete"
+        if entry is not None:
+            task.click_box(entry, after_sleep=2)
+        else:
+            task.click_relative(0.22, 0.17, after_sleep=2)
+        found, text = [], ""
+        panel = 0
+        for look in range(12):
+            if look:
+                task.sleep(1)
+            found, text = _screen_read(task)
+            if want["target"] in text and _row_listed(found, want["row"]):
+                break
+            if "所需材料" in text:
+                panel += 1
+                if panel >= 3:
+                    break
+        if want["target"] not in text and not _row_listed(found, want["row"]) and "所需材料" not in text:
+            retries += 1
+            _shot(task, "boss_material_page")
+            if retries > _BOSS_MAX_RETRIES:
+                raise RuntimeError(f"{BOSS_LINE}连着 {retries} 次没等到培养目标页，停下。整屏读到 {_names(found) or text[:300]}")
+            task.log_info(f"{BOSS_LINE}培养目标页没出来，回主界面再试（第 {retries} 次）")
+            try:
+                task.ensure_main(time_out=180)
+            except Exception:  # noqa: BLE001
+                pass
+            continue
+        if want["target"] not in text:
+            _shot(task, "boss_material_target")
+            task.log_error(f"{BOSS_LINE}培养目标不是{want['target']}，不刷强敌，体力这趟不刷。整屏读到 {_names(found) or text[:300]}")
+            task.back(after_sleep=1)
+            return "off"
+        owned, need, btn = _boss_row(found, want["row"])
+        if not _row_listed(found, want["row"]) and "所需材料" in text:
+            task.log_info(f"{BOSS_LINE}{want['target']}的{want['row']}已经够了（培养目标页上不再列这一行），"
+                          f"体力先留着不刷（无音区关着，等定下一个刷什么）")
+            task.back(after_sleep=1)
+            return "complete"
+        if owned is None or btn is None:
+            _shot(task, "boss_material_row")
+            raise RuntimeError(f"{BOSS_LINE}培养目标页上没认出「{want['row']}」那一行"
+                               f"（数量 {owned}/{need}，直接挑战 {'有' if btn else '没有'}）。整屏读到 {_names(found) or text[:400]}")
+        task.info_set("boss material", f"{owned}/{need}")
+        task.log_info(f"{BOSS_LINE}{want['target']}的{want['row']} {owned}/{need}")
+        if owned >= need:
+            task.log_info(f"{BOSS_LINE}{want['target']}的{want['row']}已经够了（{owned}/{need}），体力先留着不刷（无音区关着，等定下一个刷什么）")
+            task.back(after_sleep=1)
+            return "complete"
+        current, back_up, total = task.get_stamina()
+        if total < 0:
+            _shot(task, "boss_material_stamina")
+            raise RuntimeError(f"{BOSS_LINE}培养目标页上没读到体力。整屏读到 {text[:300]}")
+        if total < _CLAIM_COST:
+            task.log_info(f"{BOSS_LINE}体力 {current} + 备用 {back_up} 不够领一次的 {_CLAIM_COST}，这趟刷完")
+            task.back(after_sleep=1)
+            return "short"
+        if lap >= _BOSS_MAX_LAPS:
+            task.log_error(f"{BOSS_LINE}已经打了 {lap} 圈还没停，停下，剩下的体力不刷")
+            task.back(after_sleep=1)
+            return "laps"
+        task.click_box(btn, after_sleep=3)
+        task.click_team_challenge()
+        try:
+            task.wait_in_team_and_world(time_out=120)
+            task.combat_once(target=True)
+            task.walk_to_treasure()
+            task.pick_f(handle_claim=False)
+        except TaskDisabledException:
+            raise
+        except CharRevivedException as revived:
+            revives += 1
+            if revives >= _BOSS_MAX_REVIVES:
+                raise RuntimeError(f"{BOSS_LINE}倒下复活了 {revives} 次，不再打") from revived
+            task.log_info(f"{BOSS_LINE}倒下复活了，从培养目标页重新进")
+            continue
+        except Exception as exc:  # noqa: BLE001
+            retries += 1
+            _shot(task, "boss_material_lap_failed")
+            if retries > _BOSS_MAX_RETRIES:
+                raise RuntimeError(f"{BOSS_LINE}连着 {retries} 圈没打成，停下：{exc!r}") from exc
+            task.log_info(f"{BOSS_LINE}这一圈没打成（{exc!r}），回塔回血后从培养目标页重进（第 {retries} 次）")
+            try:
+                task.ensure_main(time_out=180)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                task.teleport_to_heal()
+            except Exception as heal:  # noqa: BLE001
+                task.log_info(f"{BOSS_LINE}回塔回血没成（{heal!r}），照样重进")
+            continue
+        used = _boss_claim(task, owned, need)
+        if not used:
+            return "short"
+    return "laps"
+
+
+def _boss_claim(task, owned, need):
+    """强敌打完按 F 后的领奖与退出副本，返回消耗波片数（不够领返回 0）。"""
+    if not task.wait_until(lambda: "领取奖励" in _screen_text(task), time_out=6, raise_if_not_found=False):
+        _shot(task, "boss_material_no_claim")
+        raise RuntimeError(f"{BOSS_LINE}打完走到宝箱按 F，没出「领取奖励」框。整屏读到 {_screen_text(task)[:400]}")
+    for look in range(5):
+        if look:
+            task.sleep(1)
+        found, text = _screen_read(task)
+        wave, spare = _waveplates(task, found)
+        if "领取奖励" in text and wave is not None:
+            break
+    if wave is None or (spare is None and wave < _CLAIM_COST):
+        _shot(task, "boss_material_bar_unread")
+        raise RuntimeError(f"{BOSS_LINE}领奖框上顶栏的波片没读全（波片 {wave}，备用 {spare}），不点确认。整屏读到 {text[:400]}")
+    task.log_info(f"{BOSS_LINE}领奖框：顶栏读到波片 {wave}/240，备用 {spare}")
+    spare = spare or 0
+    if wave + spare < _CLAIM_COST:
+        task.log_info(f"{BOSS_LINE}波片 {wave} + 备用 {spare} 不够领一次的 {_CLAIM_COST}，取消，不动备用体力")
+        task.click_dialog_left_button()
+        task.sleep(1)
+        return 0
+    btn = task.click_dialog_right_button()
+    if task.wait_feature("gem_add_stamina", horizontal_variance=0.4, vertical_variance=0.05,
+                         time_out=3, settle_time=0.5):
+        if wave >= _CLAIM_COST:
+            _shot(task, "boss_material_topup_unexpected")
+            task.back(after_sleep=1)
+            task.click_dialog_left_button()
+            raise RuntimeError(f"{BOSS_LINE}顶栏读到波片 {wave} 够领，游戏却弹了补充波片的框，不点补充（可能动结晶溶剂）")
+        task.log_info(f"{BOSS_LINE}波片不够，动用备用体力")
+        task.click_relative(0.70, 0.71, hcenter=True, after_sleep=1)
+        task.click_relative(0.70, 0.71, hcenter=True, after_sleep=1)
+        task.back(after_sleep=1)
+        task.click(btn, after_sleep=1)
+        if task.wait_feature("gem_add_stamina", horizontal_variance=0.4, vertical_variance=0.05,
+                             time_out=3, settle_time=0.5):
+            _shot(task, "boss_material_short")
+            task.log_info(f"{BOSS_LINE}备用体力用上了仍不够 {_CLAIM_COST}，取消，不点补充")
+            task.back(after_sleep=1)
+            task.click_dialog_left_button()
+            return 0
+    task.info_incr("used stamina", _CLAIM_COST)
+    _shot(task, "boss_material_claimed")
+    task.log_info(f"{BOSS_LINE}领了一次，花 {_CLAIM_COST} 波片（领之前 {owned}/{need}）")
+    if not task.wait_click_ocr(match=re.compile("退出副本"), time_out=15, raise_if_not_found=False, after_sleep=2):
+        _shot(task, "boss_material_no_settlement")
+        raise RuntimeError(f"{BOSS_LINE}点了确认后没等到结算页的「退出副本」。整屏读到 {_screen_text(task)[:400]}")
+    task.wait_in_team_and_world(time_out=120)
+    return _CLAIM_COST

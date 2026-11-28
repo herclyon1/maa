@@ -1,0 +1,703 @@
+# -- 体力读数、日常活跃度 5 档核对、战令重试与核心钩子安装 ---------------------------
+NO_STAMINA_FLAG = r"C:\ProgramData\ark-relay\state\no-stamina-farm.flag"
+_MAX_FARM_RETRIES = 3
+
+# 体力顶栏识别区（与上游 BaseWWTask.get_stamina 同框），把拆碎的「数/数」拼回且读不到时返 -1 而非 0。
+STAMINA_BOX = (0.49, 0.0, 0.92, 0.10)
+_STAMINA_PAIR = re.compile(r"(\d+)/(\d+)")
+_STAMINA_DIALOG_READS = 5   # 领奖框内每 1 秒重读一次，最多 5 次
+
+
+def _parse_stamina(names):
+    """按从左到右的文本块解析 (当前波片, 备用体力)；拼不出「数/数」时返回 None（不当 0）。"""
+    names = [str(n).replace(" ", "") for n in names]
+    for span in (1, 2, 3):
+        for i in range(len(names) - span + 1):
+            joined = "".join(names[i:i + span])
+            m = _STAMINA_PAIR.search(joined) if span == 1 else _STAMINA_PAIR.fullmatch(joined)
+            if m:
+                left = names[i - 1] if i else ""
+                return int(m.group(1)), int(left) if left.isdigit() else 0
+    return None
+
+
+def _read_stamina(task, in_dialog):
+    reads = _STAMINA_DIALOG_READS if in_dialog else 1
+    where = "领奖框" if in_dialog else ""
+    for n in range(reads):
+        if n:
+            task.sleep(1)
+        boxes = task.wait_ocr(*STAMINA_BOX, raise_if_not_found=False) or []
+        boxes = sorted(boxes, key=lambda b: b.x)
+        names = [b.name for b in boxes]
+        task.log_info(f"体力读字原文{where}（第 {n + 1} 次）: {names}")
+        got = _parse_stamina(names)
+        if got:
+            return got
+    try:
+        task.screenshot("stamina_error")
+    except Exception:
+        pass
+    task.log_info(f"体力{where}读了 {reads} 次都没有「数/数」，按没读到处理（-1），不当 0")
+    return None
+
+
+# -- 每日活跃度 5 档宝箱（20/40/60/80/100）逐档点击与已领对勾模板核对 -----------------
+DAILY_TIERS = (20, 40, 60, 80, 100)
+DAILY_POINTS_LINE = "活跃奖励：活跃度 "
+DAILY_OK = "活跃奖励：领完核对通过"
+DAILY_FAILED = "活跃奖励没领到："
+DAILY_UNCHECKED = "活跃奖励：没有核对，"
+_CHEST_DX, _CHEST_DY, _CHEST_D = 0.203, -0.094, 0.218
+_CHECKED_MIN = 0.75
+_CHECK_N = 20
+_CHECK_T = (
+    "3+oqMzk2OjQyJyQ1MDAwMDA2r/TkLy8yLiwtNjwlJic+Pj9DPUI+0Cg2NTMqLjIzJiUlJTY6RUhIT870MjAwLTU8"
+    "OUImJSUlOz1ARVKe+No4Kik6QDkvLiclKCcrRVBTUPL5UTcsM3BmaHlaW0UtWFxoeYTh82BPNjNvdm2EbmtnY1Ni"
+    "aHB5vfaoT00xR2qEdHB3d3JlUGxwdrr053pxQDZKbnH19PK1fmBVd3qU8+x0cWxALDFeaPX09PPweXVedvL1Z2Bi"
+    "TSsmMDlF9fjz9fTzknf09qFMQzctKT06ZmlxZ6nx9fXsmPPgcUhsXlM3NUBkeW1neonq9PT3439wW29vYzY7O2Jx"
+    "b250fYj29vaAdWl+Z2FjLzA6ZGduanV1fPL1v3JwgW5kaFovMDhoXnBwb2x04ut4cIJvYWxqOC0sNT89PUdPU0vX"
+    "UkxJS0RMSDwsNCo5OjAoLDU+MDcyMTs3Njs3Niwvyi0tNzYxMD8+LSwsPDg2LywwMmjvxS0sMDY7MzgsKjc4NC0t"
+    "NDFo8g=="
+)
+
+
+def _check_template():
+    import base64
+    import numpy as np
+    raw = np.frombuffer(base64.b64decode(_CHECK_T), dtype=np.uint8)
+    return raw.reshape(_CHECK_N, _CHECK_N).astype(float)
+
+
+def _sample(gray, cx, cy, d, n=_CHECK_N):
+    """在灰度图上围绕 (cx, cy) 取边长 d 的 n×n 采样块；越界返回 None。"""
+    import numpy as np
+    xs = (cx - d / 2 + (np.arange(n) + 0.5) * d / n).astype(int)
+    ys = (cy - d / 2 + (np.arange(n) + 0.5) * d / n).astype(int)
+    if xs.min() < 0 or ys.min() < 0 or xs.max() >= gray.shape[1] or ys.max() >= gray.shape[0]:
+        return None
+    return gray[np.ix_(ys, xs)].astype(float)
+
+
+def _ncc(a, b):
+    a = a - a.mean()
+    b = b - b.mean()
+    den = float((a * a).sum() * (b * b).sum()) ** 0.5
+    return float((a * b).sum() / den) if den else 0.0
+
+
+def tier_labels(boxes, frame_h):
+    """从 OCR 框中筛出底部同一行的 20/40/60/80/100 档位坐标 {档位: (cx, cy)}。"""
+    got = []
+    for b in boxes or []:
+        name = str(getattr(b, "name", "")).strip()
+        if name.isdigit() and int(name) in DAILY_TIERS:
+            got.append((int(name), b.x + b.width - b.width / len(name), b.y + b.height / 2))
+    if not got:
+        return {}
+    ys = sorted(y for _, _, y in got)
+    mid = ys[len(ys) // 2]
+    out = {}
+    for t, x, y in got:
+        if abs(y - mid) <= 0.03 * frame_h and (t not in out or abs(y - mid) < abs(out[t][1] - mid)):
+            out[t] = (x, y)
+    return out
+
+
+def tier_step(labels):
+    """计算相邻 20 活跃度档位之间的像素步长中位数；不足两档返回 None。"""
+    ts = sorted(labels)
+    steps = [
+        (labels[ts[i + 1]][0] - labels[ts[i]][0]) / ((ts[i + 1] - ts[i]) / 20)
+        for i in range(len(ts) - 1)
+    ]
+    steps = sorted(s for s in steps if s > 0)
+    return steps[len(steps) // 2] if steps else None
+
+
+def chest_at(labels, step, tier):
+    x, y = labels[tier]
+    return x + _CHEST_DX * step, y + _CHEST_DY * step
+
+
+def tier_scores(gray, labels, step):
+    """计算各档宝箱已领对勾的归一化相关得分 {档位: 分数}。"""
+    t_img = _check_template()
+    out = {}
+    for tier in labels:
+        cx, cy = chest_at(labels, step, tier)
+        best = -1.0
+        for d in (0.200, 0.218, 0.236):
+            for ox in (-0.02, -0.01, 0.0, 0.01, 0.02):
+                for oy in (-0.02, -0.01, 0.0, 0.01, 0.02):
+                    crop = _sample(gray, cx + ox * step, cy + oy * step, d * step)
+                    if crop is not None:
+                        best = max(best, _ncc(crop, t_img))
+        out[tier] = round(best, 2)
+    return out
+
+
+def _gray(task):
+    try:
+        task.next_frame()
+    except Exception:
+        pass
+    frame = getattr(task, "frame", None)
+    if frame is None:
+        return None
+    return frame.mean(axis=2) if frame.ndim == 3 else frame.astype(float)
+
+
+def _bar(task):
+    """读取活跃度宝箱排的 (labels, step, gray)；被奖励弹窗遮挡时先 ESC 或重开指南页。"""
+    for attempt in range(3):
+        if attempt == 1:
+            task.send_key('esc', after_sleep=1.5)
+        elif attempt == 2:
+            task.openF2Book('gray_book_quest')
+            task.click(0.17, 0.12, after_sleep=1)
+        gray = _gray(task)
+        boxes = task.ocr(0.2, 0.75, 1.0, 1.0, match=re.compile(r'^(20|40|60|80|100)$'))
+        labels = tier_labels(boxes, gray.shape[0] if gray is not None else 1080)
+        step = tier_step(labels)
+        if gray is not None and step and len(labels) >= 3:
+            return labels, step, gray
+    return None
+
+
+def _read_points(task):
+    """读取左侧大号活跃度总分（0 或 10~300 的 10 的倍数），过滤任务行碎片与背景白点噪点。"""
+    return _points_read(task)[0]
+
+
+_POINTS_SPECK = "\\s.·•・°,:;'\"`~^*。、，．‘’"
+_POINTS_TEXT = re.compile(f"[{_POINTS_SPECK}]*(0|[1-9][0-9]{{1,2}})[{_POINTS_SPECK}]*")
+
+
+def _points_read(task):
+    """返回 (活跃度分数或None, 分数框全部 OCR 原文列表)，取符合规则的最高字框。"""
+    boxes = task.ocr(0.19, 0.8, 0.30, 0.93)
+    candidates, texts = [], []
+    for b in boxes or []:
+        text = str(getattr(b, "name", "")).strip()
+        texts.append(text)
+        m = _POINTS_TEXT.fullmatch(text)
+        if not m:
+            continue
+        val = int(m.group(1))
+        if val == 0 or (10 <= val <= 300 and val % 10 == 0):
+            candidates.append((val, b))
+    if not candidates:
+        return None, texts
+    return max(candidates, key=lambda item: (getattr(item[1], "height", 0), getattr(item[1], "y", 0)))[0], texts
+
+
+def _said_boxes(texts):
+    """把 OCR 文本块拼成可读中文串，空则返回「什么也没读到」。"""
+    return "".join(f"「{t}」" for t in texts) or "什么也没读到"
+
+
+def _claim_tiers(task):
+    """按读到的活跃度把已达标的 20~100 档宝箱逐个点领，并核对每档都出现已领对勾。"""
+    bar = _bar(task)
+    if bar is None:
+        _shot(task, "daily_reward_row_unread")
+        task.log_info(f"{DAILY_FAILED}活跃度那一排宝箱没认出来，没法领")
+        return
+    points, first = _points_read(task)
+    again = None
+    if points is None and callable(getattr(task, "sleep", None)):
+        task.sleep(0.5)
+        try:
+            task.next_frame()
+        except Exception as exc:  # noqa: BLE001
+            if TaskDisabledException is not Exception and isinstance(exc, TaskDisabledException):
+                raise
+        points, again = _points_read(task)
+    if points is None:
+        _shot(task, "daily_reward_points_unread")
+        task.log_info(f"活跃奖励：分数框里读到的原文，第 1 帧 {_said_boxes(first)}，"
+                      f"第 2 帧 {_said_boxes(again) if again is not None else '没有再读'}")
+        task.log_info(f"{DAILY_FAILED}活跃度的分数没读到，没法领")
+        return
+    task.log_info(f"{DAILY_POINTS_LINE}{points}")
+    due = [t for t in DAILY_TIERS if t <= points]
+    labels, step, gray = bar
+    scores = tier_scores(gray, labels, step)
+    clicked = []
+    for _round in range(2):
+        todo = [t for t in due if t in labels and scores.get(t, -1) < _CHECKED_MIN]
+        if not todo:
+            break
+        for t in todo:
+            cx, cy = chest_at(labels, step, t)
+            task.log_info(f"活跃奖励：点 {t} 档宝箱（{cx:.0f},{cy:.0f}）")
+            task.click_relative(cx / gray.shape[1], cy / gray.shape[0], after_sleep=2)
+            clicked.append(t)
+            again = _bar(task)
+            if again is None:
+                _shot(task, "daily_reward_row_lost")
+                task.log_info(f"{DAILY_FAILED}点了 {t} 档宝箱后那一排宝箱认不出来了，没法核对"
+                              f"（活跃度 {points}，点过 {'、'.join(map(str, clicked))}）")
+                return
+            labels, step, gray = again
+        scores = tier_scores(gray, labels, step)
+    shown = "，".join(f"{t}:{scores.get(t, '无')}" for t in DAILY_TIERS)
+    missing = [t for t in due if scores.get(t, -1) < _CHECKED_MIN]
+    unclicked = [t for t in missing if t not in clicked]
+    unclaimed = [t for t in missing if t in clicked]
+    above = [t for t in DAILY_TIERS if t > points and scores.get(t, -1) >= _CHECKED_MIN]
+    said = []
+    if unclaimed:
+        said.append(f"{'、'.join(map(str, unclaimed))} 档点了没领到")
+    if unclicked:
+        said.append(f"{'、'.join(map(str, unclicked))} 档的数字没认出来，没点")
+    if above:
+        said.append(f"活跃度读成 {points}，可 {'、'.join(map(str, above))} 档已显示领过，分数读低了，"
+                    f"有没有漏点的核对不了")
+    if said:
+        _shot(task, "daily_reward_unclaimed")
+        task.log_info(f"{DAILY_FAILED}{'；'.join(said)}（活跃度 {points}，各档对勾分 {shown}）")
+    else:
+        if points < 100:
+            _shot(task, "daily_reward_short")
+        task.log_info(f"{DAILY_OK}（活跃度 {points}，已领 {'、'.join(map(str, due)) or '无'}，各档对勾分 {shown}）")
+
+
+def _claim_daily_checked(task):
+    """打开 F2 活跃度页，先领任务点再走 5 档宝箱逐档核对，最后回到主界面。"""
+    task.info_set('current task', 'claim daily')
+    try:
+        task.openF2Book('gray_book_quest')
+    except Exception as exc:
+        if not (TaskDisabledException is not Exception and isinstance(exc, TaskDisabledException)):
+            _say_if_kicked(task, "领活跃奖励时 F2 指南没打开，")
+        raise
+    if not task.find_one('boss_proceed', box=task.box_of_screen(0.803, 0.189, 0.960, 0.312)):
+        task.log_info('no_boss_proceed, click claim')
+        task.click(0.885, 0.250, after_sleep=2)
+    try:
+        _claim_tiers(task)
+    finally:
+        task.ensure_main(time_out=10)
+
+
+# -- 战令（先约电台）：第一次没打开时截图、回大世界再开一次，两次都失败才报红 --------
+BATTLE_PASS_LEVEL_BOX = (0.2, 0.13, 0.32, 0.22)
+BATTLE_PASS_OK = "战令：页面打开了，点了领取（等级 "
+BATTLE_PASS_RETRY = "战令：第一次没打开，回大世界再开一次"
+BATTLE_PASS_FAILED = "战令没领到："
+BATTLE_PASS_UNCHECKED = "战令：没有重试，"
+
+
+def _battle_pass_open(task):
+    """按住 Alt 点击右上战令图标并等待等级数字出现；无论是否异常必在 finally 松开 Alt。"""
+    task.send_key_down('alt')
+    try:
+        task.sleep(0.05)
+        task.click_relative(0.86, 0.05)
+    finally:
+        task.send_key_up('alt')
+    boxes = task.wait_ocr(*BATTLE_PASS_LEVEL_BOX, match=re.compile(r'\d+'), settle_time=1,
+                          raise_if_not_found=False)
+    if not boxes:
+        return None
+    first = boxes[0] if isinstance(boxes, (list, tuple)) else boxes
+    return str(getattr(first, "name", first)).strip() or "?"
+
+
+def _claim_battle_pass_checked(task):
+    """领战令奖励；首次未打开时截图并回主界面重试一次，两次均未打开则记失败并留证。"""
+    task.log_info('battle pass')
+    level = _battle_pass_open(task)
+    if level is None:
+        _shot(task, "battle_pass_unopened_1")
+        task.log_info(f"{BATTLE_PASS_RETRY}。整屏读到 {_screen_text(task)[:400]}")
+        task.ensure_main()
+        level = _battle_pass_open(task)
+        if level is None:
+            _shot(task, "battle_pass_unopened_2")
+            seen = _screen_text(task)[:400]
+            task.log_error('can not battle pass, maybe ended')
+            task.log_info(f"{BATTLE_PASS_FAILED}战令页开了两次都没读到等级数字"
+                          f"（这期战令已经结束，或者页面没打开；截图 battle_pass_unopened_1/2）。整屏读到 {seen}")
+            task.ensure_main()
+            return
+        retried = "（第二次打开的）"
+    else:
+        retried = ""
+    task.click_relative(0.04, 0.3, after_sleep=1)
+    task.click_relative(0.68, 0.91, hcenter=True, after_sleep=3)
+    task.click_relative(0.04, 0.17, after_sleep=2)
+    task.click_relative(0.68, 0.91, hcenter=True, after_sleep=2)
+    task.wait_ocr(*BATTLE_PASS_LEVEL_BOX, match=re.compile(r'\d+'),
+                  post_action=lambda: task.click(0.68, 0.91, after_sleep=1), settle_time=1,
+                  raise_if_not_found=False)
+    task.log_info(f"{BATTLE_PASS_OK}{level}）{retried}")
+    task.ensure_main()
+
+
+def _install_battle_pass():
+    """挂载战令重试钩子：用结构契约＋签名探针校验，不再比对方法体全文 SHA。"""
+    from src.task.DailyTask import DailyTask
+
+    claim = getattr(DailyTask, "claim_battle_pass", None)
+    sig_ok = callable(claim) and not _sig_mismatch(claim, lambda self: None)
+    contract_err = _probe_contract_hooks(DailyTask, "DailyTask.claim_battle_pass") if sig_ok else ""
+    if contract_err:
+        _skipped.append({"what": "DailyTask.claim_battle_pass（战令没打开时再开一次）", "why": contract_err})
+
+    @override(DailyTask, "claim_battle_pass")
+    def claim_battle_pass(self):
+        if not contract_err:
+            return _claim_battle_pass_checked(self)
+        self.log_info(f"{BATTLE_PASS_UNCHECKED}{contract_err}，照上游领")
+        return claim(self)
+
+
+def _install_hooks():
+    """挂载日常、刷体力、周本进本与 4C 声骸核心钩子。"""
+    global logger, TaskDisabledException, CharRevivedException, _ArkStop
+    from ok import Logger
+    from ok import TaskDisabledException as _TDE
+    from src.task.BaseCombatTask import CharRevivedException as _CRE
+    from src.task.BaseWWTask import BaseWWTask
+    from src.task.DailyTask import DailyTask
+    from src.task.FarmEchoTask import FarmEchoTask
+    from src.task.ForgeryTask import ForgeryTask
+    from src.task.SimulationTask import SimulationTask
+    from src.task.TacetTask import TacetTask
+
+    logger = Logger.get_logger("ark_overrides")
+    TaskDisabledException, CharRevivedException = _TDE, _CRE
+    _ArkStop = type("ArkStop", (_TDE,), {"__doc__": "周本/刷声骸失败收尾专用异常（由 FarmEchoTask.run 转为 ArkStopped）。"})
+    # 保持任务日志输出英文原文（不经 ok.BaseTask.tr 翻成中文），避免 AUTO-MAS 漏判 Daily Task Completed。
+    BaseWWTask.tr = lambda self, message: message
+
+    # -- 4C 刷声骸/周本：限制连续失败次数，主动停机按失败收尾 --------------------
+    farm_run = FarmEchoTask.run
+
+    @override(FarmEchoTask, "run")
+    def run(self, retries=3):
+        self._ark_depth = getattr(self, "_ark_depth", 0) + 1
+        outer = self._ark_depth == 1
+        if outer:
+            self._ark_failed = None
+        try:
+            if self._ark_depth > _MAX_FARM_RETRIES:
+                self.log_info(f"连续 {_MAX_FARM_RETRIES} 次失败，退出本次任务，不再重试")
+                _end_failed(self, f"连续 {_MAX_FARM_RETRIES} 次失败，退出本次任务，不再重试")
+            got = farm_run(self, retries)
+        except _ArkStop:
+            if not outer:
+                raise
+            got = None
+        finally:
+            self._ark_depth -= 1
+        why = getattr(self, "_ark_failed", None) if outer else None
+        if why:
+            self._ark_failed = None
+            self.log_error(f"{FAILED_MARK}{why}")
+            raise ArkStopped(why)
+        return got
+
+    # -- 4C 刷声骸：大世界复活后留在原地接着刷，副本内复活照上游退本重传 ----------
+    farm_combat = FarmEchoTask.combat_once
+
+    @override(FarmEchoTask, "combat_once")
+    def combat_once(self, *a, **kw):
+        try:
+            return farm_combat(self, *a, **kw)
+        except CharRevivedException:
+            if not getattr(self, "is_revived", False):
+                raise
+            self.log_info("刷声骸模式：复活成功，接着刷下一趟")
+            return None
+
+    # -- 周本进本前：读本周剩余次数与 Boss 名称，0/3 跳过、回读不对立刻停机 --------
+    pick_level = FarmEchoTask.click_configured_boss_level
+
+    @override(FarmEchoTask, "click_configured_boss_level")
+    def click_configured_boss_level(self):
+        if not _weekly(self) or farming_echoes():
+            return pick_level(self)
+        _shot(self, "weekly_remaining")
+        left = raw = None
+        try:
+            left = raw = self.ocr(box=self.box_of_screen(0.58, 0.80, 0.98, 0.90))
+            self.log_info(f"周本本周剩余次数原文: {left}")
+        except Exception as exc:
+            raw = f"读不出（{exc!r}）"
+        text = " ".join(str(b) for b in (left or []))
+        now = _weekly_left(text)
+        self._ark_weekly_left = now
+        before, self._ark_claim_before = getattr(self, "_ark_claim_before", None), None
+        if before is not None:
+            _readback(self, before, now, raw)
+        if now is None:
+            _stop(self, "weekly_left_unread",
+                  f"周本：选等级页上没读到本周剩余次数，停下不进本。读到 {raw}")
+        if now == 0:
+            self.log_info("本周周本次数已领满（0/3），不进本，跳过")
+            try:
+                self.ensure_main(time_out=30)
+            except Exception:
+                pass
+            raise TaskDisabledException()
+        try:
+            name = self.ocr(box=self.box_of_screen(0.62, 0.13, 0.86, 0.20))
+            self.log_info(f"周本名称原文: {name}")
+        except Exception:
+            pass
+        return pick_level(self)
+
+    # -- 周本单人挑战：拦截「无法获取奖励」弹窗，绝不勾选不再提示或白打 -----------
+    solo_challenge = getattr(FarmEchoTask, "click_solo_challenge", None)
+
+    @override(FarmEchoTask, "click_solo_challenge")
+    def click_solo_challenge(self):
+        if not _weekly(self) or farming_echoes():
+            return solo_challenge(self)
+        self.click(0.880, 0.911, after_sleep=2)
+        up = self.wait_until(lambda: self.find_one(_CONFIRM_BTNS, horizontal_variance=0.1,
+                                                   vertical_variance=0.1),
+                             time_out=_SOLO_DIALOG_WAIT, raise_if_not_found=False)
+        if not up:
+            return None
+        found, text = _screen_read(self)
+        if "结晶波片不足" not in text and "无法获取奖励" not in text:
+            _stop(self, "solo_dialog_unknown",
+                  f"周本：点单人挑战后弹出认不出的对话框，不点确认，停下。整屏读到 {text[:600]}")
+        wave, spare = _waveplates(self, found)
+        if wave is None or spare is None:
+            _stop(self, "solo_dialog_bar_unread",
+                  f"周本：点单人挑战后弹出「无法获取奖励」，顶栏的波片没读全（波片 {wave}，备用 {spare}），"
+                  f"不点确认，停下。整屏读到 {text[:400]}")
+        self.log_info(f"周本：点单人挑战后弹出「无法获取奖励」，顶栏读到波片 {wave}/240，备用 {spare}")
+        if wave + spare < _CLAIM_COST:
+            self.log_info(f"结晶波片不足，取消并跳过本次周本（单人挑战后的提醒框：波片 {wave} + 备用 {spare}，"
+                          f"不够领一次的 {_CLAIM_COST}）")
+            _shot(self, "nowave_dialog")
+            self.click_dialog_left_button()
+            self.sleep(1)
+            _skip_short(self)
+        why = (f"周本：点单人挑战后游戏提醒「无法获取奖励」（波片连备用都不够才会提醒），顶栏却读到波片 {wave} + "
+               f"备用 {spare} 够领一次，读数和游戏对不上，不点确认，取消并停下。整屏读到 {text[:400]}")
+        _shot(self, "solo_dialog_contradicts")
+        self.click_dialog_left_button()
+        self.sleep(1)
+        self.log_error(why, notify=True)
+        _end_failed(self, why)
+
+    # -- 强敌经图鉴进本时按配置的 Boss Level 选等级 ------------------------------
+    def boss_challenge_level(self):
+        level = str(self.config.get("Boss Level", "80"))
+        kind, text = None, ""
+        for n in range(_LEVEL_PAGE_LOOKS):
+            if n:
+                self.sleep(1)
+            text = _screen_text(self)
+            if "推荐等级" in text or "单人挑战" in text:
+                kind = "level"
+                break
+            if self.find_one("team_start_challenge"):
+                kind = "team"
+                break
+        if kind != "level":
+            what = "队伍界面（没有选等级页）" if kind == "team" else "认不出的画面"
+            self.log_info(f"{BOSS_LEVEL_LINE}前往后是{what}，不选等级，按游戏记住的等级进（设置 Lv.{level}）。"
+                          f"整屏读到 {text[:400]}")
+            return
+        try:
+            listed = " ".join(str(b) for b in (self.ocr(box=self.box_of_screen(0.030, 0.113, 0.323, 0.660)) or []))
+        except Exception as exc:  # noqa: BLE001
+            listed = f"读不出（{exc!r}）"
+        try:
+            pick_level(self)
+        except Exception as exc:  # noqa: BLE001
+            self.log_info(f"{BOSS_LEVEL_LINE}选等级页上没找到 Lv.{level}（{exc}），按游戏记住的等级进。读到 {listed[:300]}")
+        else:
+            self.log_info(f"{BOSS_LEVEL_LINE}选等级页点了 Lv.{level}。读到 {listed[:300]}")
+        self.sleep(1)
+        if solo_challenge is not None:
+            solo_challenge(self)
+        else:
+            self.click(0.880, 0.911, after_sleep=2)
+
+    @override(FarmEchoTask, "click_team_challenge", contract="FarmEchoTask.click_team_challenge")
+    def click_team_challenge(self):
+        # 把上游的「点开启挑战＋盲点确认」拆开：先确保单人挑战接住，开启挑战后若出未知框则停机不点。
+        if self.config.get("Teleport to Boss") == "Boss Challenge" and getattr(self, "_ark_boss_teleport", False):
+            boss_challenge_level(self)
+        _confirm_solo(self)
+        try:
+            self.wait_click_feature("team_start_challenge", raise_if_not_found=True,
+                                    click_after_delay=0.5, after_sleep=1)
+        except Exception:
+            seen = []
+            try:
+                seen = self.ocr(box=self.box_of_screen(0.0, 0.0, 1.0, 1.0)) or []
+            except Exception:
+                pass
+            try:
+                self.screenshot("no_start_btn")
+                self.log_info(f"找不到开启挑战，整屏读到: {seen}")
+            except Exception:
+                pass
+            raise
+        dialog = None
+        for n in range(_CHALLENGE_LOOKS):
+            if n:
+                self.sleep(1)
+            after = self.ocr(box=self.box_of_screen(0.20, 0.35, 0.80, 0.60)) or []
+            if after or not n:
+                self.log_info(f"开启挑战后读到（第 {n + 1} 次）: {after}")
+            dialog = self.find_one(_CONFIRM_BTNS, horizontal_variance=0.1, vertical_variance=0.1)
+            if dialog is None and self.in_team_and_world():
+                break
+        if dialog is not None:
+            _stop(self, "challenge_dialog_unknown",
+                  f"开启挑战后弹出认不出的对话框，不点确认，停下。整屏读到 {_screen_text(self)[:600]}")
+
+    # -- 体力读数：数/数读不到返回 -1（绝不当成 0 导致只花 60 停刷） ---------------
+    @override(BaseWWTask, "get_stamina", contract="BaseWWTask.get_stamina")
+    def get_stamina(self):
+        in_dialog = sys._getframe(1).f_code.co_name == "use_stamina"
+        got = _read_stamina(self, in_dialog)
+        current, back_up = got if got else (-1, -1)
+        self.info_set("current_stamina", current)
+        self.info_set("back_up_stamina", back_up)
+        return current, back_up, (current + back_up if got else -1)
+
+    # -- 无音区结算页留一张截图，供日报与复盘查验掉落 -----------------------------
+    tacet_stamina = TacetTask.use_stamina
+
+    @override(TacetTask, "use_stamina")
+    def use_stamina(self, *a, **kw):
+        can_continue, used = tacet_stamina(self, *a, **kw)
+        if not can_continue:
+            try:
+                self.screenshot("tacet_drops")
+            except Exception:
+                pass
+        return can_continue, used
+
+    # -- 日常：把附加任务（含周本与聚落）提前到刷体力之前，且一趟只跑一次 ---------
+    farm_called = {"ran": False}
+    daily_run = DailyTask.run
+
+    @override(DailyTask, "run")
+    def daily(self):
+        self._ark_additional_ran = False
+        self._ark_kicked = False
+        farm_called["ran"] = False
+        return daily_run(self)
+
+    open_daily = DailyTask.open_daily
+
+    @override(DailyTask, "open_daily")
+    def open_daily_first(self):
+        if not getattr(self, "_ark_additional_ran", False):
+            try:
+                self.run_additional_tasks()
+            except TaskDisabledException:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self.log_error(f"附加任务出错，不拖垮当趟日常: {exc}", exception=exc)
+                try:
+                    self.screenshot("additional_tasks_error")
+                except Exception:
+                    pass
+        got = open_daily(self)
+        self._ark_daily_read = got
+        return got
+
+    run_additional = DailyTask.run_additional_tasks
+
+    @override(DailyTask, "run_additional_tasks")
+    def run_additional_tasks(self):
+        # Upstream calls this as the last statement of run(). We call it early, from
+        # open_daily; this makes their trailing call a no-op instead of a second run.
+        if getattr(self, "_ark_additional_ran", False):
+            return None
+        self._ark_additional_ran = True
+        return run_additional(self)
+
+    # -- 刷体力钩子：禁用标记生效时不花波片；培养目标标记在时专刷强敌；默认刷到空 --
+    def _farm_hook(cls, name):
+        original = getattr(cls, name)
+
+        def hooked(self, *a, **kw):
+            if os.path.exists(NO_STAMINA_FLAG):
+                farm_called["ran"] = True
+                self.log_info("刷体力已禁用（标记文件在），这一趟不花波片")
+                return None
+            farm_called["ran"] = True
+            kw.pop("daily", None)
+            kw.pop("used_stamina", None)
+            if cls is TacetTask and os.path.exists(BOSS_MATERIAL_FILE):
+                try:
+                    got = _boss_material(self)
+                    self.log_info(f"{BOSS_LINE}这趟结束（{got}），无音区不刷（标记文件在）")
+                except TaskDisabledException:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    self.log_error(f"{BOSS_LINE}出错，剩下的体力不刷（无音区关着）: {exc}", exception=exc)
+                    try:
+                        self.ensure_main(time_out=180)
+                    except Exception:  # noqa: BLE001
+                        pass
+                return None
+            return original(self, *a, **kw)
+
+        override(cls, name)(hooked)
+
+    _farm_hook(TacetTask, "farm_tacet")
+    _farm_hook(ForgeryTask, "farm_forgery")
+    _farm_hook(SimulationTask, "farm_simulation")
+
+    # -- 活跃度总分读取：用 _read_points 取代上游误读碎片与 >100 截断 -------------
+    @override(DailyTask, "get_total_daily_points", contract="DailyTask.get_total_daily_points")
+    def get_total_daily_points(self):
+        points = _read_points(self)
+        if points is None:
+            points = 0
+        self.info_set('total daily points', points)
+        return points
+
+    # -- 领活跃奖励前按「刷到空」补刷体力，再走 5 档宝箱逐档核对 ------------------
+    claim_daily = getattr(DailyTask, "claim_daily", None)
+    claim_sig_ok = callable(claim_daily) and not _sig_mismatch(claim_daily, lambda self: None)
+    claim_contract_err = _probe_contract_hooks(DailyTask, "DailyTask.claim_daily") if claim_sig_ok else ""
+    if claim_contract_err:
+        _skipped.append({"what": "DailyTask.claim_daily（活跃奖励逐档领、领完核对）", "why": claim_contract_err})
+
+    @override(DailyTask, "claim_daily")
+    def claim_daily_after_farm(self):
+        if not farm_called["ran"]:
+            used, ready = getattr(self, "_ark_daily_read", None) or ("?", "?")
+            self.log_info(f"上游这趟不刷体力（已用 {used}/180，活跃度满 {ready}），"
+                          f"按「刷到空」把剩下的体力刷掉")
+            try:
+                target = self.config.get('Which to Farm', self.support_tasks[0])
+                if target == self.support_tasks[0]:
+                    self.get_task_by_class(TacetTask).farm_tacet(config=self.config)
+                elif target == self.support_tasks[1]:
+                    self.get_task_by_class(ForgeryTask).farm_forgery(config=self.config)
+                else:
+                    self.get_task_by_class(SimulationTask).farm_simulation(config=self.config)
+                self.sleep(4)
+            except TaskDisabledException:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self.log_error(f"补刷体力出错，照常领日常奖励: {exc}", exception=exc)
+                _say_if_kicked(self, "补刷体力出错时，")
+                try:
+                    self.screenshot("leftover_farm_error")
+                    self.ensure_main(time_out=180)
+                except Exception:
+                    pass
+        if not claim_contract_err:
+            return _claim_daily_checked(self)
+        self.log_info(f"{DAILY_UNCHECKED}{claim_contract_err}，照上游点 100 档")
+        return claim_daily(self)

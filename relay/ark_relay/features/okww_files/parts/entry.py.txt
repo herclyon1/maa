@@ -1,0 +1,128 @@
+# -- 命令行 `-t N -e` 待启动登记（防止 ok-script 把命令行带起的日常误判取消） ------
+PARAM_START = "命令行带起的任务登记成待启动"
+
+
+def param_task_pending(controller, task, onetime_tasks):
+    """把命令行下标对应的任务对象登记进 controller._pending，避免启动期间被误当取消。"""
+    if isinstance(task, bool) or not isinstance(task, int):
+        return None
+    state = getattr(controller, "_pending", None)
+    if not (isinstance(state, tuple) and len(state) == 2):
+        return None
+    lock, tasks = state
+    obj = onetime_tasks[task]
+    with lock:
+        if obj not in tasks:
+            tasks.append(obj)
+    return obj
+
+
+def _install_param_start():
+    from ok import Logger, og
+    from ok.core.start_controller import StartController
+
+    log = Logger.get_logger("ark_overrides")
+    if not isinstance(inspect.getattr_static(StartController, "_pending", None), property):
+        return          # 旧版没有 _pending 列表，不会误吞命令行任务
+    label = "StartController._do_start"
+    upstream = getattr(StartController, "_do_start", None)
+    if upstream is None:
+        _skipped.append({"what": f"{label}（{PARAM_START}）", "why": "上游没有这个方法了（改名或删了）"})
+        return
+
+    def _do_start(self, task=None, exit_after=False):
+        obj = None
+        try:
+            obj = param_task_pending(self, task, og.executor.onetime_tasks)
+            if obj is not None:
+                log.info(f"ark: {PARAM_START} {obj}")
+        except Exception as e:  # noqa: BLE001 - 非法下标交由上游原逻辑报错
+            log.info(f"ark: {PARAM_START}没做成：{e!r}")
+        try:
+            return upstream(self, task, exit_after)
+        finally:
+            if obj is not None:
+                try:
+                    self._discard_pending(obj)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    if why := _sig_mismatch(upstream, _do_start):
+        _skipped.append({"what": f"{label}（{PARAM_START}）", "why": why})
+        return
+    StartController._do_start = _do_start
+    _applied.append(label)
+
+
+def _current_overlay_sha() -> str:
+    """计算当前生效 ark_overrides.py 文件字节的 SHA-256 前 16 位，供中继校验报告新鲜度（#208）。"""
+    src_file = globals().get("__file__")
+    if src_file:
+        try:
+            p = pathlib.Path(src_file)
+            if p.is_file():
+                return hashlib.sha256(p.read_bytes()).hexdigest()[:16]
+        except OSError:
+            pass
+    return str(globals().get("_OVERLAY_SHA_OVERRIDE") or "")
+
+
+def _write_report(error=""):
+    """原子写出覆盖层启动报告（含 overlay_sha 与 written_ts），同目录临时文件 fsync 后替换。"""
+    if os.name != "nt":
+        return          # Mac 单测 exec 本文件时不写 Windows 报告路径
+    target = pathlib.Path(REPORT)
+    # 兼容测试把 os 替换成 SimpleNamespace(name="nt")：缺文件操作时回退加载期捕获的真 os 模块。
+    fdopen = getattr(os, "fdopen", _OS.fdopen)
+    fsync = getattr(os, "fsync", _OS.fsync)
+    replace = getattr(os, "replace", _OS.replace)
+    payload = json.dumps(
+        {
+            "applied": _applied,
+            "skipped": _skipped,
+            "adapted": _adapted,
+            "error": error,
+            "overlay_sha": _current_overlay_sha(),
+            "written_ts": round(time.time(), 3),
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    tmp = None
+    try:
+        fd, name = tempfile.mkstemp(dir=target.parent, prefix=target.name + ".", suffix=".tmp")
+        tmp = pathlib.Path(name)
+        with fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            fsync(fh.fileno())
+        for attempt in range(6):
+            try:
+                replace(tmp, target)
+                break
+            except PermissionError:
+                if attempt == 5:
+                    raise
+                time.sleep(0.01)
+    except OSError:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+# The launch-argument hook (-krqlv=hd) 已由 OK-WW 原生内置，此处仅按顺序执行覆盖装配。
+try:
+    _install_param_start()
+except Exception:  # noqa: BLE001 - 绝不阻断 OK-WW 正常启动
+    _skipped.append({"what": f"StartController._do_start（{PARAM_START}）", "why": traceback.format_exc()[-300:]})
+try:
+    _install_hooks()
+    _install_teleport()
+    _install_nest()
+    _install_claim()
+    _install_battle_pass()
+except Exception:  # noqa: BLE001 - 绝不阻断 OK-WW 正常启动
+    _write_report(traceback.format_exc()[-800:])
+else:
+    _write_report()

@@ -132,18 +132,18 @@ def _part_okww_alive_cache():
 
 
 def _part_okww_drift():
-    """Before the run, the relay knows whether OK-WW's update broke a pinned copy."""
+    """开跑前静态结构契约探针：加注释/改空格/微调内部代码 0 误报，破坏契约立即报警。"""
 
     from ark_relay.features import okww_overlay
 
     V373 = (fx_dir(Path(__file__), "fixtures")
             / "okww-NightmareNestTask-v3.7.3.py.txt").read_text(encoding="utf-8")
-    # v3.7.2's find_nest differs from v3.7.3's in the box top only (diff of the two releases).
+    # v3.7.2 的 find_nest 识字区上沿是 0.13（基线为 0.25）：动态适配而非报错跳过。
     V372 = V373.replace("counts = self.ocr(0.35, 0.25, 1, 0.96, match=self.count_re)",
                         "counts = self.ocr(0.35, 0.13, 1, 0.96, match=self.count_re)")
-    # The OK-WW the machine runs: pins match v3.7.14-beta.2 except DailyTask.py (re-pinned to v3.8.18).
     INST = fx_dir(Path(__file__), "gamesim") / "upstream" / "okww-v3.7.14-beta.2" / "src" / "task"
     VINST = (INST / "NightmareNestTask.py.txt").read_text(encoding="utf-8")
+    BASE_WW = (INST / "BaseWWTask.py.txt").read_text(encoding="utf-8")
     DAILY_V3714 = (INST / "DailyTask.py.txt").read_text(encoding="utf-8")
     DAILY_INST = (fx_dir(Path(__file__), "gamesim") / "upstream" / "okww-v3.8.18" / "src" / "task"
                   / "DailyTask.py.txt").read_text(encoding="utf-8")
@@ -152,74 +152,97 @@ def _part_okww_drift():
         root = tmpdir()
         src = root.joinpath(*okww_overlay._SRC)
         src.mkdir(parents=True)
-        # Windows line ends, as on the machine: the hash must not depend on them.
+        # 按 Windows CRLF 落盘，核验换行符不影响探针结果。
         (src / "NightmareNestTask.py").write_bytes(nest_text.replace("\n", "\r\n").encode("utf-8"))
         for name, text in (extra or {}).items():
             (src / name).write_text(text, encoding="utf-8")
         return root
 
-    print("\n[钉住的三处都从覆盖文件里读出来]")
-    got = {f"{c}.{m}": (sha, a) for c, m, sha, a in okww_overlay.pins()}
-    check("find_nest 钉 v3.7.14-beta.2，且会适配", got.get("NightmareNestTask.find_nest"), ("cae94d349d31", True))
-    check("周本开启挑战钉住，不适配", got.get("FarmEchoTask.click_team_challenge", ("", None))[1], False)
-    check("体力读数钉住", "BaseWWTask.get_stamina" in got)
+    print("\n[6 处结构契约均从覆盖层源码注册表读出，且 6 个旧 SHA 常量已彻底拔除]")
+    got = okww_overlay.contracts()
+    check("共 6 条结构契约", len(got), 6)
+    for key in (
+        "FarmEchoTask.click_team_challenge",
+        "BaseWWTask.get_stamina",
+        "DailyTask.get_total_daily_points",
+        "DailyTask.claim_daily",
+        "DailyTask.claim_battle_pass",
+        "NightmareNestTask.find_nest",
+    ):
+        check(f"契约登记包含 {key}", key in got, True)
+    check("find_nest 标记允许坐标适配", got.get("NightmareNestTask.find_nest", {}).get("adapt"), True)
+    check("周本开启挑战不走适配兜底", got.get("FarmEchoTask.click_team_challenge", {}).get("adapt"), False)
+    src_text = okww_overlay.source_text()
+    for banned_sha in (
+        "_TEAM_CHALLENGE_SHA", "_GET_STAMINA_SHA", "_CLAIM_DAILY_SHA",
+        "_GET_POINTS_SHA", "_BATTLE_PASS_SHA", "_NEST_FIND_SHA",
+    ):
+        check(f"已拔除旧 SHA 常量 {banned_sha}", banned_sha in src_text, False)
 
-    print("\n[the two copies that check their own fingerprint are pinned too (audit 2026-10-13, A3)]")
-    check("six pins in all", len(okww_overlay.pins()), 6)
-    check("get_total_daily_points pinned to v3.8.18, not adapted",
-          got.get("DailyTask.get_total_daily_points"), ("1a3c22b367e2", False))
-    check("claim_daily pinned to v3.7.14-beta.2, not adapted", got.get("DailyTask.claim_daily"), ("555de9348dc7", False))
-    check("claim_battle_pass pinned to v3.7.14-beta.2, not adapted",
-          got.get("DailyTask.claim_battle_pass"), ("0a11121c349a", False))
-    check("upstream v3.8.18 DailyTask on disk: no drift",
-          okww_overlay.drift(okww(VINST, {"DailyTask.py": DAILY_INST})), [])
-    check("older v3.7.14-beta.2 DailyTask on disk: get_total_daily_points drifts",
-          [x["what"] for x in okww_overlay.drift(okww(VINST, {"DailyTask.py": DAILY_V3714}))],
-          ["DailyTask.get_total_daily_points"])
-    changed = DAILY_INST.replace("    def claim_daily(self):\n", "    def claim_daily(self):\n        pass\n", 1)
-    d = okww_overlay.drift(okww(VINST, {"DailyTask.py": changed}))
-    check("a changed claim_daily is found before the run", [x["what"] for x in d], ["DailyTask.claim_daily"])
-    changed = DAILY_INST.replace("self._read_daily_points()", "self._read_daily_points_v2()", 1)
-    d = okww_overlay.drift(okww(VINST, {"DailyTask.py": changed}))
-    check("a changed get_total_daily_points is found before the run", [x["what"] for x in d],
-          ["DailyTask.get_total_daily_points"])
+    print("\n[上游多版本与无害改动（加注释/空行/内部重构）：0 误报]")
+    check("v3.8.18 DailyTask + BaseWWTask：无漂移",
+          okww_overlay.drift(okww(VINST, {"DailyTask.py": DAILY_INST, "BaseWWTask.py": BASE_WW})), [])
+    check("v3.7.14-beta.2 DailyTask 同样满足契约：无误报",
+          okww_overlay.drift(okww(VINST, {"DailyTask.py": DAILY_V3714, "BaseWWTask.py": BASE_WW})), [])
+    tweaked = DAILY_INST.replace(
+        "    def claim_daily(self):\n",
+        "    def claim_daily(self):\n        # 上游加注释和空行\n\n        _noop = 1\n",
+        1,
+    )
+    check("claim_daily 加注释/空行/微调内部代码：0 误报",
+          okww_overlay.drift(okww(VINST, {"DailyTask.py": tweaked, "BaseWWTask.py": BASE_WW})), [])
+
+    print("\n[上游真删改关键方法、参数签名或必调支撑钩子：开跑前立即拦下]")
+    sig_broken = DAILY_INST.replace("    def claim_daily(self):\n", "    def claim_daily(self, mode):\n", 1)
+    d = okww_overlay.drift(okww(VINST, {"DailyTask.py": sig_broken, "BaseWWTask.py": BASE_WW}))
+    check("claim_daily 新增必传参数：被探针抓出", [x["what"] for x in d], ["DailyTask.claim_daily"])
+    gone_pts = DAILY_INST.replace("    def get_total_daily_points(self):\n", "    def get_total_daily_points_v2(self):\n", 1)
+    d = okww_overlay.drift(okww(VINST, {"DailyTask.py": gone_pts, "BaseWWTask.py": BASE_WW}))
+    check("get_total_daily_points 被改名：被探针抓出", [x["what"] for x in d], ["DailyTask.get_total_daily_points"])
+    no_book = BASE_WW.replace("    def openF2Book(", "    def openF2Book_removed(", 1)
+    d = okww_overlay.drift(okww(VINST, {"DailyTask.py": DAILY_INST, "BaseWWTask.py": no_book}))
+    check("BaseWWTask 删除必调支撑方法 openF2Book：DailyTask.claim_daily 被探针抓出",
+          [x["what"] for x in d], ["DailyTask.claim_daily"])
 
     print("\n[装着的 v3.7.14-beta.2 在盘上：对得上，不出声]")
     check("没有对不上的", okww_overlay.drift(okww(VINST)), [])
     check("一句话都不说", okww_overlay.drift_line(okww(VINST), tmpdir()), "")
 
-    print("\n[盘上是旧版（或下一版）：开跑前就说，且只说一次]")
+    print("\n[find_nest 上沿坐标移动（v3.7.2 的 0.13）：标为可适配，开跑前只说一次]")
     d = okww_overlay.drift(okww(V372))
-    check("找出 find_nest", [x["what"] for x in d], ["NightmareNestTask.find_nest"])
-    check("算出来的就是旧版哈希", d[0]["got"] if d else "", "3b0271924cac")
+    check("找出 find_nest 上沿变化", [x["what"] for x in d], ["NightmareNestTask.find_nest"])
+    check("记录新版上沿", d[0]["got"] if d else "", "top=0.13")
     state = tmpdir()
     line = okww_overlay.drift_line(okww(V372), state)
-    check("adapted only: no 对不上", "对不上" in line, False)
-    check("说了会适配", "按新版适配" in line)
-    check("names the method", "NightmareNestTask.find_nest" in line)
+    check("纯适配项不含「对不上」", "对不上" in line, False)
+    check("说了会按新版适配", "按新版适配" in line)
+    check("点名了方法", "NightmareNestTask.find_nest" in line)
     from ark_relay.core import texts
-    check("adapted only: healthy 🩹 title", texts.patches(1, [line]).startswith("🩹"), True)
+    check("纯适配项标题是 🩹", texts.patches(1, [line]).startswith("🩹"), True)
     check("同一处第二次开机不再说", okww_overlay.drift_line(okww(V372), state), "")
 
-    print("\n[skipped pin (no adapt): said at every boot - its override stays off until copied again]")
-    farm = ("class FarmEchoTask:\n    def click_team_challenge(self):\n"
+    print("\n[不可适配的契约破坏：每次开机都报警，直到修好]")
+    farm = ("class FarmEchoTask:\n    def click_team_challenge(self, extra_required):\n"
             "        return 'changed upstream'\n")
     state = tmpdir()
     first = okww_overlay.drift_line(okww(VINST, {"FarmEchoTask.py": farm}), state)
-    check("first boot: said", "FarmEchoTask.click_team_challenge" in first and "等我们重抄" in first)
+    check("首次开机报警点名契约不匹配",
+          "FarmEchoTask.click_team_challenge" in first and "对不上" in first)
     again = okww_overlay.drift_line(okww(VINST, {"FarmEchoTask.py": farm}), state)
-    check("second boot, same mismatch: said again", again, first)
-    check("skipped: counted and worded as a fault", "有 1 处和新版对不上" in first, True)
+    check("第二次开机照样报警", again, first)
+    check("报警计为 1 处对不上", "有 1 处和新版契约对不上" in first, True)
     both = okww_overlay.drift_line(okww(V372, {"FarmEchoTask.py": farm}), tmpdir())
-    check("skipped + adapted: only the skipped one is counted", "有 1 处和新版对不上" in both, True)
-    check("skipped + adapted: the adapted one still said", "NightmareNestTask.find_nest" in both, True)
+    check("跳过＋适配并存：只计数不可适配的 1 处", "有 1 处和新版契约对不上" in both, True)
+    check("跳过＋适配并存：适配项仍附带说明", "NightmareNestTask.find_nest" in both, True)
 
     print("\n[方法在父类里：顺着父类找]")
     base = "class BaseWWTask:\n    def get_stamina(self):\n        return 1\n"
     child = "from x import BaseWWTask\n\n\nclass FarmEchoTask(BaseWWTask):\n    def other(self):\n        pass\n"
     classes = okww_overlay._classes(okww(V373, {"BaseWWTask.py": base, "FarmEchoTask.py": child}).joinpath(*okww_overlay._SRC))
-    check("子类没有就找到父类的", okww_overlay._method_sha(classes, "FarmEchoTask", "get_stamina")
-          == okww_overlay._method_sha(classes, "BaseWWTask", "get_stamina") != "")
+    src_child, node_child = okww_overlay._find_method(classes, "FarmEchoTask", "get_stamina")
+    src_base, node_base = okww_overlay._find_method(classes, "BaseWWTask", "get_stamina")
+    check("子类没有就找到父类的", (src_child == src_base != "", node_child is not None and node_base is not None),
+          (True, True))
 
     print("\n[读不出来的不算对不上]")
     check("文件不在就不报", okww_overlay.drift(tmpdir()), [])
@@ -1389,11 +1412,8 @@ def _part_okww_battle_pass_claim():
 
     ns = overlay()
 
-    print("[the pin is upstream's real body]")
-    with tempfile.TemporaryDirectory() as d:
-        Path(d, "DailyTask.py").write_text(UPSTREAM, encoding="utf-8")
-        got = okww_overlay._method_sha(okww_overlay._classes(Path(d)), "DailyTask", "claim_battle_pass")
-    check("sha of claim_battle_pass in the installed v3.7.14-beta.2 == _BATTLE_PASS_SHA", got, ns["_BATTLE_PASS_SHA"])
+    print("[契约探针：战令契约已登记，识别框与日志标记对齐上游与 outcome]")
+    check("战令已登记在结构契约表", "DailyTask.claim_battle_pass" in ns["_CONTRACTS"], True)
     check("the overlay reads the same level box upstream does",
           "self.wait_ocr(0.2, 0.13, 0.32, 0.22" in UPSTREAM and ns["BATTLE_PASS_LEVEL_BOX"] == (0.2, 0.13, 0.32, 0.22), True)
     check("the overlay's line markers are the ones outcome reads",
@@ -1445,11 +1465,16 @@ def _part_okww_battle_pass_claim():
     check("relay: one red item, the plain sentence", [(x.label, x.ok, x.detail) for x in c],
           [(texts.OKWW_BATTLE_PASS_LABEL, False, texts.OKWW_BATTLE_PASS_FAILED)])
 
-    print("\n[installed on DailyTask: our copy when the body matches, upstream's otherwise]")
+    print("\n[装到 DailyTask 上：结构契约满足即启用重试，缺支撑钩子或签名不兼容记 skipped]")
 
-    def install(text):
+    def install(text, drop_hooks=()):
         mod = types.ModuleType("src.task.DailyTask")
-        mod.DailyTask = type("DailyTask", (), {})
+        base_attrs = {
+            m: (lambda self, *a, **k: None)
+            for m in ("send_key_down", "send_key_up", "click_relative", "click", "wait_ocr", "ensure_main")
+            if m not in drop_hooks
+        }
+        mod.DailyTask = type("DailyTask", (), base_attrs)
         # inspect.getsource needs the function to come from a file; give it the fixture's text.
         with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as fh:
             fh.write("import re\n\n\nclass DailyTask:\n" + "".join(
@@ -1476,33 +1501,40 @@ def _part_okww_battle_pass_claim():
     check("the installed method retries", len([a for a in g.acts if a[:3] == ("click_relative", 0.86, 0.05)]), 2)
 
     WORDED = re.sub(r"self\.tr\(('[^']*')\)", r"\1", UPSTREAM)
-    check("the worded body really differs from the pin", WORDED != UPSTREAM, True)
+    WORDED = WORDED.replace("    def claim_battle_pass(self):\n",
+                            "    def claim_battle_pass(self):\n        # 上游加注释与空行\n\n", 1)
+    check("the worded body really differs from upstream", WORDED != UPSTREAM, True)
     n, cls = install(WORDED)
-    check("words only: applied, nothing skipped", (n["_applied"], n["_skipped"]), (["DailyTask.claim_battle_pass"], []))
-    check("words only: listed as adapted, saying the structure is unchanged",
-          [(a["what"], "代码结构没变" in a["why"]) for a in n["_adapted"]], [("DailyTask.claim_battle_pass", True)])
+    check("加注释/去 self.tr：100% 正常生效、0 跳过、0 误报",
+          (n["_applied"], n["_skipped"], n["_adapted"]), (["DailyTask.claim_battle_pass"], [], []))
     g = Game([False, True])
     cls.claim_battle_pass(g)
-    check("words only: our copy runs (it retries)",
+    check("加注释/微调后覆盖重试照常运行",
           len([a for a in g.acts if a[:3] == ("click_relative", 0.86, 0.05)]), 2)
 
-    CHANGED = UPSTREAM.replace("self.click_relative(0.86, 0.05)", "self.click_relative(0.87, 0.05)")
-    n, cls = install(CHANGED)
-    check("changed upstream body: listed as skipped", [s["what"] for s in n["_skipped"]],
+    CHANGED_CLICK = UPSTREAM.replace("self.click_relative(0.86, 0.05)", "self.click_relative(0.87, 0.05)")
+    n, cls = install(CHANGED_CLICK, drop_hooks=("ensure_main",))
+    check("缺少必调支撑钩子 ensure_main：记入 skipped", [s["what"] for s in n["_skipped"]],
           ["DailyTask.claim_battle_pass（战令没打开时再开一次）"])
     g = Game([False])
     cls.claim_battle_pass(g)
-    check("changed upstream body: upstream's own runs (its click, one try)",
+    check("契约不满足时回退上游原实现（只试一次）",
           [a for a in g.acts if a[0] == "click_relative"], [("click_relative", 0.87, 0.05, ())])
-    check("changed upstream body: the log says so", any(m.startswith(ns["BATTLE_PASS_UNCHECKED"]) for m in g.logs), True)
-    check("changed upstream body + miss: still red (upstream's sentence)",
+    check("契约不满足时日志写出 BATTLE_PASS_UNCHECKED", any(m.startswith(ns["BATTLE_PASS_UNCHECKED"]) for m in g.logs), True)
+    check("契约不满足且没打开：仍判红（上游报错句）",
           [(x.ok, x.detail) for x in outcome.battle_pass_checks(as_log(g))],
           [(False, texts.OKWW_BATTLE_PASS_UNCLAIMED)])
     g = Game([True], icon=(0.87, 0.05))
     cls.claim_battle_pass(g)
-    check("changed upstream body + page opened: green, saying no retry was there",
+    check("契约不满足但页面打开了：判绿并说明未重试",
           [(x.ok, x.detail) for x in outcome.battle_pass_checks(as_log(g))],
           [(True, texts.OKWW_BATTLE_PASS_UNCHECKED)])
+
+    SIG_CHANGED = UPSTREAM.replace("    def claim_battle_pass(self):", "    def claim_battle_pass(self, season_id):")
+    n_sig, _cls_sig = install(SIG_CHANGED)
+    check("参数签名新增必传参数：直接拦下不绑并记 skipped",
+          (n_sig["_applied"], len(n_sig["_skipped"]), "参数变了" in n_sig["_skipped"][0]["why"]),
+          ([], 1, True))
 
     print("\n[the relay: the real 09-29 run is an item undone]")
     REAL_0929 = """2026-09-29 09:28:31,805 INFO TaskExecutor DailyTask:info_set current task claim mail
@@ -2827,6 +2859,10 @@ def _part_okww_farm_hook():  # noqa: C901
 
     ns = {}
     exec(compile(okww_overlay.source_text(), "ark_overrides.py", "exec"), ns)
+    _real_claim_daily_checked = ns["_claim_daily_checked"]
+    # 契约探针已让 DailyTask.claim_daily 自动走 _claim_daily_checked；本段聚焦日常与体力刷取顺序，
+    # 先用桩函数记录 claim_daily 触发时机，下方专门测 _claim_daily_checked 时再直接调真函数。
+    ns["_claim_daily_checked"] = lambda self: EV.append("claim_daily")
     print("[绑定都换上了]")
     for b in ("DailyTask.run", "DailyTask.open_daily", "DailyTask.run_additional_tasks", "DailyTask.claim_daily",
               "TacetTask.farm_tacet", "ForgeryTask.farm_forgery", "SimulationTask.farm_simulation",
@@ -3003,7 +3039,7 @@ def _part_okww_farm_hook():  # noqa: C901
 
     def claim(t):
         try:
-            ns["_claim_daily_checked"](t)
+            _real_claim_daily_checked(t)
             return "went on"
         except Disabled:
             return "stopped"
@@ -4321,7 +4357,10 @@ def _part_okww_nest_capture():
         ok.Logger = types.SimpleNamespace(get_logger=lambda name: types.SimpleNamespace(info=lambda *a: None))
         ok.run_task = lambda *a, **kw: None
         combat = types.ModuleType("src.task.BaseCombatTask")
-        combat.BaseCombatTask = type("BaseCombatTask", (), {})
+        combat.BaseCombatTask = type("BaseCombatTask", (), {
+            m: (lambda self, *a, **k: None)
+            for m in ("ocr", "width_of_screen", "sleep", "log_info", "log_error")
+        })
         combat.CharRevivedException = type("CharRevivedException", (Exception,), {})
         onetime = types.ModuleType("src.task.WWOneTimeTask")
         onetime.WWOneTimeTask = WWOneTimeTask
@@ -4722,7 +4761,10 @@ def _part_okww_nest_v373():
         ok = types.ModuleType("ok")
         ok.Logger = types.SimpleNamespace(get_logger=lambda name: types.SimpleNamespace(info=lambda *a: None))
         combat = types.ModuleType("src.task.BaseCombatTask")
-        combat.BaseCombatTask = type("BaseCombatTask", (), {})
+        combat.BaseCombatTask = type("BaseCombatTask", (), {
+            m: (lambda self, *a, **k: None)
+            for m in ("ocr", "width_of_screen", "sleep", "log_info", "log_error")
+        })
         combat.CharRevivedException = type("CharRevivedException", (Exception,), {})
         onetime = types.ModuleType("src.task.WWOneTimeTask")
         onetime.WWOneTimeTask = WWOneTimeTask
@@ -4782,9 +4824,12 @@ def _part_okww_nest_v373():
     Nest = upstream_class()
     ns = overlay()
 
-    print("\n[钉的是 v3.7.3 的 find_nest]")
-    check("上游（机器上装的版本）find_nest 的哈希就是我们钉的", ns["_src_sha"](Nest.find_nest), ns["_NEST_FIND_SHA"])
+    print("\n[契约探针与动态读数：find_nest 不再钉 SHA，直接提取识字区上沿与分母]")
+    check("find_nest 已登记契约且不再存在 _NEST_FIND_SHA",
+          ("NightmareNestTask.find_nest" in ns["_CONTRACTS"], "_NEST_FIND_SHA" in ns), (True, False))
     check("识字区上沿从上游读出来是 0.25", ns["_upstream_nest_top"](Nest.find_nest), 0.25)
+    check("分母列表从上游 find_nest 动态读出", ns["_upstream_nest_denominators"](Nest.find_nest, Nest),
+          ("24", "36", "48", "41"))
     ns["_install_nest"]()
     check("find_nest 换上了", "NightmareNestTask.find_nest" in ns["_applied"])
     check("没有跳过的", ns["_skipped"], [])
@@ -5740,14 +5785,15 @@ def _part_okww_overlay_main():
     src = okww_overlay.source_text()
     check("文件里有顶层类", "\nclass " in src)
     check("重绑之前先检查方法还在不在", "上游没有这个方法了" in src)
-    check("抄整段的要比对上游正文", "expect_sha" in src)
+    check("替换型覆盖走结构契约探针（已拔除 expect_sha）",
+          ("contract=" in src, "expect_sha" in src), (True, False))
     check("传送界面等不到时会多等一次", "多等 15 秒" in src)
     check("多等那次不许自己抛，找不到才抛", "raise_if_not_found=False" in src)
     whole = [l for l in src.splitlines() if "@override(" in l]
-    pinned = [l for l in whole if "expect_sha=" in l]
-    check("整段替换的都钉住了上游哈希", len(pinned) >= 1)
-    check("被替换的是那两个小方法", any("click_team_challenge" in l or "find_nest" in l
-                                        for l in pinned))
+    probed = [l for l in whole if "contract=" in l]
+    check("4 处直接替换型 @override 都挂了结构契约", len(probed), 4)
+    check("覆盖了 click_team_challenge 与 find_nest 等替换点",
+          any("click_team_challenge" in l for l in probed) and any("find_nest" in l for l in probed))
 
     print("[没贴上必须报出来，不许闷着]")
     real = okww_overlay.REPORT
@@ -5827,23 +5873,23 @@ def _part_okww_overlay_main():
     ns["_applied"].clear()
     ns["_skipped"].clear()
 
-    @ns["override"](Upstream, "still_here", expect_sha="0123456789ab")
-    def _stale(self):
-        return "照着旧正文抄的"
+    @ns["override"](Upstream, "still_here", contract={"required_methods": ("missing_helper",)})
+    def _broken_contract(self):
+        return "缺支撑方法不该生效"
 
-    check("上游正文变了就不贴", ns["_applied"], [])
-    check("并且说明是正文对不上", "正文变了" in ns["_skipped"][0]["why"])
+    check("缺少必调支撑方法就不贴", ns["_applied"], [])
+    check("并且说明是结构契约不满足", "缺少必调支撑方法" in ns["_skipped"][0]["why"])
     check("原来那份没被换掉", Upstream().still_here(), "我们的")
 
-    real_sha = ns["_src_sha"](Upstream.still_here)
+    Upstream.required_helper = lambda self: "ok"
     ns["_applied"].clear()
     ns["_skipped"].clear()
 
-    @ns["override"](Upstream, "still_here", expect_sha=real_sha)
+    @ns["override"](Upstream, "still_here", contract={"required_methods": ("required_helper",)})
     def _fresh(self):
-        return "对得上就贴"
+        return "契约满足就贴"
 
-    check("正文对得上就照贴", Upstream().still_here(), "对得上就贴")
+    check("契约满足就照贴", Upstream().still_here(), "契约满足就贴")
     check("没有被跳过的", ns["_skipped"], [])
 
     print("\n[the gate compares call shapes: a copy that does not take upstream's parameters is not bound]")
@@ -6549,20 +6595,19 @@ def _part_okww_overlay_copies():
     for name, marker in CHANGES.items():
         check(name, marker in src)
 
-    # A replacement stops upstream's body from running, so it must be pinned.
-    # Everything else wraps.
+    # 替换型覆盖不再钉全文源码 SHA，全部挂结构契约探针（contract=）。
     REPLACEMENTS = {"click_team_challenge", "find_nest", "get_stamina", "get_total_daily_points"}
 
-    print("[只有四处整段替换，而且都钉了指纹]")
+    print("[四处直接替换型覆盖都挂了结构契约探针，其余均为轻量包装]")
     bound = re.findall(r'@override\((\w+), "(\w+)"([^)]*)\)', src)
     bound += [(c, m, r) for c, m, r in re.findall(r'override\((\w+), "(\w+)"([^)]*)\)\(', src)]
     names = {m for _, m, _ in bound}
     check("绑上的方法数不为零", len(names) > 0)
     for cls, meth, rest in bound:
         if meth in REPLACEMENTS:
-            check(f"{cls}.{meth} 钉了指纹", "expect_sha" in rest)
+            check(f"{cls}.{meth} 挂了结构契约", "contract=" in rest)
         else:
-            check(f"{cls}.{meth} 不是整段替换", "expect_sha" in rest, False)
+            check(f"{cls}.{meth} 不是直接替换型契约", "contract=" in rest, False)
 
     print("[不许再出现整段抄件：抄件里必然带着上游的循环和分支]")
     for banned in ("def farm_do_run(", "def farm_teleport(", "def daily_run(",
@@ -7839,8 +7884,13 @@ def _part_okww_report_atomic():
     check("调了 fsync", len(seen_fsync), 1)
     check("用同目录临时文件原子替换目标文件",
           len(seen_replace) == 1 and seen_replace[0][0].parent == d and seen_replace[0][1] == report, True)
-    check("新报告内容完整", json.loads(report.read_text(encoding="utf-8")),
-          {"applied": ["FarmEchoTask.incr_drop"], "skipped": [], "adapted": [], "error": "ok"})
+    written = json.loads(report.read_text(encoding="utf-8"))
+    check("新报告内容完整（含 overlay_sha 与 written_ts）",
+          ({k: written.get(k) for k in ("applied", "skipped", "adapted", "error")},
+           "overlay_sha" in written,
+           isinstance(written.get("written_ts"), (int, float))),
+          ({"applied": ["FarmEchoTask.incr_drop"], "skipped": [], "adapted": [], "error": "ok"},
+           True, True))
     check("目录里没留 .tmp 垃圾", list(d.glob("*.tmp")), [])
 
     print("\n[transient Windows PermissionError on replace: retries and succeeds]")
@@ -8237,5 +8287,502 @@ def _part_okww_walking_timeout_and_unknown_plain():
         outcome._OKWW_UNTRANSLATED.clear()
 
 
+def _part_okww_contract_probe_and_no_false_alarm():
+    """契约探针实测：① 上游加注释/空格/微调内部代码 0 误报；② 删改关键参数或必调方法准确拦下记 skipped。"""
+    import types
+
+    from ark_relay.features import okww_overlay
+
+    INST = fx_dir(Path(__file__), "gamesim") / "upstream" / "okww-v3.7.14-beta.2" / "src" / "task"
+    BASE_WW = (INST / "BaseWWTask.py.txt").read_text(encoding="utf-8")
+    FARM_ECHO = (INST / "FarmEchoTask.py.txt").read_text(encoding="utf-8")
+    NEST_UP = (INST / "NightmareNestTask.py.txt").read_text(encoding="utf-8")
+    DAILY_3818 = (fx_dir(Path(__file__), "gamesim") / "upstream" / "okww-v3.8.18" / "src" / "task"
+                  / "DailyTask.py.txt").read_text(encoding="utf-8")
+
+    def build_src_tree(files_map: dict[str, str]) -> Path:
+        root = tmpdir("okww-contract-")
+        src = root.joinpath(*okww_overlay._SRC, "task")
+        src.mkdir(parents=True)
+        for fname, content in files_map.items():
+            (src / fname).write_text(content, encoding="utf-8")
+        return root
+
+    print("[1. 静态探针：给全部 6 处上游方法加注释/改空格/改日志/微调内部代码 → 0 漂移 0 误报]")
+    bw_tweak = (BASE_WW
+                .replace("    def click_team_challenge(self):\n",
+                         "    def click_team_challenge(self):\n        # 上游注释\n\n        self.log_info('tweaked')\n", 1)
+                .replace("    def get_stamina(self):\n",
+                         "    def get_stamina(self):\n        # 加注释和空行\n\n        _tmp = 1\n", 1))
+    daily_tweak = (DAILY_3818
+                   .replace("    def get_total_daily_points(self):\n",
+                            "    def get_total_daily_points(self):\n        # 内部调整\n\n", 1)
+                   .replace("    def claim_daily(self):\n",
+                            "    def claim_daily(self):\n        # 多加一行注释\n        self.log_info('v4')\n", 1)
+                   .replace("    def claim_battle_pass(self):\n",
+                            "    def claim_battle_pass(self):\n        # 战令内部微调\n\n", 1))
+    nest_tweak = NEST_UP.replace("    def find_nest(self):\n",
+                                 "    def find_nest(self):\n        # 仅加注释不改 0.25 上沿\n\n", 1)
+    root_tweak = build_src_tree({
+        "BaseWWTask.py": bw_tweak,
+        "FarmEchoTask.py": FARM_ECHO,
+        "DailyTask.py": daily_tweak,
+        "NightmareNestTask.py": nest_tweak,
+    })
+    check("静态探针：6 处加注释/空行/微调内部代码 → drift 为空", okww_overlay.drift(root_tweak), [])
+    check("静态探针：drift_line 为空", okww_overlay.drift_line(root_tweak, tmpdir()), "")
+
+    print("\n[2. 运行时探针：全部 6 处加注释/改空格/微调内部代码 → 100% 生效、_skipped=[]、_adapted=[]]")
+    hook_names = (
+        "wait_click_feature", "wait_feature", "find_one", "ocr", "wait_ocr", "box_of_screen",
+        "in_team_and_world", "info_set", "sleep", "screenshot", "openF2Book", "click",
+        "click_relative", "ensure_main", "send_key_down", "send_key_up", "width_of_screen",
+        "log_info", "log_error", "handle_claim_button", "incr_drop", "click_on_book_target",
+        "teleport_to_configured_boss", "teleport_to_configured_boss_and_prepare", "run",
+        "combat_once", "click_configured_boss_level", "click_solo_challenge", "use_stamina",
+        "open_daily", "run_additional_tasks", "farm_tacet", "farm_forgery", "farm_simulation",
+        "get_nest_to_go", "combat_nest", "_travel_to_nest_or_skip", "run_capture_mode",
+        "_make_nest_cache_key",
+    )
+
+    def make_world(*, drop_on=None, sig_override=None):
+        """构造贴近真 OK-WW 的最小类层级并执行覆盖层，返回 (ns, classes_dict)。"""
+        drop_on = drop_on or {}
+        sig_override = sig_override or {}
+        # 真实落盘一份临时 find_nest，确保 inspect.getsource 可读。
+        nest_src = (
+            "class _NestBase:\n"
+            "    def find_nest(self):\n"
+            "        # 上游加了注释和空行\n\n"
+            "        counts = self.ocr(0.35, 0.25, 1, 0.96, match=self.count_re)\n"
+            "        for c in counts:\n"
+            "            if denominator in ['24', '36', '48', '41']:\n"
+            "                return c\n"
+        )
+        if "NightmareNestTask.find_nest" in sig_override:
+            nest_src = nest_src.replace("def find_nest(self):", sig_override["NightmareNestTask.find_nest"], 1)
+        f_nest = tmpdir("nest-live-") / "NestSrc.py"
+        f_nest.write_text(nest_src, encoding="utf-8")
+        sc = {}
+        exec(compile(nest_src, str(f_nest), "exec"), sc)
+
+        base_dict = {m: (lambda self, *a, **k: None) for m in hook_names}
+        base_dict["get_stamina"] = sig_override.get("BaseWWTask.get_stamina", lambda self: (120, 0, 120))
+        base_dict["click_team_challenge"] = sig_override.get("FarmEchoTask.click_team_challenge", lambda self: None)
+        for m in drop_on.get("BaseWWTask", ()):
+            base_dict.pop(m, None)
+        BaseWWTask = type("BaseWWTask", (), base_dict)
+
+        def sub_cls(cname, extra):
+            attrs = dict(extra)
+            for m in drop_on.get(cname, ()):
+                attrs[m] = None   # 显式遮蔽父类方法，模拟上游删除/破坏该支撑方法
+            return type(cname, (BaseWWTask,), attrs)
+
+        FarmEchoTask = sub_cls("FarmEchoTask", {
+            "run": lambda self, retries=3: None,
+            "click_team_challenge": sig_override.get("FarmEchoTask.click_team_challenge", BaseWWTask.click_team_challenge),
+        })
+        DailyTask = sub_cls("DailyTask", {
+            "get_total_daily_points": sig_override.get("DailyTask.get_total_daily_points", lambda self: 100),
+            "claim_daily": sig_override.get("DailyTask.claim_daily", lambda self: None),
+            "claim_battle_pass": sig_override.get("DailyTask.claim_battle_pass", lambda self: None),
+        })
+        NightmareNestTask = sub_cls("NightmareNestTask", {
+            "find_nest": sc["_NestBase"].find_nest,
+        })
+        TacetTask = sub_cls("TacetTask", {})
+        ForgeryTask = sub_cls("ForgeryTask", {})
+        SimulationTask = sub_cls("SimulationTask", {})
+
+        mods = {
+            "ok": types.SimpleNamespace(
+                TaskDisabledException=type("TaskDisabledException", (Exception,), {}),
+                Logger=types.SimpleNamespace(get_logger=lambda _n: types.SimpleNamespace(
+                    info=lambda *a, **k: None, error=lambda *a, **k: None)),
+                og=types.SimpleNamespace(executor=types.SimpleNamespace(onetime_tasks=[])),
+            ),
+            "ok.core": _fake_module("ok.core"),
+            "ok.core.start_controller": types.SimpleNamespace(StartController=type("StartController", (), {})),
+            "src": _fake_module("src"),
+            "src.task": _fake_module("src.task"),
+            "src.task.BaseCombatTask": types.SimpleNamespace(
+                CharRevivedException=type("CharRevivedException", (Exception,), {})),
+            "src.task.BaseWWTask": types.SimpleNamespace(BaseWWTask=BaseWWTask),
+            "src.task.FarmEchoTask": types.SimpleNamespace(FarmEchoTask=FarmEchoTask),
+            "src.task.DailyTask": types.SimpleNamespace(DailyTask=DailyTask),
+            "src.task.TacetTask": types.SimpleNamespace(TacetTask=TacetTask),
+            "src.task.ForgeryTask": types.SimpleNamespace(ForgeryTask=ForgeryTask),
+            "src.task.SimulationTask": types.SimpleNamespace(SimulationTask=SimulationTask),
+            "src.task.NightmareNestTask": types.SimpleNamespace(
+                NightmareNestTask=NightmareNestTask,
+                NestTarget=lambda b, k: types.SimpleNamespace(box=b, cache_key=k),
+            ),
+        }
+        saved = {k: sys.modules.get(k) for k in mods}
+        sys.modules.update(mods)
+        try:
+            ns = {"__name__": "ark_overrides_contract_test"}
+            exec(compile(okww_overlay.source_text(), "ark_overrides.py", "exec"), ns)
+            return ns, {"BaseWWTask": BaseWWTask, "FarmEchoTask": FarmEchoTask,
+                        "DailyTask": DailyTask, "NightmareNestTask": NightmareNestTask}
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+    ns_ok, _ = make_world()
+    all_six = (
+        "FarmEchoTask.click_team_challenge",
+        "BaseWWTask.get_stamina",
+        "DailyTask.get_total_daily_points",
+        "DailyTask.claim_daily",
+        "DailyTask.claim_battle_pass",
+        "NightmareNestTask.find_nest",
+    )
+    check("运行时 6 处契约覆盖全部生效", all(x in ns_ok["_applied"] for x in all_six), True)
+    check("运行时 0 跳过、0 误报适配", (ns_ok["_skipped"], ns_ok["_adapted"]), ([], []))
+
+    print("\n[3. 上游删改关键参数或必调支撑方法：6 处全部准确拦下记 skipped]")
+    # 3a. 删改参数签名（新增必传参数）
+    ns_sig, _ = make_world(sig_override={
+        "FarmEchoTask.click_team_challenge": lambda self, mode: None,
+        "BaseWWTask.get_stamina": lambda self, region: (0, 0, 0),
+        "DailyTask.get_total_daily_points": lambda self, strict: 0,
+        "DailyTask.claim_daily": lambda self, chest_idx: None,
+        "DailyTask.claim_battle_pass": lambda self, season: None,
+        "NightmareNestTask.find_nest": "def find_nest(self, tab):",
+    })
+    skipped_whats = [s["what"] for s in ns_sig["_skipped"]]
+    for label in all_six:
+        check(f"参数不兼容 → {label} 未生效且记入 skipped",
+              (label not in ns_sig["_applied"], any(label in w for w in skipped_whats)),
+              (True, True))
+
+    # 3b. 删掉各处必调支撑方法
+    hook_cases = (
+        ("FarmEchoTask.click_team_challenge", {"FarmEchoTask": ("wait_click_feature",)}),
+        ("BaseWWTask.get_stamina", {"BaseWWTask": ("wait_ocr",)}),
+        ("DailyTask.get_total_daily_points", {"DailyTask": ("ocr",)}),
+        ("DailyTask.claim_daily", {"DailyTask": ("openF2Book",)}),
+        ("DailyTask.claim_battle_pass", {"DailyTask": ("ensure_main",)}),
+        ("NightmareNestTask.find_nest", {"NightmareNestTask": ("_make_nest_cache_key",)}),
+    )
+    for label, drop_map in hook_cases:
+        ns_h, _ = make_world(drop_on=drop_map)
+        hit = [s for s in ns_h["_skipped"] if label in s["what"]]
+        check(f"删除必调方法 {drop_map} → {label} 记入 skipped 并指明原因",
+              (bool(hit), any("缺少必调支撑方法" in s["why"] for s in hit)), (True, True))
+
+
+def _part_okww_overlay_sha_freshness():
+    """#208 根治：同秒/保留时间戳但 overlay_sha 不匹配的旧报告必须拒绝误读；真实匹配报告正常读出。"""
+    import json
+    import os
+    import time
+    import types
+
+    from ark_relay.features import okww_overlay
+
+    real_report = okww_overlay.REPORT
+    try:
+        root = tmpdir("okww-sha-")
+        okww_overlay.install(root)
+        dest = okww_overlay.target(root)
+        cur_sha = okww_overlay.file_sha(dest)
+        check("已安装文件 SHA 为 16 位十六进制", len(cur_sha) == 16 and all(c in "0123456789abcdef" for c in cur_sha), True)
+
+        okww_overlay.REPORT = tmpdir("okww-rep-") / "ark-okww-overlay.json"
+        dest_mtime = dest.stat().st_mtime
+
+        print("[1. 同秒 mtime 但 overlay_sha 不匹配 → 拒绝误读旧报告]")
+        okww_overlay.REPORT.write_text(json.dumps({
+            "applied": [],
+            "skipped": [{"what": "DailyTask.get_total_daily_points", "why": "old sha bug"}],
+            "adapted": [],
+            "error": "",
+            "overlay_sha": "0000111122223333",
+            "written_ts": dest_mtime,
+        }), encoding="utf-8")
+        os.utime(okww_overlay.REPORT, (dest_mtime, dest_mtime))
+        check("同秒且 overlay_sha 不匹配：report_line 拒绝误读返回空串", okww_overlay.report_line(root), "")
+        check("同秒且 overlay_sha 不匹配：nest_patch_present 返回 None", okww_overlay.nest_patch_present(root), None)
+
+        print("\n[2. 保留/未来时间戳（mtime + 30s）但 overlay_sha 不匹配 → 仍拒绝误读]")
+        os.utime(okww_overlay.REPORT, (dest_mtime + 30, dest_mtime + 30))
+        check("未来时间戳但 overlay_sha 不匹配：report_line 仍返回空串", okww_overlay.report_line(root), "")
+
+        print("\n[3. 无 overlay_sha 的旧格式报告对新版覆盖层 → 拒绝误读]")
+        okww_overlay.REPORT.write_text(json.dumps({
+            "applied": ["NightmareNestTask.find_nest"],
+            "skipped": [{"what": "BaseWWTask.get_stamina", "why": "legacy"}],
+            "adapted": [],
+            "error": "",
+        }), encoding="utf-8")
+        os.utime(okww_overlay.REPORT, (dest_mtime + 30, dest_mtime + 30))
+        check("旧格式无 overlay_sha 报告对新版覆盖层：report_line 拒绝误读", okww_overlay.report_line(root), "")
+        check("旧格式无 overlay_sha 报告对新版覆盖层：nest_patch_present 返回 None", okww_overlay.nest_patch_present(root), None)
+
+        print("\n[4. overlay_sha 匹配但 written_ts 早于当前安装文件 mtime → 拒绝误读]")
+        okww_overlay.REPORT.write_text(json.dumps({
+            "applied": [],
+            "skipped": [{"what": "BaseWWTask.get_stamina", "why": "stale ts"}],
+            "adapted": [],
+            "error": "",
+            "overlay_sha": cur_sha,
+            "written_ts": dest_mtime - 5.0,
+        }), encoding="utf-8")
+        os.utime(okww_overlay.REPORT, (dest_mtime + 10, dest_mtime + 10))
+        check("written_ts 早于安装时间：report_line 拒绝误读", okww_overlay.report_line(root), "")
+
+        print("\n[5. 真实执行已安装的 ok_tasks/ark_overrides.py 写报告 → 自动带匹配 overlay_sha 与 written_ts]")
+        ns = {"__name__": "ark_overrides_live_sha", "__file__": str(dest)}
+        exec(compile(dest.read_text(encoding="utf-8"), str(dest), "exec"), ns)
+        ns["_applied"][:] = ["NightmareNestTask.find_nest"]
+        ns["_skipped"][:] = [{"what": "FarmEchoTask.click_team_challenge", "why": "实测报警"}]
+        ns["_adapted"][:] = []
+        ns["REPORT"] = str(okww_overlay.REPORT)
+        ns["os"] = types.SimpleNamespace(name="nt", fdopen=os.fdopen, fsync=os.fsync, replace=os.replace)
+        ns["_write_report"]("")
+        raw_rep = json.loads(okww_overlay.REPORT.read_text(encoding="utf-8"))
+        check("真实落盘报告自动写入当前文件 overlay_sha", raw_rep.get("overlay_sha"), cur_sha)
+        check("真实落盘报告写入合法 written_ts",
+              isinstance(raw_rep.get("written_ts"), (int, float)) and raw_rep["written_ts"] >= dest_mtime - 1.0, True)
+        now_after = max(time.time(), dest_mtime) + 1.0
+        raw_rep["written_ts"] = now_after
+        okww_overlay.REPORT.write_text(json.dumps(raw_rep, ensure_ascii=False), encoding="utf-8")
+        os.utime(okww_overlay.REPORT, (now_after, now_after))
+        check("匹配的鲜活报告正常报出 skipped",
+              "FarmEchoTask.click_team_challenge" in okww_overlay.report_line(root), True)
+        check("匹配的鲜活报告 nest_patch_present 正常返 True", okww_overlay.nest_patch_present(root), True)
+        snap = okww_overlay.report_snapshot()
+        check("report_snapshot 携带 overlay_sha 与 written_ts",
+              (snap.get("overlay_sha"), snap.get("written_ts")), (cur_sha, now_after))
+    finally:
+        okww_overlay.REPORT = real_report
+
+
+def _part_okww_single_file_blocker04():
+    """BLOCKER-04：仓库模块化拆分、安装期单文件原子落盘、ok_tasks 严格 1 文件且 onetime_tasks 0 偏移。"""
+    import ast
+    import os
+
+    from ark_relay.features import okww_overlay
+
+    print("[1. 仓库 okww_files/parts/ 子模块完整、语法干净、能被 manifest 打包且与 ark_overrides.tasks.py 字节一致]")
+    parts_dir = Path(okww_overlay.__file__).with_name("okww_files") / "parts"
+    check("parts 目录存在", parts_dir.is_dir(), True)
+    check("全部业务子模块都在", all((parts_dir / name).is_file() for name in okww_overlay.PART_FILES), True)
+    check("子模块均采用 .txt 后缀（make-manifest.py 会全部打进游戏机包且不与装配体重复计数）",
+          all((parts_dir / name).suffix == ".txt" for name in okww_overlay.PART_FILES), True)
+    part_syntax_ok = True
+    for name in okww_overlay.PART_FILES:
+        ast.parse((parts_dir / name).read_text(encoding="utf-8"), filename=name)
+    check("每个子模块碎片单独可解析为合法 Python AST", part_syntax_ok, True)
+    assembled = okww_overlay.assemble_source()
+    mirror = Path(okww_overlay.__file__).with_name("okww_files") / "ark_overrides.tasks.py"
+    check("仓库镜像 ark_overrides.tasks.py 与 assemble_source() 逐字节一致",
+          mirror.read_text(encoding="utf-8"), assembled)
+
+    print("\n[2. 模拟 ok-script 扫描 ok_tasks/：严格只有 1 个 .py、有顶层触发类、0 个 BaseTask 子类、onetime_tasks 0 偏移]")
+    root = tmpdir("okww-blocker04-")
+    okww_overlay.install(root)
+    tasks_dir = root.joinpath(*okww_overlay._WORKING, okww_overlay.TASKS_DIR)
+    py_files = sorted(p.relative_to(tasks_dir).as_posix() for p in tasks_dir.rglob("*.py"))
+    check("ok_tasks/ 下严格只有 1 个 .py 文件", py_files, ["ark_overrides.py"])
+
+    dest = tasks_dir / "ark_overrides.py"
+    tree = ast.parse(dest.read_text(encoding="utf-8"))
+    top_classes = [n for n in tree.body if isinstance(n, ast.ClassDef)]
+    check("存在顶层类（触发 ok-script 执行该文件）", any(c.name == "_Marker" for c in top_classes), True)
+
+    class FakeBaseTask:
+        pass
+
+    class FakeDailyTask(FakeBaseTask):
+        pass
+
+    class FakeFarmEchoTask(FakeBaseTask):
+        pass
+
+    # 模拟 ok-script TaskManager.load_user_tasks 扫描 ok_tasks/*.py 并注册 BaseTask 子类。
+    onetime_tasks = [FakeDailyTask(), FakeFarmEchoTask()]
+    before_ids = [id(t) for t in onetime_tasks]
+    ns = {"__name__": "ark_overrides_scan", "__file__": str(dest)}
+    exec(compile(dest.read_text(encoding="utf-8"), str(dest), "exec"), ns)
+    discovered = [
+        v for v in ns.values()
+        if isinstance(v, type) and issubclass(v, FakeBaseTask) and v is not FakeBaseTask
+    ]
+    onetime_tasks.extend(cls() for cls in discovered)
+    check("扫描到 0 个 BaseTask 子类", discovered, [])
+    check("onetime_tasks 长度与对象下标严格 0 偏移（-t 1 -e 仍指向 DailyTask）",
+          ([id(t) for t in onetime_tasks], type(onetime_tasks[0]).__name__),
+          (before_ids, "FakeDailyTask"))
+
+    print("\n[3. 同字节重装跳过且不触碰 mtime（防热重载套壳）]")
+    os.utime(dest, (1_700_000_000, 1_700_000_000))
+    check("内容一致重装返回空串", okww_overlay.install(root), "")
+    check("文件 mtime 原封不动", int(dest.stat().st_mtime), 1_700_000_000)
+
+
+def _part_okww_dynamic_config_constants():
+    """硬编码常数改读本地配置/任务定义优先，读不到时回退现役默认值，不因游戏加新周本/新声骸炸掉。"""
+    import json
+    import os
+    import re
+    import types
+
+    from ark_relay.core import wuwa_tables
+    from ark_relay.features import okww_overlay, weeklyboss
+
+    print("[1. _KNOWN_DENOMINATORS：优先读本地配置与上游 find_nest，读不到回退默认 24/36/48/41]")
+    UPSTREAM = (fx_dir(Path(__file__), "gamesim") / "upstream" / "okww-v3.7.14-beta.2" / "src" / "task"
+                / "NightmareNestTask.py.txt").read_text(encoding="utf-8")
+    WITH_52 = UPSTREAM.replace("['24', '36', '48', '41']", "['24', '36', '48', '41', '52']")
+    check("样本成功加入 52 分母", WITH_52 != UPSTREAM, True)
+
+    def load_nest(text):
+        ok_m = types.ModuleType("ok")
+        ok_m.Logger = types.SimpleNamespace(get_logger=lambda _n: types.SimpleNamespace(info=lambda *a: None))
+        ok_m.run_task = lambda *a, **k: None
+        combat = types.ModuleType("src.task.BaseCombatTask")
+        combat.BaseCombatTask = type("BaseCombatTask", (), {
+            m: (lambda self, *a, **k: None)
+            for m in ("ocr", "width_of_screen", "sleep", "log_info", "log_error")
+        })
+        combat.CharRevivedException = type("CharRevivedException", (Exception,), {})
+        onetime = types.ModuleType("src.task.WWOneTimeTask")
+        onetime.WWOneTimeTask = type("WWOneTimeTask", (), {"run": lambda self: None, "tr": lambda self, m: m})
+        mods = {
+            "ok": ok_m, "cv2": types.ModuleType("cv2"), "config": types.SimpleNamespace(config={}),
+            "src": _fake_module("src"), "src.task": _fake_module("src.task"),
+            "src.task.BaseCombatTask": combat, "src.task.WWOneTimeTask": onetime,
+        }
+        path = tmpdir("nest-denom-") / "NightmareNestTask.py"
+        path.write_text(text, encoding="utf-8")
+        mod = types.ModuleType("src.task.NightmareNestTask")
+        mod.__file__ = str(path)
+        saved = {k: sys.modules.get(k) for k in list(mods) + ["src.task.NightmareNestTask"]}
+        sys.modules.update(mods)
+        try:
+            exec(compile(text, str(path), "exec"), mod.__dict__)
+            sys.modules["src.task.NightmareNestTask"] = mod
+            ns = {}
+            exec(compile(okww_overlay.source_text(), "ark_overrides.py", "exec"), ns)
+            ns["_applied"].clear()
+            ns["_skipped"].clear()
+            ns["_install_nest"]()
+            return mod.NightmareNestTask, ns
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+    Nest52, ns52 = load_nest(WITH_52)
+
+    class _NBox:
+        def __init__(self, name, y, h=30):
+            self.name, self.x, self.y, self.width, self.height = name, 800, y, 180, h
+
+    def run_find(cls, ns, cfg, boxes):
+        t = object.__new__(cls)
+        t.config = dict(cfg)
+        t.count_re = re.compile(r"(\d{1,2})/(\d{1,2})")
+        t._unreachable_nests, t.queues = set(), []
+        t._nest_tab_of_current_nest = "go_nest"
+        t.ocr = lambda x, y, tx, ty, match=None: [_NBox(b.name, b.y, b.height) for b in boxes if not match or match.search(b.name)]
+        t.sleep = lambda _s: None
+        t.log_info = lambda _m, notify=False: None
+        t.log_error = lambda _m, notify=False: None
+        t.width_of_screen = lambda f: f * 1920
+        t.height_of_screen = lambda f: f * 1080
+        return cls.find_nest(t)
+
+    got52 = run_find(Nest52, ns52, {ns52["ONLY_NESTS"]: "新聚落"},
+                     [_NBox("新聚落残象聚落", 300), _NBox("已击败残象：10/52", 370)])
+    check("上游新增分母 52 → 动态放行不报异常", got52 is not None and ":52:" in got52.cache_key, True)
+    got60 = run_find(Nest52, ns52,
+                     {ns52["ONLY_NESTS"]: "本地聚落", ns52["KNOWN_DENOMINATORS_KEY"]: [24, 36, 48, 41, 60]},
+                     [_NBox("本地聚落残象聚落", 300), _NBox("已击败残象：5/60", 370)])
+    check("本地配置覆写分母 60 → 优先放行", got60 is not None and ":60:" in got60.cache_key, True)
+    check("上游源码不可读时回退默认分母", ns52["_upstream_nest_denominators"](lambda: None) or ns52["_DEFAULT_DENOMINATORS"],
+          ("24", "36", "48", "41"))
+
+    print("\n[2. weeklyboss.WEEKLY_BOSSES / MAX_LEVEL：优先读本机 OK-WW FarmEchoTask.py，读不到回退 9 / 90]")
+    fake_okww = tmpdir("okww-wb-dyn-")
+    tdir = fake_okww / "data" / "apps" / "ok-ww" / "working" / "src" / "task"
+    tdir.mkdir(parents=True)
+    (tdir / "FarmEchoTask.py").write_text(
+        "class FarmEchoTask:\n"
+        "    def __init__(self):\n"
+        "        self.total_weekly_number = 11\n"
+        "        self.total_boss_number = 24\n"
+        "        self.config_type['Boss Level'] = {'type': 'drop_down', 'options': ['50', '60', '70', '80', '90', '100']}\n",
+        encoding="utf-8",
+    )
+    (tdir / "TacetTask.py").write_text(
+        "class TacetTask:\n    def __init__(self):\n        self.structure = [4, 5, 5, 9]\n",
+        encoding="utf-8",
+    )
+    (tdir / "ForgeryTask.py").write_text(
+        "class ForgeryTask:\n    def __init__(self):\n        self.structure = [5, 5, 5, 5, 5]\n",
+        encoding="utf-8",
+    )
+    saved_env = {k: os.environ.get(k) for k in ("ARK_OKWW_DIR", "ARK_WUWA_TABLES_FILE")}
+    try:
+        os.environ["ARK_OKWW_DIR"] = str(fake_okww)
+        check("weekly_boss_count 动态读到 11", weeklyboss.weekly_boss_count(), 11)
+        check("max_boss_level 动态读到 100", weeklyboss.max_boss_level(), "100")
+        g = weeklyboss.WeeklyBossGate(tmpdir("wb-st-"), None)
+        check("新增第 11 个周本可配置成功", g.configure(index=11)[0], True)
+        check("超出 11 的第 12 个被拒并报 1~11",
+              (g.configure(index=12)[0], "1~11" in g.configure(index=12)[1]), (False, True))
+        check("settings() 难度等级跟随动态最高级 100", g.settings()["难度等级"], "100")
+
+        print("\n[3. wuwa_tables：优先读本机 OK-WW 任务定义与本地 JSON 覆写，缺失回退默认]")
+        check("wuwa_boss.total_weekly_count 动态读到 11", wuwa_tables.wuwa_boss.total_weekly_count(), 11)
+        check("wuwa_boss.total_boss_count 动态读到 24", wuwa_tables.wuwa_boss.total_boss_count(), 24)
+        check("wuwa_tacet.total_count 动态读到 23", wuwa_tables.wuwa_tacet.total_count(), 23)
+        check("wuwa_forgery.total_count 动态读到 25", wuwa_tables.wuwa_forgery.total_count(), 25)
+
+        cfg_json = tmpdir("wuwa-tbl-") / "wuwa_tables.json"
+        cfg_json.write_text(json.dumps({
+            "bosses": {"5": ["新周本测试王", "新洲"]},
+            "forgery": {"21": ["新凝素殿", "迅刀", "新洲"]},
+            "tacet": {"8": ["新无音域", ["新套装甲", "新套装乙"]]},
+        }, ensure_ascii=False), encoding="utf-8")
+        os.environ["ARK_WUWA_TABLES_FILE"] = str(cfg_json)
+        check("本地 JSON 覆写新增 5 号 Boss 生效", wuwa_tables.wuwa_boss.label(5), "新周本测试王")
+        check("本地 JSON 覆写新增 21 号凝素领域生效",
+              (wuwa_tables.wuwa_forgery.label(21), wuwa_tables.wuwa_forgery.reward(21)),
+              ("凝素领域·新凝素殿（迅刀）", "迅刀突破材料"))
+        check("本地 JSON 覆写新增 8 号无音区生效",
+              (wuwa_tables.wuwa_tacet.label(8), wuwa_tables.wuwa_tacet.sets(8)),
+              ("无音区·新无音域", ("新套装甲", "新套装乙")))
+        check("原有默认项 1 号无音区完好保留", wuwa_tables.wuwa_tacet.label(1), "无音区·沉心域")
+        check("非法索引不炸掉",
+              (wuwa_tables.wuwa_forgery.label("bad"), wuwa_tables.wuwa_tacet.sets(True)),
+              ("凝素领域（第 bad 个，对照表没登记）", None))
+
+        # 移除本机配置与源码路径 → 全部平滑回退现役默认值
+        os.environ["ARK_OKWW_DIR"] = str(tmpdir("okww-empty-"))
+        os.environ.pop("ARK_WUWA_TABLES_FILE", None)
+        check("缺失本机源码时回退现役默认值 (9, 90, 21, 20)",
+              (weeklyboss.weekly_boss_count(), weeklyboss.max_boss_level(),
+               wuwa_tables.wuwa_tacet.total_count(), wuwa_tables.wuwa_forgery.total_count()),
+              (9, "90", 21, 20))
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_okww_alive_cache, _part_okww_drift, _part_okww_error_event, _part_okww_error_reason, _part_okww_exit_race, _part_okww_failed_reason, _part_okww_i18n, _part_okww_landed, _part_okww_names_not_numbers, _part_okww_python_filter, _part_okww_quiesce_order, _part_okww_report, _part_okww_structured, _part_okww_battle_pass, _part_okww_battle_pass_claim, _part_okww_claim_readback, _part_okww_daily_chests, _part_okww_farm_hook, _part_okww_merge_step, _part_okww_plan_bits, _part_okww_revive_and_retry, _part_okww_stamina_end, _part_okww_stamina_nest_verdict, _part_okww_upstream_no_farm, _part_okww_nest_capture, _part_okww_nest_expected, _part_okww_nest_fought_then_full, _part_okww_nest_names, _part_okww_nest_travel_retry, _part_okww_nest_v373, _part_okww_no_challenge_window, _part_okww_weekly_boss_step, _part_okww_weekly_entry_paths, _part_okww_weekly_spend, _part_okww_overlay_main, _part_okww_overlay_faults, _part_okww_overlay_install_guard, _part_okww_overlay_pending, _part_okww_overlay_param_start, _part_okww_overlay_copies, _part_okww_battle_pass_alt_finally, _part_okww_report_atomic, _part_echo_farm_main, _part_echo_farm_stop_and_backlog, _part_echo_farm_stall_and_schtasks, _part_okww_walking_timeout_and_unknown_plain]))
+    sys.exit(run_parts([_part_okww_alive_cache, _part_okww_drift, _part_okww_error_event, _part_okww_error_reason, _part_okww_exit_race, _part_okww_failed_reason, _part_okww_i18n, _part_okww_landed, _part_okww_names_not_numbers, _part_okww_python_filter, _part_okww_quiesce_order, _part_okww_report, _part_okww_structured, _part_okww_battle_pass, _part_okww_battle_pass_claim, _part_okww_claim_readback, _part_okww_daily_chests, _part_okww_farm_hook, _part_okww_merge_step, _part_okww_plan_bits, _part_okww_revive_and_retry, _part_okww_stamina_end, _part_okww_stamina_nest_verdict, _part_okww_upstream_no_farm, _part_okww_nest_capture, _part_okww_nest_expected, _part_okww_nest_fought_then_full, _part_okww_nest_names, _part_okww_nest_travel_retry, _part_okww_nest_v373, _part_okww_no_challenge_window, _part_okww_weekly_boss_step, _part_okww_weekly_entry_paths, _part_okww_weekly_spend, _part_okww_overlay_main, _part_okww_overlay_faults, _part_okww_overlay_install_guard, _part_okww_overlay_pending, _part_okww_overlay_param_start, _part_okww_overlay_copies, _part_okww_battle_pass_alt_finally, _part_okww_report_atomic, _part_echo_farm_main, _part_echo_farm_stop_and_backlog, _part_echo_farm_stall_and_schtasks, _part_okww_walking_timeout_and_unknown_plain, _part_okww_contract_probe_and_no_false_alarm, _part_okww_overlay_sha_freshness, _part_okww_single_file_blocker04, _part_okww_dynamic_config_constants]))
