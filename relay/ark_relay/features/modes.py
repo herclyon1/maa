@@ -283,12 +283,12 @@ def alarm_hold_info(state_dir: Path, now: datetime | None = None) -> dict | None
     try:
         raw = alarm_hold_raw(state_dir)
     except Exception as exc:
-        # 读盘失败必须 fail-closed 禁止误关机
+        # 读盘失败必须 fail-closed 禁止误关机（对外文案走纯白话中文，原始异常仅记日志）
         log.error("读取故障留机锁失败（%s: %s），转查内存级防误关标志并保守留机",
                   type(exc).__name__, exc, exc_info=True)
         return _memory_alarm_hold_info(state_dir, cur) or {
             "corrupt": True,
-            "reason": f"留机锁状态读取失败（{type(exc).__name__}）",
+            "reason": "留机锁状态暂时读不出",
         }
     if raw is None:
         return _memory_alarm_hold_info(state_dir, cur)
@@ -1024,11 +1024,24 @@ def add_receipt(state_dir, action: str, ok: bool, text: str, sent: "int | None" 
         atomic_write_text(p, json.dumps(items[-RECEIPTS_KEEP:], ensure_ascii=False))
 
 
+def unwritten_receipts(state_dir) -> list[dict]:
+    """返回本进程因磁盘回执读写失败暂存于内存 _UNWRITTEN 的回执列表（不碰磁盘）。"""
+    key = str(Path(state_dir))
+    return [dict(r) for d, r in list(_UNWRITTEN) if d == key]
+
+
 def receipts(state_dir) -> list[dict]:
     """读取手机指令回执列表（含本进程未落盘的内存兜底回执）；磁盘回执损坏时 fail-closed 显式抛错。"""
     p = Path(state_dir) / _RECEIPTS
     data = _read_receipts_file(p)
-    key = str(Path(state_dir))
-    return data + [r for d, r in _UNWRITTEN if d == key]
+    return data + unwritten_receipts(state_dir)
+
+
+def receipts_with_fallback(state_dir) -> list[dict]:
+    """优先读取磁盘回执并合并内存 _UNWRITTEN；若磁盘回执损坏或读不出，退回仅查内存 _UNWRITTEN（绝不覆写磁盘）。"""
+    try:
+        return receipts(state_dir)
+    except (OSError, ValueError):
+        return unwritten_receipts(state_dir)
 
 _sys.modules.setdefault(__name__ + ".modes", _sys.modules[__name__])

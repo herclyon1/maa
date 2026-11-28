@@ -270,10 +270,10 @@ def _forfeited(eng, shift: list[dict]) -> str:
     try:
         got = eng.state.store.get("marks", "shutdown_forfeit")
     except Exception as exc:
-        # 状态库损坏或读失败必须 fail-closed，严禁返回空放行关机
+        # 状态库损坏或读失败必须 fail-closed，严禁返回空放行关机（对外文案走纯白话中文，原始异常仅记日志）
         log.error("读取关机机会标记 shutdown_forfeit 失败（%s: %s），保守按已失去本次关机机会处理，禁止误关机",
                   type(exc).__name__, exc, exc_info=True)
-        return f"状态存储读取失败（{type(exc).__name__}），保守不关机"
+        return "状态记录暂时读不出，保守不关机"
     if q is None or not isinstance(got, dict) or got.get("shift") != _shift_tag(q):
         return ""
     return str(got.get("why") or "")
@@ -747,7 +747,7 @@ def _safe_debug_until(state_dir) -> str:
     try:
         return modes.debug_until(state_dir) or "未知"
     except Exception:  # noqa: BLE001 - 状态库异常时已由 debug_active 保守拦下
-        return "状态库读取失败"
+        return "状态记录暂时读不出"
 
 
 class ShutdownFSM(StateMachine):

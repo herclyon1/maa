@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 # ruff: noqa: PLC0415
+import contextlib
 import importlib.util
+import io
 import json
 import logging
 import os
+import shutil
 import sqlite3
 import sys
 import threading
@@ -1020,6 +1023,258 @@ def _part_prune_evidence_dir():
     check("不存在目录安全返回 0", prune_evidence_dir(ev / "no-such-dir")["removed"], 0)
 
 
+def _part_d1_signoff_regressions():
+    """⑥ 独立验收回归锁死：read_only 零写盘/555目录、texts.plain 全零违规、D-31 回到S0、符号链接防误删、坏回执 _UNWRITTEN。"""
+    from ark_relay import __main__ as cli_main
+    from ark_relay.core import engine as engine_mod, statestore, texts
+    from ark_relay.core.config import SERVER_TZ, Config
+    from ark_relay.core.statestore import StateCorruptError, StateStore, prune_evidence_dir
+    from ark_relay.features import modes, shutdown
+
+    print("[1. BLOCKER-1 (V4.3/V4.4): read_only=True 可写目录零 -shm/-wal ＋ chmod 555 目录干净读出]")
+    d_ro = tmpdir("ro-wal-clean-")
+    StateStore(d_ro).set("versions", "code", "wal-ro-clean")
+    before_names = sorted(p.name for p in d_ro.iterdir())
+    check("写完关闭后仅留 state.db 与 state.json（无残留副文件）", before_names, ["state.db", "state.json"])
+
+    statestore._LAST_GOOD.pop(str(d_ro / statestore.DB_FILE), None)
+    statestore._DB_INITIALIZED.discard(str(d_ro / statestore.DB_FILE))
+    val_writable = StateStore(d_ro, read_only=True).get("versions", "code")
+    after_writable = sorted(p.name for p in d_ro.iterdir())
+    check("V4.4 可写目录 read_only=True 读出原值且零生成 -shm/-wal",
+          (val_writable, after_writable), ("wal-ro-clean", before_names))
+
+    # V4.3: chmod 444 文件 + chmod 555 目录（清缓存后再只读打开，绝不误报 StateCorruptError）
+    if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() != 0:
+        for p in d_ro.iterdir():
+            p.chmod(0o444)
+        d_ro.chmod(0o555)
+        try:
+            statestore._LAST_GOOD.pop(str(d_ro / statestore.DB_FILE), None)
+            statestore._SWEPT.discard(str(d_ro))
+            statestore._DB_INITIALIZED.discard(str(d_ro / statestore.DB_FILE))
+            val_555 = StateStore(d_ro, read_only=True).get("versions", "code")
+            check("V4.3 chmod 555 目录 read_only=True 干净读出且不误报损坏", val_555, "wal-ro-clean")
+        finally:
+            d_ro.chmod(0o755)
+            for p in d_ro.iterdir():
+                p.chmod(0o644)
+
+        # V4.3b: chmod 555 目录且存在非空 -wal（有未合并提交帧）时，read_only=True 通过临时快照读出最新 WAL 提交且不碰原目录
+        d_live = tmpdir("ro-wal-live-src-")
+        StateStore(d_live).set("versions", "code", "base-v1")
+        live_conn = sqlite3.connect(str(d_live / statestore.DB_FILE), isolation_level=None)
+        d_snap = tmpdir("ro-wal-555-active-")
+        try:
+            live_conn.execute("PRAGMA journal_mode=WAL")
+            live_conn.execute("PRAGMA wal_autocheckpoint=0")
+            live_conn.execute("BEGIN IMMEDIATE")
+            live_conn.execute(
+                "INSERT OR REPLACE INTO kv(section, key, value, updated_at) VALUES ('versions', 'code', '\"wal-uncheckpointed\"', '2026-11-29T00:00:00+08:00')"
+            )
+            live_conn.execute("COMMIT")
+            shutil.copyfile(d_live / statestore.DB_FILE, d_snap / statestore.DB_FILE)
+            shutil.copyfile(d_live / (statestore.DB_FILE + "-wal"), d_snap / (statestore.DB_FILE + "-wal"))
+            d_snap_shm = tmpdir("ro-wal-555-shm-")
+            shutil.copyfile(d_live / statestore.DB_FILE, d_snap_shm / statestore.DB_FILE)
+            shutil.copyfile(d_live / (statestore.DB_FILE + "-wal"), d_snap_shm / (statestore.DB_FILE + "-wal"))
+            if (d_live / (statestore.DB_FILE + "-shm")).is_file():
+                shutil.copyfile(d_live / (statestore.DB_FILE + "-shm"), d_snap_shm / (statestore.DB_FILE + "-shm"))
+        finally:
+            live_conn.close()
+        snap_before = sorted(p.name for p in d_snap.iterdir())
+        for p in d_snap.iterdir():
+            p.chmod(0o444)
+        d_snap.chmod(0o555)
+        try:
+            statestore._LAST_GOOD.pop(str(d_snap / statestore.DB_FILE), None)
+            statestore._SWEPT.discard(str(d_snap))
+            val_wal_555 = StateStore(d_snap, read_only=True).get("versions", "code")
+            check("chmod 555 + 非空 -wal（无 -shm）：read_only=True 读到最新 WAL 提交且原目录零写盘",
+                  (val_wal_555, sorted(p.name for p in d_snap.iterdir())),
+                  ("wal-uncheckpointed", snap_before))
+        finally:
+            d_snap.chmod(0o755)
+            for p in d_snap.iterdir():
+                p.chmod(0o644)
+
+        snap_shm_before = sorted(p.name for p in d_snap_shm.iterdir())
+        for p in d_snap_shm.iterdir():
+            p.chmod(0o444)
+        d_snap_shm.chmod(0o555)
+        try:
+            statestore._LAST_GOOD.pop(str(d_snap_shm / statestore.DB_FILE), None)
+            statestore._SWEPT.discard(str(d_snap_shm))
+            val_shm_555 = StateStore(d_snap_shm, read_only=True).get("versions", "code")
+            check("chmod 555 + 非空 -wal + 只读 -shm：read_only=True 读到最新 WAL 提交且原目录零写盘",
+                  (val_shm_555, sorted(p.name for p in d_snap_shm.iterdir())),
+                  ("wal-uncheckpointed", snap_shm_before))
+        finally:
+            d_snap_shm.chmod(0o755)
+            for p in d_snap_shm.iterdir():
+                p.chmod(0o644)
+
+        # V4.3c: chmod 555 目录里真正损坏的 state.db 仍必须 fail-closed 抛 StateCorruptError 且不写 .corrupt-*
+        d_bad555 = tmpdir("ro-wal-bad-555-")
+        (d_bad555 / statestore.DB_FILE).write_bytes(b"NOT-A-VALID-SQLITE-HEADER")
+        (d_bad555 / statestore.DB_FILE).chmod(0o444)
+        d_bad555.chmod(0o555)
+        try:
+            bad555_err = ""
+            try:
+                StateStore(d_bad555, read_only=True).get("versions", "code")
+            except StateCorruptError as exc:
+                bad555_err = type(exc).__name__
+            check("chmod 555 真损坏 state.db 仍 fail-closed 抛 StateCorruptError 且不落盘副本",
+                  (bad555_err, sorted(p.name for p in d_bad555.iterdir())),
+                  ("StateCorruptError", [statestore.DB_FILE]))
+        finally:
+            d_bad555.chmod(0o755)
+            (d_bad555 / statestore.DB_FILE).chmod(0o644)
+
+    print("\n[2. BLOCKER-2 (V9.6/V12.2): 全部新增/修改对外文案过 texts.plain() == [] 人话闸门]")
+    d_bad_msg = tmpdir("plain-corrupt-")
+    (d_bad_msg / statestore.DB_FILE).write_bytes(b"BROKEN-DB")
+    now_p = datetime(2026, 11, 29, 22, 0, tzinfo=SERVER_TZ)
+    hold_corrupt = modes.alarm_hold_info(d_bad_msg, now_p) or {}
+    hold_reason = str(hold_corrupt.get("reason") or "")
+    check("modes.alarm_hold_info 损坏提示过 texts.plain()", (hold_reason, texts.plain(hold_reason)),
+          ("留机锁状态暂时读不出", []))
+    verdict_hold_reason = f"故障留机锁开着，先不关机：{hold_reason}"
+    check("ShutdownFSM alarm_hold Verdict.reason 过 texts.plain()", texts.plain(verdict_hold_reason), [])
+    check("alarm_hold_expired_body / alarm_early_shutdown_body 带损坏原因过 texts.plain()",
+          (texts.plain(texts.alarm_hold_expired_body(hold_reason, "08:45", True)),
+           texts.plain(texts.alarm_early_shutdown_body(hold_reason, "08:35", "系统日志里没写原因"))),
+          ([], []))
+
+    broken_eng = types.SimpleNamespace(
+        state=types.SimpleNamespace(store=types.SimpleNamespace(
+            get=lambda *a, **k: (_ for _ in ()).throw(StateCorruptError("boom")),
+        )),
+    )
+    forfeit_msg = shutdown._forfeited(broken_eng, [{"name": "晚班", "due": now_p}])
+    check("shutdown._forfeited 损坏提示过 texts.plain()", (forfeit_msg, texts.plain(forfeit_msg)),
+          ("状态记录暂时读不出，保守不关机", []))
+    check("ShutdownFSM not-shift 包裹 _forfeited 过 texts.plain()",
+          texts.plain(f"不是早班/晚班跑完，不关机（{forfeit_msg}）"), [])
+
+    dbg_msg = shutdown._safe_debug_until(d_bad_msg)
+    check("shutdown._safe_debug_until 损坏提示过 texts.plain()",
+          texts.plain(f"硬锁中；调试模式开着（到 {dbg_msg}），到点就按设计关机"), [])
+
+    # V9.6: __main__._acquire_singleton 活锁报错行纯白话中文（无 pid / 进程）
+    d_sig_plain = tmpdir("singleton-plain-")
+    cfg_sig = Config(state_dir=d_sig_plain)
+    first_lock = cli_main._acquire_singleton(cfg_sig)
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(buf):
+            second_lock = cli_main._acquire_singleton(cfg_sig)
+    finally:
+        if hasattr(first_lock, "close"):
+            first_lock.close()
+    stderr_line = buf.getvalue().strip()
+    check("V9.6 单实例拒启提示纯白话中文（无 pid，texts.plain() == []）",
+          (second_lock is None, "编号 " in stderr_line, "pid" not in stderr_line.lower(), texts.plain(stderr_line)),
+          (True, True, True, []))
+
+    print("\n[3. MEDIUM-1 (V2.7): D-31 回退旧版改回历史快照 S0 时精准检测并重迁，正常重启零误重迁]")
+    d_v27 = tmpdir("wal-rb-s0-")
+    s_v27 = StateStore(d_v27)
+    s_v27.set("versions", "code", "v2")
+    s_v27.set("queues", "phone_seen", ["m1"])
+    json_v27 = d_v27 / statestore.FILE
+    db_v27 = d_v27 / statestore.DB_FILE
+    s0_text = json_v27.read_text(encoding="utf-8")
+    # 升级态写入 S1（挂 skip_next_shutdown + 新 phone_seen + 新 alerted）
+    s_v27.set("modes", "skip_next_shutdown", True)
+    s_v27.set("queues", "phone_seen", ["m1", "m2"])
+    s_v27.set("marks", "alerted:2026-11-28", ["k-db-only"])
+    # 模拟回退 v1 并把状态改回 S0（mtime 更晚）
+    json_v27.write_text(s0_text, encoding="utf-8")
+    t_future = max(db_v27.stat().st_mtime, time.time()) + 20.0
+    os.utime(json_v27, (t_future, t_future))
+    statestore._SWEPT.discard(str(d_v27))
+    statestore._LAST_GOOD.pop(str(db_v27), None)
+    s_v27_re = StateStore(d_v27)
+    check("V2.7 回退改回 S0：skip_next_shutdown 准确清除，不再被历史哈希表掩盖",
+          s_v27_re.get("modes", "skip_next_shutdown"), None)
+    check("V2.7 回退改回 S0：phone_seen 与 alerted:* 仍并集保留不丢记号",
+          (s_v27_re.get("queues", "phone_seen"), s_v27_re.get("marks", "alerted:2026-11-28")),
+          (["m1", "m2"], ["k-db-only"]))
+    baks_after_rb = len(list(d_v27.glob("state.db.pre-reimport-*.bak")))
+    # 紧接着正常重启（哪怕 state.json mtime 略晚）绝不重复重迁
+    t_future2 = max(db_v27.stat().st_mtime, time.time()) + 30.0
+    os.utime(json_v27, (t_future2, t_future2))
+    statestore._SWEPT.discard(str(d_v27))
+    _ = StateStore(d_v27)
+    check("V2.7 重迁后正常重启不再新增重迁备份",
+          len(list(d_v27.glob("state.db.pre-reimport-*.bak"))), baks_after_rb)
+
+    print("\n[4. MEDIUM-2 (V10.5): prune_evidence_dir 全程 lstat，外部大文件符号链接绝不撑爆配额误删本地证据]")
+    if os.name != "nt":
+        d_sym_base = tmpdir("ev-symlink-")
+        ext_huge = d_sym_base / "huge_external.bin"
+        ext_huge.write_bytes(b"H" * 100_000)
+        ev_sym = d_sym_base / "evidence"
+        ev_sym.mkdir()
+        now_sym = time.time()
+        os.utime(ext_huge, (now_sym - 60, now_sym - 60))
+
+        legit = ev_sym / "legit_recent.zip"
+        legit.write_bytes(b"L" * 5_000)
+        os.utime(legit, (now_sym - 3600, now_sym - 3600))
+
+        sub_dir = ev_sym / "run_sub"
+        sub_dir.mkdir()
+        sub_data = sub_dir / "data.bin"
+        sub_data.write_bytes(b"D" * 2_000)
+        os.utime(sub_data, (now_sym - 3600, now_sym - 3600))
+        os.symlink(ext_huge, sub_dir / "inner_link")
+
+        ext_link = ev_sym / "ext_link"
+        os.symlink(ext_huge, ext_link)
+        # 冒充受保护文件名的符号链接也不得按受保护文件计入外部目标大小
+        fake_prot = ev_sym / "index.jsonl"
+        os.symlink(ext_huge, fake_prot)
+
+        res_sym = prune_evidence_dir(ev_sym, max_days=14, max_bytes=20_000, now=now_sym)
+        check("V10.5 大目标符号链接不虚增容量，绝不误删 legit_recent.zip / run_sub",
+              (res_sym["removed"], res_sym["remaining_bytes"], legit.is_file(), sub_data.is_file(), ext_huge.is_file()),
+              (0, 7_000, True, True, True))
+
+        # 过期符号链接自身在第一轮按 lstat 清理，绝不伤及外部目标
+        old_link = ev_sym / "expired_link"
+        os.symlink(ext_huge, old_link)
+        old_ts = now_sym - 20 * 86400.0
+        try:
+            os.utime(old_link, (old_ts, old_ts), follow_symlinks=False)
+            res_exp = prune_evidence_dir(ev_sym, max_days=14, max_bytes=20_000, now=now_sym)
+            check("过期符号链接可按自身 lstat 清理且外部大文件完好无损",
+                  ("expired_link" in res_exp["removed_paths"], old_link.exists(), ext_huge.is_file()),
+                  (True, False, True))
+        except (NotImplementedError, OSError):
+            pass
+
+    print("\n[5. MEDIUM-3 (V13.1): phone-receipts.json 损坏时 engine.skip_failed 仍可见内存 _UNWRITTEN 失败回执]")
+    d_v13 = tmpdir("corrupt-rcpt-unwritten-")
+    rcpt_v13 = d_v13 / modes._RECEIPTS
+    rcpt_v13.write_text("{corrupt-json", encoding="utf-8")
+    strict_raised = False
+    try:
+        modes.receipts(d_v13)
+    except ValueError:
+        strict_raised = True
+    check("V13.1 modes.receipts 仍对损坏文件保持 fail-closed 抛错", strict_raised, True)
+    modes._skip_receipt(d_v13, "skip_today", False, "跳过失败测试")
+    modes._skip_receipt(d_v13, "skip_today", True, "跳过已生效测试")
+    check("V13.1 engine.skip_failed 读到 _UNWRITTEN 里的失败回执返 True，成功回执返 False",
+          (engine_mod.skip_failed(d_v13, "跳过失败测试"), engine_mod.skip_failed(d_v13, "跳过已生效测试")),
+          (True, False))
+    check("V13.1 损坏的 phone-receipts.json 原文未被覆写清盘",
+          rcpt_v13.read_text(encoding="utf-8"), "{corrupt-json")
+
+
 if __name__ == "__main__":
     sys.exit(run_parts([
         _part_wal_concurrency_and_migration,
@@ -1028,4 +1283,5 @@ if __name__ == "__main__":
         _part_runwatch_liveness_and_hardcap,
         _part_cross_year_iso_timestamps,
         _part_prune_evidence_dir,
+        _part_d1_signoff_regressions,
     ]))

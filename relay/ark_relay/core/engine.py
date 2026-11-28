@@ -396,9 +396,14 @@ SKIP_FAILED = texts.SKIP_FAILED
 def skip_failed(state_dir, msg: str) -> bool:
     """Whether a message of modes.process_skip is a failure: modes writes every failed
     engage or restore as a red receipt (ok false) with the same words, for the phone
-    page; an acknowledgement is a green receipt or none."""
+    page; an acknowledgement is a green receipt or none.
+
+    若 phone-receipts.json 损坏或读不出，modes._skip_receipt 会把失败回执暂存于内存 _UNWRITTEN；
+    这里经由 modes.receipts_with_fallback 查询，确保磁盘损坏时仍能认出失败并推进群报警。
+    """
     text = str(msg)[:200]
-    return any(r.get("ok") is False and r.get("text") == text for r in modes.receipts(state_dir))
+    return any(r.get("ok") is False and r.get("text") == text
+               for r in modes.receipts_with_fallback(state_dir))
 
 
 class Engine:

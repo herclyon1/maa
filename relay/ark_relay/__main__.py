@@ -321,7 +321,7 @@ def _acquire_singleton(cfg: Config) -> object | None:
                         print("✗ 已有另一份中继正在同时启动，本次不启动", file=sys.stderr)
                         return None
             if pid and _pid_alive(pid):
-                print(f"✗ 已有中继在运行（pid {pid}），本次不启动", file=sys.stderr)
+                print(f"✗ 已有中继在运行（编号 {pid}），本次不启动", file=sys.stderr)
                 return None
             # 原进程已退出（或断电留下的陈旧死锁）：删掉后重试一次原子独占建锁
             try:

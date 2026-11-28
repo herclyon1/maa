@@ -39,6 +39,8 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
+import tempfile
 import threading
 import time
 from datetime import datetime, timedelta
@@ -275,8 +277,6 @@ STRAY_TMP_AGE_S = 24 * 3600
 SECTIONS = ("marks", "modes", "weekly", "versions", "updates", "queues")
 # SQLite WAL 事务配置（单文件并发读写、避免 Windows WinError 32 锁冲突、断电不丢已提交状态）
 WAL_BUSY_TIMEOUT_MS = 5000
-# 记录最近导出的兼容快照 state.json 指纹数，用于精确识别「回退旧版再升级」（D-31）而非本版自写快照
-MIRROR_HASH_HISTORY = 16
 # 证据目录默认轮转上限：保留 14 天、总容量不超过 2 GiB（根治游戏机 6.72 GB 证据无限增长）
 EVIDENCE_MAX_DAYS = 14
 EVIDENCE_MAX_BYTES = 2 * 1024 ** 3
@@ -563,6 +563,23 @@ def _is_sqlite_lock_error(exc: BaseException) -> bool:
     return any(tok in msg for tok in ("locked", "busy", "unable to open"))
 
 
+def _is_sqlite_readonly_error(exc: BaseException) -> bool:
+    """判断 SQLite OperationalError 是否属于只读目录/只读文件权限受限（绝非数据库损坏）。"""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("readonly", "read-only"))
+
+
+def _wal_has_data(db_path: Path) -> bool:
+    """判断 state.db 旁边是否存在非空 -wal 文件（有未合并进主库的 WAL 事务帧）。"""
+    wal_path = db_path.with_name(db_path.name + "-wal")
+    try:
+        return wal_path.is_file() and wal_path.stat().st_size > 0
+    except OSError:
+        return False
+
+
 def _open_conn(db_path: Path, *, init: bool = False) -> sqlite3.Connection:
     """打开单文件 SQLite WAL 连接，强制配置 WAL 模式、5 秒忙等和 FULL 落盘同步。"""
     conn = sqlite3.connect(
@@ -606,36 +623,85 @@ def _open_conn(db_path: Path, *, init: bool = False) -> sqlite3.Connection:
     return conn
 
 
-def _open_conn_readonly(db_path: Path) -> sqlite3.Connection:
-    """以 SQLite URI mode=ro 纯只读打开 state.db（不建文件、不切 WAL、零写盘）。"""
+def _open_conn_readonly(db_path: Path, *, immutable: bool = False) -> sqlite3.Connection:
+    """以 SQLite URI 纯只读打开 state.db（immutable=True 时绝不建 -shm/-wal，零写盘）。"""
     resolved = db_path.resolve()
-    uri = resolved.as_uri() + "?mode=ro"
-    try:
-        conn = sqlite3.connect(
-            uri,
-            uri=True,
-            timeout=WAL_BUSY_TIMEOUT_MS / 1000.0,
-            isolation_level=None,
-            check_same_thread=False,
-        )
-    except sqlite3.OperationalError:
-        # 只读目录且无残留 -wal 时允许以 immutable=1 只读打开
-        wal_file = resolved.with_name(resolved.name + "-wal")
-        if wal_file.exists():
-            raise
-        conn = sqlite3.connect(
-            resolved.as_uri() + "?mode=ro&immutable=1",
-            uri=True,
-            timeout=WAL_BUSY_TIMEOUT_MS / 1000.0,
-            isolation_level=None,
-            check_same_thread=False,
-        )
+    suffix = "?mode=ro&immutable=1" if immutable else "?mode=ro"
+    conn = sqlite3.connect(
+        resolved.as_uri() + suffix,
+        uri=True,
+        timeout=WAL_BUSY_TIMEOUT_MS / 1000.0,
+        isolation_level=None,
+        check_same_thread=False,
+    )
     try:
         conn.execute(f"PRAGMA busy_timeout={WAL_BUSY_TIMEOUT_MS}")
     except BaseException:
         conn.close()
         raise
     return conn
+
+
+def _read_kv_via_temp_snapshot(db_path: Path) -> dict:
+    """将 state.db 与非空 -wal 复制到系统临时目录读取最新 WAL 合并态（对原 state_dir 零写盘）。"""
+    with tempfile.TemporaryDirectory(prefix="ark-ro-snap-") as td:
+        td_path = Path(td)
+        tmp_db = td_path / db_path.name
+        shutil.copyfile(db_path, tmp_db)
+        wal_src = db_path.with_name(db_path.name + "-wal")
+        if wal_src.is_file():
+            shutil.copyfile(wal_src, td_path / wal_src.name)
+        tmp_conn = sqlite3.connect(
+            str(tmp_db),
+            timeout=WAL_BUSY_TIMEOUT_MS / 1000.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        try:
+            tmp_conn.execute(f"PRAGMA busy_timeout={WAL_BUSY_TIMEOUT_MS}")
+            return _read_kv(tmp_conn)
+        finally:
+            tmp_conn.close()
+
+
+def _read_kv_readonly(db_path: Path) -> dict:
+    """对 state.db 执行真正零写盘的只读查询（覆盖可写目录与 chmod 555 只读目录）。
+
+    1. 若旁边没有非空 -wal 文件：直接用 `?mode=ro&immutable=1` 打开并执行 SELECT，
+       在可写目录也 100% 不生成 -shm/-wal 副文件，在 chmod 555 目录也绝不报 readonly 错。
+    2. 若存在非空 -wal 且已有 -shm（活跃写入者打开中）：先用 `?mode=ro` 挂载现有 -shm 读最新提交，
+       若遇只读目录权限受限再走临时目录快照合并读取（仍不碰原 state_dir）。
+    3. 若存在非空 -wal 但没有 -shm：直接走临时目录快照合并读取，避免 SQLite 在原目录顺手建出 -shm；
+       若复制快照本身遇权限/IO 失败，再回退到 `?mode=ro&immutable=1` 读主库。
+    """
+    if not _wal_has_data(db_path):
+        conn = _open_conn_readonly(db_path, immutable=True)
+        try:
+            return _read_kv(conn)
+        finally:
+            conn.close()
+
+    shm_path = db_path.with_name(db_path.name + "-shm")
+    if shm_path.exists():
+        conn = None
+        try:
+            conn = _open_conn_readonly(db_path, immutable=False)
+            return _read_kv(conn)
+        except sqlite3.OperationalError as exc:
+            if not (_is_sqlite_readonly_error(exc) or "unable to open" in str(exc).lower()):
+                raise
+        finally:
+            if conn is not None:
+                conn.close()
+
+    try:
+        return _read_kv_via_temp_snapshot(db_path)
+    except OSError:
+        conn = _open_conn_readonly(db_path, immutable=True)
+        try:
+            return _read_kv(conn)
+        finally:
+            conn.close()
 
 
 def _read_kv(conn: sqlite3.Connection) -> dict:
@@ -657,47 +723,24 @@ def _text_sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _known_mirror_hashes(conn: sqlite3.Connection) -> set[str]:
-    """读取本库 meta 表记录过的本版导出/迁入 state.json SHA-256 指纹集合。"""
-    known: set[str] = set()
+def _last_mirror_hash(conn: sqlite3.Connection) -> str:
+    """读取本库当前态对应的最新导出快照 state.json 的唯一 SHA-256 指纹（不留历史列表）。"""
     try:
-        rows = conn.execute(
-            "SELECT k, v FROM meta WHERE k IN ('mirror_json_hashes', 'migrated_json_sha256')"
-        ).fetchall()
+        row = conn.execute("SELECT v FROM meta WHERE k='last_mirror_json_sha256'").fetchone()
+        if row and row[0]:
+            return str(row[0])
     except sqlite3.Error:
-        return known
-    for k, v in rows:
-        if k == "migrated_json_sha256" and v:
-            known.add(str(v))
-        elif k == "mirror_json_hashes" and v:
-            try:
-                arr = json.loads(v)
-                if isinstance(arr, list):
-                    known.update(str(x) for x in arr if x)
-            except ValueError:
-                pass
-    return known
+        return ""
+    return ""
 
 
 def _record_mirror_hash(conn: sqlite3.Connection, sha: str) -> None:
-    """在写事务内追加本版导出快照的 SHA-256 指纹（环形保留最近 MIRROR_HASH_HISTORY 条）。"""
+    """在写事务内覆盖写入当前库对应导出快照的唯一 SHA-256 指纹（meta.last_mirror_json_sha256）。"""
     if not sha:
         return
-    hist: list[str] = []
-    try:
-        row = conn.execute("SELECT v FROM meta WHERE k='mirror_json_hashes'").fetchone()
-        if row and row[0]:
-            parsed = json.loads(row[0])
-            if isinstance(parsed, list):
-                hist = [str(x) for x in parsed if x]
-    except (sqlite3.Error, ValueError):
-        hist = []
-    if sha in hist:
-        hist.remove(sha)
-    hist.append(sha)
     conn.execute(
-        "INSERT OR REPLACE INTO meta(k, v) VALUES ('mirror_json_hashes', ?)",
-        (json.dumps(hist[-MIRROR_HASH_HISTORY:], ensure_ascii=False),),
+        "INSERT OR REPLACE INTO meta(k, v) VALUES ('last_mirror_json_sha256', ?)",
+        (sha,),
     )
 
 
@@ -902,7 +945,6 @@ class StateStore:
                 "INSERT OR REPLACE INTO meta(k, v) VALUES ('schema_version', '1')"
             )
             data = _read_kv(conn)
-            _record_mirror_hash(conn, _text_sha256(raw_text))
             _record_mirror_hash(conn, _text_sha256(_serialize_mirror_json(data)))
             conn.execute("COMMIT")
         except BaseException:
@@ -939,7 +981,11 @@ class StateStore:
         jsha = _text_sha256(raw_text)
         conn = _open_conn(self.db_path, init=False)
         try:
-            if jsha in _known_mirror_hashes(conn):
+            # 仅比对当前 state.db 对应的最新导出快照指纹：正常重启 100% 命中跳过；
+            # 若回退旧版期间把状态改回了早前的某一历史快照（如撤回 skip_next_shutdown 回到 S0），
+            # 当前指纹必定不等，确保准确识别回退修改而不被历史指纹列表掩盖。
+            last_sha = _last_mirror_hash(conn)
+            if last_sha and jsha == last_sha:
                 return False
             try:
                 parsed = json.loads(raw_text)
@@ -953,6 +999,12 @@ class StateStore:
                 log.warning("兼容快照 %s 分区格式异常，保留主库 %s 不重迁", FILE, DB_FILE)
                 return False
             db_data = _read_kv(conn)
+            normalized_json = {
+                sec: parsed[sec] if isinstance(parsed.get(sec), dict) else {}
+                for sec in SECTIONS
+            }
+            if normalized_json == db_data:
+                return False
             stamp = datetime.now(tz=SERVER_TZ).strftime("%Y%m%d-%H%M%S")
             for src, bak_name in (
                 (self.db_path, f"{DB_FILE}.pre-reimport-{stamp}.bak"),
@@ -973,7 +1025,6 @@ class StateStore:
                         "INSERT INTO kv(section, key, value, updated_at) VALUES (?, ?, ?, ?)",
                         (sec, str(k), json.dumps(v, ensure_ascii=False), now_s),
                     )
-            _record_mirror_hash(conn, jsha)
             _record_mirror_hash(conn, _text_sha256(mirror_text))
             conn.execute(
                 "INSERT OR REPLACE INTO meta(k, v) VALUES ('reimported_from_json', ?)",
@@ -1074,14 +1125,17 @@ class StateStore:
         for wait in (*waits, None):
             conn = None
             try:
-                conn = _open_conn_readonly(self.db_path) if self._read_only else _open_conn(self.db_path, init=False)
-                data = _read_kv(conn)
+                if self._read_only:
+                    data = _read_kv_readonly(self.db_path)
+                else:
+                    conn = _open_conn(self.db_path, init=False)
+                    data = _read_kv(conn)
             except sqlite3.OperationalError as exc:
-                if _is_sqlite_lock_error(exc):
-                    if wait is not None:
+                if _is_sqlite_lock_error(exc) or _is_sqlite_readonly_error(exc):
+                    if wait is not None and _is_sqlite_lock_error(exc):
                         time.sleep(wait)
                         continue
-                    err = PermissionError(13, f"state.db 被占用暂时读不出: {exc}")
+                    err = PermissionError(13, f"state.db 被占用或目录只读暂时读不出: {exc}")
                     _refused(self.db_path, err)
                     if fresh:
                         raise err from exc
@@ -1157,11 +1211,11 @@ class StateStore:
                     except sqlite3.Error:
                         pass
                     conn.close()
-                if _is_sqlite_lock_error(exc):
-                    if wait is not None:
+                if _is_sqlite_lock_error(exc) or _is_sqlite_readonly_error(exc):
+                    if wait is not None and _is_sqlite_lock_error(exc):
                         time.sleep(wait)
                         continue
-                    err = PermissionError(13, f"state.db 写锁超时: {exc}")
+                    err = PermissionError(13, f"state.db 写锁超时或目录只读: {exc}")
                     _refused(self.db_path, err)
                     raise err from exc
                 mtime = st.st_mtime if st is not None else time.time()
@@ -1471,21 +1525,26 @@ class StateStore:
 # ---------------------------------------------------------------------------
 
 def _entry_size_and_mtime(path: Path) -> tuple[int, float]:
-    """计算单个文件或整棵子目录的总字节数，以及最新有效修改时间（防止误删刚写入的新目录）。"""
+    """计算单个文件或整棵子目录的总字节数，以及最新有效修改时间（全程 lstat 绝不跟随符号链接）。"""
     try:
-        st = path.stat()
+        st = path.lstat()
     except OSError:
         return 0, 0.0
-    if path.is_file() or path.is_symlink():
+    # 符号链接绝不跟随外部目标：按 0 字节计、仅取链接自身 lstat 时间，防止外部大文件虚增容量误删本地证据
+    if stat.S_ISLNK(st.st_mode):
+        return 0, st.st_mtime
+    if not stat.S_ISDIR(st.st_mode):
         return st.st_size, st.st_mtime
     total = 0
     newest = st.st_mtime
-    for top, _dirs, files in os.walk(path):
+    for top, _dirs, files in os.walk(path, followlinks=False):
         for fn in files:
             fp = Path(top) / fn
             try:
-                fst = fp.stat()
+                fst = fp.lstat()
             except OSError:
+                continue
+            if stat.S_ISLNK(fst.st_mode):
                 continue
             total += fst.st_size
             if fst.st_mtime > newest:
@@ -1540,7 +1599,7 @@ def prune_evidence_dir(
         return {"removed": 0, "freed_bytes": 0, "remaining_bytes": 0, "removed_paths": []}
 
     for child in children:
-        if child.is_file() and child.name in _EVIDENCE_PROTECTED_FILES:
+        if not child.is_symlink() and child.is_file() and child.name in _EVIDENCE_PROTECTED_FILES:
             sz, _ = _entry_size_and_mtime(child)
             protected_bytes += sz
             continue
