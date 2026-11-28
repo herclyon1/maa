@@ -38,12 +38,67 @@ from pathlib import Path
 _LIB_DIR = str(Path(__file__).resolve().parent / "lib")
 if _LIB_DIR not in sys.path:
     sys.path.insert(0, _LIB_DIR)
-import powercut_guard as _pcg  # noqa: E402
+try:
+    import powercut_guard as _pcg
+except ImportError:
+    class _pcg:  # 单独拷走缺 lib/ 时仍保留 fail-closed 北京 08:40–08:45 断电硬锁
+        @staticmethod
+        def guard_or_exit(tier: int = 1, caller: str = "") -> None:
+            import datetime as _dt  # noqa: PLC0415
+            import re as _re  # noqa: PLC0415
+
+            tz = _dt.timezone(_dt.timedelta(hours=8), "CST")
+            raw = os.environ.get("ARK_CLOCK_OVERRIDE", "").strip()
+            try:
+                if not raw:
+                    cur = _dt.datetime.now(tz=tz)
+                elif m := _re.fullmatch(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", raw):
+                    cur = _dt.datetime.now(tz=tz).replace(
+                        hour=int(m.group(1)), minute=int(m.group(2)), second=int(m.group(3) or 0), microsecond=0,
+                    )
+                else:
+                    p = _dt.datetime.fromisoformat(_re.sub(r"Z$", "+00:00", raw.replace(" ", "T")))
+                    cur = p.replace(tzinfo=tz) if p.tzinfo is None else p.astimezone(tz)
+            except ValueError:
+                print(f"{caller}: 断电硬锁解析模拟时钟失败，拒绝放行（RC=78）", file=sys.stderr)
+                raise SystemExit(78) from None
+            sec = cur.hour * 3600 + cur.minute * 60 + cur.second
+            lo, hi = ((8 * 3600 + 22 * 60, 8 * 3600 + 46 * 60 + 59) if tier == 2
+                      else (8 * 3600 + 40 * 60, 8 * 3600 + 45 * 60 + 59))
+            if lo <= sec <= hi:
+                print(f"{caller}: 拒绝操作——当前北京时间 {cur:%H:%M:%S} 处于第 {tier} 层断电保护窗口（RC=78）",
+                      file=sys.stderr)
+                raise SystemExit(78)
+
+try:
+    import host_env as _host_env  # 游戏机地址与端口的唯一出处（lib/host_env.py）
+except ImportError:
+    class _host_env:  # 单独拷走缺 lib/ 时的默认值回退（与 lib/host_env.py 一致）
+        DEFAULT_GAME_HOST = "100.65.39.119"
+        DEFAULT_MAS_PORT = 36163
+        _ASCII_WS = " \t\n\r\v\f"
+
+        @classmethod
+        def game_host(cls) -> str:
+            return (os.environ.get("ARK_HOST") or "").strip(cls._ASCII_WS) or cls.DEFAULT_GAME_HOST
+
+        @classmethod
+        def mas_port(cls) -> int:
+            raw = (os.environ.get("ARK_MAS_PORT") or "").strip(cls._ASCII_WS)
+            if not (raw.isascii() and raw.isdigit() and len(raw) <= 5):
+                return cls.DEFAULT_MAS_PORT
+            port = int(raw)
+            return port if 1 <= port <= 65535 else cls.DEFAULT_MAS_PORT
+
+        @classmethod
+        def mas_base(cls, host=None) -> str:
+            return f"http://{host or cls.game_host()}:{cls.mas_port()}"
 
 
-HOST = os.environ.get("ARK_HOST", "100.65.39.119")
-PORT = os.environ.get("ARK_MAS_PORT", "36163")
-BASE = f"http://{HOST}:{PORT}"
+# 地址与端口统一由 lib/host_env.py 给出：认 ARK_HOST / ARK_MAS_PORT，没设、为空或端口写错都回落默认值
+HOST = _host_env.game_host()
+PORT = str(_host_env.mas_port())
+BASE = _host_env.mas_base(HOST)
 
 
 def call(path, body=None, method="POST"):

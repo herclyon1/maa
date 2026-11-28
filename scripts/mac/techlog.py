@@ -70,11 +70,52 @@ from datetime import date, timedelta
 from pathlib import Path
 
 
-ROOT = Path(__file__).resolve().parents[2]
-_MAC_LIB = str(Path(__file__).resolve().parent / "lib")
+_HERE = Path(__file__).resolve()
+ROOT = _HERE.parents[2] if len(_HERE.parents) > 2 else _HERE.parent
+_MAC_LIB = str(_HERE.parent / "lib")
 if _MAC_LIB not in sys.path:
     sys.path.insert(0, _MAC_LIB)
-import powercut_guard as _pcg  # noqa: E402
+try:
+    import powercut_guard as _pcg
+except ImportError:
+    class _pcg:  # 单独拷走缺 lib/ 时仍保留 fail-closed 北京 08:40–08:45 断电硬锁
+        @staticmethod
+        def guard_or_exit(tier: int = 1, caller: str = "") -> None:
+            import datetime as _dt  # noqa: PLC0415
+
+            tz = _dt.timezone(_dt.timedelta(hours=8), "CST")
+            raw = os.environ.get("ARK_CLOCK_OVERRIDE", "").strip()
+            try:
+                if not raw:
+                    cur = _dt.datetime.now(tz=tz)
+                elif m := re.fullmatch(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", raw):
+                    cur = _dt.datetime.now(tz=tz).replace(
+                        hour=int(m.group(1)), minute=int(m.group(2)), second=int(m.group(3) or 0), microsecond=0,
+                    )
+                else:
+                    p = _dt.datetime.fromisoformat(re.sub(r"Z$", "+00:00", raw.replace(" ", "T")))
+                    cur = p.replace(tzinfo=tz) if p.tzinfo is None else p.astimezone(tz)
+            except ValueError:
+                print(f"{caller}: 断电硬锁解析模拟时钟失败，拒绝放行（RC=78）", file=sys.stderr)
+                raise SystemExit(78) from None
+            sec = cur.hour * 3600 + cur.minute * 60 + cur.second
+            lo, hi = ((8 * 3600 + 22 * 60, 8 * 3600 + 46 * 60 + 59) if tier == 2
+                      else (8 * 3600 + 40 * 60, 8 * 3600 + 45 * 60 + 59))
+            if lo <= sec <= hi:
+                print(f"{caller}: 拒绝操作——当前北京时间 {cur:%H:%M:%S} 处于第 {tier} 层断电保护窗口（RC=78）",
+                      file=sys.stderr)
+                raise SystemExit(78)
+
+try:
+    import host_env as _host_env  # 游戏机地址的唯一出处（lib/host_env.py）
+except ImportError:
+    class _host_env:  # 单独拷走缺 lib/ 时的默认值回退（与 lib/host_env.py 一致）
+        DEFAULT_GAME_HOST = "100.65.39.119"
+        _ASCII_WS = " \t\n\r\v\f"
+
+        @classmethod
+        def game_host(cls) -> str:
+            return (os.environ.get("ARK_HOST") or "").strip(cls._ASCII_WS) or cls.DEFAULT_GAME_HOST
 
 # The format - identical to relay/ark_relay/core/statestore.py (ac38f466).
 RED_LINE = re.compile(r"^🔴 (R-\d{8}-\d{4}-\d+) (.*)$")
@@ -88,7 +129,8 @@ def handled_line(item_id: str, commit: str) -> str:
 REMOTE_DIR = os.environ.get("TECHLOG_REMOTE_DIR", r"C:\ProgramData\ark-relay\tech")
 FETCH_TIMEOUT = float(os.environ.get("TECHLOG_FETCH_TIMEOUT", "15"))
 WRITE_TIMEOUT = 90
-PROBE = os.environ.get("TECHLOG_PROBE") or f"{os.environ.get('ARK_HOST', '100.65.39.119')}:22"
+# 探活地址：TECHLOG_PROBE 优先，否则游戏机地址（ARK_HOST 或 lib/host_env.py 的默认值）的 22 端口
+PROBE = os.environ.get("TECHLOG_PROBE") or f"{_host_env.game_host()}:22"
 PROBE_TIMEOUT = float(os.environ.get("TECHLOG_PROBE_TIMEOUT", "3"))
 UNREACHABLE = 3
 READ_FAILED = 2

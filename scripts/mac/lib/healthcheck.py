@@ -16,6 +16,8 @@ import urllib.request
 from pathlib import Path
 
 from arklog import RELAY_LOG, mtime, since
+# 顶格 import：winrun.sh --py 按顶格 import 语句把同目录模块一起送上机（host_env.py 随之上机）
+from host_env import mas_base
 from relay_code import use_relay_code
 
 use_relay_code()   # the installed relay's version folder, not the old copy in ProgramData
@@ -50,7 +52,8 @@ def annihilation_check(info: dict, data: dict, week: str) -> tuple:
 
 
 def post(path, body=None):
-    req = urllib.request.Request(f"http://127.0.0.1:36163{path}",
+    # 在游戏机本机上跑，连本机的 AUTO-MAS；端口认 ARK_MAS_PORT，没设时是默认的 36163
+    req = urllib.request.Request(f"{mas_base('127.0.0.1')}{path}",
                                  data=json.dumps(body or {}).encode(),
                                  headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=20) as r:

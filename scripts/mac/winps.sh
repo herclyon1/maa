@@ -35,7 +35,13 @@ if [ -f "$ARK_ACTION_LIB" ]; then
   . "$ARK_ACTION_LIB"; ark_action_log ${1+"$@"}
 fi
 
-HOST="${ARK_HOST:-100.65.39.119}"
+# 游戏机地址统一从 lib/host_env.sh 取（找不到该文件时保留原默认值，单独拷走的脚本照样能跑）
+ARK_HOST_ENV_LIB="$(dirname "${BASH_SOURCE[0]}")/lib/host_env.sh"
+if [ -f "$ARK_HOST_ENV_LIB" ]; then
+  # shellcheck source=lib/host_env.sh
+  . "$ARK_HOST_ENV_LIB"
+fi
+HOST="${ARK_GAME_HOST:-${ARK_HOST:-100.65.39.119}}"
 USER_AT="Administrator@${HOST}"
 PWSH='C:\Program Files\PowerShell\7\pwsh.exe'
 TIMEOUT="${WINPS_TIMEOUT:-60}"

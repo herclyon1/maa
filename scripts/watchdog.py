@@ -21,7 +21,9 @@
     checks        以触发它的 cron 表达式为键；kind=boot 查「该开机了没上线」，
                   kind=shutdown 查「该关机了还在线 / 中途就消失了」
 
-时刻全部是服务器（北京）时间字符串；本脚本自换算 UTC 与东京。
+时刻全部是服务器（北京）时间字符串；本脚本自换算 UTC 与日本时间（用户在大阪，UTC+9）。
+排班对齐：早上 08:40 插座断电、08:45 来电开机；晚上 21:20 主板定时开机
+（relay/ark_relay/features/modes.py BOOT_TIMES、docs/OPERATIONS.md）。
 Secrets（仓库 Settings → Secrets → Actions）：
     TS_OAUTH_CLIENT_ID / TS_OAUTH_SECRET   Tailscale OAuth client（devices 只读）
     SERVERCHAN_KEY                          告警出口
@@ -37,7 +39,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 SERVER_TZ = timezone(timedelta(hours=8), "服务器")
-USER_TZ = timezone(timedelta(hours=9), "东京")
+# 用户在大阪（日本时间 UTC+9）；告警里第二个时刻按日本时间写，给人看的字样就叫「日本时间」。
+USER_TZ = timezone(timedelta(hours=9), "日本时间")
 # lastSeen 在设备在线时会持续刷新；落后不超过这个数就视为「现在在线」。
 ONLINE_SLACK_MIN = 10
 
@@ -47,8 +50,8 @@ CONFIG = Path(__file__).resolve().parents[1] / "queue" / "watchdog.json"
 def both_clocks(dt: datetime) -> str:
     srv, usr = dt.astimezone(SERVER_TZ), dt.astimezone(USER_TZ)
     if srv.date() == usr.date():
-        return f"{srv:%m-%d %H:%M}（东京 {usr:%H:%M}）"
-    return f"{srv:%m-%d %H:%M}（东京 {usr:%m-%d %H:%M}）"
+        return f"{srv:%m-%d %H:%M}（日本时间 {usr:%H:%M}）"
+    return f"{srv:%m-%d %H:%M}（日本时间 {usr:%m-%d %H:%M}）"
 
 
 def today_at(hhmm: str, now: datetime) -> datetime:
@@ -139,7 +142,7 @@ def run_check(kind: str, check: dict, last: datetime, now: datetime) -> str | No
     min_off = today_at(check["min_off"], now)
     if online:
         return (f"预计 {both_clocks(off_by)} 之前就该收工关机，现在还在线。\n{state}\n"
-                "可能：任务卡死、关机被挡住、有人在用（在用请设 pause_until）。")
+                "可能：任务卡死、关机被挡住，或开着调试模式（调试期间请设 pause_until）。")
     if last < boot_since:
         print(f"– {check['label']}：这一轮根本没开机（由开机检查负责告警），略过")
         return None

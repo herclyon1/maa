@@ -41,9 +41,16 @@ if [ -f "$ARK_ACTION_LIB" ]; then
   . "$ARK_ACTION_LIB"; ark_action_log ${1+"$@"}
 fi
 
-HOST="${ARK_HOST:-100.65.39.119}"
+# 游戏机地址统一从 lib/host_env.sh 取（找不到该文件时保留原默认值，单独拷走的脚本照样能跑）
+ARK_HOST_ENV_LIB="$(dirname "${BASH_SOURCE[0]}")/lib/host_env.sh"
+if [ -f "$ARK_HOST_ENV_LIB" ]; then
+  # shellcheck source=lib/host_env.sh
+  . "$ARK_HOST_ENV_LIB"
+fi
+HOST="${ARK_GAME_HOST:-${ARK_HOST:-100.65.39.119}}"
 USER_AT="Administrator@${HOST}"
-API="http://${HOST}:36163"
+# AUTO-MAS 端口同样从 host_env.sh 取（认 ARK_MAS_PORT），找不到库时用原默认 36163
+API="http://${HOST}:${ARK_GAME_MAS_PORT:-36163}"
 SSH=(ssh -o ConnectTimeout=25 -o ServerAliveInterval=5 -o ServerAliveCountMax=3)
 
 # ── 关停顺序：MAS → 脚本 → 游戏。顺序错了等于没关。 ───────────
@@ -413,6 +420,7 @@ except Exception as exc:                     # 一行话，不许甩 traceback
           file=sys.stderr)
     sys.exit(1)
 PYQ
+  # shellcheck disable=SC2181  # 上面是一整段 heredoc 送进 Python，退出码只能这样接
   if [ $? -eq 0 ]; then QUEUE_OFF="done"; else QUEUE_OFF="failed"; fi
 fi
 
