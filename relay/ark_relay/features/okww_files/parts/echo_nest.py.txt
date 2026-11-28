@@ -1,0 +1,373 @@
+# -- 残象聚落（梦枢天罗 + 落渊南丘）：只刷指定点位、动态读分母与防死循环拉黑 --------
+ONLY_NESTS = "Only Farm These Nests"
+KNOWN_DENOMINATORS_KEY = "Known Nest Denominators"
+# 中继写入的母本指路文件路径：ok-script 启动加载 configs/ 时会清掉非默认键，必须回读母本。
+MASTER_POINTER = r"C:\ProgramData\ark-okww-master.txt"
+NEST_LIST_TIMEOUT = 15      # 等待点位列表渲染出计数数字的最长秒数
+NEST_ROW_SPAN = 4           # 名称与对应计数允许的最大行高跨度
+_DEFAULT_DENOMINATORS = ("24", "36", "48", "41")
+# 兼容默认常量名；运行期优先从本地配置与上游 find_nest 源码动态读取，读不到再回退此默认值。
+_KNOWN_DENOMINATORS = _DEFAULT_DENOMINATORS
+_NEST_TOP_BASELINE = 0.25
+NEST_COUNT_UNREAD = "指定点位的名字读到了，计数没读到"
+NEST_ADAPTED = "只刷指定点位的过滤是按 OK-WW 新版适配装上的"
+NEST_NAME_LINE = "nightmare nest: nest name: "
+NEST_GAVE_UP_LINE = "nightmare nest: 传送两次都不过去，这一轮不打了 "
+_NEST_TOP_RE = re.compile(r"self\.ocr\(\s*0\.35\s*,\s*(0?\.\d+)\s*,\s*1\s*,\s*0\.96")
+
+
+def _upstream_nest_top(fn) -> "float | None":
+    """从上游 find_nest 源码提取点位列表识字区上沿；读不到或越界返回 None（绝不瞎猜）。"""
+    try:
+        m = _NEST_TOP_RE.search(inspect.getsource(fn))
+    except (OSError, TypeError):
+        return None
+    try:
+        top = float(m.group(1)) if m else None
+    except ValueError:
+        return None
+    return top if top is not None and 0.0 < top < 0.6 else None
+
+
+def _parse_pos_int_str(raw) -> "str | None":
+    """把单项安全规范为正整数十进制串；布尔、None、上标字符（如 `²`）、超长串或 `<= 0` 一律返回 None。"""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    s = str(raw).strip()
+    if not s or not s.isdecimal():
+        return None
+    try:
+        val = int(s)
+    except ValueError:
+        return None
+    return str(val) if val > 0 else None
+
+
+def _parse_denominators(raw) -> "tuple[str, ...]":
+    """把配置值（列表/元组/集合或逗号分隔文本）规范化为去重后的正整数数字串元组。"""
+    if raw is None or isinstance(raw, bool):
+        return ()
+    items = re.split(r"[,，;/\s]+", raw) if isinstance(raw, str) else (
+        list(raw) if isinstance(raw, (list, tuple, set)) else []
+    )
+    out = []
+    for item in items:
+        if (s := _parse_pos_int_str(item)) is not None and s not in out:
+            out.append(s)
+    return tuple(out)
+
+
+def _upstream_nest_denominators(fn, cls=None) -> "tuple[str, ...]":
+    """优先从上游 NightmareNestTask 类属性或 find_nest AST 中提取合法分母列表，读不到返空元组。"""
+    if cls is not None:
+        for attr in ("KNOWN_DENOMINATORS", "NEST_DENOMINATORS", "known_denominators"):
+            got = _parse_denominators(getattr(cls, attr, None))
+            if got:
+                return got
+    try:
+        src = inspect.getsource(fn)
+        tree = ast.parse(textwrap.dedent(src))
+    except (OSError, TypeError, SyntaxError, ValueError):
+        return ()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Compare):
+            continue
+        if not any(isinstance(op, ast.In) for op in node.ops):
+            continue
+        left_is_denom = isinstance(node.left, ast.Name) and "denom" in node.left.id.lower()
+        for comp in node.comparators:
+            if not isinstance(comp, (ast.List, ast.Tuple, ast.Set)):
+                continue
+            vals = []
+            all_num = True
+            for elt in comp.elts:
+                if isinstance(elt, ast.Constant) and (s := _parse_pos_int_str(elt.value)) is not None:
+                    if s not in vals:
+                        vals.append(s)
+                    continue
+                all_num = False
+                break
+            if all_num and vals and (left_is_denom or len(vals) >= 2):
+                return tuple(vals)
+    return ()
+
+
+def _install_nest():
+    """挂载残象聚落定向过滤、计数未涨防死循环拉黑、传送失败自动补试一次与截图留证钩子。"""
+    from src.task.NightmareNestTask import NestTarget, NightmareNestTask
+
+    upstream_find = getattr(NightmareNestTask, "find_nest", None)
+    top = _upstream_nest_top(upstream_find)
+    top_unread = "" if top is not None else (
+        "上游梦魇巢穴定位里读不到点位列表识字区的上沿（写法变了，或读到的值不在 0 到 0.6 之间），"
+        "不拿猜的值去点，这一轮不刷巢穴")
+    upstream_denoms = _upstream_nest_denominators(upstream_find, NightmareNestTask)
+
+    def _read_nest_json(path):
+        try:
+            got = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+            return got if isinstance(got, dict) else {}
+        except Exception:  # noqa: BLE001 - 文件缺失或损坏按未配置处理
+            return {}
+
+    def _read_only(path):
+        return str(_read_nest_json(path).get(ONLY_NESTS) or "").strip()
+
+    def _master_dir_path():
+        try:
+            master = pathlib.Path(MASTER_POINTER).read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        return pathlib.Path(master) if master else None
+
+    def known_denominators(self) -> "tuple[str, ...]":
+        """合法残象聚落分母：优先本地配置 → 上游 NightmareNestTask 定义 → 现役默认值。"""
+        cfg_val = _parse_denominators(self.config.get(KNOWN_DENOMINATORS_KEY))
+        if cfg_val:
+            return cfg_val
+        if mdir := _master_dir_path():
+            cfg_val = _parse_denominators(_read_nest_json(mdir / "NightmareNestTask.json").get(KNOWN_DENOMINATORS_KEY))
+            if cfg_val:
+                return cfg_val
+        cfg_val = _parse_denominators(
+            _read_nest_json(pathlib.Path(os.getcwd()) / "configs" / "NightmareNestTask.json").get(KNOWN_DENOMINATORS_KEY)
+        )
+        if cfg_val:
+            return cfg_val
+        return upstream_denoms or _DEFAULT_DENOMINATORS
+
+    def only_names(self):
+        """读取指定要刷的残象聚落名（依次查运行配置 → 母本 → configs 目录），全空则报错。"""
+        raw, src = (self.config.get(ONLY_NESTS) or "").strip(), "运行中的设置"
+        if not raw:
+            if mdir := _master_dir_path():
+                raw, src = _read_only(mdir / "NightmareNestTask.json"), "母本"
+        if not raw:
+            raw, src = _read_only(pathlib.Path(os.getcwd()) / "configs" / "NightmareNestTask.json"), "configs 目录"
+        names = [n.strip() for n in re.split(r"[,，]", raw) if n.strip()]
+        if getattr(self, "_ark_only_logged", None) != names:
+            self._ark_only_logged = names
+            if names:
+                self.log_info(f"nightmare nest: 只刷 {names}（设置来自{src}）")
+            else:
+                self.log_error("nightmare nest: 没有「只刷指定点位」的设置，会按上游行为刷全部点位；"
+                               "母本、configs 目录和运行中的设置里都没有", notify=True)
+        return names
+
+    def wanted_rows(self):
+        """读取指定点位名称所在的纵坐标列表；未配置指定点位时返回 None。"""
+        names = only_names(self)
+        if not names:
+            return None
+        for _ in range(NEST_LIST_TIMEOUT):
+            if self.ocr(0.35, top, 1, 0.96, match=self.count_re):
+                break
+            self.sleep(1)
+        boxes = self.ocr(0.35, top, 1, 0.96)
+        self._ark_nest_raw = [(b.name, round(b.y)) for b in boxes]
+        rows = [b.y + b.height / 2 for name in names for b in boxes
+                if name in (b.name or "")]
+        self._ark_nest_named_rows = [((b.name or "").strip(), b.y + b.height / 2)
+                                     for name in names for b in boxes if name in (b.name or "")]
+        if rows:
+            self._ark_nest_seen = True
+        else:
+            self._ark_nest_missed = [b.name for b in boxes]
+        return rows
+
+    def beside(count_box, name_row):
+        row = count_box.y + count_box.height / 2
+        return -count_box.height <= row - name_row <= count_box.height * NEST_ROW_SPAN
+
+    def uncounted(rows, counts):
+        return [w for w in rows if not any(beside(c, w) for c in counts)]
+
+    def row_name(self, count_box, rows):
+        if rows is not None:
+            named = getattr(self, "_ark_nest_named_rows", None) or []
+        else:
+            named = [((b.name or "").strip(), b.y + b.height / 2) for b in self.ocr(0.35, top, 1, 0.96)
+                     if re.search(r"[\u4e00-\u9fff]", b.name or "") and not re.search(self.count_re, b.name or "")]
+        return next((n for n, w in named if beside(count_box, w)), None)
+
+    @override(NightmareNestTask, "find_nest", contract="NightmareNestTask.find_nest", adapt=True)
+    @refuse(top_unread)
+    def find_nest(self):
+        rows = wanted_rows(self)
+        if rows is not None and not rows:
+            return None
+        denominators = known_denominators(self)
+        counts = self.ocr(0.35, top, 1, 0.96, match=self.count_re)
+        if rows and uncounted(rows, counts):
+            self.sleep(1)
+            counts = self.ocr(0.35, top, 1, 0.96, match=self.count_re)
+        hit_wanted = False
+        seen_full = False
+        seen_blacklisted = False
+        odd_denoms = []
+        for count_box in counts:
+            for match in re.finditer(self.count_re, count_box.name):
+                numerator, denominator = match.group(1), match.group(2)
+                if rows is not None:
+                    if not any(beside(count_box, w) for w in rows):
+                        continue
+                    hit_wanted = True
+                if denominator not in denominators:
+                    odd_denoms.append(count_box.name)
+                    continue
+                if numerator == denominator:
+                    seen_full = True
+                    continue
+                cache_key = self._make_nest_cache_key(count_box, denominator)
+                if cache_key in self._unreachable_nests:
+                    seen_blacklisted = True
+                    self.log_info(f"skip cached unreachable nightmare nest: {cache_key}")
+                    continue
+                self.log_info(f"{count_box} is not complete")
+                if not hasattr(self, "_ark_nest_progress"):
+                    self._ark_nest_progress = {}
+                self._ark_nest_progress[cache_key] = numerator
+                if not hasattr(self, "_ark_nest_names"):
+                    self._ark_nest_names = {}
+                self._ark_nest_names[cache_key] = row_name(self, count_box, rows)
+                count_box.x = self.width_of_screen(0.9)
+                count_box.y -= count_box.height * 0.9
+                count_box.height = 1
+                count_box.width = 1
+                return NestTarget(count_box, cache_key)
+        if rows and (unread := uncounted(rows, counts)):
+            _shot(self, "nest_count_unread")
+            self.log_error(f"nightmare nest: {NEST_COUNT_UNREAD}（名字所在行 {[round(w) for w in unread]}），"
+                           f"这一屏不刷——**不是打满**。识字原文 {getattr(self, '_ark_nest_raw', None)}，"
+                           "截图 nest_count_unread", notify=True)
+            return None
+        if rows is not None and hit_wanted:
+            if odd_denoms:
+                shown_denoms = "/".join(denominators)
+                self.log_error(f"nightmare nest: 计数的分母不在已知列表（{shown_denoms}），"
+                               f"多半是 OCR 读错：{odd_denoms}。本轮跳过，"
+                               "但**这不是打满**，请到游戏里核对真实计数", notify=True)
+            elif seen_blacklisted and not seen_full:
+                self.log_info("nightmare nest: 指定点位本轮已拉黑（打完一局计数没涨），"
+                              "跳过——**不是打满**")
+            elif seen_full:
+                _shot(self, "nest_all_full")
+                self.log_info("nightmare nest: 指定点位都已打满，跳过（截图 nest_all_full）")
+            else:
+                self.log_info("nightmare nest: 指定点位没有可用的计数，跳过")
+        return None
+
+    # 若上游调整了 find_nest 识字区上沿且已自动读出生效，记入 _adapted 便于启动汇报与日志核对。
+    if "NightmareNestTask.find_nest" in _applied and top is not None and abs(top - _NEST_TOP_BASELINE) > 1e-6:
+        _adapted.append({
+            "what": "NightmareNestTask.find_nest",
+            "why": f"上游点位列表识字区上沿调整为 {top}（基线 {_NEST_TOP_BASELINE}），已自动按新版适配",
+        })
+
+    next_nest = NightmareNestTask.get_nest_to_go
+
+    @override(NightmareNestTask, "get_nest_to_go")
+    def get_nest_to_go(self):
+        # 传送失败可能留下打开的大地图，重新开 F2 前先补一次 back 退回大世界。
+        if getattr(self, "_ark_close_map", False):
+            self._ark_close_map = False
+            if not self.in_team_and_world():
+                self.back(after_sleep=1)
+                if not self.wait_until(self.in_team_and_world, time_out=5, raise_if_not_found=False):
+                    _shot(self, "nest_map_still_open")
+                    self.log_info("nightmare nest: 传送不过去之后关了一次地图，还是没回到大世界"
+                                  f"（截图 nest_map_still_open）。整屏读到 {_screen_text(self)[:300]}")
+        # 同一计数进度反复重选说明上一局毫无进展，拉黑跳过防死循环。
+        while (nest := next_nest(self)) is not None:
+            key = getattr(nest, "cache_key", None)
+            if key is None:
+                return nest
+            progress = getattr(self, "_ark_nest_progress", {}).get(key, "")
+            stamp = f"{key}@{progress}"
+            tried = getattr(self, "_ark_nest_tried", None)
+            if tried is None:
+                tried = self._ark_nest_tried = set()
+            if stamp in tried:
+                self._unreachable_nests.add(key)
+                self.log_info("nightmare nest: no progress after an attempt, "
+                              f"skip: {key} (still {progress})")
+                continue
+            tried.add(stamp)
+            return nest
+        return None
+
+    go = getattr(NightmareNestTask, "combat_nest", None)
+
+    @override(NightmareNestTask, "combat_nest")
+    def combat_nest(self, nest):
+        _shot(self, "nest_go")
+        key = getattr(nest, "cache_key", "")
+        self.log_info(f"nightmare nest: 点进点位 {key}（截图 nest_go）")
+        name = (getattr(self, "_ark_nest_names", None) or {}).get(key) or "?"
+        self.log_info(f"{NEST_NAME_LINE}{name}")
+        return go(self, nest)
+
+    travel = getattr(NightmareNestTask, "_travel_to_nest_or_skip", None)
+
+    @override(NightmareNestTask, "_travel_to_nest_or_skip")
+    def _travel_to_nest_or_skip(self, nest):
+        _shot(self, "nest_travel")
+        went = travel(self, nest)
+        if not went:
+            self._ark_close_map = True
+            _shot(self, "nest_unreachable")
+            key = getattr(nest, "cache_key", "")
+            self.log_info(f"nightmare nest: 传送不过去 {key}（截图 nest_travel / nest_unreachable）")
+            # 同一聚落每趟首次传送失败自动解除上游拉黑再补试一次，第二次仍失败再放弃。
+            retried = getattr(self, "_ark_travel_retried", None)
+            if retried is None:
+                retried = self._ark_travel_retried = set()
+            if key and key not in retried:
+                retried.add(key)
+                self._unreachable_nests.discard(key)
+                progress = getattr(self, "_ark_nest_progress", {}).get(key, "")
+                (getattr(self, "_ark_nest_tried", None) or set()).discard(f"{key}@{progress}")
+                self.log_info(f"nightmare nest: 传送不过去，马上再试一次 {key}")
+            else:
+                name = (getattr(self, "_ark_nest_names", None) or {}).get(key) or "?"
+                self.log_info(f"{NEST_GAVE_UP_LINE}{key}（{name}）")
+        return went
+
+    def nest_entry(self, upstream):
+        """run() 与 run_capture_mode() 共用的每趟状态重置、安全闸门与缺位告警。"""
+        self._ark_nest_tried = set()
+        self._ark_nest_progress = {}
+        self._ark_travel_retried = set()
+        self._ark_only_logged = None
+        self._ark_close_map = False
+        self._ark_nest_names = {}
+        self._ark_nest_named_rows = []
+        self._ark_nest_seen = False
+        self._ark_nest_missed = None
+        self._ark_nest_raw = None
+        unreachable = getattr(self, "_unreachable_nests", None)
+        if unreachable is not None:
+            unreachable.clear()
+        if "NightmareNestTask.find_nest" not in _applied and only_names(self):
+            # 过滤钩子没装上时宁可这一轮不刷，绝不放任上游去刷全部未指定的聚落。
+            self.log_info("nightmare nest: 只刷指定点位的改动没装上，这一轮不刷巢穴")
+            return None
+        if any(a.get("what") == "NightmareNestTask.find_nest" for a in _adapted) and only_names(self):
+            self.log_info(f"nightmare nest: {NEST_ADAPTED}，这一轮请核对只进了指定点位")
+        try:
+            return upstream()
+        finally:
+            if self._ark_nest_missed is not None and not self._ark_nest_seen:
+                self.log_error("nightmare nest: 列表里没找到指定的点位 "
+                               f"{only_names(self)}；实际读到的是 {self._ark_nest_missed}", notify=True)
+
+    nest_run = NightmareNestTask.run
+    capture_run = getattr(NightmareNestTask, "run_capture_mode", None)
+
+    @override(NightmareNestTask, "run")
+    def run(self):
+        return nest_entry(self, lambda: nest_run(self))
+
+    @override(NightmareNestTask, "run_capture_mode")
+    def run_capture_mode(self):
+        return nest_entry(self, lambda: capture_run(self))
