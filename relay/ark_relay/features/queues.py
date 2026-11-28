@@ -114,13 +114,37 @@ def _timed_out(exc: BaseException) -> bool:
     return isinstance(exc, urllib.error.URLError) and isinstance(getattr(exc, "reason", None), TimeoutError)
 
 
+def _why_zh(exc: BaseException, *, file_op: bool = False) -> str:
+    """把底层异常翻成纯中文短因（英文异常类名和原文只写日志，绝不进用户回执）。"""
+    if _timed_out(exc):
+        return "慢响应超时"
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"返回错误码 {exc.code}"
+    if isinstance(exc, ConnectionRefusedError) or (
+        isinstance(exc, urllib.error.URLError)
+        and isinstance(getattr(exc, "reason", None), ConnectionRefusedError)
+    ):
+        return "连接被拒"
+    if isinstance(exc, urllib.error.URLError):
+        return "连接异常"
+    if isinstance(exc, FileNotFoundError):
+        return "找不到文件"
+    if isinstance(exc, PermissionError):
+        return "没有文件权限"
+    if isinstance(exc, OSError):
+        return "文件读写异常" if file_op else "连接异常"
+    if isinstance(exc, (TypeError, ValueError, KeyError)):
+        return "文件格式异常" if file_op else "返回内容异常"
+    return "文件读写异常" if file_op else "响应异常"
+
+
 def _no_answer(exc: BaseException, seconds: "int | None" = None) -> str:
-    """调度程序没应答时回执里的那半句：超时就明说「N 秒慢响应超时」，其余照原样带上错误类型。"""
+    """调度程序没应答时回执里的那半句：只给纯中文短因，详细异常类型和原文只记日志。"""
     if _timed_out(exc):
         # 「没应答」三个字紧跟在「调度程序」后面不拆开：回执和测试都按「调度程序没应答」认这类失败。
         within = f"等了 {seconds} 秒，" if seconds else ""
-        return f"没应答（{within}慢响应超时：{type(exc).__name__}: {exc}）"
-    return f"没应答（{type(exc).__name__}: {exc}）"
+        return f"没应答（{within}慢响应超时）"
+    return f"没应答（{_why_zh(exc)}）"
 
 
 def _prune_backups(path: Path, keep: int = BACKUP_KEEP) -> list[str]:
@@ -163,7 +187,8 @@ def _apply_enabled(target: dict, enabled: bool, changes: list[str]) -> str | Non
     # "false" is truthy, so it would switch the queue ON while the push
     # reported it OFF; this writer has no structural diff to catch that.
     if not isinstance(enabled, bool):
-        return f"enabled 必须是 true/false，收到 {enabled!r}"
+        log.warning("队列定时开关值不是布尔值：%r", enabled)
+        return "定时开关只能是开启或关闭"
     info = target.setdefault("Info", {})
     if bool(info.get("TimeEnabled")) != enabled:
         info["TimeEnabled"] = enabled
@@ -212,8 +237,11 @@ def _apply_scripts(state_dir: Path | None, name: str, scripts: list[str],
                  for sid, sc in commands._mas("/api/scripts/get")["data"].items()}
         items = commands._mas("/api/queue/item/get", {"queueId": qid})
     except KeyError as exc:
-        return False, str(exc.args[0] if exc.args else exc)
+        raw = str(exc.args[0] if exc.args else exc)
+        log.warning("队列「%s」读取脚本清单缺少项：%s", name, raw)
+        return False, raw if raw and not texts.plain(raw) else f"队列「{name}」没改：找不到对应队列或脚本"
     except Exception as exc:  # noqa: BLE001
+        log.warning("队列「%s」读取脚本清单时调度程序没应答：%s: %s", name, type(exc).__name__, exc)
         return False, f"队列「{name}」没改：调度程序{_no_answer(exc)}"
     by_lower = {k.lower(): k for k in known}
     if unknown := [s for s in scripts if s.lower() not in by_lower]:
@@ -245,7 +273,18 @@ def _apply_scripts(state_dir: Path | None, name: str, scripts: list[str],
             for rec in getattr(exc, "recs", []):
                 rec["source"] = "queue"
                 gameupdate._add_skip(state_dir, rec)
-            return False, f"队列「{name}」：今天跳过 {script} 失败（{exc}）"
+            cause: BaseException = exc
+            while getattr(cause, "__cause__", None) is not None:
+                cause = cause.__cause__  # type: ignore[assignment]
+            log.warning("队列「%s」今天跳过 %s 失败：%s: %s", name, script, type(cause).__name__, cause)
+            raw = str(exc)
+            if _timed_out(cause):
+                why = "调度程序慢响应超时"
+            elif raw and not texts.plain(raw):
+                why = raw
+            else:
+                why = _why_zh(cause)
+            return False, f"队列「{name}」：今天跳过 {script} 失败（{why}）"
         for rec in recs:
             rec["source"] = "queue"
             gameupdate._add_skip(state_dir, rec)
@@ -281,6 +320,8 @@ def _enabled_via_backend(name: str, enabled: bool) -> tuple[bool, str] | None:
     except Exception as exc:  # noqa: BLE001
         if _backend_unreachable(exc):
             return None
+        log.warning("队列「%s」读列表失败（%s 秒上限）：%s: %s",
+                    name, QUEUE_READ_TIMEOUT_S, type(exc).__name__, exc)
         # Something answered, or accepted the connection and hung: a file edit now
         # is overwritten from AUTO-MAS's memory (see the docstring).
         return False, (f"队列「{name}」定时{word}没改：调度程序{_no_answer(exc, QUEUE_READ_TIMEOUT_S)}"
@@ -292,23 +333,27 @@ def _enabled_via_backend(name: str, enabled: bool) -> tuple[bool, str] | None:
         return False, f"没有叫「{name}」的队列（现有：{listed}）"
     if bool((have[qid].get("Info") or {}).get("TimeEnabled")) == enabled:
         return True, "已经是这个状态，无需改动"
-    # 写开关、写完读回各有自己的等待上限；超时和别的报错分开说（D-48）。
+    # 写开关、写完读回各有自己的等待上限；超时和别的报错分开说（D-48），对外只给纯中文，异常细节只记日志。
     try:
         _mas("/api/queue/update", {"queueId": qid, "data": {"Info": {"TimeEnabled": enabled}}},
              timeout=QUEUE_UPDATE_TIMEOUT_S)
     except Exception as exc:  # noqa: BLE001
+        log.warning("队列「%s」定时%s写入失败（%s 秒上限）：%s: %s",
+                    name, word, QUEUE_UPDATE_TIMEOUT_S, type(exc).__name__, exc)
         if _timed_out(exc):
             # 请求可能已经被它收下、只是回得慢：改没改上不确定，不能说成「没改」。
             return False, (f"队列「{name}」定时{word}没确认：调度程序 {QUEUE_UPDATE_TIMEOUT_S} 秒内"
-                           f"没回写入结果（慢响应超时：{type(exc).__name__}），改没改上要等下一次读回才知道")
-        return False, f"队列「{name}」定时{word}失败：调度程序报错（{exc}）"
+                           "没回写入结果（慢响应超时），改没改上要等下一次读回才知道")
+        return False, f"队列「{name}」定时{word}失败：调度程序报错（{_why_zh(exc)}）"
     try:
         back = (_mas("/api/queue/get", timeout=QUEUE_READBACK_TIMEOUT_S)["data"].get(qid) or {}).get("Info") or {}
     except Exception as exc:  # noqa: BLE001
+        log.warning("队列「%s」定时%s读回失败（%s 秒上限）：%s: %s",
+                    name, word, QUEUE_READBACK_TIMEOUT_S, type(exc).__name__, exc)
         if _timed_out(exc):
             return False, (f"队列「{name}」定时{word}没确认：写入已发出，但读回时调度程序 "
-                           f"{QUEUE_READBACK_TIMEOUT_S} 秒内没应答（慢响应超时：{type(exc).__name__}），没法确认生效")
-        return False, f"队列「{name}」定时{word}失败：调度程序报错（{exc}）"
+                           f"{QUEUE_READBACK_TIMEOUT_S} 秒内没应答（慢响应超时），没法确认生效")
+        return False, f"队列「{name}」定时{word}失败：调度程序报错（{_why_zh(exc)}）"
     if back.get("TimeEnabled") is not enabled:
         return False, (f"队列「{name}」定时{word}没生效：调度程序里它仍是"
                        f"{'开启' if back.get('TimeEnabled') else '关闭'}")
@@ -325,7 +370,8 @@ def apply(automas_dir: Path, name: str, enabled: bool | None = None,
         return False, hardlock.refused(f"恢复队列「{name}」的定时或改它的脚本")
     name = names.canonical(name)
     if enabled is not None and not isinstance(enabled, bool):
-        return False, f"enabled 必须是 true/false，收到 {enabled!r}"
+        log.warning("队列「%s」定时开关值不是布尔值：%r", name, enabled)
+        return False, "定时开关只能是开启或关闭"
     if scripts is not None:
         out = []
         if enabled is not None:
@@ -344,7 +390,8 @@ def apply(automas_dir: Path, name: str, enabled: bool | None = None,
         original = path.read_text(encoding="utf-8")
         data = masconfig.parse_text(path, original)
     except (OSError, ValueError) as exc:
-        return False, f"读不了 QueueConfig: {exc}"
+        log.warning("读取 %s 失败：%s: %s", path.name, type(exc).__name__, exc)
+        return False, f"读不了 {path.name}（{_why_zh(exc, file_op=True)}）"
 
     target = None
     target_uid = ""
@@ -377,7 +424,8 @@ def apply(automas_dir: Path, name: str, enabled: bool | None = None,
             if count != 1 or masconfig.parse_text(path, updated) != data:
                 return False, f"改动 {path.name} 后核对不符，已放弃"
         except ValueError as exc:
-            return False, f"改动 {path.name} 后语法非法，已放弃: {exc}"
+            log.warning("改动 %s 后语法非法：%s: %s", path.name, type(exc).__name__, exc)
+            return False, f"改动 {path.name} 后语法非法，已放弃"
     else:
         updated = json.dumps(data, ensure_ascii=False, indent=2)
 
@@ -387,8 +435,9 @@ def apply(automas_dir: Path, name: str, enabled: bool | None = None,
     try:
         atomic_write_text(path, updated)
     except OSError as exc:
+        log.warning("写入 %s 失败，已回滚：%s: %s", path.name, type(exc).__name__, exc)
         shutil.copy2(backup, path)
-        return False, f"写入失败，已回滚: {exc}"
+        return False, f"写入失败，已回滚（{_why_zh(exc, file_op=True)}）"
     # 写成功之后才清旧备份（写失败要回滚时一份都不动），刚留的这份一定在保留之列。
     if dropped := _prune_backups(path):
         log.info("QueueConfig 旧备份超过 %d 份，清掉最旧的 %d 份：%s", BACKUP_KEEP, len(dropped), "、".join(dropped))

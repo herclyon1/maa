@@ -23,17 +23,19 @@ import os
 DEFAULT_GAME_HOST = "100.65.39.119"
 # AUTO-MAS 后端的端口（2026-08-23 实测，重启不变）。
 DEFAULT_MAS_PORT = 36163
+# 只去 ASCII/POSIX 空白（空格、制表符、换行、回车等），与 host_env.sh 的 [![:space:]] 口径 100% 一致。
+_ASCII_WS = " \t\n\r\v\f"
 
 
 def game_host() -> str:
     """游戏机地址：ARK_HOST（去掉首尾空白后非空）优先，否则默认地址。"""
-    raw = (os.environ.get("ARK_HOST") or "").strip()
+    raw = (os.environ.get("ARK_HOST") or "").strip(_ASCII_WS)
     return raw or DEFAULT_GAME_HOST
 
 
 def mas_port() -> int:
     """AUTO-MAS 端口：ARK_MAS_PORT 是合法端口号就用它，否则默认端口。"""
-    raw = (os.environ.get("ARK_MAS_PORT") or "").strip()
+    raw = (os.environ.get("ARK_MAS_PORT") or "").strip(_ASCII_WS)
     # 只认纯 ASCII 数字、最多 5 位（和 host_env.sh 同一口径）：int() 还会吃下
     # "+80"、"1_0"、全角数字，bash 那边不认，两边就会连到不同端口上去。
     if not (raw.isascii() and raw.isdigit() and len(raw) <= 5):

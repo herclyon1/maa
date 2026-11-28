@@ -34,6 +34,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import stat
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -113,6 +114,9 @@ def _log_files(automas_dir, now_wall: float | None = None) -> list[Path]:
         try:
             st = p.stat()
         except OSError:
+            continue
+        # 只认普通文件：忽略恰好叫 app.log.99 这类名字的子目录，免得挤占 ROTATED_MAX_FILES 名额。
+        if not stat.S_ISREG(st.st_mode):
             continue
         if st.st_mtime >= cutoff:
             rotated.append((st.st_mtime, p.name, p))
