@@ -10,8 +10,8 @@ complete message from core.py. Prose is an enhancement, never a dependency.
 Two wire formats are supported so the relay can run either side of the Great
 Firewall without touching business logic:
 
-    anthropic   api.anthropic.com          (blocked from mainland China)
-    openai      DeepSeek and anything else speaking the OpenAI chat API
+    anthropic   Anthropic Messages API（需显式配置 ARK_LLM_BASE_URL / ARK_LLM_MODEL）
+    openai      通用 OpenAI Chat 兼容接口（需显式配置 ARK_LLM_BASE_URL / ARK_LLM_MODEL）
 """
 from __future__ import annotations
 
@@ -55,7 +55,7 @@ def _request(cfg: Config, prompt: str, max_tokens: int):
             "x-api-key": cfg.llm_key,
             "anthropic-version": "2023-06-01",
         }
-    else:  # openai-compatible: DeepSeek, and most domestic providers
+    else:  # 通用 OpenAI Chat 兼容接口
         url = cfg.llm_base_url.rstrip("/") + "/chat/completions"
         body = {
             "model": cfg.llm_model,
@@ -106,8 +106,9 @@ def _failed(msg: str, *args) -> None:
 
 
 def _ask(cfg: Config, prompt: str, max_tokens: int = 400) -> str:
+    """调用可选措辞模型；密钥、地址、模型名任一未配置或处于熔断冷却期时直接返回空串。"""
     global _endpoint_dead  # noqa: PLW0603 - the breaker's state
-    if not cfg.llm_key or _resting():
+    if not (cfg.llm_key and cfg.llm_base_url and cfg.llm_model) or _resting():
         return ""
     try:
         with urllib.request.urlopen(_request(cfg, prompt, max_tokens),
@@ -142,6 +143,8 @@ def check(cfg: Config) -> tuple[bool, str]:
     _endpoint_dead = None
     if not cfg.llm_key:
         return False, "未配置 API key（不影响运行，只是收不到人话解读）"
+    if not (cfg.llm_base_url and cfg.llm_model):
+        return False, "未配置模型地址或模型名（需设 ARK_LLM_BASE_URL 与 ARK_LLM_MODEL）"
     out = _ask(cfg, "回复两个字：正常", max_tokens=20)
     return (True, f"{cfg.llm_provider}/{cfg.llm_model} 返回: {out}") if out \
         else (False, f"{cfg.llm_provider}/{cfg.llm_model} 没有返回内容")

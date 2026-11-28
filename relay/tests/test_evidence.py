@@ -535,7 +535,9 @@ def _part_evidence_main():  # noqa: C901
     class C3(C1):
         wecom_bot_url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=KEY123"
     check("备用路全关：配了企业微信应用和群机器人也不排进去", [type(u).__name__ for u in ev.uploaders(C3)], [])
-    check("备用路的代码还在（手动用）", all(hasattr(ev, k) for k in ("WeComFiles", "WeComBotFiles", "Gofile")))
+    check("备用路代码保留企业微信，已彻底删掉停用的 Gofile",
+          (hasattr(ev, "WeComFiles"), hasattr(ev, "WeComBotFiles"), hasattr(ev, "Gofile"), hasattr(ev, "GOFILE")),
+          (True, True, False, False))
     check("群机器人从网址里取 key", ev.WeComBotFiles(C3.wecom_bot_url).key, "KEY123")
     posts = []
     def fake_post(url, data, ctype, timeout):
@@ -2757,7 +2759,8 @@ def _part_module_table():
 
     ROOT = Path(__file__).resolve().parents[1]
     doc = (ROOT / "README.md").read_text(encoding="utf-8")
-    mods = {p.stem for p in [p for p in (ROOT / "ark_relay").rglob("*.py") if not {"okww_files", "machinechecks", "machinechecks.py"} & set(p.parts)]
+    mods = {p.stem for p in [p for p in (ROOT / "ark_relay").rglob("*.py")
+                            if not {"okww_files", "machinechecks", "machinechecks.py", "phone_parts"} & set(p.parts)]
             if not p.stem.startswith("_")} | {"service"}
 
     listed = set(re.findall(r"`(\w+)\.py`", doc))
@@ -3460,5 +3463,128 @@ def _part_daily_upload_concurrency_and_midnight():
             os.environ["ARK_LOG_FILE"] = saved_state[5]
 
 
+def _part_cos_list_delete_and_config_cleanup():
+    """Cos.list_objects / Cos.delete_object 签名与 XML 分页实测，及 Gofile/DeepSeek 清理核验。"""
+    import hashlib
+    import hmac
+    import io
+    import os
+    import urllib.error
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from ark_relay.core import config as cfg_mod, summary
+    from ark_relay.features import evidence as ev
+
+    print("[Cos.authorization 支持 q-url-param-list 签名校验]")
+    cos = ev.Cos("AKIDTEST", "SKEYTEST", "ark-diag-1315873325", "ap-shanghai")
+    auth = cos.authorization("GET", "", now=1700000060, ttl=3600, params={"prefix": "cmd/", "max-keys": "100"})
+    parsed_auth = dict(part.split("=", 1) for part in auth.split("&"))
+    check("q-header-list 只签 host", parsed_auth["q-header-list"], "host")
+    check("q-url-param-list 按字典序包含全部 query 参数", parsed_auth["q-url-param-list"], "max-keys;prefix")
+    # 独立按腾讯云官方公式重算签名，字节级比对
+    kt = "1700000000;1700003600"
+    sk = hmac.new(b"SKEYTEST", kt.encode(), hashlib.sha1).hexdigest()
+    http_str = "get\n/\nmax-keys=100&prefix=cmd%2F\nhost=ark-diag-1315873325.cos.ap-shanghai.myqcloud.com\n"
+    sts = f"sha1\n{kt}\n{hashlib.sha1(http_str.encode()).hexdigest()}\n"
+    want_sig = hmac.new(sk.encode(), sts.encode(), hashlib.sha1).hexdigest()
+    check("q-signature 与腾讯云官方 SHA1 算法字节一致", parsed_auth["q-signature"], want_sig)
+
+    print("\n[Cos.list_objects 自动翻页解析 ListBucketResult XML（含命名空间与无命名空间）]")
+    seen_reqs: list[tuple[str, str, str]] = []
+    xml_page1 = b'''<?xml version="1.0" encoding="UTF-8"?>
+    <ListBucketResult xmlns="http://www.qcloud.com/document/product/436/7734">
+      <Name>ark-diag-1315873325</Name>
+      <Prefix>cmd/</Prefix>
+      <IsTruncated>true</IsTruncated>
+      <NextMarker>cmd/1700000002-1700000002000-bbbb2222.json</NextMarker>
+      <Contents><Key>cmd/1700000001-1700000001000-aaaa1111.json</Key><Size>120</Size></Contents>
+      <Contents><Key>cmd/1700000002-1700000002000-bbbb2222.json</Key><Size>130</Size></Contents>
+    </ListBucketResult>'''
+    xml_page2 = b'''<?xml version="1.0" encoding="UTF-8"?>
+    <ListBucketResult>
+      <Name>ark-diag-1315873325</Name>
+      <Prefix>cmd/</Prefix>
+      <IsTruncated>false</IsTruncated>
+      <Contents><Key>cmd/1700000003-1700000003000-cccc3333.json</Key><Size>140</Size></Contents>
+    </ListBucketResult>'''
+
+    class _Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    pages = [xml_page1, xml_page2]
+
+    def _fake_open(req, timeout=None):
+        seen_reqs.append((req.get_method(), req.full_url, req.get_header("Authorization") or ""))
+        if req.get_method() == "GET":
+            return _Resp(pages.pop(0))
+        if req.get_method() == "DELETE":
+            if req.full_url.endswith("missing.json"):
+                raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(b""))
+            if req.full_url.endswith("denied.json"):
+                raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(b""))
+            return _Resp(b"")
+        raise AssertionError(f"unexpected method: {req.get_method()}")
+
+    orig_open = ev.urllib.request.urlopen
+    ev.urllib.request.urlopen = _fake_open
+    try:
+        keys = cos.list_objects("cmd/", max_keys=2, timeout=10)
+        check("两页 XML 合并解析出全部 3 个对象键", keys, [
+            "cmd/1700000001-1700000001000-aaaa1111.json",
+            "cmd/1700000002-1700000002000-bbbb2222.json",
+            "cmd/1700000003-1700000003000-cccc3333.json",
+        ])
+        check("第 1 页带 prefix 和 max-keys 签名",
+              ("prefix=cmd%2F" in seen_reqs[0][1] and "q-url-param-list=max-keys;prefix" in seen_reqs[0][2]),
+              True)
+        check("第 2 页带 marker 续翻页且签名包含 marker",
+              ("marker=" in seen_reqs[1][1] and "q-url-param-list=marker;max-keys;prefix" in seen_reqs[1][2]),
+              True)
+
+        print("\n[Cos.delete_object 204/404 视为已清理，403 抛出异常]")
+        seen_reqs.clear()
+        check("删除存在对象返回 True", cos.delete_object("cmd/1700000001-1700000001000-aaaa1111.json"), True)
+        check("DELETE 签名走 host 且路径正确",
+              (seen_reqs[0][0], seen_reqs[0][1].endswith("/cmd/1700000001-1700000001000-aaaa1111.json"),
+               "q-header-list=host" in seen_reqs[0][2]),
+              ("DELETE", True, True))
+        check("删除 404 不存在对象也返回 True（幂等清理）", cos.delete_object("cmd/missing.json"), True)
+        raised_403 = False
+        try:
+            cos.delete_object("cmd/denied.json")
+        except urllib.error.HTTPError as exc:
+            raised_403 = exc.code == 403
+        check("删除 403 无权限抛出 HTTPError", raised_403, True)
+    finally:
+        ev.urllib.request.urlopen = orig_open
+
+    print("\n[Config.cos_diag_bucket 默认值与 DeepSeek 残留彻底清空]")
+    saved_env = {k: os.environ.pop(k, None) for k in (
+        "ARK_COS_DIAG_BUCKET", "COS_DIAG_BUCKET", "ARK_LLM_BASE_URL", "ARK_LLM_MODEL", "ARK_LLM_KEY")}
+    try:
+        c_def = cfg_mod.Config()
+        check("cos_diag_bucket 默认值对齐 ark-diag-1315873325", c_def.cos_diag_bucket, "ark-diag-1315873325")
+        check("Config 默认不再残留 deepseek 地址或模型名", (c_def.llm_base_url, c_def.llm_model), ("", ""))
+        os.environ["COS_DIAG_BUCKET"] = "custom-diag-2"
+        check("COS_DIAG_BUCKET 生效", cfg_mod.Config().cos_diag_bucket, "custom-diag-2")
+        os.environ["ARK_COS_DIAG_BUCKET"] = "custom-diag-1"
+        check("ARK_COS_DIAG_BUCKET 优先于 COS_DIAG_BUCKET", cfg_mod.Config().cos_diag_bucket, "custom-diag-1")
+        os.environ["ARK_LLM_KEY"] = "sk-only-key"
+        c_key_only = cfg_mod.Config()
+        check("只配了 ARK_LLM_KEY 未配地址/模型时 summary._ask 安全返回空串", summary._ask(c_key_only, "hi"), "")
+        ok_chk, msg_chk = summary.check(c_key_only)
+        check("summary.check 明确提示缺地址/模型且不崩溃", (ok_chk, "ARK_LLM_BASE_URL" in msg_chk), (False, True))
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_evidence_main, _part_evidence_archive, _part_evidence_cli_window, _part_evidence_daily_silent, _part_evidence_maaend_live_logs, _part_evidence_notify_once, _part_evidence_relay_after_run, _part_evidence_saved_count, _part_evidence_sources_unreachable, _part_error_evidence, _part_game_evidence, _part_held_push_keeps_evidence, _part_task_shots, _part_tacet_shots, _part_self_attrs_main, _part_self_heal_red, _part_undefined_names, _part_module_table, _part_parts, _part_scripts_relay_attrs, _part_scripts_running_asks_automas, _part_scripts_cache_toctou, _part_snap_timeout_thread_safety, _part_daily_upload_concurrency_and_midnight]))
+    sys.exit(run_parts([_part_evidence_main, _part_evidence_archive, _part_evidence_cli_window, _part_evidence_daily_silent, _part_evidence_maaend_live_logs, _part_evidence_notify_once, _part_evidence_relay_after_run, _part_evidence_saved_count, _part_evidence_sources_unreachable, _part_error_evidence, _part_game_evidence, _part_held_push_keeps_evidence, _part_task_shots, _part_tacet_shots, _part_self_attrs_main, _part_self_heal_red, _part_undefined_names, _part_module_table, _part_parts, _part_scripts_relay_attrs, _part_scripts_running_asks_automas, _part_scripts_cache_toctou, _part_snap_timeout_thread_safety, _part_daily_upload_concurrency_and_midnight, _part_cos_list_delete_and_config_cleanup]))

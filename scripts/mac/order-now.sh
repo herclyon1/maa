@@ -50,10 +50,86 @@ ENV="$HOME/.config/ark/push.env"
 TOPIC="$(sed -n 's/^ARK_PHONE_TOPIC=//p' "$ENV" 2>/dev/null | tail -1 | tr -d '\r')"
 PIN="$(sed -n 's/^ARK_PHONE_PIN=//p' "$ENV" 2>/dev/null | tail -1 | tr -d '\r')"
 [[ -n "$TOPIC" && -n "$PIN" ]] || { echo "✗ $ENV 里没有 ARK_PHONE_TOPIC / ARK_PHONE_PIN——按 ~/.config/ark/密钥总表.md 补上" >&2; exit 1; }
-MSG="$("$MAC_PY" -c 'import json,sys,time; print(json.dumps({"v":1,"kind":"cmd","pin":sys.argv[1],"ts":int(time.time()),"body":json.loads(sys.argv[2])}, ensure_ascii=False))' "$PIN" "$BODY")"
-code="$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' -X POST --data-binary "$MSG" "https://ntfy.sh/$TOPIC")"
-[[ "$code" == "200" ]] || { echo "✗ ntfy 回了 $code" >&2; exit 1; }
-echo "▶ 已发到机器（ntfy ${code}）：$BODY —— 去 relay.log 看「📱 手机指令」"
+DIAG_BUCKET="${ARK_COS_DIAG_BUCKET:-}"
+if [ -z "$DIAG_BUCKET" ]; then
+  DIAG_BUCKET="$(sed -n 's/^ARK_COS_DIAG_BUCKET=//p' "$ENV" 2>/dev/null | tail -1 | tr -d '\r')"
+fi
+if [ -z "$DIAG_BUCKET" ]; then
+  DIAG_BUCKET="$(sed -n 's/^COS_DIAG_BUCKET=//p' "$ENV" 2>/dev/null | tail -1 | tr -d '\r')"
+fi
+DIAG_BUCKET="${DIAG_BUCKET:-ark-diag-1315873325}"
+NTFY_BASE="${ARK_NTFY_BASE:-https://ntfy.sh}"
+COS_BASE="${ARK_CMD_COS_BASE:-https://${DIAG_BUCKET}.cos.ap-shanghai.myqcloud.com}"
+
+# 按 BLOCKER-02 协议生成唯一 cmd_id（<13位毫秒>-<8位小写hex>）与字节一致的信封，并并行双写 ntfy + COS 匿名只写桶（D213 零加密）。
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+META_OUT="$("$MAC_PY" - "$PIN" "$BODY" "$TMP_DIR/msg.json" <<'PY'
+import json, sys, time, uuid
+from pathlib import Path
+ts_ms = time.time_ns() // 1_000_000
+ts = ts_ms // 1000
+cmd_id = f"{ts_ms}-{uuid.uuid4().hex[:8]}"
+env = {
+    "v": 1,
+    "kind": "cmd",
+    "pin": sys.argv[1],
+    "ts": ts,
+    "cmd_id": cmd_id,
+    "body": json.loads(sys.argv[2]),
+}
+raw = json.dumps(env, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+Path(sys.argv[3]).write_bytes(raw)
+print(f"{ts} {cmd_id} cmd/{ts}-{cmd_id}.json")
+PY
+)"
+read -r _TS CMD_ID COS_KEY <<< "$META_OUT"
+unset _TS
+
+(
+  c="$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' \
+    -X POST --data-binary @"$TMP_DIR/msg.json" \
+    "${NTFY_BASE%/}/${TOPIC}" || true)"
+  printf '%s' "${c:-000}" > "$TMP_DIR/ntfy.code"
+) &
+PID_NTFY=$!
+
+(
+  c="$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' \
+    -X PUT \
+    -H "Content-Type: application/json" \
+    -H "x-cos-forbid-overwrite: true" \
+    --data-binary @"$TMP_DIR/msg.json" \
+    "${COS_BASE%/}/${COS_KEY}" || true)"
+  printf '%s' "${c:-000}" > "$TMP_DIR/cos.code"
+) &
+PID_COS=$!
+
+wait "$PID_NTFY" || true
+wait "$PID_COS" || true
+ntfy_code="$(cat "$TMP_DIR/ntfy.code" 2>/dev/null || echo 000)"
+cos_code="$(cat "$TMP_DIR/cos.code" 2>/dev/null || echo 000)"
+
+ntfy_ok=0
+if [[ "$ntfy_code" =~ ^2[0-9][0-9]$ ]]; then
+  ntfy_ok=1
+fi
+cos_ok=0
+if [[ "$cos_code" =~ ^2[0-9][0-9]$ || "$cos_code" == "409" ]]; then
+  cos_ok=1
+fi
+
+if [ "$ntfy_ok" = 0 ] && [ "$cos_ok" = 0 ]; then
+  echo "✗ 双通道均失败（ntfy ${ntfy_code}，COS ${cos_code}，cmd_id ${CMD_ID}）" >&2
+  exit 1
+fi
+if [ "$ntfy_ok" = 1 ] && [ "$cos_ok" = 1 ]; then
+  echo "▶ 已双写发到机器（ntfy ${ntfy_code} + COS ${cos_code}，cmd_id ${CMD_ID}）：$BODY —— 去 relay.log 看「📱 手机指令」"
+elif [ "$ntfy_ok" = 1 ]; then
+  echo "▶ 已发到机器（ntfy ${ntfy_code}，COS 写失败 ${cos_code}，cmd_id ${CMD_ID}）：$BODY —— 去 relay.log 看「📱 手机指令」"
+else
+  echo "▶ 已发到机器（经云端 COS 补收 ${cos_code}，ntfy 回 ${ntfy_code}，cmd_id ${CMD_ID}）：$BODY —— 去 relay.log 看「📱 手机指令」"
+fi
 
 if [ "$NO_ABORT" = 1 ]; then
   exit 0

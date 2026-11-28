@@ -274,70 +274,14 @@ LAST_SEEN: dict[str, str] = {}
 LAST_ERRORS: dict[str, str] = {}
 
 
-GOFILE = "https://api.gofile.io"
-
-
-class Gofile:
-    """Guest uploads into one folder, token and folder id remembered in the state dir."""
-
-    def __init__(self, state_dir: Path):
-        self.cred = state_dir / "evidence" / "gofile.json"
-        self.token = ""
-        self.folder = ""
-        if self.cred.exists():
-            try:
-                d = json.loads(self.cred.read_text(encoding="utf-8"))
-                self.token, self.folder = d.get("token", ""), d.get("folder", "")
-            except (OSError, ValueError):
-                pass
-
-    def _server(self, timeout: int) -> str:
-        with urllib.request.urlopen(f"{GOFILE}/servers", timeout=timeout) as r:
-            d = json.loads(r.read())
-        return d["data"]["servers"][0]["name"]
-
-    def upload(self, path: Path, timeout: int = 900) -> dict:
-        boundary = uuid.uuid4().hex
-        fields = []
-        if self.token:
-            fields.append(("token", self.token))
-        if self.folder:
-            fields.append(("folderId", self.folder))
-        body = b""
-        for k, v in fields:
-            body += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").encode()
-        body += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{path.name}\"\r\n"
-                 "Content-Type: application/octet-stream\r\n\r\n").encode()
-        body += path.read_bytes() + f"\r\n--{boundary}--\r\n".encode()
-        req = urllib.request.Request(f"https://{self._server(timeout)}.gofile.io/contents/uploadfile", data=body,
-                                     headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-                                     **({"method": "POST"}))
-        if self.token:
-            req.add_header("Authorization", f"Bearer {self.token}")
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            d = json.loads(r.read())
-        if d.get("status") != "ok":
-            raise RuntimeError(f"gofile: {d}")
-        data = d["data"]
-        if not self.token:
-            self.token = data.get("guestToken", "")
-            self.folder = data.get("parentFolder", "")
-            self.cred.parent.mkdir(parents=True, exist_ok=True)
-            from ark_relay.core.config import atomic_write_text  # noqa: PLC0415
-            atomic_write_text(self.cred, json.dumps({"token": self.token, "folder": self.folder}))
-        return {"id": data.get("id"), "name": data.get("name"), "page": data.get("downloadPage"),
-                "size": path.stat().st_size, "md5": data.get("md5")}
-
-
 class Cos:
-    """Tencent Cloud COS through the XML API: one signed PUT per file, no SDK.
+    """腾讯云 COS 轻量 XML API 客户端：只用标准库 HMAC-SHA1 签名，绝不引入笨重且带风险的第三方 SDK。
 
-    Signature per the official recipe (q-sign-algorithm=sha1): SignKey =
-    HMAC-SHA1(SecretKey, KeyTime); StringToSign = "sha1\n{KeyTime}\n{sha1(HttpString)}\n";
-    HttpString = "{method}\n{path}\n\nhost={host}\n". Objects land under
-    `<run_id>/<name>`; the returned `url` is the plain object URL and `page` a
-    signed GET of it valid PAGE_TTL_S - the bucket is private, so the plain URL
-    answers 403 to anyone tapping it in a push.
+    签名按腾讯云官方 q-sign-algorithm=sha1 规范：
+    SignKey = HMAC-SHA1(SecretKey, KeyTime)；
+    HttpString = "{method}\\n{path}\\n{http_params}\\nhost={host}\\n"；
+    StringToSign = "sha1\\n{KeyTime}\\n{sha1(HttpString)}\\n"。
+    支持上传（PUT）、查询大小（HEAD）、列举目录（GET ?prefix=...，解析 ListBucketResult XML）与删除对象（DELETE）。
     """
 
     PAGE_TTL_S = 31 * 86400
@@ -347,18 +291,40 @@ class Cos:
         self.host = f"{bucket}.cos.{region}.myqcloud.com"
         self.prefix = prefix.strip("/")
 
-    def authorization(self, method: str, key: str, now: "int | None" = None, ttl: int = 3600) -> str:
+    def authorization(
+        self,
+        method: str,
+        key: str,
+        now: "int | None" = None,
+        ttl: int = 3600,
+        params: "dict[str, str] | None" = None,
+    ) -> str:
+        """生成腾讯云 COS SHA1 签名串（支持对 host 与 query 参数 q-url-param-list 签名）。"""
         import hashlib  # noqa: PLC0415
         import hmac  # noqa: PLC0415
         start = int(now if now is not None else time.time()) - 60
         key_time = f"{start};{start + ttl}"
         sign_key = hmac.new(self.skey.encode(), key_time.encode(), hashlib.sha1).hexdigest()
         path = "/" + urllib.parse.quote(key, safe="/")
-        http_string = f"{method.lower()}\n{path}\n\nhost={self.host}\n"
+        if params:
+            # 按 COS 规范：参数名 URL 编码后全小写、参数值按 RFC 3986 编码，并按编码后的参数名字典序排列
+            encoded = sorted(
+                (
+                    urllib.parse.quote(str(k), safe="-_.~").lower(),
+                    urllib.parse.quote(str(v), safe="-_.~"),
+                )
+                for k, v in params.items()
+            )
+            url_param_list = ";".join(k for k, _ in encoded)
+            http_params = "&".join(f"{k}={v}" for k, v in encoded)
+        else:
+            url_param_list = ""
+            http_params = ""
+        http_string = f"{method.lower()}\n{path}\n{http_params}\nhost={self.host}\n"
         string_to_sign = f"sha1\n{key_time}\n{hashlib.sha1(http_string.encode()).hexdigest()}\n"
         signature = hmac.new(sign_key.encode(), string_to_sign.encode(), hashlib.sha1).hexdigest()
         return ("q-sign-algorithm=sha1&q-ak=" + self.sid + "&q-sign-time=" + key_time + "&q-key-time=" + key_time
-                + "&q-header-list=host&q-url-param-list=&q-signature=" + signature)
+                + "&q-header-list=host&q-url-param-list=" + url_param_list + "&q-signature=" + signature)
 
     def signed_get(self, key: str, ttl: "int | None" = None) -> str:
         """A GET URL for `key` that opens without the keys (query-string signature)."""
@@ -367,6 +333,70 @@ class Cos:
 
     def object_key(self, path: Path) -> str:
         return f"{self.prefix}/{path.name}" if self.prefix else path.name
+
+    def list_objects(self, prefix: str = "", *, max_keys: int = 1000, timeout: float = 20) -> list[str]:
+        """列举桶内指定前缀下的全部对象键（签名 host + q-url-param-list，自动翻页解析 ListBucketResult XML）。"""
+        import xml.etree.ElementTree as ET  # noqa: PLC0415
+        keys: list[str] = []
+        marker = ""
+        while True:
+            params: dict[str, str] = {"max-keys": str(max_keys)}
+            if prefix:
+                params["prefix"] = prefix
+            if marker:
+                params["marker"] = marker
+            query = "&".join(
+                f"{urllib.parse.quote(k, safe='-_.~')}={urllib.parse.quote(v, safe='-_.~')}"
+                for k, v in sorted(params.items())
+            )
+            url = f"https://{self.host}/?{query}"
+            req = urllib.request.Request(
+                url,
+                method="GET",
+                headers={"Authorization": self.authorization("GET", "", params=params)},
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                xml_bytes = r.read()
+            root = ET.fromstring(xml_bytes)
+            page_keys: list[str] = []
+            truncated = False
+            next_marker = ""
+            for child in root:
+                tag = child.tag.rsplit("}", 1)[-1]
+                if tag == "Contents":
+                    for sub in child:
+                        if sub.tag.rsplit("}", 1)[-1] == "Key" and sub.text:
+                            page_keys.append(sub.text)
+                            break
+                elif tag == "IsTruncated":
+                    truncated = (child.text or "").strip().lower() == "true"
+                elif tag == "NextMarker" and child.text:
+                    next_marker = child.text
+            keys.extend(page_keys)
+            if not truncated:
+                break
+            nxt = next_marker or (page_keys[-1] if page_keys else "")
+            if not nxt or nxt == marker:
+                break
+            marker = nxt
+        return keys
+
+    def delete_object(self, key: str, timeout: float = 20) -> bool:
+        """删除桶内指定对象（2xx 或 404 不存在都视为已清理，其余 HTTP/网络错误原样抛出）。"""
+        url = f"https://{self.host}/" + urllib.parse.quote(key, safe="/")
+        req = urllib.request.Request(
+            url,
+            method="DELETE",
+            headers={"Authorization": self.authorization("DELETE", key)},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                r.read()
+            return True
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return True
+            raise
 
     # Answers a retry cannot change. 451 is what COS returns for an account in
     # arrears (「UnavailableForLegalReasons ... account is arrears」). probe() asks
@@ -918,9 +948,7 @@ def pick_uploader(cfg, run_id: str = ""):
 
 
 def uploaders(cfg, run_id: str = "") -> list:
-    """The configured stores, best first: COS alone (WeComFiles, WeComBotFiles and
-    Gofile are not returned). An empty list means "COS not configured", and
-    save_and_upload says so."""
+    """当前启用的上传通道：仅腾讯云 COS（WeComFiles / WeComBotFiles 不自动排队）。返回空列表表示未配 COS。"""
     out: list = []
     if all(getattr(cfg, k, "") for k in ("cos_secret_id", "cos_secret_key", "cos_bucket", "cos_region")):
         out.append(Cos(cfg.cos_secret_id, cfg.cos_secret_key, cfg.cos_bucket, cfg.cos_region,
@@ -1048,7 +1076,7 @@ def save_and_upload(cfg, script: str, run_id: str, extra: list[Path] = (), *,
                 break
     if result["uploaded"]:
         result["page"] = result["uploaded"][0].get("page", "")
-        result["store"] = result["uploaded"][0].get("store", "gofile")
+        result["store"] = result["uploaded"][0].get("store", "cos")
     idx = state_dir / "evidence" / "index.jsonl"
     idx.parent.mkdir(parents=True, exist_ok=True)
     with idx.open("a", encoding="utf-8") as f:
@@ -1359,4 +1387,4 @@ def _upload_ocr_samples(cfg, up, tmp_dir: Path, day: str) -> None:
     except Exception:  # noqa: BLE001 - samples must never break the evidence upload
         _log_error_evidence.warning("海报识别结果没传上去", exc_info=True)
 
-__all__ = ['GOFILE', 'Gofile', 'JSDELIVR', 'LAST_ERRORS', 'LAST_SEEN', 'MAAEND_MAX_IMAGES', 'MAAEND_MAX_VOLUME', 'MAA_PART', 'PINS', 'Pin', 'WINDOW_SLACK', 'WeComBotFiles', 'WeComFiles', 'ZIP_CENTRAL_DIR_FIXED_BYTES', 'ZIP_EOCD_BYTES', 'ZIP_LOCAL_HEADER_OVERHEAD', '_CTX_TS', '_HEADER', '_IMAGE_EXT', '_TEXT_EXT', '_dedup', '_estimate_compressed', '_in_window', '_line_ts', '_measure_compressed', '_volumes', '_walk_sorted', 'bundle_maa', 'bundle_maaend', 'bundle_okww', 'check_sources', 'desktop_shot', 'log', 'maaend_entries', 'pick_uploader', 'pinned_text', 'prune', 'region_text', 'run_window', 'save_and_upload', 'slice_log', 'uploaders']
+__all__ = ['Cos', 'JSDELIVR', 'LAST_ERRORS', 'LAST_SEEN', 'MAAEND_MAX_IMAGES', 'MAAEND_MAX_VOLUME', 'MAA_PART', 'PINS', 'Pin', 'WINDOW_SLACK', 'WeComBotFiles', 'WeComFiles', 'ZIP_CENTRAL_DIR_FIXED_BYTES', 'ZIP_EOCD_BYTES', 'ZIP_LOCAL_HEADER_OVERHEAD', '_CTX_TS', '_HEADER', '_IMAGE_EXT', '_TEXT_EXT', '_dedup', '_estimate_compressed', '_in_window', '_line_ts', '_measure_compressed', '_volumes', '_walk_sorted', 'bundle_maa', 'bundle_maaend', 'bundle_okww', 'check_sources', 'desktop_shot', 'log', 'maaend_entries', 'pick_uploader', 'pinned_text', 'prune', 'region_text', 'run_window', 'save_and_upload', 'slice_log', 'uploaders']

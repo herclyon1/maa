@@ -4603,6 +4603,76 @@ def _part_snapshot():
     sys.exit(1 if fails else 0)
 
 
+class _FakeInboxCos:
+    prefix = "relay"
+    host = "bucket.cos.ap-shanghai.myqcloud.com"
+
+    def authorization(self, method, key):
+        return f"sig {method} {key}"
+
+
+def _verify_inbox_cos_doors(inbox, _lines, _real_once, _real_sleep, _real_cos_client):
+    """验证 Inbox COS 命中即止（0 次 GitHub/jsDelivr 请求）与显式开关 ARK_INBOX_GITHUB_FALLBACK。"""
+    import os
+
+    _cos_answer: list = []
+    _gh_answer: list = [None]
+    _order: list = []
+
+    def _fake_cos_once(cos, timeout=20, errors=None):
+        _order.append("cos")
+        got = _cos_answer[0] if _cos_answer else None
+        if got is None and errors is not None:
+            errors.append("cos: timed out")
+        return got
+
+    def _gh_once(url, timeout=20, errors=None):
+        _order.append(inbox._netloc(url))
+        return _gh_answer[0]
+
+    saved_fb = os.environ.get(inbox.GITHUB_FALLBACK_ENV)
+    inbox._log_inbox.addHandler(_lines)
+    _real_cos_once = inbox._fetch_cos_once
+    inbox._fetch_cos_once, inbox._fetch_once = _fake_cos_once, _gh_once
+    inbox._cos_client = lambda: _FakeInboxCos()
+    inbox.time.sleep = lambda s: None
+    print("\n[COS door: COS 命中即止（0 次 GitHub/jsDelivr 请求），GitHub 4 门默认关闭须显式开关]")
+    try:
+        os.environ.pop(inbox.GITHUB_FALLBACK_ENV, None)
+        _cos_answer[:], _gh_answer[:], _order[:] = [{"version": 12, "commands": []}], [{"version": 11, "commands": []}], []
+        _lines.got.clear()
+        check("COS 命中有效 JSON 立即返回", (inbox._fetch(inbox.DEFAULT_URL) or {}).get("version"), 12)
+        check("COS 命中时 0 次请求 GitHub/jsDelivr", _order, ["cos"])
+        _cos_answer[:], _gh_answer[:], _order[:] = [], [{"version": 11, "commands": []}], []
+        _lines.got.clear()
+        check("默认开关关闭且 COS 失败：直接返回 None 不回退 GitHub", inbox._fetch(inbox.DEFAULT_URL), None)
+        check("默认开关关闭且 COS 失败：0 次请求 GitHub/jsDelivr", all(x == "cos" for x in _order), True)
+        check("the WARNING names the COS door too", any("cos: timed out" in m for m in _lines.got), True)
+        os.environ[inbox.GITHUB_FALLBACK_ENV] = "1"
+        _cos_answer[:], _gh_answer[:], _order[:] = [{"version": 10, "commands": []}], [{"version": 11, "commands": []}], []
+        check("开启备用开关但 COS 已命中：仍以 COS 立即返回", (inbox._fetch(inbox.DEFAULT_URL) or {}).get("version"), 10)
+        check("开启备用开关但 COS 已命中：仍 0 次请求 GitHub/jsDelivr", _order, ["cos"])
+        _cos_answer[:], _order[:] = [], []
+        _lines.got.clear()
+        check("开启备用开关且 COS 挂了：GitHub 备用门兜底交付", (inbox._fetch(inbox.DEFAULT_URL) or {}).get("version"), 11)
+        check("COS down while fallback door answered: nothing said", _lines.got, [])
+        _gh_answer[:] = [None]
+        _lines.got.clear()
+        check("COS and every GitHub door down: None", inbox._fetch(inbox.DEFAULT_URL), None)
+        inbox._cos_client = lambda: None
+        _gh_answer[:], _order[:] = [{"version": 11, "commands": []}], []
+        inbox._fetch(inbox.DEFAULT_URL)
+        check("COS not configured on the machine (fallback on): COS not asked", "cos" in _order, False)
+    finally:
+        inbox._fetch_cos_once, inbox._fetch_once = _real_cos_once, _real_once
+        inbox._cos_client, inbox.time.sleep = _real_cos_client, _real_sleep
+        inbox._log_inbox.removeHandler(_lines)
+        if saved_fb is None:
+            os.environ.pop(inbox.GITHUB_FALLBACK_ENV, None)
+        else:
+            os.environ[inbox.GITHUB_FALLBACK_ENV] = saved_fb
+
+
 def _part_inbox_poll():
     import json
     import sys
@@ -4762,10 +4832,20 @@ def _part_inbox_poll():
             errors.append(f"{inbox._netloc(url)}: timed out")
         return got
 
+    import os
+
+    def _restore_env(name: str, saved_val) -> None:
+        if saved_val is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = saved_val
+
     print("\n[a round with no door answering, then a later round got it: transient retry at INFO]")
     inbox._fetch_once = _fake_once
     _real_cos_client = inbox._cos_client
-    inbox._cos_client = lambda: None     # GitHub doors only in this section
+    inbox._cos_client = lambda: None     # GitHub doors only in this section (with explicit opt-in switch)
+    _saved_gh_fb = os.environ.get(inbox.GITHUB_FALLBACK_ENV)
+    os.environ[inbox.GITHUB_FALLBACK_ENV] = "1"
     try:
         doors = len(inbox._alternates(inbox.DEFAULT_URL))
         _answers[:] = [None] * doors + [{"version": 7, "commands": []}] + [None] * (doors - 1)
@@ -4790,62 +4870,11 @@ def _part_inbox_poll():
         inbox._cos_client = _real_cos_client
         inbox._log_inbox.removeHandler(_lines)
         inbox._log_inbox.setLevel(old_inbox_lvl)
+        _restore_env(inbox.GITHUB_FALLBACK_ENV, _saved_gh_fb)
 
-    class _FakeCos:
-        prefix = "relay"
-        host = "bucket.cos.ap-shanghai.myqcloud.com"
-
-        def authorization(self, method, key):
-            return f"sig {method} {key}"
-
-    _cos_answer: list = []
-    _order: list = []
-
-    def _fake_cos_once(cos, timeout=20, errors=None):
-        _order.append("cos")
-        got = _cos_answer[0] if _cos_answer else None
-        if got is None and errors is not None:
-            errors.append("cos: timed out")
-        return got
-
-    def _gh_once(url, timeout=20, errors=None):
-        _order.append(inbox._netloc(url))
-        return _gh_answer[0]
-
-    _gh_answer: list = [None]
-    inbox._log_inbox.addHandler(_lines)
-    _real_cos_once = inbox._fetch_cos_once
-    inbox._fetch_cos_once, inbox._fetch_once = _fake_cos_once, _gh_once
-    inbox._cos_client = lambda: _FakeCos()
-    inbox.time.sleep = lambda s: None
-    print("\n[COS door: asked first, highest version of all doors wins]")
-    try:
-        _cos_answer[:], _gh_answer[:], _order[:] = [{"version": 12, "commands": []}], [{"version": 11, "commands": []}], []
-        _lines.got.clear()
-        check("COS newer than the CDN copies: COS's copy", (inbox._fetch(inbox.DEFAULT_URL) or {}).get("version"), 12)
-        check("COS was asked first", _order[:1], ["cos"])
-        check("the GitHub doors were still asked", len(_order), 1 + len(inbox._alternates(inbox.DEFAULT_URL)))
-        _cos_answer[:], _gh_answer[:] = [{"version": 10, "commands": []}], [{"version": 11, "commands": []}]
-        check("GitHub newer (edited by hand, COS never saw it): GitHub's copy",
-              (inbox._fetch(inbox.DEFAULT_URL) or {}).get("version"), 11)
-        _cos_answer[:], _order[:] = [], []
-        check("COS down: the GitHub doors still deliver", (inbox._fetch(inbox.DEFAULT_URL) or {}).get("version"), 11)
-        check("COS down while another door answered: nothing said", _lines.got, [])
-        _gh_answer[:] = [None]
-        _lines.got.clear()
-        check("COS and every GitHub door down: None", inbox._fetch(inbox.DEFAULT_URL), None)
-        check("the WARNING names the COS door too", any("cos: timed out" in m for m in _lines.got), True)
-        inbox._cos_client = lambda: None
-        _gh_answer[:], _order[:] = [{"version": 11, "commands": []}], []
-        inbox._fetch(inbox.DEFAULT_URL)
-        check("COS not configured on the machine: COS not asked", "cos" in _order, False)
-    finally:
-        inbox._fetch_cos_once, inbox._fetch_once = _real_cos_once, _real_once
-        inbox._cos_client, inbox.time.sleep = _real_cos_client, _real_sleep
-        inbox._log_inbox.removeHandler(_lines)
+    _verify_inbox_cos_doors(inbox, _lines, _real_once, _real_sleep, _real_cos_client)
 
     print("\n[COS not configured (no COS_* in the environment): no COS door]")
-    import os
 
     _saved = {k: os.environ.pop(k) for k in ("COS_SECRET_ID", "COS_SECRET_KEY", "COS_BUCKET", "COS_REGION")
               if k in os.environ}
@@ -4877,7 +4906,7 @@ def _part_inbox_poll():
     _real_urlopen = inbox.urllib.request.urlopen
     try:
         inbox.urllib.request.urlopen = _urlopen_ok
-        got = inbox._fetch_cos_once(_FakeCos())
+        got = inbox._fetch_cos_once(_FakeInboxCos())
         check("reads the version", (got or {}).get("version"), 2026100701)
         check("object key under relay/ (kept by the lifecycle rule)",
               _seen[0][0], "https://bucket.cos.ap-shanghai.myqcloud.com/relay/queue/config.json")
@@ -4886,7 +4915,7 @@ def _part_inbox_poll():
         errs: list = []
         _lines.got.clear()
         inbox._log_inbox.addHandler(_lines)
-        check("no object yet: None", inbox._fetch_cos_once(_FakeCos(), errors=errs), None)
+        check("no object yet: None", inbox._fetch_cos_once(_FakeInboxCos(), errors=errs), None)
         check("noted for the all-doors warning", len(errs) == 1 and errs[0].startswith("cos:"), True)
         check("one door failing logs nothing above debug", _lines.got, [])
     finally:
@@ -5390,5 +5419,368 @@ def _part_snapshot_runtime_csv():
         snapshot._okww_alive.update(saved_cache)
 
 
+def _part_blocker02_cos_cmd_and_dual_write():
+    """BLOCKER-02 混合通道实测：cmd_id 跨通道去重、48h/7d 离线 COS 补收与 DELETE、42908 退避补收、Quota 告警与 order-now.sh 双写。"""
+    import http.server
+    import io
+    import json
+    import logging
+    import os
+    import re
+    import subprocess
+    import threading
+    import time
+    import types
+    import urllib.error
+    import urllib.request
+
+    from ark_relay.features import phone
+
+    PIN = "9527"
+
+    class _MemCmdCos:
+        """内存模拟 ark-diag-1315873325 诊断桶，记录每次 LIST / GET / DELETE 行为。"""
+
+        def __init__(self):
+            self.objects: dict[str, bytes] = {}
+            self.list_calls: list[float] = []
+            self.deleted: list[str] = []
+
+        def put_cmd(self, ts: int, cmd_id: str, body: dict, *, pin: str = PIN) -> str:
+            key = f"cmd/{ts}-{cmd_id}.json"
+            raw = json.dumps(
+                {"v": 1, "kind": "cmd", "pin": pin, "ts": ts, "cmd_id": cmd_id, "body": body},
+                ensure_ascii=False, separators=(",", ":"),
+            ).encode("utf-8")
+            self.objects[key] = raw
+            return key
+
+        def list_objects(self, prefix: str = "", *, max_keys: int = 1000, timeout: float = 20) -> list[str]:
+            self.list_calls.append(phone.time.time())
+            return sorted(k for k in self.objects if k.startswith(prefix))
+
+        def get_object(self, key: str, timeout: float = 20) -> "bytes | None":
+            return self.objects.get(key)
+
+        def delete_object(self, key: str, timeout: float = 20) -> bool:
+            self.deleted.append(key)
+            self.objects.pop(key, None)
+            return True
+
+    class _FakeResp(io.BytesIO):
+        def __init__(self, data: bytes, status: int = 200):
+            super().__init__(data)
+            self.status = status
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    print("[1. 同一指令先经 ntfy 收到、下次开机再由 COS cmd/* 拉到同 cmd_id → 严格只执行 1 次并清理 COS]")
+    sd1 = tmpdir("b02-dedup-")
+    cos1 = _MemCmdCos()
+    now1 = int(time.time())
+    cid1 = f"{now1 * 1000}-a1b2c3d4"
+    env_raw1 = json.dumps(
+        {"v": 1, "kind": "cmd", "pin": PIN, "ts": now1, "cmd_id": cid1,
+         "body": {"action": "skip_shutdown", "on": True}},
+        ensure_ascii=False, separators=(",", ":"),
+    )
+    ntfy_line1 = json.dumps(
+        {"id": "ntfy-id-001", "time": now1, "event": "message", "message": env_raw1},
+        ensure_ascii=False,
+    ) + "\n"
+    cos_key1 = cos1.put_cmd(now1, cid1, {"action": "skip_shutdown", "on": True})
+
+    saved_urllib = phone.urllib
+    ntfy_reply = [ntfy_line1.encode("utf-8")]
+    phone.urllib = types.SimpleNamespace(
+        request=types.SimpleNamespace(
+            Request=urllib.request.Request,
+            urlopen=lambda req, timeout=None: _FakeResp(ntfy_reply[0]),
+        ),
+        error=urllib.error,
+    )
+    try:
+        # 第一次开机：ntfy 收到该指令（未挂 cmd_cos，模拟在线/上次开机经 ntfy 收到）
+        box_a = phone.Mailbox("topic-b02", PIN, sd1)
+        cmds_a = box_a.fetch()
+        check("首次经 ntfy 收到 1 条指令且带上 cmd_id",
+              (len(cmds_a), cmds_a[0].get("action"), cmds_a[0]["_meta"].get("cmd_id")),
+              (1, "skip_shutdown", cid1))
+        # 下次开机：ntfy 缓存已空，但 COS cmd/* 上留着同 cmd_id 对象
+        ntfy_reply[0] = b""
+        box_b = phone.Mailbox("topic-b02", PIN, sd1, cmd_cos=cos1)
+        cmds_b = box_b.fetch()
+        check("下次开机 COS 拉到同 cmd_id：严格不重复执行（0 条）", cmds_b, [])
+        check("重复 COS 对象被立即 DELETE 清理", (cos_key1 in cos1.deleted, cos_key1 in cos1.objects), (True, False))
+
+        # 反向场景：开机 ntfy 失败，COS 先补收并执行；稍后 ntfy 恢复重放同 cmd_id -> 严格只执行 1 次
+        sd_rev = tmpdir("b02-rev-")
+        cos_rev = _MemCmdCos()
+        cid_rev = f"{now1 * 1000}-deadbeef"
+        k_rev = cos_rev.put_cmd(now1, cid_rev, {"action": "tacet_shots", "on": False})
+        ntfy_fail = [True]
+
+        def _open_rev(req, timeout=None):
+            if ntfy_fail[0]:
+                raise urllib.error.URLError("ntfy timeout")
+            raw_r = json.dumps(
+                {"v": 1, "kind": "cmd", "pin": PIN, "ts": now1, "cmd_id": cid_rev,
+                 "body": {"action": "tacet_shots", "on": False}},
+                ensure_ascii=False, separators=(",", ":"),
+            )
+            line_r = json.dumps({"id": "ntfy-late-9", "time": now1, "event": "message", "message": raw_r}) + "\n"
+            return _FakeResp(line_r.encode("utf-8"))
+
+        phone.urllib = types.SimpleNamespace(
+            request=types.SimpleNamespace(Request=urllib.request.Request, urlopen=_open_rev),
+            error=urllib.error,
+        )
+        box_rev = phone.Mailbox("topic-rev", PIN, sd_rev, cmd_cos=cos_rev)
+        got_boot = box_rev.fetch()
+        check("ntfy 开机失败时 COS 仍成功补收并立即删对象",
+              (len(got_boot), got_boot[0]["action"], k_rev in cos_rev.deleted),
+              (1, "tacet_shots", True))
+        ntfy_fail[0] = False
+        got_late = box_rev._read_backlog()
+        check("ntfy 恢复后重放同 cmd_id：被去重拦截 0 重复执行", got_late, [])
+
+        print("\n[2. 关机 48 小时后（>24h <7d）COS cmd/* 指令 → 100% 补收执行并 DELETE；超 7 天清理不执行]")
+        sd2 = tmpdir("b02-48h-")
+        cos2 = _MemCmdCos()
+        t_48h = now1 - 48 * 3600
+        t_8d = now1 - 8 * 24 * 3600
+        cid_48h = f"{t_48h * 1000}-48484848"
+        cid_8d = f"{t_8d * 1000}-88888888"
+        k_48h = cos2.put_cmd(t_48h, cid_48h, {"action": "set_master", "confirmed": True, "game": "鸣潮"})
+        k_8d = cos2.put_cmd(t_8d, cid_8d, {"action": "skip_shutdown", "on": True})
+        k_other_pin = cos2.put_cmd(t_48h, f"{t_48h * 1000}-ffffffff", {"action": "estop"}, pin="0000")
+        # 即使 ntfy 返回 48h 旧信封被 24h MAX_AGE 丢弃，也绝不能把 cmd_id 标死挡住 COS 7 天补收
+        ntfy_48h = json.dumps({
+            "id": "ntfy-old-48h", "time": t_48h, "event": "message",
+            "message": cos2.objects[k_48h].decode("utf-8"),
+        }) + "\n"
+        phone.urllib = types.SimpleNamespace(
+            request=types.SimpleNamespace(
+                Request=urllib.request.Request,
+                urlopen=lambda req, timeout=None: _FakeResp(ntfy_48h.encode("utf-8")),
+            ),
+            error=urllib.error,
+        )
+        box2 = phone.Mailbox("topic-48h", PIN, sd2, cmd_cos=cos2)
+        box2._defer_cos_delete = True  # 模拟生产 _start_phone_channel：执行后再显式 ack_cos_cmd 删除
+        cmds_48h = box2.fetch()
+        check("48 小时离线指令 100% 补收（超 7 天与错 PIN 被过滤）",
+              [(c["action"], c["_meta"].get("cmd_id"), c["_meta"].get("via")) for c in cmds_48h],
+              [("set_master", cid_48h, "cos")])
+        check("超 7 天过期 COS 对象已被立即 DELETE，错 PIN 保持不动",
+              (k_8d in cos2.deleted, k_other_pin in cos2.objects, k_48h in cos2.objects),
+              (True, True, True))
+        # 验证 CmdQueue.cmd_expired 对 COS 通道给 7 天，对 ntfy 通道仍给 24 小时
+        check("CmdQueue 48h COS 指令不过期，48h ntfy 指令仍过期",
+              (phone.cmd_expired({"body": cmds_48h[0], "queued": now1}, now=now1),
+               phone.cmd_expired({"body": {"action": "x", "_meta": {"sent": t_48h, "via": "live"}}, "queued": now1}, now=now1)),
+              (False, True))
+        check("执行后调用 ack_cos_cmd 立即删除云端 48h 指令对象",
+              (box2.ack_cos_cmd(cmds_48h[0]), k_48h in cos2.deleted, k_48h in cos2.objects),
+              (True, True, False))
+
+        print("\n[3. 在线 ntfy 42908 断流态触发 30s→60s→120s 退避 COS cmd/* 补收；在线正常时 0 次轮询 COS]")
+        sd3 = tmpdir("b02-42908-")
+        cos3 = _MemCmdCos()
+        fake_now = [1_795_827_000.0]
+        saved_time = phone.time
+        fake_time_mod = types.SimpleNamespace(
+            time=lambda: fake_now[0],
+            sleep=lambda s: None,
+            gmtime=time.gmtime,
+            strftime=time.strftime,
+        )
+        phone.time = fake_time_mod
+        try:
+            # 3a. 在线 ntfy 健康连接（收到 keepalive 后正常退出）：0 次 COS LIST
+            stop_healthy = [False]
+            healthy_lines = [json.dumps({"id": "k1", "time": int(fake_now[0]), "event": "keepalive"}).encode() + b"\n"]
+
+            class _HealthyStream:
+                def __iter__(self):
+                    for ln in healthy_lines:
+                        yield ln
+                    stop_healthy[0] = True
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+            phone.urllib = types.SimpleNamespace(
+                request=types.SimpleNamespace(Request=urllib.request.Request, urlopen=lambda req, timeout=None: _HealthyStream()),
+                error=urllib.error,
+            )
+            box3_ok = phone.Mailbox("topic-ok", PIN, sd3, cmd_cos=cos3)
+            box3_ok.listen(lambda b: None, lambda: stop_healthy[0])
+            check("在线 ntfy 正常连接时 0 次轮询 COS", cos3.list_calls, [])
+
+            # 3b. 在线遇到 42908 断流：验证 30s -> 60s -> 120s 退避触发 COS 补收并执行后立即 DELETE
+            sd3b = tmpdir("b02-42908-backoff-")
+            cos3b = _MemCmdCos()
+            ran_429: list[dict] = []
+            cmd_added = [False]
+            cid_429 = f"{int(fake_now[0]) * 1000}-42908abc"
+            k_429: list[str] = []
+
+            def _open_429(req, timeout=None):
+                body = b'{"code":42908,"http":429,"error":"daily message quota reached"}'
+                raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, io.BytesIO(body))
+
+            phone.urllib = types.SimpleNamespace(
+                request=types.SimpleNamespace(Request=urllib.request.Request, urlopen=_open_429),
+                error=urllib.error,
+            )
+            box3b = phone.Mailbox("topic-429", PIN, sd3b, cmd_cos=cos3b)
+            t_start = fake_now[0]
+
+            def _advance(sec):
+                fake_now[0] += sec
+                # 第 210 秒（第 3 次退避检查前）模拟手机端经 cos-only 写入一条新指令
+                if not cmd_added[0] and fake_now[0] - t_start >= 200:
+                    cmd_added[0] = True
+                    k_429.append(cos3b.put_cmd(int(fake_now[0]), cid_429, {"action": "skip_shutdown", "on": True}))
+
+            box3b._sleep = _advance
+            box3b.listen(lambda b: ran_429.append(b), lambda: fake_now[0] - t_start >= 245)
+            rel_calls = [round(t - t_start) for t in cos3b.list_calls]
+            check("42908 断流触发 30s -> 60s -> 120s 退避序列（且第 3 次命中后重置为 +30s）",
+                  rel_calls, [30, 90, 210, 240])
+            check("42908 触发 quota.full() 标记", box3b.quota.full(), True)
+            check("退避 COS 补收成功执行指令并立即 DELETE",
+                  (len(ran_429), ran_429[0]["action"], k_429[0] in cos3b.deleted, k_429[0] in cos3b.objects),
+                  (1, "skip_shutdown", True, False))
+        finally:
+            phone.time = saved_time
+    finally:
+        phone.urllib = saved_urllib
+
+    print("\n[4. Quota.read / _write 不再静默吞异常]")
+    q_warns: list[str] = []
+
+    class _QCap(logging.Handler):
+        def emit(self, record):
+            if record.levelno >= logging.WARNING:
+                q_warns.append(record.getMessage())
+
+    qh = _QCap()
+    phone.log.addHandler(qh)
+    try:
+        qdir = tmpdir("b02-quota-")
+        q = phone.Quota(qdir)
+        check("文件不存在（新一天）静默返回空字典", (q.read(), q_warns), ({}, []))
+        q._file().write_text("{broken-json", encoding="utf-8")
+        check("损坏 JSON 返回空字典且输出 WARNING 不静默吞错",
+              (q.read(), any("账本读不出来" in m for m in q_warns)), ({}, True))
+        q_warns.clear()
+        not_a_dir = tmpdir("b02-qfile-") / "file"
+        not_a_dir.write_text("x", encoding="utf-8")
+        phone.Quota(not_a_dir / "sub")._write({"hb": 1})
+        check("写入失败输出 WARNING 不静默吞错", any("账本写不进去" in m for m in q_warns), True)
+    finally:
+        phone.log.removeHandler(qh)
+
+    print("\n[5. scripts/mac/order-now.sh 真实 loopback HTTP 双写实测（字节对齐 BLOCKER-02 & D213）]")
+    if os.name == "posix":
+        repo_root = Path(__file__).resolve().parents[2]
+        order_script = repo_root / "scripts" / "mac" / "order-now.sh"
+        reqs: list[dict] = []
+        resp_codes = {"POST": 200, "PUT": 200}
+
+        class _StubHandler(http.server.BaseHTTPRequestHandler):
+            def _handle(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body_bytes = self.rfile.read(n)
+                reqs.append({
+                    "method": self.command,
+                    "path": self.path,
+                    "headers": {k.lower(): v for k, v in self.headers.items()},
+                    "body": body_bytes,
+                })
+                code = resp_codes.get(self.command, 200)
+                self.send_response(code)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def do_POST(self):
+                self._handle()
+
+            def do_PUT(self):
+                self._handle()
+
+            def log_message(self, fmt, *a):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _StubHandler)
+        t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+        t_srv.start()
+        try:
+            home = tmpdir("b02-ordernow-")
+            cfg_dir = home / ".config" / "ark"
+            cfg_dir.mkdir(parents=True)
+            (cfg_dir / "push.env").write_text("ARK_PHONE_TOPIC=dual-topic\nARK_PHONE_PIN=9527\n", encoding="utf-8")
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            env = {
+                **os.environ,
+                "HOME": str(home),
+                "ARK_NTFY_BASE": base,
+                "ARK_CMD_COS_BASE": base,
+                "ARK_ACTION_LOG": "/dev/null",
+                "MAC_PY": sys.executable,
+            }
+            payload = json.dumps({"action": "tacet_shots", "on": False})
+            # 5a. 双通道均 200：字节级一致信封 + 匿名只写头 + cmd/<ts>-<cmd_id>.json
+            r_ok = subprocess.run(["bash", str(order_script), "--no-abort", payload],
+                                  capture_output=True, text=True, env=env, timeout=20)
+            check("order-now.sh 双写退出码 0", r_ok.returncode, 0)
+            post_r = next(x for x in reqs if x["method"] == "POST")
+            put_r = next(x for x in reqs if x["method"] == "PUT")
+            check("ntfy POST 与 COS PUT 收到字节完全一致的信封", post_r["body"], put_r["body"])
+            env_obj = json.loads(put_r["body"].decode("utf-8"))
+            cid_out = str(env_obj.get("cmd_id") or "")
+            check("信封字段与 cmd_id 格式（<13位ms>-<8位hex>）严格对齐 E1",
+                  (env_obj.get("v"), env_obj.get("kind"), env_obj.get("pin"),
+                   bool(re.match(r"^\d{13}-[0-9a-f]{8}$", cid_out)),
+                   env_obj.get("body")),
+                  (1, "cmd", "9527", True, {"action": "tacet_shots", "on": False}))
+            check("COS PUT 路径、匿名零密钥与防覆盖头严格对齐 BLOCKER-02 & D213",
+                  (post_r["path"], put_r["path"],
+                   put_r["headers"].get("content-type"),
+                   put_r["headers"].get("x-cos-forbid-overwrite"),
+                   "authorization" in put_r["headers"]),
+                  ("/dual-topic", f"/cmd/{env_obj['ts']}-{cid_out}.json", "application/json", "true", False))
+            # 5b. ntfy 429 + COS 200 -> 仍成功（经云端 COS 补收）
+            resp_codes.update(POST=429, PUT=200)
+            r_cos_only = subprocess.run(["bash", str(order_script), "--no-abort", payload],
+                                        capture_output=True, text=True, env=env, timeout=20)
+            check("ntfy 429 但 COS 200 仍成功", (r_cos_only.returncode, "COS 补收" in r_cos_only.stdout), (0, True))
+            # 5c. ntfy 503 + COS 409 -> 409 视为幂等已落盘仍成功
+            resp_codes.update(POST=503, PUT=409)
+            r_409 = subprocess.run(["bash", str(order_script), "--no-abort", payload],
+                                   capture_output=True, text=True, env=env, timeout=20)
+            check("COS 409 幂等落盘算成功", r_409.returncode, 0)
+            # 5d. 双通道均失败 -> 退出码非 0
+            resp_codes.update(POST=502, PUT=403)
+            r_both_fail = subprocess.run(["bash", str(order_script), "--no-abort", payload],
+                                         capture_output=True, text=True, env=env, timeout=20)
+            check("双通道均失败时退出非 0 且报双码",
+                  (r_both_fail.returncode != 0, "502" in r_both_fail.stderr and "403" in r_both_fail.stderr),
+                  (True, True))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_phone_main, _part_phone_channel_boot, _part_phone_cmd_gate, _part_phone_cmd_queue, _part_phone_drained_failure_pushed, _part_phone_gzip, _part_phone_order_failed_pushed, _part_phone_quiet, _part_phone_receipts, _part_phone_sent, _part_phone_silent, _part_phone_stale_cmd, _part_phone_state, _part_phone_state_cos, _part_receipt_target, _part_channel_down, _part_cli_commands, _part_cmd_test_channels, _part_command_table, _part_commands_gates, _part_mailbox_close_windows, _part_payload_roundtrip, _part_test_windows, _part_heartbeat_main, _part_heartbeat_cos, _part_resources, _part_snapshot, _part_inbox_poll, _part_monthcard_concurrency_and_io, _part_state_pusher_concurrency, _part_stage_paths_v57_and_estop_kill, _part_snapshot_runtime_csv]))
+    sys.exit(run_parts([_part_phone_main, _part_phone_channel_boot, _part_phone_cmd_gate, _part_phone_cmd_queue, _part_phone_drained_failure_pushed, _part_phone_gzip, _part_phone_order_failed_pushed, _part_phone_quiet, _part_phone_receipts, _part_phone_sent, _part_phone_silent, _part_phone_stale_cmd, _part_phone_state, _part_phone_state_cos, _part_receipt_target, _part_channel_down, _part_cli_commands, _part_cmd_test_channels, _part_command_table, _part_commands_gates, _part_mailbox_close_windows, _part_payload_roundtrip, _part_test_windows, _part_heartbeat_main, _part_heartbeat_cos, _part_resources, _part_snapshot, _part_inbox_poll, _part_monthcard_concurrency_and_io, _part_state_pusher_concurrency, _part_stage_paths_v57_and_estop_kill, _part_snapshot_runtime_csv, _part_blocker02_cos_cmd_and_dual_write]))
