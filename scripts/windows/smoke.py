@@ -88,7 +88,7 @@ print(f"SMOKE 导入 {len(mods_to_import)} 个模块（共 {len(mods)} 个），
 #    and the sections it declares must be the ones the store actually has.
 try:
     from ark_relay.core import statestore
-    store = statestore.StateStore(ROOT / "state")
+    store = statestore.StateStore(ROOT / "state", read_only=True)
     for sec in statestore.SECTIONS:
         store.section(sec)
     print(f"SMOKE 状态表 {len(statestore.SECTIONS)} 段全部可读")

@@ -9,6 +9,7 @@ import os
 import sqlite3
 import sys
 import threading
+import time
 import types
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -132,6 +133,69 @@ def _part_wal_concurrency_and_migration():
     seen_list = final_store.get("queues", "phone_seen") or []
     expected_seen = n_threads * len([i for i in range(n_iters) if i % 7 == 0])
     check("并发 atomic 写入的 phone_seen 零丢失", len(seen_list), expected_seen)
+
+    print("\n[3. D-31 回退旧版再升级：较新 state.json 安全合并迁入 state.db（保留备份，并集去重记号，自写快照不误重迁）]")
+    d_rb = tmpdir("wal-rollback-")
+    s_rb = StateStore(d_rb)
+    s_rb.set("queues", "phone_seen", ["m1", "m2"])
+    s_rb.set("marks", "alerted:2026-11-28", ["k-db-only", "k-shared"])
+    s_rb.set("modes", "debug_until", "2026-11-29 08:30")
+    s_rb.set("versions", "code", "20261129010000")
+    # 模拟正常重启（state.json 是本版刚导出的镜像，即使 mtime 略晚也不应触发重迁）
+    json_p = d_rb / statestore.FILE
+    db_p = d_rb / statestore.DB_FILE
+    future_ts = time.time() + 10.0
+    os.utime(json_p, (future_ts, future_ts))
+    statestore._SWEPT.discard(str(d_rb))
+    _ = StateStore(d_rb)
+    check("本版自写兼容快照 mtime 较新时不触发误重迁（0 份 reimport 备份）",
+          list(d_rb.glob("*.pre-reimport-*.bak")), [])
+    # 模拟回退到旧版中继：旧版修改 state.json（新增 m3 / k-rollback，撤掉 debug_until，写入新版本）
+    rb_payload = json.loads(json_p.read_text(encoding="utf-8"))
+    rb_payload["queues"]["phone_seen"] = ["m1", "m3"]
+    rb_payload["marks"]["alerted:2026-11-28"] = ["k-shared", "k-rollback"]
+    rb_payload["modes"].pop("debug_until", None)
+    rb_payload["versions"]["code"] = "20261128090000"
+    json_p.write_text(json.dumps(rb_payload, ensure_ascii=False, indent=1), encoding="utf-8")
+    rb_ts = max(db_p.stat().st_mtime, time.time()) + 20.0
+    os.utime(json_p, (rb_ts, rb_ts))
+    statestore._SWEPT.discard(str(d_rb))
+    statestore._LAST_GOOD.pop(str(db_p), None)
+    s_up = StateStore(d_rb)
+    check("回退再升级：phone_seen 取并集保留双边消息不丢失不重放",
+          s_up.get("queues", "phone_seen"), ["m1", "m2", "m3"])
+    check("回退再升级：alerted:* 取并集保留双边告警记号",
+          s_up.get("marks", "alerted:2026-11-28"), ["k-db-only", "k-shared", "k-rollback"])
+    check("回退再升级：采纳旧版期间的删除与更新（debug_until 已撤、versions.code 更新）",
+          (s_up.get("modes", "debug_until"), s_up.get("versions", "code")),
+          (None, "20261128090000"))
+    check("回退再升级：同时留存 state.db 与 state.json 重迁备份",
+          (bool(list(d_rb.glob("state.db.pre-reimport-*.bak"))),
+           bool(list(d_rb.glob("state.json.reimport-*.bak")))),
+          (True, True))
+
+    print("\n[4. StateStore(read_only=True)：供 smoke.py 纯只读巡检，零建库、零迁移、零改盘]")
+    d_ro_json = tmpdir("ro-json-")
+    (d_ro_json / statestore.FILE).write_text(json.dumps(legacy_payload, ensure_ascii=False), encoding="utf-8")
+    (d_ro_json / "state.json.stray.tmp").write_text("old", encoding="utf-8")
+    os.utime(d_ro_json / "state.json.stray.tmp", (1_700_000_000, 1_700_000_000))
+    before_files = sorted(p.name for p in d_ro_json.iterdir())
+    s_ro = StateStore(d_ro_json, read_only=True)
+    check("read_only=True 可读全部 6 分区旧 state.json",
+          (s_ro.section("weekly"), s_ro.get("versions", "code")),
+          (legacy_payload["weekly"], "20261128010000"))
+    check("read_only=True 零写盘（不建 state.db、不建 .bak、不清残留文件）",
+          sorted(p.name for p in d_ro_json.iterdir()), before_files)
+    ro_refused = False
+    try:
+        s_ro.set("versions", "code", "999")
+    except PermissionError:
+        ro_refused = True
+    check("read_only=True 拒绝写操作", ro_refused, True)
+    # 同样验证已迁移到 state.db 的目录用 read_only=True 纯只读打开成功且拒写
+    s_ro_db = StateStore(d_rb, read_only=True)
+    check("read_only=True 纯只读打开 state.db 正常读出全部段",
+          s_ro_db.get("queues", "phone_seen"), ["m1", "m2", "m3"])
 
 
 def _part_fail_closed_corruption():
@@ -291,13 +355,77 @@ def _part_fail_closed_corruption():
         check("start-error.txt 原子落盘且含崩溃信息",
               "RuntimeError: test-crash" in (d_app / app_main.START_ERROR).read_text(encoding="utf-8"), True)
 
+        # 4b. preupdate.should_run 遇损坏 state.db：记录 ERROR、保留 .corrupt-* 且不覆写清盘，同时返回 True 不静默禁用预更新
+        from ark_relay.features import preupdate
+        d_pu = tmpdir("corrupt-preupdate-")
+        t_pu = datetime(2026, 11, 29, 8, 45, tzinfo=SERVER_TZ)
+        preupdate.mark_run(d_pu, t_pu, clean=True)
+        bad_pu = b"corrupt-preupdate-db-bytes"
+        (d_pu / statestore.DB_FILE).write_bytes(bad_pu)
+        statestore._DB_INITIALIZED.discard(str(d_pu / statestore.DB_FILE))
+        err_logs.clear()
+        preupdate.log.addHandler(cap)
+        try:
+            run_on_corrupt = preupdate.should_run(d_pu, t_pu)
+            preupdate.mark_run(d_pu, t_pu, clean=True)
+        finally:
+            preupdate.log.removeHandler(cap)
+        check("preupdate.should_run 遇损坏 state.db 返回 True 且 statestore/preupdate 均打 ERROR",
+              (run_on_corrupt,
+               any(n == "ark.statestore" for n, _ in err_logs),
+               any(n == preupdate.log.name for n, _ in err_logs)),
+              (True, True, True))
+        check("preupdate 遇损坏 state.db 留存 .corrupt-* 且原损坏文件未被 mark_run 覆写清盘",
+              (bool(list(d_pu.glob("state.db.corrupt-*"))), (d_pu / statestore.DB_FILE).read_bytes()),
+              (True, bad_pu))
+
         d_lock = tmpdir("singleton-atomic-")
         cfg_lock = Config(state_dir=d_lock)
         got_lock = cli_main._acquire_singleton(cfg_lock)
-        check("_acquire_singleton 原子写入当前 PID",
-              (got_lock is not None, (d_lock / "relay.lock").read_text(encoding="utf-8").strip()),
-              (True, str(os.getpid())))
-        check("_acquire_singleton 检测到活 PID 拒绝双开", cli_main._acquire_singleton(cfg_lock), None)
+        try:
+            check("_acquire_singleton 原子独占建锁并写入当前 PID",
+                  (got_lock is not None, (d_lock / "relay.lock").read_text(encoding="utf-8").strip()),
+                  (True, str(os.getpid())))
+            check("_acquire_singleton 检测到活 PID 拒绝双开", cli_main._acquire_singleton(cfg_lock), None)
+        finally:
+            if hasattr(got_lock, "close"):
+                got_lock.close()
+        # 并发启动竞态验证：8 线程同时抢同一空目录锁，只允许恰好 1 个成功（彻底消除 TOCTOU）
+        d_race = tmpdir("singleton-race-")
+        cfg_race = Config(state_dir=d_race)
+        barrier = threading.Barrier(8)
+        race_results: list[object | None] = [None] * 8
+
+        def _race_worker(idx: int) -> None:
+            barrier.wait()
+            race_results[idx] = cli_main._acquire_singleton(cfg_race)
+
+        ts_race = [threading.Thread(target=_race_worker, args=(i,)) for i in range(8)]
+        for th in ts_race:
+            th.start()
+        for th in ts_race:
+            th.join()
+        winners = [r for r in race_results if r is not None]
+        for w in winners:
+            if hasattr(w, "close"):
+                w.close()
+        check("_acquire_singleton 8 线程并发抢锁仅 1 个胜出（零 TOCTOU）", len(winners), 1)
+        # 陈旧死 PID 锁自动清理并重新独占建锁
+        d_stale = tmpdir("singleton-stale-")
+        (d_stale / "relay.lock").write_text("99999999\n", encoding="utf-8")
+        orig_alive = cli_main._pid_alive
+        cli_main._pid_alive = lambda pid: pid == os.getpid()
+        try:
+            got_stale = cli_main._acquire_singleton(Config(state_dir=d_stale))
+        finally:
+            cli_main._pid_alive = orig_alive
+        try:
+            check("_acquire_singleton 清理陈旧死 PID 锁后成功独占接管",
+                  (got_stale is not None, (d_stale / "relay.lock").read_text(encoding="utf-8").strip()),
+                  (True, str(os.getpid())))
+        finally:
+            if hasattr(got_stale, "close"):
+                got_stale.close()
     finally:
         for lg_name in ("ark.statestore", "ark.modes", "ark.shutdown", "ark.engine"):
             logging.getLogger(lg_name).removeHandler(cap)
@@ -480,7 +608,7 @@ def _part_shutdown_fsm_16_priority_truth_table():
         "until": "2026-11-29 08:30", "boot": "2026-11-29 08:40", "reason": "故障测试",
         "created_at": "2026-11-28T22:00:00+08:00", "at": "2026-11-28T22:00:00+08:00", "boot_at": "",
     })
-    eng16.state.store.set("modes", "debug_until", "2099-12-31 08:30")                 # 13 (用未来时间以匹配 wall clock)
+    eng16.state.store.set("modes", "debug_until", "2026-11-28 23:00")                 # 13 (相对 t16=22:30 生效，验证纯判定脱离墙钟)
     eng16.state.store.pop("marks", "report:2026-11-28")                               # 12
     eng16._unsent_skips = ["skip-1"]                                                  # 7
     eng16._deferred_update_busy = lambda: True                                        # 8
@@ -561,6 +689,12 @@ def _part_shutdown_fsm_16_priority_truth_table():
         eng16.state.store.pop("modes", "shutdown_skipped")
         # 全部 16 关清零 -> go!
         check("All 16 clear -> go", shutdown.decide(eng16, t16).code, "go")
+
+        # 回归验证：ShutdownFSM.n13_debug_active 统一传入 self.now，彻底脱离真实墙钟
+        eng16.state.store.set("modes", "debug_until", "2026-11-28 22:30")
+        check("n13_debug_active(now)：22:25 在截止前判 debug", shutdown.decide(eng16, at(22, 25)).code, "debug")
+        check("n13_debug_active(now)：22:35 过截止点判 go（不受墙钟干扰）", shutdown.decide(eng16, at(22, 35)).code, "go")
+        eng16.state.store.pop("modes", "debug_until")
 
 
 def _part_runwatch_liveness_and_hardcap():
@@ -643,6 +777,27 @@ def _part_runwatch_liveness_and_hardcap():
         check("日志刷屏但超过 OK-WW 150m 客观硬上限 -> 强制告警", len(sent3), 1)
         check("告警正文写明客观硬上限且过人话闸门",
               ("客观硬上限触发" in sent3[0][1], texts.plain(sent3[0][1])), (True, []))
+
+        print("\n[4. D-07 死循环刷屏短任务（计划 20m，deadline=50m）：超过活跃延展上限（+30m=80m）即告警，不干等到 90m 硬上限]")
+        e4, sent4 = mk_eng()
+        spam_snap = {"tasks": [{
+            "taskId": "spam-1", "mode": "AutoProxy", "queueId": "q_am",
+            "log": "2026-11-28 10:24:55 正在重试点击...",
+            "task_info": [{"name": "MAA", "status": "运行"}],
+        }]}
+        with mock.patch.object(runwatch, "planned_minutes", lambda *a: (20, 7)):
+            # 10:10 = 70m（deadline 50m + 20m < +30m 延展上限）：健康慢跑仍不误报
+            runwatch.check_overrun(e4, at(10, 10), {"tasks": [{
+                "taskId": "spam-1", "mode": "AutoProxy", "queueId": "q_am",
+                "log": "2026-11-28 10:09:50 仍在正常打关...",
+                "task_info": [{"name": "MAA", "status": "运行"}],
+            }]})
+            check("D-07 延展宽限内（70m < 80m）健康慢跑不误报", sent4, [])
+            # 10:25 = 85m（超过 deadline 50m + 30m = 80m，仍低于 MAA 90m 硬上限）：立即告警
+            runwatch.check_overrun(e4, at(10, 25), spam_snap)
+        check("D-07 超过活跃延展上限（85m >= 80m）即使日志刷屏也立即告警", len(sent4), 1)
+        check("D-07 告警正文说明活跃延展封顶且过人话闸门",
+              ("活跃延展封顶" in sent4[0][1], texts.plain(sent4[0][1])), (True, []))
     finally:
         _mc.CHECKS.update(saved_mc)
 
@@ -697,6 +852,13 @@ def _part_cross_year_iso_timestamps():
     leap_lines = dw.lines_since("02-28 23:58:00 INFO x\n02-29 00:01:00 INFO leap\n", datetime(2028, 2, 28, 23, 59, 0))
     check("闰年 02-28 → 02-29 正确解析", len(leap_lines) == 1 and "leap" in leap_lines[0], True)
 
+    # 回归验证：tz-aware ref / since 传入 _resolve_short_year 与 lines_since 零 TypeError
+    since_nye_aware = datetime(2026, 12, 31, 23, 59, 30, tzinfo=SERVER_TZ)
+    check("deploy_watch._resolve_short_year 支持 tz-aware ref 跨年推算",
+          dw._resolve_short_year(1, 1, 0, 0, 5, since_nye_aware), datetime(2027, 1, 1, 0, 0, 5))
+    aware_lines = dw.lines_since(legacy_nye, since_nye_aware)
+    check("deploy_watch.lines_since 支持 tz-aware since 零 TypeError", len(aware_lines), 3)
+
     print("\n[2. arklog.py 跨年解析（完整 ISO-8601 + 旧无年份跨年推算）]")
     check("arklog.parse_ts 带年份 ISO-8601", ak.parse_ts("2027-01-01 00:01:00 INFO ok"), datetime(2027, 1, 1, 0, 1, 0))
     check("arklog.parse_ts 12-31 推算 01-01 为次年",
@@ -705,6 +867,10 @@ def _part_cross_year_iso_timestamps():
     check("arklog.parse_ts 01-01 回看 12-31 为上年",
           ak.parse_ts("12-31 23:59:00 INFO old", ref=datetime(2027, 1, 1, 0, 1, 0)),
           datetime(2026, 12, 31, 23, 59, 0))
+    check("arklog._resolve_short_year 与 parse_ts 支持 tz-aware ref 零 TypeError",
+          (ak._resolve_short_year(1, 1, 0, 1, 0, datetime(2026, 12, 31, 23, 59, 0, tzinfo=SERVER_TZ)),
+           ak.parse_ts("12-31 23:59:00 INFO old", ref=datetime(2027, 1, 1, 0, 1, 0, tzinfo=SERVER_TZ))),
+          (datetime(2027, 1, 1, 0, 1, 0), datetime(2026, 12, 31, 23, 59, 0)))
     d_ak = tmpdir("ak-nye-")
     f_ak = d_ak / "relay.log"
     f_ak.write_text("12-31 23:50:00 INFO before\n12-31 23:59:30 INFO hit1\n01-01 00:01:00 INFO hit2\n", encoding="utf-8")
@@ -746,9 +912,42 @@ def _part_cross_year_iso_timestamps():
 
     modes.add_receipt(d_ts, "test_iso", True, "ok", sent=int(t_emit.timestamp()))
     rc = modes.receipts(d_ts)[-1]
-    check("modes.add_receipt at 与 sent 均为带年份 YYYY-MM-DD HH:MM:SS",
-          (len(rc["at"]) == 19 and rc["at"][4] == "-", rc["sent"]),
-          (True, "2026-12-31 23:59:58"))
+    check("modes.add_receipt at/sent 保持 %m-%d %H:%M 兼容 ark-remote 且增量附加带年份 at_iso/sent_iso",
+          (len(rc["at"]) == 11, rc["sent"], len(rc["at_iso"]) == 19 and rc["at_iso"][4] == "-", rc["sent_iso"]),
+          (True, "12-31 23:59", True, "2026-12-31 23:59:58"))
+
+    # _skip_receipt 当日去重优先读 at_iso（区分跨年同月日），同时兼容旧无年份 at 行
+    d_dedup = tmpdir("receipt-dedup-")
+    now_bj = datetime.now(tz=SERVER_TZ)
+    prev_year_iso = f"{now_bj.year - 1}-{now_bj:%m-%d} 08:00:00"
+    (d_dedup / modes._RECEIPTS).write_text(json.dumps([
+        {"at": now_bj.strftime("%m-%d %H:%M"), "at_iso": prev_year_iso,
+         "action": "skip_today", "ok": False, "text": "跨年同月日旧回执"},
+        {"at": now_bj.strftime("%m-%d %H:%M"),
+         "action": "skip_today", "ok": False, "text": "旧无年份当日回执"},
+    ], ensure_ascii=False), encoding="utf-8")
+    modes._skip_receipt(d_dedup, "skip_today", False, "跨年同月日旧回执")
+    modes._skip_receipt(d_dedup, "skip_today", False, "跨年同月日旧回执")
+    modes._skip_receipt(d_dedup, "skip_today", False, "旧无年份当日回执")
+    got_dedup = modes.receipts(d_dedup)
+    check("_skip_receipt 跨年同月日按 at_iso 不误去重、同年当日去重、兼容旧无年份行",
+          (sum(1 for r in got_dedup if r["text"] == "跨年同月日旧回执"),
+           sum(1 for r in got_dedup if r["text"] == "旧无年份当日回执")),
+          (2, 1))
+
+    # machinechecks 与 selfcheck 兼容新带年份 ISO relay.log 与旧无年份行（且 selfcheck 按年份隔离去年同月日）
+    from ark_relay.features import machinechecks, selfcheck
+    iso_log = (
+        "2025-11-29 09:00:00 ERROR   ark.engine  去年同月日旧错\n"
+        "2026-11-29 09:00:00 INFO    ark.service  服务模式启动\n"
+        "2026-11-29 09:00:05 INFO    ark.service  开机自检 14 项全部成立\n"
+    )
+    recs = machinechecks.records(iso_log)
+    check("machinechecks.records 解析带年份 ISO relay.log",
+          (len(recs), recs[1].md, recs[1].hms), (3, "11-29", "09:00:00"))
+    dl_lines = selfcheck.daily_lines("2026-11-29", iso_log)
+    check("selfcheck.daily_lines 忽略去年同月日 ISO 报错，仅计当年",
+          any("没有报错" in ln for ln in dl_lines), True)
 
 
 def _part_prune_evidence_dir():

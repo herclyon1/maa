@@ -77,10 +77,11 @@ _TS = re.compile(r"^(?:(\d{4})-)?(\d\d)-(\d\d)[ T](\d\d):(\d\d):(\d\d)")
 
 def _resolve_short_year(mo: int, d: int, h: int, mi: int, s: int, ref: datetime,
                         future_horizon_days: int = 7) -> datetime | None:
-    """将无年份旧行 MM-DD HH:MM:SS 相对 since 正确推算跨年年份（12-31 → 01-01 零误判、零误回滚）。"""
-    horizon = ref + timedelta(days=future_horizon_days)
+    """将无年份旧行 MM-DD HH:MM:SS 相对 since 正确推算跨年年份（12-31 → 01-01 零误判、零误回滚；兼容 tz-aware ref）。"""
+    ref_naive = ref.replace(tzinfo=None)
+    horizon = ref_naive + timedelta(days=future_horizon_days)
     cands: list[datetime] = []
-    for y in (ref.year - 1, ref.year, ref.year + 1):
+    for y in (ref_naive.year - 1, ref_naive.year, ref_naive.year + 1):
         try:
             cands.append(datetime(y, mo, d, h, mi, s))
         except ValueError:
@@ -106,16 +107,17 @@ def parse_line_ts(line: str, ref: datetime) -> datetime | None:
 
 
 def lines_since(text: str, since: datetime) -> list[str]:
-    """返回 relay.log 中时刻 >= since 的行（支持带年份 ISO-8601 与旧无年份跨年行；无时间戳续行跟随上一行）。"""
+    """返回 relay.log 中时刻 >= since 的行（支持带年份 ISO-8601 与旧无年份跨年行；兼容 tz-aware since；续行跟随上一行）。"""
+    since_naive = since.replace(tzinfo=None)
     out, keep = [], False
     for line in text.splitlines():
         has_stamp = bool(_TS_FULL.match(line) or _TS_SHORT.match(line))
         if has_stamp:
-            at = parse_line_ts(line, since)
+            at = parse_line_ts(line, since_naive)
             if at is None:
                 keep = False
                 continue
-            keep = at >= since
+            keep = at >= since_naive
         if keep:
             out.append(line)
     return out

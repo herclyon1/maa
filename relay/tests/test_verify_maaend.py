@@ -790,40 +790,44 @@ Windows relay meets: one cause reaches the group once, and no alarm is lost.
         check("…without waiting", clock.n, 0)
 
     def item12():
+        import sqlite3
         st = tmpdir() / "state"
         st.mkdir()
         store = statestore.StateStore(st)
         left = [2]
+        real_open = statestore._open_conn
 
-        def _locked_twice(path, text):
-            if left[0] and Path(path).name == statestore.FILE:
+        def _locked_twice(db_path, *a, **kw):
+            if left[0] and Path(db_path).name == statestore.DB_FILE:
                 left[0] -= 1
-                raise PermissionError(13, "state.json being scanned (test)")
-            return REAL_SS_WRITE(path, text)
+                raise sqlite3.OperationalError("database is locked")
+            return real_open(db_path, *a, **kw)
 
-        statestore.atomic_write_text = _locked_twice
+        statestore._open_conn = _locked_twice
         try:
             with ss_no_waits():
                 store.set("marks", f"alerted:{DAY}", ["k"])
-            wrote = json.loads((st / statestore.FILE).read_text(encoding="utf-8"))["marks"].get(f"alerted:{DAY}")
+            wrote = statestore.StateStore(st).get("marks", f"alerted:{DAY}")
         except OSError as exc:
             wrote = f"{type(exc).__name__}: {exc}"
         finally:
-            statestore.atomic_write_text = REAL_SS_WRITE
-        check("state.json locked twice, then let through: the day mark is written", wrote, ["k"])
+            statestore._open_conn = real_open
+        check("state.db locked twice, then let through: the day mark is written", wrote, ["k"])
 
     def item12b():
+        import sqlite3
         st = tmpdir() / "state"
         st.mkdir()
         statestore.StateStore(st).set("marks", f"alerted:{DAY}", ["k"])
         good = (st / statestore.FILE).read_text(encoding="utf-8")
+        real_open = statestore._open_conn
 
-        def _read(path, *a, **kw):
-            if path.name == statestore.FILE:
-                raise PermissionError(13, "state.json being scanned (test)")
-            return REAL_READ_TEXT(path, *a, **kw)
+        def _locked_open(db_path, *a, **kw):
+            if Path(db_path).name == statestore.DB_FILE:
+                raise sqlite3.OperationalError("database is locked")
+            return real_open(db_path, *a, **kw)
 
-        Path.read_text = _read
+        statestore._open_conn = _locked_open
         try:
             with ss_no_waits():
                 statestore.StateStore(st).set("marks", f"alerted:{DAY}", ["k", "k2"])
@@ -831,9 +835,11 @@ Windows relay meets: one cause reaches the group once, and no alarm is lost.
         except OSError as exc:
             raised = type(exc).__name__
         finally:
-            Path.read_text = REAL_READ_TEXT
+            statestore._open_conn = real_open
         check("a write whose read stays locked raises, never writing the empty fallback over it",
-              (raised, (st / statestore.FILE).read_text(encoding="utf-8")), ("PermissionError", good))
+              (raised, (st / statestore.FILE).read_text(encoding="utf-8"),
+               statestore.StateStore(st).get("marks", f"alerted:{DAY}")),
+              ("PermissionError", good, ["k"]))
 
     def item12c():
         e, notes, state = base.engine()
@@ -860,23 +866,36 @@ Windows relay meets: one cause reaches the group once, and no alarm is lost.
         check("nothing of #28 is left waiting", base.held_28(state), {})
 
     def item12d():
+        import sqlite3
         e, notes, state = base.engine()
         base.book(e, base.ABORT, ok=False)
         mark = f"{pushes.UNVERIFIED_KIND}|"
+        real_update = statestore.StateStore.update
+        real_open = statestore._open_conn
+        lock_on = [False]
 
-        def _locked(path, text):
-            # state.json held by a scan from the 「没证据」 day mark on: that write and every
+        def _watch_update(self, section, key, change):
+            if section == "marks" and key.startswith("alerted:"):
+                probe = change([])
+                if isinstance(probe, list) and any(str(x).startswith(mark) for x in probe):
+                    lock_on[0] = True
+            return real_update(self, section, key, change)
+
+        def _locked_open(db_path, *a, **kw):
+            # state.db held by a scan from the 「没证据」 day mark on: that write and every
             # later one of the booking are refused.
-            if Path(path).name == statestore.FILE and mark in text:
-                raise PermissionError(13, "state.json being scanned (test)")
-            return REAL_SS_WRITE(path, text)
+            if lock_on[0] and Path(db_path) == state / statestore.DB_FILE:
+                raise sqlite3.OperationalError("database is locked")
+            return real_open(db_path, *a, **kw)
 
-        statestore.atomic_write_text = _locked
+        statestore.StateStore.update = _watch_update
+        statestore._open_conn = _locked_open
         try:
             with ss_no_waits():
                 base.book(e, base.RETRY, ok=True)
         finally:
-            statestore.atomic_write_text = REAL_SS_WRITE
+            statestore.StateStore.update = real_update
+            statestore._open_conn = real_open
         handle._flush_pending(e)
         base.show(notes)
         check("state.json refused the mark: two group messages (retry-healed + unverified, no #28 duplicate)", len(base.group(notes)), 2)

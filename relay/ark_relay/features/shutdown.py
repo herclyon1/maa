@@ -1066,7 +1066,7 @@ class ShutdownFSM(StateMachine):
         self.verdict = Verdict(False, "report", "到点该关机了，但日报还没发出去，继续等")
 
     def n13_debug_active(self) -> bool:
-        return bool(modes.debug_active(self.eng.state.dir))
+        return bool(modes.debug_active(self.eng.state.dir, self.now))
 
     def a_n13_debug_active(self) -> None:
         self.verdict = Verdict(False, "debug", "调试模式开着，这一次关机跳过")
@@ -1364,8 +1364,8 @@ def _issue_poweroff(eng, now: datetime, live_clock: bool, gen0: int, why: dict) 
 _CUT = "go-cut"
 
 
-def _expire_debug_for_shutdown(eng) -> None:
-    if expired_until := modes.expire_debug_if_due(eng.state.dir):
+def _expire_debug_for_shutdown(eng, now: datetime | None = None) -> None:
+    if expired_until := modes.expire_debug_if_due(eng.state.dir, now):
         log.info("🔧 调试模式（至 %s）已到期，释放被吞的关机机会并重新判关机", expired_until)
 
 
@@ -1385,7 +1385,7 @@ def _maybe_shutdown(eng, now: datetime | None = None) -> bool:
     """Decision plus side effects. decide() judges; this does what follows a "go"."""
     live_clock = now is None
     now = (datetime.now(tz=SERVER_TZ) if live_clock else now).astimezone(SERVER_TZ)
-    _expire_debug_for_shutdown(eng)
+    _expire_debug_for_shutdown(eng, now)
     v = decide(eng, now)
     if v.code == "debug":
         # Debug mode holds this opportunity while active; tag with |debug so expiry
@@ -1434,7 +1434,7 @@ def _maybe_shutdown(eng, now: datetime | None = None) -> bool:
             eng._before_shutdown()
         except Exception:
             log.warning("关机前的待办检查失败", exc_info=True)
-        if v.code != _CUT and modes.debug_active(eng.state.dir):
+        if v.code != _CUT and modes.debug_active(eng.state.dir, now):
             key = eng._shutdown_key(now)
             raw_skip = modes.shutdown_skipped_raw(eng.state.dir)
             if raw_skip not in (key, key + modes.DEBUG_SKIP_TAG):

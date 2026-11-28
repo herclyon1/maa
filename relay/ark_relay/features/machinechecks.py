@@ -61,7 +61,7 @@ SHUTDOWN_CANCELLED = "中继不会再自己关机"   # features/shutdown/shutdow
 WMI_BACK = re.compile(r"^系统的程序启动通知(断过|订不上的情况持续了).*已经自己")   # procwatch._ProcessWatch._subscribed
 PROC_WATCH_DOWN = re.compile(r"^系统的程序启动通知.*(没重新订上|还没重新订上)")       # procwatch._ProcessWatch 持久掉线 ERROR
 TAIL_BYTES = 4_000_000
-_LINE = re.compile(r"^(\d\d-\d\d) (\d\d:\d\d:\d\d) (\w+)\s+(\S+)\s+(.*)$")
+_LINE = re.compile(r"^(?:\d{4}-)?(\d\d-\d\d) (\d\d:\d\d:\d\d) (\w+)\s+(\S+)\s+(.*)$")
 
 
 @dataclass
@@ -2394,8 +2394,10 @@ def _relay_today(now: datetime) -> list[str]:
         raw = tail_bytes(path, RELAY_TAIL)[0].decode("utf-8", errors="replace")
     except OSError:
         return []
-    day = now.strftime("%m-%d")
-    return [ln for ln in raw.splitlines() if ln.startswith(day + " ")]
+    day_iso = now.strftime("%Y-%m-%d")
+    day_md = now.strftime("%m-%d")
+    return [ln for ln in raw.splitlines()
+            if ln.startswith(day_iso + " ") or ln.startswith(day_md + " ")]
 
 
 @mc.check("#24b", "三处误报修复之二：预更新某项没给出结论就再试一次，还没结论就进群", "B", "run")
@@ -2406,7 +2408,8 @@ def _c24b(ctx):
     left = [ln for ln in lines if _PRE_LEFT.search(ln)]
     if not first and not left:
         return None
-    stamp = (first or left)[0][:14]
+    head_line = (first or left)[0]
+    stamp = head_line[:19] if head_line[4:5] == "-" else head_line[:14]
     seen = (mc.read(ctx.get("state_dir")).get("#24b") or {}).get("evidence", "")
     if seen.startswith(stamp):
         return None          # this pre-update was judged already

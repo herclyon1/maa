@@ -62,6 +62,8 @@ DEFAULT_TASK_HARD_CAP_MIN = 180
 SHIFT_HARD_CAP_MIN = 300
 # 正在运行的脚本连续多少分钟既无日志推进也无状态变化即判定为「进程/日志停滞」。
 STALL_QUIET_MIN = 20
+# 超过既有计划耗时 + 宽限后，即使日志仍在刷新，健康慢跑保护最多再延展的分钟数（D-07：防止死循环刷日志拖到硬上限才报警）。
+ACTIVE_EXTEND_CAP_MIN = 30
 
 _ANY_ISO_TS = re.compile(r"^\[?(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)")
 _STAMP = r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\.\d+ \|[^|]*\| (\S+) 自动代理 \| "
@@ -817,6 +819,36 @@ def _active_script_since(entries: list[dict], due: datetime, start: datetime, ac
     return since
 
 
+def _hard_cap_reason(entries: list[dict], due: datetime, eff_start: datetime,
+                     active_script: str, liveness: LivenessStatus, now: datetime) -> str:
+    """计算整班次及当前运行单脚本的客观硬上限触发原因；未超限返空串。"""
+    shift_elapsed_min = max(0.0, (now - eff_start).total_seconds() / 60.0)
+    if shift_elapsed_min >= SHIFT_HARD_CAP_MIN:
+        return f"整班次已运行 {shift_elapsed_min:.0f} 分钟，超过客观硬上限 {SHIFT_HARD_CAP_MIN} 分钟"
+    if active_script and (liveness.active or liveness.stalled):
+        script_start = _active_script_since(entries, due, eff_start, active_script)
+        cap_hit, cap_msg = judge_task_timeout(
+            script=active_script, started_at=script_start, now=now, liveness=liveness,
+        )
+        if cap_hit and "客观硬上限" in cap_msg:
+            return cap_msg
+    return ""
+
+
+def _log_overrun_warning(q_name: str, hhmm: str, started: datetime | None, now: datetime,
+                         limit: int, alert_kind: str, stall_reason: str,
+                         hard_cap_reason: str, extra: dict) -> None:
+    """按触发类型记录队列超时告警日志。"""
+    when = f"{hhmm}（这趟 {started:%H:%M}）" if started else hhmm
+    if alert_kind == "stall":
+        log.warning("⏰ %s %s 检测到进程/日志停滞（%s），已告警", q_name, when, stall_reason, extra=extra)
+    elif alert_kind == "hard-cap":
+        log.warning("⏰ %s %s 超过客观硬上限（%s），已告警", q_name, when, hard_cap_reason, extra=extra)
+    else:
+        log.warning("⏰ %s %s 开跑，%s 还没跑完（计划 %d 分钟 + %d），已告警",
+                    q_name, when, now.strftime("%H:%M"), limit, OVERRUN_SLACK_MIN, extra=extra)
+
+
 def check_overrun(eng, now: datetime, snap) -> None:
     """运行中队列超时与停滞检查：以「进程/日志活跃度停滞检测 ＋ 单任务客观硬上限」为核心判定。
 
@@ -842,7 +874,8 @@ def check_overrun(eng, now: datetime, snap) -> None:
     for q, hhmm, uid, due, limit, deadline, days in overrun_moments(eng, now):
         day = due.strftime("%Y-%m-%d")
         key = f"队列超时|{q['name']}|{hhmm}"
-        # 同一班次只推一次（shutdown._alarm_shift_overdue 若已推过则不重复）
+        # shutdown._alarm_shift_overdue may have pushed this same run while AUTO-MAS could not be asked.
+        # one fault, one push: one shift run (queue + its due time) running long, re-checked every minute
         if (handle._already_alerted(eng, day, key)
                 or handle._already_alerted(eng, day, f"{shutdown.OVERDUE_KEY}|{q['name']}|{hhmm}")):
             continue
@@ -878,33 +911,34 @@ def check_overrun(eng, now: datetime, snap) -> None:
 
         # 计算客观硬上限：优先检查正在运行单脚本自身的硬上限，同时受整班次硬上限封顶
         entries = shutdown._recent_entries(eng, now)
-        hard_cap_reason = ""
-        shift_elapsed_min = max(0.0, (now - eff_start).total_seconds() / 60.0)
-        if shift_elapsed_min >= SHIFT_HARD_CAP_MIN:
-            hard_cap_reason = f"整班次已运行 {shift_elapsed_min:.0f} 分钟，超过客观硬上限 {SHIFT_HARD_CAP_MIN} 分钟"
-        elif active_script and (liveness.active or liveness.stalled):
-            script_start = _active_script_since(entries, due, eff_start, active_script)
-            cap_hit, cap_msg = judge_task_timeout(
-                script=active_script, started_at=script_start, now=now, liveness=liveness,
-            )
-            if cap_hit and "客观硬上限" in cap_msg:
-                hard_cap_reason = cap_msg
+        hard_cap_reason = _hard_cap_reason(entries, due, eff_start, active_script, liveness, now)
 
-        # 1) 健康慢跑保护：日志/状态仍在活跃推进且未超客观硬上限 -> 不误判超时
-        if liveness.active and not hard_cap_reason:
-            if now >= deadline and task_key not in alive_logged:
-                alive_logged.add(task_key)
-                log.info("⏳ %s %s 超过历史参考时长，但进程/日志仍在活跃推进（%s），未达硬上限，不误报超时",
-                         q["name"], hhmm, liveness.reason)
+        seen = {"kind": "队列超时", "queue": q["name"], "hhmm": hhmm, "create": _created(app),
+                "task_id": str(task.get("taskId") or ""), "run_id": f"{q['name']} {hhmm}"}
+
+        # 1) 健康慢跑保护：日志/状态仍在活跃推进、未超客观硬上限，且未超出计划时长 + 额外活跃延展上限（D-07）-> 不误判超时
+        eff_deadline = max(deadline, eff_start + timedelta(minutes=limit + OVERRUN_SLACK_MIN))
+        active_extend_until = eff_deadline + timedelta(minutes=ACTIVE_EXTEND_CAP_MIN)
+        if liveness.active and not hard_cap_reason and now < active_extend_until:
+            if now >= deadline:
+                if _not_the_shift(eng, task, app):
+                    # Machine check #55: 班次超时窗口后正在跑的是人工手动任务，照常登记核对通过
+                    unresolved.machinecheck(eng, dict(seen, alarmed=False))
+                    continue
+                if task_key not in alive_logged:
+                    alive_logged.add(task_key)
+                    log.info("⏳ %s %s 超过历史参考时长，但进程/日志仍在活跃推进（%s），未达硬上限，不误报超时",
+                             q["name"], hhmm, liveness.reason)
             continue
 
-        # 2) 判断是否触发告警：客观硬上限 / 活跃脚本真实停滞 / 静态快照既有 deadline 兜底
+        # 2) 判断是否触发告警：客观硬上限 / 活跃脚本真实停滞 / 静态快照或活跃延展封顶 deadline
         stall_reason = ""
+        active_cap_note = ""
         turn = None
         if hard_cap_reason:
-            trigger_mode = "hard-cap"
+            alert_kind = "hard-cap"
         elif running_scripts and liveness.stalled:
-            trigger_mode = "stall"
+            alert_kind = "stall"
             stall_reason = (f"{active_script} 日志和任务状态已停滞 {liveness.quiet_min:.0f} 分钟"
                             f"（超过停滞阈值 {STALL_QUIET_MIN} 分钟）")
         else:
@@ -913,15 +947,19 @@ def check_overrun(eng, now: datetime, snap) -> None:
             hold, turn = turn_deadline(eng, due, base_start, deadline, queue_kinds(eng, q, hhmm, due), entries)
             if now < hold:
                 continue
-            if started is not None and now < eff_start + timedelta(minutes=limit + OVERRUN_SLACK_MIN):
-                continue
-            trigger_mode = "deadline"
+            alert_kind = "deadline"
+            if liveness.active and now >= active_extend_until:
+                active_cap_note = (f"虽然还有输出，但已超过计划耗时与额外宽限（{ACTIVE_EXTEND_CAP_MIN} 分钟），"
+                                   f"不再继续静默等待")
 
-        seen = {"kind": "队列超时", "queue": q["name"], "hhmm": hhmm, "create": _created(app),
-                "task_id": str(task.get("taskId") or ""), "run_id": f"{q['name']} {hhmm}"}
+        # 先排除手动任务并登记 #55 上机核对，再判迟开延后窗口（避免手动任务在迟开分支提前 continue 漏记 #55）
         if _not_the_shift(eng, task, app):
             # Machine check #55: the task left out was a person's (its app.log line).
             unresolved.machinecheck(eng, dict(seen, alarmed=False))
+            continue
+
+        if (not hard_cap_reason and not stall_reason
+                and started is not None and now < eff_start + timedelta(minutes=limit + OVERRUN_SLACK_MIN)):
             continue
 
         body = texts.shift_overrun_body(q["name"], due, now, limit, OVERRUN_SLACK_MIN,
@@ -933,24 +971,17 @@ def check_overrun(eng, now: datetime, snap) -> None:
             body += f"\n客观硬上限触发：{hard_cap_reason}"
         elif stall_reason:
             body += f"\n活跃度停滞检测：{stall_reason}"
+        elif active_cap_note:
+            body += f"\n活跃延展封顶：{active_cap_note}"
 
         if errs := eng.notifier.send(texts.shift_overrun(q["name"]), body, alert=True):
             log.error("队列超时告警没推出去，下一轮再试：%s", q["name"])
             continue
         handle._mark_alerted(eng, day, key)
-        if trigger_mode == "stall":
-            log.warning("⏰ %s %s 检测到进程/日志停滞（%s），已告警",
-                        q["name"], f"{hhmm}（这趟 {started:%H:%M}）" if started else hhmm, stall_reason,
-                        extra=errwatch.group_pushed(texts.shift_overrun(q["name"]), errs, eng.notifier))
-        elif trigger_mode == "hard-cap":
-            log.warning("⏰ %s %s 超过客观硬上限（%s），已告警",
-                        q["name"], f"{hhmm}（这趟 {started:%H:%M}）" if started else hhmm, hard_cap_reason,
-                        extra=errwatch.group_pushed(texts.shift_overrun(q["name"]), errs, eng.notifier))
-        else:
-            log.warning("⏰ %s %s 开跑，%s 还没跑完（计划 %d 分钟 + %d），已告警",
-                        q["name"], f"{hhmm}（这趟 {started:%H:%M}）" if started else hhmm,
-                        now.strftime("%H:%M"), limit, OVERRUN_SLACK_MIN,
-                        extra=errwatch.group_pushed(texts.shift_overrun(q["name"]), errs, eng.notifier))
+        _log_overrun_warning(
+            q["name"], hhmm, started, now, limit, alert_kind, stall_reason, hard_cap_reason,
+            extra=errwatch.group_pushed(texts.shift_overrun(q["name"]), errs, eng.notifier),
+        )
         # Machine check #55: the task alarmed on was the shift's own (its app.log line).
         unresolved.machinecheck(eng, dict(seen, alarmed=True, sent=True, title=texts.shift_overrun(q["name"]),
                                           body=body))

@@ -2002,11 +2002,18 @@ def should_run(state_dir: "Path | None", now: datetime,
     * Ran today but left something unconfirmed -> True once RETRY_MIN minutes
       have passed since that run.
     * Not run today, or no state directory -> True.
+    * State database corrupt -> StateStore has already logged ERROR and saved
+      `.corrupt-*` without wiping; log ERROR here and return True so a corrupt
+      state file never silently disables pre-update forever.
     """
     if not state_dir:
         return True
-    from ark_relay.core.statestore import StateStore  # noqa: PLC0415
-    st = StateStore(state_dir).get("updates", "preupdate")
+    from ark_relay.core.statestore import StateCorruptError, StateStore  # noqa: PLC0415
+    try:
+        st = StateStore(state_dir).get("updates", "preupdate")
+    except StateCorruptError as exc:
+        log.error("预更新读状态库失败（%s），本次照跑且保留损坏备份不覆写清盘", exc)
+        return True
     if not isinstance(st, dict):
         return True
     if st.get("day") != now.strftime("%Y-%m-%d"):

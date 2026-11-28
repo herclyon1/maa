@@ -780,12 +780,21 @@ def _skip_receipt(state_dir: Path, action: str, ok: bool, text: str) -> None:
     the skip itself.
     """
     try:
-        # 统一使用带年份的完整日期前缀去重，同时向后兼容磁盘上已有的无年份 MM-DD 旧回执
-        today = datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d")
+        # 优先使用带年份的完整日期前缀（at_iso / 旧带年 at）去重，同时向后兼容磁盘上无年份 MM-DD 旧回执
+        now = datetime.now(tz=SERVER_TZ)
+        today = now.strftime("%Y-%m-%d")
         today_legacy = today[5:]
         text = str(text)[:200]
+
+        def _is_today(r: dict) -> bool:
+            at_iso = str(r.get("at_iso") or "")
+            if at_iso:
+                return at_iso.startswith(today)
+            at_raw = str(r.get("at") or "")
+            return at_raw.startswith(today) or at_raw.startswith(today_legacy)
+
         if any(r.get("action") == action and r.get("ok") is bool(ok) and r.get("text") == text
-               and (str(r.get("at", "")).startswith(today) or str(r.get("at", "")).startswith(today_legacy))
+               and _is_today(r)
                for r in receipts(state_dir)):
             return
         add_receipt(state_dir, action, ok, text)
@@ -794,9 +803,14 @@ def _skip_receipt(state_dir: Path, action: str, ok: bool, text: str) -> None:
         # engine.skip_failed tells a failure from an acknowledgement by its red
         # receipt; a lost one must not turn a failed skip into a quiet 「已跳过」.
         # Kept in memory, receipts() lists it for the rest of this process.
+        now_fb = datetime.now(tz=SERVER_TZ)
         _UNWRITTEN.append((str(Path(state_dir)), {
-            "at": datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d %H:%M:%S"), "action": action,
-            "ok": bool(ok), "text": str(text)[:200]}))
+            "at": now_fb.strftime("%m-%d %H:%M"),
+            "at_iso": now_fb.strftime("%Y-%m-%d %H:%M:%S"),
+            "action": action,
+            "ok": bool(ok),
+            "text": str(text)[:200],
+        }))
         del _UNWRITTEN[:-RECEIPTS_KEEP]
 
 
@@ -981,17 +995,25 @@ def _read_receipts_file(path: Path) -> list[dict]:
 
 def add_receipt(state_dir, action: str, ok: bool, text: str, sent: "int | None" = None,
                 queued: bool = False, target: str = "") -> None:
-    """写入一条手机指令回执（带完整 ISO-8601 年份时间戳；读旧回执失败时 fail-closed 拒绝覆写丢历史）。"""
+    """写入一条手机指令回执（at/sent 严格保持 %m-%d %H:%M 兼容 ark-remote，增量附加带年份 at_iso/sent_iso；读旧回执失败时 fail-closed）。"""
     import json  # noqa: PLC0415
     from ark_relay.core.config import atomic_write_text  # noqa: PLC0415
     p = Path(state_dir) / _RECEIPTS
     with _RECEIPTS_LOCK:
         # 已有回执文件读失败或损坏时直接抛错退出，绝不静默当成 [] 把历史回执覆盖清盘
         items = _read_receipts_file(p)
-        item = {"at": datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d %H:%M:%S"), "action": action,
-                "ok": bool(ok), "text": str(text)[:200]}
+        now = datetime.now(tz=SERVER_TZ)
+        item = {
+            "at": now.strftime("%m-%d %H:%M"),
+            "at_iso": now.strftime("%Y-%m-%d %H:%M:%S"),
+            "action": action,
+            "ok": bool(ok),
+            "text": str(text)[:200],
+        }
         if isinstance(sent, int):
-            item["sent"] = datetime.fromtimestamp(sent, tz=SERVER_TZ).strftime("%Y-%m-%d %H:%M:%S")
+            sent_dt = datetime.fromtimestamp(sent, tz=SERVER_TZ)
+            item["sent"] = sent_dt.strftime("%m-%d %H:%M")
+            item["sent_iso"] = sent_dt.strftime("%Y-%m-%d %H:%M:%S")
             item["ts"] = sent
         if target:
             item["target"] = str(target)[:120]

@@ -117,8 +117,10 @@ def parse_window(date: str, span: list[str]) -> tuple[float, float]:
 
 def _resolve_daily_short_ts(mo: int, d: int, h: int, mi: int, s: int,
                             win_start, win_end) -> float | None:
-    """将历史无年份日志行 MM-DD HH:MM:SS 相对时间窗 [win_start, win_end] 正确推算跨年时间戳。"""
+    """将历史无年份日志行 MM-DD HH:MM:SS 相对时间窗 [win_start, win_end] 正确推算跨年时间戳（兼容 tz-aware 窗口）。"""
     from datetime import datetime, timedelta  # noqa: PLC0415
+    win_start = win_start.replace(tzinfo=None)
+    win_end = win_end.replace(tzinfo=None)
     years = sorted({win_start.year - 1, win_start.year, win_end.year, win_end.year + 1})
     cands = []
     for y in years:

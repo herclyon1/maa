@@ -290,22 +290,60 @@ def cmd_banners(cfg: Config) -> int:
 
 
 def _acquire_singleton(cfg: Config) -> object | None:
-    """本机模式单实例锁：检查已有 PID 存活（fail-closed）后用 atomic_write_text 原子落盘，绝不留 0 字节半截锁。"""
-    from ark_relay.core.config import atomic_write_text  # noqa: PLC0415
+    """本机模式单实例锁：用 open(lock, 'x') 原子独占建锁（写完 PID 后 os.fsync），彻底消除双进程同时启动 TOCTOU 竞态。"""
     cfg.state_dir.mkdir(parents=True, exist_ok=True)
     lock = cfg.state_dir / "relay.lock"
-    if lock.exists():
-        try:
-            pid = int(lock.read_text(encoding="utf-8").strip() or 0)
-        except (OSError, ValueError):
-            pid = 0
-        if pid and _pid_alive(pid):
-            print(f"✗ 已有中继在运行（pid {pid}），本次不启动", file=sys.stderr)
-            return None
     my_pid = str(os.getpid())
-    atomic_write_text(lock, f"{my_pid}\n")
+    fh = None
+    for _ in range(2):
+        try:
+            # 原子独占建锁：若另一进程抢先建锁立刻抛 FileExistsError，绝不互相覆盖
+            fh = open(lock, "x", encoding="utf-8")
+            break
+        except FileExistsError:
+            try:
+                pid = int(lock.read_text(encoding="utf-8").strip() or 0)
+            except (OSError, ValueError):
+                pid = 0
+            if not pid:
+                # 刚被并发实例建出但尚未落盘 PID 的极短窗口：稍等重读一次，仍为空且刚创建则退让不误删
+                try:
+                    age = time.time() - lock.stat().st_mtime
+                except OSError:
+                    age = 999.0
+                if age < 2.0:
+                    time.sleep(0.05)
+                    try:
+                        pid = int(lock.read_text(encoding="utf-8").strip() or 0)
+                    except (OSError, ValueError):
+                        pid = 0
+                    if not pid:
+                        print("✗ 已有另一份中继正在同时启动，本次不启动", file=sys.stderr)
+                        return None
+            if pid and _pid_alive(pid):
+                print(f"✗ 已有中继在运行（pid {pid}），本次不启动", file=sys.stderr)
+                return None
+            # 原进程已退出（或断电留下的陈旧死锁）：删掉后重试一次原子独占建锁
+            try:
+                lock.unlink(missing_ok=True)
+            except OSError:
+                return None
+    if fh is None:
+        print("✗ 已有另一份中继正在同时启动，本次不启动", file=sys.stderr)
+        return None
+    try:
+        fh.write(f"{my_pid}\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    except BaseException:
+        fh.close()
+        raise
 
     def _release() -> None:
+        try:
+            fh.close()
+        except OSError:
+            pass
         try:
             if lock.exists() and lock.read_text(encoding="utf-8").strip() == my_pid:
                 lock.unlink(missing_ok=True)
@@ -313,7 +351,7 @@ def _acquire_singleton(cfg: Config) -> object | None:
             pass
 
     atexit.register(_release)
-    return lock
+    return fh
 
 
 def _pid_alive(pid: int) -> bool:

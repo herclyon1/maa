@@ -694,22 +694,25 @@ def _part_r11_ledger_15_and_boot_lock():
         "unsent": [[today_r11, "endfield", seed_rec.run_id, "⚠️ 没干完", "测试"]],
     })
     st_seed.store.set("queues", "phone_seen", ["msg-old-1", "msg-old-2"])
+    import sqlite3
     state_file = sd / statestore.FILE
+    db_file = sd / statestore.DB_FILE
     seeded_bytes = state_file.read_bytes()
 
-    # Simulate fresh process boot (clear _LAST_GOOD / _UNREAD) with state.json locked
-    statestore._LAST_GOOD.pop(str(state_file), None)
-    statestore._UNREAD.pop(str(state_file), None)
-    orig_read = Path.read_text
+    # Simulate fresh process boot (clear _LAST_GOOD / _UNREAD) with SQLite WAL state.db locked
+    for p_clear in (state_file, db_file):
+        statestore._LAST_GOOD.pop(str(p_clear), None)
+        statestore._UNREAD.pop(str(p_clear), None)
+    orig_open = statestore._open_conn
     orig_waits = statestore.LOCK_WAITS
     locked = {"on": True}
 
-    def guarded_read(self, *a, **kw):
-        if self == state_file and locked["on"]:
-            raise PermissionError(13, "locked by AV at boot")
-        return orig_read(self, *a, **kw)
+    def guarded_open(db_path, *a, **kw):
+        if Path(db_path) == db_file and locked["on"]:
+            raise sqlite3.OperationalError("database is locked")
+        return orig_open(db_path, *a, **kw)
 
-    Path.read_text = guarded_read
+    statestore._open_conn = guarded_open
     statestore.LOCK_WAITS = (0.0,)
     try:
         cfg = config.Config()
@@ -801,10 +804,11 @@ def _part_r11_ledger_15_and_boot_lock():
         finally:
             urllib.request.urlopen = orig_urlopen
     finally:
-        Path.read_text = orig_read
+        statestore._open_conn = orig_open
         statestore.LOCK_WAITS = orig_waits
-        statestore._LAST_GOOD.pop(str(state_file), None)
-        statestore._UNREAD.pop(str(state_file), None)
+        for p_clear in (state_file, db_file):
+            statestore._LAST_GOOD.pop(str(p_clear), None)
+            statestore._UNREAD.pop(str(p_clear), None)
 
     print("\n[B. #179: stagegate reads live AUTO-MAS backend right after boot set_stage]")
     fx = stagegate_fx()

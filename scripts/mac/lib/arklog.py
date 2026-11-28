@@ -53,10 +53,11 @@ def server_today() -> date:
 
 def _resolve_short_year(mo: int, d: int, h: int, mi: int, s: int, ref: datetime,
                         future_horizon_days: int = 7) -> datetime | None:
-    """将无年份的旧日志时间戳 MM-DD HH:MM:SS 相对参考时刻 ref 推算正确年份（支持 12-31 → 01-01 跨年与闰年 02-29）。"""
-    horizon = ref + timedelta(days=future_horizon_days)
+    """将无年份的旧日志时间戳 MM-DD HH:MM:SS 相对参考时刻 ref 推算正确年份（支持跨年、闰年与 tz-aware ref）。"""
+    ref_naive = ref.replace(tzinfo=None)
+    horizon = ref_naive + timedelta(days=future_horizon_days)
     cands: list[datetime] = []
-    for y in (ref.year - 1, ref.year, ref.year + 1):
+    for y in (ref_naive.year - 1, ref_naive.year, ref_naive.year + 1):
         try:
             cands.append(datetime(y, mo, d, h, mi, s))
         except ValueError:

@@ -161,23 +161,21 @@ def _part_shutdown_main():
     E._last_round_manual = lambda now, entries: False
     E._unfinished_queues = lambda now, entries: []
 
-    # _maybe_shutdown 查调试模式时用的是**真实**当前时间（生产里 now 就是真实
-    # 时间，这个参数只为其余判定服务），所以到期点要按真实时钟写。
-    store = StateStore(STATE)                    # 开关都在 state.json 的 modes 段
+    # ShutdownFSM.n13_debug_active 与 _maybe_shutdown 均统一传入判定时钟 now，到期点按测试时钟写即可。
+    store = StateStore(STATE)                    # 开关都在 state.db 的 modes 段
     def dbg_set(v): store.set("modes", "debug_until", v)
     def dbg_clear(): store.pop("modes", "debug_until")
     def skipped_clear(): store.pop("modes", "shutdown_skipped")
-    real = datetime.now(tz=SERVER_TZ)
     skipped_clear()
 
-    dbg_set(f"{real + timedelta(hours=1):%Y-%m-%d %H:%M}")
+    dbg_set(f"{at(23, 0) + timedelta(hours=1):%Y-%m-%d %H:%M}")
     E._shutdown_issued = False; issued.clear()
     check("调试模式生效中：不关机", E._maybe_shutdown(at(23, 0)), False)
     check("生效中没有发出关机命令", len(issued), 0)
     check("并且把这一次机会记下来了（标明是调试模式记的）",
           store.get("modes", "shutdown_skipped"), "2026-08-21:1|debug")
 
-    dbg_set(f"{real - timedelta(hours=1):%Y-%m-%d %H:%M}")
+    dbg_set(f"{at(23, 30) - timedelta(hours=1):%Y-%m-%d %H:%M}")
     E._shutdown_issued = False; issued.clear()
     check("调试模式到期后释放被吞的 |debug 机会并重判关机（R-06）",
           E._maybe_shutdown(at(23, 30)), True)
@@ -217,7 +215,7 @@ def _part_shutdown_main():
 
     print("\n[手动关调试] 明确关掉同样释放 |debug 并恢复正常")
     from ark_relay.features import modes
-    dbg_set(f"{real + timedelta(hours=1):%Y-%m-%d %H:%M}")
+    dbg_set(f"{at(23, 0) + timedelta(hours=1):%Y-%m-%d %H:%M}")
     skipped_clear(); store.pop("modes", "skip_next_shutdown")
     ledger(run)
     E._shutdown_issued = False; issued.clear()
@@ -301,7 +299,7 @@ def _part_shutdown_main():
 
     skipped_clear(); store.pop("modes", "skip_next_shutdown")
     E._shutdown_issued = False; issued.clear()
-    E._before_shutdown = lambda: dbg_set(f"{real + timedelta(hours=1):%Y-%m-%d %H:%M}")
+    E._before_shutdown = lambda: dbg_set(f"{at(23, 0) + timedelta(hours=1):%Y-%m-%d %H:%M}")
     check("关机前拉到了调试模式：不关", E._maybe_shutdown(at(23, 0)), False)
     check("调试模式那次也没发关机命令", len(issued), 0)
     store.pop("modes", "debug_until"); skipped_clear()
@@ -415,7 +413,7 @@ def _part_shutdown_main():
                "finished": day_at(21, 4, 50).isoformat(), "ok": True, "run_id": "m"}
 
     # (a) debug on two hours before the evening shift: nothing to skip, nothing recorded.
-    skipped_clear(); dbg_set(f"{real + timedelta(hours=1):%Y-%m-%d %H:%M}")
+    skipped_clear(); dbg_set(f"{day_at(21, 22, 0):%Y-%m-%d %H:%M}")
     ledgers({21: [morning]})
     fresh(day_at(21, 14, 0))
     check("(a) 19:30, debug on, no shift since boot -> not-shift", verdict(day_at(21, 19, 30)), "not-shift")
@@ -423,18 +421,18 @@ def _part_shutdown_main():
     check("(a) 21:00, debug on, the 21:30 shift ahead -> shift-ahead", verdict(day_at(21, 21, 0)), "shift-ahead")
     check("(a) 21:00: stays on", E._maybe_shutdown(day_at(21, 21, 0)), False)
     check("(a) nothing recorded as skipped", modes.shutdown_skipped(STATE), "")
-    dbg_set(f"{real - timedelta(hours=1):%Y-%m-%d %H:%M}")          # debug runs out before the shift
+    dbg_set(f"{day_at(21, 21, 20):%Y-%m-%d %H:%M}")          # debug runs out before the shift
     ledgers({21: [morning, run]})
     check("(a) the evening shift ends -> powers off", E._maybe_shutdown(day_at(21, 22, 25)), True)
     check("(a) …with one power-off command", len(power_offs()), 1)
 
-    skipped_clear(); dbg_set(f"{real + timedelta(hours=1):%Y-%m-%d %H:%M}")
+    skipped_clear(); dbg_set(f"{day_at(22, 1, 0):%Y-%m-%d %H:%M}")
     ledgers({21: [morning]})
     fresh(day_at(21, 21, 20))
     check("(b) 00:05, debug on, the shift still running -> shift-running", verdict(day_at(22, 0, 5)), "shift-running")
     check("(b) 00:05: stays on", E._maybe_shutdown(day_at(22, 0, 5)), False)
     check("(b) nothing recorded as skipped", modes.shutdown_skipped(STATE), "")
-    dbg_set(f"{real - timedelta(hours=1):%Y-%m-%d %H:%M}")
+    dbg_set(f"{day_at(22, 0, 30):%Y-%m-%d %H:%M}")
     late = dict(run, run_id="late", finished=day_at(22, 0, 40).isoformat())
     ledgers({21: [morning, late]})
     check("(b) key advances when the shift record lands in yesterday's ledger", E._shutdown_key(day_at(22, 0, 45)), "2026-08-21:2")
@@ -444,14 +442,14 @@ def _part_shutdown_main():
 
     # (c) debug on right after the shift ends: held while debug is active; once debug expires,
     # the |debug skip is released and decide() re-evaluates to "go" (R-06).
-    skipped_clear(); dbg_set(f"{real + timedelta(hours=1):%Y-%m-%d %H:%M}")
+    skipped_clear(); dbg_set(f"{day_at(21, 23, 0):%Y-%m-%d %H:%M}")
     ledgers({21: [morning, run]})
     fresh(day_at(21, 21, 20))
     K = E._shutdown_key(day_at(21, 22, 25))
     check("(c) 22:25, the shift ended, debug on -> debug", verdict(day_at(21, 22, 25)), "debug")
     check("(c) 22:25: stays on", E._maybe_shutdown(day_at(21, 22, 25)), False)
     check("(c) this opportunity recorded with |debug", modes.shutdown_skipped_raw(STATE), K + modes.DEBUG_SKIP_TAG)
-    dbg_set(f"{real - timedelta(hours=1):%Y-%m-%d %H:%M}")
+    dbg_set(f"{day_at(21, 22, 30):%Y-%m-%d %H:%M}")
     check("(c) 22:40, debug ran out -> |debug released, decide re-evaluates to go",
           verdict(day_at(21, 22, 40)), "go")
     check("(c) 22:40: powers off on expiry re-check", E._maybe_shutdown(day_at(21, 22, 40)), True)
@@ -461,7 +459,7 @@ def _part_shutdown_main():
 
     # (c') debug on at a shift end whose daily report has not gone out: the report gate names
     # what holds the machine; debug mode is spent once the report has gone, if still on.
-    skipped_clear(); dbg_set(f"{real + timedelta(hours=1):%Y-%m-%d %H:%M}")
+    skipped_clear(); dbg_set(f"{day_at(21, 23, 0):%Y-%m-%d %H:%M}")
     ledgers({21: [morning, run]})
     fresh(day_at(21, 21, 20))
     E.state.report_sent = lambda d: False
@@ -4110,8 +4108,8 @@ def _part_debug_expiry_redecides():
           (dl[0], "调试模式到期" in dl[1]) if dl else None,
           (day.replace(hour=21, minute=10), True))
 
-    # 1b. While debug is active (relative to wall clock used by shutdown.decide), shutdown is held and tagged |debug
-    store.set("modes", "debug_until", f"{real_now + timedelta(hours=1):%Y-%m-%d %H:%M}")
+    # 1b. While debug is active (relative to simulated clock `day`), shutdown is held and tagged |debug
+    store.set("modes", "debug_until", "2026-10-06 21:10")
     check("17:38 debug active -> decide is debug", sd.decide(eng, day.replace(hour=17, minute=38)).code, "debug")
     check("17:38 _maybe_shutdown stays on", eng._maybe_shutdown(day.replace(hour=17, minute=38)), False)
     key = eng._shutdown_key(day.replace(hour=19, minute=26))
@@ -4134,7 +4132,7 @@ def _part_debug_expiry_redecides():
     print("\n[3. Direct expiry without prior _observe_modes: _maybe_shutdown releases |debug itself]")
     eng._shutdown_issued = False
     issued.clear()
-    store.set("modes", "debug_until", f"{real_now - timedelta(minutes=2):%Y-%m-%d %H:%M}")
+    store.set("modes", "debug_until", "2026-10-06 21:08")
     modes.mark_shutdown_skipped(state_dir, key, by_debug=True)
     check("decide() does not stay stuck on |debug after expiry", sd.decide(eng, day.replace(hour=21, minute=10)).code, "go")
     check("_maybe_shutdown clears expired debug and powers off", eng._maybe_shutdown(day.replace(hour=21, minute=10)), True)
