@@ -14,13 +14,12 @@ import atexit
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
 from pathlib import Path
 
-from dotenv import dotenv_values
-from dotenv.parser import parse_stream
 from filelock import FileLock, Timeout as FileLockTimeout
 
 from ark_relay.core import watch, winproc
@@ -87,28 +86,52 @@ def _setup_logging(verbose: bool) -> None:
     )
 
 
+def _parse_dotenv_value(raw: str) -> str:
+    """解析单条 .env 值：原样保留 Windows 路径反斜杠、引号内 # 与 ${...}，不做 C 转义解码或变量展开。"""
+    v = raw.strip()
+    if v[:1] in ('"', "'"):
+        if (end := v.find(v[0], 1)) > 0:
+            return v[1:end]
+        return v.strip('"').strip("'")
+    if v.startswith("#"):
+        return ""
+    return re.split(r"\s#", v, maxsplit=1)[0].strip()
+
+
+def _parse_dotenv_text(text: str) -> dict[str, str]:
+    """按 Windows 语义解析 .env：去 UTF-8 BOM、支持 CRLF、原样反斜杠、同名首条生效、拒绝 export 前缀。
+
+    技术阻塞说明：实测 python-dotenv==1.2.4 的 dotenv.parser.parse_value() 无条件对双引号做
+    C 转义解码（会将 "C:\\ProgramData\\ark-relay\\new_state" 破坏为 BEL/换行），无开关可关；
+    且强制剥离 export、未闭合引号跨行吞噬后续键、同名键后条覆盖且默认展开 ${VAR}，
+    与看门狗/部署脚本/pkg_layout 语义冲突，故统一使用本 Windows 安全解析器。
+    """
+    parsed: dict[str, str] = {}
+    for raw_line in text.removeprefix("\ufeff").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, raw_val = line.partition("=")
+        key = key.strip()
+        if not key or any(ch.isspace() for ch in key):
+            continue
+        val = _parse_dotenv_value(raw_val)
+        if val and key not in parsed:
+            parsed[key] = val
+    return parsed
+
+
 def _load_dotenv(path: Path) -> None:
-    """使用 python-dotenv 解析 .env（支持 UTF-8 BOM、引号内 # 与行尾注释），仅填充尚未设置的环境变量。"""
+    """加载 .env（支持 UTF-8 BOM、CRLF、引号内 #、Windows 原样反斜杠与首条生效），仅填充尚未设置的环境变量。"""
     if not path.is_file():
         return
-    for key, value in dotenv_values(path, encoding="utf-8-sig").items():
-        if key and value and key not in os.environ:
-            os.environ[key] = value
-    # 兼容历史手写 .env 中遗漏闭合引号的单行（python-dotenv 将其标为解析错误跳过）
     try:
-        with path.open(encoding="utf-8-sig") as fh:
-            for binding in parse_stream(fh):
-                if not binding.error:
-                    continue
-                raw_line = binding.original.string.strip()
-                if "\n" in raw_line or "=" not in raw_line:
-                    continue
-                k, _, v = raw_line.partition("=")
-                k, v = k.strip(), v.strip().strip('"').strip("'")
-                if k and v and k not in os.environ:
-                    os.environ[k] = v
+        text = path.read_text(encoding="utf-8-sig")
     except OSError:
-        pass
+        return
+    for key, value in _parse_dotenv_text(text).items():
+        if key not in os.environ:
+            os.environ[key] = value
 
 
 # ---------- commands ----------

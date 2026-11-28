@@ -30,6 +30,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -195,13 +196,28 @@ def _is_link(p: Path) -> bool:
 
 
 def _dotenv_value(env_file: Path, key: str) -> str:
+    """按与 ark_relay.__main__ 一致的 Windows 安全规则读取 .env 同名首条非空值。"""
     try:
-        for line in env_file.read_text(encoding="utf-8").splitlines():
-            k, _, v = line.strip().partition("=")
-            if k.strip() == key and v.strip():
-                return v.split("#")[0].strip().strip('"').strip("'")
+        text = env_file.read_text(encoding="utf-8-sig").removeprefix("\ufeff")
     except OSError:
-        pass
+        return ""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, _, raw_val = line.partition("=")
+        k = k.strip()
+        if k != key or any(ch.isspace() for ch in k):
+            continue
+        v = raw_val.strip()
+        if v[:1] in ('"', "'"):
+            val = v[1:end] if (end := v.find(v[0], 1)) > 0 else v.strip('"').strip("'")
+        elif v.startswith("#"):
+            val = ""
+        else:
+            val = re.split(r"\s#", v, maxsplit=1)[0].strip()
+        if val:
+            return val
     return ""
 
 

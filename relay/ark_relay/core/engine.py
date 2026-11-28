@@ -1341,7 +1341,7 @@ class Engine:
         return shutdown._shutdown_key(self, now)
 
     def _maybe_shutdown(self, now: datetime | None = None) -> bool:
-        return shutdown._maybe_shutdown(self, now)
+        return shutdown.execute_tick(self, now)
 
     def _power_off(self) -> bool:
         """Issue the actual shutdown command. It lives here so tests can swap out subprocess.

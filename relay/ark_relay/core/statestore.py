@@ -774,7 +774,11 @@ def _read_mirror_baseline(conn: sqlite3.Connection) -> tuple[int, int, dict | No
         row = conn.execute("SELECT v FROM meta WHERE k='mirror_exported_json'").fetchone()
         if row and row[0]:
             loaded = json.loads(str(row[0]))
-            if isinstance(loaded, dict):
+            if (
+                isinstance(loaded, dict)
+                and set(loaded.keys()) == set(SECTIONS)
+                and all(isinstance(loaded[k], dict) for k in SECTIONS)
+            ):
                 base_sections = _normalize_sections(loaded)
     except (sqlite3.Error, ValueError):
         base_sections = None

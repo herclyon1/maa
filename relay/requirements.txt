@@ -23,6 +23,14 @@ Pillow==12.3.0
 # 彻底替代 tasklist / taskkill / WMI COM 进程监听；不加 win32 标记以保证 Mac 测试环境同版本实测）。
 psutil==7.2.2
 
+# 跨平台 OS 内核文件锁（ark_relay/__main__.py 本机单实例持久锁 relay.lock，零 unlink TOCTOU；
+# 纯 Python 无传递依赖，不加 win32 标记以保证 Windows 与 Mac 同版本运行和测试）。
+filelock==4.3.2
+
+# 显式有限状态机引擎（ark_relay/features/shutdown.py 的 ShutdownFSM 与 ShutdownExecutionFSM；
+# 纯 Python 无传递依赖，不加 win32 标记以保证 Windows 与 Mac 同版本运行和测试）。
+python-statemachine==3.2.2
+
 # 14 modules: pythoncom, win32com (ark_relay/procs.py, service.py), win32api
 # (ark_relay/errwatch.py, service.py), win32con, win32process
 # (ark_relay/preupdate_common.py, service.py), win32profile, win32security,
@@ -65,3 +73,7 @@ winrt-Windows.Storage.Streams==4!10.0.28000.2957; sys_platform == "win32"
 #                    OK-WW's ok-script source that tests read as text; never imported.
 #   asst             scripts/windows/copilot-run.py, copilot-drive.py: MAA's own
 #                    Python binding, shipped inside the MAA install.
+#   python-dotenv    实测 1.2.4 的 dotenv.parser.parse_value() 无条件对双引号做 C 转义解码，
+#                    会破坏 Windows 路径（如 "C:\ProgramData\ark-relay\new_state" 中的 \a/\n），
+#                    且强制接受 export、跨行吞噬未闭合引号、后条覆盖并展开 ${VAR}，
+#                    故中继统一采用与看门狗/部署脚本一致的 Windows 安全 .env 解析器。

@@ -1605,9 +1605,9 @@ def _part_kernel_lock_singleton_stress():
             child.kill()
             child.wait(timeout=5)
     main_src = (_RELAY / "ark_relay" / "__main__.py").read_text(encoding="utf-8")
-    check("__main__.py 已彻底拔除手写 fcntl/msvcrt 与 _dotenv_value，改用开源 filelock 与 python-dotenv",
-          ("fcntl" in main_src, "msvcrt" in main_src, "def _dotenv_value" in main_src,
-           "from filelock import FileLock" in main_src, "from dotenv import dotenv_values" in main_src),
+    check("__main__.py 已彻底拔除手写 fcntl/msvcrt 与破坏 Windows 反斜杠的 python-dotenv，改用开源 filelock + Windows 安全 .env 解析",
+          ("fcntl" in main_src, "msvcrt" in main_src, "from dotenv" in main_src,
+           "from filelock import FileLock" in main_src, "def _parse_dotenv_text" in main_src),
           (False, False, False, True, True))
 
     print("\n[3. LOW-1 回归：_reconcile_mirror_json 备份包含未 checkpoint 的 -wal 提交页]")
@@ -1749,22 +1749,113 @@ def _check_base_failsafe_and_dotenv(statestore, StateStore, _block_json, real_wr
            isinstance(json.loads(jp_n7.read_text(encoding="utf-8")).get(statestore.MIRROR_REV_KEY), int)),
           (True, ["A", "B-旧中继新收"], [], True, True))
 
-    # 开源 python-dotenv: UTF-8 BOM + 空值跳过 + 不覆盖既有环境变量
+    # Finding #4: 部分缺失或分区类型非字典的 BASE（{} / {"modes":5} / {"modes":{}}）一律判非法 → 主库必胜、0 .bak
+    for bad_base in ("{}", '{"modes": 5}', '{"modes": {}}'):
+        d_b = tmpdir("d31-bad-base-schema-")
+        s_b = StateStore(d_b)
+        s_b.set("modes", "skip_next_shutdown", False)
+        _with_av_lock(lambda _s=s_b: _s.set("modes", "skip_next_shutdown", True))
+        c_b = sqlite3.connect(str(d_b / statestore.DB_FILE))
+        try:
+            c_b.execute("UPDATE meta SET v = ? WHERE k = 'mirror_exported_json'", (bad_base,))
+            c_b.commit()
+        finally:
+            c_b.close()
+        s_b_re = _reopen_fresh(d_b)
+        check(f"坏基线 {bad_base} + 滞后镜像：主库 True 必胜、0 .bak、镜像补齐为 True",
+              (s_b_re.get("modes", "skip_next_shutdown", fresh=True),
+               list(d_b.glob("state.db.pre-reimport-*.bak")),
+               json.loads((d_b / statestore.FILE).read_text(encoding="utf-8"))["modes"]["skip_next_shutdown"]),
+              (True, [], True))
+
+    # Finding #5: Windows 安全 .env 解析（BOM、CRLF、原样反斜杠、首条生效、零 ${VAR} 展开、拒绝 export、未闭合引号不吞下行）
+    import importlib.util
+    import pkg_layout
     from ark_relay import __main__ as cli_main_mod
-    d_env = tmpdir("dotenv-oss-")
+    d_env = tmpdir("dotenv-win-parity-")
     env_p = d_env / ".env"
-    env_p.write_bytes(b'\xef\xbb\xbfARK_DOTENV_BOM="ok#1"  # note\nARK_DOTENV_EMPTY=\nARK_DOTENV_PRE=from_file\n')
-    os.environ.pop("ARK_DOTENV_BOM", None)
-    os.environ.pop("ARK_DOTENV_EMPTY", None)
+    env_p.write_bytes(
+        b'\xef\xbb\xbf'
+        b'ARK_DOTENV_BOM="ok#1"  # note\r\n'
+        b'ARK_DOTENV_EMPTY=\r\n'
+        b'ARK_DOTENV_PRE=from_file\r\n'
+        b'ARK_TEST_AUTOMAS="D:\\tools\\AUTO-MAS"\r\n'
+        b'ARK_TEST_STATE="C:\\ProgramData\\ark-relay\\new_state"\r\n'
+        b'ARK_TEST_DUP=\xe7\xac\xac\xe4\xb8\x80\xe6\x9d\xa1\r\n'
+        b'ARK_TEST_DUP=\xe7\xac\xac\xe4\xba\x8c\xe6\x9d\xa1\r\n'
+        b'ARK_TEST_VAR=${HOME}/test\r\n'
+        b'export ARK_TEST_EXP=bar\r\n'
+        b'ARK_TEST_UNCLOSED="abc\r\n'
+        b'ARK_TEST_AFTER_UNCLOSED="still_here"\r\n'
+        b'ARK_TEST_MIX="a"b\r\n'
+        b'ARK_STATE_DIR="C:\\ProgramData\\ark-relay\\new_state" # trailing\r\n'
+        b'ARK_STATE_DIR="D:\\should_not_win"\r\n'
+    )
+    env_keys = (
+        "ARK_DOTENV_BOM", "ARK_DOTENV_EMPTY", "ARK_DOTENV_PRE",
+        "ARK_TEST_AUTOMAS", "ARK_TEST_STATE", "ARK_TEST_DUP",
+        "ARK_TEST_VAR", "ARK_TEST_EXP", "export ARK_TEST_EXP",
+        "ARK_TEST_UNCLOSED", "ARK_TEST_AFTER_UNCLOSED", "ARK_TEST_MIX",
+        "ARK_STATE_DIR",
+    )
+    saved_env = {k: os.environ.get(k) for k in env_keys}
+    for _k in env_keys:
+        os.environ.pop(_k, None)
     os.environ["ARK_DOTENV_PRE"] = "from_env"
     try:
         cli_main_mod._load_dotenv(env_p)
-        check("python-dotenv 支持 UTF-8 BOM、引号内 #、空值跳过与既有环境优先",
-              (os.environ.get("ARK_DOTENV_BOM"), os.environ.get("ARK_DOTENV_EMPTY"), os.environ.get("ARK_DOTENV_PRE")),
-              ("ok#1", None, "from_env"))
+        check("Windows 安全 .env 解析：BOM/CRLF/引号内#/空值跳过/既有环境优先/原样反斜杠/首条生效/零变量展开/拒绝 export/未闭合不吞下行",
+              (os.environ.get("ARK_DOTENV_BOM"),
+               os.environ.get("ARK_DOTENV_EMPTY"),
+               os.environ.get("ARK_DOTENV_PRE"),
+               os.environ.get("ARK_TEST_AUTOMAS"),
+               os.environ.get("ARK_TEST_STATE"),
+               os.environ.get("ARK_TEST_DUP"),
+               os.environ.get("ARK_TEST_VAR"),
+               os.environ.get("ARK_TEST_EXP"),
+               os.environ.get("export ARK_TEST_EXP"),
+               os.environ.get("ARK_TEST_UNCLOSED"),
+               os.environ.get("ARK_TEST_AFTER_UNCLOSED"),
+               os.environ.get("ARK_TEST_MIX")),
+              ("ok#1", None, "from_env",
+               r"D:\tools\AUTO-MAS",
+               r"C:\ProgramData\ark-relay\new_state",
+               "第一条",
+               "${HOME}/test",
+               None, None,
+               "abc", "still_here", "a"))
+        # 与 pkg_layout / pkg_deploy / ark_watchdog 同源一致性校验
+        import ast as _ast
+        import re as _re_env
+        repo_root = _RELAY.parent
+        sp_pd = importlib.util.spec_from_file_location("pkg_deploy_envchk", repo_root / "scripts/windows/pkg_deploy.py")
+        pd_mod = importlib.util.module_from_spec(sp_pd)
+        sp_pd.loader.exec_module(pd_mod)
+        pd_mod.DATA = d_env
+        wd_tree = _ast.parse((repo_root / "packaging/watchdog/ark_watchdog.py").read_text(encoding="utf-8"))
+        wd_fn = next(n for n in wd_tree.body if isinstance(n, _ast.FunctionDef) and n.name == "_env")
+        wd_ns = {"DATA": d_env, "os": os, "re": _re_env}
+        exec(compile(_ast.Module(body=[wd_fn], type_ignores=[]), "ark_watchdog.py", "exec"), wd_ns)
+        wd_env = wd_ns["_env"]
+        check("主入口、pkg_layout、pkg_deploy、ark_watchdog 四端读同一份 .env 100% 一致",
+              (os.environ.get("ARK_STATE_DIR"),
+               pkg_layout._dotenv_value(env_p, "ARK_STATE_DIR"),
+               str(pd_mod._state_dir()).replace("/", "\\").endswith(r"ProgramData\ark-relay\new_state"),
+               wd_env("ARK_TEST_DUP"),
+               wd_env("ARK_TEST_STATE"),
+               wd_env("ARK_TEST_EXP")),
+              (r"C:\ProgramData\ark-relay\new_state",
+               r"C:\ProgramData\ark-relay\new_state",
+               True,
+               "第一条",
+               r"C:\ProgramData\ark-relay\new_state",
+               ""))
     finally:
-        for _k in ("ARK_DOTENV_BOM", "ARK_DOTENV_EMPTY", "ARK_DOTENV_PRE"):
-            os.environ.pop(_k, None)
+        for _k, _v in saved_env.items():
+            if _v is None:
+                os.environ.pop(_k, None)
+            else:
+                os.environ[_k] = _v
 
 
 def _part_claude_audit_regressions():
@@ -1865,27 +1956,29 @@ def _part_claude_audit_regressions():
     check("损坏库 08:30 GO_CUT：0 崩溃、跳过补发并直接软关机 1 次",
           (v_bad.code, did_bad, len(offs_bad), daily_bad), (hardlock.GO_CUT, True, 1, []))
 
-    # 1d. ShutdownRunner 结构替代验证 + send_daily_now 抛任意异常：GO_CUT 全放行软关机，普通关机坏库 fail-closed 拦下
-    for old_proc in ("_maybe_report_before_shutdown", "_expire_debug_for_shutdown",
+    # 1d. ShutdownExecutionFSM 真状态机替代验证（彻底删除 ShutdownRunner 与旧 6 个过程函数，engine 直调 execute_tick）
+    from statemachine import StateMachine
+    for old_proc in ("ShutdownRunner", "_maybe_report_before_shutdown", "_expire_debug_for_shutdown",
                      "_prune_evidence_before_shutdown", "_note_debug_skip",
                      "_run_before_shutdown_hook", "_take_human_skip_if_armed"):
-        check(f"旧过程式辅助函数 {old_proc} 已随 ShutdownRunner 重构拔除", hasattr(shutdown, old_proc), False)
-    check("ShutdownRunner 四阶段声明式接口齐全",
-          all(callable(getattr(shutdown.ShutdownRunner, m, None))
-              for m in ("prepare_modes", "decide_via_fsm", "dispatch_pre_report", "execute_poweroff", "run")),
-          True)
+        check(f"旧过程式实现 {old_proc} 已随 ShutdownExecutionFSM 重构彻底拔除", hasattr(shutdown, old_proc), False)
+    check("ShutdownExecutionFSM 继承 python-statemachine.StateMachine 且具备核心终态与拓扑通道",
+          (issubclass(shutdown.ShutdownExecutionFSM, StateMachine),
+           callable(getattr(shutdown, "execute_tick", None)),
+           "shutdown.execute_tick(" in Path(engine_mod.__file__).read_text(encoding="utf-8")),
+          (True, True, True))
 
     eng_throw, offs_throw, _ = _build_cut_env(corrupt_db=False, has_ledger=True)
     eng_throw.send_daily_now = lambda **_k: (_ for _ in ()).throw(StateCorruptError("mid-send corrupt"))
-    check("send_daily_now 抛 StateCorruptError：普通关机 fail-closed 返 False",
-          shutdown.ShutdownRunner(eng_throw, t_cut).dispatch_pre_report(is_cut=False), False)
-    check("send_daily_now 抛 StateCorruptError：GO_CUT 记错后仍放行返 True",
-          shutdown.ShutdownRunner(eng_throw, t_cut).dispatch_pre_report(is_cut=True), True)
+    check("send_daily_now 抛 StateCorruptError：普通关机 _pre_report(fail_open=False) fail-closed 返 False",
+          shutdown.ShutdownExecutionFSM(eng_throw, t_cut)._pre_report(fail_open=False), False)
+    check("send_daily_now 抛 StateCorruptError：GO_CUT _pre_report(fail_open=True) 记错后仍放行返 True",
+          shutdown.ShutdownExecutionFSM(eng_throw, t_cut)._pre_report(fail_open=True), True)
     with mock.patch.object(hardlock, "active", lambda *a, **k: True), \
             mock.patch("ark_relay.features.evidence.upload_daily_logs", lambda *a, **k: {"errors": []}):
-        did_throw = shutdown._maybe_shutdown(eng_throw, t_cut)
-    check("send_daily_now 抛 StateCorruptError：GO_CUT 最终仍执行 _power_off",
-          (did_throw, len(offs_throw)), (True, 1))
+        fsm_throw = shutdown.ShutdownExecutionFSM.run_tick(eng_throw, t_cut)
+    check("send_daily_now 抛 StateCorruptError：GO_CUT 经 cutting -> staging -> done 仍执行 _power_off",
+          (fsm_throw.powered_off, fsm_throw.done.is_active, len(offs_throw)), (True, True, 1))
 
     # 1e. G3' 修复：GO_CUT 补发阶段抛 RuntimeError / OSError / TimeoutError / StateCorruptError 均打异常日志且首轮软关机
     for exc_cls in (RuntimeError, OSError, TimeoutError, StateCorruptError):
@@ -1899,13 +1992,13 @@ def _part_claude_audit_regressions():
                     g3_errs.append((record.getMessage(), record.exc_info is not None))
 
         ecap = _ErrCap()
-        logging.getLogger("ark.shutdown").addHandler(ecap)
+        shutdown.log.addHandler(ecap)
         try:
             with mock.patch.object(hardlock, "active", lambda *a, **k: True), \
                     mock.patch("ark_relay.features.evidence.upload_daily_logs", lambda *a, **k: {"errors": []}):
-                did_g3 = shutdown._maybe_shutdown(eng_g3, t_cut)
+                did_g3 = shutdown.execute_tick(eng_g3, t_cut)
         finally:
-            logging.getLogger("ark.shutdown").removeHandler(ecap)
+            shutdown.log.removeHandler(ecap)
         check(f"GO_CUT 补发抛 {exc_cls.__name__}：首轮软关机成功、记完整堆栈 ERROR 且文案过 texts.plain()",
               (did_g3, len(offs_g3), bool(g3_errs), all(has_tb for _, has_tb in g3_errs),
                [texts.plain(m) for m, _ in g3_errs]),
@@ -2134,8 +2227,8 @@ def _part_claude_audit_regressions():
         fake_eng = types.SimpleNamespace(state=types.SimpleNamespace(store=StateStore(d_raw)))
         handle._already_alerted(fake_eng, "2026-11-29", "k1")
         handle._mark_alerted(fake_eng, "2026-11-29", "k1")
-        shutdown.ShutdownRunner(eng_bad, t_cut).dispatch_pre_report(is_cut=True)
-        shutdown.ShutdownRunner(eng_bad, t_cut).dispatch_pre_report(is_cut=False)
+        shutdown.ShutdownExecutionFSM(eng_bad, t_cut)._pre_report(fail_open=True)
+        shutdown.ShutdownExecutionFSM(eng_bad, t_cut)._pre_report(fail_open=False)
         # 触发缺失基线 WARNING 与 _save_mirror_baseline 写失败 WARNING
         d_warn = tmpdir("raw-plain-base-warn-")
         s_w = StateStore(d_warn)
