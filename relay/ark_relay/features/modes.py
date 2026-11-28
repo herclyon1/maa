@@ -278,13 +278,18 @@ def alarm_hold_raw(state_dir: Path):
 
 
 def alarm_hold_info(state_dir: Path, now: datetime | None = None) -> dict | None:
-    """读取当前生效的故障留机锁（优先读磁盘，磁盘读不到或未写入时检查内存级 fail-closed 保护）。"""
+    """读取当前生效的故障留机锁（读库失败时优先用内存留机锁，否则 fail-closed 返回损坏留机禁止误关机）。"""
     cur = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
     try:
         raw = alarm_hold_raw(state_dir)
-    except Exception:  # 读盘失败时仍必须尊重内存级防误关标志
-        log.error("读取故障留机锁失败，转查内存级防误关标志", exc_info=True)
-        return _memory_alarm_hold_info(state_dir, cur)
+    except Exception as exc:
+        # 读盘失败必须 fail-closed 禁止误关机
+        log.error("读取故障留机锁失败（%s: %s），转查内存级防误关标志并保守留机",
+                  type(exc).__name__, exc, exc_info=True)
+        return _memory_alarm_hold_info(state_dir, cur) or {
+            "corrupt": True,
+            "reason": f"留机锁状态读取失败（{type(exc).__name__}）",
+        }
     if raw is None:
         return _memory_alarm_hold_info(state_dir, cur)
     parsed = _valid_alarm_hold(raw)
@@ -488,14 +493,19 @@ def debug_end(state_dir: Path) -> datetime | None:
 
 
 def debug_active(state_dir: Path, now: datetime | None = None) -> bool:
-    until = debug_until(state_dir)
+    """判断调试模式当前是否生效；状态库读失败或截止时间损坏一律 fail-closed 按生效处理。"""
+    try:
+        until = debug_until(state_dir)
+    except Exception as exc:
+        # 状态库损坏/读失败保守按调试中处理，绝不误关机
+        log.error("读取调试模式状态 debug_until 失败（%s: %s），保守按调试模式生效处理，禁止误关机",
+                  type(exc).__name__, exc, exc_info=True)
+        return True
     if not until:
         return False
     end = _parse_debug_until(until)
     if end is None:
-        # Anything unparseable fails towards "debug on": the operator
-        # explicitly asked for the machine to be left alone, and the wrong
-        # failure here powers off a box someone is working on.
+        # 截止时刻字符串损坏时保守按调试模式开启处理，防止误关正在维护的机器
         return True
     cur = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
     return cur < end
@@ -770,10 +780,13 @@ def _skip_receipt(state_dir: Path, action: str, ok: bool, text: str) -> None:
     the skip itself.
     """
     try:
-        today = datetime.now(tz=SERVER_TZ).strftime("%m-%d")
+        # 统一使用带年份的完整日期前缀去重，同时向后兼容磁盘上已有的无年份 MM-DD 旧回执
+        today = datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d")
+        today_legacy = today[5:]
         text = str(text)[:200]
         if any(r.get("action") == action and r.get("ok") is bool(ok) and r.get("text") == text
-               and str(r.get("at", "")).startswith(today) for r in receipts(state_dir)):
+               and (str(r.get("at", "")).startswith(today) or str(r.get("at", "")).startswith(today_legacy))
+               for r in receipts(state_dir)):
             return
         add_receipt(state_dir, action, ok, text)
     except Exception:
@@ -782,7 +795,7 @@ def _skip_receipt(state_dir: Path, action: str, ok: bool, text: str) -> None:
         # receipt; a lost one must not turn a failed skip into a quiet 「已跳过」.
         # Kept in memory, receipts() lists it for the rest of this process.
         _UNWRITTEN.append((str(Path(state_dir)), {
-            "at": datetime.now(tz=SERVER_TZ).strftime("%m-%d %H:%M"), "action": action,
+            "at": datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d %H:%M:%S"), "action": action,
             "ok": bool(ok), "text": str(text)[:200]}))
         del _UNWRITTEN[:-RECEIPTS_KEEP]
 
@@ -923,9 +936,12 @@ def tacet_shots_on(state_dir) -> bool:
 
 
 def set_tacet_shots(state_dir, on: bool) -> str:
+    """开关无音区结算截图（落盘走 atomic_write_text，防止断电残留空/半截开关文件）。"""
+    from ark_relay.core.config import atomic_write_text  # noqa: PLC0415
     f = Path(state_dir) / "tacet-shots.on"
     if on:
-        f.write_text("on\n", encoding="utf-8")
+        f.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(f, "on\n")
         return "无音区结算截图：以后日报后面会带上"
     f.unlink(missing_ok=True)
     return "无音区结算截图：不发了"
@@ -939,35 +955,43 @@ RECEIPTS_KEEP = 12
 _RECEIPTS_LOCK = threading.Lock()
 
 
+def _read_receipts_file(path: Path) -> list[dict]:
+    """严格读取 phone-receipts.json：文件不存在返 []，已存在但读失败或损坏则显式打 ERROR 并抛异常（fail-closed）。"""
+    import json  # noqa: PLC0415
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        log.error("读取手机回执文件 %s 失败（%s: %s），fail-closed 拒绝静默返回空列表",
+                  path.name, type(exc).__name__, exc, exc_info=True)
+        raise
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        log.error("手机回执文件 %s JSON 已损坏（%s），fail-closed 拒绝静默清空覆写",
+                  path.name, exc, exc_info=True)
+        raise
+    if not isinstance(data, list):
+        exc = ValueError(f"手机回执文件 {path.name} 顶层必须是列表，实际是 {type(data).__name__}")
+        log.error("%s，fail-closed 拒绝静默清空覆写", exc)
+        raise exc
+    return data
+
+
 def add_receipt(state_dir, action: str, ok: bool, text: str, sent: "int | None" = None,
                 queued: bool = False, target: str = "") -> None:
-    """One answer on the phone page. `sent` is the phone's own time of the press
-    (the command envelope's ts), kept as "sent" beside "at" - the moment it was
-    acted on - so a receipt says when an order was sent, not only when it ran.
-
-    `queued` (D207): the order is waiting for the running script to end. The App
-    shows such a receipt as 「排队中 · 跑完执行」 instead of a failure, until the
-    final receipt (no "queued") for the same action and send time arrives. The
-    key is only written when set, so every other receipt keeps its shape.
-
-    "ts" (the send time to the second) and "target" (which setting or queue,
-    phone_channel.receipt_target) tell apart receipts of one action sent in one minute -
-    a save of several settings at once (audit 11-08 D-07, relay side). Both are only
-    written when there is one; every key before them is unchanged."""
+    """写入一条手机指令回执（带完整 ISO-8601 年份时间戳；读旧回执失败时 fail-closed 拒绝覆写丢历史）。"""
     import json  # noqa: PLC0415
     from ark_relay.core.config import atomic_write_text  # noqa: PLC0415
     p = Path(state_dir) / _RECEIPTS
     with _RECEIPTS_LOCK:
-        try:
-            items = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else []
-        except (OSError, ValueError):
-            items = []
-        if not isinstance(items, list):
-            items = []
-        item = {"at": datetime.now(tz=SERVER_TZ).strftime("%m-%d %H:%M"), "action": action,
+        # 已有回执文件读失败或损坏时直接抛错退出，绝不静默当成 [] 把历史回执覆盖清盘
+        items = _read_receipts_file(p)
+        item = {"at": datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d %H:%M:%S"), "action": action,
                 "ok": bool(ok), "text": str(text)[:200]}
         if isinstance(sent, int):
-            item["sent"] = datetime.fromtimestamp(sent, tz=SERVER_TZ).strftime("%m-%d %H:%M")
+            item["sent"] = datetime.fromtimestamp(sent, tz=SERVER_TZ).strftime("%Y-%m-%d %H:%M:%S")
             item["ts"] = sent
         if target:
             item["target"] = str(target)[:120]
@@ -979,14 +1003,9 @@ def add_receipt(state_dir, action: str, ok: bool, text: str, sent: "int | None" 
 
 
 def receipts(state_dir) -> list[dict]:
-    """The phone page's receipts, plus any skip receipt this process could not write."""
-    import json  # noqa: PLC0415
+    """读取手机指令回执列表（含本进程未落盘的内存兜底回执）；磁盘回执损坏时 fail-closed 显式抛错。"""
     p = Path(state_dir) / _RECEIPTS
-    try:
-        data = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else []
-        data = data if isinstance(data, list) else []
-    except (OSError, ValueError):
-        data = []
+    data = _read_receipts_file(p)
     key = str(Path(state_dir))
     return data + [r for d, r in _UNWRITTEN if d == key]
 

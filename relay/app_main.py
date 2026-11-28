@@ -199,8 +199,11 @@ def _end_session_window(host) -> None:
 
 
 def _mark_session_ending() -> None:
+    """会话退出时原子写入 session-ending.txt，防止断电产生半截标记文件。"""
     try:
-        (DATA / SESSION_ENDING).write_text(time.strftime("%Y-%m-%d %H:%M:%S\n"), encoding="utf-8")
+        from ark_relay.core.config import atomic_write_text  # noqa: PLC0415
+        DATA.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(DATA / SESSION_ENDING, time.strftime("%Y-%m-%d %H:%M:%S\n"))
     except OSError:
         pass                         # the watchdog's own shutdown flag still holds it back
 
@@ -271,14 +274,14 @@ START_ERROR_MAX = 32_000
 
 
 def _record_crash(text: str, data: "Path | None" = None) -> None:
-    """Append the main flow's crash (time, version folder, traceback) to START_ERROR in
-    the data folder, keeping the newest START_ERROR_MAX characters. Never raises."""
+    """追加记录主流程崩溃堆栈到 START_ERROR（走 atomic_write_text 原子落盘，保留最新 START_ERROR_MAX 字符，不抛错）。"""
+    from ark_relay.core.config import atomic_write_text  # noqa: PLC0415
     data = data or DATA
     entry = f"{time.strftime('%Y-%m-%d %H:%M:%S')} app_main.py run ({HERE.name}):\n{text.rstrip()}\n"
     path = data / START_ERROR
     try:
         old = path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
-        path.write_text((old + entry)[-START_ERROR_MAX:], encoding="utf-8")
+        atomic_write_text(path, (old + entry)[-START_ERROR_MAX:])
     except OSError:
         pass
 
@@ -369,7 +372,7 @@ def _log_line(msg: str) -> None:
         path = os.environ.get("ARK_LOG_FILE") or str(DATA / "relay.log")
         h = RelayLogHandler(path)
         h.setFormatter(logging.Formatter("%(asctime)s %(levelname)-7s %(name)s  %(message)s",
-                                         datefmt="%m-%d %H:%M:%S"))
+                                         datefmt="%Y-%m-%d %H:%M:%S"))
         lg = logging.getLogger("ark.app.stop")
         lg.propagate = False
         lg.addHandler(h)

@@ -79,7 +79,7 @@ def _setup_logging(verbose: bool) -> None:
     logging.basicConfig(
         level=logging.DEBUG if verbose else logging.INFO,
         format="%(asctime)s %(levelname)-7s %(name)s  %(message)s",
-        datefmt="%m-%d %H:%M:%S",
+        datefmt="%Y-%m-%d %H:%M:%S",
         handlers=handlers,
     )
 
@@ -290,32 +290,30 @@ def cmd_banners(cfg: Config) -> int:
 
 
 def _acquire_singleton(cfg: Config) -> object | None:
-    """Refuse to start twice.
-
-    Two relays watching the same directory means every alert and every daily
-    report goes out twice. Restarting via the scheduler is easy to do
-    accidentally, so guard it here rather than relying on discipline.
-    """
+    """本机模式单实例锁：检查已有 PID 存活（fail-closed）后用 atomic_write_text 原子落盘，绝不留 0 字节半截锁。"""
+    from ark_relay.core.config import atomic_write_text  # noqa: PLC0415
     cfg.state_dir.mkdir(parents=True, exist_ok=True)
     lock = cfg.state_dir / "relay.lock"
-    try:
-        # Exclusive create: fails if another instance already holds it.
-        fh = lock.open("x")
-    except FileExistsError:
+    if lock.exists():
         try:
-            pid = int(lock.read_text().strip() or 0)
+            pid = int(lock.read_text(encoding="utf-8").strip() or 0)
         except (OSError, ValueError):
             pid = 0
         if pid and _pid_alive(pid):
             print(f"✗ 已有中继在运行（pid {pid}），本次不启动", file=sys.stderr)
             return None
-        # Stale lock from a machine that was powered off mid-run.
-        lock.unlink(missing_ok=True)
-        fh = lock.open("x")
-    fh.write(str(os.getpid()))
-    fh.flush()
-    atexit.register(lambda: lock.unlink(missing_ok=True))
-    return fh
+    my_pid = str(os.getpid())
+    atomic_write_text(lock, f"{my_pid}\n")
+
+    def _release() -> None:
+        try:
+            if lock.exists() and lock.read_text(encoding="utf-8").strip() == my_pid:
+                lock.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    atexit.register(_release)
+    return lock
 
 
 def _pid_alive(pid: int) -> bool:

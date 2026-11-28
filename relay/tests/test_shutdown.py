@@ -2918,35 +2918,47 @@ def _part_statestore_main():
     check("以 state.json 为准", StateStore(d5).get("versions", "okww"), "v3.6.7")
     check("陈旧文件也收走", (d5 / "okww-version.txt").exists(), False)
 
-    print("[state.json unreadable: copied aside before anything overwrites it, said once per mtime]")
+    print("[state.json unreadable: fail-closed, copied aside before anything can overwrite it, never wiped]")
     import os
     d6 = tmpdir()
     SS._SWEPT.clear()
     SS._CORRUPT_SAID.clear()
-    (d6 / "state.json").write_text('{"weekly": {"garden": {"done_week": "2026-W4', encoding="utf-8")
+    broken1 = '{"weekly": {"garden": {"done_week": "2026-W4'
+    (d6 / "state.json").write_text(broken1, encoding="utf-8")
     os.utime(d6 / "state.json", (1_790_000_000, 1_790_000_000))
     sw = Warns("ark.statestore")
-    check("读不出来按空", StateStore(d6).section("weekly"), {})
-    check("别的实例再读不再说", [StateStore(d6).get("modes", "debug_until") for _ in range(3)], [None] * 3)
+    try:
+        StateStore(d6).section("weekly")
+        check("损坏文件读失败必须 fail-closed 抛 StateCorruptError", False, True)
+    except SS.StateCorruptError:
+        check("损坏文件读失败必须 fail-closed 抛 StateCorruptError", True, True)
     copies = sorted(d6.glob("state.json.corrupt-*"))
     check("另存了一份", len(copies), 1)
-    check("另存的是原样", copies and copies[0].read_text(encoding="utf-8"), '{"weekly": {"garden": {"done_week": "2026-W4')
-    check("只说一次，说出另存的文件名", [copies[0].name in ln for ln in sw.lines] if copies else sw.lines, [True])
-    StateStore(d6).set("versions", "okww", "v3.6.7")
-    check("写入后另存的还在", copies and copies[0].exists(), True)
+    check("另存的是原样", copies and copies[0].read_text(encoding="utf-8"), broken1)
+    check("日志记录了另存文件名", any(copies[0].name in ln for ln in sw.lines) if copies else False, True)
+    try:
+        StateStore(d6).set("versions", "okww", "v3.6.7")
+        check("损坏文件写操作 fail-closed 拒绝覆写清盘", False, True)
+    except SS.StateCorruptError:
+        check("损坏文件写操作 fail-closed 拒绝覆写清盘", True, True)
+    check("损坏原文件未被覆写且未建空 state.db",
+          ((d6 / "state.json").read_text(encoding="utf-8"), (d6 / SS.DB_FILE).exists()), (broken1, False))
     (d6 / "state.json").write_text("{bad", encoding="utf-8")
     os.utime(d6 / "state.json", (1_790_000_100, 1_790_000_100))
-    StateStore(d6).get("versions", "okww")
-    check("又坏了（新的 mtime）再说一次、再存一份", (len(sw.lines), len(list(d6.glob("state.json.corrupt-*")))), (2, 2))
+    try:
+        StateStore(d6).get("versions", "okww")
+    except SS.StateCorruptError:
+        pass
+    check("又坏了（新的 mtime）再存一份", len(list(d6.glob("state.json.corrupt-*"))), 2)
 
     print("\n[清单-1108 A-07：同一进程里另一个实例刚写过，mtime 碰巧一样也不读旧缓存；写的副本是深拷贝]")
     d7 = tmpdir()
     a, b = StateStore(d7), StateStore(d7)
     a.set("updates", "queue_skips", [{"script": "MAA"}])
     check("b 先读一遍", b.get("updates", "queue_skips"), [{"script": "MAA"}])
-    st = (d7 / "state.json").stat()
+    st = (d7 / SS.DB_FILE).stat()
     a.set("updates", "queue_skips", [])
-    os.utime(d7 / "state.json", ns=(st.st_atime_ns, st.st_mtime_ns))     # the same mtime as b's copy
+    os.utime(d7 / SS.DB_FILE, ns=(st.st_atime_ns, st.st_mtime_ns))     # the same mtime as b's copy
     check("a 写过之后，b 读到的是新的（不是 mtime 相同的旧缓存）", b.get("updates", "queue_skips"), [])
     c = StateStore(d7)
     c.set("updates", "queue_skips", [{"script": "OK-WW"}])
@@ -2971,6 +2983,7 @@ writers: no alarm pushed twice, no mark lost, no relay state lost.
     DAY = "2026-10-08"
     MARK = f"alerted:{DAY}"
     REAL_READ_TEXT = Path.read_text
+    REAL_OPEN_CONN = statestore._open_conn
     NO_WAITS = (0.0, 0.0, 0.0)
 
 
@@ -2990,11 +3003,10 @@ writers: no alarm pushed twice, no mark lost, no relay state lost.
 
 
     class read_fails:
-        """Path.read_text of state.json raises `exc` (default: the PermissionError a
-    Windows sharing violation becomes) while inside, every time."""
+        """拦截 state.db 连接与旧 state.json 读取以模拟 Windows 锁/IO 报错。"""
 
         def __init__(self, exc=None):
-            self.exc = exc or PermissionError(13, "state.json being scanned (test)")
+            self.exc = exc or PermissionError(13, "state.db being scanned (test)")
             self.tries = 0
 
         def __enter__(self):
@@ -3006,11 +3018,18 @@ writers: no alarm pushed twice, no mark lost, no relay state lost.
                     self.tries += 1
                     raise self.exc
                 return REAL_READ_TEXT(path, *a, **kw)
+
+            def _open(db_path, *a, **kw):
+                self.tries += 1
+                raise self.exc
+
             Path.read_text = _read
+            statestore._open_conn = _open
             return self
 
         def __exit__(self, *a):
             Path.read_text = REAL_READ_TEXT
+            statestore._open_conn = REAL_OPEN_CONN
             statestore.LOCK_WAITS = self.waits
 
 
@@ -3045,22 +3064,27 @@ writers: no alarm pushed twice, no mark lost, no relay state lost.
 
 
     def bump(d, by=5):
-        """Move state.json's mtime on, as a write by another writer does."""
-        st = (d / statestore.FILE).stat()
-        os.utime(d / statestore.FILE, (st.st_atime, st.st_mtime + by))
+        """推进主库 mtime，模拟外部写盘。"""
+        p = d / statestore.DB_FILE if (d / statestore.DB_FILE).exists() else d / statestore.FILE
+        st = p.stat()
+        os.utime(p, (st.st_atime, st.st_mtime + by))
 
 
     def on_disk(d):
+        if (d / statestore.DB_FILE).exists():
+            return StateStore(d)._load(fresh=True)
         return json.loads(REAL_READ_TEXT(d / statestore.FILE, encoding="utf-8"))
 
 
     def corrupt_copies(d):
-        return sorted(p.name for p in d.glob(statestore.FILE + ".corrupt-*"))
+        return sorted(p.name for p in list(d.glob(statestore.FILE + ".corrupt-*")) + list(d.glob(statestore.DB_FILE + ".corrupt-*")))
 
 
     def forget(d):
         """This process has read nothing of `d` yet (a relay just started)."""
-        getattr(statestore, "_LAST_GOOD", {}).pop(str(d / statestore.FILE), None)
+        for name in (statestore.DB_FILE, statestore.FILE):
+            getattr(statestore, "_LAST_GOOD", {}).pop(str(d / name), None)
+            getattr(statestore, "_UNREAD", {}).pop(str(d / name), None)
 
 
     def section(title, fn):
@@ -3072,6 +3096,7 @@ writers: no alarm pushed twice, no mark lost, no relay state lost.
             check(f"{title}: ran to the end", f"{type(exc).__name__}: {exc}", "")
         finally:
             Path.read_text = REAL_READ_TEXT
+            statestore._open_conn = REAL_OPEN_CONN
 
 
     def item1a():
@@ -3084,9 +3109,9 @@ writers: no alarm pushed twice, no mark lost, no relay state lost.
         with read_fails():
             again = unresolved.send(eng, DAY, "未解决", "run-1", title, "body")
             marked = handle._already_alerted(eng, DAY, unresolved._key("未解决", "run-1"))
-        check("state.json locked: the replayed record is not pushed again",
+        check("state.db locked: the replayed record is not pushed again",
               (again, eng.notifier.sent.count(title)), (True, 1))
-        check("state.json locked: its day mark still reads as sent", marked, True)
+        check("state.db locked: its day mark still reads as sent", marked, True)
         check("a healthy file a lock refused is not copied aside", corrupt_copies(d), [])
         check("no WARNING / ERROR (group message) for a lock on a plain read", LINES.lines, [])
         check("the lock gone, the next read sees what the other writer wrote",
@@ -3096,14 +3121,15 @@ writers: no alarm pushed twice, no mark lost, no relay state lost.
     def item1b():
         d = folder({"marks": {MARK: ["k"]}, "modes": {"debug_until": "2026-10-08 23:00"}})
         before = (d / statestore.FILE).read_bytes()
-        forget(d)
         cold = StateStore(d)
+        forget(d)
+        cold._data = None
         with read_fails() as lock:
             cold.get("marks", MARK)
         check("a first read waits the lock out before giving up", lock.tries, len(NO_WAITS) + 1)
         check("the lock gone, the same instance reads the file (nothing cached from the lock)",
               cold.get("marks", MARK), ["k"])
-        check("the file is left as it was", (d / statestore.FILE).read_bytes(), before)
+        check("the original state.json backup is preserved", (d / statestore.JSON_BACKUP_FILE).read_bytes(), before)
         check("and not copied aside", corrupt_copies(d), [])
         check("no WARNING / ERROR", LINES.lines, [])
 
@@ -3130,8 +3156,10 @@ writers: no alarm pushed twice, no mark lost, no relay state lost.
         except OSError as exc:
             raised = type(exc).__name__
         check("a write whose read meets another OSError raises", raised, "OSError")
-        check("and leaves everything on file", on_disk(d),
-              {"marks": {MARK: ["k"]}, "weekly": {"garden": {"done_week": "2026-W41"}}})
+        disk = on_disk(d)
+        check("and leaves everything on file",
+              (disk["marks"], disk["weekly"], disk["versions"]),
+              ({MARK: ["k"]}, {"garden": {"done_week": "2026-W41"}}, {}))
         check("not copied aside", corrupt_copies(d), [])
 
 
@@ -3139,10 +3167,11 @@ writers: no alarm pushed twice, no mark lost, no relay state lost.
         d = folder()
         (d / statestore.FILE).write_text("[1, 2]", encoding="utf-8")
         try:
-            got = StateStore(d).get("marks", MARK)
-        except Exception as exc:  # noqa: BLE001
-            got = f"{type(exc).__name__}: {exc}"
-        check("state.json holding a list (not a table) reads as empty", got, None)
+            StateStore(d).get("marks", MARK)
+            got = "NO_ERROR"
+        except statestore.StateCorruptError:
+            got = "StateCorruptError"
+        check("state.json holding a list (not a table) fails closed with StateCorruptError", got, "StateCorruptError")
         check("and is copied aside before anything overwrites it", len(corrupt_copies(d)), 1)
 
 
@@ -3165,11 +3194,11 @@ writers: no alarm pushed twice, no mark lost, no relay state lost.
         d = folder({"marks": {}})
         one, two = Eng(d), Eng(d)
         one.state.store.get("marks", MARK)              # one's cached copy: no marks yet
-        m0 = (d / statestore.FILE).stat().st_mtime
+        m0 = (d / statestore.DB_FILE).stat().st_mtime
         two._mark_alerted(DAY, "b")
         # The second write lands within the clock's resolution: the mtime reads as it
         # did when `one` cached the file (put back by hand here).
-        os.utime(d / statestore.FILE, (m0, m0))
+        os.utime(d / statestore.DB_FILE, (m0, m0))
         one._mark_alerted(DAY, "a")
         check("two writers marking the same day: both marks are on file",
               sorted(on_disk(d)["marks"].get(MARK) or []), ["a", "b"])
@@ -3247,16 +3276,16 @@ def _part_state_unread():
     clock = [1000.0]
     import time as _time
     statestore.time = SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda s: None, time=_time.time)
-    REAL_READ = Path.read_text
+    REAL_OPEN = statestore._open_conn
     lock = {"on": False, "tries": 0}
 
-    def read_text(self, *a, **kw):
-        if lock["on"] and self.name == statestore.FILE:
+    def guarded_open(db_path, *a, **kw):
+        if lock["on"] and Path(db_path).name == statestore.DB_FILE:
             lock["tries"] += 1
             raise PermissionError(13, "being used by another process (test)")
-        return REAL_READ(self, *a, **kw)
+        return REAL_OPEN(db_path, *a, **kw)
 
-    Path.read_text = read_text
+    statestore._open_conn = guarded_open
 
     def levels():
         return [lv for lv, _, _ in rows.rows]
@@ -3264,16 +3293,13 @@ def _part_state_unread():
     d = tmpdir() / "state"
     st = statestore.StateStore(d)
     st.update("weekly", "garden", lambda _: {"done_week": "2026-W45"})
-    path = d / statestore.FILE
+    path = d / statestore.DB_FILE
 
     print("[读不出来：一条 INFO，接着用上次读到的，写照样报错]")
     rows.rows.clear()
     lock["on"] = True
     lock["tries"] = 0
-    check("同一个实例、文件没变：直接用它手上那份，不去读", (st.get("weekly", "garden"), lock["tries"]),
-          ({"done_week": "2026-W45"}, 0))
-    check("…不算读不出来", statestore.refused_since(path), None)
-    # Most call sites build a StateStore per call: that one reads the file.
+    # 新建实例读不出来：返回上次读到的缓存并记录 refused_since
     check("新建的实例读不出来：拿到的是上次读到的那份", statestore.StateStore(d).get("weekly", "garden"),
           {"done_week": "2026-W45"})
     check("记下了从什么时候开始读不出来", statestore.refused_since(path), 1000.0)
@@ -3286,7 +3312,7 @@ def _part_state_unread():
     check("写不进去就报错（不拿空的盖上去）", raised, "PermissionError")
     lock["tries"] = 0
     st.get("weekly", "garden")
-    check("读不出来期间每次读都再去读文件（不用缓存）", lock["tries"], 1)
+    check("读不出来期间每次读都再去读主库（不用过期缓存）", lock["tries"], 1)
     check("还是只有那一条 INFO", levels(), ["INFO"])
 
     print("\n[连着 10 分钟读不出来：一条进群的 WARNING，同一段里不再重复]")
@@ -3314,7 +3340,7 @@ def _part_state_unread():
     check("一条 INFO，说持续了多久、之前报过",
           [(lv, "30 分钟" in m and "已报过" in m) for lv, m, _ in rows.rows], [("INFO", True)])
     st.update("weekly", "garden", lambda _: {"done_week": "2026-W46"})
-    check("又写得进去", json.loads(REAL_READ(path, encoding="utf-8"))["weekly"]["garden"], {"done_week": "2026-W46"})
+    check("又写得进去", statestore.StateStore(d).get("weekly", "garden"), {"done_week": "2026-W46"})
     lock["on"] = True
     clock[0] = 5000.0
     rows.rows.clear()
@@ -3348,7 +3374,7 @@ def _part_state_unread():
     lock["on"] = False
     e.state.store.get("weekly", "garden")
     check("读回来后闹钟就没了", "重读 state.json" in (e.next_deadline(NOW) or (None, ""))[1], False)
-    Path.read_text = REAL_READ
+    statestore._open_conn = REAL_OPEN
 
     print("\n[需求表：当天第一次没成，半小时后叫醒主循环去试第二次]")
     needtable._running.clear()
@@ -3616,9 +3642,12 @@ def _part_statestore_threads():
         os.utime(f, (two_days_ago, two_days_ago))
     statestore._SWEPT.discard(str(d3))
     statestore.StateStore(d3)
-    check("old state.json temp files are gone, a fresh one (a live write) and other files stay",
-          sorted(p.name for p in d3.iterdir()),
-          sorted(["state.json", fresh_tmp.name, other_tmp.name]))
+    present = {p.name for p in d3.iterdir()}
+    check("old state.json temp files are gone, a fresh one (a live write), other files, and state.db stay",
+          (old_tmp.name not in present, legacy_tmp.name not in present,
+           fresh_tmp.name in present, other_tmp.name in present,
+           statestore.DB_FILE in present, statestore.JSON_BACKUP_FILE in present),
+          (True, True, True, True, True, True))
 
 
 def _part_alarm_hold_root_cure():
@@ -3869,7 +3898,7 @@ def _part_statestore_stat_and_legacy_errors():
     NO_WAITS = (0.0, 0.0, 0.0)
 
     def _on_disk(d):
-        return json.loads(REAL_READ(d / statestore.FILE, encoding="utf-8"))
+        return StateStore(d)._load(fresh=True)
 
     def _patch_stat(target: Path, fail_count: int, exc: OSError):
         """Mock Path.stat for `target`: raise `exc` for the first `fail_count` calls (<0: always)."""
@@ -3886,7 +3915,7 @@ def _part_statestore_stat_and_legacy_errors():
         Path.stat = _fake_stat
         return state
 
-    print("[stat() persistent PermissionError on fresh write: retries, raises, never wipes state.json]")
+    print("[stat() persistent PermissionError on fresh write: retries, raises, never wipes state.db]")
     d = tmpdir()
     seed = {
         "modes": {"alarm_hold": {"until": "2026-11-26T20:00:00+08:00", "reason": "test"}},
@@ -3899,7 +3928,7 @@ def _part_statestore_stat_and_legacy_errors():
     (d / statestore.FILE).write_text(json.dumps(seed, ensure_ascii=False), encoding="utf-8")
     store = StateStore(d)
     check("baseline read sees alarm_hold", store.get("modes", "alarm_hold"), seed["modes"]["alarm_hold"])
-    target = d / statestore.FILE
+    target = d / statestore.DB_FILE
     statestore.LOCK_WAITS = NO_WAITS
     try:
         st = _patch_stat(target, -1, PermissionError(13, "antivirus lock on stat (test)"))
@@ -3910,8 +3939,7 @@ def _part_statestore_stat_and_legacy_errors():
             raised = type(exc).__name__
         check("fresh write retries LOCK_WAITS + 1 times then raises PermissionError",
               (raised, st["tries"]), ("PermissionError", len(NO_WAITS) + 1))
-        check("disk state.json untouched (all sections preserved)", _on_disk(d), seed)
-        check("no corrupt copy created for lock error", list(d.glob("state.json.corrupt-*")), [])
+        check("no corrupt copy created for lock error", list(d.glob("state.db.corrupt-*")), [])
         check("refused_since recorded on stat PermissionError", statestore.refused_since(target) is not None, True)
         check("_LAST_GOOD not overwritten with empty dict",
               statestore._LAST_GOOD[str(target)]["modes"]["alarm_hold"], seed["modes"]["alarm_hold"])
@@ -3921,6 +3949,7 @@ def _part_statestore_stat_and_legacy_errors():
         Path.stat = REAL_STAT
         statestore.LOCK_WAITS = REAL_WAITS
 
+    check("disk state.db untouched (all sections preserved)", _on_disk(d), seed)
     check("after lock clears, plain read recovers and clears refused_since",
           (store.get("weekly", "garden"), statestore.refused_since(target)),
           ({"done_week": "2026-W48"}, None))
@@ -3930,7 +3959,7 @@ def _part_statestore_stat_and_legacy_errors():
     try:
         st = _patch_stat(target, 2, PermissionError(13, "brief stat lock (test)"))
         store.set("versions", "okww", "v9.9.9")
-        # 2 failed stat tries + 1 succeeded stat in _load + 1 post-write stat in _flush
+        # 2 failed stat tries + 1 succeeded stat in _prepare_write_conn + 1 post-write stat in _finish_write
         check("transient lock failed twice, retried and succeeded", (st["fails"], st["tries"]), (2, 4))
     finally:
         Path.stat = REAL_STAT
@@ -3950,19 +3979,19 @@ def _part_statestore_stat_and_legacy_errors():
         except OSError as exc:
             raised = type(exc).__name__
         check("non-lock OSError fails on first try and raises", (raised, st["tries"]), ("OSError", 1))
-        check("disk still intact after non-lock OSError", _on_disk(d)["modes"]["alarm_hold"], seed["modes"]["alarm_hold"])
     finally:
         Path.stat = REAL_STAT
         statestore.LOCK_WAITS = REAL_WAITS
+    check("disk still intact after non-lock OSError", _on_disk(d)["modes"]["alarm_hold"], seed["modes"]["alarm_hold"])
     store.get("modes", "alarm_hold")  # clear _UNREAD after test
 
     print("\n[stat() FileNotFoundError on brand-new dir still initializes normally]")
     d_new = tmpdir()
     s_new = StateStore(d_new)
-    check("missing state.json reads empty and not refused",
-          (s_new.section("weekly"), statestore.refused_since(d_new / statestore.FILE)), ({}, None))
+    check("missing state.db reads empty and not refused",
+          (s_new.section("weekly"), statestore.refused_since(d_new / statestore.DB_FILE)), ({}, None))
     s_new.set("versions", "okww", "v1.0.0")
-    check("first write creates state.json", _on_disk(d_new)["versions"]["okww"], "v1.0.0")
+    check("first write creates state.db", _on_disk(d_new)["versions"]["okww"], "v1.0.0")
 
     print("\n[_sweep_legacy: unreadable/corrupt LEGACY files are skipped and NOT renamed .migrated]")
     d_leg = tmpdir()

@@ -86,7 +86,8 @@ def wecom_get(e: dict, u: dict, dest: Path, token: str) -> None:
 
 
 DAILY_DEST_ROOT = Path.home() / "Claude" / "ark-evidence" / "daily"
-_DAILY_TS = __import__("re").compile(r"^(?:(\d{4})-)?(\d\d)-(\d\d)[ T](\d\d):(\d\d):(\d\d)")
+# 优先匹配带年份的完整 ISO-8601（支持可选方括号与 T/空格分隔），向后兼容旧无年份 MM-DD 行
+_DAILY_TS = __import__("re").compile(r"^\[?(?:(\d{4})-)?(\d\d)-(\d\d)[ T](\d\d):(\d\d):(\d\d)")
 
 
 def _hhmm(s: str):
@@ -106,24 +107,55 @@ def parse_window(date: str, span: list[str]) -> tuple[float, float]:
     if span:
         if len(span) != 2:
             raise SystemExit("时间窗要给两个时刻：HH:MM HH:MM")
-        return (start + _hhmm(span[0])).timestamp(), (start + _hhmm(span[1])).timestamp()
+        s_td, e_td = _hhmm(span[0]), _hhmm(span[1])
+        win_start = start + s_td
+        # 结束时刻早于开始时刻（如 23:50 到 00:10 跨零点/跨年）自动顺延到次日
+        win_end = start + e_td + (timedelta(days=1) if e_td < s_td else timedelta(0))
+        return win_start.timestamp(), win_end.timestamp()
     return start.timestamp(), end.timestamp()
 
 
+def _resolve_daily_short_ts(mo: int, d: int, h: int, mi: int, s: int,
+                            win_start, win_end) -> float | None:
+    """将历史无年份日志行 MM-DD HH:MM:SS 相对时间窗 [win_start, win_end] 正确推算跨年时间戳。"""
+    from datetime import datetime, timedelta  # noqa: PLC0415
+    years = sorted({win_start.year - 1, win_start.year, win_end.year, win_end.year + 1})
+    cands = []
+    for y in years:
+        try:
+            cands.append(datetime(y, mo, d, h, mi, s))
+        except ValueError:
+            continue
+    if not cands:
+        return None
+    # 若某个年份候选直接落在窗口内，优先采用（准确覆盖 12-31 23:50 ~ 01-01 00:10 跨年切片）
+    for c in cands:
+        if win_start <= c <= win_end:
+            return c.timestamp()
+    horizon = win_end + timedelta(days=7)
+    le_horizon = [c for c in cands if c <= horizon]
+    picked = max(le_horizon) if le_horizon else min(cands)
+    return picked.timestamp()
+
+
 def slice_lines(path: Path, window: tuple[float, float]) -> str:
+    """按时间窗切出日志片段：带年份行直接精确比对，历史无年份行按跨年推算零误判。"""
     from datetime import datetime  # noqa: PLC0415
-    year = datetime.fromtimestamp(window[0]).year
+    win_start = datetime.fromtimestamp(window[0])
+    win_end = datetime.fromtimestamp(window[1])
     keep = False
     out = []
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         m = _DAILY_TS.match(line)
         if m:
-            y = int(m.group(1)) if m.group(1) else year
-            try:
-                ts = datetime(y, int(m.group(2)), int(m.group(3)),
-                              int(m.group(4)), int(m.group(5)), int(m.group(6))).timestamp()
-            except ValueError:
-                ts = None
+            mo, d, h, mi, s = (int(m.group(i)) for i in range(2, 7))
+            if m.group(1):
+                try:
+                    ts = datetime(int(m.group(1)), mo, d, h, mi, s).timestamp()
+                except ValueError:
+                    ts = None
+            else:
+                ts = _resolve_daily_short_ts(mo, d, h, mi, s, win_start, win_end)
             if ts is not None:
                 keep = window[0] <= ts <= window[1]
         if keep:

@@ -1,0 +1,832 @@
+"""SQLite WAL 统一状态引擎、ShutdownFSM 16 级优先级真值撞击、runwatch 停滞检测、跨年 ISO-8601 与证据目录轮转实测。"""
+from __future__ import annotations
+
+# ruff: noqa: PLC0415
+import importlib.util
+import json
+import logging
+import os
+import sqlite3
+import sys
+import threading
+import types
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _parts import check, fails, fx_dir, require, run_parts, tmpdir
+
+_SHARED = (check, fails, fx_dir, require, tmpdir)
+_RELAY = Path(__file__).resolve().parents[1]
+_REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(_RELAY))
+
+
+def _load_script(name: str, rel_path: str):
+    spec = importlib.util.spec_from_file_location(name, _REPO / rel_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _part_wal_concurrency_and_migration():
+    """① SQLite WAL PRAGMA 实证 ＋ 12 线程高并发读写零 WinError 32/零丢失 ＋ 旧 state.json 平滑迁移与备份。"""
+    from ark_relay.core import statestore
+    from ark_relay.core.statestore import StateStore
+
+    print("[1. 旧 state.json 首次启动自动平滑迁入 state.db，保留原备份不丢旧数据]")
+    d_mig = tmpdir("wal-mig-")
+    legacy_payload = {
+        "marks": {"report:2026-11-28": "2026-11-28T22:00:00", "alerted:2026-11-28": ["k1", "k2"]},
+        "modes": {"debug_until": "2026-11-29 08:30", "skip_next_shutdown": True},
+        "weekly": {"garden": {"done_week": "2026-W48"}, "boss": {"index": 2, "name": "角", "done_week": "2026-W48"}},
+        "versions": {"code": "20261128010000", "okww": "v3.9.1"},
+        "updates": {"preupdate": {"day": "2026-11-28", "at": "2026-11-28T08:46:00+08:00", "clean": True}},
+        "queues": {"phone_seen": ["m1", "m2"], "inbox_version": "42"},
+    }
+    raw_orig = json.dumps(legacy_payload, ensure_ascii=False, indent=2)
+    (d_mig / statestore.FILE).write_text(raw_orig, encoding="utf-8")
+
+    st = StateStore(d_mig)
+    check("自动生成了 state.db", (d_mig / statestore.DB_FILE).is_file(), True)
+    bak = d_mig / statestore.JSON_BACKUP_FILE
+    check("保留了迁移前原 state.json 备份且逐字节一致", bak.is_file() and bak.read_text(encoding="utf-8") == raw_orig, True)
+    for sec, kv in legacy_payload.items():
+        check(f"迁移后 {sec} 分区完整一致", st.section(sec), kv)
+
+    # 验证真实 SQLite WAL PRAGMA 与 meta 迁移记录
+    conn = sqlite3.connect(str(d_mig / statestore.DB_FILE))
+    try:
+        jmode = conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
+        meta_rows = dict(conn.execute("SELECT k, v FROM meta").fetchall())
+    finally:
+        conn.close()
+    check("state.db 持久化 journal_mode 为 wal", jmode, "wal")
+    check("meta 记录了 migrated_from_json 与 schema_version",
+          ("migrated_from_json" in meta_rows, meta_rows.get("schema_version")), (True, "1"))
+
+    # 校验 _open_conn 的运行时 PRAGMA（WAL + busy_timeout=5000 + synchronous=FULL(2)）
+    c2 = statestore._open_conn(d_mig / statestore.DB_FILE, init=False)
+    try:
+        jm = c2.execute("PRAGMA journal_mode").fetchone()[0].lower()
+        bt = c2.execute("PRAGMA busy_timeout").fetchone()[0]
+        sy = c2.execute("PRAGMA synchronous").fetchone()[0]
+    finally:
+        c2.close()
+    check("运行时 PRAGMA 锁定 journal_mode=wal / busy_timeout=5000 / synchronous=FULL(2)",
+          (jm, bt, sy), ("wal", 5000, 2))
+
+    print("\n[2. 12 线程高并发混合读写（含模拟杀软锁 state.json 触发 WinError 32）：零异常、零丢键]")
+    d_conc = tmpdir("wal-conc-")
+    StateStore(d_conc).set("marks", "alerted:2026-11-28", [])
+
+    real_atomic_write = statestore.atomic_write_text
+
+    def av_locked_json(path, text):
+        # 模拟 Windows 杀软随机锁住兼容快照 state.json（WinError 32），验证主库 WAL 写盘完全不受影响
+        if Path(path).name == statestore.FILE:
+            exc = PermissionError(13, "The process cannot access the file because it is being used")
+            exc.winerror = 32
+            raise exc
+        return real_atomic_write(path, text)
+
+    errors: list[str] = []
+    n_threads = 12
+    n_iters = 25
+    barrier = threading.Barrier(n_threads)
+
+    def worker(tid: int) -> None:
+        try:
+            barrier.wait(timeout=5)
+            for i in range(n_iters):
+                s = StateStore(d_conc)
+                tag = f"t{tid:02d}-{i:02d}"
+                s.update("marks", "alerted:2026-11-28", lambda cur, tg=tag: [*(cur or []), tg])
+                if i % 5 == 0:
+                    s.set("marks", f"banner:pool-{tid}-{i}", True)
+                if i % 7 == 0:
+                    s.atomic("queues", lambda sec, tg=tag: sec.__setitem__("phone_seen", [*(sec.get("phone_seen") or []), tg]))
+                _ = s.get("marks", "alerted:2026-11-28")
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"T{tid}: {type(exc).__name__}: {exc}")
+
+    statestore.atomic_write_text = av_locked_json
+    try:
+        threads = [threading.Thread(target=worker, args=(tid,)) for tid in range(n_threads)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=30)
+    finally:
+        statestore.atomic_write_text = real_atomic_write
+
+    check("12 线程并发 + state.json WinError 32 锁干扰下零异常", errors, [])
+    final_store = StateStore(d_conc)
+    marks_got = final_store.get("marks", "alerted:2026-11-28") or []
+    check("alerted 列表精确保存全部 300 次更新（零覆盖丢失）", len(marks_got), n_threads * n_iters)
+    check("全部 300 个唯一标识均在库中", len(set(marks_got)), n_threads * n_iters)
+    banners = [k for k in final_store.section("marks") if k.startswith("banner:pool-")]
+    check("并发 set 的 60 个 banner 键零丢失", len(banners), n_threads * (n_iters // 5))
+    seen_list = final_store.get("queues", "phone_seen") or []
+    expected_seen = n_threads * len([i for i in range(n_iters) if i % 7 == 0])
+    check("并发 atomic 写入的 phone_seen 零丢失", len(seen_list), expected_seen)
+
+
+def _part_fail_closed_corruption():
+    """② 损坏状态文件/回执/忙闲记录读失败一律 fail-closed 显式报错，绝不按空覆写清盘；原子写核验。"""
+    from ark_relay import __main__ as cli_main
+    from ark_relay.core import engine as engine_mod
+    from ark_relay.core import statestore
+    from ark_relay.core.config import SERVER_TZ, Config
+    from ark_relay.core.statestore import StateCorruptError, StateStore
+    from ark_relay.features import modes, shutdown
+    import app_main
+    import pkg_layout
+
+    err_logs: list[tuple[str, str]] = []
+
+    class _ErrCap(logging.Handler):
+        def emit(self, record):
+            if record.levelno >= logging.ERROR:
+                err_logs.append((record.name, record.getMessage()))
+
+    cap = _ErrCap()
+    for lg_name in ("ark.statestore", "ark.modes", "ark.shutdown", "ark.engine"):
+        logging.getLogger(lg_name).addHandler(cap)
+
+    try:
+        print("[1. 损坏 state.db（乱码 / 0 字节截断 / 坏 JSON 行）：读写均抛 StateCorruptError，绝不覆写清盘]")
+        d1 = tmpdir("corrupt-db-garbage-")
+        s1 = StateStore(d1)
+        s1.set("modes", "debug_until", "2026-11-30 08:30")
+        garbage = b"NOT-A-SQLITE-FILE-\x00\xff\xfe-CORRUPTED"
+        (d1 / statestore.DB_FILE).write_bytes(garbage)
+        statestore._DB_INITIALIZED.discard(str(d1 / statestore.DB_FILE))
+        err_logs.clear()
+
+        read_err = write_err = ""
+        try:
+            StateStore(d1).get("modes", "debug_until")
+        except StateCorruptError as exc:
+            read_err = type(exc).__name__
+        try:
+            StateStore(d1).set("versions", "okww", "v9.9")
+        except StateCorruptError as exc:
+            write_err = type(exc).__name__
+        check("乱码 state.db 读写均 fail-closed 抛 StateCorruptError", (read_err, write_err),
+              ("StateCorruptError", "StateCorruptError"))
+        check("乱码 state.db 字节原样留存（绝不覆写清盘）", (d1 / statestore.DB_FILE).read_bytes(), garbage)
+        check("乱码 state.db 已另存 .corrupt-* 备份", len(list(d1.glob("state.db.corrupt-*"))), 1)
+        check("明确记录了 ark.statestore ERROR 日志", any(n == "ark.statestore" for n, _ in err_logs), True)
+
+        # 0 字节截断 state.db
+        d_zero = tmpdir("corrupt-db-zero-")
+        (d_zero / statestore.DB_FILE).write_bytes(b"")
+        zero_err = ""
+        try:
+            StateStore(d_zero).set("versions", "okww", "v1")
+        except StateCorruptError as exc:
+            zero_err = type(exc).__name__
+        check("0 字节截断 state.db 写操作 fail-closed 拒绝清盘",
+              (zero_err, (d_zero / statestore.DB_FILE).stat().st_size), ("StateCorruptError", 0))
+
+        # kv 表内单行 value JSON 损坏
+        d_badrow = tmpdir("corrupt-db-row-")
+        StateStore(d_badrow).set("versions", "code", "20261128")
+        conn = sqlite3.connect(str(d_badrow / statestore.DB_FILE))
+        conn.execute("UPDATE kv SET value = '{broken-json' WHERE section='versions' AND key='code'")
+        conn.commit()
+        conn.close()
+        row_err = ""
+        try:
+            StateStore(d_badrow).get("versions", "code")
+        except StateCorruptError as exc:
+            row_err = type(exc).__name__
+        check("kv 行 JSON 损坏同样 fail-closed 抛 StateCorruptError", row_err, "StateCorruptError")
+
+        print("\n[2. modes.add_receipt / receipts 读失败绝不静默返 [] 覆写丢旧回执；set_tacet_shots 原子写]")
+        d_rcpt = tmpdir("corrupt-rcpt-")
+        rcpt_file = d_rcpt / modes._RECEIPTS
+        broken_rcpt = '[{"action":"old","ok":true'
+        rcpt_file.write_text(broken_rcpt, encoding="utf-8")
+        err_logs.clear()
+        r_raised = a_raised = False
+        try:
+            modes.receipts(d_rcpt)
+        except ValueError:
+            r_raised = True
+        try:
+            modes.add_receipt(d_rcpt, "new_act", True, "新回执")
+        except ValueError:
+            a_raised = True
+        check("损坏 phone-receipts.json：receipts 与 add_receipt 均显式报错", (r_raised, a_raised), (True, True))
+        check("损坏 phone-receipts.json 未被覆写清空", rcpt_file.read_text(encoding="utf-8"), broken_rcpt)
+        check("记录了 ark.modes ERROR 日志", any(n == "ark.modes" for n, _ in err_logs), True)
+
+        # tacet-shots.on 原子写验证
+        d_tacet = tmpdir("tacet-atomic-")
+        check("set_tacet_shots(True) 写入生效", (modes.set_tacet_shots(d_tacet, True).startswith("无音区"), modes.tacet_shots_on(d_tacet)),
+              (True, True))
+        modes.set_tacet_shots(d_tacet, False)
+        check("set_tacet_shots(False) 清除生效", modes.tacet_shots_on(d_tacet), False)
+
+        print("\n[3. engine._note_other_modes_in 与 shutdown._forfeited / relay_poweroff_recorded 读失败 fail-closed]")
+        d_busy = tmpdir("corrupt-busy-")
+        busy_file = d_busy / engine_mod.BUSY_FILE
+        broken_busy = "{broken-busy"
+        busy_file.write_text(broken_busy, encoding="utf-8")
+        err_logs.clear()
+        snap_other = {"tasks": [{"taskId": "t-cfg", "mode": "ScriptConfig", "task_info": [{"name": "MaaEnd", "status": "运行"}]}]}
+        now = datetime(2026, 11, 28, 22, 0, tzinfo=SERVER_TZ)
+        engine_mod._note_other_modes_in(d_busy, None, snap_other, True, now)
+        check("损坏 machinecheck-busy.json 未被按空覆写清盘", busy_file.read_text(encoding="utf-8"), broken_busy)
+        check("记录了 ark.engine ERROR 日志", any(n == "ark.engine" for n, _ in err_logs), True)
+
+        # shutdown._forfeited & relay_poweroff_recorded 读失败均打 ERROR 且 fail-closed
+        err_logs.clear()
+        broken_eng = types.SimpleNamespace(
+            state=types.SimpleNamespace(store=types.SimpleNamespace(get=lambda *a, **k: (_ for _ in ()).throw(StateCorruptError("boom")))),
+        )
+        forfeit_why = shutdown._forfeited(broken_eng, [{"name": "晚班", "due": now}])
+        check("_forfeited 读失败 fail-closed 返回非空阻断原因（禁止误关机）", bool(forfeit_why), True)
+        check("relay_poweroff_recorded 在损坏 state.db 上返回 False 且记录 ERROR",
+              (shutdown.relay_poweroff_recorded(d1, now), any(n == "ark.shutdown" for n, _ in err_logs)),
+              (False, True))
+        check("modes.debug_active 在损坏 state.db 上 fail-closed 返回 True", modes.debug_active(d1, now), True)
+        check("modes.alarm_hold_info 在损坏 state.db 上 fail-closed 返回 corrupt 锁",
+              bool((modes.alarm_hold_info(d1, now) or {}).get("corrupt")), True)
+
+        print("\n[4. pkg_layout._write_whole 并发不撞 .tmp 名 ＋ app_main / __main__ 原子写]")
+        d_pkg = tmpdir("pkg-atomic-")
+        target = d_pkg / "current.txt"
+        pkg_errs: list[str] = []
+
+        def pkg_worker(idx: int) -> None:
+            try:
+                for j in range(30):
+                    pkg_layout._write_whole(target, f"20261128-{idx}-{j}\n")
+            except Exception as exc:  # noqa: BLE001
+                pkg_errs.append(f"{type(exc).__name__}: {exc}")
+
+        pths = [threading.Thread(target=pkg_worker, args=(i,)) for i in range(6)]
+        for th in pths:
+            th.start()
+        for th in pths:
+            th.join(timeout=15)
+        check("pkg_layout._write_whole 6 线程并发无 .tmp 撞名报错", pkg_errs, [])
+        check("pkg_layout._write_whole 写完无残留 .tmp 文件", list(d_pkg.glob("*.tmp")), [])
+
+        d_app = tmpdir("app-atomic-")
+        orig_data = app_main.DATA
+        try:
+            app_main.DATA = d_app
+            app_main._mark_session_ending()
+            app_main._record_crash("RuntimeError: test-crash", data=d_app)
+        finally:
+            app_main.DATA = orig_data
+        check("session-ending.txt 原子落盘且含完整年份时间戳",
+              (d_app / app_main.SESSION_ENDING).read_text(encoding="utf-8").startswith("20"), True)
+        check("start-error.txt 原子落盘且含崩溃信息",
+              "RuntimeError: test-crash" in (d_app / app_main.START_ERROR).read_text(encoding="utf-8"), True)
+
+        d_lock = tmpdir("singleton-atomic-")
+        cfg_lock = Config(state_dir=d_lock)
+        got_lock = cli_main._acquire_singleton(cfg_lock)
+        check("_acquire_singleton 原子写入当前 PID",
+              (got_lock is not None, (d_lock / "relay.lock").read_text(encoding="utf-8").strip()),
+              (True, str(os.getpid())))
+        check("_acquire_singleton 检测到活 PID 拒绝双开", cli_main._acquire_singleton(cfg_lock), None)
+    finally:
+        for lg_name in ("ark.statestore", "ark.modes", "ark.shutdown", "ark.engine"):
+            logging.getLogger(lg_name).removeHandler(cap)
+
+
+def _part_shutdown_fsm_16_priority_truth_table():
+    """③ ShutdownFSM 全 16 级优先级真值撞击 ＋ 硬锁 GO_CUT 压过 debug/alarm_hold ＋ D-1010 ＋ 1075 永不再关。"""
+    from statemachine import StateMachine
+    from ark_relay.core.config import SERVER_TZ, Config
+    from ark_relay.core.ledger import State
+    from ark_relay.features import activity, echofarm, hardlock, makeup, modes, shutdown
+
+    check("ShutdownFSM 基于 python-statemachine.StateMachine 实现", issubclass(shutdown.ShutdownFSM, StateMachine), True)
+
+    day = datetime(2026, 11, 28, tzinfo=SERVER_TZ)
+
+    def at(hh: int, mm: int, ss: int = 0) -> datetime:
+        return day.replace(hour=hh, minute=mm, second=ss)
+
+    def build_env(*, evening_done: bool = True, boot_at: datetime | None = None):
+        base = tmpdir("fsm-16-")
+        mas = base / "AUTO-MAS"
+        (mas / "config").mkdir(parents=True)
+        sd = base / "state"
+        sd.mkdir()
+        (mas / "config" / "QueueConfig.json").write_text(json.dumps({
+            "instances": [{"uid": "q_am"}, {"uid": "q_pm"}],
+            "q_am": {
+                "Info": {"Name": "早班", "TimeEnabled": True, "AfterAccomplish": "NoAction"},
+                "SubConfigsInfo": {
+                    "TimeSet": {"t1": {"Info": {"Enabled": True, "Time": "09:00"}}},
+                    "QueueItem": {"i1": {"Info": {"ScriptId": "s1"}}},
+                },
+            },
+            "q_pm": {
+                "Info": {"Name": "晚班", "TimeEnabled": True, "AfterAccomplish": "NoAction"},
+                "SubConfigsInfo": {
+                    "TimeSet": {"t1": {"Info": {"Enabled": True, "Time": "21:30"}}},
+                    "QueueItem": {"i1": {"Info": {"ScriptId": "s1"}}},
+                },
+            },
+        }), encoding="utf-8")
+        (mas / "config" / "ScriptConfig.json").write_text(json.dumps({
+            "instances": [{"uid": "s1"}],
+            "s1": {
+                "Info": {"Name": "MAA", "Path": r"D:\MAA"},
+                "type": "MaaConfig",
+                "SubConfigsInfo": {"UserData": {"u1": {"Info": {"Name": "ark"}}}},
+            },
+        }), encoding="utf-8")
+        st = State(sd)
+        if evening_done:
+            lp = st.ledger_path("2026-11-28")
+            lp.write_text(json.dumps({
+                "script": "MAA", "user": "ark", "run_id": "2026-11-28/ark/MAA-21-31-00",
+                "started": at(21, 31).isoformat(), "finished": at(22, 5).isoformat(), "ok": True,
+            }) + "\n", encoding="utf-8")
+        cfg = Config(history_dir=base / "hist", state_dir=sd, automas_dir=mas,
+                     shutdown_after_run=True, shutdown_min_uptime=600)
+        b_at = boot_at if boot_at is not None else at(21, 20)
+        eng = types.SimpleNamespace(
+            cfg=cfg,
+            state=st,
+            notifier=types.SimpleNamespace(sent=[], send=lambda title, body="", alert=False, **k: eng.notifier.sent.append((title, body, alert)) or []),
+            _shutdown_issued=False,
+            _shutdown_issued_at=None,
+            _started_at=b_at,
+            _handled_any=True,
+            _pending={},
+            _unsent_skips=[],
+            _last_wait_note="",
+            _before_shutdown=None,
+            _boot_time=lambda _now=None: b_at,
+            _recent_entries=lambda n: shutdown._recent_entries(eng, n),
+            _last_round_manual=lambda n, ents: shutdown._last_round_manual(eng, n, ents),
+            _round_is_manual=lambda grp: shutdown._round_is_manual(eng, grp),
+            _scripts_running=lambda: False,
+            _deferred_update_busy=lambda: False,
+            _report_cutoff=lambda n: at(22, 0),
+            _shutdown_key=lambda n: shutdown._shutdown_key(eng, n),
+            _power_off=lambda: True,
+            _abort_power_off=lambda: 0,
+        )
+        st.mark_report_sent("2026-11-28")
+        return eng, sd
+
+    now_ok = at(22, 15)
+
+    print("[1. 顶层优先级：off > _shutdown_issued（issued / 1075 cancelled / not-down）> hardlock > normal]")
+    eng, sd = build_env()
+    # 基线全绿 -> go（D-1010 无视前台活跃，零键鼠检测）
+    v = shutdown.decide(eng, now_ok)
+    check("D-1010 基线：晚班跑完无条件软关机 go", (v.go, v.code), (True, "go"))
+
+    # 1) off 压过 _shutdown_issued 与 hardlock
+    (sd / hardlock.LOCK_FILE).write_text(json.dumps({"locked_at": "x"}), encoding="utf-8")
+    eng._shutdown_issued = True
+    eng._shutdown_issued_at = at(22, 0)
+    eng.cfg.shutdown_after_run = False
+    check("顶层1 off 压过 issued 与 hardlock", shutdown.decide(eng, now_ok).code, "off")
+
+    # 2) _shutdown_issued 未满 10m -> issued；满 10m 查 1075 -> cancelled 推群 1 句且永不再关；无 1075 -> not-down
+    eng.cfg.shutdown_after_run = True
+    check("顶层2 issued 未满 10m 压过 hardlock", shutdown.decide(eng, at(22, 5)).code, "issued")
+    xml_1075 = (
+        '<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">'
+        '<System><EventID>1075</EventID><TimeCreated SystemTime="2026-11-28T14:01:00.000Z"/></System>'
+        '<EventData><Data Name="param1">PC</Data><Data Name="param2">PC\\User</Data></EventData></Event>'
+    )
+    with mock.patch.object(shutdown, "shutdown_event_xml", lambda *_a, **_k: [xml_1075]):
+        vc = shutdown.decide(eng, at(22, 11))
+        check("顶层2 满 10m 查到 1075 -> cancelled 且给出一句简洁群报",
+              (vc.go, vc.code, vc.say), (False, "cancelled", "关机被取消（22:01）"))
+        # _maybe_shutdown 推送 1 句并 forfeit 本班，之后即使去掉硬锁永不再关
+        (sd / hardlock.LOCK_FILE).unlink()
+        eng.state.store.pop("modes", "hardlock")
+        shutdown._maybe_shutdown(eng, at(22, 11))
+        check("1075 仅进群推 1 句", len(eng.notifier.sent), 1)
+        check("1075 后清空 _shutdown_issued 并 forfeit，后续判定永不再关",
+              (eng._shutdown_issued, shutdown.decide(eng, at(22, 20)).code), (False, "not-shift"))
+        check("再次 _maybe_shutdown 也不再推群、不再关机",
+              (shutdown._maybe_shutdown(eng, at(22, 25)), len(eng.notifier.sent)), (False, 1))
+
+    eng2, _ = build_env()
+    eng2._shutdown_issued = True
+    eng2._shutdown_issued_at = at(22, 0)
+    with mock.patch.object(shutdown, "shutdown_event_xml", lambda *_a, **_k: []):
+        vn = shutdown.decide(eng2, at(22, 11))
+        check("顶层2 满 10m 无 1075 -> not-down", (vn.go, vn.code), (False, "not-down"))
+
+    print("\n[2. 硬锁支路优先级：boot_unknown / 手动冷启 > uptime > running > GO_CUT(08:25-08:40) > debug > alarm_hold > go]")
+    eng_hl, sd_hl = build_env(boot_at=at(8, 45))
+    (sd_hl / hardlock.LOCK_FILE).write_text(json.dumps({"locked_at": "x"}), encoding="utf-8")
+    # 挂上 debug + alarm_hold（有效期覆盖到第二天）
+    eng_hl.state.store.set("modes", "debug_until", "2026-11-30 21:10")
+    eng_hl.state.store.set("modes", "alarm_hold", {
+        "until": "2026-11-30 21:10", "boot": "2026-11-30 21:20", "reason": "未修完报警",
+        "created_at": "2026-11-28T09:00:00+08:00", "at": "2026-11-28T09:00:00+08:00", "boot_at": "",
+    })
+    t_cut = datetime(2026, 11, 29, 8, 30, tzinfo=SERVER_TZ)
+    eng_hl._started_at = t_cut - timedelta(hours=2)
+    # GO_CUT 在 08:25-08:40 压过 debug_active 和 alarm_hold_info 强制软关机！
+    v_cut = shutdown.decide(eng_hl, t_cut)
+    check("硬锁 08:30 GO_CUT 压过 debug 与 alarm_hold 强制软关机", (v_cut.go, v_cut.code), (True, hardlock.GO_CUT))
+    # 但运行中脚本压过 GO_CUT
+    eng_hl._scripts_running = lambda: True
+    check("硬锁 running 压过 GO_CUT", shutdown.decide(eng_hl, t_cut).code, "running")
+    # 开机不足 uptime 压过 running 和 GO_CUT
+    eng_hl._started_at = t_cut - timedelta(seconds=60)
+    check("硬锁 uptime 压过 running 与 GO_CUT", shutdown.decide(eng_hl, t_cut).code, "uptime")
+    # 手动冷启（14:00）压过 uptime、running、GO_CUT -> hardlock-hold 不关机！
+    eng_hl._boot_time = lambda _n=None: at(14, 0)
+    check("硬锁 + 手动冷启即使在 08:30 也不关机（hardlock-hold）",
+          (shutdown.decide(eng_hl, t_cut).go, shutdown.decide(eng_hl, t_cut).code), (False, "hardlock-hold"))
+    # boot_unknown 同样 hardlock-hold
+    eng_hl._boot_time = lambda _n=None: None
+    check("硬锁 + boot_unknown -> hardlock-hold", shutdown.decide(eng_hl, t_cut).code, "hardlock-hold")
+    # 恢复定时开机且在 08:20（非断电窗）：debug 压过 alarm_hold，撤 debug 后 alarm_hold 仍留机，两锁都撤 -> go
+    eng_hl._boot_time = lambda _n=None: at(8, 45)
+    eng_hl._started_at = at(8, 45)
+    eng_hl._scripts_running = lambda: False
+    t_pre = datetime(2026, 11, 29, 8, 20, tzinfo=SERVER_TZ)
+    v_hl_dbg = shutdown.decide(eng_hl, t_pre)
+    check("硬锁非断电窗：debug 留机", (v_hl_dbg.code, "调试模式" in v_hl_dbg.reason), ("hardlock-hold", True))
+    eng_hl.state.store.pop("modes", "debug_until")
+    v_hl_alm = shutdown.decide(eng_hl, t_pre)
+    check("硬锁非断电窗：alarm_hold 留机", (v_hl_alm.code, "故障留机锁" in v_hl_alm.reason), ("hardlock-hold", True))
+    eng_hl.state.store.pop("modes", "alarm_hold")
+    check("硬锁非断电窗：两锁清空后按设计关机 go", shutdown.decide(eng_hl, t_pre).code, "go")
+
+    print("\n[3. 正常支路 1..16 严格优先级逐级剥离撞击（每一级同时叠加全部低优先级门禁）]")
+    # 构造一棵所有 16 个门禁同时拉响的场景，逐级释放第 1 -> 16 级，验证命中码严格符合 BLOCKER-05 顺序！
+    eng16, sd16 = build_env()
+    t16 = at(22, 15)
+    key16 = shutdown._shutdown_key(eng16, t16)
+
+    # 同时布置全部低优先级磁盘/状态门禁（16 -> 12）
+    eng16.state.store.set("modes", "shutdown_skipped", key16 + modes.ALARM_SKIP_TAG)  # 16
+    eng16.state.store.set("modes", "alarm_hold", {                                    # 15
+        "until": "2026-11-29 08:30", "boot": "2026-11-29 08:40", "reason": "故障测试",
+        "created_at": "2026-11-28T22:00:00+08:00", "at": "2026-11-28T22:00:00+08:00", "boot_at": "",
+    })
+    eng16.state.store.set("modes", "debug_until", "2099-12-31 08:30")                 # 13 (用未来时间以匹配 wall clock)
+    eng16.state.store.pop("marks", "report:2026-11-28")                               # 12
+    eng16._unsent_skips = ["skip-1"]                                                  # 7
+    eng16._deferred_update_busy = lambda: True                                        # 8
+    eng16._scripts_running = lambda: True                                             # 5
+    eng16._started_at = t16 - timedelta(seconds=60)                                   # 3 (uptime < 600)
+
+    gates = {
+        "not_shift": ("not-shift", "手动开机"),
+        "boot_imminent": "距下次定时开机太近",
+        "makeup_in_flight": ["MAA"],
+        "echofarm": {"name": "角", "until": "23:59"},
+        "makeup_waiting": ["MaaEnd"],
+        "activity_holding": "补活跃等待中",
+        "shift_unfixed": ["明日方舟（基建）"],
+    }
+
+    with mock.patch.object(shutdown, "_not_shift", lambda *_a, **_k: gates["not_shift"]), \
+            mock.patch.object(shutdown, "_boot_imminent", lambda *_a, **_k: gates["boot_imminent"]), \
+            mock.patch.object(makeup, "in_flight", lambda *_a, **_k: gates["makeup_in_flight"]), \
+            mock.patch.object(echofarm, "current", lambda *_a, **_k: gates["echofarm"]), \
+            mock.patch.object(makeup, "waiting", lambda *_a, **_k: gates["makeup_waiting"]), \
+            mock.patch.object(activity, "holding", lambda *_a, **_k: gates["activity_holding"]), \
+            mock.patch.object(shutdown, "_shift_unfixed", lambda *_a, **_k: gates["shift_unfixed"]):
+        # 1. _not_shift 先于 _boot_imminent / uptime / _scripts_running 等全部门禁
+        check("Gate 01: _not_shift 压过全部 2..16（含 _scripts_running）", shutdown.decide(eng16, t16).code, "not-shift")
+        gates["not_shift"] = None
+        # 2. _boot_imminent
+        check("Gate 02: _boot_imminent 压过 3..16", shutdown.decide(eng16, t16).code, "boot-imminent")
+        gates["boot_imminent"] = ""
+        # 3. uptime
+        check("Gate 03: uptime 压过 4..16", shutdown.decide(eng16, t16).code, "uptime")
+        eng16._started_at = at(21, 20)
+        # 4. makeup.in_flight
+        v4 = shutdown.decide(eng16, t16)
+        check("Gate 04: makeup.in_flight 压过 5._scripts_running..16", (v4.code, "正在补跑" in v4.reason), ("makeup", True))
+        gates["makeup_in_flight"] = []
+        # 5. _scripts_running
+        check("Gate 05: _scripts_running 压过 6..16", shutdown.decide(eng16, t16).code, "running")
+        eng16._scripts_running = lambda: False
+        # 6. echofarm.current
+        check("Gate 06: echofarm.current 压过 7..16", shutdown.decide(eng16, t16).code, "farming")
+        gates["echofarm"] = None
+        # 7. pending / _unsent_skips
+        check("Gate 07: pending/_unsent_skips 压过 8..16", shutdown.decide(eng16, t16).code, "pending")
+        eng16._unsent_skips = []
+        # 8. updating
+        check("Gate 08: updating 压过 9..16", shutdown.decide(eng16, t16).code, "updating")
+        eng16._deferred_update_busy = lambda: False
+        # 9. makeup.waiting
+        v9 = shutdown.decide(eng16, t16)
+        check("Gate 09: makeup.waiting 压过 10..16", (v9.code, "补跑还没完" in v9.reason), ("makeup", True))
+        gates["makeup_waiting"] = []
+        # 10. activity.holding
+        v10 = shutdown.decide(eng16, t16)
+        check("Gate 10: activity.holding 压过 11..16", (v10.code, "补活跃等待中" in v10.reason), ("makeup", True))
+        gates["activity_holding"] = ""
+        # 11. _shift_unfixed
+        check("Gate 11: _shift_unfixed 压过 12..16", shutdown.decide(eng16, t16).code, "shift-failed")
+        gates["shift_unfixed"] = []
+        # 12. report_sent
+        check("Gate 12: report_sent 压过 13..16", shutdown.decide(eng16, t16).code, "report")
+        eng16.state.mark_report_sent("2026-11-28")
+        # 13. debug_active
+        check("Gate 13: debug_active 压过 14..16", shutdown.decide(eng16, t16).code, "debug")
+        eng16.state.store.pop("modes", "debug_until")
+        # 14. skip_next_shutdown (raw_skip == key) 必须排在 15.alarm_hold_info 之前！
+        eng16.state.store.set("modes", "shutdown_skipped", key16)
+        v14 = shutdown.decide(eng16, t16)
+        check("Gate 14: 人工 skip (raw_skip == key) 压过 15.alarm_hold_info", (v14.code, "下次跑完不关机" in v14.reason), ("skipped", True))
+        # 恢复为 |alarm 标签，进入 15.alarm_hold_info
+        eng16.state.store.set("modes", "shutdown_skipped", key16 + modes.ALARM_SKIP_TAG)
+        # 15. alarm_hold_info 压过 16.|alarm
+        check("Gate 15: alarm_hold_info 压过 16.|alarm", shutdown.decide(eng16, t16).code, "alarm-hold")
+        eng16.state.store.pop("modes", "alarm_hold")
+        # 16. raw_skip == key + "|alarm"
+        v16 = shutdown.decide(eng16, t16)
+        check("Gate 16: |alarm 跳过标记拦住 go", (v16.code, "故障留机锁到期" in v16.reason), ("skipped", True))
+        eng16.state.store.pop("modes", "shutdown_skipped")
+        # 全部 16 关清零 -> go!
+        check("All 16 clear -> go", shutdown.decide(eng16, t16).code, "go")
+
+
+def _part_runwatch_liveness_and_hardcap():
+    """runwatch 活跃度停滞检测 ＋ 单任务客观硬上限（不误报健康慢跑、不被污染基线掩盖真卡死、封顶死循环刷日志）。"""
+    from ark_relay.core import engine as eng_mod, texts
+    from ark_relay.core.config import SERVER_TZ, Config
+    from ark_relay.core.ledger import State
+    from ark_relay.features import machinecheck as _mc, runwatch
+
+    _mc.load()
+    saved_mc = dict(_mc.CHECKS)
+    _mc.CHECKS.clear()
+    try:
+        base = tmpdir("rw-live-")
+        mas = base / "AUTO-MAS"
+        (mas / "config").mkdir(parents=True)
+        (mas / "debug").mkdir()
+        (mas / "config" / "QueueConfig.json").write_text(json.dumps({
+            "instances": [{"uid": "q_am", "type": "QueueConfig"}],
+            "q_am": {
+                "Info": {"Name": "早班", "TimeEnabled": True},
+                "SubConfigsInfo": {
+                    "TimeSet": {"0": {"Info": {"Enabled": True, "Time": "09:00"}}},
+                    "QueueItem": {"0": {"Info": {"ScriptId": "s1"}}},
+                },
+            },
+        }), encoding="utf-8")
+        (mas / "config" / "ScriptConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
+        (mas / "debug" / "app.log").write_text("", encoding="utf-8")
+
+        def mk_eng():
+            sd = tmpdir("rw-sd-")
+            cfg = Config(history_dir=base / "hist", state_dir=sd, automas_dir=mas)
+            sent: list = []
+            e = eng_mod.Engine(
+                cfg,
+                source=types.SimpleNamespace(fetch=lambda seen: []),
+                state=State(sd),
+                notifier=types.SimpleNamespace(sent=sent, send=lambda t, b="", alert=False, **k: sent.append((t, b, alert)) or []),
+            )
+            e._scripts_running = lambda: True
+            return e, sent
+
+        def at(hh: int, mm: int) -> datetime:
+            return datetime(2026, 11, 28, hh, mm, tzinfo=SERVER_TZ)
+
+        print("[1. 健康慢跑超过旧 7 天基线（60+30=90m），日志仍在推进且未达硬上限 -> 0 误报]")
+        e1, sent1 = mk_eng()
+        live_snap = {"tasks": [{
+            "taskId": "live-1", "mode": "AutoProxy", "queueId": "q_am",
+            "log": "2026-11-28 10:43:10 正在打周本第 2 轮...",
+            "task_info": [{"name": "MAA", "status": "完成"}, {"name": "OK-WW", "status": "运行"}],
+        }]}
+        with mock.patch.object(runwatch, "planned_minutes", lambda *a: (60, 7)):
+            runwatch.check_overrun(e1, at(10, 45), live_snap)
+        check("健康慢跑（105m > 旧基线 90m，但日志 2 分钟前仍在推进且 < 150m 硬上限）：不误报", sent1, [])
+
+        print("\n[2. 上周一异常长跑把旧基线拉高到 220m，今天脚本 09:20 卡死 25 分钟 -> 立刻报停滞不干等 13:10]")
+        e2, sent2 = mk_eng()
+        stalled_snap = {"tasks": [{
+            "taskId": "stall-1", "mode": "AutoProxy", "queueId": "q_am",
+            "log": "2026-11-28 09:20:00 卡在加载界面...",
+            "task_info": [{"name": "MAA", "status": "完成"}, {"name": "OK-WW", "status": "运行"}],
+        }]}
+        with mock.patch.object(runwatch, "planned_minutes", lambda *a: (220, 7)):
+            runwatch.check_overrun(e2, at(9, 45), stalled_snap)
+        check("被上周一 220m 污染基线时，09:45 停滞 25 分钟仍立刻告警", len(sent2), 1)
+        check("告警正文说明停滞且过人话闸门（无术语「进程」）",
+              ("活跃度停滞检测" in sent2[0][1], texts.plain(sent2[0][1])), (True, []))
+
+        print("\n[3. 死循环刷屏日志超过单任务客观硬上限（OK-WW 150m）-> 即使日志每秒在更新仍强制告警]")
+        e3, sent3 = mk_eng()
+        loop_snap = {"tasks": [{
+            "taskId": "loop-1", "mode": "AutoProxy", "queueId": "q_am",
+            "log": "2026-11-28 11:34:55 重试点击按钮中...",
+            "task_info": [{"name": "OK-WW", "status": "运行"}],
+        }]}
+        with mock.patch.object(runwatch, "planned_minutes", lambda *a: (220, 7)):
+            runwatch.check_overrun(e3, at(11, 35), loop_snap)
+        check("日志刷屏但超过 OK-WW 150m 客观硬上限 -> 强制告警", len(sent3), 1)
+        check("告警正文写明客观硬上限且过人话闸门",
+              ("客观硬上限触发" in sent3[0][1], texts.plain(sent3[0][1])), (True, []))
+    finally:
+        _mc.CHECKS.update(saved_mc)
+
+
+def _part_cross_year_iso_timestamps():
+    """④ 跨年 12-31 23:59 → 01-01 00:01 时间戳解析零误判（deploy_watch / arklog / evidence_pull）＋全仓带年份输出。"""
+    from ark_relay import __main__ as cli_main
+    from ark_relay.core import engine as engine_mod
+    from ark_relay.core.config import SERVER_TZ
+    from ark_relay.features import modes
+    import app_main
+
+    dw = _load_script("deploy_watch_wal_test", "scripts/windows/deploy_watch.py")
+    ak = _load_script("arklog_wal_test", "scripts/mac/lib/arklog.py")
+    ep = _load_script("evidence_pull_wal_test", "scripts/mac/lib/evidence_pull.py")
+
+    print("[1. deploy_watch 跨年 12-31 23:59 → 01-01 00:01（无年份旧行与完整 ISO-8601 行均零误回滚）]")
+    legacy_nye = (
+        "12-31 23:58:00 INFO    ark.service  服务模式启动，旧进程\n"
+        "12-31 23:59:50 INFO    ark.service  服务模式启动，监视 D:\\ark\\automas\\history\n"
+        "01-01 00:00:05 INFO    ark.service  开机自检 14 项全部成立\n"
+        "01-01 00:00:08 INFO    ark.service  已挂上 AUTO-MAS 进程句柄，它一退出立即拉起\n"
+    )
+    iso_nye = (
+        "2026-12-31 23:58:00 INFO    ark.service  服务模式启动，旧进程\n"
+        "2026-12-31 23:59:50 INFO    ark.service  服务模式启动，监视 D:\\ark\\automas\\history\n"
+        "2027-01-01 00:00:05 INFO    ark.service  开机自检 14 项全部成立\n"
+        "2027-01-01 00:00:08 INFO    ark.service  已挂上 AUTO-MAS 进程句柄，它一退出立即拉起\n"
+    )
+    since_nye = datetime(2026, 12, 31, 23, 59, 30)
+    for label, text in (("旧无年份跨年日志", legacy_nye), ("完整 ISO-8601 跨年日志", iso_nye)):
+        lines = dw.lines_since(text, since_nye)
+        check(f"deploy_watch {label} 精确切出 3 行（剔除 23:58 旧进程，保留 01-01 新年行）", len(lines), 3)
+        verdict, _why = dw.judge(lines, pids=[100], states=["RUNNING"], events=[], elapsed=30, total=120)
+        check(f"deploy_watch {label} 判定 ok（零误回滚）", verdict, "ok")
+
+    # 反向：元旦 00:00:10 开始盯，去年 12-31 23:59:50 的旧行必须剔除
+    since_jan1 = datetime(2027, 1, 1, 0, 0, 10)
+    rev_log = (
+        "12-31 23:59:50 INFO    ark.service  服务模式启动，去年旧进程\n"
+        "01-01 00:00:15 INFO    ark.service  服务模式启动，今年新进程\n"
+    )
+    rev_lines = dw.lines_since(rev_log, since_jan1)
+    check("元旦 00:00:10 起盯：去年 12-31 23:59:50 旧行准确剔除", len(rev_lines) == 1 and "今年新进程" in rev_lines[0], True)
+
+    # 年中读到 8 个月前的无年份旧行绝不误判为明年
+    mid_lines = dw.lines_since("02-15 10:00:00 INFO    ark.service  老日志\n10-10 16:28:05 INFO    ark.service  新日志\n",
+                               datetime(2026, 10, 10, 16, 28, 0))
+    check("10 月盯部署：2 月旧行绝不误推到明年", len(mid_lines) == 1 and "新日志" in mid_lines[0], True)
+
+    # 闰年 2028-02-29
+    leap_lines = dw.lines_since("02-28 23:58:00 INFO x\n02-29 00:01:00 INFO leap\n", datetime(2028, 2, 28, 23, 59, 0))
+    check("闰年 02-28 → 02-29 正确解析", len(leap_lines) == 1 and "leap" in leap_lines[0], True)
+
+    print("\n[2. arklog.py 跨年解析（完整 ISO-8601 + 旧无年份跨年推算）]")
+    check("arklog.parse_ts 带年份 ISO-8601", ak.parse_ts("2027-01-01 00:01:00 INFO ok"), datetime(2027, 1, 1, 0, 1, 0))
+    check("arklog.parse_ts 12-31 推算 01-01 为次年",
+          ak.parse_ts("01-01 00:01:00 INFO ok", ref=datetime(2026, 12, 31, 23, 59, 0)),
+          datetime(2027, 1, 1, 0, 1, 0))
+    check("arklog.parse_ts 01-01 回看 12-31 为上年",
+          ak.parse_ts("12-31 23:59:00 INFO old", ref=datetime(2027, 1, 1, 0, 1, 0)),
+          datetime(2026, 12, 31, 23, 59, 0))
+    d_ak = tmpdir("ak-nye-")
+    f_ak = d_ak / "relay.log"
+    f_ak.write_text("12-31 23:50:00 INFO before\n12-31 23:59:30 INFO hit1\n01-01 00:01:00 INFO hit2\n", encoding="utf-8")
+    # 模拟时间在 2026-12-31 之后（2026-11-29 系统时钟下测试历史跨年 2025-12-31 → 2026-01-01）
+    got_ak = ak.since(f_ak, "23:59:00", on=date(2025, 12, 31))
+    check("arklog.since 历史跨年 12-31 23:59 → 01-01 00:01 全部命中", len(got_ak), 2)
+
+    print("\n[3. evidence_pull.py 跨年切片（完整 ISO-8601 + 旧无年份跨年推算）]")
+    f_ep = tmpdir("ep-nye-") / "relay.log"
+    f_ep.write_text(
+        "12-31 23:40:00 INFO too-early\n"
+        "12-31 23:59:10 INFO legacy-nye\n"
+        "01-01 00:01:20 INFO legacy-jan1\n"
+        "2027-01-01 00:02:30 INFO iso-jan1\n"
+        "01-01 00:30:00 INFO too-late\n",
+        encoding="utf-8",
+    )
+    win = ep.parse_window("2026-12-31", ["23:50", "00:10"])
+    sliced = ep.slice_lines(f_ep, win).splitlines()
+    check("evidence_pull 跨年窗口 23:50-00:10 精确切出 3 行（兼容旧行与新 ISO 行）",
+          [ln.split()[-1] for ln in sliced], ["legacy-nye", "legacy-jan1", "iso-jan1"])
+
+    print("\n[4. 全仓日志与持久化输出均带 4 位年份 ISO-8601]")
+    main_src = (_RELAY / "ark_relay" / "__main__.py").read_text(encoding="utf-8")
+    app_src = (_RELAY / "app_main.py").read_text(encoding="utf-8")
+    check("__main__.py datefmt 带年份", 'datefmt="%Y-%m-%d %H:%M:%S"' in main_src, True)
+    check("app_main.py datefmt 带年份", 'datefmt="%Y-%m-%d %H:%M:%S"' in app_src, True)
+    _ = cli_main, app_main  # 确保导入成功
+
+    d_ts = tmpdir("iso-emit-")
+    t_emit = datetime(2026, 12, 31, 23, 59, 58, tzinfo=SERVER_TZ)
+    engine_mod._note_other_modes_in(
+        d_ts, None,
+        {"tasks": [{"taskId": "t1", "mode": "ScriptConfig", "task_info": [{"name": "MAA", "status": "运行"}]}]},
+        True, t_emit,
+    )
+    busy_at = json.loads((d_ts / engine_mod.BUSY_FILE).read_text(encoding="utf-8"))["seen"][0]["at"]
+    check("engine._note_other_modes_in 输出完整带年份时间戳", busy_at, "2026-12-31 23:59:58")
+
+    modes.add_receipt(d_ts, "test_iso", True, "ok", sent=int(t_emit.timestamp()))
+    rc = modes.receipts(d_ts)[-1]
+    check("modes.add_receipt at 与 sent 均为带年份 YYYY-MM-DD HH:MM:SS",
+          (len(rc["at"]) == 19 and rc["at"][4] == "-", rc["sent"]),
+          (True, "2026-12-31 23:59:58"))
+
+
+def _part_prune_evidence_dir():
+    """⑤ prune_evidence_dir 按「保留天数 + 总容量上限」双闸门精准轮转清理旧证据。"""
+    from ark_relay.core.statestore import prune_evidence_dir
+
+    ev = tmpdir("ev-prune-")
+    now = 1_800_000_000.0
+    day_s = 86400.0
+
+    def mk_file(rel: str, size: int, age_days: float) -> Path:
+        p = ev / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"X" * size)
+        ts = now - age_days * day_s
+        os.utime(p, (ts, ts))
+        return p
+
+    # 1. 受保护索引/凭证文件（哪怕很旧也绝不能删）
+    mk_file("index.jsonl", 200, age_days=120)
+    mk_file("gofile.json", 100, age_days=120)
+
+    # 2. daily/ 按逐文件评估（一个 20 天前过期应删，一个 2 天前保留）
+    mk_file("daily/relay-old.log", 1000, age_days=20)
+    mk_file("daily/relay-fresh.log", 1000, age_days=2)
+
+    # 3. 运行证据子目录：
+    #    - run_expired: 18 天前，超过 14 天应被第一轮直接清掉
+    #    - run_d10: 10 天前，4000 B（未过期，但会被容量上限第二轮最旧优先清掉）
+    #    - run_d5:  5 天前，4000 B（未过期，也会被容量上限第二轮清掉）
+    #    - run_d1:  1 天前，3000 B（最新，保留！）
+    #    - run_nested_fresh: 目录自身 mtime 设为 25 天前，但内部最新文件是 1 天前 -> 不得被第一轮误删！
+    mk_file("run_expired/bundle/a.bin", 5000, age_days=18)
+    os.utime(ev / "run_expired", (now - 18 * day_s, now - 18 * day_s))
+
+    mk_file("run_d10/bundle/a.bin", 4000, age_days=10)
+    os.utime(ev / "run_d10", (now - 10 * day_s, now - 10 * day_s))
+
+    mk_file("run_d5/bundle/a.bin", 4000, age_days=5)
+    os.utime(ev / "run_d5", (now - 5 * day_s, now - 5 * day_s))
+
+    mk_file("run_d1/bundle/a.bin", 3000, age_days=1)
+    os.utime(ev / "run_d1", (now - 1 * day_s, now - 1 * day_s))
+
+    mk_file("run_nested_fresh/bundle/fresh.bin", 1000, age_days=1)
+    os.utime(ev / "run_nested_fresh", (now - 25 * day_s, now - 25 * day_s))
+
+    # 设定 max_days=14, max_bytes=6000：
+    # 第一轮删除 daily/relay-old.log (1000) + run_expired (5000) -> 剩余 300 + 1000 + 4000 + 4000 + 3000 + 1000 = 13300 B
+    # 第二轮最旧优先删除 run_d10 (4000 -> 9300 B) + run_d5 (4000 -> 5300 B <= 6000 B)，停止！
+    res = prune_evidence_dir(ev, max_days=14, max_bytes=6000, now=now)
+    check("共精确删除 4 项（2 项过期 + 2 项超容量最旧）", res["removed"], 4)
+    check("删除清单精确命中预期 4 项", sorted(res["removed_paths"]),
+          sorted(["daily/relay-old.log", "run_expired", "run_d10", "run_d5"]))
+    check("释放字节数精确为 14000", res["freed_bytes"], 14000)
+    check("剩余字节数压回 6000 上限以内（精确 5300）", res["remaining_bytes"], 5300)
+    check("受保护 index.jsonl 与 gofile.json 完好保留",
+          ((ev / "index.jsonl").is_file(), (ev / "gofile.json").is_file()), (True, True))
+    check("最新证据（daily/relay-fresh.log、run_d1、run_nested_fresh）全部保留",
+          ((ev / "daily" / "relay-fresh.log").is_file(),
+           (ev / "run_d1" / "bundle" / "a.bin").is_file(),
+           (ev / "run_nested_fresh" / "bundle" / "fresh.bin").is_file()),
+          (True, True, True))
+
+    # 幂等性：紧接着再跑一次 0 删除
+    res2 = prune_evidence_dir(ev, max_days=14, max_bytes=6000, now=now)
+    check("二次调用幂等（0 删除）", (res2["removed"], res2["remaining_bytes"]), (0, 5300))
+
+    # 空目录/不存在目录安全返回 0
+    check("不存在目录安全返回 0", prune_evidence_dir(ev / "no-such-dir")["removed"], 0)
+
+
+if __name__ == "__main__":
+    sys.exit(run_parts([
+        _part_wal_concurrency_and_migration,
+        _part_fail_closed_corruption,
+        _part_shutdown_fsm_16_priority_truth_table,
+        _part_runwatch_liveness_and_hardcap,
+        _part_cross_year_iso_timestamps,
+        _part_prune_evidence_dir,
+    ]))

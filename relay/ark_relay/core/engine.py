@@ -337,7 +337,8 @@ def _note_other_modes_in(state_dir: Path, automas_dir, snap, busy: bool, now: da
                          app_tasks: "list | None" = None) -> None:
     import json  # noqa: PLC0415
     from ark_relay.core.config import atomic_write_text  # noqa: PLC0415
-    at = now.strftime("%m-%d %H:%M:%S")
+    # 统一使用带年份的完整 ISO-8601 时间戳（避免跨年歧义）
+    at = now.strftime("%Y-%m-%d %H:%M:%S")
     found: list[dict] = []
     for task in (snap or {}).get("tasks") or []:
         tid = str((task or {}).get("taskId") or "")
@@ -360,10 +361,25 @@ def _note_other_modes_in(state_dir: Path, automas_dir, snap, busy: bool, now: da
         return
     path = state_dir / BUSY_FILE
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
         data = {}
-    seen = data.get("seen") if isinstance(data, dict) and isinstance(data.get("seen"), list) else []
+    except OSError as exc:
+        # 已有记录文件读失败时显式报 ERROR 并 fail-closed 退出，绝不按空覆写清盘
+        log.error("读取非代理任务记录文件 %s 失败（%s: %s），拒绝按空覆写清盘",
+                  path.name, type(exc).__name__, exc, exc_info=True)
+        return
+    else:
+        try:
+            data = json.loads(raw)
+        except ValueError as exc:
+            log.error("非代理任务记录文件 %s JSON 已损坏（%s），拒绝按空覆写清盘",
+                      path.name, exc, exc_info=True)
+            return
+        if not isinstance(data, dict):
+            log.error("非代理任务记录文件 %s 格式异常（非 JSON 对象），拒绝按空覆写清盘", path.name)
+            return
+    seen = data.get("seen") if isinstance(data.get("seen"), list) else []
     known = {(o.get("task"), o.get("busy")) for o in seen if isinstance(o, dict)}
     new = [o for o in found if (o["task"], o["busy"]) not in known]
     if new:

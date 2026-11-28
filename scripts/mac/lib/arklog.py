@@ -51,14 +51,40 @@ def server_today() -> date:
     return date.today()
 
 
-def parse_ts(line: str, default_year: int | None = None) -> datetime | None:
-    """一行日志的时间；不是以时间戳开头就返回 None（续行、空行都算）。"""
+def _resolve_short_year(mo: int, d: int, h: int, mi: int, s: int, ref: datetime,
+                        future_horizon_days: int = 7) -> datetime | None:
+    """将无年份的旧日志时间戳 MM-DD HH:MM:SS 相对参考时刻 ref 推算正确年份（支持 12-31 → 01-01 跨年与闰年 02-29）。"""
+    horizon = ref + timedelta(days=future_horizon_days)
+    cands: list[datetime] = []
+    for y in (ref.year - 1, ref.year, ref.year + 1):
+        try:
+            cands.append(datetime(y, mo, d, h, mi, s))
+        except ValueError:
+            continue
+    if not cands:
+        return None
+    le_horizon = [c for c in cands if c <= horizon]
+    return max(le_horizon) if le_horizon else min(cands)
+
+
+def parse_ts(line: str, default_year: int | None = None, *, ref: datetime | None = None) -> datetime | None:
+    """一行日志的时间；优先解析带年份完整 ISO-8601，旧无年份行按跨年规则推算年份，非时间戳行返 None。"""
     if m := (_TS_FULL.match(line) or _TS_BRACKET.match(line)):
         y, mo, d, h, mi, s = (int(x) for x in m.groups())
-        return datetime(y, mo, d, h, mi, s)
+        try:
+            return datetime(y, mo, d, h, mi, s)
+        except ValueError:
+            return None
     if m := _TS_SHORT.match(line):
         mo, d, h, mi, s = (int(x) for x in m.groups())
-        return datetime(default_year or server_today().year, mo, d, h, mi, s)
+        if ref is not None:
+            return _resolve_short_year(mo, d, h, mi, s, ref)
+        if default_year is not None:
+            try:
+                return datetime(default_year, mo, d, h, mi, s)
+            except ValueError:
+                return None
+        return _resolve_short_year(mo, d, h, mi, s, datetime.now())
     return None
 
 
@@ -98,8 +124,10 @@ def since(path: str | Path, hhmm: str, *, on: date | None = None,
     out: list[str] = []
     inside = False
     last_ts: datetime | None = None
+    # 兼容跨年查询（12-31 23:59 → 01-01 00:01）与历史日志查询：参考点封顶在 start + 7 天
+    ref = min(now, start + timedelta(days=7))
     for line in read_lines(path):
-        ts = parse_ts(line)
+        ts = parse_ts(line, ref=ref)
         if ts is not None:
             last_ts = ts
             inside = ts >= start
@@ -118,8 +146,8 @@ def since(path: str | Path, hhmm: str, *, on: date | None = None,
         )
     if not out and not allow_empty:
         raise ValueError(
-            f"{Path(path).name} 在 {start:%m-%d %H:%M:%S} 之后一行都没有；"
-            f"它最后一条带时间戳的记录是 {last_ts:%m-%d %H:%M:%S}。"
+            f"{Path(path).name} 在 {start:%Y-%m-%d %H:%M:%S} 之后一行都没有；"
+            f"它最后一条带时间戳的记录是 {last_ts:%Y-%m-%d %H:%M:%S}。"
             "窗口取早一点，或者确实是要问「这之后还有没有动静」就传 allow_empty=True。"
         )
     return out
@@ -159,9 +187,9 @@ def summarise(lines: list[str], marks: dict[str, str], *, width: int = 22) -> No
 
 
 def mtime(path: str | Path) -> str:
-    """文件最后写入时刻（机器的钟）。判断「有没有在动」用它，别猜。"""
+    """文件最后写入时刻（机器的钟，带年份完整 ISO-8601）。判断「有没有在动」用它，别猜。"""
     import time  # noqa: PLC0415
-    return time.strftime("%m-%d %H:%M:%S",
+    return time.strftime("%Y-%m-%d %H:%M:%S",
                          time.localtime(Path(path).stat().st_mtime))
 
 
