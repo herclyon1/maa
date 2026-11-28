@@ -58,8 +58,13 @@ if [ -z "$DIAG_BUCKET" ]; then
   DIAG_BUCKET="$(sed -n 's/^COS_DIAG_BUCKET=//p' "$ENV" 2>/dev/null | tail -1 | tr -d '\r')"
 fi
 DIAG_BUCKET="${DIAG_BUCKET:-ark-diag-1315873325}"
+COS_REGION_VAL="${COS_REGION:-${ARK_COS_REGION:-}}"
+if [ -z "$COS_REGION_VAL" ]; then
+  COS_REGION_VAL="$(sed -n 's/^COS_REGION=//p' "$ENV" 2>/dev/null | tail -1 | tr -d '\r')"
+fi
+COS_REGION_VAL="${COS_REGION_VAL:-ap-shanghai}"
 NTFY_BASE="${ARK_NTFY_BASE:-https://ntfy.sh}"
-COS_BASE="${ARK_CMD_COS_BASE:-https://${DIAG_BUCKET}.cos.ap-shanghai.myqcloud.com}"
+COS_BASE="${ARK_CMD_COS_BASE:-https://${DIAG_BUCKET}.cos.${COS_REGION_VAL}.myqcloud.com}"
 
 # 按 BLOCKER-02 协议生成唯一 cmd_id（<13位毫秒>-<8位小写hex>）与字节一致的信封，并并行双写 ntfy + COS 匿名只写桶（D213 零加密）。
 TMP_DIR="$(mktemp -d)"

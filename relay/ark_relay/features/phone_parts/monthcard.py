@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from ark_relay.core.config import SERVER_TZ, atomic_write_bytes, atomic_write_text
-from ark_relay.features.phone_parts.wire import COS_CMD_MAX_AGE, MAX_AGE
+from ark_relay.features.phone_parts.wire import MAX_AGE, cos_action_max_age
 
 log = logging.getLogger("ark.phone")
 _log_monthcard = logging.getLogger("ark.monthcard")
@@ -385,9 +385,13 @@ class CmdQueue:
 
 
 def cmd_expired(item: dict, now: "float | None" = None) -> bool:
-    """检查排队指令是否过期：ntfy 通道沿用 24 小时 MAX_AGE，COS 离线补收通道沿用 7 天 COS_CMD_MAX_AGE。"""
-    meta = (item.get("body") or {}).get("_meta") or {}
-    limit = COS_CMD_MAX_AGE if meta.get("via") == "cos" else MAX_AGE
+    """检查排队指令是否过期：ntfy 通道沿用 24 小时 MAX_AGE，COS 通道按动作区分 12 小时（即时开跑）与 7 天（配置）。"""
+    body = item.get("body") or {}
+    meta = body.get("_meta") or {}
+    if meta.get("via") == "cos":
+        limit = cos_action_max_age(str(body.get("action") or ""))
+    else:
+        limit = MAX_AGE
     sent = item_sent(item)
     if sent is None:
         sent = item.get("queued")

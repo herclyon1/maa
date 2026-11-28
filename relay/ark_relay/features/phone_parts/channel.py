@@ -1,10 +1,11 @@
 """手机主通道与指令编排层：Mailbox（ntfy 长连接 + COS cmd/* 离线持久化补收）、指令执行/排队、StatePusher 与状态拼装。
 
 严格遵循 BLOCKER-02 双通道持久化契约：
-- 开机 `fetch()` 除读 ntfy 积压外，做 1 次腾讯云 COS `cmd/*` 补收（7 天有效期，执行后立即 DELETE）；
-- 在线 `ntfy` 正常连接且未限流时，绝不轮询 COS；
-- 仅当 `ntfy` 断流或限流（429/42908 / quota.full()）时启用低频指数退避（30s -> 60s -> 120s）`LIST` COS `cmd/*` 补收；
-- 去重表 `phone_seen` 统一优先用 `cmd_id`（无 `cmd_id` 的旧消息回退 ntfy `id`），双通道绝不重复执行同一指令。
+- 开机 `fetch()` 除读 ntfy 积压外，做 1 次腾讯云 COS `cmd/*` 补收（配置 7 天、即时开跑 12 小时，执行/失效/畸形后立即 DELETE）；
+- 在线 `ntfy` 正常连接时保持秒级实时送达，并附带低频有界 COS 安全兜底巡检（默认每 60s 最多 1 次 LIST），防手机侧 42908 仅写 COS 时在线收不到；
+- 当 `ntfy` 断流或本机限流（429/42908 / quota.full()）时启用指数退避（30s -> 60s -> 120s）`LIST` COS `cmd/*` 补收；
+- 在线经 ntfy 执行后异步清理对应 COS 副本，防止 COS 堆积及 `SEEN_KEEP=2000` 溢出重放；
+- 跨通道按 `(动作, 目标键)` 维护单调时间戳守卫，杜绝旧指令乱序覆盖已执行的新设置。
 """
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ import functools
 import json
 import logging
 import os
+import queue
 import socket
 import threading
 import time
@@ -37,6 +39,9 @@ from ark_relay.features.phone_parts.monthcard import (
 from ark_relay.features.phone_parts.wire import (
     BLIND_KEEP,
     COS_FALLBACK_BACKOFF,
+    COS_IMMEDIATE_ACTIONS,
+    COS_IMMEDIATE_MAX_AGE,
+    COS_ONLINE_SWEEP_SEC,
     COS_TIMEOUT,
     MARK_SAVE_SEC,
     NTFY,
@@ -53,6 +58,7 @@ from ark_relay.features.phone_parts.wire import (
     _UA,
     _why,
     cmd_dedup_id,
+    cos_cmd_key,
     cos_delete,
     cos_put,
     fetch_cos_cmds,
@@ -67,8 +73,53 @@ from ark_relay.features.phone_parts.wire import (
 log = logging.getLogger("ark.phone")
 
 
+def _cmd_order_key(body: "dict | None") -> "tuple[str, str] | None":
+    """提取需要跨通道防乱序覆盖的配置/开关类指令主键 `(类别, 目标键)`。
+
+    仅覆盖「把某个配置或开关改成某值」的指令；即时触发或累加类动作（如 run_now / estop / refresh / watch / monthcard）不在此列。
+    """
+    if not isinstance(body, dict):
+        return None
+    action = str(body.get("action") or "").strip()
+    if action == "set_master":
+        return ("set_master", f"{body.get('game') or ''}:{body.get('path') or ''}")
+    if action == "set_config":
+        return ("set_config", f"{body.get('script') or ''}:{body.get('path') or ''}")
+    if action in ("set_stage", "set_medicine", "set_wait_time",
+                  "weekly_boss", "skip_shutdown", "debug_mode",
+                  "tacet_shots", "echo_farm_until"):
+        return (action, "")
+    if action in ("skip_today", "unskip_today"):
+        # skip_today 与 unskip_today 操作同一队列的跳过状态，共用主键防止旧跳过覆盖新恢复
+        return ("skip_today_state", str(body.get("queue") or "").strip())
+    if action == "toggle_task":
+        return ("toggle_task", str(body.get("name") or "").strip())
+    return None
+
+
+def _cmd_order_ts(body: "dict | None") -> "int | None":
+    """提取指令发出时刻（毫秒级整数）：优先取与 `sent` 一致的 `cmd_id` 13 位毫秒前缀，否则用 `sent * 1000`。"""
+    meta = (body or {}).get("_meta") or {}
+    sent = meta.get("sent")
+    if not isinstance(sent, int) or isinstance(sent, bool):
+        nt = meta.get("ntfy_time")
+        sent = nt if isinstance(nt, int) and not isinstance(nt, bool) else None
+    if sent is None:
+        return None
+    cid = str(meta.get("cmd_id") or "").strip()
+    head = cid.split("-", 1)[0] if "-" in cid else ""
+    if len(head) == 13 and head.isdigit():
+        ms = int(head)
+        if ms // 1000 == sent:
+            return ms
+    return sent * 1000
+
+
 class Mailbox:
-    """手机信箱核心类：开机补收（ntfy + COS cmd/*）、在线零轮询长连接监听、以及状态发布（COS + ntfy）。"""
+    """手机信箱核心类：开机补收（ntfy + COS cmd/*）、在线长连接监听 + 有界 COS 兜底巡检、以及状态发布（COS + ntfy）。"""
+
+    # 在线异步清理 COS 副本队列上限（匹配 SEEN_KEEP，防止极端突发下占内存）
+    COS_CLEANUP_QUEUE_MAX = 2048
 
     def __init__(self, topic: str, pin: str, state_dir: Path, cos=None, cmd_cos=None):
         self.topic = (topic or "").strip()
@@ -81,10 +132,22 @@ class Mailbox:
         self.cmd_cos = cmd_cos
         # 由 _start_phone_channel 置 True 时，把开机 COS 指令的 DELETE 延后到指令真正执行完成之后
         self._defer_cos_delete = False
+        # 由 _start_phone_channel 置 True 表示开机积压在后台线程并行补收，初始长连接从开机时刻起订阅
+        self._boot_async = False
         self.cos_cmd_error = ""
         self._cos_cmd_down: "float | None" = None
         self._seen: list[str] = []
         self._seen_loaded = False
+        self._cmd_lock = threading.RLock()
+        self._cos_sweep_lock = threading.Lock()
+        # 本会话内每个 `(类别, 目标键)` 已执行的最新指令毫秒时间戳，防止跨通道乱序旧值覆写新值
+        self._applied_order: dict[tuple[str, str], int] = {}
+        # 单线程异步清理在线 ntfy 已执行指令对应的 COS 副本（惰性启动，不阻塞实时长连接）
+        self._cleanup_lock = threading.Lock()
+        self._cleanup_q: "queue.Queue[str] | None" = None
+        self._cleanup_pending: set[str] = set()
+        self._cleanup_stop = threading.Event()
+        self._cleanup_thread: "threading.Thread | None" = None
         try:
             self._ensure_seen()
         except SeenUnread as exc:
@@ -345,7 +408,77 @@ class Mailbox:
         self.last_error = f"{why}（试了 {self.ATTEMPTS} 次）"
         return False
 
-    # ---------- COS cmd/* 离线指令补收与删除 ----------
+    # ---------- COS cmd/* 离线指令补收、跨通道防乱序与副本清理 ----------
+
+    def _accept_order(self, body: dict) -> bool:
+        """单调时间戳守卫：若同一配置/开关主键已执行过严格更新的指令，跳过这条乱序旧指令，不覆盖新值。"""
+        key = _cmd_order_key(body)
+        if key is None:
+            return True
+        ts = _cmd_order_ts(body)
+        if ts is None:
+            return True
+        prev = self._applied_order.get(key)
+        if prev is not None and ts < prev:
+            log.info("📱 跳过跨通道乱序旧指令 %s（%s）：发出时刻 %s 早于已执行的新指令 %s，不覆盖新值",
+                     body.get("action") or "?", key[1] or "-",
+                     _bj(ts // 1000), _bj(prev // 1000))
+            return False
+        self._applied_order[key] = ts
+        return True
+
+    def _cos_cleanup_loop(self, q: "queue.Queue[str]") -> None:
+        """单个后台清理线程：把在线经 ntfy 已执行指令的 COS 副本逐一 DELETE，防止堆积与 SEEN_KEEP 溢出重放。"""
+        while not self._cleanup_stop.is_set():
+            try:
+                cos_key = q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                if self.cmd_cos is not None:
+                    derr = cos_delete(self.cmd_cos, cos_key, self.COS_TIMEOUT)
+                    if derr:
+                        log.debug("在线异步清理 COS 指令副本 %s 未成功（%s），下次巡检再清", cos_key, derr)
+            except Exception:
+                log.debug("在线异步清理 COS 指令副本出错", exc_info=True)
+            finally:
+                with self._cleanup_lock:
+                    self._cleanup_pending.discard(cos_key)
+                q.task_done()
+
+    def _schedule_cos_cleanup(self, cos_key: str) -> None:
+        """非阻塞投递一条待删 COS 指令键到单线程后台清理队列（404 视为已删，若尚未写完则由 60s 巡检兜底清掉）。"""
+        key = str(cos_key or "").strip()
+        if not key or self.cmd_cos is None or self._cleanup_stop.is_set():
+            return
+        with self._cleanup_lock:
+            if key in self._cleanup_pending:
+                return
+            if self._cleanup_q is None:
+                self._cleanup_q = queue.Queue(maxsize=self.COS_CLEANUP_QUEUE_MAX)
+            q = self._cleanup_q
+            if self._cleanup_thread is None or not self._cleanup_thread.is_alive():
+                self._cleanup_thread = threading.Thread(
+                    target=self._cos_cleanup_loop, args=(q,),
+                    name="phone-cos-cleanup", daemon=True,
+                )
+                self._cleanup_thread.start()
+            try:
+                q.put_nowait(key)
+                self._cleanup_pending.add(key)
+            except queue.Full:
+                log.debug("COS 副本清理队列已满，%s 留待下轮在线巡检清理", key)
+
+    def flush_cos_cleanup(self, timeout: float = 5.0) -> bool:
+        """等待当前排队的 COS 副本异步删除全部完成（供测试与优雅退出使用）。"""
+        deadline = time.monotonic() + max(0.0, timeout)
+        while time.monotonic() < deadline:
+            with self._cleanup_lock:
+                if not self._cleanup_pending:
+                    return True
+            time.sleep(0.005)
+        with self._cleanup_lock:
+            return not self._cleanup_pending
 
     def ack_cos_cmd(self, body: dict) -> bool:
         """执行完一条来自 COS `cmd/*` 的指令后立即删除对应云端对象，防止下次开机再下载。"""
@@ -362,8 +495,9 @@ class Mailbox:
         """执行 1 次 COS `cmd/*` 列表补收，跨通道去重并落盘 `phone_seen`。"""
         if not self.enabled or self.cmd_cos is None:
             return []
-        self._ensure_seen()
-        seen = set(self._seen)
+        with self._cmd_lock:
+            self._ensure_seen()
+            seen = set(self._seen)
         cmds, fresh, err = fetch_cos_cmds(
             self.cmd_cos, self.pin, seen,
             timeout=self.COS_TIMEOUT, now=now, auto_delete=auto_delete,
@@ -381,35 +515,74 @@ class Mailbox:
             log.info("腾讯云 COS 离线指令补收已恢复")
             self._cos_cmd_down = None
         if fresh:
-            self._seen = [*self._seen, *fresh][-SEEN_KEEP:]
-            self._save_seen()
+            with self._cmd_lock:
+                self._seen = list(dict.fromkeys([*self._seen, *fresh]))[-SEEN_KEEP:]
+                self._save_seen()
         return cmds
 
     def _drain_cos_fallback(self, on_cmd) -> int:
-        """在 ntfy 断流或限流（429/42908）时拉一次 COS `cmd/*`，逐条执行后立即 `delete_object`。"""
+        """拉一次 COS `cmd/*` 补收有效指令，逐条跨通道去重、拦截开机前仅实时指令与乱序旧指令后执行，并立即 `delete_object`。"""
+        if not self.enabled or self.cmd_cos is None:
+            return 0
         try:
-            cmds = self._read_cos_cmds(auto_delete=False)
+            with self._cmd_lock:
+                self._ensure_seen()
+                seen_snap = set(self._seen)
+            cmds, _fresh, err = fetch_cos_cmds(
+                self.cmd_cos, self.pin, seen_snap,
+                timeout=self.COS_TIMEOUT, auto_delete=False,
+            )
         except SeenUnread as exc:
             log.info("暂时拿不到去重名单（%s），本次跳过 COS 离线指令补收", exc)
             return 0
         except Exception:
             log.exception("COS 离线指令补收出错，等待下一轮退避再试")
             return 0
+        if err:
+            self.cos_cmd_error = err
+            if self._cos_cmd_down is None:
+                self._cos_cmd_down = time.time()
+                log.warning("从腾讯云 COS 补收离线指令没成（%s），稍后再试", err)
+            else:
+                log.info("从腾讯云 COS 补收离线指令仍未成功（%s）", err)
+            return 0
+        self.cos_cmd_error = ""
+        if self._cos_cmd_down is not None:
+            log.info("腾讯云 COS 离线指令补收已恢复")
+            self._cos_cmd_down = None
+        ran = 0
         for body in cmds:
             try:
-                on_cmd(body)
-            except Exception:
-                log.exception("COS 补收的手机指令处理出错，连接继续")
+                meta = (body or {}).get("_meta") or {}
+                dedup_id = str(meta.get("cmd_id") or meta.get("cos_key") or "").strip()
+                action = str((body or {}).get("action") or "").strip()
+                with self._cmd_lock:
+                    if dedup_id and dedup_id in self._seen:
+                        continue
+                    if dedup_id:
+                        self._seen = [*self._seen[-(SEEN_KEEP - 1):], dedup_id]
+                        self._save_seen()
+                    # 开机前遗留在 COS 的仅实时指令（红按钮/刷新/租约）即使延迟恢复也不执行
+                    if action in LIVE_ONLY_ACTIONS and _before(body, self._booted):
+                        log.info("跳过开机前遗留在 COS 的仅实时指令「%s」", action)
+                        continue
+                    if not self._accept_order(body):
+                        continue
+                    try:
+                        on_cmd(body)
+                    except Exception:
+                        log.exception("COS 补收的手机指令处理出错，连接继续")
+                    ran += 1
             finally:
                 self.ack_cos_cmd(body)
-        return len(cmds)
+        return ran
 
-    # ---------- 开机一次补收（ntfy 积压 + COS cmd/* 7 天补收） ----------
+    # ---------- 开机一次补收（ntfy 积压 + COS cmd/* 离线补收） ----------
 
     def fetch(self, since: str = "24h", *, auto_delete: "bool | None" = None) -> "list[dict]":
-        """开机补收全部积压指令：先读 ntfy，再做 1 次 COS `cmd/*` 补收并按 cmd_id 跨通道去重。
+        """开机补收全部积压指令：先读 ntfy，再做 1 次 COS `cmd/*` 补收并按 cmd_id 跨通道去重与时间升序排列。
 
-        就算开机时 ntfy 超时或 42908 失败，COS `cmd/*` 仍照常补收，保证关机 48 小时/7 天内指令不丢。
+        就算开机时 ntfy 超时或 42908 失败，COS `cmd/*` 仍照常补收，保证关机期间配置指令不丢。
         """
         if not self.enabled:
             return []
@@ -430,15 +603,23 @@ class Mailbox:
                 log.info("开机拿不到去重名单（%s），暂不补收 COS 离线指令", exc)
             except Exception:
                 log.exception("开机补收 COS 离线指令出错，稍后在通道重连时再试")
-        if ntfy_cmds and cos_cmds:
-            combined = [*ntfy_cmds, *cos_cmds]
-            combined.sort(key=lambda b: int(((b or {}).get("_meta") or {}).get("sent") or 0))
-            return combined
-        return ntfy_cmds or cos_cmds
+        combined = [*ntfy_cmds, *cos_cmds]
+        if len(combined) > 1:
+            combined.sort(key=lambda b: _cmd_order_ts(b) or 0)
+        accepted: list[dict] = []
+        with self._cmd_lock:
+            for body in combined:
+                if self._accept_order(body):
+                    accepted.append(body)
+                else:
+                    # 被更新指令覆盖的旧 COS 副本顺手删掉，不留在桶里
+                    self.ack_cos_cmd(body)
+        return accepted
 
     def _read_backlog(self, since: str = "24h") -> "list[dict]":
         """从 ntfy 拉取开机积压指令；统一优先用 `cmd_id`（无 `cmd_id` 回退 ntfy `id`）跨通道去重。"""
-        self._ensure_seen()
+        with self._cmd_lock:
+            self._ensure_seen()
         url = f"{NTFY}/{self.topic}/json?poll=1&since={since}"
         req = urllib.request.Request(url, headers={"User-Agent": _UA})
         started = int(time.time())
@@ -447,50 +628,55 @@ class Mailbox:
         with urllib.request.urlopen(req, timeout=25) as r:
             raw = r.read().decode("utf-8", "replace")
         out: list[dict] = []
-        seen = set(self._seen)
         fresh: list[str] = []
         newest = None
-        for line in raw.splitlines():
-            if not line.strip():
-                continue
-            try:
-                env = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(env, dict):
-                continue
-            if isinstance(env.get("time"), int):
-                newest = env["time"] if newest is None else max(newest, env["time"])
-            if env.get("event") != "message":
-                continue
-            mid = str(env.get("id") or "")
-            if mid and mid in seen:
-                continue
-            raw_msg = str(env.get("message") or "")
-            msg = unpack(self.pin, raw_msg)
-            if msg and msg.get("kind") == "cmd":
-                dedup_id = cmd_dedup_id(msg, env)
-                if dedup_id and dedup_id in seen:
+        with self._cmd_lock:
+            seen = set(self._seen)
+            for line in raw.splitlines():
+                if not line.strip():
                     continue
-                out.append(stamp(msg, env, "backlog"))
-                if dedup_id:
-                    seen.add(dedup_id)
-                    fresh.append(dedup_id)
-            elif mid and stale_cmd(self.pin, raw_msg):
-                # 超过 ntfy 24 小时上限丢弃：仅记 ntfy id 防止重打日志，不记 cmd_id 以免拦截 COS 7 天补收
-                seen.add(mid)
-                fresh.append(mid)
-        if fresh:
-            self._seen = [*self._seen, *fresh][-SEEN_KEEP:]
-            self._save_seen()
-        self._mark = newest if newest is not None else started - 300
-        self._save_mark(force=True, upto=max(self._mark, started - 300))
+                try:
+                    env = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(env, dict):
+                    continue
+                if isinstance(env.get("time"), int):
+                    newest = env["time"] if newest is None else max(newest, env["time"])
+                if env.get("event") != "message":
+                    continue
+                mid = str(env.get("id") or "")
+                if mid and mid in seen:
+                    continue
+                raw_msg = str(env.get("message") or "")
+                msg = unpack(self.pin, raw_msg)
+                if msg and msg.get("kind") == "cmd":
+                    dedup_id = cmd_dedup_id(msg, env)
+                    if dedup_id and dedup_id in seen:
+                        continue
+                    out.append(stamp(msg, env, "backlog"))
+                    if dedup_id:
+                        seen.add(dedup_id)
+                        fresh.append(dedup_id)
+                elif mid and stale_cmd(self.pin, raw_msg):
+                    # 超过 ntfy 24 小时上限丢弃：仅记 ntfy id 防止重打日志，不记 cmd_id 以免拦截 COS 7 天补收
+                    seen.add(mid)
+                    fresh.append(mid)
+            if fresh:
+                self._seen = list(dict.fromkeys([*self._seen, *fresh]))[-SEEN_KEEP:]
+                self._save_seen()
+            if newest is not None:
+                self._mark = newest if self._mark is None else max(self._mark, newest)
+            elif self._mark is None:
+                self._mark = started - 300
+            self._save_mark(force=True, upto=max(self._mark, started - 300))
         return out
 
-    # ---------- 长连接监听（在线正常时零轮询；断流/429/42908 时退避补收 COS） ----------
+    # ---------- 长连接监听（在线 60s 安全兜底巡检 COS；断流/429/42908 时 30s→60s→120s 退避补收 COS） ----------
 
     def close(self) -> None:
-        """立刻切断阻塞中的长连接，保证 Windows 服务停止不卡死在 STOP_PENDING。"""
+        """立刻切断阻塞中的长连接并停止后台清理线程，保证 Windows 服务停止不卡死在 STOP_PENDING。"""
+        self._cleanup_stop.set()
         r, self._resp = self._resp, None
         self._save_mark(force=True)
         if r is not None:
@@ -511,16 +697,23 @@ class Mailbox:
                 log.debug("手机通道关不掉，忽略", exc_info=True)
 
     def _since(self) -> str:
-        """重连时的 since 起点：从上次读到的时刻回退 30 秒重叠补漏（由去重表防重跑），最多回溯 12 小时。"""
+        """重连时的 since 起点：从上次读到的时刻回退 30 秒重叠补漏（由去重表防重跑），最多回溯 12 小时。
+        若开机积压正在后台线程并行补收且尚未写入水位，则从本进程开机时刻起订阅，防止关机期间的仅实时指令绕过 boot_backlog。
+        """
         if self._mark is None:
-            return "10m"
+            return str(self._booted) if self._boot_async else "10m"
         return str(max(int(self._mark) - 30, int(time.time()) - 12 * 3600))
 
     OUTAGE_SEC = 600
 
     def _late_backlog(self, on_cmd, on_backlog) -> None:
         """开机读手机信箱失败、连上长连接后补读：开机读失败属于真实通道异常，保持 warning 直推企微群。"""
-        cmds = self._read_backlog()
+        raw_cmds = self._read_backlog()
+        cmds: list[dict] = []
+        with self._cmd_lock:
+            for body in raw_cmds:
+                if self._accept_order(body):
+                    cmds.append(body)
         self.backlog_missed = False
         self.backlog_late = {"at": time.time(), "n": len(cmds), "why": self.backlog_why}
         log.warning("开机时没读到手机信箱，手机通道连上后补读到了 %d 条指令\n开机那次：%s",
@@ -533,6 +726,11 @@ class Mailbox:
                     on_cmd(body)
         except Exception:
             log.exception("补读到的手机指令处理出错，连接继续")
+        for body in raw_cmds:
+            meta = (body or {}).get("_meta") or {}
+            ck = cos_cmd_key(meta.get("sent"), str(meta.get("cmd_id") or ""))
+            if ck:
+                self._schedule_cos_cleanup(ck)
 
     DROPS_KEEP = 50
 
@@ -559,6 +757,41 @@ class Mailbox:
             log.info("📱 手机通道又连上了（断了 %.0f 秒，断开期间的指令照样补收）",
                      time.time() - down_since)
 
+    def _online_clock(self) -> float:
+        """在线 COS 安全兜底巡检时钟：取当前时间与 ntfy 服务端事件时间戳的较大值。
+        真网下两者同步；测试灌入带递增服务端时间戳的 keepalive 流时也能按虚拟时间触发巡检。
+        """
+        now = time.time()
+        mark = self._mark
+        if isinstance(mark, int) and mark > now:
+            return float(mark)
+        return now
+
+    def _maybe_online_cos_sweep(self, on_cmd, state: dict) -> None:
+        """ntfy 长连接健康且本机未满额时，按 COS_ONLINE_SWEEP_SEC（默认 60s）最多执行 1 次 COS 安全兜底巡检。"""
+        if self.cmd_cos is None or not self.connected or self.quota.full():
+            return
+        interval = max(0.05, float(COS_ONLINE_SWEEP_SEC))
+        now = self._online_clock()
+        next_at = state.get("online_sweep_at")
+        if next_at is None:
+            state["online_sweep_at"] = now + interval
+            return
+        if now < next_at:
+            return
+        if not self._cos_sweep_lock.acquire(blocking=False):
+            return
+        try:
+            # 拿锁后再复核一次，防止主循环与后台巡检线程在边界时刻重叠发 LIST
+            now = self._online_clock()
+            if not self.connected or self.quota.full() or now < (state.get("online_sweep_at") or 0):
+                return
+            # 先推后下次巡检时刻，保证无论本次 COS 耗时多久都绝不超过 1 LIST / COS_ONLINE_SWEEP_SEC
+            state["online_sweep_at"] = now + interval
+            self._drain_cos_fallback(on_cmd)
+        finally:
+            self._cos_sweep_lock.release()
+
     def _tick_cos_fallback(self, on_cmd, cos_next_at: "float | None", cos_step: int) -> "tuple[float | None, int]":
         """到达退避时点时拉一次 COS 离线指令，并按 30s -> 60s -> 120s 推进下次间隔。"""
         if self.cmd_cos is None or cos_next_at is None:
@@ -572,7 +805,7 @@ class Mailbox:
         return time.time() + COS_FALLBACK_BACKOFF[next_step], next_step
 
     def _handle_stream_line(self, line: str, on_cmd) -> None:
-        """处理 ntfy 长连接收到的一行 JSON：更新已读水位、按 cmd_id/ntfy_id 去重并回调指令。"""
+        """处理 ntfy 长连接收到的一行 JSON：更新水位、跨通道去重、防乱序守卫、回调指令并异步清理 COS 副本。"""
         try:
             env = json.loads(line)
         except json.JSONDecodeError:
@@ -585,29 +818,91 @@ class Mailbox:
         if env.get("event") != "message":
             return
         mid = str(env.get("id") or "")
-        seen_set = set(self._seen)
-        if mid and mid in seen_set:
-            return
         raw_msg = str(env.get("message") or "")
+        with self._cmd_lock:
+            if mid and mid in self._seen:
+                return
         msg = unpack(self.pin, raw_msg)
         if not msg or msg.get("kind") != "cmd":
             if mid and stale_cmd(self.pin, raw_msg):
-                self._seen = [*self._seen[-(SEEN_KEEP - 1):], mid]
-                self._save_seen()
+                with self._cmd_lock:
+                    if mid not in self._seen:
+                        self._seen = [*self._seen[-(SEEN_KEEP - 1):], mid]
+                        self._save_seen()
             return
         dedup_id = cmd_dedup_id(msg, env)
-        if dedup_id and dedup_id in seen_set:
-            return
-        if dedup_id:
-            self._seen = [*self._seen[-(SEEN_KEEP - 1):], dedup_id]
-            self._save_seen()
-        try:
-            on_cmd(stamp(msg, env, "live"))
-        except Exception:
-            log.exception("手机指令处理出错，连接继续")
+        cos_key = cos_cmd_key(msg.get("ts"), str(msg.get("cmd_id") or ""))
+        with self._cmd_lock:
+            if not (dedup_id and dedup_id in self._seen):
+                if dedup_id:
+                    self._seen = [*self._seen[-(SEEN_KEEP - 1):], dedup_id]
+                    self._save_seen()
+                stamped = stamp(msg, env, "live")
+                if self._accept_order(stamped):
+                    try:
+                        on_cmd(stamped)
+                    except Exception:
+                        log.exception("手机指令处理出错，连接继续")
+        if cos_key:
+            self._schedule_cos_cleanup(cos_key)
+
+    def _start_online_sweep_thread(
+        self, on_cmd, stop, sweep_stop: threading.Event, sweep_state: dict,
+    ) -> "threading.Thread | None":
+        """启动与 SSE 长连接并行的低频 COS 安全兜底巡检线程；未配 COS 桶时不启动任何额外线程。"""
+        if self.cmd_cos is None:
+            return None
+
+        def _online_sweep_loop() -> None:
+            # 仅在 ntfy 长连接健康且本机未满额时按 COS_ONLINE_SWEEP_SEC（60s）兜底巡检，停机秒退
+            while not sweep_stop.is_set() and not stop():
+                interval = max(0.05, float(COS_ONLINE_SWEEP_SEC))
+                next_at = sweep_state.get("online_sweep_at")
+                if next_at is not None and self.connected and not self.quota.full():
+                    wait_s = max(0.05, min(next_at - self._online_clock(), interval, 1.0))
+                else:
+                    wait_s = min(interval, 1.0)
+                if sweep_stop.wait(wait_s) or stop():
+                    break
+                self._maybe_online_cos_sweep(on_cmd, sweep_state)
+
+        th = threading.Thread(target=_online_sweep_loop, name="phone-cos-sweep", daemon=True)
+        th.start()
+        return th
+
+    def _consume_stream(
+        self, r, on_cmd, stop, on_backlog,
+        cos_next_at: "float | None", cos_step: int, sweep_state: dict,
+    ) -> "tuple[float | None, int, bool]":
+        """消费已建好的 ntfy SSE 响应流，并在流内驱动在线 COS 兜底巡检或满额退避补收。"""
+        if not self.quota.full():
+            cos_next_at, cos_step = None, 0
+            if self.cmd_cos is not None and sweep_state["online_sweep_at"] is None:
+                sweep_state["online_sweep_at"] = self._online_clock() + max(0.05, float(COS_ONLINE_SWEEP_SEC))
+        elif self.cmd_cos is not None and cos_next_at is None:
+            sweep_state["online_sweep_at"] = None
+            cos_next_at, cos_step = time.time() + COS_FALLBACK_BACKOFF[0], 0
+        for raw_line in r:
+            if stop():
+                return cos_next_at, cos_step, True
+            line = raw_line.decode("utf-8", "replace").strip()
+            if line:
+                self._handle_stream_line(line, on_cmd)
+            if self.backlog_missed:
+                self._late_backlog(on_cmd, on_backlog)
+            if self.cmd_cos is not None and self.quota.full():
+                sweep_state["online_sweep_at"] = None
+                if cos_next_at is None:
+                    cos_next_at, cos_step = time.time() + COS_FALLBACK_BACKOFF[0], 0
+                cos_next_at, cos_step = self._tick_cos_fallback(on_cmd, cos_next_at, cos_step)
+            else:
+                cos_next_at, cos_step = None, 0
+                if self.cmd_cos is not None:
+                    self._maybe_online_cos_sweep(on_cmd, sweep_state)
+        return cos_next_at, cos_step, False
 
     def listen(self, on_cmd, stop, on_backlog=None) -> None:
-        """保持 ntfy 长连接实时收指令；在线正常时零 COS 轮询，仅断流或 429/42908 限流时启用 30s→60s→120s 退避 COS 补收。"""
+        """保持 ntfy 长连接实时收指令；在线健康时每 60s 做 1 次有界 COS 兜底巡检，断流或本机 429/42908 时启用 30s→60s→120s 退避补收。"""
         if not self.enabled:
             return
         delay = 5
@@ -616,84 +911,82 @@ class Mailbox:
         fault = ""
         cos_next_at: "float | None" = None
         cos_step = 0
-        while not stop():
-            streaming = False
-            try:
-                self._ensure_seen()
-                if self.backlog_missed:
-                    self._late_backlog(on_cmd, on_backlog)
-                url = f"{NTFY}/{self.topic}/json?since={self._since()}"
-                req = urllib.request.Request(url, headers={"User-Agent": _UA})
-                # 正常在线保持 90s 读超时；仅当当日 ntfy 已被 42908 限满且配有 COS 指令桶时缩短到 30s 以驱动低频 COS 补收
-                read_timeout = min(90, COS_FALLBACK_BACKOFF[0]) if (self.cmd_cos is not None and self.quota.full()) else 90
-                with urllib.request.urlopen(req, timeout=read_timeout) as r:
-                    self._resp = r
-                    try:
-                        self._connected(down_since, fault, warned)
-                        down_since, warned, delay, fault = None, False, 5, ""
-                        self.connected, self.down_since = True, None
-                        streaming = True
-                        # 长连接健康且未触 42908 时彻底关闭 COS 退避补收（0 轮询）
-                        if not self.quota.full():
-                            cos_next_at, cos_step = None, 0
-                        elif self.cmd_cos is not None and cos_next_at is None:
-                            cos_next_at, cos_step = time.time() + COS_FALLBACK_BACKOFF[0], 0
-                        for raw_line in r:
-                            if stop():
+        sweep_stop = threading.Event()
+        sweep_state: dict = {"online_sweep_at": None}
+        sweep_thread = self._start_online_sweep_thread(on_cmd, stop, sweep_stop, sweep_state)
+        try:
+            while not stop():
+                streaming = False
+                try:
+                    self._ensure_seen()
+                    if self.backlog_missed:
+                        self._late_backlog(on_cmd, on_backlog)
+                    url = f"{NTFY}/{self.topic}/json?since={self._since()}"
+                    req = urllib.request.Request(url, headers={"User-Agent": _UA})
+                    # 正常在线保持 90s 读超时；本机 ntfy 当日满额且配有 COS 指令桶时设为 60s（> 45s keepalive，避免每 35s 无谓断流重连）
+                    read_timeout = 60 if (self.cmd_cos is not None and self.quota.full()) else 90
+                    with urllib.request.urlopen(req, timeout=read_timeout) as r:
+                        self._resp = r
+                        try:
+                            self._connected(down_since, fault, warned)
+                            down_since, warned, delay, fault = None, False, 5, ""
+                            self.connected, self.down_since = True, None
+                            streaming = True
+                            cos_next_at, cos_step, stopped = self._consume_stream(
+                                r, on_cmd, stop, on_backlog, cos_next_at, cos_step, sweep_state,
+                            )
+                            if stopped:
                                 return
-                            line = raw_line.decode("utf-8", "replace").strip()
-                            if line:
-                                self._handle_stream_line(line, on_cmd)
-                            if self.cmd_cos is not None and self.quota.full():
-                                if cos_next_at is None:
-                                    cos_next_at, cos_step = time.time() + COS_FALLBACK_BACKOFF[0], 0
-                                cos_next_at, cos_step = self._tick_cos_fallback(on_cmd, cos_next_at, cos_step)
-                            elif cos_next_at is not None:
-                                cos_next_at, cos_step = None, 0
-                    finally:
-                        if self._resp is r:
-                            self._resp = None
-            except Exception as exc:  # noqa: BLE001 - 任何断流都走指数重连
-                if stop():
-                    return
-                now = time.time()
-                if down_since is None:
-                    down_since = now
-                idle = streaming and _idle_timeout(exc)
-                is_rate_limit = isinstance(exc, urllib.error.HTTPError) and exc.code == 429
-                why = _why(exc)
-                if is_rate_limit and "42908" in why:
-                    self.quota.mark_full(why)
-                self.connected, self.down_since = False, down_since
-                self.drops = [*self.drops[-(self.DROPS_KEEP - 1):],
-                              {"at": now, "why": why, "idle": bool(idle)}]
-                if not fault and not idle:
-                    fault = why
-                # 仅当非正常空闲断流，或命中 429/42908/满额限流时，挂上 30s->60s->120s 退避 COS 补收
-                if self.cmd_cos is not None and (not idle or is_rate_limit or self.quota.full()):
-                    if cos_next_at is None:
-                        cos_step = 0
-                        cos_next_at = now + COS_FALLBACK_BACKOFF[0]
-                if not warned and now - down_since >= self.OUTAGE_SEC:
-                    warned = True
-                    log.warning("手机通道连不上 ntfy 已经 %.0f 分钟（%s）：这段时间手机发的指令到不了机器，"
-                                "页面也等不到应答%s；连上后自动补收这段时间的指令",
-                                (now - down_since) / 60, why,
-                                "，开机前手机上按的指令也还没读到" if self.backlog_missed else "")
-                else:
-                    log.info("手机通道断了（%s），%d 秒后重连", why, delay)
-            for _ in range(delay):
-                if stop():
-                    return
-                self._sleep(1)
-                if self.cmd_cos is not None and cos_next_at is not None:
-                    cos_next_at, cos_step = self._tick_cos_fallback(on_cmd, cos_next_at, cos_step)
-            delay = min(delay * 2, 60)
+                        finally:
+                            if self._resp is r:
+                                self._resp = None
+                except Exception as exc:  # noqa: BLE001 - 任何断流都走指数重连
+                    if stop():
+                        return
+                    now = time.time()
+                    if down_since is None:
+                        down_since = now
+                    idle = streaming and _idle_timeout(exc)
+                    is_rate_limit = isinstance(exc, urllib.error.HTTPError) and exc.code == 429
+                    why = _why(exc)
+                    if is_rate_limit and "42908" in why:
+                        self.quota.mark_full(why)
+                    self.connected, self.down_since = False, down_since
+                    sweep_state["online_sweep_at"] = None
+                    self.drops = [*self.drops[-(self.DROPS_KEEP - 1):],
+                                  {"at": now, "why": why, "idle": bool(idle)}]
+                    if not fault and not idle:
+                        fault = why
+                    # 仅当非正常空闲断流，或命中 429/42908/满额限流时，挂上 30s->60s->120s 退避 COS 补收
+                    if self.cmd_cos is not None and (not idle or is_rate_limit or self.quota.full()):
+                        if cos_next_at is None:
+                            cos_step = 0
+                            cos_next_at = now + COS_FALLBACK_BACKOFF[0]
+                    if not warned and now - down_since >= self.OUTAGE_SEC:
+                        warned = True
+                        log.warning("手机通道连不上 ntfy 已经 %.0f 分钟（%s）：这段时间手机发的指令到不了机器，"
+                                    "页面也等不到应答%s；连上后自动补收这段时间的指令",
+                                    (now - down_since) / 60, why,
+                                    "，开机前手机上按的指令也还没读到" if self.backlog_missed else "")
+                    else:
+                        log.info("手机通道断了（%s），%d 秒后重连", why, delay)
+                for _ in range(delay):
+                    if stop():
+                        return
+                    self._sleep(1)
+                    if self.cmd_cos is not None and cos_next_at is not None:
+                        cos_next_at, cos_step = self._tick_cos_fallback(on_cmd, cos_next_at, cos_step)
+                delay = min(delay * 2, 60)
+        finally:
+            sweep_stop.set()
+            if sweep_thread is not None:
+                sweep_thread.join(timeout=0.5)
 
 
 # ---------- 手机指令编排（开机积压过滤、在线执行、脚本在跑时入队等待） ----------
 
-LIVE_ONLY_ACTIONS = ("estop",)
+# 仅实时动作（红按钮 / 刷新 / 在线租约）：关机期间按下的开机绝不重放。
+LIVE_ONLY_ACTIONS = ("estop", "refresh", "watch")
 
 
 def receipt_target(body: "dict | None") -> str:
@@ -713,20 +1006,35 @@ def _before(body, started) -> bool:
     """判断一条指令是否在本次中继进程启动前发出（开机前按下的仅实时指令不补执行）。"""
     if started is None:
         return True
+    meta = (body or {}).get("_meta") or {}
+    raw_t = meta.get("ntfy_time")
+    if raw_t is None:
+        raw_t = meta.get("sent")
     try:
-        return float(((body or {}).get("_meta") or {}).get("ntfy_time")) < float(started)
+        return float(raw_t) < float(started)
     except (TypeError, ValueError):
         return True
 
 
 def boot_backlog(cmds: list[dict], log, started: float | None = None) -> list[dict]:
-    """过滤开机积压指令：丢弃关机期间按下的仅实时指令（红按钮 / 过期留机锁）并记日志。"""
+    """过滤开机积压指令：丢弃关机期间按下的仅实时指令（红按钮/刷新/租约）、过期留机锁，以及超 12 小时的即时开跑指令。"""
     out: list[dict] = []
+    ref_now = float(started) if started is not None else time.time()
     for body in cmds:
         action = str((body or {}).get("action") or "")
         if action in LIVE_ONLY_ACTIONS and _before(body, started):
-            log.warning("信箱里有一条关机期间按的「%s」，开机不执行（当时和现在都没有在跑的东西）", action)
+            if action == "estop":
+                log.warning("信箱里有一条关机期间按的「%s」，开机不执行（当时和现在都没有在跑的东西）", action)
+            else:
+                log.info("信箱里有一条关机期间按的仅实时指令「%s」，开机不重放", action)
             continue
+        if action in COS_IMMEDIATE_ACTIONS:
+            meta = (body or {}).get("_meta") or {}
+            sent = meta.get("sent") if isinstance(meta.get("sent"), (int, float)) and not isinstance(meta.get("sent"), bool) else meta.get("ntfy_time")
+            if isinstance(sent, (int, float)) and not isinstance(sent, bool) and abs(ref_now - float(sent)) > COS_IMMEDIATE_MAX_AGE:
+                log.info("信箱里有一条已超过 12 小时的「%s」（%.1f 小时前发出），按 12 小时作废规矩开机不执行",
+                         action, (ref_now - float(sent)) / 3600)
+                continue
         if action == "alarm_hold" and _before(body, started):
             if not (bool(body.get("off")) and bool(str(body.get("expected_at") or "").strip())):
                 log.info("信箱里有一条重启前的「alarm_hold」，开机不执行")
@@ -826,6 +1134,13 @@ def _phone_enqueue(queue, log, queued_receipt, raw: dict, action: str, mid: str,
         queued_receipt(action, sent, receipt_target(raw))
 
 
+def _expired_span_label(action: str, meta: dict) -> str:
+    """按通道与动作返回排队过期提示里的有效时长中文口径（12 小时 / 7 天 / 24 小时）。"""
+    if meta.get("via") == "cos":
+        return "12 小时" if action in COS_IMMEDIATE_ACTIONS else "7 天"
+    return "24 小时"
+
+
 def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, wake=None):
     """组装手机指令处理回调 `run_phone_cmd` 与排空入口 `run_phone_cmd.drain`。"""
     from ark_relay.features.commands import apply_command  # noqa: PLC0415
@@ -875,7 +1190,7 @@ def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, w
                     n += 1
                     continue
                 if cmd_expired(item):
-                    span = "7 天" if meta.get("via") == "cos" else "24 小时"
+                    span = _expired_span_label(action, meta)
                     msg = (f"「{texts.action_name(action)}」等这一趟跑完时已过了 {span}，"
                            "过期没执行；需要就重新发一次")
                     log.warning("📱 排队的手机指令 %s 过期没执行（id %s）",

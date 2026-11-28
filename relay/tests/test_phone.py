@@ -341,18 +341,21 @@ def _part_phone_cmd_gate():
     run("set_config", busy=False, applied=applied)
     check("改设置执行了", applied, ["set_config"])
 
-    print("\n[开机读信箱积压：关机期间按的红按钮不执行，其余照常]")
+    print("\n[开机读信箱积压：关机期间按的红按钮/刷新/租约不执行，其余配置指令照常]")
     _recorded = []
     class _Log:
         def warning(self, fmt, *a): _recorded.append(fmt % a)
         def info(self, fmt, *a): pass
-    backlog = [{"action": "estop"}, {"action": "skip_shutdown", "on": True}, {"action": "estop"}, {"action": "refresh"}]
+    backlog = [{"action": "estop"}, {"action": "skip_shutdown", "on": True}, {"action": "estop"},
+               {"action": "refresh"}, {"action": "watch"}]
     kept = phone_channel.boot_backlog(backlog, _Log())
-    check("红按钮全部丢掉，别的按原顺序留下", [b["action"] for b in kept], ["skip_shutdown", "refresh"])
-    check("每丢一条记一行", len(_recorded), 2)
+    check("仅实时动作（红按钮/刷新/租约）开机积压全部丢掉，配置指令按原顺序留下",
+          [b["action"] for b in kept], ["skip_shutdown"])
+    check("红按钮每丢一条记一行 WARNING（refresh/watch 仅记 INFO 不刷群）", len(_recorded), 2)
     check("说清是关机期间按的、开机不执行", "关机期间" in _recorded[0] and "开机不执行" in _recorded[0], True)
     check("空积压照样是空的", phone_channel.boot_backlog([], _Log()), [])
-    check("红按钮是唯一的 live-only 动作（活着时照旧立刻执行）", phone_channel.LIVE_ONLY_ACTIONS, ("estop",))
+    check("live-only 动作包含 estop / refresh / watch（活着时照旧立刻执行）",
+          phone_channel.LIVE_ONLY_ACTIONS, ("estop", "refresh", "watch"))
 
     print("\n[刷新：一份状态已经答过就不再发（ntfy 每天 250 条，一份状态 4 条）]")
     import time as _time
@@ -5576,9 +5579,9 @@ def _part_blocker02_cos_cmd_and_dual_write():
         check("48 小时离线指令 100% 补收（超 7 天与错 PIN 被过滤）",
               [(c["action"], c["_meta"].get("cmd_id"), c["_meta"].get("via")) for c in cmds_48h],
               [("set_master", cid_48h, "cos")])
-        check("超 7 天过期 COS 对象已被立即 DELETE，错 PIN 保持不动",
-              (k_8d in cos2.deleted, k_other_pin in cos2.objects, k_48h in cos2.objects),
-              (True, True, True))
+        check("超 7 天过期与错 PIN COS 对象均已被立即 DELETE，有效 48h 指令延迟待执行后删",
+              (k_8d in cos2.deleted, k_other_pin in cos2.deleted, k_other_pin in cos2.objects, k_48h in cos2.objects),
+              (True, True, False, True))
         # 验证 CmdQueue.cmd_expired 对 COS 通道给 7 天，对 ntfy 通道仍给 24 小时
         check("CmdQueue 48h COS 指令不过期，48h ntfy 指令仍过期",
               (phone.cmd_expired({"body": cmds_48h[0], "queued": now1}, now=now1),
@@ -5782,5 +5785,448 @@ def _part_blocker02_cos_cmd_and_dual_write():
             srv.server_close()
 
 
+def _part_wire_audit_h1_m1_m2_m3_low():  # noqa: C901
+    """双端协议审计回归：H1 在线 COS 兜底巡检、M1 在线删副本/垃圾清理/非阻塞开机、M2 12h/7d/仅实时 TTL、M3 跨通道防乱序覆盖、Low 项（60s 超时/Inbox 404 零重试/COS_REGION 覆盖）。"""
+    import io
+    import json
+    import logging
+    import os
+    import subprocess
+    import threading
+    import time
+    import types
+    import urllib.error
+    import urllib.request
+
+    _stub_win32("win32serviceutil", "win32service", "win32event", "win32api",
+                "win32con", "win32file", "servicemanager", "win32process",
+                "win32security", "win32ts", "win32profile", "wmi", "pythoncom",
+                "win32com", "win32com.client")
+
+    import boot_stages
+    from ark_relay.features import phone
+
+    PIN = "9527"
+    now = int(time.time())
+
+    class _MemCos:
+        def __init__(self):
+            self.o: dict[str, bytes] = {}
+            self.lists = 0
+            self.gets: list[str] = []
+            self.dels: list[str] = []
+            self._lock = threading.Lock()
+
+        def put_raw(self, key: str, raw: bytes) -> str:
+            with self._lock:
+                self.o[key] = raw
+            return key
+
+        def put_cmd(self, ts: int, cid: str, body: dict, *, pin: str = PIN, kind: str = "cmd") -> str:
+            key = f"cmd/{ts}-{cid}.json"
+            raw = json.dumps(
+                {"v": 1, "kind": kind, "pin": pin, "ts": ts, "cmd_id": cid, "body": body},
+                ensure_ascii=False, separators=(",", ":"),
+            ).encode("utf-8")
+            return self.put_raw(key, raw)
+
+        def list_objects(self, prefix: str = "", **kw) -> list[str]:
+            with self._lock:
+                self.lists += 1
+                return sorted(k for k in self.o if k.startswith(prefix))
+
+        def get_object(self, key: str, **kw) -> "bytes | None":
+            with self._lock:
+                self.gets.append(key)
+                return self.o.get(key)
+
+        def delete_object(self, key: str, **kw) -> bool:
+            with self._lock:
+                self.dels.append(key)
+                self.o.pop(key, None)
+                return True
+
+    def _env_str(ts: int, cid: str, body: dict, *, pin: str = PIN) -> str:
+        return json.dumps(
+            {"v": 1, "kind": "cmd", "pin": pin, "ts": ts, "cmd_id": cid, "body": body},
+            ensure_ascii=False, separators=(",", ":"),
+        )
+
+    def _ntfy_line(mid: str, ts: int, raw: str) -> str:
+        return json.dumps({"id": mid, "time": ts, "event": "message", "message": raw}, ensure_ascii=False)
+
+    class _Stream:
+        def __init__(self, lines: list[str], stop_flag=None):
+            self._lines = lines
+            self._stop = stop_flag
+
+        def __iter__(self):
+            for ln in self._lines:
+                yield (ln + "\n").encode("utf-8")
+            if self._stop is not None:
+                self._stop[0] = True
+
+        def read(self):
+            return "".join(ln + "\n" for ln in self._lines).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    saved_urllib = phone.urllib
+    saved_sweep = phone.COS_ONLINE_SWEEP_SEC
+    try:
+        print("[H1：手机侧 42908 仅写 COS、本机 ntfy 长连接健康 → 在线每 60s 巡检 COS 补收并执行]")
+        # H1a：复现审计 R1（100 条 45s keepalive，本机 ntfy 健康且未满额）
+        cos_r1 = _MemCos()
+        cid_r1 = f"{now * 1000}-0000aaaa"
+        k_r1 = cos_r1.put_cmd(now, cid_r1, {"action": "run_now", "confirmed": True, "queue": "早班"})
+        box_r1 = phone.Mailbox("t-h1", PIN, tmpdir("h1-r1-"), cmd_cos=cos_r1)
+        ran_r1: list[dict] = []
+        stop_r1 = [False]
+        lines_r1 = [json.dumps({"id": f"k{i}", "time": now + 45 * i, "event": "keepalive"}) for i in range(100)]
+        phone.urllib = types.SimpleNamespace(
+            request=types.SimpleNamespace(Request=urllib.request.Request, urlopen=lambda r, timeout=None: _Stream(lines_r1, stop_r1)),
+            error=urllib.error,
+        )
+        box_r1.listen(ran_r1.append, lambda: stop_r1[0])
+        box_r1.close()
+        check("R1：本机 ntfy 健康且 quota 未满时在线巡检 COS 并执行 run_now",
+              (box_r1.quota.full(), len(ran_r1), ran_r1[0]["action"] if ran_r1 else "", k_r1 in cos_r1.dels),
+              (False, 1, "run_now", True))
+        check("R1：4455 秒内 LIST 次数严格有界（不超过 1 次/60s）",
+              1 <= cos_r1.lists <= 75, True)
+
+        # H1b：真实阻塞长连接 + 短 COS_ONLINE_SWEEP_SEC：后台巡检线程不打断 SSE，且 stop 秒退
+        cos_bg = _MemCos()
+        k_bg = cos_bg.put_cmd(now + 1, f"{(now + 1) * 1000}-bbbb0001", {"action": "skip_shutdown", "on": True})
+        box_bg = phone.Mailbox("t-h1-bg", PIN, tmpdir("h1-bg-"), cmd_cos=cos_bg)
+        ran_bg: list[dict] = []
+        stop_bg = threading.Event()
+        got_bg = threading.Event()
+        stream_breaks = {"n": 0}
+
+        class _BlockingStream:
+            def __iter__(self):
+                yield (json.dumps({"id": "o1", "time": now, "event": "open"}) + "\n").encode("utf-8")
+                stop_bg.wait(5.0)
+                stream_breaks["n"] += 1
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def close(self):
+                stop_bg.set()
+
+        phone.COS_ONLINE_SWEEP_SEC = 0.08
+        phone.urllib = types.SimpleNamespace(
+            request=types.SimpleNamespace(Request=urllib.request.Request, urlopen=lambda r, timeout=None: _BlockingStream()),
+            error=urllib.error,
+        )
+        th_bg = threading.Thread(
+            target=lambda: box_bg.listen(lambda b: (ran_bg.append(b), got_bg.set()), stop_bg.is_set),
+            daemon=True,
+        )
+        th_bg.start()
+        check("阻塞长连接期间后台兜底巡检 1 秒内拾取 COS-only 指令", got_bg.wait(2.0), True)
+        t_stop = time.monotonic()
+        stop_bg.set()
+        box_bg.close()
+        th_bg.join(2.0)
+        check("不打断原 SSE 流且停机不阻塞",
+              (not th_bg.is_alive(), time.monotonic() - t_stop < 1.0, len(ran_bg), k_bg in cos_bg.dels),
+              (True, True, 1, True))
+        phone.COS_ONLINE_SWEEP_SEC = saved_sweep
+
+        print("\n[M1：在线 ntfy 执行后异步删 COS 副本（防 SEEN_KEEP=2000 溢出重放）+ 垃圾/错 PIN 清理 + 非阻塞开机]")
+        # M1a：复现审计 R2（2001 条在线 ntfy 指令，溢出 SEEN_KEEP=2000）
+        cos_r2 = _MemCos()
+        sd_r2 = tmpdir("m1-r2-")
+        box_r2 = phone.Mailbox("t-m1-r2", PIN, sd_r2, cmd_cos=cos_r2)
+        ran_r2: list[dict] = []
+        for i in range(2001):
+            ts_i = now - 20 * 3600 + i * 30
+            cid_i = f"{ts_i * 1000}-{i:08x}"
+            body_i = ({"action": "set_master", "confirmed": True, "game": "MAA", "path": "关卡", "value": "旧"}
+                      if i == 0 else {"action": "watch"})
+            raw_i = _env_str(ts_i, cid_i, body_i)
+            cos_r2.put_raw(f"cmd/{ts_i}-{cid_i}.json", raw_i.encode("utf-8"))
+            box_r2._handle_stream_line(_ntfy_line(f"n{i}", ts_i, raw_i), ran_r2.append)
+        check("2001 条在线指令 COS 副本全部异步删净",
+              (box_r2.flush_cos_cleanup(5.0), len(cos_r2.dels), len(cos_r2.o)),
+              (True, 2001, 0))
+        box_r2.close()
+        phone.urllib = types.SimpleNamespace(
+            request=types.SimpleNamespace(Request=urllib.request.Request, urlopen=lambda r, timeout=None: _Stream([])),
+            error=urllib.error,
+        )
+        again_r2 = phone.Mailbox("t-m1-r2", PIN, sd_r2, cmd_cos=cos_r2).fetch()
+        check("R2：SEEN_KEEP=2000 溢出后下次开机 0 重放", again_r2, [])
+
+        # M1b：畸形 JSON / null / 数组 / 错 PIN / 非 cmd / 坏 ts / 坏 gz 全部一次删净；路径穿越键不读不删
+        cos_junk = _MemCos()
+        junk_keys = [
+            cos_junk.put_raw("cmd/1-empty.json", b""),
+            cos_junk.put_raw("cmd/2-null.json", b"null"),
+            cos_junk.put_raw("cmd/3-badjson.json", b"{bad"),
+            cos_junk.put_raw("cmd/4-array.json", b"[1,2]"),
+            cos_junk.put_raw("cmd/5-badts.json", json.dumps({"v": 1, "kind": "cmd", "pin": PIN, "ts": "oops", "body": {}}).encode()),
+            cos_junk.put_raw("cmd/6-boolts.json", json.dumps({"v": 1, "kind": "cmd", "pin": PIN, "ts": True, "body": {}}).encode()),
+            cos_junk.put_cmd(now, "bad-pin-1", {"action": "skip_shutdown"}, pin="0000"),
+            cos_junk.put_cmd(now, "state-obj-1", {"at": 1}, kind="state"),
+            cos_junk.put_raw("cmd/9-badgz.json", json.dumps({"v": 1, "kind": "cmd", "pin": PIN, "ts": now, "gz": "not-base64"}).encode()),
+        ]
+        trav_key = cos_junk.put_raw("cmd/../state/keep.json", b'{"secret":true}')
+        out_j1, _, err_j1 = phone.fetch_cos_cmds(cos_junk, PIN, set(), now=now)
+        check("垃圾与错 PIN 0 执行且 100% 一次删净",
+              (err_j1, out_j1, all(k in cos_junk.dels for k in junk_keys)),
+              ("", [], True))
+        check("路径穿越键 cmd/../ 绝不读取也绝不删除",
+              (trav_key in cos_junk.o, trav_key in cos_junk.gets, trav_key in cos_junk.dels),
+              (True, False, False))
+        gets_before_2nd = len(cos_junk.gets)
+        out_j2, _, _ = phone.fetch_cos_cmds(cos_junk, PIN, set(), now=now)
+        check("第二轮巡检 0 次重复 GET（无残留垃圾）", (out_j2, len(cos_junk.gets) - gets_before_2nd), ([], 0))
+
+        # M1c：_start_phone_channel 开机补收不阻塞 ntfy 长连接监听线程启动
+        fetch_gate = threading.Event()
+        fetch_entered = threading.Event()
+        listen_started = threading.Event()
+
+        class _SlowBootBox:
+            def __init__(self, topic, pin, state_dir, cos=None):
+                self.topic, self.cos, self.enabled = topic, cos, True
+                self.quota = phone.Quota(state_dir)
+                self.last_error, self.last_route = "", ""
+                self._boot_async = False
+
+            def publish(self, body):
+                return True
+
+            def fetch(self):
+                fetch_entered.set()
+                fetch_gate.wait(5.0)
+                return []
+
+            def listen(self, on_cmd, stop, **kw):
+                listen_started.set()
+
+            def report(self):
+                return {"connected": True, "down_since": None, "drops": [], "backlog_missed": False,
+                        "backlog_why": "", "backlog_late": None}
+
+        class _QuietHb:
+            def __init__(self, *a, **k):
+                pass
+
+            def loop(self, stop):
+                return None
+
+            def watch(self):
+                pass
+
+            def cos_report(self):
+                return {"cos": False}
+
+        saved_boot = (phone.Mailbox, phone.Heartbeat, phone.state_payload, boot_stages.ensure_automas)
+        phone.Mailbox, phone.Heartbeat = _SlowBootBox, _QuietHb
+        phone.state_payload = lambda c, d: {"at": 1}
+        boot_stages.ensure_automas = lambda *a, **k: True
+        try:
+            sd_nb = tmpdir("m1-nonblock-")
+            cfg_nb = types.SimpleNamespace(phone_topic="t-nb", phone_pin=PIN, state_dir=sd_nb,
+                                           cos_secret_id="", cos_secret_key="", cos_bucket="", cos_region="")
+            t0_nb = time.monotonic()
+            phone._start_phone_channel(
+                types.SimpleNamespace(stop_event=None), cfg_nb,
+                types.SimpleNamespace(scripts_running=lambda: False),
+                types.SimpleNamespace(send=lambda *a, **k: []),
+                logging.getLogger("ark.test_phone"),
+            )
+            elapsed_nb = time.monotonic() - t0_nb
+            check("fetch 阻塞时 _start_phone_channel 立刻返回且 listen 立即启动",
+                  (elapsed_nb < 0.5, listen_started.wait(1.0), fetch_entered.wait(1.0)),
+                  (True, True, True))
+        finally:
+            fetch_gate.set()
+            phone.Mailbox, phone.Heartbeat, phone.state_payload, boot_stages.ensure_automas = saved_boot
+
+        print("\n[M2：动作分级 TTL（即时开跑 12h / 配置排班 7d / 仅实时绝不开机重放）]")
+        cos_ttl = _MemCos()
+        t_3d = now - 3 * 86400
+        t_6h = now - 6 * 3600
+        t_13h = now - 13 * 3600
+        k_run_3d = cos_ttl.put_cmd(t_3d, f"{t_3d * 1000}-r4000001", {"action": "run_now", "confirmed": True, "queue": "早班"})
+        k_farm_13h = cos_ttl.put_cmd(t_13h, f"{t_13h * 1000}-r4000002", {"action": "echo_farm", "confirmed": True, "boss": 1})
+        k_run_6h = cos_ttl.put_cmd(t_6h, f"{t_6h * 1000}-r4000003", {"action": "run_now", "confirmed": True, "queue": "早班"})
+        k_cfg_3d = cos_ttl.put_cmd(t_3d, f"{t_3d * 1000}-r4000004", {"action": "set_master", "confirmed": True, "game": "鸣潮", "path": "x", "value": 1})
+        k_watch_1h = cos_ttl.put_cmd(now - 3600, f"{(now - 3600) * 1000}-r4000005", {"action": "watch"})
+        out_ttl, _, _ = phone.fetch_cos_cmds(cos_ttl, PIN, set(), now=now)
+        kept_ttl = phone.boot_backlog(out_ttl, phone.log, started=now)
+        check("R4：3 天前 run_now / 13h echo_farm / 1h watch 丢弃并删净；6h run_now 与 3 天配置保留",
+              (sorted(b["action"] for b in kept_ttl),
+               k_run_3d in cos_ttl.dels, k_farm_13h in cos_ttl.dels, k_watch_1h in cos_ttl.dels,
+               k_run_6h in cos_ttl.dels, k_cfg_3d in cos_ttl.dels),
+              (["run_now", "set_master"], True, True, True, True, True))
+        # 直接喂给 boot_backlog 的超 12h run_now 也会被拦截
+        check("boot_backlog 独立兜底拦截 3 天前 run_now",
+              phone.boot_backlog([{"action": "run_now", "_meta": {"sent": t_3d, "via": "cos"}}], phone.log, started=now),
+              [])
+        # CmdQueue.cmd_expired 对 COS run_now 用 12h，对 COS set_master 用 7d
+        check("cmd_expired：COS 13h echo_farm_until 过期，COS 3d set_master 不过期",
+              (phone.cmd_expired({"body": {"action": "echo_farm_until", "_meta": {"sent": t_13h, "via": "cos"}}, "queued": now}, now=now),
+               phone.cmd_expired({"body": {"action": "set_master", "_meta": {"sent": t_3d, "via": "cos"}}, "queued": now}, now=now)),
+              (True, False))
+
+        print("\n[M3：跨通道防乱序覆盖（R3：B新 先执行后，旧 A旧 不得把新值盖回旧值）]")
+        raw_a = _env_str(now - 120, "A-1", {"action": "set_master", "confirmed": True, "game": "MAA", "path": "关卡", "value": "A旧"})
+        raw_b = _env_str(now - 60, "B-1", {"action": "set_master", "confirmed": True, "game": "MAA", "path": "关卡", "value": "B新"})
+        # R3a：COS 先执行 B新，随后 ntfy 重放 A旧 与 B新
+        cos_r3a = _MemCos()
+        cos_r3a.put_raw(f"cmd/{now - 60}-B-1.json", raw_b.encode("utf-8"))
+        box_r3a = phone.Mailbox("t-r3a", PIN, tmpdir("m3-r3a-"), cmd_cos=cos_r3a)
+        got_r3a: list[str] = []
+        box_r3a._drain_cos_fallback(lambda x: got_r3a.append(x["value"]))
+        box_r3a._handle_stream_line(_ntfy_line("nA", now - 120, raw_a), lambda x: got_r3a.append(x["value"]))
+        box_r3a._handle_stream_line(_ntfy_line("nB", now - 60, raw_b), lambda x: got_r3a.append(x["value"]))
+        box_r3a.flush_cos_cleanup(2.0)
+        box_r3a.close()
+        check("R3a（COS B新 → ntfy A旧）：只执行 B新，A旧被拦截", got_r3a, ["B新"])
+
+        # R3b：ntfy 先执行 B新，随后 COS 扫到 A旧 → A旧不执行且被 DELETE
+        cos_r3b = _MemCos()
+        k_a_old = cos_r3b.put_raw(f"cmd/{now - 120}-A-1.json", raw_a.encode("utf-8"))
+        box_r3b = phone.Mailbox("t-r3b", PIN, tmpdir("m3-r3b-"), cmd_cos=cos_r3b)
+        got_r3b: list[str] = []
+        box_r3b._handle_stream_line(_ntfy_line("nB", now - 60, raw_b), lambda x: got_r3b.append(x["value"]))
+        box_r3b._drain_cos_fallback(lambda x: got_r3b.append(x["value"]))
+        box_r3b.flush_cos_cleanup(2.0)
+        box_r3b.close()
+        check("R3b（ntfy B新 → COS A旧）：只执行 B新 且 A旧副本被清理",
+              (got_r3b, k_a_old in cos_r3b.dels, k_a_old in cos_r3b.o),
+              (["B新"], True, False))
+
+        # 同秒毫秒级先后 + skip_today / unskip_today 共用目标键
+        cos_r3c = _MemCos()
+        box_r3c = phone.Mailbox("t-r3c", PIN, tmpdir("m3-r3c-"), cmd_cos=cos_r3c)
+        got_r3c: list[str] = []
+        raw_unskip = _env_str(now - 10, f"{(now - 10) * 1000 + 800}-11111111", {"action": "unskip_today", "queue": "晚班"})
+        raw_skip = _env_str(now - 10, f"{(now - 10) * 1000 + 100}-22222222", {"action": "skip_today", "queue": "晚班"})
+        box_r3c._handle_stream_line(_ntfy_line("u1", now - 10, raw_unskip), lambda x: got_r3c.append(x["action"]))
+        box_r3c._handle_stream_line(_ntfy_line("s1", now - 10, raw_skip), lambda x: got_r3c.append(x["action"]))
+        box_r3c.flush_cos_cleanup(2.0)
+        box_r3c.close()
+        check("同秒毫秒级与 skip/unskip 共用主键：旧 skip 不覆写新 unskip", got_r3c, ["unskip_today"])
+
+        print("\n[Low：满额读超时 60s（>45s keepalive）、Inbox COS 404 零重试、order-now.sh 支持 COS_REGION 覆盖]")
+        # Low-L2：满额时读超时为 60s（>45s keepalive）
+        seen_timeouts: list = []
+        sd_to = tmpdir("low-timeout-")
+        box_to = phone.Mailbox("t-to", PIN, sd_to, cmd_cos=_MemCos())
+        box_to.quota.mark_full("test")
+        stop_to = [False]
+
+        def _open_cap_timeout(req, timeout=None):
+            seen_timeouts.append(timeout)
+            return _Stream([json.dumps({"id": "k", "time": now, "event": "keepalive"})], stop_to)
+
+        phone.urllib = types.SimpleNamespace(
+            request=types.SimpleNamespace(Request=urllib.request.Request, urlopen=_open_cap_timeout),
+            error=urllib.error,
+        )
+        box_to.listen(lambda b: None, lambda: stop_to[0])
+        box_to.close()
+        check("满额且配有 COS 桶时 ntfy 读超时为 60s（>45s keepalive）", seen_timeouts, [60])
+
+        # Low-L6：Inbox 遇到 COS 404 不白等 9 秒重试；遇到 503 照常重试
+        saved_cos_client = phone._cos_client
+        saved_sleep = phone.time.sleep
+        saved_fb = os.environ.get(phone.GITHUB_FALLBACK_ENV)
+        sleeps: list[float] = []
+        cos_hits = {"n": 0}
+        try:
+            os.environ.pop(phone.GITHUB_FALLBACK_ENV, None)
+            phone._cos_client = lambda: _FakeInboxCos()
+            phone.time.sleep = sleeps.append
+
+            def _open_404(req, timeout=None):
+                cos_hits["n"] += 1
+                raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(b""))
+
+            phone.urllib = types.SimpleNamespace(
+                request=types.SimpleNamespace(Request=urllib.request.Request, urlopen=_open_404),
+                error=urllib.error,
+            )
+            res_404 = phone._fetch(phone.DEFAULT_URL)
+            check("Inbox COS 404：0 次重试、0 秒等待、仅请求 1 次",
+                  (res_404, cos_hits["n"], sleeps), (None, 1, []))
+
+            sleeps.clear()
+            cos_hits["n"] = 0
+
+            def _open_503(req, timeout=None):
+                cos_hits["n"] += 1
+                raise urllib.error.HTTPError(req.full_url, 503, "Service Unavailable", {}, io.BytesIO(b""))
+
+            phone.urllib = types.SimpleNamespace(
+                request=types.SimpleNamespace(Request=urllib.request.Request, urlopen=_open_503),
+                error=urllib.error,
+            )
+            res_503 = phone._fetch(phone.DEFAULT_URL)
+            check("Inbox COS 503：仍按 3 轮退避重试（3s + 6s）",
+                  (res_503, cos_hits["n"], sleeps), (None, 3, [3, 6]))
+        finally:
+            phone._cos_client = saved_cos_client
+            phone.time.sleep = saved_sleep
+            if saved_fb is None:
+                os.environ.pop(phone.GITHUB_FALLBACK_ENV, None)
+            else:
+                os.environ[phone.GITHUB_FALLBACK_ENV] = saved_fb
+
+        # Low-L3：scripts/mac/order-now.sh 支持 COS_REGION 环境变量覆盖
+        if os.name == "posix":
+            repo_root = Path(__file__).resolve().parents[2]
+            order_script = repo_root / "scripts" / "mac" / "order-now.sh"
+            home_r = tmpdir("low-region-")
+            (home_r / ".config" / "ark").mkdir(parents=True)
+            (home_r / ".config" / "ark" / "push.env").write_text(
+                "ARK_PHONE_TOPIC=t-reg\nARK_PHONE_PIN=9527\n", encoding="utf-8",
+            )
+            curl_log = home_r / "curl.args"
+            fake_bin = home_r / "bin"
+            fake_bin.mkdir()
+            fake_curl = fake_bin / "curl"
+            fake_curl.write_text(
+                f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{curl_log}'\nprintf 200\n",
+                encoding="utf-8",
+            )
+            fake_curl.chmod(0o755)
+            env_r = {
+                **os.environ,
+                "HOME": str(home_r),
+                "PATH": f"{fake_bin}:{os.environ['PATH']}",
+                "COS_REGION": "ap-beijing",
+                "ARK_ACTION_LOG": "/dev/null",
+                "MAC_PY": sys.executable,
+            }
+            env_r.pop("ARK_CMD_COS_BASE", None)
+            res_reg = subprocess.run(
+                ["bash", str(order_script), "--no-abort", '{"action":"tacet_shots","on":false}'],
+                capture_output=True, text=True, env=env_r, timeout=20,
+            )
+            logged = curl_log.read_text(encoding="utf-8") if curl_log.exists() else ""
+            check("order-now.sh 支持 COS_REGION 环境变量覆盖地域",
+                  (res_reg.returncode, ".cos.ap-beijing.myqcloud.com/cmd/" in logged),
+                  (0, True))
+    finally:
+        phone.COS_ONLINE_SWEEP_SEC = saved_sweep
+        phone.urllib = saved_urllib
+
+
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_phone_main, _part_phone_channel_boot, _part_phone_cmd_gate, _part_phone_cmd_queue, _part_phone_drained_failure_pushed, _part_phone_gzip, _part_phone_order_failed_pushed, _part_phone_quiet, _part_phone_receipts, _part_phone_sent, _part_phone_silent, _part_phone_stale_cmd, _part_phone_state, _part_phone_state_cos, _part_receipt_target, _part_channel_down, _part_cli_commands, _part_cmd_test_channels, _part_command_table, _part_commands_gates, _part_mailbox_close_windows, _part_payload_roundtrip, _part_test_windows, _part_heartbeat_main, _part_heartbeat_cos, _part_resources, _part_snapshot, _part_inbox_poll, _part_monthcard_concurrency_and_io, _part_state_pusher_concurrency, _part_stage_paths_v57_and_estop_kill, _part_snapshot_runtime_csv, _part_blocker02_cos_cmd_and_dual_write]))
+    sys.exit(run_parts([_part_phone_main, _part_phone_channel_boot, _part_phone_cmd_gate, _part_phone_cmd_queue, _part_phone_drained_failure_pushed, _part_phone_gzip, _part_phone_order_failed_pushed, _part_phone_quiet, _part_phone_receipts, _part_phone_sent, _part_phone_silent, _part_phone_stale_cmd, _part_phone_state, _part_phone_state_cos, _part_receipt_target, _part_channel_down, _part_cli_commands, _part_cmd_test_channels, _part_command_table, _part_commands_gates, _part_mailbox_close_windows, _part_payload_roundtrip, _part_test_windows, _part_heartbeat_main, _part_heartbeat_cos, _part_resources, _part_snapshot, _part_inbox_poll, _part_monthcard_concurrency_and_io, _part_state_pusher_concurrency, _part_stage_paths_v57_and_estop_kill, _part_snapshot_runtime_csv, _part_blocker02_cos_cmd_and_dual_write, _part_wire_audit_h1_m1_m2_m3_low]))

@@ -28,12 +28,23 @@ NTFY = "https://ntfy.sh"
 NTFY_CACHE_SEC = 12 * 3600
 # ntfy 通道指令允许的最大时效（24 小时），超过直接丢弃。
 MAX_AGE = 24 * 3600
-# COS 离线指令通道（ark-diag-1315873325/cmd/*）独立使用 7 天有效期，确保关机 48 小时乃至一周内指令 100% 补收。
+# COS 离线指令通道（ark-diag-1315873325/cmd/*）默认使用 7 天有效期，用于持久化配置/排班指令。
 COS_CMD_MAX_AGE = 7 * 24 * 3600
+# 即时执行类指令（run_now / echo_farm*）在 COS 补收中仅保留 12 小时，
+# 与 App 端 StatusCommands.swift「机器 12 小时内没开机就作废」保持一致，防止 3 天前的开跑指令意外触发。
+COS_IMMEDIATE_MAX_AGE = 12 * 3600
+COS_IMMEDIATE_ACTIONS = frozenset({"run_now", "echo_farm", "echo_farm_until", "echo_farm_stop"})
+# 仅实时指令（红按钮 / 刷新 / 在线租约）：开机积压绝不重放，COS 在线兜底补收也仅在短窗口（10 分钟）内有效。
+COS_LIVE_MAX_AGE = 10 * 60
+COS_LIVE_ONLY_ACTIONS = frozenset({"estop", "refresh", "watch"})
 # 离线指令在诊断桶里的固定对象前缀（对应 cmd/<ts>-<cmd_id>.json）。
 COS_CMD_PREFIX = "cmd/"
+# 在线 ntfy 健康时的低频 COS 安全兜底巡检间隔（秒）：防止手机侧撞 ntfy 42908 仅写 COS 时中继在线期间收不到。
+COS_ONLINE_SWEEP_SEC = 60.0
 # 仅在 ntfy 断流或限流（429/42908）时启用的低频退避补收间隔（秒）：30s -> 60s -> 120s。
 COS_FALLBACK_BACKOFF = (30, 60, 120)
+# 单次 COS 离线指令补收的时间上限（秒），防止桶内堆积大量对象时无限阻塞开机或关机。
+COS_FETCH_BUDGET_SEC = 15.0
 # 单次 COS 读/写/列/删请求的超时上限（秒）。
 COS_TIMEOUT = 8
 # 手机信箱读到哪一时刻（queues/phone_mark）最多隔这么久写一次盘。
@@ -43,6 +54,36 @@ BLIND_KEEP = 10
 # 最多记住最近多少条已处理指令的去重 ID（queues/phone_seen，优先记 cmd_id，旧消息回退 ntfy id）。
 SEEN_KEEP = 2000
 _UA = "ark-relay"
+# 绑定真实单调时钟，避免测试替换模块级 `time` 为无 monotonic 的假对象时报错。
+_monotonic = time.monotonic
+
+
+def cos_cmd_key(ts: "int | None", cmd_id: "str | None") -> str:
+    """按双端协议拼出指令在 COS 桶里的对象键：`cmd/<ts>-<cmd_id>.json`；参数非法或含路径穿越时返回空串。"""
+    cid = str(cmd_id or "").strip()
+    if not cid or not isinstance(ts, int) or isinstance(ts, bool):
+        return ""
+    if "/" in cid or "\\" in cid or ".." in cid:
+        return ""
+    return f"{COS_CMD_PREFIX}{ts}-{cid}.json"
+
+
+def _is_safe_cos_cmd_key(key: str) -> bool:
+    """仅接受严格位于 `cmd/` 单层目录下的 `.json` 对象键，拦截 `cmd/../` 等路径穿越键。"""
+    if not isinstance(key, str) or not key.startswith(COS_CMD_PREFIX) or not key.endswith(".json"):
+        return False
+    rel = key[len(COS_CMD_PREFIX):]
+    return len(rel) > len(".json") and "/" not in rel and "\\" not in rel and ".." not in rel
+
+
+def cos_action_max_age(action: str) -> int:
+    """按动作类型返回 COS 通道允许的最大指令年龄（秒）：仅实时 10 分钟、即时开跑 12 小时、配置排班 7 天。"""
+    act = str(action or "").strip()
+    if act in COS_LIVE_ONLY_ACTIONS:
+        return COS_LIVE_MAX_AGE
+    if act in COS_IMMEDIATE_ACTIONS:
+        return COS_IMMEDIATE_MAX_AGE
+    return COS_CMD_MAX_AGE
 
 
 def make_cmd_id(now_ms: "int | None" = None) -> str:
@@ -278,6 +319,47 @@ def _read_cos_object(cos, key: str, timeout: float) -> "tuple[bytes | None, str]
     return cos_get(cos, key, timeout)
 
 
+def _inspect_cos_cmd(pin: str, raw: str, *, now: float) -> "tuple[dict | None, str]":
+    """核验单个 COS `cmd/*.json` 对象的格式、PIN、类型与按动作区分的有效期。
+
+    返回 `(合法信封字典, "")` 或 `(None, 拒绝原因码)`；凡返回 None 的对象均永远不可能变合法，应立即清理出 COS。
+    """
+    try:
+        msg = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return None, "malformed_json"
+    if not isinstance(msg, dict):
+        return None, "not_object"
+    if str(msg.get("pin") or "") != pin:
+        return None, "bad_pin"
+    if msg.get("kind") != "cmd":
+        return None, "not_cmd"
+    ts = msg.get("ts")
+    if not isinstance(ts, int) or isinstance(ts, bool):
+        return None, "bad_ts"
+    age = now - ts
+    if abs(age) > COS_CMD_MAX_AGE:
+        log.info("COS 离线指令太老了（%s 发出，%.1f 小时前），丢弃并清理", _bj(ts), age / 3600)
+        return None, "expired"
+    if "gz" in msg and "body" not in msg:
+        try:
+            msg["body"] = json.loads(
+                gzip.decompress(base64.b64decode(msg["gz"])).decode("utf-8"))
+        except Exception:
+            log.warning("COS 离线指令解压失败，丢弃并清理", exc_info=True)
+            return None, "bad_gz"
+    body = msg.get("body")
+    if not isinstance(body, dict):
+        return None, "bad_body"
+    action = str(body.get("action") or "").strip()
+    limit = cos_action_max_age(action)
+    if abs(age) > limit:
+        log.info("COS 离线指令 %s 已超出 %.1f 小时有效期（%s 发出，%.1f 小时前），丢弃并清理",
+                 action or "?", limit / 3600, _bj(ts), age / 3600)
+        return None, "expired"
+    return msg, ""
+
+
 def fetch_cos_cmds(
     cos,
     pin: str,
@@ -286,34 +368,43 @@ def fetch_cos_cmds(
     timeout: float = COS_TIMEOUT,
     now: "float | None" = None,
     auto_delete: bool = True,
+    max_sec: float = COS_FETCH_BUDGET_SEC,
 ) -> "tuple[list[dict], list[str], str]":
-    """从 COS 离线指令桶补收 `cmd/*.json`（7 天有效期，跨通道按 cmd_id 去重）。
+    """从 COS 离线指令桶补收 `cmd/*.json`（配置 7 天、即时开跑 12 小时、跨通道按 cmd_id 去重）。
 
+    - 路径穿越键（如 `cmd/../`）：直接忽略，绝不读也不删；
     - 已在 `seen` 里的重复指令：不返回执行，且立即 `DELETE` 清理云端残留；
-    - 超过 7 天（COS_CMD_MAX_AGE）的过期指令：不执行，立即 `DELETE` 清理；
-    - 有效新指令：按对象键（时间先后）顺序返回；`auto_delete=True` 时当场删掉，`False` 时由调用方执行完后调 `ack_cos_cmd` 删除。
+    - 畸形 JSON / 坏信封 / 错 PIN / 非 cmd / 已超期（7 天或 12 小时）：记日志后立即 `DELETE` 清理，避免垃圾堆积反复下载；
+    - 有效新指令：按时间先后顺序返回；`auto_delete=True` 时当场删掉，`False` 时由调用方执行完后调 `ack_cos_cmd` 删除；
+    - 单次调用受 `max_sec` 墙钟预算限制，防止异常堆积时无限阻塞开机或关机。
     """
     keys, err = cos_list(cos, COS_CMD_PREFIX, timeout)
     if keys is None:
         return [], [], err
-    obj_keys = sorted(k for k in keys if k.startswith(COS_CMD_PREFIX) and k.endswith(".json"))
+    obj_keys = sorted(k for k in keys if _is_safe_cos_cmd_key(k))
     out: list[dict] = []
     fresh: list[str] = []
-    for key in obj_keys:
+    deadline = (_monotonic() + max_sec) if (max_sec and max_sec > 0) else None
+    check_now = time.time() if now is None else now
+    for idx, key in enumerate(obj_keys):
+        if deadline is not None and _monotonic() >= deadline:
+            log.info("本次 COS 离线指令补收达到 %.0f 秒预算上限（已处理 %d/%d 个），剩余留待下一轮巡检继续",
+                     max_sec, idx, len(obj_keys))
+            break
         raw, gerr = _read_cos_object(cos, key, timeout)
         if raw is None:
             if gerr:
                 log.info("读取腾讯云离线指令 %s 没成（%s），留待下次补收", key, gerr)
             continue
         raw_msg = raw.decode("utf-8", "replace")
-        msg = unpack(pin, raw_msg, now=now, max_age=COS_CMD_MAX_AGE)
+        msg, bad_reason = _inspect_cos_cmd(pin, raw_msg, now=check_now)
         if msg is None:
-            if stale_cmd(pin, raw_msg, now=now, max_age=COS_CMD_MAX_AGE):
-                # 超过 7 天的过期指令彻底清理出 COS，不再每次开机重复下载
-                if derr := cos_delete(cos, key, timeout):
-                    log.info("清理超期 COS 离线指令 %s 没成（%s）", key, derr)
-            continue
-        if msg.get("kind") != "cmd":
+            if bad_reason == "bad_pin":
+                log.warning("COS 离线指令对象 %s 的 PIN 不匹配，拒绝执行并立即清理", key)
+            elif bad_reason != "expired":
+                log.info("COS 离线指令对象 %s 格式非法（%s），立即清理", key, bad_reason)
+            if derr := cos_delete(cos, key, timeout):
+                log.info("清理无效 COS 离线指令 %s 没成（%s）", key, derr)
             continue
         dedup_id = cmd_dedup_id(msg, fallback=key)
         if dedup_id in seen:
@@ -328,6 +419,7 @@ def fetch_cos_cmds(
         if auto_delete:
             if derr := cos_delete(cos, key, timeout):
                 log.info("删除已补收 COS 离线指令 %s 没成（%s），已登记去重不会重跑", key, derr)
+    out.sort(key=lambda b: int(((b or {}).get("_meta") or {}).get("sent") or 0))
     return out, fresh, ""
 
 

@@ -45,6 +45,8 @@ from ark_relay.features.phone_parts.channel import (
     Mailbox,
     StatePusher,
     _before,
+    _cmd_order_key,
+    _cmd_order_ts,
     _last_error,
     _machine_check,
     _make_phone_cmd,
@@ -148,6 +150,12 @@ from ark_relay.features.phone_parts.wire import (
     COS_CMD_MAX_AGE,
     COS_CMD_PREFIX,
     COS_FALLBACK_BACKOFF,
+    COS_FETCH_BUDGET_SEC,
+    COS_IMMEDIATE_ACTIONS,
+    COS_IMMEDIATE_MAX_AGE,
+    COS_LIVE_MAX_AGE,
+    COS_LIVE_ONLY_ACTIONS,
+    COS_ONLINE_SWEEP_SEC,
     COS_TIMEOUT,
     HB_CRAWL_SEC,
     HB_FAST_UNTIL,
@@ -178,6 +186,8 @@ from ark_relay.features.phone_parts.wire import (
     _retry_after,
     _why,
     cmd_dedup_id,
+    cos_action_max_age,
+    cos_cmd_key,
     cos_delete,
     cos_get,
     cos_list,
@@ -281,18 +291,37 @@ def _start_phone_channel(svc, cfg, engine, notifier, log):
 
     push_state("开机")
     if box.enabled:
-        run_backlog(box.fetch())
+        def _stopped() -> bool:
+            return (
+                win32event.WaitForSingleObject(svc.stop_event, 0)
+                == win32event.WAIT_OBJECT_0
+            )
+
+        if hasattr(box, "_boot_async"):
+            box._boot_async = True
+
+        def _boot_backlog_worker() -> None:
+            try:
+                run_backlog(box.fetch())
+            except Exception:
+                log.exception("开机补收手机离线积压指令出错，实时监听照常运行")
+            finally:
+                if hasattr(box, "_boot_async"):
+                    box._boot_async = False
+
+        # 立刻拉起 ntfy 实时监听和心跳线程，开机积压（ntfy + COS cmd/*）在独立守护线程并行补收，
+        # 绝不让开机 COS/ntfy 慢响应阻塞实时长连接线程启动。
         threading.Thread(
             target=lambda: box.listen(
                 run_phone_cmd,
-                lambda: win32event.WaitForSingleObject(svc.stop_event, 0)
-                == win32event.WAIT_OBJECT_0,
+                _stopped,
                 on_backlog=run_backlog),
             name="phone-mailbox", daemon=True).start()
         threading.Thread(
-            target=lambda: hb.loop(
-                lambda: win32event.WaitForSingleObject(svc.stop_event, 0)
-                == win32event.WAIT_OBJECT_0),
+            target=_boot_backlog_worker,
+            name="phone-boot-backlog", daemon=True).start()
+        threading.Thread(
+            target=lambda: hb.loop(_stopped),
             name="phone-heartbeat", daemon=True).start()
 
     return push_state
@@ -369,16 +398,19 @@ _COMPAT_REFS = (
     _parse_monthcard_cmd, _save, _status_from, _today, _when,
     _alternates, _cos_client, _fetch, _fetch_cos_once, _fetch_once,
     _github_fallback_enabled, _got_on_retry, _log_inbox, _netloc,
-    _before, _machine_check, _make_phone_cmd, _monthcard_stamp_at,
+    _before, _cmd_order_key, _cmd_order_ts, _machine_check, _make_phone_cmd, _monthcard_stamp_at,
     _phone_answer, _phone_enqueue, _phone_execute, _phone_stamp_sent,
     _push_farm_trouble,
 )
 
 __all__ = [
     'log', '_last_error', 'REFRESH_ANSWERED_SEC', 'StatePusher', 'mailbox_status', 'state_payload',
-    'BLIND_KEEP', 'COS_CMD_MAX_AGE', 'COS_CMD_PREFIX', 'COS_FALLBACK_BACKOFF', 'COS_TIMEOUT',
+    'BLIND_KEEP', 'COS_CMD_MAX_AGE', 'COS_CMD_PREFIX', 'COS_FALLBACK_BACKOFF', 'COS_FETCH_BUDGET_SEC',
+    'COS_IMMEDIATE_ACTIONS', 'COS_IMMEDIATE_MAX_AGE', 'COS_LIVE_MAX_AGE', 'COS_LIVE_ONLY_ACTIONS',
+    'COS_ONLINE_SWEEP_SEC', 'COS_TIMEOUT',
     'MARK_SAVE_SEC', 'MAX_AGE', 'NTFY', 'NTFY_CACHE_SEC', 'SEEN_KEEP', 'SEEN_WAIT_WHY',
-    '_QUIET_ACTIONS', '_UA', '_bj', 'cmd_dedup_id', 'make_cmd_id', 'pack', 'pack_chunks',
+    '_QUIET_ACTIONS', '_UA', '_bj', 'cmd_dedup_id', 'cos_action_max_age', 'cos_cmd_key',
+    'make_cmd_id', 'pack', 'pack_chunks',
     'stale_cmd', 'stamp', 'unpack',
     'HB_CRAWL_SEC', 'HB_FAST_UNTIL', 'HB_KICK_GAP', 'HB_SLOW_SEC', 'HB_SLOW_UNTIL', 'HB_STOP_AT',
     'HEARTBEAT_SEC', 'NOTICE_STOP_AT', 'NTFY_ACCOUNT', 'NTFY_DAILY_LIMIT', 'QUOTA_SYNC_SEC',

@@ -10,11 +10,13 @@ import http.client
 import json
 import logging
 import os
+import threading
 import time
 import urllib.error
 import urllib.request
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote as _url_quote
 
 from ark_relay.core import texts
 from ark_relay.core.config import SERVER_TZ, both_clocks
@@ -75,6 +77,8 @@ def _alternates(url: str) -> list[str]:
 
 # 记住最近一次成功应答的门域名，下一轮优先试它。
 _last_good = ""
+# 线程局部状态：记录本次 `_fetch_cos_once` 是否命中确定性 HTTP 404（对象不存在），用于 `_fetch` 零重试快退。
+_cos_probe_state = threading.local()
 
 
 def _netloc(url: str) -> str:
@@ -101,15 +105,21 @@ def _fetch(url: str, timeout: int = 20, attempts: int = 3) -> dict | None:
         _log_inbox.warning("待办文件没配腾讯云 COS，且未开启 %s=1，不请求海外 GitHub 门", GITHUB_FALLBACK_ENV)
         return None
     errors: list[str] = []
+    cos_not_found = False
+    rounds = 0
     for i in range(attempts):
+        rounds = i + 1
         before = errors[:]
-        if cos is not None:
+        if cos is not None and not cos_not_found:
+            _cos_probe_state.not_found = False
             cos_data = _fetch_cos_once(cos, timeout, errors)
             if cos_data is not None:
                 _last_good = COS_DOOR
                 _log_inbox.debug("待办文件命中腾讯云 COS（v%s），立即返回", cos_data.get("version") or "?")
                 _got_on_retry(i, before)
                 return cos_data
+            if getattr(_cos_probe_state, "not_found", False):
+                cos_not_found = True
         if urls:
             best: dict | None = None
             best_ver = -1
@@ -136,10 +146,16 @@ def _fetch(url: str, timeout: int = 20, attempts: int = 3) -> dict | None:
             if fallback is not None:
                 _got_on_retry(i, before)
                 return fallback
+        if cos_not_found and not urls:
+            # COS 明确返回 404（当前无待办对象）且未开 GitHub 备用门：直接结束，不白等 9 秒重试
+            break
         if i + 1 < attempts:
             time.sleep(3 * (i + 1))
+    if cos_not_found and not urls:
+        _log_inbox.info("待办文件在腾讯云 COS 不存在（HTTP 404），跳过重试")
+        return None
     _log_inbox.warning("待办文件一扇门都没取到（试了 %d 扇 × %d 轮）：%s",
-                       len(doors), attempts, "；".join(errors[-len(doors):]) or "无详情")
+                       len(doors), rounds, "；".join(errors[-len(doors):]) or "无详情")
     return None
 
 
@@ -163,14 +179,21 @@ def _cos_client():
 def _fetch_cos_once(cos, timeout: int = 20,
                     errors: "list[str] | None" = None) -> dict | None:
     """签一次 GET 直接从 COS 读 `relay/queue/config.json`，解析出合法 JSON 字典即返回。"""
-    import urllib.parse  # noqa: PLC0415
     full = f"{cos.prefix}/{COS_INBOX_KEY}"
-    url = f"https://{cos.host}/" + urllib.parse.quote(full, safe="/")
+    url = f"https://{cos.host}/" + _url_quote(full, safe="/")
     try:
         req = urllib.request.Request(url, headers={"Authorization": cos.authorization("GET", full),
                                                    "User-Agent": "ark-relay"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            # HTTP 404 表示对象不存在，不是网络瞬态故障，标记后由 _fetch 跳过无意义重试
+            _cos_probe_state.not_found = True
+        _log_inbox.debug("待办：COS 没答应（%s）", exc)
+        if errors is not None:
+            errors.append(f"{COS_DOOR}: {exc}")
+        return None
     except (urllib.error.URLError, OSError, ValueError,
             http.client.HTTPException) as exc:
         _log_inbox.debug("待办：COS 没答应（%s）", exc)

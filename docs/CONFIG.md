@@ -443,8 +443,8 @@ no `.env.example`.
 | `SKLAND_TOKEN` | the 森空岛 login credential. Sanity, banners and investment levels in the daily report all depend on it; when it expires those sections quietly go empty |
 | `WECOM_TOUSER` | who WeCom pushes to, default `@all`. The self-built app channel is unusable because of 60020 ([BACKLOG.md](BACKLOG.md)) |
 | `ARK_LLM_KEY` | the model key for the one plain-language summary sentence at the top of the daily report. **Leaving it unset raises no error**, it just drops that sentence |
-| `ARK_LLM_BASE_URL` | that model's address, default `https://api.deepseek.com` |
-| `ARK_LLM_MODEL` | the model name, default `deepseek-chat` |
+| `ARK_LLM_BASE_URL` | OpenAI-compatible model endpoint URL (empty by default; must be set explicitly alongside `ARK_LLM_KEY` and `ARK_LLM_MODEL`) |
+| `ARK_LLM_MODEL` | the model name (empty by default; no built-in third-party default) |
 | `ARK_MAS_PORT` | AUTO-MAS backend port, default `36163`. The pre-update asks it over HTTP on localhost rather than launching anything. |
 | `ARK_STATE_DIR` | relay state, default `./ark-state` |
 | `ARK_HOME` | the installed relay's data folder (`.env`, state, `relay.log`), default `C:\ProgramData\ark-relay` (`relay/pkg_layout.py` `data_root()`). `relay/app_main.py` sets it to that folder when unset, before anything loads; the watchdog (`packaging/watchdog/ark_watchdog.py`) reads it too. Set it only to move the data folder |
@@ -463,7 +463,7 @@ no `.env.example`.
 | `SERVERCHAN_KEY` | Server酱 |
 | `WECOM_CORPID` / `WECOM_SECRET` / `WECOM_AGENTID` | WeCom self-built app - dies with `60020` whenever the home IP changes |
 | `WECOM_BOT_URL` | WeCom group bot webhook - no trusted-IP list, better fit for a dial-up home line |
-| `COS_SECRET_ID` / `COS_SECRET_KEY` / `COS_BUCKET` / `COS_REGION` | Tencent Cloud COS for evidence bundles. All four or none; bucket in the `name-appid` form, region like `ap-shanghai`. Absent: evidence goes out as WeCom file messages (app, then group robot), gofile last |
+| `COS_SECRET_ID` / `COS_SECRET_KEY` / `COS_BUCKET` / `COS_REGION` | Tencent Cloud COS for evidence bundles and phone state/commands. All four or none; bucket in the `name-appid` form, region like `ap-shanghai`. Absent: evidence goes out as WeCom file messages (app, then group robot) |
 | `ARK_ALERT_PUSH_URL` | where each delivered group alarm is also POSTed as JSON (the same row as COS `alerts/`; `macpush.py`), default `http://100.110.87.36:8931/alert` (the Mac's Tailscale address, acceptance port). Empty turns it off. 3 s timeout; what the Mac does not take waits in `state/mac-push-queue.json` for the next alarm or the next boot |
 | `ARK_LLM_PROVIDER` / `_BASE_URL` / `_KEY` / `_MODEL` | prose only; the report is complete without it |
 
