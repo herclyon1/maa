@@ -1,27 +1,13 @@
-"""Watch MaaFW's live log for MaaEnd: failed gathering routes, task pictures,
-and the MaaEnd hang watchdog.
+"""实时监听 MaaEnd 双目录框架日志（debug/ 与 debug/cpp-algo/debug/）：
+记录未走通的采集路线、驱动任务结束截图、向终末地看门狗提供真实进度与阻塞弹窗计数。
 
-MaaFW's log, `<maaend_dir>/debug/maafw.log`, is written live (AUTO-MAS writes a
-script's records only when all its attempts are over):
-
-    [msg=Tasker.Task.Starting]  {"entry":"AutoCollectSchedule", ...}   attempt begins
-    [msg=Node.Action.Starting]  {"name":"AutoCollectRoute10Failed", ...} a route that did not make it
-    [msg=Tasker.Task.Failed]    {"entry":"AutoCollectSchedule", ...}   attempt ends failed
-
-A failed attempt is logged with the routes it named; nothing is written to the
-master config here. At each attempt's `Tasker.Task.Starting`, route lists an
-older relay version left narrowed are restored (collect_retry.restore_master).
-
-The thread sleeps on a directory-change notification for the debug dir
-(watch.py) and reads only the bytes appended since its last look. It also wakes
-at least every TICK_SECONDS for the MaaEnd watchdog (maaend_watchdog.py), since
-a hung MaaEnd writes nothing. Task start / end lines also feed task_shots.py,
-which takes a desktop picture at each task end on its own thread.
+所有日志行解析均收口至唯一结构化层 `ark_relay.core.maafw_parser`：
+- 协议更新 / 登录认证已失效弹窗检测走 `maafw_parser.ocr_hit_contains`，物理免疫 `[param_.expected=...]` 投毒；
+- 任务/路线事件走 `maafw_parser.parse_event_line`，同时兼容双目录独立轮转与 `.log.gz` 压缩文件。
 """
 from __future__ import annotations
 
 import gzip
-import json
 import logging
 import re
 import threading
@@ -29,72 +15,95 @@ import time
 import zlib
 from pathlib import Path
 
+from ark_relay.core import config, maafw_parser
+
 log = logging.getLogger("ark.collect_watch")
 
-# Blocking Endfield dialogs as MaaFW's OCR logs them (collector_maaend):
-# only counted here when matched in an OCR `"text":"..."` value (never in param_.expected).
-from ark_relay.features.collector_maaend import AGREEMENT_TEXT, LOGGED_OUT_TEXT, ocr_read_has  # noqa: E402 - after the logger, as above
-
-_AGREE_FORMS = (AGREEMENT_TEXT, json.dumps(AGREEMENT_TEXT).strip('"'))
-_LOGOUT_FORMS = (LOGGED_OUT_TEXT, json.dumps(LOGGED_OUT_TEXT).strip('"'))
+# 阻塞终末地的弹窗文案常量（仅通过 maafw_parser 真实 OCR 命中计数，绝不从 param_.expected 误触发）
+from ark_relay.features.collector_maaend import AGREEMENT_TEXT, LOGGED_OUT_TEXT  # noqa: E402 - 日志器之后导入
 
 ENTRY = "AutoCollectSchedule"
+_ROUTE_ACTION_NAME = re.compile(r"(?:__)?AutoCollect((?:Common)?Route\d+|[A-Za-z]+?\d+)Failed")
+_ROUTE_PIPE_NAME = re.compile(r"AutoCollect([A-Za-z]+?\d+)[A-Z][A-Za-z]*")
 _TASK = re.compile(r"\[msg=Tasker\.Task\.(Starting|Completed|Failed)\].*?\"entry\":\"" + ENTRY + r"\"")
 _ROUTE_FAILED = re.compile(
     r"\[msg=Node\.Action\.Starting\].*?\"name\":\"(?:__)?AutoCollect((?:Common)?Route\d+|[A-Za-z]+?\d+)Failed\""
     r"|\[msg=Node\.PipelineNode\.Failed\].*?\"name\":\"AutoCollect([A-Za-z]+?\d+)[A-Z][A-Za-z]*\"")
 _STAMP = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)")
-# Only the dispatcher's own line; the agent client echoes every event once more.
+# 只认 EventDispatcher::notify 本尊，过滤代理进程的同事件回显
 _NOTIFY = "EventDispatcher::notify"
 _PREFILTER = "AutoCollect"
 _TASK_EVENT = "Tasker.Task."
 COALESCE_SECONDS = 2.0
-TICK_SECONDS = 60.0     # longest sleep without a write; the watchdog's clock
+TICK_SECONDS = 60.0     # 无日志写入时的最长休眠周期，也是看门狗的心跳周期
 
 
 class Watcher:
-    """Turns maafw.log lines into route-failure log lines and restores of an old narrowing. File-free for tests: `feed()`."""
+    """消费双目录 maafw.log 增量文本：追踪采集失败路线、弹窗命中与推进时间戳。测试可直接调用 `feed()`。"""
 
     def __init__(self, cfg, notifier, shots=None):
         self.cfg, self.notifier = cfg, notifier
-        self.shots = shots               # task_shots.Shooter: a picture at every task end
-        self.failed: list[str] = []      # caseNames of this attempt, e.g. Route10
+        self.shots = shots               # task_shots.Shooter：每个任务结束时拍一张桌面截图
+        self.failed: list[str] = []      # 本趟没走通的路线代号，例如 Route10
+        # 主目录 <maaend>/debug/maafw.log 的游标状态（保持原属性名兼容既有测试）
         self._offset = 0
         self._tail = ""
-        self._last_mtime = 0.0           # mtime of maafw.log at last poll: guards against re-reading old .bak files on restart
+        self._last_mtime = 0.0
         self._read_baks: set[str] = set()
-        # For the MaaEnd watchdog: complete lines read so far (rotation included)
-        # and the timestamp of the newest one.
+        # 子代理目录 <maaend>/debug/cpp-algo/debug/maafw.log 的独立游标状态
+        self._cpp_offset = 0
+        self._cpp_tail = ""
+        self._cpp_last_mtime = 0.0
+        self._cpp_read_baks: set[str] = set()
+        # 供 MaaEnd 看门狗读取：累计读到的完整行数（双目录轮转均计入）与最新时间戳
         self.lines_seen = 0
         self.last_stamp = ""
-        # For the watchdog's blocking-dialog check: chunks read with each dialog's line in them,
-        # counted since the relay started.
+        # 供看门狗做 #187 阻塞弹窗判定：自中继启动以来真实 OCR 命中次数（物理免疫 param_.expected）
         self.agreement_seen = 0
         self.logout_seen = 0
-        self._shots_broken = False       # the picture queue failed once in this attempt (said once)
+        self._shots_broken = False       # 本趟任务截图排队异常仅告警一次
 
     # ---------------------------------------------------------------- parsing
 
     def feed(self, text: str) -> list[str]:
-        """Consume log text (any number of lines). Returns the notes it logged."""
+        """消费增量日志文本（任意行数），返回本批记录下来的说明。"""
         notes: list[str] = []
         lines = text.splitlines()
-        if any(x in text for x in _AGREE_FORMS) and any(ocr_read_has(ln, _AGREE_FORMS) for ln in lines):
+        # 严格经 maafw_parser 真实 OCR 命中检测（物理丢弃 [param_.expected=...] 配置区）
+        if any(maafw_parser.ocr_hit_contains(ln, (AGREEMENT_TEXT,)) for ln in lines):
             self.agreement_seen += 1
-        if any(x in text for x in _LOGOUT_FORMS) and any(ocr_read_has(ln, _LOGOUT_FORMS) for ln in lines):
+        if any(maafw_parser.ocr_hit_contains(ln, (LOGGED_OUT_TEXT,)) for ln in lines):
             self.logout_seen += 1
         for line in lines:
             if _NOTIFY not in line:
                 continue
             if self.shots is not None and _TASK_EVENT in line:
                 try:
-                    self.shots.on_line(line)    # queues only; never waits on a picture
-                except Exception:  # the watch goes on; the group hears it once per attempt
+                    self.shots.on_line(line)    # 只入队，不阻塞等截图完成
+                except Exception:  # 截图出错不打断日志监听；本趟只报一次
                     if not self._shots_broken:
                         self._shots_broken = True
                         log.warning("任务截图排队出错，这一趟后面的任务截图可能都没有", exc_info=True)
             if _PREFILTER not in line:
                 continue
+            ev = maafw_parser.parse_event_line(line)
+            if ev is not None:
+                name = str(ev.details.get("name") or "")
+                rid = ""
+                if ev.msg == "Node.Action.Starting" and (m := _ROUTE_ACTION_NAME.fullmatch(name)):
+                    rid = m.group(1)
+                elif ev.msg == "Node.PipelineNode.Failed" and (m := _ROUTE_PIPE_NAME.fullmatch(name)):
+                    rid = m.group(1)
+                if rid:
+                    if rid not in self.failed:
+                        self.failed.append(rid)
+                elif (
+                    ev.msg in ("Tasker.Task.Starting", "Tasker.Task.Completed", "Tasker.Task.Failed")
+                    and ev.details.get("entry") == ENTRY
+                ):
+                    notes.extend(self._task_event(ev.msg.rsplit(".", 1)[-1], line))
+                continue
+            # 兼容历史精简测试行（缺少完整 JSON details 时回退正则）
             if m := _ROUTE_FAILED.search(line):
                 rid = m.group(1) or m.group(2)
                 if rid not in self.failed:
@@ -106,8 +115,7 @@ class Watcher:
     def _task_event(self, kind: str, line: str) -> list[str]:
         notes: list[str] = []
         if kind == "Starting":
-            # A new attempt: its config was copied before MaaEnd was launched, so
-            # route lists an older relay version left narrowed can go back now.
+            # 新一趟开始：配置已拷贝完毕，先把旧版本可能留下的收窄路线改回母本
             notes.extend(self._restore())
             self.failed = []
         elif kind == "Failed":
@@ -130,14 +138,40 @@ class Watcher:
             return [back]
         return []
 
-    # ---------------------------------------------------------------- the file
+    # ---------------------------------------------------------------- the files
 
     def log_path(self) -> Path | None:
+        """主框架日志 `<maaend>/debug/maafw.log`。"""
         return Path(self.cfg.maaend_dir) / "debug" / "maafw.log" if self.cfg.maaend_dir else None
 
-    def poll(self) -> list[str]:
-        """Read whatever maafw.log gained since last time; follow a rotation."""
-        p = self.log_path()
+    def cpp_log_path(self) -> Path | None:
+        """子代理框架日志 `<maaend>/debug/cpp-algo/debug/maafw.log`。"""
+        return Path(self.cfg.maaend_dir) / "debug" / "cpp-algo" / "debug" / "maafw.log" if self.cfg.maaend_dir else None
+
+    def _arm_stream(self, p: Path | None, *, cpp: bool = False) -> None:
+        """启动时把游标定位到现有文件末尾，避免把开机前旧日志的弹窗当成本趟事件。"""
+        if p is None:
+            return
+        try:
+            st = p.stat()
+            baks = {
+                q.name
+                for q in [*p.parent.glob("maafw.bak.*.log"), *p.parent.glob("maafw.bak.*.log.gz")]
+                if not q.name.endswith(".tmp")
+            }
+            if cpp:
+                self._cpp_offset = st.st_size
+                self._cpp_last_mtime = st.st_mtime
+                self._cpp_read_baks = baks
+            else:
+                self._offset = st.st_size
+                self._last_mtime = st.st_mtime
+                self._read_baks = baks
+        except OSError:
+            pass
+
+    def _poll_one(self, p: Path | None, *, cpp: bool = False) -> list[str]:
+        """按单个日志流增量读取最新字节，并跟进该目录独立的 `.bak.*.log[.gz]` 轮转。"""
         if p is None:
             return []
         try:
@@ -145,35 +179,49 @@ class Watcher:
             size, mtime = st.st_size, st.st_mtime
         except OSError:
             return []
+        offset = self._cpp_offset if cpp else self._offset
+        last_mtime = self._cpp_last_mtime if cpp else self._last_mtime
+        read_baks = self._cpp_read_baks if cpp else self._read_baks
         notes: list[str] = []
-        if size < self._offset:
-            # MaaFW renamed the file to maafw.bak.<stamp>.log and gzips it to .log.gz;
-            # the last lines of the old one (the Failed nodes and dialog OCR lines) are
-            # still unread there. Only pick a rotated file created since our last read of
-            # maafw.log (never an older run's leftover .log.gz when MaaEnd restarts fresh).
+        if size < offset:
+            # 发现文件变短（MaaFW 已把旧文件轮转成 maafw.bak.<stamp>.log[.gz]）：
+            # 补读旧文件尾巴里还没读完的最后几行（含失败节点与弹窗 OCR），忽略未写完的 .tmp。
             baks = []
             for q in [*p.parent.glob("maafw.bak.*.log"), *p.parent.glob("maafw.bak.*.log.gz")]:
-                if q.name in self._read_baks:
+                if q.name.endswith(".tmp") or q.name in read_baks:
                     continue
                 try:
                     qm = q.stat().st_mtime
                 except OSError:
                     continue
-                if self._last_mtime and qm < self._last_mtime - 2.0:
+                if last_mtime and qm < last_mtime - 2.0:
                     continue
                 baks.append((qm, q))
             if baks:
                 chosen = max(baks)[1]
-                self._read_baks.add(chosen.name)
-                # final: the old file is closed, so its last line is whole even without a
-                # newline - kept as the tail it was dropped by the reset below (audit B-06).
-                notes.extend(self._read_from(chosen, self._offset, final=True))
-            self._offset, self._tail = 0, ""
-        self._last_mtime = mtime
-        notes.extend(self._read_from(p, self._offset, track=True))
+                read_baks.add(chosen.name)
+                notes.extend(self._read_from(chosen, offset, final=True, cpp=cpp))
+            offset = 0
+            if cpp:
+                self._cpp_offset, self._cpp_tail = 0, ""
+            else:
+                self._offset, self._tail = 0, ""
+        if cpp:
+            self._cpp_last_mtime = mtime
+        else:
+            self._last_mtime = mtime
+        notes.extend(self._read_from(p, offset, track=True, cpp=cpp))
         return notes
 
-    def _read_from(self, p: Path, offset: int, *, track: bool = False, final: bool = False) -> list[str]:
+    def poll(self) -> list[str]:
+        """同步拉取主目录 `debug/` 与子代理目录 `debug/cpp-algo/debug/` 的增量日志。"""
+        notes = self._poll_one(self.log_path(), cpp=False)
+        notes.extend(self._poll_one(self.cpp_log_path(), cpp=True))
+        return notes
+
+    def _read_from(
+        self, p: Path, offset: int, *, track: bool = False, final: bool = False, cpp: bool = False
+    ) -> list[str]:
         try:
             opener = gzip.open(p, "rb") if p.suffix == ".gz" else p.open("rb")
             with opener as fh:
@@ -183,7 +231,8 @@ class Watcher:
             return []
         if not data:
             return []
-        text = self._tail + data.decode("utf-8", "replace")
+        prev_tail = self._cpp_tail if cpp else self._tail
+        text = prev_tail + data.decode("utf-8", "replace")
         if final:
             text, rest = text.rstrip("\r\n"), ""
         else:
@@ -192,16 +241,23 @@ class Watcher:
             self.lines_seen += text.count("\n") + 1
             for line in reversed(text.splitlines()):
                 if m := _STAMP.match(line):
-                    self.last_stamp = m.group(1)
+                    stamp = m.group(1)
+                    # 双目录并行写入时只往前推进最新时间戳，不让旧目录时间戳倒退
+                    if stamp > self.last_stamp:
+                        self.last_stamp = stamp
                     break
         if track:
-            self._offset = offset + len(data)
-            self._tail = rest
+            if cpp:
+                self._cpp_offset = offset + len(data)
+                self._cpp_tail = rest
+            else:
+                self._offset = offset + len(data)
+                self._tail = rest
         return self.feed(text)
 
 
 def start(cfg, notifier) -> bool:
-    """Arm the watcher thread. False (and a log line) when there is nothing to watch."""
+    """启动双目录 MaaEnd 日志监听与看门狗线程；未配置目录或目录不存在时返回 False。"""
     from ark_relay.features import task_shots  # noqa: PLC0415
     from ark_relay.core import watch  # noqa: PLC0415
     try:
@@ -221,36 +277,36 @@ def start(cfg, notifier) -> bool:
     except Exception:
         log.warning("任务截图线程起不来，不截图", exc_info=True)
     w = Watcher(cfg, notifier, shots)
-    try:
-        st = w.log_path().stat()
-        w._offset = st.st_size   # start from now, not from the last run
-        w._last_mtime = st.st_mtime
-        w._read_baks = {q.name for q in [*debug.glob("maafw.bak.*.log"), *debug.glob("maafw.bak.*.log.gz")]}
-    except OSError:
-        pass
+    w._arm_stream(w.log_path(), cpp=False)
+    w._arm_stream(w.cpp_log_path(), cpp=True)
     from ark_relay.features import maaend_watchdog  # noqa: PLC0415
     dog = maaend_watchdog.Watchdog(notifier, debug, state_dir=cfg.state_dir)
     wake = threading.Event()
     if not watch.start(debug, wake):
         log.warning("挂不上 MaaEnd debug 目录的变更通知，MaaEnd 卡死看门狗和任务截图不工作")
         return False
+    # Windows 下 watch.start(debug) 已自带子树监听（含 cpp-algo/debug/）；
+    # 非 Windows 平台若子代理日志目录已存在，顺带挂上目录通知，确保双目录变更实时唤醒。
+    cpp_debug = debug / "cpp-algo" / "debug"
+    if not config.IS_WINDOWS and cpp_debug.is_dir():
+        watch.start(cpp_debug, wake)
 
     def run() -> None:
         while True:
             if wake.wait(timeout=TICK_SECONDS):
                 wake.clear()
-                time.sleep(COALESCE_SECONDS)     # MaaFW writes thousands of lines a second
+                time.sleep(COALESCE_SECONDS)     # MaaFW 每秒写数千行，合并 2 秒再批量读
             try:
                 w.poll()
             except Exception:
                 log.exception("盯采集日志出错，继续")
-            # Separate guard: a watchdog fault must not stop the log reading.
+            # 独立异常保护：看门狗异常绝不能停掉日志读取
             try:
                 dog.tick(w.lines_seen, w.last_stamp, w.agreement_seen, w.logout_seen)
             except Exception:
                 log.exception("MaaEnd 卡死看门狗出错，继续")
 
     threading.Thread(target=run, name="collect-watch", daemon=True).start()
-    log.info("已挂上 MaaEnd 日志监听：记下没走通的采集路线；MaaEnd 卡死就结束它%s",
+    log.info("已挂上 MaaEnd 双目录日志监听：记下没走通的采集路线；MaaEnd 卡死就结束它%s",
              "；每个任务结束截一张桌面" if shots is not None else "")
     return True

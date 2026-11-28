@@ -40,7 +40,29 @@ _HAN = re.compile(r"[\u4e00-\u9fff]")
 _LATIN = re.compile(r"[A-Za-z]")
 # str.format ({}, {0}, {name}, {name:>3}), printf (%s, %d, %(name)s) and Qt's %1 .. %99.
 _HOLE = re.compile(r"\{[^{}]*\}|%\(\w+\)[sdfr]|%[sdfr]|%\d{1,2}")
-_LINE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d[,.]\d+ +[A-Z]+ +\S+ +[^\s:]+:)(.*)$")
+_LINE = re.compile(
+    r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d[,.]\d+ +(DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL) +\S+ +[^\s:]+:)(.*)$"
+)
+# OCR 原文转储与堆栈/异常行特征：禁止将其中任何中文状态词洗成英文成功标记
+_OCR_RAW_LINE = re.compile(r"Box\(|整屏读到|原文[:：]|boss_string is \[|\bocr(?:_result)?\s*[:=(]", re.I)
+_TB_OR_EXC_LINE = re.compile(
+    r"^(?:\s+|Traceback \(most recent call last\):|[A-Za-z_][\w.]*(?:Error|Exception|Warning|Exit|Interrupt)\b(?::|\s*$))"
+)
+_STATUS_EN_PROTECTED = (
+    "Daily Task Completed",
+    "Daily task completed, start teleport to farm",
+    "weekly garden already completed",
+    "Garden task completed; limit reached",
+    "enter combat",
+    "farm echo",
+    "nightmare nest: combat detected",
+    "Captured echo during combat",
+    "opened gray_book_boss",
+    "start walk_to_treasure",
+    "used all stamina",
+    "not enough stamina",
+    "teleport_to_boss prepared as",
+)
 _CONCAT_END = (" ", ":", "：")
 
 
@@ -229,9 +251,13 @@ def tables(okww_dir: Path | None = None) -> Tables:
     return t
 
 
+def _is_protected_status_en(text: str) -> bool:
+    """判断翻译后的英文文案是否属于任务成功/进度/体力耗尽状态词，严禁出现在 ERROR/CRITICAL 改写结果中。"""
+    return any(tok in text for tok in _STATUS_EN_PROTECTED)
+
+
 def normalize(text: str, okww_dir: Path | None = None) -> str:
-    """`text` with every OK-WW log line whose whole message is a catalog translation turned back
-    into its source; every other line exactly as it was."""
+    """按日志行把 OK-WW 词表整句译文还原成上游英文原文；严禁把报错/堆栈/OCR 原文行洗成成功状态。"""
     if not _HAN.search(text):
         return text
     t = tables(okww_dir)
@@ -241,11 +267,15 @@ def normalize(text: str, okww_dir: Path | None = None) -> str:
     for line in text.splitlines(keepends=True):
         body = line.rstrip("\r\n")
         m = _LINE.match(body)
-        if m and _HAN.search(m.group(2)):
-            new = t.message(m.group(2))
-            if new is not None and new != m.group(2):
-                line = m.group(1) + new + line[len(body):]
-                changed = True
+        if m and _HAN.search(m.group(3)):
+            level, msg = m.group(2), m.group(3)
+            if not _OCR_RAW_LINE.search(msg) and "Traceback (most recent call last):" not in msg:
+                new = t.message(msg)
+                if new is not None and new != msg:
+                    # 严禁在 ERROR / CRITICAL / WARNING 行上把中文状态词洗绿成英文完成/进度标记
+                    if level in ("INFO", "DEBUG") or not _is_protected_status_en(new):
+                        line = m.group(1) + new + line[len(body):]
+                        changed = True
         out.append(line)
     return "".join(out) if changed else text
 
@@ -436,22 +466,31 @@ SATISFIED = "satisfied"
 RETRY = "retry"
 
 
-_OKWW_ZH_TO_EN = (
+# 任务状态/完成/进度类中英对照表：仅允许作用于 INFO/DEBUG 级真实任务消息（绝不触碰 ERROR/CRITICAL/堆栈/OCR 原文）
+_OKWW_STATUS_PREFIX = (
     ("每日任务已完成，开始传送并刷取", "Daily task completed, start teleport to farm "),
+    ("进入战斗，控物状态：", "enter combat "),
+    ("梦魇巢穴无法到达，跳过本次：", "nightmare nest unreachable, skip this run: "),
+    ("首领传送准备结果：", "teleport_to_boss prepared as "),
+)
+_OKWW_STATUS_EXACT = (
     ("每日任务已完成", "Daily Task Completed"),
     ("每周乐园任务已完成", "weekly garden already completed"),
-    ("Garden task completed; limit reached", "乐园任务完成, 已达到上限"),
-    ("进入战斗，控物状态：", "enter combat "),
+    ("乐园任务完成, 已达到上限", "Garden task completed; limit reached"),
     ("重新传送后行走搜索声骸成功", "farm echo walk find true after re-teleport"),
     ("行走搜索声骸成功", "farm echo walk find true"),
     ("梦魇巢穴：拾取后检测到战斗", "nightmare nest: combat detected after pick"),
-    ("梦魇巢穴无法到达，跳过本次：", "nightmare nest unreachable, skip this run: "),
+    ("战斗中已吸收声骸，跳过搜索。", "Captured echo during combat, skipping search."),
     ("战斗中已吸收声骸", "Captured echo during combat"),
     ("已打开残象探寻", "opened gray_book_boss"),
     ("开始走向奖励", "start walk_to_treasure"),
     ("体力已用尽", "used all stamina"),
     ("体力不足", "not enough stamina"),
-    ("首领传送准备结果：", "teleport_to_boss prepared as "),
+)
+_OKWW_STATUS_EXACT_MAP = dict(_OKWW_STATUS_EXACT)
+
+# 上游报错文案中英对照表（仅用于把中文报错名统一成规范英文报错名，绝不含任何完成/进度洗绿词）
+_OKWW_ERROR_ZH_TO_EN = (
     ("梦魇巢穴任务失败", "NightmareNestTask Failed"),
     ("无法领取先约电台奖励", "can not battle pass"),
     ("请在大世界并在队伍中开始", "Please start in game world and in team"),
@@ -466,22 +505,101 @@ _OKWW_ZH_TO_EN = (
     ("当前游戏或模拟器不支持选择的截图方式!", "Selected capture method is not supported by the game or your system!"),
 )
 
+# 合并总表（保留模块级符号供外部检索；已修复原第 443 行「乐园任务完成」反向条目）
+_OKWW_ZH_TO_EN = _OKWW_STATUS_PREFIX + _OKWW_STATUS_EXACT + _OKWW_ERROR_ZH_TO_EN
+
+# 标准 OK-WW 日志行：<ts> <LEVEL> <thread> [<logger>:]<msg>（兼容测试中省略 <logger>: 的形式）
+_OKWW_STRUCT_LINE = re.compile(
+    r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d[,.]\d+ +)(DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL)( +\S+ +(?:[^\s:]+:)?)(.*)$"
+)
+# 无时间戳但带任务/模块前缀的精简测试行（如 DailyTask:每日任务已完成；严禁匹配 RuntimeError: ...）
+_OKWW_BARE_TASK_LINE = re.compile(
+    r"^((?:[A-Za-z][A-Za-z0-9_]*Task|CombatCheck|BaseCombatTask|TaskExecutor|start_controller|ok):)(.*)$"
+)
+
+
+def _normalize_error_msg(msg: str) -> str:
+    """仅把已知上游中文报错短语归一为规范英文报错短语（绝不改写任何任务完成/体力/进度词，也不改写堆栈正文）。"""
+    if not msg or not _HAN.search(msg):
+        return msg
+    head, sep, tail = msg.partition("Traceback (most recent call last):")
+    out = head
+    for zh, en in _OKWW_ERROR_ZH_TO_EN:
+        if zh in out:
+            out = out.replace(zh, en)
+    return out + sep + tail
+
+
+def _normalize_status_msg(msg: str) -> str:
+    """仅对 INFO/DEBUG 级真实任务消息做整句/前缀中→英归一（不碰 OCR 原文与异常堆栈）。"""
+    if not msg or not _HAN.search(msg):
+        return msg
+    if _OCR_RAW_LINE.search(msg) or "Traceback (most recent call last):" in msg:
+        return msg
+    stripped = msg.rstrip()
+    trail = msg[len(stripped):]
+    if hit := _OKWW_STATUS_EXACT_MAP.get(stripped):
+        return hit + trail
+    for zh, en in _OKWW_STATUS_PREFIX:
+        if stripped.startswith(zh):
+            return en + stripped[len(zh):] + trail
+    if stripped.startswith("info_set 错误 "):
+        err_part = stripped[len("info_set 错误 "):]
+        return "info_set 错误 " + _normalize_error_msg(err_part) + trail
+    return _normalize_error_msg(msg)
+
+
+def _normalize_okww_line(line: str) -> str:
+    """按日志行结构化归一化单行 OK-WW 日志：
+    - 堆栈/异常行/缩进代码帧/无日志头裸文本：原样保留，0 改写；
+    - INFO/DEBUG 级真实任务消息（非 OCR 原文、非 Traceback）：先由词表处理，再走状态消息整句/前缀归一；
+    - ERROR/CRITICAL/WARNING 行：严禁改写任何成功/完成/体力/进度状态词，仅对纯报错文案做报错侧归一。
+    """
+    body = line.rstrip("\r\n")
+    eol = line[len(body):]
+    if not body or not _HAN.search(body) or _TB_OR_EXC_LINE.match(body):
+        return line
+    if m := _OKWW_STRUCT_LINE.match(body):
+        prefix = m.group(1) + m.group(2) + m.group(3)
+        level = m.group(2)
+        msg = m.group(4)
+        if level in ("INFO", "DEBUG"):
+            new_msg = _normalize_status_msg(msg)
+        elif not _OCR_RAW_LINE.search(msg):
+            # ERROR / CRITICAL / WARNING：仅做纯报错短语归一，绝对不触碰任何完成/进度/体力状态词
+            new_msg = _normalize_error_msg(msg)
+        else:
+            new_msg = msg
+        return (prefix + new_msg + eol) if new_msg != msg else line
+    if m := _OKWW_BARE_TASK_LINE.match(body):
+        new_msg = _normalize_status_msg(m.group(2))
+        return (m.group(1) + new_msg + eol) if new_msg != m.group(2) else line
+    return line
+
 
 def normalize_okww_log(text: str) -> str:
-    """Restore zh_CN OK-WW log lines to their canonical upstream strings.
+    """按日志行结构化把 zh_CN OK-WW 日志还原为规范上游英文消息，彻底杜绝全文替换洗绿报错。
 
-    First every whole message the machine's own catalogs translate (okww_i18n: OK-WW's ok.po and
-    ok-script's zh_CN.ts), so an upgrade that translates more strings needs no change here; then
-    the hand-written pairs above, for what the catalogs do not hold (pieces of longer messages,
-    strings from elsewhere). A catalog that cannot be read leaves the text to the pairs alone, and
-    a line neither turns back keeps failing its check, which is pushed as before."""
+    1. 优先用本机 OK-WW 词表（ok.po / zh_CN.ts）按整句安全还原（ERROR/CRITICAL 同样防洗绿）；
+    2. 再逐行按 `<ts> <LEVEL> <thread> <logger>:<msg>` 解析：严禁改写 ERROR/CRITICAL/Traceback/
+       异常堆栈/OCR 原文中的任何状态词，仅对 INFO/DEBUG 真实任务消息做中→英规范化。
+    """
+    if not text or not _HAN.search(text):
+        return text
     try:
         text = normalize(text)
-    except Exception:  # see above: the pairs still apply and unmatched lines still alarm
+    except Exception:  # 词表读不出时照常走手写结构化行级对照表
         log.warning("OK-WW 翻译表读不出来，只用手写对照表", exc_info=True)
-    for zh, en in _OKWW_ZH_TO_EN:
-        text = text.replace(zh, en)
-    return text
+    if not _HAN.search(text):
+        return text
+    out: list[str] = []
+    changed = False
+    for line in text.splitlines(keepends=True):
+        new_line = _normalize_okww_line(line)
+        if new_line != line:
+            changed = True
+        out.append(new_line)
+    return "".join(out) if changed else text
 
 
 # Lines that mean a nest fight happened. Opening the book, teleporting and reading
@@ -1824,7 +1942,7 @@ def _okww_say(task: str, msg: str, exc: str, text: str = "", at: "int | None" = 
     """Turn (task, raw message, exception name) into one plain-language
     sentence. When it cannot be translated, say so outright -- never be vague.
     """
-    msg = normalize_okww_log(msg)
+    msg = _normalize_error_msg(msg)
     task_zh = _OKWW_TASK_ZH.get(task)
     if text and _kicked_before(text, at):
         # The overlay saw 「账号在别处登录」 just before this error: that is why the step failed.
@@ -1840,9 +1958,9 @@ def _okww_say(task: str, msg: str, exc: str, text: str = "", at: "int | None" = 
         # 只抓到最外层「Daily Task exception stopped」时，无论 task 是否登记中文名，一律先拆壳找真错：
         # 优先取上游自己写的 `info_set 错误`，缺失时再回退本段 Traceback 末行异常正文 tb_msg；
         # 递归时保留原异常名 exc 与日志定位 text/at（由 _unwrapped 防止二次递归），不丢「（等了 N 秒）」。
-        err = normalize_okww_log((okww_info(text).get("error") or "").strip()) if text else ""
+        err = _normalize_error_msg((okww_info(text).get("error") or "").strip()) if text else ""
         if not err or _OKWW_WRAPPER in err:
-            err = normalize_okww_log((tb_msg or "").strip())
+            err = _normalize_error_msg((tb_msg or "").strip())
         if err and _OKWW_WRAPPER not in err:
             return _okww_say(task, err, exc, text=text, at=at, _unwrapped=True)
         if task_zh is not None:
@@ -2277,9 +2395,11 @@ def _okww_steps(text: str, entries: int) -> list[str]:
             steps.append("周本（进了本，没打起来，没领到奖励）")
         else:
             steps.append("周本（没进本，一次没打）")
-    # GardenTask logs 「乐园任务完成, 已达到上限」 when the week is already done and
-    # right after finishing it; DailyTask logs 「weekly garden already completed」.
-    if "weekly garden already completed" in text or "乐园任务完成" in text:
+    # GardenTask logs 「乐园任务完成, 已达到上限」 / 「Garden task completed; limit reached」
+    # when the week is already done and right after finishing it; DailyTask logs 「weekly garden already completed」.
+    if ("weekly garden already completed" in text
+            or "Garden task completed; limit reached" in text
+            or "乐园任务完成" in text):
         steps.append("周常乐园（本周已完成）")
     elif "GardenTask:" in text:
         # Ran, but no 「乐园任务完成」: the counter read alone does not show it done

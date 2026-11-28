@@ -231,6 +231,14 @@ _TAIL_BYTES = 300_000
 _OLDER_FILES = 2
 
 
+def _is_progress_line(line: str) -> bool:
+    """判断单行 OK-WW 日志是否属于刷声骸真实进展行（支持 zh_CN/英文双语，免疫 ERROR 堆栈误算进展）。"""
+    from ark_relay.features import outcome  # noqa: PLC0415 - avoids an import cycle
+    # 含中文字符时先走安全行级中→英归一化（ERROR/堆栈/OCR 原文不会被洗成进展词）
+    norm = outcome.normalize_okww_log(line) if not line.isascii() else line
+    return any(k in norm for k in PROGRESS)
+
+
 def _line_time(line: str) -> "datetime | None":
     """The timestamp an OK-WW log line starts with (「2026-09-07 10:06:52,779 INFO …」)."""
     try:
@@ -307,7 +315,7 @@ def quiet_minutes(now: datetime | None = None, since: "datetime | None" = None) 
             if at is None:
                 continue
             first = at if first is None or at < first else first
-            if any(k in line for k in PROGRESS) and (last is None or at > last):
+            if _is_progress_line(line) and (last is None or at > last):
                 last = at
         if last is not None or size > _TAIL_BYTES:
             break
@@ -330,7 +338,7 @@ def progress_since(started: "datetime | None") -> "int | None":
     lines = _lines_since(started)
     if lines is None:
         return None
-    return sum(1 for _at, line in lines if any(k in line for k in PROGRESS))
+    return sum(1 for _at, line in lines if _is_progress_line(line))
 
 
 def _lines_since(started: "datetime | None", only: str = "") -> "list[tuple[datetime, str]] | None":

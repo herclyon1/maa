@@ -36,7 +36,8 @@ log = logging.getLogger("ark.activity")
 
 SCRIPT = "OK-WW"
 LABEL = "每日活跃满 100"          # outcome.daily_reward_checks
-_STAMINA_OUT = re.compile(r"not enough to continue|used all stamina")
+# 兼容英文原句及 zh_CN 归一化后的体力耗尽信号（体力已用尽 -> used all stamina，体力不足 -> not enough stamina）
+_STAMINA_OUT = re.compile(r"not enough to continue|used all stamina|not enough stamina")
 _POINTS = re.compile(r"今天活跃 (\d+) 分")
 MAX_TRIES = 3
 RETRY_GAP_S = 300
@@ -91,7 +92,12 @@ def next_queue_time(automas_dir, after: datetime) -> "datetime | None":
 def morning(eng, rec, text: str, checks: list) -> None:
     """Turn a waveplate-short 「每日活跃满 100」 into 「晚班补」 and book the top-up (see above)."""
     i = next((k for k, c in enumerate(checks) if c.label == LABEL and not c.ok), None)
-    if i is None or not _STAMINA_OUT.search(text):
+    if i is None:
+        return
+    # 先走安全行级中→英归一化，支持纯中文 zh_CN 日志里的「体力已用尽」/「体力不足」（同时免疫 ERROR 堆栈洗绿）
+    from ark_relay.features import outcome  # noqa: PLC0415
+    norm_text = outcome.normalize_okww_log(text)
+    if not _STAMINA_OUT.search(norm_text):
         return
     from ark_relay.features.handle import run_day  # noqa: PLC0415
     day = run_day(rec)

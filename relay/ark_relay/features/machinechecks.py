@@ -2292,7 +2292,7 @@ def _at(line: str) -> "datetime | None":
 def _c30(ctx):
     if not _script(ctx, "MaaEnd") or not _unattended(ctx):
         return None
-    from ark_relay.core import ledger as core  # noqa: PLC0415
+    from ark_relay.core import ledger as core, maafw_parser  # noqa: PLC0415
     text = ctx.get("log_text") or ""
     fails = cm.claim_failures(text)
     if not fails:
@@ -2301,8 +2301,37 @@ def _c30(ctx):
     rec = ctx["rec"]
     causes = raw.get("maaend_fail_causes") or {}
     claim = raw.get("maaend_claim_lines") or {}
-    notices = [x for x in (text + "\n" + cm.maafw_text(ctx.get("maaend_dir"))).splitlines()
-               if cm._END_STORAGE_FULL in x]
+    # 按本趟真实领奖失败窗口 [t0, t1] 走唯一结构化 OCR 命中查询，
+    # 彻底替代无时间窗全盘裸扫，物理免疫 [param_.expected=["仓储空间已满"]] 投毒。
+    bounds = [t for _, ck, fl in fails for t in (_at(ck), _at(fl)) if t is not None]
+    if bounds:
+        t0 = min(bounds)
+        t1 = max(bounds) + timedelta(seconds=cm._STORAGE_FULL_AFTER_S)
+    else:
+        t0 = getattr(rec, "started", None)
+        fin = getattr(rec, "finished", None)
+        t1 = (fin + timedelta(seconds=cm._STORAGE_FULL_AFTER_S)) if fin is not None else None
+    fw_hits = (
+        [
+            h.line
+            for h in maafw_parser.find_ocr_hits(
+                ctx.get("maaend_dir"),
+                (cm._END_STORAGE_FULL,),
+                t0=t0,
+                t1=t1,
+                include_gz=True,
+                dedup=False,
+            )
+        ]
+        if ctx.get("maaend_dir")
+        else []
+    )
+    run_notices = [
+        x
+        for x in text.splitlines()
+        if cm._END_STORAGE_FULL in x and not cm._is_fw_log_line(x)
+    ]
+    notices = run_notices + fw_hits
     _, body = core.format_failure(rec, texts.known_cause(causes))
     out = []
     for name, click, failed in fails:

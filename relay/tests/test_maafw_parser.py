@@ -1,0 +1,679 @@
+"""Batch 3B 全套回归与对抗测试：
+1. maafw_parser 唯一结构化事件/OCR 解析层（免疫 param_.expected 投毒、双目录/毫秒名/.tmp/.gz/双进程去重）；
+2. collector_maaend + machinechecks #30 同源漏洞堵死（时间窗 + 结构化 OCR 命中）；
+3. outcome.py 行级中英归一化（废除全文 str.replace 洗绿、修复反向条目、保留 #213 拆壳）+ echofarm/activity zh_CN；
+4. handle.py 收紧 MAAEND_NOTHING_TO_RUN 整段存根判定；
+5. collect_watch + maaend_watchdog 双目录与抗活锁（go-service 缺席但日志推进 0 误杀、停滞才杀、保留 #187）；
+6. maa_start_watchdog 三信号联合判断（陌生热更新节点 / AUTO-MAS app.log / winproc 模拟器 I/O 增量）；
+7. scripts/windows/smoke.py AST 导入图与 scripts/windows/run-probe.py SQLite history.db + JSON 回退。
+"""
+from __future__ import annotations
+
+# ruff: noqa: PLC0415
+import contextlib
+from datetime import datetime, timedelta
+import gzip
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import sys
+import types
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _parts import check, fx_dir, run_parts, tmpdir
+
+ROOT = Path(__file__).resolve().parents[2]
+RELAY = ROOT / "relay"
+sys.path.insert(0, str(RELAY))
+
+
+def _load_script(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# ---------------------------------------------------------------------------
+# 1. maafw_parser 结构化事件/OCR 解析、投毒免疫、双目录与轮转去重 + #30
+# ---------------------------------------------------------------------------
+
+def _part_maafw_parser_and_poison_immunity():
+    from ark_relay.core import maafw_parser as mp
+    from ark_relay.core.config import RunRecord, SERVER_TZ
+    from ark_relay.features import collector_maaend as cm, machinechecks as mc_runs
+
+    print("[1.1 param_.expected 投毒免疫（仓储空间已满 / 登录认证已失效 / 协议更新）]")
+    poison_ocr = (
+        '[2026-11-28 09:32:10.123][DBG][Px6464][Tx100][OCRer.cpp][L90][MaaNS::VisionNS::OCRer::analyze] '
+        'CheckNotice [cache_=null] [all_results_=[{"box":[10,10,50,20],"score":0.99,"text":"正常战斗中"}]] '
+        '[filtered_results_=[]] [best_result_=null] [cost=20ms] '
+        '[param_.expected=["仓储空间已满","登录认证已失效","请您仔细阅读并同意以下协议"]]'
+    )
+    check("ocr_hit_texts 物理丢弃 param_.expected 只返真实识别文本", mp.ocr_hit_texts(poison_ocr), ["正常战斗中"])
+    check("投毒行不含仓储空间已满", mp.ocr_hit_contains(poison_ocr, "仓储空间已满"), False)
+    check("投毒行不含登录认证已失效", mp.ocr_hit_contains(poison_ocr, "登录认证已失效"), False)
+    check("投毒行不含协议更新", mp.ocr_hit_contains(poison_ocr, cm.AGREEMENT_TEXT), False)
+
+    # 真实 OCR 命中（含原始 UTF-8 与 \uXXXX 转义）
+    real_ocr = (
+        '[2026-11-28 09:33:11.456][DBG][Px6464][Tx100][OCRer.cpp][L90][MaaNS::VisionNS::OCRer::analyze] '
+        'CheckBag [all_results_=[{"box":[10,10,90,20],"score":0.99,"text":"因仓储空间已满，部分物品未能完全领取"}]] '
+        '[param_.expected=["获得道具"]]'
+    )
+    escaped_logout = (
+        '[2026-11-28 09:34:12.789][DBG][Px6464][Tx100][OCRer.cpp][L90] '
+        '[all_results_=[{"text":"' + json.dumps("登录认证已失效，请重新登录").strip('"') + '"}]] '
+        '[param_.expected=[]]'
+    )
+    check("真实 OCR 命中仓储空间已满", mp.ocr_hit_contains(real_ocr, "仓储空间已满"), True)
+    check("JSON \\uXXXX 转义命中登录认证已失效", mp.ocr_hit_contains(escaped_logout, "登录认证已失效"), True)
+
+    # 结构化事件行 parse_event_line（同时跳过事件内的 param/expected 规则配置区）
+    ev_poison = (
+        '[2026-11-28 09:35:00.250][INF][Px6464][Tx200][Utils/EventDispatcher.hpp][L77]'
+        '[MaaNS::EventDispatcher::notify] !!!OnEventNotify!!! [handle=true] '
+        '[msg=Node.Recognition.Succeeded] '
+        '[details={"name":"CheckDialog","param":{"expected":["仓储空间已满","登录认证已失效"]},'
+        '"reco_detail":{"all":[{"text":"常规界面"}]}}]'
+    )
+    ev = mp.parse_event_line(ev_poison)
+    check("parse_event_line 正确解出 msg/handle/pid/notify",
+          (ev is not None and ev.msg, ev is not None and ev.handle,
+           ev is not None and ev.pid, ev is not None and ev.is_notify),
+          ("Node.Recognition.Succeeded", "true", 6464, True))
+    check("事件 JSON 中 param.expected 被物理跳过，仅抽 reco_detail.all.text",
+          mp.ocr_hit_texts(ev_poison), ["常规界面"])
+    check("事件 JSON 规则投毒不命中", mp.ocr_hit_contains(ev_poison, ("仓储空间已满", "登录认证已失效")), False)
+
+    print("[1.2 双目录 debug/ + cpp-algo/debug/ + .93 毫秒名 + .tmp + .gz + 双进程回显去重]")
+    check("bak_time 兼容不补零毫秒 .93 = 93 ms",
+          mp.bak_time("maafw.bak.2026.11.20-09.40.02.93.log.gz"),
+          datetime(2026, 11, 20, 9, 40, 2, 93000))
+    check("bak_time 忽略 .tmp", mp.bak_time("maafw.bak.2026.11.20-09.40.02.93.log.gz.tmp"), None)
+
+    end_dir = tmpdir("mp-dual-")
+    dbg = end_dir / "debug"
+    cpp_dbg = dbg / "cpp-algo" / "debug"
+    cpp_dbg.mkdir(parents=True)
+
+    # 主目录：同一轮转同时有 .log 与 .log.gz（应只读 .log 一次）+ 未写完 .tmp（应忽略）+ 活跃 maafw.log
+    rot_line = (
+        '[2026-11-28 09:31:00.100][DBG][Px1001][Tx1][OCRer.cpp] '
+        '[all_results_=[{"text":"因仓储空间已满，无法领取"}]] [param_.expected=[]]\n'
+    )
+    (dbg / "maafw.bak.2026.11.28-09.32.00.93.log").write_text(rot_line, encoding="utf-8")
+    (dbg / "maafw.bak.2026.11.28-09.32.00.93.log.gz").write_bytes(gzip.compress(rot_line.encode("utf-8")))
+    (dbg / "maafw.bak.2026.11.28-09.32.00.93.log.gz.tmp").write_bytes(b"corrupt half-written")
+    # 活跃主日志：含投毒行 + 双进程回显事件行（Px1001）
+    ev_main = (
+        '[2026-11-28 09:33:05.100][INF][Px1001][Tx1][Utils/EventDispatcher.hpp][L77]'
+        '[MaaNS::EventDispatcher::notify] !!!OnEventNotify!!! [handle=true] '
+        '[msg=Tasker.Task.Starting] [details={"entry":"AutoCollectSchedule","task_id":1}]\n'
+    )
+    ev_echo = (
+        '[2026-11-28 09:33:05.900][INF][Px2002][Tx9][Utils/EventDispatcher.hpp][L77]'
+        '[MaaNS::EventDispatcher::notify] !!!OnEventNotify!!! [handle=true] '
+        '[msg=Tasker.Task.Starting] [details={"entry":"AutoCollectSchedule","task_id":1}]\n'
+    )
+    (dbg / "maafw.log").write_text(poison_ocr + "\n" + ev_main, encoding="utf-8")
+    # cpp-algo/debug/：独立 .log.gz（含协议更新 OCR）+ 活跃 maafw.log（含双进程回显与更新的事件时间戳）
+    cpp_gz_line = (
+        '[2026-11-28 09:31:30.200][DBG][Px2002][Tx9][OCRer.cpp] '
+        '[all_results_=[{"text":"请您仔细阅读并同意以下协议。"}]] [param_.expected=[]]\n'
+    )
+    (cpp_dbg / "maafw.bak.2026.11.28-09.32.10.50.log.gz").write_bytes(gzip.compress(cpp_gz_line.encode("utf-8")))
+    ev_cpp_new = (
+        '[2026-11-28 09:36:12.400][INF][Px2002][Tx9][Utils/EventDispatcher.hpp][L77]'
+        '[MaaNS::EventDispatcher::notify] !!!OnEventNotify!!! [handle=true] '
+        '[msg=Node.PipelineNode.Succeeded] [details={"name":"AutoCollectRoute1","task_id":1}]\n'
+    )
+    (cpp_dbg / "maafw.log").write_text(ev_echo + ev_cpp_new, encoding="utf-8")
+
+    files = mp.fw_files(end_dir, datetime(2026, 11, 28, 9, 30), datetime(2026, 11, 28, 9, 37))
+    names = [f.name for f in files]
+    check("同次轮转 .log 与 .log.gz 只保留纯文本 .log 一次", sum("09.32.00.93" in n for n in names), 1)
+    check("自动忽略 .tmp 临时文件", any(n.endswith(".tmp") for n in names), False)
+    check("同步覆盖 cpp-algo/debug .log.gz", any("09.32.10.50.log.gz" in n for n in names), True)
+
+    dedup_lines = list(mp.iter_fw_lines(end_dir, datetime(2026, 11, 28, 9, 33), datetime(2026, 11, 28, 9, 34), dedup=True))
+    check("双进程 0.8s 回显事件去重为 1 条",
+          sum("AutoCollectSchedule" in ln for ln in dedup_lines), 1)
+
+    hits_bag = mp.find_ocr_hits(end_dir, "仓储空间已满", datetime(2026, 11, 28, 9, 30), datetime(2026, 11, 28, 9, 37))
+    check("find_ocr_hits 仅命中真实仓储已满 1 条（不重复读 .gz、不受 param_.expected 投毒）", len(hits_bag), 1)
+    hits_agr = mp.find_ocr_hits(end_dir, cm.AGREEMENT_TEXT, datetime(2026, 11, 28, 9, 30), datetime(2026, 11, 28, 9, 37))
+    check("find_ocr_hits 命中 cpp-algo/debug/.log.gz 里的协议更新", len(hits_agr), 1)
+    check("latest_progress_stamp 跨双目录取到最新事件时间戳", mp.latest_progress_stamp(end_dir), "2026-11-28 09:36:12.400")
+
+    print("[1.3 堵死 collector_maaend + machinechecks #30 同源漏洞（投毒 + 跨时间窗）]")
+    poison_dir = tmpdir("mp-c30-")
+    (poison_dir / "debug").mkdir()
+    # 写入：昨天真满包行（窗口外）+ 今天同秒 param_.expected 投毒行（规则定义非真实命中）
+    old_real = (
+        '[2026-11-27 09:53:40.000][DBG][Px1][Tx1][OCRer.cpp] '
+        '[all_results_=[{"text":"因仓储空间已满，部分物品未能完全领取"}]] [param_.expected=[]]\n'
+    )
+    today_poison = (
+        '[2026-11-28 09:53:40.000][DBG][Px1][Tx1][OCRer.cpp] '
+        '[all_results_=[{"text":"确认领取"}]] [param_.expected=["仓储空间已满"]]\n'
+    )
+    (poison_dir / "debug" / "maafw.log").write_text(old_real + today_poison, encoding="utf-8")
+
+    run_log = (
+        "[2026-11-28 09:50:00.000] 任务开始: 🎱基质刷取\n"
+        "[2026-11-28 09:53:13.000] 👆点击确认领取按钮\n"
+        "[2026-11-28 09:53:38.000] 任务失败: 🎱基质刷取\n"
+    )
+    lp = poison_dir / "run.log"
+    lp.write_text(run_log, encoding="utf-8")
+    parsed = cm.parse_maaend_log(lp, poison_dir)
+    check("投毒 + 昨日旧行不误判为今天背包满了", parsed.get("maaend_fail_causes"), None)
+    check("未满包时仍附带原始失败日志", bool((parsed.get("maaend_claim_lines") or {}).get("基质刷取")), True)
+
+    rec = RunRecord(
+        run_id="2026-11-28/endfield/MaaEnd-05-50-00",
+        script="MaaEnd",
+        user="endfield",
+        started=datetime(2026, 11, 28, 9, 50, 0, tzinfo=SERVER_TZ),
+        finished=datetime(2026, 11, 28, 9, 53, 38, tzinfo=SERVER_TZ),
+        ok=False,
+        failed_tasks=["基质刷取"],
+        raw=parsed,
+    )
+    res30 = mc_runs._c30({"rec": rec, "raw": parsed, "log_text": run_log, "maaend_dir": str(poison_dir)})
+    check("#30 走时间窗 + 结构化 OCR：免疫昨日真行与今日 param_.expected 投毒，判 PASS 带原始日志",
+          (res30 is not None and res30.status, "原始日志" in (res30.evidence if res30 else "")),
+          ("PASS", True))
+
+
+# ---------------------------------------------------------------------------
+# 2. outcome.py 防洗绿 + 反向条目修复 + echofarm / activity zh_CN 统一
+# ---------------------------------------------------------------------------
+
+def _part_outcome_echofarm_activity_zh():
+    from ark_relay.core.config import SERVER_TZ
+    from ark_relay.features import activity, echofarm, outcome, weeklyboss
+
+    print("[2.1 outcome.py ERROR/CRITICAL/Traceback/OCR 堆栈内嵌状态词 → 0 洗绿]")
+    real_cat = tmpdir("okww-cat-")
+    (real_cat / outcome.PO_REL).parent.mkdir(parents=True)
+    shutil.copy(fx_dir(Path(__file__), "fixtures") / "okww-i18n" / "ok-v3.7.19.po", real_cat / outcome.PO_REL)
+    old_env = os.environ.get("ARK_OKWW_DIR")
+    os.environ["ARK_OKWW_DIR"] = str(real_cat)
+    try:
+        err_stack = (
+            "2026-11-28 09:20:00,000 ERROR TaskExecutor DailyTask:每日任务已完成\n"
+            "2026-11-28 09:20:01,000 CRITICAL TaskExecutor TacetTask:体力已用尽\n"
+            "2026-11-28 09:20:02,000 ERROR TaskExecutor DailyTask:崩溃时包含「每日任务已完成」与「体力已用尽」 Traceback (most recent call last):\n"
+            "  File \"DailyTask.py\", line 88, in run\n"
+            "    assert msg == '每日任务已完成'\n"
+            "RuntimeError: 每日任务已完成 / 体力已用尽 / 体力不足\n"
+            "2026-11-28 09:20:03,000 INFO TaskExecutor DailyTask:ocr_result [Box(每日任务已完成), Box(体力已用尽)]\n"
+            "2026-11-28 09:20:04,000 INFO TaskExecutor FarmEchoTask:整屏读到 [每日任务已完成_1.00, 体力已用尽_1.00]\n"
+        )
+        norm = outcome.normalize_okww_log(err_stack)
+        check("ERROR/CRITICAL/Traceback/OCR 中 0 处被洗成 Daily Task Completed",
+              "Daily Task Completed" in norm, False)
+        check("ERROR/CRITICAL/Traceback/OCR 中 0 处被洗成 used all stamina",
+              "used all stamina" in norm, False)
+        check("ERROR/CRITICAL/Traceback/OCR 中 0 处被洗成 not enough stamina",
+              "not enough stamina" in norm, False)
+        check("原始报错文本完好保留", ("RuntimeError: 每日任务已完成 / 体力已用尽 / 体力不足" in norm), True)
+
+        # 修复第 443 行反向条目：中文「乐园任务完成, 已达到上限」-> 英文，且 _okww_steps 照常识别完成
+        garden_zh = "2026-11-28 09:25:00,000 INFO TaskExecutor GardenTask:乐园任务完成, 已达到上限\n"
+        garden_norm = outcome.normalize_okww_log(garden_zh)
+        check("修复第 443 行反向条目：乐园任务完成 -> Garden task completed; limit reached",
+              "Garden task completed; limit reached" in garden_norm, True)
+        check("_okww_steps 识别归一化后的周常乐园完成",
+              outcome._okww_steps(garden_norm, 0), ["周常乐园（本周已完成）"])
+
+        # 保留 #213 拆壳与已知/未知报错白话告警
+        tb_213 = (
+            "2026-11-28 09:21:00,000 ERROR TaskExecutor TaskExecutor:📅 每日任务异常停止 Traceback (most recent call last):\n"
+            '  File "D:\\ark\\okww\\src\\task\\ForgeryTask.py", line 102, in run\n'
+            "RuntimeError: wait condition failed while walking\n"
+        )
+        check("#213 拆壳与走位超时翻译完好保留",
+              outcome._okww_error(tb_213), "凝素领域：进场走位时等不到进入战斗（超时）")
+    finally:
+        if old_env is None:
+            os.environ.pop("ARK_OKWW_DIR", None)
+        else:
+            os.environ["ARK_OKWW_DIR"] = old_env
+
+    print("[2.2 echofarm 纯中文 zh_CN 日志正常识别进度，免疫 ERROR 假进度]")
+    ef_dir = tmpdir("ef-zh-")
+    ef_log = ef_dir / "ok-script.log"
+    ef_log.write_text(
+        "2026-11-28 23:00:00,000 INFO TaskExecutor FarmEchoTask:首领传送准备结果：True\n"
+        "2026-11-28 23:01:00,000 INFO TaskExecutor FarmEchoTask:进入战斗，控物状态：True\n"
+        "2026-11-28 23:02:00,000 INFO TaskExecutor FarmEchoTask:行走搜索声骸成功\n"
+        "2026-11-28 23:03:00,000 INFO TaskExecutor FarmEchoTask:重新传送后行走搜索声骸成功\n"
+        "2026-11-28 23:10:00,000 ERROR TaskExecutor FarmEchoTask:崩溃：进入战斗，控物状态：True 行走搜索声骸成功\n",
+        encoding="utf-8",
+    )
+    orig_log = weeklyboss._okww_log
+    weeklyboss._okww_log = lambda: ef_log
+    try:
+        t_start = datetime(2026, 11, 28, 22, 55, 0, tzinfo=SERVER_TZ)
+        t_now = datetime(2026, 11, 28, 23, 11, 0, tzinfo=SERVER_TZ)
+        cnt = echofarm.progress_since(t_start)
+        qm = echofarm.quiet_minutes(now=t_now, since=t_start)
+    finally:
+        weeklyboss._okww_log = orig_log
+    check("zh_CN 4 条真实进度行全部计入，第 5 条 ERROR 假进度不计入", cnt, 4)
+    check("quiet_minutes 从 23:03（最后真实进展）算起为 8 分钟，而非 23:10 ERROR 行",
+          qm is not None and 7.9 <= qm <= 8.1, True)
+
+    print("[2.3 activity.morning 支持 zh_CN 体力已用尽 / 体力不足，拒绝 ERROR 洗绿触发]")
+    automas = tmpdir("act-zh-")
+    (automas / "config").mkdir()
+    (automas / "config" / "QueueConfig.json").write_text(json.dumps({
+        "instances": [{"uid": "q1"}],
+        "q1": {
+            "Info": {"Name": "Evening", "TimeEnabled": True},
+            "SubConfigsInfo": {
+                "TimeSet": {"t1": {"Info": {"Enabled": True, "Time": "21:30"}}},
+                "QueueItem": {"i1": {"Info": {"ScriptId": "s1"}}},
+            },
+        },
+    }), encoding="utf-8")
+
+    def _run_morning(log_text: str):
+        sd = tmpdir("act-sd-")
+        group = []
+        eng = types.SimpleNamespace(
+            cfg=types.SimpleNamespace(state_dir=sd, automas_dir=automas),
+            notifier=types.SimpleNamespace(send_group=lambda t, b: (group.append((t, b)), [])[1]),
+        )
+        rec = types.SimpleNamespace(
+            script="OK-WW",
+            run_id="OK-WW-05-20-00",
+            started=datetime(2026, 11, 28, 9, 20, tzinfo=SERVER_TZ),
+            finished=datetime(2026, 11, 28, 9, 30, tzinfo=SERVER_TZ),
+        )
+        checks = [outcome.Check(activity.LABEL, False, "今天活跃 80 分，未满 100")]
+        activity.morning(eng, rec, log_text, checks)
+        return checks[0].ok, bool(activity.read(sd, "2026-11-28")), len(group)
+
+    ok_used, booked_used, pushed_used = _run_morning(
+        "2026-11-28 09:28:00,000 INFO TaskExecutor TacetTask:体力已用尽\n"
+    )
+    check("zh_CN 体力已用尽 -> 正常记晚班补", (ok_used, booked_used, pushed_used), (True, True, 1))
+    ok_short, booked_short, pushed_short = _run_morning(
+        "2026-11-28 09:28:00,000 INFO TaskExecutor DomainTask:体力不足\n"
+    )
+    check("zh_CN 体力不足 -> 正常记晚班补", (ok_short, booked_short, pushed_short), (True, True, 1))
+    ok_err, booked_err, pushed_err = _run_morning(
+        "2026-11-28 09:28:00,000 ERROR TaskExecutor TacetTask:体力已用尽\n"
+        "RuntimeError: 体力不足\n"
+    )
+    check("ERROR / Traceback 中夹带体力已用尽 -> 绝不误记晚班补",
+          (ok_err, booked_err, pushed_err), (False, False, 0))
+
+
+# ---------------------------------------------------------------------------
+# 3. handle.py 收紧 MAAEND_NOTHING_TO_RUN 整段存根判定
+# ---------------------------------------------------------------------------
+
+def _part_handle_nothing_to_run_stub():
+    from ark_relay.core.config import RunRecord, SERVER_TZ
+    from ark_relay.features import handle
+
+    print("[3. handle.py 严格整段存根判定：真实跑了一半夹带「没有可执行任务」绝不跳过核对]")
+    td = tmpdir("handle-stub-")
+    eng = types.SimpleNamespace(cfg=types.SimpleNamespace(maaend_dir=td, automas_dir=td, maa_dir=td))
+
+    def _verify(name: str, text: str):
+        lp = td / f"{name}.log"
+        lp.write_text(text, encoding="utf-8")
+        rec = RunRecord(
+            run_id=f"2026-11-28/endfield/{name}",
+            script="MaaEnd",
+            user="endfield",
+            started=datetime(2026, 11, 28, 9, 30, 0, tzinfo=SERVER_TZ),
+            finished=datetime(2026, 11, 28, 9, 35, 0, tzinfo=SERVER_TZ),
+            ok=True,
+            log_path=lp,
+        )
+        return handle._verify_outcome(eng, rec)
+
+    check("纯收尾存根 -> 跳过核对 (None)",
+          _verify("pure_stub", "MaaEnd 没有可执行任务，请检查任务配置, 无日志记录\n"), None)
+    check("带阶段前缀的单行存根 -> 跳过核对 (None)",
+          _verify("stage_stub", "[自动采集] MaaEnd 没有可执行任务，请检查任务配置, 无日志记录\n"), None)
+
+    half_run = (
+        "[2026-11-28 09:30:01.000] 任务开始: 🎁赠送干员礼物\n"
+        "[2026-11-28 09:30:20.000] 任务失败: 🎁赠送干员礼物\n"
+        "[2026-11-28 09:30:21.000] 提示：没有可执行任务\n"
+    )
+    res_half = _verify("half_run", half_run)
+    check("真实跑了一半夹带「没有可执行任务」-> 绝不跳过核对，照常报出没干成",
+          res_half is not None and "没干成" in res_half, True)
+
+    err_one_line = "[2026-11-28 09:30:21.000] ERROR: 没有可执行任务导致流程异常中断\n"
+    check("单行带时间戳报错夹带该词 -> 绝不跳过核对",
+          handle._is_maaend_nothing_to_run_stub(err_one_line), False)
+
+
+# ---------------------------------------------------------------------------
+# 4. collect_watch + maaend_watchdog 双目录、投毒免疫与抗活锁
+# ---------------------------------------------------------------------------
+
+def _part_maaend_watchdog_antilivelock():
+    from ark_relay.core import texts
+    from ark_relay.features import collect_watch, maaend_watchdog
+
+    print("[4.1 collect_watch 双目录监听 + param_.expected 投毒 0 触发]")
+    root = tmpdir("cw-dual-")
+    dbg = root / "debug"
+    cpp_dbg = dbg / "cpp-algo" / "debug"
+    cpp_dbg.mkdir(parents=True)
+    cfg = types.SimpleNamespace(maaend_dir=str(root), state_dir=root / "state")
+    w = collect_watch.Watcher(cfg, types.SimpleNamespace(send=lambda *a, **k: []))
+
+    # 写入规则配置投毒行到主目录：绝不增加 agreement_seen / logout_seen
+    (dbg / "maafw.log").write_text(
+        '[2026-11-28 09:32:00.000][DBG][Px1][Tx1][OCRer.cpp] '
+        '[all_results_=[{"text":"游戏大厅"}]] '
+        '[param_.expected=["登录认证已失效","请您仔细阅读并同意以下协议"]]\n',
+        encoding="utf-8",
+    )
+    w.poll()
+    check("param_.expected 投毒不触发 agreement_seen / logout_seen",
+          (w.agreement_seen, w.logout_seen, w.lines_seen), (0, 0, 1))
+
+    # 真实协议更新仅写在 debug/cpp-algo/debug/maafw.log 中：双目录监听必须准确抓到！
+    (cpp_dbg / "maafw.log").write_text(
+        '[2026-11-28 09:34:28.100][DBG][Px2][Tx2][OCRer.cpp] '
+        '[all_results_=[{"text":"请您仔细阅读并同意以下协议。"}]] [param_.expected=[]]\n',
+        encoding="utf-8",
+    )
+    w.poll()
+    check("cpp-algo/debug 里的真实协议更新弹窗被准确捕获且更新最新时间戳",
+          (w.agreement_seen, w.last_stamp), (1, "2026-11-28 09:34:28"))
+
+    print("[4.2 maaend_watchdog: go-service.exe 缺席但日志推进 -> 0 误杀；停滞 -> 准确介入]")
+    RUNNING = {"tasks": [{"task_info": [{"name": "MaaEnd", "status": "运行"}]}]}
+    PROCS_NO_GO = [("MaaEnd.exe", 21260), ("cpp-algo.exe", 21940), ("Endfield.exe", 18800)]
+    agent = str(root / "agent")
+    paths = {21940: os.path.join(agent, "cpp-algo.exe")}
+
+    t = [1000.0]
+    killed: list[tuple[int, str]] = []
+    sent: list[str] = []
+    dog = maaend_watchdog.Watchdog(
+        types.SimpleNamespace(send=lambda title, body="", **kw: sent.append(title) or []),
+        dbg,
+        clock=lambda: t[0],
+        snapshot=lambda: RUNNING,
+        processes=lambda: list(PROCS_NO_GO),
+        kill=lambda pid, img: (killed.append((pid, img)), (True, ""))[1],
+        plugin_paths=lambda: paths,
+        active=True,
+    )
+    lines = 0
+    # 模拟上游改名/按需启停 go-service.exe：持续运行 20 分钟但 maafw.log 每分钟都有新行推进
+    for i in range(20):
+        t[0] += 60
+        lines += 15
+        dog.tick(lines, f"2026-11-28 09:{10 + i:02d}:00")
+    check("go-service.exe 缺席 20 分钟但日志持续推进 -> 0 误杀、0 报警", (killed, sent), ([], []))
+
+    # 此时日志完全停滞：60 秒首次确认停滞 + 60 秒二次确认 -> 精准介入（绝不杀 Endfield.exe）
+    t[0] += 60
+    dog.tick(lines, "2026-11-28 09:29:00")
+    check("刚停滞 60 秒首次确认不急杀", killed, [])
+    t[0] += 60
+    dog.tick(lines, "2026-11-28 09:29:00")
+    check("go-service.exe 缺席且日志持续停滞 -> 准确杀 MaaEnd.exe 与 cpp-algo.exe，不碰 Endfield.exe",
+          (killed, sent),
+          ([(21260, "MaaEnd.exe"), (21940, "cpp-algo.exe")], [texts.MAAEND_STUCK_KILLED]))
+
+
+# ---------------------------------------------------------------------------
+# 5. maa_start_watchdog 三信号热更新抗误杀 + 真冻屏精准介入
+# ---------------------------------------------------------------------------
+
+def _part_maa_start_watchdog_3signals():
+    from ark_relay.core import texts, winproc
+    from ark_relay.features import maa_start_watchdog as msw
+
+    T0 = datetime(2026, 11, 28, 9, 0, 0)
+    PID = 16328
+    SNAP = {"tasks": [{"task_info": [{"name": "MAA", "status": "运行"}]}]}
+    PROCS = [("MAA.exe", PID), ("dnplayer.exe", 9000), ("Ld9BoxHeadless.exe", 9001)]
+
+    def _ln(at: datetime, body: str) -> bytes:
+        return f"[{at:%Y-%m-%d %H:%M:%S}.123][INF][Px{PID}][Tx1] {body}\n".encode("utf-8")
+
+    def _chain(kind: str) -> str:
+        return f'Assistant::append_callback | {kind} {{"taskchain":"StartUp","taskid":1}}'
+
+    def _sub(task: str) -> str:
+        return f'Assistant::append_callback | SubTaskStart {{"details":{{"task":"{task}"}},"taskchain":"StartUp"}}'
+
+    print("[5.1 陌生节点名热更新（非硬编码两节点）-> 15 分钟 0 误杀]")
+    d1 = tmpdir("msw-node-")
+    (d1 / "debug").mkdir()
+    asst1 = d1 / "debug" / "asst.log"
+    asst1.write_bytes(_ln(T0, _chain("TaskChainStart")))
+    now1 = [T0]
+    kills1 = []
+    dog1 = msw.Watchdog(
+        types.SimpleNamespace(send=lambda *a, **k: []),
+        d1,
+        now=lambda: now1[0],
+        snapshot=lambda: SNAP,
+        processes=lambda: PROCS,
+        kill=lambda pid, img: (kills1.append((pid, img)), (True, ""))[1],
+        active=True,
+        emu_io=lambda: (winproc.ProcState.GONE, 0),
+    )
+    for m in range(1, 16):
+        cur = T0 + timedelta(minutes=m)
+        with asst1.open("ab") as fh:
+            fh.write(_ln(cur - timedelta(seconds=10), _sub("GameStartDownloadHotfixV99")))
+        now1[0] = cur
+        dog1.tick()
+    check("陌生节点名持续推进 15 分钟 -> 0 误杀", kills1, [])
+
+    print("[5.2 无节点推进但模拟器 I/O 持续增长（下载热更新）-> 12 分钟 0 误杀；停滞后 5 分钟真冻屏精准介入]")
+    d2 = tmpdir("msw-io-")
+    (d2 / "debug").mkdir()
+    (d2 / "debug" / "asst.log").write_bytes(_ln(T0, _chain("TaskChainStart")))
+    now2 = [T0]
+    io_bytes = [10_000_000]
+    kills2 = []
+    dog2 = msw.Watchdog(
+        types.SimpleNamespace(send=lambda *a, **k: []),
+        d2,
+        now=lambda: now2[0],
+        snapshot=lambda: SNAP,
+        processes=lambda: PROCS,
+        kill=lambda pid, img: (kills2.append((pid, img)), (True, ""))[1],
+        active=True,
+        emu_io=lambda: (winproc.ProcState.ALIVE, io_bytes[0]),
+    )
+    dog2.tick()  # t=0 建立基线
+    for m in range(1, 13):
+        now2[0] = T0 + timedelta(minutes=m)
+        io_bytes[0] += 2 * 1024 * 1024  # 每分钟下载 2 MB
+        dog2.tick()
+    check("模拟器 I/O 持续增长 12 分钟 -> 判定正在下载热更新，0 误杀", kills2, [])
+
+    # 随后模拟真正 ANR 冻屏：零节点推进、I/O 仅 4 KB 零星抖动（低于阈值）持续 5 分钟 -> 必须准确介入
+    for m in range(13, 17):
+        now2[0] = T0 + timedelta(minutes=m)
+        io_bytes[0] += 4 * 1024
+        dog2.tick()
+    check("冻屏 4 分钟还不介入", kills2, [])
+    now2[0] = T0 + timedelta(minutes=17)
+    res2 = dog2.tick()
+    check("零节点推进 + 零有效 I/O 增长满 5 分钟 -> 精准介入结束 MAA.exe",
+          (res2, kills2), (texts.MAA_START_STUCK_KILLED, [(PID, "MAA.exe")]))
+
+    print("[5.3 AUTO-MAS app.log 热更新信号 -> 容忍期拉长至 15 分钟]")
+    d3 = tmpdir("msw-mas-")
+    (d3 / "debug").mkdir()
+    (d3 / "debug" / "asst.log").write_bytes(_ln(T0, _chain("TaskChainStart")))
+    mas3 = tmpdir("mas-hot-")
+    (mas3 / "debug").mkdir()
+    (mas3 / "debug" / "app.log").write_text(
+        "2026-11-28 08:59:50.100 | INFO | MAA 自动代理 | 检测到待下载的游戏资源热更新，等待下载完成\n",
+        encoding="utf-8",
+    )
+    now3 = [T0 + timedelta(minutes=8)]
+    kills3 = []
+    dog3 = msw.Watchdog(
+        types.SimpleNamespace(send=lambda *a, **k: []),
+        d3,
+        now=lambda: now3[0],
+        snapshot=lambda: SNAP,
+        processes=lambda: PROCS,
+        kill=lambda pid, img: (kills3.append((pid, img)), (True, ""))[1],
+        active=True,
+        automas_dir=mas3,
+        emu_io=lambda: (winproc.ProcState.ALIVE, 5_000_000),
+    )
+    check("检测到 AUTO-MAS 热更新信号：静默 8 分钟不误杀", (dog3.tick(), kills3), (None, []))
+    now3[0] = T0 + timedelta(minutes=16)
+    check("超过 15 分钟且全程零进展零 I/O：仍能兜底介入",
+          (dog3.tick(), kills3), (texts.MAA_START_STUCK_KILLED, [(PID, "MAA.exe")]))
+
+
+# ---------------------------------------------------------------------------
+# 6. smoke.py AST 导入图追踪 + run-probe.py SQLite history.db / JSON 回退
+# ---------------------------------------------------------------------------
+
+def _part_smoke_ast_and_runprobe_db():
+    print("[6.1 scripts/windows/smoke.py AST 导入图追踪子包、相对导入与传递依赖]")
+    smoke = _load_script("smoke_ast_test", ROOT / "scripts" / "windows" / "smoke.py")
+    tree = tmpdir("smoke-tree-")
+    (tree / "ark_relay" / "core").mkdir(parents=True)
+    (tree / "ark_relay" / "features").mkdir(parents=True)
+    (tree / "ark_relay" / "__init__.py").write_text("", encoding="utf-8")
+    (tree / "ark_relay" / "core" / "__init__.py").write_text("", encoding="utf-8")
+    (tree / "ark_relay" / "features" / "__init__.py").write_text("", encoding="utf-8")
+    (tree / "ark_relay" / "core" / "alpha.py").write_text("X = 1\n", encoding="utf-8")
+    # 各种导入写法：同包相对、跨子包相对、绝对子包、多行括号、间接传递
+    (tree / "ark_relay" / "core" / "rel_sib.py").write_text("from . import alpha\n", encoding="utf-8")
+    (tree / "ark_relay" / "features" / "rel_up.py").write_text(
+        "from ..core import (\n    alpha,\n)\n", encoding="utf-8"
+    )
+    (tree / "ark_relay" / "features" / "abs_sub.py").write_text(
+        "import ark_relay.core.alpha as a\n", encoding="utf-8"
+    )
+    (tree / "ark_relay" / "features" / "from_sym.py").write_text(
+        "from ark_relay.core.alpha import X\n", encoding="utf-8"
+    )
+    (tree / "ark_relay" / "features" / "transitive.py").write_text(
+        "from . import abs_sub\n", encoding="utf-8"
+    )
+    (tree / "ark_relay" / "features" / "unrelated.py").write_text("Y = 2\n", encoding="utf-8")
+
+    mods = sorted(
+        p.relative_to(tree).with_suffix("").as_posix().replace("/", ".")
+        for p in (tree / "ark_relay").rglob("*.py")
+        if p.name != "__init__.py"
+    )
+    picked = smoke.select_modules(tree, mods, {"ark_relay/core/alpha.py"})
+    check("AST 完整抓出直接、相对、跨子包与传递导入方，不漏子包也不误拉无关模块",
+          picked,
+          [
+              "ark_relay.core.alpha",
+              "ark_relay.core.rel_sib",
+              "ark_relay.features.abs_sub",
+              "ark_relay.features.from_sym",
+              "ark_relay.features.rel_up",
+              "ark_relay.features.transitive",
+          ])
+    # 语法损坏的模块也必须强制进入冒烟清单
+    (tree / "ark_relay" / "features" / "broken.py").write_text("def oops(:\n", encoding="utf-8")
+    mods2 = sorted([*mods, "ark_relay.features.broken"])
+    picked2 = smoke.select_modules(tree, mods2, {"ark_relay/core/alpha.py"})
+    check("含 SyntaxError 的模块强制纳入冒烟以便暴露真实报错", "ark_relay.features.broken" in picked2, True)
+
+    print("[6.2 scripts/windows/run-probe.py 优先读 SQLite data/history.db（UTC+4 对齐），缺表/无库回退 JSON]")
+    probe = _load_script("run_probe_db_test", ROOT / "scripts" / "windows" / "run-probe.py")
+    mas = tmpdir("probe-mas-")
+    hist = mas / "history"
+    data = mas / "data"
+    hist.mkdir()
+    data.mkdir()
+    db = data / "history.db"
+    con = sqlite3.connect(db)
+    con.execute(
+        "CREATE TABLE records (id TEXT, timestamp REAL, time TEXT, date TEXT, "
+        "username TEXT, script_name TEXT, message TEXT, data TEXT, log_path TEXT)"
+    )
+    con.executemany(
+        "INSERT INTO records VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            ("r1", 100.0, "2026-11-28T05:00:10", "2026-11-28", "arknights", "MAA", "Success!", "{}", ""),
+            ("r2", 200.0, "2026-11-28T05:30:00", "2026-11-28", "endfield", "MaaEnd", "[更新] Success!", "{}", ""),
+            ("r3", 300.0, "2026-11-28T05:35:00", "2026-11-28", "endfield", "MaaEnd", "[日常] Success!", "{}", ""),
+            ("r4", 400.0, "2026-11-28T05:50:00", "2026-11-28", "wuwa", "OK-WW", "Success!", "{}", ""),
+            # UTC+8 凌晨 02:15（东四区为前一天 2026-11-27 22:15），date 留空验证 UTC+4 自动对齐
+            ("r5", 50.0, "2026-11-28T02:15:00+08:00", "", "arknights", "MAA", "Success!", "{}", ""),
+        ],
+    )
+    con.commit()
+    con.close()
+
+    def _run_probe(day: str) -> dict[str, tuple[str, str, str, str]]:
+        probe.HISTORY = str(hist)
+        buf = io.StringIO()
+        saved_argv = list(sys.argv)
+        sys.argv = ["run-probe.py", day]
+        try:
+            with contextlib.redirect_stdout(buf):
+                probe.main()
+        finally:
+            sys.argv = saved_argv
+        out = {}
+        for ln in buf.getvalue().splitlines():
+            tag, stem, kind, ok, res = ln.split("|", 4)
+            out[stem] = (tag, kind, ok, json.loads(res))
+        return out
+
+    rows28 = _run_probe("2026-11-28")
+    check("history.db 读出今日 4 条（含 MAA/MaaEnd 更新/MaaEnd 日常/OK-WW）", len(rows28), 4)
+    check("MaaEnd [更新] Success! 判 UPD", rows28.get("MaaEnd-05-30-00"), ("UPD", "MaaEnd", "1", "[更新] Success!"))
+    check("MaaEnd [日常] Success! 判 REC ok=1", rows28.get("MaaEnd-05-35-00"), ("REC", "MaaEnd", "1", "[日常] Success!"))
+    check("OK-WW 判 REC ok=1", rows28.get("OK-WW-05-50-00"), ("REC", "OK-WW", "1", "Success!"))
+    rows27 = _run_probe("2026-11-27")
+    check("UTC+8 02:15 按东四区营业日归入前一天 2026-11-27 且 stem 为 22-15-00",
+          rows27.get("MAA-22-15-00"), ("REC", "MAA", "1", "Success!"))
+
+    # 缺 records 表时无缝回退旧 JSON 目录
+    db.unlink()
+    con_empty = sqlite3.connect(db)
+    con_empty.execute("CREATE TABLE other_table (k TEXT)")
+    con_empty.commit()
+    con_empty.close()
+    jdir = hist / "2026-11-28" / "wuwa"
+    jdir.mkdir(parents=True)
+    (jdir / "OK-WW-05-55-00.json").write_text(json.dumps({"general_result": "Success!"}), encoding="utf-8")
+    rows_fb = _run_probe("2026-11-28")
+    check("history.db 缺 records 表时无缝回退旧 JSON 目录",
+          rows_fb.get("OK-WW-05-55-00"), ("REC", "OK-WW", "1", "Success!"))
+
+
+if __name__ == "__main__":
+    sys.exit(run_parts([
+        _part_maafw_parser_and_poison_immunity,
+        _part_outcome_echofarm_activity_zh,
+        _part_handle_nothing_to_run_stub,
+        _part_maaend_watchdog_antilivelock,
+        _part_maa_start_watchdog_3signals,
+        _part_smoke_ast_and_runprobe_db,
+    ]))

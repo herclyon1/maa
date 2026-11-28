@@ -37,6 +37,7 @@ Shared parts live in `ark_relay/core/`, feature modules live flat in `ark_relay/
 | `notify.py` | 企业微信机器人与 Server酱通知发送、路由分流及短时网络截断重试 |
 | `desktop.py` | 桌面会话截图、WinRT 本地 OCR 读屏与 Python 宿主程序查询 |
 | `winproc.py` | Win32 原生 fail-closed 程序枚举、按名/PID 终止与 I/O 字节统计（基于 `psutil`，零 `tasklist`/`taskkill`/WMI COM） |
+| `maafw_parser.py` | MaaFramework `maafw.log` 唯一结构化事件与真实 OCR 命中解析层（物理隔离 `param_.` 配置区、双目录与 `.bak`/`.gz`/`.tmp` 去重） |
 | `skland.py` | 森空岛客户端与终末地角色练度读取 |
 | `texts.py` | 全部群通知与日报固定文案、报错原因大白话翻译 |
 | `watch.py` | 目录变更原生通知（Windows ctypes / macOS kqueue） |

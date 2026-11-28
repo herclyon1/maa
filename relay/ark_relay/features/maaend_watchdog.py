@@ -35,9 +35,10 @@ MAAEND_EXE = "maaend.exe"
 GO_SERVICE = "go-service.exe"
 PLUGINS = (GO_SERVICE, "cpp-algo.exe")   # both live in <maaend>\agent\, started ~16 s after MaaEnd
 STALL_SECONDS = 10 * 60
-PLUGIN_GRACE_SECONDS = 3 * 60      # plugins are not up yet in MaaEnd's first seconds
-GONE_CONFIRM_SECONDS = 60
-CHECK_EVERY_SECONDS = 30           # MaaFW wakes the thread every ~2 s; tasklist need not follow
+PLUGIN_GRACE_SECONDS = 3 * 60      # 启动前 3 分钟插件可能尚未拉起，不判失踪
+GONE_CONFIRM_SECONDS = 60          # 插件缺席且日志停滞持续确认时长（秒）
+PLUGIN_GONE_STALL_SECONDS = 60     # 插件缺席时要求框架日志同步停滞至少 60 秒才判异常（绝不盲杀健康推进中的进程）
+CHECK_EVERY_SECONDS = 30           # MaaFW 每 ~2 秒唤醒线程一次，看门狗每 30 秒核一次进程表即可
 # After taskkill said 「成功」, how long MaaEnd's PID is given to leave the process
 # list before the machine check of the kill (#31) calls it still there; 「成功」
 # alone is not taken as MaaEnd gone. Looked at on the next checks
@@ -141,14 +142,16 @@ class Watchdog:
         self.active = config.IS_WINDOWS if active is None else active
         now = clock()
         self._lines: "int | None" = None
-        self._progress_at = now         # last time maafw.log gained a line (or MaaEnd was not running)
+        self._last_stamp = ""           # 最新读到的框架日志时间戳（与行数共同作为推进信号）
+        self._progress_at = now         # 最近一次框架日志推进（或 MaaEnd 不在运行）的时刻
         self._last_check = float("-inf")
         self._pid: "int | None" = None
         self._pid_seen_at = now
         self._gone_since: "float | None" = None
-        self._crash = ""                # first crash line of the current MaaEnd's plugin
+        self._crash = ""                # 当前 MaaEnd 的插件 stderr 首次崩溃行
         self._handled: set[int] = set()
-        self._pid_lines: "int | None" = None   # lines_seen baseline for the current MaaEnd PID
+        self._pid_lines: "int | None" = None   # 当前 MaaEnd PID 的行数基线
+        self._pid_stamp = ""                   # 当前 MaaEnd PID 首次见到时的日志时间戳基线
         # lines_seen at the immediately preceding 30 s check ONLY when that check cleanly
         # observed no running MaaEnd (WAITING/DONE or no MaaEnd.exe); None initially, while
         # a PID is running, or after snap/processes returned None so a new PID can never
@@ -168,9 +171,54 @@ class Watchdog:
 
     # ---------------------------------------------------------------- the loop
 
+    def _saw_progress_for_pid(self) -> bool:
+        """当前 MaaEnd PID 启动以来是否真实读到过框架日志推进（避免在盲区下误杀）。"""
+        return (
+            self._lines != self._pid_lines
+            or (bool(self._last_stamp) and self._last_stamp > self._pid_stamp)
+        )
+
+    def _judge_hang_reason(self, pid: int, procs, now: float, last_stamp: str) -> "tuple[str | None, bool]":
+        """综合崩溃日志、插件缺席+日志停滞、阻塞弹窗与 10 分钟静默判定是否真卡死。
+
+        返回 `(reason, blind_triggered)`：
+        - 彻底废除「满 3 分钟不见 go-service.exe 即盲杀」：只要框架日志持续推进，绝不误杀；
+        - 仅当 `go-service.exe` 缺席 **且** 框架日志已停滞达到阈值（真实卡死/活锁）时才处置；
+        - 100% 保留 #187 协议更新与登录认证已失效弹窗提前结束逻辑。
+        """
+        if self._crash:
+            m = _CODE.search(self._crash)
+            return texts.maaend_crash_reason(m.group(1) if m else ""), False
+
+        quiet_s = now - max(self._progress_at, self._pid_seen_at)
+        has_progress = self._saw_progress_for_pid()
+        go_absent = (
+            now - self._pid_seen_at >= PLUGIN_GRACE_SECONDS
+            and not any(n.lower() == GO_SERVICE for n, _ in procs)
+        )
+        if go_absent and quiet_s >= PLUGIN_GONE_STALL_SECONDS:
+            if self._gone_since is None:
+                self._gone_since = now
+            elif now - self._gone_since >= GONE_CONFIRM_SECONDS:
+                return texts.maaend_plugin_gone_reason(int(now - self._gone_since)), False
+        else:
+            # 只要 go-service.exe 在跑，或框架日志仍在正常推进，就重置失踪计时器，绝不误杀
+            self._gone_since = None
+
+        if self._dialog_held("logout"):
+            return texts.maaend_logged_out_reason(), False
+        if self._dialog_held("agreement"):
+            return texts.maaend_agreement_reason(), False
+
+        if quiet_s >= STALL_SECONDS:
+            if not has_progress:
+                # 这一趟一行日志都没读到：可能是目录变了或权限问题，只报读不到，绝不盲杀
+                return None, True
+            return texts.maaend_stall_reason(int(quiet_s // 60), last_stamp[11:19] if last_stamp else ""), False
+        return None, False
+
     def tick(self, lines_seen: int, last_stamp: str, agreement_seen: int = 0, logout_seen: int = 0) -> "str | None":
-        """One look. `lines_seen` / `last_stamp` / `agreement_seen` / `logout_seen` come from
-        collect_watch.Watcher. Returns the title sent."""
+        """单次巡检：`lines_seen` / `last_stamp` / `agreement_seen` / `logout_seen` 来自 collect_watch.Watcher。"""
         if not self.active:
             return None
         now = self.clock()
@@ -178,8 +226,11 @@ class Watchdog:
             if count > self._dialog_counts[kind]:
                 self._dialog_sightings[kind].append(now)
             self._dialog_counts[kind] = count
-        if lines_seen != self._lines:
-            self._lines, self._progress_at = lines_seen, now
+        if lines_seen != self._lines or (last_stamp and last_stamp > self._last_stamp):
+            self._lines = lines_seen
+            if last_stamp and last_stamp > self._last_stamp:
+                self._last_stamp = last_stamp
+            self._progress_at = now
         if now - self._last_check < CHECK_EVERY_SECONDS:
             return None
         # What was read since the previous look belongs to whichever MaaEnd runs now when none
@@ -192,7 +243,7 @@ class Watchdog:
         snap = self.snapshot()
         if snap is None:
             self._checked_lines = None
-            return None                 # cannot tell what AUTO-MAS is doing: never kill blind
+            return None                 # 读不到 AUTO-MAS 快照：绝不盲杀
         if not _maaend_running(snap):
             # Waiting or done: the 10 minutes start over once it is 「运行」 again.
             self._progress_at, self._gone_since = now, None
@@ -205,8 +256,7 @@ class Watchdog:
             return None
         pid = next((p for n, p in procs if n.lower() == MAAEND_EXE), None)
         if pid is None:
-            # Forget it: Windows reuses PIDs, and a later MaaEnd that drew the same
-            # number must get its own clocks and its own handled / blind marks.
+            # Windows 会复用 PID，进程消失后清空状态，防止新进程继承旧计数
             self._pid, self._gone_since = None, None
             self._checked_lines = lines_seen
             self._handled.clear()
@@ -214,27 +264,17 @@ class Watchdog:
             self._dialog_reset(now, drop_all=True)
             return None
         if pid != self._pid:
-            # A new MaaEnd: its own clocks, and the stderr file still holds the previous
-            # run's text until go-service relaunches and rewrites it. Never carry an old PID's
-            # dialog sightings onto a new PID. Inherit the previous 30 s check's line count
-            # only when that check cleanly observed no running MaaEnd and prev_pid is None;
-            # after an in-window PID swap, startup, or snap/procs=None outage, start from
-            # self._lines so lines from an earlier PID can never cause a blind kill.
             prev_pid = self._pid
             self._pid, self._pid_seen_at, self._gone_since, self._crash = pid, now, None, ""
             clean_idle = prev_pid is None and self._checked_lines is not None
             self._pid_lines = self._checked_lines if clean_idle else self._lines
+            self._pid_stamp = last_stamp or self._last_stamp
             baseline = max(since_last, now - CHECK_EVERY_SECONDS) if (
                 clean_idle and since_last != float("-inf")) else now
             self._dialog_reset(baseline)
             self._err_offset, self._err_head = self._stderr_now()
         self._checked_lines = None
         if self._starting(procs):
-            # The relay's helper is starting Endfield through the official launcher
-            # (gameupdate/efstart.py, for the relay's own retries): no task has started,
-            # so no plugin and no log line yet, and that is not a hang. The clocks start
-            # when the helper is done. AUTO-MAS's own launcher start (v5.7.0-beta.4) runs
-            # before MaaEnd is started, so it never shows up here.
             self._pid_seen_at = self._progress_at = now
             self._gone_since = None
             return None
@@ -243,31 +283,10 @@ class Watchdog:
             return None
         self._read_stderr()
 
-        reason = None
-        if self._crash:
-            m = _CODE.search(self._crash)
-            reason = texts.maaend_crash_reason(m.group(1) if m else "")
-        elif (now - self._pid_seen_at >= PLUGIN_GRACE_SECONDS
-              and not any(n.lower() == GO_SERVICE for n, _ in procs)):
-            if self._gone_since is None:
-                self._gone_since = now
-            elif now - self._gone_since >= GONE_CONFIRM_SECONDS:
-                reason = texts.maaend_plugin_gone_reason(int(now - self._gone_since))
-        else:
-            self._gone_since = None
-        if reason is None:
-            if self._dialog_held("logout"):
-                reason = texts.maaend_logged_out_reason()
-            elif self._dialog_held("agreement"):
-                reason = texts.maaend_agreement_reason()
-        if reason is None:
-            idle = now - max(self._progress_at, self._pid_seen_at)
-            if idle >= STALL_SECONDS:
-                if self._lines == self._pid_lines:
-                    # Not one line read for this MaaEnd: the log is missing, moved or
-                    # unreadable, which says nothing about MaaEnd. Never kill on that.
-                    return self._blind_alarm(pid, int(idle // 60))
-                reason = texts.maaend_stall_reason(int(idle // 60), last_stamp[11:19] if last_stamp else "")
+        reason, is_blind = self._judge_hang_reason(pid, procs, now, last_stamp)
+        if is_blind:
+            quiet_s = now - max(self._progress_at, self._pid_seen_at)
+            return self._blind_alarm(pid, int(quiet_s // 60))
         if reason is None:
             return None
         return self._end(pid, procs, reason, now)

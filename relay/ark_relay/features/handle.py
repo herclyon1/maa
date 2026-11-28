@@ -120,6 +120,20 @@ MAAEND_NOTHING_TO_RUN_LOG = "MaaEnd 没有可执行任务，请检查任务配�
 
 MAAEND_NOTHING_TO_RUN = "没有可执行任务"
 
+# 仅匹配 AUTO-MAS 整段单行无任务收尾存根（允许带阶段前缀或末尾无日志记录），绝不允许混入真实任务步骤或报错
+_MAAEND_NOTHING_STUB_RE = re.compile(
+    r"^(?:\[[^\]]*\]\s*)?(?:MaaEnd\s*)?没有可执行任务(?:[，,]\s*请检查任务配置)?(?:\s*[,，]\s*无日志记录)?\s*$"
+)
+
+
+def _is_maaend_nothing_to_run_stub(text: str) -> bool:
+    """仅当整条日志有效非空内容就是 AUTO-MAS 无任务存根时返回 True；夹带真实任务步骤或报错时绝不跳过核对。"""
+    non_empty = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if len(non_empty) != 1:
+        return False
+    only = non_empty[0]
+    return only == MAAEND_NOTHING_TO_RUN_LOG or bool(_MAAEND_NOTHING_STUB_RE.fullmatch(only))
+
 
 _MAAEND_TS = re.compile(r"^\[?(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)")
 
@@ -1199,7 +1213,7 @@ def _activity_topup(eng, rec: RunRecord, text: str, checks: list) -> None:
     """Daily activity short of 100 with the waveplates spent: 「晚班补」, not undone (activity.py)."""
     try:
         from ark_relay.features import activity  # noqa: PLC0415
-        activity.morning(eng, rec, text, checks)
+        activity.morning(eng, rec, outcome.normalize_okww_log(text), checks)
     except Exception:  # the round is still judged; the item stays undone
         log.warning("鸣潮活跃晚班补没记上", exc_info=True)
 
@@ -1266,7 +1280,9 @@ def _verify_outcome(eng, rec: RunRecord) -> str | None:
             # process, no app log. Judged as a run it would fail the
             # completion-marker check: the record starts after the real run's log
             # was last written, so the mtime cut in _maaend_app_log excludes it.
-            if MAAEND_NOTHING_TO_RUN in text:
+            # 严格整段存根判定：只有整条日志就是 AUTO-MAS 无任务收尾存根时才跳过结果核对；
+            # 若真实跑了一半的日志里夹带「没有可执行任务」字样，绝不跳过核对！
+            if _is_maaend_nothing_to_run_stub(text):
                 log.info("%s 是 AUTO-MAS 的收尾记录（没有可执行任务），不是一趟运行，不核对", rec.run_id)
                 return None
             # Bounded above like MAA's log: a round judged late must not take the
