@@ -684,8 +684,19 @@ def contract_check(cfg, contract=None) -> Check:
     return _contract(cfg, contract)[0]
 
 
+def _proc_table_ok() -> tuple[bool, str]:
+    """通过 Win32 原生 winproc.snapshot() 核验本机程序列表可读（零 tasklist 子进程）。"""
+    from ark_relay.core import winproc  # noqa: PLC0415
+    state, rows = winproc.snapshot()
+    if state is winproc.ProcState.UNKNOWN:
+        return False, "程序列表读不到（系统读取失败）"
+    if not rows:
+        return False, "程序列表读回来是空的"
+    return True, ""
+
+
 def run(cfg, *, procs=None, mas_up=None, schedule=None, channels=None,
-        run_ok=_run_ok, has_module=_has_module, contract=None, mas_waited: float = 0.0,
+        run_ok=_run_ok, proc_probe=None, has_module=_has_module, contract=None, mas_waited: float = 0.0,
         virt=_virt_layer) -> list[Check]:
     """All checks, in the order they are reported. Dependencies are injectable for tests.
 
@@ -698,7 +709,7 @@ def run(cfg, *, procs=None, mas_up=None, schedule=None, channels=None,
     schedule = schedule or (lambda: plan.schedule(getattr(cfg, "automas_dir", None)))
     out: list[Check] = []
 
-    ok, why = run_ok(["tasklist", "/NH"])
+    ok, why = (proc_probe or _proc_table_ok)()
     out.append(Check("看得到机器上在跑哪些程序", ok, why))
     rows = procs()
     out.append(Check("读得到每个程序是怎么启动的（系统自带的那条路）", rows is not None,

@@ -340,8 +340,12 @@ def stop() -> int:
         return "asked"
 
     def end_task() -> None:
-        r = subprocess.run(["schtasks.exe", "/end", "/tn", MAIN_TASK], capture_output=True,
-                           text=True, errors="replace")
+        try:
+            r = subprocess.run(["schtasks.exe", "/end", "/tn", MAIN_TASK], capture_output=True,
+                               text=True, errors="replace", timeout=30)
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"schtasks /end failed: {exc}", flush=True)
+            return
         print(f"schtasks /end exit {r.returncode}: {(r.stdout + r.stderr).strip()}", flush=True)
 
     return _stop(running, ask, end_task, note=_log_line)

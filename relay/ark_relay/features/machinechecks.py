@@ -58,7 +58,8 @@ EXIT_AT_POWER_OFF = "中继自己发出了关机命令，AUTO-MAS 后台此时�
 EXIT_UNEXPLAINED = re.compile(r"^AUTO-MAS 后台(意外)?退出了")       # the same, any other exit
 REVIVE_WORDS = ("中继正在重新打开它", "中继正在关掉它重新打开", "AUTO-MAS 接口不在，拉起它")
 SHUTDOWN_CANCELLED = "中继不会再自己关机"   # features/shutdown/shutdown.py: the "cancelled" verdict (system event 1075)
-WMI_BACK = re.compile(r"^系统的程序启动通知(断过|订不上的情况持续了).*已经自己")   # service._ProcessWatch._subscribed
+WMI_BACK = re.compile(r"^系统的程序启动通知(断过|订不上的情况持续了).*已经自己")   # procwatch._ProcessWatch._subscribed
+PROC_WATCH_DOWN = re.compile(r"^系统的程序启动通知.*(没重新订上|还没重新订上)")       # procwatch._ProcessWatch 持久掉线 ERROR
 TAIL_BYTES = 4_000_000
 _LINE = re.compile(r"^(\d\d-\d\d) (\d\d:\d\d:\d\d) (\w+)\s+(\S+)\s+(.*)$")
 
@@ -412,17 +413,24 @@ def _poweroff_no_revival(ctx):
 
 
 _HYPOTHESIS = re.compile(r"hypothesis: (H[123])\b")
+_WINPROC_BACKEND = re.compile(r"backend:\s*winproc-snapshot\b")
 HYPOTHESIS_ZH = {"H1": "WMI 服务自己重启过", "H2": "WMI 的提供程序宿主（WmiPrvSE）没了一个",
                  "H3": "WMI 服务和提供程序宿主都没变（另有原因）"}
 
 
-@mc.check("#59", "系统的程序启动通知断了又自己订上的，报群一次，并写明是哪种原因", "B", "boot")
+@mc.check("#59", "进程启动监听保持健康、无持久掉线（若曾断开恢复须报群一次并带诊断）", "B", "boot")
 def _wmi_recovered(ctx):
-    """核验 procwatch._subscribed：未在断开期间报过群的掉线恢复记录为 WARNING 并报群一次、带 H1/H2/H3 原因；
-    断开期间已经报过群的恢复改记 INFO 闭环，不再重复刷群也不进日报。"""
+    """核验 procwatch 进程启动监听健康度：
+    1. 若上一轮出现持久掉线未恢复（ERROR），直接判 FAIL；
+    2. 若上一轮经历未报群的掉线后自动恢复（WARNING），核验已报群一次且 diag 写明后端/原因；
+    3. 断开期间已报过群的恢复记为 INFO 闭环，不重复刷群；全程未掉线时返回 None（不打扰）。
+    """
     s = _prev(ctx)
     if s is None:
         return None
+    down = [r for r in s if r.level == "ERROR" and PROC_WATCH_DOWN.match(r.msg)]
+    if down:
+        return _once(ctx, "#59", mc.Result(mc.FAIL, f"{down[-1].show()}：进程启动监听持久掉线未恢复"))
     back = [r for r in s if r.level == "WARNING" and WMI_BACK.match(r.msg)]
     if not back:
         return None
@@ -437,12 +445,17 @@ def _wmi_recovered(ctx):
             return _once(ctx, "#59", mc.Result(mc.FAIL, f"{r.show()}：没进群"))
         if n > 1:
             return _once(ctx, "#59", mc.Result(mc.FAIL, f"{r.show()}：同一次断开进了群 {n} 次"))
-        diag = next((m for x in r.more if (m := _HYPOTHESIS.search(x))), None)
-        if diag is None:
-            raw = next((x.strip() for x in r.more if x.strip().startswith("diag:")), "（没有 diag 行）")
-            raw = raw[raw.find("WMI hosts"):] if "WMI hosts" in raw else raw
-            return _once(ctx, "#59", mc.Result(mc.FAIL, f"{r.show()}：说不出是哪种原因：{raw[:160]}"))
-        good = f"{r.show()}；报了一次群；原因：{HYPOTHESIS_ZH[diag.group(1)]}"
+        diag_h = next((m for x in r.more if (m := _HYPOTHESIS.search(x))), None)
+        if diag_h is not None:
+            good = f"{r.show()}；报了一次群；原因：{HYPOTHESIS_ZH[diag_h.group(1)]}"
+            continue
+        diag_wp = next((x.strip() for x in r.more if x.strip().startswith("diag:") and _WINPROC_BACKEND.search(x)), None)
+        if diag_wp is not None:
+            good = f"{r.show()}；报了一次群；原因：Win32 进程快照监听恢复（{diag_wp[:80]}）"
+            continue
+        raw = next((x.strip() for x in r.more if x.strip().startswith("diag:")), "（没有 diag 行）")
+        raw = raw[raw.find("WMI hosts"):] if "WMI hosts" in raw else raw
+        return _once(ctx, "#59", mc.Result(mc.FAIL, f"{r.show()}：说不出是哪种原因：{raw[:160]}"))
     return _once(ctx, "#59", mc.Result(mc.PASS, good))
 
 

@@ -3647,14 +3647,23 @@ runtime as well when it does restart, and the keeper must not go blind without w
     print("\n[_revive_automas 连 auto-mas-runtime.exe 一起杀]")
     ran = []
     import importlib
+    from ark_relay.core import winproc as _wp
     importlib.reload(boot_stages)
+    real_tbn, real_tpid = _wp.terminate_by_name, _wp.terminate_pid
     boot_stages.time.sleep = lambda s: None
+    _wp.terminate_by_name = lambda names, *, tree=False, timeout=10.0: (
+        ran.append(f"kill_name:{','.join(names)}:tree={tree}"), (True, ""))[1]
+    _wp.terminate_pid = lambda pid, *, expected_name=None, tree=False, timeout=10.0: (
+        ran.append(f"kill_pid:{pid}:tree={tree}"), (True, ""))[1]
     boot_stages.subprocess.run = lambda cmd, **kw: (ran.append(" ".join(cmd)),
                                                     types.SimpleNamespace(returncode=0, stdout=b""))[1]
-    boot_stages._revive_automas()
-    check("先杀窗口", any("taskkill /IM AUTO-MAS.exe /F" in c for c in ran))
+    try:
+        boot_stages._revive_automas()
+    finally:
+        _wp.terminate_by_name, _wp.terminate_pid = real_tbn, real_tpid
+    check("先杀窗口", any("kill_name:AUTO-MAS.exe:tree=True" == c for c in ran))
     check("再杀 runtime（不杀它，新窗口会卡在 MUTATION_IN_PROGRESS）",
-          any("taskkill /IM auto-mas-runtime.exe /F" in c for c in ran))
+          any("kill_name:auto-mas-runtime.exe:tree=True" == c for c in ran))
     check("然后 /end 再 /run", ran[-2].startswith("schtasks /end") and ran[-1].startswith("schtasks /run"))
     check("杀窗口在杀 runtime 之前",
           [i for i, c in enumerate(ran) if "AUTO-MAS.exe" in c][0]

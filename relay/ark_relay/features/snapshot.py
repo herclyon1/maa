@@ -12,8 +12,6 @@ AUTO-MAS's reach, so that one can only be read from file.
 from __future__ import annotations
 
 import contextlib
-import csv
-import io
 import json
 import logging
 import os
@@ -21,7 +19,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from ark_relay.core import mastercfg as masconfig, mastercfg as masuser
+from ark_relay.core import mastercfg as masconfig, mastercfg as masuser, winproc
 
 log = logging.getLogger("ark.snapshot")
 
@@ -314,43 +312,21 @@ def _relay_state() -> str:
     return "STOPPED" if "STOPPED" in q.stdout or q.returncode == 1060 else "?"
 
 
-def _tasklist_names(text: str) -> "set[str] | None":
-    """Lowercased image names from `tasklist /FO CSV /NH`, or None for non-CSV text."""
-    csv_lines = [ln for ln in text.splitlines() if ln.lstrip().startswith('"')]
-    if not csv_lines:
-        return None
-    out: set[str] = set()
-    for row in csv.reader(io.StringIO("\n".join(csv_lines))):
-        if row and row[0].strip():
-            out.add(row[0].strip().lower())
-    return out
-
-
 def _runtime(out: dict) -> None:
+    """采集当前运行态快照（中继服务状态 + 业务进程存活表 + 一次性不刷体力开关）。"""
     try:
         out["ark-relay"] = _relay_state()
     except Exception:  # noqa: BLE001
         out["ark-relay"] = "?"
     try:
-        res = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True,
-                             errors="replace", timeout=20)
-        if getattr(res, "returncode", 0) != 0:
-            raise RuntimeError(f"tasklist exited {res.returncode}")
-        raw = res.stdout
-        tl = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw or "")
-        # One list of busy processes, in config.py (it includes Wuthering Waves'
-        # own process and the emulator), shared with the rest of the relay.
+        # 共享 config.py 里定义的忙碌进程列表，底层走 Win32 原生 winproc.any_running（零 tasklist 子进程）。
         from ark_relay.core.config import BUSY_PROCS, ORCHESTRATOR_PROC  # noqa: PLC0415
         names = (ORCHESTRATOR_PROC,) + BUSY_PROCS
-        have = _tasklist_names(tl)
-        if have is not None:
-            progs = {n[:-4] if n.endswith(".exe") else n: n.lower() in have for n in names}
-        else:
-            low = tl.lower()
-            progs = {n[:-4] if n.endswith(".exe") else n: n.lower() in low for n in names}
-        # OK-WW runs as pythonw.exe (config.py, "process names"), so the names above
-        # are blind to it: the red button's check asks the command lines, and an
-        # unread list counts as running there and here (audit 11 #3).
+        state, matched = winproc.any_running(names)
+        if state is winproc.ProcState.UNKNOWN:
+            raise RuntimeError("winproc.any_running returned UNKNOWN")
+        progs = {n[:-4] if n.endswith(".exe") else n: n in matched for n in names}
+        # OK-WW 以 pythonw.exe 运行，继续通过带缓存的命令行查询确认（读不到保守按存活算）。
         py = _okww_python_cached()
         if py is None:
             out["OK-WW python"] = "没查"

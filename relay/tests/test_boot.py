@@ -691,11 +691,25 @@ def _part_keeper_exit():  # noqa: C901
         return errwatch.daily_section(rec.state, datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d"))
 
 
+    from ark_relay.core import winproc
     orig = (errwatch.system_shutting_down, procwatch.time, subprocess.run, boot_stages._revive_automas,
             automas_procs._automas_running, automas_procs._automas_handle, procwatch._start_process_watch,
-            automas_procs._python_processes)
+            automas_procs._python_processes, winproc.snapshot)
     errwatch.system_shutting_down = lambda: False
     subprocess.run = fake_run
+
+    def fake_snapshot():
+        raw = tasks["list"]
+        if raw is None:
+            return winproc.ProcState.UNKNOWN, []
+        rows = []
+        for idx, ln in enumerate(raw.decode("utf-8", "replace").splitlines(), 1):
+            parts = ln.split()
+            if parts:
+                rows.append(winproc.ProcInfo(pid=idx, name=parts[0], exe="", cmdline=(), create_time=1.0))
+        return (winproc.ProcState.ALIVE if rows else winproc.ProcState.GONE), rows
+
+    winproc.snapshot = fake_snapshot
     events = {"xml": []}      # the System log's 1074 / 1075 events, newest first
     shutdown_signs._shutdown_event_xml = lambda *a: events["xml"]
 
@@ -1147,9 +1161,16 @@ def _part_keeper_exit():  # noqa: C901
 
         print("\n[清单-1108 A-06: a revival kills the process trees and any leftover backend, and says what schtasks answered]")
         ran = []
+        killed_names = []
+        killed_pids = []
         real_run, real_bt = subprocess.run, boot_stages.time
+        real_tbn, real_tpid = winproc.terminate_by_name, winproc.terminate_pid
         subprocess.run = lambda cmd, **kw: (ran.append(cmd), types.SimpleNamespace(
             returncode=0x41301 if cmd[:2] == ["schtasks", "/run"] else 0, stdout=b"already running"))[1]
+        winproc.terminate_by_name = lambda names, *, tree=False, timeout=10.0: (
+            killed_names.append((tuple(names), tree)), (True, ""))[1]
+        winproc.terminate_pid = lambda pid, *, expected_name=None, tree=False, timeout=10.0: (
+            killed_pids.append((pid, expected_name, tree)), (True, ""))[1]
         boot_stages.time = types.SimpleNamespace(sleep=lambda s: None, monotonic=time.monotonic, time=time.time)
         automas_procs._python_processes = lambda: [(31000, r"D:\ark\automas\runtime\python.exe D:\ark\automas\repo\main.py"),
                                                    (2, r"C:\python.exe other.py")]
@@ -1161,16 +1182,17 @@ def _part_keeper_exit():  # noqa: C901
             orig[3]()
         finally:
             subprocess.run, boot_stages.time = real_run, real_bt
+            winproc.terminate_by_name, winproc.terminate_pid = real_tbn, real_tpid
             boot_stages.log.removeHandler(grab)
             boot_stages.log.setLevel(lvl)
-        check("the shell and the runtime with their children (/T)",
-              ran[:2], [["taskkill", "/IM", "AUTO-MAS.exe", "/F", "/T"], ["taskkill", "/IM", "auto-mas-runtime.exe", "/F", "/T"]])
-        check("the leftover backend by its pid, nothing else", [c for c in ran if "/PID" in c], [["taskkill", "/PID", "31000", "/F", "/T"]])
+        check("the shell and the runtime with their children (tree=True)",
+              killed_names, [(("AUTO-MAS.exe",), True), (("auto-mas-runtime.exe",), True)])
+        check("the leftover backend by its pid, nothing else", killed_pids, [(31000, "python.exe", True)])
         check("schtasks /run's refusal is said with its code", any("0x41301" in m for m in grab.at(logging.INFO)), True)
     finally:
         (errwatch.system_shutting_down, procwatch.time, subprocess.run, boot_stages._revive_automas,
          automas_procs._automas_running, automas_procs._automas_handle, procwatch._start_process_watch,
-         automas_procs._python_processes) = orig
+         automas_procs._python_processes, winproc.snapshot) = orig
         errwatch._stopping.clear()
         for key, v in saved.items():
             if v is None:

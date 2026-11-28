@@ -53,6 +53,7 @@ and in UNINSTALL_LEFT, which the uninstaller shows, then it goes on deleting the
 """
 from __future__ import annotations
 
+import fnmatch
 import os
 import re
 import shutil
@@ -95,15 +96,20 @@ UNINSTALL_LEFT = legacy.DATA / "uninstall-left.txt"
 UNINSTALL_PARTIAL = 7
 
 
-def run(*cmd: "str | Path") -> int:
-    """Run cmd, print its exit code and output. sc.exe, schtasks and PowerShell write to
-    a pipe in the console's code page, not UTF-8 (switch.log of 2026-10-11 showed
-    `[SC] ChangeServiceConfig 成功` as mojibake): decoded as "oem", the codec of that code
-    page (docs.python.org/3/library/codecs.html, Windows only; legacy.py reads schtasks
-    as "mbcs", the same 936 on his machine)."""
-    r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True,
-                       encoding="oem", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)
-    print(" ".join(map(str, cmd)), "->", r.returncode)
+def run(*cmd: "str | Path", timeout: float = 60.0) -> int:
+    """运行子命令并打印退出码与输出（补齐 timeout 防挂死；Windows 控制台输出用 oem 解码）。"""
+    argv = [str(c) for c in cmd]
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True,
+                           encoding="oem", errors="replace", timeout=timeout,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired:
+        print(" ".join(argv), f"-> TIMEOUT ({timeout:.0f}s)")
+        return 124
+    except OSError as exc:
+        print(" ".join(argv), f"-> OSERROR ({exc})")
+        return 1
+    print(" ".join(argv), "->", r.returncode)
     for out in (r.stdout, r.stderr):
         if out.strip():
             print(out.rstrip())
@@ -272,18 +278,131 @@ def start_watchdog() -> int:
     return 1
 
 
+def _iter_relaunch_helpers_ctypes() -> "list[int]":
+    """标准库 Win32 ctypes 兜底：无 psutil 时通过 Toolhelp32 + NtQueryInformationProcess 查 pythonw.exe 助手 PID。"""
+    if os.name != "nt":
+        return []
+    import ctypes  # noqa: PLC0415
+    from ctypes import wintypes  # noqa: PLC0415
+
+    class _PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_void_p),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    class _UNICODE_STRING(ctypes.Structure):
+        _fields_ = [
+            ("Length", wintypes.USHORT),
+            ("MaximumLength", wintypes.USHORT),
+            ("Buffer", wintypes.LPWSTR),
+        ]
+
+    k32 = ctypes.windll.kernel32
+    ntdll = ctypes.windll.ntdll
+    snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+    if snap == wintypes.HANDLE(-1).value:
+        return []
+    found: list[int] = []
+    try:
+        pe = _PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(pe)
+        if not k32.Process32FirstW(snap, ctypes.byref(pe)):
+            return []
+        while True:
+            if pe.szExeFile.lower() == "pythonw.exe":
+                pid = int(pe.th32ProcessID)
+                h = k32.OpenProcess(0x1000, False, pid)
+                if h:
+                    try:
+                        ret_len = wintypes.ULONG(0)
+                        ntdll.NtQueryInformationProcess(h, 60, None, 0, ctypes.byref(ret_len))
+                        if ret_len.value > 0:
+                            buf = ctypes.create_string_buffer(ret_len.value)
+                            if ntdll.NtQueryInformationProcess(h, 60, buf, ret_len.value, ctypes.byref(ret_len)) == 0:
+                                us = _UNICODE_STRING.from_buffer(buf)
+                                cmdline = ctypes.wstring_at(us.Buffer, us.Length // 2) if us.Buffer and us.Length else ""
+                                if fnmatch.fnmatchcase(cmdline.lower(), HELPER_LIKE.lower()):
+                                    found.append(pid)
+                    finally:
+                        k32.CloseHandle(h)
+            if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                break
+    finally:
+        k32.CloseHandle(snap)
+    return found
+
+
+def _terminate_pid_ctypes(pid: int) -> bool:
+    """标准库 Win32 ctypes 兜底：无 psutil 时按 PID 直接调用 TerminateProcess。"""
+    if os.name != "nt":
+        return False
+    import ctypes  # noqa: PLC0415
+    k32 = ctypes.windll.kernel32
+    h = k32.OpenProcess(0x0001 | 0x00100000, False, int(pid))
+    if not h:
+        return False
+    try:
+        if not k32.TerminateProcess(h, 1):
+            return False
+        k32.WaitForSingleObject(h, 5000)
+        return True
+    finally:
+        k32.CloseHandle(h)
+
+
 def end_relaunch_helpers() -> int:
-    """End any update restart helper. Within two minutes of a self-update or rollback
-    one is waiting for the relay to exit so it can start it again; at an upgrade it would
-    bring the relay back under the installer (and its pythonw.exe holds the runtime's
-    DLLs), at an uninstall leave one running (review round 8 #23). The helper gives up
-    by itself once a running watchdog stops, but not one that started while the watchdog
-    was down, and not a helper from a package before that change."""
-    ps = ("Get-CimInstance Win32_Process -Filter \"Name='pythonw.exe'\" -EA SilentlyContinue | "
-          f"Where-Object {{ $_.CommandLine -like '{HELPER_LIKE}' }} | "
-          "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -EA SilentlyContinue; "
-          "Write-Output ('helper ended: ' + $_.ProcessId) }")
-    return run(_resolve_pwsh(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps)
+    """结束所有残留的更新重启助手（pythonw.exe launch.py relaunch），优先走 psutil，无 psutil 时回退标准库 ctypes。"""
+    pattern = HELPER_LIKE.lower()
+    try:
+        import psutil  # noqa: PLC0415
+    except ImportError:
+        for pid in _iter_relaunch_helpers_ctypes():
+            if _terminate_pid_ctypes(pid):
+                print(f"helper ended: {pid}")
+        return 0
+
+    targets = []
+    try:
+        for proc in psutil.process_iter(attrs=("pid", "name", "cmdline")):
+            try:
+                info = proc.info
+                if str(info.get("name") or "").lower() != "pythonw.exe":
+                    continue
+                cmdline = " ".join(str(x) for x in (info.get("cmdline") or ()))
+                if fnmatch.fnmatchcase(cmdline.lower(), pattern):
+                    targets.append(proc)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+    except Exception as exc:  # noqa: BLE001
+        print(f"end_relaunch_helpers scan error: {exc}")
+        return 1
+
+    for proc in targets:
+        try:
+            proc.terminate()
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+    if targets:
+        _gone, alive = psutil.wait_procs(targets, timeout=3.0)
+        for proc in alive:
+            try:
+                proc.kill()
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+        if alive:
+            psutil.wait_procs(alive, timeout=2.0)
+        for proc in targets:
+            print(f"helper ended: {proc.pid}")
+    return 0
 
 
 def stop() -> int:

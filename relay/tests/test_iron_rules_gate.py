@@ -17,6 +17,9 @@
 - G5 (分层北京时间断电硬锁)：全 16 入口覆盖检查 + 7 个边界时刻（08:21/08:25/08:39/08:40/08:45/08:46/08:47）
   对公共库与真实代表入口的行为实测（第 1 层不误杀 08:25 只读探活，第 2 层严锁 08:22–08:46）。
 - G6 (D213 私有工具禁加密)：跨 3 私有仓（maa-automation / ark-remote / transit-app）零 Keystore/Tink/AEAD/Fernet。
+- G7 (Batch 3A 原生 winproc / 去 WMI COM / 零无超时 subprocess)：全仓生产代码零 WbemScripting/winmgmts/Win32_Process、
+  断言 procwatch.ShutdownGuardWatch 与 EvtSubscribe 完好存在、全仓零缺 timeout= 的 subprocess 调用、
+  全仓零裸 tasklist/taskkill 调用（仅显式白名单豁免 echofarm._kill_on_desktop 的 Session 1 bat 文本）。
 """
 from __future__ import annotations
 
@@ -1276,6 +1279,225 @@ def _part_g6_d213_no_crypto_private_repos():
     check("G6 D213: 私有工具仓零 Keystore/Tink/AEAD/Fernet 加密防护", hits, [])
 
 
+# ---------------------------------------------------------------------------
+# G7: Batch 3A 硬门禁（零 WMI COM / 保留 ShutdownGuardWatch / 全量 timeout= / 零裸 tasklist/taskkill）
+# ---------------------------------------------------------------------------
+
+_G7_SKIP_DIRS = {"tests", "fixtures", "__pycache__", "okww_files", ".venv-relaytest"}
+_G7_WMI_RE = re.compile(r"(?i)(WbemScripting|winmgmts|Win32_Process)")
+_G7_SUBPROC_FNS = frozenset({"run", "check_output", "call", "check_call"})
+_G7_TK_ANY_RE = re.compile(r"(?i)\b(?:tasklist|taskkill)(?:\.exe)?\b")
+_G7_TK_CMD_RE = re.compile(
+    r"(?i)(?:^\s*(?:tasklist|taskkill)(?:\.exe)?\s*$|\b(?:tasklist|taskkill)\.exe\b|\b(?:tasklist|taskkill)\s+[-/])"
+)
+# 仅显式白名单豁免：(文件相对路径, 所在函数名) -> 允许的 taskkill 文本用途
+# - echofarm._kill_on_desktop：写 Session 1 交互桌面 .bat 绕开鸣潮反作弊
+# - texts.samples：离线文案自检样例字符串，不执行命令
+_G7_TK_STRING_WHITELIST = frozenset({
+    ("relay/ark_relay/features/echofarm.py", "_kill_on_desktop"),
+    ("relay/ark_relay/core/texts.py", "samples"),
+})
+
+
+def _g7_iter_prod_py(root: Path) -> list[tuple[str, Path]]:
+    """收集 relay/ + packaging/ + scripts/windows/ 下所有生产 Python 文件（跳过 tests/fixtures）。"""
+    out: list[tuple[str, Path]] = []
+    for sub in ("relay", "packaging", "scripts/windows"):
+        base = root / sub
+        if not base.is_dir():
+            continue
+        for cur_dir, dirs, files in os.walk(base):
+            dirs[:] = [d for d in dirs if d not in _G7_SKIP_DIRS and not d.startswith(".venv")]
+            for fn in sorted(files):
+                if not fn.endswith(".py"):
+                    continue
+                p = Path(cur_dir) / fn
+                out.append((p.relative_to(root).as_posix(), p))
+    return out
+
+
+def _g7_collect_subproc_aliases(tree: ast.AST) -> tuple[set[str], set[str]]:
+    """收集文件内 subprocess 模块别名与直接 from subprocess import 的函数别名。"""
+    mod_names: set[str] = {"subprocess"}
+    fn_names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "subprocess":
+                    mod_names.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "subprocess":
+            for alias in node.names:
+                if alias.name in _G7_SUBPROC_FNS:
+                    fn_names.add(alias.asname or alias.name)
+    return mod_names, fn_names
+
+
+def _g7_call_strings(call: ast.Call) -> list[str]:
+    """抽取函数调用实参中的所有字符串字面量片段，用于拦截隐蔽传参调用 tasklist/taskkill。"""
+    vals: list[str] = []
+    for arg in list(call.args) + [kw.value for kw in call.keywords]:
+        for sub in ast.walk(arg):
+            if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                vals.append(sub.value)
+    return vals
+
+
+def _g7_is_exec_call(call: ast.Call, mod_names: set[str], fn_names: set[str]) -> bool:
+    """判断 AST Call 是否为 subprocess / os.system / os.popen / Popen / 封装 run 等命令执行入口。"""
+    func = call.func
+    if isinstance(func, ast.Attribute):
+        if isinstance(func.value, ast.Name) and func.value.id in mod_names:
+            return func.attr in (_G7_SUBPROC_FNS | {"Popen"})
+        if isinstance(func.value, ast.Name) and func.value.id == "os":
+            return func.attr in {"system", "popen"}
+        return func.attr in {"Popen", "run_ok"}
+    if isinstance(func, ast.Name):
+        return func.id in (fn_names | {"Popen", "run_ok", "_run"})
+    return False
+
+
+def _g7_scan_file(rel: str, path: Path, hits: dict[str, list[str]]) -> None:
+    """对单个生产 Python 文件执行 Batch 3A 四项 AST 检查（WMI / timeout / tasklist+taskkill）。"""
+    src = path.read_text(encoding="utf-8", errors="replace")
+    try:
+        tree = ast.parse(src, filename=str(path))
+    except SyntaxError as exc:
+        hits["wmi"].append(f"{rel}: SyntaxError({exc})")
+        return
+
+    doc_ids = _docstring_ids(tree)
+    mod_names, fn_names = _g7_collect_subproc_aliases(tree)
+
+    # 构建子节点到最近外层函数名的映射，便于精确白名单校验（仅限函数级，不做整文件放行）
+    enclosing_fn: dict[int, str] = {}
+
+    def _bind_scope(node: ast.AST, cur_fn: str) -> None:
+        enclosing_fn[id(node)] = cur_fn
+        nxt_fn = node.name if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else cur_fn
+        for child in ast.iter_child_nodes(node):
+            _bind_scope(child, nxt_fn)
+
+    _bind_scope(tree, "")
+
+    for node in ast.walk(tree):
+        ln = getattr(node, "lineno", 0)
+        # 1. WMI COM / Win32_Process 零残留（跳过文档字符串）
+        wmi_texts: list[str] = []
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in doc_ids:
+            wmi_texts.append(node.value)
+        elif isinstance(node, ast.Name):
+            wmi_texts.append(node.id)
+        elif isinstance(node, ast.Attribute):
+            wmi_texts.append(node.attr)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            wmi_texts.append(node.name)
+        for txt in wmi_texts:
+            if _G7_WMI_RE.search(txt):
+                hits["wmi"].append(f"{rel}:{ln}: {txt[:80]}")
+
+        # 2. subprocess.{run,check_output,call,check_call} 必须显式传非 None 的 timeout=
+        if isinstance(node, ast.Call):
+            fn = node.func
+            is_subproc = (
+                (isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name)
+                 and fn.value.id in mod_names and fn.attr in _G7_SUBPROC_FNS)
+                or (isinstance(fn, ast.Name) and fn.id in fn_names)
+            )
+            if is_subproc:
+                to_kw = next((kw for kw in node.keywords if kw.arg == "timeout"), None)
+                if to_kw is None or (isinstance(to_kw.value, ast.Constant) and to_kw.value.value is None):
+                    hits["no_timeout"].append(f"{rel}:{ln}: subprocess call 缺少有效 timeout=")
+
+            # 3a. 任何命令执行调用严禁传入 tasklist/taskkill（全仓无例外）
+            if _g7_is_exec_call(node, mod_names, fn_names):
+                for s in _g7_call_strings(node):
+                    if _G7_TK_ANY_RE.search(s):
+                        hits["bare_tk"].append(f"{rel}:{ln}: 命令调用含 {s[:60]!r}")
+
+        # 3b. 非白名单函数内严禁出现 tasklist/taskkill 命令字面量（防止经 .bat / shell 旁路拼装）
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in doc_ids:
+            if _G7_TK_CMD_RE.search(node.value):
+                fn_name = enclosing_fn.get(id(node), "")
+                if (rel, fn_name) not in _G7_TK_STRING_WHITELIST:
+                    hits["bare_tk"].append(f"{rel}:{ln} ({fn_name or '<module>'}): {node.value[:60]!r}")
+
+
+def _g7_check_preserved_guards(root: Path) -> None:
+    """断言 procwatch.ShutdownGuardWatch（EvtSubscribe 1074/1075）、echofarm._kill_on_desktop 与 Win32_DeviceGuard 完好。"""
+    pw_path = root / "relay" / "ark_relay" / "features" / "procwatch.py"
+    require("G7: procwatch.py 存在", pw_path.is_file(), str(pw_path))
+    pw_tree = ast.parse(pw_path.read_text(encoding="utf-8", errors="replace"), filename=str(pw_path))
+    guard_cls = next(
+        (n for n in pw_tree.body if isinstance(n, ast.ClassDef) and n.name == "ShutdownGuardWatch"),
+        None,
+    )
+    has_start_fn = any(
+        isinstance(n, ast.FunctionDef) and n.name == "start_shutdown_guard"
+        for n in pw_tree.body
+    )
+    has_evt_subscribe = False
+    has_1074_1075 = False
+    if guard_cls is not None:
+        for sub in ast.walk(guard_cls):
+            if isinstance(sub, ast.Attribute) and sub.attr == "EvtSubscribe":
+                has_evt_subscribe = True
+            elif isinstance(sub, ast.Name) and sub.id == "EvtSubscribe":
+                has_evt_subscribe = True
+            elif isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                if "1074" in sub.value and "1075" in sub.value:
+                    has_1074_1075 = True
+    check("G7: procwatch.ShutdownGuardWatch 类与 start_shutdown_guard 函数完好",
+          (guard_cls is not None, has_start_fn), (True, True))
+    check("G7: ShutdownGuardWatch 保留原生 win32evtlog.EvtSubscribe 及 1074/1075 事件订阅",
+          (has_evt_subscribe, has_1074_1075), (True, True))
+
+    # 确认 echofarm._kill_on_desktop 仍存在（Session 1 反作弊旁路未误删）
+    ef_path = root / "relay" / "ark_relay" / "features" / "echofarm.py"
+    ef_tree = ast.parse(ef_path.read_text(encoding="utf-8", errors="replace"), filename=str(ef_path))
+    check("G7: echofarm._kill_on_desktop 反作弊 Session 1 终止路径完好保留",
+          any(isinstance(n, ast.FunctionDef) and n.name == "_kill_on_desktop" for n in ast.walk(ef_tree)),
+          True)
+
+    # 确认 selfcheck.py Win32_DeviceGuard 虚拟化检查未误删
+    sc_txt = (root / "relay" / "ark_relay" / "features" / "selfcheck.py").read_text(encoding="utf-8", errors="replace")
+    check("G7: selfcheck.py Win32_DeviceGuard 虚拟化检查完好保留",
+          "Win32_DeviceGuard" in sc_txt, True)
+
+
+def _part_g7_batch3a_winproc_and_timeouts():
+    """G7：Batch 3A AST 硬门禁——零 WMI COM、保留 EvtSubscribe 关机卫兵、全量 subprocess timeout=、零裸 tasklist/taskkill。"""
+    root = _gate_root()
+    hits: dict[str, list[str]] = {"wmi": [], "no_timeout": [], "bare_tk": []}
+    prod_files = _g7_iter_prod_py(root)
+    require("G7: 扫描到生产 Python 文件", len(prod_files) > 20, str(len(prod_files)))
+    for rel, path in prod_files:
+        _g7_scan_file(rel, path, hits)
+
+    # 同步检查 scripts/ 下非 Python 脚本不含 WbemScripting / winmgmts
+    scripts_dir = root / "scripts"
+    if scripts_dir.is_dir():
+        for cur_dir, dirs, files in os.walk(scripts_dir):
+            dirs[:] = [d for d in dirs if d not in _G7_SKIP_DIRS and not d.startswith(".venv")]
+            for fn in sorted(files):
+                p = Path(cur_dir) / fn
+                if p.suffix not in {".sh", ".ps1", ".cmd", ".bat"}:
+                    continue
+                rel = p.relative_to(root).as_posix()
+                for idx, raw in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                    st = raw.strip()
+                    if not st or st.startswith("#") or st.lower().startswith("rem "):
+                        continue
+                    if re.search(r"(?i)(WbemScripting|winmgmts)", raw):
+                        hits["wmi"].append(f"{rel}:{idx}: {st[:80]}")
+
+    check("G7 AST: 全仓生产代码零 WbemScripting / winmgmts / Win32_Process", hits["wmi"], [])
+    check("G7 AST: relay/ + packaging/ + scripts/windows/ 零缺 timeout= 的 subprocess 调用",
+          hits["no_timeout"], [])
+    check("G7 AST: 全仓生产代码零裸 tasklist / taskkill 调用（仅显式白名单 echofarm._kill_on_desktop）",
+          hits["bare_tk"], [])
+    _g7_check_preserved_guards(root)
+
+
 if __name__ == "__main__":
     sys.exit(run_parts([
         _part_g1_d1010_shutdown,
@@ -1284,4 +1506,5 @@ if __name__ == "__main__":
         _part_g4_zero_hardcode_tool_gate,
         _part_g5_tiered_powercut_guard,
         _part_g6_d213_no_crypto_private_repos,
+        _part_g7_batch3a_winproc_and_timeouts,
     ]))

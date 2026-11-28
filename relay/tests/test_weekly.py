@@ -2254,40 +2254,43 @@ def _part_wuwa_update_close():
           pk._is_wuwa_launcher("D:\\Wuthering Waves\\2.6.5.0\\launcher_main.exe"), True)
     check("没有目录时游戏本体目录不算", pk._is_wuwa_launcher("D:\\Wuthering Waves Game\\launcher_main.exe"), False)
 
-    print("[taskkill 看返回码：失败的不算关掉]")
-    PROCS = [{"ProcessId": 4242, "ExecutablePath": "D:\\Wuthering Waves\\launcher.exe"},
-             {"ProcessId": 4343, "ExecutablePath": "D:\\Wuthering Waves\\2.6.5.0\\launcher_main.exe"},
-             {"ProcessId": 5151, "ExecutablePath": "C:\\Program Files\\Other\\launcher_main.exe"}]
-
+    print("[winproc 结束启动器：按 PID 校验并只记返回 True 的那个]")
+    from ark_relay.core import winproc
+    PROCS = [
+        winproc.ProcInfo(4242, "launcher.exe", "D:\\Wuthering Waves\\launcher.exe", (), 1.0),
+        winproc.ProcInfo(4343, "launcher_main.exe", "D:\\Wuthering Waves\\2.6.5.0\\launcher_main.exe", (), 1.0),
+        winproc.ProcInfo(5151, "launcher_main.exe", "C:\\Program Files\\Other\\launcher_main.exe", (), 1.0),
+    ]
 
     class R:
         def __init__(self, rc=0, out=b""):
-            self.returncode, self.stdout, self.stderr = rc, out, b"ERROR: Access is denied."
+            self.returncode, self.stdout, self.stderr = rc, out, b""
 
-
-    calls = []
+    find_calls = []
+    kill_pids = []
+    real_find, real_tpid, real_tbn = winproc.find_by_name, winproc.terminate_pid, winproc.terminate_by_name
     real_run = subprocess.run
 
+    def fake_find(names, *, cmdline_sub=None, exe_under=None):
+        names_t = tuple(names)
+        find_calls.append(names_t)
+        if "launcher_main.exe" in names_t:
+            return winproc.ProcState.ALIVE, PROCS
+        return winproc.ProcState.GONE, []
 
-    def fake_run(cmd, *a, **k):
-        calls.append(list(cmd))
-        if any("launcher_main.exe" in str(x) and "CimInstance" in str(x) for x in cmd):
-            return R(0, json.dumps(PROCS).encode())
-        if cmd[:3] == ["taskkill", "/F", "/PID"]:
-            return R(0 if cmd[3] == "4242" else 1)
-        return R()
+    def fake_tpid(pid, *, expected_name=None, tree=False, timeout=10.0):
+        kill_pids.append(pid)
+        return (True, "") if pid == 4242 else (False, "拒绝访问")
 
-
-    subprocess.run = fake_run
+    winproc.find_by_name, winproc.terminate_pid = fake_find, fake_tpid
     try:
         stopped = pk._stop_wuwa_launcher(root)
     finally:
-        subprocess.run = real_run
-    kills = [c for c in calls if c[:1] == ["taskkill"]]
-    check("两个都试了（按 PID）", [c[3] for c in kills], ["4242", "4343"])
-    check("只记返回 0 的那个", stopped, [4242])
-    check("别处的不碰", any("5151" in c for c in kills), False)
-    check("列进程一次查两个名字", sum(1 for c in calls if any("Name='launcher_main.exe'" in str(x) for x in c)), 1)
+        winproc.find_by_name, winproc.terminate_pid = real_find, real_tpid
+    check("两个都试了（按 PID）", kill_pids, [4242, 4343])
+    check("只记返回成功的那个", stopped, [4242])
+    check("别处的不碰", 5151 in kill_pids, False)
+    check("列进程一次查两个名字", sum(1 for c in find_calls if "launcher_main.exe" in c and "launcher.exe" in c), 1)
 
     print("[_okww_close：关完复查，剩下的从桌面会话再关一次，再说实话]")
     bat = tmpdir() / "ark-okww-stop.bat"
@@ -2295,25 +2298,28 @@ def _part_wuwa_update_close():
     alive = {"game": ["Client-Win64-Shipping.exe"], "procs": [PROCS[1]]}
     real_alive = echofarm.game_alive
     echofarm.game_alive = lambda timeout=None: list(alive["game"])
-    calls.clear()
+    calls = []
 
+    def find_alive(names, *, cmdline_sub=None, exe_under=None):
+        if "launcher_main.exe" in tuple(names):
+            return (winproc.ProcState.ALIVE if alive["procs"] else winproc.ProcState.GONE), list(alive["procs"])
+        return winproc.ProcState.GONE, []
 
     def run2(cmd, *a, **k):
         calls.append(list(cmd))
-        if any("CimInstance" in str(x) and "launcher_main.exe" in str(x) for x in cmd):
-            return R(0, json.dumps(alive["procs"]).encode())
-        if cmd[:1] == ["taskkill"]:
-            return R(1)                   # session 0 cannot reach it
         if cmd[:2] == ["schtasks", "/run"]:
             alive["game"], alive["procs"] = [], []    # the desktop door worked
         return R()
 
-
+    winproc.find_by_name = find_alive
+    winproc.terminate_pid = lambda pid, *, expected_name=None, tree=False, timeout=10.0: (False, "session 0")
+    winproc.terminate_by_name = lambda names, *, tree=False, timeout=10.0: (False, "session 0")
     subprocess.run = run2
     try:
         left = pk._okww_close(sleep=nosleep, launcher_root=root)
     finally:
         subprocess.run = real_run
+        winproc.find_by_name, winproc.terminate_pid, winproc.terminate_by_name = real_find, real_tpid, real_tbn
     check("桌面那边关掉了 → []", left, [])
     text = bat.read_text(encoding="utf-8")
     check("bat 里按 PID 关启动器", "taskkill /F /PID 4343" in text, True)
@@ -2321,34 +2327,29 @@ def _part_wuwa_update_close():
     check("走了计划任务", any(c[:2] == ["schtasks", "/run"] for c in calls), True)
 
     alive.update(game=["Client-Win64-Shipping.exe"], procs=[PROCS[1]])
-
-
-    def run3(cmd, *a, **k):
-        calls.append(list(cmd))
-        if any("CimInstance" in str(x) and "launcher_main.exe" in str(x) for x in cmd):
-            return R(0, json.dumps(alive["procs"]).encode())
-        return R(1) if cmd[:1] == ["taskkill"] else R()
-
-
-    subprocess.run = run3
+    winproc.find_by_name = find_alive
+    winproc.terminate_pid = lambda pid, *, expected_name=None, tree=False, timeout=10.0: (False, "session 0")
+    winproc.terminate_by_name = lambda names, *, tree=False, timeout=10.0: (False, "session 0")
+    subprocess.run = lambda cmd, *a, **k: (calls.append(list(cmd)), R())[1]
     try:
         left = pk._okww_close(sleep=nosleep, launcher_root=root)
     finally:
         subprocess.run = real_run
+        winproc.find_by_name, winproc.terminate_pid, winproc.terminate_by_name = real_find, real_tpid, real_tbn
     check("都没关掉 → 点名", left, ["Client-Win64-Shipping.exe", "launcher_main.exe"])
 
     clock = [0.0]
 
+    def slow_find(names, *, cmdline_sub=None, exe_under=None):
+        if "launcher_main.exe" in tuple(names):
+            clock[0] += 20
+            return winproc.ProcState.ALIVE, list(alive["procs"])
+        return winproc.ProcState.GONE, []
 
-    def run4(cmd, *a, **k):
-        calls.append(list(cmd))
-        if any("CimInstance" in str(x) and "launcher_main.exe" in str(x) for x in cmd):
-            clock[0] += 20                # a slow WMI answer
-            return R(0, json.dumps(alive["procs"]).encode())
-        return R(1) if cmd[:1] == ["taskkill"] else R()
-
-
-    subprocess.run = run4
+    winproc.find_by_name = slow_find
+    winproc.terminate_pid = lambda pid, *, expected_name=None, tree=False, timeout=10.0: (False, "session 0")
+    winproc.terminate_by_name = lambda names, *, tree=False, timeout=10.0: (False, "session 0")
+    subprocess.run = lambda cmd, *a, **k: R()
     looks = []
     real_left = pk._okww_left
     pk._okww_left = lambda r, t=None: looks.append(t) or real_left(r, t)
@@ -2356,33 +2357,31 @@ def _part_wuwa_update_close():
         left = pk._okww_close(sleep=nosleep, launcher_root=root, clock=lambda: clock[0])
     finally:
         subprocess.run, pk._okww_left = real_run, real_left
+        winproc.find_by_name, winproc.terminate_pid, winproc.terminate_by_name = real_find, real_tpid, real_tbn
     check("限时：用完 STOP_OKWW_SECONDS 就不再看（不是看满十次）", 1 < len(looks) < 10, True)
-    check("……每次给 PowerShell 的时间不超过剩下的", all(t is not None and t <= echofarm.STOP_OKWW_SECONDS for t in looks), True)
+    check("……每次给查询的预算不超过剩下的", all(t is not None and t <= echofarm.STOP_OKWW_SECONDS for t in looks), True)
     check("……照实说还在", left, ["Client-Win64-Shipping.exe", "launcher_main.exe"])
 
     alive.update(game=[], procs=[])
-    subprocess.run = lambda cmd, *a, **k: (_ for _ in ()).throw(OSError("no pwsh")) \
-        if any("CimInstance" in str(x) and "launcher_main.exe" in str(x) for x in cmd) else R()
+    winproc.find_by_name = lambda names, *, cmdline_sub=None, exe_under=None: (winproc.ProcState.UNKNOWN, [])
     try:
         left, pids = pk._okww_left(root)
     finally:
-        subprocess.run = real_run
+        winproc.find_by_name = real_find
     check("启动器列表读不到 → 说读不到，不当没了", left, ["鸣潮启动器（查不到它还开没开着）"])
     check("…也没有 PID 可关", pids, [])
 
-    print("[启动器列表：pwsh 里出错（没输出）不当成「启动器已关」（审计 11-08 A-22）]")
-    for label, answer, want in (("返回码不是 0", R(1, b""), None),
-                                ("返回码 0、没输出、stderr 有错", R(0, b""), None),
-                                ("返回码 0、没输出、stderr 也空：真的一个都没有", None, []),
-                                ("返回码 0、有列表", R(0, json.dumps(PROCS[:1]).encode()), [(4242, PROCS[0]["ExecutablePath"])])):
-        if answer is None:
-            answer = R(0, b"")
-            answer.stderr = b""
-        subprocess.run = lambda cmd, *a, _r=answer, **k: _r
+    print("[启动器列表：进程表 UNKNOWN 不当成「启动器已关」（审计 11-08 A-22）]")
+    for label, ans, want in (
+        ("进程表不可读 (UNKNOWN)", (winproc.ProcState.UNKNOWN, []), None),
+        ("进程表可读且为空 (GONE)", (winproc.ProcState.GONE, []), []),
+        ("进程表可读且命中启动器", (winproc.ProcState.ALIVE, [PROCS[0]]), [(4242, PROCS[0].exe)]),
+    ):
+        winproc.find_by_name = lambda names, *, cmdline_sub=None, exe_under=None, _a=ans: _a
         try:
             check(label, pk._wuwa_launcher_procs(root), want)
         finally:
-            subprocess.run = real_run
+            winproc.find_by_name = real_find
     echofarm.game_alive = real_alive
 
 

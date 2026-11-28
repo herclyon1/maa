@@ -2648,20 +2648,21 @@ def _part_dispatch_guard_idle():
     """run-one.sh wait-idle waits on dispatch_guard.py idle's exit code, not on the status wording.
     """
     import runpy
-    import subprocess
+    import types
+    import psutil
 
     ROOT = Path(__file__).resolve().parents[2]
     GUARD = ROOT / "scripts" / "windows" / "dispatch_guard.py"
 
-    def idle_exit(tasklist: str, okww_pids: str = "") -> int:
-        """dispatch_guard.py idle's exit code with `tasklist` as the process list and
-    `okww_pids` as the PowerShell query for OK-WW's own python (okww_pids)."""
-        real_run = subprocess.run
+    def idle_exit(procs_list: list[tuple[int, str, list[str]]]) -> int:
+        """dispatch_guard.py idle's exit code with mocked psutil.process_iter."""
+        real_iter = psutil.process_iter
 
-        def fake(cmd, *a, **k):
-            out = tasklist if cmd == ["tasklist"] else okww_pids
-            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
-        subprocess.run = fake
+        def fake_iter(attrs=None):
+            return [types.SimpleNamespace(info={"pid": pid, "name": name, "cmdline": cmd, "create_time": 1.0})
+                    for pid, name, cmd in procs_list]
+
+        psutil.process_iter = fake_iter
         argv = sys.argv
         sys.argv = [str(GUARD), "idle"]
         try:
@@ -2669,51 +2670,42 @@ def _part_dispatch_guard_idle():
         except SystemExit as e:
             return int(e.code or 0)
         finally:
-            subprocess.run, sys.argv = real_run, argv
+            psutil.process_iter, sys.argv = real_iter, argv
         return 0
 
     print("[idle：只看有没有脚本或游戏在跑，退出码说话]")
-    check("什么都没在跑 → 0", idle_exit("System Idle Process  0\nexplorer.exe  1234\n"), 0)
-    check("MaaEnd 在跑 → 3", idle_exit("MaaEnd.exe  4321\n"), 3)
-    check("只有游戏开着 → 3", idle_exit("Endfield.exe  5555\n"), 3)
-    check("OK-WW 自己的 python 在跑 → 3", idle_exit("explorer.exe  1234\n", okww_pids="7996\n"), 3)
+    check("什么都没在跑 → 0", idle_exit([(0, "System Idle Process", []), (1234, "explorer.exe", [])]), 0)
+    check("MaaEnd 在跑 → 3", idle_exit([(4321, "MaaEnd.exe", [])]), 3)
+    check("只有游戏开着 → 3", idle_exit([(5555, "Endfield.exe", [])]), 3)
+    check("OK-WW 自己的 python 在跑 → 3",
+          idle_exit([(1234, "explorer.exe", []), (7996, "pythonw.exe", [r"D:\ark\okww\data\apps\ok-ww\working\main.py"])]), 3)
     run_one = (ROOT / "scripts" / "mac" / "run-one.sh").read_text(encoding="utf-8")
     check("run-one.sh wait-idle 用的是 idle 的退出码，不 grep 状态那一行", ("--py \"$G\" idle" in run_one, "grep" in run_one), (True, False))
 
 
 def _part_dispatch_guard_self():
     """The busy gate must not mistake itself for a running script."""
-    import re
+    ROOT = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(ROOT / "scripts" / "windows"))
+    import dispatch_guard as g
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
-    SRC = (Path(__file__).resolve().parents[2] / "scripts" / "windows"
-           / "dispatch_guard.py").read_text(encoding="utf-8")
-
-    pattern = re.search(r"CommandLine -like '([^']+)'", SRC)
     print("[判据必须是安装路径，不是一个能出现在参数里的词]")
-    check("找得到那条匹配", bool(pattern))
-    like = pattern.group(1) if pattern else ""
-    check(f"带路径分隔符（{like}）", "\\" in like)
-
-    def matches(cmdline: str) -> bool:
-        """PowerShell -like, case-insensitive, * only."""
-        body = re.escape(like).replace(r"\*", ".*")
-        return re.fullmatch(body, cmdline, re.IGNORECASE) is not None
+    check("OKWW_CMD_SUB 存在", bool(g.OKWW_CMD_SUB))
+    check(f"带路径分隔符（{g.OKWW_CMD_SUB}）", "\\" in g.OKWW_CMD_SUB)
 
     print("[真在跑的两种起法都要认出来]")
     check("AUTO-MAS 起的 pythonw",
-          matches(r"D:\ark\okww\data\apps\ok-ww\python\pythonw.exe D:\ark\okww\data\apps\ok-ww\working\main.py -t 1 -e"))
+          g._is_okww_cmdline(r"D:\ark\okww\data\apps\ok-ww\python\pythonw.exe D:\ark\okww\data\apps\ok-ww\working\main.py -t 1 -e"))
     check("手动起的 python",
-          matches(r"D:\ark\okww\data\apps\ok-ww\python\python.exe main.py -t 2"))
+          g._is_okww_cmdline(r"D:\ark\okww\data\apps\ok-ww\python\python.exe main.py -t 2"))
 
     print("[闸门自己和别的脚本不许被算进去]")
     check("闸门自己（参数里带 OK-WW）",
-          matches(r"C:\Python314\python.exe C:\ProgramData\winrun-run-123.py OK-WW"), False)
+          g._is_okww_cmdline(r"C:\Python314\python.exe C:\ProgramData\winrun-run-123.py OK-WW"), False)
     check("参数里带小写 ok-ww 的别的命令",
-          matches(r"C:\Python314\python.exe something.py --script ok-ww"), False)
+          g._is_okww_cmdline(r"C:\Python314\python.exe something.py --script ok-ww"), False)
     check("中继自己",
-          matches(r"C:\Program Files\Python314\pythonservice.exe"), False)
+          g._is_okww_cmdline(r"C:\Program Files\Python314\pythonservice.exe"), False)
 
 
 def _part_dispatch_guard_silent():
@@ -2786,11 +2778,12 @@ def _part_dispatch_guard_silent():
         g.urllib.request.urlopen = urlopen
         g.running = lambda: runs.pop(0) if len(runs) > 1 else runs[0]
         g.post = lambda *a, **k: {"message": "操作成功"}
-        g.subprocess.run = lambda args, **k: kills.append(args)
+        g._kill_by_name = lambda exe: kills.append(("name", exe))
+        g._kill_pids = lambda pids: kills.extend(("pid", p) for p in pids)
         g.okww_pids = lambda: []
         g.time.sleep = lambda s: None
         ok, out = quiet(g.stop_all)
-        return ok, out, [k for k in kills if k and k[0] == "taskkill"]
+        return ok, out, kills
 
     print("[stop with AUTO-MAS unreachable and MAA still up: no taskkill]")
     ok, out, kills = stop_with(snapshots(REFUSED), [(["MAA"], [])])

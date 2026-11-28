@@ -1,4 +1,4 @@
-"""Process listing through WMI's COM interface - the one door that still exists."""
+"""桌面交互、本地 WinRT OCR 与进程查询/终止（进程层统一走 Win32 原生 winproc，零 WMI COM / 零裸 taskkill）。"""
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
@@ -9,93 +9,53 @@ import logging
 import math
 import re
 import shutil
-import subprocess
 import sys
 import threading
 import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from ark_relay.core import winproc
 from ark_relay.core.config import IS_WINDOWS, atomic_write_text, atomic_write_bytes
 
 _log_procs = logging.getLogger("ark.procs")
 
-# Properties are read through SWbemObject.Properties_, not as attributes
-# (`item.ProcessId`): once the relay's DispatchWithEvents
-# (service._AsyncSubscription) has generated pywin32's early-bound wrapper of the
-# WMI scripting library (C:\Windows\Temp\gen_py\...), an early-bound SWbemObject
-# has only the interface's own members and `item.ProcessId` raises
-# AttributeError. Properties_ works bound either way.
-#
-# Each try lets go of every COM object - and of the exception, whose traceback
-# holds them - before CoUninitialize. Released after it, they raise inside
-# Release ("Win32 exception occurred releasing IUnknown"), and keeping the
-# exception across tries crashed pythonservice.exe in pythoncom314.dll. A failed
-# try is repeated after a pause.
+# 进程枚举失败时的重试次数与间隔；同一次不可读故障期间只发 1 条 WARNING，恢复时复原状态。
 ATTEMPTS = 3
 PAUSE_SECONDS = 3.0
 _sleep = time.sleep
-_state = {"warned": False, "why": ""}   # one WARNING per outage (every WARNING reaches the group)
-_QUERY = "SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name='python.exe'"
+_state = {"warned": False, "why": ""}   # 每次不可读故障最多推 1 条群告警
 
 
-def _code(exc: BaseException) -> str:
-    """The COM error code when there is one (0x80041032 = the call was cancelled), else the class name."""
-    hr = getattr(exc, "hresult", None)
-    if hr is None and getattr(exc, "args", None) and isinstance(exc.args[0], int):
-        hr = exc.args[0]
-    return f"错误码 0x{hr & 0xFFFFFFFF:08X}" if isinstance(hr, int) else type(exc).__name__
-
-
-def _prop(item, name: str):
-    return item.Properties_(name).Value
-
-
-def _query_once(query: str = _QUERY) -> "tuple[list[tuple[int, str]] | None, str]":
-    """One try in its own COM initialisation: (rows, "") or (None, why). Never raises,
-    and no COM object or exception outlives the CoUninitialize."""
+def _query_python_once(hosts: "tuple[str, ...]") -> "tuple[list[tuple[int, str]] | None, str]":
+    """通过 winproc.find_by_name 查一次指定 Python 宿主进程：成功返回 ([(pid, cmdline)], '')，失败返回 (None, 原因)。"""
     try:
-        import pythoncom  # noqa: PLC0415
-        import win32com.client  # noqa: PLC0415
-    except ImportError:
-        return None, "没有 pywin32"
-    pythoncom.CoInitialize()
-    try:
-        wmi = res = item = None
-        rows, why = [], ""
-        try:
-            wmi = win32com.client.GetObject("winmgmts:\\\\.\\root\\cimv2")
-            res = wmi.ExecQuery(query)
-            for item in res:
-                rows.append((int(_prop(item, "ProcessId")), str(_prop(item, "CommandLine") or "")))
-        except Exception as exc:  # noqa: BLE001 - becomes a plain string; the object must not live on
-            why = _code(exc)
-            rows = None
-        item = res = wmi = None
-        return rows, why
-    finally:
-        pythoncom.CoUninitialize()
+        state, infos = winproc.find_by_name(hosts)
+    except Exception as exc:  # noqa: BLE001 - 任何系统层异常转成纯文本原因，保证不抛崩溃
+        return None, f"{type(exc).__name__}: {exc}"
+    if state is winproc.ProcState.UNKNOWN:
+        return None, "进程表不可读（UNKNOWN）"
+    rows = [(p.pid, " ".join(p.cmdline) if p.cmdline else p.exe) for p in infos]
+    return rows, ""
 
 
 def last_failure() -> str:
-    """Why the last call returned None (plain words), '' after a success."""
+    """最近一次 python_processes 返回 None 的白话原因；上次成功后清空为 ''。"""
     return _state["why"]
 
 
 def python_processes(*, warn: bool = True,
                      hosts: "tuple[str, ...]" = ("python.exe",)) -> "list[tuple[int, str]] | None":
-    """(pid, command line) of every python.exe, or None when every try of the query failed.
+    """返回所有指定 Python 宿主进程的 (pid, 完整命令行) 列表；全部尝试都读不到时返回 None。
 
-    `hosts` widens the image names (OK-WW runs as pythonw.exe: config.PYTHON_HOSTS).
-    `warn=False` is for a caller that reports the failure itself (the boot self-check
-    pushes one alarm naming it); that report counts as this outage's one, so a later
-    caller does not push the same cause again."""
-    query = _QUERY if tuple(hosts) == ("python.exe",) else (
-        "SELECT ProcessId, CommandLine FROM Win32_Process WHERE "
-        + " OR ".join(f"Name='{h}'" for h in hosts))
+    - hosts 默认仅查 python.exe；传入 config.PYTHON_HOSTS 时同时涵盖 pythonw.exe（OK-WW 宿主）；
+    - 底层直接走 Win32 原生 winproc（psutil），不再初始化 COM 或查询 winmgmts，彻底杜绝 COM 崩溃；
+    - warn=False 留给开机自检等自行汇总报警的调用方，同样计入本次故障已报，避免后续重复刷群。
+    """
+    host_tuple = tuple(hosts)
     whys = []
     for i in range(ATTEMPTS):
-        rows, why = _query_once(query)
+        rows, why = _query_python_once(host_tuple)
         if rows is not None:
             if whys:
                 # 瞬态查进程表重试成功：记 info（不进日报、不刷群）；全部尝试失败时在下方打 warning 直推企微群。
@@ -104,8 +64,6 @@ def python_processes(*, warn: bool = True,
             _state["why"] = ""
             return rows
         whys.append(why)
-        if why == "没有 pywin32":
-            break
         _log_procs.info("程序列表这次没读到（第 %d 次，%s）", i + 1, why)
         if i + 1 < ATTEMPTS:
             _sleep(PAUSE_SECONDS)
@@ -929,42 +887,17 @@ def ocr_image_file(path: Path, timeout: float = 15.0) -> "str | None":
     return "\n".join(str(ln.get("text") or "") for ln in lines).strip()
 
 
-# taskkill's exit code when no process has that image name: not being there is not
-# an error here. Exit code 1 can also happen when every matched PID exited between
-# taskkill's snapshot and TerminateProcess (2026-11-25 10:05:19 Endfield.exe PID 5224:
-# 「错误: 无法终止进程 ... 原因: 没有此任务的实例在运行。」). Any other non-zero
-# code (1 = access denied) is a kill that failed.
-_TASKKILL_NOT_FOUND = 128
-_TASKKILL_GONE = ("没有此任务的实例在运行", "there is no running instance of the task")
-
-
-def _taskkill_already_gone(returncode: int, out: str) -> bool:
-    """True when taskkill returned 1 solely because every matched PID was already gone."""
-    if returncode != 1:
-        return False
-    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
-    reasons = [ln for ln in lines if ln.lower().startswith(("原因:", "原因：", "reason:"))]
-    errors = [ln for ln in lines if ln.lower().startswith(("错误:", "错误：", "error:"))]
-    return (bool(reasons) and len(reasons) >= len(errors)
-            and all(any(m in r.lower() for m in _TASKKILL_GONE) for r in reasons))
-
-
 def kill(*names: str) -> bool:
-    """taskkill a few process names; not being there is not an error."""
+    """按进程名列表通过 Win32 原生 winproc 强制结束目标程序（程序本就不在或竞态已退出均不算错）。"""
     ok = True
     for name in names:
         try:
-            r = subprocess.run(["taskkill", "/F", "/IM", name],
-                               capture_output=True, timeout=30)
-        except (OSError, subprocess.SubprocessError) as exc:
-            log.warning("结束 %s 的命令没能运行：%s", name, exc)
+            done, why = winproc.terminate_by_name((name,), tree=False, timeout=30.0)
+        except Exception as exc:  # noqa: BLE001 - 防测试替身或底层异常中断其余进程关闭
+            log.warning("结束 %s 没成功：%s", name, exc)
             ok = False
             continue
-        if r.returncode not in (0, _TASKKILL_NOT_FOUND):
-            out = ((r.stdout or b"") + (r.stderr or b"")).decode("gbk", "replace").strip()
-            if _taskkill_already_gone(r.returncode, out):
-                log.info("结束 %s：进程已自行退出（%s）", name, " ".join(out.split()))
-                continue
-            log.warning("结束 %s 没成功（退出码 %s）：%s", name, r.returncode, out)
+        if not done:
+            log.warning("结束 %s 没成功：%s", name, why)
             ok = False
     return ok

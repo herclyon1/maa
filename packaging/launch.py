@@ -77,8 +77,12 @@ def _main_running() -> bool:
 
 
 def _run_task() -> None:
-    subprocess.run(["schtasks.exe", "/run", "/tn", MAIN_TASK], capture_output=True,
-                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    """触发主计划任务拉起中继（带 30 秒超时保护，超时或失败交由 relaunch 重试）。"""
+    try:
+        subprocess.run(["schtasks.exe", "/run", "/tn", MAIN_TASK], capture_output=True,
+                       timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def _watchdog_stopping() -> "bool | None":

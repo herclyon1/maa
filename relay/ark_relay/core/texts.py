@@ -990,7 +990,7 @@ _RELAY_PARTS = {
     "ark.runs": "按每趟记录做的机器上核对", "ark.system": "中继自身的机器上核对",
     "ark.macpush": "报警直送", "ark.phone_banners": "手机通道和卡池核对", "ark.shiftcheck": "收工体检",
     "ark.stagegate": "关卡能不能去的检查", "ark.techlog": "技术日志", "ark.weekgate": "鸣潮周常开关",
-    "ark.procwatch": "关机防护", "ark.ak_activity": "明日方舟活动提醒", "ark.friend_events": "好友微信提醒",
+    "ark.procwatch": "关机防护", "ark.winproc": "程序管理", "ark.ak_activity": "明日方舟活动提醒", "ark.friend_events": "好友微信提醒",
 }
 
 

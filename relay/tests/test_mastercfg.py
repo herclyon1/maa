@@ -1813,10 +1813,12 @@ def _part_maaend_watchdog_main():
         r.step(60)
         check("plugin exited before plugin_paths -> nothing left", _body_calls[-1][1].get("left", []), [])
 
-        # _taskkill: rc=1 「操作不被支持」 when cpp-algo.exe is mid-abort -> re-checked via _tasklist
-        import subprocess as _sp
-        real_run, real_tl, real_sleep = maaend_watchdog.subprocess.run, maaend_watchdog._tasklist, maaend_watchdog.time.sleep
+        # _taskkill: 走 winproc.terminate_pid（tree=False 不杀游戏）；若 cpp-algo.exe 退出瞬间短暂拒绝访问，经 _tasklist 复核已不在即算成功
+        from ark_relay.core import winproc
+        real_tpid, real_snap = winproc.terminate_pid, winproc.snapshot
+        real_tl, real_sleep = maaend_watchdog._tasklist, maaend_watchdog.time.sleep
         _tk_warns = []
+        _seen_tree = []
 
         class _TkWarnH(logging.Handler):
             def emit(self, rec):
@@ -1826,32 +1828,35 @@ def _part_maaend_watchdog_main():
         _h = _TkWarnH()
         maaend_watchdog.log.addHandler(_h)
         try:
-            err_bytes = "错误: 无法终止 PID 为 3224 的进程。\r\n原因: 操作不被支持。\r\n".encode("gbk")
-            maaend_watchdog.subprocess.run = lambda *a, **kw: _sp.CompletedProcess(a[0], 1, b"", err_bytes)
+            def _fake_denied(pid, *, expected_name=None, tree=False, timeout=10.0):
+                _seen_tree.append(tree)
+                return False, "拒绝访问（PID 3224）"
+
+            winproc.terminate_pid = _fake_denied
             maaend_watchdog.time.sleep = lambda _s: None
             maaend_watchdog._tasklist = lambda: [("System", 4)]
-            check("_taskkill rc=1 操作不被支持但进程已不在 -> (True, '')",
+            check("_taskkill 退出瞬间短暂拒绝访问但复核进程已不在 -> (True, '')",
                   maaend_watchdog._taskkill(3224, "cpp-algo.exe"), (True, ""))
+            check("严格 tree=False 不连杀 Endfield.exe", _seen_tree, [False])
             check("已自行退出时不打 WARNING（不误报中继自己报错）", _tk_warns, [])
             maaend_watchdog._tasklist = lambda: [("System", 4), ("cpp-algo.exe", 3224)]
-            check("_taskkill rc=1 操作不被支持且进程仍在 -> (False, '退出码 1')",
-                  maaend_watchdog._taskkill(3224, "cpp-algo.exe"), (False, "退出码 1"))
+            check("_taskkill 拒绝访问且进程仍在 -> (False, 含拒绝访问)",
+                  maaend_watchdog._taskkill(3224, "cpp-algo.exe")[0], False)
             check("真没死时仍打 WARNING", len(_tk_warns), 1)
-            # Real zh-CN Windows rc=0 no-match output: 「信息: 没有运行的带有指定标准的任务。」
+            # 进程早已自行退出时 winproc.terminate_pid 直接返回 (True, "")
             _tk_warns.clear()
-            rc0_bytes = "信息: 没有运行的带有指定标准的任务。\r\n".encode("gbk")
-            maaend_watchdog.subprocess.run = lambda *a, **kw: _sp.CompletedProcess(a[0], 0, rc0_bytes, b"")
-            maaend_watchdog._tasklist = lambda: [("System", 4)]
-            check("_taskkill rc=0 真实中文无匹配且进程已不在 -> (True, '')",
+            winproc.terminate_pid = lambda pid, *, expected_name=None, tree=False, timeout=10.0: (True, "")
+            check("_taskkill 目标已退出 -> (True, '')",
                   maaend_watchdog._taskkill(3224, "cpp-algo.exe"), (True, ""))
-            check("rc=0 已自行退出不打 WARNING", _tk_warns, [])
-            # _tasklist fail-safe: non-zero returncode returns None (never [] -> false dead)
+            check("已自行退出不打 WARNING", _tk_warns, [])
+            # _tasklist fail-safe: UNKNOWN 返回 None（绝不伪装成空列表）
             maaend_watchdog._tasklist = real_tl
-            maaend_watchdog.subprocess.run = lambda *a, **kw: _sp.CompletedProcess(a[0], 1, b"", b"err")
-            check("_tasklist 非零退出码返回 None，不误判进程已不在", maaend_watchdog._tasklist(), None)
+            winproc.snapshot = lambda: (winproc.ProcState.UNKNOWN, [])
+            check("_tasklist 进程表不可读返回 None，不误判进程已不在", maaend_watchdog._tasklist(), None)
         finally:
             maaend_watchdog.log.removeHandler(_h)
-            maaend_watchdog.subprocess.run = real_run
+            winproc.terminate_pid = real_tpid
+            winproc.snapshot = real_snap
             maaend_watchdog._tasklist = real_tl
             maaend_watchdog.time.sleep = real_sleep
     finally:
@@ -1891,26 +1896,32 @@ def _part_maaend_watchdog_main():
     r.run_for(660)
     check("lines once, then silence -> the normal stall kill", r.killed, [MAAEND_PID, 21932, 21940])
 
-    print("\n[_taskkill reads success from the output: a filter that matches nothing still exits 0]")
-    real_run = maaend_watchdog.subprocess.run
+    print("\n[_taskkill delegates to winproc.terminate_pid with expected_name and tree=False]")
+    from ark_relay.core import winproc as _wp
+    real_tpid2, real_tl2, real_sl2 = _wp.terminate_pid, maaend_watchdog._tasklist, maaend_watchdog.time.sleep
     calls = []
 
-    def fake_run(out, rc=0):
-        def run(args, **kw):
-            calls.append(args)
-            return type("R", (), {"returncode": rc, "stdout": out.encode("gbk"), "stderr": b""})()
-        return run
+    def fake_tpid(res):
+        def _run(pid, *, expected_name=None, tree=False, timeout=10.0):
+            calls.append((pid, expected_name, tree))
+            return res
+        return _run
 
     try:
-        maaend_watchdog.subprocess.run = fake_run("成功: 已终止 PID 为 21260 的进程。")
+        maaend_watchdog.time.sleep = lambda _s: None
+        _wp.terminate_pid = fake_tpid((True, ""))
         check("成功 -> ended", maaend_watchdog._taskkill(21260, "MaaEnd.exe"), (True, ""))
-        check("filters on PID and image", calls[-1], ["taskkill", "/F", "/FI", "PID eq 21260", "/FI", "IMAGENAME eq MaaEnd.exe"])
-        maaend_watchdog.subprocess.run = fake_run("信息: 没有运行的带有指定标准的任务。")
-        check("no match, exit 0 -> not ended", maaend_watchdog._taskkill(21260, "MaaEnd.exe")[0], False)
-        maaend_watchdog.subprocess.run = fake_run("错误: 无法终止", rc=128)
-        check("exit 128 -> not ended", maaend_watchdog._taskkill(21260, "MaaEnd.exe"), (False, "退出码 128"))
+        check("filters on PID, image and tree=False", calls[-1], (21260, "MaaEnd.exe", False))
+        # PID 被复用为其他进程名：winproc 防复用拒绝，且 _tasklist 里该 PID 不再是 MaaEnd.exe -> 若仍活着同 PID+image 才算失败
+        maaend_watchdog._tasklist = lambda: [("MaaEnd.exe", 21260)]
+        _wp.terminate_pid = fake_tpid((False, "PID 21260 程序名不匹配（实际 notepad.exe，期望 MaaEnd.exe）"))
+        check("name mismatch / error while live -> not ended", maaend_watchdog._taskkill(21260, "MaaEnd.exe")[0], False)
+        _wp.terminate_pid = fake_tpid((False, "拒绝访问（PID 21260）"))
+        check("access denied while live -> not ended", maaend_watchdog._taskkill(21260, "MaaEnd.exe"), (False, "拒绝访问（PID 21260）"))
     finally:
-        maaend_watchdog.subprocess.run = real_run
+        _wp.terminate_pid = real_tpid2
+        maaend_watchdog._tasklist = real_tl2
+        maaend_watchdog.time.sleep = real_sl2
 
     check("目录监听在测试期间没掉过", _drops.msgs, [])
 

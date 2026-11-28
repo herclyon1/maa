@@ -19,6 +19,10 @@
 # 2026-10-06 (docs/ERROR-LEDGER-1010.md, item 17). Latest on PyPI: 12.3.0.
 Pillow==12.3.0
 
+# 进程枚举、按名/PID 终止与 I/O 计数（ark_relay/core/winproc.py，底层直调 Win32 原生 API，
+# 彻底替代 tasklist / taskkill / WMI COM 进程监听；不加 win32 标记以保证 Mac 测试环境同版本实测）。
+psutil==7.2.2
+
 # 14 modules: pythoncom, win32com (ark_relay/procs.py, service.py), win32api
 # (ark_relay/errwatch.py, service.py), win32con, win32process
 # (ark_relay/preupdate_common.py, service.py), win32profile, win32security,

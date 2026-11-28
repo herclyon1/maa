@@ -21,7 +21,6 @@ import json
 import os
 import re
 import sqlite3
-import subprocess
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -37,10 +36,11 @@ import arklog
 import relay_code
 
 API = "http://127.0.0.1:36163"
-PWSH = r"C:\Program Files\PowerShell\7\pwsh.exe"
 # 游戏进程留给 AUTO-MAS/脚本自己关；这里只认「脚本在不在跑」
 SCRIPT_EXES = ("MAA.exe", "MaaEnd.exe")
 GAME_EXES = ("dnplayer.exe", "Client-Win64-Shipping.exe", "Endfield.exe")
+OKWW_PY_HOSTS = ("pythonw.exe", "python.exe")
+OKWW_CMD_SUB = "\\ok-ww\\"
 TZ_BJ = timezone(timedelta(hours=8))
 TZ_AUTOMAS = timezone(timedelta(hours=4))
 HISTORY_DIR = r"D:\ark\automas\history"
@@ -82,33 +82,215 @@ def post(path, body=None):
         return {"HTTP": e.code, "msg": e.read().decode()[:120]}
 
 
-def okww_pids():
-    out = subprocess.run(
-        [PWSH, "-NoProfile", "-Command",
-         # Both hosts: AUTO-MAS runs OK-WW under pythonw.exe, okww-task.sh under
-         # python.exe. Watching only the first left the manual path invisible
-         # to this gate and to the red button alike.
-         #
-         # Match the install path, not a bare 「ok-ww」. PowerShell's -like is
-         # case-insensitive, so 「*ok-ww*」 also matched this very script's own
-         # command line whenever it was called as `run-one.sh OK-WW` - the gate saw
-         # itself, reported 「ok-ww 还在跑」 and refused every manual dispatch, while
-         # `run-one.sh status` (no such argument) said the machine was idle.
-         # A path fragment cannot appear in an argument: it carries separators.
-         "Get-CimInstance Win32_Process -Filter \"Name='pythonw.exe' or Name='python.exe'\" | "
-         r"Where-Object { $_.CommandLine -like '*\ok-ww\*' } | "
-         "Select-Object -ExpandProperty ProcessId"],
-        capture_output=True, text=True, errors="replace").stdout.split()
-    return out
+def _is_okww_cmdline(cmdline: str) -> bool:
+    """判断命令行是否属于 OK-WW 安装目录（带路径分隔符，杜绝把 dispatch_guard start OK-WW 自己算成在跑）。"""
+    return OKWW_CMD_SUB in str(cmdline or "").replace("/", "\\").lower()
+
+
+def _ctypes_list_procs() -> "list[tuple[int, str, str, float, int]] | None":
+    """标准库 Win32 ctypes 兜底：裸系统 Python 无 psutil 时枚举 (pid, name, cmdline, create_time, ppid)。"""
+    if os.name != "nt":
+        return []
+    import ctypes  # noqa: PLC0415
+    from ctypes import wintypes  # noqa: PLC0415
+
+    class _PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_void_p),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    class _UNICODE_STRING(ctypes.Structure):
+        _fields_ = [
+            ("Length", wintypes.USHORT),
+            ("MaximumLength", wintypes.USHORT),
+            ("Buffer", wintypes.LPWSTR),
+        ]
+
+    class _FILETIME(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+    k32 = ctypes.windll.kernel32
+    ntdll = ctypes.windll.ntdll
+    snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+    if snap == wintypes.HANDLE(-1).value:
+        return None
+    rows: list[tuple[int, str, str, float, int]] = []
+    try:
+        pe = _PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(pe)
+        if not k32.Process32FirstW(snap, ctypes.byref(pe)):
+            return None
+        while True:
+            pid = int(pe.th32ProcessID)
+            ppid = int(pe.th32ParentProcessID)
+            name = str(pe.szExeFile or "")
+            cmdline = ""
+            ctime = 0.0
+            h = k32.OpenProcess(0x1000, False, pid)
+            if h:
+                try:
+                    ct, et, kt, ut = _FILETIME(), _FILETIME(), _FILETIME(), _FILETIME()
+                    if k32.GetProcessTimes(h, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
+                        ft100 = (ct.dwHighDateTime << 32) | ct.dwLowDateTime
+                        # FILETIME (1601-01-01 起百纳秒) 转 Unix 秒
+                        ctime = max(0.0, (ft100 - 116444736000000000) / 10_000_000.0)
+                    if name.lower() in OKWW_PY_HOSTS:
+                        ret_len = wintypes.ULONG(0)
+                        ntdll.NtQueryInformationProcess(h, 60, None, 0, ctypes.byref(ret_len))
+                        if ret_len.value > 0:
+                            buf = ctypes.create_string_buffer(ret_len.value)
+                            if ntdll.NtQueryInformationProcess(h, 60, buf, ret_len.value, ctypes.byref(ret_len)) == 0:
+                                us = _UNICODE_STRING.from_buffer(buf)
+                                if us.Buffer and us.Length:
+                                    cmdline = ctypes.wstring_at(us.Buffer, us.Length // 2)
+                finally:
+                    k32.CloseHandle(h)
+            rows.append((pid, name, cmdline, ctime, ppid))
+            if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                break
+    finally:
+        k32.CloseHandle(snap)
+    return rows
+
+
+def _list_procs() -> "list[tuple[int, str, str, float]] | None":
+    """枚举当前全部进程 (pid, name, cmdline, create_time)；优先 psutil，无 psutil 回退标准库 ctypes。"""
+    try:
+        import psutil  # noqa: PLC0415
+    except ImportError:
+        raw = _ctypes_list_procs()
+        return None if raw is None else [(pid, name, cmd, ct) for pid, name, cmd, ct, _ in raw]
+
+    rows: list[tuple[int, str, str, float]] = []
+    try:
+        for proc in psutil.process_iter(attrs=("pid", "name", "cmdline", "create_time")):
+            try:
+                info = proc.info
+                pid = int(info.get("pid") or 0)
+                name = str(info.get("name") or "")
+                cmdline = " ".join(str(x) for x in (info.get("cmdline") or ()))
+                ctime = float(info.get("create_time") or 0.0)
+                rows.append((pid, name, cmdline, ctime))
+            except (psutil.NoSuchProcess, psutil.ZombieProcess, TypeError, ValueError):
+                continue
+    except Exception:  # noqa: BLE001 - 枚举异常时返回 None（fail-closed）
+        return None
+    return rows
+
+
+def _ctypes_kill_tree(root_pids: "list[int]") -> None:
+    """标准库 Win32 ctypes 兜底：按父子关系收集进程树并逐个 TerminateProcess。"""
+    if os.name != "nt" or not root_pids:
+        return
+    import ctypes  # noqa: PLC0415
+    raw = _ctypes_list_procs() or []
+    children: dict[int, list[int]] = {}
+    for pid, _name, _cmd, _ct, ppid in raw:
+        children.setdefault(ppid, []).append(pid)
+    order: list[int] = []
+    seen: set[int] = set()
+    stack = list(root_pids)
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        for ch in children.get(cur, ()):
+            stack.append(ch)
+        order.append(cur)
+    k32 = ctypes.windll.kernel32
+    # 先子后父结束
+    for pid in reversed(order):
+        h = k32.OpenProcess(0x0001 | 0x00100000, False, int(pid))
+        if not h:
+            continue
+        try:
+            if k32.TerminateProcess(h, 1):
+                k32.WaitForSingleObject(h, 3000)
+        finally:
+            k32.CloseHandle(h)
+
+
+def _kill_pids(pids: "list[int]") -> None:
+    """按 PID 列表连带子进程树强制终止（优先 psutil，无 psutil 回退标准库 ctypes）。"""
+    clean = [int(p) for p in pids if int(p) > 0]
+    if not clean:
+        return
+    try:
+        import psutil  # noqa: PLC0415
+    except ImportError:
+        _ctypes_kill_tree(clean)
+        return
+
+    targets = []
+    seen: set[int] = set()
+    for pid in clean:
+        try:
+            proc = psutil.Process(pid)
+            for ch in proc.children(recursive=True):
+                if ch.pid not in seen:
+                    seen.add(ch.pid)
+                    targets.append(ch)
+            if proc.pid not in seen:
+                seen.add(proc.pid)
+                targets.append(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+    for proc in targets:
+        try:
+            proc.terminate()
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+    if targets:
+        _gone, alive = psutil.wait_procs(targets, timeout=3.0)
+        for proc in alive:
+            try:
+                proc.kill()
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+        if alive:
+            psutil.wait_procs(alive, timeout=2.0)
+
+
+def _kill_by_name(exe: str) -> None:
+    """按进程名（大小写不敏感）连带子进程树强制终止。"""
+    procs = _list_procs()
+    if not procs:
+        return
+    want = exe.lower()
+    _kill_pids([pid for pid, name, _cmd, _ct in procs if name.lower() == want])
+
+
+def okww_pids() -> "list[str]":
+    """返回所有属于 OK-WW 安装目录的 pythonw.exe / python.exe 的 PID 字符串列表（零 PowerShell）。"""
+    procs = _list_procs()
+    if not procs:
+        return []
+    return [
+        str(pid) for pid, name, cmd, _ct in procs
+        if name.lower() in OKWW_PY_HOSTS and _is_okww_cmdline(cmd)
+    ]
 
 
 def running():
-    tl = subprocess.run(["tasklist"], capture_output=True, text=True,
-                        errors="replace").stdout
-    busy = [e[:-4] for e in SCRIPT_EXES if e in tl]
+    """查询当前在跑的脚本与游戏名列表（fail-closed：进程表不可读时不判为空闲）。"""
+    procs = _list_procs()
+    if procs is None:
+        return ["进程表不可读"], []
+    live = {name.lower() for _pid, name, _cmd, _ct in procs if name}
+    busy = [e[:-4] for e in SCRIPT_EXES if e.lower() in live]
     if okww_pids():
         busy.append("ok-ww")
-    games = [e[:-4] for e in GAME_EXES if e in tl]
+    games = [e[:-4] for e in GAME_EXES if e.lower() in live]
     return busy, games
 
 
@@ -123,23 +305,22 @@ def qids():
 
 
 def _proc_start_times() -> list[str]:
-    """Single pwsh CIM query returning ['label(pid) HH:MM:SS 起', ...] for active scripts/games."""
-    exes = ",".join(f"'{e}'" for e in SCRIPT_EXES + GAME_EXES)
-    ps = (
-        f"$exes = @({exes}); "
-        "Get-CimInstance Win32_Process | ForEach-Object { "
-        "$n = $_.Name; $c = $_.CommandLine; $st = if ($_.CreationDate) { $_.CreationDate.ToString('HH:mm:ss') } else { '?' }; "
-        "if ($exes -contains $n) { Write-Output ($n.Substring(0, $n.Length - 4) + '|' + $_.ProcessId + '|' + $st) } "
-        r"elseif (($n -eq 'pythonw.exe' -or $n -eq 'python.exe') -and $c -like '*\ok-ww\*') "
-        "{ Write-Output ('ok-ww|' + $_.ProcessId + '|' + $st) } }"
-    )
-    out = subprocess.run([PWSH, "-NoProfile", "-Command", ps],
-                         capture_output=True, text=True, errors="replace", timeout=15).stdout
-    rows = []
-    for line in out.splitlines():
-        parts = [p.strip() for p in line.split("|")]
-        if len(parts) == 3 and parts[0]:
-            rows.append(f"{parts[0]}(pid {parts[1]}, {parts[2]} 起)")
+    """用一次原生进程枚举返回所有在跑脚本/游戏的 ['名称(pid X, HH:MM:SS 起)', ...]（零 PowerShell）。"""
+    procs = _list_procs()
+    if not procs:
+        return []
+    want = {e.lower(): e[:-4] for e in SCRIPT_EXES + GAME_EXES}
+    rows: list[str] = []
+    for pid, name, cmd, ctime in procs:
+        low = name.lower()
+        if low in want:
+            label = want[low]
+        elif low in OKWW_PY_HOSTS and _is_okww_cmdline(cmd):
+            label = "ok-ww"
+        else:
+            continue
+        st = datetime.fromtimestamp(ctime, TZ_BJ).strftime("%H:%M:%S") if ctime > 0 else "?"
+        rows.append(f"{label}(pid {pid}, {st} 起)")
     return rows
 
 
@@ -291,7 +472,7 @@ def _status_details(busy, games, *, now_epoch: float | None = None, today_str: s
             starts = _proc_start_times()
             if starts:
                 print("进程启动:", "；".join(starts))
-        except (OSError, subprocess.SubprocessError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             pass
     try:
         live = live_tasks(timeout=3, quiet=True)
@@ -415,11 +596,10 @@ def stop_all():
         print("  残留:", busy + games, "→ 问不到 AUTO-MAS，不 taskkill：直接杀会被它当成崩溃、"
               "整队重试（2026-09-01 那条连锁）。等 AUTO-MAS 接口能连上再 stop")
     elif busy or games:
-        print("  残留:", busy + games, "→ taskkill")
+        print("  残留:", busy + games, "→ 原生进程树终止")
         for exe in SCRIPT_EXES + GAME_EXES:
-            subprocess.run(["taskkill", "/IM", exe, "/T", "/F"], capture_output=True)
-        for pid in okww_pids():
-            subprocess.run(["taskkill", "/PID", pid, "/T", "/F"], capture_output=True)
+            _kill_by_name(exe)
+        _kill_pids([int(pid) for pid in okww_pids() if str(pid).isdigit()])
         time.sleep(8)
     # ③ 复查有没有被重新拉起——拉起就再停一轮，并且出声
     busy, games = running()

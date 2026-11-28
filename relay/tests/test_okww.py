@@ -922,15 +922,13 @@ def _part_okww_names_not_numbers():
 
 def _part_okww_python_filter():
     """Which pythons count as OK-WW's own, and what an unreadable list means."""
-    import fnmatch
     import re
 
+    from ark_relay.core import winproc
     from ark_relay.features import preupdate as P
 
-    def is_okww(cmdline: str, ps: str = P._OKWW_PY) -> bool:
-        """Does the Where-Object of `ps` keep a process with this command line?"""
-        pats = re.findall(r"-like\s+'([^']*)'", ps)
-        return any(fnmatch.fnmatchcase(cmdline.lower(), p.lower()) for p in pats)
+    def is_okww(cmdline: str) -> bool:
+        return P._is_okww_python(cmdline)
 
     print("[the filter: OK-WW's install folder, nothing else]")
     REAL = r'"D:\ark\okww\data\apps\ok-ww\python\pythonw.exe" D:\ark\okww\data\apps\ok-ww\working\main.py -t 2 -e'
@@ -948,52 +946,65 @@ def _part_okww_python_filter():
           re.findall(r'CommandLine -like "([^"]*)"', estop), [r"*\ok-ww\*"])
 
     print("[an unreadable list is None (unknown), never [] (none left)]")
-
-    class Done:
-        def __init__(self, rc, out=b"", err=b""):
-            self.returncode, self.stdout, self.stderr = rc, out, err
-
-    real_py = P._okww_py
+    real_find = winproc.find_by_name
     cases = [
-        ("nothing running: empty output, exit 0, no error", Done(0), []),
-        ("one running", Done(0, b'{"ProcessId":4242}'), [4242]),
-        ("two running", Done(0, b'[{"ProcessId":1},{"ProcessId":2}]'), [1, 2]),
-        ("the query failed: exit 1, empty output", Done(1, b"", b"Get-CimInstance : Invalid class"), None),
-        ("an error on stderr with empty output, exit 0", Done(0, b"", b"Get-CimInstance : Access denied"), None),
-        ("a nonzero exit even with output", Done(1, b'{"ProcessId":4242}'), None),
-        ("pwsh did not run at all", None, None),
+        ("nothing running: GONE -> []", (winproc.ProcState.GONE, []), []),
+        ("one running", (winproc.ProcState.ALIVE, [winproc.ProcInfo(4242, "pythonw.exe", "", (), 1.0)]), [4242]),
+        ("two running", (winproc.ProcState.ALIVE, [
+            winproc.ProcInfo(1, "pythonw.exe", "", (), 1.0),
+            winproc.ProcInfo(2, "python.exe", "", (), 1.0),
+        ]), [1, 2]),
+        ("process table unreadable: UNKNOWN -> None", (winproc.ProcState.UNKNOWN, []), None),
     ]
     try:
-        for label, done, want in cases:
-            P._okww_py = lambda tail, timeout=None, d=done: d
+        for label, ans, want in cases:
+            winproc.find_by_name = lambda names, *, cmdline_sub=None, exe_under=None, a=ans: a
             check(label, P.okww_python_pids(), want)
     finally:
-        P._okww_py = real_py
+        winproc.find_by_name = real_find
 
 
 def _part_okww_quiesce_order():
     """Stopping OK-WW has to kill the script before the game."""
-    import subprocess
-
+    from ark_relay.core import winproc
     from ark_relay.features import preupdate as pk
 
-    calls = []
-    real_run = subprocess.run
+    events = []
+    real_find, real_tpid, real_tbn = winproc.find_by_name, winproc.terminate_pid, winproc.terminate_by_name
+    okww_proc = winproc.ProcInfo(
+        7001, "pythonw.exe", "",
+        (r"D:\ark\okww\data\apps\ok-ww\python\pythonw.exe", r"D:\ark\okww\data\apps\ok-ww\working\main.py"), 1.0,
+    )
+    launcher_procs = [
+        winproc.ProcInfo(4242, "launcher.exe", r"D:\Wuthering Waves\launcher.exe", (), 1.0),
+        winproc.ProcInfo(5151, "launcher.exe", r"C:\Program Files\Other Game\launcher.exe", (), 1.0),
+    ]
 
-    class Done:
-        returncode = 0
-        stdout = b""
-        stderr = b""
+    def fake_find(names, *, cmdline_sub=None, exe_under=None):
+        names_t = tuple(names)
+        events.append(("find", names_t, cmdline_sub))
+        if cmdline_sub == pk._OKWW_PY_SUB:
+            return winproc.ProcState.ALIVE, [okww_proc]
+        if "launcher.exe" in names_t:
+            return winproc.ProcState.ALIVE, launcher_procs
+        return winproc.ProcState.GONE, []
 
-    subprocess.run = lambda *a, **k: (calls.append(list(a[0]) if a else []), Done())[1]
+    def fake_tpid(pid, *, expected_name=None, tree=False, timeout=10.0):
+        events.append(("kill_pid", pid, expected_name, timeout))
+        return True, ""
+
+    def fake_tbn(names, *, tree=False, timeout=10.0):
+        events.append(("kill_name", tuple(names), timeout))
+        return True, ""
+
+    winproc.find_by_name, winproc.terminate_pid, winproc.terminate_by_name = fake_find, fake_tpid, fake_tbn
     try:
         pk._okww_quiesce(sleep=lambda _s: None)
     finally:
-        subprocess.run = real_run
+        winproc.find_by_name, winproc.terminate_pid, winproc.terminate_by_name = real_find, real_tpid, real_tbn
 
-    flat = ["\n".join(str(x) for x in c) for c in calls]
-    script_at = next((i for i, c in enumerate(flat) if "ok-ww" in c and "CimInstance" in c), -1)
-    game_at = next((i for i, c in enumerate(flat) if "Client-Win64-Shipping.exe" in c), -1)
+    script_at = next((i for i, e in enumerate(events) if e[0] == "kill_pid" and e[1] == 7001), -1)
+    game_at = next((i for i, e in enumerate(events) if e[0] == "kill_name" and "Client-Win64-Shipping.exe" in e[1]), -1)
 
     print("[顺序：先停脚本，再关游戏]")
     check("停脚本这步在", script_at >= 0)
@@ -1001,77 +1012,43 @@ def _part_okww_quiesce_order():
     check("脚本排在游戏前面", script_at >= 0 and game_at >= 0 and script_at < game_at)
 
     print("[进程名：pythonw 也要算，刷声骸用的就是它]")
-    check("匹配 pythonw.exe", any("pythonw.exe" in c for c in flat))
-    check("匹配 python.exe", any("python.exe" in c for c in flat))
+    py_finds = [e[1] for e in events if e[0] == "find" and e[2] == pk._OKWW_PY_SUB]
+    check("匹配 pythonw.exe", any("pythonw.exe" in names for names in py_finds))
+    check("匹配 python.exe", any("python.exe" in names for names in py_finds))
 
     print("[游戏那几个进程一个都不能漏]")
+    killed_names = {n for e in events if e[0] == "kill_name" for n in e[1]}
     for name in ("ok-ww.exe", "Wuthering Waves.exe", "Client-Win64-Shipping.exe", "KRSDKExternal.exe"):
-        check(f"关掉 {name}", any(name in c for c in flat))
+        check(f"关掉 {name}", name in killed_names)
 
     print("[鸣潮启动器 launcher.exe：只按完整路径停，别处同名的不动（2026-09-30）]")
-    import json
-
-    PROCS = [{"ProcessId": 4242, "ExecutablePath": "D:\\Wuthering Waves\\launcher.exe"},
-             {"ProcessId": 5151, "ExecutablePath": "C:\\Program Files\\Other Game\\launcher.exe"}]
-
-    class Listed(Done):
-        stdout = json.dumps(PROCS).encode()
-
-    calls.clear()
-
-    def fake_run(*a, **k):
-        cmd = list(a[0]) if a else []
-        calls.append(cmd)
-        return Listed() if any("Name='launcher.exe'" in str(x) for x in cmd) else Done()
-
-    subprocess.run = fake_run
-    try:
-        pk._okww_quiesce(sleep=lambda _s: None)
-    finally:
-        subprocess.run = real_run
-    kills = [c for c in calls if c[:1] == ["taskkill"]]
-    check("路径是 \\Wuthering Waves\\launcher.exe 的那个被停（按 PID）",
-          ["taskkill", "/F", "/PID", "4242"] in kills)
-    check("别处的 launcher.exe 不动", any("5151" in c for c in kills), False)
-    check("从不按进程名 launcher.exe 去杀", any("launcher.exe" in c for c in kills), False)
-    check("列进程只查 launcher.exe", sum(1 for c in calls if any("Name='launcher.exe'" in str(x) for x in c)), 1)
-    check("只有一个时 PowerShell 给的是对象不是数组，也认", (
-        lambda: (setattr(Listed, "stdout", json.dumps(PROCS[0]).encode()),
-                 setattr(subprocess, "run", fake_run),
-                 pk._stop_wuwa_launcher())[-1])(), [4242])
-    subprocess.run = real_run
+    killed_pids = [e[1] for e in events if e[0] == "kill_pid"]
+    check("路径是 \\Wuthering Waves\\launcher.exe 的那个被停（按 PID）", 4242 in killed_pids)
+    check("别处的 launcher.exe 不动", 5151 in killed_pids, False)
+    check("从不按进程名 launcher.exe 去杀", "launcher.exe" in killed_names, False)
     check("路径大小写与斜杠不影响", pk._is_wuwa_launcher("d:/wuthering waves/LAUNCHER.EXE"), True)
     check("游戏目录里的不算", pk._is_wuwa_launcher("D:\\Wuthering Waves Game\\launcher.exe"), False)
-    check("读不到进程列表 → 什么都不停", (
-        lambda: (setattr(subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(OSError("no pwsh"))),
-                 pk._stop_wuwa_launcher())[-1])(), [])
-    subprocess.run = real_run
 
-    print("[a caller's time budget reaches every PowerShell call (echofarm.stop_okww, 2026-10-13)]")
-    _pwsh_timeouts = []
-
-    def _rec(*a, **k):
-        if a and "-Command" in a[0]:
-            _pwsh_timeouts.append(k.get("timeout"))
-        return Done()
-
-    subprocess.run = _rec
+    winproc.find_by_name = lambda names, *, cmdline_sub=None, exe_under=None: (winproc.ProcState.UNKNOWN, [])
     try:
-        try:
-            pk._okww_quiesce(sleep=lambda _s: None, left=lambda: 3.0)
-        except TypeError as e:      # an older signature
-            _pwsh_timeouts.append(f"crashed: {type(e).__name__}")
+        check("读不到进程列表 → 什么都不停", pk._stop_wuwa_launcher(), [])
     finally:
-        subprocess.run = real_run
-    check("both PowerShell calls (OK-WW's python, the launcher list) get the budget's 3 s",
-          _pwsh_timeouts, [3.0, 3.0])
-    _pwsh_timeouts.clear()
-    subprocess.run = _rec
+        winproc.find_by_name = real_find
+
+    print("[a caller's time budget reaches terminate_pid calls (echofarm.stop_okww, 2026-10-13)]")
+    seen_timeouts = []
+    winproc.find_by_name = fake_find
+    winproc.terminate_pid = lambda pid, *, expected_name=None, tree=False, timeout=10.0: (
+        seen_timeouts.append(timeout), (True, ""))[1]
+    winproc.terminate_by_name = fake_tbn
     try:
+        pk._okww_quiesce(sleep=lambda _s: None, left=lambda: 3.0)
+        check("预算 3 秒传给脚本与启动器终止", seen_timeouts, [3.0, 3.0])
+        seen_timeouts.clear()
         pk._okww_quiesce(sleep=lambda _s: None)
+        check("无预算时沿用 TASKKILL_GUARD_S", seen_timeouts, [float(pk.TASKKILL_GUARD_S), float(pk.TASKKILL_GUARD_S)])
     finally:
-        subprocess.run = real_run
-    check("without a budget they keep the 60 s guard", _pwsh_timeouts, [60, 60])
+        winproc.find_by_name, winproc.terminate_pid, winproc.terminate_by_name = real_find, real_tpid, real_tbn
 
 
 def _part_okww_report():
@@ -6214,17 +6191,19 @@ rewrites it under a running OK-WW (audit 2026-10-13, A2).
     check("not Windows: cannot tell", ov.okww_running(), None)
 
     print("\n[procs.python_processes(hosts=...) queries every host name]")
+    from ark_relay.core import winproc
     queries = []
-    real_q = procs._query_once
-    procs._query_once = lambda query=procs._QUERY: (queries.append(query), ([], ""))[1]
+    real_find = winproc.find_by_name
+    winproc.find_by_name = lambda names, *, cmdline_sub=None, exe_under=None: (
+        queries.append(tuple(names)), (winproc.ProcState.GONE, []))[1]
     try:
         procs.python_processes(hosts=C.PYTHON_HOSTS)
         procs.python_processes()
     finally:
-        procs._query_once = real_q
+        winproc.find_by_name = real_find
     check("pythonw.exe and python.exe both in the query",
-          bool(queries) and "Name='pythonw.exe'" in queries[0] and "Name='python.exe'" in queries[0])
-    check("the default query is unchanged", queries[1:], [procs._QUERY])
+          bool(queries) and "pythonw.exe" in queries[0] and "python.exe" in queries[0])
+    check("the default query is unchanged", queries[1:], [("python.exe",)])
 
 
 def _part_okww_overlay_pending():
@@ -7491,42 +7470,40 @@ def _part_echo_farm_main():  # noqa: C901
 
         # docs/SILENT-FAILURES-AUDIT.md echofarm.py:250 - a process list that cannot be
         # read is not a clean desktop.
-        print("\n[tasklist fails: never read as 「the game is closed」]")
+        print("\n[winproc UNKNOWN: never read as 「the game is closed」]")
+        from ark_relay.core import winproc as _wp
+        _real_any, _real_okww_pids = _wp.any_running, _pk.okww_python_pids
         _mod = importlib.reload(sys.modules["ark_relay.features.echofarm"])
         _mod.STOP_BAT = str(tmpdir() / "ark-okww-stop.bat")
-        _sp.run = lambda *a, **k: (_ for _ in ()).throw(OSError("tasklist missing"))
-        left = _mod.game_alive()
-        check("not empty", bool(left), True)
-        check("names no real process (nothing gets killed by that name)",
-              any(x in _mod.GAME_PROCS for x in left), False)
-        _sp.run = lambda *a, **k: (_ran.append(list(a[0]) if a else []), _Done())[1] \
-            if a and a[0] and a[0][0] != "tasklist" else (_ for _ in ()).throw(OSError("tasklist missing"))
-        _note = _mod.stop_okww(sleep=lambda _s: None)
-        check("stop does not say 收工 cleanly", _note != "" and "程序列表" in _note, True)
+        try:
+            _wp.any_running = lambda names: (_wp.ProcState.UNKNOWN, set())
+            left = _mod.game_alive()
+            check("not empty", bool(left), True)
+            check("names no real process (nothing gets killed by that name)",
+                  any(x in _mod.GAME_PROCS for x in left), False)
+            _sp.run = lambda *a, **k: (_ran.append(list(a[0]) if a else []), _Done())[1]
+            _note = _mod.stop_okww(sleep=lambda _s: None)
+            check("stop does not say 收工 cleanly", _note != "" and "程序列表" in _note, True)
 
-        print("\n[OK-WW's own pythonw counts as still up]")
-        class _Py(_Done):
-            stdout = b'[{"ProcessId": 777}]'
-        _ran.clear()
-        _sp.run = lambda *a, **k: (_ran.append(list(a[0]) if a else []),
-                                   _Py() if a and any("pythonw.exe" in str(x) for x in a[0]) else _Done())[1]
-        check("a live OK-WW script is named, in plain words", _mod.game_alive(), ["OK-WW 脚本"])
-        _note = _mod.stop_okww(sleep=lambda _s: None)
-        check("stop does not report clean while it lives", "OK-WW 脚本" in _note, True)
-        check("…without the program file or its number", ("pythonw" in _note, "777" in _note, "编号" in _note),
-              (False, False, False))
-        class _Py2(_Done):
-            stdout = b'[{"ProcessId": 777}, {"ProcessId": 778}]'
-        _sp.run = lambda *a, **k: (_ran.append(list(a[0]) if a else []),
-                                   _Py2() if a and any("pythonw.exe" in str(x) for x in a[0]) else _Done())[1]
-        check("two of them are still named once", _mod.game_alive(), ["OK-WW 脚本"])
-        check("the desktop kill takes it by PID",
-              "taskkill /F /PID 777" in Path(_mod.STOP_BAT).read_text(encoding="utf-8"), True)
-        _sp.run = lambda *a, **k: (_ for _ in ()).throw(OSError("no pwsh")) \
-            if a and any("pythonw.exe" in str(x) for x in a[0]) else _Done()
-        check("python list unreadable: not read as gone", _mod.game_alive(), [_mod.UNREADABLE_SCRIPT])
-        _sp.run = lambda *a, **k: _Done()
-        check("nothing up: clean", _mod.game_alive(), [])
+            print("\n[OK-WW's own pythonw counts as still up]")
+            _wp.any_running = lambda names: (_wp.ProcState.GONE, set())
+            _pk.okww_python_pids = lambda timeout=None: [777]
+            _ran.clear()
+            check("a live OK-WW script is named, in plain words", _mod.game_alive(), ["OK-WW 脚本"])
+            _note = _mod.stop_okww(sleep=lambda _s: None)
+            check("stop does not report clean while it lives", "OK-WW 脚本" in _note, True)
+            check("…without the program file or its number", ("pythonw" in _note, "777" in _note, "编号" in _note),
+                  (False, False, False))
+            _pk.okww_python_pids = lambda timeout=None: [777, 778]
+            check("two of them are still named once", _mod.game_alive(), ["OK-WW 脚本"])
+            check("the desktop kill takes it by PID",
+                  "taskkill /F /PID 777" in Path(_mod.STOP_BAT).read_text(encoding="utf-8"), True)
+            _pk.okww_python_pids = lambda timeout=None: None
+            check("python list unreadable: not read as gone", _mod.game_alive(), [_mod.UNREADABLE_SCRIPT])
+            _pk.okww_python_pids = lambda timeout=None: []
+            check("nothing up: clean", _mod.game_alive(), [])
+        finally:
+            _wp.any_running, _pk.okww_python_pids = _real_any, _real_okww_pids
     finally:
         _sp.run, _pk._okww_quiesce = _real_run, _real_q
 

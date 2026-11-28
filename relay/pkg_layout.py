@@ -232,7 +232,7 @@ def link_state(code: Path, target: Path) -> None:
         os.symlink(target, link, target_is_directory=True)   # the tests, off Windows
         return
     subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
-                   check=True, capture_output=True,
+                   check=True, capture_output=True, timeout=30,
                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 

@@ -27,7 +27,7 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from ark_relay.core import texts
+from ark_relay.core import texts, winproc
 from ark_relay.core.config import SERVER_TZ, atomic_write_text, both_clocks
 
 # The module logger, so tests can capture it as <module>.log (scripts/mac/lib/loggernames.py).
@@ -41,59 +41,47 @@ AUTOMAS_TASK = "AUTO-MAS_AutoStart"
 
 
 def shell_running() -> bool:
-    """True if the Electron shell (AUTO-MAS.exe) is up, whatever the backend is doing.
-
-    Lives here rather than in service.py because ensure_automas needs it and the
-    import between the two modules runs one way only. service.py re-exports it.
-    """
-    try:
-        out = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq AUTO-MAS.exe", "/NH"],
-            capture_output=True, timeout=25,
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return True   # cannot tell -> assume it is there, i.e. do not kill
-    return b"AUTO-MAS.exe" in out
+    """判断 AUTO-MAS 的 Electron 外壳（AUTO-MAS.exe）是否在运行；进程表读不到（UNKNOWN）时保守返回 True，绝不误杀。"""
+    state, _matched = winproc.any_running(("AUTO-MAS.exe",))
+    return state is not winproc.ProcState.GONE
 
 
 def _revive_automas() -> None:
-    """Restart AUTO-MAS through its scheduled task, which owns session 1.
+    """通过 AUTO-MAS 计划任务在交互桌面（Session 1）重启 AUTO-MAS：
 
-Three steps, and skipping any of them makes this silently do nothing:
-
-The Electron shell outlives its own Python backend - the window sits there
-    looking healthy while nothing is scheduling runs, which is the exact state
-    the machine was found in. So the shell has to go first.
-
-The task also still counts as running while that shell is alive, and
-    `schtasks /run` on an already-running task returns 0x41301 and starts
-    nothing. `/end` clears that before `/run` can take.
+    三步缺一不可：
+    1. 先用 winproc 连带子进程树（tree=True）清掉残留的 Electron 壳（AUTO-MAS.exe / auto-mas-runtime.exe）
+       以及任何滞留占着 36163 端口的 AUTO-MAS 后台 python.exe；
+    2. 再执行 schtasks /end 清除计划任务「运行中」状态（否则 /run 返回 0x41301 静默不启）；
+    3. 等 4 秒让壳彻底退出后执行 schtasks /run 重新拉起。
     """
-    # /T takes each one's child processes too, and a backend python.exe left
-    # behind (the keeper revives only when none is found, but one it cannot see
-    # through an unreadable process list would still hold the API port) is ended
-    # by its pid: a new backend could not open port 36163 next to it (清单-1108 A-06).
     from ark_relay.features import automas_keeper as automas_procs  # noqa: PLC0415
-    leftover = [["taskkill", "/PID", str(pid), "/F", "/T"]
-                for pid, cmd in (automas_procs._python_processes() or []) if automas_procs.is_backend(cmd)]
-    for cmd in (
-        ["taskkill", "/IM", "AUTO-MAS.exe", "/F", "/T"],
-        ["taskkill", "/IM", "auto-mas-runtime.exe", "/F", "/T"],
-        *leftover,
-        ["schtasks", "/end", "/tn", AUTOMAS_TASK],
-    ):
+    leftover_pids = [
+        pid for pid, cmd in (automas_procs._python_processes() or [])
+        if automas_procs.is_backend(cmd)
+    ]
+    for name in ("AUTO-MAS.exe", "auto-mas-runtime.exe"):
         try:
-            subprocess.run(cmd, capture_output=True, timeout=30)
-        except (OSError, subprocess.SubprocessError):
+            winproc.terminate_by_name((name,), tree=True, timeout=30.0)
+        except Exception:  # noqa: BLE001
             pass
-    time.sleep(4)  # let the shell actually exit before the task is re-run
+    for pid in leftover_pids:
+        try:
+            winproc.terminate_pid(pid, expected_name="python.exe", tree=True, timeout=30.0)
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        subprocess.run(["schtasks", "/end", "/tn", AUTOMAS_TASK], capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    time.sleep(4)  # 等 Electron 外壳彻底退出后再重跑计划任务
     try:
         r = subprocess.run(["schtasks", "/run", "/tn", AUTOMAS_TASK],
-                       capture_output=True, timeout=30)
+                           capture_output=True, timeout=30)
     except (OSError, subprocess.SubprocessError) as exc:
         log.info("重新打开 AUTO-MAS：计划任务没能启动（%s），下次检查再试", exc)
         return
-    # The keeper decides from what comes up; the code says why when nothing does.
+    # 后续成败由 keeper 看接口决定；这里把非零返回码记进日志方便排障。
     if r.returncode:
         log.info("重新打开 AUTO-MAS：schtasks /run 返回 0x%X：%s", r.returncode & 0xFFFFFFFF,
                  (r.stdout or b"").decode("gbk", "replace").strip()[:200])

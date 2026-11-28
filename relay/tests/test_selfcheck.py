@@ -1977,6 +1977,17 @@ def _part_mc_system():  # noqa: C901
           (mc.FAIL, True))
     got, _, _, _ = at_boot(EVENING)
     check("没断过：不判", "#59" in got, False)
+    wp_diag = "diag: winproc.snapshot returned ProcState.UNKNOWN; subscription up 12.0 s, 1 events, last 2.0 s before; relay up 90 s; machine up 0:02:00; backend: winproc-snapshot"
+    sd, f = write_log(EVENING[:3] + [logline("10-06 21:25:00", WMI, level="WARNING", more=[wp_diag])] + EVENING[3:] + BOOT_NOW)
+    errkinds(sd, WMI, recovered=False)
+    pushed(sd, "21:25:00")
+    got, n = judge("boot", {"log_file": str(f), "now": NOW}, sd)
+    check("新 winproc-snapshot 后端恢复且报群一次 → 过了",
+          (got["#59"].status, "Win32 进程快照监听恢复" in got["#59"].evidence), (mc.PASS, True))
+    sd, f = write_log(EVENING[:3] + [logline("10-06 21:35:00", "系统的程序启动通知已经 10 分钟没重新订上（读取系统程序列表失败），这段时间每 120 秒查一次 AUTO-MAS 在不在，中继还在继续试", level="ERROR", more=[wp_diag])] + EVENING[3:] + BOOT_NOW)
+    got, n = judge("boot", {"log_file": str(f), "now": NOW}, sd)
+    check("进程启动监听持久掉线 ERROR → #59 判 FAIL",
+          (got["#59"].status, "持久掉线" in got["#59"].evidence), (mc.FAIL, True))
 
     print("\n[#63 开机后 state.json 里没有 maaend_disabled_spmed 了 → 过；还在 → 没过]")
     from ark_relay.core.statestore import StateStore
@@ -2490,7 +2501,7 @@ def _part_mc_system_fixes():
 
     cwd = os.getcwd()
     import service  # it changes the working directory to relay/
-    from ark_relay.features import procwatch, procwatch as wmi_diag
+    from ark_relay.features import procwatch
     os.chdir(cwd)
 
     class Lines(logging.Handler):
@@ -2552,55 +2563,15 @@ def _part_mc_system_fixes():
         service.threading.Timer = real_timer
     check("强退在停止前那份推送之前就挂上了", [t[0] for t in timers], [15])
 
-    print("\n[2. WMI 订阅断了：diag 行写明是哪种情况]")
+    print("\n[2. 纯 Win32 进程监听异常：diag 行标明 winproc-snapshot 后端且零 WMI/tasklist/wevtutil]")
     watch = procwatch._ProcessWatch(object(), {"ok": True}, service.log, lambda: None)
-    watch.hosts = "winmgmt pid 1234; WmiPrvSE pids 5,6"
-    real_hosts = wmi_diag._wmi_hosts
-    try:
-        for now, want in (("winmgmt pid 4321; WmiPrvSE pids 5,6", "hypothesis: H1 WMI service restarted (winmgmt pid 1234 -> 4321)"),
-                          ("winmgmt pid 1234; WmiPrvSE pids 6", "hypothesis: H2 WMI provider host gone (WmiPrvSE pid 5)"),
-                          ("winmgmt pid 1234; WmiPrvSE pids 5,6,9", "hypothesis: H3 WMI service and provider hosts unchanged"),
-                          ("winmgmt pid ?; WmiPrvSE pids 5,6", "hypothesis: unknown (WMI hosts unreadable)")):
-            wmi_diag._wmi_hosts = lambda now=now: now
-            diag = watch._diag(None, "hresult 0x80020009, scode 0x800706BE", time.monotonic())
-            check(want[12:30], diag.endswith(want), True)
-    finally:
-        wmi_diag._wmi_hosts = real_hosts
-
-    print("\n[2b. WMI drop: the System log's SCM lines for winmgmt, picked out of wevtutil /f:xml]")
-    NS = "xmlns='http://schemas.microsoft.com/win/2004/08/events/event'"
-
-    def _ev(eid, when, data, binary=""):
-        d = "".join(f"<Data Name='param{i}'>{v}</Data>" for i, v in enumerate(data, 1))
-        b = f"<Binary>{binary}</Binary>" if binary else ""
-        return (f"<Event {NS}><System><Provider Name='Service Control Manager'/>"
-                f"<EventID Qualifiers='16384'>{eid}</EventID><TimeCreated SystemTime='{when}'/></System>"
-                f"<EventData>{d}{b}</EventData></Event>")
-
-    # 「winmgmt/4」 as UTF-16LE hex, the way 7036 carries the service key name.
-    WINMGMT_BIN = "winmgmt/4".encode("utf-16-le").hex().upper() + "0000"
-    xml = (_ev(7036, "2026-10-06T08:16:40.1234567Z", ["Windows Management Instrumentation", "已停止"], WINMGMT_BIN)
-           + _ev(7036, "2026-10-06T08:16:41.0000000Z", ["Windows Update", "正在运行"],
-                 "wuauserv/4".encode("utf-16-le").hex().upper())
-           + _ev(7031, "2026-10-06T08:16:40.0000000Z", ["Windows 管理规范", "1", "60000", "1", "重新启动服务"],
-                 WINMGMT_BIN)
-           + _ev(7040, "2026-10-06T08:16:39.0000000Z", ["Windows Management Instrumentation", "自动启动", "按需启动", "winmgmt"])
-           + _ev(7045, "2026-10-06T08:16:38.0000000Z", ["winmgmt"]))
-    got = wmi_diag._scm_winmgmt(xml)
-    check("取到 winmgmt 的三条（7036 停止、7031 崩溃、7040 改启动类型）",
-          got, "SCM winmgmt: 7036 08:16:40Z Windows Management Instrumentation|已停止; "
-               "7031 08:16:40Z Windows 管理规范|1|60000|1|重新启动服务; "
-               "7040 08:16:39Z Windows Management Instrumentation|自动启动|按需启动|winmgmt")
-    check("别的服务的、不是那几种事件号的都不要", "wuauserv" not in got and "Windows Update" not in got and "7045" not in got)
-    check("一条都没有时说没有", wmi_diag._scm_winmgmt(""), "SCM winmgmt: none in 5 min")
-    check("读不到 wevtutil 时说读不到", wmi_diag._wmi_scm_events().startswith("SCM winmgmt: "), True)
-    real_run = wmi_diag.subprocess.run
-    try:
-        for enc in ("utf-8", "gbk", "utf-16-le"):
-            wmi_diag.subprocess.run = lambda *a, enc=enc, **k: types.SimpleNamespace(stdout=xml.encode(enc))
-            check(f"wevtutil 输出是 {enc} 也读得出中文", "已停止" in wmi_diag._wmi_scm_events(), True)
-    finally:
-        wmi_diag.subprocess.run = real_run
+    diag = watch._diag(None, "winproc.snapshot returned ProcState.UNKNOWN", time.monotonic())
+    check("diag 包含错误细节与 winproc-snapshot 后端标记",
+          ("winproc.snapshot returned ProcState.UNKNOWN" in diag and "backend: winproc-snapshot" in diag), True)
+    live_diag = watch._diag({"at": time.monotonic() - 12.0, "events": 3, "last": time.monotonic() - 2.0},
+                            "snap error", time.monotonic())
+    check("有订阅历史时 diag 记录事件数与订阅时长",
+          ("3 events" in live_diag and "backend: winproc-snapshot" in live_diag), True)
 
     print("\n[4. 看门狗：结束命令说成功了，下一眼 MaaEnd 还在 → 说出来（WARNING）]")
     from ark_relay.features import maaend_watchdog as wd
@@ -2826,9 +2797,15 @@ once; the daily report gets the two relay lines a person used to run by hand.
         check("没发出去就不标，照常由报错转发推",
               [getattr(r, errwatch.PUSHED, False) for r in rec.records if "✗" in r.getMessage()], [False] * 3)
 
-    print("\n[进程表读取：没有系统 WMI 的机器上返回「读不到」，不假装活着]")
-    from ark_relay.core import desktop as procs
-    check("这台没有 pywin32 的 Mac 上返回 None", procs.python_processes(), None)
+    print("\n[进程表读取：winproc 返回 UNKNOWN 时返回「读不到」(None)，不假装活着]")
+    from ark_relay.core import desktop as procs, winproc as _wp
+    _real_find, _real_sleep = _wp.find_by_name, procs._sleep
+    _wp.find_by_name = lambda names, *, cmdline_sub=None, exe_under=None: (_wp.ProcState.UNKNOWN, [])
+    procs._sleep = lambda _s: None
+    try:
+        check("进程表不可读返回 None", procs.python_processes(warn=False), None)
+    finally:
+        _wp.find_by_name, procs._sleep = _real_find, _real_sleep
 
     print("\n[日报两行：从当天 relay.log 来]")
     log = """09-17 08:45:28 WARNING ark.service  AUTO-MAS 接口不在，拉起它

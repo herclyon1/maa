@@ -15,13 +15,12 @@ import atexit
 import logging
 import os
 import re
-import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
 
-from ark_relay.core import config, watch
+from ark_relay.core import watch, winproc
 
 from ark_relay.core.config import SERVER_TZ, Config, both_clocks
 from ark_relay.core.ledger import State
@@ -320,23 +319,8 @@ def _acquire_singleton(cfg: Config) -> object | None:
 
 
 def _pid_alive(pid: int) -> bool:
-    if config.IS_WINDOWS:
-        # tasklist prints in the console's ANSI codepage (GBK on this machine),
-        # not UTF-8. Decoding it crashed the relay on every boot, so compare
-        # raw bytes and never decode at all.
-        try:
-            out = subprocess.run(
-                ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
-                capture_output=True, timeout=15,
-            ).stdout
-        except (OSError, subprocess.SubprocessError):
-            return False  # cannot tell -> treat the lock as stale
-        return str(pid).encode("ascii") in out
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    return True
+    """检查锁文件里的 PID 是否还活着（fail-closed：读不到状态 UNKNOWN 一律按存活算，绝不误删活 relay.lock）。"""
+    return winproc.pid_state(pid) is not winproc.ProcState.GONE
 
 
 def cmd_local(cfg: Config) -> int:

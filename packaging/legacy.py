@@ -42,16 +42,27 @@ ERROR_SERVICE_DOES_NOT_EXIST = 1060
 
 
 def _run(*cmd: str) -> int:
-    r = subprocess.run(list(cmd), capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+    """执行系统清理命令并打印返回码（带 30 秒超时防挂死）。"""
+    try:
+        r = subprocess.run(list(cmd), capture_output=True, timeout=30,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired:
+        print(" ".join(cmd), "-> TIMEOUT (30s)")
+        return 124
+    except OSError as exc:
+        print(" ".join(cmd), f"-> OSERROR ({exc})")
+        return 1
     print(" ".join(cmd), "->", r.returncode)
     return r.returncode
 
 
 def service_exists(name: str) -> bool:
-    """`sc query` answers anything but 1060 (no such service): an access error or a busy
-    SCM counts as present, so a doubt keeps the old behaviour."""
-    r = subprocess.run(["sc", "query", name], capture_output=True,
-                       creationflags=subprocess.CREATE_NO_WINDOW)
+    """用 sc query 查旧服务是否存在（带 30 秒超时，超时/异常按存在算 fail-closed，绝不双开中继）。"""
+    try:
+        r = subprocess.run(["sc", "query", name], capture_output=True, timeout=30,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        return True
     return r.returncode != ERROR_SERVICE_DOES_NOT_EXIST
 
 
@@ -65,8 +76,15 @@ def items() -> list[dict]:
 
 
 def _task_names() -> list[str]:
-    out = subprocess.run(["schtasks", "/query", "/fo", "csv", "/nh"], capture_output=True,
-                         creationflags=subprocess.CREATE_NO_WINDOW).stdout.decode("mbcs", "replace")
+    """查询当前全部计划任务名称列表（带 30 秒超时与返回码校验）。"""
+    try:
+        r = subprocess.run(["schtasks", "/query", "/fo", "csv", "/nh"], capture_output=True,
+                           timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if r.returncode != 0:
+        return []
+    out = (r.stdout or b"").decode("mbcs", "replace")
     return sorted({line.split('","')[0].strip('"').lstrip("\\") for line in out.splitlines() if line})
 
 

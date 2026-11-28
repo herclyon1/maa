@@ -5,15 +5,13 @@ commands.py re-exports `_mas` and `mas_post`; tests that fake the backend replac
 """
 from __future__ import annotations
 
-import csv
-import io
 import json
 import urllib.request
 import logging
 from ark_relay.features import selfcheck as tape
 from datetime import datetime
 from pathlib import Path
-from ark_relay.core import config, texts
+from ark_relay.core import config, texts, winproc
 from ark_relay.core.config import SERVER_TZ, atomic_write_text
 
 # The address has exactly one source; see config.mas_base()
@@ -92,43 +90,18 @@ def _okww_python_alive() -> bool:
         return True
 
 
-def _tasklist_names(text: str) -> "set[str] | None":
-    """Lowercased image names from `tasklist /FO CSV /NH`, or None for non-CSV text."""
-    csv_lines = [ln for ln in text.splitlines() if ln.lstrip().startswith('"')]
-    if not csv_lines:
-        return None
-    out: set[str] = set()
-    for row in csv.reader(io.StringIO("\n".join(csv_lines))):
-        if row and row[0].strip():
-            out.add(row[0].strip().lower())
-    return out
-
-
 def _estop_alive() -> list[str]:
-    """Which of those are still alive, and OK-WW's python (_OKWW_PYTHON). Empty
-    means nothing is left.
+    """查询红按钮关停清单里哪些进程和 OK-WW Python 仍在运行；空列表表示已全部清零。
 
-    On a machine where the process list cannot be read, every name is reported as
-    still alive: not knowing must never read as "all clear".
+    fail-closed：底层 winproc 进程表不可读（UNKNOWN）时返回 ["读不到正在运行的程序列表"]，
+    绝不把查不到伪装成已全部关净。
     """
-    import subprocess  # noqa: PLC0415
     if not config.IS_WINDOWS:
         return []
-    try:
-        r = subprocess.run(["tasklist", "/FO", "CSV", "/NH"],
-                           capture_output=True, timeout=20)
-        if getattr(r, "returncode", 0) != 0:
-            return ["读不到正在运行的程序列表"]
-        raw = r.stdout
-        out = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw or "")
-    except (OSError, subprocess.SubprocessError):
+    state, matched = winproc.any_running(_ESTOP_EXES)
+    if state is winproc.ProcState.UNKNOWN:
         return ["读不到正在运行的程序列表"]
-    have = _tasklist_names(out)
-    if have is not None:
-        alive = [e for e in _ESTOP_EXES if e.lower() in have]
-    else:
-        low = out.lower()
-        alive = [e for e in _ESTOP_EXES if e.lower() in low]
+    alive = [e for e in _ESTOP_EXES if e in matched]
     if _okww_python_alive():
         alive.append(_OKWW_PYTHON)
     return alive
@@ -206,13 +179,14 @@ _ESTOP_KILL_TIMEOUT = 15
 
 
 def _estop_kill() -> None:
-    import subprocess  # noqa: PLC0415
+    """紧急停止收尾：通过 winproc 连带子进程树（tree=True）终止全部脚本与游戏进程，再清场 OK-WW。"""
     from ark_relay.features.preupdate import _okww_quiesce  # noqa: PLC0415
     for exe in _ESTOP_EXES:
         try:
-            subprocess.run(["taskkill", "/IM", exe, "/T", "/F"],
-                           capture_output=True, timeout=_ESTOP_KILL_TIMEOUT)
-        except (OSError, subprocess.SubprocessError) as exc:
+            ok, why = winproc.terminate_by_name((exe,), tree=True, timeout=float(_ESTOP_KILL_TIMEOUT))
+            if not ok:
+                log.info("红按钮：结束 %s 未完成（%s），继续停其余程序", exe, why)
+        except Exception as exc:  # noqa: BLE001
             log.info("红按钮：结束 %s 未完成（%s），继续停其余程序", exe, exc)
     try:
         _okww_quiesce()

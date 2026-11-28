@@ -219,13 +219,11 @@ write the result JSON the way agent.ps1 does.
 
 
 def _part_desktop_kill():
-    """desktop.kill says when taskkill did not end a program (review 2026-10-13, s5 #8)."""
+    """desktop.kill 经 winproc.terminate_by_name 结束程序：成功/已退出返回 True，拒绝访问或异常返回 False 并记 WARNING。"""
     import logging
-    import types
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from ark_relay.core import desktop
-
+    from ark_relay.core import desktop, winproc
 
     class Grab(logging.Handler):
         def __init__(self):
@@ -235,60 +233,51 @@ def _part_desktop_kill():
         def emit(self, record):
             self.lines.append(record.getMessage())
 
+    results = {}
 
-    codes = {}
-
-
-    def fake_run(cmd, **kw):
-        name = cmd[-1]
-        if codes.get(name) == "missing":
-            raise FileNotFoundError(2, "taskkill not found")
-        rc = codes.get(name, 0)
-        out = {0: "成功: 已终止进程 \"x\"。", 128: "错误: 没有找到进程 \"x\"。", 1: "错误: 无法终止进程，拒绝访问。"}
-        return types.SimpleNamespace(returncode=rc, stdout=out.get(rc, "").encode("gbk"), stderr=b"")
-
+    def fake_term(names, *, tree=False, timeout=10.0):
+        name = list(names)[0]
+        res = results.get(name, (True, ""))
+        if isinstance(res, BaseException):
+            raise res
+        return res
 
     g = Grab()
     desktop.log.addHandler(g)
-    real_run = desktop.subprocess.run
-    desktop.subprocess.run = fake_run
+    real_term = winproc.terminate_by_name
+    winproc.terminate_by_name = fake_term
     try:
         print("[结束了、本来就不在：都算好]")
-        codes.update({"Games.exe": 0, "Endfield.exe": 128})
+        results.update({"Games.exe": (True, ""), "Endfield.exe": (True, "")})
         check("返回成功", desktop.kill("Endfield.exe", "Games.exe"), True)
         check("没有警告", g.lines, [])
 
-        print("\n[拒绝访问：返回失败，警告里有程序名和 taskkill 原话]")
-        codes.update({"Games.exe": 1})
+        print("\n[拒绝访问：返回失败，警告里有程序名和原因]")
+        results.update({"Games.exe": (False, "拒绝访问（PID 200）")})
         got = desktop.kill("Endfield.exe", "Games.exe")
         check("返回失败", got, False)
         check("一条警告", len(g.lines), 1)
-        check("警告写了是哪个程序、退出码和原话",
-              bool(g.lines) and "Games.exe" in g.lines[0] and "1" in g.lines[0] and "拒绝访问" in g.lines[0], True)
+        check("警告写了是哪个程序和原因",
+              bool(g.lines) and "Games.exe" in g.lines[0] and "拒绝访问" in g.lines[0], True)
 
-        print("\n[taskkill 本身起不来：也算失败]")
+        print("\n[底层抛异常：也算失败]")
         g.lines.clear()
-        codes.update({"Games.exe": "missing"})
+        results.update({"Games.exe": OSError("proc enum failed")})
         check("返回失败", desktop.kill("Games.exe"), False)
         check("一条警告", len(g.lines), 1)
 
-        print("\n[2026-11-25 10:05:19：进程刚退出时 taskkill 返回 1 且原因为「没有此任务的实例在运行」→ 算好不警告]")
+        print("\n[2026-11-25 10:05:19：进程刚退出时 NoSuchProcess 竞态 → 算好不警告；混有拒绝访问仍算失败]")
         g.lines.clear()
-        def fake_race(cmd, **kw):
-            name = cmd[-1]
-            if name == "Endfield.exe":
-                msg = '错误: 无法终止进程 "Endfield.exe"，其 PID 为 5224。\r\n\r\n原因: 没有此任务的实例在运行。\r\n'
-                return types.SimpleNamespace(returncode=1, stdout=b"", stderr=msg.encode("gbk"))
-            msg = ('错误: 无法终止进程 "x.exe"，其 PID 为 100。\r\n原因: 没有此任务的实例在运行。\r\n'
-                   '错误: 无法终止进程 "x.exe"，其 PID 为 200。\r\n原因: 拒绝访问。\r\n')
-            return types.SimpleNamespace(returncode=1, stdout=b"", stderr=msg.encode("gbk"))
-        desktop.subprocess.run = fake_race
+        results.update({
+            "Endfield.exe": (True, ""),
+            "x.exe": (False, "拒绝访问（PID 200）"),
+        })
         check("竞态已退出返回成功", desktop.kill("Endfield.exe"), True)
         check("竞态已退出没有警告", g.lines, [])
         check("混有拒绝访问仍算失败", desktop.kill("x.exe"), False)
         check("混有拒绝访问仍发一条警告", len(g.lines), 1)
     finally:
-        desktop.subprocess.run = real_run
+        winproc.terminate_by_name = real_term
         desktop.log.removeHandler(g)
 
 

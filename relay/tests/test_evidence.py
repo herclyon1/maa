@@ -3073,14 +3073,14 @@ def _part_scripts_cache_toctou():
     import urllib.request
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from ark_relay.core import engine
+    from ark_relay.core import engine, winproc
 
-    print("[_scripts_running 执行 tasklist 期间被 forget_scripts_cache 打断：不回写过期 False]")
+    print("[_scripts_running 执行 winproc.any_running 期间被 forget_scripts_cache 打断：不回写过期 False]")
     real_win = engine.config.IS_WINDOWS
     real_busy = engine._automas_busy
-    real_sub = engine.subprocess
+    real_any = winproc.any_running
     real_okww = engine._okww_up
-    in_tasklist = threading.Event()
+    in_proc_query = threading.Event()
     allow_finish = threading.Event()
     busy_state = {"val": False, "calls": 0}
     first_result: list[bool] = []
@@ -3090,10 +3090,10 @@ def _part_scripts_cache_toctou():
         busy_state["calls"] += 1
         return busy_state["val"]
 
-    def slow_tasklist(*a, **k):
-        in_tasklist.set()
+    def slow_any_running(names):
+        in_proc_query.set()
         allow_finish.wait(timeout=5.0)
-        return types.SimpleNamespace(stdout=b"")
+        return winproc.ProcState.GONE, set()
 
     def worker_scripts_running():
         try:
@@ -3105,15 +3105,12 @@ def _part_scripts_cache_toctou():
         engine.config.IS_WINDOWS = True
         engine._automas_busy = fake_busy
         engine._okww_up = lambda: False
-        engine.subprocess = types.SimpleNamespace(
-            run=slow_tasklist,
-            SubprocessError=real_sub.SubprocessError,
-        )
+        winproc.any_running = slow_any_running
         engine.forget_scripts_cache()
 
         t = threading.Thread(target=worker_scripts_running)
         t.start()
-        check("主线程已进入 tasklist", in_tasklist.wait(timeout=5.0), True)
+        check("主线程已进入进程查询", in_proc_query.wait(timeout=5.0), True)
         # Another thread (game-update / phone command) dispatches a task and invalidates cache.
         busy_state["val"] = True
         engine.forget_scripts_cache()
@@ -3128,7 +3125,7 @@ def _part_scripts_cache_toctou():
     finally:
         engine.config.IS_WINDOWS = real_win
         engine._automas_busy = real_busy
-        engine.subprocess = real_sub
+        winproc.any_running = real_any
         engine._okww_up = real_okww
         engine.forget_scripts_cache()
 

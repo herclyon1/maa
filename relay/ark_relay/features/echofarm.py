@@ -21,7 +21,7 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from ark_relay.core import texts
+from ark_relay.core import texts, winproc
 from ark_relay.core.config import SERVER_TZ, USER_TZ, atomic_write_text, okww_root, programdata_path
 
 log = logging.getLogger("ark.echofarm")
@@ -482,26 +482,20 @@ OKWW_SCRIPT = "OK-WW 脚本"
 
 
 def game_alive(timeout: "float | None" = None) -> "list[str]":
-    """Which of the game's processes are still up, OK-WW's own python included.
-    [] only when the desktop is clean.
+    """检查鸣潮游戏本体与 OK-WW Python 脚本是否仍在运行，仅全部确认关净时返回 []。
 
-    OK-WW runs as pythonw.exe, a name tasklist cannot tell from any other python,
-    so it is looked for by command line (preupdate_okww.okww_python_pids). Left
-    out, a stop could report clean while OK-WW lived on and later wrote its
-    in-memory config over the restored FarmEchoTask.json.
-    `timeout` bounds the PowerShell query (okww_python_pids); None is its guard.
+    游戏进程走 Win32 原生 winproc.any_running（零 tasklist 子进程、无 25 字符截断，
+    读不到返回 [UNREADABLE] 绝不误报已收工）；OK-WW 以 pythonw.exe 运行，仍通过
+    preupdate.okww_python_pids 按命令行精准识别。
     """
-    try:
-        out = subprocess.run(["tasklist"], capture_output=True, timeout=30).stdout
-        low = (out or b"").decode("utf-8", "replace").lower()
-    except (OSError, AttributeError, subprocess.SubprocessError) as exc:
-        log.info("读不到正在运行的程序列表（%s: %s），游戏算作没确认关掉",
-                 type(exc).__name__, exc)
+    state, matched = winproc.any_running(GAME_PROCS)
+    if state is winproc.ProcState.UNKNOWN:
+        log.info("读不到正在运行的程序列表（UNKNOWN），游戏算作没确认关掉")
         return [UNREADABLE]
     from ark_relay.features.preupdate import okww_python_pids  # noqa: PLC0415 - preupdate_okww imports this module
     pids = okww_python_pids(timeout)
     script = [UNREADABLE_SCRIPT] if pids is None else [OKWW_SCRIPT] if pids else []
-    return [n for n in GAME_PROCS if n.lower() in low] + script
+    return [n for n in GAME_PROCS if n in matched] + script
 
 
 STOP_SCRIPT_SECONDS = 15

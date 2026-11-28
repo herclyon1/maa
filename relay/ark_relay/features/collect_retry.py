@@ -43,13 +43,14 @@ import json
 import logging
 import re
 import shutil
-import subprocess
 import zlib
 import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
+
+from ark_relay.core import winproc
 
 log = logging.getLogger("ark.collect_retry")
 
@@ -455,22 +456,21 @@ _TASKLIST_TIMEOUT_S = 30
 
 
 def _running(names: tuple[str, ...]) -> set[str]:
-    try:
-        out = subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True, text=True,
-                             encoding="utf-8", errors="replace",
-                             timeout=_TASKLIST_TIMEOUT_S, check=False).stdout or ""
-    except (OSError, subprocess.SubprocessError):
+    """查询指定程序当前是否在跑（底层走 winproc.any_running，读不到时记纯中文告警并返回空集）。"""
+    state, matched = winproc.any_running(names)
+    if state is winproc.ProcState.UNKNOWN:
         log.warning("自动采集补跑：查程序列表超过 %d 秒没返回或没能运行，按没在跑处理", _TASKLIST_TIMEOUT_S)
         return set()
-    have = {ln.split('","')[0].lstrip('"').lower() for ln in out.splitlines() if ln}
-    return {n for n in names if n.lower() in have}
+    return matched
 
 
 def _kill(name: str) -> None:
+    """结束指定程序（底层走 winproc.terminate_by_name，超时或失败记纯中文告警，不阻断其余收尾）。"""
     try:
-        subprocess.run(["taskkill", "/f", "/im", name], capture_output=True,
-                       timeout=_TASKLIST_TIMEOUT_S, check=False)
-    except (OSError, subprocess.SubprocessError):
+        ok, _why = winproc.terminate_by_name((name,), tree=False, timeout=float(_TASKLIST_TIMEOUT_S))
+    except Exception:  # noqa: BLE001
+        ok = False
+    if not ok:
         log.warning("自动采集补跑：关掉 %s 超过 %d 秒没返回或没能运行", name, _TASKLIST_TIMEOUT_S)
 
 

@@ -5236,7 +5236,6 @@ def _part_state_pusher_concurrency():
 def _part_stage_paths_v57_and_estop_kill():
     """commands._STAGE_PATHS covers AUTO-MAS v5.7+ Stage.*; redbutton._estop_kill bounds taskkill."""
     import os
-    import subprocess
     from unittest import mock
 
     from ark_relay.core import config as _config
@@ -5284,100 +5283,102 @@ def _part_stage_paths_v57_and_estop_kill():
     check("等待秒数拒绝布尔和浮点",
           (commands._set_wait_time(True)[0], commands._set_wait_time(60.5)[0]), (False, False))
 
-    print("\n[redbutton._estop_kill 带 timeout 且单进程超时/异常不阻断其余 taskkill 与 _okww_quiesce]")
-    seen_kills: list[tuple[list[str], object]] = []
+    print("\n[redbutton._estop_kill 走 winproc(tree=True, timeout>0) 且单进程失败/异常不阻断其余与 _okww_quiesce]")
+    from ark_relay.core import winproc
+    seen_kills: list[tuple[str, bool, float]] = []
     quiesced: list[int] = []
 
-    def fake_run(cmd, **kw):
-        seen_kills.append((list(cmd), kw.get("timeout")))
-        if cmd[2] == "MAA.exe":
-            raise subprocess.TimeoutExpired(cmd, kw.get("timeout") or 0)
-        if cmd[2] == "Endfield.exe":
+    def fake_term(names, *, tree=False, timeout=10.0):
+        target = list(names)[0]
+        seen_kills.append((target, tree, timeout))
+        if target == "MAA.exe":
+            return False, "等待超时"
+        if target == "Endfield.exe":
             raise OSError("access denied")
-        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        return True, ""
 
-    with mock.patch.object(subprocess, "run", fake_run), \
+    with mock.patch.object(winproc, "terminate_by_name", fake_term), \
             mock.patch.object(preupdate, "_okww_quiesce", lambda: quiesced.append(1)):
         redbutton._estop_kill()
 
-    check("每个目标程序都跑了 taskkill", [c[2] for c, _ in seen_kills], list(redbutton._ESTOP_EXES))
-    check("每次 taskkill 都带正数 timeout", all(isinstance(t, (int, float)) and t > 0 for _, t in seen_kills), True)
-    check("前面超时/OSError 后仍执行了 _okww_quiesce", quiesced, [1])
+    check("每个目标程序都跑了 terminate_by_name", [c[0] for c in seen_kills], list(redbutton._ESTOP_EXES))
+    check("每次都带 tree=True 且正数 timeout",
+          all(tree is True and isinstance(t, (int, float)) and t > 0 for _, tree, t in seen_kills), True)
+    check("前面失败/OSError 后仍执行了 _okww_quiesce", quiesced, [1])
 
-    print("\n[redbutton._estop_alive 非零退出码不误报清空，CSV 精确匹配防子串误判]")
+    print("\n[redbutton._estop_alive UNKNOWN 不误报清空，完整名精确匹配防子串误判]")
     with mock.patch.object(_config, "IS_WINDOWS", True), \
             mock.patch.object(okww_overlay, "okww_running", lambda: False):
-        with mock.patch.object(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a[0], 1, b"", b"err")):
-            check("tasklist 非零退出码按读不到处理", redbutton._estop_alive(), ["读不到正在运行的程序列表"])
-        csv_out = b'"EpicGames.exe","10","Console","1","10 K"\r\n"client-win64-shipping.exe","20","Console","1","20 K"\r\n'
-        with mock.patch.object(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a[0], 0, csv_out, b"")):
+        with mock.patch.object(winproc, "snapshot", lambda: (winproc.ProcState.UNKNOWN, [])):
+            check("进程表 UNKNOWN 按读不到处理", redbutton._estop_alive(), ["读不到正在运行的程序列表"])
+        snap_rows = [
+            winproc.ProcInfo(pid=10, name="EpicGames.exe", exe="", cmdline=(), create_time=1.0),
+            winproc.ProcInfo(pid=20, name="client-win64-shipping.exe", exe="", cmdline=(), create_time=1.0),
+        ]
+        with mock.patch.object(winproc, "snapshot", lambda: (winproc.ProcState.ALIVE, snap_rows)):
             check("EpicGames.exe 不误判为 Games.exe，大小写无关匹配鸣潮",
                   redbutton._estop_alive(), ["Client-Win64-Shipping.exe"])
 
 
 def _part_snapshot_runtime_csv():
-    """snapshot._runtime uses tasklist /FO CSV /NH with case-insensitive matching and stub compat."""
-    import types
+    """snapshot._runtime 走 winproc.any_running，大小写不敏感、完整进程名不截断、UNKNOWN 不伪造全 False。"""
     from unittest import mock
 
+    from ark_relay.core import winproc
     from ark_relay.features import redbutton, snapshot
 
-    print("[snapshot._runtime 走 tasklist /FO CSV /NH，大小写不敏感、不截断长进程名、不误判子串]")
-    cmds: list[tuple[list[str], object]] = []
-    csv_stdout = (
-        '"auto-mas.exe","100","Console","1","80,000 K"\r\n'
-        '"client-win64-shipping.exe","200","Console","1","2,000,000 K"\r\n'
-        '"WUTHERING WAVES.EXE","201","Console","1","50,000 K"\r\n'
-        '"FakeMAA.exe","300","Console","1","10,000 K"\r\n'
-    )
-
-    def fake_run(cmd, **kw):
-        cmds.append((list(cmd), kw.get("timeout")))
-        return types.SimpleNamespace(stdout=csv_stdout, stderr="", returncode=0)
+    print("[snapshot._runtime 走 winproc，大小写不敏感、不截断长进程名、不误判子串]")
+    snap_rows = [
+        winproc.ProcInfo(pid=100, name="auto-mas.exe", exe="", cmdline=(), create_time=1.0),
+        winproc.ProcInfo(pid=200, name="client-win64-shipping.exe", exe="", cmdline=(), create_time=1.0),
+        winproc.ProcInfo(pid=201, name="WUTHERING WAVES.EXE", exe="", cmdline=(), create_time=1.0),
+        winproc.ProcInfo(pid=300, name="FakeMAA.exe", exe="", cmdline=(), create_time=1.0),
+    ]
 
     saved_cache = dict(snapshot._okww_alive)
     try:
         snapshot._okww_alive.update(at=None, alive=None)
         with mock.patch.object(snapshot, "_relay_state", lambda: "RUNNING"), \
-                mock.patch.object(snapshot.subprocess, "run", fake_run), \
+                mock.patch.object(winproc, "snapshot", lambda: (winproc.ProcState.ALIVE, snap_rows)), \
                 mock.patch.object(redbutton, "_okww_python_alive", lambda: False):
             out: dict = {}
             snapshot._runtime(out)
-        check("调用 tasklist /FO CSV /NH 且带超时", cmds, [(["tasklist", "/FO", "CSV", "/NH"], 20)])
         progs = out.get("程序") or {}
         check("小写 AUTO-MAS / 25 字符鸣潮 / 大写启动器全部命中",
               (progs.get("AUTO-MAS"), progs.get("Client-Win64-Shipping"), progs.get("Wuthering Waves")),
               (True, True, True))
         check("FakeMAA.exe 不误判成 MAA", progs.get("MAA"), False)
 
-        print("\n[兼容既有无引号测试桩、bytes 输出与非零退出码]")
+        print("\n[多进程与 UNKNOWN 失败场景]")
         snapshot._okww_alive.update(at=None, alive=None)
+        rows2 = [
+            winproc.ProcInfo(pid=1, name="auto-mas.exe", exe="", cmdline=(), create_time=1.0),
+            winproc.ProcInfo(pid=2, name="maa.exe", exe="", cmdline=(), create_time=1.0),
+        ]
         with mock.patch.object(snapshot, "_relay_state", lambda: "RUNNING"), \
-                mock.patch.object(snapshot.subprocess, "run",
-                                  lambda *a, **k: types.SimpleNamespace(stdout="auto-mas.exe 1 Console\nmaa.exe 2 Console\n")), \
+                mock.patch.object(winproc, "snapshot", lambda: (winproc.ProcState.ALIVE, rows2)), \
                 mock.patch.object(redbutton, "_okww_python_alive", lambda: False):
             out2: dict = {}
             snapshot._runtime(out2)
-        check("无引号旧测试桩大小写不敏感照样识别",
+        check("小写进程名照样识别",
               (out2["程序"]["AUTO-MAS"], out2["程序"]["MAA"]), (True, True))
 
         snapshot._okww_alive.update(at=None, alive=None)
+        rows3 = [winproc.ProcInfo(pid=5, name="Endfield.exe", exe="", cmdline=(), create_time=1.0)]
         with mock.patch.object(snapshot, "_relay_state", lambda: "RUNNING"), \
-                mock.patch.object(snapshot.subprocess, "run",
-                                  lambda *a, **k: types.SimpleNamespace(stdout=b'"Endfield.exe","5","Console"\n', returncode=0)), \
+                mock.patch.object(winproc, "snapshot", lambda: (winproc.ProcState.ALIVE, rows3)), \
                 mock.patch.object(redbutton, "_okww_python_alive", lambda: False):
             out3: dict = {}
             snapshot._runtime(out3)
-        check("bytes 输出也能解析", out3["程序"]["Endfield"], True)
+        check("Endfield.exe 识别正常", out3["程序"]["Endfield"], True)
 
         snapshot._okww_alive.update(at=None, alive=None)
         with mock.patch.object(snapshot, "_relay_state", lambda: "RUNNING"), \
-                mock.patch.object(snapshot.subprocess, "run",
-                                  lambda *a, **k: types.SimpleNamespace(stdout="", returncode=1)), \
+                mock.patch.object(winproc, "snapshot", lambda: (winproc.ProcState.UNKNOWN, [])), \
                 mock.patch.object(redbutton, "_okww_python_alive", lambda: False):
             out4: dict = {}
             snapshot._runtime(out4)
-        check("tasklist 非零退出码不伪造全 False 程序表", "程序" in out4, False)
+        check("winproc UNKNOWN 不伪造全 False 程序表", "程序" in out4, False)
 
         with snapshot.no_process_query():
             with snapshot.no_process_query():

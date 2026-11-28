@@ -1,9 +1,7 @@
-"""The AUTO-MAS processes as tasklist and OpenProcess see them: the Electron shell, the Python backend and its handle, an installer running.
-"""
+"""AUTO-MAS 进程守护（通过 winproc 原生进程快照与 OpenProcess 监控 Electron 壳、Python 后台与安装程序）。"""
 from __future__ import annotations
 
 import sys as _sys
-import subprocess
 import boot_stages
 import logging
 import time
@@ -15,6 +13,7 @@ try:
 except ImportError:
     win32api = win32con = win32file = win32event = None  # type: ignore[assignment]
 from pathlib import Path
+from ark_relay.core import winproc
 from ark_relay.core.config import atomic_write_bytes, SERVER_TZ
 from datetime import datetime, timedelta
 from ark_relay.features import procwatch, procwatch as wmi_diag, procwatch as shutdown_signs
@@ -118,12 +117,11 @@ def _exit_code(handle) -> "int | None":
 
 
 def _tasklist() -> "bytes | None":
-    """`tasklist /NH`, lowercased; None when it could not be run."""
-    try:
-        return subprocess.run(["tasklist", "/NH"], capture_output=True,
-                              timeout=25).stdout.lower()
-    except (OSError, subprocess.SubprocessError):
+    """抓取当前全部进程名（小写、每行一个，UTF-8 字节串）；底层走 winproc.snapshot()，读不到返回 None。"""
+    state, rows = winproc.snapshot()
+    if state is winproc.ProcState.UNKNOWN:
         return None
+    return "\n".join(p.name.lower() for p in rows if p.name).encode("utf-8")
 
 
 # AUTO-MAS's own interpreter, under its install folder (cfg.automas_dir, D:\ark\automas).

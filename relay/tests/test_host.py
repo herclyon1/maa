@@ -459,32 +459,28 @@ def _part_estop_verifies():
     _ur.urlopen = real_urlopen
 
     print("\n[查活着谁：认名字不分大小写，一个不落]")
-    import subprocess as _sp
-    from ark_relay.core import config as _config
+    from ark_relay.core import config as _config, winproc as _wp
     from ark_relay.features import okww_overlay as _ov
     from ark_relay.features import snapshot as _snap
     real_okww_running = _ov.okww_running
-    real_run, real_win = _sp.run, _config.IS_WINDOWS
+    real_snap, real_win = _wp.snapshot, _config.IS_WINDOWS
     _config.IS_WINDOWS = True     # the machine: the red button lists processes
 
-    class Out:
-        def __init__(self, text):
-            self.stdout = text.encode("utf-8")
+    def _rows(*names):
+        return _wp.ProcState.ALIVE, [
+            _wp.ProcInfo(pid=i + 1, name=n, exe="", cmdline=(), create_time=1.0)
+            for i, n in enumerate(names)
+        ]
 
     _ov.okww_running = lambda: False
-    _sp.run = lambda *a, **k: Out('"MAA.exe","1","Console"\n"client-win64-shipping.exe","2","C"\n')
+    _wp.snapshot = lambda: _rows("MAA.exe", "client-win64-shipping.exe")
     check("大小写不同也认得出", set(redbutton._estop_alive()),
           {"MAA.exe", "Client-Win64-Shipping.exe"})
-    _sp.run = lambda *a, **k: Out('"explorer.exe","1","Console"\n')
+    _wp.snapshot = lambda: _rows("explorer.exe")
     check("干净时是空的", redbutton._estop_alive(), [])
 
-    def _boom(*a, **k):
-        raise OSError("tasklist 挂了")
-
-    print("\n[OK-WW's python: invisible to tasklist names, seen by its command line (audit 11 #3)]")
-    # OK-WW runs as pythonw.exe (config.py "process names"); a press while it ran could
-    # answer 「确认没了」 with OK-WW still up.
-    _sp.run = lambda *a, **k: Out('"pythonw.exe","1","Console"\n')
+    print("\n[OK-WW's python: invisible to image names, seen by its command line (audit 11 #3)]")
+    _wp.snapshot = lambda: _rows("pythonw.exe")
     _ov.okww_running = lambda: True
     check("OK-WW's python alive -> not clear", len(redbutton._estop_alive()), 1)
     _ov.okww_running = lambda: None
@@ -495,11 +491,7 @@ def _part_estop_verifies():
     check("told as 鸣潮的脚本", [getattr(redbutton, "_ESTOP_LABELS", {}).get(a) for a in redbutton._estop_alive()],
           ["鸣潮的脚本"])
 
-    class Txt:
-        def __init__(self, text):
-            self.stdout = text
-
-    _sp.run = lambda *a, **k: Txt("AUTO-MAS.exe 1 Console\npythonw.exe 2 Console\n")
+    _wp.snapshot = lambda: _rows("AUTO-MAS.exe", "pythonw.exe")
     for got_ww, want in ((True, True), (None, True), (False, False)):
         _ov.okww_running = lambda v=got_ww: v
         getattr(_snap, "_okww_alive", {}).update(at=None)   # each case asks afresh (30 s cache)
@@ -508,9 +500,9 @@ def _part_estop_verifies():
         check(f"the App's running list: okww_running {got_ww} -> ok-ww {want}", o.get("程序", {}).get("ok-ww"), want)
     _ov.okww_running = real_okww_running
 
-    _sp.run = _boom
+    _wp.snapshot = lambda: (_wp.ProcState.UNKNOWN, [])
     check("读不到时不许返回空", redbutton._estop_alive(), ["读不到正在运行的程序列表"])
-    _sp.run, _config.IS_WINDOWS = real_run, real_win
+    _wp.snapshot, _config.IS_WINDOWS = real_snap, real_win
 
 
 def _part_farm_launcher():
@@ -1192,72 +1184,27 @@ def _part_endfield_launcher_quiet():
 
 
 def _part_procs_wmi():
-    """procs.python_processes on the machine as it was after 2026-10-10 16:05."""
-    import gc
+    """procs.python_processes 经 Win32 原生 winproc.find_by_name 查询（零 WMI / 零 COM）：重试、告警与去重契约。"""
     import logging
-    import types
-    import weakref
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from ark_relay.core import desktop as procs
+    from ark_relay.core import desktop as procs, winproc
 
-    class _ComError(Exception):
-        def __init__(self, hresult):
-            super().__init__(hresult, "fake", None, None)
-            self.hresult = hresult
+    plan = []             # per try: "ok" | "unknown" | "exc"
 
-    _alive = weakref.WeakSet()
-    _leaked = []          # objects still alive at a CoUninitialize
-
-    class _Com:
-        def __init__(self):
-            _alive.add(self)
-
-    class _Prop(_Com):
-        def __init__(self, value):
-            super().__init__()
-            self.Value = value
-
-    class _EarlyBoundRow(_Com):
-        """An early-bound SWbemObject: the class's properties only through Properties_."""
-
-        def __init__(self, pid, cmd):
-            super().__init__()
-            self._p = {"ProcessId": pid, "CommandLine": cmd}
-
-        def Properties_(self, name):  # noqa: N802
-            if name not in self._p:
-                raise _ComError(-2147352567)          # 0x80020009, as on the machine
-            return _Prop(self._p[name])
-
-    class _Result(_Com):
-        def __init__(self, rows, fail_at=None):
-            super().__init__()
-            self.rows, self.fail_at = rows, fail_at
-
-        def __iter__(self):
-            for i, r in enumerate(self.rows):
-                if i == self.fail_at:
-                    raise _ComError(-2147217358)      # 0x80041032 WBEM_E_CALL_CANCELLED
-                yield r
-
-    plan = []             # per try: "ok" | "cancel"
-
-    class _Services(_Com):
-        def ExecQuery(self, q):  # noqa: N802
-            step = plan.pop(0) if plan else "ok"
-            rows = [_EarlyBoundRow(5088, r"D:\ark\automas\runtime\environment\venv\Scripts\python.exe main.py"),
-                    _EarlyBoundRow(2076, r"C:\Program Files\Python314\python.exe x.py")]
-            return _Result(rows, fail_at=0 if step == "cancel" else None)
-
-    def _co_uninit():
-        gc.collect()
-        _leaked.extend(type(o).__name__ for o in list(_alive))
-
-    sys.modules["pythoncom"] = types.SimpleNamespace(CoInitialize=lambda: None, CoUninitialize=_co_uninit)
-    client = types.SimpleNamespace(GetObject=lambda moniker: _Services())
-    sys.modules["win32com"] = types.SimpleNamespace(client=client)
-    sys.modules["win32com.client"] = client
+    def fake_find(hosts, *, cmdline_sub=None, exe_under=None):
+        step = plan.pop(0) if plan else "ok"
+        if step == "unknown":
+            return winproc.ProcState.UNKNOWN, []
+        if step == "exc":
+            raise OSError("enum failed")
+        rows = [
+            winproc.ProcInfo(5088, "python.exe", r"D:\ark\automas\runtime\environment\venv\Scripts\python.exe",
+                             (r"D:\ark\automas\runtime\environment\venv\Scripts\python.exe", "main.py"), 1.0),
+            winproc.ProcInfo(2076, "python.exe", r"C:\Program Files\Python314\python.exe",
+                             (r"C:\Program Files\Python314\python.exe", "x.py"), 1.0),
+        ]
+        return winproc.ProcState.ALIVE, rows
 
     class _Logs(logging.Handler):
         def __init__(self):
@@ -1271,57 +1218,55 @@ def _part_procs_wmi():
     procs._log_procs.addHandler(logs)
     procs._log_procs.setLevel(logging.DEBUG)
     slept = []
+    real_sleep, real_find = procs._sleep, winproc.find_by_name
     procs._sleep = slept.append
+    winproc.find_by_name = fake_find
+    procs._state.update(warned=False, why="")
+    try:
+        print("[正常读到两行 python.exe（零 WMI/COM）]")
+        rows = procs.python_processes()
+        check("读得到两行", rows, [(5088, r"D:\ark\automas\runtime\environment\venv\Scripts\python.exe main.py"),
+                                 (2076, r"C:\Program Files\Python314\python.exe x.py")])
+        check("没报警", [r for r in logs.records if r.levelno >= logging.WARNING], [])
 
-    print("[16:05 之后那台机器：每一行都是早绑定对象，只能从 Properties_ 读]")
-    rows = procs.python_processes()
-    check("读得到两行", rows, [(5088, r"D:\ark\automas\runtime\environment\venv\Scripts\python.exe main.py"),
-                             (2076, r"C:\Program Files\Python314\python.exe x.py")])
-    check("反初始化时没有活着的 COM 对象", _leaked, [])
-    check("没报警", [r for r in logs.records if r.levelno >= logging.WARNING], [])
+        print("\n[一次失败后读到：瞬态重试记 INFO，既不刷群也不进日报]")
+        plan[:] = ["unknown", "ok"]
+        logs.records.clear()
+        slept.clear()
+        rows = procs.python_processes()
+        check("第二次读到", rows is not None and len(rows), 2)
+        check("中间等了一次", slept, [procs.PAUSE_SECONDS])
+        check("瞬态重试恢复无 WARNING/ERROR，记在 INFO",
+              ([r for r in logs.records if r.levelno >= logging.WARNING],
+               any(r.levelno == logging.INFO and "UNKNOWN" in r.getMessage() for r in logs.records)),
+              ([], True))
 
-    print("\n[一次失败后读到：瞬态重试记 INFO（带错误码），既不刷群也不进日报]")
-    plan[:] = ["cancel", "ok"]
-    logs.records.clear()
-    rows = procs.python_processes()
-    check("第二次读到", rows is not None and len(rows), 2)
-    check("中间等了一次", slept, [procs.PAUSE_SECONDS])
-    check("失败那次带错误码", any("0x80041032" in r.getMessage() for r in logs.records))
-    check("瞬态重试恢复无 WARNING/ERROR，记在 INFO",
-          ([r for r in logs.records if r.levelno >= logging.WARNING],
-           any(r.levelno == logging.INFO and "0x80041032" in r.getMessage() for r in logs.records)),
-          ([], True))
-    check("失败那次也没有对象活过反初始化", _leaked, [])
+        print("\n[每次都失败：只报一条警告；同一段没恢复不再重复报]")
+        plan[:] = ["unknown"] * 6
+        logs.records.clear()
+        slept.clear()
+        check("读不到返回 None", procs.python_processes(), None)
+        check("试了 3 次、中间等 2 次", slept, [procs.PAUSE_SECONDS] * 2)
+        warns = [r.getMessage() for r in logs.records if r.levelno >= logging.WARNING]
+        check("一条警告", len(warns), 1)
+        check("说得出为什么", "UNKNOWN" in procs.last_failure())
+        check("第二轮仍读不到也不再报",
+              (procs.python_processes(), len([r for r in logs.records if r.levelno >= logging.WARNING])),
+              (None, 1))
 
-    print("\n[每次都失败：只报一条警告，带错误码；同一段没恢复不再报]")
-    plan[:] = ["cancel"] * 6
-    logs.records.clear()
-    slept.clear()
-    check("读不到返回 None", procs.python_processes(), None)
-    check("试了 3 次、中间等 2 次", slept, [procs.PAUSE_SECONDS] * 2)
-    warns = [r.getMessage() for r in logs.records if r.levelno >= logging.WARNING]
-    check("一条警告", len(warns), 1)
-    check("警告带错误码", bool(warns) and "0x80041032" in warns[0])
-    check("说得出为什么", "0x80041032" in procs.last_failure())
-    check("第二轮仍读不到也不再报", (procs.python_processes(), len([r for r in logs.records if r.levelno >= logging.WARNING])), (None, 1))
-    check("异常没有让对象活过反初始化", _leaked, [])
-
-    print("\n[自检调用时不另报：自检自己报那一条]")
-    procs._state["warned"] = False
-    plan[:] = ["cancel"] * 3
-    logs.records.clear()
-    check("warn=False 读不到也返回 None", procs.python_processes(warn=False), None)
-    check("不报警", [r for r in logs.records if r.levelno >= logging.WARNING], [])
-    plan[:] = ["cancel"] * 3
-    check("自检报过的那段，看门狗再读不到也不重复报",
-          (procs.python_processes(), [r for r in logs.records if r.levelno >= logging.WARNING]), (None, []))
-
-    print("\n[没有 pywin32 的机器：一次就停，不等]")
-    del sys.modules["pythoncom"]
-    sys.modules["pythoncom"] = None
-    slept.clear()
-    check("返回 None", procs.python_processes(warn=False), None)
-    check("没等", slept, [])
+        print("\n[自检调用时不另报：自检自己报那一条]")
+        procs._state["warned"] = False
+        plan[:] = ["exc"] * 3
+        logs.records.clear()
+        check("warn=False 读不到也返回 None", procs.python_processes(warn=False), None)
+        check("不报警", [r for r in logs.records if r.levelno >= logging.WARNING], [])
+        plan[:] = ["exc"] * 3
+        check("自检报过的那段，看门狗再读不到也不重复报",
+              (procs.python_processes(), [r for r in logs.records if r.levelno >= logging.WARNING]), (None, []))
+    finally:
+        procs._sleep, winproc.find_by_name = real_sleep, real_find
+        procs._log_procs.removeHandler(logs)
+        procs._state.update(warned=False, why="")
 
 
 def _part_relaunch():
@@ -1546,8 +1491,6 @@ def _part_rollback_stop_failed():
 def _part_unknown_process_list():
     """A process list that cannot be read is "unknown", never a yes (review of 2026-10-07, item 2).
     """
-    import subprocess
-
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
     for _name in ("win32serviceutil", "win32service", "win32event", "win32api",
@@ -1556,21 +1499,21 @@ def _part_unknown_process_list():
         sys.modules.setdefault(_name, _Stub(_name))
 
     import boot_stages
+    from ark_relay.core import winproc
     from ark_relay.features import automas_keeper, automas_keeper as automas_procs
-
-    def _boom(*a, **k):
-        raise OSError("tasklist is gone")
 
     # ------------------------------------------------------------ service.py
     print("[automas_procs._installer_running：进程表读不到 → None，不是「有安装程序」]")
-    orig_run = automas_procs.subprocess.run
-    automas_procs.subprocess.run = _boom
-    check("读不到 → None", automas_procs._installer_running(), None)
-    automas_procs.subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a, 0, b"AUTO-MAS-Setup.exe 1 Console", b"")
-    check("有安装程序 → True", automas_procs._installer_running(), True)
-    automas_procs.subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a, 0, b"explorer.exe 4 Console", b"")
-    check("没有 → False", automas_procs._installer_running(), False)
-    automas_procs.subprocess.run = orig_run
+    orig_snap = winproc.snapshot
+    try:
+        winproc.snapshot = lambda: (winproc.ProcState.UNKNOWN, [])
+        check("读不到 → None", automas_procs._installer_running(), None)
+        winproc.snapshot = lambda: (winproc.ProcState.ALIVE, [winproc.ProcInfo(1, "AUTO-MAS-Setup.exe", "", (), 1.0)])
+        check("有安装程序 → True", automas_procs._installer_running(), True)
+        winproc.snapshot = lambda: (winproc.ProcState.ALIVE, [winproc.ProcInfo(4, "explorer.exe", "", (), 1.0)])
+        check("没有 → False", automas_procs._installer_running(), False)
+    finally:
+        winproc.snapshot = orig_snap
 
     class _Log:
         def __init__(self): self.rows = []
@@ -1774,172 +1717,37 @@ def _part_watch_handle_close():
     print(f"\n{'FAIL' if fails else 'PASS'}: {len(fails)} failed")
 
 
-def _part_procwatch_cancel():  # noqa: C901
-    """The process-start listener never leaves a live WMI subscription behind when the relay exits.
-    """
-    import gc
+def _part_procwatch_cancel():
+    """纯 Win32/psutil 进程启动监听器（零 WMI / 零 COM）：正常唤醒、优雅取消、掉线重连、退避期停止与超时兜底。"""
     import logging
     import threading
     import time
-    import types
-    import weakref
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-    # ---------- a fake kernel: waitable objects and one STA message queue ----------
-
-    COND = threading.Condition()
-    MESSAGES = []          # callbacks COM would deliver to the listener's STA as window messages
-
-    class Waitable:
-        def __init__(self, name):
-            self.name, self.signalled = name, False
-
-        def set(self):
-            with COND:
-                self.signalled = True
-                COND.notify_all()
-
-    def post(fn):
-        """WMI calling back into the sink: delivered only when the STA pumps."""
-        with COND:
-            MESSAGES.append(fn)
-            COND.notify_all()
-
     w32event = _Stub("win32event")
-    w32event.WAIT_OBJECT_0, w32event.INFINITE, w32event.QS_ALLINPUT = 0, 0xFFFFFFFF, 0x04FF
     set_events = []
+    w32event.SetEvent = lambda h: set_events.append(h)
 
-    def _create_event(sa, manual, initial, name):
-        return Waitable("event")
-
-    def _set_event(h):
-        set_events.append(h)
-        if isinstance(h, Waitable):
-            h.set()
-
-    waits = []
-
-    def _msg_wait(handles, wait_all, ms, mask):
-        """MsgWaitForMultipleObjects: the first signalled handle's index, or len(handles) for a message."""
-        waits.append((threading.current_thread().name, ms, mask))
-        deadline = time.time() + 10      # a hung test fails instead of hanging
-        with COND:
-            while time.time() < deadline:
-                for i, h in enumerate(handles):
-                    if isinstance(h, Waitable) and h.signalled:
-                        return w32event.WAIT_OBJECT_0 + i
-                if MESSAGES:
-                    return w32event.WAIT_OBJECT_0 + len(handles)
-                COND.wait(0.05)
-        raise RuntimeError("fake MsgWaitForMultipleObjects: nothing happened in 10 s")
-
-    w32event.CreateEvent, w32event.SetEvent, w32event.MsgWaitForMultipleObjects = _create_event, _set_event, _msg_wait
-
-    calls = []      # (what, thread name) in order
-
-    pythoncom = types.ModuleType("pythoncom")
-    pythoncom.CoInitialize = lambda: calls.append(("CoInitialize", threading.current_thread().name))
-    pythoncom.CoUninitialize = lambda: calls.append(("CoUninitialize", threading.current_thread().name))
-
-    def _pump():
-        with COND:
-            todo = MESSAGES[:]
-            MESSAGES.clear()
-        for fn in todo:
-            fn()
-        return 0
-
-    pythoncom.PumpWaitingMessages = _pump
-
-    class com_error(Exception):   # pywintypes' own name, which the code matches on
-        pass
-
-    pythoncom.com_error = com_error
-
-    # WMI scripting: SWbemServices.ExecNotificationQueryAsync with an SWbemSink.
-    sinks = []
-    cancel_block = [None]     # a threading.Event Cancel waits on, to make it hang
-
-    class FakeSink:
-        """The makepy SWbemSink class DispatchWithEvents puts in front of the user's handler class."""
-
-        def __init__(self):
-            self.cancelled = 0
-            self.query = None
-
-        def Cancel(self):  # noqa: N802
-            calls.append(("Cancel", threading.current_thread().name))
-            self.cancelled += 1
-            if cancel_block[0] is not None:
-                cancel_block[0].wait(5)
-
-    subscribed = threading.Event()
-    script = []      # what each ExecNotificationQueryAsync does: None = succeed, an exception = raise
-
-    class Services:
-        def ExecNotificationQueryAsync(self, sink, query):  # noqa: N802
-            calls.append(("ExecNotificationQueryAsync", threading.current_thread().name))
-            step = script.pop(0) if script else None
-            if step is not None:
-                raise step
-            sink.query = query
-            sinks.append(sink)
-            subscribed.set()
-
-    client = types.ModuleType("win32com.client")
-    client.GetObject = lambda moniker: Services()
-
-    def _dispatch_with_events(progid, user_class):
-        calls.append((f"DispatchWithEvents {progid}", threading.current_thread().name))
-        cls = type("COMEventClass", (FakeSink, user_class), {})
-        inst = cls()
-        if "__init__" in user_class.__dict__:
-            user_class.__init__(inst)
-        return inst
-
-    client.DispatchWithEvents = _dispatch_with_events
-    pkg = types.ModuleType("win32com")
-    pkg.client = client
-
-    w32api = _Stub("win32api")
-    host = {"proc": None}
-
-    def _open_process(access, inherit, pid):
-        host["proc"] = Waitable(f"process {pid}")
-        host["opened"] = (access, pid)
-        return host["proc"]
-
-    w32api.OpenProcess = _open_process
-    w32api.CloseHandle = lambda h: calls.append(("CloseHandle", threading.current_thread().name))
-    # FormatMessage(0x800706BE) on a Chinese Windows; anything else is not in the system table.
-    w32api.FormatMessage = lambda code: "远程过程调用失败。\r\n" if code == -2147023170 else (_ for _ in ()).throw(
-        Exception("no text"))
-    w32con = _Stub("win32con")
-    w32con.SYNCHRONIZE = 0x00100000
-
-    FAKES = {"win32event": w32event, "pythoncom": pythoncom, "win32com": pkg, "win32com.client": client,
-             "win32api": w32api, "win32con": w32con}
+    FAKES = {"win32event": w32event}
     for name in ("win32serviceutil", "win32service", "win32file", "servicemanager", "win32security",
-                 "win32ts", "win32profile", "wmi", "win32process"):
+                 "win32ts", "win32profile", "win32api", "win32con", "win32process"):
         FAKES[name] = _Stub(name)
     saved = {k: sys.modules.get(k) for k in [*FAKES, "service"]}
     sys.modules.update(FAKES)
     sys.modules.pop("service", None)
-    import service  # a fresh copy built on the fakes above
-    from ark_relay.features import automas_keeper, automas_keeper as dirwatch, automas_keeper as mainloop, procwatch, procwatch as shutdown_signs, procwatch as wmi_diag
+    import service
+    from ark_relay.core import texts, winproc
+    from ark_relay.features import automas_keeper, automas_keeper as dirwatch, automas_keeper as mainloop, procwatch, procwatch as shutdown_signs
     from ark_relay.features import errwatch
-    from ark_relay.core import texts
 
     set_time = _time_setter(service, shutdown_signs, procwatch, dirwatch, automas_keeper, mainloop)
 
     class FastTime:
-        """time for the listener: monotonic is real plus whatever sleep skipped; sleep returns at once."""
-
         def __init__(self):
             self.skipped = 0.0
             self.slept = []
-            self.gate = None      # a threading.Event sleep waits on (real time), to hold the listener in its backoff
+            self.gate = None
 
         def monotonic(self):
             return time.monotonic() + self.skipped
@@ -1964,36 +1772,10 @@ def _part_procwatch_cancel():  # noqa: C901
         def at(self, level):
             return [r.getMessage() for r in self.records if r.levelno == level]
 
-    orig = (procwatch.time, wmi_diag._wmi_hosts, wmi_diag._uptime, wmi_diag._wmi_scm_events,
-            errwatch.system_shutting_down, getattr(service, "_winmgmt_pid", None))
-    wmi_diag._wmi_hosts = lambda: "winmgmt pid 1234; WmiPrvSE pids 5,6"
-    wmi_diag._uptime = lambda: "1:00:00"
-    wmi_diag._wmi_scm_events = lambda: "SCM winmgmt: none in 5 min"
-    wmi_diag._winmgmt_pid = lambda: 1234
+    orig = (procwatch.time, procwatch._uptime, errwatch.system_shutting_down, procwatch.win32event)
+    procwatch._uptime = lambda: "1:00:00"
     errwatch.system_shutting_down = lambda: False
-
-    def start(name):
-        """A fresh listener through _start_process_watch, its real thread running; returns (alive, evt, rec, clock)."""
-        sinks.clear()
-        calls.clear()
-        set_events.clear()
-        waits.clear()
-        script.clear()
-        subscribed.clear()
-        cancel_block[0] = None
-        with COND:
-            MESSAGES.clear()
-        clock = FastTime()
-        set_time(clock)
-        rec = Records()
-        log = logging.getLogger(f"ark.test.procwatch_cancel.{name}")
-        log.propagate = False
-        log.setLevel(logging.DEBUG)
-        log.addHandler(rec)
-        alive, evt = {"ok": True}, object()
-        ok = procwatch._start_process_watch(evt, alive, log)
-        check("the listener started", ok, True)
-        return alive, evt, rec, clock
+    procwatch.win32event = w32event
 
     def thread_alive():
         return any(t.name == "proc-watch" and t.is_alive() for t in threading.enumerate())
@@ -2004,179 +1786,133 @@ def _part_procwatch_cancel():  # noqa: C901
             time.sleep(0.01)
         return pred()
 
-    def names(what):
-        return [c for c in calls if c[0] == what]
+    def make_log(name):
+        rec = Records()
+        lg = logging.getLogger(f"ark.test.procwatch_cancel.{name}")
+        lg.propagate = False
+        lg.setLevel(logging.DEBUG)
+        lg.addHandler(rec)
+        return lg, rec
 
     try:
-        print("[1. the stop cancels the live subscription and the listener has ended before stop returns]")
-        alive, evt, rec, clock = start("stop")
-        check("subscribed asynchronously, with an SWbemSink", wait_for(lambda: len(sinks) == 1))
-        check("the query is the python.exe start trace",
-              bool(sinks) and sinks[0].query == "SELECT * FROM Win32_ProcessStartTrace WHERE ProcessName = 'python.exe'")
-        check("the listener waits on messages without a timeout (no polling)",
-              wait_for(lambda: bool(waits)) and waits[0] == ("proc-watch", w32event.INFINITE, w32event.QS_ALLINPUT))
-        alive["watch"].stopping()
-        check("Cancel was called exactly once", sinks[0].cancelled if sinks else 0, 1)
-        check("on the listener's own thread (the sink lives in its apartment)",
-              names("Cancel"), [("Cancel", "proc-watch")])
-        check("the listener has ended by the time stopping() returns", thread_alive(), False)
-        order = [c[0] for c in calls if c[0] in ("Cancel", "CoUninitialize") and c[1] == "proc-watch"]
-        check("COM uninitialised on that thread, after the cancel",
-              (order, names("CoUninitialize")[-1:]), (["Cancel", "CoUninitialize"], [("CoUninitialize", "proc-watch")]))
-        check("one INFO line says the subscription was cancelled",
-              [m for m in rec.at(logging.INFO) if "已取消" in m] != [], True)
-        check("no WARNING or ERROR for a clean stop",
-              [r.getMessage() for r in rec.records if r.levelno >= logging.WARNING], [])
-        alive["watch"].stopping()
-        check("a second stop call does nothing more", sinks[0].cancelled if sinks else 0, 1)
-        gone = weakref.ref(sinks[0]) if sinks else (lambda: "no sink")
-        sinks.clear()
-        gc.collect()
-        check("nothing holds the sink any more (every COM reference dropped)", gone(), None)
+        print("[1. 正常启动 + 新 python.exe 启动立刻唤醒主循环 + stopping() 立刻取消退出（零 COM/零残留）]")
+        set_events.clear()
+        clock = FastTime()
+        set_time(clock)
+        snap_lock = threading.Lock()
+        snap_state = {"rows": [winproc.ProcInfo(100, "explorer.exe", "", (), 1.0)]}
 
-        print("\n[2. a dropped subscription (OnCompleted 0x800706BE) is released and resubscribed as before]")
-        alive, evt, rec, clock = start("drop")
-        wait_for(lambda: len(sinks) == 1)
-        first = sinks[0]
-        post(lambda: first.OnCompleted(-2147023170, None, None))
-        check("resubscribed", wait_for(lambda: len(sinks) == 2))
-        check("the dead subscription was cancelled before the next one was made",
-              [c[0] for c in calls if c[0] in ("Cancel", "ExecNotificationQueryAsync")][:3],
-              ["ExecNotificationQueryAsync", "Cancel", "ExecNotificationQueryAsync"])
-        # The backoff counts from the failure: _failed's wait for the power-off signal
-        # (GOING_DOWN_SETTLE_SECONDS) plus whatever is left of the first 5 s.
-        check("after the backoff the drop asked for (5 s, counted from the drop)",
-              round(sum(clock.slept), 1), max(shutdown_signs.GOING_DOWN_SETTLE_SECONDS, 5.0))
-        drop = [m for m in rec.at(logging.INFO) if "程序启动通知断了" in m]
-        check("the drop is the same INFO line, with Windows' words and code",
-              bool(drop) and "远程过程调用失败，0x800706BE" in drop[0].splitlines()[0])
-        check("its diag line carries the scode", bool(drop) and "scode 0x800706BE" in drop[0])
-        check("back by itself: one plain WARNING pushed to group",
-              wait_for(lambda: len(rec.at(logging.WARNING)) == 1), True)
-        check("alive again", alive["ok"], True)
-        alive["watch"].stopping()
-        check("the stop cancels the second one", sinks[1].cancelled, 1)
-        check("and the listener ended", thread_alive(), False)
+        def snap_fn():
+            with snap_lock:
+                return winproc.ProcState.ALIVE, list(snap_state["rows"])
 
-        print("\n[3. OnObjectReady wakes the main loop]")
-        alive, evt, rec, clock = start("event")
-        wait_for(lambda: len(sinks) == 1)
-        s = sinks[0]
-        post(lambda: s.OnObjectReady(object(), None))
-        post(lambda: s.OnObjectReady(object(), None))
-        check("evt set once per process start", wait_for(lambda: set_events.count(evt) == 2), True)
-        check("the events are counted", wait_for(lambda: alive["watch"].sub and alive["watch"].sub["events"] == 2), True)
-        check("delivered on the listener's thread only", {w[0] for w in waits}, {"proc-watch"})
+        lg, rec = make_log("stop")
+        alive, evt = {"ok": True}, object()
+        ok = procwatch._start_process_watch(evt, alive, lg, snapshot_fn=snap_fn, interval=0.02)
+        check("监听器启动成功", ok, True)
+        check("初始已上线", wait_for(lambda: alive["watch"].sub is not None), True)
+        with snap_lock:
+            snap_state["rows"].append(winproc.ProcInfo(5088, "python.exe", "", ("python.exe", "main.py"), 10.0))
+        check("发现新 python.exe 立刻触发 SetEvent", wait_for(lambda: set_events.count(evt) >= 1), True)
+        with snap_lock:
+            snap_state["rows"].append(winproc.ProcInfo(5099, "pythonw.exe", "", ("pythonw.exe", "ok.py"), 20.0))
+        check("发现新 pythonw.exe 再次触发 SetEvent", wait_for(lambda: set_events.count(evt) >= 2), True)
+        check("事件计数同步累加", wait_for(lambda: alive["watch"].sub["events"] >= 2), True)
         alive["watch"].stopping()
-        check("ended", thread_alive(), False)
+        check("stopping() 返回前监听线程已退出", thread_alive(), False)
+        check("记了一条已取消订阅 INFO", any("已取消" in m for m in rec.at(logging.INFO)), True)
+        check("干净停止零 WARNING/ERROR", [r.getMessage() for r in rec.records if r.levelno >= logging.WARNING], [])
+        alive["watch"].stopping()  # 幂等第二次调用
 
-        print("\n[4. the WMI service host exiting under the subscription is a drop]")
-        alive, evt, rec, clock = start("host")
-        wait_for(lambda: len(sinks) == 1)
-        check("the WMI service host was opened for SYNCHRONIZE", host.get("opened"), (0x00100000, 1234))
-        host["proc"].set()
-        check("resubscribed after it", wait_for(lambda: len(sinks) == 2))
-        drop = [m for m in rec.at(logging.INFO) if "程序启动通知断了" in m]
-        check("the drop says the service stopped, in plain words", bool(drop) and "发这项通知的服务停了" in drop[0].splitlines()[0])
-        check("the diag names the host pid", bool(drop) and "winmgmt host pid 1234" in drop[0])
-        alive["watch"].stopping()
-        check("ended", thread_alive(), False)
+        print("\n[2. 启动前初始快照即 UNKNOWN：_start_process_watch 直接返回 False 走降级]")
+        lg_u, _ = make_log("init_unknown")
+        check("初始 UNKNOWN 返回 False",
+              procwatch._start_process_watch(object(), {"ok": True}, lg_u,
+                                             snapshot_fn=lambda: (winproc.ProcState.UNKNOWN, [])), False)
 
-        print("\n[5. a stop during the backoff: nothing to cancel, nothing subscribed after it]")
-        alive, evt, rec, clock = start("backoff")
-        wait_for(lambda: len(sinks) == 1)
+        print("\n[3. 运行中快照返回 UNKNOWN：降级退避 -> 恢复后推 1 条 WARNING 且带 winproc-snapshot 诊断]")
+        set_events.clear()
+        clock = FastTime()
+        set_time(clock)
+        phase = {"calls": 0}
+
+        def flaky_snap():
+            phase["calls"] += 1
+            # 第 1 次启动探活、第 2 次建基线成功；第 3 次返回 UNKNOWN 触发掉线；随后恢复
+            if phase["calls"] == 3:
+                return winproc.ProcState.UNKNOWN, []
+            return winproc.ProcState.ALIVE, [winproc.ProcInfo(100, "explorer.exe", "", (), 1.0)]
+
+        lg_f, rec_f = make_log("drop")
+        alive_f, evt_f = {"ok": True}, object()
+        check("启动成功", procwatch._start_process_watch(evt_f, alive_f, lg_f, snapshot_fn=flaky_snap, interval=0.02), True)
+        check("恢复后发 1 条 WARNING 报群", wait_for(lambda: len(rec_f.at(logging.WARNING)) == 1), True)
+        warn_msg = rec_f.at(logging.WARNING)[0]
+        check("WARNING 首行纯白话", texts.plain(warn_msg.splitlines()[0]), [])
+        check("diag 带 backend: winproc-snapshot", "backend: winproc-snapshot" in warn_msg, True)
+        check("恢复后 alive['ok'] 回到 True", alive_f["ok"], True)
+        alive_f["watch"].stopping()
+        check("线程干净退出", thread_alive(), False)
+
+        print("\n[4. 退避等待期间收到 stopping()：立刻返回且不再重订]")
+        clock = FastTime()
         clock.gate = threading.Event()
-        first = sinks[0]
-        post(lambda: first.OnCompleted(-2147023170, None, None))
-        check("in the backoff", wait_for(lambda: len(clock.slept) == 1))
+        set_time(clock)
+        sub_count = {"n": 0}
+
+        class _FailOnceSource:
+            def __init__(self):
+                sub_count["n"] += 1
+
+            def wait(self):
+                return "done", ("读取系统程序列表失败", "winproc.snapshot returned ProcState.UNKNOWN")
+
+            def cancel(self):
+                pass
+
+        lg_b, _ = make_log("backoff")
+        alive_b = {"ok": True}
+        w_b = procwatch._ProcessWatch(object(), alive_b, lg_b, _FailOnceSource)
+        t_b = threading.Thread(target=lambda: (w_b.run(), w_b.ended.set()), name="proc-watch", daemon=True)
+        t_b.start()
+        check("已进入退避等待", wait_for(lambda: len(clock.slept) >= 1), True)
         t0 = time.time()
-        alive["watch"].stopping()
-        check("stopping() did not wait for the backoff", time.time() - t0 < 1.0)
+        w_b.stopping()
+        check("stopping() 不阻塞在退避里", time.time() - t0 < 1.0, True)
         clock.gate.set()
-        check("the listener then ends", wait_for(lambda: not thread_alive()))
-        check("without subscribing again", len(sinks), 1)
+        check("线程结束且未重新订阅", (wait_for(lambda: not thread_alive()), sub_count["n"]), (True, 1))
 
-        print("\n[6. a cancel that hangs past the bound: one WARNING, the stop goes on]")
-        service_bound = getattr(service, "CANCEL_WAIT_SECONDS", None)
-        procwatch.CANCEL_WAIT_SECONDS = 0.3
-        alive, evt, rec, clock = start("hang")
-        wait_for(lambda: len(sinks) == 1)
-        cancel_block[0] = threading.Event()
+        print("\n[5. cancel 挂住超过 CANCEL_WAIT_SECONDS：打 1 条纯中文 WARNING 且照常停下]")
+        orig_bound = procwatch.CANCEL_WAIT_SECONDS
+        procwatch.CANCEL_WAIT_SECONDS = 0.2
+        cancel_gate = threading.Event()
+        wake_gate = threading.Event()
+
+        class _HangCancel:
+            def wait(self):
+                wake_gate.wait(5)
+                return "stop"
+
+            def cancel(self):
+                cancel_gate.wait(5)
+
+        lg_h, rec_h = make_log("hang")
+        w_h = procwatch._ProcessWatch(object(), {"ok": True}, lg_h, _HangCancel, wake=wake_gate.set)
+        t_h = threading.Thread(target=lambda: (w_h.run(), w_h.ended.set()), name="proc-watch", daemon=True)
+        t_h.start()
+        check("进入监听态", wait_for(lambda: w_h.sub is not None), True)
         t0 = time.time()
-        alive["watch"].stopping()
+        w_h.stopping()
         took = time.time() - t0
-        check("stopping() returned within the bound", took < 1.5)
-        warns = rec.at(logging.WARNING)
-        check("one WARNING (not an ERROR)", (len(warns), rec.at(logging.ERROR)), (1, []))
-        check("its first line is plain Chinese", bool(warns) and texts.plain(warns[0].splitlines()[0]) == [], True)
-        cancel_block[0].set()
+        check("在时限附近返回", took < 1.5, True)
+        warns_h = rec_h.at(logging.WARNING)
+        check("1 条 WARNING、0 条 ERROR", (len(warns_h), rec_h.at(logging.ERROR)), (1, []))
+        check("WARNING 首行纯白话", bool(warns_h) and texts.plain(warns_h[0].splitlines()[0]) == [], True)
+        cancel_gate.set()
         wait_for(lambda: not thread_alive())
-        if service_bound is not None:
-            procwatch.CANCEL_WAIT_SECONDS = service_bound
-
-        print("\n[7. a stop while the WMI hosts are being read (tasklist, up to 25 s): nothing to wait for, no WARNING]")
-        alive, evt, rec, clock = start("hosts")
-        wait_for(lambda: len(sinks) == 1)
-        reading, gate, reads = threading.Event(), threading.Event(), []
-
-        def slow_hosts():
-            # The 1st read is the drop's diag line (_failed); the 2nd is cycle's, before the resubscribe.
-            reads.append(1)
-            if len(reads) == 2:
-                reading.set()
-                gate.wait(5)
-            return "winmgmt pid 1234; WmiPrvSE pids 5,6"
-
-        wmi_diag._wmi_hosts = slow_hosts
-        first = sinks[0]
-        post(lambda: first.OnCompleted(-2147023170, None, None))
-        check("the listener is reading the hosts before resubscribing", reading.wait(3))
-        t0 = time.time()
-        alive["watch"].stopping()
-        check("stopping() did not wait", time.time() - t0 < 1.0)
-        check("no WARNING (nothing was subscribed)",
-              [m for m in rec.at(logging.WARNING) if "没取消完" in m], [])
-        gate.set()
-        check("the listener then ends without subscribing again",
-              (wait_for(lambda: not thread_alive()), len(sinks)), (True, 1))
-        wmi_diag._wmi_hosts = lambda: "winmgmt pid 1234; WmiPrvSE pids 5,6"
-
-        print("\n[8. DispatchWithEvents / makepy fails on the machine: the failed-subscribe path, the service goes on]")
-        real_dwe = client.DispatchWithEvents
-        tries = []
-
-        def broken_dwe(progid, user_class):
-            # pywin32's own words when it cannot build the makepy support (win32com/client/__init__.py)
-            tries.append(1)
-            raise TypeError("This COM object can not automate the makepy process - please run makepy manually for this object")
-
-        client.DispatchWithEvents = broken_dwe
-        alive, evt, rec, clock = start("makepy")
-        check("it keeps retrying with the backoff", wait_for(lambda: len(tries) >= 3))
-        check("nothing subscribed, nothing to cancel", (len(sinks), names("Cancel")), (0, []))
-        first_info = [m for m in rec.at(logging.INFO) if "订不上" in m]
-        check("first: INFO 「订不上」, not passed off as a Windows error",
-              bool(first_info) and "不是系统返回的错误" in first_info[0].splitlines()[0]
-              and "makepy" in first_info[0])
-        check("the main loop falls back to the liveness check", alive["ok"], False)
-        check("evt fired so the main loop sees it", evt in set_events)
-        check("the WMI host handle is closed again each time", len(names("CloseHandle")) >= 3)
-        t0 = time.time()
-        alive["watch"].stopping()
-        check("the stop does not wait (nothing live)", time.time() - t0 < 1.0)
-        # The skipped backoff sleeps put the clock past OUTAGE_ALARM_SECONDS here, so the
-        # one push is the 10-minute one; inside 10 minutes it is the at-stop one instead.
-        errors = rec.at(logging.ERROR)
-        check("one ERROR (pushed) for the whole outage, as for any failed subscribe",
-              [("分钟没重新订上" in m or "到中继停下时还没重新订上" in m) for m in errors], [True])
-        check("no cancel WARNING", [m for m in rec.at(logging.WARNING) if "没取消完" in m], [])
-        check("the listener ends", wait_for(lambda: not thread_alive()))
-        client.DispatchWithEvents = real_dwe
+        procwatch.CANCEL_WAIT_SECONDS = orig_bound
     finally:
-        (procwatch.time, wmi_diag._wmi_hosts, wmi_diag._uptime, wmi_diag._wmi_scm_events,
-         errwatch.system_shutting_down) = orig[:5]
-        if orig[5] is not None:
-            wmi_diag._winmgmt_pid = orig[5]
+        procwatch.time, procwatch._uptime, errwatch.system_shutting_down, procwatch.win32event = orig
         errwatch._stopping.clear()
         for k, v in saved.items():
             if v is None:
@@ -2186,32 +1922,19 @@ def _part_procwatch_cancel():  # noqa: C901
 
 
 def _part_procwatch_drop():  # noqa: C901
-    """The process-start listener: a shutdown is not a fault; a real drop is INFO with its evidence and decided by whether it comes back.
-    """
+    """_ProcessWatch 故障/关机甄别：自发关机/Windows 1074 不算故障；手动停止/长时掉线/异常恢复全部如实进群。"""
     import gc
     import logging
-    import subprocess
-    import threading
-    import types
     import weakref
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
-    # ---------- fakes: pywin32's service framework (311, verbatim logic), WMI ----------
 
     w32svc = _Stub("win32service")
     w32svc.SERVICE_ACCEPT_STOP, w32svc.SERVICE_ACCEPT_PAUSE_CONTINUE, w32svc.SERVICE_ACCEPT_SHUTDOWN = 1, 2, 4
     (w32svc.SERVICE_CONTROL_STOP, w32svc.SERVICE_CONTROL_PAUSE, w32svc.SERVICE_CONTROL_CONTINUE,
      w32svc.SERVICE_CONTROL_INTERROGATE, w32svc.SERVICE_CONTROL_SHUTDOWN) = 1, 2, 3, 4, 5
-    w32svc.SC_MANAGER_CONNECT, w32svc.SERVICE_QUERY_STATUS = 1, 4
-    w32svc.OpenSCManager = lambda *a: "scm"
-    w32svc.OpenService = lambda scm, name, access: f"svc:{name}"
-    w32svc.QueryServiceStatusEx = lambda h: {"ProcessId": 1234} if h == "svc:winmgmt" else {}
-    w32svc.CloseServiceHandle = lambda h: None
 
     class ServiceFramework:
-        """GetAcceptedControls and ServiceCtrlHandlerEx as pywin32 311 has them (win32/lib/win32serviceutil.py)."""
-
         def GetAcceptedControls(self):  # noqa: N802
             accepted = 0
             if hasattr(self, "SvcStop"):
@@ -2241,38 +1964,11 @@ def _part_procwatch_drop():  # noqa: C901
     w32event = _Stub("win32event")
     set_events = []
     w32event.SetEvent = lambda h: set_events.append(h)
-    w32event.CreateEvent = lambda *a: object()
-    w32event.WAIT_OBJECT_0, w32event.INFINITE, w32event.QS_ALLINPUT = 0, 0xFFFFFFFF, 0x04FF
-    # Every wait ends on "a message is waiting": the pump below then delivers the
-    # subscription's next scripted callback, or raises what ends it.
-    w32event.MsgWaitForMultipleObjects = lambda handles, wait_all, ms, mask: len(handles)
-
-    pythoncom = types.ModuleType("pythoncom")
-    co = {"init": 0, "uninit": 0}
-    pythoncom.CoInitialize = lambda: co.__setitem__("init", co["init"] + 1)
-    pythoncom.CoUninitialize = lambda: co.__setitem__("uninit", co["uninit"] + 1)
-    live = []     # the SWbemSink of the subscription made last
-
-    def _pump():
-        """PumpWaitingMessages: WMI's next callback into the live sink (Source.deliver)."""
-        if live:
-            live[-1]._src.deliver(live[-1])
-        return 0
-
-    pythoncom.PumpWaitingMessages = _pump
-
-    class com_error(Exception):   # pywintypes' own name, which the code matches on
-        pass
-
-    # relay.log / docs/PITFALLS.md, verbatim
-    RPC_FAILED = (-2147352567, "发生意外。", (0, "SWbemEventSource", "远程过程调用失败。 ", None, 0, -2147023170), None)
 
     class _Stop(BaseException):
-        """Ends a scenario: neither the old nor the new listener catches it."""
+        """结束单次场景推演。"""
 
     class VClock:
-        """time.monotonic / time.sleep on a virtual clock, with callbacks due at given moments."""
-
         def __init__(self):
             self.now, self.due = 1000.0, []
 
@@ -2291,90 +1987,45 @@ def _part_procwatch_drop():  # noqa: C901
         def time(self):
             return self.now
 
+    SNAP_FAIL = ("读取系统程序列表失败", "winproc.snapshot returned ProcState.UNKNOWN")
+
     class Source:
-        """What WMI does with one asynchronous subscription: `events` OnObjectReady
-    callbacks, then the pump raises a fresh `then()` (what ended the old
-    semisynchronous NextEvent - the drop's com_error, a Python error, or _Stop).
-        """
         made = []
 
         def __init__(self, events, then, on_raise=None):
             self.left, self.then, self.on_raise = events, then, on_raise
             Source.made.append(weakref.ref(self))
 
-        def deliver(self, sink):
+        def wait(self):
             if self.left:
                 self.left -= 1
-                sink.OnObjectReady(object(), None)
-                return
+                return "event"
             if self.on_raise:
                 self.on_raise()
+            if isinstance(self.then, tuple):
+                return "done", self.then
             raise self.then()
 
-    class Sink:
-        """The makepy SWbemSink class in front of the listener's handler class."""
+        def cancel(self):
+            pass
 
-        def Cancel(self):  # noqa: N802
-            self._src = None
-            if live and live[-1] is self:
-                live.pop()
-
-    class Services:
-        def __init__(self, script, seen):
-            self.script, self.seen = script, seen
-
-        def ExecNotificationQueryAsync(self, sink, q):  # noqa: N802
-            # Which earlier subscriptions are still referenced while this one is registered.
-            self.seen.append(sum(1 for r in Source.made if r() is not None))
-            step = self.script.pop(0)
-            if isinstance(step, type) and issubclass(step, BaseException):
-                raise step()
-            if isinstance(step, tuple):
-                raise com_error(*step)
-            sink._src = step()
-            live.append(sink)
-
-    def make_client(script, seen):
-        client = types.ModuleType("win32com.client")
-        client.GetObject = lambda moniker: Services(script, seen)
-        client.DispatchWithEvents = lambda progid, user_class: type("COMEventClass", (Sink, user_class), {})()
-        pkg = types.ModuleType("win32com")
-        pkg.client = client
-        return pkg, client
-
-    class SyncThread:
-        def __init__(self, target=None, name=None, daemon=None, **kw):
-            self._target = target
-
-        def start(self):
-            self._target()
-
-    FAKES = {"win32service": w32svc, "win32serviceutil": w32su, "win32event": w32event,
-             "pythoncom": pythoncom}
+    FAKES = {"win32service": w32svc, "win32serviceutil": w32su, "win32event": w32event}
     for name in ("win32api", "win32con", "win32file", "servicemanager", "win32process",
-                 "win32security", "win32ts", "win32profile", "wmi"):
+                 "win32security", "win32ts", "win32profile"):
         FAKES[name] = _Stub(name)
-    saved = {k: sys.modules.get(k) for k in [*FAKES, "win32com", "win32com.client", "service"]}
+    saved = {k: sys.modules.get(k) for k in [*FAKES, "service"]}
     sys.modules.update(FAKES)
     sys.modules.pop("service", None)
-    import service  # a fresh copy built on the fakes above
+    import service
     from ark_relay.features import automas_keeper, automas_keeper as dirwatch, automas_keeper as mainloop, procwatch, procwatch as shutdown_signs
     from ark_relay.features import errwatch
     from ark_relay.core import texts
 
     set_time = _time_setter(service, shutdown_signs, procwatch, dirwatch, automas_keeper, mainloop)
 
-    orig_ssd, orig_time, orig_run = errwatch.system_shutting_down, procwatch.time, subprocess.run
+    orig_ssd, orig_time, orig_w32e = errwatch.system_shutting_down, procwatch.time, procwatch.win32event
     errwatch.system_shutting_down = lambda: False
-
-    def fake_run(cmd, **kw):
-        key = " ".join(cmd).lower()
-        out = b""
-        if "wmiprvse" in key:
-            out = b'"WmiPrvSE.exe","5","Services","0","9,000 K"\r\n"WmiPrvSE.exe","6","Services","0","9,000 K"\r\n'
-        return types.SimpleNamespace(stdout=out, returncode=0)
-
-    subprocess.run = fake_run
+    procwatch.win32event = w32event
 
     class Records(logging.Handler):
         def __init__(self):
@@ -2391,49 +2042,54 @@ def _part_procwatch_drop():  # noqa: C901
             return [r for r in self.records if r.levelno >= logging.WARNING]
 
         def loud(self):
-            """What errwatch pushes to the group: every WARNING / ERROR."""
             return self.faults()
 
     def stop(alive):
-        """The service's stop reaching the listener (_AutomasKeeper.stopping); absent before 2026-10-06."""
         watch = alive.get("watch")
         if watch is not None and hasattr(watch, "stopping"):
             watch.stopping()
 
     def scenario(script, before=None):
-        """Run the listener over `script` until it ends; returns (records, alive, refs seen at each subscribe)."""
         rec = Records()
         gc.collect()
         Source.made.clear()
-        live.clear()
-        log = logging.getLogger(f"ark.test.procwatch.{id(script)}")
-        log.propagate = False
-        log.setLevel(logging.DEBUG)
-        log.addHandler(rec)
+        lg = logging.getLogger(f"ark.test.procwatch.{id(script)}")
+        lg.propagate = False
+        lg.setLevel(logging.DEBUG)
+        lg.addHandler(rec)
         seen = []
-        pkg, client = make_client(script, seen)
-        sys.modules["win32com"], sys.modules["win32com.client"] = pkg, client
+        queue = list(script)
+
+        def subscribe():
+            gc.collect()
+            seen.append(sum(1 for r in Source.made if r() is not None))
+            step = queue.pop(0)
+            if isinstance(step, type) and issubclass(step, BaseException):
+                raise step()
+            if isinstance(step, BaseException):
+                raise step
+            return step()
+
         vt = VClock()
-        scenario.vt = vt      # a stop() after the run reads the same clock (stop_on_clock)
+        scenario.vt = vt
         set_time(vt)
         if before:
             before(vt)
         alive = {"ok": True}
-        real_thread = threading.Thread
-        threading.Thread = SyncThread
+        w = procwatch._ProcessWatch(object(), alive, lg, subscribe)
+        alive["watch"] = w
         try:
-            procwatch._start_process_watch(object(), alive, log)
+            w.run()
         except _Stop:
             pass
         finally:
-            threading.Thread = real_thread
+            w.ended.set()
             set_time(orig_time)
             errwatch._stopping.clear()
             errwatch._relay_poweroff[0] = lambda: False
         return rec, alive, seen
 
     def stop_on_clock(alive):
-        """stop() on the virtual clock the scenario ran on: the drop time is on that clock."""
         set_time(scenario.vt)
         try:
             stop(alive)
@@ -2441,17 +2097,15 @@ def _part_procwatch_drop():  # noqa: C901
             set_time(orig_time)
 
     def relay_poweroff():
-        """The relay itself issued the machine power-off (errwatch.relay_shutdown_issued)."""
         errwatch._relay_poweroff[0] = lambda: True
 
     def first(record):
         return record.getMessage().splitlines()[0]
 
     try:
-        print("[the relay's own power-off lands 0.3 s after WMI went: INFO, not a fault]")
+        print("[the relay's own power-off lands 0.3 s after snapshot failed: INFO, not a fault]")
         rec, alive, _ = scenario([
-            lambda: Source(2, lambda: com_error(*RPC_FAILED),
-                           on_raise=lambda: procwatch.time.at(0.3, relay_poweroff)),
+            lambda: Source(2, SNAP_FAIL, on_raise=lambda: procwatch.time.at(0.3, relay_poweroff)),
             _Stop])
         check("no ERROR or WARNING for it", [first(r) for r in rec.faults()], [])
         check("said at INFO as the relay's own power-off",
@@ -2460,8 +2114,7 @@ def _part_procwatch_drop():  # noqa: C901
 
         print("\n[a shutdown NOT started by the relay (by hand / sc stop, 2026-09-18 02:20): pushed at the stop]")
         rec, alive, _ = scenario([
-            lambda: Source(2, lambda: com_error(*RPC_FAILED),
-                           on_raise=lambda: procwatch.time.at(0.3, errwatch.mark_stopping)),
+            lambda: Source(2, SNAP_FAIL, on_raise=lambda: procwatch.time.at(0.3, errwatch.mark_stopping)),
             _Stop])
         stop(alive)
         check("one ERROR (reaches the group), when the service stops with it not back",
@@ -2480,10 +2133,9 @@ def _part_procwatch_drop():  # noqa: C901
         try:
             shutdown_signs._shutdown_event_xml = lambda *a: REAL_0427
             rec, alive, _ = scenario([
-                lambda: Source(2, lambda: com_error(*RPC_FAILED),
-                               on_raise=lambda: procwatch.time.at(0.3, windows_shutdown)),
+                lambda: Source(2, SNAP_FAIL, on_raise=lambda: procwatch.time.at(0.3, windows_shutdown)),
                 _Stop])
-            errwatch.mark_os_shutdown()     # scenario() clears stopping; SvcShutdown's mark stays
+            errwatch.mark_os_shutdown()
             stop_on_clock(alive)
             check("no ERROR or WARNING for it", [first(r) for r in rec.loud()], [])
             check("said at INFO: who asked for the shutdown and when",
@@ -2495,8 +2147,7 @@ def _part_procwatch_drop():  # noqa: C901
             later = (datetime.now(tz=timezone.utc) + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S.0000000Z")
             shutdown_signs._shutdown_event_xml = lambda *a: [REAL_0427[0].replace("2026-10-09T20:27:24.6019833Z", later)]
             rec, alive, _ = scenario([
-                lambda: Source(2, lambda: com_error(*RPC_FAILED),
-                               on_raise=lambda: procwatch.time.at(0.3, windows_shutdown)),
+                lambda: Source(2, SNAP_FAIL, on_raise=lambda: procwatch.time.at(0.3, windows_shutdown)),
                 _Stop])
             errwatch.mark_os_shutdown()
             stop_on_clock(alive)
@@ -2505,8 +2156,7 @@ def _part_procwatch_drop():  # noqa: C901
             print("\n[Windows shutting down, System log unreadable: pushed]")
             shutdown_signs._shutdown_event_xml = lambda *a: None
             rec, alive, _ = scenario([
-                lambda: Source(2, lambda: com_error(*RPC_FAILED),
-                               on_raise=lambda: procwatch.time.at(0.3, windows_shutdown)),
+                lambda: Source(2, SNAP_FAIL, on_raise=lambda: procwatch.time.at(0.3, windows_shutdown)),
                 _Stop])
             errwatch.mark_os_shutdown()
             stop_on_clock(alive)
@@ -2516,7 +2166,7 @@ def _part_procwatch_drop():  # noqa: C901
             errwatch._os_shutdown.clear()
 
         print("\n[the relay had already issued the power-off: INFO, and the retries stay quiet]")
-        rec, alive, _ = scenario([lambda: Source(0, lambda: com_error(*RPC_FAILED))] + [RPC_FAILED] * 15 + [_Stop],
+        rec, alive, _ = scenario([lambda: Source(0, SNAP_FAIL)] + [OSError("snap")] * 15 + [_Stop],
                                  before=lambda vt: relay_poweroff())
         check("no ERROR or WARNING through the whole outage", [first(r) for r in rec.faults()], [])
 
@@ -2526,18 +2176,18 @@ def _part_procwatch_drop():  # noqa: C901
             relay_poweroff()
             vt.at(30, lambda: errwatch._relay_poweroff.__setitem__(0, lambda: False))
 
-        rec, alive, _ = scenario([lambda: Source(0, lambda: com_error(*RPC_FAILED))] + [RPC_FAILED] * 20 + [_Stop],
+        rec, alive, _ = scenario([lambda: Source(0, SNAP_FAIL)] + [OSError("snap")] * 20 + [_Stop],
                                  before=cancel_later)
         check("still down 10 minutes after the cancel: one ERROR", len(rec.at(logging.ERROR)), 1)
-        rec, alive, _ = scenario([lambda: Source(0, lambda: com_error(*RPC_FAILED))] + [RPC_FAILED] * 2 + [_Stop],
+        rec, alive, _ = scenario([lambda: Source(0, SNAP_FAIL)] + [OSError("snap")] * 2 + [_Stop],
                                  before=lambda vt: relay_poweroff())
-        stop_on_clock(alive)      # scenario() has put relay_shutdown_issued() back to False: cancelled
+        stop_on_clock(alive)
         check("cancelled, then the service stops with the listener down: one ERROR at the stop", len(rec.loud()), 1)
-        rec, alive, _ = scenario([lambda: Source(0, lambda: com_error(*RPC_FAILED))] + [RPC_FAILED] * 2 + [_Stop],
+        rec, alive, _ = scenario([lambda: Source(0, SNAP_FAIL)] + [OSError("snap")] * 2 + [_Stop],
                                  before=lambda vt: relay_poweroff())
         relay_poweroff()
         try:
-            stop_on_clock(alive)  # the power-off still under way at the stop
+            stop_on_clock(alive)
         finally:
             errwatch._relay_poweroff[0] = lambda: False
         check("not cancelled: nothing at the stop either", [first(r) for r in rec.loud()], [])
@@ -2546,15 +2196,15 @@ def _part_procwatch_drop():  # noqa: C901
             relay_poweroff()
             vt.at(3, lambda: errwatch._relay_poweroff.__setitem__(0, lambda: False))
 
-        rec, alive, _ = scenario([lambda: Source(0, lambda: com_error(*RPC_FAILED)), lambda: Source(0, _Stop)],
+        rec, alive, _ = scenario([lambda: Source(0, SNAP_FAIL), lambda: Source(0, _Stop)],
                                  before=cancel_soon)
         check("cancelled, then back by itself: one plain WARNING (pushed), as for any drop",
               len(rec.loud()), 1)
 
-        print("\n[a drop while the machine stays up (10-05 22:45:46), back by itself: pushed - why it drops is not known (2026-10-10)]")
+        print("\n[a drop while the machine stays up, back by itself: pushed with winproc-snapshot diag]")
         rec, alive, seen = scenario([
-            lambda: Source(2, lambda: com_error(*RPC_FAILED)),
-            RPC_FAILED, RPC_FAILED,
+            lambda: Source(2, SNAP_FAIL),
+            OSError("snap"), OSError("snap"),
             lambda: Source(0, _Stop)])
         drop = [r for r in rec.at(logging.INFO) if "程序启动通知断了" in r.getMessage()]
         check("the drop is INFO, naming the fallback", bool(drop) and "120 秒" in first(drop[0])
@@ -2562,16 +2212,13 @@ def _part_procwatch_drop():  # noqa: C901
         errors = rec.loud()
         check("exactly one WARNING, for the group", len(errors), 1)
         line = first(errors[0]) if errors else ""
-        check("its first line (what the daily report quotes) is plain Chinese", texts.plain(line), [])
-        check("it names Windows' error and its code", "远程过程调用失败" in line and "0x800706BE" in line, True)
+        check("its first line is plain Chinese", texts.plain(line), [])
         check("and how long it was down", "断过" in line and "秒" in line, True)
         msg = errors[0].getMessage() if errors else ""
-        check("evidence: the scode", "scode 0x800706BE" in msg)
         check("evidence: how long the subscription lived and what it delivered", "subscription up" in msg and "2 events" in msg)
-        check("evidence: relay and machine uptime", "relay up" in msg and "machine up" in msg)
-        check("evidence: the WMI service and provider hosts at subscribe and now",
-              "WMI hosts at subscribe [winmgmt pid 1234; WmiPrvSE pids 5,6] now [winmgmt pid 1234" in msg)
-        check("no traceback object riding on the record (the push would quote English)",
+        check("evidence: relay and machine uptime + winproc backend",
+              "relay up" in msg and "machine up" in msg and "backend: winproc-snapshot" in msg)
+        check("no traceback object riding on the record",
               bool(errors and errors[0].exc_info and errors[0].exc_info[0]), False)
         check("the resubscribe failures are INFO",
               sum("还没重新订上" in r.getMessage() for r in rec.at(logging.INFO)), 2)
@@ -2579,26 +2226,25 @@ def _part_procwatch_drop():  # noqa: C901
         check("the dead subscription was released before the next one was made", seen[1:], [0, 0, 0])
         check("listener marked alive again after the recovery", alive["ok"], True)
 
-        print("\n[WMI stays broken: one ERROR after 10 minutes, not one a minute; back later: INFO closure]")
-        rec, alive, _ = scenario([lambda: Source(0, lambda: com_error(*RPC_FAILED))] + [RPC_FAILED] * 15
+        print("\n[listener stays broken: one ERROR after 10 minutes; back later: INFO closure]")
+        rec, alive, _ = scenario([lambda: Source(0, SNAP_FAIL)] + [OSError("snap")] * 15
                                  + [lambda: Source(0, _Stop)])
-        check("one ERROR: the long outage (the drop itself was INFO)", len(rec.at(logging.ERROR)), 1)
+        check("one ERROR: the long outage", len(rec.at(logging.ERROR)), 1)
         check("it says how long", any("分钟没重新订上" in first(r) for r in rec.at(logging.ERROR)))
         check("it reads as plain Chinese", [texts.plain(first(r)) for r in rec.at(logging.ERROR)], [[]])
         check("back at last: closed at INFO (no duplicate push, no daily report)",
               (any("期间报过群" in first(r) for r in rec.at(logging.INFO)), rec.at(logging.WARNING)), (True, []))
 
-        print("\n[cannot subscribe at all, then a Python error: both INFO, both back by themselves, both pushed, both plain]")
-        rec, alive, _ = scenario([RPC_FAILED, lambda: Source(0, lambda: AttributeError("NextEvent")),
+        print("\n[cannot subscribe at all, then a Python error: both INFO, both back by themselves, both pushed]")
+        rec, alive, _ = scenario([RuntimeError("snap"), lambda: Source(0, lambda: AttributeError("bad")),
                                   lambda: Source(0, _Stop)])
         check("the first drop says it could not subscribe (INFO)",
               any("订不上" in first(r) for r in rec.at(logging.INFO)))
         errors = rec.loud()
         check("two WARNINGs for the group", len(errors), 2)
         check("the first says it could not subscribe for a while", bool(errors) and "订不上" in first(errors[0]))
-        check("the second is not passed off as a Windows error",
-              len(errors) > 1 and "不是系统返回的错误" in first(errors[1]) and "AttributeError" in errors[1].getMessage())
-        check("both plain", [texts.plain(first(r)) for r in errors], [[], []])
+        check("the second names AttributeError in diag",
+              len(errors) > 1 and "AttributeError" in errors[1].getMessage())
 
         print("\n[Windows' shutdown control reaches the service (pywin32 311 framework)]")
         svc = service.ArkRelayService.__new__(service.ArkRelayService)
@@ -2614,7 +2260,7 @@ def _part_procwatch_drop():  # noqa: C901
     finally:
         errwatch.system_shutting_down = orig_ssd
         errwatch._stopping.clear()
-        subprocess.run = orig_run
+        procwatch.win32event = orig_w32e
         for k, v in saved.items():
             if v is None:
                 sys.modules.pop(k, None)
@@ -2623,6 +2269,7 @@ def _part_procwatch_drop():  # noqa: C901
 
 
 def _part_wmi_listener():
+    """_ProcessWatch 与真实 errwatch 联调：恢复报群、10 分钟长时故障、停机未恢复与自发关机不误报。"""
     import logging
     import tempfile
     import time
@@ -2632,15 +2279,14 @@ def _part_wmi_listener():
 
     FAKES = {}
     for name in ("win32serviceutil", "win32service", "win32file", "servicemanager", "win32security",
-                 "win32ts", "win32profile", "wmi", "pythoncom", "win32com", "win32com.client",
-                 "win32api", "win32con", "win32process", "win32event"):
+                 "win32ts", "win32profile", "win32api", "win32con", "win32process", "win32event"):
         FAKES[name] = _Stub(name)
-    FAKES["win32com"].client = FAKES["win32com.client"]     # `import win32com.client` reads the attribute
     saved = {k: sys.modules.get(k) for k in [*FAKES, "service"]}
     sys.modules.update(FAKES)
     sys.modules.pop("service", None)
     import service
-    from ark_relay.features import automas_keeper, automas_keeper as dirwatch, automas_keeper as mainloop, procwatch, procwatch as shutdown_signs, procwatch as wmi_diag
+    from ark_relay.core import winproc
+    from ark_relay.features import automas_keeper, automas_keeper as dirwatch, automas_keeper as mainloop, procwatch, procwatch as shutdown_signs
     from ark_relay.features import errwatch
     from ark_relay.core.config import SERVER_TZ
 
@@ -2675,8 +2321,6 @@ def _part_wmi_listener():
             return [r for r in self.records if r.levelno == level]
 
     class Pushes:
-        """errwatch's notifier: what reached the group."""
-
         def __init__(self):
             self.sent = []
 
@@ -2685,8 +2329,7 @@ def _part_wmi_listener():
             return []
 
     def setup(name):
-        """A logger with a recorder and a real errwatch handler on a fresh state dir."""
-        state = Path(tempfile.mkdtemp(prefix="wmi-listener-"))
+        state = Path(tempfile.mkdtemp(prefix="procwatch-listener-"))
         rec, pushes = Records(), Pushes()
         lg = logging.getLogger(f"ark.test_wmi_listener.{name}")
         lg.propagate = False
@@ -2697,7 +2340,6 @@ def _part_wmi_listener():
         return lg, rec, pushes, h, state
 
     def settle(h, pushes, want, secs=3.0):
-        """Wait (real time) until errwatch has nothing left to send and `want` pushes went out."""
         end = time.time() + secs
         while time.time() < end and (h.pending() or len(pushes.sent) < want):
             time.sleep(0.02)
@@ -2709,19 +2351,15 @@ def _part_wmi_listener():
     def watch(lg):
         return procwatch._ProcessWatch(object(), {"ok": True}, lg, subscribe=lambda: None)
 
-    FAILURE = ("远程过程调用失败，0x800706BE", "hresult 0x80020009, scode 0x800706BE, source -, text 远程过程调用失败。")
+    FAILURE = ("读取系统程序列表失败", "winproc.snapshot returned ProcState.UNKNOWN")
     LIVE = {"at": 0.0, "events": 3, "last": None}
-    orig = (procwatch.time, wmi_diag._wmi_hosts, wmi_diag._uptime, errwatch.system_shutting_down,
-            wmi_diag._wmi_scm_events)
-    SCM = "SCM winmgmt: 7036 08:16:44Z Windows Management Instrumentation|已停止"
-    wmi_diag._wmi_scm_events = lambda: SCM
+    orig = (procwatch.time, procwatch._uptime, errwatch.system_shutting_down)
     vt = VClock()
     set_time(vt)
-    wmi_diag._wmi_hosts = lambda: "winmgmt pid 1234; WmiPrvSE pids 5,6"
-    wmi_diag._uptime = lambda: "1:00:00"
+    procwatch._uptime = lambda: "1:00:00"
     errwatch.system_shutting_down = lambda: False
     try:
-        print("[a drop that resubscribes by itself within 10 minutes: pushed - why it drops is not known (2026-10-10)]")
+        print("[a drop that recovers within 10 minutes: pushed once with winproc-snapshot diag]")
         lg, rec, pushes, h, state = setup("recovered")
         w = watch(lg)
         w.sub = dict(LIVE, at=vt.now - 120)
@@ -2729,15 +2367,15 @@ def _part_wmi_listener():
         check("the drop itself is not a WARNING or ERROR",
               [r.getMessage() for r in rec.records if r.levelno >= logging.WARNING], [])
         drop = [r.getMessage() for r in rec.at(logging.INFO) if "程序启动通知断了" in r.getMessage()]
-        check("the drop is an INFO line carrying its diag line", bool(drop) and "diag: hresult" in drop[0])
+        check("the drop is an INFO line carrying its diag line", bool(drop) and "diag: winproc.snapshot" in drop[0])
         vt.sleep(25)
         w._subscribed()
         warns = rec.at(logging.WARNING)
         check("resubscribed: exactly one WARNING", len(warns), 1)
         msg = warns[0].getMessage() if warns else ""
-        check("it says how long it was down and why", "断过" in msg and "秒" in msg and "远程过程调用失败" in msg)
-        check("it carries the diag line", "\ndiag: hresult" in msg)
-        check("the diag line carries the System log's winmgmt events", SCM in msg)
+        check("it says how long it was down and why", "断过" in msg and "秒" in msg and "读取系统程序列表失败" in msg)
+        check("it carries the diag line with winproc-snapshot",
+              "\ndiag: winproc.snapshot" in msg and "backend: winproc-snapshot" in msg)
         settle(h, pushes, 1)
         check("it reached the group, once", [("系统的程序启动通知断过" in b) for _, b in pushes.sent], [True])
         section = daily(state)
@@ -2746,7 +2384,7 @@ def _part_wmi_listener():
         check("the listener is healthy again", (w.down_since, w.fault, w.alive["ok"]), (None, None, True))
         h.close()
 
-        print("\n[still down at OUTAGE_ALARM_SECONDS: ERROR, pushed; the resubscribe after it closes at INFO]")
+        print("\n[still down at OUTAGE_ALARM_SECONDS: ERROR, pushed; recovery closes at INFO]")
         lg, rec, pushes, h, state = setup("long")
         w = watch(lg)
         w.sub = dict(LIVE, at=vt.now - 60)
@@ -2769,7 +2407,7 @@ def _part_wmi_listener():
         check("still only the one push", len(pushes.sent), 1)
         h.close()
 
-        print("\n[the service stops (a shutdown by hand) with the drop not back: ERROR, pushed]")
+        print("\n[the service stops with the drop not back: ERROR, pushed]")
         lg, rec, pushes, h, state = setup("stopped")
         w = watch(lg)
         w.sub = dict(LIVE, at=vt.now - 60)
@@ -2780,7 +2418,7 @@ def _part_wmi_listener():
         check("one ERROR", len(errors), 1)
         check("it says it was still not back when the relay stopped",
               bool(errors) and "到中继停下时还没重新订上" in errors[0].getMessage())
-        check("with the diag line", bool(errors) and "\ndiag: hresult" in errors[0].getMessage())
+        check("with the diag line", bool(errors) and "\ndiag: winproc.snapshot" in errors[0].getMessage())
         settle(h, pushes, 1)
         check("it reached the group", len(pushes.sent), 1)
         w.stopping()
@@ -2816,8 +2454,6 @@ def _part_wmi_listener():
         w.stopping()
         check("no WARNING or ERROR", [r.getMessage() for r in rec.records if r.levelno >= logging.WARNING], [])
         check("INFO says it is the power-off", any("不算故障" in r.getMessage() for r in rec.at(logging.INFO)))
-        check("the power-off drop does not read the System log",
-              [SCM in r.getMessage() for r in rec.records], [False] * len(rec.records))
         errwatch._relay_poweroff[0] = lambda: False
         settle(h, pushes, 0)
         check("nothing pushed", pushes.sent, [])
@@ -2825,23 +2461,22 @@ def _part_wmi_listener():
         h.close()
 
         print("\n[_start_process_watch hands the listener to the keeper (alive['watch'])]")
-        import pythoncom  # the stub installed above
-        pythoncom.CoInitialize = lambda: None
-        pythoncom.CoUninitialize = lambda: None
         threads = []
         real_thread = procwatch.threading.Thread
         procwatch.threading.Thread = lambda target, name, daemon: types.SimpleNamespace(
             start=lambda: threads.append(name))
         alive = {"ok": True}
         try:
-            ok = procwatch._start_process_watch(object(), alive, logging.getLogger("ark.test_host").getChild("start"))
+            ok = procwatch._start_process_watch(
+                object(), alive, logging.getLogger("ark.test_host").getChild("start"),
+                snapshot_fn=lambda: (winproc.ProcState.ALIVE, [winproc.ProcInfo(1, "explorer.exe", "", (), 1.0)]),
+            )
         finally:
             procwatch.threading.Thread = real_thread
         check("started", (ok, threads), (True, ["proc-watch"]))
         check("the listener is reachable for stopping()", isinstance(alive.get("watch"), procwatch._ProcessWatch))
     finally:
-        (procwatch.time, wmi_diag._wmi_hosts, wmi_diag._uptime, errwatch.system_shutting_down,
-         wmi_diag._wmi_scm_events) = orig
+        procwatch.time, procwatch._uptime, errwatch.system_shutting_down = orig
         errwatch._relay_poweroff[0] = lambda: False
         for key, v in saved.items():
             if v is None:

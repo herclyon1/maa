@@ -198,8 +198,12 @@ def with_reason(text: str, since: float) -> str:
 
 
 def start_main() -> bool:
-    r = subprocess.run(["schtasks", "/run", "/tn", MAIN_TASK], capture_output=True,
-                       creationflags=subprocess.CREATE_NO_WINDOW)
+    """触发主计划任务重启中继（带 30 秒超时保护，绝不让看门狗主循环挂死）。"""
+    try:
+        r = subprocess.run(["schtasks", "/run", "/tn", MAIN_TASK], capture_output=True,
+                           timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        return False
     return r.returncode == 0
 
 

@@ -19,7 +19,7 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from ark_relay.core import config, texts
+from ark_relay.core import config, texts, winproc
 from ark_relay.features import handle, handle as missed
 from ark_relay.features import modes
 from ark_relay.features import selfcheck as tape
@@ -937,17 +937,15 @@ class Engine:
         if busy:
             val = True
         else:
-            try:
-                out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"],
-                                     capture_output=True, timeout=20).stdout
-            except (OSError, subprocess.SubprocessError):
-                val = True  # cannot tell -> wait rather than cry wolf
+            # 走 Win32 原生 fail-closed 进程查询（零 tasklist 子进程与 25 字符截断）：
+            # - 进程表读不到（UNKNOWN）一律保守按在跑算（禁误关机、禁双开）；
+            # - Endfield.exe 必须计入：MaaEnd 由 AUTO-MAS 进程内驱动、没有独立进程，
+            #   只盯 MaaEnd.exe 会整段失明（来龙去脉见 docs/CODE-HISTORY.md「engine.py:_scripts_running」）。
+            state, _matched = winproc.any_running(("MAA.exe", "MaaEnd.exe", "Endfield.exe"))
+            if state is winproc.ProcState.UNKNOWN:
+                val = True
             else:
-                # Endfield.exe has to be counted too: MaaEnd **has no process of
-                # its own**, AUTO-MAS's python drives it in-process, so watching only
-                # MaaEnd.exe goes blind for the entire Endfield stretch.
-                # 来龙去脉见 docs/CODE-HISTORY.md「engine.py:_scripts_running」
-                val = any(n in out for n in (b"MAA.exe", b"MaaEnd.exe", b"Endfield.exe")) or _okww_up()
+                val = (state is winproc.ProcState.ALIVE) or _okww_up()
         with _SCRIPTS_CACHE_LOCK:
             if _SCRIPTS_CACHE.get("gen", 0) == gen:
                 _SCRIPTS_CACHE["at"] = now

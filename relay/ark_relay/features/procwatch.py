@@ -1,19 +1,15 @@
-"""Is the machine going down? The relay's own power-off (errwatch) and the System log's 1074 / 1075, so an exit or a dropped listener that a shutdown explains is not pushed as a fault.
-"""
+"""系统关机判定（1074 / 1075）、纯 Win32/psutil 进程启动监听（零 WMI COM）与外部关机实时拦截（EvtSubscribe）。"""
 from __future__ import annotations
 
-import time
-import subprocess
 import logging
 import threading
+import time
 try:
-    import win32api
-    import win32service
-    import win32con
     import win32event
 except ImportError:
-    win32api = win32service = win32con = win32event = None  # type: ignore[assignment]
+    win32event = None  # type: ignore[assignment]
 from datetime import datetime, timedelta, timezone
+from ark_relay.core import winproc
 from ark_relay.core.config import SERVER_TZ
 
 GOING_DOWN_SETTLE_SECONDS = 15.0
@@ -161,397 +157,168 @@ def _uptime() -> str:
     return f"{s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}"
 
 
-def _winmgmt_pid() -> "int | None":
-    """The WMI service's process id, as the SCM reports it; None when it cannot be read (0 when it is not running)."""
-    try:
-        scm = win32service.OpenSCManager(None, None, win32service.SC_MANAGER_CONNECT)
-        try:
-            h = win32service.OpenService(scm, "winmgmt", win32service.SERVICE_QUERY_STATUS)
-            try:
-                return int(win32service.QueryServiceStatusEx(h)["ProcessId"])
-            finally:
-                win32service.CloseServiceHandle(h)
-        finally:
-            win32service.CloseServiceHandle(scm)
-    except Exception:  # noqa: BLE001 - diagnostics and an optional wait handle only
-        return None
+# 进程启动监听默认关注的目标宿主（AUTO-MAS 后台为 python.exe，OK-WW 为 pythonw.exe）
+WATCH_TARGETS = ("python.exe", "pythonw.exe")
+# 基于 winproc.snapshot() 差量对比的扫描间隔（进程内直接调用原生 API，耗时 <1ms、零子进程、零 COM）
+POLL_INTERVAL_SECONDS = 2.0
 
 
-def _wmi_hosts() -> str:
-    """The WMI service's process id and every WmiPrvSE.exe provider host's, right now.
-
-    Taken when the listener subscribes and again when it drops: a changed
-    winmgmt pid means the WMI service itself restarted, a WmiPrvSE pid that is
-    gone means a provider host died under the subscription. Neither is read
-    through WMI, which may be the very thing that just broke.
-    """
-    parts = []
-    pid = _winmgmt_pid()
-    parts.append(f"winmgmt pid {pid}" if pid is not None else "winmgmt pid ?")
-    try:
-        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq WmiPrvSE.exe", "/FO", "CSV", "/NH"],
-                             capture_output=True, timeout=25).stdout.decode("ascii", "replace")
-        pids = sorted(int(row.split('","')[1]) for row in out.splitlines()
-                      if row.lower().startswith('"wmiprvse.exe"'))
-        parts.append("WmiPrvSE pids " + (",".join(map(str, pids)) or "none"))
-    except Exception:  # noqa: BLE001 - diagnostics only
-        parts.append("WmiPrvSE pids ?")
-    return "; ".join(parts)
+def _signal_event(evt) -> None:
+    """触发主循环唤醒事件：兼容 Python threading.Event 与 Windows win32event 句柄。"""
+    if evt is None:
+        return
+    if hasattr(evt, "set") and callable(evt.set):
+        evt.set()
+        return
+    if win32event is not None:
+        win32event.SetEvent(evt)
 
 
-def _wmi_pids(hosts: str) -> "tuple[str | None, set[str] | None]":
-    """(winmgmt pid, WmiPrvSE pids) out of a _wmi_hosts() string; None for a part it could not read."""
-    import re  # noqa: PLC0415
-    m = re.search(r"winmgmt pid (\d+)", hosts or "")
-    svc = m.group(1) if m else None
-    m = re.search(r"WmiPrvSE pids ([\d,]+|none)", hosts or "")
-    prv = None if not m else (set() if m.group(1) == "none" else set(m.group(1).split(",")))
-    return svc, prv
-
-
-def _wmi_hypothesis(at_subscribe: str, now: str) -> str:
-    """Which of the causes _wmi_hosts tells apart fits a dropped subscription.
-
-    H1: the WMI service itself restarted (its winmgmt pid changed); H2: a
-    WmiPrvSE provider host that was there at subscribe is gone; H3: neither
-    changed. 'unknown' when either reading could not be taken. The diag line
-    carries it, so the log names the case without a person comparing pids.
-    """
-    svc0, prv0 = _wmi_pids(at_subscribe)
-    svc1, prv1 = _wmi_pids(now)
-    if svc0 is None or svc1 is None or prv0 is None or prv1 is None:
-        return "unknown (WMI hosts unreadable)"
-    if svc0 != svc1:
-        return f"H1 WMI service restarted (winmgmt pid {svc0} -> {svc1})"
-    if gone := sorted(prv0 - prv1, key=int):
-        return f"H2 WMI provider host gone (WmiPrvSE pid {','.join(gone)})"
-    return "H3 WMI service and provider hosts unchanged"
-
-
-SCM_LOOKBACK_MS = 300_000
-
-
-# Service Control Manager events that say what happened to a service:
-# 7031/7034 it terminated unexpectedly, 7036 it entered running/stopped,
-# 7040 its start type was changed, 7009/7011 a start or a control timed out.
-SCM_EVENT_IDS = {"7009", "7011", "7031", "7034", "7036", "7040"}
-
-
-def _scm_winmgmt(xml: str, limit: int = 8) -> str:
-    """The winmgmt lines out of `wevtutil qe System /f:xml` output, oldest first.
-
-    An SCM event names the service in its EventData (the display name, or the key
-    name in 7040) and, for 7036, in <Binary> as UTF-16LE hex of 「winmgmt/N」 - so
-    both are looked at, and the display name is not trusted alone on a Chinese
-    Windows. Returns 「SCM winmgmt: none in 5 min」 when nothing matched.
-    """
-    import re  # noqa: PLC0415
-    rows = []
-    for ev in re.findall(r"<Event[ >].*?</Event>", xml or "", re.S):
-        eid = re.search(r"<EventID[^>]*>(\d+)</EventID>", ev)
-        if not eid or eid.group(1) not in SCM_EVENT_IDS:
-            continue
-        data = [d.strip() for d in re.findall(r"<Data[^>]*>([^<]*)</Data>", ev)]
-        names = " ".join(data).lower()
-        b = re.search(r"<Binary>([0-9A-Fa-f]+)</Binary>", ev)
-        if b:
-            try:
-                names += " " + bytes.fromhex(b.group(1)).decode("utf-16-le", "replace").lower()
-            except ValueError:
-                pass
-        if "winmgmt" not in names and "windows management instrumentation" not in names:
-            continue
-        t = re.search(r"SystemTime=['\"]([^'\"]+)['\"]", ev)
-        rows.append(f"{eid.group(1)} {t.group(1)[11:19] if t else '?'}Z {'|'.join(d for d in data if d)}")
-    if not rows:
-        return "SCM winmgmt: none in 5 min"
-    return "SCM winmgmt: " + "; ".join(rows[-limit:])
-
-
-def _wmi_scm_events() -> str:
-    """What the System log says happened to winmgmt in the last SCM_LOOKBACK_MS.
-
-    The diag's H1 (winmgmt pid changed) says the WMI service restarted but not
-    why - stopped by someone, crashed (7031/7034), or a start type change. Read
-    with wevtutil, not through WMI, for the same reason as _wmi_hosts.
-    """
-    q = ("*[System[Provider[@Name='Service Control Manager'] and "
-         f"TimeCreated[timediff(@SystemTime) <= {SCM_LOOKBACK_MS}]]]")
-    try:
-        raw = subprocess.run(["wevtutil", "qe", "System", f"/q:{q}", "/f:xml"],
-                             capture_output=True, timeout=10).stdout
-    except Exception as exc:  # noqa: BLE001 - diagnostics only
-        return f"SCM winmgmt: unreadable ({type(exc).__name__})"
-    # What the match needs (EventID, 「winmgmt」, the Binary hex) is ASCII, so any
-    # byte-for-byte codec reads it; only a UTF-16 pipe would hide it behind NULs.
-    # The Chinese in Data may come in the console code page (936) rather than UTF-8.
-    if b"\x00" in raw[:200]:
-        text = raw.decode("utf-16-le", "replace")
-    else:
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            text = raw.decode("gbk", "replace")
-    return _scm_winmgmt(text)
-
-
-def _wmi_error(exc: BaseException) -> "tuple[str, str]":
-    """(what the user is told, the full record for relay.log) for one listener failure.
-
-    A COM error carries two codes: the outer one is DISP_E_EXCEPTION
-    (0x80020009, 「发生意外」); the one that says what happened is the scode in
-    its excepinfo - 0x800706BE 「远程过程调用失败」 in every case on record
-    (docs/PITFALLS.md). Windows' own Chinese text for it is quoted; English text
-    (another locale, or a Python error) stays in relay.log only.
-    """
+def _watch_error(exc: BaseException) -> "tuple[str, str]":
+    """把进程监听器抛出的异常整理成 (给人看的白话原因, 写入中继日志的细节)。"""
     import traceback  # noqa: PLC0415
-    if type(exc).__name__ != "com_error":
-        return ("不是系统返回的错误，原文见中继日志",
-                "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)[-3:]).strip())
-    args = tuple(exc.args) + (None,) * 4
-    hresult, outer, info = args[0], args[1], args[2]
-    info = tuple(info) + (None,) * 6 if isinstance(info, (tuple, list)) else (None,) * 6
-    scode = info[5] if isinstance(info[5], int) and info[5] else hresult
-    text = str(info[2] or outer or "").strip()
-    code = f"0x{int(scode or 0) & 0xFFFFFFFF:08X}"
-    detail = (f"hresult 0x{int(hresult or 0) & 0xFFFFFFFF:08X}, scode {code}, "
-              f"source {info[1] or '-'}, text {text or '-'}")
-    return _said_with_code(text, code), detail
+    detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)[-3:]).strip()
+    if isinstance(exc, OSError):
+        return "读取系统程序列表失败", detail
+    return "程序启动通知读取异常", detail
 
 
-def _said_with_code(text: str, code: str) -> str:
-    """Windows' own Chinese words for an error with its code, or the code alone when the words are not plain Chinese."""
-    said = text.strip().rstrip("。. ")
-    plain = said and not any(c.isascii() and c.isalpha() for c in said)
-    return f"{said}，{code}" if plain else f"错误码 {code}"
+class _SnapshotSource:
+    """基于 winproc.snapshot() 差量对比的纯 Win32/psutil 进程监听源（零 COM 初始化、零 WMI 订阅）。
 
-
-def _hresult_failure(hresult) -> "tuple[str, str]":
-    """(what the user is told, the full record) for an asynchronous call that ended with `hresult`.
-
-    The asynchronous subscription reports its end through SWbemSink.OnCompleted
-    (iHResult: "If the asynchronous call fails, this parameter contains an error
-    code", https://learn.microsoft.com/en-us/windows/win32/wmisdk/swbemsink-oncompleted)
-    rather than as a com_error, so there is no excepinfo text: the system
-    message table supplies it (FormatMessage knows 0x800706BE, 「远程过程调用失败。」,
-    on this machine's Chinese Windows; WMI's own 0x8004xxxx codes are not in it
-    and are said as the code alone). Same shape as _wmi_error, so the drop
-    lines and their diag read as before.
-    """
-    raw = int(hresult or 0) & 0xFFFFFFFF
-    code = f"0x{raw:08X}"
-    try:
-        # pywin32 takes the code as a signed 32-bit int, the way COM hands iHResult over.
-        text = str(win32api.FormatMessage(raw - (1 << 32) if raw >= 1 << 31 else raw)).strip()
-    except Exception:  # noqa: BLE001 - not in the system message table
-        text = ""
-    return _said_with_code(text, code), f"hresult {code}, scode {code}, source SWbemSink.OnCompleted, text {text or '-'}"
-
-
-# The process-start subscription (_AsyncSubscription).
-PROC_START_QUERY = "SELECT * FROM Win32_ProcessStartTrace WHERE ProcessName = 'python.exe'"
-
-
-class _AsyncSubscription:
-    """One asynchronous WMI subscription to python.exe starts, which can be cancelled.
-
-Everything here runs on the listener's thread, in its single-threaded
-    apartment: COM delivers the sink's callbacks there as window messages, so
-    wait() sleeps in MsgWaitForMultipleObjects on [the stop event, the WMI
-    service host] plus any message (QS_ALLINPUT), with no timeout, and pumps
-    the messages (PumpWaitingMessages) when one arrives. The queue is pumped
-    before every wait, since a message already looked at does not wake
-    MsgWaitForMultipleObjects again
-    (https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-msgwaitformultipleobjects).
-
-The WMI service host's process is in the wait as well (opened for
-    SYNCHRONIZE, the WMI service runs in its own svchost on this machine:
-    svchost.exe_Winmgmt in the crash records): no Microsoft page says whether an
-    asynchronous call is told through OnCompleted when that host dies, and a
-    drop nobody hears would leave the main loop trusting a dead listener.
-    Without the handle (pid unreadable), OnCompleted is the only drop signal.
+    每次创建时先抓一份初始基线快照；之后每隔 interval 秒对比一次目标进程集合
+    (pid, 小写进程名, create_time)，一旦出现新进程或目标变化立即返回 "event" 唤醒主循环；
+    若某次快照返回 ProcState.UNKNOWN（fail-closed），立即上报 ("done", ...) 触发退避与告警。
     """
 
-    def __init__(self, stop):
-        import pythoncom  # noqa: PLC0415
-        import win32com.client  # noqa: PLC0415
-        self._pythoncom = pythoncom
+    def __init__(
+        self,
+        stop: threading.Event,
+        *,
+        snapshot_fn=None,
+        targets: "tuple[str, ...]" = WATCH_TARGETS,
+        interval: float = POLL_INTERVAL_SECONDS,
+    ) -> None:
         self._stop = stop
-        box = self._box = {"events": 0, "done": None}
+        self._snapshot_fn = snapshot_fn or winproc.snapshot
+        self._targets = {t.lower() for t in targets if t}
+        self._interval = max(0.01, float(interval))
+        state, rows = self._snapshot_fn()
+        if state is winproc.ProcState.UNKNOWN:
+            raise RuntimeError("程序列表不可读（UNKNOWN）")
+        self._seen = self._extract(rows)
 
-        class Sink:
-            """The SWbemSink events this subscription needs (pywin32 DispatchWithEvents handler names)."""
-
-            def OnObjectReady(self, objWbemObject, objWbemAsyncContext):  # noqa: N802 - COM's names
-                box["events"] += 1
-
-            def OnCompleted(self, iHResult, objWbemErrorObject, objWbemAsyncContext):  # noqa: N802 - COM's names
-                box["done"] = iHResult
-
-        self._host_pid, self._host = None, None
-        pid = _winmgmt_pid()
-        if pid:
-            try:
-                self._host = win32api.OpenProcess(win32con.SYNCHRONIZE, False, pid)
-                self._host_pid = pid
-            except Exception:  # noqa: BLE001 - optional: OnCompleted still reports drops
-                self._host = None
-        self._services = self._sink = None
-        try:
-            self._services = win32com.client.GetObject("winmgmts:\\\\.\\root\\cimv2")
-            self._sink = win32com.client.DispatchWithEvents("WbemScripting.SWbemSink", Sink)
-            self._services.ExecNotificationQueryAsync(self._sink, PROC_START_QUERY)
-        except BaseException:
-            self.cancel()
-            raise
+    def _extract(self, rows: "list[winproc.ProcInfo]") -> "set[tuple[int, str, float]]":
+        """抽出目标进程的 (pid, 小写进程名, 创建时间戳) 签名集合，避免 PID 复用漏检。"""
+        out: set[tuple[int, str, float]] = set()
+        for p in rows:
+            low = (p.name or "").lower()
+            if not self._targets or low in self._targets:
+                out.add((int(p.pid), low, float(p.create_time)))
+        return out
 
     def wait(self):
-        """Sleep until something happens: "event" (one process start), "stop", or ("done", (why, detail))."""
-        handles = [self._stop] + ([self._host] if self._host is not None else [])
+        """阻塞等待直到：① 收到停止信号 -> "stop"；② 发现新目标进程 -> "event"；③ 快照失败 -> ("done", ...)。"""
         while True:
-            self._pythoncom.PumpWaitingMessages()
-            if self._box["events"]:
-                self._box["events"] -= 1
-                return "event"
-            if self._box["done"] is not None:
-                return "done", _hresult_failure(self._box["done"])
-            rc = win32event.MsgWaitForMultipleObjects(handles, False, win32event.INFINITE,
-                                                      win32event.QS_ALLINPUT)
-            if rc == win32event.WAIT_OBJECT_0:
+            if self._stop.wait(self._interval):
                 return "stop"
-            if rc == win32event.WAIT_OBJECT_0 + 1 and self._host is not None:
-                return "done", ("系统里发这项通知的服务停了",
-                                f"winmgmt host pid {self._host_pid} exited under the subscription "
-                                f"(its process handle was signalled)")
-            if rc != win32event.WAIT_OBJECT_0 + len(handles):
-                raise OSError(f"MsgWaitForMultipleObjects returned {rc}")
-            # A message: pumped at the top of the loop.
+            state, rows = self._snapshot_fn()
+            if state is winproc.ProcState.UNKNOWN:
+                return "done", ("读取系统程序列表失败", "winproc.snapshot returned ProcState.UNKNOWN")
+            cur = self._extract(rows)
+            added = cur - self._seen
+            self._seen = cur
+            if added:
+                return "event"
 
     def cancel(self) -> None:
-        """Cancel the call and let go of every COM object and handle. Never raises; a second call does nothing."""
-        sink, self._sink, self._services = self._sink, None, None
-        if sink is not None:
-            try:
-                sink.Cancel()
-            except Exception:  # noqa: BLE001 - after a drop the call may be gone already
-                pass
-            sink = None
-        host, self._host = self._host, None
-        if host is not None:
-            try:
-                win32api.CloseHandle(host)
-            except Exception:  # noqa: BLE001
-                pass
+        """停止监听源（幂等、无 COM 句柄、永不抛异常）。"""
+        self._stop.set()
 
 
-# service.py's logger: these lines were always ark.service, and machine checks and tests read them there.
+# 沿用 ark.service 日志名，与主循环、上机核对 #59 和既有日志查询口径保持一致。
 log = logging.getLogger("ark.service")
 
 
-# Degraded path only: how often to re-check AUTO-MAS liveness when the WMI
-# process-start subscription below could not be set up. On the healthy path
-# a start is announced by the kernel and this number never ticks.
+# 降级路径（进程监听不可用）时复查 AUTO-MAS 存活的保底周期（秒）。
 AUTOMAS_CHECK_SECONDS = 120
 
 
+# 进程监听连续断连超过该时长仍未恢复时，发一条 ERROR 群告警。
 OUTAGE_ALARM_SECONDS = 600.0
 
 
-# How long the service's stop waits for the listener to cancel its WMI
-# subscription and end (_ProcessWatch.stopping). Well inside SvcStop's 15 s
-# backstop; a cancel is one call to the local WMI service.
+# 服务停止时等待监听线程退出的上限（秒），远小于 SvcStop 15 秒强退护栏。
 CANCEL_WAIT_SECONDS = 2.0
 
 
-# When this process started, for the listener's diagnostics.
+# 本进程启动时的单调时钟基准，用于诊断行输出中继已运行时长。
 _STARTED = time.monotonic()
 
 
 class _ProcessWatch:
-    """One listener's subscription to python.exe starts, and what it says when that subscription fails.
-    """
+    """进程启动监听器状态机：负责订阅/差量轮询、发现新进程唤醒主循环、异常退避重试与关机甄别。"""
 
     def __init__(self, evt, alive: dict, log, subscribe, wake=None):
         self.evt, self.alive, self.log = evt, alive, log
         self._subscribe = subscribe
-        self._wake = wake          # makes a subscription's wait() return "stop"
-        # The stop: set by stopping(); no subscription is made after it.
+        self._wake = wake          # 唤醒阻塞中的监听源，使其立刻返回 "stop"
+        # 停止信号：stopping() 置位后不再发起新的监听周期
         self._stop = threading.Event()
-        # True from just before a subscribe until that subscription is cancelled
-        # and let go; read and written under _lock together with _stop.
+        # 标记是否正处于活跃监听中，与 _stop 同受 _lock 保护
         self._busy = False
         self._lock = threading.Lock()
-        # Set by the thread that runs run() once it has returned and COM is
-        # uninitialised on it (_start_process_watch); stopping() waits for it.
+        # 监听线程彻底退出后置位，stopping() 等待此信号确认无残留线程
         self.ended = threading.Event()
         self.delay = 5.0
-        self.down_since = None     # monotonic start of the current outage; None while subscribed
-        self.alarmed = False       # the current outage was pushed (long outage) or was the power-off
-        self.sub = None            # the live subscription: {"at", "events", "last"}
-        self.hosts = ""            # _wmi_hosts() just before the last subscribe
-        # The drop that started the current outage, while it counts as a fault:
-        # {"why", "detail", "live", "t0", "diag"}. "diag" stays "" while _failed
-        # is still waiting to rule out the relay's own power-off.
+        self.down_since = None     # 当前掉线周期的单调时钟起点；正常监听时为 None
+        self.alarmed = False       # 本轮掉线是否已推送过长时故障告警或归因于关机
+        self.sub = None            # 当前活跃监听信息：{"at", "events", "last"}
+        # 当前掉线周期尚未结案的故障上下文：{"why", "detail", "live", "t0", "diag"}
         self.fault = None
 
     def run(self) -> None:
-        """Subscribe, listen, and resubscribe when it drops - one dropped listener must not degrade us for good.
-
-        来龙去脉见 docs/CODE-HISTORY.md「service.py:run」。
-        Returns once the service is stopping (stopping()).
-        """
+        """循环执行监听周期，遇异常退避重连，直到收到停止信号为止。"""
         while self.cycle():
             pass
 
     def cycle(self) -> bool:
-        """One subscription's life: subscribe, wait for events until it fails, report, back off.
-
-        False when the service is stopping: then nothing is subscribed, or the
-        live subscription has just been cancelled and let go."""
-        # Read before the subscription counts as in progress: tasklist can take
-        # up to 25 s, and a stop meanwhile has nothing to wait for.
-        hosts = _wmi_hosts()
+        """单个监听生命周期：建立监听源 -> 等待事件直至停止或失败 -> 汇报并退避。"""
         with self._lock:
             if self._stop.is_set():
                 return False
             self._busy = True
         source, failure = None, None
         try:
-            self.hosts = hosts
             source = self._subscribe()
             self.sub = {"at": time.monotonic(), "events": 0, "last": None}
             self._subscribed()
             while True:
-                got = source.wait()   # sleeps until WMI reports a process start, a drop, or the stop
+                got = source.wait()
                 if got == "event":
                     self.sub["events"] += 1
                     self.sub["last"] = time.monotonic()
-                    win32event.SetEvent(self.evt)
+                    _signal_event(self.evt)
                     continue
                 if got != "stop":
                     failure = got[1]
                 break
-        except Exception as exc:  # noqa: BLE001 - every failure is reported in _failed
-            failure = _wmi_error(exc)
+        except Exception as exc:  # noqa: BLE001 - 所有监听异常统一转交 _failed 分级汇报
+            failure = _watch_error(exc)
         finally:
-            # Cancel and let go of the subscription before anything else, on a
-            # drop as on the stop: WMI keeps an asynchronous call until it is
-            # cancelled (SWbemSink.Cancel). It used to stay referenced through
-            # the whole backoff and was only released once the next one had
-            # been registered, so WMI briefly held both.
             if source is not None:
                 source.cancel()
-            source = None   # the release is the point
+            source = None
             with self._lock:
                 self._busy = False
         if failure is None or self._stop.is_set():
-            return False    # the stop; a drop that raced it is not reported: nothing follows it
+            return False
         time.sleep(self._failed(failure))
         self.delay = min(self.delay * 2, 60.0)
         return True
 
     def _subscribed(self) -> None:
-        # A drop held for the relay's power-off that did not go ahead is a drop like any other.
+        """监听建立/恢复成功时刷新健康状态；若此前经历过未报群掉线则发 WARNING 暴露原因。"""
         released = self._release_if_cancelled()
         if self.down_since is not None:
             down = time.monotonic() - self.down_since
@@ -574,30 +341,12 @@ class _ProcessWatch:
         self.alive["ok"] = True
 
     def stopping(self) -> None:
-        """The service is stopping: push a drop that did not recover (_push_open_drop),
-        then cancel the live subscription and wait for the listener to end (_cancel).
-
-        Called from the main loop when the stop signal arrives (_AutomasKeeper.
-        stopping), before the service reports itself stopped."""
+        """中继停止前先结算尚未恢复的掉线故障，再取消监听源并等待监听线程收尾退出。"""
         self._push_open_drop()
         self._cancel()
 
     def _cancel(self) -> None:
-        """Have the listener cancel its live subscription and end; wait CANCEL_WAIT_SECONDS at most.
-
-        The cancel itself runs on the listener's own thread: the sink lives in
-        that thread's single-threaded apartment, so this thread may not call it.
-        Here the stop is marked (no subscription is made after it) and `wake`
-        makes the listener's wait return; the listener calls SWbemSink.Cancel -
-        "You must call the Cancel method to make WMI discontinue the operation and
-        free the associated resources. This is very important with ... operations
-        that never complete, such as ExecNotificationQueryAsync"
-        (https://learn.microsoft.com/en-us/windows/win32/wmisdk/swbemsink-cancel) -
-        drops every reference, returns, and its thread uninitialises COM and sets
-        `ended`. No OnCompleted is waited for after the cancel: none of
-        Microsoft's pages says one comes. Nothing live (in the backoff, or never
-        subscribed): nothing to cancel, nothing waited for, nothing said.
-        A second call does nothing."""
+        """向监听线程发停止信号并最多等待 CANCEL_WAIT_SECONDS 秒确认其退出（幂等）。"""
         with self._lock:
             if self._stop.is_set():
                 return
@@ -612,21 +361,11 @@ class _ProcessWatch:
             self.log.info("系统的程序启动通知已取消订阅（用了 %.1f 秒），中继停下时不留订阅",
                           time.monotonic() - t0)
         else:
-            # WARNING, not ERROR (every ERROR is pushed); the stop goes on regardless.
             self.log.warning("中继停下前，系统的程序启动通知的订阅 %.0f 秒内没取消完，中继照常停下",
                              CANCEL_WAIT_SECONDS)
 
     def _push_open_drop(self) -> None:
-        """A drop that has not come back by now did not recover, so it is pushed
-        (ERROR) - unless it is the relay's own power-off, or Windows is shutting
-        down and its power-off request came before the drop (_shutdown_before:
-        2026-10-10 04:28:51, a shutdown by hand at 04:27:24, the drop at 04:28:45
-        as Windows tore things down, pushed as a fault).
-
-        A drop that _failed has already ruled a fault (its diag is set) is pushed
-        whatever comes next; one still inside _failed's wait for the power-off
-        signal is pushed unless that signal is there now. An outage already
-        pushed at OUTAGE_ALARM_SECONDS is not pushed again."""
+        """中继停止时若监听仍处于掉线状态，除确属关机收尾外一律推 ERROR 群告警。"""
         from ark_relay.features import errwatch  # noqa: PLC0415
         self._release_if_cancelled()
         fault, since = self.fault, self.down_since
@@ -642,34 +381,27 @@ class _ProcessWatch:
                           asked["clock"] or "读不到", asked["user"] or "读不到")
             return
         self.alarmed = True
-        # Without its diag yet, only what is at hand: _diag runs tasklist (up to
-        # 25 s), and SvcStop's backstop ends the process 15 s after the stop.
         self.log.error("系统的程序启动通知断了 %.0f 秒（%s），到中继停下时还没重新订上\n%s",
                        time.monotonic() - since, fault["why"],
                        fault["diag"] or f"diag: {fault['detail']}; the stop came before the diag was taken")
 
     def _diag(self, live, detail: str, t0: float) -> str:
-        """The second line of a failure record: what tells the causes apart on the machine. Ages are at the failure (t0)."""
+        """生成第二行结构化诊断信息（零外部子进程、零 WMI 查询），供排查与上机核对 #59 使用。"""
         if live:
             last = f"{t0 - live['last']:.1f} s before" if live["last"] is not None else "-"
             sub = f"subscription up {t0 - live['at']:.1f} s, {live['events']} events, last {last}"
         else:
             sub = "subscription not made"
-        now = _wmi_hosts()
-        return (f"diag: {detail}; {sub}; relay up {t0 - _STARTED:.0f} s; machine up {_uptime()}; "
-                f"WMI hosts at subscribe [{self.hosts}] now [{now}]; "
-                f"hypothesis: {_wmi_hypothesis(self.hosts, now)}")
+        return (f"diag: {detail}; {sub}; relay up {t0 - _STARTED:.0f} s; "
+                f"machine up {_uptime()}; backend: winproc-snapshot")
 
     def _left(self, t0: float) -> "tuple[float, str]":
-        """(seconds still to wait before resubscribing, the same in words): the backoff counts from the failure, not from the log line."""
+        """按故障发生时刻计算剩余退避等待秒数与白话时间描述。"""
         left = max(0.0, self.delay - (time.monotonic() - t0))
         return left, (f"{left:.0f} 秒后" if left >= 1 else "马上")
 
     def _release_if_cancelled(self) -> bool:
-        """A drop put down to the relay's own power-off (fault["held"]) whose power-off is
-        no longer under way - cancelled (shutdown.abort_countdown) or past
-        shutdown.ISSUED_STUCK_MIN - is a drop like any other again: not counted as
-        pushed, so the long outage and the stop alarm on it. True when it released one."""
+        """若先前归因于中继自发关机的掉线遇到关机被取消，则重新按普通掉线计时和告警。"""
         from ark_relay.features import errwatch  # noqa: PLC0415
         fault = self.fault
         if fault is None or not fault.get("held") or errwatch.relay_shutdown_issued():
@@ -680,24 +412,22 @@ class _ProcessWatch:
         return True
 
     def _failed(self, failure: "tuple[str, str]") -> float:
-        """Say one failure at the level it deserves; returns the seconds to wait before resubscribing."""
+        """处理一次监听失败：把 alive['ok'] 降级为 False、唤醒主循环切保底巡检并按时长决定日志级别。"""
         t0 = time.monotonic()
         live, self.sub = self.sub, None
         if self._release_if_cancelled():
-            # Counted afresh from here, so the outage alarm is OUTAGE_ALARM_SECONDS after the cancel.
             self.down_since = None
         first = self.down_since is None
         if first:
             self.down_since = t0
         self.alive["ok"] = False
-        win32event.SetEvent(self.evt)   # wake the main loop so it sees the degradation
+        _signal_event(self.evt)   # 立即唤醒主循环切到 AUTOMAS_CHECK_SECONDS 降级巡检
         why, detail = failure
         long_outage = not self.alarmed and t0 - self.down_since >= OUTAGE_ALARM_SECONDS
         if not (first or long_outage):
             self.log.info("系统的程序启动通知还没重新订上（%s），%.0f 秒后再试", why, self.delay)
             return self.delay
         if first:
-            # Undecided from here: stopping() pushes it if the service stops first.
             self.fault = {"why": why, "detail": detail, "live": live, "t0": t0, "diag": ""}
         if _going_down_soon():
             self.alarmed = True
@@ -706,20 +436,13 @@ class _ProcessWatch:
                           _down_reason(), self._diag(live, detail, t0))
             return self._left(t0)[0]
         diag = self._diag(live, detail, t0)
-        if first:
-            # Not on the relay's own power-off above (WMI goes down with the
-            # machine there): only a drop that is a fault gets the System log.
-            diag += "; " + _wmi_scm_events()
         left, when = self._left(t0)
         if long_outage:
-            # Not back after OUTAGE_ALARM_SECONDS: not recovered, pushed.
             self.alarmed = True
             self.log.error("系统的程序启动通知已经 %.0f 分钟没重新订上（%s），这段时间每 %d 秒查一次 "
                            "AUTO-MAS 在不在，中继还在继续试\n%s",
                            (t0 - self.down_since) / 60, why, AUTOMAS_CHECK_SECONDS, diag)
             return left
-        # The drop itself: INFO with its diag line. Back by itself -> one daily-report
-        # line (_subscribed); not back in OUTAGE_ALARM_SECONDS or by the stop -> ERROR.
         self.fault["diag"] = diag
         minutes = OUTAGE_ALARM_SECONDS // 60
         if live:
@@ -733,55 +456,35 @@ class _ProcessWatch:
         return left
 
 
-def _start_process_watch(evt, alive: dict, log) -> bool:
-    """Signal `evt` whenever a python.exe process starts anywhere on the box.
+def _start_process_watch(evt, alive: dict, log, *, snapshot_fn=None,
+                         interval: float = POLL_INTERVAL_SECONDS) -> bool:
+    """启动基于 winproc.snapshot() 差量对比的纯 Win32/psutil 进程监听线程（零 WMI / 零 COM）。
 
-    Win32_ProcessStartTrace is a kernel-trace push event - WMI delivers it the
-    instant the process is created, with no WITHIN-style polling underneath
-    (unlike __InstanceCreationEvent, which would just move the timer into
-    WMI). It needs admin rights; the service runs as LocalSystem, which has
-    them. python.exe starts are rare on this machine (AUTO-MAS's backend and
-    nothing else), so the wake-ups cost nothing.
-
-    Returns False when WMI cannot be reached at all; if the listener drops
-    later it flips alive["ok"] and fires `evt` once more, so the main loop
-    notices and falls back to the liveness timer instead of trusting a watcher
-    that no longer exists (_ProcessWatch).
+    启动前同步做一次快照探活：若连初始进程表都读不到（UNKNOWN）直接返回 False，
+    让主循环立刻走 AUTOMAS_CHECK_SECONDS 兜底巡检，不假装监听已建立。
     """
+    snap = snapshot_fn or winproc.snapshot
     try:
-        import pythoncom  # noqa: PLC0415 - optional capability probe
-        import win32com.client  # noqa: PLC0415
-    except ImportError:
+        state, _rows = snap()
+    except Exception:  # noqa: BLE001 - 启动探活失败走降级
+        return False
+    if state is winproc.ProcState.UNKNOWN:
         return False
 
-    # Manual reset: once the stop has set it, every later wait sees it too.
-    stop = win32event.CreateEvent(None, 1, 0, None)
-    watch = _ProcessWatch(evt, alive, log, lambda: _AsyncSubscription(stop),
-                          wake=lambda: win32event.SetEvent(stop))
-    alive["watch"] = watch      # the keeper's stopping() reaches it here
+    stop = threading.Event()
+    watch = _ProcessWatch(
+        evt, alive, log,
+        lambda: _SnapshotSource(stop, snapshot_fn=snap, interval=interval),
+        wake=stop.set,
+    )
+    alive["watch"] = watch      # automas_keeper.stopping() 通过这里取消监听并回收线程
 
     def run() -> None:
-        # Its own single-threaded apartment: the objects subscribe() makes are
-        # created, used, cancelled and released on this thread only.
-        pythoncom.CoInitialize()
         try:
             watch.run()
         finally:
-            import gc  # noqa: PLC0415
-            gc.collect()    # no COM object of this apartment left in a reference cycle
-            pythoncom.CoUninitialize()
             watch.ended.set()
 
-    # Verify the subscription can actually be created before promising it
-    # works: do it here, synchronously, not inside the thread.
-    try:
-        pythoncom.CoInitialize()
-        try:
-            win32com.client.GetObject("winmgmts:\\\\.\\root\\cimv2")
-        finally:
-            pythoncom.CoUninitialize()
-    except Exception:  # noqa: BLE001
-        return False
     threading.Thread(target=run, name="proc-watch", daemon=True).start()
     return True
 

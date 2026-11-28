@@ -232,6 +232,7 @@ if [ -n "$APP_CHANGED" ]; then pkg_appfiles_step && echo STEP_OK || echo "STEP_F
     pins, loose = pa.pins(req)
     want_pins = {
         "pillow": "12.3.0",
+        "psutil": "7.2.2",
         "pywin32": "312",
         "winrt-runtime": "4.2.1",
         "winrt-windows-foundation": "4!10.0.28000.2957",
@@ -458,9 +459,10 @@ def _part_pkg_runtime_update():  # noqa: C901
     print("[build.py: what the runtime is built from]")
     check("PY_VERSION", build.PY_VERSION, "3.14.8")
     check("the embeddable zip of that version", build.EMBED_URL.endswith(f"/{build.PY_VERSION}/python-{build.PY_VERSION}-embed-amd64.zip"), True)
-    check("pins from requirements.txt's Windows lines (pywin32 & 8 winrt included)",
-          ("pillow==12.3.0" in PINS, "pywin32==312" in PINS, "winrt-windows-media-ocr==4!10.0.28000.2957" in PINS, len(PINS)),
-          (True, True, True, 10))
+    check("pins from requirements.txt's Windows lines (psutil, pywin32 & 8 winrt included)",
+          ("pillow==12.3.0" in PINS, "psutil==7.2.2" in PINS, "pywin32==312" in PINS,
+           "winrt-windows-media-ocr==4!10.0.28000.2957" in PINS, len(PINS)),
+          (True, True, True, True, 11))
     for wf in ("relay-windows.yml", "package-windows.yml", "package-switch.yml"):
         got = re.findall(r"python-version: '([^']+)'", (ROOT / ".github/workflows" / wf).read_text(encoding="utf-8"))
         # relay-windows.yml sets it up once per job (tests, day-replay); each must be the same.
@@ -509,8 +511,8 @@ def _part_pkg_runtime_update():  # noqa: C901
         return py, dict(pkgs)
 
 
-    GOOD = probe_json(WANT_PY, {"Pillow": "12.3.0", "pywin32": "312", **WINRT_PKGS, "pip": "25.0"})
-    OLD = probe_json("3.14.7", {"Pillow": "12.3.0", "pywin32": "311", **WINRT_PKGS})
+    GOOD = probe_json(WANT_PY, {"Pillow": "12.3.0", "psutil": "7.2.2", "pywin32": "312", **WINRT_PKGS, "pip": "25.0"})
+    OLD = probe_json("3.14.7", {"Pillow": "12.3.0", "psutil": "7.2.2", "pywin32": "311", **WINRT_PKGS})
 
 
     class FakeRuntime:
@@ -612,14 +614,14 @@ def _part_pkg_runtime_update():  # noqa: C901
             check(f"{label}: refused, nothing run", (rc, out[-1].startswith("RUNTIME_FAIL nothing changed"), want in out[-1], ops.calls),
                   (1, True, True, []))
     for label, ops, want in (
-            ("another Python", FakeRuntime(new=probe_json("3.14.7", {"Pillow": "12.3.0", "pywin32": "312", **WINRT_PKGS})), "Python 3.14.7 != " + WANT_PY),
-            ("pywin32 not the pin", FakeRuntime(new=probe_json(WANT_PY, {"Pillow": "12.3.0", "pywin32": "311", **WINRT_PKGS})), "pywin32 311 != 312"),
+            ("another Python", FakeRuntime(new=probe_json("3.14.7", {"Pillow": "12.3.0", "psutil": "7.2.2", "pywin32": "312", **WINRT_PKGS})), "Python 3.14.7 != " + WANT_PY),
+            ("pywin32 not the pin", FakeRuntime(new=probe_json(WANT_PY, {"Pillow": "12.3.0", "psutil": "7.2.2", "pywin32": "311", **WINRT_PKGS})), "pywin32 311 != 312"),
             ("it does not run", FakeRuntime(fail={"probe"}), "does not run")):
         with tempfile.TemporaryDirectory() as td:
             app = make_app(td)
             rc, out = _quiet(pd.runtime_check, app, WANT_PY, PINS, ops)
             check(f"{label}: refused", (rc, want in out[-1]), (1, True))
-    check("names compared as PEP 503", pd.runtime_gaps(probe_json(WANT_PY, {"PILLOW": "12.3.0", "PyWin32": "312", **WINRT_PKGS}), WANT_PY, PINS), [])
+    check("names compared as PEP 503", pd.runtime_gaps(probe_json(WANT_PY, {"PILLOW": "12.3.0", "PSUTIL": "7.2.2", "PyWin32": "312", **WINRT_PKGS}), WANT_PY, PINS), [])
 
     print("[runtime: different = copy beside, stop, two renames, verify, watchdog on the new one]")
     with tempfile.TemporaryDirectory() as td:
@@ -687,7 +689,7 @@ def _part_pkg_runtime_update():  # noqa: C901
 
     print("[runtime: a failure after the rename puts the previous runtime back]")
     for label, ops, step in (
-            ("the new one is not the one wanted", FakeRuntime(new=probe_json(WANT_PY, {"Pillow": "12.3.0", "pywin32": "311", **WINRT_PKGS})), "verify"),
+            ("the new one is not the one wanted", FakeRuntime(new=probe_json(WANT_PY, {"Pillow": "12.3.0", "psutil": "7.2.2", "pywin32": "311", **WINRT_PKGS})), "verify"),
             ("the new one does not run", FakeRuntime(fail={"probe"}), "verify"),
             ("the watchdog does not come up on it", FakeRuntime(fail={"start_watchdog"}), "watchdog")):
         with tempfile.TemporaryDirectory() as td:
@@ -844,7 +846,7 @@ if pkg_runtime_prepare; then echo "READY $RUNTIME_PY_EXE"; echo "WANT ${{RUNTIME
 
 
     print("[deploy-pkg.sh 3.0p in bash: built, staged, sent, checked and run on a temp {app}]")
-    GOOD_JSON = json.dumps({"py": WANT_PY, "pkgs": {"Pillow": "12.3.0", "pywin32": "312", **WINRT_PKGS}})
+    GOOD_JSON = json.dumps({"py": WANT_PY, "pkgs": {"Pillow": "12.3.0", "psutil": "7.2.2", "pywin32": "312", **WINRT_PKGS}})
     # The "python.exe" probed here is a shell script, which Windows cannot start, and the
     # block's tar takes macOS's --no-mac-metadata: this part runs on the Mac (the deploy
     # gate), where 3.0p itself runs; the Windows CI job runs the rest of this file. The
@@ -893,7 +895,7 @@ echo "SWAP=$RUNTIME_SWAP"
             return r.returncode, r.stdout.splitlines()
 
 
-    same = (f"RUNTIME_PY={WANT_PY}\nRUNTIME_PKG pillow==12.3.0\nRUNTIME_PKG pywin32==312\n"
+    same = (f"RUNTIME_PY={WANT_PY}\nRUNTIME_PKG pillow==12.3.0\nRUNTIME_PKG psutil==7.2.2\nRUNTIME_PKG pywin32==312\n"
             + "".join(f"RUNTIME_PKG {k}=={v}\n" for k, v in sorted(WINRT_PKGS.items())))
     if ON_MAC_LIKE:
         rc, out = bash_gate(same)
@@ -2232,31 +2234,54 @@ restart helper before it stops the relay.
 
     print("[stop(): watchdog, then the helper, then the relay]")
     steps = []
-    real_run, real_wd = switch.run, switch.stop_watchdog
+    real_run, real_wd, real_helpers = switch.run, switch.stop_watchdog, switch.end_relaunch_helpers
     switch.run = lambda *cmd: steps.append(("run", tuple(map(str, cmd)))) or 0
     switch.stop_watchdog = lambda: steps.append(("watchdog",))
+    switch.end_relaunch_helpers = lambda: steps.append(("helper",)) or 0
     try:
         switch.stop()
     finally:
-        switch.run, switch.stop_watchdog = real_run, real_wd
+        switch.run, switch.stop_watchdog, switch.end_relaunch_helpers = real_run, real_wd, real_helpers
 
 
     def kind(step):
-        if step[0] == "watchdog":
-            return "watchdog"
+        if step[0] in ("watchdog", "helper"):
+            return step[0]
         cmd = step[1]
-        if Path(cmd[0].replace("\\", "/")).name.lower() in ("pwsh.exe", "pwsh") and switch.HELPER_LIKE in cmd[-1]:
-            return "helper"
         if cmd[-2:] == (str(switch.APP / "launch.py"), "stop"):
             return "relay"
         return "other: " + " ".join(cmd)
 
 
     check("order", [kind(s) for s in steps], ["watchdog", "helper", "relay"])
-    ps = next((s[1][-1] for s in steps if kind(s) == "helper"), "")
-    check("looks only at pythonw.exe (restart_soon starts the helper with it)",
-          "Name='pythonw.exe'" in ps, True)
-    check("ends what it finds", "Stop-Process" in ps, True)
+
+    import psutil
+    terminated = []
+
+    class _FakeProc:
+        def __init__(self, pid, name, cmdline):
+            self.pid = pid
+            self.info = {"pid": pid, "name": name, "cmdline": cmdline}
+
+        def terminate(self):
+            terminated.append(self.pid)
+
+        def kill(self):
+            terminated.append(("kill", self.pid))
+
+    fake_procs = [
+        _FakeProc(9001, "pythonw.exe", [r"C:\Program Files\ArkRelay\runtime\python\pythonw.exe", r"C:\Program Files\ArkRelay\launch.py", "relaunch"]),
+        _FakeProc(9002, "pythonw.exe", [r"C:\Program Files\ArkRelay\runtime\python\pythonw.exe", r"C:\Program Files\ArkRelay\launch.py"]),
+        _FakeProc(9003, "python.exe", [r"C:\Program Files\ArkRelay\runtime\python\python.exe", r"C:\Program Files\ArkRelay\launch.py", "relaunch"]),
+    ]
+    real_iter, real_wait = psutil.process_iter, psutil.wait_procs
+    psutil.process_iter = lambda attrs=None: fake_procs
+    psutil.wait_procs = lambda procs, timeout=None: (list(procs), [])
+    try:
+        rc_h = switch.end_relaunch_helpers()
+    finally:
+        psutil.process_iter, psutil.wait_procs = real_iter, real_wait
+    check("end_relaunch_helpers ends only pythonw.exe matching HELPER_LIKE", (rc_h, terminated), (0, [9001]))
 
     print("[the match: the helper restart_soon starts, and nothing else]")
     calls = []

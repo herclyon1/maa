@@ -17,6 +17,7 @@ import re
 import zipfile
 from pathlib import Path
 from typing import Callable
+from ark_relay.core import winproc
 from ark_relay.core.config import mas_base, atomic_write_text, SERVER_TZ
 from datetime import datetime
 
@@ -57,15 +58,14 @@ def _span(old: str, new: str) -> str:
 
 
 def _close(exe: Path) -> None:
-    """Leave nothing running. AUTO-MAS kills it before every round anyway, but a pre-update
-    that leaves a window on the desktop is a pre-update that changed the thing it
-    was supposed to leave alone."""
+    """预更新前关闭目标程序，避免桌面残留窗口干扰后续操作（走 Win32 原生 winproc）。"""
     try:
-        subprocess.run(
-            ["taskkill", "/IM", exe.name, "/F"],
-            capture_output=True, timeout=TASKKILL_GUARD_S, check=False)
-    except (OSError, subprocess.SubprocessError):
+        ok, why = winproc.terminate_by_name((exe.name,), tree=False, timeout=float(TASKKILL_GUARD_S))
+    except Exception:
         log.warning("预更新：关闭 %s 失败", exe.name, exc_info=True)
+        return
+    if not ok:
+        log.warning("预更新：关闭 %s 失败（%s）", exe.name, why)
 
 
 _CREATE_NEW_CONSOLE = 0x00000010
@@ -1310,77 +1310,45 @@ OKWW_MIN_WAIT_SECONDS = 45
 AUTOSTART_MEMO = "okww-autostart-was.json"
 
 
-_OKWW_PY = ("Get-CimInstance Win32_Process -Filter "
-            "\"Name='python.exe' OR Name='pythonw.exe'\" | "
-            r"Where-Object { $_.CommandLine -like '*\ok-ww\*' }")
+# OK-WW 运行时的 Python 宿主名与安装目录路径片段（带路径分隔符，杜绝误匹配命令行参数里的 "OK-WW"）
+_OKWW_PY_HOSTS = ("python.exe", "pythonw.exe")
+_OKWW_PY_SUB = "\\ok-ww\\"
 
 
-def _okww_py(tail: str, timeout: "float | None" = None):
-    """Run `_OKWW_PY | tail` in PowerShell 7; the CompletedProcess, or None when it
-    could not run (or ran past `timeout` seconds)."""
-    ps = _OKWW_PY + " | " + tail
-    try:
-        return subprocess.run([_pwsh(), "-NoProfile", "-Command", ps],
-                       capture_output=True, timeout=PWSH_GUARD_S if timeout is None else timeout)
-    except (OSError, subprocess.SubprocessError):
-        return None
+def _is_okww_python(cmdline: str) -> bool:
+    """判断一条命令行是否属于 OK-WW 安装目录下的 Python 进程（不含仅在参数里提到 OK-WW 的脚本）。"""
+    return _OKWW_PY_SUB in _norm(cmdline)
 
 
 def _stop_okww_python(timeout: "float | None" = None) -> None:
-    """Stop OK-WW's python processes (only those, see _OKWW_PY); the game is left alone.
-    The result is not checked: a caller that must know uses okww_python_pids."""
-    _okww_py("ForEach-Object { Stop-Process -Id $_.ProcessId -Force }", timeout)
+    """只停 OK-WW 自己的 Python 进程（不碰鸣潮游戏本体）；底层走 winproc，零 PowerShell/CIM 子进程。"""
+    state, infos = winproc.find_by_name(_OKWW_PY_HOSTS, cmdline_sub=_OKWW_PY_SUB)
+    if state is winproc.ProcState.UNKNOWN or not infos:
+        return
+    per_t = float(TASKKILL_GUARD_S) if timeout is None else max(1.0, float(timeout))
+    for info in infos:
+        winproc.terminate_pid(info.pid, expected_name=info.name, tree=False, timeout=per_t)
 
 
 def okww_python_pids(timeout: "float | None" = None) -> "list[int] | None":
-    """PIDs of OK-WW's running python processes (_OKWW_PY); None when the process
-    list could not be read.
-
-    No process gives empty output with exit 0 and nothing on stderr. A query that
-    failed inside pwsh also prints nothing on stdout, so a nonzero exit, or empty
-    output with an error on stderr, is "could not read", never "none left"."""
-    r = _okww_py("Select-Object ProcessId | ConvertTo-Json -Compress", timeout)
-    if r is None or r.returncode != 0:
+    """返回正在运行的 OK-WW Python 进程 PID 列表；进程表读不到（UNKNOWN）时返回 None，绝不伪装成空列表。"""
+    _ = timeout
+    state, infos = winproc.find_by_name(_OKWW_PY_HOSTS, cmdline_sub=_OKWW_PY_SUB)
+    if state is winproc.ProcState.UNKNOWN:
         return None
-    text = (r.stdout or b"").decode("utf-8", "replace").strip()
-    if not text and (r.stderr or b"").strip():
-        return None
-    try:
-        data = json.loads(text or "null")
-    except ValueError:
-        return None
-    out = []
-    for proc in [data] if isinstance(data, dict) else (data or []):
-        try:
-            out.append(int(proc.get("ProcessId")))
-        except (AttributeError, TypeError, ValueError):
-            continue
-    return out
+    return [p.pid for p in infos]
 
 
 def _okww_quiesce(sleep=time.sleep, launcher_root: Path | None = None, left=None) -> None:
-    """Stop OK-WW, the game and the Kuro launcher, so nothing rewrites OK-WW's
-    config from memory.
-
-    A running OK-WW (ok-ww.exe or an `ok` python process) writes its settings
-    back from memory, so an edit to its JSON made while it runs is lost.
-    The OK-WW python processes (python.exe and pythonw.exe) are stopped before
-    the game, because OK-WW restarts the game when it is killed first.
-    `launcher_root` is the Kuro launcher's folder (see _stop_wuwa_launcher).
-    taskkill runs from the service's session and its result is not checked; a
-    caller that must know the machine is clean uses _okww_close.
-    `left`, when given, returns the seconds a caller's time budget has left; each
-    PowerShell call here gets only that (echofarm.stop_okww).
-    """
+    """按严格顺序清场：先停 OK-WW Python（防它拉回游戏或覆盖配置），再停游戏本体，最后停库洛启动器。"""
     _stop_okww_python(timeout=left() if left else None)
     for name in _QUIESCE_EXES:
         try:
-            subprocess.run(["taskkill", "/F", "/IM", name],
-                           capture_output=True, timeout=TASKKILL_GUARD_S)
-        except (OSError, subprocess.SubprocessError):
+            winproc.terminate_by_name((name,), tree=False, timeout=float(TASKKILL_GUARD_S))
+        except Exception:  # noqa: BLE001
             pass
     _stop_wuwa_launcher(launcher_root, timeout=left() if left else None)
-    # Two seconds for the processes to exit. `sleep` is injectable for tests.
+    # 留 2 秒给进程彻底退出；sleep 可注入以便单测加速
     sleep(_QUIESCE_SETTLE_S)
 
 
@@ -1482,51 +1450,27 @@ def _is_wuwa_launcher(path, root: Path | None = None) -> bool:
 
 def _wuwa_launcher_procs(root: Path | None = None,
                          timeout: "float | None" = None) -> list[tuple[int, str]] | None:
-    """(PID, path) of the running Kuro launcher processes; None when the process
-    list could not be read."""
-    ps = ("Get-CimInstance Win32_Process -Filter "
-          "\"Name='launcher.exe' OR Name='launcher_main.exe'\" | "
-          "Select-Object ProcessId, ExecutablePath | ConvertTo-Json -Compress")
-    try:
-        r = subprocess.run([_pwsh(), "-NoProfile", "-Command", ps],
-                           capture_output=True, timeout=PWSH_GUARD_S if timeout is None else timeout)
-    except (OSError, subprocess.SubprocessError):
+    """查出当前正在运行的库洛启动器 (PID, 完整可执行文件路径)；进程表读不到（UNKNOWN）时返回 None。"""
+    _ = timeout
+    state, infos = winproc.find_by_name(_WW_LAUNCHER_EXES)
+    if state is winproc.ProcState.UNKNOWN:
         return None
-    text = (r.stdout or b"").decode("utf-8", "replace").strip()
-    if r.returncode != 0 or (not text and (r.stderr or b"").strip()):
-        return None
-    try:
-        data = json.loads(text or "null")
-    except ValueError:
-        return None
-    out = []
-    for proc in [data] if isinstance(data, dict) else (data or []):
-        if not (isinstance(proc, dict) and _is_wuwa_launcher(proc.get("ExecutablePath"), root)):
-            continue
-        try:
-            out.append((int(proc.get("ProcessId")), str(proc.get("ExecutablePath"))))
-        except (TypeError, ValueError):
-            continue
-    return out
+    return [(p.pid, p.exe) for p in infos if _is_wuwa_launcher(p.exe, root)]
 
 
 def _stop_wuwa_launcher(root: Path | None = None, timeout: "float | None" = None) -> list[int]:
-    """Stop the Kuro launcher processes, matched on their full executable path.
-
-    Returns the PIDs taskkill confirmed (return code 0); one it could not stop
-    is logged and left out (_okww_close tries again from the desktop).
-    """
+    """按完整可执行路径精准结束库洛启动器（零裸 taskkill），返回确认结束的 PID 列表。"""
     stopped = []
+    per_t = float(TASKKILL_GUARD_S) if timeout is None else max(1.0, float(timeout))
     for pid, path in _wuwa_launcher_procs(root, timeout) or []:
+        exe_name = Path(path.replace("\\", "/")).name
         try:
-            r = subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True,
-                               timeout=TASKKILL_GUARD_S)
-        except (OSError, subprocess.SubprocessError) as exc:
+            ok, why = winproc.terminate_pid(pid, expected_name=exe_name or None, tree=False, timeout=per_t)
+        except Exception as exc:  # noqa: BLE001
             log.warning("鸣潮启动器没关掉（PID %d，%s）：%s", pid, path, exc)
             continue
-        if r.returncode != 0:
-            log.warning("鸣潮启动器没关掉（PID %d，%s）：taskkill 返回 %s %s", pid, path, r.returncode,
-                        (r.stderr or b"").decode("utf-8", "replace").strip()[:120])
+        if not ok:
+            log.warning("鸣潮启动器没关掉（PID %d，%s）：%s", pid, path, why)
             continue
         stopped.append(pid)
         log.info("鸣潮启动器已关掉（PID %d，%s）", pid, path)

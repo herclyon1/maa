@@ -1505,37 +1505,41 @@ def _part_revive_gates():
         return run
 
     def main():
-        orig = automas_procs.subprocess.run
+        from ark_relay.core import winproc
+        orig_snap = winproc.snapshot
 
-        # 1. Installer on screen -> veto, whatever else is true.
-        automas_procs.subprocess.run = _fake_run(
-            {"tasklist /nh": b"AUTO-MAS-Setup.exe  1234 Console"})
-        check("安装程序在跑时 _installer_running", automas_procs._installer_running(), True)
+        def _snap(names):
+            rows = [winproc.ProcInfo(pid=i + 1, name=n, exe="", cmdline=(), create_time=1.0)
+                    for i, n in enumerate(names)]
+            return lambda: (winproc.ProcState.ALIVE if rows else winproc.ProcState.GONE, rows)
 
-        # 2. Ordinary process list -> no veto.
-        automas_procs.subprocess.run = _fake_run({"tasklist /nh": b"explorer.exe 4 Console"})
-        check("平时 _installer_running", automas_procs._installer_running(), False)
+        try:
+            # 1. Installer on screen -> veto, whatever else is true.
+            winproc.snapshot = _snap(["AUTO-MAS-Setup.exe"])
+            check("安装程序在跑时 _installer_running", automas_procs._installer_running(), True)
 
-        def boom(cmd, **kw): raise OSError("no tasklist")
-        automas_procs.subprocess.run = boom
-        check("探测失败时 _installer_running 答「不知道」(None)",
-              automas_procs._installer_running(), None)
-        check("探测失败时 _automas_shell_running 保守取 True",
-              automas_procs._automas_shell_running(), True)
+            # 2. Ordinary process list -> no veto.
+            winproc.snapshot = _snap(["explorer.exe"])
+            check("平时 _installer_running", automas_procs._installer_running(), False)
 
-        # 4. Shell detection reads the shell, not the backend.
-        automas_procs.subprocess.run = _fake_run(
-            {"imagename eq auto-mas.exe": b"AUTO-MAS.exe  18864 Console"})
-        check("窗口在时 _automas_shell_running", automas_procs._automas_shell_running(), True)
-        automas_procs.subprocess.run = _fake_run(
-            {"imagename eq auto-mas.exe": b"INFO: No tasks are running"})
-        check("窗口不在时 _automas_shell_running", automas_procs._automas_shell_running(), False)
+            # 3. Unreadable process table -> fail-closed.
+            winproc.snapshot = lambda: (winproc.ProcState.UNKNOWN, [])
+            check("探测失败时 _installer_running 答「不知道」(None)",
+                  automas_procs._installer_running(), None)
+            check("探测失败时 _automas_shell_running 保守取 True",
+                  automas_procs._automas_shell_running(), True)
 
-        # 5. The grace period is long enough for a real first-run wizard and far
-        #    shorter than the stuck state it guards against.
-        check("宽限期至少 10 分钟", automas_keeper.SHELL_GRACE_SECONDS >= 600, True)
+            # 4. Shell detection reads the shell, not the backend.
+            winproc.snapshot = _snap(["AUTO-MAS.exe"])
+            check("窗口在时 _automas_shell_running", automas_procs._automas_shell_running(), True)
+            winproc.snapshot = _snap(["explorer.exe"])
+            check("窗口不在时 _automas_shell_running", automas_procs._automas_shell_running(), False)
 
-        automas_procs.subprocess.run = orig
+            # 5. The grace period is long enough for a real first-run wizard and far
+            #    shorter than the stuck state it guards against.
+            check("宽限期至少 10 分钟", automas_keeper.SHELL_GRACE_SECONDS >= 600, True)
+        finally:
+            winproc.snapshot = orig_snap
 
     main()
 

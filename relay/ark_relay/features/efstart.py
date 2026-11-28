@@ -444,15 +444,12 @@ WHOLE_S = PRETASK_TIMEOUT_S + GAME_EXIT_S + 30
 
 
 def _tasklist(names: tuple) -> "set[str] | None":
-    try:
-        out = subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True, text=True,
-                             encoding="utf-8", errors="replace", timeout=30, check=False).stdout
-    except (OSError, subprocess.SubprocessError):
+    """按进程名查询正在运行的终末地相关进程（底层走 winproc.any_running，读不到返回 None）。"""
+    from ark_relay.core import winproc  # noqa: PLC0415
+    state, matched = winproc.any_running(names)
+    if state is winproc.ProcState.UNKNOWN:
         return None
-    if not out.strip():
-        return None
-    have = {ln.split('","')[0].lstrip('"').lower() for ln in out.splitlines() if ln}
-    return {n for n in names if n.lower() in have}
+    return matched
 
 
 def _run(argv: list, cwd: str, timeout: float) -> "tuple[int | None, str]":

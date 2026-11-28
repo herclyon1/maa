@@ -84,7 +84,7 @@ def stage_runtime(stage: Path, cache: Path) -> Path:
     subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
                     "--no-compile", "--only-binary=:all:", "--platform", "win_amd64",
                     "--python-version", PY_VERSION, "--implementation", "cp",
-                    "--target", str(site), *runtime_pins()], check=True)
+                    "--target", str(site), *runtime_pins()], check=True, timeout=300)
     # pywin32's post-install copies these next to the interpreter; a service host
     # (pythonservice.exe) must find pywintypes / pythoncom and python314.dll there.
     for dll in (site / "pywin32_system32").glob("*.dll"):
@@ -222,7 +222,7 @@ def main() -> int:
         return 0
     stage_runtime(stage, HERE / "cache")
     subprocess.run([args.iscc, f"/DStage={stage}", f"/DAppVersion={version}",
-                    f"/O{HERE / 'dist'}", str(HERE / "ark-relay.iss")], check=True)
+                    f"/O{HERE / 'dist'}", str(HERE / "ark-relay.iss")], check=True, timeout=300)
     print("built", HERE / "dist" / f"ArkRelay-Setup-{version}.exe")
     return 0
 

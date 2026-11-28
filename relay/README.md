@@ -25,7 +25,7 @@ Shared parts live in `ark_relay/core/`, feature modules live flat in `ark_relay/
 |---|---|
 | `service.py` | 开机阶段编排（`ArkRelayService.main`）与停止收尾（`SvcStop` / `SvcShutdown`），供应用宿主复用 |
 | `automas_keeper.py` | 主循环唤醒、历史目录监听、跨零点恢复与历史日志补传、AUTO-MAS 后端保活与补丁维护（`automas_files/`） |
-| `procwatch.py` | WMI 进程启动监听、订阅异常诊断、系统关机事件（1074 / 1075）识别 |
+| `procwatch.py` | Win32 原生程序启动监听（`winproc` 快照差量）、掉线诊断与系统关机事件（1074 / 1075 `EvtSubscribe`）拦截 |
 | `config.py` | 环境变量与路径配置读取、原子落盘工具、队列名归一 |
 | `statestore.py` | 唯一状态档案 `state/state.json`、`relay.log` 大小轮转与跨卷读取、每日技术日志 `tech/<day>.md` |
 | `ledger.py` | 运行账本（`State`）、各游戏记录行转换、失败消息与日报正文拼装 |
@@ -35,7 +35,8 @@ Shared parts live in `ark_relay/core/`, feature modules live flat in `ark_relay/
 | `mastercfg.py` | AUTO-MAS 配置契约核对（含 v5.8 YAML 读取）与 MaaEnd / MAA / OK-WW 母本安全读写 |
 | `plan.py` | 直接读取 AUTO-MAS 排班与队列定义 |
 | `notify.py` | 企业微信机器人与 Server酱通知发送、路由分流及短时网络截断重试 |
-| `desktop.py` | 桌面会话截图、窗口读屏助手与 WMI `python.exe` 进程表查询 |
+| `desktop.py` | 桌面会话截图、WinRT 本地 OCR 读屏与 Python 宿主程序查询 |
+| `winproc.py` | Win32 原生 fail-closed 程序枚举、按名/PID 终止与 I/O 字节统计（基于 `psutil`，零 `tasklist`/`taskkill`/WMI COM） |
 | `skland.py` | 森空岛客户端与终末地角色练度读取 |
 | `texts.py` | 全部群通知与日报固定文案、报错原因大白话翻译 |
 | `watch.py` | 目录变更原生通知（Windows ctypes / macOS kqueue） |

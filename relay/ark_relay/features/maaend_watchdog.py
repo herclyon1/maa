@@ -17,19 +17,15 @@ least once a minute.
 """
 from __future__ import annotations
 
-import csv
-import io
 import logging
 import os
 import re
-import subprocess
 import time
 from datetime import datetime
 from pathlib import Path
 
-from ark_relay.core import config, texts
+from ark_relay.core import config, texts, winproc
 from ark_relay.core.config import SERVER_TZ
-from ark_relay.core.desktop import _TASKKILL_GONE
 
 log = logging.getLogger("ark.maaend_watchdog")
 
@@ -66,34 +62,16 @@ def _snapshot():
 
 
 def _tasklist() -> "list[tuple[str, int]] | None":
-    """(image name, PID) of every process; None when tasklist itself failed."""
-    try:
-        r = subprocess.run(["tasklist", "/FO", "CSV", "/NH"],
-                           capture_output=True, timeout=20)
-    except (OSError, subprocess.SubprocessError):
+    """返回当前所有进程的 (进程名, PID) 列表；底层走 winproc.snapshot()，进程表不可读返回 None。"""
+    state, rows = winproc.snapshot()
+    if state is winproc.ProcState.UNKNOWN:
         return None
-    if r.returncode != 0:
-        return None
-    out = r.stdout or b""
-    # Image names are ASCII; the session column may be GBK, which is never read.
-    rows = []
-    for rec in csv.reader(io.StringIO(out.decode("utf-8", "replace"))):
-        if len(rec) >= 2 and rec[1].isdigit():
-            rows.append((rec[0], int(rec[1])))
-    return rows or None
-
-
-_TASKKILL_RACE = (
-    *_TASKKILL_GONE,
-    "操作不被支持",
-    "not supported",
-    "没有运行的带有指定标准的任务",
-    "没有运行的任务匹配指定标准",
-    "no tasks running with the specified criteria",
-)
+    out = [(p.name, p.pid) for p in rows if p.name]
+    return out or None
 
 
 def _pid_alive(pid: int, image: str, procs_fn=None) -> "bool | None":
+    """复核指定 (PID, 进程名) 是否仍在进程表里；读不到返回 None。"""
     rows = (_tasklist if procs_fn is None else procs_fn)()
     if rows is None:
         return None
@@ -102,57 +80,36 @@ def _pid_alive(pid: int, image: str, procs_fn=None) -> "bool | None":
 
 
 def _taskkill(pid: int, image: str) -> "tuple[bool, str]":
-    """End one PID, but only if it still carries `image` (no /T, see the module docstring)."""
+    """只结束指定的单个 PID（先核验进程名防 PID 复用，严禁 tree=True 连杀 Endfield.exe）。
+
+    - 底层走 Win32 原生 winproc.terminate_pid(..., tree=False)；
+    - 若目标进程在终止瞬间正处于退出收尾（Windows 上可能短暂报拒绝访问，对应历史 #210/#211
+      cpp-algo.exe 竞态），最多复查 3 次确认已自行退出即算成功，不发误报。
+    """
     try:
-        r = subprocess.run(["taskkill", "/F", "/FI", f"PID eq {pid}", "/FI", f"IMAGENAME eq {image}"],
-                           capture_output=True, timeout=30)
-    except subprocess.TimeoutExpired:
-        return False, "结束命令 30 秒没返回"
-    except OSError:
-        log.exception("taskkill 起不来")
-        return False, "结束命令没能运行"
-    out = (r.stdout or b"").decode("gbk", "replace") + (r.stderr or b"").decode("gbk", "replace")
-    if r.returncode == 0 and ("成功" in out or "SUCCESS" in out):
+        ok, why = winproc.terminate_pid(pid, expected_name=image, tree=False, timeout=30.0)
+    except Exception as exc:
+        log.exception("结束 PID %s（%s）异常", pid, image)
+        return False, f"结束命令异常（{type(exc).__name__}）"
+    if ok:
         return True, ""
-    low = out.lower()
-    is_plugin = image.lower() in PLUGINS
-    if (is_plugin and (r.returncode == 0 or any(k in low for k in _TASKKILL_RACE))) or (
-        r.returncode == 1 and any(k in low for k in _TASKKILL_RACE)
-    ):
-        # 2026-11-28 09:34:55 / 09:39:55 (#210/#211): cpp-algo.exe's ParentProcessWatcher
-        # aborts milliseconds after MaaEnd.exe exits; taskkill on an exiting or already-gone
-        # PID returns rc=1 「原因: 操作不被支持。」 / 「没有此任务的实例在运行」 or rc=0
-        # 「信息: 没有运行的带有指定标准的任务。」. Confirm via tasklist before treating it
-        # as a failure.
-        for attempt in range(3):
-            if _pid_alive(pid, image) is False:
-                log.info("taskkill PID %s（%s）后复核：进程已自行退出（退出码 %s：%s）",
-                         pid, image, r.returncode, " ".join(out.split()))
-                return True, ""
-            if attempt < 2:
-                time.sleep(0.2)
-    log.warning("taskkill PID %s（%s）退出码 %s：%s", pid, image, r.returncode, out.strip())
-    if r.returncode == 0:
-        return False, "要结束的那个已经不在了"
-    return False, f"退出码 {r.returncode}"
+    # 复核是否属于进程刚退出导致的短暂竞态（例如插件在 MaaEnd 退出后几毫秒自行中止）
+    for attempt in range(3):
+        if _pid_alive(pid, image) is False:
+            log.info("结束 PID %s（%s）后复核：进程已自行退出（原反馈：%s）", pid, image, why)
+            return True, ""
+        if attempt < 2:
+            time.sleep(0.2)
+    log.warning("结束 PID %s（%s）失败：%s", pid, image, why)
+    return False, why
 
 
 def _plugin_paths() -> "dict[int, str]":
-    """PID -> executable path of every go-service.exe / cpp-algo.exe; {} when it cannot be read."""
-    ps = ("Get-CimInstance Win32_Process -Filter \"Name='go-service.exe' or Name='cpp-algo.exe'\" | "
-          "ForEach-Object { '{0}|{1}' -f $_.ProcessId, $_.ExecutablePath }")
-    from ark_relay.features.preupdate import _pwsh  # noqa: PLC0415 - the repo's one way to call PowerShell
-    try:
-        out = subprocess.run([_pwsh(), "-NoProfile", "-Command", ps],
-                             capture_output=True, timeout=30).stdout
-    except (OSError, subprocess.SubprocessError):
+    """查询所有 go-service.exe / cpp-algo.exe 的 PID -> 完整可执行文件路径；读不到返回 {}。"""
+    state, infos = winproc.find_by_name(PLUGINS)
+    if state is winproc.ProcState.UNKNOWN:
         return {}
-    paths = {}
-    for line in out.decode("utf-8", "replace").splitlines():
-        pid, _, path = line.strip().partition("|")
-        if pid.isdigit():
-            paths[int(pid)] = path
-    return paths
+    return {p.pid: p.exe for p in infos if p.exe}
 
 
 def _maaend_running(snap) -> bool:

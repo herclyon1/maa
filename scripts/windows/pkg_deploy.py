@@ -66,6 +66,7 @@ are quoted in relay/tests/test_pkg.py).
 """
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import os
@@ -100,50 +101,12 @@ RUNTIME_FREE_S = 30                    # after the stops, how long until nothing
 RENAME_TRIES = 10                      # a folder rename right after the processes ended can
                                        # meet a handle not yet closed (antivirus, the loader)
 HELPER_LIKE = "*launch.py*relaunch*"   # packaging/switch.py HELPER_LIKE
-# 试跑探针：验证新运行环境能正常导入 Pillow、pywin32 与 WinRT OCR（全部是中继运行必需依赖）。
+# 试跑探针：验证新运行环境能正常导入 Pillow、psutil、pywin32 与 WinRT OCR（全部是中继运行必需依赖）。
 PROBE = ("import json, platform, importlib.metadata as m\n"
-         "import PIL.Image, pythoncom, pywintypes, win32api, win32event, win32service, win32serviceutil, win32ts\n"
+         "import PIL.Image, psutil, pythoncom, pywintypes, win32api, win32event, win32service, win32serviceutil, win32ts\n"
          "import winrt.windows.media.ocr\n"
          "print(json.dumps({'py': platform.python_version(),"
          " 'pkgs': {d.metadata['Name']: d.version for d in m.distributions()}}))\n")
-
-_PWSH7_DEFAULT = Path(r"C:\Program Files\PowerShell\7\pwsh.exe")
-
-
-def _resolve_pwsh() -> str:
-    """动态从注册表解析本机最高版本 PowerShell 7（pwsh.exe），严禁回退 PowerShell 5.1。"""
-    if sys.platform == "win32":
-        try:
-            import winreg  # noqa: PLC0415 - 仅在 Windows 上存在
-
-            best: tuple[tuple[int, ...], str] | None = None
-            root = r"SOFTWARE\Microsoft\PowerShellCore\InstalledVersions"
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, root) as key:
-                idx = 0
-                while True:
-                    try:
-                        sub = winreg.EnumKey(key, idx)
-                    except OSError:
-                        break
-                    idx += 1
-                    try:
-                        with winreg.OpenKey(key, sub) as sk:
-                            ver_s, _ = winreg.QueryValueEx(sk, "SemanticVersion")
-                            inst, _ = winreg.QueryValueEx(sk, "InstallDir")
-                    except OSError:
-                        continue
-                    cand = Path(str(inst)) / "pwsh.exe"
-                    if cand.is_file():
-                        nums = tuple(int(x) for x in re.findall(r"\d+", str(ver_s))) or (0,)
-                        if best is None or nums > best[0]:
-                            best = (nums, str(cand))
-            if best is not None:
-                return best[1]
-        except OSError:
-            pass
-    if _PWSH7_DEFAULT.is_file():
-        return str(_PWSH7_DEFAULT)
-    return shutil.which("pwsh") or str(_PWSH7_DEFAULT)
 
 
 def _layout(code: Path):
@@ -391,11 +354,15 @@ class WinService:
                 win32service.SERVICE_DISABLED: "DISABLED"}.get(t, "OTHER")
 
     def install(self, script: Path) -> str:
-        """ark_watchdog.py install, as switch.py install runs it: registered already, so
-        ChangeServiceConfig (ERROR_SERVICE_EXISTS) and the preshutdown time-out."""
-        r = subprocess.run([str(self.py), str(script), "install"], capture_output=True, text=True,
-                           encoding="utf-8", errors="replace",
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        """运行 ark_watchdog.py install 注册/更新看门狗服务（带 60 秒超时防护）。"""
+        try:
+            r = subprocess.run([str(self.py), str(script), "install"], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=60,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except subprocess.TimeoutExpired:
+            return "ark_watchdog.py install timed out (60s)"
+        except OSError as exc:
+            return f"ark_watchdog.py install failed: {exc}"
         out = " ".join((r.stdout + " " + r.stderr).split())
         if out:
             print("install:", out[-300:])
@@ -539,6 +506,131 @@ def runtime_gaps(got: "tuple[str, dict[str, str]]", want_py: str, pins: "list[st
     return gaps
 
 
+def _ctypes_list_procs() -> "list[tuple[int, str, str, str]]":
+    """标准库 Win32 ctypes 兜底：无 psutil 时枚举全部进程的 (pid, name, exe, cmdline)。"""
+    if os.name != "nt":
+        return []
+    import ctypes  # noqa: PLC0415
+    from ctypes import wintypes  # noqa: PLC0415
+
+    class _PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_void_p),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    class _UNICODE_STRING(ctypes.Structure):
+        _fields_ = [
+            ("Length", wintypes.USHORT),
+            ("MaximumLength", wintypes.USHORT),
+            ("Buffer", wintypes.LPWSTR),
+        ]
+
+    k32 = ctypes.windll.kernel32
+    ntdll = ctypes.windll.ntdll
+    snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+    if snap == wintypes.HANDLE(-1).value:
+        return []
+    rows: list[tuple[int, str, str, str]] = []
+    try:
+        pe = _PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(pe)
+        if not k32.Process32FirstW(snap, ctypes.byref(pe)):
+            return []
+        while True:
+            pid = int(pe.th32ProcessID)
+            name = str(pe.szExeFile or "")
+            exe, cmdline = "", ""
+            h = k32.OpenProcess(0x1000, False, pid)
+            if h:
+                try:
+                    sz = wintypes.DWORD(1024)
+                    ebuf = ctypes.create_unicode_buffer(1024)
+                    if k32.QueryFullProcessImageNameW(h, 0, ebuf, ctypes.byref(sz)):
+                        exe = ebuf.value
+                    ret_len = wintypes.ULONG(0)
+                    ntdll.NtQueryInformationProcess(h, 60, None, 0, ctypes.byref(ret_len))
+                    if ret_len.value > 0:
+                        cbuf = ctypes.create_string_buffer(ret_len.value)
+                        if ntdll.NtQueryInformationProcess(h, 60, cbuf, ret_len.value, ctypes.byref(ret_len)) == 0:
+                            us = _UNICODE_STRING.from_buffer(cbuf)
+                            if us.Buffer and us.Length:
+                                cmdline = ctypes.wstring_at(us.Buffer, us.Length // 2)
+                finally:
+                    k32.CloseHandle(h)
+            rows.append((pid, name, exe, cmdline))
+            if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                break
+    finally:
+        k32.CloseHandle(snap)
+    return rows
+
+
+def _ctypes_terminate_pid(pid: int) -> None:
+    """标准库 Win32 ctypes 兜底：无 psutil 时按 PID 直接终止进程。"""
+    if os.name != "nt":
+        return
+    import ctypes  # noqa: PLC0415
+    k32 = ctypes.windll.kernel32
+    h = k32.OpenProcess(0x0001 | 0x00100000, False, int(pid))
+    if not h:
+        return
+    try:
+        if k32.TerminateProcess(h, 1):
+            k32.WaitForSingleObject(h, 5000)
+    finally:
+        k32.CloseHandle(h)
+
+
+def _stop_relaunch_helpers() -> None:
+    """结束所有残留的 pythonw.exe launch.py relaunch 助手（优先 psutil，无 psutil 回退标准库 ctypes）。"""
+    pattern = HELPER_LIKE.lower()
+    try:
+        import psutil  # noqa: PLC0415
+    except ImportError:
+        for pid, name, _exe, cmdline in _ctypes_list_procs():
+            if name.lower() == "pythonw.exe" and fnmatch.fnmatchcase(cmdline.lower(), pattern):
+                _ctypes_terminate_pid(pid)
+        return
+
+    targets = []
+    try:
+        for proc in psutil.process_iter(attrs=("pid", "name", "cmdline")):
+            try:
+                info = proc.info
+                if str(info.get("name") or "").lower() != "pythonw.exe":
+                    continue
+                cmdline = " ".join(str(x) for x in (info.get("cmdline") or ()))
+                if fnmatch.fnmatchcase(cmdline.lower(), pattern):
+                    targets.append(proc)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+    except Exception:  # noqa: BLE001
+        return
+    for proc in targets:
+        try:
+            proc.terminate()
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+    if targets:
+        _gone, alive = psutil.wait_procs(targets, timeout=3.0)
+        for proc in alive:
+            try:
+                proc.kill()
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+        if alive:
+            psutil.wait_procs(alive, timeout=2.0)
+
+
 class WinRuntime:
     """The machine side of `runtime` on Windows. Each call returns "" when it worked,
     else why not (probe raises)."""
@@ -557,31 +649,38 @@ class WinRuntime:
         return self.svc.start()
 
     def stop_relay(self) -> str:
-        """End any update restart helper (it would start the relay again from this
-        runtime), then launch.py stop, which waits until the relay has exited
-        (switch.py stop does the same, in this order, after the watchdog). launch.py runs
-        on this Python (RUNTIME_IN's), not on runtime\\python's: during a restore
-        runtime\\python may be the folder that is missing."""
-        ps = ("Get-CimInstance Win32_Process -Filter \"Name='pythonw.exe'\" -EA SilentlyContinue | "
-              f"Where-Object {{ $_.CommandLine -like '{HELPER_LIKE}' }} | "
-              "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -EA SilentlyContinue }")
-        subprocess.run([_resolve_pwsh(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
-                       capture_output=True, timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        """先清掉残留的更新重启助手，再用当前解释器调 launch.py stop 等待中继彻底退出（零 PowerShell）。"""
+        _stop_relaunch_helpers()
         r = subprocess.run([sys.executable, str(self.app / "launch.py"), "stop"],
                            capture_output=True, text=True, encoding="utf-8", errors="replace",
                            timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return "" if r.returncode == 0 else f"launch.py stop exit {r.returncode}"
 
     def holders(self) -> "list[str]":
-        """查询仍从 {app}\\runtime\\python 启动的残留进程（统一走动态最新 pwsh 7，禁 5.1）。"""
-        where = str(self.app / "runtime" / "python") + "\\*"
-        ps = ("Get-CimInstance Win32_Process -EA SilentlyContinue | "
-              f"Where-Object {{ $_.ExecutablePath -like '{where}' }} | "
-              "ForEach-Object { '' + $_.ProcessId + ' ' + $_.Name }")
-        r = subprocess.run([_resolve_pwsh(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
-                           capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        return [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+        """查询仍从 {app}\\runtime\\python 启动的残留进程（优先 psutil，无 psutil 回退标准库 ctypes，零 PowerShell）。"""
+        prefix = str(self.app / "runtime" / "python").replace("/", "\\").rstrip("\\").lower() + "\\"
+        found: list[str] = []
+        try:
+            import psutil  # noqa: PLC0415
+        except ImportError:
+            for pid, name, exe, _cmd in _ctypes_list_procs():
+                if exe.replace("/", "\\").lower().startswith(prefix):
+                    found.append(f"{pid} {name}")
+            return found
+
+        try:
+            for proc in psutil.process_iter(attrs=("pid", "name", "exe")):
+                try:
+                    info = proc.info
+                    exe = str(info.get("exe") or "").replace("/", "\\").lower()
+                    if exe.startswith(prefix):
+                        found.append(f"{info.get('pid')} {info.get('name') or ''}".strip())
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                    continue
+        except Exception:  # noqa: BLE001
+            # 枚举异常时保守返回占位，避免在未知状态下强行重命名正在占用的目录
+            return ["? process-list-unreadable"]
+        return found
 
     def probe(self, exe: Path) -> "tuple[str, dict[str, str]]":
         r = subprocess.run([str(exe), "-c", PROBE], capture_output=True, text=True, encoding="utf-8",

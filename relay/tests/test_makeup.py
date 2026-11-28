@@ -2777,14 +2777,12 @@ its failures are pushed like any other's, saying whose run it was.
 
 
 def _part_collect_retry_robustness():
-    """collect_retry resilience: tasklist/taskkill timeouts and unreadable log files."""
+    """collect_retry resilience: winproc unknown/timeout errors and unreadable log files."""
     import json
     import os
-    import subprocess
-    import types
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from ark_relay.core import texts
+    from ark_relay.core import texts, winproc
     from ark_relay.features import collect_retry as cr
 
     FX = fx_dir(Path(__file__), "fixtures") / "collect-retry-2026-09-11"
@@ -2793,49 +2791,33 @@ def _part_collect_retry_robustness():
 
     warns = _Messages()
     cr.log.addHandler(warns)
-    saved_run = cr.subprocess.run
+    saved_any = winproc.any_running
+    saved_term = winproc.terminate_by_name
     try:
-        print("[_running: passes timeout and degrades cleanly on TimeoutExpired / OSError]")
-        seen_kw = {}
-
-        def _fake_ok(argv, **kw):
-            seen_kw.update(kw)
-            return types.SimpleNamespace(stdout='"MaaEnd.exe","1234","Console","1","50,000 K"\n')
-
-        cr.subprocess.run = _fake_ok
-        check("_running parses CSV output", cr._running(("MaaEnd.exe", "Endfield.exe")), {"MaaEnd.exe"})
-        check("_running sets a positive timeout",
-              isinstance(seen_kw.get("timeout"), (int, float)) and seen_kw["timeout"] > 0, True)
-
-        def _fake_timeout(argv, **kw):
-            raise subprocess.TimeoutExpired(argv, kw.get("timeout") or 30)
+        print("[_running: 走 winproc.any_running，UNKNOWN 时降级返回空集并记一条纯中文告警]")
+        winproc.any_running = lambda names: (winproc.ProcState.ALIVE, {"MaaEnd.exe"} & set(names))
+        check("_running matches running targets", cr._running(("MaaEnd.exe", "Endfield.exe")), {"MaaEnd.exe"})
 
         warns.lines.clear()
-        cr.subprocess.run = _fake_timeout
-        check("_running on TimeoutExpired returns empty set instead of hanging", cr._running(("MaaEnd.exe",)), set())
+        winproc.any_running = lambda names: (winproc.ProcState.UNKNOWN, set())
+        check("_running on UNKNOWN returns empty set instead of hanging", cr._running(("MaaEnd.exe",)), set())
         check("_running logs one plain-Chinese WARNING",
               (len(warns.lines), [texts.plain(m) for m in warns.lines]), (1, [[]]))
 
-        def _fake_oserr(argv, **kw):
-            raise OSError("tasklist missing")
+        print("\n[_kill: timeout/failure on first process does not skip killing the second in run_retry finally]")
+        killed_names = []
+        seen_timeouts = []
+
+        def _kill_first_fails(names, *, tree=False, timeout=10.0):
+            target = list(names)[0]
+            killed_names.append(target)
+            seen_timeouts.append(timeout)
+            if len(killed_names) == 1:
+                return False, "等待超时"
+            return True, ""
 
         warns.lines.clear()
-        cr.subprocess.run = _fake_oserr
-        check("_running on OSError returns empty set", cr._running(("MaaEnd.exe",)), set())
-        check("_running OSError warning is plain Chinese",
-              (len(warns.lines), [texts.plain(m) for m in warns.lines]), (1, [[]]))
-
-        print("\n[_kill: timeout on first process does not skip killing the second in run_retry finally]")
-        killed_cmds = []
-
-        def _kill_first_times_out(argv, **kw):
-            killed_cmds.append(list(argv))
-            if len(killed_cmds) == 1:
-                raise subprocess.TimeoutExpired(argv, kw.get("timeout") or 30)
-            return types.SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
-
-        warns.lines.clear()
-        cr.subprocess.run = _kill_first_times_out
+        winproc.terminate_by_name = _kill_first_fails
         md_k = tmpdir() / "maaend_kill"
         (md_k / "debug").mkdir(parents=True)
         (md_k / "debug" / "2026-09-12-1.log").write_bytes((FX / "mxu-app-override-line.log").read_bytes())
@@ -2845,14 +2827,16 @@ def _part_collect_retry_robustness():
             verdict, note = cr.run_retry(md_k, ["AutoCollectRoute15"], "saturday", spawn=lambda *a: None)
         finally:
             cr._bring_up_and_run = saved_bring
-        check("run_retry still returns its verdict when first _kill times out", (verdict, note),
+        check("run_retry still returns its verdict when first _kill fails", (verdict, note),
               ({"AutoCollectRoute15": True}, ""))
-        check("both MaaEnd.exe and Endfield.exe got taskkill attempts",
-              [cmd[-1] for cmd in killed_cmds], ["MaaEnd.exe", "Endfield.exe"])
-        check("_kill timeout warning is plain Chinese",
+        check("both MaaEnd.exe and Endfield.exe got terminate attempts",
+              killed_names, ["MaaEnd.exe", "Endfield.exe"])
+        check("_kill sets a positive timeout", all(t > 0 for t in seen_timeouts), True)
+        check("_kill failure warning is plain Chinese",
               (len(warns.lines), [texts.plain(m) for m in warns.lines]), (1, [[]]))
     finally:
-        cr.subprocess.run = saved_run
+        winproc.any_running = saved_any
+        winproc.terminate_by_name = saved_term
         cr.log.removeHandler(warns)
 
     print("\n[run_retry: unreadable / vanishing MXU app logs are skipped without crashing]")

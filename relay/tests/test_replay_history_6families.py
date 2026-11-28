@@ -213,9 +213,7 @@ def _part_f2_external_api_cdn_risk():
 # ==============================================================================
 
 def _part_f3_desktop_ocr_launcher():
-    """F3: #198 OCR TextAngle back-rotation & taskkill PID-vanished race vs real error."""
-    from ark_relay.core import desktop
-
+    """F3: #198 OCR TextAngle back-rotation & winproc PID-vanished race vs real error."""
     print("[F3.1 #198: Python WinRT OCR rotates BoundingRect back when text_angle != 0]")
     src = (RELAY / "ark_relay" / "core" / "desktop.py").read_text(encoding="utf-8")
     check("desktop.py WinRT OCR reads text_angle and back-rotates corners",
@@ -229,15 +227,22 @@ def _part_f3_desktop_ocr_launcher():
     check("TextAngle=-5.6 deg shifts bottom-right button by > 40 px without back-rotation",
           abs(ry - 860.0) > 40.0, True)
 
-    print("[F3.2 #198: taskkill rc=1 PID already vanished vs genuine permission denial]")
-    gone_zh = '错误: 无法终止 PID 为 5224 的进程。\n原因: 没有此任务的实例在运行。'
-    gone_en = 'ERROR: The process with PID 5224 could not be terminated.\nReason: There is no running instance of the task.'
-    denied_zh = '错误: 无法终止 PID 为 5224 的进程。\n原因: 拒绝访问。'
-    check("FALSE ALARM cured: taskkill PID-already-gone (zh/en) treated as benign",
-          (desktop._taskkill_already_gone(1, gone_zh), desktop._taskkill_already_gone(1, gone_en)),
-          (True, True))
-    check("REAL FAULT detected: taskkill access-denied rc=1 NOT swallowed",
-          desktop._taskkill_already_gone(1, denied_zh), False)
+    print("[F3.2 #198: winproc PID-vanished NoSuchProcess race vs genuine AccessDenied]")
+    from unittest import mock as _mock
+    import psutil as _psutil
+    from ark_relay.core import winproc as _wp
+
+    fake_gone = _wp.ProcInfo(pid=5224, name="Endfield.exe", exe="", cmdline=(), create_time=1.0)
+    with _mock.patch.object(_wp, "find_by_name", return_value=(_wp.ProcState.ALIVE, [fake_gone])), \
+         _mock.patch.object(_psutil, "Process", side_effect=_psutil.NoSuchProcess(5224)):
+        ok_gone, why_gone = _wp.terminate_by_name(("Endfield.exe",))
+    check("FALSE ALARM cured: PID-already-gone (NoSuchProcess) treated as benign",
+          (ok_gone, why_gone), (True, ""))
+    with _mock.patch.object(_wp, "find_by_name", return_value=(_wp.ProcState.ALIVE, [fake_gone])), \
+         _mock.patch.object(_psutil, "Process", side_effect=_psutil.AccessDenied(5224)):
+        ok_denied, why_denied = _wp.terminate_by_name(("Endfield.exe",))
+    check("REAL FAULT detected: AccessDenied NOT swallowed",
+          (ok_denied, "拒绝访问" in why_denied), (False, True))
 
 
 # ==============================================================================
