@@ -74,6 +74,62 @@ def _part_maafw_parser_and_poison_immunity():
     check("真实 OCR 命中仓储空间已满", mp.ocr_hit_contains(real_ocr, "仓储空间已满"), True)
     check("JSON \\uXXXX 转义命中登录认证已失效", mp.ocr_hit_contains(escaped_logout, "登录认证已失效"), True)
 
+    # 回归 Defect 3：大小写/混合大小写/半转义 \uXXXX、含 [param_. 的事件行、前置 [param_.expected] 的非事件行
+    upper_u_line = (
+        '[2026-11-28 09:34:20.000][DBG][Px6464][Tx100][OCRer.cpp][L90] '
+        r'[all_results_=[{"text":"\u4ED3\u50A8\u7A7A\u95F4\u5DF2\u6EE1"}]] [param_.expected=[]]'
+    )
+    mixed_u_line = (
+        '[2026-11-28 09:34:21.000][DBG][Px6464][Tx100][OCRer.cpp][L90] '
+        r'[all_results_=[{"text":"仓储\u7A7a\u95F4已满"}]] [param_.expected=[]]'
+    )
+    wire_forms = mp._needle_wire_forms(["仓储空间已满"])
+    check("_needle_wire_forms 同时生成小写与大写 \\uXXXX",
+          (r"\u4ed3\u50a8\u7a7a\u95f4\u5df2\u6ee1" in wire_forms,
+           r"\u4ED3\u50A8\u7A7A\u95F4\u5DF2\u6EE1" in wire_forms),
+          (True, True))
+    check("大写 \\uXXXX: ocr_hit_texts 与 ocr_hit_contains 口径一致",
+          (mp.ocr_hit_texts(upper_u_line), mp.ocr_hit_contains(upper_u_line, "仓储空间已满")),
+          (["仓储空间已满"], True))
+    check("混合大小写/半转义 \\uXXXX: ocr_hit_texts 与 ocr_hit_contains 口径一致",
+          (mp.ocr_hit_texts(mixed_u_line), mp.ocr_hit_contains(mixed_u_line, "仓储空间已满")),
+          (["仓储空间已满"], True))
+
+    ev_with_param_token = (
+        '[2026-11-28 09:35:05.100][INF][Px6464][Tx200][Utils/EventDispatcher.hpp][L77]'
+        '[MaaNS::EventDispatcher::notify] !!!OnEventNotify!!! [handle=true] '
+        '[msg=Node.Recognition.Succeeded] '
+        '[details={"name":"check[param_.x]","param":{"expected":["仓储空间已满"]},'
+        '"reco_detail":{"best":{"text":"登录认证已失效"}}}]'
+    )
+    check("结构化事件行含 [param_.x] 节点名：优先 parse_event_line 不截坏 JSON，命中真实 text 且跳过 param.expected",
+          (mp.ocr_hit_texts(ev_with_param_token),
+           mp.ocr_hit_contains(ev_with_param_token, "登录认证已失效"),
+           mp.ocr_hit_contains(ev_with_param_token, "仓储空间已满")),
+          (["登录认证已失效"], True, False))
+
+    reordered_ocr = (
+        '[2026-11-28 09:35:10.000][DBG][Px6464][Tx100][OCRer.cpp][L90] '
+        '[param_.expected=["登录认证已失效"]] [param_.replace=[["[a]","b"]]] '
+        '[all_results_=[{"box":[1,2,3,4],"score":0.98,"text":"仓储空间已满"}]]'
+    )
+    check("非事件行 [param_.expected] 排在 [all_results_=] 前面：仅剥离配置块，保留后续真实识别结果",
+          (mp.ocr_hit_texts(reordered_ocr),
+           mp.ocr_hit_contains(reordered_ocr, "仓储空间已满"),
+           mp.ocr_hit_contains(reordered_ocr, "登录认证已失效")),
+          (["仓储空间已满"], True, False))
+
+    edge_dir = tmpdir("mp-edge-")
+    (edge_dir / "debug").mkdir()
+    (edge_dir / "debug" / "maafw.log").write_text(
+        upper_u_line + "\n" + mixed_u_line + "\n" + ev_with_param_token + "\n" + reordered_ocr + "\n",
+        encoding="utf-8",
+    )
+    check("find_ocr_hits 同步检出大写/半转义/前置param非事件行中的仓储空间已满（3条，排除事件行param投毒）",
+          len(mp.find_ocr_hits(edge_dir, "仓储空间已满", dedup=False)), 3)
+    check("find_ocr_hits 同步检出含 [param_.x] 事件行中的登录认证已失效（1条，排除前置param投毒）",
+          len(mp.find_ocr_hits(edge_dir, "登录认证已失效", dedup=False)), 1)
+
     # 结构化事件行 parse_event_line（同时跳过事件内的 param/expected 规则配置区）
     ev_poison = (
         '[2026-11-28 09:35:00.250][INF][Px6464][Tx200][Utils/EventDispatcher.hpp][L77]'
@@ -189,6 +245,36 @@ def _part_maafw_parser_and_poison_immunity():
     res30 = mc_runs._c30({"rec": rec, "raw": parsed, "log_text": run_log, "maaend_dir": str(poison_dir)})
     check("#30 走时间窗 + 结构化 OCR：免疫昨日真行与今日 param_.expected 投毒，判 PASS 带原始日志",
           (res30 is not None and res30.status, "原始日志" in (res30.evidence if res30 else "")),
+          ("PASS", True))
+
+    # 回归口径对齐：run_log 混入真实框架 OCR 行时 collector_maaend 与 machinechecks #30 100% 一致
+    mixed_dir = tmpdir("mp-c30-align-")
+    (mixed_dir / "debug").mkdir()
+    run_log_with_fw_hit = (
+        "[2026-11-28 09:50:00.000] 任务开始: 🎱基质刷取\n"
+        "[2026-11-28 09:53:13.000] 👆点击确认领取按钮\n"
+        '[2026-11-28 09:53:20.000][DBG][Px1][Tx1][OCRer.cpp] '
+        '[all_results_=[{"text":"因仓储空间已满，部分物品未能完全领取"}]] [param_.expected=[]]\n'
+        "[2026-11-28 09:53:38.000] 任务失败: 🎱基质刷取\n"
+    )
+    lp_mix = mixed_dir / "run_mix.log"
+    lp_mix.write_text(run_log_with_fw_hit, encoding="utf-8")
+    parsed_mix = cm.parse_maaend_log(lp_mix, mixed_dir)
+    check("run_log 混入真实框架 OCR 满包行 -> collector_maaend 认出背包满了",
+          parsed_mix.get("maaend_fail_causes"), {"基质刷取": cm.BAG_FULL})
+    rec_mix = RunRecord(
+        run_id="2026-11-28/endfield/MaaEnd-05-50-01",
+        script="MaaEnd",
+        user="endfield",
+        started=datetime(2026, 11, 28, 9, 50, 0, tzinfo=SERVER_TZ),
+        finished=datetime(2026, 11, 28, 9, 53, 38, tzinfo=SERVER_TZ),
+        ok=False,
+        failed_tasks=["基质刷取"],
+        raw=parsed_mix,
+    )
+    res30_mix = mc_runs._c30({"rec": rec_mix, "raw": parsed_mix, "log_text": run_log_with_fw_hit, "maaend_dir": str(mixed_dir)})
+    check("#30 与 collector_maaend 口径统一：混入 run_log 的真实框架 OCR 满包行同样判 PASS",
+          (res30_mix is not None and res30_mix.status, cm.BAG_FULL in (res30_mix.evidence if res30_mix else "")),
           ("PASS", True))
 
 
@@ -318,6 +404,45 @@ def _part_outcome_echofarm_activity_zh():
     check("ERROR / Traceback 中夹带体力已用尽 -> 绝不误记晚班补",
           (ok_err, booked_err, pushed_err), (False, False, 0))
 
+    # 回归 Defect 1：自定义 ok.po 含未枚举词条（not enough to continue / nightmare nest unreachable），
+    # 严禁 normalize() 在任何非 INFO/DEBUG 行上调用词表洗绿
+    custom_cat = tmpdir("okww-custom-po-")
+    (custom_cat / outcome.PO_REL).parent.mkdir(parents=True)
+    (custom_cat / outcome.PO_REL).write_text(
+        'msgid "not enough to continue"\n'
+        'msgstr "体力不足以继续"\n\n'
+        'msgid "nightmare nest unreachable"\n'
+        'msgstr "梦魇巢穴无法到达"\n',
+        encoding="utf-8",
+    )
+    old_env2 = os.environ.get("ARK_OKWW_DIR")
+    os.environ["ARK_OKWW_DIR"] = str(custom_cat)
+    try:
+        err_cont = "2026-11-28 09:35:00,100 ERROR TaskExecutor TacetTask:体力不足以继续\n"
+        warn_nest = "2026-11-28 09:35:01,100 WARNING TaskExecutor NightmareNestTask:梦魇巢穴无法到达\n"
+        crit_cont = "2026-11-28 09:35:02,100 CRITICAL TaskExecutor TacetTask:体力不足以继续\n"
+        err_known = "2026-11-28 09:35:03,100 ERROR ok.core.start_controller start_controller:当前游戏或模拟器不支持选择的截图方式!\n"
+        info_cont = "2026-11-28 09:35:04,100 INFO TaskExecutor TacetTask:体力不足以继续\n"
+
+        check("ERROR 行严禁被 ok.po 洗绿成 not enough to continue",
+              "not enough to continue" in outcome.normalize_okww_log(err_cont), False)
+        check("WARNING 行严禁被 ok.po 洗绿成 nightmare nest unreachable",
+              "nightmare nest unreachable" in outcome.normalize_okww_log(warn_nest), False)
+        check("CRITICAL 行严禁被 ok.po 洗绿成 not enough to continue",
+              "not enough to continue" in outcome.normalize_okww_log(crit_cont), False)
+        check("ERROR 行仍正常走 _normalize_error_msg 规范化已知报错文案",
+              "Selected capture method is not supported by the game or your system!" in outcome.normalize(err_known, custom_cat),
+              True)
+        check("ERROR 体力不足以继续 喂给 activity.morning -> 0 洗绿、0 晚班补、0 群通知",
+              _run_morning(err_cont), (False, False, 0))
+        check("INFO 体力不足以继续 仍正常通过 ok.po 还原并触发晚班补",
+              _run_morning(info_cont), (True, True, 1))
+    finally:
+        if old_env2 is None:
+            os.environ.pop("ARK_OKWW_DIR", None)
+        else:
+            os.environ["ARK_OKWW_DIR"] = old_env2
+
 
 # ---------------------------------------------------------------------------
 # 3. handle.py 收紧 MAAEND_NOTHING_TO_RUN 整段存根判定
@@ -362,6 +487,19 @@ def _part_handle_nothing_to_run_stub():
     err_one_line = "[2026-11-28 09:30:21.000] ERROR: 没有可执行任务导致流程异常中断\n"
     check("单行带时间戳报错夹带该词 -> 绝不跳过核对",
           handle._is_maaend_nothing_to_run_stub(err_one_line), False)
+
+    # 回归 Defect 4：严禁带真实时间戳或日志级别前缀的行被误判为无任务存根
+    check("带真实时间戳 [2026-11-28 09:05:12] 行 -> 拒绝判存根 (False)",
+          handle._is_maaend_nothing_to_run_stub("[2026-11-28 09:05:12] MaaEnd 没有可执行任务，请检查任务配置"), False)
+    check("带毫秒时间戳行 -> 拒绝判存根 (False)",
+          handle._is_maaend_nothing_to_run_stub("[2026-11-28 09:05:12.000] MaaEnd 没有可执行任务，请检查任务配置, 无日志记录"), False)
+    check("带日志级别 [INF] 行 -> 拒绝判存根 (False)",
+          handle._is_maaend_nothing_to_run_stub("[INF] MaaEnd 没有可执行任务，请检查任务配置"), False)
+    check("已知阶段前缀 [日常]/[送货]/[更新] 存根仍正常识别",
+          (handle._is_maaend_nothing_to_run_stub("[日常] MaaEnd 没有可执行任务，请检查任务配置"),
+           handle._is_maaend_nothing_to_run_stub("[送货] MaaEnd 没有可执行任务，请检查任务配置, 无日志记录"),
+           handle._is_maaend_nothing_to_run_stub("[更新] 没有可执行任务")),
+          (True, True, True))
 
 
 # ---------------------------------------------------------------------------
@@ -549,6 +687,58 @@ def _part_maa_start_watchdog_3signals():
     check("超过 15 分钟且全程零进展零 I/O：仍能兜底介入",
           (dog3.tick(), kills3), (texts.MAA_START_STUCK_KILLED, [(PID, "MAA.exe")]))
 
+    print("[5.4 回归 Defect 2：中继重启冷接管正在下载热更新的 MAA 时首拍暂缓出手，次拍凭真实 I/O 增量裁决]")
+    d4 = tmpdir("msw-cold-hot-")
+    (d4 / "debug").mkdir()
+    (d4 / "debug" / "asst.log").write_bytes(_ln(T0, _chain("TaskChainStart")))
+    now4 = [T0 + timedelta(minutes=6)]  # 中继在 StartUp 第 6 分钟冷接管
+    io4 = [50_000_000]
+    kills4 = []
+    dog4 = msw.Watchdog(
+        types.SimpleNamespace(send=lambda *a, **k: []),
+        d4,
+        now=lambda: now4[0],
+        snapshot=lambda: SNAP,
+        processes=lambda: PROCS,
+        kill=lambda pid, img: (kills4.append((pid, img)), (True, ""))[1],
+        active=True,
+        emu_io=lambda: (winproc.ProcState.ALIVE, io4[0]),
+    )
+    check("冷接管首拍刚建 I/O 基线 -> 暂缓出手 0 误杀", (dog4.tick(), kills4), (None, []))
+    now4[0] = T0 + timedelta(minutes=6, seconds=30)
+    io4[0] += 10 * 1024 * 1024  # 下一拍真实 I/O 暴涨 10 MB（正在下载热更新）
+    check("冷接管次拍拿到 +10 MB I/O 增量 -> 刷新进度时钟 0 误杀", (dog4.tick(), kills4), (None, []))
+
+    # 模拟器重启导致 I/O 计数器回落：同样重建基线并暂缓该拍，下一拍再裁决
+    now4[0] = T0 + timedelta(minutes=12)
+    io4[0] = 1_000_000  # 低于基线 -> 计数回落重建基线
+    check("模拟器 I/O 计数回落重建基线 -> 本拍暂缓出手", (dog4.tick(), kills4), (None, []))
+    now4[0] = T0 + timedelta(minutes=12, seconds=30)
+    # 保持 I/O 不再增长 -> 次拍确认真冻屏精准介入
+    check("重建基线后次拍零 I/O 增量且已超 5 分钟 -> 精准介入结束 MAA.exe",
+          (dog4.tick(), kills4), (texts.MAA_START_STUCK_KILLED, [(PID, "MAA.exe")]))
+
+    # 冷接管遇到真冻屏（I/O 全程不涨）：首拍建基线暂缓，次拍零增量立刻介入
+    d5 = tmpdir("msw-cold-frozen-")
+    (d5 / "debug").mkdir()
+    (d5 / "debug" / "asst.log").write_bytes(_ln(T0, _chain("TaskChainStart")))
+    now5 = [T0 + timedelta(minutes=6)]
+    kills5 = []
+    dog5 = msw.Watchdog(
+        types.SimpleNamespace(send=lambda *a, **k: []),
+        d5,
+        now=lambda: now5[0],
+        snapshot=lambda: SNAP,
+        processes=lambda: PROCS,
+        kill=lambda pid, img: (kills5.append((pid, img)), (True, ""))[1],
+        active=True,
+        emu_io=lambda: (winproc.ProcState.ALIVE, 20_000_000),
+    )
+    check("真冻屏冷接管首拍先建基线暂缓出手", (dog5.tick(), kills5), (None, []))
+    now5[0] = T0 + timedelta(minutes=6, seconds=30)
+    check("真冻屏冷接管次拍确认零 I/O 增量 -> 立即精准介入",
+          (dog5.tick(), kills5), (texts.MAA_START_STUCK_KILLED, [(PID, "MAA.exe")]))
+
 
 # ---------------------------------------------------------------------------
 # 6. smoke.py AST 导入图追踪 + run-probe.py SQLite history.db / JSON 回退
@@ -601,6 +791,23 @@ def _part_smoke_ast_and_runprobe_db():
     mods2 = sorted([*mods, "ark_relay.features.broken"])
     picked2 = smoke.select_modules(tree, mods2, {"ark_relay/core/alpha.py"})
     check("含 SyntaxError 的模块强制纳入冒烟以便暴露真实报错", "ark_relay.features.broken" in picked2, True)
+
+    # 回归 Defect 5：含 SyntaxError 的未改动子包 __init__.py（无论有无子模块、增量或全量模式）均 100% 强制纳入冒烟
+    badpkg = tree / "ark_relay" / "features" / "badpkg"
+    badpkg.mkdir()
+    (badpkg / "__init__.py").write_text("def broken_init(:\n", encoding="utf-8")
+    (badpkg / "child.py").write_text("Z = 3\n", encoding="utf-8")
+    badempty = tree / "ark_relay" / "features" / "badempty"
+    badempty.mkdir()
+    (badempty / "__init__.py").write_text("def broken_empty(:\n", encoding="utf-8")
+    mods3 = sorted([*mods2, "ark_relay.features.badpkg.child"])
+    picked3 = smoke.select_modules(tree, mods3, {"ark_relay/core/alpha.py"})
+    check("增量模式：含 SyntaxError 的未改动子包 __init__.py 强制纳入冒烟（有子模块与无子模块均捕获）",
+          ("ark_relay.features.badpkg" in picked3, "ark_relay.features.badempty" in picked3),
+          (True, True))
+    picked_full = smoke.select_modules(tree, mods3, {"manifest.json"})
+    check("全量模式：无子模块的损坏子包 __init__.py 同样纳入冒烟",
+          "ark_relay.features.badempty" in picked_full, True)
 
     print("[6.2 scripts/windows/run-probe.py 优先读 SQLite data/history.db（UTC+4 对齐），缺表/无库回退 JSON]")
     probe = _load_script("run_probe_db_test", ROOT / "scripts" / "windows" / "run-probe.py")

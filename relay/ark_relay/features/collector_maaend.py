@@ -863,20 +863,23 @@ def _is_fw_log_line(line: str) -> bool:
     )
 
 
-def _storage_full_times(text: str, *, from_fw: bool = False) -> list[datetime]:
-    """提取日志中「仓储空间已满」真实出现的时间戳列表。
+def _line_has_storage_full(line: str, *, from_fw: bool = False) -> bool:
+    """判断单行日志是否真实命中「仓储空间已满」（供 collector_maaend 与 machinechecks #30 共用的唯一口径）。
 
-    - 框架日志行（`from_fw=True` 或行形如 MaaFW 调试行）：严格走 `maafw_parser.ocr_hit_contains`，
-      物理排除 `[param_.expected=["仓储空间已满"]]` 规则投毒；
+    - 框架日志行（`from_fw=True` 或 `_is_fw_log_line(line)`）：严格走 `maafw_parser.ocr_hit_contains`，
+      物理排除 `[param_.expected=["仓储空间已满"]]` 规则投毒，同时保留真实框架 OCR 命中；
     - AUTO-MAS 运行日志中的普通中文提示行：保留直接匹配。
     """
+    if from_fw or _is_fw_log_line(line):
+        return maafw_parser.ocr_hit_contains(line, (_END_STORAGE_FULL,))
+    return _END_STORAGE_FULL in line
+
+
+def _storage_full_times(text: str, *, from_fw: bool = False) -> list[datetime]:
+    """提取日志中「仓储空间已满」真实出现的时间戳列表（复用 `_line_has_storage_full` 唯一口径）。"""
     out: list[datetime] = []
     for line in (text or "").splitlines():
-        if from_fw or _is_fw_log_line(line):
-            hit = maafw_parser.ocr_hit_contains(line, (_END_STORAGE_FULL,))
-        else:
-            hit = _END_STORAGE_FULL in line
-        if hit and (t := _stamp(line)) is not None:
+        if _line_has_storage_full(line, from_fw=from_fw) and (t := _stamp(line)) is not None:
             out.append(t)
     return out
 

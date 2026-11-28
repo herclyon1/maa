@@ -4,10 +4,10 @@
 1. 唯一事件解析：统一解析 MaaFramework 原生机读行
    `!!!OnEventNotify!!! [handle=...] [msg=<EventType>] [details=<JSON>]`
    （实机 MaaFramework.dll v6.0.0-beta.3 稳定输出），避免各模块手写脆弱正则；
-2. 物理隔离 OCR 配置区：提取真实 OCR 识别结果时，先物理截断并彻底丢弃 `[param_.`
-   及其后的规则定义区（如 `[param_.expected=["仓储空间已满","登录认证已失效"]]`），
-   仅读取真实识别结果字段 `"text":"..."`（兼容原样 UTF-8 与 `\\uXXXX` JSON 转义），
-   并在结构化事件 JSON 中同样跳过 `param` / `node_param` / `expected` / `replace` 配置键；
+2. 物理隔离 OCR 配置区：结构化 `!!!OnEventNotify!!!` 事件行直接走 `parse_event_line` 解析 JSON
+   并跳过 `param` / `node_param` / `expected` / `replace` 配置键；非事件调试行仅剥离 `[param_. ... ]`
+   规则配置块（完整保留其前后的 `[all_results_=` 等真实识别区），再读取真实 `"text":"..."` 字段
+   （兼容原样 UTF-8 与大小写/混合大小写 `\\uXXXX` JSON 转义）；
 3. 双目录与轮转统一收口：同步覆盖 `<maaend>/debug/` 与 `<maaend>/debug/cpp-algo/debug/`，
    支持 `.log` / `.bak.<stamp>.log` / `.bak.<stamp>.log.gz`、不补零毫秒（如 `.93` = 93 ms）、
    自动忽略未写完的 `.tmp` 与损坏压缩包、同次轮转纯文本与 `.gz` 去重以及双进程回显去重。
@@ -50,8 +50,10 @@ _EVENT_RE = re.compile(
     r"\[details=(\{.*\})\]\s*$"
 )
 
-# 真实 OCR 识别结果字段："text":"..."（仅在剥离 [param_. 配置区之后匹配）
+# 真实 OCR 识别结果字段："text":"..."（仅在剥离 [param_. ... ] 规则配置块之后匹配）
 _OCR_TEXT_VAL = re.compile(r'"text"\s*:\s*"((?:[^"\\]|\\.)*)"')
+# RFC 8259 JSON \uXXXX 转义（同时兼容小写与大写十六进制数字，如 \u4ed3 与 \u4ED3）
+_HEX_ESC = re.compile(r"\\u([0-9a-fA-F]{4})")
 
 # 轮转文件名时间戳：maafw.bak.YYYY.MM.DD-HH.MM.SS(.mmm).log[.gz]
 _BAK_END = re.compile(
@@ -134,15 +136,91 @@ def _normalize_needles(needles: Sequence[str] | str) -> list[str]:
 
 
 def _needle_wire_forms(needles: Sequence[str]) -> tuple[str, ...]:
-    """生成快速预筛用的原始形式与 JSON 转义形式，避免在 90 MB 日志上对无关行跑正则。"""
+    """生成快速预筛用的原始形式与大小写 JSON \\uXXXX 转义形式（如 \\u4ed3 与 \\u4ED3），避免在 90 MB 日志上对无关行跑正则。"""
     forms: list[str] = []
     seen: set[str] = set()
     for n in needles:
-        for f in (n, json.dumps(n).strip('"')):
+        esc_low = json.dumps(n).strip('"')
+        esc_up = _HEX_ESC.sub(lambda m: "\\u" + m.group(1).upper(), esc_low)
+        for f in (n, esc_low, esc_up):
             if f and f not in seen:
                 seen.add(f)
                 forms.append(f)
     return tuple(forms)
+
+
+def _char_wire_pairs(wanted: Sequence[str]) -> tuple[tuple[tuple[str, str], ...], ...]:
+    """预计算每个目标词的逐字符 `(小写原字符, 小写 \\uXXXX 形式)`，供混合大小写或半转义 \\uXXXX 预筛兜底。"""
+    out: list[tuple[tuple[str, str], ...]] = []
+    for n in wanted:
+        pairs: list[tuple[str, str]] = []
+        for ch in n:
+            esc = f"\\u{ord(ch):04x}" if ord(ch) <= 0xFFFF else json.dumps(ch).strip('"').lower()
+            pairs.append((ch.lower(), esc))
+        out.append(tuple(pairs))
+    return tuple(out)
+
+
+def _scope_may_contain(
+    scope: str,
+    wire: tuple[str, ...],
+    char_pairs: tuple[tuple[tuple[str, str], ...], ...],
+) -> bool:
+    """快速预筛 `scope` 是否可能包含任一目标词（兼容原样 UTF-8、大小写/混合大小写与半转义 \\uXXXX）。"""
+    if any(w in scope for w in wire):
+        return True
+    if "\\u" not in scope:
+        return False
+    low = scope.lower()
+    if any(w.lower() in low for w in wire):
+        return True
+    # 兜底混合转义（例如同词里一半原字、一半大小写 \uXXXX）
+    return any(all(c in low or esc in low for c, esc in pairs) for pairs in char_pairs)
+
+
+def _strip_param_blocks(raw: str) -> str:
+    """仅剥离非事件调试行中的 `[param_. ... ]` 规则配置块，完整保留其前后的真实识别区（如 `[all_results_=`）。
+
+    带方括号深度与 JSON 引号感知，能准确跨越嵌套数组（如 `[param_.replace=[["[a]","b"]]]`）
+    与字符串内的 `]`；若配置块未闭合则剥离至行尾，确保规则投毒绝不泄漏。
+    """
+    if "[param_." not in raw:
+        return raw
+    out: list[str] = []
+    pos = 0
+    n = len(raw)
+    while pos < n:
+        idx = raw.find("[param_.", pos)
+        if idx < 0:
+            out.append(raw[pos:])
+            break
+        out.append(raw[pos:idx])
+        depth = 0
+        in_str = False
+        esc = False
+        i = idx
+        while i < n:
+            ch = raw[i]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "[":
+                    depth += 1
+                elif ch == "]":
+                    depth -= 1
+                    if depth == 0:
+                        i += 1
+                        break
+            i += 1
+        pos = i
+    return "".join(out)
 
 
 def parse_line_time(line: str) -> datetime | None:
@@ -224,12 +302,13 @@ def _collect_event_ocr_texts(obj, out: list[str], seen: set[str]) -> None:
 
 
 def ocr_hit_texts(line: str) -> list[str]:
-    """提取单条日志中真实 OCR 识别出的所有文本片段（物理隔离并丢弃 `[param_.` 配置区）。
+    """提取单条日志中真实 OCR 识别出的所有文本片段（物理隔离 `[param_. ... ]` 规则配置块）。
 
-    - 结构化事件行（如 `Node.Recognition.Succeeded`）：从 `details` JSON 中仅抽取真实结果里的
-      `text` 字段，跳过 `param` / `node_param` / `expected` 等规则定义区；
-    - 视觉识别调试行（如 `OCRer.cpp` `[all_results_=...]`）：先按 `[param_.` 硬切丢弃规则区，
-      再仅抽取 JSON 字段 `"text":"..."` 并解码 `\\uXXXX` 转义；
+    - 结构化事件行（如 `!!!OnEventNotify!!!` / `Node.Recognition.Succeeded`）：优先走
+      `parse_event_line` 解析 `details` JSON，仅抽取真实结果里的 `text` 字段，跳过
+      `param` / `node_param` / `expected` 等规则定义键（绝不在 JSON 解析前按 `[param_.` 硬切）；
+    - 视觉识别调试行（如 `OCRer.cpp` `[all_results_=...]`）：仅剥离 `[param_. ... ]` 配置块
+      （保留其前后的 `[all_results_=` 等结果区），再仅抽取 JSON 字段 `"text":"..."` 并解码 `\\uXXXX`；
     - 纯裸文本或仅出现在 `[param_.expected=[...]]` 里的词一律返回空列表，彻底免疫规则投毒。
     """
     raw = line.rstrip("\r\n")
@@ -241,11 +320,11 @@ def ocr_hit_texts(line: str) -> list[str]:
     if ev is not None:
         _collect_event_ocr_texts(ev.details, out, seen)
         return out
-    # 物理切掉 [param_. 及其后的整个参数定义区（[param_.expected=[...]] 永远不可见）
-    head = raw.split("[param_.", 1)[0]
-    if '"text"' not in head:
+    # 仅剥离 [param_. ... ] 规则配置块，保留其前后的 [all_results_= 等真实识别区
+    cleaned = _strip_param_blocks(raw)
+    if '"text"' not in cleaned:
         return []
-    for m in _OCR_TEXT_VAL.finditer(head):
+    for m in _OCR_TEXT_VAL.finditer(cleaned):
         decoded = _decode_json_str(m.group(1))
         if decoded and decoded not in seen:
             seen.add(decoded)
@@ -253,22 +332,53 @@ def ocr_hit_texts(line: str) -> list[str]:
     return out
 
 
+def _match_ocr_line(
+    line: str,
+    wanted: Sequence[str],
+    wire: tuple[str, ...],
+    char_pairs: tuple[tuple[tuple[str, str], ...], ...],
+) -> tuple[str, ...]:
+    """单行真实 OCR 命中统一入口（供 `ocr_hit_contains` 与 `find_ocr_hits` 共用，保证与 `ocr_hit_texts` 100% 同口径）。
+
+    - 优先识别结构化事件行（含 `[msg=` 与 `[details=`）：不做 `[param_.` 截断，直接预筛并走
+      `parse_event_line` 解析 JSON，由 `_collect_event_ocr_texts` 按键名物理跳过规则配置区；
+    - 非事件调试行：仅剥离 `[param_. ... ]` 规则配置块（保留前后 `[all_results_=`），再做大小写
+      `\\uXXXX` 兼容预筛与真实 `"text"` 抽取。
+    """
+    raw = line.rstrip("\r\n")
+    if '"text"' not in raw:
+        return ()
+    # 1. 优先识别结构化事件行：绝不在 JSON 解析前按 [param_. 截断（避免节点名含 [param_. 被截断）
+    if "[msg=" in raw and "[details=" in raw:
+        if not _scope_may_contain(raw, wire, char_pairs):
+            return ()
+        ev = parse_event_line(raw)
+        if ev is not None:
+            texts: list[str] = []
+            _collect_event_ocr_texts(ev.details, texts, set())
+            return tuple(t for t in texts if any(n in t for n in wanted))
+    # 2. 非事件调试行：仅剥离 [param_. ... ] 配置块，完整保留其前后的 [all_results_= 等真实识别区
+    cleaned = _strip_param_blocks(raw)
+    if '"text"' not in cleaned or not _scope_may_contain(cleaned, wire, char_pairs):
+        return ()
+    texts = []
+    seen: set[str] = set()
+    for m in _OCR_TEXT_VAL.finditer(cleaned):
+        decoded = _decode_json_str(m.group(1))
+        if decoded and decoded not in seen:
+            seen.add(decoded)
+            texts.append(decoded)
+    return tuple(t for t in texts if any(n in t for n in wanted))
+
+
 def ocr_hit_contains(line: str, needles: Sequence[str] | str) -> bool:
     """判断单条日志的真实 OCR 识别结果中是否包含任一目标词（物理免疫 `param_.expected` 投毒）。"""
     wanted = _normalize_needles(needles)
     if not wanted:
         return False
-    # 快速预筛：先丢弃 [param_. 规则区，再检查原始串或 \uXXXX 形式是否出现
-    head = line.split("[param_.", 1)[0]
-    if '"text"' not in head:
-        return False
     wire = _needle_wire_forms(wanted)
-    if not any(w in head for w in wire):
-        return False
-    texts = ocr_hit_texts(line)
-    if not texts:
-        return False
-    return any(n in txt for txt in texts for n in wanted)
+    char_pairs = _char_wire_pairs(wanted)
+    return bool(_match_ocr_line(line, wanted, wire, char_pairs))
 
 
 def bak_time(name: str) -> datetime | None:
@@ -449,13 +559,10 @@ def find_ocr_hits(
     if not maaend_dir or not wanted:
         return []
     wire = _needle_wire_forms(wanted)
+    char_pairs = _char_wire_pairs(wanted)
     hits: list[OCRHit] = []
     for line in iter_fw_lines(maaend_dir, t0, t1, include_gz=include_gz, dedup=False):
-        head = line.split("[param_.", 1)[0]
-        if '"text"' not in head or not any(w in head for w in wire):
-            continue
-        texts = ocr_hit_texts(line)
-        matched = tuple(t for t in texts if any(n in t for n in wanted))
+        matched = _match_ocr_line(line, wanted, wire, char_pairs)
         if not matched:
             continue
         hits.append(OCRHit(

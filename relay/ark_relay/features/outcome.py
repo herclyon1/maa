@@ -48,21 +48,6 @@ _OCR_RAW_LINE = re.compile(r"Box\(|整屏读到|原文[:：]|boss_string is \[|\
 _TB_OR_EXC_LINE = re.compile(
     r"^(?:\s+|Traceback \(most recent call last\):|[A-Za-z_][\w.]*(?:Error|Exception|Warning|Exit|Interrupt)\b(?::|\s*$))"
 )
-_STATUS_EN_PROTECTED = (
-    "Daily Task Completed",
-    "Daily task completed, start teleport to farm",
-    "weekly garden already completed",
-    "Garden task completed; limit reached",
-    "enter combat",
-    "farm echo",
-    "nightmare nest: combat detected",
-    "Captured echo during combat",
-    "opened gray_book_boss",
-    "start walk_to_treasure",
-    "used all stamina",
-    "not enough stamina",
-    "teleport_to_boss prepared as",
-)
 _CONCAT_END = (" ", ":", "：")
 
 
@@ -251,13 +236,14 @@ def tables(okww_dir: Path | None = None) -> Tables:
     return t
 
 
-def _is_protected_status_en(text: str) -> bool:
-    """判断翻译后的英文文案是否属于任务成功/进度/体力耗尽状态词，严禁出现在 ERROR/CRITICAL 改写结果中。"""
-    return any(tok in text for tok in _STATUS_EN_PROTECTED)
-
-
 def normalize(text: str, okww_dir: Path | None = None) -> str:
-    """按日志行把 OK-WW 词表整句译文还原成上游英文原文；严禁把报错/堆栈/OCR 原文行洗成成功状态。"""
+    """按日志行把 OK-WW 词表整句译文还原成上游英文原文；严禁词表改写任何非 INFO/DEBUG 级别行。
+
+    - INFO / DEBUG 行（非 OCR 原文、非 Traceback）：使用本机 ok.po / zh_CN.ts 词表还原；
+    - 非 INFO / DEBUG 行（WARNING / WARN / ERROR / CRITICAL）：彻底禁止走 ok.po / zh_CN.ts 词表反译，
+      仅走报错文案白名单 `_normalize_error_msg`，杜绝任何未枚举状态/体力词（如「体力不足以继续」
+      -> 「not enough to continue」）在报错行被洗绿。
+    """
     if not _HAN.search(text):
         return text
     t = tables(okww_dir)
@@ -269,13 +255,15 @@ def normalize(text: str, okww_dir: Path | None = None) -> str:
         m = _LINE.match(body)
         if m and _HAN.search(m.group(3)):
             level, msg = m.group(2), m.group(3)
-            if not _OCR_RAW_LINE.search(msg) and "Traceback (most recent call last):" not in msg:
-                new = t.message(msg)
+            if not _OCR_RAW_LINE.search(msg):
+                if level in ("INFO", "DEBUG"):
+                    new = None if "Traceback (most recent call last):" in msg else t.message(msg)
+                else:
+                    # 非 INFO/DEBUG 级别行禁止 ok.po/zh_CN.ts 词表反译，只走纯报错文案规范化
+                    new = _normalize_error_msg(msg)
                 if new is not None and new != msg:
-                    # 严禁在 ERROR / CRITICAL / WARNING 行上把中文状态词洗绿成英文完成/进度标记
-                    if level in ("INFO", "DEBUG") or not _is_protected_status_en(new):
-                        line = m.group(1) + new + line[len(body):]
-                        changed = True
+                    line = m.group(1) + new + line[len(body):]
+                    changed = True
         out.append(line)
     return "".join(out) if changed else text
 
@@ -580,7 +568,7 @@ def _normalize_okww_line(line: str) -> str:
 def normalize_okww_log(text: str) -> str:
     """按日志行结构化把 zh_CN OK-WW 日志还原为规范上游英文消息，彻底杜绝全文替换洗绿报错。
 
-    1. 优先用本机 OK-WW 词表（ok.po / zh_CN.ts）按整句安全还原（ERROR/CRITICAL 同样防洗绿）；
+    1. 优先用本机 OK-WW 词表（ok.po / zh_CN.ts）按整句安全还原 INFO/DEBUG 行（非 INFO/DEBUG 行彻底禁止词表改写，仅走报错白名单）；
     2. 再逐行按 `<ts> <LEVEL> <thread> <logger>:<msg>` 解析：严禁改写 ERROR/CRITICAL/Traceback/
        异常堆栈/OCR 原文中的任何状态词，仅对 INFO/DEBUG 真实任务消息做中→英规范化。
     """

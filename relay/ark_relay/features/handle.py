@@ -120,14 +120,16 @@ MAAEND_NOTHING_TO_RUN_LOG = "MaaEnd 没有可执行任务，请检查任务配�
 
 MAAEND_NOTHING_TO_RUN = "没有可执行任务"
 
-# 仅匹配 AUTO-MAS 整段单行无任务收尾存根（允许带阶段前缀或末尾无日志记录），绝不允许混入真实任务步骤或报错
+# 仅匹配 AUTO-MAS 整段单行无任务收尾存根：阶段前缀只认 AUTO-MAS 已知阶段标签（日常/送货/自动采集/更新），
+# 明确拒绝形如 [2026-11-28 09:05:12] 的真实时间戳日志行或报错行被误判为无任务存根
 _MAAEND_NOTHING_STUB_RE = re.compile(
-    r"^(?:\[[^\]]*\]\s*)?(?:MaaEnd\s*)?没有可执行任务(?:[，,]\s*请检查任务配置)?(?:\s*[,，]\s*无日志记录)?\s*$"
+    r"^(?:\[(?:日常|送货|自动采集|更新)\]\s*)?(?:MaaEnd\s*)?没有可执行任务"
+    r"(?:[，,]\s*请检查任务配置)?(?:\s*[,，]\s*无日志记录)?\s*$"
 )
 
 
 def _is_maaend_nothing_to_run_stub(text: str) -> bool:
-    """仅当整条日志有效非空内容就是 AUTO-MAS 无任务存根时返回 True；夹带真实任务步骤或报错时绝不跳过核对。"""
+    """仅当整条日志有效非空内容就是 AUTO-MAS 无任务存根时返回 True；真实时间戳行或夹带任务步骤/报错绝不跳过核对。"""
     non_empty = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
     if len(non_empty) != 1:
         return False

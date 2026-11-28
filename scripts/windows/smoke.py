@@ -111,9 +111,7 @@ def _changed_to_seeds(mods: list[str], changed: set[str]) -> "tuple[set[str], bo
 def select_modules(root: pathlib.Path, mods: list[str], changed: set[str]) -> list[str]:
     """按 AST 反向依赖图计算 `--changed=` 需要导入的全部模块（直接改动模块 + 所有直接/间接导入方）。"""
     seeds, full = _changed_to_seeds(mods, changed)
-    if full:
-        return sorted(mods)
-    if not seeds:
+    if not full and not seeds:
         return []
 
     known = set(mods)
@@ -135,16 +133,22 @@ def select_modules(root: pathlib.Path, mods: list[str], changed: set[str]) -> li
         try:
             src = file_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
-            if not is_pkg:
-                forced.add(mod_name)
+            # 无论普通模块还是子包 __init__.py，读取失败一律强制纳入冒烟以便暴露真实错误
+            forced.add(mod_name)
             return
         deps = _resolve_imports(mod_name, src, known, is_pkg=is_pkg)
         if deps is None:
-            if not is_pkg:
-                forced.add(mod_name)
+            # 语法错误时无论 is_pkg 为 True 还是 False 一律加入 forced（importlib 支持直接导子包名）
+            forced.add(mod_name)
             return
         for dep in deps:
             rdeps.setdefault(dep, set()).add(mod_name)
+
+    if full:
+        # 全量模式下同样检查所有子包 __init__.py 是否有语法/读取损坏，避免无子模块子包漏检
+        for pkg_mod, init_py in pkg_inits.items():
+            _index_file(pkg_mod, init_py, is_pkg=True)
+        return sorted(set(mods) | forced)
 
     for m in mods:
         _index_file(m, root / (m.replace(".", "/") + ".py"), is_pkg=False)

@@ -162,24 +162,30 @@ class Watchdog:
         self._rest = b""
         self._handled: set = set()
 
-    def _sample_emulator_io(self, s: Start, now: datetime) -> None:
-        """信号③：采样模拟器累计读写 I/O，增量达到阈值说明正在下载热更新，刷新进度时钟。"""
+    def _sample_emulator_io(self, s: Start, now: datetime) -> bool:
+        """信号③：采样模拟器累计读写 I/O，增量达到阈值说明正在下载热更新，刷新进度时钟。
+
+        返回值：True 表示本拍刚建立或重建初始 I/O 基线（尚无两拍之间的真实差分样本），
+        调用方须在本拍暂缓出手，等下一拍拿到真实 I/O 增量后再裁决是否真冻屏，
+        守住「重启中继冷接管不影响正在热更新的在跑队列」。
+        """
         if self.emu_io is None:
-            return
+            return False
         try:
             io_state, cur_bytes = self.emu_io()
         except Exception:  # noqa: BLE001 - I/O 采样异常不得阻断看门狗
-            return
+            return False
         if io_state is not winproc.ProcState.ALIVE:
-            return
+            return False
         if s.io_bytes is None or cur_bytes < s.io_bytes:
-            # 首次采样或模拟器重启后计数回落：只建基线，不把启动前的历史 I/O 当成本轮下载
+            # 首次冷接管采样或模拟器重启后计数回落：只建基线并要求本拍暂缓出手，待下一拍取真实增量
             s.io_bytes = cur_bytes
-            return
+            return True
         if cur_bytes - s.io_bytes >= IO_ACTIVE_DELTA_BYTES:
             s.io_bytes = cur_bytes
             if now > s.progress:
                 s.progress = now
+        return False
 
     def tick(self) -> "str | None":
         """单次巡检：返回发出的报警标题，无需动作返回 None。"""
@@ -191,14 +197,17 @@ class Watchdog:
         if s is None or (s.pid, s.at) in self._handled:
             return None
         now = self.now()
-        # 信号③：先更新模拟器 I/O 活跃度，持续下载热更新时自动刷新进度时钟
-        self._sample_emulator_io(s, now)
+        # 信号③：先更新模拟器 I/O 活跃度，持续下载热更新时自动刷新进度时钟；
+        # 若本拍刚建/重建 I/O 基线，本拍暂缓出手，防止中继重启冷接管正在热更新的 MAA 时首拍误杀
+        io_baseline_only = self._sample_emulator_io(s, now)
         # 信号②：检查 AUTO-MAS app.log 是否提示正在热更新，命中时拉长静默容忍期
         if not s.hot_update and self.automas_dir is not None:
             if _automas_hot_update_seen(self.automas_dir, s.at, now):
                 s.hot_update = True
                 log.info("明日方舟开游戏看门狗：检测到 AUTO-MAS 游戏热更新信号，静默容忍期拉长至 %d 分钟",
                          HOT_UPDATE_LIMIT_SECONDS // 60)
+        if io_baseline_only:
+            return None
         limit = HOT_UPDATE_LIMIT_SECONDS if s.hot_update else STARTUP_LIMIT_SECONDS
         quiet = (now - s.progress).total_seconds()
         if quiet < limit:

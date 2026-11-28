@@ -2326,10 +2326,11 @@ def _c30(ctx):
         if ctx.get("maaend_dir")
         else []
     )
+    # 与 collector_maaend._storage_full_times 共用唯一口径：普通行直匹配，混入的框架行走结构化 OCR 命中
     run_notices = [
         x
         for x in text.splitlines()
-        if cm._END_STORAGE_FULL in x and not cm._is_fw_log_line(x)
+        if cm._line_has_storage_full(x, from_fw=False)
     ]
     notices = run_notices + fw_hits
     _, body = core.format_failure(rec, texts.known_cause(causes))
