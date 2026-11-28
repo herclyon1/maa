@@ -4833,5 +4833,118 @@ data:
             os.environ["ARK_AUTOMAS_DIR"] = orig_env
 
 
+def _part_c2_ruamel_yaml_roundtrip():
+    """C2 专项验收：commands.py 用 ruamel.yaml 无损回写实机 v5.10 CRLF scripts.yaml（精准单行 diff）。"""
+    import os
+    from ark_relay.features import commands
+
+    # 实机 AUTO-MAS v5.10 CRLF scripts.yaml：含顶部/行内注释、null、单引号、users: 原键名、
+    # Stage 分组头与标量 Stage、以及嵌套了 "Stage"/"MedicineNumb" 的 StaminaPipelineBackup JSON 串
+    SCRIPTS_V510_CRLF = (
+        "# AUTO-MAS v5.10 scripts config (preserve comment)\r\n"
+        "order:\r\n"
+        "- uid: maa-1\r\n"
+        "  type: MaaConfig\r\n"
+        "- uid: end-1\r\n"
+        "  type: MaaEndConfig\r\n"
+        "data:\r\n"
+        "  maa-1:\r\n"
+        "    Info:\r\n"
+        "      Name: MAA\r\n"
+        "      Path: D:\\ark\\maa\r\n"
+        "    users:\r\n"
+        "      order:\r\n"
+        "      - uid: u-maa\r\n"
+        "        type: MaaUserConfig\r\n"
+        "      data:\r\n"
+        "        u-maa:\r\n"
+        "          Info:\r\n"
+        "            Name: arknights\r\n"
+        "            Status: true\r\n"
+        "          Stage:\r\n"
+        "            Stage: 1-7  # 当前刷取关卡\r\n"
+        "            StageMode: Fixed\r\n"
+        "            MedicineNumb: 0\r\n"
+        "          Data:\r\n"
+        '            StaminaPipelineBackup: \'{"Stage":"OF-1","MedicineNumb":99,"WaitTime":90}\'\r\n'
+        "  end-1:\r\n"
+        "    Info:\r\n"
+        "      Name: MaaEnd\r\n"
+        "    Game:\r\n"
+        "      LauncherPath: null\r\n"
+        "      WaitTime: 120\r\n"
+    )
+
+    root = tmpdir("c2-ruamel-")
+    cfg = root / "config"
+    cfg.mkdir()
+    sp = cfg / "scripts.yaml"
+    sp.write_bytes(SCRIPTS_V510_CRLF.encode("utf-8"))
+
+    orig_env = os.environ.get("ARK_AUTOMAS_DIR")
+    orig_backend = commands._backend_scripts
+    orig_refusal = commands._stage_refusal
+    try:
+        os.environ["ARK_AUTOMAS_DIR"] = str(root)
+        commands._backend_scripts = lambda: (None, "")
+        commands._stage_refusal = lambda _s: ""
+
+        def line_diffs(before_s: str, after_s: str) -> list[tuple[int, str, str]]:
+            a = before_s.splitlines(keepends=True)
+            b = after_s.splitlines(keepends=True)
+            return [(i + 1, x, y) for i, (x, y) in enumerate(zip(a, b, strict=True)) if x != y]
+
+        # 1) _set_stage("TO-5")
+        b0 = sp.read_bytes().decode("utf-8")
+        ok1, msg1 = commands._set_stage("TO-5")
+        a1 = sp.read_bytes().decode("utf-8")
+        d1 = line_diffs(b0, a1)
+        bare_lf1 = len(a1.replace("\r\n", "").split("\n")) - 1
+        check("_set_stage 成功且精准单行 diff（保留行内注释与对齐）",
+              (ok1, len(d1), d1[0][1].strip() if d1 else "", d1[0][2].strip() if d1 else "", bare_lf1),
+              (True, 1, "Stage: 1-7  # 当前刷取关卡", "Stage: TO-5 # 当前刷取关卡", 0))
+        check("注释、users: 键名、LauncherPath: null 与 StaminaPipelineBackup 嵌套 JSON 完整无损",
+              ("# AUTO-MAS v5.10 scripts config (preserve comment)\r\n" in a1,
+               "    users:\r\n" in a1,
+               "      LauncherPath: null\r\n" in a1,
+               'StaminaPipelineBackup: \'{"Stage":"OF-1","MedicineNumb":99,"WaitTime":90}\'\r\n' in a1),
+              (True, True, True, True))
+
+        # 2) _set_medicine(3)
+        ok2, msg2 = commands._set_medicine(3)
+        a2 = sp.read_bytes().decode("utf-8")
+        d2 = line_diffs(a1, a2)
+        bare_lf2 = len(a2.replace("\r\n", "").split("\n")) - 1
+        check("_set_medicine 成功且精准单行 diff（不误改备份 JSON 里 MedicineNumb:99）",
+              (ok2, len(d2), d2[0][1].strip() if d2 else "", d2[0][2].strip() if d2 else "", bare_lf2,
+               '"MedicineNumb":99' in a2),
+              (True, 1, "MedicineNumb: 0", "MedicineNumb: 3", 0, True))
+
+        # 3) _set_wait_time(180)
+        ok3, msg3 = commands._set_wait_time(180)
+        a3 = sp.read_bytes().decode("utf-8")
+        d3 = line_diffs(a2, a3)
+        bare_lf3 = len(a3.replace("\r\n", "").split("\n")) - 1
+        check("_set_wait_time 成功且精准单行 diff（不误改备份 JSON 里 WaitTime:90）",
+              (ok3, len(d3), d3[0][1].strip() if d3 else "", d3[0][2].strip() if d3 else "", bare_lf3,
+               '"WaitTime":90' in a3),
+              (True, 1, "WaitTime: 120", "WaitTime: 180", 0, True))
+
+        # 4) 负向用例：文件里出现两处标量 Stage 时拒绝改盘
+        dup = a3 + "  maa-2:\r\n    Stage:\r\n      Stage: CE-6\r\n"
+        sp.write_bytes(dup.encode("utf-8"))
+        ok_dup, msg_dup = commands._set_stage("LS-6")
+        check("存在两处标量 Stage 时拒绝写盘且原文件不动",
+              (ok_dup, "预期恰好 1 处" in msg_dup, sp.read_bytes().decode("utf-8") == dup),
+              (False, True, True))
+    finally:
+        commands._backend_scripts = orig_backend
+        commands._stage_refusal = orig_refusal
+        if orig_env is None:
+            os.environ.pop("ARK_AUTOMAS_DIR", None)
+        else:
+            os.environ["ARK_AUTOMAS_DIR"] = orig_env
+
+
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_mastercfg_main, _part_mastercfg_jsonc_strings, _part_mastercfg_protocolspace, _part_maaend_controller_cache, _part_maaend_defs_228, _part_maaend_migrate_options, _part_maaend_migrate_stock_switch, _part_maaend_migrate_unread_defs, _part_maaend_name_mismatch, _part_maaend_phone_page_beta5, _part_maaend_schedule_skip, _part_maaend_skipped_report, _part_maaend_write_readback, _part_maaend_watchdog_main, _part_maaend_no_d3d11_alarm, _part_maaend_essence_met, _part_maaend_essence_stamina_out, _part_maaend_full_at_anchor, _part_maaend_round_upper_bound, _part_maaend_sanity, _part_maaend_sanity_fit, _part_maaend_sanity_one_formula, _part_maaend_update_after_done, _part_maaend_update_record, _part_maaend_update_restart, _part_maaend_update_restart_never_final, _part_maaend_watchdog_onepush, _part_spmed_kept_off_push, _part_spmed_v232, _part_spmed_v233_rc1, _part_essence_filler_main, _part_essence_filler_pushes_state, _part_scriptconfig_race_and_protocolspace_guard, _part_automas_v510_maa_users_schema]))
+    sys.exit(run_parts([_part_mastercfg_main, _part_mastercfg_jsonc_strings, _part_mastercfg_protocolspace, _part_maaend_controller_cache, _part_maaend_defs_228, _part_maaend_migrate_options, _part_maaend_migrate_stock_switch, _part_maaend_migrate_unread_defs, _part_maaend_name_mismatch, _part_maaend_phone_page_beta5, _part_maaend_schedule_skip, _part_maaend_skipped_report, _part_maaend_write_readback, _part_maaend_watchdog_main, _part_maaend_no_d3d11_alarm, _part_maaend_essence_met, _part_maaend_essence_stamina_out, _part_maaend_full_at_anchor, _part_maaend_round_upper_bound, _part_maaend_sanity, _part_maaend_sanity_fit, _part_maaend_sanity_one_formula, _part_maaend_update_after_done, _part_maaend_update_record, _part_maaend_update_restart, _part_maaend_update_restart_never_final, _part_maaend_watchdog_onepush, _part_spmed_kept_off_push, _part_spmed_v232, _part_spmed_v233_rc1, _part_essence_filler_main, _part_essence_filler_pushes_state, _part_scriptconfig_race_and_protocolspace_guard, _part_automas_v510_maa_users_schema, _part_c2_ruamel_yaml_roundtrip]))

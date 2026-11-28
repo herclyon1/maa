@@ -212,6 +212,55 @@ def _is_maa(script: str) -> bool:
     return script.lower() == "maa"
 
 
+def _yaml_set_unique_scalar(raw: str, key: str, value: Any) -> str:
+    """用 ruamel.yaml 无损回写 YAML 配置里唯一标量项，完整保留注释、键序、users: 原键名、
+    null 写法、StaminaPipelineBackup 嵌套 JSON 串与原文件 CRLF 换行符。
+
+    只在 YAML 映射节点中匹配「键名 == key 且值为标量」的叶子项，天然跳过 Stage: 分组字典和
+    字符串里的嵌套 JSON 文本；若匹配数不等于 1 直接抛 ValueError 拒绝改动。
+    """
+    from io import StringIO  # noqa: PLC0415
+    from ruamel.yaml import YAML  # noqa: PLC0415
+
+    use_crlf = "\r\n" in raw
+    norm = raw.replace("\r\n", "\n") if use_crlf else raw
+
+    yml = YAML(typ="rt")
+    yml.preserve_quotes = True
+    yml.width = 4096
+    # 显式保留 null 字面量，避免 ruamel 默认把 null 写为空白
+    yml.representer.add_representer(
+        type(None),
+        lambda dumper, _data: dumper.represent_scalar("tag:yaml.org,2002:null", "null"),
+    )
+
+    doc = yml.load(norm)
+    hits: list[dict] = []
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if k == key and not isinstance(v, (dict, list)):
+                    hits.append(node)
+                else:
+                    _walk(v)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    _walk(doc)
+    if len(hits) != 1:
+        raise ValueError(f'找到 {len(hits)} 处 "{key}"，预期恰好 1 处')
+
+    hits[0][key] = value
+    buf = StringIO()
+    yml.dump(doc, buf)
+    out = buf.getvalue()
+    if use_crlf:
+        out = out.replace("\r\n", "\n").replace("\n", "\r\n")
+    return out
+
+
 def _set_stage(value: str) -> tuple[bool, str]:
     stage = str(value).strip().upper()
     if not _STAGE_RE.match(stage):
@@ -229,14 +278,9 @@ def _set_stage(value: str) -> tuple[bool, str]:
         return _user_item_report("MAA", "Info.Stage", stage)
 
     def mutate(raw: str) -> str:
-        # YAML 与 JSON 分开匹配：v5.10 scripts.yaml 里 Data.StaminaPipelineBackup 嵌套了带
-        # "Stage": "..." 的 JSON 字符串，且 Stage: 分组头后面紧跟换行；
-        # 只按行内水平空白匹配真实 YAML 标量行，既避免误改备份串，也原样保留 users/UserData 键名。
+        # 非 JSON（scripts.yaml）一律走 ruamel.yaml 无损回写，淘汰易误伤嵌套 JSON/注释的正则
         if masuser.source(_script_config()).suffix != ".json":
-            yhits = re.findall(r"(?m)^[ \t]*Stage:[ \t]+[^\s\r\n][^\r\n]*\r?$", raw)
-            if len(yhits) == 1:
-                return re.sub(r"(?m)^([ \t]*Stage:[ \t]+)[^\s\r\n][^\r\n]*?(\r?)$", rf"\g<1>{stage}\2", raw, count=1)
-            raise ValueError(f'找到 {len(yhits)} 处 "Stage"，预期恰好 1 处')
+            return _yaml_set_unique_scalar(raw, "Stage", stage)
         hits = re.findall(r'"Stage":\s*"[^"]*"', raw)
         if len(hits) == 1:
             return re.sub(r'("Stage":\s*)"[^"]*"', rf'\1"{stage}"', raw, count=1)
@@ -264,12 +308,9 @@ def _set_medicine(value: Any) -> tuple[bool, str]:
         return _user_item_report("MAA", "Info.MedicineNumb", n)
 
     def mutate(raw: str) -> str:
-        # 同 _set_stage：YAML 绝不落入 JSON 正则，避免误改 StaminaPipelineBackup 里的旧备份值
+        # 同 _set_stage：YAML 走 ruamel.yaml 无损回写，绝不误伤 StaminaPipelineBackup 嵌套串
         if masuser.source(_script_config()).suffix != ".json":
-            yhits = re.findall(r"(?m)^[ \t]*MedicineNumb:[ \t]+\d+[ \t]*\r?$", raw)
-            if len(yhits) == 1:
-                return re.sub(r"(?m)^([ \t]*MedicineNumb:[ \t]+)\d+[ \t]*(\r?)$", rf"\g<1>{n}\2", raw, count=1)
-            raise ValueError(f'找到 {len(yhits)} 处 "MedicineNumb"，预期恰好 1 处')
+            return _yaml_set_unique_scalar(raw, "MedicineNumb", n)
         hits = re.findall(r'"MedicineNumb":\s*\d+', raw)
         if len(hits) == 1:
             return re.sub(r'("MedicineNumb":\s*)\d+', rf"\g<1>{n}", raw, count=1)
@@ -307,11 +348,9 @@ def _set_wait_time(value: Any) -> tuple[bool, str]:
         return _script_item_via_api(scripts, "MaaEnd", "Game.WaitTime", n)
 
     def mutate(raw: str) -> str:
+        # 同 _set_stage：YAML 走 ruamel.yaml 无损回写，保留原注释/键序/CRLF
         if masuser.source(_script_config()).suffix != ".json":
-            yhits = re.findall(r"(?m)^[ \t]*WaitTime:[ \t]+\d+[ \t]*\r?$", raw)
-            if len(yhits) == 1:
-                return re.sub(r"(?m)^([ \t]*WaitTime:[ \t]+)\d+[ \t]*(\r?)$", rf"\g<1>{n}\2", raw, count=1)
-            raise ValueError(f'找到 {len(yhits)} 处 "WaitTime"，预期恰好 1 处')
+            return _yaml_set_unique_scalar(raw, "WaitTime", n)
         hits = re.findall(r'"WaitTime":\s*\d+', raw)
         if len(hits) == 1:
             return re.sub(r'("WaitTime":\s*)\d+', rf"\g<1>{n}", raw, count=1)

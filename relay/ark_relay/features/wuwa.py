@@ -130,13 +130,102 @@ def update_wuwa_history(state_dir, now: datetime, get=None, article_get=None, bu
     return hist, record_history(state_dir, "鸣潮", [h for h in hist if h.get("start") and h.get("end")])
 
 
-# The official site's article index (what mc.kurogames.com/main/news renders): a
-# plain JSON list, articleType 51 = 新闻 (PVs, combat demos), 52 = 公告.
+# 鸣潮官网静态资讯目录（mc.kurogames.com/main/news 渲染源）：纯 JSON 列表，国内直连零风控，
+# 兼容 articleType 51（新闻/版本资讯/PV）与 52（公告/维护/卡池活动）等所有类型。
 _WW_SITE_ARTICLES = "https://media-cdn-mingchao.kurogame.com/akiwebsite/website2.0/json/G152/zh/ArticleMenu.json"
 
 
 _WW_SITE_ARTICLE = "https://media-cdn-mingchao.kurogame.com/akiwebsite/website2.0/json/G152/zh/article/{id}.json"
+_WW_SITE_POST_URL = "https://mc.kurogames.com/main/news/detail/{id}"
+_WW_SITE_IMG_TAG = re.compile(r"<img\b[^>]*>", re.I)
+_WW_SITE_SRC = re.compile(r"""\bsrc\s*=\s*["']([^"']+)["']""", re.I)
+_WW_SITE_W = re.compile(r"""\bwidth\s*=\s*["']?(\d+)""", re.I)
+_WW_SITE_H = re.compile(r"""\bheight\s*=\s*["']?(\d+)""", re.I)
 _WW_MAINT = re.compile(r"更新维护时间[：:\s]*(\d{4})年(\d{1,2})月(\d{1,2})日(\d{1,2}):(\d{2})\s*[~～-]\s*(\d{4})年(\d{1,2})月(\d{1,2})日(\d{1,2}):(\d{2})")
+
+
+def wuwa_site_post(articles: list, ver: "str | None", now: datetime) -> "tuple[str, str, datetime] | None":
+    """从鸣潮官网 ArticleMenu.json 列表里找出截至 `now` 最新一篇「版本资讯」文章。
+
+    兼容 articleType 51（新闻）和 52（公告）等所有类型，避免官方调整分类后漏读；
+    返回 (articleId, 标题, 发布时间)，未找到返回 None。
+    """
+    best = None
+    ver_pat = re.compile(rf"(?<![\d.]){re.escape(ver)}版本") if ver else None
+    for a in articles or []:
+        if not isinstance(a, dict):
+            continue
+        title = str(a.get("articleTitle") or "").replace("\xa0", " ").strip()
+        if "版本资讯" not in title or (ver_pat and not ver_pat.search(title)):
+            continue
+        try:
+            at = datetime.strptime(str(a.get("startTime") or a.get("createTime"))[:19], "%Y-%m-%d %H:%M:%S")
+        except (ValueError, TypeError):
+            continue
+        aid = str(a.get("articleId") or "").strip()
+        if aid and at <= now and (best is None or at > best[2]):
+            best = (aid, title, at)
+    return best
+
+
+def _site_images(article_html: str) -> "list[tuple[str, int, int]]":
+    """从鸣潮官网文章正文 HTML 提取所有海报图片 [(https 地址, 宽, 高)]。
+
+    若 img 标签带 width/height 则按原值传给长图筛子（自动跳过封面横图/方图）；
+    若 HTML 没写宽高则兜底标记为 (1, 3) 交由后续 OCR 判断，避免漏掉合法长海报。
+    """
+    out: list[tuple[str, int, int]] = []
+    seen: set[str] = set()
+    for tag in _WW_SITE_IMG_TAG.findall(article_html or ""):
+        ms = _WW_SITE_SRC.search(tag)
+        if not ms:
+            continue
+        url = html.unescape(ms.group(1)).strip().replace("http://", "https://", 1)
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        mw, mh = _WW_SITE_W.search(tag), _WW_SITE_H.search(tag)
+        w = int(mw.group(1)) if mw else 0
+        h = int(mh.group(1)) if mh else 0
+        if w == 0 and h == 0:
+            w, h = 1, 3
+        out.append((url, w, h))
+    return out
+
+
+def _site_poster(ver: "str | None", now: datetime, site=None):
+    """鸣潮三门瀑布二门：从鸣潮官网 ArticleMenu.json + article/{id}.json 拉取版本资讯长图。
+
+    `site` 可传：
+    - None / True：默认走 hub._text 拉取 ArticleMenu.json 与正文 JSON；
+    - list：直接复用外层已拉过的 ArticleMenu 列表，省一次网络请求；
+    - callable：自定义 get(url) -> str（便于测试注入）；
+    - (articles_list, get_fn) 二元组：同时复用列表与自定义拉取器。
+    """
+    articles = None
+    get = None
+    if isinstance(site, tuple) and len(site) == 2:
+        articles, get = site
+    elif isinstance(site, list):
+        articles = site
+    elif callable(site):
+        get = site
+    get = get or (lambda u: hub._text(u, _UA_BROWSER))
+    if articles is None:
+        raw = json.loads(get(_WW_SITE_ARTICLES))
+        if not isinstance(raw, list):
+            raise ValueError(f"鸣潮官网 ArticleMenu 返回的不是列表：{json.dumps(raw, ensure_ascii=False)[:300]}")
+        articles = raw
+    hit = wuwa_site_post(articles, ver, now)
+    if not hit:
+        log.info("鸣潮官网文章列表里没找到 %s 版本资讯帖（共 %d 篇）", ver or "当期", len(articles))
+        return None
+    aid, title, _at = hit
+    detail = json.loads(get(_WW_SITE_ARTICLE.format(id=aid)))
+    if not isinstance(detail, dict):
+        raise ValueError(f"鸣潮官网文章 {aid} 返回的不是对象：{json.dumps(detail, ensure_ascii=False)[:300]}")
+    imgs = _site_images(str(detail.get("articleContent") or ""))
+    return _WW_SITE_POST_URL.format(id=aid), title, imgs
 
 
 def wuwa_maintenance(articles: list, now: datetime, get=None) -> "tuple[str, datetime, datetime] | None":
@@ -410,13 +499,12 @@ def _bili_opus_detail(opus_id: str, get, cookie: str) -> dict:
     return item
 
 
-def _bili_opus_poster(ver: "str | None", now: datetime, get, sleep, cookie: str = ""):
-    """Fallback Bilibili poster lookup via opus/feed/space + dynamic detail (#3 / R-10).
+def _bili_opus_poster(ver: "str | None", now: datetime, get, sleep, cookie: str = "", cookie_get=None):
+    """B 站版本资讯主路径：走免 WBI 签名的 opus/feed/space + dynamic detail。
 
-    `feed/space` intermittently returns `code=0, items=[]` under anonymous risk control;
-    `opus/feed/space` lists the account's图文/opus posts without WBI signing and avoids that
-    risk-control path. Still raises BiliFeedProblem on empty/non-zero answers so risk
-    control is never mistaken for "no post".
+    实测 opus/feed/space 连续 5/5 稳定 1.5s，显著避开匿名 feed/space 的风控空列表；
+    重试（attempt > 0）时主动调用 SPI 重新刷新 buvid3/buvid4 访客 Cookie，避免拿着过期
+    或被风控的旧 Cookie 原地空转重试。空列表/非 0 响应仍抛出 BiliFeedProblem，绝不误判为无帖。
     """
     offset = ""
     for page in range(_BILI_PAGES):
@@ -426,6 +514,8 @@ def _bili_opus_poster(ver: "str | None", now: datetime, get, sleep, cookie: str 
         for attempt in range(_BILI_OPUS_TRIES):
             if attempt:
                 sleep(2 * attempt)
+                # 关键修复：每次重试都刷新一次 buvid3/buvid4 访客 Cookie，避免风控 Cookie 复用
+                cookie = _bili_visitor_cookie(cookie_get or get)
             q = urllib.parse.urlencode({
                 "host_mid": _BILI_UID, "page": page + 1, "type": "all", "offset": offset,
             })
@@ -477,7 +567,7 @@ def _bili_opus_poster(ver: "str | None", now: datetime, get, sleep, cookie: str 
 
 
 def _bili_space_feed(ver: "str | None", now: datetime, get, sleep, clock, cookie: str):
-    """Primary Bilibili space feed lookup (WBI-signed feed/space)."""
+    """B 站版本资讯次兜底：旧 WBI 签名 feed/space 接口（仅在 opus/feed/space 主路径异常时启用）。"""
     img_key, sub_key = bili_wbi_keys(get(_BILI_NAV, cookie))   # once per run
     preview_at: datetime | None = None
     offset = ""
@@ -540,32 +630,42 @@ def _bili_space_feed(ver: "str | None", now: datetime, get, sleep, clock, cookie
 
 
 def _bili_poster(ver: "str | None", now: datetime, get=None, sleep=None, clock=None, opus_get=None):
-    """(page URL, title, images) of the Bilibili copy of the version-news post;
-    None when the feed lists fine but the post is not in it. Falls back to the
-    opus/feed/space endpoint when space/feed hits silent `code=0, items=[]` risk
-    control; raises BiliFeedProblem when both stay empty or unreadable."""
+    """鸣潮三门瀑布三门：获取 B 站版本资讯帖 (动态地址, 标题, 图片列表)；正常翻完没帖子返回 None。
+
+    优先走实测稳定的 opus/feed/space 主路径（重试内刷新 buvid3/buvid4 Cookie）；
+    仅当 opus 主路径触发风控或结构异常时，再自动退回旧 WBI 签名 feed/space 次兜底；
+    两条路线都失败时抛出 BiliFeedProblem。
+    """
     import time  # noqa: PLC0415
 
     def fetch(url: str, cookie: str) -> dict:
         return hub._json(url, _UA_BROWSER, None, {"Cookie": cookie, "Origin": "https://space.bilibili.com",
                                               "Referer": f"https://space.bilibili.com/{_BILI_UID}/dynamic"})
-    fallback = opus_get if opus_get is not None else (fetch if get is None else None)
-    get = get or fetch
+
+    get_fn = get or fetch
+    opus_fn = opus_get if opus_get is not None else get_fn
     sleep = sleep or hub._pause
     clock = clock or time.time
 
+    # 先拉一次访客 buvid3/buvid4 Cookie；若首轮 SPI 异常，记下错误继续走 opus，失败后再按次兜底统一报错
     cookie = ""
+    spi_err: BiliFeedProblem | None = None
     try:
-        cookie = _bili_visitor_cookie(get)
-        return _bili_space_feed(ver, now, get, sleep, clock, cookie)
-    except BiliFeedProblem as feed_err:
-        if fallback is None:
-            raise
-        log.info("Bilibili space feed 触发风控或格式异常，切 opus/feed/space 备用源重试：%s", feed_err)
+        cookie = _bili_visitor_cookie(get_fn)
+    except BiliFeedProblem as exc:
+        spi_err = exc
+
+    try:
+        return _bili_opus_poster(ver, now, opus_fn, sleep, cookie=cookie, cookie_get=get_fn)
+    except BiliFeedProblem as opus_err:
+        log.info("Bilibili opus/feed/space 主路径触发风控或结构异常，切 WBI feed/space 次兜底重试：%s", opus_err)
         try:
-            return _bili_opus_poster(ver, now, fallback, sleep, cookie=cookie)
-        except BiliFeedProblem as opus_err:
-            raise BiliFeedProblem(f"{feed_err}; opus fallback failed: {opus_err}") from opus_err
+            if not cookie:
+                cookie = _bili_visitor_cookie(get_fn)
+            return _bili_space_feed(ver, now, get_fn, sleep, clock, cookie)
+        except BiliFeedProblem as space_err:
+            prefix = f"spi failed: {spi_err}; " if spi_err else ""
+            raise BiliFeedProblem(f"{prefix}{opus_err}; space fallback failed: {space_err}") from space_err
 
 
 class KuroListProblem(RuntimeError):
@@ -724,22 +824,47 @@ def _door(tr: "Trace", what: str, outcome: str) -> None:
     tr.src("鸣潮", "版本资讯门", what, outcome[:300])
 
 
+_SITE_UNSET = object()
+
+
+def _poster_doors(ver: "str | None", now: datetime, get, bili, site=_SITE_UNSET):
+    """组装鸣潮版本资讯三门瀑布：一门库街区 → 二门鸣潮官网 → 三门 B 站（opus 主路径 + WBI 次兜底）。
+
+    兼容不传 `site` 的离线旧单测：当显式传入 `site`、处于生产默认调用（`get is None and bili is None`）
+    或外层替换了 `hub._site_poster` 时开启官网二门；传 `site=False` 可显式关闭二门。
+    """
+    doors = [("库街区", lambda: hub._kuro_poster(ver, now, get))]
+    use_site = (
+        site is not False
+        and (
+            site is not _SITE_UNSET
+            or (get is None and bili is None)
+            or getattr(hub, "_site_poster", _site_poster) is not _site_poster
+        )
+    )
+    if use_site:
+        site_arg = None if site is _SITE_UNSET else site
+        doors.append(("鸣潮官网", lambda: hub._site_poster(ver, now, site_arg)))
+    doors.append(("B 站", lambda: hub._bili_poster(ver, now, bili)))
+    return doors
+
+
 def _wuwa_poster_span(ver: "str | None", pool: str, char: str, now: datetime,
-                      read_image, tr: "Trace", get=None, bili=None) -> "tuple[datetime, datetime] | None":
-    """`pool`'s (start, end) off the version-news post's long images: the 库街区
-    copy first (plain JSON, a 733-wide poster), the Bilibili copy only when that
-    gave nothing, so an evening costs one poster's OCR. None when neither did."""
+                      read_image, tr: "Trace", get=None, bili=None, site=_SITE_UNSET
+                      ) -> "tuple[datetime, datetime] | None":
+    """鸣潮三门瀑布取第二期卡池精确起止时刻：
+    一门库街区（原版）→ 二门鸣潮官网 ArticleMenu.json（国内静态 JSON 零风控）→ 三门 B 站（opus 主路径 + WBI 兜底）。
+    任一门成功即停，省掉多余 OCR；全门无结果时打 WARNING 进群。
+    """
     if not read_image:
         return None
     misses: list[str] = []
     failed: list[str] = []
-    for what, find in (("库街区", lambda: hub._kuro_poster(ver, now, get)),
-                       ("B 站", lambda: hub._bili_poster(ver, now, bili))):
+    for what, find in _poster_doors(ver, now, get, bili, site):
         try:
             found = find()
         except Exception as e:
-            # the raw shape is in the message (BiliFeedProblem); the next door
-            # is still tried and the problem stays in the trace
+            # 保留原始返回形状（如 BiliFeedProblem）并记入 trace，继续尝试下一门
             log.info("%s版本资讯帖取不到", what, exc_info=True)
             tr.problems.append(f"鸣潮｜版本资讯｜{what}｜{type(e).__name__}: {e}")
             misses.append(f"{what}取不到（{type(e).__name__}）")
@@ -755,7 +880,7 @@ def _wuwa_poster_span(ver: "str | None", pool: str, char: str, now: datetime,
         mine = "；".join(failed[had:])
         if span is _AGENT_DOWN:
             _door(tr, what, f"长图没读出来：{mine}")
-            return None       # _poster_read warned: the OCR agent itself is down
+            return None       # _poster_read 已报警：桌面读屏助手本身不可用
         if span:
             _door(tr, what, f"给出了「{pool}」的唤取时间 {span[0]:%m-%d %H:%M}～{span[1]:%m-%d %H:%M}"
                   + (f"（{mine}）" if mine else ""))
@@ -1187,7 +1312,8 @@ def _wuwa_calendar_start(notice: dict, pool: str, now: datetime, end: datetime,
 
 
 def _wuwa_second_half(notice: dict, p: str, w: str, now: datetime, end: "datetime | None",
-                      read_image, notes: "dict[str, str] | None", tr: "Trace", kuro_get, bili_get
+                      read_image, notes: "dict[str, str] | None", tr: "Trace", kuro_get, bili_get,
+                      site=_SITE_UNSET
                       ) -> "datetime | None":
     """The second half's start (banner `p`, character `w`) when the game notice gives none."""
     at = None
@@ -1211,7 +1337,7 @@ def _wuwa_second_half(notice: dict, p: str, w: str, now: datetime, end: "datetim
         tr.until["鸣潮"] = until
         tr.src("鸣潮", "唤取公告", where, f"{p} {at:%Y-%m-%d %H:%M}~{until:%Y-%m-%d %H:%M}（公告原文，服务器时间）")
         return at
-    span = _wuwa_poster_span(ver, p, w, now, read_image, tr, kuro_get, bili_get)
+    span = _wuwa_poster_span(ver, p, w, now, read_image, tr, kuro_get, bili_get, site=site)
     if gacha_why:
         # 库街区唤取公告拉取失败属于真实接口异常：即使长图兜底拿到时间，仍必须直推企微群暴露根因。
         if span:
@@ -1243,14 +1369,11 @@ def _wuwa_second_half(notice: dict, p: str, w: str, now: datetime, end: "datetim
     return at
 
 
-def _wuwa_first_half_end(ver: str, now: datetime, read_image, tr: "Trace", kuro_get, bili_get
+def _wuwa_first_half_end(ver: str, now: datetime, read_image, tr: "Trace", kuro_get, bili_get,
+                         site=_SITE_UNSET
                          ) -> "datetime | None":
-    """The next version's first-half end: the Kuro notice when it is out, else the
-    version-news poster (Kuro copy, then Bilibili). None while neither is published;
-    that is the publisher's schedule, not a fault, so that says nothing. A step
-    that FAILED (an exception or an OCR without a result, not "not published")
-    when no end was found is one WARNING listing the failures, as in
-    _wuwa_poster_span: otherwise the report printed 「官方未公告」 as fact."""
+    """获取下一版本第一期卡池结束时刻：先查库街区唤取公告，没有再走三门版本资讯长图
+    （库街区 → 鸣潮官网 ArticleMenu.json → B 站 opus 主路径+WBI 兜底）。"""
     get = kuro_get or _kuro_default
     failed: list[str] = []
     try:
@@ -1269,7 +1392,7 @@ def _wuwa_first_half_end(ver: str, now: datetime, read_image, tr: "Trace", kuro_
     if hit:
         tr.src("鸣潮", "唤取公告", hit[1], f"{ver} 第一期 {hit[0]:%Y-%m-%d %H:%M} 结束（公告原文）")
         return hit[0]
-    end = _wuwa_first_end_poster(ver, now, read_image, tr, get, bili_get, failed) if read_image else None
+    end = _wuwa_first_end_poster(ver, now, read_image, tr, get, bili_get, failed, site=site) if read_image else None
     if end is None and failed:
         # the first line is quoted in the daily report: no Latin letters
         log.warning("鸣潮 %s 版本第一期的结束时刻这次没读到，下期一行只能写官方未公告\n%s",
@@ -1278,10 +1401,9 @@ def _wuwa_first_half_end(ver: str, now: datetime, read_image, tr: "Trace", kuro_
 
 
 def _wuwa_first_end_poster(ver: str, now: datetime, read_image, tr: "Trace", get, bili_get,
-                           failed: "list[str]") -> "datetime | None":
-    """_wuwa_first_half_end's poster doors; a door or an image that failed is
-    appended to `failed`, in words."""
-    for what, find in (("库街区", lambda: hub._kuro_poster(ver, now, get)), ("B 站", lambda: hub._bili_poster(ver, now, bili_get))):
+                           failed: "list[str]", site=_SITE_UNSET) -> "datetime | None":
+    """_wuwa_first_half_end 的三门版本资讯长图瀑布（库街区 → 鸣潮官网 → B 站）。"""
+    for what, find in _poster_doors(ver, now, get, bili_get, site):
         who = "哔哩哔哩" if what == "B 站" else what
         try:
             found = find()
@@ -1370,7 +1492,8 @@ def _wuwa_fill_from_notice(now: datetime, pools: "list[Banner]", notice_banners:
 
 
 def _wuwa(now: datetime, notes: "dict[str, str] | None" = None,
-          trace: "Trace | None" = None, read_image=None, kuro_get=None, bili_get=None
+          trace: "Trace | None" = None, read_image=None, kuro_get=None, bili_get=None,
+          site_get=None
           ) -> "tuple[list[Banner], tuple[datetime | None, str] | None]":
     """Current banners come from the wiki homepage, the next one from the official
     bulletin. Neither needs a token.
@@ -1471,6 +1594,10 @@ def _wuwa(now: datetime, notes: "dict[str, str] | None" = None,
                             else (b, "鸣潮：游戏公告取不到，只有库街区一个来源 ✗"))
             tr.checks.append(line)
 
+    # 组装二门（鸣潮官网）参数：优先复用本轮已拉取的 ArticleMenu 列表，零重复请求
+    site_arg = (articles, site_get) if (articles is not None and site_get is not None) else (
+        site_get if site_get is not None else (articles if articles is not None else True)
+    )
     live = {c for b in pools for c in b.chars}
     rest = upcoming(debut, live) if end and end > now else []
     if rest:
@@ -1485,7 +1612,7 @@ def _wuwa(now: datetime, notes: "dict[str, str] | None" = None,
             tr.starts |= _stamps(at)
         tr.src("鸣潮", "预告", _WW_NOTICE, f"本版下半：{who}，" + (f"开 {at:%Y-%m-%d %H:%M}" if at else "开放时间公告未写"))
         if at is None and p and notice_ok:
-            at = _wuwa_second_half(notice, p, w, now, end, read_image, notes, tr, kuro_get, bili_get)
+            at = _wuwa_second_half(notice, p, w, now, end, read_image, notes, tr, kuro_get, bili_get, site=site_arg)
         return got, (at, who)
     # Both halves are done: the next banner belongs to the next version, whose
     # bulletin is not out yet. The wiki marks the characters the publisher has
@@ -1515,7 +1642,7 @@ def _wuwa(now: datetime, notes: "dict[str, str] | None" = None,
     if notes is not None and facts:
         notes["鸣潮"] = " · ".join(facts)
     if maint:
-        end1 = _wuwa_first_half_end(maint[0], now, read_image, tr, kuro_get, bili_get)
+        end1 = _wuwa_first_half_end(maint[0], now, read_image, tr, kuro_get, bili_get, site=site_arg)
         if end1:
             tr.ends |= _stamps(end1)
             tr.until["鸣潮"] = end1

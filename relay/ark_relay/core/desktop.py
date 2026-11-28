@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from contextlib import contextmanager
 import asyncio
 import hashlib
 import json
@@ -80,7 +81,109 @@ log = logging.getLogger("ark.desktop")
 
 # PowerShell 7 默认安装路径（零 PowerShell 5.1 回退；Windows 侧优先从注册表动态取最高版本）
 PWSH = Path(r"C:\Program Files\PowerShell\7\pwsh.exe")
+# Windows 全局跨进程互斥体名：统一串行化桌面读屏/点击/截图/启动器/亮屏，防止多进程互相抢前台焦点
+DESKTOP_MUTEX_NAME = r"Global\ArkRelayDesktopMutex"
+_WAIT_OBJECT_0 = 0x00000000
+_WAIT_ABANDONED = 0x00000080
+_WAIT_TIMEOUT = 0x00000102
+_ERROR_ACCESS_DENIED = 5
+_SYNCHRONIZE = 0x00100000
 _RUN_LOCK = threading.Lock()
+_MUTEX_TL = threading.local()
+# 测试可替换此钩子模拟 Windows kernel32 命名互斥体行为
+_WIN_MUTEX_BACKEND = None
+
+
+def _win_kernel32():
+    """返回绑定好原型声明的 kernel32 句柄（支持单测注入桩后端）。"""
+    if _WIN_MUTEX_BACKEND is not None:
+        return _WIN_MUTEX_BACKEND
+    import ctypes  # noqa: PLC0415
+    from ctypes import wintypes  # noqa: PLC0415
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.CreateMutexW.restype = wintypes.HANDLE
+    k32.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.OpenMutexW.restype = wintypes.HANDLE
+    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k32.WaitForSingleObject.restype = wintypes.DWORD
+    k32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+    k32.ReleaseMutex.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    return k32
+
+
+def _win_mutex_acquire(name: str, timeout: float) -> int:
+    """在 Windows 上创建或打开跨进程命名互斥体并等待持有，超时抛 TimeoutError。"""
+    import ctypes  # noqa: PLC0415
+
+    k32 = _win_kernel32()
+    handle = k32.CreateMutexW(None, False, name)
+    if not handle:
+        err = ctypes.get_last_error() if _WIN_MUTEX_BACKEND is None else getattr(k32, "last_error", 0)
+        if err == _ERROR_ACCESS_DENIED:
+            handle = k32.OpenMutexW(_SYNCHRONIZE, False, name)
+        if not handle:
+            raise OSError(f"无法创建或打开全局桌面互斥体 {name}（错误码 {err}）")
+    ms = int(max(0.0, float(timeout)) * 1000)
+    res = k32.WaitForSingleObject(handle, ms)
+    if res in (_WAIT_OBJECT_0, _WAIT_ABANDONED):
+        if res == _WAIT_ABANDONED:
+            log.info("桌面互斥体：上次持有进程异常退出，已安全接管 %s", name)
+        return handle
+    k32.CloseHandle(handle)
+    if res == _WAIT_TIMEOUT:
+        raise TimeoutError(f"等待全局桌面互斥体 {name} 超时（{timeout:.1f} 秒）")
+    raise OSError(f"等待全局桌面互斥体 {name} 失败（返回值 0x{res:X}）")
+
+
+def _win_mutex_release(handle: int) -> None:
+    """释放并关闭 Windows 命名互斥体句柄。"""
+    if not handle:
+        return
+    try:
+        k32 = _win_kernel32()
+        k32.ReleaseMutex(handle)
+        k32.CloseHandle(handle)
+    except Exception:
+        log.debug("释放全局桌面互斥体句柄失败", exc_info=True)
+
+
+@contextmanager
+def desktop_mutex(timeout: float = 90.0, *, name: str = DESKTOP_MUTEX_NAME):
+    """全局跨进程桌面互斥体（同线程可重入，跨线程与跨进程严格串行）。
+
+    - Windows 生产环境：先取进程内互斥锁，再持 Win32 命名互斥体 Global\\ArkRelayDesktopMutex；
+    - 非 Windows（macOS/Linux 单测环境）：自动降级为进程内互斥锁并严格支持 timeout 超时。
+    """
+    depth = getattr(_MUTEX_TL, "depth", 0)
+    if depth > 0:
+        _MUTEX_TL.depth = depth + 1
+        try:
+            yield
+        finally:
+            _MUTEX_TL.depth = depth
+        return
+
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    if not _RUN_LOCK.acquire(timeout=max(0.0, float(timeout))):
+        raise TimeoutError(f"等待桌面互斥锁超时（{timeout:.1f} 秒）")
+    win_handle = 0
+    try:
+        if IS_WINDOWS or _WIN_MUTEX_BACKEND is not None:
+            left = max(0.0, deadline - time.monotonic())
+            win_handle = _win_mutex_acquire(name, left)
+        _MUTEX_TL.depth = 1
+        try:
+            yield
+        finally:
+            _MUTEX_TL.depth = 0
+    finally:
+        if win_handle:
+            _win_mutex_release(win_handle)
+        _RUN_LOCK.release()
 
 
 def _semver_key(raw: str) -> tuple[int, ...]:
@@ -734,8 +837,13 @@ class Desktop:
 
     def run(self, actions: list[dict], focus: str | None = None,
             timeout: float | None = None, *, warn_error: bool = True) -> dict:
-        with _RUN_LOCK:
-            data = self._run(actions, focus, timeout, warn_error=warn_error)
+        wait_s = float(timeout or self.timeout)
+        try:
+            with desktop_mutex(timeout=wait_s):
+                data = self._run(actions, focus, timeout, warn_error=warn_error)
+        except TimeoutError as exc:
+            (log.warning if warn_error else log.info)("桌面助手等待全局互斥体超时：%s", exc)
+            data = {"ok": False, "log": [f"互斥体超时：{exc}"], "ocr": [], "shot": ""}
         try:
             self._remember(actions, focus, data)
         except Exception:  # the trace is evidence only; never breaks a run
@@ -861,6 +969,199 @@ class Desktop:
             log.warning("桌面点击：没找到 %s 的窗口，不点 (%d, %d)", focus, x, y)
             return False
         return bool(data.get("ok")) and bool(data.get("clicked"))
+
+    def click_uia(self, text: "str | tuple[str, ...] | list[str]",
+                  focus: str | None = None, *, timeout: float = 5.0,
+                  uia=None) -> bool:
+        """优先通过 Windows UIAutomation 控件树查找并点击目标按钮，找不到时安全返回 False 交由 OCR 兜底。
+
+        全程持全局桌面互斥体 Global\\ArkRelayDesktopMutex；绝不越窗误点，且两字短词强制整名相等。
+        """
+        wants = [text] if isinstance(text, str) else list(text)
+        label = " / ".join(str(w) for w in wants)
+        try:
+            with desktop_mutex(timeout=max(float(timeout), 15.0)):
+                ok, detail = uia_click_button(focus, wants, timeout=timeout, uia=uia)
+        except TimeoutError as exc:
+            ok, detail = False, f"等待全局桌面互斥体超时：{exc}"
+        except Exception as exc:  # noqa: BLE001 - UIA 异常绝不中断流程，安全回退 OCR
+            ok, detail = False, f"UIA 异常：{type(exc).__name__}: {exc}"
+        try:
+            self.note(what="uia", focus=focus, text=label, ok=ok, detail=detail)
+        except Exception:
+            log.debug("桌面 UIA 这一次没记进核对记录", exc_info=True)
+        if ok:
+            log.info("桌面 UIA 点击成功（窗口 %s，目标「%s」）：%s", focus or "前台", label, detail)
+        else:
+            log.info("桌面 UIA 未命中（窗口 %s，目标「%s」）：%s，将回退 OCR", focus or "前台", label, detail)
+        return ok
+
+
+_UIA_TYPE_PRIORITY = {
+    "ButtonControl": 0,
+    "HyperlinkControl": 1,
+    "MenuItemControl": 2,
+    "ListItemControl": 3,
+    "CustomControl": 4,
+    "TextControl": 5,
+}
+_UIA_MAX_NODES = 500
+
+
+def _uia_find_window(uia, focus: str | None):
+    """在 UIA 顶层窗口里按 focus（'title:标题子串' 或进程名）定位唯一目标窗口，找不到返回 None。"""
+    root = uia.GetRootControl()
+    if not focus:
+        get_fg = getattr(uia, "GetForegroundControl", None)
+        return get_fg() if callable(get_fg) else root
+    children = list(root.GetChildren() or [])
+    if focus.startswith("title:"):
+        want = focus[6:]
+        for w in children:
+            if want in str(getattr(w, "Name", "") or ""):
+                return w
+        return None
+    # 按进程名定位：先用 Batch 3A 原生 winproc 拿 PID 集合，避免扫错别的窗口
+    exe_name = focus if focus.lower().endswith(".exe") else f"{focus}.exe"
+    pids: set[int] = set()
+    try:
+        state, infos = winproc.find_by_name((exe_name,))
+        if state is winproc.ProcState.RUNNING:
+            pids = {int(p.pid) for p in infos}
+    except Exception:  # noqa: BLE001
+        pids = set()
+    if pids:
+        for w in children:
+            if int(getattr(w, "ProcessId", 0) or 0) in pids:
+                return w
+    # 兜底匹配显式带 ProcessName / Name 的窗口（如测试桩或无 PID 映射场景）
+    low = focus.lower().removesuffix(".exe")
+    for w in children:
+        pname = str(getattr(w, "ProcessName", "") or "").lower().removesuffix(".exe")
+        wname = str(getattr(w, "Name", "") or "").lower()
+        if pname == low or (not pids and low in wname):
+            return w
+    return None
+
+
+def _uia_match_rank(ctrl_name: str, ctrl_type: str, wants: list[str]) -> "tuple[int, int] | None":
+    """评估控件与目标按钮文案的匹配优先级（越小越优）；不匹配返回 None。
+
+    安全规则与 OCR 一致：<=2 字短词（如「确认」「更新」）必须整名完全相等，杜绝误点长标题。
+    """
+    got = ctrl_name.replace(" ", "")
+    if not got:
+        return None
+    type_rank = _UIA_TYPE_PRIORITY.get(ctrl_type, 9)
+    for want in wants:
+        if len(want) <= 2:
+            if got == want:
+                return (0, type_rank)
+        else:
+            if got == want:
+                return (0, type_rank)
+            if want in got:
+                return (1, type_rank)
+    return None
+
+
+def _uia_invoke_or_click(win, ctrl) -> str:
+    """触发 UIA 目标控件：优先无光标偏移的 InvokePattern，不可用时再调 Click(simulateMove=False)。"""
+    for fn_name in ("SetActive", "SetFocus"):
+        fn = getattr(win, fn_name, None)
+        if callable(fn):
+            try:
+                fn()
+                break
+            except Exception:  # noqa: BLE001
+                pass
+    inv_avail = getattr(ctrl, "IsInvokePatternAvailable", None)
+    get_inv = getattr(ctrl, "GetInvokePattern", None)
+    if callable(get_inv):
+        try:
+            can_invoke = bool(inv_avail()) if callable(inv_avail) else True
+            if can_invoke:
+                pat = get_inv()
+                if pat is not None and callable(getattr(pat, "Invoke", None)):
+                    pat.Invoke()
+                    return "InvokePattern"
+        except Exception:  # noqa: BLE001 - InvokePattern 失败时继续尝试 Click
+            pass
+    rect = getattr(ctrl, "BoundingRectangle", None)
+    if rect is not None:
+        w = getattr(rect, "width", None)
+        h = getattr(rect, "height", None)
+        rw = w() if callable(w) else (getattr(rect, "right", 0) - getattr(rect, "left", 0))
+        rh = h() if callable(h) else (getattr(rect, "bottom", 0) - getattr(rect, "top", 0))
+        if rw <= 0 or rh <= 0:
+            raise ValueError("控件无可见边界，拒绝点击")
+    click_fn = getattr(ctrl, "Click", None)
+    if not callable(click_fn):
+        raise RuntimeError("控件既不支持 InvokePattern 也无 Click 方法")
+    try:
+        click_fn(simulateMove=False)
+    except TypeError:
+        click_fn()
+    return "Click"
+
+
+def uia_click_button(focus: str | None, texts: "str | tuple[str, ...] | list[str]", *,
+                     timeout: float = 5.0, uia=None) -> tuple[bool, str]:
+    """基于 uiautomation 控件树在指定窗口内查找并点击按钮，彻底告别斜图 40px OCR 偏移误点。
+
+    返回 (是否成功, 白话详情)；非 Windows、未装 uiautomation、找不到目标窗口或找不到按钮均安全返回 False。
+    """
+    raw_list = [texts] if isinstance(texts, str) else list(texts)
+    wants = [str(t).replace(" ", "") for t in raw_list if str(t).strip()]
+    if not wants:
+        return False, "未指定目标按钮文字"
+    if uia is None:
+        if not IS_WINDOWS:
+            return False, "非 Windows 环境跳过 UIA"
+        try:
+            import uiautomation as uia  # noqa: PLC0415 - Windows 专用可选依赖
+        except ImportError:
+            return False, "本机未安装 uiautomation"
+
+    deadline = time.monotonic() + max(0.2, float(timeout))
+    try:
+        win = _uia_find_window(uia, focus)
+    except Exception as exc:  # noqa: BLE001
+        return False, f"枚举 UIA 窗口失败：{type(exc).__name__}: {exc}"
+    if win is None:
+        return False, f"UIA 没找到 {focus} 的窗口"
+
+    # 广度优先遍历目标窗口内的控件树（上限 500 节点 + 超时截断），优先选 ButtonControl 与精确匹配
+    best: tuple[tuple[int, int], object, str, str] | None = None
+    queue: list = [win]
+    visited = 0
+    while queue and visited < _UIA_MAX_NODES and time.monotonic() < deadline:
+        node = queue.pop(0)
+        visited += 1
+        cname = str(getattr(node, "Name", "") or "")
+        ctype = str(getattr(node, "ControlTypeName", "") or "")
+        enabled = getattr(node, "IsEnabled", True)
+        if enabled is not False:
+            rank = _uia_match_rank(cname, ctype, wants)
+            if rank is not None and (best is None or rank < best[0]):
+                best = (rank, node, cname, ctype)
+                if rank == (0, 0):  # 精确命中的 ButtonControl 直接锁定
+                    break
+        get_children = getattr(node, "GetChildren", None)
+        if callable(get_children):
+            try:
+                queue.extend(get_children() or [])
+            except Exception:  # noqa: BLE001
+                continue
+
+    if best is None:
+        return False, f"窗口内扫描 {visited} 个控件未找到「{'/'.join(wants)}」"
+    _rank, target, cname, ctype = best
+    try:
+        how = _uia_invoke_or_click(win, target)
+    except Exception as exc:  # noqa: BLE001
+        return False, f"命中「{cname}」({ctype}) 但触发失败：{type(exc).__name__}: {exc}"
+    return True, f"命中「{cname}」({ctype}，方式 {how})"
 
 
 def ocr_image_file(path: Path, timeout: float = 15.0) -> "str | None":

@@ -34,6 +34,7 @@ import json
 import logging
 import re
 import time
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
@@ -306,23 +307,29 @@ def render(banners: list[Banner], now: datetime,
         return ""
     return "🎴 卡池（时间为北京时间）\n" + "\n".join(blocks)
 
-def gh_raw(owner: str, repo: str, branch: str, path: str) -> list[str]:
-    """Several routes to the same GitHub file, ordered by speed measured on the
-    game machine.
-    """
-    return [
-        f"https://fastly.jsdelivr.net/gh/{owner}/{repo}@{branch}/{path}",
-        f"https://cdn.jsdelivr.net/gh/{owner}/{repo}@{branch}/{path}",
-        f"https://gh-proxy.com/https://raw.githubusercontent.com/"
-        f"{owner}/{repo}/{branch}/{path}",
-        f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{path}",
-    ]
+# 国内一图流官网入口（彻底清零海外代理与 GitHub 镜像死链，纯国内直连）
+_AK_YITULIU_HOME = "https://ark.yituliu.cn/"
+_EF_YITULIU_PAGE = "https://ef.yituliu.cn/tools/gacha-calculator"
+_EF_YITULIU_HOME = "https://ef.yituliu.cn/"
+_AK_SCHEDULE = [_AK_YITULIU_HOME]
+_EF_YITULIU = [_EF_YITULIU_PAGE, _EF_YITULIU_HOME]
 
+_AK_SCRIPT_RE = re.compile(r"""(?:src|href)\s*=\s*["']([^"']*?/assets/[^"']+\.js(?:\?[^"']*)?)["']""", re.I)
+_EF_NUXT_RE = re.compile(r"""(?:src|href)\s*=\s*["']([^"']*?/_nuxt/[^"']+\.js(?:\?[^"']*)?)["']""", re.I)
+_EF_ROUTE_IMPORT_RE = re.compile(
+    r"""gacha-calculator["'][^;]{0,360}?import\(\s*["']([^"']+\.js)["']""", re.S)
+_EF_REL_IMPORT_RE = re.compile(
+    r"""(?:from\s*|import\(\s*)["'](\./[^"']+\.js)["']""")
 
-_AK_SCHEDULE = gh_raw("Arknights-yituliu", "frontend-v2-plus", "main",
-                      "src/utils/gachaScheduleOptions.js")
-_EF_YITULIU = gh_raw("Arknights-yituliu", "ef-frontend-v1", "main",
-                     "custom/core/gacha/data/pool_info_table.json")
+_AK_KEY_NAME = re.compile(r"""(?:["'])?name(?:["'])?\s*:\s*["']([^"']+)["']""")
+_AK_KEY_START = re.compile(r"""(?:["'])?startDate(?:["'])?\s*:\s*["'](\d{4}-\d{2}-\d{2})["']""")
+_AK_KEY_DISABLED = re.compile(r"""(?:["'])?disabled(?:["'])?\s*:\s*(?:true|!0)(?![\w$])""")
+_AK_KEY_INACCURATE = re.compile(r"""(?:["'])?accuracyFlag(?:["'])?\s*:\s*(?:false|!1)(?![\w$])""")
+
+_EF_KEY_CHAR = re.compile(r"""(?:["'])?character(?:["'])?\s*:\s*["']([^"']+)["']""")
+_EF_KEY_POOL = re.compile(r"""(?:["'])?poolName(?:["'])?\s*:\s*["']([^"']+)["']""")
+_EF_KEY_START = re.compile(r"""(?:["'])?poolStart(?:["'])?\s*:\s*["'](\d{4}[/-]\d{1,2}[/-]\d{1,2}\s+\d{1,2}:\d{2}:\d{2})["']""")
+_EF_KEY_END = re.compile(r"""(?:["'])?poolEnd(?:["'])?\s*:\s*["'](\d{4}[/-]\d{1,2}[/-]\d{1,2}\s+\d{1,2}:\d{2}:\d{2})["']""")
 
 def _json(url: str, ua: str, data: "bytes | None" = None,
           headers: "dict | None" = None, timeout: int = 20) -> dict:
@@ -393,65 +400,225 @@ def _read_once(req, url: str, data: "bytes | None", timeout: int, *,
 
 
 def _first(urls: list[str], ua: str, timeout: int = 12) -> str:
-    """Try each in turn and return the first that works; the last error otherwise."""
+    """按顺序尝试拉取候选地址，返回第一个成功的文本，全部失败则抛出最后一次异常。"""
     err: Exception = RuntimeError("no mirror answered")
     for u in urls:
         try:
             return _text(u, ua, timeout)
         except Exception as e:  # noqa: BLE001
-            log.debug("镜像取不到 %s：%s", u, e)
+            log.debug("候选地址取不到 %s：%s", u, e)
             err = e
     raise err
 
 
+def extract_ak_schedule_urls(page_html: str, base: str = _AK_YITULIU_HOME) -> list[str]:
+    """从方舟一图流首页 HTML 动态提取入口 JS chunk（例如 /assets/main-<hash>.js）。
+
+    优先排列含 main 的入口包，避免硬编码构建 hash，官网发版后自动跟进。
+    """
+    raw = [urllib.parse.urljoin(base, m.group(1)) for m in _AK_SCRIPT_RE.finditer(page_html or "")]
+    seen: set[str] = set()
+    mains: list[str] = []
+    others: list[str] = []
+    for u in raw:
+        if u in seen:
+            continue
+        seen.add(u)
+        if "/main-" in u or "/index-" in u:
+            mains.append(u)
+        else:
+            others.append(u)
+    return mains + others
+
+
 def parse_ak_schedule(js: str) -> "list[tuple[str, datetime, bool]]":
-    """Yituliu's schedule array -> [(banner name, start date, officially announced)],
-    in chronological order.
+    """解析方舟一图流 gachaScheduleOptions -> [(卡池名, 开始日期, 是否已官宣)]（按日期升序）。
+
+    同时兼容原始源码格式（true/false）和 Vite 压缩打包格式（!0/!1、单/双引号、有无引号键名）。
     """
     out: "list[tuple[str, datetime, bool]]" = []
+    seen: set[tuple[str, datetime]] = set()
     for m in re.finditer(r"\{([^{}]*)\}", js or ""):
         blk = m.group(1)
-        name = re.search(r'name:\s*"([^"]+)"', blk)
-        start = re.search(r'startDate:\s*"(\d{4}-\d\d-\d\d)"', blk)
-        if not name or not start or re.search(r"disabled:\s*true", blk):
+        name = _AK_KEY_NAME.search(blk)
+        start = _AK_KEY_START.search(blk)
+        if not name or not start or _AK_KEY_DISABLED.search(blk):
             continue
-        out.append((name.group(1),
-                    datetime.strptime(start.group(1), "%Y-%m-%d"),
-                    not re.search(r"accuracyFlag:\s*false", blk)))
+        try:
+            dt = datetime.strptime(start.group(1), "%Y-%m-%d")
+        except ValueError:
+            continue
+        key = (name.group(1), dt)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((name.group(1), dt, not _AK_KEY_INACCURATE.search(blk)))
     out.sort(key=lambda x: x[1])
     return out
 
 
-def parse_ef_yituliu(rows: list) -> "list[tuple[str, str, datetime, datetime]]":
-    """Yituliu's Endfield pool table -> [(character, banner name, start, end)]."""
-    out = []
+def _fetch_ak_schedule(get=None) -> "tuple[str, list[tuple[str, datetime, bool]]]":
+    """直连国内方舟一图流官网 https://ark.yituliu.cn/ 动态抓取入口 JS 并解析排期。"""
+    fetch = get or (lambda u: _text(u, _UA_BROWSER, timeout=15))
+    page = fetch(_AK_YITULIU_HOME)
+    direct = parse_ak_schedule(page)
+    if direct:
+        return _AK_YITULIU_HOME, direct
+    chunks = extract_ak_schedule_urls(page, _AK_YITULIU_HOME)
+    last_err: Exception | None = None
+    for chunk_url in chunks[:8]:
+        try:
+            js = fetch(chunk_url)
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            continue
+        rows = parse_ak_schedule(js)
+        if rows:
+            return chunk_url, rows
+    if last_err is not None:
+        raise last_err
+    raise ValueError(f"方舟一图流官网未解析出排期数据（已检查 {len(chunks[:8])} 个 JS 包）")
+
+
+def _parse_ef_clock(text: str) -> datetime:
+    s = str(text or "").strip().replace("-", "/")
+    return datetime.strptime(s, "%Y/%m/%d %H:%M:%S")
+
+
+def parse_ef_yituliu(rows) -> "list[tuple[str, str, datetime, datetime]]":
+    """解析终末地一图流 pool_info_table -> [(干员名, 卡池名, 开始时刻, 结束时刻)]。
+
+    兼容两类输入：
+    1. 已解析的 list[dict]（保留既有单测与结构化调用兼容）；
+    2. 字符串形式的 JSON 数组或 Nuxt/Vite 压缩 JS chunk（含 poolName/character/poolStart/poolEnd）。
+    """
+    out: "list[tuple[str, str, datetime, datetime]]" = []
+    seen: set[tuple[str, str, datetime, datetime]] = set()
+    if isinstance(rows, str):
+        raw = rows.strip()
+        if raw.startswith("["):
+            try:
+                rows = json.loads(raw)
+            except ValueError:
+                pass
+    if isinstance(rows, str):
+        for m in re.finditer(r"\{([^{}]*)\}", rows):
+            blk = m.group(1)
+            ch, pl = _EF_KEY_CHAR.search(blk), _EF_KEY_POOL.search(blk)
+            st, en = _EF_KEY_START.search(blk), _EF_KEY_END.search(blk)
+            if not (ch and pl and st and en):
+                continue
+            try:
+                item = (ch.group(1), pl.group(1), _parse_ef_clock(st.group(1)), _parse_ef_clock(en.group(1)))
+            except ValueError:
+                continue
+            if item not in seen:
+                seen.add(item)
+                out.append(item)
+        return sorted(out, key=lambda x: x[2])
     for r in rows or []:
         try:
-            out.append((str(r["character"]), str(r["poolName"]),
-                        datetime.strptime(r["poolStart"], "%Y/%m/%d %H:%M:%S"),
-                        datetime.strptime(r["poolEnd"], "%Y/%m/%d %H:%M:%S")))
+            item = (str(r["character"]), str(r["poolName"]),
+                    _parse_ef_clock(r["poolStart"]), _parse_ef_clock(r["poolEnd"]))
         except (KeyError, TypeError, ValueError):
             continue
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
     return sorted(out, key=lambda x: x[2])
 
 
+def extract_ef_nuxt_chunks(page_html: str, base: str = _EF_YITULIU_PAGE) -> list[str]:
+    """从终末地一图流页面 HTML 提取 Nuxt 入口 JS chunk 列表（/_nuxt/<hash>.js）。"""
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in _EF_NUXT_RE.finditer(page_html or ""):
+        u = urllib.parse.urljoin(base, m.group(1))
+        if u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out
+
+
+def extract_ef_gacha_chunks(js_text: str, js_url: str) -> list[str]:
+    """从 Nuxt 入口 JS 或抽卡计算器路由 chunk 提取下游数据 chunk 地址。"""
+    out: list[str] = []
+    seen: set[str] = set()
+    # 优先匹配 /tools/gacha-calculator 路由指向的页面组件 chunk
+    for m in _EF_ROUTE_IMPORT_RE.finditer(js_text or ""):
+        u = urllib.parse.urljoin(js_url, m.group(1))
+        if u not in seen:
+            seen.add(u)
+            out.append(u)
+    # 若本身就是路由组件 chunk（没有路由表），顺着同目录静态/动态 ./xxx.js 依赖找数据表
+    if not out:
+        for m in _EF_REL_IMPORT_RE.finditer(js_text or ""):
+            u = urllib.parse.urljoin(js_url, m.group(1))
+            if u not in seen:
+                seen.add(u)
+                out.append(u)
+    return out
+
+
+def _fetch_ef_yituliu(get=None) -> "tuple[str, list[tuple[str, str, datetime, datetime]]]":
+    """直连国内终末地一图流官网 https://ef.yituliu.cn/ 动态解析 Nuxt chunk 里的 pool_info_table。"""
+    fetch = get or (lambda u: _text(u, _UA_BROWSER, timeout=15))
+    page_url, page = "", ""
+    last_err: Exception | None = None
+    for candidate in _EF_YITULIU:
+        try:
+            page = fetch(candidate)
+            page_url = candidate
+            break
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+    if not page_url:
+        raise last_err or RuntimeError("终末地一图流官网打不开")
+
+    direct = parse_ef_yituliu(page)
+    if direct:
+        return page_url, direct
+
+    # 按入口 HTML -> Nuxt 入口 chunk -> gacha-calculator 路由 chunk -> 数据 chunk（最多 2 跳、12 个包）查找
+    queue: list[tuple[str, int]] = [(u, 0) for u in extract_ef_nuxt_chunks(page, page_url)]
+    visited: set[str] = set()
+    budget = 12
+    while queue and budget > 0:
+        chunk_url, depth = queue.pop(0)
+        if chunk_url in visited:
+            continue
+        visited.add(chunk_url)
+        budget -= 1
+        try:
+            js = fetch(chunk_url)
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            continue
+        rows = parse_ef_yituliu(js)
+        if rows:
+            return chunk_url, rows
+        if depth < 2:
+            for nxt in extract_ef_gacha_chunks(js, chunk_url):
+                if nxt not in visited:
+                    queue.append((nxt, depth + 1))
+    if last_err is not None and not visited:
+        raise last_err
+    raise ValueError(f"终末地一图流官网未解析出 pool_info_table（已检查 {len(visited)} 个 Nuxt 包）")
+
+
 def _yituliu_future(game: str, now: datetime, tr: "Trace") -> "list[tuple[str, datetime, bool]]":
-    """Read the game's Yituliu table and record what it has from now on, in the
-    trace only. [(name, start, officially announced)]; [] when unreadable (it is
-    not an official source, so its absence never makes a game 「没读到」).
-    """
+    """直连国内一图流官网读取未来排期并记入 trace（仅作辅助参考，取不到不影响日报主流程）。"""
     try:
         if game == "明日方舟":
-            url = _AK_SCHEDULE
-            fut = [x for x in parse_ak_schedule(_first(url, _UA_BROWSER)) if x[1] > now]
+            src_url, rows = _fetch_ak_schedule()
+            fut = [x for x in rows if x[1] > now]
         else:
-            url = _EF_YITULIU
-            fut = [(f"{c}「{p}」", st, False)
-                   for c, p, st, _en in parse_ef_yituliu(json.loads(_first(url, _UA_BROWSER))) if st > now]
+            src_url, rows = _fetch_ef_yituliu()
+            fut = [(f"{c}「{p}」", st, False) for c, p, st, _en in rows if st > now]
     except Exception:
         log.warning("%s一图流取不到", game, exc_info=True)
         return []
-    tr.src(game, "一图流", url[0], "今后条目：" + ("、".join(
+    tr.src(game, "一图流", src_url, "今后条目：" + ("、".join(
         f"{n} {st:%Y-%m-%d}（{'已官宣' if ok else '一图流预测，不写'}）" for n, st, ok in fut) or "无"))
     return fut
 _AK_NEWS_ITEM = re.compile(r'\\"cid\\":\\"(\d+)\\",\\"tab\\":\\"\w+\\",\\"sticky\\":(?:true|false),\\"title\\":\\"([^"\\]+)\\",\\"author\\":\\"[^"\\]*\\",\\"displayTime\\":(\d+)')
@@ -892,7 +1059,7 @@ def group_notice(due: "list[tuple[str, datetime, str]]") -> "tuple[str, str]":
 from ark_relay.features.arknights import _AK_NEWS, _AK_NEWS_API, ak_news_pages, _AK_PAGES, _AK_POST, ak_post_text, _ak_posted, _ak_prts_rows, ak_rarity, AkPast, AkSection, _arknights, arknights_banner_posts, arknights_comm_lead, arknights_history, parse_ak_post, parse_arknights, parse_arknights_html, _PRTS, _PRTS_PAGE, _rarity_cache, six_star_only, update_arknights_history  # noqa: E402
 from ark_relay.features.endfield import ef_banner_posts, _ef_brief_time, _EF_BRIEFING, ef_briefing_banners, ef_briefing_fetch, ef_briefing_next, _EF_BRIEFING_JS, _EF_BULLETIN, _EF_CMS_LIST, _EF_CMS_POST, ef_cms_posts, _EF_NEWS, ef_next_banner, ef_next_from_rows, ef_official_pools, _EF_SPAN, _endfield, endfield_history, endfield_next_from_briefing, endfield_next_from_news, endfield_pool_ends, endfield_pools_from_notice, parse_endfield, parse_endfield_notice, update_endfield_history  # noqa: E402
 from ark_relay.features.wuwa import parse_wuwa, parse_wuwa_calendar, parse_wuwa_notice_banners, parse_wuwa_preview, _wuwa, wuwa_calendar_image, _wuwa_calendar_start, _wuwa_first_half_end, _wuwa_second_half, wuwa_teased, _WW_NOTICE  # noqa: E402
-from ark_relay.features.wuwa import _bili_poster, bili_shape, bili_sign, _BILI_TRIES, bili_wbi_keys, BiliFeedProblem, image_reader, _kuro_poster, KuroListProblem, ocr_strips, parse_wuwa_poster, parse_wuwa_poster_first_end, strip_plan, wuwa_bili_post, wuwa_first_half_notice_end, wuwa_gacha_notice, wuwa_news_post, _wuwa_poster_span  # noqa: E402
+from ark_relay.features.wuwa import _bili_opus_poster, _bili_poster, _bili_space_feed, bili_shape, bili_sign, _BILI_TRIES, bili_wbi_keys, BiliFeedProblem, image_reader, _kuro_poster, KuroListProblem, ocr_strips, parse_wuwa_poster, parse_wuwa_poster_first_end, _site_poster, strip_plan, wuwa_bili_post, wuwa_first_half_notice_end, wuwa_gacha_notice, wuwa_news_post, _wuwa_poster_span, wuwa_site_post  # noqa: E402
 from ark_relay.features.wuwa import update_wuwa_history, wuwa_history, wuwa_maint_notice, wuwa_maint_window, wuwa_maintenance, _WW_SITE_ARTICLE, _WW_SITE_ARTICLES  # noqa: E402
 
 __all__ = [
@@ -904,7 +1071,8 @@ __all__ = [
     "debut_only", "ef_banner_posts", "ef_briefing_banners", "ef_briefing_fetch", "ef_briefing_next",
     "ef_cms_posts", "ef_next_banner", "ef_next_from_rows", "ef_official_pools",
     "endfield_history", "endfield_next_from_briefing", "endfield_next_from_news",
-    "endfield_pool_ends", "endfield_pools_from_notice", "gate_preview", "gh_raw",
+    "endfield_pool_ends", "endfield_pools_from_notice", "extract_ak_schedule_urls",
+    "extract_ef_gacha_chunks", "extract_ef_nuxt_chunks", "gate_preview",
     "group_notice", "image_reader", "log", "newest_version", "ocr_strips",
     "official_fill", "opening_tomorrow", "parse_ak_post", "parse_ak_schedule", "parse_arknights",
     "parse_arknights_html", "parse_ef_yituliu", "parse_endfield",
@@ -915,13 +1083,14 @@ __all__ = [
     "update_endfield_history", "update_history", "update_wuwa_history",
     "wuwa_bili_post", "wuwa_calendar_image", "wuwa_first_half_notice_end",
     "wuwa_gacha_notice", "wuwa_history", "wuwa_maint_notice", "wuwa_maint_window",
-    "wuwa_maintenance", "wuwa_news_post", "wuwa_teased",
+    "wuwa_maintenance", "wuwa_news_post", "wuwa_site_post", "wuwa_teased",
     # Private names listed because tests and scripts read or replace them as banners.X.
     "_AK_NEWS", "_AK_NEWS_API", "_AK_PAGES", "_AK_POST", "_BILI_TRIES", "_EF_BRIEFING",
     "_EF_BRIEFING_JS", "_EF_BULLETIN", "_EF_CMS_LIST", "_EF_CMS_POST", "_EF_NEWS",
     "_EF_SPAN", "_PRTS", "_PRTS_PAGE", "_WW_NOTICE", "_WW_SITE_ARTICLE",
-    "_WW_SITE_ARTICLES", "_ak_posted", "_ak_prts_rows", "_arknights", "_bili_poster",
-    "_ef_brief_time", "_endfield", "_kuro_poster", "_rarity_cache", "_wuwa",
+    "_WW_SITE_ARTICLES", "_ak_posted", "_ak_prts_rows", "_arknights", "_bili_opus_poster",
+    "_bili_poster", "_bili_space_feed", "_ef_brief_time", "_endfield", "_fetch_ak_schedule",
+    "_fetch_ef_yituliu", "_kuro_poster", "_rarity_cache", "_site_poster", "_wuwa",
     "_wuwa_calendar_start", "_wuwa_first_half_end", "_wuwa_poster_span",
     "_wuwa_second_half",
 ]

@@ -28,7 +28,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from ark_relay.core import texts, winproc
-from ark_relay.core.config import SERVER_TZ, atomic_write_text, both_clocks
+from ark_relay.core.config import SERVER_TZ, both_clocks
 
 # The module logger, so tests can capture it as <module>.log (scripts/mac/lib/loggernames.py).
 log = logging.getLogger("ark.service")
@@ -630,57 +630,21 @@ def _stage_backfill_manual_stops(engine, log) -> None:
 
 
 def _stage_evidence_sources(cfg, notifier, log) -> None:
-    """Compare the pinned upstream export sources with their default branches; say so if they moved.
+    """开机证据维护步骤：仅清理超过 30 天的本地证据目录，不再在游戏机开机路径联网拉取上游源码。
 
-    The evidence bundles copy three upstream functions (evidence.py). If any
-    of those files changes upstream, the copy may no longer match what the
-    project's own button produces - and nobody would know. So every boot
-    fetches the current file (jsDelivr, reachable from the machine) and
-    compares hashes. Unreachable is only logged: that is the CDN, not a change.
+    上游导出源码核对（evidence.check_sources）属于开发期校验，会请求海外 CDN（最高阻塞 30s），
+    已迁出游戏机开机路径，只保留本机离线清理，绝不阻塞开机或拖慢队列。
     """
+    _ = notifier  # 保留参数签名兼容 service.py 开机调用链
     try:
         from ark_relay.features import evidence  # noqa: PLC0415
-        from ark_relay.core import texts  # noqa: PLC0415
-        changed, unreachable = evidence.check_sources()
-        # One upstream change is one notice. Every boot compared again and
-        # re-sent the same change until somebody re-pinned. Remember what was
-        # announced, by the upstream text's fingerprint; a further upstream
-        # change to the same file has a new fingerprint and is sent again.
-        import json  # noqa: PLC0415
-        seen_file = Path(cfg.state_dir) / "evidence-source-notified.json"
-        try:
-            told = json.loads(seen_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            told = {}
-        new = [n for n in changed if told.get(n) != evidence.LAST_SEEN.get(n)]
-        if changed:
-            log.warning("上游导出代码变了：%s%s", "、".join(changed),
-                        "" if new else "（都已报过，不再重发）")
-        if new:
-            # Our work, not his: a red item in the technical log, which the sessions read
-            # (scripts/mac/techlog.py red), instead of a Server酱 notice to him. The
-            # WARNING above still goes to the group every boot until it is re-pinned.
-            from datetime import datetime as _dt  # noqa: PLC0415
-            from ark_relay.core import statestore as techlog  # noqa: PLC0415
-            techlog.add_red(_dt.now(tz=SERVER_TZ).strftime("%Y-%m-%d"), "上游导出代码变了",
-                            [f"{texts.EVIDENCE_SOURCE_CHANGED}：{texts.evidence_source_changed_body(new)}"],
-                            state_dir=cfg.state_dir)
-            told.update({n: evidence.LAST_SEEN.get(n) for n in new})
-            try:
-                atomic_write_text(seen_file, json.dumps(told, ensure_ascii=False))
-            except OSError:
-                log.exception("记不下已报过的上游变化，下次开机可能重报")
-        elif unreachable:
-            # Compared again on the next boot (this stage runs on every boot).
-            log.info("上游导出代码核对：%d 个文件这次拉不到，下次开机再比（%s）", len(unreachable),
-                     "；".join(f"{n}：{evidence.LAST_ERRORS.get(n, '原因没记下')}" for n in unreachable))
-        else:
-            log.info("上游导出代码核对：三处都和登记的一致")
         n = evidence.prune(cfg.state_dir)
         if n:
-            log.info("清掉 %d 个超过 30 天的本地证据目录", n)
-    except Exception:  # a check must never stop the boot
-        log.exception("核对上游导出代码时出错")
+            log.info("开机清理：清掉 %d 个超过 30 天的本地证据目录", n)
+        else:
+            log.info("开机清理：已跳过上游源码外网核对（仅执行本地过期证据清理，无过期目录）")
+    except Exception:  # 清理异常绝不能阻断开机流程
+        log.exception("开机清理过期本地证据目录时出错")
 
 
 def _stage_announce_update(notifier, log, state_dir: Path) -> None:

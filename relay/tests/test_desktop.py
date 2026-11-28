@@ -1698,5 +1698,275 @@ def _part_selfupdate_exit():
         raise SystemExit(1 if fails else 0)
 
 
+def _part_c2_desktop_mutex_and_uia():
+    """C2 专项验收：Global\\ArkRelayDesktopMutex 防并发 + uiautomation 控件树点击。"""
+    import threading
+    import time
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from ark_relay.core import desktop as D
+
+    print("[1. Global\\ArkRelayDesktopMutex：跨线程严格串行、超时抛 TimeoutError、同线程可重入]")
+    check("全局互斥体名符合约定", D.DESKTOP_MUTEX_NAME, r"Global\ArkRelayDesktopMutex")
+
+    events: list[tuple[str, float]] = []
+    entered_a = threading.Event()
+    release_a = threading.Event()
+
+    def worker_a():
+        with D.desktop_mutex(timeout=5.0):
+            events.append(("A_in", time.monotonic()))
+            entered_a.set()
+            # 同线程重入不得死锁
+            with D.desktop_mutex(timeout=0.1):
+                events.append(("A_reenter", time.monotonic()))
+            release_a.wait(timeout=2.0)
+            events.append(("A_out", time.monotonic()))
+
+    def worker_b():
+        entered_a.wait(timeout=2.0)
+        with D.desktop_mutex(timeout=5.0):
+            events.append(("B_in", time.monotonic()))
+            events.append(("B_out", time.monotonic()))
+
+    ta = threading.Thread(target=worker_a)
+    tb = threading.Thread(target=worker_b)
+    ta.start()
+    tb.start()
+    entered_a.wait(timeout=2.0)
+    # 线程 A 持锁期间，另一个线程短超时必须立刻报 TimeoutError
+    timeout_hit = [False]
+
+    def worker_c():
+        try:
+            with D.desktop_mutex(timeout=0.05):
+                pass
+        except TimeoutError:
+            timeout_hit[0] = True
+
+    tc = threading.Thread(target=worker_c)
+    tc.start()
+    tc.join(timeout=2.0)
+    release_a.set()
+    ta.join(timeout=2.0)
+    tb.join(timeout=2.0)
+    check("短超时竞争线程触发 TimeoutError", timeout_hit[0], True)
+    check("跨线程严格串行零重叠（A_out 早于 B_in）",
+          [k for k, _t in events], ["A_in", "A_reenter", "A_out", "B_in", "B_out"])
+
+    # 验证 Windows Win32 命名互斥体协议（CreateMutexW -> WaitForSingleObject -> ReleaseMutex -> CloseHandle）
+    # 以及 ERROR_ACCESS_DENIED 退回 OpenMutexW 与 WAIT_ABANDONED 接管
+    win_ops: list = []
+
+    class _FakeKernel32:
+        def __init__(self, *, deny_create=False, wait_rc=0):
+            self.deny_create = deny_create
+            self.wait_rc = wait_rc
+            self.last_error = 5 if deny_create else 0
+
+        def CreateMutexW(self, sec, initial, name):  # noqa: N802
+            win_ops.append(("Create", name))
+            return 0 if self.deny_create else 101
+
+        def OpenMutexW(self, access, inherit, name):  # noqa: N802
+            win_ops.append(("Open", name))
+            return 202
+
+        def WaitForSingleObject(self, handle, ms):  # noqa: N802
+            win_ops.append(("Wait", handle, ms))
+            return self.wait_rc
+
+        def ReleaseMutex(self, handle):  # noqa: N802
+            win_ops.append(("Release", handle))
+            return True
+
+        def CloseHandle(self, handle):  # noqa: N802
+            win_ops.append(("Close", handle))
+            return True
+
+    orig_backend = D._WIN_MUTEX_BACKEND
+    try:
+        D._WIN_MUTEX_BACKEND = _FakeKernel32(deny_create=True, wait_rc=D._WAIT_ABANDONED)
+        with D.desktop_mutex(timeout=2.0):
+            with D.desktop_mutex(timeout=2.0):
+                pass
+        check("Windows 命名互斥体：ERROR_ACCESS_DENIED 自动 OpenMutexW、WAIT_ABANDONED 安全接管且仅加解锁一次",
+              [(op[0], op[1]) for op in win_ops],
+              [("Create", r"Global\ArkRelayDesktopMutex"),
+               ("Open", r"Global\ArkRelayDesktopMutex"),
+               ("Wait", 202),
+               ("Release", 202),
+               ("Close", 202)])
+    finally:
+        D._WIN_MUTEX_BACKEND = orig_backend
+
+    print("\n[2. uiautomation 控件树点击：InvokePattern 优先、两字短词严格相等、找不到目标窗口绝不越窗误点]")
+    invoked: list[str] = []
+    clicked: list[tuple[str, bool]] = []
+
+    class _InvokePat:
+        def __init__(self, label):
+            self.label = label
+
+        def Invoke(self):  # noqa: N802
+            invoked.append(self.label)
+
+    class _Rect:
+        def __init__(self, w=100, h=30):
+            self._w, self._h = w, h
+
+        def width(self):
+            return self._w
+
+        def height(self):
+            return self._h
+
+    class _Ctrl:
+        def __init__(self, name, ctype, children=(), *, invoke=False, click=True, pname="", pid=0):
+            self.Name = name
+            self.ControlTypeName = ctype
+            self._children = list(children)
+            self._invoke = invoke
+            self._click = click
+            self.ProcessName = pname
+            self.ProcessId = pid
+            self.IsEnabled = True
+            self.BoundingRectangle = _Rect()
+
+        def GetChildren(self):  # noqa: N802
+            return list(self._children)
+
+        def IsInvokePatternAvailable(self):  # noqa: N802
+            return self._invoke
+
+        def GetInvokePattern(self):  # noqa: N802
+            return _InvokePat(self.Name) if self._invoke else None
+
+        def Click(self, simulateMove=False):  # noqa: N802
+            if not self._click:
+                raise RuntimeError("no click")
+            clicked.append((self.Name, simulateMove))
+
+    win_games = _Ctrl("鹰角启动器", "WindowControl", pname="Games", children=[
+        _Ctrl("版本更新公告", "TextControl", click=True),
+        _Ctrl("DirectX 11 启动", "ButtonControl", invoke=True),
+        _Ctrl("开始游戏", "ButtonControl", invoke=True),
+        _Ctrl("确认", "ButtonControl", invoke=False, click=True),
+    ])
+    win_other = _Ctrl("记事本", "WindowControl", pname="notepad", children=[
+        _Ctrl("确认", "ButtonControl", invoke=True),
+    ])
+
+    class _FakeUia:
+        @staticmethod
+        def GetRootControl():  # noqa: N802
+            return _Ctrl("Desktop", "PaneControl", children=[win_other, win_games])
+
+    desk = D.Desktop(tmpdir("c2-uia-"))
+    check("InvokePattern 优先命中「开始游戏」，不误点 DX11 且不移动鼠标",
+          (desk.click_uia("开始游戏", focus="Games", uia=_FakeUia), invoked, clicked),
+          (True, ["开始游戏"], []))
+    check("两字短词「更新」严格整名相等，绝不误点「版本更新公告」",
+          desk.click_uia("更新", focus="Games", uia=_FakeUia), False)
+    check("无 InvokePattern 的「确认」退回 Click(simulateMove=False) 命中 Games 窗口而非记事本",
+          (desk.click_uia("确认", focus="Games", uia=_FakeUia), invoked, clicked),
+          (True, ["开始游戏"], [("确认", False)]))
+    check("找不到目标窗口时拒绝点击其他窗口",
+          desk.click_uia("确认", focus="NoSuchApp", uia=_FakeUia), False)
+
+
+def _part_c2_wakepy_and_taskshots():
+    """C2 专项验收：display_wake.py wakepy 原生防息屏（退化回原周期兜底）+ task_shots.py 互斥体串行化。"""
+    import threading
+    import time
+    from datetime import datetime, timedelta
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from ark_relay.core import desktop as D
+    from ark_relay.core.config import SERVER_TZ
+    from ark_relay.features import display_wake as dw, task_shots as ts
+
+    print("[1. display_wake.py wakepy 原生防息屏 + 激活失败退回周期兜底]")
+    mode_log: list[str] = []
+
+    class _FakeMode:
+        def __init__(self, active=True):
+            self.active = active
+            self.active_method = "SetThreadExecutionState" if active else None
+
+        def __enter__(self):
+            mode_log.append(f"enter:{self.active}")
+            return self
+
+        def __exit__(self, *a):
+            mode_log.append("exit")
+            return False
+
+    log_f = tmpdir("c2-wake-") / "app.log"
+    log_f.write_text("", encoding="utf-8")
+    waker = dw.Waker()
+    tail = dw.Tail(log_f, from_end=False)
+    guard = dw.KeepAwakeGuard(mode_factory=lambda: _FakeMode(active=True))
+    wakes = [0]
+
+    def do_wake():
+        wakes[0] += 1
+        return True
+
+    t0 = datetime(2026, 11, 29, 9, 0, 0, tzinfo=SERVER_TZ)
+    log_f.write_text("2026-11-29 09:00:00.100 | INFO | MaaEnd 自动代理 | 启动方式为「启动器启动」\n", encoding="utf-8")
+    check("进窗口首次触发：激活 wakepy 并做 1 次物理亮屏",
+          (dw.step(waker, tail, do_wake, t0 + timedelta(seconds=1), guard=guard), guard.active, wakes[0]),
+          (True, True, 1))
+    check("窗口内 65s/130s 后 wakepy 持续生效，不再冷启 pwsh（wakes 保持 1）",
+          (dw.step(waker, tail, do_wake, t0 + timedelta(seconds=65), guard=guard),
+           dw.step(waker, tail, do_wake, t0 + timedelta(seconds=130), guard=guard),
+           wakes[0]),
+          (False, False, 1))
+    with log_f.open("a", encoding="utf-8") as fh:
+        fh.write("2026-11-29 09:02:30.000 | INFO | MaaEnd 自动代理 | 运行脚本任务: MaaEnd.exe\n")
+    check("游戏拉起后立即释放 wakepy 锁",
+          (dw.step(waker, tail, do_wake, t0 + timedelta(seconds=151), guard=guard), guard.active, mode_log),
+          (False, False, ["enter:True", "exit"]))
+
+    # wakepy 未激活时无缝退回每 60s 周期叫醒兜底
+    waker2 = dw.Waker()
+    log_f2 = tmpdir("c2-wake-fb-") / "app.log"
+    log_f2.write_text("2026-11-29 09:10:00.100 | INFO | MaaEnd 自动代理 | 启动方式为「启动器启动」\n", encoding="utf-8")
+    tail2 = dw.Tail(log_f2, from_end=False)
+    guard_fail = dw.KeepAwakeGuard(mode_factory=lambda: _FakeMode(active=False))
+    wakes2 = [0]
+    t1 = datetime(2026, 11, 29, 9, 10, 0, tzinfo=SERVER_TZ)
+    dw.step(waker2, tail2, lambda: wakes2.__setitem__(0, wakes2[0] + 1) or True, t1 + timedelta(seconds=1), guard=guard_fail)
+    dw.step(waker2, tail2, lambda: wakes2.__setitem__(0, wakes2[0] + 1) or True, t1 + timedelta(seconds=65), guard=guard_fail)
+    check("wakepy 未激活时无缝退回每 60s 周期叫醒兜底（wakes == 2）",
+          (guard_fail.active, wakes2[0]), (False, 2))
+
+    print("\n[2. task_shots.py 持全局桌面互斥体串行化截图]")
+    shot_order: list[str] = []
+    hold_ev = threading.Event()
+    go_ev = threading.Event()
+
+    def hold_desktop():
+        with D.desktop_mutex(timeout=5.0):
+            shot_order.append("desk_start")
+            hold_ev.set()
+            go_ev.wait(timeout=2.0)
+            shot_order.append("desk_end")
+
+    s_dir = tmpdir("c2-shots-")
+    shooter = ts.Shooter(s_dir, shot=lambda d, n: shot_order.append(f"shot:{n}") or (d / f"{n}.png"))
+    shooter.queue.put((s_dir, "after_task"))
+    th_d = threading.Thread(target=hold_desktop)
+    th_s = threading.Thread(target=shooter.drain)
+    th_d.start()
+    hold_ev.wait(timeout=2.0)
+    th_s.start()
+    time.sleep(0.05)
+    go_ev.set()
+    th_d.join(timeout=2.0)
+    th_s.join(timeout=2.0)
+    check("task_shots 等待全局桌面互斥体释放后才执行截图",
+          shot_order, ["desk_start", "desk_end", "shot:after_task"])
+
+
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_desktop_focus, _part_desktop_kill, _part_desktop_no_window, _part_desktop_screenshot, _part_desktop_workfiles, _part_spawn_direct, _part_display_wake, _part_selfupdate_atomic_sha256, _part_selfupdate_cos, _part_selfupdate_doors, _part_selfupdate_exit]))
+    sys.exit(run_parts([_part_desktop_focus, _part_desktop_kill, _part_desktop_no_window, _part_desktop_screenshot, _part_desktop_workfiles, _part_spawn_direct, _part_display_wake, _part_selfupdate_atomic_sha256, _part_selfupdate_cos, _part_selfupdate_doors, _part_selfupdate_exit, _part_c2_desktop_mutex_and_uia, _part_c2_wakepy_and_taskshots]))

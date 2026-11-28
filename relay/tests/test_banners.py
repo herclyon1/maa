@@ -1352,8 +1352,9 @@ def _part_banners():  # noqa: C901
         img3 = ("https://i0.hdslb.com/bfs/new_dyn/e1826ff7fe229d2f29d8a715a4ee4eee1955897084.jpg", 1080, 14717)
 
         def fake(feed):
-            """A get() serving spi / nav, and `feed(n, offset)` for the n-th feed request."""
-            asked = {"spi": 0, "feed": []}
+            """A get() serving spi / nav, and `feed(n, offset)` for the n-th WBI space feed request.
+            opus/feed/space 请求单记到 asked['opus'] 并返回空（或旧格式）以便验证 WBI 次兜底逻辑。"""
+            asked = {"spi": 0, "feed": [], "opus": []}
 
             def get(url, cookie):
                 if "finger/spi" in url:
@@ -1362,6 +1363,9 @@ def _part_banners():  # noqa: C901
                 if "/nav" in url:
                     return nav
                 q = dict(urllib.parse.parse_qsl(url.split("?", 1)[1], keep_blank_values=True))
+                if "opus/feed/space" in url:
+                    asked["opus"].append((q, cookie))
+                    return empty
                 asked["feed"].append((q, cookie))
                 return feed(len(asked["feed"]), q["offset"])
             return get, asked
@@ -1371,10 +1375,11 @@ def _part_banners():  # noqa: C901
         slept: list = []
         get, asked = fake(lambda n, off: by_offset[off])
         got = _b._bili_poster("3.7", now, get, slept.append, lambda: next(ticks))
-        check("B 站（真实三页）：第 3 页找到 3.7 版本资讯，第 3 张是 1080x14717 长图",
+        check("B 站（真实三页）：opus 失败退回 WBI，第 3 页找到 3.7 版本资讯，第 3 张是 1080x14717 长图",
               (got[0], got[2][2], "3.7版本" in got[1]) if got else None, (post, img3, True))
-        check("B 站：按 offset 翻页，每页都签名", [(q["offset"], "w_rid" in q and "wts" in q) for q, _c in asked["feed"]],
-              [("", True), (pages[0]["data"]["offset"], True), (pages[1]["data"]["offset"], True)])
+        check("B 站：先试 opus 主路径再退回 WBI 按 offset 翻页，每页都签名",
+              (len(asked["opus"]) >= 1, [(q["offset"], "w_rid" in q and "wts" in q) for q, _c in asked["feed"]]),
+              (True, [("", True), (pages[0]["data"]["offset"], True), (pages[1]["data"]["offset"], True)]))
         check("B 站：nav 的 WBI 键", _b.bili_wbi_keys(nav),
               ("7cd084941338484aae1ad9425b84077c", "4932caff0ff746eab6f01bf08b70ac45"))
 
@@ -1382,9 +1387,11 @@ def _part_banners():  # noqa: C901
         get, asked = fake(lambda n, off: empty if n <= 2 else by_offset[off])
         got = _b._bili_poster("3.7", now, get, slept.append, lambda: next(ticks))
         check("B 站：空列表（风控）换新 buvid 重试后照样找到", got[0] if got else None, post)
-        check("B 站：每次重试都换 buvid、重新签 wts",
-              (asked["spi"], len({c for _q, c in asked["feed"][:3]}), len({q["wts"] for q, _c in asked["feed"][:3]})),
-              (3, 3, 3))
+        check("B 站：opus 重试与 WBI 重试每次都换新 buvid、重新签 wts",
+              (len({c for _q, c in asked["opus"]}),
+               len({c for _q, c in asked["feed"][:3]}),
+               len({q["wts"] for q, _c in asked["feed"][:3]})),
+              (len(asked["opus"]), 3, 3))
 
         # every try empty: a source problem with the raw shape, not "no post"
         get, asked = fake(lambda n, off: empty)
@@ -1473,10 +1480,12 @@ def _part_banners():  # noqa: C901
             check("库街区没帖、B 站被风控：没有时间（不编）",
                   _b._wuwa_poster_span("3.7", "余心所向九死未悔", "锁暝", now, lambda u: [], tr,
                                        lambda p, d: {"data": {"list": []}}, get), None)
-            check("B 站的问题记进来源记录，带原始形状", tr.problems,
-                  ['鸣潮｜版本资讯｜B 站｜BiliFeedProblem: space feed page 1 listed nothing in 5 tries (risk control, '
-               'not "no post"): {"code": 0, "message": "0", "data": {"update_num": "0", "update_baseline": "", '
-               '"offset": "", "has_more": false, "total": "0", "items": "<0 items>"}, "ttl": 1}'])
+            check("B 站的问题记进来源记录，带原始形状（opus 主路径与 WBI 次兜底双记录）",
+                  (len(tr.problems),
+                   tr.problems[0].startswith("鸣潮｜版本资讯｜B 站｜BiliFeedProblem: opus feed page 1 listed nothing"),
+                   "space fallback failed: space feed page 1 listed nothing in 5 tries" in tr.problems[0],
+                   '"items": "<0 items>"' in tr.problems[0]),
+                  (1, True, True, True))
             import tempfile
             with tempfile.TemporaryDirectory() as sd:
                 _b.save_trace(Path(sd), now, "x", tr)
@@ -3000,6 +3009,8 @@ def _part_bili_pinned_post():
             return {"code": 0, "data": {"b_3": "B3", "b_4": "B4=="}}
         if "/nav" in url:
             return nav
+        if "opus/feed/space" in url:
+            return {"code": 0, "data": {"items": [], "has_more": False, "offset": ""}}
         off = dict(urllib.parse.parse_qsl(url.split("?", 1)[1], keep_blank_values=True))["offset"]
         asked.append(off)
         return by_offset[off]
@@ -3833,12 +3844,8 @@ def _part_needtable_trims():
     check("origin keeps the 物品来源 chapter's blocks in order", build.trim_wiki_origin(origin),
           {"itemId": "9", "name": "O", "lines": ["采集：四号谷地"]})
 
-    raw = "https://raw.githubusercontent.com/MaaEnd/MaaEnd/v2/assets/locales/interface/zh_cn.json"
-    check("doors: three jsDelivr mirrors, then raw", build.github_doors(raw), [
-        "https://fastly.jsdelivr.net/gh/MaaEnd/MaaEnd@v2/assets/locales/interface/zh_cn.json",
-        "https://cdn.jsdelivr.net/gh/MaaEnd/MaaEnd@v2/assets/locales/interface/zh_cn.json",
-        "https://gcore.jsdelivr.net/gh/MaaEnd/MaaEnd@v2/assets/locales/interface/zh_cn.json", raw])
-    check("another URL is its own door", build.github_doors("https://example.invalid/x"), ["https://example.invalid/x"])
+    check("github_doors 与 MAAEND_RAW 已彻底删除",
+          (hasattr(build, "github_doors"), hasattr(build, "MAAEND_RAW")), (False, False))
     tried = []
 
     class _Resp:
@@ -3856,8 +3863,6 @@ def _part_needtable_trims():
 
     def _urlopen(req, timeout=None):
         tried.append(req.full_url)
-        if "gcore" not in req.full_url:
-            raise ConnectionResetError(10054, "reset")
         return _Resp('{"iconRecognition.name.item_gold": "折金票"}'.encode("utf-8"))
 
     real = build.urllib.request.urlopen
@@ -3865,13 +3870,37 @@ def _part_needtable_trims():
     try:
         src = build.RulesSource.__new__(build.RulesSource)
         src.offline, src._store, src._memo = None, (lambda name, data: None), {}
-        got = src.get_url("client-item-names", raw, build.trim_item_names)
+        blocked_overseas = []
+        for bad_url in (
+            "https://raw.githubusercontent.com/MaaEnd/MaaEnd/v2/assets/locales/interface/zh_cn.json",
+            "https://cdn.jsdelivr.net/gh/MaaEnd/MaaEnd@v2/assets/locales/interface/zh_cn.json",
+            "https://gh-proxy.com/https://raw.githubusercontent.com/x/y/z.json",
+        ):
+            try:
+                src.get_url(f"bad-{len(blocked_overseas)}", bad_url, build.trim_item_names)
+            except ValueError:
+                blocked_overseas.append(bad_url)
+        check("海外 GitHub/jsDelivr/gh-proxy 地址被硬护栏拦截且 0 发包",
+              (len(blocked_overseas), len(tried)), (3, 0))
+
+        domestic = "https://ef.yituliu.cn/api/mock-item-names.json"
+        got = src.get_url("client-item-names-domestic", domestic, build.trim_item_names)
+        check("国内可达地址正常请求并缓存（不再二次请求）",
+              (got, src.get_url("client-item-names-domestic", domestic, build.trim_item_names), len(tried)),
+              ({"item_gold": "折金票"}, {"item_gold": "折金票"}, 1))
+
+        # 本机 <maaend_dir>/assets/locales/interface/zh_cn.json 直读（0 外网）
+        d_local = tmpdir("needtable-local-")
+        zh = d_local / "assets" / "locales" / "interface" / "zh_cn.json"
+        zh.parent.mkdir(parents=True)
+        zh.write_text('{"iconRecognition.name.item_gold": "折金票"}', encoding="utf-8")
+        src2 = build.RulesSource.__new__(build.RulesSource)
+        src2.offline, src2._store, src2._memo, src2.maaend_dir = None, (lambda n, d: None), {}, d_local
+        got_local = src2.get_url("client-item-names", build.ITEM_NAMES_URL, build.trim_item_names)
+        check("ITEM_NAMES_URL 直读本机 zh_cn.json 且 0 发网",
+              (got_local, len(tried)), ({"item_gold": "折金票"}, 1))
     finally:
         build.urllib.request.urlopen = real
-    check("a reset door is skipped, the next answers", (got, [u.split("/")[2] for u in tried]),
-          ({"item_gold": "折金票"}, ["fastly.jsdelivr.net", "cdn.jsdelivr.net", "gcore.jsdelivr.net"]))
-    check("an answer is kept for the rest of the build (no second request)",
-          (src.get_url("client-item-names", raw, build.trim_item_names), len(tried)), ({"item_gold": "折金票"}, 3))
 
     check("essence weapons: code -> CN name, CN skills, type, rarity", build.trim_essence_weapons(
         {"wpn_claym_0018": {"internal_id": "wpn_claym_0018", "weapon_type": "Claymores", "rarity": 6, "icon_path": "x.png",
@@ -4718,5 +4747,187 @@ def _part_slice_m_endfield():
     print("all checks passed")
 
 
+def _part_c2_wuwa_3door_and_yituliu_domestic():
+    """C2 专项验收：鸣潮三门瀑布架构（库街区→官网 ArticleMenu.json→B 站 opus 主路径+刷新 buvid→WBI 兜底）
+    + 方舟/终末地国内一图流官网动态 chunk 解析 + 零 gh-proxy/GitHub/jsDelivr 静态检查。"""
+    import json
+    from datetime import datetime
+
+    from ark_relay.core.desktop import Line
+    from ark_relay.features import banners as _b, wuwa
+
+    now = datetime(2026, 11, 20, 12, 0)
+    span_want = (datetime(2026, 12, 3, 10, 0), datetime(2026, 12, 24, 11, 59))
+    poster_lines = [
+        Line("2026年12月3日10:00~2026年12月24日11:59（服务器时间）", 10, 100, 400, 20),
+        Line("「星辉漫落之时」角色活动唤取", 10, 140, 260, 20),
+    ]
+
+    print("[1. 鸣潮官网二门 ArticleMenu.json：兼容 articleType 51/52，跳过封面、保留长图与无宽高兜底]")
+    menu_51 = [
+        {"articleId": 5748, "articleType": 51, "articleTitle": "《鸣潮》版本资讯 | 3.8版本「旧梦凋零的百合」",
+         "startTime": "2026-11-08 18:00:00"},
+    ]
+    menu_52 = [
+        {"articleId": 5324, "articleType": 52, "articleTitle": "《鸣潮》版本资讯 | 3.6版本更新内容说明",
+         "startTime": "2026-08-18 18:00:00"},
+    ]
+    check("articleType 51 命中 3.8 版本资讯", wuwa.wuwa_site_post(menu_51, "3.8", now)[0], "5748")
+    check("articleType 52 命中 3.6 版本资讯", wuwa.wuwa_site_post(menu_52, "3.6", now)[0], "5324")
+    check("版本号前缀不误匹配（3.8 不匹配 13.8）",
+          wuwa.wuwa_site_post([{"articleId": 9999, "articleType": 51, "articleTitle": "13.8版本资讯",
+                                "startTime": "2026-11-08 18:00:00"}], "3.8", now), None)
+
+    site_html = (
+        '<p><img src="http://media-cdn-mingchao.kurogame.com/cover.png" width="720" height="1111" /></p>'
+        '<p><img src="https://media-cdn-mingchao.kurogame.com/long-banner.png" width="720" height="9247" /></p>'
+        '<p><img src="https://media-cdn-mingchao.kurogame.com/no-dims.png" /></p>'
+    )
+    imgs = wuwa._site_images(site_html)
+    check("官网 HTML 图片提取：http 升 https、保留宽高、缺宽高按 (1,3) 兜底",
+          imgs, [
+              ("https://media-cdn-mingchao.kurogame.com/cover.png", 720, 1111),
+              ("https://media-cdn-mingchao.kurogame.com/long-banner.png", 720, 9247),
+              ("https://media-cdn-mingchao.kurogame.com/no-dims.png", 1, 3),
+          ])
+
+    print("\n[2. 三门瀑布：库街区失败 -> 官网二门直接给出，绝不打扰 B 站三门]")
+    calls: list[str] = []
+
+    def kuro_fail(path, payload):
+        calls.append("kuro")
+        raise OSError("kuro timeout")
+
+    def site_ok(url):
+        calls.append("site:" + url)
+        if "ArticleMenu.json" in url:
+            return json.dumps(menu_51, ensure_ascii=False)
+        if "5748.json" in url:
+            return json.dumps({"articleContent": site_html}, ensure_ascii=False)
+        raise AssertionError(url)
+
+    def bili_forbidden(url, cookie):
+        calls.append("bili")
+        raise AssertionError("官网二门命中时绝不该调 B 站三门")
+
+    ocr_seen: list[str] = []
+
+    def read_site_img(url):
+        ocr_seen.append(url)
+        return poster_lines if "long-banner.png" in url else []
+
+    tr2 = _b.Trace.new()
+    got2 = _b._wuwa_poster_span("3.8", "星辉漫落之时", "千咲", now, read_site_img, tr2,
+                                kuro_fail, bili_forbidden, site=site_ok)
+    check("二门官网命中返回精确起止", got2, span_want)
+    check("封面(720x1111)被过滤，直接读长图且未调 B 站",
+          (ocr_seen, "bili" in calls,
+           any("鸣潮｜版本资讯门｜鸣潮官网｜给出了" in s for s in tr2.sources)),
+          (["https://media-cdn-mingchao.kurogame.com/long-banner.png"], False, True))
+
+    print("\n[3. 三门瀑布：库街区+官网均失 -> B 站 opus 主路径(attempt>0 刷新 buvid) -> WBI 兜底]")
+    pub_ts = int(datetime(2026, 11, 10, 11, 0).timestamp())
+    opus_cookies: list[str] = []
+    spi_n = [0]
+    wbi_called = [False]
+
+    def bili_opus_retry(url, cookie):
+        if "finger/spi" in url:
+            spi_n[0] += 1
+            return {"code": 0, "data": {"b_3": f"B3_NEW_{spi_n[0]}", "b_4": f"B4_NEW_{spi_n[0]}"}}
+        if "/nav" in url or ("feed/space" in url and "opus/feed/space" not in url):
+            wbi_called[0] = True
+            raise AssertionError("opus 主路径成功时不应走 WBI 兜底")
+        if "opus/feed/space" in url:
+            opus_cookies.append(cookie)
+            if len(opus_cookies) == 1:
+                return {"code": 0, "data": {"items": [], "has_more": False, "offset": ""}}
+            return {"code": 0, "data": {
+                "has_more": False, "offset": "",
+                "items": [{"opus_id": "889900", "content": "《鸣潮》版本资讯 | 3.8版本"}],
+            }}
+        if "/detail?" in url:
+            return {"code": 0, "data": {"item": {
+                "id_str": "889900",
+                "modules": {
+                    "module_author": {"pub_ts": pub_ts},
+                    "module_dynamic": {"major": {"opus": {
+                        "summary": {"text": "《鸣潮》版本资讯 | 3.8版本\n详情"},
+                        "pics": [{"url": "https://i0.hdslb.com/opus-long.jpg", "width": 1080, "height": 5000}],
+                    }}},
+                },
+            }}}
+        raise AssertionError(url)
+
+    orig_pause = _b._pause
+    _b._pause = lambda _s: None
+    try:
+        tr3 = _b.Trace.new()
+        got3 = _b._wuwa_poster_span(
+            "3.8", "星辉漫落之时", "千咲", now,
+            lambda u: poster_lines if "opus-long.jpg" in u else [],
+            tr3, lambda p, d: {"data": {"list": []}}, bili_opus_retry,
+            site=lambda u: "[]",
+        )
+    finally:
+        _b._pause = orig_pause
+    check("三门 B 站 opus 主路径重试后命中（零调用 WBI）", (got3, wbi_called[0]), (span_want, False))
+    check("修复 bug：opus 重试 attempt>0 确实刷新了不同的 buvid3/buvid4 Cookie",
+          (len(opus_cookies), len(set(opus_cookies)), spi_n[0] >= 2),
+          (2, 2, True))
+    check("trace 按三门顺序记录了 库街区 -> 鸣潮官网 -> B 站",
+          [s.split("｜")[2] for s in tr3.sources if "｜版本资讯门｜" in s],
+          ["库街区", "鸣潮官网", "B 站"])
+
+    print("\n[4. 国内一图流官网动态 hash 提取 + Vite !0/!1 压缩解析 + 零 gh-proxy/GitHub/jsDelivr]")
+    check("banners.gh_raw 已彻底移除", hasattr(_b, "gh_raw"), False)
+    feat_dir = Path(__file__).resolve().parents[1] / "ark_relay" / "features"
+    overseas_hits = []
+    for fname in ("banners.py", "wuwa.py", "arknights.py", "endfield.py"):
+        txt = (feat_dir / fname).read_text(encoding="utf-8")
+        for tok in ("gh-proxy.com", "fastly.jsdelivr.net", "cdn.jsdelivr.net", "raw.githubusercontent.com"):
+            if tok in txt:
+                overseas_hits.append(f"{fname}:{tok}")
+    check("方舟/鸣潮/终末地卡池源码零海外镜像与 GitHub 死链", overseas_hits, [])
+
+    ak_html = (
+        '<html><head><link rel="modulepreload" href="/assets/vendor-999.js">'
+        '<script type="module" crossorigin src="/assets/main-AbCd1234.js"></script></head></html>'
+    )
+    ak_js = (
+        'const g=[{id:"old",name:"已关闭池",startDate:"2027-01-01",disabled:!0,accuracyFlag:!0},'
+        '{id:"cn_new",name:"新年限定",startDate:"2027-02-01",disabled:!1,accuracyFlag:!1},'
+        '{"id":"ann","name":"官宣活动池","startDate":"2027-03-15","disabled":false,"accuracyFlag":!0}];'
+    )
+    ak_urls = _b.extract_ak_schedule_urls(ak_html)
+    check("方舟首页动态提取 main-<hash>.js 并排在首位",
+          ak_urls, ["https://ark.yituliu.cn/assets/main-AbCd1234.js", "https://ark.yituliu.cn/assets/vendor-999.js"])
+    ak_src, ak_rows = _b._fetch_ak_schedule(get=lambda u: ak_html if u == _b._AK_YITULIU_HOME else ak_js)
+    check("方舟一图流动态抓取并正确解析 Vite !0/!1 与带/不带引号键名",
+          (ak_src, ak_rows),
+          ("https://ark.yituliu.cn/assets/main-AbCd1234.js",
+           [("新年限定", datetime(2027, 2, 1), False), ("官宣活动池", datetime(2027, 3, 15), True)]))
+
+    ef_html = '<html><head><script type="module" src="/_nuxt/EntryHash.js"></script></head></html>'
+    ef_entry = 'const r=[{path:"/tools/gacha-calculator",component:()=>be(()=>import("./CalcRoute.js"),[])}];'
+    ef_route = 'import{p as tbl}from"./PoolTableData.js";console.log(tbl);'
+    ef_data = (
+        'const e=[{poolName:"小刻",character:"小刻",poolStart:"2026/11/25 12:00:00",poolEnd:"2026/12/23 12:00:00"},'
+        '{"poolName":"未来池","character":"新干员","poolStart":"2026-12-23 12:00:00","poolEnd":"2027-01-14 06:00:00"}];'
+    )
+    ef_map = {
+        _b._EF_YITULIU_PAGE: ef_html,
+        "https://ef.yituliu.cn/_nuxt/EntryHash.js": ef_entry,
+        "https://ef.yituliu.cn/_nuxt/CalcRoute.js": ef_route,
+        "https://ef.yituliu.cn/_nuxt/PoolTableData.js": ef_data,
+    }
+    ef_src, ef_rows = _b._fetch_ef_yituliu(get=lambda u: ef_map[u])
+    check("终末地一图流动态追踪 Nuxt 入口 -> 路由 -> 数据 chunk 解析 pool_info_table",
+          (ef_src, ef_rows),
+          ("https://ef.yituliu.cn/_nuxt/PoolTableData.js",
+           [("小刻", "小刻", datetime(2026, 11, 25, 12, 0), datetime(2026, 12, 23, 12, 0)),
+            ("新干员", "未来池", datetime(2026, 12, 23, 12, 0), datetime(2027, 1, 14, 6, 0))]))
+
+
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_banners, _part_banner_post_miss, _part_bili_pinned_post, _part_event_expiry, _part_skland_api, _part_skland_http_error_body, _part_skland_role, _part_skland_sign, _part_skland_sync_guard, _part_skland_arknights_annihilation, _part_needtable_publish, _part_needtable_trims, _part_need_table, _part_needtable_fallback, _part_wuwa_history_missing_start, _part_slice_m_arknights, _part_slice_m_endfield]))
+    sys.exit(run_parts([_part_banners, _part_banner_post_miss, _part_bili_pinned_post, _part_event_expiry, _part_skland_api, _part_skland_http_error_body, _part_skland_role, _part_skland_sign, _part_skland_sync_guard, _part_skland_arknights_annihilation, _part_needtable_publish, _part_needtable_trims, _part_need_table, _part_needtable_fallback, _part_wuwa_history_missing_start, _part_slice_m_arknights, _part_slice_m_endfield, _part_c2_wuwa_3door_and_yituliu_domestic]))

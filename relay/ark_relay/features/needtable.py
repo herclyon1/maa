@@ -58,6 +58,7 @@ import json
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import logging
 import threading
@@ -74,14 +75,13 @@ ZONAI = "https://zonai.skland.com"
 # and the Windows zone name on the other): server time, a fixed suffix. The App reads
 # the date part.
 BUILT_FORMAT = "%Y-%m-%d %H:%M UTC+8"
-# Third-party mirrors of client data, used only when neither the calculator nor the
-# wiki entry has the operator's numbers yet (source 3 above).
-FORESIGHT_URL = "https://raw.githubusercontent.com/rmxlinux/EndfieldData/main/TableCfg/ForesightCharGrowthTable.json"
-ITEM_NAMES_URL = "https://raw.githubusercontent.com/MaaEnd/MaaEnd/v2/assets/locales/interface/zh_cn.json"
-# MaaEnd's essence data (the essence advice above): (fixture name, path inside an installed
-# MaaEnd). A release is the repo's assets/ flattened (relay/tests/gamesim/upstream/*/SOURCE.txt,
-# "prefix assets/"), so the GitHub copy is MAAEND_RAW + the same path.
-MAAEND_RAW = "https://raw.githubusercontent.com/MaaEnd/MaaEnd/v2/assets/"
+# 第 3 顺位超前预览与物品译名（全切游戏机本机/本地缓存，彻底清零运行期海外 GitHub/jsDelivr 请求）：
+# 1 顺位森空岛养成计算器 -> 2 顺位森空岛官网百科卡片 -> 3 顺位本机客户端/本地缓存预览表（缺失时返回空优雅兜底）。
+FORESIGHT_LOCAL_FILE = "ForesightCharGrowthTable.json"
+FORESIGHT_URL = "local://foresight/ForesightCharGrowthTable.json"
+ITEM_NAMES_REL = "locales/interface/zh_cn.json"
+ITEM_NAMES_URL = "local://maaend/assets/locales/interface/zh_cn.json"
+# MaaEnd 基质数据：一律直读本机已装 MaaEnd 目录（兼容源码 assets/ 子目录与发布版平铺目录，不再静默绕海外拉取）。
 ESSENCE_WEAPONS = ("maaend-essence-weapons", "data/EssenceFilter/weapons_output.json")
 ESSENCE_POOLS = ("maaend-essence-pools", "data/EssenceFilter/skill_pools.json")
 ESSENCE_LOCATIONS = ("maaend-essence-locations", "data/EssenceFilter/locations.json")
@@ -174,19 +174,20 @@ def section_of(name: str, kind: str) -> str | None:
     return "通用"
 
 
-def github_doors(url: str) -> list[str]:
-    """One raw.githubusercontent.com URL as the doors the game PC can reach: the three
-    jsDelivr mirrors of the same repo path (order and figures in
-    selfupdate._alternates, measured from the PC 2026-08-21), then the URL itself; any
-    other URL is its own only door."""
-    prefix = "https://raw.githubusercontent.com/"
-    parts = url[len(prefix):].split("/", 3) if url.startswith(prefix) else []
-    if len(parts) < 4:
-        return [url]
-    owner, repo, branch, path = parts
-    ref = f"gh/{owner}/{repo}@{branch}/{path}"
-    return [f"https://fastly.jsdelivr.net/{ref}", f"https://cdn.jsdelivr.net/{ref}",
-            f"https://gcore.jsdelivr.net/{ref}", url]
+_FORBIDDEN_OVERSEAS_SUFFIXES = (
+    "githubusercontent.com",
+    "github.com",
+    "jsdelivr.net",
+    "gh-proxy.com",
+)
+
+
+def _is_forbidden_overseas(url: str) -> bool:
+    """运行期硬护栏：拒绝向海外 GitHub / jsDelivr / gh-proxy 域名发任何国产游戏数据请求。"""
+    host = (urllib.parse.urlsplit(str(url or "")).hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    return any(host == suf or host.endswith("." + suf) for suf in _FORBIDDEN_OVERSEAS_SUFFIXES)
 
 
 def _retry(fn, tries=4, wait=2):
@@ -221,12 +222,13 @@ class RulesSource:
 
     MERGED = {"wiki-item-": "wiki-items.json", "wiki-doc-": "wiki-docs.json", "wiki-origin-": "wiki-origins.json"}
 
-    def __init__(self, offline: Path | None, save: Path | None, token: str = "", maaend_dir: Path | None = None):
-        """Live needs `token` (the Skland token: the machine's cfg.skland_token, or
-        SKLAND_TOKEN of the Mac's .env read by the wrapper). `maaend_dir`: the installed
-        MaaEnd (the machine's cfg.maaend_dir); None on the Mac."""
+    def __init__(self, offline: Path | None, save: Path | None, token: str = "",
+                 maaend_dir: Path | None = None, state_dir: Path | None = None):
+        """在线模式需传森空岛令牌 `token`；`maaend_dir` 指向游戏机已装 MaaEnd 根目录；
+        `state_dir` 可选，用于查找本地缓存的超前预览表（零海外请求）。"""
         self.offline, self.save = offline, save
         self.maaend_dir = Path(maaend_dir) if maaend_dir else None
+        self.state_dir = Path(state_dir) if state_dir else None
         self.cred = None
         self._memo: dict = {}
         # Where each MaaEnd file came from (fixture name -> words for `essence.source`).
@@ -308,36 +310,105 @@ class RulesSource:
         self._memo[name] = data
         return data
 
+    def _resolve_maaend_file(self, rel: str) -> Path | None:
+        """在游戏机本机 MaaEnd 目录查找相对路径文件：优先 <maaend_dir>/assets/<rel>，其次平铺 <maaend_dir>/<rel>。"""
+        base = getattr(self, "maaend_dir", None)
+        if not base:
+            return None
+        base = Path(base)
+        rel_clean = str(rel or "").lstrip("/")
+        cands = [base / "assets" / rel_clean, base / rel_clean]
+        if rel_clean.startswith("assets/"):
+            cands.insert(0, base / rel_clean)
+            cands.append(base / rel_clean[len("assets/"):])
+        for p in cands:
+            if p.is_file():
+                return p
+        return None
+
+    def _resolve_local_foresight(self) -> Path | None:
+        """查找本机客户端或本地状态目录缓存的超前预览表 ForesightCharGrowthTable.json（零外网）。"""
+        cands: list[Path] = []
+        sd = getattr(self, "state_dir", None)
+        if sd:
+            sd_p = Path(sd)
+            cands.extend([
+                sd_p / "needtable" / FORESIGHT_LOCAL_FILE,
+                sd_p / FORESIGHT_LOCAL_FILE,
+            ])
+        md = getattr(self, "maaend_dir", None)
+        if md:
+            md_p = Path(md)
+            cands.extend([
+                md_p / "assets" / "TableCfg" / FORESIGHT_LOCAL_FILE,
+                md_p / "TableCfg" / FORESIGHT_LOCAL_FILE,
+                md_p / "data" / FORESIGHT_LOCAL_FILE,
+            ])
+        for p in cands:
+            if p.is_file():
+                return p
+        return None
+
     def get_url(self, name: str, url: str, trim=None, loads=json.loads) -> dict:
-        """A plain JSON document from elsewhere (the client-data mirrors, MaaEnd's files)."""
+        """读取辅助 JSON 数据（本机文件、本地缓存或国内可达地址），严禁发出海外 GitHub/jsDelivr 请求。
+
+        保留原有函数签名以兼容全部调用方与离线测试：
+        - 离线夹具模式（offline != None）：仍走已保存的本地夹具；
+        - local://maaend/... 或 client-item-names：直读游戏机本机 <maaend_dir> 的 zh_cn.json（0 外网）；
+        - local://foresight/... 或 client-foresight：优先读本机客户端/本地缓存预览表，无缓存时优雅返回 {}；
+        - 本地文件路径：直接读盘；
+        - 国内 http(s) 地址：经海外域名硬护栏校验后直接请求。
+        """
         if name in self._memo:
             return self._memo[name]
         if self.offline is not None:
             self._memo[name] = self._load(name)
             return self._memo[name]
 
-        def once():
-            err: Exception = RuntimeError("no door answered")
-            for door in github_doors(url):
-                try:
-                    with urllib.request.urlopen(urllib.request.Request(door, headers={"User-Agent": "ark-need-table"}),
-                                                timeout=60) as r:
-                        return loads(r.read().decode("utf-8"))
-                except Exception as e:  # noqa: BLE001 - the next door may answer
-                    err = e
-            raise err
+        raw_url = str(url or "").strip()
+        if raw_url.startswith("local://maaend/") or (name == "client-item-names" and not raw_url.startswith(("http://", "https://"))):
+            rel = raw_url[len("local://maaend/"):] if raw_url.startswith("local://maaend/") else ITEM_NAMES_REL
+            f = self._resolve_maaend_file(rel)
+            if f is None:
+                md = getattr(self, "maaend_dir", None)
+                raise FileNotFoundError(
+                    f"本机 MaaEnd 目录未配置或缺少 {rel}（maaend_dir={md!r}），禁止绕海外拉取"
+                )
+            data = loads(f.read_text(encoding="utf-8"))
+        elif raw_url.startswith("local://foresight/") or (name == "client-foresight" and not raw_url.startswith(("http://", "https://"))):
+            f = self._resolve_local_foresight()
+            if f is None:
+                log.info("需求表：本机未找到 %s 本地预览缓存，按未收录优雅跳过（不连海外源）", FORESIGHT_LOCAL_FILE)
+                data = {}
+            else:
+                data = loads(f.read_text(encoding="utf-8"))
+        elif not raw_url.startswith(("http://", "https://")):
+            fp = Path(raw_url)
+            if not fp.is_file():
+                raise FileNotFoundError(f"本地数据文件不存在：{fp}")
+            data = loads(fp.read_text(encoding="utf-8"))
+        else:
+            if _is_forbidden_overseas(raw_url):
+                raise ValueError(f"禁止从海外 GitHub/jsDelivr 域名拉取国产游戏数据：{raw_url}")
 
-        data = _retry(once, tries=2)
+            def once():
+                req = urllib.request.Request(raw_url, headers={"User-Agent": "ark-need-table"})
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    return loads(r.read().decode("utf-8"))
+
+            data = _retry(once, tries=2)
+
         data = trim(data) if trim else data
         self._store(name, data)
         self._memo[name] = data
         return data
 
     def get_maaend(self, what: tuple[str, str], trim=None) -> dict:
-        """One of MaaEnd's files, `what` = (fixture name, path inside a MaaEnd install):
-        the installed one when `maaend_dir` has it (MaaEnd farms with that copy), else
-        MaaEnd's GitHub `v2` branch. Both are read as JSON with comments (MaaEnd's
-        task files carry them; mastercfg._strip_jsonc)."""
+        """读取本机已安装 MaaEnd 的数据文件（what = (夹具名, MaaEnd 内相对路径)）。
+
+        仅读本机 <maaend_dir>/assets/<rel> 或 <maaend_dir>/<rel>（支持 JSONC 注释）；
+        本机目录缺失或文件不存在时直接抛出 FileNotFoundError，绝不静默去爬海外 GitHub。
+        """
         name, rel = what
         if name in self._memo:
             return self._memo[name]
@@ -345,16 +416,18 @@ class RulesSource:
         if self.offline is not None:
             self.maaend_from[name] = "保存的应答"
             return self.get_url(name, "")
-        f = self.maaend_dir / rel if self.maaend_dir else None
-        if f is not None and f.is_file():
-            data = json.loads(_strip_jsonc(f.read_text(encoding="utf-8")))
-            data = trim(data) if trim else data
-            self._store(name, data)
-            self._memo[name] = data
-            self.maaend_from[name] = "游戏机上装着的 MaaEnd"
-            return data
-        self.maaend_from[name] = "MaaEnd 的 GitHub v2 分支"
-        return self.get_url(name, MAAEND_RAW + rel, trim, loads=lambda t: json.loads(_strip_jsonc(t)))
+        f = self._resolve_maaend_file(rel)
+        if f is None:
+            md = getattr(self, "maaend_dir", None)
+            raise FileNotFoundError(
+                f"本机 MaaEnd 目录未配置或缺少文件 {rel}（maaend_dir={md!r}），不再绕 GitHub 拉取"
+            )
+        data = json.loads(_strip_jsonc(f.read_text(encoding="utf-8")))
+        data = trim(data) if trim else data
+        self._store(name, data)
+        self._memo[name] = data
+        self.maaend_from[name] = "游戏机上装着的 MaaEnd"
+        return data
 
 
 # ── trims: what each response is cut down to when saved as a fixture ──────────
@@ -1302,9 +1375,16 @@ def next_moment(state_dir, now: datetime) -> "tuple[datetime, str] | None":
 
 def _live_table(cfg) -> dict:
     _self_build = _sys.modules[__name__]
-    # maaend_dir: the essence advice reads the installed MaaEnd's own data (build.essence_advice).
-    return _self_build.make(_self_build.RulesSource(None, None, getattr(cfg, "skland_token", "") or "",
-                                        maaend_dir=getattr(cfg, "maaend_dir", None)))
+    # 传入 maaend_dir 并在实例上挂载 state_dir：基质与译名直读游戏机本机 MaaEnd，
+    # 预览表优先读本地缓存（零海外请求），同时兼容仅接收 maaend_dir 的测试桩构造函数。
+    src = _self_build.RulesSource(
+        None, None, getattr(cfg, "skland_token", "") or "",
+        maaend_dir=getattr(cfg, "maaend_dir", None),
+    )
+    sd = getattr(cfg, "state_dir", None)
+    if sd and hasattr(src, "state_dir"):
+        src.state_dir = Path(sd)
+    return _self_build.make(src)
 
 
 def refresh(cfg, now: "datetime | None" = None, *, make=None, cos=None, put=cos_put) -> bool:

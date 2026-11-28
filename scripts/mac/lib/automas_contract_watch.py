@@ -1,76 +1,36 @@
-"""Does the newest AUTO-MAS release (betas included) still keep every setting the relay reads?
+"""校验本机已安装的 AUTO-MAS 版本是否完整保留了中继依赖的所有配置项与 HTTP 接口契约。
 
-AUTO-MAS installs its own updates on the game machine from the beta channel (the relay's
-pre-update asks its backend, boot_stages._stage_preupdate). v5.7.0-beta.3, published
-2026-10-13 07:23 UTC and installed there 10-14 08:46 Beijing, moved the MAA user's stage items
-from Info to a new Stage group (relay/ark_relay/core/mastercfg.py); the relay read nothing for
-13 hours. This tool looks at a release before the machine installs it, from this Mac:
+已彻底淘汰海外 GitHub AST 爬虫（api.github.com / raw.githubusercontent.com / gh api），
+纯离线扫描本机 AUTO-MAS 安装目录或导出的模型目录/单文件：
+1. 自动识别本机安装版本（res/version.json 或 pyproject.toml）；
+2. 读取本机配置模型源码：
+   - v5.8+ / v5.10+：repo/app/models/config/*.py（或 app/models/config/*.py），以及
+     plugins/pypi/site-packages/*/config/*.py 中的插件适配器模型；
+   - 旧版回退：repo/app/models/config.py 或 app/models/config.py；
+3. 读取本机后端路由源码（repo/app/api/*.py 或 app/api/*.py），核对中继依赖的全部 API 端点；
+4. 与 relay/ark_relay/core/mastercfg.py（CONTRACT）及 preupdate.py 端点清单逐项比对。
 
-1. asks GitHub for the newest release of AUTO-MAS-Project/AUTO-MAS, prereleases included
-   (GET /repos/{repo}/releases, no token; `gh api` when it is installed and logged in);
-2. fetches the model definitions at that tag:
-   - AUTO-MAS v5.8+: app/models/config/*.py (Pydantic ConfigGroup / DomainEntry models,
-     including cross-file inheritance such as OkwwTaskFields and Annotated[..., legacy(...)]);
-   - AUTO-MAS v5.10+: also fetches extracted adapter repositories (e.g. AUTO-MAS-MAA-Adapter
-     for MaaConfig / MaaUserConfig / MaaPlanConfig) when the release uses the plugin host;
-   - pre-v5.8 fallback: app/models/config.py (ConfigItem + module helpers + base classes);
-3. compares them with the relay's list (relay/ark_relay/core/mastercfg.py CONTRACT) and
-   prints every listed item the release no longer defines where the relay looks, and items
-   that moved (the release defines the key elsewhere with legacy / legacy_group / legacy_name
-   pointing at the old place).
+用法：
+    /opt/homebrew/bin/python3 scripts/mac/lib/automas_contract_watch.py --dir <AUTO-MAS目录> [--tag vX.Y.Z]
+    /opt/homebrew/bin/python3 scripts/mac/lib/automas_contract_watch.py --file <模型文件或目录> [--tag vX.Y.Z]
+    ARK_AUTOMAS_DIR=<AUTO-MAS目录> /opt/homebrew/bin/python3 scripts/mac/lib/automas_contract_watch.py
 
-An item counts as kept when the class defines Group.Key, or - for a key masuser.MOVED knows -
-Info.Key (the relay reads both, older AUTO-MAS kept them in Info), or - for a key
-mastercfg.SPLIT_USER_KEYS knows - the legacy pre-split key when none of the split keys exist.
-A ConfigItem whose group or key is not a string literal (MaaPlanConfig's per-day rows, built in
-a loop) is kept as a wildcard and matches any group / key, an f-string key as a pattern
-(MaaEndUserConfig's f"If{task}" -> "If*"): such an item cannot be told apart from source alone.
-
-    python3 scripts/mac/lib/automas_contract_watch.py [--tag vX.Y.Z] [--file path]
-Exit 0 = nothing the relay reads changed, 2 = something did (printed), 3 = GitHub could not
-be read (or the file had no config classes). Output is for us; nothing is scheduled to run
-it (the acceptance session decides that).
+退出码：0 = 契约完全一致；2 = 发现配置项或接口变动；3 = 未提供有效本机目录或未解析到配置类。
 """
 from __future__ import annotations
 
 import ast
 import fnmatch
 import json
+import os
 import re
-import shutil
-import subprocess
 import sys
-import urllib.error
-import urllib.request
 from pathlib import Path
 
-REPO = "AUTO-MAS-Project/AUTO-MAS"
 CONFIG_DIR = "app/models/config"
 CONFIG_PATH = "app/models/config.py"
 API_DIR = "app/api"
-API_ROUTE_FILES = (
-    "app/api/core.py",
-    "app/api/dispatch.py",
-    "app/api/queue.py",
-    "app/api/setting.py",
-    "app/api/update.py",
-)
-API_SCRIPTS_FILES = (
-    "app/api/scripts/__init__.py",
-    "app/api/scripts/management.py",
-    "app/api/scripts/users.py",
-)
-API_SCRIPTS_LEGACY = "app/api/scripts.py"
-# AUTO-MAS v5.10+ moved built-in adapters out of app/models/config/ into separate plugin
-# repositories (declared in AUTO-MAS app/core/config/plugin_upgrade.py _ADAPTER_PLUGINS).
-ADAPTER_REPOS: dict[str, tuple[str, str]] = {
-    "MaaConfig": ("AUTO-MAS-Project/AUTO-MAS-MAA-Adapter", "src/maa_adapter/config"),
-    "MaaUserConfig": ("AUTO-MAS-Project/AUTO-MAS-MAA-Adapter", "src/maa_adapter/config"),
-    "MaaPlanConfig": ("AUTO-MAS-Project/AUTO-MAS-MAA-Adapter", "src/maa_adapter/config"),
-}
 _RELAY = Path(__file__).resolve().parents[3] / "relay"
-# Seconds per GitHub request.
-_TIMEOUT = 30
 
 _CLASS = re.compile(r"^class\s+(\w+)\s*(?:\(([^)]*)\))?\s*:", re.M)
 _DEF = re.compile(r"^def\s+(\w+)\s*\(", re.M)
@@ -596,94 +556,38 @@ def compare(classes: dict[str, dict], contract, moved: "dict[str, str] | None" =
     return out
 
 
-# ------------------------------------------------------------------ GitHub
+# ------------------------------------------------------------------ 本机已安装 AUTO-MAS 目录契约校验
 
-def _gh(path: str) -> "str | None":
-    """`gh api <path>` output, or None when gh is missing or fails."""
-    gh = shutil.which("gh") or next(
-        (p for p in ("/opt/homebrew/bin/gh", "/usr/local/bin/gh") if Path(p).is_file()), None)
-    if not gh:
-        return None
-    try:
-        r = subprocess.run([gh, "api", path], capture_output=True, text=True, timeout=_TIMEOUT)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return r.stdout if r.returncode == 0 else None
-
-
-def _http(url: str) -> str:
-    req = urllib.request.Request(url, headers={"User-Agent": "ark-relay-contract-watch",
-                                               "Accept": "application/vnd.github+json"})
-    with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
-        return resp.read().decode("utf-8", "replace")
-
-
-def newest_tag(repo: str = REPO) -> str:
-    """The newest release's tag, prereleases included (the list is newest first)."""
-    path = f"repos/{repo}/releases?per_page=10"
-    raw = _gh(path) or _http(f"https://api.github.com/{path}")
-    rels = [r for r in json.loads(raw) if isinstance(r, dict) and not r.get("draft")]
-    if not rels:
-        raise ValueError(f"no releases listed for {repo}")
-    rels.sort(key=lambda r: str(r.get("published_at") or ""), reverse=True)
-    return str(rels[0]["tag_name"])
-
-
-def _list_py_files(repo: str, dir_path: str, ref: str) -> list[str]:
-    path = f"repos/{repo}/contents/{dir_path}?ref={ref}"
-    raw = _gh(path) or _http(f"https://api.github.com/{path}")
-    entries = json.loads(raw)
-    if not isinstance(entries, list):
-        raise ValueError(f"{repo}/{dir_path}@{ref} is not a directory listing")
-    return sorted(
-        str(e["path"]) for e in entries
-        if isinstance(e, dict) and e.get("type") == "file" and str(e.get("path", "")).endswith(".py")
-    )
-
-
-def _fetch_dir_sources(repo: str, dir_path: str, ref: str) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for p in _list_py_files(repo, dir_path, ref):
-        if p.endswith("/__init__.py"):
-            continue
-        out[f"{repo}:{p}"] = _http(f"https://raw.githubusercontent.com/{repo}/{ref}/{p}")
-    return out
-
-
-def fetch_config(tag: str) -> dict[str, str]:
-    """Fetch AUTO-MAS model source files for `tag`: v5.8+ app/models/config/*.py, falling back
-    to pre-v5.8 single-file app/models/config.py when the directory does not exist (404)."""
-    try:
-        sources = _fetch_dir_sources(REPO, CONFIG_DIR, tag)
-        if sources:
-            return sources
-    except urllib.error.HTTPError as exc:
-        if exc.code != 404:
-            raise
-    return {f"{REPO}:{CONFIG_PATH}": _http(f"https://raw.githubusercontent.com/{REPO}/{tag}/{CONFIG_PATH}")}
-
-
-def _fetch_plugin_adapters(sources: dict[str, str], classes: dict[str, dict], contract) -> dict[str, str]:
-    """For plugin-host releases (v5.10+, which ship app/models/config/plugin*.py), fetch
-    official extracted adapter repos for any contract owner missing from the core config dir."""
-    if not any(k.endswith(("/plugin.py", "/plugin_script.py")) for k in sources):
-        return sources
-    needed: dict[tuple[str, str], None] = {}
-    for it in contract:
-        if it.owner not in classes and it.owner in ADAPTER_REPOS:
-            needed[ADAPTER_REPOS[it.owner]] = None
-    if not needed:
-        return sources
-    merged = dict(sources)
-    for adapter_repo, adapter_dir in needed:
-        atag = newest_tag(adapter_repo)
-        merged.update(_fetch_dir_sources(adapter_repo, adapter_dir, atag))
-    return merged
+def detect_local_version(path: Path) -> str:
+    """从本机 AUTO-MAS 目录自动识别已安装版本号（res/version.json 或 pyproject.toml）。"""
+    if not path.is_dir():
+        return ""
+    for cand in (path / "res" / "version.json", path / "repo" / "res" / "version.json"):
+        if cand.is_file():
+            try:
+                data = json.loads(cand.read_text(encoding="utf-8"))
+                ver = str(data.get("version") or "").strip()
+                if ver:
+                    return ver if ver.startswith(("v", "V")) else f"v{ver}"
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass
+    for cand in (path / "repo" / "pyproject.toml", path / "pyproject.toml"):
+        if cand.is_file():
+            try:
+                m = re.search(r'(?m)^\s*version\s*=\s*["\']([^"\']+)["\']', cand.read_text(encoding="utf-8", errors="replace"))
+                if m:
+                    ver = m.group(1).strip()
+                    ver = re.sub(r"b(\d+)$", r"-beta.\1", ver)
+                    return ver if ver.startswith(("v", "V")) else f"v{ver}"
+            except OSError:
+                pass
+    return ""
 
 
 def _read_local(path: Path) -> dict[str, str]:
+    """读取本机 AUTO-MAS 模型源码：支持单文件、v5.8+/v5.10+ 多文件目录（含插件适配器）及旧版单文件 config.py。"""
     if path.is_file():
-        return {path.name: path.read_text(encoding="utf-8")}
+        return {path.name: path.read_text(encoding="utf-8", errors="replace")}
     if not path.is_dir():
         raise FileNotFoundError(str(path))
     roots: list[Path] = []
@@ -693,6 +597,10 @@ def _read_local(path: Path) -> dict[str, str]:
             roots.append(cand)
             break
     else:
+        for legacy in (path / "repo" / "app" / "models" / "config.py",
+                       path / "app" / "models" / "config.py"):
+            if legacy.is_file():
+                return {str(legacy): legacy.read_text(encoding="utf-8", errors="replace")}
         roots.append(path)
     sp = path / "plugins" / "pypi" / "site-packages"
     if sp.is_dir():
@@ -710,35 +618,8 @@ def _read_local(path: Path) -> dict[str, str]:
     return out
 
 
-def fetch_api(tag: str) -> dict[str, str]:
-    """Fetch AUTO-MAS FastAPI route modules the relay depends on for `tag`."""
-    out: dict[str, str] = {}
-    for p in API_ROUTE_FILES:
-        try:
-            out[f"{REPO}:{p}"] = _http(f"https://raw.githubusercontent.com/{REPO}/{tag}/{p}")
-        except urllib.error.HTTPError as exc:
-            if exc.code != 404:
-                raise
-    scripts_loaded = False
-    for p in API_SCRIPTS_FILES:
-        try:
-            out[f"{REPO}:{p}"] = _http(f"https://raw.githubusercontent.com/{REPO}/{tag}/{p}")
-            scripts_loaded = True
-        except urllib.error.HTTPError as exc:
-            if exc.code != 404:
-                raise
-    if not scripts_loaded:
-        try:
-            out[f"{REPO}:{API_SCRIPTS_LEGACY}"] = _http(
-                f"https://raw.githubusercontent.com/{REPO}/{tag}/{API_SCRIPTS_LEGACY}")
-        except urllib.error.HTTPError as exc:
-            if exc.code != 404:
-                raise
-    return out
-
-
 def _read_local_api(path: Path) -> dict[str, str]:
-    """Read local app/api/*.py when `path` is an AUTO-MAS checkout/install directory."""
+    """读取本机 AUTO-MAS 目录下的 app/api/*.py 路由源码，用于核对中继依赖的 HTTP 接口。"""
     if not path.is_dir():
         return {}
     api_root = None
@@ -774,39 +655,40 @@ def _relay_endpoints():
 
 
 def main(argv: list[str]) -> int:
-    tag, file = "", ""
+    """入口：仅校验本机已装 AUTO-MAS 目录或本地模型文件，零海外网络请求。"""
+    tag, target = "", ""
     args = list(argv)
     while args:
         a = args.pop(0)
         if a == "--tag" and args:
             tag = args.pop(0)
-        elif a == "--file" and args:
-            file = args.pop(0)
+        elif a in ("--file", "--dir") and args:
+            target = args.pop(0)
+        elif not a.startswith("-") and not target:
+            target = a
         else:
             print(__doc__)
             return 3
+    if not target:
+        target = os.environ.get("ARK_AUTOMAS_DIR", "").strip()
+    if not target:
+        print("请指定本机 AUTO-MAS 安装目录或模型文件（--dir / --file，或设置环境变量 ARK_AUTOMAS_DIR）；本工具已停止远程爬 GitHub。")
+        return 3
+
     contract, moved, split_keys = _relay_contract()
     core_eps, v510_eps, legacy_eps = _relay_endpoints()
-    api_sources: dict[str, str] = {}
+    p = Path(target)
     try:
-        if file:
-            p = Path(file)
-            sources, tag = _read_local(p), tag or file
-            api_sources = _read_local_api(p)
-            classes = parse(sources)
-        else:
-            tag = tag or newest_tag()
-            sources = fetch_config(tag)
-            api_sources = fetch_api(tag)
-            classes = parse(sources)
-            expanded = _fetch_plugin_adapters(sources, classes, contract)
-            if len(expanded) > len(sources):
-                classes = parse(expanded)
-    except (OSError, ValueError, KeyError, urllib.error.URLError) as exc:
-        print(f"GitHub could not be read: {type(exc).__name__}: {exc}")
+        sources = _read_local(p)
+        api_sources = _read_local_api(p)
+        detected = detect_local_version(p)
+        tag = tag or detected or target
+        classes = parse(sources)
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"本机 AUTO-MAS 目录不可读：{type(exc).__name__}: {exc}")
         return 3
     if not classes:
-        print(f"{tag}: {CONFIG_DIR} / {CONFIG_PATH} has no config classes - not the source expected")
+        print(f"{tag}: {CONFIG_DIR} / {CONFIG_PATH} 未解析到配置模型类，请确认目录是否为 AUTO-MAS 安装目录")
         return 3
     gaps = compare(classes, contract, moved, version=tag, split_keys=split_keys)
     ep_count = 0
