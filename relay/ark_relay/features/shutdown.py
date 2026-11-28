@@ -19,6 +19,7 @@ from ark_relay.core import texts, plan
 from ark_relay.features import stagegate
 from ark_relay.features import selfcheck as tape
 from ark_relay.core.config import SERVER_TZ
+from ark_relay.core.statestore import StateCorruptError
 
 log = logging.getLogger("ark.shutdown")
 
@@ -840,6 +841,7 @@ class ShutdownFSM(StateMachine):
         self._activity_why = ""
         self._unfixed: list[str] = []
         self._skip_loaded = False
+        self._skip_corrupt = False
         self._skip_key = ""
         self._raw_skip = ""
         self._alarm_hold: dict | None = None
@@ -1011,11 +1013,20 @@ class ShutdownFSM(StateMachine):
 
     def n06_echofarm_current(self) -> bool:
         from ark_relay.features import echofarm  # noqa: PLC0415
-        self._farm_rec = echofarm.current(self.eng.cfg.state_dir)
+        try:
+            self._farm_rec = echofarm.current(self.eng.cfg.state_dir)
+        except StateCorruptError as exc:
+            # 状态库损坏时保守拦截普通关机，对外文案走纯白话中文
+            log.error("关机判定读取刷声骸状态失败（%s），保守不关机", exc)
+            self._farm_rec = {"corrupt": True}
+            return True
         return bool(self._farm_rec)
 
     def a_n06_echofarm_current(self) -> None:
         rec = self._farm_rec or {}
+        if rec.get("corrupt"):
+            self.verdict = Verdict(False, "farming", "状态记录暂时读不出，保守不关机")
+            return
         self.verdict = Verdict(False, "farming",
                                f"正在刷{rec.get('name') or '声骸'}，刷到 {rec.get('until')} 才收工")
 
@@ -1060,7 +1071,14 @@ class ShutdownFSM(StateMachine):
     def n12_report_pending(self) -> bool:
         day = self.now.strftime("%Y-%m-%d")
         cutoff = self.eng._report_cutoff(self.now)
-        return bool(self.now >= cutoff and not self.eng.state.report_sent(day) and self.eng.state.read_ledger(day))
+        if self.now < cutoff:
+            return False
+        try:
+            sent = self.eng.state.report_sent(day)
+        except StateCorruptError as exc:
+            log.error("关机判定读取日报发送标记失败（%s），保守按未发日报处理不关机", exc)
+            return True
+        return bool(not sent and self.eng.state.read_ledger(day))
 
     def a_n12_report_pending(self) -> None:
         self.verdict = Verdict(False, "report", "到点该关机了，但日报还没发出去，继续等")
@@ -1074,14 +1092,22 @@ class ShutdownFSM(StateMachine):
     def _ensure_skip_info(self) -> None:
         if not self._skip_loaded:
             self._skip_key = self.eng._shutdown_key(self.now)
-            self._raw_skip = modes.shutdown_skipped_raw(self.eng.state.dir)
+            try:
+                self._raw_skip = modes.shutdown_skipped_raw(self.eng.state.dir)
+            except StateCorruptError as exc:
+                log.error("关机判定读取跳过关机标记失败（%s），保守不关机", exc)
+                self._raw_skip = ""
+                self._skip_corrupt = True
             self._skip_loaded = True
 
     def n14_human_skipped(self) -> bool:
         self._ensure_skip_info()
-        return self._raw_skip == self._skip_key
+        return self._skip_corrupt or self._raw_skip == self._skip_key
 
     def a_n14_human_skipped(self) -> None:
+        if self._skip_corrupt:
+            self.verdict = Verdict(False, "skipped", "状态记录暂时读不出，保守不关机")
+            return
         self.verdict = Verdict(False, "skipped", "这一次关机已经跳过了（手机上点了「下次跑完不关机」）")
 
     def n15_alarm_hold(self) -> bool:
@@ -1257,10 +1283,13 @@ def _alarm_shift_overdue(eng, now: datetime) -> None:
 
 
 def _handle_alarm_hold_side_effects(eng, now: datetime) -> bool:
-    """Record |alarm skip without overwriting user/debug skips, retry collect once per key, and send interim."""
+    """故障留机期间的副作用（记 |alarm 跳过、尝试一次采集补跑、补发当前进度）；状态库损坏时安全降级不崩主循环。"""
     key = eng._shutdown_key(now)
-    if modes.shutdown_skipped(eng.state.dir) != key:
-        modes.mark_shutdown_skipped(eng.state.dir, key, by_alarm=True)
+    try:
+        if modes.shutdown_skipped(eng.state.dir) != key:
+            modes.mark_shutdown_skipped(eng.state.dir, key, by_alarm=True)
+    except StateCorruptError as exc:
+        log.error("故障留机阶段读写跳过关机标记失败（%s），继续保守留机", exc)
     if getattr(eng, "_alarm_retry_key", None) != key:
         eng._alarm_retry_key = key
         from ark_relay.features import collect_retry  # noqa: PLC0415
@@ -1268,11 +1297,19 @@ def _handle_alarm_hold_side_effects(eng, now: datetime) -> bool:
             log.info("补跑刚做完，这一轮关机判断从头再来")
             return True
     day = now.strftime("%Y-%m-%d")
-    if (eng.cfg.report_before_shutdown and not eng.state.report_sent(day)
-            and not eng.state.interim_sent(day) and eng.state.read_ledger(day)):
+    try:
+        need_interim = (eng.cfg.report_before_shutdown and not eng.state.report_sent(day)
+                        and not eng.state.interim_sent(day) and eng.state.read_ledger(day))
+    except StateCorruptError as exc:
+        log.error("故障留机阶段读取日报状态失败（%s），本次暂不补发当前进度", exc)
+        need_interim = False
+    if need_interim:
         log.info("故障留机期间补发一份当前进度")
         if eng.send_daily_now(mark=False):
-            eng.state.mark_interim_sent(day, len(eng.state.read_ledger(day)))
+            try:
+                eng.state.mark_interim_sent(day, len(eng.state.read_ledger(day)))
+            except StateCorruptError as exc:
+                log.error("故障留机补发当前进度后写入标记失败（%s）", exc)
     return False
 
 
@@ -1329,7 +1366,10 @@ def _issue_poweroff(eng, now: datetime, live_clock: bool, gen0: int, why: dict) 
                 _SHUTDOWN_COND.notify_all()
             _record_poweroff(eng, None)
             if want_skip:
-                modes.mark_shutdown_skipped(eng.state.dir, eng._shutdown_key(issued_at))
+                try:
+                    modes.mark_shutdown_skipped(eng.state.dir, eng._shutdown_key(issued_at))
+                except StateCorruptError as exc:
+                    log.error("撤回关机倒计时后写入跳过标记失败（%s）", exc)
             log.info("🚨 关机发出瞬间命中取消或故障留机，已撤回关机倒计时")
             return False
         with _SHUTDOWN_COND:
@@ -1365,7 +1405,13 @@ _CUT = "go-cut"
 
 
 def _expire_debug_for_shutdown(eng, now: datetime | None = None) -> None:
-    if expired_until := modes.expire_debug_if_due(eng.state.dir, now):
+    """关机判定前释放已到期的调试模式；状态库损坏时保守按未到期处理，绝不打断后续判定与 GO_CUT。"""
+    try:
+        expired_until = modes.expire_debug_if_due(eng.state.dir, now)
+    except StateCorruptError as exc:
+        log.error("关机前检查调试模式到期失败（%s），保守按未到期处理", exc)
+        return
+    if expired_until:
         log.info("🔧 调试模式（至 %s）已到期，释放被吞的关机机会并重新判关机", expired_until)
 
 
@@ -1381,6 +1427,94 @@ def _prune_evidence_before_shutdown(eng) -> None:
         log.warning("关机前轮转清理证据目录失败，继续关机", exc_info=True)
 
 
+def _note_debug_skip(eng, now: datetime) -> None:
+    """在调试模式留机时记录 |debug 跳过标记；状态库损坏时记错不崩溃。"""
+    key = eng._shutdown_key(now)
+    try:
+        raw_skip = modes.shutdown_skipped_raw(eng.state.dir)
+        if raw_skip not in (key, key + modes.DEBUG_SKIP_TAG):
+            modes.mark_shutdown_skipped(eng.state.dir, key, by_debug=True)
+            log.info("🔧 调试模式：这一次关机暂缓（%s）；"
+                     "到期或关闭后会释放机会重新判关机", key)
+    except StateCorruptError as exc:
+        log.error("调试模式留机期间读写跳过关机标记失败（%s），继续保守不关机", exc)
+
+
+def _maybe_report_before_shutdown(eng, now: datetime) -> bool:
+    """普通关机前按配置补发当前进度；读库损坏时 fail-closed 返回 False 取消普通关机，绝不崩溃。"""
+    if not eng.cfg.report_before_shutdown:
+        return True
+    day = now.strftime("%Y-%m-%d")
+    try:
+        need_report = (not eng.state.report_sent(day)
+                       and not eng.state.interim_sent(day)
+                       and eng.state.read_ledger(day))
+    except StateCorruptError as exc:
+        # 普通关机关卡遇状态库损坏必须 fail-closed 放弃关机，防止漏判留机状态误关机
+        log.error("关机前读取日报状态失败（%s），保守取消本次普通关机", exc)
+        return False
+    if need_report:
+        log.info("关机前补发一份当前进度")
+        if eng.send_daily_now(mark=False):
+            try:
+                eng.state.mark_interim_sent(day, len(eng.state.read_ledger(day)))
+            except StateCorruptError as exc:
+                log.error("关机前补发当前进度后写入标记失败（%s）", exc)
+    return True
+
+
+def _run_before_shutdown_hook(eng, now: datetime, is_cut: bool) -> bool:
+    """执行关机前待办拉取并复核刚到达的调试/留机/新任务；返回 False 表示拦截本次关机。"""
+    if eng._before_shutdown is None:
+        return True
+    try:
+        eng._before_shutdown()
+    except Exception:
+        log.warning("关机前的待办检查失败", exc_info=True)
+    if not is_cut and modes.debug_active(eng.state.dir, now):
+        key = eng._shutdown_key(now)
+        try:
+            raw_skip = modes.shutdown_skipped_raw(eng.state.dir)
+            if raw_skip not in (key, key + modes.DEBUG_SKIP_TAG):
+                modes.mark_shutdown_skipped(eng.state.dir, key, by_debug=True)
+        except StateCorruptError as exc:
+            log.error("关机前调试模式写入跳过标记失败（%s），继续保守不关机", exc)
+        log.info("🔧 关机前刚收到调试模式：这一次关机跳过（%s）", key)
+        return False
+    if not is_cut and modes.alarm_hold_info(eng.state.dir, now):
+        key = eng._shutdown_key(now)
+        try:
+            if modes.shutdown_skipped(eng.state.dir) != key:
+                modes.mark_shutdown_skipped(eng.state.dir, key, by_alarm=True)
+        except StateCorruptError as exc:
+            log.error("关机前故障留机写入跳过标记失败（%s），继续保守不关机", exc)
+        log.info("🚨 关机前刚挂上故障留机锁：先不关机（%s）", key)
+        return False
+    if eng._scripts_running():
+        log.info("关机前刚派了脚本：先不关机，等它跑完再判")
+        return False
+    return True
+
+
+def _take_human_skip_if_armed(eng, now: datetime) -> bool:
+    """消耗一次性「下次跑完不关机」标记；已消耗或状态库损坏时 fail-closed 返回 True 拦截本次普通关机。"""
+    try:
+        took_skip = modes.take_skip(eng.state.dir)
+    except StateCorruptError as exc:
+        log.error("关机前读取「下次跑完不关机」标记失败（%s），保守取消本次普通关机", exc)
+        return True
+    if not took_skip:
+        return False
+    key = eng._shutdown_key(now)
+    try:
+        modes.mark_shutdown_skipped(eng.state.dir, key)
+    except StateCorruptError as exc:
+        log.error("消耗「下次跑完不关机」后写入跳过标记失败（%s），继续保守不关机", exc)
+    log.info("⏸ 「下次跑完不关机」用掉了：这一次关机跳过（%s），"
+             "机器开着，等下一趟早班/晚班跑完照常关机", key)
+    return True
+
+
 def _maybe_shutdown(eng, now: datetime | None = None) -> bool:
     """Decision plus side effects. decide() judges; this does what follows a "go"."""
     live_clock = now is None
@@ -1388,14 +1522,7 @@ def _maybe_shutdown(eng, now: datetime | None = None) -> bool:
     _expire_debug_for_shutdown(eng, now)
     v = decide(eng, now)
     if v.code == "debug":
-        # Debug mode holds this opportunity while active; tag with |debug so expiry
-        # or manual off releases only debug's own skip (never a human mark or |alarm).
-        key = eng._shutdown_key(now)
-        raw_skip = modes.shutdown_skipped_raw(eng.state.dir)
-        if raw_skip not in (key, key + modes.DEBUG_SKIP_TAG):
-            modes.mark_shutdown_skipped(eng.state.dir, key, by_debug=True)
-            log.info("🔧 调试模式：这一次关机暂缓（%s）；"
-                     "到期或关闭后会释放机会重新判关机", key)
+        _note_debug_skip(eng, now)
     if v.code == "alarm-hold" and _handle_alarm_hold_side_effects(eng, now):
         return False
     if not v.go:
@@ -1423,43 +1550,18 @@ def _maybe_shutdown(eng, now: datetime | None = None) -> bool:
     if collect_retry.maybe_run(eng, now):
         log.info("补跑刚做完，这一轮关机判断从头再来")
         return False
-    day = now.strftime("%Y-%m-%d")
-    if (eng.cfg.report_before_shutdown and not eng.state.report_sent(day)
-            and not eng.state.interim_sent(day) and eng.state.read_ledger(day)):
-        log.info("关机前补发一份当前进度")
-        if eng.send_daily_now(mark=False):
-            eng.state.mark_interim_sent(day, len(eng.state.read_ledger(day)))
-    if eng._before_shutdown is not None:
-        try:
-            eng._before_shutdown()
-        except Exception:
-            log.warning("关机前的待办检查失败", exc_info=True)
-        if v.code != _CUT and modes.debug_active(eng.state.dir, now):
-            key = eng._shutdown_key(now)
-            raw_skip = modes.shutdown_skipped_raw(eng.state.dir)
-            if raw_skip not in (key, key + modes.DEBUG_SKIP_TAG):
-                modes.mark_shutdown_skipped(eng.state.dir, key, by_debug=True)
-            log.info("🔧 关机前刚收到调试模式：这一次关机跳过（%s）", key)
-            return False
-        if v.code != _CUT and modes.alarm_hold_info(eng.state.dir, now):
-            key = eng._shutdown_key(now)
-            if modes.shutdown_skipped(eng.state.dir) != key:
-                modes.mark_shutdown_skipped(eng.state.dir, key, by_alarm=True)
-            log.info("🚨 关机前刚挂上故障留机锁：先不关机（%s）", key)
-            return False
-        if eng._scripts_running():
-            log.info("关机前刚派了脚本：先不关机，等它跑完再判")
-            return False
+    is_cut = v.code == _CUT
+    # 08:25-08:40 断电前紧急软关机（GO_CUT）直接跳过关机前补发，严禁因状态库损坏或读取异常拖死软关机
+    if not is_cut and not _maybe_report_before_shutdown(eng, now):
+        return False
+    if not _run_before_shutdown_hook(eng, now, is_cut):
+        return False
     with _SHUTDOWN_COND:
         gen0 = _ISSUE_STATE["gen"]
-    if v.code != _CUT and modes.alarm_hold_info(eng.state.dir, now):
+    if not is_cut and modes.alarm_hold_info(eng.state.dir, now):
         log.info("🚨 故障留机锁刚挂上：先不关机")
         return False
-    if v.code != _CUT and modes.take_skip(eng.state.dir):
-        key = eng._shutdown_key(now)
-        modes.mark_shutdown_skipped(eng.state.dir, key)
-        log.info("⏸ 「下次跑完不关机」用掉了：这一次关机跳过（%s），"
-                 "机器开着，等下一趟早班/晚班跑完照常关机", key)
+    if not is_cut and _take_human_skip_if_armed(eng, now):
         return False
     try:
         from ark_relay.features import evidence as error_evidence  # noqa: PLC0415
@@ -1474,7 +1576,7 @@ def _maybe_shutdown(eng, now: datetime | None = None) -> bool:
     except Exception:  # the reason is for the user to read; the power-off goes on
         log.warning("关机原因没整理出来", exc_info=True)
         why = {"why": f"中继 {now:%H:%M} 判定本轮已处理完毕，发出关机"}
-    if v.code != _CUT and modes.alarm_hold_info(eng.state.dir, now):
+    if not is_cut and modes.alarm_hold_info(eng.state.dir, now):
         log.info("🚨 关机前发现故障留机锁：取消本次关机")
         return False
     return _issue_poweroff(eng, now, live_clock, gen0, why)
@@ -1717,7 +1819,10 @@ def abort_countdown(now: datetime | None = None, *, mark_skipped: bool = True) -
         _record_poweroff(eng, None)
         if mark_skipped:
             key = eng._shutdown_key(issued_at or now)
-            modes.mark_shutdown_skipped(eng.state.dir, key)
+            try:
+                modes.mark_shutdown_skipped(eng.state.dir, key)
+            except StateCorruptError as exc:
+                log.error("取消关机倒计时后写入跳过标记失败（%s）", exc)
     if mark_skipped:
         log.info("⏸ 收到「下次跑完不关机」：已取消正在倒计时的关机，这一次不关；下一趟早班/晚班跑完照常关机")
         return "aborted", "已取消正在倒计时的关机，这一次不关；下一趟早班/晚班跑完照常关机"

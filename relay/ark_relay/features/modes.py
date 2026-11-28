@@ -34,8 +34,8 @@ from pathlib import Path
 import os
 
 from ark_relay.core import config as names, texts
-
 from ark_relay.core.config import SERVER_TZ
+from ark_relay.core.statestore import StateCorruptError
 
 log = logging.getLogger("ark.modes")
 
@@ -424,9 +424,14 @@ def clear_alarm_hold(state_dir: Path, expected_at: str = "", expected_created_at
 
 
 def expire_alarm_hold_if_due(state_dir: Path, now: datetime | None = None) -> tuple[dict | None, bool]:
-    """Expire an alarm_hold whose `until` has passed; returns `(old_record, in_safe_shutdown_window)`."""
+    """检查故障留机锁是否到释放时刻；状态库损坏时 fail-closed 返回 (None, False)，绝不误释放或崩主循环。"""
     cur = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
-    raw = alarm_hold_raw(state_dir)
+    try:
+        raw = alarm_hold_raw(state_dir)
+    except StateCorruptError as exc:
+        # 状态库损坏时保守保留留机保护，不释放锁且不抛出未处理异常中断巡查
+        log.error("检查故障留机锁到期时状态库损坏（%s），保守保留留机状态不释放", exc)
+        return None, False
     if not isinstance(raw, dict):
         # 磁盘无锁时，顺手检查并清理已到期的内存级防误关标志
         _memory_alarm_hold_info(state_dir, cur)
@@ -460,7 +465,11 @@ def expire_alarm_hold_if_due(state_dir: Path, now: datetime | None = None) -> tu
             sec.pop("shutdown_skipped", None)
         return old, in_window
 
-    return store.atomic("modes", _mutate)
+    try:
+        return store.atomic("modes", _mutate)
+    except StateCorruptError as exc:
+        log.error("释放到期故障留机锁时状态库损坏（%s），保守保留留机状态", exc)
+        return None, False
 
 
 def debug_until(state_dir: Path) -> str:
@@ -512,13 +521,17 @@ def debug_active(state_dir: Path, now: datetime | None = None) -> bool:
 
 
 def expire_debug_if_due(state_dir: Path, now: datetime | None = None) -> str | None:
-    """When debug mode's deadline has arrived, clear `debug_until` and release any
-    consumed `|debug` shutdown skip so shutdown.decide() can re-evaluate.
+    """调试模式到点自动清理并释放 |debug 跳过记号；状态库损坏时 fail-closed 返回 None，绝不崩主循环与关机路径。
 
     Never clears an untagged human `skip_next_shutdown` skip or an `|alarm` skip.
     Returns the expired `debug_until` string when expired, else None.
     """
-    until = debug_until(state_dir)
+    try:
+        until = debug_until(state_dir)
+    except StateCorruptError as exc:
+        # 状态库损坏时保守不释放调试锁，防止误关机，也不抛未捕获异常打断 08:25-08:40 GO_CUT
+        log.error("检查调试模式到期时状态库损坏（%s），保守按未到期处理", exc)
+        return None
     if not until:
         return None
     end = _parse_debug_until(until)
@@ -539,7 +552,11 @@ def expire_debug_if_due(state_dir: Path, now: datetime | None = None) -> str | N
             sec.pop("shutdown_skipped", None)
         return until2
 
-    return store.atomic("modes", _mutate)
+    try:
+        return store.atomic("modes", _mutate)
+    except StateCorruptError as exc:
+        log.error("清理到期调试模式时状态库损坏（%s），保守按未到期处理", exc)
+        return None
 
 
 def set_debug(state_dir: Path, cycles: int = 1, off: bool = False,

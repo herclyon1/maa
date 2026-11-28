@@ -83,8 +83,19 @@ def read(eng, now: datetime) -> list[Check]:
     except Exception as exc:  # noqa: BLE001 - an unreadable switch is a 「判不了」, not a crash
         _log_shiftcheck.warning("收工体检：剿灭开关读不到（%s: %s）", type(exc).__name__, exc)
         ann = None
-    return judge(ann, modes.skip_armed(state_dir), modes.debug_active(state_dir, now),
-                 modes.debug_until(state_dir), report.test_windows(state_dir))
+    from ark_relay.core.statestore import StateCorruptError  # noqa: PLC0415
+    try:
+        armed = modes.skip_armed(state_dir)
+    except StateCorruptError as exc:
+        _log_shiftcheck.error("收工体检读取跳过关机标记失败（%s），保守按未挂标记继续", exc)
+        armed = False
+    dbg_on = modes.debug_active(state_dir, now)
+    try:
+        dbg_until = modes.debug_until(state_dir)
+    except StateCorruptError as exc:
+        _log_shiftcheck.error("收工体检读取调试模式截止时刻失败（%s），按未知展示", exc)
+        dbg_until = "状态记录暂时读不出"
+    return judge(ann, armed, dbg_on, dbg_until, report.test_windows(state_dir))
 
 
 def finished_shift(eng, now: datetime) -> "dict | None":

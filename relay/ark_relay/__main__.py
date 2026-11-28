@@ -289,73 +289,119 @@ def cmd_banners(cfg: Config) -> int:
     return 0 if not failed and not tr.withheld else 1
 
 
-def _acquire_singleton(cfg: Config) -> object | None:
-    """本机模式单实例锁：用 open(lock, 'x') 原子独占建锁（写完 PID 后 os.fsync），彻底消除双进程同时启动 TOCTOU 竞态。"""
+class _SingletonLock:
+    """OS 内核非阻塞文件锁句柄：持久锁定 relay.lock（绝不 unlink），退出或主动释放时解锁并关 fd。"""
+
+    def __init__(self, fd: int, path: Path) -> None:
+        self._fd: int | None = fd
+        self.path = path
+        self._guard = threading.Lock()
+        atexit.register(self.release)
+
+    def release(self) -> None:
+        """幂等释放内核锁并关闭文件描述符（绝不删除 relay.lock，彻底杜绝 unlink TOCTOU 竞态）。"""
+        with self._guard:
+            fd = self._fd
+            if fd is None:
+                return
+            self._fd = None
+        try:
+            atexit.unregister(self.release)
+        except Exception:  # noqa: BLE001 - 解释器退出阶段忽略注销异常
+            pass
+        _unlock_fd(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    # 兼容既有调用方与测试的 .close() 释放接口
+    close = release
+
+    def __enter__(self) -> _SingletonLock:
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.release()
+
+
+def _unlock_fd(fd: int) -> None:
+    """释放单个已打开文件描述符上的 OS 内核排他锁（跨 POSIX / Windows）。"""
+    try:
+        if sys.platform.startswith("win"):
+            import msvcrt  # noqa: PLC0415
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl  # noqa: PLC0415
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+def _read_lock_pid(fd: int) -> int:
+    """尽力从已打开的锁文件读取当前持锁编号；读不到或格式非法返回 0。"""
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        raw = os.read(fd, 64).decode("ascii", errors="ignore").strip()
+        pid = int(raw) if raw else 0
+        return pid if pid > 0 else 0
+    except (OSError, ValueError):
+        return 0
+
+
+def _acquire_singleton(cfg: Config) -> _SingletonLock | None:
+    """本机模式单实例锁：基于持久 relay.lock 的 OS 内核非阻塞排他锁（POSIX flock / Windows msvcrt.locking）。
+
+    绝不 unlink relay.lock：进程异常退出或断电后内核自动释放锁，彻底根治「查死 PID 再 unlink」导致的 TOCTOU 竞态。
+    """
     cfg.state_dir.mkdir(parents=True, exist_ok=True)
     lock = cfg.state_dir / "relay.lock"
-    my_pid = str(os.getpid())
-    fh = None
-    for _ in range(2):
+    fd = os.open(str(lock), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if sys.platform.startswith("win"):
+            import msvcrt  # noqa: PLC0415
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl  # noqa: PLC0415
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, OSError):
+        pid = _read_lock_pid(fd)
         try:
-            # 原子独占建锁：若另一进程抢先建锁立刻抛 FileExistsError，绝不互相覆盖
-            fh = open(lock, "x", encoding="utf-8")
-            break
-        except FileExistsError:
-            try:
-                pid = int(lock.read_text(encoding="utf-8").strip() or 0)
-            except (OSError, ValueError):
-                pid = 0
-            if not pid:
-                # 刚被并发实例建出但尚未落盘 PID 的极短窗口：稍等重读一次，仍为空且刚创建则退让不误删
-                try:
-                    age = time.time() - lock.stat().st_mtime
-                except OSError:
-                    age = 999.0
-                if age < 2.0:
-                    time.sleep(0.05)
-                    try:
-                        pid = int(lock.read_text(encoding="utf-8").strip() or 0)
-                    except (OSError, ValueError):
-                        pid = 0
-                    if not pid:
-                        print("✗ 已有另一份中继正在同时启动，本次不启动", file=sys.stderr)
-                        return None
-            if pid and _pid_alive(pid):
-                print(f"✗ 已有中继在运行（编号 {pid}），本次不启动", file=sys.stderr)
-                return None
-            # 原进程已退出（或断电留下的陈旧死锁）：删掉后重试一次原子独占建锁
-            try:
-                lock.unlink(missing_ok=True)
-            except OSError:
-                return None
-    if fh is None:
-        print("✗ 已有另一份中继正在同时启动，本次不启动", file=sys.stderr)
+            os.close(fd)
+        except OSError:
+            pass
+        if pid > 0:
+            print(f"✗ 已有中继在运行（编号 {pid}），本次不启动", file=sys.stderr)
+        else:
+            print("✗ 已有中继在运行，本次不启动", file=sys.stderr)
         return None
     try:
-        fh.write(f"{my_pid}\n")
-        fh.flush()
-        os.fsync(fh.fileno())
+        # 持锁后再覆盖写入当前进程编号并刷盘，确保竞争者绝不会覆盖活锁内容
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        payload = f"{os.getpid()}\n".encode("ascii")
+        view = memoryview(payload)
+        written = 0
+        while written < len(payload):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("写入中继锁文件返回 0 字节")
+            written += n
+        os.fsync(fd)
     except BaseException:
-        fh.close()
+        _unlock_fd(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
         raise
-
-    def _release() -> None:
-        try:
-            fh.close()
-        except OSError:
-            pass
-        try:
-            if lock.exists() and lock.read_text(encoding="utf-8").strip() == my_pid:
-                lock.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-    atexit.register(_release)
-    return fh
+    return _SingletonLock(fd, lock)
 
 
 def _pid_alive(pid: int) -> bool:
-    """检查锁文件里的 PID 是否还活着（fail-closed：读不到状态 UNKNOWN 一律按存活算，绝不误删活 relay.lock）。"""
+    """检查锁文件里的 PID 是否还活着（fail-closed：读不到状态 UNKNOWN 一律按存活算）。"""
     return winproc.pid_state(pid) is not winproc.ProcState.GONE
 
 
@@ -365,8 +411,10 @@ def cmd_local(cfg: Config) -> int:
         for p in problems:
             print(f"✗ {p}", file=sys.stderr)
         return 1
+    _singleton_lock: _SingletonLock | None = None
     try:
-        if _acquire_singleton(cfg) is None:
+        _singleton_lock = _acquire_singleton(cfg)
+        if _singleton_lock is None:
             return 1
     except Exception:
         # The lock is a convenience, not a precondition. A relay that refuses

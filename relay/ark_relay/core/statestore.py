@@ -1006,14 +1006,28 @@ class StateStore:
             if normalized_json == db_data:
                 return False
             stamp = datetime.now(tz=SERVER_TZ).strftime("%Y%m%d-%H%M%S")
-            for src, bak_name in (
-                (self.db_path, f"{DB_FILE}.pre-reimport-{stamp}.bak"),
-                (self.json_path, f"{FILE}.reimport-{stamp}.bak"),
-            ):
+            db_bak = self.dir / f"{DB_FILE}.pre-reimport-{stamp}.bak"
+            try:
+                # 优先用 SQLite 在线备份接口导出完整独立备份，连同尚未 checkpoint 的 -wal 提交页一并保全
+                bak_conn = sqlite3.connect(str(db_bak))
                 try:
-                    shutil.copy2(src, self.dir / bak_name)
-                except OSError as exc:
-                    log.warning("回退重迁前留存备份 %s 失败（%s），继续安全合并", bak_name, exc)
+                    conn.backup(bak_conn)
+                finally:
+                    bak_conn.close()
+            except (sqlite3.Error, OSError) as exc:
+                log.warning("回退重迁前在线备份 %s 失败（%s），改用文件拷贝并附带 WAL", db_bak.name, exc)
+                try:
+                    shutil.copy2(self.db_path, db_bak)
+                    wal_src = self.dir / f"{DB_FILE}-wal"
+                    if wal_src.is_file() and wal_src.stat().st_size > 0:
+                        shutil.copy2(wal_src, self.dir / f"{db_bak.name}-wal")
+                except OSError as exc2:
+                    log.warning("回退重迁前留存备份 %s 失败（%s），继续安全合并", db_bak.name, exc2)
+            json_bak = self.dir / f"{FILE}.reimport-{stamp}.bak"
+            try:
+                shutil.copy2(self.json_path, json_bak)
+            except OSError as exc:
+                log.warning("回退重迁前留存备份 %s 失败（%s），继续安全合并", json_bak.name, exc)
             merged = _merge_rollback_state(db_data, parsed)
             now_s = _now_iso()
             mirror_text = _serialize_mirror_json(merged)

@@ -18,6 +18,7 @@ import re
 from datetime import datetime, timedelta
 from ark_relay.core.config import SERVER_TZ, atomic_write_text
 from ark_relay.core.ledger import split_test, test_windows
+from ark_relay.core.statestore import StateCorruptError
 from pathlib import Path
 from ark_relay.core import texts, collector, ledger as core, ledger as ledger_report, plan
 from ark_relay.features import banners
@@ -281,7 +282,11 @@ def _maybe_interim_report(eng, now: datetime | None = None) -> None:
         return
     now = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
     day = now.strftime("%Y-%m-%d")
-    if eng.state.report_sent(day):
+    try:
+        if eng.state.report_sent(day):
+            return
+    except StateCorruptError as exc:
+        log.error("临时查看读取状态库失败（%s），本轮不发送", exc)
         return
     if now >= eng._report_cutoff(now):
         return          # the real daily report is due; let it do the talking
@@ -294,21 +299,31 @@ def _maybe_interim_report(eng, now: datetime | None = None) -> None:
         return
     # Once per finished daytime round, not once per day: a later run adds
     # entries past the covered mark and gets its own interim.
-    covered = eng.state.interim_covered(day)
+    try:
+        covered = eng.state.interim_covered(day)
+    except StateCorruptError as exc:
+        log.error("临时查看读取覆盖条数失败（%s），本轮不发送", exc)
+        return
     if len(entries) <= covered:
         return
     # Our own test runs (run-one.sh --test) never reach his phone: a round
     # made only of test-window records is marked covered without a push.
     fresh, _tests = core.split_test(entries[covered:], test_windows(eng.cfg.state_dir))
     if not fresh:
-        eng.state.mark_interim_sent(day, len(entries))
+        try:
+            eng.state.mark_interim_sent(day, len(entries))
+        except StateCorruptError as exc:
+            log.error("临时查看写入跳过测试窗标记失败（%s）", exc)
         log.info("%s 这一轮只有测试窗口里的记录，不推速览", day)
         return
     # Judge manual-vs-scheduled from this round's new entries only; the
     # earlier rounds have each already been reported on their own.
     label = "手动执行" if eng._round_is_manual(fresh) else "临时查看"
     if eng.send_daily_now(mark=False, label=label):
-        eng.state.mark_interim_sent(day, len(entries))
+        try:
+            eng.state.mark_interim_sent(day, len(entries))
+        except StateCorruptError as exc:
+            log.error("临时查看发送后写入覆盖标记失败（%s）", exc)
         log.info("🔎 %s 已推送「%s」（覆盖 %d 条记录）", day, label, len(entries))
 
 
@@ -322,7 +337,13 @@ def _maybe_daily_report(eng, now: datetime | None = None) -> None:
     # otherwise it sends an incomplete summary right at 00:00 and locks report:<yday>.
     # 来龙去脉见 docs/CODE-HISTORY.md「report.py:_maybe_daily_report」
     yday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
-    if not eng.state.report_sent(yday) and (
+    try:
+        yday_sent = eng.state.report_sent(yday)
+    except StateCorruptError as exc:
+        # 状态库损坏时保守暂停日报发送，防止丢失已发标记后每轮重复刷屏
+        log.error("日报检查读取状态库失败（%s），本轮暂停发送日报", exc)
+        return
+    if not yday_sent and (
             y_entries := eng.state.read_ledger(yday)):
         wait = _report_wait(eng, now, eng.state.read_ledger(day) + y_entries)
         if wait is not None:
@@ -334,9 +355,16 @@ def _maybe_daily_report(eng, now: datetime | None = None) -> None:
             if errors := eng.notifier.send(title + "（补发）", body, daily=True):
                 log.error("昨日日报补发失败，稍后重试: %s", "；".join(errors))
             else:
-                eng.state.mark_report_sent(yday)
+                try:
+                    eng.state.mark_report_sent(yday)
+                except StateCorruptError as exc:
+                    log.error("昨日日报补发后写入已发标记失败（%s）", exc)
                 log.info("📋 %s 日报已补发（%d 条记录）", yday, len(y_entries))
-    if eng.state.report_sent(day):
+    try:
+        if eng.state.report_sent(day):
+            return
+    except StateCorruptError as exc:
+        log.error("日报检查读取当日已发标记失败（%s），本轮暂停发送日报", exc)
         return
     entries = eng.state.read_ledger(day)
     if not entries:
