@@ -9650,14 +9650,23 @@ def _part_okww_reward_fsm():  # noqa: C901
         t.in_team = lambda: (now().get("team", True), None, None)
         t.has_claim_stamina = lambda: (not now().get("team", True)) and now().get("sign", False)
         t.has_claim = lambda: (not now().get("team", True)) and now().get("pill", False)
-        t.ocr = lambda box=None, **kw: [now().get("text", "")] if now().get("text") else []
+        def ocr(box=None, **kw):
+            # 按位置读：标题区、正文区各回各的字，别处回整屏字。
+            if box == ns["_DIALOG_TITLE"]:
+                return [x for x in [now().get("title", "")] if x]
+            if box == ns["_DIALOG_BODY"]:
+                return list(now().get("body", []))
+            return [now().get("text", "")] if now().get("text") else []
+        t.ocr = ocr
         t.box_of_screen = lambda *a, **kw: a
         t.find_f_with_claim_text = lambda: "F" if now().get("claim_f") else None
 
         def find_f_with_text(target_text=None):
+            # 只回答「结晶」那一问（其余文字一律读不到）；不带字的问法在新版里不该再被用来放行。
             if target_text is not None:
-                return "F" if now().get("echo_f") else None
-            return "F" if (now().get("claim_f") or now().get("any_f") or now().get("echo_f")) else None
+                return "F" if now().get("crystal_f") else None
+            return "F" if (now().get("claim_f") or now().get("any_f") or now().get("echo_f")
+                           or now().get("crystal_f")) else None
         t.find_f_with_text = find_f_with_text
         t.absorb_echo_text = lambda: "吸收"
         t.in_combat = lambda: now().get("fight", False)
@@ -9678,9 +9687,13 @@ def _part_okww_reward_fsm():  # noqa: C901
         t.screenshot = lambda name: t.shots.append(name)
         return t
 
-    DIALOG = {"team": False, "sign": True, "text": "领取奖励 单倍 40 双倍 80 103/240"}
-    WEEKLY_DIALOG = {"team": False, "text": "领取奖励需消耗60点结晶波片，请确认是否领取？ 取消 确认"}
-    POPUP = {"team": False, "pill": True, "text": "网络连接异常 重试 取消"}
+    # 21:54 截图原样：标题「领取奖励」，正文「可消耗结晶波片领取对应奖励…」，按钮「单倍领取 / 双倍领取」。
+    DIALOG = {"team": False, "sign": True, "title": "领取奖励",
+              "body": ["可消耗结晶波片领取对应奖励，请确认是否领取？", "40", "单倍领取", "80", "双倍领取"]}
+    WEEKLY_DIALOG = {"team": False, "body": ["领取奖励需消耗60点结晶波片，请确认是否领取？", "取消", "确认"]}
+    POPUP = {"team": False, "pill": True, "title": "提示", "body": ["网络连接异常", "重试", "取消"]}
+    # 压暗背景里残留着这几个字，但不在框的位置上（整屏读得到，标题区、正文区读不到）。
+    GHOST = {"team": False, "text": "领取奖励 单倍领取 双倍领取 结晶波片"}
 
     def raised(fn):
         try:
@@ -9695,11 +9708,16 @@ def _part_okww_reward_fsm():  # noqa: C901
     check("一步没走、一下没转", t.events, [])
     check("说了框开着", any("领奖框已经开着" in x for x in t.logs), True)
 
-    print("\n[框是读字认出来的（没有「!」特征）：「领取奖励」加「单倍/双倍」]")
+    print("\n[框是按位置读字认出来的（没有「!」特征）：标题「领取奖励」，按钮「单倍/双倍」]")
     t = task([{**DIALOG, "sign": False}])
     check("认成框", (t.walk_to_treasure(), t.events), (None, []))
 
-    print("\n[周本结晶框：「领取奖励」加「结晶波片」]")
+    print("\n[审查 M1：压暗背景里残留这几个字、位置不对 → 不算框]")
+    check("不认成框", ns["_reward_dialog"](task([GHOST])), "")
+    check("标题对、正文按钮区没有单倍双倍结晶波片 → 不算框",
+          ns["_reward_dialog"](task([{"team": False, "title": "领取奖励", "body": ["确认", "取消"]}])), "")
+
+    print("\n[周本结晶框：正文同一行「领取奖励需消耗…结晶波片」]")
     check("周本框认成 weekly", ns["_reward_dialog"](task([WEEKLY_DIALOG])), "weekly")
 
     print("\n[审查打回的反例：普通双按钮弹窗（断网重试、复苏）不许当成领奖框]")
@@ -9729,8 +9747,20 @@ def _part_okww_reward_fsm():  # noqa: C901
     check("没把声骸 F 当领奖", t.walk_to_treasure(), None)
     check("走过去找真宝箱", t.events, ["walk"])
 
-    print("\n[F 的字读不出来，但不是声骸：算领奖 F（上游也会退一步接受任何 F）]")
-    t = task([{"any_f": True}])
+    print("\n[审查 M0：F 的字读不出来 → 不算领奖 F，不交出去按（白名单）]")
+    t = task([{"any_f": True}] * 12)
+    check("读不出字的 F 不交出去：转完一圈抛没走到", raised(t.walk_to_treasure), "WaitFailed")
+    check("……一直在转视角找，没走路", set(t.events), {"turn"})
+    print("\n[审查 M0：声骸 F 在脚边，字偶发一帧读不出 / 全程读不出 / F 不是白色，都不按]")
+    t = task([{"echo_f": True, "any_f": True, "icon": True}, {"echo_f": True, "icon": True},
+              {"icon": True, "claim_f": True}])
+    check("偶发读不出那一帧没交出去，最后交出的是真领奖 F", (t.walk_to_treasure(), t.events), (None, ["walk", "walk"]))
+    t = task([{"echo_f": True, "any_f": True}] * 12)
+    check("全程读不出：不交出去，抛没走到", raised(t.walk_to_treasure), "WaitFailed")
+    t = task([{"echo_f": True}] * 12)
+    check("F 不是白色（带字的问法读不到）：不交出去", raised(t.walk_to_treasure), "WaitFailed")
+    print("\n[周本结晶的 F：读到「结晶」也算领奖 F]")
+    t = task([{"crystal_f": True}])
     check("接受", (t.walk_to_treasure(), t.events), (None, []))
 
     print("\n[无音区 Boss 没打完、又打起来了：按没走到抛 WaitFailedException，上游接着打]")
@@ -9738,6 +9768,31 @@ def _part_okww_reward_fsm():  # noqa: C901
     check("抛上游那个异常", raised(t.walk_to_treasure), "WaitFailed")
     t = task([{"fight": True}])
     check("调用方说了别抛：返回 None", t.walk_to_treasure(raise_if_not_found=False), None)
+
+    print("\n[审查 M2：走路时角色倒下（CharDeadException 一类）→ 原样往外抛，不吞]")
+    class Dead(Exception):
+        pass
+    ns["_REWARD_PASS"] = ns["_REWARD_PASS"] + (Dead,)
+    t = task([{"icon": True}])
+
+    def die(*a, **kw):
+        raise Dead()
+    t.do_walk_to_box = die
+    check("倒下往外抛", raised(t.walk_to_treasure), "Dead")
+    t = task([{"team": False}])
+
+    def die2():
+        raise Dead()
+    t.has_claim_stamina = die2
+    check("认框时倒下也往外抛", raised(t.walk_to_treasure), "Dead")
+    t = task([{"icon": True}, {"icon": True, "claim_f": True}])
+
+    def gone(*a, **kw):
+        t.events.append("walk")
+        t.i += 1
+        raise WaitFailed()
+    t.do_walk_to_box = gone
+    check("走着走着图标没了（上游超时）：吞掉这一下，接着认状态", (t.walk_to_treasure(), t.events), (None, ["walk"]))
 
     print("\n[任务被停：照样往外抛，不吞]")
     t = task([{"icon": True}])
