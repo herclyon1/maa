@@ -622,7 +622,7 @@ def _check_mas_endpoints(version: str, *, mode: str = "auto",
     missing = [p for p in required if p not in paths]
     if missing:
         log.info("预更新：AUTO-MAS %s 后端缺少中继依赖路径：%s", version, "、".join(missing))
-        log.warning("预更新：AUTO-MAS %s 后端缺少 %d 项中继依赖路径，请检查升级兼容（详见日志）",
+        log.warning("预更新：AUTO-MAS %s 后端缺少 %d 项中继依赖路径，待这边核对升级兼容（详见日志）",
                     version, len(missing))
         _note(problems,
               f"AUTO-MAS 后端路径核对：{version} 缺少 {len(missing)} 项中继依赖路径"

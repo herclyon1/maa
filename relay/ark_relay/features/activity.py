@@ -33,10 +33,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from ark_relay.core import texts
-from ark_relay.core.config import SERVER_TZ, atomic_write_text, read_json_loud
+from ark_relay.core.config import SERVER_TZ, atomic_write_text, quarantine_corrupt_file, read_json_loud
 
 log = logging.getLogger("ark.activity")
-_unreadable: set[tuple[str, str]] = set()
 
 SCRIPT = "OK-WW"
 LABEL = "每日活跃满 100"          # outcome.daily_reward_checks
@@ -62,12 +61,15 @@ def read(state_dir, day: str) -> dict:
     if not state_dir:
         return {}
     f = _file(state_dir, day)
-    key = (str(state_dir), day)
     rec, corrupt = read_json_loud(f, what=f"鸣潮活跃晚班补记录（{day}）", logger=log, expect_type=dict)
     if corrupt:
-        _unreadable.add(key)
+        # 坏文件不能卡住关机和日报：挪开当作没有记录，隔离不了也照样放行
+        moved = quarantine_corrupt_file(f)
+        if moved is not None:
+            log.info("鸣潮活跃晚班补记录（%s）损坏已隔离至 %s，不阻塞日报与关机", day, moved.name)
+        else:
+            log.info("鸣潮活跃晚班补记录（%s）损坏且未能隔离，跳过本记录，不阻塞日报与关机", day)
         return {}
-    _unreadable.discard(key)
     return rec if isinstance(rec, dict) else {}
 
 
@@ -351,8 +353,6 @@ def holding(eng, now: "datetime | None" = None) -> str:
     now = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
     day = now.strftime("%Y-%m-%d")
     rec = read(eng.cfg.state_dir, day)
-    if (str(eng.cfg.state_dir), day) in _unreadable:
-        return "鸣潮活跃晚班补记录读不出来，先不关机"
     due = _at(rec.get("due"))
     if not rec or due is None or now < due or rec.get("result") in ("landed", "gave_up"):
         return ""

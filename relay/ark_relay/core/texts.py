@@ -182,7 +182,7 @@ ALARM_SHUTDOWN_ABORTED = "🚨 故障留机期间拦下外部关机"
 ALARM_EARLY_SHUTDOWN = "🚨 上次故障未修完时被提前关机"
 ALARM_EARLY_NO_LOG = "系统日志读不到，无法确认上次关机发起方。"
 ALARM_EARLY_NO_1074 = "系统日志里没有正常关机记录（直接断电或系统崩溃，无法确认发起方）。"
-ALARM_HOLD_CORRUPT = "故障留机锁的保存内容损坏，已强制清理；请核查上次故障是否已修完。"
+ALARM_HOLD_CORRUPT = "故障留机锁的保存内容损坏，已强制清理；已交由这边核查上次故障是否已修完。"
 
 
 def alarm_hold_expired_body(reason: str, boot: str, in_window: bool) -> str:

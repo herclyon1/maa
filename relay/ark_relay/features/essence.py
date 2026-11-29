@@ -34,7 +34,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from ark_relay.core import notify, texts
-from ark_relay.core.config import SERVER_TZ, atomic_write_text, read_json_loud
+from ark_relay.core.config import SERVER_TZ, atomic_write_text, quarantine_corrupt_file, read_json_loud
 
 log = logging.getLogger("ark.essence")
 
@@ -197,8 +197,6 @@ FOLLOWUP_MAX_TRIES = 3
 FOLLOWUP_RETRY_GAP_S = 120
 FOLLOWUP_STALE = timedelta(minutes=45)
 FOLLOWUP_SLACK = timedelta(minutes=2)
-
-_unreadable_followup: set[tuple[str, str]] = set()
 
 
 def _dir(state_dir) -> Path:
@@ -419,17 +417,21 @@ def _try_restore(cfg, notifier) -> "tuple[str, str]":
 def _read_followup(state_dir, day: str) -> dict:
     if not state_dir:
         return {}
-    key = (str(state_dir), day)
+    f = _followup_file(state_dir, day)
     data, corrupt = read_json_loud(
-        _followup_file(state_dir, day),
+        f,
         what=f"终末地基质补刷记录（{day}）",
         logger=log,
         expect_type=dict,
     )
     if corrupt:
-        _unreadable_followup.add(key)
+        # 坏文件不能卡住关机和日报：挪开当作没有记录，隔离不了也照样放行
+        moved = quarantine_corrupt_file(f)
+        if moved is not None:
+            log.info("终末地基质补刷记录（%s）损坏已隔离至 %s，不阻塞日报与关机", day, moved.name)
+        else:
+            log.info("终末地基质补刷记录（%s）损坏且未能隔离，跳过本记录，不阻塞日报与关机", day)
         return {}
-    _unreadable_followup.discard(key)
     return data if isinstance(data, dict) else {}
 
 
@@ -477,8 +479,6 @@ def holding(eng, now: "datetime | None" = None) -> str:
     days = ((cur - timedelta(days=1)).strftime("%Y-%m-%d"), cur.strftime("%Y-%m-%d"))
     for d in days:
         rec = _read_followup(sd, d)
-        if (str(sd), d) in _unreadable_followup:
-            return "终末地基质补刷记录读不出来，先不关机"
         res = rec.get("result")
         if d == days[1] and res in ("booked", "couldnt_run"):
             return texts.ESSENCE_FOLLOWUP_WAIT
@@ -652,7 +652,7 @@ def _settle_followup(eng, at: datetime) -> None:
     today = at.strftime("%Y-%m-%d")
     for d in (yday, today):
         fup = _read_followup(sd, d)
-        if (str(sd), d) in _unreadable_followup or not fup:
+        if not fup:
             continue
         res = fup.get("result")
         if res == "dispatched" and not _fresh_followup(fup, at):
@@ -692,7 +692,7 @@ def _maybe_run_followup(eng, at: datetime) -> bool:
         return False
     today = at.strftime("%Y-%m-%d")
     fup = _read_followup(sd, today)
-    if (str(sd), today) in _unreadable_followup or not fup:
+    if not fup:
         return False
     if fup.get("result") not in ("booked", "couldnt_run"):
         return False
@@ -786,7 +786,7 @@ def _book_followup_if_due(sd, today: str, run_id: str, pending: dict, at: dateti
         log.info("基质刷垫子：只剩 %d 点理智（不足 %d），不单独补刷", left, FILLER_MIN_SANITY)
         return
     existing = _read_followup(sd, today)
-    if (str(sd), today) in _unreadable_followup or existing:
+    if existing:
         log.info("基质刷垫子：今天（%s）已有补刷记录，不再重复安排", today)
         return
     _write_followup(sd, today, {

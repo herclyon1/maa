@@ -697,7 +697,7 @@ def parse_ak_schedule(js: str) -> "list[tuple[str, datetime, bool]]":
     )
     if final_total < rough or (final_total == 0 and _AK_KEY_NAME.search(raw) and _AK_KEY_START.search(raw)):
         log.warning(
-            "方舟一图流排期解析结果少于原文条目数（解析 %d 条，原文检测到 %d 条），请核查页面格式是否变化",
+            "方舟一图流排期解析结果少于原文条目数（解析 %d 条，原文检测到 %d 条），已记入告警待这边核对页面格式",
             final_total, max(rough, 1),
         )
 
@@ -791,7 +791,7 @@ def parse_ef_yituliu(rows) -> "list[tuple[str, str, datetime, datetime]]":
             and _EF_KEY_START.search(rows) and _EF_KEY_END.search(rows)
         ):
             log.warning(
-                "终末地一图流排期解析结果少于原文条目数（解析 %d 条，原文检测到 %d 条），请核查页面格式是否变化",
+                "终末地一图流排期解析结果少于原文条目数（解析 %d 条，原文检测到 %d 条），已记入告警待这边核对页面格式",
                 final_total, max(rough, 1),
             )
 

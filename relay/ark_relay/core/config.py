@@ -172,18 +172,36 @@ def read_json_loud(
         dst.debug("读取 %s（%s）失败：%s: %s", what, p_str, type(exc).__name__, exc)
         if key not in _READ_JSON_ERRS:
             _READ_JSON_ERRS.add(key)
-            dst.warning("%s读不出来（%s），请排查磁盘或设置内容", what, _cn_io_err(exc))
+            dst.warning("%s读不出来（%s），已按安全降级跳过并交由这边核查", what, _cn_io_err(exc))
         return None, True
     if expect_type is not None and not isinstance(data, expect_type):
         key = (p_str, f"type:{type(data).__name__}")
         dst.debug("%s（%s）类型不符：得到 %s", what, p_str, type(data).__name__)
         if key not in _READ_JSON_ERRS:
             _READ_JSON_ERRS.add(key)
-            dst.warning("%s内容结构不对，没能按预期读入", what)
+            dst.warning("%s内容结构不对，已按安全降级跳过并交由这边核查", what)
         return None, True
     for k in [k for k in _READ_JSON_ERRS if k[0] == p_str]:
         _READ_JSON_ERRS.discard(k)
     return data, False
+
+
+def quarantine_corrupt_file(path: Path) -> "Path | None":
+    """把读不出来的状态文件原子地挪成 `<名>.corrupt-<时间>`，让后续读取当作「没有记录」继续走；
+    不是普通文件（目录、符号链接）或挪不动时返回 None，调用方照样要放行，不能因此卡住关机和日报。"""
+    try:
+        if not path.is_file() or path.is_symlink():
+            return None
+        ts = datetime.now(tz=SERVER_TZ).strftime("%Y%m%d%H%M%S")
+        dest = path.with_name(f"{path.name}.corrupt-{ts}")
+        n = 0
+        while dest.exists():
+            n += 1
+            dest = path.with_name(f"{path.name}.corrupt-{ts}-{n}")
+        os.replace(path, dest)
+        return dest
+    except OSError:
+        return None
 
 
 def mas_base() -> str:

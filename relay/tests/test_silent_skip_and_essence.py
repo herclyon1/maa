@@ -721,19 +721,67 @@ def _part_silent_skip_fail_loud():
     finally:
         rel()
 
-    # 4. activity fail-closed holding & report corrupt collect-retry
+    # 4. 坏记录文件：照样告警，但不再卡死关机和日报（独立盲审 b5868ab3 VETO 的回归）
+    from ark_relay.features import essence as _essence
+    USER_DUMP = ("请排查", "请检查", "请核查", "请手动", "请处理")
     act_f = activity._file(sd, "2026-11-29")
     act_f.parent.mkdir(parents=True, exist_ok=True)
     act_f.write_text("{bad", encoding="utf-8")
     g, rel = _cap(activity)
     try:
         fake_eng = SimpleNamespace(cfg=SimpleNamespace(state_dir=sd))
-        hold_msg = activity.holding(fake_eng, datetime(2026, 11, 29, 12, 0, tzinfo=config.SERVER_TZ))
-        check("activity.holding fails closed on corrupt file", ("读不出来" in hold_msg, len(g.recs)), (True, 1))
+        t_act = datetime(2026, 11, 29, 12, 0, tzinfo=config.SERVER_TZ)
+        hold_msg = activity.holding(fake_eng, t_act)
+        quarantined = sorted(x.name for x in act_f.parent.glob("2026-11-29.json.corrupt-*"))
+        check("activity.holding on corrupt file: no block, 1 WARNING, file quarantined",
+              (hold_msg, len(g.recs), len(quarantined), act_f.exists()), ("", 1, 1, False))
+        check("activity.holding 6h later still not blocking",
+              activity.holding(fake_eng, t_act + timedelta(hours=6)), "")
+        check("activity corrupt WARNING has no user-dump wording", any(w in g.recs[0][1] for w in USER_DUMP), False)
         warnings_seen.append(g.recs[0][1])
-        warnings_seen.append(hold_msg)
     finally:
         rel()
+
+    ess_sd = tmpdir("ark-essence-corrupt-")
+    ess_eng = SimpleNamespace(cfg=SimpleNamespace(state_dir=ess_sd))
+    t_ess = datetime(2026, 11, 29, 12, 0, tzinfo=config.SERVER_TZ)
+    (ess_sd / "essence").mkdir(parents=True, exist_ok=True)
+    (ess_sd / "essence" / "followup-2026-11-28.json").write_text("{bad", encoding="utf-8")
+    (ess_sd / "essence" / "followup-2026-11-29.json").write_text("{bad", encoding="utf-8")
+    g, rel = _cap(_essence)
+    try:
+        ess_hold = _essence.holding(ess_eng, t_ess)
+        ess_q = sorted(x.name for x in (ess_sd / "essence").glob("followup-*.json.corrupt-*"))
+        check("essence.holding on 2 corrupt followup files: no block, 2 WARNING, both quarantined",
+              (ess_hold, len(g.recs), len(ess_q)), ("", 2, 2))
+        check("essence.holding 6h later still not blocking", _essence.holding(ess_eng, t_ess + timedelta(hours=6)), "")
+        check("essence corrupt WARNING has no user-dump wording",
+              any(w in m for _, m, _ in g.recs for w in USER_DUMP), False)
+        warnings_seen.extend(m for _, m, _ in g.recs)
+    finally:
+        rel()
+
+    # 隔离不了（那个位置是个文件夹）：照样告警、照样放行，不能卡死
+    dir_sd = tmpdir("ark-essence-dir-")
+    dir_eng = SimpleNamespace(cfg=SimpleNamespace(state_dir=dir_sd))
+    (dir_sd / "essence" / "followup-2026-11-29.json").mkdir(parents=True)
+    g, rel = _cap(_essence)
+    try:
+        check("essence.holding with unquarantinable (directory) record: warns, not blocking",
+              (_essence.holding(dir_eng, t_ess), len(g.recs) >= 1), ("", True))
+    finally:
+        rel()
+
+    # 通用读盘告警的原文也不许叫人动手
+    cfg_bad = tmpdir("ark-readjson-") / "x.json"
+    cfg_bad.write_text("{bad", encoding="utf-8")
+    config.reset_read_json_errs()
+    g, rel = _wrap_logger(config._CONFIG_LOG)
+    try:
+        config.read_json_loud(cfg_bad, what="测试文件", logger=config._CONFIG_LOG, expect_type=dict)
+    finally:
+        rel()
+    check("read_json_loud warning has no user-dump wording", any(w in m for _, m, _ in g.recs for w in USER_DUMP), False)
 
     retry_f = sd / "collect-retry" / "2026-11-29.json"
     retry_f.parent.mkdir(parents=True, exist_ok=True)
