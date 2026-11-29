@@ -14,6 +14,8 @@
 #   - 「继续专精」开着。
 #   这样 MAA 先进训练室，收掉练完的那一级，马上续下一级，把人锁在训练室里，再跑常规换班。
 # 不改上游文件，只在写出去的任务队列里插一项。任何异常都吞掉，照原样写，绝不影响 AUTO-MAS 起 MAA。
+# AUTO-MAS 跑完写回母本时（AutoProxy._merge_task_queue 会追加「基线有、存档没有」的条目），母本里也会带上这一项。
+#   它不影响下一趟：AutoProxy 重建队列时按名字取「基建换班」；中继开机去重按名字放过它。
 # 删掉这两个文件即恢复原样。中继侧的 mastercfg.TRAINING_FIRST_NAME 必须和这里的 NAME 一字不差：
 #   开机去重靠这个名字放过这一项。
 import sys
@@ -24,7 +26,8 @@ NAME = "训练室先续练"
 
 
 def _training_room(room) -> bool:
-    return isinstance(room, dict) and room.get("Room") == "Training"
+    """勾选着的训练室。MAA 会把 9 个房间都补进清单，没勾选的只是 IsEnabled=false（只把勾选的发给 MaaCore）。"""
+    return isinstance(room, dict) and room.get("Room") == "Training" and room.get("IsEnabled", True) is True
 
 
 def add_training_first(gui_new_set) -> bool:
@@ -70,7 +73,10 @@ def _install(module):
 
     def write_file(path, payload, *args, **kwargs):
         try:
-            if getattr(path, "name", str(path)).endswith("gui.new.json") and isinstance(payload, dict):
+            # 只改发给 MAA 运行用的那一份；AUTO-MAS 存档和母本（…/ConfigFile/gui.new.json）不插。
+            parent = getattr(getattr(path, "parent", None), "name", "")
+            if (getattr(path, "name", str(path)).endswith("gui.new.json") and parent != "ConfigFile"
+                    and isinstance(payload, dict)):
                 if add_training_first(payload):
                     _note("基建换班前面插了「训练室先续练」：先收练完的专精、马上续下一级，再跑常规换班")
         except Exception:
@@ -111,6 +117,9 @@ class _WhenImported:
                     _install(module)
                 except Exception:
                     pass
+
+            def __getattr__(self, attr):
+                return getattr(real, attr)
 
         spec.loader = _Loader()
         return spec

@@ -6465,6 +6465,15 @@ def _part_automas_training_first():
                           ("没训练室", {"RoomList": [r for r in rooms if r["Room"] != "Training"]})):
         d = doc(start, {**infrast, **change})
         check(f"{label}：不插", (ns["add_training_first"](d), len(d["Configurations"]["Default"]["TaskQueue"])), (False, 2))
+    # MAA 把 9 个房间都补进清单，没勾选的只是 IsEnabled=false（审查 74a8b83d 必改 1）。
+    off = [{**r, "IsEnabled": r["Room"] != "Training"} for r in rooms]
+    d = doc(start, {**infrast, "RoomList": off})
+    check("训练室在清单里但没勾选：不插", (ns["add_training_first"](d), len(d["Configurations"]["Default"]["TaskQueue"])), (False, 2))
+    on = [{**r, "IsEnabled": r["Room"] in ("Trade", "Training")} for r in rooms]
+    d = doc(start, {**infrast, "RoomList": on})
+    check("勾选着的训练室：插，前置任务只带勾选着的那一个",
+          (ns["add_training_first"](d), d["Configurations"]["Default"]["TaskQueue"][1]["RoomList"]),
+          (True, [{"Room": "Training", "IsEnabled": True}]))
     check("没有 Default 方案：不插不报错", ns["add_training_first"]({"Configurations": {}}), False)
     check("不是字典：不插不报错", ns["add_training_first"]("x"), False)
 
@@ -6478,6 +6487,9 @@ def _part_automas_training_first():
     mod.write_file(Path("x") / "gui.new.json", d)
     check("写出去的 gui.new.json 里有前置任务", [t["Name"] for t in written[-1][1]["Configurations"]["Default"]["TaskQueue"]],
           ["开始唤醒", "训练室先续练", "基建换班"])
+    mod.write_file(Path("data") / "1" / "Default" / "ConfigFile" / "gui.new.json", doc(start, infrast))
+    check("存档和母本（ConfigFile 下）不插", [t["Name"] for t in written[-1][1]["Configurations"]["Default"]["TaskQueue"]],
+          ["开始唤醒", "基建换班"])
     mod.write_file(Path("x") / "gui.json", doc(start, infrast))
     check("gui.json 不动", [t["Name"] for t in written[-1][1]["Configurations"]["Default"]["TaskQueue"]], ["开始唤醒", "基建换班"])
     ns["_install"](mod)
