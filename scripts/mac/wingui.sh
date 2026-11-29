@@ -496,7 +496,7 @@ case "$ACTION" in
       . "$ARK_SG_LIB"
       _sg_rc=0
       ark_sg_preflight launch "wingui launch" "" "" "" "$LAUNCH_ARG" || _sg_rc=$?
-      [ "$_sg_rc" = 5 ] && exit 5
+      { [ "$_sg_rc" = 0 ] || [ "$_sg_rc" = 10 ]; } || exit 5
     fi
     CMD="launch ${LAUNCH_ARG}" ;;   # wuwa 或完整 exe 路径
   key)  CMD="${ARG:?用法: wingui.sh key <esc|esc2|enter|space|shift|tab|f1-f12|单个字母或数字>}" ;;

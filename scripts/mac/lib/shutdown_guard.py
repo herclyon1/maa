@@ -254,6 +254,12 @@ def _defect_ledger_gate_path() -> Path:
 
 def _check_pending_verifications() -> str | None:
     """接通 pending_verifications.json（经 defect_ledger_gate.pre_shutdown_check fail-closed 校验）。"""
+    active_env = [k for k in ("ARK_PENDING_NOW", "ARK_DEFECT_GATE", "ARK_PENDING_VERIFICATIONS", "A13_PENDING_FILE")
+                  if os.environ.get(k)]
+    if active_env:   # 测试用覆盖变量留在生产路径：必须记一笔，不能静默改道
+        note = ",".join(f"{k}={os.environ[k]}" for k in active_env)
+        log_override("pending-gate-env", note)
+        print(f"[pending-gate-env] 待验门禁正在使用覆盖变量：{note}", file=sys.stderr)
     pv_path = pending_verifications_path()
     gate_path = _defect_ledger_gate_path()
     if not gate_path.is_file():
@@ -266,7 +272,9 @@ def _check_pending_verifications() -> str | None:
         spec.loader.exec_module(mod)
         now_override = os.environ.get("ARK_PENDING_NOW") or None
         rc, report = mod.pre_shutdown_check(pv_path, now_str=now_override)
-    except (OSError, ValueError, ImportError, AttributeError, TypeError, RuntimeError) as exc:
+    except BaseException as exc:  # noqa: BLE001 - 门禁脚本任何异常（含 SyntaxError/KeyError/SystemExit）一律拒绝，绝不放行
+        if isinstance(exc, KeyboardInterrupt):
+            raise
         return f"待验关机门禁执行异常（fail-closed：{type(exc).__name__}）"
     if rc == 0:
         return None
@@ -582,5 +590,18 @@ def main(argv: list[str]) -> int:
     return 2
 
 
+def _safe_main(argv: list[str]) -> int:
+    """任何未预料的异常一律按「拒绝」(5) 退出：调用方只认 0/10 放行，RC=1 带堆栈曾会被当成放行。"""
+    try:
+        return main(argv)
+    except SystemExit:
+        raise
+    except BaseException as exc:  # noqa: BLE001
+        if isinstance(exc, KeyboardInterrupt):
+            raise
+        print(f"shutdown_guard 内部异常（fail-closed：{type(exc).__name__}）：{exc}", file=sys.stderr)
+        return 5
+
+
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(_safe_main(sys.argv[1:]))

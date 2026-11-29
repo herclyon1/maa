@@ -81,8 +81,8 @@ if [ -f "$ARK_SG_LIB" ]; then
   . "$ARK_SG_LIB"
   _sg_rc=0
   ark_sg_preflight ps "winps" "$USER_AT" "$BUSY_NAMES" "" "$SCRIPT" || _sg_rc=$?
-  if [ "$_sg_rc" = 5 ]; then
-    exit 5
+  if [ "$_sg_rc" != 0 ] && [ "$_sg_rc" != 10 ]; then
+    exit 5   # fail-closed：5 拒绝，其余异常返回码也一律拒绝
   elif [ "$_sg_rc" = 10 ]; then
     SCRIPT="${ARK_SG_SNIPPET}
 ${SCRIPT}"

@@ -220,7 +220,7 @@ if [ "${1:-}" = "--py1" ]; then
   if [ -f "$ARK_SG_LIB" ]; then
     _sg_rc=0
     ark_sg_preflight py1 "winrun --py1" "$USER_AT" "$BUSY_NAMES" 'C:\ProgramData\winrun.out' "$LOCAL_PY" "$*" || _sg_rc=$?
-    [ "$_sg_rc" = 5 ] && exit 5
+    { [ "$_sg_rc" = 0 ] || [ "$_sg_rc" = 10 ]; } || exit 5
     [ "$_sg_rc" = 10 ] && PY1_GUARD_PS="$ARK_SG_SNIPPET"
   fi
   scp -q "${SSH_OPTS[@]}" -o ConnectTimeout=30 "$LOCAL_PY" "${USER_AT}:C:/ProgramData/winrun-run.py"
@@ -322,7 +322,7 @@ if [ "${1:-}" = "--py" ]; then
   if [ -f "$ARK_SG_LIB" ]; then
     _sg_rc=0
     ark_sg_preflight py "winrun --py" "$USER_AT" "" "" "$LOCAL_PY" "$*" || _sg_rc=$?
-    [ "$_sg_rc" = 5 ] && exit 5
+    { [ "$_sg_rc" = 0 ] || [ "$_sg_rc" = 10 ]; } || exit 5
     [ "$_sg_rc" = 10 ] && PY_IS_SHUTDOWN=1
   fi
 
@@ -617,7 +617,7 @@ CMD_GUARD_PS=""
 if [ -f "$ARK_SG_LIB" ]; then
   _sg_rc=0
   ark_sg_preflight "$MODE" "winrun" "$USER_AT" "$BUSY_NAMES" 'C:\ProgramData\winrun.out' "$CMD" || _sg_rc=$?
-  [ "$_sg_rc" = 5 ] && exit 5
+  { [ "$_sg_rc" = 0 ] || [ "$_sg_rc" = 10 ]; } || exit 5
   [ "$_sg_rc" = 10 ] && CMD_GUARD_PS="$ARK_SG_SNIPPET"
 fi
 

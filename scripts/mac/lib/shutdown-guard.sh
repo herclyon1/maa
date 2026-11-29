@@ -62,5 +62,13 @@ ark_sg_preflight() {
     # shellcheck disable=SC2034
     ARK_SG_SNIPPET="$("$ARK_SG_PYTHON" -B "$ARK_SG_PY" preflight "$kind" "$caller" "$ARK_SG_REPO" "$user_at" "$busy" "$out_file" "$target" "$extra")" || rc=$?
   fi
+  # fail-closed：只认 0（不是关机）和 10（允许关机）；5 是拒绝；其余任何返回码（守卫自己崩了、被信号杀、返回 1/2…）一律按拒绝
+  if [ "$rc" != 0 ] && [ "$rc" != 10 ]; then
+    if [ "$rc" != 5 ]; then
+      echo "${caller}: 关机守卫异常退出（rc=${rc}），按 fail-closed 拒绝执行。" >&2
+    fi
+    ARK_SG_SNIPPET=""
+    return 5
+  fi
   return "$rc"
 }
