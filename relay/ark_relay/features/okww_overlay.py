@@ -22,7 +22,7 @@ from ark_relay.core.config import atomic_write_text, master_config_dir, programd
 
 log = logging.getLogger("ark.okww_overlay")
 
-# 全部 27 处覆盖挂载点与命令行待启动挂钩的封闭纯中文展示名（面向企微群与启动通知，绝不透出英文类名/方法名）。
+# 全部 29 处覆盖挂载点与命令行待启动挂钩的封闭纯中文展示名（面向企微群与启动通知，绝不透出英文类名/方法名）。
 _TARGET_CN: dict[str, str] = {
     "overlay-contracts": "覆盖层契约表",
     "src": "上游源码目录",
@@ -48,6 +48,8 @@ _TARGET_CN: dict[str, str] = {
     "TacetTask.use_stamina": "无音区体力消耗",
     "ForgeryTask.farm_forgery": "凝素领域刷图",
     "SimulationTask.farm_simulation": "模拟领域刷图",
+    "BaseWWTask.walk_to_treasure": "打完副本领奖状态机",
+    "FarmEchoTask.walk_to_treasure_and_restart": "周本走去宝箱领奖",
     "NightmareNestTask.find_nest": "梦魇巢穴定位",
     "NightmareNestTask.get_nest_to_go": "梦魇巢穴目标选取",
     "NightmareNestTask.combat_nest": "梦魇巢穴战斗",

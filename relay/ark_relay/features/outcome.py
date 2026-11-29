@@ -1053,6 +1053,8 @@ BEHAVIOUR_TESTS = {
     "ForgeryTask.farm_forgery": "test_okww.py",
     "SimulationTask.farm_simulation": "test_okww.py",
     "DailyTask.get_total_daily_points": "test_okww.py",
+    "BaseWWTask.walk_to_treasure": "test_okww.py",
+    "FarmEchoTask.walk_to_treasure_and_restart": "test_okww.py",
 }
 
 
