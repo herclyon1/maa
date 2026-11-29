@@ -701,6 +701,16 @@ def _install_claim():
         if getattr(self, "_in_combat", False):
             self.log_info(f"周本领奖：连续补打 {_WEEKLY_COMBAT_RESUME_MAX} 次后仍标记在战斗中，不再循环补打")
             self._in_combat = False
+        self._ark_claimed = False
+        # #217 统一领奖层：领奖框已经自己弹出来了（挡住了结晶），直接交给领奖确认，不去找结晶、不按 ESC 退本。
+        if _reward_dialog(self):
+            self.log_info("周本领奖：打完领奖框已经弹出来了，直接领")
+            _shot(self, "reward_dialog_open")
+            self.handle_claim_button()
+            if getattr(self, "_ark_claimed", False):
+                self._ark_claimed = False
+                _after_claim(self)
+                return
         if not _find_weekly_crystal(self):
             _stop(self, "weekly_no_crystal",
                   f"周本领奖：这一圈打完没看到结晶，不领就会被上游按 ESC 退本，停下。整屏读到 {_screen_text(self)[:400]}")
@@ -719,7 +729,10 @@ def _install_claim():
             except Exception as exc:  # noqa: BLE001 - 没走到结晶直接报错停机
                 _stop(self, "weekly_walk_failed",
                       f"周本领奖：没走到结晶 {exc!r}，不领就会被上游按 ESC 退本，停下。整屏读到 {_screen_text(self)[:400]}")
-            self.pick_f()
+            if _reward_dialog(self):
+                self.handle_claim_button()      # 走的时候框已经开了：F 键看不到了，直接领
+            else:
+                self.pick_f()
             if getattr(self, "_ark_claimed", False):
                 break
         if not getattr(self, "_ark_claimed", False):
@@ -1527,6 +1540,102 @@ def _install_battle_pass():
         return claim(self)
 
 
+# -- 统一战后领奖状态机（#217 三振重做，Gemini A 11-30 拍板）-----------------------------
+# 「打完副本到领奖框弹出」这一段累犯 5 次：10-12 #71、11-02/03 #132/#135、11-23 周本、11-24 #192/#193、11-29 #217。
+# 11-29 21:54 #217：凝素领域打完，领奖框（40 单倍 / 80 双倍）先弹了出来。上游 walk_to_treasure 还在盲等 30 秒找宝箱图标，
+# 等的时候什么别的都不看，超时报错，那一趟奖励没领。
+# 这里不再把控制权交给上游那段盲等，换成自己的小循环。每一步先认清现在是哪种状态，再只做这一种状态该做的一步：
+#   ① 领奖框已经开着 → 停，交给原有的领奖那一步（use_stamina、周本领奖确认、强敌领奖）；
+#   ② 眼前是领奖的 F（字是「领取」；读不出字时，只要不是吸收声骸的 F 也算）→ 停，交给调用方按 F；
+#   ③ 视野里有宝箱或结晶图标 → 朝它走一小段（最多 _REWARD_STEP_S 秒）。框一弹出或 F 一出现，立刻停；
+#   ④ 什么都没看到 → 原地转一下视角，最多转 _REWARD_TURNS 次；
+#   又打起来了（无音区 Boss 没打完）→ 当成没走到，照上游抛 WaitFailedException，调用方按原路处理。
+# 领奖框只认它独有的证据：特征图 claim_stamina_sign（「!」），或者整屏读到「领取奖励」，同时还有「单倍/双倍」或「结晶波片」。
+# 不认通用的药丸按钮（上游 has_claim 认的那个）：上游 FarmEchoTask.run 的注释自己写了，它会把别的双按钮弹窗当成领奖框（#1649）。
+_REWARD_DEADLINE_S = 40
+_REWARD_STEP_S = 3
+_REWARD_TURNS = 8
+_REWARD_SAID = {"dialog": "领奖框已经开着，交给领奖那一步", "f": "领奖的 F 就在眼前，交给调用方按",
+                "combat": "又打起来了，按没走到处理", "missing": "转完一圈、走完也没找到宝箱或结晶"}
+_RewardMissing = Exception          # _install_hooks 换成上游的 WaitFailedException
+
+
+def _reward_dialog(task) -> str:
+    """领奖框是否开着：'stamina' 是波片领奖框，'weekly' 是周本结晶领奖框，'' 是没有。"""
+    try:
+        if task.in_team()[0]:
+            return ""
+    except Exception:  # noqa: BLE001
+        return ""
+    sign = getattr(task, "has_claim_stamina", None)
+    try:
+        if callable(sign) and sign():
+            return "stamina"
+    except Exception:  # noqa: BLE001
+        pass
+    text = _screen_text(task)
+    if "领取奖励" not in text:
+        return ""
+    if "单倍" in text or "双倍" in text:
+        return "stamina"
+    if "结晶波片" in text:
+        return "weekly"
+    return ""
+
+
+def _reward_f(task):
+    """眼前能按的领奖 F：带「领取」字样就算；读不出字时，只要不是吸收声骸的 F 也算。是声骸的 F 一律不算，防误吸（11-23）。"""
+    try:
+        f = task.find_f_with_claim_text()
+        if f:
+            return f
+        f = task.find_f_with_text()
+        if not f:
+            return None
+        absorb = task.absorb_echo_text()
+        if absorb is not None and task.find_f_with_text(target_text=absorb):
+            return None
+        return f
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _reward_fighting(task) -> bool:
+    fn = getattr(task, "in_combat", None)
+    try:
+        return bool(callable(fn) and fn())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _settle_reward(task, deadline=None) -> str:
+    """打完副本后统一的领奖状态机，返回 'dialog'、'f'、'combat' 或 'missing'（见上面的说明）。"""
+    deadline = _REWARD_DEADLINE_S if deadline is None else deadline
+    start, turns = time.time(), 0
+    while time.time() - start < deadline:
+        if _reward_dialog(task):
+            return "dialog"
+        if _reward_f(task):
+            return "f"
+        if _reward_fighting(task):
+            return "combat"
+        if task.find_treasure_icon():
+            turns = 0
+            try:
+                task.do_walk_to_box(task.find_treasure_icon, time_out=_REWARD_STEP_S,
+                                    end_condition=lambda: bool(_reward_dialog(task) or _reward_f(task)))
+            except TaskDisabledException:
+                raise
+            except Exception:  # noqa: BLE001 - 走着走着图标没了：下一步重新认状态
+                pass
+            continue
+        if turns >= _REWARD_TURNS:
+            return "missing"
+        task.turn_direction("a")
+        turns += 1
+    return "missing"
+
+
 def _install_hooks():
     """挂载日常、刷体力、周本进本与 4C 声骸核心钩子。"""
     global logger, TaskDisabledException, CharRevivedException, _ArkStop
@@ -1827,6 +1936,43 @@ def _install_hooks():
     _farm_hook(TacetTask, "farm_tacet")
     _farm_hook(ForgeryTask, "farm_forgery")
     _farm_hook(SimulationTask, "farm_simulation")
+
+    # -- 统一领奖层：所有「打完走去宝箱」都走上面的状态机（#217）---------------------------
+    # 凝素、模拟、培养、无音区、强敌、周本，都调 BaseWWTask.walk_to_treasure。
+    global _RewardMissing
+    try:
+        from ok.task.exceptions import WaitFailedException as _WFE
+        _RewardMissing = _WFE
+    except Exception:  # noqa: BLE001
+        pass
+    upstream_walk_to_treasure = getattr(BaseWWTask, "walk_to_treasure", None)
+
+    @override(BaseWWTask, "walk_to_treasure")
+    @refuse("" if callable(upstream_walk_to_treasure) else "上游没有走去宝箱这一步了")
+    def walk_to_treasure(self, send_f=True, raise_if_not_found=True):
+        got = _settle_reward(self)
+        self.log_info(f"领奖状态机：{_REWARD_SAID[got]}")
+        if got in ("dialog", "f"):
+            if got == "dialog":
+                _shot(self, "reward_dialog_open")
+            return None
+        _shot(self, f"reward_{got}")
+        if raise_if_not_found:
+            raise _RewardMissing()
+        return None
+
+    upstream_walk_restart = getattr(FarmEchoTask, "walk_to_treasure_and_restart", None)
+
+    @override(FarmEchoTask, "walk_to_treasure_and_restart")
+    @refuse("" if callable(upstream_walk_restart) else "上游周本没有走去宝箱这一步了")
+    def walk_to_treasure_and_restart(self):
+        if _reward_dialog(self):
+            self.log_info("领奖状态机：领奖框已经开着，交给领奖确认，不再找宝箱")
+            _shot(self, "reward_dialog_open")
+            if self.handle_claim_button():
+                self._has_treasure = True
+            return False
+        return upstream_walk_restart(self)
 
     # -- 活跃度总分读取：用 _read_points 取代上游误读碎片与 >100 截断 -------------
     @override(DailyTask, "get_total_daily_points", contract="DailyTask.get_total_daily_points")
