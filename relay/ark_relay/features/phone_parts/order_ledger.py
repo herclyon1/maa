@@ -39,7 +39,7 @@ def _warn_skew_once(token: str) -> None:
             _skew_warned_ids.append(token)
             if len(_skew_warned_ids) > _SKEW_WARN_KEEP:
                 del _skew_warned_ids[:-_SKEW_WARN_KEEP]
-    log.warning("手机发来的指令时间比本机快了超过 5 分钟，请检查手机时间；本次照常执行，但不按该偏快时间锁住后续正常指令")
+    log.warning("手机发来的指令时间比本机快了超过 5 分钟，已交由这边核对时钟；本次照常执行，但不按该偏快时间锁住后续正常指令")
 
 
 class OrderLedger:
@@ -148,7 +148,7 @@ class OrderLedger:
         if ts_ms > cur_ms + self.MAX_CLOCK_SKEW_MS:
             if warn and not self._skew_warned:
                 self._skew_warned = True
-                log.warning("手机发来的指令时间比本机快了超过 5 分钟，请检查手机时间；本次照常执行，但不按该偏快时间锁住后续正常指令")
+                log.warning("手机发来的指令时间比本机快了超过 5 分钟，已交由这边核对时钟；本次照常执行，但不按该偏快时间锁住后续正常指令")
             return None
         return ts_ms
 

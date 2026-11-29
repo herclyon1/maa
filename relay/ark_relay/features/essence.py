@@ -198,6 +198,9 @@ FOLLOWUP_RETRY_GAP_S = 120
 FOLLOWUP_STALE = timedelta(minutes=45)
 FOLLOWUP_SLACK = timedelta(minutes=2)
 
+_narrow_overdue_warned: set[tuple[str, str]] = set()
+_orphan_restore_warned: set[tuple[str, str]] = set()
+
 
 def _dir(state_dir) -> Path:
     return Path(state_dir) / "essence"
@@ -470,6 +473,44 @@ def filler_still_running(state_dir, now: "datetime | None" = None) -> bool:
     return snap is not None and engine._script_unfinished(snap, "MaaEnd")
 
 
+def _narrow_created_at(sd) -> "datetime | None":
+    """narrow.json 是什么时候写下的：优先读里面的 at，读不出来就用文件修改时间。"""
+    nf = _narrow_file(sd)
+    if not nf.exists():
+        return None
+    saved, _corrupt = read_json_loud(nf, what="基质补刷临时改动记录", logger=log, expect_type=dict)
+    if isinstance(saved, dict) and (t := _at(saved.get("at"))) is not None:
+        return t
+    try:
+        return datetime.fromtimestamp(nf.stat().st_mtime, tz=SERVER_TZ)
+    except OSError:
+        return None
+
+
+def _narrow_holding_active(sd, cur: datetime) -> bool:
+    """临时母本记录还在时关机与日报最多等 FOLLOWUP_STALE；超时或读不出时间都放行并报群，不能无限期卡着。"""
+    nf = _narrow_file(sd)
+    if not nf.exists():
+        for k in [k for k in _narrow_overdue_warned if k[0] == str(sd)]:
+            _narrow_overdue_warned.discard(k)
+        for k in [k for k in _orphan_restore_warned if k[0] == str(sd)]:
+            _orphan_restore_warned.discard(k)
+        return False
+    if restore_broken(sd):
+        return False                    # 改回已经彻底失败并发过群告警，不再挡关机和日报
+    created = _narrow_created_at(sd)
+    if created is None:
+        return False
+    age = cur - created
+    if -FOLLOWUP_SLACK <= age <= FOLLOWUP_STALE:
+        return True
+    key = (str(sd), created.isoformat())
+    if key not in _narrow_overdue_warned:
+        _narrow_overdue_warned.add(key)
+        log.warning("基质刷垫子临时母本记录超过 45 分钟仍未改回，不再卡住关机与日报，已交由这边核查")
+    return False
+
+
 def holding(eng, now: "datetime | None" = None) -> str:
     """日报与关机等待：切刷垫子后正在等/跑单跑补刷时返回中文原因，否则返回 ''。"""
     sd = getattr(getattr(eng, "cfg", None), "state_dir", None)
@@ -484,7 +525,7 @@ def holding(eng, now: "datetime | None" = None) -> str:
             return texts.ESSENCE_FOLLOWUP_WAIT
         if _fresh_followup(rec, cur):
             return texts.ESSENCE_FOLLOWUP_WAIT
-    if _narrow_file(sd).exists():
+    if _narrow_holding_active(sd, cur):
         return texts.ESSENCE_FOLLOWUP_WAIT
     return ""
 
@@ -511,6 +552,12 @@ def next_moment(state_dir, now: "datetime | None" = None) -> "tuple[datetime, st
             at = sent + FOLLOWUP_STALE + timedelta(seconds=1)
             if at > cur:
                 cands.append((at, "核对基质刷垫子补刷有没有跑起来"))
+    if _narrow_file(state_dir).exists() and not restore_broken(state_dir):
+        created = _narrow_created_at(state_dir)
+        if created is not None:
+            at = created + FOLLOWUP_STALE + timedelta(seconds=1)
+            if at > cur:
+                cands.append((at, "核对基质刷垫子临时母本是否已改回"))
     return min(cands) if cands else None
 
 
@@ -682,6 +729,36 @@ def _settle_followup(eng, at: datetime) -> None:
                 log.info("🔁 %s", back)
             elif err:
                 log.warning("基质刷垫子补刷收尾时母本没能改回（%s）", err)
+    _restore_orphan_narrow(eng, at)
+
+
+def _followup_active(sd, at: datetime) -> bool:
+    today = at.strftime("%Y-%m-%d")
+    for d in ((at - timedelta(days=1)).strftime("%Y-%m-%d"), today):
+        rec = _read_followup(sd, d)
+        if d == today and rec.get("result") in ("booked", "couldnt_run"):
+            return True
+        if _fresh_followup(rec, at):
+            return True
+    return False
+
+
+def _restore_orphan_narrow(eng, at: datetime) -> None:
+    """narrow.json 还在、却没有任何活着的补刷记录认领它：改回母本，改不回就去重报群，不静默卡着。"""
+    cfg = eng.cfg
+    sd = getattr(cfg, "state_dir", None)
+    if not sd or not _narrow_file(sd).exists() or restore_broken(sd):
+        return
+    if eng._scripts_running() or filler_still_running(sd, at) or _followup_active(sd, at):
+        return
+    back, err = try_restore(cfg, getattr(eng, "notifier", None))
+    if back:
+        log.info("🔁 %s", back)
+        for k in [k for k in _orphan_restore_warned if k[0] == str(sd)]:
+            _orphan_restore_warned.discard(k)
+    elif err and (str(sd), err) not in _orphan_restore_warned:
+        _orphan_restore_warned.add((str(sd), err))
+        log.warning("基质刷垫子补刷残留临时母本没能改回（%s），已交由这边核查", err)
 
 
 def _maybe_run_followup(eng, at: datetime) -> bool:

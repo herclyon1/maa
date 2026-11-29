@@ -861,6 +861,63 @@ def _part_silent_skip_fail_loud():
         plan._asar_value_labels = orig_asar
         rel_pl()
 
+    # 6. 临时母本记录(narrow.json)改不回时：关机与日报最多等 45 分钟，之后放行并报群，不能无限期卡着（盲审 V1）
+    nroot = tmpdir("ark-narrow-")
+    n_am = nroot / "am"
+    n_am.mkdir()
+    n_md = nroot / "md"
+    n_md.mkdir()
+    t_n0 = datetime(2026, 11, 29, 12, 0, tzinfo=config.SERVER_TZ)
+    n_eng, n_cfg, _n_st = _make_eng(nroot, n_am, n_md, t_n0)
+    n_sd = n_cfg.state_dir
+    (n_sd / "essence").mkdir(parents=True, exist_ok=True)
+    (n_sd / "essence" / "narrow.json").write_text(json.dumps(
+        {"v": 2, "run_id": "r-narrow", "at": t_n0.isoformat(), "instances": []}), encoding="utf-8")
+    g, rel = _cap(_essence)
+    try:
+        check("narrow.json fresh: holding waits", bool(_essence.holding(n_eng, t_n0)), True)
+        nm = _essence.next_moment(n_sd, t_n0)
+        check("narrow.json fresh: engine wakes at +45m+1s", nm[0] if nm else None, t_n0 + _essence.FOLLOWUP_STALE + timedelta(seconds=1))
+        for label, dh in (("+46m", 46 / 60), ("+6h", 6), ("+20h", 20)):
+            check(f"narrow.json overdue {label}: holding no longer blocks",
+                  _essence.holding(n_eng, t_n0 + timedelta(hours=dh)), "")
+        check("narrow.json overdue: exactly 1 deduplicated WARNING", len(g.recs), 1)
+        check("narrow.json overdue WARNING has no user-dump wording", any(w in g.recs[0][1] for w in USER_DUMP), False)
+        warnings_seen.append(g.recs[0][1])
+    finally:
+        rel()
+
+    (n_sd / "essence" / "restore-failed.json").write_text("{}", encoding="utf-8")
+    check("narrow.json + restore-failed marker: holding never blocks",
+          _essence.holding(n_eng, t_n0 + timedelta(minutes=1)), "")
+    (n_sd / "essence" / "restore-failed.json").unlink()
+
+    # 没有任何补刷记录认领 narrow.json、母本又找不到：每轮都试着改回，改不回只去重报一次群，不静默
+    _essence._orphan_restore_warned.clear()
+    g, rel = _cap(_essence)
+    try:
+        _essence._settle_followup(n_eng, t_n0 + timedelta(hours=1))
+        _essence._settle_followup(n_eng, t_n0 + timedelta(hours=1, minutes=1))
+        orphan_warns = [m for _, m, _ in g.recs if "残留临时母本没能改回" in m]
+        check("orphan narrow.json unrestorable: loud WARNING once (deduplicated)", len(orphan_warns), 1)
+        check("orphan narrow.json WARNING has no user-dump wording", any(w in m for m in orphan_warns for w in USER_DUMP), False)
+        warnings_seen.extend(orphan_warns)
+    finally:
+        rel()
+
+    # 手机时间偏快的告警原文也不许叫人动手
+    from ark_relay.features.phone_parts import order_ledger as _ol
+    g, rel = _wrap_logger(_ol.log)
+    try:
+        _ol._skew_warned_ids.clear()
+        _ol._warn_skew_once("tok-skew-1")
+        _ol.OrderLedger(now_ms=lambda: 1_700_000_000_000).sanitize_ts(1_700_000_000_000 + 10 * 60 * 1000)
+        check("order_ledger skew WARNING x2 emitted", len(g.recs), 2)
+        check("order_ledger skew WARNING has no user-dump wording", any(w in m for _, m, _ in g.recs for w in USER_DUMP), False)
+        warnings_seen.extend(m for _, m, _ in g.recs)
+    finally:
+        rel()
+
     # All user-visible new warnings must pass plain-Chinese hygiene
     bad_plain = [(w, texts.plain(w)) for w in warnings_seen if texts.plain(w)]
     check("all new fail-loud warnings pass texts.plain", bad_plain, [])
