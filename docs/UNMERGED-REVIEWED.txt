@@ -83,3 +83,6 @@ c03fc013 b superseded by 09b5b4d2 (Direct3D 11 alarm removed on main with the �
 # 10-17 evening, fix-1017-maaend-launch (09b5b4d2, 2c212641, b4c1500b) merged into main for tonight's deploy
 # (BOARD/DECISIONS.md D-1017-终末地窗口模式暂缓, updated 18:1x: merge and deploy after the evening run,
 # zero-cost windowed test, roll back if it fails); their "declined ... held" lines are dropped.
+# 11-30 03:1x, Claude B (read both diffs; branch wip-217-v1-shelved):
+24e34c9e declined #217 patch judged three-strike by Gemini A 11-29 23:5x, redone as a8f19c15 (reward state machine); its training-room daily note replaced by option 甲 8c0db87d. See ~/Money/styl-work/BOARD/Claude三会话分工账.md
+4ae3269f declined test-only follow-up of 24e34c9e (sys.path line for the dropped training-note test)
