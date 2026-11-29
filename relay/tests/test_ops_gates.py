@@ -1010,6 +1010,8 @@ def _part_winps_shutdown_guard():
     empty_ledger.write_text("", encoding="utf-8")
     empty_pending = tmp / "pending.json"
     empty_pending.write_text("[]\n", encoding="utf-8")
+    empty_pv = tmp / "pending_verifications.json"
+    empty_pv.write_text(_json.dumps({"schema_version": 1, "items": {}}) + "\n", encoding="utf-8")
 
     py_dir = str(Path(sys.executable).parent)
     fake = tmp / "ssh"
@@ -1041,7 +1043,7 @@ esac
     fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
     (tmp / "cur.txt").write_text("20261124000000\n", encoding="utf-8")
 
-    def run(script, busy="", override="", ledger=None, pending=None, repo=None):
+    def run(script, busy="", override="", ledger=None, pending=None, repo=None, pv=None, pv_now=""):
         sent.unlink(missing_ok=True)
         (tmp / "busy.txt").write_text(busy, encoding="utf-8")
         env = dict(
@@ -1050,12 +1052,16 @@ esac
             ARK_HOST="127.0.0.1",
             ARK_LEDGER=str(ledger or empty_ledger),
             ARK_PENDING_DEPLOY=str(pending or empty_pending),
+            ARK_PENDING_VERIFICATIONS=str(pv or empty_pv),
             ARK_SHUTDOWN_GUARD_REPO=str(repo or fake_repo),
             ARK_ACTION_LOG="/dev/null",
         )
         env.pop("ARK_SHUTDOWN_OVERRIDE", None)
+        env.pop("ARK_PENDING_NOW", None)
         if override:
             env["ARK_SHUTDOWN_OVERRIDE"] = override
+        if pv_now:
+            env["ARK_PENDING_NOW"] = pv_now
         p = subprocess.run(["bash", str(winps), script], capture_output=True, text=True, env=env, timeout=30)
         return p.returncode, sent.read_text(encoding="utf-8") if sent.exists() else ""
 
@@ -1080,6 +1086,38 @@ esac
                           encoding="utf-8")
     code, ps = run("shutdown /s /t 60", ledger=blk_ledger)
     check("blocking ledger -> exit 5", (code, ps == ""), (5, True))
+    pv_online = tmp / "pv_online.json"
+    pv_online.write_text(_json.dumps({
+        "schema_version": 1,
+        "items": {
+            "PV-TEST-DESKTOP": {
+                "id": "PV-TEST-DESKTOP",
+                "status": "OPEN",
+                "is_shift_remote_only": False,
+                "requires_ins_online": True,
+                "scenario": "桌面交互探针",
+                "verify_cmd": "run probe",
+            }
+        },
+    }) + "\n", encoding="utf-8")
+    code, ps = run("shutdown /s /t 60", pv=pv_online, pv_now="2026-11-29T10:30:00+08:00")
+    check("pending_verifications online blocker outside CST buffer -> exit 5", (code, ps == ""), (5, True))
+    code, ps = run("shutdown /s /t 60", pv=pv_online, pv_now="2026-11-29T08:30:00+08:00")
+    check("pending_verifications online blocker inside 08:25-08:45 CST buffer -> exit 0", code, 0)
+    pv_bad_st = tmp / "pv_bad_st.json"
+    pv_bad_st.write_text(_json.dumps({
+        "schema_version": 1,
+        "items": {
+            "PV-BAD-ST": {
+                "id": "PV-BAD-ST",
+                "status": "open",
+                "is_shift_remote_only": False,
+                "requires_ins_online": True,
+            }
+        },
+    }) + "\n", encoding="utf-8")
+    code, ps = run("shutdown /s /t 60", pv=pv_bad_st, pv_now="2026-11-29T10:30:00+08:00")
+    check("pending_verifications non-CLOSED lowercase 'open' fail-closed -> exit 5", (code, ps == ""), (5, True))
     pend_newer = tmp / "pend_newer.json"
     pend_newer.write_text(_json.dumps([{"version": "20261124999999"}]) + "\n", encoding="utf-8")
     code, ps = run("shutdown /s /t 60", pending=pend_newer)
@@ -1103,7 +1141,8 @@ esac
     py_bad.write_text('import subprocess\ncmd = ["shut" + "down", "/s", "/t", "0"]\nsubprocess.run(cmd)\n',
                       encoding="utf-8")
     wr_env = dict(os.environ, ARK_HOST="127.0.0.1", ARK_LEDGER=str(blk_ledger),
-                  ARK_PENDING_DEPLOY=str(empty_pending), ARK_SHUTDOWN_GUARD_REPO=str(fake_repo),
+                  ARK_PENDING_DEPLOY=str(empty_pending), ARK_PENDING_VERIFICATIONS=str(empty_pv),
+                  ARK_SHUTDOWN_GUARD_REPO=str(fake_repo),
                   ARK_ACTION_LOG="/dev/null", WINRUN_DRY_RUN="1")
     wr_env.pop("ARK_SHUTDOWN_OVERRIDE", None)
     r_wr = subprocess.run(["bash", str(winrun), "--py", str(py_bad)], capture_output=True, text=True,
