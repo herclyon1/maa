@@ -811,6 +811,11 @@ MAA_AWARD: tuple[tuple[str, str], ...] = (
 
 # MAA's one-of-a-kind tasks and the names AUTO-MAS gives them (MAA_TASKS /
 # MAA_TASKS_ZH in app/utils/constants.py, pinned by test_gl's guinew case).
+# The training-room-first Infrast task AUTO-MAS's AutoProxy gets from the relay's overlay
+# (automas_files/zz_automas_training_first.py, NAME there - the two must match): a second Infrast
+# on purpose, so the boot dedup below leaves it alone (Gemini A 11-30, option 甲).
+TRAINING_FIRST_NAME = "训练室先续练"
+
 MAA_SINGLETON_TASKS: dict[str, str] = {
     "StartUp": "开始唤醒",
     "Infrast": "基建换班",
@@ -1017,7 +1022,8 @@ def dedup_maa_task_queue(doc: dict) -> list[str]:
         if not isinstance(queue, list):
             continue
         for task_type, zh in MAA_SINGLETON_TASKS.items():
-            idxs = [i for i, t in enumerate(queue) if isinstance(t, dict) and _is_type(t, task_type)]
+            idxs = [i for i, t in enumerate(queue) if isinstance(t, dict) and _is_type(t, task_type)
+                    and t.get("Name") != TRAINING_FIRST_NAME]
             if len(idxs) < 2:
                 continue
             merged = dict(queue[idxs[0]])

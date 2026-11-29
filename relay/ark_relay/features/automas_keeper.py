@@ -126,7 +126,8 @@ def _tasklist() -> "bytes | None":
 
 # AUTO-MAS's own interpreter, under its install folder (cfg.automas_dir, D:\ark\automas).
 SITE_PACKAGES = ("runtime", "environment", "venv", "Lib", "site-packages")
-FILES = ("zz_automas_job_fix.py", "zz_automas_job_fix.pth", "zz_automas_ld_adb.py", "zz_automas_ld_adb.pth")
+FILES = ("zz_automas_job_fix.py", "zz_automas_job_fix.pth", "zz_automas_ld_adb.py", "zz_automas_ld_adb.pth",
+         "zz_automas_training_first.py", "zz_automas_training_first.pth")
 _PAYLOAD = Path(__file__).with_name("automas_files")
 
 

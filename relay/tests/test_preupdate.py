@@ -4463,8 +4463,9 @@ def _part_automas_jobfix():
     site = root.joinpath(*jf.SITE_PACKAGES)
     site.mkdir(parents=True)
     check("all missing: all written", jf.heal(root),
-          ["zz_automas_job_fix.py", "zz_automas_job_fix.pth", "zz_automas_ld_adb.py", "zz_automas_ld_adb.pth"])
-    check("……byte for byte", [(site / n).read_bytes() == jf.payload(n) for n in jf.FILES], [True] * 4)
+          ["zz_automas_job_fix.py", "zz_automas_job_fix.pth", "zz_automas_ld_adb.py", "zz_automas_ld_adb.pth",
+           "zz_automas_training_first.py", "zz_automas_training_first.pth"])
+    check("……byte for byte", [(site / n).read_bytes() == jf.payload(n) for n in jf.FILES], [True] * 6)
     os.utime(site / "zz_automas_job_fix.py", (1_000_000, 1_000_000))
     check("already right: nothing written", jf.heal(root), [])
     check("……mtime not touched", (site / "zz_automas_job_fix.py").stat().st_mtime, 1_000_000)
@@ -6418,5 +6419,98 @@ def _part_c2_preupdate_domestic_and_gameupdate():
           (1, False, True))
 
 
+def _part_automas_training_first():
+    """明日方舟：AUTO-MAS 写 MAA 任务队列时，在「基建换班」前插「训练室先续练」（Gemini A 11-30 选甲）。"""
+    import ast
+    import copy
+    import json
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from ark_relay.core import mastercfg
+    from ark_relay.features import automas_keeper as jf
+
+    src = jf.payload("zz_automas_training_first.py").decode("utf-8")
+    check(".pth imports the module", jf.payload("zz_automas_training_first.pth"), b"import zz_automas_training_first\n")
+    tree = ast.parse(src)
+    check("top-level imports are only sys and copy",
+          sorted([n.names[0].name for n in tree.body if isinstance(n, ast.Import)]
+                 + [n.module for n in tree.body if isinstance(n, ast.ImportFrom)]), ["copy", "sys"])
+    ns: dict = {}
+    exec(compile(src.split("\ntry:\n    if TARGET in sys.modules")[0], "zz_automas_training_first.py", "exec"), ns)
+    check("relay's dedup skips exactly this name", ns["NAME"], mastercfg.TRAINING_FIRST_NAME)
+
+    # The 11-29 AUTO-MAS master's Infrast entry, as it reached MAA (D:\ark\maa\config\gui.new.json).
+    rooms = [{"Room": r} for r in ("Mfg", "Trade", "Control", "Power", "Reception", "Office", "Dorm", "Processing", "Training")]
+    infrast = {"$type": "InfrastTask", "Mode": "Normal", "UsesOfDrones": "Money", "ContinueTraining": True,
+               "FiammettaTarget2": "可露希尔", "RoomList": rooms, "Name": "基建换班", "IsEnable": True, "TaskType": "Infrast"}
+
+    def doc(*tasks):
+        return {"Configurations": {"Default": {"TaskQueue": [copy.deepcopy(t) for t in tasks]}}}
+
+    start = {"$type": "StartUpTask", "Name": "开始唤醒", "IsEnable": True, "TaskType": "StartUp"}
+    recruit = {"$type": "RecruitTask", "Name": "自动公招", "IsEnable": True, "TaskType": "Recruit"}
+    print("[常规基建开着训练室、开着继续专精：前面插一个只开训练室的]")
+    d = doc(start, infrast, recruit)
+    check("插了", ns["add_training_first"](d), True)
+    q = d["Configurations"]["Default"]["TaskQueue"]
+    check("顺序：开始唤醒、训练室先续练、基建换班、自动公招", [t["Name"] for t in q], ["开始唤醒", "训练室先续练", "基建换班", "自动公招"])
+    check("前置那个只开训练室", q[1]["RoomList"], [{"Room": "Training"}])
+    check("前置那个开着继续专精、是常规模式", (q[1]["ContinueTraining"], q[1]["Mode"], q[1]["$type"], q[1]["IsEnable"]),
+          (True, "Normal", "InfrastTask", True))
+    check("常规基建原样没动", q[2], infrast)
+    check("再插一次：不重复", (ns["add_training_first"](d), len(d["Configurations"]["Default"]["TaskQueue"])), (False, 4))
+
+    print("\n[不该插的：基建关着 / 自定义模式 / 没开继续专精 / 房间里没训练室 / 读不懂的文件]")
+    for label, change in (("基建关着", {"IsEnable": False}), ("自定义模式", {"Mode": "Custom"}),
+                          ("继续专精关着", {"ContinueTraining": False}),
+                          ("没训练室", {"RoomList": [r for r in rooms if r["Room"] != "Training"]})):
+        d = doc(start, {**infrast, **change})
+        check(f"{label}：不插", (ns["add_training_first"](d), len(d["Configurations"]["Default"]["TaskQueue"])), (False, 2))
+    # MAA 把 9 个房间都补进清单，没勾选的只是 IsEnabled=false（审查 74a8b83d 必改 1）。
+    off = [{**r, "IsEnabled": r["Room"] != "Training"} for r in rooms]
+    d = doc(start, {**infrast, "RoomList": off})
+    check("训练室在清单里但没勾选：不插", (ns["add_training_first"](d), len(d["Configurations"]["Default"]["TaskQueue"])), (False, 2))
+    on = [{**r, "IsEnabled": r["Room"] in ("Trade", "Training")} for r in rooms]
+    d = doc(start, {**infrast, "RoomList": on})
+    check("勾选着的训练室：插，前置任务只带勾选着的那一个",
+          (ns["add_training_first"](d), d["Configurations"]["Default"]["TaskQueue"][1]["RoomList"]),
+          (True, [{"Room": "Training", "IsEnabled": True}]))
+    check("没有 Default 方案：不插不报错", ns["add_training_first"]({"Configurations": {}}), False)
+    check("不是字典：不插不报错", ns["add_training_first"]("x"), False)
+
+    print("\n[包在 AutoProxy 的 write_file 上：只改 gui.new.json，照原样写出去；出错也照写]")
+    import types
+    written = []
+    mod = types.ModuleType("app.task.MAA.AutoProxy")
+    mod.write_file = lambda path, payload, **kw: written.append((Path(path).name, json.loads(json.dumps(payload))))
+    ns["_install"](mod)
+    d = doc(start, infrast)
+    mod.write_file(Path("x") / "gui.new.json", d)
+    check("写出去的 gui.new.json 里有前置任务", [t["Name"] for t in written[-1][1]["Configurations"]["Default"]["TaskQueue"]],
+          ["开始唤醒", "训练室先续练", "基建换班"])
+    mod.write_file(Path("data") / "1" / "Default" / "ConfigFile" / "gui.new.json", doc(start, infrast))
+    check("存档和母本（ConfigFile 下）不插", [t["Name"] for t in written[-1][1]["Configurations"]["Default"]["TaskQueue"]],
+          ["开始唤醒", "基建换班"])
+    mod.write_file(Path("x") / "gui.json", doc(start, infrast))
+    check("gui.json 不动", [t["Name"] for t in written[-1][1]["Configurations"]["Default"]["TaskQueue"]], ["开始唤醒", "基建换班"])
+    ns["_install"](mod)
+    mod.write_file(Path("x") / "gui.new.json", doc(start, infrast))
+    check("装两次也只包一层", [t["Name"] for t in written[-1][1]["Configurations"]["Default"]["TaskQueue"]],
+          ["开始唤醒", "训练室先续练", "基建换班"])
+    ns["add_training_first"] = lambda payload: 1 / 0
+    mod2 = types.ModuleType("m2")
+    mod2.write_file = lambda path, payload, **kw: written.append(("raw", payload))
+    ns["_install"](mod2)
+    mod2.write_file(Path("gui.new.json"), {"a": 1})
+    check("插的时候出错：照原样写", written[-1], ("raw", {"a": 1}))
+
+    print("\n[开机去重放过前置任务：MAA 自己那份里有两个基建，不合并、不报]")
+    d = doc(start, {**infrast, "Name": mastercfg.TRAINING_FIRST_NAME, "RoomList": [{"Room": "Training"}]}, infrast)
+    check("没合并", mastercfg.dedup_maa_task_queue(d), [])
+    check("两个都在、各自原样", [(t["Name"], len(t.get("RoomList") or [])) for t in d["Configurations"]["Default"]["TaskQueue"]],
+          [("开始唤醒", 0), ("训练室先续练", 1), ("基建换班", 9)])
+    d = doc(start, infrast, {**infrast, "Name": ""})
+    check("真重复的基建照旧合并", mastercfg.dedup_maa_task_queue(d), ["基建换班（2 条合成 1 条）"])
+
+
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_preupdate_main, _part_preupdate_automas_carry, _part_preupdate_mas_force, _part_preupdate_not_alarm, _part_main_2, _part_okww_deps, _part_preupdate_once, _part_preupdate_problems, _part_preupdate_session, _part_preupdate_span, _part_preupdate_token, _part_preupdate_unknown_not_fine, _part_okww_shape, _part_gameupdate_main, _part_gameupdate_wait_open, _part_gameupdate_restore_paths, _part_efstart_main, _part_maaend_windowed_start, _part_automas_backend_match, _part_automas_boot_one_alarm, _part_automas_boot_revival, _part_automas_contract_watch, _part_automas_handover, _part_automas_jobfix, _part_automas_ld_adb, _part_mas_address, _part_mas_api_silent, _part_mas_labels, _part_mas_user_pick, _part_masconfig_yaml, _part_mascontract, _part_masuser_beta3, _part_preupdate_pack_vanished, _part_maaend_v58_sanity_split, _part_preupdate_automas_v510, _part_c2_preupdate_domestic_and_gameupdate]))
+    sys.exit(run_parts([_part_preupdate_main, _part_preupdate_automas_carry, _part_preupdate_mas_force, _part_preupdate_not_alarm, _part_main_2, _part_okww_deps, _part_preupdate_once, _part_preupdate_problems, _part_preupdate_session, _part_preupdate_span, _part_preupdate_token, _part_preupdate_unknown_not_fine, _part_okww_shape, _part_gameupdate_main, _part_gameupdate_wait_open, _part_gameupdate_restore_paths, _part_efstart_main, _part_maaend_windowed_start, _part_automas_backend_match, _part_automas_boot_one_alarm, _part_automas_boot_revival, _part_automas_contract_watch, _part_automas_handover, _part_automas_jobfix, _part_automas_ld_adb, _part_mas_address, _part_mas_api_silent, _part_mas_labels, _part_mas_user_pick, _part_masconfig_yaml, _part_mascontract, _part_masuser_beta3, _part_preupdate_pack_vanished, _part_maaend_v58_sanity_split, _part_preupdate_automas_v510, _part_c2_preupdate_domestic_and_gameupdate, _part_automas_training_first]))

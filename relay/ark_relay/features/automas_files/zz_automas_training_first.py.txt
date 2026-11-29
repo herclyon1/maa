@@ -1,0 +1,134 @@
+# AUTO-MAS 本机兜底（2026-11-30，Claude B 照 Gemini A 拍板「甲」）：明日方舟先续练训练室，再跑常规换班。
+# 起因（11-29 21:34–21:48 MAA asst.log 一手）：
+#   MAA 常规模式下，设施清单只是「开了哪些」，执行顺序写死，训练室永远排最后
+#   （MaaCore Common/AsstInfrastDef.h build_facility_plan）。
+#   专精一练完、还没续下一级的那段空档里，前面的中枢、贸易站按技能挑人，把受训的可露希尔排去上班。
+#   21:48 进训练室时房间已空，「继续专精」无从续起。
+#   MAA 认干员状态只认「工作中」，不认「训练中」（Vision/Infrast/InfrastOperImageAnalyzer.cpp 的 doing_analyze）。
+# 为什么不能直接在母本里加一个基建任务：AUTO-MAS 每趟按任务类型重建 MAA 的任务队列，每种只留一个
+#   （task/MAA/AutoProxy.py「导出任务配置」那段）。
+# 做法：AutoProxy 写 gui.new.json 那一下（模块里的 write_file）包一层，只在同时满足以下条件时，
+#   在「基建换班」前面插一个只开训练室的基建任务「训练室先续练」：
+#   - 常规模式的基建任务开着；
+#   - 房间清单里有训练室；
+#   - 「继续专精」开着。
+#   这样 MAA 先进训练室，收掉练完的那一级，马上续下一级，把人锁在训练室里，再跑常规换班。
+# 不改上游文件，只在写出去的任务队列里插一项。任何异常都吞掉，照原样写，绝不影响 AUTO-MAS 起 MAA。
+# AUTO-MAS 跑完写回母本时（AutoProxy._merge_task_queue 会追加「基线有、存档没有」的条目），母本里也会带上这一项。
+#   它不影响下一趟：AutoProxy 重建队列时按名字取「基建换班」；中继开机去重按名字放过它。
+# 删掉这两个文件即恢复原样。中继侧的 mastercfg.TRAINING_FIRST_NAME 必须和这里的 NAME 一字不差：
+#   开机去重靠这个名字放过这一项。
+import sys
+from copy import deepcopy
+
+TARGET = "app.task.MAA.AutoProxy"
+NAME = "训练室先续练"
+
+
+def _training_room(room) -> bool:
+    """勾选着的训练室。MAA 会把 9 个房间都补进清单，没勾选的只是 IsEnabled=false（只把勾选的发给 MaaCore）。"""
+    return isinstance(room, dict) and room.get("Room") == "Training" and room.get("IsEnabled", True) is True
+
+
+def add_training_first(gui_new_set) -> bool:
+    """在 Default 方案里，常规模式、开着训练室、开着继续专精的那个「基建换班」前面，
+    插一个只开训练室的基建任务。插了返回 True；不满足条件或已经有了返回 False。"""
+    try:
+        queue = gui_new_set["Configurations"]["Default"]["TaskQueue"]
+    except Exception:
+        return False
+    if not isinstance(queue, list):
+        return False
+    if any(isinstance(t, dict) and t.get("Name") == NAME for t in queue):
+        return False
+    for i, task in enumerate(queue):
+        if not isinstance(task, dict) or task.get("$type") != "InfrastTask" or not task.get("IsEnable"):
+            continue
+        if str(task.get("Mode") or "Normal") != "Normal" or task.get("ContinueTraining") is not True:
+            continue
+        rooms = task.get("RoomList")
+        if not isinstance(rooms, list) or not any(_training_room(r) for r in rooms):
+            continue
+        first = deepcopy(task)
+        first["Name"] = NAME
+        first["RoomList"] = [deepcopy(r) for r in rooms if _training_room(r)]
+        queue.insert(i, first)
+        return True
+    return False
+
+
+def _note(text):
+    try:
+        from app.utils import get_logger
+
+        get_logger("训练室先续练").info(text)
+    except Exception:
+        pass
+
+
+def _install(module):
+    original = getattr(module, "write_file", None)
+    if original is None or getattr(original, "_training_first", False):
+        return
+
+    def write_file(path, payload, *args, **kwargs):
+        try:
+            # 只改发给 MAA 运行用的那一份；AUTO-MAS 存档和母本（…/ConfigFile/gui.new.json）不插。
+            parent = getattr(getattr(path, "parent", None), "name", "")
+            if (getattr(path, "name", str(path)).endswith("gui.new.json") and parent != "ConfigFile"
+                    and isinstance(payload, dict)):
+                if add_training_first(payload):
+                    _note("基建换班前面插了「训练室先续练」：先收练完的专精、马上续下一级，再跑常规换班")
+        except Exception:
+            pass
+        return original(path, payload, *args, **kwargs)
+
+    write_file._training_first = True
+    module.write_file = write_file
+
+
+class _WhenImported:
+    """AutoProxy 还没导入时（.pth 在解释器启动就跑），等它第一次被导入后再装。"""
+
+    def find_spec(self, name, path=None, target=None):
+        if name != TARGET:
+            return None
+        try:
+            sys.meta_path.remove(self)
+        except ValueError:
+            pass
+        try:
+            import importlib.util
+
+            spec = importlib.util.find_spec(name)
+        except Exception:
+            return None
+        if spec is None or spec.loader is None:
+            return spec
+        real = spec.loader
+
+        class _Loader:
+            def create_module(self, s):
+                return real.create_module(s)
+
+            def exec_module(self, module):
+                real.exec_module(module)
+                try:
+                    _install(module)
+                except Exception:
+                    pass
+
+            def __getattr__(self, attr):
+                return getattr(real, attr)
+
+        spec.loader = _Loader()
+        return spec
+
+
+try:
+    if TARGET in sys.modules:
+        _install(sys.modules[TARGET])
+    else:
+        sys.meta_path.insert(0, _WhenImported())
+except Exception:
+    pass
