@@ -1109,6 +1109,19 @@ def _stage_reenable_maaend(cfg, notifier, log) -> None:
                 log.warning("开机：补跑改过的母本没能改回（%s）", err)
     except Exception:
         log.exception("开机改回补跑改过的母本出错")
+    # 基质刷垫子补跑临时改过的母本同样在开机时核查改回。
+    try:
+        from ark_relay.features import essence as _es  # noqa: PLC0415
+        if _es.filler_still_running(cfg.state_dir):
+            log.info("开机：终末地基质刷垫子补跑还在跑，母本等它的记录出来再改回")
+        else:
+            back, err = _es.try_restore(cfg, notifier)
+            if back:
+                log.warning("开机：%s（上次关机前没改回，这次开机改回了）", back)
+            elif err:
+                log.warning("开机：基质刷垫子补跑改过的母本没能改回（%s）", err)
+    except Exception:
+        log.exception("开机改回基质刷垫子补跑母本出错")
 
 
 def _stage_collect_watch(cfg, notifier, log) -> None:

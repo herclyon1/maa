@@ -832,6 +832,15 @@ def _restore_after_maaend(eng) -> None:
             log.warning("补跑的母本没能改回（%s）", err)
     except Exception:
         log.exception("补跑的母本改回出错")
+    try:
+        from ark_relay.features import essence  # noqa: PLC0415
+        back, err = essence.try_restore(eng.cfg, eng.notifier)
+        if back:
+            log.info("🔁 %s", back)
+        elif err:
+            log.warning("基质刷垫子补跑的母本没能改回（%s）", err)
+    except Exception:
+        log.exception("基质刷垫子补跑的母本改回出错")
 
 
 def _confirm_unreachable(eng, rec: RunRecord) -> None:

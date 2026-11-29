@@ -30,11 +30,11 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from ark_relay.core import notify, texts
-from ark_relay.core.config import SERVER_TZ, atomic_write_text
+from ark_relay.core.config import SERVER_TZ, atomic_write_text, read_json_loud
 
 log = logging.getLogger("ark.essence")
 
@@ -192,16 +192,326 @@ def to_filler(doc: dict, opts: dict) -> Result:
 
 # ---------------------------------------------------------------- the file
 
-def busy(cfg, scripts_running) -> str:
-    """Why the master must not be written now; '' when it may."""
+FILLER_MIN_SANITY = 80
+FOLLOWUP_MAX_TRIES = 3
+FOLLOWUP_RETRY_GAP_S = 120
+FOLLOWUP_STALE = timedelta(minutes=45)
+FOLLOWUP_SLACK = timedelta(minutes=2)
+
+_unreadable_followup: set[tuple[str, str]] = set()
+
+
+def _dir(state_dir) -> Path:
+    return Path(state_dir) / "essence"
+
+
+def _followup_file(state_dir, day: str) -> Path:
+    return _dir(state_dir) / f"followup-{day}.json"
+
+
+def _narrow_file(state_dir) -> Path:
+    return _dir(state_dir) / "narrow.json"
+
+
+def _backup_file(state_dir) -> Path:
+    return _dir(state_dir) / "master-backup.json"
+
+
+def _broken_file(state_dir) -> Path:
+    return _dir(state_dir) / "restore-failed.json"
+
+
+def restore_broken(state_dir) -> bool:
+    """基质补刷临时改动母本后没能恢复原样，等人工清掉之前不再碰母本。"""
+    return bool(state_dir) and _broken_file(state_dir).exists()
+
+
+def _busy_common(cfg, scripts_running, *, check_own_narrow: bool) -> str:
     from ark_relay.features import collect_retry, makeup  # noqa: PLC0415
     if scripts_running():
         return "AUTO-MAS 还有任务在跑"
-    if "MaaEnd" in makeup.in_flight(cfg.state_dir):
-        return "终末地补跑还没跑完"
-    if makeup._narrow_file(cfg.state_dir).exists() or collect_retry._narrow_file(cfg.state_dir).exists():
-        return "补跑或采集重试临时改过的母本还没改回"
+    sd = getattr(cfg, "state_dir", None)
+    if sd is not None:
+        if "MaaEnd" in makeup.in_flight(sd):
+            return "终末地补跑还没跑完"
+        if makeup._narrow_file(sd).exists() or collect_retry._narrow_file(sd).exists():
+            return "补跑或采集重试临时改过的母本还没改回"
+        if check_own_narrow and _narrow_file(sd).exists():
+            return "基质刷垫子补刷临时改过的母本还没改回"
     return ""
+
+
+def busy(cfg, scripts_running) -> str:
+    """Why the master must not be written now; '' when it may."""
+    return _busy_common(cfg, scripts_running, check_own_narrow=True)
+
+
+def _ess_options_snapshot(doc: dict) -> list[dict]:
+    out = []
+    for inst in doc.get("instances") or []:
+        t = next((x for x in (inst.get("tasks") or []) if x.get("taskName") == TASK), None)
+        out.append(copy.deepcopy(t.get("optionValues")) if t else None)
+    return out
+
+
+def narrow_for_filler(cfg, run_id: str, now: datetime) -> "tuple[bool, str]":
+    """临时把 MaaEnd 母本收紧成只勾 AutoEssence（保留各任务原有参数与顺序），并保存完整备份。"""
+    from ark_relay.core import mastercfg  # noqa: PLC0415
+    from ark_relay.features import collect_retry, makeup  # noqa: PLC0415
+
+    sd = getattr(cfg, "state_dir", None)
+    if not sd:
+        return False, "没有状态目录"
+    if restore_broken(sd) or makeup.restore_broken(sd):
+        return False, "上次临时改过的母本还没改回，先不动"
+    if makeup._narrow_file(sd).exists() or collect_retry._narrow_file(sd).exists():
+        return False, "补跑或采集重试正在临时改动母本"
+    f = makeup._master_file(cfg)
+    if f is None:
+        return False, "找不到终末地的母本"
+    text = f.read_text(encoding="utf-8")
+    doc = json.loads(text)
+    if (cur := mode(doc)) != RANDOM:
+        return False, f"基质刷取当前不是随机地区刷垫子（是 {cur or '没设'}），先不动"
+    if not any(t.get("taskName") == TASK for inst in doc.get("instances") or []
+               for t in inst.get("tasks") or []):
+        return False, "母本里没有基质刷取这一项"
+
+    before = copy.deepcopy(makeup._snapshot(doc))
+    ess_opts0 = _ess_options_snapshot(doc)
+    for inst in doc.get("instances") or []:
+        ctrl = inst.get("controllerName")
+        for t in inst.get("tasks") or []:
+            tn = str(t.get("taskName") or "")
+            if tn.startswith("__"):
+                continue
+            mastercfg.set_maaend_enabled(t, tn == TASK, ctrl)
+
+    nf, bf = _narrow_file(sd), _backup_file(sd)
+    nf.parent.mkdir(parents=True, exist_ok=True)
+    if not nf.exists():
+        atomic_write_text(bf, text)
+        atomic_write_text(nf, json.dumps({
+            "v": 2, "run_id": run_id, "at": now.isoformat(), "instances": before,
+        }, ensure_ascii=False))
+    atomic_write_text(f, json.dumps(doc, ensure_ascii=False, indent=2))
+    back = json.loads(f.read_text(encoding="utf-8"))
+    flags_ok = all(
+        (bool(t.get("enabled")) == (t.get("taskName") == TASK))
+        for inst in back.get("instances") or []
+        for t in inst.get("tasks") or []
+        if not str(t.get("taskName") or "").startswith("__")
+    )
+    if not flags_ok or mode(back) != RANDOM or _ess_options_snapshot(back) != ess_opts0:
+        log.warning("基质刷垫子补刷：单跑设置写完后核对不对，改回原样")
+        restore(cfg)
+        return False, "单跑基质刷取后读出来不对，已改回原样"
+    return True, ""
+
+
+def restore(cfg, notifier=None) -> str:
+    return try_restore(cfg, notifier)[0]
+
+
+def try_restore(cfg, notifier=None) -> "tuple[str, str]":
+    """把临时改为只跑基质刷取的 MaaEnd 母本改回原样；永不向外抛异常。"""
+    try:
+        return _try_restore(cfg, notifier)
+    except Exception:
+        log.debug("essence try_restore failed", exc_info=True)
+        return "", "母本改回时读写没成功"
+
+
+def _restore_from_backup(cfg, f: Path, nf: Path, bf: Path, notifier) -> "tuple[str, str]":
+    try:
+        text = bf.read_text(encoding="utf-8")
+        json.loads(text)
+    except (OSError, ValueError):
+        _restore_failed(cfg, f, nf, notifier)
+        return "", "临时改动的记录和完整备份都读不出来，母本没法自动改回"
+    try:
+        atomic_write_text(f, text)
+        same = f.read_text(encoding="utf-8") == text
+    except OSError:
+        return "", "母本用完整备份改回时写不进去"
+    if not same:
+        return "", "母本用完整备份改回后读出来不一样"
+    nf.unlink()
+    bf.unlink(missing_ok=True)
+    log.warning("基质刷垫子补刷：临时改动的记录读不出来，母本已用完整备份改回")
+    return "母本里的终末地任务已用完整备份改回原样", ""
+
+
+def _restore_failed(cfg, f: Path, nf: Path, notifier) -> None:
+    bfile = _broken_file(cfg.state_dir)
+    stamp, _corrupt = read_json_loud(bfile, what="基质补刷恢复失败记录", logger=log, expect_type=dict)
+    if not isinstance(stamp, dict):
+        stamp = {
+            "at": datetime.now(tz=SERVER_TZ).isoformat(),
+            "alerted": False,
+            "master": str(f),
+            "narrow": str(nf),
+        }
+        log.warning("基质刷垫子补刷：终末地母本临时改过，记录和备份都读不出来，没法自动改回")
+    if not stamp.get("alerted") and notifier is not None:
+        errs = notifier.send(
+            texts.ESSENCE_FOLLOWUP_RESTORE_FAILED,
+            texts.makeup_restore_failed_body(str(f), str(nf)),
+            alert=True,
+        )
+        stamp["alerted"] = not errs
+    try:
+        bfile.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(bfile, json.dumps(stamp, ensure_ascii=False))
+    except OSError:
+        log.warning("基质刷垫子补刷：没能记下母本恢复失败标记", exc_info=True)
+
+
+def _try_restore(cfg, notifier) -> "tuple[str, str]":
+    from ark_relay.features import makeup  # noqa: PLC0415
+
+    sd = getattr(cfg, "state_dir", None)
+    if not sd:
+        return "", ""
+    nf, bf = _narrow_file(sd), _backup_file(sd)
+    if not nf.exists():
+        for stale in (bf, _broken_file(sd)):
+            stale.unlink(missing_ok=True)
+        return "", ""
+    f = makeup._master_file(cfg)
+    if f is None:
+        return "", "找不到终末地的母本"
+    saved, _corrupt = read_json_loud(nf, what="基质补刷临时改动记录", logger=log, expect_type=dict)
+    if not makeup._saved_ok(saved):
+        return _restore_from_backup(cfg, f, nf, bf, notifier)
+    try:
+        doc = json.loads(f.read_text(encoding="utf-8"))
+        for inst, s in zip(doc.get("instances") or [], saved["instances"], strict=False):
+            tasks = inst.get("tasks") or []
+            rank = {k: n for n, k in enumerate(s["order"])}
+            pairs = sorted(zip(makeup._keys(tasks), tasks, strict=True), key=lambda kt: rank.get(kt[0], len(rank)))
+            for k, t in pairs:
+                if not isinstance(old := s["flags"].get(k), dict):
+                    continue
+                for fk in makeup._FLAG_KEYS:
+                    if fk in old:
+                        t[fk] = old[fk]
+                    else:
+                        t.pop(fk, None)
+            if "tasks" in inst:
+                inst["tasks"] = [t for _, t in pairs]
+        atomic_write_text(f, json.dumps(doc, ensure_ascii=False, indent=2))
+        back = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError, AttributeError):
+        log.debug("essence restore master read/write failed", exc_info=True)
+        return "", "母本改回时读写不成"
+    got = makeup._snapshot(back)
+    for i, s in enumerate(saved["instances"][:len(got)]):
+        g = got[i]
+        if (any(g["flags"].get(k) != v for k, v in s["flags"].items() if k in g["flags"])
+                or [k for k in g["order"] if k in s["flags"]] != [k for k in s["order"] if k in s["flags"]]):
+            return "", "母本改回后读出来和原样不一样"
+    nf.unlink()
+    bf.unlink(missing_ok=True)
+    return f"母本里的终末地任务已改回原样（{saved.get('run_id', '')} 切刷垫子补刷时临时改过）", ""
+
+
+def _read_followup(state_dir, day: str) -> dict:
+    if not state_dir:
+        return {}
+    key = (str(state_dir), day)
+    data, corrupt = read_json_loud(
+        _followup_file(state_dir, day),
+        what=f"终末地基质补刷记录（{day}）",
+        logger=log,
+        expect_type=dict,
+    )
+    if corrupt:
+        _unreadable_followup.add(key)
+        return {}
+    _unreadable_followup.discard(key)
+    return data if isinstance(data, dict) else {}
+
+
+def _write_followup(state_dir, day: str, rec: dict) -> None:
+    f = _followup_file(state_dir, day)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(f, json.dumps(rec, ensure_ascii=False, indent=1))
+
+
+def _at(v) -> "datetime | None":
+    try:
+        t = datetime.fromisoformat(str(v))
+    except (TypeError, ValueError):
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=SERVER_TZ)
+
+
+def _fresh_followup(rec: dict, now: datetime) -> bool:
+    if not isinstance(rec, dict) or rec.get("result") != "dispatched":
+        return False
+    sent = _at(rec.get("dispatched_at"))
+    return sent is not None and now - sent <= FOLLOWUP_STALE
+
+
+def filler_still_running(state_dir, now: "datetime | None" = None) -> bool:
+    """开机恢复用：判断是否有切刷垫子后的单跑补刷还在 AUTO-MAS 里运行。"""
+    if not state_dir:
+        return False
+    cur = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
+    days = ((cur - timedelta(days=1)).strftime("%Y-%m-%d"), cur.strftime("%Y-%m-%d"))
+    active = any(_fresh_followup(_read_followup(state_dir, d), cur) for d in days)
+    if not active:
+        return False
+    from ark_relay.core import engine  # noqa: PLC0415
+    snap = engine._automas_snapshot()
+    return snap is not None and engine._script_unfinished(snap, "MaaEnd")
+
+
+def holding(eng, now: "datetime | None" = None) -> str:
+    """日报与关机等待：切刷垫子后正在等/跑单跑补刷时返回中文原因，否则返回 ''。"""
+    sd = getattr(getattr(eng, "cfg", None), "state_dir", None)
+    if not sd:
+        return ""
+    cur = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
+    days = ((cur - timedelta(days=1)).strftime("%Y-%m-%d"), cur.strftime("%Y-%m-%d"))
+    for d in days:
+        rec = _read_followup(sd, d)
+        if (str(sd), d) in _unreadable_followup:
+            return "终末地基质补刷记录读不出来，先不关机"
+        res = rec.get("result")
+        if d == days[1] and res in ("booked", "couldnt_run"):
+            return texts.ESSENCE_FOLLOWUP_WAIT
+        if _fresh_followup(rec, cur):
+            return texts.ESSENCE_FOLLOWUP_WAIT
+    if _narrow_file(sd).exists():
+        return texts.ESSENCE_FOLLOWUP_WAIT
+    return ""
+
+
+def next_moment(state_dir, now: "datetime | None" = None) -> "tuple[datetime, str] | None":
+    """Engine.next_deadline：到点重试失败的补刷派跑，或核对派下去的补刷是否超时。"""
+    if not state_dir:
+        return None
+    cur = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
+    cands: list[tuple[datetime, str]] = []
+    for d in ((cur - timedelta(days=1)).strftime("%Y-%m-%d"), cur.strftime("%Y-%m-%d")):
+        rec = _read_followup(state_dir, d)
+        if not rec:
+            continue
+        sent = _at(rec.get("dispatched_at"))
+        if sent is None:
+            continue
+        res = rec.get("result")
+        if res == "couldnt_run" and d == cur.strftime("%Y-%m-%d"):
+            at = sent + timedelta(seconds=FOLLOWUP_RETRY_GAP_S)
+            if at > cur:
+                cands.append((at, "基质刷垫子补刷再派一次"))
+        elif res == "dispatched":
+            at = sent + FOLLOWUP_STALE + timedelta(seconds=1)
+            if at > cur:
+                cands.append((at, "核对基质刷垫子补刷有没有跑起来"))
+    return min(cands) if cands else None
 
 
 def apply(cfg, change, tag: str, *args) -> Result:
@@ -260,15 +570,46 @@ def _store(eng):
 def on_record(eng, rec, day: str) -> None:
     """A MaaEnd record whose essence task ended with every ticked weapon satisfied:
     remember it, so `step` switches to filler mode at the next safe moment. `day` is
-    the ledger day the record is booked on (records.run_day)."""
+    the ledger day the record is booked on (records.run_day). Also settle any
+    dispatched filler follow-up run (including manual-stop runs) and restore the master."""
     raw = rec.raw or {}
+    cfg = eng.cfg
+    sd = getattr(cfg, "state_dir", None)
+    if rec.script == "MaaEnd" and not getattr(rec, "transitional", False) and sd:
+        started = rec.started if rec.started.tzinfo else rec.started.replace(tzinfo=SERVER_TZ)
+        rec_day_dt = started.astimezone(SERVER_TZ)
+        days = ((rec_day_dt - timedelta(days=1)).strftime("%Y-%m-%d"), rec_day_dt.strftime("%Y-%m-%d"))
+        for d in days:
+            fup = _read_followup(sd, d)
+            if not fup or fup.get("result") != "dispatched":
+                continue
+            sent = _at(fup.get("dispatched_at"))
+            if sent is None or started < sent - FOLLOWUP_SLACK:
+                continue
+            if fup.get("record") != rec.run_id:
+                finished = rec.finished if rec.finished.tzinfo else rec.finished.replace(tzinfo=SERVER_TZ)
+                fup.update(
+                    result="landed",
+                    record=rec.run_id,
+                    finished_at=finished.astimezone(SERVER_TZ).isoformat(),
+                )
+                _write_followup(sd, d, fup)
+            back = restore(cfg, getattr(eng, "notifier", None))
+            if back:
+                log.info("🔁 %s", back)
+            log.info("基质刷垫子补刷：这一趟的记录到了（%s）", rec.run_id)
+            break
     if rec.script != "MaaEnd" or not raw.get("maaend_essence_met") or raw.get("manual_stop"):
         return
     st = _store(eng)
     if st.get(SECTION, DONE_FOR) == rec.run_id:
         return              # this record was already acted on (a replayed record)
-    st.set(SECTION, PENDING, {"run_id": rec.run_id, "day": day,
-                              "at": datetime.now(tz=SERVER_TZ).isoformat()})
+    st.set(SECTION, PENDING, {
+        "run_id": rec.run_id,
+        "day": day,
+        "at": datetime.now(tz=SERVER_TZ).isoformat(),
+        "sanity_left": getattr(rec, "sanity", None),
+    })
     log.info("基质刷取：%s 勾选的武器基质都已齐，等没有任务在跑时切成随机地区刷垫子", rec.run_id)
 
 
@@ -285,6 +626,131 @@ def _give_up(st, run_id: str, why: str, errwatch) -> None:
     st.set(SECTION, DONE_FOR, run_id)
     body = texts.essence_filler_failed(why)
     log.warning("%s", body, extra=errwatch.alarm(texts.ESSENCE_FILLER_FAILED, body))
+
+
+def _alarm_followup(state_dir, d: str, fup: dict, why: str, at: datetime) -> None:
+    """基质刷垫子单跑补刷彻底没成时，同一份记录只发一次群警报。"""
+    if fup.get("alarmed"):
+        return
+    from ark_relay.features import errwatch  # noqa: PLC0415
+    fup["alarmed"] = at.isoformat()
+    _write_followup(state_dir, d, fup)
+    left = fup.get("sanity_left")
+    left_i = int(left) if isinstance(left, int) and not isinstance(left, bool) else 0
+    body = texts.essence_followup_failed(left_i, why)
+    log.warning("%s", body, extra=errwatch.alarm(texts.ESSENCE_FOLLOWUP_FAILED, body))
+
+
+def _settle_followup(eng, at: datetime) -> None:
+    """检查基质刷垫子补刷是否超时、跨天未跑，或残留窄化母本需改回。"""
+    cfg = eng.cfg
+    sd = getattr(cfg, "state_dir", None)
+    if not sd:
+        return
+    notifier = getattr(eng, "notifier", None)
+    yday = (at - timedelta(days=1)).strftime("%Y-%m-%d")
+    today = at.strftime("%Y-%m-%d")
+    for d in (yday, today):
+        fup = _read_followup(sd, d)
+        if (str(sd), d) in _unreadable_followup or not fup:
+            continue
+        res = fup.get("result")
+        if res == "dispatched" and not _fresh_followup(fup, at):
+            if filler_still_running(sd, at) or eng._scripts_running():
+                continue
+            back, err = try_restore(cfg, notifier)
+            if back:
+                log.info("🔁 %s", back)
+            elif err:
+                log.warning("基质刷垫子补刷超时后母本没能改回（%s）", err)
+            fup.update(result="gave_up", note="派下去超过 45 分钟还没出结果")
+            _write_followup(sd, d, fup)
+            _alarm_followup(sd, d, fup, "派下去超过 45 分钟还没出结果", at)
+        elif d == yday and res in ("booked", "couldnt_run"):
+            if not eng._scripts_running():
+                back, err = try_restore(cfg, notifier)
+                if back:
+                    log.info("🔁 %s", back)
+                elif err:
+                    log.warning("跨天清理基质刷垫子补刷时母本没能改回（%s）", err)
+            fup.update(result="gave_up", note="跨天了还没安排上")
+            _write_followup(sd, d, fup)
+            _alarm_followup(sd, d, fup, "跨天了还没安排上", at)
+        elif res in ("landed", "gave_up") and _narrow_file(sd).exists() and not eng._scripts_running():
+            back, err = try_restore(cfg, notifier)
+            if back:
+                log.info("🔁 %s", back)
+            elif err:
+                log.warning("基质刷垫子补刷收尾时母本没能改回（%s）", err)
+
+
+def _maybe_run_followup(eng, at: datetime) -> bool:
+    """队列空闲且母本已切成刷垫子时，单跑一次 MaaEnd 把剩余 >=80 理智刷掉。"""
+    cfg = eng.cfg
+    sd = getattr(cfg, "state_dir", None)
+    if not sd:
+        return False
+    today = at.strftime("%Y-%m-%d")
+    fup = _read_followup(sd, today)
+    if (str(sd), today) in _unreadable_followup or not fup:
+        return False
+    if fup.get("result") not in ("booked", "couldnt_run"):
+        return False
+    if (fup.get("result") == "couldnt_run"
+            and (last := _at(fup.get("dispatched_at"))) is not None
+            and (at - last).total_seconds() < FOLLOWUP_RETRY_GAP_S):
+        return False
+    from ark_relay.features import hardlock, makeup, modes  # noqa: PLC0415
+    why = ""
+    if modes.debug_active(sd, at):
+        why = "调试模式开着"
+    elif hardlock.active(sd):
+        why = "硬锁生效中"
+    elif hardlock.before_power_cut(at):
+        why = "快到早晨断电点了"
+    elif b := makeup._blocked(eng, at):
+        why = b
+    elif b := _busy_common(cfg, eng._scripts_running, check_own_narrow=False):
+        why = b
+    if why:
+        if why != getattr(eng, "_essence_followup_wait_note", ""):
+            eng._essence_followup_wait_note = why
+            log.info("基质刷垫子补刷等着（%s）", why)
+        return False
+    eng._essence_followup_wait_note = ""
+    run_id = str(fup.get("run_id") or "")
+    notifier = getattr(eng, "notifier", None)
+    ok_narrow, why_narrow = narrow_for_filler(cfg, run_id, at)
+    if not ok_narrow:
+        fup.update(result="gave_up", note=why_narrow)
+        _write_followup(sd, today, fup)
+        _alarm_followup(sd, today, fup, why_narrow, at)
+        return False
+    tries = int(fup.get("tries") or 0) + 1
+    fup.update(result="dispatched", dispatched_at=at.isoformat(), tries=tries)
+    _write_followup(sd, today, fup)      # write before dispatch: crash safety against double run
+    try:
+        ok, msg = makeup._dispatch("MaaEnd")
+    except Exception as exc:  # noqa: BLE001 - dispatch failure must restore master & not crash tick
+        ok, msg = False, f"{type(exc).__name__}: {exc}"
+    if not ok:
+        back, err = try_restore(cfg, notifier)
+        if back:
+            log.info("🔁 %s", back)
+        elif err:
+            log.warning("基质刷垫子补刷没派出去后母本没能改回（%s）", err)
+        res_next = "gave_up" if tries >= FOLLOWUP_MAX_TRIES else "couldnt_run"
+        fup.update(result=res_next, note=msg)
+        _write_followup(sd, today, fup)
+        log.info("基质刷垫子补刷：没派下去（第 %d 次，%s）", tries, msg)
+        if res_next == "gave_up":
+            _alarm_followup(sd, today, fup, msg, at)
+        return False
+    from ark_relay.core import engine  # noqa: PLC0415
+    engine.forget_scripts_cache()
+    log.info("🔁 基质刷垫子补刷：还剩 %s 点理智，已单跑一次终末地 → %s",
+             fup.get("sanity_left", "?"), msg)
+    return True
 
 
 def _emit_friend_filler(eng, run_id: str, names: list[str], at: datetime,
@@ -308,54 +774,92 @@ def _emit_friend_filler(eng, run_id: str, names: list[str], at: datetime,
         log.warning("基质切刷垫子好友提醒入队失败（%s）", run_id, exc_info=True)
 
 
+def _book_followup_if_due(sd, today: str, run_id: str, pending: dict, at: datetime) -> None:
+    """切刷垫子当日若剩余 >= FILLER_MIN_SANITY 理智，记下单跑一次补刷。"""
+    if not sd or str(pending.get("day") or "") != today:
+        return
+    left = pending.get("sanity_left")
+    if not (isinstance(left, int) and not isinstance(left, bool)):
+        log.info("基质刷垫子：这次没读到剩余理智，不自动补刷")
+        return
+    if left < FILLER_MIN_SANITY:
+        log.info("基质刷垫子：只剩 %d 点理智（不足 %d），不单独补刷", left, FILLER_MIN_SANITY)
+        return
+    existing = _read_followup(sd, today)
+    if (str(sd), today) in _unreadable_followup or existing:
+        log.info("基质刷垫子：今天（%s）已有补刷记录，不再重复安排", today)
+        return
+    _write_followup(sd, today, {
+        "v": 1,
+        "day": today,
+        "run_id": run_id,
+        "sanity_left": left,
+        "booked_at": at.isoformat(),
+        "result": "booked",
+        "tries": 0,
+    })
+    log.info("基质刷垫子：还剩 %d 点理智（≥%d），先记下等空闲时单跑一次刷垫子", left, FILLER_MIN_SANITY)
+
+
 def step(eng, now: datetime | None = None, *, friend_post=None, friend_sync: bool = False) -> None:
-    """Engine tick step: carry out a pending switch to filler mode when it is safe."""
+    """Engine tick step: settle/dispatch filler follow-up and carry out pending Target->Random switches."""
+    at = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
+    cfg = eng.cfg
+    sd = getattr(cfg, "state_dir", None)
+    if sd:
+        _settle_followup(eng, at)
     st = _store(eng)
     pending = st.get(SECTION, PENDING)
-    if not isinstance(pending, dict) or not pending.get("run_id"):
-        return
-    cfg = eng.cfg
-    if why := busy(cfg, eng._scripts_running):
-        if why != getattr(eng, "_essence_wait_note", ""):
-            eng._essence_wait_note = why
-            log.info("基质刷取：切刷垫子等着（%s）", why)
-        return
-    eng._essence_wait_note = ""
-    run_id = str(pending["run_id"])
-    from ark_relay.features import errwatch  # noqa: PLC0415
-    tries = int(pending.get(OS_TRIES) or 0)
-    try:
-        res = apply(cfg, to_filler, "filler")
-    except OSError as exc:
-        tries += 1
-        if tries < OS_ATTEMPTS:
-            st.set(SECTION, PENDING, dict(pending, **{OS_TRIES: tries, OS_LAST: f"{type(exc).__name__}: {exc}"}))
-            log.info("基质刷取：切刷垫子时母本读写没成（第 %d 次，%s: %s），下一轮再试", tries, type(exc).__name__, exc)
+    if isinstance(pending, dict) and pending.get("run_id"):
+        if why := busy(cfg, eng._scripts_running):
+            if why != getattr(eng, "_essence_wait_note", ""):
+                eng._essence_wait_note = why
+                log.info("基质刷取：切刷垫子等着（%s）", why)
             return
-        _give_up(st, run_id, f"连着 {tries} 次读写母本没成：{type(exc).__name__}: {exc}", errwatch)
-        return
-    except Exception as exc:  # noqa: BLE001 - Refused or a broken file: said once, not retried
-        _give_up(st, run_id, str(exc) if isinstance(exc, Refused) else f"{type(exc).__name__}: {exc}", errwatch)
-        return
-    st.pop(SECTION, PENDING)
-    st.set(SECTION, DONE_FOR, run_id)
-    if tries:
-        # 瞬态文件占用重试成功：记 info（不进日报、不刷群）；连败耗尽已由 _give_up 直推企微群。
-        log.info("基质刷取：切刷垫子前面 %d 次读写母本没成，这次成了\n上一次：%s", tries,
-                 pending.get(OS_LAST) or "?")
-    if not res.changed:
-        log.info("基质刷取：%s 之后没切（%s）", run_id, res.note)
-        return
-    at = now or datetime.now(tz=SERVER_TZ)
-    names = weapon_names(cfg.maaend_dir, res.names)
-    eng.state.mark_raw(str(pending.get("day") or ""), run_id, RAW_KEY,
-                       {"at": at.isoformat(), "weapons": names})
-    log.info("基质刷取：已切成随机地区刷垫子、刻写券关了（%s 之后；%s → %s；原文件备份为 %s）",
-             run_id, res.before, res.after, res.note)
-    _emit_friend_filler(eng, run_id, names, at, friend_post=friend_post, friend_sync=friend_sync)
-    push = getattr(eng, "_push_state", None)
-    if push is not None:
+        eng._essence_wait_note = ""
+        run_id = str(pending["run_id"])
+        from ark_relay.features import errwatch  # noqa: PLC0415
+        tries = int(pending.get(OS_TRIES) or 0)
         try:
-            push("基质切刷垫子")
-        except Exception:
-            log.exception("基质切刷垫子后状态没能上报到手机")
+            res = apply(cfg, to_filler, "filler")
+        except OSError as exc:
+            tries += 1
+            if tries < OS_ATTEMPTS:
+                st.set(SECTION, PENDING, dict(pending, **{OS_TRIES: tries, OS_LAST: f"{type(exc).__name__}: {exc}"}))
+                log.info("基质刷取：切刷垫子时母本读写没成（第 %d 次，%s: %s），下一轮再试", tries, type(exc).__name__, exc)
+                if sd:
+                    _maybe_run_followup(eng, at)
+                return
+            _give_up(st, run_id, f"连着 {tries} 次读写母本没成：{type(exc).__name__}: {exc}", errwatch)
+            if sd:
+                _maybe_run_followup(eng, at)
+            return
+        except Exception as exc:  # noqa: BLE001 - Refused or a broken file: said once, not retried
+            _give_up(st, run_id, str(exc) if isinstance(exc, Refused) else f"{type(exc).__name__}: {exc}", errwatch)
+            if sd:
+                _maybe_run_followup(eng, at)
+            return
+        st.pop(SECTION, PENDING)
+        st.set(SECTION, DONE_FOR, run_id)
+        if tries:
+            # 瞬态文件占用重试成功：记 info（不进日报、不刷群）；连败耗尽已由 _give_up 直推企微群。
+            log.info("基质刷取：切刷垫子前面 %d 次读写母本没成，这次成了\n上一次：%s", tries,
+                     pending.get(OS_LAST) or "?")
+        if not res.changed:
+            log.info("基质刷取：%s 之后没切（%s）", run_id, res.note)
+        else:
+            names = weapon_names(cfg.maaend_dir, res.names)
+            eng.state.mark_raw(str(pending.get("day") or ""), run_id, RAW_KEY,
+                               {"at": at.isoformat(), "weapons": names})
+            log.info("基质刷取：已切成随机地区刷垫子、刻写券关了（%s 之后；%s → %s；原文件备份为 %s）",
+                     run_id, res.before, res.after, res.note)
+            _emit_friend_filler(eng, run_id, names, at, friend_post=friend_post, friend_sync=friend_sync)
+            _book_followup_if_due(sd, at.strftime("%Y-%m-%d"), run_id, pending, at)
+            push = getattr(eng, "_push_state", None)
+            if push is not None:
+                try:
+                    push("基质切刷垫子")
+                except Exception:
+                    log.exception("基质切刷垫子后状态没能上报到手机")
+    if sd:
+        _maybe_run_followup(eng, at)

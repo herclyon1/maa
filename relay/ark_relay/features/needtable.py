@@ -67,7 +67,7 @@ import logging
 import threading
 from collections import Counter
 from datetime import datetime, timedelta
-from ark_relay.core.config import SERVER_TZ, atomic_write_text
+from ark_relay.core.config import SERVER_TZ, atomic_write_text, read_json_loud
 from pathlib import Path
 from ark_relay.core import notify as netretry
 from ark_relay.core import statestore as techlog
@@ -1679,10 +1679,9 @@ def need_key(topic: str) -> str:
 
 
 def _read_mark(state_dir) -> dict:
-    try:
-        m = json.loads((state_dir / MARK).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    if not state_dir:
         return {}
+    m, _corrupt = read_json_loud(Path(state_dir) / MARK, what="材料需求表今日标记", logger=log, expect_type=dict)
     return m if isinstance(m, dict) else {}
 
 

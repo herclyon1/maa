@@ -41,6 +41,8 @@ _RESULT_KEYS = ("maa_result", "maaend_result", "general_result")
 # after a boot with N of them that is one message, not N.
 _unparsed_warned: set[str] = set()     # already said in this process
 _unparsed_new: list[str] = []          # found, not said yet
+_corrupt_warned: set[str] = set()      # corrupt/unreadable history records already warned
+_refresh_warned: set[str] = set()      # refresh_raw failures already warned
 
 # Only public names are re-exported. `_maaend_all_done` and `_split_failed` are
 # imported because `_judge_result` calls them; other private names are imported
@@ -198,6 +200,44 @@ def resolve_history_log(history_root, entry: dict) -> Path | None:
     return None
 
 
+def _refresh_maaend_sanity(raw: dict, parsed: dict, out: dict) -> None:
+    """用最新 parse_maaend_log 结果修正 MaaEnd 账本旧条目的剩余理智与满理智时间。"""
+    if parsed.get("maaend_sanity_spent") and not parsed.get("maaend_sanity_runs_only"):
+        raw.pop("maaend_sanity_runs_only", None)
+    if not parsed.get("maaend_sanity_unfit"):
+        raw.pop("maaend_sanity_unfit", None)
+    if parsed.get("sanity") is None:
+        return
+    out["sanity"] = parsed["sanity"]
+    try:
+        sanity_val = int(parsed["sanity"])
+        cap_val = int(raw.get("sanity_cap") or 360)
+    except (TypeError, ValueError):
+        return
+    floored = raw.get("sanity_floored")
+    if floored is None:
+        floored = bool(raw.get("sanity_exhausted")) and sanity_val == 0
+    if floored:
+        raw["sanity_full_at"] = ""
+        out["sanity_full_at"] = ""
+        return
+    ref = None
+    if at := raw.get("sanity_read_at"):
+        try:
+            ref = datetime.strptime(str(at), "%Y-%m-%d %H:%M:%S").replace(tzinfo=SERVER_TZ)
+        except ValueError:
+            ref = None
+    if ref is None and out.get("finished"):
+        try:
+            ref = datetime.fromisoformat(str(out["finished"])).astimezone(SERVER_TZ)
+        except (TypeError, ValueError):
+            ref = None
+    if ref is not None:
+        full_s = _full_at_sentence(sanity_val, cap_val, _END_SANITY_SEC_PER_POINT, ref)
+        raw["sanity_full_at"] = full_s
+        out["sanity_full_at"] = full_s
+
+
 def refresh_raw(entry: dict, history_root: Path | None, maaend_dir: Path | None = None) -> dict:
     """Recompute an old ledger entry's `raw` from its history log before reporting.
 
@@ -230,12 +270,19 @@ def refresh_raw(entry: dict, history_root: Path | None, maaend_dir: Path | None 
             parsed = parse_okww_log(log_path)
         else:
             return entry
-    except Exception:  # noqa: BLE001 - if the recompute fails, keep the original
+    except Exception:  # if the recompute fails, warn once and keep the original
+        rid_key = str(entry.get("run_id") or "")
+        log.debug("refresh_raw 重算运行记录 %s 失败", rid_key or "?", exc_info=True)
+        if rid_key not in _refresh_warned:
+            _refresh_warned.add(rid_key)
+            log.warning("重算运行记录（%s）没成功，暂沿用旧账本里的数值", rid_key or "没有编号")
         return entry
     raw.update(parsed)
     out = dict(entry)
     out["raw"] = raw
-    if parsed.get("sanity") is not None and out.get("sanity") is None:
+    if script == "MaaEnd":
+        _refresh_maaend_sanity(raw, parsed, out)
+    elif parsed.get("sanity") is not None and out.get("sanity") is None:
         out["sanity"] = parsed["sanity"]
     # The same never-read rule bookkeeping applies (_enrich_record), so an entry
     # booked before it reads as unread rather than 0.
@@ -482,10 +529,22 @@ def _record_identity(json_path: Path, history_root: Path):
     """Read the JSON and work out date / account / start time from the path
     and file name. Returns None when it is not a run record.
     """
+    p_str = str(json_path)
+    raw_text = ""
     try:
-        raw = json.loads(json_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        raw_text = json_path.read_text(encoding="utf-8")
+        raw = json.loads(raw_text)
+    except FileNotFoundError:
+        _corrupt_warned.discard(p_str)
         return None
+    except (OSError, ValueError) as exc:
+        if isinstance(exc, OSError) or raw_text.strip():
+            log.debug("读取运行记录 %s 失败：%s: %s", p_str, type(exc).__name__, exc)
+            if p_str not in _corrupt_warned:
+                _corrupt_warned.add(p_str)
+                log.warning("有一条历史运行记录读不出来，这次记账先跳过")
+        return None
+    _corrupt_warned.discard(p_str)
     if not isinstance(raw, dict):
         return None
 

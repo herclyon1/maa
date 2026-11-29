@@ -13,18 +13,19 @@ from __future__ import annotations
 import ast
 import hashlib
 import inspect
-import json
 import logging
 import re
 from pathlib import Path
 
 from ark_relay.core import texts
-from ark_relay.core.config import atomic_write_text, master_config_dir, programdata_path
+from ark_relay.core.config import atomic_write_text, master_config_dir, programdata_path, read_json_loud
 
 log = logging.getLogger("ark.okww_overlay")
 
 # 全部 27 处覆盖挂载点与命令行待启动挂钩的封闭纯中文展示名（面向企微群与启动通知，绝不透出英文类名/方法名）。
 _TARGET_CN: dict[str, str] = {
+    "overlay-contracts": "覆盖层契约表",
+    "src": "上游源码目录",
     "StartController._do_start": "命令行带起任务防取消",
     "DailyTask.claim_battle_pass": "战令领奖",
     "DailyTask.claim_daily": "每日活跃领奖",
@@ -273,12 +274,15 @@ def write_master_pointer(automas_dir) -> str:
     return ""
 
 
+_CORRUPT_REPORT_ERR = "覆盖层启动报告损坏，读不出来"
+
+
 def last_report() -> dict:
-    """读取 OK-WW 上次启动写下的覆盖层报告；无报告或损坏返回 {}。"""
-    try:
-        return json.loads(REPORT.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+    """读取 OK-WW 上次启动写下的覆盖层报告；无报告返回 {}，文件损坏去重报 WARNING 并显式返回错误标记。"""
+    data, corrupt = read_json_loud(REPORT, what="OK-WW 覆盖层启动报告", logger=log, expect_type=dict)
+    if corrupt:
+        return {"error": _CORRUPT_REPORT_ERR, "_report_corrupt": True}
+    return data if isinstance(data, dict) else {}
 
 
 def _report_is_stale(got: dict, okww_dir) -> bool:
@@ -346,6 +350,8 @@ def report_line(okww_dir=None) -> str:
     got = last_report()
     if not got:
         return ""
+    if got.get("_report_corrupt"):
+        return str(got.get("error") or _CORRUPT_REPORT_ERR)
     if _report_is_stale(got, okww_dir):
         return ""
     if err := got.get("error"):
@@ -769,22 +775,51 @@ def _check_one_contract(
 
 
 def drift(okww_dir) -> list[dict]:
-    """用结构契约＋签名探针静态扫描磁盘上的 OK-WW 源码；全部满足返回 []（加注释/空行/微调 0 误报）。"""
+    """用结构契约＋签名探针静态扫描磁盘上的 OK-WW 源码；全部满足返回 []（加注释/空行/微调 0 误报），
+    若契约表缺失或已知 OK-WW 目录下找不到源码/扫不到任何类则显式报错，绝不静默返回 []。"""
     if not okww_dir:
         return []
-    src = Path(okww_dir).joinpath(*_SRC)
+    spec_map = contracts()
+    if not spec_map:
+        return [{
+            "what": "overlay-contracts",
+            "why": "中继覆盖层契约表读不出来",
+            "got": "contracts-empty",
+            "adapt": False,
+        }]
+    root = Path(okww_dir)
+    src = root.joinpath(*_SRC)
     if not src.is_dir():
+        okww_app = root / "data" / "apps" / "ok-ww"
+        has_okww_layout = root.is_dir() and (
+            (root / "ok-ww.exe").exists()
+            or (okww_app / "app.json").exists()
+            or (okww_app / "repo").exists()
+            or (okww_app / "python").exists()
+        )
+        if has_okww_layout:
+            return [{
+                "what": "src",
+                "why": "找不到上游源码目录，契约核对无法确认",
+                "got": "src-missing",
+                "adapt": False,
+            }]
         return []
     scan_errors: list[dict] = []
     classes = _classes(src, errors=scan_errors)
     if not classes and not scan_errors:
-        return []
+        return [{
+            "what": "src",
+            "why": "上游源码目录里没扫到任何类，契约核对无法确认",
+            "got": "src-empty",
+            "adapt": False,
+        }]
     err_by_stem: dict[str, dict] = {}
     for err in scan_errors:
         err_by_stem.setdefault(err["stem"], err)
     used_error_files: set[str] = set()
     out = []
-    for label, spec in contracts().items():
+    for label, spec in spec_map.items():
         if hit := _check_one_contract(classes, label, spec, err_by_stem, used_error_files):
             out.append(hit)
     # 未对应到具体契约类名的坏文件（如改名或非契约文件名但读不出/语法错）同样显式报出。

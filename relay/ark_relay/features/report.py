@@ -12,11 +12,10 @@ retry is not a failure of the code.
 from __future__ import annotations
 
 import sys as _sys
-import json
 import logging
 import re
 from datetime import datetime, timedelta
-from ark_relay.core.config import SERVER_TZ, atomic_write_text
+from ark_relay.core.config import SERVER_TZ, atomic_write_text, read_json_loud
 from ark_relay.core.ledger import split_test, test_windows
 from ark_relay.core.statestore import StateCorruptError
 from pathlib import Path
@@ -128,6 +127,8 @@ def _alert_daily_missing_readings(entries: list[dict]) -> None:
                 and not raw.get("sanity_exhausted")
             ):
                 log.warning("终末地理智消耗读数异常，已从日报省略（记录 %s）", rid)
+            elif farm and runs and e.get("sanity") is None and not raw.get("sanity_exhausted"):
+                log.warning("终末地剩余理智读数缺失，已从日报省略（记录 %s）", rid)
         elif script == "OK-WW":
             unread_steps = [str(s) for s in (raw.get("okww_steps") or [])
                             if "没读到" in str(s) and core.UNVERIFIED_STEP not in str(s)]
@@ -151,11 +152,8 @@ def _has_day_external_anomalies(state_dir, day: str) -> bool:
     # 1. 当日自动采集补跑记录存在失败、无结论、复发、二次受阻、未结案或文件损坏
     retry_file = Path(state_dir) / "collect-retry" / f"{day}.json"
     if retry_file.is_file():
-        try:
-            retry_doc = json.loads(retry_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return True
-        if not isinstance(retry_doc, dict):
+        retry_doc, corrupt = read_json_loud(retry_file, what=f"自动采集补跑记录（{day}）", logger=log, expect_type=dict)
+        if corrupt or not isinstance(retry_doc, dict):
             return True
         if ("passed" not in retry_doc and "failed" not in retry_doc) or any(
             retry_doc.get(k) for k in ("failed", "unknown", "recurrent", "blocked_again")
@@ -257,6 +255,16 @@ def _activity_holding(eng, now: datetime) -> str:
         return ""
 
 
+def _essence_holding(eng, now: datetime) -> str:
+    """基质切刷垫子后正在等/跑单趟补刷时，日报与关机一并等待。"""
+    try:
+        from ark_relay.features import essence  # noqa: PLC0415
+        return essence.holding(eng, now)
+    except Exception:
+        log.exception("读终末地基质补刷状态出错，日报不等它")
+        return ""
+
+
 def _report_wait(eng, now: datetime, entries: list[dict]) -> str | None:
     """None when the daily report may go out; '' when scripts are running (quiet wait),
     else the reason logged as 「日报再等等」."""
@@ -267,6 +275,8 @@ def _report_wait(eng, now: datetime, entries: list[dict]) -> str | None:
     if going := _makeup_in_flight(eng, now):
         return f"{'、'.join(going)} 的补跑还没出结果"
     if why := _activity_holding(eng, now):
+        return why
+    if why := _essence_holding(eng, now):
         return why
     return None
 
@@ -295,7 +305,7 @@ def _maybe_interim_report(eng, now: datetime | None = None) -> None:
         return
     if eng._unfinished_queues(now, entries):
         return
-    if _makeup_in_flight(eng, now) or _activity_holding(eng, now):
+    if _makeup_in_flight(eng, now) or _activity_holding(eng, now) or _essence_holding(eng, now):
         return
     # Once per finished daytime round, not once per day: a later run adds
     # entries past the covered mark and gets its own interim.
@@ -683,9 +693,8 @@ def _retry_tech_line(state_dir, day: str, maaend_dir=None) -> str:
     if not state_dir:
         return ""
     p = Path(state_dir) / "collect-retry" / f"{day}.json"
-    try:
-        d = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    d, corrupt = read_json_loud(p, what=f"自动采集补跑记录（{day}）", logger=log, expect_type=dict)
+    if corrupt or not isinstance(d, dict):
         return ""
     if "passed" not in d and "failed" not in d:
         return "自动采集补跑：已启动，尚无结果"

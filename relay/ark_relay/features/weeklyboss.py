@@ -13,7 +13,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 
-from ark_relay.core.config import SERVER_TZ, atomic_write_text, okww_root
+from ark_relay.core.config import SERVER_TZ, atomic_write_text, okww_root, read_json_loud
 from ark_relay.core.wuwa_tables import _to_pos_int, read_okww_boss_levels, read_okww_int
 from ark_relay.features import outcome
 from ark_relay.features.annihilation import DAILY, KEY, WeekGate, master_file, week_key
@@ -36,19 +36,19 @@ _file = master_file
 
 
 def _read(f: "Path | None") -> "dict | None":
-    if f is None or not f.is_file():
+    if f is None:
         return None
-    try:
-        return json.loads(f.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
+    data, _corrupt = read_json_loud(f, what="鸣潮周本设置文件", logger=log, expect_type=dict)
+    return data if isinstance(data, dict) else None
 
 
 def _write(f: Path, cfg: dict) -> bool:
-    # 原子替换：AUTO-MAS 可能正在拷贝母本目录，绝不留下半截 JSON。
+    # 原地原子替换：AUTO-MAS 可能正在拷贝母本目录，绝不留下半截设置。
     try:
         atomic_write_text(f, json.dumps(cfg, ensure_ascii=False, indent=2))
-    except OSError:
+    except OSError as exc:
+        log.debug("写入鸣潮周本设置 %s 失败：%s: %s", f, type(exc).__name__, exc)
+        log.warning("鸣潮周本设置写不进去，先按原样保留")
         return False
     return True
 

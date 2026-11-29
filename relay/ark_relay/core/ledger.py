@@ -13,7 +13,7 @@ import logging
 import threading
 from datetime import datetime, timedelta
 from ark_relay.core import texts
-from ark_relay.core.config import SERVER_TZ, USER_TZ, RunRecord, both_clocks, GAME_ZH, atomic_write_text
+from ark_relay.core.config import SERVER_TZ, USER_TZ, RunRecord, both_clocks, GAME_ZH, atomic_write_text, read_json_loud
 from ark_relay.features.collector_maaend import _END_CLOSING_TASKS, _END_STOP_MARK, TRAIL_MISS_FAIL, trail_unread
 from pathlib import Path
 from ark_relay.core.statestore import StateStore
@@ -855,16 +855,25 @@ def _launch_miss(e: dict) -> bool:
             and any("模拟器启动失败" in str(t) for t in (e.get("failed_tasks") or [])))
 
 
+def _warn_bad_ledger_lines(p: Path, bad_lines: list[tuple[str, str]]) -> None:
+    """运行账本坏行/残缺行去重打 WARNING，避免跳过整天账本或反复刷屏。"""
+    said = _LEDGER_TORN_SAID.get(str(p), frozenset())
+    for line_text, fmt in bad_lines:
+        if line_text not in said:
+            log.warning(fmt, line_text)
+    if bad_lines:
+        _LEDGER_TORN_SAID[str(p)] = frozenset(line_text for line_text, _ in bad_lines)
+    else:
+        _LEDGER_TORN_SAID.pop(str(p), None)
+
+
 def test_windows(state_dir) -> list[dict]:
     """The test windows run-one.sh marked (state/test-windows.json); [] when none."""
     if not state_dir:
         return []
     p = Path(state_dir) / "test-windows.json"
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
-    except (OSError, ValueError):
-        return []
+    data, _corrupt = read_json_loud(p, what="测试时间段记录", logger=log, expect_type=list)
+    return data if isinstance(data, list) else []
 
 
 # = shutdown.OPEN_WINDOW_MAX_H (measured there: the longest run plus its wait).
@@ -1242,18 +1251,25 @@ class State:
 
     def _ledger_run_ids(self, day: str) -> set:
         """Every run_id on the day's ledger, read raw: a line read_ledger would skip
-        (missing key, bad time) still holds its run's place. Torn lines hold none."""
+        (missing key, bad time) still holds its run's place. Torn lines warn once and hold none."""
         p = self.ledger_path(day)
         if not p.exists():
             return set()
         ids = set()
+        bad_lines: list[tuple[str, str]] = []
         for ln in p.read_text(encoding="utf-8").splitlines():
+            stripped = ln.strip()
+            if not stripped:
+                continue
             try:
-                entry = json.loads(ln)
+                entry = json.loads(stripped)
             except json.JSONDecodeError:
+                bad_lines.append((stripped, "账目里有一行不是完整的 JSON，已跳过: %.120s"))
                 continue
             if isinstance(entry, dict) and "run_id" in entry:
                 ids.add(entry["run_id"])
+        if bad_lines:
+            _warn_bad_ledger_lines(p, bad_lines)
         return ids
 
     def mark_incomplete(self, day: str, run_id: str, why: str) -> bool:
@@ -1303,15 +1319,22 @@ class State:
                 return False
             lines = p.read_text(encoding="utf-8").splitlines()
             hit = False
+            bad_lines: list[tuple[str, str]] = []
             for i, ln in enumerate(lines):
+                stripped = ln.strip()
+                if not stripped:
+                    continue
                 try:
-                    entry = json.loads(ln)
+                    entry = json.loads(stripped)
                 except json.JSONDecodeError:
+                    bad_lines.append((stripped, "账目里有一行不是完整的 JSON，已跳过: %.120s"))
                     continue
                 if isinstance(entry, dict) and entry.get("run_id") == run_id:
                     edit(entry)
                     lines[i] = json.dumps(entry, ensure_ascii=False)
                     hit = True
+            if bad_lines:
+                _warn_bad_ledger_lines(p, bad_lines)
             if hit:
                 atomic_write_text(p, "\n".join(lines) + "\n")
             return hit
@@ -1350,15 +1373,7 @@ class State:
                 bad_lines.append((ln, f"账目里有一条时间不合法的记录（{'、'.join(bad)}），已跳过: %.120s"))
                 continue
             out.append(entry)
-        said = _LEDGER_TORN_SAID.get(str(p), frozenset())
-        for line_text, fmt in bad_lines:
-            # one fault, one push: one broken ledger line by line_text
-            if line_text not in said:
-                log.warning(fmt, line_text)
-        if bad_lines:
-            _LEDGER_TORN_SAID[str(p)] = frozenset(line_text for line_text, _ in bad_lines)
-        else:
-            _LEDGER_TORN_SAID.pop(str(p), None)
+        _warn_bad_ledger_lines(p, bad_lines)
         return out
 
     # ---------- undelivered alerts survive a restart ----------

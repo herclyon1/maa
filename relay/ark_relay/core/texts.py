@@ -507,6 +507,14 @@ def essence_filler_friend_body(names: list[str]) -> str:
 
 # essence.step could not switch to filler mode (a group alarm).
 ESSENCE_FILLER_FAILED = "⚠️ 基质刷取没能切成刷垫子"
+ESSENCE_FOLLOWUP_WAIT = "终末地基质切刷垫子后的补刷还没完"
+ESSENCE_FOLLOWUP_FAILED = "⚠️ 基质切刷垫子后没能补刷"
+ESSENCE_FOLLOWUP_RESTORE_FAILED = "⚠️ 基质刷垫子补刷后没能把母本改回原样"
+
+
+def essence_followup_failed(left: int, why: str) -> str:
+    return (f"基质刷取已切成随机地区刷垫子，还剩 {left} 点理智，原本要单跑一次刷掉，但没安排下去：{why}。"
+            "剩余理智等下一班再刷")
 
 
 def essence_filler_failed(why: str) -> str:
@@ -978,7 +986,7 @@ _RELAY_PARTS = {
     "ark.annihilation": "剿灭开关", "ark.garden": "周常乐园开关", "ark.weeklyboss": "周本开关",
     "ark.unresolved": "没处理好的报警", "ark.runwatch": "在跑巡查", "ark.trigger": "认手动开的趟",
     "ark.resources": "手机页的数字", "ark.skland": "森空岛", "ark.config": "读设置", "ark.makeup": "补跑", "ark.activity": "鸣潮活跃晚班补", "ark.core": "记账",
-    "ark.collector": "读运行记录", "ark.collector_maaend": "终末地日志解析", "ark.maafw_parser": "终末地日志解析", "ark.selfcheck": "开机自检", "ark.maaend_watchdog": "终末地看门狗", "ark.maa_start_watchdog": "明日方舟开游戏看门狗",
+    "ark.collector": "读运行记录", "ark.collector_maa": "明日方舟日志解析", "ark.collector_maaend": "终末地日志解析", "ark.maafw_parser": "终末地日志解析", "ark.selfcheck": "开机自检", "ark.maaend_watchdog": "终末地看门狗", "ark.maa_start_watchdog": "明日方舟开游戏看门狗",
     "ark.commands": "执行命令", "ark.task_shots": "任务截图", "ark.statestore": "状态档案",
     "ark.monthcard": "月卡提醒", "ark.echofarm": "刷声骸", "ark.maintenance": "停服维护公告",
     "ark.okww_overlay": "鸣潮补丁", "ark.wuwa_tables": "鸣潮对照表", "ark.mastercfg": "脚本设置",
@@ -1913,6 +1921,8 @@ def samples() -> list[str]:
         SKIP_MARK_BROKEN, skip_restore_failed("早班", "写不进队列设置"),
         queue_item_deleted_old_way("早班", "OK-WW"),
         MAKEUP_RESTORE_PENDING, makeup_restore_skipped(""), makeup_restore_skipped("读不出母本"),
+        ESSENCE_FOLLOWUP_WAIT, ESSENCE_FOLLOWUP_FAILED, ESSENCE_FOLLOWUP_RESTORE_FAILED,
+        essence_followup_failed(169, "读写母本失败"),
     ]
 
 

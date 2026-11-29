@@ -1137,6 +1137,9 @@ class Engine:
             from ark_relay.features import activity  # noqa: PLC0415
             if moment := activity.next_moment(self.cfg.state_dir, now):
                 cands.append(moment)
+            from ark_relay.features import essence  # noqa: PLC0415
+            if moment := essence.next_moment(self.cfg.state_dir, now):
+                cands.append(moment)
         except Exception:
             log.exception("算补跑的时刻出错，跳过")
 

@@ -7,6 +7,7 @@ This module imports nothing, so anyone can import it with no cycles.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import tempfile
@@ -14,6 +15,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
+from typing import Any
 
 MORNING = "早班"
 EVENING = "晚班"
@@ -120,6 +122,68 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
     except OSError:
         tmp.unlink(missing_ok=True)
         raise
+
+
+_READ_JSON_ERRS: set[tuple[str, str]] = set()
+_CONFIG_LOG = logging.getLogger("ark.config")
+
+
+def reset_read_json_errs() -> None:
+    """清空已去重的损坏文件告警记录（供单测隔离使用）。"""
+    _READ_JSON_ERRS.clear()
+
+
+def _cn_io_err(exc: BaseException) -> str:
+    """将常见读盘或解析异常转为纯白话中文短语，原始异常详情记入 debug 日志。"""
+    if isinstance(exc, json.JSONDecodeError):
+        return "内容格式坏了"
+    if isinstance(exc, UnicodeDecodeError):
+        return "编码不对读不出"
+    if isinstance(exc, ValueError):
+        return "格式不对"
+    if isinstance(exc, PermissionError):
+        return "被占用或没权限"
+    if isinstance(exc, IsADirectoryError):
+        return "目标位置被文件夹占着"
+    return "读写不通"
+
+
+def read_json_loud(
+    path: Path,
+    *,
+    what: str,
+    logger: logging.Logger | None = None,
+    expect_type: "type | tuple[type, ...] | None" = dict,
+) -> "tuple[Any, bool]":
+    """读取 JSON 文件；文件不存在返回 (None, False)，文件存在但损坏或格式不对时
+    去重打 WARNING 并返回 (None, True)。读取恢复后自动清除去重键。
+    """
+    dst = logger or _CONFIG_LOG
+    p_str = str(path)
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+        data = json.loads(raw_text)
+    except FileNotFoundError:
+        for k in [k for k in _READ_JSON_ERRS if k[0] == p_str]:
+            _READ_JSON_ERRS.discard(k)
+        return None, False
+    except (OSError, ValueError) as exc:
+        key = (p_str, type(exc).__name__)
+        dst.debug("读取 %s（%s）失败：%s: %s", what, p_str, type(exc).__name__, exc)
+        if key not in _READ_JSON_ERRS:
+            _READ_JSON_ERRS.add(key)
+            dst.warning("%s读不出来（%s），请排查磁盘或设置内容", what, _cn_io_err(exc))
+        return None, True
+    if expect_type is not None and not isinstance(data, expect_type):
+        key = (p_str, f"type:{type(data).__name__}")
+        dst.debug("%s（%s）类型不符：得到 %s", what, p_str, type(data).__name__)
+        if key not in _READ_JSON_ERRS:
+            _READ_JSON_ERRS.add(key)
+            dst.warning("%s内容结构不对，没能按预期读入", what)
+        return None, True
+    for k in [k for k in _READ_JSON_ERRS if k[0] == p_str]:
+        _READ_JSON_ERRS.discard(k)
+    return data, False
 
 
 def mas_base() -> str:

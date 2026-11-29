@@ -34,7 +34,7 @@ import shutil
 from datetime import datetime
 from pathlib import Path
 
-from ark_relay.core.config import SERVER_TZ, atomic_write_text, master_config_dir
+from ark_relay.core.config import SERVER_TZ, atomic_write_text, master_config_dir, read_json_loud
 
 log = logging.getLogger("ark.sanity_plan")
 
@@ -204,9 +204,8 @@ def read(automas_dir: "Path | None", when: "datetime | None" = None,
     f = _master(automas_dir)
     if f is None:
         return {}
-    try:
-        data = json.loads(f.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    data, _corrupt = read_json_loud(f, what="终末地理智计划配置", logger=log, expect_type=dict)
+    if not isinstance(data, dict):
         return {}
     ins = _automas_instance(data)
     if not ins:

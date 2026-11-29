@@ -21,6 +21,7 @@ from ark_relay.core import maafw_parser
 from ark_relay.core.config import SERVER_TZ
 
 log = logging.getLogger("ark.collector_maaend")
+_LOG_READ_ERRS: set[str] = set()
 
 # 游戏内「仓储空间已满」提示词（只认真实 OCR 识别结果，绝不从 [param_.expected=...] 裸搜）
 _END_STORAGE_FULL = "仓储空间已满"
@@ -529,6 +530,12 @@ _END_TASK_FAIL = re.compile(r"任务失败[:：]\s*(\S.+?)\s*$", re.M)
 _END_FARM_TASKS = ("基质刷取", "协议空间")
 _END_PLACE = re.compile(r"目标地点[:：]\s*(\S+)")
 _END_ESSENCE_DONE = re.compile(r"已完成一次基质刷取")
+_END_ESSENCE_SINGLE_COST = 80
+_END_ESSENCE_DOUBLE_COST = 160
+_END_ESSENCE_SINGLE_CLICK = re.compile(r"点击单倍领取按钮")
+_END_ESSENCE_DOUBLE_CLICK = re.compile(r"点击双倍领取按钮")
+_END_ESSENCE_CONFIRM_CLICK = re.compile(r"点击确认领取按钮")
+_END_ESSENCE_LOW_SP_CLOSE = re.compile(r"关闭体力不足弹窗")
 # Target mode with the ticked weapons' essences already owned (outcome._MAAEND_ESSENCE_MET).
 _END_ESSENCE_MET = re.compile(r"勾选武器的基质均已满足")
 _END_ESSENCE_DROP = re.compile(r"^是(\S+?基质)\s*$")
@@ -1259,6 +1266,62 @@ def _maaend_farm(text: str) -> dict:
     return out
 
 
+def _essence_run_cost(chunk_lines: list[str]) -> "int | None":
+    """Compute one completed 基质刷取 round's sanity spend from its claim clicks.
+
+    Reads MaaEnd's exact claim pipeline (`AutoEssenceChooseScaling1/2` ->
+    `AutoEssenceConfirmObtain` -> optional `AutoEssenceLowSp` fallback to single
+    claim where the fallback nodes emit no focus line). Returns None when the
+    log chunk has no confirm-claim click line (legacy log formats).
+    """
+    confirm_idxs = [i for i, x in enumerate(chunk_lines) if _END_ESSENCE_CONFIRM_CLICK.search(x)]
+    if not confirm_idxs:
+        return None
+    last_confirm = confirm_idxs[-1]
+    pre = chunk_lines[:last_confirm]
+    last_double = max((i for i, x in enumerate(pre) if _END_ESSENCE_DOUBLE_CLICK.search(x)), default=-1)
+    last_single = max((i for i, x in enumerate(pre) if _END_ESSENCE_SINGLE_CLICK.search(x)), default=-1)
+    if last_double > last_single:
+        # When double claim fails low-stamina after the final confirm click,
+        # AutoEssenceLowSpFallbackScaling1 switches to single claim without a focus log.
+        if any(_END_ESSENCE_LOW_SP_CLOSE.search(x) for x in chunk_lines[last_confirm + 1:]):
+            return _END_ESSENCE_SINGLE_COST
+        return _END_ESSENCE_DOUBLE_COST
+    if last_single > last_double:
+        return _END_ESSENCE_SINGLE_COST
+    return None
+
+
+def _essence_run_costs(seg_lines: list[str]) -> "list[int] | None":
+    """Split a 基质刷取 task's lines at each 「已完成一次基质刷取」 and return the
+    per-run costs, or None if no run finished or any run lacks claim click evidence."""
+    done_idxs = [i for i, x in enumerate(seg_lines) if _END_ESSENCE_DONE.search(x)]
+    if not done_idxs:
+        return None
+    costs: list[int] = []
+    prev = 0
+    for idx in done_idxs:
+        cost = _essence_run_cost(seg_lines[prev:idx + 1])
+        if cost is None:
+            return None
+        costs.append(cost)
+        prev = idx + 1
+    return costs
+
+
+def _essence_tail_cost(tail_lines: list[str]) -> int:
+    """Total 基质刷取 sanity spent after the last 「当前理智」 reading, scoped to the
+    基质刷取 task (stopping if another task begins)."""
+    scoped: list[str] = []
+    for line in tail_lines:
+        if m := _END_TASK_START.search(line):
+            if "基质刷取" not in _strip_emoji(m.group(1)):
+                break
+        scoped.append(line)
+    costs = _essence_run_costs(scoped)
+    return sum(costs) if costs else 0
+
+
 def _farm_one(text: str, lines: list[str], farm: str, start: int, end, skipped: dict) -> dict:
     """_maaend_farm for one farming task's lines."""
     out: dict = {}
@@ -1299,6 +1362,10 @@ def _farm_one(text: str, lines: list[str], farm: str, start: int, end, skipped: 
         drops[name] = drops.get(name, 0) + n
     if drops:
         out["maaend_farm_drops"] = drops
+    essence_costs = _essence_run_costs(seg) if ("基质刷取" in farm and runs) else None
+    if essence_costs is not None and len(essence_costs) == runs:
+        out["maaend_sanity_spent"] = sum(essence_costs)
+        return out
     readings = [int(a) for a, _ in _END_SANITY.findall(body)]
     steps = [a - b for a, b in zip(readings, readings[1:], strict=False) if a > b]
     # 「当前理智」 is logged before each claim and not after the last one, so n
@@ -1413,27 +1480,34 @@ def task_times(text: str) -> dict[str, tuple[datetime, datetime]]:
 
 def _sanity_fields(text: str, hits: list, out: dict) -> None:
     """parse_maaend_log's sanity part: sanity, sanity_cap, sanity_read_at and the
-    Protocol Space spend, from the 「当前理智」 readings (`hits`, _END_SANITY.findall)."""
+    Protocol Space / AutoEssence spend, from the 「当前理智」 readings (`hits`, _END_SANITY.findall)."""
     got, cap = (int(x) for x in hits[-1])
-    # 「当前理智」 is read on the settlement screen, before the claim that
-    # charges sanity; a claim after the last reading is taken off.
+    # 「当前理智」 is read before each challenge / settlement; a claim landed after
+    # the last reading must be deducted so remaining sanity reflects post-claim reality.
+    lines = text.splitlines()
+    last_idx = max(i for i, x in enumerate(lines) if _END_SANITY.search(x))
+    tail_lines = lines[last_idx:]
+    tail_text = "\n".join(tail_lines)
+    ess_tail = _essence_tail_cost(tail_lines)
     readings = [int(a) for a, _ in hits]
     drops = [a - b for a, b in zip(readings, readings[1:], strict=False) if a > b]
     blocks = _prints_item_blocks(text)
     if blocks:
         # Each claim is charged by one rule (_claim_cost): what is left is the
-        # last reading plus later potions minus the last claim, and spent is
-        # the sum of all claims, so the two always agree.
+        # last reading plus later potions minus the last claim (or trailing AutoEssence claim).
         costs = _claim_costs(text)
         fits = _claims_fit(text)
-        got += len(_END_POTION.findall(text[text.rfind("当前理智"):])) * _END_POTION_SANITY
-        got -= costs[-1]
+        got += len(_END_POTION.findall(tail_text)) * _END_POTION_SANITY
+        got -= ess_tail if ess_tail else costs[-1]
     else:
         # Only the last settlement decides, read from the text after the last
         # reading.
-        tail = text[text.rfind("当前理智"):]
-        if _END_SANITY_SPENT.search(tail) and not _END_SANITY_REFUSED.search(tail):
+        if _END_SANITY_SPENT.search(tail_text) and not _END_SANITY_REFUSED.search(tail_text):
             got -= max(drops) if drops else _END_PS_COST
+        else:
+            got += len(_END_POTION.findall(tail_text)) * _END_POTION_SANITY
+            if ess_tail:
+                got -= ess_tail
     # A negative result is floored to 0: a lower bound, not a reading
     # (collector._enrich_record gives no full-again time for it). An exact 0
     # is the rule's own figure, e.g. 160 read, one double claim.
@@ -1445,7 +1519,7 @@ def _sanity_fields(text: str, hits: list, out: dict) -> None:
     out["sanity_cap"] = cap
     # When the last reading was taken (machine clock): the full-again time
     # counts from here, not from the record's finish (collector._enrich_record).
-    if at := next((m.group(1) for x in reversed(text.splitlines())
+    if at := next((m.group(1) for x in reversed(lines)
                    if _END_SANITY.search(x) and (m := _LINE_STAMP.match(x))), ""):
         out["sanity_read_at"] = at
     # Protocol Space alone: _farm_one's step estimate gives 0 for one run (its
@@ -1462,6 +1536,24 @@ def _sanity_fields(text: str, hits: list, out: dict) -> None:
         out["maaend_sanity_unfit"] = True
 
 
+def _read_maaend_log(log_path: Path) -> "str | None":
+    """读取 MaaEnd 运行日志；文件不存在返回 None，读盘异常去重打 WARNING 并返回 None。"""
+    p_str = str(log_path)
+    try:
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        _LOG_READ_ERRS.discard(p_str)
+        return None
+    except OSError as exc:
+        log.debug("读取 MaaEnd 运行日志 %s 失败：%s: %s", p_str, type(exc).__name__, exc)
+        if p_str not in _LOG_READ_ERRS:
+            _LOG_READ_ERRS.add(p_str)
+            log.warning("终末地运行记录读不出来，这一趟收获和理智详情无法补全")
+        return None
+    _LOG_READ_ERRS.discard(p_str)
+    return text
+
+
 def parse_maaend_log(log_path: Path, maaend_dir=None) -> dict:
     """Recover items gained and tasks finished from a MaaEnd log. {} if unreadable.
 
@@ -1469,9 +1561,8 @@ def parse_maaend_log(log_path: Path, maaend_dir=None) -> dict:
     log (_maaend_fail_causes); without it a full bag cannot be proven and the
     essence failure is an ordinary one, with its raw lines (claim_lines).
     """
-    try:
-        text = log_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    text = _read_maaend_log(log_path)
+    if text is None:
         return {}
     out_flags: dict = {}
     if maaend_unreachable(text):

@@ -839,6 +839,7 @@ class ShutdownFSM(StateMachine):
         self._farm_rec: dict | None = None
         self._makeup_waiting: list[str] = []
         self._activity_why = ""
+        self._essence_why = ""
         self._unfixed: list[str] = []
         self._skip_loaded = False
         self._skip_corrupt = False
@@ -1053,12 +1054,17 @@ class ShutdownFSM(StateMachine):
         self.verdict = Verdict(False, "makeup", f"{'、'.join(self._makeup_waiting)} 补跑还没完")
 
     def n10_activity_holding(self) -> bool:
-        from ark_relay.features import activity  # noqa: PLC0415
+        from ark_relay.features import activity, essence  # noqa: PLC0415
         self._activity_why = activity.holding(self.eng, self.now)
-        return bool(self._activity_why)
+        self._essence_why = "" if self._activity_why else essence.holding(self.eng, self.now)
+        return bool(self._activity_why or self._essence_why)
 
     def a_n10_activity_holding(self) -> None:
-        self.verdict = Verdict(False, "makeup", self._activity_why)
+        if self._activity_why:
+            self.verdict = Verdict(False, "makeup", self._activity_why)
+        else:
+            # 基质切刷垫子后的单跑补刷紧接在早/晚班之后立即运行，不计入 HELD_PAST_SHIFT，跑完照常 D-1010 关机。
+            self.verdict = Verdict(False, "essence-filler", self._essence_why)
 
     def n11_shift_unfixed(self) -> bool:
         self._ensure_normal_ctx()

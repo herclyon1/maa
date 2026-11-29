@@ -2161,6 +2161,9 @@ def _ts(stamp: str, frac: str) -> "float | None":
         return None
 
 
+_OKWW_LOG_READ_ERRS: set[str] = set()
+
+
 def parse_okww_log(log_path: Path) -> dict:
     """Recover stamina spend / entry count / daily progress from an OK-WW log.
 
@@ -2168,10 +2171,19 @@ def parse_okww_log(log_path: Path) -> dict:
     from first-minus-last: the reserve tops the bar back up mid-run, and a
     naive subtraction reads that refill as if it had never been spent.
     """
+    p_str = str(log_path)
     try:
         text = normalize_okww_log(log_path.read_text(encoding="utf-8", errors="replace"))
-    except OSError:
+    except FileNotFoundError:
+        _OKWW_LOG_READ_ERRS.discard(p_str)
         return {}
+    except OSError as exc:
+        log.debug("读取 OK-WW 运行日志 %s 失败：%s: %s", p_str, type(exc).__name__, exc)
+        if p_str not in _OKWW_LOG_READ_ERRS:
+            _OKWW_LOG_READ_ERRS.add(p_str)
+            log.warning("鸣潮运行记录读不出来，这一趟体力和步骤详情无法补全")
+        return {}
+    _OKWW_LOG_READ_ERRS.discard(p_str)
 
     out: dict = {}
     readings, entries = _okww_stamina_fields(text, out)

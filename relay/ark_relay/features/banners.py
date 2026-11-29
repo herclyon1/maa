@@ -41,7 +41,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from ark_relay.core import notify as netretry
-from ark_relay.core.config import SERVER_TZ, atomic_write_text  # tests read banners.SERVER_TZ
+from ark_relay.core.config import SERVER_TZ, atomic_write_text, read_json_loud  # tests read banners.SERVER_TZ
 from ark_relay.features import selfcheck as tape
 from ark_relay.features.needtable import (
     ForbiddenOverseasError,
@@ -1192,6 +1192,9 @@ _GATE_LOOKBACK = timedelta(days=10)
 _GATE_SPAN = timedelta(days=7)
 
 
+_SNAP_ERRS: set[tuple[str, str]] = set()
+
+
 def _announced(state_dir, now: datetime) -> "dict[str, tuple[datetime, str, datetime | None, str]]":
     """{game: (start, who, end or None, the snapshot it is from)}: the latest banner
     an earlier snapshot (banners/<day>.json, up to _GATE_LOOKBACK back) announced
@@ -1206,10 +1209,16 @@ def _announced(state_dir, now: datetime) -> "dict[str, tuple[datetime, str, date
         try:
             snap = json.loads(f.read_text(encoding="utf-8"))
         except FileNotFoundError:
+            _SNAP_ERRS.intersection_update({k for k in _SNAP_ERRS if k[0] != str(f)})
             continue
         except (OSError, ValueError) as e:
-            log.info("卡池记录 %s 读不了（%s），跨天核对跳过这一天", f.name, e)
+            log.debug("读取卡池历史快照 %s 失败：%s: %s", f, type(e).__name__, e)
+            err_key = (str(f), type(e).__name__)
+            if err_key not in _SNAP_ERRS:
+                _SNAP_ERRS.add(err_key)
+                log.warning("卡池前一天历史记录（%s）读不出来，跨日核对暂跳过这一天", f.stem)
             continue
+        _SNAP_ERRS.intersection_update({k for k in _SNAP_ERRS if k[0] != str(f)})
         until = snap.get("until") or {}
         for game, (w, who) in (snap.get("next") or {}).items():
             try:
@@ -1229,9 +1238,9 @@ def _announced(state_dir, now: datetime) -> "dict[str, tuple[datetime, str, date
 
 def _past_end(state_dir, game: str, who: str, start: datetime) -> "datetime | None":
     """The end banners/history.json holds for `who` opening at `start`, if any."""
-    try:
-        data = json.loads((Path(state_dir) / "banners" / "history.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    data, _corrupt = read_json_loud(Path(state_dir) / "banners" / "history.json",
+                                    what="卡池历史总表", logger=log, expect_type=dict)
+    if not isinstance(data, dict):
         return None
     for key, spans in (data.get(game) or {}).items():
         if key.split("|", 1)[-1] != who:

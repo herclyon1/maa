@@ -8,10 +8,14 @@ never-started rule's parts.
 """
 from __future__ import annotations
 
+import logging
 import re
 from pathlib import Path
 
 from ark_relay.core import texts
+
+log = logging.getLogger("ark.collector_maa")
+_LOG_READ_ERRS: set[str] = set()
 
 
 # AUTO-MAS's result JSON has empty `drop_statistics`; the drops are only in MAA's
@@ -226,14 +230,20 @@ def _maa_rejected(text: str) -> str:
 
 
 def parse_maa_log(log_path: Path) -> dict:
-    """Recover stage / drops / sanity spend from a MAA log. {} when unreadable.
-
-    A line that does not match is skipped; the parse never aborts on one line.
-    """
+    """Recover stage / drops / sanity spend from a MAA log. {} when missing or unreadable."""
+    p_str = str(log_path)
     try:
         text = log_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    except FileNotFoundError:
+        _LOG_READ_ERRS.discard(p_str)
         return {}
+    except OSError as exc:
+        log.debug("读取 MAA 运行日志 %s 失败：%s: %s", p_str, type(exc).__name__, exc)
+        if p_str not in _LOG_READ_ERRS:
+            _LOG_READ_ERRS.add(p_str)
+            log.warning("明日方舟运行记录读不出来，这一趟掉落和消耗详情无法补全")
+        return {}
+    _LOG_READ_ERRS.discard(p_str)
 
     out: dict = {}
     per_stage, stages, spent, medicine, times = _maa_scan_lines(text)

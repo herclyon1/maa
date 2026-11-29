@@ -831,8 +831,9 @@ def next_plan(automas_dir: Path | None) -> str:
                 try:
                     zh = _asar_value_labels(automas_dir, Path(os.environ.get(
                         "ARK_STATE_DIR", "./ark-state")))
-                except Exception:  # noqa: BLE001
-                    pass
+                    _last_error.pop("asar_labels", None)
+                except Exception as exc:  # noqa: BLE001
+                    _say_once("asar_labels", exc, "调度程序中文标签读不出来，明日安排部分选项暂按英文显示")
                 if anni == "Close":
                     bits.append("剿灭 关闭")
                 elif (done := _annihilation_done_tomorrow(automas_dir)) is None:

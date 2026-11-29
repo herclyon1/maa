@@ -958,6 +958,13 @@ def _prepare_maaend(eng, rec, ent: dict, now: datetime) -> tuple[bool, dict]:
         ent.update(result=GAVE_UP, tasks=[WHOLE_MAAEND],
                    note=texts.makeup_restore_skipped(err))
         return False, ent
+    from ark_relay.features import essence  # noqa: PLC0415
+    _, es_err = essence.try_restore(cfg, eng.notifier)
+    if es_err or essence.restore_broken(cfg.state_dir) or essence._narrow_file(cfg.state_dir).exists():
+        from ark_relay.core import texts  # noqa: PLC0415
+        ent.update(result=GAVE_UP, tasks=[WHOLE_MAAEND],
+                   note=texts.makeup_restore_skipped(es_err))
+        return False, ent
     tasks, note = [WHOLE_MAAEND], ""
     if bag_full((rec.raw or {}).get("maaend_fail_causes")):
         changed, why_not = stash_first(cfg, rec.run_id, now)

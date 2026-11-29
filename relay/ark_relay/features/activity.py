@@ -33,9 +33,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from ark_relay.core import texts
-from ark_relay.core.config import SERVER_TZ, atomic_write_text
+from ark_relay.core.config import SERVER_TZ, atomic_write_text, read_json_loud
 
 log = logging.getLogger("ark.activity")
+_unreadable: set[tuple[str, str]] = set()
 
 SCRIPT = "OK-WW"
 LABEL = "每日活跃满 100"          # outcome.daily_reward_checks
@@ -58,10 +59,15 @@ def _file(state_dir, day: str) -> Path:
 
 
 def read(state_dir, day: str) -> dict:
-    try:
-        rec = json.loads(_file(state_dir, day).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    if not state_dir:
         return {}
+    f = _file(state_dir, day)
+    key = (str(state_dir), day)
+    rec, corrupt = read_json_loud(f, what=f"鸣潮活跃晚班补记录（{day}）", logger=log, expect_type=dict)
+    if corrupt:
+        _unreadable.add(key)
+        return {}
+    _unreadable.discard(key)
     return rec if isinstance(rec, dict) else {}
 
 
@@ -343,7 +349,10 @@ def morning(eng, rec, text: str, checks: list) -> None:
 def holding(eng, now: "datetime | None" = None) -> str:
     """Why the report and the power-off wait for today's top-up; '' when they need not."""
     now = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
-    rec = read(eng.cfg.state_dir, now.strftime("%Y-%m-%d"))
+    day = now.strftime("%Y-%m-%d")
+    rec = read(eng.cfg.state_dir, day)
+    if (str(eng.cfg.state_dir), day) in _unreadable:
+        return "鸣潮活跃晚班补记录读不出来，先不关机"
     due = _at(rec.get("due"))
     if not rec or due is None or now < due or rec.get("result") in ("landed", "gave_up"):
         return ""

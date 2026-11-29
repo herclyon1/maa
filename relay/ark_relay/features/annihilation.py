@@ -69,6 +69,7 @@ class WeekGate:
 
 
 log = logging.getLogger("ark.annihilation")
+_FILE_ERR_SAID: set[str] = set()
 
 # Info.Annihilation's "off" value (AUTO-MAS MAA user config; any other value is
 # the stage to fight, e.g. "Annihilation").
@@ -152,10 +153,19 @@ def _maa_user(automas_dir: Path | None) -> dict:
     _READ_SAID.clear()
     if not automas_dir:
         return {}
+    cfg_path = _script_config(automas_dir)
     try:
-        data = masconfig.read(_script_config(automas_dir))   # or v5.8's YAML (ledger #113)
-    except (OSError, ValueError):
+        data = masconfig.read(cfg_path)   # or v5.8's YAML (ledger #113)
+    except FileNotFoundError:
+        _FILE_ERR_SAID.discard("file-error")
         return {}
+    except (OSError, ValueError) as exc:
+        log.debug("读取方舟配置文件 %s 失败：%s: %s", cfg_path, type(exc).__name__, exc)
+        if "file-error" not in _FILE_ERR_SAID:
+            _FILE_ERR_SAID.add("file-error")
+            log.warning("调度程序里的方舟设置读不出来，剿灭开关检查这一轮先跳过")
+        return {}
+    _FILE_ERR_SAID.discard("file-error")
     for user in _maa_users(data):
         return user
     return {}

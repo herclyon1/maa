@@ -1915,6 +1915,11 @@ def guard_maaend_protocol_space(automas_dir, state_dir=None) -> tuple[list[str],
     from ark_relay.core import engine as engine_mod  # noqa: PLC0415
     if engine_mod.script_config_open(automas_dir):
         return [], "AUTO-MAS 正在「设置脚本」，暂不改母本"
+    sd = Path(state_dir) if state_dir else (Path(os.environ["ARK_STATE_DIR"]) if os.environ.get("ARK_STATE_DIR") else None)
+    if sd is not None:
+        from ark_relay.features import essence, makeup  # noqa: PLC0415
+        if makeup._narrow_file(sd).exists() or essence._narrow_file(sd).exists():
+            return [], "补跑或基质刷垫子正在临时改动母本，暂不恢复开关"
     f = maaend_master(automas_dir)
     if not f or not f.is_file():
         return [], ""
@@ -1931,7 +1936,6 @@ def guard_maaend_protocol_space(automas_dir, state_dir=None) -> tuple[list[str],
     if ps is None:
         return [], ""
 
-    sd = Path(state_dir) if state_dir else (Path(os.environ["ARK_STATE_DIR"]) if os.environ.get("ARK_STATE_DIR") else None)
     saved_active: list[str] | None = None
     if sd is not None:
         try:

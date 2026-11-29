@@ -363,7 +363,7 @@ FIELDS: dict[str, dict[str, str]] = {
         "maintenance_windows": "今天各游戏的停服维护时段：{游戏: {start,end,why}}",
         "stagegate_skips": "关卡门为 MAA 走不到的关卡从队列里拿掉、还没放回的记录，列表（stagegate.py）",
         "stagegate_dues": "关卡门最近几天每一班查过的结论：{日期: {队列/HH:MM: {verdict, stage, why, pulled, others}}}",
-        "essence_filler_pending": "基质刷取目标都齐了、等没有任务在跑时切成刷垫子的那趟记录：{run_id, day, at}（essence.on_record 写，essence.step 切完或切不成清掉）",
+        "essence_filler_pending": "基质刷取目标都齐了、等没有任务在跑时切成刷垫子的那趟记录：{run_id, day, at, sanity_left}（essence.on_record 写，essence.step 切完或切不成清掉）",
         "essence_filler_done_for": "上一趟已经处理过切刷垫子的运行标识（同一趟记录重新记账时不再切；essence.step）",
         "protocol_space_guard": "MaaEnd 母本当前启用的理智任务开关记录：{active: [...]}（用于发现「设置脚本」意外取消协议空间勾选并自动恢复）",
         # Leftovers only: nothing writes these any more, and since 840c3f4c nothing
