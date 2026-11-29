@@ -277,16 +277,6 @@ def _install_claim():
         if getattr(self, "_in_combat", False):
             self.log_info(f"周本领奖：连续补打 {_WEEKLY_COMBAT_RESUME_MAX} 次后仍标记在战斗中，不再循环补打")
             self._in_combat = False
-        self._ark_claimed = False
-        # #217 统一领奖层：领奖框已经自己弹出来了（挡住了结晶），直接交给领奖确认，不去找结晶、不按 ESC 退本。
-        if _reward_dialog(self):
-            self.log_info("周本领奖：打完领奖框已经弹出来了，直接领")
-            _shot(self, "reward_dialog_open")
-            self.handle_claim_button()
-            if getattr(self, "_ark_claimed", False):
-                self._ark_claimed = False
-                _after_claim(self)
-                return
         if not _find_weekly_crystal(self):
             _stop(self, "weekly_no_crystal",
                   f"周本领奖：这一圈打完没看到结晶，不领就会被上游按 ESC 退本，停下。整屏读到 {_screen_text(self)[:400]}")
@@ -305,10 +295,7 @@ def _install_claim():
             except Exception as exc:  # noqa: BLE001 - 没走到结晶直接报错停机
                 _stop(self, "weekly_walk_failed",
                       f"周本领奖：没走到结晶 {exc!r}，不领就会被上游按 ESC 退本，停下。整屏读到 {_screen_text(self)[:400]}")
-            if _reward_dialog(self):
-                self.handle_claim_button()      # 走的时候框已经开了：F 键看不到了，直接领
-            else:
-                self.pick_f()
+            self.pick_f()
             if getattr(self, "_ark_claimed", False):
                 break
         if not getattr(self, "_ark_claimed", False):
