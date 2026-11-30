@@ -3004,6 +3004,10 @@ def _part_mute_verdicts():  # noqa: C901
         "outcome and a shutdown.exe request at most 30 min later (ark_relay/features/procwatch.py:"
         "farm_poweroff_planned); relay.log 2026-11-13 08:20:06 / 08:22:20 is such a power-off. Every other "
         "shutdown exit is still the WARNING in ark_relay/features/automas_keeper.py:_AutomasKeeper.stopping",
+        "ark_relay/features/okww_files/ark_overrides.tasks.py:_skip_round":
+            "only the skip is normal: a screen the weekly boss cannot read or name after re-reading is skipped, not "
+        "stopping the whole task (11-30 08:27); the reward not taken is still red in the run's result check "
+        "(ark_relay/features/outcome.py:okww_checks)",
         "ark_relay/features/okww_files/ark_overrides.tasks.py:_skip_short":
             "only the skip is normal: no fight for no reward and no AUTO-MAS retry that would find no more "
         "waveplates; the shortage itself is red and pushed (ark_relay/features/outcome.py:okww_checks)",

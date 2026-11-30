@@ -201,6 +201,20 @@ def _install_nest():
         if rows and uncounted(rows, counts):
             self.sleep(1)
             counts = self.ocr(0.35, top, 1, 0.96, match=self.count_re)
+        # 分母不在已知列表（OCR 偶发读错，或者游戏版本加了新的分母）：隔 1 秒重读 1 次，两次读到同一个分母就当真分母用；
+        # 两次不一样的，只跳过那一个点位，别的点位照刷（用户 11-30 08:27：第一优先是正常运行）。
+        def odd_of(boxes):
+            return {m.group(2) for b in boxes for m in re.finditer(self.count_re, b.name or "")
+                    if m.group(2) not in denominators}
+        odd_first = odd_of(counts)
+        if odd_first:
+            self.sleep(1)
+            again = self.ocr(0.35, top, 1, 0.96, match=self.count_re)
+            confirmed = odd_first & odd_of(again)
+            if confirmed:
+                self.log_info(f"nightmare nest: 计数的分母 {sorted(confirmed)} 不在已知列表，重读两次一样，当成真分母用")
+                denominators = [*denominators, *sorted(confirmed)]
+                counts = again
         hit_wanted = False
         seen_full = False
         seen_blacklisted = False
@@ -244,9 +258,9 @@ def _install_nest():
         if rows is not None and hit_wanted:
             if odd_denoms:
                 shown_denoms = "/".join(denominators)
-                self.log_error(f"nightmare nest: 计数的分母不在已知列表（{shown_denoms}），"
-                               f"多半是 OCR 读错：{odd_denoms}。本轮跳过，"
-                               "但**这不是打满**，请到游戏里核对真实计数", notify=True)
+                self.log_info(f"nightmare nest: 计数的分母不在已知列表（{shown_denoms}），重读两次也不一样，"
+                              f"多半是 OCR 读错：{odd_denoms}。这几个点位这一轮跳过，"
+                              "**这不是打满**")
             elif seen_blacklisted and not seen_full:
                 self.log_info("nightmare nest: 指定点位本轮已拉黑（打完一局计数没涨），"
                               "跳过——**不是打满**")

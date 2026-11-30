@@ -33,6 +33,8 @@ WWOneTimeTask = None
 _ArkStop = Exception
 # FarmEchoTask.run 判定本趟失败时写入日志的前缀，随后抛出 ArkStopped。
 FAILED_MARK = "这一趟按失败结束："
+# 读不出、认不出时跳过这一次（不按失败）写日志用的前缀。
+SKIP_MARK = "这一趟跳过："
 
 REPORT = r"C:\ProgramData\ark-okww-overlay.json"
 NO_CLAIM = "C:/ProgramData/ark-okww-farm.no-claim"
@@ -328,6 +330,14 @@ def _end_failed(task, why):
 
 def _skip_short(task):
     """波片连备用体力都不够领一次周本时按跳过结束，避免 AUTO-MAS 短间隔无意义重试。"""
+    raise _ArkStop()
+
+
+def _skip_round(task, shot, msg):
+    """读不出、认不出时：截图、写一行（不报群），结束这一次（周本这一趟），不按失败停整个任务。
+    用户 11-30 08:27：第一优先是正常运行，不要怕这怕那把正常流程拦死。点没点取消由调用方先做好。"""
+    _shot(task, shot)
+    task.log_info(SKIP_MARK + msg)
     raise _ArkStop()
 
 

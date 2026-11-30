@@ -2126,7 +2126,8 @@ def _part_weekly_three_claims():
             raw = self.reads.pop(0)
             now = left_of(raw)
             before, self._ark_claim_before = self._ark_claim_before, None
-            readback(self, before, now, raw)
+            if before is not None:              # 和 click_configured_boss_level 一样：有进本前的读数才回读
+                readback(self, before, now, raw)
             self._ark_weekly_left = now
             if now == 0:
                 raise Skip()            # the 0/3 skip: no 单人挑战
@@ -2164,21 +2165,23 @@ def _part_weekly_three_claims():
     check("只剩 1 次：领完回去读一眼 0/3 就停", (c, e), (1, 1))
     check("领满写日志", t.logs[0], "周本领奖：本周三次已领满，回选等级页读一眼次数核对（读到 0/3 就不进本）")
 
+    # 11-30（用户：第一优先是正常运行）：回读读不到、没变、对不上，进本前没读到，都只截图写警告，照常接着打，不停。
     t = Task(2, [PAGE[2]])
-    check("回读次数没变：停下", stops(t), True)
-    check("回读次数没变：按失败结束，不是跳过", t._ark_failed, "周本领奖：回读次数没变（2/3），这次没领到")
-    check("回读次数没变：报到手机", t.errors, [("周本领奖：回读次数没变（2/3），这次没领到", True)])
+    check("回读次数没变：不停，照常接着打", stops(t), False)
+    check("回读次数没变：不按失败结束", getattr(t, "_ark_failed", None), None)
+    check("回读次数没变：不报手机", t.errors, [])
     check("回读次数没变：留图", t.shots, ["weekly_claim_unchanged"])
-    t = Task(3, ["[x60_0.79]"])
-    check("回读没读到：停下", stops(t), True)
-    check("回读没读到：报到手机", t.errors, [("周本领奖：回读没读到本周剩余次数", True)])
+    check("回读次数没变：日志写了", any("回读次数没变（2/3）" in m for m in t.logs), True)
+    t = Task(3, ["[x60_0.79]"] * 4)
+    check("回读没读到：不停", stops(t), False)
+    check("回读没读到：不报手机", t.errors, [])
     check("回读没读到：原文进日志", any("x60_0.79" in m for m in t.logs), True)
     t = Task(3, [PAGE[1]])
-    check("回读少了两次：对不上也停", (stops(t), t.shots), (True, ["weekly_readback_mismatch"]))
+    check("回读少了两次：对不上，留图、不停", (stops(t), t.shots), (False, ["weekly_readback_mismatch"]))
 
-    t = Task(None)
-    check("进本前没读到：停下，不再进本", (stops(t), t.entries), (True, 0))
-    check("进本前没读到：报到手机", t.errors[0][1] and "没读到本周剩余次数" in t.errors[0][0], True)
+    t = Task(None, [PAGE[2]])
+    check("进本前没读到：不停，照常重新进本", (stops(t), t.entries), (False, 1))
+    check("进本前没读到：不报手机，日志写了", (t.errors, any("核对不了，照常重新进本" in m for m in t.logs)), ([], True))
     t = Task(3, fail=Skip())
     try:
         after(t)
@@ -2187,9 +2190,10 @@ def _part_weekly_three_claims():
         check("波片不够 / 0/3 的有意跳过要往上抛", "抛了", "抛了")
     check("有意跳过不留回读的账", getattr(t, "_ark_claim_before", None), None)
     t = Task(3, fail=RuntimeError("Teleport to boss failed"))
-    check("重进失败、没到选等级页：停下", stops(t), True)
-    check("重进失败：说了没回读", any("没回读" in m and "Teleport to boss failed" in m for m in t.logs), True)
-    check("重进失败：报回读没读到", t.errors, [("周本领奖：回读没读到本周剩余次数", True)])
+    check("重进失败：重试 1 次（共进 2 回），还不行就跳过这次周本", (stops(t), t.entries), (True, 2))
+    check("重进失败：日志写了原因", any("重新进本没做成" in m and "Teleport to boss failed" in m for m in t.logs), True)
+    check("重进失败：跳过、不报手机、不按失败", (any(m.startswith("这一趟跳过：") for m in t.logs), t.errors,
+                                         getattr(t, "_ark_failed", None)), (True, [], None))
     check("重进失败：回读的账清掉", t._ark_claim_before, None)
 
     print("\n[领奖钩子里真的调了它，且在 try 外面（有意跳过不被吞）]")

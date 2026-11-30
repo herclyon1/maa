@@ -1905,13 +1905,14 @@ def _part_okww_claim_readback():  # noqa: C901
     check("240/240+: the two values are in the log", "周本领奖：顶栏读到波片 240/240，备用 0" in t.logs)
     check("the claim line shows the /240 token", any(m.startswith("周本领奖：认出弹窗") and "240/240+" in m for m in t.logs))
 
-    print("\n[bar not read: no blind 确认 (10-12 11:44 spent the backup that way) - picture, phone, stop]")
+    print("\n[bar not read even after rereading: backup waveplates are the same as normal ones (11-30 16:22), so 确认 and let the game decide - its backup dialog is used, still short -> 取消, skipped as short]")
     t = task(left=3, pages=[PAGE[2]], screens=[[_At(CLAIM_DIALOG[0], 700, 500)], SETTLEMENT], gems=2)
-    check("stopped", lap(t), "stop")
-    check("nothing confirmed, backup untouched", [e for e in t.events if e in ("confirm", "back") or e.startswith("rel:")], [])
-    check("picture", "weekly_claim_bar_unread" in t.shots)
-    check("pushed to the phone, as a failure", len(t.errors) == 1 and t.errors[0][1] and "顶栏的波片没读全" in t.errors[0][0])
-    check("ends as failed (a reason is kept)", "顶栏的波片没读全" in (getattr(t, "_ark_failed", None) or ""))
+    check("this weekly ends (skipped as short)", lap(t), "stop")
+    check("确认, the game's backup dialog used, then back + 取消",
+          [e for e in t.events if e in ("confirm", "back", "cancel") or e.startswith("rel:")],
+          ["confirm", "rel:0.7,0.71", "rel:0.7,0.71", "back", "back", "cancel"])
+    check("not pushed to the phone, not a failure", (t.errors, getattr(t, "_ark_failed", None)), ([], None))
+    check("the shortage line the relay reads", any(m.startswith("结晶波片不足，取消并跳过本次周本（备用体力用上了仍不够") for m in t.logs))
 
     print("\n[顶栏读到够（41+24）、备用体力用上了仍不够（又弹补体力）：返回、点取消、按波片不足跳过，不动结晶溶剂]")
     t = task(left=3, screens=[TOPUP], gems=2)
@@ -1931,13 +1932,13 @@ def _part_okww_claim_readback():  # noqa: C901
     check("no confirm, no top-up clicks", [e for e in t.events if e in ("confirm", "back") or e.startswith("rel:")], [])
     check("the shortage line", any(m.startswith("结晶波片不足，取消并跳过本次周本") for m in t.logs))
 
-    print("\n[bar reads 240 but the game still opens the top-up dialog -> cancel, picture, stop; no top-up clicks]")
-    t = task(left=3, screens=[FULL, SETTLEMENT], gems=1)
-    check("stopped", lap(t), "stop")
-    check("confirm, then back + cancel, no top-up clicks", t.events[3:], ["confirm", "back", "cancel"])
-    check("picture of the dialog", "weekly_topup_unexpected" in t.shots)
-    check("pushed, as a failure", len(t.errors) == 1 and t.errors[0][1] and "不点补充" in t.errors[0][0])
-    check("not counted as clicked", "周本领奖：已点确认" in t.logs, False)
+    print("\n[bar reads 240 but the game still opens its backup dialog: the read was off; backup is the same as normal waveplates (11-30 16:22) -> use it, 确认 again, claimed]")
+    t = task(left=3, pages=[PAGE[2]], screens=[FULL, SETTLEMENT], gems=1)
+    check("not stopped", lap(t), "on")
+    check("confirm, the backup dialog's two clicks, back, confirm again", t.events[3:8],
+          ["confirm", "rel:0.7,0.71", "rel:0.7,0.71", "back", "click:confirm-btn"])
+    check("not pushed", t.errors, [])
+    check("counted as clicked", "周本领奖：已点确认" in t.logs, True)
 
     print("\n[a claim made through upstream's own pickup (pick_f in walk_find_echo) leaves us in the world: still read back and re-entered]")
     t = task(left=3, pages=[PAGE[2]], screens=[FULL, SETTLEMENT])
@@ -1950,25 +1951,27 @@ def _part_okww_claim_readback():  # noqa: C901
     check("flag cleared", t._ark_claimed, False)
     check("no second walk to a crystal", t.events.count("walk"), 0)
 
-    print("\n[回读次数没变：这次没领到，截图报手机，停下不再进本]")
+    print("\n[回读次数没变：截图写警告，照常接着打（11-30：第一优先是正常运行）]")
     t = task(left=2, pages=[PAGE[2]], screens=[FULL, SETTLEMENT])
-    check("停下", lap(t), "stop")
-    check("报到手机", t.errors, [("周本领奖：回读次数没变（2/3），这次没领到", True)])
+    check("没停", lap(t), "on")
+    check("不报手机", t.errors, [])
     check("留图", "weekly_claim_unchanged" in t.shots)
-    check("没点上游的选等级、没点开启挑战", [e for e in t.events if e in ("level", "start")], [])
+    check("日志写了次数没变", any("回读次数没变（2/3）" in m for m in t.logs))
+    check("照常点了上游的选等级、开启挑战", [e for e in t.events if e in ("level", "start")], ["level", "start"])
 
-    print("\n[回读没读到：截图报手机，停下]")
-    t = task(left=3, pages=[UNREAD], screens=[FULL, SETTLEMENT])
-    check("停下", lap(t), "stop")
-    check("报到手机", t.errors, [("周本领奖：回读没读到本周剩余次数", True)])
-    check("原文进日志", any("回读时选等级页读到" in m and "x60_0.79" in m for m in t.logs))
+    print("\n[回读没读到（重读也没读到）：截图写警告，照常接着打]")
+    t = task(left=3, pages=[UNREAD] * 4, screens=[FULL, SETTLEMENT])
+    check("没停", lap(t), "on")
+    check("不报手机", t.errors, [])
+    check("原文进日志", any("回读没读到本周剩余次数" in m and "x60_0.79" in m for m in t.logs))
     check("留图", "weekly_readback_unread" in t.shots)
 
-    print("\n[重进没经过选等级页（直接落在场地里）：次数没回读，停下]")
+    print("\n[重进没经过选等级页（直接落在场地里）：次数没回读，写警告照常接着打]")
     t = task(left=3, screens=[FULL, SETTLEMENT])
     t.arena = True
-    check("停下", lap(t), "stop")
-    check("报回读没读到", t.errors, [("周本领奖：回读没读到本周剩余次数", True)])
+    check("没停", lap(t), "on")
+    check("不报手机", t.errors, [])
+    check("日志写了没回读", any("重新进本没经过选等级页" in m for m in t.logs))
     check("回读的账清掉，下一趟不拿它比", t._ark_claim_before, None)
 
     print("\n[no 「退出副本」 after 确认 (10-05 10:34:50 farm 4c error): picture, phone, stop - no ESC, no re-entry]")
@@ -2090,17 +2093,24 @@ def _part_okww_claim_readback():  # noqa: C901
     check("返回 True", t.handle_claim_button(), True)
     check("按的是 ESC，没点确认", [e for e in t.events if e in ("key:esc", "confirm")], ["key:esc"])
 
-    print("\n[进本前选等级页没读到本周剩余次数：截图报手机，停下不进本]")
-    t = task(pages=[UNREAD])
+    print("\n[进本前选等级页没读到本周剩余次数（重读 3 次也没读到）：写警告照常进本，这一趟不做回读]")
+    t = task(pages=[UNREAD] * 4)
     try:
         t.teleport_to_configured_boss_and_prepare()
         got = "in"
     except Disabled:
         got = "stop"
-    check("停下（有意跳过，不算失败）", got, "stop")
-    check("报到手机、带原文", len(t.errors) == 1 and t.errors[0][1] and "x60_0.79" in t.errors[0][0])
+    check("照常进本", got, "in")
+    check("不报手机", t.errors, [])
     check("留图", "weekly_left_unread" in t.shots)
-    check("没点上游的选等级、没点单人挑战", [e for e in t.events if e in ("level", "solo", "start")], [])
+    check("日志写了照常进本、带原文", any("照常进本" in m and "x60_0.79" in m for m in t.logs))
+    check("点了上游的选等级、单人挑战、开启挑战", [e for e in t.events if e in ("level", "solo", "start")], ["level", "solo", "start"])
+    check("没记次数（这一趟不做回读）", getattr(t, "_ark_weekly_left", "missing"), None)
+
+    print("\n[进本前第一次没读到、重读读到 3/3：照常进本，记下 3]")
+    t = task(pages=[UNREAD, PAGE[3]])
+    t.teleport_to_configured_boss_and_prepare()
+    check("记下 3", t._ark_weekly_left, 3)
 
     print("\n[进本前读到 3/3（22:13:04）：照常进本，记下 3]")
     t = task(pages=[PAGE[3]])
@@ -2108,18 +2118,29 @@ def _part_okww_claim_readback():  # noqa: C901
     check("进了本", t.prepared, "realm")
     check("记下 3", t._ark_weekly_left, 3)
 
-    print("\n[开启挑战后有对话框、字一直认不出：不点确认，截图报手机，停下]")
-    t = task(dialogs=["btn"] * 6)
+    print("\n[开启挑战后有对话框、字一直认不出：不点确认，点取消再开；连续 3 回都这样才截图报手机、停下]")
+    t = task(dialogs=["btn"] * 18)
     try:
         t.click_team_challenge()
         got = "on"
     except Disabled:
         got = "stop"
     check("停下", got, "stop")
-    check("看满了整段（6 眼）", t.reads_after, 6)
-    check("没点确认也没点取消", [e for e in t.events if e in ("cancel", "confirm", "skip-confirm")], [])
+    check("三回各看满整段（3×6 眼）", t.reads_after, 18)
+    check("点了 2 次取消，一次确认都没点", [e for e in t.events if e in ("cancel", "confirm", "skip-confirm")], ["cancel", "cancel"])
     check("留图", "challenge_dialog_unknown" in t.shots)
-    check("报到手机", len(t.errors) == 1 and t.errors[0][1] and "认不出的对话框" in t.errors[0][0])
+    check("报到手机", len(t.errors) == 1 and t.errors[0][1] and "连续 3 次" in t.errors[0][0])
+
+    print("\n[开启挑战后弹了一次认不出的框（比如断网重试），点取消再开就进去了：不停]")
+    t = task(dialogs=["btn"] * 6, arena_at=8)
+    try:
+        t.click_team_challenge()
+        got = "on"
+    except Disabled:
+        got = "stop"
+    check("没停", got, "on")
+    check("点了 1 次取消，没点确认", [e for e in t.events if e in ("cancel", "confirm", "skip-confirm")], ["cancel"])
+    check("不报手机", t.errors, [])
 
     print("\n[开启挑战后没有对话框、到了场地：不再看，也不点任何确认]")
     t = task(arena_at=2)
@@ -3433,15 +3454,14 @@ def _part_okww_farm_hook():  # noqa: C901
           (True, True))
     check("说了动用备用体力", any("动用备用体力" in m for m in t.logs))
 
-    print("\n[强敌领奖：波片读到 152 够领，游戏却弹补充框——不点补充，抛出]")
+    print("\n[强敌领奖：波片读到 152 够领，游戏却弹备用体力框——读数不准，备用体力和正常波片一样（11-30 16:22），照游戏用备用、再确认]")
     t = fake_task(wave=152, topup=1)
     try:
-        real_boss(t)
-        got = "went on"
+        got = real_boss(t)
     except RuntimeError as exc:
         got = str(exc)
-    check("抛出并说清", "游戏却弹了补充波片的框" in got)
-    check("取消了，没点补充", ("cancel" in t.steps, ("click", 0.70, 0.71) in t.steps), (True, False))
+    check("没抛、接着领", "游戏却弹了补充波片的框" in str(got), False)
+    check("用了备用体力框的那两下", t.steps.count(("click", 0.70, 0.71)) >= 1, True)
 
     print("\n[强敌领奖：波片 20 + 备用 20 不够一次——取消，不动备用]")
     t = fake_task(wave=20, spare=20)
@@ -3469,8 +3489,7 @@ def _part_okww_farm_hook():  # noqa: C901
         got = "went on"
     except RuntimeError as exc:
         got = str(exc)
-    check("波片 30、备用读不清：不点确认，留图抛出", ("没读全" in got, "confirm" in t.steps, "boss_material_bar_unread" in t.shots),
-          (True, False, True))
+    check("波片 30、备用读不清：照常点确认，由游戏决定（备用和正常波片一样）", ("没读全" in got, "confirm" in t.steps), (False, True))
 
     print("\n[强敌领奖：一圈没打成（11-13 05:44:49 角色倒下、复活没开成地图）——回塔回血，从培养目标页重进]")
 
@@ -5571,32 +5590,32 @@ def _part_okww_weekly_entry_paths():  # noqa: C901
     check("取消 clicked, never 确认, 开启挑战 never clicked", [e for e in t.events if e in ("cancel", "confirm", "start")], ["cancel"])
     check("upstream's confirm-and-tick never ran", "skip-confirm" in t.events, False)
     check("the shortage line the relay reads", any(m.startswith("结晶波片不足，取消并跳过本次周本") for m in t.logs))
-    check("the two values in the log", any("顶栏读到波片 17/240，备用 24" in m for m in t.logs))
+    check("the two values in the log", any("顶栏读到波片 17，备用 24" in m for m in t.logs))
     check("picture", "nowave_dialog" in t.shots)
     check("no failed mark", any(ns["FAILED_MARK"] in m for m in t.logs), False)
 
-    print("\n[the reminder with waveplates 41 + backup 24 >= 60 contradicts the game (it shows only when short) -> 取消, picture, stop]")
+    print("\n[the reminder with waveplates 41 + backup 24 >= 60 contradicts the game (it shows only when short) -> 取消, picture, skip this weekly (11-30: follow the game, do not stop the whole task)]")
     t = solo_dialog(task(book="team"), 41, 24)
     got = stopped(t)
-    check("stopped as failed, saying the read and the game disagree", got.startswith("fail:") and "读数和游戏对不上" in got)
+    check("skipped, not failed", got, "skip")
+    check("followed the game's reminder: the shortage line", any(m.startswith("结晶波片不足，取消并跳过本次周本") for m in t.logs))
     check("取消 clicked, never 确认, 开启挑战 never clicked", [e for e in t.events if e in ("cancel", "confirm", "start")], ["cancel"])
     check("no tick (upstream's wait_click_skip_dialog_confirm not called)", "skip-confirm" in t.events, False)
-    check("picture of the dialog", "solo_dialog_contradicts" in t.shots)
-    check("not the shortage line (not a skip)", any(m.startswith("结晶波片不足") for m in t.logs), False)
+    check("picture of the dialog", "nowave_dialog" in t.shots)
 
-    print("\n[a dialog after 单人挑战 that is not the reminder -> picture, phone, stop; nothing clicked]")
+    print("\n[a dialog after 单人挑战 that is not the reminder -> 取消, picture, skip this weekly; never 确认]")
     t = solo_dialog(task(book="team"), 41, 24, text="某个没见过的对话框")
     got = stopped(t)
-    check("stopped as failed", got.startswith("fail:") and "认不出的对话框" in got)
-    check("nothing answered, 开启挑战 not clicked", [e for e in t.events if e in ("cancel", "confirm", "start")], [])
+    check("skipped, not failed", got, "skip")
+    check("only 取消 answered, 开启挑战 not clicked", [e for e in t.events if e in ("cancel", "confirm", "start")], ["cancel"])
     check("picture", "solo_dialog_unknown" in t.shots)
 
-    print("\n[the reminder but the top bar is not read -> no blind 确认: picture, stop]")
+    print("\n[the reminder but the top bar is not read: the game only shows it when short (backup included) -> 取消, skipped as short, no 确认]")
     t = solo_dialog(task(book="team"), None, None)
     got = stopped(t)
-    check("stopped as failed", got.startswith("fail:") and "顶栏的波片没读全" in got)
-    check("nothing answered", [e for e in t.events if e in ("cancel", "confirm", "start")], [])
-    check("picture", "solo_dialog_bar_unread" in t.shots)
+    check("skipped, not failed", got, "skip")
+    check("only 取消 answered", [e for e in t.events if e in ("cancel", "confirm", "start")], ["cancel"])
+    check("picture", "nowave_dialog" in t.shots)
 
     print("\n[no dialog after 单人挑战 -> straight on to 开启挑战, nothing answered]")
     t = task(book="team", left=LEFT_2)
@@ -6591,7 +6610,7 @@ def _part_okww_overlay_copies():
         "复活之后接着刷下一趟": "刷声骸模式：复活成功，接着刷下一趟",
         "连败三次就收手": "次失败，退出本次任务，不再重试",
         "周本进本前读剩余次数": "本周周本次数已领满（0/3）",
-        "波片不足就跳过周本": "单人挑战后的提醒框",
+        "波片不足就跳过周本": "单人挑战后游戏提醒「无法获取奖励」",
         "无音区结算页留一张图": "tacet_drops",
         "附加任务提到刷体力之前": "附加任务出错，不拖垮当趟日常",
         "标记文件在就不刷体力": "刷体力已禁用（标记文件在）",

@@ -528,21 +528,28 @@ def _install_hooks():
         if not _weekly(self) or farming_echoes():
             return pick_level(self)
         _shot(self, "weekly_remaining")
-        left = raw = None
-        try:
-            left = raw = self.ocr(box=self.box_of_screen(0.58, 0.80, 0.98, 0.90))
-            self.log_info(f"周本本周剩余次数原文: {left}")
-        except Exception as exc:
-            raw = f"读不出（{exc!r}）"
-        text = " ".join(str(b) for b in (left or []))
-        now = _weekly_left(text)
+        now = raw = None
+        for n in range(_LEFT_REREADS + 1):      # 读不到隔 0.7 秒重读，最多 3 次
+            if n:
+                self.sleep(0.7)
+            left = None
+            try:
+                left = raw = self.ocr(box=self.box_of_screen(0.58, 0.80, 0.98, 0.90))
+                self.log_info(f"周本本周剩余次数原文: {left}")
+            except Exception as exc:
+                raw = f"读不出（{exc!r}）"
+            now = _weekly_left(" ".join(str(b) for b in (left or [])))
+            if now is not None:
+                break
         self._ark_weekly_left = now
         before, self._ark_claim_before = getattr(self, "_ark_claim_before", None), None
         if before is not None:
             _readback(self, before, now, raw)
         if now is None:
-            _stop(self, "weekly_left_unread",
-                  f"周本：选等级页上没读到本周剩余次数，停下不进本。读到 {raw}")
+            # 读不到次数不停：照常进本，只是这一趟领完不做回读核对；最多多打一趟没奖励的，不花资源。
+            _shot(self, "weekly_left_unread")
+            self.log_info(f"周本：选等级页上重读 {_LEFT_REREADS} 次还没读到本周剩余次数，照常进本，这一趟不做回读核对。"
+                          f"读到 {raw}")
         if now == 0:
             self.log_info("本周周本次数已领满（0/3），不进本，跳过")
             try:
@@ -572,28 +579,18 @@ def _install_hooks():
             return None
         found, text = _screen_read(self)
         if "结晶波片不足" not in text and "无法获取奖励" not in text:
-            _stop(self, "solo_dialog_unknown",
-                  f"周本：点单人挑战后弹出认不出的对话框，不点确认，停下。整屏读到 {text[:600]}")
-        wave, spare = _waveplates(self, found)
-        if wave is None or spare is None:
-            _stop(self, "solo_dialog_bar_unread",
-                  f"周本：点单人挑战后弹出「无法获取奖励」，顶栏的波片没读全（波片 {wave}，备用 {spare}），"
-                  f"不点确认，停下。整屏读到 {text[:400]}")
-        self.log_info(f"周本：点单人挑战后弹出「无法获取奖励」，顶栏读到波片 {wave}/240，备用 {spare}")
-        if wave + spare < _CLAIM_COST:
-            self.log_info(f"结晶波片不足，取消并跳过本次周本（单人挑战后的提醒框：波片 {wave} + 备用 {spare}，"
-                          f"不够领一次的 {_CLAIM_COST}）")
-            _shot(self, "nowave_dialog")
             self.click_dialog_left_button()
             self.sleep(1)
-            _skip_short(self)
-        why = (f"周本：点单人挑战后游戏提醒「无法获取奖励」（波片连备用都不够才会提醒），顶栏却读到波片 {wave} + "
-               f"备用 {spare} 够领一次，读数和游戏对不上，不点确认，取消并停下。整屏读到 {text[:400]}")
-        _shot(self, "solo_dialog_contradicts")
+            _skip_round(self, "solo_dialog_unknown",
+                        f"周本：点单人挑战后弹出认不出的对话框，不点确认，点取消、跳过这次周本。整屏读到 {text[:400]}")
+        # 游戏只在波片连同备用体力都不够领一次时才弹这个提醒（上游 FarmEchoTask.click_solo_challenge 的注释）。
+        # 按游戏的意思：点取消、跳过这次周本，免得白打一场。顶栏读数只写进日志，读不全也照样这么办，不停整个任务。
+        wave, spare = _waveplates(self, found)
+        self.log_info(f"结晶波片不足，取消并跳过本次周本（单人挑战后游戏提醒「无法获取奖励」；顶栏读到波片 {wave}，备用 {spare}）")
+        _shot(self, "nowave_dialog")
         self.click_dialog_left_button()
         self.sleep(1)
-        self.log_error(why, notify=True)
-        _end_failed(self, why)
+        _skip_short(self)
 
     # -- 强敌经图鉴进本时按配置的 Boss Level 选等级 ------------------------------
     def boss_challenge_level(self):
@@ -632,38 +629,47 @@ def _install_hooks():
 
     @override(FarmEchoTask, "click_team_challenge", contract="FarmEchoTask.click_team_challenge")
     def click_team_challenge(self):
-        # 把上游的「点开启挑战＋盲点确认」拆开：先确保单人挑战接住，开启挑战后若出未知框则停机不点。
+        # 把上游的「点开启挑战＋盲点确认」拆开：先确保单人挑战接住；开启挑战后若出未知框，点取消再开，连续 3 回才停。
         if self.config.get("Teleport to Boss") == "Boss Challenge" and getattr(self, "_ark_boss_teleport", False):
             boss_challenge_level(self)
         _confirm_solo(self)
-        try:
-            self.wait_click_feature("team_start_challenge", raise_if_not_found=True,
-                                    click_after_delay=0.5, after_sleep=1)
-        except Exception:
-            seen = []
+        for attempt in range(1, _CHALLENGE_TRIES + 1):
             try:
-                seen = self.ocr(box=self.box_of_screen(0.0, 0.0, 1.0, 1.0)) or []
+                self.wait_click_feature("team_start_challenge", raise_if_not_found=True,
+                                        click_after_delay=0.5, after_sleep=1)
             except Exception:
-                pass
-            try:
-                self.screenshot("no_start_btn")
-                self.log_info(f"找不到开启挑战，整屏读到: {seen}")
-            except Exception:
-                pass
-            raise
-        dialog = None
-        for n in range(_CHALLENGE_LOOKS):
-            if n:
-                self.sleep(1)
-            after = self.ocr(box=self.box_of_screen(0.20, 0.35, 0.80, 0.60)) or []
-            if after or not n:
-                self.log_info(f"开启挑战后读到（第 {n + 1} 次）: {after}")
-            dialog = self.find_one(_CONFIRM_BTNS, horizontal_variance=0.1, vertical_variance=0.1)
-            if dialog is None and self.in_team_and_world():
-                break
-        if dialog is not None:
-            _stop(self, "challenge_dialog_unknown",
-                  f"开启挑战后弹出认不出的对话框，不点确认，停下。整屏读到 {_screen_text(self)[:600]}")
+                seen = []
+                try:
+                    seen = self.ocr(box=self.box_of_screen(0.0, 0.0, 1.0, 1.0)) or []
+                except Exception:
+                    pass
+                try:
+                    self.screenshot("no_start_btn")
+                    self.log_info(f"找不到开启挑战，整屏读到: {seen}")
+                except Exception:
+                    pass
+                raise
+            dialog = None
+            for n in range(_CHALLENGE_LOOKS):
+                if n:
+                    self.sleep(1)
+                after = self.ocr(box=self.box_of_screen(0.20, 0.35, 0.80, 0.60)) or []
+                if after or not n:
+                    self.log_info(f"开启挑战后读到（第 {n + 1} 次）: {after}")
+                dialog = self.find_one(_CONFIRM_BTNS, horizontal_variance=0.1, vertical_variance=0.1)
+                if dialog is None and self.in_team_and_world():
+                    break
+            if dialog is None:
+                return
+            # 弹出认不出的框（断网重试、公告这类）：绝不点确认；点取消关掉，截图记全文，再开一次。连续 3 回都这样才停。
+            text = _screen_text(self)
+            if attempt >= _CHALLENGE_TRIES:
+                _stop(self, "challenge_dialog_unknown",
+                      f"开启挑战后连续 {attempt} 次弹出认不出的对话框，都点了取消，不点确认，停下。整屏读到 {text[:600]}")
+            _shot(self, f"challenge_dialog_unknown_{attempt}")
+            self.log_info(f"开启挑战后弹出认不出的对话框（第 {attempt} 次），不点确认，点取消再开一次。整屏读到 {text[:300]}")
+            self.click_dialog_left_button()
+            self.sleep(1)
 
     # -- 体力读数：数/数读不到返回 -1（绝不当成 0 导致只花 60 停刷） ---------------
     @override(BaseWWTask, "get_stamina", contract="BaseWWTask.get_stamina")

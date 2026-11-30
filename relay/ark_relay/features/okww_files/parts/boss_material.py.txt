@@ -201,25 +201,18 @@ def _boss_claim(task, owned, need):
         wave, spare = _waveplates(task, found)
         if "领取奖励" in text and wave is not None:
             break
-    if wave is None or (spare is None and wave < _CLAIM_COST):
-        _shot(task, "boss_material_bar_unread")
-        raise RuntimeError(f"{BOSS_LINE}领奖框上顶栏的波片没读全（波片 {wave}，备用 {spare}），不点确认。整屏读到 {text[:400]}")
+    # 备用体力和正常波片完全等价（用户 11-30 16:22）：读数只用来提早省一次点击，读不全就照常点确认，由游戏决定；
+    # 弹出备用体力框（gem_add_stamina，上游 use_stamina 同一段写法）就用备用体力补。绝不点结晶溶剂、星声。
     task.log_info(f"{BOSS_LINE}领奖框：顶栏读到波片 {wave}/240，备用 {spare}")
-    spare = spare or 0
-    if wave + spare < _CLAIM_COST:
-        task.log_info(f"{BOSS_LINE}波片 {wave} + 备用 {spare} 不够领一次的 {_CLAIM_COST}，取消，不动备用体力")
+    if wave is not None and spare is not None and wave + spare < _CLAIM_COST:
+        task.log_info(f"{BOSS_LINE}波片 {wave} + 备用 {spare} 不够领一次的 {_CLAIM_COST}，取消")
         task.click_dialog_left_button()
         task.sleep(1)
         return 0
     btn = task.click_dialog_right_button()
     if task.wait_feature("gem_add_stamina", horizontal_variance=0.4, vertical_variance=0.05,
                          time_out=3, settle_time=0.5):
-        if wave >= _CLAIM_COST:
-            _shot(task, "boss_material_topup_unexpected")
-            task.back(after_sleep=1)
-            task.click_dialog_left_button()
-            raise RuntimeError(f"{BOSS_LINE}顶栏读到波片 {wave} 够领，游戏却弹了补充波片的框，不点补充（可能动结晶溶剂）")
-        task.log_info(f"{BOSS_LINE}波片不够，动用备用体力")
+        task.log_info(f"{BOSS_LINE}游戏弹了备用体力框，动用备用体力")
         task.click_relative(0.70, 0.71, hcenter=True, after_sleep=1)
         task.click_relative(0.70, 0.71, hcenter=True, after_sleep=1)
         task.back(after_sleep=1)
