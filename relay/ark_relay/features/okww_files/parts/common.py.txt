@@ -424,6 +424,30 @@ def _waveplates(task, found):
         return None, None
 
 
+_TOPUP_REREADS = 3     # 补充框弹出后、点它之前，在框上重读顶栏备用体力几次
+
+
+def _topup_takes_backup(task, where) -> bool:
+    """补充框（gem_add_stamina）弹出后、点 (0.70, 0.71) 之前调用：框上明确读到备用体力 > 0 才返回 True。
+
+    游戏这个框有备用体力时默认选中备用体力；备用体力为 0 时同一个框换成结晶溶剂、星声，
+    (0.70, 0.71) 点下去就花掉（10-12 15:29、15:31 备用 0，两次都这样花了结晶溶剂；10-12 11:45:02 那个框
+    整屏读到「补充结晶波片 / 请选择补充方式 / 19 / 15652 / 提取等量结晶单质」，字面上和备用体力框分不开）。
+    能分开两种框的只有顶栏的备用体力数，所以在框上重读它：读到 0 或读不出都不点。
+    """
+    found, text = [], ""
+    wave = spare = None
+    for look in range(_TOPUP_REREADS):
+        if look:
+            task.sleep(0.5)
+        found, text = _screen_read(task)
+        wave, spare = _waveplates(task, found)
+        if spare is not None:
+            break
+    task.log_info(f"{where}补充框上读到波片 {wave}/240，备用 {spare}。整屏读到 {text[:300]}")
+    return spare is not None and spare > 0
+
+
 def _shot(task, name):
     try:
         task.screenshot(name)

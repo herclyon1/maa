@@ -424,6 +424,30 @@ def _waveplates(task, found):
         return None, None
 
 
+_TOPUP_REREADS = 3     # 补充框弹出后、点它之前，在框上重读顶栏备用体力几次
+
+
+def _topup_takes_backup(task, where) -> bool:
+    """补充框（gem_add_stamina）弹出后、点 (0.70, 0.71) 之前调用：框上明确读到备用体力 > 0 才返回 True。
+
+    游戏这个框有备用体力时默认选中备用体力；备用体力为 0 时同一个框换成结晶溶剂、星声，
+    (0.70, 0.71) 点下去就花掉（10-12 15:29、15:31 备用 0，两次都这样花了结晶溶剂；10-12 11:45:02 那个框
+    整屏读到「补充结晶波片 / 请选择补充方式 / 19 / 15652 / 提取等量结晶单质」，字面上和备用体力框分不开）。
+    能分开两种框的只有顶栏的备用体力数，所以在框上重读它：读到 0 或读不出都不点。
+    """
+    found, text = [], ""
+    wave = spare = None
+    for look in range(_TOPUP_REREADS):
+        if look:
+            task.sleep(0.5)
+        found, text = _screen_read(task)
+        wave, spare = _waveplates(task, found)
+        if spare is not None:
+            break
+    task.log_info(f"{where}补充框上读到波片 {wave}/240，备用 {spare}。整屏读到 {text[:300]}")
+    return spare is not None and spare > 0
+
+
 def _shot(task, name):
     try:
         task.screenshot(name)
@@ -652,7 +676,8 @@ def _install_claim():
         # 备用体力和正常波片完全等价（用户 11-30 16:22：「这两个本来就是一回事」），不存在「白耗备用体力」。
         # 顶栏读数只用来提早省一次点击：明确读到波片 + 备用 < 60 才取消跳过；读不全就照常点确认，由游戏决定——
         # 弹出「要不要用备用体力」的框（gem_add_stamina，上游 use_stamina 同一段写法）就用备用体力补，补完还不够再取消跳过。
-        # 唯一的红线：绝不点结晶溶剂、星声（只认 gem_add_stamina 这个备用体力框，点的位置和上游一样）。
+        # 唯一的红线：绝不点结晶溶剂、星声。备用体力为 0 时游戏弹的是同一个框（换成结晶溶剂、星声），
+        # 所以点之前先在框上重读备用体力，明确 > 0 才点（_topup_takes_backup）。
         wave, spare = _waveplates(self, found)
         for _ in range(_BAR_REREADS):
             if wave is not None and spare is not None:
@@ -672,6 +697,14 @@ def _install_claim():
         btn = self.click_dialog_right_button()
         if self.wait_feature("gem_add_stamina", horizontal_variance=0.4, vertical_variance=0.05,
                              time_out=3, settle_time=0.5):
+            if not _topup_takes_backup(self, "周本领奖："):
+                # 备用体力为 0 或读不出：这个框点下去花的是结晶溶剂、星声（10-12 15:29、15:31），不点。
+                _shot(self, "weekly_topup_no_backup")
+                self.log_info("结晶波片不足，取消并跳过本次周本（补充框上备用体力是 0 或读不出，"
+                              "点下去会花结晶溶剂、星声，不点补充）")
+                self.back(after_sleep=1)
+                self.click_dialog_left_button()
+                _skip_short(self)
             self.log_info("周本领奖：波片不够，动用备用体力")
             self.click_relative(0.70, 0.71, hcenter=True, after_sleep=1)
             self.click_relative(0.70, 0.71, hcenter=True, after_sleep=1)
@@ -1143,7 +1176,8 @@ def _boss_claim(task, owned, need):
         if "领取奖励" in text and wave is not None:
             break
     # 备用体力和正常波片完全等价（用户 11-30 16:22）：读数只用来提早省一次点击，读不全就照常点确认，由游戏决定；
-    # 弹出备用体力框（gem_add_stamina，上游 use_stamina 同一段写法）就用备用体力补。绝不点结晶溶剂、星声。
+    # 弹出补充框（gem_add_stamina，上游 use_stamina 同一段写法）时，框上明确读到备用体力 > 0 才用备用体力补；
+    # 备用为 0 或读不出就取消——同一个框那时花的是结晶溶剂、星声。
     task.log_info(f"{BOSS_LINE}领奖框：顶栏读到波片 {wave}/240，备用 {spare}")
     if wave is not None and spare is not None and wave + spare < _CLAIM_COST:
         task.log_info(f"{BOSS_LINE}波片 {wave} + 备用 {spare} 不够领一次的 {_CLAIM_COST}，取消")
@@ -1153,6 +1187,13 @@ def _boss_claim(task, owned, need):
     btn = task.click_dialog_right_button()
     if task.wait_feature("gem_add_stamina", horizontal_variance=0.4, vertical_variance=0.05,
                          time_out=3, settle_time=0.5):
+        if not _topup_takes_backup(task, BOSS_LINE):
+            # 备用体力为 0 或读不出：这个框点下去花的是结晶溶剂、星声（10-12 15:29、15:31），不点。
+            _shot(task, "boss_material_topup_no_backup")
+            task.log_info(f"{BOSS_LINE}补充框上备用体力是 0 或读不出，点下去会花结晶溶剂、星声，取消，不点补充")
+            task.back(after_sleep=1)
+            task.click_dialog_left_button()
+            return 0
         task.log_info(f"{BOSS_LINE}游戏弹了备用体力框，动用备用体力")
         task.click_relative(0.70, 0.71, hcenter=True, after_sleep=1)
         task.click_relative(0.70, 0.71, hcenter=True, after_sleep=1)

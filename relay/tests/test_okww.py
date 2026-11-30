@@ -1743,6 +1743,15 @@ def _part_okww_claim_readback():  # noqa: C901
     FULL = claim_screen(240, 0, cap="240+")
     TOPUP = claim_screen(41, 24)
 
+    def topup_dialog(wave, spare):
+        """The top-up dialog over the top bar (10-12 11:45:02 screen: 补充结晶波片 / 请选择补充方式 / 提取等量结晶单质).
+        With backup 0 the same dialog pays with crystal solute / astrite (10-12 15:29, 15:31)."""
+        return [_At(str(spare), 1208, 50), _At(f"{wave}/240", 1480, 50), _At("15652", 1800, 50),
+                _At("补充结晶波片", 960, 300), _At("请选择补充方式", 960, 360), _At("提取等量结晶单质", 960, 600),
+                _At("取消", 640, 700), _At("确认", 1280, 700)]
+    TOPUP_DIALOG = topup_dialog(41, 24)
+    UNREAD_BAR = [_At(CLAIM_DIALOG[0], 700, 500)]
+
     def task(left=None, pages=(), screens=(), after=(), dialogs=(), gems=0, arena_at=None, crystal=True,
              walk_error=None, claim_up=True, boss="Weekly Challenge"):
         t = object.__new__(FarmEchoTask)
@@ -1830,7 +1839,7 @@ def _part_okww_claim_readback():  # noqa: C901
         return "on"
 
     print("[(E) 结晶按 F→领奖弹窗点确认（不按 ESC）→波片不够动用备用体力→确认→结算页「退出副本」→回去读到 2/3]")
-    t = task(left=3, pages=[PAGE[2]], screens=[TOPUP, SETTLEMENT], gems=1)
+    t = task(left=3, pages=[PAGE[2]], screens=[TOPUP, TOPUP_DIALOG, SETTLEMENT], gems=1)
     check("没停", lap(t), "on")
     claim = t.events[:t.events.index("click:退出副本") + 1]
     check("走去结晶、按 F、确认、备用体力两下、返回、再确认、点退出副本", claim,
@@ -1885,7 +1894,7 @@ def _part_okww_claim_readback():  # noqa: C901
     check("没当报错推送", t.errors, [])
 
     print("\n[领奖弹窗：波片 41 + 备用 24 够 60：照旧确认、动用备用体力一次、领到]")
-    t = on_screen(task(left=3, pages=[PAGE[2]], screens=[claim_screen(41, 24), SETTLEMENT], gems=1))
+    t = on_screen(task(left=3, pages=[PAGE[2]], screens=[claim_screen(41, 24), TOPUP_DIALOG, SETTLEMENT], gems=1))
     check("没停", lap(t), "on")
     check("确认后动用备用体力", t.events[3:6], ["confirm", "rel:0.7,0.71", "rel:0.7,0.71"])
     check("回读确认 3/3→2/3", "周本领奖：回读确认领到，本周剩余 3/3→2/3" in t.logs)
@@ -1906,7 +1915,7 @@ def _part_okww_claim_readback():  # noqa: C901
     check("the claim line shows the /240 token", any(m.startswith("周本领奖：认出弹窗") and "240/240+" in m for m in t.logs))
 
     print("\n[bar not read even after rereading: backup waveplates are the same as normal ones (11-30 16:22), so 确认 and let the game decide - its backup dialog is used, still short -> 取消, skipped as short]")
-    t = task(left=3, pages=[PAGE[2]], screens=[[_At(CLAIM_DIALOG[0], 700, 500)], SETTLEMENT], gems=2)
+    t = task(left=3, pages=[PAGE[2]], screens=[UNREAD_BAR] * 4 + [TOPUP_DIALOG], gems=2)
     check("this weekly ends (skipped as short)", lap(t), "stop")
     check("确认, the game's backup dialog used, then back + 取消",
           [e for e in t.events if e in ("confirm", "back", "cancel") or e.startswith("rel:")],
@@ -1914,8 +1923,24 @@ def _part_okww_claim_readback():  # noqa: C901
     check("not pushed to the phone, not a failure", (t.errors, getattr(t, "_ark_failed", None)), ([], None))
     check("the shortage line the relay reads", any(m.startswith("结晶波片不足，取消并跳过本次周本（备用体力用上了仍不够") for m in t.logs))
 
+    print("\n[bar not read, 确认, the game opens the top-up dialog with backup 0 (10-12 15:29 / 15:31 paid solute that way) -> no top-up click, back + 取消, skipped as short]")
+    t = task(left=3, pages=[PAGE[2]], screens=[UNREAD_BAR] * 4 + [topup_dialog(41, 0)], gems=2)
+    check("this weekly ends (skipped as short)", lap(t), "stop")
+    check("确认, then back + 取消; (0.70, 0.71) never clicked",
+          [e for e in t.events if e in ("confirm", "back", "cancel") or e.startswith("rel:")], ["confirm", "back", "cancel"])
+    check("picture of the dialog", "weekly_topup_no_backup" in t.shots)
+    check("the shortage line the relay reads", any(m.startswith("结晶波片不足，取消并跳过本次周本（补充框上备用体力是 0") for m in t.logs))
+    check("the dialog's bar is in the log", any("补充框上读到波片 41/240，备用 0" in m for m in t.logs))
+    check("not pushed, not a failure", (t.errors, getattr(t, "_ark_failed", None)), ([], None))
+
+    print("\n[the top-up dialog's bar not read either (three rereads) -> no top-up click, back + 取消, skipped as short]")
+    t = task(left=3, pages=[PAGE[2]], screens=[UNREAD_BAR] * 4 + [UNREAD_BAR] * 3, gems=2)
+    check("this weekly ends (skipped as short)", lap(t), "stop")
+    check("(0.70, 0.71) never clicked", [e for e in t.events if e.startswith("rel:")], [])
+    check("back + 取消 after 确认", [e for e in t.events if e in ("confirm", "back", "cancel")], ["confirm", "back", "cancel"])
+
     print("\n[顶栏读到够（41+24）、备用体力用上了仍不够（又弹补体力）：返回、点取消、按波片不足跳过，不动结晶溶剂]")
-    t = task(left=3, screens=[TOPUP], gems=2)
+    t = task(left=3, screens=[TOPUP, TOPUP_DIALOG], gems=2)
     check("跳过（结束这趟周本）", lap(t), "stop")
     check("备用体力一轮之后返回、取消，没再确认",
           t.events[3:], ["confirm", "rel:0.7,0.71", "rel:0.7,0.71", "back", "click:confirm-btn", "back", "cancel"])
@@ -1933,12 +1958,18 @@ def _part_okww_claim_readback():  # noqa: C901
     check("the shortage line", any(m.startswith("结晶波片不足，取消并跳过本次周本") for m in t.logs))
 
     print("\n[bar reads 240 but the game still opens its backup dialog: the read was off; backup is the same as normal waveplates (11-30 16:22) -> use it, 确认 again, claimed]")
-    t = task(left=3, pages=[PAGE[2]], screens=[FULL, SETTLEMENT], gems=1)
+    t = task(left=3, pages=[PAGE[2]], screens=[FULL, TOPUP_DIALOG, SETTLEMENT], gems=1)
     check("not stopped", lap(t), "on")
     check("confirm, the backup dialog's two clicks, back, confirm again", t.events[3:8],
           ["confirm", "rel:0.7,0.71", "rel:0.7,0.71", "back", "click:confirm-btn"])
     check("not pushed", t.errors, [])
     check("counted as clicked", "周本领奖：已点确认" in t.logs, True)
+
+    print("\n[bar reads 240, the game opens the top-up dialog and its bar shows backup 0 -> no top-up click (it would pay solute), back + 取消, skipped as short]")
+    t = task(left=3, pages=[PAGE[2]], screens=[FULL, topup_dialog(41, 0)], gems=1)
+    check("this weekly ends (skipped as short)", lap(t), "stop")
+    check("(0.70, 0.71) never clicked", [e for e in t.events if e.startswith("rel:")], [])
+    check("not pushed", t.errors, [])
 
     print("\n[a claim made through upstream's own pickup (pick_f in walk_find_echo) leaves us in the world: still read back and re-entered]")
     t = task(left=3, pages=[PAGE[2]], screens=[FULL, SETTLEMENT])
@@ -3354,6 +3385,9 @@ def _part_okww_farm_hook():  # noqa: C901
                 return dialog(t.state["wave"], t.state["spare"])
             if sc == "settle":
                 return [B("挑战成功", 900, 200), B("退出副本", 700, 950), B("重新挑战", 1200, 950)]
+            if sc == "topup":
+                return [B(str(t.state["spare"]), 1186, 48), B(f"{t.state['wave']}/240", 1410, 44),
+                        B("补充结晶波片", 960, 300), B("请选择补充方式", 960, 360), B("取消", 640, 678), B("确认", 1260, 678)]
             return []
         t.ocr = ocr
         t.get_stamina = lambda: (t.state["wave"], t.state["spare"], t.state["wave"] + t.state["spare"])
@@ -3462,6 +3496,14 @@ def _part_okww_farm_hook():  # noqa: C901
         got = str(exc)
     check("没抛、接着领", "游戏却弹了补充波片的框" in str(got), False)
     check("用了备用体力框的那两下", t.steps.count(("click", 0.70, 0.71)) >= 1, True)
+
+    print("\n[强敌领奖：波片读到 152 够领，游戏却弹补充框、框上备用是 0（10-12 15:29 那种框，点下去花结晶溶剂）——不点，取消，返回 short]")
+    t = fake_task(wave=152, spare=0, topup=1)
+    check("返回 short", real_boss(t), "short")
+    check("(0.70, 0.71) 一下没点", [s for s in t.steps if isinstance(s, tuple) and s[0] == "click"], [])
+    check("确认、返回、取消", [s for s in t.steps if s in ("confirm", "back", "cancel")], ["confirm", "back", "cancel"])
+    check("留了补充框的图", "boss_material_topup_no_backup" in t.shots)
+    check("没算花体力", t.info.get("used stamina"), None)
 
     print("\n[强敌领奖：波片 20 + 备用 20 不够一次——取消，不动备用]")
     t = fake_task(wave=20, spare=20)
