@@ -8404,6 +8404,9 @@ def _part_okww_contract_probe_and_no_false_alarm():
         base_dict["farm_simulation"] = lambda self, daily=False, used_stamina=0, config=None: None
         base_dict["get_stamina"] = sig_override.get("BaseWWTask.get_stamina", lambda self: (120, 0, 120))
         base_dict["click_team_challenge"] = sig_override.get("FarmEchoTask.click_team_challenge", lambda self: None)
+        base_dict["walk_to_treasure"] = lambda self, send_f=True, raise_if_not_found=True: None
+        base_dict["find_f_with_text"] = lambda self, target_text=None: None
+        base_dict["pick_f"] = lambda self, handle_claim=True: None
         for m in drop_on.get("BaseWWTask", ()):
             base_dict.pop(m, None)
         BaseWWTask = type("BaseWWTask", (), base_dict)
@@ -9395,12 +9398,12 @@ def _part_okww_plain_chinese_gate():
     from ark_relay.core import texts, wuwa_tables
     from ark_relay.features import okww_overlay as ov
 
-    print("[1. 全部 27 处挂载点均在 _TARGET_CN 登记且每条展示名 100% 纯中文]")
+    print("[1. 全部 30 处挂载点均在 _TARGET_CN 登记且每条展示名 100% 纯中文]")
     sites = [f"{c}.{m}" for c, m in ov._SITE.findall(ov.assemble_source())]
-    check("覆盖层挂载点总数严格为 27 处", len(sites), 27)
+    check("覆盖层挂载点总数严格为 30 处", len(sites), 30)
     missing_cn = [s for s in sites if s not in ov._TARGET_CN]
     bad_cn = {k: texts.plain(v) for k, v in ov._TARGET_CN.items() if texts.plain(v)}
-    check("27 处挂载点全部登记纯中文展示名且无英文/术语/模糊词", (missing_cn, bad_cn), ([], {}))
+    check("30 处挂载点全部登记纯中文展示名且无英文/术语/模糊词", (missing_cn, bad_cn), ([], {}))
 
     print("\n[2. install() 预编译门禁 N6 + 全部 OverlayTrouble 路径 N7：拒装坏文件且 100% 纯中文]")
     parts_copy = tmpdir("okww-plain-parts-") / "parts"
@@ -9576,5 +9579,197 @@ def _part_okww_plain_chinese_gate():
         ov.REPORT = real_rep2
 
 
+def _part_okww_obs217():  # noqa: C901
+    """#217 只读观测：走去宝箱途中、调用方按 F 前后各留画面，按完 F 才交给截图线程存盘；上游行为一步不改。"""
+    import types
+
+    from ark_relay.features import okww_overlay
+
+    class Disabled(Exception):
+        """ok.TaskDisabledException."""
+
+    class Box:
+        def __init__(self, y):
+            self.x, self.y, self.width, self.height = 1200, y, 20, 20
+
+    class Frame:
+        def __init__(self, tag):
+            self.tag = tag
+
+        def copy(self):
+            return Frame(self.tag + "-copy")
+
+    class BaseWWTask(metaclass=_AnyMeta):
+        # 上游签名与行为的替身：走去宝箱时每一帧找一次 F（照剧本回），每帧过 0.5 秒；按 F 记一笔。
+        def find_f_with_text(self, target_text=None):
+            self.calls.append(target_text)
+            self.events.append("find")
+            return self.script.pop(0) if self.script else None
+
+        def walk_to_treasure(self, send_f=True, raise_if_not_found=True):
+            self.walked = (send_f, raise_if_not_found)
+            for _ in range(self.frames):
+                clock.sleep(0.5)
+                self.frame = Frame(f"t{clock.now:.1f}")
+                self.executor._last_frame = self.frame      # 框架抓帧时同时记下「刚判过的那一帧」
+                self.find_f_with_text(target_text=["领取"])
+            if self.boom:
+                raise self.boom
+            return "upstream-result"
+
+        def pick_f(self, handle_claim=True):
+            self.events.append(("pick", handle_claim))
+            return "picked"
+
+    mods = {
+        "ok": types.SimpleNamespace(TaskDisabledException=Disabled,
+                                    Logger=types.SimpleNamespace(get_logger=lambda n: types.SimpleNamespace(
+                                        info=lambda *a, **k: None, error=lambda *a, **k: None))),
+        "src": _fake_module("src"), "src.task": _fake_module("src.task"),
+        "src.task.BaseCombatTask": types.SimpleNamespace(CharRevivedException=type("Revived", (Exception,), {})),
+        "src.task.BaseWWTask": types.SimpleNamespace(BaseWWTask=BaseWWTask),
+    }
+    for name in ("DailyTask", "FarmEchoTask", "ForgeryTask", "SimulationTask", "TacetTask"):
+        mods[f"src.task.{name}"] = types.SimpleNamespace(**{name: _AnyMeta(name, (), {})})
+    _saved = {k: sys.modules.get(k) for k in mods}
+    sys.modules.update(mods)
+    try:
+        ns = {}
+        exec(compile(okww_overlay.source_text(), "ark_overrides.py", "exec"), ns)
+    finally:
+        for k, v in _saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+    check("三处只读观测都挂上了", all(x in ns["_applied"] for x in (
+        "BaseWWTask.walk_to_treasure", "BaseWWTask.find_f_with_text", "BaseWWTask.pick_f")), True)
+
+    class _Clock:
+        now = 100.0
+
+        def time(self):
+            return self.now
+
+        def sleep(self, s):
+            self.now += s
+    clock = _Clock()
+
+    class _FakeTime:
+        def __getattr__(self, name):
+            import time as real_time
+            return getattr(real_time, name)
+    ft = _FakeTime()
+    ft.time = clock.time
+    ns["time"] = ft
+
+    def task(script, frames=None):
+        ns["_obs217_left"]["walks"] = ns["_OBS217_WALKS"]
+        t = object.__new__(BaseWWTask)
+        t.script, t.frames, t.calls, t.events, t.shots, t.logs, t.boom = list(script), frames or len(script), [], [], [], [], None
+        t.frame = Frame("start")
+        t.executor = types.SimpleNamespace(_last_frame=Frame("start"))
+
+        def screenshot(name, frame=None):
+            t.events.append("shot")
+            t.shots.append((name, getattr(frame, "tag", None)))
+        t.screenshot = screenshot
+        t.log_info = lambda msg, notify=False: t.logs.append(msg)
+        return t
+
+    print("\n[上游行为原样：返回值、参数、找 F 的次数和问法、按 F 都不变]")
+    t = task([None, Box(500), Box(500)])
+    check("返回上游的结果", t.walk_to_treasure(send_f=False, raise_if_not_found=False), "upstream-result")
+    check("参数原样传给上游", t.walked, (False, False))
+    check("找 F 的次数、问法原样", t.calls, [["领取"]] * 3)
+    check("走的途中一张都没存盘", "shot" in t.events, False)
+    check("按 F 原样", t.pick_f(handle_claim=False), "picked")
+    check("按完 F 才存：途中找到 F 那一刻、按 F 前、按 F 后各一张，用的是当时留下的画面",
+          [n.split("_", 3)[-1] for n, _ in t.shots], ["F", "before", "after"])
+    check("……存的是当时那一帧的副本", t.shots[0][1], "t101.0-copy")
+    check("日志写了这一趟留了哪些图、各在第几秒、F 在哪", any("#217 观测第 1 趟" in x and "F (1200, 500, 20, 20)" in x for x in t.logs), True)
+
+    print("\n[字读不出（找 F 一直没过）：走了 2 秒以上每隔 1 秒留一张，最多 2 张]")
+    t = task([None] * 12)
+    t.walk_to_treasure()
+    t.pick_f()
+    check("等字的图 2 张，加按 F 前后", [n.split("_", 3)[-1] for n, _ in t.shots], ["wait", "wait", "before", "after"])
+
+    print("\n[每个进程最多观测 3 趟；第 4 趟起一张不留，上游照常]")
+    t = task([Box(500)] * 10, frames=1)
+    for _ in range(4):
+        t.walk_to_treasure()
+        t.pick_f()
+    check("只有前 3 趟存了图", sorted({n.split("_")[1] for n, _ in t.shots}), ["w1", "w2", "w3"])
+
+    print("\n[不在走去宝箱这一段（别处调找 F、按 F）：不留图，原样]")
+    t = task([Box(500)])
+    check("找 F 原样", t.find_f_with_text().y, 500)
+    check("按 F 原样", t.pick_f(), "picked")
+    check("没存图", t.shots, [])
+
+    print("\n[这一趟没走成（停任务）：异常原样往外抛，途中留的图照样存]")
+    t = task([Box(500)])
+    t.boom = ns["TaskDisabledException"]()
+    try:
+        t.walk_to_treasure()
+        got = None
+    except Disabled:
+        got = "Disabled"
+    check("停任务照抛", got, "Disabled")
+    check("……途中那张照样存了", [n.split("_", 3)[-1] for n, _ in t.shots], ["F"])
+    check("……观测关掉了", getattr(t, "_ark_obs217", "missing"), None)
+
+    print("\n[调用方没按 F 就开始下一趟：上一趟留的先存掉]")
+    t = task([Box(500), Box(500)], frames=1)
+    t.walk_to_treasure()
+    t.walk_to_treasure()
+    check("第一趟那张存了", [n.split("_")[1] for n, _ in t.shots], ["w1"])
+
+    print("\n[走路途中绝不当场抓新帧：滚轮、按键清了缓存以后，只拿框架里刚判过的那一帧；拿不到只记一句]")
+
+    class Capturing(BaseWWTask):
+        # 读 frame 时缓存是空的就当场抓一帧（ok-script 的 TaskExecutor.frame 就是这样）：记一笔，测途中有没有去抓
+        @property
+        def frame(self):
+            self.captures.append(clock.now)
+            return Frame("fresh")
+    t = object.__new__(Capturing)
+    ns["_obs217_left"]["walks"] = ns["_OBS217_WALKS"]
+    t.script, t.frames, t.calls, t.events, t.shots, t.logs, t.boom = [Box(500), Box(530)], 2, [], [], [], [], None
+    t.captures = []
+    t.executor = types.SimpleNamespace(_last_frame=None)
+    t.screenshot = lambda name, frame=None: t.shots.append((name, getattr(frame, "tag", None)))
+    t.log_info = lambda msg, notify=False: t.logs.append(msg)
+    ns_walk = ns["_obs217_cached_frame"]
+    check("缓存里没有、也没有 nullable_frame：不抓新帧，返回空", (ns_walk(t), t.captures), (None, []))
+    t.executor = types.SimpleNamespace(_last_frame=None, nullable_frame=lambda: Frame("nullable"))
+    check("没有 _last_frame 时退到 nullable_frame", ns_walk(t).tag, "nullable")
+    t.executor = types.SimpleNamespace(_last_frame=Frame("judged"))
+    check("有 _last_frame 就用它（上游刚判过的那一帧）", (ns_walk(t).tag, t.captures), ("judged", []))
+    t.executor = types.SimpleNamespace(_last_frame=None)
+    t._ark_obs217 = {"walk": 1, "phase": "walk", "start": clock.now, "at": clock.now, "fy": None, "waits": 0, "frames": []}
+    ns["_obs217_on_f"](t, Box(500), ["领取"])
+    check("途中找到 F、缓存是空的：一帧也没去抓", t.captures, [])
+    ns["_obs217_flush"](t)
+    check("……那张照实记成没存下，不拿别的画面顶替", (t.shots, any("没有现成画面" in x for x in t.logs)), ([], True))
+
+    print("\n[试点到期以后不再观测，上游照常]")
+    ns["_OBS217_UNTIL"] = "2000-01-01"
+    t = task([Box(500)])
+    t.walk_to_treasure()
+    t.pick_f()
+    check("到期后一张不留", t.shots, [])
+    ns["_OBS217_UNTIL"] = "2026-12-04"
+
+    print("\n[存不下（截图函数不收画面）：只记一句没存下，不拿别的画面顶替]")
+    t = task([Box(500)])
+    t.screenshot = lambda name: t.shots.append((name, "当前画面"))
+    t.walk_to_treasure()
+    t.pick_f()
+    check("一张都没拿当前画面顶替", t.shots, [])
+    check("日志照实写没存下", any("没存下" in x for x in t.logs), True)
+
+
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_okww_alive_cache, _part_okww_drift, _part_okww_error_event, _part_okww_error_reason, _part_okww_exit_race, _part_okww_failed_reason, _part_okww_i18n, _part_okww_landed, _part_okww_names_not_numbers, _part_okww_python_filter, _part_okww_quiesce_order, _part_okww_report, _part_okww_structured, _part_okww_battle_pass, _part_okww_battle_pass_claim, _part_okww_claim_readback, _part_okww_daily_chests, _part_okww_farm_hook, _part_okww_merge_step, _part_okww_plan_bits, _part_okww_revive_and_retry, _part_okww_stamina_end, _part_okww_stamina_nest_verdict, _part_okww_upstream_no_farm, _part_okww_nest_capture, _part_okww_nest_expected, _part_okww_nest_fought_then_full, _part_okww_nest_names, _part_okww_nest_travel_retry, _part_okww_nest_v373, _part_okww_no_challenge_window, _part_okww_weekly_boss_step, _part_okww_weekly_entry_paths, _part_okww_weekly_spend, _part_okww_overlay_main, _part_okww_overlay_faults, _part_okww_overlay_install_guard, _part_okww_overlay_pending, _part_okww_overlay_param_start, _part_okww_overlay_copies, _part_okww_battle_pass_alt_finally, _part_okww_report_atomic, _part_echo_farm_main, _part_echo_farm_stop_and_backlog, _part_echo_farm_stall_and_schtasks, _part_okww_walking_timeout_and_unknown_plain, _part_okww_contract_probe_and_no_false_alarm, _part_okww_overlay_sha_freshness, _part_okww_single_file_blocker04, _part_okww_dynamic_config_constants, _part_okww_audit_regressions, _part_okww_sig_compat_fuzz_gate, _part_okww_plain_chinese_gate]))
+    sys.exit(run_parts([_part_okww_alive_cache, _part_okww_drift, _part_okww_error_event, _part_okww_error_reason, _part_okww_exit_race, _part_okww_failed_reason, _part_okww_i18n, _part_okww_landed, _part_okww_names_not_numbers, _part_okww_python_filter, _part_okww_quiesce_order, _part_okww_report, _part_okww_structured, _part_okww_battle_pass, _part_okww_battle_pass_claim, _part_okww_claim_readback, _part_okww_daily_chests, _part_okww_farm_hook, _part_okww_merge_step, _part_okww_plan_bits, _part_okww_revive_and_retry, _part_okww_stamina_end, _part_okww_stamina_nest_verdict, _part_okww_upstream_no_farm, _part_okww_nest_capture, _part_okww_nest_expected, _part_okww_nest_fought_then_full, _part_okww_nest_names, _part_okww_nest_travel_retry, _part_okww_nest_v373, _part_okww_no_challenge_window, _part_okww_weekly_boss_step, _part_okww_weekly_entry_paths, _part_okww_weekly_spend, _part_okww_overlay_main, _part_okww_overlay_faults, _part_okww_overlay_install_guard, _part_okww_overlay_pending, _part_okww_overlay_param_start, _part_okww_overlay_copies, _part_okww_battle_pass_alt_finally, _part_okww_report_atomic, _part_echo_farm_main, _part_echo_farm_stop_and_backlog, _part_echo_farm_stall_and_schtasks, _part_okww_walking_timeout_and_unknown_plain, _part_okww_contract_probe_and_no_false_alarm, _part_okww_overlay_sha_freshness, _part_okww_single_file_blocker04, _part_okww_dynamic_config_constants, _part_okww_audit_regressions, _part_okww_sig_compat_fuzz_gate, _part_okww_plain_chinese_gate, _part_okww_obs217]))
