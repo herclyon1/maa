@@ -86,3 +86,5 @@ c03fc013 b superseded by 09b5b4d2 (Direct3D 11 alarm removed on main with the �
 # 11-30 03:1x, Claude B (read both diffs; branch wip-217-v1-shelved):
 24e34c9e declined #217 patch judged three-strike by Gemini A 11-29 23:5x, redone as a8f19c15 (reward state machine); its training-room daily note replaced by option 甲 8c0db87d. See ~/Money/styl-work/BOARD/Claude三会话分工账.md
 4ae3269f declined test-only follow-up of 24e34c9e (sys.path line for the dropped training-note test)
+# 11-30 09:1x, Claude B (branch fix-217-reward-fsm-v2):
+a7ba17fa declined #217 reward state machine v2, VETO by zero-context reviewer e2994c7b 11-30 09:0x; Gemini A chose option 甲 (ship only the Arknights training-room fix this shift), v3 follows on the same branch. See ~/Money/styl-work/BOARD/audit_217_reward_fsm_v2_1130/打回整改单-v3-1130.md
