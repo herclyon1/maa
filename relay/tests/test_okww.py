@@ -9611,6 +9611,7 @@ def _part_okww_obs217():  # noqa: C901
             for _ in range(self.frames):
                 clock.sleep(0.5)
                 self.frame = Frame(f"t{clock.now:.1f}")
+                self.executor._last_frame = self.frame      # 框架抓帧时同时记下「刚判过的那一帧」
                 self.find_f_with_text(target_text=["领取"])
             if self.boom:
                 raise self.boom
@@ -9667,6 +9668,7 @@ def _part_okww_obs217():  # noqa: C901
         t = object.__new__(BaseWWTask)
         t.script, t.frames, t.calls, t.events, t.shots, t.logs, t.boom = list(script), frames or len(script), [], [], [], [], None
         t.frame = Frame("start")
+        t.executor = types.SimpleNamespace(_last_frame=Frame("start"))
 
         def screenshot(name, frame=None):
             t.events.append("shot")
@@ -9723,6 +9725,42 @@ def _part_okww_obs217():  # noqa: C901
     t.walk_to_treasure()
     t.walk_to_treasure()
     check("第一趟那张存了", [n.split("_")[1] for n, _ in t.shots], ["w1"])
+
+    print("\n[走路途中绝不当场抓新帧：滚轮、按键清了缓存以后，只拿框架里刚判过的那一帧；拿不到只记一句]")
+
+    class Capturing(BaseWWTask):
+        # 读 frame 时缓存是空的就当场抓一帧（ok-script 的 TaskExecutor.frame 就是这样）：记一笔，测途中有没有去抓
+        @property
+        def frame(self):
+            self.captures.append(clock.now)
+            return Frame("fresh")
+    t = object.__new__(Capturing)
+    ns["_obs217_left"]["walks"] = ns["_OBS217_WALKS"]
+    t.script, t.frames, t.calls, t.events, t.shots, t.logs, t.boom = [Box(500), Box(530)], 2, [], [], [], [], None
+    t.captures = []
+    t.executor = types.SimpleNamespace(_last_frame=None)
+    t.screenshot = lambda name, frame=None: t.shots.append((name, getattr(frame, "tag", None)))
+    t.log_info = lambda msg, notify=False: t.logs.append(msg)
+    ns_walk = ns["_obs217_cached_frame"]
+    check("缓存里没有、也没有 nullable_frame：不抓新帧，返回空", (ns_walk(t), t.captures), (None, []))
+    t.executor = types.SimpleNamespace(_last_frame=None, nullable_frame=lambda: Frame("nullable"))
+    check("没有 _last_frame 时退到 nullable_frame", ns_walk(t).tag, "nullable")
+    t.executor = types.SimpleNamespace(_last_frame=Frame("judged"))
+    check("有 _last_frame 就用它（上游刚判过的那一帧）", (ns_walk(t).tag, t.captures), ("judged", []))
+    t.executor = types.SimpleNamespace(_last_frame=None)
+    t._ark_obs217 = {"walk": 1, "phase": "walk", "start": clock.now, "at": clock.now, "fy": None, "waits": 0, "frames": []}
+    ns["_obs217_on_f"](t, Box(500), ["领取"])
+    check("途中找到 F、缓存是空的：一帧也没去抓", t.captures, [])
+    ns["_obs217_flush"](t)
+    check("……那张照实记成没存下，不拿别的画面顶替", (t.shots, any("没有现成画面" in x for x in t.logs)), ([], True))
+
+    print("\n[试点到期以后不再观测，上游照常]")
+    ns["_OBS217_UNTIL"] = "2000-01-01"
+    t = task([Box(500)])
+    t.walk_to_treasure()
+    t.pick_f()
+    check("到期后一张不留", t.shots, [])
+    ns["_OBS217_UNTIL"] = "2026-12-04"
 
     print("\n[存不下（截图函数不收画面）：只记一句没存下，不拿别的画面顶替]")
     t = task([Box(500)])

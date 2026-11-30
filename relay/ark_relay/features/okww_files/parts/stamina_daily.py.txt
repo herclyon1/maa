@@ -387,16 +387,31 @@ def _install_battle_pass():
 _OBS217_WALKS = 3
 _OBS217_MAX = 7
 _OBS217_GAP_S = 1.0
+_OBS217_UNTIL = "2026-12-04"        # 试点到期：这天以后不再观测（钩子还挂着也只是原样转调上游）
 _obs217_left = {"walks": _OBS217_WALKS}
 
 
-def _obs217_keep(task, tag, f=None):
-    """复制一份当前画面留着（不存盘、不找图标、不写日志）。"""
+def _obs217_cached_frame(task):
+    """走路途中取画面：只拿框架里上游刚判过的那一帧，绝不当场抓新帧。
+    ok-script 的滚轮、按键会把缓存的画面清掉，这时再读 task.frame 会当场抓一帧（最长等 6 秒），而移动键还按着、人会多走。
+    executor._last_frame 在抓帧时赋值、清画面时不清，正是上游刚做过找 F、读字的那一帧（滚轮之前的画面）；
+    没有这个属性就退到 executor.nullable_frame()（有就给、没有不抓）；都拿不到返回 None，只记一句。"""
+    ex = getattr(task, "executor", None)
+    frame = getattr(ex, "_last_frame", None)
+    if frame is None:
+        nullable = getattr(ex, "nullable_frame", None)
+        frame = nullable() if callable(nullable) else None
+    return frame
+
+
+def _obs217_keep(task, tag, f=None, walking=True):
+    """复制一份画面留着（不存盘、不找图标、不写日志）。走路途中（walking）只用缓存的那一帧，不抓新帧；
+    按 F 前后（人已停下）用 task.frame。"""
     obs = getattr(task, "_ark_obs217", None)
     if not obs or len(obs["frames"]) >= _OBS217_MAX:
         return
     try:
-        frame = getattr(task, "frame", None)
+        frame = _obs217_cached_frame(task) if walking else getattr(task, "frame", None)
         fbox = None if f is None else (getattr(f, "x", "?"), getattr(f, "y", "?"), getattr(f, "width", "?"), getattr(f, "height", "?"))
         obs["frames"].append((f"obs217_w{obs['walk']}_{len(obs['frames']) + 1}_{tag}",
                               frame.copy() if hasattr(frame, "copy") else frame, fbox, round(time.time() - obs["start"], 2)))
@@ -431,7 +446,7 @@ def _obs217_flush(task):
     for name, frame, fbox, at in obs["frames"]:
         try:
             if frame is None:
-                raise RuntimeError("没拿到画面")
+                raise RuntimeError("这一刻没有现成画面，没有当场去抓")
             task.screenshot(name, frame=frame)
             saved.append(f"{name}（{at} 秒，F {fbox if fbox else '-'}）")
         except TaskDisabledException:
@@ -753,11 +768,11 @@ def _install_hooks():
     upstream_pick_f = getattr(BaseWWTask, "pick_f", None)
 
     @override(BaseWWTask, "walk_to_treasure")
-    @refuse("" if callable(upstream_walk_to_treasure) else "上游没有走去宝箱这一步了")
+    @refuse("" if callable(upstream_walk_to_treasure) else "上游没有走去宝箱的方法了")
     def walk_to_treasure(self, send_f=True, raise_if_not_found=True):
         if getattr(self, "_ark_obs217", None):
             _obs217_flush(self)                 # 上一趟没等到按 F：先存掉
-        if _obs217_left["walks"] > 0:
+        if _obs217_left["walks"] > 0 and time.strftime("%Y-%m-%d") <= _OBS217_UNTIL:
             _obs217_left["walks"] -= 1
             now = time.time()
             self._ark_obs217 = {"walk": _OBS217_WALKS - _obs217_left["walks"], "phase": "walk", "start": now,
@@ -773,22 +788,22 @@ def _install_hooks():
                 obs["phase"] = "after"          # 等调用方按 F，按前按后再各留一张
 
     @override(BaseWWTask, "find_f_with_text")
-    @refuse("" if callable(upstream_find_f) else "上游没有找交互键这一步了")
+    @refuse("" if callable(upstream_find_f) else "上游没有找交互键的方法了")
     def find_f_with_text(self, target_text=None):
         f = upstream_find_f(self, target_text=target_text)
         _obs217_on_f(self, f, target_text)
         return f
 
     @override(BaseWWTask, "pick_f")
-    @refuse("" if callable(upstream_pick_f) else "上游没有按交互键这一步了")
+    @refuse("" if callable(upstream_pick_f) else "上游没有按交互键的方法了")
     def pick_f(self, handle_claim=True):
         obs = getattr(self, "_ark_obs217", None)
         if not obs or obs["phase"] != "after":
             return upstream_pick_f(self, handle_claim=handle_claim)
-        _obs217_keep(self, "before")
+        _obs217_keep(self, "before", walking=False)
         try:
             got = upstream_pick_f(self, handle_claim=handle_claim)
-            _obs217_keep(self, "after")         # 上游按完 F 本来就等 1 秒，这一张是按完 1 秒后的画面
+            _obs217_keep(self, "after", walking=False)   # 上游按完 F 本来就等 1 秒，这一张是按完 1 秒后的画面
             return got
         finally:
             _obs217_flush(self)
