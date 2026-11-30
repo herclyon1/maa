@@ -7,21 +7,30 @@
 #   MAA 认干员状态只认「工作中」，不认「训练中」（Vision/Infrast/InfrastOperImageAnalyzer.cpp 的 doing_analyze）。
 # 为什么不能直接在母本里加一个基建任务：AUTO-MAS 每趟按任务类型重建 MAA 的任务队列，每种只留一个
 #   （task/MAA/AutoProxy.py「导出任务配置」那段）。
-# 做法：AutoProxy 写 gui.new.json 那一下（模块里的 write_file）包一层，只在同时满足以下条件时，
+# 做法：例行运行给 MAA 写 config/gui.new.json 那一下（AUTO-MAS io 模块的 write_file，各版见下面 IO_MODULES 那段）包一层，只在同时满足以下条件时，
 #   在「基建换班」前面插一个只开训练室的基建任务「训练室先续练」：
 #   - 常规模式的基建任务开着；
 #   - 房间清单里有训练室；
 #   - 「继续专精」开着。
 #   这样 MAA 先进训练室，收掉练完的那一级，马上续下一级，把人锁在训练室里，再跑常规换班。
 # 不改上游文件，只在写出去的任务队列里插一项。任何异常都吞掉，照原样写，绝不影响 AUTO-MAS 起 MAA。
-# AUTO-MAS 跑完写回母本时（AutoProxy._merge_task_queue 会追加「基线有、存档没有」的条目），母本里也会带上这一项。
+# （v5.7 时核的）AUTO-MAS 跑完写回母本时（AutoProxy._merge_task_queue 会追加「基线有、存档没有」的条目），母本里也会带上这一项。
 #   它不影响下一趟：AutoProxy 重建队列时按名字取「基建换班」；中继开机去重按名字放过它。
 # 删掉这两个文件即恢复原样。中继侧的 mastercfg.TRAINING_FIRST_NAME 必须和这里的 NAME 一字不差：
 #   开机去重靠这个名字放过这一项。
 import sys
 from copy import deepcopy
 
-TARGET = "app.task.MAA.AutoProxy"
+# 包的是 AUTO-MAS 写文件那个 io 模块里的 write_file：各版给 MAA 写 gui.new.json 都经它（11-30 审查 a63c 核上游）。
+#   v5.7：app/task/MAA/AutoProxy.py `from app.utils.io import (... write_file)`，导入时绑名字，所以赶在 AutoProxy 导入前包好；
+#   v5.8、v5.9：AutoProxy `from app.utils import io as _utils_io`，调用 `_utils_io.write_file(...)`，模块是 app/utils/common/io.py；
+#   v5.10（游戏机 11-30 是 v5.10.0-beta.1）：MAA 搬进插件 AUTO-MAS-MAA-Adapter，maa_adapter/tasks/auto_proxy.py
+#     `_utils_io.write_file(self.maa_set_path / "gui.new.json", ...)`，`_utils_io` 经 auto_mas_core.host.utils 转到宿主 app.utils.io，
+#     也就是 app/utils/common/io.py。旧版只等 app.task.MAA.AutoProxy，v5.8 起就没挂上过，11-30 晚班一行没留就是这个。
+# 只在调用方是例行运行的模块（名字以 .AutoProxy 或 .auto_proxy 结尾）、写的是 MAA 自己 config 目录下的 gui.new.json 时才插；
+# 配置会话（session.py）、存档和母本（…/ConfigFile/）都不插。
+IO_MODULES = ("app.utils.common.io", "app.utils.io")
+CALLERS = (".AutoProxy", ".auto_proxy")
 NAME = "训练室先续练"
 
 
@@ -30,79 +39,130 @@ def _training_room(room) -> bool:
     return isinstance(room, dict) and room.get("Room") == "Training" and room.get("IsEnabled", True) is True
 
 
-def add_training_first(gui_new_set) -> bool:
+def add_training_first(gui_new_set, why=None) -> bool:
     """在 Default 方案里，常规模式、开着训练室、开着继续专精的那个「基建换班」前面，
-    插一个只开训练室的基建任务。插了返回 True；不满足条件或已经有了返回 False。"""
+    插一个只开训练室的基建任务。插了返回 True；不满足条件或已经有了返回 False。
+    why 给一个列表时，没插的原因追加进去（11-30 晚班没插也没留话，分不清没挂上还是条件不满足；Claude A 要求补上原因）。"""
+    def no(reason):
+        if isinstance(why, list):
+            why.append(reason)
+        return False
+
     try:
         queue = gui_new_set["Configurations"]["Default"]["TaskQueue"]
     except Exception:
-        return False
+        return no("任务配置里没有 Default 方案的任务队列")
     if not isinstance(queue, list):
-        return False
+        return no("Default 方案的任务队列不是列表")
     if any(isinstance(t, dict) and t.get("Name") == NAME for t in queue):
-        return False
+        return no("任务队列里已经有「" + NAME + "」")
+    seen = []
     for i, task in enumerate(queue):
-        if not isinstance(task, dict) or task.get("$type") != "InfrastTask" or not task.get("IsEnable"):
+        if not isinstance(task, dict) or task.get("$type") != "InfrastTask":
             continue
-        if str(task.get("Mode") or "Normal") != "Normal" or task.get("ContinueTraining") is not True:
+        label = "基建任务「" + str(task.get("Name") or "") + "」"
+        if not task.get("IsEnable"):
+            seen.append(label + "没开")
+            continue
+        if str(task.get("Mode") or "Normal") != "Normal":
+            seen.append(label + "不是常规模式（" + str(task.get("Mode")) + "）")
+            continue
+        if task.get("ContinueTraining") is not True:
+            seen.append(label + "没开继续专精")
             continue
         rooms = task.get("RoomList")
         if not isinstance(rooms, list) or not any(_training_room(r) for r in rooms):
+            seen.append(label + "的房间里没勾训练室")
             continue
         first = deepcopy(task)
         first["Name"] = NAME
         first["RoomList"] = [deepcopy(r) for r in rooms if _training_room(r)]
         queue.insert(i, first)
         return True
-    return False
+    return no("；".join(seen) if seen else "任务队列里没有基建任务")
+
+
+_pending = []
 
 
 def _note(text):
+    """攒一句要写进 AUTO-MAS app.log 的话。装上的时候宿主日志可能还没就绪，也不该提前去导入它的日志模块，
+    所以先攒着，等第一次真写文件时由 _flush 一起写出去。"""
+    _pending.append(text)
+
+
+def _flush():
+    if not _pending:
+        return
     try:
         from app.utils import get_logger
 
-        get_logger("训练室先续练").info(text)
+        log = get_logger("训练室先续练")
     except Exception:
-        pass
+        return
+    while _pending:
+        try:
+            log.info(_pending.pop(0))
+        except Exception:
+            return
+
+
+def _parts(path):
+    """(文件名, 上一级目录名)；Path 和字符串都认。"""
+    if not hasattr(path, "name"):
+        from pathlib import PurePath
+
+        path = PurePath(str(path))
+    return str(getattr(path, "name", "")), str(getattr(getattr(path, "parent", None), "name", ""))
 
 
 def _install(module):
     original = getattr(module, "write_file", None)
-    if original is None or getattr(original, "_training_first", False):
+    where = getattr(module, "__name__", "?")
+    if original is None:
+        _note("没挂上：" + where + " 里找不到 write_file，这一趟不会插「" + NAME + "」")
+        return
+    if getattr(original, "_training_first", False):
         return
 
     def write_file(path, payload, *args, **kwargs):
         try:
-            # 只改发给 MAA 运行用的那一份；AUTO-MAS 存档和母本（…/ConfigFile/gui.new.json）不插。
-            parent = getattr(getattr(path, "parent", None), "name", "")
-            if (getattr(path, "name", str(path)).endswith("gui.new.json") and parent != "ConfigFile"
-                    and isinstance(payload, dict)):
-                if add_training_first(payload):
+            caller = str(sys._getframe(1).f_globals.get("__name__", ""))
+            name, parent = _parts(path)
+            if name == "gui.new.json" and parent.lower() == "config" and caller.endswith(CALLERS):
+                why = []
+                if not isinstance(payload, dict):
+                    _note("没插「" + NAME + "」：写给 MAA 的 gui.new.json 内容不是字典")
+                elif add_training_first(payload, why):
                     _note("基建换班前面插了「训练室先续练」：先收练完的专精、马上续下一级，再跑常规换班")
-        except Exception:
-            pass
+                else:
+                    _note("没插「" + NAME + "」：" + ("；".join(why) or "原因不明"))
+        except Exception as exc:
+            _note("没插「" + NAME + "」：检查时出错 " + type(exc).__name__)
+        _flush()
         return original(path, payload, *args, **kwargs)
 
     write_file._training_first = True
     module.write_file = write_file
+    _note("已挂上：" + where + " 的 write_file；例行运行给 MAA 写 gui.new.json 时，先看要不要在基建换班前插「" + NAME + "」")
 
 
 class _WhenImported:
-    """AutoProxy 还没导入时（.pth 在解释器启动就跑），等它第一次被导入后再装。"""
+    """io 模块还没导入时（.pth 在解释器启动就跑），等它第一次被导入后再装；装上一个就撤掉自己。"""
 
     def find_spec(self, name, path=None, target=None):
-        if name != TARGET:
+        if name not in IO_MODULES:
             return None
         try:
             sys.meta_path.remove(self)
-        except ValueError:
-            pass
-        try:
             import importlib.util
 
             spec = importlib.util.find_spec(name)
         except Exception:
             return None
+        finally:
+            if self not in sys.meta_path and not _installed():
+                sys.meta_path.insert(0, self)
         if spec is None or spec.loader is None:
             return spec
         real = spec.loader
@@ -117,6 +177,7 @@ class _WhenImported:
                     _install(module)
                 except Exception:
                     pass
+                _settle()
 
             def __getattr__(self, attr):
                 return getattr(real, attr)
@@ -125,10 +186,27 @@ class _WhenImported:
         return spec
 
 
+_finder = _WhenImported()
+
+
+def _installed():
+    return any(getattr(getattr(sys.modules.get(m), "write_file", None), "_training_first", False) for m in IO_MODULES)
+
+
+def _settle():
+    """装上了就把查找器撤掉，免得一直挂在导入路径最前面。"""
+    if _installed():
+        try:
+            sys.meta_path.remove(_finder)
+        except ValueError:
+            pass
+
+
 try:
-    if TARGET in sys.modules:
-        _install(sys.modules[TARGET])
-    else:
-        sys.meta_path.insert(0, _WhenImported())
+    for _m in IO_MODULES:
+        if _m in sys.modules:
+            _install(sys.modules[_m])
+    if not _installed():
+        sys.meta_path.insert(0, _finder)
 except Exception:
     pass
