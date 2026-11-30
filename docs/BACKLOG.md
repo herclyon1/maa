@@ -9,10 +9,6 @@ Skipped tests are registered here too and may stay at most one week.
 
 ## Todo
 
-- [ ] **MaaEnd support for Endfield 1.5.3 「雪凇幽梦」.** On 2026-09-02 23:10 four tasks were turned
-      off in the master config as the user instructed (GiftOperator / GearAssembly / DeliveryJobs /
-      EnvironmentMonitoring; backup as `.bak-*` next to the master, recorded in state as
-      `maaend-disabled-for-1.5.3.json`). Turn them back on once MaaEnd supports 1.5.3.
 - [ ] **MaaEnd 「赠送干员礼物」 fails intermittently** (2026-09-01 11:06; the 11:31 retry healed
       itself). When it recurs the evidence bundle holds the material; report it upstream by the rules
       under 「Upstream issues」 below.
@@ -33,11 +29,6 @@ Skipped tests are registered here too and may stay at most one week.
 - [ ] **`ARK_LLM_*` (DeepSeek) reports that the model is unavailable.** The daily report falls back to
       the structured layout and loses its one-sentence summary; nothing else is affected. Restoring it
       needs a working key.
-- [ ] **Alert latency is bounded by when AUTO-MAS writes to disk.** It buffers every attempt of a
-      round and writes them when the script ends, so a 09:17 login failure cannot be known before
-      09:58; the relay needs only 34 seconds from seeing the file to pushing. Getting ahead of that
-      means reading MaaEnd's live log as a second source and deciding who wins when the two disagree.
-      **Do not touch this the night before a queue run.**
 - [ ] **Upstream progress on MaaEnd's two broken tasks (checked 2026-09-03):**
       * 应急理智加强剂: inside the `all_of` of the node `AutoUseSpMedicationQuickUse`, the inline OCR
         criterion hangs `type` / `param` at the top level of the node, which the framework does not
