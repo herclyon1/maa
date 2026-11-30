@@ -6503,6 +6503,50 @@ def _part_automas_training_first():
     mod2.write_file(Path("gui.new.json"), {"a": 1})
     check("插的时候出错：照原样写", written[-1], ("raw", {"a": 1}))
 
+    print("\n[留话：装上时说一句；没插时说原因（11-30 晚班一行没留，分不清没挂上还是条件不满足，Claude A 要求补）]")
+    notes = []
+    fake_app, fake_utils = types.ModuleType("app"), types.ModuleType("app.utils")
+    fake_utils.get_logger = lambda name: types.SimpleNamespace(info=lambda text: notes.append((name, text)))
+    fake_app.utils = fake_utils
+    saved = {k: sys.modules.get(k) for k in ("app", "app.utils")}
+    sys.modules["app"], sys.modules["app.utils"] = fake_app, fake_utils
+    try:
+        ns3: dict = {}
+        exec(compile(src.split("\ntry:\n    if TARGET in sys.modules")[0], "zz_automas_training_first.py", "exec"), ns3)
+        why = []
+        d = doc(start, {**infrast, "ContinueTraining": False})
+        check("没开继续专精：不插，原因写明", (ns3["add_training_first"](d, why), why), (False, ["基建任务「基建换班」没开继续专精"]))
+        why = []
+        ns3["add_training_first"](doc(start, recruit), why)
+        check("没有基建任务：原因写明", why, ["任务队列里没有基建任务"])
+        why = []
+        ns3["add_training_first"](doc(start, {**infrast, "IsEnable": False}, {**infrast, "Name": "基建二", "Mode": "Custom"}), why)
+        check("两个基建都不行：两条原因都写", why, ["基建任务「基建换班」没开；基建任务「基建二」不是常规模式（Custom）"])
+        check("不传 why 照旧只回真假", ns3["add_training_first"](doc(start, infrast)), True)
+        mod3 = types.ModuleType("m3")
+        mod3.write_file = lambda path, payload, **kw: written.append(("m3", payload))
+        ns3["_install"](mod3)
+        check("装上时说一句", notes[-1], ("训练室先续练", "已挂上：AutoProxy 往 MAA 写 gui.new.json 时，先看要不要在基建换班前插「训练室先续练」"))
+        mod3.write_file(Path("x") / "gui.new.json", doc(start, {**infrast, "RoomList": [{"Room": "Trade"}]}))
+        check("没插时说原因", notes[-1][1], "没插「训练室先续练」：基建任务「基建换班」的房间里没勾训练室")
+        mod3.write_file(Path("x") / "gui.new.json", doc(start, infrast))
+        check("插了时照旧说插了", notes[-1][1].startswith("基建换班前面插了「训练室先续练」"), True)
+        n = len(notes)
+        mod3.write_file(Path("data") / "Default" / "ConfigFile" / "gui.new.json", doc(start, infrast))
+        mod3.write_file(Path("x") / "gui.json", doc(start, infrast))
+        check("存档、母本、gui.json：不插也不留话", len(notes), n)
+        mod4 = types.ModuleType("m4")
+        ns3["_install"](mod4)
+        check("找不到 write_file：说没挂上", notes[-1][1], "没挂上：AutoProxy 里找不到 write_file，这一趟不会插「训练室先续练」")
+        ns3["_install"](mod3)
+        check("装两次：不重复说", notes[-1][1], "没挂上：AutoProxy 里找不到 write_file，这一趟不会插「训练室先续练」")
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
     print("\n[开机去重放过前置任务：MAA 自己那份里有两个基建，不合并、不报]")
     d = doc(start, {**infrast, "Name": mastercfg.TRAINING_FIRST_NAME, "RoomList": [{"Room": "Training"}]}, infrast)
     check("没合并", mastercfg.dedup_maa_task_queue(d), [])

@@ -30,31 +30,47 @@ def _training_room(room) -> bool:
     return isinstance(room, dict) and room.get("Room") == "Training" and room.get("IsEnabled", True) is True
 
 
-def add_training_first(gui_new_set) -> bool:
+def add_training_first(gui_new_set, why=None) -> bool:
     """在 Default 方案里，常规模式、开着训练室、开着继续专精的那个「基建换班」前面，
-    插一个只开训练室的基建任务。插了返回 True；不满足条件或已经有了返回 False。"""
+    插一个只开训练室的基建任务。插了返回 True；不满足条件或已经有了返回 False。
+    why 给一个列表时，没插的原因追加进去（11-30 晚班没插也没留话，分不清没挂上还是条件不满足；Claude A 要求补上原因）。"""
+    def no(reason):
+        if isinstance(why, list):
+            why.append(reason)
+        return False
+
     try:
         queue = gui_new_set["Configurations"]["Default"]["TaskQueue"]
     except Exception:
-        return False
+        return no("任务配置里没有 Default 方案的任务队列")
     if not isinstance(queue, list):
-        return False
+        return no("Default 方案的任务队列不是列表")
     if any(isinstance(t, dict) and t.get("Name") == NAME for t in queue):
-        return False
+        return no("任务队列里已经有「" + NAME + "」")
+    seen = []
     for i, task in enumerate(queue):
-        if not isinstance(task, dict) or task.get("$type") != "InfrastTask" or not task.get("IsEnable"):
+        if not isinstance(task, dict) or task.get("$type") != "InfrastTask":
             continue
-        if str(task.get("Mode") or "Normal") != "Normal" or task.get("ContinueTraining") is not True:
+        label = "基建任务「" + str(task.get("Name") or "") + "」"
+        if not task.get("IsEnable"):
+            seen.append(label + "没开")
+            continue
+        if str(task.get("Mode") or "Normal") != "Normal":
+            seen.append(label + "不是常规模式（" + str(task.get("Mode")) + "）")
+            continue
+        if task.get("ContinueTraining") is not True:
+            seen.append(label + "没开继续专精")
             continue
         rooms = task.get("RoomList")
         if not isinstance(rooms, list) or not any(_training_room(r) for r in rooms):
+            seen.append(label + "的房间里没勾训练室")
             continue
         first = deepcopy(task)
         first["Name"] = NAME
         first["RoomList"] = [deepcopy(r) for r in rooms if _training_room(r)]
         queue.insert(i, first)
         return True
-    return False
+    return no("；".join(seen) if seen else "任务队列里没有基建任务")
 
 
 def _note(text):
@@ -68,23 +84,31 @@ def _note(text):
 
 def _install(module):
     original = getattr(module, "write_file", None)
-    if original is None or getattr(original, "_training_first", False):
+    if original is None:
+        _note("没挂上：AutoProxy 里找不到 write_file，这一趟不会插「" + NAME + "」")
+        return
+    if getattr(original, "_training_first", False):
         return
 
     def write_file(path, payload, *args, **kwargs):
         try:
             # 只改发给 MAA 运行用的那一份；AUTO-MAS 存档和母本（…/ConfigFile/gui.new.json）不插。
             parent = getattr(getattr(path, "parent", None), "name", "")
-            if (getattr(path, "name", str(path)).endswith("gui.new.json") and parent != "ConfigFile"
-                    and isinstance(payload, dict)):
-                if add_training_first(payload):
+            if getattr(path, "name", str(path)).endswith("gui.new.json") and parent != "ConfigFile":
+                why = []
+                if not isinstance(payload, dict):
+                    _note("没插：写给 MAA 的 gui.new.json 内容不是字典")
+                elif add_training_first(payload, why):
                     _note("基建换班前面插了「训练室先续练」：先收练完的专精、马上续下一级，再跑常规换班")
-        except Exception:
-            pass
+                else:
+                    _note("没插「" + NAME + "」：" + ("；".join(why) or "原因不明"))
+        except Exception as exc:
+            _note("没插「" + NAME + "」：检查时出错 " + type(exc).__name__)
         return original(path, payload, *args, **kwargs)
 
     write_file._training_first = True
     module.write_file = write_file
+    _note("已挂上：AutoProxy 往 MAA 写 gui.new.json 时，先看要不要在基建换班前插「" + NAME + "」")
 
 
 class _WhenImported:
