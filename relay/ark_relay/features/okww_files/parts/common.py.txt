@@ -33,6 +33,8 @@ WWOneTimeTask = None
 _ArkStop = Exception
 # FarmEchoTask.run 判定本趟失败时写入日志的前缀，随后抛出 ArkStopped。
 FAILED_MARK = "这一趟按失败结束："
+# 读不出、认不出时跳过这一次（不按失败）写日志用的前缀。
+SKIP_MARK = "这一趟跳过："
 
 REPORT = r"C:\ProgramData\ark-okww-overlay.json"
 NO_CLAIM = "C:/ProgramData/ark-okww-farm.no-claim"
@@ -331,6 +333,14 @@ def _skip_short(task):
     raise _ArkStop()
 
 
+def _skip_round(task, shot, msg):
+    """读不出、认不出时：截图、写一行（不报群），结束这一次（周本这一趟），不按失败停整个任务。
+    用户 11-30 08:27：第一优先是正常运行，不要怕这怕那把正常流程拦死。点没点取消由调用方先做好。"""
+    _shot(task, shot)
+    task.log_info(SKIP_MARK + msg)
+    raise _ArkStop()
+
+
 def _stop(task, shot, msg):
     """遇到不认识的画面或读数：截图留证、报错通知、立即按失败停机，绝不瞎猜乱点。"""
     _shot(task, shot)
@@ -412,6 +422,30 @@ def _waveplates(task, found):
         return cur[1], (max(left)[1] if left else None)
     except Exception:  # noqa: BLE001 - 顶栏结构异常视作未读到，由调用方停机
         return None, None
+
+
+_TOPUP_REREADS = 3     # 补充框弹出后、点它之前，在框上重读顶栏备用体力几次
+
+
+def _topup_takes_backup(task, where) -> bool:
+    """补充框（gem_add_stamina）弹出后、点 (0.70, 0.71) 之前调用：框上明确读到备用体力 > 0 才返回 True。
+
+    游戏这个框有备用体力时默认选中备用体力；备用体力为 0 时同一个框换成结晶溶剂、星声，
+    (0.70, 0.71) 点下去就花掉（10-12 15:29、15:31 备用 0，两次都这样花了结晶溶剂；10-12 11:45:02 那个框
+    整屏读到「补充结晶波片 / 请选择补充方式 / 19 / 15652 / 提取等量结晶单质」，字面上和备用体力框分不开）。
+    能分开两种框的只有顶栏的备用体力数，所以在框上重读它：读到 0 或读不出都不点。
+    """
+    found, text = [], ""
+    wave = spare = None
+    for look in range(_TOPUP_REREADS):
+        if look:
+            task.sleep(0.5)
+        found, text = _screen_read(task)
+        wave, spare = _waveplates(task, found)
+        if spare is not None:
+            break
+    task.log_info(f"{where}补充框上读到波片 {wave}/240，备用 {spare}。整屏读到 {text[:300]}")
+    return spare is not None and spare > 0
 
 
 def _shot(task, name):

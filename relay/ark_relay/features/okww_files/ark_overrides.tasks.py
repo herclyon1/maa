@@ -33,6 +33,8 @@ WWOneTimeTask = None
 _ArkStop = Exception
 # FarmEchoTask.run 判定本趟失败时写入日志的前缀，随后抛出 ArkStopped。
 FAILED_MARK = "这一趟按失败结束："
+# 读不出、认不出时跳过这一次（不按失败）写日志用的前缀。
+SKIP_MARK = "这一趟跳过："
 
 REPORT = r"C:\ProgramData\ark-okww-overlay.json"
 NO_CLAIM = "C:/ProgramData/ark-okww-farm.no-claim"
@@ -331,6 +333,14 @@ def _skip_short(task):
     raise _ArkStop()
 
 
+def _skip_round(task, shot, msg):
+    """读不出、认不出时：截图、写一行（不报群），结束这一次（周本这一趟），不按失败停整个任务。
+    用户 11-30 08:27：第一优先是正常运行，不要怕这怕那把正常流程拦死。点没点取消由调用方先做好。"""
+    _shot(task, shot)
+    task.log_info(SKIP_MARK + msg)
+    raise _ArkStop()
+
+
 def _stop(task, shot, msg):
     """遇到不认识的画面或读数：截图留证、报错通知、立即按失败停机，绝不瞎猜乱点。"""
     _shot(task, shot)
@@ -412,6 +422,30 @@ def _waveplates(task, found):
         return cur[1], (max(left)[1] if left else None)
     except Exception:  # noqa: BLE001 - 顶栏结构异常视作未读到，由调用方停机
         return None, None
+
+
+_TOPUP_REREADS = 3     # 补充框弹出后、点它之前，在框上重读顶栏备用体力几次
+
+
+def _topup_takes_backup(task, where) -> bool:
+    """补充框（gem_add_stamina）弹出后、点 (0.70, 0.71) 之前调用：框上明确读到备用体力 > 0 才返回 True。
+
+    游戏这个框有备用体力时默认选中备用体力；备用体力为 0 时同一个框换成结晶溶剂、星声，
+    (0.70, 0.71) 点下去就花掉（10-12 15:29、15:31 备用 0，两次都这样花了结晶溶剂；10-12 11:45:02 那个框
+    整屏读到「补充结晶波片 / 请选择补充方式 / 19 / 15652 / 提取等量结晶单质」，字面上和备用体力框分不开）。
+    能分开两种框的只有顶栏的备用体力数，所以在框上重读它：读到 0 或读不出都不点。
+    """
+    found, text = [], ""
+    wave = spare = None
+    for look in range(_TOPUP_REREADS):
+        if look:
+            task.sleep(0.5)
+        found, text = _screen_read(task)
+        wave, spare = _waveplates(task, found)
+        if spare is not None:
+            break
+    task.log_info(f"{where}补充框上读到波片 {wave}/240，备用 {spare}。整屏读到 {text[:300]}")
+    return spare is not None and spare > 0
 
 
 def _shot(task, name):
@@ -547,45 +581,66 @@ def _weekly_left(text):
 
 
 def _after_claim(task):
-    """周本领奖并点「退出副本」后走上游原路重进，顺带在选等级页回读剩余次数核对是否真领到。"""
+    """周本领奖并点「退出副本」后走上游原路重进，顺带在选等级页回读剩余次数核对是否真领到。
+    读不到、对不上都只截图写警告，照常接着打（用户 11-30 08:27：第一优先是正常运行）；
+    一次任务最多打 _WEEKLY_MAX_LAPS 趟，防止领奖真坏了时死循环白打。重进没做成先重试 1 次，还不行就回主界面、跳过周本。"""
     before = getattr(task, "_ark_weekly_left", None)
     task._ark_weekly_left = None      # 消费本次读数，下一趟进本前重新读
+    laps = getattr(task, "_ark_weekly_laps", 0) + 1
+    task._ark_weekly_laps = laps
+    if laps >= _WEEKLY_MAX_LAPS:
+        _skip_round(task, "weekly_max_laps",
+                    f"周本领奖：这次任务已经打了 {laps} 趟周本，到上限了，不再进本")
     if before is None:
-        _stop(task, "weekly_left_unread",
-              "周本领奖：进本前没读到本周剩余次数，这次领没领到核对不了，停下不再进本")
-    if before <= 1:
+        task.log_info("周本领奖：进本前没读到本周剩余次数，这次领没领到核对不了，照常重新进本接着打")
+    elif before <= 1:
         task.log_info("周本领奖：本周三次已领满，回选等级页读一眼次数核对（读到 0/3 就不进本）")
     else:
         task.log_info(f"周本领奖：本周还剩 {before - 1} 次，重新进本接着打（选等级页上回读次数）")
-    task._ark_claim_before = before
     failed = None
-    try:
-        task.teleport_to_configured_boss_and_prepare()
-    except TaskDisabledException:
-        raise
-    except Exception as exc:  # noqa: BLE001 - 下方统一按未回读/重进失败停机
-        failed = exc
-    finally:
-        pending, task._ark_claim_before = getattr(task, "_ark_claim_before", None), None
-    if pending is not None:
-        task.log_info(f"周本领奖：重新进本没到选等级页（{failed!r}），次数没回读")
-        _stop(task, "weekly_readback_unread", "周本领奖：回读没读到本周剩余次数")
+    for attempt in range(2):
+        task._ark_claim_before = before
+        failed = None
+        try:
+            task.teleport_to_configured_boss_and_prepare()
+        except TaskDisabledException:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 重进没做成：重试 1 次
+            failed = exc
+        finally:
+            pending, task._ark_claim_before = getattr(task, "_ark_claim_before", None), None
+        if failed is None:
+            break
+        task.log_info(f"周本领奖：重新进本没做成（第 {attempt + 1} 次）：{failed!r}")
+    if pending is not None and before is not None and failed is None:
+        _shot(task, "weekly_readback_unread")
+        task.log_info("周本领奖：重新进本没经过选等级页，次数没回读，照常接着打")
     if failed is not None:
-        _stop(task, "weekly_reenter_failed", f"周本领奖：重新进本没做成 {failed!r}，停下")
+        try:
+            task.ensure_main(time_out=60)
+        except TaskDisabledException:
+            raise
+        except Exception:  # noqa: BLE001
+            pass
+        _skip_round(task, "weekly_reenter_failed", f"周本领奖：重新进本试了 2 次都没做成（{failed!r}），回主界面、跳过周本")
     return True
 
 
 def _readback(task, before, after, raw):
-    """领奖后在选等级页回读剩余次数：必须精确减 1，否则立即截图停机。"""
+    """领奖后在选等级页回读剩余次数：减了 1 就记确认领到；读不到、没变、对不上都截图写警告，照常接着打。"""
     if after is None:
-        task.log_info(f"周本领奖：回读时选等级页读到 {raw}")
-        _stop(task, "weekly_readback_unread", "周本领奖：回读没读到本周剩余次数")
+        _shot(task, "weekly_readback_unread")
+        task.log_info(f"周本领奖：回读没读到本周剩余次数（选等级页读到 {raw}），照常接着打")
+        return
     if after == before - 1:
         task.log_info(f"周本领奖：回读确认领到，本周剩余 {before}/3→{after}/3")
         return
     if after == before:
-        _stop(task, "weekly_claim_unchanged", f"周本领奖：回读次数没变（{after}/3），这次没领到")
-    _stop(task, "weekly_readback_mismatch", f"周本领奖：回读对不上，本周剩余 {before}/3→{after}/3，停下")
+        _shot(task, "weekly_claim_unchanged")
+        task.log_info(f"周本领奖：回读次数没变（{after}/3），这次多半没领到，照常接着打")
+        return
+    _shot(task, "weekly_readback_mismatch")
+    task.log_info(f"周本领奖：回读对不上，本周剩余 {before}/3→{after}/3，照常接着打")
 
 
 def _weekly(task) -> bool:
@@ -618,16 +673,22 @@ def _install_claim():
         found, text = _screen_read(self)
         if "领取奖励" not in text:
             return upstream_claim(self)
-        # 先读顶栏波片和备用体力：两者相加不够 60 就取消跳过，绝不白耗备用体力；读不全立即停机。
+        # 备用体力和正常波片完全等价（用户 11-30 16:22：「这两个本来就是一回事」），不存在「白耗备用体力」。
+        # 顶栏读数只用来提早省一次点击：明确读到波片 + 备用 < 60 才取消跳过；读不全就照常点确认，由游戏决定——
+        # 弹出「要不要用备用体力」的框（gem_add_stamina，上游 use_stamina 同一段写法）就用备用体力补，补完还不够再取消跳过。
+        # 唯一的红线：绝不点结晶溶剂、星声。备用体力为 0 时游戏弹的是同一个框（换成结晶溶剂、星声），
+        # 所以点之前先在框上重读备用体力，明确 > 0 才点（_topup_takes_backup）。
         wave, spare = _waveplates(self, found)
-        if wave is None or spare is None:
-            _stop(self, "weekly_claim_bar_unread",
-                  f"周本领奖：领奖框上顶栏的波片没读全（波片 {wave}，备用 {spare}），不点确认，停下。"
-                  f"整屏读到 {text[:400]}")
+        for _ in range(_BAR_REREADS):
+            if wave is not None and spare is not None:
+                break
+            self.sleep(0.5)
+            found, text = _screen_read(self)
+            wave, spare = _waveplates(self, found)
         self.log_info(f"周本领奖：顶栏读到波片 {wave}/240，备用 {spare}")
-        if wave + spare < _CLAIM_COST:
+        if wave is not None and spare is not None and wave + spare < _CLAIM_COST:
             self.log_info(f"结晶波片不足，取消并跳过本次周本（波片 {wave} + 备用 {spare}，"
-                          f"不够领一次的 {_CLAIM_COST}，不动备用体力）")
+                          f"不够领一次的 {_CLAIM_COST}）")
             _shot(self, "weekly_short_claim")
             self.click_dialog_left_button()
             self.sleep(1)
@@ -636,15 +697,14 @@ def _install_claim():
         btn = self.click_dialog_right_button()
         if self.wait_feature("gem_add_stamina", horizontal_variance=0.4, vertical_variance=0.05,
                              time_out=3, settle_time=0.5):
-            # 若顶栏明明读到 >=60 却仍弹补充框，说明读数有误，禁止点击以防误花结晶溶剂/星声。
-            if wave >= _CLAIM_COST:
-                why = (f"周本领奖：顶栏读到波片 {wave}/240 够领，游戏却弹了补充波片的框，"
-                       f"不点补充（可能动结晶溶剂），取消并停下")
-                _shot(self, "weekly_topup_unexpected")
+            if not _topup_takes_backup(self, "周本领奖："):
+                # 备用体力为 0 或读不出：这个框点下去花的是结晶溶剂、星声（10-12 15:29、15:31），不点。
+                _shot(self, "weekly_topup_no_backup")
+                self.log_info("结晶波片不足，取消并跳过本次周本（补充框上备用体力是 0 或读不出，"
+                              "点下去会花结晶溶剂、星声，不点补充）")
                 self.back(after_sleep=1)
                 self.click_dialog_left_button()
-                self.log_error(why, notify=True)
-                _end_failed(self, why)
+                _skip_short(self)
             self.log_info("周本领奖：波片不够，动用备用体力")
             self.click_relative(0.70, 0.71, hcenter=True, after_sleep=1)
             self.click_relative(0.70, 0.71, hcenter=True, after_sleep=1)
@@ -873,6 +933,10 @@ SOLO_BOX = (0.60, 0.84, 0.98, 0.96)
 _SOLO_WAIT = 5          # 每次点完单人挑战后等待开启挑战的秒数
 _SOLO_RETRIES = 3       # 最多补点单人挑战次数
 _CHALLENGE_LOOKS = 6    # 点完开启挑战后轮询是否弹出未知对话框的次数
+_CHALLENGE_TRIES = 3    # 开启挑战后弹出认不出的框：点取消再开，同一次最多试几回才停
+_BAR_REREADS = 3        # 领奖框、提醒框上顶栏波片没读全时重读几次
+_LEFT_REREADS = 3       # 选等级页上「次数 x/3」没读到时重读几次
+_WEEKLY_MAX_LAPS = 4    # 一次任务里最多打几趟周本（回读对不上时照常接着打，靠这个上限防死循环）
 _LEVEL_PAGE_LOOKS = 6   # 强敌传送后等待选等级页的轮询次数
 BOSS_LEVEL_LINE = "刷声骸选等级："
 _SOLO_DIALOG_WAIT = 2
@@ -1111,25 +1175,26 @@ def _boss_claim(task, owned, need):
         wave, spare = _waveplates(task, found)
         if "领取奖励" in text and wave is not None:
             break
-    if wave is None or (spare is None and wave < _CLAIM_COST):
-        _shot(task, "boss_material_bar_unread")
-        raise RuntimeError(f"{BOSS_LINE}领奖框上顶栏的波片没读全（波片 {wave}，备用 {spare}），不点确认。整屏读到 {text[:400]}")
+    # 备用体力和正常波片完全等价（用户 11-30 16:22）：读数只用来提早省一次点击，读不全就照常点确认，由游戏决定；
+    # 弹出补充框（gem_add_stamina，上游 use_stamina 同一段写法）时，框上明确读到备用体力 > 0 才用备用体力补；
+    # 备用为 0 或读不出就取消——同一个框那时花的是结晶溶剂、星声。
     task.log_info(f"{BOSS_LINE}领奖框：顶栏读到波片 {wave}/240，备用 {spare}")
-    spare = spare or 0
-    if wave + spare < _CLAIM_COST:
-        task.log_info(f"{BOSS_LINE}波片 {wave} + 备用 {spare} 不够领一次的 {_CLAIM_COST}，取消，不动备用体力")
+    if wave is not None and spare is not None and wave + spare < _CLAIM_COST:
+        task.log_info(f"{BOSS_LINE}波片 {wave} + 备用 {spare} 不够领一次的 {_CLAIM_COST}，取消")
         task.click_dialog_left_button()
         task.sleep(1)
         return 0
     btn = task.click_dialog_right_button()
     if task.wait_feature("gem_add_stamina", horizontal_variance=0.4, vertical_variance=0.05,
                          time_out=3, settle_time=0.5):
-        if wave >= _CLAIM_COST:
-            _shot(task, "boss_material_topup_unexpected")
+        if not _topup_takes_backup(task, BOSS_LINE):
+            # 备用体力为 0 或读不出：这个框点下去花的是结晶溶剂、星声（10-12 15:29、15:31），不点。
+            _shot(task, "boss_material_topup_no_backup")
+            task.log_info(f"{BOSS_LINE}补充框上备用体力是 0 或读不出，点下去会花结晶溶剂、星声，取消，不点补充")
             task.back(after_sleep=1)
             task.click_dialog_left_button()
-            raise RuntimeError(f"{BOSS_LINE}顶栏读到波片 {wave} 够领，游戏却弹了补充波片的框，不点补充（可能动结晶溶剂）")
-        task.log_info(f"{BOSS_LINE}波片不够，动用备用体力")
+            return 0
+        task.log_info(f"{BOSS_LINE}游戏弹了备用体力框，动用备用体力")
         task.click_relative(0.70, 0.71, hcenter=True, after_sleep=1)
         task.click_relative(0.70, 0.71, hcenter=True, after_sleep=1)
         task.back(after_sleep=1)
@@ -1682,21 +1747,28 @@ def _install_hooks():
         if not _weekly(self) or farming_echoes():
             return pick_level(self)
         _shot(self, "weekly_remaining")
-        left = raw = None
-        try:
-            left = raw = self.ocr(box=self.box_of_screen(0.58, 0.80, 0.98, 0.90))
-            self.log_info(f"周本本周剩余次数原文: {left}")
-        except Exception as exc:
-            raw = f"读不出（{exc!r}）"
-        text = " ".join(str(b) for b in (left or []))
-        now = _weekly_left(text)
+        now = raw = None
+        for n in range(_LEFT_REREADS + 1):      # 读不到隔 0.7 秒重读，最多 3 次
+            if n:
+                self.sleep(0.7)
+            left = None
+            try:
+                left = raw = self.ocr(box=self.box_of_screen(0.58, 0.80, 0.98, 0.90))
+                self.log_info(f"周本本周剩余次数原文: {left}")
+            except Exception as exc:
+                raw = f"读不出（{exc!r}）"
+            now = _weekly_left(" ".join(str(b) for b in (left or [])))
+            if now is not None:
+                break
         self._ark_weekly_left = now
         before, self._ark_claim_before = getattr(self, "_ark_claim_before", None), None
         if before is not None:
             _readback(self, before, now, raw)
         if now is None:
-            _stop(self, "weekly_left_unread",
-                  f"周本：选等级页上没读到本周剩余次数，停下不进本。读到 {raw}")
+            # 读不到次数不停：照常进本，只是这一趟领完不做回读核对；最多多打一趟没奖励的，不花资源。
+            _shot(self, "weekly_left_unread")
+            self.log_info(f"周本：选等级页上重读 {_LEFT_REREADS} 次还没读到本周剩余次数，照常进本，这一趟不做回读核对。"
+                          f"读到 {raw}")
         if now == 0:
             self.log_info("本周周本次数已领满（0/3），不进本，跳过")
             try:
@@ -1726,28 +1798,18 @@ def _install_hooks():
             return None
         found, text = _screen_read(self)
         if "结晶波片不足" not in text and "无法获取奖励" not in text:
-            _stop(self, "solo_dialog_unknown",
-                  f"周本：点单人挑战后弹出认不出的对话框，不点确认，停下。整屏读到 {text[:600]}")
-        wave, spare = _waveplates(self, found)
-        if wave is None or spare is None:
-            _stop(self, "solo_dialog_bar_unread",
-                  f"周本：点单人挑战后弹出「无法获取奖励」，顶栏的波片没读全（波片 {wave}，备用 {spare}），"
-                  f"不点确认，停下。整屏读到 {text[:400]}")
-        self.log_info(f"周本：点单人挑战后弹出「无法获取奖励」，顶栏读到波片 {wave}/240，备用 {spare}")
-        if wave + spare < _CLAIM_COST:
-            self.log_info(f"结晶波片不足，取消并跳过本次周本（单人挑战后的提醒框：波片 {wave} + 备用 {spare}，"
-                          f"不够领一次的 {_CLAIM_COST}）")
-            _shot(self, "nowave_dialog")
             self.click_dialog_left_button()
             self.sleep(1)
-            _skip_short(self)
-        why = (f"周本：点单人挑战后游戏提醒「无法获取奖励」（波片连备用都不够才会提醒），顶栏却读到波片 {wave} + "
-               f"备用 {spare} 够领一次，读数和游戏对不上，不点确认，取消并停下。整屏读到 {text[:400]}")
-        _shot(self, "solo_dialog_contradicts")
+            _skip_round(self, "solo_dialog_unknown",
+                        f"周本：点单人挑战后弹出认不出的对话框，不点确认，点取消、跳过这次周本。整屏读到 {text[:400]}")
+        # 游戏只在波片连同备用体力都不够领一次时才弹这个提醒（上游 FarmEchoTask.click_solo_challenge 的注释）。
+        # 按游戏的意思：点取消、跳过这次周本，免得白打一场。顶栏读数只写进日志，读不全也照样这么办，不停整个任务。
+        wave, spare = _waveplates(self, found)
+        self.log_info(f"结晶波片不足，取消并跳过本次周本（单人挑战后游戏提醒「无法获取奖励」；顶栏读到波片 {wave}，备用 {spare}）")
+        _shot(self, "nowave_dialog")
         self.click_dialog_left_button()
         self.sleep(1)
-        self.log_error(why, notify=True)
-        _end_failed(self, why)
+        _skip_short(self)
 
     # -- 强敌经图鉴进本时按配置的 Boss Level 选等级 ------------------------------
     def boss_challenge_level(self):
@@ -1786,38 +1848,47 @@ def _install_hooks():
 
     @override(FarmEchoTask, "click_team_challenge", contract="FarmEchoTask.click_team_challenge")
     def click_team_challenge(self):
-        # 把上游的「点开启挑战＋盲点确认」拆开：先确保单人挑战接住，开启挑战后若出未知框则停机不点。
+        # 把上游的「点开启挑战＋盲点确认」拆开：先确保单人挑战接住；开启挑战后若出未知框，点取消再开，连续 3 回才停。
         if self.config.get("Teleport to Boss") == "Boss Challenge" and getattr(self, "_ark_boss_teleport", False):
             boss_challenge_level(self)
         _confirm_solo(self)
-        try:
-            self.wait_click_feature("team_start_challenge", raise_if_not_found=True,
-                                    click_after_delay=0.5, after_sleep=1)
-        except Exception:
-            seen = []
+        for attempt in range(1, _CHALLENGE_TRIES + 1):
             try:
-                seen = self.ocr(box=self.box_of_screen(0.0, 0.0, 1.0, 1.0)) or []
+                self.wait_click_feature("team_start_challenge", raise_if_not_found=True,
+                                        click_after_delay=0.5, after_sleep=1)
             except Exception:
-                pass
-            try:
-                self.screenshot("no_start_btn")
-                self.log_info(f"找不到开启挑战，整屏读到: {seen}")
-            except Exception:
-                pass
-            raise
-        dialog = None
-        for n in range(_CHALLENGE_LOOKS):
-            if n:
-                self.sleep(1)
-            after = self.ocr(box=self.box_of_screen(0.20, 0.35, 0.80, 0.60)) or []
-            if after or not n:
-                self.log_info(f"开启挑战后读到（第 {n + 1} 次）: {after}")
-            dialog = self.find_one(_CONFIRM_BTNS, horizontal_variance=0.1, vertical_variance=0.1)
-            if dialog is None and self.in_team_and_world():
-                break
-        if dialog is not None:
-            _stop(self, "challenge_dialog_unknown",
-                  f"开启挑战后弹出认不出的对话框，不点确认，停下。整屏读到 {_screen_text(self)[:600]}")
+                seen = []
+                try:
+                    seen = self.ocr(box=self.box_of_screen(0.0, 0.0, 1.0, 1.0)) or []
+                except Exception:
+                    pass
+                try:
+                    self.screenshot("no_start_btn")
+                    self.log_info(f"找不到开启挑战，整屏读到: {seen}")
+                except Exception:
+                    pass
+                raise
+            dialog = None
+            for n in range(_CHALLENGE_LOOKS):
+                if n:
+                    self.sleep(1)
+                after = self.ocr(box=self.box_of_screen(0.20, 0.35, 0.80, 0.60)) or []
+                if after or not n:
+                    self.log_info(f"开启挑战后读到（第 {n + 1} 次）: {after}")
+                dialog = self.find_one(_CONFIRM_BTNS, horizontal_variance=0.1, vertical_variance=0.1)
+                if dialog is None and self.in_team_and_world():
+                    break
+            if dialog is None:
+                return
+            # 弹出认不出的框（断网重试、公告这类）：绝不点确认；点取消关掉，截图记全文，再开一次。连续 3 回都这样才停。
+            text = _screen_text(self)
+            if attempt >= _CHALLENGE_TRIES:
+                _stop(self, "challenge_dialog_unknown",
+                      f"开启挑战后连续 {attempt} 次弹出认不出的对话框，都点了取消，不点确认，停下。整屏读到 {text[:600]}")
+            _shot(self, f"challenge_dialog_unknown_{attempt}")
+            self.log_info(f"开启挑战后弹出认不出的对话框（第 {attempt} 次），不点确认，点取消再开一次。整屏读到 {text[:300]}")
+            self.click_dialog_left_button()
+            self.sleep(1)
 
     # -- 体力读数：数/数读不到返回 -1（绝不当成 0 导致只花 60 停刷） ---------------
     @override(BaseWWTask, "get_stamina", contract="BaseWWTask.get_stamina")
@@ -2213,6 +2284,20 @@ def _install_nest():
         if rows and uncounted(rows, counts):
             self.sleep(1)
             counts = self.ocr(0.35, top, 1, 0.96, match=self.count_re)
+        # 分母不在已知列表（OCR 偶发读错，或者游戏版本加了新的分母）：隔 1 秒重读 1 次，两次读到同一个分母就当真分母用；
+        # 两次不一样的，只跳过那一个点位，别的点位照刷（用户 11-30 08:27：第一优先是正常运行）。
+        def odd_of(boxes):
+            return {m.group(2) for b in boxes for m in re.finditer(self.count_re, b.name or "")
+                    if m.group(2) not in denominators}
+        odd_first = odd_of(counts)
+        if odd_first:
+            self.sleep(1)
+            again = self.ocr(0.35, top, 1, 0.96, match=self.count_re)
+            confirmed = odd_first & odd_of(again)
+            if confirmed:
+                self.log_info(f"nightmare nest: 计数的分母 {sorted(confirmed)} 不在已知列表，重读两次一样，当成真分母用")
+                denominators = [*denominators, *sorted(confirmed)]
+                counts = again
         hit_wanted = False
         seen_full = False
         seen_blacklisted = False
@@ -2256,9 +2341,9 @@ def _install_nest():
         if rows is not None and hit_wanted:
             if odd_denoms:
                 shown_denoms = "/".join(denominators)
-                self.log_error(f"nightmare nest: 计数的分母不在已知列表（{shown_denoms}），"
-                               f"多半是 OCR 读错：{odd_denoms}。本轮跳过，"
-                               "但**这不是打满**，请到游戏里核对真实计数", notify=True)
+                self.log_info(f"nightmare nest: 计数的分母不在已知列表（{shown_denoms}），重读两次也不一样，"
+                              f"多半是 OCR 读错：{odd_denoms}。这几个点位这一轮跳过，"
+                              "**这不是打满**")
             elif seen_blacklisted and not seen_full:
                 self.log_info("nightmare nest: 指定点位本轮已拉黑（打完一局计数没涨），"
                               "跳过——**不是打满**")
