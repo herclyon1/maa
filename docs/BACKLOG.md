@@ -23,12 +23,6 @@ Skipped tests are registered here too and may stay at most one week.
 - [ ] **The parameters for Skland's `team/index` (the full strategy list) are not figured out**; it
       answers 「参数错误」. Per-character queries (`team/char-list?charId=`) are enough; the full list
       would be a bonus.
-- [ ] **The AUTO-MAS queue does not advance:** after MaaEnd exits on its own the queue stalls,
-      `Run.RunTimeLimit=40` did not trigger a retry, and `Game.CloseOnFinish=True` did not close the
-      game.
-- [ ] **`ARK_LLM_*` (DeepSeek) reports that the model is unavailable.** The daily report falls back to
-      the structured layout and loses its one-sentence summary; nothing else is affected. Restoring it
-      needs a working key.
 - [ ] **Upstream progress on MaaEnd's two broken tasks (checked 2026-09-03):**
       * 应急理智加强剂: inside the `all_of` of the node `AutoUseSpMedicationQuickUse`, the inline OCR
         criterion hangs `type` / `param` at the top level of the node, which the framework does not
@@ -48,6 +42,9 @@ Skipped tests are registered here too and may stay at most one week.
 
 ## Decided, do not re-open
 
+- **The daily report has no model-written sentence.** Retired by the user 2026-08-30 as too costly (66711d4f),
+  code deleted 2026-10-13 (40cc3192); the user confirmed 2026-12-01 08:38 that it stays cut (「直接砍掉就行了」).
+  `ARK_LLM_*` only feeds the failure alert's diagnosis line and `ark_relay check`.
 - **The git history of this public repo still contains a person's real name and how that machine is
   logged into.** Closed 2026-09-08 by the user: 「git 历史里那个真名和登录方式不管」. The working tree
   stays clean and `lint-repo.sh` keeps watching it; do not propose rewriting history again.
