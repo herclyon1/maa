@@ -1952,7 +1952,7 @@ def _part_maaend_no_d3d11_alarm():
     (MAAEND / "debug").mkdir(parents=True)
     (TMP / "history").mkdir()
     os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_MAAEND_DIR=str(MAAEND),
-                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
     RELAY = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(RELAY))
@@ -2498,7 +2498,7 @@ def _part_maaend_update_after_done():
     (MAAEND / "debug").mkdir(parents=True)
     (TMP / "history").mkdir()
     os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_MAAEND_DIR=str(MAAEND),
-                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
 
     from ark_relay.features import collect_retry
@@ -2779,7 +2779,7 @@ def _part_maaend_update_record():
     (MAAEND / "debug").mkdir(parents=True)
     os.environ.update(ARK_HISTORY_DIR=str(HISTORY), ARK_AUTOMAS_DIR=str(AUTOMAS),
                       ARK_MAAEND_DIR=str(MAAEND), ARK_STATE_DIR=str(TMP / "state"),
-                      SERVERCHAN_KEY="", ARK_LLM_KEY="", WECOM_CORPID="", WECOM_SECRET="",
+                      SERVERCHAN_KEY="", WECOM_CORPID="", WECOM_SECRET="",
                       WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
 
     from ark_relay.core import collector
@@ -2984,7 +2984,7 @@ def _part_maaend_update_restart():
     (MAAEND / "debug").mkdir(parents=True)
     os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_AUTOMAS_DIR=str(AUTOMAS),
                       ARK_MAAEND_DIR=str(MAAEND), ARK_STATE_DIR=str(TMP / "state"),
-                      SERVERCHAN_KEY="", ARK_LLM_KEY="", WECOM_CORPID="", WECOM_SECRET="",
+                      SERVERCHAN_KEY="", WECOM_CORPID="", WECOM_SECRET="",
                       WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
 
     from ark_relay.features import collect_retry
@@ -3197,7 +3197,7 @@ def _part_maaend_update_restart_never_final():  # noqa: C901
     (MAAEND / "debug").mkdir(parents=True)
     (TMP / "history").mkdir()
     os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_MAAEND_DIR=str(MAAEND),
-                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
 
     from ark_relay.features import collect_retry
@@ -3400,7 +3400,7 @@ def _part_maaend_watchdog_onepush():
     import os
 
     TMP = tmpdir()
-    os.environ.update(ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+    os.environ.update(ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
 
     from ark_relay.core import texts
@@ -3833,7 +3833,7 @@ essence is owned, switch to filler mode (刷垫子) by itself.
     HIST = TMP / "history"
     HIST.mkdir()
     os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS),
-                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
 
     from ark_relay.core import engine as eng_mod

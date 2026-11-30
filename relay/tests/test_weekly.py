@@ -186,7 +186,7 @@ def _part_annihilation_not_healed_by_routine():
 
 
     TMP = tmpdir()
-    os.environ.update(ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+    os.environ.update(ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -650,7 +650,7 @@ def _part_annihilation_skipped_checked_on_skland():
     import os
     from datetime import datetime, timedelta
 
-    os.environ.update(ARK_STATE_DIR=str(tmpdir() / "state"), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+    os.environ.update(ARK_STATE_DIR=str(tmpdir() / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from ark_relay.features import collector_maa
@@ -751,7 +751,7 @@ def _part_annihilation_day_rechecked():
     import os
     from datetime import datetime, timedelta
 
-    os.environ.update(ARK_STATE_DIR=str(tmpdir() / "state"), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+    os.environ.update(ARK_STATE_DIR=str(tmpdir() / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from ark_relay.features import handle

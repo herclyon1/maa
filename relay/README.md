@@ -29,7 +29,6 @@ Shared parts live in `ark_relay/core/`, feature modules live flat in `ark_relay/
 | `config.py` | 环境变量与路径配置读取、原子落盘工具、队列名归一 |
 | `statestore.py` | 唯一状态档案（SQLite WAL 主库 + `state/state.json` 三方镜像防回滚，支持只读校验）、`relay.log` 大小轮转与跨卷读取、每日技术日志 `tech/<day>.md` |
 | `ledger.py` | 运行账本（`State`）、各游戏记录行转换、失败消息与日报正文拼装 |
-| `summary.py` | 摘要文案整理（含可选补充行） |
 | `collector.py` | 扫描 AUTO-MAS 的 `history` 目录、汇总各游戏日志解析器与 HTTP 读取辅助 |
 | `engine.py` | 核心轮次推进：记账、阶段播报、日报时点、自动关机与延迟更新衔接 |
 | `mastercfg.py` | AUTO-MAS 配置契约核对（含 v5.8 YAML 读取）与 MaaEnd / MAA / OK-WW 母本安全读写 |
@@ -176,15 +175,13 @@ code runs on.
 
 Rule 4 is not fastidiousness - see [OPERATIONS.md](../docs/OPERATIONS.md), "Schedule".
 
-## Where the model's authority ends
+## No model in the loop
 
-The LLM call in `summary.py` **only chooses words**. Whether a run failed, which
-task failed, the stage, the drops, the sanity numbers, whether something is
-overdue - all of that is decided by ordinary Python in `ledger.py` before the model
-is asked anything.
-
-An unreachable model, a timeout, or no key at all costs one sentence of prose.
-The structured content is sent regardless.
+The relay calls no language model. Whether a run failed, which task failed, the
+stage, the drops, the sanity numbers, whether something is overdue - all of it is
+decided by ordinary Python in `ledger.py`, and the alert and the daily report carry
+exactly that. The model-written daily report went 2026-10-13; the failure alert's
+model diagnosis and `ARK_LLM_*` went 2026-12-01 (the user: no model calls).
 
 ## Verified against real records
 

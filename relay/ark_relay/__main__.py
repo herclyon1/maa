@@ -403,12 +403,6 @@ def cmd_check(cfg: Config) -> int:
           f"（ARK_REPORT_BEFORE_SHUTDOWN，临时查看没送出去时的补发）")
     n = Notifier(cfg)
     print(f"推送渠道      {'、'.join(n.channels) or '(无)'}")
-    if cfg.llm_key:
-        from ark_relay.core import summary  # noqa: PLC0415
-        ok, detail = summary.check(cfg)
-        print(f"措辞模型      {'✅' if ok else '✗'} {detail}")
-    else:
-        print("措辞模型      (未配置，将只发固定格式的内容——不影响告警和日报)")
     for w in cfg.warnings():
         print(f"  ⚠️ {w}")
     problems = cfg.validate()

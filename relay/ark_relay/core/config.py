@@ -300,12 +300,6 @@ class Config:
     alert_push_url: str = field(
         default_factory=lambda: _env("ARK_ALERT_PUSH_URL", "http://100.110.87.36:8931/alert"))
 
-    # 可选措辞润色模型配置（仅用于文字润色，绝不参与故障判定；全部显式经环境变量配置，不写死任何废弃第三方模型）
-    llm_provider: str = field(default_factory=lambda: _env("ARK_LLM_PROVIDER", "openai"))
-    llm_base_url: str = field(default_factory=lambda: _env("ARK_LLM_BASE_URL"))
-    llm_key: str = field(default_factory=lambda: _env("ARK_LLM_KEY"))
-    llm_model: str = field(default_factory=lambda: _env("ARK_LLM_MODEL"))
-
     # Take over shutdown from AUTO-MAS: AUTO-MAS's own AfterAccomplish powers the
     # box off within seconds of a queue finishing, before the daily report is
     # sent. With this on, AUTO-MAS's AfterAccomplish is set to NoAction and the

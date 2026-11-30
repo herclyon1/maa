@@ -272,7 +272,7 @@ def _check_pending_verifications() -> str | None:
         spec.loader.exec_module(mod)
         now_override = os.environ.get("ARK_PENDING_NOW") or None
         rc, report = mod.pre_shutdown_check(pv_path, now_str=now_override)
-    except BaseException as exc:  # noqa: BLE001 - 门禁脚本任何异常（含 SyntaxError/KeyError/SystemExit）一律拒绝，绝不放行
+    except BaseException as exc:  # 门禁脚本任何异常（含 SyntaxError/KeyError/SystemExit）一律拒绝，绝不放行
         if isinstance(exc, KeyboardInterrupt):
             raise
         return f"待验关机门禁执行异常（fail-closed：{type(exc).__name__}）"
@@ -596,7 +596,7 @@ def _safe_main(argv: list[str]) -> int:
         return main(argv)
     except SystemExit:
         raise
-    except BaseException as exc:  # noqa: BLE001
+    except BaseException as exc:
         if isinstance(exc, KeyboardInterrupt):
             raise
         print(f"shutdown_guard 内部异常（fail-closed：{type(exc).__name__}）：{exc}", file=sys.stderr)

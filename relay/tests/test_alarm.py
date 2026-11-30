@@ -54,7 +54,6 @@ def _part_alert_dedup():
     check("failed_tasks 为空不炸", isinstance(E._alert_key(rec3), str), True)
 
     print("\n[OK-WW fails twice on the same step the same day: two alarms]")
-    import os
     from datetime import datetime, timedelta
     from ark_relay.core import engine as eng_mod
     from ark_relay.features import handle
@@ -73,7 +72,6 @@ def _part_alert_dedup():
         def fetch(self, seen):
             return []
 
-    os.environ.setdefault("ARK_LLM_KEY", "")
     cfg = Config()
     cfg.state_dir, cfg.automas_dir, cfg.okww_dir = tmpdir(), None, None
     eng = eng_mod.Engine(cfg, source=Src(), state=State(cfg.state_dir), notifier=Notes())
@@ -108,7 +106,7 @@ nothing is dropped when the group refuses; nothing loops back from the push path
     TMP = tmpdir()
     B = TMP / "b"   # section_2's state dir; the daily-report part at the end reads it too
     os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_AUTOMAS_DIR="",
-                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="",
                       COS_SECRET_ID="", COS_SECRET_KEY="", COS_BUCKET="", COS_REGION="")
     from ark_relay.features import errwatch as alertlog, errwatch, errwatch as known_fixed
@@ -899,7 +897,7 @@ def _part_uptime_alarm():
     os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_AUTOMAS_DIR=str(AUTOMAS),
                       ARK_STATE_DIR=str(TMP / "state"), ARK_SHUTDOWN_AFTER_RUN="1",
                       ARK_SHUTDOWN_MIN_UPTIME="600", ARK_CHECK_TIMES="",
-                      SERVERCHAN_KEY="", ARK_LLM_KEY="", WECOM_CORPID="", WECOM_SECRET="",
+                      SERVERCHAN_KEY="", WECOM_CORPID="", WECOM_SECRET="",
                       WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
 
     from ark_relay.core import engine as eng
@@ -998,7 +996,7 @@ def _part_unresolved():
     from datetime import datetime, timedelta
 
     TMP = tmpdir()
-    os.environ.update(ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+    os.environ.update(ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
     ROOT = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(ROOT))
@@ -1603,7 +1601,7 @@ def _part_alertlog_main():
 
     TMP = tmpdir()
     os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_AUTOMAS_DIR="",
-                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="",
                       COS_SECRET_ID="", COS_SECRET_KEY="", COS_BUCKET="", COS_REGION="")
     # The Mac is in Tokyo; the copy must not care. time.tzset() exists on Unix only
@@ -1843,7 +1841,7 @@ def _part_alertlog_channel():
 
     TMP = tmpdir()
     os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_AUTOMAS_DIR="",
-                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="",
                       COS_SECRET_ID="", COS_SECRET_KEY="", COS_BUCKET="", COS_REGION="",
                       ARK_ALERT_PUSH_URL="")
@@ -2034,7 +2032,7 @@ def _part_macpush():  # noqa: C901
 
     TMP = tmpdir()
     os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_AUTOMAS_DIR="",
-                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="",
                       COS_SECRET_ID="", COS_SECRET_KEY="", COS_BUCKET="", COS_REGION="")
     from ark_relay.features import errwatch as alertlog, macpush
@@ -2349,7 +2347,7 @@ def _part_every_failure_pushed():
     from _parts import tmpdir
 
     TMP = tmpdir()
-    os.environ.update(ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+    os.environ.update(ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
     RELAY = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(RELAY))
@@ -2524,7 +2522,7 @@ def _part_recovered_daily_only():  # noqa: C901
     from _parts import tmpdir
 
     TMP = tmpdir()
-    os.environ.update(ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+    os.environ.update(ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
 
     from ark_relay.features import errwatch, handle
@@ -2847,7 +2845,7 @@ def _part_manual_stop_backfill():
 
     TMP = tmpdir()
     os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_AUTOMAS_DIR="",
-                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
 
     from ark_relay.features import commands
@@ -3061,7 +3059,7 @@ def _part_manual_stop_not_selfheal():
     HIST = TMP / "history"
     HIST.mkdir()
     os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS),
-                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
 
     from ark_relay.features import collect_retry
@@ -3228,7 +3226,7 @@ def _part_notify_routing_main():
 
     TMP = tmpdir()
     os.environ.update(ARK_STATE_DIR=str(TMP), ARK_HISTORY_DIR=str(TMP),
-                      SERVERCHAN_KEY="", WECOM_CORPID="", ARK_LLM_KEY="")
+                      SERVERCHAN_KEY="", WECOM_CORPID="")
     from ark_relay.core.config import Config
     from ark_relay.core.notify import Notifier
 
@@ -3465,8 +3463,7 @@ def _part_notify_channels():  # noqa: C901
 
     TMP = tmpdir()
     os.environ.update(ARK_STATE_DIR=str(TMP), ARK_HISTORY_DIR=str(TMP),
-                      SERVERCHAN_KEY="", WECOM_CORPID="", WECOM_BOT_URL="",
-                      ARK_LLM_KEY="")
+                      SERVERCHAN_KEY="", WECOM_CORPID="", WECOM_BOT_URL="")
     from ark_relay.core import notify
     from ark_relay.core.config import Config
     from ark_relay.core.notify import (
@@ -3849,8 +3846,7 @@ def _part_notify_resilience():
 
     TMP = tmpdir()
     os.environ.update(ARK_STATE_DIR=str(TMP), ARK_HISTORY_DIR=str(TMP),
-                      SERVERCHAN_KEY="", WECOM_CORPID="", WECOM_BOT_URL="",
-                      ARK_LLM_KEY="")
+                      SERVERCHAN_KEY="", WECOM_CORPID="", WECOM_BOT_URL="")
     from ark_relay.core import notify
     from ark_relay.core.config import Config
     from ark_relay.features import errwatch

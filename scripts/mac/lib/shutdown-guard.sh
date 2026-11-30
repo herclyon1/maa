@@ -67,6 +67,7 @@ ark_sg_preflight() {
     if [ "$rc" != 5 ]; then
       echo "${caller}: 关机守卫异常退出（rc=${rc}），按 fail-closed 拒绝执行。" >&2
     fi
+    # shellcheck disable=SC2034  # read by winps.sh / winrun.sh, which source this file
     ARK_SG_SNIPPET=""
     return 5
   fi

@@ -69,7 +69,7 @@ job since the 2026-10-11 switch-over. The launching itself is Windows-only.
         (AUTOMAS / "config" / "ScriptConfig.json").write_text(json.dumps(s), encoding="utf-8")
 
     os.environ.update(ARK_HISTORY_DIR=str(TMP), ARK_AUTOMAS_DIR=str(AUTOMAS),
-                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="", ARK_LLM_KEY="")
+                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="")
     from ark_relay.features import preupdate
     from ark_relay.core.config import SERVER_TZ
 
@@ -5021,7 +5021,7 @@ def _part_mascontract():
 
     from _parts import stagegate_fx; fx = stagegate_fx()
 
-    os.environ.update(SERVERCHAN_KEY="", ARK_LLM_KEY="")
+    os.environ.update(SERVERCHAN_KEY="")
     from ark_relay.core import texts
     from ark_relay.features import commands
     from ark_relay.features import preupdate as P
@@ -5260,7 +5260,7 @@ def _part_masuser_beta3():
 
     from _parts import stagegate_fx; fx = stagegate_fx()
 
-    os.environ.update(SERVERCHAN_KEY="", ARK_LLM_KEY="")
+    os.environ.update(SERVERCHAN_KEY="")
     from ark_relay.core import mastercfg as masuser, plan
     from ark_relay.core.config import SERVER_TZ
     from ark_relay.features import stagegate as sg
@@ -6512,7 +6512,8 @@ def _part_automas_training_first():
             return g["run"]
 
         maa_cfg = Path("ark") / "maa" / "config" / "gui.new.json"
-        names = lambda: [t["Name"] for t in written[-1][1]["Configurations"]["Default"]["TaskQueue"]]
+        def names():
+            return [t["Name"] for t in written[-1][1]["Configurations"]["Default"]["TaskQueue"]]
         ns3["_install"](io)
         check("装上时先不写日志（宿主日志可能还没就绪）", notes, [])
         caller("maa_adapter.tasks.auto_proxy")(maa_cfg, doc(start, infrast))

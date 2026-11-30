@@ -6137,7 +6137,7 @@ def _part_okww_overlay_faults():
     import types
 
     TMP = tmpdir()
-    os.environ.update(ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+    os.environ.update(ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
 
     _stub_win32("win32serviceutil", "win32service", "win32event", "win32api", "win32con", "win32file",
@@ -6342,7 +6342,7 @@ relay next starts a run itself, and is said to the group if it still cannot be d
 
 
     TMP = tmpdir()
-    os.environ.update(ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+    os.environ.update(ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
 
 
@@ -9640,7 +9640,7 @@ def _part_okww_plain_chinese_gate():
         ov.REPORT = real_rep2
 
 
-def _part_okww_obs217():  # noqa: C901
+def _part_okww_obs217():
     """#217 只读观测：走去宝箱途中、调用方按 F 前后各留画面，按完 F 才交给截图线程存盘；上游行为一步不改。"""
     import types
 

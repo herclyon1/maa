@@ -92,8 +92,6 @@ def _part_texts_gate_main():  # noqa: C901
     vague_hits = []
     _scanned_literals = 0
     for f in sorted([p for p in (ROOT / "ark_relay").rglob("*.py") if not {"okww_files", "machinechecks", "machinechecks.py"} & set(p.parts)]) + [ROOT / "service.py", ROOT / "boot_stages.py"]:
-        if f.name == "summary.py":
-            continue                            # the model prompt, abandoned path; not a notification
         for ln, val in _user_facing_literals(f):
             _scanned_literals += 1
             if f.name == "texts.py" and (val in texts.VAGUE or val in texts.JARGON):
@@ -3718,14 +3716,21 @@ def _part_daily_techlog():
 
 
 def _part_no_model_daily_report():
-    """The model-written daily report is gone; the template is the only path."""
+    """No model call anywhere: the model-written daily report went 10-13, the failure
+    alert's model diagnosis and ARK_LLM_* went 12-01 (user: 「每次调用那个 AI的话，说实话没必要」)."""
+    import importlib.util
     import inspect
 
-    from ark_relay.core import summary
-    from ark_relay.features import report
+    from ark_relay.core.config import Config
+    from ark_relay.features import handle, report
 
-    for label, ok in (("summary.daily_report removed", not hasattr(summary, "daily_report")),
-                      ("_compose_daily has no model branch", "日报由模型撰写" not in inspect.getsource(report._compose_daily))):
+    root = Path(__file__).resolve().parents[1]
+    src = "".join(p.read_text(encoding="utf-8") for p in (root / "ark_relay").rglob("*.py"))
+    for label, ok in (("ark_relay.core.summary is gone", importlib.util.find_spec("ark_relay.core.summary") is None),
+                      ("_compose_daily has no model branch", "日报由模型撰写" not in inspect.getsource(report._compose_daily)),
+                      ("_diagnosis asks no model", "diagnose" not in inspect.getsource(handle._diagnosis)),
+                      ("Config has no llm_* fields", not [f for f in Config.__dataclass_fields__ if f.startswith("llm_")]),
+                      ("no relay code reads ARK_LLM_*", "ARK_LLM_" not in src)):
         print(("  ✓ " if ok else "  ✗ ") + label)
         if not ok:
             fails.append(label)
@@ -4012,7 +4017,7 @@ def _part_report_due():
 
     # ============================================== 结构化模板
     print("\n[日报只走结构化模板（模型撰写 08-30 废弃、已删），这是正常路径不是故障]")
-    check("模型撰写那条路已删", hasattr(__import__("ark_relay.core.summary", fromlist=["x"]), "daily_report"), False)
+    check("模型撰写那条路已删", __import__("importlib.util").util.find_spec("ark_relay.core.summary"), None)
     GRAB.records.clear()
     e = make({TODAY: [entry(TODAY)]})
     title, body = e._compose_daily(TODAY, e.state.read_ledger(TODAY))
@@ -4098,116 +4103,6 @@ def _part_report_due():
         "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
     report._maybe_interim_report(e, at(TODAY, "15:00"))
     check("窗口外的真跑照常报", len(e.notifier.sent), 1)
-
-
-def _part_llm_breaker():
-    """The wording model is a garnish, but a dead endpoint is not free: each attempt
-can cost the full 60 s timeout, inside the path that must finish before the
-machine may power off. After a failure it rests summary.REST_S, then is asked again
-(audit 11-08 B-D7: until then one failure closed it for the whole process); the group
-hears of it once per process.
-    """
-    import logging
-    import time
-
-    from ark_relay.core import summary
-
-
-    class Cfg:
-        llm_key = "sk-test"
-        llm_provider = "openai"
-        llm_model = "deepseek-chat"
-        llm_base_url = "https://api.deepseek.com"
-
-    calls = []
-    def slow_and_broken(*a, **kw):
-        calls.append(1)
-        time.sleep(0.05)                      # stand-in for a 60 s timeout
-        raise OSError("connection refused")
-
-    summary.urllib.request.urlopen = slow_and_broken
-    summary._endpoint_dead = None
-    NOW = [1000.0]
-    summary._clock = lambda: NOW[0]
-
-
-    class Levels(logging.Handler):
-        def __init__(self):
-            super().__init__(logging.DEBUG)
-            self.levels = []
-
-        def emit(self, record):
-            self.levels.append(record.levelname)
-
-
-    levels = Levels()
-    summary.log.addHandler(levels)
-    summary.log.setLevel(logging.DEBUG)
-    summary.log.propagate = False
-
-    print("[first call tries, and fails]")
-    check("returns nothing", summary._ask(Cfg(), "hi"), "")
-    check("did attempt", len(calls), 1)
-
-    print("\n[every later call in this process is free]")
-    t0 = time.monotonic()
-    for _ in range(20):
-        summary._ask(Cfg(), "hi")
-    elapsed = time.monotonic() - t0
-    check("no further attempts", len(calls), 1)
-    check("cost ~nothing", elapsed < 0.05, True)
-    check("one WARNING (the group hears of it)", levels.levels, ["WARNING"])
-
-    print("\n[after the rest it is asked again; failing again is INFO, not a second push]")
-    NOW[0] += summary.REST_S - 1
-    summary._ask(Cfg(), "hi")
-    check("just before the rest ends: still skipped", len(calls), 1)
-    NOW[0] += 2
-    summary._ask(Cfg(), "hi")
-    check("after the rest: asked again", len(calls), 2)
-    check("……that failure is INFO", levels.levels, ["WARNING", "INFO"])
-
-
-    class Resp:
-        def read(self):
-            return '{"choices": [{"message": {"content": "好"}}]}'.encode("utf-8")
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-
-    summary.urllib.request.urlopen = lambda *a, **kw: calls.append(1) or Resp()
-    NOW[0] += summary.REST_S
-    check("back: the answer is used", summary._ask(Cfg(), "hi"), "好")
-    check("……and the next call is not held back", (summary._endpoint_dead, summary._ask(Cfg(), "hi")), (None, "好"))
-    summary.urllib.request.urlopen = slow_and_broken
-    summary._endpoint_dead = NOW[0]          # dead again, resting
-    calls[:] = [1]
-
-    print("\n[the report still renders without it]")
-    entry = {"run_id": "x", "script": "MAA", "user": "arknights",
-             "started": "2026-08-21T21:30:00+08:00",
-             "finished": "2026-08-21T22:15:00+08:00", "ok": True}
-    check("diagnose returns empty, caller falls back",
-          summary.diagnose(Cfg(), entry["script"], ["x"], "log tail"), "")
-
-    print("\n[an explicit check must really ask again]")
-    try:
-        summary.check(Cfg())
-    except Exception:  # noqa: BLE001
-        pass
-    check("breaker was reset by check()", len(calls), 2)
-
-    print("\n[no key at all: never attempts]")
-    class NoKey(Cfg):
-        llm_key = ""
-    summary._endpoint_dead = None
-    before = len(calls)
-    check("returns nothing", summary._ask(NoKey(), "hi"), "")
-    check("no attempt", len(calls), before)
 
 
 def _part_scoreboard_main():
@@ -5148,7 +5043,7 @@ def _part_config_skip():
     HIST.mkdir()
     os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS),
                       ARK_STATE_DIR=str(TMP / "state"), ARK_SHUTDOWN_AFTER_RUN="1",
-                      ARK_SHUTDOWN_MIN_UPTIME="600", SERVERCHAN_KEY="", ARK_LLM_KEY="",
+                      ARK_SHUTDOWN_MIN_UPTIME="600", SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
 
     from ark_relay.core import engine as eng
@@ -5719,7 +5614,7 @@ def _part_engine_pending():  # noqa: C901
     HIST = TMP / "history"
     HIST.mkdir()
     os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS),
-                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
 
     from ark_relay.core import engine as eng
@@ -6613,7 +6508,7 @@ def _part_tick_isolation():
     (AUTOMAS / "config" / "QueueConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
     (AUTOMAS / "config" / "ScriptConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
     os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS),
-                      ARK_STATE_DIR=str(STATE), SERVERCHAN_KEY="", ARK_LLM_KEY="")
+                      ARK_STATE_DIR=str(STATE), SERVERCHAN_KEY="")
 
     from ark_relay.core import engine as eng
     from ark_relay.core.config import Config
@@ -6851,4 +6746,4 @@ def _part_flush_unsent_persist():
 
 
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_texts_gate_main, _part_texts_wording, _part_texts_structured_faults, _part_texts_plain_strict, _part_user_switches, _part_mute_verdicts, _part_daily_format, _part_daily_partial_failure, _part_daily_range_prefix, _part_daily_techlog, _part_no_model_daily_report, _part_report_due, _part_llm_breaker, _part_scoreboard_main, _part_scoreboard_log_time, _part_scoreboard_test_window, _part_ledger_bad_times, _part_ledger_guard, _part_ledger_incomplete, _part_ledger_once_per_run, _part_ledger_rewrite_race, _part_ledger_scoreboard_started, _part_ledger_truth, _part_relay_log_rotation, _part_relay_poweroff_live, _part_record_names, _part_config_no_bot, _part_config_skip, _part_config_warn_once, _part_config_writers, _part_dotenv_hash, _part_engine_pending, _part_loop_parts, _part_netretry, _part_tick_isolation, _part_yesterday_report_midnight_wait, _part_flush_unsent_persist]))
+    sys.exit(run_parts([_part_texts_gate_main, _part_texts_wording, _part_texts_structured_faults, _part_texts_plain_strict, _part_user_switches, _part_mute_verdicts, _part_daily_format, _part_daily_partial_failure, _part_daily_range_prefix, _part_daily_techlog, _part_no_model_daily_report, _part_report_due, _part_scoreboard_main, _part_scoreboard_log_time, _part_scoreboard_test_window, _part_ledger_bad_times, _part_ledger_guard, _part_ledger_incomplete, _part_ledger_once_per_run, _part_ledger_rewrite_race, _part_ledger_scoreboard_started, _part_ledger_truth, _part_relay_log_rotation, _part_relay_poweroff_live, _part_record_names, _part_config_no_bot, _part_config_skip, _part_config_warn_once, _part_config_writers, _part_dotenv_hash, _part_engine_pending, _part_loop_parts, _part_netretry, _part_tick_isolation, _part_yesterday_report_midnight_wait, _part_flush_unsent_persist]))

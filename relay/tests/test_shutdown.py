@@ -70,7 +70,7 @@ def _part_shutdown_main():
 
     os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS),
                       ARK_STATE_DIR=str(STATE), ARK_SHUTDOWN_AFTER_RUN="1",
-                      ARK_SHUTDOWN_MIN_UPTIME="600", SERVERCHAN_KEY="", ARK_LLM_KEY="")
+                      ARK_SHUTDOWN_MIN_UPTIME="600", SERVERCHAN_KEY="")
 
     from ark_relay.core.config import Config, SERVER_TZ
     from ark_relay.core.ledger import State
@@ -533,7 +533,7 @@ def _part_shutdown_after_restart():
     (AUTOMAS / "config" / "ScriptConfig.json").write_text(json.dumps(scripts), encoding="utf-8")
     os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_AUTOMAS_DIR=str(AUTOMAS),
                       ARK_STATE_DIR=str(STATE), ARK_SHUTDOWN_AFTER_RUN="1",
-                      ARK_SHUTDOWN_MIN_UPTIME="600", SERVERCHAN_KEY="", ARK_LLM_KEY="",
+                      ARK_SHUTDOWN_MIN_UPTIME="600", SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
 
     from ark_relay.core import engine as eng
@@ -877,7 +877,7 @@ def _part_shutdown_held_past_shift():
     (AUTOMAS / "config" / "ScriptConfig.json").write_text(json.dumps(scripts), encoding="utf-8")
     os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_AUTOMAS_DIR=str(AUTOMAS),
                       ARK_STATE_DIR=str(STATE), ARK_SHUTDOWN_AFTER_RUN="1",
-                      ARK_SHUTDOWN_MIN_UPTIME="600", SERVERCHAN_KEY="", ARK_LLM_KEY="",
+                      ARK_SHUTDOWN_MIN_UPTIME="600", SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
 
     from ark_relay.core import engine as eng
@@ -1507,7 +1507,7 @@ def _part_shutdown_stale_shift():
     (AUTOMAS / "config" / "ScriptConfig.json").write_text(json.dumps(scripts), encoding="utf-8")
     os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_AUTOMAS_DIR=str(AUTOMAS),
                       ARK_STATE_DIR=str(STATE), ARK_SHUTDOWN_AFTER_RUN="1",
-                      ARK_SHUTDOWN_MIN_UPTIME="600", SERVERCHAN_KEY="", ARK_LLM_KEY="",
+                      ARK_SHUTDOWN_MIN_UPTIME="600", SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
 
     from ark_relay.core import engine as eng
@@ -1647,7 +1647,7 @@ def _part_shutdown_whitelist():
     (AUTOMAS / "config" / "ScriptConfig.json").write_text(json.dumps(scripts), encoding="utf-8")
     os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_AUTOMAS_DIR=str(AUTOMAS),
                       ARK_STATE_DIR=str(STATE), ARK_SHUTDOWN_AFTER_RUN="1",
-                      ARK_SHUTDOWN_MIN_UPTIME="600", SERVERCHAN_KEY="", ARK_LLM_KEY="",
+                      ARK_SHUTDOWN_MIN_UPTIME="600", SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
 
     from ark_relay.core import engine as eng
@@ -2558,7 +2558,7 @@ def _part_skip_receipts():
     print("\n[e] 引擎：跳过这一步有新消息就把状态推给手机页，同一句不重复推")
     TMP = tmpdir()
     os.environ.update(ARK_HISTORY_DIR=str(TMP / "h"), ARK_AUTOMAS_DIR="",
-                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
     from ark_relay.core import engine as eng_mod
     from ark_relay.core.config import Config
@@ -2627,7 +2627,7 @@ def _part_skip_sat_out():
         encoding="utf-8")
 
     os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS),
-                      ARK_STATE_DIR=str(STATE), SERVERCHAN_KEY="", ARK_LLM_KEY="")
+                      ARK_STATE_DIR=str(STATE), SERVERCHAN_KEY="")
 
     from ark_relay.core.config import Config, SERVER_TZ
     from ark_relay.core.ledger import State
@@ -3238,7 +3238,7 @@ def _part_state_unread():
     (TMP / "history").mkdir()
     os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_AUTOMAS_DIR=str(AUTOMAS),
                       ARK_STATE_DIR=str(TMP / "state"),
-                      SERVERCHAN_KEY="", ARK_LLM_KEY="", WECOM_CORPID="", WECOM_SECRET="",
+                      SERVERCHAN_KEY="", WECOM_CORPID="", WECOM_SECRET="",
                       WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
     sys.path.insert(0, str(HERE.parent))
 

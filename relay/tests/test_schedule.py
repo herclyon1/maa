@@ -151,7 +151,7 @@ def _part_stagegate_main():
 
     from _parts import stagegate_fx; fx = stagegate_fx()
 
-    os.environ.update(SERVERCHAN_KEY="", ARK_LLM_KEY="")
+    os.environ.update(SERVERCHAN_KEY="")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from ark_relay.features import stagegate as sg
     from ark_relay.core import texts
@@ -431,7 +431,7 @@ are not looked at, and a pull never takes MAA from a user whose stage is reachab
 
     from _parts import stagegate_fx; fx = stagegate_fx()
 
-    os.environ.update(SERVERCHAN_KEY="", ARK_LLM_KEY="")
+    os.environ.update(SERVERCHAN_KEY="")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from ark_relay.core import texts
     from ark_relay.core.config import SERVER_TZ
@@ -512,7 +512,7 @@ def _part_stage_set_refused():
     AFTERNOON = fx.maa_dir(TMP / "maa-afternoon", yw=fx.YW_AFTERNOON)
     AUTOMAS = fx.automas_dir(TMP / "AUTO-MAS", stage="1-7")
     os.environ.update(ARK_STATE_DIR=str(TMP / "state"), ARK_AUTOMAS_DIR=str(AUTOMAS), ARK_MAA_DIR=str(MORNING),
-                      SERVERCHAN_KEY="", ARK_LLM_KEY="")
+                      SERVERCHAN_KEY="")
     from ark_relay.features import phone as phone_channel
     from ark_relay.features import commands, phone as inbox
     from ark_relay.core import texts
@@ -619,7 +619,7 @@ for the missed-run checks and the shutdown decision.
     HIST = TMP / "history"
     HIST.mkdir()
     os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS), ARK_STATE_DIR=str(STATE),
-                      ARK_MAA_DIR=str(MORNING), SERVERCHAN_KEY="", ARK_LLM_KEY="")
+                      ARK_MAA_DIR=str(MORNING), SERVERCHAN_KEY="")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from ark_relay.features import commands
     from ark_relay.core.config import Config, SERVER_TZ
@@ -890,7 +890,7 @@ def _part_plan_queue_weekdays():
     STATE = TMP / "state"; STATE.mkdir()
     HIST = TMP / "history"; HIST.mkdir()
     os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS),
-                      ARK_STATE_DIR=str(STATE), SERVERCHAN_KEY="", ARK_LLM_KEY="")
+                      ARK_STATE_DIR=str(STATE), SERVERCHAN_KEY="")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
     from ark_relay.core import plan
@@ -1973,7 +1973,7 @@ and the daily report's 「明日安排」 listed skipped items).
     STATE = TMP / "state"; STATE.mkdir()
     HIST = TMP / "history"; HIST.mkdir()
     os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS),
-                      ARK_STATE_DIR=str(STATE), SERVERCHAN_KEY="", ARK_LLM_KEY="")
+                      ARK_STATE_DIR=str(STATE), SERVERCHAN_KEY="")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
     from ark_relay.core import plan
@@ -2448,7 +2448,7 @@ whether the relay wakes up at all.
 
     os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_AUTOMAS_DIR=str(AUTOMAS),
                       ARK_STATE_DIR=str(TMP / "state"),
-                      SERVERCHAN_KEY="", ARK_LLM_KEY="", WECOM_CORPID="", WECOM_SECRET="",
+                      SERVERCHAN_KEY="", WECOM_CORPID="", WECOM_SECRET="",
                       WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
     (TMP / "history").mkdir(exist_ok=True)
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -2977,7 +2977,7 @@ OK-WW overlay step.
     from datetime import datetime, timedelta
 
     TMP = tmpdir()
-    os.environ.update(ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+    os.environ.update(ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -3046,7 +3046,7 @@ def _part_runwatch_main():
     HIST = TMP / "history"
     HIST.mkdir()
     os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS),
-                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -3761,7 +3761,7 @@ when the machine simply was not awake for it.
         encoding="utf-8")
 
     os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS),
-                      ARK_STATE_DIR=str(STATE), SERVERCHAN_KEY="", ARK_LLM_KEY="")
+                      ARK_STATE_DIR=str(STATE), SERVERCHAN_KEY="")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
     from ark_relay.core.config import Config, SERVER_TZ
@@ -3965,7 +3965,7 @@ def _part_missed_weekdays():
     STATE = TMP / "state"; STATE.mkdir()
     HIST = TMP / "history"; HIST.mkdir()
     os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS),
-                      ARK_STATE_DIR=str(STATE), SERVERCHAN_KEY="", ARK_LLM_KEY="")
+                      ARK_STATE_DIR=str(STATE), SERVERCHAN_KEY="")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
     from ark_relay.core import texts
@@ -4318,7 +4318,7 @@ def _part_runwatch_queue_task_terminal_ahead():
     HIST = TMP / "history"
     HIST.mkdir()
     os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS),
-                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -4560,7 +4560,7 @@ def _part_stagegate_weekdays():
     from _parts import stagegate_fx
     fx = stagegate_fx()
 
-    os.environ.update(SERVERCHAN_KEY="", ARK_LLM_KEY="")
+    os.environ.update(SERVERCHAN_KEY="")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from ark_relay.core import texts
     from ark_relay.core.config import SERVER_TZ

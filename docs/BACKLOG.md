@@ -42,9 +42,11 @@ Skipped tests are registered here too and may stay at most one week.
 
 ## Decided, do not re-open
 
-- **The daily report has no model-written sentence.** Retired by the user 2026-08-30 as too costly (66711d4f),
-  code deleted 2026-10-13 (40cc3192); the user confirmed 2026-12-01 08:38 that it stays cut (「直接砍掉就行了」).
-  `ARK_LLM_*` only feeds the failure alert's diagnosis line and `ark_relay check`.
+- **The relay calls no language model.** The daily report's model sentence was retired 2026-08-30 as
+  too costly (66711d4f) and deleted 2026-10-13 (40cc3192); on 2026-12-01 08:38 the user cut model calls
+  as such (「每次调用那个 AI的话，说实话没必要，反正报错了你们会修」), so the failure alert's model
+  diagnosis, `ark_relay check`'s 「措辞模型」 line, `summary.py` and every `ARK_LLM_*` setting went too.
+  Alerts carry only the causes the relay works out itself. Do not add a model call back.
 - **The git history of this public repo still contains a person's real name and how that machine is
   logged into.** Closed 2026-09-08 by the user: 「git 历史里那个真名和登录方式不管」. The working tree
   stays clean and `lint-repo.sh` keeps watching it; do not propose rewriting history again.

@@ -171,8 +171,7 @@ def _part_g1_d1010_shutdown():
         ARK_SHUTDOWN_AFTER_RUN="1",
         ARK_SHUTDOWN_MIN_UPTIME="600",
         SERVERCHAN_KEY="",
-        ARK_LLM_KEY="",
-    )
+        )
     cfg = Config()
     e = eng_mod.Engine(cfg, source=None, state=State(cfg.state_dir), notifier=Notifier(cfg))
     e._scripts_running = lambda: False
@@ -776,7 +775,7 @@ def _g2_hardening_checks(root: Path) -> None:
         os.environ.update(
             ARK_HISTORY_DIR=str(tmp / "history"), ARK_AUTOMAS_DIR=str(automas),
             ARK_STATE_DIR=str(state_dir), ARK_SHUTDOWN_AFTER_RUN="1",
-            ARK_SHUTDOWN_MIN_UPTIME="600", SERVERCHAN_KEY="", ARK_LLM_KEY="",
+            ARK_SHUTDOWN_MIN_UPTIME="600", SERVERCHAN_KEY="",
         )
         (tmp / "history").mkdir()
         cfg = Config()

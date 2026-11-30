@@ -444,9 +444,6 @@ no `.env.example`.
 | `KUROBBS_DID` | optional 库街区 device id (`did` / `devCode`) for read-only domestic WuWa widget cross-check (`api.kurobbs.com`); empty falls back cleanly to OK-WW logs |
 | `KUROBBS_TOKEN` | optional 库街区 auth token paired with `KUROBBS_DID` for read-only WuWa activity/waveplates verification; empty disables the widget query with zero error |
 | `WECOM_TOUSER` | who WeCom pushes to, default `@all`. The self-built app channel is unusable because of 60020 ([BACKLOG.md](BACKLOG.md)) |
-| `ARK_LLM_KEY` | optional model key for the two or three plain-language sentences a failure alert adds about a cause the relay does not already know (`summary.diagnose`, from `handle._diagnosis`), and for the 「措辞模型」 line of `ark_relay check`. The daily report never calls a model (retired by the user 2026-08-30, code deleted 2026-10-13, confirmed 2026-12-01). **Leaving it unset raises no error**, the alert just goes without that line |
-| `ARK_LLM_BASE_URL` | OpenAI-compatible model endpoint URL (empty by default; must be set explicitly alongside `ARK_LLM_KEY` and `ARK_LLM_MODEL`) |
-| `ARK_LLM_MODEL` | the model name (empty by default; no built-in third-party default) |
 | `ARK_MAS_PORT` | AUTO-MAS backend port, default `36163`. The pre-update asks it over HTTP on localhost rather than launching anything. |
 | `ARK_STATE_DIR` | relay state, default `./ark-state` |
 | `ARK_HOME` | the installed relay's data folder (`.env`, state, `relay.log`), default `C:\ProgramData\ark-relay` (`relay/pkg_layout.py` `data_root()`). `relay/app_main.py` sets it to that folder when unset, before anything loads; the watchdog (`packaging/watchdog/ark_watchdog.py`) reads it too. Set it only to move the data folder |
@@ -467,7 +464,6 @@ no `.env.example`.
 | `WECOM_BOT_URL` | WeCom group bot webhook - no trusted-IP list, better fit for a dial-up home line |
 | `COS_SECRET_ID` / `COS_SECRET_KEY` / `COS_BUCKET` / `COS_REGION` | Tencent Cloud COS for evidence bundles and phone state/commands. All four or none; bucket in the `name-appid` form, region like `ap-shanghai`. Absent: evidence goes out as WeCom file messages (app, then group robot) |
 | `ARK_ALERT_PUSH_URL` | where each delivered group alarm is also POSTed as JSON (the same row as COS `alerts/`; `macpush.py`), default `http://100.110.87.36:8931/alert` (the Mac's Tailscale address, acceptance port). Empty turns it off. 3 s timeout; what the Mac does not take waits in `state/mac-push-queue.json` for the next alarm or the next boot |
-| `ARK_LLM_PROVIDER` / `_BASE_URL` / `_KEY` / `_MODEL` | prose only (the failure alert's diagnosis line); the alert is complete without it, and the daily report never uses it |
 
 The following are not on the game machine; they are used by the Mac-side scripts and by
 GitHub Actions:

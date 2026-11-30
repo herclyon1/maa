@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 from datetime import datetime, timedelta
 from ark_relay.core.config import SERVER_TZ, RunRecord, atomic_write_text, EVENING, MORNING
-from ark_relay.core import texts, ledger as core, collector, summary, plan
+from ark_relay.core import texts, ledger as core, plan
 from ark_relay.core.ledger import maaend_unbacked_why, maaend_unverified
 from ark_relay.features import maintenance as efstatus, outcome, collector_maaend, stagegate
 from types import SimpleNamespace
@@ -952,18 +952,14 @@ def _row_started(e: dict) -> datetime | None:
 
 
 def _diagnosis(eng, rec: RunRecord) -> str:
-    """What is known about why `rec` failed: a known cause as it is, the model asked
-    only about the rest."""
-    tail = eng.log_tails.pop(rec.run_id, "") or collector.log_tail(rec)
+    """What is known about why `rec` failed, as the relay already worked it out. No model
+    is asked: the user cut every model call on 12-01 (「每次调用那个 AI的话，说实话没必要，
+    反正报错了你们会修」)."""
+    eng.log_tails.pop(rec.run_id, None)     # the run's tail is done with once it is judged
     causes = (rec.raw or {}).get("maaend_fail_causes") or {}
-    # An unconfirmed cause states what was seen, not why: still ask about it.
-    from ark_relay.features.collector_maaend import CLAIM_UNCONFIRMED  # noqa: PLC0415
-    known = {k: v for k, v in causes.items() if v != CLAIM_UNCONFIRMED}
-    rest = [t for t in rec.failed_tasks if t not in known]
     return "\n".join(x for x in (
         texts.ANNIHILATION_NO_PROXY if (rec.raw or {}).get("annihilation_no_proxy") else "",
         texts.known_cause(causes),
-        summary.diagnose(eng.cfg, rec.script, rest, tail) if rest or not known else "",
     ) if x)
 
 

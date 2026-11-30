@@ -54,7 +54,7 @@ def _part_mc_phone_banners():  # noqa: C901
                   "win32com", "win32com.client"):
         sys.modules.setdefault(_name, _Stub(_name))
 
-    os.environ.update(ARK_STATE_DIR=str(tmpdir()), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+    os.environ.update(ARK_STATE_DIR=str(tmpdir()), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
 
     import boot_stages
@@ -946,7 +946,7 @@ def _part_mc_runs():
     TMP = tmpdir()
     (TMP / "history").mkdir()
     os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_STATE_DIR=str(TMP / "state"),
-                      SERVERCHAN_KEY="", ARK_LLM_KEY="", WECOM_CORPID="", WECOM_SECRET="",
+                      SERVERCHAN_KEY="", WECOM_CORPID="", WECOM_SECRET="",
                       WECOM_BOT_URL="", ARK_PHONE_TOPIC="", ARK_LOG_FILE=str(TMP / "relay.log"))
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -1501,7 +1501,7 @@ def _part_mc_runs_state_read_fails():  # noqa: C901
 
     TMP = tmpdir()
     os.environ.update(ARK_STATE_DIR=str(TMP / "state"), ARK_HISTORY_DIR=str(TMP / "history"),
-                      ARK_AUTOMAS_DIR=str(TMP / "nowhere"), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+                      ARK_AUTOMAS_DIR=str(TMP / "nowhere"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="",
                       ARK_LOG_FILE=str(TMP / "relay.log"))
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))

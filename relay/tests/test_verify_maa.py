@@ -647,7 +647,7 @@ def _part_flush_waits_own_script():
     HIST = TMP / "history"
     HIST.mkdir()
     os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS),
-                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -1969,7 +1969,7 @@ whole message, not its first line.
 
     TMP = tmpdir()
     os.environ.update(ARK_STATE_DIR=str(TMP / "state"), ARK_HISTORY_DIR=str(TMP / "history"),
-                      ARK_AUTOMAS_DIR=str(TMP / "nowhere"), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+                      ARK_AUTOMAS_DIR=str(TMP / "nowhere"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -2418,11 +2418,11 @@ def _part_maa_config_rejected():
     HIST = TMP / "history"
     HIST.mkdir()
     os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS),
-                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-    from ark_relay.core import collector, summary, texts
+    from ark_relay.core import collector, texts
     from ark_relay.features import handle
     from ark_relay.features import makeup
     from ark_relay.core import ledger as core
@@ -2497,7 +2497,6 @@ def _part_maa_config_rejected():
         return e
 
     handle._ship_evidence = lambda eng, rec: ""
-    summary.diagnose = lambda *a, **k: ""
     dispatched = []
     makeup._dispatch = lambda script: (dispatched.append(script), (True, "ok"))[1]
     makeup._kill_game = lambda: None

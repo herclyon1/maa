@@ -1171,7 +1171,7 @@ def _part_evidence_saved_count():
     from datetime import datetime, timedelta
 
     TMP = tmpdir()
-    os.environ.update(ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+    os.environ.update(ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -1248,7 +1248,7 @@ def _part_error_evidence():
     from datetime import datetime, timedelta
 
     TMP = tmpdir()
-    os.environ.update(ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+    os.environ.update(ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -1689,7 +1689,7 @@ def _part_game_evidence():
 
     TMP = tmpdir()
     os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_AUTOMAS_DIR="",
-                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from ark_relay.core import collector, texts
@@ -1879,7 +1879,7 @@ def _part_held_push_keeps_evidence():
     HIST = TMP / "history"
     HIST.mkdir()
     os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS),
-                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="", ARK_LLM_KEY="",
+                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -1961,7 +1961,7 @@ def _part_task_shots():
     (MAAEND / "debug").mkdir(parents=True)
     os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_AUTOMAS_DIR=str(AUTOMAS),
                       ARK_MAAEND_DIR=str(MAAEND), ARK_STATE_DIR=str(TMP / "state"),
-                      SERVERCHAN_KEY="", ARK_LLM_KEY="", WECOM_CORPID="", WECOM_SECRET="",
+                      SERVERCHAN_KEY="", WECOM_CORPID="", WECOM_SECRET="",
                       WECOM_BOT_URL="", ARK_PHONE_TOPIC="", COS_SECRET_ID="", COS_SECRET_KEY="",
                       COS_BUCKET="", COS_REGION="")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -3466,7 +3466,7 @@ def _part_cos_list_delete_and_config_cleanup():
     import urllib.error
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from ark_relay.core import config as cfg_mod, summary
+    from ark_relay.core import config as cfg_mod
     from ark_relay.features import evidence as ev
 
     print("[Cos.authorization 支持 q-url-param-list 签名校验]")
@@ -3556,22 +3556,16 @@ def _part_cos_list_delete_and_config_cleanup():
     finally:
         ev.urllib.request.urlopen = orig_open
 
-    print("\n[Config.cos_diag_bucket 默认值与 DeepSeek 残留彻底清空]")
+    print("\n[Config.cos_diag_bucket 默认值]")
     saved_env = {k: os.environ.pop(k, None) for k in (
-        "ARK_COS_DIAG_BUCKET", "COS_DIAG_BUCKET", "ARK_LLM_BASE_URL", "ARK_LLM_MODEL", "ARK_LLM_KEY")}
+        "ARK_COS_DIAG_BUCKET", "COS_DIAG_BUCKET")}
     try:
         c_def = cfg_mod.Config()
         check("cos_diag_bucket 默认值对齐 ark-diag-1315873325", c_def.cos_diag_bucket, "ark-diag-1315873325")
-        check("Config 默认不再残留 deepseek 地址或模型名", (c_def.llm_base_url, c_def.llm_model), ("", ""))
         os.environ["COS_DIAG_BUCKET"] = "custom-diag-2"
         check("COS_DIAG_BUCKET 生效", cfg_mod.Config().cos_diag_bucket, "custom-diag-2")
         os.environ["ARK_COS_DIAG_BUCKET"] = "custom-diag-1"
         check("ARK_COS_DIAG_BUCKET 优先于 COS_DIAG_BUCKET", cfg_mod.Config().cos_diag_bucket, "custom-diag-1")
-        os.environ["ARK_LLM_KEY"] = "sk-only-key"
-        c_key_only = cfg_mod.Config()
-        check("只配了 ARK_LLM_KEY 未配地址/模型时 summary._ask 安全返回空串", summary._ask(c_key_only, "hi"), "")
-        ok_chk, msg_chk = summary.check(c_key_only)
-        check("summary.check 明确提示缺地址/模型且不崩溃", (ok_chk, "ARK_LLM_BASE_URL" in msg_chk), (False, True))
     finally:
         for k, v in saved_env.items():
             if v is None:
