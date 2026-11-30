@@ -6435,7 +6435,9 @@ def _part_automas_training_first():
           sorted([n.names[0].name for n in tree.body if isinstance(n, ast.Import)]
                  + [n.module for n in tree.body if isinstance(n, ast.ImportFrom)]), ["copy", "sys"])
     ns: dict = {}
-    exec(compile(src.split("\ntry:\n    if TARGET in sys.modules")[0], "zz_automas_training_first.py", "exec"), ns)
+    BOOT = "\ntry:\n    for _m in IO_MODULES:"
+    check("bootstrap marker present", BOOT in src, True)
+    exec(compile(src.split(BOOT)[0], "zz_automas_training_first.py", "exec"), ns)
     check("relay's dedup skips exactly this name", ns["NAME"], mastercfg.TRAINING_FIRST_NAME)
 
     # The 11-29 AUTO-MAS master's Infrast entry, as it reached MAA (D:\ark\maa\config\gui.new.json).
@@ -6477,45 +6479,22 @@ def _part_automas_training_first():
     check("没有 Default 方案：不插不报错", ns["add_training_first"]({"Configurations": {}}), False)
     check("不是字典：不插不报错", ns["add_training_first"]("x"), False)
 
-    print("\n[包在 AutoProxy 的 write_file 上：只改 gui.new.json，照原样写出去；出错也照写]")
+    print("\n[包在 AUTO-MAS 写文件的 io 模块上（v5.7–v5.10 都经它）：只改例行运行写给 MAA config 的 gui.new.json；先攒话、第一次写文件时写进 app.log]")
     import types
-    written = []
-    mod = types.ModuleType("app.task.MAA.AutoProxy")
-    mod.write_file = lambda path, payload, **kw: written.append((Path(path).name, json.loads(json.dumps(payload))))
-    ns["_install"](mod)
-    d = doc(start, infrast)
-    mod.write_file(Path("x") / "gui.new.json", d)
-    check("写出去的 gui.new.json 里有前置任务", [t["Name"] for t in written[-1][1]["Configurations"]["Default"]["TaskQueue"]],
-          ["开始唤醒", "训练室先续练", "基建换班"])
-    mod.write_file(Path("data") / "1" / "Default" / "ConfigFile" / "gui.new.json", doc(start, infrast))
-    check("存档和母本（ConfigFile 下）不插", [t["Name"] for t in written[-1][1]["Configurations"]["Default"]["TaskQueue"]],
-          ["开始唤醒", "基建换班"])
-    mod.write_file(Path("x") / "gui.json", doc(start, infrast))
-    check("gui.json 不动", [t["Name"] for t in written[-1][1]["Configurations"]["Default"]["TaskQueue"]], ["开始唤醒", "基建换班"])
-    ns["_install"](mod)
-    mod.write_file(Path("x") / "gui.new.json", doc(start, infrast))
-    check("装两次也只包一层", [t["Name"] for t in written[-1][1]["Configurations"]["Default"]["TaskQueue"]],
-          ["开始唤醒", "训练室先续练", "基建换班"])
-    ns["add_training_first"] = lambda payload: 1 / 0
-    mod2 = types.ModuleType("m2")
-    mod2.write_file = lambda path, payload, **kw: written.append(("raw", payload))
-    ns["_install"](mod2)
-    mod2.write_file(Path("gui.new.json"), {"a": 1})
-    check("插的时候出错：照原样写", written[-1], ("raw", {"a": 1}))
-
-    print("\n[留话：装上时说一句；没插时说原因（11-30 晚班一行没留，分不清没挂上还是条件不满足，Claude A 要求补）]")
+    import tempfile
     notes = []
     fake_app, fake_utils = types.ModuleType("app"), types.ModuleType("app.utils")
     fake_utils.get_logger = lambda name: types.SimpleNamespace(info=lambda text: notes.append((name, text)))
     fake_app.utils = fake_utils
-    saved = {k: sys.modules.get(k) for k in ("app", "app.utils")}
+    saved = {k: sys.modules.get(k) for k in ("app", "app.utils", "app.utils.common", "app.utils.common.io")}
     sys.modules["app"], sys.modules["app.utils"] = fake_app, fake_utils
     try:
         ns3: dict = {}
-        exec(compile(src.split("\ntry:\n    if TARGET in sys.modules")[0], "zz_automas_training_first.py", "exec"), ns3)
+        exec(compile(src.split(BOOT)[0], "zz_automas_training_first.py", "exec"), ns3)
         why = []
-        d = doc(start, {**infrast, "ContinueTraining": False})
-        check("没开继续专精：不插，原因写明", (ns3["add_training_first"](d, why), why), (False, ["基建任务「基建换班」没开继续专精"]))
+        check("没开继续专精：不插，原因写明",
+              (ns3["add_training_first"](doc(start, {**infrast, "ContinueTraining": False}), why), why),
+              (False, ["基建任务「基建换班」没开继续专精"]))
         why = []
         ns3["add_training_first"](doc(start, recruit), why)
         check("没有基建任务：原因写明", why, ["任务队列里没有基建任务"])
@@ -6523,29 +6502,96 @@ def _part_automas_training_first():
         ns3["add_training_first"](doc(start, {**infrast, "IsEnable": False}, {**infrast, "Name": "基建二", "Mode": "Custom"}), why)
         check("两个基建都不行：两条原因都写", why, ["基建任务「基建换班」没开；基建任务「基建二」不是常规模式（Custom）"])
         check("不传 why 照旧只回真假", ns3["add_training_first"](doc(start, infrast)), True)
-        mod3 = types.ModuleType("m3")
-        mod3.write_file = lambda path, payload, **kw: written.append(("m3", payload))
-        ns3["_install"](mod3)
-        check("装上时说一句", notes[-1], ("训练室先续练", "已挂上：AutoProxy 往 MAA 写 gui.new.json 时，先看要不要在基建换班前插「训练室先续练」"))
-        mod3.write_file(Path("x") / "gui.new.json", doc(start, {**infrast, "RoomList": [{"Room": "Trade"}]}))
-        check("没插时说原因", notes[-1][1], "没插「训练室先续练」：基建任务「基建换班」的房间里没勾训练室")
-        mod3.write_file(Path("x") / "gui.new.json", doc(start, infrast))
-        check("插了时照旧说插了", notes[-1][1].startswith("基建换班前面插了「训练室先续练」"), True)
+        written = []
+        io = types.ModuleType("app.utils.common.io")
+        io.write_file = lambda path, payload, *a, **kw: written.append((str(path), json.loads(json.dumps(payload))))
+
+        def caller(modname):
+            g = {"__name__": modname, "io": io}
+            exec("def run(path, payload):\n    io.write_file(path, payload)\n", g)
+            return g["run"]
+
+        maa_cfg = Path("ark") / "maa" / "config" / "gui.new.json"
+        names = lambda: [t["Name"] for t in written[-1][1]["Configurations"]["Default"]["TaskQueue"]]
+        ns3["_install"](io)
+        check("装上时先不写日志（宿主日志可能还没就绪）", notes, [])
+        caller("maa_adapter.tasks.auto_proxy")(maa_cfg, doc(start, infrast))
+        check("v5.10 插件例行运行：插了", names(), ["开始唤醒", "训练室先续练", "基建换班"])
+        check("第一次写文件时把攒的话一起写出去：先已挂上、再插了",
+              [t[:4] for _, t in notes], ["已挂上：", "基建换班"])
+        check("日志名", {n for n, _ in notes}, {"训练室先续练"})
+        caller("app.task.MAA.AutoProxy")(maa_cfg, doc(start, infrast))
+        check("v5.8/v5.9 AutoProxy（_utils_io.write_file）：插了", names(), ["开始唤醒", "训练室先续练", "基建换班"])
+        bound = io.write_file
+        g = {"__name__": "app.task.MAA.AutoProxy", "write_file": bound}
+        exec("def run(path, payload):\n    write_file(path, payload)\n", g)
+        g["run"](maa_cfg, doc(start, infrast))
+        check("v5.7 AutoProxy（导入时绑了 write_file 这个名字）：插了", names(), ["开始唤醒", "训练室先续练", "基建换班"])
+        caller("maa_adapter.tasks.auto_proxy")(str(maa_cfg), doc(start, infrast))
+        check("路径是字符串也认", names(), ["开始唤醒", "训练室先续练", "基建换班"])
         n = len(notes)
-        mod3.write_file(Path("data") / "Default" / "ConfigFile" / "gui.new.json", doc(start, infrast))
-        mod3.write_file(Path("x") / "gui.json", doc(start, infrast))
-        check("存档、母本、gui.json：不插也不留话", len(notes), n)
-        mod4 = types.ModuleType("m4")
-        ns3["_install"](mod4)
-        check("找不到 write_file：说没挂上", notes[-1][1], "没挂上：AutoProxy 里找不到 write_file，这一趟不会插「训练室先续练」")
-        ns3["_install"](mod3)
-        check("装两次：不重复说", notes[-1][1], "没挂上：AutoProxy 里找不到 write_file，这一趟不会插「训练室先续练」")
+        caller("maa_adapter.tasks.session")(maa_cfg, doc(start, infrast))
+        check("配置会话（session.py）不插", names(), ["开始唤醒", "基建换班"])
+        caller("maa_adapter.tasks.auto_proxy")(Path("data") / "s" / "u" / "ConfigFile" / "gui.new.json", doc(start, infrast))
+        check("存档和母本（ConfigFile 下）不插", names(), ["开始唤醒", "基建换班"])
+        caller("maa_adapter.tasks.auto_proxy")(maa_cfg.parent / "gui.json", doc(start, infrast))
+        check("gui.json 不动", names(), ["开始唤醒", "基建换班"])
+        check("不插的这几处也不留话", len(notes), n)
+        caller("maa_adapter.tasks.auto_proxy")(maa_cfg, doc(start, {**infrast, "RoomList": [{"Room": "Trade"}]}))
+        check("没插时说原因", notes[-1][1], "没插「训练室先续练」：基建任务「基建换班」的房间里没勾训练室")
+        ns3["_install"](io)
+        caller("maa_adapter.tasks.auto_proxy")(maa_cfg, doc(start, infrast))
+        check("装两次也只包一层", names(), ["开始唤醒", "训练室先续练", "基建换班"])
+        ns3["add_training_first"] = lambda payload, why=None: 1 / 0
+        caller("maa_adapter.tasks.auto_proxy")(maa_cfg, {"a": 1})
+        check("检查时出错：照原样写，说出错了", (written[-1], notes[-1][1]),
+              ((str(maa_cfg), {"a": 1}), "没插「训练室先续练」：检查时出错 ZeroDivisionError"))
+        ns3["_install"](types.ModuleType("app.utils.io"))
+        ns3["_flush"]()
+        check("io 模块里找不到 write_file：说没挂上", notes[-1][1],
+              "没挂上：app.utils.io 里找不到 write_file，这一趟不会插「训练室先续练」")
+
+        print("\n[真走 .pth 那条路：解释器起来先跑模块，等 app.utils.common.io 第一次被导入再包上，包上就撤掉查找器]")
+        for k in ("app", "app.utils"):
+            sys.modules.pop(k, None)
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "app" / "utils" / "common"
+            pkg.mkdir(parents=True)
+            for d in (Path(tmp) / "app", Path(tmp) / "app" / "utils", pkg):
+                (d / "__init__.py").write_text("", encoding="utf-8")
+            (Path(tmp) / "app" / "utils" / "__init__.py").write_text(
+                "OUT = []\ndef get_logger(name):\n    import types\n"
+                "    return types.SimpleNamespace(info=lambda text: OUT.append((name, text)))\n", encoding="utf-8")
+            (pkg / "io.py").write_text("GOT = []\ndef write_file(path, payload):\n    GOT.append(payload)\n", encoding="utf-8")
+            sys.path.insert(0, tmp)
+            before = list(sys.meta_path)
+            try:
+                ns4: dict = {"__name__": "zz_automas_training_first"}
+                exec(compile(src, "zz_automas_training_first.py", "exec"), ns4)
+                check("模块跑完：查找器排在最前面等着", sys.meta_path[0] is ns4["_finder"], True)
+                import importlib
+                real_io = importlib.import_module("app.utils.common.io")
+                check("io 一导入就包上了", getattr(real_io.write_file, "_training_first", False), True)
+                check("包上后查找器撤掉了", ns4["_finder"] in sys.meta_path, False)
+                g = {"__name__": "maa_adapter.tasks.auto_proxy", "io": real_io}
+                exec("def run(path, payload):\n    io.write_file(path, payload)\n", g)
+                g["run"](maa_cfg, doc(start, infrast))
+                check("写出去的那份插了", [t["Name"] for t in real_io.GOT[-1]["Configurations"]["Default"]["TaskQueue"]],
+                      ["开始唤醒", "训练室先续练", "基建换班"])
+                out = importlib.import_module("app.utils").OUT
+                check("app.log 里先已挂上、再插了", [t[:4] for _, t in out], ["已挂上：", "基建换班"])
+            finally:
+                sys.path.remove(tmp)
+                sys.meta_path[:] = before
+                for k in [k for k in sys.modules if k == "app" or k.startswith("app.")]:
+                    sys.modules.pop(k, None)
     finally:
         for k, v in saved.items():
             if v is None:
                 sys.modules.pop(k, None)
             else:
                 sys.modules[k] = v
+
 
     print("\n[开机去重放过前置任务：MAA 自己那份里有两个基建，不合并、不报]")
     d = doc(start, {**infrast, "Name": mastercfg.TRAINING_FIRST_NAME, "RoomList": [{"Room": "Training"}]}, infrast)
