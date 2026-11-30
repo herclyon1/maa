@@ -92,3 +92,4 @@ a7ba17fa declined #217 reward state machine v2, VETO by zero-context reviewer e2
 ef4844f9 declined #217 reward state machine v4 (fixes for stranger VETO on v3), under zero-context review 11-30 09:4x; not shipped this shift (option 甲). Same file as a7ba17fa above.
 df3b5ad7 declined #217 reward state machine v5 (fixes for stranger VETO on v4), under zero-context review 11-30 10:xx; not shipped yet. Same file as a7ba17fa above.
 9a33ec6d declined #217 outcome-loop redesign (branch fix-217-outcome-loop), under zero-context review 11-30 11:xx; not shipped yet.
+e7b00b94 declined #217 read-only observation hook (branch obs-217-readonly), under zero-context review 11-30 15:xx; ships only after review and Gemini A.
