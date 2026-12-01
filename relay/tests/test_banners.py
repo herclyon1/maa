@@ -344,9 +344,11 @@ def _part_banners():  # noqa: C901
 
         with _logs() as lost_recs:
             lost = render([], now, {}, failed=["终末地（森空岛登录失败）"])
-        check("没读到的游戏不进日报（既不写没读到也不写无），改报群告警",
-              ("终末地" not in lost, "没读到" not in lost, _warned(lost_recs, "终末地（森空岛登录失败）") == 1),
-              (True, True, True))
+        # 12-01 A 拍板：整块消失本身就是残缺，这一块照留，写「卡池：没取到」加原因；原因照样推群
+        check("没读到的游戏：日报写没取到加原因，不写「无」，照样报群",
+              ("终末地\n· 卡池：没取到（森空岛登录失败；原因已推群）" in lost, "当期无新角色卡池" in lost.split("终末地")[-1],
+               _warned(lost_recs, "终末地（森空岛登录失败）") == 1),
+              (True, False, True))
 
         tr = _b.Trace.new()
         import logging
@@ -1782,8 +1784,8 @@ def _part_banners():  # noqa: C901
         rows, _nxt, failed, text, recs = _collect_offline(now, [row])
         check("silent 798: collect lists 明日方舟 as not read", [f for f in failed if f.startswith("明日方舟")], ["明日方舟"])
         block = _block(text, "明日方舟")
-        check("silent 798: the report omits the unread game, never 「当期无新角色卡池」 or 「这次没读到」",
-              (block == "", "当期无新角色卡池" in block), (True, False))
+        check("silent 798: the report says the unread game's banners were not read (12-01), never 「当期无新角色卡池」",
+              (block == "明日方舟\n· 卡池：没取到（原因已推群）", "当期无新角色卡池" in block), (True, False))
         check("silent 798: one WARNING names both operators, with the cause", _warned_exc(recs, "甲、乙"), 1)
         check("silent 798: and only one about rarity", _warned_exc(recs, "稀有度"), 1)
         # Review of 7fa60c96: the partial failure raised out of _arknights, so the
@@ -1926,7 +1928,8 @@ def _part_banners():  # noqa: C901
     read, so the report said 当期无新角色卡池 and 下期：官方未公告."""
         _rows, _nxt, failed, text, _recs = _collect_offline(datetime(2026, 8, 20), [])
         check("没有森空岛令牌：终末地记为没读到", [f for f in failed if f.startswith("终末地")], ["终末地（没有森空岛令牌）"])
-        check("没有森空岛令牌：日报严格省略终末地块（报错走群，不写没读到）", _block(text, "终末地"), "")
+        check("没有森空岛令牌：日报终末地块写没取到和原因（报错照样走群）",
+              _block(text, "终末地"), "终末地\n· 卡池：没取到（没有森空岛令牌；原因已推群）")
 
     def _ef_offline(sk_get, now, *, pool_ends=None, bulletin_html=None, pages=None,
                     bulletin_title="「x」版本更新说明", trace=None):
@@ -1979,8 +1982,8 @@ def _part_banners():  # noqa: C901
         _rows, _nxt, failed, text, recs = _collect_offline(datetime(2026, 8, 20), [], sk_get=sk)
         check("silent 1349: collect lists 终末地 as not read", [f for f in failed if f.startswith("终末地")], ["终末地"])
         block = _block(text, "终末地")
-        check("silent 1349: the report omits the unread game, never 「当期无新角色卡池」 or 「这次没读到」",
-              (block == "", "当期无新角色卡池" in block), (True, False))
+        check("silent 1349: the report says the unread game's banners were not read (12-01), never 「当期无新角色卡池」",
+              (block == "终末地\n· 卡池：没取到（原因已推群）", "当期无新角色卡池" in block), (True, False))
         check("silent 1349: one WARNING names both lookups, with the cause", _warned_exc(recs, "1683、1700"), 1)
         check("silent 1349: only one about the names", _warned_exc(recs, "名字"), 1)
 
@@ -2625,9 +2628,10 @@ def _part_banners():  # noqa: C901
             return rows, failed, tr, recs
         rows, failed, tr, recs = gate([])
         out = render(rows, EF_NOW, {}, {}, tr, failed)
-        check("1108 gate: announced, opened, lost everywhere, no end -> not read (omitted from daily report)",
+        check("1108 gate: announced, opened, lost everywhere, no end -> not read (said as 没取到 in the daily report)",
               (failed, _block(out, "终末地")),
-              (["终末地（11-05 12:00 已预告开的明河「烟火邀星河」）"], ""))
+              (["终末地（11-05 12:00 已预告开的明河「烟火邀星河」）"],
+               "终末地\n· 卡池：没取到（11-05 12:00 已预告开的明河「烟火邀星河」；原因已推群）"))
         check("1108 gate: the verdict for #68 (which pushes it once), no WARNING of its own",
               (_warned_msgs(recs, "之前预告"), [r.levelno for r in recs if "之前预告" in r.getMessage()],
                [r[1] for r in tr.continuity]), ([], [logging.INFO], ["lost"]))

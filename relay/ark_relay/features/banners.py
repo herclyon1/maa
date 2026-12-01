@@ -41,6 +41,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from ark_relay.core import notify as netretry
+from ark_relay.core import texts
 from ark_relay.core.config import SERVER_TZ, atomic_write_text, read_json_loud  # tests read banners.SERVER_TZ
 from ark_relay.features import selfcheck as tape
 from ark_relay.features.needtable import (
@@ -280,13 +281,21 @@ def render(banners: list[Banner], now: datetime,
                         # a date-only start stays until that day is over
                         or ((v[0].hour, v[0].minute) == (0, 0) and v[0].date() == now.date()))}
     nt = notes or {}
-    lost = {g: f[len(g):] for f in failed or () for g in _GAME_ORDER if f.startswith(g)}
+    lost: dict[str, list[str]] = {}
+    for f in failed or ():
+        for g in _GAME_ORDER:
+            if f.startswith(g):
+                lost.setdefault(g, []).append(f[len(g):].strip().removeprefix("（").removesuffix("）"))
     blocks: list[str] = []
     for game in _GAME_ORDER:
         lines = [game]
         if game in lost:
-            # 日报严格白名单：卡池未读到一律直推企微群告警，日报省略该游戏，严禁把“没读到”塞进日报。
-            log.warning("卡池未读到（已从日报省略）：%s%s", game, lost[game])
+            # 卡池没读到：原因推企微群，日报里这一块照留，写一行 NOT_READ 加原因。
+            # 2026-12-01 A 拍板（用户 11:07「看看别的信息内容有没有残缺。属于严重特大问题」）：
+            # 整块消失本身就是残缺；11-28 的日报白名单管的是不乱放东西，不是没读到就不说。
+            why = "；".join(dict.fromkeys(w for w in lost[game] if w))
+            log.warning("卡池未读到（日报写了没取到）：%s（%s）", game, why or "原因见上一条")
+            blocks.append(f"{game}\n{texts.BANNER_NOT_READ}（{why + '；' if why else ''}原因已推群）")
             continue
         when, who = nxt.get(game, (None, ""))
         swapped = False

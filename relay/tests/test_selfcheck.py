@@ -314,10 +314,13 @@ def _part_mc_phone_banners():  # noqa: C901
           (row.get("status"), "烟火邀星河" in str(row.get("evidence")), "当期无新角色卡池" in str(row.get("evidence")),
            len(n.failed("#67"))), (FAIL, True, True, 1))
     omitted_ef = ("🎴 卡池（时间为北京时间）\n明日方舟\n· 当期无新角色卡池\n· 下期：官方未公告\n鸣潮\n· 当期无新角色卡池\n"
-                  "· 下期：官方未公告")
+                  "· 下期：官方未公告\n终末地\n· 卡池：没取到（森空岛的当期卡池表是空的，官方公告也没读到；原因已推群）")
     v = judged(tmpdir(), "banners", {"trace": tr, "text": omitted_ef, "now": feb})
-    check("#67 未读到该游戏时日报严格省略整块：不算漏（不写无新角色卡池）",
-          (status(v, "#67"), "未读到已省略" in ev(v, "#67")), (PASS, True))
+    check("#67 未读到该游戏时日报写「卡池：没取到」加原因（12-01 起不再整块省略）：不算漏",
+          (status(v, "#67"), "未读到写了没取到" in ev(v, "#67")), (PASS, True))
+    whole = "🎴 卡池（时间为北京时间）\n· 卡池：没取到（三个游戏这次都没取到：超时；原因已推群）"
+    check("#67 整段没取到：也不算漏",
+          status(judged(tmpdir(), "banners", {"trace": tr, "text": whole, "now": feb}), "#67"), PASS)
     check("#67 官方没有在开的：不判", status(judged(tmpdir(), "banners", {"trace": _b.Trace.new(), "text": shown, "now": feb}), "#67"), None)
 
     tr = _b.Trace.new()

@@ -230,6 +230,17 @@ ROUND_INCOMPLETE = "⚠️ 这一轮没干完"
 ACTIVITY_TOPUP = "🔁 鸣潮早班活跃没满，晚班补"
 ACTIVITY_TOPUP_WAIT = "鸣潮活跃晚班补还没完"
 AK_ACTIVITY_OPEN = "🎉 明日方舟活动开启"
+# The daily report's banner section, a game whose banners could not be read: its block
+# stays with this line and the reason (banners.render), or the whole section is this one
+# line when building it failed (banner_not_read_section). The reason also goes to the
+# group. Until 2026-12-01 the block was left out; A ruled (user 11:07 「看看别的信息内容有
+# 没有残缺。属于严重特大问题」) that a block gone is itself what is missing. Machine
+# check #67 reads it as "not read".
+BANNER_NOT_READ = "· 卡池：没取到"
+
+
+def banner_not_read_section(why: str) -> str:
+    return f"🎴 卡池（时间为北京时间）\n{BANNER_NOT_READ}（三个游戏这次都没取到：{why}；原因已推群）"
 
 
 def ak_activity_open_body(name: str, kind_zh: str, start_txt: str,

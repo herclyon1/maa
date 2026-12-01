@@ -412,7 +412,7 @@ def _compose_daily(eng, day: str, entries: list[dict]) -> tuple[str, str]:
     _fill_single_run_sanity(entries)
     tomorrow = plan.next_plan(eng.cfg.automas_dir)
     act = plan.activity_countdown(eng.cfg.automas_dir)
-    # 卡池倒计时：读不到或异常时一律 log.warning 直推企微群，日报严格省略该区块（绝不塞警告文案）
+    # 卡池倒计时：读不到或异常时 log.warning 直推企微群，日报里那一块写「卡池：没取到」加原因（12-01 起不再整块省略）
     pool = ""
     try:
         bnow = datetime.now(tz=SERVER_TZ).replace(tzinfo=None)
@@ -429,9 +429,10 @@ def _compose_daily(eng, day: str, entries: list[dict]) -> tuple[str, str]:
         eng._announce_banners(bnow, nxt)
         for changed in banners.update_history(eng.cfg.state_dir, bnow):
             log.info("%s", changed)
-    except Exception:
+    except Exception as exc:
         log.warning("卡池那一段整体失败", exc_info=True)
-        pool = ""
+        # 原因推群（上一行），日报里明说没取到，不整段消失（2026-12-01 A 拍板）
+        pool = texts.banner_not_read_section(str(exc) or type(exc).__name__)
     # 代码版本记分仅记日志，不入用户日报
     log.info("记分：%s", scoreboard.line(eng.state.store, str(eng.state.store.get("versions", "code") or "")))
     log.info("日报用白名单结构化模板（报错一律推群，绝不进日报）")

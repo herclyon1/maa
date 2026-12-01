@@ -923,6 +923,10 @@ def _block_says(text: str, game: str, pool: str) -> "str | None":
     lines = _block(text, game)
     if any(ln.startswith("· 当期：") and pool and pool in ln for ln in lines):
         return None
+    from ark_relay.core.texts import BANNER_NOT_READ  # noqa: PLC0415
+    if any(ln.startswith(BANNER_NOT_READ) for ln in lines) or (
+            BANNER_NOT_READ in text and "三个游戏这次都没取到" in text):
+        return "没有这一块"     # not read: said as 「没取到」 with its reason, pushed to the group
     return " / ".join(ln.strip() for ln in lines if ln.startswith("· 当期") or "没读到" in ln) or "没有这一块"
 
 
@@ -938,13 +942,14 @@ def _opens_shown(ctx):
         if said is None:
             ok.append(f"{game}「{pool}」")
         elif said == "没有这一块":
-            # 日报白名单：未读到该游戏卡池时日报严格省略整块（报错已直推企微群），绝不写「当期无新角色卡池」误导。
-            omitted.append(f"{game}「{pool}」（未读到已省略并报群）")
+            # 没读到该游戏卡池：日报写「卡池：没取到」加原因（12-01 起，之前整块省略），原因已推群；
+            # 绝不写「当期无新角色卡池」误导。
+            omitted.append(f"{game}「{pool}」（未读到，日报写了没取到并报群）")
         else:
             bad.append(f"{game}「{pool}」{who}（{by}：{start or '版本更新后'} 开，{end or '结束未公布'} 结束）日报却是：{said}")
     if bad:
         return mc.Result(mc.FAIL, "；".join(bad[:3]))
-    return mc.Result(mc.PASS, "日报当期写上了：" + "、".join(ok) + (f"；未读到已省略：{'、'.join(omitted)}" if omitted else ""))
+    return mc.Result(mc.PASS, "日报当期写上了：" + "、".join(ok) + (f"；未读到写了没取到：{'、'.join(omitted)}" if omitted else ""))
 
 
 @mc.check("#68", "预告过的卡池开了以后，日报没有变成「当期无新角色卡池」", "A", "banners")

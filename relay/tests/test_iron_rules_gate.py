@@ -483,6 +483,9 @@ def _g2_schema_and_negative_behavior(root: Path) -> None:
         bad_hits_crash = [w for w in _G2_FORBIDDEN_DAILY_WORDS if w in (title_crash + body_crash)]
         check("G2 负向(真实 plan.next_plan + 卡池崩 + 多类异常): 日报 0 字节报错/读不到/补丁未贴文案",
               bad_hits_crash, [])
+        # 12-01 A 拍板：卡池整段崩了不整段消失，日报写一行没取到加原因（原因照样推群）
+        check("G2 卡池整段崩：日报明说没取到并带原因",
+              "· 卡池：没取到（三个游戏这次都没取到：卡池源连接超时；原因已推群）" in body_crash, True)
         check("G2 负向(真实 plan.next_plan): 日报保留正常白名单产出、明日安排正常项与中性标题",
               ("今日日报" in title_crash, "全绿" in title_crash,
                "✅ 明日方舟" in body_crash, "✅ 终末地" in body_crash,
