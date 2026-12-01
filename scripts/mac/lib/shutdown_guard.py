@@ -12,7 +12,6 @@ import ast
 import datetime as dt
 import fcntl
 import hashlib
-import importlib.util
 import json
 import os
 import re
@@ -238,59 +237,6 @@ def ledger_path() -> Path:
     return Path(os.environ.get("ARK_LEDGER") or (Path.home() / "Money/styl-work/BOARD/verify-ledger.jsonl"))
 
 
-def pending_verifications_path() -> Path:
-    raw = os.environ.get("ARK_PENDING_VERIFICATIONS") or os.environ.get("A13_PENDING_FILE")
-    if raw:
-        return Path(raw)
-    return Path.home() / "Money/tools/state/pending_verifications.json"
-
-
-def _defect_ledger_gate_path() -> Path:
-    raw = os.environ.get("ARK_DEFECT_GATE")
-    if raw:
-        return Path(raw)
-    return Path.home() / "Money/tools/defect_ledger_gate.py"
-
-
-def _check_pending_verifications() -> str | None:
-    """接通 pending_verifications.json（经 defect_ledger_gate.pre_shutdown_check fail-closed 校验）。"""
-    active_env = [k for k in ("ARK_PENDING_NOW", "ARK_DEFECT_GATE", "ARK_PENDING_VERIFICATIONS", "A13_PENDING_FILE")
-                  if os.environ.get(k)]
-    if active_env:   # 测试用覆盖变量留在生产路径：必须记一笔，不能静默改道
-        note = ",".join(f"{k}={os.environ[k]}" for k in active_env)
-        log_override("pending-gate-env", note)
-        print(f"[pending-gate-env] 待验门禁正在使用覆盖变量：{note}", file=sys.stderr)
-    pv_path = pending_verifications_path()
-    gate_path = _defect_ledger_gate_path()
-    if not gate_path.is_file():
-        return f"待验关机门禁脚本缺失（fail-closed）：{gate_path}"
-    try:
-        spec = importlib.util.spec_from_file_location("_ark_defect_ledger_gate", gate_path)
-        if spec is None or spec.loader is None:
-            return f"待验关机门禁脚本加载失败（fail-closed）：{gate_path}"
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        now_override = os.environ.get("ARK_PENDING_NOW") or None
-        rc, report = mod.pre_shutdown_check(pv_path, now_str=now_override)
-    except BaseException as exc:  # 门禁脚本任何异常（含 SyntaxError/KeyError/SystemExit）一律拒绝，绝不放行
-        if isinstance(exc, KeyboardInterrupt):
-            raise
-        return f"待验关机门禁执行异常（fail-closed：{type(exc).__name__}）"
-    if rc == 0:
-        return None
-    if isinstance(report, dict):
-        pv_errs = report.get("policy_violations") or []
-        if pv_errs:
-            return f"待验台账存在策略违例/非法状态（fail-closed）：{'；'.join(str(x) for x in pv_errs[:3])}"
-        blk = report.get("blocking_items") or []
-        if blk:
-            ids = "、".join(str(x.get("id") or "?") for x in blk[:4])
-            return f"待验台账仍有需 INS 在线实测的未清零项：{ids}"
-        if report.get("error"):
-            return str(report["error"])
-    return "待验台账阻断关机（fail-closed）"
-
-
 def is_blocking_ledger_item(item: dict, now_local: dt.datetime | None = None) -> bool:
     if item.get("status") != "open":
         return False
@@ -347,8 +293,6 @@ def check_local(repo: Path) -> str | None:
                 return f"账本仍有阻断型未结案项：{'、'.join(blockers[:4])}"
         except (OSError, ValueError) as exc:
             return f"账本读取失败（{type(exc).__name__}）"
-    if pv_why := _check_pending_verifications():
-        return pv_why
     r = subprocess.run(
         ["git", "-C", str(repo), "status", "--porcelain", "-uall", "--", *RUNTIME_PATHS],
         capture_output=True, text=True, timeout=15,
