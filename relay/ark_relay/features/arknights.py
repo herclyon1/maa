@@ -603,6 +603,13 @@ def _arknights(now: datetime, trace: "Trace | None" = None,
         tr.starts |= _stamps(st)
         tr.ends |= _stamps(en)
         tr.until["明日方舟"] = en
+        # Other banners the official site posts for the same opening day (a limited
+        # and a standard one open together): the 「明天开新卡池」 notice names them all.
+        if more := sorted({x for x in fut if x != (st, who, en) and x[0].date() == st.date()}):
+            tr.also["明日方舟"] = more
+            for m_st, _m_who, m_en in more:
+                tr.starts |= _stamps(m_st)
+                tr.ends |= _stamps(m_en)
         return debut, (st, who)
     # PRTS registers a banner once it is announced, so its time is published. Only
     # a debut counts (a rerun is never "the next banner").

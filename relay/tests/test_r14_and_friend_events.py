@@ -975,6 +975,121 @@ def _part_friend_events_concurrent_stress():
     check("seen 去重记录完整保存 24 条且 JSON 完好", len(q.seen_ids()), total)
 
 
+def _part_full_fields_1201():
+    """12-01 用户：「自动发信不是这么简略的……信息严重缺失」。11:02 那条开池提醒只有游戏和
+    时刻。群播报和送去 Mac 的好友事件都要带全：卡池名、UP、开启、结束（同一天几个池一个不丢）；
+    活动名、复刻、起止；目标武器；月卡天数和到期日。取不到的明说，不悄悄省掉。"""
+    from ark_relay.core import texts
+    from ark_relay.core.config import SERVER_TZ
+    from ark_relay.features import ak_activity, banners, friend_events, report
+    from ark_relay.features import arknights  # after banners: it imports from banners
+
+    # 1. 「明天开新卡池」：卡池来源记录（save_trace 刚写的那份）里有结束时刻、同日另一个池、鸣潮预告角色
+    tmp = tmpdir("full-banner-")
+    notifier = _FakeNotifier()
+    eng = _make_engine(tmp, notifier)
+    bnow = datetime(2026, 12, 1, 10, 2)
+    snap_dir = eng.cfg.state_dir / "banners"
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    (snap_dir / "2026-12-01.json").write_text(json.dumps({
+        "until": {"明日方舟": "2026-12-16 03:59"},
+        "also": {"明日方舟": [["2026-12-02 12:00", "示例甲「常驻示例池」", "2026-12-16 03:59"]]},
+        "notes": {"鸣潮": "官方已预告下一版新角色：示例乙、示例丙 · 3.9 版本更新维护 北京 12-02 06:00～11:00"},
+    }, ensure_ascii=False), encoding="utf-8")
+    nxt = {"明日方舟": (datetime(2026, 12, 2, 12, 0), "莫菲丝「惊奇幻想夜」"),
+           "鸣潮": (datetime(2026, 12, 2, 11, 0), "3.9版本第一期")}
+    report._announce_banners(eng, bnow, nxt)
+    check("群播报发出 1 条", len(notifier.group_msgs), 1)
+    title, body = notifier.group_msgs[0]
+    check("标题游戏不重复", title, "🎴 明天开新卡池：鸣潮、明日方舟")
+    lines = body.splitlines()
+    check("三个池各一行（同一天方舟两个池一个不丢）", len(lines), 3)
+    check("方舟限定池：卡池名、UP、开启、结束都在",
+          "· 明日方舟　12-02 12:00 开　莫菲丝「惊奇幻想夜」　· 12-16 03:59 结束" in lines, True)
+    check("方舟同日常驻池也播", "· 明日方舟　12-02 12:00 开　示例甲「常驻示例池」　· 12-16 03:59 结束" in lines, True)
+    check("鸣潮只给了版本标签：UP 用官方预告补上，结束没给就明说",
+          "· 鸣潮　12-02 11:00 开　3.9版本第一期　UP：示例乙、示例丙（官方预告）　·（结束时间未取到）" in lines, True)
+    q = friend_events.FriendEventQueue(eng.cfg.state_dir)
+    evs = {ev["game"]: ev for ev in q.pending()}
+    check("好友事件每个游戏一条", sorted(evs), ["明日方舟", "鸣潮"])
+    ak = evs["明日方舟"]["details"]["banners"]
+    check("方舟好友事件带两个池的全字段",
+          [(b["pool"], b["up"], b["start"], b["end"], b["missing"]) for b in ak],
+          [("惊奇幻想夜", ["莫菲丝"], "2026-12-02 12:00", "2026-12-16 03:59", []),
+           ("常驻示例池", ["示例甲"], "2026-12-02 12:00", "2026-12-16 03:59", [])])
+    check("方舟好友事件正文两行，第一行仍是中继原格式",
+          evs["明日方舟"]["text"].splitlines(),
+          ["· 明日方舟　12-02 12:00 开　莫菲丝「惊奇幻想夜」", "· 明日方舟　12-02 12:00 开　示例甲「常驻示例池」"])
+    ww = evs["鸣潮"]["details"]["banners"][0]
+    check("鸣潮好友事件：UP 来自官方预告，缺的写进 missing",
+          (ww["up"], ww["up_from"], ww["end"], ww["missing"]),
+          (["示例乙", "示例丙"], "官方预告", None, ["结束时间"]))
+
+    # 2. 没有来源记录（旧调用）：照样发，缺的明说
+    check("无来源记录：结束时间明说没取到",
+          banners.group_notice([("终末地", datetime(2026, 12, 2, 12, 0), "示例丁")])[1],
+          "· 终末地　12-02 12:00 开　示例丁　（卡池名未取到）　·（结束时间未取到）")
+
+    # 3. 方舟官网同一天发两个池：下一期取最早那个，另一个记进 trace.also
+    real = (banners._ak_prts_rows, arknights.arknights_banner_posts)
+    try:
+        banners._ak_prts_rows = lambda tr: []
+        arknights.arknights_banner_posts = lambda now: [
+            (datetime(2026, 12, 2, 12, 0), "莫菲丝「惊奇幻想夜」", datetime(2026, 11, 28), datetime(2026, 12, 16, 3, 59), "1"),
+            (datetime(2026, 12, 2, 12, 0), "示例甲「常驻示例池」", datetime(2026, 11, 28), datetime(2026, 12, 16, 3, 59), "2"),
+            (datetime(2026, 12, 20, 12, 0), "示例戊「后面的池」", datetime(2026, 11, 28), datetime(2027, 1, 3, 3, 59), "3")]
+        tr = banners.Trace.new()
+        _debut, nx = arknights._arknights(datetime(2026, 12, 1, 10, 0), tr)
+    finally:
+        banners._ak_prts_rows, arknights.arknights_banner_posts = real
+    check("下一期是 12-02 那个", nx, (datetime(2026, 12, 2, 12, 0), "示例甲「常驻示例池」"))
+    check("同日另一个池记进 also，别的日子的不算",
+          tr.also.get("明日方舟"),
+          [(datetime(2026, 12, 2, 12, 0), "莫菲丝「惊奇幻想夜」", datetime(2026, 12, 16, 3, 59))])
+
+    # 4. 明日方舟活动：结束时间缺了，群里明说；好友正文保持原格式，缺口在 details
+    act = ak_activity.AkActivity("act99", "示例活动", "支线活动", True,
+                                 datetime(2026, 12, 1, 4, 0, tzinfo=SERVER_TZ), None, "官网公告")
+    now = datetime(2026, 12, 1, 10, 0, tzinfo=SERVER_TZ)
+    gbody = ak_activity.format_notice(act, now)[1]
+    fbody = ak_activity.format_notice(act, now, for_friend=True)[1]
+    check("群里明说结束时间没取到", "结束：官方公告里没取到结束时间" in gbody, True)
+    check("好友正文不加这一行", "没取到" in fbody, False)
+    check("活动 details 全字段",
+          ak_activity.friend_details(act),
+          {"name": "示例活动", "kind": "支线活动", "rerun": True, "start": "2026-12-01 04:00",
+           "end": None, "source": "官网公告", "missing": ["结束时间"]})
+
+    # 5. 月卡 / 基质：details 带天数到期日、目标武器；缺的进 missing
+    sd = tmp / "state2"
+    sd.mkdir()
+    sent: list[dict] = []
+    post = lambda ev: (sent.append(ev) or ("ok", ""))  # noqa: E731
+    friend_events.emit_monthcard_expiring(sd, "鸣潮", 2, "2026-12-03", now=now, post=post, sync=True)
+    check("月卡 details", sent[-1]["details"],
+          {"days_left": 2, "last_claim_date": "2026-12-03", "expire_date": "2026-12-03", "missing": []})
+    friend_events.emit_endfield_essence_filler(sd, "r1", ["示例武器"], now=now, post=post, sync=True)
+    check("基质 details 带武器", sent[-1]["details"], {"weapons": ["示例武器"], "missing": []})
+    friend_events.emit_endfield_essence_filler(sd, "r2", [], now=now, post=post, sync=True)
+    check("基质武器没读到写进 missing", sent[-1]["details"], {"weapons": [], "missing": ["目标武器"]})
+    check("日报那行也明说武器名没读到", "武器名没读到" in texts.essence_filler_on([]), True)
+    try:
+        friend_events.build_event(event_id="x", category="monthcard_expiring_5d", game="鸣潮", days_left=1,
+                                  title="💳 月卡快到期", text="t", details={"x": object()})
+        refused = False
+    except ValueError:
+        refused = True
+    check("details 不是纯数据就拒", refused, True)
+
+    # 6. 自动采集补跑告警开头点明游戏、首趟记录、补跑起止
+    head = texts.collect_retry_head("2026-11-23/endfield/MaaEnd-05-18-15", "11-23 11:40（东京 12:40）",
+                                    "11-23 11:53（东京 12:53）")
+    check("采集补跑告警有游戏、记录、时刻",
+          head, "终末地自动采集：2026-11-23/endfield/MaaEnd-05-18-15 那一趟有路线没走通；"
+                "北京 11-23 11:40（东京 12:40）开始补跑，11-23 11:53（东京 12:53）补完。")
+    check("采集补跑开头是人话", texts.plain(head), [])
+
+
 if __name__ == "__main__":
     raise SystemExit(run_parts([
         _part_r14_replay_snow_mountain,
@@ -984,4 +1099,5 @@ if __name__ == "__main__":
         _part_engine_tick_flush_and_dual_lock_transition,
         _part_friend_events_concurrent_stress,
         _part_set_maa_os4_medicine999,
+        _part_full_fields_1201,
     ]))

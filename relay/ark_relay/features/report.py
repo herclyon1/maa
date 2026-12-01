@@ -468,19 +468,59 @@ def _shifts(eng) -> list[tuple[str, str]]:
         return []
 
 
-def _emit_friend_banners(eng, fresh: "list[tuple[str, datetime, str]]", now: datetime) -> None:
+def _emit_friend_banners(eng, fresh: "list[tuple[str, datetime, str]]", now: datetime,
+                         extra: "dict | None" = None) -> None:
+    """One friend event per (game, opening): its text lines and `details` carry every
+    banner of that game opening then (`extra` from _banner_extras), each with pool, UP,
+    start and end (friend_events.emit_next_day_banner)."""
+    ends, notes, also = extra or ({}, {}, {})
     try:
         from ark_relay.features import friend_events  # noqa: PLC0415
         for game, when, who in fresh:
-            friend_events.emit_next_day_banner(eng.cfg, game, when, who, now=now)
+            rows = [(game, when, who)] + [(game, st, w) for st, w, _en in also.get(game, ())]
+            items = [banners.notice_item(g, st, w, ends, notes) for g, st, w in rows]
+            friend_events.emit_next_day_banner(eng.cfg, game, when, who, now=now, items=items)
     except Exception:
         log.warning("明日新卡池好友提醒入队失败", exc_info=True)
+
+
+def _banner_extras(eng, now: datetime, nxt) -> "tuple[dict, dict, dict]":
+    """What the day's banner trace (banners/<day>.json, written by save_trace just
+    before) adds to `nxt` for the 「明天开新卡池」 notice: ({(game, who): end},
+    {game: note}, {game: [(start, who, end)]}). Empty when the file is not there."""
+    sd = getattr(getattr(eng, "cfg", None), "state_dir", None)
+    snap: dict = {}
+    if sd:
+        snap, _bad = read_json_loud(Path(sd) / "banners" / f"{now:%Y-%m-%d}.json",
+                                    what="卡池来源记录", logger=log, expect_type=dict)
+        snap = snap if isinstance(snap, dict) else {}
+
+    def at(x):
+        try:
+            return datetime.strptime(x, "%Y-%m-%d %H:%M") if x else None
+        except (TypeError, ValueError):
+            return None
+    ends: dict = {}
+    for game, (_w, who) in (nxt or {}).items():
+        if end := at((snap.get("until") or {}).get(game)):
+            ends[(game, who)] = end
+    also: dict = {}
+    for game, rows in (snap.get("also") or {}).items():
+        for row in rows if isinstance(rows, list) else ():
+            if isinstance(row, list) and len(row) == 3 and (st := at(row[0])) and row[1]:
+                also.setdefault(game, []).append((st, str(row[1]), at(row[2])))
+                if en := at(row[2]):
+                    ends[(game, str(row[1]))] = en
+    notes = {g: str(v) for g, v in (snap.get("notes") or {}).items()}
+    return ends, notes, also
 
 
 def _announce_banners(eng, now: datetime,
                       nxt: "dict[str, tuple[datetime, str]]") -> None:
     """Announce in the WeCom group, the day before, a banner that opens tomorrow.
 
+    Every banner opening tomorrow is named with its pool, UP characters, opening and
+    end; one the source did not give a field for says so (banners.group_notice).
     来龙去脉见 docs/CODE-HISTORY.md「report.py:_announce_banners」。
     """
     due = banners.opening_tomorrow(now, nxt)
@@ -494,14 +534,19 @@ def _announce_banners(eng, now: datetime,
         log.info("明天开新卡池播报暂缓（微信推送硬锁中，解锁后补发）：%s",
                  "、".join(g for g, _, _ in fresh))
         return
-    title, body = banners.group_notice(fresh)
+    extra = _banner_extras(eng, now, nxt)
+    ends, notes, also = extra
+    listed = sorted(fresh + [(g, st, w) for g, _, _ in fresh for st, w, _en in also.get(g, ())
+                             if st.date() == (now + timedelta(days=1)).date()],
+                    key=lambda x: x[1])
+    title, body = banners.group_notice(listed, ends, notes)
     if not title:
         return
     if eng.notifier.send_group(title, body):
         return                      # Not delivered, so do not mark it; retry next round
     for game, when, _ in fresh:
         eng.state.mark_banner_announced(f"{game}-{when:%Y%m%d%H%M}")
-    _emit_friend_banners(eng, fresh, now)
+    _emit_friend_banners(eng, fresh, now, extra)
     log.info("📣 已在群里播报明天开的卡池：%s",
              "、".join(g for g, _, _ in fresh))
 

@@ -104,6 +104,14 @@ class Trace:
     # The cross-day gate's verdicts (check_continuity): [game, "ok" | "recovered" |
     # "lost", what was announced and what came of it] (machine check #68).
     continuity: "list | None" = None
+    # game -> render()'s `notes` (e.g. 鸣潮's 「官方已预告下一版新角色：…」): the group's
+    # 「明天开新卡池」 names the UP characters from it when the next banner's own
+    # label carries none (「3.8版本第一期」).
+    notes: dict = field(default_factory=dict)
+    # game -> [(start, who, end)] of further banners opening the same day as the one
+    # in `nexts` (Arknights posts a limited and a standard banner for one opening):
+    # announced with it, never dropped (2026-12-01 user: 「信息严重缺失」).
+    also: dict = field(default_factory=dict)
 
     @classmethod
     def new(cls) -> "Trace":
@@ -263,6 +271,7 @@ def render(banners: list[Banner], now: datetime,
     """
     if trace is not None:
         trace.nexts = dict(next_starts or {})
+        trace.notes = dict(notes or {})
     live: dict[str, list[Banner]] = {}
     for b in sorted((x for x in banners if running(x, now)), key=lambda x: x.end or datetime.max):
         live.setdefault(b.game, []).append(b)
@@ -1310,6 +1319,10 @@ def save_trace(state_dir, now: datetime, text: str, tr: "Trace", notifier=None) 
             # announced banner back with it when every source has lost it
             "until": {g: f"{w:%Y-%m-%d %H:%M}" for g, w in tr.until.items() if w},
             "opens": tr.opens, "continuity": tr.continuity,
+            # what the group's 「明天开新卡池」 adds to `next` (report._announce_banners)
+            "notes": dict(tr.notes),
+            "also": {g: [[f"{st:%Y-%m-%d %H:%M}", who, f"{en:%Y-%m-%d %H:%M}" if en else None]
+                         for st, who, en in rows] for g, rows in tr.also.items()},
         }, ensure_ascii=False, indent=1))
     except OSError:
         log.warning("卡池来源记录写不进去", exc_info=True)
@@ -1336,16 +1349,61 @@ The comparison is on the **date**, not "within 24 hours" -- the daily report goe
                    if w is not None and w.date() == day and who), key=lambda x: x[1])
 
 
-def group_notice(due: "list[tuple[str, datetime, str]]") -> "tuple[str, str]":
-    """The message sent to the group. Two empty strings when there is nothing."""
+_TEASED = re.compile(r"官方已预告下一版新角色：([^ ·]+)")
+
+
+def notice_item(game: str, when: datetime, who: str,
+                ends: "dict | None" = None, notes: "dict | None" = None) -> dict:
+    """One banner of the 「明天开新卡池」 notice, every field it has and what is missing.
+
+    {"game", "pool", "up": [...], "up_from": "卡池公告" | "官方预告" | "", "start",
+    "start_has_clock", "end" (None when no source printed it), "missing": [...]}.
+    `ends` maps (game, who) to the banner's published end; `notes` is render()'s notes
+    (鸣潮's teased characters stand in when the label names none: 「3.8版本第一期」).
+    """
+    m = _WHO.match(who or "")
+    if m:
+        chars, pool = m.group(1), m.group(2)
+    elif re.search(r"版本|第.期", who or ""):
+        chars, pool = "", who or ""      # a version label, not a character
+    else:
+        chars, pool = who or "", ""
+    up = [c for c in re.split(r"[、,，]", chars) if c.strip()]
+    up_from = "卡池公告" if up else ""
+    if not up and (t := _TEASED.search((notes or {}).get(game, ""))):
+        up, up_from = [c for c in t.group(1).split("、") if c], "官方预告"
+    end = (ends or {}).get((game, who))
+    missing = [x for x, ok in (("卡池名", pool), ("UP 角色", up), ("结束时间", end)) if not ok]
+    return {"game": game, "pool": pool, "up": up, "up_from": up_from,
+            "start": f"{when:%Y-%m-%d %H:%M}", "start_has_clock": (when.hour, when.minute) != (0, 0),
+            "end": f"{end:%Y-%m-%d %H:%M}" if end else None, "missing": missing}
+
+
+def group_notice(due: "list[tuple[str, datetime, str]]",
+                 ends: "dict | None" = None,
+                 notes: "dict | None" = None) -> "tuple[str, str]":
+    """The message sent to the group. Two empty strings when there is nothing.
+
+    Each banner says when it opens, who and which banner, and when it ends. What a
+    source did not give is said as not read (「结束时间未取到」, 「UP 角色未取到」),
+    never left out: 2026-12-01 the user, on a notice that carried the game and the
+    time only, 「信息严重缺失」. `ends` / `notes`: see notice_item."""
     if not due:
         return "", ""
     lines = []
     for game, when, who in due:
-        stamp = f"{when:%m-%d}" if (when.hour, when.minute) == (0, 0) \
-            else f"{when:%m-%d %H:%M}"
-        lines.append(f"· {game}　{stamp} 开" + (f"　{who}" if who else ""))
-    what = "、".join(g for g, _, _ in due)
+        it = notice_item(game, when, who, ends, notes)
+        line = f"· {game}　{_stamp(when)} 开" + (f"　{who}" if who else "")
+        if it["up_from"] == "官方预告":
+            line += f"　UP：{'、'.join(it['up'])}（官方预告）"
+        elif not it["up"]:
+            line += "　（UP 角色未取到）"
+        if not it["pool"]:
+            line += "　（卡池名未取到）"
+        line += f"　· {_stamp(datetime.strptime(it['end'], '%Y-%m-%d %H:%M'))} 结束" if it["end"] \
+            else "　·（结束时间未取到）"
+        lines.append(line)
+    what = "、".join(dict.fromkeys(g for g, _, _ in due))
     return f"🎴 明天开新卡池：{what}", "\n".join(lines)
 
 
@@ -1374,7 +1432,7 @@ __all__ = [
     "endfield_history", "endfield_next_from_briefing", "endfield_next_from_news",
     "endfield_pool_ends", "endfield_pools_from_notice", "extract_ak_schedule_urls",
     "extract_ef_gacha_chunks", "extract_ef_nuxt_chunks", "gate_preview",
-    "group_notice", "image_reader", "log", "newest_version", "ocr_strips",
+    "group_notice", "image_reader", "log", "newest_version", "notice_item", "ocr_strips",
     "official_fill", "opening_tomorrow", "parse_ak_post", "parse_ak_schedule", "parse_arknights",
     "parse_arknights_html", "parse_ef_yituliu", "parse_endfield",
     "parse_endfield_notice", "parse_wuwa", "parse_wuwa_calendar",

@@ -234,7 +234,11 @@ AK_ACTIVITY_OPEN = "🎉 明日方舟活动开启"
 
 def ak_activity_open_body(name: str, kind_zh: str, start_txt: str,
                           end_txt: str = "", rerun: bool = False,
-                          opening_today: bool = False) -> str:
+                          opening_today: bool = False, say_missing: bool = True) -> str:
+    """The group's 「明日方舟活动开启」. An end no source gave is said as not read
+    (`say_missing`), never just left out (2026-12-01 「信息严重缺失」); the friend
+    copy (`say_missing=False`) keeps the two-line shape the Mac side reads and
+    carries the gap in its details instead (friend_events)."""
     tag = f"{kind_zh}（复刻）" if rerun else kind_zh
     verb = "今日开启" if opening_today else "已开启"
     lines = [f"明日方舟{tag}「{name}」{verb}。"]
@@ -242,6 +246,8 @@ def ak_activity_open_body(name: str, kind_zh: str, start_txt: str,
         lines.append(f"时间：{start_txt} 至 {end_txt}")
     else:
         lines.append(f"开启：{start_txt}")
+        if say_missing:
+            lines.append("结束：官方公告里没取到结束时间")
     lines.append("请留意调整刷图关卡与理智安排。")
     return "\n".join(lines)
 
@@ -329,6 +335,14 @@ def collect_second_round(labels: list[str]) -> str:
     """One line of the retry's body: the routes its first round found blocked were walked
     once more on their own (collect_retry._bring_up_and_run)."""
     return "补跑第一轮" + COLLECT_BLOCKED + "，单独又补了一轮：" + "、".join(labels)
+
+
+def collect_retry_head(run_id: str, started: str, finished: str) -> str:
+    """First line of every 「自动采集」 retry alarm: which game, which run's routes, and
+    when the retry ran (both clocks). Until 2026-12-01 the alarm opened straight on
+    「补跑仍失败：…」 and named neither the game nor the time (「信息严重缺失」)."""
+    when = f"北京 {started}开始补跑" + (f"，{finished}补完" if finished else "")
+    return f"终末地自动采集：{run_id or '（首趟记录号没取到）'} 那一趟有路线没走通；{when}。"
 
 
 def collect_retry_body(passed: list[str], failed: list[str], unknown: list[str], note: str) -> str:
@@ -493,7 +507,7 @@ ESSENCE_FILLER_SWITCHED = "🎯 终末地基质刷取已切刷垫子"
 
 def essence_filler_on(names: list[str]) -> str:
     """essence.step switched 基质刷取 to filler mode after a target-met run (daily report, once)."""
-    who = "和".join(names) if names else "勾选的武器"
+    who = "和".join(names) if names else "勾选的武器（武器名没读到）"
     return f"基质刷取：{who}的基质都齐了，已切成随机地区刷垫子，刻写券关了"
 
 

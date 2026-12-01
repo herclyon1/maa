@@ -408,13 +408,15 @@ def _claim_block(claim: dict) -> list[str]:
 
 def _fmt_failed(names: list[str], limit: int = 3, causes: dict | None = None) -> str:
     """Fold long failure lists: a run where everything failed is one line with a
-    count, not one line per task.
+    count, not one line per task - and every failed task is on it. Until 2026-12-01
+    only the first three were, then 「…」: the 11-28 alarm said 「失败于 14 项：基建任务、
+    信用点购物、转交委托…」 and eleven were never named (the user: 「信息严重缺失」).
     """
-    names = _with_causes(names, causes) or ["未知"]
+    names = _with_causes(names, causes) or ["未知（失败项没读到）"]
     # 「失败于」 marks the list as the failed steps, not the steps that ran.
     if len(names) <= limit:
         return "失败于：" + "、".join(names)
-    return f"失败于 {len(names)} 项：" + "、".join(names[:limit]) + "…"
+    return f"失败于 {len(names)} 项：" + "、".join(names)
 
 
 def _hm(dt: datetime) -> str:

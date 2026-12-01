@@ -614,8 +614,9 @@ def mark_notified(store, act: AkActivity, now: datetime) -> None:
     })
 
 
-def format_notice(act: AkActivity, now: datetime) -> tuple[str, str]:
-    """Plain-Chinese (title, body) for group and friend-event notification."""
+def format_notice(act: AkActivity, now: datetime, *, for_friend: bool = False) -> tuple[str, str]:
+    """Plain-Chinese (title, body) for the group, or (`for_friend`) the friend event's
+    text (no 「结束：…没取到」 line: friend_details carries the gap)."""
     now_bj = _as_bj(now)
     start_bj = _as_bj(act.start)
     start_txt = config.both_clocks(start_bj)
@@ -628,8 +629,19 @@ def format_notice(act: AkActivity, now: datetime) -> tuple[str, str]:
         end_txt=end_txt,
         rerun=act.rerun,
         opening_today=opening_today,
+        say_missing=not for_friend,
     )
     return texts.AK_ACTIVITY_OPEN, body
+
+
+def friend_details(act: AkActivity) -> dict:
+    """The friend event's structured fields (friend_events.emit_arknights_activity_open)."""
+    def iso(dt):
+        return _as_bj(dt).strftime("%Y-%m-%d %H:%M") if dt is not None else None
+    missing = [x for x, ok in (("活动名", act.name), ("活动类型", act.kind), ("结束时间", act.end)) if not ok]
+    return {"name": act.name, "kind": act.kind, "rerun": bool(act.rerun),
+            "start": iso(act.start), "end": iso(act.end), "source": act.source,
+            "missing": missing}
 
 
 def _stored_poll_at(store) -> float | None:
@@ -705,7 +717,8 @@ def _emit_friend_activity(eng, act: AkActivity, title: str, body: str, now_bj: d
             eng.cfg,
             activity_id=act.activity_id,
             title=title,
-            text=body,
+            text=format_notice(act, now_bj, for_friend=True)[1],
+            details=friend_details(act),
             now=now_bj,
             post=friend_post,
             sync=friend_sync,

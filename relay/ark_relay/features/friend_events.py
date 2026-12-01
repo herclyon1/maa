@@ -10,6 +10,17 @@ Only these four categories may ever be enqueued or delivered, and only to
   4. `endfield_essence_filler`: Endfield (终末地 only) target-mode essence farming
      finished and switched back to filler mode.
 
+Every event also carries `details`: the structured fields its text is made from
+(see each emit_*), so the Mac side can say all of them and name what is missing
+instead of falling back to a title-only shell (2026-12-01 the user, on a friend
+notice with neither the banner name nor its UP: 「信息严重缺失」):
+  * next_day_new_banner: {"banners": [{"game", "pool", "up", "up_from", "start",
+    "start_has_clock", "end", "missing"}, ...]} - every banner of that game opening then;
+  * monthcard_expiring_5d: {"days_left", "last_claim_date", "expire_date", "missing"};
+  * arknights_activity_open: {"name", "kind", "rerun", "start", "end", "source", "missing"};
+  * endfield_essence_filler: {"weapons": [...], "missing"}.
+`missing` lists the fields no source gave ([] when complete).
+
 Any other category, error/alarm, daily report, non-Arknights activity, non-Endfield
 essence filler notice, >5-day or expired monthcard, or wrong recipient raises
 ValueError immediately.
@@ -155,6 +166,19 @@ def _check_days_left(category: str, days_left: Any) -> int | None:
     return None
 
 
+def _plain_json(val: Any, depth: int = 0) -> bool:
+    """Only str / int / float / bool / None, lists and str-keyed dicts of those."""
+    if depth > 6:
+        return False
+    if val is None or isinstance(val, (str, int, float, bool)):
+        return True
+    if isinstance(val, list):
+        return all(_plain_json(x, depth + 1) for x in val)
+    if isinstance(val, dict):
+        return all(isinstance(k, str) and _plain_json(v, depth + 1) for k, v in val.items())
+    return False
+
+
 def validate_event(event: Any) -> dict[str, Any]:
     """Validate and normalize one friend-notify event. Raises ValueError on any violation."""
     if not isinstance(event, dict):
@@ -184,6 +208,11 @@ def validate_event(event: Any) -> dict[str, Any]:
         datetime.fromisoformat(created_at.strip().replace("Z", "+00:00"))
     except ValueError as exc:
         raise ValueError("事件创建时间格式不对") from exc
+    details = event.get("details")
+    if details is None:
+        details = {}
+    if not isinstance(details, dict) or not _plain_json(details):
+        raise ValueError("事件明细必须是只含文字、数字、列表的字典")
     return {
         "event_id": event_id.strip(),
         "category": category,
@@ -193,6 +222,7 @@ def validate_event(event: Any) -> dict[str, Any]:
         "text": text.strip(),
         "recipient_wechat_id": FRIEND_RECIPIENT_WECHAT_ID,
         "created_at": created_at.strip(),
+        "details": details,
     }
 
 
@@ -206,7 +236,8 @@ def build_event(*, event_id: str, category: str, game: str, title: str, text: st
                 days_left: int | None = None,
                 recipient_wechat_id: str = FRIEND_RECIPIENT_WECHAT_ID,
                 created_at: str | None = None,
-                now: datetime | None = None) -> dict[str, Any]:
+                now: datetime | None = None,
+                details: dict[str, Any] | None = None) -> dict[str, Any]:
     """Build and strictly validate a friend-notify event dict."""
     at = created_at
     if at is None:
@@ -221,6 +252,7 @@ def build_event(*, event_id: str, category: str, game: str, title: str, text: st
         "text": text,
         "recipient_wechat_id": recipient_wechat_id,
         "created_at": at,
+        "details": details or {},
     })
 
 
@@ -497,11 +529,26 @@ def emit(cfg_or_dir: Any, event: dict[str, Any], *, url: str | None = None,
 
 def emit_next_day_banner(cfg_or_dir: Any, game: str, when: datetime, who: str, *,
                          now: datetime | None = None, title: str = "", text: str = "",
+                         items: "list[dict[str, Any]] | None" = None,
                          url: str | None = None, post=None, sync: bool = False) -> bool:
-    """Emit a `next_day_new_banner` event for one banner opening tomorrow."""
-    stamp = f"{when:%m-%d}" if (when.hour, when.minute) == (0, 0) else f"{when:%m-%d %H:%M}"
+    """Emit a `next_day_new_banner` event for one game's banners opening tomorrow.
+
+    `items` (banners.notice_item, one per banner of `game` opening then, the first
+    being `when` / `who`) go into details["banners"] and each adds its own text line;
+    without them the one banner is described from `who` alone."""
+    from ark_relay.features import banners  # noqa: PLC0415
+    rows = list(items or []) or [banners.notice_item(game, when, who)]
+
+    def line(it: dict[str, Any]) -> str:
+        st = datetime.strptime(it["start"], "%Y-%m-%d %H:%M")
+        stamp = f"{st:%m-%d %H:%M}" if it.get("start_has_clock") else f"{st:%m-%d}"
+        label = (f"{'、'.join(it['up']) if it.get('up_from') == '卡池公告' else ''}「{it['pool']}」"
+                 if it.get("pool") else "、".join(it.get("up") or []))
+        return f"· {it['game']}　{stamp} 开" + (f"　{label}" if label else "")
+    first_line = f"· {game}　{when:%m-%d}" + ("" if (when.hour, when.minute) == (0, 0) else f" {when:%H:%M}") \
+        + " 开" + (f"　{who}" if who else "")
     ev_title = title or f"🎴 明天开新卡池：{game}"
-    ev_text = text or (f"· {game}　{stamp} 开" + (f"　{who}" if who else ""))
+    ev_text = text or "\n".join([first_line] + [line(it) for it in rows[1:]])
     ev = build_event(
         event_id=f"{CATEGORY_NEXT_DAY_BANNER}:{game}:{when:%Y%m%d%H%M}",
         category=CATEGORY_NEXT_DAY_BANNER,
@@ -510,6 +557,7 @@ def emit_next_day_banner(cfg_or_dir: Any, game: str, when: datetime, who: str, *
         title=ev_title,
         text=ev_text,
         now=now,
+        details={"banners": rows},
     )
     return emit(cfg_or_dir, ev, url=url, post=post, sync=sync)
 
@@ -517,11 +565,16 @@ def emit_next_day_banner(cfg_or_dir: Any, game: str, when: datetime, who: str, *
 def emit_monthcard_expiring(cfg_or_dir: Any, game: str, days_left: int, last_date: str = "", *,
                             now: datetime | None = None, text: str = "",
                             url: str | None = None, post=None, sync: bool = False) -> bool:
-    """Emit a `monthcard_expiring_5d` event (strictly 0 <= days_left <= 5)."""
+    """Emit a `monthcard_expiring_5d` event (strictly 0 <= days_left <= 5).
+
+    `last_date` is the last claim day (ISO), i.e. the card's last day: details carries
+    it as both `last_claim_date` and `expire_date`."""
     at = _to_server_tz(now)
+    last = str(last_date or "").strip()
+    expire = last
     ev_text = text or (
-        f"{game}月卡还剩 {days_left} 天，最后一次领取是 {last_date}"
-        if last_date else f"{game}月卡还剩 {days_left} 天，请及时续费"
+        f"{game}月卡还剩 {days_left} 天，最后一次领取是 {last}"
+        if last else f"{game}月卡还剩 {days_left} 天（最后领取日未取到），请及时续费"
     )
     ev = build_event(
         event_id=f"{CATEGORY_MONTHCARD_5D}:{game}:{at:%Y-%m-%d}:{days_left}",
@@ -531,14 +584,21 @@ def emit_monthcard_expiring(cfg_or_dir: Any, game: str, days_left: int, last_dat
         title="💳 月卡快到期",
         text=ev_text,
         now=at,
+        details={"days_left": days_left, "last_claim_date": last or None,
+                 "expire_date": expire or None,
+                 "missing": [] if last else ["最后领取日"]},
     )
     return emit(cfg_or_dir, ev, url=url, post=post, sync=sync)
 
 
 def emit_arknights_activity_open(cfg_or_dir: Any, activity_id: str, title: str, text: str, *,
                                  game: str = "明日方舟", now: datetime | None = None,
+                                 details: "dict[str, Any] | None" = None,
                                  url: str | None = None, post=None, sync: bool = False) -> bool:
-    """Emit an `arknights_activity_open` event (strictly Arknights only)."""
+    """Emit an `arknights_activity_open` event (strictly Arknights only).
+
+    `details`: {"name", "kind", "rerun", "start", "end", "source", "missing"}
+    (ak_activity.friend_details)."""
     ev = build_event(
         event_id=f"{CATEGORY_AK_ACTIVITY}:{activity_id}",
         category=CATEGORY_AK_ACTIVITY,
@@ -547,6 +607,7 @@ def emit_arknights_activity_open(cfg_or_dir: Any, activity_id: str, title: str, 
         title=title,
         text=text,
         now=now,
+        details=details,
     )
     return emit(cfg_or_dir, ev, url=url, post=post, sync=sync)
 
@@ -558,8 +619,9 @@ def emit_endfield_essence_filler(cfg_or_dir: Any, run_id: str,
                                  post=None, sync: bool = False) -> bool:
     """Emit an `endfield_essence_filler` event (strictly Endfield only)."""
     from ark_relay.core import texts  # noqa: PLC0415
+    names = [str(w).strip() for w in (weapons or []) if str(w).strip()]
     ev_title = title or texts.ESSENCE_FILLER_SWITCHED
-    ev_text = text or texts.essence_filler_friend_body(list(weapons or []))
+    ev_text = text or texts.essence_filler_friend_body(names)
     ev = build_event(
         event_id=f"{CATEGORY_ENDFIELD_ESSENCE_FILLER}:{run_id}",
         category=CATEGORY_ENDFIELD_ESSENCE_FILLER,
@@ -568,6 +630,7 @@ def emit_endfield_essence_filler(cfg_or_dir: Any, run_id: str,
         title=ev_title,
         text=ev_text,
         now=now,
+        details={"weapons": names, "missing": [] if names else ["目标武器"]},
     )
     return emit(cfg_or_dir, ev, url=url, post=post, sync=sync)
 

@@ -962,7 +962,7 @@ def maybe_run(eng, now: datetime | None = None, day: str | None = None) -> bool:
     if hardlock.active(eng.cfg.state_dir):
         hardlock.refused("采集路线单补")
         return False
-    from ark_relay.core import texts  # noqa: PLC0415
+    from ark_relay.core import config, texts  # noqa: PLC0415
     from ark_relay.core.config import SERVER_TZ, atomic_write_text  # noqa: PLC0415
     from ark_relay.features.preupdate import _spawn_interactive  # noqa: PLC0415
 
@@ -1061,7 +1061,8 @@ def maybe_run(eng, now: datetime | None = None, day: str | None = None) -> bool:
     if going_down():
         # 中继正在停止打断了补跑（尚未得出路线结论）：印记不写 finished，留待下次启动补跑；
         # 同时推企微群并经 errwatch 保底落盘，绝不静默跳过。
-        cut_body = f"中继正在停止，自动采集补跑停在一半（{note or '没有结论'}），下次启动会再补一次。\n待补路线：{names}"
+        cut_body = (texts.collect_retry_head(last["run_id"], config.both_clocks(now), "") + "\n"
+                    + f"中继正在停止，自动采集补跑停在一半（{note or '没有结论'}），下次启动会再补一次。\n待补路线：{names}")
         errs = eng.notifier.send(texts.COLLECT_RETRY_FAILED, cut_body, alert=True)
         log.warning("自动采集补跑：中继正在停止，补跑停在一半（%s），下次启动再补", note or "没有结论",
                     extra=errwatch.alarm(texts.COLLECT_RETRY_FAILED, cut_body) if errs
@@ -1084,7 +1085,9 @@ def maybe_run(eng, now: datetime | None = None, day: str | None = None) -> bool:
     from ark_relay.features import makeup  # noqa: PLC0415
     makeup._machinecheck(eng, {"kind": "采集路线", "script": "MaaEnd", "result": done,
                                "labels": {r: route_label(r, zh) for r in routes}})
-    body = texts.collect_retry_body([route_label(r, zh) for r in passed],
+    body = texts.collect_retry_head(last["run_id"], config.both_clocks(now),
+                                    config.both_clocks(datetime.now(tz=SERVER_TZ))) + "\n"
+    body += texts.collect_retry_body([route_label(r, zh) for r in passed],
                                     [route_label(r, zh) for r in failed],
                                     [route_label(r, zh) for r in unknown], note)
     if ev.get("second_round"):

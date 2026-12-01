@@ -1219,6 +1219,8 @@ def _stage_annihilation(engine, notifier, log) -> None:
                 lines.append(rolled.get(name) or gate.week_line())
             except Exception:
                 log.exception("%s 状态读不出来", name)
+                # said in the message too, not left out of it (2026-12-01 「信息严重缺失」)
+                lines.append(f"{'明日方舟' if name == '剿灭' else '鸣潮'} · {name}：这周的状态没读出来")
         notifier.send(texts.NEW_WEEK, "\n".join(lines))
     _annihilation_switch_off(engine, notifier, log)
 

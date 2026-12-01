@@ -791,9 +791,10 @@ def _part_failure_alert():
     check("单项带「失败于」", "失败于：任务执行：残象聚落" in body, True)
     _, many = format_failure(rec(failed_tasks=["一", "二", "三", "四", "五"]))
     check("多项写清共几项", "失败于 5 项：" in many, True)
-    check("多项只列前三个", many.count("、") >= 2 and "四" not in many, True)
+    # 12-01: 「失败于 14 项：基建任务、信用点购物、转交委托…」 named three of fourteen (「信息严重缺失」)
+    check("多项一个不落全列出来", all(x in many for x in ("一", "二", "三", "四", "五")) and "…" not in many, True)
     _, none = format_failure(rec(failed_tasks=[]))
-    check("一项都没有时不留空", "失败于：未知" in none, True)
+    check("一项都没有时不留空，明说没读到", "失败于：未知（失败项没读到）" in none, True)
 
     print("\n[理智有就写，没有就不许凭空出现]")
     _, with_sanity = format_failure(rec(raw={"sanity": 42, "sanity_full_at": "今天 21:30 回满"}))

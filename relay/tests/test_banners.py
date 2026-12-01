@@ -1910,7 +1910,12 @@ def _part_banners():  # noqa: C901
         check("PRTS 07:00 那行不顶掉官网 12:00", nxt, (datetime(2026, 10, 9, 12, 0), "克莱门莎「海渊巡游」"))
         check("官网的 12:00 进了来源闸", "10-09 12:00" in tr.starts, True)
         due = opening_tomorrow(datetime(2026, 10, 8, 21, 45), {"明日方舟": nxt} if isinstance(nxt, tuple) else {})
-        check("群通知写官网的 12:00", group_notice(due)[1], "· 明日方舟　10-09 12:00 开　克莱门莎「海渊巡游」")
+        check("群通知写官网的 12:00，结束时间没给就明说没取到",
+              group_notice(due)[1], "· 明日方舟　10-09 12:00 开　克莱门莎「海渊巡游」　·（结束时间未取到）")
+        ends = {("明日方舟", nxt[1]): tr.until["明日方舟"]} if isinstance(nxt, tuple) else {}
+        check("12-01 起：群通知带上官网的结束时间",
+              group_notice(due, ends)[1],
+              f"· 明日方舟　10-09 12:00 开　克莱门莎「海渊巡游」　· {tr.until['明日方舟']:%m-%d %H:%M} 结束")
         # A real rerun: an earlier row with the same six-star that has ended still marks it.
         old = _b.Banner("明日方舟", "旧池", ("克莱门莎",), datetime(2026, 1, 1, 16, 0), datetime(2026, 1, 15, 3, 59))
         out, _tr, _recs = _ak_offline(datetime(2026, 10, 8, 21, 45), [old], _ak_site_1006(), {"克莱门莎": 5})
