@@ -9,12 +9,6 @@ Skipped tests are registered here too and may stay at most one week.
 
 ## Todo
 
-- [ ] **Several new banners of one game opening the same day: only Arknights is covered**
-      (2026-12-01, A's ruling: not this round, recorded here). `banners.collect` keeps one next
-      banner per game; Arknights' official posts now add the others opening that day
-      (`Trace.also`, `arknights._arknights`), so the group's 「明天开新卡池」 and the friend event
-      name them all. Endfield (`endfield._ef_next`) and Wuthering Waves (`wuwa._wuwa`, e.g. a first
-      half with two characters) still give one: fill `Trace.also[game]` there the same way.
 - [ ] **MaaEnd 「赠送干员礼物」 fails intermittently** (2026-09-01 11:06; the 11:31 retry healed
       itself). When it recurs the evidence bundle holds the material; report it upstream by the rules
       under 「Upstream issues」 below.

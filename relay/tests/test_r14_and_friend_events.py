@@ -1090,6 +1090,152 @@ def _part_full_fields_1201():
     check("采集补跑开头是人话", texts.plain(head), [])
 
 
+def _part_multipool_ef_ww_1201():
+    """12-01 BACKLOG：终末地、鸣潮同一天开几个新池只播一个。方舟上午已用 Trace.also 补好；
+    这里两家照同一个结构：同日另开的池子进 trace.also，群播报、日报、好友事件 details.banners[]
+    一个不丢。两家近期官方数据里没有同日两池，用照官方原文格式写的夹具。"""
+    from ark_relay.features import banners, report
+    from ark_relay.features import endfield, wuwa  # after banners: they import from banners
+
+    def pipeline(game, now, rows, nxt, tr):
+        """日报那一段、来源记录、群播报和好友事件，按 _compose_daily 的顺序走一遍。"""
+        tmp = tmpdir(f"multipool-{game}-")
+        notifier = _FakeNotifier()
+        eng = _make_engine(tmp, notifier)
+        text = banners.render(rows, now, {game: nxt}, {}, tr)
+        banners.save_trace(eng.cfg.state_dir, now, text, tr)
+        report._announce_banners(eng, now, {game: nxt})
+        evs = friend_events.FriendEventQueue(eng.cfg.state_dir).pending()
+        return text, notifier.group_msgs, evs
+
+    # ── 终末地：版本更新说明写了同一时刻开的两个新干员池（另一个复刻池同日开，不算新池）
+    from ark_relay.features import friend_events
+    t0 = datetime(2026, 12, 16, 12, 0)
+    pools_n = [("示例甲", "甲之池", t0, True), ("示例乙", "乙之池", t0, True),
+               ("洛茜", "绯红瑰宝", t0, False), ("示例丁", "丁之池", datetime(2026, 12, 30, 12, 0), True)]
+    ends_n = {("示例甲", "甲之池"): datetime(2027, 1, 6, 11, 59), ("示例乙", "乙之池"): datetime(2027, 1, 6, 11, 59)}
+
+    class Off:
+        cms_posts: list = []
+        cms_rows: list = []
+        brief = None
+        brief_err = None
+
+    def run_ef(now, pools, ends, off):
+        real = (endfield._ef_bulletin, endfield.endfield_pools_from_notice, banners.endfield_pool_ends,
+                endfield._EfOfficial.read)
+        endfield._ef_bulletin = lambda: ("<p>版本更新说明</p>", [(n, p) for n, p, _w, d in pools if d], True)
+        endfield.endfield_pools_from_notice = lambda html: pools
+        banners.endfield_pool_ends = lambda html: ends
+        endfield._EfOfficial.read = classmethod(lambda cls, tr: off)
+        tr = banners.Trace.new()
+        try:
+            got, nx = endfield._endfield(None, lambda path: {"data": {"list": []}}, now, trace=tr)
+        finally:
+            (endfield._ef_bulletin, endfield.endfield_pools_from_notice, banners.endfield_pool_ends,
+             endfield._EfOfficial.read) = real
+        return got, nx, tr
+
+    now = datetime(2026, 12, 15, 10, 2)
+    got, nx, tr = run_ef(now, pools_n, ends_n, Off())
+    check("终末地下一期：同一时刻的第一个", nx, (t0, "示例甲「甲之池」"))
+    check("终末地同日另一个新池进 also（复刻池、别的日子的不算）",
+          tr.also.get("终末地"), [(t0, "示例乙「乙之池」", datetime(2027, 1, 6, 11, 59))])
+    text, msgs, evs = pipeline("终末地", now, got, nx, tr)
+    check("终末地日报两行下期，各带卡池名、UP、开、结束",
+          [ln for ln in text.splitlines() if ln.startswith("· 下期") and "官方未公告" not in ln],
+          ["· 下期：甲之池 · 示例甲 · 北京 12-16 12:00 开 · 01-06 11:59 结束",
+           "· 下期：乙之池 · 示例乙 · 北京 12-16 12:00 开 · 01-06 11:59 结束"])
+    check("终末地日报没扣下任何一行", tr.withheld, [])
+    check("终末地群播报一条两行", (len(msgs), msgs[0][1].splitlines() if msgs else None),
+          (1, ["· 终末地　12-16 12:00 开　示例甲「甲之池」　· 01-06 11:59 结束",
+               "· 终末地　12-16 12:00 开　示例乙「乙之池」　· 01-06 11:59 结束"]))
+    check("终末地好友事件 details.banners 两个池全字段",
+          [(b["pool"], b["up"], b["start"], b["end"], b["missing"]) for e in evs for b in e["details"]["banners"]],
+          [("甲之池", ["示例甲"], "2026-12-16 12:00", "2027-01-06 11:59", []),
+           ("乙之池", ["示例乙"], "2026-12-16 12:00", "2027-01-06 11:59", [])])
+
+    # 只有新版本导览给了下一版（公告、寻访说明都还没出）：导览里同一时刻的两个也都出来
+    class OffBrief(Off):
+        brief = ("示例版本", [
+            {"who": "示例甲「甲之池」", "open": t0, "listed": t0, "close": datetime(2027, 1, 6, 11, 59), "after_update": False},
+            {"who": "示例乙「乙之池」", "open": t0, "listed": t0, "close": None, "after_update": False}])
+    _got, nx, tr = run_ef(now, [], {}, OffBrief())
+    check("导览给的下一期", nx, (t0, "示例甲「甲之池」"))
+    check("导览同时刻另一池进 also，没写结束就是 None",
+          tr.also.get("终末地"), [(t0, "示例乙「乙之池」", None)])
+
+    # ── 鸣潮：版本说明下半两个新角色，各有自己的卡池
+    span = "活动时间✦ {a} ~ 2027年1月7日09:59（服务器时间）"
+
+    def rec(pool, char, start):
+        return {"tabTitle": f"[{pool}]\n角色活动唤取",
+                "content": f"<p>活动期间， 5星角色「{char}」，4星角色「釉瑚」 唤取概率限时提升！</p>"
+                           f"<p>✦{span.format(a=start)}</p>"}
+    first_half = {"tabTitle": "[甲之歌]\n角色活动唤取",
+                  "content": "<p>活动期间， 5星角色「示例甲」 唤取概率限时提升！</p>"
+                             "<p>✦活动时间✦ 3.9版本更新后 ~ 2026年12月20日09:59（服务器时间）</p>"}
+    body = ("<p>全新角色✦ 5星共鸣者「示例甲」 ※可通过[甲之歌]角色活动唤取获得。"
+            " 5星共鸣者「示例乙」 ※可通过[乙之歌]角色活动唤取获得。"
+            " 5星共鸣者「示例丙」 ※可通过[丙之歌]角色活动唤取获得。 ✦全新武器✦</p>")
+
+    def run_ww(now, recommend):
+        notice = {"game": [{"tabTitle": "「示例」\n3.9版本内容说明", "content": body}], "recommend": recommend}
+        running = [banners.Banner("鸣潮", "甲之歌", ("示例甲",), datetime(2026, 11, 30, 11, 0),
+                                  datetime(2026, 12, 20, 9, 59, 59))]
+
+        def js(url, *a, **k):
+            if url == wuwa._WW_NOTICE:
+                return notice
+            if url.endswith("/wiki/core/homepage/getPage"):
+                return {}
+            raise OSError(f"offline: {url}")
+
+        def text(url, *a, **k):
+            if url == wuwa._WW_SITE_ARTICLES:
+                return "[]"         # no maintenance post: none is due
+            raise OSError(f"offline: {url}")
+        real = (banners._json, banners._text, banners.parse_wuwa)
+        banners._json, banners._text, banners.parse_wuwa = js, text, (lambda home, name_of: running)
+        tr = banners.Trace.new()
+        try:
+            got, nx = wuwa._wuwa(now, {}, tr, None, lambda *a: {"data": {"list": []}}, lambda *a: {})
+        finally:
+            banners._json, banners._text, banners.parse_wuwa = real
+        return got, nx, tr
+
+    now = datetime(2026, 12, 19, 10, 2)
+    t1 = datetime(2026, 12, 20, 10, 0)
+    got, nx, tr = run_ww(now, [first_half, rec("乙之歌", "示例乙", "2026年12月20日10:00"),
+                               rec("丙之歌", "示例丙", "2026年12月20日10:00")])
+    check("鸣潮下一期只写第一个（不再把两个池拼成一个）", nx, (t1, "示例乙「乙之歌」"))
+    check("鸣潮同日另一池进 also，开、结束取它自己的唤取公告",
+          tr.also.get("鸣潮"), [(t1, "示例丙「丙之歌」", datetime(2027, 1, 7, 9, 59, 59))])
+    text, msgs, evs = pipeline("鸣潮", now, got, nx, tr)
+    check("鸣潮日报两行下期",
+          [ln for ln in text.splitlines() if ln.startswith("· 下期") and "官方未公告" not in ln],
+          ["· 下期：乙之歌 · 示例乙 · 北京 12-20 10:00 开 · 01-07 09:59 结束",
+           "· 下期：丙之歌 · 示例丙 · 北京 12-20 10:00 开 · 01-07 09:59 结束"])
+    check("鸣潮日报没扣下任何一行", tr.withheld, [])
+    check("鸣潮群播报一条两行", (len(msgs), msgs[0][1].splitlines() if msgs else None),
+          (1, ["· 鸣潮　12-20 10:00 开　示例乙「乙之歌」　· 01-07 09:59 结束",
+               "· 鸣潮　12-20 10:00 开　示例丙「丙之歌」　· 01-07 09:59 结束"]))
+    check("鸣潮好友事件 details.banners 两个池全字段",
+          [(b["pool"], b["up"], b["start"], b["end"], b["missing"]) for e in evs for b in e["details"]["banners"]],
+          [("乙之歌", ["示例乙"], "2026-12-20 10:00", "2027-01-07 09:59", []),
+           ("丙之歌", ["示例丙"], "2026-12-20 10:00", "2027-01-07 09:59", [])])
+
+    # 第二个池的唤取公告还没发：按版本说明它和第一个同半开，开、结束跟第一个
+    _got, nx, tr = run_ww(now, [first_half, rec("乙之歌", "示例乙", "2026年12月20日10:00")])
+    check("没自己公告的同半池跟第一个同开同止",
+          (nx, tr.also.get("鸣潮")),
+          ((t1, "示例乙「乙之歌」"), [(t1, "示例丙「丙之歌」", datetime(2027, 1, 7, 9, 59, 59))]))
+    # 自己公告写的是别的日子：不算这次开池
+    _got, nx, tr = run_ww(now, [first_half, rec("乙之歌", "示例乙", "2026年12月20日10:00"),
+                                rec("丙之歌", "示例丙", "2026年12月27日10:00")])
+    check("别的日子开的不进 also", (nx, tr.also.get("鸣潮")), ((t1, "示例乙「乙之歌」"), None))
+
+
 if __name__ == "__main__":
     raise SystemExit(run_parts([
         _part_r14_replay_snow_mountain,
@@ -1100,4 +1246,5 @@ if __name__ == "__main__":
         _part_friend_events_concurrent_stress,
         _part_set_maa_os4_medicine999,
         _part_full_fields_1201,
+        _part_multipool_ef_ww_1201,
     ]))

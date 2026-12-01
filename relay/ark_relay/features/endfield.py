@@ -198,6 +198,7 @@ def _endfield(cred, sk_get, now: datetime, trace: "Trace | None" = None,
     on = {c for b in live if b.start <= now <= b.end for c in b.chars} | {r["op"] for r in opened}
     nxt = _ef_next(now, on, debut, pools_n, off, notes, tr)
     _ef_until(nxt, offi, tr)
+    _ef_also(nxt, offi, on, now, tr)
     return got, nxt
 
 
@@ -215,6 +216,38 @@ def _ef_until(nxt: "tuple[datetime | None, str] | None", offi: "list[dict]", tr:
     if end is not None:
         tr.until["终末地"] = end
         tr.ends |= _stamps(end)
+
+
+def _ef_also(nxt: "tuple[datetime | None, str] | None", offi: "list[dict]", on: "set[str]",
+             now: datetime, tr: "Trace") -> None:
+    """Other new-operator banners opening the same day as the next one, into
+    tr.also["终末地"] as [(start, operator「banner」, end)]: the group's 「明天开新卡池」,
+    the daily report and the friend event name them all, as for Arknights
+    (arknights._arknights). Taken from every official source at once
+    (ef_official_pools: the bulletin, the notices, the briefing), so it does not
+    matter which of them gave the next banner; an operator already running or the
+    next banner's own operator is not another banner. 2026-12-01 the user, on
+    notices that named one banner of several: 「信息严重缺失」."""
+    if not nxt or nxt[0] is None:
+        return
+    first_op, first_pool = hub.split_who(nxt[1])
+    seen = {first_op}
+    more = []
+    for r in sorted(offi, key=lambda r: (r["start"] or datetime.max, r["op"])):
+        st = r["start"]
+        if (not r["debut"] or st is None or st <= now or st.date() != nxt[0].date()
+                or r["op"] in on or r["op"] in seen or (r["op"], r["pool"]) == (first_op, first_pool)):
+            continue
+        seen.add(r["op"])
+        more.append((st, f"{r['op']}「{r['pool']}」" if r["pool"] else r["op"], r["end"]))
+        tr.starts |= _stamps(st)
+        if r["end"] is not None:
+            tr.ends |= _stamps(r["end"])
+        tr.src("终末地", "预告", "、".join(r["by"]),
+               f"同日另一池：{more[-1][1]} 开 {st:%Y-%m-%d %H:%M}"
+               + (f" 止 {r['end']:%Y-%m-%d %H:%M}" if r["end"] else " 结束时刻未公布"))
+    if more:
+        tr.also["终末地"] = more
 
 
 def _ef_skland(pools: list, sk_get, failed: "list[str] | None") -> "list[Banner]":

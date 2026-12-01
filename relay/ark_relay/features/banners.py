@@ -110,8 +110,11 @@ class Trace:
     # label carries none (「3.8版本第一期」).
     notes: dict = field(default_factory=dict)
     # game -> [(start, who, end)] of further banners opening the same day as the one
-    # in `nexts` (Arknights posts a limited and a standard banner for one opening):
-    # announced with it, never dropped (2026-12-01 user: 「信息严重缺失」).
+    # in `nexts` (Arknights posts a limited and a standard banner for one opening;
+    # Endfield's official sources or a 鸣潮 half can name two new characters at once:
+    # arknights._arknights, endfield._ef_also, wuwa._wuwa_also): each gets its own
+    # 下期 line in render() and its own line in the group's 「明天开新卡池」 and the
+    # friend event, never dropped (2026-12-01 user: 「信息严重缺失」).
     also: dict = field(default_factory=dict)
 
     @classmethod
@@ -325,6 +328,19 @@ def render(banners: list[Banner], now: datetime,
             trace.withheld.append(f"{ln} ← {why}")
         else:
             lines.append(ln)
+        # Other banners opening the same day as the next one (Trace.also, filled by
+        # each game's reader): one 下期 line each, through the same source gate.
+        # 2026-12-01 the user: 「信息严重缺失」 - a second banner of one opening was
+        # in the group's notice but not in the report.
+        for st, w2, en in (trace.also.get(game, ()) if trace is not None and who and when else ()):
+            same = st == when
+            ln2 = _next_line(st, w2, swapped and same, nt.get(game, "") if same else "", en,
+                             trace.how.get(game, "") if same else "")
+            if why := gate_preview(ln2, trace):
+                log.warning("卡池下期没通过来源核对，扣下：%s ← %s", ln2, why)
+                trace.withheld.append(f"{ln2} ← {why}")
+            else:
+                lines.append(ln2)
         blocks.append("\n".join(lines))
     if not blocks:
         return ""

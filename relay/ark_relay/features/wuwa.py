@@ -1550,6 +1550,54 @@ def _wuwa_fill_from_notice(now: datetime, pools: "list[Banner]", notice_banners:
     return out
 
 
+def _wuwa_also(rest: "list[tuple[str, str]]", at: "datetime | None", notice_banners: "list[Banner]",
+               now: datetime, tr: "Trace") -> str:
+    """The next half has more than one new character (a half with two debuts, each
+    on its own banner): the first is the next banner, returned as character「banner」;
+    the others opening the same day go into tr.also["鸣潮"] as [(start, who, end)],
+    so the group's 「明天开新卡池」, the daily report and the friend event name every
+    one of them with its own banner, as for Arknights (arknights._arknights).
+    Before 12-01 they were joined into one 「A「甲」、B「乙」」 that the notice read
+    as a single banner named 乙 with 「A「甲」」 and B as its UP.
+
+    Each one's start and end are its own in-game banner notice's when it has posted
+    one; otherwise the half's: the version bulletin lists them as one half, and a
+    half's banners open and close together (3.8's first half: 莉莉、西格莉卡、仇远 all
+    「3.8版本更新后 ~ 2026年12月3日09:59」 in the notice of 2026-12-01). A character
+    whose own notice opens on another day is not part of this opening. With no
+    opening time yet (or one character) the line names them all as before."""
+    if at is None or len(rest) == 1:
+        return "、".join(f"{w}「{p}」" if p else w for w, p in rest)
+
+    def own(w: str, p: str) -> "Banner | None":
+        return next((x for x in notice_banners
+                     if x.start is not None and x.start > now and (x.name == p or w in x.chars)), None)
+    w0, p0 = rest[0]
+    first = own(w0, p0)
+    if first is not None and "鸣潮" not in tr.until:
+        tr.until["鸣潮"] = first.end
+        tr.ends |= _stamps(first.end)
+    until = tr.until.get("鸣潮")
+    more = []
+    for w, p in rest[1:]:
+        b = own(w, p)
+        st = b.start if b is not None else at
+        who = f"{w}「{p}」" if p else w
+        if st.date() != at.date():
+            tr.src("鸣潮", "预告", _WW_NOTICE, f"本版下半另一池 {who} 开 {st:%Y-%m-%d %H:%M}，不是同一天，不算这次开池")
+            continue
+        en = b.end if b is not None else until
+        more.append((st, who, en))
+        tr.starts |= _stamps(st)
+        if en is not None:
+            tr.ends |= _stamps(en)
+        tr.src("鸣潮", "预告", _WW_NOTICE if b is not None else "版本说明「全新角色」（与同半第一池同开同止）",
+               f"同日另一池：{who} 开 {st:%Y-%m-%d %H:%M}" + (f" 止 {en:%Y-%m-%d %H:%M}" if en else " 结束时刻未取到"))
+    if more:
+        tr.also["鸣潮"] = more
+    return f"{w0}「{p0}」" if p0 else w0
+
+
 def _wuwa(now: datetime, notes: "dict[str, str] | None" = None,
           trace: "Trace | None" = None, read_image=None, kuro_get=None, bili_get=None,
           site_get=None
@@ -1672,7 +1720,7 @@ def _wuwa(now: datetime, notes: "dict[str, str] | None" = None,
         tr.src("鸣潮", "预告", _WW_NOTICE, f"本版下半：{who}，" + (f"开 {at:%Y-%m-%d %H:%M}" if at else "开放时间公告未写"))
         if at is None and p and notice_ok:
             at = _wuwa_second_half(notice, p, w, now, end, read_image, notes, tr, kuro_get, bili_get, site=site_arg)
-        return got, (at, who)
+        return got, (at, _wuwa_also(rest, at, notice_banners, now, tr))
     # Both halves are done: the next banner belongs to the next version, whose
     # bulletin is not out yet. The wiki marks the characters the publisher has
     # previewed (the teaser badge), and the site posts the maintenance window a
