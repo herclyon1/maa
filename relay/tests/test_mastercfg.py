@@ -2387,6 +2387,19 @@ def _part_maaend_sanity():
           "理智将在 2026-08-26 09:07 回满。")
     check("已经满了就不说回满", collector._full_at_sentence(240, 240, 360, ref2), "")
     check("超上限也不说", collector._full_at_sentence(400, 360, 432, ref), "")
+
+    print("\n[超上限读数照实记、日报标溢出、不给回满时刻（2026-09-03 那趟真实读数 979→659）]")
+    # 09-03 MaaEnd 五次读数（时刻、数值是当天日志原文），每次领取步减 80：是游戏里真在走的数，
+    # 不是 OCR 把 103 读歪（103 和 979 认不混，读歪也不会每次整 80 地减）。森空岛只给基础理智，
+    # 中继不拿两者比对；之后 08-23～11-20 录下的读数没有再超上限的（BACKLOG 12-01 销账）。
+    got = parse("".join(f"[2026-09-03 {t}] 当前理智 {v}/360\n[2026-09-03 {t[:-4]}.999] 尝试使用理智消耗许可\n"
+                        for t, v in (("11:52:57.875", 979), ("11:55:09.730", 899), ("11:57:10.293", 819),
+                                     ("11:59:36.505", 739), ("12:01:29.861", 659))))
+    check("超上限读数不被压回上限：659 再减最后一次的 80", (got.get("sanity"), got.get("sanity_cap")), (579, 360))
+    from ark_relay.core import ledger
+    left = ledger._block_maaend({"sanity": 579, "sanity_full_at": ""}, {"sanity_cap": 360},
+                                datetime(2026, 9, 3, 12, 5, tzinfo=SERVER_TZ))[3]
+    check("日报剩余写明超上限在溢出，不编回满时刻", left, ["理智 579/360（已超上限，理智在溢出）"])
     # 速率本身也钉住：改错了会让每天的报告都给出错误的时刻。
     check("终末地 7 分 12 秒", collector._END_SANITY_SEC_PER_POINT, 432)
     check("鸣潮 6 分钟", collector._OKWW_SEC_PER_POINT, 360)

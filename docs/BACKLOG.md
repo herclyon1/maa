@@ -33,12 +33,6 @@ Skipped tests are registered here too and may stay at most one week.
         compiled-in logic that cannot be changed locally; upstream rewrote the NavMesh planner
         (#5434). Next step: run the two routes on their own in a gap that is not a maintenance day,
         and once they pass add them back to `AutoCollectRoutes`.
-- [ ] **The two Endfield 「理智」 numbers do not agree (2026-09-03, unresolved).** On the sinkhole
-      start screen MaaEnd OCR'd 「当前理智」 as 979/360 three times that day; Skland's `card/detail`
-      `dungeon` reported curStamina 103 / max 360 the same night with a slope of 1 point per 6
-      minutes - the server-side base sanity. The 979 very likely includes a temporary layer that does
-      not decrease when rewards are claimed. Waiting on the user's in-game numbers; until then a
-      reading above the cap is a screen reading and is paired with Skland's base sanity and its time.
 
 ## Decided, do not re-open
 
