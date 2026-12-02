@@ -2549,6 +2549,73 @@ def _part_banners():  # noqa: C901
             out, tr, recs = _ak_offline(when, [], _ak_site_1006())
             check(f"1108 ak: not open at {when:%m-%d %H:%M} -> nothing filled", tr.opens, [])
 
+    def _audit_1202_ak_game_bulletin() -> None:
+        """2026-12-02 #221：PRTS 滞后未收录当期卡池时，官网寻访公告与游戏内公告双官方源交叉核对一致入当期；
+        双源冲突判 ✗ 且 #66 报群；游戏内公告不可达或未收录时仍退回 official_fill 打 WARNING 报群。"""
+        from ark_relay.features import machinecheck as mc
+        from ark_relay.features import machinechecks as pb
+
+        now = datetime(2026, 12, 2, 21, 42)
+        body_ok = (
+            "<p>一、全新SideStory「星星不愿入睡」，活动关卡开启</p>"
+            "<p>二、【惊奇幻想夜】限时寻访开启</p>"
+            "<p>活动时间：12月02日 12:00 - 12月16日 03:59</p>"
+            "<p>★★★★★★：莫菲丝（占6★出率的50%）</p>"
+        )
+        posted_ts = int(datetime(2026, 11, 27, 12, 0, tzinfo=_b.SERVER_TZ).timestamp())
+        web_site = ak_site(
+            {"ACTIVITY": [("4913", "[活动预告]SideStory「星星不愿入睡」限时活动即将开启", posted_ts)]},
+            {"4913": ak_cms(body_ok)},
+        )
+
+        def dual_get(mode: str):
+            def get(u: str) -> str:
+                if u == _b._AK_GAME_LIST:
+                    items = [] if mode == "empty" else [
+                        {"cid": "8204", "title": "【惊奇幻想夜】\\n限时寻访开启", "displayTime": "2026-12-02"},
+                        {"cid": "0492", "title": "星星不愿入睡\\n活动即将开启", "displayTime": "2026-11-27"},
+                    ]
+                    return json.dumps({"code": 0, "data": {"list": items}}, ensure_ascii=False)
+                if u == _b._AK_GAME_POST.format(cid="8204"):
+                    # 模拟游戏内纯图跳转公告：content 为空，跳过
+                    return json.dumps({"code": 0, "data": {"header": "", "content": "", "displayTime": "2026-12-02"}}, ensure_ascii=False)
+                if u == _b._AK_GAME_POST.format(cid="0492"):
+                    html_txt = body_ok if mode == "match" else body_ok.replace("莫菲丝", "其他干员")
+                    return json.dumps({"code": 0, "data": {
+                        "header": "SideStory「星星不愿入睡」活动即将开启",
+                        "content": html_txt,
+                        "displayTime": "2026-11-27",
+                    }}, ensure_ascii=False)
+                return web_site(u)
+            return get
+
+        # 1. 双官方源一致：入当期、✓、0 WARNING、#66/#67 PASS
+        out, tr, recs = _ak_offline(now, [], dual_get("match"))
+        got = out[0] if isinstance(out, tuple) else out
+        text = render(got, now, {}, {}, tr)
+        check("1202 #221 ak: 双官方源核对后当期命中惊奇幻想夜",
+              "· 当期：惊奇幻想夜 · 莫菲丝 · 北京 12-16 03:59 结束" in text, True)
+        check("1202 #221 ak: checks 记为官网公告=游戏公告 ✓ 且无 WARNING",
+              ("明日方舟：官网公告=游戏公告 ✓" in tr.checks, _warned_msgs(recs, "惊奇幻想夜")), (True, []))
+        check("1202 #221 ak: #66 与 #67 均通过",
+              (pb._no_open_mismatch({"trace": tr}).status,
+               pb._opens_shown({"trace": tr, "text": text}).status),
+              (mc.PASS, mc.PASS))
+
+        # 2. 双官方源角色冲突：保留 ✗ 且 #66 FAIL 报群，绝不静默
+        out_c, tr_c, _recs_c = _ak_offline(now, [], dual_get("conflict"))
+        _ = out_c
+        check("1202 #221 ak: 双官方源冲突判 ✗ 且 #66 FAIL",
+              (any("✗" in c for c in tr_c.checks), pb._no_open_mismatch({"trace": tr_c}).status),
+              (True, mc.FAIL))
+
+        # 3. 游戏内公告无条目：退回 official_fill 打 WARNING 直推企微群
+        _out_e, tr_e, recs_e = _ak_offline(now, [], dual_get("empty"))
+        check("1202 #221 ak: 游戏内公告未收录时退回 official_fill 打 1 条 WARNING",
+              (any("资料站里没有在开的「惊奇幻想夜」" in c for c in tr_e.checks),
+               len(_warned_msgs(recs_e, "惊奇幻想夜"))),
+              (True, 1))
+
     def _audit_1108_wuwa() -> None:
         notice = json.loads((FX / "ww-notice-2026-10-05.json").read_text(encoding="utf-8"))
         now = datetime(2026, 10, 10, 12, 0)
@@ -2775,6 +2842,7 @@ def _part_banners():  # noqa: C901
         _audit_1108_endfield()
         _audit_1108_read_retry()
         _audit_1108_arknights()
+        _audit_1202_ak_game_bulletin()
         _audit_1108_wuwa()
         _audit_1108_gate()
         _audit_1108_first_end_doors()

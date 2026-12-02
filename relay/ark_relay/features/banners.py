@@ -1440,7 +1440,7 @@ def group_notice(due: "list[tuple[str, datetime, str]]",
 # opening_tomorrow, parse_wuwa, parse_wuwa_poster_first_end, save_trace,
 # update_arknights_history, update_endfield_history, update_wuwa_history,
 # wuwa_calendar_image
-from ark_relay.features.arknights import _AK_NEWS, _AK_NEWS_API, ak_news_pages, _AK_PAGES, _AK_POST, ak_post_text, _ak_posted, _ak_prts_rows, ak_rarity, AkPast, AkSection, _arknights, arknights_banner_posts, arknights_comm_lead, arknights_history, parse_ak_post, parse_arknights, parse_arknights_html, _PRTS, _PRTS_PAGE, _rarity_cache, six_star_only, update_arknights_history  # noqa: E402
+from ark_relay.features.arknights import _AK_GAME_LIST, _AK_GAME_POST, _AK_NEWS, _AK_NEWS_API, ak_news_pages, _AK_PAGES, _AK_POST, ak_post_text, _ak_posted, _ak_prts_rows, ak_rarity, AkPast, AkSection, _arknights, arknights_banner_posts, arknights_comm_lead, arknights_game_bulletins, arknights_history, parse_ak_post, parse_arknights, parse_arknights_html, _PRTS, _PRTS_PAGE, _rarity_cache, six_star_only, update_arknights_history  # noqa: E402
 from ark_relay.features.endfield import ef_banner_posts, _ef_brief_time, _EF_BRIEFING, ef_briefing_banners, ef_briefing_fetch, ef_briefing_next, _EF_BRIEFING_JS, _EF_BULLETIN, _EF_CMS_LIST, _EF_CMS_POST, ef_cms_posts, _EF_NEWS, ef_next_banner, ef_next_from_rows, ef_official_pools, _EF_SPAN, _endfield, endfield_history, endfield_next_from_briefing, endfield_next_from_news, endfield_pool_ends, endfield_pools_from_notice, parse_endfield, parse_endfield_notice, update_endfield_history  # noqa: E402
 from ark_relay.features.wuwa import parse_wuwa, parse_wuwa_calendar, parse_wuwa_notice_banners, parse_wuwa_preview, _wuwa, wuwa_calendar_image, _wuwa_calendar_start, _wuwa_first_half_end, _wuwa_second_half, wuwa_teased, _WW_NOTICE  # noqa: E402
 from ark_relay.features.wuwa import _bili_opus_poster, _bili_poster, _bili_space_feed, bili_shape, bili_sign, _BILI_TRIES, bili_wbi_keys, BiliFeedProblem, image_reader, _kuro_poster, KuroListProblem, ocr_strips, parse_wuwa_poster, parse_wuwa_poster_first_end, _site_poster, strip_plan, wuwa_bili_post, wuwa_first_half_notice_end, wuwa_gacha_notice, wuwa_news_post, _wuwa_poster_span, wuwa_site_post  # noqa: E402
@@ -1449,7 +1449,7 @@ from ark_relay.features.wuwa import update_wuwa_history, wuwa_history, wuwa_main
 __all__ = [
     "AkPast", "AkSection", "Banner", "BiliFeedProblem", "ForbiddenOverseasError", "KuroListProblem", "SERVER_TZ", "Trace",
     "ak_news_pages", "ak_post_text", "ak_rarity", "arknights_banner_posts",
-    "arknights_comm_lead", "arknights_history",
+    "arknights_comm_lead", "arknights_game_bulletins", "arknights_history",
     "bili_shape", "bili_sign", "bili_wbi_keys", "check_continuity", "collect", "crosscheck",
     "crosscheck_fix",
     "debut_only", "ef_banner_posts", "ef_briefing_banners", "ef_briefing_fetch", "ef_briefing_next",
@@ -1469,7 +1469,7 @@ __all__ = [
     "wuwa_gacha_notice", "wuwa_history", "wuwa_maint_notice", "wuwa_maint_window",
     "wuwa_maintenance", "wuwa_news_post", "wuwa_site_post", "wuwa_teased",
     # Private names listed because tests and scripts read or replace them as banners.X.
-    "_AK_NEWS", "_AK_NEWS_API", "_AK_PAGES", "_AK_POST", "_BILI_TRIES", "_EF_BRIEFING",
+    "_AK_GAME_LIST", "_AK_GAME_POST", "_AK_NEWS", "_AK_NEWS_API", "_AK_PAGES", "_AK_POST", "_BILI_TRIES", "_EF_BRIEFING",
     "_EF_BRIEFING_JS", "_EF_BULLETIN", "_EF_CMS_LIST", "_EF_CMS_POST", "_EF_NEWS",
     "_EF_SPAN", "_PRTS", "_PRTS_PAGE", "_WW_NOTICE", "_WW_SITE_ARTICLE",
     "_WW_SITE_ARTICLES", "_ak_posted", "_ak_prts_rows", "_arknights", "_bili_opus_poster",

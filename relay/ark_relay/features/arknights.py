@@ -155,6 +155,8 @@ def six_star_only(b: Banner, fetch=None, failed: "list[str] | None" = None) -> B
 _AK_NEWS = "https://ak.hypergryph.com/news"
 _AK_NEWS_API = "https://ak.hypergryph.com/api/news?category={cat}&page={page}"
 _AK_POST = "https://web-news.hypergryph.com/api/bulletin/{cid}?lang=zh-cn&code=arknights"
+_AK_GAME_LIST = "https://ak-webview.hypergryph.com/api/game/bulletinList?target=Android"
+_AK_GAME_POST = "https://ak-webview.hypergryph.com/api/game/bulletin/{cid}"
 
 
 def _ak_posted(ts) -> datetime:
@@ -307,6 +309,53 @@ def arknights_banner_posts(now: datetime, get=None, limit: int = 3, max_pages: i
                 out.append((sec.start, f"{'、'.join(sec.chars)}「{sec.name}」", posted, sec.end, cid))
             if len(out) >= limit:
                 return out[:limit]
+    return out[:limit]
+
+
+def arknights_game_bulletins(now: datetime, get=None, limit: int = 3
+                             ) -> "list[tuple[datetime, str, datetime, datetime, str]]":
+    """从鹰角官方游戏内公告接口提取最新非复刻限时寻访。
+
+    作为独立一手官方源，在 PRTS 未及时收录新卡池时与官网寻访公告交叉核对：
+    返回格式与 `arknights_banner_posts` 对齐，即
+    `[(开始时间, 干员「卡池名」, 公告日期, 结束时间, cid)]`。
+    """
+    _ = now
+    get = get or (lambda u: hub._text(u, _UA_BROWSER))
+    raw = json.loads(get(_AK_GAME_LIST))
+    if raw.get("code") != 0:
+        raise ValueError(f"方舟游戏内公告列表返回 code={raw.get('code')!r}")
+    out: list[tuple[datetime, str, datetime, datetime, str]] = []
+    seen, done = set(), set()
+    for it in (raw.get("data") or {}).get("list") or []:
+        cid = str(it.get("cid") or "").strip()
+        title = str(it.get("title") or "").replace("\\n", " ").replace("\n", " ").strip()
+        if not cid or cid in done or "开启" not in title:
+            continue
+        if ("复刻" in title and ("寻访" in title or "即将开启" in title)) or "常驻标准寻访" in title or "中坚寻访" in title:
+            continue
+        done.add(cid)
+        detail = json.loads(get(_AK_GAME_POST.format(cid=cid)))
+        if detail.get("code") != 0:
+            raise ValueError(f"方舟游戏内公告 {cid} 返回 code={detail.get('code')!r}")
+        data = detail.get("data") or {}
+        body_html = str(data.get("content") or "")
+        # 纯图弹窗公告没有 HTML 正文（如限时寻访跳转图），跳过并继续读取带完整细则的活动预告
+        if not body_html.strip():
+            continue
+        header = str(data.get("header") or "").replace("\\n", " ").replace("\n", " ").strip() or title
+        dt_str = str(it.get("displayTime") or data.get("displayTime") or "").strip()
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", dt_str):
+            posted = datetime.strptime(dt_str, "%Y-%m-%d")
+        else:
+            posted = _ak_posted(it.get("updatedAt") or data.get("updatedAt"))
+        for sec in parse_ak_post(header, _ef_cms_text(body_html), posted):
+            if sec.rerun or any(k in sec.name for k in _RERUN + _NOT_DEBUT) or (sec.name, sec.start) in seen:
+                continue
+            seen.add((sec.name, sec.start))
+            out.append((sec.start, f"{'、'.join(sec.chars)}「{sec.name}」", posted, sec.end, cid))
+        if len(out) >= limit:
+            return out[:limit]
     return out[:limit]
 
 
@@ -514,6 +563,74 @@ def _ak_post_upcoming(st: datetime, who: str, en: datetime, now: datetime,
     return not _ak_post_matches(st, pool, names, prts_running)
 
 
+def _ak_load_game_posts(now: datetime, seen_before, tr: "Trace") -> list:
+    """按需拉取并过滤鹰角游戏内公告；失败只记 INFO 并退回单源报群。"""
+    try:
+        got_gp = hub.arknights_game_bulletins(now)
+    except Exception:  # 游戏内公告仅作第二官方源，不可达时退回单官方源报群
+        log.info("方舟游戏内公告取不到，退回单官方源补全", exc_info=True)
+        return []
+    kept_gp = [p for p in got_gp if not seen_before(p[0], p[1])]
+    for gst, gwho, gposted, gen, gcid in kept_gp:
+        tr.src("明日方舟", "游戏公告", _AK_GAME_POST.format(cid=gcid),
+               f"{gwho} {gst:%Y-%m-%d %H:%M}~{gen:%Y-%m-%d %H:%M}（{gposted:%m-%d} 发）")
+    return kept_gp
+
+
+def _ak_match_game_banner(game_posts: list, pool: str, st: datetime, names: "tuple[str, ...]") -> "Banner | None":
+    """在游戏内公告列表里匹配与官网公告对应的在开卡池。"""
+    name_set = set(names)
+    for gst, gwho, _gp, gen, _gcid in game_posts:
+        gchars, gpool = hub.split_who(gwho)
+        gnames = tuple(x for x in gchars.split("、") if x)
+        if gpool == pool or (gst.date() == st.date() and bool(set(gnames) & name_set)):
+            return Banner("明日方舟", gpool, gnames, gst, gen)
+    return None
+
+
+def _ak_fill_from_official(b: Banner, cid: str, now: datetime, g_other: "Banner | None",
+                           tr: "Trace", debut: list, live: list) -> None:
+    """PRTS 缺失在开卡池时，有游戏内公告则双官方源交叉核对，否则按单官方源告警补全。"""
+    if g_other is None:
+        debut.append(b)
+        live.append(b)
+        end_s = f"{b.end:%Y-%m-%d %H:%M}" if b.end else "未知"
+        st_s = f"{b.start:%Y-%m-%d %H:%M}" if b.start else (b.start_note or "未知")
+        tr.src("明日方舟", "当期", f"{_AK_NEWS}/{cid}", f"{b.name} {'、'.join(b.chars)} {st_s}~{end_s}")
+        hub.official_fill("明日方舟", "资料站", b, "官网寻访公告", tr)
+        return
+    fixed, line = crosscheck_fix("明日方舟", "官网公告", b, "游戏公告", g_other, now, tr)
+    tr.checks.append(line)
+    debut.append(fixed)
+    live.append(fixed)
+    if fixed.end is not None:
+        tr.ends |= _stamps(fixed.end)
+    end_s = f"{fixed.end:%Y-%m-%d %H:%M}" if fixed.end else "未知"
+    tr.src("明日方舟", "当期", f"{_AK_NEWS}/{cid}",
+           f"{fixed.name} {'、'.join(fixed.chars)} {fixed.start:%Y-%m-%d %H:%M}~{end_s}")
+    if "✗" not in line:
+        log.info("明日方舟：资料站尚未收录「%s」，官网公告与游戏公告核对一致，按双官方源入当期", fixed.name)
+
+
+def _ak_fill_missing_open_banners(posts: list, prts_running: list, seen_before,
+                                  now: datetime, tr: "Trace", debut: list, live: list) -> None:
+    """补全已开启但 PRTS 尚未收录的官方卡池，优先与游戏内公告双源核对。"""
+    game_posts: list | None = None
+    for st, who, _p, en, cid in posts:
+        # 仅写「版本更新后」未写具体时刻的公告从次日起计入在开
+        if not (now.date() > st.date() if (st.hour, st.minute) == (0, 0) else st <= now) or now > en:
+            continue
+        chars, pool = hub.split_who(who)
+        names = tuple(x for x in chars.split("、") if x)
+        tr.opened("明日方舟", pool, chars, st, en, f"{_AK_NEWS}/{cid}")
+        if _ak_post_matches(st, pool, names, prts_running):
+            continue
+        if game_posts is None:
+            game_posts = _ak_load_game_posts(now, seen_before, tr)
+        b = Banner("明日方舟", pool, names, st, en)
+        _ak_fill_from_official(b, cid, now, _ak_match_game_banner(game_posts, pool, st, names), tr, debut, live)
+
+
 def _arknights(now: datetime, trace: "Trace | None" = None,
                leads: "dict[str, str] | None" = None,
                failed: "list[str] | None" = None
@@ -583,20 +700,7 @@ def _arknights(now: datetime, trace: "Trace | None" = None,
         if fixed is not b:
             live[i] = debut[debut.index(b)] = fixed
     prts_running = [r for r in rows if r.start <= now <= r.end]
-    for st, who, _p, en, cid in posts:
-        # a post that gives the opening day only (「版本更新后」) counts from the next day
-        if not (now.date() > st.date() if (st.hour, st.minute) == (0, 0) else st <= now) or now > en:
-            continue
-        chars, pool = hub.split_who(who)
-        names = tuple(x for x in chars.split("、") if x)
-        tr.opened("明日方舟", pool, chars, st, en, f"{_AK_NEWS}/{cid}")
-        if _ak_post_matches(st, pool, names, prts_running):
-            continue
-        b = Banner("明日方舟", pool, names, st, en)
-        debut.append(b)
-        live.append(b)
-        tr.src("明日方舟", "当期", f"{_AK_NEWS}/{cid}", f"{pool} {chars} {st:%Y-%m-%d %H:%M}~{en:%Y-%m-%d %H:%M}")
-        hub.official_fill("明日方舟", "资料站", b, "官网寻访公告", tr)
+    _ak_fill_missing_open_banners(posts, prts_running, _seen_before, now, tr, debut, live)
     if fut := [(st, who, en) for st, who, _p, en, _c in posts
                if _ak_post_upcoming(st, who, en, now, prts_running)]:
         st, who, en = min(fut)
