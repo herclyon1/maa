@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import shutil
+import threading
 from typing import Any, Callable
 from ark_relay.core import config as names, texts, mastercfg as masuser
 from datetime import datetime
@@ -106,13 +107,24 @@ ALLOWED = REVERSIBLE | MUTATING
 _STAGE_RE = re.compile(r"^[A-Za-z0-9]{1,4}-[A-Za-z0-9]{1,3}$")
 
 
+_CFG_OVERRIDE = threading.local()
+
+
 def _state_dir() -> Path:
     """The relay's state dir, as _skip_today / _weekly_boss read it."""
+    if v := getattr(_CFG_OVERRIDE, "state_dir", None):
+        return Path(v)
     return Path(os.environ.get("ARK_STATE_DIR", "./ark-state"))
 
 
+def _automas_dir() -> "str | None":
+    if v := getattr(_CFG_OVERRIDE, "automas_dir", None):
+        return str(v)
+    return os.environ.get("ARK_AUTOMAS_DIR")
+
+
 def _script_config() -> Path:
-    root = os.environ.get("ARK_AUTOMAS_DIR")
+    root = _automas_dir()
     if not root:
         raise RuntimeError("ARK_AUTOMAS_DIR 未设置")
     return Path(root) / "config" / "ScriptConfig.json"
@@ -203,7 +215,7 @@ def _stage_refusal(stage: str) -> str:
 
 def _is_maa(script: str) -> bool:
     """Is `script` (an AUTO-MAS display name) the MAA script?"""
-    automas = os.environ.get("ARK_AUTOMAS_DIR")
+    automas = _automas_dir()
     if automas:
         from ark_relay.core import plan  # noqa: PLC0415
         for s in plan._scripts(Path(automas) / "config").values():
@@ -638,12 +650,28 @@ Three things are mandatory here and none may be skipped:
     if path in _STAGE_PATHS and isinstance(value, str) and value.strip() not in ("-", "") and _is_maa(script):
         if why := _stage_refusal("" if value.strip() == "*" else value.strip()):
             return False, why
+    restore_day = ""
+    if _is_maa(script) and (path == "IfFight" or path.endswith(".IfFight")) and value is False:
+        restore_day = str(cmd.get("restore_after_day") or "").strip()
+        if restore_day:
+            try:
+                datetime.strptime(restore_day, "%Y-%m-%d")
+            except ValueError as exc:
+                return False, f"restore_after_day 日期格式不对（应为 YYYY-MM-DD）：{exc}"
     failed, before, now = _user_item_via_api(script, path, value)
     if failed:
         return False, failed
+    note = ""
+    if _is_maa(script) and (path == "IfFight" or path.endswith(".IfFight")):
+        from ark_relay.features import modes  # noqa: PLC0415
+        if value is False and restore_day:
+            modes.set_maa_fight_restore_after(_state_dir(), restore_day)
+            note = f"（将于 {restore_day} 次日自动恢复开启）"
+        elif value is True:
+            modes.clear_maa_fight_restore_after(_state_dir())
     if before == value:
-        return True, f"{script} 的 {path} 本来就是 {value!r}，没有改动"
-    return True, f"{script} 的 {path}：{before!r} → {now!r}"
+        return True, f"{script} 的 {path} 本来就是 {value!r}，没有改动{note}"
+    return True, f"{script} 的 {path}：{before!r} → {now!r}{note}"
 
 
 def _set_master(cmd: dict) -> tuple[bool, str]:
@@ -659,7 +687,7 @@ def _set_master(cmd: dict) -> tuple[bool, str]:
     path = str(cmd.get("path") or "").strip()
     if not game or not path or "value" not in cmd:
         return False, "set_master 需要 game、path 和 value"
-    automas = os.environ.get("ARK_AUTOMAS_DIR")
+    automas = _automas_dir()
     if not automas:
         return False, "ARK_AUTOMAS_DIR 未设置"
     from ark_relay.core import engine as engine_mod  # noqa: PLC0415
@@ -958,7 +986,7 @@ def _skip_today(queue: str, want_day: str = "") -> tuple[bool, str]:
                        "指令在收件箱里过期了，未生效。需要就重新排一条")
     queue = names.canonical(queue)
     from ark_relay.features import modes  # noqa: PLC0415
-    state_dir = Path(os.environ.get("ARK_STATE_DIR", "./ark-state"))
+    state_dir = _state_dir()
     # The page has one skip switch per queue, so a day holds several queues; a
     # second skip is added, not written over the first.
     if queue in modes.skipped_today_all(state_dir):
@@ -971,8 +999,8 @@ def _skip_today(queue: str, want_day: str = "") -> tuple[bool, str]:
 
 def _weekly_boss(cmd: dict) -> tuple[bool, str]:
     from ark_relay.features.weeklyboss import WeeklyBossGate  # noqa: PLC0415
-    state_dir = Path(os.environ.get("ARK_STATE_DIR", "./ark-state"))
-    gate = WeeklyBossGate(state_dir, os.environ.get("ARK_AUTOMAS_DIR"))
+    state_dir = _state_dir()
+    gate = WeeklyBossGate(state_dir, _automas_dir())
     before = gate._load().get("index")
     ok, msg = gate.configure(index=cmd.get("index"))
     if ok:
@@ -1065,12 +1093,11 @@ def apply_command(cmd: dict) -> tuple[bool, str]:
             # The phone's skip switch turned back on: drop the flag, or re-enable
             # the queue if the skip already engaged.
             from ark_relay.features.modes import unskip  # noqa: PLC0415
-            return unskip(Path(os.environ.get("ARK_STATE_DIR", "./ark-state")),
-                          os.environ.get("ARK_AUTOMAS_DIR"),
+            return unskip(_state_dir(), _automas_dir(),
                           str(cmd.get("queue") or names.MORNING))
         if action == "debug_mode":
             from ark_relay.features.modes import set_debug  # noqa: PLC0415
-            state_dir = Path(os.environ.get("ARK_STATE_DIR", "./ark-state"))
+            state_dir = _state_dir()
             # "cycles" counts scheduled power-ons to sit out; "days" is the
             # old spelling and is still honoured so an older inbox file keeps
             # working. One cycle - the default - means "until ten minutes
@@ -1141,4 +1168,17 @@ def _alarm_hold_cmd(cmd: dict) -> tuple[bool, str]:
     )
 
 
-__all__ = ['ALLOWED', 'DISPATCH_MODE', 'ESTOP_LAST', 'ESTOP_WINDOWS_FILE', 'MUTATING', 'REVERSIBLE', 'START_SHAPE_REFUSED', 'apply_command', 'dispatch_body', 'estop', 'estop_label', 'estop_windows', 'mas_post', 'mas_up', 'restore_script_in_queue', 'run_script', 'SkipError', 'skip_script_all_items', 'skip_script_in_queue']
+def apply_for_cfg(cfg, cmd: dict) -> tuple[bool, str]:
+    """Apply one internal command using paths from `cfg` (falls back to env vars)."""
+    prev_s = getattr(_CFG_OVERRIDE, "state_dir", None)
+    prev_a = getattr(_CFG_OVERRIDE, "automas_dir", None)
+    _CFG_OVERRIDE.state_dir = getattr(cfg, "state_dir", None)
+    _CFG_OVERRIDE.automas_dir = getattr(cfg, "automas_dir", None)
+    try:
+        return apply_command(cmd)
+    finally:
+        _CFG_OVERRIDE.state_dir = prev_s
+        _CFG_OVERRIDE.automas_dir = prev_a
+
+
+__all__ = ['ALLOWED', 'DISPATCH_MODE', 'ESTOP_LAST', 'ESTOP_WINDOWS_FILE', 'MUTATING', 'REVERSIBLE', 'START_SHAPE_REFUSED', 'apply_command', 'apply_for_cfg', 'dispatch_body', 'estop', 'estop_label', 'estop_windows', 'mas_post', 'mas_up', 'restore_script_in_queue', 'run_script', 'SkipError', 'skip_script_all_items', 'skip_script_in_queue']

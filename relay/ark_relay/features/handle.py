@@ -1300,7 +1300,15 @@ def _verify_outcome(eng, rec: RunRecord) -> str | None:
                     f"maa_dir={eng.cfg.maa_dir}，"
                     "MAA 自己的日志里没有这一轮的记录，基建做没做成核对不了")],
                     "MAA")
-            return _judged(rec, outcome.maa_checks(maa_log), "MAA")
+            expect_fight, cfg_stage = _maa_fight_context(eng)
+            if (not rec.raw.get("annihilation")
+                    and (expect_fight is True or (
+                        expect_fight is None and '"taskchain":"Fight"' in maa_log and "fight_count" in rec.raw))
+                    and not any(rec.raw.get(k) for k in ("sanity_spent", "fight_count", "stages", "run_times"))):
+                if (short := outcome.maa_sanity_short(maa_log)) and not rec.raw.get("maa_sanity_short"):
+                    _say_maa_fight_short(eng, rec, short)
+            return _judged(rec, outcome.maa_checks(
+                maa_log, raw=rec.raw, expect_fight=expect_fight, stage=cfg_stage), "MAA")
         if rec.script == "MaaEnd":
             # AUTO-MAS closes a retry round with one more record whose whole log
             # is MAAEND_NOTHING_TO_RUN_LOG - bookkeeping, not a run: no MaaEnd
@@ -2226,6 +2234,56 @@ def _annihilation_sanity_short(eng, rec: RunRecord) -> "dict | None":
         until = rec.finished + timedelta(minutes=5) if rec.duration_known else None
         return outcome.maa_sanity_short(_maa_app_log(eng.cfg.maa_dir, rec.started, until) or "")
     return None
+
+
+def _maa_fight_context(eng) -> tuple[bool | None, str]:
+    """Read (Task.IfFight, Stage) for active MAA users (live AUTO-MAS API first, else ScriptConfig.json)."""
+    try:
+        from ark_relay.core import mastercfg as masuser  # noqa: PLC0415
+        from ark_relay.features import stagegate  # noqa: PLC0415
+        users = stagegate._live_maa_users()
+        if users is None:
+            automas_dir = getattr(getattr(eng, "cfg", None), "automas_dir", None)
+            if not automas_dir:
+                return None, ""
+            data = masuser.read(Path(automas_dir) / "config" / "ScriptConfig.json")
+            script = stagegate._maa_script(data)
+            if script is None:
+                return None, ""
+            users = [u for u in masuser.user_data(script[1]).values()
+                     if isinstance(u, dict) and masuser.runs(masuser.info_view(u))]
+        if not users:
+            return None, ""
+        fight_vals: list[bool] = []
+        stage = ""
+        for u in users:
+            task = u.get("Task") or {}
+            if "IfFight" not in task:
+                continue
+            on = bool(task.get("IfFight"))
+            fight_vals.append(on)
+            if on and not stage:
+                info = masuser.info_view(u)
+                stage = str(info.get("Stage") or "").strip()
+        if not fight_vals:
+            return None, ""
+        if any(fight_vals):
+            return True, stage
+        return False, ""
+    except Exception:  # noqa: BLE001 - unreadable config falls back to log signal
+        return None, ""
+
+
+def _say_maa_fight_short(eng, rec: RunRecord, short: dict) -> None:
+    """Mark a normal MAA Fight round short of sanity and push the sanity-short alarm to the group."""
+    rec.raw["maa_sanity_short"] = short
+    _mark_raw_on_ledger(eng, rec, "maa_sanity_short", short)
+    errs = _push_now(eng, run_day(rec), "理智", rec.run_id, texts.MAA_SANITY_SHORT,
+                     texts.maa_sanity_short_body(short["have"], short["cost"],
+                                                 rec.started.astimezone(SERVER_TZ).strftime("%H:%M"),
+                                                 booked_ok=True, annihilation=False))
+    log.info("🟡 MAA 理智作战理智不够（%s/%s），没刷，AUTO-MAS 记成成功，%s", short["have"], short["cost"],
+             "没推出去，下一轮再推" if errs else "已报群")
 
 
 def _say_annihilation_short(eng, rec: RunRecord, short: dict) -> None:

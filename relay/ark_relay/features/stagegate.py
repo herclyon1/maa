@@ -342,7 +342,7 @@ def _live_maa_users(mas_get=None) -> "list[dict] | None":
 
 
 def run_verdict(automas_dir, maa_dir, at: datetime, problems: list | None = None,
-                every: list | None = None, *, mas_get=None) -> tuple[str, str, str]:
+                every: list | None = None, *, mas_get=None, state_dir=None) -> tuple[str, str, str]:
     """Will MAA accept the Fight stage AUTO-MAS sends at `at`? (verdict, stage, reason).
 
     problems: as in check - files that could not be read are added to it, not logged.
@@ -388,7 +388,16 @@ def run_verdict(automas_dir, maa_dir, at: datetime, problems: list | None = None
         if stages is None:
             verdicts.append((UNKNOWN, "", why))
             continue
-        each = [(s, *check(s, maa_dir, problems)) for s in stages]
+        each = []
+        for s in stages:
+            v, w = check(s, maa_dir, problems)
+            if v == YES:
+                from ark_relay.features import ak_activity  # noqa: PLC0415
+                if exp := ak_activity.expired_stage_info(s, automas_dir, maa_dir=maa_dir,
+                                                         state_dir=state_dir, now=at):
+                    v = NO
+                    w = f"活动「{exp['name']}」已于 {exp['end']:%m-%d %H:%M} 结束，关卡 {s} 已关闭"
+            each.append((s, v, w))
         if not each:
             verdicts.append((YES, "", ""))
         elif all(v == NO for _s, v, _w in each):
@@ -609,7 +618,7 @@ def _put_back(cfg, now: datetime, busy, restorer) -> None:
             sig = sig if sig is not None else _files_sig(cfg)
             if rec.get("sig") != sig:
                 rec["sig"], changed = sig, True
-                v, _stage, _w = run_verdict(cfg.automas_dir, cfg.maa_dir, due, [])
+                v, _stage, _w = run_verdict(cfg.automas_dir, cfg.maa_dir, due, [], state_dir=cfg.state_dir)
                 if v == YES:
                     why = "关卡现在走得到了"
         elif now >= due + timedelta(minutes=RESTORE_AFTER_MIN):
@@ -651,7 +660,8 @@ def _gate_due(cfg, notifier, q: dict, maa_name: str, due: datetime, now: datetim
               *, mas_get=None) -> None:
     problems: list = []
     every: list = []
-    v, stage, why = run_verdict(cfg.automas_dir, cfg.maa_dir, due, problems, every, mas_get=mas_get)
+    v, stage, why = run_verdict(cfg.automas_dir, cfg.maa_dir, due, problems, every,
+                                mas_get=mas_get, state_dir=cfg.state_dir)
     log.info("关卡门：%s %s 的 MAA 关卡 %s —— %s%s", q["name"], f"{due:%H:%M}", stage or "（当前关）",
              {YES: "走得到", NO: "走不到", UNKNOWN: "不知道，不拦"}[v], f"（{why}）" if why else "")
     # Files that could not be read: one WARNING per due (errwatch pushes each WARNING

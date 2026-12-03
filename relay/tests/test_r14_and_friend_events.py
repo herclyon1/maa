@@ -1236,6 +1236,200 @@ def _part_multipool_ef_ww_1201():
     check("别的日子开的不进 also", (nx, tr.also.get("鸣潮")), ((t1, "示例乙「乙之歌」"), None))
 
 
+def _part_expired_stage_fallback_and_restore_1203():
+    """Expired Arknights event stage auto-reverts to 1-7 + MedicineNumb=0, stagegate rejects it,
+    and dated MAA Task.IfFight=False auto-restores to True the following Beijing day."""
+    import logging
+    from ark_relay.core import plan
+    from ark_relay.core.config import SERVER_TZ
+    from ark_relay.core.statestore import StateStore
+    from ark_relay.features import ak_activity, commands, modes, stagegate
+
+    tmp = tmpdir("expired-stage-1203-")
+    notifier = _FakeNotifier()
+    eng = _make_engine(tmp, notifier)
+    maa_dir = eng.cfg.maa_dir
+    automas_dir = eng.cfg.automas_dir
+    (maa_dir / "cache" / "gui").mkdir(parents=True, exist_ok=True)
+    (maa_dir / "resource" / "tasks").mkdir(parents=True, exist_ok=True)
+    (maa_dir / "resource" / "tasks" / "tasks.json").write_text(
+        json.dumps({"OS-4": {}, "OS-5": {}, "XX-8": {}, "1-7": {}, "Episode1": {}}),
+        encoding="utf-8",
+    )
+
+    stage_act = {
+        "Official": {
+            "sideStoryStage": {
+                "SSReopen": {
+                    "Activity": {
+                        "Tip": "SideStory「雪山降临1101」复刻",
+                        "StageName": "雪山降临1101",
+                        "UtcStartTime": "2026/11/22 04:00:00",
+                        "UtcExpireTime": "2026/12/02 03:59:59",
+                        "TimeZone": 8,
+                    },
+                    "Stages": [
+                        {"Display": "SSReopen-OS", "Value": "SSReopen-OS"},
+                        {"Display": "OS-4", "Value": "OS-4"},
+                        {"Display": "OS-5", "Value": "OS-5"},
+                    ],
+                },
+                "actFuture": {
+                    "Activity": {
+                        "Tip": "SideStory「未来活动」",
+                        "StageName": "未来活动",
+                        "UtcStartTime": "2026/12/01 16:00:00",
+                        "UtcExpireTime": "2026/12/15 03:59:59",
+                        "TimeZone": 8,
+                    },
+                    "Stages": [{"Display": "FT-6", "Value": "FT-6"}],
+                },
+            }
+        }
+    }
+    (maa_dir / "cache" / "gui" / "StageActivityV2.json").write_text(
+        json.dumps(stage_act, ensure_ascii=False), encoding="utf-8",
+    )
+
+    user_state = {
+        "Info": {"Name": "arknights", "Status": True, "RemainedDay": 10},
+        "Stage": {
+            "StageMode": "Fixed",
+            "Stage": "OS-4",
+            "Stage_1": "OS-5",
+            "Stage_2": "-",
+            "Stage_3": "-",
+            "MedicineNumb": 999,
+        },
+        "Task": {"IfFight": True, "IfActivityFirst": False},
+    }
+    script_cfg = {
+        "instances": [{"uid": "sid-maa", "type": "MaaConfig"}],
+        "sid-maa": {
+            "Info": {"Name": "MAA", "Path": str(maa_dir)},
+            "Data": {"LastProxyDate": "2026-12-03"},
+            "UserData": {"uid-1": user_state},
+        },
+    }
+    (automas_dir / "config" / "ScriptConfig.json").write_text(
+        json.dumps(script_cfg, ensure_ascii=False), encoding="utf-8",
+    )
+
+    # Stateful fake AUTO-MAS backend API for real commands.apply_for_cfg execution
+    def _deep_merge(dst: dict, src: dict) -> None:
+        for k, v in src.items():
+            if isinstance(v, dict) and isinstance(dst.get(k), dict):
+                _deep_merge(dst[k], v)
+            else:
+                dst[k] = v
+
+    api_fails = [False]
+    orig_mas = commands._mas
+    orig_live = stagegate._live_maa_users
+
+    def fake_mas(path: str, body=None, timeout=10):
+        if api_fails[0] and "/update" in path:
+            return {"status": "error", "code": 500, "message": "模拟正在运行, 无法更新配置项"}
+        if path == "/api/scripts/get":
+            return {"data": {"sid-maa": {"Info": {"Name": "MAA", "Path": str(maa_dir)}}}}
+        if path == "/api/scripts/user/get":
+            return {"data": {"uid-1": user_state}}
+        if path == "/api/scripts/user/update":
+            _deep_merge(user_state, (body or {}).get("data") or {})
+            return {"status": "success", "code": 200}
+        raise AssertionError(f"unexpected _mas path: {path}")
+
+    commands._mas = fake_mas
+    stagegate._live_maa_users = lambda mas_get=None: [user_state]
+    try:
+        t_after = datetime(2026, 12, 2, 8, 46, tzinfo=SERVER_TZ)
+        # 1. Stagegate rejects expired OS-4 even though OS-4 exists in MAA resource/tasks
+        v, st, why = stagegate.run_verdict(automas_dir, maa_dir, t_after, [], state_dir=eng.cfg.state_dir)
+        check("stagegate rejects expired OS-4 despite task key present",
+              (v, st, "已于 12-02 03:59 结束" in why), (stagegate.NO, "OS-4", True))
+
+        # 2. Permanent / active / unknown stages are never touched
+        check("is_candidate_event_stage excludes permanent/mainline",
+              [ak_activity.is_candidate_event_stage(x) for x in ("1-7", "CE-6", "LS-6", "14-21-Hard", "PR-A-2", "OS-4", "XX-8")],
+              [False, False, False, False, False, True, True])
+        check("active FT-6 is not expired",
+              ak_activity.expired_stage_info("FT-6", automas_dir, maa_dir=maa_dir, state_dir=eng.cfg.state_dir, now=t_after),
+              None)
+        check("unknown XX-8 is not expired",
+              ak_activity.expired_stage_info("XX-8", automas_dir, maa_dir=maa_dir, state_dir=eng.cfg.state_dir, now=t_after),
+              None)
+
+        # 3. fallback_expired_stage reverts OS-4 -> 1-7, MedicineNumb -> 0, OS-5 -> "-", sends info notice
+        ok, detail = ak_activity.fallback_expired_stage(eng.cfg, notifier, now=t_after)
+        check("fallback_expired_stage succeeds and updates all fields",
+              (ok, user_state["Stage"]["Stage"], user_state["Stage"]["MedicineNumb"], user_state["Stage"]["Stage_1"]),
+              (True, "1-7", 0, "-"))
+        check("info notification sent once", [t for t, _b in notifier.sent_msgs], ["🔁 活动结束已切回 1-7"])
+        check("subsequent call is no-op once reverted to 1-7",
+              ak_activity.fallback_expired_stage(eng.cfg, notifier, now=t_after), (False, ""))
+
+        # 4. Persisted ak_activity_stages cache detects expired OS-4 even after StageActivityV2.json rotates
+        (maa_dir / "cache" / "gui" / "StageActivityV2.json").write_text(
+            json.dumps({"Official": {"sideStoryStage": {}}}, ensure_ascii=False), encoding="utf-8",
+        )
+        exp_cached = ak_activity.expired_stage_info("OS-4", automas_dir, maa_dir=maa_dir, state_dir=eng.cfg.state_dir, now=t_after)
+        check("cache retains OS-4 expiry after StageActivityV2.json rotates",
+              (exp_cached or {}).get("name"), "雪山降临1101")
+
+        # 5. Failure to write logs WARNING (never silenced)
+        user_state["Stage"]["Stage"] = "OS-4"
+        user_state["Stage"]["MedicineNumb"] = 999
+        api_fails[0] = True
+        warn_recs = []
+
+        class _W(logging.Handler):
+            def __init__(self):
+                super().__init__(logging.WARNING)
+            def emit(self, r):
+                warn_recs.append(r.getMessage())
+
+        wh = _W()
+        ak_activity.log.addHandler(wh)
+        try:
+            ok_fail, _ = ak_activity.fallback_expired_stage(eng.cfg, notifier, now=t_after)
+        finally:
+            ak_activity.log.removeHandler(wh)
+        check("failed fallback logs WARNING and returns False", (ok_fail, len(warn_recs) >= 1), (False, True))
+        api_fails[0] = False
+
+        # 6. Temporary Task.IfFight=False with restore_after_day="2026-12-03"
+        bad_ok, _ = commands.apply_for_cfg(eng.cfg, {
+            "action": "set_config", "script": "MAA", "path": "Task.IfFight",
+            "value": False, "restore_after_day": "not-a-date", "confirmed": True,
+        })
+        check("bad restore_after_day refused without touching IfFight",
+              (bad_ok, user_state["Task"]["IfFight"]), (False, True))
+
+        ok_off, msg_off = commands.apply_for_cfg(eng.cfg, {
+            "action": "set_config", "script": "MAA", "path": "Task.IfFight",
+            "value": False, "restore_after_day": "2026-12-03", "confirmed": True,
+        })
+        check("dated Task.IfFight=False persists restore_after_day and turns fight off",
+              (ok_off, user_state["Task"]["IfFight"], modes.maa_fight_restore_after(eng.cfg.state_dir), "2026-12-03" in msg_off),
+              (True, False, "2026-12-03", True))
+
+        # Still same day (2026-12-03 21:00): stays OFF
+        r_same, _ = modes.maybe_restore_maa_fight(eng.cfg, now=datetime(2026, 12, 3, 21, 0, tzinfo=SERVER_TZ))
+        check("does not restore on restore_after_day itself",
+              (r_same, user_state["Task"]["IfFight"], modes.maa_fight_restore_after(eng.cfg.state_dir)),
+              (False, False, "2026-12-03"))
+
+        # Next day (2026-12-04 08:45): auto-restores to True and clears marker
+        r_next, _ = modes.maybe_restore_maa_fight(eng.cfg, now=datetime(2026, 12, 4, 8, 45, tzinfo=SERVER_TZ))
+        check("auto-restores Task.IfFight=True the next Beijing day and clears marker",
+              (r_next, user_state["Task"]["IfFight"], modes.maa_fight_restore_after(eng.cfg.state_dir)),
+              (True, True, ""))
+        _ = plan, StateStore
+    finally:
+        commands._mas = orig_mas
+        stagegate._live_maa_users = orig_live
+
+
 if __name__ == "__main__":
     raise SystemExit(run_parts([
         _part_r14_replay_snow_mountain,
@@ -1247,4 +1441,5 @@ if __name__ == "__main__":
         _part_set_maa_os4_medicine999,
         _part_full_fields_1201,
         _part_multipool_ef_ww_1201,
+        _part_expired_stage_fallback_and_restore_1203,
     ]))

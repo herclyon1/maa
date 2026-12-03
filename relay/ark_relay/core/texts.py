@@ -230,6 +230,7 @@ ROUND_INCOMPLETE = "⚠️ 这一轮没干完"
 ACTIVITY_TOPUP = "🔁 鸣潮早班活跃没满，晚班补"
 ACTIVITY_TOPUP_WAIT = "鸣潮活跃晚班补还没完"
 AK_ACTIVITY_OPEN = "🎉 明日方舟活动开启"
+AK_STAGE_EXPIRED_FALLBACK = "🔁 活动结束已切回 1-7"
 # The daily report's banner section, a game whose banners could not be read: its block
 # stays with this line and the reason (banners.render), or the whole section is this one
 # line when building it failed (banner_not_read_section). The reason also goes to the
@@ -798,11 +799,14 @@ def restart_was_last(result: str, at: str) -> str:
             "这次之后没有再跑出一次记录。\n")
 
 
-def maa_sanity_short_body(have, cost, at: str, booked_ok: bool = False) -> str:
+def maa_sanity_short_body(have, cost, at: str, booked_ok: bool = False,
+                          *, annihilation: bool = True) -> str:
     """Body of MAA_SANITY_SHORT (outcome.maa_sanity_short read both numbers off MAA's log).
-    booked_ok: an Annihilation pass AUTO-MAS booked 「Success!」 all the same (handle._say_annihilation_short)."""
+    booked_ok: a pass AUTO-MAS booked 「Success!」 all the same (handle._say_annihilation_short / _say_maa_fight_short)."""
     if booked_ok:
-        return (f"{at} 开始的这一趟剿灭：MAA 读到理智 {have}，剿灭一次要 {cost}，一次都没打就停了，"
+        what = "剿灭" if annihilation else ""
+        need = "剿灭" if annihilation else "要打的关"
+        return (f"{at} 开始的这一趟{what}：MAA 读到理智 {have}，{need}一次要 {cost}，一次都没打就停了，"
                 "AUTO-MAS 却把这一趟记成成功。")
     return (f"{at} 开始的这一趟：MAA 读到理智 {have}，要打的关一次要 {cost}，一次都没打就停了，"
             "AUTO-MAS 把这一趟记成失败。")
@@ -1948,6 +1952,7 @@ def samples() -> list[str]:
         MAKEUP_RESTORE_PENDING, makeup_restore_skipped(""), makeup_restore_skipped("读不出母本"),
         ESSENCE_FOLLOWUP_WAIT, ESSENCE_FOLLOWUP_FAILED, ESSENCE_FOLLOWUP_RESTORE_FAILED,
         essence_followup_failed(169, "读写母本失败"),
+        AK_STAGE_EXPIRED_FALLBACK,
     ]
 
 

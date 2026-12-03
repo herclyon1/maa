@@ -226,8 +226,7 @@ And the ratios are not uniform - check each one rather than assuming:
 Sources: [固源岩组](https://prts.wiki/w/%E5%9B%BA%E6%BA%90%E5%B2%A9%E7%BB%84),
 [酮凝集组](https://prts.wiki/w/%E9%85%AE%E5%87%9D%E9%9B%86%E7%BB%84) on PRTS.
 
-`StageMode: Fixed` with all alternates disabled means an expired event stage
-fails every run. Whenever the current stage is an event stage, its end time is a
+`StageMode: Fixed` with all alternates disabled would fail once an event ends if left on an expired event stage. To prevent silent zero-sanity runs, `ak_activity.fallback_expired_stage` checks active fixed MAA stages against `StageActivityV2.json` (plus cached end times in `state.json`) and automatically reverts expired event stages back to `1-7` with `MedicineNumb=0`, `stagegate.run_verdict` rejects expired event stages before the shift runs, and `outcome.maa_checks` alarms whenever an `IfFight=true` run spends 0 sanity and fights 0 battles. Whenever a scheduled shift starts a fixed event stage, its end time is a
 hard deadline for changing it.
 
 ### Two shapes of queue error, do not conflate them

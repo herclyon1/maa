@@ -4248,5 +4248,97 @@ def _part_slice_l_activity_and_okww_outcome():
     check("强敌体力不足停刷（无无音区传送）：不误报无音区", outcome._okww_farm(boss_short), ("", ""))
 
 
+def _part_maa_zero_fight_alarm_1203():
+    """MAA IfFight=True spending 0 sanity / 0 fights alarms cleanly; IfFight=False and annihilation pass."""
+    import json
+    from datetime import datetime
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from ark_relay.core import texts
+    from ark_relay.core.config import Config, RunRecord, SERVER_TZ
+    from ark_relay.core.engine import Engine
+    from ark_relay.core.ledger import State
+    from ark_relay.features import handle, outcome
+
+    asst_base = "\n".join([
+        '[2026-12-02 21:32:05][INF] Assistant::append_callback | TaskChainStart {"taskchain":"StartUp","taskid":1}',
+        '[2026-12-02 21:33:00][INF] Assistant::append_callback | TaskChainCompleted {"taskchain":"StartUp","taskid":1}',
+        '[2026-12-02 21:33:01][INF] Assistant::append_callback | TaskChainStart {"taskchain":"Fight","taskid":2}',
+        '[2026-12-02 21:33:05][INF] Assistant::append_callback | TaskChainCompleted {"taskchain":"Fight","taskid":2}',
+        '[2026-12-02 21:33:06][INF] Assistant::append_callback | TaskChainStart {"taskchain":"Infrast","taskid":3}',
+        '[2026-12-02 21:40:00][INF] Assistant::append_callback | TaskChainCompleted {"taskchain":"Infrast","taskid":3}',
+        '[2026-12-02 21:40:01][INF] Assistant::append_callback | TaskChainStart {"taskchain":"CloseDown","taskid":4}',
+        '[2026-12-02 21:40:05][INF] Assistant::append_callback | TaskChainCompleted {"taskchain":"CloseDown","taskid":4}',
+    ])
+
+    # 1. IfFight=True + 0 sanity/0 fights -> fails outcome check and produces plain-Chinese body
+    c_zero = outcome.maa_checks(asst_base, raw={"fight_count": 0}, expect_fight=True, stage="OS-4")
+    msg_zero = outcome.summarize(c_zero, "MAA")
+    check("IfFight=True + 0 fights fails", msg_zero is not None and "OS-4" in msg_zero and "0 理智" in msg_zero, True)
+    msg_zero_num = outcome.summarize(outcome.maa_checks(asst_base, raw={"fight_count": 0}, expect_fight=True, stage="1-7"), "MAA")
+    check("zero-fight alarm wording passes texts.plain", texts.plain(msg_zero_num or ""), [])
+
+    # 2. IfFight=True even when Fight chain never started -> fails
+    no_fight_log = "\n".join(ln for ln in asst_base.splitlines() if "Fight" not in ln)
+    c_missing = outcome.maa_checks(no_fight_log, raw={}, expect_fight=True, stage="OS-4")
+    check("IfFight=True without Fight chain fails", outcome.summarize(c_missing, "MAA") is not None, True)
+
+    # 3. IfFight=False + 0 fights -> passes (e.g. intentional rest day)
+    c_off = outcome.maa_checks(no_fight_log, raw={"fight_count": 0}, expect_fight=False, stage="1-7")
+    check("IfFight=False + 0 fights is green", outcome.summarize(c_off, "MAA"), None)
+
+    # 4. Annihilation pass + 0 regular fights -> not treated as failed regular fight
+    c_anni = outcome.maa_checks(asst_base, raw={"annihilation": True, "fight_count": 0}, expect_fight=True, stage="OS-4")
+    check("annihilation pass skipped by regular-fight check", outcome.summarize(c_anni, "MAA"), None)
+
+    # 5. Normal farming -> passes
+    c_ok = outcome.maa_checks(asst_base, raw={"sanity_spent": 72, "fight_count": 6, "stages": ["1-7"]}, expect_fight=True, stage="1-7")
+    check("IfFight=True + 72 sanity spent is green", outcome.summarize(c_ok, "MAA"), None)
+
+    # 6. End-to-end handle._verify_outcome with maa_sanity_short marks raw & sends MAA_SANITY_SHORT (non-annihilation wording)
+    root = tmpdir("maa-zero-fight-")
+    automas = root / "AUTO-MAS"
+    maa_dir = root / "MAA"
+    state_dir = root / "state"
+    (automas / "config").mkdir(parents=True, exist_ok=True)
+    (maa_dir / "debug").mkdir(parents=True, exist_ok=True)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    user_cfg = {
+        "Info": {"Name": "ark", "Status": True, "RemainedDay": 10},
+        "Stage": {"StageMode": "Fixed", "Stage": "1-7", "MedicineNumb": 0},
+        "Task": {"IfFight": True},
+    }
+    (automas / "config" / "ScriptConfig.json").write_text(json.dumps({
+        "instances": [{"uid": "m1", "type": "MaaConfig"}],
+        "m1": {"Info": {"Name": "MAA", "Path": str(maa_dir)}, "UserData": {"u1": user_cfg}},
+    }), encoding="utf-8")
+    short_log = (
+        "[2026-12-03 09:00:00][INF] Assistant::append_callback | TaskChainStart {\"taskchain\":\"StartUp\"}\n"
+        "[2026-12-03 09:01:00][INF] Assistant::append_callback | TaskChainCompleted {\"taskchain\":\"StartUp\"}\n"
+        "[2026-12-03 09:01:05][INF] Assistant::append_callback | TaskChainStart {\"taskchain\":\"Fight\"}\n"
+        "[2026-12-03 09:01:10][INF] analyze_sanity_remain Current Sanity: 3 , Max Sanity: 135\n"
+        "[2026-12-03 09:01:11][INF] SubTaskExtraInfo {\"details\":{\"sanity_cost\":6,\"series\":1,\"times_finished\":0}}\n"
+        "[2026-12-03 09:01:15][INF] Assistant::append_callback | TaskChainCompleted {\"taskchain\":\"Fight\"}\n"
+    )
+    (maa_dir / "debug" / "asst.log").write_text(short_log, encoding="utf-8")
+    notes = _Notes()
+    cfg = Config(history_dir=root, automas_dir=automas, maa_dir=maa_dir, state_dir=state_dir)
+    eng = Engine(cfg, _NoSource(), State(state_dir), notes)
+    rec = RunRecord(
+        run_id="2026-12-03/arknights/MAA-01-00-00",
+        script="MAA",
+        user="ark",
+        started=datetime(2026, 12, 3, 9, 0, tzinfo=SERVER_TZ),
+        finished=datetime(2026, 12, 3, 9, 2, tzinfo=SERVER_TZ),
+        ok=True,
+        failed_tasks=[],
+        raw={"fight_count": 0},
+    )
+    msg_short = handle._verify_outcome(eng, rec)
+    check("sanity short sends MAA_SANITY_SHORT without ROUND_INCOMPLETE",
+          (msg_short, rec.raw.get("maa_sanity_short"), len(notes.sent),
+           notes.sent[0][0] if notes.sent else "", "剿灭" not in (notes.sent[0][1] if notes.sent else "")),
+          (None, {"have": 3, "cost": 6}, 1, texts.MAA_SANITY_SHORT, True))
+
+
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_activity_topup, _part_attempts_streak, _part_claim_no_claim_gate, _part_drops, _part_episodes, _part_flush_waits_own_script, _part_gathering_route_node_failed, _part_healthcheck_annihilation, _part_kuro_error_code, _part_logfile_silent, _part_logslice_new_year, _part_main_logfile_silent, _part_monthcard, _part_nofarm_visible, _part_refresh_raw_unread, _part_revive_gates, _part_scan_skips_seen, _part_setup_tasks_verify, _part_tape, _part_transitional, _part_undone_fallback_full, _part_verdict_no_history_log, _part_weekly_three_claims, _part_maa_checks, _part_maa_closedown_postaction, _part_maa_config_rejected, _part_maa_start_watchdog, _part_maa_unreachable_cleared_notes, _part_maa_window_overlap, _part_maa_write_master_first, _part_maa_unreachable, _part_outcome_main, _part_outcome_nest_words, _part_gamelog_errors, _part_m6_counts, _part_m6_okww, _part_collector_db_order_and_oserror, _part_slice_l_activity_and_okww_outcome]))
+    sys.exit(run_parts([_part_activity_topup, _part_attempts_streak, _part_claim_no_claim_gate, _part_drops, _part_episodes, _part_flush_waits_own_script, _part_gathering_route_node_failed, _part_healthcheck_annihilation, _part_kuro_error_code, _part_logfile_silent, _part_logslice_new_year, _part_main_logfile_silent, _part_monthcard, _part_nofarm_visible, _part_refresh_raw_unread, _part_revive_gates, _part_scan_skips_seen, _part_setup_tasks_verify, _part_tape, _part_transitional, _part_undone_fallback_full, _part_verdict_no_history_log, _part_weekly_three_claims, _part_maa_checks, _part_maa_closedown_postaction, _part_maa_config_rejected, _part_maa_start_watchdog, _part_maa_unreachable_cleared_notes, _part_maa_window_overlap, _part_maa_write_master_first, _part_maa_unreachable, _part_outcome_main, _part_outcome_nest_words, _part_gamelog_errors, _part_m6_counts, _part_m6_okww, _part_collector_db_order_and_oserror, _part_slice_l_activity_and_okww_outcome, _part_maa_zero_fight_alarm_1203]))

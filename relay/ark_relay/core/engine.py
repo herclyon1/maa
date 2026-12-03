@@ -817,6 +817,17 @@ class Engine:
         """Before each MAA due: pull MAA from that queue run when its stage cannot be
         navigated to; put it back afterwards (stagegate.py). Local files only.
         lead_min: the boot pass looks further ahead (stagegate.BOOT_LEAD_MIN)."""
+        if getattr(self.cfg, "automas_dir", None) and not self._scripts_running() and not script_config_open(self.cfg.automas_dir):
+            try:
+                from ark_relay.features import modes  # noqa: PLC0415
+                modes.maybe_restore_maa_fight(self.cfg, now=now)
+            except Exception:
+                log.exception("恢复明日方舟临时关闭的理智作战开关时出错")
+            try:
+                from ark_relay.features import ak_activity  # noqa: PLC0415
+                ak_activity.fallback_expired_stage(self.cfg, self.notifier, now=now)
+            except Exception:
+                log.exception("检查并自动切回过期明日方舟活动关卡时出错")
         from ark_relay.features import stagegate  # noqa: PLC0415
         stagegate.step(self.cfg, self.notifier, now, busy=self._scripts_running,
                        lead_min=lead_min or stagegate.LEAD_MIN)

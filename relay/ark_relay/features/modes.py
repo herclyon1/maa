@@ -961,6 +961,59 @@ def _maybe_restore(state_dir: Path, automas_dir: Path | None,
     return out
 
 
+# ── MAA Task.IfFight temporary disable: auto-restore the day after ─────────
+def maa_fight_restore_after(state_dir) -> str:
+    """Return stored YYYY-MM-DD deadline after which MAA Task.IfFight auto-restores, or ''."""
+    if not state_dir:
+        return ""
+    raw = str(_store(state_dir).get("modes", "maa_fight_restore_after") or "").strip()
+    if not raw:
+        return ""
+    try:
+        datetime.strptime(raw, "%Y-%m-%d")
+        return raw
+    except ValueError:
+        return ""
+
+
+def set_maa_fight_restore_after(state_dir, day: str) -> None:
+    """Persist YYYY-MM-DD deadline after which MAA Task.IfFight auto-restores."""
+    clean = str(day or "").strip()
+    datetime.strptime(clean, "%Y-%m-%d")
+    _store(state_dir).set("modes", "maa_fight_restore_after", clean)
+
+
+def clear_maa_fight_restore_after(state_dir) -> None:
+    """Remove any pending auto-restore deadline for MAA Task.IfFight."""
+    if state_dir:
+        _store(state_dir).pop("modes", "maa_fight_restore_after")
+
+
+def maybe_restore_maa_fight(cfg, *, now: datetime | None = None, apply_cmd=None) -> tuple[bool, str]:
+    """Re-enable MAA Task.IfFight when a dated temporary disable has passed."""
+    sd = getattr(cfg, "state_dir", None)
+    if not sd:
+        return False, ""
+    day = maa_fight_restore_after(sd)
+    if not day:
+        return False, ""
+    cur = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
+    if cur.strftime("%Y-%m-%d") <= day:
+        return False, ""
+    from ark_relay.features import hardlock  # noqa: PLC0415
+    if hardlock.active(sd):
+        return False, ""
+    from ark_relay.features import commands  # noqa: PLC0415
+    cmd = {"action": "set_config", "script": "MAA", "path": "Task.IfFight", "value": True, "confirmed": True}
+    ok, msg = (apply_cmd(cmd) if apply_cmd is not None else commands.apply_for_cfg(cfg, cmd))
+    if ok:
+        clear_maa_fight_restore_after(sd)
+        log.info("明日方舟「不刷理智」临时开关已过 %s，已自动恢复开启：%s", day, msg)
+        return True, msg
+    log.warning("明日方舟「不刷理智」已过 %s，自动恢复开启理智作战失败：%s", day, msg)
+    return False, msg
+
+
 # ── Tacet settlement screenshot push: a phone switch, off by default ─────────
 def tacet_shots_on(state_dir) -> bool:
     return (Path(state_dir) / "tacet-shots.on").exists()

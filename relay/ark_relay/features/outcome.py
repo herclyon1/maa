@@ -1668,7 +1668,8 @@ def _closedown_after_all_done(text: str) -> bool:
     return start > 0 and "AllTasksCompleted" in text[:start]
 
 
-def maa_checks(text: str) -> list[Check]:
+def maa_checks(text: str, *, raw: dict | None = None, expect_fight: bool | None = None,
+               stage: str = "") -> list[Check]:
     """Verify one MAA run. `text` is the asst.log within that run's time window."""
     text = _one_run_only(text)
     started: Counter = Counter()
@@ -1702,6 +1703,30 @@ def maa_checks(text: str) -> list[Check]:
                      "开了没收尾：" + "、".join(sorted(dangling))))
     out.append(Check("没有哪一项报错或被中止", not bad,
                      "" if not bad else "、".join(sorted(set(bad)))))
+    if raw is not None and not raw.get("annihilation"):
+        should_fight = (expect_fight is True) or (
+            expect_fight is None and started.get("Fight", 0) > 0 and "fight_count" in raw
+        )
+        if should_fight:
+            fought = bool(
+                raw.get("sanity_spent")
+                or raw.get("fight_count")
+                or raw.get("stages")
+                or raw.get("run_times")
+            )
+            if fought:
+                out.append(Check("理智作战实际刷了关", True, ""))
+            elif raw.get("maa_sanity_short") or maa_sanity_short(text):
+                pass
+            else:
+                stage_note = f"（当前设的关卡是 {stage}）" if stage else ""
+                if rejected := str(raw.get("maa_config_rejected") or "").strip():
+                    detail = f"理智作战未刷任何关卡（{rejected}）"
+                elif "Fight" not in started:
+                    detail = f"理智作战开关开着{stage_note}，但这一轮没有执行理智作战任务、消耗 0 理智"
+                else:
+                    detail = f"理智作战开关开着{stage_note}，但消耗 0 理智、未进任何关卡（活动关已过期或没能进入关卡）"
+                out.append(Check("理智作战实际刷了关", False, detail))
     return out
 
 

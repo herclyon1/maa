@@ -771,3 +771,244 @@ def step(eng, now: datetime | None = None, *, cache_path: Path | None = None,
                  act.name, act.activity_id, act.source)
         notified.append(act)
     return notified
+
+
+_PERMANENT_STAGE_PREFIXES = frozenset({"LS", "CE", "AP", "CA", "SK", "PR", "TR", "JT"})
+_MAINLINE_RE = re.compile(r"^(?:[SHMR]?\d{1,2}|JT8|TR)-\d{1,2}(?:-\w+)?$", re.I)
+_EXT_STAGE_CODE = re.compile(r"^(?:SSReopen-[A-Z]{2,4}|[A-Z]{2,4}-(?:EX-|MO-|TR-|S-)?\d{1,2})$", re.I)
+_STAGE_CACHE_KEEP_DAYS = 60
+
+
+def is_candidate_event_stage(stage: str) -> bool:
+    """True when `stage` looks like a time-limited Arknights event stage rather than 1-7/mainline/permanent."""
+    code = str(stage or "").strip().upper()
+    if not code or code in ("-", "*", "1-7", "ANNIHILATION"):
+        return False
+    if _MAINLINE_RE.match(code):
+        return False
+    prefix = code.split("-", 1)[0]
+    return prefix not in _PERMANENT_STAGE_PREFIXES
+
+
+def _extract_entry_stages(node: dict[str, Any]) -> tuple[str, ...]:
+    raw = node.get("Stages")
+    if not isinstance(raw, list):
+        return ()
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        for val in (item.get("Value"), item.get("Display")):
+            s = str(val or "").strip().upper()
+            if s and _EXT_STAGE_CODE.match(s) and s not in out:
+                out.append(s)
+    return tuple(out)
+
+
+def read_stage_entries(automas_dir: Path | None, *, maa_dir: Path | None = None,
+                       cache_path: Path | None = None) -> list[dict[str, Any]]:
+    """Read local `StageActivityV2.json` entries with end times and normalized stage codes."""
+    path = cache_path
+    if path is None:
+        base = maa_dir or plan.script_dir(automas_dir, "MAA")
+        if not base:
+            return []
+        path = Path(base) / "cache" / "gui" / "StageActivityV2.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    side_story = ((data.get("Official") if isinstance(data, dict) else None) or {}).get("sideStoryStage")
+    if not isinstance(side_story, dict):
+        return []
+    entries: list[dict[str, Any]] = []
+    for raw_key, node in side_story.items():
+        if not isinstance(node, dict):
+            continue
+        act = node.get("Activity")
+        if not isinstance(act, dict):
+            continue
+        tz_hours = _parse_tz_hours(act.get("TimeZone", 8))
+        start = _parse_maa_time(str(act.get("UtcStartTime") or ""), tz_hours)
+        end = _parse_maa_time(str(act.get("UtcExpireTime") or ""), tz_hours)
+        tip = str(act.get("Tip") or "").strip()
+        name = str(act.get("StageName") or "").strip()
+        if not name and (m := _QUOTE_NAME.search(tip)):
+            name = m.group(1).strip()
+        name = name or str(raw_key or "").strip() or "当期活动"
+        stages = _extract_entry_stages(node)
+        if stages:
+            entries.append({"name": name, "start": start, "end": end, "stages": stages})
+    return entries
+
+
+def _sync_stage_expiry_cache(state_dir, entries: list[dict[str, Any]], cur: datetime) -> dict[str, dict[str, str]]:
+    """Persist seen stage -> {name, end} into updates.ak_activity_stages so rotation cannot erase expiries."""
+    from ark_relay.core.statestore import StateStore  # noqa: PLC0415
+    store = StateStore(state_dir)
+    raw = store.get("updates", "ak_activity_stages")
+    cached: dict[str, dict[str, str]] = {}
+    cutoff = cur - timedelta(days=_STAGE_CACHE_KEEP_DAYS)
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if not isinstance(v, dict):
+                continue
+            dt = _parse_maa_time(str(v.get("end") or ""), 8)
+            if dt is not None and dt >= cutoff:
+                cached[str(k).upper()] = {"name": str(v.get("name") or k), "end": dt.isoformat(timespec="seconds")}
+    updated = dict(cached)
+    for ent in entries:
+        end = ent.get("end")
+        if end is None or end < cutoff:
+            continue
+        end_iso = _as_bj(end).isoformat(timespec="seconds")
+        for st in ent["stages"]:
+            prev = updated.get(st)
+            prev_dt = _parse_maa_time(prev.get("end", ""), 8) if isinstance(prev, dict) else None
+            if prev_dt is None or _as_bj(end) >= prev_dt:
+                updated[st] = {"name": ent["name"], "end": end_iso}
+    if updated != raw:
+        store.set("updates", "ak_activity_stages", updated)
+    return updated
+
+
+def _entry_matches_stage(code: str, stages: tuple[str, ...]) -> bool:
+    if code in stages:
+        return True
+    if not code.startswith("SSREOPEN-") and "-" in code:
+        prefix = code.split("-", 1)[0]
+        if f"SSREOPEN-{prefix}" in stages:
+            return True
+    return False
+
+
+def expired_stage_info(stage: str, automas_dir: Path | None, *, maa_dir: Path | None = None,
+                       state_dir=None, now: datetime | None = None,
+                       cache_path: Path | None = None) -> dict[str, Any] | None:
+    """Return {'stage', 'name', 'end'} if `stage` belongs to an ended event; None if active/unknown/permanent."""
+    code = str(stage or "").strip().upper()
+    if not is_candidate_event_stage(code):
+        return None
+    cur = _as_bj(now)
+    entries = read_stage_entries(automas_dir, maa_dir=maa_dir, cache_path=cache_path)
+    cached: dict[str, dict[str, str]] = {}
+    if state_dir:
+        try:
+            cached = _sync_stage_expiry_cache(state_dir, entries, cur)
+        except Exception:  # noqa: BLE001 - unreadable cache falls back to local entries
+            cached = {}
+    matched = [e for e in entries if _entry_matches_stage(code, e["stages"])]
+    if matched:
+        if any(e["end"] is None or cur < _as_bj(e["end"]) for e in matched):
+            return None
+        latest = max(matched, key=lambda e: _as_bj(e["end"]))
+        return {"stage": code, "name": latest["name"], "end": _as_bj(latest["end"])}
+    keys = [code]
+    if not code.startswith("SSREOPEN-") and "-" in code:
+        keys.append(f"SSREOPEN-{code.split('-', 1)[0]}")
+    for k in keys:
+        row = cached.get(k)
+        if not isinstance(row, dict):
+            continue
+        end_dt = _parse_maa_time(str(row.get("end") or ""), 8)
+        if end_dt is not None and cur >= end_dt:
+            return {"stage": code, "name": str(row.get("name") or code), "end": end_dt}
+    return None
+
+
+def _active_fixed_maa_users(automas_dir: Path, mas_get=None) -> list[dict[str, Any]]:
+    from ark_relay.core import mastercfg as masuser  # noqa: PLC0415
+    from ark_relay.features import stagegate  # noqa: PLC0415
+    users = stagegate._live_maa_users(mas_get)
+    if users is None:
+        cfg_dir = Path(automas_dir) / "config"
+        try:
+            data = masuser.read(cfg_dir / "ScriptConfig.json")
+        except (OSError, ValueError):
+            return []
+        script = stagegate._maa_script(data)
+        if script is None:
+            return []
+        users = [u for u in masuser.user_data(script[1]).values()
+                 if isinstance(u, dict) and masuser.runs(masuser.info_view(u))]
+    out: list[dict[str, Any]] = []
+    for u in users:
+        info = masuser.info_view(u)
+        if info.get("StageMode", "Fixed") == "Fixed":
+            out.append(info)
+    return out
+
+
+def fallback_expired_stage(cfg, notifier=None, *, now: datetime | None = None,
+                           mas_get=None, apply_cmd=None,
+                           cache_path: Path | None = None) -> tuple[bool, str]:
+    """If MAA fixed stage points at an ended activity, switch back to 1-7 and zero medicine."""
+    automas_dir = getattr(cfg, "automas_dir", None)
+    sd = getattr(cfg, "state_dir", None)
+    if not automas_dir:
+        return False, ""
+    from ark_relay.features import commands, hardlock  # noqa: PLC0415
+    if sd and hardlock.active(sd):
+        return False, ""
+    cur = _as_bj(now)
+    maa_dir = getattr(cfg, "maa_dir", None)
+    entries = read_stage_entries(Path(automas_dir), maa_dir=maa_dir, cache_path=cache_path)
+    if sd and entries:
+        try:
+            _sync_stage_expiry_cache(sd, entries, cur)
+        except Exception:
+            log.debug("同步活动关卡结束时间缓存失败", exc_info=True)
+    users = _active_fixed_maa_users(Path(automas_dir), mas_get=mas_get)
+    if not users:
+        return False, ""
+    exec_cmd = apply_cmd or (lambda c: commands.apply_for_cfg(cfg, c))
+    switched: list[str] = []
+    errs: list[str] = []
+    first_exp: dict[str, Any] | None = None
+    for info in users:
+        exp_main = expired_stage_info(str(info.get("Stage") or ""), Path(automas_dir),
+                                      maa_dir=maa_dir, state_dir=sd, now=cur, cache_path=cache_path)
+        exp_alts: list[tuple[str, dict[str, Any]]] = []
+        for alt in ("Stage_1", "Stage_2", "Stage_3"):
+            val = str(info.get(alt) or "").strip()
+            if val and val != "-":
+                if exp_alt := expired_stage_info(val, Path(automas_dir), maa_dir=maa_dir,
+                                                 state_dir=sd, now=cur, cache_path=cache_path):
+                    exp_alts.append((alt, exp_alt))
+        if not exp_main and not exp_alts:
+            continue
+        if exp_main:
+            first_exp = first_exp or exp_main
+            ok_s, msg_s = exec_cmd({"action": "set_stage", "value": "1-7", "confirmed": True})
+            ok_m, msg_m = exec_cmd({"action": "set_medicine", "value": 0, "confirmed": True})
+            if ok_s:
+                switched.append(f"{exp_main['stage']} → 1-7")
+            else:
+                errs.append(f"切主关卡失败（{msg_s}）")
+            if ok_m:
+                switched.append("理智药 → 0")
+            else:
+                errs.append(f"理智药清零失败（{msg_m}）")
+        for alt, exp_alt in exp_alts:
+            first_exp = first_exp or exp_alt
+            ok_a, msg_a = exec_cmd({"action": "set_config", "script": "MAA",
+                                    "path": f"Info.{alt}", "value": "-", "confirmed": True})
+            if ok_a:
+                switched.append(f"备选关卡 {alt[-1]}（{exp_alt['stage']}）→ 清空")
+            else:
+                errs.append(f"清备选关卡 {alt[-1]} 失败（{msg_a}）")
+    if first_exp is None:
+        return False, ""
+    end_txt = config.both_clocks(first_exp["end"])
+    if errs:
+        why = "；".join(errs)
+        log.warning("活动「%s」已于 %s 结束，自动把明日方舟过期关卡切回 1-7 没全改好：%s",
+                    first_exp["name"], end_txt, why)
+        return False, why
+    detail = "，".join(switched)
+    log.info("活动「%s」已于 %s 结束，已自动切回保底关：%s", first_exp["name"], end_txt, detail)
+    if notifier is not None:
+        body = (f"活动「{first_exp['name']}」已于 {end_txt} 结束。\n"
+                f"已自动把明日方舟改回保底设置：{detail}。")
+        notifier.send(texts.AK_STAGE_EXPIRED_FALLBACK, body, alert=False)
+    return True, detail
