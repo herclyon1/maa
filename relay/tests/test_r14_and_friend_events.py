@@ -1002,13 +1002,12 @@ def _part_full_fields_1201():
     check("群播报发出 1 条", len(notifier.group_msgs), 1)
     title, body = notifier.group_msgs[0]
     check("标题游戏不重复", title, "🎴 明天开新卡池：鸣潮、明日方舟")
-    lines = body.splitlines()
-    check("三个池各一行（同一天方舟两个池一个不丢）", len(lines), 3)
-    check("方舟限定池：卡池名、UP、开启、结束都在",
-          "· 明日方舟　12-02 12:00 开　莫菲丝「惊奇幻想夜」　· 12-16 03:59 结束" in lines, True)
-    check("方舟同日常驻池也播", "· 明日方舟　12-02 12:00 开　示例甲「常驻示例池」　· 12-16 03:59 结束" in lines, True)
-    check("鸣潮只给了版本标签：UP 用官方预告补上，结束没给就明说",
-          "· 鸣潮　12-02 11:00 开　3.9版本第一期　UP：示例乙、示例丙（官方预告）　·（结束时间未取到）" in lines, True)
+    want_group = (
+        "鸣潮：\n卡池：3.9版本第一期\nUP：示例乙、示例丙（官方预告）\n开始：12-02 11:00（北京时间）\n结束：（结束时间未取到）\n\n"
+        "明日方舟：\n卡池：惊奇幻想夜\nUP：莫菲丝\n开始：12-02 12:00（北京时间）\n结束：12-16 03:59（北京时间）\n\n"
+        "明日方舟：\n卡池：常驻示例池\nUP：示例甲\n开始：12-02 12:00（北京时间）\n结束：12-16 03:59（北京时间）"
+    )
+    check("群播报采用统一竖排卡片（方舟两池＋鸣潮官方预告＋缺项明说未取到）", body, want_group)
     q = friend_events.FriendEventQueue(eng.cfg.state_dir)
     evs = {ev["game"]: ev for ev in q.pending()}
     check("好友事件每个游戏一条", sorted(evs), ["明日方舟", "鸣潮"])
@@ -1017,18 +1016,20 @@ def _part_full_fields_1201():
           [(b["pool"], b["up"], b["start"], b["end"], b["missing"]) for b in ak],
           [("惊奇幻想夜", ["莫菲丝"], "2026-12-02 12:00", "2026-12-16 03:59", []),
            ("常驻示例池", ["示例甲"], "2026-12-02 12:00", "2026-12-16 03:59", [])])
-    check("方舟好友事件正文两行，第一行仍是中继原格式",
-          evs["明日方舟"]["text"].splitlines(),
-          ["· 明日方舟　12-02 12:00 开　莫菲丝「惊奇幻想夜」", "· 明日方舟　12-02 12:00 开　示例甲「常驻示例池」"])
+    check("方舟好友事件正文采用统一竖排＋带🎴抬头且两个池都在",
+          evs["明日方舟"]["text"],
+          "🎴【明日新卡池提醒】明日方舟 明天开新卡池\n"
+          "卡池：惊奇幻想夜\nUP：莫菲丝\n开始：12-02 12:00（北京时间）\n结束：12-16 03:59（北京时间）\n\n"
+          "卡池：常驻示例池\nUP：示例甲\n开始：12-02 12:00（北京时间）\n结束：12-16 03:59（北京时间）")
     ww = evs["鸣潮"]["details"]["banners"][0]
     check("鸣潮好友事件：UP 来自官方预告，缺的写进 missing",
           (ww["up"], ww["up_from"], ww["end"], ww["missing"]),
           (["示例乙", "示例丙"], "官方预告", None, ["结束时间"]))
 
     # 2. 没有来源记录（旧调用）：照样发，缺的明说
-    check("无来源记录：结束时间明说没取到",
+    check("无来源记录：统一竖排明说卡池名与结束时间未取到",
           banners.group_notice([("终末地", datetime(2026, 12, 2, 12, 0), "示例丁")])[1],
-          "· 终末地　12-02 12:00 开　示例丁　（卡池名未取到）　·（结束时间未取到）")
+          "卡池：（卡池名未取到）\nUP：示例丁\n开始：12-02 12:00（北京时间）\n结束：（结束时间未取到）")
 
     # 3. 方舟官网同一天发两个池：下一期取最早那个，另一个记进 trace.also
     real = (banners._ak_prts_rows, arknights.arknights_banner_posts)
@@ -1047,14 +1048,22 @@ def _part_full_fields_1201():
           tr.also.get("明日方舟"),
           [(datetime(2026, 12, 2, 12, 0), "莫菲丝「惊奇幻想夜」", datetime(2026, 12, 16, 3, 59))])
 
-    # 4. 明日方舟活动：结束时间缺了，群里明说；好友正文保持原格式，缺口在 details
+    # 4. 明日方舟活动：群里和朋友共用同一套竖排正文（仅朋友前加 🎉【明日方舟活动开启】）
     act = ak_activity.AkActivity("act99", "示例活动", "支线活动", True,
                                  datetime(2026, 12, 1, 4, 0, tzinfo=SERVER_TZ), None, "官网公告")
     now = datetime(2026, 12, 1, 10, 0, tzinfo=SERVER_TZ)
     gbody = ak_activity.format_notice(act, now)[1]
-    fbody = ak_activity.format_notice(act, now, for_friend=True)[1]
-    check("群里明说结束时间没取到", "结束：官方公告里没取到结束时间" in gbody, True)
-    check("好友正文不加这一行", "没取到" in fbody, False)
+    check("群里竖排明细并明说结束时间未取到",
+          gbody,
+          "支线活动（复刻）「示例活动」已开启。\n开始：12-01 04:00（北京时间）\n结束：（结束时间未取到）\n请留意调整刷图关卡与理智安排。")
+    sent_ak: list[dict] = []
+    friend_events.emit_arknights_activity_open(
+        tmp / "state-ak", "act99", "🎉 明日方舟活动开启", gbody,
+        now=now, details=ak_activity.friend_details(act),
+        post=lambda ev: (sent_ak.append(ev) or ("ok", "")), sync=True,
+    )
+    check("朋友正文只多统一表情抬头，其余与群里逐字一致",
+          sent_ak[0]["text"], f"{friend_events.FRIEND_HEADER_AK_ACTIVITY}{gbody}")
     check("活动 details 全字段",
           ak_activity.friend_details(act),
           {"name": "示例活动", "kind": "支线活动", "rerun": True, "start": "2026-12-01 04:00",
@@ -1147,9 +1156,13 @@ def _part_multipool_ef_ww_1201():
           ["· 下期：甲之池 · 示例甲 · 北京 12-16 12:00 开 · 01-06 11:59 结束",
            "· 下期：乙之池 · 示例乙 · 北京 12-16 12:00 开 · 01-06 11:59 结束"])
     check("终末地日报没扣下任何一行", tr.withheld, [])
-    check("终末地群播报一条两行", (len(msgs), msgs[0][1].splitlines() if msgs else None),
-          (1, ["· 终末地　12-16 12:00 开　示例甲「甲之池」　· 01-06 11:59 结束",
-               "· 终末地　12-16 12:00 开　示例乙「乙之池」　· 01-06 11:59 结束"]))
+    want_ef_body = (
+        "卡池：甲之池\nUP：示例甲\n开始：12-16 12:00（北京时间）\n结束：01-06 11:59（北京时间）\n\n"
+        "卡池：乙之池\nUP：示例乙\n开始：12-16 12:00（北京时间）\n结束：01-06 11:59（北京时间）"
+    )
+    check("终末地群播报采用统一竖排卡片", (len(msgs), msgs[0][1] if msgs else None), (1, want_ef_body))
+    check("终末地好友正文与群播报逐字一致（仅前置🎴抬头）",
+          evs[0]["text"], f"🎴【明日新卡池提醒】终末地 明天开新卡池\n{want_ef_body}")
     check("终末地好友事件 details.banners 两个池全字段",
           [(b["pool"], b["up"], b["start"], b["end"], b["missing"]) for e in evs for b in e["details"]["banners"]],
           [("甲之池", ["示例甲"], "2026-12-16 12:00", "2027-01-06 11:59", []),
@@ -1217,9 +1230,13 @@ def _part_multipool_ef_ww_1201():
           ["· 下期：乙之歌 · 示例乙 · 北京 12-20 10:00 开 · 01-07 09:59 结束",
            "· 下期：丙之歌 · 示例丙 · 北京 12-20 10:00 开 · 01-07 09:59 结束"])
     check("鸣潮日报没扣下任何一行", tr.withheld, [])
-    check("鸣潮群播报一条两行", (len(msgs), msgs[0][1].splitlines() if msgs else None),
-          (1, ["· 鸣潮　12-20 10:00 开　示例乙「乙之歌」　· 01-07 09:59 结束",
-               "· 鸣潮　12-20 10:00 开　示例丙「丙之歌」　· 01-07 09:59 结束"]))
+    want_ww_body = (
+        "卡池：乙之歌\nUP：示例乙\n开始：12-20 10:00（北京时间）\n结束：01-07 09:59（北京时间）\n\n"
+        "卡池：丙之歌\nUP：示例丙\n开始：12-20 10:00（北京时间）\n结束：01-07 09:59（北京时间）"
+    )
+    check("鸣潮群播报采用统一竖排卡片", (len(msgs), msgs[0][1] if msgs else None), (1, want_ww_body))
+    check("鸣潮好友正文与群播报逐字一致（仅前置🎴抬头）",
+          evs[0]["text"], f"🎴【明日新卡池提醒】鸣潮 明天开新卡池\n{want_ww_body}")
     check("鸣潮好友事件 details.banners 两个池全字段",
           [(b["pool"], b["up"], b["start"], b["end"], b["missing"]) for e in evs for b in e["details"]["banners"]],
           [("乙之歌", ["示例乙"], "2026-12-20 10:00", "2027-01-07 09:59", []),

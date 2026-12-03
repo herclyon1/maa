@@ -246,21 +246,17 @@ def banner_not_read_section(why: str) -> str:
 
 def ak_activity_open_body(name: str, kind_zh: str, start_txt: str,
                           end_txt: str = "", rerun: bool = False,
-                          opening_today: bool = False, say_missing: bool = True) -> str:
-    """The group's 「明日方舟活动开启」. An end no source gave is said as not read
-    (`say_missing`), never just left out (2026-12-01 「信息严重缺失」); the friend
-    copy (`say_missing=False`) keeps the two-line shape the Mac side reads and
-    carries the gap in its details instead (friend_events)."""
+                          opening_today: bool = False) -> str:
+    """Unified 「明日方舟活动开启」 body used by both WeCom group and friend WeChat."""
     tag = f"{kind_zh}（复刻）" if rerun else kind_zh
     verb = "今日开启" if opening_today else "已开启"
-    lines = [f"明日方舟{tag}「{name}」{verb}。"]
-    if end_txt:
-        lines.append(f"时间：{start_txt} 至 {end_txt}")
-    else:
-        lines.append(f"开启：{start_txt}")
-        if say_missing:
-            lines.append("结束：官方公告里没取到结束时间")
-    lines.append("请留意调整刷图关卡与理智安排。")
+    who = f"「{name}」" if name else "（活动名未取到）"
+    lines = [
+        f"{tag}{who}{verb}。",
+        f"开始：{start_txt}" if start_txt else "开始：（开始时间未取到）",
+        f"结束：{end_txt}" if end_txt else "结束：（结束时间未取到）",
+        "请留意调整刷图关卡与理智安排。",
+    ]
     return "\n".join(lines)
 
 
@@ -526,8 +522,8 @@ def essence_filler_on(names: list[str]) -> str:
 def essence_filler_friend_body(names: list[str]) -> str:
     """Friend WeChat notice body when essence.step switches target mode back to filler mode."""
     clean = [str(w).strip() for w in names if str(w).strip()]
-    who = f"「{'、'.join(clean)}」" if clean else ""
-    return (f"终末地目标武器{who}基质已刷齐，已切回随机地区刷垫子，刻写券已关闭。\n"
+    who = f"「{'、'.join(clean)}」" if clean else "（武器名未取到）"
+    return (f"目标武器{who}的基质已刷齐，已自动切回随机地区刷垫子，刻写券已关闭。\n"
             "可按需勾选下一把要刷的目标武器。")
 
 
@@ -1805,9 +1801,9 @@ def samples() -> list[str]:
         ECHO_FARM, ECHO_FARM_DONE, ECHO_FARM_TROUBLE,
         CONFIG_CHANGED, CONFIG_FAILED, INBOX_APPLIED, SELFUPDATE_FAILED, WATCH_LOST,
         AUTOMAS_DOWN, ROUND_INCOMPLETE, AK_ACTIVITY_OPEN,
-        ak_activity_open_body("雪山降临1101", "支线活动", "11-22 04:00（东京 05:00）",
-                              "12-02 03:59（东京 04:59）", rerun=True),
-        ak_activity_open_body("昨日海", "支线活动", "10-09 12:00（东京 13:00）", opening_today=True),
+        ak_activity_open_body("雪山降临1101", "支线活动", "11-22 04:00（北京时间）",
+                              "12-02 03:59（北京时间）", rerun=True),
+        ak_activity_open_body("昨日海", "支线活动", "10-09 12:00（北京时间）", opening_today=True),
         SPMED_UNRECOGNISED, MAAEND_MIGRATED, TACET_DROPS, RELAY_ERROR,
         *(spmed_unrecognised_body(k) for k in ("broken", "unknown", "missing", "unreadable")),
         CLAIM_LINES_RUN, CLAIM_LINES_FW, claim_lines_fw_none("框架日志的文件夹不在"), claim_lines_head("基质刷取"),

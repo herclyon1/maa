@@ -614,13 +614,12 @@ def mark_notified(store, act: AkActivity, now: datetime) -> None:
     })
 
 
-def format_notice(act: AkActivity, now: datetime, *, for_friend: bool = False) -> tuple[str, str]:
-    """Plain-Chinese (title, body) for the group, or (`for_friend`) the friend event's
-    text (no 「结束：…没取到」 line: friend_details carries the gap)."""
+def format_notice(act: AkActivity, now: datetime) -> tuple[str, str]:
+    """Unified plain-Chinese (title, body) for both WeCom group and friend WeChat."""
     now_bj = _as_bj(now)
     start_bj = _as_bj(act.start)
-    start_txt = config.both_clocks(start_bj)
-    end_txt = config.both_clocks(_as_bj(act.end)) if act.end else ""
+    start_txt = f"{start_bj:%m-%d %H:%M}（北京时间）"
+    end_txt = f"{_as_bj(act.end):%m-%d %H:%M}（北京时间）" if act.end else ""
     opening_today = start_bj > now_bj
     body = texts.ak_activity_open_body(
         act.name,
@@ -629,7 +628,6 @@ def format_notice(act: AkActivity, now: datetime, *, for_friend: bool = False) -
         end_txt=end_txt,
         rerun=act.rerun,
         opening_today=opening_today,
-        say_missing=not for_friend,
     )
     return texts.AK_ACTIVITY_OPEN, body
 
@@ -717,7 +715,7 @@ def _emit_friend_activity(eng, act: AkActivity, title: str, body: str, now_bj: d
             eng.cfg,
             activity_id=act.activity_id,
             title=title,
-            text=format_notice(act, now_bj, for_friend=True)[1],
+            text=body,
             details=friend_details(act),
             now=now_bj,
             post=friend_post,

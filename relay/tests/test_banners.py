@@ -249,7 +249,7 @@ def _part_banners():  # noqa: C901
               title, "🎴 明天开新卡池：明日方舟、鸣潮")
         check("只给到日期的不凑 00:00", "00:00" in body, False)
         check("有时刻的写出时刻", "09-01 11:00" in body, True)
-        check("人名带上", "景燃「身赴三途」" in body, True)
+        check("人名和卡池名用同一套竖排带上", "UP：景燃" in body and "卡池：身赴三途" in body, True)
         check("没有要播的就不发", group_notice([]), ("", ""))
 
         check("没公布时间的下期不发群", opening_tomorrow(evening, {"鸣潮": (None, "锁暝「余心所向九死未悔」")}), [])
@@ -807,7 +807,7 @@ def _part_banners():  # noqa: C901
         check("有首发角色的那条照样发", [g for g, _, _ in due], ["鸣潮"])
         title, body = group_notice(due)
         check("标题只点有名字的游戏", title, "🎴 明天开新卡池：鸣潮")
-        check("名字带上", "景燃「身赴三途」" in body, True)
+        check("名字和卡池用同一套竖排带上", "UP：景燃" in body and "卡池：身赴三途" in body, True)
 
         # Arknights: PRTS lists the next banner before the official post. Its time is
         # accurate; the new six-star must come with it, or the filter above drops it.
@@ -1913,11 +1913,12 @@ def _part_banners():  # noqa: C901
         check("官网的 12:00 进了来源闸", "10-09 12:00" in tr.starts, True)
         due = opening_tomorrow(datetime(2026, 10, 8, 21, 45), {"明日方舟": nxt} if isinstance(nxt, tuple) else {})
         check("群通知写官网的 12:00，结束时间没给就明说没取到",
-              group_notice(due)[1], "· 明日方舟　10-09 12:00 开　克莱门莎「海渊巡游」　·（结束时间未取到）")
+              group_notice(due)[1],
+              "卡池：海渊巡游\nUP：克莱门莎\n开始：10-09 12:00（北京时间）\n结束：（结束时间未取到）")
         ends = {("明日方舟", nxt[1]): tr.until["明日方舟"]} if isinstance(nxt, tuple) else {}
         check("12-01 起：群通知带上官网的结束时间",
               group_notice(due, ends)[1],
-              f"· 明日方舟　10-09 12:00 开　克莱门莎「海渊巡游」　· {tr.until['明日方舟']:%m-%d %H:%M} 结束")
+              f"卡池：海渊巡游\nUP：克莱门莎\n开始：10-09 12:00（北京时间）\n结束：{tr.until['明日方舟']:%m-%d %H:%M}（北京时间）")
         # A real rerun: an earlier row with the same six-star that has ended still marks it.
         old = _b.Banner("明日方舟", "旧池", ("克莱门莎",), datetime(2026, 1, 1, 16, 0), datetime(2026, 1, 15, 3, 59))
         out, _tr, _recs = _ak_offline(datetime(2026, 10, 8, 21, 45), [old], _ak_site_1006(), {"克莱门莎": 5})

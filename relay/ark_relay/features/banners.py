@@ -1404,32 +1404,50 @@ def notice_item(game: str, when: datetime, who: str,
             "end": f"{end:%Y-%m-%d %H:%M}" if end else None, "missing": missing}
 
 
+def _fmt_bj_stamp(raw: str | None, has_clock: bool = True) -> str:
+    if not raw:
+        return ""
+    try:
+        dt = datetime.strptime(str(raw).strip(), "%Y-%m-%d %H:%M")
+    except (TypeError, ValueError):
+        return ""
+    return f"{dt:%m-%d %H:%M}（北京时间）" if has_clock else f"{dt:%m-%d}"
+
+
+def format_notice_body(items: list[dict], *, multi_game: bool | None = None) -> str:
+    """Format one or more banner items into the unified vertical card body."""
+    if not items:
+        return ""
+    mg = (len({it.get("game") for it in items if it.get("game")}) > 1) if multi_game is None else multi_game
+    blocks: list[str] = []
+    for it in items:
+        lines: list[str] = []
+        if mg and it.get("game"):
+            lines.append(f"{it['game']}：")
+        lines.append(f"卡池：{it['pool']}" if it.get("pool") else "卡池：（卡池名未取到）")
+        up = list(it.get("up") or [])
+        up_note = "（官方预告）" if it.get("up_from") == "官方预告" and up else ""
+        lines.append(f"UP：{'、'.join(up)}{up_note}" if up else "UP：（UP 角色未取到）")
+        st = _fmt_bj_stamp(it.get("start"), bool(it.get("start_has_clock", True)))
+        lines.append(f"开始：{st}" if st else "开始：（开始时间未取到）")
+        en = _fmt_bj_stamp(it.get("end"), True)
+        lines.append(f"结束：{en}" if en else "结束：（结束时间未取到）")
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
+
+
 def group_notice(due: "list[tuple[str, datetime, str]]",
                  ends: "dict | None" = None,
                  notes: "dict | None" = None) -> "tuple[str, str]":
     """The message sent to the group. Two empty strings when there is nothing.
 
-    Each banner says when it opens, who and which banner, and when it ends. What a
-    source did not give is said as not read (「结束时间未取到」, 「UP 角色未取到」),
-    never left out: 2026-12-01 the user, on a notice that carried the game and the
-    time only, 「信息严重缺失」. `ends` / `notes`: see notice_item."""
+    Uses the exact same vertical multi-line card format as friend WeChat notices
+    (format_notice_body), never dropping missing fields."""
     if not due:
         return "", ""
-    lines = []
-    for game, when, who in due:
-        it = notice_item(game, when, who, ends, notes)
-        line = f"· {game}　{_stamp(when)} 开" + (f"　{who}" if who else "")
-        if it["up_from"] == "官方预告":
-            line += f"　UP：{'、'.join(it['up'])}（官方预告）"
-        elif not it["up"]:
-            line += "　（UP 角色未取到）"
-        if not it["pool"]:
-            line += "　（卡池名未取到）"
-        line += f"　· {_stamp(datetime.strptime(it['end'], '%Y-%m-%d %H:%M'))} 结束" if it["end"] \
-            else "　·（结束时间未取到）"
-        lines.append(line)
+    items = [notice_item(game, when, who, ends, notes) for game, when, who in due]
     what = "、".join(dict.fromkeys(g for g, _, _ in due))
-    return f"🎴 明天开新卡池：{what}", "\n".join(lines)
+    return f"🎴 明天开新卡池：{what}", format_notice_body(items)
 
 
 # The game modules import from this module, so they are loaded after everything above.
@@ -1456,7 +1474,7 @@ __all__ = [
     "ef_cms_posts", "ef_next_banner", "ef_next_from_rows", "ef_official_pools",
     "endfield_history", "endfield_next_from_briefing", "endfield_next_from_news",
     "endfield_pool_ends", "endfield_pools_from_notice", "extract_ak_schedule_urls",
-    "extract_ef_gacha_chunks", "extract_ef_nuxt_chunks", "gate_preview",
+    "extract_ef_gacha_chunks", "extract_ef_nuxt_chunks", "format_notice_body", "gate_preview",
     "group_notice", "image_reader", "log", "newest_version", "notice_item", "ocr_strips",
     "official_fill", "opening_tomorrow", "parse_ak_post", "parse_ak_schedule", "parse_arknights",
     "parse_arknights_html", "parse_ef_yituliu", "parse_endfield",

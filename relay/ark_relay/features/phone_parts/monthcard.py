@@ -222,15 +222,16 @@ def due_items(state_dir, today: "date | None" = None) -> list[dict]:
         return []
     due = [(g, v) for g, v in _status_from(data, today).items() if 0 <= v["还剩"] <= WARN_DAYS]
     due.sort(key=lambda gv: gv[1]["还剩"])
-    return [
-        {
+    out = []
+    for g, v in due:
+        last_d = date.fromisoformat(v["最后领取"])
+        out.append({
             "game": g,
             "days_left": int(v["还剩"]),
             "last": str(v["最后领取"]),
-            "line": f"{g}月卡还剩 {v['还剩']} 天，最后一次领取是 {_md(date.fromisoformat(v['最后领取']))}",
-        }
-        for g, v in due
-    ]
+            "line": f"{g}月卡还剩 {v['还剩']} 天，最后一次领取是 {last_d.month}月{last_d.day}日，记得续费。",
+        })
+    return out
 
 
 def due_notice(state_dir, today: "date | None" = None) -> "tuple[str, str] | None":

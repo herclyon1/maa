@@ -1366,7 +1366,7 @@ def _part_monthcard():
     title, body = monthcard.due_notice(n, today=D)
     check("标题", title, "💳 月卡快到期")
     check("正文按剩余天数排、过期的不在内", body,
-          "鸣潮月卡还剩 1 天，最后一次领取是 9 月 27 日\n明日方舟月卡还剩 5 天，最后一次领取是 10 月 1 日")
+          "鸣潮月卡还剩 1 天，最后一次领取是 9月27日，记得续费。\n明日方舟月卡还剩 5 天，最后一次领取是 10月1日，记得续费。")
     check("走 Server酱", route_of(title), "info")
     check("没送到就不算发过：下一轮还给", monthcard.due_notice(n, today=D) is not None, True)
     monthcard.mark_sent(n, today=D)

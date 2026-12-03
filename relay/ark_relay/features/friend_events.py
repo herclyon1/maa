@@ -527,28 +527,40 @@ def emit(cfg_or_dir: Any, event: dict[str, Any], *, url: str | None = None,
     return True
 
 
+FRIEND_HEADER_BANNER = "🎴【明日新卡池提醒】"
+FRIEND_HEADER_MONTHCARD = "💳【月卡到期提醒】"
+FRIEND_HEADER_AK_ACTIVITY = "🎉【明日方舟活动开启】"
+FRIEND_HEADER_ESSENCE = "🎯【终末地基质刷取提醒】"
+
+
+def _compact_md(last: str) -> str:
+    s = str(last or "").strip()
+    if not s:
+        return ""
+    try:
+        d = datetime.strptime(s, "%Y-%m-%d")
+        return f"{d.month}月{d.day}日"
+    except ValueError:
+        return s.replace(" ", "")
+
+
 def emit_next_day_banner(cfg_or_dir: Any, game: str, when: datetime, who: str, *,
                          now: datetime | None = None, title: str = "", text: str = "",
                          items: "list[dict[str, Any]] | None" = None,
                          url: str | None = None, post=None, sync: bool = False) -> bool:
     """Emit a `next_day_new_banner` event for one game's banners opening tomorrow.
 
-    `items` (banners.notice_item, one per banner of `game` opening then, the first
-    being `when` / `who`) go into details["banners"] and each adds its own text line;
-    without them the one banner is described from `who` alone."""
+    Uses the exact same vertical card format (`banners.format_notice_body`) as
+    WeCom group notices, prefixed by `FRIEND_HEADER_BANNER`."""
     from ark_relay.features import banners  # noqa: PLC0415
     rows = list(items or []) or [banners.notice_item(game, when, who)]
-
-    def line(it: dict[str, Any]) -> str:
-        st = datetime.strptime(it["start"], "%Y-%m-%d %H:%M")
-        stamp = f"{st:%m-%d %H:%M}" if it.get("start_has_clock") else f"{st:%m-%d}"
-        label = (f"{'、'.join(it['up']) if it.get('up_from') == '卡池公告' else ''}「{it['pool']}」"
-                 if it.get("pool") else "、".join(it.get("up") or []))
-        return f"· {it['game']}　{stamp} 开" + (f"　{label}" if label else "")
-    first_line = f"· {game}　{when:%m-%d}" + ("" if (when.hour, when.minute) == (0, 0) else f" {when:%H:%M}") \
-        + " 开" + (f"　{who}" if who else "")
     ev_title = title or f"🎴 明天开新卡池：{game}"
-    ev_text = text or "\n".join([first_line] + [line(it) for it in rows[1:]])
+    if text:
+        raw_t = text.strip()
+        ev_text = raw_t if raw_t.startswith(FRIEND_HEADER_BANNER) else f"{FRIEND_HEADER_BANNER}{game} 明天开新卡池\n{raw_t}"
+    else:
+        body = banners.format_notice_body(rows, multi_game=len(game.split("、")) > 1)
+        ev_text = f"{FRIEND_HEADER_BANNER}{game} 明天开新卡池\n{body}"
     ev = build_event(
         event_id=f"{CATEGORY_NEXT_DAY_BANNER}:{game}:{when:%Y%m%d%H%M}",
         category=CATEGORY_NEXT_DAY_BANNER,
@@ -572,10 +584,12 @@ def emit_monthcard_expiring(cfg_or_dir: Any, game: str, days_left: int, last_dat
     at = _to_server_tz(now)
     last = str(last_date or "").strip()
     expire = last
-    ev_text = text or (
-        f"{game}月卡还剩 {days_left} 天，最后一次领取是 {last}"
-        if last else f"{game}月卡还剩 {days_left} 天（最后领取日未取到），请及时续费"
-    )
+    md = _compact_md(last)
+    base = (text or (
+        f"{game}月卡还剩 {days_left} 天，最后一次领取是 {md}，记得续费。"
+        if md else f"{game}月卡还剩 {days_left} 天（最后领取日未取到），记得续费。"
+    )).strip()
+    ev_text = base if base.startswith(FRIEND_HEADER_MONTHCARD) else f"{FRIEND_HEADER_MONTHCARD}{base}"
     ev = build_event(
         event_id=f"{CATEGORY_MONTHCARD_5D}:{game}:{at:%Y-%m-%d}:{days_left}",
         category=CATEGORY_MONTHCARD_5D,
@@ -599,13 +613,15 @@ def emit_arknights_activity_open(cfg_or_dir: Any, activity_id: str, title: str, 
 
     `details`: {"name", "kind", "rerun", "start", "end", "source", "missing"}
     (ak_activity.friend_details)."""
+    base = str(text or "").strip()
+    ev_text = base if (not base or base.startswith(FRIEND_HEADER_AK_ACTIVITY)) else f"{FRIEND_HEADER_AK_ACTIVITY}{base}"
     ev = build_event(
         event_id=f"{CATEGORY_AK_ACTIVITY}:{activity_id}",
         category=CATEGORY_AK_ACTIVITY,
         game=game,
         days_left=None,
         title=title,
-        text=text,
+        text=ev_text,
         now=now,
         details=details,
     )
@@ -621,7 +637,8 @@ def emit_endfield_essence_filler(cfg_or_dir: Any, run_id: str,
     from ark_relay.core import texts  # noqa: PLC0415
     names = [str(w).strip() for w in (weapons or []) if str(w).strip()]
     ev_title = title or texts.ESSENCE_FILLER_SWITCHED
-    ev_text = text or texts.essence_filler_friend_body(names)
+    base = (text or texts.essence_filler_friend_body(names)).strip()
+    ev_text = base if base.startswith(FRIEND_HEADER_ESSENCE) else f"{FRIEND_HEADER_ESSENCE}{base}"
     ev = build_event(
         event_id=f"{CATEGORY_ENDFIELD_ESSENCE_FILLER}:{run_id}",
         category=CATEGORY_ENDFIELD_ESSENCE_FILLER,
