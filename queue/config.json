@@ -1,28 +1,6 @@
 {
-  "version": 2026120301,
-  "name": "改设置、set_stage、set_medicine、下次跑完不关机",
-  "note": "从电脑发来的指令：改设置、set_stage、set_medicine、下次跑完不关机",
-  "commands": [
-    {
-      "action": "set_config",
-      "script": "MAA",
-      "path": "Task.IfFight",
-      "value": false,
-      "restore_after_day": "2026-12-03",
-      "confirmed": true
-    },
-    {
-      "action": "set_stage",
-      "value": "1-7",
-      "confirmed": true
-    },
-    {
-      "action": "set_medicine",
-      "value": 0,
-      "confirmed": true
-    },
-    {
-      "action": "skip_shutdown"
-    }
-  ]
+  "version": 2026120302,
+  "name": "空（安全状态）",
+  "note": "从电脑发来的指令：空（安全状态）",
+  "commands": []
 }
