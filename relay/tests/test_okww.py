@@ -9832,5 +9832,162 @@ def _part_okww_obs217():
     check("日志照实写没存下", any("没存下" in x for x in t.logs), True)
 
 
+def _part_okww_claim_scroll_and_overshoot():
+    """#223 领奖列表第2行下滚切行、走近停稳不盲目向前走失、及按F未进弹框自回找重试。"""
+    import types
+
+    from ark_relay.features import okww_overlay
+
+    class _Box:
+        def __init__(self, x=1222, y=548, w=20, h=20, name="box"):
+            self.x, self.y, self.width, self.height, self.name = x, y, w, h, name
+
+        def copy(self, x_offset=0, y_offset=0, width_offset=0, height_offset=0, name="copy"):
+            return _Box(self.x + x_offset, self.y + y_offset, self.width + width_offset, self.height + height_offset, name=name)
+
+    class BaseWWTask(metaclass=_AnyMeta):
+        def find_f_with_text(self, target_text=None):
+            if self.f_present:
+                return _Box(1222, 548, 20, 20)
+            return None
+
+        def find_f_with_claim_text(self):
+            return self.find_f_with_text(target_text=[re.compile("领取|領取|Claim", re.IGNORECASE)])
+
+        def walk_to_treasure(self, send_f=True, raise_if_not_found=True):
+            self.upstream_walked += 1
+            return "upstream"
+
+        def pick_f(self, handle_claim=True):
+            self.picks.append(handle_claim)
+            if self.dialog_after_picks:
+                want_open = self.dialog_after_picks.pop(0)
+                self.in_world = not want_open
+                self.confirm_open = want_open
+            return "picked"
+
+    class _Disabled(Exception):
+        pass
+
+    mods = {
+        "ok": types.SimpleNamespace(TaskDisabledException=_Disabled,
+                                    Logger=types.SimpleNamespace(get_logger=lambda n: types.SimpleNamespace(
+                                        info=lambda *a, **k: None, error=lambda *a, **k: None))),
+        "src": _fake_module("src"), "src.task": _fake_module("src.task"),
+        "src.task.BaseCombatTask": types.SimpleNamespace(CharRevivedException=type("Revived", (Exception,), {})),
+        "src.task.BaseWWTask": types.SimpleNamespace(BaseWWTask=BaseWWTask),
+    }
+    for name in ("DailyTask", "FarmEchoTask", "ForgeryTask", "SimulationTask", "TacetTask"):
+        mods[f"src.task.{name}"] = types.SimpleNamespace(**{name: _AnyMeta(name, (), {})})
+    _saved = {k: sys.modules.get(k) for k in mods}
+    sys.modules.update(mods)
+    try:
+        ns = {}
+        exec(compile(okww_overlay.source_text(), "ark_overrides.py", "exec"), ns)
+    finally:
+        for k, v in _saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+    def make_task():
+        t = object.__new__(BaseWWTask)
+        t.f_present = True
+        t.in_world = True
+        t.confirm_open = False
+        t.upstream_walked = 0
+        t.scrolls = []
+        t.walks_until = []
+        t.walks_to_box = []
+        t.picks = []
+        t.dialog_after_picks = []
+        t.logs = []
+        t.ocr_hits_seq = []
+        t.frame = "frame"
+        t.executor = types.SimpleNamespace(_last_frame="frame")
+        t.screenshot = lambda name, frame=None: None
+        t.log_info = lambda msg, notify=False: t.logs.append(str(msg))
+        t.tr = lambda s: s
+        t.sleep = lambda sec: None
+        t.find_one = lambda btns=None, **kw: (_Box() if (t.confirm_open and isinstance(btns, list)) else None)
+        t.in_team_and_world = lambda: t.in_world
+        t.find_treasure_icon = lambda: _Box()
+        t.ocr = lambda box=None, match=None: t.ocr_hits_seq.pop(0) if t.ocr_hits_seq else []
+
+        def scroll_relative(x, y, direction):
+            t.scrolls.append(direction)
+        t.scroll_relative = scroll_relative
+
+        def walk_to_box(find_fn, end_condition=None, time_out=30):
+            t.walks_to_box.append(time_out)
+            if callable(end_condition):
+                end_condition()
+            return True
+        t.walk_to_box = walk_to_box
+
+        def walk_until_f(direction="w", time_out=1, raise_if_not_found=True, backward_time=0, target_text=None, **kw):
+            t.walks_until.append({"dir": direction, "backward_time": backward_time, "target": bool(target_text)})
+            t.f_present = True
+            return True
+        t.walk_until_f = walk_until_f
+        return t
+
+    print("[1. 静静聆听占第1行、领取奖励在第2行 → 向下滚轮 -1 切到首行（绝不按 +1 上滚），未动时回退 +1]")
+    t1 = make_task()
+    # search_text_box.y = 548 - 0.8*20 = 532, row1_max_y = 554; 行2 y=580 -> 滚-1后移到 y=545
+    t1.ocr_hits_seq = [[_Box(1260, 580, 80, 20)], [_Box(1260, 545, 80, 20)]]
+    got1 = t1.find_f_with_claim_text()
+    check("第2行下滚 -1 命中后返回 F 框", (bool(got1), t1.scrolls), (True, [-1]))
+
+    t1b = make_task()
+    t1b.ocr_hits_seq = [[_Box(1260, 580, 80, 20)], [_Box(1260, 580, 80, 20)], [_Box(1260, 545, 80, 20)]]
+    got1b = t1b.find_f_with_claim_text()
+    check("首步 -1 未上移才回退 +1", (bool(got1b), t1b.scrolls), (True, [-1, 1]))
+
+    print("\n[2. walk_to_treasure 停在 F 前面时不盲目触发 walk_until_f；若 F 瞬失才带 backward_time=0.8 回退]")
+    t2 = make_task()
+    # walk_to_box(end_condition=find_f_with_claim_text) + settle 后 find_f_with_claim_text() 都直接命中首行
+    t2.ocr_hits_seq = [[_Box(1260, 545, 80, 20)], [_Box(1260, 545, 80, 20)]]
+    t2.walk_to_treasure()
+    check("原地有 F 时绝不再走 walk_until_f 越箱", t2.walks_until, [])
+
+    t3 = make_task()
+    # walk_to_box 命中后 settle 时 F 瞬间丢失，触发带 backward_time=0.8 回找
+    t3.ocr_hits_seq = [[_Box(1260, 545, 80, 20)]]
+    t3_find_orig = t3.find_f_with_text
+
+    def seq_after_settle(target_text=None):
+        if len(t3.walks_to_box) == 1 and not t3.walks_until and len(t3.ocr_hits_seq) == 0:
+            t3.f_present = False
+        return t3_find_orig(target_text=target_text)
+    t3.find_f_with_text = seq_after_settle
+    t3.walk_to_treasure()
+    check("F 瞬失时 walk_until_f 必带 backward_time=0.8 退回找箱",
+          (len(t3.walks_until) >= 1, t3.walks_until[0]["backward_time"]), (True, 0.8))
+
+    print("\n[3. walk_to_treasure 后 pick_f(handle_claim=False) 第1次仍在大世界（越箱失误）→ 自动回找宝箱重按第2次并成功弹框]")
+    t4 = make_task()
+    t4.ocr_hits_seq = [
+        [_Box(1260, 545, 80, 20)],  # walk_to_box end_condition
+        [_Box(1260, 545, 80, 20)],  # walk_to_treasure settle check
+        [_Box(1260, 545, 80, 20)],  # pick attempt 1 find_f_with_claim_text
+        [_Box(1260, 580, 80, 20)],  # pick attempt 2 find_f_with_claim_text (row 2)
+        [_Box(1260, 545, 80, 20)],  # after -1 scroll -> row 1
+    ]
+    t4.dialog_after_picks = [False, True]
+    t4.walk_to_treasure()
+    t4.pick_f(handle_claim=False)
+    check("第1次未弹框触发重找并第2次成功按出弹框",
+          (len(t4.picks), t4.scrolls, not t4.in_world, any("未弹出领奖框" in x for x in t4.logs)),
+          (2, [-1], True, True))
+
+    print("\n[4. 非宝箱段的独立 pick_f 不触发重找，原样透传上游]")
+    t5 = make_task()
+    t5.dialog_after_picks = [False]
+    t5.pick_f(handle_claim=True)
+    check("独立 pick_f 只按 1 次不额外找箱", (t5.picks, t5.walks_to_box), ([True], []))
+
+
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_okww_alive_cache, _part_okww_drift, _part_okww_error_event, _part_okww_error_reason, _part_okww_exit_race, _part_okww_failed_reason, _part_okww_i18n, _part_okww_landed, _part_okww_names_not_numbers, _part_okww_python_filter, _part_okww_quiesce_order, _part_okww_report, _part_okww_structured, _part_okww_battle_pass, _part_okww_battle_pass_claim, _part_okww_claim_readback, _part_okww_daily_chests, _part_okww_farm_hook, _part_okww_merge_step, _part_okww_plan_bits, _part_okww_revive_and_retry, _part_okww_stamina_end, _part_okww_stamina_nest_verdict, _part_okww_upstream_no_farm, _part_okww_nest_capture, _part_okww_nest_expected, _part_okww_nest_fought_then_full, _part_okww_nest_names, _part_okww_nest_travel_retry, _part_okww_nest_v373, _part_okww_no_challenge_window, _part_okww_weekly_boss_step, _part_okww_weekly_entry_paths, _part_okww_weekly_spend, _part_okww_overlay_main, _part_okww_overlay_faults, _part_okww_overlay_install_guard, _part_okww_overlay_pending, _part_okww_overlay_param_start, _part_okww_overlay_copies, _part_okww_battle_pass_alt_finally, _part_okww_report_atomic, _part_echo_farm_main, _part_echo_farm_stop_and_backlog, _part_echo_farm_stall_and_schtasks, _part_okww_walking_timeout_and_unknown_plain, _part_okww_contract_probe_and_no_false_alarm, _part_okww_overlay_sha_freshness, _part_okww_single_file_blocker04, _part_okww_dynamic_config_constants, _part_okww_audit_regressions, _part_okww_sig_compat_fuzz_gate, _part_okww_plain_chinese_gate, _part_okww_obs217]))
+    sys.exit(run_parts([_part_okww_alive_cache, _part_okww_drift, _part_okww_error_event, _part_okww_error_reason, _part_okww_exit_race, _part_okww_failed_reason, _part_okww_i18n, _part_okww_landed, _part_okww_names_not_numbers, _part_okww_python_filter, _part_okww_quiesce_order, _part_okww_report, _part_okww_structured, _part_okww_battle_pass, _part_okww_battle_pass_claim, _part_okww_claim_readback, _part_okww_daily_chests, _part_okww_farm_hook, _part_okww_merge_step, _part_okww_plan_bits, _part_okww_revive_and_retry, _part_okww_stamina_end, _part_okww_stamina_nest_verdict, _part_okww_upstream_no_farm, _part_okww_nest_capture, _part_okww_nest_expected, _part_okww_nest_fought_then_full, _part_okww_nest_names, _part_okww_nest_travel_retry, _part_okww_nest_v373, _part_okww_no_challenge_window, _part_okww_weekly_boss_step, _part_okww_weekly_entry_paths, _part_okww_weekly_spend, _part_okww_overlay_main, _part_okww_overlay_faults, _part_okww_overlay_install_guard, _part_okww_overlay_pending, _part_okww_overlay_param_start, _part_okww_overlay_copies, _part_okww_battle_pass_alt_finally, _part_okww_report_atomic, _part_echo_farm_main, _part_echo_farm_stop_and_backlog, _part_echo_farm_stall_and_schtasks, _part_okww_walking_timeout_and_unknown_plain, _part_okww_contract_probe_and_no_false_alarm, _part_okww_overlay_sha_freshness, _part_okww_single_file_blocker04, _part_okww_dynamic_config_constants, _part_okww_audit_regressions, _part_okww_sig_compat_fuzz_gate, _part_okww_plain_chinese_gate, _part_okww_obs217, _part_okww_claim_scroll_and_overshoot]))

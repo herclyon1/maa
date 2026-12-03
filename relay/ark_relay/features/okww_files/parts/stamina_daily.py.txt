@@ -461,6 +461,70 @@ def _obs217_flush(task):
         pass
 
 
+# -- #223 领奖交互列表下滚选行与防越箱兜底（真机 09:21:17 静静聆听占首行＋越箱丢失实证） --------------------
+_CLAIM_TEXT_RE = re.compile(r"领取|領取|Claim", re.IGNORECASE)
+
+
+def _align_f_target_row(task, f, target_text, upstream_find_f=None):
+    """确认 F 右侧文字框命中的 target_text 位于当前高亮首行；若落到第 2 行起（如静静聆听占首行），
+    用与 OK-WW 上游 post_message/pynput 符号一致的滚轮向下（-1）切到目标行，避免越箱后漏领。"""
+    if not target_text or not f or not hasattr(f, "copy") or not hasattr(f, "height"):
+        return f
+    ocr_fn = getattr(task, "ocr", None)
+    scroll_fn = getattr(task, "scroll_relative", None)
+    if not callable(ocr_fn) or not callable(scroll_fn):
+        return f
+    box = f.copy(
+        x_offset=f.width * 5.2,
+        width_offset=f.width * 6,
+        height_offset=4.5 * f.height,
+        y_offset=-0.8 * f.height,
+        name="search_text_box",
+    )
+    hits = ocr_fn(box=box, match=target_text)
+    if not hits:
+        return None
+    row1_max_y = box.y + f.height * 1.1
+    if hits[0].y <= row1_max_y:
+        return f
+    prev_y = hits[0].y
+    direction = -1
+    sleep_fn = getattr(task, "sleep", None)
+    for step in range(3):
+        scroll_fn(0.5, 0.5, direction)
+        if callable(sleep_fn):
+            sleep_fn(0.25)
+        new_hits = ocr_fn(box=box, match=target_text)
+        if not new_hits:
+            return None
+        cur_y = new_hits[0].y
+        if cur_y <= row1_max_y:
+            try:
+                task.log_info("宝箱交互列表有前置项，已滚轮下切选中目标项")
+            except Exception:
+                pass
+            return (upstream_find_f(task, target_text=None) if callable(upstream_find_f) else f) or f
+        if step == 0 and direction == -1 and cur_y >= prev_y - 2:
+            direction = 1
+        prev_y = cur_y
+    return f
+
+
+def _is_claim_dialog_open(task):
+    """按完领取交互键后核对领奖弹框是否真的打开（离开大世界或出现单/双倍确认按钮）。"""
+    in_world = getattr(task, "in_team_and_world", None)
+    if callable(in_world) and not in_world():
+        return True
+    find_one = getattr(task, "find_one", None)
+    if callable(find_one):
+        try:
+            if find_one(_CONFIRM_BTNS, horizontal_variance=0.1, vertical_variance=0.1):
+                return True
+        except Exception:
+            pass
+    return not callable(in_world)
+
+
 def _install_hooks():
     """挂载日常、刷体力、周本进本与 4C 声骸核心钩子。"""
     global logger, TaskDisabledException, CharRevivedException, _ArkStop
@@ -768,7 +832,7 @@ def _install_hooks():
     _farm_hook(ForgeryTask, "farm_forgery")
     _farm_hook(SimulationTask, "farm_simulation")
 
-    # -- #217 只读观测：走去宝箱途中、调用方按 F 前后各留画面（见 _obs217_keep 上面的说明），行为一步不改 -------------
+    # -- #217 只读观测 ＋ #223 宝箱对齐防越箱：保留观测语义，修复错向滚轮与冲过宝箱不自恢复 -------------
     upstream_walk_to_treasure = getattr(BaseWWTask, "walk_to_treasure", None)
     upstream_find_f = getattr(BaseWWTask, "find_f_with_text", None)
     upstream_pick_f = getattr(BaseWWTask, "pick_f", None)
@@ -784,8 +848,41 @@ def _install_hooks():
             self._ark_obs217 = {"walk": _OBS217_WALKS - _obs217_left["walks"], "phase": "walk", "start": now,
                                 "at": now, "fy": None, "waits": 0, "frames": []}
         try:
-            return upstream_walk_to_treasure(self, send_f=send_f, raise_if_not_found=raise_if_not_found)
+            real_walk = bool(send_f) and all(
+                callable(getattr(self, m, None))
+                for m in ("walk_to_box", "find_treasure_icon", "find_f_with_claim_text", "walk_until_f", "sleep")
+            )
+            if not real_walk:
+                self._ark_after_treasure_walk = None
+                return upstream_walk_to_treasure(self, send_f=send_f, raise_if_not_found=raise_if_not_found)
+            try:
+                self.log_info(self.tr("start walk_to_treasure"))
+            except Exception:
+                self.log_info("开始走向宝箱")
+            if not self.walk_to_box(self.find_treasure_icon, end_condition=self.find_f_with_claim_text):
+                if not self.walk_to_box(self.find_treasure_icon, end_condition=self.find_f_with_text):
+                    raise Exception("can not walk to treasure!")
+            self.sleep(0.3)
+            found = self.find_f_with_claim_text() or self.find_f_with_text()
+            if not found:
+                if not self.walk_until_f(
+                    direction="w",
+                    time_out=2,
+                    backward_time=0.8,
+                    target_text=[_CLAIM_TEXT_RE],
+                    raise_if_not_found=False,
+                ):
+                    self.walk_until_f(
+                        direction="w",
+                        time_out=2,
+                        backward_time=0.8,
+                        raise_if_not_found=raise_if_not_found,
+                    )
+            self.sleep(0.3)
+            self._ark_after_treasure_walk = time.time()
+            return None
         except BaseException:
+            self._ark_after_treasure_walk = None
             _obs217_flush(self)                 # 这一趟没走成（停任务、倒下、超时）：留下的照样存，异常原样往外抛
             raise
         finally:
@@ -796,7 +893,18 @@ def _install_hooks():
     @override(BaseWWTask, "find_f_with_text")
     @refuse("" if callable(upstream_find_f) else "上游没有找交互键的方法了")
     def find_f_with_text(self, target_text=None):
-        f = upstream_find_f(self, target_text=target_text)
+        has_real_ui = (
+            bool(target_text)
+            and callable(getattr(self, "ocr", None))
+            and callable(getattr(self, "scroll_relative", None))
+            and callable(getattr(self, "find_one", None))
+        )
+        if has_real_ui:
+            f = upstream_find_f(self, target_text=None)
+            if f:
+                f = _align_f_target_row(self, f, target_text, upstream_find_f=upstream_find_f)
+        else:
+            f = upstream_find_f(self, target_text=target_text)
         _obs217_on_f(self, f, target_text)
         return f
 
@@ -804,11 +912,46 @@ def _install_hooks():
     @refuse("" if callable(upstream_pick_f) else "上游没有按交互键的方法了")
     def pick_f(self, handle_claim=True):
         obs = getattr(self, "_ark_obs217", None)
+        after_ts = getattr(self, "_ark_after_treasure_walk", None)
+        self._ark_after_treasure_walk = None
+        after_treasure = bool(after_ts and (time.time() - after_ts) <= 15.0)
+        can_retry_claim = (
+            after_treasure
+            and not handle_claim
+            and all(
+                callable(getattr(self, m, None))
+                for m in ("walk_to_box", "find_treasure_icon", "find_f_with_claim_text", "walk_until_f", "in_team_and_world")
+            )
+        )
+
+        def _run_pick():
+            if not can_retry_claim:
+                return upstream_pick_f(self, handle_claim=handle_claim)
+            got = None
+            for attempt in (1, 2):
+                f = self.find_f_with_claim_text()
+                if not f:
+                    self.walk_until_f(
+                        direction="w",
+                        time_out=1.5,
+                        backward_time=0.8,
+                        target_text=[_CLAIM_TEXT_RE],
+                        raise_if_not_found=False,
+                    )
+                    if not self.find_f_with_claim_text():
+                        self.walk_to_box(self.find_treasure_icon, end_condition=self.find_f_with_claim_text, time_out=12)
+                got = upstream_pick_f(self, handle_claim=handle_claim)
+                if _is_claim_dialog_open(self):
+                    return got
+                if attempt == 1:
+                    self.log_info("按交互键后未弹出领奖框，重试回找宝箱并对齐领取奖励")
+            return got
+
         if not obs or obs["phase"] != "after":
-            return upstream_pick_f(self, handle_claim=handle_claim)
+            return _run_pick()
         _obs217_keep(self, "before", walking=False)
         try:
-            got = upstream_pick_f(self, handle_claim=handle_claim)
+            got = _run_pick()
             _obs217_keep(self, "after", walking=False)   # 上游按完 F 本来就等 1 秒，这一张是按完 1 秒后的画面
             return got
         finally:
