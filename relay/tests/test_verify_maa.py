@@ -4341,6 +4341,38 @@ def _part_maa_zero_fight_alarm_1203():
            notes.sent[0][0] if notes.sent else "", "剿灭" not in (notes.sent[0][1] if notes.sent else "")),
           (None, {"have": 3, "cost": 6}, 1, texts.MAA_SANITY_SHORT, True))
 
+    # 7. MAA GUI skipping Fight with "关卡计划内没有当日开放的关卡" + selected null
+    from ark_relay.core import ledger as ledger_mod
+    from ark_relay.features.collector_maa import parse_maa_log
+    gui_skip_log = root / "gui_skip.log"
+    gui_skip_log.write_text("\n".join([
+        '[2026-12-04 00:15:16.970][INF][TaskQueueViewModel] <2> Index 0, Type "StartUp", Name 开始唤醒, IsEnable true',
+        '[2026-12-04 00:15:16.972][INF][TaskQueueViewModel] <2> Index 1, Type "Fight", Name 理智任务, IsEnable true',
+        '[2026-12-04 00:15:16.973][INF][FightSettingsUserControlModel] <2> GetFightStage: from ["DS-2"], selected null',
+        '[2026-12-04 00:15:16.974][WRN][TaskQueueViewModel] <2> 关卡计划内没有当日开放的关卡',
+        '[2026-12-04 00:15:16.974][INF][TaskQueueViewModel] <2> 理智任务 任务跳过',
+        '[2026-12-04 00:15:16.975][INF][TaskQueueViewModel] <2> Index 2, Type "Infrast", Name 基建换班, IsEnable true',
+    ]), encoding="utf-8")
+    raw_skip = parse_maa_log(gui_skip_log)
+    rej_skip = raw_skip.get("maa_config_rejected", "")
+    check("GUI stage skip populates maa_config_rejected with DS-2 (not null)",
+          rej_skip, "理智任务 关卡计划内没有当日开放的关卡，关卡 DS-2")
+    check("plain_rejected maps GUI skip to stage unreachable",
+          ledger_mod.plain_rejected(rej_skip), "关卡 DS-2 当时走不到")
+    msg_skip_true = outcome.summarize(
+        outcome.maa_checks(no_fight_log, raw=raw_skip, expect_fight=True, stage="DS-2"), "MAA")
+    msg_skip_none = outcome.summarize(
+        outcome.maa_checks(no_fight_log, raw=raw_skip, expect_fight=None, stage=""), "MAA")
+    check("GUI stage skip alarms for both expect_fight=True and expect_fight=None",
+          (bool(msg_skip_true) and "关卡计划内没有当日开放的关卡" in msg_skip_true and "DS-2" in msg_skip_true,
+           bool(msg_skip_none) and "关卡计划内没有当日开放的关卡" in msg_skip_none and "DS-2" in msg_skip_none,
+           texts.plain((msg_skip_true or "").replace("DS-2", "1-7")),
+           texts.plain((msg_skip_none or "").replace("DS-2", "1-7"))),
+          (True, True, [], []))
+    msg_skip_off = outcome.summarize(
+        outcome.maa_checks(no_fight_log, raw=raw_skip, expect_fight=False, stage="DS-2"), "MAA")
+    check("GUI stage skip remains green when expect_fight=False", msg_skip_off, None)
+
 
 if __name__ == "__main__":
     sys.exit(run_parts([_part_activity_topup, _part_attempts_streak, _part_claim_no_claim_gate, _part_drops, _part_episodes, _part_flush_waits_own_script, _part_gathering_route_node_failed, _part_healthcheck_annihilation, _part_kuro_error_code, _part_logfile_silent, _part_logslice_new_year, _part_main_logfile_silent, _part_monthcard, _part_nofarm_visible, _part_refresh_raw_unread, _part_revive_gates, _part_scan_skips_seen, _part_setup_tasks_verify, _part_tape, _part_transitional, _part_undone_fallback_full, _part_verdict_no_history_log, _part_weekly_three_claims, _part_maa_checks, _part_maa_closedown_postaction, _part_maa_config_rejected, _part_maa_start_watchdog, _part_maa_unreachable_cleared_notes, _part_maa_window_overlap, _part_maa_write_master_first, _part_maa_unreachable, _part_outcome_main, _part_outcome_nest_words, _part_gamelog_errors, _part_m6_counts, _part_m6_okww, _part_collector_db_order_and_oserror, _part_slice_l_activity_and_okww_outcome, _part_maa_zero_fight_alarm_1203]))

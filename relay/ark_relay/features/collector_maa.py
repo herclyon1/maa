@@ -85,8 +85,9 @@ _REJECT_LINE = re.compile(r"<\d+>\s*(?:[^:：\s]+[:：]\s*)?(\S*?)\s*(?:序列�
 _REJECT_STAGE = re.compile(r"Cannot set stage\W*([A-Za-z0-9\-]+)")
 # The queue as MAA lists it before starting: 「Index 1, Type "Fight", Name 理智作战, IsEnable true」.
 _TASK_ROW = re.compile(r'Type "(\w+)", Name (\S+?),')
-# The stage the Fight task was given: 「GetFightStage: from ["YW-4"], selected YW-4」.
-_FIGHT_STAGE = re.compile(r"GetFightStage: from \[[^\]]*\], selected (\S+)")
+# The stage the Fight task was given: 「GetFightStage: from ["YW-4"], selected YW-4」 or 「..., selected null」.
+_FIGHT_STAGE = re.compile(r"GetFightStage: from \[([^\]]*)\], selected (\S+)")
+_FIGHT_NO_OPEN_STAGE = "关卡计划内没有当日开放的关卡"
 # MAA lists its queue (above) once it has connected; only then does the log say
 # whether a fight happened. Without that line the log does not cover the queue
 # and the number of fights is unknown, not 0.
@@ -212,10 +213,18 @@ def _maa_rejected(text: str) -> str:
         if 'Type "' in line and (m := _TASK_ROW.search(line)):
             types[m.group(2)] = m.group(1)
         if "GetFightStage" in line and (m := _FIGHT_STAGE.search(line)):
-            stage = m.group(1)
+            selected = m.group(2).strip()
+            if selected.lower() == "null":
+                candidates = [s.strip().strip('"\' ') for s in m.group(1).split(",")]
+                stage = "/".join(c for c in candidates if c)
+            else:
+                stage = selected
         for word, why in texts.MAA_REJECT_WHY.items():
             if word not in line:
                 continue
+            if word == _FIGHT_NO_OPEN_STAGE:
+                task = next((n for n, t in types.items() if t == "Fight"), "") or "理智作战"
+                return texts.maa_config_rejected(task, why, stage)
             if word.isascii():
                 # MAA's English words are generic; only its error lines count.
                 if "[ERR]" not in line:

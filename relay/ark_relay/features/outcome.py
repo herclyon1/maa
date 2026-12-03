@@ -1704,8 +1704,12 @@ def maa_checks(text: str, *, raw: dict | None = None, expect_fight: bool | None 
     out.append(Check("没有哪一项报错或被中止", not bad,
                      "" if not bad else "、".join(sorted(set(bad)))))
     if raw is not None and not raw.get("annihilation"):
+        rejected_str = str(raw.get("maa_config_rejected") or "").strip()
         should_fight = (expect_fight is True) or (
-            expect_fight is None and started.get("Fight", 0) > 0 and "fight_count" in raw
+            expect_fight is None and (
+                (started.get("Fight", 0) > 0 and "fight_count" in raw)
+                or ("关卡计划内没有当日开放的关卡" in rejected_str)
+            )
         )
         if should_fight:
             fought = bool(
