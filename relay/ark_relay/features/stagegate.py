@@ -227,13 +227,77 @@ def _other_task_keys(maa_dir, exclude: Path) -> set[str]:
     return keys
 
 
-def ensure_sidestory_stage_task(stage: str, maa_dir) -> tuple[bool, str]:
-    """Generate missing `<PREFIX>-N` SideStory navigation tasks in `_ark_relay_stages.json`.
+def _ensure_stage_activity_entry(code: str, prefix: str, maa_dir, *, now: datetime | None = None) -> str:
+    """Append missing active SideStory `code` into `<maa>/cache/gui/StageActivityV2.json` so MAA GUI opens it.
 
-    MAA's hot-update `DS.json` / `tasks.json` often only ships farming tasks for the last 3
-    stages (e.g. `DS-6..8`), while earlier stages like `DS-2` or `OS-4` exist in `stages.json`
-    and share `<PREFIX>-OpenOpt`. Never overwrites official task keys, and refuses stages absent
-    from `stages.json` or lacking `<PREFIX>-OpenOpt`.
+    MAA's WPF StageManager skips any `XX-N` absent from `StageActivityV2.json` as an expired
+    event stage (e.g. skipping `DS-2` when upstream only lists `DS-6..8`), even with `IsStageManually`.
+    """
+    from ark_relay.features import ak_activity  # noqa: PLC0415
+
+    cur = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
+    first_written = ""
+    gui_dir = Path(maa_dir) / "cache" / "gui"
+    for name in ("StageActivityV2.json", "StageActivityV2.json.api2"):
+        p = gui_dir / name
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        official = data.get("Official") if isinstance(data, dict) else None
+        side = official.get("sideStoryStage") if isinstance(official, dict) else None
+        if not isinstance(side, dict):
+            continue
+
+        file_changed = False
+        for grp_key, grp in side.items():
+            if not isinstance(grp, dict):
+                continue
+            stages = grp.get("Stages")
+            if not isinstance(stages, list):
+                continue
+            existing = {
+                str(s.get("Value") or s.get("Display") or "").strip().upper()
+                for s in stages if isinstance(s, dict)
+            }
+            matches_group = (
+                str(grp_key).strip().upper() == prefix
+                or f"SSREOPEN-{prefix}" in existing
+                or any(s.startswith(f"{prefix}-") for s in existing)
+            )
+            if not matches_group or code in existing:
+                continue
+            act = grp.get("Activity")
+            if isinstance(act, dict) and (raw_exp := str(act.get("UtcExpireTime") or "").strip()):
+                exp_dt = ak_activity._parse_maa_time(raw_exp, ak_activity._parse_tz_hours(act.get("TimeZone", 8)))
+                if exp_dt is not None and cur >= exp_dt:
+                    continue
+            stages.append({"Display": code, "Value": code})
+            file_changed = True
+
+        if not file_changed:
+            continue
+        try:
+            tmp = p.with_name(f".{name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, p)
+        except OSError as exc:
+            log.warning("关卡门：更新活动表失败（%s -> %s）：%s", code, p, exc)
+            continue
+        first_written = first_written or str(p)
+        log.info("关卡门：已将活动关 %s 补进活动表（MAA GUI 识别开放）→ %s", code, p)
+    return first_written
+
+
+def ensure_sidestory_stage_task(stage: str, maa_dir, *, now: datetime | None = None) -> tuple[bool, str]:
+    """Ensure missing `<PREFIX>-N` SideStory navigation tasks and active StageActivityV2 entry exist.
+
+    MAA's hot-update `DS.json` / `StageActivityV2.json` often only ships the last 3 farming
+    stages (e.g. `DS-6..8`), while earlier stages like `DS-2` exist in `stages.json` and share
+    `<PREFIX>-OpenOpt`. Never overwrites official task keys, refuses stages absent from `stages.json`
+    or lacking `<PREFIX>-OpenOpt`, and keeps `StageActivityV2` self-healed for MAA GUI.
     """
     code = str(stage or "").strip().upper()
     m = _SIDESTORY_STAGE_RE.match(code)
@@ -244,57 +308,58 @@ def ensure_sidestory_stage_task(stage: str, maa_dir) -> tuple[bool, str]:
         return False, ""
 
     keys, _err = load_keys(maa_dir)
-    if keys is None or code in keys or f"{prefix}-OpenOpt" not in keys:
+    if keys is None or f"{prefix}-OpenOpt" not in keys:
         return False, ""
 
     codes = _load_stage_codes(maa_dir)
     if codes is None or code not in codes:
         return False, ""
 
+    nav_written = ""
     target = Path(maa_dir) / "resource" / "tasks" / "Stages" / _CUSTOM_STAGE_FILE
-    official = _other_task_keys(maa_dir, exclude=target)
-    if code in official or f"{code}@SideStoryStage" in official:
-        return False, ""
+    if code not in keys:
+        official = _other_task_keys(maa_dir, exclude=target)
+        if code not in official and f"{code}@SideStoryStage" not in official:
+            existing: dict = {}
+            if target.is_file():
+                try:
+                    loaded = json.loads(target.read_text(encoding="utf-8-sig"))
+                    if isinstance(loaded, dict):
+                        existing = loaded
+                except (OSError, ValueError):
+                    existing = {}
 
-    existing: dict = {}
-    if target.is_file():
-        try:
-            loaded = json.loads(target.read_text(encoding="utf-8-sig"))
-            if isinstance(loaded, dict):
-                existing = loaded
-        except (OSError, ValueError):
-            existing = {}
+            merged: dict = {}
+            for k, v in existing.items():
+                ks = str(k)
+                if ks in official:
+                    continue
+                base_code = ks.split("@", 1)[0]
+                bm = _SIDESTORY_STAGE_RE.match(base_code)
+                if bm and f"{bm.group(1)}-OpenOpt" not in keys:
+                    continue
+                merged[ks] = v
 
-    merged: dict = {}
-    for k, v in existing.items():
-        ks = str(k)
-        if ks in official:
-            continue
-        base_code = ks.split("@", 1)[0]
-        bm = _SIDESTORY_STAGE_RE.match(base_code)
-        if bm and f"{bm.group(1)}-OpenOpt" not in keys:
-            continue
-        merged[ks] = v
+            merged[code] = {
+                "algorithm": "JustReturn",
+                "sub": [f"{code}@{prefix}-OpenOpt"],
+                "next": [f"{code}@SideStoryStage", f"{code}@SwipeToStage"],
+            }
+            merged[f"{code}@SideStoryStage"] = {"text": [code]}
 
-    merged[code] = {
-        "algorithm": "JustReturn",
-        "sub": [f"{code}@{prefix}-OpenOpt"],
-        "next": [f"{code}@SideStoryStage", f"{code}@SwipeToStage"],
-    }
-    merged[f"{code}@SideStoryStage"] = {"text": [code]}
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                tmp = target.with_name(f".{_CUSTOM_STAGE_FILE}.{os.getpid()}.tmp")
+                tmp.write_text(json.dumps(merged, ensure_ascii=False, indent=4) + "\n", encoding="utf-8")
+                os.replace(tmp, target)
+                _cache.update(sig=None, keys=None)
+                nav_written = str(target)
+                log.info("关卡门：已为活动关 %s 自动补齐导航定义 → %s", code, target)
+            except OSError as exc:
+                log.warning("关卡门：写入活动导航补全文件失败（%s -> %s）：%s", code, target, exc)
 
-    try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(f".{_CUSTOM_STAGE_FILE}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(merged, ensure_ascii=False, indent=4) + "\n", encoding="utf-8")
-        os.replace(tmp, target)
-    except OSError as exc:
-        log.warning("关卡门：写入活动导航补全文件失败（%s -> %s）：%s", code, target, exc)
-        return False, ""
-
-    _cache.update(sig=None, keys=None)
-    log.info("关卡门：已为活动关 %s 自动补齐导航定义 → %s", code, target)
-    return True, str(target)
+    act_written = _ensure_stage_activity_entry(code, prefix, maa_dir, now=now)
+    return bool(nav_written or act_written), (nav_written or act_written)
 
 
 def _set_stage_name(name: str, keys) -> tuple[str, str]:

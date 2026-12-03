@@ -1512,26 +1512,51 @@ def _part_sidestory_early_stage_autonav_and_expiry_1203():
     stagegate._cache.update(sig=None, keys=None)
     stagegate._stages_cache.update(sig=None, codes=None)
 
-    # 1. check() alone stays strictly read-only, while ensure_sidestory_stage_task populates DS-2
+    # 1. check() alone stays strictly read-only, while ensure_sidestory_stage_task populates DS-2 & StageActivityV2
+    sa_path = maa_dir / "cache" / "gui" / "StageActivityV2.json"
     v_before, _ = stagegate.check("DS-2", maa_dir)
     check("check() stays read-only before ensure runs", v_before, stagegate.NO)
 
-    created, target_str = stagegate.ensure_sidestory_stage_task("DS-2", maa_dir)
+    t_mid = datetime(2026, 12, 3, 21, 25, tzinfo=SERVER_TZ)
+    created, target_str = stagegate.ensure_sidestory_stage_task("DS-2", maa_dir, now=t_mid)
     v_after, why_after = stagegate.check("DS-2", maa_dir)
     custom_data = json.loads(Path(target_str).read_text(encoding="utf-8"))
-    check("ensure creates DS-2 and check() becomes YES",
-          (created, v_after, why_after, "DS-2" in custom_data, "DS-2@SideStoryStage" in custom_data),
-          (True, stagegate.YES, "", True, True))
+    sa_after = json.loads(sa_path.read_text(encoding="utf-8"))
+    ds_values = [s.get("Value") for s in sa_after["Official"]["sideStoryStage"]["DS"]["Stages"]]
+    check("ensure creates DS-2 nav + adds DS-2 to active StageActivityV2 without dropping DS-6..8",
+          (created, v_after, why_after, "DS-2" in custom_data, "DS-2@SideStoryStage" in custom_data, ds_values),
+          (True, stagegate.YES, "", True, True, ["DS-8", "DS-7", "DS-6", "DS-2"]))
+
+    # Simulate MAA OTA overwriting StageActivityV2.json back to DS-6..8 while _ark_relay_stages.json stays intact
+    sa_path.write_text(json.dumps(stage_act, ensure_ascii=False), encoding="utf-8")
+    healed_sa, _ = stagegate.ensure_sidestory_stage_task("DS-2", maa_dir, now=t_mid)
+    sa_healed_vals = [s.get("Value") for s in json.loads(sa_path.read_text(encoding="utf-8"))["Official"]["sideStoryStage"]["DS"]["Stages"]]
+    check("ensure self-heals StageActivityV2 even when _ark_relay_stages.json already contains DS-2",
+          (healed_sa, sa_healed_vals),
+          (True, ["DS-8", "DS-7", "DS-6", "DS-2"]))
+
+    # Expired DS group is never appended to StageActivityV2
+    t_after_check = datetime(2026, 12, 16, 4, 5, tzinfo=SERVER_TZ)
+    sa_path.write_text(json.dumps(stage_act, ensure_ascii=False), encoding="utf-8")
+    stagegate._cache.update(sig=None, keys=None)
+    exp_no, _ = stagegate.ensure_sidestory_stage_task("DS-2", maa_dir, now=t_after_check)
+    sa_exp_vals = [s.get("Value") for s in json.loads(sa_path.read_text(encoding="utf-8"))["Official"]["sideStoryStage"]["DS"]["Stages"]]
+    check("expired event group does not inject DS-2 into StageActivityV2",
+          (exp_no, "DS-2" in sa_exp_vals),
+          (False, False))
+
+    # Re-apply during active window so subsequent checks see clean StageActivityV2 + nav
+    stagegate.ensure_sidestory_stage_task("DS-2", maa_dir, now=t_mid)
 
     # 2. Refuses unlisted DS-99, missing ZZ-OpenOpt, and never overwrites official DS-6
     check("DS-99 absent from stages.json rejected",
-          (stagegate.ensure_sidestory_stage_task("DS-99", maa_dir)[0], stagegate.check("DS-99", maa_dir)[0]),
+          (stagegate.ensure_sidestory_stage_task("DS-99", maa_dir, now=t_mid)[0], stagegate.check("DS-99", maa_dir)[0]),
           (False, stagegate.NO))
     check("ZZ-2 missing ZZ-OpenOpt rejected",
-          (stagegate.ensure_sidestory_stage_task("ZZ-2", maa_dir)[0], stagegate.check("ZZ-2", maa_dir)[0]),
+          (stagegate.ensure_sidestory_stage_task("ZZ-2", maa_dir, now=t_mid)[0], stagegate.check("ZZ-2", maa_dir)[0]),
           (False, stagegate.NO))
     check("DS-6 already official is never written into _ark_relay_stages.json",
-          (stagegate.ensure_sidestory_stage_task("DS-6", maa_dir)[0], "DS-6" in json.loads(Path(target_str).read_text(encoding="utf-8"))),
+          (stagegate.ensure_sidestory_stage_task("DS-6", maa_dir, now=t_mid)[0], "DS-6" in json.loads(Path(target_str).read_text(encoding="utf-8"))),
           (False, False))
 
     # 3. commands.apply_for_cfg set_stage DS-1 (new) auto-generates and writes AUTO-MAS, and stagegate.step self-heals
