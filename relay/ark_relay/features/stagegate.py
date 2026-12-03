@@ -101,6 +101,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -128,12 +129,16 @@ KEEP_DAYS = 3            # verdicts kept for the report / missed checks
 
 # StageNavigationTask.cpp stage_regex; boost \w, \d on std::string are ASCII.
 _STAGE_RE = re.compile(r"^([A-Za-z]{0,3})(\d{1,2})-(\d{1,2})(?:-?(\w+))*$", re.ASCII)
+_SIDESTORY_STAGE_RE = re.compile(r"^([A-Z]{2,4})-(\d{1,2})$")
+_PERMANENT_STAGE_PREFIXES = frozenset({"LS", "CE", "AP", "CA", "SK", "PR", "TR", "JT"})
+_CUSTOM_STAGE_FILE = "_ark_relay_stages.json"
 _STAGE_KEYS = ("Stage", "Stage_1", "Stage_2", "Stage_3")
 _WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 _GAME_DAY_TZ = timezone(timedelta(hours=4))     # AUTO-MAS ARKNIGHTS_GAME_DAY_TZ, Official / Bilibili
 _FMT = "%Y-%m-%d %H:%M"
 
 _cache: dict = {"sig": None, "keys": None}
+_stages_cache: dict = {"sig": None, "codes": None}
 
 
 # ---------- MAA's task names ----------
@@ -176,6 +181,120 @@ def load_keys(maa_dir) -> tuple[frozenset | None, str]:
         keys.update(str(k) for k in data)
     _cache.update(sig=sig, keys=frozenset(keys))
     return _cache["keys"], ""
+
+
+def _load_stage_codes(maa_dir) -> frozenset[str] | None:
+    """Valid stage codes from `<maa_dir>/resource/stages.json` (cached by mtime/size)."""
+    if not maa_dir:
+        return None
+    stages_path = Path(maa_dir) / "resource" / "stages.json"
+    try:
+        st = stages_path.stat()
+        sig = (str(stages_path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+    if sig == _stages_cache["sig"]:
+        return _stages_cache["codes"]
+    try:
+        raw = json.loads(stages_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        log.warning("关卡门：stages.json 读不了（%s）：%s", stages_path, exc)
+        return None
+    if not isinstance(raw, list):
+        return None
+    codes = frozenset(
+        str(item.get("code") or "").strip().upper()
+        for item in raw
+        if isinstance(item, dict) and item.get("code")
+    )
+    _stages_cache.update(sig=sig, codes=codes)
+    return codes
+
+
+def _other_task_keys(maa_dir, exclude: Path) -> set[str]:
+    """Task keys loaded from all MAA task JSON files except `exclude`."""
+    ex_norm = os.path.normcase(os.path.abspath(exclude))
+    keys: set[str] = set()
+    for f in _task_files(maa_dir):
+        if os.path.normcase(os.path.abspath(f)) == ex_norm:
+            continue
+        try:
+            data = json.loads(f.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            keys.update(str(k) for k in data)
+    return keys
+
+
+def ensure_sidestory_stage_task(stage: str, maa_dir) -> tuple[bool, str]:
+    """Generate missing `<PREFIX>-N` SideStory navigation tasks in `_ark_relay_stages.json`.
+
+    MAA's hot-update `DS.json` / `tasks.json` often only ships farming tasks for the last 3
+    stages (e.g. `DS-6..8`), while earlier stages like `DS-2` or `OS-4` exist in `stages.json`
+    and share `<PREFIX>-OpenOpt`. Never overwrites official task keys, and refuses stages absent
+    from `stages.json` or lacking `<PREFIX>-OpenOpt`.
+    """
+    code = str(stage or "").strip().upper()
+    m = _SIDESTORY_STAGE_RE.match(code)
+    if not m or not maa_dir:
+        return False, ""
+    prefix = m.group(1)
+    if prefix in _PERMANENT_STAGE_PREFIXES:
+        return False, ""
+
+    keys, _err = load_keys(maa_dir)
+    if keys is None or code in keys or f"{prefix}-OpenOpt" not in keys:
+        return False, ""
+
+    codes = _load_stage_codes(maa_dir)
+    if codes is None or code not in codes:
+        return False, ""
+
+    target = Path(maa_dir) / "resource" / "tasks" / "Stages" / _CUSTOM_STAGE_FILE
+    official = _other_task_keys(maa_dir, exclude=target)
+    if code in official or f"{code}@SideStoryStage" in official:
+        return False, ""
+
+    existing: dict = {}
+    if target.is_file():
+        try:
+            loaded = json.loads(target.read_text(encoding="utf-8-sig"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except (OSError, ValueError):
+            existing = {}
+
+    merged: dict = {}
+    for k, v in existing.items():
+        ks = str(k)
+        if ks in official:
+            continue
+        base_code = ks.split("@", 1)[0]
+        bm = _SIDESTORY_STAGE_RE.match(base_code)
+        if bm and f"{bm.group(1)}-OpenOpt" not in keys:
+            continue
+        merged[ks] = v
+
+    merged[code] = {
+        "algorithm": "JustReturn",
+        "sub": [f"{code}@{prefix}-OpenOpt"],
+        "next": [f"{code}@SideStoryStage", f"{code}@SwipeToStage"],
+    }
+    merged[f"{code}@SideStoryStage"] = {"text": [code]}
+
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f".{_CUSTOM_STAGE_FILE}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(merged, ensure_ascii=False, indent=4) + "\n", encoding="utf-8")
+        os.replace(tmp, target)
+    except OSError as exc:
+        log.warning("关卡门：写入活动导航补全文件失败（%s -> %s）：%s", code, target, exc)
+        return False, ""
+
+    _cache.update(sig=None, keys=None)
+    log.info("关卡门：已为活动关 %s 自动补齐导航定义 → %s", code, target)
+    return True, str(target)
 
 
 def _set_stage_name(name: str, keys) -> tuple[str, str]:
@@ -341,6 +460,46 @@ def _live_maa_users(mas_get=None) -> "list[dict] | None":
         return None
 
 
+def _resolve_maa_users(cfg_dir: Path | None, *, mas_get=None) -> "tuple[list[dict] | None, str, str]":
+    """Resolve enabled MAA users from live API or disk ScriptConfig: (users, err_type, err_msg)."""
+    users = _live_maa_users(mas_get)
+    if users is not None:
+        return users, "", ""
+    try:
+        data = _load(cfg_dir / "ScriptConfig.json") if cfg_dir else None
+    except (OSError, ValueError) as exc:
+        return None, type(exc).__name__, "脚本设置读不了"
+    script = _maa_script(data) if data else None
+    if script is None:
+        return None, "", "找不到唯一的 MAA 脚本"
+    # 兼容旧键 UserData 与 AUTO-MAS v5.10 插件适配器新键 users
+    return [u for u in masuser.user_data(script[1]).values()
+            if isinstance(u, dict) and masuser.runs(masuser.info_view(u))], "", ""
+
+
+def _ensure_configured_sidestory_tasks(automas_dir, maa_dir, at: datetime, *, mas_get=None) -> None:
+    """Self-heal missing SideStory stage tasks for enabled MAA users before gating."""
+    if not automas_dir or not maa_dir:
+        return
+    cfg_dir = Path(automas_dir) / "config"
+    users, _err_type, _err_msg = _resolve_maa_users(cfg_dir, mas_get=mas_get)
+    if users is None:
+        return
+    for u in users:
+        info, task = masuser.info_view(u), u.get("Task") or {}
+        if not task.get("IfFight"):
+            continue
+        stages, _why = _user_plan(info, cfg_dir, at)
+        if not stages:
+            continue
+        for s in stages:
+            if s:
+                try:
+                    ensure_sidestory_stage_task(s, maa_dir)
+                except Exception as exc:  # noqa: BLE001 - self-heal failure falls through to verdict
+                    log.warning("关卡门：自愈活动关导航失败（%s）：%s", s, exc)
+
+
 def run_verdict(automas_dir, maa_dir, at: datetime, problems: list | None = None,
                 every: list | None = None, *, mas_get=None, state_dir=None) -> tuple[str, str, str]:
     """Will MAA accept the Fight stage AUTO-MAS sends at `at`? (verdict, stage, reason).
@@ -356,23 +515,15 @@ def run_verdict(automas_dir, maa_dir, at: datetime, problems: list | None = None
     were, so a second account's stage that MAA cannot reach went unsaid while the first
     one's could); the reason names that user when there are several."""
     cfg_dir = Path(automas_dir) / "config" if automas_dir else None
-    users = _live_maa_users(mas_get)
+    users, err_type, err_msg = _resolve_maa_users(cfg_dir, mas_get=mas_get)
     if users is None:
-        try:
-            data = _load(cfg_dir / "ScriptConfig.json") if cfg_dir else None
-        except (OSError, ValueError) as exc:
-            said = f"AUTO-MAS 的脚本设置读不了（{type(exc).__name__}），MAA 这一班的关卡不查"
+        if err_type:
+            said = f"AUTO-MAS 的脚本设置读不了（{err_type}），MAA 这一班的关卡不查"
             if problems is None:
                 log.warning("关卡门：%s", said)
             else:
                 problems.append(said)
-            return UNKNOWN, "", "脚本设置读不了"
-        script = _maa_script(data) if data else None
-        if script is None:
-            return UNKNOWN, "", "找不到唯一的 MAA 脚本"
-        # 兼容旧键 UserData 与 AUTO-MAS v5.10 插件适配器新键 users
-        users = [u for u in masuser.user_data(script[1]).values()
-                 if isinstance(u, dict) and masuser.runs(masuser.info_view(u))]
+        return UNKNOWN, "", err_msg
     verdicts: list[tuple[str, str, str]] = []
     for u in users:
         # masuser: AUTO-MAS v5.7.0-beta.3 keeps the stage items in a Stage group, not Info.
@@ -658,6 +809,7 @@ def _put_back(cfg, now: datetime, busy, restorer) -> None:
 
 def _gate_due(cfg, notifier, q: dict, maa_name: str, due: datetime, now: datetime, skipper,
               *, mas_get=None) -> None:
+    _ensure_configured_sidestory_tasks(cfg.automas_dir, cfg.maa_dir, due, mas_get=mas_get)
     problems: list = []
     every: list = []
     v, stage, why = run_verdict(cfg.automas_dir, cfg.maa_dir, due, problems, every,

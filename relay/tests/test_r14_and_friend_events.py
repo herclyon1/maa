@@ -1447,6 +1447,200 @@ def _part_expired_stage_fallback_and_restore_1203():
         stagegate._live_maa_users = orig_live
 
 
+def _part_sidestory_early_stage_autonav_and_expiry_1203():
+    """DS-2 style early SideStory stage auto-generates navigation tasks without
+    overwriting official keys, rejects absent/unlisted stages, and still triggers
+    expiry fallback back to 1-7 + MedicineNumb=0 via prefix matching & cache.
+    """
+    from ark_relay.core.config import Config, SERVER_TZ
+    from ark_relay.features import ak_activity, commands, stagegate
+
+    tmp = tmpdir("sidestory-early-1203-")
+    notifier = _FakeNotifier()
+    eng = _make_engine(tmp, notifier)
+    maa_dir = eng.cfg.maa_dir
+    automas_dir = eng.cfg.automas_dir
+    (maa_dir / "cache" / "gui").mkdir(parents=True, exist_ok=True)
+    (maa_dir / "cache" / "resource" / "tasks").mkdir(parents=True, exist_ok=True)
+    (maa_dir / "resource" / "tasks" / "Stages").mkdir(parents=True, exist_ok=True)
+    (maa_dir / "resource" / "tasks" / "tasks.json").write_text(
+        json.dumps({"1-7": {}, "Episode1": {}}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (maa_dir / "cache" / "resource" / "tasks" / "tasks.json").write_text(
+        json.dumps({
+            "DS-6": {"algorithm": "JustReturn", "sub": ["DS-6@DS-OpenOpt"]},
+            "DS-7": {},
+            "DS-8": {},
+            "DS-OpenOpt": {},
+        }, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (maa_dir / "resource" / "stages.json").write_text(
+        json.dumps([
+            {"stageId": "act56side_01", "code": "DS-1"},
+            {"stageId": "act56side_02", "code": "DS-2"},
+            {"stageId": "act56side_06", "code": "DS-6"},
+            {"stageId": "zz_02", "code": "ZZ-2"},
+        ], ensure_ascii=False),
+        encoding="utf-8",
+    )
+    stage_act = {
+        "Official": {
+            "sideStoryStage": {
+                "DS": {
+                    "Activity": {
+                        "Tip": "SideStory「星星不愿入睡」",
+                        "StageName": "星星不愿入睡",
+                        "UtcStartTime": "2026/12/02 12:00:00",
+                        "UtcExpireTime": "2026/12/16 03:59:59",
+                        "TimeZone": 8,
+                    },
+                    "Stages": [
+                        {"Display": "DS-8", "Value": "DS-8", "Drop": "31093"},
+                        {"Display": "DS-7", "Value": "DS-7", "Drop": "31013"},
+                        {"Display": "DS-6", "Value": "DS-6", "Drop": "30053"},
+                    ],
+                },
+            }
+        }
+    }
+    (maa_dir / "cache" / "gui" / "StageActivityV2.json").write_text(
+        json.dumps(stage_act, ensure_ascii=False), encoding="utf-8",
+    )
+
+    stagegate._cache.update(sig=None, keys=None)
+    stagegate._stages_cache.update(sig=None, codes=None)
+
+    # 1. check() alone stays strictly read-only, while ensure_sidestory_stage_task populates DS-2
+    v_before, _ = stagegate.check("DS-2", maa_dir)
+    check("check() stays read-only before ensure runs", v_before, stagegate.NO)
+
+    created, target_str = stagegate.ensure_sidestory_stage_task("DS-2", maa_dir)
+    v_after, why_after = stagegate.check("DS-2", maa_dir)
+    custom_data = json.loads(Path(target_str).read_text(encoding="utf-8"))
+    check("ensure creates DS-2 and check() becomes YES",
+          (created, v_after, why_after, "DS-2" in custom_data, "DS-2@SideStoryStage" in custom_data),
+          (True, stagegate.YES, "", True, True))
+
+    # 2. Refuses unlisted DS-99, missing ZZ-OpenOpt, and never overwrites official DS-6
+    check("DS-99 absent from stages.json rejected",
+          (stagegate.ensure_sidestory_stage_task("DS-99", maa_dir)[0], stagegate.check("DS-99", maa_dir)[0]),
+          (False, stagegate.NO))
+    check("ZZ-2 missing ZZ-OpenOpt rejected",
+          (stagegate.ensure_sidestory_stage_task("ZZ-2", maa_dir)[0], stagegate.check("ZZ-2", maa_dir)[0]),
+          (False, stagegate.NO))
+    check("DS-6 already official is never written into _ark_relay_stages.json",
+          (stagegate.ensure_sidestory_stage_task("DS-6", maa_dir)[0], "DS-6" in json.loads(Path(target_str).read_text(encoding="utf-8"))),
+          (False, False))
+
+    # 3. commands.apply_for_cfg set_stage DS-1 (new) auto-generates and writes AUTO-MAS, and stagegate.step self-heals
+    user_state = {
+        "Info": {"Name": "arknights", "Status": True, "RemainedDay": 10},
+        "Stage": {"StageMode": "Fixed", "Stage": "1-7", "Stage_1": "-", "Stage_2": "-", "Stage_3": "-", "MedicineNumb": 999},
+        "Task": {"IfFight": True, "IfActivityFirst": False},
+    }
+    script_cfg = {
+        "instances": [{"uid": "sid-maa", "type": "MaaConfig"}],
+        "sid-maa": {
+            "Info": {"Name": "MAA", "Path": str(maa_dir)},
+            "Data": {"LastProxyDate": "2026-12-03"},
+            "UserData": {"uid-1": user_state},
+        },
+        "QueueConfig": {},
+    }
+    (automas_dir / "config" / "ScriptConfig.json").write_text(
+        json.dumps(script_cfg, ensure_ascii=False), encoding="utf-8",
+    )
+    (automas_dir / "config" / "QueueConfig.json").write_text(
+        json.dumps({
+            "instances": [{"uid": "q-night", "type": "QueueConfig"}],
+            "q-night": {
+                "Info": {"Name": "晚班", "TimeEnabled": True, "CycleEnabled": False},
+                "SubConfigsInfo": {
+                    "QueueItem": {
+                        "instances": [{"uid": "qi-1"}],
+                        "qi-1": {"Info": {"ScriptId": "sid-maa"}},
+                    },
+                    "TimeSet": {
+                        "instances": [{"uid": "qt-1"}],
+                        "qt-1": {"Info": {"Enabled": True, "Time": "21:30"}},
+                    },
+                },
+            },
+        }, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    orig_mas = commands._mas
+    orig_live = stagegate._live_maa_users
+    orig_config = Config
+
+    class _CfgStub:
+        def __init__(self, *a, **kw):
+            self.maa_dir = maa_dir
+            self.automas_dir = automas_dir
+            self.state_dir = eng.cfg.state_dir
+
+    import ark_relay.core.config as cfg_mod
+    cfg_mod.Config = _CfgStub
+
+    def fake_mas(path: str, body=None, timeout=10):
+        if path == "/api/scripts/get":
+            return {"data": {"sid-maa": {"Info": {"Name": "MAA", "Path": str(maa_dir)}}}}
+        if path == "/api/scripts/user/get":
+            return {"data": {"uid-1": user_state}}
+        if path == "/api/scripts/user/update":
+            for k, v in ((body or {}).get("data") or {}).items():
+                if isinstance(v, dict) and isinstance(user_state.get(k), dict):
+                    user_state[k].update(v)
+                else:
+                    user_state[k] = v
+            return {"status": "success", "code": 200}
+        raise AssertionError(f"unexpected _mas path: {path}")
+
+    commands._mas = fake_mas
+    stagegate._live_maa_users = lambda mas_get=None: [user_state]
+    try:
+        Path(target_str).unlink()
+        stagegate._cache.update(sig=None, keys=None)
+        ok_ds1, msg_ds1 = commands.apply_for_cfg(eng.cfg, {"action": "set_stage", "value": "DS-1", "confirmed": True})
+        check("commands set_stage DS-1 auto-generates task and updates stage",
+              (ok_ds1, user_state["Stage"]["Stage"], Path(target_str).exists(), "DS-1" in msg_ds1),
+              (True, "DS-1", True, True))
+
+        # Remove generated file and verify stagegate.step self-heals DS-2 before due verdict
+        user_state["Stage"]["Stage"] = "DS-2"
+        Path(target_str).unlink()
+        stagegate._cache.update(sig=None, keys=None)
+        t_during = datetime(2026, 12, 3, 21, 25, tzinfo=SERVER_TZ)
+        stagegate.step(eng.cfg, notifier, t_during, lead_min=stagegate.LEAD_MIN)
+        check("stagegate.step self-heals DS-2 when _ark_relay_stages.json was wiped",
+              (Path(target_str).exists(), stagegate.check("DS-2", maa_dir)[0]),
+              (True, stagegate.YES))
+
+        # 4. Expiry handling: DS-2 is NOT expired on 2026-12-03, IS expired on 2026-12-16 04:05 even after StageActivityV2 rotation
+        check("DS-2 active on 12-03",
+              ak_activity.expired_stage_info("DS-2", automas_dir, maa_dir=maa_dir, state_dir=eng.cfg.state_dir, now=t_during),
+              None)
+        t_after = datetime(2026, 12, 16, 4, 5, tzinfo=SERVER_TZ)
+        exp_live = ak_activity.expired_stage_info("DS-2", automas_dir, maa_dir=maa_dir, state_dir=eng.cfg.state_dir, now=t_after)
+        check("DS-2 expired on 12-16 04:05 with only DS-6..8 listed",
+              (exp_live or {}).get("name"), "星星不愿入睡")
+
+        (maa_dir / "cache" / "gui" / "StageActivityV2.json").write_text(
+            json.dumps({"Official": {"sideStoryStage": {}}}, ensure_ascii=False), encoding="utf-8",
+        )
+        ok_fb, _ = ak_activity.fallback_expired_stage(eng.cfg, notifier, now=t_after)
+        check("DS-2 expired fallback reverts to 1-7 + MedicineNumb=0 after rotation",
+              (ok_fb, user_state["Stage"]["Stage"], user_state["Stage"]["MedicineNumb"]),
+              (True, "1-7", 0))
+    finally:
+        cfg_mod.Config = orig_config
+        commands._mas = orig_mas
+        stagegate._live_maa_users = orig_live
+
+
 if __name__ == "__main__":
     raise SystemExit(run_parts([
         _part_r14_replay_snow_mountain,
@@ -1459,4 +1653,5 @@ if __name__ == "__main__":
         _part_full_fields_1201,
         _part_multipool_ef_ww_1201,
         _part_expired_stage_fallback_and_restore_1203,
+        _part_sidestory_early_stage_autonav_and_expiry_1203,
     ]))

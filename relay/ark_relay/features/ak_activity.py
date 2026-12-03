@@ -840,6 +840,14 @@ def read_stage_entries(automas_dir: Path | None, *, maa_dir: Path | None = None,
     return entries
 
 
+def _stage_prefix(code: str) -> str:
+    """Extract non-permanent event prefix (e.g. 'DS' from 'DS-2'), or ''."""
+    if not code or "-" not in code or code.startswith("SSREOPEN-"):
+        return ""
+    prefix = code.split("-", 1)[0]
+    return "" if prefix in _PERMANENT_STAGE_PREFIXES else prefix
+
+
 def _sync_stage_expiry_cache(state_dir, entries: list[dict[str, Any]], cur: datetime) -> dict[str, dict[str, str]]:
     """Persist seen stage -> {name, end} into updates.ak_activity_stages so rotation cannot erase expiries."""
     from ark_relay.core.statestore import StateStore  # noqa: PLC0415
@@ -865,6 +873,13 @@ def _sync_stage_expiry_cache(state_dir, entries: list[dict[str, Any]], cur: date
             prev_dt = _parse_maa_time(prev.get("end", ""), 8) if isinstance(prev, dict) else None
             if prev_dt is None or _as_bj(end) >= prev_dt:
                 updated[st] = {"name": ent["name"], "end": end_iso}
+            pref = st.split("-", 1)[1] if st.startswith("SSREOPEN-") else _stage_prefix(st)
+            if pref:
+                pkey = f"{pref}:*"
+                pprev = updated.get(pkey)
+                pprev_dt = _parse_maa_time(pprev.get("end", ""), 8) if isinstance(pprev, dict) else None
+                if pprev_dt is None or _as_bj(end) >= pprev_dt:
+                    updated[pkey] = {"name": ent["name"], "end": end_iso}
     if updated != raw:
         store.set("updates", "ak_activity_stages", updated)
     return updated
@@ -873,9 +888,10 @@ def _sync_stage_expiry_cache(state_dir, entries: list[dict[str, Any]], cur: date
 def _entry_matches_stage(code: str, stages: tuple[str, ...]) -> bool:
     if code in stages:
         return True
-    if not code.startswith("SSREOPEN-") and "-" in code:
-        prefix = code.split("-", 1)[0]
+    if prefix := _stage_prefix(code):
         if f"SSREOPEN-{prefix}" in stages:
+            return True
+        if any(s.startswith(f"{prefix}-") for s in stages):
             return True
     return False
 
@@ -902,8 +918,8 @@ def expired_stage_info(stage: str, automas_dir: Path | None, *, maa_dir: Path | 
         latest = max(matched, key=lambda e: _as_bj(e["end"]))
         return {"stage": code, "name": latest["name"], "end": _as_bj(latest["end"])}
     keys = [code]
-    if not code.startswith("SSREOPEN-") and "-" in code:
-        keys.append(f"SSREOPEN-{code.split('-', 1)[0]}")
+    if prefix := _stage_prefix(code):
+        keys.extend((f"SSREOPEN-{prefix}", f"{prefix}:*"))
     for k in keys:
         row = cached.get(k)
         if not isinstance(row, dict):

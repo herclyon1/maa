@@ -209,6 +209,10 @@ def _stage_refusal(stage: str) -> str:
         maa_dir = Config().maa_dir
     except Exception:  # noqa: BLE001 - no config, no gate
         return ""
+    try:
+        stagegate.ensure_sidestory_stage_task(stage, maa_dir)
+    except Exception as exc:  # noqa: BLE001 - auto-heal failure falls through to check
+        log.warning("关卡门：补写活动关导航失败（%s）：%s", stage, exc)
     verdict, why = stagegate.check(stage, maa_dir)
     return texts.stage_refused(stage, why) if verdict == stagegate.NO else ""
 
