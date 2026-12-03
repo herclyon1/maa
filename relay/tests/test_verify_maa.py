@@ -3640,6 +3640,7 @@ def _part_gamelog_errors():
         ],
         "MaaEnd": [
             "[2026-10-21 09:55:08.002] [2026-10-21 09:55:07.977][ERR][Px6540][Tx4086][navigation_state_machine.cpp][L2696][mapnavigator::NavigationStateMachine::FailNavigation] Off-route with no route progress past the wedge timeout; terminating so the pipeline can retry. [current_distance=9.953856] [yaw_error=59.709557] [stalled_ms=0]",
+            "[2026-12-03 09:54:27.776] [2026-12-03 09:54:27.756][ERR][Px4920][Tx64811][navigation_state_machine.cpp][L346][mapnavigator::FailNavigation] Dynamic recovery timeout reached and navigation was terminated. [current_distance=1.804508] [yaw_error=3.418830] [stalled_ms=3557]",
             "[2026-09-27 09:33:23.006][ERR][Px23408][Tx41825][TemplateMatcher.cpp][L54][MaaNS::VisionNS::TemplateMatcher::template_match] __CancelButtonType1Icon templ size is too large [image=[258,20,16]] [templ=[29,29,16]]",
             "[2026-09-27 09:43:52.582][ERR][Px23408][Tx41825][Vision/VisionUtils.hpp][L349][MaaNS::VisionNS::correct_roi] roi is out of range [image.size()=[1280,720]] [res=[67,722,143,40]]",
             "[2026-09-27 09:44:13.860][ERR][Px23408][Tx41825][RuntimeCache.cpp][L66][MaaNS::RuntimeCache::set_reco_detail] uid is invalid ",
@@ -3697,6 +3698,7 @@ TypeError: 'NoneType' object is not subscriptable
         "MaaEnd": [
             # Made up from the real anchor line: a node that does not exist without being an anchor.
             "[2026-09-28 11:09:53.122][ERR][Px9932][Tx43027][PipelineTask.cpp][L292][MaaNS::TaskNS::PipelineTask::recognize_list] get_pipeline_data failed, node not exist [node={\"jump_back\":true,\"name\":\"SomeNodeThatIsGone\"}]",
+            "[2026-12-03 09:54:27.776] [2026-12-03 09:54:27.756][ERR][Px4920][Tx64811][navigation_state_machine.cpp][L346][mapnavigator::FailNavigation] Unhandled fatal navigation failure.",
         ],
     }
     # Entries that may say not-a-fault (line-number free: matched by script and a sample they match).
