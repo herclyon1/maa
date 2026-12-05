@@ -3,7 +3,6 @@ from __future__ import annotations
 
 # ruff: noqa: PLC0415
 import sys
-import types
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -12,25 +11,11 @@ from _parts import check, fails, fx_dir, require, run_parts, tmpdir
 _SHARED = (check, fails, fx_dir, require, tmpdir)
 
 
-class _Any:
-    """Stands in for any pywin32 attribute: callable, subclassable, truthy."""
-    def __init__(self, *a, **k): pass
-    def __call__(self, *a, **k): return _Any()
-    def __getattr__(self, _): return _Any()
 
 
-class _Stub(types.ModuleType):
-    """A pywin32 module that is not there: every public name is an _Any."""
-    def __getattr__(self, name):
-        if name.startswith("__"):
-            raise AttributeError(name)
-        return _Any
+from _fakes import _Stub
 
 
-class _NoSource:
-    """A record source with nothing new."""
-    def fetch(self, seen):
-        return []
 
 
 def _part_mc_system_fixes():
@@ -204,15 +189,7 @@ once; the daily report gets the two relay lines a person used to run by hand.
     launchers = {"D:\\Wuthering Waves\\launcher.exe"}      # the files that exist on the fake machine
     selfcheck._is_file = lambda p: p in launchers
 
-    class _Notifier:
-        channels = ["企业微信机器人"]
-
-        def __init__(self):
-            self.sent = []
-
-        def send(self, title, body, *, alert=False, daily=False):
-            self.sent.append((title, body, alert))
-            return []
+    from _fakes import _Notifier
 
     with tempfile.TemporaryDirectory() as td:
         import os

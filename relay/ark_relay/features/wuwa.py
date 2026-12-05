@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from ark_relay.features import banners as hub
 from ark_relay.core.config import SERVER_TZ, quarantine_corrupt_file
+from ark_relay.core.desktop import _subseq_miss
 from ark_relay.features.banners import record_history, _UA_BROWSER, log, _stamps, Trace, Banner, crosscheck_fix, newest_version, _SWAP, upcoming
 from ark_relay.features.needtable import (
     ForbiddenOverseasError,
@@ -19,21 +20,6 @@ from ark_relay.features.needtable import (
 )
 
 _WW_HIST_TITLE = re.compile(r"^[\[「<《]([^\]」>》]+)[\]」>》](角色|武器)(?:活动|联动|忆旅)?唤取(?:——「([^」]+)」概率UP)?")
-
-
-def _subseq_miss(seq: str, full: str, max_miss: int) -> bool:
-    """`seq` 作为 `full` 的子序列，最多跳过 `max_miss` 个字符（应对 OCR 漏字，如「余心所向九悔」匹配「余心所向九死未悔」）。"""
-    i = skipped = 0
-    for ch in seq:
-        while i < len(full) and full[i] != ch:
-            i += 1
-            skipped += 1
-            if skipped > max_miss:
-                return False
-        if i == len(full):
-            return False
-        i += 1
-    return True
 
 
 def _fuzzy_name_in(want: str, text: str, max_miss: int) -> bool:
@@ -60,26 +46,30 @@ def _safe_dt(*parts: int, what: str = "时间") -> "datetime | None":
         return None
 
 
+def _maint_span(article_json: str) -> "tuple[datetime, datetime] | None":
+    """(start, end) from a 「版本更新维护预告」 article's JSON text, or None."""
+    w = _WW_MAINT.search(hub._html_plain_text(json.loads(article_json).get("articleContent") or ""))
+    if not w:
+        return None
+    g = [int(x) for x in w.groups()]
+    start = _safe_dt(*g[:5], what="维护开始时间")
+    end = _safe_dt(*g[5:], what="维护结束时间")
+    return (start, end) if start is not None and end is not None else None
+
+
 def wuwa_maint_window(articles: list, article_text, ver: str) -> "tuple[datetime, datetime] | None":
     """Version `ver`'s update maintenance window off the site's notice, any date
     (`wuwa_maintenance` only looks forward). `article_text(id)` is the article JSON text."""
     for a in articles or []:
-        if re.search(rf"(?<![\d.]){re.escape(ver)}版本更新维护预告", str(a.get("articleTitle") or "")):
-            body = json.loads(article_text(a.get("articleId"))).get("articleContent") or ""
-            txt = hub._html_plain_text(body)
-            w = _WW_MAINT.search(txt)
-            if w:
-                g = [int(x) for x in w.groups()]
-                start = _safe_dt(g[0], g[1], g[2], g[3], g[4], what="维护开始时间")
-                end = _safe_dt(g[5], g[6], g[7], g[8], g[9], what="维护结束时间")
-                if start is not None and end is not None:
-                    return start, end
+        if (re.search(rf"(?<![\d.]){re.escape(ver)}版本更新维护预告", str(a.get("articleTitle") or ""))
+                and (w := _maint_span(article_text(a.get("articleId"))))):
+            return w
     return None
 
 
-def wuwa_history(events: list, detail_of, articles: list, article_text, now: datetime) -> "list[dict]":
-    """Every ended period still readable, oldest first: {ver, part, pools, weapons,
-    start, start_how, end, where}."""
+def _kuro_rows(events: list, keep, bad_msg: str) -> "list[tuple[datetime, str, str]]":
+    """(published, post id, title) of each 库街区 event that `keep(published, title)`
+    accepts; events whose publish time does not read are counted into one INFO `bad_msg`."""
     rows = []
     bad_ts = 0
     for e in events or []:
@@ -89,10 +79,18 @@ def wuwa_history(events: list, detail_of, articles: list, article_text, now: dat
         except (TypeError, ValueError, OverflowError, OSError):
             bad_ts += 1
             continue
-        if "唤取" in title and "【" not in title:
+        if keep(at, title):
             rows.append((at, str(e.get("postId") or ""), title))
     if bad_ts:
-        log.info("鸣潮历史唤取列表里有 %d 条发布时间格式异常，已跳过", bad_ts)
+        log.info(bad_msg, bad_ts)
+    return rows
+
+
+def wuwa_history(events: list, detail_of, articles: list, article_text, now: datetime) -> "list[dict]":
+    """Every ended period still readable, oldest first: {ver, part, pools, weapons,
+    start, start_how, end, where}."""
+    rows = _kuro_rows(events, lambda _at, title: "唤取" in title and "【" not in title,
+                      "鸣潮历史唤取列表里有 %d 条发布时间格式异常，已跳过")
     rows.sort()
     wins: "dict[str, tuple[datetime, datetime]]" = {}
     for a in articles or []:
@@ -180,10 +178,7 @@ def update_wuwa_history(state_dir, now: datetime, get=None, article_get=None, bu
             pid = str(e.get("postId"))
             if pid not in texts and budget > 0:
                 budget -= 1
-                d = ((kuro_checked(get(_KURO_POST, {"isOnlyPublisher": 0, "postId": pid, "showOrderType": 2}),
-                                   f"帖子 {pid}").get("data") or {})
-                     .get("postDetail") or {})
-                texts[pid] = _kuro_text(d)
+                texts[pid] = _kuro_text(_kuro_detail(get, pid))
     finally:
         if can_write_cache:
             cache_f.parent.mkdir(parents=True, exist_ok=True)
@@ -362,17 +357,8 @@ def wuwa_maint_notice(articles: list, now: datetime, get=None) -> "tuple[str, da
     if not cands:
         return None
     _at, ver, aid = max(cands)
-    body = json.loads(get(_WW_SITE_ARTICLE.format(id=aid))).get("articleContent") or ""
-    txt = hub._html_plain_text(body)
-    w = _WW_MAINT.search(txt)
-    if not w:
-        return None
-    g = [int(x) for x in w.groups()]
-    start = _safe_dt(g[0], g[1], g[2], g[3], g[4], what="维护开始时间")
-    end = _safe_dt(g[5], g[6], g[7], g[8], g[9], what="维护结束时间")
-    if start is None or end is None:
-        return None
-    return ver, start, end
+    w = _maint_span(get(_WW_SITE_ARTICLE.format(id=aid)))
+    return (ver, *w) if w else None
 
 
 _KURO = "https://api.kurobbs.com"
@@ -816,10 +802,7 @@ def _kuro_poster(ver: "str | None", now: datetime, get=None):
     """(page URL, title, images) of the 库街区 version-news post; None when the
     list reads fine but the post is not in it. Raises KuroListProblem when the
     answer carries no list."""
-    def post(path: str, payload: dict) -> dict:
-        h = dict(_KURO_BBS_HDR, **{"Content-Type": "application/x-www-form-urlencoded"})
-        return hub._json(_KURO + path, _UA_BROWSER, urllib.parse.urlencode(payload).encode(), h)
-    get = get or post
+    get = get or _kuro_default
     # An error body has no list either: KuroListProblem below covers it.
     answer = get(_KURO_NEWS, {"gameId": 3, "eventType": 2, "pageSize": 200})
     events = ((answer if isinstance(answer, dict) else {}).get("data") or {}).get("list")
@@ -831,9 +814,7 @@ def _kuro_poster(ver: "str | None", now: datetime, get=None):
         log.info("库街区官方资讯里没找到 %s 版本资讯帖（列表 %d 条）", ver or "当期", len(events))
         return None
     pid, title, _at = hit
-    detail = ((kuro_checked(get(_KURO_POST, {"isOnlyPublisher": 0, "postId": pid, "showOrderType": 2}),
-                            f"帖子 {pid}").get("data") or {})
-              .get("postDetail") or {})
+    detail = _kuro_detail(get, pid)
     imgs = [(str(c["url"]), int(c.get("imgWidth") or 0), int(c.get("imgHeight") or 0))
             for c in detail.get("postContent") or [] if c.get("contentType") == 2 and c.get("url")]
     return _KURO_POST_URL.format(id=pid), title, imgs
@@ -855,19 +836,8 @@ def wuwa_gacha_notice(events: list, detail_of, ver: "str | None", pool: str, now
     once its own notice is out, else ("推导", first half's end + 1 min, None, where)
     from the version's first-half notice, else None. `detail_of(post id)` is the
     getPostDetail postDetail."""
-    rows = []
-    bad_ts = 0
-    for e in events or []:
-        title = str(e.get("postTitle") or "").replace("\xa0", " ")
-        try:
-            at = datetime.fromtimestamp(int(e.get("publishTime")) / 1000, tz=SERVER_TZ).replace(tzinfo=None)
-        except (TypeError, ValueError, OverflowError, OSError):
-            bad_ts += 1
-            continue
-        if at <= now and "唤取" in title:
-            rows.append((at, str(e.get("postId") or ""), title))
-    if bad_ts:
-        log.info("库街区唤取公告列表里有 %d 条发布时间解析失败，已跳过", bad_ts)
+    rows = _kuro_rows(events, lambda at, title: at <= now and "唤取" in title,
+                      "库街区唤取公告列表里有 %d 条发布时间解析失败，已跳过")
     rows.sort(reverse=True)
     tag = f"【{ver}版本】" if ver else ""
     own = [r for r in rows if f"[{pool}]" in r[2] or (tag and tag in r[2] and "第二期" in r[2])]
@@ -897,18 +867,10 @@ def wuwa_gacha_notice(events: list, detail_of, ver: "str | None", pool: str, now
 
 
 def _kuro_gacha(ver: "str | None", pool: str, now: datetime, get=None):
-    def post(path: str, payload: dict) -> dict:
-        h = dict(_KURO_BBS_HDR, **{"Content-Type": "application/x-www-form-urlencoded"})
-        return hub._json(_KURO + path, _UA_BROWSER, urllib.parse.urlencode(payload).encode(), h)
-    get = get or post
+    get = get or _kuro_default
     events = (kuro_checked(get(_KURO_NEWS, {"gameId": 3, "eventType": 3, "pageSize": 100}), "唤取公告列表")
               .get("data") or {}).get("list")
-
-    def detail_of(pid: str) -> dict:
-        return ((kuro_checked(get(_KURO_POST, {"isOnlyPublisher": 0, "postId": pid, "showOrderType": 2}),
-                              f"帖子 {pid}").get("data") or {})
-                .get("postDetail") or {})
-    return wuwa_gacha_notice(events or [], detail_of, ver, pool, now)
+    return wuwa_gacha_notice(events or [], lambda pid: _kuro_detail(get, pid), ver, pool, now)
 
 
 _AGENT_DOWN = object()
@@ -1094,9 +1056,8 @@ def image_reader(state_dir):
             stem = f"img-{hashlib.sha1(url.encode()).hexdigest()[:10]}"
             d.mkdir(parents=True, exist_ok=True)
 
-            def ocr_png(png: bytes, i: int) -> "list | None":
-                p = d / f"{stem}-{i}.png"
-                atomic_write_bytes(p, png)
+            def ocr_file(p: Path, data: bytes) -> "list | None":
+                atomic_write_bytes(p, data)
                 try:
                     return desktop.Desktop(state_dir).read_file(p)
                 finally:
@@ -1105,18 +1066,10 @@ def image_reader(state_dir):
                     except OSError:
                         pass
             try:
-                got = ocr_strips(raw, ocr_png)
+                got = ocr_strips(raw, lambda png, i: ocr_file(d / f"{stem}-{i}.png", png))
             except Exception:
                 log.warning("官方图转 PNG 失败，原样交给系统 OCR", exc_info=True)
-                path = d / f"{stem}.webp"
-                atomic_write_bytes(path, raw)
-                try:
-                    got = desktop.Desktop(state_dir).read_file(path)
-                finally:
-                    try:
-                        path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                got = ocr_file(d / f"{stem}.webp", raw)
             if got is None:
                 return None
             # 读出空列表 [] 绝不永久写进缓存，避免一次性空白帧或识别异常永久毒化该海报 URL
@@ -1140,9 +1093,8 @@ _ONE_STRIP_MAX = 8000
 def strip_plan(w: int, h: int) -> "tuple[float, list[tuple[int, int]]]":
     """(scale, [(top, height)] in source pixels). Anything not much taller than
     wide is one strip, enlarged two times while it stays under _ONE_STRIP_MAX px
-    a side: the calendar (1080x2159) read at its own size came out as 「]0．22」 /
-    「9.30司1]]」 on the machine's Windows OCR (2026-10-06, mc #2), and the same
-    image at two times read the second-half banner's date right."""
+    a side: Windows OCR misread the calendar's dates at its own size and read them
+    right at two times (2026-10-06, mc #2)."""
     if h <= 2.5 * w:
         return (2.0 if max(w, h) * 2 <= _ONE_STRIP_MAX else 1.0), [(0, h)]
     scale = min(2.0, _STRIP_MIN_WIDTH / w) if w < _STRIP_MIN_WIDTH else min(1.0, _STRIP_MAX / w)
@@ -1206,19 +1158,9 @@ def parse_wuwa_poster_first_end(lines: list) -> "datetime | None":
 def wuwa_first_half_notice_end(events: list, detail_of, ver: str, now: datetime
                                ) -> "tuple[datetime, str] | None":
     """(end, where) of version `ver`'s first half from its Kuro BBS banner notice."""
-    rows = []
-    bad_ts = 0
-    for e in events or []:
-        title = str(e.get("postTitle") or "").replace("\xa0", " ")
-        try:
-            at = datetime.fromtimestamp(int(e.get("publishTime")) / 1000, tz=SERVER_TZ).replace(tzinfo=None)
-        except (TypeError, ValueError, OverflowError, OSError):
-            bad_ts += 1
-            continue
-        if at <= now and f"【{ver}版本】" in title and "第一期" in title and "唤取" in title:
-            rows.append((at, str(e.get("postId") or ""), title))
-    if bad_ts:
-        log.info("库街区第一期唤取公告列表里有 %d 条发布时间解析失败，已跳过", bad_ts)
+    rows = _kuro_rows(events, lambda at, title: (at <= now and f"【{ver}版本】" in title
+                                                 and "第一期" in title and "唤取" in title),
+                      "库街区第一期唤取公告列表里有 %d 条发布时间解析失败，已跳过")
     for at, pid, title in sorted(rows, reverse=True)[:1]:
         m = _WW_GACHA_SPAN.search(_kuro_text(detail_of(pid)))
         if m:
@@ -1231,6 +1173,13 @@ def wuwa_first_half_notice_end(events: list, detail_of, ver: str, now: datetime
 def _kuro_default(path: str, payload: dict) -> dict:
     h = dict(_KURO_BBS_HDR, **{"Content-Type": "application/x-www-form-urlencoded"})
     return hub._json(_KURO + path, _UA_BROWSER, urllib.parse.urlencode(payload).encode(), h)
+
+
+def _kuro_detail(get, pid: str) -> dict:
+    """getPostDetail's postDetail of post `pid` through `get(path, payload)`."""
+    return ((kuro_checked(get(_KURO_POST, {"isOnlyPublisher": 0, "postId": pid, "showOrderType": 2}),
+                          f"帖子 {pid}").get("data") or {})
+            .get("postDetail") or {})
 
 
 _DOTS = str.maketrans({"\u30fb": "\u00b7", "\uff65": "\u00b7", "\u2022": "\u00b7", "\u2027": "\u00b7"})
@@ -1559,12 +1508,7 @@ def _wuwa_first_half_end(ver: str, now: datetime, read_image, tr: "Trace", kuro_
     try:
         events = (kuro_checked(get(_KURO_NEWS, {"gameId": 3, "eventType": 3, "pageSize": 100}), "唤取公告列表")
                   .get("data") or {}).get("list")
-
-        def detail_of(pid: str) -> dict:
-            return ((kuro_checked(get(_KURO_POST, {"isOnlyPublisher": 0, "postId": pid, "showOrderType": 2}),
-                                  f"帖子 {pid}").get("data") or {})
-                    .get("postDetail") or {})
-        hit = wuwa_first_half_notice_end(events or [], detail_of, ver, now)
+        hit = wuwa_first_half_notice_end(events or [], lambda pid: _kuro_detail(get, pid), ver, now)
     except Exception as e:
         log.debug("库街区唤取公告取不到详情：%s: %s", type(e).__name__, e)
         log.info("库街区唤取公告取不到，下一版第一期的结束时刻改看长图", exc_info=True)
@@ -1686,13 +1630,9 @@ def _wuwa_also(rest: "list[tuple[str, str]]", at: "datetime | None", notice_bann
     the others opening the same day go into tr.also["鸣潮"] as [(start, who, end)],
     so the group's 「明天开新卡池」, the daily report and the friend event name every
     one of them with its own banner, as for Arknights (arknights._arknights).
-    Before 12-01 they were joined into one 「A「甲」、B「乙」」 that the notice read
-    as a single banner named 乙 with 「A「甲」」 and B as its UP.
 
     Each one's start and end are its own in-game banner notice's when it has posted
-    one; otherwise the half's: the version bulletin lists them as one half, and a
-    half's banners open and close together (3.8's first half: 莉莉、西格莉卡、仇远 all
-    「3.8版本更新后 ~ 2026年12月3日09:59」 in the notice of 2026-12-01). A character
+    one; otherwise the half's: a half's banners open and close together. A character
     whose own notice opens on another day is not part of this opening. With no
     opening time yet (or one character) the line names them all as before."""
     if at is None or len(rest) == 1:
@@ -1804,10 +1744,8 @@ def _wuwa(now: datetime, notes: "dict[str, str] | None" = None,
     # If the bulletin cannot be fetched, better to report one extra rerun than to lose
     # the countdown entirely -- the banners within a version all end at the same time
     # anyway, and the value of this line is mostly in that moment.
-    # The same holds when the bulletin was fetched but no debut came out of it: its
-    # title no longer says 版本内容说明, or the 「全新角色」 section changed shape
-    # (_WW_ROLE). An empty debut list used to drop every running pool and the block
-    # read 「当期无新角色卡池」 with no log line.
+    # The same holds when the bulletin gave no debut (title or 「全新角色」 shape
+    # changed): an empty debut list must not silently drop every running pool.
     names = {w for w, _ in debut}
     split = notice_ok
     if notice_ok and pools and not debut:

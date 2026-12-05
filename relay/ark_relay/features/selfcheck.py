@@ -576,13 +576,10 @@ def _handed_updates_gaps(scripts: dict) -> list[str]:
 
 
 def _is_backend(cmd: str) -> bool:
-    """True if a python.exe command line is AUTO-MAS's backend: main.py run from under
-    the install root's \\automas\\ directory (the host keeper's rule, 083ebcef).
-
-    "main.py" alone also matched OK-WW (`D:\\ark\\okww\\data\\apps\\ok-ww\\working\\main.py`,
-    which may run as python.exe): a dead backend then passed this check while OK-WW ran."""
-    low = (cmd or "").lower().replace("/", "\\")
-    return "main.py" in low and "\\automas\\" in low
+    """AUTO-MAS's backend per the host keeper's rule (083ebcef): "main.py" alone also matched
+    OK-WW (`D:\\ark\\okww\\data\\apps\\ok-ww\\working\\main.py`), so a dead backend passed while OK-WW ran."""
+    from ark_relay.features.automas_keeper import is_backend  # noqa: PLC0415
+    return is_backend(cmd)
 
 
 @dataclass

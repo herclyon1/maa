@@ -26,8 +26,6 @@ _LOG_READ_ERRS: set[str] = set()
 # 游戏内「仓储空间已满」提示词（只认真实 OCR 识别结果，绝不从 [param_.expected=...] 裸搜）
 _END_STORAGE_FULL = "仓储空间已满"
 
-# 复用 maafw_parser 唯一结构化规则（保留历史模块级常量名，供既有调用方与测试引用）
-_FW_META = maafw_parser._FW_META
 _FW_PICK = re.compile(r"\[msg=|^\[[^\]]+\]\[(?:ERR|WRN)\]")
 
 _MXU_STAMP = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) ")
@@ -38,13 +36,6 @@ _MXU_INSTALLED = "更新安装完成"
 UPDATE_AT_START_S = (-2, 30)
 UPDATE_INSTALL_S = 30
 
-_BAK_END = maafw_parser._BAK_END
-
-
-def _naive(t: datetime) -> datetime:
-    """将时间转为游戏机本地时钟（北京时间，不带时区），与 maafw.log 行头一致。"""
-    return maafw_parser._naive(t)
-
 
 def _bak_time(name: str) -> "datetime | None":
     """解析轮转文件名 `maafw.bak.<stamp>.log[.gz]` 的轮转时刻（委派给 maafw_parser）。"""
@@ -54,26 +45,15 @@ def _bak_time(name: str) -> "datetime | None":
 def _fw_files(maaend_dir, t0: "datetime | None" = None, t1: "datetime | None" = None,
               *, include_gz: bool = False) -> list[Path]:
     """列出双目录 MaaFW 日志文件（委派给 maafw_parser；给时间窗时默认含 .log.gz）。"""
-    want_gz = True if (t0 is not None and t1 is not None) else include_gz
-    return maafw_parser.fw_files(maaend_dir, t0, t1, include_gz=want_gz)
+    return maafw_parser.fw_files(maaend_dir, t0, t1, include_gz=include_gz or (t0 is not None and t1 is not None))
 
 
 def _fw_lines(files: list[Path], t0: datetime, t1: datetime, want=None) -> list[str]:
     """从指定文件列表读取 `[t0, t1]`（整秒）内的行，损坏或不可读文件自动跳过。"""
-    lo, hi = f"[{_naive(t0):%Y-%m-%d %H:%M:%S}", f"[{_naive(t1):%Y-%m-%d %H:%M:%S}~"
-    out: list[str] = []
-    for f in files:
-        lines = maafw_parser._read_file_lines(f, lo, hi)
-        if want is None:
-            out.extend(lines)
-        else:
-            out.extend(line for line in lines if want(line))
-    return out
-
-
-def _short(line: str) -> "tuple[str, str]":
-    """剥离行头方括号元数据，返回 `(精简行, 正文)`。"""
-    return maafw_parser.strip_fw_meta(line)
+    naive = maafw_parser._naive
+    lo, hi = f"[{naive(t0):%Y-%m-%d %H:%M:%S}", f"[{naive(t1):%Y-%m-%d %H:%M:%S}~"
+    return [line for f in files for line in maafw_parser._read_file_lines(f, lo, hi)
+            if want is None or want(line)]
 
 
 def maafw_text(maaend_dir, t0: "datetime | None" = None, t1: "datetime | None" = None) -> str:
@@ -84,14 +64,7 @@ def maafw_text(maaend_dir, t0: "datetime | None" = None, t1: "datetime | None" =
     """
     if not maaend_dir:
         return ""
-    hits = maafw_parser.find_ocr_hits(
-        maaend_dir,
-        (_END_STORAGE_FULL,),
-        t0=t0,
-        t1=t1,
-        include_gz=True,
-        dedup=False,
-    )
+    hits = maafw_parser.find_ocr_hits(maaend_dir, (_END_STORAGE_FULL,), t0=t0, t1=t1, include_gz=True, dedup=False)
     return "".join(h.line + "\n" for h in hits)
 
 
@@ -113,7 +86,7 @@ def maafw_window(maaend_dir, t0: datetime, t1: datetime) -> tuple[list[str], str
     out: list[str] = []
     seen_last = ""
     for line in sorted(picked):
-        short, body = _short(line)
+        short, body = maafw_parser.strip_fw_meta(line)
         if body == seen_last:
             continue
         seen_last = body
@@ -133,7 +106,7 @@ def maafw_grep(maaend_dir, t0: datetime, t1: datetime, needles: "tuple[str, ...]
     out: list[str] = []
     seen: set[str] = set()
     for line in sorted(found):
-        short, body = _short(line)
+        short, body = maafw_parser.strip_fw_meta(line)
         if body in seen:
             continue
         seen.add(body)
@@ -334,6 +307,7 @@ def trail_unread(e: dict) -> bool:
     was found."""
     return bool(e.get("unread", not e.get("found", True)))
 
+
 _RUN_LINE = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)[.\d]*\] (.+)$", re.M)
 _NOT_REASON = re.compile(r"^任务(开始|完成)[:：]|^正在检查画面")
 # MaaEnd's reasons said in plain words, where its own line carries English
@@ -431,10 +405,6 @@ def trail_table(maaend_dir, times: dict, text: str = "") -> "tuple[dict, str]":
     else:
         why = "框架日志盖到了这段时间，但里面没有这几个任务"
     return table, why
-
-
-# This module's public names plus every name re-exported from the modules above
-# (callers and tests say collector_maaend.<name>); pyflakes and ruff count a listed name as used.
 
 
 # "MaaEnd 部分任务执行失败: 🚚转交委托、⚔️协议空间"
@@ -550,11 +520,7 @@ _COLLECT_END = re.compile(r"任务(?:完成|失败)[:：]\s*\S*自动采集")
 
 def collector_failed_routes(text: str) -> list[str]:
     """Route ids the failure collector failed in a run's AUTO-MAS log, in order (_COLLECTOR_FAILED)."""
-    found: list[str] = []
-    for m in _COLLECTOR_FAILED.finditer(text):
-        if m.group(1) not in found:
-            found.append(m.group(1))
-    return found
+    return list(dict.fromkeys(m.group(1) for m in _COLLECTOR_FAILED.finditer(text)))
 
 
 # v2.36+ item-named route lines, 「[time] 采集纯晶多齿叶」 (also read by collect_retry.walked_routes).
@@ -598,9 +564,7 @@ def shot_time(name: str) -> "datetime | None":
     """The time in an on_error picture's own name, to the millisecond (the game PC's
     clock, as the logs'). The node name follows ___ (on_error) or a single _
     (2026.10.08-10.01.43.463_AutoCollectRoute1Start.png). MaaFW writes the
-    milliseconds unpadded - 「…10.44.55.895___」 but 「…16.39.29.93」 is 93 ms: 17 of
-    the 160 maafw.bak names in the day corpus have two digits, the one in ten that
-    random milliseconds below 100 give."""
+    milliseconds unpadded: 「…16.39.29.93」 is 93 ms."""
     m = _SHOT_NAME.match(name)
     try:
         base = datetime.strptime(m.group(1), "%Y.%m.%d-%H.%M.%S") if m else None
@@ -639,10 +603,8 @@ def in_window(t: datetime, start: datetime, end: "datetime | None") -> bool:
 
     The one rule for every part that hands a relay-device picture to a route or a run
     (blocked_routes, collect_retry.retry_blocked, machine check #29, round_shots). All
-    stamps carry their milliseconds (shot_time, line_time): cut to the second, a
-    picture at 10:45:39.400 - before AutoCollectRoute10End (.489) and the 路线11 line
-    (.533) - went to route 11, which was then re-run for nothing while route 10 was
-    booked as walked."""
+    stamps carry their milliseconds (shot_time, line_time): cut to the second, a picture
+    just before a route's end went to the next route (re-run for nothing)."""
     return start <= t and (end is None or t < end)
 
 
@@ -745,13 +707,9 @@ def route_windows(text: str) -> list[tuple[str, datetime, datetime]]:
     return spans(events, last)
 
 
-# Arknights: Endfield's top-center toast when pressing [F] on a relay device during combat:
-# 「战斗中无法使用，请脱离战斗后尝试」.
-# Upstream MaaEnd's MapNavigatorObstacleDevice clicks any nearby [F] prompt when navigation
-# stalls, including ground loot pickups (协议纹石 / 灼壳虫 on 2026-11-23), which open no
-# device dialog and still leave an InteractPost on_error picture. On 2026-11-23 Windows OCR
-# read two real combat-block shots as 「战斗中无法使用请脱离战斗尝试」 and
-# 「戲斗中无法使用，请离战斗后尝沣」; the three ground-loot shots had none of these words.
+# Endfield's toast for [F] on a relay device in combat: 「战斗中无法使用，请脱离战斗后尝试」.
+# MaaEnd's MapNavigatorObstacleDevice also clicks ground-loot [F] prompts, which leave the same
+# InteractPost picture without the toast; Windows OCR garbles the toast, hence the fuzzy match.
 _OCR_STRIP = re.compile(r"[\s，,。\.、|!！?？:：;；'\"「」『』（）()]+")
 _COMBAT_SHOT_CACHE: dict[tuple[str, int, int], bool] = {}
 _COMBAT_SHOT_CACHE_LOCK = threading.Lock()
@@ -831,7 +789,6 @@ def blocked_routes(text: str, shot_names: list[str], maaend_dir=None, *, ocr_fn=
 # raw["maaend_fail_causes"]; the failure name itself is unchanged.
 _END_CLAIM_CLICK = re.compile(r"点击确认领取按钮")
 _END_FW_LINE = re.compile(r"^\[[^\]]+\]\[(?:ERR|WRN|DBG|INF|TRC)\]")
-_END_STAMP = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)")
 _STORAGE_FULL_AFTER_S = 120
 BAG_FULL = "背包满了"
 CLAIM_UNCONFIRMED = "点了确认领取后失败，没看到仓储已满的提示"
@@ -843,11 +800,8 @@ CLAIM_LINE_CHARS = 200
 
 
 def _stamp(line: str) -> "datetime | None":
-    m = _END_STAMP.match(line)
-    try:
-        return datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S") if m else None
-    except ValueError:
-        return None
+    """line_time cut to the whole second."""
+    return t.replace(microsecond=0) if (t := line_time(line)) else None
 
 
 def _is_fw_log_line(line: str) -> bool:
@@ -919,27 +873,16 @@ LOGGED_OUT_TEXT = "登录认证已失效"
 LOGGED_OUT = "这个号在别的设备上登录了，游戏弹「登录认证已失效」，之后进不了游戏"
 
 
-# 2026-11-20 09:32 (#187): the game opened on a one-time 「协议更新」 dialog (游戏个人信息保护政策,
-# [取消]/[同意]); MaaEnd has no node for it, so each of 15 tasks waited 5 min 33 s and failed,
-# and the alarm said 「卡在 赠送干员礼物、装备制造、拜访好友…」 with nothing about the dialog. MaaEnd's
-# OCR reads the dialog's line into its framework log. Nothing here clicks 同意: that is
-# accepting an agreement, which is the account owner's to do.
+# The game can open on a one-time 「协议更新」 dialog MaaEnd has no node for (#187: every task
+# waited it out and failed, the alarm never named it); MaaEnd's OCR reads its line into the
+# framework log. Nothing here clicks 同意: that is accepting an agreement, the account owner's to do.
 AGREEMENT_TEXT = "请您仔细阅读并同意以下协议"
 AGREEMENT = "游戏停在「协议更新」窗口，要人点同意"
-
-
-def ocr_read_has(line: str, forms: "tuple[str, ...]") -> bool:
-    """判断单行框架日志的真实 OCR 识别结果是否命中任一词条（委派给 maafw_parser，物理隔离 [param_.）。"""
-    return maafw_parser.ocr_hit_contains(line, forms)
 
 
 # A dialog read this long before the task's own 「任务开始」 line still counts as read during it:
 # MaaFW's start event and AUTO-MAS's line differ by up to a second (11-20: 09:34:27.414 / .524).
 TASK_START_SLACK_S = 5
-
-
-def _line_or_stamp(line: str) -> "datetime | None":
-    return line_time(line) or _stamp(line)
 
 
 def _causes_from_reads(text: str, reads: list[datetime], cause: str, *, during: bool = False) -> "tuple[str, dict]":
@@ -952,12 +895,12 @@ def _causes_from_reads(text: str, reads: list[datetime], cause: str, *, during: 
     prev_end: "datetime | None" = None
     matched_reads: list[datetime] = []
     for line in text.splitlines():
-        if (m := _END_TASK_START.search(line)) and (t := _line_or_stamp(line)):
+        if (m := _END_TASK_START.search(line)) and (t := line_time(line)):
             started = (_strip_emoji(m.group(1)), t)
-        elif _END_TASK_DONE.search(line) and (t := _line_or_stamp(line)):
+        elif _END_TASK_DONE.search(line) and (t := line_time(line)):
             prev_end = t
             started = None
-        elif (m := _END_TASK_FAIL.search(line)) and (t := _line_or_stamp(line)):
+        elif (m := _END_TASK_FAIL.search(line)) and (t := line_time(line)):
             name = _strip_emoji(m.group(1))
             if during:
                 if started is not None and started[0] == name:
@@ -983,29 +926,18 @@ def _add_logged_out(text: str, maaend_dir, failed: list[str], causes: dict, out:
     """结合双目录框架日志真实 OCR 命中，补充「被顶下线」与「协议更新」失败原因（单遍扫描）。"""
     if not failed or not maaend_dir:
         return causes
-    stamps = [t for line in text.splitlines() if (t := _line_or_stamp(line))]
+    stamps = [t for line in text.splitlines() if (t := line_time(line))]
     if not stamps:
         return causes
     t0, t1 = min(stamps), max(stamps)
     q0 = t0 - timedelta(seconds=TASK_START_SLACK_S)
-    hits = maafw_parser.find_ocr_hits(
-        maaend_dir,
-        (LOGGED_OUT_TEXT, AGREEMENT_TEXT),
-        t0=q0,
-        t1=t1,
-        include_gz=True,
-        dedup=False,
-    )
-    out_reads = sorted(
-        h.timestamp for h in hits
-        if h.timestamp is not None and h.timestamp >= t0
-        and any(LOGGED_OUT_TEXT in seg for seg in h.texts)
-    )
-    agr_reads = sorted(
-        h.timestamp for h in hits
-        if h.timestamp is not None and h.timestamp >= q0
-        and any(AGREEMENT_TEXT in seg for seg in h.texts)
-    )
+    hits = maafw_parser.find_ocr_hits(maaend_dir, (LOGGED_OUT_TEXT, AGREEMENT_TEXT), t0=q0, t1=t1,
+                                      include_gz=True, dedup=False)
+
+    def reads(word: str, lo: datetime) -> list[datetime]:
+        return sorted(h.timestamp for h in hits if h.timestamp is not None and h.timestamp >= lo
+                      and any(word in seg for seg in h.texts))
+    out_reads, agr_reads = reads(LOGGED_OUT_TEXT, t0), reads(AGREEMENT_TEXT, q0)
     at, lost = _causes_from_reads(text, out_reads, LOGGED_OUT, during=False)
     if at:
         out["maaend_logged_out_at"] = at
@@ -1026,13 +958,6 @@ def _cap(lines: list[str]) -> list[str]:
         return cut
     skipped = len(cut) - CLAIM_HEAD_LINES - CLAIM_TAIL_LINES
     return cut[:CLAIM_HEAD_LINES] + [texts.claim_lines_skipped(skipped)] + cut[-CLAIM_TAIL_LINES:]
-
-
-def claim_failures(text: str) -> list[tuple[str, str, str]]:
-    """(task, claim-click line, failure line) for every 基质刷取 failure right after
-    the claim click, the case _maaend_fail_causes and claim_lines are about."""
-    lines = text.splitlines()
-    return [(name, lines[ci], lines[fi]) for name, ci, fi in _claim_failures(lines)]
 
 
 def claim_lines(text: str, maaend_dir=None, causes: dict | None = None) -> dict:
@@ -1594,7 +1519,7 @@ def parse_maaend_log(log_path: Path, maaend_dir=None) -> dict:
     # is there to be explained, bounded to this run's window (+ storage-full slack).
     fw = ""
     if _END_CLAIM_CLICK.search(text):
-        stamps = [t for ln in text.splitlines() if (t := _line_or_stamp(ln))]
+        stamps = [t for ln in text.splitlines() if (t := line_time(ln))]
         fw = (maafw_text(maaend_dir, min(stamps), max(stamps) + timedelta(seconds=_STORAGE_FULL_AFTER_S))
               if stamps else maafw_text(maaend_dir))
     causes = _add_logged_out(text, maaend_dir, failed, _maaend_fail_causes(text, fw), out)
@@ -1647,4 +1572,6 @@ def parse_maaend_log(log_path: Path, maaend_dir=None) -> dict:
     out.update(out_flags)
     return out
 
-__all__ = ['BAG_FULL', 'CLAIM_HEAD_LINES', 'CLAIM_LINE_CHARS', 'CLAIM_TAIL_LINES', 'CLAIM_UNCONFIRMED', 'AGREEMENT', 'AGREEMENT_TEXT', 'LOGGED_OUT', 'LOGGED_OUT_TEXT', 'OBSTACLE_SHOT', 'UPDATE_AT_START_S', 'UPDATE_INSTALL_S', '_FW_META', '_FW_PICK', '_MXU_INSTALLED', '_MXU_PENDING', '_MXU_STAMP', '_fw_files', 'blocked_routes', 'claim_failures', 'claim_lines', 'has_combat_block_text', 'in_window', 'is_combat_block_shot', 'is_obstacle_shot', 'maaend_unreachable', 'maafw_grep', 'obstacle_shots', 'ocr_read_has', 'parse_maaend_log', 'line_time', 'round_shots', 'round_until', 'route_windows', 'shot_time', 'spans', 'task_evidence', 'task_times', 'update_restart_version']
+
+# Names callers and tests read as collector_maaend.<name>; pyflakes and ruff count a listed name as used.
+__all__ = ['BAG_FULL', 'CLAIM_HEAD_LINES', 'CLAIM_LINE_CHARS', 'CLAIM_TAIL_LINES', 'CLAIM_UNCONFIRMED', 'AGREEMENT', 'AGREEMENT_TEXT', 'LOGGED_OUT', 'LOGGED_OUT_TEXT', 'OBSTACLE_SHOT', 'UPDATE_AT_START_S', 'UPDATE_INSTALL_S', '_FW_PICK', '_MXU_INSTALLED', '_MXU_PENDING', '_MXU_STAMP', '_fw_files', 'blocked_routes', 'claim_lines', 'has_combat_block_text', 'in_window', 'is_combat_block_shot', 'is_obstacle_shot', 'maaend_unreachable', 'maafw_grep', 'obstacle_shots', 'parse_maaend_log', 'line_time', 'round_shots', 'round_until', 'route_windows', 'shot_time', 'spans', 'task_evidence', 'task_times', 'update_restart_version']

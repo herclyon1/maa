@@ -232,19 +232,6 @@ class Mailbox:
         from ark_relay.core.statestore import StateStore  # noqa: PLC0415
         return StateStore(self.state_dir)
 
-    @staticmethod
-    def _encode_order_key(key: "tuple[str, str]") -> str:
-        """把 `(类别, 目标键)` 编码为可落盘到 state.json 的单串主键。"""
-        return f"{key[0]}|{key[1]}"
-
-    @staticmethod
-    def _decode_order_key(raw: str) -> "tuple[str, str] | None":
-        """把 state.json 里的防乱序主键还原回 `(类别, 目标键)`；格式损坏时返回 None。"""
-        if not isinstance(raw, str) or "|" not in raw:
-            return None
-        cat, target = raw.split("|", 1)
-        return (cat, target) if cat else None
-
     def _ensure_seen(self) -> None:
         if self._seen_loaded:
             return
@@ -271,12 +258,8 @@ class Mailbox:
         from ark_relay.features.phone_parts.order_ledger import OrderLedger  # noqa: PLC0415
         ledger = OrderLedger(keep=self.ORDER_KEEP)
         snap = dict(self._applied_order)
-
-        def _merge(cur):
-            return ledger.merge_snapshot(cur, snap)
-
         try:
-            self._store().update("queues", "phone_order", _merge)
+            self._store().update("queues", "phone_order", lambda cur: ledger.merge_snapshot(cur, snap))
         except OSError:
             log.warning("手机指令的新旧顺序记录写不进状态文件，重启后旧指令会盖回新设置", exc_info=True)
 
@@ -296,10 +279,16 @@ class Mailbox:
             log.warning("处理过的消息 id 存不下来，同一条指令可能被执行两次",
                         exc_info=True)
 
+    def _remember(self, *ids: str) -> None:
+        """须已持有 `_cmd_lock`：把还没记过的指令 id 追加进去重名单并落盘。"""
+        new = [i for i in ids if i and i not in self._seen]
+        if new:
+            self._seen = list(dict.fromkeys([*self._seen, *new]))[-SEEN_KEEP:]
+            self._save_seen()
+
     # ---------- 状态发布（COS 优先 + ntfy 短通知/分片兜底） ----------
 
     INLINE_MAX = 4096
-    MAX_BODY = INLINE_MAX
     CHUNK_ROOM = 400
 
     def publish(self, body: dict, kind: str = "state") -> bool:
@@ -457,26 +446,23 @@ class Mailbox:
                 return val
         return ""
 
+    def _order_of(self, body: dict) -> "tuple[tuple[str, str], int, int | None] | None":
+        """取 `(主键, 发出时刻, 已执行的同主键时刻)`；不参与防乱序的指令返回 None。"""
+        key = _cmd_order_key(body)
+        ts = _cmd_order_ts(body) if key is not None else None
+        return None if ts is None else (key, ts, self._applied_order.get(key))
+
     def _is_order_stale(self, body: dict) -> bool:
         """只读检查一条指令是否已严格早于已执行的同主键指令（不改写 `_applied_order`）。"""
-        key = _cmd_order_key(body)
-        if key is None:
-            return False
-        ts = _cmd_order_ts(body)
-        if ts is None:
-            return False
-        prev = self._applied_order.get(key)
-        return prev is not None and ts < prev
+        order = self._order_of(body)
+        return order is not None and order[2] is not None and order[1] < order[2]
 
     def _accept_order(self, body: dict) -> bool:
         """单调时间戳守卫：若同一配置/开关主键已执行过严格更新的指令，跳过这条乱序旧指令，不覆盖新值。"""
-        key = _cmd_order_key(body)
-        if key is None:
+        order = self._order_of(body)
+        if order is None:
             return True
-        ts = _cmd_order_ts(body)
-        if ts is None:
-            return True
-        prev = self._applied_order.get(key)
+        key, ts, prev = order
         if prev is not None and ts < prev:
             log.info("📱 跳过跨通道乱序旧指令 %s（%s）：发出时刻 %s 早于已执行的新指令 %s，不覆盖新值",
                      body.get("action") or "?", key[1] or "-",
@@ -502,15 +488,11 @@ class Mailbox:
         pre_claimed = handoff_id is not None and handoff_id == dedup_id
         if not pre_claimed and dedup_id and dedup_id in self._seen:
             return False
-        if dedup_id and dedup_id not in self._seen:
-            self._seen = [*self._seen[-(SEEN_KEEP - 1):], dedup_id]
-            self._save_seen()
+        self._remember(dedup_id)
         if check_live_only and action in LIVE_ONLY_ACTIONS and _before(body, self._booted):
             log.info("跳过开机前遗留在云端的仅实时指令「%s」", action)
             return False
-        if not self._accept_order(body):
-            return False
-        return True
+        return self._accept_order(body)
 
     def claim_for_exec(self, body: dict) -> bool:
         """单条指令执行前唯一原子认领闸门：锁内同时核验跨通道去重与单调防乱序，放行前即原子落账。"""
@@ -544,9 +526,7 @@ class Mailbox:
             if not dedup_id:
                 return
             self._ensure_seen()
-            if dedup_id not in self._seen:
-                self._seen = [*self._seen[-(SEEN_KEEP - 1):], dedup_id]
-                self._save_seen()
+            self._remember(dedup_id)
 
     def dispatch_backlog(self, cmds: "list[dict]", on_cmd, *, started: "float | None" = None, log=log) -> int:
         """逐条执行开机积压或迟到补读指令：每条确认认领/过滤后才删云端 COS 副本；遇 SeenUnread 绝不删未执行指令。"""
@@ -574,9 +554,7 @@ class Mailbox:
                     self.ack_cos_cmd(body)
                     meta = (body or {}).get("_meta") or {}
                     if not meta.get("cos_key"):
-                        ck = cos_cmd_key(meta.get("sent"), str(meta.get("cmd_id") or ""))
-                        if ck:
-                            self._schedule_cos_cleanup(ck)
+                        self._schedule_cos_cleanup(cos_cmd_key(meta.get("sent"), str(meta.get("cmd_id") or "")))
         return ran
 
     def _cos_cleanup_loop(self, q: "queue.Queue[str | None]") -> None:
@@ -649,6 +627,27 @@ class Mailbox:
             return False
         return True
 
+    def _fetch_cos(self, **kw) -> "list[dict] | None":
+        """按去重名单快照 LIST/GET 一次 COS `cmd/*`；失败记 `cos_cmd_error`（首次报群、恢复记 INFO）并返回 None。"""
+        with self._cmd_lock:
+            self._ensure_seen()
+            seen_snap = set(self._seen)
+        cmds, _fresh, err = fetch_cos_cmds(self.cmd_cos, self.pin, seen_snap, timeout=self.COS_TIMEOUT, **kw)
+        if err:
+            self.cos_cmd_error = err
+            if self._cos_cmd_down is None:
+                self._cos_cmd_down = time.time()
+                log.debug("从腾讯云补收离线指令没成功：%s", err)
+                log.warning("从腾讯云补收离线指令没成功，稍后再试")
+            else:
+                log.info("从腾讯云 COS 补收离线指令仍未成功（%s）", err)
+            return None
+        self.cos_cmd_error = ""
+        if self._cos_cmd_down is not None:
+            log.info("腾讯云 COS 离线指令补收已恢复")
+            self._cos_cmd_down = None
+        return cmds
+
     def _read_cos_cmds(
         self,
         *,
@@ -661,26 +660,9 @@ class Mailbox:
             return []
         should_record = getattr(self._read_tls, "claim", not self._defer_claim) if record_seen is None else bool(record_seen)
         with self._cos_sweep_lock:
-            with self._cmd_lock:
-                self._ensure_seen()
-                seen_snap = set(self._seen)
-            cmds, _fresh, err = fetch_cos_cmds(
-                self.cmd_cos, self.pin, seen_snap,
-                timeout=self.COS_TIMEOUT, now=now, auto_delete=auto_delete,
-            )
-            if err:
-                self.cos_cmd_error = err
-                if self._cos_cmd_down is None:
-                    self._cos_cmd_down = time.time()
-                    log.debug("从腾讯云补收离线指令没成功：%s", err)
-                    log.warning("从腾讯云补收离线指令没成功，稍后再试")
-                else:
-                    log.info("从腾讯云 COS 补收离线指令仍未成功（%s）", err)
+            cmds = self._fetch_cos(now=now, auto_delete=auto_delete)
+            if cmds is None:
                 return []
-            self.cos_cmd_error = ""
-            if self._cos_cmd_down is not None:
-                log.info("腾讯云 COS 离线指令补收已恢复")
-                self._cos_cmd_down = None
             kept: list[dict] = []
             to_mark: list[str] = []
             dup_to_delete: list[dict] = []
@@ -698,9 +680,7 @@ class Mailbox:
                         if should_record:
                             to_mark.append(dedup_id)
                     kept.append(body)
-                if to_mark:
-                    self._seen = list(dict.fromkeys([*self._seen, *to_mark]))[-SEEN_KEEP:]
-                    self._save_seen()
+                self._remember(*to_mark)
             for body in dup_to_delete:
                 self.ack_cos_cmd(body)
             return kept
@@ -714,32 +694,15 @@ class Mailbox:
             return 0
         try:
             try:
-                with self._cmd_lock:
-                    self._ensure_seen()
-                    seen_snap = set(self._seen)
-                cmds, _fresh, err = fetch_cos_cmds(
-                    self.cmd_cos, self.pin, seen_snap,
-                    timeout=self.COS_TIMEOUT, auto_delete=False,
-                )
+                cmds = self._fetch_cos(auto_delete=False)
             except SeenUnread as exc:
                 log.info("暂时拿不到去重名单（%s），本次跳过 COS 离线指令补收", exc)
                 return 0
             except Exception:
                 log.exception("云端离线指令补收没成功，等待下一轮再试")
                 return 0
-            if err:
-                self.cos_cmd_error = err
-                if self._cos_cmd_down is None:
-                    self._cos_cmd_down = time.time()
-                    log.debug("从腾讯云补收离线指令没成功：%s", err)
-                    log.warning("从腾讯云补收离线指令没成功，稍后再试")
-                else:
-                    log.info("从腾讯云 COS 补收离线指令仍未成功（%s）", err)
+            if cmds is None:
                 return 0
-            self.cos_cmd_error = ""
-            if self._cos_cmd_down is not None:
-                log.info("腾讯云 COS 离线指令补收已恢复")
-                self._cos_cmd_down = None
             ran = 0
             for body in cmds:
                 done_safe = False
@@ -897,9 +860,7 @@ class Mailbox:
                     # 超过 ntfy 24 小时上限丢弃：仅记 ntfy id 防止重打日志，不记 cmd_id 以免拦截 COS 7 天补收
                     seen.add(mid)
                     fresh.append(mid)
-            if fresh:
-                self._seen = list(dict.fromkeys([*self._seen, *fresh]))[-SEEN_KEEP:]
-                self._save_seen()
+            self._remember(*fresh)
             with self._mark_lock:
                 if newest is not None:
                     self._mark = newest if self._mark is None else max(self._mark, newest)
@@ -993,9 +954,7 @@ class Mailbox:
             log.exception("补读到的手机指令执行没成功，通道继续运行")
         for body in raw_cmds:
             meta = (body or {}).get("_meta") or {}
-            ck = cos_cmd_key(meta.get("sent"), str(meta.get("cmd_id") or ""))
-            if ck:
-                self._schedule_cos_cleanup(ck)
+            self._schedule_cos_cleanup(cos_cmd_key(meta.get("sent"), str(meta.get("cmd_id") or "")))
 
     DROPS_KEEP = 50
 
@@ -1093,27 +1052,23 @@ class Mailbox:
         if not msg or msg.get("kind") != "cmd":
             if mid and stale_cmd(self.pin, raw_msg):
                 with self._cmd_lock:
-                    if mid not in self._seen:
-                        self._seen = [*self._seen[-(SEEN_KEEP - 1):], mid]
-                        self._save_seen()
+                    self._remember(mid)
             return
         dedup_id = cmd_dedup_id(msg, env)
         cos_key = cos_cmd_key(msg.get("ts"), str(msg.get("cmd_id") or ""))
-        stamped = None
         claimed = False
         with self._cmd_lock:
             self._ensure_seen()
             if not (dedup_id and dedup_id in self._seen):
                 stamped = stamp(msg, env, "live")
                 claimed = self._claim_locked(stamped)
-        if claimed and stamped is not None:
+        if claimed:
             try:
                 on_cmd(stamped)
             except Exception:
                 from ark_relay.features import errwatch  # noqa: PLC0415
                 log.exception("手机指令执行没成功，通道继续运行", extra=errwatch.no_hold())
-        if cos_key:
-            self._schedule_cos_cleanup(cos_key)
+        self._schedule_cos_cleanup(cos_key)
 
     def _start_online_sweep_thread(
         self, on_cmd, stop, sweep_stop: threading.Event, sweep_state: dict,
@@ -1231,7 +1186,7 @@ class Mailbox:
                         if cos_next_at is None:
                             cos_step = 0
                             cos_next_at = now + COS_FALLBACK_BACKOFF[0]
-                    if not warned and ((not idle and now - down_since >= self.OUTAGE_SEC) or (idle and self.OUTAGE_SEC > 0 and now - down_since >= self.OUTAGE_SEC)):
+                    if not warned and now - down_since >= self.OUTAGE_SEC and (not idle or self.OUTAGE_SEC > 0):
                         warned = True
                         # The first line is what the group reads (plain words); the raw reason
                         # goes on the next line, as in _connected.
@@ -1365,10 +1320,7 @@ def _phone_execute(apply_command, notifier, log, push_state, receipt,
     if ok and action == "alarm_hold" and body.get("off") and wake is not None:
         wake()
     if action == "alarm_hold" and body.get("internal"):
-        if not ok:
-            log.info("内部留机锁指令未生效：%s", msg)
-        else:
-            log.info("内部留机锁指令已执行：%s", msg)
+        log.info("内部留机锁指令已执行：%s" if ok else "内部留机锁指令未生效：%s", msg)
         return
     log.info("📱 手机指令 %s：%s", action, msg)
     _push_farm_trouble(notifier, log)

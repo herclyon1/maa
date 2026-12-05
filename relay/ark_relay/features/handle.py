@@ -225,11 +225,8 @@ def _maa_app_log(maa_dir: "str | Path | None", started: datetime,
         log.debug("MAA 日志 %s 读不了（%s: %s）", f, type(exc).__name__, exc)
         log.warning("MAA 日志文件读不出来，本次核验按缺日志处理", exc_info=True)
         return None
-    # An upper bound is mandatory: a start with no end sweeps in lines from the
-    # **later rounds** as well, which is charging this morning's error to last
-    # night. The exception is `until` being None, where no upper bound is set -
-    # the times on such a record are untrustworthy to begin with, and taking too
-    # much beats cutting the whole round away.
+    # An upper bound is mandatory, or later rounds' lines are charged to this one;
+    # None (untrustworthy times) sets none: taking too much beats cutting the round away.
     # 来龙去脉见 docs/CODE-HISTORY.md「handle.py:_maa_app_log」
     cut = started.strftime("%Y-%m-%d %H:%M:%S")
     top = until.strftime("%Y-%m-%d %H:%M:%S") if until else None
@@ -256,7 +253,6 @@ def _maa_app_log(maa_dir: "str | Path | None", started: datetime,
 def _maaend_new_shots(maaend_dir: str | Path | None,
                       started: datetime, until: "datetime | None" = None) -> list[str]:
     """The on_error screenshot filenames that appeared during this round."""
-    from ark_relay.features import collector_maaend  # noqa: PLC0415
     return collector_maaend.round_shots(maaend_dir, started, until)
 
 
@@ -273,23 +269,14 @@ def _okww_log_file(okww_dir: "str | Path | None") -> "Path | None":
         return None
 
 
-# Same logger as handle.py: relay.log names these lines "ark.handle".
-
-
 def backfill_manual_stops(eng, now: datetime | None = None) -> int:
     """Book as manual stops the runs of today and yesterday that a recorded press
     overlaps but whose ledger line lacks raw.manual_stop. Returns how many.
 
-    Run once per boot, after the self-update, so the new code does it. Covers a
-    press recorded after its run was booked. Each ledger file is rewritten once,
-    atomically, with every other line - torn ones included - kept byte for byte.
-    Idempotent: a patched line is skipped the next time.
-
-    Also drops the alarms _handle would have dropped at record time: a held
-    failure of the same script and user that started no later than the stopped
-    run (its final alarm), and a self-heal notice the stopped run produced by
-    reading as a success. The engine has already loaded both from disk in its
-    constructor, so they are removed in memory and persisted.
+    Run once per boot, after the self-update (a press recorded after its run was
+    booked). Each ledger file is rewritten once, atomically, every other line - torn
+    ones included - kept byte for byte; idempotent. A held failure the stopped run
+    cut off is pushed now (_drop_alarms_for_manual).
     """
     from ark_relay.features import commands  # noqa: PLC0415
     now = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
@@ -334,20 +321,15 @@ def backfill_manual_stops(eng, now: datetime | None = None) -> int:
 
 def _push_before_stop(eng, failed: RunRecord, stop: str) -> list:
     """A failure that a 停一切 cut off from its retries / make-up: pushed now, saying so."""
-    day = run_day(failed)
     # held=True: its evidence was captured when it was held; what is on the screen
     # and in the logs now is the stopped run's.
     title, body = _failure_alarm(eng, failed, f"后面那趟是停一切停掉的（{stop}），这次失败没再重试、也没补跑，照报。",
                                  held=True)
-    return _push_now(eng, day, "停一切前", failed.run_id, title, body)
+    return _push_now(eng, run_day(failed), "停一切前", failed.run_id, title, body)
 
 
 def _drop_alarms_for_manual(eng, patched: list[dict], entries: list[dict]) -> None:
     """把被「停一切」截断的暂存失败记录立刻推群（不再存在旧 _recovered 旁路桶）。"""
-    def _at(v) -> datetime:
-        t = v if isinstance(v, datetime) else datetime.fromisoformat(str(v))
-        return t if t.tzinfo else t.replace(tzinfo=SERVER_TZ)
-
     changed = False
     for e in patched:
         key = (e.get("script"), e.get("user"))
@@ -361,9 +343,6 @@ def _drop_alarms_for_manual(eng, patched: list[dict], entries: list[dict]) -> No
             log.info("⏹ 补记：%s %s 的失败已报群（后面那趟是停一切停掉的）", key[0], held.run_id)
     if changed:
         eng._persist_pending()
-
-
-# Same logger as handle.py: relay.log names these lines "ark.handle".
 
 
 def _errwatch():
@@ -450,14 +429,10 @@ def _trail_whys(rec: RunRecord, items: list, entries: list) -> list:
 
 def _push_unverified(eng, rec: RunRecord) -> None:
     """Once a round has exited normally, push the day's items of its game that the
-    program called done with no game evidence (core.day_unverified_items: the very
-    items the report title counts as 「N 项没证据」), each set once a day.
-
-    Not a normal state: the program says the work is done and nothing from the game
-    backs it, so whether the stamina went where it should is unknown - a person has
-    to look (every error goes to the group: docs/NOTIFICATIONS.md). It runs at the
-    round's end, after AUTO-MAS's own retries: an item another run of the day backs up is not on the list, so what is
-    pushed is what nothing recovered. Never raises: bookkeeping goes on."""
+    program called done with no game evidence (core.day_unverified_items: the report
+    title's 「N 项没证据」), each set once a day: a person has to look
+    (docs/NOTIFICATIONS.md). Runs after AUTO-MAS's own retries, so only what nothing
+    recovered is pushed. Never raises: bookkeeping goes on."""
     try:
         day = run_day(rec)
         entries = eng.state.read_ledger(day)
@@ -549,20 +524,24 @@ def _push_unresolved(eng, rec: RunRecord, makeup_phrase: str, attempts: int) -> 
                                   _diagnosis(eng, rec))
     title, head = _unresolved_title_head(game, shift, makeup_phrase, stuck, page)
     body = head + (note + "\n" if note else "") + "\n" + texts.failed_body_head(attempts) + _restart_note(rec) + rest
-    if raw.get("maaend_unreachable_shape") and not raw.get("maaend_unreachable"):
-        # maaend_unreachable_unread: the official notices could not be read, so
-        # "no notice today" would be a guess (records._confirm_unreachable).
-        unread_note = getattr(texts, "UNREACHABLE_UNREAD_NOTE", None)
-        body += "\n" + (unread_note if raw.get("maaend_unreachable_unread") and unread_note
-                         else texts.UNREACHABLE_SHAPE_NOTE)
-    return send(eng, day, UNRESOLVED_KIND, rec.run_id, title, body)
+    return send(eng, day, UNRESOLVED_KIND, rec.run_id, title, body + _unreachable_note(raw))
+
+
+def _unreachable_note(raw: dict) -> str:
+    """A new line with the 「像没进游戏」 note for a record with that shape and no official
+    notice behind it (_confirm_unreachable); '' otherwise."""
+    if not raw.get("maaend_unreachable_shape") or raw.get("maaend_unreachable"):
+        return ""
+    # maaend_unreachable_unread: the official notices could not be read, so
+    # "no notice today" would be a guess (records._confirm_unreachable).
+    return "\n" + (texts.UNREACHABLE_UNREAD_NOTE if raw.get("maaend_unreachable_unread")
+                   else texts.UNREACHABLE_SHAPE_NOTE)
 
 
 def _stuck(failed: list[str], causes: "dict | None", drop_manual_stop: bool) -> str:
     """The alarm's 「卡在 …」: the first three failed tasks with their causes (core._with_causes),
-    「…」 when there are more. When the three shown share one cause it is said once after them:
-    2026-11-20 (#187) 「赠送干员礼物（游戏停在「协议更新」窗口，要人点同意）、装备制造（…同上）、…」
-    repeated it three times. After a manual stop the 「任务被用户手动停止」 ones are left out."""
+    「…」 when there are more; a cause the three shown share is said once after them (#187).
+    After a manual stop the 「任务被用户手动停止」 ones are left out."""
     named = core._with_causes(failed, causes)
     pairs = [(f, n) for f, n in zip(failed, named, strict=True)
              if not (drop_manual_stop and texts.AUTOMAS_MANUAL_STOP in n)]
@@ -587,9 +566,6 @@ def _unresolved_title_head(game: str, shift: str, makeup_phrase: str, stuck: str
                 texts.unresolved_undone_head(game, shift, makeup.GATHERING, page, texts.NO_WHOLE_MAKEUP)
                 + makeup_phrase + "\n")
     return texts.unresolved(game, shift), texts.unresolved_head(game, shift, makeup_phrase, stuck, page)
-
-
-# Same logger as handle.py: relay.log names these lines "ark.handle".
 
 
 def run_day(rec: RunRecord) -> str:
@@ -675,7 +651,6 @@ def _mark_task_shots(eng, rec: RunRecord) -> None:
     key of its own, so collector.refresh_raw (which re-parses only the log) never drops it.
     raw['tasks_shot_files']: {task: that picture, relative to the state folder}."""
     try:
-        from ark_relay.features import collector_maaend  # noqa: PLC0415
         from ark_relay.features import task_shots  # noqa: PLC0415
         log_path = rec.log_path
         if not log_path or not Path(log_path).is_file():
@@ -707,30 +682,23 @@ def _mark_task_shots(eng, rec: RunRecord) -> None:
 
 def _mark_task_trails(eng, rec: RunRecord) -> None:
     """raw['tasks_trail']: {task: maaend_fwlog.trail_entry} for each of
-    maaend_fwlog.TRAIL_TASKS this run finished (its 「任务完成」, not a weekday skip):
-    whether MaaFW's log holds its run, and whether its steps show the job done or
-    nothing to do (maaend_fwlog.task_verdict). It is the game evidence of those tasks
-    for core.maaend_unverified; the desktop picture
-    (_mark_task_shots) is no evidence, since it is taken 5-8 s after the task ended and
-    shows the next one (task_shots.py).
+    maaend_fwlog.TRAIL_TASKS this run finished (not a weekday skip): whether MaaFW's log
+    holds its run and whether its steps show the job done (maaend_fwlog.task_verdict) -
+    the game evidence of those tasks for core.maaend_unverified (the desktop picture,
+    _mark_task_shots, shows the next task: task_shots.py).
 
-    raw['tasks_trail_miss']: when one of those tasks is unread (maaend_fwlog.trail_table:
-    none of them is in MaaFW's log - the folder is not configured, MaaEnd cleared it at
-    a restart, a file could not be read - or the log, rotated or cleared inside the run,
-    does not reach back to that task's start), how many MaaEnd runs in a row that is,
-    this one included (_trail_miss_streak); 0 otherwise or when the earlier runs cannot
-    be read. An unread task is unbacked from the first run (core.maaend_unverified)
-    and said at WARNING; the tasks the log does hold are judged as usual.
+    raw['tasks_trail_miss']: when one of those tasks is unread (maaend_fwlog.trail_table),
+    how many MaaEnd runs in a row that is (_trail_miss_streak); 0 otherwise or when unknown.
+    An unread task is unbacked and said at WARNING.
 
-    Booked here, while MaaFW's log still holds the run: MaaEnd clears its debug folder
-    when it restarts. Keys of their own, so collector.refresh_raw keeps them. Always
-    set on a MaaEnd record ({} when the run did none of the four), which tells
-    maaend_unverified the record was booked under this rule."""
+    Booked now, while MaaFW's log still holds the run (MaaEnd clears its debug folder on
+    restart); keys of their own, so collector.refresh_raw keeps them. Always set on a
+    MaaEnd record ({} when it did none of the four): that tells maaend_unverified the
+    record was booked under this rule."""
     trails: dict = {}
     rec.raw["tasks_trail"] = trails
     rec.raw["tasks_trail_miss"] = 0
     try:
-        from ark_relay.features import collector_maaend, collector_maaend as maaend_fwlog  # noqa: PLC0415
         log_path = rec.log_path
         if not log_path or not Path(log_path).is_file():
             return
@@ -739,7 +707,7 @@ def _mark_task_trails(eng, rec: RunRecord) -> None:
         done = set(rec.raw.get("tasks_done") or [])
         skipped = rec.raw.get("maaend_tasks_skipped") or {}
         times = {t: v for t, v in times.items() if t in done and t not in skipped}
-        table, why = maaend_fwlog.trail_table(getattr(eng.cfg, "maaend_dir", None), times, text)
+        table, why = collector_maaend.trail_table(getattr(eng.cfg, "maaend_dir", None), times, text)
         trails.update(table)
         if not why:
             return
@@ -815,17 +783,13 @@ def _confirm_unreachable(eng, rec: RunRecord) -> None:
     """A MaaEnd failure shaped like "never got into the game" is that only when
     there is evidence the game itself was unavailable.
 
-    `maaend_unreachable` skips the alarm (_flush_pending), the make-up
-    (makeup.eligible), and registers a client update plus a re-run after the
-    queue (gameupdate.mark_pending -> run_deferred kills the game, opens the
-    launcher and re-dispatches MaaEnd via needs_rerun). The log's shape alone
-    (collector_maaend.maaend_unreachable) is also what a lost game window or a
-    crash at the title screen looks like, so it is set only on an official
-    maintenance window (gameupdate.in_maintenance) or an official update notice
-    for today (efstatus.update_hint). Without either the run is an ordinary
-    failure: held, made up, and alarmed on like any other; the shape stays in
-    `maaend_unreachable_shape` for the alarm text. Runs before the ledger line
-    is written so the daily report reads the same verdict.
+    `maaend_unreachable` skips the alarm and the make-up and registers a client update
+    plus a re-run (gameupdate.mark_pending). The log's shape alone is also what a lost
+    game window or a title-screen crash looks like, so it is set only on an official
+    maintenance window (gameupdate.in_maintenance) or update notice for today
+    (efstatus.update_hint); otherwise an ordinary failure, the shape kept in
+    `maaend_unreachable_shape` for the alarm text. Runs before the ledger line is
+    written so the daily report reads the same verdict.
     """
     raw = rec.raw   # RunRecord.raw defaults to a dict
     shape = raw.pop("maaend_unreachable", None) or raw.get("maaend_unreachable_shape")
@@ -869,8 +833,7 @@ def _confirm_unreachable(eng, rec: RunRecord) -> None:
 
 def _mark_raw_on_ledger(eng, rec: RunRecord, key: str, value) -> None:
     """A raw field learned after the run's ledger line was written goes onto that line."""
-    day = run_day(rec)
-    if not eng.state.mark_raw(day, rec.run_id, key, value):
+    if not eng.state.mark_raw(run_day(rec), rec.run_id, key, value):
         log.warning("没能把 %s 写回 %s 的账本", key, rec.run_id)
 
 
@@ -923,8 +886,7 @@ def _row_started(e: dict) -> datetime | None:
 
 def _diagnosis(eng, rec: RunRecord) -> str:
     """What is known about why `rec` failed, as the relay already worked it out. No model
-    is asked: the user cut every model call on 12-01 (「每次调用那个 AI的话，说实话没必要，
-    反正报错了你们会修」)."""
+    is asked (every model call was cut on 12-01)."""
     eng.log_tails.pop(rec.run_id, None)     # the run's tail is done with once it is judged
     causes = (rec.raw or {}).get("maaend_fail_causes") or {}
     return "\n".join(x for x in (
@@ -979,15 +941,9 @@ def _healed_title(eng, rec: RunRecord, day: str) -> str:
     return texts.self_healed(rec.script)
 
 
-# Same logger as handle.py: relay.log names these lines "ark.handle".
-
-
 def _judged(rec: RunRecord, checks: list, who: str, **extra) -> str | None:
     """outcome.summarize(checks, who)."""
     return outcome.summarize(checks, who)
-
-
-# Same logger as handle.py: relay.log names these lines "ark.handle".
 
 
 def _activity_topup(eng, rec: RunRecord, text: str, checks: list) -> None:
@@ -1028,14 +984,13 @@ def _verify_outcome(eng, rec: RunRecord) -> str | None:
                     f"{eng.cfg.automas_dir}/data/*/Default/ConfigFile/ "
                     "下没读到 DailyTask.json（该不该打残象聚落只看它），"
                     "所以这一轮该不该打残象聚落无从判断"))
+                only = ""
             else:
                 only = (_okww_master_config(eng.cfg.automas_dir, "NightmareNestTask")
                         .get("Only Farm These Nests") or "").strip()
                 checks = outcome.okww_checks(text, expect_nest=expect_nest, only_nest=only)
-                _activity_topup(eng, rec, text, checks)
-                return _judged(rec, checks, "OK-WW", expect_nest=expect_nest, only_nest=only)
             _activity_topup(eng, rec, text, checks)
-            return _judged(rec, checks, "OK-WW", expect_nest=None, only_nest="")
+            return _judged(rec, checks, "OK-WW", expect_nest=expect_nest, only_nest=only)
         if rec.script == "MAA":
             # Only MAA's own log is read: AUTO-MAS's history carries no per-
             # subtask success or failure.
@@ -1064,11 +1019,9 @@ def _verify_outcome(eng, rec: RunRecord) -> str | None:
             return _judged(rec, outcome.maa_checks(
                 maa_log, raw=rec.raw, expect_fight=expect_fight, stage=cfg_stage), "MAA")
         if rec.script == "MaaEnd":
-            # AUTO-MAS closes a retry round with one more record whose whole log
-            # is MAAEND_NOTHING_TO_RUN_LOG - bookkeeping, not a run: no MaaEnd
-            # process, no app log. Judged as a run it would fail the
-            # completion-marker check: the record starts after the real run's log
-            # was last written, so the mtime cut in _maaend_app_log excludes it.
+            # AUTO-MAS closes a retry round with one more record whose whole log is
+            # MAAEND_NOTHING_TO_RUN_LOG - bookkeeping, not a run: judged as one it would
+            # fail the completion-marker check (no app log of its own).
             # 严格整段存根判定：只有整条日志就是 AUTO-MAS 无任务收尾存根时才跳过结果核对；
             # 若真实跑了一半的日志里夹带「没有可执行任务」字样，绝不跳过核对！
             if _is_maaend_nothing_to_run_stub(text):
@@ -1118,8 +1071,7 @@ def _mark_no_self_exit(eng, rec: RunRecord) -> None:
         idle = max(0, int((ended - rec.finished).total_seconds() // 60))
         ended_by_mas = _automas_ended_maaend(eng.cfg.history_dir, ended)
     rec.raw["maaend_no_self_exit"] = idle
-    day = run_day(rec)
-    eng.state.mark_raw(day, rec.run_id, "maaend_no_self_exit", idle)
+    eng.state.mark_raw(run_day(rec), rec.run_id, "maaend_no_self_exit", idle)
     if ended_by_mas is not None:
         from ark_relay.features import errwatch  # noqa: PLC0415
         log.warning("🟠 MaaEnd %s 任务全部完成，跑完没自己退出（空等 %d 分钟）；AUTO-MAS %s 记下结果后结束了它"
@@ -1223,18 +1175,9 @@ def _check_missed_runs(eng, now: datetime | None = None,
             if ran:
                 _settle(eng, day, key)   # settled, stop checking
                 continue
-            # Was this machine even awake when the queue was due? If it
-            # was off, "nothing ran" is not something this relay can
-            # observe from the inside, and claiming it would be a false
-            # alarm every single morning - that is the GitHub Actions
-            # watchdog's job instead.
-            #
-            # Uptime, not the relay's own start time. Those differ every
-            # time the relay restarts itself for a selfupdate, and an
-            # update that runs long enough to cross the queue's time used
-            # to make the new process disqualify itself - swallowing a
-            # genuine missed run on precisely the boot where something had
-            # already gone slowly enough to be worth knowing about.
+            # Was this machine even awake when the queue was due? If it was off, the
+            # relay cannot see "nothing ran" (the GitHub Actions watchdog's job). Uptime,
+            # not the relay's start time: a selfupdate restart must not swallow a real miss.
             watching_since = eng._boot_time(now) or eng._started_at
             if watching_since > due:
                 _settle(eng, day, key)
@@ -1268,22 +1211,12 @@ def _sat_out(eng, day: str, queue: str) -> bool:
 
 def _check_partial_queues(eng, now: datetime, day: str,
                           entries: list[dict]) -> None:
-    """Alert when a queue ran but one of its scripts never did.
+    """Alert when a queue ran but one of its scripts never did (the check above only
+    asks whether the queue produced anything; half a queue looks green from outside).
 
-    The check above only asks "did this queue produce anything": a queue whose
-    MAA ran but whose Endfield never started counts as having run there. A
-    queue that delivers half of what it promised is a fault, and it is
-    invisible from the outside - the day looks green.
-
-    Two things make this safe to alert on:
-
-    Grace is generous. The morning queue runs MAA (~20 min) and only then
-    MaaEnd (~25 min), so MaaEnd's record can legitimately be 45+ minutes
-    late. Alerting at the same 25-minute mark as "nothing ran" would fire
-    on every single healthy morning.
-
-    Records are matched to their own queue by start time, so the morning's
-    MaaEnd can never be mistaken for the evening's.
+    Grace is generous (MAA then MaaEnd: MaaEnd's record can be 45+ minutes late), and
+    records are matched to their own queue by start time, so the morning's MaaEnd is
+    never taken for the evening's.
     """
     from ark_relay.features import errwatch  # noqa: PLC0415
     for q in plan.recent_due_queues(eng.cfg.automas_dir, now,
@@ -1315,11 +1248,8 @@ def _check_partial_queues(eng, now: datetime, day: str,
             # one fault, one push: one script missing from one queue run (its due time), checked every tick
             if _settled(eng, due_day, key):
                 continue
-            # Was the machine awake when this queue was due? Same test,
-            # and the same reason, as in _check_missed_runs: uptime rather
-            # than the relay's start time, so a selfupdate restart cannot
-            # make the relay disqualify itself from reporting a script that
-            # never started.
+            # Was the machine awake when this queue was due? Same test, and the same
+            # reason, as in _check_missed_runs.
             watching_since = eng._boot_time(now) or eng._started_at
             if watching_since > due:
                 _settle(eng, due_day, key)
@@ -1626,10 +1556,6 @@ def retry_unsent(eng) -> None:
             eng._persist_pending()
 
 
-# This module's public names plus every name re-exported from the modules above
-# (callers and tests say handle.<name>); pyflakes and ruff count a listed name as used.
-
-
 def _self_heal_red(eng, where: str, why: str) -> None:
     """A held failure that healed itself stays out of the group; one red item in the
     technical log says a session has to look at why it failed (techlog.self_heal)."""
@@ -1666,10 +1592,8 @@ def _warn_if_evidence_stale(eng, rec: RunRecord, dst: Path) -> None:
 def _screenshot_to(out: Path, state_dir=None) -> bool:
     """A picture of the interactive desktop saved to `out`; True on success.
 
-    Taken by the desktop agent (desktop.Desktop.screenshot), which runs in the
-    user's session - the relay is a service in session 0, which has no desktop,
-    so shooting from here only ever yields a black image - and answers when the
-    picture is written, so nothing here waits on a timer."""
+    Taken by the desktop agent (desktop.Desktop.screenshot) in the user's session: the
+    relay runs in session 0, where a shot is black. It answers once the picture is written."""
     from ark_relay.core.config import _env_path  # noqa: PLC0415
     from ark_relay.core.desktop import Desktop  # noqa: PLC0415 - Windows-only, heavy import
     try:
@@ -1686,8 +1610,7 @@ def _screenshot_to(out: Path, state_dir=None) -> bool:
 
 def _history_files(eng, rec: RunRecord) -> list:
     """This run's AUTO-MAS history files: <run_id>.log/.json (before v5.8), else the record's
-    own log (v5.8's <date>/<record id>/0.log, rec.log_path) - the old path alone found
-    nothing since 2026-10-28 (audit 2026-11-08 C-08, as B-01)."""
+    own log (v5.8's <date>/<record id>/0.log, rec.log_path)."""
     out = []
     if eng.cfg.history_dir:
         for suffix in (".log", ".json"):
@@ -1700,15 +1623,9 @@ def _history_files(eng, rec: RunRecord) -> list:
 
 
 def _archive_okww_evidence(eng, rec: RunRecord) -> None:
-    """When OK-WW fails, rescue a log slice and **a screenshot taken right then**.
-
-    When upstream `ensure_main` cannot reach 「大世界 + 队伍」 (`Please start in game
-    world and in team!`), the log cannot say what was in the way; only the screen
-    at that moment can (a dialog, for one: docs/OKWW-STUCK-DIALOG.md), and OK-WW's
-    own debug screenshots are switched off.
-
-    The whole body is wrapped in try: rescuing evidence must never block
-    bookkeeping.
+    """When OK-WW fails, rescue a log slice and **a screenshot taken right then**: only
+    the screen can say what blocked upstream `ensure_main` (docs/OKWW-STUCK-DIALOG.md).
+    Wrapped in try: rescuing evidence must never block bookkeeping.
     """
     dst = Path(eng.cfg.state_dir) / "evidence" / rec.run_id.replace("/", "_")
     try:
@@ -1772,6 +1689,14 @@ def _archive_maaend_evidence(eng, rec: RunRecord) -> None:
         eng._warn_if_evidence_stale(rec, dst)
     except Exception:
         log.exception("MaaEnd 证据存档失败（不影响记账）")
+
+
+def _archive_evidence(eng, rec: RunRecord) -> None:
+    """Rescue a failed MaaEnd / OK-WW round's evidence into the relay's own directory."""
+    if rec.script == "MaaEnd":
+        eng._archive_maaend_evidence(rec)
+    elif rec.script == "OK-WW":
+        _archive_okww_evidence(eng, rec)
 
 
 def _mark_downtime(eng, rec: RunRecord) -> None:
@@ -1935,8 +1860,7 @@ def _annihilation_verdicts(eng, rec: RunRecord) -> None:
 def _say_annihilation_checked(eng, rec: RunRecord, got: dict) -> None:
     """Put the Skland reading on the record and on its ledger line, so the day's unverified
     items (core.day_unverified_items) count annihilation as backed for every record of the
-    day - the second 11-16 alarm came from the routine run re-reading the ledger - and the
-    daily report says where the figure came from."""
+    day (not only this one) and the daily report says where the figure came from."""
     rec.raw["annihilation_official"] = got
     _mark_raw_on_ledger(eng, rec, "annihilation_official", got)
     log.info("🟢 剿灭：MAA 在终端待办里没找到剿灭入口、跳过了；森空岛官方数据 %s 读到本周 %s/%s"
@@ -1990,14 +1914,19 @@ def _maa_fight_context(eng) -> tuple[bool | None, str]:
         return None, ""
 
 
-def _say_maa_fight_short(eng, rec: RunRecord, short: dict) -> None:
-    """Mark a normal MAA Fight round short of sanity and push the sanity-short alarm to the group."""
+def _push_sanity_short(eng, rec: RunRecord, short: dict, **body) -> list:
+    """Mark `rec` short of sanity (raw maa_sanity_short, its ledger line too) and push the
+    sanity-short alarm (texts.maa_sanity_short_body with `body`) now. -> errors."""
     rec.raw["maa_sanity_short"] = short
     _mark_raw_on_ledger(eng, rec, "maa_sanity_short", short)
-    errs = _push_now(eng, run_day(rec), "理智", rec.run_id, texts.MAA_SANITY_SHORT,
+    return _push_now(eng, run_day(rec), "理智", rec.run_id, texts.MAA_SANITY_SHORT,
                      texts.maa_sanity_short_body(short["have"], short["cost"],
-                                                 rec.started.astimezone(SERVER_TZ).strftime("%H:%M"),
-                                                 booked_ok=True, annihilation=False))
+                                                 rec.started.astimezone(SERVER_TZ).strftime("%H:%M"), **body))
+
+
+def _say_maa_fight_short(eng, rec: RunRecord, short: dict) -> None:
+    """Mark a normal MAA Fight round short of sanity and push the sanity-short alarm to the group."""
+    errs = _push_sanity_short(eng, rec, short, booked_ok=True, annihilation=False)
     log.info("🟡 MAA 理智作战理智不够（%s/%s），没刷，AUTO-MAS 记成成功，%s", short["have"], short["cost"],
              "没推出去，下一轮再推" if errs else "已报群")
 
@@ -2007,11 +1936,7 @@ def _say_annihilation_short(eng, rec: RunRecord, short: dict) -> None:
     the ledger line too), so the day's unverified items leave it out (core.day_unverified_items)
     and the daily report says why; and say it in the group the way the failure path does, every
     such run, with the two numbers and that AUTO-MAS booked it done."""
-    rec.raw["maa_sanity_short"] = short
-    _mark_raw_on_ledger(eng, rec, "maa_sanity_short", short)
-    errs = _push_now(eng, run_day(rec), "理智", rec.run_id, texts.MAA_SANITY_SHORT,
-                     texts.maa_sanity_short_body(short["have"], short["cost"],
-                                                 rec.started.astimezone(SERVER_TZ).strftime("%H:%M"), booked_ok=True))
+    errs = _push_sanity_short(eng, rec, short, booked_ok=True)
     log.info("🟡 MAA 剿灭理智不够（%s/%s），没打，AUTO-MAS 记成成功，%s", short["have"], short["cost"],
              "没推出去，下一轮再推" if errs else "已报群")
 
@@ -2069,8 +1994,7 @@ def _handle_success(eng, rec: RunRecord, key: tuple) -> None:
             _retry_healed(eng, rec, key)
         # Onto the ledger too, or the daily report would open with 全绿 while this
         # very message says otherwise.
-        day = run_day(rec)
-        if not eng.state.mark_incomplete(day, rec.run_id, msg):
+        if not eng.state.mark_incomplete(run_day(rec), rec.run_id, msg):
             log.warning("没能把「没干完」写回 %s 的账本，日报会少这一条", rec.run_id)
         # Bundle first, so the alarm carries the link (the round is over: this
         # alarm is the final word on it, and the daily row gets the link too).
@@ -2100,7 +2024,6 @@ def _handle_success(eng, rec: RunRecord, key: tuple) -> None:
         log.warning("%s %s 日志里的报错没查成", rec.script, rec.run_id, exc_info=True)
     log.info("✅ %s %s（%d 分钟）静默记账",
              rec.script, rec.run_id, rec.duration_min)
-    return
 
 
 def _is_restart_transition(eng, bad: RunRecord, day: str) -> bool:
@@ -2147,6 +2070,13 @@ def _drop_update_after_done(eng, rec: RunRecord, done: str) -> None:
                 extra=errwatch.no_hold())
 
 
+def _forget_held(eng, rec: RunRecord) -> None:
+    """`rec`'s alarm is settled: off the held queue (persisted) and its log tail dropped."""
+    eng._pending.pop((rec.script, rec.user), None)
+    eng._persist_pending()
+    eng.log_tails.pop(rec.run_id, None)
+
+
 def _update_restart_done(eng, rec: RunRecord) -> bool:
     """At the push: a held MaaEnd update restart whose shift's round is done by now
     is let go (_drop_update_after_done) instead of alarmed on. True when let go.
@@ -2164,9 +2094,7 @@ def _update_restart_done(eng, rec: RunRecord) -> bool:
         return False
     if not done:
         return False
-    eng._pending.pop((rec.script, rec.user), None)
-    eng._persist_pending()
-    eng.log_tails.pop(rec.run_id, None)
+    _forget_held(eng, rec)
     _drop_update_after_done(eng, rec, done)
     return True
 
@@ -2203,10 +2131,7 @@ def _hold_for_retry(eng, rec: RunRecord, key: tuple) -> None:
     # MaaEnd next starts it clears the previous round's screenshots and logs
     # itself, and by the time a person looks there is nothing left.
     # 来龙去脉见 docs/CODE-HISTORY.md「handle.py:_handle」
-    if rec.script == "MaaEnd":
-        eng._archive_maaend_evidence(rec)
-    elif rec.script == "OK-WW":
-        _archive_okww_evidence(eng, rec)
+    _archive_evidence(eng, rec)
     if _ship_evidence(eng, rec):
         eng._persist_pending()   # again, now with the link the final alarm carries
     if rejected := (eng._pending[key].raw or {}).get("maa_config_rejected"):
@@ -2223,10 +2148,8 @@ def _ship_evidence(eng, rec: RunRecord) -> str:
     Returns the link ("" when nothing went up) and leaves it on rec.raw and on
     the day's ledger line: the final alarm and the daily report carry it.
 
-    The bundle is the same files the project's own export button would produce
-    (evidence.py), plus this round's AUTO-MAS log and record, readable with the
-    machine off. Wrapped in try: shipping
-    evidence must never block bookkeeping.
+    The bundle is what the project's export button produces (evidence.py) plus this
+    round's AUTO-MAS log and record. Wrapped in try: it must never block bookkeeping.
     """
     try:
         from ark_relay.features import evidence  # noqa: PLC0415
@@ -2254,8 +2177,7 @@ def _ship_evidence(eng, rec: RunRecord) -> str:
             n = len(res.get("files") or [])
             log.info("🗂️ %s 证据包已上传（%d 个文件）→ %s", rec.run_id, n, res["page"])
             rec.raw["evidence_page"] = res["page"]     # the failure alarm and the daily row carry it
-            day = run_day(rec)
-            if not eng.state.mark_evidence(day, rec.run_id, res["page"]):
+            if not eng.state.mark_evidence(run_day(rec), rec.run_id, res["page"]):
                 log.warning("没能把证据链接写回 %s 的账本，日报那一行会没有链接", rec.run_id)
             eng.notifier.send(texts.EVIDENCE_SAVED,
                               texts.evidence_saved_body(rec.script, rec.started.astimezone(SERVER_TZ).strftime("%m-%d %H:%M"),
@@ -2322,14 +2244,11 @@ def _hand_started_alarm(eng, rec: RunRecord, key: tuple) -> "tuple[str, str, str
 def _hold_hand_started(eng, rec: RunRecord, key: tuple) -> bool:
     """Hold a failed attempt of a hand-started task until the task's later attempts
     decide (_hand_started_alarm). False when a failure from somewhere else is held
-    for the same script (a shift's, or another task's): this one is then pushed at
-    once as before, and that one stays on its own path.
+    for the same script: this one is then pushed at once, that one stays on its path.
 
-    Replacing follows _hold_restart and _hold_for_retry: a later failure of the same
-    task replaces the held one, said in one INFO line, while a restart AUTO-MAS
-    recorded (transitional) or an earlier attempt landing late does not. Evidence is
-    archived and shipped for the record kept, as _hold_for_retry does; no
-    _mark_downtime, which is for a scheduled run (_failure_alarm)."""
+    A later failure of the same task replaces the held one; a transitional restart or
+    an earlier attempt landing late does not. Evidence is archived and shipped as in
+    _hold_for_retry; no _mark_downtime (that is for a scheduled run)."""
     held = eng._pending.get(key)
     task = rec.raw.get("hand_started")
     if held is not None and (held.raw or {}).get("hand_started") != task:
@@ -2345,10 +2264,7 @@ def _hold_hand_started(eng, rec: RunRecord, key: tuple) -> bool:
     eng._persist_pending()   # queued to disk before anything else can go wrong
     if held is not None:
         log.info("🖐 %s 压着的 %s 换成同一个手动任务后面那次失败 %s", rec.script, held.run_id, rec.run_id)
-    if rec.script == "MaaEnd":
-        eng._archive_maaend_evidence(rec)
-    elif rec.script == "OK-WW":
-        _archive_okww_evidence(eng, rec)
+    _archive_evidence(eng, rec)
     if _ship_evidence(eng, rec):
         eng._persist_pending()   # again, now with the link the final alarm carries
     log.info("🖐 %s %s 是有人在 AUTO-MAS 上手动开的（任务 %s），AUTO-MAS 接着重试；先压着，看同一任务后面那次",
@@ -2361,12 +2277,9 @@ def _release_hand_started(eng, rec: RunRecord, key: tuple) -> None:
     task's last failure still held there (_hold_hand_started; its flush waited while
     the script was running or queued, or while the robot was down) is pushed now.
 
-    That task is over - AUTO-MAS lands all of a task's records together - and the
-    paths below would otherwise replace it (_hold_for_retry, the update-restart
-    hold) or move it to the self-heal path (_handle_success -> _retry_healed) on the
-    strength of a run that is not its task: its alarm would never go out. The other
-    way round, a person's record landing on a held shift failure, is
-    _hold_hand_started's False."""
+    That task is over (AUTO-MAS lands a task's records together); otherwise the paths
+    below would replace it or heal it on a run that is not its task, and its alarm
+    would never go out."""
     held = eng._pending.get(key)
     if held is not None and held is not rec and (held.raw or {}).get("hand_started"):
         title, body = _failure_alarm(eng, held, texts.HAND_STARTED_NOTE, held=True)
@@ -2391,26 +2304,15 @@ No _mark_downtime here: the mark (⏸, mark_pending, the relay's re-run) is for
     update-day MAA failure is pushed saying the evening shift runs it again; a held
     `rec` got its mark when it was held.
     """
-    if not held and rec.script == "MaaEnd":
-        eng._archive_maaend_evidence(rec)
-    elif not held and rec.script == "OK-WW":
-        _archive_okww_evidence(eng, rec)
+    if not held:
+        _archive_evidence(eng, rec)
     ev = _evidence_note(eng, rec)      # ships the bundle first when the record has none
     title, body = core.format_failure(rec, _diagnosis(eng, rec))
     body = note + "\n" + body + (f"\n{ev}" if ev else "")
     # The 「像没进游戏」 shape with no official notice behind it: said here as
     # pushes._push_unresolved says it on the held final alarm, since
     # _confirm_unreachable logs it at INFO only (review of s7 #5).
-    raw = rec.raw or {}
-    if raw.get("maaend_unreachable_shape") and not raw.get("maaend_unreachable"):
-        body += "\n" + (texts.UNREACHABLE_UNREAD_NOTE if raw.get("maaend_unreachable_unread")
-                        else texts.UNREACHABLE_SHAPE_NOTE)
-    return title, body
-
-
-def _handle(eng, rec: RunRecord) -> None:
-    """Book one run record."""
-    _book(eng, rec)
+    return title, body + _unreachable_note(rec.raw or {})
 
 
 def _book_own_run(eng, rec: RunRecord) -> None:
@@ -2524,15 +2426,10 @@ def _book(eng, rec: RunRecord) -> None:
                  rec.run_id, rec.raw["maaend_update_restart"])
         return
     if rec.transitional:
-        # An attempt AUTO-MAS recorded as a restart (collector._TRANSITIONAL: a game
-        # update, an emulator that did not start, a stub with no log) and retried at
-        # once. Nothing is pushed at this moment: the attempts after it decide. It is
-        # held like a failure - unless an earlier failure of the same script is held
-        # already, which stays (it is the one a later success heals or the final
-        # alarm names). A later success moves the held record to the self-heal path
+        # An attempt AUTO-MAS recorded as a restart (collector._TRANSITIONAL) and retried
+        # at once: nothing is pushed now, the attempts after it decide (_hold_restart).
         # 后续成功记录到达后由 _retry_healed 结算（正常更新重启记 INFO，真实业务失败直推企微群，绝不进日报）。
-        # failure replaces it and is alarmed on as usual; no later attempt at all,
-        # and the final alarm names this one (_flush_pending).
+        # No later attempt at all: the final alarm names this one (_flush_pending).
         _hold_restart(eng, rec, key)
         return
 
@@ -2543,17 +2440,13 @@ def _book(eng, rec: RunRecord) -> None:
         app_log = _maa_app_log(eng.cfg.maa_dir, rec.started, until) or ""
         short = outcome.maa_sanity_short(app_log)
         if short:
-            rec.raw["maa_sanity_short"] = short
             # The ledger line was written above, before this was known: put it
             # there too, or the daily report (core.episode_kinds 「nosanity」) reads
             # the run as a plain failure.
-            _mark_raw_on_ledger(eng, rec, "maa_sanity_short", short)
             # AUTO-MAS booked it as failed: the group hears of it, every such run, with
             # the two numbers. Not held and no make-up: a second run would meet the
             # same sanity.
-            errs = _push_now(eng, day, "理智", rec.run_id, texts.MAA_SANITY_SHORT,
-                             texts.maa_sanity_short_body(short["have"], short["cost"],
-                                                         rec.started.astimezone(SERVER_TZ).strftime("%H:%M")))
+            errs = _push_sanity_short(eng, rec, short)
             log.info("🟡 MAA 理智不够（%s/%s），没打，%s", short["have"], short["cost"],
                      "没推出去，下一轮再推" if errs else "已报群")
             return
@@ -2576,6 +2469,9 @@ def _book(eng, rec: RunRecord) -> None:
     # Every other failure - a MaaEnd round that failed on 自动采集 / 应急理智加强剂
     # alone included - is held, made up and alarmed on.
     _hold_for_retry(eng, rec, key)
+
+
+_handle = _book   # Book one run record (Engine._handle).
 
 
 def _job(rec: RunRecord) -> dict:
@@ -2629,9 +2525,7 @@ def _flush_pending(eng) -> None:
             title, body = _failure_alarm(eng, rec, texts.HAND_STARTED_NOTE, held=True)
             if not send(eng, run_day(rec), "手动", rec.run_id, title, body):
                 continue
-            eng._pending.pop((rec.script, rec.user), None)
-            eng._persist_pending()
-            eng.log_tails.pop(rec.run_id, None)
+            _forget_held(eng, rec)
             log.info("🖐 %s %s 是有人在 AUTO-MAS 上手动开的（任务 %s），同一任务里没有后来跑成的，已报群",
                      rec.script, rec.run_id, rec.raw.get("hand_started"))
             continue
@@ -2656,9 +2550,7 @@ def _flush_pending(eng) -> None:
             if errs := eng.notifier.send(texts.cant_enter(rec.script), body, alert=True):
                 log.error("进不了游戏的告警推送出错，保留待重发：%s", "；".join(errs))
                 continue  # if it cannot be sent, come back next tick
-            eng._pending.pop((rec.script, rec.user), None)
-            eng._persist_pending()
-            eng.log_tails.pop(rec.run_id, None)
+            _forget_held(eng, rec)
             log.info("⏸ %s 进不了游戏（尝试 %d 次），已报群", rec.script, attempts)
             continue
         if rec.script in ("MAA", "MaaEnd"):
@@ -2674,9 +2566,7 @@ def _flush_pending(eng) -> None:
             if verdict == WAIT:
                 continue
             if verdict == PASSED:
-                eng._pending.pop((rec.script, rec.user), None)
-                eng._persist_pending()
-                eng.log_tails.pop(rec.run_id, None)
+                _forget_held(eng, rec)
                 if _is_restart_transition(eng, rec, day):
                     log.info("↪️ %s 更新/中途重启后补跑走通（%s）", rec.script, rec.run_id)
                     continue
@@ -2694,9 +2584,7 @@ def _flush_pending(eng) -> None:
                 continue
             if not _push_unresolved(eng, rec, phrase, attempts):
                 continue  # still on disk, retry next tick
-            eng._pending.pop((rec.script, rec.user), None)
-            eng._persist_pending()
-            eng.log_tails.pop(rec.run_id, None)
+            _forget_held(eng, rec)
             log.info("❌ %s 没处理好，已进群（%s；尝试 %d 次）", rec.script, phrase, attempts)
             continue
         # Every final failure is pushed, the same step failing again the same day
@@ -2704,8 +2592,7 @@ def _flush_pending(eng) -> None:
         note = _evidence_note(eng, rec)
         title, body = core.format_failure(rec, _diagnosis(eng, rec))
         body = texts.failed_body_head(attempts) + _restart_note(rec) + body + (f"\n{note}" if note else "")
-        errors = eng.notifier.send(title, body, alert=True)
-        if errors:
+        if errors := eng.notifier.send(title, body, alert=True):
             log.error("告警推送出错，保留待重发: %s", "；".join(errors))
             continue  # still on disk, retry next tick
         eng._pending.pop((rec.script, rec.user), None)
@@ -2713,4 +2600,6 @@ def _flush_pending(eng) -> None:
         log.info("❌ %s 最终失败，告警已推送（尝试 %d 次）", rec.script, attempts)
 
 
+# This module's public names plus every name re-exported from the modules above
+# (callers and tests say handle.<name>); pyflakes and ruff count a listed name as used.
 __all__ = ['MAAEND_NOTHING_TO_RUN', 'MAAEND_NOTHING_TO_RUN_LOG', 'SAME_ROUND', 'SHOT_AFTER_S', 'SHOT_BEFORE_S', 'UNVERIFIED_KIND', '_MAA_LOG_TAIL', '_MAA_TS', '_UNVERIFIED_WHY', '_alert_key', '_already_alerted', '_drop_alarms_for_manual', '_judged', '_maaend_app_log', '_maaend_new_shots', '_maintenance_today', '_mark_alerted', '_mark_no_self_exit', '_okww_master_config', '_okww_nest_expected', '_state_relative', '_verify_outcome', 'backfill_manual_stops', 'log']

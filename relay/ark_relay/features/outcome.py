@@ -147,9 +147,8 @@ def ts_pairs(text: str) -> list[tuple[str, str]]:
     pairs = []
     for msg in root.iter("message"):
         src, tr = msg.find("source"), msg.find("translation")
-        if src is None or tr is None or not (src.text or "") or not (tr.text or ""):
-            continue
-        if tr.get("type") in ("unfinished", "obsolete", "vanished"):
+        if (src is None or tr is None or not (src.text or "") or not (tr.text or "")
+                or tr.get("type") in ("unfinished", "obsolete", "vanished")):
             continue
         pairs.append((src.text, tr.text))
     return pairs
@@ -449,8 +448,8 @@ def check_round(eng, rec) -> "list[tuple[str, int]]":
     entries in gamelog_errors.txt log INFO only (never written to the daily report);
     `not-a-fault` entries: nothing. Returns what was unregistered.
     Never raises: a log that cannot be read is said (a WARNING), never taken as clean."""
-    from ark_relay.core import statestore as techlog, texts  # noqa: PLC0415
-    from ark_relay.core.config import GAME_ZH  # noqa: PLC0415
+    from ark_relay.core import statestore as techlog  # noqa: PLC0415
+    from ark_relay.core.config import GAME_ZH, SERVER_TZ  # noqa: PLC0415
     from ark_relay.features import errwatch  # noqa: PLC0415
     script = getattr(rec, "script", "")
     if script not in _MARK or not getattr(rec, "log_path", None):
@@ -469,9 +468,7 @@ def check_round(eng, rec) -> "list[tuple[str, int]]":
     found = unregistered(script, text)
     if not found:
         return []
-    from datetime import datetime  # noqa: PLC0415
-    from ark_relay.core.config import SERVER_TZ  # noqa: PLC0415
-    game = GAME_ZH.get(script, script)
+    game =GAME_ZH.get(script, script)
     started = getattr(rec, "started", None)
     at = started.strftime("%H:%M") if started else ""
     day = (started or datetime.now(tz=SERVER_TZ)).strftime("%Y-%m-%d")
@@ -518,21 +515,20 @@ _OKWW_STATUS_PREFIX = (
     ("梦魇巢穴无法到达，跳过本次：", "nightmare nest unreachable, skip this run: "),
     ("首领传送准备结果：", "teleport_to_boss prepared as "),
 )
-_OKWW_STATUS_EXACT = (
-    ("每日任务已完成", "Daily Task Completed"),
-    ("每周乐园任务已完成", "weekly garden already completed"),
-    ("乐园任务完成, 已达到上限", "Garden task completed; limit reached"),
-    ("重新传送后行走搜索声骸成功", "farm echo walk find true after re-teleport"),
-    ("行走搜索声骸成功", "farm echo walk find true"),
-    ("梦魇巢穴：拾取后检测到战斗", "nightmare nest: combat detected after pick"),
-    ("战斗中已吸收声骸，跳过搜索。", "Captured echo during combat, skipping search."),
-    ("战斗中已吸收声骸", "Captured echo during combat"),
-    ("已打开残象探寻", "opened gray_book_boss"),
-    ("开始走向奖励", "start walk_to_treasure"),
-    ("体力已用尽", "used all stamina"),
-    ("体力不足", "not enough stamina"),
-)
-_OKWW_STATUS_EXACT_MAP = dict(_OKWW_STATUS_EXACT)
+_OKWW_STATUS_EXACT_MAP = {
+    "每日任务已完成": "Daily Task Completed",
+    "每周乐园任务已完成": "weekly garden already completed",
+    "乐园任务完成, 已达到上限": "Garden task completed; limit reached",
+    "重新传送后行走搜索声骸成功": "farm echo walk find true after re-teleport",
+    "行走搜索声骸成功": "farm echo walk find true",
+    "梦魇巢穴：拾取后检测到战斗": "nightmare nest: combat detected after pick",
+    "战斗中已吸收声骸，跳过搜索。": "Captured echo during combat, skipping search.",
+    "战斗中已吸收声骸": "Captured echo during combat",
+    "已打开残象探寻": "opened gray_book_boss",
+    "开始走向奖励": "start walk_to_treasure",
+    "体力已用尽": "used all stamina",
+    "体力不足": "not enough stamina",
+}
 
 # 上游报错文案中英对照表（仅用于把中文报错名统一成规范英文报错名，绝不含任何完成/进度洗绿词）
 _OKWW_ERROR_ZH_TO_EN = (
@@ -549,9 +545,6 @@ _OKWW_ERROR_ZH_TO_EN = (
     ("未连接，请选择正确的游戏窗口。", " is not connected, please select the game window."),
     ("当前游戏或模拟器不支持选择的截图方式!", "Selected capture method is not supported by the game or your system!"),
 )
-
-# 合并总表（保留模块级符号供外部检索；已修复原第 443 行「乐园任务完成」反向条目）
-_OKWW_ZH_TO_EN = _OKWW_STATUS_PREFIX + _OKWW_STATUS_EXACT + _OKWW_ERROR_ZH_TO_EN
 
 # 标准 OK-WW 日志行：<ts> <LEVEL> <thread> [<logger>:]<msg>（兼容测试中省略 <logger>: 的形式）
 _OKWW_STRUCT_LINE = re.compile(
@@ -686,8 +679,7 @@ def _normalize_okww_line(line: str, cur_level: "str | None" = None) -> "tuple[st
         return line, next_level
     if struct_m is not None:
         prefix = struct_m.group(1) + struct_m.group(2) + struct_m.group(3)
-        level = struct_m.group(2)
-        msg = struct_m.group(4)
+        level, msg = struct_m.group(2), struct_m.group(4)
         if level in ("INFO", "DEBUG") and is_info_like:
             new_msg = _normalize_status_msg(msg)
         elif level not in ("INFO", "DEBUG") and not _OCR_RAW_LINE.search(msg):
@@ -721,24 +713,17 @@ def normalize_okww_log(text: str) -> str:
     if not _HAN.search(text):
         return text
     out: list[str] = []
-    changed = False
     cur_level: str | None = None
     for line in text.splitlines(keepends=True):
         new_line, cur_level = _normalize_okww_line(line, cur_level)
-        if new_line != line:
-            changed = True
         out.append(new_line)
-    return "".join(out) if changed else text
+    new = "".join(out)
+    return new if new != text else text
 
 
-# Lines that mean a nest fight happened. Opening the book, teleporting and reading
-# the list (「Box(已击败残象：0/48) is not complete」) do not count. Only the nest
-# task's own lines: upstream v3.7.4 never logs click_team_challenge or
-# wait_in_team_and_world (BaseWWTask.py:678-683, :1115-1117 have no log call), and
-# 「echo captured」 is only a reason stored without a log line (NightmareNestTask.py:74,
-# CombatCheck.py:58-61). Those words appeared only in traceback frames of other
-# tasks' errors (tests/fixtures/m6-okww/0921-weekly.log:27-28), which booked an
-# unreachable nest as fought.
+# Lines that mean a nest fight happened (opening the book, teleporting and reading the
+# list do not count). Only the nest task's own lines: other words showed up only in other
+# tasks' traceback frames (tests/fixtures/m6-okww/0921-weekly.log:27-28) and booked an unreachable nest as fought.
 _NEST_ENGAGED = re.compile(r"NightmareNestTask:(enter combat|farm echo walk|nightmare nest: combat detected)")
 # Printed by our patch when every chosen nest is at its cap (a normal skip).
 _NEST_ALL_FULL = "指定点位都已打满，跳过"
@@ -771,11 +756,9 @@ _NEST_COUNT_UNREAD = "指定点位的名字读到了，计数没读到"
 _NEST_ADAPTED = "只刷指定点位的过滤是按 OK-WW 新版适配装上的"
 # Marker that DailyTask finished (printed by upstream itself).
 _DAILY_DONE = "Daily Task Completed"
-# Stamina is farmed by TacetTask, ForgeryTask or SimulationTask (upstream v3.7.4
-# DailyTask.py:117-128; the last two are DomainTask subclasses, and the log prefix is
-# the instance's class). Only their own lines count: 「enter combat」 is CombatCheck.py:181
-# and 「start walk_to_treasure」 BaseWWTask.py:606, logged by every fighting task, and
-# the weekly boss and the nest run before stamina farming.
+# Stamina is farmed by TacetTask, ForgeryTask or SimulationTask (upstream DailyTask.py:117-128).
+# Only their own lines count: 「enter combat」 / 「start walk_to_treasure」 are logged by every
+# fighting task, and the weekly boss and the nest run before stamina farming.
 _STAMINA_TASK = r"(?:TacetTask|ForgeryTask|SimulationTask):"
 # A stamina fight happened.
 _STAMINA_SPENT = re.compile(_STAMINA_TASK + r"(?:enter combat|start walk_to_treasure)")
@@ -788,11 +771,9 @@ _BOSS_SHORT = re.compile(_STAMINA_TASK + r"强敌领奖：体力 -?\d+ \+ 备用
 # Three revives and upstream stops farming and returns quietly: TacetTask.py:79,
 # DomainTask.py:73 (FarmEchoTask's own 「farm 4c: …」 is not stamina farming).
 _STAMINA_DIED = re.compile(_STAMINA_TASK + r"farm_(?:tacet|domain): exceeded recovery retries \((\d+)\)")
-# A stamina reading. Our get_stamina override logs 「…按没读到处理（-1）…」 and returns -1
-# when 数/数 could not be read (okww_files/parts/stamina_daily.py.txt _read_stamina);
-# upstream then compares -1 with one run's cost and says 「used all stamina」 /
-# 「not enough stamina」 though nothing was read (TacetTask.py:61-66, DomainTask.py:61-63).
-# A real reading is logged by info_set (BaseWWTask.py:422; -1 does not match).
+# A stamina reading. Our get_stamina override logs 「…按没读到处理（-1）…」 and returns -1 when it
+# could not read, and upstream then says 「used all stamina」 though nothing was read
+# (TacetTask.py:61-66). A real reading is logged by info_set (-1 does not match).
 _STAMINA_READ = re.compile(_STAMINA_TASK + r"(?:[^\n]*(按没读到处理（-1）)|info_set current_stamina \d)")
 STAMINA_UNREAD_SAY = "体力读不出来，没刷"
 # The 「不刷体力」 flag file was there: the overlay's farm hook logs this line and
@@ -816,14 +797,11 @@ _DAILY_PROGRESS = re.compile(r"DailyTask:info_set current daily progress (\d+)")
 # claim_daily_after_farm).
 _LEFTOVER_FARM = re.compile(r"DailyTask:(上游这趟不刷体力（[^）\n]*）)")
 _LEFTOVER_FAILED = re.compile(r"DailyTask:补刷体力出错，照常领日常奖励: ([^\n]*)")
-# The overlay's line when a failed step had the game's 「连接已断开｜账号在别处登录」 notice on
-# screen (okww_files/parts/common.py.txt KICKED_LINE): the account was logged in somewhere
-# else and the game went off the server, so the reason is that, not the step's own error
-# (11-20 11:03: 「按 F2 打不开图鉴——先核对键位」 was said for it).
+# The overlay's line when a failed step had the game's 「账号在别处登录」 notice on screen
+# (okww_files/parts/common.py.txt KICKED_LINE): that is the reason, not the step's own error.
 KICKED_LINE = "鸣潮账号在别处登录，游戏被顶下线："
 KICKED_SAY = "这个号在别处登录了，游戏被顶下线"
-# How long before the error it explains a KICKED_LINE may be: 13 s on 11-20 (the farm's kick at
-# 11:03:44, the book's error at 11:03:57); the claim can wait out ensure_main (180 s) and the book.
+# How long before the error it explains a KICKED_LINE may be (the claim can wait out ensure_main's 180 s).
 KICKED_WINDOW_S = 300
 # Where one OK-WW run ends and the next begins: a KICKED_LINE before either explains nothing after it.
 _RUN_BOUNDS = ("Daily Task Completed", " MainThread ok:pyappify ")
@@ -880,11 +858,9 @@ _ADDITIONAL_FAILED = re.compile(r"附加任务出错[^:：\n]*[:：][ \t]*(.*)")
 _TRACEBACK_TAIL = re.compile(r"\s*Traceback \(most recent call last\):.*$")
 
 
-# An OK-WW log also holds other loggers' lines (pyappify-update prints its whole
-# changelog after an update; MainThread, ok.core.start_controller, RefreshAdb), which
-# can contain the words the checks look for. The run checks read only the task
-# executor's lines: 「YYYY-MM-DD HH:MM:SS,mmm LEVEL TaskExecutor msg」. A bare
-# 「TaskName:msg」 line (no timestamp, no level) is kept too; the tests use that form.
+# An OK-WW log also holds other loggers' lines (e.g. pyappify's changelog) with the words the
+# checks look for, so the run checks read only TaskExecutor's lines; a bare 「TaskName:msg」
+# line (no timestamp, no level, the tests' form) is kept too.
 _OKWW_LINE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3} \w+ (\S+)")
 
 
@@ -949,12 +925,9 @@ WEEKLY_GO_CLAIM = "周本领奖：打完了，去结晶按 F"
 def weekly_incomplete_reason(text: str, c: "dict | None" = None) -> str:
     """Why a weekly-boss run that confirmed >=1 claim still silently dropped a reward; '' when ok.
 
-    Unverified claims (attempted > verified) are never excused by WEEKLY_SHORT or _WEEKLY_FAILED:
-    a later waveplate shortage does not verify an earlier unconfirmed click. The remaining
-    silent-drop heuristics apply only when verified > 0 and neither WEEKLY_SHORT nor _WEEKLY_FAILED
-    fired, so verified==0 diagnostics and explicit _stop / shortage reasons keep full specificity.
-    Catches the 2026-11-23 pattern where lap 3 pressed F on an echo, exited silently with 1/3 left,
-    and Tacet then burned 120 waveplates while the run still reported 「已完成」.
+    Unverified claims are never excused by a later shortage or failed mark. The other
+    silent-drop heuristics apply only when neither WEEKLY_SHORT nor _WEEKLY_FAILED fired,
+    so explicit reasons keep their own wording (2026-11-23: a lap exited silently with 1/3 left).
     """
     t = _task_lines(text)
     if c is None:
@@ -1398,8 +1371,7 @@ def okww_checks(text: str, *, expect_nest: bool, expect_daily: bool = True,
         elif incomplete:
             out.append(Check("周本领到了奖励", False, incomplete))
         elif c["attempted"]:
-            out.append(Check("周本领到了奖励", False,
-                             weekly_unverified(c)))
+            out.append(Check("周本领到了奖励", False, weekly_unverified(c)))
         elif not entered:
             why = ("选了等级后没等到「开启挑战」" if re.search(r"找不到开启挑战|都没进开启挑战", text)
                    else "传送去 Boss 没成")
@@ -1449,22 +1421,14 @@ def _ended_failed_checks(text: str, out: list[Check]) -> list[Check]:
     """A failed Check for every 「这一趟按失败结束：」 or 「附加任务出错」 line that no failed
     Check in `out` already reports.
 
-    Whatever the branches above judged, a run whose log carries either line did not
-    get its work done. On 10-12 the 11:41 hand-started run (OK-WW-07-41-07) had the
-    dailies already done and a weekly stop, okww_checks returned after the dailies
-    item, and the run was booked silently (relay log 11:49:23). This catch-all does
-    not depend on any branch reaching its own check. A reason already in a failed
-    Check's detail (the weekly block quotes the failed mark; the additional-task line
-    repeats the same ArkStopped text) is not listed twice, and neither is a weekly-boss
-    reason (the overlay starts those with 「周本」) once the weekly block has a failed
-    item: older logs carry the failed mark after the waveplate-shortage line, which the
-    weekly block already reports as the shortage.
+    A run whose log carries either line did not get its work done, whatever the branches
+    above judged (10-12: a run with a weekly stop was booked silently). A reason already in a
+    failed Check's detail is not listed twice, nor a 「周本」 reason once the weekly block has
+    a failed item (older logs put the failed mark after the shortage line).
     """
-    found: list[tuple[str, str]] = []
-    for m in _WEEKLY_FAILED.finditer(text):
-        found.append(("这一趟按失败结束", without_screen_dump(_TRACEBACK_TAIL.sub("", m.group(1)))))
-    for m in _ADDITIONAL_FAILED.finditer(text):
-        found.append(("附加任务出错", without_screen_dump(_TRACEBACK_TAIL.sub("", m.group(1)))))
+    found = [(label, without_screen_dump(_TRACEBACK_TAIL.sub("", m.group(1))))
+             for label, rx in (("这一趟按失败结束", _WEEKLY_FAILED), ("附加任务出错", _ADDITIONAL_FAILED))
+             for m in rx.finditer(text)]
     weekly_red = any(c.label.startswith("周本") and not c.ok for c in out)
     extra: list[Check] = []
     for label, why in found:
@@ -1537,7 +1501,6 @@ def _maaend_segments(text: str):
                                 - datetime.strptime(t0.group(1), fmt)).total_seconds())
                 except ValueError:
                     logging.getLogger("ark.outcome").info("解析终末地任务耗时时间失败，耗时暂记为 0", exc_info=True)
-                    secs = 0
             yield start[1], seg, secs
             start = None
 
@@ -1572,15 +1535,13 @@ def maaend_no_self_exit(text: str, own_log: bool = False) -> bool:
 
 
 def _maaend_cut_short(text: str) -> list[Check]:
-    """Failed checks for a round MaaEnd cut short although AUTO-MAS booked it ok (audit
-    2026-11-08 B-03): a task with more 「任务开始」 than 「任务完成/失败」, and MaaEnd's own stop
-    (「任务开始: 停止任务」, __SceneCheckAbortPipeline PostStopping the chain, 2026-10-08
-    10:34:16) before the round's closing task with fewer tasks finished than it was given.
+    """Failed checks for a round MaaEnd cut short although AUTO-MAS booked it ok: a task with
+    more 「任务开始」 than 「任务完成/失败」, and MaaEnd's own stop (「任务开始: 停止任务」) before
+    the round's closing task with fewer tasks finished than it was given.
 
-    The stop alone is not enough: MXU prints it whenever the chain is stopped, also when
-    AUTO-MAS stops a MaaEnd that finished everything and sat (collector_maaend
-    _maaend_round_closed). Without the scheduled count (MaaEnd's own log missing) a stop
-    before the closing task counts."""
+    The stop alone is not enough: MXU prints it also when AUTO-MAS stops a MaaEnd that
+    finished everything (collector_maaend._maaend_round_closed). Without the scheduled count
+    a stop before the closing task counts."""
     stop = collector_maaend._END_STOP_MARK
     starts = [collector_maaend._strip_emoji(n) for n in re.findall(r"任务开始[:：]\s*(\S.+?)\s*$", text, re.M)]
     ends = [collector_maaend._strip_emoji(n) for n in re.findall(r"任务(?:完成|失败)[:：]\s*(\S.+?)\s*$", text, re.M)]
@@ -1630,33 +1591,23 @@ def maaend_checks(text: str, on_error_names: list[str], own_log: bool = False,
                 out.append(Check(f"{key} 真的{what}", False,
                                  f"{key} {secs} 秒就报「任务完成」，日志里没有{what}的痕迹"))
 
-    # A route that hit 「战斗中无法使用」 at a relay device walked on and gathered
-    # nothing (collector_maaend.blocked_routes; ledger #29). Its picture used to land in
-    # 「出错截图 N 张（已重试恢复）」 below - a false green. It is booked by route and
-    # handed to collect_retry, which re-runs it before power-off: not a failed Check,
-    # so nothing goes to the group now; the retry's outcome decides that.
+    # A route that hit 「战斗中无法使用」 gathered nothing (collector_maaend.blocked_routes): booked
+    # as RETRY for collect_retry before power-off, not a failed Check; the retry decides the group alarm.
     blocked = collector_maaend.blocked_routes(text, on_error_names, maaend_dir=maaend_dir)
     for label, pics in blocked.items():
         out.append(Check(texts.collect_blocked_check(label), True, "出错截图：" + "、".join(pics[:3]),
                          kind=RETRY))
     # Only a finished run drops those pictures from the count below (they would read
-    # "recovered by retry"). A run that did not finish keeps every picture in its failed
-    # stuck-UI line - the reader needs the names to see where it stopped - while the
-    # route stays booked once, by the RETRY check above, and the run as unfinished by
-    # the run-finished check.
+    # "recovered by retry"); an unfinished run keeps every name in its failed stuck-UI line.
     used = {n for pics in blocked.values() for n in pics}
     all_names = on_error_names
     on_error_names = [n for n in on_error_names if n not in used]
 
     stuck = [n for n in on_error_names if _MAAEND_STUCK.search(n)]
     if stuck:
-        out.append(Check("界面没卡住", False,
-                         f"万能跳转失败 {len(stuck)} 次，存了截图："
-                         + "、".join(stuck[:3])))
+        out.append(Check("界面没卡住", False, f"万能跳转失败 {len(stuck)} 次，存了截图：" + "、".join(stuck[:3])))
     elif all_names and not done:
-        out.append(Check("界面没卡住", False,
-                         f"有 {len(all_names)} 张出错截图："
-                         + "、".join(all_names[:3])))
+        out.append(Check("界面没卡住", False, f"有 {len(all_names)} 张出错截图：" + "、".join(all_names[:3])))
     elif on_error_names:
         out.append(Check(f"出错截图 {len(on_error_names)} 张（已重试恢复）", True))
     else:
@@ -1737,27 +1688,17 @@ def maa_checks(text: str, *, raw: dict | None = None, expect_fight: bool | None 
                      "" if not bad else "、".join(sorted(set(bad)))))
     if raw is not None and not raw.get("annihilation"):
         rejected_str = str(raw.get("maa_config_rejected") or "").strip()
-        should_fight = (expect_fight is True) or (
-            expect_fight is None and (
-                (started.get("Fight", 0) > 0 and "fight_count" in raw)
-                or ("关卡计划内没有当日开放的关卡" in rejected_str)
-            )
-        )
+        should_fight = (expect_fight is True) or (expect_fight is None and (
+            (started.get("Fight", 0) > 0 and "fight_count" in raw) or "关卡计划内没有当日开放的关卡" in rejected_str))
         if should_fight:
-            fought = bool(
-                raw.get("sanity_spent")
-                or raw.get("fight_count")
-                or raw.get("stages")
-                or raw.get("run_times")
-            )
-            if fought:
+            if any(raw.get(k) for k in ("sanity_spent", "fight_count", "stages", "run_times")):
                 out.append(Check("理智作战实际刷了关", True, ""))
             elif raw.get("maa_sanity_short") or maa_sanity_short(text):
                 pass
             else:
                 stage_note = f"（当前设的关卡是 {stage}）" if stage else ""
-                if rejected := str(raw.get("maa_config_rejected") or "").strip():
-                    detail = f"理智作战未刷任何关卡（{rejected}）"
+                if rejected_str:
+                    detail = f"理智作战未刷任何关卡（{rejected_str}）"
                 elif "Fight" not in started:
                     detail = f"理智作战开关开着{stage_note}，但这一轮没有执行理智作战任务、消耗 0 理智"
                 else:
@@ -2073,13 +2014,6 @@ _EVENT_GAP_SECONDS = 2.0
 _HEAD_TS = re.compile(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),(\d{1,6})")
 
 
-def _head_time(text: str, m: re.Match) -> "float | None":
-    """The timestamp (seconds) at the start of the line holding traceback header `m`."""
-    line = text.rfind("\n", 0, m.start()) + 1
-    t = _HEAD_TS.match(text, line)
-    return _ts(t.group(1), t.group(2)) if t else None
-
-
 def _last_event(text: str, heads: list) -> list:
     """The traceback headers of the last event: walking back from the last header,
     each one within _EVENT_GAP_SECONDS of the next.
@@ -2087,7 +2021,7 @@ def _last_event(text: str, heads: list) -> list:
     cluster = [heads[-1]]
     for m in reversed(heads[:-1]):
         nxt = cluster[0]
-        a, b = _head_time(text, m), _head_time(text, nxt)
+        a, b = _pos_time(text, m.start()), _pos_time(text, nxt.start())
         near = (b - a <= _EVENT_GAP_SECONDS) if a is not None and b is not None \
             else nxt.start() - m.start() < 6000
         if not near:
@@ -2302,11 +2236,8 @@ def _client_change(log_path: Path, text: str) -> "tuple[str, list[str]]":
     scanned = 0
 
     # 优先扫描关键更新目录（Win64 含 AntiCheatExpert，Paks 含资源热更包），再补扫 Client 根层
-    scan_roots: list[tuple[Path, bool]] = []
-    for rel_sub in (Path("Binaries") / "Win64", Path("Content") / "Paks"):
-        sub = client_dir / rel_sub
-        if sub.is_dir():
-            scan_roots.append((sub, True))
+    scan_roots: list[tuple[Path, bool]] = [
+        (sub, True) for sub in (client_dir / "Binaries" / "Win64", client_dir / "Content" / "Paks") if sub.is_dir()]
     scan_roots.append((client_dir, False))
 
     seen_files: set[str] = set()
@@ -2621,12 +2552,8 @@ def _okww_steps_split(text: str, entries: int) -> "tuple[list[str], list[str]]":
             steps.append("周本（已完成，本周已领满）")
         elif claims:
             remain = weeklyboss.left_after_claims(t)
-            if remain is None:
-                where = "本周剩余次数没读到"
-            elif remain == 0:
-                where = "本周已领满"
-            else:
-                where = f"本周还剩 {remain} 次"
+            where = ("本周剩余次数没读到" if remain is None else "本周已领满" if remain == 0
+                     else f"本周还剩 {remain} 次")
             extra = f"；另有{unverified}" if unverified else ""
             if short:
                 extra += "；剩下的奖励没领：结晶波片不足"

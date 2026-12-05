@@ -2,47 +2,45 @@
 from __future__ import annotations
 
 # ruff: noqa: PLC0415
+import io
+import json
+import logging
 import sys
 import time
-from pathlib import Path
+import zipfile
+from pathlib import Path, PureWindowsPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _parts import check, fails, fx_dir, require, run_parts, tmpdir
 
 _SHARED = (check, fails, fx_dir, require, tmpdir)
+RELAY = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(RELAY))      # every part imports ark_relay from here (run_parts keeps it)
+_OK = {"ok": True, "log": [], "ocr": [], "clicked": []}
+PNG = b"\x89PNG fake"
 
 
-class _NoSleep:
-    """重试之间的等待与测试无关，跳过它；单调时钟保持真的，预算判断还要用。"""
+def _agent(result=None, png=None, x2=False, calls=None, tag=None):
+    """A fake interactive desktop session doing what agent.ps1 does: reads the request
+    (kept in .seen; (tag, exe name, request) also go to `calls`), drops `png` (and its
+    -x2 OCR copy) where the request's shot points, writes `result` as the answer."""
+    seen = []
 
-    monotonic = staticmethod(time.monotonic)
-
-    @staticmethod
-    def sleep(_seconds):
-        return None
-
-
-def _net_class(su):
-    """The fake network class for one part's own copy of the selfupdate module `su`."""
-
-    class Net:
-        """假网络。doors: {域名: {文件相对路径: bytes}}；没有的键就是这扇门取不到。"""
-
-        def __init__(self, doors):
-            self.doors = doors
-            self.tried = []
-
-        def get(self, url, timeout=20):
-            host = su._netloc(url)
-            rel = url.split("/relay/", 1)[-1]
-            self.tried.append((host, rel))
-            return self.doors.get(host, {}).get(rel)
-
-        @property
-        def hosts(self):
-            return [h for h, _ in self.tried]
-
-    return Net
+    def spawn(exe, cwd, args=()):
+        r = json.loads(Path(args[-2]).read_text(encoding="utf-8"))
+        seen.append(r)
+        if calls is not None:
+            calls.append((tag, PureWindowsPath(exe).name, r))
+        if png and r.get("shot"):
+            shot = Path(r["shot"])
+            shot.write_bytes(png)
+            if x2:
+                shot.with_name(shot.stem + "-x2.png").write_bytes(png)
+        Path(args[-1]).write_text(json.dumps(_OK if result is None else result, ensure_ascii=False),
+                                  encoding="utf-8")
+        return True
+    spawn.seen = seen
+    return spawn
 
 
 def _workdir(StateStore, files, code_version=""):
@@ -58,109 +56,106 @@ def _workdir(StateStore, files, code_version=""):
     return root
 
 
+def _bundle(files: dict) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for rel, body in files.items():
+            z.writestr(rel, body)
+    return buf.getvalue()
+
+
+def _objs(man: dict, bodies: dict) -> dict:
+    """What COS holds for one release: latest.json, the manifest, the bundle of `bodies`."""
+    ver = int(man.get("version") or 0)
+    return {"latest.json": json.dumps({"version": ver}).encode(),
+            f"{ver}/manifest.json": json.dumps(man).encode(),
+            f"{ver}/bundle.zip": _bundle(bodies)}
+
+
+def _serve(su, objs):
+    """selfupdate reads from a fake COS holding `objs` (None: no COS configured); keys read go to .got."""
+    from _fakes import FakeCos
+    cos = FakeCos(objs) if objs is not None else None
+    su._cos = lambda: cos
+    su._cos_get = lambda c, key, timeout=20: (c.got.append(key), c.objects.get(key))[1]
+    return cos
+
+
 def _part_desktop_focus():
     """Desktop focus and short-word matching. No Windows here: the spawn is faked to
 write the result JSON the way agent.ps1 does.
     """
-    import json
-
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from _fakes import Grab
     from ark_relay.core import desktop as dk
     from ark_relay.core.desktop import Desktop, Line, Screen
-
 
     OTHER_WINDOW = [{"text": "版本更新公告", "x": 10, "y": 10, "w": 100, "h": 20},
                     {"text": "已是最新版本", "x": 10, "y": 40, "w": 100, "h": 20},
                     {"text": "开始游戏", "x": 10, "y": 70, "w": 100, "h": 20}]
+    desk = lambda sp: Desktop(tmpdir() / "state", spawn=sp, timeout=5)  # noqa: E731
 
-
-    def agent(result):
-        """A fake interactive session answering every request with `result`."""
-        seen = []
-
-        def spawn(exe, cwd, args):
-            req, res = Path(args[-2]), Path(args[-1])
-            seen.append(json.loads(req.read_text(encoding="utf-8")))
-            res.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
-            return True
-        spawn.seen = seen
-        return spawn
-
-
-    print("[focus 窗口没找到（结果里 focus_missing）：读屏给空屏、标记 focus_missing，截图路径照留]")
-    sp = agent({"ok": True, "focus_missing": True, "clicked": [], "ocr": OTHER_WINDOW,
-                "log": ["focus: 没有 Games 的窗口", "ocr 3 行（窗口增强 0 行）"]})
-    scr = Desktop(tmpdir() / "state", spawn=sp, timeout=5).read(focus="Games")
-    check("请求带了 focus", sp.seen[0]["focus"], "Games")
-    check("focus_missing", getattr(scr, "focus_missing", False), True)
-    check("别的窗口的字不算数", [ln.text for ln in scr.lines], [])
-    check("「开始游戏」读不到", scr.has("开始游戏"), False)
-    check("截图路径照留", scr.shot is not None and scr.shot.name.startswith("shot-"), True)
-
-    print("\n[只有日志行「focus: 没有 …」（旧版 agent.ps1 没有 focus_missing 字段）：同样当没找到]")
-    sp = agent({"ok": True, "clicked": [], "ocr": OTHER_WINDOW,
-                "log": ["focus: 没有 title:鸣潮 的窗口", "ocr 3 行（窗口增强 0 行）"]})
-    scr = Desktop(tmpdir() / "state", spawn=sp, timeout=5).read(focus="title:鸣潮")
-    check("focus_missing", getattr(scr, "focus_missing", False), True)
-    check("别的窗口的字不算数", [ln.text for ln in scr.lines], [])
-
-    print("\n[找到了窗口：行原样回来，focus_missing 为 False]")
-    sp = agent({"ok": True, "clicked": [], "ocr": OTHER_WINDOW[2:],
-                "log": ["focus: Games 「Hypergryph Launcher」", "ocr 1 行（窗口增强 0 行）"]})
-    scr = Desktop(tmpdir() / "state", spawn=sp, timeout=5).read(focus="Games")
-    check("focus_missing", getattr(scr, "focus_missing", None), False)
-    check("行", [ln.text for ln in scr.lines], ["开始游戏"])
+    for title, res, focus, missing, lines in (
+            ("focus 窗口没找到（结果里 focus_missing）：读屏给空屏、标记 focus_missing，截图路径照留",
+             {"ok": True, "focus_missing": True, "clicked": [], "ocr": OTHER_WINDOW,
+              "log": ["focus: 没有 Games 的窗口", "ocr 3 行（窗口增强 0 行）"]}, "Games", True, []),
+            ("只有日志行「focus: 没有 …」（旧版 agent.ps1 没有 focus_missing 字段）：同样当没找到",
+             {"ok": True, "clicked": [], "ocr": OTHER_WINDOW,
+              "log": ["focus: 没有 title:鸣潮 的窗口", "ocr 3 行（窗口增强 0 行）"]}, "title:鸣潮", True, []),
+            ("找到了窗口：行原样回来，focus_missing 为 False",
+             {"ok": True, "clicked": [], "ocr": OTHER_WINDOW[2:],
+              "log": ["focus: Games 「Hypergryph Launcher」", "ocr 1 行（窗口增强 0 行）"]}, "Games", False, ["开始游戏"])):
+        print(f"\n[{title}]")
+        sp = _agent(res)
+        scr = desk(sp).read(focus=focus)
+        check("请求带了 focus", sp.seen[0]["focus"], focus)
+        check("focus_missing", getattr(scr, "focus_missing", None), missing)
+        check("行（别的窗口的字不算数）", [ln.text for ln in scr.lines], lines)
+        if missing:
+            check("「开始游戏」读不到", scr.has("开始游戏"), False)
+            check("截图路径照留", scr.shot is not None and scr.shot.name.startswith("shot-"), True)
 
     print("\n[窗口没找到时点击一律不算：click_text 返回 False，即使结果里有 clicked]")
     missing = {"ok": True, "focus_missing": True, "clicked": [[60, 80]], "ocr": OTHER_WINDOW,
                "log": ["focus: 没有 Endfield 的窗口", "click 60,80"]}
-    d = Desktop(tmpdir() / "state", spawn=agent(missing), timeout=5)
-    check("click_text 返回 False", d.click_text("确认", focus="Endfield"), False)
-    log_only = dict(missing)
-    del log_only["focus_missing"]
-    d = Desktop(tmpdir() / "state", spawn=agent(log_only), timeout=5)
-    check("只有日志行：click_text 返回 False", d.click_text("确认", focus="Endfield"), False)
+    log_only = {k: v for k, v in missing.items() if k != "focus_missing"}
     found = {"ok": True, "clicked": [[60, 80]], "ocr": [], "log": ["focus: Endfield 「Endfield」", "click 60,80"]}
-    d = Desktop(tmpdir() / "state", spawn=agent(found), timeout=5)
-    check("找到窗口：click_text 照常 True", d.click_text("确认", focus="Endfield"), True)
+    for label, res, want in (("click_text 返回 False", missing, False),
+                             ("只有日志行：click_text 返回 False", log_only, False),
+                             ("找到窗口：click_text 照常 True", found, True)):
+        check(label, desk(_agent(res)).click_text("确认", focus="Endfield"), want)
 
     print("\n[Screen 构造：focus_missing 关键字；旧的 (lines, shot) 位置参数照常]")
     try:
-        s = Screen([], Path("x.png"), focus_missing=True)
-        check("关键字构造", s.focus_missing, True)
+        check("关键字构造", Screen([], Path("x.png"), focus_missing=True).focus_missing, True)
     except TypeError as e:
         check("关键字构造", repr(e), "no TypeError")
     s = Screen([Line("开始游戏", 0, 0, 10, 10)], Path("x.png"))
     check("位置参数构造默认 False", getattr(s, "focus_missing", None), False)
 
     print("\n[桌面助手自己失败（ok 为 false）：读屏给空屏、带 error，部分行不算数]")
-    sp = agent({"ok": False, "clicked": [], "ocr": OTHER_WINDOW,
-                "log": ["focus: Games 「Hypergryph Launcher」", "ERR 读屏出错"]})
-    scr = Desktop(tmpdir() / "state", spawn=sp, timeout=5).read(focus="Games")
+    scr = desk(_agent({"ok": False, "clicked": [], "ocr": OTHER_WINDOW,
+                       "log": ["focus: Games 「Hypergryph Launcher」", "ERR 读屏出错"]})).read(focus="Games")
     check("error 带日志", "ERR 读屏出错" in getattr(scr, "error", ""), True)
     check("部分行不算数", [ln.text for ln in scr.lines], [])
     check("不是 focus_missing", getattr(scr, "focus_missing", None), False)
-    scr = Desktop(tmpdir() / "state", spawn=lambda exe, cwd, args: False, timeout=5).read(focus="Games")
-    check("助手没起来：error", getattr(scr, "error", ""), "没能起来")
-    sp = agent({"ok": True, "clicked": [], "ocr": OTHER_WINDOW[2:], "log": []})
-    check("读成功：error 为空", getattr(Desktop(tmpdir() / "state", spawn=sp, timeout=5).read(focus="Games"),
-                                       "error", None), "")
+    check("助手没起来：error", getattr(desk(lambda exe, cwd, args: False).read(focus="Games"), "error", ""), "没能起来")
+    check("读成功：error 为空", getattr(desk(_agent({"ok": True, "clicked": [], "ocr": OTHER_WINDOW[2:], "log": []}))
+                                       .read(focus="Games"), "error", None), "")
 
-    print("\n[两字以下的词要整行相等，不当子串]")
+    print("\n[两字以下的词要整行相等，不当子串；三字及以上照旧：子串命中；四字以上容 1 个字]")
     news = Screen([Line("版本更新公告", 0, 0, 100, 20), Line("确认更新内容", 0, 30, 100, 20)])
-    check("「更新」不命中「版本更新公告」", news.find("更新"), None)
-    check("「确认」不命中「确认更新内容」", news.find("确认"), None)
+    one = lambda text: Screen([Line(text, 0, 0, 10, 10)])  # noqa: E731
+    for label, scr, word, want in (("「更新」不命中「版本更新公告」", news, "更新", False),
+                                   ("「确认」不命中「确认更新内容」", news, "确认", False),
+                                   ("「确认」整行命中", one("确认"), "确认", True),
+                                   ("两字不容错", one("确人"), "确认", False),
+                                   ("「更新游戏」在长行里命中", one("@更新游戏 v1.2"), "更新游戏", True),
+                                   ("「开始游戏」认成「丹始游戏」照样命中", one("@丹始游戏"), "开始游戏", True)):
+        check(label, scr.find(word) is not None, want)
     check("has 同理", news.has("更新", "确认"), False)
-    btn = Screen([Line("版本更新公告", 0, 0, 100, 20), Line("更 新", 50, 300, 40, 20)])
-    hit = btn.find("更新")
+    hit = Screen([Line("版本更新公告", 0, 0, 100, 20), Line("更 新", 50, 300, 40, 20)]).find("更新")
     check("按钮「更 新」整行命中（空格不算）", (hit.text, hit.y) if hit else None, ("更 新", 300))
-    check("「确认」整行命中", Screen([Line("确认", 5, 5, 10, 10)]).find("确认") is not None, True)
-    check("两字不容错", Screen([Line("确人", 0, 0, 10, 10)]).find("确认"), None)
-
-    print("\n[三字及以上照旧：子串命中；四字以上容 1 个字]")
-    check("「更新游戏」在长行里命中", Screen([Line("@更新游戏 v1.2", 0, 0, 10, 10)]).find("更新游戏") is not None, True)
-    check("「请重启游戏」在长句里命中", Screen([Line("资源初始化更新完成，请重启游戏", 0, 0, 10, 10)]).has("请重启游戏"), True)
-    check("「开始游戏」认成「丹始游戏」照样命中", Screen([Line("@丹始游戏", 0, 0, 10, 10)]).find("开始游戏") is not None, True)
+    check("「请重启游戏」在长句里命中", one("资源初始化更新完成，请重启游戏").has("请重启游戏"), True)
 
     print("\n[agent.ps1（AGENT_PS）与 ocr_helper.py（OCR_HELPER_PY）脚本文本与旋转纠偏核验]")
     ps = dk.AGENT_PS
@@ -180,134 +175,78 @@ write the result JSON the way agent.ps1 does.
     rx, ry, rw, rh = dk._deskew_rect(1400, 800, 1600, 850, -5.6, 1920, 1080)
     check("_deskew_rect -5.6 度纠偏后 y 坐标向上回调（避免点偏到下方按钮）", ry < 775 and rw > 0 and rh > 0, True)
     check("AGENT_PS 定义 InWin 过滤聚焦窗口外文字", "function InWin($e)" in ps and "$mx -ge $win.L" in ps, True)
-    ocr_blk = ps.split("'ocr' {", 1)[1].split("'ocrfile' {", 1)[0]
-    click_blk = ps.split("'click_text' {", 1)[1].split("default {", 1)[0]
-    check("ocr 分支窗口增强排在整屏前面", ocr_blk.index("OcrWindow") < ocr_blk.index("Ocr $shot"), True)
-    check("ocr 分支整屏行按 InWin 过滤", "if (InWin $e)" in ocr_blk, True)
-    check("click_text 分支窗口增强排在整屏前面", click_blk.index("OcrWindow") < click_blk.index("Ocr $shot"), True)
-    check("click_text 分支整屏行按 InWin 过滤", "if (InWin $e)" in click_blk, True)
+    for branch, blk in (("ocr", ps.split("'ocr' {", 1)[1].split("'ocrfile' {", 1)[0]),
+                        ("click_text", ps.split("'click_text' {", 1)[1].split("default {", 1)[0])):
+        check(f"{branch} 分支窗口增强排在整屏前面", blk.index("OcrWindow") < blk.index("Ocr $shot"), True)
+        check(f"{branch} 分支整屏行按 InWin 过滤", "if (InWin $e)" in blk, True)
 
     print("\n[等待窗口时 warn_missing=False：照样返回 focus_missing 和 trace，但不刷 WARNING]")
-    import logging
-    warns = []
-    class _W(logging.Handler):
-        def emit(self, rec):
-            if rec.levelno >= logging.WARNING:
-                warns.append(rec.getMessage())
-    wh = _W()
-    dk.log.addHandler(wh)
-    try:
-        sp = agent({"ok": True, "focus_missing": True, "clicked": [], "ocr": OTHER_WINDOW,
-                    "log": ["focus: 没有 Endfield 的窗口"]})
-        d_q = Desktop(tmpdir() / "state", spawn=sp, timeout=5)
-        scr_q = d_q.read(focus="Endfield", warn_missing=False)
-        check("warn_missing=False 仍返回 focus_missing", scr_q.focus_missing, True)
-        check("warn_missing=False 仍空行", scr_q.lines, [])
-        check("warn_missing=False trace 仍记 focus_missing", d_q.trace[-1].get("focus_missing"), True)
-        check("warn_missing=False 不发 WARNING", warns, [])
-        d_q.read(focus="Endfield")
-        check("默认 warn_missing=True 照常发 1 条 WARNING", len(warns), 1)
-        warns.clear()
-        ok_q = d_q.click_text("开始游戏", focus="Games", warn_missing=False)
-        check("click_text warn_missing=False 返回 False", ok_q, False)
-        check("click_text warn_missing=False trace 仍记 focus_missing", d_q.trace[-1].get("focus_missing"), True)
-        check("click_text warn_missing=False 不发 WARNING", warns, [])
-        ok_w = d_q.click_text("开始游戏", focus="Games")
-        check("click_text 默认 warn_missing=True 返回 False 且发 1 条 WARNING", (ok_w, len(warns)), (False, 1))
-    finally:
-        dk.log.removeHandler(wh)
+    warns = Grab()
+    dk.log.addHandler(warns)
+    d_q = desk(_agent({"ok": True, "focus_missing": True, "clicked": [], "ocr": OTHER_WINDOW,
+                       "log": ["focus: 没有 Endfield 的窗口"]}))
+    scr_q = d_q.read(focus="Endfield", warn_missing=False)
+    check("warn_missing=False 仍返回 focus_missing", scr_q.focus_missing, True)
+    check("warn_missing=False 仍空行", scr_q.lines, [])
+    check("warn_missing=False trace 仍记 focus_missing", d_q.trace[-1].get("focus_missing"), True)
+    check("warn_missing=False 不发 WARNING", warns.lines, [])
+    d_q.read(focus="Endfield")
+    check("默认 warn_missing=True 照常发 1 条 WARNING", len(warns.lines), 1)
+    warns.lines.clear()
+    check("click_text warn_missing=False 返回 False",
+          d_q.click_text("开始游戏", focus="Games", warn_missing=False), False)
+    check("click_text warn_missing=False trace 仍记 focus_missing", d_q.trace[-1].get("focus_missing"), True)
+    check("click_text warn_missing=False 不发 WARNING", warns.lines, [])
+    check("click_text 默认 warn_missing=True 返回 False 且发 1 条 WARNING",
+          (d_q.click_text("开始游戏", focus="Games"), len(warns.lines)), (False, 1))
 
 
 def _part_desktop_kill():
     """desktop.kill 经 winproc.terminate_by_name 结束程序：成功/已退出返回 True，拒绝访问或异常返回 False 并记 WARNING。"""
-    import logging
-
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from _fakes import Grab
     from ark_relay.core import desktop, winproc
-
-    class Grab(logging.Handler):
-        def __init__(self):
-            super().__init__(logging.WARNING)
-            self.lines = []
-
-        def emit(self, record):
-            self.lines.append(record.getMessage())
 
     results = {}
 
     def fake_term(names, *, tree=False, timeout=10.0):
-        name = list(names)[0]
-        res = results.get(name, (True, ""))
+        res = results.get(list(names)[0], (True, ""))
         if isinstance(res, BaseException):
             raise res
         return res
 
     g = Grab()
     desktop.log.addHandler(g)
-    real_term = winproc.terminate_by_name
     winproc.terminate_by_name = fake_term
-    try:
-        print("[结束了、本来就不在：都算好]")
-        results.update({"Games.exe": (True, ""), "Endfield.exe": (True, "")})
-        check("返回成功", desktop.kill("Endfield.exe", "Games.exe"), True)
-        check("没有警告", g.lines, [])
-
-        print("\n[拒绝访问：返回失败，警告里有程序名和原因]")
-        results.update({"Games.exe": (False, "拒绝访问（PID 200）")})
-        got = desktop.kill("Endfield.exe", "Games.exe")
-        check("返回失败", got, False)
-        check("一条警告", len(g.lines), 1)
-        check("警告写了是哪个程序和原因",
-              bool(g.lines) and "Games.exe" in g.lines[0] and "拒绝访问" in g.lines[0], True)
-
-        print("\n[底层抛异常：也算失败]")
+    denied = (False, "拒绝访问（PID 200）")
+    # 2026-11-25 10:05:19：进程刚退出时 NoSuchProcess 竞态 → 算好不警告；混有拒绝访问仍算失败
+    for label, upd, names, want, n_warn, said in (
+            ("结束了、本来就不在：都算好", {"Games.exe": (True, ""), "Endfield.exe": (True, "")},
+             ("Endfield.exe", "Games.exe"), True, 0, ()),
+            ("拒绝访问：返回失败，警告里有程序名和原因", {"Games.exe": denied},
+             ("Endfield.exe", "Games.exe"), False, 1, ("Games.exe", "拒绝访问")),
+            ("底层抛异常：也算失败", {"Games.exe": OSError("proc enum failed")}, ("Games.exe",), False, 1, ()),
+            ("竞态已退出", {"Endfield.exe": (True, ""), "x.exe": denied}, ("Endfield.exe",), True, 0, ()),
+            ("混有拒绝访问仍算失败", {}, ("x.exe",), False, 1, ())):
         g.lines.clear()
-        results.update({"Games.exe": OSError("proc enum failed")})
-        check("返回失败", desktop.kill("Games.exe"), False)
-        check("一条警告", len(g.lines), 1)
-
-        print("\n[2026-11-25 10:05:19：进程刚退出时 NoSuchProcess 竞态 → 算好不警告；混有拒绝访问仍算失败]")
-        g.lines.clear()
-        results.update({
-            "Endfield.exe": (True, ""),
-            "x.exe": (False, "拒绝访问（PID 200）"),
-        })
-        check("竞态已退出返回成功", desktop.kill("Endfield.exe"), True)
-        check("竞态已退出没有警告", g.lines, [])
-        check("混有拒绝访问仍算失败", desktop.kill("x.exe"), False)
-        check("混有拒绝访问仍发一条警告", len(g.lines), 1)
-    finally:
-        winproc.terminate_by_name = real_term
-        desktop.log.removeHandler(g)
+        results.update(upd)
+        check(f"{label}：返回", desktop.kill(*names), want)
+        check(f"{label}：警告条数", len(g.lines), n_warn)
+        if said:
+            check("警告写了是哪个程序和原因", bool(g.lines) and all(s in g.lines[0] for s in said), True)
 
 
 def _part_desktop_no_window():
     """A desktop picture never puts a window on the screen."""
     import ast
-    import json
-    from pathlib import Path, PureWindowsPath
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from ark_relay.core.desktop import PWSH, Desktop
+    from ark_relay.features import handle
     from ark_relay.features import preupdate as C
-
-
-    def fake(tag, calls):
-        """A spawn that behaves like the agent and records which route was used."""
-        def spawn(exe, cwd, args):
-            calls.append((tag, PureWindowsPath(exe).name))
-            req, res = Path(args[-2]), Path(args[-1])
-            r = json.loads(req.read_text(encoding="utf-8"))
-            if r.get("shot"):
-                Path(r["shot"]).write_bytes(b"\x89PNG fake")
-            res.write_text(json.dumps({"ok": True, "log": [], "ocr": [], "clicked": []}), encoding="utf-8")
-            return True
-        return spawn
-
 
     print("[the task-end picture and a plain read take the windowless route]")
     calls = []
-    d = Desktop(tmpdir() / "state", spawn=fake("window", calls), spawn_hidden=fake("hidden", calls), timeout=5)
+    d = Desktop(tmpdir() / "state", spawn=_agent(png=PNG, calls=calls, tag="window"),
+                spawn_hidden=_agent(png=PNG, calls=calls, tag="hidden"), timeout=5)
     check("screenshot() got a file", d.screenshot() is not None, True)
     d.read()
     d.read_file(tmpdir() / "x.png")
@@ -321,7 +260,7 @@ def _part_desktop_no_window():
 
     print("\n[a test that passes only spawn gets it for both]")
     calls.clear()
-    Desktop(tmpdir() / "state", spawn=fake("only", calls), timeout=5).screenshot()
+    Desktop(tmpdir() / "state", spawn=_agent(png=PNG, calls=calls, tag="only"), timeout=5).screenshot()
     check("spawn used", [c[0] for c in calls], ["only"])
 
     print("\n[the real default: no injected spawn uses the windowless launcher]")
@@ -341,8 +280,7 @@ def _part_desktop_no_window():
           (task, task != C._task_name(PS.stem)), ("ark-preupdate-launch-pwsh-hidden", True))
 
     print("\n[the launcher starts its child with CREATE_NO_WINDOW and waits for it]")
-    tree = ast.parse(C.HIDDEN_LAUNCHER)
-    calls_ast = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+    calls_ast = [n for n in ast.walk(ast.parse(C.HIDDEN_LAUNCHER)) if isinstance(n, ast.Call)
                  and isinstance(n.func, ast.Attribute) and n.func.attr == "call"]
     flags = [kw.value.value for c in calls_ast for kw in c.keywords
              if kw.arg == "creationflags" and isinstance(kw.value, ast.Constant)]
@@ -350,47 +288,27 @@ def _part_desktop_no_window():
 
     print("\n[_spawn_hidden_via_task writes the launcher and hands the plan to the task route]")
     seen = []
-    saved = C._spawn_via_task, C._pythonw
-    try:
-        C._spawn_via_task = lambda exe, cwd, args=(), **kw: seen.append((PureWindowsPath(exe).name, args, kw)) or True
-        C._pythonw = lambda: pyw
-        work = tmpdir() / "work"
-        got = C._spawn_hidden_via_task(PS, work, ("-File", "a.ps1"))
-        check("launched", got, True)
-        check("launcher written next to the script", (work / C.HIDDEN_LAUNCHER_NAME).read_text(encoding="utf-8"),
-              C.HIDDEN_LAUNCHER)
-        check("task route got pythonw.exe and the hidden task name",
-              (seen[0][0], seen[0][2]["task"].endswith("-hidden")), ("pythonw.exe", True))
+    C._spawn_via_task = lambda exe, cwd, args=(), **kw: seen.append((PureWindowsPath(exe).name, args, kw)) or True
+    C._pythonw = lambda: pyw
+    work = tmpdir() / "work"
+    check("launched", C._spawn_hidden_via_task(PS, work, ("-File", "a.ps1")), True)
+    check("launcher written next to the script", (work / C.HIDDEN_LAUNCHER_NAME).read_text(encoding="utf-8"),
+          C.HIDDEN_LAUNCHER)
+    check("task route got pythonw.exe and the hidden task name",
+          (seen[0][0], seen[0][2]["task"].endswith("-hidden")), ("pythonw.exe", True))
 
-        print("\n[no pythonw.exe: falls back to the plain route instead of not taking the picture]")
-        seen.clear()
-        C._pythonw = lambda: None
-        C._spawn_hidden_via_task(PS, work, ("-File", "a.ps1"))
-        check("plain route with pwsh 7 itself", (seen[0][0], seen[0][2]), ("pwsh.exe", {}))
+    print("\n[no pythonw.exe: falls back to the plain route instead of not taking the picture]")
+    seen.clear()
+    C._pythonw = lambda: None
+    C._spawn_hidden_via_task(PS, work, ("-File", "a.ps1"))
+    check("plain route with pwsh 7 itself", (seen[0][0], seen[0][2]), ("pwsh.exe", {}))
 
-        print("\n[the OK-WW failure screenshot goes windowless too]")
-        from ark_relay.features import handle
-        used = []
-        saved_h = C._spawn_hidden_via_task
-
-        def hidden(exe, cwd, args=()):
-            used.append(PureWindowsPath(exe).name)
-            req, res = Path(args[-2]), Path(args[-1])
-            r = json.loads(req.read_text(encoding="utf-8"))
-            if r.get("shot"):
-                Path(r["shot"]).write_bytes(b"\x89PNG" + b"0" * 20_000)
-            res.write_text(json.dumps({"ok": True, "log": [], "ocr": [], "clicked": []}), encoding="utf-8")
-            return True
-        C._spawn_hidden_via_task = hidden
-        C._spawn_via_task = lambda *a, **k: used.append("plain") or True
-        try:
-            out = tmpdir() / "screen.png"
-            check("screenshot saved", handle._screenshot_to(out, state_dir=tmpdir() / "state"), True)
-            check("only the windowless route was used", used, ["pwsh.exe"])
-        finally:
-            C._spawn_hidden_via_task = saved_h
-    finally:
-        C._spawn_via_task, C._pythonw = saved
+    print("\n[the OK-WW failure screenshot goes windowless too]")
+    used = []
+    C._spawn_hidden_via_task = _agent(png=b"\x89PNG" + b"0" * 20_000, calls=used, tag="hidden")
+    C._spawn_via_task = lambda *a, **k: used.append(("plain",)) or True
+    check("screenshot saved", handle._screenshot_to(tmpdir() / "screen.png", state_dir=tmpdir() / "state"), True)
+    check("only the windowless route was used", [c[:2] for c in used], [("hidden", "pwsh.exe")])
 
 
 def _part_desktop_screenshot():
@@ -399,73 +317,38 @@ agent, None when the agent does not come back with a file. No Windows here:
 the spawn is faked to behave like the agent (write the result JSON, drop the
 png the request names).
     """
-    import json
     import threading
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from ark_relay.core.desktop import Desktop
 
-
-    def agent(write_png=True, ok=True):
-        """A fake interactive session: reads the request the way agent.ps1 does."""
-        seen = []
-
-        def spawn(exe, cwd, args):
-            req, res = Path(args[-2]), Path(args[-1])
-            r = json.loads(req.read_text(encoding="utf-8"))
-            seen.append(r)
-            if write_png:
-                Path(r["shot"]).write_bytes(b"\x89PNG fake")
-            res.write_text(json.dumps({"ok": ok, "log": ["shot"], "ocr": [], "clicked": []}), encoding="utf-8")
-            return True
-        spawn.seen = seen
-        return spawn
-
+    desk = lambda sp, timeout=5: Desktop(tmpdir() / "state", spawn=sp, timeout=timeout)  # noqa: E731
+    shot_res = {"ok": True, "log": ["shot"], "ocr": [], "clicked": []}
 
     print("[能截到：返回 png 路径，请求里只有一个 shot 动作、不做 OCR]")
-    sp = agent()
-    d = Desktop(tmpdir() / "state", spawn=sp, timeout=5)
-    shot = d.screenshot()
+    sp = _agent(shot_res, png=PNG)
+    shot = desk(sp).screenshot()
     check("拿到文件", shot is not None and shot.is_file(), True)
     check("文件名是 shot-<id>.png", shot.name.startswith("shot-") and shot.suffix == ".png", True)
     check("请求只有 shot 一个动作", sp.seen[0]["actions"], [{"act": "shot"}])
     check("请求不带 focus（不抢前台）", sp.seen[0]["focus"], None)
 
-    print("\n[助手回来了但没写图：None]")
-    d2 = Desktop(tmpdir() / "state", spawn=agent(write_png=False), timeout=5)
-    check("None", d2.screenshot(), None)
-
-    print("\n[助手说失败：None，即使有图]")
-    d3 = Desktop(tmpdir() / "state", spawn=agent(ok=False), timeout=5)
-    check("None", d3.screenshot(), None)
-
-    print("\n[助手起不来：None，不抛]")
-    d4 = Desktop(tmpdir() / "state", spawn=lambda *a: False, timeout=5)
-    check("None", d4.screenshot(), None)
+    for label, sp in (("助手回来了但没写图", _agent(shot_res)),
+                      ("助手说失败，即使有图", _agent(dict(shot_res, ok=False), png=PNG)),
+                      ("助手起不来，不抛", lambda *a: False)):
+        print(f"\n[{label}：None]")
+        check("None", desk(sp).screenshot(), None)
 
     print("\n[读图文件：请求只有 ocrfile 一个动作，行原样回来；失败 None]")
-    seen = []
-
-
-    def ocr_agent(exe, cwd, args):
-        req, res = Path(args[-2]), Path(args[-1])
-        seen.append(json.loads(req.read_text(encoding="utf-8")))
-        res.write_text(json.dumps({"ok": True, "log": ["ocrfile 1 行"], "clicked": [],
-                                   "ocr": [{"text": "10.22~11.11", "x": 609, "y": 172, "w": 91, "h": 22}]},
-                                  ensure_ascii=False), encoding="utf-8")
-        return True
-
-
-    d5 = Desktop(tmpdir() / "state", spawn=ocr_agent, timeout=5)
+    sp = _agent({"ok": True, "log": ["ocrfile 1 行"], "clicked": [],
+                 "ocr": [{"text": "10.22~11.11", "x": 609, "y": 172, "w": 91, "h": 22}]})
     img = tmpdir() / "img.png"
-    got = d5.read_file(img)
-    check("请求", seen[0]["actions"], [{"act": "ocrfile", "path": str(img)}])
+    got = desk(sp).read_file(img)
+    check("请求", sp.seen[0]["actions"], [{"act": "ocrfile", "path": str(img)}])
     check("行", [(x.text, x.x, x.y) for x in got or []], [("10.22~11.11", 609, 172)])
-    check("助手起不来：None", Desktop(tmpdir() / "state", spawn=lambda *a: False, timeout=5).read_file(img), None)
+    check("助手起不来：None", desk(lambda *a: False).read_file(img), None)
 
     print("\n[two threads (task pictures and a launcher OCR): one agent at a time]")
     live, peak = [0], [0]
-
 
     def slow_spawn(exe, cwd, args):
         live[0] += 1
@@ -474,9 +357,7 @@ png the request names).
         live[0] -= 1
         return False          # the agent "did not come back"; only the overlap matters here
 
-
-    ds = [Desktop(tmpdir() / "state", spawn=slow_spawn, timeout=2) for _ in range(2)]
-    ts = [threading.Thread(target=d.screenshot) for d in ds]
+    ts = [threading.Thread(target=desk(slow_spawn, timeout=2).screenshot) for _ in range(2)]
     for t in ts:
         t.start()
     for t in ts:
@@ -487,38 +368,22 @@ png the request names).
 def _part_desktop_workfiles():
     """The desktop agent's working files do not pile up in state/desktop/ (review 2026-10-13, s5 #7).
     """
-    import json
     import os
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from ark_relay.core.desktop import Desktop
 
-
-    def agent(exe, cwd, args):
-        """Behaves like the agent: a screenshot (and its 2x copy for OCR), then the result."""
-        req, res = Path(args[-2]), Path(args[-1])
-        r = json.loads(req.read_text(encoding="utf-8"))
-        shot = Path(r["shot"])
-        shot.write_bytes(b"\x89PNG fake")
-        shot.with_name(shot.stem + "-x2.png").write_bytes(b"\x89PNG fake")
-        res.write_text(json.dumps({"ok": True, "log": [], "ocr": [{"text": "开始游戏"}], "clicked": ["开始游戏"]}),
-                       encoding="utf-8")
-        return True
-
-
+    # Behaves like the agent: a screenshot (and its 2x copy for OCR), then the result.
+    agent = _agent({"ok": True, "log": [], "ocr": [{"text": "开始游戏"}], "clicked": ["开始游戏"]}, png=PNG, x2=True)
     state = tmpdir() / "state"
     d = Desktop(state, spawn=agent, timeout=5)
     work = state / "desktop"
     work.mkdir(parents=True, exist_ok=True)
     week_ago = time.time() - 8 * 24 * 3600
-    stale = [work / "req-0000aaaa.json", work / "res-0000aaaa.json", work / "shot-0000aaaa.png",
-             work / "shot-0000aaaa-x2.png"]
-    for f in stale:
-        f.write_bytes(b"old")
-        os.utime(f, (week_ago, week_ago))
+    stale = [work / f"{n}-0000aaaa{x}" for n, x in (("req", ".json"), ("res", ".json"), ("shot", ".png"),
+                                                     ("shot", "-x2.png"))]
     others = [work / "image-ocr.json", work / "poster.png"]       # error_evidence, wuwa_posters
-    for f in others:
-        f.write_bytes(b"keep")
+    for f in stale + others:
+        f.write_bytes(b"old" if f in stale else b"keep")
         os.utime(f, (week_ago, week_ago))
 
     print("[一次读屏、一次点字之后]")
@@ -532,8 +397,7 @@ def _part_desktop_workfiles():
     check("同一个文件夹里别的功能的文件没动", [f.name for f in others if f.exists()], [f.name for f in others])
 
     print("\n[助手没起来：请求文件也不留]")
-    d2 = Desktop(state, spawn=lambda *a: False, timeout=5)
-    d2.read()
+    Desktop(state, spawn=lambda *a: False, timeout=5).read()
     check("没有留下请求文件", sorted(p.name for p in work.glob("req-*.json")), [])
 
 
@@ -544,21 +408,12 @@ def _part_spawn_direct():
     import subprocess
     from types import SimpleNamespace
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
+    from _fakes import Grab2
     from ark_relay.features import preupdate as C
 
-
-    class SI:
-        """subprocess.STARTUPINFO (Windows only)."""
-
-        def __init__(self):
-            self.dwFlags, self.wShowWindow = 0, 0
-
-
+    SI = lambda: SimpleNamespace(dwFlags=0, wShowWindow=0)  # noqa: E731 - subprocess.STARTUPINFO (Windows only)
     popens, tasks = [], []
     answer = [None]          # an OSError to raise from Popen, or None
-
 
     def fake_popen(argv, **kw):
         popens.append((list(argv), kw))
@@ -566,20 +421,15 @@ def _part_spawn_direct():
             raise answer[0]
         return SimpleNamespace(pid=4242)
 
-
-    def fake_task(exe, cwd, args=(), **kw):
-        tasks.append((Path(exe).name, tuple(args)))
-        return True
-
-
     here = [True]
     saved = (subprocess.Popen, getattr(subprocess, "STARTUPINFO", None), C._here_in_console, C._logon_env,
              C._spawn_via_task, C._direct_refused[0])
     subprocess.Popen, subprocess.STARTUPINFO = fake_popen, SI
     C._here_in_console = lambda: here[0]
     C._logon_env = lambda: {"USERPROFILE": "C:\\Users\\Administrator", "PATH": "C:\\Windows"}
-    C._spawn_via_task = fake_task
+    C._spawn_via_task = lambda exe, cwd, args=(), **kw: tasks.append((Path(exe).name, tuple(args))) or True
     EXE = Path("D:/ark/okww/ok-ww.exe")
+    PS = Path("C:/Program Files/PowerShell/7/pwsh.exe")
     work = tmpdir()
     try:
         print("[中继就在桌面会话里：直接启动，不走 PowerShell 计划任务]")
@@ -595,7 +445,6 @@ def _part_spawn_direct():
         check("没建计划任务", tasks, [])
 
         print("\n[无窗口那条路：CREATE_NO_WINDOW，不写 pythonw 启动器]")
-        PS = Path("C:/Program Files/PowerShell/7/pwsh.exe")
         check("启动成功", C._spawn_hidden_via_task(PS, work, ("-File", "a.ps1")), True)
         argv, kw = popens[-1]
         check("没有窗口", bool(kw["creationflags"] & C._CREATE_NO_WINDOW), True)
@@ -641,45 +490,22 @@ def _part_spawn_direct():
             subprocess.STARTUPINFO = _si
 
     print("[走不了直接启动的原因：每个原因在日志里说一次（INFO），部署后看得见]")
-    import logging
-    said = []
-
-
-    class _Rows(logging.Handler):
-        def emit(self, record):
-            said.append((record.levelname, record.getMessage()))
-
-
-    h = _Rows()
+    h = Grab2()
     C.log.addHandler(h)
-    level = C.log.level
     C.log.setLevel(logging.DEBUG)
     C._not_here_said[0] = ""
-    try:
-        C._here_in_console()            # this Mac: no pywin32
-        C._here_in_console()
-    finally:
-        C.log.removeHandler(h)
-        C.log.setLevel(level)
-    check("说了一次、是 INFO、说了原因", [(lv, "看不出中继是不是在桌面会话里" in m) for lv, m in said], [("INFO", True)])
+    C._here_in_console()            # this Mac: no pywin32
+    C._here_in_console()
+    check("说了一次、是 INFO、说了原因",
+          [(lv, "看不出中继是不是在桌面会话里" in m) for lv, m in h.recs], [(logging.INFO, True)])
 
     print("\n[计划任务那条路：每次一个新任务名]")
     scripts = []
-    real_run = subprocess.run
     subprocess.run = lambda argv, **kw: scripts.append(argv[-1]) or SimpleNamespace(returncode=0, stderr=b"")
-    try:
-        C._spawn_via_task(PS, work, ("-File", "a.ps1"))
-        C._spawn_via_task(PS, work, ("-File", "a.ps1"))
-        C._spawn_via_task(PS, work, (), task="ark-efstart")
-    finally:
-        subprocess.run = real_run
-
-
-    def name_of(ps):
-        return ps.split('Register-ScheduledTask -TaskName "', 1)[1].split('"', 1)[0]
-
-
-    names = [name_of(s) for s in scripts]
+    C._spawn_via_task(PS, work, ("-File", "a.ps1"))
+    C._spawn_via_task(PS, work, ("-File", "a.ps1"))
+    C._spawn_via_task(PS, work, (), task="ark-efstart")
+    names = [s.split('Register-ScheduledTask -TaskName "', 1)[1].split('"', 1)[0] for s in scripts]
     check("两次启动同一个程序：任务名不同", names[0] != names[1], True)
     check("……都以程序名开头", all(n.startswith(C._task_name(PS.stem) + "-") for n in names[:2]), True)
     check("……一个脚本里注册、启动、注销的是同一个名字", all(s.count(f'"{n}"') == 4 for s, n in zip(scripts, names, strict=True)), True)
@@ -688,28 +514,20 @@ def _part_spawn_direct():
 
 def _part_display_wake():
     """display_wake: the display is woken while AUTO-MAS starts Endfield through its launcher."""
-    import json
-    import logging
     import threading
     from datetime import datetime, timedelta
+    from types import SimpleNamespace
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from _fakes import Grab2
     from ark_relay.core import config, desktop, watch
     from ark_relay.core.config import SERVER_TZ
     from ark_relay.features import display_wake as dw
 
-
     FIX = fx_dir(Path(__file__), "fixtures") / "display-wake-2026-10-16" / "app.log"
     LINES = FIX.read_text(encoding="utf-8").splitlines()
 
-
     def at(hms: str) -> datetime:
         return datetime.fromisoformat(f"2026-10-16 {hms}").replace(tzinfo=SERVER_TZ)
-
-
-    def stamp(line: str) -> datetime:
-        return datetime.fromisoformat(line[:23]).replace(tzinfo=SERVER_TZ)
-
 
     class _ClockTail:
         """app.log as the thread sees it at `now`: every line written by then, once."""
@@ -719,11 +537,11 @@ def _part_display_wake():
 
         def read(self):
             out = []
-            while self.i < len(self.lines) and stamp(self.lines[self.i]) <= self.now:
+            while (self.i < len(self.lines)
+                   and datetime.fromisoformat(self.lines[self.i][:23]).replace(tzinfo=SERVER_TZ) <= self.now):
                 out.append(self.lines[self.i])
                 self.i += 1
             return out
-
 
     def replay(lines, start: str, end: str, every: float = dw.POLL_SECONDS):
         """Run the thread's step on a fake clock that looks every `every` seconds (the
@@ -736,6 +554,12 @@ def _part_display_wake():
             now += timedelta(seconds=every)
         return wakes
 
+    def step_at(times, wake):
+        """dw.step on a fresh Waker over the lone hand-off line, at each of `times`."""
+        waker, tail = dw.Waker(), _ClockTail(only)
+        for hms in times:
+            tail.now = at(hms)
+            dw.step(waker, tail, lambda: wake(tail.now), at(hms))
 
     print("[attempt 1, 13:21: the display is woken right after AUTO-MAS hands off to the launcher]")
     HANDOFF1, TIMEOUT1 = at("13:21:28.423"), at("13:23:36.444")
@@ -784,10 +608,8 @@ def _part_display_wake():
     check("not due 10 minutes later", waker.due(at("13:31:30")), False)
 
     print("\n[a failed wake is retried after REWAKE_SECONDS]")
-    waker, tail, calls = dw.Waker(), _ClockTail(only), []
-    for hms in ("13:21:29", "13:21:59", "13:22:29", "13:22:30"):
-        tail.now = at(hms)
-        dw.step(waker, tail, lambda: calls.append(tail.now) or False, at(hms))
+    calls = []
+    step_at(("13:21:29", "13:21:59", "13:22:29", "13:22:30"), lambda now: calls.append(now) or False)
     check("tried at 13:21:29 and again at 13:22:29", calls, [at("13:21:29"), at("13:22:29")])
 
     print("\n[AUTO-MAS v5.7.0-beta.5: the bare mode line arms it, for 「MaaEnd 启动」 too (10-17)]")
@@ -803,38 +625,22 @@ def _part_display_wake():
     check("the scheduler's own mode line (MaaEnd 调度器, before the hand-off): no wake",
           replay([ln for ln in LINES if "MaaEnd 调度器 | 启动方式为" in ln], "13:21:00", "13:30:00"), [])
 
-
-    class _Levels(logging.Handler):
-        def __init__(self):
-            super().__init__(logging.DEBUG)
-            self.levels = []
-
-        def emit(self, record):
-            self.levels.append(record.levelno)
-
-
-    lv = _Levels()
+    lv = Grab2()
     dw.log.addHandler(lv)
     _old_level = dw.log.level
     dw.log.setLevel(logging.DEBUG)
-    waker, tail = dw.Waker(), _ClockTail(only)
 
-
-    def _boom():
+    def _boom(_now):
         raise OSError("no agent")
 
-
-    for hms in ("13:21:29", "13:22:29", "13:23:29"):
-        tail.now = at(hms)
-        dw.step(waker, tail, _boom, at(hms))
+    step_at(("13:21:29", "13:22:29", "13:23:29"), _boom)
     dw.log.removeHandler(lv)
     dw.log.setLevel(_old_level)
     check("a failing wake goes to the group (WARNING) once per attempt, then only to the log",
-          lv.levels, [logging.WARNING, logging.INFO, logging.INFO])
+          [lvl for lvl, _m in lv.recs], [logging.WARNING, logging.INFO, logging.INFO])
 
     print("\n[Tail: starts at the end of app.log, follows AUTO-MAS's rotation]")
-    d = tmpdir()
-    f = d / "app.log"
+    f = tmpdir() / "app.log"
     f.write_text("\n".join(LINES[:40]) + "\n", encoding="utf-8")
     t = dw.Tail(f)
     check("lines from before the start are not read", t.read(), [])
@@ -846,20 +652,13 @@ def _part_display_wake():
 
     print("\n[Desktop.wake: one windowless agent run with the wake act; the agent wakes the display]")
     calls = []
-
-
-    def _spawn(tag):
-        def spawn(exe, cwd, args):
-            req, res = Path(args[-2]), Path(args[-1])
-            calls.append((tag, json.loads(req.read_text(encoding="utf-8"))["actions"]))
-            res.write_text(json.dumps({"ok": True, "log": ["wake"], "ocr": [], "clicked": []}), encoding="utf-8")
-            return True
-        return spawn
-
-
-    dk = desktop.Desktop(tmpdir() / "state", spawn=_spawn("window"), spawn_hidden=_spawn("hidden"), timeout=5)
+    dk = desktop.Desktop(tmpdir() / "state", spawn=_agent({"ok": True, "log": ["wake"], "ocr": [], "clicked": []},
+                                                          calls=calls, tag="window"),
+                         spawn_hidden=_agent({"ok": True, "log": ["wake"], "ocr": [], "clicked": []},
+                                             calls=calls, tag="hidden"), timeout=5)
     check("wake() reports success", dk.wake(), True)
-    check("windowless route, the single wake act", calls, [("hidden", [{"act": "wake"}])])
+    check("windowless route, the single wake act", [(c[0], c[2]["actions"]) for c in calls],
+          [("hidden", [{"act": "wake"}])])
     check("the agent's wake act calls WakeDisplay", "'wake' { WakeDisplay;" in desktop.AGENT_PS)
 
     print("\n[start(): the thread reads a live app.log and wakes (Windows switched on, the agent faked)]")
@@ -875,12 +674,7 @@ def _part_display_wake():
         (root / "debug").mkdir()
         applog = root / "debug" / "app.log"
         applog.write_text(LINES[0] + "\n", encoding="utf-8")
-
-        class _Cfg:
-            automas_dir = str(root)
-            state_dir = str(tmpdir())
-
-        check("start() arms the thread", dw.start(_Cfg), True)
+        check("start() arms the thread", dw.start(SimpleNamespace(automas_dir=str(root), state_dir=str(tmpdir()))), True)
         now = datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d %H:%M:%S")
         with applog.open("a", encoding="utf-8") as fh:
             fh.write(f"{now}.423 | INFO     | MaaEnd 自动代理 | 启动方式为「启动器启动」，将由 MAS 经终末地官方启动器拉起游戏\n")
@@ -890,170 +684,98 @@ def _part_display_wake():
         time.sleep(dw.POLL_SECONDS)
         dw.POLL_SECONDS = real_poll
 
-
-    class _NoDir:
-        automas_dir = None
-        state_dir = str(tmpdir())
-
-
     config.IS_WINDOWS = True
-    check("no AUTO-MAS folder: start() returns False", dw.start(_NoDir), False)
+    check("no AUTO-MAS folder: start() returns False",
+          dw.start(SimpleNamespace(automas_dir=None, state_dir=str(tmpdir()))), False)
     config.IS_WINDOWS = real_windows
 
 
 def _part_selfupdate_atomic_sha256():
     """Self-update lands all files or none via domestic COS only, and checks them by SHA-256."""
     import hashlib
-    import io
-    import json
     import os
     import shutil
     import subprocess
     import tempfile
-    import zipfile
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from ark_relay.features import selfupdate as su
     from ark_relay.core.statestore import StateStore
-
-    RELAY = Path(__file__).resolve().parents[1]
+    from ark_relay.features import selfupdate as su
 
     sha1 = lambda b: hashlib.sha1(b).hexdigest()  # noqa: E731
     sha256 = lambda b: hashlib.sha256(b).hexdigest()  # noqa: E731
     OLD_A, OLD_B = b"print('a old')\n", b"print('b old')\n"
     NEW_A, NEW_B = b"print('a new')\n", b"print('b new')\n"
+    NEW = {"version": 20261007000000,
+           "files": {"a.py": sha1(NEW_A), "b.py": sha1(NEW_B)},
+           "sha256": {"a.py": sha256(NEW_A), "b.py": sha256(NEW_B)}}
+    BODIES = {"a.py": NEW_A, "b.py": NEW_B}
+    ver = lambda root: StateStore(root / "state").get("versions", "code")  # noqa: E731
+    ab = lambda root: ((root / "a.py").read_bytes(), (root / "b.py").read_bytes())  # noqa: E731
 
-    class FakeCos:
-        prefix = "relay"
-        host = "bucket.cos.ap-shanghai.myqcloud.com"
-
-        def __init__(self, objects):
-            self.objects = objects
-            self.got = []
-
-        def authorization(self, *a, **k):
-            return "sig"
-
-    def make_bundle(files: dict) -> bytes:
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w") as z:
-            for rel, body in files.items():
-                z.writestr(rel, body)
-        return buf.getvalue()
-
-    def serve(man: dict, bodies: dict):
-        ver = int(man.get("version") or 0)
-        objs = {
-            "latest.json": json.dumps({"version": ver}).encode("utf-8"),
-            f"{ver}/manifest.json": json.dumps(man).encode("utf-8"),
-            f"{ver}/bundle.zip": make_bundle(bodies),
-        }
-        cos = FakeCos(objs)
-        su._cos = lambda: cos
-        su._cos_get = lambda c, key, timeout=20: (c.got.append(key), c.objects.get(key))[1]
-        return cos
-
-    def machine():
-        root = tmpdir()
-        (root / "state").mkdir()
-        (root / "a.py").write_bytes(OLD_A)
-        (root / "b.py").write_bytes(OLD_B)
-        StateStore(root / "state").set("versions", "code", "20261001000000")
+    def machine(man=NEW, a=OLD_A, b=OLD_B):
+        root = _workdir(StateStore, {"a.py": a, "b.py": b}, "20261001000000")
+        _serve(su, _objs(man, BODIES))
         return root
 
     def leftovers(root: Path) -> list:
         return sorted(p.relative_to(root).as_posix() for p in root.rglob("*")
                       if p.name not in ("a.py", "b.py") and not p.relative_to(root).as_posix().startswith("state"))
 
-    NEW = {"version": 20261007000000,
-           "files": {"a.py": sha1(NEW_A), "b.py": sha1(NEW_B)},
-           "sha256": {"a.py": sha256(NEW_A), "b.py": sha256(NEW_B)}}
-    BODIES = {"a.py": NEW_A, "b.py": NEW_B}
+    def fail_nth(real, n, exc):
+        """`real`, except that its n-th call raises `exc`."""
+        seen = [0]
 
-    def failed_round(root, label):
-        check(f"{label}：返回空", su.check(root), [])
-        check(f"{label}：a.py 还是原来的", (root / "a.py").read_bytes(), OLD_A)
-        check(f"{label}：b.py 还是原来的", (root / "b.py").read_bytes(), OLD_B)
-        check(f"{label}：版本号没前进", StateStore(root / "state").get("versions", "code"), "20261001000000")
-        check(f"{label}：没留下「已更新」的播报", su.take_announcement(root), None)
-        check(f"{label}：失败记下了（下次开机重来、会报出来）", bool(su.take_failure(root)), True)
-        check(f"{label}：没留下暂存文件", leftovers(root), [])
+        def fn(*a):
+            seen[0] += 1
+            if seen[0] == n:
+                raise exc
+            return real(*a)
+        return fn
 
-    print("[写到第二个文件时磁盘出错：两个原文件都不许动]")
-    root = machine()
-    serve(NEW, BODIES)
-    real_write = su._atomic_write
-    n = [0]
+    for title, label, name, fake in (
+            ("写到第二个文件时磁盘出错：两个原文件都不许动", "写入失败", "_atomic_write",
+             fail_nth(su._atomic_write, 2, OSError(28, "No space left on device"))),
+            ("换到第二个文件时出错（文件被占用）：已换上的那个要改回原样", "替换失败", "_swap_in",
+             fail_nth(os.replace, 2, PermissionError(32, "being used by another process")))):
+        print(f"\n[{title}]")
+        root = machine()
+        real = getattr(su, name, None)
+        setattr(su, name, fake)
+        try:
+            check(f"{label}：返回空", su.check(root), [])
+            check(f"{label}：a.py、b.py 还是原来的", ab(root), (OLD_A, OLD_B))
+            check(f"{label}：版本号没前进", ver(root), "20261001000000")
+            check(f"{label}：没留下「已更新」的播报", su.take_announcement(root), None)
+            check(f"{label}：失败记下了（下次开机重来、会报出来）", bool(su.take_failure(root)), True)
+            check(f"{label}：没留下暂存文件", leftovers(root), [])
+        finally:
+            if real is None:
+                delattr(su, name)
+            else:
+                setattr(su, name, real)
 
-    def write_fails_second(target, data):
-        n[0] += 1
-        if n[0] == 2:
-            raise OSError(28, "No space left on device")
-        real_write(target, data)
+    for title, man in (("一切正常：两个都换上，版本号前进，没有暂存残留", NEW),
+                       ("旧格式清单（只有 SHA-1）：照旧能更新——兼容这一版之前做的清单",
+                        {k: v for k, v in NEW.items() if k != "sha256"})):
+        print(f"\n[{title}]")
+        root = machine(man)
+        check("两个都更新了", su.check(root), ["a.py", "b.py"])
+        check("a.py、b.py 是新的", ab(root), (NEW_A, NEW_B))
+        check("版本号前进", ver(root), "20261007000000")
+        check("没留下暂存文件", leftovers(root), [])
 
-    su._atomic_write = write_fails_second
-    try:
-        failed_round(root, "写入失败")
-    finally:
-        su._atomic_write = real_write
-
-    print("\n[换到第二个文件时出错（文件被占用）：已换上的那个要改回原样]")
-    root = machine()
-    serve(NEW, BODIES)
-    real_swap = getattr(su, "_swap_in", None)
-    real_replace = os.replace
-    m = [0]
-
-    def swap_fails_second(src, dst):
-        m[0] += 1
-        if m[0] == 2:
-            raise PermissionError(32, "being used by another process")
-        real_replace(src, dst)
-
-    su._swap_in = swap_fails_second
-    try:
-        failed_round(root, "替换失败")
-    finally:
-        if real_swap is None:
-            del su._swap_in
-        else:
-            su._swap_in = real_swap
-
-    print("\n[一切正常：两个都换上，版本号前进，没有暂存残留]")
-    root = machine()
-    serve(NEW, BODIES)
-    check("两个都更新了", su.check(root), ["a.py", "b.py"])
-    check("a.py 是新的", (root / "a.py").read_bytes(), NEW_A)
-    check("b.py 是新的", (root / "b.py").read_bytes(), NEW_B)
-    check("版本号前进", StateStore(root / "state").get("versions", "code"), "20261007000000")
-    check("没留下暂存文件", leftovers(root), [])
-
-    print("\n[SHA-256 对不上（SHA-1 却对得上）：按 SHA-256 判，不更新]")
-    root = machine()
-    bad = dict(NEW, sha256={"a.py": sha256(b"something else"), "b.py": sha256(NEW_B)})
-    serve(bad, BODIES)
-    check("不更新", su.check(root), [])
-    check("a.py 原封不动", (root / "a.py").read_bytes(), OLD_A)
-    check("b.py 也没动（整轮放弃）", (root / "b.py").read_bytes(), OLD_B)
-
-    print("\n[SHA-256 表缺一个文件：这份清单不可信，整轮不更新]")
-    root = machine()
-    serve(dict(NEW, sha256={"a.py": sha256(NEW_A)}), BODIES)
-    check("不更新", su.check(root), [])
-    check("a.py 原封不动", (root / "a.py").read_bytes(), OLD_A)
-
-    print("\n[旧格式清单（只有 SHA-1）：照旧能更新——兼容这一版之前做的清单]")
-    root = machine()
-    serve({"version": 20261007000000, "files": {"a.py": sha1(NEW_A), "b.py": sha1(NEW_B)}}, BODIES)
-    check("两个都更新了", su.check(root), ["a.py", "b.py"])
+    for title, s256 in (("SHA-256 对不上（SHA-1 却对得上）：按 SHA-256 判，不更新",
+                         {"a.py": sha256(b"something else"), "b.py": sha256(NEW_B)}),
+                        ("SHA-256 表缺一个文件：这份清单不可信，整轮不更新", {"a.py": sha256(NEW_A)})):
+        print(f"\n[{title}]")
+        root = machine(dict(NEW, sha256=s256))
+        check("不更新", su.check(root), [])
+        check("a.py 原封不动、b.py 也没动（整轮放弃）", ab(root), (OLD_A, OLD_B))
 
     print("\n[本机已是新的：按 SHA-256 判出不用动]")
-    root = machine()
-    (root / "a.py").write_bytes(NEW_A)
-    (root / "b.py").write_bytes(NEW_B)
-    serve(NEW, BODIES)
+    root = machine(a=NEW_A, b=NEW_B)
     check("没有要改的", su.check(root), [])
-    check("版本号记下", StateStore(root / "state").get("versions", "code"), "20261007000000")
+    check("版本号记下", ver(root), "20261007000000")
 
     print("\n[make-manifest.py：files 仍是 SHA-1（给旧机器），另有一张一一对应的 sha256 表]")
     with tempfile.TemporaryDirectory() as tmp:
@@ -1074,206 +796,133 @@ def _part_selfupdate_atomic_sha256():
 def _part_selfupdate_cos():
     """selfupdate.py uses Tencent COS exclusively (no overseas GitHub/jsDelivr fallback)."""
     import hashlib
-    import io
-    import json
-    import zipfile
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from ark_relay.features import selfupdate as su
     from ark_relay.core.statestore import StateStore
+    from ark_relay.features import selfupdate as su
 
     sha = lambda b: hashlib.sha1(b).hexdigest()  # noqa: E731
-
-    class FakeCos:
-        prefix = "relay"
-        host = "bucket.cos.ap-shanghai.myqcloud.com"
-
-        def __init__(self, objects):
-            self.objects = objects
-            self.got = []
-
-        def authorization(self, *a, **k):
-            return "sig"
-
-    def fake_cos_get(cos, key, timeout=20):
-        cos.got.append(key)
-        return cos.objects.get(key)
-
-    def workdir(files, code_version=""):
-        return _workdir(StateStore, files, code_version)
-
-    def bundle(files: dict) -> bytes:
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w") as z:
-            for rel, body in files.items():
-                z.writestr(rel, body)
-        return buf.getvalue()
-
-    def setup(cos_objects, local_files, local_ver):
-        su._cos_get = fake_cos_get
-        cos = FakeCos(cos_objects) if cos_objects is not None else None
-        su._cos = lambda: cos
-        return cos, workdir(local_files, local_ver)
-
     OLD_A, NEW_A, NEW_B = b"a v1\n", b"a v2\n", b"b v2\n"
     FILES_V2 = {"ark_relay/a.py": sha(NEW_A), "ark_relay/b.py": sha(NEW_B)}
     MAN_V2 = json.dumps({"version": 20260918020000, "files": FILES_V2}).encode()
+    LATEST = b'{"version": 20260918020000}'
+
+    def v2(a=NEW_A, latest=LATEST):
+        return {"latest.json": latest, "20260918020000/manifest.json": MAN_V2,
+                "20260918020000/bundle.zip": _bundle({"ark_relay/a.py": a, "ark_relay/b.py": NEW_B})}
+
+    def setup(objs):
+        """COS holding `objs`; this machine on 20260917000000 with a v1 and b v1."""
+        return _serve(su, objs), _workdir(StateStore, {"ark_relay/a.py": OLD_A, "ark_relay/b.py": b"b v1\n"},
+                                          20260917000000)
+
+    a_of = lambda root: (root / "ark_relay/a.py").read_bytes()  # noqa: E731
 
     print("[已彻底移除 GitHub/jsDelivr 海外回退符号]")
     for dead_sym in ("DEFAULT_BASE", "GITHUB_FALLBACK_ENV", "_alternates", "_best_manifest", "_get_with_retry"):
         check(f"不再存在 {dead_sym}", hasattr(su, dead_sym), False)
 
     print("[COS 上是新版：只碰 COS，文件全部来自 bundle]")
-    cos, root = setup(
-        {"latest.json": b'{"version": 20260918020000, "uploaded": "2026-09-18T02:00:00+00:00"}',
-         "20260918020000/manifest.json": MAN_V2,
-         "20260918020000/bundle.zip": bundle({"ark_relay/a.py": NEW_A, "ark_relay/b.py": NEW_B})},
-        {"ark_relay/a.py": OLD_A, "ark_relay/b.py": b"b v1\n"}, 20260917000000)
-    updated = su.check(root)
-    check("两个文件都更新了", sorted(updated), ["ark_relay/a.py", "ark_relay/b.py"])
-    check("落盘内容对", (root / "ark_relay/a.py").read_bytes(), NEW_A)
+    cos, root = setup(v2(latest=b'{"version": 20260918020000, "uploaded": "2026-09-18T02:00:00+00:00"}'))
+    check("两个文件都更新了", sorted(su.check(root)), ["ark_relay/a.py", "ark_relay/b.py"])
+    check("落盘内容对", a_of(root), NEW_A)
     check("COS 请求顺序：latest → manifest → bundle", cos.got, ["latest.json", "20260918020000/manifest.json", "20260918020000/bundle.zip"])
     check("版本号记下了", StateStore(root / "state").get("versions", "code"), "20260918020000")
 
     print("\n[COS 上不比本机新：只读一次 latest.json，到此为止]")
-    cos, root = setup(
-        {"latest.json": b'{"version": 20260917000000}'},
-        {"ark_relay/a.py": OLD_A, "ark_relay/b.py": b"b v1\n"}, 20260917000000)
+    cos, root = setup({"latest.json": b'{"version": 20260917000000}'})
     su._record_failure(root, "上次的失败", 1, 1, [])
     updated = su.check(root)
     check("COS 只碰了 latest.json", cos.got, ["latest.json"])
     check("不更新", updated, [])
-    check("磁盘没动", (root / "ark_relay/a.py").read_bytes(), OLD_A)
+    check("磁盘没动", a_of(root), OLD_A)
     check("已是最新 = 没有未完成的事，旧的失败报告清掉", su.take_failure(root), None)
 
     print("\n[COS 清单拿不到 → 记失败、磁盘不动]")
-    cos, root = setup(
-        {"latest.json": b'{"version": 20260918020000}'},
-        {"ark_relay/a.py": OLD_A, "ark_relay/b.py": b"b v1\n"}, 20260917000000)
-    updated = su.check(root)
-    check("不更新", updated, [])
-    check("磁盘没动", (root / "ark_relay/a.py").read_bytes(), OLD_A)
+    cos, root = setup({"latest.json": LATEST})
+    check("不更新", su.check(root), [])
+    check("磁盘没动", a_of(root), OLD_A)
     fail = su.take_failure(root)
     check("失败记下了、开机会报", bool(fail), True)
     check("失败记录里本机版本对", fail and fail["local"], 20260917000000)
 
     print("\n[bundle 哈希不对 → 记失败，全有或全无]")
-    cos, root = setup(
-        {"latest.json": b'{"version": 20260918020000}', "20260918020000/manifest.json": MAN_V2,
-         "20260918020000/bundle.zip": bundle({"ark_relay/a.py": b"tampered\n", "ark_relay/b.py": NEW_B})},
-        {"ark_relay/a.py": OLD_A, "ark_relay/b.py": b"b v1\n"}, 20260917000000)
-    updated = su.check(root)
-    check("不更新", updated, [])
+    cos, root = setup(v2(a=b"tampered\n"))
+    check("不更新", su.check(root), [])
     check("b.py 虽然在包里是对的也不落盘（全有或全无）", (root / "ark_relay/b.py").read_bytes(), b"b v1\n")
     fail = su.take_failure(root)
     check("失败记下了，带着本来要更新的文件", fail and sorted(fail["files"]), ["ark_relay/a.py", "ark_relay/b.py"])
 
     print("\n[没配 COS → 失败记录，不更新]")
-    cos, root = setup(None, {"ark_relay/a.py": OLD_A, "ark_relay/b.py": b"b v1\n"}, 20260917000000)
+    cos, root = setup(None)
     check("不更新", su.check(root), [])
     check("失败记下了", bool(su.take_failure(root)), True)
 
     print("\n[latest.json 和 manifest 版本对不上：不信 COS]")
-    cos, root = setup(
-        {"latest.json": b'{"version": 20260918020000}',
-         "20260918020000/manifest.json": json.dumps({"version": 20260918010000, "files": FILES_V2}).encode()},
-        {"ark_relay/a.py": OLD_A, "ark_relay/b.py": b"b v1\n"}, 20260917000000)
+    cos, root = setup({"latest.json": LATEST, "20260918020000/manifest.json":
+                       json.dumps({"version": 20260918010000, "files": FILES_V2}).encode()})
     check("拒绝不一致清单", su.check(root), [])
     check("bundle 没有被请求", "20260918020000/bundle.zip" not in cos.got, True)
 
     print("\n[清单里已经没有的旧包文件夹：check 这一轮把它清掉]")
-    cos, root = setup(
-        {"latest.json": b'{"version": 20260918020000}',
-         "20260918020000/manifest.json": MAN_V2,
-         "20260918020000/bundle.zip": bundle({"ark_relay/a.py": NEW_A, "ark_relay/b.py": NEW_B})},
-        {"ark_relay/a.py": OLD_A, "ark_relay/b.py": b"b v1\n"}, 20260917000000)
-    (root / "ark_relay" / "old" / "__pycache__").mkdir(parents=True)
-    (root / "ark_relay" / "old" / "__init__.py").write_bytes(b"OLD = 1\n")
-    (root / "ark_relay" / "old" / "__pycache__" / "__init__.cpython-314.pyc").write_bytes(b"pyc")
+    cos, root = setup(v2())
+    old = root / "ark_relay" / "old"
+    (old / "__pycache__").mkdir(parents=True)
+    (old / "__init__.py").write_bytes(b"OLD = 1\n")
+    (old / "__pycache__" / "__init__.cpython-314.pyc").write_bytes(b"pyc")
     check("旧文件夹算进这一轮的改动", sorted(su.check(root)),
           ["ark_relay/a.py", "ark_relay/b.py", "ark_relay/old/"])
-    check("旧文件夹连同里面的字节码整个没了", (root / "ark_relay" / "old").exists(), False)
+    check("旧文件夹连同里面的字节码整个没了", old.exists(), False)
 
 
 def _part_selfupdate_doors():
     """selfupdate.py 的版本单调防降级、路径越界拦截、新源码创建与非源码拒创、以及全有或全无。"""
-    import io
-    import json
-    import zipfile
-
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from ark_relay.features import selfupdate as su
     from ark_relay.core.statestore import StateStore
-
-    class FakeCos:
-        prefix = "relay"
-        host = "bucket.cos.ap-shanghai.myqcloud.com"
-
-        def __init__(self, objects):
-            self.objects = objects
-
-        def authorization(self, *a, **k):
-            return "sig"
-
-    def make_bundle(files: dict) -> bytes:
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w") as z:
-            for rel, body in files.items():
-                z.writestr(rel, body)
-        return buf.getvalue()
+    from ark_relay.features import selfupdate as su
 
     def serve(ver: int, files: dict, bodies: dict):
-        man = json.dumps({"version": ver, "files": files}).encode("utf-8")
-        objs = {
-            "latest.json": json.dumps({"version": ver}).encode("utf-8"),
-            f"{ver}/manifest.json": man,
-            f"{ver}/bundle.zip": make_bundle(bodies),
-        }
-        cos = FakeCos(objs)
-        su._cos = lambda: cos
-        su._cos_get = lambda c, key, timeout=20: c.objects.get(key)
+        _serve(su, _objs({"version": ver, "files": files}, bodies))
 
     def workdir(files, code_version=""):
         return _workdir(StateStore, files, code_version)
 
+    ver = lambda root: StateStore(root / "state").get("versions", "code")  # noqa: E731
     old = b"print('old')\n"
     body = b"print('new')\n"
     sha = su._sha1(body)
 
-    print("\n[比本机旧的清单必须拒绝（2026-08-21 静默降级就是这一格）]")
-    check("没有版本号的旧清单也要拦（remote=0，本机有版本）", su._is_downgrade(0, 20260821110000), True)
-    check("确实更旧", su._is_downgrade(20260820, 20260821), True)
-    check("一样新就不算降级", su._is_downgrade(20260821, 20260821), False)
-    check("更新的当然放行", su._is_downgrade(20260822, 20260821), False)
-    check("本机没有版本号时不拦（全新机器要能装上）", su._is_downgrade(0, 0), False)
-    check("本机没有版本号、清单有", su._is_downgrade(20260821, 0), False)
-
-    print("\n[_manifest_version：读不出来算 0]")
-    check("正常", su._manifest_version({"version": 20260821}), 20260821)
-    check("字符串数字也认", su._manifest_version({"version": "20260821"}), 20260821)
-    check("没有这个字段", su._manifest_version({}), 0)
-    check("不是数字", su._manifest_version({"version": "v2"}), 0)
+    print("\n[比本机旧的清单必须拒绝（2026-08-21 静默降级就是这一格）；_manifest_version：读不出来算 0]")
+    for label, got, want in (
+            ("没有版本号的旧清单也要拦（remote=0，本机有版本）", su._is_downgrade(0, 20260821110000), True),
+            ("确实更旧", su._is_downgrade(20260820, 20260821), True),
+            ("一样新就不算降级", su._is_downgrade(20260821, 20260821), False),
+            ("更新的当然放行", su._is_downgrade(20260822, 20260821), False),
+            ("本机没有版本号时不拦（全新机器要能装上）", su._is_downgrade(0, 0), False),
+            ("本机没有版本号、清单有", su._is_downgrade(20260821, 0), False),
+            ("正常", su._manifest_version({"version": 20260821}), 20260821),
+            ("字符串数字也认", su._manifest_version({"version": "20260821"}), 20260821),
+            ("没有这个字段", su._manifest_version({}), 0),
+            ("不是数字", su._manifest_version({"version": "v2"}), 0)):
+        check(label, got, want)
 
     print("\n[清单更旧：整轮拒绝，磁盘上一个字节都不动]")
     root = workdir({"a.py": old}, code_version=20260908090000)
     serve(20260821110000, {"a.py": sha}, {"a.py": body})
     check("不更新", su.check(root), [])
     check("文件原封不动", (root / "a.py").read_bytes(), old)
-    check("本机版本号没被改回去", StateStore(root / "state").get("versions", "code"), "20260908090000")
+    check("本机版本号没被改回去", ver(root), "20260908090000")
 
     print("\n[一切正常：文件落盘、版本号记下、留下给下一个进程播报的记号]")
     root = workdir({"a.py": old}, code_version=20260821110000)
     serve(20260908090000, {"a.py": sha}, {"a.py": body})
     check("更新了 a.py", su.check(root), ["a.py"])
     check("内容是新的", (root / "a.py").read_bytes(), body)
-    check("版本号记下了", StateStore(root / "state").get("versions", "code"), "20260908090000")
+    check("版本号记下了", ver(root), "20260908090000")
     note = su.take_announcement(root)
     check("留了播报记号", note and note["files"], ["a.py"])
 
     print("\n[两个文件只取到一个：两个都不许写——半个更新比不更新更危险]")
-    b_body = b"print('b new')\n"
     root = workdir({"a.py": old, "b.py": old}, code_version=20260821110000)
-    serve(20260908090000, {"a.py": sha, "b.py": su._sha1(b_body)}, {"a.py": body})
+    serve(20260908090000, {"a.py": sha, "b.py": su._sha1(b"print('b new')\n")}, {"a.py": body})
     check("整轮放弃", su.check(root), [])
     check("取到的那个也不许落盘", (root / "a.py").read_bytes(), old)
     check("另一个当然也没动", (root / "b.py").read_bytes(), old)
@@ -1286,7 +935,7 @@ def _part_selfupdate_doors():
     serve(20260908090000, {"a.py": sha}, {"a.py": body})
     check("没有文件要改", su.check(root), [])
     check("旧的失败报告清掉了", su.take_failure(root), None)
-    check("版本号照样记", StateStore(root / "state").get("versions", "code"), "20260908090000")
+    check("版本号照样记", ver(root), "20260908090000")
 
     print("\n[越界路径拦截]")
     root = tmpdir()
@@ -1297,10 +946,9 @@ def _part_selfupdate_doors():
           (root / "ark_relay" / "core" / "engine.py").resolve())
 
     root = workdir({"a.py": old}, code_version=20260821110000)
-    outside = root.parent / "evil.py"
     serve(20260908090000, {"../evil.py": sha, "a.py": sha}, {"a.py": body, "../evil.py": body})
     check("正常那个还是更新了", su.check(root), ["a.py"])
-    check("root 外面什么都没写出来", outside.exists(), False)
+    check("root 外面什么都没写出来", (root.parent / "evil.py").exists(), False)
 
     print("\n[新源码文件一起创建；非源码新文件整轮放弃]")
     root = workdir({"a.py": body}, code_version=20260821110000)
@@ -1318,22 +966,20 @@ def _part_selfupdate_doors():
 
     print("\n[_wanted_files & _stage_files 非源码拒绝]")
     root = workdir({"same.py": body, "diff.py": old})
-    check("哈希一样的不算", su._wanted_files(root, {"same.py": sha}), [])
-    check("哈希不一样的才算", su._wanted_files(root, {"diff.py": sha, "same.py": sha}), ["diff.py"])
-    check("本机没有的源码文件算", su._wanted_files(root, {"nope.py": sha}), ["nope.py"])
-    check("本机没有的非源码文件不算", su._wanted_files(root, {"nope.exe": sha}), [])
+    for label, files, want in (("哈希一样的不算", {"same.py": sha}, []),
+                               ("哈希不一样的才算", {"diff.py": sha, "same.py": sha}, ["diff.py"]),
+                               ("本机没有的源码文件算", {"nope.py": sha}, ["nope.py"]),
+                               ("本机没有的非源码文件不算", {"nope.exe": sha}, [])):
+        check(label, su._wanted_files(root, files), want)
 
-    _root = tmpdir()
-    (_root / "state").mkdir()
-    (_root / "old.py").write_bytes(b"x = 1\n")
-    _files = {"old.py": su._sha1(b"x = 2\n"), "a_tool.exe": su._sha1(b"y = 1\n")}
-    _got, _wanted = su._stage_files(_root, _files, 7, 6, None)
-    check("有非源码新文件时整轮放弃", _got, None)
-    check("一个字节都没落盘", (_root / "old.py").read_bytes(), b"x = 1\n")
-    check("那个文件也没被创建", (_root / "a_tool.exe").exists(), False)
-    _fail = (su.take_failure(_root) or {}).get("reason", "")
-    check("留了话说清要人工部署", "部署脚本" in _fail, True)
-    check("话里点名了是哪个文件", "a_tool.exe" in _fail, True)
+    root = workdir({"old.py": b"x = 1\n"})
+    got, _wanted = su._stage_files(root, {"old.py": su._sha1(b"x = 2\n"), "a_tool.exe": su._sha1(b"y = 1\n")}, 7, 6, None)
+    check("有非源码新文件时整轮放弃", got, None)
+    check("一个字节都没落盘", (root / "old.py").read_bytes(), b"x = 1\n")
+    check("那个文件也没被创建", (root / "a_tool.exe").exists(), False)
+    reason = (su.take_failure(root) or {}).get("reason", "")
+    check("留了话说清要人工部署", "部署脚本" in reason, True)
+    check("话里点名了是哪个文件", "a_tool.exe" in reason, True)
 
 
 def _part_selfupdate_exit():
@@ -1341,351 +987,148 @@ def _part_selfupdate_exit():
     import ast
     import types
 
-    RELAY = Path(__file__).resolve().parents[1]
-    sys.path.insert(0, str(RELAY))
+    from _fakes import Log as _Log, _stub_win32
 
-
-    class _Any:
-        def __init__(self, *a, **k): pass
-        def __call__(self, *a, **k): return _Any()
-        def __getattr__(self, _): return _Any()
-
-
-    class _Stub(types.ModuleType):
-        def __getattr__(self, name):
-            if name.startswith("__"):
-                raise AttributeError(name)
-            return _Any
-
-
-    for name in ("win32serviceutil", "win32service", "win32event", "win32api",
-                 "win32con", "win32file", "servicemanager", "win32process",
-                 "win32security", "win32ts", "win32profile", "wmi", "pythoncom",
-                 "win32com", "win32com.client"):
-        sys.modules.setdefault(name, _Stub(name))
-
+    _stub_win32("win32serviceutil", "win32service", "win32event", "win32api",
+                "win32con", "win32file", "servicemanager", "win32process",
+                "win32security", "win32ts", "win32profile", "wmi", "pythoncom",
+                "win32com", "win32com.client")
     import boot_stages
-    from ark_relay.features import preupdate
-    from ark_relay.features import selfupdate
+    import pkg_layout
+    from ark_relay.features import preupdate, selfupdate
 
+    print("自更新拉到新代码：返回 True，让 service.py 立刻退出")
+    restarted = []
+    selfupdate.check = lambda here: ["ark_relay/features/report.py"]
+    pkg_layout.app_root = lambda here: Path("/fake/app")
+    pkg_layout.restart_soon = lambda app: restarted.append(app)
+    check("有更新时返回", boot_stages._stage_selfupdate(_Log()), True)
+    check("起了重启器", len(restarted), 1)
+    selfupdate.check = lambda here: []
+    check("没更新时返回", boot_stages._stage_selfupdate(_Log()), False)
 
-    class _Log:
-        def info(self, *a, **k): pass
-        def exception(self, *a, **k): pass
-        warning = info
+    print("声明返回 bool 的函数里没有裸 return（None 会被当成 False）")
+    bad = []
+    for p in sorted(RELAY.rglob("*.py")):
+        if "tests" in p.parts:
+            continue
+        for f in ast.walk(ast.parse(p.read_text(encoding="utf-8"))):
+            if (isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and isinstance(f.returns, ast.Name) and f.returns.id == "bool"):
+                bad += [f"{p.relative_to(RELAY)}:{n.lineno} {f.name}"
+                        for n in ast.walk(f)
+                        if isinstance(n, ast.Return) and n.value is None]
+    check("裸 return", bad, [])
 
+    print("服务正在停止：不做预更新，不起任何程序")
+    asked = []
+    boot_stages._stop_requested = lambda: True
+    preupdate.wanted_today = lambda *a, **k: asked.append(1) or False
+    boot_stages._stage_preupdate(types.SimpleNamespace(automas_dir=None), None, _Log())
+    check("停止时连「今天要不要做」都不问", asked, [])
 
-    def test_selfupdate_returns_true():
-        print("自更新拉到新代码：返回 True，让 service.py 立刻退出")
-        import pkg_layout
-        real_check = selfupdate.check
-        real_root, real_restart = pkg_layout.app_root, pkg_layout.restart_soon
-        restarted = []
-        selfupdate.check = lambda here: ["ark_relay/features/report.py"]
-        pkg_layout.app_root = lambda here: Path("/fake/app")
-        pkg_layout.restart_soon = lambda app: restarted.append(app)
-        try:
-            check("有更新时返回", boot_stages._stage_selfupdate(_Log()), True)
-            check("起了重启器", len(restarted), 1)
-            selfupdate.check = lambda here: []
-            check("没更新时返回", boot_stages._stage_selfupdate(_Log()), False)
-        finally:
-            selfupdate.check = real_check
-            pkg_layout.app_root, pkg_layout.restart_soon = real_root, real_restart
-
-
-    def test_no_bare_return_in_bool_functions():
-        print("声明返回 bool 的函数里没有裸 return（None 会被当成 False）")
-        bad = []
-        for p in sorted(RELAY.rglob("*.py")):
-            if "tests" in p.parts:
-                continue
-            for f in ast.walk(ast.parse(p.read_text(encoding="utf-8"))):
-                if (isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))
-                        and isinstance(f.returns, ast.Name) and f.returns.id == "bool"):
-                    bad += [f"{p.relative_to(RELAY)}:{n.lineno} {f.name}"
-                            for n in ast.walk(f)
-                            if isinstance(n, ast.Return) and n.value is None]
-        check("裸 return", bad, [])
-
-
-    def test_preupdate_skipped_while_stopping():
-        print("服务正在停止：不做预更新，不起任何程序")
-        asked = []
-        real = boot_stages._stop_requested, preupdate.wanted_today
-        boot_stages._stop_requested = lambda: True
-        preupdate.wanted_today = lambda *a, **k: asked.append(1) or False
-        try:
-            boot_stages._stage_preupdate(types.SimpleNamespace(automas_dir=None), None, _Log())
-            check("停止时连「今天要不要做」都不问", asked, [])
-        finally:
-            boot_stages._stop_requested, preupdate.wanted_today = real
-
-
-    def test_preupdate_automas_without_okww():
-        print("清单-1108 A-07：今天只剩 MAA / MaaEnd 的队列：AUTO-MAS 的更新照查，OK-WW 不动")
-        ran = []
-        names = ("_stop_requested", "await_backend", "_once_more", "_preupdate_okww")
-        real = [getattr(boot_stages, n) for n in names] + [preupdate.wanted_today, preupdate.should_run, preupdate.mark_run]
-        boot_stages._stop_requested = lambda: False
-        boot_stages.await_backend = lambda log, why, cfg: (True, 0)
-        boot_stages._once_more = lambda cfg, log, what, budget, problems, fn: ran.append(what) or None
-        boot_stages._preupdate_okww = lambda *a: ran.append("OK-WW")
-        preupdate.wanted_today = lambda d, now=None, kind="OK-WW": kind == "MAA"
-        preupdate.should_run = lambda *a: True
-        preupdate.mark_run = lambda *a, **k: ran.append("marked")
-        try:
-            boot_stages._stage_preupdate(types.SimpleNamespace(automas_dir=None, state_dir=None), None, _Log())
-            check("AUTO-MAS 查了、OK-WW 没动、今天记为做过", ran, ["AUTO-MAS", "marked"])
-        finally:
-            for n, v in zip(names, real[:len(names)], strict=True):
-                setattr(boot_stages, n, v)
-            preupdate.wanted_today, preupdate.should_run, preupdate.mark_run = real[len(names):]
-
-
-    if __name__ == "__main__":
-        test_selfupdate_returns_true()
-        test_no_bare_return_in_bool_functions()
-        test_preupdate_skipped_while_stopping()
-        test_preupdate_automas_without_okww()
-        print("all checks passed" if not fails else f"FAILED: {fails}")
-        raise SystemExit(1 if fails else 0)
-
-
-def _c2_verify_uia_guards(desk, ctrl_cls, invoked, winproc):
-    """核验 UIA 中等隐患 1/2（按钮防子串误触 + 9 款国产浏览器排除）与 UNKNOWN fail-closed。"""
-    win_traps = ctrl_cls("启动器", "WindowControl", pid=4101, children=[
-        ctrl_cls("开始游戏", "ButtonControl", invoke=True, enabled=False),
-        ctrl_cls("开始游戏说明", "ButtonControl", invoke=True),
-        ctrl_cls("取消更新游戏", "ButtonControl", invoke=True),
-    ])
-    trap_uia = type("_TrapUia", (), {"GetRootControl": staticmethod(
-        lambda: ctrl_cls("Desktop", "PaneControl", children=[win_traps]))})
-    check("中等隐患 1：拒绝点击「开始游戏说明」与「取消更新游戏」",
-          (desk.click_uia("开始游戏", focus="Games", uia=trap_uia),
-           desk.click_uia("更新游戏", focus="Games", uia=trap_uia)),
-          (False, False))
-
-    win_prefix = ctrl_cls("启动器", "WindowControl", pid=4101, children=[
-        ctrl_cls("立即更新游戏", "ButtonControl", invoke=True),
-    ])
-    prefix_uia = type("_PrefUia", (), {"GetRootControl": staticmethod(
-        lambda: ctrl_cls("Desktop", "PaneControl", children=[win_prefix]))})
-    invoked.clear()
-    check("正向安全前缀「立即更新游戏」可命中「更新游戏」",
-          (desk.click_uia("更新游戏", focus="Games", uia=prefix_uia), invoked),
-          (True, ["立即更新游戏"]))
-
-    # 中等隐患 2 / 三振重建回归：进程表 UNKNOWN 时，结构化窗口类、进程形态与严格标题后缀全覆盖且零误杀游戏标题
-    winproc.find_by_name = lambda *_a, **_k: (winproc.ProcState.UNKNOWN, [])
-    winproc.snapshot = lambda: (winproc.ProcState.UNKNOWN, [])
-    cn_browser_titles = (
-        "鹰角网络 - 360安全浏览器 15.0",
-        "鹰角网络 - 360极速浏览器X",
-        "鹰角网络 - QQ浏览器",
-        "鹰角网络 - 搜狗高速浏览器",
-        "鹰角网络 - 夸克",
-        "鹰角网络 - 百度浏览器",
-        "鹰角网络 - 2345加速浏览器",
-        "鹰角网络 - UC浏览器",
-        "鹰角网络 - 猎豹浏览器",
-        "鹰角网络 - 傲游浏览器",
-        "鹰角网络 - Maxthon",
-        "鹰角网络 - 世界之窗浏览器",
-        "鹰角网络 - 联想浏览器",
-        "鹰角网络 - 华为浏览器",
-        "鹰角网络 - Cent Browser",
-        "鹰角网络 - Google Chrome",
-        "鹰角网络 - Microsoft Edge",
-        "鹰角网络 — Mozilla Firefox",
-    )
-    cn_hits = []
-    for title in cn_browser_titles:
-        u_cn = type("_CnUia", (), {"GetRootControl": staticmethod(
-            lambda t=title: ctrl_cls("Desktop", "PaneControl", children=[
-                ctrl_cls(t, "WindowControl", children=[ctrl_cls("确定", "ButtonControl", invoke=True)], pid=777)
-            ]))})
-        if desk.click_uia("确定", focus="title:鹰角网络", uia=u_cn):
-            cn_hits.append(title)
-    check("三振重建：18 款国内外浏览器在 title: 模式下 0 次误点", cn_hits, [])
-
-    # 结构化窗口类守卫：即便标题完全不含浏览器字样、进程表不可读，通用引擎窗类仍直接拦截
-    cls_hits = []
-    for cls_name in ("Chrome_WidgetWin_1", "Chrome_WidgetWin_0", "MozillaWindowClass", "IEFrame", "TheWorld_MainFrame"):
-        u_cls = type("_ClsUia", (), {"GetRootControl": staticmethod(
-            lambda cn=cls_name: ctrl_cls("Desktop", "PaneControl", children=[
-                ctrl_cls("鹰角活动页", "WindowControl", cname=cn, children=[ctrl_cls("确定", "ButtonControl", invoke=True)])
-            ]))})
-        if desk.click_uia("确定", focus="title:鹰角活动页", uia=u_cls):
-            cls_hits.append(cls_name)
-    check("结构化 OS 窗口类守卫拦截 Chromium/Gecko/Trident/TheWorld 窗类", cls_hits, [])
-
-    # 结构化进程名守卫：常见国内外浏览器可执行名一律拦截
-    exe_hits = []
-    for pname in ("360se", "qqbrowser.exe", "sogouexplorer", "quark", "baidubrowser",
-                  "2345explorer", "ucbrowser", "liebao", "maxthon", "theworld",
-                  "lenovobrowser", "huaweibrowser", "centbrowser.exe"):
-        u_exe = type("_ExeUia", (), {"GetRootControl": staticmethod(
-            lambda pn=pname: ctrl_cls("Desktop", "PaneControl", children=[
-                ctrl_cls("鹰角活动页", "WindowControl", pname=pn, children=[ctrl_cls("确定", "ButtonControl", invoke=True)])
-            ]))})
-        if desk.click_uia("确定", focus="title:鹰角活动页", uia=u_exe):
-            exe_hits.append(pname)
-    check("结构化进程形态守卫拦截 13 类国内外浏览器进程名", exe_hits, [])
-
-    # 零误杀校验：「终末地 - Edge of Dawn」「终末地 - Edge of Dawn 活动」「Browser 游戏中心」绝不误判为浏览器
-    game_allowed = []
-    for gtitle in ("终末地 - Edge of Dawn", "终末地 - Edge of Dawn 活动", "Browser 游戏中心"):
-        u_game = type("_GameUia", (), {"GetRootControl": staticmethod(
-            lambda gt=gtitle: ctrl_cls("Desktop", "PaneControl", children=[
-                ctrl_cls(gt, "WindowControl", children=[ctrl_cls("确定", "ButtonControl", invoke=True)])
-            ]))})
-        if desk.click_uia("确定", focus=f"title:{gtitle[:4]}", uia=u_game):
-            game_allowed.append(gtitle)
-    check("游戏/启动器标题（Edge of Dawn / Browser 游戏中心）不被误判为浏览器",
-          game_allowed, ["终末地 - Edge of Dawn", "终末地 - Edge of Dawn 活动", "Browser 游戏中心"])
+    print("清单-1108 A-07：今天只剩 MAA / MaaEnd 的队列：AUTO-MAS 的更新照查，OK-WW 不动")
+    ran = []
+    boot_stages._stop_requested = lambda: False
+    boot_stages.await_backend = lambda log, why, cfg: (True, 0)
+    boot_stages._once_more = lambda cfg, log, what, budget, problems, fn: ran.append(what) or None
+    boot_stages._preupdate_okww = lambda *a: ran.append("OK-WW")
+    preupdate.wanted_today = lambda d, now=None, kind="OK-WW": kind == "MAA"
+    preupdate.should_run = lambda *a: True
+    preupdate.mark_run = lambda *a, **k: ran.append("marked")
+    boot_stages._stage_preupdate(types.SimpleNamespace(automas_dir=None, state_dir=None), None, _Log())
+    check("AUTO-MAS 查了、OK-WW 没动、今天记为做过", ran, ["AUTO-MAS", "marked"])
 
 
 def _part_c2_desktop_lock():
     """C2 专项验收：Global\\ArkRelayDesktopLock 跨线程与 Win32 跨进程排他锁。"""
     import threading
-    import time
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
     from ark_relay.core import desktop as D
 
     print("[1. Global\\ArkRelayDesktopLock：跨线程严格串行、超时抛 TimeoutError、同线程可重入]")
     check("全局桌面排他锁名符合约定且无禁用词", D.DESKTOP_LOCK_NAME, r"Global\ArkRelayDesktopLock")
 
-    events: list[tuple[str, float]] = []
+    events: list[str] = []
     entered_a = threading.Event()
     release_a = threading.Event()
+    timeout_hit = [False]
 
     def worker_a():
         with D.acquire_desktop_lock(timeout=5.0):
-            events.append(("A_in", time.monotonic()))
+            events.append("A_in")
             entered_a.set()
-            # 同线程重入不得死锁
-            with D.acquire_desktop_lock(timeout=0.1):
-                events.append(("A_reenter", time.monotonic()))
+            with D.acquire_desktop_lock(timeout=0.1):      # 同线程重入不得死锁
+                events.append("A_reenter")
             release_a.wait(timeout=2.0)
-            events.append(("A_out", time.monotonic()))
+            events.append("A_out")
 
     def worker_b():
         entered_a.wait(timeout=2.0)
         with D.acquire_desktop_lock(timeout=5.0):
-            events.append(("B_in", time.monotonic()))
-            events.append(("B_out", time.monotonic()))
+            events.extend(("B_in", "B_out"))
 
-    ta = threading.Thread(target=worker_a)
-    tb = threading.Thread(target=worker_b)
-    ta.start()
-    tb.start()
-    entered_a.wait(timeout=2.0)
-    # 线程 A 持锁期间，另一个线程短超时必须立刻报 TimeoutError
-    timeout_hit = [False]
-
-    def worker_c():
+    def worker_c():         # 线程 A 持锁期间，另一个线程短超时必须立刻报 TimeoutError
         try:
             with D.acquire_desktop_lock(timeout=0.05):
                 pass
         except TimeoutError:
             timeout_hit[0] = True
 
-    tc = threading.Thread(target=worker_c)
+    ta, tb, tc = (threading.Thread(target=w) for w in (worker_a, worker_b, worker_c))
+    ta.start()
+    tb.start()
+    entered_a.wait(timeout=2.0)
     tc.start()
     tc.join(timeout=2.0)
     release_a.set()
     ta.join(timeout=2.0)
     tb.join(timeout=2.0)
     check("短超时竞争线程触发 TimeoutError", timeout_hit[0], True)
-    check("跨线程严格串行零重叠（A_out 早于 B_in）",
-          [k for k, _t in events], ["A_in", "A_reenter", "A_out", "B_in", "B_out"])
+    check("跨线程严格串行零重叠（A_out 早于 B_in）", events, ["A_in", "A_reenter", "A_out", "B_in", "B_out"])
 
     # 验证 Windows Win32 跨进程排他锁协议与 ERROR_ACCESS_DENIED / WAIT_ABANDONED 接管
     win_ops: list = []
 
-    class _FakeKernel32:
-        def __init__(self, *, deny_create=False, wait_rc=0):
-            self.deny_create = deny_create
-            self.wait_rc = wait_rc
-            self.last_error = 5 if deny_create else 0
+    class _FakeKernel32:   # CreateMutexW refused (last_error 5 = ERROR_ACCESS_DENIED), the wait WAIT_ABANDONED
+        last_error = 5
+        def CreateMutexW(self, sec, initial, name): return win_ops.append(("Create", name)) or 0  # noqa: N802
+        def OpenMutexW(self, access, inherit, name): return win_ops.append(("Open", name)) or 202  # noqa: N802
+        def WaitForSingleObject(self, handle, ms): return win_ops.append(("Wait", handle, ms)) or D._WAIT_ABANDONED  # noqa: N802
+        def ReleaseMutex(self, handle): return win_ops.append(("Release", handle)) or True  # noqa: N802
+        def CloseHandle(self, handle): return win_ops.append(("Close", handle)) or True  # noqa: N802
 
-        def CreateMutexW(self, sec, initial, name):  # noqa: N802
-            win_ops.append(("Create", name))
-            return 0 if self.deny_create else 101
-
-        def OpenMutexW(self, access, inherit, name):  # noqa: N802
-            win_ops.append(("Open", name))
-            return 202
-
-        def WaitForSingleObject(self, handle, ms):  # noqa: N802
-            win_ops.append(("Wait", handle, ms))
-            return self.wait_rc
-
-        def ReleaseMutex(self, handle):  # noqa: N802
-            win_ops.append(("Release", handle))
-            return True
-
-        def CloseHandle(self, handle):  # noqa: N802
-            win_ops.append(("Close", handle))
-            return True
-
-    orig_backend = D._WIN_LOCK_BACKEND
-    try:
-        D._WIN_LOCK_BACKEND = _FakeKernel32(deny_create=True, wait_rc=D._WAIT_ABANDONED)
+    D._WIN_LOCK_BACKEND = _FakeKernel32()
+    with D.acquire_desktop_lock(timeout=2.0):
         with D.acquire_desktop_lock(timeout=2.0):
-            with D.acquire_desktop_lock(timeout=2.0):
-                pass
-        check("Windows 排他锁：ERROR_ACCESS_DENIED 自动 OpenMutexW、WAIT_ABANDONED 安全接管且仅加解锁一次",
-              [(op[0], op[1]) for op in win_ops],
-              [("Create", r"Global\ArkRelayDesktopLock"),
-               ("Open", r"Global\ArkRelayDesktopLock"),
-               ("Wait", 202),
-               ("Release", 202),
-               ("Close", 202)])
-    finally:
-        D._WIN_LOCK_BACKEND = orig_backend
+            pass
+    check("Windows 排他锁：ERROR_ACCESS_DENIED 自动 OpenMutexW、WAIT_ABANDONED 安全接管且仅加解锁一次",
+          [(op[0], op[1]) for op in win_ops],
+          [("Create", r"Global\ArkRelayDesktopLock"),
+           ("Open", r"Global\ArkRelayDesktopLock"),
+           ("Wait", 202),
+           ("Release", 202),
+           ("Close", 202)])
 
 
 def _part_c2_uia():
     """C2 专项验收：uiautomation 控件树点击（严格防按钮子串误触、国产浏览器排除与 COM 异常隔离）。"""
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from types import SimpleNamespace
+
     from ark_relay.core import desktop as D
+    from ark_relay.core import winproc
 
     print("\n[2. uiautomation 控件树点击：防按钮子串误点、国产浏览器排除与 COM 异常隔离]")
     invoked: list[str] = []
     clicked: list[tuple[str, bool]] = []
 
-    class _InvokePat:
-        def __init__(self, label):
-            self.label = label
-
-        def Invoke(self):  # noqa: N802
-            invoked.append(self.label)
-
-    class _Rect:
-        def __init__(self, w=100, h=30):
-            self._w, self._h = w, h
-
-        def width(self):
-            return self._w
-
-        def height(self):
-            return self._h
-
     class _Ctrl:
         def __init__(self, name, ctype, children=(), *, invoke=False, click=True,
                      pname="", pid=0, enabled=True, cname=""):
-            self.Name = name
-            self.ControlTypeName = ctype
-            self._children = list(children)
-            self._invoke = invoke
-            self._click = click
-            self.ProcessName = pname
-            self.ProcessId = pid
-            self.IsEnabled = enabled
-            self.ClassName = cname
-            self.BoundingRectangle = _Rect()
+            self.Name, self.ControlTypeName, self._children = name, ctype, list(children)
+            self._invoke, self._click, self.ProcessName, self.ProcessId = invoke, click, pname, pid
+            self.IsEnabled, self.ClassName = enabled, cname
+            self.BoundingRectangle = SimpleNamespace(width=lambda: 100, height=lambda: 30)
 
         def GetChildren(self):  # noqa: N802
             return list(self._children)
@@ -1694,7 +1137,7 @@ def _part_c2_uia():
             return self._invoke
 
         def GetInvokePattern(self):  # noqa: N802
-            return _InvokePat(self.Name) if self._invoke else None
+            return SimpleNamespace(Invoke=lambda: invoked.append(self.Name)) if self._invoke else None
 
         def Click(self, simulateMove=False):  # noqa: N802
             if not self._click:
@@ -1707,8 +1150,6 @@ def _part_c2_uia():
                 raise RuntimeError("COM 窗口已关闭")
             return super().__getattribute__(item)
 
-    from ark_relay.core import winproc
-
     win_games = _Ctrl("鹰角启动器", "WindowControl", pname="Games", pid=4101, children=[
         _Ctrl("版本更新公告", "TextControl", click=True),
         _Ctrl("查看开始游戏说明", "HyperlinkControl", invoke=True),
@@ -1719,34 +1160,21 @@ def _part_c2_uia():
         _Ctrl("禁用按钮", "ButtonControl", invoke=True, enabled=False),
     ])
     win_other = _Ctrl("记事本", "WindowControl", pname="notepad", pid=4102, children=[
-        _Ctrl("确认", "ButtonControl", invoke=True),
-    ])
-    win_chrome_endfield = _Ctrl(
-        "明日方舟：终末地 Endfield 攻略 - 哔哩哔哩 - Google Chrome",
-        "WindowControl", pname="chrome", pid=4201, children=[
-            _Ctrl("确认", "ButtonControl", invoke=True),
-        ],
-    )
-    win_edge_plain = _Ctrl(
-        "鹰角官网公告",
-        "WindowControl", pid=4202, children=[
-            _Ctrl("确定", "ButtonControl", invoke=True),
-        ],
-    )
-    win_firefox_title = _Ctrl(
-        "鹰角网络 — Mozilla Firefox",
-        "WindowControl", children=[
-            _Ctrl("确定", "ButtonControl", invoke=True),
-        ],
-    )
+        _Ctrl("确认", "ButtonControl", invoke=True)])
+    win_chrome_endfield = _Ctrl("明日方舟：终末地 Endfield 攻略 - 哔哩哔哩 - Google Chrome",
+                                "WindowControl", pname="chrome", pid=4201,
+                                children=[_Ctrl("确认", "ButtonControl", invoke=True)])
+    win_edge_plain = _Ctrl("鹰角官网公告", "WindowControl", pid=4202,
+                           children=[_Ctrl("确定", "ButtonControl", invoke=True)])
+    win_firefox_title = _Ctrl("鹰角网络 — Mozilla Firefox", "WindowControl",
+                              children=[_Ctrl("确定", "ButtonControl", invoke=True)])
     win_broken = _BrokenWin("正在关闭的窗口", "WindowControl")
 
-    class _FakeUia:
-        @staticmethod
-        def GetRootControl():  # noqa: N802
-            return _Ctrl("Desktop", "PaneControl", children=[
-                win_broken, win_other, win_chrome_endfield, win_edge_plain, win_firefox_title, win_games,
-            ])
+    def uia_of(*wins):
+        return type("_Uia", (), {"GetRootControl": staticmethod(
+            lambda: _Ctrl("Desktop", "PaneControl", children=list(wins)))})
+
+    _FakeUia = uia_of(win_broken, win_other, win_chrome_endfield, win_edge_plain, win_firefox_title, win_games)
 
     # 模拟真实 winproc：仅 Games.exe(4101)、chrome.exe(4201)、msedge.exe(4202) 在跑；Endfield.exe 未运行
     fake_procs = {
@@ -1756,56 +1184,85 @@ def _part_c2_uia():
     }
 
     def fake_find_by_name(names, **_kw):
-        hit = []
-        for n in names:
-            hit.extend(fake_procs.get(str(n).lower(), []))
+        hit = [p for n in names for p in fake_procs.get(str(n).lower(), [])]
         return (winproc.ProcState.ALIVE, hit) if hit else (winproc.ProcState.GONE, [])
 
-    def fake_snapshot():
-        rows = [p for plist in fake_procs.values() for p in plist]
-        return (winproc.ProcState.ALIVE, rows)
-
-    orig_find = winproc.find_by_name
-    orig_snap = winproc.snapshot
     winproc.find_by_name = fake_find_by_name
-    winproc.snapshot = fake_snapshot
-    try:
-        desk = D.Desktop(tmpdir("c2-uia-"))
-        check("单窗口 COM 读 ProcessId 抛错不影响找到后续真 Games(PID 4101) 并点击「开始游戏」",
-              (desk.click_uia("开始游戏", focus="Games", uia=_FakeUia), invoked, clicked),
-              (True, ["开始游戏"], []))
-        check("两字短词「更新」严格整名相等，绝不误点「版本更新公告」",
-              desk.click_uia("更新", focus="Games", uia=_FakeUia), False)
-        check("无 InvokePattern 的「确认」退回 Click(simulateMove=False) 命中 Games 窗口而非记事本或 Chrome",
-              (desk.click_uia("确认", focus="Games", uia=_FakeUia), invoked, clicked),
-              (True, ["开始游戏"], [("确认", False)]))
-        check("硬伤 3 回归：Endfield 未运行时严格 fail-closed，绝不越窗点标题含 Endfield 的 Chrome",
-              desk.click_uia("确认", focus="Endfield", uia=_FakeUia), False)
-        check("找不到目标进程时拒绝点击其他窗口",
-              desk.click_uia("确认", focus="NoSuchApp", uia=_FakeUia), False)
-        check("仅允许 ButtonControl，绝不点 HyperlinkControl（即使子串或整名匹配）",
-              desk.click_uia("查看开始游戏", focus="Games", uia=_FakeUia), False)
-        check("不点禁用 ButtonControl",
-              desk.click_uia("禁用按钮", focus="Games", uia=_FakeUia), False)
-        check("title: 匹配按浏览器 PID(msedge) 与标题后缀(Firefox)双排除，绝不点浏览器",
-              (desk.click_uia("确定", focus="title:鹰角官网", uia=_FakeUia),
-               desk.click_uia("确定", focus="title:鹰角网络", uia=_FakeUia)),
-              (False, False))
+    winproc.snapshot = lambda: (winproc.ProcState.ALIVE, [p for plist in fake_procs.values() for p in plist])
+    desk = D.Desktop(tmpdir("c2-uia-"))
+    click = lambda word, focus: desk.click_uia(word, focus=focus, uia=_FakeUia)  # noqa: E731
+    check("单窗口 COM 读 ProcessId 抛错不影响找到后续真 Games(PID 4101) 并点击「开始游戏」",
+          (click("开始游戏", "Games"), invoked, clicked), (True, ["开始游戏"], []))
+    check("两字短词「更新」严格整名相等，绝不误点「版本更新公告」", click("更新", "Games"), False)
+    check("无 InvokePattern 的「确认」退回 Click(simulateMove=False) 命中 Games 窗口而非记事本或 Chrome",
+          (click("确认", "Games"), invoked, clicked), (True, ["开始游戏"], [("确认", False)]))
+    for label, word, focus in (
+            ("硬伤 3 回归：Endfield 未运行时严格 fail-closed，绝不越窗点标题含 Endfield 的 Chrome", "确认", "Endfield"),
+            ("找不到目标进程时拒绝点击其他窗口", "确认", "NoSuchApp"),
+            ("仅允许 ButtonControl，绝不点 HyperlinkControl（即使子串或整名匹配）", "查看开始游戏", "Games"),
+            ("不点禁用 ButtonControl", "禁用按钮", "Games")):
+        check(label, click(word, focus), False)
+    check("title: 匹配按浏览器 PID(msedge) 与标题后缀(Firefox)双排除，绝不点浏览器",
+          (click("确定", "title:鹰角官网"), click("确定", "title:鹰角网络")), (False, False))
 
-        _c2_verify_uia_guards(desk, _Ctrl, invoked, winproc)
-        check("进程表 UNKNOWN 时按进程名查找严格 fail-closed 不点击",
-              desk.click_uia("开始游戏", focus="Games", uia=_FakeUia), False)
-    finally:
-        winproc.find_by_name = orig_find
-        winproc.snapshot = orig_snap
+    # 中等隐患 1/2（按钮防子串误触 + 9 款国产浏览器排除）与 UNKNOWN fail-closed
+    def ok_window(title="鹰角活动页", **kw):
+        """A desktop with one window `title` holding an invokable 确定 button."""
+        return uia_of(_Ctrl(title, "WindowControl", children=[_Ctrl("确定", "ButtonControl", invoke=True)], **kw))
+
+    def clicked_in(cases, focus):
+        return [name for name, uia in cases
+                if desk.click_uia("确定", focus=focus(name) if callable(focus) else focus, uia=uia)]
+
+    trap_uia = uia_of(_Ctrl("启动器", "WindowControl", pid=4101, children=[
+        _Ctrl("开始游戏", "ButtonControl", invoke=True, enabled=False),
+        _Ctrl("开始游戏说明", "ButtonControl", invoke=True),
+        _Ctrl("取消更新游戏", "ButtonControl", invoke=True),
+    ]))
+    check("中等隐患 1：拒绝点击「开始游戏说明」与「取消更新游戏」",
+          (desk.click_uia("开始游戏", focus="Games", uia=trap_uia),
+           desk.click_uia("更新游戏", focus="Games", uia=trap_uia)),
+          (False, False))
+
+    prefix_uia = uia_of(_Ctrl("启动器", "WindowControl", pid=4101, children=[
+        _Ctrl("立即更新游戏", "ButtonControl", invoke=True)]))
+    invoked.clear()
+    check("正向安全前缀「立即更新游戏」可命中「更新游戏」",
+          (desk.click_uia("更新游戏", focus="Games", uia=prefix_uia), invoked),
+          (True, ["立即更新游戏"]))
+
+    # 中等隐患 2 / 三振重建回归：进程表 UNKNOWN 时，结构化窗口类、进程形态与严格标题后缀全覆盖且零误杀游戏标题
+    winproc.find_by_name = lambda *_a, **_k: (winproc.ProcState.UNKNOWN, [])
+    winproc.snapshot = lambda: (winproc.ProcState.UNKNOWN, [])
+    cn_browser_titles = [f"鹰角网络 - {b}" for b in (
+        "360安全浏览器 15.0", "360极速浏览器X", "QQ浏览器", "搜狗高速浏览器", "夸克", "百度浏览器", "2345加速浏览器",
+        "UC浏览器", "猎豹浏览器", "傲游浏览器", "Maxthon", "世界之窗浏览器", "联想浏览器", "华为浏览器",
+        "Cent Browser", "Google Chrome", "Microsoft Edge")] + ["鹰角网络 — Mozilla Firefox"]
+    check("三振重建：18 款国内外浏览器在 title: 模式下 0 次误点",
+          clicked_in([(t, ok_window(t, pid=777)) for t in cn_browser_titles], "title:鹰角网络"), [])
+    # 结构化窗口类守卫：即便标题完全不含浏览器字样、进程表不可读，通用引擎窗类仍直接拦截
+    check("结构化 OS 窗口类守卫拦截 Chromium/Gecko/Trident/TheWorld 窗类",
+          clicked_in([(c, ok_window(cname=c)) for c in ("Chrome_WidgetWin_1", "Chrome_WidgetWin_0",
+                                                        "MozillaWindowClass", "IEFrame", "TheWorld_MainFrame")],
+                     "title:鹰角活动页"), [])
+    # 结构化进程名守卫：常见国内外浏览器可执行名一律拦截
+    check("结构化进程形态守卫拦截 13 类国内外浏览器进程名",
+          clicked_in([(p, ok_window(pname=p)) for p in (
+              "360se", "qqbrowser.exe", "sogouexplorer", "quark", "baidubrowser", "2345explorer", "ucbrowser",
+              "liebao", "maxthon", "theworld", "lenovobrowser", "huaweibrowser", "centbrowser.exe")],
+              "title:鹰角活动页"), [])
+    # 零误杀校验：「终末地 - Edge of Dawn」「终末地 - Edge of Dawn 活动」「Browser 游戏中心」绝不误判为浏览器
+    games = ["终末地 - Edge of Dawn", "终末地 - Edge of Dawn 活动", "Browser 游戏中心"]
+    check("游戏/启动器标题（Edge of Dawn / Browser 游戏中心）不被误判为浏览器",
+          clicked_in([(g, ok_window(g)) for g in games], lambda g: f"title:{g[:4]}"), games)
+    check("进程表 UNKNOWN 时按进程名查找严格 fail-closed 不点击", click("开始游戏", "Games"), False)
 
 
 def _part_c2_wakepy_and_taskshots():
     """C2 专项验收：display_wake.py wakepy 原生防息屏（退化回原周期兜底）+ task_shots.py 排他锁串行化。"""
     import threading
-    import time
     from datetime import datetime, timedelta
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
     from ark_relay.core import desktop as D
     from ark_relay.core.config import SERVER_TZ
     from ark_relay.features import display_wake as dw, task_shots as ts
@@ -1815,56 +1272,38 @@ def _part_c2_wakepy_and_taskshots():
 
     class _FakeMode:
         def __init__(self, active=True):
-            self.active = active
-            self.active_method = "SetThreadExecutionState" if active else None
+            self.active, self.active_method = active, ("SetThreadExecutionState" if active else None)
 
         def __enter__(self):
-            mode_log.append(f"enter:{self.active}")
-            return self
+            return mode_log.append(f"enter:{self.active}") or self
 
         def __exit__(self, *a):
-            mode_log.append("exit")
-            return False
+            return mode_log.append("exit") or False
 
-    log_f = tmpdir("c2-wake-") / "app.log"
-    log_f.write_text("", encoding="utf-8")
-    waker = dw.Waker()
-    tail = dw.Tail(log_f, from_end=False)
-    guard = dw.KeepAwakeGuard(mode_factory=lambda: _FakeMode(active=True))
-    wakes = [0]
+    def setup(hms, active):
+        """An app.log holding one launcher hand-off at 09:`hms`, a Waker, and a guard whose wakepy mode is (in)active."""
+        log_f = tmpdir("c2-wake-") / "app.log"
+        log_f.write_text(f"2026-11-29 09:{hms}.100 | INFO | MaaEnd 自动代理 | 启动方式为「启动器启动」\n", encoding="utf-8")
+        return (log_f, dw.Waker(), dw.Tail(log_f, from_end=False),
+                dw.KeepAwakeGuard(mode_factory=lambda: _FakeMode(active=active)), [0])
 
-    def do_wake():
-        wakes[0] += 1
-        return True
-
+    log_f, waker, tail, guard, wakes = setup("00:00", True)
     t0 = datetime(2026, 11, 29, 9, 0, 0, tzinfo=SERVER_TZ)
-    log_f.write_text("2026-11-29 09:00:00.100 | INFO | MaaEnd 自动代理 | 启动方式为「启动器启动」\n", encoding="utf-8")
-    check("进窗口首次触发：激活 wakepy 并做 1 次物理亮屏",
-          (dw.step(waker, tail, do_wake, t0 + timedelta(seconds=1), guard=guard), guard.active, wakes[0]),
-          (True, True, 1))
+    step = lambda s: dw.step(waker, tail, lambda: wakes.__setitem__(0, wakes[0] + 1) or True,  # noqa: E731
+                             t0 + timedelta(seconds=s), guard=guard)
+    check("进窗口首次触发：激活 wakepy 并做 1 次物理亮屏", (step(1), guard.active, wakes[0]), (True, True, 1))
     check("窗口内 65s/130s 后 wakepy 持续生效，不再冷启 pwsh（wakes 保持 1）",
-          (dw.step(waker, tail, do_wake, t0 + timedelta(seconds=65), guard=guard),
-           dw.step(waker, tail, do_wake, t0 + timedelta(seconds=130), guard=guard),
-           wakes[0]),
-          (False, False, 1))
+          (step(65), step(130), wakes[0]), (False, False, 1))
     with log_f.open("a", encoding="utf-8") as fh:
         fh.write("2026-11-29 09:02:30.000 | INFO | MaaEnd 自动代理 | 运行脚本任务: MaaEnd.exe\n")
-    check("游戏拉起后立即释放 wakepy 锁",
-          (dw.step(waker, tail, do_wake, t0 + timedelta(seconds=151), guard=guard), guard.active, mode_log),
-          (False, False, ["enter:True", "exit"]))
+    check("游戏拉起后立即释放 wakepy 锁", (step(151), guard.active, mode_log), (False, False, ["enter:True", "exit"]))
 
     # wakepy 未激活时无缝退回每 60s 周期叫醒兜底
-    waker2 = dw.Waker()
-    log_f2 = tmpdir("c2-wake-fb-") / "app.log"
-    log_f2.write_text("2026-11-29 09:10:00.100 | INFO | MaaEnd 自动代理 | 启动方式为「启动器启动」\n", encoding="utf-8")
-    tail2 = dw.Tail(log_f2, from_end=False)
-    guard_fail = dw.KeepAwakeGuard(mode_factory=lambda: _FakeMode(active=False))
-    wakes2 = [0]
-    t1 = datetime(2026, 11, 29, 9, 10, 0, tzinfo=SERVER_TZ)
-    dw.step(waker2, tail2, lambda: wakes2.__setitem__(0, wakes2[0] + 1) or True, t1 + timedelta(seconds=1), guard=guard_fail)
-    dw.step(waker2, tail2, lambda: wakes2.__setitem__(0, wakes2[0] + 1) or True, t1 + timedelta(seconds=65), guard=guard_fail)
-    check("wakepy 未激活时无缝退回每 60s 周期叫醒兜底（wakes == 2）",
-          (guard_fail.active, wakes2[0]), (False, 2))
+    _log_f, waker, tail, guard, wakes = setup("10:00", False)
+    t0 = datetime(2026, 11, 29, 9, 10, 0, tzinfo=SERVER_TZ)
+    step(1)
+    step(65)
+    check("wakepy 未激活时无缝退回每 60s 周期叫醒兜底（wakes == 2）", (guard.active, wakes[0]), (False, 2))
 
     print("\n[2. task_shots.py 持全局桌面排他锁串行化截图]")
     shot_order: list[str] = []
@@ -1895,4 +1334,7 @@ def _part_c2_wakepy_and_taskshots():
 
 
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_desktop_focus, _part_desktop_kill, _part_desktop_no_window, _part_desktop_screenshot, _part_desktop_workfiles, _part_spawn_direct, _part_display_wake, _part_selfupdate_atomic_sha256, _part_selfupdate_cos, _part_selfupdate_doors, _part_selfupdate_exit, _part_c2_desktop_lock, _part_c2_uia, _part_c2_wakepy_and_taskshots]))
+    sys.exit(run_parts([_part_desktop_focus, _part_desktop_kill, _part_desktop_no_window, _part_desktop_screenshot,
+                        _part_desktop_workfiles, _part_spawn_direct, _part_display_wake, _part_selfupdate_atomic_sha256,
+                        _part_selfupdate_cos, _part_selfupdate_doors, _part_selfupdate_exit, _part_c2_desktop_lock,
+                        _part_c2_uia, _part_c2_wakepy_and_taskshots]))

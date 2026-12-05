@@ -12,31 +12,10 @@ _SHARED = (check, fails, fx_dir, require, tmpdir)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
-def _stub_win32(*names: str) -> None:
-    """Stand-ins for the Windows-only modules the relay imports (pywin32, wmi, ...) on the Mac."""
-    import types
-
-    class _Any:
-        def __init__(self, *a, **k): pass
-        def __call__(self, *a, **k): return _Any()
-        def __getattr__(self, _): return _Any()
-
-    class _Stub(types.ModuleType):
-        def __getattr__(self, name):
-            if name.startswith("__"):
-                raise AttributeError(name)
-            return _Any
-
-    for name in names:
-        sys.modules.setdefault(name, _Stub(name))
+from _fakes import _stub_win32
 
 
-class _FakeInboxCos:
-    prefix = "relay"
-    host = "bucket.cos.ap-shanghai.myqcloud.com"
-
-    def authorization(self, method, key):
-        return f"sig {method} {key}"
+from _fakes import _FakeInboxCos
 
 
 def _part_blocker02_cos_cmd_and_dual_write():

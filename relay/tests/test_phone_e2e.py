@@ -31,17 +31,9 @@ def _part_phone_mailbox_e2e():  # noqa: C901
     # test_phone.py).
 
 
-    class _Any:
-        def __init__(self, *a, **k): pass
-        def __call__(self, *a, **k): return _Any()
-        def __getattr__(self, _): return _Any()
 
 
-    class _Stub(types.ModuleType):
-        def __getattr__(self, name):
-            if name.startswith("__"):
-                raise AttributeError(name)
-            return _Any
+    from _fakes import _Stub
 
 
     for _name in ("win32serviceutil", "win32service", "win32event", "win32api",

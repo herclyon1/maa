@@ -61,18 +61,15 @@ def python_processes(*, warn: bool = True,
             if whys:
                 # 瞬态查进程表重试成功：记 info（不进日报、不刷群）；全部尝试失败时在下方打 warning 直推企微群。
                 _log_procs.info("程序列表第 %d 次读到了（之前：%s）", i + 1, "、".join(whys))
-            _state["warned"] = False
-            _state["why"] = ""
+            _state.update(warned=False, why="")
             return rows
         whys.append(why)
         _log_procs.info("程序列表这次没读到（第 %d 次，%s）", i + 1, why)
         if i + 1 < ATTEMPTS:
             _sleep(PAUSE_SECONDS)
     _state["why"] = f"试了 {len(whys)} 次都失败（{'、'.join(whys)}）"
-    if not warn:
-        _state["warned"] = True
-    elif not _state["warned"]:
-        _state["warned"] = True
+    already, _state["warned"] = _state["warned"], True
+    if warn and not already:
         _log_procs.warning("程序列表读不到：试了 %d 次都失败（%s）", len(whys), "、".join(whys))
     return None
 
@@ -267,28 +264,16 @@ def _deskew_rect(x1: float, y1: float, x2: float, y2: float,
                  angle_deg: float, width: int, height: int) -> tuple[int, int, int, int]:
     """当 Windows.Media.Ocr 返回非零 TextAngle 时，把纠偏坐标系下的文字框旋回原图像素坐标。
 
-    背景：2026-11-25 终末地 v1.7 启动器背景图倾斜（TextAngle=-5.6 度），若不旋回原图坐标，
-    「开始游戏」按钮会被向下偏移约 40 像素误点到「DirectX 11 启动」。
+    不旋回时，倾斜的启动器背景（TextAngle=-5.6 度）会让「开始游戏」偏下约 40 像素误点到「DirectX 11 启动」。
     """
     if abs(angle_deg) > 0.01 and x2 > x1:
         rad = math.radians(angle_deg)
         cos_a, sin_a = math.cos(rad), math.sin(rad)
         cx, cy = width / 2.0, height / 2.0
-        rx1 = ry1 = 1e9
-        rx2 = ry2 = -1e9
-        for px, py in ((x1, y1), (x2, y1), (x1, y2), (x2, y2)):
-            dx, dy = px - cx, py - cy
-            nx = cx + dx * cos_a - dy * sin_a
-            ny = cy + dx * sin_a + dy * cos_a
-            if nx < rx1:
-                rx1 = nx
-            if ny < ry1:
-                ry1 = ny
-            if nx > rx2:
-                rx2 = nx
-            if ny > ry2:
-                ry2 = ny
-        x1, y1, x2, y2 = rx1, ry1, rx2, ry2
+        pts = [(cx + (px - cx) * cos_a - (py - cy) * sin_a, cy + (px - cx) * sin_a + (py - cy) * cos_a)
+               for px, py in ((x1, y1), (x2, y1), (x1, y2), (x2, y2))]
+        x1, y1 = min(p[0] for p in pts), min(p[1] for p in pts)
+        x2, y2 = max(p[0] for p in pts), max(p[1] for p in pts)
     return int(x1), int(y1), int(x2 - x1), int(y2 - y1)
 
 
@@ -953,8 +938,7 @@ class Desktop:
                 return None
 
         # 先检查同步返回的结果（如测试替身或极快完成），无需额外建目录监听
-        data = _try_read_res()
-        if data is not None:
+        if (data := _try_read_res()) is not None:
             _drop(req, res)
             return data
 
@@ -969,25 +953,18 @@ class Desktop:
             watching = False
         deadline = time.monotonic() + (timeout or self.timeout)
         try:
-            while True:
-                data = _try_read_res()
-                if data is not None:
-                    # The answer is in `data` now; the request and the result file are
-                    # not read again. The screenshot stays (WORK_KEEP_SECONDS).
-                    _drop(req, res)
-                    return data
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    break
+            while (data := _try_read_res()) is None and (left := deadline - time.monotonic()) > 0:
                 wake.clear()
                 # 再查一次防止结果在 wake.clear() 前瞬间落盘
-                data = _try_read_res()
-                if data is not None:
-                    _drop(req, res)
-                    return data
+                if (data := _try_read_res()) is not None:
+                    break
                 # 有原生目录监听时事件驱动唤醒（上限 5s 兜底）；无监听时退避等待
-                wait_cap = 5.0 if watching else 0.5
-                wake.wait(timeout=min(left, wait_cap))
+                wake.wait(timeout=min(left, 5.0 if watching else 0.5))
+            if data is not None:
+                # The answer is in `data` now; the request and the result file are
+                # not read again. The screenshot stays (WORK_KEEP_SECONDS).
+                _drop(req, res)
+                return data
         finally:
             if watching:
                 stop_watch.set()
@@ -1198,13 +1175,9 @@ def _is_browser_exe(proc_name: str, exe_path: str = "") -> bool:
     stem = proc_name.strip().lower().removesuffix(".exe")
     if not stem and exe_path:
         stem = exe_path.replace("/", "\\").rsplit("\\", 1)[-1].lower().removesuffix(".exe")
-    if _is_browser_stem(stem):
-        return True
-    if exe_path:
-        dir_parts = [seg.lower() for seg in exe_path.replace("/", "\\").split("\\")[:-1] if seg]
-        if any("browser" in seg or seg in _BROWSER_DIR_NAMES for seg in dir_parts):
-            return True
-    return False
+    return _is_browser_stem(stem) or any(
+        "browser" in seg or seg in _BROWSER_DIR_NAMES
+        for seg in (s.lower() for s in exe_path.replace("/", "\\").split("\\")[:-1] if s))
 
 
 def _is_browser_window(win, pid_map: dict[int, winproc.ProcInfo]) -> bool:
@@ -1250,12 +1223,8 @@ def _uia_find_window(uia, focus: str | None):
         if not want:
             return None
         pid_map = _uia_pid_map()
-        for w in children:
-            if _is_browser_window(w, pid_map):
-                continue
-            if want in _uia_win_str(w, "Name"):
-                return w
-        return None
+        return next((w for w in children
+                     if not _is_browser_window(w, pid_map) and want in _uia_win_str(w, "Name")), None)
     # 按进程名定位：先用 Batch 3A 原生 winproc 拿真实在跑 PID 集合，拿不到一律 fail-closed 拒点
     exe_name = focus if focus.lower().endswith(".exe") else f"{focus}.exe"
     try:
@@ -1267,11 +1236,7 @@ def _uia_find_window(uia, focus: str | None):
     pids = {int(p.pid) for p in infos if int(p.pid) > 0}
     if not pids:
         return None
-    for w in children:
-        wpid = _uia_win_pid(w)
-        if wpid in pids:
-            return w
-    return None
+    return next((w for w in children if _uia_win_pid(w) in pids), None)
 
 
 def _uia_match_rank(ctrl_name: str, ctrl_type: str, wants: list[str]) -> "tuple[int, int] | None":

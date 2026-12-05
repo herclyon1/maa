@@ -82,11 +82,8 @@ def iter_nodes(coll) -> list[tuple[dict, dict]]:
     if not is_collection(coll):
         return []
     data = coll["data"]
-    out = []
-    for entry in coll["order"]:
-        if isinstance(entry, dict) and isinstance(item := data.get(entry.get("uid")), dict):
-            out.append((entry, item))
-    return out
+    return [(entry, item) for entry in coll["order"]
+            if isinstance(entry, dict) and isinstance(item := data.get(entry.get("uid")), dict)]
 
 
 # The key each script type keeps its users under in scripts.yaml: on the machine's AUTO-MAS
@@ -219,10 +216,7 @@ def set_scalar(raw: str, path: tuple, value: Any) -> str:
         else:
             cand = norm[:colon + 1] + " " + rendered + norm[colon + 1:]
     want = loads(norm)
-    node = want
-    for key in path[:-1]:
-        node = node[key]
-    node[path[-1]] = value
+    _dig(want, path[:-1])[path[-1]] = value
     got = loads(cand)
     if got != want or type(_dig(got, path)) is not type(value):
         raise ValueError(f"{'.'.join(map(str, path))} 改写后读回来不对，已拒绝改写")
@@ -500,8 +494,7 @@ def check(automas_dir, version: str = "") -> Result:
         if item.since and (have is None or have < version_key(item.since)):
             continue
         judged += 1
-        ok = all(_has(n, item.group, item.key) for n in nodes)
-        if not ok:
+        if not all(_has(n, item.group, item.key) for n in nodes):
             missing.append(item)
     return Result(missing, unreadable, judged)
 
@@ -543,15 +536,10 @@ def check_maaend_preupdate(automas_dir=None, scripts=None) -> list[str]:
     if takeover is not True:
         now = "读不到这一项" if takeover is None else ("关着" if takeover is False else "不是开着")
         gaps.append(f"终末地开跑前由调度程序接管更新：{now}")
-    chan = upd.get("Channel")
-    chan_norm = str(chan or "").strip().lower()
+    chan_norm = str(upd.get("Channel") or "").strip().lower()
     if chan_norm != MAAEND_PREUPDATE_WANT_CHANNEL:
-        if not chan_norm:
-            now = "读不到这一项"
-        elif chan_norm == "stable":
-            now = "现在是稳定版而不是测试版"
-        else:
-            now = "现在不是测试版"
+        now = ("读不到这一项" if not chan_norm else
+               "现在是稳定版而不是测试版" if chan_norm == "stable" else "现在不是测试版")
         gaps.append(f"终末地更新通道：{now}")
     return gaps
 
@@ -933,9 +921,7 @@ def read_okww(automas_dir, okww_dir) -> dict:
     cases = _okww_cases(okww_dir)
     for name, wanted in OKWW_SHOWN.items():
         f = okww_file(automas_dir, name)
-        if not f or not f.is_file():
-            continue
-        if (doc := _okww_doc(f)) is None:
+        if not f or not f.is_file() or (doc := _okww_doc(f)) is None:
             continue
         for key in wanted:
             if key not in doc:
@@ -952,9 +938,7 @@ def read_okww(automas_dir, okww_dir) -> dict:
                 out["display"][path] = disp
     for name, wanted in OKWW_READONLY.items():
         f = okww_file(automas_dir, name)
-        if not f or not f.is_file():
-            continue
-        if (doc := _okww_doc(f)) is None:
+        if not f or not f.is_file() or (doc := _okww_doc(f)) is None:
             continue
         for key in wanted:
             if key in doc:
@@ -1031,14 +1015,6 @@ def write_okww(automas_dir, path: str, value, okww_dir=None) -> tuple[bool, str]
     b_s = f"{before}（{b_disp}）" if b_disp else repr(before)
     n_s = f"{now}（{n_disp}）" if n_disp else repr(now)
     return True, f"「{key}」：{b_s} → {n_s}"
-
-
-# MAA and OK-WW config live in mastercfg_maa / mastercfg_okww; callers and tests
-# say mastercfg.<name>, so those names are importable from here too.
-
-
-# This module's public names plus every name re-exported from the modules above
-# (callers and tests say mastercfg.<name>); pyflakes and ruff count a listed name as used.
 
 
 # A WARNING is a group message (errwatch), and read_maaend runs on every phone
@@ -1155,8 +1131,7 @@ def jsonc(path: Path) -> dict:
         data = _fast_json_decode(norm_bytes)
 
     with _JSONC_CACHE_LOCK:
-        stale = [k for k in _JSONC_CACHE if k[0] == path_str and k != cache_key]
-        for k in stale:
+        for k in [k for k in _JSONC_CACHE if k[0] == path_str and k != cache_key]:
             _JSONC_CACHE.pop(k, None)
         if len(_JSONC_CACHE) >= _JSONC_CACHE_MAX and cache_key not in _JSONC_CACHE:
             _JSONC_CACHE.pop(next(iter(_JSONC_CACHE)), None)
@@ -1194,17 +1169,12 @@ def _maaend_instance(doc: dict) -> dict:
     the first one when none is marked (11-08 [D-08]: a second instance listed
     first had its tasks edited instead)."""
     ins = [i for i in (doc.get("instances") or []) if isinstance(i, dict)]
-    for i in ins:
-        if i.get("id") == "automas" or i.get("name") == "AUTO-MAS":
-            return i
-    return ins[0] if ins else {}
+    return next((i for i in ins if i.get("id") == "automas" or i.get("name") == "AUTO-MAS"),
+                ins[0] if ins else {})
 
 
 def _maaend_task(doc: dict, name: str) -> dict | None:
-    for t in _maaend_instance(doc).get("tasks", []):
-        if t.get("taskName") == name:
-            return t
-    return None
+    return next((t for t in _maaend_instance(doc).get("tasks", []) if t.get("taskName") == name), None)
 
 
 def set_maaend_enabled(task: dict, on: bool, controller_name) -> bool:
@@ -1286,13 +1256,6 @@ def _read_maaend_defs(maaend_dir) -> "tuple[dict, dict, list[tuple[Path, str | N
             if isinstance(t, dict) and t.get("name"):
                 tasks.setdefault(t["name"], t)
     return opts, tasks, unread, listed
-
-
-def _maaend_option_def(maaend_dir, task_name: str, opt: str, opts: dict | None = None) -> dict:
-    """The definition of one option, from the install-wide index."""
-    if opts is None:
-        opts, _ = _maaend_defs(maaend_dir)
-    return opts.get(opt) or {}
 
 
 def _switch_on(case_name) -> bool:
@@ -1433,7 +1396,6 @@ def read_maaend(automas_dir, maaend_dir) -> dict:
         task = _maaend_task(doc, task_name)
         if task is None:
             continue
-        defs = all_opts
         decl = all_tasks.get(task_name) or {}
         out["labels"][f"{task_name}/@enabled"] = zh(
             decl.get("label") or f"$task.{task_name}.label")
@@ -1442,7 +1404,7 @@ def read_maaend(automas_dir, maaend_dir) -> dict:
             if opt == "@enabled":
                 out["values"][key] = bool(task.get("enabled"))
                 continue
-            d = defs.get(opt) or _maaend_option_def(maaend_dir, task_name, opt, defs)
+            d = all_opts.get(opt) or {}
             cur = (task.get("optionValues") or {}).get(opt)
             if cur is None:
                 # Not in the config yet: MaaEnd then runs its default. Show the
@@ -1530,7 +1492,7 @@ def write_maaend(automas_dir, maaend_dir, path: str, value) -> tuple[bool, str]:
             return True, f"{task_name} 本来就是{'开' if before else '关'}着的"
         set_maaend_enabled(task, bool(value), ctrl)
     else:
-        d = _maaend_option_def(maaend_dir, task_name, opt)
+        d = _maaend_defs(maaend_dir)[0].get(opt) or {}
         if not d:
             # The values a write may take come from MaaEnd's own definition of the item:
             # without it nothing can be checked, and nothing is written.
@@ -1955,4 +1917,6 @@ def migrate_maaend_options(automas_dir, maaend_dir) -> tuple[list[str], str]:
                      + "\n".join(f"· {c}" for c in changes)
                      + f"\n（原文件备份为 {bak.name}）")
 
+# This module's names that callers and tests say mastercfg.<name> for; pyflakes and ruff
+# count a listed name as used.
 __all__ = ['MAAEND_SHOWN', 'MAAEND_TREE_GROUP', 'MAAEND_TREE_TASKS', 'MAA_AWARD', 'MAA_AWARD_PATHS', 'MAA_DRONES', 'MAA_DRONES_PATH', 'MAA_SINGLETON_TASKS', 'OKWW_READONLY', 'OKWW_SHOWN', 'OKWW_SUBS', '_LIST', '_last_error', '_maa_award', '_maa_awards', '_maa_infrast', '_maa_infrasts', '_maa_task', '_maa_tasks', '_okww_cases', '_okww_doc', '_write_maa_award', '_write_maa_copies', 'log', 'maa_master', 'maaend_master', 'migrate_maaend_options', 'okww_file', 'prune_maaend_orphans', 'read_maa', 'read_maaend', 'read_okww', 'set_maaend_enabled', 'write_maa', 'write_maaend', 'write_okww']

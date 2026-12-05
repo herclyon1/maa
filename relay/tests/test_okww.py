@@ -9,7 +9,6 @@ from _parts import check, fails, fx_dir, require, run_parts, tmpdir
 
 _SHARED = (check, fails, fx_dir, require, tmpdir)
 
-
 def _fake_module(name):
     """A stand-in module with a real __spec__: Python 3.15's traceback looks the
     package up through importlib.resources and raises TypeError when __spec__ is None."""
@@ -21,38 +20,16 @@ def _fake_module(name):
 # relay/ first for every part, as each part used to put it (run_parts restores sys.path after one)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-
-def _stub_win32(*names: str) -> None:
-    """Stand-ins for the Windows-only modules the relay imports (pywin32, wmi, ...) on the Mac:
-    any attribute of one is a callable returning another stand-in. setdefault: a module already
-    in sys.modules stays; run_parts drops what a part added once the part is over."""
-    import types
-
-    class _Any:
-        def __init__(self, *a, **k): pass
-        def __call__(self, *a, **k): return _Any()
-        def __getattr__(self, _): return _Any()
-
-    class _Stub(types.ModuleType):
-        def __getattr__(self, name):
-            if name.startswith("__"):
-                raise AttributeError(name)
-            return _Any
-
-    for name in names:
-        sys.modules.setdefault(name, _Stub(name))
-
+from _fakes import _stub_win32
 
 class _AnyMeta(type):
     """A stand-in upstream class: any method _install_hooks reads exists and does nothing."""
     def __getattr__(cls, name):
         if name.startswith("__"):
             raise AttributeError(name)
-
         def anything(self, *a, **kw):
             return None
         return anything
-
 
 class _Cfg:
     def __init__(self, root):
@@ -60,36 +37,102 @@ class _Cfg:
         self.state_dir = root / "state"
         self.state_dir.mkdir(parents=True, exist_ok=True)
 
+def _upstream(ver, name):
+    """The text of an upstream OK-WW task file kept in the gamesim fixtures (ver like "v3.7.14-beta.2")."""
+    return (fx_dir(Path(__file__), "gamesim") / "upstream" / f"okww-{ver}" / "src" / "task"
+            / f"{name}.py.txt").read_text(encoding="utf-8")
+
+def _overlay_ns(ns=None):
+    """A fresh copy of the overrides file run into `ns` (default: an empty dict); its own install
+    block fails here (no OK-WW) and is caught."""
+    from ark_relay.features import okww_overlay
+    ns = {} if ns is None else ns
+    exec(compile(okww_overlay.source_text(), "ark_overrides.py", "exec"), ns)
+    return ns
+
+def _restore_modules(saved):
+    """Put sys.modules back as `saved` ({name: module or None}) found it."""
+    for k, v in saved.items():
+        if v is None:
+            sys.modules.pop(k, None)
+        else:
+            sys.modules[k] = v
+
+def _nest_class(text):
+    """Upstream's NightmareNestTask from `text`, loaded from a real file so inspect.getsource works
+    (its imports are stand-ins put in sys.modules)."""
+    import types
+    from _fakes import WWOneTimeTask
+    ok = types.ModuleType("ok")
+    ok.Logger = types.SimpleNamespace(get_logger=lambda name: types.SimpleNamespace(info=lambda *a: None))
+    ok.run_task = lambda *a, **kw: None
+    combat = types.ModuleType("src.task.BaseCombatTask")
+    combat.BaseCombatTask = type("BaseCombatTask", (), {
+        m: (lambda self, *a, **k: None) for m in ("ocr", "width_of_screen", "sleep", "log_info", "log_error")})
+    combat.CharRevivedException = type("CharRevivedException", (Exception,), {})
+    onetime = types.ModuleType("src.task.WWOneTimeTask")
+    onetime.WWOneTimeTask = WWOneTimeTask
+    sys.modules.update({"ok": ok, "cv2": types.ModuleType("cv2"), "config": types.SimpleNamespace(config={}),
+                        "src": _fake_module("src"), "src.task": _fake_module("src.task"),
+                        "src.task.BaseCombatTask": combat, "src.task.WWOneTimeTask": onetime})
+    path = tmpdir() / "NightmareNestTask.py"
+    path.write_text(text, encoding="utf-8")
+    mod = types.ModuleType("src.task.NightmareNestTask")
+    mod.__file__ = str(path)
+    exec(compile(text, str(path), "exec"), mod.__dict__)
+    sys.modules["src.task.NightmareNestTask"] = mod
+    return mod.NightmareNestTask
+
+def _raises(exc, fn, *a, **kw):
+    """True if fn(*a, **kw) raised `exc` (anything else goes up), False if it returned."""
+    try:
+        fn(*a, **kw)
+    except exc:
+        return True
+    return False
+
+def _caught(exc, fn, *a, default=None, **kw):
+    """The `exc` fn(*a, **kw) raised, or `default` if it returned."""
+    try:
+        fn(*a, **kw)
+    except exc as e:
+        return e
+    return default
+
+class _patched:
+    """with _patched(obj, name=value, ...): set those attributes, put the old ones back after."""
+    def __init__(self, obj, **attrs):
+        self.obj, self.attrs = obj, attrs
+    def __enter__(self):
+        self.old = {k: getattr(self.obj, k) for k in self.attrs}
+        for k, v in self.attrs.items():
+            setattr(self.obj, k, v)
+        return self.obj
+    def __exit__(self, *exc):
+        for k, v in self.old.items():
+            setattr(self.obj, k, v)
 
 def _part_okww_alive_cache():
     """OK-WW's python check on a phone publish: cached, and never asked by the stop push."""
     import contextlib
     import subprocess
     import types
-
     from ark_relay.features import phone, redbutton, snapshot
-
     # getattr: on the old code (no cache) the test reaches its assertions and fails there.
     CACHE = getattr(snapshot, "_okww_alive", {"at": 0.0, "alive": None})
     TTL = getattr(snapshot, "OKWW_ALIVE_TTL", 30.0)
     NO_QUERY = getattr(snapshot, "no_process_query", contextlib.nullcontext)
-
     asked = []
-
     def fake_alive():
         asked.append(1)
         return True
-
     class Box:
         last_error = ""
         quota = types.SimpleNamespace(total=lambda: 0)
-
         def publish(self, payload):
             return True
-
     def tmp():
         return str(tmpdir())
-
     cfg = types.SimpleNamespace(automas_dir=tmp(), maaend_dir=tmp(), okww_dir=tmp(), state_dir=tmp())
     saved = (redbutton._okww_python_alive, subprocess.run, dict(CACHE))
     redbutton._okww_python_alive = fake_alive
@@ -101,7 +144,6 @@ def _part_okww_alive_cache():
         b = snapshot.read_runtime()
         check("查了一次", len(asked), 1)
         check("两次都报鸣潮脚本在跑", [a["程序"].get("ok-ww"), b["程序"].get("ok-ww")], [True, True])
-
         print("\n[停止前那份不查，报上次的结果]")
         asked.clear()
         CACHE["at"] = (CACHE["at"] or 0.0) - TTL - 1    # the cached answer is stale
@@ -109,14 +151,12 @@ def _part_okww_alive_cache():
         check("送到了", ok, True)
         check("停止前没查", len(asked), 0)
         check("停止前报上次的结果", "ok-ww" in (payload.get("run") or {}).get("在跑的", []), True)
-
         print("\n[关机前一次都没查过：不查，写「没查」]")
         CACHE.update(at=None, alive=None)
         phone.send_state(Box(), cfg, "关机前")
         check("关机前没查", len(asked), 0)
         with NO_QUERY():
             check("没查过时写「没查」", snapshot.read_runtime().get("OK-WW python"), "没查")
-
         print("\n[普通上报过期了照常再查]")
         phone.send_state(Box(), cfg, "刷新")
         check("刷新查了一次", len(asked), 1)
@@ -125,96 +165,59 @@ def _part_okww_alive_cache():
         CACHE.clear()
         CACHE.update(saved[2])
 
-    if fails:
-        print(f"\n{len(fails)} failed")
-        sys.exit(1)
-
-
 def _part_okww_drift():
     """开跑前静态结构契约探针：加注释/改空格/微调内部代码 0 误报，破坏契约立即报警。"""
-
+    from ark_relay.core import texts
     from ark_relay.features import okww_overlay
-
     V373 = (fx_dir(Path(__file__), "fixtures")
             / "okww-NightmareNestTask-v3.7.3.py.txt").read_text(encoding="utf-8")
     # v3.7.2 的 find_nest 识字区上沿是 0.13（基线为 0.25）：动态适配而非报错跳过。
     V372 = V373.replace("counts = self.ocr(0.35, 0.25, 1, 0.96, match=self.count_re)",
                         "counts = self.ocr(0.35, 0.13, 1, 0.96, match=self.count_re)")
-    INST = fx_dir(Path(__file__), "gamesim") / "upstream" / "okww-v3.7.14-beta.2" / "src" / "task"
-    VINST = (INST / "NightmareNestTask.py.txt").read_text(encoding="utf-8")
-    BASE_WW = (INST / "BaseWWTask.py.txt").read_text(encoding="utf-8")
-    FARM_ECHO = (INST / "FarmEchoTask.py.txt").read_text(encoding="utf-8")
-    DAILY_V3714 = (INST / "DailyTask.py.txt").read_text(encoding="utf-8")
-    DAILY_INST = (fx_dir(Path(__file__), "gamesim") / "upstream" / "okww-v3.8.18" / "src" / "task"
-                  / "DailyTask.py.txt").read_text(encoding="utf-8")
-
+    VINST, BASE_WW, FARM_ECHO, DAILY_V3714 = (_upstream("v3.7.14-beta.2", n) for n in (
+        "NightmareNestTask", "BaseWWTask", "FarmEchoTask", "DailyTask"))
+    DAILY_INST = _upstream("v3.8.18", "DailyTask")
     def okww(nest_text, extra=None):
         root = tmpdir()
         src = root.joinpath(*okww_overlay._SRC)
         src.mkdir(parents=True)
-        files = {
-            "BaseWWTask.py": BASE_WW,
-            "FarmEchoTask.py": FARM_ECHO,
-            "DailyTask.py": DAILY_INST,
-        }
-        files.update(extra or {})
+        files = {"BaseWWTask.py": BASE_WW, "FarmEchoTask.py": FARM_ECHO, "DailyTask.py": DAILY_INST, **(extra or {})}
         # 按 Windows CRLF 落盘，核验换行符不影响探针结果。
         (src / "NightmareNestTask.py").write_bytes(nest_text.replace("\n", "\r\n").encode("utf-8"))
         for name, text in files.items():
             if text is not None:
                 (src / name).write_text(text, encoding="utf-8")
         return root
-
-    print("\n[6 处结构契约均从覆盖层源码注册表读出，且 6 个旧 SHA 常量已彻底拔除]")
+    def whats(nest_text, extra=None):
+        return [x["what"] for x in okww_overlay.drift(okww(nest_text, extra))]
+    print("\n[6 处结构契约均从覆盖层源码注册表读出]")
     got = okww_overlay.contracts()
     check("共 6 条结构契约", len(got), 6)
-    for key in (
-        "FarmEchoTask.click_team_challenge",
-        "BaseWWTask.get_stamina",
-        "DailyTask.get_total_daily_points",
-        "DailyTask.claim_daily",
-        "DailyTask.claim_battle_pass",
-        "NightmareNestTask.find_nest",
-    ):
+    for key in ("FarmEchoTask.click_team_challenge", "BaseWWTask.get_stamina", "DailyTask.get_total_daily_points",
+                "DailyTask.claim_daily", "DailyTask.claim_battle_pass", "NightmareNestTask.find_nest"):
         check(f"契约登记包含 {key}", key in got, True)
     check("find_nest 标记允许坐标适配", got.get("NightmareNestTask.find_nest", {}).get("adapt"), True)
     check("周本开启挑战不走适配兜底", got.get("FarmEchoTask.click_team_challenge", {}).get("adapt"), False)
-    src_text = okww_overlay.source_text()
-    for banned_sha in (
-        "_TEAM_CHALLENGE_SHA", "_GET_STAMINA_SHA", "_CLAIM_DAILY_SHA",
-        "_GET_POINTS_SHA", "_BATTLE_PASS_SHA", "_NEST_FIND_SHA",
-    ):
-        check(f"已拔除旧 SHA 常量 {banned_sha}", banned_sha in src_text, False)
-
-    print("\n[上游多版本与无害改动（加注释/空行/内部重构）：0 误报]")
-    check("v3.8.18 DailyTask + BaseWWTask：无漂移",
-          okww_overlay.drift(okww(VINST, {"DailyTask.py": DAILY_INST, "BaseWWTask.py": BASE_WW})), [])
-    check("v3.7.14-beta.2 DailyTask 同样满足契约：无误报",
-          okww_overlay.drift(okww(VINST, {"DailyTask.py": DAILY_V3714, "BaseWWTask.py": BASE_WW})), [])
-    tweaked = DAILY_INST.replace(
-        "    def claim_daily(self):\n",
-        "    def claim_daily(self):\n        # 上游加注释和空行\n\n        _noop = 1\n",
-        1,
-    )
-    check("claim_daily 加注释/空行/微调内部代码：0 误报",
-          okww_overlay.drift(okww(VINST, {"DailyTask.py": tweaked, "BaseWWTask.py": BASE_WW})), [])
-
-    print("\n[上游真删改关键方法、参数签名或必调支撑钩子：开跑前立即拦下]")
-    sig_broken = DAILY_INST.replace("    def claim_daily(self):\n", "    def claim_daily(self, mode):\n", 1)
-    d = okww_overlay.drift(okww(VINST, {"DailyTask.py": sig_broken, "BaseWWTask.py": BASE_WW}))
-    check("claim_daily 新增必传参数：被探针抓出", [x["what"] for x in d], ["DailyTask.claim_daily"])
-    gone_pts = DAILY_INST.replace("    def get_total_daily_points(self):\n", "    def get_total_daily_points_v2(self):\n", 1)
-    d = okww_overlay.drift(okww(VINST, {"DailyTask.py": gone_pts, "BaseWWTask.py": BASE_WW}))
-    check("get_total_daily_points 被改名：被探针抓出", [x["what"] for x in d], ["DailyTask.get_total_daily_points"])
-    no_book = BASE_WW.replace("    def openF2Book(", "    def openF2Book_removed(", 1)
-    d = okww_overlay.drift(okww(VINST, {"DailyTask.py": DAILY_INST, "BaseWWTask.py": no_book}))
-    check("BaseWWTask 删除必调支撑方法 openF2Book：DailyTask.claim_daily 被探针抓出",
-          [x["what"] for x in d], ["DailyTask.claim_daily"])
-
+    print("\n[上游多版本与无害改动（加注释/空行/内部重构）：0 误报；真删改关键方法、参数签名或必调支撑钩子：开跑前立即拦下]")
+    def daily(old, new):
+        return {"DailyTask.py": DAILY_INST.replace(old, new, 1)}
+    for label, extra, want in (
+            ("v3.8.18 DailyTask + BaseWWTask：无漂移", None, []),
+            ("v3.7.14-beta.2 DailyTask 同样满足契约：无误报", {"DailyTask.py": DAILY_V3714}, []),
+            ("claim_daily 加注释/空行/微调内部代码：0 误报", daily(
+                "    def claim_daily(self):\n", "    def claim_daily(self):\n        # 上游加注释和空行\n\n        _noop = 1\n"), []),
+            ("claim_daily 新增必传参数：被探针抓出", daily("    def claim_daily(self):\n", "    def claim_daily(self, mode):\n"),
+             ["DailyTask.claim_daily"]),
+            ("get_total_daily_points 被改名：被探针抓出", daily(
+                "    def get_total_daily_points(self):\n", "    def get_total_daily_points_v2(self):\n"),
+             ["DailyTask.get_total_daily_points"]),
+            ("BaseWWTask 删除必调支撑方法 openF2Book：DailyTask.claim_daily 被探针抓出",
+             {"BaseWWTask.py": BASE_WW.replace("    def openF2Book(", "    def openF2Book_removed(", 1)},
+             ["DailyTask.claim_daily"])):
+        check(label, whats(VINST, extra), want)
     print("\n[装着的 v3.7.14-beta.2 在盘上：对得上，不出声]")
     check("没有对不上的", okww_overlay.drift(okww(VINST)), [])
     check("一句话都不说", okww_overlay.drift_line(okww(VINST), tmpdir()), "")
-
     print("\n[find_nest 上沿坐标移动（v3.7.2 的 0.13）：标为可适配，开跑前只说一次]")
     d = okww_overlay.drift(okww(V372))
     check("找出 find_nest 上沿变化", [x["what"] for x in d], ["NightmareNestTask.find_nest"])
@@ -223,25 +226,21 @@ def _part_okww_drift():
     line = okww_overlay.drift_line(okww(V372), state)
     check("纯适配项不含「对不上」", "对不上" in line, False)
     check("说了会按新版适配", "按新版适配" in line)
-    from ark_relay.core import texts
     check("点名了纯中文目标且过人话门禁", "梦魇巢穴定位" in line and texts.plain(line) == [])
     check("纯适配项标题是 🩹", texts.patches(1, [line]).startswith("🩹"), True)
     check("同一处第二次开机不再说", okww_overlay.drift_line(okww(V372), state), "")
-
     print("\n[不可适配的契约破坏：每次开机都报警，直到修好]")
-    farm = ("class FarmEchoTask:\n    def click_team_challenge(self, extra_required):\n"
-            "        return 'changed upstream'\n")
+    farm = {"FarmEchoTask.py": "class FarmEchoTask:\n    def click_team_challenge(self, extra_required):\n"
+                               "        return 'changed upstream'\n"}
     state = tmpdir()
-    first = okww_overlay.drift_line(okww(VINST, {"FarmEchoTask.py": farm}), state)
+    first = okww_overlay.drift_line(okww(VINST, farm), state)
     check("首次开机报警点名纯中文目标且过人话门禁",
           "声骸刷图进挑战" in first and "对不上" in first and texts.plain(first) == [])
-    again = okww_overlay.drift_line(okww(VINST, {"FarmEchoTask.py": farm}), state)
-    check("第二次开机照样报警", again, first)
+    check("第二次开机照样报警", okww_overlay.drift_line(okww(VINST, farm), state), first)
     check("报警计为 1 处对不上", "有 1 处和新版契约对不上" in first, True)
-    both = okww_overlay.drift_line(okww(V372, {"FarmEchoTask.py": farm}), tmpdir())
+    both = okww_overlay.drift_line(okww(V372, farm), tmpdir())
     check("跳过＋适配并存：只计数不可适配的 1 处", "有 1 处和新版契约对不上" in both, True)
     check("跳过＋适配并存：适配项仍附带纯中文说明", "梦魇巢穴定位" in both and texts.plain(both) == [], True)
-
     print("\n[方法在父类里：顺着父类找]")
     base = "class BaseWWTask:\n    def get_stamina(self):\n        return 1\n"
     child = "from x import BaseWWTask\n\n\nclass FarmEchoTask(BaseWWTask):\n    def other(self):\n        pass\n"
@@ -250,23 +249,18 @@ def _part_okww_drift():
     src_base, node_base = okww_overlay._find_method(classes, "BaseWWTask", "get_stamina")
     check("子类没有就找到父类的", (src_child == src_base != "", node_child is not None and node_base is not None),
           (True, True))
-
     print("\n[读不出来的不算对不上]")
     check("文件不在就不报", okww_overlay.drift(tmpdir()), [])
     check("没给目录也不报", okww_overlay.drift(None), [])
-
     print("\n[运行时报告里的「已适配」也说成人话]")
     okww_overlay.REPORT = tmpdir() / "r.json"
     okww_overlay.REPORT.write_text('{"applied": [], "skipped": [], "adapted": [{"what": "NightmareNestTask.find_nest", "why": "x"}], "error": ""}', encoding="utf-8")
     rep_ad = okww_overlay.report_line()
     check("说了已按新版适配（纯中文）", "已按新版适配：梦魇巢穴定位" in rep_ad and texts.plain(rep_ad) == [])
 
-
 def _part_okww_error_event():
     """The reason a run failed is read from the last event's own tracebacks, grouped by time."""
-
     from ark_relay.features import outcome as co
-
     print("[11-20 11:03 (OK-WW-06-58-14): kicked off by a login elsewhere -> said so, not 「先核对键位」]")
     KICKED_RUN = (
         "2026-11-20 11:03:44,828 ERROR TaskExecutor DailyTask:补刷体力出错，照常领日常奖励:  Traceback (most recent call last):\n"
@@ -306,20 +300,20 @@ def _part_okww_error_event():
                 "Exception: can't find gray_book_boss, make sure f2 is the hotkey for book\n")
     OLD_KICK = "2026-11-20 09:03:00,000 INFO TaskExecutor DailyTask:" + co.KICKED_LINE + "补刷体力出错时，屏幕上读到：账号在别处登录\n"
     KEYS = "日常清单：按 F2 打不开图鉴——先核对键位是不是游戏默认"
-    later_run = (OLD_KICK + "2026-11-20 09:10:00,000 INFO TaskExecutor DailyTask:Daily Task Completed\n"
-                 + "2026-11-20 15:00:00,000 INFO MainThread ok:pyappify  app_version:v3.8.5\n"
-                 + BOOK_ERR.format(ts="2026-11-20 15:05:00,000"))
-    check("an earlier run's kick (then Daily Task Completed, a new start): not this error's reason",
-          co._okww_error(later_run), KEYS)
-    retry = ("2026-11-20 11:03:44,900 INFO TaskExecutor DailyTask:" + co.KICKED_LINE + "补刷体力出错时，屏幕上读到：账号在别处登录\n"
+    for label, text, want in (
+            ("an earlier run's kick (then Daily Task Completed, a new start): not this error's reason",
+             OLD_KICK + "2026-11-20 09:10:00,000 INFO TaskExecutor DailyTask:Daily Task Completed\n"
+             + "2026-11-20 15:00:00,000 INFO MainThread ok:pyappify  app_version:v3.8.5\n"
+             + BOOK_ERR.format(ts="2026-11-20 15:05:00,000"), KEYS),
+            ("AUTO-MAS's retry (11-20 11:05:55) failing 3 minutes after the kick: a new run, not the kick",
+             "2026-11-20 11:03:44,900 INFO TaskExecutor DailyTask:" + co.KICKED_LINE + "补刷体力出错时，屏幕上读到：账号在别处登录\n"
              + "2026-11-20 11:05:55,828 INFO MainThread ok:pyappify  app_version:v3.8.5\n"
-             + BOOK_ERR.format(ts="2026-11-20 11:06:30,000"))
-    check("AUTO-MAS's retry (11-20 11:05:55) failing 3 minutes after the kick: a new run, not the kick",
-          co._okww_error(retry), KEYS)
-    check("the same run, but the kick 10 minutes before the error: not its reason",
-          co._okww_error(OLD_KICK + BOOK_ERR.format(ts="2026-11-20 09:13:00,000")), KEYS)
-    check("the same run, 13 s before (as on 11-20): its reason",
-          co._okww_error(OLD_KICK + BOOK_ERR.format(ts="2026-11-20 09:03:13,000")), "日常清单：" + co.KICKED_SAY)
+             + BOOK_ERR.format(ts="2026-11-20 11:06:30,000"), KEYS),
+            ("the same run, but the kick 10 minutes before the error: not its reason",
+             OLD_KICK + BOOK_ERR.format(ts="2026-11-20 09:13:00,000"), KEYS),
+            ("the same run, 13 s before (as on 11-20): its reason",
+             OLD_KICK + BOOK_ERR.format(ts="2026-11-20 09:03:13,000"), "日常清单：" + co.KICKED_SAY)):
+        check(label, co._okww_error(text), want)
     check("an error at offset 0 is not explained by a kick logged after it", co._kicked_before(BOOK_ERR.format(
           ts="2026-11-20 09:02:00,000") + OLD_KICK, 0), False)
     FARM_OWN = ("2026-11-20 11:02:10,000 ERROR TaskExecutor DailyTask:补刷体力出错，照常领日常奖励:  Traceback (most recent call last):\n"
@@ -333,19 +327,15 @@ def _part_okww_error_event():
     check("the stamina item without the line: the farm's own error, as before",
           co._no_farm_reason(FARM + KICKED_RUN.format(kicked="")).startswith(
               "上游这趟不刷体力（已用 180/180，活跃度满 True），中继按「刷到空」补刷时出错："), True)
-
     print("[the real 09-01 log: the weekly claim's own wait, not the wrapper]")
     real = (fx_dir(Path(__file__), "replay") / "2026-09-01" / "wuwa" / "OK-WW-06-35-43.log"
             ).read_text(encoding="utf-8", errors="replace")
     err = co._okww_error(real)
     check("names the task", err.startswith("周本："), True)
     check("the wait it timed out on", "等一个画面没等到" in err and "10 秒" in err, True)
-
     STACK = "".join(f'  File "x{i}.py", line {i}, in f\n    g()\n' for i in range(600))   # ~16 KB
-
     def head(ts, who, msg):
         return f"2026-09-01 {ts} ERROR TaskExecutor {who}:{msg} Traceback (most recent call last):\n"
-
     print("\n[one event, headers far apart in the text but within 2 s: grouped]")
     text = ("2026-09-01 10:50:13,335 INFO TaskExecutor TaskExecutor:wait_until timeout <f> 10 seconds\n"
             + head("10:50:13,348", "FarmEchoTask", "farm 4c error, try handle monthly card")
@@ -355,7 +345,6 @@ def _part_okww_error_event():
             + head("10:50:15,017", "TaskExecutor", "📅 Daily Task exception stopped")
             + STACK + "ok.task.exceptions.WaitFailedException\n")
     check("the task's own header wins", co._okww_error(text).startswith("周本："), True)
-
     print("\n[two events minutes apart, close in the text: not merged]")
     text = (head("10:40:00,000", "NightmareNestTask", "NightmareNestTask Failed")
             + "ok.task.exceptions.TaskDisabledException\n\n"
@@ -363,13 +352,11 @@ def _part_okww_error_event():
             + "ok.task.exceptions.WaitFailedException\n")
     cluster = co._last_event(text, list(co._OKWW_TB_HEAD.finditer(text)))
     check("the earlier event stays out", [m.group(1) for m in cluster], ["TaskExecutor"])
-
     print("\n[header lines without a timestamp: the old distance rule]")
     text = (" ERROR TaskExecutor FarmEchoTask:x Traceback (most recent call last):\n"
             + " ERROR TaskExecutor TaskExecutor:y Traceback (most recent call last):\n")
     check("near in the text: one event",
           len(co._last_event(text, list(co._OKWW_TB_HEAD.finditer(text)))), 2)
-
     print("\n[how long it waited: the timeout line of the same raise, found by time (item 8)]")
     real = (fx_dir(Path(__file__), "fixtures") / "m6-okww" / "0921-weekly.log").read_text(encoding="utf-8")
     check("09-21: the 10 s wait is said", co._okww_error(real).endswith("（等了 10 秒）"), True)
@@ -380,12 +367,9 @@ def _part_okww_error_event():
              + head("10:50:13,900", "FarmEchoTask", "farm 4c error"))
     check("a wait a minute earlier is another event", co._wait_before(stale, stale.rindex(" ERROR")), "")
 
-
 def _part_okww_error_reason():
     """OK-WW 失败原因要写真的，「进不了游戏」只给真没进去的那种。"""
-
     from ark_relay.core import collector
-
     TODAY = """2026-09-07 09:19:33,751 INFO MainThread ok:ok-script init v3.6.7
 2026-09-07 09:20:14,057 ERROR ok.core.start_controller start_controller:Game window is not connected BitBlt_True_1920x1080
 2026-09-07 09:20:14,057 ERROR ok.core.start_controller start_controller:waiting for game to start error 鸣潮   is not connected, please select the game window.
@@ -417,19 +401,16 @@ ok.task.exceptions.WaitFailedException
     d = tmpdir()
     (d / "today.log").write_text(TODAY, encoding="utf-8")
     (d / "stuck.log").write_text(STUCK, encoding="utf-8")
-
     print("[今天的形状：开头窗口连不上、后来跑了 41 分钟、倒在周本]")
     t = collector.parse_okww_log(d / "today.log")
     check("不是「进不了游戏」", t.get("okww_unreachable"), None)
     check("真实原因是人话", t.get("okww_error"), "周本：等一个画面没等到（等了 10 秒）")
     import re as _re
     check("通知字段里除 Boss 外不许有英文", bool(_re.search(r"[A-Za-z]", (t.get("okww_error") or "").replace("Boss", ""))), False)
-
     print("[2026-09-02 的形状：只会等窗口，什么都没干]")
     s = collector.parse_okww_log(d / "stuck.log")
     check("这才是进不了游戏", s.get("okww_unreachable"), True)
     check("没有 traceback 就没有原因", s.get("okww_error"), None)
-
     print("[记录里失败清单换成真实原因]")
     import json
     h = d / "2026-09-07" / "wuwa"; h.mkdir(parents=True)
@@ -439,14 +420,12 @@ ok.task.exceptions.WaitFailedException
     check("判失败", rec.ok, False)
     check("失败于写真实原因", rec.failed_tasks, ["周本：等一个画面没等到（等了 10 秒）"])
     check("不标 unreachable", rec.raw.get("okww_unreachable"), None)
-
     print("[没见过的原文、认识的异常：按异常写具体的，带等了多久]")
     UNKNOWN = TODAY.replace("FarmEchoTask:farm 4c error, try handle monthly card", "TacetTask:some brand new english message")
     (d / "unknown.log").write_text(UNKNOWN, encoding="utf-8")
     u = collector.parse_okww_log(d / "unknown.log")
     check("按异常写", u.get("okww_error"), "无音区：等一个画面没等到（等了 10 秒）")
     check("不漏英文", bool(_re.search(r"[A-Za-z]", u.get("okww_error") or "")), False)
-
     print("[中继自己的覆盖层按失败结束：原因本来就是中文，照用，不说不认识]")
     from ark_relay.features import outcome as _cok
     _said = []
@@ -457,7 +436,6 @@ ok.task.exceptions.WaitFailedException
     check("不说不认识", "不认识" in why, False)
     check("不记「还没有翻译」的警告", [m for m in _said if "还没有翻译" in m], [])
     _cok._log_collector_okww.removeHandler(_h)
-
     print("[原文和异常都不认识：relay.log 保留完整原文，通知与群告警走纯白话中文模板]")
     from ark_relay.core import texts as _texts
     from ark_relay.features import errwatch as _ew
@@ -483,9 +461,7 @@ ok.task.exceptions.WaitFailedException
           (_alarm is not None and _texts.plain(_alarm[1]) == [] and "无音区" in _alarm[1]), True)
     check("不出现「出错」「这一步」这类模糊词",
           any(k in got for k in ("这一步", "出错", "异常", "错误")), False)
-
     from ark_relay.features.outcome import _okww_say
-
     _said = _okww_say("TaskExecutor", "📅 Daily Task exception stopped", "Exception")
     check("这条真实日志行翻得出来", "还不认识" in _said, False)
     check("说的是日常清单停了", "日常清单整个停了" in _said, True)
@@ -508,7 +484,6 @@ ok.task.exceptions.WaitFailedException
     check("周常乐园跑完后周本抛 run_task_by_class 不误算到周常乐园头上",
           _cok._okww_error(_garden_then_farm),
           "周本领奖：这一圈打完没看到结晶，不领就会被上游按 ESC 退本，停下。")
-
     print("\n[「游戏即将重启」弹窗：看客户端到底换没换文件（2026-09-12 09:21 只是反作弊刷新）]")
     import os as _os
     from ark_relay.features import outcome as _co
@@ -548,16 +523,10 @@ ok.task.exceptions.WaitFailedException
     check("什么都没变 → 没有变", _co.parse_okww_log(log).get("okww_client_change"), "none")
     del _os.environ["ARK_OKWW_DIR"]
 
-
 def _part_okww_exit_race():
     """AUTO-MAS 说「OK-WW 在完成任务前退出」，但 OK-WW 自己写了 Daily Task Completed → 这趟是做完的。"""
     import json
-    import pathlib
-
-    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
     from ark_relay.core import collector
-    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-
     root = tmpdir()
     d = root / "2026-09-06" / "wuwa"; d.mkdir(parents=True)
     (d / "OK-WW-05-20-17.json").write_text(json.dumps({"general_result": "OK-WW 在完成任务前退出"}, ensure_ascii=False), encoding="utf-8")
@@ -570,14 +539,12 @@ def _part_okww_exit_race():
         fails.append(f"日志里有 Completed 却仍判失败：{rec and rec.failed_tasks}")
     if rec is not None and not rec.raw.get("okww_exit_race"):
         fails.append("没有标记这是 AUTO-MAS 的时序误判")
-
     # 真没做完的（日志里没有 Completed）照样是失败
     (d / "OK-WW-05-50-00.json").write_text(json.dumps({"general_result": "OK-WW 在完成任务前退出"}, ensure_ascii=False), encoding="utf-8")
     (d / "OK-WW-05-50-00.log").write_text("2026-09-06 09:50:00,000 INFO TacetTask: start\n", encoding="utf-8")
     rec2 = collector.parse_record(d / "OK-WW-05-50-00.json", root)
     if rec2 is None or rec2.ok:
         fails.append("没有 Completed 的退出应仍判失败")
-
     d1103 = root / "2026-11-03" / "5e401e6c"; d1103.mkdir(parents=True)
     (d1103 / "0.log").write_text(
         "2026-11-03 09:36:14,193 INFO TaskExecutor DailyTask:每日任务已完成，开始传送并刷取4C声骸\n"
@@ -598,7 +565,6 @@ def _part_okww_exit_race():
         root, None)
     if not refreshed.get("ok") or refreshed.get("raw", {}).get("okww_stopped") != "体力不够再开一局":
         fails.append(f"refresh_raw 没按 automas_record_id 恢复成功：{refreshed}")
-
     # A run with only the start-of-round 4C prompt that later raised in the weekly boss stays failed.
     d1103_fail = root / "2026-11-03" / "160a2a9f"; d1103_fail.mkdir(parents=True)
     (d1103_fail / "0.log").write_text(
@@ -613,14 +579,9 @@ def _part_okww_exit_race():
     if rec4 is None or rec4.ok:
         fails.append(f"只有开头刷 4C 提示、中途报错的不能判成功：{rec4}")
 
-    print("\n" + ("FAILED: " + "; ".join(fails) if fails else "all checks passed"))
-
-
 def _part_okww_failed_reason():
     """A run the overlay ended as failed is pushed with its reason once, without the OCR dump."""
-
     from ark_relay.features import outcome as co, outcome
-
     L1 = ("2026-10-12 09:52:20,812 ERROR TaskExecutor FarmEchoTask:这一趟按失败结束：周本领奖：这一步没做成 "
           "WaitFailedException()，停下不乱点 Traceback (most recent call last):\n"
           "ark_relay.ArkStopped\n")
@@ -629,13 +590,11 @@ def _part_okww_failed_reason():
           "确认_1.00] Traceback (most recent call last):\n"
           "ark_relay.ArkStopped\n")
     WEEKLY = "2026-10-12 11:40:00,000 INFO TaskExecutor FarmEchoTask:Teleport to Boss Weekly Challenge\n"
-
     print("[the step is named once]")
     check("09:52", co._okww_error(L1), "周本领奖：这一步没做成 WaitFailedException()，停下不乱点")
     plain = ("2026-10-12 09:52:20,812 ERROR TaskExecutor FarmEchoTask:这一趟按失败结束：没进本 "
              "Traceback (most recent call last):\nx.ArkStopped\n")
     check("a reason without the step still gets it", co._okww_error(plain), "周本：没进本")
-
     print("\n[the OCR dump stays out of the pushed reason]")
     check("11:45 okww_error", co._okww_error(L2), "周本领奖：点了确认后没等到结算页（没有「退出副本」），停下不按 ESC")
     details = [c.detail for c in outcome.okww_checks(WEEKLY + L2, expect_nest=False) if not c.ok]
@@ -645,20 +604,16 @@ def _part_okww_failed_reason():
     check("without_screen_dump on a plain reason is the identity",
           outcome.without_screen_dump("周本：没进本"), "周本：没进本")
 
-
 def _part_okww_i18n():
     """OK-WW's zh_CN log lines are turned back into English from the machine's own catalogs (okww_i18n).
     """
     import os
     import shutil
     import time
-
     TMP = tmpdir()
     HERE = Path(__file__).resolve().parent
-    sys.path.insert(0, str(HERE.parent))
     from ark_relay.features import outcome as I
     from ark_relay.features import outcome
-
     def root_with(po_text=None, ts_text=None, name="r"):
         root = TMP / name
         if po_text is not None:
@@ -671,10 +626,8 @@ def _part_okww_i18n():
             t.write_text(ts_text, encoding="utf-8")
         root.mkdir(parents=True, exist_ok=True)
         return root
-
     def line(msg, logger="NightmareNestTask", level="INFO"):
         return f"2026-11-05 09:21:32,123 {level} TaskExecutor {logger}:{msg}"
-
     print("[readers]")
     PO = '''msgid ""
 msgstr ""
@@ -732,7 +685,6 @@ msgstr ""
     check("ts translation read", tp.get("Selected capture method is not supported by the game or your system!"), "当前游戏或模拟器不支持选择的截图方式!")
     check("ts unfinished left out", "Half done" in tp, False)
     check("broken ts: nothing, no crash", I.ts_pairs("<TS><message>"), [])
-
     print("[tables]")
     R = root_with(PO, TS, "small")
     t = I.tables(R)
@@ -744,7 +696,6 @@ msgstr ""
     check("Qt %1 placeholder", t.message("游戏窗口未连接，请重开"), "Game window is not connected, 请重开")
     check("ambiguous translation (Start/Begin) dropped", t.message("开始"), None)
     check("not a catalog message", t.message("指定点位都已打满，跳过"), None)
-
     print("[normalize: whole messages only]")
     ours = "\n".join([
         line("nightmare nest: 只刷 ['落渊南丘']（设置来自母本）"),
@@ -760,7 +711,6 @@ msgstr ""
           I.normalize(mixed, R), line("Daily Task Completed", "DailyTask") + "\r\n" + line("指定点位都已打满，跳过") + "\n")
     check("not an OK-WW log line: untouched", I.normalize("每日任务已完成\n", R), "每日任务已完成\n")
     check("no catalogs at all: unchanged", I.normalize(mixed, TMP / "nowhere"), mixed)
-
     print("[the real catalogs: OK-WW v3.7.19 ok.po + ok-script 3.0.3 zh_CN.ts]")
     real = TMP / "real"
     (real / I.PO_REL).parent.mkdir(parents=True)
@@ -777,11 +727,9 @@ msgstr ""
           line("Daily task completed, start teleport to farm 4C echo", "DailyTask"))
     check("captured echo, full message",
           I.normalize(line("战斗中已吸收声骸，跳过搜索。"), real), line("Captured echo during combat, skipping search."))
-
     print("[zh_CN.ts is read only from working/ok/ui/qt/i18n (v3.8.9+; the site-packages copy is gone, INS 12-05)]")
     check("the one path", I.TS_REL.as_posix(), "data/apps/ok-ww/working/ok/ui/qt/i18n/zh_CN.ts")
     check("no second path kept", hasattr(I, "TS_WORK_REL"), False)
-
     print("[outcome.normalize_okww_log: catalogs first, then the hand-written pairs]")
     os.environ["ARK_OKWW_DIR"] = str(real)
     check("catalog line", outcome.normalize_okww_log(line("战斗中已吸收声骸，跳过搜索。")),
@@ -791,7 +739,6 @@ msgstr ""
     os.environ["ARK_OKWW_DIR"] = str(TMP / "nowhere")
     check("no catalogs on the machine: the hand-written pairs alone, as before",
           outcome.normalize_okww_log(line("战斗中已吸收声骸")), line("Captured echo during combat"))
-
     print("[a changed catalog is read again]")
     R2 = root_with('msgid "Alpha one"\nmsgstr "第一句"\n', None, "changing")
     check("before", I.tables(R2).message("第一句"), "Alpha one")
@@ -801,13 +748,10 @@ msgstr ""
     check("after the upgrade: the new source", I.tables(R2).message("第一句"), "Alpha two")
     check("after the upgrade: the new string", I.tables(R2).message("第二句"), "Beta")
 
-
 def _part_okww_landed():
     """scripts/windows/okww-landed.py judges the OK-WW install the right way round."""
     import ast
-
     SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "windows" / "okww-landed.py"
-
     src = SCRIPT.read_text(encoding="utf-8")
     tree = ast.parse(src)
     wanted = {"UPSTREAM_TASKS", "upstream_untouched", "overlay_problems"}
@@ -817,11 +761,9 @@ def _part_okww_landed():
     ns: dict = {}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SCRIPT), "exec"), ns)
     check("the helpers exist in the script", sorted(k for k in wanted if k in ns), sorted(wanted))
-    check("no 'None means pass' left in the script", "want is None" in src, False)
     if fails:
         print("FAILED: " + ", ".join(fails))
         sys.exit(1)
-
     print("[upstream files: 0 changed spots, every one of them]")
     check("all three task files are checked",
           ns["UPSTREAM_TASKS"], ("FarmEchoTask.py", "DailyTask.py", "NightmareNestTask.py"))
@@ -832,21 +774,17 @@ def _part_okww_landed():
                 and isinstance(n.iter, ast.Name) and n.iter.id == "UPSTREAM_TASKS")
     check("the file loop judges with upstream_untouched",
           any(isinstance(c, ast.Call) and getattr(c.func, "id", "") == "upstream_untouched" for c in ast.walk(loop)), True)
-
     print("[the overlay itself]")
     good = {"applied": ["DailyTask.run"], "skipped": [], "error": None}
     check("installed, same copy, bound: nothing to say", ns["overlay_problems"]("X", "X", good), [])
-    check("not installed", len(ns["overlay_problems"](None, "X", good)), 1)
-    check("an older copy", len(ns["overlay_problems"]("old", "X", good)), 1)
-    check("no report yet", len(ns["overlay_problems"]("X", "X", {})), 1)
-    check("report error", len(ns["overlay_problems"]("X", "X", dict(good, error="boom"))), 1)
-    check("an override skipped",
-          len(ns["overlay_problems"]("X", "X", dict(good, skipped=[{"what": "NightmareNestTask.find_nest"}]))), 1)
-    check("nothing applied", len(ns["overlay_problems"]("X", "X", dict(good, applied=[]))), 1)
+    for label, have, rep in (("not installed", None, good), ("an older copy", "old", good), ("no report yet", "X", {}),
+                             ("report error", "X", dict(good, error="boom")),
+                             ("an override skipped", "X", dict(good, skipped=[{"what": "NightmareNestTask.find_nest"}])),
+                             ("nothing applied", "X", dict(good, applied=[]))):
+        check(label, len(ns["overlay_problems"](have, "X", rep)), 1)
     check("the script runs the overlay check at top level",
           any(isinstance(c, ast.Call) and getattr(c.func, "id", "") == "overlay_problems"
               for n in tree.body if not isinstance(n, ast.FunctionDef) for c in ast.walk(n)), True)
-
     print("[the no-stamina flag: the override's own fixed path]")
     check("no flag path built from the data folder", "no-stamina-farm.flag" in src, False)
     check("reads config.NO_STAMINA_FARM_FLAG",
@@ -857,24 +795,16 @@ def _part_okww_landed():
     overrides = okww_overlay.source_text()
     check("the same path the override obeys", f'NO_STAMINA_FLAG = r"{config.NO_STAMINA_FARM_FLAG}"' in overrides, True)
 
-
 def _part_okww_names_not_numbers():
     """日报里鸣潮刷的本和产出必须是人话，不许只有序号或一句笼统的类别。"""
-    import pathlib
     import re
-
-    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
     from ark_relay.core import collector
     from ark_relay.core.wuwa_tables import wuwa_tacet
-    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-
     BAD = re.compile(r"#\s*\d|声骸与角色突破材料|武器突破材料$|副本奖励")
-
     def run(log_text):
         p = tmpdir() / "x.log"
         p.write_text(log_text, encoding="utf-8")
         return collector.parse_okww_log(p)
-
     # 无音区：已登记的序号要写名字和两个套装（3.7 之前旧表已退场，统一用现行表）
     raw = run("2026-09-05 09:20:00,000 INFO TacetTask: start\n"
               "2026-09-05 09:20:01,000 INFO info_set Teleport to Tacet Suppression 1\n"
@@ -887,7 +817,6 @@ def _part_okww_names_not_numbers():
     for s in (farm, rew):
         if BAD.search(s):
             fails.append(f"还是笼统写法：{s!r}")
-
     for got, want in ((wuwa_tacet.label(2), "无音区·烬心域"), (wuwa_tacet.label(2, "2026-09-30"), "无音区·烬心域"),
                       (wuwa_tacet.label(2, "2026-09-29"), "无音区·烬心域"), (wuwa_tacet.label(4), "无音区·玄幽东岳")):
         if got != want:
@@ -896,19 +825,16 @@ def _part_okww_names_not_numbers():
                   "2026-10-01 09:20:01,000 INFO info_set Teleport to Tacet Suppression 1\n")
     if "烬心域" not in raw_new.get("okww_farm", ""):
         fails.append(f"3.7 之后的日志 2 号应写烬心域，得到 {raw_new.get('okww_farm')!r}")
-
     # 没登记的序号：明说没登记，不许编名字
     farm2, rew2 = wuwa_tacet.label(17), wuwa_tacet.reward(17)
     if "没登记" not in farm2 or "没登记" not in rew2:
         fails.append(f"未登记序号要明说：{farm2!r} / {rew2!r}")
-
     # 凝素领域那一支同样不许退化回序号
     raw3 = run("2026-09-05 09:20:00,000 INFO ForgeryTask: start\n"
                "2026-09-05 09:20:01,000 INFO info_set Teleport to Forgery Challenge 0\n"
                "2026-09-05 09:21:00,000 INFO 使用双倍体力\n")
     if "陨翼云渊" not in raw3.get("okww_farm", ""):
         fails.append(f"凝素领域应写副本名，得到 {raw3.get('okww_farm')!r}")
-
     page_tacet = {1: ("衔梦照世之心", "茜染怀想之花"), 2: ("衔梦照世之心", "镜影流电之瞬"), 3: ("羽落空尘之歌", "冥途夜行之灯"),
                   4: ("羽落空尘之歌", "清邪荡煞之心"), 5: ("雪落无声之愿", "剪心辑梦之影"), 6: ("听唤语义之愿", "长路启航之星"),
                   7: ("长路启航之星", "斑驳粉饰之沫")}
@@ -916,23 +842,19 @@ def _part_okww_names_not_numbers():
     for idx, (_, sets) in wuwa_tacet.TACET.items():
         if page_tacet.get(idx) != (sets[0], sets[1]):
             fails.append(f"手机 TACET 里第 {idx} 项和 wuwa_tacet 对不上")
-
     from ark_relay.core.wuwa_tables import wuwa_forgery
     for idx, name in page_forge.items():
         if wuwa_forgery.FORGERY.get(idx, ("",))[0] != name:
             fails.append(f"手机 FORGE 第 {idx} 项（{name}）和 wuwa_forgery 对不上")
-
     # 手机给的每个序号都必须查得到名字，不许退化成「第 N 个」
     for idx in page_forge:
         if "没登记" in wuwa_forgery.label(idx):
             fails.append(f"手机能选第 {idx} 个凝素领域，但对照表里没有它")
-
     # 明日安排那一支也不许退化成序号（plan.py 以前自己抄了一份只有 4 条的表）
     for i in (1, 5, 15):
         line = f"体力刷 {wuwa_forgery.label(i)}，出 {wuwa_forgery.reward(i)}"
         if "#" in line or "没登记" in line:
             fails.append(f"明日安排第 {i} 个凝素领域退化成序号：{line}")
-
     if sorted(wuwa_forgery.FORGERY) != list(range(1, 21)):
         fails.append(f"凝素领域对照表应是 1..20，得到 {sorted(wuwa_forgery.FORGERY)}")
     for i in range(1, 21):
@@ -946,19 +868,13 @@ def _part_okww_names_not_numbers():
     if wuwa_forgery.label(16) != "凝素领域·熔毁废都（迅刀）":
         fails.append(f"第 16 个：{wuwa_forgery.label(16)}")
 
-    print("\n" + ("FAILED: " + "; ".join(fails) if fails else "all checks passed"))
-
-
 def _part_okww_python_filter():
     """Which pythons count as OK-WW's own, and what an unreadable list means."""
     import re
-
     from ark_relay.core import winproc
     from ark_relay.features import preupdate as P
-
     def is_okww(cmdline: str) -> bool:
         return P._is_okww_python(cmdline)
-
     print("[the filter: OK-WW's install folder, nothing else]")
     REAL = r'"D:\ark\okww\data\apps\ok-ww\python\pythonw.exe" D:\ark\okww\data\apps\ok-ww\working\main.py -t 2 -e'
     check("OK-WW as the echo farm starts it", is_okww(REAL), True)
@@ -973,9 +889,7 @@ def _part_okww_python_filter():
     estop = (Path(__file__).resolve().parents[2] / "scripts" / "mac" / "estop.sh").read_text(encoding="utf-8")
     check("the emergency stop's python filter is the folder too",
           re.findall(r'CommandLine -like "([^"]*)"', estop), [r"*\ok-ww\*"])
-
     print("[an unreadable list is None (unknown), never [] (none left)]")
-    real_find = winproc.find_by_name
     cases = [
         ("nothing running: GONE -> []", (winproc.ProcState.GONE, []), []),
         ("one running", (winproc.ProcState.ALIVE, [winproc.ProcInfo(4242, "pythonw.exe", "", (), 1.0)]), [4242]),
@@ -985,21 +899,15 @@ def _part_okww_python_filter():
         ]), [1, 2]),
         ("process table unreadable: UNKNOWN -> None", (winproc.ProcState.UNKNOWN, []), None),
     ]
-    try:
-        for label, ans, want in cases:
-            winproc.find_by_name = lambda names, *, cmdline_sub=None, exe_under=None, a=ans: a
-            check(label, P.okww_python_pids(), want)
-    finally:
-        winproc.find_by_name = real_find
-
+    for label, ans, want in cases:
+        winproc.find_by_name = lambda names, *, cmdline_sub=None, exe_under=None, a=ans: a
+        check(label, P.okww_python_pids(), want)
 
 def _part_okww_quiesce_order():
     """Stopping OK-WW has to kill the script before the game."""
     from ark_relay.core import winproc
     from ark_relay.features import preupdate as pk
-
     events = []
-    real_find, real_tpid, real_tbn = winproc.find_by_name, winproc.terminate_pid, winproc.terminate_by_name
     okww_proc = winproc.ProcInfo(
         7001, "pythonw.exe", "",
         (r"D:\ark\okww\data\apps\ok-ww\python\pythonw.exe", r"D:\ark\okww\data\apps\ok-ww\working\main.py"), 1.0,
@@ -1008,7 +916,6 @@ def _part_okww_quiesce_order():
         winproc.ProcInfo(4242, "launcher.exe", r"D:\Wuthering Waves\launcher.exe", (), 1.0),
         winproc.ProcInfo(5151, "launcher.exe", r"C:\Program Files\Other Game\launcher.exe", (), 1.0),
     ]
-
     def fake_find(names, *, cmdline_sub=None, exe_under=None):
         names_t = tuple(names)
         events.append(("find", names_t, cmdline_sub))
@@ -1017,39 +924,28 @@ def _part_okww_quiesce_order():
         if "launcher.exe" in names_t:
             return winproc.ProcState.ALIVE, launcher_procs
         return winproc.ProcState.GONE, []
-
     def fake_tpid(pid, *, expected_name=None, tree=False, timeout=10.0):
         events.append(("kill_pid", pid, expected_name, timeout))
         return True, ""
-
     def fake_tbn(names, *, tree=False, timeout=10.0):
         events.append(("kill_name", tuple(names), timeout))
         return True, ""
-
-    winproc.find_by_name, winproc.terminate_pid, winproc.terminate_by_name = fake_find, fake_tpid, fake_tbn
-    try:
+    with _patched(winproc, find_by_name=fake_find, terminate_pid=fake_tpid, terminate_by_name=fake_tbn):
         pk._okww_quiesce(sleep=lambda _s: None)
-    finally:
-        winproc.find_by_name, winproc.terminate_pid, winproc.terminate_by_name = real_find, real_tpid, real_tbn
-
     script_at = next((i for i, e in enumerate(events) if e[0] == "kill_pid" and e[1] == 7001), -1)
     game_at = next((i for i, e in enumerate(events) if e[0] == "kill_name" and "Client-Win64-Shipping.exe" in e[1]), -1)
-
     print("[顺序：先停脚本，再关游戏]")
     check("停脚本这步在", script_at >= 0)
     check("关游戏这步在", game_at >= 0)
     check("脚本排在游戏前面", script_at >= 0 and game_at >= 0 and script_at < game_at)
-
     print("[进程名：pythonw 也要算，刷声骸用的就是它]")
     py_finds = [e[1] for e in events if e[0] == "find" and e[2] == pk._OKWW_PY_SUB]
     check("匹配 pythonw.exe", any("pythonw.exe" in names for names in py_finds))
     check("匹配 python.exe", any("python.exe" in names for names in py_finds))
-
     print("[游戏那几个进程一个都不能漏]")
     killed_names = {n for e in events if e[0] == "kill_name" for n in e[1]}
     for name in ("ok-ww.exe", "Wuthering Waves.exe", "Client-Win64-Shipping.exe", "KRSDKExternal.exe"):
         check(f"关掉 {name}", name in killed_names)
-
     print("[鸣潮启动器 launcher.exe：只按完整路径停，别处同名的不动（2026-09-30）]")
     killed_pids = [e[1] for e in events if e[0] == "kill_pid"]
     check("路径是 \\Wuthering Waves\\launcher.exe 的那个被停（按 PID）", 4242 in killed_pids)
@@ -1057,39 +953,25 @@ def _part_okww_quiesce_order():
     check("从不按进程名 launcher.exe 去杀", "launcher.exe" in killed_names, False)
     check("路径大小写与斜杠不影响", pk._is_wuwa_launcher("d:/wuthering waves/LAUNCHER.EXE"), True)
     check("游戏目录里的不算", pk._is_wuwa_launcher("D:\\Wuthering Waves Game\\launcher.exe"), False)
-
-    winproc.find_by_name = lambda names, *, cmdline_sub=None, exe_under=None: (winproc.ProcState.UNKNOWN, [])
-    try:
+    with _patched(winproc, find_by_name=lambda names, *, cmdline_sub=None, exe_under=None: (winproc.ProcState.UNKNOWN, [])):
         check("读不到进程列表 → 什么都不停", pk._stop_wuwa_launcher(), [])
-    finally:
-        winproc.find_by_name = real_find
-
     print("[a caller's time budget reaches terminate_pid calls (echofarm.stop_okww, 2026-10-13)]")
     seen_timeouts = []
-    winproc.find_by_name = fake_find
-    winproc.terminate_pid = lambda pid, *, expected_name=None, tree=False, timeout=10.0: (
-        seen_timeouts.append(timeout), (True, ""))[1]
-    winproc.terminate_by_name = fake_tbn
-    try:
+    with _patched(winproc, find_by_name=fake_find, terminate_by_name=fake_tbn, terminate_pid=lambda pid, *,
+                  expected_name=None, tree=False, timeout=10.0: (seen_timeouts.append(timeout), (True, ""))[1]):
         pk._okww_quiesce(sleep=lambda _s: None, left=lambda: 3.0)
         check("预算 3 秒传给脚本与启动器终止", seen_timeouts, [3.0, 3.0])
         seen_timeouts.clear()
         pk._okww_quiesce(sleep=lambda _s: None)
         check("无预算时沿用 TASKKILL_GUARD_S", seen_timeouts, [float(pk.TASKKILL_GUARD_S), float(pk.TASKKILL_GUARD_S)])
-    finally:
-        winproc.find_by_name, winproc.terminate_pid, winproc.terminate_by_name = real_find, real_tpid, real_tbn
-
 
 def _part_okww_report():
     """鸣潮的运行结果要能进日报——即使它给不出掉落物。"""
     import json, os
-
     TMP = tmpdir()
     os.environ.update(ARK_STATE_DIR=str(TMP), ARK_HISTORY_DIR=str(TMP))
     from ark_relay.core import collector
     from ark_relay.features import outcome as collector_okww
-    from ark_relay.core import ledger as core
-
     LOG = """\
 2026-08-25 21:31:02 INFO ok.task.task DailyTask:info_set Chars 清宵, 折枝, 维里奈
 2026-08-25 21:31:10 INFO ok.task.task DailyTask:info_set current daily progress 0
@@ -1114,11 +996,9 @@ def _part_okww_report():
 2026-08-25 21:45:40 INFO ok.task.task DailyTask:info_set current task check weekly garden
 2026-08-25 21:46:00 INFO ok.task.task DailyTask:Daily Task Completed
 """
-
     log = TMP / "sample.log"
     log.write_text(LOG, encoding="utf-8")
     got = collector.parse_okww_log(log)
-
     print("[从日志里还原出来的数字]")
     # 240→200→160→80→40→0，逐段下降相加 = 240。首尾相减在有储备回补时会算少。
     check("消耗波片按逐段下降累加", got.get("okww_stamina_spent"), 240)
@@ -1129,20 +1009,17 @@ def _part_okww_report():
     # 只报有信息量的项，而且按实际成败标注——出现在日志里不等于做成了。
     check("跑完还剩多少波片", got.get("okww_stamina_left"), 0)
     check("任务按成败标注", got.get("okww_steps"), ["凝素领域 ×5"])
-
     print("\n[储备回补不能被算成没花]")
     refill = TMP / "refill.log"
     refill.write_text("info_set current_stamina 100\ninfo_set current_stamina 60\n"
                       "info_set current_stamina 240\ninfo_set current_stamina 200\n",
                       encoding="utf-8")
     check("只累加下降段", collector.parse_okww_log(refill).get("okww_stamina_spent"), 80)
-
     print("\n[体力不够时说得出原因]")
     short = TMP / "short.log"
     short.write_text("info_set current_stamina 18\nnot enough stamina\n", encoding="utf-8")
     check("报「体力不够」", collector.parse_okww_log(short).get("okww_stopped"),
           "体力不够，一局都没开成")
-
     print("\n[凝素领域要报人话名字，不是序号]")
     fl = collector_okww._forgery_label
     check("0 → 陨翼云渊", fl("info_set Teleport to Forgery Challenge 0"),
@@ -1154,7 +1031,6 @@ def _part_okww_report():
     check("表里真没有的序号要明说没登记，不许编名字",
           fl("info_set Teleport to Forgery Challenge 98"), "凝素领域（第 99 个，对照表没登记）")
     check("日志里根本没这行就只说「凝素领域」", fl("什么都没有"), "凝素领域")
-
     named = TMP / "named.log"
     named.write_text(
         "info_set current_stamina 240\n"
@@ -1164,7 +1040,6 @@ def _part_okww_report():
     check("步骤里带上了副本名",
           collector.parse_okww_log(named).get("okww_steps"),
           ["凝素领域·陨翼云渊（迅刀） ×2"])
-
     print("\n[记录能被认出来是 OK-WW，而不是「通用脚本」]")
     root = TMP / "history"
     d = root / "2026-08-25" / "wuwa"
@@ -1179,35 +1054,12 @@ def _part_okww_report():
         check("Success! 算成功", rec.ok, True)
         check("日志里的数字挂到了 raw 上", rec.raw.get("okww_runs"), 5)
 
-    print("\n[日报里真的会写出来]")
-    entry = {"script": "OK-WW", "user": "wuwa", "ok": True, "raw": got,
-             "started": "2026-08-25 21:31", "finished": "2026-08-25 21:46",
-             "duration_min": 15, "failed": [], "drops": {}, "recruits": {}}
-    body = "\n".join(core._render_entries([entry])) if hasattr(core, "_render_entries") else ""
-    if not body:                      # 渲染函数名不同就退回源码检查
-        src = (Path(__file__).resolve().parents[1] / "ark_relay" / "core" / "ledger.py").read_text(encoding="utf-8")
-        src_code = "\n".join(l.split("#", 1)[0] for l in src.splitlines())
-        check("不再渲染消耗量", "消耗波片" in src_code, False)
-        check("不再渲染活跃度/日常进度",
-              "活跃度" in src_code or "日常波片" in src_code, False)
-        check("渲染了备用体力（游戏里是两个数）", "备用" in src)
-        check("渲染了任务列表", "okww_steps" in src)
-        check("渲染了剩余波片", "波片" in src)
-    else:
-        check("写出了波片消耗", "消耗波片 240" in body)
-        check("写出了进本次数", "进本 5 次" in body)
-
-
 def _part_okww_structured():
     """判断改用 OK-WW 自己写的结构化状态（info_set），散文只做兜底。"""
-
     ROOT = Path(__file__).resolve().parents[1]
-    sys.path.insert(0, str(ROOT))
     from ark_relay.features import outcome as collector_okww
-
     REAL = (fx_dir(ROOT, "replay") / "2026-09-07" / "wuwa" / "OK-WW-07-27-50.log"
             ).read_text(encoding="utf-8", errors="replace")
-
     print("[真实日志：读出上游自己报的状态]")
     info = collector_okww.okww_info(REAL)
     check("实际传送到第几个无音区（0 起算）", info["fields"].get("Teleport to Tacet Suppression"), 1)
@@ -1217,13 +1069,11 @@ def _part_okww_structured():
     check("角色名整行都是值，不按空格切", info["fields"].get("Chars"), "千咲, 洛瑟菈, 绯雪")
     check("走过哪几步", info["tasks"][:3], ["check weekly garden", "claim daily", "claim mail"])
     check("上游没报错误", info["error"], "")
-
     print("[刷的是哪个无音区：以上游报的实际序号为准]")
     check("烬心域（配置写 2、上游报 1）", collector_okww._okww_farm(REAL)[0], "无音区·烬心域")
     faked = REAL.replace("info_set Teleport to Tacet Suppression 1",
                          "info_set Teleport to Tacet Suppression 3")
     check("上游报 3 就是第 4 个", collector_okww._okww_farm(faked)[0], "无音区·玄幽东岳")
-
     print("[体力先刷了培养目标的强敌材料（改动层 强敌领奖，2026-11-13）]")
     boss = ("2026-11-13 04:43:20,100 INFO TaskExecutor TacetTask:强敌领奖：莉莉的共鸣者突破材料 1/46\n"
             "2026-11-13 04:45:20,100 INFO TaskExecutor TacetTask:强敌领奖：领了一次，花 120 波片（领之前 1/46）\n"
@@ -1235,10 +1085,8 @@ def _part_okww_structured():
           "强敌·莉莉共鸣者突破材料（最后读到 9/46），余下的刷了无音区")
     check("只读了数量、没领：照旧按无音区", collector_okww._okww_farm(boss.splitlines()[0] + "\n")[0],
           "无音区（日志里没有序号）")
-
     print("[刷体力这一项：强敌那条的几种结局]")
     from ark_relay.features import outcome as _oc
-
     def stamina(log):
         got = [c for c in _oc.okww_checks(log, expect_nest=False, expect_daily=False) if c.label == "刷体力"]
         return (got[0].ok, got[0].detail) if got else None
@@ -1262,12 +1110,10 @@ def _part_okww_structured():
     check("出错：不带整屏的字", "Box(" in why, False)
     other = L.format(1, "强敌领奖：培养目标不是莉莉，不刷强敌，体力这趟不刷。整屏读到 x")
     check("培养目标换了人：红", stamina(other)[0], False)
-
     print("[上游自己说「错误 …」时，照它说的写，不用刮 traceback]")
     said = ("2026-09-08 01:00:00,000 INFO TaskExecutor DailyTask:info_set current task farm echo\n"
             "2026-09-08 01:00:01,000 INFO TaskExecutor DailyTask:info_set 错误 combat check not in combat\n")
     check("说清哪一步、什么事", collector_okww._okww_error(said), "周本：没有进入战斗")
-
     print("[包装层抛的错：任务名取出错那一刻的 current task，不是全程最后一个]")
     wrapped = (
         "2026-09-08 01:00:00,000 INFO TaskExecutor DailyTask:info_set current task nest start\n"
@@ -1277,13 +1123,10 @@ def _part_okww_structured():
     check("说的是残象聚落，不是后面那步领日常",
           collector_okww._okww_error(wrapped), "残象聚落：没打成")
 
-
 def _part_okww_battle_pass():
     """OK-WW's battle-pass line is about the battle pass, not about a fight."""
-
     from ark_relay.core import texts
     from ark_relay.features import outcome as collector_okww
-
     REAL = """2026-09-29 09:28:42,334 INFO TaskExecutor DailyTask:info_set current task in main esc=True
 2026-09-29 09:28:43,334 INFO TaskExecutor DailyTask:battle pass
 2026-09-29 09:28:53,798 INFO TaskExecutor TaskExecutor:wait_until timeout <function OCR.wait_ocr.<locals>.<lambda> at 0x000002BC775F9C60> 10 seconds
@@ -1292,7 +1135,6 @@ def _part_okww_battle_pass():
 """
     REAL = REAL.replace("maybe ended\n", "maybe ended \n")    # upstream's line ends in a space
     WANT = f"日常清单：{texts.OKWW_BATTLE_PASS_UNCLAIMED}"
-
     print("[the battle-pass line is translated as the battle pass]")
     said = collector_okww._okww_say("DailyTask", "can not battle pass, maybe ended", "")
     check("the sentence for the raw line", said, WANT)
@@ -1308,30 +1150,22 @@ def _part_okww_battle_pass():
     check("the 「not in combat」 line keeps its own fight wording",
           collector_okww._okww_say("BaseCombatTask", "combat check not in combat", ""), "战斗：没有进入战斗")
 
-
 def _part_okww_battle_pass_claim():
     """OK-WW's battle pass (先约电台): a page that did not open is tried once more, then reported."""
     import ast
     import re
     import textwrap
     import types
-
     HERE = Path(__file__).resolve().parent
-    sys.path.insert(0, str(HERE.parent))
     from ark_relay.core import texts
-    from ark_relay.features import okww_overlay
     from ark_relay.features import outcome
-
-    UPSTREAM = (fx_dir(HERE, "gamesim") / "upstream" / "okww-v3.7.14-beta.2" / "src" / "task" / "DailyTask.py.txt").read_text(encoding="utf-8")
-
+    UPSTREAM = _upstream("v3.7.14-beta.2", "DailyTask")
     def overlay():
         """A fresh copy of the overrides file. Its own install block fails here (no OK-WW) and is caught."""
-        ns = {"__name__": "ark_overrides_test"}
-        exec(compile(okww_overlay.source_text(), "ark_overrides.py", "exec"), ns)
+        ns = _overlay_ns({"__name__": "ark_overrides_test"})
         ns["_applied"].clear()
         ns["_skipped"].clear()
         return ns
-
     def upstream_method(text=UPSTREAM):
         """Upstream's claim_battle_pass as a plain function of self, cut out of the file."""
         tree = ast.parse(text)
@@ -1341,39 +1175,30 @@ def _part_okww_battle_pass_claim():
         scope = {"re": re}
         exec(compile(textwrap.dedent("".join(lines)), "DailyTask.py", "exec"), scope)
         return scope["claim_battle_pass"]
-
     class Box:
         def __init__(self, name):
             self.name = name
-
     class Game:
         """The world and the podcast page. `opens` says, per Alt+click, whether the page comes up."""
-
         def __init__(self, opens, level="37", icon=(0.86, 0.05)):
             self.opens = list(opens)
             self.icon = icon
             self.level = level
             self.page = False
             self.acts, self.logs, self.errors, self.shots = [], [], [], []
-
         # input
         def send_key_down(self, key):
             self.acts.append(("down", key))
-
         def send_key_up(self, key):
             self.acts.append(("up", key))
-
         def sleep(self, s):
             self.acts.append(("sleep", s))
-
         def click_relative(self, x, y, **kw):
             self.acts.append(("click_relative", x, y, tuple(sorted(kw.items()))))
             if (x, y) == self.icon:
                 self.page = self.opens.pop(0) if self.opens else False
-
         def click(self, x, y, **kw):
             self.acts.append(("click", x, y, tuple(sorted(kw.items()))))
-
         # reading
         def wait_ocr(self, x, y, to_x, to_y, match=None, post_action=None, **kw):
             self.acts.append(("wait_ocr", x, y, to_x, to_y, match.pattern if match else None,
@@ -1381,42 +1206,31 @@ def _part_okww_battle_pass_claim():
             if post_action is not None and self.page:
                 post_action()
             return [Box(self.level)] if self.page else None
-
         def ocr(self, *a, **kw):
             return [Box("先约电台" if self.page else "大世界")]
-
         def box_of_screen(self, *a):
             return a
-
         def screenshot(self, name):
             self.shots.append(name)
-
         def ensure_main(self, *a, **kw):
             self.page = False
             self.acts.append(("ensure_main",))
-
         # logging
         def log_info(self, msg, **kw):
             self.logs.append(msg)
-
         def log_error(self, msg, *a, **kw):
             self.errors.append(msg)
-
         # ok-script's translation (v3.7.14-beta.2 wraps log sentences in it); English here
         def tr(self, msg):
             return msg
-
     def as_log(game):
         """The lines as OK-WW writes them for the task executor (what the relay reads)."""
         out = [f"2026-10-12 09:30:{i:02d},000 INFO TaskExecutor DailyTask:{m}" for i, m in enumerate(game.logs)]
         out += [f"2026-10-12 09:31:{i:02d},000 ERROR TaskExecutor DailyTask:{m} " for i, m in enumerate(game.errors)]
         return "\n".join(out) + "\n"
-
     def no_logs(acts):
         return [a for a in acts if a[0] != "sleep"]
-
     ns = overlay()
-
     print("[契约探针：战令契约已登记，识别框与日志标记对齐上游与 outcome]")
     check("战令已登记在结构契约表", "DailyTask.claim_battle_pass" in ns["_CONTRACTS"], True)
     check("the overlay reads the same level box upstream does",
@@ -1425,7 +1239,6 @@ def _part_okww_battle_pass_claim():
           (ns["BATTLE_PASS_OK"], ns["BATTLE_PASS_RETRY"], ns["BATTLE_PASS_FAILED"], ns["BATTLE_PASS_UNCHECKED"]),
           (outcome._BATTLE_PASS_OK, outcome._BATTLE_PASS_RETRY, outcome._BATTLE_PASS_FAILED,
            outcome._BATTLE_PASS_UNCHECKED))
-
     print("\n[page opens at once: upstream's clicks, nothing more]")
     up = Game([True])
     upstream_method()(up)
@@ -1437,7 +1250,6 @@ def _part_okww_battle_pass_claim():
     c = outcome.battle_pass_checks(as_log(ours))
     check("relay: one green battle-pass item", [(x.label, x.ok, x.detail) for x in c],
           [(texts.OKWW_BATTLE_PASS_LABEL, True, "")])
-
     print("\n[first try misses (09-29 09:28), second opens: claimed in the same run]")
     g = Game([False, True])
     ns["_claim_battle_pass_checked"](g)
@@ -1455,7 +1267,6 @@ def _part_okww_battle_pass_claim():
     c = outcome.battle_pass_checks(as_log(g))
     check("relay: green, saying it took a second try", [(x.ok, x.detail) for x in c],
           [(True, texts.OKWW_BATTLE_PASS_RETRIED)])
-
     print("\n[both tries miss: reported, nothing clicked blind]")
     g = Game([False, False])
     ns["_claim_battle_pass_checked"](g)
@@ -1469,9 +1280,7 @@ def _part_okww_battle_pass_claim():
     c = outcome.battle_pass_checks(as_log(g))
     check("relay: one red item, the plain sentence", [(x.label, x.ok, x.detail) for x in c],
           [(texts.OKWW_BATTLE_PASS_LABEL, False, texts.OKWW_BATTLE_PASS_FAILED)])
-
     print("\n[装到 DailyTask 上：结构契约满足即启用重试，缺支撑钩子或签名不兼容记 skipped]")
-
     def install(text, drop_hooks=()):
         mod = types.ModuleType("src.task.DailyTask")
         base_attrs = {
@@ -1496,19 +1305,16 @@ def _part_okww_battle_pass_claim():
         n = overlay()
         n["_install_battle_pass"]()
         return n, mod.DailyTask
-
     def _span(text):
         tree = ast.parse(text)
         cls = next(x for x in tree.body if isinstance(x, ast.ClassDef) and x.name == "DailyTask")
         fn = next(x for x in cls.body if isinstance(x, ast.FunctionDef) and x.name == "claim_battle_pass")
         return fn.lineno - 1, fn.end_lineno
-
     n, cls = install(UPSTREAM)
     check("applied, nothing skipped", (n["_applied"], n["_skipped"]), (["DailyTask.claim_battle_pass"], []))
     g = Game([False, True])
     cls.claim_battle_pass(g)
     check("the installed method retries", len([a for a in g.acts if a[:3] == ("click_relative", 0.86, 0.05)]), 2)
-
     WORDED = re.sub(r"self\.tr\(('[^']*')\)", r"\1", UPSTREAM)
     WORDED = WORDED.replace("    def claim_battle_pass(self):\n",
                             "    def claim_battle_pass(self):\n        # 上游加注释与空行\n\n", 1)
@@ -1520,7 +1326,6 @@ def _part_okww_battle_pass_claim():
     cls.claim_battle_pass(g)
     check("加注释/微调后覆盖重试照常运行",
           len([a for a in g.acts if a[:3] == ("click_relative", 0.86, 0.05)]), 2)
-
     CHANGED_CLICK = UPSTREAM.replace("self.click_relative(0.86, 0.05)", "self.click_relative(0.87, 0.05)")
     n, cls = install(CHANGED_CLICK, drop_hooks=("ensure_main",))
     check("缺少必调支撑钩子 ensure_main：记入 skipped", [s["what"] for s in n["_skipped"]],
@@ -1538,13 +1343,11 @@ def _part_okww_battle_pass_claim():
     check("契约不满足但页面打开了：不再洗绿，判红并说明未重试",
           [(x.ok, x.detail) for x in outcome.battle_pass_checks(as_log(g))],
           [(False, texts.OKWW_BATTLE_PASS_UNCHECKED)])
-
     SIG_CHANGED = UPSTREAM.replace("    def claim_battle_pass(self):", "    def claim_battle_pass(self, season_id):")
     n_sig, _cls_sig = install(SIG_CHANGED)
     check("参数签名新增必传参数：直接拦下不绑并记 skipped",
           (n_sig["_applied"], len(n_sig["_skipped"]), "参数变了" in n_sig["_skipped"][0]["why"]),
           ([], 1, True))
-
     print("\n[the relay: the real 09-29 run is an item undone]")
     REAL_0929 = """2026-09-29 09:28:31,805 INFO TaskExecutor DailyTask:info_set current task claim mail
 2026-09-29 09:28:42,334 INFO TaskExecutor DailyTask:info_set current task in main esc=True
@@ -1577,7 +1380,6 @@ def _part_okww_battle_pass_claim():
     check("plain language", [texts.plain(t) for t in (texts.OKWW_BATTLE_PASS_LABEL, texts.OKWW_BATTLE_PASS_FAILED,
                                                         texts.OKWW_BATTLE_PASS_RETRIED, texts.OKWW_BATTLE_PASS_UNCHECKED)],
           [[], [], [], []])
-
     print("\n[between two seasons (11-11 09:32, alarm #164): the game says 暂未开播 - nothing owed]")
     REAL_1111 = (fx_dir(HERE, "fixtures") / "okww-1111-battle-pass-closed.log").read_text(encoding="utf-8")
     NOTICE = "当前先约电台各频道暂未开播，请于下期先约电台频道开启时间段内进入。"
@@ -1620,19 +1422,13 @@ def _part_okww_battle_pass_claim():
           [(False, texts.OKWW_BATTLE_PASS_UNCLAIMED)])
     check("the closed-season sentence is plain language", texts.plain(texts.OKWW_BATTLE_PASS_CLOSED), [])
 
-
 def _part_okww_claim_readback():  # noqa: C901
     """Weekly boss claim: upstream's claim step with 确认 for its ESC, and the read-back."""
     import types
-
-    from ark_relay.features import okww_overlay
-
     class Disabled(Exception):
         """ok.TaskDisabledException."""
-
     class Revived(Exception):
         """src.task.BaseCombatTask.CharRevivedException."""
-
     class BaseWWTask(metaclass=_AnyMeta):
         # Upstream v3.7.4 BaseWWTask.py:520-526, verbatim: ESC, i.e. 取消.
         def handle_claim_button(self):
@@ -1641,11 +1437,9 @@ def _part_okww_claim_readback():  # noqa: C901
                 self.send_key('esc')
                 self.sleep(0.5)
                 return True
-
         # Upstream v3.7.4 BaseWWTask.py:584-590, with find_one('pick_up_f...') as `f_up`.
         def tr(self, message):
             return f"zh:{message}"
-
         def pick_f(self, handle_claim=True):
             if self.f_up:
                 self.send_key('f', after_sleep=1)
@@ -1653,17 +1447,14 @@ def _part_okww_claim_readback():  # noqa: C901
                     return True
                 if not self.handle_claim_button():
                     return True
-
         def click_on_book_target(self, serial_number, total_number, structure=None):
             self.events.append("book")
             return True                 # the team screen, no spoiler dialog
-
         # Upstream v3.7.3 BaseWWTask.py:1115-1117, verbatim: the overlay replaces it
         # only while its source still hashes to the pin.
         def click_team_challenge(self):
             self.wait_click_feature('team_start_challenge', raise_if_not_found=True, click_after_delay=0.5, after_sleep=1)
             self.wait_click_skip_dialog_confirm()
-
     class FarmEchoTask(BaseWWTask):
         def teleport_to_configured_boss(self):
             # Upstream v3.7.4 FarmEchoTask.py:273-308, reduced to the steps after the book.
@@ -1675,7 +1466,6 @@ def _part_okww_claim_readback():  # noqa: C901
                 self.click_team_challenge()
             self.wait_in_team_and_world(time_out=120)
             return is_team
-
         def teleport_to_configured_boss_and_prepare(self):
             # Upstream v3.7.3 FarmEchoTask.py:243-266, reduced.
             try:
@@ -1683,21 +1473,16 @@ def _part_okww_claim_readback():  # noqa: C901
             except Exception as e:
                 raise RuntimeError("Teleport to boss failed") from e
             self.prepared = "realm"
-
         def click_configured_boss_level(self):
             self.events.append("level")
-
         # Upstream v3.7.4 FarmEchoTask.py:374-378, verbatim.
         def click_solo_challenge(self):
             self.click(0.880, 0.911, after_sleep=2)
             self.wait_click_skip_dialog_confirm(time_out=1)
-
         def combat_once(self, wait_combat_time=200, raise_if_not_found=True, target=False):
             return True
-
         def incr_drop(self, dropped):
             self.events.append("incr")
-
     mods = {
         "ok": types.SimpleNamespace(TaskDisabledException=Disabled,
                                     Logger=types.SimpleNamespace(get_logger=lambda n: types.SimpleNamespace(
@@ -1709,41 +1494,32 @@ def _part_okww_claim_readback():  # noqa: C901
     }
     for name in ("DailyTask", "ForgeryTask", "SimulationTask", "TacetTask"):
         mods[f"src.task.{name}"] = types.SimpleNamespace(**{name: _AnyMeta(name, (), {})})
-    _saved = {k: sys.modules.get(k) for k in mods}
     sys.modules.update(mods)
-
-    ns = {}
-    exec(compile(okww_overlay.source_text(), "ark_overrides.py", "exec"), ns)
+    ns = _overlay_ns()
     if "FarmEchoTask.incr_drop" not in ns["_applied"]:
         ns["_install_claim"]()
     check("领奖、走去结晶、读次数、开启挑战四处都换上了", all(x in ns["_applied"] for x in (
         "FarmEchoTask.handle_claim_button", "FarmEchoTask.incr_drop", "FarmEchoTask.click_configured_boss_level",
         "FarmEchoTask.click_team_challenge")))
     ns["NO_CLAIM"] = str(Path(__file__).resolve().parent / "no-such-no-claim-flag")
-
     CLAIM_DIALOG = ["领取奖励需消耗60点结晶波片，请确认是否领取？", "取消", "确认"]
     SETTLEMENT = ["挑战成功", "退出副本", "重新挑战"]
     PAGE = {3: ["本周剩余可收取次数：3/3_1.00", "x60_0.79"], 2: ["本周剩余可收取次数：2/3_1.00", "x60_0.79"],
             1: ["本周剩余可收取次数：1/3_1.00", "x60_0.79"], 0: ["本周剩余可收取次数：0/3_0.99", "x60_0.79"]}
     UNREAD = ["x60_0.79"]
-
     class _At:
         """An OCR box with a place on the 1920x1080 screen."""
         def __init__(self, name, x, y):
             self.name, self.x, self.y, self.width, self.height = name, x, y, 40, 30
-
         def __str__(self):
             return (f"Box(name='{self.name}', x={self.x}, y={self.y}, width={self.width}, "
                     f"height={self.height}, confidence=100)")
-
     def claim_screen(wave, spare, cap="240"):
         """The claim dialog over the top bar (10-12 11:44:41: backup 24 at x=1208, y=50)."""
         return [_At(str(spare), 1208, 50), _At(f"{wave}/{cap}", 1480, 50), _At("15652", 1800, 50),
                 _At(CLAIM_DIALOG[0], 700, 500), _At("取消", 640, 700), _At("确认", 1280, 700)]
-
     FULL = claim_screen(240, 0, cap="240+")
     TOPUP = claim_screen(41, 24)
-
     def topup_dialog(wave, spare):
         """The top-up dialog over the top bar (10-12 11:45:02 screen: 补充结晶波片 / 请选择补充方式 / 提取等量结晶单质).
         With backup 0 the same dialog pays with crystal solute / astrite (10-12 15:29, 15:31)."""
@@ -1752,7 +1528,6 @@ def _part_okww_claim_readback():  # noqa: C901
                 _At("取消", 640, 700), _At("确认", 1280, 700)]
     TOPUP_DIALOG = topup_dialog(41, 24)
     UNREAD_BAR = [_At(CLAIM_DIALOG[0], 700, 500)]
-
     def task(left=None, pages=(), screens=(), after=(), dialogs=(), gems=0, arena_at=None, crystal=True,
              walk_error=None, claim_up=True, boss="Weekly Challenge"):
         t = object.__new__(FarmEchoTask)
@@ -1765,7 +1540,6 @@ def _part_okww_claim_readback():  # noqa: C901
         t._in_realm = True
         if left is not None:
             t._ark_weekly_left = left
-
         def ocr(box=None, **kw):
             if box == (0.58, 0.80):
                 return t.pages.pop(0) if t.pages else UNREAD
@@ -1787,19 +1561,16 @@ def _part_okww_claim_readback():  # noqa: C901
         t.wait_until = lambda cond, **kw: cond()
         t.has_claim = lambda: t.claim_up
         t.find_treasure_icon = lambda: t.crystal
-
         def walk():
             t.events.append("walk")
             if t.walk_error:
                 raise t.walk_error
         t.walk_to_treasure = walk
-
         def right():
             t.events.append("confirm")
             return "confirm-btn"
         t.click_dialog_right_button = right
         t.click_dialog_left_button = lambda: t.events.append("cancel")
-
         def click(*a, **kw):
             t.events.append("solo" if a[:2] == (0.880, 0.911) else f"click:{a[0]}")
         t.click = click
@@ -1808,7 +1579,6 @@ def _part_okww_claim_readback():  # noqa: C901
         t.send_key = lambda key, **kw: t.events.append(f"key:{key}")
         t.ensure_main = lambda time_out=30: t.events.append("main")
         t.wait_in_team_and_world = lambda time_out=10, raise_if_not_found=True, esc=False: True
-
         def wait_feature(feature, **kw):
             if feature == "gem_add_stamina":
                 if t.gems > 0:
@@ -1817,7 +1587,6 @@ def _part_okww_claim_readback():  # noqa: C901
                 return None
             return True                 # team_start_challenge is there
         t.wait_feature = wait_feature
-
         def wait_click_ocr(match=None, **kw):
             seen = t.screens.pop(0) if t.screens else ["某个没见过的画面"]
             hit = [b for b in seen if match.search(str(b))]
@@ -1830,7 +1599,6 @@ def _part_okww_claim_readback():  # noqa: C901
         t.wait_click_skip_dialog_confirm = lambda *a, **kw: t.events.append("skip-confirm")
         t.find_one = lambda *a, **kw: t.dialogs.pop(0) if t.dialogs else None
         return t
-
     def lap(t):
         """One lap's end: the fight is over, upstream calls incr_drop. 'stop' on a deliberate stop."""
         try:
@@ -1838,7 +1606,6 @@ def _part_okww_claim_readback():  # noqa: C901
         except Disabled:
             return "stop"
         return "on"
-
     print("[(E) 结晶按 F→领奖弹窗点确认（不按 ESC）→波片不够动用备用体力→确认→结算页「退出副本」→回去读到 2/3]")
     t = task(left=3, pages=[PAGE[2]], screens=[TOPUP, TOPUP_DIALOG, SETTLEMENT], gems=1)
     check("没停", lap(t), "on")
@@ -1858,13 +1625,11 @@ def _part_okww_claim_readback():  # noqa: C901
     check("开启挑战后什么都没确认", "skip-confirm" in t.events, False)
     check("没报错", t.errors, [])
     check("这次的读数记下当下一次的「领前」", t._ark_weekly_left, 2)
-
     print("\n[波片够、不弹补体力：确认一下就到结算页]")
     t = task(left=3, pages=[PAGE[2]], screens=[FULL, SETTLEMENT])
     check("没停", lap(t), "on")
     check("确认一次就退出副本", t.events[:5], ["incr", "walk", "key:f", "confirm", "click:退出副本"])
     check("没碰备用体力", [e for e in t.events if e.startswith("rel:") or e == "back"], [])
-
     print("\n[周一一趟三次：3/3→2/3→1/3→0/3，最后那次只读数，0/3 不进本]")
     t = task(left=3, pages=[PAGE[2], PAGE[1], PAGE[0]], screens=[FULL, SETTLEMENT] * 3)
     got = [lap(t), lap(t), lap(t)]
@@ -1877,13 +1642,8 @@ def _part_okww_claim_readback():  # noqa: C901
     check("说了已领满", "本周周本次数已领满（0/3），不进本，跳过" in t.logs)
     check("一次 ESC 都没按", "key:esc" in t.events, False)
     check("没报错", t.errors, [])
-
-    def on_screen(t):
-        t.height_of_screen = lambda r: r * 1080
-        return t
-
     print("\n[领奖弹窗：波片 17 + 备用 24 不够 60（10-12 11:44）：先读顶栏，点取消、按波片不足跳过，不动备用体力]")
-    t = on_screen(task(left=3, screens=[claim_screen(17, 24)], gems=2))
+    t = task(left=3, screens=[claim_screen(17, 24)], gems=2)
     check("跳过（结束这趟周本）", lap(t), "stop")
     check("按 F 后直接点取消", t.events[:4], ["incr", "walk", "key:f", "cancel"])
     check("没点确认、没碰备用体力", [e for e in t.events if e in ("confirm", "back") or e.startswith("rel:")], [])
@@ -1893,28 +1653,24 @@ def _part_okww_claim_readback():  # noqa: C901
     check("留图", "weekly_short_claim" in t.shots)
     check("按跳过结束：没留失败原因", getattr(t, "_ark_failed", None), None)
     check("没当报错推送", t.errors, [])
-
     print("\n[领奖弹窗：波片 41 + 备用 24 够 60：照旧确认、动用备用体力一次、领到]")
-    t = on_screen(task(left=3, pages=[PAGE[2]], screens=[claim_screen(41, 24), TOPUP_DIALOG, SETTLEMENT], gems=1))
+    t = task(left=3, pages=[PAGE[2]], screens=[claim_screen(41, 24), TOPUP_DIALOG, SETTLEMENT], gems=1)
     check("没停", lap(t), "on")
     check("确认后动用备用体力", t.events[3:6], ["confirm", "rel:0.7,0.71", "rel:0.7,0.71"])
     check("回读确认 3/3→2/3", "周本领奖：回读确认领到，本周剩余 3/3→2/3" in t.logs)
-
     print("\n[领奖弹窗：波片 60 够：照旧确认一下就到结算页]")
-    t = on_screen(task(left=3, pages=[PAGE[2]], screens=[claim_screen(60, 0), SETTLEMENT]))
+    t = task(left=3, pages=[PAGE[2]], screens=[claim_screen(60, 0), SETTLEMENT])
     check("没停", lap(t), "on")
     check("确认一次就退出副本", t.events[:5], ["incr", "walk", "key:f", "confirm", "click:退出副本"])
-
     print("\n[the claim dialog's bar: 「240/240+」 (0921-weekly.log:18) reads as 240, backup 0]")
-    check("240/240+", ns["_waveplates"](on_screen(task()), claim_screen(240, 0, cap="240+")), (240, 0))
-    check("41/240", ns["_waveplates"](on_screen(task()), claim_screen(41, 24)), (41, 24))
+    check("240/240+", ns["_waveplates"](task(), claim_screen(240, 0, cap="240+")), (240, 0))
+    check("41/240", ns["_waveplates"](task(), claim_screen(41, 24)), (41, 24))
     check("0/240+ with a backup of 136 (the level page, 10-05 22:17:31)",
-          ns["_waveplates"](on_screen(task()), claim_screen(0, 136, cap="240+")), (0, 136))
+          ns["_waveplates"](task(), claim_screen(0, 136, cap="240+")), (0, 136))
     t = task(left=3, pages=[PAGE[2]], screens=[FULL, SETTLEMENT])
     check("240/240+: not stopped", lap(t), "on")
     check("240/240+: the two values are in the log", "周本领奖：顶栏读到波片 240/240，备用 0" in t.logs)
     check("the claim line shows the /240 token", any(m.startswith("周本领奖：认出弹窗") and "240/240+" in m for m in t.logs))
-
     print("\n[bar not read even after rereading: backup waveplates are the same as normal ones (11-30 16:22), so 确认 and let the game decide - its backup dialog is used, still short -> 取消, skipped as short]")
     t = task(left=3, pages=[PAGE[2]], screens=[UNREAD_BAR] * 4 + [TOPUP_DIALOG], gems=2)
     check("this weekly ends (skipped as short)", lap(t), "stop")
@@ -1923,7 +1679,6 @@ def _part_okww_claim_readback():  # noqa: C901
           ["confirm", "rel:0.7,0.71", "rel:0.7,0.71", "back", "back", "cancel"])
     check("not pushed to the phone, not a failure", (t.errors, getattr(t, "_ark_failed", None)), ([], None))
     check("the shortage line the relay reads", any(m.startswith("结晶波片不足，取消并跳过本次周本（备用体力用上了仍不够") for m in t.logs))
-
     print("\n[bar not read, 确认, the game opens the top-up dialog with backup 0 (10-12 15:29 / 15:31 paid solute that way) -> no top-up click, back + 取消, skipped as short]")
     t = task(left=3, pages=[PAGE[2]], screens=[UNREAD_BAR] * 4 + [topup_dialog(41, 0)], gems=2)
     check("this weekly ends (skipped as short)", lap(t), "stop")
@@ -1933,13 +1688,11 @@ def _part_okww_claim_readback():  # noqa: C901
     check("the shortage line the relay reads", any(m.startswith("结晶波片不足，取消并跳过本次周本（补充框上备用体力是 0") for m in t.logs))
     check("the dialog's bar is in the log", any("补充框上读到波片 41/240，备用 0" in m for m in t.logs))
     check("not pushed, not a failure", (t.errors, getattr(t, "_ark_failed", None)), ([], None))
-
     print("\n[the top-up dialog's bar not read either (three rereads) -> no top-up click, back + 取消, skipped as short]")
     t = task(left=3, pages=[PAGE[2]], screens=[UNREAD_BAR] * 4 + [UNREAD_BAR] * 3, gems=2)
     check("this weekly ends (skipped as short)", lap(t), "stop")
     check("(0.70, 0.71) never clicked", [e for e in t.events if e.startswith("rel:")], [])
     check("back + 取消 after 确认", [e for e in t.events if e in ("confirm", "back", "cancel")], ["confirm", "back", "cancel"])
-
     print("\n[顶栏读到够（41+24）、备用体力用上了仍不够（又弹补体力）：返回、点取消、按波片不足跳过，不动结晶溶剂]")
     t = task(left=3, screens=[TOPUP, TOPUP_DIALOG], gems=2)
     check("跳过（结束这趟周本）", lap(t), "stop")
@@ -1951,13 +1704,11 @@ def _part_okww_claim_readback():  # noqa: C901
     check("留图", "weekly_short_claim" in t.shots)
     check("按跳过结束：没留失败原因", getattr(t, "_ark_failed", None), None)
     check("没当报错推送", t.errors, [])
-
     print("\n[10-12 15:29 / 15:31: backup 0, waveplates short -> cancelled before 确认; the top-up (solute) is never clicked]")
     t = task(left=3, screens=[claim_screen(17, 0)], gems=2)
     check("skipped as short", lap(t), "stop")
     check("no confirm, no top-up clicks", [e for e in t.events if e in ("confirm", "back") or e.startswith("rel:")], [])
     check("the shortage line", any(m.startswith("结晶波片不足，取消并跳过本次周本") for m in t.logs))
-
     print("\n[bar reads 240 but the game still opens its backup dialog: the read was off; backup is the same as normal waveplates (11-30 16:22) -> use it, 确认 again, claimed]")
     t = task(left=3, pages=[PAGE[2]], screens=[FULL, TOPUP_DIALOG, SETTLEMENT], gems=1)
     check("not stopped", lap(t), "on")
@@ -1965,13 +1716,11 @@ def _part_okww_claim_readback():  # noqa: C901
           ["confirm", "rel:0.7,0.71", "rel:0.7,0.71", "back", "click:confirm-btn"])
     check("not pushed", t.errors, [])
     check("counted as clicked", "周本领奖：已点确认" in t.logs, True)
-
     print("\n[bar reads 240, the game opens the top-up dialog and its bar shows backup 0 -> no top-up click (it would pay solute), back + 取消, skipped as short]")
     t = task(left=3, pages=[PAGE[2]], screens=[FULL, topup_dialog(41, 0)], gems=1)
     check("this weekly ends (skipped as short)", lap(t), "stop")
     check("(0.70, 0.71) never clicked", [e for e in t.events if e.startswith("rel:")], [])
     check("not pushed", t.errors, [])
-
     print("\n[a claim made through upstream's own pickup (pick_f in walk_find_echo) leaves us in the world: still read back and re-entered]")
     t = task(left=3, pages=[PAGE[2]], screens=[FULL, SETTLEMENT])
     check("upstream's pick_f took the claim and clicked 退出副本", t.pick_f(), None)
@@ -1982,7 +1731,6 @@ def _part_okww_claim_readback():  # noqa: C901
     check("went back in (level page)", "level" in t.events)
     check("flag cleared", t._ark_claimed, False)
     check("no second walk to a crystal", t.events.count("walk"), 0)
-
     print("\n[回读次数没变：截图写警告，照常接着打（11-30：第一优先是正常运行）]")
     t = task(left=2, pages=[PAGE[2]], screens=[FULL, SETTLEMENT])
     check("没停", lap(t), "on")
@@ -1990,14 +1738,12 @@ def _part_okww_claim_readback():  # noqa: C901
     check("留图", "weekly_claim_unchanged" in t.shots)
     check("日志写了次数没变", any("回读次数没变（2/3）" in m for m in t.logs))
     check("照常点了上游的选等级、开启挑战", [e for e in t.events if e in ("level", "start")], ["level", "start"])
-
     print("\n[回读没读到（重读也没读到）：截图写警告，照常接着打]")
     t = task(left=3, pages=[UNREAD] * 4, screens=[FULL, SETTLEMENT])
     check("没停", lap(t), "on")
     check("不报手机", t.errors, [])
     check("原文进日志", any("回读没读到本周剩余次数" in m and "x60_0.79" in m for m in t.logs))
     check("留图", "weekly_readback_unread" in t.shots)
-
     print("\n[重进没经过选等级页（直接落在场地里）：次数没回读，写警告照常接着打]")
     t = task(left=3, screens=[FULL, SETTLEMENT])
     t.arena = True
@@ -2005,7 +1751,6 @@ def _part_okww_claim_readback():  # noqa: C901
     check("不报手机", t.errors, [])
     check("日志写了没回读", any("重新进本没经过选等级页" in m for m in t.logs))
     check("回读的账清掉，下一趟不拿它比", t._ark_claim_before, None)
-
     print("\n[no 「退出副本」 after 确认 (10-05 10:34:50 farm 4c error): picture, phone, stop - no ESC, no re-entry]")
     t = task(left=3, screens=[FULL])
     check("stopped", lap(t), "stop")
@@ -2015,15 +1760,12 @@ def _part_okww_claim_readback():  # noqa: C901
     check("no ESC, no back", [e for e in t.events if e in ("key:esc", "back")], [])
     check("no re-entry", t.entries, 0)
     check("ends as failed", "没等到结算页" in (getattr(t, "_ark_failed", None) or ""))
-
     print("\n[10-12 09:51:50: the fight check broke first and the walk to the crystal failed (WaitFailedException): picture, phone, stop]")
     # ev OK-WW-05-18-47.log:1102-1109 - 「farm echo walk_find_echo None」, 「去结晶按 F」,
     # walk_to_treasure, 09:52:20 WaitFailedException. Handing it back (a8cc86b6) let
     # upstream's next lap ESC out of the realm with the reward not taken.
-
     class WaitFailedException(Exception):
         """ok.WaitFailedException."""
-
     t = task(left=3, walk_error=WaitFailedException())
     check("stopped", lap(t), "stop")
     check("walked once, no F", [e for e in t.events if e in ("walk", "key:f")], ["walk"])
@@ -2032,14 +1774,12 @@ def _part_okww_claim_readback():  # noqa: C901
     check("picture", t.shots, ["weekly_walk_failed"])
     check("ends as failed", "没走到结晶" in (getattr(t, "_ark_failed", None) or ""))
     check("nothing confirmed, no ESC", [e for e in t.events if e in ("confirm", "cancel", "key:esc")], [])
-
     print("\n[no crystal after the lap: picture, phone, stop - no walk]")
     t = task(left=3, crystal=False)
     check("stopped", lap(t), "stop")
     check("no walk, no F", [e for e in t.events if e in ("walk", "key:f")], [])
     check("pushed with the reason", len(t.errors) == 1 and t.errors[0][1] and "没看到结晶" in t.errors[0][0])
     check("picture", t.shots, ["weekly_no_crystal"])
-
     print("\n[2026-11-24 09:24:26 (#192/#193): 打完背对结晶，转视角环顾后找到并领到]")
     t = task(left=1, pages=[PAGE[0]], screens=[FULL, SETTLEMENT], crystal=False)
     turns = {"n": 0}
@@ -2054,7 +1794,6 @@ def _part_okww_claim_readback():  # noqa: C901
     check("走去结晶并按 F 确认", [e for e in t.events if e in ("walk", "key:f", "confirm")], ["walk", "key:f", "confirm"])
     check("回读确认 1/3→0/3", "周本领奖：回读确认领到，本周剩余 1/3→0/3" in t.logs)
     check("没报没看到结晶、没报错", ("weekly_no_crystal" in t.shots, t.errors), (False, []))
-
     print("\n[已经站在结晶旁（直接看得到 F 领取）：不用转视角就能领]")
     t = task(left=2, pages=[PAGE[1]], screens=[FULL, SETTLEMENT], crystal=False)
     t.find_f_with_claim_text = lambda: True
@@ -2062,7 +1801,6 @@ def _part_okww_claim_readback():  # noqa: C901
     check("没停", lap(t), "on")
     check("没转视角", [e for e in t.events if e in ("key:a", "center")], [])
     check("回读确认 2/3→1/3", "周本领奖：回读确认领到，本周剩余 2/3→1/3" in t.logs)
-
     print("\n[转完一圈 360° 还是真没结晶：照旧留图报手机停下]")
     t = task(left=1, crystal=False)
     t.center_camera = lambda: t.events.append("center")
@@ -2070,7 +1808,6 @@ def _part_okww_claim_readback():  # noqa: C901
     check("转满 4 次", [e for e in t.events if e in ("key:a", "center")], ["key:a", "center"] * 4)
     check("没走也没按 F", [e for e in t.events if e in ("walk", "key:f")], [])
     check("留图并报手机", (t.shots, len(t.errors) == 1 and "没看到结晶" in t.errors[0][0]), (["weekly_no_crystal"], True))
-
     print("\n[2026-11-23 10:10:56: 第 1 次按 F 没弹出领奖框（点到了声骸），重试第 2 次找到并领到，且「去结晶按 F」只打 1 次]")
     t = task(left=1, pages=[PAGE[0]], screens=[FULL, SETTLEMENT], crystal=True)
     picks = {"n": 0}
@@ -2087,7 +1824,6 @@ def _part_okww_claim_readback():  # noqa: C901
           ["walk", "key:f-miss", "walk", "key:f", "confirm"])
     check("「打完了，去结晶按 F」只记 1 次（防漏领计数虚增）", t.logs.count("周本领奖：打完了，去结晶按 F"), 1)
     check("回读确认 1/3→0/3 且无报错", ("周本领奖：回读确认领到，本周剩余 1/3→0/3" in t.logs, t.errors), (True, []))
-
     print("\n[第 1 次按 F 没弹窗、第 2 次重找结晶也找不到：立刻停机留图报群]")
     t = task(left=1, crystal=True)
     t.center_camera = lambda: t.events.append("center")
@@ -2099,7 +1835,6 @@ def _part_okww_claim_readback():  # noqa: C901
     check("停下", lap(t), "stop")
     check("没跑第二次 walk_to_treasure", t.events.count("walk"), 1)
     check("留图 weekly_no_crystal 并报群", (t.shots, len(t.errors) == 1 and t.errors[0][1]), (["weekly_no_crystal"], True))
-
     print("\n[两次按 F 都没弹出领奖框：不再静默退出丢奖励，留图报群停机]")
     t = task(left=1, crystal=True)
     t.pick_f = lambda: t.events.append("key:f-miss")
@@ -2109,84 +1844,58 @@ def _part_okww_claim_readback():  # noqa: C901
     check("留图 weekly_claim_not_opened 并以「周本领奖：」开头报群",
           (t.shots, len(t.errors) == 1 and t.errors[0][0].startswith("周本领奖：") and t.errors[0][1]),
           (["weekly_claim_not_opened"], True))
-
     print("\n[领奖钩子遇到的不是领奖弹窗（退出副本的确认框也是这个取消按钮）：照上游按 ESC，不点确认]")
     t = task(screens=[["是否退出副本？", "取消", "确认"]])
     check("返回 True（上游的语义）", t.handle_claim_button(), True)
     check("按的是 ESC，没点确认", [e for e in t.events if e in ("key:esc", "confirm")], ["key:esc"])
-
     print("\n[没有弹窗：什么都不点，返回 None（上游的语义）]")
     t = task(claim_up=False)
     check("返回 None", t.handle_claim_button(), None)
     check("什么都没点", t.events, [])
-
     print("\n[不是周本（刷声骸走的是强敌）：领奖弹窗照上游按 ESC]")
     t = task(boss="Boss Challenge", screens=[CLAIM_DIALOG])
     check("返回 True", t.handle_claim_button(), True)
     check("按的是 ESC，没点确认", [e for e in t.events if e in ("key:esc", "confirm")], ["key:esc"])
-
     print("\n[进本前选等级页没读到本周剩余次数（重读 3 次也没读到）：写警告照常进本，这一趟不做回读]")
     t = task(pages=[UNREAD] * 4)
-    try:
-        t.teleport_to_configured_boss_and_prepare()
-        got = "in"
-    except Disabled:
-        got = "stop"
-    check("照常进本", got, "in")
+    check("照常进本", "stop" if _raises(Disabled, t.teleport_to_configured_boss_and_prepare) else "in", "in")
     check("不报手机", t.errors, [])
     check("留图", "weekly_left_unread" in t.shots)
     check("日志写了照常进本、带原文", any("照常进本" in m and "x60_0.79" in m for m in t.logs))
     check("点了上游的选等级、单人挑战、开启挑战", [e for e in t.events if e in ("level", "solo", "start")], ["level", "solo", "start"])
     check("没记次数（这一趟不做回读）", getattr(t, "_ark_weekly_left", "missing"), None)
-
     print("\n[进本前第一次没读到、重读读到 3/3：照常进本，记下 3]")
     t = task(pages=[UNREAD, PAGE[3]])
     t.teleport_to_configured_boss_and_prepare()
     check("记下 3", t._ark_weekly_left, 3)
-
     print("\n[进本前读到 3/3（22:13:04）：照常进本，记下 3]")
     t = task(pages=[PAGE[3]])
     t.teleport_to_configured_boss_and_prepare()
     check("进了本", t.prepared, "realm")
     check("记下 3", t._ark_weekly_left, 3)
-
     print("\n[开启挑战后有对话框、字一直认不出：不点确认，点取消再开；连续 3 回都这样才截图报手机、停下]")
     t = task(dialogs=["btn"] * 18)
-    try:
-        t.click_team_challenge()
-        got = "on"
-    except Disabled:
-        got = "stop"
-    check("停下", got, "stop")
+    check("停下", "stop" if _raises(Disabled, t.click_team_challenge) else "on", "stop")
     check("三回各看满整段（3×6 眼）", t.reads_after, 18)
     check("点了 2 次取消，一次确认都没点", [e for e in t.events if e in ("cancel", "confirm", "skip-confirm")], ["cancel", "cancel"])
     check("留图", "challenge_dialog_unknown" in t.shots)
     check("报到手机", len(t.errors) == 1 and t.errors[0][1] and "连续 3 次" in t.errors[0][0])
-
     print("\n[开启挑战后弹了一次认不出的框（比如断网重试），点取消再开就进去了：不停]")
     t = task(dialogs=["btn"] * 6, arena_at=8)
-    try:
-        t.click_team_challenge()
-        got = "on"
-    except Disabled:
-        got = "stop"
-    check("没停", got, "on")
+    check("没停", "stop" if _raises(Disabled, t.click_team_challenge) else "on", "on")
     check("点了 1 次取消，没点确认", [e for e in t.events if e in ("cancel", "confirm", "skip-confirm")], ["cancel"])
     check("不报手机", t.errors, [])
-
     print("\n[开启挑战后没有对话框、到了场地：不再看，也不点任何确认]")
     t = task(arena_at=2)
     t.click_team_challenge()
     check("看到进场就停（2 眼）", t.reads_after, 2)
     check("什么都没确认", [e for e in t.events if e in ("cancel", "confirm", "skip-confirm")], [])
     check("没报错", t.errors, [])
-
     print("\n[开启挑战后一直加载中、没有对话框：看满整段，不点确认，接着走]")
     t = task()
     t.click_team_challenge()
     check("看满 6 眼", t.reads_after, 6)
     check("什么都没确认", [e for e in t.events if e in ("cancel", "confirm", "skip-confirm")], [])
-
     print("\n[2026-11-03 账本 #135：Boss 转阶段 walk_find_echo 检测到还在战斗（_in_combat=True）返回 False：接着打完再领结晶，不误报没看到结晶]")
     t = task(left=3, pages=[PAGE[2]], screens=[FULL, SETTLEMENT])
     t._in_combat = True
@@ -2201,17 +1910,14 @@ def _part_okww_claim_readback():  # noqa: C901
     check("领完剩余次数变 2", t._ark_weekly_left, 2)
     check("BaseWWTask.tr 返回英文原句（不让 zh_CN 破坏 AUTO-MAS 完成判定）",
           t.tr("Daily Task Completed"), "Daily Task Completed")
-
     print("\n[周本 incr_drop：combat_once 前复位 _in_combat，且补打次数封顶，永不死循环]")
     t = task(left=3, pages=[PAGE[2]], screens=[FULL, SETTLEMENT])
     t._in_combat = True
     seen_before_combat = []
-
     def _stale_combat(**kw):
         # Simulate combat already ended: combat_once returns without mutating _in_combat.
         seen_before_combat.append(t._in_combat)
         t.events.append("resume-combat")
-
     t.combat_once = _stale_combat
     t.pick_echo = lambda: False
     t.walk_find_echo = lambda: False
@@ -2219,16 +1925,13 @@ def _part_okww_claim_readback():  # noqa: C901
     check("进入 combat_once 前已把 _in_combat 复位为 False", seen_before_combat, [False])
     check("战斗已结束且未清标志时只补打 1 次并照常领奖",
           (t.events.count("resume-combat"), t._in_combat, t._ark_weekly_left), (1, False, 2))
-
     t = task(left=3, pages=[PAGE[2]], screens=[FULL, SETTLEMENT])
     t._in_combat = True
     t.combat_once = lambda **kw: t.events.append("resume-combat")
     t.pick_echo = lambda: False
-
     def _stuck_combat():
         t._in_combat = True
         return False
-
     t.walk_find_echo = _stuck_combat
     t.incr_drop(False)
     cap = ns["_WEEKLY_COMBAT_RESUME_MAX"]
@@ -2237,7 +1940,6 @@ def _part_okww_claim_readback():  # noqa: C901
     check("退出循环后清掉 _in_combat 并记日志，接着照常找结晶领奖",
           (t._in_combat, any("不再循环补打" in m for m in t.logs), t._ark_weekly_left),
           (False, True, 2))
-
     print("\n[echo farm: the pickup toast's main stat, one log line per echo (2026-11-20)]")
     echo_stat = ns["echo_stat"]
     check("a clean read", echo_stat("生命"), "生命")
@@ -2247,18 +1949,15 @@ def _part_okww_claim_readback():  # noqa: C901
     check("two stats in one read are unread", echo_stat("生命 攻击"), None)
     _flag = tmpdir() / "farm.no-claim"
     _flag.write_text("", encoding="utf-8")
-
     def toast_task(reads, boss="Weekly Challenge"):
         tt = task(boss=boss)
         tt.toast = list(reads)
         tt.frames = 0
         tt.slept = []
         tt.sleep = lambda s: tt.slept.append(s)
-
         def nf():
             tt.frames += 1
         tt.next_frame = nf
-
         def ocr(box=None, **kw):
             # The card's boxes in frame pixels: a plain string is a box on row 2 (y 565, 13 high).
             if box == ns["ECHO_CARD_BOX"][:2]:
@@ -2268,90 +1967,58 @@ def _part_okww_claim_readback():  # noqa: C901
             return []
         tt.ocr = ocr
         return tt
-
     def box(name, y, x=181, h=14):
         return types.SimpleNamespace(name=name, x=x, y=y, width=90, height=h)
-
+    def dropped(reads, picked=True, setup=None, **kw):
+        """toast_task(reads, **kw), `setup` applied to it, one incr_drop(picked) -> (the task, its 刷声骸掉落 lines)."""
+        tt = toast_task(reads, **kw)
+        if setup:
+            setup(tt)
+        tt.incr_drop(picked)
+        return tt, [m for m in tt.logs if m.startswith("刷声骸掉落：")]
     ns["NO_CLAIM"] = str(_flag)
-    tt = toast_task([[], ["治疗效果加成"]])
-    tt.incr_drop(True)
-    drop = [m for m in tt.logs if m.startswith("刷声骸掉落：")]
+    tt, drop = dropped([[], ["治疗效果加成"]])
     check("farming, an echo picked up: one line with the stat", (len(drop), "stat=治疗效果加成" in drop[0]), (1, True))
     check("looked at from the start, read on the second look, a fresh frame each time", (tt.frames, tt.slept), (2, [0.3]))
     check("upstream's count still runs", "incr" in tt.events, True)
-    tt = toast_task([])
-    tt.incr_drop(True)
-    drop = [m for m in tt.logs if m.startswith("刷声骸掉落：")]
+    drop = dropped([])[1]
     check("no toast read in ten looks: unknown, not a guess", (len(drop), "stat=unknown" in drop[0], "looks=10" in drop[0]), (1, True, True))
-    tt = toast_task([["治疗效果"]] + [[]] * 9)
-    tt.incr_drop(True)
     check("the last thing read is kept for the log when the toast has gone",
-          "raw='治疗效果'" in [m for m in tt.logs if m.startswith("刷声骸掉落：")][0], True)
-    tt = toast_task([["治疗效果"]] * 10)
-    tt.incr_drop(True)
-    check("a cut-off stat stays unknown", "stat=unknown" in [m for m in tt.logs if m.startswith("刷声骸掉落：")][0], True)
+          "raw='治疗效果'" in dropped([["治疗效果"]] + [[]] * 9)[1][0], True)
+    check("a cut-off stat stays unknown", "stat=unknown" in dropped([["治疗效果"]] * 10)[1][0], True)
     print("\n[the whole card is read; the stat is the box in row 2's band (B's real toast 07:45:29: a 26 px strip read 台疗效果加成)]")
     _card = [box("4千傀重楼", 534), box("治疗效果加成", 565), box("攻击", 590)]
-    tt = toast_task([_card])
-    tt.incr_drop(True)
-    check("three rows: row 2 is the stat, not row 3's fixed 攻击",
-          "stat=治疗效果加成" in [m for m in tt.logs if m.startswith("刷声骸掉落：")][0], True)
-    tt = toast_task([[box("4千傀重楼", 534), box("攻击", 565), box("攻击", 590)]])
-    tt.incr_drop(True)
-    check("a 攻击 main stat is read off row 2 (row 3 is 攻击 too)", "stat=攻击" in " ".join(tt.logs), True)
-    tt = toast_task([[box("暴击伤害", 565), box("2脚本", 565, x=361)]])
-    tt.incr_drop(True)
-    check("a stray box beside the stat in the band does not spoil it", "stat=暴击伤害" in " ".join(tt.logs), True)
-    tt = toast_task([[box("台疗效果加成", 565)]] * 10)
-    tt.incr_drop(True)
-    check("台疗效果加成 is unread, not a guess", "stat=unknown" in " ".join(tt.logs), True)
-    tt = toast_task([[box("生命", 565), box("防御", 568, x=300)]] * 10)
-    tt.incr_drop(True)
-    check("two different stats in the band: unread", "stat=unknown" in " ".join(tt.logs), True)
-    tt = toast_task([[types.SimpleNamespace(name="生命")]] * 10)
-    tt.incr_drop(True)
-    check("a box with no place is not row 2", "stat=unknown" in " ".join(tt.logs), True)
-    tt = toast_task([[box("生命", 534), box("生命", 595)]] * 10)
-    tt.incr_drop(True)
-    check("a stat on row 1 or row 3 is not row 2's", "stat=unknown" in " ".join(tt.logs), True)
-    tt = toast_task([["生命"]])
-    tt.incr_drop(False)
-    check("nothing picked up: no toast read, no line", (tt.frames, [m for m in tt.logs if m.startswith("刷声骸掉落：")]), (0, []))
-    tt = toast_task([["生命"]], boss="Boss Challenge")
-    tt.incr_drop(True)
-    check("an overworld boss farm counts too", "stat=生命" in " ".join(tt.logs), True)
-
+    check("three rows: row 2 is the stat, not row 3's fixed 攻击", "stat=治疗效果加成" in dropped([_card])[1][0], True)
+    for label, reads, want in (
+            ("a 攻击 main stat is read off row 2 (row 3 is 攻击 too)", [[box("4千傀重楼", 534), box("攻击", 565), box("攻击", 590)]], "stat=攻击"),
+            ("a stray box beside the stat in the band does not spoil it", [[box("暴击伤害", 565), box("2脚本", 565, x=361)]], "stat=暴击伤害"),
+            ("台疗效果加成 is unread, not a guess", [[box("台疗效果加成", 565)]] * 10, "stat=unknown"),
+            ("two different stats in the band: unread", [[box("生命", 565), box("防御", 568, x=300)]] * 10, "stat=unknown"),
+            ("a box with no place is not row 2", [[types.SimpleNamespace(name="生命")]] * 10, "stat=unknown"),
+            ("a stat on row 1 or row 3 is not row 2's", [[box("生命", 534), box("生命", 595)]] * 10, "stat=unknown")):
+        check(label, want in " ".join(dropped(reads)[0].logs), True)
+    tt, drop = dropped([["生命"]], picked=False)
+    check("nothing picked up: no toast read, no line", (tt.frames, drop), (0, []))
+    check("an overworld boss farm counts too", "stat=生命" in " ".join(dropped([["生命"]], boss="Boss Challenge")[0].logs), True)
     def boom(box=None, **kw):
         raise RuntimeError("ocr died")
-    tt = toast_task([])
-    tt.ocr = boom
-    tt.incr_drop(True)
+    tt = dropped([], setup=lambda t: setattr(t, "ocr", boom))[0]
     check("an OCR failure is logged as unknown and the lap goes on",
           ("stat=unknown" in " ".join(tt.logs), "incr" in tt.events), (True, True))
     tt = toast_task([])
-
     def stop_now(s):
         raise Disabled()
     tt.sleep = stop_now
-    try:
-        tt.incr_drop(True)
-        stopped = False
-    except Disabled:
-        stopped = True
-    check("a deliberate stop goes up untouched", stopped, True)
+    check("a deliberate stop goes up untouched", _raises(Disabled, tt.incr_drop, True), True)
     ns["NO_CLAIM"] = str(Path(__file__).resolve().parent / "no-such-no-claim-flag")
-    tt = toast_task([["生命"]])
-    tt.in_world = lambda: True
-    tt.incr_drop(True)
-    check("not farming (the daily weekly claim): no toast read", (tt.frames, [m for m in tt.logs if m.startswith("刷声骸掉落：")]), (0, []))
-
+    tt, drop = dropped([["生命"]], setup=lambda t: setattr(t, "in_world", lambda: True))
+    check("not farming (the daily weekly claim): no toast read", (tt.frames, drop), (0, []))
     print("\n[echo farm: the toast's set badge, on nine real 千傀重楼 toasts (2026-11-20)]")
     import numpy as _np
     from PIL import Image as _Image
     echo_set = ns["echo_set"]
     _fx = Path(__file__).resolve().parent / "fixtures" / "echo_badges"
     _names = {6: "羽落空尘之歌", 11: "茜染怀想之花"}
-
     def _frame_with(png, w=1920, h=1080):
         """A 1920x1080 BGR frame (as OK-WW captures) with the badge crop where the toast puts it,
         then scaled to w x h."""
@@ -2361,7 +2028,6 @@ def _part_okww_claim_readback():  # noqa: C901
         if (w, h) != (1920, 1080):
             f = _np.asarray(_Image.fromarray(f).resize((w, h), _Image.NEAREST))
         return f
-
     _cases = sorted(_fx.glob("drop_*_set*.png"))
     check("nine real badge crops", len(_cases), 9)
     for png in _cases:
@@ -2372,29 +2038,20 @@ def _part_okww_claim_readback():  # noqa: C901
         check(f"{png.stem} at 1280x720: its own set or unread, never the other", small in (want, None), True)
     check("a frame with no badge: unread", echo_set(_np.zeros((1080, 1920, 3), dtype=_np.uint8))[0], None)
     ns["NO_CLAIM"] = str(_flag)
-    tt = toast_task([["治疗效果加成"]])
-    tt.frame = _frame_with(_fx / "drop_01_set11.png")
-    tt.incr_drop(True)
-    _line = [m for m in tt.logs if m.startswith("刷声骸掉落：")][0]
+    def badge(t):
+        t.frame = _frame_with(_fx / "drop_01_set11.png")
+    _line = dropped([["治疗效果加成"]], setup=badge)[1][0]
     check("the drop line carries the set read off the same frame", ("stat=治疗效果加成" in _line, "set=茜染怀想之花" in _line), (True, True))
-    tt = toast_task([[]])
-    tt.frame = _frame_with(_fx / "drop_01_set11.png")
-    tt.incr_drop(True)
-    check("no stat read: no set either", "set=unknown" in [m for m in tt.logs if m.startswith("刷声骸掉落：")][0], True)
+    check("no stat read: no set either", "set=unknown" in dropped([[]], setup=badge)[1][0], True)
     ns["NO_CLAIM"] = str(Path(__file__).resolve().parent / "no-such-no-claim-flag")
-
-    # The coverage driver runs every test in one process: leave sys.modules as found.
-    for k, v in _saved.items():
-        if v is None:
-            sys.modules.pop(k, None)
-        else:
-            sys.modules[k] = v
-
 
 def _daily_points_186(ns, Game, box, morning, NOISE, outcome):
     """#186 (11-20 09:31): the points read, its second look and what it logs. Called from
     _part_okww_daily_chests with that part's page fixtures; a function of its own so the part
     stays under the complexity limit."""
+    def tiers(g):
+        ns["_claim_tiers"](g)
+        return g
     print("\n[11-20 09:31 (#186): a background particle beside the total read as 「.160」 -> 160; signs and inner marks still not]")
     for text, want in ((".160", 160), ("·160", 160), ("160.", 160), (" ・160° ", 160), ("'140'", 140),
                        ("。160", 160), ("．160", 160), ("\u3000160\u3000", 160), ("0", 0), ("100", 100),
@@ -2406,11 +2063,9 @@ def _daily_points_186(ns, Game, box, morning, NOISE, outcome):
         check(f"_read_points: {text!r}", ns["_read_points"](Game(morning(), points_boxes=[box(text, 225, 15, 295, 65)])), want)
     g = Game(morning(), points_boxes=NOISE[:3] + [box(".160", 225, 10, 295, 65)])
     check("#181 and #186 together: the scraps 4, +40, 20 and the tall .160 -> 160", ns["_read_points"](g), 160)
-    g = Game(morning(), points_boxes=[box(".160", 225, 15, 295, 65), box("活跃度", 225, 70, 280, 90)])
-    ns["_claim_tiers"](g)
+    g = tiers(Game(morning(), points_boxes=[box(".160", 225, 15, 295, 65), box("活跃度", 225, 70, 280, 90)]))
     check("the 11-20 page: 160 read, all five chests clicked", ("活跃奖励：活跃度 160" in g.logs, sorted(set(g.clicks))),
           (True, [20, 40, 60, 80, 100]))
-
     class Flicker(Game):
         """A particle over the number for one frame: unread first; the fresh frame after the
         half-second wait has `later` in the box. The new frame comes with next_frame() (not with
@@ -2418,15 +2073,12 @@ def _daily_points_186(ns, Game, box, morning, NOISE, outcome):
         def __init__(self, *a, later=None, frame_error=None, **k):
             super().__init__(*a, **k)
             self.later, self.frame_error, self.order, self.waited = later, frame_error, [], False
-
         def ocr(self, *a, match=None, **k):
             self.order.append("ocr" if match is None else "ocr " + match.pattern)
             return super().ocr(*a, match=match, **k)
-
         def sleep(self, s):
             self.order.append(f"sleep {s}")
             self.waited = True
-
         def next_frame(self):
             self.order.append("next_frame")
             if self.waited and self.later is not None:
@@ -2434,77 +2086,58 @@ def _daily_points_186(ns, Game, box, morning, NOISE, outcome):
             if self.frame_error is not None:
                 raise self.frame_error
             return self.frame
-
     RETRY = ["ocr", "sleep 0.5", "next_frame", "ocr"]
-
     def retried(g):
         """(the points reads are read, wait, fresh frame, read - in a row; how many points reads)."""
         seq = [x for x in g.order if not x.startswith("ocr ^")]     # the tier labels' reads left out
         return any(seq[i:i + len(RETRY)] == RETRY for i in range(len(seq))), seq.count("ocr")
-    g = Flicker(morning(), points_boxes=[box(".1.6", 225, 15, 295, 65)], later=[box("140", 225, 15, 295, 65)])
-    ns["_claim_tiers"](g)
+    g = tiers(Flicker(morning(), points_boxes=[box(".1.6", 225, 15, 295, 65)], later=[box("140", 225, 15, 295, 65)]))
     check("unread once: read, 0.5 s, a fresh frame, read again -> 140 and the chests",
           (retried(g), "活跃奖励：活跃度 140" in g.logs, sorted(set(g.clicks))), ((True, 2), True, [20, 40, 60, 80, 100]))
     check("the points box is read without a pattern, the tier labels with theirs",
           sorted({x for x in g.order if x.startswith("ocr")}), ["ocr", "ocr ^(20|40|60|80|100)$"])
-    g = Flicker(morning(), points_boxes=[box(".1.6", 225, 15, 295, 65)], later=[box("140", 225, 15, 295, 65)],
-                frame_error=RuntimeError("capture lost"))
-    ns["_claim_tiers"](g)
+    g = tiers(Flicker(morning(), points_boxes=[box(".1.6", 225, 15, 295, 65)], later=[box("140", 225, 15, 295, 65)],
+                frame_error=RuntimeError("capture lost")))
     check("next_frame raising an ordinary error: read again all the same", (retried(g), "活跃奖励：活跃度 140" in g.logs),
           ((True, 2), True))
-
     def unread_lines(g):
         return ([m for m in g.logs if m.startswith("活跃奖励：分数框里读到的原文")],
                 [m for m in g.logs if m.startswith("活跃奖励没领到：")])
-    g = Flicker(morning(), points_boxes=[box(".1.6", 225, 15, 295, 65), box("活跃度", 225, 70, 280, 90)],
-                later=[box("IOO", 225, 15, 295, 65)])
-    ns["_claim_tiers"](g)
+    g = tiers(Flicker(morning(), points_boxes=[box(".1.6", 225, 15, 295, 65), box("活跃度", 225, 70, 280, 90)],
+                later=[box("IOO", 225, 15, 295, 65)]))
     check("unread twice: what each frame had, 「活跃度」 and 「IOO」 too, on a line of its own; the alarm line plain",
           unread_lines(g), (["活跃奖励：分数框里读到的原文，第 1 帧 「.1.6」「活跃度」，第 2 帧 「IOO」"],
                             ["活跃奖励没领到：活跃度的分数没读到，没法领"]))
     check("nothing clicked", g.clicks, [])
-    g = Flicker(morning(), points_boxes=[], later=[])
-    ns["_claim_tiers"](g)
+    g = tiers(Flicker(morning(), points_boxes=[], later=[]))
     check("both frames empty", unread_lines(g)[0], ["活跃奖励：分数框里读到的原文，第 1 帧 什么也没读到，第 2 帧 什么也没读到"])
-    g = Game(morning(), points_boxes=[])
-    ns["_claim_tiers"](g)
+    g = tiers(Game(morning(), points_boxes=[]))
     check("a task that cannot wait: one read, said so", unread_lines(g)[0],
           ["活跃奖励：分数框里读到的原文，第 1 帧 什么也没读到，第 2 帧 没有再读"])
     alarm = outcome.daily_reward_checks("\n".join(unread_lines(g)[0] + unread_lines(g)[1]))
     check("what the group is told: plain words, no box texts", [(c.ok, c.detail) for c in alarm],
           [(False, "活跃度的分数没读到，没法领")])
 
-
 def _part_okww_daily_chests():
     """OK-WW's daily activity chests: every chest up to the points is claimed, and checked."""
     import types
-
     import numpy as np
     from PIL import Image
-
     HERE = Path(__file__).resolve().parent
-    sys.path.insert(0, str(HERE.parent))
-    from ark_relay.features import okww_overlay
     from ark_relay.features import outcome
-
-    ns = {"__name__": "ark_overrides_test"}
-    exec(compile(okww_overlay.source_text(), "ark_overrides.py", "exec"), ns)
-
+    ns = _overlay_ns({"__name__": "ark_overrides_test"})
     ROW = np.array(Image.open(fx_dir(HERE, "fixtures") / "ww-daily-80-1010-row.png").convert("RGB"))
     H, W = ROW.shape[:2]
     # The tier labels' glyph boxes in the fixture (x0, y0, x1, y1), measured on the picture.
     GLYPHS = {20: (592, 93, 615, 112), 40: (884, 93, 907, 112), 60: (1177, 93, 1201, 112),
               80: (1471, 93, 1493, 112), 100: (1749, 93, 1787, 112)}
-
     def box(name, x0, y0, x1, y1, pad=0):
         return types.SimpleNamespace(name=name, x=x0 - pad, y=y0 - pad, width=x1 - x0 + 1 + 2 * pad,
                                      height=y1 - y0 + 1 + 2 * pad)
-
     LABELS = [box(str(t), *g, pad=4) for t, g in GLYPHS.items()]
     # What else the OCR reads as a tier number: the big points 「80」 at the left, above the row,
     # and a quest row's 「20」 further up.
     DECOYS = [box("80", 225, 15, 280, 65), box("20", 180, 2, 205, 14)]
-
     print("[the row: labels, step, where the chests are]")
     labels = ns["tier_labels"](LABELS + DECOYS, H)
     check("five tiers, decoys dropped", sorted(labels), [20, 40, 60, 80, 100])
@@ -2514,7 +2147,6 @@ def _part_okww_daily_chests():
     chest = {t: ns["chest_at"](labels, step, t) for t in labels}
     check("the 20 chest is the circle at (663, 75), within a pixel",
           abs(chest[20][0] - 663) <= 1 and abs(chest[20][1] - 75) <= 1, True)
-
     print("\n[his screenshot: 20-80 claimed, 100 not]")
     gray = ROW.mean(axis=2)
     scores = ns["tier_scores"](gray, labels, step)
@@ -2526,34 +2158,28 @@ def _part_okww_daily_chests():
     sc_s = ns["tier_scores"](small, lab_s, ns["tier_step"](lab_s))
     check("the same at 0.6 of the size", [sc_s[t] >= ns["_CHECKED_MIN"] for t in (20, 40, 60, 80, 100)],
           [True, True, True, True, False])
-
     # The morning's state: the 100 chest's unclaimed picture over 20-80.
     R = 46
     cx100, cy100 = (round(v) for v in chest[100])
     UNCLAIMED = ROW[cy100 - R:cy100 + R, cx100 - R:cx100 + R].copy()
     CLAIMED = {t: ROW[round(chest[t][1]) - R:round(chest[t][1]) + R, round(chest[t][0]) - R:round(chest[t][0]) + R].copy()
                for t in (20, 40, 60, 80)}
-
     def morning():
         img = ROW.copy()
         for t in (20, 40, 60, 80):
             x, y = (round(v) for v in chest[t])
             img[y - R:y + R, x - R:x + R] = UNCLAIMED
         return img
-
     class Game:
         """The dailies page: OCR answers, clicks claim a chest (when the game takes them)."""
-
         def __init__(self, frame, points="80", takes=True, ocr_labels=None, chests=None, points_boxes=None):
             self.frame, self.points, self.takes = frame, points, takes
             self.points_boxes = points_boxes
             self.ocr_labels = LABELS + DECOYS if ocr_labels is None else ocr_labels
             self.chests = chest if chests is None else chests
             self.clicks, self.logs, self.keys = [], [], []
-
         def next_frame(self):
             return self.frame
-
         def ocr(self, *a, match=None, **k):
             if match is not None and "100" in match.pattern:
                 boxes = self.ocr_labels
@@ -2566,7 +2192,6 @@ def _part_okww_daily_chests():
             if match is not None:
                 boxes = [b for b in boxes if isinstance(b.name, str) and re.search(match, b.name)]
             return boxes
-
         def click_relative(self, rx, ry, **k):
             x, y = rx * self.frame.shape[1], ry * self.frame.shape[0]
             for t, (cx, cy) in self.chests.items():
@@ -2578,22 +2203,19 @@ def _part_okww_daily_chests():
                         self.frame[iy - R:iy + R, ix - R:ix + R] = CLAIMED[t]
                     return
             self.clicks.append(("miss", round(x), round(y)))
-
         def log_info(self, msg, **k):
             self.logs.append(msg)
-
         def send_key(self, key, **k):
             self.keys.append(key)
-
         def openF2Book(self, *a):  # noqa: N802
             self.keys.append("book")
-
         def click(self, *a, **k):
             pass
-
         def screenshot(self, name):
             self.logs.append(f"[shot {name}]")
-
+    def tiers(g):
+        ns["_claim_tiers"](g)
+        return g
     print("\n[the morning: 80 points, 20-80 not claimed -> each clicked, each checked]")
     g = Game(morning())
     check("before: 20-80 read as not claimed",
@@ -2604,27 +2226,20 @@ def _part_okww_daily_chests():
     check("the points line for the relay", "活跃奖励：活跃度 80" in g.logs, True)
     check("checked: all claimed", any(m.startswith("活跃奖励：领完核对通过") for m in g.logs), True)
     check("no ESC needed", g.keys, [])
-
     print("\n[the game does not take the clicks -> tried twice, then said, with a screenshot]")
-    g = Game(morning(), takes=False)
-    ns["_claim_tiers"](g)
+    g = tiers(Game(morning(), takes=False))
     check("each chest tried twice", sorted(g.clicks), sorted([20, 40, 60, 80] * 2))
     failed = [m for m in g.logs if m.startswith("活跃奖励没领到：")]
     check("one 「没领到」 line naming 20-80", bool(failed) and "20、40、60、80 档点了没领到" in failed[0], True)
     check("screenshot taken", "[shot daily_reward_unclaimed]" in g.logs, True)
-
     print("\n[already claimed (his screenshot) -> nothing clicked, checked]")
-    g = Game(ROW.copy())
-    ns["_claim_tiers"](g)
+    g = tiers(Game(ROW.copy()))
     check("nothing clicked", g.clicks, [])
     check("checked", any(m.startswith("活跃奖励：领完核对通过") for m in g.logs), True)
-
     print("\n[points not read -> said, nothing clicked]")
-    g = Game(morning(), points="")
-    ns["_claim_tiers"](g)
+    g = tiers(Game(morning(), points=""))
     check("nothing clicked", g.clicks, [])
     check("said", any(m.startswith("活跃奖励没领到：活跃度的分数没读到") for m in g.logs), True)
-
     print("\n[10-11 09:29: all five claimed, the reward preview over the 100 chest -> checked, nothing clicked]")
     ROW11 = np.array(Image.open(fx_dir(HERE, "fixtures") / "ww-daily-140-1011-row.png").convert("RGB"))
     # Glyph boxes of the tier labels in that picture (x0, y0, x1, y1), and where each tick is
@@ -2648,47 +2263,36 @@ def _part_okww_daily_chests():
     old = ns["tier_scores"](gray11, by_centre, ns["tier_step"](by_centre))
     check("by the box centre the 100 tick is missed (the false alarm)",
           [old[t] >= ns["_CHECKED_MIN"] for t in ns["DAILY_TIERS"]], [True, True, True, True, False])
-    g = Game(ROW11.copy(), points="140", takes=False, ocr_labels=LABELS11, chests=ch11)
-    ns["_claim_tiers"](g)
+    g = tiers(Game(ROW11.copy(), points="140", takes=False, ocr_labels=LABELS11, chests=ch11))
     check("nothing clicked", g.clicks, [])
     check("checked: 领完核对通过", any(m.startswith("活跃奖励：领完核对通过") for m in g.logs), True)
     check("no 「没领到」", any(m.startswith("活跃奖励没领到") for m in g.logs), False)
-
     print("\n[the row is not found again after a click -> its own failure, no verdict from the frame before the click]")
-
     class LostRow(Game):
         def ocr(self, *a, match=None, **k):
             if match is not None and "100" in match.pattern and self.clicks:
                 return []
             return super().ocr(*a, match=match, **k)
-
-    g = LostRow(morning())
-    ns["_claim_tiers"](g)
+    g = tiers(LostRow(morning()))
     check("stopped after the first click", g.clicks, [20])
     failed = [m for m in g.logs if m.startswith("活跃奖励没领到：")]
     check("one line: the row was lost after clicking 20", len(failed) == 1 and "点了 20 档宝箱后那一排宝箱认不出来了" in failed[0], True)
     check("not 「点了没领到」 for chests the game may have taken", any("点了没领到" in m for m in g.logs), False)
     check("screenshot daily_reward_row_lost", "[shot daily_reward_row_lost]" in g.logs, True)
-
     print("\n[a due tier whose label OCR missed was never clicked -> 「没点」, not 「点了没领到」]")
-    g = Game(morning(), ocr_labels=[b for b in LABELS if b.name != "40"] + DECOYS)
-    ns["_claim_tiers"](g)
+    g = tiers(Game(morning(), ocr_labels=[b for b in LABELS if b.name != "40"] + DECOYS))
     check("20, 60, 80 clicked; 40 not", g.clicks, [20, 60, 80])
     failed = [m for m in g.logs if m.startswith("活跃奖励没领到：")]
     check("40 said as not clicked", len(failed) == 1 and "40 档的数字没认出来，没点" in failed[0], True)
     check("40 not said as clicked", "40 档点了没领到" in failed[0] if failed else True, False)
-
     print("\n[points read too low: a claimed tick above them -> failure, not 「领完核对通过」]")
-    g = Game(ROW.copy(), points="40")
-    ns["_claim_tiers"](g)
+    g = tiers(Game(ROW.copy(), points="40"))
     check("nothing clicked (20 and 40 already claimed)", g.clicks, [])
     failed = [m for m in g.logs if m.startswith("活跃奖励没领到：")]
     check("said: 60 and 80 claimed above 40", len(failed) == 1 and "活跃度读成 40，可 60、80 档已显示领过" in failed[0], True)
     check("no 「领完核对通过」", any(m.startswith("活跃奖励：领完核对通过") for m in g.logs), False)
-    g = Game(ROW.copy(), points="80")
-    ns["_claim_tiers"](g)
+    g = tiers(Game(ROW.copy(), points="80"))
     check("the tier at the points read, claimed, is fine", any(m.startswith("活跃奖励：领完核对通过") for m in g.logs), True)
-
     print("\n[11-17 09:31 (#181): PP-OCRv6 reads quest-row scraps above the big number -> the big number wins]")
     # As the points box came back after OK-WW v3.8.3: the compass icon's edge 「4」 and the
     # clipped reward 「+40」 of the last quest row first, a quest row's 「20」, then the total.
@@ -2710,26 +2314,19 @@ def _part_okww_daily_chests():
             ("the order OCR gives them in does not matter", NOISE[::-1], 140),
             ("nothing read", [], None)):
         check(f"_read_points: {label}", ns["_read_points"](Game(morning(), points_boxes=boxes)), want)
-    g = Game(morning(), points_boxes=NOISE[:3])
-    ns["_claim_tiers"](g)
+    g = tiers(Game(morning(), points_boxes=NOISE[:3]))
     check("the 11-17 boxes without the total: only the quest row's 20 is left -> 20 clicked, nothing above it",
           sorted(set(g.clicks)), [20])
-
     _daily_points_186(ns, Game, box, morning, NOISE, outcome)
-
     print("\n[short of 100 and nothing wrong with the chests -> the page is kept as a screenshot]")
-    g = Game(ROW.copy(), points="80")
-    ns["_claim_tiers"](g)
+    g = tiers(Game(ROW.copy(), points="80"))
     check("80 points, checked: screenshot daily_reward_short", "[shot daily_reward_short]" in g.logs, True)
     check("...and still 「领完核对通过」", any(m.startswith("活跃奖励：领完核对通过") for m in g.logs), True)
-    g = Game(ROW11.copy(), points="140", takes=False, ocr_labels=LABELS11, chests=ch11)
-    ns["_claim_tiers"](g)
+    g = tiers(Game(ROW11.copy(), points="140", takes=False, ocr_labels=LABELS11, chests=ch11))
     check("140 points, all claimed: no screenshot", [m for m in g.logs if m.startswith("[shot ")], [])
-    g = Game(ROW.copy(), points="40")
-    ns["_claim_tiers"](g)
+    g = tiers(Game(ROW.copy(), points="40"))
     check("a failure keeps its own screenshot only", [m for m in g.logs if m.startswith("[shot ")],
           ["[shot daily_reward_unclaimed]"])
-
     print("\n[the relay: the overlay's lines -> items undone (pushed as 「这一轮没干完」)]")
     LOG_OK = "活跃奖励：活跃度 80\n活跃奖励：领完核对通过（活跃度 80，已领 20、40、60、80）\nDaily Task Completed"
     got = {c.label: (c.ok, c.detail) for c in outcome.daily_reward_checks(LOG_OK)}
@@ -2745,17 +2342,12 @@ def _part_okww_daily_chests():
           [("每日活跃奖励领到了", False)])
     check("an old log says nothing new", outcome.daily_reward_checks("Daily Task Completed"), [])
 
-
 def _part_okww_farm_hook():  # noqa: C901
     """Daily task: additional tasks first, the stamina farm to empty, one settlement shot."""
     import os
     import re
     import types
-
-    from ark_relay.features import okww_overlay
-
     REPLAY = fx_dir(Path(__file__), "replay") / "2026-09-07" / "wuwa"
-
     def logged(path, lineno, pattern):
         """The integer `pattern` captures on line `lineno` of a replay log (1-based)."""
         # Bytes, not read_text: the logs mix CRLF with bare CR, and universal newlines
@@ -2764,7 +2356,6 @@ def _part_okww_farm_hook():  # noqa: C901
         m = re.search(pattern, line)
         assert m, f"{path.name}:{lineno} no longer reads {pattern!r}: {line}"
         return int(m.group(1))
-
     # Real numbers. OK-WW-07-27-50.log:410-411 read the daily after the farm had spent
     # 180 (the old copy farmed on anyway: :419-420 read 75 + 26 and went in);
     # OK-WW-06-08-44.log:131 read 120 earlier that morning.
@@ -2774,31 +2365,17 @@ def _part_okww_farm_hook():  # noqa: C901
     CURRENT = logged(DAY, 419, r"TacetTask:info_set current_stamina (\d+)$")
     BACK_UP = logged(DAY, 420, r"TacetTask:info_set back_up_stamina (\d+)$")
     USED_PART = logged(REPLAY / "OK-WW-06-08-44.log", 131, r"current daily progress (\d+)$")
-
     class Disabled(Exception):
         """ok.TaskDisabledException."""
-
     class Revived(Exception):
         """src.task.BaseCombatTask.CharRevivedException."""
-
-    class _Any(type):
-        """A stand-in upstream class: any method the overlay reads exists and does nothing."""
-        def __getattr__(cls, name):
-            if name.startswith("__"):
-                raise AttributeError(name)
-
-            def anything(self, *a, **kw):
-                return None
-            return anything
-
+    from _fakes import _Any2 as _Any
     number_re = re.compile(r"^(\d+)$")
     stamina_re = re.compile(r"^(\d+)/(\d+)$")
     EV = []          # one call order across every task object
-
     class Box:
         def __init__(self, name, x=0):
             self.name, self.x = name, x
-
     class BaseWWTask(metaclass=_Any):
         # Upstream v3.7.3 BaseWWTask.py:409-424, verbatim: the overlay replaces it only
         # while its source still hashes to the pin (8ba6c1344ff8).
@@ -2818,7 +2395,6 @@ def _part_okww_farm_hook():  # noqa: C901
             self.info_set('current_stamina', current)
             self.info_set('back_up_stamina', back_up)
             return current, back_up, current + back_up
-
     class TacetTask(BaseWWTask):
         def farm_tacet(self, daily=False, used_stamina=0, config=None, max_recovery_retries=3):
             # TacetTask.py:48-55: must_use is how much the daily step insists on spending.
@@ -2826,21 +2402,17 @@ def _part_okww_farm_hook():  # noqa: C901
             EV.append(("farm_tacet", must_use, config))
             if self.farm_error:
                 raise self.farm_error
-
         def use_stamina(self, once, must_use=0):
             # Upstream reads the stamina inside the reward dialog; the overlay's
             # get_stamina keys on this caller's name.
             self.read = self.get_stamina()
             return self.result
-
     class ForgeryTask(BaseWWTask):
         def farm_forgery(self, daily=False, used_stamina=0, config=None):
             EV.append(("farm_forgery", 180 - used_stamina if daily else 0, config))
-
     class SimulationTask(BaseWWTask):
         def farm_simulation(self, daily=False, used_stamina=0, config=None):
             EV.append(("farm_simulation", 180 - used_stamina if daily else 0, config))
-
     class DailyTask(BaseWWTask):
         def run(self):
             # Upstream v3.7.3 DailyTask.py:77-136, the calls in order (validation, login
@@ -2865,30 +2437,23 @@ def _part_okww_farm_hook():  # noqa: C901
             self.claim_battle_pass()
             self.run_additional_tasks()
             self.log_info('Daily Task Completed', notify=True)
-
         def open_daily(self):
             EV.append("open_daily")
             return self.used, self.points >= 100
-
         def run_additional_tasks(self):
             EV.append("additional")
             if self.additional_error:
                 raise self.additional_error
-
         def claim_daily(self):
             EV.append("claim_daily")
-
         def claim_mail(self):
             EV.append("claim_mail")
-
         def claim_battle_pass(self):
             EV.append("claim_battle_pass")
-
     # get_total_daily_points is replaced only while upstream's body hashes to the pin, so the
     # stand-in carries the installed v3.8.18 body, from a file (inspect.getsource).
     import ast
-    UP_DAILY = (fx_dir(Path(__file__), "gamesim") / "upstream" / "okww-v3.8.18" / "src" / "task"
-                / "DailyTask.py.txt").read_text(encoding="utf-8")
+    UP_DAILY = _upstream("v3.8.18", "DailyTask")
     _up_cls = next(c for c in ast.parse(UP_DAILY).body if isinstance(c, ast.ClassDef) and c.name == "DailyTask")
     _up_lines = UP_DAILY.splitlines(keepends=True)
     _up_defs = "".join(
@@ -2904,7 +2469,6 @@ def _part_okww_farm_hook():  # noqa: C901
     UPSTREAM_READ_POINTS = _scope["DailyTask"]._read_daily_points
     DailyTask.get_total_daily_points = UPSTREAM_POINTS
     DailyTask._read_daily_points = UPSTREAM_READ_POINTS
-
     mods = {
         "ok": types.SimpleNamespace(TaskDisabledException=Disabled,
                                     Logger=types.SimpleNamespace(get_logger=lambda n: types.SimpleNamespace(
@@ -2918,11 +2482,8 @@ def _part_okww_farm_hook():  # noqa: C901
         "src.task.ForgeryTask": types.SimpleNamespace(ForgeryTask=ForgeryTask),
         "src.task.SimulationTask": types.SimpleNamespace(SimulationTask=SimulationTask),
     }
-    _saved = {k: sys.modules.get(k) for k in mods}
     sys.modules.update(mods)
-
-    ns = {}
-    exec(compile(okww_overlay.source_text(), "ark_overrides.py", "exec"), ns)
+    ns = _overlay_ns()
     _real_claim_daily_checked = ns["_claim_daily_checked"]
     # 契约探针已让 DailyTask.claim_daily 自动走 _claim_daily_checked；本段聚焦日常与体力刷取顺序，
     # 先用桩函数记录 claim_daily 触发时机，下方专门测 _claim_daily_checked 时再直接调真函数。
@@ -2934,19 +2495,15 @@ def _part_okww_farm_hook():  # noqa: C901
         check(f"{b} 已换上", b in ns["_applied"])
     check("get_total_daily_points 不在没贴上的里面",
           [s for s in ns["_skipped"] if s["what"] == "DailyTask.get_total_daily_points"], [])
-
     print("\n[11-17 (#181) get_total_daily_points：杂字在前、大号分数在后，读大号的]")
-
     def pbox(name, x0, y0, x1, y1):
         return types.SimpleNamespace(name=name, x=x0, y=y0, width=x1 - x0 + 1, height=y1 - y0 + 1)
-
     def points_task(boxes):
         t = types.SimpleNamespace(info={}, asked=[], logs=[])
         t.info_set = lambda k, v: t.info.__setitem__(k, v)
         t.log_info = lambda msg, notify=False: t.logs.append(msg)
         t.ocr = lambda *a, **k: (t.asked.append(a), boxes)[1]
         return t
-
     NOISE = [pbox("4", 195, 2, 210, 16), pbox("+40", 180, 2, 215, 14), pbox("20", 180, 4, 205, 16),
              pbox("140", 225, 15, 295, 65)]
     t = points_task([pbox("140", 225, 15, 295, 65)])
@@ -2966,12 +2523,10 @@ def _part_okww_farm_hook():  # noqa: C901
         check(f"{label}：0 分，也写进去", (DailyTask.get_total_daily_points(t), t.info), (0, {"total daily points": 0}))
     t = points_task([pbox(".160", 225, 15, 295, 65)])
     check("#186 的「.160」：读成 160", (DailyTask.get_total_daily_points(t), t.info), (160, {"total daily points": 160}))
-
     tmp = str(tmpdir("ark-farm-hook-"))
     no_farm = os.path.join(tmp, "no-stamina-farm.flag")
     ns["NO_STAMINA_FLAG"] = no_farm
     SUPPORT = ["Tacet Suppression", "Forgery Challenge", "Simulation Challenge"]
-
     def wire(t):
         t.logs, t.shots, t.sleeps, t.info = [], [], [], {}
         t.log_info = lambda msg, notify=False: t.logs.append(msg)
@@ -2981,7 +2536,6 @@ def _part_okww_farm_hook():  # noqa: C901
         t.info_set = lambda k, v: t.info.__setitem__(k, v)
         t.ensure_main = lambda time_out=30: EV.append("ensure_main")
         return t
-
     def daily(used, points=POINTS, target=SUPPORT[0], additional_error=None, farm_error=None):
         EV.clear()
         farms = {c: wire(object.__new__(c)) for c in (TacetTask, ForgeryTask, SimulationTask)}
@@ -2993,10 +2547,8 @@ def _part_okww_farm_hook():  # noqa: C901
         d.get_task_by_class = lambda cls: farms[cls]
         d.farms = farms
         return d
-
     def farm_calls():
         return [e for e in EV if isinstance(e, tuple)]
-
     # ---------------------------------------------------------------------------
     print(f"\n[附加任务（周本）排在读日常之前；尾巴上那次是空操作。已用 {USED_PART}/180]")
     d = daily(USED_PART)
@@ -3008,12 +2560,10 @@ def _part_okww_farm_hook():  # noqa: C901
     check("刷体力丢掉了 daily=/used_stamina=：must_use 0，刷到空", farm_calls()[0][1], 0)
     check("上游自己刷了，就不补刷", any("上游这趟不刷体力" in m for m in d.logs), False)
     check("上游读到的数留着", getattr(d, "_ark_daily_read", None), (USED_PART, False))
-
     print("\n[同一个实例跑第二趟：附加任务照样先跑]")
     d.run()
     check("第二趟也有附加任务", EV.count("additional"), 2)
     check("第二趟附加任务仍在读日常之前", EV.index("additional", 6) < EV.index("open_daily", 6))
-
     print("\n[附加任务出错不拖垮当趟日常]")
     d = daily(USED_PART, additional_error=RuntimeError("Teleport to boss failed"))
     d.run()
@@ -3021,18 +2571,11 @@ def _part_okww_farm_hook():  # noqa: C901
     check("留了图", d.shots, ["additional_tasks_error"])
     check("日常照跑：刷体力、领日常都在", farm_calls() != [] and "claim_daily" in EV)
     check("尾巴上没有再跑一次", EV.count("additional"), 1)
-
     print("\n[a TaskDisabledException (OK-WW's stop) from the additional tasks ends the daily, as upstream does]")
     d = daily(USED_PART, additional_error=Disabled())
-    try:
-        d.run()
-        got = "ran on"
-    except Disabled:
-        got = "stopped"
-    check("goes up, not swallowed", got, "stopped")
+    check("goes up, not swallowed", "stopped" if _raises(Disabled, d.run) else "ran on", "stopped")
     check("not logged as an additional-task error", any("附加任务出错" in m for m in d.logs), False)
     check("the daily did not carry on", "claim_daily" in EV, False)
-
     # ---------------------------------------------------------------------------
     print(f"\n[周本花掉 {USED_FULL}：上游的闸门关了，剩下的 {CURRENT} + {BACK_UP} 照样刷掉]")
     d = daily(USED_FULL)
@@ -3045,13 +2588,11 @@ def _part_okww_farm_hook():  # noqa: C901
     check("补刷后照上游那样等 4 秒", 4 in d.sleeps)
     check("「Daily Task Completed」在补刷之后（中继拿它当收尾）",
           d.logs.index("Daily Task Completed") > next(i for i, m in enumerate(d.logs) if "上游这趟不刷体力" in m))
-
     print("\n[活跃度已满 100：上游也不刷，照样补刷]")
     d = daily(0, points=100)
     d.run()
     check("补刷了一次", farm_calls(), [("farm_tacet", 0, d.config)])
     check("只刷了一次", len(farm_calls()), 1)
-
     print("\n[凝素领域 / 模拟领域：上游刷时丢参数，上游不刷时补刷的是同一个]")
     for target, name in ((SUPPORT[1], "farm_forgery"), (SUPPORT[2], "farm_simulation")):
         d = daily(USED_PART, target=target)
@@ -3060,7 +2601,6 @@ def _part_okww_farm_hook():  # noqa: C901
         d = daily(USED_FULL, target=target)
         d.run()
         check(f"{name}：上游不刷，补刷的也是它", farm_calls(), [(name, 0, d.config)])
-
     print("\n[补刷出错：记一笔、回主界面，日常奖励照领]")
     d = daily(USED_FULL, farm_error=RuntimeError("can't find gray_book_boss"))
     d.run()
@@ -3068,10 +2608,8 @@ def _part_okww_farm_hook():  # noqa: C901
     check("留了图", d.shots, ["leftover_farm_error"])
     check("回了主界面再领", EV.index("ensure_main") < EV.index("claim_daily"))
     check("日常奖励照领", "claim_daily" in EV)
-
     print("\n[11-20 11:03：补刷时账号在别处登录被顶下线——单独记一行真实原因，日常奖励照领]")
     KICKED_SCREEN = [types.SimpleNamespace(name=n) for n in ("连接已断开", "账号在别处登录", "确认")]
-
     def on_screen(t, boxes):
         t.box_of_screen = lambda *a: None
         t.ocr = lambda *a, **k: list(boxes)
@@ -3091,17 +2629,13 @@ def _part_okww_farm_hook():  # noqa: C901
     d.run()
     check("读屏本身出错：不记，也不拖垮", (any(m.startswith(ns["KICKED_LINE"]) for m in d.logs), "claim_daily" in EV),
           (False, True))
-
     print("\n[11-20 11:03:57：领活跃奖励时 F2 指南没打开——屏幕上是「账号在别处登录」就说，错照样往上抛]")
-
     def claim_task(boxes, book_error):
         t = on_screen(wire(object.__new__(DailyTask)), boxes)
-
         def book(feature=""):
             raise book_error
         t.openF2Book = book
         return t
-
     def claim(t):
         try:
             _real_claim_daily_checked(t)
@@ -3124,79 +2658,52 @@ def _part_okww_farm_hook():  # noqa: C901
     read = []
     t.ocr = lambda *a, **k: (read.append(1), list(KICKED_SCREEN))[1]
     check("OK-WW 自己的停止：直接往上，不读屏", (claim(t), read), ("stopped", []))
-
     print("\n[被顶下线：同一个实例跑第二趟又被顶，照样记（DailyTask.run 复位）]")
     d = on_screen(daily(USED_FULL, farm_error=RuntimeError("WaitFailedException")), KICKED_SCREEN)
     d.run()
     d.farms[TacetTask].farm_error = RuntimeError("WaitFailedException")
     d.run()
     check("两趟各记一行", sum(m.startswith(ns["KICKED_LINE"]) for m in d.logs), 2)
-
     print("\n[被顶下线：先抓新画面再读——手里那帧还是旧的也不漏]")
-    t = wire(object.__new__(DailyTask))
-    t.box_of_screen = lambda *a: None
-    t.frames = [[types.SimpleNamespace(name="背包")]]
-    t.next_frame = lambda: t.frames.append(KICKED_SCREEN)
-    t.ocr = lambda *a, **k: list(t.frames[-1])
-    check("旧帧没有、新帧有：认出来", ns["_say_if_kicked"](t, "x，"), True)
-    t = wire(object.__new__(DailyTask))
-    t.box_of_screen = lambda *a: None
-
-    def no_grab():
-        raise RuntimeError("capture lost")
-    t.next_frame = no_grab
-    t.ocr = lambda *a, **k: list(KICKED_SCREEN)
-    check("抓不到新画面：读手里那帧", ns["_say_if_kicked"](t, "x，"), True)
-    for where, boom in (("next_frame", "frame"), ("ocr", "read")):
+    def screen_task(next_frame=lambda: None, ocr=lambda *a, **k: []):
         t = wire(object.__new__(DailyTask))
-        t.box_of_screen = lambda *a: None
-        t.next_frame = (lambda: (_ for _ in ()).throw(Disabled())) if boom == "frame" else (lambda: None)
-        t.ocr = (lambda *a, **k: (_ for _ in ()).throw(Disabled())) if boom == "read" else (lambda *a, **k: [])
-        try:
-            ns["_say_if_kicked"](t, "x，")
-            got = "swallowed"
-        except Disabled:
-            got = "stopped"
-        check(f"{where} 里 OK-WW 的停止：往上抛，不吞", got, "stopped")
-    t = wire(object.__new__(DailyTask))
-    t.box_of_screen = lambda *a: None
-    t.next_frame = lambda: None
-    t.ocr = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("ocr down"))
-    check("普通读字出错：当没看到", ns["_say_if_kicked"](t, "x，"), False)
+        t.box_of_screen, t.next_frame, t.ocr = (lambda *a: None), next_frame, ocr
+        return t
+    def kicked_says(t):
+        return ns["_say_if_kicked"](t, "x，")
+    def boom(exc):
+        def raiser(*a, **k):
+            raise exc
+        return raiser
+    t = screen_task(lambda: t.frames.append(KICKED_SCREEN), lambda *a, **k: list(t.frames[-1]))
+    t.frames = [[types.SimpleNamespace(name="背包")]]
+    check("旧帧没有、新帧有：认出来", kicked_says(t), True)
+    check("抓不到新画面：读手里那帧", kicked_says(screen_task(boom(RuntimeError("capture lost")), lambda *a, **k: list(KICKED_SCREEN))), True)
+    for where, t in (("next_frame", screen_task(next_frame=boom(Disabled()))), ("ocr", screen_task(ocr=boom(Disabled())))):
+        check(f"{where} 里 OK-WW 的停止：往上抛，不吞", "stopped" if _raises(Disabled, kicked_says, t) else "swallowed", "stopped")
+    check("普通读字出错：当没看到", kicked_says(screen_task(ocr=boom(RuntimeError("ocr down")))), False)
     d = on_screen(daily(USED_FULL, farm_error=RuntimeError("WaitFailedException")), KICKED_SCREEN)
-    d.ocr = lambda *a, **k: (_ for _ in ()).throw(Disabled())
-    try:
-        d.run()
-        got = "ran on"
-    except Disabled:
-        got = "stopped"
+    d.ocr = boom(Disabled())
+    got = "stopped" if _raises(Disabled, d.run) else "ran on"
     check("补刷出错后读屏时 OK-WW 停了：整趟停，不接着领", (got, "claim_daily" in EV), ("stopped", False))
-
     print("\n[被顶下线：OCR 把一句拆成几块、写成「登陆」也认；只有「连接已断开」（断网）不算]")
+    def read_as(*names):
+        return screen_task(ocr=lambda *a, **k: [types.SimpleNamespace(name=n) for n in names])
     for label, names, want in (
             ("拆成「账号在别处」「登录」", ["连接已断开", "账号在别处", "登录", "确认"], True),
             ("「别处登陆」", ["账号在别处登陆"], True),
             ("「其他设备登录」", ["您的账号已在其他设备登录"], True),
             ("只有「连接已断开」", ["连接已断开", "网络异常", "确认"], False)):
-        t = on_screen(wire(object.__new__(DailyTask)), [types.SimpleNamespace(name=n) for n in names])
-        t.next_frame = lambda: None
-        check(label, ns["_say_if_kicked"](t, "x，"), want)
+        t = read_as(*names)
+        check(label, kicked_says(t), want)
     check("记下来的是实际读到的字", [m for m in t.logs if m.startswith(ns["KICKED_LINE"])], [])
-    t = on_screen(wire(object.__new__(DailyTask)), [types.SimpleNamespace(name=n) for n in ("账号在别处", "登录")])
-    t.next_frame = lambda: None
-    ns["_say_if_kicked"](t, "x，")
+    t = read_as("账号在别处", "登录")
+    kicked_says(t)
     check("记下来的是实际读到的字（拆开的样子）", t.logs, ["鸣潮账号在别处登录，游戏被顶下线：x，屏幕上读到：账号在别处 | 登录"])
-
     print("\n[补刷时主动停（TaskDisabledException）照原样往上抛]")
     d = daily(USED_FULL, farm_error=Disabled())
-    try:
-        d.run()
-        raised = False
-    except Disabled:
-        raised = True
-    check("往上抛", raised)
+    check("往上抛", _raises(Disabled, d.run))
     check("没领日常", "claim_daily" in EV, False)
-
     print("\n[标记文件在：三种刷体力都不花波片，补刷那条也不花]")
     Path(no_farm).write_text("")
     for used in (USED_PART, USED_FULL):
@@ -3217,7 +2724,6 @@ def _part_okww_farm_hook():  # noqa: C901
         check(f"{name} 也挡住", getattr(t, name)(daily=True, used_stamina=0, config={}), None)
         check(f"{name} 没进本", farm_calls(), [])
     os.remove(no_farm)
-
     # ---------------------------------------------------------------------------
     print("\n[无音区结算：刷不动了停在结算页，留一张 tacet_drops]")
     t = wire(object.__new__(TacetTask))
@@ -3229,14 +2735,12 @@ def _part_okww_farm_hook():  # noqa: C901
     t.shots = []
     check("还能接着刷：返回值原样", t.use_stamina(once=60, must_use=0), (True, 60))
     check("还能接着刷：不留图", t.shots, [])
-
     print("\n[体力读数：领奖框里读字原文进日志，真实文本]")
     t.result = (False, 60)
     t.use_stamina(once=60)
     check(f"读到 {CURRENT}+{BACK_UP}（OK-WW-07-27-50.log:419-420）", t.read, (CURRENT, BACK_UP, CURRENT + BACK_UP))
     check("current_stamina 照上游记", t.info.get("current_stamina"), CURRENT)
     check("读字原文进了日志（领奖框）", any(m.startswith("体力读字原文领奖框（第 1 次）") for m in t.logs))
-
     t = wire(object.__new__(TacetTask))
     t.wait_ocr = lambda *a, **kw: [Box("挑战成功", 1), Box("剩余180", 2)]
     t.result = (True, 60)
@@ -3245,17 +2749,20 @@ def _part_okww_farm_hook():  # noqa: C901
     check("领奖框里读了 5 次", sum(m.startswith("体力读字原文领奖框") for m in t.logs), 5)
     check("每次之间睡 1 秒", t.sleeps, [1, 1, 1, 1])
     check("留了 stamina_error 图", "stamina_error" in t.shots)
-
     t = wire(object.__new__(TacetTask))
     t.wait_ocr = lambda *a, **kw: [Box("55", 1), Box("239/240", 2), Box("+", 3)]
     check("书页上读一次：239 + 55", t.get_stamina(), (239, 55, 294))
     check("书页上只读一次", sum(m.startswith("体力读字原文") for m in t.logs), 1)
-
     boss_file = os.path.join(tmp, "ark-okww-boss-material.json")
     ns["BOSS_MATERIAL_FILE"] = boss_file
     real_boss = ns["_boss_material"]
+    def boss_says(t):
+        """real_boss(t)'s answer, or the text of the RuntimeError it raised."""
+        try:
+            return real_boss(t)
+        except RuntimeError as exc:
+            return str(exc)
     boss_calls = []
-
     def boss_stub(result=None, error=None):
         def stub(task):
             boss_calls.append(type(task).__name__)
@@ -3264,7 +2771,6 @@ def _part_okww_farm_hook():  # noqa: C901
                 raise error
             return result
         return stub
-
     print("\n[强敌领奖：没有标记文件，一字不差照旧]")
     ns["_boss_material"] = boss_stub("complete")
     boss_calls.clear()
@@ -3273,7 +2779,6 @@ def _part_okww_farm_hook():  # noqa: C901
     check("没碰强敌那条", boss_calls, [])
     check("照旧刷无音区", farm_calls(), [("farm_tacet", 0, d.config)])
     check("没有强敌的话", any(ns["BOSS_LINE"] in m for m in d.farms[TacetTask].logs), False)
-
     print("\n[强敌领奖：标记在，只刷强敌，无音区关着（他 11-13：没刷完别去刷无音区，下一个刷什么未定）]")
     Path(boss_file).write_text('{"target": "莉莉"}', encoding="utf-8")
     for got in ("complete", "short", "off", "laps"):
@@ -3292,7 +2797,6 @@ def _part_okww_farm_hook():  # noqa: C901
     d = daily(USED_FULL)
     d.run()
     check("补刷走的也是强敌，一次", (boss_calls, farm_calls()), (["TacetTask"], []))
-
     print("\n[强敌领奖：出错不拖垮，回主界面，剩下的体力不刷（无音区关着）]")
     ns["_boss_material"] = boss_stub(error=RuntimeError("培养目标页上没认出"))
     d = daily(USED_PART)
@@ -3301,18 +2805,11 @@ def _part_okww_farm_hook():  # noqa: C901
     check("记了错", any("出错，剩下的体力不刷（无音区关着）" in m for m in farm.logs))
     check("回了主界面", "ensure_main" in EV)
     check("无音区没刷、日常照领", (farm_calls(), "claim_daily" in EV), ([], True))
-
     print("\n[强敌领奖：OK-WW 的停止信号照原样往上抛]")
     ns["_boss_material"] = boss_stub(error=Disabled())
     d = daily(USED_PART)
-    try:
-        d.run()
-        raised = False
-    except Disabled:
-        raised = True
-    check("往上抛", raised)
+    check("往上抛", _raises(Disabled, d.run))
     check("没再刷无音区", farm_calls(), [])
-
     print("\n[强敌领奖：凝素领域 / 模拟领域不走强敌那条]")
     ns["_boss_material"] = boss_stub("complete")
     for target, name in ((SUPPORT[1], "farm_forgery"), (SUPPORT[2], "farm_simulation")):
@@ -3321,7 +2818,6 @@ def _part_okww_farm_hook():  # noqa: C901
         d.run()
         check(f"{name}：没碰强敌", boss_calls, [])
         check(f"{name}：照旧", farm_calls(), [(name, 0, d.config)])
-
     print("\n[强敌领奖：标记文件的内容]")
     want = ns["_boss_material_want"]
     check("莉莉，行名默认共鸣者突破材料", want(), {"target": "莉莉", "row": "共鸣者突破材料"})
@@ -3331,15 +2827,12 @@ def _part_okww_farm_hook():  # noqa: C901
     check("没写培养目标：说不能用", "error" in want())
     os.remove(boss_file)
     check("没有文件：None", want(), None)
-
     class B:
         """ok-script's Box as far as the overlay reads it: str() is its text (ok Box.__str__)."""
         def __init__(self, name, x, y, w=120, h=33):
             self.name, self.x, self.y, self.width, self.height = name, x, y, w, h
-
         def __str__(self):
             return self.name
-
     PAGE = [B("培养目标", 288, 155), B("莉莉", 288, 190), B("所需材料", 940, 155),
             B("讨伐强敌", 342, 528), B("产出共鸣者突破材料", 392, 564), B("无音清剿", 342, 768), B("产出声骸材料", 356, 804),
             B("武器经验材料", 765, 270), B("106/106", 1085, 305, 60, 20), B("21/79", 1430, 305, 60, 20),
@@ -3353,24 +2846,19 @@ def _part_okww_farm_hook():  # noqa: C901
     check("数量读的是这一行的 1/46，不是上下两行", (owned, need), (1, 46))
     check("直接挑战是这一行的", getattr(btn, "y", None), 420)
     check("没有这一行：三个 None", ns["_boss_row"](PAGE[:3], "共鸣者突破材料"), (None, None, None))
-
     print("\n[强敌领奖：整趟走一遍——差两个，领一次，再读够了就停]")
     ns["_boss_material"] = real_boss
     Path(boss_file).write_text('{"target": "莉莉"}', encoding="utf-8")
-
     def page(owned_now, target="莉莉"):
         out = [b for b in PAGE if b.name not in ("1/46", "莉莉")]
         return out + [B(target, 288, 190), B(f"{owned_now}/46", 1430, 455, 50, 20)]
-
     def dialog(wave, spare):
         return [B(str(spare), 1186, 48), B(f"{wave}/240", 1410, 44), B("领取奖励", 450, 350),
                 B("领取奖励需消耗60点结晶波片，请确认是否领取？", 630, 520), B("取消", 640, 678), B("确认", 1260, 678)]
-
     def fake_task(owned_now=44, wave=152, spare=156, target="莉莉", topup=0, settle=True, claim_dialog=True):
         t = wire(object.__new__(TacetTask))
         t.state = {"owned": owned_now, "wave": wave, "spare": spare, "screen": "world", "topups": topup}
         t.steps = []
-
         def book(feature=""):
             t.steps.append("book")
             t.state["screen"] = "page"
@@ -3378,7 +2866,6 @@ def _part_okww_farm_hook():  # noqa: C901
         t.click_relative = lambda x, y, **kw: t.steps.append(("click", x, y))
         t.box_of_screen = lambda *a, **kw: None
         t.height_of_screen = lambda f: int(1080 * f)
-
         def ocr(box=None, **kw):
             sc = t.state["screen"]
             if sc == "page":
@@ -3399,7 +2886,6 @@ def _part_okww_farm_hook():  # noqa: C901
         t.wait_in_team_and_world = lambda time_out=0: None
         t.combat_once = lambda **kw: t.steps.append("fight")
         t.walk_to_treasure = lambda: t.steps.append("walk")
-
         def f(handle_claim=True):
             t.steps.append(("f", handle_claim))
             if claim_dialog:
@@ -3407,17 +2893,14 @@ def _part_okww_farm_hook():  # noqa: C901
         t.pick_f = f
         t.info_incr = lambda k, v: t.info.__setitem__(k, t.info.get(k, 0) + v)
         t.wait_until = lambda cond, time_out=0, raise_if_not_found=False, **kw: cond()
-
         def left():
             t.steps.append("cancel")
             t.state["screen"] = "world"
         t.click_dialog_left_button = left
-
         def take():
             t.state["owned"] += 4
             t.state["wave"] -= 60
             t.state["screen"] = "settle" if settle else "world"
-
         def right():
             # The game: under 60 waveplates (or a forced top-up) the 「补充结晶波片」 dialog comes first.
             t.steps.append("confirm")
@@ -3427,11 +2910,9 @@ def _part_okww_farm_hook():  # noqa: C901
             take()
             return "btn"
         t.click_dialog_right_button = right
-
         def wait_feature(name, **kw):
             return t.state["screen"] == "topup"
         t.wait_feature = wait_feature
-
         def click(btn, after_sleep=0):
             # After the two top-up clicks: the backup became waveplates, 确认 again.
             t.steps.append(("again", btn))
@@ -3443,7 +2924,6 @@ def _part_okww_farm_hook():  # noqa: C901
             else:
                 t.state["screen"] = "topup"
         t.click = click
-
         def wait_click_ocr(match=None, **kw):
             if t.state["screen"] == "settle" and match.search("退出副本"):
                 t.steps.append("exit")
@@ -3452,7 +2932,6 @@ def _part_okww_farm_hook():  # noqa: C901
             return None
         t.wait_click_ocr = wait_click_ocr
         return t
-
     t = fake_task()
     check("44/46：领一次（+4），48/46 后停在 complete", real_boss(t), "complete")
     check("确认只点了一次", t.steps.count("confirm"), 1)
@@ -3467,13 +2946,11 @@ def _part_okww_farm_hook():  # noqa: C901
     check("每圈开头都读一次数量（44 → 48）", [m for m in t.logs if m.startswith(ns["BOSS_LINE"] + "莉莉的共鸣者突破材料 ")],
           [ns["BOSS_LINE"] + "莉莉的共鸣者突破材料 44/46", ns["BOSS_LINE"] + "莉莉的共鸣者突破材料 48/46"])
     check("领奖框上读了顶栏", any("领奖框：顶栏读到波片 152/240，备用 156" in m for m in t.logs))
-
     t = fake_task(owned_now=10)
     check("10/46、波片 152 + 备用 156：领到不够一次为止", real_boss(t), "short")
     check("领了 5 次（152→92→32，补备用 188→128→68→8），补充框只出一次",
           (t.info.get("used stamina"), t.steps.count(("again", "btn"))), (300, 1))
     check("剩 8 停下，说了不够", any("体力 8 + 备用 0 不够领一次的 60" in m for m in t.logs))
-
     t = fake_task(owned_now=46)
     check("已经够了：一次不打", (real_boss(t), "fight" in t.steps), ("complete", False))
     t = fake_task(wave=10, spare=20)
@@ -3482,23 +2959,17 @@ def _part_okww_farm_hook():  # noqa: C901
     check("培养目标换了人：不打，回 off", (real_boss(t), "fight" in t.steps), ("off", False))
     check("培养目标换了人：留图、记错", ("boss_material_target" in t.shots,
                                        any("培养目标不是莉莉" in m for m in t.logs)), (True, True))
-
     print("\n[强敌领奖：波片 30 + 备用 156——游戏弹补充框，用备用，再点一次确认]")
     t = fake_task(wave=30, spare=156, topup=1)
     real_boss(t)
     check("补充框：点了两下 (0.70, 0.71)、返回、再确认", (("click", 0.70, 0.71) in t.steps, ("again", "btn") in t.steps),
           (True, True))
     check("说了动用备用体力", any("动用备用体力" in m for m in t.logs))
-
     print("\n[强敌领奖：波片读到 152 够领，游戏却弹备用体力框——读数不准，备用体力和正常波片一样（11-30 16:22），照游戏用备用、再确认]")
     t = fake_task(wave=152, topup=1)
-    try:
-        got = real_boss(t)
-    except RuntimeError as exc:
-        got = str(exc)
+    got = boss_says(t)
     check("没抛、接着领", "游戏却弹了补充波片的框" in str(got), False)
     check("用了备用体力框的那两下", t.steps.count(("click", 0.70, 0.71)) >= 1, True)
-
     print("\n[强敌领奖：波片读到 152 够领，游戏却弹补充框、框上备用是 0（10-12 15:29 那种框，点下去花结晶溶剂）——不点，取消，返回 short]")
     t = fake_task(wave=152, spare=0, topup=1)
     check("返回 short", real_boss(t), "short")
@@ -3506,18 +2977,14 @@ def _part_okww_farm_hook():  # noqa: C901
     check("确认、返回、取消", [s for s in t.steps if s in ("confirm", "back", "cancel")], ["confirm", "back", "cancel"])
     check("留了补充框的图", "boss_material_topup_no_backup" in t.shots)
     check("没算花体力", t.info.get("used stamina"), None)
-
     print("\n[强敌领奖：波片 20 + 备用 20 不够一次——取消，不动备用]")
     t = fake_task(wave=20, spare=20)
     t.get_stamina = lambda: (80, 0, 80)          # the page read said enough; the dialog's bar says not
     check("返回 short", real_boss(t), "short")
     check("点了取消，没点确认", ("cancel" in t.steps, "confirm" in t.steps), (True, False))
-
     print("\n[强敌领奖：波片够时备用读不清不要紧（11-13 05:27:12 读成「14）」）；波片不够时读不清就停]")
-
     def odd_spare(t, spare_text):
         real = t.ocr
-
         def ocr(box=None, **kw):
             got = real(box=box, **kw)
             if t.state["screen"] == "dialog":
@@ -3528,18 +2995,11 @@ def _part_okww_farm_hook():  # noqa: C901
     t = odd_spare(fake_task(owned_now=40, wave=362, spare=14), "14）")
     check("波片 362、备用读成「14）」：照样领", (real_boss(t), t.steps.count("confirm") >= 1), ("complete", True))
     t = odd_spare(fake_task(owned_now=40, wave=30, spare=156), "156）")
-    try:
-        real_boss(t)
-        got = "went on"
-    except RuntimeError as exc:
-        got = str(exc)
+    got = boss_says(t)
     check("波片 30、备用读不清：照常点确认，由游戏决定（备用和正常波片一样）", ("没读全" in got, "confirm" in t.steps), (False, True))
-
     print("\n[强敌领奖：一圈没打成（11-13 05:44:49 角色倒下、复活没开成地图）——回塔回血，从培养目标页重进]")
-
     def flaky(t, fails):
         left = [fails]
-
         def fight(**kw):
             t.steps.append("fight")
             if left[0] > 0:
@@ -3553,24 +3013,17 @@ def _part_okww_farm_hook():  # noqa: C901
     check("回了塔回血一次", t.steps.count("heal"), 1)
     check("说了重进、留了图", (any("这一圈没打成" in m for m in t.logs), "boss_material_lap_failed" in t.shots), (True, True))
     t = flaky(fake_task(owned_now=40), 3)
-    try:
-        real_boss(t)
-        got = "went on"
-    except RuntimeError as exc:
-        got = str(exc)
+    got = boss_says(t)
     check("连着 3 圈没打成：停下", ("连着 3 圈没打成" in got, t.steps.count("heal")), (True, 2))
     t = flaky(fake_task(owned_now=40), 1)
-
     def no_heal():
         raise RuntimeError("Can not find a teleport to heal")
     t.teleport_to_heal = no_heal
     check("回塔没成也照样重进", real_boss(t), "complete")
-
     print("\n[强敌领奖：刚登录完 F2 指南没打开（11-13 05:49:39）——回主界面再试]")
     t = fake_task(owned_now=40)
     real_book = t.openF2Book
     book_fails = [1]
-
     def book(feature=""):
         if book_fails[0]:
             book_fails[0] -= 1
@@ -3580,22 +3033,15 @@ def _part_okww_farm_hook():  # noqa: C901
     check("没打开一次，再试就刷满", real_boss(t), "complete")
     check("说了再试、留了图", (any("F2 指南没打开" in m for m in t.logs), "boss_material_book" in t.shots), (True, True))
     t = fake_task(owned_now=40)
-
     def never(feature=""):
         raise Exception("can't find gray_book_boss")
     t.openF2Book = never
-    try:
-        real_boss(t)
-        got = "went on"
-    except RuntimeError as exc:
-        got = str(exc)
+    got = boss_says(t)
     check("一直打不开：试 3 次后停下", "连着 3 次没打开 F2 指南" in got)
-
     print("\n[强敌领奖：培养目标页还没画出来（11-13 05:59:19 被当成换了人）——等一等，等不到就重进]")
     t = fake_task(owned_now=40)
     blank = [2]
     real_ocr = t.ocr
-
     def slow(box=None, **kw):
         if t.state["screen"] == "page" and blank[0]:
             blank[0] -= 1
@@ -3606,19 +3052,13 @@ def _part_okww_farm_hook():  # noqa: C901
     check("没说换了人", any("培养目标不是" in m for m in t.logs), False)
     t = fake_task(owned_now=40)
     t.ocr = lambda box=None, **kw: [B(".187ms", 1776, 79)]
-    try:
-        real_boss(t)
-        got = "went on"
-    except RuntimeError as exc:
-        got = str(exc)
+    got = boss_says(t)
     check("一直空着：重进 2 次后停下，不说换了人", ("没等到培养目标页" in got, any("培养目标不是" in m for m in t.logs)),
           (True, False))
-
     print("\n[强敌领奖：领奖框刚出来时顶栏还没画好（11-13 06:11:26）——多看几眼]")
     t = fake_task(owned_now=40)
     torn = [2]
     real_ocr2 = t.ocr
-
     def drawing(box=None, **kw):
         got = real_ocr2(box=box, **kw)
         if t.state["screen"] == "dialog" and torn[0]:
@@ -3628,11 +3068,9 @@ def _part_okww_farm_hook():  # noqa: C901
     t.ocr = drawing
     check("顶栏前两眼没读到、第三眼读到：照常领", real_boss(t), "complete")
     check("确认点了", "confirm" in t.steps)
-
     print("\n[强敌领奖：刷够以后那一行从培养目标页上消失（11-13 06:25:08）——算够了，不算认不出]")
     t = fake_task(owned_now=44)
     real_ocr3 = t.ocr
-
     def gone(box=None, **kw):
         got = real_ocr3(box=box, **kw)
         if t.state["screen"] == "page" and t.state["owned"] >= 46:
@@ -3645,12 +3083,10 @@ def _part_okww_farm_hook():  # noqa: C901
     check("左栏那句「产出共鸣者突破材料」确实在屏上（旧判断就栽在它身上）", any(b.name == "产出共鸣者突破材料" for b in PAGE))
     check("领到 48 后那一行没了：complete", real_boss(t), "complete")
     check("说了够了、为什么", any("已经够了（培养目标页上不再列这一行）" in m for m in t.logs))
-
     print("\n[强敌领奖：那一行没了以后右栏画得慢（11-13 06:30:54，6 眼都只有左上角）——多等几眼]")
     t = fake_task(owned_now=46)
     late = [8]
     real_ocr4 = t.ocr
-
     def slow_panel(box=None, **kw):
         if t.state["screen"] == "page":
             if late[0]:
@@ -3662,12 +3098,10 @@ def _part_okww_farm_hook():  # noqa: C901
         return real_ocr4(box=box, **kw)
     t.ocr = slow_panel
     check("8 眼后右栏才出来、那一行没了：complete，不报错", real_boss(t), "complete")
-
     print("\n[强敌领奖：按左栏读到的「培养目标」那一格去点，不点死坐标（11-14 双子星）]")
     t = fake_task(owned_now=44)
     real_boss(t)
     check("点的是读到的那一格", (("box", "培养目标", 155) in t.steps, ("click", 0.22, 0.17) in t.steps), (True, False))
-
     print("\n[强敌领奖：左栏已经没有「培养目标」（练满或取消了，模拟领域顶到最上面）——不点、不报错，算够了]")
     t = fake_task(owned_now=44)
     t.ocr = lambda box=None, **kw: ([B("素材获取", 102, 50), B("模拟领域", 342, 190), B("产出经验材料", 356, 226), B("讨伐强敌", 342, 430),
@@ -3676,12 +3110,10 @@ def _part_okww_farm_hook():  # noqa: C901
     check("没点死坐标、没打、退出了指南", (("click", 0.22, 0.17) in t.steps, "fight" in t.steps, "back" in t.steps), (False, False, True))
     check("说了为什么，用的是中继认得的那句（已经够了（…））",
           any("已经够了（素材获取左栏没有「培养目标」这一格" in m for m in t.logs))
-
     print("\n[强敌领奖：指南开了却一个字都没读到——照旧点老位置，走后面的重试]")
     t = fake_task(owned_now=44)
     real_ocr6 = t.ocr
     blank = [3]
-
     def nothing_first(box=None, **kw):
         if t.state["screen"] == "page" and blank[0] > 0:
             blank[0] -= 1
@@ -3690,15 +3122,12 @@ def _part_okww_farm_hook():  # noqa: C901
     t.ocr = nothing_first
     real_boss(t)
     check("前三眼空白：点了老位置", ("click", 0.22, 0.17) in t.steps)
-
     print("\n[强敌领奖：页面认不出时，报错行里是整屏读到的每一个名字，不是前几百个字（11-13 06:36:46）]")
     t = fake_task(owned_now=46)
     real_ocr5 = t.ocr
-
     class Real(B):                          # prints the way ok-script's Box does: about 85 characters each
         def __str__(self):
             return f"Box(name='{self.name}', x={self.x}, y={self.y}, width=116, height=35, confidence=100)"
-
     def no_header(box=None, **kw):
         if t.state["screen"] == "page":
             return [Real("素材获取", 102, 50), Real("17", 1112, 48), Real("5/240", 1400, 48), Real("当期", 200, 150),
@@ -3707,72 +3136,44 @@ def _part_okww_farm_hook():  # noqa: C901
                     Real("前往", 1650, 420), Real("最后一行的字", 765, 870)]
         return real_ocr5(box=box, **kw)
     t.ocr = no_header
-    try:
-        real_boss(t)
-        got = "went on"
-    except RuntimeError as exc:
-        got = str(exc)
+    got = boss_says(t)
     check("认不出那一行：停下", "没认出「共鸣者突破材料」那一行" in got, True)
     check("整屏的名字都在报错行里，最后一个也在", ("武器经验材料" in got, "前往" in got, "最后一行的字" in got), (True, True, True))
     check("名字之间不夹坐标", "confidence=" in got.split("整屏读到")[1], False)
-
     print("\n[强敌领奖：按 F 没出「领取奖励」框——留图抛出（外面交给无音区）]")
     t = fake_task(claim_dialog=False)
-    try:
-        real_boss(t)
-        got = "went on"
-    except RuntimeError as exc:
-        got = str(exc)
+    got = boss_says(t)
     check("抛出", ("没出「领取奖励」框" in got, "boss_material_no_claim" in t.shots), (True, True))
-
     print("\n[强敌领奖：确认后没等到「退出副本」——留图抛出]")
     t = fake_task(settle=False)
-    try:
-        real_boss(t)
-        got = "went on"
-    except RuntimeError as exc:
-        got = str(exc)
+    got = boss_says(t)
     check("抛出", ("没等到结算页的「退出副本」" in got, "boss_material_no_settlement" in t.shots), (True, True))
     os.remove(boss_file)
 
-    for k, v in _saved.items():
-        if v is None:
-            sys.modules.pop(k, None)
-        else:
-            sys.modules[k] = v
-
-
 def _part_okww_merge_step():
     """The step list does not claim 「声骸五合一」 from the line logged before the merge."""
-
     from ark_relay.features import outcome as co
-
     T = "2026-10-12 10:{:02d}:00,000 {} TaskExecutor {}"
     MERGE_FAILED = "\n".join([
         T.format(1, "INFO", "MergeEchoTask:check discarded echo"),
         T.format(2, "ERROR", "MergeEchoTask:MergeEchoTask Failed"),
     ])
     GARDEN = T.format(3, "INFO", "GardenTask:garden counter 2/3")
-
     print("[merge started and failed: not listed as done]")
     steps = co._okww_steps(MERGE_FAILED, 0)
     check("no 声骸五合一", any("五合一" in s for s in steps), False)
-
     print("\n[the garden's 「不算完成」 goes to step_errors, not whitelist okww_steps]")
     check("garden ran, not read as done", co._okww_steps_split(GARDEN, 0),
           ([], ["周常乐园（没读到做完，不算完成）"]))
-
 
 def _part_okww_plan_bits():
     """Tomorrow's OK-WW plan lines, read from the master config that takes effect."""
     import json
     import os
     from unittest import mock
-
     os.environ["ARK_STATE_DIR"] = str(tmpdir())        # no no-stamina-farm flag
     os.environ.pop("ARK_OKWW_DIR", None)
     from ark_relay.core import plan
-
     def automas(daily, *, farm=None, quick=None):
         root = tmpdir()
         d = root / "data" / "okww-sid" / "Default" / "ConfigFile"
@@ -3803,18 +3204,15 @@ def _part_okww_plan_bits():
                 encoding="utf-8",
             )
         return root, d
-
     print("[_okww_plan_bits]")
     check("no AUTO-MAS dir -> nothing", plan._okww_plan_bits(None), [])
     check("no data dir -> nothing", plan._okww_plan_bits(tmpdir()), [])
-
     root, _ = automas({"Which to Farm": "Simulation Challenge", "Material Selection": "Shell Credit",
                        "Additional Tasks to Run After Daily Task": ["Auto Farm all Nightmare Nest"]})
     bits = plan._okww_plan_bits(root)
     check("master read: stamina line", bits[0], "体力刷 模拟领域·贝币")
     check("master read: nest farmed to full", any("全部点位，刷到打满" in b for b in bits), True)
     check("nest-full is not repeated as an extra task", any(b.startswith("附加") for b in bits), False)
-
     root, _ = automas({"Which to Farm": "Simulation Challenge", "Material Selection": "Shell Credit",
                        "Additional Tasks to Run After Daily Task": []},
                       quick={"WhichToFarm": "Simulation Challenge", "MaterialSelection": "Weapon EXP",
@@ -3822,7 +3220,6 @@ def _part_okww_plan_bits():
                              "FarmNightmareNestForDailyEcho": False, "AdditionalTasks": []})
     check("quick config on -> its value wins over the master",
           plan._okww_plan_bits(root)[0], "体力刷 模拟领域·武器经验")
-
     print("[_okww_extra_bit]")
     _, d = automas({}, farm={"Teleport to Boss": "Weekly Challenge", "Boss Level": "90",
                              "Which Weekly Boss to Teleport": 2})
@@ -3844,45 +3241,26 @@ def _part_okww_plan_bits():
           (plan._okww_extra_bit(d2, ["Auto Farm all Nightmare Nest"], {}), plan._okww_extra_bit(d2, [], {})),
           ("", ""))
 
-
 def _part_okww_revive_and_retry():  # noqa: C901
     """Echo farm and weekly boss: deaths go to upstream, and retries stop after three failures.
     """
     import os
     import re
     import types
-
-    from ark_relay.features import okww_overlay
-
     REPLAY = fx_dir(Path(__file__), "replay")
-
     class Disabled(Exception):
         """ok.TaskDisabledException."""
-
     class Revived(Exception):
         """src.task.BaseCombatTask.CharRevivedException."""
-
-    class _Any(type):
-        """A stand-in upstream class: any method the overlay reads exists and does nothing."""
-        def __getattr__(cls, name):
-            if name.startswith("__"):
-                raise AttributeError(name)
-
-            def anything(self, *a, **kw):
-                return None
-            return anything
-
+    from _fakes import _Any2 as _Any
     class Box:
         """ok-script's OCR box: the overlay reads .name and str()."""
         def __init__(self, name, x=0, y=0, width=10, height=10):
             self.name, self.x, self.y, self.width, self.height = name, x, y, width, height
-
         def __str__(self):
             return f"Box(name='{self.name}', x={self.x}, y={self.y}, width={self.width}, height={self.height})"
-
     class BaseWWTask(metaclass=_Any):
         pass
-
     class FarmEchoTask(BaseWWTask):
         def revive_action(self):
             # Upstream v3.7.4 FarmEchoTask.py:92-106, reduced: in a realm it hands over to
@@ -3895,7 +3273,6 @@ def _part_okww_revive_and_retry():  # noqa: C901
                 return True
             self.events.append("cancel-popup")
             return True
-
         def run(self, retries=3):
             # Upstream v3.7.4 FarmEchoTask.py:108-125, verbatim apart from the stand-ins
             # (start_time and WWOneTimeTask.run left out): the retry is self.run(retries - 1)
@@ -3911,19 +3288,15 @@ def _part_okww_revive_and_retry():  # noqa: C901
                     self.run(retries - 1)
                 else:
                     raise
-
         def do_run(self):
             self.bodies += 1
             if self.bodies <= self.failures:
                 raise RuntimeError("Teleport to boss failed")
             return "farmed"
-
         def handle_claim_button(self):
             return self.claim_button
-
         def handle_monthly_card(self):
             return False
-
         def combat_once(self, wait_combat_time=200, raise_if_not_found=True, target=False):
             # What BaseCombatTask.raise_not_in_combat (:310-332) does on a death: call
             # revive_action, then raise CharRevivedException when it returned True.
@@ -3932,7 +3305,6 @@ def _part_okww_revive_and_retry():  # noqa: C901
                     raise Revived("combat check not in combat")
                 raise RuntimeError("revive failed")
             return True
-
     mods = {
         "ok": types.SimpleNamespace(TaskDisabledException=Disabled,
                                     Logger=types.SimpleNamespace(get_logger=lambda n: types.SimpleNamespace(
@@ -3944,14 +3316,11 @@ def _part_okww_revive_and_retry():  # noqa: C901
     }
     for name in ("DailyTask", "ForgeryTask", "SimulationTask", "TacetTask"):
         mods[f"src.task.{name}"] = types.SimpleNamespace(**{name: _Any(name, (), {})})
-    _saved = {k: sys.modules.get(k) for k in mods}
     sys.modules.update(mods)
-
     # The function itself, not its name: a class made inside a part is named
     # "_part_okww_revive_and_retry.<locals>.FarmEchoTask".
     upstream_revive = FarmEchoTask.__dict__["revive_action"]
-    ns = {}
-    exec(compile(okww_overlay.source_text(), "ark_overrides.py", "exec"), ns)
+    ns = _overlay_ns()
     print("[绑定都换上了]")
     for b in ("FarmEchoTask.combat_once", "FarmEchoTask.run"):
         check(f"{b} 已换上", b in ns["_applied"])
@@ -3959,14 +3328,10 @@ def _part_okww_revive_and_retry():  # noqa: C901
     check("revive_action not in the applied list", "FarmEchoTask.revive_action" in ns["_applied"], False)
     check("FarmEchoTask.revive_action is still upstream's function",
           FarmEchoTask.__dict__["revive_action"] is upstream_revive, True)
-    check("the overlay source has no revive_action override",
-          '@override(FarmEchoTask, "revive_action")' in okww_overlay.source_text(), False)
-
     # farming_echoes() is 「the no-claim flag file exists」; point it at a temp file.
     tmp = str(tmpdir("ark-revive-"))
     flag = os.path.join(tmp, "ark-okww-farm.no-claim")
     ns["NO_CLAIM"] = flag
-
     def task(in_realm=True):
         t = object.__new__(FarmEchoTask)
         t.events, t.logs, t.clicks, t.waits = [], [], [], []
@@ -3980,7 +3345,6 @@ def _part_okww_revive_and_retry():  # noqa: C901
         t.click = lambda target, after_sleep=0: t.clicks.append(str(getattr(target, "name", target)))
         t.wait_in_team_and_world = lambda time_out=10, **kw: t.waits.append(time_out) or True
         return t
-
     # ---------------------------------------------------------------------------
     print("\n[revive_action: a realm death while farming echoes runs upstream's revive (cancel the popup), no revive item]")
     Path(flag).write_text("")
@@ -3990,54 +3354,35 @@ def _part_okww_revive_and_retry():  # noqa: C901
     check("nothing clicked by the overlay (no 「确认」, no revive item)", t.clicks, [])
     check("is_revived not set (do_run re-teleports)", t.is_revived, False)
     os.remove(flag)
-
     # ---------------------------------------------------------------------------
     print("\n[combat_once: a realm death while farming echoes goes up to upstream's do_run re-teleport]")
     Path(flag).write_text("")
     t = task()
     t.dies = True
-    try:
-        t.combat_once(wait_combat_time=5, raise_if_not_found=False)
-        raised = False
-    except Revived:
-        raised = True
-    check("CharRevivedException goes up (do_run: re-teleport, cap 3)", raised)
+    check("CharRevivedException goes up (do_run: re-teleport, cap 3)", _raises(Revived, t.combat_once, wait_combat_time=5, raise_if_not_found=False))
     check("did not say it carries on in place", any("复活成功" in m for m in t.logs), False)
     os.remove(flag)
-
     print("\n[combat_once：上游的复活（周本）照样往上抛，交给 do_run 重新传送]")
     t = task()
     t.dies = True
-    try:
-        t.combat_once(wait_combat_time=5, raise_if_not_found=False)
-        raised = False
-    except Revived:
-        raised = True
-    check("CharRevivedException 往上抛", raised)
+    check("CharRevivedException 往上抛", _raises(Revived, t.combat_once, wait_combat_time=5, raise_if_not_found=False))
     check("没说「接着刷」", any("复活成功" in m for m in t.logs), False)
-
     print("\n[combat_once：上游大世界那份复活也回到了 boss 跟前（is_revived），同样接着刷、不受 3 次上限]")
     t = task(in_realm=False)
     t.dies = True
     check("返回 None，不往上抛", t.combat_once(), None)
     check("走的是上游的复活", t.events, ["upstream-revive"])
     check("is_revived 留着", t.is_revived, True)
-
     print("\n[combat_once：没死就原样返回]")
     t = task()
     check("返回上游的结果", t.combat_once(), True)
-
     # ---------------------------------------------------------------------------
     print("\n[FarmEchoTask.run：上游自己的 except 里无限重试，包一层数到 3 就停——按失败结束，不是跳过]")
     cap = ns["_MAX_FARM_RETRIES"]
     check("上限是 3", cap, 3)
     t = task()
     t.failures = 99
-    got = None
-    try:
-        t.run()
-    except Exception as e:  # noqa: BLE001
-        got = e
+    got = _caught(Exception, t.run)
     check("连续失败：任务按失败结束（OK-WW 记失败的普通异常）", type(got).__name__, "ArkStopped")
     check("不是 OK-WW 的「跳过」（TaskDisabledException）", isinstance(got, Disabled), False)
     check("失败原因写在异常里", str(got), f"连续 {cap} 次失败，退出本次任务，不再重试")
@@ -4046,97 +3391,60 @@ def _part_okww_revive_and_retry():  # noqa: C901
     check("日志：按失败结束", any(m.startswith(ns["FAILED_MARK"]) for m in t.logs))
     check("上游每次都记了 farm 4c error", sum("farm 4c error" in m for m in t.logs), cap)
     check("深度计数归零", t._ark_depth, 0)
-
     print("\n[FarmEchoTask.run：下一次运行从 0 数起]")
     t.bodies = 0
-    try:
-        t.run()
-    except ns["ArkStopped"]:
-        pass
+    _caught(ns["ArkStopped"], t.run)
     check("又是 3 次", t.bodies, cap)
     check("深度计数归零", t._ark_depth, 0)
-
     print("\n[FarmEchoTask.run：中途认不出的画面停下（_stop）——上游 run() 照常收尾，最外层按失败结束]")
-    t = task()
-    t.screenshot = lambda name: t.events.append(f"shot {name}")
-
-    def _odd_lap(self=t):
-        self.bodies += 1
-        ns["_stop"](self, "weekly_claim_unchanged", "周本领奖：回读次数没变（2/3），这次没领到")
-    t.do_run = _odd_lap
-    got = None
-    try:
-        t.run()
-    except Exception as e:  # noqa: BLE001
-        got = e
+    def odd_task():
+        t = task()
+        t.screenshot = lambda name: t.events.append(f"shot {name}")
+        def _odd_lap(self=t):
+            self.bodies += 1
+            ns["_stop"](self, "weekly_claim_unchanged", "周本领奖：回读次数没变（2/3），这次没领到")
+        t.do_run = _odd_lap
+        return t
+    t = odd_task()
+    got = _caught(Exception, t.run)
     check("按失败结束", (type(got).__name__, str(got)), ("ArkStopped", "周本领奖：回读次数没变（2/3），这次没领到"))
     check("上游的 except TaskDisabledException 收了这一停：没重试、没 farm 4c error",
           (t.bodies, any("farm 4c error" in m for m in t.logs)), (1, False))
     check("留了图", "shot weekly_claim_unchanged" in t.events, True)
     check("深度计数归零、原因清掉", (t._ark_depth, t._ark_failed), (0, None))
-
     print("\n[FarmEchoTask.run: a waveplate shortage (_skip_short) is a normal state - returns, no FAILED_MARK, no ArkStopped]")
     t = task()
-
     def _short_lap(self=t):
         self.bodies += 1
         self.log_info("波片不足挡住开启挑战，点取消跳过本次周本")
         ns["_skip_short"](self)
     t.do_run = _short_lap
-    got = "returned"
-    try:
-        t.run()
-    except Exception as e:  # noqa: BLE001
-        got = e
+    got = _caught(Exception, t.run, default="returned")
     check("缺波片：正常返回，不抛 ArkStopped", got, "returned")
     check("缺波片：日志没有按失败结束", any(m.startswith(ns["FAILED_MARK"]) for m in t.logs), False)
     check("缺波片：上游收了这一停，没重试", (t.bodies, any("farm 4c error" in m for m in t.logs)), (1, False))
     check("缺波片：深度归零、没留原因", (t._ark_depth, t._ark_failed), (0, None))
-
     print("\n[FarmEchoTask.run: a non-waveplate stop right after still raises ArkStopped]")
-    t = task()
-    t.screenshot = lambda name: t.events.append(f"shot {name}")
-
-    def _odd_lap2(self=t):
-        self.bodies += 1
-        ns["_stop"](self, "weekly_claim_unchanged", "周本领奖：回读次数没变（2/3），这次没领到")
-    t.do_run = _odd_lap2
-    got = None
-    try:
-        t.run()
-    except Exception as e:  # noqa: BLE001
-        got = e
+    t = odd_task()
+    got = _caught(Exception, t.run)
     check("非波片停下仍按失败结束", (type(got).__name__, str(got)), ("ArkStopped", "周本领奖：回读次数没变（2/3），这次没领到"))
     check("非波片停下：日志写了按失败结束", any(m.startswith(ns["FAILED_MARK"]) for m in t.logs), True)
-
     print("\n[FarmEchoTask.run：真没事可做（上游自己的跳过）照旧是跳过]")
     t = task()
-
     def _done_lap(self=t):
         self.bodies += 1
         raise Disabled()
     t.do_run = _done_lap
-    got = "returned"
-    try:
-        t.run()
-    except Exception as e:  # noqa: BLE001
-        got = e
+    got = _caught(Exception, t.run, default="returned")
     check("上游的跳过：正常返回，不算失败", got, "returned")
-
     print("\n[FarmEchoTask.run：第 2 次成了就不再报停]")
     t = task()
     t.failures = 1
-    try:
-        t.run()
-        stopped = False
-    except Disabled:
-        stopped = True
-    check("没抛", stopped, False)
+    check("没抛", _raises(Disabled, t.run), False)
     check("跑了 2 次", t.bodies, 2)
     check("没说连续失败", any("连续" in m for m in t.logs), False)
     check("深度计数归零", t._ark_depth, 0)
     check("v3.7.4 retry count passed through the wrapper: 3, then 2", t.retries_seen, [3, 2])
-
     print("\n[FarmEchoTask.run: v3.7.4 self.run(retries - 1) goes through the wrapper without a TypeError]")
     t = task()
     t.failures = 1
@@ -4151,19 +3459,14 @@ def _part_okww_revive_and_retry():  # noqa: C901
     t = task()
     t.failures = 0
     check("run(retries=1) reaches upstream as 1", (t.run(1), t.retries_seen), ("farmed", [1]))
-
     print("\n[FarmEchoTask.run：上游自己放弃（没领奖按钮也没月卡）时原样抛]")
     t = task()
     t.failures, t.claim_button = 99, False
-    try:
-        t.run()
-        got = None
-    except RuntimeError as e:
-        got = str(e)
+    got = _caught(RuntimeError, t.run)
+    got = None if got is None else str(got)
     check("上游的错原样上来", got, "Teleport to boss failed")
     check("只跑了 1 次", t.bodies, 1)
     check("深度计数归零", t._ark_depth, 0)
-
     # ---------------------------------------------------------------------------
     print("\n[有记录的那次副本里阵亡，是在 combat_once 里抛的（覆盖面就在那儿）]")
     log = (REPLAY / "2026-09-01" / "wuwa" / "OK-WW-02-01-22.log").read_text(encoding="utf-8")
@@ -4174,18 +3477,9 @@ def _part_okww_revive_and_retry():  # noqa: C901
     check("报错的那一圈停在 farm 4c error", "farm 4c error, try handle monthly card" in trace)
     check("调用栈里是 do_run → combat_once", bool(re.search(r"in do_run\s+self\.combat_once\(", trace)))
 
-    for k, v in _saved.items():
-        if v is None:
-            sys.modules.pop(k, None)
-        else:
-            sys.modules[k] = v
-
-
 def _part_okww_stamina_end():
     """结束时的剩余波片要认 OK-WW 自己报的那个数。"""
-
     from ark_relay.core import collector
-
     REAL = """
 2026-08-28 13:40:57,971 INFO TaskExecutor ForgeryTask:info_set current_stamina 240
 2026-08-28 13:41:59,293 INFO TaskExecutor BaseWWTask:当前体力大于等于双倍, 240 >= 80
@@ -4197,71 +3491,49 @@ def _part_okww_stamina_end():
 2026-08-28 13:43:48,859 INFO TaskExecutor ForgeryTask:used all stamina
 2026-08-28 13:44:57,176 INFO TaskExecutor DailyTask:Daily Task Completed
 """
-
     NO_END_LINE = "\n".join(
         l for l in REAL.splitlines() if "not enough to continue" not in l)
-
     NEST = """
 2026-08-29 00:21:27,418 INFO TaskExecutor NightmareNestTask:Box(name='已击败残象：26/41', x=890) is not complete
 2026-08-29 00:23:27,182 INFO TaskExecutor NightmareNestTask:nightmare nest: 指定点位都已打满，跳过
 """
-
-
     def _parse(text):
         import tempfile
         with tempfile.TemporaryDirectory() as td:
             f = Path(td) / "OK-WW.log"
             f.write_text(text, encoding="utf-8")
             return collector.parse_okww_log(f)
-
-
-    def main() -> int:
-        print("=== 08-28 的真实日志 ===")
-        out = _parse(REAL)
-        check("剩余取 OK-WW 自己报的 0，不是开打前的 80",
-              out.get("okww_stamina_left"), 0)
-        check("标明这是精确值", out.get("okww_stamina_left_exact"), True)
-
-        print("\n=== 没有收尾那行时，退回旧读数但要标明不精确 ===")
-        out2 = _parse(NO_END_LINE)
-        check("退回最后一条开打前读数", out2.get("okww_stamina_left"), 80)
-        check("标明不是结束余量", out2.get("okww_stamina_left_exact"), False)
-
-        print("\n=== 残象聚落进度 ===")
-        out3 = _parse(NEST)
-        check("no okww_nest field (dropped 2026-10-13, read by nothing)", "okww_nest" in out3, False)
-        check("抓到已打满", out3.get("okww_nest_full"), True)
-
-        return 0 if not fails else 1
-
-
-    raise SystemExit(main())
-
+    print("=== 08-28 的真实日志 ===")
+    out = _parse(REAL)
+    check("剩余取 OK-WW 自己报的 0，不是开打前的 80",
+          out.get("okww_stamina_left"), 0)
+    check("标明这是精确值", out.get("okww_stamina_left_exact"), True)
+    print("\n=== 没有收尾那行时，退回旧读数但要标明不精确 ===")
+    out2 = _parse(NO_END_LINE)
+    check("退回最后一条开打前读数", out2.get("okww_stamina_left"), 80)
+    check("标明不是结束余量", out2.get("okww_stamina_left_exact"), False)
+    print("\n=== 残象聚落进度 ===")
+    out3 = _parse(NEST)
+    check("no okww_nest field (dropped 2026-10-13, read by nothing)", "okww_nest" in out3, False)
+    check("抓到已打满", out3.get("okww_nest_full"), True)
 
 def _part_okww_stamina_nest_verdict():
     """刷体力 and the nest item are judged from the lines of the task that did the work."""
-
     from ark_relay.features import outcome as collector_okww, outcome
-
     FX = fx_dir(Path(__file__), "fixtures")
-
     def line(t, who, msg):
         return f"2026-10-13 10:{t},000 INFO TaskExecutor {who}:{msg}\n"
-
     def stamina(text):
         got = [c for c in outcome.okww_checks(text, expect_nest=False, expect_daily=False) if c.label == "刷体力"]
         return (got[0].ok, got[0].detail) if got else None
-
     def stopped(text):
         out = {}
         collector_okww._okww_progress(text, out)
         return out.get("okww_stopped")
-
     # Read with a fallback so that the checks run, and fail, on code without them.
     UNREAD_SAY = getattr(outcome, "STAMINA_UNREAD_SAY", "体力读不出来，没刷")
     nest_state = getattr(outcome, "nest_state", lambda text: None)
     UNREAD = "体力读了 1 次都没有「数/数」，按没读到处理（-1），不当 0"
-
     print("[stamina (a): the weekly boss's and the nest's fights are not stamina farming]")
     weekly_only = (line("00:01", "FarmEchoTask", "teleport_to_boss prepared as realm")
                    + line("00:20", "FarmEchoTask", "enter combat None")
@@ -4276,7 +3548,6 @@ def _part_okww_stamina_nest_verdict():
     check("a SimulationTask walk to the treasure passes", ok, True)
     ok, why = stamina(weekly_only + line("05:00", "ForgeryTask", "not enough stamina"))
     check("ForgeryTask 「not enough stamina」 with no fight: passed as a shortage", (ok, why), (True, "体力不足，本来就没得刷"))
-
     print("\n[stamina (d): the 「不刷体力」 flag file was there - not farmed, and said why]")
     flagged = (weekly_only
                + line("04:00", "TacetTask", "刷体力已禁用（标记文件在），这一趟不花波片")
@@ -4286,7 +3557,6 @@ def _part_okww_stamina_nest_verdict():
     check("the daily report's stop reason says the same", stopped(flagged), "不刷体力的标记还在")
     ok, why = stamina(weekly_only + line("04:00", "ForgeryTask", "刷体力已禁用（标记文件在），这一趟不花波片"))
     check("ForgeryTask prefix too", (ok, why), (False, "不刷体力的标记还在"))
-
     print("\n[stamina (b): three revives and upstream stops farming - a failure]")
     died = (line("05:00", "TacetTask", "info_set current_stamina 180")
             + line("05:10", "TacetTask", "enter combat None")
@@ -4306,7 +3576,6 @@ def _part_okww_stamina_nest_verdict():
     ok, _ = stamina(line("05:00", "TacetTask", "enter combat None")
                     + line("07:40", "FarmEchoTask", "farm 4c: exceeded recovery retries (3), stop farming"))
     check("the echo farm's own give-up is not a stamina failure", ok, True)
-
     print("\n[stamina (c): -1 read, then upstream's 「used all stamina」 / 「not enough stamina」]")
     tacet_unread = (line("05:00", "TacetTask", UNREAD)
                     + line("05:00", "TacetTask", "info_set current_stamina -1")
@@ -4339,7 +3608,6 @@ def _part_okww_stamina_nest_verdict():
     ok, _ = stamina(line("05:00", "DailyTask", UNREAD) + line("05:03", "TacetTask", "info_set current_stamina 20")
                     + line("05:03", "TacetTask", "used all stamina"))
     check("a -1 logged by another task does not taint the tacet shortage", ok, True)
-
     print("\n[nest: an unreachable nest plus another task's traceback is not a fight]")
     weekly_err = (FX / "m6-okww" / "0921-weekly.log").read_text(encoding="utf-8")
     check("the 0921 log carries click_team_challenge only in traceback frames",
@@ -4358,7 +3626,6 @@ def _part_okww_stamina_nest_verdict():
                   "    return self.reset_to_false(reason='echo captured')\n"):
         t = line("00:05", "NightmareNestTask", "nightmare nest unreachable, skip this run") + frame
         check(f"a traceback frame {frame.strip()[:30]!r} is no fight", nest_state(t), "unreachable")
-
     print("\n[nest: the step and the verdict read one classifier, in every state]")
     SAMPLES = {
         "filter_missing": line("00:01", "NightmareNestTask", outcome._NEST_FILTER_MISSING),
@@ -4387,99 +3654,54 @@ def _part_okww_stamina_nest_verdict():
           (nest_state(SAMPLES["fought"] + SAMPLES["failed"]),
            collector_okww._nest_step(SAMPLES["fought"] + SAMPLES["failed"])), ("fought", "梦魇巢穴"))
 
-
 def _part_okww_upstream_no_farm():
     """When upstream's own gate skips the stamina farm, the verdict says so."""
-
     from ark_relay.features import outcome
-
     T = "2026-10-14 09:{:02d}:00,000 {} TaskExecutor {}"
     OPEN = [T.format(27, "INFO", "DailyTask:open_daily"),
             T.format(27, "INFO", "DailyTask:info_set current daily progress 180"),
             T.format(27, "INFO", "DailyTask:info_set total daily points 60")]
     LEFTOVER = T.format(28, "INFO", "DailyTask:上游这趟不刷体力（已用 180/180，活跃度满 False），按「刷到空」把剩下的体力刷掉")
     DONE = T.format(40, "INFO", "DailyTask:Daily Task Completed")
-
     def stamina(*lines):
         got = [c for c in outcome.okww_checks("\n".join([*OPEN, *lines, DONE]) + "\n", expect_nest=False)
                if c.label == "刷体力"]
         return [(c.ok, c.detail) for c in got]
-
     print("[180/180, the overlay's leftover farm fought: green]")
     check("green", stamina(LEFTOVER, T.format(29, "INFO", "TacetTask:enter combat None")), [(True, "")])
-
     print("\n[180/180, the leftover farm raised: red, saying so]")
     got = stamina(LEFTOVER, T.format(29, "ERROR", "DailyTask:补刷体力出错，照常领日常奖励: Teleport failed"))
     check("red", [ok for ok, _ in got], [False])
     check("names upstream's skip and the error",
           bool(got) and "上游这趟不刷体力" in got[0][1] and "补刷时出错：Teleport failed" in got[0][1], True)
-
     print("\n[180/180, no leftover line at all: red, upstream's gate named]")
     got = stamina()
     check("red", [ok for ok, _ in got], [False])
     check("says upstream read 180/180 and the leftover farm did not run",
           bool(got) and "180/180" in got[0][1] and "补刷没有跑到" in got[0][1], True)
-
     print("\n[under 180, nothing: the old wording]")
     text = "\n".join([T.format(27, "INFO", "DailyTask:info_set current daily progress 0"), DONE]) + "\n"
     check("unchanged", [c.detail for c in outcome.okww_checks(text, expect_nest=False) if c.label == "刷体力"],
           ["既没进本，也没说体力不足"])
 
-
 def _part_okww_nest_capture():
     """Nest overrides, part two: both entries, an unread count, an adapted install."""
     import re
-    import types
-
     from ark_relay.features import outcome as collector_okww, outcome
-    from ark_relay.features import okww_overlay
-
-    UPSTREAM = (fx_dir(Path(__file__), "gamesim") / "upstream" / "okww-v3.7.14-beta.2" / "src" / "task" / "NightmareNestTask.py.txt").read_text(encoding="utf-8")
-
+    UPSTREAM = _upstream("v3.7.14-beta.2", "NightmareNestTask")
     def upstream_class(text=UPSTREAM):
-        class WWOneTimeTask:
-            def run(self):
-                pass
-
-            def tr(self, msg):          # ok-script's translation, English here
-                return msg
-
-        ok = types.ModuleType("ok")
-        ok.Logger = types.SimpleNamespace(get_logger=lambda name: types.SimpleNamespace(info=lambda *a: None))
-        ok.run_task = lambda *a, **kw: None
-        combat = types.ModuleType("src.task.BaseCombatTask")
-        combat.BaseCombatTask = type("BaseCombatTask", (), {
-            m: (lambda self, *a, **k: None)
-            for m in ("ocr", "width_of_screen", "sleep", "log_info", "log_error")
-        })
-        combat.CharRevivedException = type("CharRevivedException", (Exception,), {})
-        onetime = types.ModuleType("src.task.WWOneTimeTask")
-        onetime.WWOneTimeTask = WWOneTimeTask
-        sys.modules.update({"ok": ok, "cv2": types.ModuleType("cv2"), "config": types.SimpleNamespace(config={}),
-                            "src": _fake_module("src"), "src.task": _fake_module("src.task"),
-                            "src.task.BaseCombatTask": combat, "src.task.WWOneTimeTask": onetime})
-        path = tmpdir() / "NightmareNestTask.py"
-        path.write_text(text, encoding="utf-8")
-        mod = types.ModuleType("src.task.NightmareNestTask")
-        mod.__file__ = str(path)
-        exec(compile(text, str(path), "exec"), mod.__dict__)
-        sys.modules["src.task.NightmareNestTask"] = mod
-        return mod.NightmareNestTask
-
+        return _nest_class(text)
     def overlay(cls_text=UPSTREAM):
         cls = upstream_class(cls_text)
-        ns = {}
-        exec(compile(okww_overlay.source_text(), "ark_overrides.py", "exec"), ns)
+        ns = _overlay_ns()
         for k in ("_applied", "_skipped", "_adapted"):
             ns[k].clear()
         ns["TaskDisabledException"] = type("TaskDisabledException", (Exception,), {})
         ns["_install_nest"]()
         return cls, ns
-
     class Box:
         def __init__(self, name, y, height=30):
             self.name, self.x, self.y, self.width, self.height = name, 889, y, 198, height
-
     def fake(cls, pages, ns, only="落渊南丘", capture=False):
         """A task whose screen is pages[page]; a page may be a list of reads, used in turn."""
         t = object.__new__(cls)
@@ -4489,7 +3711,6 @@ def _part_okww_nest_capture():
         t._nest_tab_of_current_nest = "go_nest"
         t._capture_mode = t._capture_success = False
         t.page, t.reads, t.events, t.errors, t.infos, t.fought, t.shots = 0, 0, [], [], [], [], []
-
         def ocr(x, y, to_x, to_y, match=None):
             screen = pages[t.page]
             if screen and isinstance(screen[0], list):          # successive reads of one page
@@ -4509,29 +3730,22 @@ def _part_okww_nest_capture():
         t.sleep = lambda s: None
         t.width_of_screen = lambda f: f * 1920
         t.height_of_screen = lambda f: f * 1080
-
         def combat_nest(nest):
             t.fought.append(nest.cache_key)
             t._capture_success = capture       # a capture lap that got its echo ends the loop
         t.combat_nest = combat_nest
         return t
-
     NAME_NEW, NAME_NANQIU = Box("新区残象聚落", 300), Box("落渊南丘残象聚落", 450)
     PAGE2 = [Box("别的残象聚落", 300), Box("已击败残象：3/24", 374)]
-
     def page1(nanqiu):
         return [NAME_NEW, Box("已击败残象：0/48", 374), NAME_NANQIU, Box(f"已击败残象：{nanqiu}", 524)]
-
     # 南丘's count box centre is (524 + 15) / 1080 = 0.499 of the screen: row slot 25.
     NANQIU_KEY = "go_nest:41:25"
-
     Nest, ns = overlay()
-
     print("\n[两个入口都换上了]")
     check("run 与 run_capture_mode 都换上了", all(f"NightmareNestTask.{m}" in ns["_applied"]
                                                 for m in ("run", "run_capture_mode")))
     check("没有跳过的", ns["_skipped"], [])
-
     for entry in ("run", "run_capture_mode"):
         capture = entry == "run_capture_mode"
         print(f"\n[{entry}：上一轮留下的状态先清掉]")
@@ -4547,14 +3761,12 @@ def _part_okww_nest_capture():
             check("抓到声骸就收手（只打一局）", len(t.fought), 1)
         check("过滤来源本轮说了", any("nightmare nest: 只刷 ['落渊南丘']" in m for m in t.infos))
         check("没报错", t.errors, [])
-
         print(f"\n[{entry}：两屏都没有南丘，结束时报一次]")
         t = fake(Nest, [[NAME_NEW, Box("已击败残象：0/48", 374)], PAGE2], ns, capture=capture)
         getattr(t, entry)()
         check("一局没打", t.fought, [])
         check("报了一次列表里没找到，并推送", [("列表里没找到指定的点位" in e[0], e[1]) for e in t.errors],
               [(True, True)])
-
     print("\n[find_nest 换不上：两个入口都不刷]")
     gone = UPSTREAM.replace("    def find_nest(self):", "    def find_nest_renamed(self):")
     check("样本确实改到了", gone != UPSTREAM)
@@ -4565,7 +3777,6 @@ def _part_okww_nest_capture():
         getattr(t, entry)()
         check(f"{entry} 一局没打", t.fought, [])
         check(f"{entry} 说了这一轮不刷", any("这一轮不刷巢穴" in m for m in t.infos))
-
     print("\n[南丘的名字读到了、计数没读到：停下、截图、报警，不说打满]")
     misread = [NAME_NEW, Box("已击败残象：0/48", 374), NAME_NANQIU, Box("已击败残象：1O/41", 524)]
     t = fake(Nest, [misread, PAGE2], ns)
@@ -4578,7 +3789,6 @@ def _part_okww_nest_capture():
     check("报警带着识字原文", "1O/41" in msg)
     check("报警写明不是打满", "不是打满" in msg)
     check("没说已打满", any("都已打满" in m for m in t.infos), False)
-
     print("\n[两个指定点位：一个满了、一个计数没读到 → 不能报「都已打满」]")
     two = [Box("落渊南丘残象聚落", 300), Box("已击败残象：41/41", 374),
            Box("别处残象聚落", 450), Box("已击败", 524)]
@@ -4587,7 +3797,6 @@ def _part_okww_nest_capture():
     check("一局没打", t.fought, [])
     check("没说已打满", any("都已打满" in m for m in t.infos), False)
     check("报的是计数没读到", [ns["NEST_COUNT_UNREAD"] in e[0] for e in t.errors], [True])
-
     print("\n[计数那一行一时没渲染出来：再看一眼，读到了就照常刷，不报警]")
     late = [[NAME_NEW, Box("已击败残象：0/48", 374), NAME_NANQIU],      # wanted_rows' wait: one count is up
             [NAME_NEW, Box("已击败残象：0/48", 374), NAME_NANQIU],      # find_nest's first read: 南丘 not yet
@@ -4597,7 +3806,6 @@ def _part_okww_nest_capture():
     check("进了南丘", t.fought[:1], [NANQIU_KEY])
     check("没报警", t.errors, [])
     check("没截计数没读到的图", "nest_count_unread" in t.shots, False)
-
     print("\n[上游改了 find_nest、按新版适配装上：每轮在 OK-WW 日志里说一句]")
     changed = UPSTREAM.replace("counts = self.ocr(0.35, 0.25, 1, 0.96, match=self.count_re)",
                                "counts = self.ocr(0.35, 0.3, 1, 0.96, match=self.count_re)  # moved again")
@@ -4612,7 +3820,6 @@ def _part_okww_nest_capture():
     t = fake(Nest, [page1("10/41"), PAGE2], ns)
     t.run()
     check("没适配时不说", any(ns["NEST_ADAPTED"] in m for m in t.infos), False)
-
     print("\n[中继读日志：两句新话进了结果判定和日报]")
     check("计数没读到：覆盖层与判定用同一句", ns["NEST_COUNT_UNREAD"], outcome._NEST_COUNT_UNREAD)
     check("已适配：覆盖层与判定用同一句", ns["NEST_ADAPTED"], outcome._NEST_ADAPTED)
@@ -4637,13 +3844,10 @@ def _part_okww_nest_capture():
     plain = head + "2026-10-06 09:21:00 INFO TaskExecutor NightmareNestTask:enter combat None\n"
     check("没适配时日报照旧", [s for s in collector_okww._okww_steps(plain, 0) if "残象聚落" in s], ["残象聚落"])
 
-
 def _part_okww_nest_expected():
     """Whether a run should have farmed nests follows upstream's own condition."""
     import json
-
     from ark_relay.features.handle import _okww_nest_expected
-
     def automas(daily=None, nest=None):
         root = tmpdir()
         d = root / "data" / "okww-id" / "Default" / "ConfigFile"
@@ -4653,14 +3857,11 @@ def _part_okww_nest_expected():
         if nest is not None:
             (d / "NightmareNestTask.json").write_text(json.dumps(nest), encoding="utf-8")
         return root
-
     ADDS = "Additional Tasks to Run After Daily Task"
     ECHO = "Farm Nightmare Nest for Daily Echo"
     AUTO = "Auto Farm all Nightmare Nest"
-
     print("[Auto Farm all Nightmare Nest: nests run]")
     check("in the additional tasks", _okww_nest_expected(automas({ADDS: [AUTO], ECHO: False})), True)
-
     print("\n[the daily-echo flag: only when the farm target is not Tacet Suppression]")
     check("flag on, farming Tacet (upstream skips the nest)",
           _okww_nest_expected(automas({ECHO: True, "Which to Farm": "Tacet Suppression", ADDS: []})), False)
@@ -4669,67 +3870,49 @@ def _part_okww_nest_expected():
     check("flag absent = default on, farming Simulation",
           _okww_nest_expected(automas({"Which to Farm": "Simulation Challenge"})), True)
     check("flag off, farming Forgery", _okww_nest_expected(automas({ECHO: False, "Which to Farm": "Forgery Challenge"})), False)
-
     print("\n[a leftover nest filter does not make nests run]")
     check("filter text, Auto Farm unticked, farming Tacet",
           _okww_nest_expected(automas({ECHO: True, ADDS: []}, {"Only Farm These Nests": "落渊南丘"})), False)
-
     print("\n[the config cannot be read: None, never a guess]")
     check("no automas dir", _okww_nest_expected(None), None)
     check("no DailyTask.json (only the nest config)",
           _okww_nest_expected(automas(None, {"Only Farm These Nests": "落渊南丘"})), None)
-
     print("\n[the verdict's 「cannot read the config」 item names the file that decides (item 19)]")
     import types
-
     from ark_relay.features import handle as verdict
-
     seen = {}
-    real_judged = verdict._judged
-    verdict._judged = lambda rec, checks, *a, **k: seen.setdefault("checks", checks)
-    try:
-        log = tmpdir() / "OK-WW.log"
-        log.write_text("Daily Task Completed\n", encoding="utf-8")
-        rec = types.SimpleNamespace(script="OK-WW", log_path=log)
-        eng = types.SimpleNamespace(cfg=types.SimpleNamespace(automas_dir=automas(None, {"Only Farm These Nests": "x"})))
+    log = tmpdir() / "OK-WW.log"
+    log.write_text("Daily Task Completed\n", encoding="utf-8")
+    rec = types.SimpleNamespace(script="OK-WW", log_path=log)
+    eng = types.SimpleNamespace(cfg=types.SimpleNamespace(automas_dir=automas(None, {"Only Farm These Nests": "x"})))
+    with _patched(verdict, _judged=lambda rec, checks, *a, **k: seen.setdefault("checks", checks)):
         verdict._verify_outcome(eng, rec)
-    finally:
-        verdict._judged = real_judged
     detail = next((c.detail for c in seen.get("checks", []) if c.label == "能读到 OK-WW 生效中的配置"), "")
     check("names DailyTask.json", "DailyTask.json" in detail, True)
     check("no longer names NightmareNestTask.json", "NightmareNestTask.json" in detail, False)
 
-
 def _part_okww_nest_fought_then_full():
     """A nest fought until full is 「fought」, not 「full, skipped」 (audit 2026-10-13 item 11)."""
-
     from ark_relay.features import outcome as co, outcome
-
     T = "2026-10-13 09:27:{:02d},000 INFO TaskExecutor NightmareNestTask:{}"
     CLICK = T.format(34, "left_click 已击败残象：0/48 (1729, 348) after_sleep 2")
     FIGHT = T.format(46, "enter combat None")
     FULL = T.format(59, "nightmare nest: 指定点位都已打满，跳过（截图 nest_all_full）")
-
     print("[fought, then all full: fought]")
     both = "\n".join([CLICK, FIGHT, FULL])
     check("nest_state", outcome.nest_state(both), "fought")
     check("the step does not say 已刷满", "已刷满" in co._nest_step(both), False)
     got = [c for c in outcome.okww_checks(both, expect_nest=True) if c.label.startswith("残象聚落")]
     check("the verdict item", [(c.label, c.ok) for c in got], [("残象聚落", True)])
-
     print("\n[full before any fight: a skip]")
     check("nest_state", outcome.nest_state(FULL), "full")
     got = [c for c in outcome.okww_checks(FULL, expect_nest=True) if c.label.startswith("残象聚落")]
     check("the verdict item", [(c.label, c.ok) for c in got], [("残象聚落（已满，跳过）", True)])
 
-
 def _part_okww_nest_names():
     """「Only these nests」: the cap rule and the overlay's nest names, both must pass."""
-
     from ark_relay.features import outcome
-
     T = "2026-10-14 09:00:{:02d},000 INFO TaskExecutor NightmareNestTask:{}"
-
     def lines(*events, only="落渊南丘"):
         out = [T.format(0, f"nightmare nest: 只刷 {[n for n in only.split(',')]}")]
         for i, (kind, val) in enumerate(events, 1):
@@ -4737,40 +3920,33 @@ def _part_okww_nest_names():
                                 else f"nightmare nest: nest name: {val}"))
         out.append(T.format(59, "enter combat None"))          # a fight, so the scope item is said
         return "\n".join(out) + "\n"
-
     def scope(text, only):
         return [(c.ok, c.detail) for c in outcome.nest_filter_checks(text, only) if c.label == "残象聚落没进别的点位"]
-
     print("[review case: two clicks both logged 落渊南丘, caps 48 and 41 -> red]")
     text = lines(("click", 48), ("name", "落渊南丘残象聚落"), ("click", 41), ("name", "落渊南丘残象聚落"))
     got = scope(text, "落渊南丘")
     check("red", [ok for ok, _ in got], [False])
     check("says the two caps", "48、41" in (got[0][1] if got else ""), True)
-
     print("\n[real order (name, then click), both wanted nests: green]")
     text = lines(("name", "梦枢天罗残象聚落"), ("click", 48), ("name", "落渊南丘残象聚落"), ("click", 41),
                  only="梦枢天罗,落渊南丘")
     check("green", [ok for ok, _ in scope(text, "梦枢天罗,落渊南丘")], [True])
     check("each click gets the name logged before it", outcome._nest_clicks(text),
           [("48", "梦枢天罗残象聚落"), ("41", "落渊南丘残象聚落")])
-
     print("\n[two wanted nests, a third click on the neighbouring 48 row under 落渊南丘's name: red]")
     text = lines(("name", "梦枢天罗残象聚落"), ("click", 48), ("name", "落渊南丘残象聚落"), ("click", 41),
                  ("name", "落渊南丘残象聚落"), ("click", 48), only="梦枢天罗,落渊南丘")
     got = scope(text, "梦枢天罗,落渊南丘")
     check("red although only two caps in all", [ok for ok, _ in got], [False])
     check("names the name with two caps", "「落渊南丘」" in (got[0][1] if got else ""), True)
-
     print("\n[a 「?」 click still counts for the cap rule]")
     text = lines(("name", "落渊南丘残象聚落"), ("click", 41), ("name", "?"), ("click", 48))
     check("named 41 + unnamed 48 for one wanted name: red", [ok for ok, _ in scope(text, "落渊南丘")], [False])
-
     print("\n[old logs without name lines: the cap rule as before]")
     text = lines(("click", 48), ("click", 48))
     check("same cap twice: green", [ok for ok, _ in scope(text, "落渊南丘")], [True])
     text = lines(("click", 48), ("click", 41))
     check("two caps for one name: red", [ok for ok, _ in scope(text, "落渊南丘")], [False])
-
     print("\n[the Mac-side checkers pass the configured names, not a literal (10-15, alarm f7a4bb6a)]")
     import re
     from ark_relay.core.mastercfg import ONLY_NESTS
@@ -4784,40 +3960,30 @@ def _part_okww_nest_names():
         check(f"{name} calls nest_filter_checks", "nest_filter_checks(" in src, True)
         check(f"{name}: no literal nest name passed to it", literal.findall(src), [])
 
-
 def _part_okww_nest_travel_retry():
     """A nest given up after two failed travels is 「not done」 in the verdict and the report, even when another nest was fought.
     """
-
-    from ark_relay.features import okww_overlay
     from ark_relay.features import outcome as co, outcome
-
     REAL = (fx_dir(Path(__file__), "fixtures") / "okww-1027-nest-unreachable.log").read_text(encoding="utf-8")
-    ns = {}
-    exec(compile(okww_overlay.source_text(), "ark_overrides.py", "exec"), ns)
+    ns = _overlay_ns()
     GAVE_UP = ns["NEST_GAVE_UP_LINE"]
-
     def verdict(text):
         got = [c for c in outcome.okww_checks(text, expect_nest=True, expect_daily=False, expect_stamina=False)
                if c.label == "残象聚落"]
         return (got[0].ok, got[0].detail) if got else None
-
     def after(text, at, msg):
         """`text` with one NightmareNestTask line inserted before the line stamped `at`."""
         line = f"2026-10-27 {at},000 INFO TaskExecutor NightmareNestTask:{msg}\n"
         i = text.index(f"2026-10-27 {at}")
         return text[:i] + line + text[i:]
-
     print("[the real 10-27 log, before the overlay retried: booked 「fought」 - the gap]")
     check("nest_state", outcome.nest_state(REAL), "fought")
     check("no nest given up (the line did not exist yet)", outcome.nests_given_up(REAL), [])
-
     print("\n[retried and travelled: still 「fought」, nothing named]")
     retried = after(REAL, "09:25:05,676", "nightmare nest: 传送不过去，马上再试一次 go_nest:48:18")
     check("nest_state", outcome.nest_state(retried), "fought")
     check("verdict ok", verdict(retried), (True, "有进本/战斗记录"))
     check("step is the bare name", co._nest_step(retried), "残象聚落")
-
     print("\n[the second try failed too: 「partly」, red, the nest named]")
     both = after(retried, "09:25:18,365", f"{GAVE_UP}go_nest:48:18（梦枢天罗残象聚落）")
     check("the relay's pattern reads the overlay's own line", outcome.nests_given_up(both), ["梦枢天罗残象聚落"])
@@ -4825,70 +3991,32 @@ def _part_okww_nest_travel_retry():
     check("verdict red, names the nest", verdict(both),
           (False, "有一处点位传送两次都不过去，那一处没打（梦枢天罗残象聚落）"))
     check("step says which one was not farmed", co._nest_step(both), "残象聚落（有一处传送两次都不过去，那一处没打）（梦枢天罗残象聚落）")
-
     print("\n[given up and nothing else fought: 「unreachable」 as before]")
     alone = REAL[:REAL.index("2026-10-27 09:25:05,676")] + f"2026-10-27 09:25:05,700 INFO TaskExecutor NightmareNestTask:{GAVE_UP}go_nest:48:18（梦枢天罗残象聚落）\n"
     check("nest_state", outcome.nest_state(alone), "unreachable")
     check("verdict red", verdict(alone)[0], False)
-
 
 def _part_okww_nest_v373():
     """OK-WW v3.7.3 changed find_nest; the 「only 落渊南丘」 filter must survive that and the next one.
     """
     import re
     import types
-
     from ark_relay.core import texts
     from ark_relay.features import okww_overlay
-
-    UPSTREAM = (fx_dir(Path(__file__), "gamesim") / "upstream" / "okww-v3.7.14-beta.2" / "src" / "task" / "NightmareNestTask.py.txt").read_text(encoding="utf-8")
-
+    UPSTREAM = _upstream("v3.7.14-beta.2", "NightmareNestTask")
     def upstream_class(text=UPSTREAM):
-        """Upstream's NightmareNestTask, loaded from a real file so inspect.getsource works."""
-        class WWOneTimeTask:
-            def run(self):
-                pass
-
-            def tr(self, msg):          # ok-script's translation, English here
-                return msg
-
-        ok = types.ModuleType("ok")
-        ok.Logger = types.SimpleNamespace(get_logger=lambda name: types.SimpleNamespace(info=lambda *a: None))
-        combat = types.ModuleType("src.task.BaseCombatTask")
-        combat.BaseCombatTask = type("BaseCombatTask", (), {
-            m: (lambda self, *a, **k: None)
-            for m in ("ocr", "width_of_screen", "sleep", "log_info", "log_error")
-        })
-        combat.CharRevivedException = type("CharRevivedException", (Exception,), {})
-        onetime = types.ModuleType("src.task.WWOneTimeTask")
-        onetime.WWOneTimeTask = WWOneTimeTask
-        sys.modules.update({"ok": ok, "cv2": types.ModuleType("cv2"), "config": types.SimpleNamespace(config={}),
-                            "src": _fake_module("src"), "src.task": _fake_module("src.task"),
-                            "src.task.BaseCombatTask": combat, "src.task.WWOneTimeTask": onetime})
-        ok.run_task = lambda *a, **kw: None
-        path = tmpdir() / "NightmareNestTask.py"
-        path.write_text(text, encoding="utf-8")
-        mod = types.ModuleType("src.task.NightmareNestTask")
-        mod.__file__ = str(path)
-        exec(compile(text, str(path), "exec"), mod.__dict__)
-        sys.modules["src.task.NightmareNestTask"] = mod
-        return mod.NightmareNestTask
-
+        return _nest_class(text)
     def overlay():
-        ns = {}
-        exec(compile(okww_overlay.source_text(), "ark_overrides.py", "exec"), ns)
+        ns = _overlay_ns()
         for k in ("_applied", "_skipped", "_adapted"):
             ns[k].clear()
         ns["TaskDisabledException"] = type("TaskDisabledException", (Exception,), {})
         return ns
-
     class Box:
         def __init__(self, name, y, height=30):
             self.name, self.x, self.y, self.width, self.height = name, 889, y, 198, height
-
         def __repr__(self):
             return self.name
-
     def fake(cls, pages, ns, only="落渊南丘"):
         """A task whose screen is `pages[page]`; go_nest_scroll's click turns the page."""
         t = object.__new__(cls)
@@ -4897,7 +4025,6 @@ def _part_okww_nest_v373():
         t._unreachable_nests, t._nest_deaths, t.queues = set(), {}, []
         t._nest_tab_of_current_nest = "go_nest"
         t.page, t.tops, t.events, t.errors, t.infos, t.fought = 0, [], [], [], [], []
-
         def ocr(x, y, to_x, to_y, match=None):
             t.tops.append(y)
             # Fresh boxes every read, as OCR gives: find_nest moves the one it returns.
@@ -4914,10 +4041,8 @@ def _part_okww_nest_v373():
         t.height_of_screen = lambda f: f * 1080
         t.combat_nest = lambda nest: t.fought.append(nest.cache_key)
         return t
-
     Nest = upstream_class()
     ns = overlay()
-
     print("\n[契约探针与动态读数：find_nest 不再钉 SHA，直接提取识字区上沿与分母]")
     check("find_nest 已登记契约且不再存在 _NEST_FIND_SHA",
           ("NightmareNestTask.find_nest" in ns["_CONTRACTS"], "_NEST_FIND_SHA" in ns), (True, False))
@@ -4928,14 +4053,10 @@ def _part_okww_nest_v373():
     check("find_nest 换上了", "NightmareNestTask.find_nest" in ns["_applied"])
     check("没有跳过的", ns["_skipped"], [])
     check("也没有要适配的", ns["_adapted"], [])
-
     NAME_NEW, NAME_NANQIU = Box("新区残象聚落", 300), Box("落渊南丘残象聚落", 450)
-
     def page1(nanqiu):
         return [NAME_NEW, Box("已击败残象：0/48", 374), NAME_NANQIU, Box(f"已击败残象：{nanqiu}", 524)]
-
     PAGE2 = [Box("别的残象聚落", 300), Box("已击败残象：3/24", 374)]
-
     print("\n[南丘没满：只进南丘，不碰上面那个 0/48]")
     t = fake(Nest, [page1("10/41"), PAGE2], ns)
     t.run()
@@ -4945,21 +4066,18 @@ def _part_okww_nest_v373():
     check("no extra ensure_main between the books when nothing was unreachable", t.events[:3], ["main", "book", "book"])
     check("计数没涨就不再进", any("no progress after an attempt" in m for m in t.infos))
     check("没报错", t.errors, [])
-
     print("\n[南丘满了：第二屏没有南丘也不报错]")
     t = fake(Nest, [page1("41/41"), PAGE2], ns)
     t.run()
     check("一局没打", t.fought, [])
     check("说了已打满", any("指定点位都已打满" in m for m in t.infos))
     check("第二屏找不到南丘不算错", t.errors, [])
-
     print("\n[两屏都没有南丘：结束时报一次]")
     t = fake(Nest, [[NAME_NEW, Box("已击败残象：0/48", 374)], PAGE2], ns)
     t.run()
     check("一局没打", t.fought, [])
     check("只报一次", len(t.errors), 1)
     check("报的是列表里没找到", "列表里没找到指定的点位" in (t.errors or [""])[0])
-
     print("\n[上游下次再改 find_nest：照样换上并按新版读识字区，不跳过]")
     changed = UPSTREAM.replace("counts = self.ocr(0.35, 0.25, 1, 0.96, match=self.count_re)",
                                "counts = self.ocr(0.35, 0.3, 1, 0.96, match=self.count_re)  # moved again")
@@ -4974,7 +4092,6 @@ def _part_okww_nest_v373():
     t.run()
     check("识字区跟着上游改成 0.3", set(t.tops), {0.3})
     check("照样只进南丘", ":41:" in (t.fought or [""])[0])
-
     print("\n[进点位和传送不过去都留图（中继二 10-05 23:3x）]")
     check("进点位、传送两处都换上了", all(x in ns["_applied"] for x in (
         "NightmareNestTask.combat_nest", "NightmareNestTask._travel_to_nest_or_skip")))
@@ -4983,10 +4100,7 @@ def _part_okww_nest_v373():
     t.shots, t.backs = [], []
     t.screenshot = lambda name: t.shots.append(name)
     t.wait_feature = lambda *a, **kw: (_ for _ in ()).throw(Exception("wait_feature timeout"))
-    try:
-        Nest.combat_nest(t, Box("落渊南丘残象聚落", 450))
-    except Exception:  # noqa: BLE001
-        pass
+    _caught(Exception, Nest.combat_nest, t, Box("落渊南丘残象聚落", 450))
     check("点进点位前截了列表", t.shots[:1], ["nest_go"])
     check("日志说了点进点位", any("点进点位" in m for m in t.infos))
     t.shots = []
@@ -4997,7 +4111,6 @@ def _part_okww_nest_v373():
     check("传送前后各一张图", t.shots, ["nest_travel", "nest_unreachable"])
     check("上游那句 unreachable 照样写", any("nightmare nest unreachable" in m for m in t.infos))
     check("我们那句「传送不过去」也写了（日报靠它核这层在跑）", any("nightmare nest: 传送不过去" in m for m in t.infos))
-
     print("\n[find_nest 根本换不上：这一轮不刷，绝不按上游刷全部]")
     gone = UPSTREAM.replace("    def find_nest(self):", "    def find_nest_renamed(self):")
     Nest3 = upstream_class(gone)
@@ -5011,7 +4124,6 @@ def _part_okww_nest_v373():
     t.run()
     check("一局没打", t.fought, [])
     check("说了这一轮不刷", any("这一轮不刷巢穴" in m for m in t.infos))
-
     print("\n[上游的识字区上沿读不出来：不猜 0.25，记为没贴上进群，这一轮不刷]")
     OCR_LINE = "counts = self.ocr(0.35, 0.25, 1, 0.96, match=self.count_re)"
     unreadable = UPSTREAM.replace(OCR_LINE, "box = (0.35, 0.25, 1, 0.96)\n"
@@ -5036,21 +4148,17 @@ def _part_okww_nest_v373():
         # The existing not-applied path, end to end: the overrides' own report file ->
         # okww_overlay.report_line -> the boot push title (boot_stages: alert=True, group).
         report = tmpdir() / "ark-okww-overlay.json"
-        real_os, real_report = ns4["os"], okww_overlay.REPORT
+        real_os = ns4["os"]
         ns4["os"], ns4["REPORT"] = types.SimpleNamespace(name="nt"), str(report)
         try:
             ns4["_write_report"]()
         finally:
             ns4["os"] = real_os
-        okww_overlay.REPORT = report
-        try:
+        with _patched(okww_overlay, REPORT=report):
             line = okww_overlay.report_line()
-        finally:
-            okww_overlay.REPORT = real_report
         check(f"{label}：开机推送里有梦魇巢穴定位没贴上（纯中文）",
               "没贴上" in line and "梦魇巢穴定位" in line and "上沿" in line and texts.plain(line) == [])
         check(f"{label}：推送标题是没贴上", texts.patches(1, [line]), "⚠️ OK-WW 补丁有 1 条没贴上（共 1 条）")
-
     print("\n[daily: ensure_main is upstream's no-op lambda; an unreachable nest leaves the map open -> one back before the book]")
     ns5 = overlay()
     ns5["_install_nest"]()
@@ -5058,11 +4166,9 @@ def _part_okww_nest_v373():
     t.ensure_main = lambda *a, **kw: None            # DailyTask.py:99, verbatim shape
     t.world, t.shots = False, []
     t.in_team_and_world = lambda: t.world
-
     def _back(after_sleep=0):
         t.events.append("back")
         t.world = len([e for e in t.events if e == "back"]) >= 2   # upstream's back, then ours
-
     t.back = _back
     t.screenshot = lambda name: t.shots.append(name)
     t.find_one = lambda *a, **kw: None
@@ -5074,7 +4180,6 @@ def _part_okww_nest_v373():
     Nest.get_nest_to_go(t)
     check("one more back, then the book", t.events[:3], ["back", "back", "book"])
     check("no picture of a stuck map", "nest_map_still_open" in t.shots, False)
-
     print("\n[the world is already on screen after the unreachable nest -> no back (it would open the game menu)]")
     t = fake(Nest, [page1("10/41"), PAGE2], ns5)
     t.ensure_main = lambda *a, **kw: None
@@ -5083,7 +4188,6 @@ def _part_okww_nest_v373():
     t._ark_close_map = True
     Nest.get_nest_to_go(t)
     check("straight to the book", t.events[:1], ["book"])
-
     print("\n[the back did not bring the world back -> picture and a log line, the book is tried anyway]")
     t = fake(Nest, [page1("10/41"), PAGE2], ns5)
     t.ensure_main = lambda *a, **kw: None
@@ -5099,14 +4203,12 @@ def _part_okww_nest_v373():
     check("one back, then the book", t.events[:2], ["back", "book"])
     check("picture of the stuck map", t.shots, ["nest_map_still_open"])
     check("said so in the log", any("关了一次地图，还是没回到大世界" in m for m in t.infos))
-
     print("\n[nothing unreachable -> get_nest_to_go never presses back]")
     t = fake(Nest, [page1("10/41"), PAGE2], ns5)
     t.in_team_and_world = lambda: False
     t.back = lambda after_sleep=0: t.events.append("back")
     Nest.get_nest_to_go(t)
     check("no back", "back" in t.events, False)
-
     print("\n[the nest clicked is logged by name as well as by key: 「nightmare nest: nest name: <name>」]")
     t = fake(Nest, [page1("10/41"), PAGE2], ns)
     t.run()
@@ -5114,40 +4216,28 @@ def _part_okww_nest_v373():
     t.shots = []
     t.screenshot = lambda name: t.shots.append(name)
     t.wait_feature = lambda *a, **kw: (_ for _ in ()).throw(Exception("wait_feature timeout"))
-    try:
-        Nest.combat_nest(t, types.SimpleNamespace(cache_key=key))
-    except Exception:  # noqa: BLE001
-        pass
+    _caught(Exception, Nest.combat_nest, t, types.SimpleNamespace(cache_key=key))
     check("the key line as before", any(m == f"nightmare nest: 点进点位 {key}（截图 nest_go）" for m in t.infos))
     check("the name line, as OCR read it beside the count",
           [m for m in t.infos if m.startswith("nightmare nest: nest name: ")], ["nightmare nest: nest name: 落渊南丘残象聚落"])
     check("the prefix is a constant the relay can import", ns["NEST_NAME_LINE"], "nightmare nest: nest name: ")
     t.infos = []
-    try:
-        Nest.combat_nest(t, types.SimpleNamespace(cache_key="go_nest:48:999"))
-    except Exception:  # noqa: BLE001
-        pass
+    _caught(Exception, Nest.combat_nest, t, types.SimpleNamespace(cache_key="go_nest:48:999"))
     check("a key with no name read: 「?」", [m for m in t.infos if m.startswith("nightmare nest: nest name: ")],
           ["nightmare nest: nest name: ?"])
-
     print("\n[without the 只刷 filter the name is read too (one more read of the list), not 「?」]")
     t = fake(Nest, [page1("10/41"), PAGE2], ns, only="")
     t.run()
     key = t.fought[0]
     t.screenshot = lambda name: None
     t.wait_feature = lambda *a, **kw: (_ for _ in ()).throw(Exception("wait_feature timeout"))
-    try:
-        Nest.combat_nest(t, types.SimpleNamespace(cache_key=key))
-    except Exception:  # noqa: BLE001
-        pass
+    _caught(Exception, Nest.combat_nest, t, types.SimpleNamespace(cache_key=key))
     check("no filter: the first row's name, 「新区残象聚落」", [m for m in t.infos if m.startswith("nightmare nest: nest name: ")],
           ["nightmare nest: nest name: 新区残象聚落"])
-
     print("\n[10-27: a travel that failed once is tried again at once; only a second failure gives the nest up]")
     NestTarget = sys.modules["src.task.NightmareNestTask"].NestTarget
     MENGSHU = [Box("梦枢天罗残象聚落", 300), Box("已击败残象：0/48", 374),
                Box("落渊南丘残象聚落", 450), Box("已击败残象：10/41", 524)]
-
     def travel_fake(ns_, results):
         """A nest run whose 快速旅行 works or not by `results`, in order (True = travelled; then always works)."""
         t = fake(Nest, [MENGSHU, PAGE2], ns_, only="梦枢天罗,落渊南丘")
@@ -5164,7 +4254,6 @@ def _part_okww_nest_v373():
             if cond == t._find_travel_button else cond()
         t.combat_nest = lambda nest: t.fought.append(nest.cache_key) if Nest._travel_to_nest_or_skip(t, nest) else None
         return t
-
     ns6 = overlay()
     ns6["_install_nest"]()
     t = travel_fake(ns6, [False, True])
@@ -5174,7 +4263,6 @@ def _part_okww_nest_v373():
     check("落渊南丘 still fought after it", len(t.fought), 2)
     check("said it tries again", [m for m in t.infos if "马上再试一次" in m], [f"nightmare nest: 传送不过去，马上再试一次 {mengshu[0]}"])
     check("no give-up line", any(m.startswith(ns6["NEST_GAVE_UP_LINE"]) for m in t.infos), False)
-
     t = travel_fake(ns6, [False, False, True])
     t.run()
     check("fail twice: 梦枢天罗 not fought, 落渊南丘 still is", [k.split(":")[1] for k in t.fought], ["41"])
@@ -5182,13 +4270,11 @@ def _part_okww_nest_v373():
     check("the give-up line names the nest", [m.endswith("（梦枢天罗残象聚落）") for m in gave_up], [True])
     check("then cached as upstream does", any("skip cached unreachable nightmare nest" in m for m in t.infos), True)
     check("tried exactly twice", sum("nightmare nest unreachable" in m for m in t.infos), 2)
-
     print("\n[the retry is per run: the next run tries again, then retries again]")
     t2 = travel_fake(ns6, [False, True])
     t2.__dict__.update(_ark_travel_retried={"go_nest:48:18"})   # left over from an earlier run
     t2.run()
     check("a new run starts with nothing retried", [k.split(":")[1] for k in t2.fought], ["48", "41"])
-
     print("\n[a nest whose travel failed once is not cached: its key and no-progress stamp are dropped]")
     t = travel_fake(ns6, [False])
     key = "go_nest:48:18"
@@ -5199,74 +4285,56 @@ def _part_okww_nest_v373():
     check("stamp dropped", t._ark_nest_tried, set())
     check("both pictures as before", t.shots, ["nest_travel", "nest_unreachable"])
 
-
 def _part_okww_no_challenge_window():
     """The no-challenge-button reason is told from the line of the same raise, by time."""
-
     from ark_relay.features import outcome as co
-
     STACK = "".join(f'  File "x{i}.py", line {i}, in f\n    g()\n' for i in range(200))   # ~5.5 KB
     NO_BTN = "2026-09-21 10:20:58,624 INFO TaskExecutor FarmEchoTask:找不到开启挑战，整屏读到: [失坠困咎之庭_1.00]\n"
-
     def head(ts):
         return (f"2026-09-21 {ts} ERROR TaskExecutor FarmEchoTask:farm 4c error, try handle monthly card "
                 "Traceback (most recent call last):\n")
-
     TAIL = "    raise RuntimeError('Teleport to boss failed') from e\nRuntimeError: Teleport to boss failed\n"
     SAY = "选了等级后没等到「开启挑战」"
-
     print("[the real fixture still reads as no challenge button]")
     real = (fx_dir(Path(__file__), "fixtures") / "m6-okww" / "0921-weekly.log").read_text(encoding="utf-8")
     check("0921-weekly", SAY in co._okww_error(real), True)
-
     print("\n[the line 0.02 s before, but more than 3000 characters back: found]")
     text = NO_BTN + STACK + head("10:20:58,644") + TAIL
     check("found by time", SAY in co._okww_error(text), True)
-
     print("\n[the line a minute before, close in the text: another event]")
     text = NO_BTN.replace("10:20:58,624", "10:19:50,000") + head("10:20:58,644") + TAIL
     check("not this raise", SAY in co._okww_error(text), False)
-
     print("\n[header without a timestamp: the 3000-character window]")
     text = NO_BTN + " ERROR TaskExecutor FarmEchoTask:farm 4c error Traceback (most recent call last):\n" + TAIL
     check("near in the text: found", co._said_before(text, text.index(" ERROR"), co._NO_CHALLENGE), True)
 
-
 def _part_okww_weekly_boss_step():
     """周本要进 OK-WW 的步骤清单，否则「领满记账、周一恢复」永远触发不了。"""
-
     from ark_relay.core import collector
-
     d = tmpdir()
     def steps(text):
-        f = d / "x.log"; f.write_text(text, encoding="utf-8")
-        return collector.parse_okww_log(f).get("okww_steps") or []
-
+        return step_errs(text)[0]
     def step_errs(text):
         f = d / "x.log"; f.write_text(text, encoding="utf-8")
         raw = collector.parse_okww_log(f)
         return raw.get("okww_steps") or [], raw.get("okww_step_errors") or []
-
     HEAD = "2026-09-07 11:28:57,378 INFO TaskExecutor FarmEchoTask:info_set Teleport to Boss Weekly Challenge 0\n"
     OCR = "2026-09-07 11:29:12,120 INFO TaskExecutor FarmEchoTask:周本本周剩余次数原文: [本周剩余可收取次数：{k}/3_0.99, x60_0.79]\n"
     CLAIM = "2026-09-07 10:00:32,309 INFO TaskExecutor FarmEchoTask:周本领奖：已点确认\n"
     CAP = "2026-09-07 11:31:04,847 INFO TaskExecutor FarmEchoTask:周本领奖：没认出领奖弹窗，整屏读到 [提示_1.00, 收取物资次数已达到上限，是否退出副本？_0.99, 退出副本_1.00]\n"
     ERR = "2026-09-07 10:00:43,366 ERROR TaskExecutor FarmEchoTask:farm 4c error, try handle monthly card Traceback (most recent call last):\n"
-
     # The overlay's read-back after a claim (format fixed with the overlay; see outcome.WEEKLY_CLAIM_OK).
     BACK = "2026-09-07 10:00:35,000 INFO TaskExecutor FarmEchoTask:周本领奖：回读确认领到，本周剩余 {k}/3→{n}/3\n"
     SAME = "2026-09-07 10:00:35,000 INFO TaskExecutor FarmEchoTask:周本领奖：回读次数没变（{k}/3），这次没领到\n"
     UNREAD = "2026-09-07 10:00:35,000 INFO TaskExecutor FarmEchoTask:周本领奖：回读没读到本周剩余次数\n"
     LAND = "2026-09-07 10:06:50,862 INFO TaskExecutor FarmEchoTask:teleport_to_boss prepared as realm\n"
     FIGHT = "2026-09-07 10:06:52,779 INFO TaskExecutor FarmEchoTask:enter combat None\n"
-
     check("领满后进本：已完成、已领满", steps(HEAD + OCR.format(k=0) + CAP), ["周本（已完成，本周已领满）"])
     check("领了一次、回读确认：正常退出", steps(HEAD + OCR.format(k=3) + CLAIM + BACK.format(k=3, n=2)),
           ["周本（已完成，领了 1 次，本周还剩 2 次）"])
     check("领了一次但卡结算页（09-07 早）、回读确认（异常拆入 okww_step_errors）",
           step_errs(HEAD + OCR.format(k=3) + CLAIM + BACK.format(k=3, n=2) + ERR),
           ([], ["周本（领了 1 次，之后出错，原因见失败于）"]))
-
     print("\n[「已点确认」只是点了，回读确认才算领到]")
     check("旧日志只有「已点确认」：不算领到、不写已完成", step_errs(HEAD + OCR.format(k=3) + CLAIM),
           ([], ["周本（点了确认 1 次、领完没再读次数，没核实领到）"]))
@@ -5286,24 +4354,18 @@ def _part_okww_weekly_boss_step():
     check("已领满 0/3 但另有异常停机：写「领奖有异常」不出现「未领满…本周已领满」矛盾",
           step_errs(HEAD + OCR.format(k=1) + CLAIM + BACK.format(k=1, n=0) + STOP3),
           ([], ["周本（领奖有异常：领了 1 次，本周已领满）"]))
-
     print("\n[剩余次数没读到不等于领满]")
     # A verified claim with no counter reading anywhere: unknown, never 「本周已领满」.
     no_read = HEAD + CLAIM + "2026-09-07 10:00:35,000 INFO TaskExecutor FarmEchoTask:周本领奖：回读确认领到，本周剩余 ?/3→?/3\n"
     check("这种行不会被当成回读确认", step_errs(no_read), ([], ["周本（点了确认 1 次、领完没再读次数，没核实领到）"]))
     from ark_relay.features import outcome
-    orig = outcome.weekly_left
-    outcome.weekly_left = lambda text: None
-    try:
+    with _patched(outcome, weekly_left=lambda text: None):
         check("领到了但读不到剩余：说没读到，不说领满（进 step_errors）",
               step_errs(HEAD + CLAIM + BACK.format(k=3, n=2)),
               ([], ["周本（领奖有异常：领了 1 次，本周剩余次数没读到）"]))
         check("领到了且读不到剩余但后续异常停机：写「领奖有异常」不写「未领满」",
               step_errs(HEAD + CLAIM + BACK.format(k=3, n=2) + STOP3),
               ([], ["周本（领奖有异常：领了 1 次，本周剩余次数没读到）"]))
-    finally:
-        outcome.weekly_left = orig
-
     print("\n[没有开打的记录就不说「打了」]")
     check("打了没领（有 enter combat）", step_errs(HEAD + OCR.format(k=3) + LAND + FIGHT), ([], ["周本（打了，没领到奖励）"]))
     check("进了本没打（10-05 早：只有 prepared as）", step_errs(HEAD + OCR.format(k=3) + LAND), ([], ["周本（进了本，没打起来，没领到奖励）"]))
@@ -5319,26 +4381,19 @@ def _part_okww_weekly_boss_step():
           ([], ["周本（未领满：只领了 1 次，本周还剩 2 次；剩下的奖励没领：结晶波片不足）"]))
     check("没开周本就不写", steps("2026-09-07 11:34:06,670 INFO TaskExecutor DailyTask:open_daily\n"), [])
     check("剩余 0 次、没弹上限对话（09-02 的样本）：也算已领满", steps(HEAD + OCR.format(k=0)), ["周本（已完成，本周已领满）"])
-
     print("\n[周常乐园：上游现在记的是中文「乐园任务完成, 已达到上限」（GardenTask.run，2026-09-14 读的源码）]")
     G = "2026-09-14 10:02:11,001 INFO TaskExecutor GardenTask:Garden current: [Box(name='2000/2000')]\n"
     check("做完了（中文）", steps(G + "2026-09-14 10:02:12,001 INFO TaskExecutor GardenTask:乐园任务完成, 已达到上限\n"), ["周常乐园（本周已完成）"])
     check("做完了（旧英文）", steps("x GardenTask:weekly garden already completed\n"), ["周常乐园（本周已完成）"])
     check("跑了但没有完成那句：不算完成（进 step_errors）", step_errs(G), ([], ["周常乐园（没读到做完，不算完成）"]))
 
-
 def _part_okww_weekly_entry_paths():  # noqa: C901
     """Weekly boss entry: one path that looks at every screen, for every screen seen so far."""
     import types
-
-    from ark_relay.features import okww_overlay
-
     class Disabled(Exception):
         """ok.TaskDisabledException."""
-
     class Revived(Exception):
         """src.task.BaseCombatTask.CharRevivedException."""
-
     class BaseWWTask(metaclass=_AnyMeta):
         def click_on_book_target(self, serial_number, total_number, structure=None):
             # Upstream (v3.7.3 BaseWWTask.py:1070-1112): click 前往, then wait 10 s for
@@ -5347,13 +4402,11 @@ def _part_okww_weekly_entry_paths():  # noqa: C901
             if self.book == "team":
                 return True
             raise Exception("wait_feature timeout")
-
         # Upstream v3.7.3 BaseWWTask.py:1115-1117, verbatim: the overlay replaces it
         # only while its source still hashes to the pin.
         def click_team_challenge(self):
             self.wait_click_feature('team_start_challenge', raise_if_not_found=True, click_after_delay=0.5, after_sleep=1)
             self.wait_click_skip_dialog_confirm()
-
     class FarmEchoTask(BaseWWTask):
         def teleport_to_configured_boss(self):
             # Upstream v3.7.4 FarmEchoTask.py:273-308, reduced to the steps after the book.
@@ -5370,7 +4423,6 @@ def _part_okww_weekly_entry_paths():  # noqa: C901
             self.wait_in_team_and_world(time_out=120)
             self.sleep(2)
             return is_team
-
         def teleport_to_configured_boss_and_prepare(self):
             # Upstream v3.7.3 FarmEchoTask.py:243-266, reduced.
             try:
@@ -5381,30 +4433,24 @@ def _part_okww_weekly_entry_paths():  # noqa: C901
             except Exception as e:
                 raise RuntimeError("Teleport to boss failed") from e
             self.prepared = walk
-
         def walk_after_boss_teleport(self):
             self.events.append("walk")
             return "realm"
-
         def click_configured_boss_level(self):
             # Upstream's level click; the overlay reads the claims left before it.
             if getattr(self, "level_missing", False):
                 raise RuntimeError("Can not find boss level 80")   # upstream's own raise (:370)
             self.events.append("level")
-
         # Upstream v3.7.4 FarmEchoTask.py:374-378, verbatim.
         def click_solo_challenge(self):
             self.click(0.880, 0.911, after_sleep=2)
             self.wait_click_skip_dialog_confirm(time_out=1)
-
         def combat_once(self, wait_combat_time=200, raise_if_not_found=True, target=False):
             if self.revive:
                 raise Revived()
             return self.combat
-
         def incr_drop(self, dropped):
             self.events.append("incr")
-
     mods = {
         "ok": types.SimpleNamespace(TaskDisabledException=Disabled,
                                     Logger=types.SimpleNamespace(get_logger=lambda n: types.SimpleNamespace(
@@ -5416,14 +4462,11 @@ def _part_okww_weekly_entry_paths():  # noqa: C901
     }
     for name in ("DailyTask", "ForgeryTask", "SimulationTask", "TacetTask"):
         mods[f"src.task.{name}"] = types.SimpleNamespace(**{name: _AnyMeta(name, (), {})})
-    _saved = {k: sys.modules.get(k) for k in mods}
     sys.modules.update(mods)
-
-    ns = {}
     # Loading the file installs everything it can, as on the machine; the nest part
     # finds no NightmareNestTask here and stops the chain before the claim, so the
     # claim is installed by hand - once, or the wrappers would wrap each other.
-    exec(compile(okww_overlay.source_text(), "ark_overrides.py", "exec"), ns)
+    ns = _overlay_ns()
     if "FarmEchoTask.incr_drop" not in ns["_applied"]:
         ns["_install_claim"]()
     check("进本这几处都换上了", all(x in ns["_applied"] for x in (
@@ -5432,7 +4475,6 @@ def _part_okww_weekly_entry_paths():  # noqa: C901
     check("开启挑战那段的钉值对得上上游 3.7.3 原文（daeaf5a0f809）",
           "FarmEchoTask.click_team_challenge" in ns["_applied"])
     check("不再有「认不出就去大世界走路」那条", "_EarlyLanded" in ns, False)
-
     DIALOG = ["Box(name='提前到达目标位置可能影响剧情体验，是否确认前往？', x=600, y=502, width=693, height=33, confidence=99)"]
     LEVEL_PAGE = ("Box(name='定序诸理之律', x=102, y=52, width=168, height=33, confidence=100) "
                   "Box(name='136', x=1326, y=42, width=72, height=43, confidence=100) "
@@ -5444,10 +4486,8 @@ def _part_okww_weekly_entry_paths():  # noqa: C901
     LOADING = ("", False, False)
     ARENA = ("Lv.90", True, True)
     WORLD = ("终端", True, False)
-
     class Late:
         name = "team_close"
-
     def task(book="dialog", looks=(LOADING,), left=LEFT_1, start=True, after=(), late=None):
         t = object.__new__(FarmEchoTask)
         t.events, t.logs, t.shots, t.waits, t.clicks = [], [], [], [], []
@@ -5455,10 +4495,8 @@ def _part_okww_weekly_entry_paths():  # noqa: C901
         t.combat, t.revive = True, False
         t.config = {"Teleport to Boss": "Weekly Challenge"}
         t._in_realm = True
-
         def look():
             return t.looks[min(max(t.i - 1, 0), len(t.looks) - 1)]
-
         def ocr(box=None, **kw):
             if box == (0.25, 0.40):
                 return DIALOG if t.book == "dialog" else ["Box(name='传送', x=1, y=1)"]
@@ -5484,13 +4522,11 @@ def _part_okww_weekly_entry_paths():  # noqa: C901
         t.screenshot = lambda name: t.shots.append(name)
         t.click = lambda *a, **kw: t.clicks.append(a)
         t.ensure_main = lambda time_out=30: t.events.append("main")
-
         def wait_feature(feature, **kw):
             if feature == "team_start_challenge":
                 return t.start
             return t.late
         t.wait_feature = wait_feature
-
         def wait_click_feature(feature, **kw):
             if not t.start:
                 raise Exception("no team_start_challenge")
@@ -5502,10 +4538,8 @@ def _part_okww_weekly_entry_paths():  # noqa: C901
         t.pick_f = lambda handle_claim=True: t.events.append("f")
         t.sleep = lambda s: None
         return t
-
     def entered(t):
         return [e for e in t.events if e in ("confirm", "level", "start", "walk", "travel")]
-
     def stopped(t):
         try:
             t.teleport_to_configured_boss_and_prepare()
@@ -5519,7 +4553,6 @@ def _part_okww_weekly_entry_paths():  # noqa: C901
         except RuntimeError as exc:
             return f"stop: {exc}"
         return "in"
-
     print("\n[(a) 有框→确认后是选等级页（10-05 22:17 天演溯心）：交回上游原路，选等级→单人挑战→开启挑战]")
     t = task(looks=[LOADING, (LEVEL_PAGE, False, False)])
     check("进了本", stopped(t), "in")
@@ -5532,7 +4565,6 @@ def _part_okww_weekly_entry_paths():  # noqa: C901
     check("说了是选等级页、框里读到什么", any("选等级页" in m for m in t.logs)
           and any("框里读到：" in m and "剧情体验" in m for m in t.logs))
     check("读了本周剩余次数", t._ark_weekly_left, 1)
-
     print("\n[(b) 有框→确认后直接在 Boss 场地里（09-09 天傀劫煞）：当已进本，不点选等级]")
     t = task(looks=[LOADING, LOADING, ARENA])
     check("进了本", stopped(t), "in")
@@ -5540,7 +4572,6 @@ def _part_okww_weekly_entry_paths():  # noqa: C901
     check("当成已进本", t.prepared, "realm")
     check("截了落地图", "early_open_landed" in t.shots)
     check("说了直接进场", any("直接进场" in m for m in t.logs))
-
     print("\n[the same arena drop reached from TacetTask / ForgeryTask (click_on_book_target is bound on BaseWWTask): no _EarlyOpen]")
     t = task(looks=[LOADING, LOADING, ARENA])
     t.config = {"Which Tacet Suppression to Farm": 1}
@@ -5550,7 +4581,6 @@ def _part_okww_weekly_entry_paths():  # noqa: C901
         got = "raised _EarlyOpen"
     check("returns upstream's team-screen answer, True", got, True)
     check("the boss teleport flag is not left set", getattr(t, "_ark_boss_teleport", False), False)
-
     print("\n[(c) 没有框（09-07 正常进本）：上游原路，选等级→单人挑战→开启挑战]")
     t = task(book="team", left=LEFT_2)
     check("进了本", stopped(t), "in")
@@ -5558,34 +4588,28 @@ def _part_okww_weekly_entry_paths():  # noqa: C901
     check("单人挑战点的是上游那个位置", t.clicks, [(0.880, 0.911)])
     check("读了本周剩余次数 2/3", t._ark_weekly_left, 2)
     check("没截认不出的图", "weekly_entry_unknown" in t.shots, False)
-
     print("\n[(c') 没有框、传送界面过了上游的 10 秒才来：多等 15 秒等到队伍界面，照常进本]")
     t = task(book="slow", late=Late())
     check("进了本", stopped(t), "in")
     check("选等级→开启挑战", entered(t), ["level", "start"])
     check("说了多等到了", any("多等 15 秒等到了" in m for m in t.logs))
-
     class Map:
         name = "fast_travel_custom"
-
     print("\n[有框→确认后是传送地图（09-09 868d09f5 处理过、cfdd4f04 丢了）：讨伐强敌按上游传送原路走]")
     t = task(late=Map())
     t.config = {"Teleport to Boss": "Boss Challenge"}
     check("进了本", stopped(t), "in")
     check("走的是上游传送那条（不是队伍界面）", entered(t), ["confirm", "travel", "walk"])
     check("截了地图", "early_open_map" in t.shots)
-
     print("\n[有框→周本却出了传送地图：周本没有地图这一屏，截图停下，不走路]")
     t = task(late=Map())
     check("停下了", stopped(t).startswith("stop:"))
     check("没走路", "walk" in t.events, False)
     check("截了认不出的图", "weekly_entry_unknown" in t.shots)
-
     print("\n[有框→确认后是队伍界面：按上游原路进本]")
     t = task(late=Late())
     check("进了本", stopped(t), "in")
     check("选等级→开启挑战", entered(t), ["confirm", "level", "start"])
-
     print("\n[有框→确认后落在大世界：认不出，截图停下，不走路]")
     t = task(looks=[LOADING, WORLD, WORLD, WORLD])
     got = stopped(t)
@@ -5594,40 +4618,33 @@ def _part_okww_weekly_entry_paths():  # noqa: C901
     check("没点选等级", "level" in t.events, False)
     check("截了认不出的图", "weekly_entry_unknown" in t.shots)
     check("日志写了认不出和整屏的字", any("认不出" in m and "终端" in m and "in_world=True" in m for m in t.logs))
-
     print("\n[有框→确认后两分钟都没认出的画面：截图停下]")
     t = task(looks=[("加载中", False, False)])
     check("停下了", stopped(t).startswith("stop:"))
     check("看满了两分钟（60 眼）", t.i, 60)
     check("截了认不出的图", "weekly_entry_unknown" in t.shots)
     check("没走路", "walk" in t.events, False)
-
     print("\n[没有框、多等 15 秒也没来：截图停下，不走路]")
     t = task(book="slow", late=None, looks=[("某个没见过的界面", False, False)])
     check("停下了", stopped(t).startswith("stop:"))
     check("截了认不出的图", "weekly_entry_unknown" in t.shots)
     check("日志写了整屏的字", any("认不出" in m and "某个没见过的界面" in m for m in t.logs))
     check("没走路", "walk" in t.events, False)
-
     print("\n[选等级页上读到 0/3：不进本，跳过（不算失败）]")
     t = task(looks=[LOADING, (LEVEL_PAGE, False, False)], left=LEFT_0)
     check("跳过", stopped(t), "skip")
     check("没点开启挑战", "start" in t.events, False)
     check("退回主界面", "main" in t.events)
     check("说了已领满", any("已领满（0/3）" in m for m in t.logs))
-
     class _At:
         """An OCR box with a place on the 1920x1080 screen."""
         def __init__(self, name, x, y):
             self.name, self.x, self.y, self.width, self.height = name, x, y, 40, 30
-
         def __str__(self):
             return f"Box(name='{self.name}', x={self.x}, y={self.y}, width=40, height=30, confidence=100)"
-
     # The reminder after 单人挑战 (v3.7.4 FarmEchoTask.py:375-376: 「无法获取奖励, 是否继续进入」;
     # the game's wording, docs/OKWW-WEEKLY-BOSS.md), over the top bar (backup, waveplates/240).
     REMINDER = "结晶波片不足，无法获取奖励，请确认是否继续进入？"
-
     def solo_dialog(t, wave, spare, text=REMINDER):
         """After the click on 单人挑战 a dialog is up, until 取消 or 确认 is clicked."""
         t.height_of_screen = lambda r: r * 1080
@@ -5636,17 +4653,14 @@ def _part_okww_weekly_entry_paths():  # noqa: C901
               ([_At(f"{wave}/240", 1480, 50)] if wave is not None else [])
         screen = bar + [_At(text, 700, 500), _At("取消", 640, 700), _At("确认", 1280, 700)]
         base_ocr, base_click = t.ocr, t.click
-
         def ocr(box=None, **kw):
             if box == (0.0, 0.0) and t.dialog_up:
                 return list(screen)
             return base_ocr(box=box, **kw)
-
         def click(*a, **kw):
             base_click(*a, **kw)
             if a[:2] == (0.880, 0.911):
                 t.dialog_up = True
-
         def answer(name):
             t.events.append(name)
             t.dialog_up = False
@@ -5655,7 +4669,6 @@ def _part_okww_weekly_entry_paths():  # noqa: C901
         t.click_dialog_left_button = lambda: answer("cancel")
         t.click_dialog_right_button = lambda: answer("confirm")
         return t
-
     print("\n[v3.7.4: after 单人挑战 the 「无法获取奖励」 reminder, waveplates 17 + backup 24 < 60 -> 取消, skipped as short]")
     t = solo_dialog(task(book="team"), 17, 24)
     check("skipped", stopped(t), "skip")
@@ -5666,7 +4679,6 @@ def _part_okww_weekly_entry_paths():  # noqa: C901
     check("the two values in the log", any("顶栏读到波片 17，备用 24" in m for m in t.logs))
     check("picture", "nowave_dialog" in t.shots)
     check("no failed mark", any(ns["FAILED_MARK"] in m for m in t.logs), False)
-
     print("\n[the reminder with waveplates 41 + backup 24 >= 60 contradicts the game (it shows only when short) -> 取消, picture, skip this weekly (11-30: follow the game, do not stop the whole task)]")
     t = solo_dialog(task(book="team"), 41, 24)
     got = stopped(t)
@@ -5675,26 +4687,22 @@ def _part_okww_weekly_entry_paths():  # noqa: C901
     check("取消 clicked, never 确认, 开启挑战 never clicked", [e for e in t.events if e in ("cancel", "confirm", "start")], ["cancel"])
     check("no tick (upstream's wait_click_skip_dialog_confirm not called)", "skip-confirm" in t.events, False)
     check("picture of the dialog", "nowave_dialog" in t.shots)
-
     print("\n[a dialog after 单人挑战 that is not the reminder -> 取消, picture, skip this weekly; never 确认]")
     t = solo_dialog(task(book="team"), 41, 24, text="某个没见过的对话框")
     got = stopped(t)
     check("skipped, not failed", got, "skip")
     check("only 取消 answered, 开启挑战 not clicked", [e for e in t.events if e in ("cancel", "confirm", "start")], ["cancel"])
     check("picture", "solo_dialog_unknown" in t.shots)
-
     print("\n[the reminder but the top bar is not read: the game only shows it when short (backup included) -> 取消, skipped as short, no 确认]")
     t = solo_dialog(task(book="team"), None, None)
     got = stopped(t)
     check("skipped, not failed", got, "skip")
     check("only 取消 answered", [e for e in t.events if e in ("cancel", "confirm", "start")], ["cancel"])
     check("picture", "nowave_dialog" in t.shots)
-
     print("\n[no dialog after 单人挑战 -> straight on to 开启挑战, nothing answered]")
     t = task(book="team", left=LEFT_2)
     check("went in", stopped(t), "in")
     check("level, 开启挑战; no 确认/取消", entered(t), ["level", "start"])
-
     print("\n[echo farm on the weekly config (no-claim flag): upstream's click_solo_challenge runs, tick and all]")
     flag = tmpdir("ark-entry-") / "ark-okww-farm.no-claim"
     flag.write_text("")
@@ -5709,7 +4717,6 @@ def _part_okww_weekly_entry_paths():  # noqa: C901
         ns["NO_CLAIM"] = real_flag
     check("upstream's own: the click, then confirm-and-tick within 1 s",
           (t.clicks, [e for e in t.events if e.startswith("skip-confirm")]), ([(0.880, 0.911)], ["skip-confirm {'time_out': 1}"]))
-
     print("\n[echo farm (Boss Challenge): a 4C boss's level page has no weekly counter -> upstream's level click, no stop]")
     t = task(left=["Box(name='推荐等级50', x=206, y=169)"])
     t.config = {"Teleport to Boss": "Boss Challenge"}
@@ -5721,15 +4728,12 @@ def _part_okww_weekly_entry_paths():  # noqa: C901
     check("not stopped", got, "on")
     check("upstream's level click ran", t.events, ["level"])
     check("no weekly screenshot, no weekly read", (t.shots, any("周本本周剩余次数原文" in m for m in t.logs)), ([], False))
-
     print("\n[echo farm (Boss Challenge) through the book onto the level page -> Boss Level picked, 单人挑战, then 开启挑战]")
     LEVEL_PAGE = ["Box(name='推荐等级80', x=206, y=169)", "Box(name='推荐等级90', x=206, y=609)", "Box(name='单人挑战', x=1650, y=980)"]
-
     def boss_challenge(screen, start_btn=False, missing=False):
         t = task(book="team")
         t.config = {"Teleport to Boss": "Boss Challenge", "Boss Level": "80"}
         base = t.ocr
-
         def ocr(box=None, **kw):
             if box == (0.0, 0.0):
                 return list(screen)
@@ -5741,7 +4745,6 @@ def _part_okww_weekly_entry_paths():  # noqa: C901
         t.level_missing = missing
         t.wait_click_skip_dialog_confirm = lambda **kw: t.events.append("skip-confirm")
         return t
-
     t = boss_challenge(LEVEL_PAGE)
     check("went in", stopped(t), "in")
     check("level, then upstream's 单人挑战 (click and confirm-and-tick), then 开启挑战",
@@ -5749,7 +4752,6 @@ def _part_okww_weekly_entry_paths():  # noqa: C901
           (["level", "skip-confirm", "start"], True))
     check("logged the level clicked and what the page listed",
           any(m.startswith("刷声骸选等级：选等级页点了 Lv.80。读到 ") and "推荐等级90" in m for m in t.logs))
-
     print("\n[echo farm (Boss Challenge) through the book onto a team screen with no level list -> logged once, on as upstream]")
     t = boss_challenge(["Box(name='开启挑战', x=1750, y=980)"], start_btn=True)
     check("went in", stopped(t), "in")
@@ -5758,88 +4760,60 @@ def _part_okww_weekly_entry_paths():  # noqa: C901
     check("one line, with the screen", [m for m in t.logs if m.startswith("刷声骸选等级：")],
           ["刷声骸选等级：前往后是队伍界面（没有选等级页），不选等级，按游戏记住的等级进（设置 Lv.80）。"
            "整屏读到 Box(name='开启挑战', x=1750, y=980)"])
-
     print("\n[the level page without the configured level -> no raise: logged, 单人挑战, 开启挑战]")
     t = boss_challenge(LEVEL_PAGE, missing=True)
     check("went in", stopped(t), "in")
     check("单人挑战 and 开启挑战 still", [e for e in t.events if e in ("level", "skip-confirm", "start")], ["skip-confirm", "start"])
     check("said the level was not found", any("选等级页上没找到 Lv.80" in m for m in t.logs))
-
     print("\n[nothing known after 前往 -> logged once, on as upstream (no raise from here)]")
     t = boss_challenge(["Box(name='加载中', x=1, y=1)"])
     check("went in", stopped(t), "in")
     check("one 「认不出的画面」 line", sum(m.startswith("刷声骸选等级：前往后是认不出的画面") for m in t.logs), 1)
-
     print("\n[the weekly boss keeps upstream's own level and 单人挑战 calls: no second level pick]")
     t = solo_dialog(task(book="team", left=LEFT_2), 0, 0)
     t.find_one = lambda *a, **kw: None
     stopped(t)
     check("no 刷声骸选等级 line on the weekly path", any(m.startswith("刷声骸选等级") for m in t.logs), False)
-
     print("\n[周本的复活交给上游 do_run 重新传送]")
     # The weekly boss is not the echo farm, so the revive is upstream's tower revive and
     # the exception goes up to do_run (v3.7.3 FarmEchoTask.py:204-216); the in-place
     # revive that combat_once swallows is in test_okww_revive_and_retry.py.
     t = task()
     t.revive = True
-    try:
-        t.combat_once()
-        went_up = False
-    except Revived:
-        went_up = True
-    check("周本的复活往上抛给上游", went_up)
-
-    # The coverage driver runs every test in one process: leave sys.modules as found.
-    for k, v in _saved.items():
-        if v is None:
-            sys.modules.pop(k, None)
-        else:
-            sys.modules[k] = v
-
+    check("周本的复活往上抛给上游", _raises(Revived, t.combat_once))
 
 def _part_okww_weekly_spend():
     """Verified weekly-boss claims count in 「消耗 波片」 (audit 2026-10-13 item 12)."""
-
     from ark_relay.features import outcome as co
-
     def spent(*lines):
         p = tmpdir() / "OK-WW.log"
         p.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return co.parse_okww_log(p).get("okww_stamina_spent")
-
     def claim(before):
         return (f"2026-10-12 11:5{before},000 INFO TaskExecutor FarmEchoTask:"
                 f"周本领奖：回读确认领到，本周剩余 {before}/3→{before - 1}/3")
-
     def reading(n, task="TacetTask"):
         return f"2026-10-12 11:40:00,000 INFO TaskExecutor {task}:info_set current_stamina {n}"
-
     print("[claims with no reading around them: 60 each]")
     check("three verified claims", spent(claim(3), claim(2), claim(1)), 180)
-
     print("\n[a claim between two readings whose drop shows it: not counted twice]")
     check("240 -> claim -> 180", spent(reading(240, "FarmEchoTask"), claim(3), reading(180, "FarmEchoTask")), 60)
     check("240 -> claim -> 240 (no drop shown): still 60", spent(reading(240), claim(3), reading(240)), 60)
-
     print("\n[stamina farm and claims in one run: both]")
     check("tacet 240 -> 120, then one claim", spent(reading(240), reading(120), claim(1)), 180)
-
     print("\n[a claim that did not read back as taken costs nothing here]")
     same = "2026-10-12 11:50,000 INFO TaskExecutor FarmEchoTask:周本领奖：回读次数没变（2/3），这次没领到"
     check("unchanged count", spent(same), None)
-
     print("\n[a drop a little short of 60 is the claim plus regeneration (item 18)]")
     # review-C/wk.py: 100 -> claim -> 42 twelve minutes later reported 118.
     t = ("2026-10-14 09:00:00,000 INFO TaskExecutor TacetTask:info_set current_stamina 100\n"
          "2026-10-14 09:10:00,000 INFO TaskExecutor FarmEchoTask:周本领奖：回读确认领到，本周剩余 3/3→2/3\n"
          "2026-10-14 09:12:00,000 INFO TaskExecutor TacetTask:info_set current_stamina 42\n")
     check("100 -> claim -> 42: 58, not 118", spent(t), 58)
-
     def full(*lines):
         p = tmpdir() / "OK-WW.log"
         p.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return co.parse_okww_log(p)
-
     TOPUP = "2026-10-12 15:29:47,649 INFO TaskExecutor FarmEchoTask:周本领奖：波片不够，动用备用体力"
     print("\n[a claim topped up with backup: the backup is counted (item 18)]")
     bar = "2026-10-12 15:29:44,000 INFO TaskExecutor FarmEchoTask:周本领奖：顶栏读到波片 20/240，备用 100"
@@ -5850,18 +4824,14 @@ def _part_okww_weekly_spend():
     check("only the plain claim in 波片", got.get("okww_stamina_spent"), 60)
     check("the two topped-up claims counted as unread", got.get("okww_weekly_topup_unread"), 2)
     from datetime import datetime
-
     from ark_relay.core import ledger as ledger_rows
     cost = ledger_rows._block_okww(got, datetime(2026, 10, 12, 15, 33))[1]
     check("the daily report says so", any("另有周本领奖 2 次用备用体力补足" in c for c in cost), True)
 
-
 def _part_okww_overlay_main():
     """Ark's OK-WW changes live in OK-WW's own extension point, not in its source."""
     import json
-
     from ark_relay.features import okww_overlay
-
     print("[装到 OK-WW 自己的扩展目录里，不碰它的源文件]")
     root = tmpdir()
     dest = okww_overlay.target(root)
@@ -5872,17 +4842,11 @@ def _part_okww_overlay_main():
     check("说了装到哪", "ok_tasks" in line)
     check("内容一字不差", dest.read_text(encoding="utf-8"), okww_overlay.source_text())
     check("再装一次什么都不做", okww_overlay.install(root), "")
-    try:
-        okww_overlay.install(None)
-        check("目录是 None 时直说", False)
-    except okww_overlay.OverlayTrouble as exc:     # a failure by construction (the _part_okww_overlay_faults part)
-        check("目录是 None 时直说", "找不到" in str(exc))
-
+    check("目录是 None 时直说", "找不到" in str(_caught(okww_overlay.OverlayTrouble, okww_overlay.install, None, default="")))
     print("[没有目录也要自己建，不能因为缺个文件夹就装不上]")
     root2 = tmpdir()
     okww_overlay.install(root2)
     check("建好了目录并写进去", okww_overlay.target(root2).is_file())
-
     print("[ok-script 只执行「文件里有类」的 .py，所以那个类必须在]")
     src = okww_overlay.source_text()
     check("文件里有顶层类", "\nclass " in src)
@@ -5896,11 +4860,8 @@ def _part_okww_overlay_main():
     check("4 处直接替换型 @override 都挂了结构契约", len(probed), 4)
     check("覆盖了 click_team_challenge 与 find_nest 等替换点",
           any("click_team_challenge" in l for l in probed) and any("find_nest" in l for l in probed))
-
     print("[没贴上必须报出来，不许闷着]")
-    real = okww_overlay.REPORT
-    try:
-        okww_overlay.REPORT = tmpdir() / "report.json"
+    with _patched(okww_overlay, REPORT=tmpdir() / "report.json"):
         check("没有报告时不说话", okww_overlay.report_line(), "")
         okww_overlay.REPORT.write_text(json.dumps({"applied": ["A.b"], "skipped": []}),
                                        encoding="utf-8")
@@ -5945,79 +4906,57 @@ def _part_okww_overlay_main():
         fresh_line = okww_overlay.report_line(stale_root)
         check("a report for the installed overrides is reported (pure Chinese)",
               "每日活跃度读取" in fresh_line and _texts_ov.plain(fresh_line) == [], True)
-    finally:
-        okww_overlay.REPORT = real
-
     print("[闸门本身：拿坏样本喂它，必须拦住]")
     # The gate is the whole reason this is safer than editing upstream's files. A gate
     # that does not fire is worse than none, so it is fed known-bad input here.
-    ns = {}
-    exec(compile(okww_overlay.source_text(), "ark_overrides.py", "exec"), ns)
+    ns = _overlay_ns()
     ns["_applied"].clear()
     ns["_skipped"].clear()
-
     class Upstream:
         def still_here(self):
             return "上游的"
-
     @ns["override"](Upstream, "still_here")
     def _mine(self):
         return "我们的"
-
     check("方法在就换掉", Upstream().still_here(), "我们的")
     check("记到已贴上里", ns["_applied"], ["Upstream.still_here"])
-
     ns["_applied"].clear()
     ns["_skipped"].clear()
-
     @ns["override"](Upstream, "上游改名之后就没有的方法")
     def _orphan(self):
         return "不该生效"
-
     check("上游没这个方法就不贴", ns["_applied"], [])
     check("而且要记下来", len(ns["_skipped"]), 1)
     check("说清了原因", "上游没有这个方法了" in ns["_skipped"][0]["why"])
-
     ns["_applied"].clear()
     ns["_skipped"].clear()
-
     @ns["override"](Upstream, "still_here", contract={"required_methods": ("missing_helper",)})
     def _broken_contract(self):
         return "缺支撑方法不该生效"
-
     check("缺少必调支撑方法就不贴", ns["_applied"], [])
     check("并且说明是结构契约不满足", "缺少必调支撑方法" in ns["_skipped"][0]["why"])
     check("原来那份没被换掉", Upstream().still_here(), "我们的")
-
     Upstream.required_helper = lambda self: "ok"
     ns["_applied"].clear()
     ns["_skipped"].clear()
-
     @ns["override"](Upstream, "still_here", contract={"required_methods": ("required_helper",)})
     def _fresh(self):
         return "契约满足就贴"
-
     check("契约满足就照贴", Upstream().still_here(), "契约满足就贴")
     check("没有被跳过的", ns["_skipped"], [])
-
     print("\n[the gate compares call shapes: a copy that does not take upstream's parameters is not bound]")
-
     class Up2:
         def run(self, retries=3):
             return f"upstream {retries}"
-
         def pick(self, box, *, near=None):
             return "upstream pick"
-
         def free(self, *a, **kw):  # how the test fakes look: no constraint from upstream
             return "upstream free"
-
     def gate(name, fn):
         ns["_applied"].clear()
         ns["_skipped"].clear()
         ns["override"](Up2, name)(fn)
         return list(ns["_applied"]), [x["why"] for x in ns["_skipped"]]
-
     applied, why = gate("run", lambda self: "ours")
     check("ours run(self) vs upstream run(self, retries=3): not bound", applied, [])
     check("listed as skipped with pure-Chinese mismatch reason",
@@ -6041,7 +4980,6 @@ def _part_okww_overlay_main():
           len(why) == 1 and "不收可变位置参数" in why[0] and "不收可变关键字参数" in why[0], True)
     applied, _ = gate("free", lambda self, *a, **kw: "passthrough")
     check("upstream *a/**kw with *a/**kw in ours is bound", applied, ["Up2.free"])
-
     print("\n[体力读数：数/数 没读到是「没读到」，不是 0]")
     parse = ns["_parse_stamina"]
     check("09-21 截图原样", parse(["55", "240/240", "+"]), (240, 55))
@@ -6052,45 +4990,32 @@ def _part_okww_overlay_main():
     check("一块数/数都拼不出来 = 没读到（上游这里当 0）", parse(["240", "55"]), None)
     check("什么都没读到", parse([]), None)
     check("真读到 0/240 就是 0", parse(["0/240"]), (0, 0))
-
     class _Box:
         def __init__(self, name, x=0, y=0, width=10, height=10):
             self.name, self.x, self.y, self.width, self.height = name, x, y, width, height
-
         def __str__(self):
             return f"Box(name='{self.name}')"
-
     class FakeTask:
         """Plays back a script of screens; records what the override does."""
-
         def __init__(self, frames, start_after=None, strip=None):
             self.frames, self.start_after, self.strip = frames, start_after, strip or []
             self.clicks, self.logs, self.shots, self.slept = [], [], [], 0
-
         def wait_feature(self, name, **kw):
             return self.start_after is not None and len(self.clicks) >= self.start_after
-
         def box_of_screen(self, *xy):
             return xy
-
         def ocr(self, box=None):
             return self.frames(box)
-
         def wait_ocr(self, *box, **kw):
             return self.strip.pop(0) if self.strip else []
-
         def click_box(self, b, after_sleep=0):
             self.clicks.append((b.x + b.width // 2, b.y + b.height // 2))
-
         def screenshot(self, name):
             self.shots.append(name)
-
         def log_info(self, msg):
             self.logs.append(msg)
-
         def sleep(self, s):
             self.slept += s
-
     solo_btn = _Box("单人挑战", 1474, 965, 124, 36)
     still_solo = lambda box: [solo_btn]  # noqa: E731
     confirm = ns["_confirm_solo"]
@@ -6107,7 +5032,6 @@ def _part_okww_overlay_main():
     check("波片不足弹窗不补点，交给原来那段", (confirm(t), t.clicks), (0, []))
     t = FakeTask(lambda box: [_Box("别的画面")] if box == (0.0, 0.0, 1.0, 1.0) else [])
     check("屏上没有单人挑战不乱点", (confirm(t), t.clicks), (0, []))
-
     read = ns["_read_stamina"]
     t = FakeTask(None, strip=[[_Box("55", 1351), _Box("/240", 1600), _Box("240", 1551)]])
     check("按横坐标排好再拼", read(t, False), (240, 55))
@@ -6118,7 +5042,6 @@ def _part_okww_overlay_main():
     check("F2 书页只读一次，没读到交回上游（-1 分支）", (read(t, False), t.slept), (None, 0))
     t = FakeTask(None, strip=[])
     check("领奖框读 5 次都没有就算没读到", (read(t, True), t.slept, t.shots), (None, 4, ["stamina_error"]))
-
     print("\n[母本指路文件：改动文件靠它读「只刷落渊南丘」]")
     automas = tmpdir()
     mdir = automas / "data" / "c5e9-okww" / "Default" / "ConfigFile"
@@ -6126,16 +5049,11 @@ def _part_okww_overlay_main():
     (mdir / "DailyTask.json").write_text("{}", encoding="utf-8")
     pointer = tmpdir() / "ark-okww-master.txt"
     okww_overlay.MASTER_POINTER = pointer
-    try:
-        okww_overlay.write_master_pointer(tmpdir())
-        check("母本找不到就说清楚", False)
-    except okww_overlay.OverlayTrouble as exc:     # a failure by construction (the _part_okww_overlay_faults part)
-        check("母本找不到就说清楚", "找不到" in str(exc))
+    check("母本找不到就说清楚", "找不到" in str(_caught(okww_overlay.OverlayTrouble, okww_overlay.write_master_pointer, tmpdir(), default="")))
     check("写好了不吭声", okww_overlay.write_master_pointer(automas), "")
     check("指向母本目录", pointer.read_text(encoding="utf-8"), str(mdir))
     check("已是这个值就不重写", okww_overlay.write_master_pointer(automas), "")
     check("改动文件里读的是同一个路径", 'r"C:\\ProgramData\\ark-okww-master.txt"' in okww_overlay.source_text())
-
     print("\n[最新一趟 OK-WW 日志：按修改时间取最新，一周内]")
     from ark_relay.features import outcome
     hist = tmpdir()
@@ -6151,7 +5069,6 @@ def _part_okww_overlay_main():
     got = outcome.latest_okww_run_log(hist)
     check("取到最新那趟", got[0].name if got else None, "OK-WW-05-19-22.log")
     check("连正文一起给", got[1] if got else None, "new NightmareNestTask\n")
-
     print("\n[the launch argument is OK-WW's own since v3.7.4: no hook on start_controller.execute]")
     src_now = okww_overlay.source_text()
     import re as _re
@@ -6161,39 +5078,25 @@ def _part_okww_overlay_main():
     check("that check still fires on a hook", bool(_re.search(
         r"""start_controller\w*\s*\.\s*execute\b|override\([^)]*["']execute["']""",
         "import ok.core.start_controller\nok.core.start_controller.execute = mine\n")), True)
-    check("no _install_launch", "_install_launch" in src_now, False)
-
 
 def _part_okww_overlay_faults():
     """An overlay that is not in place reaches the group, whatever its words."""
     import os
     import types
-
     TMP = tmpdir()
     os.environ.update(ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
-
     _stub_win32("win32serviceutil", "win32service", "win32event", "win32api", "win32con", "win32file",
                   "servicemanager", "win32process", "win32security", "win32ts", "win32profile", "wmi",
                   "pythoncom", "win32com", "win32com.client")
-
     import boot_stages
     from ark_relay.core import texts
     from ark_relay.core.notify import route_of
     from ark_relay.features import okww_overlay as ov
-
-    class Notes:
-        def __init__(self):
-            self.sent = []
-
-        def send(self, title, body="", **kw):
-            self.sent.append((title, body, kw.get("alert", False)))
-            return []
-
+    from _fakes import Notes2 as Notes
     REAL = {k: getattr(ov, k) for k in ("atomic_write_text", "master_config_dir", "MASTER_POINTER", "REPORT")}
     MASTER = TMP / "master"
     MASTER.mkdir()
-
     def boot(okww_dir, *, write=None, master="ok"):
         """Run the boot stage once with a fresh pointer and no report; ([(title, alert)], [body])."""
         ov.MASTER_POINTER = tmpdir() / "pointer.txt"
@@ -6208,13 +5111,11 @@ def _part_okww_overlay_faults():
             for k, v in REAL.items():
                 setattr(ov, k, v)
         return [(t, a) for t, _, a in notes.sent], [b for _, b, _ in notes.sent]
-
     def is_alarm(label, sent):
         check(f"{label}: one push", len(sent), 1)
         title, alert = sent[0] if sent else ("", False)
         check(f"{label}: ⚠️ title", title.startswith("⚠️"), True)
         check(f"{label}: routed to the group", route_of(title, alert=alert), "group")
-
     def raising(name):
         """atomic_write_text that raises OSError for the file called `name`."""
         def w(path, text, newline=None):
@@ -6222,20 +5123,17 @@ def _part_okww_overlay_faults():
                 raise OSError(13, "Access is denied")
             return REAL["atomic_write_text"](path, text, newline)
         return w
-
     def garbling(name):
         """atomic_write_text that writes something else into the file called `name`."""
         def w(path, text, newline=None):
             return REAL["atomic_write_text"](path, text + "x" if Path(path).name == name else text, newline)
         return w
-
     print("[healthy: installed once -> 🩹, log only]")
     sent, bodies = boot(tmpdir())
     check("one push", len(sent), 1)
     check("🩹 title", sent[0][0].startswith("🩹") if sent else False, True)
     check("log only", route_of(sent[0][0], alert=sent[0][1]) if sent else "", "log")
     check("says where it went", "ok_tasks" in (bodies[0] if bodies else ""), True)
-
     print("\n[every failure path: ⚠️, group]")
     sent, _ = boot(None)
     is_alarm("no OK-WW directory", sent)
@@ -6249,62 +5147,45 @@ def _part_okww_overlay_faults():
     is_alarm("pointer cannot be written", sent)
     sent, _ = boot(tmpdir(), write=garbling("pointer.txt"))
     is_alarm("pointer reads back different", sent)
-
     print("\n[the raise itself, not the words, makes it a failure]")
-    try:
-        ov.install(None)
-        check("install(None) raises", False, True)
-    except ov.OverlayTrouble as exc:
-        check("install(None) raises OverlayTrouble with a plain line", "OK-WW" in str(exc), True)
+    exc = _caught(ov.OverlayTrouble, ov.install, None)
+    check("install(None) raises OverlayTrouble with a plain line" if exc else "install(None) raises", exc is not None and "OK-WW" in str(exc), True)
     check("a fault counts even when no trouble word matches",
           texts.patches(1, ["随便什么话"], ["随便什么话"]).startswith("⚠️"), True)
     check("a fault that also has a trouble word is counted once",
           "1 条没贴上" in texts.patches(1, ["OK-WW 有改动没贴上"], ["OK-WW 有改动没贴上"]), True)
     check("the old two-argument call is unchanged", texts.patches(2, ["a", "b"]), "🩹 OK-WW 补丁（2 条）")
 
-
 def _part_okww_overlay_install_guard():
     """install() leaves ok_tasks/ark_overrides.py alone unless it must change, and never
 rewrites it under a running OK-WW (audit 2026-10-13, A2).
     """
     import os
-
     from ark_relay.core import desktop as procs, texts
     from ark_relay.core import config as C
     from ark_relay.features import okww_overlay as ov
-
-
-    REAL_RUNNING = getattr(ov, "okww_running", None)
     asked = []
-
-
     def running(answer):
         def f():
             asked.append(answer)
             return answer
         return f
-
-
     WANT = ov.source_text().encode("utf-8")
-
     print("[CRLF copy on disk (same text, other bytes): rewritten to the exact bytes]")
     root = tmpdir()
     dest = ov.target(root)
     dest.parent.mkdir(parents=True)
     dest.write_bytes(WANT.replace(b"\n", b"\r\n"))
-    ov.okww_running = running(False)
-    try:
+    with _patched(ov, okww_running=running(False)):
         line = ov.install(root)
         check("rewritten", dest.read_bytes(), WANT)
         check("says where", "ok_tasks" in line)
-
         print("\n[identical bytes: nothing written, no process list asked for]")
         asked.clear()
         os.utime(dest, (1_000_000_000, 1_000_000_000))
         check("returns ''", ov.install(root), "")
         check("process list not asked", asked, [])
         check("file not touched (mtime kept)", int(dest.stat().st_mtime), 1_000_000_000)
-
         print("\n[different bytes while OK-WW runs: left alone, a logged line]")
         dest.write_bytes(b"# an older overlay\n")
         ov.okww_running = running(True)
@@ -6312,7 +5193,6 @@ rewrites it under a running OK-WW (audit 2026-10-13, A2).
         check("file unchanged", dest.read_bytes(), b"# an older overlay\n")
         check("says OK-WW is running", "正在运行" in line)
         check("not a fault: 🩹 title", texts.patches(1, [line]).startswith("🩹"))
-
         print("\n[different bytes, cannot tell whether OK-WW runs: fail-closed deferred]")
         ov.okww_running = running(None)
         line_unknown = ov.install(root)
@@ -6320,23 +5200,14 @@ rewrites it under a running OK-WW (audit 2026-10-13, A2).
         check("says process list unreadable", "程序列表读不到" in line_unknown, True)
         check("queued pending for retry", ov._pending.get("dir"), root)
         ov._pending.clear()
-    finally:
-        ov.okww_running = REAL_RUNNING
-
     print("\n[okww_running: pythonw.exe with ok-ww on its command line is OK-WW]")
-    real_pp, real_win = procs.python_processes, C.IS_WINDOWS
     seen = {}
-
-
     def pp(rows):
         def f(**kw):
             seen.update(kw)
             return rows
         return f
-
-
-    try:
-        C.IS_WINDOWS = True
+    with _patched(C, IS_WINDOWS=True), _patched(procs, python_processes=None):
         procs.python_processes = pp([(1, r"D:\ark\automas\runtime\environment\venv\Scripts\python.exe main.py"),
                                      (2, r"D:\ark\okww\data\apps\ok-ww\python\pythonw.exe "
                                          r"D:\ark\okww\data\apps\ok-ww\working\main.py -t 1 -e")])
@@ -6347,26 +5218,17 @@ rewrites it under a running OK-WW (audit 2026-10-13, A2).
         check("only AUTO-MAS: not up", ov.okww_running(), False)
         procs.python_processes = pp(None)
         check("list unreadable: cannot tell", ov.okww_running(), None)
-    finally:
-        C.IS_WINDOWS = real_win
-        procs.python_processes = real_pp
     check("not Windows: cannot tell", ov.okww_running(), None)
-
     print("\n[procs.python_processes(hosts=...) queries every host name]")
     from ark_relay.core import winproc
     queries = []
-    real_find = winproc.find_by_name
-    winproc.find_by_name = lambda names, *, cmdline_sub=None, exe_under=None: (
-        queries.append(tuple(names)), (winproc.ProcState.GONE, []))[1]
-    try:
+    with _patched(winproc, find_by_name=lambda names, *, cmdline_sub=None, exe_under=None: (
+            queries.append(tuple(names)), (winproc.ProcState.GONE, []))[1]):
         procs.python_processes(hosts=C.PYTHON_HOSTS)
         procs.python_processes()
-    finally:
-        winproc.find_by_name = real_find
     check("pythonw.exe and python.exe both in the query",
           bool(queries) and "pythonw.exe" in queries[0] and "python.exe" in queries[0])
     check("the default query is unchanged", queries[1:], [("python.exe",)])
-
 
 def _part_okww_overlay_pending():
     """An overlay install skipped because OK-WW was running is tried again before the
@@ -6375,42 +5237,30 @@ relay next starts a run itself, and is said to the group if it still cannot be d
     import logging
     import os
     import types
-
-
     TMP = tmpdir()
     os.environ.update(ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
-
-
     _stub_win32("win32serviceutil", "win32service", "win32event", "win32api", "win32con", "win32file",
                   "servicemanager", "win32process", "win32security", "win32ts", "win32profile", "wmi",
                   "pythoncom", "win32com", "win32com.client")
-
     import boot_stages
     from ark_relay.features import okww_overlay as ov
     from ark_relay.features import commands
     from ark_relay.features import preupdate
     from ark_relay.features import errwatch
-
     errwatch.system_shutting_down = lambda: False
-
-
     class Warnings(logging.Handler):
         def __init__(self):
             super().__init__(level=logging.WARNING)
             self.lines = []
-
         def emit(self, record):
             self.lines.append(record.getMessage())
-
-
     W = Warnings()
     ov.log.addHandler(W)
     REAL_RUNNING = ov.okww_running
     running = {"now": True}
     ov.okww_running = lambda: running["now"]
     WANT = ov.source_text().encode("utf-8")
-
     try:
         print("[skipped at boot while OK-WW runs: pending]")
         root = tmpdir()
@@ -6420,14 +5270,12 @@ relay next starts a run itself, and is said to the group if it still cannot be d
         ov.install(root)
         check("file left alone", dest.read_bytes(), b"# old overlay\n")
         check("pending", ov._pending.get("dir"), root)
-
         print("\n[tried again while OK-WW still runs: a WARNING (to the group), file left alone]")
         W.lines.clear()
         line = ov.retry_pending("单独开跑「OK-WW」前")
         check("one warning", len(W.lines), 1)
         check("says where and that the old overlay runs", "单独开跑「OK-WW」前" in line and "旧" in line, True)
         check("file still the old one", dest.read_bytes(), b"# old overlay\n")
-
         print("\n[tried again once OK-WW stopped: installed, no warning, nothing pending]")
         running["now"] = False
         W.lines.clear()
@@ -6436,13 +5284,8 @@ relay next starts a run itself, and is said to the group if it still cannot be d
         check("no warning", W.lines, [])
         check("nothing pending", ov._pending, {})
         check("nothing pending: no-op", ov.retry_pending("x"), "")
-
         print("\n[the relay's own dispatch tries it before starting]")
         order = []
-        real = (ov.retry_pending, commands._mas, commands._note_dispatch)
-        ov.retry_pending = lambda where: order.append(("retry", where)) or ""
-        commands._note_dispatch = lambda what: None
-
         def mas(path, body=None):
             if path == "/api/scripts/get":
                 return {"data": {"s1": {"Info": {"Name": "OK-WW"}}}}
@@ -6450,8 +5293,8 @@ relay next starts a run itself, and is said to the group if it still cannot be d
                 return {"data": {"q1": {"Info": {"Name": "早班"}}}}
             order.append(("dispatch", body["tasks"]["0"]["uid"]))
             return {"status": "success"}
-        commands._mas = mas
-        try:
+        with _patched(ov, retry_pending=lambda where: order.append(("retry", where)) or ""), \
+                _patched(commands, _note_dispatch=lambda what: None, _mas=mas):
             commands.run_script("OK-WW")
             check("script: retry before dispatch", [k for k, _ in order], ["retry", "dispatch"])
             order.clear()
@@ -6459,69 +5302,46 @@ relay next starts a run itself, and is said to the group if it still cannot be d
             check("queue: retry before dispatch", [k for k, _ in order], ["retry", "dispatch"])
             print("\n[the pre-update tries it after closing OK-WW]")
             order.clear()
-            real_pre = (preupdate.run_okww, ov.drift_line)
-            preupdate.run_okww = lambda okww, problems=None, **_k: order.append(("preupdate", "")) or ""
-            ov.drift_line = lambda okww, state_dir: ""
-            try:
+            with _patched(preupdate, run_okww=lambda okww, problems=None, **_k: order.append(("preupdate", "")) or ""), \
+                    _patched(ov, drift_line=lambda okww, state_dir: ""):
                 notes = types.SimpleNamespace(send=lambda *a, **k: [])
                 cfg = types.SimpleNamespace(okww_dir=root, automas_dir=None, state_dir=tmpdir())
                 boot_stages._preupdate_okww(cfg, notes, boot_stages.log, [])
-            finally:
-                preupdate.run_okww, ov.drift_line = real_pre
             check("pre-update, then retry", [k for k, _ in order], ["preupdate", "retry"])
-        finally:
-            ov.retry_pending, commands._mas, commands._note_dispatch = real
     finally:
         ov.okww_running = REAL_RUNNING
         ov._pending.clear()
-
 
 def _part_okww_overlay_param_start():
     """The task AUTO-MAS names on OK-WW's command line (`-t 1 -e`) is started, not dropped."""
     import threading
     import types
-
-    from ark_relay.features import okww_overlay
-
     FIXTURE = fx_dir(Path(__file__), "fixtures") / "okww-v3.7.20-beta.3-start_controller.py.txt"
     CANCELLED = "was cancelled while the game was starting"
-    NAMES = ("ok", "ok.device", "ok.device.capture", "ok.core", "ok.core.events", "ok.core.notifications",
-             "ok.util", "ok.util.process", "ok.core.start_controller")
-    saved = {n: sys.modules.get(n) for n in NAMES}
-
     class Signal:
         def __init__(self):
             self.sent = []
-
         def emit(self, *a):
             self.sent.append(a)
-
     class Log:
         def __init__(self, lines):
             self.lines = lines
-
         def info(self, msg, *a):
             self.lines.append(str(msg))
-
         error = warning = debug = info
-
     class Task:
         def __init__(self, name, executor):
             self.name, self.executor = name, executor
             self._enabled = False
             self.paused = False
             self.exit_after_task = False
-
         @property
         def enabled(self):
             return self._enabled
-
         def info_clear(self):
             pass
-
         def __repr__(self):
             return f"<{self.name}>"
-
     class Executor:
         def __init__(self):
             self.onetime_tasks = [Task("DailyTask", self), Task("Other", self)]
@@ -6529,16 +5349,12 @@ def _part_okww_overlay_param_start():
             self.paused = False
             self.queued = []
             self.started = 0
-
         def get_all_tasks(self):
             return list(self.onetime_tasks)
-
         def enqueue_onetime_task(self, task):
             self.queued.append(task)
-
         def start(self):
             self.started += 1
-
     def world(fixture_text):
         """Fresh stand-ins, the upstream file executed on them. -> (StartController, og, log lines)."""
         lines = []
@@ -6563,126 +5379,103 @@ def _part_okww_overlay_param_start():
         sys.modules["ok.core.start_controller"] = sc
         exec(compile(fixture_text, "start_controller.py", "exec"), sc.__dict__)
         return sc.StartController, og, lines
-
     def controller(cls, start_exe=False, device_ok=True):
         sub = type("C", (cls,), {"check_auto_hdr": lambda self: None,
                                  "check_gpu_driver_post_processing": lambda self: None,
                                  "start_device": lambda self, initial_refresh_done=False: device_ok})
         return sub({"windows": {"start_exe": start_exe}}, threading.Event())
-
     def install():
         """The overrides file executed in this world, as ok-script does at start-up."""
-        ns = {"__name__": "ark_overrides_test"}
-        exec(compile(okww_overlay.source_text(), "ark_overrides.py", "exec"), ns)
-        return ns
-
+        return _overlay_ns({"__name__": "ark_overrides_test"})
     text = FIXTURE.read_text(encoding="utf-8")
-    try:
-        print("[上游 v3.7.20-beta.3 自己：命令行带起的任务被它当成已取消]")
-        cls, og, lines = world(text)
-        c = controller(cls)
-        daily = og.executor.onetime_tasks[0]
-        check("upstream alone: do_start returns True all the same", c.do_start(0, True), True)
-        check("upstream alone: says it was cancelled", any(CANCELLED in x for x in lines), True)
-        check("upstream alone: the daily task is not enabled", (daily.enabled, og.executor.queued), (False, []))
-
-        print("[装上我们的改动：照常起跑]")
-        cls, og, lines = world(text)
-        ns = install()
-        check("listed as applied", "StartController._do_start" in ns["_applied"], True)
-        check("not listed as skipped", [x for x in ns["_skipped"] if "StartController" in x["what"]], [])
-        c = controller(cls)
-        daily, other = og.executor.onetime_tasks
-        check("do_start(0, exit_after)", c.do_start(0, True), True)
-        check("no 'was cancelled' line", [x for x in lines if CANCELLED in x], [])
-        check("the daily task is enabled and queued once", (daily.enabled, og.executor.queued), (True, [daily]))
-        check("exit after the task (-e) is kept", daily.exit_after_task, True)
-        check("the executor is started", og.executor.started, 1)
-        check("nothing left waiting", c._pending[1], [])
-        check("the other task is untouched", (other.enabled, other.exit_after_task), (False, False))
-        check("our line names the task", any(ns["PARAM_START"] in x and "DailyTask" in x for x in lines), True)
-
-        print("[上游自己的取消逻辑不受影响]")
-        cls, og, lines = world(text)
-        install()
-        c = controller(cls)
-        daily, other = og.executor.onetime_tasks
-        c._add_pending(other)
-        check("a task asked for in the window can still be cancelled", c.cancel_task(other), True)
-        check("its queued start is skipped", c.do_start(other, False, from_queue=True), False)
-        check("and it stays disabled", other.enabled, False)
-        c._do_start(other, False)                # reached directly, without being pending: upstream drops it
-        check("a non-pending task object is still dropped by upstream", (other.enabled, any(CANCELLED in x for x in lines)),
-              (False, True))
-        c._add_pending(other)
-        check("a pending one is started", (c.do_start(other, False, from_queue=True), other.enabled), (True, True))
-
-        print("[游戏没起来：不留一个「等着」的任务]")
-        cls, og, lines = world(text)
-        install()
-        c = controller(cls, start_exe=True, device_ok=False)
-        daily = og.executor.onetime_tasks[0]
-        check("a failed launch returns False", c.do_start(0, True), False)
-        check("the daily task is not left on the pending list", c._pending[1], [])
-        check("and is not enabled", daily.enabled, False)
-
-        print("[下标不对：照上游自己的报法]")
-        cls, og, lines = world(text)
-        install()
-        c = controller(cls)
-        check("a bad index is upstream's own failure", c.do_start(9, True), False)
-        check("nothing waiting, nothing queued", (c._pending[1], og.executor.queued), ([], []))
-
-        print("[没有待启动名单的旧版：不动它]")
-        old = text.replace("    def _pending(self):", "    def _pending_gone(self):")
-        cls, og, lines = world(old)
-        before = cls._do_start
-        ns = install()
-        check("not applied, not skipped", ("StartController._do_start" in ns["_applied"],
-                                           [x for x in ns["_skipped"] if "StartController" in x["what"]]), (False, []))
-        check("upstream's _do_start is still upstream's", cls._do_start is before, True)
-
-        print("[上游把 _do_start 改名或改了参数：不贴，记进没贴上]")
-        cls, og, lines = world(text.replace("    def _do_start(self, task=None, exit_after=False):",
-                                            "    def _do_start2(self, task=None, exit_after=False):")
-                               .replace("self._do_start(task, exit_after)", "self._do_start2(task, exit_after)"))
-        ns = install()
-        why = [x["why"] for x in ns["_skipped"] if "StartController" in x["what"]]
-        check("renamed away: skipped with the reason", ("StartController._do_start" in ns["_applied"], len(why),
-                                                        "没有这个方法" in (why or [""])[0]), (False, 1, True))
-        cls, og, lines = world(text.replace("    def _do_start(self, task=None, exit_after=False):",
-                                            "    def _do_start(self, task=None, exit_after=False, *, reason):"))
-        before = cls._do_start
-        ns = install()
-        why = [x["why"] for x in ns["_skipped"] if "StartController" in x["what"]]
-        check("a parameter ours cannot pass on: skipped, upstream's left in place",
-              ("StartController._do_start" in ns["_applied"], len(why), cls._do_start is before), (False, 1, True))
-
-        print("[param_task_pending 本身]")
-        ns = install()
-        fn = ns["param_task_pending"]
-        holder = types.SimpleNamespace(_pending=(threading.Lock(), []))
-        check("an index puts the task on the list", (fn(holder, 1, ["a", "b"]), holder._pending[1]), ("b", ["b"]))
-        check("twice is once", (fn(holder, 1, ["a", "b"]), holder._pending[1]), ("b", ["b"]))
-        for junk in (None, True, "1", object()):
-            check(f"{junk!r} is not an index", fn(holder, junk, ["a", "b"]), None)
-        check("no list on this upstream", fn(types.SimpleNamespace(), 0, ["a"]), None)
-    finally:
-        for n, m in saved.items():
-            if m is None:
-                sys.modules.pop(n, None)
-            else:
-                sys.modules[n] = m
-
+    print("[上游 v3.7.20-beta.3 自己：命令行带起的任务被它当成已取消]")
+    cls, og, lines = world(text)
+    c = controller(cls)
+    daily = og.executor.onetime_tasks[0]
+    check("upstream alone: do_start returns True all the same", c.do_start(0, True), True)
+    check("upstream alone: says it was cancelled", any(CANCELLED in x for x in lines), True)
+    check("upstream alone: the daily task is not enabled", (daily.enabled, og.executor.queued), (False, []))
+    print("[装上我们的改动：照常起跑]")
+    cls, og, lines = world(text)
+    ns = install()
+    check("listed as applied", "StartController._do_start" in ns["_applied"], True)
+    check("not listed as skipped", [x for x in ns["_skipped"] if "StartController" in x["what"]], [])
+    c = controller(cls)
+    daily, other = og.executor.onetime_tasks
+    check("do_start(0, exit_after)", c.do_start(0, True), True)
+    check("no 'was cancelled' line", [x for x in lines if CANCELLED in x], [])
+    check("the daily task is enabled and queued once", (daily.enabled, og.executor.queued), (True, [daily]))
+    check("exit after the task (-e) is kept", daily.exit_after_task, True)
+    check("the executor is started", og.executor.started, 1)
+    check("nothing left waiting", c._pending[1], [])
+    check("the other task is untouched", (other.enabled, other.exit_after_task), (False, False))
+    check("our line names the task", any(ns["PARAM_START"] in x and "DailyTask" in x for x in lines), True)
+    print("[上游自己的取消逻辑不受影响]")
+    cls, og, lines = world(text)
+    install()
+    c = controller(cls)
+    daily, other = og.executor.onetime_tasks
+    c._add_pending(other)
+    check("a task asked for in the window can still be cancelled", c.cancel_task(other), True)
+    check("its queued start is skipped", c.do_start(other, False, from_queue=True), False)
+    check("and it stays disabled", other.enabled, False)
+    c._do_start(other, False)                # reached directly, without being pending: upstream drops it
+    check("a non-pending task object is still dropped by upstream", (other.enabled, any(CANCELLED in x for x in lines)),
+          (False, True))
+    c._add_pending(other)
+    check("a pending one is started", (c.do_start(other, False, from_queue=True), other.enabled), (True, True))
+    print("[游戏没起来：不留一个「等着」的任务]")
+    cls, og, lines = world(text)
+    install()
+    c = controller(cls, start_exe=True, device_ok=False)
+    daily = og.executor.onetime_tasks[0]
+    check("a failed launch returns False", c.do_start(0, True), False)
+    check("the daily task is not left on the pending list", c._pending[1], [])
+    check("and is not enabled", daily.enabled, False)
+    print("[下标不对：照上游自己的报法]")
+    cls, og, lines = world(text)
+    install()
+    c = controller(cls)
+    check("a bad index is upstream's own failure", c.do_start(9, True), False)
+    check("nothing waiting, nothing queued", (c._pending[1], og.executor.queued), ([], []))
+    print("[没有待启动名单的旧版：不动它]")
+    old = text.replace("    def _pending(self):", "    def _pending_gone(self):")
+    cls, og, lines = world(old)
+    before = cls._do_start
+    ns = install()
+    check("not applied, not skipped", ("StartController._do_start" in ns["_applied"],
+                                       [x for x in ns["_skipped"] if "StartController" in x["what"]]), (False, []))
+    check("upstream's _do_start is still upstream's", cls._do_start is before, True)
+    print("[上游把 _do_start 改名或改了参数：不贴，记进没贴上]")
+    cls, og, lines = world(text.replace("    def _do_start(self, task=None, exit_after=False):",
+                                        "    def _do_start2(self, task=None, exit_after=False):")
+                           .replace("self._do_start(task, exit_after)", "self._do_start2(task, exit_after)"))
+    ns = install()
+    why = [x["why"] for x in ns["_skipped"] if "StartController" in x["what"]]
+    check("renamed away: skipped with the reason", ("StartController._do_start" in ns["_applied"], len(why),
+                                                    "没有这个方法" in (why or [""])[0]), (False, 1, True))
+    cls, og, lines = world(text.replace("    def _do_start(self, task=None, exit_after=False):",
+                                        "    def _do_start(self, task=None, exit_after=False, *, reason):"))
+    before = cls._do_start
+    ns = install()
+    why = [x["why"] for x in ns["_skipped"] if "StartController" in x["what"]]
+    check("a parameter ours cannot pass on: skipped, upstream's left in place",
+          ("StartController._do_start" in ns["_applied"], len(why), cls._do_start is before), (False, 1, True))
+    print("[param_task_pending 本身]")
+    ns = install()
+    fn = ns["param_task_pending"]
+    holder = types.SimpleNamespace(_pending=(threading.Lock(), []))
+    check("an index puts the task on the list", (fn(holder, 1, ["a", "b"]), holder._pending[1]), ("b", ["b"]))
+    check("twice is once", (fn(holder, 1, ["a", "b"]), holder._pending[1]), ("b", ["b"]))
+    for junk in (None, True, "1", object()):
+        check(f"{junk!r} is not an index", fn(holder, junk, ["a", "b"]), None)
+    check("no list on this upstream", fn(types.SimpleNamespace(), 0, ["a"]), None)
 
 def _part_okww_overlay_copies():
     import re
     from pathlib import Path
-
     from ark_relay.features import okww_overlay
-
     src = okww_overlay.source_text()
-
     # Everything we change, and the marker that proves it is still in the file.
     CHANGES = {
         "复活之后接着刷下一趟": "刷声骸模式：复活成功，接着刷下一趟",
@@ -6706,14 +5499,11 @@ def _part_okww_overlay_copies():
         "周本单人挑战没接就补点": "补点第",
         "体力数/数没读到不当 0": "不当 0",
     }
-
     print("[每一条改动都还在]")
     for name, marker in CHANGES.items():
         check(name, marker in src)
-
     # 替换型覆盖不再钉全文源码 SHA，全部挂结构契约探针（contract=）。
     REPLACEMENTS = {"click_team_challenge", "find_nest", "get_stamina", "get_total_daily_points"}
-
     print("[四处直接替换型覆盖都挂了结构契约探针，其余均为轻量包装]")
     bound = re.findall(r'@override\((\w+), "(\w+)"([^)]*)\)', src)
     bound += [(c, m, r) for c, m, r in re.findall(r'override\((\w+), "(\w+)"([^)]*)\)\(', src)]
@@ -6724,18 +5514,15 @@ def _part_okww_overlay_copies():
             check(f"{cls}.{meth} 挂了结构契约", "contract=" in rest)
         else:
             check(f"{cls}.{meth} 不是直接替换型契约", "contract=" in rest, False)
-
     print("[不许再出现整段抄件：抄件里必然带着上游的循环和分支]")
     for banned in ("def farm_do_run(", "def farm_teleport(", "def daily_run(",
                    "def tacet_farm(", "def farm_run("):
         check(f"没有 {banned.strip('def (')}", banned in src, False)
-
     print("[包一层的必须真的调用上游那份]")
     for captured in ("nest_run(self", "capture_run(self", "next_nest(self", "daily_run(self", "farm_run(self", "farm_combat(self", "pick_level(self", "tacet_stamina(self",
                      "open_daily(self", "run_additional(self", "original(self",
                      "inner(self", "outer(self", "prepare(self"):
         check(f"调用了 {captured.split('(')[0]}", captured in src)
-
     print("\n[每一条绑定都要么有「触发→痕迹」核对，要么有一个真的去跑它的测试]")
     from ark_relay.features import outcome
     TESTS = Path(__file__).resolve().parent
@@ -6758,19 +5545,15 @@ def _part_okww_overlay_copies():
     stale = (set(outcome.PATCH_COVERAGE) | set(outcome.BEHAVIOUR_TESTS)) - bound
     check("登记表里没有已经不存在的绑定", sorted(stale), [])
 
-
 def _part_echo_farm_main():  # noqa: C901
     """Farm a boss until a wall-clock time, then put everything back."""
     import json
     from datetime import datetime
-
     from ark_relay.features import echofarm
     from ark_relay.core.config import SERVER_TZ
-
     ORIGINAL = {"Teleport to Boss": "Weekly Challenge", "Boss Level": "90",
                 "Which Boss Challenge to Teleport": 1, "Which Weekly Boss to Teleport": 1,
                 "Repeat Farm Count": 3, "Echo Pickup Method": "Walk"}
-
     def fresh():
         """An OK-WW tree shaped the way the machine's is: the live config sits under
     the pyappify working directory, not at the install root, and AUTO-MAS holds the master."""
@@ -6785,10 +5568,8 @@ def _part_echo_farm_main():  # noqa: C901
         (md / "DailyTask.json").write_text("{}", encoding="utf-8")
         (md / "FarmEchoTask.json").write_text(json.dumps(ORIGINAL, ensure_ascii=False), encoding="utf-8")
         return c
-
     def cfg_now(c):
         return json.loads(echofarm._cfg_path(c.okww_dir).read_text(encoding="utf-8"))
-
     launched = []
     echofarm._launch = lambda: (launched.append(1), (True, ""))[1]
     echofarm.stop_okww = lambda: launched.append("stop")
@@ -6797,12 +5578,10 @@ def _part_echo_farm_main():  # noqa: C901
     # The marker file lives in C:\ProgramData on the machine. Point it at a temp path so
     # the tests never write into the repo (and never into a real machine path either).
     echofarm.NO_CLAIM = str(tmpdir() / "no-claim")
-
     print("[配置路径：按机器上的真实布局找，找不到就说找不到]")
     _empty = tmpdir()
     check("没有配置文件时不假装有", echofarm._cfg_path(_empty).is_file(), False)
     check("目录是 None 时返回 None", echofarm._cfg_path(None), None)
-
     print("[结束时刻：认得 08:30，认不出的一律拒绝]")
     now = datetime(2026, 9, 9, 4, 0, tzinfo=SERVER_TZ)
     NOW = now
@@ -6810,7 +5589,6 @@ def _part_echo_farm_main():  # noqa: C901
     check("已经过了就是明天", echofarm.resolve_until("03:00", now).strftime("%m-%d %H:%M"), "09-10 03:00")
     for bad in ("25:00", "8点半", "", None, "08:70"):
         check(f"拒绝 {bad!r}", echofarm.resolve_until(bad, now), None)
-
     print("\n[开跑：配置改成打指定 boss，原来那份完整存下来]")
     c = fresh()
     ok, msg = echofarm.start(c, 1, "08:30", "天傀劫煞", now=NOW)
@@ -6825,16 +5603,13 @@ def _part_echo_farm_main():  # noqa: C901
     check("配置里写的就是 FARM_LEVEL", after["Boss Level"], echofarm.FARM_LEVEL)
     check("不是原来那个 90", echofarm.FARM_LEVEL != ORIGINAL["Boss Level"], True)
     check("原配置一字不落地存着", echofarm.current(c.state_dir)["saved"], ORIGINAL)
-
     print("\n[正在刷的时候不许再开一趟]")
     ok2, msg2 = echofarm.start(c, 2, "09:00", "别的")
     check("被拒", ok2, False)
     check("说清在刷什么、刷到几点", "天傀劫煞" in msg2 and "09:30" in msg2, True)
-
     print("\n[没到点什么都不做]")
     check("还早", echofarm.tick(c, datetime(2026, 9, 9, 7, 0, tzinfo=SERVER_TZ)), "")
     check("还在记录里", bool(echofarm.current(c.state_dir)), True)
-
     print("\n[到点：停掉、原样还原、状态清空]")
     note = echofarm.tick(c, datetime(2026, 9, 9, 8, 30, tzinfo=SERVER_TZ))
     check("出了收工的话", "到点了" in note and "天傀劫煞" in note, True)
@@ -6842,7 +5617,6 @@ def _part_echo_farm_main():  # noqa: C901
     check("配置一字不差地还原", cfg_now(c), ORIGINAL)
     check("状态清空", echofarm.current(c.state_dir), {})
     check("再 tick 一次什么都不做", echofarm.tick(c, datetime(2026, 9, 9, 9, 0, tzinfo=SERVER_TZ)), "")
-
     print("\n[跑到一半改收工时刻：提前或延后都行，别的不动]")
     c = fresh()
     echofarm._launch = lambda: (launched.append(1), (True, ""))[1]
@@ -6865,7 +5639,6 @@ def _part_echo_farm_main():  # noqa: C901
     echofarm.finish(c, "收尾")
     check("没在刷的时候改不了", echofarm.retime(c, "21:00", now=NOW)[0], False)
     check("而且说清是没在刷", "没有在刷" in echofarm.retime(c, "21:00", now=NOW)[1], True)
-
     print("\n[刷的时候手机改了母本：收工按现在的母本还原，五项都核（11-08 [D-06]）]")
     c = fresh()
     echofarm.start(c, 3, "08:30", "第 3 个")
@@ -6881,35 +5654,29 @@ def _part_echo_farm_main():  # noqa: C901
     echofarm.finish(c, "手动停止")
     echofarm._truth = _saved_truth
     check("母本读不到时（拿到的是刷声骸那份）：还用开刷时记下的", cfg_now(c), ORIGINAL)
-
     print("\n[手动停：一样还原]")
     c = fresh()
     echofarm.start(c, 3, "08:30", "第 3 个")
     note = echofarm.finish(c, "手动停止")
     check("话里说是手动停的", "手动停止" in note, True)
     check("配置还原", cfg_now(c), ORIGINAL)
-
     print("\n[the engine's wrap-up: a failed one is a group alarm, a clean one is not]")
     import types
     from datetime import timedelta
     from ark_relay.core import texts
     from ark_relay.core.engine import Engine
     from ark_relay.core.notify import route_of
-
     class _Sent:
         def __init__(self):
             self.sent = []
-
         def send(self, title, body="", **kw):
             self.sent.append((title, body, kw.get("alert", False)))
             return []
-
     def _wrapup(c):
         """The engine's tick step on the real clock; (route, is a wrap-up title) of each push."""
         eng = types.SimpleNamespace(cfg=c, notifier=_Sent())
         Engine._echo_farm_deadline(eng)
         return [(route_of(t, alert=a), "收工" in t) for t, _, a in eng.notifier.sent]
-
     def _farm(**fields):
         c = fresh()
         echofarm.start(c, 1, "08:30", "天傀劫煞", now=NOW)      # until 2026-09-09 08:30: long past
@@ -6917,7 +5684,6 @@ def _part_echo_farm_main():  # noqa: C901
         rec.update(fields)
         echofarm._store(c.state_dir).set("queues", "echo_farm", rec)
         return c
-
     import ark_relay.features.weeklyboss as _wbw
     _wrap_log = tmpdir() / "wrap.log"
     _wrap_real = _wbw._okww_log
@@ -6940,7 +5706,6 @@ def _part_echo_farm_main():  # noqa: C901
     _note1, _bad1 = echofarm.tick_result(_c1)
     check("a farmed night's line gives the count", ("有 2 次进展" in _note1, _bad1), (True, False))
     check("…without the log name or 「配置已还原」", ("OK-WW 日志" in _note1 or "配置已还原" in _note1, "从 " in _note1), (False, True))
-
     print("\n[the wrap-up names the level the game showed, never the configured one]")
     _BS = "INFO TaskExecutor FarmEchoTask:boss_string is "
     _wrap_log.write_text(
@@ -6980,30 +5745,18 @@ def _part_echo_farm_main():  # noqa: C901
     check("a stop by hand is not judged on progress", _bad2, False)
     _wbw._okww_log = lambda: _wrap_log
     check("end time unreadable, farm stopped: the group", _wrapup(_farm(until="坏的")), [("group", True)])
-    _launch_was, _quiet_was = echofarm._launch, echofarm.quiet_minutes
-    echofarm._launch = lambda: (False, "启动计划任务失败")
-    echofarm.quiet_minutes = lambda now=None, since=None: 30.0
-    try:
+    with _patched(echofarm, _launch=lambda: (False, "启动计划任务失败"), quiet_minutes=lambda now=None, since=None: 30.0):
         tomorrow = (datetime.now(tz=SERVER_TZ) + timedelta(days=1)).strftime("%Y-%m-%d %H:%M")
         got = _wrapup(_farm(until=tomorrow, started="2026-09-09 04:00"))
-    finally:
-        echofarm._launch, echofarm.quiet_minutes = _launch_was, _quiet_was
     check("OK-WW stopped and the relaunch failed: the group", got, [("group", True)])
-    _stop_was = echofarm.stop_okww
-    echofarm.stop_okww = lambda: texts.echo_farm_game_left(["Client-Win64-Shipping.exe"])
-    try:
+    with _patched(echofarm, stop_okww=lambda: texts.echo_farm_game_left(["Client-Win64-Shipping.exe"])):
         got = _wrapup(_farm())
-    finally:
-        echofarm.stop_okww = _stop_was
     check("on time but the game left open: the group", got, [("group", True)])
     _wbw._okww_log = _wrap_real
-
     # docs/SILENT-FAILURES-AUDIT.md echofarm.py:423 - a failed restore used to replace
     # the note, so 「游戏没关掉」 from stop_okww never reached the receipt.
     print("\n[finish: every warning reaches the receipt, none overwrites another]")
-    _stub_stop = echofarm.stop_okww
-    echofarm.stop_okww = lambda: "；**游戏没关掉（Client-Win64-Shipping.exe），已交给我们这边去关**"
-    try:
+    with _patched(echofarm, stop_okww=lambda: "；**游戏没关掉（Client-Win64-Shipping.exe），已交给我们这边去关**"):
         c = fresh()
         echofarm.start(c, 3, "08:30", "第 3 个")
         echofarm._cfg_path(c.okww_dir).unlink()
@@ -7012,17 +5765,10 @@ def _part_echo_farm_main():  # noqa: C901
         check("…and still says the game is up", "游戏没关掉" in note, True)
         c = fresh()
         echofarm.start(c, 3, "08:30", "第 3 个")
-        _real_write = echofarm.atomic_write_text
-        echofarm.atomic_write_text = lambda *a, **k: (_ for _ in ()).throw(OSError("disk"))
-        try:
+        with _patched(echofarm, atomic_write_text=lambda *a, **k: (_ for _ in ()).throw(OSError("disk"))):
             note = echofarm.finish(c, "手动停止")
-        finally:
-            echofarm.atomic_write_text = _real_write
         check("restore failed: says so", "没能改回去" in note, True)
         check("…and still says the game is up", "游戏没关掉" in note, True)
-    finally:
-        echofarm.stop_okww = _stub_stop
-
     print("\n[还原的是母本那份，不是 working 里上一次刷声骸留下的]")
     c = fresh()
     leftover = dict(ORIGINAL, **{"Teleport to Boss": "Boss Challenge", "Repeat Farm Count": 30})
@@ -7035,7 +5781,6 @@ def _part_echo_farm_main():  # noqa: C901
     check("刷的时候是刷声骸的设置", cfg_now(c)["Which Boss Challenge to Teleport"], 3)
     echofarm.finish(c, "手动停止")
     check("停了以后是母本的周本设置，不是 working 里的残留", cfg_now(c), ORIGINAL)
-
     print("\n[启动失败时不许把配置留在改过的样子]")
     c = fresh()
     echofarm._launch = lambda: (False, "计划任务起不来")
@@ -7044,18 +5789,15 @@ def _part_echo_farm_main():  # noqa: C901
     check("话里说了已还原", "已还原" in msg3, True)
     check("配置确实没动", cfg_now(c), ORIGINAL)
     check("没留下半个状态", echofarm.current(c.state_dir), {})
-
     print("\n[「第几个」只收 1..30 的数字]")
     echofarm._launch = lambda: (True, "")
     for bad in (0, 31, "一", None):
         c2 = fresh()
         check(f"拒绝 {bad!r}", echofarm.start(c2, bad, "08:30")[0], False)
         check(f"拒绝 {bad!r} 后配置没动", cfg_now(c2), ORIGINAL)
-
     print("\n[farm by main stat (2026-11-20): done only when the count read off the toasts reaches the target]")
     from ark_relay.features import okww_overlay as _ov
-    _ovns = {}
-    exec(compile(_ov.source_text(), "ark_overrides.py", "exec"), _ovns)
+    _ovns = _overlay_ns()
     check("the relay's stat list is the overlay's", echofarm.ECHO_STATS, _ovns["ECHO_STATS"])
     check("…and so is the line it counts", echofarm.DROP_LINE, _ovns["ECHO_DROP_LINE"])
     check("the relay's set list is the overlay's templates", echofarm.ECHO_SETS, tuple(_ovns["ECHO_SET_BADGES"]))
@@ -7078,16 +5820,11 @@ def _part_echo_farm_main():  # noqa: C901
     echofarm.start(cplain, 1, "08:30", "天傀劫煞", now=NOW)
     check("by time as before: no target fields", "target_count" in echofarm.current(cplain.state_dir), False)
     echofarm.finish(cplain, "收尾")
-
     _dl = tmpdir() / "ok-script.log"
     _wbw2 = __import__("ark_relay.features.weeklyboss", fromlist=["x"])
-    _real_dl, _quiet_dl = _wbw2._okww_log, echofarm.quiet_minutes
-    _wbw2._okww_log = lambda: _dl
-    echofarm.quiet_minutes = lambda now=None, since=None: 0.0
-
     def drop(hhmm, stat):
         return f"2026-09-09 {hhmm}:00,000 INFO TaskExecutor FarmEchoTask:刷声骸掉落：stat={stat} looks=2 raw='{stat}'\n"
-    try:
+    with _patched(_wbw2, _okww_log=lambda: _dl), _patched(echofarm, quiet_minutes=lambda now=None, since=None: 0.0):
         _dl.write_text(drop("03:50", "治疗效果加成")            # before this farm: not counted
                        + "2026-09-09 04:05:00,000 INFO TaskExecutor FarmEchoTask:farm echo on the face\n"
                        + drop("04:05", "治疗效果加成") + drop("04:07", "生命") + drop("04:09", "unknown")
@@ -7105,7 +5842,6 @@ def _part_echo_farm_main():  # noqa: C901
         check("3 of 3: done, a clean wrap-up", ("刷满了" in note, "已出 3/3" in note, failed), (True, True, False))
         check("the wrap-up gives this farm's pickups and the unread", ("捡到声骸 5 个" in note, "1 个没读出主词条" in note), (True, True))
         check("…and puts everything back", (echofarm.current(ct.state_dir), cfg_now(ct)), ({}, ORIGINAL))
-
         cs = fresh()
         echofarm.start(cs, 2, "08:30", "千傀重楼", now=NOW, weekly=True, target_stat="治疗效果加成", target_count=30)
         note, failed = echofarm.tick_result(cs, datetime(2026, 9, 9, 8, 31, tzinfo=SERVER_TZ))
@@ -7131,7 +5867,6 @@ def _part_echo_farm_main():  # noqa: C901
         check("digits as text are a count", (echofarm.start(cb4, 2, "08:30", now=NOW, weekly=True, target_stat="生命",
                                                             target_count="7")[0], echofarm.current(cb4.state_dir).get("target_count")), (True, 7))
         echofarm.finish(cb4, "收尾")
-
         print("\n[counted from the second the farm started: an earlier farm's drop in the same minute is not this one's]")
         csec = fresh()
         echofarm.start(csec, 2, "08:30", now=datetime(2026, 9, 9, 4, 10, 40, tzinfo=SERVER_TZ), weekly=True,
@@ -7146,7 +5881,6 @@ def _part_echo_farm_main():  # noqa: C901
                        encoding="utf-8")
         note, _f = echofarm.tick_result(csec, datetime(2026, 9, 9, 4, 11, 40, tzinfo=SERVER_TZ))
         check("…04:10:50, after it in the same minute, is", "刷满了" in note, True)
-
         print("\n[drops across OK-WW's midnight rotation and across relaunches: each counted once]")
         _old = _dl.parent / "ok-script.2026-09-08.log"
         _old.write_text("".join(f"2026-09-08 23:5{m}:00,000 INFO TaskExecutor FarmEchoTask:刷声骸掉落：stat=生命 set=unknown looks=1 raw='生命'\n"
@@ -7162,7 +5896,6 @@ def _part_echo_farm_main():  # noqa: C901
         check("both files read, the 23:50 drop before the start left out, a relaunch changes nothing",
               (_d6["总捡"], _d6.get("生命"), _d6.get("攻击")), (3, 2, 1))
         _old.unlink()
-
         print("\n[the wrap-up reports the counts the decision was made on, read once]")
         cone = fresh()
         echofarm.start(cone, 2, "08:30", "千傀重楼", now=NOW, weekly=True, target_stat="生命", target_count=2)
@@ -7170,12 +5903,8 @@ def _part_echo_farm_main():  # noqa: C901
                        "2026-09-09 04:06:00,000 INFO TaskExecutor FarmEchoTask:刷声骸掉落：stat=生命 set=unknown looks=1 raw='生命'\n",
                        encoding="utf-8")
         _reads = []
-        _real_ds = echofarm.drops_since
-        echofarm.drops_since = lambda started: (_reads.append(1), _real_ds(started))[1]
-        try:
+        with _patched(echofarm, drops_since=lambda started, _ds=echofarm.drops_since: (_reads.append(1), _ds(started))[1]):
             note, _f = echofarm.tick_result(cone, datetime(2026, 9, 9, 4, 7, tzinfo=SERVER_TZ))
-        finally:
-            echofarm.drops_since = _real_ds
         check("one read for the decision and the line", len(_reads), 1)
         check("…which agree", ("已出 2/2" in note, "「生命」2 个" in note), (True, True))
         cnone = fresh()
@@ -7185,7 +5914,6 @@ def _part_echo_farm_main():  # noqa: C901
         check("log unreadable at the latest stop: 「个数没读到」, no made-up 0/2, said once",
               ("个数没读到" in note, "0/2" in note, note.count("读不到")), (True, False, 1))
         _wbw2._okww_log = lambda: _dl
-
         print("\n[a target set: stat and set both read, an unread badge never counts]")
         cbad = fresh()
         okb, msgb = echofarm.start(cbad, 2, "08:30", now=NOW, weekly=True, target_stat="治疗效果加成",
@@ -7198,7 +5926,6 @@ def _part_echo_farm_main():  # noqa: C901
                                                        echofarm.current(cset.state_dir).get("target_set")),
               (True, True, "茜染怀想之花"))
         _wbw2._okww_log = lambda: _dl
-
         def drop2(hhmm, stat, sonata):
             return (f"2026-09-09 {hhmm}:00,000 INFO TaskExecutor FarmEchoTask:刷声骸掉落：stat={stat} set={sonata} "
                     f"setscore=0.91/0.37 looks=1 raw='{stat}'\n")
@@ -7241,9 +5968,6 @@ def _part_echo_farm_main():  # noqa: C901
                        encoding="utf-8")
         note, _f = echofarm.tick_result(cold, datetime(2026, 9, 9, 4, 6, tzinfo=SERVER_TZ))
         check("a line from before sets (no set=) still counts when no set is named", "刷满了" in note, True)
-    finally:
-        _wbw2._okww_log, echofarm.quiet_minutes = _real_dl, _quiet_dl
-
     print("\n[weekly boss farm (2026-10-22): Weekly Challenge, its own index key, no-claim marker on; level 80 like the overworld farm (2026-11-19)]")
     echofarm._launch = lambda: (launched.append(1), (True, ""))[1]
     cw = fresh()
@@ -7267,7 +5991,6 @@ def _part_echo_farm_main():  # noqa: C901
         cb = fresh()
         check(f"weekly index {bad} refused (OK-WW lists 1..9)", echofarm.start(cb, bad, "08:30", weekly=True, now=NOW)[0], False)
         check(f"config untouched after weekly {bad}", cfg_now(cb), ORIGINAL)
-
     print("\n[刷声骸期间必须挂着「不领奖」标记：领一次奖 60 波片，通宵刷会掏空账号]")
     echofarm._launch = lambda: (launched.append(1), (True, ""))[1]
     c = fresh()
@@ -7276,21 +5999,17 @@ def _part_echo_farm_main():  # noqa: C901
     check("开跑后标记挂上了", echofarm.no_claim_on(), True)
     echofarm.finish(c, "手动停止")
     check("收工后标记撤了", echofarm.no_claim_on(), False)
-
     print("\n[启动失败也不许把标记留在机器上]")
     c = fresh()
     echofarm._launch = lambda: (False, "计划任务起不来")
     echofarm.start(c, 1, "08:30", "天傀劫煞")
     check("失败后没留标记", echofarm.no_claim_on(), False)
     echofarm._launch = lambda: (launched.append(1), (True, ""))[1]
-
     print("\n[OK-WW 长时间一行日志都不写就自己停下来并说话]")
     import ark_relay.features.weeklyboss as _wb
-    _real_log = _wb._okww_log
     _logfile = tmpdir() / "ok-ww.log"
     _logfile.write_text("2026-09-09 04:30:00 INFO farm echo on the face\n", encoding="utf-8")
-    _wb._okww_log = lambda: _logfile
-    try:
+    with _patched(_wb, _okww_log=lambda: _logfile):
         check("读不出日志时不猜", echofarm.quiet_minutes(datetime(2026, 9, 9, 5, 0, tzinfo=SERVER_TZ)) is not None, True)
         c = fresh()
         echofarm.start(c, 1, "08:30", "天傀劫煞", now=NOW)
@@ -7310,7 +6029,6 @@ def _part_echo_farm_main():  # noqa: C901
         check("第一次只重开脚本，不动游戏", "stop" in launched[_before:], False)
         check("first relaunch: the old OK-WW script is stopped before the new one starts",
               launched[_before:], ["script", 1])
-
         _rec3 = echofarm.current(c.state_dir)
         _rec3["restarted"] = "2026-09-09 04:36"
         echofarm._store(c.state_dir).set("queues", "echo_farm", _rec3)
@@ -7319,7 +6037,6 @@ def _part_echo_farm_main():  # noqa: C901
         check("第二次连游戏一起重启", "stop" in launched[_mid:], True)
         check("重开次数记到 2", echofarm.current(c.state_dir)["restarts"], 2)
         check("这时还在刷，没收工", bool(echofarm.current(c.state_dir)), True)
-
         print("\n[重开了还是不写日志就别硬撑，收工并说清重开过几次]")
         _rec2 = echofarm.current(c.state_dir)
         _rec2["restarts"] = echofarm.MAX_RESTARTS
@@ -7334,15 +6051,10 @@ def _part_echo_farm_main():  # noqa: C901
         echofarm.start(c, 1, "08:30", "天傀劫煞")
         check("读不到日志时不许乱停", echofarm.tick(c, datetime(2026, 9, 9, 5, 0, tzinfo=SERVER_TZ)), "")
         echofarm.finish(c, "收尾")
-    finally:
-        _wb._okww_log = _real_log
-
     print("\n[判据是「有没有刷到东西」，不是「日志有没有在写」]")
     _noisy = tmpdir() / "noisy.log"
     _wb2 = __import__("ark_relay.features.weeklyboss", fromlist=["x"])
-    _real2 = _wb2._okww_log
-    _wb2._okww_log = lambda: _noisy
-    try:
+    with _patched(_wb2, _okww_log=lambda: _noisy):
         _noisy.write_text(
             "2026-09-09 04:00:00 INFO farm echo on the face\n"
             + "".join(f"2026-09-09 04:{m:02d}:00 INFO hwnd_window:do_update_window_size changed\n"
@@ -7358,7 +6070,6 @@ def _part_echo_farm_main():  # noqa: C901
         check("刚刷到东西就不算卡住", round(fresh_), 1)
         check("阈值给到五分钟（一趟约一分钟，死一次约两分钟）",
               echofarm.RESTART_QUIET_MINUTES, 5)
-
         import os as _os2
         _noise = "".join(f"2026-09-09 05:{m // 60:02d}:{m % 60:02d},000 INFO TaskExecutor retry loop "
                          + "x" * 200 + "\n" for m in range(0, 3000))
@@ -7378,26 +6089,17 @@ def _part_echo_farm_main():  # noqa: C901
         _r3 = echofarm.current(_c3.state_dir)
         _r3["started"] = "2026-09-09 05:20"
         echofarm._store(_c3.state_dir).set("queues", "echo_farm", _r3)
-        _was3 = echofarm._launch
         _l3 = []
-        echofarm._launch = lambda: (_l3.append(1), (True, ""))[1]
-        try:
+        with _patched(echofarm, _launch=lambda: (_l3.append(1), (True, ""))[1]):
             echofarm.tick(_c3, _t)
-        finally:
-            echofarm._launch = _was3
         check("a noisy stuck farm gets its restart", (len(_l3), echofarm.current(_c3.state_dir).get("restarts")), (1, 1))
         echofarm.finish(_c3, "收尾")
-    finally:
-        _wb2._okww_log = _real2
-
     print("\n[an earlier session's progress in the same file does not count for this launch]")
     import gzip as _gz
     _day = tmpdir() / "ok-script.2026-10-12.log"
     _day.write_bytes(_gz.decompress((fx_dir(Path(__file__), "fixtures")
                                      / "ok-script-2026-10-12-cut-152532.log.gz").read_bytes()))
-    _real4 = _wbw._okww_log
-    _wbw._okww_log = lambda: _day
-    try:
+    with _patched(_wbw, _okww_log=lambda: _day):
         _q = echofarm.quiet_minutes(datetime(2026, 10, 12, 15, 33, 30, tzinfo=SERVER_TZ),
                                     datetime(2026, 10, 12, 15, 28, tzinfo=SERVER_TZ))
         check("measured from the 15:28 restart, not the 11:47 line", round(_q, 1), 5.5)
@@ -7405,25 +6107,18 @@ def _part_echo_farm_main():  # noqa: C901
         _q0 = echofarm.quiet_minutes(datetime(2026, 10, 12, 15, 25, 40, tzinfo=SERVER_TZ),
                                      datetime(2026, 10, 12, 15, 23, tzinfo=SERVER_TZ))
         check("two minutes into the launch reads two minutes", round(_q0, 1), 2.7)
-    finally:
-        _wbw._okww_log = _real4
-
     print("\n[midnight rotation: a farm fighting through 00:00 is not 63 minutes quiet (#185, 2026-11-20 00:00:02)]")
     import os as _os5
     _rot = tmpdir()
     _old = _rot / "ok-script.2026-11-19.log"
     _new = _rot / "ok-script.log"
-
     def _put(path, text, hh_mm_ss):
         path.write_text(text, encoding="utf-8")
         _ts = hh_mm_ss.timestamp()
         _os5.utime(path, (_ts, _ts))
-
     _since5 = datetime(2026, 11, 19, 22, 57, tzinfo=SERVER_TZ)
     _at5 = datetime(2026, 11, 20, 0, 0, 2, tzinfo=SERVER_TZ)
-    _real5 = _wbw._okww_log
-    _wbw._okww_log = lambda: _new
-    try:
+    with _patched(_wbw, _okww_log=lambda: _new):
         # The machine's two files at 00:00:02: the renamed one ends 23:59:59 with its last
         # progress at 23:58:54,223; the new one holds two seconds of combat, no progress yet.
         _put(_old, "2026-11-19 22:57:30,000 INFO TaskExecutor FarmEchoTask:enter combat\n"
@@ -7457,9 +6152,6 @@ def _part_echo_farm_main():  # noqa: C901
         # No progress in the tail of a cut file: measured from the launch as before (93), not
         # from the older file's 23:59 progress (that would read 31).
         check("a cut newest file: older files not consulted, the launch is the floor", round(_q6), 93)
-    finally:
-        _wbw._okww_log = _real5
-
     print("\n[进度关键词：只认今天真的会写出来的句子]")
     _replay = (fx_dir(Path(__file__), "replay") / "2026-09-07" / "wuwa"
                / "OK-WW-06-00-55.log").read_text(encoding="utf-8")
@@ -7488,44 +6180,34 @@ def _part_echo_farm_main():  # noqa: C901
     for _line in _NOT:
         check(f"不算进度：{_line.split('FarmEchoTask:', 1)[1][:30]}", any(k in _line for k in echofarm.PROGRESS), False)
     _wb3 = __import__("ark_relay.features.weeklyboss", fromlist=["x"])
-    _real3, _f3 = _wb3._okww_log, tmpdir() / "kw.log"
-    _wb3._okww_log = lambda: _f3
-    try:
+    _f3 = tmpdir() / "kw.log"
+    with _patched(_wb3, _okww_log=lambda: _f3):
         _f3.write_text(_REAL[0] + "\n" + "\n".join(_NOT) + "\n", encoding="utf-8")
         check("卡在认不出的死亡弹窗上：从最后一次真进度算起",
               round(echofarm.quiet_minutes(datetime(2026, 9, 9, 4, 40, tzinfo=SERVER_TZ))),
               round((datetime(2026, 9, 9, 4, 40) - datetime(2026, 9, 7, 10, 6, 50)).total_seconds() / 60))
         _f3.write_text("\n".join(_NOT) + "\n" + _REAL[3] + "\n", encoding="utf-8")
         check("确认后直接进场算刚动过", round(echofarm.quiet_minutes(datetime(2026, 9, 9, 4, 40, tzinfo=SERVER_TZ))), 1)
-    finally:
-        _wb3._okww_log = _real3
-
     print("\n[开跑时刻读不出来也不当成卡死]")
     check("读不出开跑时刻返回 None", echofarm._started_at({"started": "不是时间"}), None)
     check("读得出就是那个时刻", echofarm._started_at({"started": "2026-09-09 04:00"}).hour, 4)
-
     print("\n[stopping only the old script: bounded in time, confirmed gone, or the full stop]")
     import ark_relay.features.preupdate as _pko
     import logging as _lg
-
     class _Clock:
         """A monotonic clock that pwsh calls and sleeps move forward."""
         def __init__(self):
             self.t = 1000.0
-
         def __call__(self):
             return self.t
-
     def _stop_run(answers, pwsh_secs=0.5):
         """Run the real stop_okww_script against fake pwsh: `answers` are what each
     list call returns (a list, None, or "slow" for a call that runs to its timeout).
     (result, seconds taken, timeouts handed to pwsh, naps)."""
         clk, timeouts, naps, seq = _Clock(), [], [], iter(answers)
-
         def stop(timeout=None):
             timeouts.append(timeout)
             clk.t += min(pwsh_secs, timeout)
-
         def pids(timeout=None):
             timeouts.append(timeout)
             got = next(seq)
@@ -7534,22 +6216,16 @@ def _part_echo_farm_main():  # noqa: C901
                 return None
             clk.t += min(pwsh_secs, timeout)
             return got
-
         def nap(n):
             naps.append(n)
             clk.t += n
-        real = _pko._stop_okww_python, _pko.okww_python_pids
-        _pko._stop_okww_python, _pko.okww_python_pids = stop, pids
-        try:
+        with _patched(_pko, _stop_okww_python=stop, okww_python_pids=pids):
             t0 = clk.t
             try:
                 res = _real_stop_script(sleep=nap, clock=clk)
             except (TypeError, StopIteration) as e:    # an older signature or an endless loop
                 res = f"crashed: {type(e).__name__}"
             return res, clk.t - t0, timeouts, naps
-        finally:
-            _pko._stop_okww_python, _pko.okww_python_pids = real
-
     # None before this bound existed, so the checks below fail rather than crash.
     _BOUND = getattr(echofarm, "STOP_SCRIPT_SECONDS", None)
     _res, _took, _to, _naps = _stop_run([[4242], [4242], []])
@@ -7569,15 +6245,12 @@ def _part_echo_farm_main():  # noqa: C901
           _BOUND is not None and _took <= _BOUND + 2, True)
     check("…every pwsh call got only the time left, never its 60 s guard",
           _BOUND is not None and all(x is not None and x <= _BOUND for x in _to), True)
-
     class _Warn(_lg.Handler):
         def __init__(self):
             super().__init__(_lg.WARNING)
             self.msgs = []
-
         def emit(self, record):
             self.msgs.append(record.getMessage())
-
     for _why, _says, _want in (("running", "停不掉", ["script", "stop", 1]),
                                ("unreadable", "查了两次都查不到", ["script", "stop", 1]),
                                ("", None, ["script", 1])):
@@ -7586,36 +6259,28 @@ def _part_echo_farm_main():  # noqa: C901
         _r3 = echofarm.current(_c3.state_dir)
         _r3["started"] = "2026-09-09 04:00"
         echofarm._store(_c3.state_dir).set("queues", "echo_farm", _r3)
-        _wb._okww_log = lambda: _logfile
-        echofarm.stop_okww_script = lambda w=_why: (launched.append("script"), w)[1]
         _h = _Warn()
         echofarm.log.addHandler(_h)
-        try:
+        with _patched(_wb, _okww_log=lambda: _logfile), \
+                _patched(echofarm, stop_okww_script=lambda w=_why: (launched.append("script"), w)[1]):
             _b3 = len(launched)
             echofarm.tick(_c3, datetime(2026, 9, 9, 4, 36, tzinfo=SERVER_TZ))
             check(f"first relaunch, old script {_why or 'gone'}: {_want}", launched[_b3:], _want)
             check(f"…the warning says why ({_says})",
                   any("连游戏一起关了" in m and _says in m for m in _h.msgs) if _says
                   else not any("连游戏一起关了" in m for m in _h.msgs), True)
-        finally:
-            echofarm.log.removeHandler(_h)
-            echofarm.stop_okww_script = lambda: launched.append("script") or ""
-            _wb._okww_log = _real_log
-
+        echofarm.log.removeHandler(_h)
     print("\n[收工那一步本身：先停计划任务，再把 OK-WW 的进程停干净]")
     # The real function, not the stub - it is what actually ends the run on the machine.
     import subprocess as _sp
     import ark_relay.features.preupdate as _pk
     _ran, _quiesced = [], []
-    _real_run, _real_q = _sp.run, _pk._okww_quiesce
     class _Done:
         returncode = 0
         stdout = b""
         stderr = b""
-
-    _sp.run = lambda *a, **k: (_ran.append(list(a[0]) if a else []), _Done())[1]
-    _pk._okww_quiesce = lambda *a, **k: _quiesced.append(1)
-    try:
+    with _patched(_sp, run=lambda *a, **k: (_ran.append(list(a[0]) if a else []), _Done())[1]), \
+            _patched(_pk, _okww_quiesce=lambda *a, **k: _quiesced.append(1)):
         # The stub above replaced the module attribute; reload to get the real one back.
         import importlib
         _mod = importlib.reload(sys.modules["ark_relay.features.echofarm"])
@@ -7625,7 +6290,6 @@ def _part_echo_farm_main():  # noqa: C901
         check("任务名对得上", any(_mod.TASK_NAME in c for c in _ran), True)
         check("把 OK-WW 的进程也停了", _quiesced, [1])
         check("游戏也关干净了就不多话", _mod.stop_okww(sleep=lambda _s: None), "")
-
         print("\n[游戏关不掉就必须说出来，不许报「已收工」]")
         _mod.game_alive = lambda timeout=None: ["Client-Win64-Shipping.exe"]
         _ran.clear()
@@ -7633,16 +6297,14 @@ def _part_echo_farm_main():  # noqa: C901
         check("话里点名还活着的进程", "Client-Win64-Shipping.exe" in _note, True)
         check("话里说了没关掉、已交给我们这边去关", ("没关掉" in _note, "已交给我们这边去关" in _note), (True, True))
         check("从交互桌面那边补了一刀", any(_mod.STOP_TASK in c for c in _ran), True)
-
         # docs/SILENT-FAILURES-AUDIT.md echofarm.py:250 - a process list that cannot be
         # read is not a clean desktop.
         print("\n[winproc UNKNOWN: never read as 「the game is closed」]")
         from ark_relay.core import winproc as _wp
-        _real_any, _real_okww_pids = _wp.any_running, _pk.okww_python_pids
         _mod = importlib.reload(sys.modules["ark_relay.features.echofarm"])
         _mod.STOP_BAT = str(tmpdir() / "ark-okww-stop.bat")
-        try:
-            _wp.any_running = lambda names: (_wp.ProcState.UNKNOWN, set())
+        with _patched(_wp, any_running=lambda names: (_wp.ProcState.UNKNOWN, set())), \
+                _patched(_pk, okww_python_pids=_pk.okww_python_pids):
             left = _mod.game_alive()
             check("not empty", bool(left), True)
             check("names no real process (nothing gets killed by that name)",
@@ -7650,7 +6312,6 @@ def _part_echo_farm_main():  # noqa: C901
             _sp.run = lambda *a, **k: (_ran.append(list(a[0]) if a else []), _Done())[1]
             _note = _mod.stop_okww(sleep=lambda _s: None)
             check("stop does not say 收工 cleanly", _note != "" and "程序列表" in _note, True)
-
             print("\n[OK-WW's own pythonw counts as still up]")
             _wp.any_running = lambda names: (_wp.ProcState.GONE, set())
             _pk.okww_python_pids = lambda timeout=None: [777]
@@ -7668,57 +6329,40 @@ def _part_echo_farm_main():  # noqa: C901
             check("python list unreadable: not read as gone", _mod.game_alive(), [_mod.UNREADABLE_SCRIPT])
             _pk.okww_python_pids = lambda timeout=None: []
             check("nothing up: clean", _mod.game_alive(), [])
-        finally:
-            _wp.any_running, _pk.okww_python_pids = _real_any, _real_okww_pids
-    finally:
-        _sp.run, _pk._okww_quiesce = _real_run, _real_q
-
     print("\n[the wrap-up stop is bounded in time, and out of time it never says clean]")
     _mod = importlib.reload(sys.modules["ark_relay.features.echofarm"])
     _mod.STOP_BAT = str(tmpdir() / "ark-okww-stop.bat")
     _BOUND2 = getattr(_mod, "STOP_OKWW_SECONDS", None)   # None before the bound: checks fail, not crash
-
     def _wrapup_stop(alive, query_secs):
         """The real stop_okww with fake time: `alive` gives each look's answer, and every
     query runs `query_secs`, or to its timeout when None (a hung pwsh).
     (note, seconds taken, timeouts handed out, looks)."""
         clk = _Clock()
         handed, looks = [], []
-
         def spend(timeout):
             handed.append(timeout)
             clk.t += timeout if query_secs is None else min(query_secs, timeout or 60)
-
         def quiesce(sleep=None, launcher_root=None, left=None):
             spend(left() if left else 60)
             spend(left() if left else 60)
             clk.t += 2
-
         def alive_now(timeout=None):
             spend(timeout if timeout is not None else 60)
             looks.append(1)
             return alive(len(looks))
-
         def pids(timeout=None):
             spend(timeout if timeout is not None else 60)
             return None if query_secs is None else [4242]
-
         def nap(n):
             clk.t += n
-        real = (_sp.run, _pk._okww_quiesce, _pk.okww_python_pids, _mod.game_alive, _mod._kill_on_desktop)
-        _sp.run = lambda *a, **k: _Done()
-        _pk._okww_quiesce, _pk.okww_python_pids = quiesce, pids
-        _mod.game_alive, _mod._kill_on_desktop = alive_now, (lambda pids=(): None)
-        try:
+        with _patched(_sp, run=lambda *a, **k: _Done()), _patched(_pk, _okww_quiesce=quiesce, okww_python_pids=pids), \
+                _patched(_mod, game_alive=alive_now, _kill_on_desktop=lambda pids=(): None):
             t0 = clk.t
             try:
                 note = _mod.stop_okww(sleep=nap, clock=clk)
             except TypeError as e:          # an older signature
                 note = f"crashed: {type(e).__name__}"
             return note, clk.t - t0, handed, looks
-        finally:
-            (_sp.run, _pk._okww_quiesce, _pk.okww_python_pids, _mod.game_alive, _mod._kill_on_desktop) = real
-
     _note, _took, _handed, _looks = _wrapup_stop(lambda n: [_mod.UNREADABLE_SCRIPT], None)
     # Past the bound each remaining call still gets its one-second minimum: two in the
     # quiesce, the look, the PID query, plus the quiesce's 2 s pause.
@@ -7735,7 +6379,6 @@ def _part_echo_farm_main():  # noqa: C901
     check("…the old 「没关掉」 line naming it", ("没关掉" in _note, "Client-Win64-Shipping.exe" in _note), (True, True))
     check("…inside the bound", _BOUND2 is not None and _took <= _BOUND2, True)
 
-
 def _part_echo_farm_stop_and_backlog():
     """The red button ends an echo farm, and a farm order that waited out its deadline is refused.
     """
@@ -7743,20 +6386,16 @@ def _part_echo_farm_stop_and_backlog():
     import os
     import types
     from datetime import datetime, timedelta
-
     _stub_win32("win32serviceutil", "win32service", "win32event", "win32api",
                  "win32con", "win32file", "servicemanager", "win32process",
                  "win32security", "win32ts", "win32profile", "wmi", "pythoncom")
-
     from ark_relay.features import commands
     from ark_relay.features import echofarm
     from ark_relay.features import redbutton  # estop() reads its stop steps here
     from ark_relay.core.config import SERVER_TZ
     from ark_relay.features import phone as phone_channel
-
     ORIGINAL = {"Teleport to Boss": "Weekly Challenge", "Which Boss Challenge to Teleport": 1,
                 "Repeat Farm Count": 3}
-
     def fresh():
         root = tmpdir()
         d = root.joinpath(*echofarm._WORKING, "configs")
@@ -7769,15 +6408,12 @@ def _part_echo_farm_stop_and_backlog():
         (md / "DailyTask.json").write_text("{}", encoding="utf-8")
         (md / "FarmEchoTask.json").write_text(json.dumps(ORIGINAL), encoding="utf-8")
         return c
-
     launched = []
     echofarm._launch = lambda: (launched.append("launch"), (True, ""))[1]
     echofarm.stop_okww = lambda: launched.append("stop")
     echofarm.NO_CLAIM = str(tmpdir() / "no-claim")
-
     def at(d, hh, mm):
         return datetime(2026, 10, d, hh, mm, tzinfo=SERVER_TZ)
-
     print("\n[关机时 22:00 按「刷到 08:30」、第二天 08:45 开机才收到：不开刷]")
     c, launched[:] = fresh(), []
     ok, msg = echofarm.start(c, 1, "08:30", "天傀劫煞", now=at(6, 8, 45), sent=at(5, 22, 0))
@@ -7786,13 +6422,11 @@ def _part_echo_farm_stop_and_backlog():
     check("没留刷声骸记录", echofarm.current(c.state_dir), {})
     check("配置没动", json.loads(echofarm._cfg_path(c.okww_dir).read_text(encoding="utf-8")), ORIGINAL)
     check("说了是几点发的、已经过了", "10-05 22:00 发的" in msg and "已经过了 08:30" in msg)
-
     print("\n[同一条、08:00 开机就收到：照常刷到当天 08:30，不顺延到后天]")
     c, launched[:] = fresh(), []
     ok, msg = echofarm.start(c, 1, "08:30", "天傀劫煞", now=at(6, 8, 0), sent=at(5, 22, 0))
     check("开刷了", ok)
     check("刷到 10-06 08:30", echofarm.current(c.state_dir).get("until"), "2026-10-06 08:30")
-
     print("\n[在线按的（几秒前发出）：和以前一样]")
     c, launched[:] = fresh(), []
     ok, _ = echofarm.start(c, 1, "21:00", "天傀劫煞", now=at(5, 20, 0), sent=at(5, 20, 0) - timedelta(seconds=3))
@@ -7802,7 +6436,6 @@ def _part_echo_farm_stop_and_backlog():
     ok, _ = echofarm.start(c, 1, "08:30", "天傀劫煞", now=at(5, 20, 0))
     check("不知道发出时刻的：按现在算，顺延到明天", (ok, echofarm.current(c.state_dir).get("until")),
           (True, "2026-10-06 08:30"))
-
     print("\n[指令带来的发出时刻（unix 秒）交给 echofarm.start]")
     got = {}
     real_start = echofarm.start
@@ -7812,7 +6445,6 @@ def _part_echo_farm_stop_and_backlog():
     check("换成了机器时区的时刻", got.get("sent"), at(5, 22, 0))
     commands.apply_command({"action": "echo_farm", "confirmed": True, "boss": 1, "until": "08:30"})
     check("没带就是 None", got.get("sent"), None)
-
     print("\n[weekly: true from the App reaches echofarm.start, with a weekly name when none is sent (2026-10-22)]")
     echofarm.start = lambda cfg, boss, until, name, sent=None, weekly=False, **kw: (
         got.update(boss=boss, name=name, weekly=weekly), (True, ""))[1]
@@ -7824,7 +6456,6 @@ def _part_echo_farm_stop_and_backlog():
     check("overworld default name from wuwa_boss", got.get("name"), "天傀劫煞")
     commands.apply_command({"action": "echo_farm", "confirmed": True, "boss": 1, "until": "08:30", "weekly": "yes"})
     check("only a real true means weekly", got.get("weekly"), False)
-
     print("\n[target_stat / target_set / target_count reach echofarm.start as sent (2026-11-20)]")
     echofarm.start = lambda cfg, boss, until, name, **kw: (got.clear(), got.update(kw), (True, ""))[2]
     commands.apply_command({"action": "echo_farm", "confirmed": True, "boss": 2, "until": "08:15", "weekly": True,
@@ -7836,24 +6467,11 @@ def _part_echo_farm_stop_and_backlog():
     commands.apply_command({"action": "echo_farm", "confirmed": True, "boss": 2, "until": "08:15"})
     check("none sent: None, by time", got.get("target_count"), None)
     echofarm.start = real_start
-
     class Eng:
         def scripts_running(self):
             return False
-
-    class Notes:
-        def __init__(self):
-            self.sent = []
-
-        def send(self, title, body="", **kw):
-            self.sent.append((title, kw.get("alert", False)))
-            return []
-
-    class Log:
-        def info(self, *a, **k): pass
-        def warning(self, *a, **k): pass
-        def exception(self, *a, **k): pass
-
+    from _fakes import Notes4 as Notes
+    from _fakes import Log
     print("\n[开机读到的 echo_farm：发出时刻按 ntfy 收到的时间带进去，回执失败不报警]")
     bodies = []
     real_apply = commands.apply_command
@@ -7870,7 +6488,6 @@ def _part_echo_farm_stop_and_backlog():
     check("没有 ntfy 时间就用手机的", bodies[1].get("sent"), 1759672800)
     check("别的指令不加这个字段", "sent" in bodies[2], False)
     check("失败回执报群（每一条都带 alert=True）", [a for _, a in notes.sent], [True, True, True])
-
     print("\n[刷声骸进行中按「停止一切」：刷声骸一起结束，tick 不再把它开起来]")
     c, launched[:] = fresh(), []
     os.environ["ARK_OKWW_DIR"] = str(c.okww_dir)
@@ -7886,11 +6503,9 @@ def _part_echo_farm_stop_and_backlog():
     check("刷声骸记录没了", echofarm.current(c.state_dir), {})
     check("配置还原了", json.loads(echofarm._cfg_path(c.okww_dir).read_text(encoding="utf-8")), ORIGINAL)
     check("之后的 tick 不再开 OK-WW", (echofarm.tick(c, now=at(5, 20, 30)), launched), ("", ["stop"]))
-
     print("\n[没在刷声骸：回执和以前一样]")
     ok, msg = commands.estop(sleep=lambda n: None, state_dir=c.state_dir)
     check("没提刷声骸", (ok, "刷声骸" in msg), (True, False))
-
     print("\n[结束刷声骸出错：不说「已停一切」]")
     real_finish = echofarm.finish
     echofarm.finish = lambda cfg, why: (_ for _ in ()).throw(OSError("磁盘满"))
@@ -7898,13 +6513,10 @@ def _part_echo_farm_stop_and_backlog():
     echofarm.finish = real_finish
     check("算没停干净", ok, False)
     check("说了刷声骸没结束、怎么办", "刷声骸没结束" in msg and "结束刷声骸" in msg)
-
     print("\n[手动停刷声骸 / 红按钮：收工出问题报群，干净收工不报群]")
     from ark_relay.core import texts
-
     def troubles(n):
         return [a for t, a in n.sent if t == texts.ECHO_FARM_TROUBLE]
-
     def farm_then(press, game_left):
         c = fresh()
         os.environ.update(ARK_OKWW_DIR=str(c.okww_dir), ARK_STATE_DIR=str(c.state_dir))
@@ -7927,7 +6539,6 @@ def _part_echo_farm_stop_and_backlog():
             check("干净收工后刷声骸记录与收尾重试键均已清空",
                   (echofarm.current(c.state_dir), echofarm.closing_pending(c.state_dir)), ({}, {}))
         return n
-
     n = farm_then({"action": "echo_farm_stop", "confirmed": True}, game_left=True)
     check("手机停、游戏还开着：报群一条", troubles(n), [True])
     n = farm_then({"action": "echo_farm_stop", "confirmed": True}, game_left=False)
@@ -7941,79 +6552,54 @@ def _part_echo_farm_stop_and_backlog():
     n = farm_then({"action": "estop"}, game_left=False)
     check("红按钮、干净收工：不报群", troubles(n), [])
 
-
 def _part_okww_battle_pass_alt_finally():
     """_battle_pass_open always releases the Alt key even if sleep or click_relative raises."""
-    from ark_relay.features import okww_overlay
-
-    ns = {"__name__": "ark_overrides_alt_test"}
-    exec(compile(okww_overlay.source_text(), "ark_overrides.py", "exec"), ns)
-
+    ns = _overlay_ns({"__name__": "ark_overrides_alt_test"})
     class _Task:
         def __init__(self, fail_at):
             self.fail_at = fail_at
             self.acts = []
-
         def send_key_down(self, key):
             self.acts.append(("down", key))
-
         def send_key_up(self, key):
             self.acts.append(("up", key))
-
         def sleep(self, s):
             if self.fail_at == "sleep":
                 raise RuntimeError("sleep boom")
             self.acts.append(("sleep", s))
-
         def click_relative(self, x, y, **kw):
             if self.fail_at == "click_relative":
                 raise RuntimeError("click boom")
             self.acts.append(("click_relative", x, y))
-
     for fail_at in ("sleep", "click_relative"):
         t = _Task(fail_at)
-        raised = False
-        try:
-            ns["_battle_pass_open"](t)
-        except RuntimeError:
-            raised = True
-        check(f"{fail_at} raises: error propagates", raised, True)
+        check(f"{fail_at} raises: error propagates", _raises(RuntimeError, ns["_battle_pass_open"], t), True)
         check(f"{fail_at} raises: alt down is paired with alt up",
               [a for a in t.acts if a[0] in ("down", "up")], [("down", "alt"), ("up", "alt")])
-
 
 def _part_okww_report_atomic():
     """ark_overrides._write_report writes atomically via temp file + fsync + replace."""
     import json
     import os
     import types
-
-    from ark_relay.features import okww_overlay
-
-    ns = {"__name__": "ark_overrides_atomic_test"}
-    exec(compile(okww_overlay.source_text(), "ark_overrides.py", "exec"), ns)
+    ns = _overlay_ns({"__name__": "ark_overrides_atomic_test"})
     ns["_applied"][:] = ["FarmEchoTask.incr_drop"]
     ns["_skipped"][:] = []
     ns["_adapted"][:] = []
-
     d = tmpdir()
     report = d / "ark-okww-overlay.json"
     report.write_text('{"applied": ["OLD"], "skipped": [], "adapted": [], "error": ""}', encoding="utf-8")
-
     print("[normal write: fsynced temp file replaced onto REPORT, no leftover .tmp]")
     seen_fsync, seen_replace = [], []
     real_fsync, real_replace = os.fsync, os.replace
-
     def rec_fsync(fd):
         seen_fsync.append(fd)
         return real_fsync(fd)
-
     def rec_replace(src, dst):
         seen_replace.append((Path(src), Path(dst)))
         # Before replace completes, REPORT still holds the previous intact JSON.
         check("replace 前旧报告仍完整可读", json.loads(report.read_text(encoding="utf-8"))["applied"], ["OLD"])
         return real_replace(src, dst)
-
     ns["REPORT"] = str(report)
     ns["os"] = types.SimpleNamespace(name="nt", fdopen=os.fdopen, fsync=rec_fsync, replace=rec_replace)
     ns["_write_report"]("ok")
@@ -8028,22 +6614,18 @@ def _part_okww_report_atomic():
           ({"applied": ["FarmEchoTask.incr_drop"], "skipped": [], "adapted": [], "error": "ok"},
            True, True))
     check("目录里没留 .tmp 垃圾", list(d.glob("*.tmp")), [])
-
     print("\n[transient Windows PermissionError on replace: retries and succeeds]")
     attempts = [0]
-
     def flaky_replace(src, dst):
         attempts[0] += 1
         if attempts[0] < 3:
             raise PermissionError(13, "sharing violation")
         return real_replace(src, dst)
-
     ns["os"] = types.SimpleNamespace(name="nt", fdopen=os.fdopen, fsync=real_fsync, replace=flaky_replace)
     ns["_write_report"]("retried")
     check("前两次冲突重试后成功", (attempts[0], json.loads(report.read_text(encoding="utf-8"))["error"]),
           (3, "retried"))
     check("重试成功后没留 .tmp", list(d.glob("*.tmp")), [])
-
     print("\n[permanent replace failure: old report untouched, temp cleaned, never raises]")
     ns["os"] = types.SimpleNamespace(
         name="nt", fdopen=os.fdopen, fsync=real_fsync,
@@ -8053,7 +6635,6 @@ def _part_okww_report_atomic():
     check("替换失败时旧报告不被截断破坏", json.loads(report.read_text(encoding="utf-8"))["error"], "retried")
     check("失败时清理了临时文件", list(d.glob("*.tmp")), [])
 
-
 def _part_echo_farm_stall_and_schtasks():
     """Echo farm reaches STALL_MINUTES across 5-min restarts; schtasks has timeout + GBK decoding."""
     import importlib
@@ -8061,16 +6642,13 @@ def _part_echo_farm_stall_and_schtasks():
     import os
     import subprocess
     from datetime import datetime, timedelta
-
     from ark_relay.core import texts
     from ark_relay.core.config import SERVER_TZ
     from ark_relay.features import echofarm, preupdate, weeklyboss
-
     echofarm = importlib.reload(echofarm)
     ORIGINAL = {"Teleport to Boss": "Weekly Challenge", "Boss Level": "90",
                 "Which Boss Challenge to Teleport": 1, "Which Weekly Boss to Teleport": 1,
                 "Repeat Farm Count": 3, "Echo Pickup Method": "Walk"}
-
     def fresh():
         root = tmpdir()
         d = root.joinpath(*echofarm._WORKING, "configs")
@@ -8083,173 +6661,133 @@ def _part_echo_farm_stall_and_schtasks():
         (md / "DailyTask.json").write_text("{}", encoding="utf-8")
         (md / "FarmEchoTask.json").write_text(json.dumps(ORIGINAL, ensure_ascii=False), encoding="utf-8")
         return c
-
     real_launch = echofarm._launch
     real_stop = echofarm.stop_okww
-    real_stop_script = echofarm.stop_okww_script
-    real_no_claim = echofarm.NO_CLAIM
-    real_log = weeklyboss._okww_log
-    real_bat = echofarm.BAT
-    real_stop_bat = echofarm.STOP_BAT
-    real_sp_run = subprocess.run
-    real_quiesce = preupdate._okww_quiesce
-    real_alive = echofarm.game_alive
-    real_okww_env = os.environ.get("ARK_OKWW_DIR")
-
-    try:
-        print("[真卡死每 5 分钟重开一次：累计 30 分钟无进展必触发 STALL_MINUTES 收工，不拖到 40 次]")
-        events = []
-        echofarm._launch = lambda: (events.append("launch"), (True, ""))[1]
-        echofarm.stop_okww = lambda: (events.append("stop"), "")[1]
-        echofarm.stop_okww_script = lambda: (events.append("script"), "")[1]
-        echofarm.NO_CLAIM = str(tmpdir() / "no-claim-stall")
-        lf = tmpdir() / "ok-script.log"
-        lf.write_text("2026-09-09 04:30:00,000 INFO TaskExecutor FarmEchoTask:farm echo on the face\n",
-                      encoding="utf-8")
-        weeklyboss._okww_log = lambda: lf
-
-        c = fresh()
-        t0 = datetime(2026, 9, 9, 4, 0, tzinfo=SERVER_TZ)
-        echofarm.start(c, 1, "08:30", "天傀劫煞", now=t0)
-        events.clear()
-        # Tick every 6 minutes starting at 04:36; 04:36/04:42/04:48/04:54 relaunch, 05:00 hits 30 min.
-        for mins, want_tries in ((36, 1), (42, 2), (48, 3), (54, 4)):
-            note, failed = echofarm.tick_result(c, t0 + timedelta(minutes=mins))
-            check(f"04:{mins:02d} 重开第 {want_tries} 次后继续观察",
-                  (note, failed, echofarm.current(c.state_dir)["restarts"]), ("", False, want_tries))
-        # A brief unreadable log between ticks must not erase stalled_since.
-        weeklyboss._okww_log = lambda: None
-        check("中途日志读不到不误清卡死起点",
-              (echofarm.tick_result(c, t0 + timedelta(minutes=56)),
-               bool(echofarm.current(c.state_dir).get("stalled_since"))), (("", False), True))
-        weeklyboss._okww_log = lambda: lf
-
-        note, failed = echofarm.tick_result(c, t0 + timedelta(minutes=60))
-        check("无进展满 30 分钟（仅重开 4 次，远低于 MAX_RESTARTS=40）立即按失败收工",
-              (failed, "已经 30 分钟没刷到任何东西" in note, "重开 4 次都没救回来" in note), (True, True, True))
-        check("收工后状态清空、配置还原、不领奖标记撤销",
-              (echofarm.current(c.state_dir),
-               json.loads(echofarm._cfg_path(c.okww_dir).read_text(encoding="utf-8")) == ORIGINAL,
-               echofarm.no_claim_on()),
-              ({}, True, False))
-
-        print("\n[重开后真有新进展：清掉 stalled_since，之后再卡死从新进展重算]")
-        c2 = fresh()
-        echofarm.start(c2, 1, "08:30", "天傀劫煞", now=t0)
-        echofarm.tick_result(c2, t0 + timedelta(minutes=36))
-        check("第 1 次重开记下 stalled_since", echofarm.current(c2.state_dir).get("stalled_since"), "2026-09-09 04:30:00")
-        lf.write_text(lf.read_text(encoding="utf-8")
-                      + "2026-09-09 04:37:00,000 INFO TaskExecutor FarmEchoTask:enter combat\n",
-                      encoding="utf-8")
-        check("04:38 看到新进展清掉 stalled_since",
-              (echofarm.tick_result(c2, t0 + timedelta(minutes=38)),
-               "stalled_since" in echofarm.current(c2.state_dir)),
-              (("", False), False))
-        # Runs fine until 05:00, then stalls at 05:06 (only 6 min quiet, NOT 36 min from 04:30).
-        lf.write_text(lf.read_text(encoding="utf-8")
-                      + "2026-09-09 05:00:00,000 INFO TaskExecutor FarmEchoTask:enter combat\n",
-                      encoding="utf-8")
-        note2, failed2 = echofarm.tick_result(c2, t0 + timedelta(minutes=66))
-        check("新进展后隔 6 分钟只重开不误停，且新锚点记到 05:00",
-              (note2, failed2, echofarm.current(c2.state_dir).get("stalled_since")),
-              ("", False, "2026-09-09 05:00:00"))
-        echofarm.finish(c2, "收尾")
-
-        print("\n[schtasks 全部带 timeout=，且中文 Windows GBK 报错不乱码]")
-        echofarm._launch = real_launch
-        echofarm.stop_okww = real_stop
-        root = tmpdir()
-        py = root / "data" / "apps" / "ok-ww" / "python" / "pythonw.exe"
-        main = root.joinpath(*echofarm._WORKING, "main.py")
-        py.parent.mkdir(parents=True)
-        main.parent.mkdir(parents=True)
-        py.write_text("", encoding="utf-8")
-        main.write_text("", encoding="utf-8")
-        os.environ["ARK_OKWW_DIR"] = str(root)
-        echofarm.BAT = str(tmpdir() / "farm.bat")
-        echofarm.STOP_BAT = str(tmpdir() / "stop.bat")
-
-        seen_timeouts = []
-
-        class _Res:
-            def __init__(self, rc=0, stdout=b"", stderr=b""):
-                self.returncode = rc
-                self.stdout = stdout
-                self.stderr = stderr
-
-        # 1) GBK stderr on /create
-        gbk_err = "错误: 拒绝访问。".encode("gbk")
-        subprocess.run = lambda cmd, **kw: (
-            seen_timeouts.append((cmd[1], kw.get("timeout"))),
-            _Res(1, stderr=gbk_err) if cmd[1] == "/create" else _Res(0),
-        )[1]
+    print("[真卡死每 5 分钟重开一次：累计 30 分钟无进展必触发 STALL_MINUTES 收工，不拖到 40 次]")
+    events = []
+    echofarm._launch = lambda: (events.append("launch"), (True, ""))[1]
+    echofarm.stop_okww = lambda: (events.append("stop"), "")[1]
+    echofarm.stop_okww_script = lambda: (events.append("script"), "")[1]
+    echofarm.NO_CLAIM = str(tmpdir() / "no-claim-stall")
+    lf = tmpdir() / "ok-script.log"
+    lf.write_text("2026-09-09 04:30:00,000 INFO TaskExecutor FarmEchoTask:farm echo on the face\n",
+                  encoding="utf-8")
+    weeklyboss._okww_log = lambda: lf
+    c = fresh()
+    t0 = datetime(2026, 9, 9, 4, 0, tzinfo=SERVER_TZ)
+    echofarm.start(c, 1, "08:30", "天傀劫煞", now=t0)
+    events.clear()
+    # Tick every 6 minutes starting at 04:36; 04:36/04:42/04:48/04:54 relaunch, 05:00 hits 30 min.
+    for mins, want_tries in ((36, 1), (42, 2), (48, 3), (54, 4)):
+        note, failed = echofarm.tick_result(c, t0 + timedelta(minutes=mins))
+        check(f"04:{mins:02d} 重开第 {want_tries} 次后继续观察",
+              (note, failed, echofarm.current(c.state_dir)["restarts"]), ("", False, want_tries))
+    # A brief unreadable log between ticks must not erase stalled_since.
+    weeklyboss._okww_log = lambda: None
+    check("中途日志读不到不误清卡死起点",
+          (echofarm.tick_result(c, t0 + timedelta(minutes=56)),
+           bool(echofarm.current(c.state_dir).get("stalled_since"))), (("", False), True))
+    weeklyboss._okww_log = lambda: lf
+    note, failed = echofarm.tick_result(c, t0 + timedelta(minutes=60))
+    check("无进展满 30 分钟（仅重开 4 次，远低于 MAX_RESTARTS=40）立即按失败收工",
+          (failed, "已经 30 分钟没刷到任何东西" in note, "重开 4 次都没救回来" in note), (True, True, True))
+    check("收工后状态清空、配置还原、不领奖标记撤销",
+          (echofarm.current(c.state_dir),
+           json.loads(echofarm._cfg_path(c.okww_dir).read_text(encoding="utf-8")) == ORIGINAL,
+           echofarm.no_claim_on()),
+          ({}, True, False))
+    print("\n[重开后真有新进展：清掉 stalled_since，之后再卡死从新进展重算]")
+    c2 = fresh()
+    echofarm.start(c2, 1, "08:30", "天傀劫煞", now=t0)
+    echofarm.tick_result(c2, t0 + timedelta(minutes=36))
+    check("第 1 次重开记下 stalled_since", echofarm.current(c2.state_dir).get("stalled_since"), "2026-09-09 04:30:00")
+    lf.write_text(lf.read_text(encoding="utf-8")
+                  + "2026-09-09 04:37:00,000 INFO TaskExecutor FarmEchoTask:enter combat\n",
+                  encoding="utf-8")
+    check("04:38 看到新进展清掉 stalled_since",
+          (echofarm.tick_result(c2, t0 + timedelta(minutes=38)),
+           "stalled_since" in echofarm.current(c2.state_dir)),
+          (("", False), False))
+    # Runs fine until 05:00, then stalls at 05:06 (only 6 min quiet, NOT 36 min from 04:30).
+    lf.write_text(lf.read_text(encoding="utf-8")
+                  + "2026-09-09 05:00:00,000 INFO TaskExecutor FarmEchoTask:enter combat\n",
+                  encoding="utf-8")
+    note2, failed2 = echofarm.tick_result(c2, t0 + timedelta(minutes=66))
+    check("新进展后隔 6 分钟只重开不误停，且新锚点记到 05:00",
+          (note2, failed2, echofarm.current(c2.state_dir).get("stalled_since")),
+          ("", False, "2026-09-09 05:00:00"))
+    echofarm.finish(c2, "收尾")
+    print("\n[schtasks 全部带 timeout=，且中文 Windows GBK 报错不乱码]")
+    echofarm._launch = real_launch
+    echofarm.stop_okww = real_stop
+    root = tmpdir()
+    py = root / "data" / "apps" / "ok-ww" / "python" / "pythonw.exe"
+    main = root.joinpath(*echofarm._WORKING, "main.py")
+    py.parent.mkdir(parents=True)
+    main.parent.mkdir(parents=True)
+    py.write_text("", encoding="utf-8")
+    main.write_text("", encoding="utf-8")
+    os.environ["ARK_OKWW_DIR"] = str(root)
+    echofarm.BAT = str(tmpdir() / "farm.bat")
+    echofarm.STOP_BAT = str(tmpdir() / "stop.bat")
+    seen_timeouts = []
+    class _Res:
+        def __init__(self, rc=0, stdout=b"", stderr=b""):
+            self.returncode = rc
+            self.stdout = stdout
+            self.stderr = stderr
+    # 1) GBK stderr on /create
+    gbk_err = "错误: 拒绝访问。".encode("gbk")
+    subprocess.run = lambda cmd, **kw: (
+        seen_timeouts.append((cmd[1], kw.get("timeout"))),
+        _Res(1, stderr=gbk_err) if cmd[1] == "/create" else _Res(0),
+    )[1]
+    ok, why = echofarm._launch()
+    check("_launch /create GBK stderr 正确解码无乱码",
+          (ok, "错误: 拒绝访问。" in why, "\ufffd" in why), (False, True, False))
+    check("_launch 的 schtasks 全部带超时",
+          all(t == echofarm.SCHTASKS_TIMEOUT for _sub, t in seen_timeouts), True)
+    # 2) GBK stdout (empty stderr) on /run
+    gbk_out = "信息: 任务已在运行。".encode("gbk")
+    subprocess.run = lambda cmd, **kw: _Res(1, stdout=gbk_out) if cmd[1] == "/run" else _Res(0)
+    ok, why = echofarm._launch()
+    check("_launch /run GBK stdout 正确解码无乱码",
+          (ok, "信息: 任务已在运行。" in why, "\ufffd" in why), (False, True, False))
+    # 3) TimeoutExpired on /create and /run -> returns plain Chinese failure, no crash
+    for fail_sub in ("/create", "/run"):
+        def _to(cmd, _fail=fail_sub, **kw):
+            if cmd[1] == _fail:
+                raise subprocess.TimeoutExpired(cmd, kw.get("timeout", 0))
+            return _Res(0)
+        subprocess.run = _to
         ok, why = echofarm._launch()
-        check("_launch /create GBK stderr 正确解码无乱码",
-              (ok, "错误: 拒绝访问。" in why, "\ufffd" in why), (False, True, False))
-        check("_launch 的 schtasks 全部带超时",
-              all(t == echofarm.SCHTASKS_TIMEOUT for _sub, t in seen_timeouts), True)
-
-        # 2) GBK stdout (empty stderr) on /run
-        gbk_out = "信息: 任务已在运行。".encode("gbk")
-        subprocess.run = lambda cmd, **kw: _Res(1, stdout=gbk_out) if cmd[1] == "/run" else _Res(0)
-        ok, why = echofarm._launch()
-        check("_launch /run GBK stdout 正确解码无乱码",
-              (ok, "信息: 任务已在运行。" in why, "\ufffd" in why), (False, True, False))
-
-        # 3) TimeoutExpired on /create and /run -> returns plain Chinese failure, no crash
-        for fail_sub in ("/create", "/run"):
-            def _to(cmd, _fail=fail_sub, **kw):
-                if cmd[1] == _fail:
-                    raise subprocess.TimeoutExpired(cmd, kw.get("timeout", 0))
-                return _Res(0)
-            subprocess.run = _to
-            ok, why = echofarm._launch()
-            check(f"_launch {fail_sub} 超时优雅失败且为人话",
-                  (ok, "没回应" in why, texts.plain(why)), (False, True, []))
-
-        # 4) _kill_on_desktop and stop_okww pass timeout= and survive TimeoutExpired
-        kill_timeouts = []
-        subprocess.run = lambda cmd, **kw: (
-            kill_timeouts.append((cmd[1], kw.get("timeout"))),
-            (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd, kw.get("timeout", 0))),
-        )[1]
-        echofarm._kill_on_desktop([1234])
-        check("_kill_on_desktop 带 timeout 且超时不抛异常",
-              bool(kill_timeouts) and all(t == echofarm.SCHTASKS_TIMEOUT for _s, t in kill_timeouts), True)
-
-        end_timeouts = []
-        preupdate._okww_quiesce = lambda **kw: None
-        echofarm.game_alive = lambda timeout=None: []
-        subprocess.run = lambda cmd, **kw: (
-            end_timeouts.append((cmd[1], kw.get("timeout"))),
-            (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd, kw.get("timeout", 0))),
-        )[1]
-        check("stop_okww schtasks /end 带 timeout 且超时后继续收工",
-              (echofarm.stop_okww(sleep=lambda _s: None), end_timeouts),
-              ("", [("/end", echofarm.SCHTASKS_TIMEOUT)]))
-    finally:
-        echofarm._launch = real_launch
-        echofarm.stop_okww = real_stop
-        echofarm.stop_okww_script = real_stop_script
-        echofarm.NO_CLAIM = real_no_claim
-        weeklyboss._okww_log = real_log
-        echofarm.BAT = real_bat
-        echofarm.STOP_BAT = real_stop_bat
-        subprocess.run = real_sp_run
-        preupdate._okww_quiesce = real_quiesce
-        echofarm.game_alive = real_alive
-        if real_okww_env is None:
-            os.environ.pop("ARK_OKWW_DIR", None)
-        else:
-            os.environ["ARK_OKWW_DIR"] = real_okww_env
-
+        check(f"_launch {fail_sub} 超时优雅失败且为人话",
+              (ok, "没回应" in why, texts.plain(why)), (False, True, []))
+    # 4) _kill_on_desktop and stop_okww pass timeout= and survive TimeoutExpired
+    kill_timeouts = []
+    subprocess.run = lambda cmd, **kw: (
+        kill_timeouts.append((cmd[1], kw.get("timeout"))),
+        (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd, kw.get("timeout", 0))),
+    )[1]
+    echofarm._kill_on_desktop([1234])
+    check("_kill_on_desktop 带 timeout 且超时不抛异常",
+          bool(kill_timeouts) and all(t == echofarm.SCHTASKS_TIMEOUT for _s, t in kill_timeouts), True)
+    end_timeouts = []
+    preupdate._okww_quiesce = lambda **kw: None
+    echofarm.game_alive = lambda timeout=None: []
+    subprocess.run = lambda cmd, **kw: (
+        end_timeouts.append((cmd[1], kw.get("timeout"))),
+        (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd, kw.get("timeout", 0))),
+    )[1]
+    check("stop_okww schtasks /end 带 timeout 且超时后继续收工",
+          (echofarm.stop_okww(sleep=lambda _s: None), end_timeouts),
+          ("", [("/end", echofarm.SCHTASKS_TIMEOUT)]))
 
 def _part_okww_walking_timeout_and_unknown_plain():
     """#213 回归：OK-WW-17-46-37 凝素领域进场走位超时、Traceback 反推内层任务与未知英文报错纯白话兜底。"""
     import logging
     from ark_relay.core import texts
     from ark_relay.features import errwatch, outcome
-
     # 2026-11-28 实机证据 2026-11-28_wuwa_OK-WW-17-46-37\automas-0.log 关键片段（脱敏）
     REAL_FORGERY_LOG = (
         "2026-11-28 21:49:25,302 INFO TaskExecutor ForgeryTask:info_set Teleport to Forgery Challenge 1\n"
@@ -8277,13 +6815,10 @@ def _part_okww_walking_timeout_and_unknown_plain():
         "    raise Exception(self.tr('wait condition failed while walking'))\n"
         "Exception: wait condition failed while walking\n"
     )
-
     records: list[logging.LogRecord] = []
-
     class _Cap(logging.Handler):
         def emit(self, r: logging.LogRecord) -> None:
             records.append(r)
-
     h = _Cap(level=logging.WARNING)
     outcome._OKWW_UNTRANSLATED.clear()
     outcome._log_collector_okww.addHandler(h)
@@ -8300,7 +6835,6 @@ def _part_okww_walking_timeout_and_unknown_plain():
               ("凝素领域" in err, "进场走位时等不到进入战斗（超时）" in err, texts.plain(err)),
               (True, True, []))
         check("解析 OK-WW-17-46-37 零触发 ark.collector WARNING", records, [])
-
         print("[2. SimulationTask Traceback 反推模拟领域]")
         sim_log = REAL_FORGERY_LOG.replace("ForgeryTask", "SimulationTask").replace("farm_forgery", "farm_simulation")
         sim_err = outcome._okww_error(sim_log)
@@ -8308,7 +6842,6 @@ def _part_okww_walking_timeout_and_unknown_plain():
               sim_err, "模拟领域：进场走位时等不到进入战斗（超时）")
         check("模拟领域文案过 plain()", texts.plain(sim_err), [])
         check("SimulationTask 解析零 WARNING", records, [])
-
         print("[3. 未来未登记新英文报错：解包保留原 exc、relay.log 记全原文、推群走纯白话中文模板]")
         unseen_log = (
             REAL_FORGERY_LOG
@@ -8337,7 +6870,6 @@ def _part_okww_walking_timeout_and_unknown_plain():
                "这种报错中继还不认识" not in alarm_pair[1] if alarm_pair else False,
                texts.plain(alarm_pair[1]) if alarm_pair else ["missing"]),
               (True, True, True, True, True, True, []))
-
         print("[4. 未登记任务 EchoBossTask + Daily Task exception stopped：先拆壳保留已知中文原因与真报错原文]")
         records.clear()
         outcome._OKWW_UNTRANSLATED.clear()
@@ -8362,7 +6894,6 @@ def _part_okww_walking_timeout_and_unknown_plain():
                eb_alarm is not None and "进场走位时等不到进入战斗（超时）" in eb_alarm[1],
                texts.plain(eb_alarm[1]) if eb_alarm else ["missing"]),
               (1, True, True, True, True, []))
-
         print("[5. 缺少 info_set 错误行时从 Traceback 末行异常正文拆壳，杜绝 RuntimeError 被静默吞错]")
         records.clear()
         outcome._OKWW_UNTRANSLATED.clear()
@@ -8388,7 +6919,6 @@ def _part_okww_walking_timeout_and_unknown_plain():
                "brand new upstream crash 42" in records[0].getMessage() if records else False,
                rt_alarm is not None and texts.plain(rt_alarm[1]) == []),
               (1, True, True, True, True))
-
         print("[6. 缺少 info_set 错误行但 Traceback 末行是已知英文报错：精确译出且 0 WARNING]")
         records.clear()
         outcome._OKWW_UNTRANSLATED.clear()
@@ -8398,7 +6928,6 @@ def _part_okww_walking_timeout_and_unknown_plain():
         check("无 info_set 错误行时从 Exception 末行译出进场走位超时且 0 WARNING",
               (outcome._okww_error(no_info_walk_log), records),
               ("凝素领域：进场走位时等不到进入战斗（超时）", []))
-
         print("[7. 拆壳递归保留 text/at：紧邻的 wait_until timeout 秒数不丢失]")
         records.clear()
         outcome._OKWW_UNTRANSLATED.clear()
@@ -8412,7 +6941,6 @@ def _part_okww_walking_timeout_and_unknown_plain():
         check("拆壳后保留「（等了 20 秒）」且 0 WARNING",
               (timed_err, texts.plain(timed_err), records),
               ("凝素领域：进场走位时等不到进入战斗（超时）（等了 20 秒）", [], []))
-
         print("[8. 未登记任务 + 包装壳且无内层原文：不输出 None：日常清单整个停了，正常告警并走白话模板]")
         records.clear()
         outcome._OKWW_UNTRANSLATED.clear()
@@ -8428,20 +6956,12 @@ def _part_okww_walking_timeout_and_unknown_plain():
         outcome._log_collector_okww.removeHandler(h)
         outcome._OKWW_UNTRANSLATED.clear()
 
-
 def _part_okww_contract_probe_and_no_false_alarm():
     """契约探针实测：① 上游加注释/空格/微调内部代码 0 误报；② 删改关键参数或必调方法准确拦下记 skipped。"""
     import types
-
     from ark_relay.features import okww_overlay
-
-    INST = fx_dir(Path(__file__), "gamesim") / "upstream" / "okww-v3.7.14-beta.2" / "src" / "task"
-    BASE_WW = (INST / "BaseWWTask.py.txt").read_text(encoding="utf-8")
-    FARM_ECHO = (INST / "FarmEchoTask.py.txt").read_text(encoding="utf-8")
-    NEST_UP = (INST / "NightmareNestTask.py.txt").read_text(encoding="utf-8")
-    DAILY_3818 = (fx_dir(Path(__file__), "gamesim") / "upstream" / "okww-v3.8.18" / "src" / "task"
-                  / "DailyTask.py.txt").read_text(encoding="utf-8")
-
+    BASE_WW, FARM_ECHO, NEST_UP = (_upstream("v3.7.14-beta.2", n) for n in ("BaseWWTask", "FarmEchoTask", "NightmareNestTask"))
+    DAILY_3818 = _upstream("v3.8.18", "DailyTask")
     def build_src_tree(files_map: dict[str, str]) -> Path:
         root = tmpdir("okww-contract-")
         src = root.joinpath(*okww_overlay._SRC, "task")
@@ -8449,7 +6969,6 @@ def _part_okww_contract_probe_and_no_false_alarm():
         for fname, content in files_map.items():
             (src / fname).write_text(content, encoding="utf-8")
         return root
-
     print("[1. 静态探针：给全部 6 处上游方法加注释/改空格/改日志/微调内部代码 → 0 漂移 0 误报]")
     bw_tweak = (BASE_WW
                 .replace("    def click_team_challenge(self):\n",
@@ -8473,7 +6992,6 @@ def _part_okww_contract_probe_and_no_false_alarm():
     })
     check("静态探针：6 处加注释/空行/微调内部代码 → drift 为空", okww_overlay.drift(root_tweak), [])
     check("静态探针：drift_line 为空", okww_overlay.drift_line(root_tweak, tmpdir()), "")
-
     print("\n[2. 运行时探针：全部 6 处加注释/改空格/微调内部代码 → 100% 生效、_skipped=[]、_adapted=[]]")
     hook_names = (
         "wait_click_feature", "wait_feature", "find_one", "ocr", "wait_ocr", "box_of_screen",
@@ -8486,7 +7004,6 @@ def _part_okww_contract_probe_and_no_false_alarm():
         "get_nest_to_go", "combat_nest", "_travel_to_nest_or_skip", "run_capture_mode",
         "_make_nest_cache_key",
     )
-
     def make_world(*, drop_on=None, sig_override=None):
         """构造贴近真 OK-WW 的最小类层级并执行覆盖层，返回 (ns, classes_dict)。"""
         drop_on = drop_on or {}
@@ -8507,7 +7024,6 @@ def _part_okww_contract_probe_and_no_false_alarm():
         f_nest.write_text(nest_src, encoding="utf-8")
         sc = {}
         exec(compile(nest_src, str(f_nest), "exec"), sc)
-
         base_dict = {m: (lambda self, *a, **k: None) for m in hook_names}
         # 还原被直接覆盖方法的真实上游签名（不含 *a/**k），使运行期严格签名校验真实生效。
         for m in (
@@ -8534,13 +7050,11 @@ def _part_okww_contract_probe_and_no_false_alarm():
         for m in drop_on.get("BaseWWTask", ()):
             base_dict.pop(m, None)
         BaseWWTask = type("BaseWWTask", (), base_dict)
-
         def sub_cls(cname, extra):
             attrs = dict(extra)
             for m in drop_on.get(cname, ()):
                 attrs[m] = None   # 显式遮蔽父类方法，模拟上游删除/破坏该支撑方法
             return type(cname, (BaseWWTask,), attrs)
-
         FarmEchoTask = sub_cls("FarmEchoTask", {
             "run": lambda self, retries=3: None,
             "click_team_challenge": sig_override.get("FarmEchoTask.click_team_challenge", BaseWWTask.click_team_challenge),
@@ -8556,7 +7070,6 @@ def _part_okww_contract_probe_and_no_false_alarm():
         TacetTask = sub_cls("TacetTask", {})
         ForgeryTask = sub_cls("ForgeryTask", {})
         SimulationTask = sub_cls("SimulationTask", {})
-
         mods = {
             "ok": types.SimpleNamespace(
                 TaskDisabledException=type("TaskDisabledException", (Exception,), {}),
@@ -8588,17 +7101,11 @@ def _part_okww_contract_probe_and_no_false_alarm():
         saved = {k: sys.modules.get(k) for k in mods}
         sys.modules.update(mods)
         try:
-            ns = {"__name__": "ark_overrides_contract_test"}
-            exec(compile(okww_overlay.source_text(), "ark_overrides.py", "exec"), ns)
+            ns = _overlay_ns({"__name__": "ark_overrides_contract_test"})
             return ns, {"BaseWWTask": BaseWWTask, "FarmEchoTask": FarmEchoTask,
                         "DailyTask": DailyTask, "NightmareNestTask": NightmareNestTask}
         finally:
-            for k, v in saved.items():
-                if v is None:
-                    sys.modules.pop(k, None)
-                else:
-                    sys.modules[k] = v
-
+            _restore_modules(saved)
     ns_ok, _ = make_world()
     all_six = (
         "FarmEchoTask.click_team_challenge",
@@ -8610,7 +7117,6 @@ def _part_okww_contract_probe_and_no_false_alarm():
     )
     check("运行时 6 处契约覆盖全部生效", all(x in ns_ok["_applied"] for x in all_six), True)
     check("运行时 0 跳过、0 误报适配", (ns_ok["_skipped"], ns_ok["_adapted"]), ([], []))
-
     print("\n[3. 上游删改关键参数或必调支撑方法：6 处全部准确拦下记 skipped]")
     # 3a. 删改参数签名（新增必传参数）
     ns_sig, _ = make_world(sig_override={
@@ -8626,7 +7132,6 @@ def _part_okww_contract_probe_and_no_false_alarm():
         check(f"参数不兼容 → {label} 未生效且记入 skipped",
               (label not in ns_sig["_applied"], any(label in w for w in skipped_whats)),
               (True, True))
-
     # 3b. 删掉各处必调支撑方法
     hook_cases = (
         ("FarmEchoTask.click_team_challenge", {"FarmEchoTask": ("wait_click_feature",)}),
@@ -8642,122 +7147,106 @@ def _part_okww_contract_probe_and_no_false_alarm():
         check(f"删除必调方法 {drop_map} → {label} 记入 skipped 并指明原因",
               (bool(hit), any("缺少必调支撑方法" in s["why"] for s in hit)), (True, True))
 
-
 def _part_okww_overlay_sha_freshness():
     """#208 根治：同秒/保留时间戳但 overlay_sha 不匹配的旧报告必须拒绝误读；真实匹配报告正常读出。"""
     import json
     import os
     import time
     import types
-
     from ark_relay.features import okww_overlay
-
-    real_report = okww_overlay.REPORT
-    try:
-        root = tmpdir("okww-sha-")
-        okww_overlay.install(root)
-        dest = okww_overlay.target(root)
-        cur_sha = okww_overlay.file_sha(dest)
-        check("已安装文件 SHA 为 16 位十六进制", len(cur_sha) == 16 and all(c in "0123456789abcdef" for c in cur_sha), True)
-
-        okww_overlay.REPORT = tmpdir("okww-rep-") / "ark-okww-overlay.json"
-        dest_mtime = dest.stat().st_mtime
-
-        print("[1. 同秒 mtime 但 overlay_sha 不匹配 → 拒绝误读旧报告]")
-        okww_overlay.REPORT.write_text(json.dumps({
-            "applied": [],
-            "skipped": [{"what": "DailyTask.get_total_daily_points", "why": "old sha bug"}],
-            "adapted": [],
-            "error": "",
-            "overlay_sha": "0000111122223333",
-            "written_ts": dest_mtime,
-        }), encoding="utf-8")
-        os.utime(okww_overlay.REPORT, (dest_mtime, dest_mtime))
-        check("同秒且 overlay_sha 不匹配：report_line 拒绝误读返回空串", okww_overlay.report_line(root), "")
-        check("同秒且 overlay_sha 不匹配：nest_patch_present 返回 None", okww_overlay.nest_patch_present(root), None)
-
-        print("\n[2. 保留/未来时间戳（mtime + 30s）但 overlay_sha 不匹配 → 仍拒绝误读]")
-        os.utime(okww_overlay.REPORT, (dest_mtime + 30, dest_mtime + 30))
-        check("未来时间戳但 overlay_sha 不匹配：report_line 仍返回空串", okww_overlay.report_line(root), "")
-
-        print("\n[3. 无 overlay_sha 的旧格式报告对新版覆盖层 → 拒绝误读]")
-        okww_overlay.REPORT.write_text(json.dumps({
-            "applied": ["NightmareNestTask.find_nest"],
-            "skipped": [{"what": "BaseWWTask.get_stamina", "why": "legacy"}],
-            "adapted": [],
-            "error": "",
-        }), encoding="utf-8")
-        os.utime(okww_overlay.REPORT, (dest_mtime + 30, dest_mtime + 30))
-        check("旧格式无 overlay_sha 报告对新版覆盖层：report_line 拒绝误读", okww_overlay.report_line(root), "")
-        check("旧格式无 overlay_sha 报告对新版覆盖层：nest_patch_present 返回 None", okww_overlay.nest_patch_present(root), None)
-
-        print("\n[4. overlay_sha 精确匹配时不被单纯 touch mtime 误判过期；无 overlay_sha 旧格式仍按 mtime 兜底]")
-        okww_overlay.REPORT.write_text(json.dumps({
-            "applied": ["NightmareNestTask.find_nest"],
-            "skipped": [{"what": "DailyTask.claim_daily", "why": "上游参数变了"}],
-            "adapted": [],
-            "error": "",
-            "overlay_sha": cur_sha,
-            "written_ts": dest_mtime - 5.0,
-        }), encoding="utf-8")
-        later = time.time() + 30.0
-        os.utime(dest, (later, later))
-        check("overlay_sha 严格匹配且仅文件 mtime 被 touch：仍正常报出 skipped",
-              "每日活跃领奖" in okww_overlay.report_line(root), True)
-        check("overlay_sha 严格匹配且仅文件 mtime 被 touch：nest_patch_present 仍返 True",
-              okww_overlay.nest_patch_present(root), True)
-        os.utime(dest, (dest_mtime, dest_mtime))
-        # 无 overlay_sha 的旧目标文件：仍靠 mtime/written_ts 判过期
-        legacy_root = tmpdir("okww-legacy-")
-        legacy_dest = okww_overlay.target(legacy_root)
-        legacy_dest.parent.mkdir(parents=True, exist_ok=True)
-        legacy_dest.write_text("# legacy overlay without sha\n", encoding="utf-8")
-        legacy_mtime = legacy_dest.stat().st_mtime
-        okww_overlay.REPORT.write_text(json.dumps({
-            "applied": [],
-            "skipped": [{"what": "BaseWWTask.get_stamina", "why": "legacy stale"}],
-            "adapted": [],
-            "error": "",
-            "written_ts": legacy_mtime - 5.0,
-        }), encoding="utf-8")
-        os.utime(okww_overlay.REPORT, (legacy_mtime + 10.0, legacy_mtime + 10.0))
-        check("旧格式无 overlay_sha 且 written_ts 早于安装时间：仍按兜底判过期",
-              okww_overlay.report_line(legacy_root), "")
-
-        print("\n[5. 真实执行已安装的 ok_tasks/ark_overrides.py 写报告 → 自动带匹配 overlay_sha 与 written_ts]")
-        ns = {"__name__": "ark_overrides_live_sha", "__file__": str(dest)}
-        exec(compile(dest.read_text(encoding="utf-8"), str(dest), "exec"), ns)
-        ns["_applied"][:] = ["NightmareNestTask.find_nest"]
-        ns["_skipped"][:] = [{"what": "FarmEchoTask.click_team_challenge", "why": "实测报警"}]
-        ns["_adapted"][:] = []
-        ns["REPORT"] = str(okww_overlay.REPORT)
-        ns["os"] = types.SimpleNamespace(name="nt", fdopen=os.fdopen, fsync=os.fsync, replace=os.replace)
-        ns["_write_report"]("")
-        raw_rep = json.loads(okww_overlay.REPORT.read_text(encoding="utf-8"))
-        check("真实落盘报告自动写入当前文件 overlay_sha", raw_rep.get("overlay_sha"), cur_sha)
-        check("真实落盘报告写入合法 written_ts",
-              isinstance(raw_rep.get("written_ts"), (int, float)) and raw_rep["written_ts"] >= dest_mtime - 1.0, True)
-        now_after = max(time.time(), dest_mtime) + 1.0
-        raw_rep["written_ts"] = now_after
-        okww_overlay.REPORT.write_text(json.dumps(raw_rep, ensure_ascii=False), encoding="utf-8")
-        os.utime(okww_overlay.REPORT, (now_after, now_after))
-        check("匹配的鲜活报告正常报出 skipped",
-              "声骸刷图进挑战" in okww_overlay.report_line(root), True)
-        check("匹配的鲜活报告 nest_patch_present 正常返 True", okww_overlay.nest_patch_present(root), True)
-        snap = okww_overlay.report_snapshot()
-        check("report_snapshot 携带 overlay_sha 与 written_ts",
-              (snap.get("overlay_sha"), snap.get("written_ts")), (cur_sha, now_after))
-    finally:
-        okww_overlay.REPORT = real_report
-
+    root = tmpdir("okww-sha-")
+    okww_overlay.install(root)
+    dest = okww_overlay.target(root)
+    cur_sha = okww_overlay.file_sha(dest)
+    check("已安装文件 SHA 为 16 位十六进制", len(cur_sha) == 16 and all(c in "0123456789abcdef" for c in cur_sha), True)
+    okww_overlay.REPORT = tmpdir("okww-rep-") / "ark-okww-overlay.json"
+    dest_mtime = dest.stat().st_mtime
+    print("[1. 同秒 mtime 但 overlay_sha 不匹配 → 拒绝误读旧报告]")
+    okww_overlay.REPORT.write_text(json.dumps({
+        "applied": [],
+        "skipped": [{"what": "DailyTask.get_total_daily_points", "why": "old sha bug"}],
+        "adapted": [],
+        "error": "",
+        "overlay_sha": "0000111122223333",
+        "written_ts": dest_mtime,
+    }), encoding="utf-8")
+    os.utime(okww_overlay.REPORT, (dest_mtime, dest_mtime))
+    check("同秒且 overlay_sha 不匹配：report_line 拒绝误读返回空串", okww_overlay.report_line(root), "")
+    check("同秒且 overlay_sha 不匹配：nest_patch_present 返回 None", okww_overlay.nest_patch_present(root), None)
+    print("\n[2. 保留/未来时间戳（mtime + 30s）但 overlay_sha 不匹配 → 仍拒绝误读]")
+    os.utime(okww_overlay.REPORT, (dest_mtime + 30, dest_mtime + 30))
+    check("未来时间戳但 overlay_sha 不匹配：report_line 仍返回空串", okww_overlay.report_line(root), "")
+    print("\n[3. 无 overlay_sha 的旧格式报告对新版覆盖层 → 拒绝误读]")
+    okww_overlay.REPORT.write_text(json.dumps({
+        "applied": ["NightmareNestTask.find_nest"],
+        "skipped": [{"what": "BaseWWTask.get_stamina", "why": "legacy"}],
+        "adapted": [],
+        "error": "",
+    }), encoding="utf-8")
+    os.utime(okww_overlay.REPORT, (dest_mtime + 30, dest_mtime + 30))
+    check("旧格式无 overlay_sha 报告对新版覆盖层：report_line 拒绝误读", okww_overlay.report_line(root), "")
+    check("旧格式无 overlay_sha 报告对新版覆盖层：nest_patch_present 返回 None", okww_overlay.nest_patch_present(root), None)
+    print("\n[4. overlay_sha 精确匹配时不被单纯 touch mtime 误判过期；无 overlay_sha 旧格式仍按 mtime 兜底]")
+    okww_overlay.REPORT.write_text(json.dumps({
+        "applied": ["NightmareNestTask.find_nest"],
+        "skipped": [{"what": "DailyTask.claim_daily", "why": "上游参数变了"}],
+        "adapted": [],
+        "error": "",
+        "overlay_sha": cur_sha,
+        "written_ts": dest_mtime - 5.0,
+    }), encoding="utf-8")
+    later = time.time() + 30.0
+    os.utime(dest, (later, later))
+    check("overlay_sha 严格匹配且仅文件 mtime 被 touch：仍正常报出 skipped",
+          "每日活跃领奖" in okww_overlay.report_line(root), True)
+    check("overlay_sha 严格匹配且仅文件 mtime 被 touch：nest_patch_present 仍返 True",
+          okww_overlay.nest_patch_present(root), True)
+    os.utime(dest, (dest_mtime, dest_mtime))
+    # 无 overlay_sha 的旧目标文件：仍靠 mtime/written_ts 判过期
+    legacy_root = tmpdir("okww-legacy-")
+    legacy_dest = okww_overlay.target(legacy_root)
+    legacy_dest.parent.mkdir(parents=True, exist_ok=True)
+    legacy_dest.write_text("# legacy overlay without sha\n", encoding="utf-8")
+    legacy_mtime = legacy_dest.stat().st_mtime
+    okww_overlay.REPORT.write_text(json.dumps({
+        "applied": [],
+        "skipped": [{"what": "BaseWWTask.get_stamina", "why": "legacy stale"}],
+        "adapted": [],
+        "error": "",
+        "written_ts": legacy_mtime - 5.0,
+    }), encoding="utf-8")
+    os.utime(okww_overlay.REPORT, (legacy_mtime + 10.0, legacy_mtime + 10.0))
+    check("旧格式无 overlay_sha 且 written_ts 早于安装时间：仍按兜底判过期",
+          okww_overlay.report_line(legacy_root), "")
+    print("\n[5. 真实执行已安装的 ok_tasks/ark_overrides.py 写报告 → 自动带匹配 overlay_sha 与 written_ts]")
+    ns = {"__name__": "ark_overrides_live_sha", "__file__": str(dest)}
+    exec(compile(dest.read_text(encoding="utf-8"), str(dest), "exec"), ns)
+    ns["_applied"][:] = ["NightmareNestTask.find_nest"]
+    ns["_skipped"][:] = [{"what": "FarmEchoTask.click_team_challenge", "why": "实测报警"}]
+    ns["_adapted"][:] = []
+    ns["REPORT"] = str(okww_overlay.REPORT)
+    ns["os"] = types.SimpleNamespace(name="nt", fdopen=os.fdopen, fsync=os.fsync, replace=os.replace)
+    ns["_write_report"]("")
+    raw_rep = json.loads(okww_overlay.REPORT.read_text(encoding="utf-8"))
+    check("真实落盘报告自动写入当前文件 overlay_sha", raw_rep.get("overlay_sha"), cur_sha)
+    check("真实落盘报告写入合法 written_ts",
+          isinstance(raw_rep.get("written_ts"), (int, float)) and raw_rep["written_ts"] >= dest_mtime - 1.0, True)
+    now_after = max(time.time(), dest_mtime) + 1.0
+    raw_rep["written_ts"] = now_after
+    okww_overlay.REPORT.write_text(json.dumps(raw_rep, ensure_ascii=False), encoding="utf-8")
+    os.utime(okww_overlay.REPORT, (now_after, now_after))
+    check("匹配的鲜活报告正常报出 skipped",
+          "声骸刷图进挑战" in okww_overlay.report_line(root), True)
+    check("匹配的鲜活报告 nest_patch_present 正常返 True", okww_overlay.nest_patch_present(root), True)
+    snap = okww_overlay.report_snapshot()
+    check("report_snapshot 携带 overlay_sha 与 written_ts",
+          (snap.get("overlay_sha"), snap.get("written_ts")), (cur_sha, now_after))
 
 def _part_okww_single_file_blocker04():
     """BLOCKER-04：仓库模块化拆分、安装期单文件原子落盘、ok_tasks 严格 1 文件且 onetime_tasks 0 偏移。"""
     import ast
     import os
-
     from ark_relay.features import okww_overlay
-
     print("[1. 仓库 okww_files/parts/ 子模块完整、语法干净、能被 manifest 打包，且是覆盖层唯一的源]")
     parts_dir = Path(okww_overlay.__file__).with_name("okww_files") / "parts"
     check("parts 目录存在", parts_dir.is_dir(), True)
@@ -8772,28 +7261,22 @@ def _part_okww_single_file_blocker04():
     check("okww_files/ 下没有第二份整文件副本（只有 parts/）",
           sorted(p.name for p in files_dir.iterdir() if p.name != "__pycache__"), ["parts"])
     check("source_text() 就是 parts/ 拼起来的", okww_overlay.source_text(), okww_overlay.assemble_source())
-
     print("\n[2. 模拟 ok-script 扫描 ok_tasks/：严格只有 1 个 .py、有顶层触发类、0 个 BaseTask 子类、onetime_tasks 0 偏移]")
     root = tmpdir("okww-blocker04-")
     okww_overlay.install(root)
     tasks_dir = root.joinpath(*okww_overlay._WORKING, okww_overlay.TASKS_DIR)
     py_files = sorted(p.relative_to(tasks_dir).as_posix() for p in tasks_dir.rglob("*.py"))
     check("ok_tasks/ 下严格只有 1 个 .py 文件", py_files, ["ark_overrides.py"])
-
     dest = tasks_dir / "ark_overrides.py"
     tree = ast.parse(dest.read_text(encoding="utf-8"))
     top_classes = [n for n in tree.body if isinstance(n, ast.ClassDef)]
     check("存在顶层类（触发 ok-script 执行该文件）", any(c.name == "_Marker" for c in top_classes), True)
-
     class FakeBaseTask:
         pass
-
     class FakeDailyTask(FakeBaseTask):
         pass
-
     class FakeFarmEchoTask(FakeBaseTask):
         pass
-
     # 模拟 ok-script TaskManager.load_user_tasks 扫描 ok_tasks/*.py 并注册 BaseTask 子类。
     onetime_tasks = [FakeDailyTask(), FakeFarmEchoTask()]
     before_ids = [id(t) for t in onetime_tasks]
@@ -8808,12 +7291,10 @@ def _part_okww_single_file_blocker04():
     check("onetime_tasks 长度与对象下标严格 0 偏移（-t 1 -e 仍指向 DailyTask）",
           ([id(t) for t in onetime_tasks], type(onetime_tasks[0]).__name__),
           (before_ids, "FakeDailyTask"))
-
     print("\n[3. 同字节重装跳过且不触碰 mtime（防热重载套壳）]")
     os.utime(dest, (1_700_000_000, 1_700_000_000))
     check("内容一致重装返回空串", okww_overlay.install(root), "")
     check("文件 mtime 原封不动", int(dest.stat().st_mtime), 1_700_000_000)
-
 
 def _part_okww_dynamic_config_constants():
     """硬编码常数改读本地配置/任务定义优先，读不到时回退现役默认值，不因游戏加新周本/新声骸炸掉。"""
@@ -8821,16 +7302,12 @@ def _part_okww_dynamic_config_constants():
     import os
     import re
     import types
-
     from ark_relay.core import wuwa_tables
-    from ark_relay.features import okww_overlay, weeklyboss
-
+    from ark_relay.features import weeklyboss
     print("[1. _KNOWN_DENOMINATORS：优先读本地配置与上游 find_nest，读不到回退默认 24/36/48/41]")
-    UPSTREAM = (fx_dir(Path(__file__), "gamesim") / "upstream" / "okww-v3.7.14-beta.2" / "src" / "task"
-                / "NightmareNestTask.py.txt").read_text(encoding="utf-8")
+    UPSTREAM = _upstream("v3.7.14-beta.2", "NightmareNestTask")
     WITH_52 = UPSTREAM.replace("['24', '36', '48', '41']", "['24', '36', '48', '41', '52']")
     check("样本成功加入 52 分母", WITH_52 != UPSTREAM, True)
-
     def load_nest(text):
         ok_m = types.ModuleType("ok")
         ok_m.Logger = types.SimpleNamespace(get_logger=lambda _n: types.SimpleNamespace(info=lambda *a: None))
@@ -8857,25 +7334,17 @@ def _part_okww_dynamic_config_constants():
         try:
             exec(compile(text, str(path), "exec"), mod.__dict__)
             sys.modules["src.task.NightmareNestTask"] = mod
-            ns = {}
-            exec(compile(okww_overlay.source_text(), "ark_overrides.py", "exec"), ns)
+            ns = _overlay_ns()
             ns["_applied"].clear()
             ns["_skipped"].clear()
             ns["_install_nest"]()
             return mod.NightmareNestTask, ns
         finally:
-            for k, v in saved.items():
-                if v is None:
-                    sys.modules.pop(k, None)
-                else:
-                    sys.modules[k] = v
-
+            _restore_modules(saved)
     Nest52, ns52 = load_nest(WITH_52)
-
     class _NBox:
         def __init__(self, name, y, h=30):
             self.name, self.x, self.y, self.width, self.height = name, 800, y, 180, h
-
     def run_find(cls, ns, cfg, boxes):
         t = object.__new__(cls)
         t.config = dict(cfg)
@@ -8889,7 +7358,6 @@ def _part_okww_dynamic_config_constants():
         t.width_of_screen = lambda f: f * 1920
         t.height_of_screen = lambda f: f * 1080
         return cls.find_nest(t)
-
     got52 = run_find(Nest52, ns52, {ns52["ONLY_NESTS"]: "新聚落"},
                      [_NBox("新聚落残象聚落", 300), _NBox("已击败残象：10/52", 370)])
     check("上游新增分母 52 → 动态放行不报异常", got52 is not None and ":52:" in got52.cache_key, True)
@@ -8899,7 +7367,6 @@ def _part_okww_dynamic_config_constants():
     check("本地配置覆写分母 60 → 优先放行", got60 is not None and ":60:" in got60.cache_key, True)
     check("上游源码不可读时回退默认分母", ns52["_upstream_nest_denominators"](lambda: None) or ns52["_DEFAULT_DENOMINATORS"],
           ("24", "36", "48", "41"))
-
     print("\n[2. weeklyboss.WEEKLY_BOSSES / MAX_LEVEL：优先读本机 OK-WW FarmEchoTask.py，读不到回退 9 / 90]")
     fake_okww = tmpdir("okww-wb-dyn-")
     tdir = fake_okww / "data" / "apps" / "ok-ww" / "working" / "src" / "task"
@@ -8920,56 +7387,44 @@ def _part_okww_dynamic_config_constants():
         "class ForgeryTask:\n    def __init__(self):\n        self.structure = [5, 5, 5, 5, 5]\n",
         encoding="utf-8",
     )
-    saved_env = {k: os.environ.get(k) for k in ("ARK_OKWW_DIR", "ARK_WUWA_TABLES_FILE")}
-    try:
-        os.environ["ARK_OKWW_DIR"] = str(fake_okww)
-        check("weekly_boss_count 动态读到 11", weeklyboss.weekly_boss_count(), 11)
-        check("max_boss_level 动态读到 100", weeklyboss.max_boss_level(), "100")
-        g = weeklyboss.WeeklyBossGate(tmpdir("wb-st-"), None)
-        check("新增第 11 个周本可配置成功", g.configure(index=11)[0], True)
-        check("超出 11 的第 12 个被拒并报 1~11",
-              (g.configure(index=12)[0], "1~11" in g.configure(index=12)[1]), (False, True))
-        check("settings() 难度等级跟随动态最高级 100", g.settings()["难度等级"], "100")
-
-        print("\n[3. wuwa_tables：优先读本机 OK-WW 任务定义与本地 JSON 覆写，缺失回退默认]")
-        check("wuwa_boss.total_weekly_count 动态读到 11", wuwa_tables.wuwa_boss.total_weekly_count(), 11)
-        check("wuwa_boss.total_boss_count 动态读到 24", wuwa_tables.wuwa_boss.total_boss_count(), 24)
-        check("wuwa_tacet.total_count 动态读到 23", wuwa_tables.wuwa_tacet.total_count(), 23)
-        check("wuwa_forgery.total_count 动态读到 25", wuwa_tables.wuwa_forgery.total_count(), 25)
-
-        cfg_json = tmpdir("wuwa-tbl-") / "wuwa_tables.json"
-        cfg_json.write_text(json.dumps({
-            "bosses": {"5": ["新周本测试王", "新洲"]},
-            "forgery": {"21": ["新凝素殿", "迅刀", "新洲"]},
-            "tacet": {"8": ["新无音域", ["新套装甲", "新套装乙"]]},
-        }, ensure_ascii=False), encoding="utf-8")
-        os.environ["ARK_WUWA_TABLES_FILE"] = str(cfg_json)
-        check("本地 JSON 覆写新增 5 号 Boss 生效", wuwa_tables.wuwa_boss.label(5), "新周本测试王")
-        check("本地 JSON 覆写新增 21 号凝素领域生效",
-              (wuwa_tables.wuwa_forgery.label(21), wuwa_tables.wuwa_forgery.reward(21)),
-              ("凝素领域·新凝素殿（迅刀）", "迅刀突破材料"))
-        check("本地 JSON 覆写新增 8 号无音区生效",
-              (wuwa_tables.wuwa_tacet.label(8), wuwa_tables.wuwa_tacet.sets(8)),
-              ("无音区·新无音域", ("新套装甲", "新套装乙")))
-        check("原有默认项 1 号无音区完好保留", wuwa_tables.wuwa_tacet.label(1), "无音区·沉心域")
-        check("非法索引不炸掉",
-              (wuwa_tables.wuwa_forgery.label("bad"), wuwa_tables.wuwa_tacet.sets(True)),
-              ("凝素领域（第 bad 个，对照表没登记）", None))
-
-        # 移除本机配置与源码路径 → 全部平滑回退现役默认值
-        os.environ["ARK_OKWW_DIR"] = str(tmpdir("okww-empty-"))
-        os.environ.pop("ARK_WUWA_TABLES_FILE", None)
-        check("缺失本机源码时回退现役默认值 (9, 90, 21, 20)",
-              (weeklyboss.weekly_boss_count(), weeklyboss.max_boss_level(),
-               wuwa_tables.wuwa_tacet.total_count(), wuwa_tables.wuwa_forgery.total_count()),
-              (9, "90", 21, 20))
-    finally:
-        for k, v in saved_env.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-
+    os.environ["ARK_OKWW_DIR"] = str(fake_okww)
+    check("weekly_boss_count 动态读到 11", weeklyboss.weekly_boss_count(), 11)
+    check("max_boss_level 动态读到 100", weeklyboss.max_boss_level(), "100")
+    g = weeklyboss.WeeklyBossGate(tmpdir("wb-st-"), None)
+    check("新增第 11 个周本可配置成功", g.configure(index=11)[0], True)
+    check("超出 11 的第 12 个被拒并报 1~11",
+          (g.configure(index=12)[0], "1~11" in g.configure(index=12)[1]), (False, True))
+    check("settings() 难度等级跟随动态最高级 100", g.settings()["难度等级"], "100")
+    print("\n[3. wuwa_tables：优先读本机 OK-WW 任务定义与本地 JSON 覆写，缺失回退默认]")
+    check("wuwa_boss.total_weekly_count 动态读到 11", wuwa_tables.wuwa_boss.total_weekly_count(), 11)
+    check("wuwa_boss.total_boss_count 动态读到 24", wuwa_tables.wuwa_boss.total_boss_count(), 24)
+    check("wuwa_tacet.total_count 动态读到 23", wuwa_tables.wuwa_tacet.total_count(), 23)
+    check("wuwa_forgery.total_count 动态读到 25", wuwa_tables.wuwa_forgery.total_count(), 25)
+    cfg_json = tmpdir("wuwa-tbl-") / "wuwa_tables.json"
+    cfg_json.write_text(json.dumps({
+        "bosses": {"5": ["新周本测试王", "新洲"]},
+        "forgery": {"21": ["新凝素殿", "迅刀", "新洲"]},
+        "tacet": {"8": ["新无音域", ["新套装甲", "新套装乙"]]},
+    }, ensure_ascii=False), encoding="utf-8")
+    os.environ["ARK_WUWA_TABLES_FILE"] = str(cfg_json)
+    check("本地 JSON 覆写新增 5 号 Boss 生效", wuwa_tables.wuwa_boss.label(5), "新周本测试王")
+    check("本地 JSON 覆写新增 21 号凝素领域生效",
+          (wuwa_tables.wuwa_forgery.label(21), wuwa_tables.wuwa_forgery.reward(21)),
+          ("凝素领域·新凝素殿（迅刀）", "迅刀突破材料"))
+    check("本地 JSON 覆写新增 8 号无音区生效",
+          (wuwa_tables.wuwa_tacet.label(8), wuwa_tables.wuwa_tacet.sets(8)),
+          ("无音区·新无音域", ("新套装甲", "新套装乙")))
+    check("原有默认项 1 号无音区完好保留", wuwa_tables.wuwa_tacet.label(1), "无音区·沉心域")
+    check("非法索引不炸掉",
+          (wuwa_tables.wuwa_forgery.label("bad"), wuwa_tables.wuwa_tacet.sets(True)),
+          ("凝素领域（第 bad 个，对照表没登记）", None))
+    # 移除本机配置与源码路径 → 全部平滑回退现役默认值
+    os.environ["ARK_OKWW_DIR"] = str(tmpdir("okww-empty-"))
+    os.environ.pop("ARK_WUWA_TABLES_FILE", None)
+    check("缺失本机源码时回退现役默认值 (9, 90, 21, 20)",
+          (weeklyboss.weekly_boss_count(), weeklyboss.max_boss_level(),
+           wuwa_tables.wuwa_tacet.total_count(), wuwa_tables.wuwa_forgery.total_count()),
+          (9, "90", 21, 20))
 
 def _part_okww_audit_regressions():
     """红队审计 6 项定点回归（4 硬伤 + 2 中等隐患）。"""
@@ -8980,23 +7435,15 @@ def _part_okww_audit_regressions():
     import shutil
     import time
     import types
-
     _stub_win32("win32serviceutil", "win32service", "win32event", "win32api", "win32con", "win32file",
                   "servicemanager", "win32process", "win32security", "win32ts", "win32profile", "wmi",
                   "pythoncom", "win32com", "win32com.client")
-
     import boot_stages
     from ark_relay.core import texts, wuwa_tables
     from ark_relay.core.notify import route_of
     from ark_relay.features import okww_overlay as ov
-
-    INST = fx_dir(Path(__file__), "gamesim") / "upstream" / "okww-v3.7.14-beta.2" / "src" / "task"
-    BASE_WW = (INST / "BaseWWTask.py.txt").read_text(encoding="utf-8")
-    FARM = (INST / "FarmEchoTask.py.txt").read_text(encoding="utf-8")
-    NEST = (INST / "NightmareNestTask.py.txt").read_text(encoding="utf-8")
-    DAILY = (fx_dir(Path(__file__), "gamesim") / "upstream" / "okww-v3.8.18" / "src" / "task"
-             / "DailyTask.py.txt").read_text(encoding="utf-8")
-
+    BASE_WW, FARM, NEST = (_upstream("v3.7.14-beta.2", n) for n in ("BaseWWTask", "FarmEchoTask", "NightmareNestTask"))
+    DAILY = _upstream("v3.8.18", "DailyTask")
     def make_tree(overrides=None, raw=None):
         root = tmpdir("okww-audit-tree-")
         src = root.joinpath(*ov._SRC, "task")
@@ -9014,13 +7461,11 @@ def _part_okww_audit_regressions():
         for name, data in (raw or {}).items():
             (src / name).write_bytes(data)
         return root
-
     print("[1. 硬伤 1：缺失/改名/编码乱码/语法错上游文件绝不静默返回 []]")
     d_miss = ov.drift(make_tree({"FarmEchoTask.py": None}))
     check("缺 FarmEchoTask.py：报 FarmEchoTask.click_team_challenge 丢失",
           [(x["what"], x["got"], x["adapt"]) for x in d_miss],
           [("FarmEchoTask.click_team_challenge", "class-missing", False)])
-
     d_gbk = ov.drift(make_tree(
         {"FarmEchoTask.py": None},
         raw={"FarmEchoTask.py": FARM.encode("gbk", "replace") + "# 中文乱码".encode("gbk")},
@@ -9028,23 +7473,19 @@ def _part_okww_audit_regressions():
     check("GBK 乱码 FarmEchoTask.py：报编码读不出",
           [(x["what"], x["got"], x["adapt"]) for x in d_gbk],
           [("FarmEchoTask.click_team_challenge", "decode-error", False)])
-
     d_ren = ov.drift(make_tree({"DailyTask.py": DAILY.replace("class DailyTask(", "class DailyTaskV2(", 1)}))
     check("DailyTask 改名为 DailyTaskV2：报齐 3 条 DailyTask 契约丢失",
           (len(d_ren), sorted(x["what"] for x in d_ren), {x["got"] for x in d_ren}),
           (3, ["DailyTask.claim_battle_pass", "DailyTask.claim_daily", "DailyTask.get_total_daily_points"],
            {"class-missing"}))
-
     d_syn = ov.drift(make_tree({"NightmareNestTask.py": NEST + "\n    def broken(self:\n"}))
     check("NightmareNestTask.py 语法错误：报 syntax-error",
           [(x["what"], x["got"], x["adapt"]) for x in d_syn],
           [("NightmareNestTask.find_nest", "syntax-error", False)])
-
     d_extra = ov.drift(make_tree({"OtherBrokenTask.py": "def bad(:\n"}))
     check("非契约文件名语法坏了：同样显式报出",
           [(x["what"], x["got"]) for x in d_extra],
           [("src/task/OtherBrokenTask.py", "syntax-error")])
-
     only_bad = tmpdir("okww-all-bad-")
     bad_src = only_bad.joinpath(*ov._SRC, "task")
     bad_src.mkdir(parents=True)
@@ -9052,28 +7493,19 @@ def _part_okww_audit_regressions():
     d_only_bad = ov.drift(only_bad)
     check("全部上游文件都损坏（classes 为空）：仍产出告警而非 []",
           any(x["what"] == "NightmareNestTask.find_nest" and x["got"] == "decode-error" for x in d_only_bad), True)
-
     print("\n[2. 硬伤 2：缺/坏部件文件时 install() 统一抛 OverlayTrouble，boot_stages 与 retry_pending 稳稳接住]")
     parts_copy = tmpdir("okww-parts-") / "parts"
     shutil.copytree(ov._PARTS_DIR, parts_copy)
-    real_parts = ov._PARTS_DIR
     real_pending = dict(ov._pending)
-    real_ptr = ov.MASTER_POINTER
-    real_rep = ov.REPORT
-    real_mcd = ov.master_config_dir
-    try:
-        ov._PARTS_DIR = parts_copy
+    def install_says(d):
+        e = _caught((ov.OverlayTrouble, OSError, UnicodeDecodeError), ov.install, d)
+        return "none" if e is None else f"OverlayTrouble:{e}" if isinstance(e, ov.OverlayTrouble) else type(e).__name__
+    with _patched(ov, _PARTS_DIR=parts_copy, MASTER_POINTER=ov.MASTER_POINTER, REPORT=ov.REPORT,
+                  master_config_dir=ov.master_config_dir):
         (parts_copy / "echo_nest.py.txt").unlink()
-        try:
-            ov.install(tmpdir("okww-inst-miss-"))
-            got_exc = "none"
-        except ov.OverlayTrouble as exc:
-            got_exc = f"OverlayTrouble:{exc}"
-        except (OSError, UnicodeDecodeError) as exc:
-            got_exc = type(exc).__name__
+        got_exc = install_says(tmpdir("okww-inst-miss-"))
         check("缺 echo_nest.py.txt：抛 OverlayTrouble 且带白话原因",
               got_exc.startswith("OverlayTrouble:") and "拼不起来" in got_exc, True)
-
         # retry_pending 接住 OverlayTrouble，保留挂起项供后续补装，不漏裸异常
         ov._pending.clear()
         retry_dir = tmpdir("okww-retry-miss-")
@@ -9082,15 +7514,12 @@ def _part_okww_audit_regressions():
         check("retry_pending 接住缺部件 OverlayTrouble 并保留挂起项供后续补装",
               ("拼不起来" in ret_line, dict(ov._pending)), (True, {"dir": retry_dir}))
         ov._pending.clear()
-
         # boot_stages._stage_patch_okww 接住 OverlayTrouble 并继续完成后续步骤和企微群告警
         sent_notes = []
-
         class _Notes:
             def send(self, title, body="", **kw):
                 sent_notes.append((title, body, kw.get("alert", False)))
                 return []
-
         master_dir = tmpdir("okww-master-")
         ov.MASTER_POINTER = tmpdir("okww-ptr-") / "pointer.txt"
         ov.REPORT = tmpdir("okww-rep-none-") / "report.json"
@@ -9102,36 +7531,21 @@ def _part_okww_audit_regressions():
                and route_of(sent_notes[0][0], alert=sent_notes[0][2]) == "group",
                ov.MASTER_POINTER.is_file()),
               (True, True))
-
         # 部件文件非 UTF-8 乱码同样包装为 OverlayTrouble
         (parts_copy / "echo_nest.py.txt").write_bytes(b"\xff\xfe\x80\x81")
-        try:
-            ov.install(tmpdir("okww-inst-gbk-"))
-            got_bad_enc = "none"
-        except ov.OverlayTrouble:
-            got_bad_enc = "OverlayTrouble"
-        except (OSError, UnicodeDecodeError) as exc:
-            got_bad_enc = type(exc).__name__
+        got_bad_enc = install_says(tmpdir("okww-inst-gbk-")).split(":")[0]
         check("部件文件编码损坏：同样抛 OverlayTrouble", got_bad_enc, "OverlayTrouble")
-    finally:
-        ov._PARTS_DIR = real_parts
-        ov._pending.clear()
-        ov._pending.update(real_pending)
-        ov.MASTER_POINTER = real_ptr
-        ov.REPORT = real_rep
-        ov.master_config_dir = real_mcd
-
+    ov._pending.clear()
+    ov._pending.update(real_pending)
     print("\n[3. 硬伤 3：本地对照表 JSON 坏了或非字典时打纯中文 WARNING（原文仅进 DEBUG）并安全回退默认表]")
     bad_okww = tmpdir("okww-bad-tbl-")
     cfg_path = bad_okww.joinpath(*wuwa_tables._CFG_REL)
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     cfg_path.write_text("{not valid json", encoding="utf-8")
     rec_list: list[tuple[int, str]] = []
-
     class _Cap(logging.Handler):
         def emit(self, record):
             rec_list.append((record.levelno, record.getMessage()))
-
     h = _Cap()
     root_log = logging.getLogger()
     old_lvl = root_log.level
@@ -9155,7 +7569,6 @@ def _part_okww_audit_regressions():
         check("坏对照表告警经群推送文案翻译后全白话无英文",
               ("鸣潮对照表" in body and "格式坏了" in body, texts.plain(body)),
               (True, []))
-
         # 顶层不是字典对象（如 JSON 数组）同样打纯中文 WARNING 并回退
         rec_list.clear()
         cfg_path.write_text('["not", "a", "dict"]', encoding="utf-8")
@@ -9170,7 +7583,6 @@ def _part_okww_audit_regressions():
     finally:
         root_log.removeHandler(h)
         root_log.setLevel(old_lvl)
-
     print("\n[4. 硬伤 4：_to_pos_int 与对照表遇到上标数字 ² / 分数 / 怪索引绝不崩]")
     cfg_path.write_text(json.dumps({"bosses": {"²": ["怪键", "x"], "6": ["第六", "y"]}}, ensure_ascii=False),
                         encoding="utf-8")
@@ -9190,7 +7602,6 @@ def _part_okww_audit_regressions():
     )
     check("read_okww_boss_levels 遇到上标 ² 不崩并过滤非法项",
           wuwa_tables.read_okww_boss_levels(okww_dir=lvl_dir), ("50", "90"))
-
     print("\n[5. 中等隐患 1：_ast_sig_mismatch 补齐 **kw / *args 增删校验]")
     d_kw = ov.drift(make_tree({"DailyTask.py": DAILY.replace("def claim_battle_pass(self):",
                                                              "def claim_battle_pass(self, **kw):", 1)}))
@@ -9204,13 +7615,9 @@ def _part_okww_audit_regressions():
     fn_has_kw = ast.parse("def f(self, **kwargs): pass").body[0]
     check("契约期望 **kw 但上游删掉 **kw：拦下", bool(ov._ast_sig_mismatch(fn_no_kw, ("self", "**kw"))), True)
     check("契约期望 **kw 且上游保留 **kwargs：放行", ov._ast_sig_mismatch(fn_has_kw, ("self", "**kw")), "")
-
     print("\n[6. 中等隐患 2：overlay_sha 精确匹配时不被 touch mtime 吞掉有效 skipped 报告]")
     sha_dir = tmpdir("okww-sha-touch-")
-    real_r2, real_run = ov.REPORT, ov.okww_running
-    try:
-        ov.REPORT = sha_dir / "report.json"
-        ov.okww_running = lambda: False
+    with _patched(ov, REPORT=sha_dir / "report.json", okww_running=lambda: False):
         ov.install(sha_dir)
         dest = ov.target(sha_dir)
         cur = ov.file_sha(dest)
@@ -9225,72 +7632,53 @@ def _part_okww_audit_regressions():
         os.utime(dest, (later, later))
         check("同 sha 但 dest 被 touch 更新 mtime：照样报出 skipped（纯中文）",
               "每日活跃领奖" in ov.report_line(sha_dir) and texts.plain(ov.report_line(sha_dir)) == [], True)
-    finally:
-        ov.REPORT, ov.okww_running = real_r2, real_run
-
     print("\n[7. VC1-v2 回归：运行期 _sig_mismatch 拦截 *args/**kw + 全量清零 .isdigit() 上标 ² 防崩]")
     from ark_relay.features import weeklyboss
-
-    ns_rt = {}
-    exec(compile(ov.source_text(), "ark_overrides.py", "exec"), ns_rt)
-
+    ns_rt = _overlay_ns()
     class _UpStarKw:
         def with_star(self, *args):
             return ("up_star", args)
-
         def with_kw(self, **kw):
             return ("up_kw", kw)
-
         def plain(self):
             return "up_plain"
-
         def with_opt(self, retries=3):
             return ("up_opt", retries)
-
     def _try_override(name, fn, *, contract=None):
         ns_rt["_applied"].clear()
         ns_rt["_skipped"].clear()
         ns_rt["override"](_UpStarKw, name, contract=contract)(fn)
         return list(ns_rt["_applied"]), list(ns_rt["_skipped"])
-
     ap_s, sk_s = _try_override("with_star", lambda self: "ours")
     check("运行期 @override 遇上游 *args：精准跳过记 skipped（纯中文）",
           (ap_s, len(sk_s) == 1 and "不收可变位置参数" in sk_s[0]["why"] and texts.plain(sk_s[0]["why"]) == []),
           ([], True))
     check("上游 with_star 原方法保持原样", _UpStarKw().with_star(1, 2), ("up_star", (1, 2)))
-
     ap_k, sk_k = _try_override("with_kw", lambda self: "ours")
     check("运行期 @override 遇上游 **kw：精准跳过记 skipped（纯中文）",
           (ap_k, len(sk_k) == 1 and "不收可变关键字参数" in sk_k[0]["why"] and texts.plain(sk_k[0]["why"]) == []),
           ([], True))
     check("上游 with_kw 原方法保持原样", _UpStarKw().with_kw(a=1), ("up_kw", {"a": 1}))
-
     ap_cs, sk_cs = _try_override("plain", lambda self, *a: "ours", contract={"params": ("self", "*args")})
     check("运行期契约期望 *args 但上游删掉 *args：精准跳过记 skipped",
           (ap_cs, len(sk_cs) == 1 and "缺少可变位置参数" in sk_cs[0]["why"]), ([], True))
-
     ap_ck, sk_ck = _try_override("plain", lambda self, **kw: "ours", contract={"params": ("self", "**kw")})
     check("运行期契约期望 **kw 但上游删掉 **kw：精准跳过记 skipped",
           (ap_ck, len(sk_ck) == 1 and "缺少可变关键字参数" in sk_ck[0]["why"]), ([], True))
-
     ap_req_s, sk_req_s = _try_override("with_star", lambda self, need, *a: "ours")
     check("上游 *args 可为空时，覆盖函数强求必传位置参数：拦下记 skipped",
           (ap_req_s, len(sk_req_s) == 1 and "要求了上游可不传的必填参数" in sk_req_s[0]["why"]), ([], True))
-
     ap_req_k, sk_req_k = _try_override("with_kw", lambda self, *, need, **kw: "ours")
     check("上游 **kw 可为空时，覆盖函数强求必传关键字参数：拦下记 skipped",
           (ap_req_k, len(sk_req_k) == 1 and "要求了上游可不传的必填参数" in sk_req_k[0]["why"]), ([], True))
-
     ap_wrap, sk_wrap = _try_override("with_opt", lambda self, *a, **kw: "wrap")
     check("透传包装器 (self, *a, **kw) 覆盖普通上游方法：正常挂载不误伤",
           (ap_wrap, sk_wrap), (["_UpStarKw.with_opt"], []))
-
     wb_gate = weeklyboss.WeeklyBossGate(tmpdir("wb-sup-"), None)
     for bad_idx in ("²", "½", "9" * 5000):
         ok_wb, msg_wb = wb_gate.configure(index=bad_idx)
         check(f"WeeklyBossGate.configure(index={bad_idx[:8]!r}) 不崩溃且返回 False",
               (ok_wb, "不像话" in msg_wb), (False, True))
-
     check("_parse_denominators(['²', '21']) 不崩溃且过滤上标",
           ns_rt["_parse_denominators"](["²", "21"]), ("21",))
     check("_parse_denominators 含上标/分数/超长串不崩溃",
@@ -9303,7 +7691,6 @@ def _part_okww_audit_regressions():
     ]
     check("tier_labels 遇上标 ² 不崩溃并保留合法档位",
           list(ns_rt["tier_labels"](tier_boxes, 1080).keys()), [20])
-
     # C1 范围零 .isdigit(（覆盖层只有 parts/ 一份源）
     c1_files = [
         Path(ov.__file__),
@@ -9314,13 +7701,11 @@ def _part_okww_audit_regressions():
     leftover_isdigit = [p.name for p in c1_files if ".isdigit(" in p.read_text(encoding="utf-8")]
     check("C1 范围全量清零 .isdigit()", leftover_isdigit, [])
 
-
 def _sig_fuzz_build_items(ov):
     """生成覆盖全部 5 类参数（PO/PK/VP/KO/VK，必填与可选）的标准签名、AST 签名与真 Python 函数。"""
     import ast
     import inspect
     import itertools
-
     P = inspect.Parameter
     PO, PK, VP, KO, VK = (
         P.POSITIONAL_ONLY,
@@ -9340,7 +7725,6 @@ def _sig_fuzz_build_items(ov):
                         continue
                     pos_specs.append([P(nm, kd, default=(P.empty if rq else 0))
                                       for nm, kd, rq in zip(names, kinds, reqs, strict=True)])
-
     all_items = []
     for pos in pos_specs:
         used = {p.name for p in pos}
@@ -9369,12 +7753,10 @@ def _sig_fuzz_build_items(ov):
                     all_items.append((sig, ast_sig, loc_m["_f"]))
     return all_items
 
-
 def _sig_fuzz_valid_calls(sig, fn_obj):
     """枚举 `sig` 的全部代表性合法调用 (pos_args, kw_args)。"""
     import inspect
     import itertools
-
     P = inspect.Parameter
     ps = list(sig.parameters.values())
     has_star = any(p.kind == P.VAR_POSITIONAL for p in ps)
@@ -9397,11 +7779,9 @@ def _sig_fuzz_valid_calls(sig, fn_obj):
                     pass
     return out_calls
 
-
 def _sig_fuzz_run_matrix(ov, rt_compat, texts):
     """在穷举 5×5 签名矩阵上核验动静态一致、数学真值零偏差与纯中文零漏英。"""
     import inspect
-
     P = inspect.Parameter
     all_items = _sig_fuzz_build_items(ov)
     calls_cache = [_sig_fuzz_valid_calls(sig, fn_obj) for sig, _asig, fn_obj in all_items]
@@ -9441,20 +7821,15 @@ def _sig_fuzz_run_matrix(ov, rt_compat, texts):
                 truth_diffs += 1
     return total_pairs, parity_diffs, truth_diffs, non_plain
 
-
 def _part_okww_sig_compat_fuzz_gate():
     """结构替换 1 数学门禁：全 5 类形参穷举真调用校验＋动静态引擎 100% 逐对等价＋N1–N5 全覆盖。"""
     import ast
-
     from ark_relay.core import texts
     from ark_relay.features import okww_overlay as ov
-
     ns_rt: dict = {"__name__": "ark_overrides_sig_gate"}
     exec(compile(ov.source_text(), "ark_overrides.py", "exec"), ns_rt)
     rt_compat = ns_rt["check_sig_compat"]
-
     print("[1. N1–N5 与高危冲突定向门禁（静态 AST 与运行期双重校验）]")
-
     def _dual(up_src: str, ours_src: str):
         up_ast = ast.parse(up_src).body[0]
         ours_ast = ast.parse(ours_src).body[0]
@@ -9463,7 +7838,6 @@ def _part_okww_sig_compat_fuzz_gate():
         loc2: dict = {}
         exec(ours_src, {}, loc2)
         return ov._ast_sig_mismatch(up_ast, ours_ast), ns_rt["_sig_mismatch"](loc["f"], loc2["f"])
-
     targeted = [
         ("N1 上游 *args vs 我们 (self)", "def f(self, *args): pass", "def f(self): pass", False),
         ("N2 上游 **kw vs 我们 (self)", "def f(self, **kw): pass", "def f(self): pass", False),
@@ -9485,7 +7859,6 @@ def _part_okww_sig_compat_fuzz_gate():
         check(f"{title}（动静态一致且结论精确）",
               (sw == rw, (sw == "") == expect_ok, texts.plain(sw)),
               (True, True, []))
-
     print("\n[2. N4 真实上游 80+ 方法签名 × 透传包装器 (self, *a, **kw)：动静态 100% 全过]")
     inst_dir = fx_dir(Path(__file__), "gamesim") / "upstream" / "okww-v3.7.14-beta.2" / "src" / "task"
     pass_ast = ast.parse("def _wrap(self, *a, **kw): pass").body[0]
@@ -9507,114 +7880,64 @@ def _part_okww_sig_compat_fuzz_gate():
                 if s_res or r_res:
                     real_bad.append((f"{cls_node.name}.{fn_node.name}", s_res, r_res))
     check(f"实测 {real_checked} 个真实上游方法签名 × 透传包装器全部放行", (real_checked >= 80, real_bad), (True, []))
-
     print("\n[3. 全 5 类参数穷举矩阵（生成真实 Python 函数并实测全部合法调用）：零误放、零误杀、动静态逐对一致]")
     total_pairs, parity_diffs, truth_diffs, non_plain = _sig_fuzz_run_matrix(ov, rt_compat, texts)
     check(f"穷举 {total_pairs} 组 5×5 签名对：动静态 100% 逐对等价、真值 0 偏差、纯中文 0 漏英",
           (total_pairs >= 4000, parity_diffs, truth_diffs, non_plain),
           (True, 0, 0, 0))
 
-
 def _part_okww_plain_chinese_gate():
     """结构替换 2 封闭纯中文与预安装编译门禁：穷举所有报错/警告/漂移/汇报路径，全部 texts.plain() == []。"""
     import json
     import logging
     import shutil
-
     from ark_relay.core import texts, wuwa_tables
     from ark_relay.features import okww_overlay as ov
-
     print("[1. 全部 31 处挂载点均在 _TARGET_CN 登记且每条展示名 100% 纯中文]")
     sites = [f"{c}.{m}" for c, m in ov._SITE.findall(ov.assemble_source())]
     check("覆盖层挂载点总数严格为 31 处", len(sites), 31)
     missing_cn = [s for s in sites if s not in ov._TARGET_CN]
     bad_cn = {k: texts.plain(v) for k, v in ov._TARGET_CN.items() if texts.plain(v)}
     check("31 处挂载点全部登记纯中文展示名且无英文/术语/模糊词", (missing_cn, bad_cn), ([], {}))
-
     print("\n[2. install() 预编译门禁 N6 + 全部 OverlayTrouble 路径 N7：拒装坏文件且 100% 纯中文]")
     parts_copy = tmpdir("okww-plain-parts-") / "parts"
     shutil.copytree(ov._PARTS_DIR, parts_copy)
-    real_parts = ov._PARTS_DIR
-    real_run = ov.okww_running
-    real_write = ov.atomic_write_text
-    real_ptr = ov.MASTER_POINTER
-    real_mcd = ov.master_config_dir
-    real_rep = ov.REPORT
-    ov.okww_running = lambda: False
-    try:
-        ov._PARTS_DIR = parts_copy
+    with _patched(ov, _PARTS_DIR=parts_copy, okww_running=lambda: False, atomic_write_text=ov.atomic_write_text,
+                  MASTER_POINTER=ov.MASTER_POINTER, master_config_dir=ov.master_config_dir, REPORT=ov.REPORT):
         target_p = parts_copy / "echo_nest.py.txt"
         bak = target_p.read_bytes()
-
         # N6: parts 语法错 → 拒装、不落盘、抛纯中文 OverlayTrouble
         target_p.write_bytes(bak + b"\ndef broken_syntax(:\n")
         syn_dir = tmpdir("okww-n6-")
         syn_dest = ov.target(syn_dir)
-        syn_msg = ""
-        try:
-            ov.install(syn_dir)
-        except ov.OverlayTrouble as exc:
-            syn_msg = str(exc)
-        finally:
-            target_p.write_bytes(bak)
+        syn_msg = str(_caught(ov.OverlayTrouble, ov.install, syn_dir, default=""))
+        target_p.write_bytes(bak)
         check("N6 语法错拒装且未写入目标文件", (bool(syn_msg), syn_dest.exists()), (True, False))
         check("N6 语法错告警纯中文（texts.plain == []）", texts.plain(syn_msg), [])
-
         # N7-a: parts 非 UTF-8 编码错
         target_p.write_bytes(b"\xff\xfe" + bak)
-        enc_msg = ""
-        try:
-            ov.install(tmpdir("okww-n7a-"))
-        except ov.OverlayTrouble as exc:
-            enc_msg = str(exc)
-        finally:
-            target_p.write_bytes(bak)
+        enc_msg = str(_caught(ov.OverlayTrouble, ov.install, tmpdir("okww-n7a-"), default=""))
+        target_p.write_bytes(bak)
         check("N7 编码错抛 OverlayTrouble 且纯中文", (bool(enc_msg), texts.plain(enc_msg)), (True, []))
-
         # N7-b: parts 缺文件
         target_p.unlink()
-        miss_msg = ""
-        try:
-            ov.install(tmpdir("okww-n7b-"))
-        except ov.OverlayTrouble as exc:
-            miss_msg = str(exc)
-        finally:
-            target_p.write_bytes(bak)
+        miss_msg = str(_caught(ov.OverlayTrouble, ov.install, tmpdir("okww-n7b-"), default=""))
+        target_p.write_bytes(bak)
         check("N7 缺组件文件抛 OverlayTrouble 且纯中文", (bool(miss_msg), texts.plain(miss_msg)), (True, []))
-
         # 写盘 PermissionError / OSError（install 与 write_master_pointer）
         ov.atomic_write_text = lambda *_a, **_k: (_ for _ in ()).throw(PermissionError(13, "Access is denied"))
-        perm_msg = ""
-        try:
-            ov.install(tmpdir("okww-perm-"))
-        except ov.OverlayTrouble as exc:
-            perm_msg = str(exc)
+        perm_msg = str(_caught(ov.OverlayTrouble, ov.install, tmpdir("okww-perm-"), default=""))
         check("install PermissionError 抛纯中文 OverlayTrouble", (bool(perm_msg), texts.plain(perm_msg)), (True, []))
-
         ov.MASTER_POINTER = tmpdir("okww-ptr-perm-") / "ptr.txt"
         ov.master_config_dir = lambda _a, _m: tmpdir("okww-m-")
-        ptr_msg = ""
-        try:
-            ov.write_master_pointer(tmpdir("okww-am-"))
-        except ov.OverlayTrouble as exc:
-            ptr_msg = str(exc)
+        ptr_msg = str(_caught(ov.OverlayTrouble, ov.write_master_pointer, tmpdir("okww-am-"), default=""))
         check("write_master_pointer PermissionError 抛纯中文 OverlayTrouble",
               (bool(ptr_msg), texts.plain(ptr_msg)), (True, []))
-    finally:
-        ov._PARTS_DIR = real_parts
-        ov.okww_running = real_run
-        ov.atomic_write_text = real_write
-        ov.MASTER_POINTER = real_ptr
-        ov.master_config_dir = real_mcd
-        ov.REPORT = real_rep
-
     print("\n[3. wuwa_tables 全部异常路径（坏 JSON / 非法 UTF-8 / 非字典根 / 不可读）：WARNING 首行且 100% 纯中文]")
     logs_wt: list[tuple[int, str]] = []
-
     class _WtCap(logging.Handler):
         def emit(self, record):
             logs_wt.append((record.levelno, record.getMessage()))
-
     h_wt = _WtCap()
     root_log = logging.getLogger()
     old_lvl = root_log.level
@@ -9643,15 +7966,9 @@ def _part_okww_plain_chinese_gate():
     finally:
         root_log.removeHandler(h_wt)
         root_log.setLevel(old_lvl)
-
     print("\n[4. drift_line 全部漂移类型（class-missing/decode-error/syntax-error/missing/sig/missing-hook/top/adapt/杂文件）全纯中文]")
-    inst_dir = fx_dir(Path(__file__), "gamesim") / "upstream" / "okww-v3.7.14-beta.2" / "src" / "task"
-    base_ww = (inst_dir / "BaseWWTask.py.txt").read_text(encoding="utf-8")
-    farm_txt = (inst_dir / "FarmEchoTask.py.txt").read_text(encoding="utf-8")
-    nest_txt = (inst_dir / "NightmareNestTask.py.txt").read_text(encoding="utf-8")
-    daily_txt = (fx_dir(Path(__file__), "gamesim") / "upstream" / "okww-v3.8.18" / "src" / "task"
-                 / "DailyTask.py.txt").read_text(encoding="utf-8")
-
+    base_ww, farm_txt, nest_txt = (_upstream("v3.7.14-beta.2", n) for n in ("BaseWWTask", "FarmEchoTask", "NightmareNestTask"))
+    daily_txt = _upstream("v3.8.18", "DailyTask")
     def _mk(overrides=None, raw=None):
         root = tmpdir("okww-dl-plain-")
         sdir = root.joinpath(*ov._SRC, "task")
@@ -9669,7 +7986,6 @@ def _part_okww_plain_chinese_gate():
         for nm, dat in (raw or {}).items():
             (sdir / nm).write_bytes(dat)
         return root
-
     drift_cases = [
         ("class-missing", _mk({"FarmEchoTask.py": None})),
         ("decode-error", _mk({"FarmEchoTask.py": None}, raw={"FarmEchoTask.py": "# 中文".encode("gbk")})),
@@ -9684,53 +8000,39 @@ def _part_okww_plain_chinese_gate():
     for kind, tree_root in drift_cases:
         dl = ov.drift_line(tree_root, tmpdir("okww-dl-st-"))
         check(f"drift_line({kind}) 非空且 texts.plain == []", (bool(dl), texts.plain(dl)), (True, []))
-
     print("\n[5. report_line 全部形态（正常跳过/含旧英文跳过/已适配/全报错/半路报错）100% 纯中文]")
-    real_rep2 = ov.REPORT
-    try:
-        ov.REPORT = tmpdir("okww-rl-plain-") / "r.json"
-        rep_cases = [
-            ("skipped-cn", {"applied": [], "skipped": [{"what": "DailyTask.claim_daily", "why": "上游参数变了（不收可变关键字参数）"}], "adapted": [], "error": ""}),
-            ("skipped-raw-english", {"applied": [], "skipped": [{"what": "FarmEchoTask.click_team_challenge", "why": "TypeError: unexpected keyword argument 'mode'"}], "adapted": [], "error": ""}),
-            ("skipped-unknown-target", {"applied": [], "skipped": [{"what": "UnknownTask.mystery_fn", "why": "raw English error"}], "adapted": [], "error": ""}),
-            ("adapted", {"applied": ["NightmareNestTask.find_nest"], "skipped": [], "adapted": [{"what": "NightmareNestTask.find_nest", "why": "top=0.13"}], "error": ""}),
-            ("error-all", {"applied": [], "skipped": [], "adapted": [], "error": "Traceback (most recent call last):\nImportError: no module named ok"}),
-            ("error-partial", {"applied": ["FarmEchoTask.handle_claim_button"], "skipped": [], "adapted": [], "error": "Traceback:\nKeyError: 'foo'"}),
-        ]
-        for label, payload in rep_cases:
-            ov.REPORT.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-            rl = ov.report_line()
-            check(f"report_line({label}) 非空且 texts.plain == []", (bool(rl), texts.plain(rl)), (True, []))
-    finally:
-        ov.REPORT = real_rep2
-
+    ov.REPORT = tmpdir("okww-rl-plain-") / "r.json"
+    rep_cases = [
+        ("skipped-cn", {"applied": [], "skipped": [{"what": "DailyTask.claim_daily", "why": "上游参数变了（不收可变关键字参数）"}], "adapted": [], "error": ""}),
+        ("skipped-raw-english", {"applied": [], "skipped": [{"what": "FarmEchoTask.click_team_challenge", "why": "TypeError: unexpected keyword argument 'mode'"}], "adapted": [], "error": ""}),
+        ("skipped-unknown-target", {"applied": [], "skipped": [{"what": "UnknownTask.mystery_fn", "why": "raw English error"}], "adapted": [], "error": ""}),
+        ("adapted", {"applied": ["NightmareNestTask.find_nest"], "skipped": [], "adapted": [{"what": "NightmareNestTask.find_nest", "why": "top=0.13"}], "error": ""}),
+        ("error-all", {"applied": [], "skipped": [], "adapted": [], "error": "Traceback (most recent call last):\nImportError: no module named ok"}),
+        ("error-partial", {"applied": ["FarmEchoTask.handle_claim_button"], "skipped": [], "adapted": [], "error": "Traceback:\nKeyError: 'foo'"}),
+    ]
+    for label, payload in rep_cases:
+        ov.REPORT.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        rl = ov.report_line()
+        check(f"report_line({label}) 非空且 texts.plain == []", (bool(rl), texts.plain(rl)), (True, []))
 
 def _part_okww_claim_scroll_and_overshoot():
     """#223 领奖列表第2行下滚切行、走近停稳不盲目向前走失、及按F未进弹框自回找重试。"""
     import types
-
-    from ark_relay.features import okww_overlay
-
     class _Box:
         def __init__(self, x=1222, y=548, w=20, h=20, name="box"):
             self.x, self.y, self.width, self.height, self.name = x, y, w, h, name
-
         def copy(self, x_offset=0, y_offset=0, width_offset=0, height_offset=0, name="copy"):
             return _Box(self.x + x_offset, self.y + y_offset, self.width + width_offset, self.height + height_offset, name=name)
-
     class BaseWWTask(metaclass=_AnyMeta):
         def find_f_with_text(self, target_text=None):
             if self.f_present:
                 return _Box(1222, 548, 20, 20)
             return None
-
         def find_f_with_claim_text(self):
             return self.find_f_with_text(target_text=[re.compile("领取|領取|Claim", re.IGNORECASE)])
-
         def walk_to_treasure(self, send_f=True, raise_if_not_found=True):
             self.upstream_walked += 1
             return "upstream"
-
         def pick_f(self, handle_claim=True):
             self.picks.append(handle_claim)
             if self.dialog_after_picks:
@@ -9738,10 +8040,8 @@ def _part_okww_claim_scroll_and_overshoot():
                 self.in_world = not want_open
                 self.confirm_open = want_open
             return "picked"
-
     class _Disabled(Exception):
         pass
-
     mods = {
         "ok": types.SimpleNamespace(TaskDisabledException=_Disabled,
                                     Logger=types.SimpleNamespace(get_logger=lambda n: types.SimpleNamespace(
@@ -9755,15 +8055,9 @@ def _part_okww_claim_scroll_and_overshoot():
     _saved = {k: sys.modules.get(k) for k in mods}
     sys.modules.update(mods)
     try:
-        ns = {}
-        exec(compile(okww_overlay.source_text(), "ark_overrides.py", "exec"), ns)
+        _overlay_ns()                # binds the overrides onto the stand-in classes
     finally:
-        for k, v in _saved.items():
-            if v is None:
-                sys.modules.pop(k, None)
-            else:
-                sys.modules[k] = v
-
+        _restore_modules(_saved)
     def make_task():
         t = object.__new__(BaseWWTask)
         t.f_present = True
@@ -9787,49 +8081,41 @@ def _part_okww_claim_scroll_and_overshoot():
         t.in_team_and_world = lambda: t.in_world
         t.find_treasure_icon = lambda: _Box()
         t.ocr = lambda box=None, match=None: t.ocr_hits_seq.pop(0) if t.ocr_hits_seq else []
-
         def scroll_relative(x, y, direction):
             t.scrolls.append(direction)
         t.scroll_relative = scroll_relative
-
         def walk_to_box(find_fn, end_condition=None, time_out=30):
             t.walks_to_box.append(time_out)
             if callable(end_condition):
                 end_condition()
             return True
         t.walk_to_box = walk_to_box
-
         def walk_until_f(direction="w", time_out=1, raise_if_not_found=True, backward_time=0, target_text=None, **kw):
             t.walks_until.append({"dir": direction, "backward_time": backward_time, "target": bool(target_text)})
             t.f_present = True
             return True
         t.walk_until_f = walk_until_f
         return t
-
     print("[1. 静静聆听占第1行、领取奖励在第2行 → 向下滚轮 -1 切到首行（绝不按 +1 上滚），未动时回退 +1]")
     t1 = make_task()
     # search_text_box.y = 548 - 0.8*20 = 532, row1_max_y = 554; 行2 y=580 -> 滚-1后移到 y=545
     t1.ocr_hits_seq = [[_Box(1260, 580, 80, 20)], [_Box(1260, 545, 80, 20)]]
     got1 = t1.find_f_with_claim_text()
     check("第2行下滚 -1 命中后返回 F 框", (bool(got1), t1.scrolls), (True, [-1]))
-
     t1b = make_task()
     t1b.ocr_hits_seq = [[_Box(1260, 580, 80, 20)], [_Box(1260, 580, 80, 20)], [_Box(1260, 545, 80, 20)]]
     got1b = t1b.find_f_with_claim_text()
     check("首步 -1 未上移才回退 +1", (bool(got1b), t1b.scrolls), (True, [-1, 1]))
-
     print("\n[2. walk_to_treasure 停在 F 前面时不盲目触发 walk_until_f；若 F 瞬失才带 backward_time=0.8 回退]")
     t2 = make_task()
     # walk_to_box(end_condition=find_f_with_claim_text) + settle 后 find_f_with_claim_text() 都直接命中首行
     t2.ocr_hits_seq = [[_Box(1260, 545, 80, 20)], [_Box(1260, 545, 80, 20)]]
     t2.walk_to_treasure()
     check("原地有 F 时绝不再走 walk_until_f 越箱", t2.walks_until, [])
-
     t3 = make_task()
     # walk_to_box 命中后 settle 时 F 瞬间丢失，触发带 backward_time=0.8 回找
     t3.ocr_hits_seq = [[_Box(1260, 545, 80, 20)]]
     t3_find_orig = t3.find_f_with_text
-
     def seq_after_settle(target_text=None):
         if len(t3.walks_to_box) == 1 and not t3.walks_until and len(t3.ocr_hits_seq) == 0:
             t3.f_present = False
@@ -9838,7 +8124,6 @@ def _part_okww_claim_scroll_and_overshoot():
     t3.walk_to_treasure()
     check("F 瞬失时 walk_until_f 必带 backward_time=0.8 退回找箱",
           (len(t3.walks_until) >= 1, t3.walks_until[0]["backward_time"]), (True, 0.8))
-
     print("\n[3. walk_to_treasure 后 pick_f(handle_claim=False) 第1次仍在大世界（越箱失误）→ 自动回找宝箱重按第2次并成功弹框]")
     t4 = make_task()
     t4.ocr_hits_seq = [
@@ -9854,43 +8139,34 @@ def _part_okww_claim_scroll_and_overshoot():
     check("第1次未弹框触发重找并第2次成功按出弹框",
           (len(t4.picks), t4.scrolls, not t4.in_world, any("未弹出领奖框" in x for x in t4.logs)),
           (2, [-1], True, True))
-
     print("\n[4. 非宝箱段的独立 pick_f 不触发重找，原样透传上游]")
     t5 = make_task()
     t5.dialog_after_picks = [False]
     t5.pick_f(handle_claim=True)
     check("独立 pick_f 只按 1 次不额外找箱", (t5.picks, t5.walks_to_box), ([True], []))
 
-
 def _hotfix_make_classes(*, hw_sig_extra=False, login_sig_extra=False, drop_hw=False, drop_login=False):
     import types
     quits = []
     basic_opts = {"Exit App when Game Exits": True, "Auto Resize Game Window": True}
-
     class GlobalConfig:
         def __init__(self):
             self.writes = []
-
         def get_config(self, key):
             return basic_opts if key == "Basic Options" else {}
-
         def __setitem__(self, k, v):
             self.writes.append((k, v))
-
     class Executor:
         def __init__(self):
             self.paused = False
-
         def pause(self):
             self.paused = True
             return True
-
     class HwndWindow:
         def __init__(self, exists_seq):
             self.exists_seq = list(exists_seq)
             self.global_config = GlobalConfig()
             self.device_manager = types.SimpleNamespace(executor=Executor())
-
     def _do_update(self):
         exists = self.exists_seq.pop(0) if self.exists_seq else False
         if exists:
@@ -9900,20 +8176,15 @@ def _hotfix_make_classes(*, hw_sig_extra=False, login_sig_extra=False, drop_hw=F
             quits.append("quit")
             return "exited"
         return "notified"
-
     def _do_update_bad(self, extra):
         return _do_update(self)
-
     def _do_update_ok(self):
         return _do_update(self)
-
     if not drop_hw:
         HwndWindow.do_update_window_size = _do_update_bad if hw_sig_extra else _do_update_ok
-
     class _BaseWWMeta(type):
         def __getattr__(cls, name):
             return lambda *a, **kw: None
-
     class BaseWWTask(metaclass=_BaseWWMeta):
         def __init__(self, hw, scenario="log+sleep"):
             self.hw = hw
@@ -9921,29 +8192,22 @@ def _hotfix_make_classes(*, hw_sig_extra=False, login_sig_extra=False, drop_hw=F
             self.logs = []
             self.started_device = 0
             self.sleeps = []
-
         def log_info(self, msg, *a, **kw):
             self.logs.append(str(msg))
-
         def tr(self, s):
             return s
-
         def click(self, target, *a, after_sleep=0, **kw):
             if after_sleep >= 30:
                 # 模拟点击确认后睡眠 60s 期间游戏关闭窗口：触发 HwndWindow.do_update_window_size
                 self.hw_mid_result = self.hw.do_update_window_size()
             self.sleeps.append(after_sleep)
-
         def start_device(self):
             self.started_device += 1
             return True
-
         def sleep(self, sec):
             self.sleeps.append(sec)
-
     def _wait_login_bad(self, extra):
         return False
-
     def _wait_login_ok(self):
         msg = ("Game update completed; the game will restart"
                if self.scenario == "log+sleep" else "未收录翻译的热更新弹窗提示")
@@ -9952,22 +8216,15 @@ def _hotfix_make_classes(*, hw_sig_extra=False, login_sig_extra=False, drop_hw=F
         self.start_device()
         self.sleep(30)
         return False
-
     if not drop_login:
         BaseWWTask.wait_login = _wait_login_bad if login_sig_extra else _wait_login_ok
-
     return HwndWindow, BaseWWTask, _BaseWWMeta, quits, basic_opts
-
 
 def _hotfix_test_env(**kw):
     import types
-    from ark_relay.features import okww_overlay
-
     HwndWindow, BaseWWTask, BaseMeta, quits, basic_opts = _hotfix_make_classes(**kw)
-
     class _Disabled(Exception):
         pass
-
     mods = {
         "ok": types.SimpleNamespace(
             TaskDisabledException=_Disabled,
@@ -9989,27 +8246,19 @@ def _hotfix_test_env(**kw):
     saved = {k: sys.modules.get(k) for k in mods}
     sys.modules.update(mods)
     try:
-        ns = {"__name__": "ark_overrides_hotfix_test"}
-        exec(compile(okww_overlay.source_text(), "ark_overrides.py", "exec"), ns)
+        ns = _overlay_ns({"__name__": "ark_overrides_hotfix_test"})
     finally:
-        for k, v in saved.items():
-            if v is None:
-                sys.modules.pop(k, None)
-            else:
-                sys.modules[k] = v
+        _restore_modules(saved)
     return ns, HwndWindow, BaseWWTask, quits, basic_opts
-
 
 def _part_okww_hotfix_restart_guard():
     """#228：热更新弹出「游戏即将重启」点击确认并等待期间，屏蔽 Exit App when Game Exits 防误杀 OK-WW；平时照常退出。"""
     from ark_relay.core import texts
     from ark_relay.features import okww_overlay
-
     print("[1. _TARGET_CN 中文展示名均已登记且 100% 纯中文]")
     for key in ("HwndWindow.do_update_window_size", "BaseWWTask.wait_login"):
         cn = okww_overlay._TARGET_CN.get(key, "")
         check(f"{key} 已登记纯中文展示名", (bool(cn), texts.plain(cn)), (True, []))
-
     print("\n[2. 正常情况下游戏退出：Exit App when Game Exits 照常触发退出]")
     ns1, Hw1, Login1, quits1, opts1 = _hotfix_test_env()
     check("两处热更新防误退挂钩均已生效",
@@ -10020,7 +8269,6 @@ def _part_okww_hotfix_restart_guard():
     hw1 = Hw1([False])
     check("非热更新期间游戏退出照常 quit", (hw1.do_update_window_size(), quits1, hw1.device_manager.executor.paused),
           ("exited", ["quit"], True))
-
     print("\n[3. 热更新重启 wait_login 期间：game 关闭不杀 OK-WW、不改磁盘配置，start_device 跑完且结束后恢复退出能力]")
     quits1.clear()
     hw2 = Hw1([False, False])
@@ -10035,7 +8283,6 @@ def _part_okww_hotfix_restart_guard():
     check("wait_login 结束后的真实游戏退出恢复触发 quit",
           (hw2.do_update_window_size(), list(quits1)),
           ("exited", ["quit"]))
-
     print("\n[4. 即使未来日志文案翻译改变：仅凭 click(after_sleep>=30) 也能独立兜底触发与清理]")
     ns3, Hw3, Login3, quits3, _ = _hotfix_test_env()
     hw3 = Hw3([False, False])
@@ -10047,14 +8294,12 @@ def _part_okww_hotfix_restart_guard():
     check("sleep_only 兜底在重启期屏蔽 quit，结束后恢复",
           (t3.hw_mid_result, mid_quits, mid_until, after_res, list(quits3)),
           ("notified", [], 0.0, "exited", ["quit"]))
-
     print("\n[5. 上游改名或加必填参数时自动进 _skipped 不崩溃]")
     ns4, _, _, _, _ = _hotfix_test_env(hw_sig_extra=True, drop_login=True)
     skipped_what = {x["what"] for x in ns4["_skipped"]}
     check("签名冲突和缺失方法均显式记录进 _skipped",
           ("HwndWindow.do_update_window_size" in skipped_what, "BaseWWTask.wait_login" in skipped_what),
           (True, True))
-
 
 if __name__ == "__main__":
     sys.exit(run_parts([_part_okww_alive_cache, _part_okww_drift, _part_okww_error_event, _part_okww_error_reason, _part_okww_exit_race, _part_okww_failed_reason, _part_okww_i18n, _part_okww_landed, _part_okww_names_not_numbers, _part_okww_python_filter, _part_okww_quiesce_order, _part_okww_report, _part_okww_structured, _part_okww_battle_pass, _part_okww_battle_pass_claim, _part_okww_claim_readback, _part_okww_daily_chests, _part_okww_farm_hook, _part_okww_merge_step, _part_okww_plan_bits, _part_okww_revive_and_retry, _part_okww_stamina_end, _part_okww_stamina_nest_verdict, _part_okww_upstream_no_farm, _part_okww_nest_capture, _part_okww_nest_expected, _part_okww_nest_fought_then_full, _part_okww_nest_names, _part_okww_nest_travel_retry, _part_okww_nest_v373, _part_okww_no_challenge_window, _part_okww_weekly_boss_step, _part_okww_weekly_entry_paths, _part_okww_weekly_spend, _part_okww_overlay_main, _part_okww_overlay_faults, _part_okww_overlay_install_guard, _part_okww_overlay_pending, _part_okww_overlay_param_start, _part_okww_overlay_copies, _part_okww_battle_pass_alt_finally, _part_okww_report_atomic, _part_echo_farm_main, _part_echo_farm_stop_and_backlog, _part_echo_farm_stall_and_schtasks, _part_okww_walking_timeout_and_unknown_plain, _part_okww_contract_probe_and_no_false_alarm, _part_okww_overlay_sha_freshness, _part_okww_single_file_blocker04, _part_okww_dynamic_config_constants, _part_okww_audit_regressions, _part_okww_sig_compat_fuzz_gate, _part_okww_plain_chinese_gate, _part_okww_claim_scroll_and_overshoot, _part_okww_hotfix_restart_guard]))

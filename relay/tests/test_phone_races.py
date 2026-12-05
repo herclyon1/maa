@@ -11,25 +11,7 @@ from _parts import check, fails, fx_dir, require, run_parts, tmpdir
 _SHARED = (check, fails, fx_dir, require, tmpdir)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-def _stub_win32(*names: str) -> None:
-    """Stand-ins for the Windows-only modules the relay imports (pywin32, wmi, ...) on the Mac:
-    any attribute of one is a callable returning another stand-in. setdefault: a module already
-    in sys.modules stays; run_parts drops what a part added once the part is over."""
-    import types
-
-    class _Any:
-        def __init__(self, *a, **k): pass
-        def __call__(self, *a, **k): return _Any()
-        def __getattr__(self, _): return _Any()
-
-    class _Stub(types.ModuleType):
-        def __getattr__(self, name):
-            if name.startswith("__"):
-                raise AttributeError(name)
-            return _Any
-
-    for name in names:
-        sys.modules.setdefault(name, _Stub(name))
+from _fakes import _stub_win32
 
 
 

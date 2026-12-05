@@ -239,8 +239,7 @@ def split_who(who: str) -> "tuple[str, str]":
 
 def _next_line(when: "datetime | None", who: str, swap: bool, note: str = "",
                until: "datetime | None" = None, how: str = "") -> str:
-    m = _WHO.match(who)
-    chars, pool = (m.group(1), m.group(2)) if m else (who, "")
+    chars, pool = split_who(who)
     if when is not None and how:
         # worked out from a published end (first half closes 09:59, the second
         # opens 10:00): the clock time, and that it was worked out
@@ -382,10 +381,7 @@ _JS_PARSER_LOCAL = threading.local()
 
 def _json(url: str, ua: str, data: "bytes | None" = None,
           headers: "dict | None" = None, timeout: int = 20) -> dict:
-    h = {"User-Agent": ua}
-    if headers:
-        h.update(headers)
-    req = urllib.request.Request(url, data=data, headers=h)
+    req = urllib.request.Request(url, data=data, headers={"User-Agent": ua, **(headers or {})})
     return json.loads(_read(req, url, data, timeout))
 
 
@@ -398,19 +394,12 @@ def _text(url: str, ua: str, timeout: int = 20) -> str:
 _RETRY_PAUSE = 2.0
 
 
-def _transient(exc: BaseException) -> bool:
-    """A read the network cut short (a timeout, a body ended early, a reset, a DNS
-    failure, or a gateway's 502 / 503 / 504: netretry.transient) - worth one more try.
-    Any other HTTP status is the site's answer and is never retried. 2026-11-07: one
-    IncompleteRead from Kuro's getEntryDetail left the running 鸣潮 banner nameless,
-    and it was dropped from the report."""
-    return netretry.transient(exc)
-
-
 def _read(req, url: str, data: "bytes | None", timeout: int) -> bytes:
     """The whole answer to `req`, recorded on the day's tape (selfcheck/tape.py).
-    A read the network cut short is tried again after _RETRY_PAUSE (rotating to
-    another resolved CDN edge IP when available); the last failure is raised."""
+    A read the network cut short (netretry.transient: a timeout, a body ended early,
+    a reset, DNS, a gateway's 502 / 503 / 504; any other HTTP status is the site's
+    answer) is tried again after _RETRY_PAUSE (rotating to another resolved CDN edge
+    IP when available); the last failure is raised."""
     tried_ips: set[str] = set()
     pin_ip = ""
     attempt = 0
@@ -419,7 +408,7 @@ def _read(req, url: str, data: "bytes | None", timeout: int) -> bytes:
         try:
             return _read_once(req, url, data, timeout, pin_ip=pin_ip, peer_box=peer_box)
         except Exception as exc:
-            if not _transient(exc):
+            if not netretry.transient(exc):
                 raise
             alt = netretry.next_cdn_ip(url, tried_ips, peer_box[0], pin_ip,
                                        opener=urllib.request.urlopen)
@@ -451,18 +440,6 @@ def _read_once(req, url: str, data: "bytes | None", timeout: int, *,
     return raw
 
 
-def _first(urls: list[str], ua: str, timeout: int = 12) -> str:
-    """按顺序尝试拉取候选地址，返回第一个成功的文本，全部失败则抛出最后一次异常。"""
-    err: Exception = RuntimeError("no mirror answered")
-    for u in urls:
-        try:
-            return _text(u, ua, timeout)
-        except Exception as e:  # noqa: BLE001
-            log.debug("候选地址取不到 %s：%s", u, e)
-            err = e
-    raise err
-
-
 def _is_allowed_yituliu_url(url: str, base: str) -> bool:
     """一图流静态资源域名白名单：须同时通过国内白名单且属于同源或 *.yituliu.cn，严拒外部 CDN 与海外域名。"""
     if not is_allowed_domestic_url(url):
@@ -475,6 +452,13 @@ def _is_allowed_yituliu_url(url: str, base: str) -> bool:
         return True
     base_host = (urllib.parse.urlsplit(str(base or "")).hostname or "").lower().rstrip(".")
     return bool(base_host) and host == base_host
+
+
+def _yituliu_js(rx: "re.Pattern", text: str, base: str) -> list[str]:
+    """The script URLs `rx` finds in `text`, joined to `base`, kept once each and only
+    when allowed (_is_allowed_yituliu_url), in order."""
+    urls = (urllib.parse.urljoin(base, m.group(1)) for m in rx.finditer(text or ""))
+    return list(dict.fromkeys(u for u in urls if _is_allowed_yituliu_url(u, base)))
 
 
 def _js_parser():
@@ -558,10 +542,8 @@ def _eval_js_bool_node(node) -> "bool | None":
         if t == "parenthesized_expression":
             cur = next((c for c in cur.children if c.is_named and c.type != "comment"), None)
             continue
-        if t == "true":
-            return (not True) if neg else True
-        if t == "false":
-            return (not False) if neg else False
+        if t in ("true", "false"):
+            return (t == "true") != neg
         if t == "unary_expression":
             op = cur.child_by_field_name("operator")
             arg = cur.child_by_field_name("argument")
@@ -573,11 +555,7 @@ def _eval_js_bool_node(node) -> "bool | None":
             return None
         if t == "number" and saw_bang:
             num = cur.text.decode("utf-8", "replace").strip()
-            if num == "0":
-                return (not False) if neg else False
-            if num == "1":
-                return (not True) if neg else True
-            return None
+            return (num == "1") != neg if num in ("0", "1") else None
         return None
     return None
 
@@ -657,19 +635,9 @@ def extract_ak_schedule_urls(page_html: str, base: str = _AK_YITULIU_HOME) -> li
     仅接受同源或 *.yituliu.cn 的静态脚本，严拒外部 CDN / 海外域名外链；
     优先排列含 main 的入口包，避免硬编码构建 hash，官网发版后自动跟进。
     """
-    seen: set[str] = set()
-    mains: list[str] = []
-    others: list[str] = []
-    for m in _AK_SCRIPT_RE.finditer(page_html or ""):
-        u = urllib.parse.urljoin(base, m.group(1))
-        if not _is_allowed_yituliu_url(u, base) or u in seen:
-            continue
-        seen.add(u)
-        if "/main-" in u or "/index-" in u:
-            mains.append(u)
-        else:
-            others.append(u)
-    return mains + others
+    urls = _yituliu_js(_AK_SCRIPT_RE, page_html, base)
+    mains = [u for u in urls if "/main-" in u or "/index-" in u]
+    return mains + [u for u in urls if u not in mains]
 
 
 def _parse_ak_date(raw_date: str) -> "datetime | None":
@@ -723,11 +691,9 @@ def parse_ak_schedule(js: str) -> "list[tuple[str, datetime, bool]]":
         out.append((name_val, dt, announced))
 
     final_total = len(out) + disabled_count
-    rough = sum(
-        1 for m in _FLAT_OBJ_RE.finditer(raw)
-        if _AK_KEY_NAME.search(m.group(1)) and _AK_KEY_START.search(m.group(1))
-    )
-    if final_total < rough or (final_total == 0 and _AK_KEY_NAME.search(raw) and _AK_KEY_START.search(raw)):
+    has_keys = lambda x: _AK_KEY_NAME.search(x) and _AK_KEY_START.search(x)  # noqa: E731
+    rough = sum(1 for m in _FLAT_OBJ_RE.finditer(raw) if has_keys(m.group(1)))
+    if final_total < rough or (final_total == 0 and has_keys(raw)):
         from ark_relay.features import errwatch  # noqa: PLC0415
         log.warning(
             "方舟一图流排期解析结果少于原文条目数（解析 %d 条，原文检测到 %d 条），已记入告警待这边核对页面格式",
@@ -813,16 +779,9 @@ def parse_ef_yituliu(rows) -> "list[tuple[str, str, datetime, datetime]]":
                 out.append(item)
 
         final_total = len(out)
-        rough = sum(
-            1 for m in _FLAT_OBJ_RE.finditer(rows)
-            if (_EF_KEY_CHAR.search(m.group(1)) and _EF_KEY_POOL.search(m.group(1))
-                and _EF_KEY_START.search(m.group(1)) and _EF_KEY_END.search(m.group(1)))
-        )
-        if final_total < rough or (
-            final_total == 0
-            and _EF_KEY_CHAR.search(rows) and _EF_KEY_POOL.search(rows)
-            and _EF_KEY_START.search(rows) and _EF_KEY_END.search(rows)
-        ):
+        has_keys = lambda x: all(k.search(x) for k in (_EF_KEY_CHAR, _EF_KEY_POOL, _EF_KEY_START, _EF_KEY_END))  # noqa: E731
+        rough = sum(1 for m in _FLAT_OBJ_RE.finditer(rows) if has_keys(m.group(1)))
+        if final_total < rough or (final_total == 0 and has_keys(rows)):
             from ark_relay.features import errwatch  # noqa: PLC0415
             log.warning(
                 "终末地一图流排期解析结果少于原文条目数（解析 %d 条，原文检测到 %d 条），已记入告警待这边核对页面格式",
@@ -844,37 +803,15 @@ def parse_ef_yituliu(rows) -> "list[tuple[str, str, datetime, datetime]]":
 
 def extract_ef_nuxt_chunks(page_html: str, base: str = _EF_YITULIU_PAGE) -> list[str]:
     """从终末地一图流页面 HTML 提取 Nuxt 入口 JS chunk 列表（仅限同源或 *.yituliu.cn）。"""
-    out: list[str] = []
-    seen: set[str] = set()
-    for m in _EF_NUXT_RE.finditer(page_html or ""):
-        u = urllib.parse.urljoin(base, m.group(1))
-        if not _is_allowed_yituliu_url(u, base) or u in seen:
-            continue
-        seen.add(u)
-        out.append(u)
-    return out
+    return _yituliu_js(_EF_NUXT_RE, page_html, base)
 
 
 def extract_ef_gacha_chunks(js_text: str, js_url: str) -> list[str]:
     """从 Nuxt 入口 JS 或抽卡计算器路由 chunk 提取下游数据 chunk 地址（仅限同源或 *.yituliu.cn）。"""
-    out: list[str] = []
-    seen: set[str] = set()
-    # 优先匹配 /tools/gacha-calculator 路由指向的页面组件 chunk
-    for m in _EF_ROUTE_IMPORT_RE.finditer(js_text or ""):
-        u = urllib.parse.urljoin(js_url, m.group(1))
-        if not _is_allowed_yituliu_url(u, js_url) or u in seen:
-            continue
-        seen.add(u)
-        out.append(u)
+    # 优先匹配 /tools/gacha-calculator 路由指向的页面组件 chunk；
     # 若本身就是路由组件 chunk（没有路由表），顺着同目录静态/动态 ./xxx.js 依赖找数据表
-    if not out:
-        for m in _EF_REL_IMPORT_RE.finditer(js_text or ""):
-            u = urllib.parse.urljoin(js_url, m.group(1))
-            if not _is_allowed_yituliu_url(u, js_url) or u in seen:
-                continue
-            seen.add(u)
-            out.append(u)
-    return out
+    return (_yituliu_js(_EF_ROUTE_IMPORT_RE, js_text, js_url)
+            or _yituliu_js(_EF_REL_IMPORT_RE, js_text, js_url))
 
 
 def _fetch_ef_yituliu(get=None) -> "tuple[str, list[tuple[str, str, datetime, datetime]]]":
@@ -1010,19 +947,21 @@ def same_clock(x: datetime, y: datetime) -> bool:
 NAME_CUT_MIN = 4
 
 
+def _bare(name: str) -> str:
+    """A banner name without PRTS's kind prefix (【限定寻访·夏季】海渊巡游)."""
+    return re.sub(r"^【[^】]*】", "", name)
+
+
 def name_cut_short(wiki: str, official: str) -> bool:
     """The wiki printed only the beginning of the official banner name."""
-    bare = lambda n: re.sub(r"^【[^】]*】", "", n)  # noqa: E731
-    w, o = bare(wiki), bare(official)
+    w, o = _bare(wiki), _bare(official)
     return len(w) >= NAME_CUT_MIN and len(o) > len(w) and o.startswith(w)
 
 
 def _xdiffs(a_name: str, a: Banner, b_name: str, b: Banner) -> "list[tuple[str, str]]":
     """crosscheck's differences as (kind, text): kind is 池名, 角色, 开始 or 结束."""
     diffs = []
-    # PRTS prefixes some names with the banner kind (【限定寻访·夏季】海渊巡游)
-    bare = lambda n: re.sub(r"^【[^】]*】", "", n)  # noqa: E731
-    if a.name and b.name and bare(a.name) != bare(b.name):
+    if a.name and b.name and _bare(a.name) != _bare(b.name):
         diffs.append(("池名", f"池名 {a_name}「{a.name}」/ {b_name}「{b.name}」"))
     if b.chars and not set(b.chars) <= set(a.chars):
         diffs.append(("角色", f"角色 {a_name} {'、'.join(a.chars)} / {b_name} {'、'.join(b.chars)}"))
@@ -1100,7 +1039,6 @@ def _ef_cms_text(html_body: str) -> str:
 
 
 def _pause(seconds: float) -> None:
-    import time  # noqa: PLC0415
     time.sleep(seconds)
 
 
@@ -1110,8 +1048,6 @@ def record_history(state_dir, game: str, periods: "list[dict]") -> "list[str]":
     An ended period is a fixed fact, so a (version, part) whose recorded (start, end)
     is not in what is read now means one of the two reads is wrong: it is returned as a
     sentence (the caller warns) and the record is replaced, so it is said once."""
-    from ark_relay.core.config import atomic_write_text  # noqa: PLC0415
-    import time  # noqa: PLC0415
     path = Path(state_dir) / "banners" / "history.json"
     try:
         raw_text = path.read_text(encoding="utf-8")
@@ -1205,7 +1141,7 @@ def collect(now: datetime, *, skland_token: str = "",
             try:
                 cred = skland.login(skland_token)
             except Exception as exc:
-                if not _transient(exc):
+                if not netretry.transient(exc):
                     raise
                 log.info("森空岛登录第一次没读完（%s: %s），%.0f 秒后再试一次",
                          type(exc).__name__, exc, _RETRY_PAUSE)
@@ -1216,7 +1152,7 @@ def collect(now: datetime, *, skland_token: str = "",
                 try:
                     return skland.get(cred, path)
                 except Exception as exc:
-                    if not _transient(exc):
+                    if not netretry.transient(exc):
                         raise
                     log.info("森空岛 %s 第一次没读完（%s: %s），%.0f 秒后再读一次",
                              path, type(exc).__name__, exc, _RETRY_PAUSE)
@@ -1349,7 +1285,7 @@ def check_continuity(state_dir, now: datetime, rows: "list[Banner]", failed: "li
         said = f"{snap} 预告 {start:%m-%d %H:%M} 开 {who}"
         # An announcement that names no banner (「3.8版本第一期」) is met by any
         # running one of that game.
-        hit = (any(re.sub(r"^【[^】]*】", "", b.name) == pool or names & set(b.chars) for b in live)
+        hit = (any(_bare(b.name) == pool or names & set(b.chars) for b in live)
                if pool else bool(live))
         if hit:
             tr.continuity.append([game, "ok", f"{said}，今天当期里有"])

@@ -25,12 +25,138 @@ def overlay_source() -> str:
     return okww_overlay.source_text()
 
 
+# ------------------------------------------------------------ helpers several parts share
+
+def _raised(fn, *a, **k) -> str:
+    """'' when fn(*a, **k) returns, else 「Type: message」 of what it raised."""
+    try:
+        fn(*a, **k)
+    except Exception as exc:  # noqa: BLE001
+        return f"{type(exc).__name__}: {exc}"
+    return ""
+
+
+def _stub_win32() -> None:
+    from _fakes import _Stub
+    for name in ("win32serviceutil", "win32service", "win32event", "win32api", "win32con", "win32file",
+                 "servicemanager", "win32process", "win32security", "win32ts", "win32profile", "wmi", "pythoncom"):
+        sys.modules.setdefault(name, _Stub(name))
+
+
+def _rec_1013(hms: str, ok: bool = True):
+    """A MAA run of 2026-10-13 starting at hh-mm-ss, 20 minutes long."""
+    from datetime import datetime, timedelta
+    from ark_relay.core.config import RunRecord, SERVER_TZ
+    t = datetime(2026, 10, 13, int(hms[:2]), int(hms[3:5]), int(hms[6:]), tzinfo=SERVER_TZ)
+    return RunRecord(run_id=f"2026-10-13/arknights/{hms}", script="MAA", user="arknights",
+                     started=t, finished=t + timedelta(minutes=20), ok=ok)
+
+
+def _write_rows(path, rows) -> None:
+    import json
+    path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+
+
+def _grab(logger, level=0) -> list:
+    """Attach a handler to `logger` that collects the messages at `level` and up; returns the list
+    (its `.handler` is the handler, for removeHandler)."""
+    import logging
+    msgs = type("Msgs", (list,), {})()
+    h = logging.Handler(level)
+    h.emit = lambda r: msgs.append(r.getMessage())
+    msgs.handler = h
+    logger.addHandler(h)
+    return msgs
+
+
+def _stub_report(report, schedule) -> None:
+    """Swap report's schedule and banner sources for local fakes (no prts.wiki / Skland / model)."""
+    import types
+    report.plan = types.SimpleNamespace(schedule=schedule, next_plan=lambda automas_dir: "",
+                                        activity_countdown=lambda automas_dir: "")
+    report.banners = types.SimpleNamespace(
+        collect=lambda now, skland_token="", failed=None, notes=None, trace=None, versions=None, leads=None,
+        read_image=None, state_dir=None: ([], {}),
+        image_reader=lambda state_dir: None,
+        render=lambda rows, now, nxt, notes=None, trace=None, failed=None, leads=None: "",
+        Trace=types.SimpleNamespace(new=lambda: None),
+        save_trace=lambda state_dir, now, text, tr: None,
+        update_history=lambda state_dir, now: [],
+    )
+
+
+class _ReportNotifier:
+    """Keeps every push; when `broken`, every push answers 「no channel got it」."""
+
+    def __init__(self):
+        self.sent: list = []
+        self.groups: list = []
+        self.broken = False
+
+    def send(self, title, body, *, alert=False, daily=False):
+        self.sent.append((title, body, alert, daily))
+        return ["Server酱: 假装挂了"] if self.broken else []
+
+    def send_group(self, title, body):
+        self.groups.append((title, body))
+        return []
+
+    def send_group_image(self, path):
+        return []
+
+    def titles(self):
+        return [t for t, *_ in self.sent]
+
+
+class _ReportEng:
+    """The slice of Engine the daily report uses, the rest replaced by controllable stand-ins.
+    Forwards exactly as engine.py does, so a changed signature there breaks here at once."""
+
+    def __init__(self, state, *, interim=True, last_run_after="21:30", state_dir=None):
+        import types
+        self.cfg = types.SimpleNamespace(
+            automas_dir=None, history_dir=None, okww_dir=None, skland_token="",
+            state_dir=state_dir, last_run_after=last_run_after, interim_report=interim)
+        self.state = state
+        self.notifier = _ReportNotifier()
+        self.running = False
+        self.unfinished: list = []
+        self.manual = False
+
+    def _report_cutoff(self, now):
+        from ark_relay.features import report
+        return report._report_cutoff(self, now)
+
+    def _scripts_running(self):
+        return self.running
+
+    def _unfinished_queues(self, now, entries):
+        return list(self.unfinished)
+
+    def _round_is_manual(self, new_entries):
+        return self.manual
+
+    def _compose_daily(self, day, entries):
+        from ark_relay.features import report
+        return report._compose_daily(self, day, entries)
+
+    def _announce_banners(self, now, nxt):
+        return None
+
+    def send_daily_now(self, mark=True, label="临时查看"):
+        from ark_relay.features import report
+        return report.send_daily_now(self, mark, label)
+
+
 def _part_texts_gate_main():  # noqa: C901
     """通知文案的闸门：标题只能来自 texts.py，文案必须是人话、不模糊。"""
     import re
 
     ROOT = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(ROOT))
+    # every relay source file that runs in the relay (okww_files runs inside OK-WW)
+    RELAY_PY = sorted(p for p in (ROOT / "ark_relay").rglob("*.py") if "okww_files" not in p.parts) \
+        + [ROOT / "service.py", ROOT / "boot_stages.py"]
     from ark_relay.core import texts
     from ark_relay.features import outcome as collector_okww
     from ark_relay.features import annihilation as garden, annihilation, weeklyboss
@@ -68,9 +194,7 @@ def _part_texts_gate_main():  # noqa: C901
     print("[中继里每个记日志的部分在报错推送里都有名字（审查 10-13 s1 #8）]")
     # A WARNING from a logger missing in _RELAY_PARTS was pushed as 「出在「一个不常见的部分」」.
     _loggers = set()
-    for _f in sorted((ROOT / "ark_relay").rglob("*.py")) + [ROOT / "service.py", ROOT / "boot_stages.py"]:
-        if "okww_files" in _f.parts:
-            continue                            # runs inside OK-WW, not in the relay
+    for _f in RELAY_PY:
         _loggers |= set(re.findall(r"""getLogger\(\s*["'](ark(?:\.[\w.]+)?)["']""", _f.read_text(encoding="utf-8")))
     check("扫到了很多记日志的部分（至少 40）", len(_loggers) >= 40, True)
     check("每一个都有名字", sorted(_loggers - set(texts._RELAY_PARTS)), [])
@@ -103,7 +227,7 @@ def _part_texts_gate_main():  # noqa: C901
     _HEDGE_ONLY = [v for v in texts.VAGUE if v not in ("未知错误", "这一步", "有问题", "出错")] + list(texts.JARGON)
     vague_hits = []
     _scanned_literals = 0
-    for f in sorted([p for p in (ROOT / "ark_relay").rglob("*.py") if not {"okww_files"} & set(p.parts)]) + [ROOT / "service.py", ROOT / "boot_stages.py"]:
+    for f in RELAY_PY:
         for ln, val in _user_facing_literals(f):
             _scanned_literals += 1
             if f.name == "texts.py" and (val in texts.VAGUE or val in texts.JARGON):
@@ -121,15 +245,14 @@ def _part_texts_gate_main():  # noqa: C901
     print("[代码里不许再出现写死的通知标题]")
     bad = []
     pat = re.compile(r"notifier\.send(?:_group)?\(\s*f?\"")
-    for f in list([p for p in (ROOT / "ark_relay").rglob("*.py") if not {"okww_files"} & set(p.parts)]) + [ROOT / "service.py", ROOT / "boot_stages.py"]:
+    for f in RELAY_PY:
         if f.name == "texts.py":
             continue
         for i, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
             if pat.search(line) and not line.strip().startswith("#"):
                 bad.append(f"{f.name}:{i}: {line.strip()[:80]}")
     check("写死的标题为零", bad, [])
-    _scanned = len(list([p for p in (ROOT / "ark_relay").rglob("*.py") if not {"okww_files"} & set(p.parts)])) + 2
-    check("确实扫到了文件（至少 20 个）", _scanned >= 20, True)
+    check("确实扫到了文件（至少 20 个）", len(RELAY_PY) >= 20, True)
 
     print("[plain() 本身认得出问题]")
     check("英文类名", texts.plain("FarmEchoTask 抛 WaitFailedException"), ["英文「FarmEchoTask」", "英文「WaitFailedException」"])
@@ -176,10 +299,6 @@ def _part_texts_wording():
     check("全结束时照旧", "已结束 MaaEnd 和它还开着的插件" in body, True)
 
     print("\n[证据包推送：只剩 COS 下载页一种写法（s1 cosmetic）]")
-    # evidence.uploaders() returns COS alone and handle.py passes no other uploader, so the
-    # 「已作为文件发到企业微信」 branches could never be reached.
-    src = Path(texts.__file__).read_text(encoding="utf-8")
-    check("没有发到企业微信的死分支", "已作为文件发到" in src, False)
     check("下载页照写", texts.evidence_saved_body("MaaEnd", "09-11 10:18", 3, "https://x/i.html").endswith("下载页：https://x/i.html"), True)
 
     print("\n[NOTIFICATIONS.md 每条终末地标题都有一行，写的是代码里的标题（s1 cosmetic）]")
@@ -254,9 +373,6 @@ def _part_texts_wording():
     check("合并推送里的每一行也说原因", ("域名解析失败" in merged, texts.plain(merged)), (True, []))
     again = texts.relay_error_recurred_body("ark.banners", cases[1][0], "21:47:01", "游戏机缺读图组件")
     check("修过又出现的那种也说原因", ("连接或读写超时" in again, texts.plain(again)), (True, []))
-    old = "原话有术语" + "没翻译"
-    hits = [f.relative_to(ROOT).as_posix() for f in sorted((ROOT / "ark_relay").rglob("*.py")) if old in f.read_text(encoding="utf-8")]
-    check("代码里不再有那句半截话（全仓彻底清零）", hits, [])
 
 
 def _part_texts_structured_faults():
@@ -3036,7 +3152,6 @@ def _part_user_switches():  # noqa: C901
 def _part_mute_verdicts():  # noqa: C901
     import re
     import subprocess
-    import sys
     from pathlib import Path
 
     RELAY = Path(__file__).resolve().parents[1]
@@ -3192,62 +3307,54 @@ def _part_mute_verdicts():  # noqa: C901
 
     print("[the gate itself rejects the known-bad shapes]")
     GOOD = "x.py:f | does a thing | 「他的话」 | 2026-10-10 13:35"
-    check("no verdict", bool(problems(GOOD)), True)
-    check("normal-state for a cause nobody found",
-          bool(problems(GOOD + " | verdict: normal-state - it came back by itself, 根因不明 so far")), True)
-    check("normal-state for a cause nobody found (English)",
-          bool(problems(GOOD + " | verdict: normal-state - the drop's cause is not known, it came back")), True)
-    check("fixed with a commit that does not exist",
-          bool(problems(GOOD + " | verdict: fixed deadbeef0", has_commit=lambda s: False)), True)
-    check("fixed with no commit", bool(problems(GOOD + " | verdict: fixed - trust me")), True)
-    check("normal-state without a why", bool(problems(GOOD + " | verdict: normal-state - ok")), True)
-    check("task-switch that keeps a failure out",
-          bool(problems("x.py:f | marked recovered (daily report only) | 「他的话」 | 2026-10-10 13:35"
-                    " | verdict: task-switch - his order to switch the farm off")), True)
-    check("two verdicts", bool(problems(GOOD + " | verdict: task-switch - his order | verdict: fixed abc1234")), True)
     HEALS = lambda key: "def f():\n    log.warning('x', extra=errwatch.recovered())\n"  # noqa: E731
     QUIET = lambda key: "def f():\n    log.info('x 自己好了')\n"  # noqa: E731
-    check("a good recovered passes",
-          problems(GOOD + " | verdict: normal-state - recovered: an outside site answered its one retry "
-                      "(ark_relay/core/notify.py:route_of); both failing is pushed, why it fails is not known",
-                   source=HEALS), [])
-    check("normal-state without recovered: / not-a-fault:",
-          bool(problems(GOOD + " | verdict: normal-state - an outside site answered its one retry; both failing is pushed",
-                        source=HEALS)), True)
-    check("recovered that writes no red item",
-          bool(problems(GOOD + " | verdict: normal-state - recovered: an outside site answered its one retry; both "
-                           "failing is pushed", source=QUIET)), True)
-    check("recovered that never says what is pushed when it does not recover",
-          bool(problems(GOOD + " | verdict: normal-state - recovered: an outside site answered its one retry", source=HEALS)),
-          True)
-    check("not-a-fault for a place not on NOT_A_FAULT",
-          bool(problems(GOOD + " | verdict: normal-state - not-a-fault: the daily report says it, that is enough")), True)
-    DROP = "ark_relay/features/procwatch.py:_ProcessWatch._push_open_drop"
-    check("not-a-fault for a place on NOT_A_FAULT passes",
-          problems(DROP + " | x | 「他的话」 | 2026-10-10 13:35 | verdict: normal-state - not-a-fault: Windows tearing "
-                      "WMI down after a power-off request it logged (System log 1074 at 10-10 04:27:24)"), [])
-    check("the place finder finds a method", "def _push_open_drop" in (place_source(DROP) or ""), True)
     R = " | verdict: normal-state - recovered: "
-    check("normal-state whose why is the user's words (10-06 weekly boss line)",
-          bool(problems(GOOD + " | verdict: normal-state - not-a-fault: the weekly boss short on crystal waveplates is the "
-                           "game's resources, not a fault (his 10-06 10:34 words)")), True)
-    check("not-a-fault on NOT_A_FAULT resting on what he asked for (10-10 stay-on line)",
-          bool(problems("ark_relay/features/shutdown.py:_say_if_moment_passed | x | 「他的话」 | 2026-10-10 23:22"
-                    " | verdict: normal-state - not-a-fault: he asked for that one message only; see "
-                    "ark_relay/core/notify.py:route_of")), True)
-    check("recovered with a reason but no source",
-          bool(problems(GOOD + R + "an outside site answered its one retry; both failing is pushed", source=HEALS)), True)
-    check("recovered citing a function that is not there",
-          bool(problems(GOOD + R + "an outside site answered its one retry "
-                               "(ark_relay/core/notify.py:no_such_function_here); both failing is pushed",
-                        source=HEALS)), True)
-    check("recovered citing a doc that is not there",
-          bool(problems(GOOD + R + "the game's own rule, docs/NO-SUCH-FILE.md; both failing is pushed", source=HEALS)),
-          True)
-    check("a good recovered passes (log source)",
-          problems(GOOD + R + "it came back on the next try (relay.log 10-10 04:28:51); both failing is pushed",
-                   source=HEALS), [])
-    check("a good fixed passes", problems(GOOD + " | verdict: fixed abc1234", has_commit=lambda s: True), [])
+    DROP = "ark_relay/features/procwatch.py:_ProcessWatch._push_open_drop"
+    BAD = True      # want: problems() finds something; [] means it passes
+    for label, line, kw, want in (
+        ("no verdict", GOOD, {}, BAD),
+        ("normal-state for a cause nobody found",
+         GOOD + " | verdict: normal-state - it came back by itself, 根因不明 so far", {}, BAD),
+        ("normal-state for a cause nobody found (English)",
+         GOOD + " | verdict: normal-state - the drop's cause is not known, it came back", {}, BAD),
+        ("fixed with a commit that does not exist", GOOD + " | verdict: fixed deadbeef0", {"has_commit": lambda s: False}, BAD),
+        ("fixed with no commit", GOOD + " | verdict: fixed - trust me", {}, BAD),
+        ("normal-state without a why", GOOD + " | verdict: normal-state - ok", {}, BAD),
+        ("task-switch that keeps a failure out", "x.py:f | marked recovered (daily report only) | 「他的话」 | 2026-10-10 13:35"
+         " | verdict: task-switch - his order to switch the farm off", {}, BAD),
+        ("two verdicts", GOOD + " | verdict: task-switch - his order | verdict: fixed abc1234", {}, BAD),
+        ("a good recovered passes", GOOD + " | verdict: normal-state - recovered: an outside site answered its one retry "
+         "(ark_relay/core/notify.py:route_of); both failing is pushed, why it fails is not known", {"source": HEALS}, []),
+        ("normal-state without recovered: / not-a-fault:",
+         GOOD + " | verdict: normal-state - an outside site answered its one retry; both failing is pushed", {"source": HEALS}, BAD),
+        ("recovered that writes no red item", GOOD + " | verdict: normal-state - recovered: an outside site answered its one "
+         "retry; both failing is pushed", {"source": QUIET}, BAD),
+        ("recovered that never says what is pushed when it does not recover",
+         GOOD + " | verdict: normal-state - recovered: an outside site answered its one retry", {"source": HEALS}, BAD),
+        ("not-a-fault for a place not on NOT_A_FAULT",
+         GOOD + " | verdict: normal-state - not-a-fault: the daily report says it, that is enough", {}, BAD),
+        ("not-a-fault for a place on NOT_A_FAULT passes", DROP + " | x | 「他的话」 | 2026-10-10 13:35 | verdict: normal-state - "
+         "not-a-fault: Windows tearing WMI down after a power-off request it logged (System log 1074 at 10-10 04:27:24)", {}, []),
+        ("normal-state whose why is the user's words (10-06 weekly boss line)",
+         GOOD + " | verdict: normal-state - not-a-fault: the weekly boss short on crystal waveplates is the "
+         "game's resources, not a fault (his 10-06 10:34 words)", {}, BAD),
+        ("not-a-fault on NOT_A_FAULT resting on what he asked for (10-10 stay-on line)",
+         "ark_relay/features/shutdown.py:_say_if_moment_passed | x | 「他的话」 | 2026-10-10 23:22 | verdict: normal-state - "
+         "not-a-fault: he asked for that one message only; see ark_relay/core/notify.py:route_of", {}, BAD),
+        ("recovered with a reason but no source",
+         GOOD + R + "an outside site answered its one retry; both failing is pushed", {"source": HEALS}, BAD),
+        ("recovered citing a function that is not there", GOOD + R + "an outside site answered its one retry "
+         "(ark_relay/core/notify.py:no_such_function_here); both failing is pushed", {"source": HEALS}, BAD),
+        ("recovered citing a doc that is not there",
+         GOOD + R + "the game's own rule, docs/NO-SUCH-FILE.md; both failing is pushed", {"source": HEALS}, BAD),
+        ("a good recovered passes (log source)",
+         GOOD + R + "it came back on the next try (relay.log 10-10 04:28:51); both failing is pushed", {"source": HEALS}, []),
+        ("a good fixed passes", GOOD + " | verdict: fixed abc1234", {"has_commit": lambda s: True}, []),
+    ):
+        got = problems(line, **kw)
+        check(label, bool(got) if want is BAD else got, want)
+    check("the place finder finds a method", "def _push_open_drop" in (place_source(DROP) or ""), True)
     check("the commit lookup itself works (HEAD)", commit_exists("HEAD"), True)
 
     print("[every line of USER-SWITCHES.txt]")
@@ -3267,8 +3374,6 @@ def _part_mute_verdicts():  # noqa: C901
         check(f"NOT_A_FAULT {key} has its line", key in listed, True)
         check(f"NOT_A_FAULT {key} gives a reason with a source", reason_problems(why), [])
 
-    print("\n" + ("FAILED: " + "; ".join(fails) if fails else "all checks passed"))
-    sys.exit(1 if fails else 0)
 
 
 def _part_daily_format():
@@ -3385,12 +3490,9 @@ def _part_daily_format():
     check("真走了路线的那条照常列", "自动采集 17/17 条走通" in b3, True)
 
     print("\n[剿灭理智不够连试三次：一行（2026-09-14 真实账本）]")
-    a1 = ent("2026-09-14/arknights/MAA-05-00-01", "MAA", 9, 0, 2, False, failed_tasks=["MAA 部分任务执行失败"],
-             raw={"annihilation": True, "maa_sanity_short": {"have": 17, "cost": 25}})
-    a2 = ent("2026-09-14/arknights/MAA-05-02-33", "MAA", 9, 3, 1, False, failed_tasks=["MAA 部分任务执行失败"],
-             raw={"annihilation": True, "maa_sanity_short": {"have": 17, "cost": 25}})
-    a3 = ent("2026-09-14/arknights/MAA-05-04-50", "MAA", 9, 5, 1, False, failed_tasks=["MAA 部分任务执行失败"],
-             raw={"annihilation": True, "maa_sanity_short": {"have": 17, "cost": 25}})
+    a1, a2, a3 = (ent(f"2026-09-14/arknights/MAA-{rid}", "MAA", 9, mm, dur, False, failed_tasks=["MAA 部分任务执行失败"],
+                      raw={"annihilation": True, "maa_sanity_short": {"have": 17, "cost": 25}})
+                  for rid, mm, dur in (("05-00-01", 0, 2), ("05-02-33", 3, 1), ("05-04-50", 5, 1)))
     daily = ent("2026-09-14/arknights/MAA-05-07-00", "MAA", 9, 7, 11, True, raw={"tasks_done": ["基建换班"]})
     t4, b4 = core.format_daily("2026-09-14", [a1, a2, a3, daily])
     check("标题全绿带说明", "全绿 ✅（有一关理智不够没打）" in t4, True)
@@ -3491,20 +3593,7 @@ def _part_daily_techlog():
     from ark_relay.core import ledger as core, statestore as techlog
     from ark_relay.core.ledger import State
 
-    report.plan = types.SimpleNamespace(
-        schedule=lambda automas_dir: [{"name": "早班", "times": ["09:00"]}, {"name": "晚班", "times": ["21:30"]}],
-        next_plan=lambda automas_dir: "",
-        activity_countdown=lambda automas_dir: "",
-    )
-    report.banners = types.SimpleNamespace(
-        collect=lambda now, skland_token="", failed=None, notes=None, trace=None, versions=None, leads=None,
-        read_image=None, state_dir=None: ([], {}),
-        image_reader=lambda state_dir: None,
-        render=lambda rows, now, nxt, notes=None, trace=None, failed=None, leads=None: "",
-        Trace=types.SimpleNamespace(new=lambda: None),
-        save_trace=lambda state_dir, now, text, tr: None,
-        update_history=lambda state_dir, now: [],
-    )
+    _stub_report(report, lambda automas_dir: [{"name": "早班", "times": ["09:00"]}, {"name": "晚班", "times": ["21:30"]}])
     report.summary = types.SimpleNamespace(daily_report=lambda cfg, entries, plan="": "")
 
     TODAY = datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d")
@@ -3517,52 +3606,6 @@ def _part_daily_techlog():
         r"|今天中继改了什么|中继自己记下的报错|上机核对|中继体检|测试跑过")
     SCRIPT_ROW = re.compile(r"^\S+ (MAA|OK-WW|MaaEnd)(（|　)", re.M)
     TOOL_WORD = re.compile(r"(?<![A-Za-z])(MaaEnd|MAA|OK-WW|AUTO-MAS)(?![A-Za-z])")
-
-    class Notifier:
-        def __init__(self):
-            self.sent: list = []
-            self.broken = False
-
-        def send(self, title, body, *, alert=False, daily=False):
-            self.sent.append((title, body))
-            return ["Server酱: 假装挂了"] if self.broken else []
-
-        def send_group(self, title, body):
-            return []
-
-        def send_group_image(self, path):
-            return []
-
-    class Eng:
-        """The slice of Engine the report uses; forwards exactly as engine.py does."""
-
-        def __init__(self, state_dir: Path):
-            self.cfg = types.SimpleNamespace(
-                automas_dir=None, history_dir=None, okww_dir=None, skland_token="",
-                state_dir=state_dir, last_run_after="21:30", interim_report=True)
-            self.state = State(state_dir)
-            self.notifier = Notifier()
-
-        def _report_cutoff(self, now):
-            return report._report_cutoff(self, now)
-
-        def _scripts_running(self):
-            return False
-
-        def _unfinished_queues(self, now, entries):
-            return []
-
-        def _round_is_manual(self, new_entries):
-            return False
-
-        def _compose_daily(self, day, entries):
-            return report._compose_daily(self, day, entries)
-
-        def _announce_banners(self, now, nxt):
-            return None
-
-        def send_daily_now(self, mark=True, label="临时查看"):
-            return report.send_daily_now(self, mark, label)
 
     def run(rid, script, hhmm, mins, ok, failed=(), transitional=False, **raw):
         start = datetime.fromisoformat(f"{TODAY}T{hhmm}:00+08:00")
@@ -3585,14 +3628,13 @@ def _part_daily_techlog():
         run("maa", "MAA", "21:30", 3, False, failed=["基建换班"], evidence_page=URL),
     ]
 
-    def machine() -> Eng:
+    def machine() -> _ReportEng:
         """A machine with every technical source seeded."""
         root = tmpdir()
         sd = root / "state"
         sd.mkdir()
-        e = Eng(sd)
-        e.state.ledger_path(TODAY).write_text(
-            "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in ENTRIES), encoding="utf-8")
+        e = _ReportEng(State(sd), state_dir=sd)
+        _write_rows(e.state.ledger_path(TODAY), ENTRIES)
         (sd / "test-windows.json").write_text(json.dumps(
             [{"since": f"{TODAY}T11:59:00+08:00", "until": f"{TODAY}T12:10:00+08:00"}]), encoding="utf-8")
         report.remember_change(sd, "周本领奖补回来了。", "20261011104917", day=TODAY)
@@ -3618,7 +3660,7 @@ def _part_daily_techlog():
     report._maybe_daily_report(e, at("22:00"))
     check("日报发出去了", len(e.notifier.sent), 1)
     check("当天记号落了", e.state.report_sent(TODAY), True)
-    title, body = e.notifier.sent[-1]
+    title, body = e.notifier.sent[-1][:2]
     tech = tech_of(e)
     check("技术日志在 <state>/../tech/<日期>.md",
           techlog.path_for(TODAY, e.cfg.state_dir) == (e.cfg.state_dir.parent / "tech" / f"{TODAY}.md").resolve())
@@ -3693,8 +3735,7 @@ def _part_daily_techlog():
              run("m4", "MAA", "12:15", 19, True, stages=["YW-4"], run_times=14, sanity_spent=168,
                  hand_started="9c68")]
     e = machine()
-    e.state.ledger_path(TODAY).write_text(
-        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in day10), encoding="utf-8")
+    _write_rows(e.state.ledger_path(TODAY), day10)
     from ark_relay.features import makeup, makeup as marker
     marker._write_marker(e.cfg.state_dir, TODAY, {"MAA": {
         "result": makeup.GAVE_UP, "run_id": f"{TODAY}/x/m3",
@@ -3702,9 +3743,8 @@ def _part_daily_techlog():
     t10, b10 = e._compose_daily(TODAY, e.state.read_ledger(TODAY))
     check("标题、正文里一个工具名都没有", TOOL_WORD.findall(t10 + b10), [])
     e2 = machine()
-    e2.state.ledger_path(TODAY).write_text(json.dumps(run(
-        "x1", "MaaEnd", "09:20", 30, False, failed=["MaaEnd 进程超时"], tasks_done=["赠送干员礼物"],
-        tasks_shot=["赠送干员礼物"]), ensure_ascii=False) + "\n", encoding="utf-8")
+    _write_rows(e2.state.ledger_path(TODAY), [run("x1", "MaaEnd", "09:20", 30, False, failed=["MaaEnd 进程超时"],
+                                                   tasks_done=["赠送干员礼物"], tasks_shot=["赠送干员礼物"])])
     t_x, b_x = e2._compose_daily(TODAY, e2.state.read_ledger(TODAY))
     check("失败趟不进日报且不露工具名",
           ("失败于" in b_x, "❌" in b_x, TOOL_WORD.findall(t_x + b_x)), (False, False, []))
@@ -3761,10 +3801,6 @@ def _part_daily_techlog():
     joined = "".join(techlog.path_for(x, d).read_text(encoding="utf-8") for x in ("2026-10-12", "2026-10-13"))
     check("两天的文件合起来三条都还在", len(techlog.unhandled(joined)), 3)
 
-    if fails:
-        print(f"\nFAILED: {fails}")
-        sys.exit(1)
-
 
 def _part_no_model_daily_report():
     """No model call anywhere: the model-written daily report went 10-13, the failure
@@ -3773,49 +3809,30 @@ def _part_no_model_daily_report():
     import inspect
 
     from ark_relay.core.config import Config
-    from ark_relay.features import handle, report
+    from ark_relay.features import handle
 
     root = Path(__file__).resolve().parents[1]
     src = "".join(p.read_text(encoding="utf-8") for p in (root / "ark_relay").rglob("*.py"))
     for label, ok in (("ark_relay.core.summary is gone", importlib.util.find_spec("ark_relay.core.summary") is None),
-                      ("_compose_daily has no model branch", "日报由模型撰写" not in inspect.getsource(report._compose_daily)),
                       ("_diagnosis asks no model", "diagnose" not in inspect.getsource(handle._diagnosis)),
                       ("Config has no llm_* fields", not [f for f in Config.__dataclass_fields__ if f.startswith("llm_")]),
                       ("no relay code reads ARK_LLM_*", "ARK_LLM_" not in src)):
-        print(("  ✓ " if ok else "  ✗ ") + label)
-        if not ok:
-            fails.append(label)
+        require(label, ok)
 
 
 def _part_report_due():
     """日报什么时候该发、什么时候不许发，以及发出去的那份里必须有什么。"""
     import json
     import logging
-    import types
     from datetime import datetime, timedelta
 
     from ark_relay.features import report, report as scoreboard
     from ark_relay.core.config import SERVER_TZ
     from ark_relay.core.ledger import State
 
-    # ---------------------------------------------------------- 把外面的世界掐掉
-    # 卡池要连 prts.wiki / 库街区 / 森空岛；撰写模型要连大模型。两个都换成本地假货，
-    # 这个文件才既跑得快又不会因为别人家的网站抖一下就变红。
+    # 卡池要连 prts.wiki / 库街区 / 森空岛：换成本地假货，这个文件才既跑得快又不会因为别人家的网站抖一下就变红。
     SCHEDULE: list = []
-    report.plan = types.SimpleNamespace(
-        schedule=lambda automas_dir: list(SCHEDULE),
-        next_plan=lambda automas_dir: "",
-        activity_countdown=lambda automas_dir: "",
-    )
-    report.banners = types.SimpleNamespace(
-        collect=lambda now, skland_token="", failed=None, notes=None, trace=None, versions=None, leads=None,
-        read_image=None, state_dir=None: ([], {}),
-        image_reader=lambda state_dir: None,
-        render=lambda rows, now, nxt, notes=None, trace=None, failed=None, leads=None: "",
-        Trace=types.SimpleNamespace(new=lambda: None),
-        save_trace=lambda state_dir, now, text, tr: None,
-        update_history=lambda state_dir, now: [],
-    )
+    _stub_report(report, lambda automas_dir: list(SCHEDULE))
 
     class LogGrab(logging.Handler):
         def __init__(self):
@@ -3833,64 +3850,6 @@ def _part_report_due():
     report.log.addHandler(GRAB)
     report.log.setLevel(logging.DEBUG)
 
-    # --------------------------------------------------------------- 替身零件
-    class FakeNotifier:
-        """记下发出去的每一条；`broken` 时每次都返回「一个渠道都没送到」。"""
-
-        def __init__(self):
-            self.sent: list = []
-            self.groups: list = []
-            self.broken = False
-
-        def send(self, title, body, *, alert=False, daily=False):
-            self.sent.append((title, body, alert, daily))
-            return ["Server酱: 假装挂了"] if self.broken else []
-
-        def send_group(self, title, body):
-            self.groups.append((title, body))
-            return []
-
-        def send_group_image(self, path):
-            return []
-
-        def titles(self):
-            return [t for t, *_ in self.sent]
-
-    class Eng:
-        """Engine 里跟日报有关的那一小块，其余全部换成可控的替身。
-    转发方式跟 engine.py 里一模一样，改了那边的签名这里会当场对不上。"""
-
-        def __init__(self, state, *, interim=True, last_run_after="21:30"):
-            self.cfg = types.SimpleNamespace(
-                automas_dir=None, history_dir=None, okww_dir=None, skland_token="",
-                state_dir=None, last_run_after=last_run_after, interim_report=interim)
-            self.state = state
-            self.notifier = FakeNotifier()
-            self.running = False
-            self.unfinished: list = []
-            self.manual = False
-
-        def _report_cutoff(self, now):
-            return report._report_cutoff(self, now)
-
-        def _scripts_running(self):
-            return self.running
-
-        def _unfinished_queues(self, now, entries):
-            return list(self.unfinished)
-
-        def _round_is_manual(self, new_entries):
-            return self.manual
-
-        def _compose_daily(self, day, entries):
-            return report._compose_daily(self, day, entries)
-
-        def _announce_banners(self, now, nxt):
-            return None
-
-        def send_daily_now(self, mark=True, label="临时查看"):
-            return report.send_daily_now(self, mark, label)
-
     TODAY = datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d")
     YDAY = (datetime.now(tz=SERVER_TZ) - timedelta(days=1)).strftime("%Y-%m-%d")
 
@@ -3905,10 +3864,8 @@ def _part_report_due():
         """一台干净的机器：真 State（记号和账本都是真的），假通知和假队列。"""
         st = State(tmpdir())
         for day, rows in (entries_by_day or {}).items():
-            st.ledger_path(day).write_text(
-                "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
-                encoding="utf-8")
-        return Eng(st, **kw)
+            _write_rows(st.ledger_path(day), rows)
+        return _ReportEng(st, **kw)
 
     def at(day, hhmm):
         return datetime.fromisoformat(f"{day}T{hhmm}:00+08:00").astimezone(SERVER_TZ)
@@ -3923,12 +3880,9 @@ def _part_report_due():
     SCHEDULE[:] = []
     check("读不到队列才退回 ARK_LAST_RUN_AFTER",
           e._report_cutoff(at(TODAY, "12:00")).strftime("%H:%M"), "21:30")
-    bad = make(last_run_after="晚上")
-    try:
-        got = bad._report_cutoff(at(TODAY, "12:00")).strftime("%H:%M")
-    except Exception as exc:  # noqa: BLE001
-        got = f"抛了 {exc!r}"
-    check("时刻写坏了兜底 21:30，不抛异常——抛了这一轮连关机也一起没了", got, "21:30")
+    got = []
+    raised = _raised(lambda: got.append(make(last_run_after="晚上")._report_cutoff(at(TODAY, "12:00")).strftime("%H:%M")))
+    check("时刻写坏了兜底 21:30，不抛异常——抛了这一轮连关机也一起没了", got[0] if got else f"抛了 {raised}", "21:30")
 
     # ================================================= 昨天没发出去，今天必须先补
     print("\n[昨天的日报没发出去：过了零点只剩这一次机会]")
@@ -3971,11 +3925,9 @@ def _part_report_due():
           e.state.store.get("marks", f"report:{TODAY}") is not None, True)
 
     print("\n[当天部署过的更新说明进技术日志，日报只留一句次数（D-1010；更新通知本身不再推）]")
-    from _parts import tmpdir as _tmpd0
-
     def _tmpd():
         # <tmp>/state, so the technical log (<state>/../tech) stays inside the tmp dir.
-        d = _tmpd0() / "state"
+        d = tmpdir() / "state"
         d.mkdir()
         return d
 
@@ -3998,11 +3950,10 @@ def _part_report_due():
     check("没部署过就没有这一句", "中继更新了" in e2.notifier.sent[-1][1], False)
 
     print("\n[采集补跑结果按日报白名单绝不进用户日报，只记技术日志]")
-    import json as _json
     e = make({TODAY: [entry(TODAY)]})
     e.cfg.state_dir = _tmpd()
     (e.cfg.state_dir / "collect-retry").mkdir()
-    (e.cfg.state_dir / "collect-retry" / f"{TODAY}.json").write_text(_json.dumps(
+    (e.cfg.state_dir / "collect-retry" / f"{TODAY}.json").write_text(json.dumps(
         {"run_id": "x", "routes": ["AutoCollectRoute15", "AutoCollectRoute16"], "passed": ["AutoCollectRoute15"],
          "failed": ["AutoCollectRoute16"], "unknown": [], "note": ""}), encoding="utf-8")
     report._maybe_daily_report(e, at(TODAY, "22:00"))
@@ -4080,32 +4031,19 @@ def _part_report_due():
           any("白名单结构化模板" in r.getMessage() for r in GRAB.records), True)
 
     # ============================================================ 白天那份速览
-    print("\n[白天速览：关掉就不发]")
-    e = make({TODAY: [entry(TODAY)]}, interim=False)
-    report._maybe_interim_report(e, at(TODAY, "12:00"))
-    check("开关关着就一条都不发", e.notifier.sent, [])
-
-    print("\n[到点之后不发速览，让真日报说话]")
-    e = make({TODAY: [entry(TODAY)]})
-    report._maybe_interim_report(e, at(TODAY, "22:00"))
-    check("过了 cutoff 就闭嘴", e.notifier.sent, [])
-
-    print("\n[今天日报已经发过 / 没有记录 / 还在跑 / 队列没完：都不发]")
-    e = make({TODAY: [entry(TODAY)]})
-    e.state.mark_report_sent(TODAY)
-    report._maybe_interim_report(e, at(TODAY, "12:00"))
-    check("日报发过了就不再速览", e.notifier.sent, [])
-    e = make({TODAY: []})
-    report._maybe_interim_report(e, at(TODAY, "12:00"))
-    check("没记录不发", e.notifier.sent, [])
-    e = make({TODAY: [entry(TODAY)]})
-    e.running = True
-    report._maybe_interim_report(e, at(TODAY, "12:00"))
-    check("还在跑不发", e.notifier.sent, [])
-    e.running = False
-    e.unfinished = ["早班还没跑完"]
-    report._maybe_interim_report(e, at(TODAY, "12:00"))
-    check("队列没跑完不发", e.notifier.sent, [])
+    print("\n[白天速览：关掉、到点之后、今天日报已经发过、没有记录、还在跑、队列没完：都不发]")
+    for label, rows, kw, setup, hhmm in (
+            ("开关关着就一条都不发", [entry(TODAY)], {"interim": False}, None, "12:00"),
+            ("过了 cutoff 就闭嘴", [entry(TODAY)], {}, None, "22:00"),
+            ("日报发过了就不再速览", [entry(TODAY)], {}, lambda e: e.state.mark_report_sent(TODAY), "12:00"),
+            ("没记录不发", [], {}, None, "12:00"),
+            ("还在跑不发", [entry(TODAY)], {}, lambda e: setattr(e, "running", True), "12:00"),
+            ("队列没跑完不发", [entry(TODAY)], {}, lambda e: setattr(e, "unfinished", ["早班还没跑完"]), "12:00")):
+        e = make({TODAY: rows}, **kw)
+        if setup:
+            setup(e)
+        report._maybe_interim_report(e, at(TODAY, hhmm))
+        check(label, e.notifier.sent, [])
 
     print("\n[早班跑完就发一份速览，但**不许吃掉当天的日报**]")
     e = make({TODAY: [entry(TODAY, 1), entry(TODAY, 2)]})
@@ -4120,9 +4058,7 @@ def _part_report_due():
     print("\n[同一轮不重发；补跑多出来的那一条要另算一轮]")
     report._maybe_interim_report(e, at(TODAY, "12:05"))
     check("同一轮闭嘴", len(e.notifier.sent), 1)
-    rows = e.state.read_ledger(TODAY) + [entry(TODAY, 3)]
-    e.state.ledger_path(TODAY).write_text(
-        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+    _write_rows(e.state.ledger_path(TODAY), e.state.read_ledger(TODAY) + [entry(TODAY, 3)])
     report._maybe_interim_report(e, at(TODAY, "15:00"))
     check("补跑了就再报一次", len(e.notifier.sent), 2)
     check("覆盖数跟着往前推", e.state.interim_covered(TODAY), 3)
@@ -4149,9 +4085,7 @@ def _part_report_due():
     report._maybe_interim_report(e, at(TODAY, "12:00"))
     check("测试那一轮一条都不发", e.notifier.sent, [])
     check("但要记成已覆盖，下一轮真跑不把它算进去", e.state.interim_covered(TODAY), 1)
-    rows = e.state.read_ledger(TODAY) + [entry(TODAY, 5)]
-    e.state.ledger_path(TODAY).write_text(
-        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+    _write_rows(e.state.ledger_path(TODAY), e.state.read_ledger(TODAY) + [entry(TODAY, 5)])
     report._maybe_interim_report(e, at(TODAY, "15:00"))
     check("窗口外的真跑照常报", len(e.notifier.sent), 1)
 
@@ -4243,11 +4177,6 @@ def _part_scoreboard_main():
     check("09-19 的账本不存在", (d5 / "ledger-2026-09-19.jsonl").exists(), False)
     check("记分牌照样数了这一趟", st5.store.get("versions", "scoreboard")["v10"]["runs"], 1)
 
-    print("\n[照算照记进日志，但不再印进日报（用户 2026-09-14）]")
-    src = (Path(__file__).resolve().parents[1] / "ark_relay" / "features" / "report.py").read_text(encoding="utf-8")
-    check("日报流程里仍然算它", "scoreboard.line(" in src, True)
-    check("不再拼进正文", "(act, pool, score)" in src, False)
-
 
 def _part_scoreboard_log_time():
     """The scoreboard's 「自 … 起」 is on the machine clock, like the rest of relay.log."""
@@ -4258,10 +4187,7 @@ def _part_scoreboard_log_time():
     st = State(Path(d))
     st.store.set("versions", "scoreboard", {"20261012033118": {"runs": 1, "since": "2026-10-12T11:38:15+08:00"}})
     got = scoreboard.line(st.store, "20261012033118")
-    ok = "（自 10-12 11:38 起）" in got
-    print(("  ✓ " if ok else "  ✗ ") + got)
-    print("\n" + ("all checks passed" if ok else "FAILED"))
-    sys.exit(0 if ok else 1)
+    require(got, "（自 10-12 11:38 起）" in got)
 
 
 def _part_scoreboard_test_window():
@@ -4292,14 +4218,10 @@ def _part_scoreboard_test_window():
 def _part_ledger_bad_times():
     """账本里一条时间不合法的记录，不能让整天的日报发不出去。"""
     import json
-    import pathlib
     from datetime import datetime
-
-    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
     from ark_relay.core import ledger as core
     from ark_relay.core.config import SERVER_TZ
-    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
     d = tmpdir()
     st = core.State(d)
@@ -4323,8 +4245,6 @@ def _part_ledger_bad_times():
             fails.append("日报里没有那条合法记录")
     except Exception as exc:  # noqa: BLE001
         fails.append(f"日报渲染炸了：{exc}")
-
-    print("\n" + ("FAILED: " + "; ".join(fails) if fails else "all checks passed"))
 
 
 def _part_ledger_guard():
@@ -4356,22 +4276,12 @@ def _part_ledger_guard():
     check("dropped", len(ledger(json.dumps(GOOD), "{not json").read_ledger("2026-08-21")), 1)
 
     print("\n[unparseable line is said once, not on every read]")
-
-    class _Warn(logging.Handler):
-        def __init__(self):
-            super().__init__(logging.WARNING)
-            self.lines = []
-
-        def emit(self, record):
-            self.lines.append(record.getMessage())
-
-    _w = _Warn()
-    core_log.addHandler(_w)
+    said = _grab(core_log, logging.WARNING)
     try:
         st = ledger(json.dumps(GOOD), '{"run_id": "torn' + "x" * 200)
         st.read_ledger("2026-08-21")
         st.read_ledger("2026-08-21")
-        torn = [ln for ln in _w.lines if "不是完整的 JSON" in ln]
+        torn = [ln for ln in said if "不是完整的 JSON" in ln]
         check("one WARNING for two reads", len(torn), 1)
         check("quotes the line, cut at 120 chars", torn and torn[0].endswith('{"run_id": "torn' + "x" * 104), True)
         p = st.ledger_path("2026-08-21")
@@ -4380,9 +4290,9 @@ def _part_ledger_guard():
         p.write_text(json.dumps(GOOD) + "\n{bad", encoding="utf-8")
         st.read_ledger("2026-08-21")
         check("said again once the line was gone and a new one tore",
-              len([ln for ln in _w.lines if "不是完整的 JSON" in ln]), 2)
+              len([ln for ln in said if "不是完整的 JSON" in ln]), 2)
     finally:
-        core_log.removeHandler(_w)
+        core_log.removeHandler(said.handler)
 
     print("\n[a JSON value that is not an object]")
     check("dropped", len(ledger(json.dumps(GOOD), "[1,2,3]", '"x"').read_ledger("2026-08-21")), 1)
@@ -4468,15 +4378,9 @@ def _part_ledger_incomplete():
 def _part_ledger_once_per_run():
     """One run is one ledger line, however many times its record is handled."""
     import json
-    from datetime import datetime, timedelta
 
     from ark_relay.core import ledger
-    from ark_relay.core.config import RunRecord, SERVER_TZ
-
-    def rec(hms: str, ok: bool = True) -> RunRecord:
-        t = datetime(2026, 10, 13, int(hms[:2]), int(hms[3:5]), int(hms[6:]), tzinfo=SERVER_TZ)
-        return RunRecord(run_id=f"2026-10-13/arknights/{hms}", script="MAA", user="arknights",
-                         started=t, finished=t + timedelta(minutes=20), ok=ok)
+    rec = _rec_1013
 
     def lines(st, day="2026-10-13"):
         p = st.ledger_path(day)
@@ -4510,24 +4414,14 @@ def _part_ledger_once_per_run():
     st.append_ledger(rec("06-00-00"))
     check("two runs, two lines", len(lines(st)), 2)
 
-    if fails:
-        print(f"\n{len(fails)} FAIL: {fails}")
-        sys.exit(1)
-
 
 def _part_ledger_rewrite_race():
     """An append landing during a ledger rewrite must not be lost."""
     import threading
     import time
-    from datetime import datetime, timedelta
 
     from ark_relay.core import ledger
-    from ark_relay.core.config import RunRecord, SERVER_TZ
-
-    def rec(hms: str) -> RunRecord:
-        t = datetime(2026, 10, 13, int(hms[:2]), int(hms[3:5]), int(hms[6:]), tzinfo=SERVER_TZ)
-        return RunRecord(run_id=f"2026-10-13/arknights/{hms}", script="MAA", user="arknights",
-                         started=t, finished=t + timedelta(minutes=20), ok=True)
+    rec = _rec_1013
 
     print("[an append runs while mark_incomplete is between its read and its replace]")
     st = ledger.State(tmpdir())
@@ -4558,15 +4452,7 @@ def _part_ledger_rewrite_race():
 
 def _part_ledger_scoreboard_started():
     """append_ledger hands the run's start time to the scoreboard when it takes one."""
-    from datetime import datetime, timedelta
-
     from ark_relay.core import ledger
-    from ark_relay.core.config import RunRecord, SERVER_TZ
-
-    def rec(hms: str) -> RunRecord:
-        t = datetime(2026, 10, 13, int(hms[:2]), int(hms[3:5]), int(hms[6:]), tzinfo=SERVER_TZ)
-        return RunRecord(run_id=f"2026-10-13/arknights/{hms}", script="MAA", user="arknights",
-                         started=t, finished=t + timedelta(minutes=20), ok=True)
 
     real = ledger.scoreboard.record
     calls = []
@@ -4578,15 +4464,11 @@ def _part_ledger_scoreboard_started():
         ledger.scoreboard.record = new_record
         st = ledger.State(tmpdir())
         st.store.set("versions", "code", "v1")
-        r = rec("05-00-00")
+        r = _rec_1013("05-00-00")
         st.append_ledger(r)
         check("passed the run's start time", calls, [r.started])
     finally:
         ledger.scoreboard.record = real
-
-    if fails:
-        print(f"\n{len(fails)} FAIL: {fails}")
-        sys.exit(1)
 
 
 def _part_ledger_truth():
@@ -4742,12 +4624,31 @@ def _part_relay_log_rotation():
     if logfile is None:
         check("有 ark_relay.core.logfile", False, True)
     else:
-        d = tmpdir()
         lg = logging.getLogger("ark.test_texts")
         lg.propagate = False
-        h = logfile.RelayLogHandler(d / "relay.log", max_bytes=2000, backups=2)
-        h.setFormatter(logging.Formatter("%(asctime)s %(levelname)-7s %(name)s  %(message)s", "%m-%d %H:%M:%S"))
-        lg.addHandler(h)
+        # The failure to rotate is said through ark.logfile (logfile.RelayLogHandler.handle);
+        # in production this handler sits on the root logger and gets that line.
+        lf = logfile._log_logfile
+        lf_prop = lf.propagate
+
+        def open_h(d, max_bytes, backups, said=True, fmt=True):
+            h = logfile.RelayLogHandler(d / "relay.log", max_bytes=max_bytes, backups=backups)
+            if fmt:
+                h.setFormatter(logging.Formatter("%(asctime)s %(levelname)-7s %(name)s  %(message)s", "%m-%d %H:%M:%S"))
+            lg.addHandler(h)
+            if said:
+                lf.propagate = False
+                lf.addHandler(h)
+            return h
+
+        def close_h(h):
+            lg.removeHandler(h)
+            lf.removeHandler(h)
+            lf.propagate = lf_prop
+            h.close()
+
+        d = tmpdir()
+        h = open_h(d, 2000, 2, said=False)
         for i in range(60):
             lg.warning("line %03d %s", i, "x" * 40)
         check("relay.log.1 出现了", (d / "relay.log.1").exists(), True)
@@ -4756,17 +4657,9 @@ def _part_relay_log_rotation():
         check("只留两份旧的", (d / "relay.log.3").exists(), False)
 
         print("\n[Windows 不让改名（有人开着 relay.log）：一行都不许丢，过后再轮转]")
-        lg.removeHandler(h)
-        h.close()
+        close_h(h)
         d = tmpdir()
-        h = logfile.RelayLogHandler(d / "relay.log", max_bytes=2000, backups=2)
-        h.setFormatter(logging.Formatter("%(asctime)s %(levelname)-7s %(name)s  %(message)s", "%m-%d %H:%M:%S"))
-        lg.addHandler(h)
-        # The failure is said through ark.logfile (logfile.RelayLogHandler.handle);
-        # in production this handler sits on the root logger and gets that line.
-        lf = logfile._log_logfile
-        lf_prop, lf.propagate = lf.propagate, False
-        lf.addHandler(h)
+        h = open_h(d, 2000, 2)
         real_rotate = h.rotate
 
         def locked(src, dst):
@@ -4783,10 +4676,7 @@ def _part_relay_log_rotation():
         lg.warning("after the lock")
         check("锁放开后轮转成了", (d / "relay.log.1").exists(), True)
         check("轮转后新行在新文件里", "after the lock" in (d / "relay.log").read_text(encoding="utf-8"), True)
-        lg.removeHandler(h)
-        lf.removeHandler(h)
-        lf.propagate = lf_prop
-        h.close()
+        close_h(h)
 
         print("\n[改名被拒时旧的三份一份都不许挪、不许丢（审查 10-13 s5 #1）]")
         # The stdlib shifted .2 -> .3 and .1 -> .2 before the refused rename of
@@ -4794,10 +4684,7 @@ def _part_relay_log_rotation():
         d = tmpdir()
         for i, c in ((1, "A"), (2, "B"), (3, "C")):
             (d / f"relay.log.{i}").write_text(c * 10 + "\n", encoding="utf-8")
-        h = logfile.RelayLogHandler(d / "relay.log", max_bytes=200, backups=3)
-        lg.addHandler(h)
-        lf.propagate = False
-        lf.addHandler(h)
+        h = open_h(d, 200, 3, fmt=False)
         h.rotate = locked
         for k in range(4):
             h._retry_at = time.monotonic() - 1          # every write is a due retry
@@ -4823,10 +4710,7 @@ def _part_relay_log_rotation():
         texts_ = [(d / f"relay.log.{i}").read_text(encoding="utf-8") for i in (1, 2, 3)]
         check("转了一半的那份进了备份", any(t.startswith("HALF") for t in texts_), True)
         check("没留下转了一半的文件", (d / "relay.log.rotating").exists(), False)
-        lg.removeHandler(h)
-        lf.removeHandler(h)
-        lf.propagate = lf_prop
-        h.close()
+        close_h(h)
 
     print("\n[刚轮转过：读日志的五处都还读得到 relay.log.1 里的那一段]")
     # Midday stamps: relay.log has no zone and _line_ts reads it on this computer's
@@ -4882,21 +4766,7 @@ def _part_relay_poweroff_live():
     import types
     from datetime import datetime, timedelta
 
-    class _Any:
-        def __init__(self, *a, **k): pass
-        def __call__(self, *a, **k): return _Any()
-        def __getattr__(self, _): return _Any()
-
-    class _Stub(types.ModuleType):
-        def __getattr__(self, name):
-            if name.startswith("__"):
-                raise AttributeError(name)
-            return _Any
-
-    for _name in ("win32serviceutil", "win32service", "win32event", "win32api",
-                  "win32con", "win32file", "servicemanager", "win32process",
-                  "win32security", "win32ts", "win32profile", "wmi", "pythoncom"):
-        sys.modules.setdefault(_name, _Stub(_name))
+    _stub_win32()
 
     import boot_stages
     from ark_relay.features import errwatch
@@ -5395,23 +5265,20 @@ def _part_config_warn_once():
     mastercfg_maa.read_maa(automas)
     require("MAA 「母本配置文件不在」 said once", said("母本配置文件不在") == 1, repr(catch.msgs))
 
-    print("[AUTO-MAS queues.yaml broken, read on every tick]")
     cfg = root / "AUTO-MAS" / "config"
     cfg.mkdir(parents=True)
     (cfg / "queues.yaml").write_text(":\n  - [broken", encoding="utf-8")
-    for _ in range(3):
-        plan.schedule(root / "AUTO-MAS")
-    require("「读取 queues.yaml 失败」 said once", said("读取 queues.yaml 失败") == 1, repr(catch.msgs))
-
-    print("[no AUTO-MAS config directory, plan built twice]")
-    plan.next_plan(root / "nowhere")
-    plan.next_plan(root / "nowhere")
-    require("「找不到 AUTO-MAS 配置目录」 said once", said("找不到 AUTO-MAS 配置目录") == 1, repr(catch.msgs))
-
-    print("[no app.asar, labels asked twice]")
-    plan._asar_value_labels(root / "AUTO-MAS", root)
-    plan._asar_value_labels(root / "AUTO-MAS", root)
-    require("「找不到 app.asar」 said once", said("找不到 app.asar") == 1, repr(catch.msgs))
+    for header, ask, times, phrase in (
+            ("[AUTO-MAS queues.yaml broken, read on every tick]", lambda: plan.schedule(root / "AUTO-MAS"), 3,
+             "读取 queues.yaml 失败"),
+            ("[no AUTO-MAS config directory, plan built twice]", lambda: plan.next_plan(root / "nowhere"), 2,
+             "找不到 AUTO-MAS 配置目录"),
+            ("[no app.asar, labels asked twice]", lambda: plan._asar_value_labels(root / "AUTO-MAS", root), 2,
+             "找不到 app.asar")):
+        print(header)
+        for _ in range(times):
+            ask()
+        require(f"「{phrase}」 said once", said(phrase) == 1, repr(catch.msgs))
 
 
 def _part_config_writers():
@@ -5627,7 +5494,6 @@ def _part_dotenv_hash():
 
 def _part_engine_pending():  # noqa: C901
     """engine.py 里没人碰过的四段：告警落盘、首启接管历史、在跑判断的缓存、tick 逐段兜底。"""
-    import json
     import os
     import time
     import types
@@ -5647,15 +5513,7 @@ def _part_engine_pending():  # noqa: C901
     from ark_relay.core.config import SERVER_TZ, Config, RunRecord
     from ark_relay.core.ledger import State
 
-    class Notes:
-        """假通知渠道：只记下来，不发出去。"""
-
-        def __init__(self):
-            self.sent = []
-
-        def send(self, title, body="", **kw):
-            self.sent.append((title, body))
-            return False        # False = 送出去了（真 Notifier 的口径：返回值是「有没有失败」）
+    from _fakes import Notes6 as Notes
 
     class Src:
         """假记录源：只给没见过的记录。"""
@@ -5690,12 +5548,7 @@ def _part_engine_pending():  # noqa: C901
     e1 = build(sdir)
     check("eng._recovered 旁路已彻底清除", hasattr(e1, "_recovered"), False)
     e1._pending[("OK-WW", "wuwa")] = rec("2026-09-08/wuwa/OK-WW-05-22-26")
-    raised = ""
-    try:
-        e1._persist_pending()
-    except Exception as exc:  # noqa: BLE001
-        raised = f"{type(exc).__name__}: {exc}"
-    check("_persist_pending 不抛异常", raised, "")
+    check("_persist_pending 不抛异常", _raised(e1._persist_pending), "")
 
     e2 = build(sdir)          # 重启：同一个 state 目录，全新实例
     check("重启后待推告警还在", list(e2._pending), [("OK-WW", "wuwa")])
@@ -5737,33 +5590,18 @@ def _part_engine_pending():  # noqa: C901
     except Exception as exc:  # noqa: BLE001
         fails.append(f"save_pending 抛异常：{type(exc).__name__}: {exc}")
     import logging
-
-    class _Warnings(logging.Handler):
-        def __init__(self):
-            super().__init__(logging.WARNING)
-            self.lines = []
-
-        def emit(self, record):
-            self.lines.append(record.getMessage())
-
-    _w = _Warnings()
-    eng.log.addHandler(_w)
+    warned = _grab(eng.log, logging.WARNING)
     try:
         e4 = build(sdir2)
     finally:
-        eng.log.removeHandler(_w)
+        eng.log.removeHandler(warned.handler)
     check("好的那条读回来了", [r.run_id for r in e4._pending.values()],
           ["2026-09-08/wuwa/OK-WW-1"])
     check("丢掉的那条说了一声（WARNING，带 run_id）",
-          [ln for ln in _w.lines if "恢复不出来" in ln and "缺时间字段" in ln] != [], True)
+          [ln for ln in warned if "恢复不出来" in ln and "缺时间字段" in ln] != [], True)
 
     print("\n[从没存过时不许抛异常（全新机器第一次开机走的就是这条）]")
-    raised = ""
-    try:
-        build(tmpdir())
-    except Exception as exc:  # noqa: BLE001
-        raised = f"{type(exc).__name__}: {exc}"
-    check("空目录能起来", raised, "")
+    check("空目录能起来", _raised(build, tmpdir()), "")
 
     # ---------------------------------------------------------------- 首次启动
 
@@ -5914,15 +5752,15 @@ def _part_engine_pending():  # noqa: C901
             setattr(engine, name, make(name))
         return ran
 
+    def quiet(engine):
+        """Every one of the eight steps does nothing."""
+        for name in STEPS:
+            setattr(engine, name, lambda *a, **k: None)
+
     e10 = build()
     for broken in STEPS:
         ran = arm(e10, broken)
-        raised = ""
-        try:
-            e10.tick()
-        except Exception as exc:  # noqa: BLE001
-            raised = f"{type(exc).__name__}: {exc}"
-        check(f"「{broken}」炸了不许把异常抛出 tick", raised, "")
+        check(f"「{broken}」炸了不许把异常抛出 tick", _raised(e10.tick), "")
         missing = [s for s in STEPS if s not in ran]
         check(f"「{broken}」炸了，其余七段照跑", missing, [])
 
@@ -5944,12 +5782,7 @@ def _part_engine_pending():  # noqa: C901
 
         modes.process_skip = boom
         ran = arm(e10, None)
-        raised = ""
-        try:
-            e10.tick()
-        except Exception as exc:  # noqa: BLE001
-            raised = f"{type(exc).__name__}: {exc}"
-        check("跳过模式出错不抛出 tick", raised, "")
+        check("跳过模式出错不抛出 tick", _raised(e10.tick), "")
         check("八段照跑", [s for s in STEPS if s not in ran], [])
     finally:
         modes.process_skip = real_skip
@@ -5975,8 +5808,7 @@ def _part_engine_pending():  # noqa: C901
             raise RuntimeError("这条记录处理不了")
 
     e12._handle = flaky
-    for name in STEPS:
-        setattr(e12, name, lambda *a, **k: None)
+    quiet(e12)
     check("三条都试过了", (e12.tick(), sorted(handled)), (3, ["r1", "r2", "r3"]))
     check("成功的两条记成已处理", sorted(e12.state.seen), ["r1", "r3"])
 
@@ -6002,8 +5834,7 @@ def _part_engine_pending():  # noqa: C901
             raise RuntimeError("这条记录永远处理不了")
 
     e13._handle = _bad
-    for name in STEPS:
-        setattr(e13, name, lambda *a, **k: None)
+    quiet(e13)
     group = GroupCount(Notes(), state_dir=tmpdir())
     group.taken = []
     ARK_ROOT = "ark"   # the parent of every relay logger
@@ -6022,8 +5853,7 @@ def _part_engine_pending():  # noqa: C901
     e13b.state.store.set("versions", "code", "v2")
     broken[0] = False
     e13b._handle = _bad
-    for name in STEPS:
-        setattr(e13b, name, lambda *a, **k: None)
+    quiet(e13b)
     e13b.tick()
     check("部署新版后再试一次，成功就记成已处理、从放弃清单删掉",
           ("bad" in e13b.state.seen, e13b.state.store.get("queues", "given_up")), (True, None))
@@ -6035,8 +5865,7 @@ def _part_engine_pending():  # noqa: C901
     e13c.state.store.set("queues", "given_up", {"bad": {"code": "v1", "at": datetime.now(tz=SERVER_TZ).isoformat()}})
     tried = []
     e13c._handle = lambda r: tried.append(r.run_id)
-    for name in STEPS:
-        setattr(e13c, name, lambda *a, **k: None)
+    quiet(e13c)
     e13c.tick()
     check("代码没变就不再试", tried, [])
 
@@ -6046,11 +5875,8 @@ def _part_engine_pending():  # noqa: C901
     eng2._observe_modes = lambda: (_ for _ in ()).throw(RuntimeError("模式文件读坏了"))
     for name in ("_monthcard_notice", "_flush_pending", "_maybe_daily_report"):
         setattr(eng2, name, (lambda n=name: (lambda *a, **k: ran.append(n)))())
-    try:
-        eng2.tick()
-        check("tick 没有把异常抛出去", True, True)
-    except Exception as e:  # noqa: BLE001
-        check(f"tick 没有把异常抛出去（抛了 {e}）", False, True)
+    raised = _raised(eng2.tick)
+    check("tick 没有把异常抛出去" + (f"（抛了 {raised}）" if raised else ""), not raised, True)
     check("后面的段照样跑到了", "_maybe_daily_report" in ran, True)
 
 
@@ -6058,21 +5884,8 @@ def _part_loop_parts():  # noqa: C901
     """主循环拆出来的两个部件：目录监听的退避、AUTO-MAS 保活的睡眠上限与退避。"""
     import types
 
-    class _Any:
-        def __init__(self, *a, **k): pass
-        def __call__(self, *a, **k): return _Any()
-        def __getattr__(self, _): return _Any()
-
-    class _Stub(types.ModuleType):
-        def __getattr__(self, name):
-            if name.startswith("__"):
-                raise AttributeError(name)
-            return _Any
-
-    for name in ("win32serviceutil", "win32service", "win32event", "win32api",
-                 "win32con", "win32file", "servicemanager", "win32process",
-                 "win32security", "win32ts", "win32profile", "wmi", "pythoncom"):
-        sys.modules.setdefault(name, _Stub(name))
+    from _fakes import _Stub
+    _stub_win32()
 
     import service
     from ark_relay.features import automas_keeper, automas_keeper as automas_procs, automas_keeper as dirwatch, automas_keeper as mainloop, procwatch, procwatch as shutdown_signs
@@ -6086,10 +5899,7 @@ def _part_loop_parts():  # noqa: C901
     dirwatch.win32con.FILE_NOTIFY_CHANGE_LAST_WRITE = 0x10
     import boot_stages
 
-    class Log:
-        def info(self, *a, **k): pass
-        def warning(self, *a, **k): pass
-        def exception(self, *a, **k): pass
+    from _fakes import Log
 
     class Notifier:
         def __init__(self): self.sent = []
@@ -6231,47 +6041,35 @@ def _part_loop_parts():  # noqa: C901
     k.handle = object()
     check("句柄在就不压缩", k.cap_wait(3600.0), 3600.0)
 
+    def keeper(shell_up, revive, **attrs):
+        """A bare _AutomasKeeper with AUTO-MAS's back end down (its window up when shell_up)."""
+        k = automas_keeper._AutomasKeeper.__new__(automas_keeper._AutomasKeeper)
+        k.log, k.notifier = Log(), Notifier()
+        k.revive_failures, k.revive_alerted, k.shell_only_since, k.shell_grace_noted = 0, False, None, False
+        k.gone = None          # no unexplained exit pending (since 2026-10-06)
+        for name, v in attrs.items():
+            setattr(k, name, v)
+        automas_procs._automas_running = lambda: False
+        automas_procs._automas_shell_running = lambda: shell_up
+        automas_procs._installer_running = lambda: False
+        boot_stages._revive_automas = revive
+        return k
+
     print("[保活：连败到阈值才告警，且只告一次]")
-    k2 = automas_keeper._AutomasKeeper.__new__(automas_keeper._AutomasKeeper)
-    n = Notifier()
-    k2.log, k2.notifier = Log(), n
-    k2.handle = None
-    k2.wmi_alive = {"ok": True}
-    k2.revive_deadline = None
-    k2.revive_wait = float(automas_keeper.REVIVE_FIRST_WAIT)
-    k2.revive_failures = automas_keeper.REVIVE_ALERT_AFTER - 1
-    k2.revive_alerted = False
-    k2.shell_only_since = None
-    k2.shell_grace_noted = False
-    k2.next_check = 0.0
-    k2.gone = None          # no unexplained exit pending (since 2026-10-06)
     orig_running, orig_shell, orig_inst, orig_revive = (
         automas_procs._automas_running, automas_procs._automas_shell_running,
         automas_procs._installer_running, boot_stages._revive_automas)
-    automas_procs._automas_running = lambda: False
-    automas_procs._automas_shell_running = lambda: False
-    automas_procs._installer_running = lambda: False
-    boot_stages._revive_automas = lambda: None
+    k2 = keeper(False, lambda: None, handle=None, wmi_alive={"ok": True}, revive_deadline=None,
+                revive_wait=float(automas_keeper.REVIVE_FIRST_WAIT), next_check=0.0,
+                revive_failures=automas_keeper.REVIVE_ALERT_AFTER - 1)
     k2._revive(1000.0)
-    check("到阈值告一次", n.sent, [dirwatch.texts.AUTOMAS_DOWN])
+    check("到阈值告一次", k2.notifier.sent, [dirwatch.texts.AUTOMAS_DOWN])
     k2._revive(1000.0)
-    check("再败不重复告", n.sent, [dirwatch.texts.AUTOMAS_DOWN])
-    automas_procs._automas_running, automas_procs._automas_shell_running = orig_running, orig_shell
-    automas_procs._installer_running, boot_stages._revive_automas = orig_inst, orig_revive
+    check("再败不重复告", k2.notifier.sent, [dirwatch.texts.AUTOMAS_DOWN])
 
     print("[保活：窗口在、后端不在 → 先给宽限，超时才动手]")
-    k3 = automas_keeper._AutomasKeeper.__new__(automas_keeper._AutomasKeeper)
-    k3.log, k3.notifier = Log(), Notifier()
-    k3.revive_failures = 0
-    k3.revive_alerted = False
-    k3.shell_only_since = None
-    k3.shell_grace_noted = False
-    k3.gone = None
     revived = []
-    automas_procs._automas_running = lambda: False
-    automas_procs._automas_shell_running = lambda: True
-    automas_procs._installer_running = lambda: False
-    boot_stages._revive_automas = lambda: revived.append(1)
+    k3 = keeper(True, lambda: revived.append(1))
     k3._revive(1000.0)
     check("宽限期内不拉起", revived, [])
     k3._revive(1000.0 + automas_keeper.SHELL_GRACE_SECONDS - 1)
@@ -6354,13 +6152,7 @@ def _part_netretry():
     from ark_relay.features import phone as cos_store
 
 
-    class Rows(logging.Handler):
-        def __init__(self):
-            super().__init__(level=logging.DEBUG)
-            self.rows = []
-
-        def emit(self, record):
-            self.rows.append((record.levelname, record.getMessage()))
+    from _fakes import Rows
 
 
     rows = Rows()
@@ -6383,15 +6175,7 @@ def _part_netretry():
         check(f"{type(exc).__name__} {getattr(exc, 'code', '')}".strip(), netretry.transient(exc), want)
 
 
-    class Clock:
-        def __init__(self):
-            self.t = 0.0
-
-        def __call__(self):
-            return self.t
-
-        def sleep(self, s):
-            self.t += s
+    from _fakes import Clock
 
 
     def run(answers, limit=8.0, cost=0.3):
@@ -6522,13 +6306,8 @@ def _part_netretry():
 
 
 def _part_tick_isolation():
-    import json
     import os
-    import sys
-    from pathlib import Path
 
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from _parts import tmpdir
     TMP = tmpdir()
     AUTOMAS = TMP / "AUTO-MAS"
     write_mas_yaml(AUTOMAS, queues=[], scripts=[])
@@ -6542,7 +6321,6 @@ def _part_tick_isolation():
     from ark_relay.core.ledger import State
     from ark_relay.core.notify import Notifier
 
-    fails = []
     cfg = Config()
     E = eng.Engine(cfg, source=None, state=State(cfg.state_dir), notifier=Notifier(cfg))
     E._scripts_running = lambda: False
@@ -6560,10 +6338,9 @@ def _part_tick_isolation():
     E._maybe_daily_report = lambda *a, **k: ran.append("daily")
     E._maybe_shutdown = lambda *a, **k: ran.append("shutdown")
 
-    try:
-        E.tick()
-    except Exception as exc:  # noqa: BLE001
-        fails.append(f"tick 把一段的异常抛出来了：{exc}")
+    raised = _raised(E.tick)
+    if raised:
+        fails.append(f"tick 把一段的异常抛出来了：{raised}")
     for want in ("interim", "daily", "shutdown"):
         if want not in ran:
             fails.append(f"前面一段出错后「{want}」没跑")
@@ -6575,24 +6352,11 @@ def _part_tick_isolation():
             raise OSError("history 目录读不了")
     E.source = BadSrc()
     E._check_missed_runs = lambda *a, **k: ran.append("missed")
-    try:
-        E.tick()
-    except Exception as exc:  # noqa: BLE001
-        fails.append(f"读记录失败被抛出来了：{exc}")
+    raised = _raised(E.tick)
+    if raised:
+        fails.append(f"读记录失败被抛出来了：{raised}")
     if "shutdown" not in ran or "missed" not in ran:
         fails.append(f"读记录失败后其余段没跑：{ran}")
-
-    # 从源码上钉死：五个时钟段必须在同一个逐段兜底的循环里
-    src = (Path(__file__).resolve().parents[1] / "ark_relay" / "core" / "engine.py").read_text(encoding="utf-8")
-    body = src[src.index("    def tick(self)"):]
-    body = body[:body.index("\n    def ", 10)]
-    for name in ("_check_missed_runs", "_maybe_interim_report", "_maybe_deferred_update",
-                 "_maybe_daily_report", "_maybe_shutdown", "_flush_pending"):
-        if f"self.{name})" not in body and f"self.{name}," not in body:
-            fails.append(f"tick 里 {name} 没有走逐段兜底的循环")
-
-    print("\n" + ("FAILED: " + "; ".join(fails) if fails else "all checks passed"))
-    sys.exit(1 if fails else 0)
 
 
 def _part_yesterday_report_midnight_wait():

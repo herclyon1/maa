@@ -186,23 +186,18 @@ ALARM_HOLD_CORRUPT = "故障留机锁的保存内容损坏，已强制清理；�
 
 
 def alarm_hold_expired_body(reason: str, boot: str, in_window: bool) -> str:
-    why = reason or "上次故障留机"
+    tail = f"原留机原因：{reason or '上次故障留机'}\n如果问题还没修完，请在下次开机后第一时间补修。"
     if in_window:
-        return (f"故障留机锁已到释放时刻（下次定时开机 {boot} 前 10 分钟），先放开以便按计划重启并准备下一班。\n"
-                f"原留机原因：{why}\n"
-                "如果问题还没修完，请在下次开机后第一时间补修。")
-    return (f"故障留机锁已过释放时刻（预定开机 {boot}），已解除留机锁；离下次开机太近，这次不再安排关机。\n"
-            f"原留机原因：{why}\n"
-            "如果问题还没修完，请在下次开机后第一时间补修。")
+        return f"故障留机锁已到释放时刻（下次定时开机 {boot} 前 10 分钟），先放开以便按计划重启并准备下一班。\n" + tail
+    return f"故障留机锁已过释放时刻（预定开机 {boot}），已解除留机锁；离下次开机太近，这次不再安排关机。\n" + tail
 
 
 def alarm_shutdown_aborted_body(ok: bool, rc: int, who: str, what: str, why: str) -> str:
-    parts = [p for p in (
+    detail = "；".join(p for p in (
         f"发起账号：{who}" if who else "",
         f"发起程序：{what}" if what else "",
         f"说明：{why}" if why else "",
-    ) if p]
-    detail = "；".join(parts) if parts else "系统日志里没写发起方"
+    ) if p) or "系统日志里没写发起方"
     if ok:
         return f"当前还有未修完的故障留机锁，刚才拦下了一次外部发起的关机。\n{detail}"
     return (f"当前还有未修完的故障留机锁，刚才发现外部发起关机，但自动取消没成功（退出码 {rc}），"
@@ -234,9 +229,7 @@ AK_STAGE_EXPIRED_FALLBACK = "🔁 活动结束已切回 1-7"
 # The daily report's banner section, a game whose banners could not be read: its block
 # stays with this line and the reason (banners.render), or the whole section is this one
 # line when building it failed (banner_not_read_section). The reason also goes to the
-# group. Until 2026-12-01 the block was left out; A ruled (user 11:07 「看看别的信息内容有
-# 没有残缺。属于严重特大问题」) that a block gone is itself what is missing. Machine
-# check #67 reads it as "not read".
+# group: a block left out is itself missing information. Machine check #67 reads it as "not read".
 BANNER_NOT_READ = "· 卡池：没取到"
 
 
@@ -343,8 +336,7 @@ def collect_second_round(labels: list[str]) -> str:
 
 def collect_retry_head(run_id: str, started: str, finished: str) -> str:
     """First line of every 「自动采集」 retry alarm: which game, which run's routes, and
-    when the retry ran (both clocks). Until 2026-12-01 the alarm opened straight on
-    「补跑仍失败：…」 and named neither the game nor the time (「信息严重缺失」)."""
+    when the retry ran (both clocks), so the alarm never lacks the game or the time."""
     when = f"北京 {started}开始补跑" + (f"，{finished}补完" if finished else "")
     return f"终末地自动采集：{run_id or '（首趟记录号没取到）'} 那一趟有路线没走通；{when}。"
 
@@ -546,15 +538,18 @@ def unresolved_settings(game: str, shift: str) -> str:
     return f"⚠️ {game}{shift}没按你的设置跑"
 
 
+def _with_page(head: str, page: str) -> str:
+    """An alarm's first line: `head`, the evidence link when there is one, a line break."""
+    return head + (f"（证据包 {page}）" if page else "") + "\n"
+
+
 def unresolved_head(game: str, shift: str, makeup: str, stuck: str, page: str) -> str:
     """The alarm's first line: the game, the shift, what came of the make-up, where it
     failed and the evidence link (see samples() for the copy)."""
     head = f"{game}{shift}没跑成，{makeup}"
     if stuck:
         head += ("；" if "：" in makeup else "：") + f"卡在 {stuck}"
-    if page:
-        head += f"（证据包 {page}）"
-    return head + "\n"
+    return _with_page(head, page)
 
 
 NO_WHOLE_MAKEUP = "这一类不整轮补跑"
@@ -574,18 +569,14 @@ def collect_retry_ahead(labels: list[str], state: str = "ahead") -> str:
 def unresolved_undone_head(game: str, shift: str, items: str, page: str, retry: str = "") -> str:
     """The first line of a 「没干完」 alarm; no make-up is run for these. `retry` is what
     is said in place of 「这一类不补跑」 when the gathering routes get their per-route retry."""
-    head = f"{game}{shift}跑完了但没干完" + (f"：{items}" if items else "") + "，" + (retry or "这一类不补跑")
-    if page:
-        head += f"（证据包 {page}）"
-    return head + "\n"
+    return _with_page(f"{game}{shift}跑完了但没干完" + (f"：{items}" if items else "") + "，"
+                      + (retry or "这一类不补跑"), page)
 
 
 def unresolved_settings_head(game: str, shift: str, items: str, page: str) -> str:
     """The first line of a 「没按你的设置跑」 alarm; nothing is re-run for these."""
-    head = f"{game}{shift}跑完了，但新版本把设置重置成了默认值" + (f"：{items}" if items else "") + "，这一类不补跑"
-    if page:
-        head += f"（证据包 {page}）"
-    return head + "\n"
+    return _with_page(f"{game}{shift}跑完了，但新版本把设置重置成了默认值" + (f"：{items}" if items else "")
+                      + "，这一类不补跑", page)
 
 
 def unverified_alarm(game: str, shift: str, n: int) -> str:
@@ -635,11 +626,8 @@ def unverified_trail_lines(pairs: list) -> str:
 
 def unverified_alarm_head(game: str, shift: str, items: str, why: str, page: str) -> str:
     """The first line of that alarm: which items, and why they do not count."""
-    head = (f"{game}{shift}：{items} 程序说做完了，但游戏里拿不出证据"
-            f"（{why}），不算完成，已交给我们这边去查")
-    if page:
-        head += f"（证据包 {page}）"
-    return head + "\n"
+    return _with_page(f"{game}{shift}：{items} 程序说做完了，但游戏里拿不出证据"
+                      f"（{why}），不算完成，已交给我们这边去查", page)
 
 
 def self_healed(script: str) -> str:
@@ -1201,8 +1189,6 @@ def evidence_link(url: str, at: str, truncated: bool = False) -> str:
     return f"日志：{url}，出事时刻 {at}{note}"
 
 
-# The tail of a relay-error push when today's relay.log did not reach COS: said in the
-# same message (not a second one), the reasons stay in relay.log.
 def gamelog_unknown_errors(game: str) -> str:
     """Title: a round booked as a success whose own log holds ERROR lines nobody has
     looked at yet (features/verify/gamelog_errors.py)."""
@@ -1217,6 +1203,8 @@ def gamelog_unknown_errors_body(game: str, at: str, kinds: int) -> str:
 
 # errwatch: the queue of group alarms saved before a restart could not be read back.
 LOST_ALARM_QUEUE = "中继重启前还排着没送出去的群报警，这次开机读不出来，那几条丢了。我们这边照着机器上的中继日志查是哪几条。"
+# The tail of a relay-error push when today's relay.log did not reach COS: said in the
+# same message (not a second one), the reasons stay in relay.log.
 EVIDENCE_UPLOAD_FAILED = "当天日志这次没传上去，原因记在机器上的中继日志里，我们这边照着查。"
 
 

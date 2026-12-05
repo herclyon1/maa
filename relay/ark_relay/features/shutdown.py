@@ -127,10 +127,9 @@ RELAY_LOST_TRACK = (BOOT_UNKNOWN, LANDING_UNSEEN)
 def _current_shift(shift: list[dict]) -> list[dict]:
     """The newest shift among the queues due on this boot: the latest-due queue and those due
     within RETRY_LINK_H before the one after them. A boot the power-off skipped (debug mode,
-    「下次跑完不关机」) can hold the morning shift and the evening one; until 11-08 a script
-    the morning shift never recorded (one the evening queue does not run, so no later record
-    stands in for it) kept every decision of the evening at 「还差」 and the machine on for
-    good (audit 11-08 A-16). The morning's own alarms are not this function's: it is used
+    「下次跑完不关机」) can hold the morning shift and the evening one; a script only the
+    morning missed must not keep the evening at 「还差」 for good (audit 11-08 A-16). The
+    morning's own alarms are not this function's: it is used
     for the power-off and the after-shift check only (_shift_overdue still sees every queue).
     """
     out = sorted(shift, key=lambda q: q["due"], reverse=True)
@@ -151,8 +150,7 @@ def _not_shift(eng, now: datetime, entries: list[dict], booted, shift: list[dict
     relay saw land, may end in a power-off. Everything else - a boot by hand, a run started
     by hand, a relay restarted without seeing the shift land - leaves the machine on.
     中继自己派的补跑（makeup）和游戏客户端更新后的追跑（updating）属于这一班的收尾：进行/等待期间
-    只暂缓关机，结束后照常 D-1010 关机（用户 2026-12-05 17:41「你们干啥吃的又不是他自己自动开机」；
-    2026-10-15 起把它们记成「这一班关机机会已过」，害 12-05 早班补跑 10:56 走通后空转 6 个多小时）。
+    只暂缓关机，结束后照常 D-1010 关机（不记成「这一班关机机会已过」，2026-12-05 修）。
     """
     if booted is None:
         return "not-shift", BOOT_UNKNOWN
@@ -879,7 +877,6 @@ class ShutdownFSM(StateMachine):
         self._stuck_probed = True
         at = getattr(self.eng, "_shutdown_issued_at", None)
         if at is None or self.now - at < timedelta(minutes=ISSUED_STUCK_MIN):
-            self._stuck_verdict = None
             return None
         seen = getattr(self.eng, "_cancel_verdict", None)
         if seen and seen[0] == at:
@@ -890,19 +887,18 @@ class ShutdownFSM(StateMachine):
         if got is not None:
             v = _cancel_verdict(at, got[0])
             self.eng._cancel_verdict = (at, v)
-            self._stuck_verdict = v
-            return v
-        if xmls is None:
-            self._stuck_verdict = Verdict(
+        elif xmls is None:
+            v = Verdict(
                 False, "not-down",
                 f"关机命令 {at:%H:%M} 就发出去了，过了 {ISSUED_STUCK_MIN} 分钟机器还开着（系统事件日志读不出，无法区分是否被 1075 取消）",
                 f"关机没成功（关机命令 {at:%H:%M} 发出，过了 {ISSUED_STUCK_MIN} 分钟机器还开着；系统日志读不出，请核查是否被取消）",
             )
-            return self._stuck_verdict
-        self._stuck_verdict = Verdict(False, "not-down",
-                                      f"关机命令 {at:%H:%M} 就发出去了，过了 {ISSUED_STUCK_MIN} 分钟机器还开着，没有关下去",
-                                      f"关机没成功（关机命令 {at:%H:%M} 发出，过了 {ISSUED_STUCK_MIN} 分钟机器还开着）")
-        return self._stuck_verdict
+        else:
+            v = Verdict(False, "not-down",
+                        f"关机命令 {at:%H:%M} 就发出去了，过了 {ISSUED_STUCK_MIN} 分钟机器还开着，没有关下去",
+                        f"关机没成功（关机命令 {at:%H:%M} 发出，过了 {ISSUED_STUCK_MIN} 分钟机器还开着）")
+        self._stuck_verdict = v
+        return v
 
     def g_issued_cancelled(self) -> bool:
         v = self._probe_issued_stuck()
@@ -1252,9 +1248,8 @@ def _shift_overdue(eng, now: datetime):
 def _overdue_from(eng, due: datetime, missing: list[str], limit: int | None = None) -> datetime:
     """When the shift's clock starts for the scripts still missing: the queue's time, or - when the
     client update held all of them out of the queue and the relay re-ran them itself afterwards
-    (engine._gu_reran) - the re-run's start. 2026-11-01: 明日方舟 updated, MAA was skipped in the
-    09:00 早班 and re-run at 12:02; at 12:04 「⏰ 早班有脚本一直没出结果」 counted 142 + 30 minutes
-    from 09:00. Timed from the re-run it still alarms if the re-run itself hangs.
+    (engine._gu_reran) - the re-run's start, so a late re-run is not "overdue" from the queue's
+    time (2026-11-01) yet still alarms if it hangs itself.
     With `limit` (the shift's planned minutes) a script of the run that timed out and was
     retried by AUTO-MAS restarts the clock too (runwatch.retry_clock, 2026-11-05 ledger #138);
     the later of the two starts wins."""
@@ -1363,12 +1358,7 @@ def _issue_poweroff(eng, now: datetime, live_clock: bool, gen0: int, why: dict, 
         ok = eng._power_off()
         issue_t1 = datetime.now(tz=SERVER_TZ)
         if not ok:
-            with _SHUTDOWN_COND:
-                _ISSUE_STATE.update(outcome=("none", ""), issuing=False, tid=None, go_cut=False)
-                _ISSUED[0] = None
-                _SHUTDOWN_COND.notify_all()
-            _record_poweroff(eng, None)
-            return False
+            return False      # the finally below resets the issue state and the record
         with _SHUTDOWN_COND:
             need_abort = _ISSUE_STATE["abort"] or ((not is_go_cut) and _ISSUE_STATE["gen"] != gen0)
             want_skip = _ISSUE_STATE["mark_skipped"]
@@ -1737,17 +1727,22 @@ def _give_up_poweroff(eng, now: datetime, v: "Verdict") -> None:
         _note_forfeit(eng, now, v.reason)
     except Exception:  # the reset below matters more than the mark
         log.warning("「这一班不再关机」没记下来", exc_info=True)
-    from ark_relay.features import errwatch  # noqa: PLC0415
     with _SHUTDOWN_COND:
-        eng._shutdown_issued = False
-        eng._shutdown_issued_at = None
-        eng._shutdown_is_go_cut = False
-        eng._poweroff_window = None
-        eng._cancel_verdict = None
-        _ISSUED[0] = None
-        errwatch.clear_stopping()
+        _clear_issued(eng)
     _record_poweroff(eng, None)
     log.info("关机没成：这一班不再关机，定时报警和下一班关机恢复正常")
+
+
+def _clear_issued(eng) -> None:
+    """Forget the relay's own power-off on `eng`; the caller holds _SHUTDOWN_COND."""
+    from ark_relay.features import errwatch  # noqa: PLC0415
+    eng._shutdown_issued = False
+    eng._shutdown_issued_at = None
+    eng._shutdown_is_go_cut = False
+    eng._poweroff_window = None
+    eng._cancel_verdict = None
+    _ISSUED[0] = None
+    errwatch.clear_stopping()
 
 
 def _record_poweroff(eng, at: datetime | None, why: "dict | None" = None) -> None:
@@ -1949,13 +1944,7 @@ def abort_countdown(now: datetime | None = None, *, mark_skipped: bool = True) -
                 cleared = False
                 with _SHUTDOWN_COND:
                     if _ISSUED[0] is eng and getattr(eng, "_shutdown_issued_at", None) == issued_at:
-                        eng._shutdown_issued = False
-                        eng._shutdown_issued_at = None
-                        eng._shutdown_is_go_cut = False
-                        eng._poweroff_window = None
-                        eng._cancel_verdict = None
-                        _ISSUED[0] = None
-                        errwatch.clear_stopping()
+                        _clear_issued(eng)
                         cleared = True
                 if cleared:
                     _record_poweroff(eng, None)
@@ -1968,13 +1957,7 @@ def abort_countdown(now: datetime | None = None, *, mark_skipped: bool = True) -
     with _SHUTDOWN_COND:
         if _ISSUED[0] is eng and getattr(eng, "_shutdown_issued_at", None) == issued_at:
             _record_self_abort(win)
-            eng._shutdown_issued = False
-            eng._shutdown_issued_at = None
-            eng._shutdown_is_go_cut = False
-            eng._poweroff_window = None
-            eng._cancel_verdict = None
-            _ISSUED[0] = None
-            errwatch.clear_stopping()
+            _clear_issued(eng)
             cleared = True
     if cleared:
         _record_poweroff(eng, None)

@@ -15,7 +15,6 @@ def _part_stop_push_watchdog():
     import os
     import re
     import threading
-    import types
     from datetime import datetime
 
     RELAY = Path(__file__).resolve().parents[1]
@@ -34,11 +33,7 @@ def _part_stop_push_watchdog():
 
     # ---------------------------------------------------------------- pywin32, faked
 
-    def _module(name, **attrs):
-        m = types.ModuleType(name)
-        m.__dict__.update(attrs)
-        sys.modules[name] = m
-        return m
+    from _fakes import _module
 
 
     class _Event:
@@ -184,15 +179,7 @@ def _part_stop_push_watchdog():
     print("[b. the watchdog runs stop-push once per shutdown, after a running relay had its seconds]")
 
 
-    class Clock:
-        def __init__(self):
-            self.t = 0.0
-
-        def __call__(self):
-            return self.t
-
-        def sleep(self, s):
-            self.t += s
+    from _fakes import Clock
 
 
     for label, alive, want_waited in [("relay gone already", [False], 0.0),

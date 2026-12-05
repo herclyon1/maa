@@ -17,16 +17,7 @@ from _parts import check, fails, require, run_parts, tmpdir
 _SHARED = (check, fails, require, tmpdir)
 
 
-class _LogGrab(logging.Handler):
-    def __init__(self, level: int = logging.DEBUG):
-        super().__init__(level)
-        self.records: list[logging.LogRecord] = []
-
-    def emit(self, record: logging.LogRecord) -> None:
-        self.records.append(record)
-
-    def at(self, level: int) -> list[str]:
-        return [r.getMessage() for r in self.records if r.levelno == level]
+from _fakes import _LogGrab
 
 
 def _part_phone_parts_hardening():

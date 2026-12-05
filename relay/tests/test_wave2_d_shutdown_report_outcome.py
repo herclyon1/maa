@@ -32,33 +32,6 @@ class _LogGrab(logging.Handler):
         return [r.getMessage() for r in self.records if r.levelno >= level]
 
 
-def _make_queue_config(automas_dir: Path, name: str, hhmm: str, script_type: str = "MAA") -> None:
-    cfg_dir = automas_dir / "config"
-    cfg_dir.mkdir(parents=True, exist_ok=True)
-    # Minimal AUTO-MAS v5.8 QueueConfig + ScriptConfig readable by plan.recent_due_queues
-    qid = "q-evening-1"
-    sid = "s-maa-1"
-    (cfg_dir / "QueueConfig.json").write_text(
-        json.dumps({
-            qid: {
-                "Info": {"Name": name},
-                "Time": {"TimeEnabled": True, "TimeSet": {"t1": {"Enabled": True, "Time": hhmm}}},
-                "Queue": {"Member": {"m1": {"ScriptId": sid, "Enabled": True}}},
-            }
-        }, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    (cfg_dir / "ScriptConfig.json").write_text(
-        json.dumps({
-            sid: {
-                "Info": {"Name": script_type, "Type": script_type},
-                "User": {"u1": {"Info": {"Name": "官服", "Status": True}}},
-            }
-        }, ensure_ascii=False),
-        encoding="utf-8",
-    )
-
-
 def _part_shutdown_233_and_go_cut():
     """真机 #233 跳过晚班恢复后零假告警、GO_CUT 免疫 on_alarm_hold、坏时间戳 fail-closed。"""
     from ark_relay.core import plan

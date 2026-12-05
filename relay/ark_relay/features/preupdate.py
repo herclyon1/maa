@@ -29,9 +29,8 @@ TASKKILL_GUARD_S = 30
 
 def going_down() -> bool:
     """The relay is stopping (SvcStop, or Windows going down). Every pre-update wait asks
-    this at each poll, as boot_stages._stop_requested does: on 2026-10-16 02:35 a deploy
-    rollback stopped the relay while the OK-WW wait could not hear it, and the 15 s hard
-    exit killed the process before the auto-start switch was put back."""
+    this at each poll, so a stop is heard before the hard exit (else the OK-WW auto-start
+    switch is left off)."""
     from ark_relay.features import errwatch  # noqa: PLC0415 - errwatch is heavy; only at call time
     return errwatch.going_down()
 
@@ -118,11 +117,7 @@ def _here_in_console() -> bool:
     except Exception as exc:  # noqa: BLE001 - not Windows, no pywin32, a call refused: the task route
         return _not_here(f"看不出中继是不是在桌面会话里（{type(exc).__name__}: {exc}）")
     finally:
-        if tok is not None:
-            try:
-                tok.Close()
-            except Exception:  # noqa: BLE001
-                pass
+        _close_handles((tok,))
 
 
 def _logon_env() -> "dict | None":
@@ -143,11 +138,7 @@ def _logon_env() -> "dict | None":
         log.debug("预更新：取不到登录用户的环境变量，走计划任务", exc_info=True)
         return None
     finally:
-        if tok is not None:
-            try:
-                tok.Close()
-            except Exception:  # noqa: BLE001
-                pass
+        _close_handles((tok,))
 
 
 def _spawn_here(exe: Path, cwd: Path, args: tuple[str, ...] = (), *, minimized: bool = False,
@@ -359,16 +350,8 @@ def _console_primary_token(session: int):
         log.debug("预更新：取不到未过滤的控制台令牌，沿用受限令牌", exc_info=True)
         return token
     finally:
-        for h in (linked,):
-            try:
-                if h is not None:
-                    h.Close()
-            except Exception:  # noqa: BLE001 - handle cleanup only
-                pass
-    try:
-        token.Close()
-    except Exception:  # noqa: BLE001 - handle cleanup only
-        pass
+        _close_handles((linked,))
+    _close_handles((token,))
     return primary
 
 
@@ -391,8 +374,8 @@ def _startup_info(minimized: bool):
 
 
 def _close_handles(handles) -> None:
-    """Close the handles CreateProcessAsUser returned. A failed Close is ignored:
-    the process is already running."""
+    """Close the handles CreateProcessAsUser returned (or a token; None is skipped). A failed
+    Close is ignored: the process is already running."""
     for h in handles:
         try:
             h.Close()
@@ -438,11 +421,7 @@ def _tcb_enabled() -> bool:
         log.debug("预更新：查不了 SE_TCB_NAME，当作没有", exc_info=True)
         return False
     finally:
-        if tok is not None:
-            try:
-                tok.Close()
-            except Exception:  # noqa: BLE001
-                pass
+        _close_handles((tok,))
 
 
 def _spawn_interactive(exe: Path, cwd: Path,
@@ -527,11 +506,7 @@ def _spawn_interactive_unlocked(exe: Path, cwd: Path,
             log.warning("预更新：拿控制台令牌失败，改用计划任务方式", exc_info=True)
         return _spawn_fallback(exe, cwd, args, require_console=require_console)
     finally:
-        if token is not None:
-            try:
-                token.Close()
-            except Exception:  # noqa: BLE001
-                pass
+        _close_handles((token,))
 
 
 def _spawn_detached(exe: Path, cwd: Path,
@@ -673,9 +648,7 @@ def _mas_norm_version(raw: str) -> str:
     s = str(raw or "").strip()
     if not s:
         return ""
-    if s[0] in ("v", "V"):
-        return "v" + s[1:]
-    return "v" + s
+    return "v" + (s[1:] if s[0] in ("v", "V") else s)
 
 
 def _mas_parse_version(raw: str) -> tuple[list[int], list[int | str] | None]:
@@ -685,11 +658,7 @@ def _mas_parse_version(raw: str) -> tuple[list[int], list[int | str] | None]:
     release = [int(p) if p.isdigit() else 0 for p in head.split(".")] if head else [0]
     if not sep:
         return release, None
-    pre: list[int | str] = []
-    for part in re.split(r"[.-]", tail):
-        if not part:
-            continue
-        pre.append(int(part) if part.isdigit() else part.lower())
+    pre: list[int | str] = [int(part) if part.isdigit() else part.lower() for part in re.split(r"[.-]", tail) if part]
     return release, pre
 
 
@@ -716,14 +685,9 @@ def _mas_compare_versions(a: str, b: str) -> int:
         if i >= len(pb):
             return 1
         ia, ib = pa[i], pb[i]
-        if isinstance(ia, int) and isinstance(ib, int):
-            if ia != ib:
-                return -1 if ia < ib else 1
-        elif isinstance(ia, int):
-            return -1
-        elif isinstance(ib, int):
-            return 1
-        elif ia != ib:
+        if isinstance(ia, int) != isinstance(ib, int):
+            return -1 if isinstance(ia, int) else 1     # a numeric identifier sorts first
+        if ia != ib:
             return -1 if ia < ib else 1
     return 0
 
@@ -786,11 +750,10 @@ def _mas_download_file(url: str, dest: Path, *, proxy: str = "",
         log.info("预更新：下载 AUTO-MAS 更新包失败（%s: %s）", type(e).__name__, _redact_secrets(e))
         return "stopped" if stopping() else ("timeout" if time.monotonic() >= deadline else "error")
     finally:
-        if part.exists():
-            try:
-                part.unlink()
-            except OSError:
-                pass
+        try:
+            part.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _mas_update_settings(root: Path) -> dict[str, str]:
@@ -887,11 +850,10 @@ def _mas_precheck_v510(latest: str, settings: dict[str, str], stopping) -> tuple
     返回 ('ok', '') / ('stopped', '') / ('fetch_failed', 详情) / ('conflict', 详情)。
     """
     import tomllib  # noqa: PLC0415 - stdlib 3.11+
-    sources = list(_MAS_PRECHECK_SOURCES)
     target: dict[str, str] | None = None
     last_err = ""
     expected_core = _mas_expected_core_version(latest)
-    for tmpl in sources:
+    for tmpl in _MAS_PRECHECK_SOURCES:
         if stopping():
             return "stopped", ""
         base = tmpl.format(rev=latest)
@@ -956,15 +918,9 @@ def _mas_download_urls_v510(version: str, latest: str, settings: dict[str, str])
         except Exception as e:  # noqa: BLE001 - MirrorChyan 拿不到地址时切 CNB / 官网镜像
             log.info("预更新：MirrorChyan 取下载地址失败（%s: %s），改走国内 CNB/官网源",
                      type(e).__name__, _redact_secrets(e))
-        urls.extend([cnb_url, auto_url])
-    elif src == "CNB":
-        urls.extend([cnb_url, auto_url])
-    else:
-        if src == "GitHub":
-            log.info("预更新：游戏机位于国内，忽略旧配置中的海外 GitHub 源，改走 CNB 与 data.auto-mas.top")
-            urls.extend([cnb_url, auto_url])
-        else:
-            urls.extend([auto_url, cnb_url])
+    elif src == "GitHub":
+        log.info("预更新：游戏机位于国内，忽略旧配置中的海外 GitHub 源，改走 CNB 与 data.auto-mas.top")
+    urls.extend([cnb_url, auto_url] if src in ("MirrorChyan", "CNB", "GitHub") else [auto_url, cnb_url])
     return list(dict.fromkeys(urls))
 
 
@@ -974,10 +930,7 @@ def _mas_cleanup_old_stages(root: Path, keep_name: str) -> None:
         return
     for item in temp_dir.iterdir():
         if item.is_dir() and item.name.startswith(_MAS_STAGE_PREFIX) and item.name != keep_name:
-            try:
-                shutil.rmtree(item, ignore_errors=True)
-            except OSError:
-                pass
+            shutil.rmtree(item, ignore_errors=True)
 
 
 def _mas_extract_setup_v510(zip_path: Path) -> Path | None:
@@ -998,11 +951,10 @@ def _mas_extract_setup_v510(zip_path: Path) -> Path | None:
         return installer
     except (OSError, zipfile.BadZipFile, KeyError, RuntimeError) as e:
         log.info("预更新：解压 AUTO-MAS 安装程序失败（%s: %s）", type(e).__name__, e)
-        if part.exists():
-            try:
-                part.unlink()
-            except OSError:
-                pass
+        try:
+            part.unlink(missing_ok=True)
+        except OSError:
+            pass
         return None
 
 
@@ -1167,9 +1119,8 @@ def run_automas(automas_dir: Path | None,
     """Check, download and apply an AUTO-MAS update now. Returns a note or "".
 
     after_update(new_version) is called once the restarted backend reports the new version,
-    and only then: boot_stages passes selfcheck.report_contract, which checks again that every
-    setting the relay reads is where it looks (10-14: v5.7.0-beta.3, installed here at 08:46,
-    moved the stage items, and the boot self-check had run at 08:45 on the old version).
+    and only then: boot_stages passes selfcheck.report_contract, which re-checks every setting
+    the relay reads (an update can move them after the boot self-check ran).
 
     `stopping()` (default preupdate_common.going_down) is asked at every poll of the three
     waits; a stop ends the item at once with "" and no note, since nothing was judged and
@@ -1177,9 +1128,8 @@ def run_automas(automas_dir: Path | None,
 
     `carry` is one dict the caller hands to both tries of boot_stages._once_more: a try that
     started an install it could not see land leaves {"from", "to"} there, and the next try,
-    finding the backend on "to", calls after_update and says 「已更新」. Until 11-08 that
-    try found nothing to do and said nothing, the first try's 「还没确认装成」 went out and
-    the settings check after an update never ran (audit 11-08 A-20)."""
+    finding the backend on "to", calls after_update and says 「已更新」 (else the settings
+    check after an update never runs)."""
     stopping = stopping or going_down
     if not automas_dir:
         return ""
@@ -2057,8 +2007,7 @@ def worst_case_seconds() -> float:
 
 AUTO-MAS: the wait for its backend, plus one more HTTP try that began just before that
     wait ran out (a check and a version read), the download, the install. OK-WW: a quiesce
-    before, the close after (okww_close_max_seconds: until 11-08 a quiesce that did not look
-    again), the scheduled-task launch, closing ok-ww.exe, its budget, and the
+    before, the close after (okww_close_max_seconds), the scheduled-task launch, closing ok-ww.exe, its budget, and the
     package check after it (preupdate_okww.ensure_okww_deps: an import, a pip install, the
     import again, each under PWSH_GUARD_S).
     boot_stages._once_more may run each item twice.

@@ -339,13 +339,7 @@ def _part_maintenance_cache():  # noqa: C901
             return [m for lv, m in self.recs if lv >= logging.WARNING]
 
 
-    class Pushes:
-        def __init__(self):
-            self.sent = []
-
-        def send(self, title, body, **k):
-            self.sent.append((title, body))
-            return []
+    from _fakes import Pushes
 
 
     STATE = tmpdir("maint-cache-")
@@ -557,13 +551,7 @@ the ledger and in the persisted hold, and its re-run is registered.
     from ark_relay.features import collect_retry
 
 
-    class Notes:
-        def __init__(self):
-            self.sent = []
-
-        def send(self, title, body="", **kw):
-            self.sent.append((title, body))
-            return []
+    from _fakes import Notes
 
 
     class Src:

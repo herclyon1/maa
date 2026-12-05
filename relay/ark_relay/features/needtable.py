@@ -278,6 +278,28 @@ def _decode_utf8_body(raw: bytes) -> str:
         raise ValueError("返回内容编码损坏，无法按文本解析") from exc
 
 
+def _clean_host(url: str, *, check_port: bool) -> str:
+    """两道地址校验共用的前半段：authority 干净、http/https、无 userinfo、主机名为可打印 ASCII 且不在境外黑名单时
+    返回规范化主机名，否则返回 ''（`check_port` 时端口非法也返回 ''）。"""
+    raw = str(url or "").strip()
+    if not raw or not _extract_clean_authority(raw):
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(raw)
+        if check_port:
+            _ = parts.port
+    except ValueError:
+        return ""
+    if (parts.scheme or "").lower() not in ("http", "https"):
+        return ""
+    if parts.username is not None or parts.password is not None or "@" in (parts.netloc or ""):
+        return ""
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if not host or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in host) or _matches_overseas_blocklist(host):
+        return ""
+    return host
+
+
 def is_allowed_domestic_url(url: str) -> bool:
     """严格国内域名白名单校验（默认全拒）：仅允许 http/https 且主机名落在国内白名单或本机回环内。
 
@@ -286,22 +308,8 @@ def is_allowed_domestic_url(url: str) -> bool:
     - 腾讯云 COS 仅放行中国大陆六大地域（上海/广州/北京/南京/成都/重庆），拒绝海外地域；
     - 叠加境外黑名单作纵深防御，未在白名单内的任意未知外部域一律判为不允许。
     """
-    raw = str(url or "").strip()
-    if not raw or not _extract_clean_authority(raw):
-        return False
-    try:
-        parts = urllib.parse.urlsplit(raw)
-        _ = parts.port
-    except ValueError:
-        return False
-    if (parts.scheme or "").lower() not in ("http", "https"):
-        return False
-    if parts.username is not None or parts.password is not None or "@" in (parts.netloc or ""):
-        return False
-    host = (parts.hostname or "").strip().lower().rstrip(".")
-    if not host or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in host):
-        return False
-    if _matches_overseas_blocklist(host):
+    host = _clean_host(url, check_port=True)
+    if not host:
         return False
     if host in _ALLOWED_DOMESTIC_LOOPBACK:
         return True
@@ -320,23 +328,8 @@ def _is_forbidden_overseas(url: str) -> bool:
 
 def _is_offline_mock_stub_url(url: str) -> bool:
     """仅当单测已替换 urllib.request.urlopen 时，放行离线单测占位地址（如 *.invalid 或单标签桩名）。"""
-    raw = str(url or "").strip()
-    if not raw or not _extract_clean_authority(raw):
-        return False
-    try:
-        parts = urllib.parse.urlsplit(raw)
-    except ValueError:
-        return False
-    if (parts.scheme or "").lower() not in ("http", "https"):
-        return False
-    if parts.username is not None or parts.password is not None or "@" in (parts.netloc or ""):
-        return False
-    host = (parts.hostname or "").strip().lower().rstrip(".")
-    if not host or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in host):
-        return False
-    if _matches_overseas_blocklist(host):
-        return False
-    return host == "invalid" or host.endswith(".invalid") or "." not in host
+    host = _clean_host(url, check_port=False)
+    return bool(host) and (host == "invalid" or host.endswith(".invalid") or "." not in host)
 
 
 def _build_email_headers(httpx_headers, *, drop_content_encoding: bool = False) -> email.message.Message:
@@ -382,14 +375,7 @@ class _HttpxResponse:
         self.headers = _build_email_headers(resp.headers, drop_content_encoding=True)
         ns = resp.extensions.get("network_stream")
         self._sock = ns.get_extra_info("socket") if ns is not None else None
-        self.peer_ip = ""
-        if self._sock is not None:
-            try:
-                peer = self._sock.getpeername()
-                if peer:
-                    self.peer_ip = str(peer[0])
-            except OSError:
-                pass
+        self.peer_ip = netretry.response_peer_ip(self)   # reads self._sock's peer; '' when unknown
         # chunk_size=None 保证每个网络包到达立刻产出，供 maintenance 慢速滴流超时即时截断
         self._iter = resp.iter_bytes()
         self._buf = bytearray()
@@ -491,21 +477,6 @@ def _attach_pinned_backend(
     elif pin_ip:
         log.debug("国内请求无法绑定指定边缘 IP（%s -> %s）：当前传输层不含直连连接池", pin_host, pin_ip)
         log.info("国内请求无法切到指定线路地址，改按默认线路请求")
-
-
-class _DomesticRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """兼容旧 urllib 调用方的防境外重定向护栏：对每次 3xx 跳转目标复查国内白名单。"""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        target = str(newurl or "").strip()
-        if not is_allowed_domestic_url(target):
-            try:
-                fp.close()
-            except Exception:  # noqa: BLE001
-                pass
-            log.debug("重定向目标不在国内允许名单内，已按规则拦截：%s", target)
-            raise ForbiddenOverseasError("重定向地址不在国内允许名单内，已按规则拦截")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def open_domestic_url(
@@ -727,14 +698,19 @@ class RulesSource:
             raise FileNotFoundError(f"fixture missing: {p}")
         return json.loads(p.read_text(encoding="utf-8"))
 
+    def _keep(self, name: str, data):
+        """Save `data` as the fixture `name` (when saving) and keep it for the rest of the build."""
+        self._store(name, data)
+        self._memo[name] = data
+        return data
+
     def get(self, name: str, path: str, query: str = "", trim=None) -> dict:
         """One Skland response, by fixture name, in the trimmed shape `build()` reads
         (the same shape is what `--offline` reads back)."""
         if name in self._memo:
             return self._memo[name]
         if self.offline is not None:
-            self._memo[name] = self._load(name)
-            return self._memo[name]
+            return self._memo.setdefault(name, self._load(name))
         url = f"{ZONAI}{path}" + (f"?{query}" if query else "")
         tried_ips: set[str] = set()
         pin = [""]
@@ -771,10 +747,7 @@ class RulesSource:
         if "data" not in d:
             raise RuntimeError(f"{path} 应答缺少内容")
         # The trimmed shape is the one `build()` reads, live and offline alike.
-        data = trim(d["data"]) if trim else d["data"]
-        self._store(name, data)
-        self._memo[name] = data
-        return data
+        return self._keep(name, trim(d["data"]) if trim else d["data"])
 
     def _resolve_maaend_file(self, rel: str) -> Path | None:
         """在游戏机本机 MaaEnd 目录查找相对路径文件：优先 <maaend_dir>/assets/<rel>，其次平铺 <maaend_dir>/<rel>。"""
@@ -828,8 +801,7 @@ class RulesSource:
         if name in self._memo:
             return self._memo[name]
         if self.offline is not None:
-            self._memo[name] = self._load(name)
-            return self._memo[name]
+            return self._memo.setdefault(name, self._load(name))
 
         raw_url = str(url or "").strip()
         if raw_url.startswith("local://maaend/") or (name == "client-item-names" and not raw_url.startswith(("http://", "https://"))):
@@ -865,10 +837,7 @@ class RulesSource:
 
             data = _retry(once, tries=2)
 
-        data = trim(data) if trim else data
-        self._store(name, data)
-        self._memo[name] = data
-        return data
+        return self._keep(name, trim(data) if trim else data)
 
     def get_maaend(self, what: tuple[str, str], trim=None) -> dict:
         """读取本机已安装 MaaEnd 的数据文件（what = (夹具名, MaaEnd 内相对路径)）。
@@ -890,9 +859,7 @@ class RulesSource:
                 f"本机 MaaEnd 目录未配置或缺少文件 {rel}（maaend_dir={md!r}），不再绕 GitHub 拉取"
             )
         data = jsonc(f)
-        data = trim(data) if trim else data
-        self._store(name, data)
-        self._memo[name] = data
+        data = self._keep(name, trim(data) if trim else data)
         self.maaend_from[name] = "游戏机上装着的 MaaEnd"
         return data
 
@@ -1811,11 +1778,10 @@ def _settle(cfg, today: str, at: datetime, ok: bool, what: str, *, skip=False, e
 
 def next_moment(state_dir, now: datetime) -> "tuple[datetime, str] | None":
     """When the loop must wake for the same server day's second try (engine.next_deadline):
-    SECOND_TRY_AFTER past the failed one, which _settle promised (「过半小时再试一次」). Nothing
-    else woke the loop then, so the second try waited for the hour backstop (dispatch
-    relay-audit-round2-1108 N-05). While a build runs on its thread its end wakes nothing
-    either: the loop looks again SECOND_TRY_AFTER later at the latest. None when no second
-    try is due today, or its moment has passed (the tick that comes first starts it)."""
+    SECOND_TRY_AFTER past the failed one, which _settle promised (「过半小时再试一次」); nothing
+    else wakes the loop then. While a build runs on its thread the loop looks again
+    SECOND_TRY_AFTER later at the latest. None when no second try is due today, or its
+    moment has passed (the tick that comes first starts it)."""
     today = now.strftime("%Y-%m-%d")
     with _lock:
         t = _running.get("thread")
