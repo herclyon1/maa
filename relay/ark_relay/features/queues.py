@@ -212,7 +212,9 @@ def _apply_scripts(state_dir: Path | None, name: str, scripts: list[str],
         seen[n.lower()] = seen.get(n.lower(), 0) + 1
     if twice := sorted(n for n, c in seen.items() if c > 1):
         # A name for two scripts: which one to skip or put back cannot be told.
-        log.warning("队列「%s」没改：调度程序里脚本重名：%s", name, "、".join(twice or ["（空名）"]))
+        from ark_relay.features import errwatch  # noqa: PLC0415
+        log.warning("队列「%s」没改：调度程序里脚本重名：%s", name, "、".join(twice or ["（空名）"]),
+                    extra=errwatch.no_hold())
         return False, f"队列「{name}」没改：调度程序里有重名的脚本（{'、'.join(n or '空名' for n in twice)}），分不清是哪个"
     known = dict(listed)
     by_lower = {k.lower(): k for k in known}
@@ -344,29 +346,34 @@ def _find_queue_in_file_data(
     file is not that shape or two queues share the name."""
     from ark_relay.core import mastercfg  # noqa: PLC0415
     if not mastercfg.is_collection(data):
+        from ark_relay.features import errwatch  # noqa: PLC0415
         log.debug("读取 %s 失败：顶层不是 order/data 结构（%s）", path_name,
                   "、".join(map(str, data)) if isinstance(data, dict) else type(data).__name__)
-        log.warning("读取排班设置失败：顶层结构不对")
+        log.warning("读取排班设置失败：顶层结构不对", extra=errwatch.no_hold())
         return None, "", [], f"读不了 {path_name}（配置文件格式损坏）"
     hits: list[tuple[str, dict]] = []
     have = []
     for entry, node in mastercfg.iter_nodes(data):
         if entry.get("type") != "QueueConfig":
+            from ark_relay.features import errwatch  # noqa: PLC0415
             log.debug("%s 里有一条不是队列（%s），已跳过", path_name, entry.get("type"))
-            log.warning("排班设置里有一条不是队列，已跳过")
+            log.warning("排班设置里有一条不是队列，已跳过", extra=errwatch.no_hold())
             continue
         info = node.get("Info")
         if not isinstance(info, dict):
+            from ark_relay.features import errwatch  # noqa: PLC0415
             log.debug("%s 里队列 %s 的 Info 不是对象（%s），已跳过", path_name, entry.get("uid"), type(info).__name__)
-            log.warning("排班设置里有一条队列信息损坏，已跳过")
+            log.warning("排班设置里有一条队列信息损坏，已跳过", extra=errwatch.no_hold())
             continue
         qn = info.get("Name")
         have.append(qn)
         if qn == name:
             hits.append((str(entry.get("uid")), node))
     if len(hits) > 1:
+        from ark_relay.features import errwatch  # noqa: PLC0415
         log.debug("%s 里叫「%s」的队列有 %d 个", path_name, name, len(hits))
-        log.warning("排班设置里叫「%s」的队列有 %d 个，不知道改哪个", name, len(hits))
+        log.warning("排班设置里叫「%s」的队列有 %d 个，不知道改哪个", name, len(hits),
+                    extra=errwatch.no_hold())
         return None, "", have, f"叫「{name}」的队列有 {len(hits)} 个，没改（不知道是哪个）"
     if not hits:
         return None, "", have, None
@@ -403,8 +410,9 @@ def apply(automas_dir: Path, name: str, enabled: bool | None = None,
             original = _fh.read()
         data = mastercfg.loads(original)
     except (OSError, ValueError) as exc:
+        from ark_relay.features import errwatch  # noqa: PLC0415
         log.debug("读取 %s 失败（%s: %s）", path.name, type(exc).__name__, exc)
-        log.warning("队列设置文件读不出来，这次不改", exc_info=True)
+        log.warning("队列设置文件读不出来，这次不改", exc_info=True, extra=errwatch.no_hold())
         return False, f"读不了 {path.name}（{_why_zh(exc, file_op=True)}）"
 
     target, target_uid, have, fmt_err = _find_queue_in_file_data(data, path.name, name)
@@ -426,21 +434,24 @@ def apply(automas_dir: Path, name: str, enabled: bool | None = None,
         # the text reads back as exactly that one change.
         updated = mastercfg.set_scalar(original, ("data", target_uid, "Info", "TimeEnabled"), enabled)
     except (KeyError, ValueError) as exc:
+        from ark_relay.features import errwatch  # noqa: PLC0415
         log.debug("改动 %s 失败：%s: %s", path.name, type(exc).__name__, exc)
-        log.warning("改动排班设置失败", exc_info=True)
+        log.warning("改动排班设置失败", exc_info=True, extra=errwatch.no_hold())
         return False, f"改动 {path.name} 后核对不符，已放弃"
 
     try:
         backup = backup_file(path, "queue", state_dir)
     except OSError as exc:
+        from ark_relay.features import errwatch  # noqa: PLC0415
         log.debug("备份 %s 失败：%s: %s", path.name, type(exc).__name__, exc)
-        log.warning("备份排班设置失败，已放弃改动", exc_info=True)
+        log.warning("备份排班设置失败，已放弃改动", exc_info=True, extra=errwatch.no_hold())
         return False, f"备份 {path.name} 失败，已放弃改动（{_why_zh(exc, file_op=True)}）"
     try:
         atomic_write_text(path, updated)
     except OSError as exc:
+        from ark_relay.features import errwatch  # noqa: PLC0415
         # atomic_write_text replaces the file only at its last step: the original is as it was.
         log.debug("写入 %s 失败，原文件没动：%s: %s", path.name, type(exc).__name__, exc)
-        log.warning("排班设置写不进去，原文件没动", exc_info=True)
+        log.warning("排班设置写不进去，原文件没动", exc_info=True, extra=errwatch.no_hold())
         return False, f"写入失败，原文件没动（{_why_zh(exc, file_op=True)}）"
     return True, f"队列「{name}」：{'；'.join(changes)}（备份 {backup.name}）"

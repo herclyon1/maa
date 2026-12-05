@@ -518,7 +518,7 @@ def _ef_ts(ts, *, cid: str = "", title: str = "") -> "int | None":
         val = int(ts)
     except (TypeError, ValueError):
         log.debug("终末地公告 %s「%s」发布时间非法（displayTime=%r）", cid, title, ts)
-        log.warning("终末地公告「%s」发布时间格式不对，已跳过", title, exc_info=True)
+        log.info("终末地公告「%s」发布时间格式不对，已跳过", title, exc_info=True)
         return None
     if val <= 0:
         return None

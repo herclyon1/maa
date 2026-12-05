@@ -313,13 +313,13 @@ def _report_is_stale(got: dict, okww_dir) -> bool:
         return False
     dest = target(okww_dir)
     if dest is None or not dest.is_file():
-        log.warning("已安装的 OK-WW 改动文件不存在（%s），上次覆盖层启动报告视为过期", dest)
+        log.info("已安装的 OK-WW 改动文件不存在（%s），上次覆盖层启动报告视为过期", dest)
         return True
     try:
         cur_sha = hashlib.sha256(dest.read_bytes()).hexdigest()[:16]
     except OSError as exc:
         log.debug("读取已安装的 OK-WW 改动文件失败：%s", exc)
-        log.warning("读取已安装的鸣潮脚本改动文件失败，上次启动报告视为过期", exc_info=True)
+        log.info("读取已安装的鸣潮脚本改动文件失败，上次启动报告视为过期", exc_info=True)
         return True
     return str(got.get("overlay_sha") or "").strip() != cur_sha
 

@@ -831,7 +831,7 @@ def _mas_update_settings(root: Path) -> dict[str, str]:
     except (OSError, ValueError) as exc:
         errs.append(f"frontend_config:{type(exc).__name__}")
         log.debug("预更新：读取 %s 失败（%s）", fc_path, exc)
-        log.warning("预更新：读取调度程序前端更新设置失败", exc_info=True)
+        log.info("预更新：读取调度程序前端更新设置失败", exc_info=True)
     sy_path = root / "config" / "setting.yaml"
     try:
         from ark_relay.core import mastercfg  # noqa: PLC0415
@@ -844,11 +844,12 @@ def _mas_update_settings(root: Path) -> dict[str, str]:
     except (OSError, ValueError) as exc:
         errs.append(f"setting.yaml:{type(exc).__name__}")
         log.debug("预更新：读取 %s 失败（%s）", sy_path, exc)
-        log.warning("预更新：读取调度程序本地更新设置失败", exc_info=True)
+        log.info("预更新：读取调度程序本地更新设置失败", exc_info=True)
     if sources_ok == 0:
+        from ark_relay.features import errwatch  # noqa: PLC0415
         detail = "；".join(errs) or "配置文件均不存在"
         log.debug("预更新：读取 AUTO-MAS 更新设置全部失败（%s）", detail)
-        log.warning("预更新：读取调度程序更新设置全部失败，拒绝回退默认稳定频道")
+        log.warning("预更新：读取调度程序更新设置全部失败，拒绝回退默认稳定频道", extra=errwatch.no_hold())
         return {"_unreadable": "1", "error": detail, "channel": "", "source": "", "proxy": "", "cdk": ""}
     return {
         "channel": str(merged.get("Channel") or "stable"),
@@ -1192,7 +1193,9 @@ def run_automas(automas_dir: Path | None,
             log.info("预更新：中继正在停止，AUTO-MAS 的更新这次不查了")
             return ""
         if time.monotonic() >= wait_until:
-            log.warning("预更新：等了 %.0f 秒 AUTO-MAS 后端仍没报版本号，跳过", MAS_WAIT_SECONDS)
+            from ark_relay.features import errwatch  # noqa: PLC0415
+            log.warning("预更新：等了 %.0f 秒 AUTO-MAS 后端仍没报版本号，跳过", MAS_WAIT_SECONDS,
+                        extra=errwatch.no_hold())
             _note(problems,
                   f"AUTO-MAS 预更新：等了 {MAS_WAIT_SECONDS:.0f} 秒后端仍没报版本号，**没有检查更新**")
             return ""
@@ -1254,7 +1257,8 @@ def _stop_okww_python(timeout: "float | None" = None) -> bool:
     """只停 OK-WW 自己的 Python 进程（不碰鸣潮游戏本体）；返回是否确认全部停净（UNKNOWN/杀失败返回 False）。"""
     state, infos = winproc.find_by_name(_OKWW_PY_HOSTS, cmdline_sub=_OKWW_PY_SUB)
     if state is winproc.ProcState.UNKNOWN:
-        log.warning("预更新：查不到鸣潮脚本运行列表，无法确认已停净")
+        from ark_relay.features import errwatch  # noqa: PLC0415
+        log.warning("预更新：查不到鸣潮脚本运行列表，无法确认已停净", extra=errwatch.no_hold())
         return False
     if not infos:
         return True
@@ -1263,9 +1267,10 @@ def _stop_okww_python(timeout: "float | None" = None) -> bool:
     for info in infos:
         ok, why = winproc.terminate_pid(info.pid, expected_name=info.name, tree=False, timeout=per_t)
         if not ok:
+            from ark_relay.features import errwatch  # noqa: PLC0415
             all_ok = False
             log.debug("预更新：停止 OK-WW Python（PID %d，%s）失败：%s", info.pid, info.name, why)
-            log.warning("预更新：停止鸣潮脚本（编号 %d）失败", info.pid)
+            log.warning("预更新：停止鸣潮脚本（编号 %d）失败", info.pid, extra=errwatch.no_hold())
     return all_ok
 
 
@@ -1286,13 +1291,15 @@ def _okww_quiesce(sleep=time.sleep, launcher_root: Path | None = None, left=None
         try:
             ok, why = winproc.terminate_by_name((name,), tree=False, timeout=float(TASKKILL_GUARD_S))
             if not ok:
+                from ark_relay.features import errwatch  # noqa: PLC0415
                 all_ok = False
                 log.debug("预更新：清场关闭 %s 失败：%s", name, why)
-                log.warning("预更新：清场关闭鸣潮相关程序失败")
+                log.warning("预更新：清场关闭鸣潮相关程序失败", extra=errwatch.no_hold())
         except Exception:  # noqa: BLE001
+            from ark_relay.features import errwatch  # noqa: PLC0415
             all_ok = False
             log.debug("预更新：清场关闭 %s 异常", name)
-            log.warning("预更新：清场关闭鸣潮相关程序失败", exc_info=True)
+            log.warning("预更新：清场关闭鸣潮相关程序失败", exc_info=True, extra=errwatch.no_hold())
     _stop_wuwa_launcher(launcher_root, timeout=left() if left else None)
     # 留 2 秒给进程彻底退出；sleep 可注入以便单测加速
     sleep(_QUIESCE_SETTLE_S)
@@ -1608,7 +1615,9 @@ def _memo_read(memo: "Path | None") -> bool | None:
     except FileNotFoundError:
         return None
     except (OSError, ValueError, TypeError, AttributeError):
-        log.warning("预更新：读取 OK-WW 开关备份文件 %s 失败或损坏，保留原文件不静默覆盖", memo, exc_info=True)
+        from ark_relay.features import errwatch  # noqa: PLC0415
+        log.warning("预更新：读取 OK-WW 开关备份文件 %s 失败或损坏，保留原文件不静默覆盖",
+                    memo, exc_info=True, extra=errwatch.no_hold())
         return None
     return value if isinstance(value, bool) else None
 
@@ -1792,8 +1801,10 @@ def ensure_okww_deps(okww_dir: Path, problems: "list[str] | None" = None, *, run
     py, working = root.joinpath(*_OKWW_PYTHON), root.joinpath(*_OKWW_WORKING)
     if not py.is_file() or not working.is_dir():
         if (root / "ok-ww.exe").is_file():
+            from ark_relay.features import errwatch  # noqa: PLC0415
             log.debug("预更新：找不到 OK-WW 自带 Python 或工作目录（%s / %s）", py, working)
-            log.warning("预更新：找不到鸣潮脚本自带运行环境或工作目录，无法核对依赖包")
+            log.warning("预更新：找不到鸣潮脚本自带运行环境或工作目录，无法核对依赖包",
+                        extra=errwatch.no_hold())
             _note(problems, "OK-WW 预更新：找不到 OK-WW 自带的 Python 或工作目录，没能核对 Python 包齐不齐")
         return ""
     run = run or subprocess.run
@@ -1875,9 +1886,10 @@ def run_okww(okww_dir: Path | None,
         return ""
     py_still = okww_python_pids()
     if py_still is None or py_still:
+        from ark_relay.features import errwatch  # noqa: PLC0415
         why = "仍在运行" if py_still else "在不在跑查不到"
         log.debug("预更新：清场后 OK-WW Python %s，拒绝改写 Basic Options.json", why)
-        log.warning("预更新：清场后鸣潮脚本%s，拒绝改写设置，跳过本轮预更新", why)
+        log.warning("预更新：清场后鸣潮脚本%s，拒绝改写设置，跳过本轮预更新", why, extra=errwatch.no_hold())
         _note(problems, f"OK-WW 预更新：清场后 OK-WW 程序{why}，不敢改配置，本轮**没有检查更新**")
         return ""
     memo = _memo_path(state_dir)

@@ -522,7 +522,7 @@ def fetch_cos_cmds(
     if bad_fmt_count:
         log.warning("云端补收发现 %d 条格式不对的离线指令，已忽略并清理", bad_fmt_count)
     if read_err_count:
-        log.warning("云端补收有 %d 条离线指令暂时没读出来，留待下次再试", read_err_count)
+        log.info("云端补收有 %d 条离线指令暂时没读出来，留待下次再试", read_err_count)
     out.sort(key=_cos_sort_ts)
     return out, fresh, ""
 
@@ -574,7 +574,7 @@ class Quota:
         try:
             entries = list(self.state_dir.glob("ntfy-????-??-??.json"))
         except OSError:
-            log.warning("清理旧手机信箱计数账本时列目录失败", exc_info=True)
+            log.info("清理旧手机信箱计数账本时列目录失败", exc_info=True)
             return
         for p in entries:
             stem_day = p.stem[len("ntfy-"):]
@@ -583,7 +583,7 @@ class Quota:
                     p.unlink(missing_ok=True)
                 except OSError:
                     log.debug("清理过期手机信箱计数账本失败：%s", p.name)
-                    log.warning("清理过期手机信箱计数账本失败", exc_info=True)
+                    log.info("清理过期手机信箱计数账本失败", exc_info=True)
 
     def read(self, *, strict: bool = False) -> dict:
         """读取今日账本；新的一天文件尚不存在返回空字典，读盘异常或内容损坏必记告警；strict=True 时抛错拒覆写。"""
@@ -655,7 +655,7 @@ class Quota:
             try:
                 return max(own, int(seen["n"]) + own - int(seen["own"]))
             except (KeyError, TypeError, ValueError):
-                log.warning("手机信箱每日计数账本里的校准数据格式损坏，改按本机计数算")
+                log.info("手机信箱每日计数账本里的校准数据格式损坏，改按本机计数算")
         return own
 
     def sync(self, account) -> "int | None":

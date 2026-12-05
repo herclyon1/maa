@@ -123,7 +123,7 @@ def _okww_log_text() -> "str | None":
         return Path(str(f)).read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
         log.debug("读取 OK-WW 日志 %s 失败（%s: %s）", f, type(exc).__name__, exc)
-        log.warning("鸣潮脚本运行日志读不出来，周本记账这一轮跳过", exc_info=True)
+        log.info("鸣潮脚本运行日志读不出来，周本记账这一轮跳过", exc_info=True)
         return None
 
 
@@ -270,7 +270,7 @@ class WeeklyBossGate(WeekGate):
         from ark_relay.core import engine as _engine  # noqa: PLC0415
         if _engine.script_config_open(self.automas_dir, now=now):
             if self._last_error != "config-open":
-                log.warning("AUTO-MAS 正在编辑脚本设置，本轮暂缓修改鸣潮周本母本配置")
+                log.info("AUTO-MAS 正在编辑脚本设置，本轮暂缓修改鸣潮周本母本配置")
                 self._last_error = "config-open"
             return False
 

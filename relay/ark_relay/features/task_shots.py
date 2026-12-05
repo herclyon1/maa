@@ -124,7 +124,7 @@ class Shooter:
         try:
             at = datetime.strptime(f"{day} {hh}:{mm}:{ss}", "%Y-%m-%d %H:%M:%S")
         except ValueError:
-            log.warning("任务截图忽略无效日志时间戳：%s %s:%s:%s", day, hh, mm, ss)
+            log.info("任务截图忽略无效日志时间戳：%s %s:%s:%s", day, hh, mm, ss)
             return None
         key = (kind, task_id)
         new_run = self.run_dir is None
@@ -151,7 +151,7 @@ class Shooter:
             self.queue.put_nowait((run_dir, name))
         except queue.Full:
             log.debug("任务截图队列已满（上限 %d），丢弃：%s", QUEUE_MAX, name)
-            log.warning("任务截图队列已满（上限 %d），已丢弃本次截图请求", QUEUE_MAX)
+            log.info("任务截图队列已满（上限 %d），已丢弃本次截图请求", QUEUE_MAX)
             return None
         return run_dir / f"{name}.png"
 
@@ -182,8 +182,9 @@ class Shooter:
             return 1
         if self._warned != out_dir:
             self._warned = out_dir
+            from ark_relay.features import errwatch  # noqa: PLC0415
             log.debug("MaaEnd 任务截图没拿到（%s；原因：%s）", name, why or "无返回")
-            log.warning("终末地任务截图没拿到（这一趟后面的失败不再逐张记）")
+            log.warning("终末地任务截图没拿到（这一趟后面的失败不再逐张记）", extra=errwatch.no_hold())
         return 0
 
     def _shoot(self, out_dir: Path, name: str):
@@ -251,7 +252,7 @@ def prune(state_dir, today: "date | None" = None, keep_days: int = KEEP_DAYS) ->
                 shutil.rmtree(target)
             except OSError:
                 log.debug("清理过期任务截图目录失败：%s", d.name)
-                log.warning("清理过期任务截图目录失败", exc_info=True)
+                log.info("清理过期任务截图目录失败", exc_info=True)
                 continue
             if not target.exists():
                 gone.append(d.name)

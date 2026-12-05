@@ -465,7 +465,7 @@ def shutdown_event_xml(window_s: int, ids: "tuple[int, ...]" = (1074, 1075)) -> 
             out += [win32evtlog.EvtRender(e, win32evtlog.EvtRenderEventXml) for e in got]
     except Exception as exc:  # noqa: BLE001 - unknown, not "no event"; the caller says so
         log.debug("读取 Windows 系统事件日志（%s）失败：%s: %s", ids, type(exc).__name__, exc)
-        log.warning("读取系统关机事件日志失败", exc_info=True)
+        log.info("读取系统关机事件日志失败", exc_info=True)
         tape.syslog(ids, window_s, None, error=exc)
         return None
     tape.syslog(ids, window_s, out)
@@ -480,7 +480,7 @@ def _stamp(ev) -> "datetime | None":
         return datetime.fromisoformat(raw.rstrip("Z").split(".")[0]).replace(tzinfo=timezone.utc)
     except ValueError as exc:
         log.debug("解析系统事件时间戳 %r 失败：%s", raw, exc)
-        log.warning("解析系统事件时间失败，已忽略该条时间", exc_info=True)
+        log.info("解析系统事件时间失败，已忽略该条时间", exc_info=True)
         return None
 
 
@@ -492,7 +492,7 @@ def _events(xmls: "list[str]") -> list:
             ev = ET.fromstring(x)
         except ET.ParseError as exc:
             log.debug("解析系统事件 XML 失败：%s", exc)
-            log.warning("解析系统事件记录内容失败，跳过该条", exc_info=True)
+            log.info("解析系统事件记录内容失败，跳过该条", exc_info=True)
             continue
         eid = (ev.findtext(f"{_EVT_NS}System/{_EVT_NS}EventID") or "").strip()
         data = {d.get("Name") or str(k): (d.text or "").strip()
@@ -1209,7 +1209,7 @@ def _say_if_moment_passed(eng, now: datetime, v) -> None:
     try:
         errs = eng.notifier.send(texts.SHUTDOWN_CANCELLED, v.say, alert=True)
     except Exception:
-        log.warning("「关机被取消」这条没推出去，下轮再试", exc_info=True)
+        log.info("「关机被取消」这条没推出去，下轮再试", exc_info=True)
         return
     if errs:
         log.error("「关机被取消」推送失败，下轮再试：%s", "；".join(map(str, errs)))
@@ -1586,7 +1586,7 @@ class ShutdownExecutionFSM(StateMachine):
             self.eng._before_shutdown()
         except Exception:
             if fail_open:
-                log.warning("断电前软关机的待办检查失败，继续按设计软关机", exc_info=True)
+                log.info("断电前软关机的待办检查失败，继续按设计软关机", exc_info=True)
             else:
                 log.warning("关机前的待办检查失败，保守暂缓本次普通关机（防止漏接「下次跑完不关机」）", exc_info=True)
                 self._blocked = True
@@ -1790,7 +1790,7 @@ def poweroff_note(state_dir, now: datetime | None = None) -> dict:
             return {"by": "relay", "why": why or "中继发出了关机命令（原因没记下）",
                     "at": int(issued.timestamp())}
     except Exception:  # fall through to what Windows says
-        log.warning("中继自己的关机记录读不出，改按系统关机状态判断", exc_info=True)
+        log.info("中继自己的关机记录读不出，改按系统关机状态判断", exc_info=True)
     if errwatch.os_shutdown() or errwatch.system_shutting_down():
         return {"by": "windows", "why": "Windows 在关机，不是中继发的关机命令（有人关机或系统自己关）",
                 "at": int(now.timestamp())}

@@ -331,6 +331,86 @@ def _part_alarm_hold_cas_and_redteam_gates():
         __import__("shutil").rmtree(tmp, ignore_errors=True)
 
 
+def _part_no_false_alarm_hold():
+    """门禁 7：真实 ErrorKindAlert + Notifier + StateStore 验证可兜底退化不误报不锁关机，no_hold 报群不锁关机，真故障照锁。"""
+    import logging
+    import shutil
+    import time
+    import types
+    if str(RELAY) not in sys.path:
+        sys.path.insert(0, str(RELAY))
+    from ark_relay.core import config, notify
+    from ark_relay.features import errwatch, modes, stagegate
+
+    sd = Path(tmpdir())
+    sent: list[str] = []
+    ark_log = logging.getLogger("ark")
+    test_log = logging.getLogger("ark.test_no_hold")
+    orig_ark_level = ark_log.level
+    orig_blackout = modes.in_preboot_blackout
+    orig_said = set(stagegate._live_said)
+
+    records: list[logging.LogRecord] = []
+
+    class _Grab(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    grab = _Grab(level=logging.INFO)
+    cfg = config.Config(state_dir=sd)
+    n = notify.Notifier(cfg)
+    n.wecom = types.SimpleNamespace(enabled=False)
+    n.serverchan = types.SimpleNamespace(enabled=False)
+    n.wecom_bot = types.SimpleNamespace(enabled=True, send_text=lambda text: sent.append(text))
+    n._alerts = types.SimpleNamespace(copy=lambda *a, **k: None)
+    n._mac = types.SimpleNamespace(push=lambda *a, **k: None)
+
+    h = errwatch.ErrorKindAlert(n, state_dir=sd, known={}, pace=0.0, retry=(0.01,))
+    try:
+        modes.in_preboot_blackout = lambda _dt: False
+        stagegate._live_said.clear()
+        ark_log.setLevel(logging.INFO)
+        ark_log.addHandler(grab)
+        ark_log.addHandler(h)
+
+        # 7a. stagegate._live_fallback emits INFO only: 0 group pushes, 0 alarm_hold
+        stagegate._live_fallback("连接被拒")
+        time.sleep(0.05)
+        sg_levels = [r.levelno for r in records if r.name == "ark.stagegate"]
+        check("stagegate._live_fallback 仅记 INFO，零群推且零留机锁",
+              (sg_levels, len(sent), modes.alarm_hold_raw(sd)),
+              ([logging.INFO], 0, None))
+
+        # 7b. D210 warning with extra=errwatch.no_hold(): pushes to group, 0 alarm_hold
+        test_log.warning("可兜底退化验证", extra=errwatch.no_hold())
+        deadline = time.monotonic() + 3.0
+        while len(sent) < 1 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        check("errwatch.no_hold() 照常推群告警，但不挂 12 小时留机锁",
+              (len(sent), "退化验证" in sent[0] if sent else False, modes.alarm_hold_raw(sd)),
+              (1, True, None))
+
+        # 7c. genuine warning without no_hold(): pushes to group AND sets alarm_hold
+        test_log.warning("真故障必须留机验证")
+        deadline = time.monotonic() + 3.0
+        while len(sent) < 2 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        check("未传 no_hold() 的真实故障 WARNING 照常推群并触发留机锁",
+              (len(sent), "真故障必须留机验证" in sent[1] if len(sent) >= 2 else False,
+               modes.alarm_hold_raw(sd) is not None),
+              (2, True, True))
+    finally:
+        ark_log.removeHandler(h)
+        ark_log.removeHandler(grab)
+        ark_log.setLevel(orig_ark_level)
+        h.close()
+        modes.in_preboot_blackout = orig_blackout
+        stagegate._live_said.clear()
+        stagegate._live_said.update(orig_said)
+        modes.clear_memory_alarm_hold(sd)
+        shutil.rmtree(sd, ignore_errors=True)
+
+
 if __name__ == "__main__":
     raise SystemExit(run_parts([
         _part_no_legacy_v57_config_or_def_legacy,
@@ -339,4 +419,5 @@ if __name__ == "__main__":
         _part_no_direct_bak_in_configfile,
         _part_no_expired_pilots_or_old_tacet,
         _part_alarm_hold_cas_and_redteam_gates,
+        _part_no_false_alarm_hold,
     ]))

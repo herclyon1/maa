@@ -315,7 +315,7 @@ def terminate_pid(
             pass
         except (psutil.AccessDenied, psutil.Error, OSError) as exc:
             log.debug("读取编号 %s 下级程序失败（%s: %s）", pid, type(exc).__name__, exc)
-            log.warning("读取编号 %s 的下级程序失败，不能确认子程序树已清净", pid, exc_info=True)
+            log.info("读取编号 %s 的下级程序失败，不能确认子程序树已清净", pid, exc_info=True)
             pre_denied.append(f"编号 {pid} 的下级程序")
     targets.append(proc)
     return _terminate_targets(targets, timeout=timeout, pre_denied=pre_denied)
@@ -356,7 +356,7 @@ def terminate_by_name(
                 except (psutil.AccessDenied, psutil.Error, OSError) as exc:
                     log.debug("按名结束 %s（编号 %s）时读取下级程序失败（%s: %s）",
                               info.name, info.pid, type(exc).__name__, exc)
-                    log.warning("按名结束程序（编号 %s）时读取下级程序失败", info.pid, exc_info=True)
+                    log.info("按名结束程序（编号 %s）时读取下级程序失败", info.pid, exc_info=True)
                     pre_denied.append(f"编号 {info.pid} 的下级程序")
             targets.append(proc)
         except (psutil.NoSuchProcess, psutil.ZombieProcess):

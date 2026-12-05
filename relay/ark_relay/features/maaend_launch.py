@@ -87,7 +87,7 @@ def read_decls(maaend_dir) -> "tuple[list[dict], dict, dict, list[str], str]":
             take(mastercfg.jsonc(root / rel))
         except (OSError, ValueError, TypeError) as exc:
             log.debug("MaaEnd 的定义文件 %s 读不了（%s: %s）", rel, type(exc).__name__, exc)
-            log.warning("MaaEnd 的部分定义文件读不出来，已跳过", exc_info=True)
+            log.info("MaaEnd 的部分定义文件读不出来，已跳过", exc_info=True)
     controllers = [str(c.get("name")) for c in iface.get("controller") or [] if isinstance(c, dict)]
     return pretasks, opts, tasks, controllers, ""
 

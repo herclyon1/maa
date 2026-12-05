@@ -532,7 +532,8 @@ class Mailbox:
         try:
             on_cmd(body)
         except Exception:
-            log.exception(err_msg)
+            from ark_relay.features import errwatch  # noqa: PLC0415
+            log.exception(err_msg, extra=errwatch.no_hold())
         return True
 
     def mark_seen(self, body: dict) -> None:
@@ -562,8 +563,10 @@ class Mailbox:
                     self.mark_seen(body)
                 done_safe = True
             except SeenUnread as exc:
+                from ark_relay.features import errwatch  # noqa: PLC0415
                 log.debug("处理开机积压手机指令时拿不到已处理名单：%s", exc)
-                log.warning("处理开机积压手机指令时拿不到已处理名单，保留云端指令留待下次补收", exc_info=True)
+                log.warning("处理开机积压手机指令时拿不到已处理名单，保留云端指令留待下次补收",
+                            exc_info=True, extra=errwatch.no_hold())
                 break
             finally:
                 if done_safe:
@@ -750,8 +753,10 @@ class Mailbox:
                         ran += 1
                     done_safe = True
                 except SeenUnread as exc:
+                    from ark_relay.features import errwatch  # noqa: PLC0415
                     log.debug("云端补收手机指令时拿不到已处理名单：%s", exc)
-                    log.warning("云端补收手机指令时拿不到已处理名单，保留云端指令留待下次补收", exc_info=True)
+                    log.warning("云端补收手机指令时拿不到已处理名单，保留云端指令留待下次补收",
+                                exc_info=True, extra=errwatch.no_hold())
                     break
                 finally:
                     if done_safe:
@@ -1105,7 +1110,8 @@ class Mailbox:
             try:
                 on_cmd(stamped)
             except Exception:
-                log.exception("手机指令执行没成功，通道继续运行")
+                from ark_relay.features import errwatch  # noqa: PLC0415
+                log.exception("手机指令执行没成功，通道继续运行", extra=errwatch.no_hold())
         if cos_key:
             self._schedule_cos_cleanup(cos_key)
 
@@ -1229,10 +1235,11 @@ class Mailbox:
                         warned = True
                         # The first line is what the group reads (plain words); the raw reason
                         # goes on the next line, as in _connected.
+                        from ark_relay.features import errwatch  # noqa: PLC0415
                         log.warning("手机通道连不上手机信箱：这段时间手机发的指令到不了机器，"
                                     "页面也等不到应答%s；连上后自动补收这段时间的指令\n断开原因：%s",
                                     "，开机前手机上按的指令也还没读到" if self.backlog_missed else "",
-                                    why)
+                                    why, extra=errwatch.no_hold())
                     else:
                         log.info("手机通道断了（%s），%d 秒后重连", why, delay)
                 remaining = float(delay)
@@ -1300,8 +1307,9 @@ def boot_backlog(cmds: list[dict], log, started: float | None = None) -> list[di
         action = str((body or {}).get("action") or "")
         if action in LIVE_ONLY_ACTIONS and _before(body, started):
             if action == "estop":
+                from ark_relay.features import errwatch  # noqa: PLC0415
                 log.warning("信箱里有一条关机期间按的「%s」，开机不执行（当时和现在都没有在跑的东西）",
-                            texts.action_name(action))
+                            texts.action_name(action), extra=errwatch.no_hold())
             else:
                 log.info("信箱里有一条关机期间按的仅实时指令「%s」，开机不重放", action)
             continue
@@ -1372,8 +1380,9 @@ def _phone_execute(apply_command, notifier, log, push_state, receipt,
     if notify or not ok:
         errs = notifier.send(texts.CONFIG_CHANGED if ok else texts.CONFIG_FAILED, msg, alert=not ok)
         if errs:
+            from ark_relay.features import errwatch  # noqa: PLC0415
             log.debug("手机指令结果推送失败（%s）：%s", action, "；".join(str(e) for e in errs))
-            log.error("手机指令结果推送失败")
+            log.error("手机指令结果推送失败", extra=errwatch.no_hold())
     push_state("改完配置")
 
 
@@ -1453,8 +1462,10 @@ def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, w
                     span = _expired_span_label(action, meta)
                     msg = (f"「{texts.action_name(action)}」等这一趟跑完时已过了 {span}，"
                            "过期没执行；需要就重新发一次")
+                    from ark_relay.features import errwatch  # noqa: PLC0415
                     log.warning("📱 排队的手机指令「%s」过期没执行\n指令编号：%s",
-                                texts.action_name(action), meta.get("cmd_id") or meta.get("ntfy_id") or "?")
+                                texts.action_name(action), meta.get("cmd_id") or meta.get("ntfy_id") or "?",
+                                extra=errwatch.no_hold())
                     _phone_answer(_receipt, log, push_state, action, sent, False, msg, target=receipt_target(body))
                     n += 1
                     continue
@@ -1502,8 +1513,9 @@ def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, w
                 log.exception("红按钮回执没记下")
             errs = notifier.send(texts.ESTOP if ok else texts.ESTOP_FAILED, msg, alert=not ok)
             if errs:
+                from ark_relay.features import errwatch  # noqa: PLC0415
                 log.debug("红按钮结果推送失败：%s", "；".join(str(e) for e in errs))
-                log.error("红按钮结果推送失败")
+                log.error("红按钮结果推送失败", extra=errwatch.no_hold())
             push_state("红按钮")
             return
         if action not in ("skip_shutdown", "debug_mode", "alarm_hold", "echo_farm_stop", "echo_farm_until",
@@ -1621,7 +1633,8 @@ def state_payload(cfg, state_dir: Path) -> dict:
         maa = snapshot.maa_from_files(getattr(cfg, "automas_dir", None))
         out["config"] = {"MAA": {k: v for k, v in maa.items() if k in keep}}
     except Exception as exc:  # noqa: BLE001
-        log.warning("手机状态里明日方舟配置读不到", exc_info=True)
+        from ark_relay.features import errwatch  # noqa: PLC0415
+        log.warning("手机状态里明日方舟配置读不到", exc_info=True, extra=errwatch.no_hold())
         out["config"] = {"_错误": f"{type(exc).__name__}: {exc}"}
     try:
         out["queues"] = plan.queue_rows(getattr(cfg, "automas_dir", None))
@@ -1676,7 +1689,7 @@ def state_payload(cfg, state_dir: Path) -> dict:
     try:
         out["options"] = _options(cfg)
     except Exception:  # noqa: BLE001
-        log.warning("手机状态里配置项中文名整理失败", exc_info=True)
+        log.info("手机状态里配置项中文名整理失败", exc_info=True)
         out["options"] = {}
     try:
         from ark_relay.core import mastercfg  # noqa: PLC0415
@@ -1722,4 +1735,4 @@ def clear_stop_pushed(state_dir) -> None:
     try:
         (Path(state_dir) / STOP_PUSHED_FILE).unlink(missing_ok=True)
     except OSError:
-        log.warning("上次停止前那份的记号删不掉，这次关机时看门服务可能不补发", exc_info=True)
+        log.info("上次停止前那份的记号删不掉，这次关机时看门服务可能不补发", exc_info=True)

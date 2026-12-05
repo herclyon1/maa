@@ -293,11 +293,11 @@ def render(banners: list[Banner], now: datetime,
     for game in _GAME_ORDER:
         lines = [game]
         if game in lost:
-            # 卡池没读到：原因推企微群，日报里这一块照留，写一行 NOT_READ 加原因。
-            # 2026-12-01 A 拍板（用户 11:07「看看别的信息内容有没有残缺。属于严重特大问题」）：
-            # 整块消失本身就是残缺；11-28 的日报白名单管的是不乱放东西，不是没读到就不说。
+            # 卡池没读到：原因推企微群（不锁关机），日报里这一块照留，写一行 NOT_READ 加原因。
+            from ark_relay.features import errwatch  # noqa: PLC0415
             why = "；".join(dict.fromkeys(w for w in lost[game] if w))
-            log.warning("卡池未读到（日报写了没取到）：%s（%s）", game, why or "原因见上一条")
+            log.warning("卡池未读到（日报写了没取到）：%s（%s）", game, why or "原因见上一条",
+                        extra=errwatch.no_hold())
             blocks.append(f"{game}\n{texts.BANNER_NOT_READ}（{why + '；' if why else ''}原因已推群）")
             continue
         when, who = nxt.get(game, (None, ""))
@@ -323,21 +323,19 @@ def render(banners: list[Banner], now: datetime,
         else:
             ln = "· 下期：官方未公告" + (f" · {nt[game]}" if game in nt else "")
         if trace is not None and (why := gate_preview(ln, trace)):
+            from ark_relay.features import errwatch  # noqa: PLC0415
             # 来源核对不通过直接推企微群并扣下该行，绝不把「⚠️ 没通过来源核对」塞进日报。
-            log.warning("卡池下期没通过来源核对，扣下：%s ← %s", ln, why)
+            log.warning("卡池下期没通过来源核对，扣下：%s ← %s", ln, why, extra=errwatch.no_hold())
             trace.withheld.append(f"{ln} ← {why}")
         else:
             lines.append(ln)
-        # Other banners opening the same day as the next one (Trace.also, filled by
-        # each game's reader): one 下期 line each, through the same source gate.
-        # 2026-12-01 the user: 「信息严重缺失」 - a second banner of one opening was
-        # in the group's notice but not in the report.
         for st, w2, en in (trace.also.get(game, ()) if trace is not None and who and when else ()):
             same = st == when
             ln2 = _next_line(st, w2, swapped and same, nt.get(game, "") if same else "", en,
                              trace.how.get(game, "") if same else "")
             if why := gate_preview(ln2, trace):
-                log.warning("卡池下期没通过来源核对，扣下：%s ← %s", ln2, why)
+                from ark_relay.features import errwatch  # noqa: PLC0415
+                log.warning("卡池下期没通过来源核对，扣下：%s ← %s", ln2, why, extra=errwatch.no_hold())
                 trace.withheld.append(f"{ln2} ← {why}")
             else:
                 lines.append(ln2)
@@ -730,9 +728,10 @@ def parse_ak_schedule(js: str) -> "list[tuple[str, datetime, bool]]":
         if _AK_KEY_NAME.search(m.group(1)) and _AK_KEY_START.search(m.group(1))
     )
     if final_total < rough or (final_total == 0 and _AK_KEY_NAME.search(raw) and _AK_KEY_START.search(raw)):
+        from ark_relay.features import errwatch  # noqa: PLC0415
         log.warning(
             "方舟一图流排期解析结果少于原文条目数（解析 %d 条，原文检测到 %d 条），已记入告警待这边核对页面格式",
-            final_total, max(rough, 1),
+            final_total, max(rough, 1), extra=errwatch.no_hold(),
         )
 
     out.sort(key=lambda x: x[1])
@@ -824,9 +823,10 @@ def parse_ef_yituliu(rows) -> "list[tuple[str, str, datetime, datetime]]":
             and _EF_KEY_CHAR.search(rows) and _EF_KEY_POOL.search(rows)
             and _EF_KEY_START.search(rows) and _EF_KEY_END.search(rows)
         ):
+            from ark_relay.features import errwatch  # noqa: PLC0415
             log.warning(
                 "终末地一图流排期解析结果少于原文条目数（解析 %d 条，原文检测到 %d 条），已记入告警待这边核对页面格式",
-                final_total, max(rough, 1),
+                final_total, max(rough, 1), extra=errwatch.no_hold(),
             )
 
         return sorted(out, key=lambda x: x[2])
@@ -933,7 +933,8 @@ def _yituliu_future(game: str, now: datetime, tr: "Trace") -> "list[tuple[str, d
             src_url, rows = _fetch_ef_yituliu()
             fut = [(f"{c}「{p}」", st, False) for c, p, st, _en in rows if st > now]
     except Exception:
-        log.warning("%s一图流取不到", game, exc_info=True)
+        from ark_relay.features import errwatch  # noqa: PLC0415
+        log.warning("%s一图流取不到", game, exc_info=True, extra=errwatch.no_hold())
         return []
     tr.src(game, "一图流", src_url, "今后条目：" + ("、".join(
         f"{n} {st:%Y-%m-%d}（{'已官宣' if ok else '一图流预测，不写'}）" for n, st, ok in fut) or "无"))
@@ -1075,18 +1076,20 @@ def official_fill(game: str, main: str, b: Banner, by: str, tr: "Trace") -> None
     无论官方是否已公布结束时刻，均打 WARNING 直推企微群暴露主源漏项（绝不进日报）。
     """
     when = f"{b.start:%m-%d %H:%M}" if b.start else (b.start_note or "开始时刻没写")
+    from ark_relay.features import errwatch  # noqa: PLC0415
     if b.end is not None:
         tr.ends |= _stamps(b.end)
         tr.checks.append(f"{game}：{main}里没有在开的「{b.name}」，{by}写着 {when} 开、"
                          f"{b.end:%m-%d %H:%M} 结束，已按官方补进当期 ✓")
-        # 主数据源漏掉当期卡池属于真实数据源异常：保持 warning 直推企微群，绝不压出群。
+        # 主数据源漏掉当期卡池属于真实数据源异常：保持 warning 直推企微群（不锁关机）。
         log.warning("%s：%s里没有正在开的「%s」（%s），已按%s补进当期\n%s 开，%s 结束",
-                    game, main, b.name, "、".join(b.chars), by, when, f"{b.end:%Y-%m-%d %H:%M}")
+                    game, main, b.name, "、".join(b.chars), by, when, f"{b.end:%Y-%m-%d %H:%M}",
+                    extra=errwatch.no_hold())
         return
     tr.checks.append(f"{game}：{main}里没有在开的「{b.name}」，{by}写着 {when} 开，"
                      f"结束时刻官方还没公布，已补进当期但没有倒计时 ✗")
     log.warning("%s：%s里没有正在开的「%s」（%s），%s写着 %s 开，结束时刻哪个官方来源都没给，当期一行没有倒计时",
-                game, main, b.name, "、".join(b.chars), by, when)
+                game, main, b.name, "、".join(b.chars), by, when, extra=errwatch.no_hold())
 
 
 def _ef_cms_text(html_body: str) -> str:
@@ -1115,8 +1118,9 @@ def record_history(state_dir, game: str, periods: "list[dict]") -> "list[str]":
     except FileNotFoundError:
         data = {}
     except OSError:
+        from ark_relay.features import errwatch  # noqa: PLC0415
         log.debug("往期卡池记录 %s 读不出来，跳过写回以免盖掉历史", path, exc_info=True)
-        log.warning("往期卡池记录读不出来，跳过写回以免盖掉历史", exc_info=True)
+        log.warning("往期卡池记录读不出来，跳过写回以免盖掉历史", exc_info=True, extra=errwatch.no_hold())
         return []
     else:
         try:
@@ -1126,13 +1130,14 @@ def record_history(state_dir, game: str, periods: "list[dict]") -> "list[str]":
         if isinstance(loaded, dict):
             data = loaded
         else:
+            from ark_relay.features import errwatch  # noqa: PLC0415
             aside = path.with_name(f"{path.stem}.corrupt-{int(time.time())}{path.suffix}")
             try:
                 path.replace(aside)
             except OSError:
                 aside = path
             log.debug("往期卡池记录 %s 已损坏，已挪到 %s 并重建", path, aside.name)
-            log.warning("往期卡池记录已损坏，已移走原文件并重建")
+            log.warning("往期卡池记录已损坏，已移走原文件并重建", extra=errwatch.no_hold())
             data = {}
     old = data.get(game, {})
     if not isinstance(old, dict):
@@ -1163,7 +1168,7 @@ def update_history(state_dir, now: datetime) -> "list[str]":
         try:
             out += step()[1]
         except Exception:
-            log.warning("%s往期卡池更新没做成", game, exc_info=True)
+            log.info("%s往期卡池更新没做成", game, exc_info=True)
     return out
 
 
@@ -1218,7 +1223,8 @@ def collect(now: datetime, *, skland_token: str = "",
                     _pause(_RETRY_PAUSE)
                     return skland.get(cred, path)
         except Exception:
-            log.warning("森空岛登录失败，终末地卡池这一行不出", exc_info=True)
+            from ark_relay.features import errwatch  # noqa: PLC0415
+            log.warning("森空岛登录失败，终末地卡池这一行不出", exc_info=True, extra=errwatch.no_hold())
             sk_get = None
             failed.append("终末地（森空岛登录失败）")
     elif sk_get is None:
@@ -1232,7 +1238,8 @@ def collect(now: datetime, *, skland_token: str = "",
         if ak_next:
             nxt["明日方舟"] = ak_next      # _arknights already returns (time, who)
     except Exception:
-        log.warning("方舟卡池整段失败", exc_info=True)
+        from ark_relay.features import errwatch  # noqa: PLC0415
+        log.warning("方舟卡池整段失败", exc_info=True, extra=errwatch.no_hold())
         failed.append("明日方舟")
     if sk_get is not None:
         try:
@@ -1241,7 +1248,8 @@ def collect(now: datetime, *, skland_token: str = "",
             if ef_next:
                 nxt["终末地"] = ef_next
         except Exception:
-            log.warning("终末地卡池整段失败", exc_info=True)
+            from ark_relay.features import errwatch  # noqa: PLC0415
+            log.warning("终末地卡池整段失败", exc_info=True, extra=errwatch.no_hold())
             failed.append("终末地")
     try:
         ww, ww_next = _wuwa(now, notes, trace, read_image)
@@ -1249,7 +1257,8 @@ def collect(now: datetime, *, skland_token: str = "",
         if ww_next:
             nxt["鸣潮"] = ww_next
     except Exception:
-        log.warning("鸣潮卡池整段失败", exc_info=True)
+        from ark_relay.features import errwatch  # noqa: PLC0415
+        log.warning("鸣潮卡池整段失败", exc_info=True, extra=errwatch.no_hold())
         failed.append("鸣潮")
     if state_dir is not None:
         check_continuity(state_dir, now, rows, failed, trace if trace is not None else Trace.new())
@@ -1287,8 +1296,10 @@ def _announced(state_dir, now: datetime) -> "dict[str, tuple[datetime, str, date
             log.debug("读取卡池历史快照 %s 失败：%s: %s", f, type(e).__name__, e)
             err_key = (str(f), type(e).__name__)
             if err_key not in _SNAP_ERRS:
+                from ark_relay.features import errwatch  # noqa: PLC0415
                 _SNAP_ERRS.add(err_key)
-                log.warning("卡池前一天历史记录（%s）读不出来，跨日核对暂跳过这一天", f.stem)
+                log.warning("卡池前一天历史记录（%s）读不出来，跨日核对暂跳过这一天", f.stem,
+                            extra=errwatch.no_hold())
             continue
         _SNAP_ERRS.intersection_update({k for k in _SNAP_ERRS if k[0] != str(f)})
         until = snap.get("until") or {}
@@ -1349,14 +1360,17 @@ def check_continuity(state_dir, now: datetime, rows: "list[Banner]", failed: "li
             tr.ends |= _stamps(end)
             tr.checks.append(f"{game}：{said}，今天各来源都没读到它，按预告和它公布的 {end:%m-%d %H:%M} 结束补回当期 ✓")
             tr.continuity.append([game, "recovered", f"{said}，今天各来源都没有，按预告补回（{end:%m-%d %H:%M} 结束）"])
-            # 全部来源均失踪属于真实外部接口故障：保持 warning 直推企微群，绝不压出群或进日报。
+            from ark_relay.features import errwatch  # noqa: PLC0415
+            # 全部来源均失踪属于真实外部接口故障：保持 warning 直推企微群，不锁关机。
             log.warning("%s：之前预告 %s 开的%s今天哪个来源都没读到，已按预告补回当期\n%s 结束（%s）",
-                        game, f"{start:%m-%d %H:%M}", who, f"{end:%Y-%m-%d %H:%M}", snap)
+                        game, f"{start:%m-%d %H:%M}", who, f"{end:%Y-%m-%d %H:%M}", snap,
+                        extra=errwatch.no_hold())
             continue
         failed.append(f"{game}（{start:%m-%d %H:%M} 已预告开的{who}）")
         tr.continuity.append([game, "lost", f"{said}，今天各来源都没有，按没读到报"])
+        from ark_relay.features import errwatch  # noqa: PLC0415
         log.warning("%s：之前预告 %s 开的%s今天哪个来源都没读到，日报已省略该游戏，不写「当期无新角色卡池」",
-                    game, f"{start:%m-%d %H:%M}", who)
+                    game, f"{start:%m-%d %H:%M}", who, extra=errwatch.no_hold())
 
 
 def save_trace(state_dir, now: datetime, text: str, tr: "Trace", notifier=None) -> None:
@@ -1383,7 +1397,8 @@ def save_trace(state_dir, now: datetime, text: str, tr: "Trace", notifier=None) 
                          for st, who, en in rows] for g, rows in tr.also.items()},
         }, ensure_ascii=False, indent=1))
     except OSError:
-        log.warning("卡池来源记录写不进去", exc_info=True)
+        from ark_relay.features import errwatch  # noqa: PLC0415
+        log.warning("卡池来源记录写不进去", exc_info=True, extra=errwatch.no_hold())
 
 
 def opening_tomorrow(now: datetime,

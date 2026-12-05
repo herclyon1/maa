@@ -79,7 +79,7 @@ def line(store, code_version: str) -> str:
             since = f"（自 {t.astimezone(SERVER_TZ):%m-%d %H:%M} 起）"
         except ValueError as exc:
             log.debug("版本 v%s 记分起始时间 %r 解析失败：%s", code_version, raw_since, exc)
-            log.warning("版本记分起始时间格式异常，已跳过展示", exc_info=True)
+            log.info("版本记分起始时间格式异常，已跳过展示", exc_info=True)
     if failed:
         return f"代码 v{code_version} · 这版跑过 {runs} 趟，失败 {failed} 趟{since}"
     return f"代码 v{code_version} · 这版跑过 {runs} 趟，一趟没失败{since}"
@@ -152,8 +152,10 @@ def _alert_daily_missing_readings(entries: list[dict]) -> None:
             other_step_errs = [str(s) for s in (raw.get("okww_step_errors") or [])
                                if str(s) not in unread_steps and core.UNVERIFIED_STEP not in str(s)]
             if other_step_errs:
+                from ark_relay.features import errwatch  # noqa: PLC0415
                 log.warning("鸣潮今日有 %d 项步骤异常，已从日报省略：%s（记录 %s）",
-                            len(other_step_errs), "、".join(other_step_errs), rid)
+                            len(other_step_errs), "、".join(other_step_errs), rid,
+                            extra=errwatch.no_hold())
     for script, items in core.day_unverified_items(entries):
         log.warning("%s 今日有 %d 项没读到游戏内完成证据，已从日报省略：%s",
                     core._game(script), len(items), "、".join(items))
@@ -234,7 +236,7 @@ def _report_cutoff(eng, now: datetime) -> datetime:
         hh, mm = (int(x) for x in hhmm.split(":"))
     except ValueError as exc:
         log.debug("日报截止时刻 %r 格式无效：%s", hhmm, exc)
-        log.warning("日报截止时刻格式无效，暂按 21:30 处理", exc_info=True)
+        log.info("日报截止时刻格式无效，暂按 21:30 处理", exc_info=True)
         hh, mm = 21, 30
     return now.replace(hour=hh, minute=mm, second=0, microsecond=0)
 
@@ -462,8 +464,9 @@ def _compose_daily(eng, day: str, entries: list[dict]) -> tuple[str, str]:
         for changed in banners.update_history(eng.cfg.state_dir, bnow):
             log.info("%s", changed)
     except Exception as exc:
+        from ark_relay.features import errwatch  # noqa: PLC0415
         log.debug("卡池那一段整体失败：%s: %s", type(exc).__name__, exc)
-        log.warning("卡池那一段整体失败（已从日报省略）", exc_info=True)
+        log.warning("卡池那一段整体失败（已从日报省略）", exc_info=True, extra=errwatch.no_hold())
         pool = ""
     # 代码版本记分仅记日志，不入用户日报
     log.info("记分：%s", scoreboard.line(eng.state.store, str(eng.state.store.get("versions", "code") or "")))
@@ -497,7 +500,7 @@ def _shifts(eng) -> list[tuple[str, str]]:
         return [(str(q.get("name") or ""), str(t)) for q in plan.schedule(eng.cfg.automas_dir)
                 for t in q.get("times", [])]
     except Exception:
-        log.warning("日报读不到排班，班次名不写", exc_info=True)
+        log.info("日报读不到排班，班次名不写", exc_info=True)
         return []
 
 
@@ -654,7 +657,7 @@ def _tacet_caption(eng, day: str = "") -> str:
         daily = weeklyboss._read(weeklyboss._file(eng.cfg.automas_dir, "DailyTask.json"))
         want = int((daily or {}).get("Which Tacet Suppression to Farm") or 0) or None
     except Exception:  # noqa: BLE001
-        log.warning("读取无音区母本配置序号失败", exc_info=True)
+        log.info("读取无音区母本配置序号失败", exc_info=True)
         want = None
     got = None
     try:
@@ -669,14 +672,15 @@ def _tacet_caption(eng, day: str = "") -> str:
                 got = int(v["Teleport to Tacet Suppression"]) + 1   # Upstream counts from 0
                 break
     except Exception:  # noqa: BLE001
-        log.warning("读取当日账本无音区实际刷取序号失败", exc_info=True)
+        log.info("读取当日账本无音区实际刷取序号失败", exc_info=True)
         got = None
     if got is not None:
         line = f"实际刷了第 {got} 个：{wuwa_tacet.label(got, day)}，掉 {wuwa_tacet.reward(got, day)}"
         if want is not None and want != got:
+            from ark_relay.features import errwatch  # noqa: PLC0415
             # 设置与实际不一致仅走 log.warning 推群告警，图注严守纯白名单不混入告警文案
             log.warning("无音区实际刷取第 %d 个，与设置第 %d 个不一致（设置：%s）",
-                        got, want, wuwa_tacet.label(want, day))
+                        got, want, wuwa_tacet.label(want, day), extra=errwatch.no_hold())
         return line
     if want is not None:
         # 读不到实际无音区序号时走 log.warning 直推企微群，产出图说明只保留干净白名单信息
@@ -710,7 +714,7 @@ def changes_of_day(state_dir, day: str) -> str:
         return ""
     except OSError as exc:
         log.debug("读取当日更新说明 %s 失败：%s", _changes_file(state_dir, day).name, exc)
-        log.warning("读取当日更新说明失败", exc_info=True)
+        log.info("读取当日更新说明失败", exc_info=True)
         return ""
 
 
@@ -914,8 +918,10 @@ def _attach_tacet_shots(eng, day: str) -> list[str]:
     except FileNotFoundError:
         already = set()
     except OSError as exc:
+        from ark_relay.features import errwatch  # noqa: PLC0415
         log.debug("读取无音区截图已发记录 %s 失败：%s", sent_file.name, exc)
-        log.warning("读取无音区截图已发记录失败，本轮暂停补发防重复刷图", exc_info=True)
+        log.warning("读取无音区截图已发记录失败，本轮暂停补发防重复刷图",
+                    exc_info=True, extra=errwatch.no_hold())
         return []
     # Send exactly one: the newest settlement screen of the day not sent yet.
     cands = [p for p in shots.glob("*_tacet_drops_original.png")

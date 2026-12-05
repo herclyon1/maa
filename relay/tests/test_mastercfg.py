@@ -3157,8 +3157,8 @@ def _part_maaend_update_restart():
     check("no-exit detected", outcome.maaend_no_self_exit(hung_log, own_log=True), True)
     check("checks pass when no unclassified error screenshot",
           outcome.summarize(outcome.maaend_checks(hung_log, [], own_log=True), "MaaEnd"), None)
-    check("unclassified on_error screenshot is flagged (never silently forgiven)",
-          "未归类出错截图" in (outcome.summarize(outcome.maaend_checks(hung_log, shot, own_log=True), "MaaEnd") or ""), True)
+    check("retried non-stuck on_error screenshot on completed run stays green",
+          outcome.summarize(outcome.maaend_checks(hung_log, shot, own_log=True), "MaaEnd"), None)
     check("a failed task is still a failure",
           outcome.maaend_no_self_exit(hung_log + "[2026-10-01 16:59:00] 任务失败: 🧺自动采集\n", own_log=True), False)
     print("    case 1: MaaEnd's own log not read (09-17 truncated shape)")

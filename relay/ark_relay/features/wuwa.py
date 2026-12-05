@@ -56,7 +56,7 @@ def _safe_dt(*parts: int, what: str = "时间") -> "datetime | None":
     try:
         return datetime(*parts)
     except ValueError:
-        log.warning("鸣潮公告里的%s不合法（%s），已跳过", what, parts)
+        log.info("鸣潮公告里的%s不合法（%s），已跳过", what, parts)
         return None
 
 
@@ -92,7 +92,7 @@ def wuwa_history(events: list, detail_of, articles: list, article_text, now: dat
         if "唤取" in title and "【" not in title:
             rows.append((at, str(e.get("postId") or ""), title))
     if bad_ts:
-        log.warning("鸣潮历史唤取列表里有 %d 条发布时间格式异常，已跳过", bad_ts)
+        log.info("鸣潮历史唤取列表里有 %d 条发布时间格式异常，已跳过", bad_ts)
     rows.sort()
     wins: "dict[str, tuple[datetime, datetime]]" = {}
     for a in articles or []:
@@ -230,7 +230,7 @@ def wuwa_site_post(articles: list, ver: "str | None", now: datetime) -> "tuple[s
         if aid and at <= now and (best is None or at > best[2]):
             best = (aid, title, at)
     if bad_ts:
-        log.warning("鸣潮官网文章列表里有 %d 篇版本资讯发布时间解析失败，已跳过", bad_ts)
+        log.info("鸣潮官网文章列表里有 %d 篇版本资讯发布时间解析失败，已跳过", bad_ts)
     return best
 
 
@@ -358,7 +358,7 @@ def wuwa_maint_notice(articles: list, now: datetime, get=None) -> "tuple[str, da
             if at <= now:
                 cands.append((at, m.group(1), a.get("articleId")))
     if bad_ts:
-        log.warning("鸣潮官网维护预告列表里有 %d 篇发布时间解析失败，已跳过", bad_ts)
+        log.info("鸣潮官网维护预告列表里有 %d 篇发布时间解析失败，已跳过", bad_ts)
     if not cands:
         return None
     _at, ver, aid = max(cands)
@@ -403,7 +403,7 @@ def wuwa_news_post(events: list, ver: "str | None", now: datetime) -> "tuple[str
         if at <= now and (best is None or at > best[2]):
             best = (str(e.get("postId") or ""), title, at)
     if bad_ts:
-        log.warning("库街区版本资讯列表里有 %d 条发布时间解析失败，已跳过", bad_ts)
+        log.info("库街区版本资讯列表里有 %d 条发布时间解析失败，已跳过", bad_ts)
     return best
 
 
@@ -867,7 +867,7 @@ def wuwa_gacha_notice(events: list, detail_of, ver: "str | None", pool: str, now
         if at <= now and "唤取" in title:
             rows.append((at, str(e.get("postId") or ""), title))
     if bad_ts:
-        log.warning("库街区唤取公告列表里有 %d 条发布时间解析失败，已跳过", bad_ts)
+        log.info("库街区唤取公告列表里有 %d 条发布时间解析失败，已跳过", bad_ts)
     rows.sort(reverse=True)
     tag = f"【{ver}版本】" if ver else ""
     own = [r for r in rows if f"[{pool}]" in r[2] or (tag and tag in r[2] and "第二期" in r[2])]
@@ -1218,7 +1218,7 @@ def wuwa_first_half_notice_end(events: list, detail_of, ver: str, now: datetime
         if at <= now and f"【{ver}版本】" in title and "第一期" in title and "唤取" in title:
             rows.append((at, str(e.get("postId") or ""), title))
     if bad_ts:
-        log.warning("库街区第一期唤取公告列表里有 %d 条发布时间解析失败，已跳过", bad_ts)
+        log.info("库街区第一期唤取公告列表里有 %d 条发布时间解析失败，已跳过", bad_ts)
     for at, pid, title in sorted(rows, reverse=True)[:1]:
         m = _WW_GACHA_SPAN.search(_kuro_text(detail_of(pid)))
         if m:
@@ -1308,7 +1308,7 @@ def wuwa_teased(records: list, now: datetime) -> list[str]:
         if name and a <= now <= b:
             out.append(name)
     if bad_ts:
-        log.warning("库街区预告角色里有 %d 条预告时间解析失败，已跳过", bad_ts)
+        log.info("库街区预告角色里有 %d 条预告时间解析失败，已跳过", bad_ts)
     return out
 
 
@@ -1575,9 +1575,10 @@ def _wuwa_first_half_end(ver: str, now: datetime, read_image, tr: "Trace", kuro_
         return hit[0]
     end = _wuwa_first_end_poster(ver, now, read_image, tr, get, bili_get, failed, site=site) if read_image else None
     if end is not None and failed:
+        from ark_relay.features import errwatch  # noqa: PLC0415
         # D210：前面数据源出错虽由后续门补到，仍必用纯中文 WARNING 直推群暴露异常
         log.warning("鸣潮 %s 版本第一期结束时刻有 %d 处没取到，由后续来源补上了\n%s",
-                    ver, len(failed), "；".join(failed))
+                    ver, len(failed), "；".join(failed), extra=errwatch.no_hold())
     elif end is None and failed:
         # the first line is quoted in the daily report: no Latin letters
         log.warning("鸣潮 %s 版本第一期的结束时刻这次没读到，下期一行只能写官方未公告\n%s",

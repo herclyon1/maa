@@ -242,7 +242,7 @@ def resolve_pwsh() -> Path:
             pass
         except OSError as exc:
             log.debug("读取注册表里的 PowerShell 7 安装路径失败：%s", exc)
-            log.warning("读取注册表里的脚本运行程序安装路径失败，改按默认位置查找", exc_info=True)
+            log.info("读取注册表里的脚本运行程序安装路径失败，改按默认位置查找", exc_info=True)
     for candidate in (PWSH,):
         if candidate.is_file():
             return candidate
@@ -251,7 +251,7 @@ def resolve_pwsh() -> Path:
         return Path(found)
     if _config.IS_WINDOWS:
         log.debug("未找到 pwsh.exe，退回默认路径 %s", PWSH)
-        log.warning("未找到已安装的脚本运行程序，改按默认位置查找")
+        log.info("未找到已安装的脚本运行程序，改按默认位置查找")
     return PWSH
 
 
@@ -1449,7 +1449,7 @@ def ocr_image_file(path: Path, timeout: float = 15.0) -> "str | None":
         if _OCR_POOL is None:
             if _OCR_HUNG_WORKERS >= _OCR_MAX_HUNG_WORKERS:
                 log.debug("本地读图跳过（%s）：已有 %d 个 WinRT OCR 线程挂死", target.name, _OCR_HUNG_WORKERS)
-                log.warning("本地读图跳过：已有 %d 个读图任务卡死，停止继续新开", _OCR_HUNG_WORKERS)
+                log.info("本地读图跳过：已有 %d 个读图任务卡死，停止继续新开", _OCR_HUNG_WORKERS)
                 return None
             _OCR_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="winrt-ocr")
         pool = _OCR_POOL
@@ -1478,11 +1478,11 @@ def ocr_image_file(path: Path, timeout: float = 15.0) -> "str | None":
                 _OCR_POOL = None
         pool.shutdown(wait=False, cancel_futures=True)
         log.debug("本地读图超时（%s，超过 %.1f 秒）", target.name, timeout)
-        log.warning("本地读图超时（超过 %.0f 秒）", timeout)
+        log.info("本地读图超时（超过 %.0f 秒）", timeout)
         return None
     except Exception as exc:  # noqa: BLE001 - WinRT 依赖缺失或图片损坏时记录并安全返回 None
         log.debug("本地读图失败（%s）：%s", target.name, exc)
-        log.warning("本地读图失败", exc_info=True)
+        log.info("本地读图失败", exc_info=True)
         return None
     return "\n".join(str(ln.get("text") or "") for ln in lines).strip()
 

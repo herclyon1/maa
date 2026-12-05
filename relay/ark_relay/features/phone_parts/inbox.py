@@ -58,7 +58,8 @@ def _fetch(url: str = "", timeout: int = 20, attempts: int = 3) -> dict | None:
     del url
     cos = _cos_client()
     if cos is None:
-        _log_inbox.warning("待办文件没配腾讯云存储，本次不拉取")
+        from ark_relay.features import errwatch  # noqa: PLC0415
+        _log_inbox.warning("待办文件没配腾讯云存储，本次不拉取", extra=errwatch.no_hold())
         return None
     errors: list[str] = []
     cos_not_found = False
@@ -83,8 +84,10 @@ def _fetch(url: str = "", timeout: int = 20, attempts: int = 3) -> dict | None:
     if cos_not_found:
         _log_inbox.info("待办文件在腾讯云 COS 不存在（HTTP 404），跳过重试")
         return None
+    from ark_relay.features import errwatch  # noqa: PLC0415
     _log_inbox.warning("待办文件连不上腾讯云存储（试了 %d 轮）\n原因：%s",
-                       rounds, "；".join(errors[-3:]) or "无详情")
+                       rounds, "；".join(errors[-3:]) or "无详情",
+                       extra=errwatch.no_hold())
     return None
 
 
@@ -101,7 +104,8 @@ def _cos_client():
     try:
         return selfupdate._cos()
     except Exception:  # noqa: BLE001 - COS 初始化失败不应抛炸外层
-        _log_inbox.warning("待办文件：腾讯云存储初始化失败，本次跳过拉取", exc_info=True)
+        from ark_relay.features import errwatch  # noqa: PLC0415
+        _log_inbox.warning("待办文件：腾讯云存储初始化失败，本次跳过拉取", exc_info=True, extra=errwatch.no_hold())
         return None
 
 
@@ -130,21 +134,22 @@ def _fetch_cos_once(cos, timeout: int = 20,
             errors.append(f"{COS_DOOR}: {exc}")
         return None
     except Exception as exc:  # noqa: BLE001 - 签名等意外错误回报而不崩溃
-        _log_inbox.debug("待办文件向腾讯云存储发请求失败：%s", exc)
-        _log_inbox.warning("待办文件向腾讯云存储发请求失败", exc_info=True)
+        _log_inbox.info("待办文件向腾讯云存储发请求失败", exc_info=True)
         if errors is not None:
             errors.append(f"{COS_DOOR}: {exc}")
         return None
     try:
         data = json.loads(raw)
     except json.JSONDecodeError as exc:
+        from ark_relay.features import errwatch  # noqa: PLC0415
         _log_inbox.debug("腾讯云存储上的待办文件内容损坏：%s", exc)
-        _log_inbox.warning("腾讯云存储上的待办文件内容损坏，解析不出来", exc_info=True)
+        _log_inbox.warning("腾讯云存储上的待办文件内容损坏，解析不出来", exc_info=True, extra=errwatch.no_hold())
         if errors is not None:
             errors.append(f"{COS_DOOR}: 内容损坏（{exc}）")
         return None
     if not isinstance(data, dict):
-        _log_inbox.warning("腾讯云存储上的待办文件顶层不是对象，已忽略")
+        from ark_relay.features import errwatch  # noqa: PLC0415
+        _log_inbox.warning("腾讯云存储上的待办文件顶层不是对象，已忽略", extra=errwatch.no_hold())
         if errors is not None:
             errors.append(f"{COS_DOOR}: 顶层不是对象")
         return None
@@ -169,8 +174,9 @@ class Inbox:
         try:
             return int(str(raw or 0).strip() or 0)
         except (TypeError, ValueError):
+            from ark_relay.features import errwatch  # noqa: PLC0415
             _log_inbox.debug("状态库待办版本号格式不对：%r", raw)
-            _log_inbox.warning("状态库里记录的待办版本号格式不对，按 0 处理")
+            _log_inbox.warning("状态库里记录的待办版本号格式不对，按 0 处理", extra=errwatch.no_hold())
             return 0
 
     @property
@@ -178,7 +184,8 @@ class Inbox:
         try:
             return self._read_applied_version()
         except (StateCorruptError, OSError):
-            _log_inbox.warning("读不出已执行的待办版本号，本次按 0 返回", exc_info=True)
+            from ark_relay.features import errwatch  # noqa: PLC0415
+            _log_inbox.warning("读不出已执行的待办版本号，本次按 0 返回", exc_info=True, extra=errwatch.no_hold())
             return 0
 
     def _remember(self, version: int) -> bool:
@@ -205,7 +212,8 @@ class Inbox:
         try:
             version = int(data.get("version") or 0)
         except (TypeError, ValueError):
-            _log_inbox.warning("待办文件的版本号不是整数，忽略")
+            from ark_relay.features import errwatch  # noqa: PLC0415
+            _log_inbox.warning("待办文件的版本号不是整数，忽略", extra=errwatch.no_hold())
             return have, []
 
         if version <= have:
@@ -214,7 +222,8 @@ class Inbox:
         note = str(data.get("note") or "").strip()
         commands = data.get("commands")
         if not isinstance(commands, list):
-            _log_inbox.warning("待办文件 v%s 缺少指令列表，忽略", version)
+            from ark_relay.features import errwatch  # noqa: PLC0415
+            _log_inbox.warning("待办文件 v%s 缺少指令列表，忽略", version, extra=errwatch.no_hold())
             return have, []
 
         name = str(data.get("name") or "").strip()
@@ -245,8 +254,9 @@ class Inbox:
 
         for idx, cmd in enumerate(commands, 1):
             if not isinstance(cmd, dict):
+                from ark_relay.features import errwatch  # noqa: PLC0415
                 _log_inbox.debug("待办第 %d 条格式不是字典（%s）", idx, type(cmd).__name__)
-                _log_inbox.warning("待办第 %d 条格式不对，已跳过", idx)
+                _log_inbox.warning("待办第 %d 条格式不对，已跳过", idx, extra=errwatch.no_hold())
                 out.append(f"✗ 待办第 {idx} 条格式不是字典，已跳过")
                 continue
             act = cmd.get("action")

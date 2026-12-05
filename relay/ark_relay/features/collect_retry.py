@@ -323,14 +323,14 @@ def _prune_unreadable_backups(parent: Path) -> None:
         items = sorted(parent.glob("failures.unreadable-*.json"), key=lambda p: p.name)
     except OSError:
         log.debug("自动采集补跑：扫描 failures.unreadable-*.json 失败（%s）", parent, exc_info=True)
-        log.warning("自动采集补跑：扫描旧损坏备份失败", exc_info=True)
+        log.info("自动采集补跑：扫描旧损坏备份失败", exc_info=True)
         return
     for old in items[:-_MAX_UNREADABLE_BACKUPS]:
         try:
             old.unlink(missing_ok=True)
         except OSError:
             log.debug("自动采集补跑：清理旧损坏备份 %s 失败", old.name, exc_info=True)
-            log.warning("自动采集补跑：清理旧损坏备份失败", exc_info=True)
+            log.info("自动采集补跑：清理旧损坏备份失败", exc_info=True)
 
 
 def record_failures(store: Path, day: str, routes: list[str]) -> dict[str, list[str]]:
@@ -408,7 +408,7 @@ def mxu_port(maaend_dir: Path, default: int = 12701) -> int:
         return default
     except OSError:
         log.debug("自动采集补跑：读取 %s 探测 MXU 端口失败，暂用默认端口 %d", p, default, exc_info=True)
-        log.warning("自动采集补跑：读取 MXU 日志探测端口失败，暂用默认端口 %d", default, exc_info=True)
+        log.info("自动采集补跑：读取 MXU 日志探测端口失败，暂用默认端口 %d", default, exc_info=True)
         return default
     port = default
     for line in lines:
@@ -484,7 +484,7 @@ def _latest_logged_override(debug: Path) -> list[dict] | None:
         candidates = list(debug.glob("20??-??-??-*.log"))
     except OSError:
         log.debug("自动采集补跑：扫描 MXU 日志目录 %s 失败", debug, exc_info=True)
-        log.warning("自动采集补跑：扫描 MXU 日志目录失败", exc_info=True)
+        log.info("自动采集补跑：扫描 MXU 日志目录失败", exc_info=True)
         return None
     dated: list[tuple[float, Path]] = []
     for p in candidates:
@@ -494,7 +494,7 @@ def _latest_logged_override(debug: Path) -> list[dict] | None:
             continue
         except OSError:
             log.debug("自动采集补跑：读取 MXU 日志时间失败（%s）", p, exc_info=True)
-            log.warning("自动采集补跑：读取 MXU 日志时间失败", exc_info=True)
+            log.info("自动采集补跑：读取 MXU 日志时间失败", exc_info=True)
             continue
     dated.sort()
     for _, p in reversed(dated):
@@ -504,7 +504,7 @@ def _latest_logged_override(debug: Path) -> list[dict] | None:
             continue
         except OSError:
             log.debug("自动采集补跑：读取 MXU 日志失败（%s）", p, exc_info=True)
-            log.warning("自动采集补跑：读取 MXU 日志内容失败", exc_info=True)
+            log.info("自动采集补跑：读取 MXU 日志内容失败", exc_info=True)
             continue
         if parts := logged_override(text):
             return parts
@@ -654,7 +654,7 @@ def _bring_up_and_run_inner(maaend_dir: Path, debug: Path, routes: list[str], ov
             try:
                 api(f"/maa/instances/{inst}/tasks/stop", {})
             except (urllib.error.URLError, OSError):
-                log.warning("自动采集补跑：任务超时后请求 MXU 停止失败", exc_info=True)
+                log.info("自动采集补跑：任务超时后请求 MXU 停止失败", exc_info=True)
         return finished
     since = time.strftime(STAMP_FMT)
     done = _run(override)
@@ -701,7 +701,7 @@ def _maafw_text(debug: Path) -> str:
         found = [*debug.glob("maafw*.log"), *debug.glob("maafw.bak.*.log.gz")]
     except OSError:
         log.debug("自动采集补跑：扫描 maafw 日志目录 %s 失败", debug, exc_info=True)
-        log.warning("自动采集补跑：扫描 MaaEnd 日志目录失败", exc_info=True)
+        log.info("自动采集补跑：扫描 MaaEnd 日志目录失败", exc_info=True)
         return ""
     for p in found:
         stem = p.name[:-3] if p.suffix == ".gz" else p.name
@@ -715,7 +715,7 @@ def _maafw_text(debug: Path) -> str:
             continue
         except OSError:
             log.debug("自动采集补跑：读取 maafw 日志时间失败（%s）", p, exc_info=True)
-            log.warning("自动采集补跑：读取 MaaEnd 日志时间失败", exc_info=True)
+            log.info("自动采集补跑：读取 MaaEnd 日志时间失败", exc_info=True)
             continue
     text = ""
     for _, p in sorted(cands)[-2:]:
@@ -727,7 +727,7 @@ def _maafw_text(debug: Path) -> str:
                 text += p.read_text(encoding="utf-8", errors="replace")
         except (OSError, EOFError, zlib.error):
             log.debug("自动采集补跑：读取 maafw 日志内容失败（%s）", p, exc_info=True)
-            log.warning("自动采集补跑：读取 MaaEnd 日志内容失败", exc_info=True)
+            log.info("自动采集补跑：读取 MaaEnd 日志内容失败", exc_info=True)
             continue
     return text
 
@@ -737,7 +737,7 @@ def _stop_agents(inst: str) -> None:
         api(f"/maa/instances/{inst}/agent/stop", {})
     except (urllib.error.URLError, OSError):
         log.debug("自动采集补跑：请求停止 MaaEnd 代理失败（inst=%s）", inst, exc_info=True)
-        log.warning("自动采集补跑：请求停止 MaaEnd 代理失败", exc_info=True)
+        log.info("自动采集补跑：请求停止 MaaEnd 代理失败", exc_info=True)
 
 
 def _close_game(inst: str, override: dict, state, maaend_dir: Path) -> str:
@@ -766,7 +766,7 @@ def _close_game(inst: str, override: dict, state, maaend_dir: Path) -> str:
         try:
             api(f"/maa/instances/{inst}/tasks/stop", {})
         except (urllib.error.URLError, OSError):
-            log.warning("自动采集补跑：关游戏超时后请求停止任务失败", exc_info=True)
+            log.info("自动采集补跑：关游戏超时后请求停止任务失败", exc_info=True)
         return f"MaaEnd 关游戏 {CLOSE_TIMEOUT_S} 秒没做完"
     return ""
 
@@ -788,7 +788,7 @@ def _not_restored(note: str, why: str, evidence: "dict | None") -> str:
     fullscreen back at its end (Game.RestoreDisplayType, efstart_setup). The note reaches
     the group with the retry's alarm; when every route passed there is none, and maybe_run
     says it on its own (evidence["not_restored"])."""
-    log.warning("自动采集补跑：游戏开成窗口后没改回全屏（%s）", why)
+    log.info("自动采集补跑：游戏开成窗口后没改回全屏（%s）", why)
     if evidence is not None:
         evidence["not_restored"] = why
     tail = f"游戏开成窗口后没改回全屏（{why}），下次调度程序跑完终末地会改回"
@@ -967,8 +967,9 @@ def _locale(maaend_dir: Path) -> dict:
     except FileNotFoundError:
         return {}
     except (OSError, ValueError):
+        from ark_relay.features import errwatch  # noqa: PLC0415
         log.debug("自动采集补跑：读取语言文件 %s 失败", p, exc_info=True)
-        log.warning("自动采集补跑：读取语言对照文件失败", exc_info=True)
+        log.warning("自动采集补跑：读取语言对照文件失败", exc_info=True, extra=errwatch.no_hold())
         return {}
 
 

@@ -89,8 +89,9 @@ def update_hint(now: datetime | None = None, fetch=None, strict: bool = False) -
             except (TypeError, ValueError):
                 ts_val = 0
             if ts_val <= 0:
+                from ark_relay.features import errwatch  # noqa: PLC0415
                 log.debug("终末地版本更新公告「%s」缺少有效 startAt（%r），跳过", head, raw_ts)
-                log.warning("终末地版本更新公告「%s」缺少有效 startAt，已跳过", head)
+                log.warning("终末地版本更新公告「%s」缺少有效 startAt，已跳过", head, extra=errwatch.no_hold())
                 continue
             at = datetime.fromtimestamp(ts_val, tz=SERVER_TZ)
             if at.date() != now.date():
@@ -104,7 +105,8 @@ def update_hint(now: datetime | None = None, fetch=None, strict: bool = False) -
         if strict:
             raise
         log.debug("终末地官方公告更新提示读取失败（%s: %s）", type(exc).__name__, exc)
-        log.warning("终末地官方公告更新提示读取失败", exc_info=True)
+        from ark_relay.features import errwatch  # noqa: PLC0415
+        log.warning("终末地官方公告更新提示读取失败", exc_info=True, extra=errwatch.no_hold())
         return ""
     return ""
 

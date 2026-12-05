@@ -107,7 +107,7 @@ class Tail:
                 pass
             except OSError:
                 log.debug("初始化读取调度程序日志大小失败（%s）", path, exc_info=True)
-                log.warning("初始化读取调度程序日志大小失败", exc_info=True)
+                log.info("初始化读取调度程序日志大小失败", exc_info=True)
 
     def read(self) -> list[str]:
         try:
@@ -118,7 +118,7 @@ class Tail:
             if not self._read_err_warned:
                 self._read_err_warned = True
                 log.debug("读取调度程序日志状态失败（%s）", self.path, exc_info=True)
-                log.warning("读取调度程序日志状态失败，终末地亮屏监测暂时失明", exc_info=True)
+                log.info("读取调度程序日志状态失败，终末地亮屏监测暂时失明", exc_info=True)
             return []
         if size < self._offset:
             self._offset, self._tail = 0, ""
@@ -132,7 +132,7 @@ class Tail:
             if not self._read_err_warned:
                 self._read_err_warned = True
                 log.debug("读取调度程序日志内容失败（%s）", self.path, exc_info=True)
-                log.warning("读取调度程序日志内容失败，终末地亮屏监测暂时失明", exc_info=True)
+                log.info("读取调度程序日志内容失败，终末地亮屏监测暂时失明", exc_info=True)
             return []
         self._read_err_warned = False
         if not data:
@@ -263,7 +263,7 @@ def start(cfg) -> bool:
     watching = watch.start(debug, changed)
     if not watching:
         log.debug("挂不上调度程序 debug 目录变更通知（%s），退回每 %.0f 秒检查一次", debug, POLL_SECONDS)
-        log.warning("挂不上调度程序日志目录变更通知，终末地亮屏监测退回每 %.0f 秒检查一次", POLL_SECONDS)
+        log.info("挂不上调度程序日志目录变更通知，终末地亮屏监测退回每 %.0f 秒检查一次", POLL_SECONDS)
 
     def _wake_locked() -> bool:
         with acquire_desktop_lock(timeout=30.0):

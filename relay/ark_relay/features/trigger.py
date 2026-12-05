@@ -74,7 +74,7 @@ def _when(s: str) -> datetime | None:
     try:
         return datetime.fromisoformat(s).replace(tzinfo=SERVER_TZ)
     except ValueError:
-        log.warning("解析 AUTO-MAS 调度日志时间戳失败：%r", s)
+        log.info("解析 AUTO-MAS 调度日志时间戳失败：%r", s)
         return None
 
 
@@ -132,7 +132,7 @@ def _log_files(automas_dir, now_wall: float | None = None) -> list[Path]:
             continue
         except OSError as exc:
             log.debug("读取轮转调度日志文件属性失败（%s）：%s", p.name, exc)
-            log.warning("读取历史调度日志属性失败，已跳过该文件", exc_info=True)
+            log.info("读取历史调度日志属性失败，已跳过该文件", exc_info=True)
             continue
         # 只认普通文件：忽略恰好叫 app.log.99 这类名字的子目录，免得挤占 ROTATED_MAX_FILES 名额。
         if not stat.S_ISREG(st.st_mode):
@@ -154,7 +154,7 @@ def _read_tail(path: Path, limit: int) -> str | None:
         return None
     except OSError as exc:
         log.debug("读取轮转调度日志 %s 失败：%s", path.name, exc)
-        log.warning("读取历史调度日志失败，已跳过该文件", exc_info=True)
+        log.info("读取历史调度日志失败，已跳过该文件", exc_info=True)
         return None
     text = raw.decode("utf-8", errors="replace")
     if size > limit:

@@ -170,7 +170,7 @@ def _read_note(path: Path) -> "dict | None":
         return None
     except (OSError, ValueError) as exc:
         log.debug("读取更新通知文件 %s 失败（%s: %s）", path, type(exc).__name__, exc)
-        log.warning("读取更新通知文件失败", exc_info=True)
+        log.info("读取更新通知文件失败", exc_info=True)
         return None
     return note if isinstance(note, dict) else None
 
@@ -223,7 +223,7 @@ def _dotenv_value(env_file: Path, key: str) -> str:
         return ""
     except OSError as exc:
         log.debug("读取 %s 失败（%s: %s），退回默认状态目录", env_file, type(exc).__name__, exc)
-        log.warning("读取环境配置文件失败，退回默认状态目录", exc_info=True)
+        log.info("读取环境配置文件失败，退回默认状态目录", exc_info=True)
         return ""
     # 保持纯标准库独立：不导入 ark_relay.__main__（避免 pkg_deploy 在 os.replace(.incoming -> <ver>)
     # 前提前缓存 .incoming 下的 ark_relay.* 模块，且 launch.py 无需拉起整个中继包）。
@@ -306,7 +306,7 @@ def _drop(folder: Path) -> None:
         pass
     except OSError as exc:
         log.debug("清理旧版本目录 %s 失败（%s: %s）", folder, type(exc).__name__, exc)
-        log.warning("清理旧版本目录失败", exc_info=True)
+        log.info("清理旧版本目录失败", exc_info=True)
 
 
 def _drop_stale_packages(code: Path) -> list[str]:

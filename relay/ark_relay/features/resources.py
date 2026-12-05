@@ -58,7 +58,7 @@ def _probe_stamina(skland, cred, sk: dict) -> bool:
                 p["错误"] = f"森空岛的终末地详情里没有 detail.dungeon（有：{sorted(card)[:8] if isinstance(card, dict) else card}）"
         except Exception as exc:  # noqa: BLE001 - the check says it; the tile reads on its own
             p["错误"] = f"{type(exc).__name__}: {exc}"[:160]
-            log.warning("终末地体力没读到：%s", p["错误"])
+            log.info("终末地体力没读到：%s", p["错误"])
             if "401" in str(exc) or "403" in str(exc):
                 auth_bad = True
     _probe["p"] = p     # one store: probe() sees the old result or the new one, never a mix
@@ -97,7 +97,7 @@ def skland_session(cfg) -> dict:
                     if ak_uid:
                         sk["uid"] = str(ak_uid)
                 except Exception as exc:  # noqa: BLE001
-                    log.warning("明日方舟绑定角色没读到：%s", exc)
+                    log.info("明日方舟绑定角色没读到：%s", exc)
                 # Endfield wants roles[].roleId / serverId - uid + channelMasterId only earn a 403
                 try:
                     sk["efRole"], sk["efServer"] = skland.endfield_role(cred)
@@ -105,10 +105,12 @@ def skland_session(cfg) -> dict:
                     from ark_relay.features import errwatch  # noqa: PLC0415
                     from ark_relay.core import texts  # noqa: PLC0415
                     log.warning("终末地角色不止一个，没有读：%s", exc,
-                                extra=errwatch.alarm(texts.SKLAND_MULTI_ROLE,
-                                                     texts.skland_multi_role_body([r for r, _ in exc.roles])))
+                                extra={**errwatch.alarm(texts.SKLAND_MULTI_ROLE,
+                                                        texts.skland_multi_role_body([r for r, _ in exc.roles])),
+                                       **errwatch.no_hold()})
                 except Exception as exc:  # noqa: BLE001 - the tile says so, and the group hears it
-                    log.warning("终末地角色没找到：%s", exc)
+                    from ark_relay.features import errwatch  # noqa: PLC0415
+                    log.warning("终末地角色没找到：%s", exc, extra=errwatch.no_hold())
                     _session["ef_retry_at"] = now_m + EF_ROLE_RETRY_S
                 if _probe_stamina(skland, cred, sk):
                     _session["sk"] = sk
@@ -125,7 +127,8 @@ def skland_session(cfg) -> dict:
             _probe["p"] = {}
             msg = f"{type(exc).__name__}: {exc}"[:120]
             if _session.get("failed") != msg:
-                log.warning("森空岛会话给不了手机页：%s", msg)
+                from ark_relay.features import errwatch  # noqa: PLC0415
+                log.warning("森空岛会话给不了手机页：%s", msg, extra=errwatch.no_hold())
             _session["failed"] = msg
             return {"错误": msg}
 

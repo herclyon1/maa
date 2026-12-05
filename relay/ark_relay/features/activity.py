@@ -65,12 +65,15 @@ def read(state_dir, day: str) -> dict:
     if corrupt:
         # 坏文件不能卡住关机和日报：挪开当作没有记录，隔离不了也照样放行；
         # 这一天的晚班补记录丢了（补没补、报没报都不知道），所以是 WARNING（群里知道）。
+        from ark_relay.features import errwatch  # noqa: PLC0415
         moved = quarantine_corrupt_file(f)
         if moved is not None:
             log.debug("鸣潮活跃晚班补记录（%s）损坏，已隔离到 %s", day, moved.name)
-            log.warning("鸣潮活跃晚班补记录（%s）损坏，已移走隔离并按没有记录处理（这天的晚班补将跳过且不再补报）", day)
+            log.warning("鸣潮活跃晚班补记录（%s）损坏，已移走隔离并按没有记录处理（这天的晚班补将跳过且不再补报）", day,
+                        extra=errwatch.no_hold())
         else:
-            log.warning("鸣潮活跃晚班补记录（%s）损坏且挪不开，按没有记录处理（这天的晚班补将跳过且不再补报）", day)
+            log.warning("鸣潮活跃晚班补记录（%s）损坏且挪不开，按没有记录处理（这天的晚班补将跳过且不再补报）", day,
+                        extra=errwatch.no_hold())
         return {}
     return rec if isinstance(rec, dict) else {}
 

@@ -48,6 +48,7 @@ class _FakeNotifier:
         self.fail_group = fail_group
         self.group_msgs: list[tuple[str, str]] = []
         self.sent_msgs: list[tuple[str, str]] = []
+        self.sent_alerts: list[bool] = []
 
     def send_group(self, title: str, body: str) -> list[str]:
         if self.fail_group:
@@ -57,6 +58,7 @@ class _FakeNotifier:
 
     def send(self, title: str, body: str, **_kw) -> list[str]:
         self.sent_msgs.append((title, body))
+        self.sent_alerts.append(bool(_kw.get("alert", False)))
         return []
 
 
@@ -1196,7 +1198,9 @@ def _part_expired_stage_fallback_and_restore_1203():
         check("fallback_expired_stage succeeds and updates all fields",
               (ok, user_state["Stage"]["Stage"], user_state["Stage"]["MedicineNumb"], user_state["Stage"]["Stage_1"]),
               (True, "1-7", 0, "-"))
-        check("info notification sent once", [t for t, _b in notifier.sent_msgs], ["🔁 活动结束已切回 1-7"])
+        check("info notification sent once (alert=False)",
+              ([(t, a) for (t, _b), a in zip(notifier.sent_msgs, notifier.sent_alerts)]),
+              [("🔁 活动结束已切回 1-7", False)])
         check("subsequent call is no-op once reverted to 1-7",
               ak_activity.fallback_expired_stage(eng.cfg, notifier, now=t_after), (False, ""))
 

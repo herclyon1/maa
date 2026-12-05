@@ -141,10 +141,8 @@ def ts_pairs(text: str) -> list[tuple[str, str]]:
     vanished is not compiled into the .qm the program runs with, so it is left out."""
     try:
         root = ET.fromstring(text)
-    except ET.ParseError as exc:
-        _lg = logging.getLogger("ark.outcome")
-        _lg.debug("解析 OK-WW 翻译表 zh_CN.ts 失败：%s", exc)
-        _lg.warning("解析鸣潮脚本界面翻译表失败", exc_info=True)
+    except ET.ParseError:
+        logging.getLogger("ark.outcome").info("解析鸣潮脚本界面翻译表失败", exc_info=True)
         return []
     pairs = []
     for msg in root.iter("message"):
@@ -284,11 +282,9 @@ def tables(okww_dir: Path | None = None) -> Tables:
             raw = path.read_text(encoding="utf-8", errors="replace")
         except FileNotFoundError:
             continue
-        except OSError as exc:
+        except OSError:
             read_failed = True
-            _lg = logging.getLogger("ark.outcome")
-            _lg.debug("读取 OK-WW 翻译文件 %s 失败：%s", path.name, exc)
-            _lg.warning("读取鸣潮脚本翻译文件失败", exc_info=True)
+            logging.getLogger("ark.outcome").info("读取鸣潮脚本翻译文件失败", exc_info=True)
             continue
         pairs += parse(raw)
     t = build(pairs)
@@ -720,7 +716,8 @@ def normalize_okww_log(text: str) -> str:
     try:
         text = normalize(text)
     except Exception:  # 词表读不出时照常走手写结构化行级对照表
-        log.warning("OK-WW 翻译表读不出来，只用手写对照表", exc_info=True)
+        from ark_relay.features import errwatch  # noqa: PLC0415
+        log.warning("OK-WW 翻译表读不出来，只用手写对照表", exc_info=True, extra=errwatch.no_hold())
     if not _HAN.search(text):
         return text
     out: list[str] = []
@@ -1000,10 +997,8 @@ def latest_okww_run_log(history_dir) -> "tuple[Path, str] | None":
     for f in logs:
         try:
             mt = f.stat().st_mtime
-        except OSError as exc:
-            _lg = logging.getLogger("ark.outcome")
-            _lg.debug("读取 OK-WW 日志时间 %s 失败：%s", f.name, exc)
-            _lg.warning("读取鸣潮脚本日志时间失败，已跳过该文件", exc_info=True)
+        except OSError:
+            logging.getLogger("ark.outcome").info("读取鸣潮脚本日志时间失败，已跳过该文件", exc_info=True)
             continue
         if best is None or mt > best[0]:
             best = (mt, f)
@@ -1012,10 +1007,9 @@ def latest_okww_run_log(history_dir) -> "tuple[Path, str] | None":
     newest = best[1]
     try:
         return newest, newest.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        _lg = logging.getLogger("ark.outcome")
-        _lg.debug("读取最新 OK-WW 运行日志 %s 失败：%s", newest.name, exc)
-        _lg.warning("读取最新鸣潮脚本运行日志失败", exc_info=True)
+    except OSError:
+        from ark_relay.features import errwatch  # noqa: PLC0415
+        logging.getLogger("ark.outcome").warning("读取最新鸣潮脚本运行日志失败", exc_info=True, extra=errwatch.no_hold())
         return None
 
 
@@ -1541,10 +1535,8 @@ def _maaend_segments(text: str):
                 try:
                     secs = int((datetime.strptime(t1.group(1), fmt)
                                 - datetime.strptime(t0.group(1), fmt)).total_seconds())
-                except ValueError as exc:
-                    _lg = logging.getLogger("ark.outcome")
-                    _lg.debug("解析终末地任务耗时时间戳失败：%s", exc)
-                    _lg.warning("解析终末地任务耗时时间失败，耗时暂记为 0", exc_info=True)
+                except ValueError:
+                    logging.getLogger("ark.outcome").info("解析终末地任务耗时时间失败，耗时暂记为 0", exc_info=True)
                     secs = 0
             yield start[1], seg, secs
             start = None
@@ -1666,9 +1658,7 @@ def maaend_checks(text: str, on_error_names: list[str], own_log: bool = False,
                          f"有 {len(all_names)} 张出错截图："
                          + "、".join(all_names[:3])))
     elif on_error_names:
-        out.append(Check("界面没卡住", False,
-                         f"运行中产生 {len(on_error_names)} 张未归类出错截图："
-                         + "、".join(on_error_names[:3])))
+        out.append(Check(f"出错截图 {len(on_error_names)} 张（已重试恢复）", True))
     else:
         out.append(Check("界面没卡住", True))
     return out

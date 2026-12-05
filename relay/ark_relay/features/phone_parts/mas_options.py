@@ -147,7 +147,7 @@ class _PydanticModelIndex:
             tree = ast.parse(text)
         except SyntaxError as exc:
             log.debug("解析 AUTO-MAS 配置模型文件 %s 语法失败：%s", fname or f"#{idx}", exc)
-            log.warning("解析调度程序设置说明文件失败，已跳过该文件", exc_info=True)
+            log.info("解析调度程序设置说明文件失败，已跳过该文件", exc_info=True)
             self.file_classes.append({})
             return
         local_cls: dict[str, ast.ClassDef] = {}
@@ -270,7 +270,7 @@ def _mas_labels(automas_dir) -> dict:
         return out
     model_files, found_dir = _mas_model_files(automas_dir)
     if not found_dir:
-        log.warning("找不到调度程序的设置说明目录，手机上只能显示英文选项名")
+        log.info("找不到调度程序的设置说明目录，手机上只能显示英文选项名")
         return out
     texts: list[str] = []
     names: list[str] = []
@@ -280,7 +280,7 @@ def _mas_labels(automas_dir) -> dict:
             names.append(f.name)
         except OSError:
             log.debug("读取 AUTO-MAS 配置模型文件失败：%s", f)
-            log.warning("读取调度程序设置说明文件失败，已跳过该文件", exc_info=True)
+            log.info("读取调度程序设置说明文件失败，已跳过该文件", exc_info=True)
             continue
     for game, items in _pydantic_labels(texts, names=names).items():
         if items:

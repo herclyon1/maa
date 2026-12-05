@@ -104,7 +104,7 @@ class OrderLedger:
             return dict(self.entries)
         if not isinstance(raw_order, dict):
             log.debug("手机指令新旧顺序账本格式不是字典（%s）", type(raw_order).__name__)
-            log.warning("手机指令新旧顺序账本格式不对，已忽略")
+            log.info("手机指令新旧顺序账本格式不对，已忽略")
             return dict(self.entries)
         dropped = 0
         for rk, rv in raw_order.items():
@@ -116,7 +116,8 @@ class OrderLedger:
             if prev is None or rv > prev:
                 self.entries[dk] = rv
         if dropped:
-            log.warning("读取手机指令新旧顺序账本时丢弃了 %d 条损坏或异常时间记录", dropped)
+            from ark_relay.features import errwatch  # noqa: PLC0415
+            log.warning("读取手机指令新旧顺序账本时丢弃了 %d 条损坏或异常时间记录", dropped, extra=errwatch.no_hold())
         return dict(self.entries)
 
     def merge_snapshot(
@@ -134,7 +135,7 @@ class OrderLedger:
         dropped = 0
         if cur is not None and not isinstance(cur, dict):
             log.debug("合并手机指令新旧顺序账本时磁盘旧账格式不是字典（%s）", type(cur).__name__)
-            log.warning("合并手机指令新旧顺序账本时磁盘旧账格式不对，已忽略")
+            log.info("合并手机指令新旧顺序账本时磁盘旧账格式不对，已忽略")
         elif isinstance(cur, dict):
             for rk, rv in cur.items():
                 if self.decode_key(rk) is not None and self.is_valid_ts(rv, cur_ms):
@@ -151,7 +152,8 @@ class OrderLedger:
             if prev is None or dv > prev:
                 merged[ek] = dv
         if dropped:
-            log.warning("合并手机指令新旧顺序账本时丢弃了 %d 条损坏或异常时间记录", dropped)
+            from ark_relay.features import errwatch  # noqa: PLC0415
+            log.warning("合并手机指令新旧顺序账本时丢弃了 %d 条损坏或异常时间记录", dropped, extra=errwatch.no_hold())
         if len(merged) > limit:
             top = sorted(merged.items(), key=lambda kv: kv[1], reverse=True)[:limit]
             merged = dict(top)

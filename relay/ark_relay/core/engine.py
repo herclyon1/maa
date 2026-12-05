@@ -178,7 +178,7 @@ def _automas_snapshot():
                     _SNAP_TIMEOUT["capped_logged"] = True
                     log_capped = True
             if log_capped:
-                log.warning("调度程序运行快照已连续超时超过 %d 秒，改回查程序列表", int(_SNAP_TIMEOUT_CAP_S))
+                log.info("调度程序运行快照已连续超时超过 %d 秒，改回查程序列表", int(_SNAP_TIMEOUT_CAP_S))
         else:
             with _SNAP_TIMEOUT_LOCK:
                 _SNAP_TIMEOUT["since"] = None
@@ -198,7 +198,7 @@ def _automas_snapshot():
             _SNAP_TIMEOUT["garbled_said"] = True
         if first:
             log.debug("AUTO-MAS 运行快照回答读不懂（%s）：%r", type(exc).__name__, raw[:120])
-            log.warning("调度程序运行快照的回答读不懂，改查程序列表", exc_info=True)
+            log.info("调度程序运行快照的回答读不懂，改查程序列表", exc_info=True)
         return None
     with _SNAP_TIMEOUT_LOCK:
         _SNAP_TIMEOUT["garbled_said"] = False
@@ -310,7 +310,7 @@ def _okww_up() -> bool:
         if not _OKWW_NOLOG["unread_said"]:
             _OKWW_NOLOG["unread_said"] = True
             log.debug("OK-WW 日志目录读不了：%s", exc)
-            log.warning("鸣潮脚本在跑，但它的日志目录读不了，先按在忙算", exc_info=True)
+            log.info("鸣潮脚本在跑，但它的日志目录读不了，先按在忙算", exc_info=True)
         return True
     _OKWW_NOLOG["unread_said"] = False
     now = time.time()
@@ -321,7 +321,7 @@ def _okww_up() -> bool:
         if not _OKWW_NOLOG["gone_said"]:
             _OKWW_NOLOG["gone_said"] = True
             log.debug("OK-WW 进程在，但 %d 分钟里日志目录 %s 一个日志都没有", OKWW_QUIET_MIN, logs)
-            log.warning("鸣潮脚本还在，但 %d 分钟里日志目录一个日志都没有，不再按在跑算", OKWW_QUIET_MIN)
+            log.info("鸣潮脚本还在，但 %d 分钟里日志目录一个日志都没有，不再按在跑算", OKWW_QUIET_MIN)
         return False
     _OKWW_NOLOG.update(since=None, gone_said=False)
     return now - max(stamps) < OKWW_QUIET_MIN * 60

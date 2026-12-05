@@ -500,7 +500,7 @@ def _read_file_lines(path: Path, lo: str | None, hi: str | None) -> list[str]:
         return out
     except (OSError, EOFError, zlib.error) as exc:
         log.debug("读取 MaaFW 日志 %s 失败（%s: %s）", path.name, type(exc).__name__, exc)
-        log.warning("读取终末地运行日志失败，已跳过该文件", exc_info=True)
+        log.info("读取终末地运行日志失败，已跳过该文件", exc_info=True)
         return out
     return out
 
@@ -631,7 +631,7 @@ def _tail_lines(path: Path, max_bytes: int = _TAIL_READ_BYTES) -> list[str]:
         return []
     except (OSError, EOFError, zlib.error) as exc:
         log.debug("读取 MaaFW 尾部日志 %s 失败（%s: %s）", path.name, type(exc).__name__, exc)
-        log.warning("读取终末地运行日志尾部失败，已跳过该文件", exc_info=True)
+        log.info("读取终末地运行日志尾部失败，已跳过该文件", exc_info=True)
         return []
 
 

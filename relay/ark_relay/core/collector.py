@@ -275,8 +275,9 @@ def refresh_raw(entry: dict, history_root: Path | None, maaend_dir: Path | None 
         rid_key = str(entry.get("run_id") or "")
         log.debug("refresh_raw 重算运行记录 %s 失败", rid_key or "?", exc_info=True)
         if rid_key not in _refresh_warned:
+            from ark_relay.features import errwatch  # noqa: PLC0415
             _refresh_warned.add(rid_key)
-            log.warning("重算运行记录（%s）没成功，暂沿用旧账本里的数值", rid_key or "没有编号")
+            log.warning("重算运行记录（%s）没成功，暂沿用旧账本里的数值", rid_key or "没有编号", extra=errwatch.no_hold())
         return entry
     raw.update(parsed)
     out = dict(entry)
@@ -311,14 +312,14 @@ def _rejudge(out: dict, raw: dict, log_path: Path, run_id: str) -> None:
         if run_id not in _rejudge_said:
             _rejudge_said.add(run_id)
             log.debug("运行记录 %s 重判失败（%s: %s）", run_id or "没有编号", type(exc).__name__, exc)
-            log.warning("运行记录按现在的规则重判失败，沿用记账时的结论", exc_info=True)
+            log.info("运行记录按现在的规则重判失败，沿用记账时的结论", exc_info=True)
         return
     if judged is None or _is_transitional(judged[1]) or bool(judged[2]) == bool(out.get("ok")):
         return
     _script, _result, ok, failed = judged
     if run_id not in _rejudge_said:
         _rejudge_said.add(run_id)
-        log.warning("运行记录 %s 按现在的规则重判和记账时不一样：记账时%s，现在%s%s",
+        log.info("运行记录 %s 按现在的规则重判和记账时不一样：记账时%s，现在%s%s",
                     run_id or "没有编号", "成功" if out.get("ok") else "失败", "成功" if ok else "失败",
                     "" if ok else f"（{'、'.join(map(str, failed))}）")
     out["ok"], out["failed_tasks"] = bool(ok), ([] if ok else list(failed))
@@ -482,9 +483,11 @@ def _db_rows(history_root: Path) -> list[tuple]:
             con.close()
     except (sqlite3.Error, OSError) as e:
         _db_fail_streak[0] += 1
-        if _db_fail_streak[0] == 1:      # the first failure of a streak: the group hears it
+        if _db_fail_streak[0] == 1:      # the first failure of a streak: the group hears it without locking shutdown
+            from ark_relay.features import errwatch  # noqa: PLC0415
             log.debug("AUTO-MAS 的 history.db 读不了：%s", e)
-            log.warning("调度程序的历史记录库读不了，读回来之前跑完的记录都记不上账，下一轮再读", exc_info=True)
+            log.warning("调度程序的历史记录库读不了，读回来之前跑完的记录都记不上账，下一轮再读",
+                        exc_info=True, extra=errwatch.no_hold())
         return []
     if _db_fail_streak[0]:
         log.info("AUTO-MAS 的 history.db 又读得了（之前连续 %d 次读不了）", _db_fail_streak[0])
@@ -559,8 +562,9 @@ def _record_identity(json_path: Path, history_root: Path):
         if isinstance(exc, OSError) or raw_text.strip():
             log.debug("读取运行记录 %s 失败：%s: %s", p_str, type(exc).__name__, exc)
             if p_str not in _corrupt_warned:
+                from ark_relay.features import errwatch  # noqa: PLC0415
                 _corrupt_warned.add(p_str)
-                log.warning("有一条历史运行记录读不出来，这次记账先跳过")
+                log.warning("有一条历史运行记录读不出来，这次记账先跳过", extra=errwatch.no_hold())
         return None
     _corrupt_warned.discard(p_str)
     if not isinstance(raw, dict):

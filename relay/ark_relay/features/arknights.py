@@ -195,7 +195,7 @@ def ak_news_pages(get, category: str, max_pages: int):
             except ValueError as exc:
                 log.debug("方舟官网列表 %s 第 %d 页跳过时间异常帖子（cid=%s, title=%r）：%s",
                           category, page, it.get("cid"), it.get("title"), exc)
-                log.warning("明日方舟官网公告列表第 %d 页有帖子时间格式不对，已跳过该条", page, exc_info=True)
+                log.info("明日方舟官网公告列表第 %d 页有帖子时间格式不对，已跳过该条", page, exc_info=True)
                 continue
             page_rows.append((str(it.get("cid") or ""), str(it.get("title") or ""), posted))
         yield page_rows
@@ -369,7 +369,7 @@ def arknights_game_bulletins(now: datetime, get=None, limit: int = 3
                 posted = _ak_posted(it.get("updatedAt") or data.get("updatedAt"))
             except ValueError as exc:
                 log.debug("方舟游戏内公告 %s「%s」缺少有效时间，跳过：%s", cid, header, exc)
-                log.warning("明日方舟游戏内公告「%s」缺少有效时间，已跳过", header, exc_info=True)
+                log.info("明日方舟游戏内公告「%s」缺少有效时间，已跳过", header, exc_info=True)
                 continue
         for sec in parse_ak_post(header, _ef_cms_text(body_html), posted):
             if sec.rerun or any(k in sec.name for k in _RERUN + _NOT_DEBUT) or (sec.name, sec.start) in seen:

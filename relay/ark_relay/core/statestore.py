@@ -237,7 +237,8 @@ def append(day: str, heading: str, text: str, *, state_dir=None, now: "datetime 
             fh.write(f"\n## {at} {heading}\n{text}\n")
         return True
     except OSError as exc:
-        _log_techlog.warning("技术日志写不进 %s：%s", day, type(exc).__name__)
+        from ark_relay.features import errwatch  # noqa: PLC0415
+        _log_techlog.warning("技术日志写不进 %s：%s", day, type(exc).__name__, extra=errwatch.no_hold())
         return False
 
 
@@ -682,9 +683,11 @@ def _read_kv(conn: sqlite3.Connection) -> dict:
             data[sec][key] = val
         elif sec not in _STRAY_SECTIONS_SAID:
             _STRAY_SECTIONS_SAID.add(sec)
+            from ark_relay.features import errwatch  # noqa: PLC0415
             log.debug("state.db 里有不认识的分区 %r（例如键 %r）", sec, key)
             log.warning("状态库里有不认识的分区（%s），中继不读它；"
-                        "是新版本写的就先装上新版本，是旧版本留下的就没人用了", sec)
+                        "是新版本写的就先装上新版本，是旧版本留下的就没人用了", sec,
+                        extra=errwatch.no_hold())
     return data
 
 
@@ -731,7 +734,7 @@ class StateStore:
                     log.info("删掉了没写完的状态临时文件: %s", f.name)
             except OSError:
                 log.debug("删不掉没写完的状态临时文件：%s", f.name)
-                log.warning("删不掉没写完的状态临时文件，下次启动再试", exc_info=True)
+                log.info("删不掉没写完的状态临时文件，下次启动再试", exc_info=True)
 
     # ---------- 底层文件状态与损坏保护 ----------
 
@@ -1119,8 +1122,8 @@ def _delete_entry(path: Path) -> bool:
             path.unlink(missing_ok=True)
         return True
     except OSError as exc:
-        log.warning("证据目录轮转删除 %s 失败（%s: %s），跳过继续清理其余项",
-                    path.name, type(exc).__name__, exc)
+        log.info("证据目录轮转删除 %s 失败（%s: %s），跳过继续清理其余项",
+                 path.name, type(exc).__name__, exc)
         return False
 
 
@@ -1153,7 +1156,7 @@ def prune_evidence_dir(
     try:
         children = sorted(root.iterdir(), key=lambda p: p.name)
     except OSError as exc:
-        log.warning("扫描证据目录 %s 失败（%s），本次跳过清理", root, exc)
+        log.info("扫描证据目录 %s 失败（%s），本次跳过清理", root, exc)
         return {"removed": 0, "freed_bytes": 0, "remaining_bytes": 0, "removed_paths": []}
 
     for child in children:

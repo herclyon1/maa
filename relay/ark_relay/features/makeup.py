@@ -995,7 +995,7 @@ def _prepare_maaend(eng, rec, ent: dict, now: datetime) -> tuple[bool, dict]:
         changed, why_not = stash_first(cfg, rec.run_id, now)
         if why_not:
             note = f"背包满了，但{why_not}"
-            log.warning("补跑：终末地背包满了，%s；按原设置跑", why_not)
+            log.info("补跑：终末地背包满了，%s；按原设置跑", why_not)
         else:
             tasks = [_labels(cfg.maaend_dir).get(STASH) or "存放背包", WHOLE_MAAEND]
             log.info("补跑：终末地背包满了，%s", "存放背包暂时开着并排到最前" if changed

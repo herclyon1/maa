@@ -813,7 +813,7 @@ def bundle_for(script: str, cfg, out_dir: Path, window: "tuple[float, float]") -
         except (OSError, ValueError) as exc:
             log.debug("读取 MaaEnd/interface.json 版本失败（%s: %s），证据包暂记为 unknown",
                       type(exc).__name__, exc)
-            log.warning("读取 MaaEnd 版本文件失败，证据包暂记为未知版本", exc_info=True)
+            log.info("读取 MaaEnd 版本文件失败，证据包暂记为未知版本", exc_info=True)
         return bundle_maaend(Path(cfg.maaend_dir), out_dir, version, window)
     if script == "MAA" and cfg.maa_dir:
         return bundle_maa(Path(cfg.maa_dir), out_dir, window)
@@ -1183,8 +1183,7 @@ def _day_tail(src: Path, day_start: datetime, day_end: datetime, max_bytes: int,
     except FileNotFoundError:
         return b"", False
     except OSError as exc:
-        _log_error_evidence.debug("读每日日志 %s 失败（%s: %s）", src, type(exc).__name__, exc)
-        _log_error_evidence.warning("读取每日日志失败，该文件未纳入故障包", exc_info=True)
+        log.info("读取每日日志失败，该文件未纳入故障包", exc_info=True)
         if errors is not None:
             errors.append(f"读 {src.name} 失败: {type(exc).__name__}: {exc}")
         return b"", False
@@ -1367,7 +1366,9 @@ def _run_backfill(cfg, now: datetime) -> None:
     try:
         got = backfill_past_days(cfg, now=now)
     except Exception:  # noqa: BLE001 - belt and braces: a thread must not die without a word
-        _log_error_evidence.warning("前几天的中继日志有没有传到云上，这次没查成，稍后再重试", exc_info=True)
+        from ark_relay.features import errwatch  # noqa: PLC0415
+        _log_error_evidence.warning("前几天的中继日志有没有传到云上，这次没查成，稍后再重试",
+                                    exc_info=True, extra=errwatch.no_hold())
         _mark_retry()
         return
     for day, kind, held, sent in got["sent"]:
@@ -1375,8 +1376,9 @@ def _run_backfill(cfg, now: datetime) -> None:
                  "中继" if kind == "relay" else "调度程序",
                  "没有" if held is None else f"只有 {held} 字节", sent)
     if got["errors"]:
+        from ark_relay.features import errwatch  # noqa: PLC0415
         _log_error_evidence.warning("前几天的日志有 %d 份没补传到云上，稍后再重试：%s",
-                    len(got["errors"]), "；".join(got["errors"])[:300])
+                    len(got["errors"]), "；".join(got["errors"])[:300], extra=errwatch.no_hold())
         _mark_retry()
     else:
         with _backfill_lock:
@@ -1428,6 +1430,6 @@ def _upload_ocr_samples(cfg, up, tmp_dir: Path, day: str) -> None:
     except FileNotFoundError:
         return
     except Exception:  # noqa: BLE001 - samples must never break the evidence upload
-        _log_error_evidence.warning("海报识别结果没传上去", exc_info=True)
+        _log_error_evidence.info("海报识别结果没传上去", exc_info=True)
 
 __all__ = ['Cos', 'LAST_ERRORS', 'LAST_SEEN', 'MAAEND_MAX_IMAGES', 'MAAEND_MAX_VOLUME', 'MAA_PART', 'PINS', 'PIN_URI', 'Pin', 'WINDOW_SLACK', 'WeComBotFiles', 'WeComFiles', 'ZIP_CENTRAL_DIR_FIXED_BYTES', 'ZIP_EOCD_BYTES', 'ZIP_LOCAL_HEADER_OVERHEAD', '_CTX_TS', '_HEADER', '_IMAGE_EXT', '_TEXT_EXT', '_dedup', '_estimate_compressed', '_in_window', '_line_ts', '_measure_compressed', '_volumes', '_walk_sorted', 'bundle_maa', 'bundle_maaend', 'bundle_okww', 'check_sources', 'desktop_shot', 'log', 'maaend_entries', 'pick_uploader', 'pinned_text', 'prune', 'region_text', 'run_window', 'save_and_upload', 'slice_log', 'uploaders']

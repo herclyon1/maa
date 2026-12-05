@@ -308,7 +308,7 @@ def send_state(box, cfg, why: str, log=log) -> "tuple[bool, dict | None, str]":
             from ark_relay.features import macpush  # noqa: PLC0415
             macpush.flush_after_network_ok(cfg)
         except Exception:
-            log.warning("报警直送 Mac 的补交没起来", exc_info=True)
+            log.info("报警直送 Mac 的补交没起来", exc_info=True)
         if why == STOP_WHY:
             try:
                 atomic_write_text(

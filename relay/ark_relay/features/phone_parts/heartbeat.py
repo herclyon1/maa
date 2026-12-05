@@ -137,7 +137,7 @@ class Heartbeat:
                 from ark_relay.features import shutdown  # noqa: PLC0415
                 body["off"] = shutdown.poweroff_note(self.state_dir)
             except Exception:
-                log.warning("下线心跳的关机原因没整理出来", exc_info=True)
+                log.info("下线心跳的关机原因没整理出来", exc_info=True)
         try:
             why = cos_put(self.cos, hb_key(self.topic), json.dumps(body).encode("utf-8"),
                           COS_TIMEOUT, retry=bye)
@@ -150,15 +150,16 @@ class Heartbeat:
                     self._cos_down, self._cos_why = now, why
                 down_since = self._cos_down
                 was_ok = self._cos_ok
-                should_warn = bye or was_ok or (not self._cos_told and now - down_since >= self.COS_OUTAGE_SEC)
-                if should_warn:
+                should_warn = bye or (not self._cos_told and (was_ok or now - down_since >= self.COS_OUTAGE_SEC))
+                if should_warn and not bye:
                     self._cos_told = True
                 self._cos_ok = False
             if bye:
-                log.warning("关机前下线心跳没写到腾讯云存储，手机端要等下次打开才知道已下线\n原因：%s", why)
+                log.info("关机前下线心跳没写到腾讯云存储，手机端要等下次打开才知道已下线\n原因：%s", why)
             elif should_warn:
+                from ark_relay.features import errwatch  # noqa: PLC0415
                 log.warning("心跳没写进腾讯云存储（从 %s 起）：这段时间手机端打开时读到的是上一跳；手机信箱心跳照旧\n原因：%s",
-                            _bj(down_since, "%H:%M:%S"), why)
+                            _bj(down_since, "%H:%M:%S"), why, extra=errwatch.no_hold())
             return False
         with self._lock:
             prev_down = self._cos_down
@@ -202,7 +203,7 @@ class Heartbeat:
                 self._ntfy_ok = False
             if not self.quota.full() and first_fail:
                 log.debug("发心跳到手机信箱没成功：%s", exc)
-                log.warning("发心跳到手机信箱没成功，稍后再试", exc_info=True)
+                log.info("发心跳到手机信箱没成功，稍后再试", exc_info=True)
             else:
                 log.debug("心跳没发出去", exc_info=True)
             return False
@@ -222,7 +223,7 @@ class Heartbeat:
             except Exception as exc:
                 if not self.quota.full():
                     log.debug("关机前下线心跳没发到手机信箱：%s", exc)
-                    log.warning("关机前下线心跳没发到手机信箱", exc_info=True)
+                    log.info("关机前下线心跳没发到手机信箱", exc_info=True)
                 else:
                     log.debug("下线心跳没发出去", exc_info=True)
         self.cos_beat(bye=True)

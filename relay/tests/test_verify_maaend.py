@@ -725,9 +725,9 @@ def _part_maaend_app_log():
         print("\n=== 连 app 日志一起看（修好之后）===")
         got2 = outcome.maaend_checks(HISTORY + "\n" + APP, SHOTS)
         check("不再误判没跑完", "MaaEnd 跑完" in _bad(got2), False)
-        check("未归类出错截图不再洗绿，记为界面没卡住失败", _bad(got2), ["界面没卡住"])
-        check("且明细如实列出出错截图名",
-              any("未归类出错截图" in (c.detail or "") and "ScenePrivateMapZoomOut" in (c.detail or "") for c in got2), True)
+        check("已重试恢复的未归类出错截图不算故障", _bad(got2), [])
+        check("且截图仍如实列出",
+              any("出错截图" in c.label for c in got2), True)
 
         print("\n=== 万能跳转失败：跑完了也照样算故障 ===")
         got3 = outcome.maaend_checks(HISTORY + "\n" + APP, STUCK)

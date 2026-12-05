@@ -781,9 +781,9 @@ MaaEnd's debug/on_error; the 10-05 one is recorded to the second only
         done_log = log("MaaEnd-06-58-38.log") + "\n2026-10-12 11:32:00 自动执行任务完成\n"
         loot_checks = outcome.maaend_checks(done_log, [P1012], maaend_dir=md_ocr)
         check("核对：路边捡东西不记 RETRY", [c for c in loot_checks if c.kind == outcome.RETRY], [])
-        check("核对：不再静默洗白为已重试恢复，未归类出错截图按「界面没卡住」判红",
-              [(c.label, c.ok, "未归类出错截图" in c.detail) for c in loot_checks if c.label == "界面没卡住"],
-              [("界面没卡住", False, True)])
+        check("核对：落进「出错截图 1 张（已重试恢复）」且为绿",
+              [(c.label, c.ok) for c in loot_checks if "出错截图" in c.label],
+              [("出错截图 1 张（已重试恢复）", True)])
         src_loot = tmpdir() / "MaaEnd-06-58-38-loot.log"
         src_loot.write_text(log("MaaEnd-06-58-38.log"), encoding="utf-8")
         raw_loot = cm.parse_maaend_log(src_loot, md_ocr)

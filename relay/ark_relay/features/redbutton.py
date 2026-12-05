@@ -171,14 +171,14 @@ def _estop_kill() -> None:
             ok, why = winproc.terminate_by_name((exe,), tree=True, timeout=float(_ESTOP_KILL_TIMEOUT))
             if not ok:
                 log.debug("红按钮：结束 %s 未完成（%s）", exe, why)
-                log.warning("红按钮：结束「%s」未完成，继续停其余程序", _ESTOP_LABELS.get(exe, "相关程序"))
+                log.info("红按钮：结束「%s」未完成，继续停其余程序", _ESTOP_LABELS.get(exe, "相关程序"))
         except Exception as exc:  # noqa: BLE001
             log.debug("红按钮：结束 %s 出错（%s）", exe, exc)
-            log.warning("红按钮：结束「%s」失败，继续停其余程序", _ESTOP_LABELS.get(exe, "相关程序"), exc_info=True)
+            log.info("红按钮：结束「%s」失败，继续停其余程序", _ESTOP_LABELS.get(exe, "相关程序"), exc_info=True)
     try:
         _okww_quiesce()
     except Exception:
-        log.warning("红按钮：收尾鸣潮脚本没完成，继续复查还在跑的程序", exc_info=True)
+        log.info("红按钮：收尾鸣潮脚本没完成，继续复查还在跑的程序", exc_info=True)
 
 
 # When the red button was pressed. handle._handle reads it back so that the run
@@ -256,7 +256,7 @@ def estop_windows(state_dir=None) -> "list[tuple[datetime, datetime]]":
         try:
             start = datetime.fromisoformat(str(w["start"]))
         except (KeyError, TypeError, ValueError):
-            log.warning("红按钮时间记录里有一条开始时刻解析失败，已跳过")
+            log.info("红按钮时间记录里有一条开始时刻解析失败，已跳过")
             continue
         if start.tzinfo is None:
             start = start.replace(tzinfo=SERVER_TZ)
@@ -267,14 +267,14 @@ def estop_windows(state_dir=None) -> "list[tuple[datetime, datetime]]":
             try:
                 end = datetime.fromisoformat(str(w["end"]))
             except (TypeError, ValueError):
-                log.warning("红按钮时间记录里有一条结束时刻解析失败，按 %d 分钟保守计入急停窗口",
+                log.info("红按钮时间记录里有一条结束时刻解析失败，按 %d 分钟保守计入急停窗口",
                             _UNCLOSED_WINDOW_MINUTES)
                 end = start + timedelta(minutes=_UNCLOSED_WINDOW_MINUTES)
             if end.tzinfo is None:
                 end = end.replace(tzinfo=SERVER_TZ)
         out.append((start, end))
     if unclosed:
-        log.warning("红按钮时间记录里有 %d 条缺少结束时刻，已按 %d 分钟保守计入急停窗口",
+        log.info("红按钮时间记录里有 %d 条缺少结束时刻，已按 %d 分钟保守计入急停窗口",
                     unclosed, _UNCLOSED_WINDOW_MINUTES)
     return out
 

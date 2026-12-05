@@ -201,14 +201,16 @@ def _stored_version(root: Path, key: str, *, strict: bool = False) -> int:
     except (StateCorruptError, OSError):
         if strict:
             raise
+        from ark_relay.features import errwatch  # noqa: PLC0415
         log.debug("读取状态库版本号 versions.%s 失败", key)
-        log.warning("读取状态库里的版本号失败", exc_info=True)
+        log.warning("读取状态库里的版本号失败", exc_info=True, extra=errwatch.no_hold())
         return 0
     try:
         return int(str(raw or 0).strip() or 0)
     except (TypeError, ValueError):
+        from ark_relay.features import errwatch  # noqa: PLC0415
         log.debug("状态库版本号 versions.%s 格式不对（%r）", key, raw)
-        log.warning("状态库里的版本号格式不对，暂按 0 处理")
+        log.warning("状态库里的版本号格式不对，暂按 0 处理", extra=errwatch.no_hold())
         return 0
 
 
@@ -486,7 +488,7 @@ def _clean_stage(stage: Path) -> None:
         shutil.rmtree(stage)
     except OSError:
         log.debug("清理自更新暂存目录 %s 失败", stage.name)
-        log.warning("清理自更新暂存目录失败", exc_info=True)
+        log.info("清理自更新暂存目录失败", exc_info=True)
 
 
 def _write_staged(root: Path, staged: list[tuple[str, Path, bytes]],
@@ -593,7 +595,7 @@ def _clear_pycache(root: Path) -> None:
     try:
         caches = list(root.rglob("__pycache__"))
     except OSError:
-        log.warning("扫描旧编译残留目录失败，跳过清理", exc_info=True)
+        log.info("扫描旧编译残留目录失败，跳过清理", exc_info=True)
         return
     for cache in caches:
         try:

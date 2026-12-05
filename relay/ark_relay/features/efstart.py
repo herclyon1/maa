@@ -486,7 +486,7 @@ def _setup_log(home: Path) -> None:
             atomic_write_bytes(f, f.read_bytes()[-LOG_KEEP // 2:])
     except OSError:
         log.debug("终末地：截断超大日志 %s 失败", f, exc_info=True)
-        log.warning("终末地：截断超大日志失败", exc_info=True)
+        log.info("终末地：截断超大日志失败", exc_info=True)
     root = logging.getLogger()
     for existing in root.handlers:
         if isinstance(existing, logging.FileHandler) and Path(existing.baseFilename).resolve() == f:
@@ -504,7 +504,7 @@ def _drop(f: Path) -> None:
         Path(f).unlink(missing_ok=True)
     except OSError:
         log.debug("终末地：%s 没删掉", f, exc_info=True)
-        log.warning("终末地：清理开游戏助手临时文件失败", exc_info=True)
+        log.info("终末地：清理开游戏助手临时文件失败", exc_info=True)
 
 
 def _read_json(f: Path) -> dict:

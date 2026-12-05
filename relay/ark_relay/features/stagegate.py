@@ -505,7 +505,7 @@ def _live_fallback(why: str) -> None:
     if why not in _live_said:
         _live_said.add(why)
         log.debug("关卡门：调度程序的在线设置读不到：%s", why)
-        log.warning("关卡门：调度程序的在线设置读不到，改按磁盘上的设置判，刚在手机上改的关卡还没写进去时会有延迟")
+        log.info("关卡门：调度程序的在线设置读不到，改按磁盘上的设置判，刚在手机上改的关卡还没写进去时会有延迟")
 
 
 def _live_maa_users(mas_get=None) -> "list[dict] | None":
@@ -515,7 +515,7 @@ def _live_maa_users(mas_get=None) -> "list[dict] | None":
     `_stage_stagegate` runs, while disk `scripts.yaml` can
     still hold the pre-update stage (verify-ledger #179: 08:46:43 logged TL-4 right
     after confirming 1-7). Only queries the live backend on Windows (or when
-    `mas_get` is injected); falling back to the disk files is said (WARNING)."""
+    `mas_get` is injected); falling back to the disk files is said (INFO)."""
     if mas_get is None:
         from ark_relay.core import config  # noqa: PLC0415
         if not config.IS_WINDOWS:

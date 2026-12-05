@@ -490,7 +490,7 @@ def _attach_pinned_backend(
         pool._network_backend = _TrackedSyncBackend()
     elif pin_ip:
         log.debug("国内请求无法绑定指定边缘 IP（%s -> %s）：当前传输层不含直连连接池", pin_host, pin_ip)
-        log.warning("国内请求无法切到指定线路地址，改按默认线路请求")
+        log.info("国内请求无法切到指定线路地址，改按默认线路请求")
 
 
 class _DomesticRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -1486,7 +1486,7 @@ def build(src: RulesSource, pulled_at: str, today: str, char_name: str = "", wea
             if not next_error:
                 next_error = f"{who}：{type(exc).__name__}: {exc}"
                 log.debug("需求表：下一位干员 %s 构建失败（%s: %s）", who, type(exc).__name__, exc)
-                log.warning("需求表：下一位干员 %s 核算失败，主表照常产出", who, exc_info=True)
+                log.info("需求表：下一位干员 %s 核算失败，主表照常产出", who, exc_info=True)
     first = standards[0]
     nxt = next((s for s in standards[1:] if s["role"] == "next"), None)
     return {
@@ -1762,7 +1762,7 @@ def _mark(state_dir, mark: dict) -> None:
     try:
         atomic_write_text(state_dir / MARK, json.dumps(mark, ensure_ascii=False))
     except OSError:
-        log.warning("需求表的当天记号写不进去；这台机器今天照样最多建 %d 次", BUILDS_A_DAY, exc_info=True)
+        log.info("需求表的当天记号写不进去；这台机器今天照样最多建 %d 次", BUILDS_A_DAY, exc_info=True)
 
 
 def _settle(cfg, today: str, at: datetime, ok: bool, what: str, *, skip=False, exc=None) -> None:

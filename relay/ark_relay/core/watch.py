@@ -214,7 +214,7 @@ def _watchdog(path: str, wake: threading.Event, *, stop_event: "threading.Event 
             return p_obs
         except Exception:
             log.debug("父目录监听启动失败：%s", parent_dir)
-            log.warning("上级目录变动通知没挂上，仅保留当前目录通知", exc_info=True)
+            log.info("上级目录变动通知没挂上，仅保留当前目录通知", exc_info=True)
             _close_observer(p_obs, timeout=1.0)
             return None
 
@@ -268,7 +268,7 @@ def _watchdog(path: str, wake: threading.Event, *, stop_event: "threading.Event 
                         rebuilt = _open_observer()
                     except Exception:
                         log.debug("目录监听即时重建失败：%s", abs_target)
-                        log.warning("目录变动通知即时重建失败", exc_info=True)
+                        log.info("目录变动通知即时重建失败", exc_info=True)
                         rebuilt = None
                     if rebuilt is not None:
                         handle.swap_observer(rebuilt, timeout=1.0)
@@ -298,7 +298,7 @@ def _watchdog(path: str, wake: threading.Event, *, stop_event: "threading.Event 
                     rebuilt = _open_observer()
                 except Exception:
                     log.debug("目录监听重试重建失败：%s", abs_target)
-                    log.warning("目录变动通知重试重建失败", exc_info=True)
+                    log.info("目录变动通知重试重建失败", exc_info=True)
                     rebuilt = None
                 if rebuilt is not None:
                     handle.swap_observer(rebuilt, timeout=1.0)
@@ -339,7 +339,7 @@ def start(path, wake: threading.Event, *, stop_event: "threading.Event | None" =
     except ImportError:
         pass
     except Exception:
-        log.warning("目录变动通知组件启动失败，改用系统自带通知", exc_info=True)
+        log.info("目录变动通知组件启动失败，改用系统自带通知", exc_info=True)
     try:
         if config.IS_WINDOWS:
             return _windows(target, wake, stop_event=stop_event)
@@ -449,7 +449,8 @@ def _windows(path: str, wake: threading.Event, *, stop_event: "threading.Event |
                     drop_at = _monotonic()
                 if warned_drop_at != drop_at:
                     warned_drop_at = drop_at
-                    log.warning("目录监听掉了，%.0f 秒后重建；期间靠定时兜底", delay)
+                    from ark_relay.features import errwatch  # noqa: PLC0415
+                    log.warning("目录监听掉了，%.0f 秒后重建；期间靠定时兜底", delay, extra=errwatch.no_hold())
                 else:
                     log.info("目录监听仍未重建，%.0f 秒后再试；期间靠定时兜底", delay)
                 if stop_event is not None:
@@ -604,7 +605,8 @@ def _kqueue(path: str, wake: threading.Event, *, stop_event: "threading.Event | 
                     drop_at = _monotonic()
                 if warned_drop_at != drop_at:
                     warned_drop_at = drop_at
-                    log.warning("目录监听掉了，%.0f 秒后重建；期间靠定时兜底", delay, exc_info=drop_exc)
+                    from ark_relay.features import errwatch  # noqa: PLC0415
+                    log.warning("目录监听掉了，%.0f 秒后重建；期间靠定时兜底", delay, exc_info=drop_exc, extra=errwatch.no_hold())
                 else:
                     log.info("目录监听仍未重建，%.0f 秒后再试；期间靠定时兜底", delay, exc_info=drop_exc)
                 if stop_event is not None:

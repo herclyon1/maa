@@ -344,8 +344,8 @@ def _part_phone_cmd_gate():
     print("\n[开机读信箱积压：关机期间按的红按钮/刷新/租约不执行，其余配置指令照常]")
     _recorded = []
     class _Log:
-        def warning(self, fmt, *a): _recorded.append(fmt % a)
-        def info(self, fmt, *a): pass
+        def warning(self, fmt, *a, **k): _recorded.append(fmt % a)
+        def info(self, fmt, *a, **k): pass
     backlog = [{"action": "estop"}, {"action": "skip_shutdown", "on": True}, {"action": "estop"},
                {"action": "refresh"}, {"action": "watch"}]
     kept = phone_channel.boot_backlog(backlog, _Log())

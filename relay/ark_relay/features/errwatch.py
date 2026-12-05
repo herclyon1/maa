@@ -191,7 +191,7 @@ class AlertLog:
         summary = "；".join(problems)
         if problems and (self._ok[push] or summary != self._last_err[push]):
             _log_alertlog.debug("报警抄到腾讯云 COS 没成（%s）", summary)
-            _log_alertlog.warning("报警同步到腾讯云对象存储失败，下一条报警或下次开机再补")
+            _log_alertlog.warning("报警同步到腾讯云对象存储失败，下一条报警或下次开机再补", extra=no_hold())
         elif not problems and not self._ok[push]:
             _log_alertlog.info("报警抄到腾讯云 COS 又成了")
         self._ok[push] = not problems
@@ -246,7 +246,7 @@ class AlertLog:
                 pass
             except OSError:
                 _log_alertlog.debug("清理旧报警日志 %s 失败", f, exc_info=True)
-                _log_alertlog.warning("清理旧报警日志失败", exc_info=True)
+                _log_alertlog.info("清理旧报警日志失败", exc_info=True)
 
     def flush_async(self) -> "threading.Thread | None":
         """Sync on a thread of its own (never raises into the caller)."""
@@ -293,6 +293,7 @@ ARK = log.name.rsplit(".", 1)[0]
 # 彻底废除旧版自愈压报警分流，任何真实 WARNING/ERROR 一律走企微群报警通道，绝不压出群。
 PUSHED = "ark_group_pushed"     # 调用方已直接推送至企微群，避免重复发群
 ALARM = "ark_alarm"             # 指定推送的 (标题, 正文)，替代通用中继报错模板
+NO_HOLD = "ark_no_alarm_hold"   # 推群告警但可继续跑完当前班次，不触发 12 小时留机锁
 # Threads of the push path; a record logged on one of them is never pushed.
 PUSH_THREAD = "errwatch-push"
 QUEUE_FILE = "errwatch-queue.json"
@@ -403,6 +404,11 @@ def going_down(extra=lambda: False) -> bool:
 def alarm(title: str, body: str) -> dict:
     """`extra=` for a log call whose push needs its own title and body."""
     return {ALARM: (str(title), str(body))}
+
+
+def no_hold() -> dict[str, bool]:
+    """`extra=` for a D210 group-alert WARNING that degrades gracefully without blocking shutdown."""
+    return {NO_HOLD: True}
 
 
 def group_pushed(title: str, errs, notifier=None) -> dict:
@@ -721,7 +727,7 @@ class ErrorKindAlert(logging.Handler):
         stamp = when.strftime("%Y-%m-%d %H:%M:%S")
         sig = record_signature(record)
         item = self._item(record, sig, stamp)
-        self._tls.pending_title = item["title"]
+        self._tls.pending_title = None if getattr(record, NO_HOLD, False) else item["title"]
         with self._cv:
             same = None
             if self._backlog():

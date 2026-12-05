@@ -891,7 +891,7 @@ def _aware(at: datetime, what: str) -> datetime:
         return at
     if what not in _NAIVE_SAID:
         _NAIVE_SAID.add(what)
-        log.warning("%s的时间没带时区，按服务器时区算：%s", what, at.isoformat())
+        log.info("%s的时间没带时区，按服务器时区算：%s", what, at.isoformat())
     return at.replace(tzinfo=SERVER_TZ)
 
 
@@ -914,7 +914,7 @@ def split_test(entries: list[dict], windows: list[dict]) -> tuple[list[dict], li
             if (said := repr(w)[:200]) not in _BAD_WINDOW_SAID:
                 _BAD_WINDOW_SAID.add(said)
                 log.debug("有一个测试窗口记录认不出（%s: %s）：%s", type(exc).__name__, exc, said)
-                log.warning("有一条测试窗口记录格式认不出，已跳过不算测试窗口", exc_info=True)
+                log.info("有一条测试窗口记录格式认不出，已跳过不算测试窗口", exc_info=True)
             continue
         spans.append((since, until))
     if not spans:

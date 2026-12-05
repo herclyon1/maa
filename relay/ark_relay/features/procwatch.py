@@ -74,7 +74,8 @@ def shutdown_requested(xmls: "list[str]") -> "dict | None":
         try:
             ev = ET.fromstring(x)
         except ET.ParseError:
-            log.warning("解析系统关机事件日志内容失败，已跳过一条损坏记录", exc_info=True)
+            from ark_relay.features import errwatch  # noqa: PLC0415
+            log.warning("解析系统关机事件日志内容失败，已跳过一条损坏记录", exc_info=True, extra=errwatch.no_hold())
             continue
         eid = (ev.findtext(f"{_EVT_NS}System/{_EVT_NS}EventID") or "").strip()
         if eid in ("1075", "6005"):
@@ -120,7 +121,7 @@ def farm_poweroff_planned(asked: "dict | None", base=None) -> "dict | None":
         return None
     except (OSError, ValueError, TypeError, AttributeError):
         log.debug("读取刷声骸计划关机标记文件失败：%s", mark_path.name)
-        log.warning("读取刷声骸计划关机记录失败，不按计划关机处理", exc_info=True)
+        log.info("读取刷声骸计划关机记录失败，不按计划关机处理", exc_info=True)
         return None
     lead = asked["at"].timestamp() - at
     if by not in FARM_POWEROFF_SCRIPTS or not outcome or outcome == "failed" \
@@ -329,7 +330,7 @@ class _EventProcessSource:
                     self._watchers_started += 1
             except Exception:
                 log.debug("启动进程事件目录监听失败：%s", d)
-                log.warning("启动程序变动目录通知失败", exc_info=True)
+                log.info("启动程序变动目录通知失败", exc_info=True)
         if not self._watchers_started:
             raise RuntimeError("没有可用的程序变动目录观察器")
 
@@ -604,14 +605,15 @@ class _ProcessWatch:
         self.fault["diag"] = diag
         # 首次故障即打 WARNING 直推群告警（遵守 D210 禁 600 秒压告警），不抢占 alarmed（保留 600 秒 ERROR 与停机 ERROR 升级）
         self._warned_first = True
+        from ark_relay.features import errwatch  # noqa: PLC0415
         if live:
             self.log.warning("系统的程序启动通知断了（%s），先改为每 %d 秒查一次 AUTO-MAS 在不在，"
                              "%s重新订阅\n%s",
-                             why, AUTOMAS_CHECK_SECONDS, when, diag)
+                             why, AUTOMAS_CHECK_SECONDS, when, diag, extra=errwatch.no_hold())
         else:
             self.log.warning("系统的程序启动通知订不上（%s），先改为每 %d 秒查一次 AUTO-MAS 在不在，"
                              "%s再试\n%s",
-                             why, AUTOMAS_CHECK_SECONDS, when, diag)
+                             why, AUTOMAS_CHECK_SECONDS, when, diag, extra=errwatch.no_hold())
         return left
 
 
@@ -627,10 +629,10 @@ def _start_process_watch(evt, alive: dict, log, *, snapshot_fn=None,
     try:
         state, _rows = snap()
     except Exception:
-        log.warning("启动程序运行通知时读取初始程序列表失败，改走保底巡检", exc_info=True)
+        log.info("启动程序运行通知时读取初始程序列表失败，改走保底巡检", exc_info=True)
         return False
     if state is winproc.ProcState.UNKNOWN:
-        log.warning("启动程序运行通知时程序列表不可读，改走保底巡检")
+        log.info("启动程序运行通知时程序列表不可读，改走保底巡检")
         return False
 
     # 外层整线程停机事件：仅在 stopping() 时通过 _wake_stop 置位并同步取消当前活跃源（加锁防构造期竞态）。

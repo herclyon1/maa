@@ -68,22 +68,22 @@ def _revive_automas() -> None:
             if not ok:
                 kill_failed = True
                 log.debug("重新打开 AUTO-MAS：结束旧进程 %s 未成功（%s）", name, detail)
-                log.warning("重新打开 AUTO-MAS：结束旧程序未成功")
+                log.info("重新打开 AUTO-MAS：结束旧程序未成功")
         except Exception as exc:
             kill_failed = True
             log.debug("重新打开 AUTO-MAS：结束旧进程 %s 异常（%s: %s）", name, type(exc).__name__, exc)
-            log.warning("重新打开 AUTO-MAS：结束旧程序失败", exc_info=True)
+            log.info("重新打开 AUTO-MAS：结束旧程序失败", exc_info=True)
     for pid in leftover_pids:
         try:
             ok, detail = winproc.terminate_pid(pid, expected_name="python.exe", tree=True, timeout=30.0)
             if not ok:
                 kill_failed = True
                 log.debug("重新打开 AUTO-MAS：结束残留后端 pid=%s 未成功（%s）", pid, detail)
-                log.warning("重新打开 AUTO-MAS：结束残留后端程序未成功")
+                log.info("重新打开 AUTO-MAS：结束残留后端程序未成功")
         except Exception as exc:
             kill_failed = True
             log.debug("重新打开 AUTO-MAS：结束残留后端 pid=%s 异常（%s: %s）", pid, type(exc).__name__, exc)
-            log.warning("重新打开 AUTO-MAS：结束残留后端程序失败", exc_info=True)
+            log.info("重新打开 AUTO-MAS：结束残留后端程序失败", exc_info=True)
     try:
         end_r = subprocess.run(["schtasks", "/end", "/tn", AUTOMAS_TASK], capture_output=True, timeout=30)
         if end_r.returncode:
@@ -91,7 +91,7 @@ def _revive_automas() -> None:
             log.info("重新打开 AUTO-MAS：schtasks /end 返回 0x%X：%s", end_r.returncode & 0xFFFFFFFF, out)
     except (OSError, subprocess.SubprocessError) as exc:
         log.debug("重新打开 AUTO-MAS：schtasks /end 失败（%s: %s）", type(exc).__name__, exc)
-        log.warning("重新打开 AUTO-MAS：停止旧计划任务失败", exc_info=True)
+        log.info("重新打开 AUTO-MAS：停止旧计划任务失败", exc_info=True)
     # 实测等待旧进程彻底退出（最多 10 秒），不再盲睡固定 4 秒或顶着活进程叠开第二份
     deadline = time.monotonic() + 10.0
     while True:
@@ -109,7 +109,7 @@ def _revive_automas() -> None:
             return
         time.sleep(0.5)
     if kill_failed:
-        log.warning("重新打开 AUTO-MAS：旧程序清理阶段曾报错，现已确认退出，继续启动计划任务")
+        log.info("重新打开 AUTO-MAS：旧程序清理阶段曾报错，现已确认退出，继续启动计划任务")
     try:
         r = subprocess.run(["schtasks", "/run", "/tn", AUTOMAS_TASK],
                            capture_output=True, timeout=30)
@@ -226,7 +226,7 @@ def await_backend(log, step: str, cfg=None) -> "tuple[bool, float]":
         except Exception as exc:
             log.debug("%s前读取排班时刻表失败（%s: %s），改用默认等待上限 %.0f 秒",
                       step, type(exc).__name__, exc, limit)
-            log.warning("%s前读取排班时刻表失败，改用默认等待上限 %.0f 秒", step, limit, exc_info=True)
+            log.info("%s前读取排班时刻表失败，改用默认等待上限 %.0f 秒", step, limit, exc_info=True)
     log.info("%s前调度程序没应答，先等它（最多 %.0f 秒）", step, limit)
     t0 = time.monotonic()
     while time.monotonic() - t0 < limit:
@@ -253,7 +253,7 @@ def _boot_stamp(now: datetime) -> str:
         return (now - timedelta(milliseconds=int(up_ms))).strftime("%Y%m%d%H%M")
     except Exception as exc:
         log.debug("读取开机运行时间失败（%s: %s），改用进程启动时刻作为本次开机标记", type(exc).__name__, exc)
-        log.warning("读取开机运行时间失败，改用本次服务启动时刻作为开机标记", exc_info=True)
+        log.info("读取开机运行时间失败，改用本次服务启动时刻作为开机标记", exc_info=True)
         return _PROCESS_STARTED_AT.strftime("%Y%m%d%H%M")
 
 
@@ -695,7 +695,7 @@ def _stage_selfupdate(log) -> bool:
             if app is not None:
                 pkg_layout.restart_soon(app)
             else:
-                log.warning("非安装版目录自更新完成，需由宿主重启以加载新代码：%s", "、".join(changed))
+                log.info("非安装版目录自更新完成，需由宿主重启以加载新代码：%s", "、".join(changed))
             return True
     except Exception:
         log.exception("自更新出错，跳过")
@@ -917,7 +917,7 @@ def _once_more(cfg, log, name: str, budget_s: float, problems: list[str], step):
         left = _seconds_to_next_queue(cfg.automas_dir, datetime.now(tz=SERVER_TZ))
     except Exception as exc:
         log.debug("预更新：%s 重试前读取排班时刻表失败（%s: %s），保守放弃重试", name, type(exc).__name__, exc)
-        log.warning("预更新：%s 重试前读取排班时刻表失败，保守放弃重试", name, exc_info=True)
+        log.info("预更新：%s 重试前读取排班时刻表失败，保守放弃重试", name, exc_info=True)
         left = 0.0
     if left < budget_s + 60:
         log.info("预更新：%s 没给出结论，离下一个队列只有 %.0f 秒，不再试", name, left)
@@ -1192,7 +1192,7 @@ def _stage_gameupdate(cfg, notifier, log) -> None:
                 log.info("服务正在停止，游戏更新检查这次不做")
                 return
             if not up:
-                log.warning("游戏更新检查前调度程序未应答，本次跳过检查")
+                log.info("游戏更新检查前调度程序未应答，本次跳过检查")
                 return
             budget = _seconds_to_next_queue(cfg.automas_dir, datetime.now(tz=SERVER_TZ))
             log.info("游戏更新：开始检查三家客户端（预算 %.0f 秒）", budget)
@@ -1224,7 +1224,7 @@ def _stage_stagegate(engine, log) -> None:
             log.info("服务正在停止，开机关卡门这次不做")
             return
         if not up:
-            log.warning("开机关卡门前调度程序未应答，本次跳过（循环里每一轮还会再查）")
+            log.info("开机关卡门前调度程序未应答，本次跳过（循环里每一轮还会再查）")
             return
         engine._stage_gate(lead_min=stagegate.BOOT_LEAD_MIN)
     except Exception:

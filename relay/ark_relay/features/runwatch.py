@@ -444,7 +444,7 @@ def check_config_skips(eng, refusals: list[ConfigSkip], now: datetime) -> list[C
             kind, user = _script_of(eng.cfg.automas_dir, ref.uid)
         except (OSError, ValueError) as exc:
             log.debug("scripts.yaml 读不了（%s: %s），%s 按 app.log 名字报", type(exc).__name__, exc, ref.script)
-            log.warning("调度程序的脚本设置读不了，开跑前没过检查这一条按日志里的名字报", exc_info=True)
+            log.info("调度程序的脚本设置读不了，开跑前没过检查这一条按日志里的名字报", exc_info=True)
             kind, user = "", ""
         kind = kind or ref.script
         if tasks is None:
@@ -717,7 +717,7 @@ def queue_kinds(eng, q: dict, hhmm: str, due: datetime) -> list[str]:
             _kinds_said.add(said)
             log.debug("队列「%s」%s 这一班跑哪些脚本读不出来（%s: %s）",
                       q.get("name"), hhmm, type(exc).__name__, exc)
-            log.warning("队列「%s」%s 这一班跑哪些脚本读不出来，超时只按整个队列的时限判",
+            log.info("队列「%s」%s 这一班跑哪些脚本读不出来，超时只按整个队列的时限判",
                         q.get("name"), hhmm, exc_info=True)
         return []
 

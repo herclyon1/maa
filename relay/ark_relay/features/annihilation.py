@@ -158,9 +158,11 @@ def _maa_user(automas_dir: Path | None) -> dict:
         return {}
     except (OSError, ValueError) as exc:
         if "file-error" not in _FILE_ERR_SAID:
+            from ark_relay.features import errwatch  # noqa: PLC0415
             _FILE_ERR_SAID.add("file-error")
             log.debug("调度程序方舟设置 %s 读不出来（%s: %s）", cfg_path, type(exc).__name__, exc)
-            log.warning("调度程序里的方舟设置读不出来，剿灭开关检查这一轮先跳过", exc_info=True)
+            log.warning("调度程序里的方舟设置读不出来，剿灭开关检查这一轮先跳过", exc_info=True,
+                        extra=errwatch.no_hold())
         return {}
     _FILE_ERR_SAID.discard("file-error")
     for user in _maa_users(data):

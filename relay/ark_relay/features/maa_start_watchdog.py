@@ -143,7 +143,7 @@ def _automas_hot_update_seen(automas_dir: Path | str | None, since: datetime, un
     except FileNotFoundError:
         return False
     except OSError:
-        log.warning("读取 AUTO-MAS app.log 检查热更新信号失败（%s）", app_log, exc_info=True)
+        log.info("读取 AUTO-MAS app.log 检查热更新信号失败（%s）", app_log, exc_info=True)
         return False
     text = raw.decode("utf-8", "replace")
     lo = since.replace(tzinfo=None) - timedelta(seconds=HOT_UPDATE_LOOKBACK_SECONDS)
@@ -203,7 +203,7 @@ class Watchdog:
             if not self._io_err_warned:
                 self._io_err_warned = True
                 log.debug("明日方舟开游戏看门狗：采样模拟器 I/O 失败，本拍按无热更新 I/O 处理", exc_info=True)
-                log.warning("明日方舟开游戏看门狗：采样模拟器读写流量失败，本拍按无热更新读写处理", exc_info=True)
+                log.info("明日方舟开游戏看门狗：采样模拟器读写流量失败，本拍按无热更新读写处理", exc_info=True)
             return False
         self._io_err_warned = False
         if io_state is not winproc.ProcState.ALIVE:
@@ -335,7 +335,7 @@ class Watchdog:
         except FileNotFoundError:
             return
         except OSError:
-            log.warning("补读轮转后的 %s 失败", bak, exc_info=True)
+            log.info("补读轮转后的 %s 失败", bak, exc_info=True)
             return
         lines = (self._rest + data).split(b"\n")
         for line in lines:
@@ -446,7 +446,7 @@ def start(cfg, notifier) -> bool:
     watching = watch.start(debug, wake) if debug.is_dir() else False
     if debug.is_dir() and not watching:
         log.debug("挂不上 MAA debug 目录变更通知（%s），明日方舟开游戏看门狗退回定时巡检", debug)
-        log.warning("挂不上 MAA 日志目录变更通知，明日方舟开游戏看门狗退回定时巡检")
+        log.info("挂不上 MAA 日志目录变更通知，明日方舟开游戏看门狗退回定时巡检")
 
     def run() -> None:
         nonlocal watching

@@ -23,7 +23,7 @@ def _maintenance_today(eng, game: str) -> bool:
         from ark_relay.features import gameupdate  # noqa: PLC0415
         return game in gameupdate.windows(eng.state.dir)
     except Exception:  # noqa: BLE001 - no window known: judged as an ordinary run
-        log.warning("查不了 %s 今天有没有登记维护窗口，按没有算", game, exc_info=True)
+        log.info("查不了 %s 今天有没有登记维护窗口，按没有算", game, exc_info=True)
         return False
 
 
@@ -404,7 +404,7 @@ def _gathering_retry_note(eng, rec: RunRecord, msg: str) -> str:
     try:
         names, state = collect_retry.retry_ahead(eng, rec)
     except Exception:  # the alarm must go out; the usual words then
-        log.warning("没读出 %s 哪几条采集路线会单独补，报警照旧用原来那句", rec.run_id, exc_info=True)
+        log.info("没读出 %s 哪几条采集路线会单独补，报警照旧用原来那句", rec.run_id, exc_info=True)
         return ""
     return texts.NO_WHOLE_MAKEUP + "，" + texts.collect_retry_ahead(names, state) if names else ""
 
@@ -767,7 +767,7 @@ def _trail_miss_streak(eng, rec: RunRecord) -> int:
                          and (e.get("raw") or {}).get("tasks_trail")),
                         key=lambda e: e.get("started") or "")
     except Exception:  # noqa: BLE001 - the count is only said; the verdict does not use it
-        log.warning("读不到前几趟终末地的账，这一趟连续第几趟没读到记录不知道", exc_info=True)
+        log.info("读不到前几趟终末地的账，这一趟连续第几趟没读到记录不知道", exc_info=True)
         return 0
     if not before:
         return 1
@@ -882,7 +882,7 @@ def _attempts(eng, rec: RunRecord, day: str) -> int:
     try:
         shift = where(eng, rec)
     except Exception:  # noqa: BLE001 - no shift known: the streak alone bounds the count
-        log.warning("查不了 %s 属于哪一班，跑了几次只按连着失败的算", rec.run_id, exc_info=True)
+        log.info("查不了 %s 属于哪一班，跑了几次只按连着失败的算", rec.run_id, exc_info=True)
         shift = None
     rows = []
     for d in dict.fromkeys((day, shift[0] if shift else day)):
@@ -902,7 +902,7 @@ def _attempts(eng, rec: RunRecord, day: str) -> int:
                     continue
             except Exception:  # noqa: BLE001 - unknown shift: judged by the streak alone
                 log.debug("查不了 %s 属于哪一班，跑了几次只按连着失败的算", e.get("run_id"), exc_info=True)
-                log.warning("查不了历史运行记录属于哪一班，连败次数只按连续失败记录计算", exc_info=True)
+                log.info("查不了历史运行记录属于哪一班，连败次数只按连续失败记录计算", exc_info=True)
         if e.get("ok"):
             if _row_started(e) >= rec.started:
                 return n + 1   # the success that healed it is the streak's last try
@@ -1121,8 +1121,10 @@ def _mark_no_self_exit(eng, rec: RunRecord) -> None:
     day = run_day(rec)
     eng.state.mark_raw(day, rec.run_id, "maaend_no_self_exit", idle)
     if ended_by_mas is not None:
+        from ark_relay.features import errwatch  # noqa: PLC0415
         log.warning("🟠 MaaEnd %s 任务全部完成，跑完没自己退出（空等 %d 分钟）；AUTO-MAS %s 记下结果后结束了它"
-                    "（上游 MXU#371）", rec.run_id, idle, ended_by_mas.strftime("%H:%M:%S"))
+                    "（上游 MXU#371）", rec.run_id, idle, ended_by_mas.strftime("%H:%M:%S"),
+                    extra=errwatch.no_hold())
     else:
         # Every task was done; only the exit was missing, and AUTO-MAS did not end
         # it on its own path: pushed (errwatch).
@@ -1260,7 +1262,7 @@ def _sat_out(eng, day: str, queue: str) -> bool:
     try:
         return names.canonical(queue) in modes.sat_out(eng.cfg.state_dir, day)
     except Exception:  # noqa: BLE001 - a broken skip record must not silence a real missed run
-        log.warning("队列「%s」%s 是不是有意跳过的记录读不了，按没跳过算", queue, day, exc_info=True)
+        log.info("队列「%s」%s 是不是有意跳过的记录读不了，按没跳过算", queue, day, exc_info=True)
         return False
 
 
@@ -1403,7 +1405,7 @@ def shifts(automas_dir, state_dir, script: str, day: str) -> list[tuple[datetime
     try:
         skipped = {names.canonical(q) for q in modes.skipped_today_all(Path(state_dir), base + timedelta(hours=12))}
     except Exception:  # noqa: BLE001 - an unreadable skip flag counts as no skip
-        log.warning("%s 的跳过记录读不了，按没跳过算", day, exc_info=True)
+        log.info("%s 的跳过记录读不了，按没跳过算", day, exc_info=True)
         skipped = set()
     kinds = {uid: s.get("kind") for uid, s in plan._scripts(cfg_dir).items()}
     out: list[tuple[datetime, str]] = []
@@ -1432,7 +1434,7 @@ def _origin_started(eng, rec) -> datetime:
         try:
             rows = eng.state.read_ledger(day)
         except Exception:  # noqa: BLE001 - an unreadable ledger leaves the record's own time
-            log.warning("%s 的账读不了，%s 按自己的时间算", day, rec.run_id, exc_info=True)
+            log.info("%s 的账读不了，%s 按自己的时间算", day, rec.run_id, exc_info=True)
             rows = []
         for e in rows:
             if e.get("run_id") == ent["run_id"] and (t := _at(e.get("started"))) is not None:
@@ -1673,7 +1675,7 @@ def _screenshot_to(out: Path, state_dir=None) -> bool:
     try:
         shot = Desktop(Path(state_dir) if state_dir else _env_path("ARK_STATE_DIR", "./ark-state")).screenshot()
         if shot is None:
-            log.warning("截图没拍成（桌面助手没给图）")
+            log.info("截图没拍成（桌面助手没给图）")
             return False
         shutil.copy2(shot, out)
         return True
@@ -1884,7 +1886,7 @@ def _day_unbacked_skips(eng, rec: RunRecord) -> list:
     try:
         rows = eng.state.read_ledger(run_day(rec))
     except Exception:  # noqa: BLE001 - an unreadable ledger only means nothing more to check
-        log.warning("%s 的账读不了，同一天别的剿灭跳过没核", run_day(rec), exc_info=True)
+        log.info("%s 的账读不了，同一天别的剿灭跳过没核", run_day(rec), exc_info=True)
         rows = []
     for e in rows:
         raw = e.get("raw") if isinstance(e.get("raw"), dict) else {}
@@ -1964,7 +1966,7 @@ def _maa_fight_context(eng) -> tuple[bool | None, str]:
             Path(automas_dir) / "config" if automas_dir else None)
         if users is None and err_type:
             log.debug("MAA 的用户设置读不了（%s，%s），理智作战开没开只按日志判", err_msg, err_type)
-            log.warning("MAA 的用户设置读不出来，理智作战开没开只按日志判")
+            log.info("MAA 的用户设置读不出来，理智作战开没开只按日志判")
         if not users:
             return None, ""
         fight_vals: list[bool] = []
@@ -1984,7 +1986,7 @@ def _maa_fight_context(eng) -> tuple[bool | None, str]:
             return True, stage
         return False, ""
     except Exception:  # noqa: BLE001 - unreadable config falls back to log signal
-        log.warning("MAA 的理智作战设置没查成，只按日志判", exc_info=True)
+        log.info("MAA 的理智作战设置没查成，只按日志判", exc_info=True)
         return None, ""
 
 
@@ -2138,9 +2140,11 @@ def _retry_healed(eng, rec: RunRecord, key: tuple) -> None:
 
 def _drop_update_after_done(eng, rec: RunRecord, done: str) -> None:
     """本班已做完后 MaaEnd 装新版自重启：不压着、不补跑、不进日报；AUTO-MAS 记成失败的这一趟照样 WARNING 报群。"""
+    from ark_relay.features import errwatch  # noqa: PLC0415
     _mark_raw_on_ledger(eng, rec, "maaend_update_after_done", done)
     log.warning("↪️ MaaEnd %s 前面那趟已经做完（%s），这趟是装新版 %s 重启（%s）",
-                rec.run_id, done, rec.raw.get("maaend_update_restart"), texts.MAAEND_UPDATE_AFTER_DONE)
+                rec.run_id, done, rec.raw.get("maaend_update_restart"), texts.MAAEND_UPDATE_AFTER_DONE,
+                extra=errwatch.no_hold())
 
 
 def _update_restart_done(eng, rec: RunRecord) -> bool:
@@ -2501,9 +2505,10 @@ def _book(eng, rec: RunRecord) -> None:
             _drop_update_after_done(eng, rec, done)
             return
         if later := _later_success(eng, rec):
+            from ark_relay.features import errwatch  # noqa: PLC0415
             # 装新版后的自重启已有后续成功记录接住：不进日报，AUTO-MAS 记成失败的这一趟照样 WARNING 报群。
             log.warning("↪️ MaaEnd %s 是装新版 %s 后的自重启，后面那次 %s 已经成功", rec.run_id,
-                        rec.raw["maaend_update_restart"], later)
+                        rec.raw["maaend_update_restart"], later, extra=errwatch.no_hold())
             return
         _mark_downtime(eng, rec)   # held like _hold_for_retry: marked before it is persisted
         if key not in eng._pending or (eng._pending[key].raw or {}).get("maaend_update_restart"):

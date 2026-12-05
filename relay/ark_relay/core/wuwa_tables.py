@@ -38,7 +38,7 @@ def _okww_from_automas(automas_dir) -> "Path | None":
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as exc:
-        log.warning("调度程序的脚本设置读不了，鸣潮对照表不从它找鸣潮脚本的位置", exc_info=True)
+        log.info("调度程序的脚本设置读不了，鸣潮对照表不从它找鸣潮脚本的位置", exc_info=True)
         log.debug("读 %s 失败：%s: %s", sc, type(exc).__name__, exc)
         return None
     for entry, node in mastercfg.iter_nodes(doc):
@@ -95,7 +95,7 @@ def _parse_file_ast(path: "Path | None") -> "ast.Module | None":
             said = _AST_WARNED.get(str(path)) == sig
             _AST_WARNED[str(path)] = sig
         if not said:
-            log.warning("鸣潮脚本的任务定义读不了，鸣潮对照表这一项用内置默认值", exc_info=True)
+            log.info("鸣潮脚本的任务定义读不了，鸣潮对照表这一项用内置默认值", exc_info=True)
             log.debug("解析 %s 失败：%s: %s", path, type(exc).__name__, exc)
         return None
 
