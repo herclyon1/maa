@@ -457,7 +457,7 @@ if (($task -and "$($task.State)" -ne 'Disabled') -or ($wd -and "$($wd.StartType)
 PS1
 LAYOUT_OUT=$(ssh "${SSH_OPTS[@]}" "$USER_AT" \
   "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -NoProfile -EncodedCommand $(printf '%s' "$LAYOUT_PS1" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')" \
-  2>&1 | tr -d '\r') || true
+  2>&1 | LC_ALL=C tr -d '\r') || true
 LAYOUT=$(sed -n 's/^LAYOUT=//p' <<<"$LAYOUT_OUT" | head -1)
 STOP_MARK=$(sed -n 's/^MARK=//p' <<<"$LAYOUT_OUT" | head -1)
 case "$LAYOUT" in
@@ -525,7 +525,7 @@ scp -q "${SSH_OPTS[@]}" "$HERE/../scripts/windows/smoke.py" \
 # here, before the way back below (Gemini B 12-05 P0-1). The exit code is kept and judged with the output.
 SMOKE_RC=0
 SMOKE=$(ssh "${SSH_OPTS[@]}" "$USER_AT" \
-  "$SMOKE_PY -X utf8 C:\\Users\\Administrator\\ark-smoke.py $SMOKE_ARGS" 2>&1 | tr -d '\r') || SMOKE_RC=$?
+  "$SMOKE_PY -X utf8 C:\\Users\\Administrator\\ark-smoke.py $SMOKE_ARGS" 2>&1 | LC_ALL=C tr -d '\r') || SMOKE_RC=$?
 ssh "${SSH_OPTS[@]}" "$USER_AT" "del C:\\Users\\Administrator\\ark-smoke.py" >/dev/null 2>&1 \
   || echo "    （机器上的 ark-smoke.py 没删掉，下次部署会覆盖它）" >&2
 sed 's/^/    /' <<<"$SMOKE"

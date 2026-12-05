@@ -385,8 +385,8 @@ def set_alarm_hold(state_dir: Path, reason: str, now: datetime | None = None,
 
 
 def clear_alarm_hold(state_dir: Path, expected_at: str = "", expected_created_at: str = "",
-                     now: datetime | None = None) -> tuple[bool, str]:
-    """Atomically clear alarm_hold (with strict CAS when expected_* given) and its `|alarm` skip."""
+                     now: datetime | None = None, *, corrupt_only: bool = False) -> tuple[bool, str]:
+    """Atomically clear alarm_hold (with strict CAS when expected_* given; or only corrupt entries when corrupt_only)."""
     cur = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
     exp_at_dt: datetime | None = None
     exp_created_dt: datetime | None = None
@@ -406,7 +406,7 @@ def clear_alarm_hold(state_dir: Path, expected_at: str = "", expected_created_at
 
     def _mutate(sec: dict) -> tuple[bool, str]:
         if "alarm_hold" not in sec or sec["alarm_hold"] is None:
-            return True, "本来就没有故障留机锁"
+            return (False, "本来就没有故障留机锁") if corrupt_only else (True, "本来就没有故障留机锁")
         parsed = _valid_alarm_hold(sec["alarm_hold"])
         if parsed is None:
             sec.pop("alarm_hold", None)
@@ -414,6 +414,8 @@ def clear_alarm_hold(state_dir: Path, expected_at: str = "", expected_created_at
                 sec.pop("shutdown_skipped", None)
             outcome["log"] = "corrupt"
             return True, "已清理损坏的故障留机锁"
+        if corrupt_only:
+            return False, "已有有效故障留机锁，未按损坏锁清理"
         _end_dt, _boot_dt, created_dt, at_dt = parsed
         if exp_created_dt is not None and created_dt != exp_created_dt:
             return False, "已有新一轮故障留机锁，未解锁"

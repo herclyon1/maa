@@ -68,6 +68,7 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import importlib
 import json
 import os
 import re
@@ -112,9 +113,22 @@ PROBE = ("import json, platform, sqlite3, importlib.metadata as m\n"
          " 'pkgs': {d.metadata['Name']: d.version for d in m.distributions()}}))\n")
 
 
+def _evict_relay_modules(drop_path: Path | None = None) -> None:
+    """清掉旧版本目录（尤其是已改名的 .incoming）在 sys.path/sys.modules 里的缓存。"""
+    if drop_path is not None:
+        drop_s = str(drop_path)
+        sys.path[:] = [p for p in sys.path if p != drop_s]
+    for name in list(sys.modules):
+        if name == "pkg_layout" or name == "ark_relay" or name.startswith("ark_relay."):
+            sys.modules.pop(name, None)
+    importlib.invalidate_caches()
+
+
 def _layout(code: Path):
     """relay/pkg_layout.py from the given version folder (and its ark_relay)."""
-    sys.path.insert(0, str(code))
+    _evict_relay_modules()
+    code_s = str(code)
+    sys.path[:] = [code_s, *(p for p in sys.path if p != code_s)]
     import pkg_layout  # noqa: PLC0415
     return pkg_layout
 
@@ -374,9 +388,10 @@ def commit(app: Path) -> int:
         name = f"{version}-{n}"
     new = app / "versions" / name
     os.replace(inc, new)
-    # _layout put .incoming on sys.path, and it is gone now: import from where it went
-    # (cloud run 38093957453: "No module named 'ark_relay'" here, nothing switched).
-    sys.path.insert(0, str(new))
+    # _layout 之前把 .incoming 放进了 sys.path 且可能缓存了 pkg_layout/ark_relay.*，
+    # 改名后清掉旧目录与模块缓存再从新版本目录重新加载（避免沿用失效的 .incoming.__path__）。
+    _evict_relay_modules(inc)
+    pl = _layout(new)
     from ark_relay.features import selfupdate  # noqa: PLC0415 - from the folder just committed
     selfupdate._remember_version(new, int(version))   # else self-update would undo the deploy
     pl._pin(new, 0)                     # a deployed version ends a rollback's hold

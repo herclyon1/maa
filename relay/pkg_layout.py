@@ -225,11 +225,8 @@ def _dotenv_value(env_file: Path, key: str) -> str:
         log.debug("读取 %s 失败（%s: %s），退回默认状态目录", env_file, type(exc).__name__, exc)
         log.warning("读取环境配置文件失败，退回默认状态目录", exc_info=True)
         return ""
-    try:
-        from ark_relay.__main__ import _parse_dotenv_text  # noqa: PLC0415
-        return _parse_dotenv_text(text).get(key, "")
-    except ImportError:
-        pass
+    # 保持纯标准库独立：不导入 ark_relay.__main__（避免 pkg_deploy 在 os.replace(.incoming -> <ver>)
+    # 前提前缓存 .incoming 下的 ark_relay.* 模块，且 launch.py 无需拉起整个中继包）。
     for raw_line in text.removeprefix("\ufeff").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:

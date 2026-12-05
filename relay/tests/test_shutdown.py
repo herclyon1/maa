@@ -2675,7 +2675,6 @@ def _part_skip_receipts():
 
 def _part_skip_sat_out():
     """A queue skipped on purpose stays skipped for that day's checks after its restore."""
-    import json
     import os
     from datetime import datetime
 
@@ -3875,6 +3874,39 @@ def _part_alarm_hold_root_cure():
         shutdown.shutdown_event_xml = lambda w, ids: ([xml_6005] if 1074 in ids else [xml_6008_before])
         boot_stages.audit_boot_alarm_hold(cfg3, _N3(), logging.getLogger("ark.test_shutdown"))
         check("6008 before until reports ALARM_EARLY_SHUTDOWN", [x[0] for x in sent3], [texts.ALARM_EARLY_SHUTDOWN])
+
+        # Case 4 (12-06 P0 regression): corrupt snap at bootstrap overwritten by real boot alarm -> MUST keep valid lock
+        sd4 = tmpdir()
+        cfg4 = types.SimpleNamespace(state_dir=sd4)
+        sent3.clear()
+        StateStore(sd4).set("modes", "alarm_hold", {"until": "坏掉的值"})
+        modes._BOOT_HOLD_SNAP = modes.alarm_hold_raw(sd4)
+        now4 = datetime.now(SERVER_TZ)
+        check("boot alarm replaces corrupt hold with valid lock",
+              modes.set_alarm_hold(sd4, "自更新失败", now=now4, at=now4), True)
+        boot_stages.audit_boot_alarm_hold(cfg4, _N3(), logging.getLogger("ark.test_shutdown"))
+        raw4 = modes.alarm_hold_raw(sd4)
+        check("corrupt snap does NOT wipe newer valid lock written during boot",
+              (isinstance(raw4, dict) and raw4.get("reason") == "自更新失败",
+               bool(modes.alarm_hold_info(sd4)),
+               StateStore(sd4).get("modes", "alarm_hold_cleared_at"),
+               sent3),
+              (True, True, None, []))
+        check("Mac external set_alarm_hold for same boot alarm still accepted",
+              modes.set_alarm_hold(sd4, "自更新失败", now=now4, at=now4.isoformat(timespec="seconds"), external=True),
+              True)
+
+        # Case 5: corrupt lock STILL corrupt on disk -> corrupt_only clears it without setting cleared_at high-water
+        sd5 = tmpdir()
+        cfg5 = types.SimpleNamespace(state_dir=sd5)
+        sent3.clear()
+        StateStore(sd5).set("modes", "alarm_hold", {"until": "坏掉的值"})
+        modes._BOOT_HOLD_SNAP = modes.alarm_hold_raw(sd5)
+        boot_stages.audit_boot_alarm_hold(cfg5, _N3(), logging.getLogger("ark.test_shutdown"))
+        check("genuinely still-corrupt hold is cleared without cleared_at watermark and alerts",
+              (modes.alarm_hold_raw(sd5), StateStore(sd5).get("modes", "alarm_hold_cleared_at"),
+               [x[0] for x in sent3]),
+              (None, None, [texts.ALARM_EARLY_SHUTDOWN]))
     finally:
         shutdown.shutdown_event_xml = saved_ev
         shutdown._boot_time = saved_bt

@@ -60,7 +60,7 @@ if [ -f "$ARK_PC_LIB" ]; then
   ark_powercut_guard 2 "deploy-pkg.sh" || exit $?
 fi
 
-pkg_ssh() { ssh "${SSH_OPTS[@]}" "$USER_AT" "$@" 2>&1 | tr -d '\r'; }
+pkg_ssh() { ssh "${SSH_OPTS[@]}" "$USER_AT" "$@" 2>&1 | LC_ALL=C tr -d '\r'; }
 # Commands whose program path has a space go through base64 pwsh (repo rule 3): cmd.exe
 # keeps a quoted program path only when the line holds exactly two quotes (cmd /? on /C),
 # and these need a quoted argument as well. pkg_py <args...> runs the package's Python

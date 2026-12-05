@@ -3108,6 +3108,59 @@ def _part_wave2_pkg_return_codes():
         rc, out = _quiet(pd.commit, app)
         check("no sha256 for a file: MISMATCH", (rc, any("no sha256" in x for x in out)), (1, True))
 
+    print("[pkg_deploy.commit: evicts stale .incoming sys.modules after os.replace]")
+    with tempfile.TemporaryDirectory() as td:
+        app = Path(td) / "ArkRelay"
+        data = Path(td) / "data"
+        data.mkdir()
+        (app / "versions" / "20261205000000").mkdir(parents=True)
+        (app / "current.txt").write_text("20261205000000\n", encoding="ascii")
+        inc = app / "versions" / pd.INCOMING
+        (inc / "ark_relay" / "features").mkdir(parents=True)
+        # Simulate a pkg_layout that imports ark_relay.features while still inside .incoming
+        stub_files = {
+            "pkg_layout.py": (
+                "from pathlib import Path\n"
+                "import ark_relay.features\n"
+                "def current(app): return (app / 'current.txt').read_text(encoding='ascii').strip()\n"
+                "def state_dir(d): return d / 'state'\n"
+                "def link_state(code, st): (code / 'state').mkdir(exist_ok=True)\n"
+                "def _pin(code, v): pass\n"
+                "def _set_current(app, name): (app / 'current.txt').write_text(name + '\\n', encoding='ascii')\n"
+                "def _prune(app, keep): pass\n"
+            ),
+            "ark_relay/__init__.py": "",
+            "ark_relay/features/__init__.py": "",
+            "ark_relay/features/selfupdate.py": (
+                "def _remember_version(code, ver):\n"
+                "    (code / 'remembered.txt').write_text(f'{ver}|{__file__}', encoding='utf-8')\n"
+            ),
+        }
+        sha1s, sha256s = {}, {}
+        for rel, text in stub_files.items():
+            raw = text.encode("utf-8")
+            (inc / rel).write_bytes(raw)
+            sha1s[rel] = hashlib.sha1(raw).hexdigest()
+            sha256s[rel] = hashlib.sha256(raw).hexdigest()
+        (inc / "manifest.json").write_text(
+            json.dumps({"version": 20261206010000, "files": sha1s, "sha256": sha256s}),
+            encoding="utf-8",
+        )
+        run_code = (
+            "import importlib.util, pathlib, sys\n"
+            f"spec = importlib.util.spec_from_file_location('pd', {str(ROOT / 'scripts/windows/pkg_deploy.py')!r})\n"
+            "pd = importlib.util.module_from_spec(spec); spec.loader.exec_module(pd)\n"
+            f"pd.DATA = pathlib.Path({str(data)!r})\n"
+            f"sys.exit(pd.commit(pathlib.Path({str(app)!r})))\n"
+        )
+        r = subprocess.run([sys.executable, "-c", run_code], capture_output=True, text=True)
+        rem = (app / "versions" / "20261206010000" / "remembered.txt")
+        check("commit succeeds after .incoming pre-imported ark_relay.features and loads selfupdate from new dir",
+              (r.returncode, (app / "current.txt").read_text(encoding="ascii").strip(),
+               rem.is_file() and "20261206010000" in rem.read_text(encoding="utf-8")
+               and ".incoming" not in rem.read_text(encoding="utf-8")),
+              (0, "20261206010000", True))
+
     class Ops:
         def __init__(self, wd_why):
             self.wd_why = wd_why

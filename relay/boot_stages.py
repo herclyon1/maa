@@ -475,12 +475,16 @@ def audit_boot_alarm_hold(cfg, notifier, log) -> None:
     parsed = modes._valid_alarm_hold(snap)
     if parsed is None:
         try:
-            modes.clear_alarm_hold(cfg.state_dir)
+            cleared, clear_msg = modes.clear_alarm_hold(cfg.state_dir, corrupt_only=True)
         except Exception as exc:  # noqa: BLE001 - state db itself may be unreadable
             log.debug("清理损坏的故障留机锁失败（%s: %s）", type(exc).__name__, exc)
             log.warning("清理损坏的故障留机锁失败", exc_info=True)
-        log.debug("开机核查发现故障留机锁内容损坏（%r），已清理并告警", snap)
-        log.warning("开机核查发现故障留机锁内容损坏，已清理并告警")
+        else:
+            if not cleared:
+                log.info("开机快照曾见损坏留机锁，核查时盘上已更新（%s），保留现锁", clear_msg)
+                return
+            log.debug("开机核查发现故障留机锁内容损坏（%r），已清理并告警", snap)
+            log.warning("开机核查发现故障留机锁内容损坏，已清理并告警")
         errs = notifier.send(texts.ALARM_EARLY_SHUTDOWN, texts.ALARM_HOLD_CORRUPT, alert=True)
         if errs:
             log.warning("故障留机锁损坏告警没推出去",

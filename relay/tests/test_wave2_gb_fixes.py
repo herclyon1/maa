@@ -100,7 +100,7 @@ def _part_toplevel_and_handover():
     n_ah = types.SimpleNamespace(send=lambda title, body, alert=False, **_k: sent_ah.append((title, alert)) or [])
     cleared_calls: list[object] = []
     real_raw, real_clear, real_ev = _modes.alarm_hold_raw, _modes.clear_alarm_hold, _sd.shutdown_event_xml
-    _modes.clear_alarm_hold = lambda sd: cleared_calls.append(sd)
+    _modes.clear_alarm_hold = lambda sd, **kw: (cleared_calls.append((sd, kw)), (True, "已清理损坏的故障留机锁"))[1]
     _sd.shutdown_event_xml = lambda *a, **k: None
     try:
         # Persistent read failure: alerts, NEVER calls clear_alarm_hold
@@ -121,13 +121,14 @@ def _part_toplevel_and_handover():
         check("boot_stages transient alarm_hold read error retries valid lock without clearing",
               cleared_calls, [])
 
-        # Genuinely corrupt lock content on retry: clears lock and alerts
+        # Genuinely corrupt lock content on retry: clears lock with corrupt_only=True and alerts
         sent_ah.clear()
         _modes._BOOT_HOLD_SNAP = {"_read_error": "OSError: locked"}
         _modes.alarm_hold_raw = lambda sd: {"until": "bad-date"}
         boot_stages.audit_boot_alarm_hold(cfg_ah, n_ah, boot_stages.log)
-        check("boot_stages genuinely corrupt alarm_hold content clears lock and alerts",
-              (len(cleared_calls), bool(sent_ah) and sent_ah[-1][1]), (1, True))
+        check("boot_stages genuinely corrupt alarm_hold content clears lock (corrupt_only=True) and alerts",
+              (len(cleared_calls), cleared_calls[-1][1].get("corrupt_only"), bool(sent_ah) and sent_ah[-1][1]),
+              (1, True, True))
     finally:
         _modes._BOOT_HOLD_SNAP = None
         _modes.alarm_hold_raw, _modes.clear_alarm_hold, _sd.shutdown_event_xml = real_raw, real_clear, real_ev
