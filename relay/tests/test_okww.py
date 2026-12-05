@@ -8468,6 +8468,7 @@ def _part_okww_contract_probe_and_no_false_alarm():
         base_dict["walk_to_treasure"] = lambda self, send_f=True, raise_if_not_found=True: None
         base_dict["find_f_with_text"] = lambda self, target_text=None: None
         base_dict["pick_f"] = lambda self, handle_claim=True: None
+        base_dict["wait_login"] = lambda self: False
         for m in drop_on.get("BaseWWTask", ()):
             base_dict.pop(m, None)
         BaseWWTask = type("BaseWWTask", (), base_dict)
@@ -8503,6 +8504,10 @@ def _part_okww_contract_probe_and_no_false_alarm():
             ),
             "ok.core": _fake_module("ok.core"),
             "ok.core.start_controller": types.SimpleNamespace(StartController=type("StartController", (), {})),
+            "ok.device": _fake_module("ok.device"),
+            "ok.device.capture_methods": _fake_module("ok.device.capture_methods"),
+            "ok.device.capture_methods.hwnd_window": types.SimpleNamespace(
+                HwndWindow=type("HwndWindow", (), {"do_update_window_size": lambda self: None})),
             "src": _fake_module("src"),
             "src.task": _fake_module("src.task"),
             "src.task.BaseCombatTask": types.SimpleNamespace(
@@ -9642,6 +9647,7 @@ def _part_okww_plain_chinese_gate():
 
 def _part_okww_obs217():
     """#217 只读观测：走去宝箱途中、调用方按 F 前后各留画面，按完 F 才交给截图线程存盘；上游行为一步不改。"""
+    import time
     import types
 
     from ark_relay.features import okww_overlay
@@ -9722,6 +9728,8 @@ def _part_okww_obs217():
             return getattr(real_time, name)
     ft = _FakeTime()
     ft.time = clock.time
+    ft.strftime = lambda fmt, *t: (time.strftime(fmt, t[0]) if t else
+                                   ("2026-12-03" if fmt == "%Y-%m-%d" else time.strftime(fmt, time.gmtime(clock.now))))
     ns["time"] = ft
 
     def task(script, frames=None):
@@ -9989,5 +9997,199 @@ def _part_okww_claim_scroll_and_overshoot():
     check("独立 pick_f 只按 1 次不额外找箱", (t5.picks, t5.walks_to_box), ([True], []))
 
 
+def _hotfix_make_classes(*, hw_sig_extra=False, login_sig_extra=False, drop_hw=False, drop_login=False):
+    import types
+    quits = []
+    basic_opts = {"Exit App when Game Exits": True, "Auto Resize Game Window": True}
+
+    class GlobalConfig:
+        def __init__(self):
+            self.writes = []
+
+        def get_config(self, key):
+            return basic_opts if key == "Basic Options" else {}
+
+        def __setitem__(self, k, v):
+            self.writes.append((k, v))
+
+    class Executor:
+        def __init__(self):
+            self.paused = False
+
+        def pause(self):
+            self.paused = True
+            return True
+
+    class HwndWindow:
+        def __init__(self, exists_seq):
+            self.exists_seq = list(exists_seq)
+            self.global_config = GlobalConfig()
+            self.device_manager = types.SimpleNamespace(executor=Executor())
+
+    def _do_update(self):
+        exists = self.exists_seq.pop(0) if self.exists_seq else False
+        if exists:
+            return "alive"
+        cfg = self.global_config.get_config("Basic Options")
+        if cfg.get("Exit App when Game Exits") and self.device_manager.executor.pause():
+            quits.append("quit")
+            return "exited"
+        return "notified"
+
+    def _do_update_bad(self, extra):
+        return _do_update(self)
+
+    def _do_update_ok(self):
+        return _do_update(self)
+
+    if not drop_hw:
+        HwndWindow.do_update_window_size = _do_update_bad if hw_sig_extra else _do_update_ok
+
+    class _BaseWWMeta(type):
+        def __getattr__(cls, name):
+            return lambda *a, **kw: None
+
+    class BaseWWTask(metaclass=_BaseWWMeta):
+        def __init__(self, hw, scenario="log+sleep"):
+            self.hw = hw
+            self.scenario = scenario
+            self.logs = []
+            self.started_device = 0
+            self.sleeps = []
+
+        def log_info(self, msg, *a, **kw):
+            self.logs.append(str(msg))
+
+        def tr(self, s):
+            return s
+
+        def click(self, target, *a, after_sleep=0, **kw):
+            if after_sleep >= 30:
+                # 模拟点击确认后睡眠 60s 期间游戏关闭窗口：触发 HwndWindow.do_update_window_size
+                self.hw_mid_result = self.hw.do_update_window_size()
+            self.sleeps.append(after_sleep)
+
+        def start_device(self):
+            self.started_device += 1
+            return True
+
+        def sleep(self, sec):
+            self.sleeps.append(sec)
+
+    def _wait_login_bad(self, extra):
+        return False
+
+    def _wait_login_ok(self):
+        msg = ("Game update completed; the game will restart"
+               if self.scenario == "log+sleep" else "未收录翻译的热更新弹窗提示")
+        self.log_info(self.tr(msg))
+        self.click("confirm_box", after_sleep=60)
+        self.start_device()
+        self.sleep(30)
+        return False
+
+    if not drop_login:
+        BaseWWTask.wait_login = _wait_login_bad if login_sig_extra else _wait_login_ok
+
+    return HwndWindow, BaseWWTask, _BaseWWMeta, quits, basic_opts
+
+
+def _hotfix_test_env(**kw):
+    import types
+    from ark_relay.features import okww_overlay
+
+    HwndWindow, BaseWWTask, BaseMeta, quits, basic_opts = _hotfix_make_classes(**kw)
+
+    class _Disabled(Exception):
+        pass
+
+    mods = {
+        "ok": types.SimpleNamespace(
+            TaskDisabledException=_Disabled,
+            Logger=types.SimpleNamespace(get_logger=lambda n: types.SimpleNamespace(info=lambda *a, **k: None)),
+            og=types.SimpleNamespace(executor=types.SimpleNamespace(onetime_tasks=[])),
+        ),
+        "ok.core": _fake_module("ok.core"),
+        "ok.core.start_controller": types.SimpleNamespace(StartController=type("StartController", (), {})),
+        "ok.device": _fake_module("ok.device"),
+        "ok.device.capture_methods": _fake_module("ok.device.capture_methods"),
+        "ok.device.capture_methods.hwnd_window": types.SimpleNamespace(HwndWindow=HwndWindow),
+        "src": _fake_module("src"),
+        "src.task": _fake_module("src.task"),
+        "src.task.BaseCombatTask": types.SimpleNamespace(CharRevivedException=type("Revived", (Exception,), {})),
+        "src.task.BaseWWTask": types.SimpleNamespace(BaseWWTask=BaseWWTask),
+    }
+    for name in ("DailyTask", "FarmEchoTask", "ForgeryTask", "SimulationTask", "TacetTask", "NightmareNestTask"):
+        mods[f"src.task.{name}"] = types.SimpleNamespace(**{name: BaseMeta(name, (), {})})
+    saved = {k: sys.modules.get(k) for k in mods}
+    sys.modules.update(mods)
+    try:
+        ns = {"__name__": "ark_overrides_hotfix_test"}
+        exec(compile(okww_overlay.source_text(), "ark_overrides.py", "exec"), ns)
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+    return ns, HwndWindow, BaseWWTask, quits, basic_opts
+
+
+def _part_okww_hotfix_restart_guard():
+    """#228：热更新弹出「游戏即将重启」点击确认并等待期间，屏蔽 Exit App when Game Exits 防误杀 OK-WW；平时照常退出。"""
+    from ark_relay.core import texts
+    from ark_relay.features import okww_overlay
+
+    print("[1. _TARGET_CN 中文展示名均已登记且 100% 纯中文]")
+    for key in ("HwndWindow.do_update_window_size", "BaseWWTask.wait_login"):
+        cn = okww_overlay._TARGET_CN.get(key, "")
+        check(f"{key} 已登记纯中文展示名", (bool(cn), texts.plain(cn)), (True, []))
+
+    print("\n[2. 正常情况下游戏退出：Exit App when Game Exits 照常触发退出]")
+    ns1, Hw1, Login1, quits1, opts1 = _hotfix_test_env()
+    check("两处热更新防误退挂钩均已生效",
+          ("HwndWindow.do_update_window_size" in ns1["_applied"],
+           "BaseWWTask.wait_login" in ns1["_applied"],
+           [x for x in ns1["_skipped"] if "do_update_window_size" in x["what"] or "wait_login" in x["what"]]),
+          (True, True, []))
+    hw1 = Hw1([False])
+    check("非热更新期间游戏退出照常 quit", (hw1.do_update_window_size(), quits1, hw1.device_manager.executor.paused),
+          ("exited", ["quit"], True))
+
+    print("\n[3. 热更新重启 wait_login 期间：game 关闭不杀 OK-WW、不改磁盘配置，start_device 跑完且结束后恢复退出能力]")
+    quits1.clear()
+    hw2 = Hw1([False, False])
+    t2 = Login1(hw2, scenario="log+sleep")
+    t2.wait_login()
+    check("热更新期间未触发 quit 且 start_device 正常跑完",
+          (t2.hw_mid_result, list(quits1), t2.started_device, opts1["Exit App when Game Exits"], hw2.global_config.writes),
+          ("notified", [], 1, True, []))
+    check("wait_login 退出后临时挂钩已干净卸载、窗口期已清零",
+          ("log_info" in t2.__dict__, "click" in t2.__dict__, ns1["_hotfix_restart_until"][0]),
+          (False, False, 0.0))
+    check("wait_login 结束后的真实游戏退出恢复触发 quit",
+          (hw2.do_update_window_size(), list(quits1)),
+          ("exited", ["quit"]))
+
+    print("\n[4. 即使未来日志文案翻译改变：仅凭 click(after_sleep>=30) 也能独立兜底触发与清理]")
+    ns3, Hw3, Login3, quits3, _ = _hotfix_test_env()
+    hw3 = Hw3([False, False])
+    t3 = Login3(hw3, scenario="sleep_only")
+    t3.wait_login()
+    mid_quits = list(quits3)
+    mid_until = ns3["_hotfix_restart_until"][0]
+    after_res = hw3.do_update_window_size()
+    check("sleep_only 兜底在重启期屏蔽 quit，结束后恢复",
+          (t3.hw_mid_result, mid_quits, mid_until, after_res, list(quits3)),
+          ("notified", [], 0.0, "exited", ["quit"]))
+
+    print("\n[5. 上游改名或加必填参数时自动进 _skipped 不崩溃]")
+    ns4, _, _, _, _ = _hotfix_test_env(hw_sig_extra=True, drop_login=True)
+    skipped_what = {x["what"] for x in ns4["_skipped"]}
+    check("签名冲突和缺失方法均显式记录进 _skipped",
+          ("HwndWindow.do_update_window_size" in skipped_what, "BaseWWTask.wait_login" in skipped_what),
+          (True, True))
+
+
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_okww_alive_cache, _part_okww_drift, _part_okww_error_event, _part_okww_error_reason, _part_okww_exit_race, _part_okww_failed_reason, _part_okww_i18n, _part_okww_landed, _part_okww_names_not_numbers, _part_okww_python_filter, _part_okww_quiesce_order, _part_okww_report, _part_okww_structured, _part_okww_battle_pass, _part_okww_battle_pass_claim, _part_okww_claim_readback, _part_okww_daily_chests, _part_okww_farm_hook, _part_okww_merge_step, _part_okww_plan_bits, _part_okww_revive_and_retry, _part_okww_stamina_end, _part_okww_stamina_nest_verdict, _part_okww_upstream_no_farm, _part_okww_nest_capture, _part_okww_nest_expected, _part_okww_nest_fought_then_full, _part_okww_nest_names, _part_okww_nest_travel_retry, _part_okww_nest_v373, _part_okww_no_challenge_window, _part_okww_weekly_boss_step, _part_okww_weekly_entry_paths, _part_okww_weekly_spend, _part_okww_overlay_main, _part_okww_overlay_faults, _part_okww_overlay_install_guard, _part_okww_overlay_pending, _part_okww_overlay_param_start, _part_okww_overlay_copies, _part_okww_battle_pass_alt_finally, _part_okww_report_atomic, _part_echo_farm_main, _part_echo_farm_stop_and_backlog, _part_echo_farm_stall_and_schtasks, _part_okww_walking_timeout_and_unknown_plain, _part_okww_contract_probe_and_no_false_alarm, _part_okww_overlay_sha_freshness, _part_okww_single_file_blocker04, _part_okww_dynamic_config_constants, _part_okww_audit_regressions, _part_okww_sig_compat_fuzz_gate, _part_okww_plain_chinese_gate, _part_okww_obs217, _part_okww_claim_scroll_and_overshoot]))
+    sys.exit(run_parts([_part_okww_alive_cache, _part_okww_drift, _part_okww_error_event, _part_okww_error_reason, _part_okww_exit_race, _part_okww_failed_reason, _part_okww_i18n, _part_okww_landed, _part_okww_names_not_numbers, _part_okww_python_filter, _part_okww_quiesce_order, _part_okww_report, _part_okww_structured, _part_okww_battle_pass, _part_okww_battle_pass_claim, _part_okww_claim_readback, _part_okww_daily_chests, _part_okww_farm_hook, _part_okww_merge_step, _part_okww_plan_bits, _part_okww_revive_and_retry, _part_okww_stamina_end, _part_okww_stamina_nest_verdict, _part_okww_upstream_no_farm, _part_okww_nest_capture, _part_okww_nest_expected, _part_okww_nest_fought_then_full, _part_okww_nest_names, _part_okww_nest_travel_retry, _part_okww_nest_v373, _part_okww_no_challenge_window, _part_okww_weekly_boss_step, _part_okww_weekly_entry_paths, _part_okww_weekly_spend, _part_okww_overlay_main, _part_okww_overlay_faults, _part_okww_overlay_install_guard, _part_okww_overlay_pending, _part_okww_overlay_param_start, _part_okww_overlay_copies, _part_okww_battle_pass_alt_finally, _part_okww_report_atomic, _part_echo_farm_main, _part_echo_farm_stop_and_backlog, _part_echo_farm_stall_and_schtasks, _part_okww_walking_timeout_and_unknown_plain, _part_okww_contract_probe_and_no_false_alarm, _part_okww_overlay_sha_freshness, _part_okww_single_file_blocker04, _part_okww_dynamic_config_constants, _part_okww_audit_regressions, _part_okww_sig_compat_fuzz_gate, _part_okww_plain_chinese_gate, _part_okww_obs217, _part_okww_claim_scroll_and_overshoot, _part_okww_hotfix_restart_guard]))

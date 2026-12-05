@@ -3963,5 +3963,272 @@ def _part_notify_resilience():
         urllib.request.urlopen, notify.time.sleep = real_open, real_sleep
 
 
+def _part_maaend_chained_update_restart():
+    """MaaEnd 补跑过程中连续装新版自重启：不吃当天唯一真实故障补跑额度、接续派发、防死循环且按 INFO 静默通过。"""
+    import json
+    import logging
+    import os
+    from datetime import datetime, timedelta
+
+    TMP = tmpdir()
+    os.environ.update(ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
+                      WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
+    ROOT = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(ROOT))
+
+    from ark_relay.features import handle, handle as unresolved
+    from ark_relay.features import makeup
+    from ark_relay.features import machinecheck as _mc
+    from ark_relay.core import texts
+    from ark_relay.core import engine as eng_mod
+    from ark_relay.core.config import SERVER_TZ, Config, RunRecord
+    from ark_relay.core.ledger import State
+
+    _mc.load()
+    _mc_real = dict(_mc.CHECKS)
+    _mc.CHECKS.clear()
+    real_ship = handle._ship_evidence
+    real_dispatch = makeup._dispatch
+    real_kill = makeup._kill_game
+
+    try:
+        def _mk_automas_dir() -> Path:
+            root = tmpdir()
+            (root / "config").mkdir()
+            paths = {"MAA": r"D:\ark\MAA", "MaaEnd": r"D:\ark\MaaEnd", "OK-WW": r"D:\ark\okww"}
+            sc = {"instances": [{"uid": f"s-{k}"} for k in paths]}
+            for k, p in paths.items():
+                sc[f"s-{k}"] = {"Info": {"Name": k, "Path": p}}
+            qc = {"instances": [{"uid": "q0"}]}
+            qc["q0"] = {
+                "Info": {"Name": "早班", "TimeEnabled": True},
+                "SubConfigsInfo": {
+                    "TimeSet": {"instances": [{"uid": "t0"}], "t0": {"Info": {"Enabled": True, "Time": "09:00"}}},
+                    "QueueItem": {"instances": [{"uid": "i0"}], "i0": {"Info": {"ScriptId": "s-MaaEnd"}}},
+                },
+            }
+            (root / "config" / "ScriptConfig.json").write_text(json.dumps(sc), encoding="utf-8")
+            (root / "config" / "QueueConfig.json").write_text(json.dumps(qc), encoding="utf-8")
+            mdir = root / "data" / "s-MaaEnd" / "Default" / "ConfigFile"
+            mdir.mkdir(parents=True)
+            (mdir / "mxu-MaaEnd.json").write_text(
+                json.dumps({"instances": [{"id": "automas", "name": "AUTO-MAS", "tasks": []}]}),
+                encoding="utf-8",
+            )
+            return root
+
+        AUTOMAS = _mk_automas_dir()
+        DAY = datetime.now(tz=SERVER_TZ).replace(hour=0, minute=0, second=0, microsecond=0)
+        D = f"{DAY:%Y-%m-%d}"
+        PAGE = "https://cos.example/maaend-upd.zip"
+
+        def _at_t(hh, mm=0, ss=0):
+            return DAY.replace(hour=hh, minute=mm, second=ss)
+
+        class _Notes:
+            def __init__(self):
+                self.sent = []
+
+            def send(self, title, body="", **kw):
+                self.sent.append((title, body, kw.get("alert", False)))
+                return []
+
+        class _Src:
+            def fetch(self, seen):
+                return []
+
+        dispatched = []
+
+        def _build_eng():
+            dispatched.clear()
+            cfg = Config()
+            cfg.state_dir = tmpdir()
+            cfg.automas_dir = AUTOMAS
+            cfg.maa_dir = None
+            cfg.maaend_dir = None
+            e = eng_mod.Engine(cfg, source=_Src(), state=State(cfg.state_dir), notifier=_Notes())
+            e._scripts_running = lambda: False
+            e._script_running = lambda name: False
+            e._unfinished_queues = lambda now, entries: []
+            e._deferred_update_busy = lambda: False
+            e._verify_outcome = lambda r: None
+            e._archive_maaend_evidence = lambda r: None
+            e._maintenance_today = lambda game: False
+            return e
+
+        def _fake_ship(eng, rec):
+            rec.raw["evidence_page"] = PAGE
+            return PAGE
+
+        handle._ship_evidence = _fake_ship
+        makeup._dispatch = lambda script: (dispatched.append(script) or (True, "已开跑"))
+        makeup._kill_game = lambda: None
+
+        def _mk_rec(started, ok=False, failed=None, raw=None, transitional=False, tag=""):
+            return RunRecord(
+                run_id=f"{started:%Y-%m-%d}/endfield/MaaEnd-{started:%H-%M-%S}{tag}",
+                script="MaaEnd",
+                user="endfield",
+                started=started,
+                finished=started + timedelta(seconds=30),
+                ok=ok,
+                failed_tasks=list(failed if failed is not None else ([] if ok else ["开始唤醒"])),
+                raw=dict(raw or {}),
+                transitional=transitional,
+            )
+
+        def _alarms_of(e):
+            return [(t, b) for t, b, a in e.notifier.sent if a]
+
+        class _WarnGrab(logging.Handler):
+            def __init__(self):
+                super().__init__(logging.WARNING)
+                self.msgs = []
+
+            def emit(self, record):
+                self.msgs.append(record.getMessage())
+
+        print("[a] 12-05 两跳连续装新版自重启：v3.4.0-rc.1 -> 补跑#1 -> v3.4.0 -> 补跑#2 -> 成功零报警")
+        e = _build_eng()
+        r1 = _mk_rec(_at_t(9, 37, 0), ok=False, transitional=True,
+                     failed=["MaaEnd 装新版 v3.4.0-rc.1 后自己重启，这一次重试被用掉"],
+                     raw={"maaend_update_restart": "v3.4.0-rc.1"})
+        handle._handle(e, r1)
+        e._flush_pending()
+        check("首跳压着未报警", (list(e._pending), _alarms_of(e)), ([("MaaEnd", "endfield")], []))
+        check("第1次补跑派发", makeup.maybe_run(e, _at_t(9, 38, 0)), True)
+        check("第1次补跑已派", dispatched, ["MaaEnd"])
+
+        # 模拟第1次补跑期间写过 seen_running_at，第2跳派发前应被清掉
+        m1 = makeup.read_marker(e.cfg.state_dir, D)
+        m1["MaaEnd"]["seen_running_at"] = _at_t(9, 38, 30).isoformat()
+        makeup._write_marker(e.cfg.state_dir, D, m1)
+
+        r2 = _mk_rec(_at_t(9, 39, 0), ok=False, transitional=True,
+                     failed=["MaaEnd 装新版 v3.4.0 后自己重启，这一次重试被用掉"],
+                     raw={"maaend_update_restart": "v3.4.0"})
+        handle._handle(e, r2)
+        m2 = makeup.read_marker(e.cfg.state_dir, D).get("MaaEnd") or {}
+        check("第2次装新版落 UPDATE_RESTARTED 且不写 NO_RECORD",
+              (m2.get("result"), m2.get("record"), m2.get("update_versions")),
+              (makeup.UPDATE_RESTARTED, r2.run_id, ["v3.4.0-rc.1", "v3.4.0"]))
+        check("after_makeup 判定 WAIT", unresolved.after_makeup(e, r2, _at_t(9, 39, 35)), (unresolved.WAIT, ""))
+        e._flush_pending()
+        check("第2次装新版不推群报警", _alarms_of(e), [])
+
+        check("第2次补跑立即接续派发", makeup.maybe_run(e, _at_t(9, 40, 0)), True)
+        check("第2次补跑已派", dispatched, ["MaaEnd", "MaaEnd"])
+        m3 = makeup.read_marker(e.cfg.state_dir, D).get("MaaEnd") or {}
+        check("第2跳状态干净：DISPATCHED、tries=1、update_restarts=2、旧时间戳已清",
+              (m3.get("result"), m3.get("tries"), m3.get("update_restarts"),
+               "record" in m3, "seen_running_at" in m3),
+              (makeup.DISPATCHED, 1, 2, False, False))
+
+        r3 = _mk_rec(_at_t(9, 41, 0), ok=True,
+                     raw={"tasks_done": ["自动采集"], "tasks_evidence": {"自动采集": "采集完成"}})
+        handle._handle(e, r3)
+        e._flush_pending()
+        m4 = makeup.read_marker(e.cfg.state_dir, D).get("MaaEnd") or {}
+        check("第3趟跑通：marker 为 OK、_pending 清空、零群报警",
+              (m4.get("result"), dict(e._pending), _alarms_of(e)),
+              (makeup.OK, {}, []))
+
+        print("\n[b] 同版本号死循环（v3.4.0 -> v3.4.0）：直接 FAILED、报 1 条补跑也没成、不触发 WARNING")
+        e = _build_eng()
+        wg = _WarnGrab()
+        makeup.log.addHandler(wg)
+        try:
+            d1 = _mk_rec(_at_t(10, 0, 0), ok=False, transitional=True,
+                         raw={"maaend_update_restart": "v3.4.0"})
+            handle._handle(e, d1)
+            makeup.maybe_run(e, _at_t(10, 1, 0))
+            d2 = _mk_rec(_at_t(10, 2, 0), ok=False, transitional=True,
+                         raw={"maaend_update_restart": "v3.4.0"})
+            handle._handle(e, d2)
+            md = makeup.read_marker(e.cfg.state_dir, D).get("MaaEnd") or {}
+            check("同版本号记 FAILED 且保留 record", (md.get("result"), md.get("record")), (makeup.FAILED, d2.run_id))
+            check("同版本号未刷 WARNING（防 errwatch 重复报错）",
+                  any("没成" in msg for msg in wg.msgs), False)
+            check("after_makeup 报补跑也没成而非补跑一天只有一次",
+                  unresolved.after_makeup(e, d2, _at_t(10, 2, 35)),
+                  (unresolved.UNRESOLVED, "补跑也没成"))
+            e._flush_pending()
+            al_b = _alarms_of(e)
+            check("同版本号推 1 条群报警且写明补跑也没成",
+                  (len(al_b), al_b[0][0], "补跑也没成" in al_b[0][1], "补跑一天只有一次" in al_b[0][1]),
+                  (1, texts.unresolved("终末地", "早班"), True, False))
+        finally:
+            makeup.log.removeHandler(wg)
+
+        print("\n[c] 连续装不同新版超过 MAX_UPDATE_RESTARTS=3（v1->v2->v3->v4）：第4次落 FAILED")
+        e = _build_eng()
+        for idx, (mm, ver) in enumerate(((10, "v1"), (12, "v2"), (14, "v3")), start=1):
+            rec_i = _mk_rec(_at_t(10, mm, 0), ok=False, transitional=True,
+                            raw={"maaend_update_restart": ver})
+            handle._handle(e, rec_i)
+            e._flush_pending()
+            check(f"第{idx}跳({ver})可派发", makeup.maybe_run(e, _at_t(10, mm + 1, 0)), True)
+        rec_4 = _mk_rec(_at_t(10, 16, 0), ok=False, transitional=True,
+                        raw={"maaend_update_restart": "v4"})
+        handle._handle(e, rec_4)
+        mc_end = makeup.read_marker(e.cfg.state_dir, D).get("MaaEnd") or {}
+        check("第4次(v4)触上限落 FAILED 且仅派过 3 次",
+              (mc_end.get("result"), mc_end.get("record"), len(dispatched)),
+              (makeup.FAILED, rec_4.run_id, 3))
+        e._flush_pending()
+        al_c = _alarms_of(e)
+        check("超上限推 1 条群报警写明补跑也没成",
+              (len(al_c), "补跑也没成" in al_c[0][1]), (1, True))
+
+        print("\n[d] 更新重启后第2趟遭遇真实失败：不续派、报1条真实失败群报警")
+        e = _build_eng()
+        rf1 = _mk_rec(_at_t(11, 0, 0), ok=False, transitional=True,
+                      raw={"maaend_update_restart": "v3.4.0-rc.1"})
+        handle._handle(e, rf1)
+        makeup.maybe_run(e, _at_t(11, 1, 0))
+        rf2 = _mk_rec(_at_t(11, 2, 0), ok=False, transitional=False, failed=["自动采集"])
+        handle._handle(e, rf2)
+        e._flush_pending()
+        check("真实失败不再继续派第2趟", makeup.maybe_run(e, _at_t(11, 3, 0)), False)
+        m_d = makeup.read_marker(e.cfg.state_dir, D).get("MaaEnd") or {}
+        al_d = _alarms_of(e)
+        check("marker=FAILED、共派1次、报警写明自动采集与补跑也没成",
+              (m_d.get("result"), len(dispatched), len(al_d),
+               "自动采集" in al_d[0][1] and "补跑也没成" in al_d[0][1]),
+              (makeup.FAILED, 1, 1, True))
+
+        print("\n[e] 先真实失败 -> 补跑遇到装新版重启 -> 再接续派发跑通：仍报原真实失败重试通过")
+        e = _build_eng()
+        re1 = _mk_rec(_at_t(12, 0, 0), ok=False, transitional=False, failed=["自动采集"])
+        handle._handle(e, re1)
+        makeup.maybe_run(e, _at_t(12, 1, 0))
+        re2 = _mk_rec(_at_t(12, 2, 0), ok=False, transitional=True,
+                      raw={"maaend_update_restart": "v3.4.0"})
+        handle._handle(e, re2)
+        e._flush_pending()
+        check("_pending 保留原真实失败 re1 且未报失败",
+              (list(e._pending), e._pending[("MaaEnd", "endfield")].run_id, _alarms_of(e)),
+              ([("MaaEnd", "endfield")], re1.run_id, []))
+        check("补跑第2跳正常派发", makeup.maybe_run(e, _at_t(12, 3, 0)), True)
+        m_e = makeup.read_marker(e.cfg.state_dir, D).get("MaaEnd") or {}
+        check("第2跳递增 update_restarts=1 且 run_id 仍指向 re1",
+              (m_e.get("update_restarts"), m_e.get("run_id")),
+              (1, re1.run_id))
+        re3 = _mk_rec(_at_t(12, 4, 0), ok=True,
+                      raw={"tasks_done": ["自动采集"], "tasks_evidence": {"自动采集": "采集完成"}})
+        handle._handle(e, re3)
+        e._flush_pending()
+        al_e = _alarms_of(e)
+        check("第3趟成功后仍推原真实失败补跑走通群报警（含自动采集）",
+              (len(al_e), al_e[0][0], "自动采集" in al_e[0][1]),
+              (1, texts.makeup_passed("终末地", "早班"), True))
+    finally:
+        handle._ship_evidence = real_ship
+        makeup._dispatch = real_dispatch
+        makeup._kill_game = real_kill
+        _mc.CHECKS.clear()
+        _mc.CHECKS.update(_mc_real)
+
+
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_alert_dedup, _part_first_error_alert, _part_failure_alert, _part_group_long_alarm, _part_uptime_alarm, _part_errwatch_midnight_counts, _part_known_fixed_live, _part_unresolved, _part_silent_green_guards, _part_alertlog_main, _part_alertlog_channel, _part_alertlog_no_lock_on_cos, _part_macpush, _part_every_failure_pushed, _part_recovered_daily_only, _part_manual_stop_backfill, _part_manual_stop_not_selfheal, _part_notify_routing_main, _part_notify_channels, _part_notify_resilience]))
+    sys.exit(run_parts([_part_alert_dedup, _part_first_error_alert, _part_failure_alert, _part_group_long_alarm, _part_uptime_alarm, _part_errwatch_midnight_counts, _part_known_fixed_live, _part_unresolved, _part_maaend_chained_update_restart, _part_silent_green_guards, _part_alertlog_main, _part_alertlog_channel, _part_alertlog_no_lock_on_cos, _part_macpush, _part_every_failure_pushed, _part_recovered_daily_only, _part_manual_stop_backfill, _part_manual_stop_not_selfheal, _part_notify_routing_main, _part_notify_channels, _part_notify_resilience]))

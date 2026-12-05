@@ -2971,6 +2971,9 @@ def _flush_pending(eng) -> None:
                     eng._pending.pop((rec.script, rec.user), None)
                     eng._persist_pending()
                     eng.log_tails.pop(rec.run_id, None)
+                    if _is_restart_transition(eng, rec, day):
+                        log.info("↪️ %s 更新/中途重启后补跑走通（%s）", rec.script, rec.run_id)
+                        continue
                     passed = texts.makeup_passed(GAME[rec.script], where(eng, rec)[1])
                     why = "、".join(rec.failed_tasks or []) or "未写明具体失败项"
                     page = (rec.raw or {}).get("evidence_page") or ""

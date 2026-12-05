@@ -24,8 +24,10 @@ STALE_MIN = 10
 
 # Results kept in the marker. `couldnt_run` is the only one that does not count
 # as today's attempt.
-DISPATCHED, COULDNT_RUN, GAVE_UP, OK, FAILED, NO_RECORD = (
-    "dispatched", "couldnt_run", "gave_up", "ok", "failed", "no_record")
+DISPATCHED, COULDNT_RUN, GAVE_UP, OK, FAILED, NO_RECORD, UPDATE_RESTARTED = (
+    "dispatched", "couldnt_run", "gave_up", "ok", "failed", "no_record", "update_restarted")
+# 补跑过程中若 MaaEnd 连续装新版自重启（如 beta -> rc -> 正式版），最多允许接续派发几次（防死循环）。
+MAX_UPDATE_RESTARTS = 3
 # The note makeup.on_record gives a make-up the red button (停一切) stopped; unresolved.after_makeup
 # says it as stopped, not as failed.
 STOPPED_NOTE = "被停一切停掉"
@@ -101,11 +103,11 @@ def _now(now: datetime | None) -> datetime:
 
 def attempted(state_dir, day: str, script: str) -> bool:
     """True once the day's make-up for `script` is spent: dispatched (whatever came of
-    it) or given up. A dispatch that did not take (`couldnt_run`) is not an attempt."""
+    it) or given up. `couldnt_run` and chained `update_restarted` hops are not spent."""
     ent = read_marker(state_dir, day).get(script)
     if (str(state_dir), day) in _unreadable:
         return True                     # the day's marker is there but unreadable: see read_marker
-    return bool(ent) and ent.get("result") != COULDNT_RUN
+    return bool(ent) and ent.get("result") not in (COULDNT_RUN, UPDATE_RESTARTED)
 
 
 # ------------------------------------------------------------- candidates
@@ -820,7 +822,7 @@ def _give_up(state_dir, day: str, marker: dict, script: str, note: str, run_id: 
     `run_id` is the held failure it was for (unresolved.after_makeup tells it from a
     later round of the same day)."""
     ent = marker.get(script)
-    if isinstance(ent, dict) and ent.get("result") not in (None, COULDNT_RUN):
+    if isinstance(ent, dict) and ent.get("result") not in (None, COULDNT_RUN, UPDATE_RESTARTED):
         return
     ent = dict(ent or {})
     ent.update(result=GAVE_UP, note=note)
@@ -893,9 +895,28 @@ def maybe_run(eng, now: datetime | None = None) -> bool:
     eng._makeup_wait_note = ""
     rec = sorted(todo, key=lambda r: r.started)[0]   # one at a time: two games at once is not what a person does
     ent = dict(marker.get(rec.script) or {})
-    if (last := _at(ent.get("dispatched_at"))) is not None and (now - last).total_seconds() < RETRY_GAP_S:
+    prev_result = ent.get("result")
+    if prev_result == COULDNT_RUN and (last := _at(ent.get("dispatched_at"))) is not None and (now - last).total_seconds() < RETRY_GAP_S:
         return True
-    tries = int(ent.get("tries") or 0) + 1
+    tries = 1 if prev_result == UPDATE_RESTARTED else int(ent.get("tries") or 0) + 1
+    upd_ver = str((rec.raw or {}).get("maaend_update_restart") or "").strip() if rec.script == "MaaEnd" else ""
+    if upd_ver:
+        ent["update_restart_dispatch"] = True
+        vers = list(ent.get("update_versions") or [])
+        if upd_ver not in vers:
+            vers.append(upd_ver)
+        ent["update_versions"] = vers
+        if ent.get("last_update_run_id") != rec.run_id:
+            ent["update_restarts"] = int(ent.get("update_restarts") or 0) + 1
+            ent["last_update_run_id"] = rec.run_id
+    elif prev_result == UPDATE_RESTARTED:
+        ent["update_restarts"] = int(ent.get("update_restarts") or 0) + 1
+        ent.pop("update_restart_dispatch", None)
+    else:
+        ent.pop("update_restart_dispatch", None)
+    if prev_result == UPDATE_RESTARTED:
+        for _k in ("record", "record_user", "record_finished", "seen_running_at"):
+            ent.pop(_k, None)
     ent.update({"dispatched_at": now.isoformat(), "tries": tries, "run_id": rec.run_id,
                 "failed": list(rec.failed_tasks or []), "result": DISPATCHED, "note": ""})
     if rec.script == "MaaEnd":
@@ -1024,7 +1045,8 @@ def _belongs(ent: dict, rec, since: datetime) -> bool:
 def on_record(eng, rec) -> None:
     """Book the make-up's own record into the marker; on success, tie the earlier
     failures to it on the ledger (raw.makeup_ok), so the report reads them as retried."""
-    if rec.script not in SCRIPTS or rec.transitional:
+    is_upd_restart = bool(rec.script == "MaaEnd" and (rec.raw or {}).get("maaend_update_restart"))
+    if rec.script not in SCRIPTS or (rec.transitional and not is_upd_restart):
         return
     found = _find_entry(eng.cfg.state_dir, rec.script, rec.started)
     if found is None:
@@ -1034,6 +1056,32 @@ def on_record(eng, rec) -> None:
         return
     from ark_relay.core import texts  # noqa: PLC0415
     stopped = bool((rec.raw or {}).get("manual_stop")) or any(texts.AUTOMAS_MANUAL_STOP in str(t) for t in (rec.failed_tasks or []))
+    if is_upd_restart and not rec.ok and not stopped:
+        ver = str((rec.raw or {}).get("maaend_update_restart") or "").strip()
+        prev_vers = list(ent.get("update_versions") or [])
+        restarts = int(ent.get("update_restarts") or 0)
+        ent["record"] = rec.run_id
+        ent["record_user"] = rec.user
+        ent["record_finished"] = rec.finished.astimezone(SERVER_TZ).isoformat()
+        if (ver and ver in prev_vers) or restarts >= MAX_UPDATE_RESTARTS:
+            ent["result"] = FAILED
+            ent["note"] = (f"MaaEnd 重复安装同一版本 {ver} 后重启" if (ver and ver in prev_vers)
+                           else f"MaaEnd 连续装新版重启超过 {MAX_UPDATE_RESTARTS} 次（最新 {ver}）")
+            marker[rec.script] = ent
+            _write_marker(eng.cfg.state_dir, day, marker)
+            _machinecheck(eng, {"kind": "补跑", "script": rec.script, "day": day, "result": dict(ent)})
+            log.info("补跑：%s %s 没成（%s）", rec.script, rec.run_id, ent["note"])
+            return
+        if ver and ver not in prev_vers:
+            prev_vers.append(ver)
+        ent["update_versions"] = prev_vers
+        ent["result"] = UPDATE_RESTARTED
+        ent["note"] = f"补跑中又装新版 {ver} 后重启，接着再派一趟"
+        marker[rec.script] = ent
+        _write_marker(eng.cfg.state_dir, day, marker)
+        log.info("🔁 补跑：MaaEnd %s 又装新版 %s 后重启（已重派 %d/%d 次），接着再派一趟",
+                 rec.run_id, ver, restarts, MAX_UPDATE_RESTARTS)
+        return
     ent["result"] = OK if rec.ok and not stopped else FAILED
     ent["record"] = rec.run_id
     ent["record_user"] = rec.user

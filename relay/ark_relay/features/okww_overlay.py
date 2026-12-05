@@ -27,6 +27,8 @@ _TARGET_CN: dict[str, str] = {
     "overlay-contracts": "覆盖层契约表",
     "src": "上游源码目录",
     "StartController._do_start": "命令行带起任务防取消",
+    "HwndWindow.do_update_window_size": "热更新重启防误退",
+    "BaseWWTask.wait_login": "热更新重启等待登录",
     "DailyTask.claim_battle_pass": "战令领奖",
     "DailyTask.claim_daily": "每日活跃领奖",
     "DailyTask.get_total_daily_points": "每日活跃度读取",

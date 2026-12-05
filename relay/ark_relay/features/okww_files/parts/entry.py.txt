@@ -54,6 +54,152 @@ def _install_param_start():
     _applied.append(label)
 
 
+# -- 热更新重启防误退：游戏提示「游戏即将重启」等待期间暂不因游戏窗口关闭而退出 OK-WW --
+_HOTFIX_RESTART_RE = re.compile(
+    r"Game update completed|will restart|游戏即将重启|遊戲即將重啟|游戏更新完成|遊戲更新完成",
+    re.I,
+)
+_HOTFIX_GRACE_S = 180.0
+_hotfix_restart_until = [0.0]
+
+
+class _HotfixBasicOptionsView:
+    """只读代理：热更新重启窗口期拦截 Exit App when Game Exits，绝不写回磁盘配置。"""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def get(self, key, default=None):
+        if key == "Exit App when Game Exits":
+            return False
+        return self._inner.get(key, default)
+
+    def __getitem__(self, key):
+        if key == "Exit App when Game Exits":
+            return False
+        return self._inner[key]
+
+    def __contains__(self, key):
+        return key in self._inner
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+class _HotfixGlobalConfigProxy:
+    """只读代理：拦截 Basic Options 读取并返回屏蔽退出开关的只读视图。"""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def get_config(self, key):
+        got = self._inner.get_config(key)
+        if key == "Basic Options" and got is not None and callable(getattr(got, "get", None)):
+            return _HotfixBasicOptionsView(got)
+        return got
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def _install_hotfix_restart_guard():
+    try:
+        from ok.device.capture_methods.hwnd_window import HwndWindow
+    except Exception:  # noqa: BLE001
+        _skipped.append({
+            "what": "HwndWindow.do_update_window_size",
+            "why": "上游没有这个类了（文件缺失或导入失败）",
+        })
+    else:
+        win_label = "HwndWindow.do_update_window_size"
+        win_upstream = getattr(HwndWindow, "do_update_window_size", None)
+        if win_upstream is None or not callable(win_upstream):
+            _skipped.append({"what": win_label, "why": "上游没有这个方法了（改名或删了）"})
+        else:
+            def do_update_window_size(self):
+                if time.monotonic() < _hotfix_restart_until[0]:
+                    orig_gc = getattr(self, "global_config", None)
+                    if orig_gc is not None:
+                        self.global_config = _HotfixGlobalConfigProxy(orig_gc)
+                        try:
+                            return win_upstream(self)
+                        finally:
+                            self.global_config = orig_gc
+                return win_upstream(self)
+
+            if why := _sig_mismatch(win_upstream, do_update_window_size):
+                _skipped.append({"what": win_label, "why": why})
+            else:
+                HwndWindow.do_update_window_size = do_update_window_size
+                _applied.append(win_label)
+
+    try:
+        from src.task.BaseWWTask import BaseWWTask
+    except Exception:  # noqa: BLE001
+        _skipped.append({
+            "what": "BaseWWTask.wait_login",
+            "why": "上游没有这个类了（文件缺失或导入失败）",
+        })
+    else:
+        login_label = "BaseWWTask.wait_login"
+        login_upstream = getattr(BaseWWTask, "wait_login", None)
+        if login_upstream is None or not callable(login_upstream):
+            _skipped.append({"what": login_label, "why": "上游没有这个方法了（改名或删了）"})
+        else:
+            def wait_login(self):
+                sentinel = object()
+                inst_dict = getattr(self, "__dict__", None)
+                old_log = inst_dict.get("log_info", sentinel) if isinstance(inst_dict, dict) else sentinel
+                old_click = inst_dict.get("click", sentinel) if isinstance(inst_dict, dict) else sentinel
+                orig_log = self.log_info
+                orig_click = self.click
+                armed = [False]
+
+                def _arm(why):
+                    first = not armed[0]
+                    armed[0] = True
+                    _hotfix_restart_until[0] = time.monotonic() + _HOTFIX_GRACE_S
+                    if first:
+                        try:
+                            orig_log(f"ark: 检测到游戏热更新重启（{why}），重启等待期间暂不因游戏退出而关闭 OK-WW")
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                def guarded_log_info(message, *a, **kw):
+                    if _HOTFIX_RESTART_RE.search(str(message or "")):
+                        _arm("热更新提示")
+                    return orig_log(message, *a, **kw)
+
+                def guarded_click(*a, **kw):
+                    after = kw.get("after_sleep", 0)
+                    if isinstance(after, (int, float)) and not isinstance(after, bool) and after >= 30:
+                        _arm(f"确认重启等待 {after} 秒")
+                    return orig_click(*a, **kw)
+
+                self.log_info = guarded_log_info
+                self.click = guarded_click
+                try:
+                    return login_upstream(self)
+                finally:
+                    if isinstance(inst_dict, dict):
+                        if old_log is sentinel:
+                            inst_dict.pop("log_info", None)
+                        else:
+                            inst_dict["log_info"] = old_log
+                        if old_click is sentinel:
+                            inst_dict.pop("click", None)
+                        else:
+                            inst_dict["click"] = old_click
+                    if armed[0]:
+                        _hotfix_restart_until[0] = 0.0
+
+            if why := _sig_mismatch(login_upstream, wait_login):
+                _skipped.append({"what": login_label, "why": why})
+            else:
+                BaseWWTask.wait_login = wait_login
+                _applied.append(login_label)
+
+
 def _current_overlay_sha() -> str:
     """计算当前生效 ark_overrides.py 文件字节的 SHA-256 前 16 位，供中继校验报告新鲜度（#208）。"""
     src_file = globals().get("__file__")
@@ -118,6 +264,14 @@ except Exception:  # noqa: BLE001 - 绝不阻断 OK-WW 正常启动
     _skipped.append({
         "what": f"StartController._do_start（{PARAM_START}）",
         "why": "安装命令行待启动挂钩时发生异常",
+        "detail": traceback.format_exc()[-300:],
+    })
+try:
+    _install_hotfix_restart_guard()
+except Exception:  # noqa: BLE001 - 绝不阻断 OK-WW 正常启动
+    _skipped.append({
+        "what": "BaseWWTask.wait_login",
+        "why": "安装热更新重启防误退挂钩时发生异常",
         "detail": traceback.format_exc()[-300:],
     })
 try:
