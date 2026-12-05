@@ -34,14 +34,6 @@ _session: dict = {"sk": None, "made_at": 0.0}     # 带 TTL 与锁保护，防�
 _probe: dict = {"p": {}}    # one slot, replaced whole (see _probe_stamina)
 
 
-def invalidate_skland_session() -> None:
-    """使缓存的森空岛会话失效，下次状态上报时重新登录刷新。"""
-    with _SESSION_LOCK:
-        _session["sk"] = None
-        _session["made_at"] = 0.0
-        _probe["p"] = {}
-
-
 def probe() -> dict:
     """{"at": unix time the session was made, "dungeon": {...}} or {"at", "错误": why};
     {} before any session (or after one failed)."""

@@ -240,10 +240,6 @@ AK_STAGE_EXPIRED_FALLBACK = "🔁 活动结束已切回 1-7"
 BANNER_NOT_READ = "· 卡池：没取到"
 
 
-def banner_not_read_section(why: str) -> str:
-    return f"🎴 卡池（时间为北京时间）\n{BANNER_NOT_READ}（三个游戏这次都没取到：{why}；原因已推群）"
-
-
 def ak_activity_open_body(name: str, kind_zh: str, start_txt: str,
                           end_txt: str = "", rerun: bool = False,
                           opening_today: bool = False) -> str:

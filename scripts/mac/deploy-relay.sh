@@ -313,6 +313,8 @@ for rel in changed:
         picked.add("tests/test_iron_rules_gate.py")
     if rel.startswith("scripts/mac/"):
         picked.add("tests/test_ops_gates.py")
+        if p.name == "estop.sh":
+            picked.add("tests/test_estop_layout.py")
 
 existing = [t for t in sorted(picked) if (root / "relay" / t).exists()]
 if not existing:

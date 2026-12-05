@@ -95,3 +95,6 @@ df3b5ad7 declined #217 reward state machine v5 (fixes for stranger VETO on v4), 
 e7b00b94 declined #217 read-only observation hook (branch obs-217-readonly), under zero-context review 11-30 15:xx; ships only after review and Gemini A.
 98ff7aba declined #217 read-only observation hook v2 (branch obs-217-readonly), superseded by 26efe0b2 on the same branch; under review.
 26efe0b2 declined #217 read-only observation hook v3 (branch obs-217-readonly), under zero-context review 11-30 16:xx; ships only after review and Gemini A.
+# 12-06 02:42, verified against main (9845f747, Claude A blind audit PASS):
+3887b4d4 b superseded by 9845f747 (all 6 Slice-1 fixes verified present in full Wave-1/2 build on main)
+c0fd47e1 declined docs/cn-comments worktree archive (AST-identical comments-only + fsdocs.config.json, no runtime fix)
