@@ -250,8 +250,8 @@ Returns {"started", "ended" (datetimes, ended None when no end event),
 
 
 # The four MaaEnd tasks whose AUTO-MAS log has only 「任务开始」 / 「任务完成」: whether
-# they did their job is read from MaaFW's own steps (task_trail), by machine check #28
-# (machinechecks/runs.py) and by the ledger's 「没证据」 rule (core.maaend_unverified,
+# they did their job is read from MaaFW's own steps (task_trail), by the ledger's
+# 「没证据」 rule (core.maaend_unverified,
 # through raw['tasks_trail'] booked by alarm.records._mark_task_trails).
 TRAIL_TASKS = ("赠送干员礼物", "装备制造", "转交委托", "环境监测")
 TRAIL_RULES = {
@@ -871,7 +871,7 @@ def _is_fw_log_line(line: str) -> bool:
 
 
 def _line_has_storage_full(line: str, *, from_fw: bool = False) -> bool:
-    """判断单行日志是否真实命中「仓储空间已满」（供 collector_maaend 与 machinechecks #30 共用的唯一口径）。
+    """判断单行日志是否真实命中「仓储空间已满」（唯一口径）。
 
     - 框架日志行（`from_fw=True` 或 `_is_fw_log_line(line)`）：严格走 `maafw_parser.ocr_hit_contains`，
       物理排除 `[param_.expected=["仓储空间已满"]]` 规则投毒，同时保留真实框架 OCR 命中；

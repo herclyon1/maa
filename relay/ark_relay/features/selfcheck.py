@@ -2,7 +2,7 @@
 
 scripts/mac/lib/healthcheck.py is the hand-run sign-off check. Everything else in it
 is already judged by the relay itself (boot self-check, the daily report's relay
-lines, the machine checks). These four were not, so they run here once after every
+lines). These four were not, so they run here once after every
 finished morning / evening shift. The 游戏-中继二 session's scope cut of 10-10 23:3x
 listed six; 验收 dropped MAA's IfActivityFirst and IfFight on 10-11 (his own phone
 settings - his 09-11 「管我刷什么干嘛」 - and the daily report is for him to read):
@@ -197,7 +197,7 @@ SECRET_PATTERNS = (
 )
 _SECRET_RES = [(re.compile(p.decode("ascii")), r.decode("ascii")) for _n, p, r in SECRET_PATTERNS]
 # The game UID as OK-WW's OCR reads it off the screen: the label, a colon, the digits
-# (lint-repo.sh item 12). The digits become UIDREDACT cut to their length.
+# (lint-repo.sh item 3). The digits become UIDREDACT cut to their length.
 UID_RE = re.compile("(特征码(?::|：) *)([0-9]+)")
 MASK = "<已隐藏>"          # scripts/mac/redact.py's MASK
 # scripts/mac/redact.py SECRET_KEY_HINTS / SECRET_KEY_ALLOW (test_verify.py keeps them equal).
@@ -984,12 +984,11 @@ def _replay_calendar(miss: "re.Match | None", img: "re.Match | None") -> None:
     """The 10-06 06:20:17 calendar read again, as this version runs it: another source
     (the first banner's end + 1 min) had already given the second half's time, so
     _wuwa_second_half passes notes=None. The image reader returns the 78 OCR lines
-    the log quoted. Then machine check #2 judges the trace through judge()."""
+    the log quoted."""
     from types import SimpleNamespace  # noqa: PLC0415
 
     from ark_relay.core.config import SERVER_TZ  # noqa: PLC0415
     from ark_relay.features import banners as hub  # noqa: PLC0415
-    from ark_relay.features import machinecheck as mc  # noqa: PLC0415
 
     ver = (miss and miss.group(1)) or (img and img.group(2)) or "3.7"
     pool = (miss and miss.group(2)) or "余心所向九死未悔"
@@ -1003,17 +1002,6 @@ def _replay_calendar(miss: "re.Match | None", img: "re.Match | None") -> None:
     end = datetime(2026, 10, 22, 9, 59)
     tr = hub.Trace.new()
     hub._wuwa_calendar_start(notice, pool, now, end, lambda _url: ocr, None, tr)
-    mc.load()
-    only = {"#2": mc.CHECKS["#2"]}
-    saved = dict(mc.CHECKS)
-    mc.CHECKS.clear()
-    mc.CHECKS.update(only)
-    try:
-        with tempfile.TemporaryDirectory() as td:
-            mc.judge(td, "banners", {"trace": tr, "now": now}, notifier=None)
-    finally:
-        mc.CHECKS.clear()
-        mc.CHECKS.update(saved)
 
 
 def _replay_snapshot(labels: "set[str]") -> None:

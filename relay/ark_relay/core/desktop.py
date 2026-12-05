@@ -794,7 +794,7 @@ class Desktop:
         # `spawn_hidden` 用于截屏/纯读屏等无窗口后台任务，绝不抢前台焦点。
         self._spawn = spawn or self._spawn_default
         self._spawn_hidden = spawn_hidden or spawn or self._spawn_hidden_default
-        # 记录每次桌面助手调用的问答明细，供上线核对（machinechecks/system.py #60-#62）读取。
+        # 记录每次桌面助手调用的问答明细。
         self.trace: list[dict] = []
 
     TRACE_KEEP = 300

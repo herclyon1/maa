@@ -1810,7 +1810,7 @@ def _part_tape():  # noqa: C901
         st = fresh(bj(2026, 10, 12, 12))
         akid = "AK" + "ID" + "Ab1" * 11                        # built here so this file holds no key shape
         hook = "https://qyapi.weixin.qq.com/cgi-bin/" + "webhook/send?key=" + "1a2b3c4d-" * 4
-        uid = "\u7279\u5f81\u7801" + "\uff1a" + "123456789"        # the UID label, built here (lint item 11)
+        uid = "\u7279\u5f81\u7801" + "\uff1a" + "123456789"        # the UID label, built here (lint item 3)
         body = json.dumps({"link": f"x.zip?q-ak={akid}&q-signature={'ab' * 20}", "hook": hook,
                            "Password": "hunter2hunter2", "MirrorChyanCDK": "x" * 20, "ocr": f"id {uid}",
                            "keyword": "kept"}).encode()
@@ -2427,14 +2427,10 @@ def _part_maa_config_rejected():
     from ark_relay.features import makeup
     from ark_relay.core import ledger as core
     from ark_relay.core import engine as eng_mod
-    from ark_relay.features import machinecheck as _mc
     from ark_relay.features.collector_maa import parse_maa_log
     from ark_relay.core.config import SERVER_TZ, Config
     from ark_relay.core.ledger import State
 
-    _mc.load()
-    _mc_real = dict(_mc.CHECKS)
-    _mc.CHECKS.clear()     # machine checks have their own tests (tests/test_mc.py)
 
     FX = fx_dir(Path(__file__), "fixtures") / "maa-2026-10-10"
     SANITY_UNREAD = getattr(texts, "SANITY_UNREAD", "理智没读到")   # getattr: the red run predates it
@@ -2553,7 +2549,6 @@ def _part_maa_config_rejected():
     if "--show" in sys.argv and group:
         print("\n----- alarm -----\n" + group[-1][0] + "\n" + body + "\n-----------------")
 
-    _mc.CHECKS.update(_mc_real)
 
 
 def _part_maa_start_watchdog():
@@ -2971,7 +2966,6 @@ def _part_maa_unreachable():
     from ark_relay.core.ledger import State
     from ark_relay.features import gameupdate
     from ark_relay.features import makeup
-    from ark_relay.features import machinecheck as mc
 
     CORPUS = fx_dir(HERE, "gamesim") / "corpus" / "maa" / "history"
 
@@ -3010,10 +3004,6 @@ def _part_maa_unreachable():
     sd = tmpdir()
     e = engine(sd)
     check("补跑的判断：没开始干活，可以补", makeup.maa_work_done(e, rec), "")
-    makeup.never_started(e, rec)
-    row = mc.read(sd).get("#65") or {}
-    check("#65 过了", row.get("status"), mc.PASS)
-    check("#65 没往群里推", [t for t, _, alert in e.notifier.sent if alert], [])
     State(sd).append_ledger(rec)
     check("客户端更新后会重跑它", gameupdate.needs_rerun(sd, rec.started, "MAA"), True)
 
@@ -4144,7 +4134,7 @@ def _part_slice_l_activity_and_okww_outcome():
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from ark_relay.core import collector, texts
     from ark_relay.core.config import SERVER_TZ
-    from ark_relay.features import activity, machinechecks, makeup, outcome
+    from ark_relay.features import activity, makeup, outcome
 
     print("[1. activity.next_moment: 冷却已过且被阻塞时不再返回过去时刻]")
     st_dir = tmpdir()
@@ -4200,9 +4190,6 @@ def _part_slice_l_activity_and_okww_outcome():
           [(c.ok, outcome.WEEKLY_SHORT_SAY in c.detail, "没核实领到" in c.detail,
             texts.plain(c.label), texts.plain(c.detail)) for c in chk_mixed],
           [(False, True, True, [], [])])
-    c4_res = machinechecks._c4({"rec": types.SimpleNamespace(script="OK-WW"), "raw": {}, "log_text": mixed})
-    check("上机核对 #4 不放绿（判失败）", (c4_res is not None and c4_res.status, "没核实领到" in c4_res.evidence),
-          (machinechecks.FAIL, True))
 
     mixed_old_stop = HEAD + OCR.format(k=3) + CLAIM + BACK.format(k=3, n=2) + CLAIM + NOWAVE + NOWAVE_END
     check("旧版波片不足带「这一趟按失败结束」＋未核实：weekly_incomplete_reason 仍非空且日报不写已完成",

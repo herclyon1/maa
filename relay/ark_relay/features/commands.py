@@ -78,7 +78,7 @@ def _nest(path: str, value) -> dict:
 # Config-field helpers, the AUTO-MAS client and the red button live in sibling
 # modules. Names other code reaches as `commands.<name>` are re-exported here:
 # mas_post (snapshot.py), the estop names (boot_stages.py, alarm/handle.py,
-# alarm/records.py, machinechecks/phone_banners.py). `_mas` is bound here on
+# alarm/records.py). `_mas` is bound here on
 # purpose: the functions below read this module's `_mas`, so a test that
 # replaces `commands._mas` fakes the backend for them.
 

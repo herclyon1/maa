@@ -1291,7 +1291,7 @@ def _part_stop_during_boot():
 
     STAGES = ("selfupdate", "flush_copies", "patch_okww", "automas_jobfix", "backfill_manual_stops", "announce_update",
               "evidence_sources", "inbox_and_phone", "stagegate", "selfcheck", "preupdate",
-              "reenable_maaend", "collect_watch", "gameupdate", "annihilation", "machinecheck")
+              "reenable_maaend", "collect_watch", "gameupdate", "annihilation")
 
 
     def boot(stop_during: str | None, updated: bool = False) -> list[str]:

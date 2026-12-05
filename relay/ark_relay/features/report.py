@@ -670,7 +670,7 @@ def deploys_line(state_dir, day: str) -> str:
 def daily_tech_sections(eng, day: str) -> list[tuple[str, str]]:
     """(heading, text) of everything technical the day's report used to carry (D-1010)."""
     from ark_relay.features import errwatch  # noqa: PLC0415
-    from ark_relay.features import machinecheck, selfcheck  # noqa: PLC0415
+    from ark_relay.features import selfcheck  # noqa: PLC0415
     sd = eng.cfg.state_dir
     out: list[tuple[str, str]] = []
 
@@ -684,7 +684,6 @@ def daily_tech_sections(eng, day: str) -> list[tuple[str, str]]:
         out.append(("今天中继改了什么", changes))
     titled(selfcheck.daily_section(day))
     titled(errwatch.daily_section(sd, day))
-    titled(machinecheck.daily_section(sd))
     # Same steps as _compose_daily, so the lines match the rows the report shows.
     entries = [collector.refresh_raw(e, eng.cfg.history_dir, getattr(eng.cfg, "maaend_dir", None))
                for e in eng.state.read_ledger(day)]

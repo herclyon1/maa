@@ -5111,7 +5111,6 @@ def _part_state_pusher_concurrency():
                 "win32com", "win32com.client")
 
     import boot_stages
-    from ark_relay.features import machinecheck as mc
     from ark_relay.features import phone
 
     print("[StatePusher 并发 __call__ 串行执行 _publish，且不阻塞 answered / 停止前]")
@@ -5192,8 +5191,11 @@ def _part_state_pusher_concurrency():
 
     print("\n[_start_phone_channel 并发 publish_state：tally 计数与 #39 始终一致]")
 
+    boxes: list = []
+
     class SlowBox:
         def __init__(self, topic, pin, state_dir, cos=None):
+            boxes.append(self)
             self.topic, self.cos, self.enabled = topic, cos, True
             self.quota = phone.Quota(state_dir)
             self.last_error, self.last_route = "", ""
@@ -5255,11 +5257,8 @@ def _part_state_pusher_concurrency():
         for t in workers:
             t.join(5)
         push("关机前")
-        row = mc.read(sd2).get("#39") or {}
-        ev = str(row.get("evidence") or "")
-        check("#39 记录精确：上报 5 次、送到 4 次、失败 1 次带真实原因",
-              ("上报状态 5 次，送到 4 次（腾讯云 4）" in ev, "1 份没送到" in ev, "ntfy 回 502" in ev),
-              (True, True, True))
+        check("开机 1 次 + 并发 3 次 + 关机前 1 次：5 次上报一次不丢",
+              sum(b._n for b in boxes), 5)
     finally:
         lg.propagate = prev_prop
         lg.removeHandler(null_h)

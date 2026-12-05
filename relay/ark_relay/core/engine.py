@@ -259,7 +259,6 @@ def _automas_busy(automas_dir=None, now: "datetime | None" = None):
         if amas and (app_open := _open_other_mode_tasks(amas, None, cur)):
             log.info("AUTO-MAS 日志里有未结束的 %s 任务（%s），按在忙处理",
                      app_open[0].mode, app_open[0].id[:8])
-            _note_other_modes(None, True, now=cur, app_tasks=app_open)
             return True
         return None
     busy = _judge_snapshot(snap)
@@ -270,7 +269,6 @@ def _automas_busy(automas_dir=None, now: "datetime | None" = None):
             busy = True
             log.info("AUTO-MAS 运行快照未列，但日志里有未结束的 %s 任务（%s），按在忙处理",
                      app_open[0].mode, app_open[0].id[:8])
-    _note_other_modes(snap, busy, now=cur, app_tasks=app_open)
     return busy
 
 
@@ -300,92 +298,14 @@ def _okww_up() -> bool:
     return time.time() - newest < OKWW_QUIET_MIN * 60
 
 
-# Where _note_other_modes keeps what it saw and finds AUTO-MAS's app.log; set by
-# Engine.__init__ (a process that built no engine notes nothing).
+# Where AUTO-MAS's app.log is found; set by Engine.__init__.
 _BUSY_SEEN: dict = {"state_dir": None, "automas_dir": None}
-BUSY_FILE = "machinecheck-busy.json"      # read by machinechecks/system.py (#18)
 # An app.log task with no end line counts as open for this long after its start.
 OTHER_MODE_OPEN_MIN = 30
 HANDLE_TRIES = 3
 # A given-up record (queues.given_up) is dropped from that list after this many days.
 GIVEN_UP_KEEP_DAYS = 30
 _APPLOG_TAIL = 512 * 1024
-
-
-def _note_other_modes(snap, busy: bool, now: "datetime | None" = None,
-                      app_tasks: "list | None" = None) -> None:
-    """Keep, for machine check #18, what AUTO-MAS's runtime-snapshot said while a
-    task of a mode other than AutoProxy (a 设置脚本 session, say) was open: whether it
-    was counted as running. A master edit made during such a session is copied over
-    when it ends (docs/BACKLOG.md), so it has to count.
-
-    Listed in the snapshot and unfinished, or caught via app.log (`app_tasks`): counted.
-    Not listed at all while app.log has its 「创建任务」 line (OTHER_MODE_OPEN_MIN old at
-    most) and no end line, with the caller reporting `busy=False`: not counted. One entry
-    per task and answer. Never raises."""
-    state_dir = _BUSY_SEEN["state_dir"]
-    if not state_dir:
-        return
-    try:
-        _note_other_modes_in(Path(state_dir), _BUSY_SEEN["automas_dir"], snap, busy,
-                             (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ),
-                             app_tasks=app_tasks)
-    except Exception:  # evidence for a check; never in the way of the answer
-        log.debug("没记下调度程序非代理任务的忙闲", exc_info=True)
-
-
-def _note_other_modes_in(state_dir: Path, automas_dir, snap, busy: bool, now: datetime,
-                         app_tasks: "list | None" = None) -> None:
-    import json  # noqa: PLC0415
-    from ark_relay.core.config import atomic_write_text  # noqa: PLC0415
-    # 统一使用带年份的完整 ISO-8601 时间戳（避免跨年歧义）
-    at = now.strftime("%Y-%m-%d %H:%M:%S")
-    found: list[dict] = []
-    for task in (snap or {}).get("tasks") or []:
-        tid = str((task or {}).get("taskId") or "")
-        mode = str((task or {}).get("mode") or "")
-        if mode and mode != "AutoProxy" and _task_unfinished(task):
-            states = "、".join(f"{i.get('name')} {i.get('status')}" for i in _task_items(task))
-            found.append({"at": at, "task": tid, "mode": mode, "busy": True,
-                          "line": f"快照里列着、没完成：{states or '还没有状态'}"})
-    if app_tasks:
-        for t in app_tasks:
-            found.append({"at": at, "task": t.id, "mode": t.mode, "busy": True,
-                          "line": f"调度程序日志 {t.created:%H:%M:%S} 创建任务 {t.id[:8]}，"
-                                  f"模式 {t.mode}，快照未列但按日志判为在忙"})
-    if not busy and automas_dir:
-        for t in _open_other_mode_tasks(automas_dir, snap, now):
-            found.append({"at": at, "task": t.id, "mode": t.mode, "busy": False,
-                          "line": f"调度程序日志 {t.created:%H:%M:%S} 创建任务 {t.id[:8]}，"
-                                  f"模式 {t.mode}，触发来源 {t.source}，还没有结束那一行；快照里没有它"})
-    if not found:
-        return
-    path = state_dir / BUSY_FILE
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        data = {}
-    except OSError as exc:
-        # 已有记录文件读失败时显式报 ERROR 并 fail-closed 退出，绝不按空覆写清盘
-        log.error("读取非代理任务记录文件 %s 失败（%s: %s），拒绝按空覆写清盘",
-                  path.name, type(exc).__name__, exc, exc_info=True)
-        return
-    else:
-        try:
-            data = json.loads(raw)
-        except ValueError as exc:
-            log.error("非代理任务记录文件 %s JSON 已损坏（%s），拒绝按空覆写清盘",
-                      path.name, exc, exc_info=True)
-            return
-        if not isinstance(data, dict):
-            log.error("非代理任务记录文件 %s 格式异常（非 JSON 对象），拒绝按空覆写清盘", path.name)
-            return
-    seen = data.get("seen") if isinstance(data.get("seen"), list) else []
-    known = {(o.get("task"), o.get("busy")) for o in seen if isinstance(o, dict)}
-    new = [o for o in found if (o["task"], o["busy"]) not in known]
-    if new:
-        state_dir.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(path, json.dumps({"seen": (seen + new)[-50:]}, ensure_ascii=False, indent=1))
 
 
 # A skip of a queue (跳过模式, skip_today) that did not take effect, or whose restore
@@ -887,8 +807,6 @@ class Engine:
         import threading  # noqa: PLC0415
         self._gu_day = day
 
-        games = "、".join(gameupdate.pending(self.state.dir))
-
         def work() -> None:
             from ark_relay.features import commands  # noqa: PLC0415
             try:
@@ -903,13 +821,8 @@ class Engine:
                         # the next tick must ask AUTO-MAS, not reuse a 「nothing runs」
                         # read cached before the re-run was dispatched (清单-1108 A-14).
                         forget_scripts_cache()
-                try:
-                    notes, problems, reran = gameupdate.run_deferred(
-                        self.cfg, now=now, dispatch=_dispatch)
-                finally:
-                    # Every screen the update read (gameupdate.last_trace): the
-                    # machine checks #60-#62 judge from it.
-                    self._machinecheck("gameupdate", {"game": games, "screens": gameupdate.last_trace()})
+                notes, problems, reran = gameupdate.run_deferred(
+                    self.cfg, now=now, dispatch=_dispatch)
                 for n in notes:
                     self.notifier.send(texts.GAME_UPDATE, n)
                 if reran:
@@ -924,19 +837,6 @@ class Engine:
         self._gu_thread = threading.Thread(target=work, name="game-update", daemon=True)
         self._gu_thread.start()
         log.info("游戏更新：队列已跑完，后台开始更新 %s", "、".join(gameupdate.pending(self.state.dir)))
-
-    def _machinecheck(self, event: str, ctx: dict) -> None:
-        """Hand one event to the machine checks (machinecheck.py). Never raises: a
-        broken check must not break the relay's own path (judge logs it as ERROR)."""
-        if not getattr(self.cfg, "state_dir", None):
-            return
-        try:
-            from ark_relay.features import machinecheck  # noqa: PLC0415
-            from ark_relay.core.statestore import StateStore  # noqa: PLC0415
-            machinecheck.judge(self.cfg.state_dir, event, ctx, notifier=self.notifier,
-                               version=str(StateStore(self.cfg.state_dir).get("versions", "code") or ""))
-        except Exception:
-            log.exception("上机核对（%s）自己出错，这一步照常", event)
 
     # ---------- decide held-back failures ----------
 
@@ -1364,9 +1264,7 @@ class Engine:
         "a shutdown is already scheduled", no privilege) returns False, which sends
         the caller (shutdown.execute_tick / ShutdownExecutionFSM) back to deciding on the next tick; the
         ERROR line is the alarm (errwatch). The 「60 秒后关机」 line is written only
-        after the command was accepted: machine checks #37/#38
-        (machinechecks/system.py POWER_OFF) read it as proof the relay powered the
-        machine off.
+        after the command was accepted.
         """
         # /d p:4:1 records the power-off as planned ("Application: Maintenance
         # (Planned)"); without /d, "If p or u aren't specified, the restart or

@@ -495,7 +495,6 @@ def _part_f6_alert_routing_and_zero_weakening():
         texts.AUTOMAS_CONTRACT,
         texts.ANNIHILATION_OFF,
         texts.RUN_LIMIT_STUCK,
-        texts.machinecheck_failed("#R02", "终末地脚本预更新已交由调度程序接管（测试版通道）"),
         texts.stage_gate_warn("早班"),
         "⚠️ 终末地早班没干完",
         "🩺 中继自己报错了",

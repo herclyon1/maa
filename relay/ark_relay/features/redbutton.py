@@ -291,8 +291,7 @@ def estop_label(windows, started: datetime, finished: datetime) -> str:
 
 # What the last red-button press saw in its final check, before it answered:
 # {"alive": [exe names], "live": [(taskId, label)] or None (AUTO-MAS could not be
-# asked), "rounds": 1 or 2, "at": ISO time}. The machine check #16 compares it
-# with the answer (machinechecks/phone_banners.py); {} before any press.
+# asked), "rounds": 1 or 2, "at": ISO time}; {} before any press.
 ESTOP_LAST: dict = {}
 
 

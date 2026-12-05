@@ -1325,11 +1325,6 @@ def save_trace(state_dir, now: datetime, text: str, tr: "Trace", notifier=None) 
     """Keep the section with its provenance next to the state, one file per day
     (`banners/YYYY-MM-DD.json`), so any line in a report can be traced to the
     URL and field it came from without re-fetching anything.
-
-    Then the machine checks of the banner section are judged on what was just
-    built (machinecheck event "banners": #2 #3 #8 #9 #58 #66 #67 #68). `notifier` is the
-    relay's when the caller has it; without it a check that did not hold goes
-    to the group through errwatch with its own title and evidence.
     """
     try:
         d = Path(state_dir) / "banners"
@@ -1351,11 +1346,6 @@ def save_trace(state_dir, now: datetime, text: str, tr: "Trace", notifier=None) 
         }, ensure_ascii=False, indent=1))
     except OSError:
         log.warning("卡池来源记录写不进去", exc_info=True)
-    try:
-        from ark_relay.features import machinechecks as phone_banners  # noqa: PLC0415 - imports this module
-        phone_banners.fire(state_dir, "banners", {"trace": tr, "text": text, "now": now}, notifier)
-    except Exception:
-        log.exception("卡池那一段的上机核对没能做")
 
 
 def opening_tomorrow(now: datetime,

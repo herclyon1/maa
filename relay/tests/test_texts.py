@@ -91,7 +91,7 @@ def _part_texts_gate_main():  # noqa: C901
     _HEDGE_ONLY = [v for v in texts.VAGUE if v not in ("未知错误", "这一步", "有问题", "出错")] + list(texts.JARGON)
     vague_hits = []
     _scanned_literals = 0
-    for f in sorted([p for p in (ROOT / "ark_relay").rglob("*.py") if not {"okww_files", "machinechecks", "machinechecks.py"} & set(p.parts)]) + [ROOT / "service.py", ROOT / "boot_stages.py"]:
+    for f in sorted([p for p in (ROOT / "ark_relay").rglob("*.py") if not {"okww_files"} & set(p.parts)]) + [ROOT / "service.py", ROOT / "boot_stages.py"]:
         for ln, val in _user_facing_literals(f):
             _scanned_literals += 1
             if f.name == "texts.py" and (val in texts.VAGUE or val in texts.JARGON):
@@ -109,14 +109,14 @@ def _part_texts_gate_main():  # noqa: C901
     print("[代码里不许再出现写死的通知标题]")
     bad = []
     pat = re.compile(r"notifier\.send(?:_group)?\(\s*f?\"")
-    for f in list([p for p in (ROOT / "ark_relay").rglob("*.py") if not {"okww_files", "machinechecks", "machinechecks.py"} & set(p.parts)]) + [ROOT / "service.py", ROOT / "boot_stages.py"]:
+    for f in list([p for p in (ROOT / "ark_relay").rglob("*.py") if not {"okww_files"} & set(p.parts)]) + [ROOT / "service.py", ROOT / "boot_stages.py"]:
         if f.name == "texts.py":
             continue
         for i, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
             if pat.search(line) and not line.strip().startswith("#"):
                 bad.append(f"{f.name}:{i}: {line.strip()[:80]}")
     check("写死的标题为零", bad, [])
-    _scanned = len(list([p for p in (ROOT / "ark_relay").rglob("*.py") if not {"okww_files", "machinechecks", "machinechecks.py"} & set(p.parts)])) + 2
+    _scanned = len(list([p for p in (ROOT / "ark_relay").rglob("*.py") if not {"okww_files"} & set(p.parts)])) + 2
     check("确实扫到了文件（至少 20 个）", _scanned >= 20, True)
 
     print("[plain() 本身认得出问题]")
@@ -3571,7 +3571,7 @@ def _part_daily_techlog():
     tech = tech_of(e)
     check("技术日志在 <state>/../tech/<日期>.md",
           techlog.path_for(TODAY, e.cfg.state_dir) == (e.cfg.state_dir.parent / "tech" / f"{TODAY}.md").resolve())
-    for heading in ("今天中继改了什么", "中继自己记下的报错", "上机核对（部署后机器自己核）", "中继体检",
+    for heading in ("今天中继改了什么", "中继自己记下的报错", "中继体检",
                     "测试窗口里的记录（不计入日报）", "日报各行的证据包、版本和文件"):
         check(f"技术日志有「## HH:MM {heading}」", bool(re.search(rf"^## \d\d:\d\d {re.escape(heading)}$", tech, re.M)))
     check("部署说明在技术日志里", "周本领奖补回来了" in tech and "通知分三路" in tech)
@@ -4670,7 +4670,6 @@ def _part_relay_log_rotation():
     from ark_relay.features import evidence as error_evidence, evidence
     from ark_relay.features import selfcheck
     from ark_relay.core.config import SERVER_TZ
-    from ark_relay.features import machinechecks as mc_runs, machinechecks as mc_system
 
     try:
         from ark_relay.core import statestore as logfile
@@ -4812,9 +4811,6 @@ def _part_relay_log_rotation():
     out = evidence.slice_log(log_path, win, d / "slice" / "relay.log")
     check("证据切片带上了轮转前的那一段", out is not None and "本轮已处理完毕" in out.read_text(encoding="utf-8"), True)
 
-    check("上机核对读得到轮转前的那一段", "本轮已处理完毕" in mc_system.read_tail(str(log_path)), True)
-    check("上机核对（跑次）读得到轮转前的那一段",
-          any("本轮已处理完毕" in ln for ln in mc_runs._relay_today(now)), True)
 
     calls = []
     real_lines = selfcheck.daily_lines
@@ -5053,10 +5049,6 @@ def _part_config_skip():
     from ark_relay.features import errwatch, handle as missed
     from ark_relay.features import runwatch
     from ark_relay.features import shutdown
-    from ark_relay.features import machinecheck as _mc
-    _mc.load()
-    _mc_real = dict(_mc.CHECKS)
-    _mc.CHECKS.clear()
 
     class Notes:
         def __init__(self):
@@ -5265,7 +5257,6 @@ def _part_config_skip():
     check("then the shutdown no longer waits on the alarm (the unfixed shift holds it instead)",
           shutdown.decide(e6, at(9, 35, 8)).code, "shift-failed")
 
-    _mc.CHECKS.update(_mc_real)
 
 
 def _part_config_warn_once():

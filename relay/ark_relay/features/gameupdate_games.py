@@ -154,8 +154,8 @@ def _space_line(scr) -> str:
 
 
 def _trace(desk, **entry) -> None:
-    """One reading of a launcher or game screen for the machine checks of a game update
-    (Desktop.note; machinechecks/system.py). A desk without a trace is left alone."""
+    """One reading of a launcher or game screen (Desktop.note). A desk without a trace
+    is left alone."""
     note = getattr(desk, "note", None)
     if callable(note):
         try:

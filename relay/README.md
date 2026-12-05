@@ -82,7 +82,6 @@ Shared parts live in `ark_relay/core/`, feature modules live flat in `ark_relay/
 | `queues.py` | 队列开关改写与终末地失败重试次数固定守护 |
 | `stagegate.py` | 明日方舟关卡导航可达性预检门 |
 | `selfcheck.py` | 开机 12 项自检、早晚班收工体检、运行输入留档与发版前误报回放闸 |
-| `machinecheck.py` | 部署后上机自动核对注册与触发框架（核对项见 machinechecks） |
 | `selfupdate.py` | 按 `relay/manifest.json` 比对哈希自更新代码 |
 | `shutdown.py` | 早晚班收工自动关机显式有限状态机（`ShutdownFSM` / `ShutdownExecutionFSM`）与系统事件 1075 取消关机群报 |
 | `collector_maa.py` | 明日方舟 MAA 运行日志与掉落解析 |

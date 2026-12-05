@@ -1020,9 +1020,8 @@ _RELAY_PARTS = {
     "ark.sanity_plan": "理智安排", "ark.watch": "盯运行记录目录",
     "ark.procs": "程序列表", "ark.tape": "回放用的输入记录",
     "ark": "主程序", "ark.errwatch": "报错转发", "ark.error_evidence": "当天日志外送",
-    "ark.gamelog_errors": "游戏日志报错核对", "ark.outcome": "核对干没干成", "ark.logfile": "中继日志文件", "ark.machinecheck": "机器上的核对",
-    "ark.runs": "按每趟记录做的机器上核对", "ark.system": "中继自身的机器上核对",
-    "ark.macpush": "报警直送", "ark.phone_banners": "手机通道和卡池核对", "ark.shiftcheck": "收工体检",
+    "ark.gamelog_errors": "游戏日志报错核对", "ark.outcome": "核对干没干成", "ark.logfile": "中继日志文件",
+    "ark.macpush": "报警直送", "ark.shiftcheck": "收工体检",
     "ark.stagegate": "关卡能不能去的检查", "ark.techlog": "技术日志", "ark.weekgate": "鸣潮周常开关",
     "ark.procwatch": "关机防护", "ark.winproc": "程序管理", "ark.ak_activity": "明日方舟活动提醒", "ark.friend_events": "好友微信提醒",
 }
@@ -1831,9 +1830,6 @@ def samples() -> list[str]:
         retry_outcome(["基建任务", "选剑演武"], "10:35（东京 11:35）开始的", ["基建任务"], ["选剑演武"], []),
         retry_outcome(["装备制造", "转交委托"], "10:35（东京 11:35）开始的", [], [], ["装备制造", "转交委托"]),
         unverified_trail_lines([("装备制造", "终末地自己检查画面没过，把后面的任务全停了，这一项没做成")]),
-        machinecheck_section([("#28", "终末地四个任务看得到做成了", "A", "HEALED",
-                               "装备制造（10:34:11→10:34:16）没做成；同一天 09:30（东京 10:30）开始的那趟已经做成了，不用人管",
-                               "2026-10-08 10:35:00")], []),
         phone_busy_reason("echo_farm"),
         makeup_restore_failed_body(r"D:\ark\automas\data\x\Default\ConfigFile\mxu-MaaEnd.json",
                                    r"C:\ProgramData\ark-relay\state\makeup\narrow.json"),
@@ -1935,10 +1931,6 @@ def samples() -> list[str]:
         maaend_stuck_body(maaend_stall_reason(10, "15:30:03"), False, "结束命令 30 秒没返回"),
         maaend_stuck_body(maaend_agreement_reason(), True, ""),
         maaend_stuck_body(maaend_logged_out_reason(), True, ""),
-        machinecheck_failed("#4", "周本领奖"), machinecheck_failed_body("周本领奖", "领完奖再看选等级页，本周剩余次数没读到"),
-        machinecheck_section([("#4", "周本领奖", "A", "PASS", "领完奖本周剩余 3/3→2/3", "2026-10-06 21:40:00"),
-                              ("#11", "中继停下时推状态给手机", "B", "", "", "")],
-                             [("#14", ("等待时间改写往返", "要我们这边在电脑上跑一个工具"))]),
         estop_farm_left_body("", "MAA、OK-WW"),
         estop_not_clean_body("鸣潮；AUTO-MAS 还记着有任务在跑：早班", "MAA", ""),
         echo_farm_game_left(["鸣潮（读不到正在运行的程序列表，查不到它还开没开着）"]), echo_farm_no_claim_left(r"C:\ProgramData\ark-okww-farm.no-claim"),
@@ -1953,37 +1945,3 @@ def samples() -> list[str]:
     ]
 
 
-# ---- machine checks (machinecheck.py): changes confirmed on the machine by the machine ----
-MACHINECHECK_FAIL = "🔬 上机核对没过"
-
-
-def machinecheck_failed(cid: str, what: str) -> str:
-    return f"{MACHINECHECK_FAIL}：{cid} {what}"
-
-
-def machinecheck_failed_body(what: str, evidence: str) -> str:
-    return (f"部署后机器自己核对「{what}」，这一次没过。\n"
-            f"依据：{evidence or '（没有拿到依据）'}\n"
-            "每次核对没过都会再报一次，直到修好。")
-
-
-def machinecheck_section(rows: list, cannot: list) -> str:
-    """The daily report's 「上机核对」 lines. rows: (id, what, kind, status, evidence, at) - status
-    PASS / FAIL / HEALED (a PASS made up for by another run, machinecheck.daily_section)
-    or '' for not judged yet; cannot: (id, (what, why))."""
-    if not rows and not cannot:
-        return ""
-    mark = {"PASS": "✅", "FAIL": "❌"}
-    lines = []
-    for cid, what, kind, status, evidence, at in rows:
-        if status == "HEALED":
-            # A PASS only because another run of the day did what this one failed at.
-            lines.append(f"↻ {cid} {what}：这一趟没过，同一天另一趟补上了：{evidence}（{at[5:16]}）")
-        elif status in mark:
-            lines.append(f"{mark[status]} {cid} {what}：{evidence}（{at[5:16]}）")
-        else:
-            wait = "等正常跑一趟" if kind == "A" else "等它自己被触发"
-            lines.append(f"⏳ {cid} {what}：还没核（{wait}）")
-    for cid, (what, why) in cannot:
-        lines.append(f"✋ {cid} {what}：机器核不了，{why}")
-    return "上机核对（部署后机器自己核）\n" + "\n".join(lines)

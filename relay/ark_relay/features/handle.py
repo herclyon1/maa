@@ -8,8 +8,6 @@ import json
 import logging
 import re
 import dataclasses
-import functools
-import threading
 import os
 import shutil
 import tempfile
@@ -442,7 +440,7 @@ def _trail_whys(rec: RunRecord, items: list, entries: list) -> list:
     """[(task, what MaaEnd's own record shows)] for the items of the 「没证据」 alarm judged
     from it (raw['tasks_trail']: MaaEnd stopped itself inside the task and why, no step
     that did the job, ...), from this run's record first, else the day's latest run that
-    left it unbacked; the same verdict machine check #28 reads, so the alarm carries it."""
+    left it unbacked, so the alarm carries it."""
     out = []
     rows = [rec.raw or {}, *((e.get("raw") or {}) for e in reversed(entries) if e.get("script") == rec.script)]
     for t in items:
@@ -487,9 +485,6 @@ def _push_unverified(eng, rec: RunRecord) -> None:
         if sent_now:
             queued = bool(_push_now(eng, day, UNVERIFIED_KIND, key, texts.unverified_alarm(game, shift, len(items)), body))
         if sent_now or eng._already_alerted(day, mine):
-            from ark_relay.features import machinechecks as runs  # noqa: PLC0415
-            _UNVERIFIED[rec.run_id] = list(items)
-            runs.covered_28(eng.cfg.state_dir, rec.script, day, list(items))
             if sent_now and not queued and not eng._already_alerted(day, _key(UNVERIFIED_KIND, key)):
                 # Went out, but its own day mark did not land (unresolved.send said so in
                 # one ERROR, replay included): the mark of this record would fail on the
@@ -499,8 +494,7 @@ def _push_unverified(eng, rec: RunRecord) -> None:
                 try:
                     eng._mark_alerted(day, mine)
                 except Exception:  # sent (or queued); only which record sent it is not on file
-                    log.error("「没证据」已经发出（或排着下一轮发），但「是 %s 这一趟发的」没记下："
-                              "这一趟的记账若重放，上机核对第 28 条会单独再报一次", rec.run_id, exc_info=True)
+                    log.error("「没证据」已经发出（或排着下一轮发），但「是 %s 这一趟发的」没记下", rec.run_id, exc_info=True)
         else:
             # Only a replay of this record whose own mark did not land gets here: its alarm
             # went out under the same key the first time.
@@ -686,8 +680,7 @@ def _mark_task_shots(eng, rec: RunRecord) -> None:
     (task_shots.py). Game evidence for core.maaend_unverified only on records booked
     before raw['tasks_trail'] (_mark_task_trails): the picture shows the next task. A
     key of its own, so collector.refresh_raw (which re-parses only the log) never drops it.
-    raw['tasks_shot_files']: {task: that picture, relative to the state folder},
-    the evidence a machine check names (machinechecks/runs.py)."""
+    raw['tasks_shot_files']: {task: that picture, relative to the state folder}."""
     try:
         from ark_relay.features import collector_maaend  # noqa: PLC0415
         from ark_relay.features import task_shots  # noqa: PLC0415
@@ -724,8 +717,7 @@ def _mark_task_trails(eng, rec: RunRecord) -> None:
     maaend_fwlog.TRAIL_TASKS this run finished (its 「任务完成」, not a weekday skip):
     whether MaaFW's log holds its run, and whether its steps show the job done or
     nothing to do (maaend_fwlog.task_verdict). It is the game evidence of those tasks
-    for core.maaend_unverified, and machine check #28 reads its verdict from here
-    (machinechecks/runs.py) instead of reading MaaFW's log again; the desktop picture
+    for core.maaend_unverified; the desktop picture
     (_mark_task_shots) is no evidence, since it is taken 5-8 s after the task ended and
     shows the next one (task_shots.py).
 
@@ -736,8 +728,8 @@ def _mark_task_trails(eng, rec: RunRecord) -> None:
     this one included (_trail_miss_streak); 0 otherwise. Below
     maaend_fwlog.TRAIL_MISS_FAIL the unread tasks are left unjudged - logged at
     INFO and written to the technical log (reported to the group by
-    report._alert_daily_missing_readings and never put into the daily report) -
-    as #28 does; the tasks the log does hold are judged as usual.
+    report._alert_daily_missing_readings and never put into the daily report);
+    the tasks the log does hold are judged as usual.
 
     Booked here, while MaaFW's log still holds the run: MaaEnd clears its debug folder
     when it restarts. Keys of their own, so collector.refresh_raw keeps them. Always
@@ -1012,225 +1004,9 @@ def _healed_title(eng, rec: RunRecord, day: str) -> str:
 # Same logger as handle.py: relay.log names these lines "ark.handle".
 
 
-# What _verify_outcome found for each record it checked, until the record's machine
-# checks have read it (_judge_run pops it): the outcome checks, the summary and, for
-# OK-WW, the nest settings they were judged with.
-_OUTCOME: dict[str, dict] = {}
-# The items of the 「没证据」 alarm pushes._push_unverified sent (or kept for the next
-# tick) while each record was booked, until its machine checks have read them
-# (_judge_run pops it): #28 does not push a FAIL that alarm already carries.
-_UNVERIFIED: dict[str, list] = {}
-
-
 def _judged(rec: RunRecord, checks: list, who: str, **extra) -> str | None:
-    """outcome.summarize(checks, who), keeping the checks for the machine checks."""
-    msg = outcome.summarize(checks, who)
-    _OUTCOME[rec.run_id] = dict(extra, checks=list(checks), msg=msg)
-    return msg
-
-
-def _alert_days() -> list[str]:
-    """Yesterday and today in Beijing time, as the alarm copies name their day files."""
-    from ark_relay.features import errwatch as alertlog  # noqa: PLC0415
-    now = alertlog.beijing()
-    return [(now - timedelta(days=1)).strftime("%Y%m%d"), now.strftime("%Y%m%d")]
-
-
-def _alert_file(state_dir, day: str) -> Path:
-    return Path(state_dir) / "alerts" / f"{day}.jsonl"
-
-
-def _alert_sizes(state_dir) -> dict[str, int]:
-    """{day: bytes} of the alarm copies (alertlog.py) as they are now; 0 for a day with none."""
-    out: dict[str, int] = {}
-    for day in _alert_days():
-        try:
-            out[day] = _alert_file(state_dir, day).stat().st_size
-        except OSError:
-            out[day] = 0
-    return out
-
-
-def _alerts_since(state_dir, marks: dict[str, int]) -> list[dict]:
-    """The alarm copies written after `marks` (_alert_sizes): what went to the group since."""
-    rows: list[dict] = []
-    for day in dict.fromkeys([*marks, *_alert_days()]):
-        try:
-            data = _alert_file(state_dir, day).read_bytes()
-        except OSError:
-            continue
-        for line in data[marks.get(day, 0):].decode("utf-8", errors="replace").splitlines():
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(row, dict):
-                rows.append(row)
-    return rows
-
-
-class _RunWatch(logging.Handler):
-    """What happened while one record was handled, for its machine checks: which
-    records were held before, the relay's own WARNING / ERROR lines on this thread
-    (each reaches the group through errwatch unless it says it was delivered
-    already or recovered), and the alarms whose copies landed in state/alerts.
-
-    Never raises: not knowing leaves the checks less to read, never the record unbooked."""
-
-    def __init__(self, eng):
-        super().__init__(level=logging.WARNING)
-        self.eng = eng
-        self.thread = threading.get_ident()
-        self.errors: list[dict] = []
-        self.held_before: dict[str, RunRecord] = {}
-        self.marks: dict[str, int] = {}
-        self._logger = None
-
-    def emit(self, record: logging.LogRecord) -> None:
-        if record.thread != self.thread:
-            return
-        try:
-            from ark_relay.features import errwatch  # noqa: PLC0415
-            self.errors.append({"level": record.levelname, "logger": record.name,
-                                "msg": record.getMessage()[:500],
-                                "pushed": bool(getattr(record, errwatch.PUSHED, False))})
-        except Exception:  # noqa: BLE001 - a log line must never fail because of this
-            pass
-
-    def __enter__(self):
-        try:
-            self.held_before = {r.run_id: r for r in list(getattr(self.eng, "_pending", {}).values())}
-            self.marks = _alert_sizes(self.eng.cfg.state_dir)
-            from ark_relay.features import errwatch  # noqa: PLC0415
-            self._logger = logging.getLogger(errwatch.ARK)
-            self._logger.addHandler(self)
-        except Exception:
-            log.debug("上机核对的记录器没装上", exc_info=True)
-        return self
-
-    def __exit__(self, *exc) -> bool:
-        if self._logger is not None:
-            self._logger.removeHandler(self)
-        return False
-
-    def alerts(self) -> list[dict]:
-        try:
-            return _alerts_since(self.eng.cfg.state_dir, self.marks)
-        except Exception:
-            log.warning("读报警抄送出错，上机核对按没看到报警处理", exc_info=True)
-            return []
-
-
-def _test_run(eng, rec: RunRecord) -> bool:
-    """Inside a test window run-one.sh marked (core.split_test): not an unattended run."""
-    from ark_relay.features import report  # noqa: PLC0415
-    windows = report.test_windows(eng.cfg.state_dir)
-    return bool(core.split_test([{"started": rec.started.isoformat()}], windows)[1])
-
-
-def _update_restarts(eng, rec: RunRecord) -> dict:
-    """{run_id: {version, started, done, held}} for every MaaEnd update restart on the
-    ledger of the record's day and the day before (this record included): `done` is
-    the round of the same shift that got everything done (unresolved.done_in_shift),
-    '' when there is none; `held` whether it is still held for a later push."""
-    day = rec.started.astimezone(SERVER_TZ)
-    rows: dict[str, dict] = {}
-    for d in ((day - timedelta(days=1)).strftime("%Y-%m-%d"), day.strftime("%Y-%m-%d")):
-        for e in eng.state.read_ledger(d):
-            if e.get("script") == "MaaEnd" and (e.get("raw") or {}).get("maaend_update_restart"):
-                rows[str(e.get("run_id"))] = e
-    held = {r.run_id for r in eng._pending.values()}
-    out: dict = {}
-    for rid, e in rows.items():
-        r = _row_rec(e)
-        if r.started is None:
-            continue
-        try:
-            done = done_in_shift(eng, r)
-        except Exception:  # the check then has nothing to judge about it
-            log.warning("查不了 %s 那一班有没有做完的那趟，上机核对跳过它", rid, exc_info=True)
-            continue
-        out[rid] = {"version": str(e["raw"]["maaend_update_restart"]), "started": r.started.isoformat(),
-                    "done": done, "held": rid in held}
-    return out
-
-
-def _run_ctx(eng, rec: RunRecord, watch: _RunWatch) -> dict:
-    """The context of the 「run」 event (machinecheck.EVENTS): the record, its raw
-    dict, its run log, and what the relay did about it."""
-    text = ""
-    unreadable = False
-    if rec.log_path:
-        try:
-            text = Path(rec.log_path).read_text(encoding="utf-8", errors="replace")
-        except OSError as exc:
-            # The log-based checks return "not applicable" on empty text, which
-            # would read as "nothing to check" rather than "could not check".
-            log.warning("%s 的运行日志读不到（%s: %s），按日志判的上机核对这一趟都没判",
-                        rec.run_id, type(exc).__name__, exc)
-            text, unreadable = "", True
-    day = run_day(rec)
-    ctx = {
-        "rec": rec, "raw": rec.raw, "log_text": text, "day": day,
-        "outcome": _OUTCOME.get(rec.run_id),
-        "unverified_alarm": list(_UNVERIFIED.get(rec.run_id) or []),
-        "held_before": list(watch.held_before),
-        "held": [r.run_id for r in eng._pending.values()],
-        "unsent": [x[2] for x in getattr(eng, "_unsent_unresolved", []) or []],
-        "alerts": watch.alerts(),
-        "relay_errors": list(watch.errors),
-        "ledger": eng.state.read_ledger(day),
-        "test_run": _test_run(eng, rec),
-        "maaend_dir": eng.cfg.maaend_dir,
-    }
-    if hasattr(eng, "_already_alerted"):
-        # The day marks a #28 FAIL pushed at once is marked in once its push went out
-        # (runs._hold_28, Result.after_push), as settle_28 checks.
-        ctx["alerted"] = (eng._already_alerted, eng._mark_alerted)
-    if unreadable:
-        ctx["log_unreadable"] = True
-    if rec.script == "MaaEnd":
-        ctx["update_restarts"] = _update_restarts(eng, rec)
-    if rec.script == "OK-WW":
-        from ark_relay.features import okww_overlay  # noqa: PLC0415
-        ctx["overlay"] = okww_overlay.report_snapshot()
-    return ctx
-
-
-def _one_pass(fn):
-    """`fn` (handle._handle: one booking; handle._flush_pending: one tick's) as one
-    pass of machinecheck-runs.json reads (machinechecks/runs.py one_pass): a lock on
-    the file is waited out once in it, not on every read."""
-    @functools.wraps(fn)
-    def run(*args, **kwargs):
-        from ark_relay.features import machinechecks as runs  # noqa: PLC0415
-        with runs.one_pass():
-            return fn(*args, **kwargs)
-    return run
-
-
-def _settle_held(eng) -> None:
-    """Settle the machine-check FAILs kept while their run was held for its retry
-    (machinechecks/runs.py settle_28) whose hold is over: no record of that script and
-    user held any more, the script not running. After every booking and every
-    _flush_pending; never raises (a broken settle is an ERROR, which reaches the group,
-    and the FAILs stay kept for the next one). A machinecheck-runs.json that cannot be
-    read is one ERROR naming the holds stuck behind it until it reads again
-    (runs.held_stuck), not a settle skipped without a word."""
-    state_dir = getattr(getattr(eng, "cfg", None), "state_dir", None)
-    if not state_dir:
-        return
-    try:
-        from ark_relay.features import machinechecks as runs  # noqa: PLC0415
-        if not runs.held_stuck(state_dir):
-            return
-        held = {(r.script, r.user) for r in eng._pending.values()}
-        runs.settle_28(state_dir,
-                       lambda script, user: (script, user) not in held and not eng._script_running(script),
-                       eng.state.read_ledger, eng.notifier,
-                       alerted=(eng._already_alerted, eng._mark_alerted))
-    except Exception:
-        log.exception("上机核对等重试的那几条没结成（下一轮再结）")
+    """outcome.summarize(checks, who)."""
+    return outcome.summarize(checks, who)
 
 
 # Same logger as handle.py: relay.log names these lines "ark.handle".
@@ -1841,33 +1617,12 @@ def send(eng, day: str, kind: str, run_id: str, title: str, body: str) -> bool:
         eng._mark_alerted(day, key)
     except Exception:  # noqa: BLE001 - it went out; only the record of that failed
         # Not raised: the caller would keep an alarm that went out for the next tick
-        # and skip what follows a push (pushes._push_unverified: the cover of #28).
+        # and skip what follows a push.
         _log_unresolved.error("「%s」已进群，但「已进群」没记进 state.json：这条记录若重新处理一遍，会再推一次",
                   title, exc_info=True)
     _log_unresolved.warning("🚨 %s 已进群：%s", title, body.replace("\n", " ")[:300],
                 extra=errwatch.group_pushed(title, errs, eng.notifier))
-    # Judged once it went out: one that did not is said above and tried again.
-    machinecheck(eng, {"kind": kind, "run_id": run_id, "day": day, "title": title, "body": body,
-                       "sent": True})
     return True
-
-
-def machinecheck(eng, ctx: dict) -> None:
-    """Hand one alarm decision to the machine checks (ark_relay/features/selfcheck/machinecheck.py, event
-    「unresolved」; #21 / #34 / #55 in machinechecks/system.py). `copies` says whether
-    the sender keeps the alarm copy those checks look in (notify.Notifier.alert_log).
-    Never raises: a broken check must not break an alarm (judge logs it as ERROR)."""
-    state_dir = getattr(getattr(eng, "cfg", None), "state_dir", None)
-    if not state_dir:
-        return
-    try:
-        from ark_relay.features import machinecheck as mc  # noqa: PLC0415
-        from ark_relay.core.statestore import StateStore  # noqa: PLC0415
-        notifier = getattr(eng, "notifier", None)
-        mc.judge(state_dir, "unresolved", dict(ctx, copies=hasattr(notifier, "alert_log")),
-                 notifier=notifier, version=str(StateStore(state_dir).get("versions", "code") or ""))
-    except Exception:  # noqa: BLE001
-        _log_unresolved.exception("上机核对（报警那一步）自己出错，报警照常")
 
 
 def retry_unsent(eng) -> None:
@@ -2690,20 +2445,9 @@ No _mark_downtime here: the mark (⏸, mark_pending, the relay's re-run) is for
     return title, body
 
 
-@_one_pass
 def _handle(eng, rec: RunRecord) -> None:
-    """Book one run record, then let the machine checks read what happened
-    (machinecheck.py, event 「run」).
-
-    The checks run only after the record was handled to the end: one whose
-    handling broke off is replayed on the next tick and judged then."""
-    watch = _RunWatch(eng)
-    with watch:
-        _book(eng, rec)
-    _judge_run(eng, rec, watch)
-    # A check's FAIL kept while a run was held for its retry: this booking may have
-    # ended the hold (the retry got through) or sent the alarm that carries it.
-    _settle_held(eng)
+    """Book one run record."""
+    _book(eng, rec)
 
 
 def _book_own_run(eng, rec: RunRecord) -> None:
@@ -2903,130 +2647,106 @@ def _hold_restart(eng, rec: RunRecord, key: tuple) -> None:
              _restart_result(rec))
 
 
-@_one_pass
 def _flush_pending(eng) -> None:
-    """待脚本重试/补跑结束后结算所有暂存失败记录，并推进上机核对。"""
-    try:
-        if getattr(eng, "_unsent_unresolved", None):
-            retry_unsent(eng)
-        if not eng._pending:
-            return
+    """待脚本重试/补跑结束后结算所有暂存失败记录。"""
+    if getattr(eng, "_unsent_unresolved", None):
+        retry_unsent(eng)
+    if not eng._pending:
+        return
 
-        # 只等待失败脚本自身重试结束，不等整班队列全部跑完再报错。
-        for rec in list(eng._pending.values()):
-            if eng._script_running(rec.script):
+    # 只等待失败脚本自身重试结束，不等整班队列全部跑完再报错。
+    for rec in list(eng._pending.values()):
+        if eng._script_running(rec.script):
+            continue
+        if (rec.raw or {}).get("hand_started"):
+            # The last failed attempt of a task a person started (_hold_hand_started):
+            # its retries are over, so its alarm goes out now, saying whose run it was.
+            # Not a shift's: no update-restart, make-up or maintenance branch below.
+            title, body = _failure_alarm(eng, rec, texts.HAND_STARTED_NOTE, held=True)
+            if not send(eng, run_day(rec), "手动", rec.run_id, title, body):
                 continue
-            if (rec.raw or {}).get("hand_started"):
-                # The last failed attempt of a task a person started (_hold_hand_started):
-                # its retries are over, so its alarm goes out now, saying whose run it was.
-                # Not a shift's: no update-restart, make-up or maintenance branch below.
-                title, body = _failure_alarm(eng, rec, texts.HAND_STARTED_NOTE, held=True)
-                if not send(eng, run_day(rec), "手动", rec.run_id, title, body):
-                    continue
+            eng._pending.pop((rec.script, rec.user), None)
+            eng._persist_pending()
+            eng.log_tails.pop(rec.run_id, None)
+            log.info("🖐 %s %s 是有人在 AUTO-MAS 上手动开的（任务 %s），同一任务里没有后来跑成的，已报群",
+                     rec.script, rec.run_id, rec.raw.get("hand_started"))
+            continue
+        if _update_restart_done(eng, rec):
+            continue
+        day = run_day(rec)
+        attempts = _attempts(eng, rec, day)
+        # Could not get into the game, with an official maintenance window or update
+        # notice behind it (handle._mark_downtime, _confirm_unreachable):
+        # every such record goes to the group, with that notice in the text; no
+        # make-up (gameupdate re-runs it after the queue).
+        raw = rec.raw or {}
+        maint = raw.get("maintenance")
+        if maint or (rec.script == "MaaEnd" and raw.get("maaend_unreachable")):
+            hint = maint or raw.get("maaend_unreachable_why") or efstatus.update_hint()
+            note = _evidence_note(eng, rec)      # ships the bundle first when the record has none
+            page = raw.get("evidence_page") or ""
+            from ark_relay.features.collector_maaend import _UNREACHABLE_QUICK_SEC  # noqa: PLC0415
+            body = (texts.cant_enter_body(rec.script, attempts, bool(maint), str(hint or ""),
+                                          _UNREACHABLE_QUICK_SEC)
+                    + (f"\n证据包：{page}" if page else f"\n{note}" if note else ""))
+            if errs := eng.notifier.send(texts.cant_enter(rec.script), body, alert=True):
+                log.error("进不了游戏的告警推送出错，保留待重发：%s", "；".join(errs))
+                continue  # if it cannot be sent, come back next tick
+            eng._pending.pop((rec.script, rec.user), None)
+            eng._persist_pending()
+            eng.log_tails.pop(rec.run_id, None)
+            log.info("⏸ %s 进不了游戏（尝试 %d 次），已报群", rec.script, attempts)
+            continue
+        if rec.script in ("MAA", "MaaEnd"):
+            # A person would restart the game and run just the failed part once
+            # more before calling it a fault (makeup.py). Held until the make-up is
+            # over. Still failed, or no make-up for it -> the group hears of it now,
+            # 补跑未成推未解决故障群告警；补跑走通同样通过 alert=True 直推企微群排查原故障（绝不进日报）。
+            from ark_relay.features import makeup  # noqa: PLC0415
+            # MAA refused the config itself: no make-up can help, so it is refused
+            # here and the alarm goes out on this tick, not after maybe_run's.
+            makeup.refuse_rejected(eng, rec)
+            verdict, phrase = after_makeup(eng, rec)
+            if verdict == WAIT:
+                continue
+            if verdict == PASSED:
                 eng._pending.pop((rec.script, rec.user), None)
                 eng._persist_pending()
                 eng.log_tails.pop(rec.run_id, None)
-                log.info("🖐 %s %s 是有人在 AUTO-MAS 上手动开的（任务 %s），同一任务里没有后来跑成的，已报群",
-                         rec.script, rec.run_id, rec.raw.get("hand_started"))
-                continue
-            if _update_restart_done(eng, rec):
-                continue
-            day = run_day(rec)
-            attempts = _attempts(eng, rec, day)
-            # Could not get into the game, with an official maintenance window or update
-            # notice behind it (handle._mark_downtime, _confirm_unreachable):
-            # every such record goes to the group, with that notice in the text; no
-            # make-up (gameupdate re-runs it after the queue).
-            raw = rec.raw or {}
-            maint = raw.get("maintenance")
-            if maint or (rec.script == "MaaEnd" and raw.get("maaend_unreachable")):
-                hint = maint or raw.get("maaend_unreachable_why") or efstatus.update_hint()
-                note = _evidence_note(eng, rec)      # ships the bundle first when the record has none
-                page = raw.get("evidence_page") or ""
-                from ark_relay.features.collector_maaend import _UNREACHABLE_QUICK_SEC  # noqa: PLC0415
-                body = (texts.cant_enter_body(rec.script, attempts, bool(maint), str(hint or ""),
-                                              _UNREACHABLE_QUICK_SEC)
-                        + (f"\n证据包：{page}" if page else f"\n{note}" if note else ""))
-                if errs := eng.notifier.send(texts.cant_enter(rec.script), body, alert=True):
-                    log.error("进不了游戏的告警推送出错，保留待重发：%s", "；".join(errs))
-                    continue  # if it cannot be sent, come back next tick
-                eng._pending.pop((rec.script, rec.user), None)
-                eng._persist_pending()
-                eng.log_tails.pop(rec.run_id, None)
-                log.info("⏸ %s 进不了游戏（尝试 %d 次），已报群", rec.script, attempts)
-                continue
-            if rec.script in ("MAA", "MaaEnd"):
-                # A person would restart the game and run just the failed part once
-                # more before calling it a fault (makeup.py). Held until the make-up is
-                # over. Still failed, or no make-up for it -> the group hears of it now,
-                # 补跑未成推未解决故障群告警；补跑走通同样通过 alert=True 直推企微群排查原故障（绝不进日报）。
-                from ark_relay.features import makeup  # noqa: PLC0415
-                # MAA refused the config itself: no make-up can help, so it is refused
-                # here and the alarm goes out on this tick, not after maybe_run's.
-                makeup.refuse_rejected(eng, rec)
-                verdict, phrase = after_makeup(eng, rec)
-                if verdict == WAIT:
+                if _is_restart_transition(eng, rec, day):
+                    log.info("↪️ %s 更新/中途重启后补跑走通（%s）", rec.script, rec.run_id)
                     continue
-                if verdict == PASSED:
-                    eng._pending.pop((rec.script, rec.user), None)
-                    eng._persist_pending()
-                    eng.log_tails.pop(rec.run_id, None)
-                    if _is_restart_transition(eng, rec, day):
-                        log.info("↪️ %s 更新/中途重启后补跑走通（%s）", rec.script, rec.run_id)
-                        continue
-                    passed = texts.makeup_passed(GAME[rec.script], where(eng, rec)[1])
-                    why = "、".join(rec.failed_tasks or []) or "未写明具体失败项"
-                    page = (rec.raw or {}).get("evidence_page") or ""
-                    body = (f"{GAME[rec.script]} 这一轮原失败于：{why}（共跑 {attempts} 次），后续自动补跑已走通。"
-                            + (f"\n证据包：{page}" if page else "")
-                            + "\n原故障仍需排查，已交给我们这边查原因。")
-                    ew = _errwatch()
-                    errs = eng.notifier.send(passed, body, alert=True)
-                    log.warning("%s（尝试 %d 次）：补跑走通，已报群排查原故障", passed, attempts,
-                                extra=ew.alarm(passed, body) if errs else ew.group_pushed(passed, errs, eng.notifier))
-                    _self_heal_red(eng, f"{rec.script} {rec.run_id} {passed}", why)
-                    continue
-                if not _push_unresolved(eng, rec, phrase, attempts):
-                    continue  # still on disk, retry next tick
-                eng._pending.pop((rec.script, rec.user), None)
-                eng._persist_pending()
-                eng.log_tails.pop(rec.run_id, None)
-                log.info("❌ %s 没处理好，已进群（%s；尝试 %d 次）", rec.script, phrase, attempts)
+                passed = texts.makeup_passed(GAME[rec.script], where(eng, rec)[1])
+                why = "、".join(rec.failed_tasks or []) or "未写明具体失败项"
+                page = (rec.raw or {}).get("evidence_page") or ""
+                body = (f"{GAME[rec.script]} 这一轮原失败于：{why}（共跑 {attempts} 次），后续自动补跑已走通。"
+                        + (f"\n证据包：{page}" if page else "")
+                        + "\n原故障仍需排查，已交给我们这边查原因。")
+                ew = _errwatch()
+                errs = eng.notifier.send(passed, body, alert=True)
+                log.warning("%s（尝试 %d 次）：补跑走通，已报群排查原故障", passed, attempts,
+                            extra=ew.alarm(passed, body) if errs else ew.group_pushed(passed, errs, eng.notifier))
+                _self_heal_red(eng, f"{rec.script} {rec.run_id} {passed}", why)
                 continue
-            # Every final failure is pushed, the same step failing again the same day
-            # included.
-            note = _evidence_note(eng, rec)
-            title, body = core.format_failure(rec, _diagnosis(eng, rec))
-            body = texts.failed_body_head(attempts) + _restart_note(rec) + body + (f"\n{note}" if note else "")
-            errors = eng.notifier.send(title, body, alert=True)
-            if errors:
-                log.error("告警推送出错，保留待重发: %s", "；".join(errors))
+            if not _push_unresolved(eng, rec, phrase, attempts):
                 continue  # still on disk, retry next tick
             eng._pending.pop((rec.script, rec.user), None)
-            eng._persist_pending()   # only now is it safe to forget
-            log.info("❌ %s 最终失败，告警已推送（尝试 %d 次）", rec.script, attempts)
-    finally:
-        _settle_held(eng)
+            eng._persist_pending()
+            eng.log_tails.pop(rec.run_id, None)
+            log.info("❌ %s 没处理好，已进群（%s；尝试 %d 次）", rec.script, phrase, attempts)
+            continue
+        # Every final failure is pushed, the same step failing again the same day
+        # included.
+        note = _evidence_note(eng, rec)
+        title, body = core.format_failure(rec, _diagnosis(eng, rec))
+        body = texts.failed_body_head(attempts) + _restart_note(rec) + body + (f"\n{note}" if note else "")
+        errors = eng.notifier.send(title, body, alert=True)
+        if errors:
+            log.error("告警推送出错，保留待重发: %s", "；".join(errors))
+            continue  # still on disk, retry next tick
+        eng._pending.pop((rec.script, rec.user), None)
+        eng._persist_pending()   # only now is it safe to forget
+        log.info("❌ %s 最终失败，告警已推送（尝试 %d 次）", rec.script, attempts)
 
 
-# ---------- machine checks (machinecheck.py, event 「run」) ----------
-
-
-def _judge_run(eng, rec: RunRecord, watch: _RunWatch) -> None:
-    """machinecheck.judge(event 「run」) for a record just handled. A broken check or
-    context is an ERROR of its own (it reaches the group), never a broken booking."""
-    try:
-        from ark_relay.features import machinecheck  # noqa: PLC0415
-        try:
-            version = str(eng.state.store.get("versions", "code") or "")
-        except Exception:  # noqa: BLE001 - a version missing from the verdict is no reason to skip it
-            version = ""
-        machinecheck.judge(eng.cfg.state_dir, "run", _run_ctx(eng, rec, watch),
-                           version=version, notifier=eng.notifier)
-    except Exception:
-        log.exception("上机核对没跑成（%s；记账照常）", rec.run_id)
-    finally:
-        _OUTCOME.pop(rec.run_id, None)
-        _UNVERIFIED.pop(rec.run_id, None)
-
-__all__ = ['MAAEND_NOTHING_TO_RUN', 'MAAEND_NOTHING_TO_RUN_LOG', 'SAME_ROUND', 'SHOT_AFTER_S', 'SHOT_BEFORE_S', 'UNVERIFIED_KIND', '_MAA_LOG_TAIL', '_MAA_TS', '_UNVERIFIED_WHY', '_alert_days', '_alert_file', '_alert_key', '_alert_sizes', '_alerted_file', '_alerts_since', '_already_alerted', '_drop_alarms_for_manual', '_judged', '_maaend_app_log', '_maaend_new_shots', '_maintenance_today', '_mark_alerted', '_mark_no_self_exit', '_okww_master_config', '_okww_nest_expected', '_state_relative', '_test_run', '_update_restarts', '_verify_outcome', 'backfill_manual_stops', 'log']
+__all__ = ['MAAEND_NOTHING_TO_RUN', 'MAAEND_NOTHING_TO_RUN_LOG', 'SAME_ROUND', 'SHOT_AFTER_S', 'SHOT_BEFORE_S', 'UNVERIFIED_KIND', '_MAA_LOG_TAIL', '_MAA_TS', '_UNVERIFIED_WHY', '_alert_key', '_alerted_file', '_already_alerted', '_drop_alarms_for_manual', '_judged', '_maaend_app_log', '_maaend_new_shots', '_maintenance_today', '_mark_alerted', '_mark_no_self_exit', '_okww_master_config', '_okww_nest_expected', '_state_relative', '_verify_outcome', 'backfill_manual_stops', 'log']

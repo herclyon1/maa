@@ -202,9 +202,8 @@ def _part_wal_concurrency_and_migration():
 
 
 def _part_fail_closed_corruption():
-    """② 损坏状态文件/回执/忙闲记录读失败一律 fail-closed 显式报错，绝不按空覆写清盘；原子写核验。"""
+    """② 损坏状态文件/回执读失败一律 fail-closed 显式报错，绝不按空覆写清盘；原子写核验。"""
     from ark_relay import __main__ as cli_main
-    from ark_relay.core import engine as engine_mod
     from ark_relay.core import statestore
     from ark_relay.core.config import SERVER_TZ, Config
     from ark_relay.core.statestore import StateCorruptError, StateStore
@@ -299,18 +298,8 @@ def _part_fail_closed_corruption():
         modes.set_tacet_shots(d_tacet, False)
         check("set_tacet_shots(False) 清除生效", modes.tacet_shots_on(d_tacet), False)
 
-        print("\n[3. engine._note_other_modes_in 与 shutdown._forfeited / relay_poweroff_recorded 读失败 fail-closed]")
-        d_busy = tmpdir("corrupt-busy-")
-        busy_file = d_busy / engine_mod.BUSY_FILE
-        broken_busy = "{broken-busy"
-        busy_file.write_text(broken_busy, encoding="utf-8")
-        err_logs.clear()
-        snap_other = {"tasks": [{"taskId": "t-cfg", "mode": "ScriptConfig", "task_info": [{"name": "MaaEnd", "status": "运行"}]}]}
+        print("\n[3. shutdown._forfeited / relay_poweroff_recorded 读失败 fail-closed]")
         now = datetime(2026, 11, 28, 22, 0, tzinfo=SERVER_TZ)
-        engine_mod._note_other_modes_in(d_busy, None, snap_other, True, now)
-        check("损坏 machinecheck-busy.json 未被按空覆写清盘", busy_file.read_text(encoding="utf-8"), broken_busy)
-        check("记录了 ark.engine ERROR 日志", any(n == "ark.engine" for n, _ in err_logs), True)
-
         # shutdown._forfeited & relay_poweroff_recorded 读失败均打 ERROR 且 fail-closed
         err_logs.clear()
         broken_eng = types.SimpleNamespace(
@@ -702,110 +691,103 @@ def _part_runwatch_liveness_and_hardcap():
     from ark_relay.core import engine as eng_mod, texts
     from ark_relay.core.config import SERVER_TZ, Config
     from ark_relay.core.ledger import State
-    from ark_relay.features import machinecheck as _mc, runwatch
+    from ark_relay.features import runwatch
 
-    _mc.load()
-    saved_mc = dict(_mc.CHECKS)
-    _mc.CHECKS.clear()
-    try:
-        base = tmpdir("rw-live-")
-        mas = base / "AUTO-MAS"
-        (mas / "config").mkdir(parents=True)
-        (mas / "debug").mkdir()
-        (mas / "config" / "QueueConfig.json").write_text(json.dumps({
-            "instances": [{"uid": "q_am", "type": "QueueConfig"}],
-            "q_am": {
-                "Info": {"Name": "早班", "TimeEnabled": True},
-                "SubConfigsInfo": {
-                    "TimeSet": {"0": {"Info": {"Enabled": True, "Time": "09:00"}}},
-                    "QueueItem": {"0": {"Info": {"ScriptId": "s1"}}},
-                },
+    base = tmpdir("rw-live-")
+    mas = base / "AUTO-MAS"
+    (mas / "config").mkdir(parents=True)
+    (mas / "debug").mkdir()
+    (mas / "config" / "QueueConfig.json").write_text(json.dumps({
+        "instances": [{"uid": "q_am", "type": "QueueConfig"}],
+        "q_am": {
+            "Info": {"Name": "早班", "TimeEnabled": True},
+            "SubConfigsInfo": {
+                "TimeSet": {"0": {"Info": {"Enabled": True, "Time": "09:00"}}},
+                "QueueItem": {"0": {"Info": {"ScriptId": "s1"}}},
             },
-        }), encoding="utf-8")
-        (mas / "config" / "ScriptConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
-        (mas / "debug" / "app.log").write_text("", encoding="utf-8")
+        },
+    }), encoding="utf-8")
+    (mas / "config" / "ScriptConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
+    (mas / "debug" / "app.log").write_text("", encoding="utf-8")
 
-        def mk_eng():
-            sd = tmpdir("rw-sd-")
-            cfg = Config(history_dir=base / "hist", state_dir=sd, automas_dir=mas)
-            sent: list = []
-            e = eng_mod.Engine(
-                cfg,
-                source=types.SimpleNamespace(fetch=lambda seen: []),
-                state=State(sd),
-                notifier=types.SimpleNamespace(sent=sent, send=lambda t, b="", alert=False, **k: sent.append((t, b, alert)) or []),
-            )
-            e._scripts_running = lambda: True
-            return e, sent
+    def mk_eng():
+        sd = tmpdir("rw-sd-")
+        cfg = Config(history_dir=base / "hist", state_dir=sd, automas_dir=mas)
+        sent: list = []
+        e = eng_mod.Engine(
+            cfg,
+            source=types.SimpleNamespace(fetch=lambda seen: []),
+            state=State(sd),
+            notifier=types.SimpleNamespace(sent=sent, send=lambda t, b="", alert=False, **k: sent.append((t, b, alert)) or []),
+        )
+        e._scripts_running = lambda: True
+        return e, sent
 
-        def at(hh: int, mm: int) -> datetime:
-            return datetime(2026, 11, 28, hh, mm, tzinfo=SERVER_TZ)
+    def at(hh: int, mm: int) -> datetime:
+        return datetime(2026, 11, 28, hh, mm, tzinfo=SERVER_TZ)
 
-        print("[1. 健康慢跑超过旧 7 天基线（60+30=90m），日志仍在推进且未达硬上限 -> 0 误报]")
-        e1, sent1 = mk_eng()
-        live_snap = {"tasks": [{
-            "taskId": "live-1", "mode": "AutoProxy", "queueId": "q_am",
-            "log": "2026-11-28 10:43:10 正在打周本第 2 轮...",
-            "task_info": [{"name": "MAA", "status": "完成"}, {"name": "OK-WW", "status": "运行"}],
-        }]}
-        with mock.patch.object(runwatch, "planned_minutes", lambda *a: (60, 7)):
-            runwatch.check_overrun(e1, at(10, 45), live_snap)
-        check("健康慢跑（105m > 旧基线 90m，但日志 2 分钟前仍在推进且 < 150m 硬上限）：不误报", sent1, [])
+    print("[1. 健康慢跑超过旧 7 天基线（60+30=90m），日志仍在推进且未达硬上限 -> 0 误报]")
+    e1, sent1 = mk_eng()
+    live_snap = {"tasks": [{
+        "taskId": "live-1", "mode": "AutoProxy", "queueId": "q_am",
+        "log": "2026-11-28 10:43:10 正在打周本第 2 轮...",
+        "task_info": [{"name": "MAA", "status": "完成"}, {"name": "OK-WW", "status": "运行"}],
+    }]}
+    with mock.patch.object(runwatch, "planned_minutes", lambda *a: (60, 7)):
+        runwatch.check_overrun(e1, at(10, 45), live_snap)
+    check("健康慢跑（105m > 旧基线 90m，但日志 2 分钟前仍在推进且 < 150m 硬上限）：不误报", sent1, [])
 
-        print("\n[2. 上周一异常长跑把旧基线拉高到 220m，今天脚本 09:20 卡死 25 分钟 -> 立刻报停滞不干等 13:10]")
-        e2, sent2 = mk_eng()
-        stalled_snap = {"tasks": [{
-            "taskId": "stall-1", "mode": "AutoProxy", "queueId": "q_am",
-            "log": "2026-11-28 09:20:00 卡在加载界面...",
-            "task_info": [{"name": "MAA", "status": "完成"}, {"name": "OK-WW", "status": "运行"}],
-        }]}
-        with mock.patch.object(runwatch, "planned_minutes", lambda *a: (220, 7)):
-            runwatch.check_overrun(e2, at(9, 45), stalled_snap)
-        check("被上周一 220m 污染基线时，09:45 停滞 25 分钟仍立刻告警", len(sent2), 1)
-        check("告警正文说明停滞且过人话闸门（无术语「进程」）",
-              ("活跃度停滞检测" in sent2[0][1], texts.plain(sent2[0][1])), (True, []))
+    print("\n[2. 上周一异常长跑把旧基线拉高到 220m，今天脚本 09:20 卡死 25 分钟 -> 立刻报停滞不干等 13:10]")
+    e2, sent2 = mk_eng()
+    stalled_snap = {"tasks": [{
+        "taskId": "stall-1", "mode": "AutoProxy", "queueId": "q_am",
+        "log": "2026-11-28 09:20:00 卡在加载界面...",
+        "task_info": [{"name": "MAA", "status": "完成"}, {"name": "OK-WW", "status": "运行"}],
+    }]}
+    with mock.patch.object(runwatch, "planned_minutes", lambda *a: (220, 7)):
+        runwatch.check_overrun(e2, at(9, 45), stalled_snap)
+    check("被上周一 220m 污染基线时，09:45 停滞 25 分钟仍立刻告警", len(sent2), 1)
+    check("告警正文说明停滞且过人话闸门（无术语「进程」）",
+          ("活跃度停滞检测" in sent2[0][1], texts.plain(sent2[0][1])), (True, []))
 
-        print("\n[3. 死循环刷屏日志超过单任务客观硬上限（OK-WW 150m）-> 即使日志每秒在更新仍强制告警]")
-        e3, sent3 = mk_eng()
-        loop_snap = {"tasks": [{
-            "taskId": "loop-1", "mode": "AutoProxy", "queueId": "q_am",
-            "log": "2026-11-28 11:34:55 重试点击按钮中...",
-            "task_info": [{"name": "OK-WW", "status": "运行"}],
-        }]}
-        with mock.patch.object(runwatch, "planned_minutes", lambda *a: (220, 7)):
-            runwatch.check_overrun(e3, at(11, 35), loop_snap)
-        check("日志刷屏但超过 OK-WW 150m 客观硬上限 -> 强制告警", len(sent3), 1)
-        check("告警正文写明客观硬上限且过人话闸门",
-              ("客观硬上限触发" in sent3[0][1], texts.plain(sent3[0][1])), (True, []))
+    print("\n[3. 死循环刷屏日志超过单任务客观硬上限（OK-WW 150m）-> 即使日志每秒在更新仍强制告警]")
+    e3, sent3 = mk_eng()
+    loop_snap = {"tasks": [{
+        "taskId": "loop-1", "mode": "AutoProxy", "queueId": "q_am",
+        "log": "2026-11-28 11:34:55 重试点击按钮中...",
+        "task_info": [{"name": "OK-WW", "status": "运行"}],
+    }]}
+    with mock.patch.object(runwatch, "planned_minutes", lambda *a: (220, 7)):
+        runwatch.check_overrun(e3, at(11, 35), loop_snap)
+    check("日志刷屏但超过 OK-WW 150m 客观硬上限 -> 强制告警", len(sent3), 1)
+    check("告警正文写明客观硬上限且过人话闸门",
+          ("客观硬上限触发" in sent3[0][1], texts.plain(sent3[0][1])), (True, []))
 
-        print("\n[4. D-07 死循环刷屏短任务（计划 20m，deadline=50m）：超过活跃延展上限（+30m=80m）即告警，不干等到 90m 硬上限]")
-        e4, sent4 = mk_eng()
-        spam_snap = {"tasks": [{
+    print("\n[4. D-07 死循环刷屏短任务（计划 20m，deadline=50m）：超过活跃延展上限（+30m=80m）即告警，不干等到 90m 硬上限]")
+    e4, sent4 = mk_eng()
+    spam_snap = {"tasks": [{
+        "taskId": "spam-1", "mode": "AutoProxy", "queueId": "q_am",
+        "log": "2026-11-28 10:24:55 正在重试点击...",
+        "task_info": [{"name": "MAA", "status": "运行"}],
+    }]}
+    with mock.patch.object(runwatch, "planned_minutes", lambda *a: (20, 7)):
+        # 10:10 = 70m（deadline 50m + 20m < +30m 延展上限）：健康慢跑仍不误报
+        runwatch.check_overrun(e4, at(10, 10), {"tasks": [{
             "taskId": "spam-1", "mode": "AutoProxy", "queueId": "q_am",
-            "log": "2026-11-28 10:24:55 正在重试点击...",
+            "log": "2026-11-28 10:09:50 仍在正常打关...",
             "task_info": [{"name": "MAA", "status": "运行"}],
-        }]}
-        with mock.patch.object(runwatch, "planned_minutes", lambda *a: (20, 7)):
-            # 10:10 = 70m（deadline 50m + 20m < +30m 延展上限）：健康慢跑仍不误报
-            runwatch.check_overrun(e4, at(10, 10), {"tasks": [{
-                "taskId": "spam-1", "mode": "AutoProxy", "queueId": "q_am",
-                "log": "2026-11-28 10:09:50 仍在正常打关...",
-                "task_info": [{"name": "MAA", "status": "运行"}],
-            }]})
-            check("D-07 延展宽限内（70m < 80m）健康慢跑不误报", sent4, [])
-            # 10:25 = 85m（超过 deadline 50m + 30m = 80m，仍低于 MAA 90m 硬上限）：立即告警
-            runwatch.check_overrun(e4, at(10, 25), spam_snap)
-        check("D-07 超过活跃延展上限（85m >= 80m）即使日志刷屏也立即告警", len(sent4), 1)
-        check("D-07 告警正文说明活跃延展封顶且过人话闸门",
-              ("活跃延展封顶" in sent4[0][1], texts.plain(sent4[0][1])), (True, []))
-    finally:
-        _mc.CHECKS.update(saved_mc)
+        }]})
+        check("D-07 延展宽限内（70m < 80m）健康慢跑不误报", sent4, [])
+        # 10:25 = 85m（超过 deadline 50m + 30m = 80m，仍低于 MAA 90m 硬上限）：立即告警
+        runwatch.check_overrun(e4, at(10, 25), spam_snap)
+    check("D-07 超过活跃延展上限（85m >= 80m）即使日志刷屏也立即告警", len(sent4), 1)
+    check("D-07 告警正文说明活跃延展封顶且过人话闸门",
+          ("活跃延展封顶" in sent4[0][1], texts.plain(sent4[0][1])), (True, []))
 
 
 def _part_cross_year_iso_timestamps():
     """④ 跨年 12-31 23:59 → 01-01 00:01 时间戳解析零误判（deploy_watch / arklog / evidence_pull）＋全仓带年份输出。"""
     from ark_relay import __main__ as cli_main
-    from ark_relay.core import engine as engine_mod
     from ark_relay.core.config import SERVER_TZ
     from ark_relay.features import modes
     import app_main
@@ -902,14 +884,6 @@ def _part_cross_year_iso_timestamps():
 
     d_ts = tmpdir("iso-emit-")
     t_emit = datetime(2026, 12, 31, 23, 59, 58, tzinfo=SERVER_TZ)
-    engine_mod._note_other_modes_in(
-        d_ts, None,
-        {"tasks": [{"taskId": "t1", "mode": "ScriptConfig", "task_info": [{"name": "MAA", "status": "运行"}]}]},
-        True, t_emit,
-    )
-    busy_at = json.loads((d_ts / engine_mod.BUSY_FILE).read_text(encoding="utf-8"))["seen"][0]["at"]
-    check("engine._note_other_modes_in 输出完整带年份时间戳", busy_at, "2026-12-31 23:59:58")
-
     modes.add_receipt(d_ts, "test_iso", True, "ok", sent=int(t_emit.timestamp()))
     rc = modes.receipts(d_ts)[-1]
     check("modes.add_receipt at/sent 保持 %m-%d %H:%M 兼容 ark-remote 且增量附加带年份 at_iso/sent_iso",
@@ -935,16 +909,13 @@ def _part_cross_year_iso_timestamps():
            sum(1 for r in got_dedup if r["text"] == "旧无年份当日回执")),
           (2, 1))
 
-    # machinechecks 与 selfcheck 兼容新带年份 ISO relay.log 与旧无年份行（且 selfcheck 按年份隔离去年同月日）
-    from ark_relay.features import machinechecks, selfcheck
+    # selfcheck 兼容新带年份 ISO relay.log 与旧无年份行（且按年份隔离去年同月日）
+    from ark_relay.features import selfcheck
     iso_log = (
         "2025-11-29 09:00:00 ERROR   ark.engine  去年同月日旧错\n"
         "2026-11-29 09:00:00 INFO    ark.service  服务模式启动\n"
         "2026-11-29 09:00:05 INFO    ark.service  开机自检 14 项全部成立\n"
     )
-    recs = machinechecks.records(iso_log)
-    check("machinechecks.records 解析带年份 ISO relay.log",
-          (len(recs), recs[1].md, recs[1].hms), (3, "11-29", "09:00:00"))
     dl_lines = selfcheck.daily_lines("2026-11-29", iso_log)
     check("selfcheck.daily_lines 忽略去年同月日 ISO 报错，仅计当年",
           any("没有报错" in ln for ln in dl_lines), True)
@@ -1859,12 +1830,12 @@ def _check_base_failsafe_and_dotenv(statestore, StateStore, _block_json, real_wr
 
 
 def _part_claude_audit_regressions():
-    """⑨ Claude 独立审校全 4 项回归：健康/坏库 08:30 GO_CUT 补发对照、machinechecks 显式年份、D-31 三方代次对账、原文人话零术语。"""
+    """⑨ Claude 独立审校全 4 项回归：健康/坏库 08:30 GO_CUT 补发对照、D-31 三方代次对账、原文人话零术语。"""
     from ark_relay.core import engine as engine_mod, statestore, texts
     from ark_relay.core.config import SERVER_TZ, Config
     from ark_relay.core.ledger import State
     from ark_relay.core.statestore import StateCorruptError, StateStore
-    from ark_relay.features import handle, hardlock, machinechecks, shutdown
+    from ark_relay.features import handle, hardlock, shutdown
 
     print("[1. Finding #2 (R-NO-FEATURE-CUT): 健康库 08:30 GO_CUT 照常补发 1 次进度 ＋ 坏库 08:30 GO_CUT 0 崩溃软关机]")
 
@@ -2003,64 +1974,6 @@ def _part_claude_audit_regressions():
               (did_g3, len(offs_g3), bool(g3_errs), all(has_tb for _, has_tb in g3_errs),
                [texts.plain(m) for m, _ in g3_errs]),
               (True, 1, True, True, [[] for _ in g3_errs]))
-
-    print("\n[2. Finding #3: machinechecks._LINE 捕获显式年份 ＋ _day_of 不把 2025 同月日算进 2026]")
-    now_yr = datetime(2026, 11, 29, 10, 30, tzinfo=SERVER_TZ)
-    sample_log = (
-        "2025-11-29 09:05:12 ERROR   ark.engine  去年同日的旧错\n"
-        "2026-11-29 09:05:12 ERROR   ark.engine  今年今天的错\n"
-        "11-29 09:05:12 ERROR   ark.engine  不带年份的今天的错\n"
-        "2026-11-28 09:05:12 ERROR   ark.engine  昨天的错\n"
-        "12-31 23:59:00 ERROR   ark.engine  不带年份去年跨年\n"
-    )
-    recs = machinechecks.records(sample_log)
-    check("machinechecks.records 精确捕获 Rec.year（无年份为空串）",
-          [(r.year, r.md, r.msg) for r in recs],
-          [("2025", "11-29", "去年同日的旧错"),
-           ("2026", "11-29", "今年今天的错"),
-           ("", "11-29", "不带年份的今天的错"),
-           ("2026", "11-28", "昨天的错"),
-           ("", "12-31", "不带年份去年跨年")])
-    check("machinechecks._day_of(rec, now) 严禁把 2025-11-29 算进 2026-11-29，无年份行仍正常推算",
-          [(r.msg, machinechecks._day_of(r, now_yr)) for r in recs],
-          [("去年同日的旧错", "2025-11-29"),
-           ("今年今天的错", "2026-11-29"),
-           ("不带年份的今天的错", "2026-11-29"),
-           ("昨天的错", "2026-11-28"),
-           ("不带年份去年跨年", "2025-12-31")])
-    check("_day_of 支持 YYYY-MM-DD 直传与显式 year 参数",
-          (machinechecks._day_of("2025-11-29", now_yr), machinechecks._day_of("11-29", now_yr, year="2025")),
-          ("2025-11-29", "2025-11-29"))
-
-    # 端到端验证 #59：去年 2025-11-29 的恢复告警只查 20251129 告警表，不串台查 20261129
-    d_59 = tmpdir("mc59-year-")
-    log_59 = d_59 / "relay.log"
-    wmi_msg = "系统的程序启动通知断过，已经自己恢复"
-    log_59.write_text(
-        "2025-11-29 09:00:00 INFO    ark.service  服务模式启动\n"
-        f"2025-11-29 09:05:12 WARNING ark.proc     {wmi_msg}\n"
-        "diag: backend: winproc-snapshot ok\n"
-        "2026-11-29 09:00:00 INFO    ark.service  服务模式启动\n",
-        encoding="utf-8",
-    )
-    alerts_dir = d_59 / "alerts"
-    alerts_dir.mkdir()
-    # 只在 20261129 放一条告警，20251129 为空：若误算成 2026-11-29 会误判 PASS，正确应查 20251129 判 FAIL（没进群）
-    (alerts_dir / "20261129.jsonl").write_text(
-        json.dumps({"text": f"{wmi_msg} 09:05:12"}, ensure_ascii=False) + "\n", encoding="utf-8",
-    )
-    machinechecks._SESSION.clear()
-    r59_miss = machinechecks._wmi_recovered({"log_file": str(log_59), "state_dir": d_59, "now": now_yr})
-    check("#59 去年 2025-11-29 日志不串台命中 20261129 告警表",
-          (r59_miss.status if r59_miss else None, "没进群" in (r59_miss.evidence if r59_miss else "")),
-          ("FAIL", True))
-    (alerts_dir / "20251129.jsonl").write_text(
-        json.dumps({"text": f"{wmi_msg} 09:05:12"}, ensure_ascii=False) + "\n", encoding="utf-8",
-    )
-    machinechecks._SESSION.clear()
-    r59_hit = machinechecks._wmi_recovered({"log_file": str(log_59), "state_dir": d_59, "now": now_yr})
-    check("#59 去年 2025-11-29 日志精确命中 20251129 告警表判 PASS",
-          r59_hit.status if r59_hit else None, "PASS")
 
     print("\n[3. Finding #1 (R-3STRIKE 换实现): 彻底拔除 mtime/sha256 启发式，验证三方代次对账全部边界]")
     for dead_sym in ("_reimport_newer_json_if_needed", "_last_mirror_hash", "_record_mirror_hash",

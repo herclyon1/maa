@@ -12,7 +12,6 @@ _SHARED = (check, fails, require, tmpdir)
 
 
 def _part_stop_push_watchdog():
-    import logging
     import os
     import re
     import threading
@@ -97,16 +96,10 @@ def _part_stop_push_watchdog():
 
     import ark_watchdog as W
     import app_main
-    from ark_relay.features import machinecheck as mc
     from ark_relay.features import phone
-    from ark_relay.core.config import SERVER_TZ
-    from ark_relay.features import machinechecks as sysmc
     from ark_relay.features import errwatch
 
-    # ---------------------------------------------------------------- relay.log and #11
-
-    NOW = datetime(2026, 10, 11, 14, 27, tzinfo=SERVER_TZ)
-
+    # ---------------------------------------------------------------- relay.log
 
     def logline(stamp, msg, level="INFO", name="ark.service"):
         return f"{stamp} {level:<7} {name}  {msg}"
@@ -119,82 +112,10 @@ def _part_stop_push_watchdog():
         logline("10-11 13:40:31", "📱 已上报状态到手机（开机；今天 ntfy 已用 30 条）"),
         logline("10-11 14:25:10", "收到停止通知（Windows 关机）"),
     ]
-    BOOT_NOW = [logline("10-11 14:26:04", START), logline("10-11 14:26:04", MARK)]
-    DOG = [logline("10-11 14:25:31", app_main.STOP_PUSH_START, name="ark.app.stop_push"),
-           logline("10-11 14:25:33", "📱 已上报状态到手机（停止前；今天 ntfy 已用 31 条）", name="ark.app.stop_push")]
 
 
-    class N:
-        def __init__(self):
-            self.sent = []
 
-        def send(self, title, body="", alert=False, **kw):
-            self.sent.append((title, body, alert))
-            return []
-
-        def alert_log(self):
-            return None
-
-
-    def judge11(lines):
-        d = tmpdir()
-        f = d / "relay.log"
-        f.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        sysmc._SESSION.clear()
-        got = dict(mc.judge(d, "boot", {"log_file": str(f)}, notifier=N(), now=NOW))
-        return got.get("#11")
-
-
-    print("[a. 14:25: stop notice, the relay's push cut off, the watchdog's push after it -> #11 passes]")
-    r = judge11(BEFORE + DOG + BOOT_NOW)
-    check("#11 passed", r and r.status, mc.PASS)
-    check("the evidence names the watchdog's line", "看门服务代发" in (r.evidence if r else ""), True)
-
-    print("[a. the same log without the watchdog's line -> #11 still fails]")
-    r = judge11(BEFORE + BOOT_NOW)
-    check("#11 failed", r and r.status, mc.FAIL)
-    check("as before: the relay stopped first", "中继先停下了" in (r.evidence if r else ""), True)
-
-    print("[a. the watchdog tried and did not get it out -> fails with its reason]")
-    r = judge11(BEFORE + [DOG[0], logline("10-11 14:25:41", "状态没能上报到手机（停止前）：COS 403；手机上留着上一份状态",
-                                         level="WARNING", name="ark.app.stop_push")] + BOOT_NOW)
-    check("#11 failed", r and r.status, mc.FAIL)
-    check("with the reason", "COS 403" in (r.evidence if r else ""), True)
-
-    print("[a. no stop notice (the relay ended before logging it), the watchdog's push there -> passes]")
-    r = judge11(BEFORE[:3] + DOG + BOOT_NOW)
-    check("#11 passed", r and r.status, mc.PASS)
-    r = judge11(BEFORE[:3] + BOOT_NOW)
-    check("without it: still the old failure", r and r.status, mc.FAIL)
-
-    CUT = logline("10-11 14:25:20", "停止前那份状态 10 秒还没发完，中继不再等，手机上可能还是上一份状态")
-    SVC_STOP = BEFORE[:3] + [logline("10-11 14:25:10", "收到停止通知（停止中继）"), CUT]
-    BOOT_PUSHED = BOOT_NOW + [logline("10-11 14:26:50", "📱 已上报状态到手机（开机；今天 ntfy 已用 32 条）")]
-    held = []
-    hook = logging.Handler()
-    hook.emit = lambda rec: held.append(rec)
-    sysmc._log_system.setLevel(logging.INFO)
-    sysmc._log_system.addHandler(hook)
-
-    print("[d. a service stop's push cut off, the restarted relay's boot push went out -> passes, closed as INFO]")
-    r = judge11(SVC_STOP + BOOT_PUSHED)
-    check("#11 passed", r and r.status, mc.PASS)
-    check("the evidence names the boot push", "开机" in (r.evidence if r else "") and "重启后" in (r.evidence if r else ""), True)
-    check("service restart boot-push closure logs INFO (not pushed, not daily-report error)",
-          (any(x.levelno == logging.INFO and "开机那份已送到手机" in x.getMessage() for x in held),
-           [x for x in held if x.levelno == logging.WARNING]),
-          (True, []))
-
-    print("[d. the same cut-off at a Windows shutdown -> still fails: its next start is the next power-on]")
-    r = judge11(BEFORE + [CUT] + BOOT_PUSHED)
-    check("#11 failed", r and r.status, mc.FAIL)
-
-    print("[d. a service stop's push cut off and no boot push after it -> fails]")
-    r = judge11(SVC_STOP + BOOT_NOW)
-    check("#11 failed", r and r.status, mc.FAIL)
-    sysmc._log_system.removeHandler(hook)
-
-    print("[a+b. the real stop_push writes the line #11 reads into relay.log]")
+    print("[a+b. the real stop_push writes its line into relay.log]")
     LOG.write_text("\n".join(BEFORE) + "\n", encoding="utf-8")
     published = []
 
@@ -224,8 +145,6 @@ def _part_stop_push_watchdog():
     check("the push line under ark.stop_push",
           bool(re.search(r"INFO\s+ark\.app\.stop_push\s+📱 已上报状态到手机（停止前；", text)), True)
     check("send_state left the marker", phone.stop_pushed(DATA / "state"), True)
-    r = judge11(text.splitlines() + BOOT_NOW)
-    check("#11 on that relay.log passes", r and r.status, mc.PASS)
 
     print("[b. the relay's own push got out (marker) -> stop_push sends nothing]")
     n0 = len(published)
@@ -239,7 +158,7 @@ def _part_stop_push_watchdog():
     FakeBox.ok = False
     check("not sent: exit code 1", app_main.stop_push(), 1)
     check("no marker after a failed push", phone.stop_pushed(DATA / "state"), False)
-    check("the failure line #11 reads",
+    check("the failure line is in relay.log",
           "状态没能上报到手机（停止前）：COS 403" in LOG.read_text(encoding="utf-8"), True)
     _today = datetime.now(tz=__import__("ark_relay.core.config", fromlist=["SERVER_TZ"]).SERVER_TZ).strftime("%Y-%m-%d")
     check("errwatch took the failure line (it goes to the group)",
@@ -434,7 +353,6 @@ def _part_deploy_watch():
 10-16 02:33:35 INFO    ark.service  上游导出代码核对：三处都和登记的一致
 10-16 02:33:39 INFO    ark.phone  状态 44167 字节，压缩到 13023 字节
 10-16 02:33:41 INFO    ark.service  📱 已上报状态到手机（开机；今天 ntfy 已用 148 条）
-10-16 02:33:41 INFO    ark.machinecheck  上机核对 #10 过了：02:33:39 森空岛会话交给手机（6 项都在）；森空岛给的终末地体力：curStamina=134 maxStamina=360 maxTs=1792186851
 10-16 02:33:43 INFO    ark.phone  📱 手机通道已连上（长连接，不轮询）
 10-16 02:33:43 INFO    ark.phone  📱 ntfy 今天这个 IP 已用 148 条（中继自己发的 143 条）
 10-16 02:33:46 INFO    ark.service  开机：终末地开游戏：开游戏助手的入口已指向 C:\Program Files\ArkRelay\versions\20261015183310

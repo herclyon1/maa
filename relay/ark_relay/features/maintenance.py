@@ -351,7 +351,7 @@ _SITE = {"明日方舟": "ak.hypergryph.com / web-news.hypergryph.com", "终末�
 
 
 # Per game, the real reads this process made (not cache hits): count, failures,
-# last time. Read by the machine check #50 (machinechecks/phone_banners.py).
+# last time.
 _STATS: "dict[str, dict]" = {}
 
 

@@ -5,9 +5,8 @@ still 180 of the busiest one, so a rotation is a rare event - the forensics in
 this codebase read months of relay.log at a time (selfupdate.py quotes 521
 rounds from 08-16 to 09-18). BACKUPS = 3 bounds the whole thing at 64 MB.
 
-Readers. Five places read relay.log by seeking to its tail: the daily upload
-(error_evidence._day_tail), the evidence slice (evidence.slice_log), the
-machine checks (machinechecks/system.read_tail, runs._relay_today) and the
+Readers. Several places read relay.log by seeking to its tail: the daily upload
+(error_evidence._day_tail), the evidence slice (evidence.slice_log) and the
 daily self-check (selfcheck.daily_section). Right after a rotation the tail
 they want is partly in relay.log.1 - the boot checks' "previous session" would
 be cut in two - so they all read through tail_bytes, which reaches into

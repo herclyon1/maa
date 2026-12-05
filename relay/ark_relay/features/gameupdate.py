@@ -131,8 +131,7 @@ def spmed_check(cfg) -> str:
 
 
 # Public names of gameupdate_games and gameupdate_maaend are re-exported; the
-# private names imported here are used by this module (_store) or by callers
-# (_OFF_RECORDS: machinechecks/system.py).
+# private names imported here are used by this module (_store) or by callers.
 
 
 # ─────────────────────────── scheduling ───────────────────────────

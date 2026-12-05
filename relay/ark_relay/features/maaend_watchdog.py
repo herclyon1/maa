@@ -127,7 +127,7 @@ class Watchdog:
                  processes=_tasklist, kill=_taskkill, plugin_paths=_plugin_paths,
                  active: "bool | None" = None, state_dir=None, wall=None):
         self.notifier = notifier
-        self.state_dir = state_dir      # where the machine check of a kill (#31) keeps its verdict
+        self.state_dir = state_dir
         # Wall clock for the 「超时|MaaEnd|…」 mark (`clock` is monotonic): the machine's time,
         # which runwatch.retry_clock reads on SERVER_TZ.
         self.wall = wall or (lambda: datetime.now(tz=SERVER_TZ))
@@ -381,42 +381,24 @@ class Watchdog:
         result = {"pid": pid, "reason": reason, "ok": ok, "why": why, "at": now}
         if ok:
             self._killed = result       # gone or not: the next checks look (_verify_kill)
-        else:
-            self._machinecheck({"action": "kill", "result": dict(result, gone=False, waited=0)})
         return title
 
     def _verify_kill(self, now: float) -> None:
         """After a kill taskkill called a success: is MaaEnd's PID really gone from the
-        process list? Gone, or still there GONE_WAIT_SECONDS after the kill, goes to the
-        machine check #31 with what was seen; a list that cannot be read is said as such."""
+        process list? Still there GONE_WAIT_SECONDS after the kill is logged."""
         k = self._killed
         if k is None:
             return
         procs = self.processes()
         waited = int(now - k["at"])
         if procs is not None and not any(p == k["pid"] and n.lower() == MAAEND_EXE for n, p in procs):
-            gone = True
+            pass
         elif waited >= GONE_WAIT_SECONDS:
-            gone = None if procs is None else False
-            if gone is False:
+            if procs is not None:
                 log.warning("结束 MaaEnd（PID %s）的命令说成功了，过了 %d 秒它还在跑", k["pid"], waited)
         else:
             return
         self._killed = None
-        self._machinecheck({"action": "kill", "result": dict(k, gone=gone, waited=waited)})
-
-    def _machinecheck(self, ctx: dict) -> None:
-        """Hand what the watchdog did to the machine checks (machinecheck.py, event
-        「watchdog」). Never raises (judge logs a broken check as ERROR)."""
-        if not self.state_dir:
-            return
-        try:
-            from ark_relay.features import machinecheck  # noqa: PLC0415
-            from ark_relay.core.statestore import StateStore  # noqa: PLC0415
-            machinecheck.judge(self.state_dir, "watchdog", ctx, notifier=self.notifier,
-                               version=str(StateStore(self.state_dir).get("versions", "code") or ""))
-        except Exception:
-            log.exception("上机核对（看门狗那一步）自己出错，看门狗照常")
 
     # ---------------------------------------------------------------- stderr
 

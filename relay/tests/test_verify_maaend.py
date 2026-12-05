@@ -1,4 +1,4 @@
-"""MaaEnd collector, task-trail verification (#28), and Endfield failure classification."""
+"""MaaEnd collector, task-trail verification, and Endfield failure classification."""
 from __future__ import annotations
 
 # ruff: noqa: PLC0415
@@ -54,10 +54,8 @@ def _run_mc28_one_alarm():
     from ark_relay.core import engine as eng_mod, texts
     from ark_relay.core.config import SERVER_TZ, Config, RunRecord
     from ark_relay.core.ledger import State
-    from ark_relay.features import handle, handle as runchecks, handle as unresolved
+    from ark_relay.features import handle, handle as unresolved
     from ark_relay.features import makeup
-    from ark_relay.features import machinecheck as mc
-    from ark_relay.features import machinechecks as runs
     from ark_relay.features import collector_maaend
 
     FIX = fx_dir(Path(__file__), "fixtures") / "maaend-task-trail"
@@ -71,11 +69,7 @@ def _run_mc28_one_alarm():
     ABORT = ("2026-10-08_MaaEnd-06-31-06.log", datetime(2026, 10, 8, 10, 32, 8, tzinfo=SERVER_TZ), 2.2)
     RETRY = ("2026-10-08_MaaEnd-06-34-21.log", datetime(2026, 10, 8, 10, 35, 24, tzinfo=SERVER_TZ), 38)
     CRAFTED = ("2026-10-08_MaaEnd-05-29-15.log", datetime(2026, 10, 8, 9, 30, 13, tzinfo=SERVER_TZ), 60)
-    MC28_FAILED = texts.machinecheck_failed("#28", "")
     REASON = "· 装备制造：终末地自己检查画面没过，把后面的任务全停了，这一项没做成"
-
-    def held_28(state):
-        return runs._state_get(state, getattr(runs, "HELD_28", "#28-held")) or {}
 
     def engine(state=None):
         """(Engine, Notes, state folder): a fresh Engine on `state` (a new folder when None)."""
@@ -113,31 +107,19 @@ def _run_mc28_one_alarm():
         for t, b in group(*notes):
             print(f"    group: {t} | {b[:120]!r}")
 
-    def mc28_pushes(*notes):
-        return [b for t, b in group(*notes) if t.startswith(MC28_FAILED)]
-
     print("[real shape: 06-31-06 ok=False with 13 failed tasks, held; its retry 06-34-21 ok=True]")
     e, notes, state = engine()
     book(e, ABORT, ok=False)
     check("nothing reaches the group while the abort waits for its retry", group(notes), [])
-    row = mc.read(state).get("#28") or {}
-    ev = str(row.get("evidence") or "")
-    check("#28's FAIL of the held abort is on record, saying it waits for the retry",
-          (row.get("status"), "等这一班的重试跑完" in ev), ("FAIL", True))
-    check("…and does not say it went to the group", "进群里" in ev or "已写在" in ev, False)
-    check("…and is kept to be settled", list(held_28(state)), ["2026-10-08/endfield/MaaEnd-06-31-06"])
     book(e, RETRY, ok=True)
     handle._flush_pending(e)
     show(notes)
-    check("two group messages: retry-healed for abort + unverified alarm for retry (no #28 duplicate)",
+    check("two group messages: retry-healed for abort + unverified alarm for retry",
           [t for t, _ in group(notes)],
           [texts.self_healed("MaaEnd"), texts.unverified_alarm("终末地", "早班", 2)])
     unv_body = next((b for t, b in group(notes) if t == texts.unverified_alarm("终末地", "早班", 2)), "")
     check("…carrying MaaEnd's own verdict and reason for 装备制造",
           (REASON in unv_body, "账号编号显示不全" in unv_body), (True, True))
-    check("no 「上机核对没过：#28」 of its own", mc28_pushes(notes), [])
-    check("nothing of #28 is left waiting", held_28(state), {})
-    check("the per-record note is dropped after the checks", runchecks._UNVERIFIED, {})
 
     print("\n[real shape twice the same day: abort + retry in the morning, abort + retry in the evening]")
     e, notes, state = engine()
@@ -154,8 +136,6 @@ def _run_mc28_one_alarm():
     ev_unv = [(t, b) for t, b in group(notes)[n_morning:] if t != texts.self_healed("MaaEnd")]
     check("…the evening unverified alarm names 装备制造 and MaaEnd's reason",
           [("装备制造" in b, "账号编号显示不全" in b) for _t, b in ev_unv], [(True, True)])
-    check("…so #28 does not push it again", mc28_pushes(notes), [])
-    check("nothing of #28 is left waiting", held_28(state), {})
 
     print("\n[ok=True abort twice the same day: the 「没证据」 alarm for the same items goes out once]")
     e, notes, state = engine()
@@ -167,8 +147,8 @@ def _run_mc28_one_alarm():
     check("…the first the 「没证据」 alarm with the reason",
           (got[0][0] if got else "", REASON in (got[0][1] if got else "")),
           (texts.unverified_alarm("终末地", "早班", 1), True))
-    check("…the second its own 「没证据」 alarm too (D210, audit 11-08 C-01), not #28's FAIL",
-          (REASON in (got[1][1] if len(got) > 1 else ""), len(mc28_pushes(notes))), (True, 0))
+    check("…the second its own 「没证据」 alarm too (D210, audit 11-08 C-01)",
+          REASON in (got[1][1] if len(got) > 1 else ""), True)
 
     print("\n[the same ok=True record replayed (its handling broke off): still the one alarm it sent]")
     e, notes, state = engine()
@@ -178,7 +158,7 @@ def _run_mc28_one_alarm():
     check("one group message, the 「没证据」 alarm", [t for t, _ in group(notes)],
           [texts.unverified_alarm("终末地", "早班", 1)])
 
-    print("\n[the held abort's retries never get through: its alarm goes out, and so does #28's FAIL]")
+    print("\n[the held abort's retries never get through: its alarm goes out]")
     e, notes, state = engine()
     real_after, real_refuse = unresolved.after_makeup, makeup.refuse_rejected
     unresolved.after_makeup = lambda eng, rec, now=None: (unresolved.UNRESOLVED, "补跑也没成")
@@ -190,10 +170,7 @@ def _run_mc28_one_alarm():
     finally:
         unresolved.after_makeup, makeup.refuse_rejected = real_after, real_refuse
     show(notes)
-    check("two messages: the failure alarm and #28's FAIL", len(group(notes)), 2)
-    check("#28's FAIL for 装备制造 went out once the hold ended",
-          [("装备制造" in b, "账号编号显示不全" in b) for b in mc28_pushes(notes)], [(True, True)])
-    check("nothing of #28 is left waiting", held_28(state), {})
+    check("one message: the failure alarm", len(group(notes)), 1)
 
     print("\n[a relay restart between the abort and its retry]")
     e, notes, state = engine()
@@ -204,759 +181,26 @@ def _run_mc28_one_alarm():
     book(e2, RETRY, ok=True)
     handle._flush_pending(e2)
     show(notes, notes2)
-    check("retry-healed + unverified alarm with the reason (no #28 duplicate)",
+    check("retry-healed + unverified alarm with the reason",
           [(t, REASON in b) for t, b in group(notes, notes2)],
           [(texts.self_healed("MaaEnd"), False), (texts.unverified_alarm("终末地", "早班", 2), True)])
 
-    print("\n[a run of the same day that crafted is booked after the held abort: real failure still pushed to group]")
+    print("\n[a run of the same day that crafted is booked after the held abort: the failure still reaches the group]")
     e, notes, state = engine()
     book(e, ABORT, ok=False)
     book(e, CRAFTED, ok=True, rid="2026-10-08/endfield/MaaEnd-07-29-15")
     handle._flush_pending(e)
     show(notes)
-    check("11-28 铁律：即使同天另一趟已做成，#28 真实失败仍推企微群排查原故障",
-          [("装备制造" in b, "账号编号显示不全" in b, "已经做成了，但本趟真实失败仍须报群排查" in b)
-           for b in mc28_pushes(notes)], [(True, True, True)])
-    check("nothing of #28 is left waiting", held_28(state), {})
+    check("11-28 铁律：即使同天另一趟已做成，这一趟的真实失败仍推群（原故障仍需排查）",
+          [(t, "原故障仍需排查" in b) for t, b in group(notes)], [(texts.self_healed("MaaEnd"), True)])
 
     return types.SimpleNamespace(**locals())
 
 
-def _part_mc28_settle_once():
-    """A held #28 FAIL reaches the group once, even when a state file cannot be written
-or read at the wrong moment.
-    """
-    import logging
-
-    base = _run_mc28_one_alarm()  # its own scenarios run on import
-
-    from ark_relay.core import config as config_mod
-    from ark_relay.features import handle, handle as unresolved
-    from ark_relay.features import makeup
-    from ark_relay.features import machinecheck as mc
-    from ark_relay.features import machinechecks as runs
-
-    ERRORS = _Lines(logging.ERROR)
-    runs._log_runs.addHandler(ERRORS)
-
-    REAL_AFTER, REAL_REFUSE = unresolved.after_makeup, makeup.refuse_rejected
-    REAL_WRITE_TEXT, REAL_MC_WRITE = config_mod.atomic_write_text, mc._write
-    REAL_READ_TEXT = Path.read_text
-    unresolved.after_makeup = lambda eng, rec, now=None: (unresolved.UNRESOLVED, "补跑也没成")
-    makeup.refuse_rejected = lambda eng, rec: None
-
-    def pushes(notes):
-        return len(base.mc28_pushes(notes))
-
-    try:
-        print("\n[A: machinecheck.json cannot be written once, right after #28's push]")
-        e, notes, state = base.engine()
-        base.book(e, base.ABORT, ok=False)
-        check("held, nothing sent at booking", base.group(notes), [])
-        left = {"n": 1}
-
-        def _mc_write_fails_once(state_dir, data):
-            if left["n"]:
-                left["n"] -= 1
-                raise OSError(13, "Permission denied (test)")
-            return REAL_MC_WRITE(state_dir, data)
-
-        mc._write = _mc_write_fails_once
-        handle._flush_pending(e)
-        mc._write = REAL_MC_WRITE
-        first = pushes(notes)
-        handle._flush_pending(e)
-        check("the write did fail during that settle", left["n"], 0)
-        check("#28 pushed once after the first tick", first, 1)
-        check("…and still once after the second", pushes(notes), 1)
-        check("nothing of #28 is left waiting", base.held_28(state), {})
-
-        print("\n[B: machinecheck-runs.json cannot be replaced at all while the hold ends]")
-        e, notes, state = base.engine()
-        base.book(e, base.ABORT, ok=False)
-        check("held, nothing sent at booking", base.group(notes), [])
-        held_before = list(base.held_28(state))
-
-        def _runs_file_locked(path, text, newline=None):
-            if Path(path).name == runs.SEEN_FILE:
-                raise PermissionError(13, "The process cannot access the file (test)")
-            return REAL_WRITE_TEXT(path, text, newline)
-
-        config_mod.atomic_write_text = _runs_file_locked
-        ERRORS.lines.clear()
-        counts = []
-        try:
-            for _ in range(3):
-                handle._flush_pending(e)
-                counts.append(pushes(notes))
-        finally:
-            config_mod.atomic_write_text = REAL_WRITE_TEXT
-        check("#28 pushes over three ticks: once, not once per tick", counts, [1, 1, 1])
-        check("the hold could not be cleared, and that is an ERROR",
-              any("#28" in x and runs.SEEN_FILE in x for x in ERRORS.lines), True)
-        check("the entry is still on file while the file is locked", list(base.held_28(state)), held_before)
-        handle._flush_pending(e)
-        check("once the file can be written: cleared", base.held_28(state), {})
-        check("…without another push", pushes(notes), 1)
-
-        print("\n[C: the hold is written, then one read of machinecheck-runs.json fails]")
-        e, notes, state = base.engine()
-        armed = {"read": False, "hit": 0}
-
-        def _arm_after_hold(path, text, newline=None):
-            armed["read"] = False
-            REAL_WRITE_TEXT(path, text, newline)
-            if Path(path).name == runs.SEEN_FILE and runs.HELD_28 in text and not armed["hit"]:
-                armed["read"] = True
-
-        def _read_fails_once(self, *a, **kw):
-            if armed["read"] and self.name == runs.SEEN_FILE:
-                armed["read"], armed["hit"] = False, armed["hit"] + 1
-                raise OSError(5, "Input/output error (test)")
-            return REAL_READ_TEXT(self, *a, **kw)
-
-        config_mod.atomic_write_text = _arm_after_hold
-        Path.read_text = _read_fails_once
-        try:
-            base.book(e, base.ABORT, ok=False)
-        finally:
-            config_mod.atomic_write_text, Path.read_text = REAL_WRITE_TEXT, REAL_READ_TEXT
-        at_booking = pushes(notes)
-        handle._flush_pending(e)
-        handle._flush_pending(e)
-        check("no #28 push at booking: the hold was written", at_booking, 0)
-        check("#28 pushed once in all, when the hold ended", pushes(notes), 1)
-        check("nothing of #28 is left waiting", base.held_28(state), {})
-    finally:
-        unresolved.after_makeup, makeup.refuse_rejected = REAL_AFTER, REAL_REFUSE
-        config_mod.atomic_write_text, mc._write, Path.read_text = REAL_WRITE_TEXT, REAL_MC_WRITE, REAL_READ_TEXT
-
-
-
-def _part_mc28_state():  # noqa: C901
-    """Machine check #28's held FAILs and state/machinecheck-runs.json under the failures a
-Windows relay meets: one cause reaches the group once, and no alarm is lost.
-    """
-    import contextlib
-    import json
-    import logging
-    import os
-    from datetime import datetime
-
-    base = _run_mc28_one_alarm()  # its own scenarios run on import
-
-    from ark_relay.core import statestore, texts
-    from ark_relay.core.config import SERVER_TZ
-    from ark_relay.features import handle, handle as pushes, handle as runchecks
-    from ark_relay.features import machinecheck as mc
-    from ark_relay.features import machinechecks as runs
-
-    DAY = "2026-10-08"
-    R1, R2, R3 = (f"{DAY}/endfield/MaaEnd-0{h}-00-00" for h in (1, 2, 3))
-    MC28 = texts.machinecheck_failed("#28", "")
-    REAL_READ_TEXT, REAL_REPLACE, REAL_MC_WRITE = Path.read_text, os.replace, mc._write
-    REAL_TASK_WINDOW, REAL_WINDOW = runs._task_window, runs.cm.maafw_window
-    REAL_TASK_TIMES, REAL_TRAIL = runs.cm.task_times, runs.maaend_fwlog.trail_table
-    REAL_RUNS_TIME, REAL_SS_WRITE = runs.time, statestore.atomic_write_text
-    NO_WAITS = (0.0, 0.0, 0.0)
-
-    ERRORS = _Lines(logging.ERROR)
-    for name in ("ark.runs", "ark.machinecheck", "ark.pushes", "ark.unresolved", "ark.statestore"):
-        logging.getLogger(name).addHandler(ERRORS)
-    pushes.log.addHandler(ERRORS)
-
-    class Notes:
-        def __init__(self, errs=()):
-            self.sent, self.errs = [], list(errs)
-
-        def send(self, title, body="", alert=False, **kw):
-            self.sent.append((title, body))
-            return list(self.errs)
-
-    class Rec:
-        def __init__(self, rid):
-            self.run_id, self.script, self.user = rid, "MaaEnd", "endfield"
-
-    def entry(rid):
-        return {"script": "MaaEnd", "user": "endfield", "day": DAY, "tasks": ["装备制造"],
-                "evidence": f"{rid} 装备制造没做成", "covered": []}
-
-    def fresh(*held, raw=None):
-        """A state folder whose machinecheck-runs.json holds `held` and the other keys, or
-    the bytes / text `raw`."""
-        state = tmpdir() / "state"
-        state.mkdir()
-        data = {runs.HELD_28: {rid: entry(rid) for rid in held}, "#7-miss": 1, "#28-miss": 1, "#6": [R1]}
-        raw = json.dumps(data, ensure_ascii=False) if raw is None else raw
-        (state / runs.SEEN_FILE).write_bytes(raw.encode("utf-8") if isinstance(raw, str) else raw)
-        return state
-
-    def on_file(state, key):
-        return json.loads((state / runs.SEEN_FILE).read_text(encoding="utf-8-sig")).get(key)
-
-    def marks():
-        got = set()
-        return got, (lambda day, key: (day, key) in got, lambda day, key: got.add((day, key)))
-
-    def settle(state, alerted, notes):
-        """settle_28 with every hold over; the run ids #28 pushed so far."""
-        runs.settle_28(state, lambda script, user: True, lambda day: [], notes, alerted=alerted)
-        return sorted(rid for rid in (R1, R2, R3) for t, b in notes.sent if t.startswith(MC28) and rid in b)
-
-    def ctx28(state, rid, alerted):
-        return {"rec": Rec(rid), "held": [rid], "state_dir": state, "day": DAY, "alerted": alerted,
-                "unverified_alarm": []}
-
-    class read_fails:
-        """Path.read_text of machinecheck-runs.json fails `n` times with `exc`."""
-
-        def __init__(self, exc, n=1):
-            self.exc, self.n = exc, n
-
-        def __enter__(self):
-            def _read(path, *a, **kw):
-                if self.n and path.name == runs.SEEN_FILE:
-                    self.n -= 1
-                    raise self.exc
-                return REAL_READ_TEXT(path, *a, **kw)
-            Path.read_text = _read
-            return self
-
-        def __exit__(self, *a):
-            Path.read_text = REAL_READ_TEXT
-
-    class replace_locked:
-        """os.replace onto machinecheck-runs.json refused `n` times as Windows refuses a
-    file another handle holds open (ERROR_SHARING_VIOLATION -> PermissionError)."""
-
-        def __init__(self, n):
-            self.n = n
-
-        def __enter__(self):
-            def _replace(src, dst, *a, **kw):
-                if self.n and Path(dst).name == runs.SEEN_FILE:
-                    self.n -= 1
-                    raise PermissionError(13, "being used by another process (test)")
-                return REAL_REPLACE(src, dst, *a, **kw)
-            os.replace = _replace
-            return self
-
-        def __exit__(self, *a):
-            os.replace = REAL_REPLACE
-
-    class no_waits:
-        """A lock that outlasts every wait, without the test sleeping through the waits."""
-
-        def __enter__(self):
-            self.was = getattr(mc, "LOCK_WAITS", None)
-            mc.LOCK_WAITS = NO_WAITS
-            return self
-
-        def __exit__(self, *a):
-            if self.was is None:
-                del mc.LOCK_WAITS
-            else:
-                mc.LOCK_WAITS = self.was
-
-    def judge_one(state, result, notifier):
-        """mc.judge with one check of event 「run」 that returns `result`."""
-        saved = dict(mc.CHECKS)
-        mc.CHECKS.clear()
-        mc.CHECKS["#28"] = mc.Check("#28", saved["#28"].what, "A", ("run",), lambda ctx: result)
-        try:
-            return mc.judge(state, "run", {}, notifier=notifier)
-        finally:
-            mc.CHECKS.clear()
-            mc.CHECKS.update(saved)
-
-    def mc28_sent(notes):
-        return len([t for t, _ in notes.sent if t.startswith(MC28)])
-
-    def section(title, fn):
-        print(f"\n[{title}]")
-        ERRORS.lines.clear()
-        try:
-            fn()
-        except Exception as exc:  # noqa: BLE001
-            check(f"{title}: ran to the end", f"{type(exc).__name__}: {exc}", "")
-        finally:
-            Path.read_text, os.replace, mc._write = REAL_READ_TEXT, REAL_REPLACE, REAL_MC_WRITE
-            runs.time, statestore.atomic_write_text = REAL_RUNS_TIME, REAL_SS_WRITE
-
-    mc.load()
-
-    def item1():
-        for exc in (PermissionError(13, "locked (test)"), OSError(5, "Input/output error (test)")):
-            state = fresh(R1)
-            with read_fails(exc) as rf:
-                runs.covered_28(state, "MaaEnd", DAY, ["装备制造"])
-            check(f"the first read did fail ({type(exc).__name__})", rf.n, 0)
-            check("…the cover is on file anyway",
-                  ((on_file(state, runs.HELD_28) or {}).get(R1) or {}).get("covered"), ["装备制造"])
-            _, alerted = marks()
-            check("…so the end of the hold pushes nothing of R1", settle(state, alerted, Notes()), [])
-        state = fresh(R1)
-        before = (state / runs.SEEN_FILE).read_bytes()
-        runs.covered_28(state, "MaaEnd", "2026-10-09", ["装备制造"])
-        check("an alarm about another day changes nothing", (state / runs.SEEN_FILE).read_bytes(), before)
-
-    def item2():
-        state = fresh(R1)                     # an older entry of R1 on file
-        got, alerted = marks()
-        with no_waits(), read_fails(PermissionError(13, "locked (test)"), n=99):
-            r = runs._fail_28(ctx28(state, R1, alerted), ["装备制造"], entry(R1)["evidence"])
-        check("the hold could not be kept: a FAIL pushed at once", (r.status, r.deferred), (mc.FAIL, False))
-        check("…not marked sent before its push", got, set())
-        judge_one(state, r, Notes(errs=["企业微信 500 (test)"]))
-        check("the push failed: still not marked sent", got, set())
-        check("…so the older entry of R1 is pushed when its hold ends", settle(state, alerted, Notes()), [R1])
-
-        state = fresh(R1)
-        got, alerted = marks()
-        with no_waits(), read_fails(PermissionError(13, "locked (test)"), n=99):
-            r = runs._fail_28(ctx28(state, R1, alerted), ["装备制造"], entry(R1)["evidence"])
-        notes = Notes()
-        judge_one(state, r, notes)
-        check("a push that went out is marked sent", got, {(DAY, f"#28|{R1}")})
-        check("…so the older entry of R1 is dropped without a second push",
-              (mc28_sent(notes), settle(state, alerted, Notes())), (1, []))
-
-    def item3():
-        state = tmpdir() / "state"
-        state.mkdir()
-
-        def _locked(state_dir, data):
-            raise PermissionError(13, "The process cannot access the file (test)")
-
-        mc._write = _locked
-        notes = Notes()
-        try:
-            judge_one(state, mc.Result(mc.FAIL, "装备制造没做成 (test)"), notes)
-        except OSError as exc:
-            check("judge does not raise", type(exc).__name__, "")
-        check("machinecheck.json locked: the FAIL is pushed all the same", mc28_sent(notes), 1)
-        check("…and the write that failed is an ERROR", any(mc.STATE_FILE in x for x in ERRORS.lines))
-
-    def item4():
-        good = json.dumps({runs.HELD_28: {R1: entry(R1)}, "#6": [R1]}, ensure_ascii=False)
-        state = fresh(raw=b"\xef\xbb\xbf" + good.encode("utf-8"))
-        check("a file with a UTF-8 BOM (Notepad) is read", sorted(runs._state_get(state, runs.HELD_28) or {}), [R1])
-        check("…and written to, keeping what was in it",
-              (runs._state_set(state, "#7-miss", 3), sorted(on_file(state, runs.HELD_28) or {})), (True, [R1]))
-        check("…without an ERROR", ERRORS.lines, [])
-
-        for name, text in (("broken JSON", good[:-9]), ("not a table", "[1, 2]")):
-            ERRORS.lines.clear()
-            state = fresh(raw=text)
-            _, alerted = marks()
-            r = runs._fail_28(ctx28(state, R3, alerted), ["装备制造"], entry(R3)["evidence"])
-            runs._state_set(state, "#7-miss", 1)
-            runs._mark_seen(state, "#6", [R2])
-            copies = sorted(p.name for p in state.iterdir() if ".corrupt-" in p.name)
-            check(f"{name}: copied aside as it was",
-                  (len(copies), (state / copies[0]).read_text(encoding="utf-8") if copies else None), (1, text))
-            check(f"{name}: one ERROR over three writes", len([x for x in ERRORS.lines if runs.SEEN_FILE in x]), 1)
-            if name == "broken JSON":
-                check("…naming the held FAIL it took with it", any(R1 in x for x in ERRORS.lines))
-            check(f"{name}: then written from empty: R3 held, the others written",
-                  (r.deferred, sorted(on_file(state, runs.HELD_28) or {}), on_file(state, "#7-miss"),
-                   on_file(state, "#6")), (True, [R3], 1, [R2]))
-
-    def item4b():
-        state = fresh(R1, R2)
-        check("read once while it can be read", sorted(runs._state_get(state, runs.HELD_28) or {}), [R1, R2])
-
-        class Eng:
-            class cfg:
-                state_dir = None
-            _pending = {}
-            notifier = Notes()
-            state = type("S", (), {"read_ledger": staticmethod(lambda day: [])})()
-
-            def _script_running(self, name):
-                return False
-
-            def _already_alerted(self, day, key):
-                return False
-
-            def _mark_alerted(self, day, key):
-                pass
-
-        Eng.cfg.state_dir = state
-        eng = Eng()
-        with no_waits(), read_fails(PermissionError(13, "locked (test)"), n=999):
-            for _ in range(3):
-                runchecks._settle_held(eng)
-        stuck = [x for x in ERRORS.lines if runs.SEEN_FILE in x]
-        check("three ticks locked: one ERROR", len(stuck), 1)
-        check("…naming the holds stuck behind it", bool(stuck) and R1 in stuck[0] and R2 in stuck[0])
-        runchecks._settle_held(eng)
-        check("readable again: both settled, each pushed once",
-              (mc28_sent(eng.notifier), on_file(state, runs.HELD_28)), (2, {}))
-
-    def item5():
-        state = fresh(R1)
-        with replace_locked(2) as rl:
-            wrote = runs._state_set(state, "#7-miss", 2)
-        check("os.replace refused twice, then let through", rl.n, 0)
-        check("…written, no ERROR", (wrote, on_file(state, "#7-miss"), ERRORS.lines), (True, 2, []))
-        check("…no temp file left behind", sorted(p.name for p in state.iterdir()), [runs.SEEN_FILE])
-        with no_waits(), replace_locked(99):
-            wrote = runs._state_set(state, "#7-miss", 5)
-        check("a lock that outlasts the waits: not written, one ERROR",
-              (wrote, on_file(state, "#7-miss"), len([x for x in ERRORS.lines if "PermissionError" in x])),
-              (False, 2, 1))
-
-    def item6():
-        t0 = datetime(2026, 10, 8, 10, 0, tzinfo=SERVER_TZ)
-        t1 = datetime(2026, 10, 8, 10, 2, tzinfo=SERVER_TZ)
-        rec = type("R", (), {"run_id": R2, "script": "MaaEnd", "user": "endfield", "started": t0})()
-        runs._task_window = lambda text, task: (t0, t1)
-        runs.cm.maafw_window = lambda d, a, b: ([], "maafw.log 里这一段没有（test）")
-        try:
-            state = fresh()
-            with read_fails(PermissionError(13, "locked (test)")) as rf:
-                r = runs._c7({"rec": rec, "raw": {}, "log_text": "", "state_dir": state})
-            check("#7: the read did fail once", rf.n, 0)
-            check("#7: 1 on file + this run = 2, not started over at 1", on_file(state, "#7-miss"), 2)
-            check("…so this second run in a row is the FAIL", getattr(r, "status", None), mc.FAIL)
-        finally:
-            runs._task_window, runs.cm.maafw_window = REAL_TASK_WINDOW, REAL_WINDOW
-        e = {"t0": t0.isoformat(), "t1": t1.isoformat(), "found": False, "unread": True}
-        runs.cm.task_times = lambda text: {"装备制造": (t0, t1)}
-        runs.maaend_fwlog.trail_table = lambda d, times, text="": ({"装备制造": dict(e)}, "日志换过（test）")
-        try:
-            state = fresh()
-            with read_fails(OSError(5, "Input/output error (test)")) as rf:
-                runs._c28({"rec": rec, "raw": {}, "log_text": "", "state_dir": state, "held": []})
-            check("#28: the read did fail once", rf.n, 0)
-            check("#28: 1 on file + this run = 2, not started over at 1", on_file(state, "#28-miss"), 2)
-            state = fresh()
-            with no_waits(), read_fails(PermissionError(13, "locked (test)"), n=99):
-                r = runs._c28({"rec": rec, "raw": {}, "log_text": "", "state_dir": state, "held": []})
-            check("#28: the count unreadable: the unread task waits, nothing reset on file",
-                  (r, on_file(state, "#28-miss")), (None, 1))
-        finally:
-            runs.cm.task_times, runs.maaend_fwlog.trail_table = REAL_TASK_TIMES, REAL_TRAIL
-
-    def item7():
-        t0 = datetime(2026, 10, 8, 10, 0, tzinfo=SERVER_TZ)
-        rec = type("R", (), {"run_id": R2, "script": "MaaEnd", "user": "endfield", "started": t0})()
-        restarts = {R1: {"version": "v1.2.3", "started": t0.isoformat(), "done": R2, "held": False}}
-
-        def ctx(state):
-            return {"rec": rec, "raw": {}, "state_dir": state, "update_restarts": restarts, "relay_errors": []}
-
-        state = fresh()                       # R1 is on #6's seen list
-        with read_fails(PermissionError(13, "locked (test)")):
-            r = runs._update_restart_check(ctx(state), "#6")
-        check("one failed read: R1 judged already, not judged again", r, None)
-        with no_waits(), read_fails(OSError(5, "Input/output error (test)"), n=99):
-            r = runs._update_restart_check(ctx(state), "#24a")
-        check("unreadable: not judged (it may have been)", r, None)
-        check("…and not marked seen meanwhile", on_file(state, "#24a"), None)
-        check("readable again: judged then",
-              getattr(runs._update_restart_check(ctx(state), "#24a"), "status", None), mc.PASS)
-
-    def item8():
-        e, notes, state = base.engine()
-        base.book(e, base.ABORT, ok=False)
-        real_mark = e._mark_alerted
-        mine = f"{pushes.UNVERIFIED_BY}|"
-
-        def _mark(day, key):
-            if key.startswith(mine):
-                raise PermissionError(13, "state.json locked (test)")
-            return real_mark(day, key)
-
-        e._mark_alerted = _mark
-        try:
-            base.book(e, base.RETRY, ok=True)
-        finally:
-            e._mark_alerted = real_mark
-        handle._flush_pending(e)
-        base.show(notes)
-        check("two group messages: retry-healed + unverified (no #28 duplicate)", len(base.group(notes)), 2)
-        check("…no 「上机核对没过：#28」 of its own", base.mc28_pushes(notes), [])
-        check("no ERROR saying the 「没证据」 alarm did not go out", [x for x in ERRORS.lines if "没能推到群里" in x], [])
-        check("the mark that could not be written is an ERROR saying so",
-              any("已经发出" in x and "没记下" in x for x in ERRORS.lines))
-        check("nothing of #28 is left waiting", base.held_28(state), {})
-
-    class Eng4b:
-        """The engine attributes runchecks._settle_held reads."""
-        _pending = {}
-        state = type("S", (), {"read_ledger": staticmethod(lambda day: [])})()
-
-        def __init__(self, state):
-            self.cfg = type("C", (), {"state_dir": state})()
-            self.notifier = Notes()
-
-        def _script_running(self, name):
-            return False
-
-        def _already_alerted(self, day, key):
-            return False
-
-        def _mark_alerted(self, day, key):
-            pass
-
-    def item9():
-        state = fresh()                       # nothing held
-        check("read once while it can be read: nothing held", runs._state_get(state, runs.HELD_28), {})
-        eng = Eng4b(state)
-        with no_waits(), read_fails(PermissionError(13, "locked (test)"), n=999):
-            for _ in range(3):
-                runchecks._settle_held(eng)
-        check("locked, the last good read held nothing: no ERROR",
-              [x for x in ERRORS.lines if runs.SEEN_FILE in x], [])
-        ERRORS.lines.clear()
-        state = fresh(R1)                     # never read in this process: what is held is unknown
-        with no_waits(), read_fails(PermissionError(13, "locked (test)"), n=999):
-            for _ in range(3):
-                runchecks._settle_held(Eng4b(state))
-        stuck = [x for x in ERRORS.lines if runs.SEEN_FILE in x]
-        check("locked, never read: one ERROR saying what is held is not known",
-              (len(stuck), bool(stuck) and "不知道" in stuck[0]), (1, True))
-
-    class Sleeps:
-        """runs.time with a sleep that only counts."""
-
-        def __init__(self):
-            self.n = 0
-
-        def sleep(self, s):
-            self.n += 1
-
-    def one_pass():
-        """runs.one_pass, or no pass at all where there is none (before 10-17)."""
-        return getattr(runs, "one_pass", contextlib.nullcontext)()
-
-    class ss_no_waits:
-        """statestore.LOCK_WAITS set to no waits (set even where it does not exist yet)."""
-
-        def __enter__(self):
-            self.was = getattr(statestore, "LOCK_WAITS", None)
-            statestore.LOCK_WAITS = NO_WAITS
-
-        def __exit__(self, *a):
-            if self.was is None:
-                del statestore.LOCK_WAITS
-            else:
-                statestore.LOCK_WAITS = self.was
-
-    def item10():
-        state = fresh(R1)
-        clock = runs.time = Sleeps()
-        with read_fails(PermissionError(13, "locked (test)"), n=999):
-            runs._state_read(state)
-            runs._state_read(state)
-        waits = len(mc.LOCK_WAITS)
-        check("outside a booking or tick each locked read waits all of LOCK_WAITS", clock.n, 2 * waits)
-        clock.n = 0
-        with read_fails(PermissionError(13, "locked (test)"), n=999), one_pass():
-            got = [runs._state_read(state) for _ in range(6)]
-        check("inside one: only the first read waits, every read is None (never {})",
-              (clock.n, got), (waits, [None] * 6))
-        clock.n = 0
-        with read_fails(PermissionError(13, "locked (test)"), n=999), one_pass():
-            runs._state_read(state)
-        check("the next booking or tick waits once again", clock.n, waits)
-        clock.n = 0
-        with one_pass():
-            with read_fails(PermissionError(13, "locked (test)"), n=999):
-                runs._state_read(state)
-            runs._state_read(state)           # readable again: the lock is over
-            with read_fails(PermissionError(13, "locked (test)"), n=999):
-                runs._state_read(state)
-        check("a lock that ends and comes back in one pass is waited out again", clock.n, 2 * waits)
-
-        e, notes, st = base.engine()
-        clock.n = 0
-        with read_fails(PermissionError(13, "locked (test)"), n=9999):
-            base.book(e, base.ABORT, ok=False)
-            handle._flush_pending(e)
-        check("one booking and one tick with the file locked: LOCK_WAITS waited once each",
-              clock.n, 2 * waits)
-
-    def item11():
-        clock = runs.time = Sleeps()
-        try:
-            got = (runs._state_read(None), runs._state_get(None, runs.HELD_28), runs._seen(None, "#6"),
-                   runs.held_stuck(None), runs._state_set(None, "#7-miss", 1))
-        except TypeError as exc:
-            got = f"TypeError: {exc}"
-        check("no state folder: unreadable, nothing raised", got, (None, None, None, None, False))
-        check("…without waiting", clock.n, 0)
-
-    def item12():
-        import sqlite3
-        st = tmpdir() / "state"
-        st.mkdir()
-        store = statestore.StateStore(st)
-        left = [2]
-        real_open = statestore._open_conn
-
-        def _locked_twice(db_path, *a, **kw):
-            if left[0] and Path(db_path).name == statestore.DB_FILE:
-                left[0] -= 1
-                raise sqlite3.OperationalError("database is locked")
-            return real_open(db_path, *a, **kw)
-
-        statestore._open_conn = _locked_twice
-        try:
-            with ss_no_waits():
-                store.set("marks", f"alerted:{DAY}", ["k"])
-            wrote = statestore.StateStore(st).get("marks", f"alerted:{DAY}")
-        except OSError as exc:
-            wrote = f"{type(exc).__name__}: {exc}"
-        finally:
-            statestore._open_conn = real_open
-        check("state.db locked twice, then let through: the day mark is written", wrote, ["k"])
-
-    def item12b():
-        import sqlite3
-        st = tmpdir() / "state"
-        st.mkdir()
-        statestore.StateStore(st).set("marks", f"alerted:{DAY}", ["k"])
-        good = (st / statestore.FILE).read_text(encoding="utf-8")
-        real_open = statestore._open_conn
-
-        def _locked_open(db_path, *a, **kw):
-            if Path(db_path).name == statestore.DB_FILE:
-                raise sqlite3.OperationalError("database is locked")
-            return real_open(db_path, *a, **kw)
-
-        statestore._open_conn = _locked_open
-        try:
-            with ss_no_waits():
-                statestore.StateStore(st).set("marks", f"alerted:{DAY}", ["k", "k2"])
-            raised = ""
-        except OSError as exc:
-            raised = type(exc).__name__
-        finally:
-            statestore._open_conn = real_open
-        check("a write whose read stays locked raises, never writing the empty fallback over it",
-              (raised, (st / statestore.FILE).read_text(encoding="utf-8"),
-               statestore.StateStore(st).get("marks", f"alerted:{DAY}")),
-              ("PermissionError", good, ["k"]))
-
-    def item12c():
-        e, notes, state = base.engine()
-        base.book(e, base.ABORT, ok=False)
-        real_mark = e._mark_alerted
-
-        def _mark(day, key):
-            raise PermissionError(13, "state.json locked (test)")
-
-        e._mark_alerted = _mark
-        try:
-            base.book(e, base.RETRY, ok=True)
-        finally:
-            e._mark_alerted = real_mark
-        handle._flush_pending(e)
-        base.show(notes)
-        check("every day mark refused: two group messages (retry-healed + unverified, no #28 duplicate)", len(base.group(notes)), 2)
-        check("…no 「上机核对没过：#28」 of its own", base.mc28_pushes(notes), [])
-        check("…not kept to be sent again", e._unsent_unresolved, [])
-        check("no ERROR saying the 「没证据」 alarm did not go out", [x for x in ERRORS.lines if "没能推到群里" in x], [])
-        said = [x for x in ERRORS.lines if "没记" in x]
-        check("one ERROR saying the alarm went out and its mark did not land",
-              (len(said), bool(said) and "已进群" in said[0]), (1, True))
-        check("nothing of #28 is left waiting", base.held_28(state), {})
-
-    def item12d():
-        import sqlite3
-        e, notes, state = base.engine()
-        base.book(e, base.ABORT, ok=False)
-        mark = f"{pushes.UNVERIFIED_KIND}|"
-        real_update = statestore.StateStore.update
-        real_open = statestore._open_conn
-        lock_on = [False]
-
-        def _watch_update(self, section, key, change):
-            if section == "marks" and key.startswith("alerted:"):
-                probe = change([])
-                if isinstance(probe, list) and any(str(x).startswith(mark) for x in probe):
-                    lock_on[0] = True
-            return real_update(self, section, key, change)
-
-        def _locked_open(db_path, *a, **kw):
-            # state.db held by a scan from the 「没证据」 day mark on: that write and every
-            # later one of the booking are refused.
-            if lock_on[0] and Path(db_path) == state / statestore.DB_FILE:
-                raise sqlite3.OperationalError("database is locked")
-            return real_open(db_path, *a, **kw)
-
-        statestore.StateStore.update = _watch_update
-        statestore._open_conn = _locked_open
-        try:
-            with ss_no_waits():
-                base.book(e, base.RETRY, ok=True)
-        finally:
-            statestore.StateStore.update = real_update
-            statestore._open_conn = real_open
-        handle._flush_pending(e)
-        base.show(notes)
-        check("state.json refused the mark: two group messages (retry-healed + unverified, no #28 duplicate)", len(base.group(notes)), 2)
-        check("…no 「上机核对没过：#28」 of its own", base.mc28_pushes(notes), [])
-        check("no ERROR saying the 「没证据」 alarm did not go out", [x for x in ERRORS.lines if "没能推到群里" in x], [])
-        said = [x for x in ERRORS.lines if "没记" in x]
-        check("one ERROR for the lock: the alarm went out, its mark did not land",
-              (len(said), bool(said) and "已进群" in said[0]), (1, True))
-        check("the mark not on file is not answered from memory either",
-              any(str(k).startswith(mark) for k in e.state.store.get("marks", f"alerted:{DAY}") or []), False)
-
-    def item13():
-        e, notes, state = base.engine()
-        (state / runs.SEEN_FILE).write_text(json.dumps({"#6": []}), encoding="utf-8")
-        check("read once while it can be read: nothing held", runs._state_get(state, runs.HELD_28), None)
-        cover = "已由「没证据」报警带上"
-        with no_waits(), read_fails(PermissionError(13, "locked (test)"), n=999):
-            base.book(e, base.RETRY, ok=True)       # a 「没证据」 run, nothing held
-            handle._flush_pending(e)
-        check("the 「没证据」 alarm reaches the group once", len(base.group(notes)), 1)
-        check("locked, the last good read held nothing: no ERROR about the #28 cover",
-              [x for x in ERRORS.lines if cover in x], [])
-        check("…the write the booking could not make is still one ERROR",
-              len([x for x in ERRORS.lines if runs.SEEN_FILE in x]), 1)
-        ERRORS.lines.clear()
-        state = fresh(R1)                     # never read in this process: what is held is unknown
-        with no_waits(), read_fails(PermissionError(13, "locked (test)"), n=999):
-            runs.covered_28(state, "MaaEnd", DAY, ["装备制造"])
-        check("locked, never read: the cover not written is still an ERROR",
-              len([x for x in ERRORS.lines if cover in x]), 1)
-        ERRORS.lines.clear()
-        state = fresh(R1)
-        check("read once: R1 held", list(runs._state_get(state, runs.HELD_28) or {}), [R1])
-        with no_waits(), read_fails(PermissionError(13, "locked (test)"), n=999):
-            runs.covered_28(state, "MaaEnd", DAY, ["装备制造"])
-        check("locked while a FAIL was held: the cover not written is still an ERROR",
-              len([x for x in ERRORS.lines if cover in x]), 1)
-
-    for title, fn in (("1: covered_28 when its read fails once", item1),
-                      ("2: a held run's FAIL pushed at once is marked sent only after its push", item2),
-                      ("3: machinecheck.json locked while judging", item3),
-                      ("4: a machinecheck-runs.json that stays broken", item4),
-                      ("4b: held FAILs stuck behind a machinecheck-runs.json that stays locked", item4b),
-                      ("5: a brief Windows lock on os.replace", item5),
-                      ("6: #7 / #28 miss counts in one read and write", item6),
-                      ("7: #6 / #24a when the seen list cannot be read", item7),
-                      ("8: 「没证据」 sent, then its record's mark cannot be written", item8),
-                      ("9: locked while nothing is held: no ERROR", item9),
-                      ("10: a lock is waited out once per booking or tick", item10),
-                      ("11: no state folder", item11),
-                      ("12: state.json locked a moment while an alarm's day mark is written", item12),
-                      ("12b: state.json locked while a write reads it first", item12b),
-                      ("12c: 「没证据」 sent, then no day mark can be written", item12c),
-                      ("12d: 「没证据」 sent, then state.json refuses its day mark", item12d),
-                      ("13: covered_28 locked while nothing is held: no ERROR", item13)):
-        section(title, fn)
-
 
 
 def _part_mc28_task_trail():  # noqa: C901
-    """Machine check #28 judged from MaaEnd's own steps, not from the desktop picture."""
+    """MaaEnd's four trail tasks booked from MaaEnd's own steps (records._mark_task_trails), not from the desktop picture."""
     import gzip
     import json
     import os
@@ -970,32 +214,16 @@ def _part_mc28_task_trail():  # noqa: C901
 
     from ark_relay.core import texts
     from ark_relay.core.config import SERVER_TZ, RunRecord
-    from ark_relay.features import machinecheck as mc
     from ark_relay.features import collector_maaend, collector_maaend as maaend_fwlog
     from types import SimpleNamespace
 
     from ark_relay.core import ledger as core
     from ark_relay.core import ledger as ledger_rows
     from ark_relay.features import handle, handle as pushes
-    from ark_relay.features import machinechecks as runs
 
     FIX = fx_dir(Path(__file__), "fixtures") / "maaend-task-trail"
     SHOT_TIMES = {k: v for k, v in json.loads((FIX / "shot-times.json").read_text(encoding="utf-8")).items()
                   if not k.startswith("_")}
-
-    class N:
-        def __init__(self):
-            self.sent = []
-
-        def send(self, title, body="", alert=False, **kw):
-            self.sent.append((title, body, alert))
-            return []
-
-        def send_group(self, title, body=""):
-            return self.send(title, body, alert=True)
-
-    mc.load()
-    NOW = datetime(2026, 10, 16, 21, 40, tzinfo=SERVER_TZ)
 
     def maaend(*names, edit=None):
         """A MaaEnd folder whose debug/ holds the named fixture logs, unpacked."""
@@ -1024,20 +252,19 @@ def _part_mc28_task_trail():  # noqa: C901
 
     class Ledger:
         """The ledger rows handle._book leaves for the next run: what
-    records._trail_miss_streak and #28's 「another run did it」 read."""
+    records._trail_miss_streak reads."""
         def __init__(self):
             self.rows = []
 
         def read_ledger(self, day):
             return [r for r in self.rows if r["started"][:10] == day]
 
-    def judge(log, end_dir, state=None, files=None, ledger=None, later=0, book=True):
-        """#28 on one fixture run, booked the way handle._book books it (records.
-    _mark_task_trails, which #28 then reads) unless `book` is False. `ledger` holds the
-    day's earlier rows and gets this run's row after; `later` moves the run's start by
-    that many minutes, so the same log can stand for runs in a row."""
+    def judge(log, end_dir, state=None, files=None, ledger=None, later=0):
+        """One fixture run, booked the way handle._book books it (records._mark_task_trails).
+    `ledger` holds the day's earlier rows and gets this run's row after; `later` moves the
+    run's start by that many minutes, so the same log can stand for runs in a row. Returns
+    (all four found and done, {task: 「said」 of its booked trail}, the booked raw)."""
         path = log if isinstance(log, Path) else FIX / log
-        text = path.read_text(encoding="utf-8")
         raw = collector_maaend.parse_maaend_log(path)
         if files:
             raw["tasks_shot_files"] = files
@@ -1048,66 +275,50 @@ def _part_mc28_task_trail():  # noqa: C901
                         user="endfield", started=started, finished=started + timedelta(hours=1), ok=True,
                         failed_tasks=[], raw=raw, log_path=path)
         ledger = ledger if ledger is not None else Ledger()
-        if book:
-            handle._mark_task_trails(SimpleNamespace(cfg=SimpleNamespace(maaend_dir=str(end_dir)), state=ledger), rec)
-        n = N()
-        got = dict(mc.judge(state or tmpdir(), "run", {"rec": rec, "raw": raw, "log_text": text,
-                                                       "maaend_dir": str(end_dir),
-                                                       "ledger": ledger.read_ledger(day)}, notifier=n, now=NOW))
+        handle._mark_task_trails(SimpleNamespace(cfg=SimpleNamespace(maaend_dir=str(end_dir)), state=ledger), rec)
         ledger.rows.append({"run_id": rec.run_id, "script": "MaaEnd", "started": started.isoformat(),
                             "ok": True, "raw": raw})
-        r = got.get("#28")
-        pushed = [t for t, _, a in n.sent if a and t.startswith(texts.machinecheck_failed("#28", ""))]
-        if r is not None:
-            print(f"    #28 {r.status}: {r.evidence}")
-            check("…the line reads as plain Chinese", texts.plain(r.evidence), [])
-        return (r.status if r else None), (r.evidence if r else ""), pushed
+        trails = raw.get("tasks_trail") or {}
+        said = {t: str(v.get("said") or "") for t, v in trails.items()}
+        for line in said.values():
+            check("…the booked verdict reads as plain Chinese", texts.plain(line), [])
+        done = bool(trails) and all(v.get("found") and v.get("ok") for v in trails.values())
+        return done, said, raw
 
     print("\n[10-08 06-31-06：装备制造查画面没过，终末地自己停了整条任务链；截图文件在 → 以前算它做成了]")
     state = tmpdir()
-    st, ev, pushed = judge("2026-10-08_MaaEnd-06-31-06.log", maaend("maafw-2026-10-08.log.gz"), state,
-                           shots(state, "shots/2026-10-08/MaaEnd-10-32-23/"))
-    check("MaaEnd aborted its own chain after the scene check: FAIL, pushed", (st, len(pushed)), ("FAIL", 1))
-    check("evidence says MaaEnd stopped itself and quotes its own reason",
-          ev.startswith("装备制造（10:34:11→10:34:16）终末地自己检查画面没过，把后面的任务全停了，这一项没做成，"
-                        "它记的原因：左上角的账号编号显示不全，它说开着隐藏账号编号的模组会挡住左上方的字，认不出画面"), True)
-    check("…and blames no scheduler", "调度程序" in ev, False)
-    check("the gift before it counts as done, one 「赠送」 click",
-          "做成的：赠送干员礼物（10:32:23→10:34:11）点了「赠送」1 次" in ev, True)
+    st, ev, raw = judge("2026-10-08_MaaEnd-06-31-06.log", maaend("maafw-2026-10-08.log.gz"), state,
+                        shots(state, "shots/2026-10-08/MaaEnd-10-32-23/"))
+    check("MaaEnd aborted its own chain after the scene check: not done, 装备制造 unverified",
+          (st, ledger_rows.maaend_unverified(raw)), (False, ["装备制造"]))
+    check("the booked verdict says MaaEnd stopped itself and quotes its own reason",
+          ev["装备制造"].startswith("终末地自己检查画面没过，把后面的任务全停了，这一项没做成，"
+                                  "它记的原因：左上角的账号编号显示不全，它说开着隐藏账号编号的模组会挡住左上方的字，认不出画面"), True)
+    check("…and blames no scheduler", "调度程序" in ev["装备制造"], False)
+    check("the gift before it counts as done, one 「赠送」 click", ev["赠送干员礼物"], "点了「赠送」1 次")
     # Without MaaEnd's abort step (its two lines taken out) the gear task only ran its
     # entry and the scene check: still a FAIL, said as no step that did the job.
     no_abort = maaend("maafw-2026-10-08.log.gz", edit=lambda t: "".join(
         x for x in t.splitlines(keepends=True) if '"name":"__SceneCheckAbortPipeline"' not in x))
-    st, ev, pushed = judge("2026-10-08_MaaEnd-06-31-06.log", no_abort)
-    check("no abort step: 装备制造 that only ran its entry is a FAIL, pushed", (st, len(pushed)), ("FAIL", 1))
-    check("evidence names the task and its window", ev.startswith("装备制造（10:34:11→10:34:16）终末地自己的记录里只走了"), True)
+    st, ev, raw = judge("2026-10-08_MaaEnd-06-31-06.log", no_abort)
+    check("no abort step: 装备制造 that only ran its entry is not done", (st, ledger_rows.maaend_unverified(raw)),
+          (False, ["装备制造"]))
+    check("the booked verdict says only its entry ran", ev["装备制造"].startswith("终末地自己的记录里只走了"), True)
 
-    print("\n[10-08：同一天前一趟已经做成了装备制造，06-31-06 这趟终末地自己停了 → 仍判 FAIL 照推群，并附注同天另一趟已完成]")
+    print("\n[10-08：同一天前一趟已经做成了装备制造，06-31-06 这趟终末地自己停了]")
     day08, fw08 = Ledger(), maaend("maafw-2026-10-08.log.gz")
-    st, _, pushed = judge("2026-10-08_MaaEnd-05-29-15.log", fw08, ledger=day08)
-    check("05-29-15 crafted (09:33): PASS", (st, pushed), ("PASS", []))
-    heal_state = tmpdir() / "state"
-    heal_state.mkdir()
-    st, ev, pushed = judge("2026-10-08_MaaEnd-06-31-06.log", fw08, heal_state, ledger=day08)
-    check("06-31-06's abort is a real failure: still FAIL and pushed to group (no silent heal blackhole)",
-          (st, len(pushed)), ("FAIL", 1))
-    check("…its line keeps MaaEnd's reason and notes the earlier run that did it",
-          "装备制造（10:34:11→10:34:16）终末地自己检查画面没过，把后面的任务全停了，这一项没做成，"
-          "它记的原因：左上角的账号编号显示不全" in ev
-          and "（备注：同一天 05:29（东京 06:29）开始的那趟已经做成了，但本趟真实失败仍须报群排查）" in ev, True)
-    section = mc.daily_section(heal_state)
-    line28 = next((x for x in section.splitlines() if " #28 " in x), "")
-    check("the tech section records #28 FAIL with full reason in plain Chinese",
-          (line28.startswith("❌ #28 "), "账号编号显示不全" in line28, texts.plain(line28)),
-          (True, True, []))
+    st, _, _ = judge("2026-10-08_MaaEnd-05-29-15.log", fw08, ledger=day08)
+    check("05-29-15 crafted (09:33): all four done", st, True)
+    st, ev, raw = judge("2026-10-08_MaaEnd-06-31-06.log", fw08, ledger=day08)
+    check("06-31-06's abort is booked as not done, with MaaEnd's own reason",
+          (st, ev["装备制造"].startswith("终末地自己检查画面没过，把后面的任务全停了，这一项没做成，"
+                                         "它记的原因：左上角的账号编号显示不全")), (False, True))
     row = day08.rows[-1]
     notes = ledger_rows._rows_for(row, datetime(2026, 10, 8, 10, 35, tzinfo=SERVER_TZ))[4]
     check("daily report whitelist omits unverified 装备制造 from notes (error/reason goes to group, not daily)",
           (any(ledger_rows.UNVERIFIED in n for n in notes), any("装备制造" in n for n in notes)), (False, False))
     check("…and no 「没证据」 item is left for the day: the earlier run backs it",
           dict(core.day_unverified_items(day08.rows)).get("MaaEnd"), None)
-    check("a run of the day without the booked verdicts backs nothing",
-          runs._done_elsewhere({"rec": None, "ledger": [dict(day08.rows[0], raw={})]}, "装备制造"), "")
 
     print("\n[10-08 日报：06-31-06 没做的那些，10:35 那趟重试按项说：选剑演武没证据，其余做成了]")
     judge("2026-10-08_MaaEnd-06-34-21.log", fw08, ledger=day08)
@@ -1136,49 +347,44 @@ def _part_mc28_task_trail():  # noqa: C901
 
     print("\n[10-08 05-29-15：四个任务都做成了；截图是结束后 5-6 秒拍的]")
     state = tmpdir()
-    st, ev, pushed = judge("2026-10-08_MaaEnd-05-29-15.log", maaend("maafw-2026-10-08.log.gz"), state,
-                           shots(state, "shots/2026-10-08/MaaEnd-09-30-35/"))
-    check("PASS, nothing pushed", (st, pushed), ("PASS", []))
-    for said in ("赠送干员礼物（09:30:36→09:33:02）点了「赠送」1 次", "装备制造（09:33:03→09:33:22）点了「制作」1 次",
-                 "转交委托（09:37:39→09:39:28）确认转交了 5 单", "环境监测（09:40:57→09:44:14）接了委托、拍了监测照片"):
-        check(f"evidence: {said}", said in ev, True)
-    check("the gift picture is said to be taken 5 s after the task ended, next task already running",
-          "shots/2026-10-08/MaaEnd-09-30-35 里 093302 那张 是它结束后 5 秒才拍到的，那时下一个任务已经开始" in ev, True)
+    st, ev, raw = judge("2026-10-08_MaaEnd-05-29-15.log", maaend("maafw-2026-10-08.log.gz"), state,
+                        shots(state, "shots/2026-10-08/MaaEnd-09-30-35/"))
+    check("all four done, none unverified", (st, ledger_rows.maaend_unverified(raw)), (True, []))
+    for task, said in (("赠送干员礼物", "点了「赠送」1 次"), ("装备制造", "点了「制作」1 次"),
+                       ("转交委托", "确认转交了 5 单"), ("环境监测", "接了委托、拍了监测照片")):
+        check(f"booked: {task} {said}", said in ev[task], True)
 
     print("\n[10-08 06-34-21 重跑：转交委托、环境监测都没东西可做，是正常结束]")
-    st, ev, pushed = judge("2026-10-08_MaaEnd-06-34-21.log", maaend("maafw-2026-10-08.log.gz"))
-    check("PASS, nothing pushed", (st, pushed), ("PASS", []))
-    check("evidence says nothing was there to transfer / photograph",
-          "转交委托（10:37:01→10:37:28）两个地区都走了一遍，没有可转交的委托" in ev
-          and "环境监测（10:38:44→10:38:50）两个监测终端都看过了，没有可接的委托" in ev, True)
+    st, ev, raw = judge("2026-10-08_MaaEnd-06-34-21.log", maaend("maafw-2026-10-08.log.gz"))
+    check("all four done", st, True)
+    check("booked: nothing was there to transfer / photograph",
+          (ev["转交委托"], ev["环境监测"]), ("两个地区都走了一遍，没有可转交的委托", "两个监测终端都看过了，没有可接的委托"))
 
     print("\n[10-13 05-36-57：送礼 1 次、制作 1 次、转交 5 单、环境监测没委托]")
-    st, ev, pushed = judge("2026-10-13_MaaEnd-05-36-57.log", maaend("maafw-2026-10-13.log.gz"))
-    check("PASS, nothing pushed", (st, pushed), ("PASS", []))
-    check("evidence has all four", all(x in ev for x in ("点了「赠送」1 次", "点了「制作」1 次", "确认转交了 5 单",
-                                                         "两个监测终端都看过了")), True)
+    st, ev, raw = judge("2026-10-13_MaaEnd-05-36-57.log", maaend("maafw-2026-10-13.log.gz"))
+    check("all four done", st, True)
+    check("booked verdicts of all four", all(x in " ".join(ev.values()) for x in (
+        "点了「赠送」1 次", "点了「制作」1 次", "确认转交了 5 单", "两个监测终端都看过了")), True)
 
     print("\n[10-16 09-53-33：四个任务的记录分在三个轮换下来的框架日志里]")
     ROT = ("maafw.bak.2026.10.16-13.57.50.72.log.gz", "maafw.bak.2026.10.16-14.00.46.901.log.gz",
            "maafw.bak.2026.10.16-14.04.13.468.log.gz")
     state = tmpdir()
-    st, ev, pushed = judge("2026-10-16_MaaEnd-09-53-33.log", maaend(*ROT), state,
-                           shots(state, "shots/2026-10-16/"))
-    check("PASS, nothing pushed", (st, pushed), ("PASS", []))
-    check("delivery found in the file rotated at 14:00:46.901, the moment it ended",
-          "转交委托（13:58:58→14:00:46）确认转交了 5 单" in ev, True)
-    check("the gift picture (taken 13:57:24, task ended 13:57:17.705) is 6 s late",
-          "135717 那张 是它结束后 6 秒才拍到的" in ev, True)
+    st, ev, raw = judge("2026-10-16_MaaEnd-09-53-33.log", maaend(*ROT), state,
+                        shots(state, "shots/2026-10-16/"))
+    check("all four done", st, True)
+    check("delivery found in the file rotated at 14:00:46.901, the moment it ended", ev["转交委托"], "确认转交了 5 单")
 
     print("\n[终末地自己记成失败的任务：判不过]")
     failed_env = maaend(*ROT, edit=lambda t: t.replace(
         '[msg=Tasker.Task.Succeeded] [details={"entry":"EnvironmentMonitoringMain"',
         '[msg=Tasker.Task.Failed] [details={"entry":"EnvironmentMonitoringMain"'))
-    st, ev, pushed = judge("2026-10-16_MaaEnd-09-53-33.log", failed_env)
-    check("environment monitoring booked Failed by MaaFW: FAIL, pushed", (st, len(pushed)), ("FAIL", 1))
-    check("evidence says so", "环境监测（14:02:04→14:02:11）终末地自己记的结果是失败" in ev, True)
+    st, ev, raw = judge("2026-10-16_MaaEnd-09-53-33.log", failed_env)
+    check("environment monitoring booked Failed by MaaFW: not done, unverified",
+          (st, "环境监测" in ledger_rows.maaend_unverified(raw)), (False, True))
+    check("the booked verdict says so", ev["环境监测"], "终末地自己记的结果是失败")
 
-    print("\n[没有框架日志：第一趟不判（#28 和账本都不报），连续两趟判不过（两边都报）]")
+    print("\n[没有框架日志：第一趟账本先不判，连续两趟算没证据]")
     import logging
 
     class Levels(logging.Handler):
@@ -1197,12 +403,11 @@ def _part_mc28_task_trail():  # noqa: C901
     old_level = hlog.level
     hlog.addHandler(levels)
     hlog.setLevel(logging.DEBUG)
-    st, _, pushed = judge("2026-10-13_MaaEnd-05-36-57.log", empty, state, ledger=book)
+    judge("2026-10-13_MaaEnd-05-36-57.log", empty, state, ledger=book)
     hlog.removeHandler(levels)
     hlog.setLevel(old_level)
     first = book.rows[-1]["raw"]
-    check("first run without MaaFW's log: #28 not judged, nothing pushed", (st, pushed), (None, []))
-    check("…booked as the first miss in a row", first.get("tasks_trail_miss"), 1)
+    check("first run without MaaFW's log: booked as the first miss in a row", first.get("tasks_trail_miss"), 1)
     check("…the ledger leaves the four unjudged, not unbacked",
           (ledger_rows.maaend_unverified(first), ledger_rows.maaend_unjudged(first)), ([], FOUR))
     check("…so the day has no 「没证据」 item to push (pushes._push_unverified)",
@@ -1215,28 +420,18 @@ def _part_mc28_task_trail():  # noqa: C901
           (any("没读到" in n or "先不判" in n for n in notes), any("赠送干员礼物" in n for n in notes if n.startswith("做了"))),
           (False, False))
     check("…in plain Chinese", texts.plain(" ".join(notes)), [])
-    st, ev, pushed = judge("2026-10-13_MaaEnd-05-36-57.log", empty, state, ledger=book, later=60)
+    judge("2026-10-13_MaaEnd-05-36-57.log", empty, state, ledger=book, later=60)
     second = book.rows[-1]["raw"]
-    check("second in a row: #28 FAIL, pushed", (st, len(pushed)), ("FAIL", 1))
-    check("…saying the four cannot be seen", ev.startswith("连续 2 趟"), True)
-    check("…and the ledger now calls them unbacked, so 「没证据」 goes to the group too",
+    check("second in a row: the ledger now calls them unbacked, so 「没证据」 goes to the group too",
           (second.get("tasks_trail_miss"), ledger_rows.maaend_unverified(second),
            dict(core.day_unverified_items(book.rows[-1:])).get("MaaEnd")), (2, FOUR, FOUR))
     st, _, _ = judge("2026-10-13_MaaEnd-05-36-57.log", maaend("maafw-2026-10-13.log.gz"), state, ledger=book,
                      later=120)
-    check("with the log again: judged again, the streak starts over",
-          (st, book.rows[-1]["raw"].get("tasks_trail_miss")), ("PASS", 0))
-    st, _, pushed = judge("2026-10-13_MaaEnd-05-36-57.log", empty, state, ledger=book, later=180)
-    check("one miss after that: not judged again", (st, pushed, book.rows[-1]["raw"].get("tasks_trail_miss")),
-          (None, [], 1))
-    # A record #28 sees without the booked verdicts reads MaaFW's log itself, counting
-    # misses in its own state.
-    state = tmpdir()
-    st, _, _ = judge("2026-10-13_MaaEnd-05-36-57.log", empty, state, book=False)
-    st2, _, pushed = judge("2026-10-13_MaaEnd-05-36-57.log", empty, state, book=False)
-    check("not booked: the same wait, read by #28 itself", (st, st2, len(pushed)), (None, "FAIL", 1))
-    st, _, _ = judge("2026-10-13_MaaEnd-05-36-57.log", maaend("maafw-2026-10-13.log.gz"), state, book=False)
-    check("…and judged from the log when it is there", st, "PASS")
+    check("with the log again: all done, the streak starts over",
+          (st, book.rows[-1]["raw"].get("tasks_trail_miss")), (True, 0))
+    judge("2026-10-13_MaaEnd-05-36-57.log", empty, state, ledger=book, later=180)
+    check("one miss after that: a first miss again, unjudged",
+          (book.rows[-1]["raw"].get("tasks_trail_miss"), ledger_rows.maaend_unverified(book.rows[-1]["raw"])), (1, []))
 
     print("\n[框架日志在一趟里面换了文件、前一段没了：没盖到的任务先不判，盖到的照判]")
     SPLIT = "[2026-10-08 09:38:30"
@@ -1254,12 +449,12 @@ def _part_mc28_task_trail():  # noqa: C901
             (d / "debug" / names[part]).write_text(files[part], encoding="utf-8")
         return d
 
-    st, ev, pushed = judge("2026-10-08_MaaEnd-05-29-15.log", split_1008("bak", "cur"))
-    check("both parts: the split alone changes nothing, PASS", (st, pushed, "确认转交了 5 单" in ev), ("PASS", [], True))
+    st, ev, raw = judge("2026-10-08_MaaEnd-05-29-15.log", split_1008("bak", "cur"))
+    check("both parts: the split alone changes nothing, all done", (st, ev["转交委托"]), (True, "确认转交了 5 单"))
     part, levels = Ledger(), Levels()
     hlog.addHandler(levels)
     hlog.setLevel(logging.DEBUG)
-    st, ev, pushed = judge("2026-10-08_MaaEnd-05-29-15.log", split_1008("cur"), ledger=part)
+    st, ev, raw = judge("2026-10-08_MaaEnd-05-29-15.log", split_1008("cur"), ledger=part)
     hlog.removeHandler(levels)
     hlog.setLevel(old_level)
     raw = part.rows[-1]["raw"]
@@ -1272,9 +467,7 @@ def _part_mc28_task_trail():  # noqa: C901
           maaend_fwlog.log_reaches(maaend_fwlog.task_events(split_1008("cur"), datetime(2026, 10, 8, 9, 37, 39),
                                                             datetime(2026, 10, 8, 9, 39, 28)),
                                    datetime(2026, 10, 8, 9, 37, 39)), False)
-    check("#28 judges 环境监测 and waits for the three: PASS, nothing pushed",
-          (st, pushed, ev.startswith("环境监测（09:40:57→09:44:14）接了委托"),
-           ev.endswith("赠送干员礼物、装备制造、转交委托 这一趟终末地自己的记录没盖到，先不判")), ("PASS", [], True, True))
+    check("环境监测 is booked done from the part that is there", ev["环境监测"].startswith("接了委托"), True)
     check("…the ledger leaves the three unjudged, none unbacked, no 「没证据」 for the day",
           (ledger_rows.maaend_unjudged(raw), ledger_rows.maaend_unverified(raw),
            dict(core.day_unverified_items(part.rows)).get("MaaEnd")), (OLD3, [], None))
@@ -1286,14 +479,10 @@ def _part_mc28_task_trail():  # noqa: C901
     check("…and the daily report row omits the unread/unjudged notice and omits the three unjudged tasks",
           (any("没读到" in n or "先不判" in n for n in notes),
            any(t in " ".join(notes) for t in OLD3)), (False, False))
-    check("…in plain Chinese", texts.plain(" ".join([ev, *notes])), [])
-    st, ev, pushed = judge("2026-10-08_MaaEnd-05-29-15.log", split_1008("cur"), ledger=part, later=60)
+    check("…in plain Chinese", texts.plain(" ".join(notes)), [])
+    judge("2026-10-08_MaaEnd-05-29-15.log", split_1008("cur"), ledger=part, later=60)
     raw = part.rows[-1]["raw"]
-    check("the same again the next run: #28 FAIL, pushed, naming only the three",
-          (st, len(pushed), all(f"{t}（" in ev for t in OLD3), "环境监测（09:40:57→09:44:14）接了委托" in ev.split("。做成的：")[-1]),
-          ("FAIL", 1, True, True))
-    check("…said as not read twice in a row", "转交委托（09:37:39→09:39:28）连续 2 趟在终末地自己的记录里读不到" in ev, True)
-    check("…and the ledger now calls the three unbacked, with that reason",
+    check("the same again the next run: the ledger now calls the three unbacked, with that reason",
           (raw["tasks_trail_miss"], ledger_rows.maaend_unverified(raw), ledger_rows.maaend_unbacked_why(raw, "装备制造")),
           (2, OLD3, "终末地自己的记录连续 2 趟没读到这一项"))
     # A log that reaches the task's start but holds no run of it: not a rotation, so no
@@ -1302,11 +491,10 @@ def _part_mc28_task_trail():  # noqa: C901
         x for x in t.splitlines(keepends=True)
         if not ("Tasker.Task.Starting" in x and '"entry":"GearAssemblyStart"' in x)))
     cov = Ledger()
-    st, ev, pushed = judge("2026-10-08_MaaEnd-05-29-15.log", no_gear, ledger=cov)
-    check("the log covers 装备制造's start but has no run of it: FAIL and pushed at once, no wait",
-          (st, len(pushed), ev.startswith("装备制造（09:33:03→09:33:22）在终末地自己的记录里找不到"),
-           cov.rows[-1]["raw"]["tasks_trail_miss"], ledger_rows.maaend_unverified(cov.rows[-1]["raw"])),
-          ("FAIL", 1, True, 0, ["装备制造"]))
+    st, ev, raw = judge("2026-10-08_MaaEnd-05-29-15.log", no_gear, ledger=cov)
+    check("the log covers 装备制造's start but has no run of it: unverified at once, no wait",
+          (st, cov.rows[-1]["raw"]["tasks_trail_miss"], ledger_rows.maaend_unverified(cov.rows[-1]["raw"])),
+          (False, 0, ["装备制造"]))
 
     print("\n[读法：两个进程各记一遍的事件只算一次；子任务里的步骤算在发起它的任务上]")
     end = maaend("maafw-2026-10-08.log.gz")
@@ -1382,20 +570,19 @@ def _part_mc28_task_trail():  # noqa: C901
 
     REWARD = (300000427, 300000436, 300000441)
     print("\n[装备制造：点了「制作」后背包已满（GearAssemblyCheckMaterialEnough），是没东西可做，不是做成了]")
-    st, ev, pushed = run_1013(splice(REWARD, [
+    st, ev, raw = run_1013(splice(REWARD, [
         ("09:41:46.900", GEAR_TASK, "GearAssemblyCheckMaterialEnough", "GearAssemblyClickProduceBtn")]))
-    check("bag full: PASS (a normal end), nothing pushed", (st, pushed), ("PASS", []))
-    check("evidence reads as the nothing-to-do end", "装备制造（09:41:36→09:41:55）背包已满，做不出来，算没东西可做" in ev, True)
-    check("…not as 「点了「制作」1 次」", "点了「制作」" in ev, False)
+    check("bag full: done (a normal end)", st, True)
+    check("booked as the nothing-to-do end, not as 「点了「制作」1 次」", ev["装备制造"], "背包已满，做不出来，算没东西可做")
 
     print("\n[装备制造：列表翻到底都做不了（GearAssemblyCheckFailedAndFinish）]")
-    st, ev, pushed = run_1013(splice((300000426, *REWARD), [
+    st, ev, raw = run_1013(splice((300000426, *REWARD), [
         ("09:41:46.300", GEAR_TASK, "GearAssemblyCheckFailedAndContinue", "GearAssemblySelectFirstGear"),
         ("09:41:46.600", GEAR_TASK, "GearAssemblyGearListScrollEnd", "GearAssemblyCheckFailedAndContinue"),
         ("09:41:46.900", GEAR_TASK, "GearAssemblyCheckFailedAndFinish", "GearAssemblyGearListScrollEnd")]))
-    check("nothing craftable: PASS, nothing pushed", (st, pushed), ("PASS", []))
-    check("evidence names both causes the step recognises (NotEnough or NotUnlocked)",
-          "装备制造（09:41:36→09:41:55）装备列表翻到底，没有能做的（材料不够或没解锁），算没东西可做" in ev, True)
+    check("nothing craftable: done (a normal end)", st, True)
+    check("booked verdict names both causes the step recognises (NotEnough or NotUnlocked)",
+          ev["装备制造"], "装备列表翻到底，没有能做的（材料不够或没解锁），算没东西可做")
 
     GIFT_AFTER_UI = (300000358, 300000361, 300000363, 300000366, 300000367, 300000368)
 
@@ -1416,9 +603,9 @@ def _part_mc28_task_trail():  # noqa: C901
 
     print("\n[送礼：一个干员送满、换人后送出去了 → 还是做成了]")
     steps, _ = chain(29.5, FULL + RETRY, step=0.12)
-    st, ev, pushed = run_1013(splice((), steps))
-    check("one full operator, then the real ConfirmGift: PASS, said as the gift sent",
-          (st, "赠送干员礼物（09:38:17→09:41:36）点了「赠送」1 次" in ev), ("PASS", True))
+    st, ev, raw = run_1013(splice((), steps))
+    check("one full operator, then the real ConfirmGift: done, said as the gift sent",
+          (st, ev["赠送干员礼物"]), (True, "点了「赠送」1 次"))
 
     print("\n[送礼：连换 5 次干员都送满了（GiftOperatorGiftFullFail）→ 没东西可做]")
     steps, t = chain(30.0, FULL)
@@ -1428,20 +615,20 @@ def _part_mc28_task_trail():  # noqa: C901
     more, t = chain(t, (("GiftOperatorGiftFullFail", "GiftOperatorGiftFullBackInWorld"),))
     steps += more
     check("the synthetic chain ends before the task's end event (09:41:36.138)", t < 36.1, True)
-    st, ev, pushed = run_1013(splice(GIFT_AFTER_UI, steps))
-    check("all full: PASS (normal end), nothing pushed", (st, pushed), ("PASS", []))
-    check("evidence reads as the nothing-to-do end",
-          "赠送干员礼物（09:38:17→09:41:36）连换 5 次干员，礼物都已送满，算没东西可做" in ev, True)
+    st, ev, raw = run_1013(splice(GIFT_AFTER_UI, steps))
+    check("all full: done (normal end)", st, True)
+    check("booked as the nothing-to-do end", ev["赠送干员礼物"], "连换 5 次干员，礼物都已送满，算没东西可做")
     booked_failed = splice(GIFT_AFTER_UI, steps)
-    st, ev, pushed = run_1013(lambda text: booked_failed(text).replace(
+    st, ev, raw = run_1013(lambda text: booked_failed(text).replace(
         '[msg=Tasker.Task.Succeeded] [details={"entry":"GiftOperatorMain"',
         '[msg=Tasker.Task.Failed] [details={"entry":"GiftOperatorMain"'))
-    check("…the same when MaaFW books that stop as Failed", (st, "礼物都已送满，算没东西可做" in ev), ("PASS", True))
+    check("…the same when MaaFW books that stop as Failed", (st, "礼物都已送满，算没东西可做" in ev["赠送干员礼物"]), (True, True))
 
     print("\n[送礼：只碰到一次送满、后面什么也没有 → 不算没东西可做]")
     steps, _ = chain(30.0, FULL)
-    st, ev, pushed = run_1013(splice(GIFT_AFTER_UI, steps))
-    check("GiftFull alone is not an end (its next is the retry): FAIL, pushed", (st, len(pushed)), ("FAIL", 1))
+    st, ev, raw = run_1013(splice(GIFT_AFTER_UI, steps))
+    check("GiftFull alone is not an end (its next is the retry): not done, unverified",
+          (st, ledger_rows.maaend_unverified(raw)), (False, ["赠送干员礼物"]))
 
     # ---- The ledger's 「没证据」 reads the same MaaFW judgment, not the picture ------------
     print("\n[账本：四个任务有没有证据看终末地自己的记录，桌面截图不算]")
@@ -3556,4 +2743,4 @@ def _part_slice_l_maaend_no_exit_stop_and_spaces():
 
 
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_mc28_settle_once, _part_mc28_state, _part_mc28_task_trail, _part_mc28_one_alarm, _part_maaend_app_log, _part_maaend_dir_resolve, _part_maaend_false_green, _part_maaend_logged_out, _part_maaend_agreement, _part_maaend_recovered, _part_maaend_reenable, _part_maaend_stopped_between_tasks, _part_maaend_stub_record, _part_maaend_bagfull, _part_maaend_bagfull_collect, _part_maaend_close_game_wrapup, _part_maaend_collect_items_v236, _part_maaend_collect_xianlu, _part_maaend_farm_drops, _part_maaend_two_farms, _part_unreachable_evidence, _part_unreachable_note_pushed_now, _part_combat_shot_cache_lock, _part_slice_l_maaend_no_exit_stop_and_spaces]))
+    sys.exit(run_parts([_part_mc28_task_trail, _part_mc28_one_alarm, _part_maaend_app_log, _part_maaend_dir_resolve, _part_maaend_false_green, _part_maaend_logged_out, _part_maaend_agreement, _part_maaend_recovered, _part_maaend_reenable, _part_maaend_stopped_between_tasks, _part_maaend_stub_record, _part_maaend_bagfull, _part_maaend_bagfull_collect, _part_maaend_close_game_wrapup, _part_maaend_collect_items_v236, _part_maaend_collect_xianlu, _part_maaend_farm_drops, _part_maaend_two_farms, _part_unreachable_evidence, _part_unreachable_note_pushed_now, _part_combat_shot_cache_lock, _part_slice_l_maaend_no_exit_stop_and_spaces]))

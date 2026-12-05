@@ -57,8 +57,7 @@ log = logging.getLogger("ark.service")
 # push (a state takes ~5-20 s to read and post) was cut short. Below the 15 s
 # backstop in SvcStop.
 STOP_PUSH_WAIT_S = 10.0
-# The first words of the line SvcStop logs. The machine check of the last state
-# push (machinechecks/system.py, #11) finds a stop by it; keep them.
+# The first words of the line SvcStop logs.
 STOP_NOTICE = "收到停止通知"
 
 
@@ -339,5 +338,4 @@ SvcStop sets the stop event and only then pushes, on the SCM's thread; the
             boot_stages._stage_annihilation(engine, notifier, log)
         if self._stop_in_boot(log):
             return
-        boot_stages._stage_machinecheck(cfg, notifier, log)
         _loop(self, cfg, engine, notifier, inbox, collect, deferred, log)

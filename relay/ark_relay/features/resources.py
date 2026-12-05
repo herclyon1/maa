@@ -25,8 +25,7 @@ log = logging.getLogger("ark.resources")
 _last_error: dict[str, str] = {}
 
 _session: dict = {"sk": None}     # Skland creates creds sparingly; one per process
-# What the machine check #10 reads (machinechecks/phone_banners.py): when this
-# process made the session, and Endfield's stamina block as Skland gave it to the
+# When this process made the session, and Endfield's stamina block as Skland gave it to the
 # same session - the keys web/stamina.js endfieldFromDungeon reads first
 # (curStamina / maxStamina / maxTs). Never credentials.
 _probe: dict = {"p": {}}    # one slot, replaced whole (see _probe_stamina)

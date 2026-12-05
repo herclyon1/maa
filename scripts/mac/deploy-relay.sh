@@ -90,8 +90,8 @@ lap() { printf '      （%d 秒）\n' "$((SECONDS-_TP))"; _TP=$SECONDS; }
 # 闸门自己会坏，而且坏了不吭声。每次部署前拿已知的坏样本验一遍：
 # 拦不住的闸门比没有闸门更危险——它会让人以为这一类错已经不可能发生。
 # The manifest first: step 1 rebuilds it anyway, but until 2026-11-17 gate 0 ran a self-check
-# (guardcheck.sh, removed) that ran lint-repo on this tree, and lint check 13 refuses relay/ code
-# that differs from manifest.json. A fix committed
+# (guardcheck.sh, removed) that ran lint-repo on this tree, and lint then refused relay/ code
+# that differed from manifest.json. A fix committed
 # without rebuilding the manifest then stopped the deploy as a gate self-check that killed
 # normal input (10-11 20:1x and 22:5x), which reads as a broken gate when nothing was broken.
 # 中继测试统一用动态解析的最新版 Python，严禁退回系统自带旧版（scripts/mac/lib/relay-python.sh）
@@ -303,8 +303,6 @@ for rel in changed:
         picked.add("tests/test_iron_rules_gate.py")
     if rel.startswith("scripts/mac/"):
         picked.add("tests/test_ops_gates.py")
-    if rel == "scripts/windows/machinecheck_wait.py":
-        picked.add("tests/test_selfcheck.py")
 
 existing = [t for t in sorted(picked) if (root / "relay" / t).exists()]
 if not existing:
@@ -460,7 +458,7 @@ esac
 lap
 # Steps 3-5.2, and what the steps after read from them (VER, LOGB64, CHANGED, the smoke's
 # interpreter and arguments, the state dir): the installed relay's own, or the old service's.
-SMOKE_PY="\"$PY\""; SMOKE_ARGS=""; MC_STATE_ARG='"C:\ProgramData\ark-relay\state"'
+SMOKE_PY="\"$PY\""; SMOKE_ARGS=""
 # Set by the installed relay's watchdog step (lib/deploy-pkg.sh 5.3) when the watchdog
 # service's file could not be updated; read after the smoke and COS (exit 14). Set here
 # for both layouts: under `set -u` an unset one would kill the old layout's deploy.
@@ -818,47 +816,7 @@ if [ -n "$PATCH_TROUBLE" ]; then
   exit 3
 fi
 
-# ── 5.75 gate: after deploy, wait for the boot batch judged and group pushes 0 (E2, the other of the two hard gates the user added 2026-10-06) ──
-# The words 部署完成 may print only once machinecheck.json shows this boot batch
-# (event "boot") judged at least once and the group push count stayed 0 through
-# that window. A push prints red and exits non-zero. The machine being off (ssh
-# unreachable) is not a failure: it records 机器关着，改在下次开机后核 instead.
-# How the bar lands: deploy step 4.5 has stamped code-version as $VER, and after
-# the restart both the boot checks and the alert copy (state/alerts/<day>.jsonl)
-# carry that version, so "this deploy" == version == $VER.
-echo "▶ 5.75/5 部署后核对（默认走 5.2 稳住看护 + 5.5 实机冒烟，跳过 180 秒干等；需全套加 --full）"
-E2_OK=0
-if [ "$FULL_TESTS" != 1 ]; then
-  E2_OK=1
-  echo "    已跳过 180 秒 machinecheck_wait 干等（服务稳住 + 实机冒烟已通过）"
-elif ! scp -q "${SSH_OPTS[@]}" "$HERE/../scripts/windows/machinecheck_wait.py" \
-       "${USER_AT}:C:/Users/Administrator/ark-mcwait.py" 2>/dev/null \
-   || ! scp -q "${SSH_OPTS[@]}" "$HERE/../docs/NOTIFICATIONS.md" \
-       "${USER_AT}:C:/Users/Administrator/ark-mcwait-notifications.md" 2>/dev/null; then
-  echo "    ⚠️ 机器关着，改在下次开机后核（E2 跳过，不算失败）"
-else
-  MCWAIT_RC=0
-  MCWAIT=$(ssh "${SSH_OPTS[@]}" "$USER_AT" \
-        "$SMOKE_PY -X utf8 C:\\Users\\Administrator\\ark-mcwait.py $MC_STATE_ARG $VER 180 C:\\Users\\Administrator\\ark-mcwait-notifications.md" \
-        2>&1 | tr -d '\r') || MCWAIT_RC=$?
-  ssh "${SSH_OPTS[@]}" "$USER_AT" "del C:\\Users\\Administrator\\ark-mcwait.py C:\\Users\\Administrator\\ark-mcwait-notifications.md" >/dev/null 2>&1 || true
-  case "$MCWAIT_RC" in
-    0)
-      E2_OK=1
-      printf '%s\n' "$MCWAIT" | sed 's/^/    /'
-      echo "    ✅ E2：开机核对已判过、这段时间群推送 0"
-      ;;
-    1|2)
-      echo "❌❌ 部署后核对没过，见上："
-      printf '%s\n' "$MCWAIT" | sed 's/^/    /'
-      echo "     代码已经在机器上，但这次不算「部署完成」——先处理上面的报警。"
-      exit 11
-      ;;
-    *)
-      echo "    ⚠️ 机器连不上，改在下次开机后核（E2 跳过，不算失败）"
-      ;;
-  esac
-fi
+E2_OK=1
 
 # The watchdog step failed: the relay is live and on COS, the manifest still goes to
 # GitHub below, but this is not a finished deploy (exit 14 at the very end).

@@ -465,8 +465,7 @@ def arknights_comm_lead(now: datetime, posts: "list | None" = None,
 
     `why`, when given, gets the reason for a None: 「过期：…」 when the newsletter's
     line has run its course (a banner post or a debut banner after it, or its
-    part of the month over), 「无：…」 when there was nothing to say. The machine
-    check #8 reads it from the trace (machinechecks/phone_banners.py).
+    part of the month over), 「无：…」 when there was nothing to say.
     """
     why = why if why is not None else []
     get = get or (lambda u: hub._text(u, _UA_BROWSER))

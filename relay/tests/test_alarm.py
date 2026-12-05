@@ -1011,10 +1011,6 @@ def _part_unresolved():
     from ark_relay.core.config import SERVER_TZ, Config, RunRecord
     from ark_relay.core.ledger import State
     from ark_relay.core.notify import route_of
-    from ark_relay.features import machinecheck as _mc
-    _mc.load()
-    _mc_real = dict(_mc.CHECKS)   # put back at the end: the coverage pass runs every test file in one process
-    _mc.CHECKS.clear()   # the alarms themselves are tested here; the machine checks in tests/test_mc.py
 
     def automas_dir(queues) -> Path:
         """An AUTO-MAS config dir: queues = [(name, [times], [script kinds])]."""
@@ -1542,7 +1538,6 @@ def _part_unresolved():
     check("引擎每轮没有「全天没成」这一步", "全天没成" in src or "dayfail" in src, False)
     check("文案里没有「一整天一趟都没跑成」", any("一整天" in s for s in texts.samples()), False)
 
-    _mc.CHECKS.update(_mc_real)
 
 
 def _part_silent_green_guards():
@@ -1849,7 +1844,21 @@ def _part_alertlog_channel():
     from ark_relay.core.config import Config
     from ark_relay.core.notify import Notifier
     from ark_relay.features import errwatch as alertlog
-    from ark_relay.features import machinecheck as mc
+    import json as _json
+
+    def alert_rows(state_dir, day8):
+        """The group-alarm copies of one Beijing day (state/alerts/<YYYYMMDD>.jsonl)."""
+        try:
+            text = (Path(state_dir) / "alerts" / f"{day8}.jsonl").read_text(encoding="utf-8")
+        except OSError:
+            return []
+        out = []
+        for line in text.splitlines():
+            try:
+                out.append(_json.loads(line))
+            except ValueError:
+                continue
+        return [r for r in out if isinstance(r, dict)]
 
     FIX = fx_dir(Path(__file__), "fixtures") / "alerts-20261013-old-row.jsonl"
 
@@ -1883,7 +1892,7 @@ def _part_alertlog_channel():
 
     def rows(n):
         day = alertlog.beijing().strftime("%Y%m%d")
-        return mc.alert_rows(n._cfg.state_dir, day)
+        return alert_rows(n._cfg.state_dir, day)
 
     print("[group robot takes the alarm: channel 企业微信机器人]")
     n = build("ok")
@@ -1944,7 +1953,7 @@ def _part_alertlog_channel():
     check("old row kept first, new row after", [r["title"] for r in merged], ["🖼️ 无音区产出", "⚠️ 新的"])
     check("old row reads as unknown channel", merged[0].get("channel", ""), "")
     check("new row has it", merged[1]["channel"], "Server酱")
-    check("machinecheck reads both", len(mc.alert_rows(TMP / "merge", day)), 2)
+    check("the day file reads both", len(alert_rows(TMP / "merge", day)), 2)
 
     for th in threading.enumerate():
         if th.name in ("alarm-copy", "alarm-mac"):
@@ -2533,10 +2542,6 @@ def _part_recovered_daily_only():  # noqa: C901
     from ark_relay.core import ledger as core
     from ark_relay.core import engine as eng_mod
     from ark_relay.core.config import SERVER_TZ, Config, RunRecord
-    from ark_relay.features import machinecheck as _mc
-    _mc.load()
-    _mc_real = dict(_mc.CHECKS)   # put back at the end: the coverage pass runs every test file in one process
-    _mc.CHECKS.clear()   # the alarms themselves are tested here; the machine checks in tests/test_mc.py
     from ark_relay.core.ledger import State
 
     def automas_dir() -> Path:
@@ -2833,7 +2838,6 @@ def _part_recovered_daily_only():  # noqa: C901
         urllib.request.urlopen, notify.time.sleep = real_urlopen, real_sleep
 
     print("\n" + ("FAILED: " + ", ".join(fails) if fails else "all checks passed"))
-    _mc.CHECKS.update(_mc_real)
     sys.exit(1 if fails else 0)
 
 
@@ -3364,7 +3368,7 @@ def _part_notify_routing_main():
         check(f"主表里没有它（它不再有路由）：{cell}", any(c == cell for c, _ in _rows), False)
     check("中途重启那一行在（压着，后面那次定）", any(c.startswith("(an attempt AUTO-MAS recorded as a restart") for c in _rec_rows), True)
     check("推送重试那一行在", any("推送传输失败" in c for c in _rec_rows), True)
-    _src = "\n".join(f.read_text(encoding="utf-8") for f in sorted([p for p in (_P(__file__).resolve().parents[1] / "ark_relay").rglob("*.py") if not {"okww_files", "machinechecks", "machinechecks.py"} & set(p.parts)]))
+    _src = "\n".join(f.read_text(encoding="utf-8") for f in sorted([p for p in (_P(__file__).resolve().parents[1] / "ark_relay").rglob("*.py") if not {"okww_files"} & set(p.parts)]))
     for cell, name in NOT_SENT.items():
         sent = re.findall(r"(?:\.send|\.send_group|_push_now|unresolved\.send)\((?:[^()]|\([^()]*\))*?texts\." + name + r"\b", _src)
         check(f"没有哪个 send 发它：texts.{name}", sent, [])
@@ -3978,15 +3982,11 @@ def _part_maaend_chained_update_restart():
 
     from ark_relay.features import handle, handle as unresolved
     from ark_relay.features import makeup
-    from ark_relay.features import machinecheck as _mc
     from ark_relay.core import texts
     from ark_relay.core import engine as eng_mod
     from ark_relay.core.config import SERVER_TZ, Config, RunRecord
     from ark_relay.core.ledger import State
 
-    _mc.load()
-    _mc_real = dict(_mc.CHECKS)
-    _mc.CHECKS.clear()
     real_ship = handle._ship_evidence
     real_dispatch = makeup._dispatch
     real_kill = makeup._kill_game
@@ -4226,8 +4226,6 @@ def _part_maaend_chained_update_restart():
         handle._ship_evidence = real_ship
         makeup._dispatch = real_dispatch
         makeup._kill_game = real_kill
-        _mc.CHECKS.clear()
-        _mc.CHECKS.update(_mc_real)
 
 
 if __name__ == "__main__":

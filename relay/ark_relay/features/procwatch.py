@@ -261,7 +261,7 @@ class _SnapshotSource:
         self._cancelled.set()
 
 
-# 沿用 ark.service 日志名，与主循环、上机核对 #59 和既有日志查询口径保持一致。
+# 沿用 ark.service 日志名，与主循环和既有日志查询口径保持一致。
 log = logging.getLogger("ark.service")
 
 
@@ -411,7 +411,7 @@ class _ProcessWatch:
                        fault["diag"] or f"diag: {fault['detail']}; the stop came before the diag was taken")
 
     def _diag(self, live, detail: str, t0: float) -> str:
-        """生成第二行结构化诊断信息（零外部子进程、零 WMI 查询），供排查与上机核对 #59 使用。"""
+        """生成第二行结构化诊断信息（零外部子进程、零 WMI 查询），供排查使用。"""
         if live:
             last = f"{t0 - live['last']:.1f} s before" if live["last"] is not None else "-"
             sub = f"subscription up {t0 - live['at']:.1f} s, {live['events']} events, last {last}"

@@ -53,8 +53,7 @@ SESSION_ENDING = "session-ending.txt"
 # `stop-push`: how long the watchdog's last state may take. The watchdog gives the whole
 # command STOP_PUSH_WAIT_S + its own margin, inside the preshutdown time it registers.
 STOP_PUSH_WAIT_S = 35
-# The self-update's line in relay.log; machine check #11 (machinechecks/system.py
-# SELF_UPDATE) skips a session that logged it: it ended in a restart, not a stop.
+# The self-update's line in relay.log: a session that logged it ended in a restart, not a stop.
 SELF_UPDATE_LINE = "代码已更新，切到新版本文件夹并重启"
 
 

@@ -2754,7 +2754,7 @@ def _part_module_table():
     ROOT = Path(__file__).resolve().parents[1]
     doc = (ROOT / "README.md").read_text(encoding="utf-8")
     mods = {p.stem for p in [p for p in (ROOT / "ark_relay").rglob("*.py")
-                            if not {"okww_files", "machinechecks", "machinechecks.py", "phone_parts"} & set(p.parts)]
+                            if not {"okww_files", "phone_parts"} & set(p.parts)]
             if not p.stem.startswith("_")} | {"service"}
 
     listed = set(re.findall(r"`(\w+)\.py`", doc))

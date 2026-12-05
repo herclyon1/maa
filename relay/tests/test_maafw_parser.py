@@ -1,6 +1,6 @@
 """Batch 3B 全套回归与对抗测试：
 1. maafw_parser 唯一结构化事件/OCR 解析层（免疫 param_.expected 投毒、双目录/毫秒名/.tmp/.gz/双进程去重）；
-2. collector_maaend + machinechecks #30 同源漏洞堵死（时间窗 + 结构化 OCR 命中）；
+2. collector_maaend 背包满判定漏洞堵死（时间窗 + 结构化 OCR 命中）；
 3. outcome.py 行级中英归一化（废除全文 str.replace 洗绿、修复反向条目、保留 #213 拆壳）+ echofarm/activity zh_CN；
 4. handle.py 收紧 MAAEND_NOTHING_TO_RUN 整段存根判定；
 5. collect_watch + maaend_watchdog 双目录与抗活锁（go-service 缺席但日志推进 0 误杀、停滞才杀、保留 #187）；
@@ -45,8 +45,7 @@ def _load_script(name: str, path: Path):
 
 def _part_maafw_parser_and_poison_immunity():
     from ark_relay.core import maafw_parser as mp, texts
-    from ark_relay.core.config import RunRecord, SERVER_TZ
-    from ark_relay.features import collector_maaend as cm, machinechecks as mc_runs
+    from ark_relay.features import collector_maaend as cm
 
     check("K2: maafw_parser 日志器严格遵循 ark.<模块名> 并在 texts._RELAY_PARTS 登记",
           (mp.log.name, mp.log.name in texts._RELAY_PARTS),
@@ -211,7 +210,7 @@ def _part_maafw_parser_and_poison_immunity():
     check("find_ocr_hits 命中 cpp-algo/debug/.log.gz 里的协议更新", len(hits_agr), 1)
     check("latest_progress_stamp 跨双目录取到最新事件时间戳", mp.latest_progress_stamp(end_dir), "2026-11-28 09:36:12.400")
 
-    print("[1.3 堵死 collector_maaend + machinechecks #30 同源漏洞（投毒 + 跨时间窗）]")
+    print("[1.3 堵死 collector_maaend 背包满判定漏洞（投毒 + 跨时间窗）]")
     poison_dir = tmpdir("mp-c30-")
     (poison_dir / "debug").mkdir()
     # 写入：昨天真满包行（窗口外）+ 今天同秒 param_.expected 投毒行（规则定义非真实命中）
@@ -236,22 +235,7 @@ def _part_maafw_parser_and_poison_immunity():
     check("投毒 + 昨日旧行不误判为今天背包满了", parsed.get("maaend_fail_causes"), None)
     check("未满包时仍附带原始失败日志", bool((parsed.get("maaend_claim_lines") or {}).get("基质刷取")), True)
 
-    rec = RunRecord(
-        run_id="2026-11-28/endfield/MaaEnd-05-50-00",
-        script="MaaEnd",
-        user="endfield",
-        started=datetime(2026, 11, 28, 9, 50, 0, tzinfo=SERVER_TZ),
-        finished=datetime(2026, 11, 28, 9, 53, 38, tzinfo=SERVER_TZ),
-        ok=False,
-        failed_tasks=["基质刷取"],
-        raw=parsed,
-    )
-    res30 = mc_runs._c30({"rec": rec, "raw": parsed, "log_text": run_log, "maaend_dir": str(poison_dir)})
-    check("#30 走时间窗 + 结构化 OCR：免疫昨日真行与今日 param_.expected 投毒，判 PASS 带原始日志",
-          (res30 is not None and res30.status, "原始日志" in (res30.evidence if res30 else "")),
-          ("PASS", True))
-
-    # 回归口径对齐：run_log 混入真实框架 OCR 行时 collector_maaend 与 machinechecks #30 100% 一致
+    # run_log 混入真实框架 OCR 行时 collector_maaend 照样认出背包满了
     mixed_dir = tmpdir("mp-c30-align-")
     (mixed_dir / "debug").mkdir()
     run_log_with_fw_hit = (
@@ -266,20 +250,6 @@ def _part_maafw_parser_and_poison_immunity():
     parsed_mix = cm.parse_maaend_log(lp_mix, mixed_dir)
     check("run_log 混入真实框架 OCR 满包行 -> collector_maaend 认出背包满了",
           parsed_mix.get("maaend_fail_causes"), {"基质刷取": cm.BAG_FULL})
-    rec_mix = RunRecord(
-        run_id="2026-11-28/endfield/MaaEnd-05-50-01",
-        script="MaaEnd",
-        user="endfield",
-        started=datetime(2026, 11, 28, 9, 50, 0, tzinfo=SERVER_TZ),
-        finished=datetime(2026, 11, 28, 9, 53, 38, tzinfo=SERVER_TZ),
-        ok=False,
-        failed_tasks=["基质刷取"],
-        raw=parsed_mix,
-    )
-    res30_mix = mc_runs._c30({"rec": rec_mix, "raw": parsed_mix, "log_text": run_log_with_fw_hit, "maaend_dir": str(mixed_dir)})
-    check("#30 与 collector_maaend 口径统一：混入 run_log 的真实框架 OCR 满包行同样判 PASS",
-          (res30_mix is not None and res30_mix.status, cm.BAG_FULL in (res30_mix.evidence if res30_mix else "")),
-          ("PASS", True))
 
 
 # ---------------------------------------------------------------------------

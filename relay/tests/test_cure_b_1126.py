@@ -2,7 +2,7 @@
 
 Covers:
   - R-02: MaaEnd pre-update chain break detection (mastercfg.CONTRACT + check_maaend_preupdate,
-          selfcheck.run/report, machinecheck.judge("boot") #R02, fix_maaend_preupdate.py).
+          selfcheck.run/report, fix_maaend_preupdate.py).
   - R-07: WuWa Tacet Suppression echo-set names & Forgery labels wired into wuwa_tables,
           mastercfg.read_okww/write_okww, phone.state_payload, and snapshot._okww/_mas.
   - R-10: Bilibili version-news risk control (code=0, items=[]) fallback to opus/feed/space +
@@ -44,7 +44,7 @@ from _parts import check, run_parts, stagegate_fx, tmpdir  # noqa: E402
 
 
 # ==============================================================================
-# R-02: MaaEnd pre-update contract / selfcheck / machinecheck / fix script
+# R-02: MaaEnd pre-update contract / selfcheck / fix script
 # ==============================================================================
 
 _V58_SCRIPTS_BROKEN = """order:
@@ -107,9 +107,7 @@ def _load_fix_script():
 def _part_r02_maaend_preupdate():
     """R-02: real entry points for MaaEnd v5.8+ Update.TakeoverEnabled & Channel."""
     from ark_relay.core import config, mastercfg, texts
-    from ark_relay.features import commands, machinecheck, machinechecks, selfcheck
-
-    _ = machinechecks  # register #R02
+    from ark_relay.features import commands, selfcheck
 
     root = tmpdir("r02-")
     mas_dir = root / "automas"
@@ -215,31 +213,6 @@ def _part_r02_maaend_preupdate():
         check("selfcheck.run marks UPDATES_NAME as PASS once fixed", upd_ok.ok, True)
     finally:
         commands._mas = orig_mas
-
-    print("\n[3. real entry point: machinecheck.judge('boot') #R02]")
-    yaml_path.write_text(_V58_SCRIPTS_BROKEN, encoding="utf-8")
-    sent = []
-
-    class FakeNotifier:
-        def send(self, title, body, *, alert=False, daily=False):
-            sent.append((title, body, alert))
-            return []
-
-    verdicts_bad = dict(machinecheck.judge(state_dir, "boot", {"cfg": cfg}, notifier=FakeNotifier()))
-    r02_bad = verdicts_bad.get("#R02")
-    check("#R02 judge FAIL on broken scripts.yaml", r02_bad.status if r02_bad else None, machinecheck.FAIL)
-    check("#R02 pushes group alert on FAIL", any("#R02" in t and a for t, _b, a in sent), True)
-
-    yaml_path.write_text(
-        _V58_SCRIPTS_BROKEN.replace("TakeoverEnabled: false", "TakeoverEnabled: true").replace(
-            "Channel: stable", "Channel: beta"
-        ),
-        encoding="utf-8",
-    )
-    verdicts_ok = dict(machinecheck.judge(state_dir, "boot", {"cfg": cfg}, notifier=FakeNotifier()))
-    r02_ok = verdicts_ok.get("#R02")
-    check("#R02 judge PASS on fixed scripts.yaml", r02_ok.status if r02_ok else None, machinecheck.PASS)
-    check("#R02 PASS evidence passes texts.plain()", texts.plain(r02_ok.evidence), [])
 
     print("\n[4. fix_maaend_preupdate.py: read-only check, HARDLOCK refusal, safe apply + diff verify]")
     fx = _load_fix_script()
@@ -660,8 +633,6 @@ def _part_r11_ledger_15_and_boot_lock():
         commands,
         echofarm,
         handle,
-        machinecheck,
-        machinechecks,
         outcome,
         phone,
         procwatch,
@@ -670,8 +641,6 @@ def _part_r11_ledger_15_and_boot_lock():
         weeklyboss,
     )
     import boot_stages
-
-    _ = machinechecks
 
     print("[A. D-1017 statestore boot read-lock: Engine & Mailbox never wipe or replay]")
     root = tmpdir("r11-")
@@ -855,8 +824,7 @@ def _part_r11_ledger_15_and_boot_lock():
           (v_disk, stg_disk), (stagegate.NO, "YW-4"))
 
     print("\n[C. Offline verification of all 14 watching ledger items]")
-    # #15: commands confirmation wording & machinecheck #15 registration
-    check("#15 registered in machinecheck", "#15" in machinecheck.CHECKS, True)
+    # #15: commands confirmation wording
     orig_c_mas = commands._mas
     store15 = {"s-end": {"Info": {"Name": "MaaEnd"}, "Run": {"RunTimesLimit": 3}}}
 
@@ -885,7 +853,7 @@ def _part_r11_ledger_15_and_boot_lock():
         "装备制造", {"result": "Failed", "nodes": {collector_maaend.ABORT_STEP: 1}}
     )
     check("#28 task_verdict passes succeeded and catches failed/aborted",
-          ("#28" in machinecheck.CHECKS, ok28_good, ok28_abort, bool(why28)), (True, True, False, True))
+          (ok28_good, ok28_abort, bool(why28)), (True, False, True))
 
     # #30: bag-full essence cause detection
     bag_log = (
@@ -898,25 +866,9 @@ def _part_r11_ledger_15_and_boot_lock():
     check("#30 detects 背包满了 cause when 仓储空间已满 near claim failure",
           causes30.get("基质刷取"), collector_maaend.BAG_FULL)
 
-    # #33 & #34: makeup + unresolved checks registered and active
-    check("#33 & #34 registered in machinecheck",
-          ("#33" in machinecheck.CHECKS, "#34" in machinecheck.CHECKS), (True, True))
-
-    # #64: Endfield notice unreadable check registered and judges FAIL on missing push
-    check("#64 registered in machinecheck", "#64" in machinecheck.CHECKS, True)
-    v64 = dict(machinecheck.judge(
-        tmpdir("r11-64-"), "gameupdate",
-        {"game": "终末地", "unreadable": True, "pushed": False, "reason": "公告超时"},
-        notifier=None,
-    ))
-    check("#64 executes through machinecheck.judge('gameupdate')",
-          isinstance(v64, dict), True)
-
-    # #65: MAA_NOT_STARTED + machinecheck #65
-    check("#65 registered & detects StartUp/login failure as never_started",
-          ("#65" in machinecheck.CHECKS,
-           collector_maa.never_started(["开始唤醒失败：MAA 未能正确登录 PRTS"], {})),
-          (True, True))
+    # #65: MAA_NOT_STARTED
+    check("#65 detects StartUp/login failure as never_started",
+          collector_maa.never_started(["开始唤醒失败：MAA 未能正确登录 PRTS"], {}), True)
     check("#65 does NOT mark round with drops as never_started",
           collector_maa.never_started(["开始唤醒失败"], {"drop_statistics": {"固源岩": 5}}), False)
 
@@ -947,8 +899,7 @@ def _part_r11_ledger_15_and_boot_lock():
     cfg102 = config.Config()
     note102 = boot_stages._once_more(cfg102, logging.getLogger("ark.test_cure_b_1126"), "AUTO-MAS", 60, probs102, step102)
     check("#102 _once_more retries once and returns second verdict",
-          (tries102["n"], note102, probs102, "#24b" in machinecheck.CHECKS),
-          (2, "AUTO-MAS 已是最新", [], True))
+          (tries102["n"], note102, probs102), (2, "AUTO-MAS 已是最新", []))
 
     # #142: queues.step enforces Endfield Run.RunTimesLimit=1
     check("#142 queues targets MaaEnd Run.RunTimesLimit=1",

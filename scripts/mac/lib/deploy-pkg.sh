@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# shellcheck disable=SC2034  # VER, CHANGED, SMOKE_*, MC_STATE_ARG, WATCHDOG_FAIL_WHY are read by the caller
+# shellcheck disable=SC2034  # VER, CHANGED, SMOKE_*, WATCHDOG_FAIL_WHY are read by the caller
 # Sourced by scripts/mac/deploy-relay.sh when the machine runs the installed relay
 # (packaging/ark-relay.iss: task \ArkRelay\main, watchdog ArkRelayWatchdog). Replaces
 # its steps 3-5.2 for that layout; the steps before (local gates, manifest) and after
@@ -40,7 +40,7 @@
 # COS goes up only after the watch passed, as for the old relay (10-10).
 #
 # Uses from deploy-relay.sh: SSH_OPTS USER_AT HERE FILES WATCH_S.
-# Sets for the steps after: VER LOGB64 CHANGED SMOKE_PY SMOKE_ARGS MC_STATE_ARG WATCHDOG_FAIL_WHY.
+# Sets for the steps after: VER LOGB64 CHANGED SMOKE_PY SMOKE_ARGS WATCHDOG_FAIL_WHY.
 
 APP_WIN='C:\Program Files\ArkRelay'
 PKGPY="\"$APP_WIN\\runtime\\python\\python.exe\""
@@ -88,7 +88,6 @@ APPFILES_LIST=$("${RELAY_HOST_PY:-/opt/homebrew/bin/python3}" "$HERE/../scripts/
 # shellcheck disable=SC2046  # one argument per path on purpose (no spaces in them)
 INFO=$(pkg_py "$PKG_DEPLOY" info "$APP_WIN" $(cut -f1 <<<"$APPFILES_LIST") || true)
 PREV=$(sed -n 's/^CUR=//p' <<<"$INFO")
-MC_STATE=$(sed -n 's/^STATEDIR=//p' <<<"$INFO")
 WD_SHA=$(sed -n 's/^WATCHDOG_SHA=//p' <<<"$INFO")
 if [ -z "$PREV" ]; then
   echo "  ✋ 读不到机器上正在用的版本（current.txt），什么都没改：" >&2
@@ -396,12 +395,8 @@ pkg_watchdog_step() {
 pkg_watchdog_step "$WD_SHA"
 
 # For the steps after: the smoke imports the whole new folder with the package's Python
-# (every file is new to that folder), the after-deploy check reads the relay's state dir.
-# Both of these lines hold exactly the two quotes around the program path (see pkg_py).
+# (every file is new to that folder). This line holds exactly the two quotes around the
+# program path (see pkg_py).
 CHANGED=""
 SMOKE_PY="$PKGPY"
 SMOKE_ARGS="--pkg-version=$NEW"
-MC_STATE_ARG="$MC_STATE"
-if [[ "$MC_STATE" == *" "* ]]; then
-  echo "    ⚠️ 状态目录路径带空格（${MC_STATE}），部署后核对那步可能读不到" >&2
-fi

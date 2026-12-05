@@ -581,7 +581,7 @@ def _g2_title_and_no_blackhole_checks(root: Path) -> None:
     from ark_relay.core import notify, texts
     from ark_relay.core.config import SERVER_TZ
     from ark_relay.core.ledger import State
-    from ark_relay.features import machinecheck as mc, machinechecks as runs, makeup, report, stagegate
+    from ark_relay.features import makeup, report, stagegate
 
     day = "2026-11-28"
     clean_entry = {
@@ -673,25 +673,9 @@ def _g2_title_and_no_blackhole_checks(root: Path) -> None:
     ))
     check("G2 标题防误绿(stagegate 拦截): 中性「今日日报」", t_sg, "📋 11-28 · 今日日报")
 
-    # 7. 消灭自愈静默黑洞：COLLECT_RETRY_OK 必走企微群（非 log-only），且 #28 真实失败同天另一趟做成仍判 FAIL
+    # 7. 消灭自愈静默黑洞：COLLECT_RETRY_OK 必走企微群（非 log-only）
     check("G2 零黑洞: COLLECT_RETRY_OK 走企微群 route='group'",
           notify.route_of(texts.COLLECT_RETRY_OK, alert=True), "group")
-    rec = types.SimpleNamespace(run_id=f"{day}/endfield/r2", script="MaaEnd", user="endfield",
-                                started=datetime(2026, 11, 28, 10, 0, tzinfo=SERVER_TZ))
-    earlier = {
-        "run_id": f"{day}/endfield/r1", "script": "MaaEnd", "started": f"{day}T09:00:00+08:00",
-        "ok": True, "raw": {"tasks_trail": {"装备制造": {"ok": True}}},
-    }
-    res28 = runs._c28({
-        "rec": rec, "log_text": "", "state_dir": tmpdir("iron-g2-c28-"), "held": [],
-        "ledger": [earlier],
-        "raw": {"tasks_trail": {"装备制造": {
-            "found": True, "ok": False, "said": "终末地自己停了",
-            "t0": f"{day}T10:01:00+08:00", "t1": f"{day}T10:02:00+08:00",
-        }}},
-    })
-    check("G2 零黑洞: #28 真实失败即使同天另一趟做成仍判 FAIL 且 healed=False",
-          (res28 is not None and res28.status, res28 is not None and res28.healed), (mc.FAIL, False))
 
 
 def _g2_hardening_checks(root: Path) -> None:
@@ -900,7 +884,7 @@ _G4_BARE_PY3_RE = re.compile(r"(?:^|[;&|(\s`=])python3(?:\s|$)")
 # 按（相对路径 -> 行特征子串元组）精准豁免守卫脚本自身的规则定义/提示行，绝不做整文件豁免
 _G4_DETECTOR_LINE_MARKERS: dict[str, tuple[str, ...]] = {
     "scripts/mac/lint-repo.sh": (
-        'echo "▶ 2/17 ',
+        'echo "▶ 1/4 ',
         'ok "全仓 0 处 ',
         "re.compile(",
         '", "wmic调用",',

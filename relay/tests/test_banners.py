@@ -2256,8 +2256,6 @@ def _part_banners():  # noqa: C901
     version briefing (11-26 06:00), which nothing compared. Her ruling: the first-hand
     time wins, start and end, as ✓ corrections; the report counts down to 11-26 06:00
     as it did on 11-08."""
-        from ark_relay.features import machinecheck as mc
-        from ark_relay.features import machinechecks as pb
         now = datetime(2026, 11, 9, 21, 46)
         got, nxt, tr, _recs = _ef_1109()
         check("1109 ef: Skland's opening and end take the official ones",
@@ -2272,9 +2270,8 @@ def _part_banners():  # noqa: C901
         check("1109 ef: the report counts down to the briefing's end, as on 11-08",
               ("· 当期：烟火邀星河 · 明河 · 北京 11-26 06:00 结束 · 剩 16 天 8 小时" in out, "11-26 06:00" in tr.ends),
               (True, True))
-        v = pb._no_open_mismatch({"trace": tr})
-        check("1109 #66: passes, both corrections counted as filled",
-              (v.status, "其中 2 条是官方来源补上的" in v.evidence), (mc.PASS, True))
+        check("1109 ef: no ✗ left after both corrections",
+              [c for c in tr.checks if "✗" in c], [])
         got, _nxt, tr, _recs = _ef_1109(end_ts="1795644000")
         check("1109 ef: the same end -> the end line is a plain ✓",
               ([b.end for b in got], "终末地：森空岛和新版本导览的结束时刻对得上 ✓（11-26 06:00）" in tr.checks,
@@ -2552,9 +2549,7 @@ def _part_banners():  # noqa: C901
 
     def _audit_1202_ak_game_bulletin() -> None:
         """2026-12-02 #221：PRTS 滞后未收录当期卡池时，官网寻访公告与游戏内公告双官方源交叉核对一致入当期；
-        双源冲突判 ✗ 且 #66 报群；游戏内公告不可达或未收录时仍退回 official_fill 打 WARNING 报群。"""
-        from ark_relay.features import machinecheck as mc
-        from ark_relay.features import machinechecks as pb
+        双源冲突判 ✗；游戏内公告不可达或未收录时仍退回 official_fill 打 WARNING 报群。"""
 
         now = datetime(2026, 12, 2, 21, 42)
         body_ok = (
@@ -2590,7 +2585,7 @@ def _part_banners():  # noqa: C901
                 return web_site(u)
             return get
 
-        # 1. 双官方源一致：入当期、✓、0 WARNING、#66/#67 PASS
+        # 1. 双官方源一致：入当期、✓、0 WARNING
         out, tr, recs = _ak_offline(now, [], dual_get("match"))
         got = out[0] if isinstance(out, tuple) else out
         text = render(got, now, {}, {}, tr)
@@ -2598,17 +2593,12 @@ def _part_banners():  # noqa: C901
               "· 当期：惊奇幻想夜 · 莫菲丝 · 北京 12-16 03:59 结束" in text, True)
         check("1202 #221 ak: checks 记为官网公告=游戏公告 ✓ 且无 WARNING",
               ("明日方舟：官网公告=游戏公告 ✓" in tr.checks, _warned_msgs(recs, "惊奇幻想夜")), (True, []))
-        check("1202 #221 ak: #66 与 #67 均通过",
-              (pb._no_open_mismatch({"trace": tr}).status,
-               pb._opens_shown({"trace": tr, "text": text}).status),
-              (mc.PASS, mc.PASS))
+        check("1202 #221 ak: 一致时没有 ✗", [c for c in tr.checks if "✗" in c], [])
 
-        # 2. 双官方源角色冲突：保留 ✗ 且 #66 FAIL 报群，绝不静默
+        # 2. 双官方源角色冲突：保留 ✗
         out_c, tr_c, _recs_c = _ak_offline(now, [], dual_get("conflict"))
         _ = out_c
-        check("1202 #221 ak: 双官方源冲突判 ✗ 且 #66 FAIL",
-              (any("✗" in c for c in tr_c.checks), pb._no_open_mismatch({"trace": tr_c}).status),
-              (True, mc.FAIL))
+        check("1202 #221 ak: 双官方源冲突判 ✗", any("✗" in c for c in tr_c.checks), True)
 
         # 3. 游戏内公告无条目：退回 official_fill 打 WARNING 直推企微群
         _out_e, tr_e, recs_e = _ak_offline(now, [], dual_get("empty"))

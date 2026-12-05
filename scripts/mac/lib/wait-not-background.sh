@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# Sourced by the Mac test runners (lint-repo.sh, deploy-relay.sh). wait_not_background blocks while
+# Sourced by deploy-relay.sh (lint-repo.sh stopped using it 2026-12-05). wait_not_background blocks while
 # macOS runs this process at background priority, which it does to every app's processes when a
 # game is in front: runningboardd logged "[app<application.com.anthropic.claudefordesktop...>]
 # Set darwin role to: Background" each time Game Mode turned on (10-14 19:40:44, 19:46:21,

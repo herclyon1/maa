@@ -2197,13 +2197,9 @@ def _part_maaend_essence_stamina_out():
           parse_maaend_log(LOG_PATH).get("sanity_exhausted") is True)
 
     from ark_relay.features import outcome
-    from ark_relay.features import machinechecks as runs
     proto = dict((name, rx) for name, rx, _ in outcome._MAAEND_WORK)["协议空间"]
     require("协议空间 counts 「体力不足，任务结束」 as its ending", bool(proto.search(STOP)))
     require("协议空间 still counts the old 理智不足", bool(proto.search("理智不足")))
-    require("#20 reads 「体力不足，任务结束」 as the stop", bool(runs._STOP.search("体力不足，任务结束")))
-    require("#20 still reads the old 理智不足", bool(runs._STOP.search("理智不足")))
-    require("#20 does not take any 体力不足 for the stop", runs._STOP.search("体力不足") is None)
 
     if fails:
         print(f"\n{len(fails)} failed")
@@ -3527,11 +3523,11 @@ def _part_maaend_watchdog_onepush():
     check("group: the ⚠️ only", r.group(), [texts.MAAEND_STUCK_KILLED])
     r.done()
 
-    print("\n[the kill did not take -> the ⚠️, plus machine check #31's FAIL (a check of its own)]")
+    print("\n[the kill did not take -> the ⚠️ 没能结束, once]")
     r = Rig(Notes(), kill_ok=False, state_dir=tmpdir() / "relaystate")
     crash(r)
-    check("group: ⚠️ 没能结束 and 🔬 #31, no 「卡死」 WARNING",
-          [t[:12] for t in r.group()], [texts.MAAEND_STUCK_KILL_FAILED[:12], "🔬 上机核对没过：#31"])
+    check("group: ⚠️ 没能结束 only, no 「卡死」 WARNING",
+          [t[:12] for t in r.group()], [texts.MAAEND_STUCK_KILL_FAILED[:12]])
     r.done()
 
     print("\n[the ⚠️ send was refused -> the WARNING is pushed instead: the fault still reaches the group once]")
@@ -4256,10 +4252,6 @@ def _part_scriptconfig_race_and_protocolspace_guard():
         eng_mod._automas_snapshot = lambda: {"tasks": []}
         check("snapshot omits ScriptConfig, app.log has open ScriptConfig -> _automas_busy() True",
               eng_mod._automas_busy(now=now), True)
-        seen = json.loads((state_dir / eng_mod.BUSY_FILE).read_text(encoding="utf-8"))["seen"]
-        check("#18 evidence records ScriptConfig as busy=True",
-              [(o["task"][:8], o["mode"], o["busy"]) for o in seen],
-              [("ac990001", "ScriptConfig", True)])
         check("script_config_open() True while open", eng_mod.script_config_open(automas, now=now), True)
 
         print("\n[2. Master-config writes refuse to race an open ScriptConfig session]")

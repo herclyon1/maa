@@ -486,7 +486,6 @@ MaaEnd's debug/on_error; the 10-05 one is recorded to the second only
     from ark_relay.core.notify import route_of
     from ark_relay.features import collect_retry as cr
     from ark_relay.features import report
-    from ark_relay.features import machinecheck as mc
     from ark_relay.features import collector_maaend as cm, outcome
 
     FX = fx_dir(Path(__file__), "fixtures") / "collect-blocked-1005-1012"
@@ -587,14 +586,10 @@ MaaEnd's debug/on_error; the 10-05 one is recorded to the second only
         saved = (cr.run_retry, cr._locale, cr.restore_master)
         cr.run_retry = lambda md, routes, *a, **k: (asked.append(list(routes)) or {r: verdict for r in routes}, "")
         cr._locale, cr.restore_master = (lambda d: ZH), (lambda cfg: "")
-        from ark_relay.features import makeup
-        saved_mc = makeup._machinecheck
-        makeup._machinecheck = lambda *a, **k: None
         try:
             cr.maybe_run(eng, now=datetime(2026, 10, 8, 12, 0, tzinfo=SERVER_TZ), day=day)
         finally:
             cr.run_retry, cr._locale, cr.restore_master = saved
-            makeup._machinecheck = saved_mc
         stamp = sd / "collect-retry" / f"{day}.json"
         return asked, sent, (json.loads(stamp.read_text(encoding="utf-8")) if stamp.exists() else {}), (sd, md)
 
@@ -645,37 +640,10 @@ MaaEnd's debug/on_error; the 10-05 one is recorded to the second only
     check("补跑开始前的截图不算", cr.retry_blocked(fw, ["AutoCollectRoute10"], "2026-10-12 10:46:00", [P1012A])
           if hasattr(cr, "retry_blocked") else None, {})
 
-    print("\n[上机核对 #29：按截图认，不再按日志里的提示原文（那句话哪份日志都没有）]")
-    mc.load()
     REC = RunRecord(run_id="2026-10-12/endfield/MaaEnd-06-58-38", script="MaaEnd", user="endfield",
                     started=datetime(2026, 10, 12, 11, 9, 47, tzinfo=SERVER_TZ),
                     finished=datetime(2026, 10, 12, 11, 36, 56, tzinfo=SERVER_TZ), ok=True, failed_tasks=[], raw={})
 
-
-    def c29(checks, raw=None, pics=(P1012A, P1012)):
-        n = types.SimpleNamespace(sent=[])
-        n.send = lambda t, b="", alert=False, **kw: n.sent.append((t, alert)) or []
-        n.send_group = lambda t, b="": n.send(t, b, alert=True)
-        r = dict(mc.judge(tmpdir(), "run", {"rec": REC, "raw": raw or {}, "log_text": log("MaaEnd-06-58-38.log"),
-                                            "maaend_dir": str(maaend_dir(*pics)),
-                                            "outcome": None if checks is None else {"checks": checks}},
-                          notifier=n, now=datetime(2026, 10, 12, 21, 0, tzinfo=SERVER_TZ))).get("#29")
-        if r is not None:
-            print(f"    #29 {r.status}: {r.evidence}")
-        return r.status if r else None, r.evidence if r else ""
-
-
-    good = outcome.maaend_checks(log("MaaEnd-06-58-38.log"), [P1012])
-    st, ev = c29(good, {"maaend_collect_total": 17, "maaend_collect_blocked": [R10]})
-    check("记成没采到、交给补跑：PASS", (st, R10 in ev, P1012 in ev), ("PASS", True, True))
-    st, ev = c29([outcome.Check("出错截图 1 张（已重试恢复）", True)])
-    check("核对没记它（改之前的样子）：FAIL", st, "FAIL")
-    st, ev = c29(good, {"maaend_collect_total": 17})
-    check("日报那行没写：FAIL", st, "FAIL")
-    st, ev = c29(None, {"maaend_collect_total": 17, "maaend_collect_blocked": [R10]})
-    check("失败的那趟（没做结果核对）：日报记了就 PASS", st, "PASS")
-    st, ev = c29(None, {"maaend_collect_total": 17})
-    check("失败的那趟：日报也没记：FAIL", st, "FAIL")
 
     print("\n[边界：同一秒里按毫秒分（截图名、历史日志、maafw.log 都带毫秒），日志和补跑用同一条规矩]")
     R11 = "路线11：重黯石"
@@ -709,52 +677,45 @@ MaaEnd's debug/on_error; the 10-05 one is recorded to the second only
           cm.blocked_routes(log("MaaEnd-06-58-38.log"), [END_IN]), {"路线17：塔罗斯菌": [END_IN]})
     check("日志：「任务完成: 自动采集」之后的截图不算任何路线",
           cm.blocked_routes(log("MaaEnd-06-58-38.log"), [END_EDGE]), {})
-    st, ev = c29(outcome.maaend_checks(log("MaaEnd-06-58-38.log"), [END_EDGE]),
-                 {"maaend_collect_total": 17}, pics=(END_EDGE,))
-    check("#29：这张也不算这一趟的（不报「认不出是哪条路线」）", st, None)
 
-    print("\n[#29 和跑完当场的核对看同一批截图、同一个时间（截图名里的时间）]")
-    # The outcome check used to take the round's pictures by file time and #29 by name
-    # time: a picture whose file time is off (copied, touched later) was #29's and not the
-    # check's, and #29 then failed 「核对没把它记成没采到」 on a picture the check never saw.
-    from ark_relay.features import handle as runchecks, handle as verdict
+    print("\n[跑完当场的核对按截图名里的时间挑这一趟的截图]")
+    from ark_relay.features import handle as verdict
 
     hist = tmpdir() / "MaaEnd-06-58-38.log"
     hist.write_text(log("MaaEnd-06-58-38.log"), encoding="utf-8")
 
 
     def end_to_end(pic, mtime):
-        """verdict._verify_outcome over the real history log, then #29 on what it kept."""
+        """verdict._verify_outcome over the real history log: the checks it judged."""
         md = maaend_dir(pic)
         os.utime(md / "debug" / "on_error" / pic, (mtime.timestamp(), mtime.timestamp()))
         rec = RunRecord(run_id=REC.run_id, script="MaaEnd", user="endfield", started=REC.started,
                         finished=REC.finished, ok=True, failed_tasks=[], raw={}, log_path=hist)
         eng = types.SimpleNamespace(cfg=types.SimpleNamespace(maaend_dir=str(md), state_dir=tmpdir()))
-        verdict._verify_outcome(eng, rec)
-        checked = runchecks._OUTCOME.pop(rec.run_id, None)
-        booked = [c.label for c in (checked or {}).get("checks") or [] if c.kind == outcome.RETRY]
-        n = types.SimpleNamespace(sent=[])
-        n.send = lambda t, b="", alert=False, **kw: n.sent.append((t, alert)) or []
-        n.send_group = lambda t, b="": n.send(t, b, alert=True)
-        r = dict(mc.judge(tmpdir(), "run", {"rec": rec, "raw": {"maaend_collect_total": 17,
-                                                                "maaend_collect_blocked": [R10]},
-                                            "log_text": log("MaaEnd-06-58-38.log"), "maaend_dir": str(md),
-                                            "outcome": checked},
-                          notifier=n, now=datetime(2026, 10, 12, 21, 0, tzinfo=SERVER_TZ))).get("#29")
-        return booked, (r.status if r else None)
+        got: list = []
+        real_judged = verdict._judged
+
+        def keep(rec, checks, who, **extra):
+            got.extend(checks)
+            return real_judged(rec, checks, who, **extra)
+
+        verdict._judged = keep
+        try:
+            verdict._verify_outcome(eng, rec)
+        finally:
+            verdict._judged = real_judged
+        return [c.label for c in got if c.kind == outcome.RETRY]
 
 
     # P1012 is named 11:25:16 (inside the run); its file written two days later.
-    booked, st = end_to_end(P1012, datetime(2026, 10, 14, 9, 0, tzinfo=SERVER_TZ))
+    booked = end_to_end(P1012, datetime(2026, 10, 14, 9, 0, tzinfo=SERVER_TZ))
     check("文件时间在这一趟外、名字在里面：核对记了路线10", booked, [texts.collect_blocked_check(R10)])
-    check("…#29 判的就是这一张：PASS（不再 FAIL「核对没把它记成没采到」）", st, "PASS")
     # Named the morning before, its file time inside the run: the run's picture by neither.
     old_pic = PIC.format("2026.10.11-11.25.16.239")
-    booked, st = end_to_end(old_pic, datetime(2026, 10, 12, 11, 25, 16, tzinfo=SERVER_TZ))
+    booked = end_to_end(old_pic, datetime(2026, 10, 12, 11, 25, 16, tzinfo=SERVER_TZ))
     check("名字在这一趟外、文件时间在里面：核对不记", booked, [])
-    check("…#29 也不判", st, None)
 
-    print("\n[只隔一个下划线的息壤中继器截图：日报、补跑名单、补跑结果、#29 用同一个认法]")
+    print("\n[只隔一个下划线的息壤中继器截图：日报、补跑名单、补跑结果用同一个认法]")
     ONE = "{}_MapNavigatorObstacleDevice_InteractPost.png"
     P1008_1, P1012_1 = ONE.format("2026.10.08-10.59.41.495"), ONE.format("2026.10.12-11.25.16.239")
     P1012A_1 = ONE.format("2026.10.12-10.44.55.895")
@@ -774,8 +735,9 @@ MaaEnd's debug/on_error; the 10-05 one is recorded to the second only
     check("补跑名单（_blocked_in）有路线10", cr._blocked_in(src, md1, ZH), {"AutoCollectRoute10": [P1012_1]})
     check("补跑结果：又撞上就判没走通", cr.retry_blocked(fw, ["AutoCollectRoute10"], "2026-10-12 10:40:00", [P1012A_1]),
           {"AutoCollectRoute10": [P1012A_1]})
-    st, ev = c29(outcome.maaend_checks(log("MaaEnd-06-58-38.log"), [P1012_1]), raw1, pics=(P1012_1,))
-    check("#29：核对和日报都记了这张：PASS", st, "PASS")
+    check("核对也记了这张：路线10 交给补跑",
+          [c.label for c in outcome.maaend_checks(log("MaaEnd-06-58-38.log"), [P1012_1]) if c.kind == outcome.RETRY],
+          [texts.collect_blocked_check(R10)])
     asked, _, _, _ = maybe_run(True, pics=(P1008A, P1008_1))
     check("关机前补跑真去补路线10", asked, [["AutoCollectRoute10"]])
 
@@ -837,7 +799,6 @@ MaaEnd's debug/on_error; the 10-05 one is recorded to the second only
                            maaend_dir=md_ocr, ocr_fn=combat_ocr),
           ({"AutoCollectRoute10": False}, {"AutoCollectRoute10": [P1012A]}))
     from ark_relay.core import desktop as _desk
-    from ark_relay.features import machinechecks as _mcs
     _orig_ocr = _desk.ocr_image_file
     cm._COMBAT_SHOT_CACHE.clear()
     try:
@@ -854,10 +815,6 @@ MaaEnd's debug/on_error; the 10-05 one is recorded to the second only
         check("日报：17/17 全部走通、无被挡路线",
               (raw_loot.get("maaend_collect_blocked"), raw_loot.get("maaend_collect_done"), raw_loot.get("maaend_collect_total")),
               (None, 17, 17))
-        ctx_loot = {"script": "MaaEnd", "rec": REC, "log_text": log("MaaEnd-06-58-38.log"),
-                    "raw": raw_loot, "maaend_dir": md_ocr,
-                    "outcome": {"checks": loot_checks, "shots": [P1012]}}
-        check("#29：路边捡东西不触发、不误报 FAIL", _mcs._c29(ctx_loot), None)
     finally:
         _desk.ocr_image_file = _orig_ocr
         cm._COMBAT_SHOT_CACHE.clear()
@@ -1008,14 +965,12 @@ MaaEnd's debug/on_error; the 10-05 one is recorded to the second only
                                         mark_incomplete=lambda *a: True, clear_incomplete_items=lambda *a: True),
             notifier=types.SimpleNamespace(send=lambda t, b, **kw: sent.append((t, b, kw.get("alert", False))) or []),
             _scripts_running=lambda: False)
-        from ark_relay.features import makeup
-        saved = (cr.run_retry, cr._locale, cr.restore_master, makeup._machinecheck)
+        saved = (cr.run_retry, cr._locale, cr.restore_master)
         cr.run_retry, cr._locale, cr.restore_master = fake_rr(verdict_of), (lambda d: ZH), (lambda cfg: "")
-        makeup._machinecheck = lambda *a, **k: None
         try:
             cr.maybe_run(eng, now=datetime(2026, 10, 8, 12, 0, tzinfo=SERVER_TZ), day="2026-10-08")
         finally:
-            cr.run_retry, cr._locale, cr.restore_master, makeup._machinecheck = saved
+            cr.run_retry, cr._locale, cr.restore_master = saved
         return sent, json.loads((sd / "collect-retry" / "2026-10-08.json").read_text(encoding="utf-8"))
 
 
@@ -1493,10 +1448,6 @@ def _part_makeup_main():  # noqa: C901
     from ark_relay.core import engine as eng_mod
     from ark_relay.features.collector_maaend import BAG_FULL
     from ark_relay.core.config import SERVER_TZ, Config, RunRecord
-    from ark_relay.features import machinecheck as _mc
-    _mc.load()
-    _mc_real = dict(_mc.CHECKS)   # put back at the end: the coverage pass runs every test file in one process
-    _mc.CHECKS.clear()   # the alarms themselves are tested here; the machine checks in tests/test_mc.py
     from ark_relay.core.ledger import State
     from ark_relay.core.notify import route_of
 
@@ -2248,7 +2199,6 @@ def _part_makeup_main():  # noqa: C901
         makeup.log.removeHandler(_w)
 
     makeup._dispatch, makeup._kill_game = real_dispatch, real_kill
-    _mc.CHECKS.update(_mc_real)
 
 
 def _part_hand_started_retry():
@@ -2279,11 +2229,7 @@ def _part_hand_started_retry():
     from ark_relay.core.ledger import State
     from ark_relay.features import handle
     from ark_relay.features import collect_retry, makeup, makeup as marker
-    from ark_relay.features import machinecheck as _mc
 
-    _mc.load()
-    _mc_real = dict(_mc.CHECKS)
-    _mc.CHECKS.clear()     # machine checks have their own tests (tests/test_mc.py)
 
     TODAY = datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d")
     TASK = "c6d40887-2c99-43e7-9bbf-a94f9bf49d6d"
@@ -2507,7 +2453,6 @@ def _part_hand_started_retry():
     e._flush_pending()
     check("sent once the robot is back", len(hand_alarms(e)), 1)
 
-    _mc.CHECKS.update(_mc_real)
 
 
 def _part_makeup_midnight():
@@ -2538,8 +2483,6 @@ def _part_makeup_midnight():
             self.state = State(d)
             self.cfg = type("C", (), {"state_dir": d})()
 
-
-    makeup._machinecheck = lambda eng, ev: None
 
 
     def at(s):
@@ -2956,7 +2899,7 @@ def _part_makeup_outcome_undone_reverts_marker():
     from ark_relay.core import engine as eng_mod, texts
     from ark_relay.core.config import SERVER_TZ, Config, RunRecord
     from ark_relay.core.ledger import State
-    from ark_relay.features import handle, machinecheck as _mc, makeup, report
+    from ark_relay.features import handle, makeup, report
 
     TODAY = datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d")
     MASTER = {"instances": [{"controllerName": "Win32", "tasks": [
@@ -3005,8 +2948,7 @@ def _part_makeup_outcome_undone_reverts_marker():
             ok=ok, failed_tasks=list(failed or []), raw=dict(raw or {}),
         )
 
-    saved = (makeup._dispatch, makeup._kill_game, handle._ship_evidence, handle._weekly_gates, dict(_mc.CHECKS))
-    _mc.CHECKS.clear()
+    saved = (makeup._dispatch, makeup._kill_game, handle._ship_evidence, handle._weekly_gates)
     makeup._dispatch = lambda s: (True, "ok")
     makeup._kill_game = lambda: None
     handle._ship_evidence = lambda e, r: ""
@@ -3098,9 +3040,7 @@ def _part_makeup_outcome_undone_reverts_marker():
         e4._flush_pending()
         check("核对通过：后续不再重复推送", len(e4.notifier.sent), before_e4)
     finally:
-        makeup._dispatch, makeup._kill_game, handle._ship_evidence, handle._weekly_gates = saved[:4]
-        _mc.CHECKS.clear()
-        _mc.CHECKS.update(saved[4])
+        makeup._dispatch, makeup._kill_game, handle._ship_evidence, handle._weekly_gates = saved
 
 
 def _part_oss_kuro_polib_structlog_tenacity():

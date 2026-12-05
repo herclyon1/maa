@@ -112,7 +112,6 @@ ALLOW = {
     "relay/ark_relay/features/evidence.py": "ark.error_evidence",
     "relay/ark_relay/features/gameupdate_games.py": "ark.gameupdate",
     "relay/ark_relay/features/handle.py": ("ark.missed", "ark.unresolved"),
-    "relay/ark_relay/features/machinechecks.py": ("ark.system", "ark.phone_banners", "ark.runs"),
     "relay/ark_relay/features/outcome.py": ("ark.gamelog_errors", "ark.collector"),
     "relay/ark_relay/features/phone.py": ("ark.monthcard", "ark.inbox"),
     "relay/ark_relay/features/phone_parts/wire.py": "ark.phone",

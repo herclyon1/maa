@@ -18,7 +18,6 @@ import time
 import types
 import urllib.error
 import urllib.request
-from datetime import datetime
 from pathlib import Path
 
 import boot_stages
@@ -27,7 +26,7 @@ try:
 except ImportError:
     win32event = None  # type: ignore[assignment]
 
-from ark_relay.core.config import SERVER_TZ, atomic_write_text
+from ark_relay.core.config import atomic_write_text
 from ark_relay.features.commands import apply_command
 from ark_relay.features.phone_parts import (
     channel as _channel,
@@ -48,7 +47,6 @@ from ark_relay.features.phone_parts.channel import (
     _cmd_order_key,
     _cmd_order_ts,
     _last_error,
-    _machine_check,
     _make_phone_cmd,
     _monthcard_stamp_at,
     _phone_answer,
@@ -222,47 +220,13 @@ def _start_phone_channel(svc, cfg, engine, notifier, log):
     svc._mailbox = box
     clear_stop_pushed(cfg.state_dir)
 
-    tally: dict = {"since": time.time(), "n": 0, "ok": 0, "routes": {}, "failed": []}
-    tally_lock = threading.RLock()
-    beat: list = []
-
-    def _judge_state(why: str, payload, ok: bool, last_error: str, tally_snap: dict) -> None:
-        try:
-            from ark_relay.features import maintenance as _maint  # noqa: PLC0415
-            quota = box.quota
-            hb_now = beat[0] if beat else None
-            ctx = {"state": payload, "why": why, "ok": ok, "error": last_error, "tally": tally_snap,
-                   "mailbox": box.report() if hasattr(box, "report") else {},
-                   "heartbeat": hb_now.cos_report() if hasattr(hb_now, "cos_report") else {},
-                   "quota": {"day": quota.day(), "total": quota.total(), "own": quota.own(),
-                             "full": quota.full(), "raw": quota.read()},
-                   "maintenance": _maint.stats()}
-        except Exception:
-            log.exception("上机核对（phone_state）没能做")
-            return
-        _machine_check(cfg.state_dir, "phone_state", ctx, None if why == "停止前" else notifier, log)
-        if why == "关机前":
-            with tally_lock:
-                tally.update(since=time.time(), n=0, ok=0, routes={}, failed=[],
-                             base={"heartbeat": ctx["heartbeat"], "maintenance": ctx["maintenance"]})
+    state_lock = threading.RLock()
 
     def publish_state(why: str) -> bool:
         if not box.enabled:
             return False
-        with tally_lock:
-            tally["n"] += 1
-            now_stamp = datetime.now(tz=SERVER_TZ).strftime("%H:%M:%S")
-            ok, payload, why_not = send_state(box, cfg, why, log)
-            if ok:
-                tally["ok"] += 1
-                route = getattr(box, "last_route", "") or "没说走哪条"
-                tally["routes"][route] = tally["routes"].get(route, 0) + 1
-                last_error = ""
-            else:
-                tally["failed"].append((now_stamp, why, why_not))
-                last_error = why_not
-            tally_snap = {**tally, "routes": dict(tally["routes"]), "failed": list(tally["failed"])}
-            _judge_state(why, payload, ok, last_error, tally_snap)
+        with state_lock:
+            ok, _payload, _why_not = send_state(box, cfg, why, log)
             return ok
 
     push_state = StatePusher(publish_state)
@@ -270,7 +234,6 @@ def _start_phone_channel(svc, cfg, engine, notifier, log):
     engine._push_state = push_state
 
     hb = Heartbeat(box.topic, cfg.state_dir, cos=box.cos)
-    beat.append(hb)
     run_phone_cmd = _make_phone_cmd(engine, notifier, log, hb, push_state, cfg.state_dir,
                                     wake=getattr(svc, "wake", None))
     engine._phone_drain = run_phone_cmd.drain
@@ -403,7 +366,7 @@ _COMPAT_REFS = (
     _parse_monthcard_cmd, _save, _status_from, _today, _when,
     _alternates, _cos_client, _fetch, _fetch_cos_once, _fetch_once,
     _github_fallback_enabled, _got_on_retry, _log_inbox, _netloc,
-    _before, _cmd_order_key, _cmd_order_ts, _machine_check, _make_phone_cmd, _monthcard_stamp_at,
+    _before, _cmd_order_key, _cmd_order_ts, _make_phone_cmd, _monthcard_stamp_at,
     _phone_answer, _phone_enqueue, _phone_execute, _phone_stamp_sent,
     _push_farm_trouble,
 )

@@ -3053,10 +3053,6 @@ def _part_runwatch_main():
     from ark_relay.core import engine as eng
     from ark_relay.core.config import SERVER_TZ, Config
     from ark_relay.core.ledger import State
-    from ark_relay.features import machinecheck as _mc
-    _mc.load()
-    _mc_real = dict(_mc.CHECKS)   # put back at the end: the coverage pass runs every test file in one process
-    _mc.CHECKS.clear()   # the alarms themselves are tested here; the machine checks in tests/test_mc.py
 
     class Notes:
         def __init__(self):
@@ -3411,7 +3407,6 @@ def _part_runwatch_main():
     finally:
         _plan.log.removeHandler(wh)
 
-    _mc.CHECKS.update(_mc_real)
 
 
 def _part_runwatch_chain_retry():
@@ -4325,12 +4320,8 @@ def _part_runwatch_queue_task_terminal_ahead():
     from ark_relay.core import engine as eng
     from ark_relay.core.config import SERVER_TZ, Config
     from ark_relay.core.ledger import State
-    from ark_relay.features import machinecheck as _mc
     from ark_relay.features import runwatch
 
-    _mc.load()
-    _mc_real = dict(_mc.CHECKS)
-    _mc.CHECKS.clear()
 
     def at(hh, mm, day=1, month=10):
         return datetime(2026, month, day, hh, mm, tzinfo=SERVER_TZ)
@@ -4452,7 +4443,6 @@ def _part_runwatch_queue_task_terminal_ahead():
         check("全都是历史终态 → 不误报超时", alarms(e_done), [])
     finally:
         eng.config.IS_WINDOWS, eng._automas_snapshot = real_win, real_snap
-        _mc.CHECKS.update(_mc_real)
 
 
 def _part_partial_queue_midnight_dedup():

@@ -1081,10 +1081,6 @@ def maybe_run(eng, now: datetime | None = None, day: str | None = None) -> bool:
             "nodes": ev.get("nodes") or {}, "blocked_again": ev.get("blocked") or {},
             "second_round": list(ev.get("second_round") or [])}
     atomic_write_text(stamp, json.dumps(done, ensure_ascii=False))
-    # Hand the outcome to the machine checks: the retry ran and judged each route.
-    from ark_relay.features import makeup  # noqa: PLC0415
-    makeup._machinecheck(eng, {"kind": "采集路线", "script": "MaaEnd", "result": done,
-                               "labels": {r: route_label(r, zh) for r in routes}})
     body = texts.collect_retry_head(last["run_id"], config.both_clocks(now),
                                     config.both_clocks(datetime.now(tz=SERVER_TZ))) + "\n"
     body += texts.collect_retry_body([route_label(r, zh) for r in passed],

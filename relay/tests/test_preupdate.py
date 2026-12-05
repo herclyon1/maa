@@ -4617,7 +4617,7 @@ def _part_mas_address():
 
     print("[地址只有一处出处]")
     hard = []
-    for p in sorted([p for p in (ROOT / "ark_relay").rglob("*.py") if not {"okww_files", "machinechecks", "machinechecks.py"} & set(p.parts)]):
+    for p in sorted([p for p in (ROOT / "ark_relay").rglob("*.py") if not {"okww_files"} & set(p.parts)]):
         if p.name == "config.py":
             continue
         for i, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):

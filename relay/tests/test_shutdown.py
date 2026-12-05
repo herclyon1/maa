@@ -2038,7 +2038,7 @@ def _part_power_off_returncode():
     import logging
 
     from ark_relay.core import engine
-    from ark_relay.features.machinechecks import POWER_OFF
+    POWER_OFF = "本轮已处理完毕，60 秒后关机"   # what engine.Engine._power_off logs
 
     class _Grab(logging.Handler):
         def __init__(self):

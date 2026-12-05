@@ -794,11 +794,6 @@ def _app_task(eng, task):
     return None
 
 
-def _created(t) -> str:
-    """app.log's 「创建任务」 line of a task, by its fields."""
-    return f"{t.created:%m-%d %H:%M:%S} 创建任务 {t.id[:8]}，模式 {t.mode}，触发来源 {t.source}" if t else ""
-
-
 def _late_start(app, due: datetime) -> datetime | None:
     """When the running task was created after its due minute: its creation time, else None."""
     if app is None or app.created.replace(second=0, microsecond=0) <= due:
@@ -858,7 +853,7 @@ def check_overrun(eng, now: datetime, snap) -> None:
     - 缺少日志时间戳的静态快照仍保留既有 deadline / turn_deadline 兜底契约。
     """
     from ark_relay.core import engine as _engine  # noqa: PLC0415
-    from ark_relay.features import errwatch, handle, handle as unresolved  # noqa: PLC0415
+    from ark_relay.features import errwatch, handle  # noqa: PLC0415
     from ark_relay.features import shutdown  # noqa: PLC0415
     if snap is None:
         return       # AUTO-MAS 暂时问不到；app.log 的单次超时告警仍独立照常工作
@@ -913,17 +908,12 @@ def check_overrun(eng, now: datetime, snap) -> None:
         entries = shutdown._recent_entries(eng, now)
         hard_cap_reason = _hard_cap_reason(entries, due, eff_start, active_script, liveness, now)
 
-        seen = {"kind": "队列超时", "queue": q["name"], "hhmm": hhmm, "create": _created(app),
-                "task_id": str(task.get("taskId") or ""), "run_id": f"{q['name']} {hhmm}"}
-
         # 1) 健康慢跑保护：日志/状态仍在活跃推进、未超客观硬上限，且未超出计划时长 + 额外活跃延展上限（D-07）-> 不误判超时
         eff_deadline = max(deadline, eff_start + timedelta(minutes=limit + OVERRUN_SLACK_MIN))
         active_extend_until = eff_deadline + timedelta(minutes=ACTIVE_EXTEND_CAP_MIN)
         if liveness.active and not hard_cap_reason and now < active_extend_until:
             if now >= deadline:
                 if _not_the_shift(eng, task, app):
-                    # Machine check #55: 班次超时窗口后正在跑的是人工手动任务，照常登记核对通过
-                    unresolved.machinecheck(eng, dict(seen, alarmed=False))
                     continue
                 if task_key not in alive_logged:
                     alive_logged.add(task_key)
@@ -952,10 +942,8 @@ def check_overrun(eng, now: datetime, snap) -> None:
                 active_cap_note = (f"虽然还有输出，但已超过计划耗时与额外宽限（{ACTIVE_EXTEND_CAP_MIN} 分钟），"
                                    f"不再继续静默等待")
 
-        # 先排除手动任务并登记 #55 上机核对，再判迟开延后窗口（避免手动任务在迟开分支提前 continue 漏记 #55）
+        # 先排除手动任务，再判迟开延后窗口
         if _not_the_shift(eng, task, app):
-            # Machine check #55: the task left out was a person's (its app.log line).
-            unresolved.machinecheck(eng, dict(seen, alarmed=False))
             continue
 
         if (not hard_cap_reason and not stall_reason
@@ -982,9 +970,6 @@ def check_overrun(eng, now: datetime, snap) -> None:
             q["name"], hhmm, started, now, limit, alert_kind, stall_reason, hard_cap_reason,
             extra=errwatch.group_pushed(texts.shift_overrun(q["name"]), errs, eng.notifier),
         )
-        # Machine check #55: the task alarmed on was the shift's own (its app.log line).
-        unresolved.machinecheck(eng, dict(seen, alarmed=True, sent=True, title=texts.shift_overrun(q["name"]),
-                                          body=body))
 
 
 def next_moments(eng, now: datetime, running: bool) -> list[tuple[datetime, str]]:

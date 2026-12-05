@@ -666,11 +666,10 @@ def _part_replay_gate():
     try:
         got = replay.errwatch_pushes(RELAY)
         check("the calendar read even though another source gave the time: the 10-06 pushes are back",
-              sorted({p["where"] for p in got}), ["ark.banners", "ark.machinecheck"])
+              sorted({p["where"] for p in got}), ["ark.banners"])
         check("……among them 「没找到…的日期」 and 「只有图，没读到字」",
               (any("没找到「余心所向九死未悔」的日期" in p["line"] for p in got),
                any(p["line"].startswith("这条公告只有图，没读到字") for p in got)), (True, True))
-        check("……and the #2 machine check FAIL", any("#2" in p["line"] for p in got), True)
     finally:
         _hub._wuwa_calendar_start = _cal
 
@@ -695,7 +694,7 @@ def _part_replay_gate():
           replay.errwatch_pushes("10-06 06:20:17 ERROR   ark.engine  采集超时：残象聚落"),
           [{"where": "ark.engine", "line": "采集超时：残象聚落", "lineno": 1}])
     check("INFO and bare diag / traceback lines are skipped",
-          replay.errwatch_pushes('10-06 06:20:17 INFO    ark.machinecheck  ok\ndiag: x\n  File "x"\nTraceback (most recent call last):\n'),
+          replay.errwatch_pushes('10-06 06:20:17 INFO    ark.engine  ok\ndiag: x\n  File "x"\nTraceback (most recent call last):\n'),
           [])
 
     print("[the deploy script's entry point over both fixtures]")
@@ -1446,9 +1445,6 @@ def _part_mac_one_at_a_time_main():
         check(f"{label}: background (4, 4, 31) waits, says so once, then returns", run_wait(src, [4, 4, 31]), ("done", True, 3))
         check(f"{label}: foreground (31) returns at once, silent", run_wait(src, [31]), ("done", False, 1))
         check(f"{label}: not macOS returns without asking ps", run_wait(src, [4], uname="Linux"), ("done", False, 0))
-    lint = (ROOT / "scripts/mac/lint-repo.sh").read_text().replace("\r\n", "\n")
-    check("lint-repo.sh lint_one_test waits first",
-          bool(re.search(r"lint_one_test\(\) \{\n\s+local name out\n\s+wait_not_background\n", lint)), True)
     check("deploy-relay.sh run_one_test waits first",
           bool(re.search(r"run_one_test\(\) \{\n[^\n]*\n\s+wait_not_background\n", dep)), True)
 

@@ -1288,15 +1288,6 @@ def _monthcard_stamp_at(body: dict, sent, meta: dict | None) -> None:
         body["at"] = when.isoformat()
 
 
-def _machine_check(state_dir, event: str, ctx: dict, notifier, log) -> None:
-    """触发挂在手机通道事件上的上机核对，绝不反向打断手机指令。"""
-    try:
-        from ark_relay.features import machinechecks as phone_banners  # noqa: PLC0415
-        phone_banners.fire(state_dir, event, ctx, notifier)
-    except Exception:
-        log.exception("上机核对（%s）没能做", event)
-
-
 def _push_farm_trouble(notifier, log) -> None:
     """手动停刷声骸收尾出错时补发与到点同款的群告警。"""
     from ark_relay.features import echofarm  # noqa: PLC0415
@@ -1333,8 +1324,6 @@ def _phone_execute(apply_command, notifier, log, push_state, receipt,
         log.exception("手机指令回执没记下")
     if notify or not ok:
         notifier.send(texts.CONFIG_CHANGED if ok else texts.CONFIG_FAILED, msg, alert=not ok)
-    _machine_check(state_dir, "phone_cmd", {"action": action, "ok": ok, "msg": msg, "receipt": (ok, msg),
-                                            "via": via, "queued_at": queued_at, "sent": sent}, notifier, log)
     push_state("改完配置")
 
 
@@ -1413,9 +1402,6 @@ def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, w
                     log.warning("📱 排队的手机指令 %s 过期没执行（id %s）",
                                 action, meta.get("cmd_id") or meta.get("ntfy_id") or "?")
                     _phone_answer(_receipt, log, push_state, action, sent, False, msg, target=receipt_target(body))
-                    _machine_check(state_dir, "phone_cmd", {"action": action, "ok": False, "msg": msg,
-                                                            "via": "expired", "queued_at": item.get("queued"),
-                                                            "sent": sent}, notifier, log)
                     n += 1
                     continue
                 log.info("📱 脚本已停，执行排队的手机指令 %s（id %s，%s 排进来）",
@@ -1458,8 +1444,6 @@ def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, w
             except Exception:
                 log.exception("红按钮回执没记下")
             notifier.send(texts.ESTOP if ok else texts.ESTOP_FAILED, msg, alert=not ok)
-            _machine_check(state_dir, "estop", {"result": (ok, msg), "reads": dict(_cmd.ESTOP_LAST)},
-                           notifier, log)
             push_state("红按钮")
             return
         if action not in ("skip_shutdown", "debug_mode", "alarm_hold", "echo_farm_stop", "echo_farm_until",
@@ -1475,8 +1459,6 @@ def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, w
             elif running or len(queue):
                 _phone_enqueue(queue, log, _queued_receipt if running else None,
                                raw, action, meta.get("cmd_id") or meta.get("ntfy_id") or "?", sent)
-                _machine_check(state_dir, "phone_cmd", {"action": action, "via": "queued", "raw": raw,
-                                                        "sent": sent}, notifier, log)
                 if not running:
                     drain()
                 return
