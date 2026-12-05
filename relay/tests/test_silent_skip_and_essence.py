@@ -489,7 +489,7 @@ def _part_essence_followup_lifecycle():
         check("narrow.json and master-backup.json exist",
               essence._narrow_file(cfg2.state_dir).exists() and essence._backup_file(cfg2.state_dir).exists(), True)
 
-        # Report wait & ShutdownFSM Gate 10 hold with code == "essence-filler" (NOT in HELD_PAST_SHIFT)
+        # Report wait & ShutdownFSM Gate 10 hold with code == "essence-filler"：只暂缓关机，不写 shutdown_forfeit
         eng2.cfg.automas_dir = am2
         rep_wait = report._report_wait(eng2, t_base + timedelta(minutes=3), [])
         check("report holds while followup dispatched", bool(rep_wait), True)
@@ -498,9 +498,9 @@ def _part_essence_followup_lifecycle():
         if held:
             fsm.a_n10_activity_holding()
         check("ShutdownFSM Gate 10 catches essence followup", held, True)
-        check("Gate 10 verdict code is essence-filler and not HELD_PAST_SHIFT",
-              (fsm.verdict.code, fsm.verdict.code in shutdown.HELD_PAST_SHIFT),
-              ("essence-filler", False))
+        check("Gate 10 verdict code is essence-filler, no shutdown_forfeit written",
+              (fsm.verdict.code, fsm.eng.state.store.get("marks", "shutdown_forfeit")),
+              ("essence-filler", None))
 
         # Landing record even with manual_stop closes followup and restores master!
         snap_state["running"] = True

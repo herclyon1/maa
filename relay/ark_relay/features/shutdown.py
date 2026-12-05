@@ -135,14 +135,16 @@ def _current_shift(shift: list[dict]) -> list[dict]:
 def _not_shift(eng, now: datetime, entries: list[dict], booted, shift: list[dict]) -> "tuple[str, str] | None":
     """Why this decision is not the one right after a morning / evening shift finished:
     (code, why), or None when it is (or the shift is still running). Code 「shift-held」:
-    the shift finished but a hold took its moment (_forfeited); decide reads it as not-shift.
+    the shift finished but its power-off was cancelled (1075) or never went down (_forfeited,
+    written only by _give_up_poweroff); decide reads it as not-shift.
 
     The user's rule (quoted in USER-SWITCHES.txt at shutdown.py:_say_if_moment_passed):
     only a shift from the AUTO-MAS schedule, run on this boot, whose records this
-    relay saw land, may end in a power-off. Everything else - a boot by hand, a make-up or a
-    run started by hand, a relay restarted after the shift - leaves the machine on. So does
-    a shift whose power-off a make-up or client update held past its end (_forfeited): the
-    opportunity is the moment the shift finished, not the rest of the boot.
+    relay saw land, may end in a power-off. Everything else - a boot by hand, a run started
+    by hand, a relay restarted without seeing the shift land - leaves the machine on.
+    中继自己派的补跑（makeup）和游戏客户端更新后的追跑（updating）属于这一班的收尾：进行/等待期间
+    只暂缓关机，结束后照常 D-1010 关机（用户 2026-12-05 17:41「你们干啥吃的又不是他自己自动开机」；
+    2026-10-15 起把它们记成「这一班关机机会已过」，害 12-05 早班补跑 10:56 走通后空转 6 个多小时）。
     """
     if booted is None:
         return "not-shift", BOOT_UNKNOWN
@@ -168,14 +170,6 @@ def _not_shift(eng, now: datetime, entries: list[dict], booted, shift: list[dict
 
 
 BOOT_SLACK_S = 120   # the boot time is now - uptime, so two reads of one boot differ by seconds
-
-
-HELD_PAST_SHIFT = ("makeup", "updating")
-# Verdicts reached only after _not_shift passed (the shift finished) that can sit in front
-# of 「updating」 in decide's chain: the update thread running behind one of them still
-# holds the power-off past the shift.
-AFTER_SHIFT = ("uptime", "running", "farming", "pending", "report")
-UPDATE_HOLD = "游戏客户端正在更新或重跑"
 
 
 # A failed run nobody here can fix: the game's servers down (maintenance / maaend_unreachable /
@@ -280,23 +274,10 @@ def _forfeited(eng, shift: list[dict]) -> str:
     return str(got.get("why") or "")
 
 
-def _held_past_shift(eng, v: "Verdict") -> str:
-    """What holds the power-off past the moment the shift finished, '' when nothing does."""
-    if v.code in HELD_PAST_SHIFT:
-        return v.reason
-    if v.code in AFTER_SHIFT:
-        try:
-            if eng._deferred_update_busy():
-                return UPDATE_HOLD
-        except Exception:  # noqa: BLE001 - the verdict's own gate decides then
-            return ""
-    return ""
-
-
 def _note_forfeit(eng, now: datetime, hold: str) -> None:
-    """The newest shift of this boot is past its moment: keep that in state.json marks, so
-    a later decision - in this process or a relay restarted on the same boot - refuses
-    instead of powering off once the hold lets go."""
+    """本次开机最新那一班的关机被 1075 人工取消、或发出 10 分钟没关下去（只由 _give_up_poweroff 调用）：
+    记进 state.json marks.shutdown_forfeit，本进程或同一次开机里重启的中继都不再给这一班关机，
+    只进群报一句；下一趟早班/晚班跑完照常关机。补跑、游戏更新只暂缓关机，不写这个标记。"""
     booted = eng._boot_time(now)
     q = _newest_shift(_shift_queues(eng, now, booted)) if booted is not None else None
     if q is None:
@@ -309,12 +290,12 @@ def _note_forfeit(eng, now: datetime, hold: str) -> None:
         done = _shift_finished(eng, now, q)
         why = (f"{q.get('name')} {q['due'].astimezone(SERVER_TZ):%H:%M} 那趟"
                + (f" {done:%H:%M} 跑完" if done else "跑完")
-               + f"后，{now:%H:%M} 起关机被拖住（{hold}），已经不是刚跑完；下一趟早班/晚班跑完照常关机")
+               + f"后，{now:%H:%M} 关机没成（{hold}），这一班不再自动关机；下一趟早班/晚班跑完照常关机")
         eng.state.store.set("marks", "shutdown_forfeit", {"shift": tag, "why": why, "at": now.isoformat()})
     except Exception:  # the process keeps judging; a restart would forget it
-        log.warning("「这一班的关机机会已过」没记到磁盘，等住的事放手后可能照样关机", exc_info=True)
+        log.warning("「这一班不再自动关机」没记到磁盘，中继重启后可能再给这一班关一次机", exc_info=True)
         return
-    log.info("这一班的关机机会已过：%s", why)
+    log.info("这一班不再自动关机：%s", why)
 
 
 def _shift_finished(eng, now: datetime, q: dict) -> "datetime | None":
@@ -630,9 +611,7 @@ def _last_round_manual(eng, now: datetime, entries: list[dict]) -> bool:
     off = _off_shift(eng, entries)
     if id(newest_entry) in off:
         return True
-    # A catch-up run the relay itself dispatched after a client update is not a
-    # hand-started run. It does not end in a power-off either: the update held the
-    # shift past its end, and _forfeited refuses that shift before this is asked.
+    # 中继在游戏客户端更新后自己派的追跑不是手动跑：它是这一班的收尾，跑完照常关机。
     since = getattr(eng, "_gu_rerun_at", None)
     if since is not None and newest >= since:
         return False
@@ -651,8 +630,8 @@ def _relay_dispatched(eng, group: list[dict]) -> bool:
     The make-up (makeup.py) waits for an idle queue and can start hours after
     it, beyond what _round_of_newest chains to the scheduled round; read by the
     schedule alone it would be a hand-started round. A queue started from the
-    phone (「队列 …」) is not matched here. Not a hand start does not mean a power-off:
-    the make-up held its shift past the end, and _forfeited refuses that shift."""
+    phone (「队列 …」) is not matched here. 中继自己派的补跑是这一班的收尾，不算手动；
+    补跑干净结束、别的闸门也放行时照常关机。"""
     from ark_relay.features import trigger  # noqa: PLC0415
     try:
         first = min(group, key=lambda e: datetime.fromisoformat(e["started"]))
@@ -994,7 +973,7 @@ class ShutdownFSM(StateMachine):
         if code in ("shift-ahead", "shift-running"):
             self.verdict = Verdict(False, code, f"等排期的那趟跑完再判关机（{why}）")
         else:
-            # 「shift-held」（_forfeited）对下游一律按 not-shift 处理
+            # 「shift-held」（_forfeited：本班关机被 1075 取消或没关下去）对下游一律按 not-shift 处理
             self.verdict = Verdict(False, "not-shift", f"不是早班/晚班跑完，不关机（{why}）")
 
     def n02_boot_imminent(self) -> bool:
@@ -1063,7 +1042,7 @@ class ShutdownFSM(StateMachine):
         if self._activity_why:
             self.verdict = Verdict(False, "makeup", self._activity_why)
         else:
-            # 基质切刷垫子后的单跑补刷紧接在早/晚班之后立即运行，不计入 HELD_PAST_SHIFT，跑完照常 D-1010 关机。
+            # 基质切刷垫子后的单跑补刷紧接在早/晚班之后立即运行，只暂缓关机，跑完照常 D-1010 关机。
             self.verdict = Verdict(False, "essence-filler", self._essence_why)
 
     def n11_shift_unfixed(self) -> bool:
@@ -1600,8 +1579,6 @@ class ShutdownExecutionFSM(StateMachine):
             return
         if v.code in ("shift-running", "off"):
             _alarm_shift_overdue(self.eng, self.now)
-        if hold := _held_past_shift(self.eng, v):
-            _note_forfeit(self.eng, self.now, hold)
         self._log_wait_change(v)
 
     def on_enter_retrying(self) -> None:
@@ -1698,6 +1675,7 @@ def execute_tick(eng, now: datetime | None = None) -> bool:
 
 def _give_up_poweroff(eng, now: datetime, v: "Verdict") -> None:
     """The power-off was aborted or never took: this shift has lost its power-off.
+    这是唯一写 marks.shutdown_forfeit 的地方（_note_forfeit）：本班不再重关，下一班照常。
     Clear the "issued" state so engine.next_deadline, the alarms and the next
     shift's power-off work again (before 11-08 they stayed dead until a restart)."""
     try:

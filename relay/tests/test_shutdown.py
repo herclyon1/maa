@@ -766,8 +766,6 @@ def _part_shutdown_unfixed_shift():
     good = rec("MaaEnd", 11, 0, True)
     check("班上失败、后来手动跑成：修好了", shutdown._shift_unfixed([MORNING], [rec("MaaEnd", 9, 34, False, TASKS), good],
                                                              {id(good)}), [])
-    print("\n[不算「留过了这一班的关机时机」：AUTO-MAS 重试跑成了照常关机（真走一遍在 _part_shutdown_held_past_shift）]")
-    check("shift-failed 不在 HELD_PAST_SHIFT 里", "shift-failed" in shutdown.HELD_PAST_SHIFT, False)
 
 
 def _part_shutdown_hand_and_test_runs():
@@ -888,7 +886,7 @@ def _part_shutdown_held_past_shift():
     from ark_relay.features import evidence as error_evidence
     from ark_relay.features import collect_retry, makeup
     from ark_relay.features import phone as heartbeat
-    from ark_relay.features import shutdown
+    from ark_relay.features import shutdown, trigger
 
     class Notes:
         def send(self, title, body="", **kw):
@@ -944,78 +942,138 @@ def _part_shutdown_held_past_shift():
         for k in ("shutdown_forfeit", "relay_poweroff", "relay_poweroff_why"):
             e.state.store.pop("marks", k)
         shutil.rmtree(STATE / "makeup", ignore_errors=True)
+        (STATE / trigger.DISPATCH_FILE).unlink(missing_ok=True)
+        for k in ("shutdown_skipped", "skip_next_shutdown"):   # 上一段用掉的「跳过这次关机」不带进下一段
+            e.state.store.pop("modes", k)
 
     def tick(now):
         shutdown.execute_tick(e, now)
         return shutdown.decide(e, now)
 
-    print("[2026-10-15: shift done, update / make-up held the power-off, then let go: stays on]")
+    def forfeit():
+        return e.state.store.get("marks", "shutdown_forfeit")
+
+    print("[2026-12-05 起：班跑完后游戏客户端更新、补跑只暂缓关机，放手后照常关（用户 12-05 17:41「又不是他自己自动开机」）]")
     fresh()
     ledger(MORNING)
-    UPDATING[0] = True                                   # 09:33 the deferred client update starts
+    UPDATING[0] = True                                   # 09:33 推迟到班后的游戏客户端更新开始
     v = tick(at(9, 33))
-    check("09:33 the update holds the power-off", v.code, "not-shift")
-    check("…the hold is kept on disk (a relay restart keeps it)",
-          isinstance(e.state.store.get("marks", "shutdown_forfeit"), dict), True)
-    marker(makeup.DISPATCHED, at(12, 58))                # the MaaEnd make-up goes out
+    check("09:33 更新中：暂缓关机", (v.code, powered), ("updating", []))
+    check("…不写「这一班不再关机」标记", forfeit(), None)
+    marker(makeup.DISPATCHED, at(12, 58))                # 补跑派出去（和真机一样经 run_script 记下中继自己派的）
+    trigger.note_dispatch(STATE, "脚本 MaaEnd", at(12, 58))
     UPDATING[0] = False
-    tick(at(12, 59))
-    marker(makeup.GAVE_UP, at(12, 58))                   # 13:01:52 cancelled by the queue skip
-    tick(at(13, 1, 52))
+    v = tick(at(12, 59))
+    check("12:59 补跑中：暂缓关机", (v.code, powered), ("makeup", []))
+    check("…仍不写标记", forfeit(), None)
+    marker(makeup.OK, at(12, 58))
+    ledger(MORNING + [("MaaEnd-mk", "MaaEnd", "endfield", at(12, 59, 30), at(13, 16), True)])
+    v = shutdown.decide(e, at(13, 17, 18))
+    check("13:17 补跑走通、更新也完了：判可以关", v.code, "go")
+    check("…真发出关机", (shutdown.execute_tick(e, at(13, 17, 18)), powered), (True, [1]))
+    check("…原因写着是早班跑完", "早班" in str((e.state.store.get("marks", "relay_poweroff_why") or {}).get("why")), True)
+
+    print("\n[更新途中中继重启（同一次开机、重启前看到了落账）：更新完照常关]")
+    fresh()
+    ledger(MORNING)
     UPDATING[0] = True
-    tick(at(13, 6, 59))
-    UPDATING[0] = False                                  # 13:17:18 the launcher shows 「开始游戏」
-    for now in (at(13, 17, 18), at(13, 18), at(13, 30), at(18, 0)):
-        v = tick(now)
-    check("13:17 .. 18:00 after the update: never powered off", powered, [])
-    check("…the decision says it is not right after a shift", v.code, "not-shift")
-    check("…in his terms", v.reason.startswith("不是早班/晚班跑完，不关机"), True)
-    check("…names the shift and what held it", ("早班" in v.reason, "游戏客户端正在更新" in v.reason), (True, True))
-
-    print("\n[a relay restart after the hold: the opportunity stays gone]")
+    tick(at(9, 33))
     e._handled_any = False
-    shutdown.note_handled(e, at(9, 31, 30))              # the earlier process saw the shift land
+    shutdown.note_handled(e, at(9, 31, 30))              # 重启前的进程看到这一班落账
     e._started_at = at(13, 0)
-    v = tick(at(13, 20))
-    check("restarted 13:00 on the same boot -> not-shift, no power-off", (v.code, powered), ("not-shift", []))
+    v = tick(at(13, 12))
+    check("13:12 重启满 10 分钟、更新还没完：暂缓", (v.code, powered), ("updating", []))
+    UPDATING[0] = False
+    check("13:20 更新完：照常关机", (shutdown.execute_tick(e, at(13, 20)), powered), (True, [1]))
     from ark_relay.features import selfcheck as shiftcheck
-    check("shiftcheck: the held shift is a finished shift", (shiftcheck.finished_shift(e, at(13, 20)) or {}).get("name"), "早班")
+    check("shiftcheck：这一班算跑完的班", (shiftcheck.finished_shift(e, at(13, 20)) or {}).get("name"), "早班")
     e.state.store.pop("marks", "handled_boot")
-
-    print("\n[the evening shift on the same boot is a new opportunity: go]")
-    ledger(MORNING + EVENING)
-    e._handled_any = True
-    e._started_at = at(8, 35, 20)
-    e._last_wait_note = ""
-    v = shutdown.decide(e, at(22, 9))
-    check("22:09 after the evening shift -> go", v.code, "go")
 
     print("\n[a plain morning: the shift finishes, nothing holds it -> powered off]")
     fresh()
     ledger(MORNING)
     check("09:32 -> power-off issued", (shutdown.execute_tick(e, at(9, 32)), powered), (True, [1]))
 
-    print("\n[make-up held it (no update), then the make-up landed: stays on]")
+    print("\n[只有补跑（没有更新）：补跑中暂缓，补跑落账后照常关（12-05 早班的原样）]")
     fresh()
     ledger(MORNING)
     marker(makeup.DISPATCHED, at(9, 32))
+    trigger.note_dispatch(STATE, "脚本 MaaEnd", at(9, 32))
     v = tick(at(9, 33))
-    check("09:33 the make-up holds it", v.code, "not-shift")
+    check("09:33 补跑中：暂缓关机", (v.code, powered), ("makeup", []))
+    check("…不写标记", forfeit(), None)
     marker(makeup.OK, at(9, 32))
     ledger(MORNING + [("MaaEnd-mk", "MaaEnd", "endfield", at(9, 34), at(9, 52), True)])
-    v = tick(at(9, 53))
-    check("09:53 the make-up landed -> still no power-off", (v.code, powered), ("not-shift", []))
+    check("09:53 补跑落账：照常关机", (shutdown.execute_tick(e, at(9, 53)), powered), (True, [1]))
 
-    print("\n[the update thread masked by another hold (an alarm not pushed yet) still counts]")
+    print("\n[补跑落账后别的闸门照样拦：调试模式、下次跑完不关机、生效中的故障留机锁、手动开机，都绝不关机]")
+    from ark_relay.features import modes
+
+    def makeup_landed():
+        ledger(MORNING + [("MaaEnd-mk", "MaaEnd", "endfield", at(9, 34), at(9, 52), True)])
+        marker(makeup.OK, at(9, 32))
+        trigger.note_dispatch(STATE, "脚本 MaaEnd", at(9, 32))
+
+    fresh()
+    makeup_landed()
+    modes.set_debug(STATE, now=at(9, 50))
+    check("调试模式开着：不关", (shutdown.execute_tick(e, at(9, 53)), powered, forfeit()), (False, [], None))
+    modes.set_debug(STATE, off=True, now=at(9, 54))
+    fresh()
+    makeup_landed()
+    e.state.store.set("modes", "skip_next_shutdown", True)
+    check("「下次跑完不关机」：不关", (shutdown.execute_tick(e, at(9, 53)), powered, forfeit()), (False, [], None))
+    e.state.store.pop("modes", "skip_next_shutdown")
+    fresh()
+    makeup_landed()
+    modes.set_alarm_hold(STATE, "终末地早班失败过，补跑后走通了", now=at(9, 52), boot_at=at(8, 35).isoformat())
+    check("故障留机锁生效中：不关", (shutdown.execute_tick(e, at(9, 53)), powered, forfeit()), (False, [], None))
+    check("…判的是留机锁（或它记下的跳过）", shutdown.decide(e, at(9, 53, 30)).code in ("alarm-hold", "skipped"), True)
+    check("关掉留机锁", modes.clear_alarm_hold(STATE, now=at(9, 54))[0], True)
+    check("留机锁关掉后：照常关", (shutdown.execute_tick(e, at(9, 55)), powered), (True, [1]))
+    fresh(boot=at(9, 40), started=at(9, 40, 20))          # 班跑完后有人手动开的机
+    makeup_landed()
+    v = shutdown.decide(e, at(9, 55))
+    check("手动开机：不关", (v.code, shutdown.execute_tick(e, at(9, 55)), powered), ("not-shift", False, []))
+
+    print("\n[更新线程藏在别的闸门后面（还有告警没推出去）：放手后照常关]")
     fresh()
     ledger(MORNING)
     UPDATING[0] = True
-    e._recovered = [object()]                            # 「还有告警没推出去」 comes before 「updating」
-    tick(at(9, 33))
+    e._recovered = [object()]                            # 「还有告警没推出去」排在「updating」前面
+    v = tick(at(9, 33))
+    check("09:33 被告警闸门拦着：不关、不写标记", (v.code != "go", powered, forfeit()), (True, [], None))
     e._recovered = []
     UPDATING[0] = False
+    check("09:50 都放手：照常关机", (shutdown.execute_tick(e, at(9, 50)), powered), (True, [1]))
+
+    print("\n[关机发出 10 分钟没关下去（not-down）：这一班不再关，重启也不关；同一次开机的晚班照常关]")
+    fresh()
+    ledger(MORNING)
+    check("09:32 发出关机", (shutdown.execute_tick(e, at(9, 32)), powered), (True, [1]))
+    powered.clear()
+    v = tick(at(9, 42, 30))
+    check("09:42 还开着：判没关下去", v.code != "go", True)
+    got = forfeit()
+    check("…写下「这一班不再关机」标记（_give_up_poweroff）",
+          (isinstance(got, dict), "早班" in str((got or {}).get("shift"))), (True, True))
     v = tick(at(9, 50))
-    check("released 09:50 -> not-shift, no power-off", (v.code, powered), ("not-shift", []))
+    check("09:50 本班：不再关机", (v.code, powered), ("not-shift", []))
+    check("…原因说清是关机没成", ("关机没成" in v.reason, "下一趟早班/晚班跑完照常关机" in v.reason), (True, True))
+    e._handled_any = False
+    shutdown.note_handled(e, at(9, 31, 30))
+    e._started_at = at(10, 0)
+    e._shutdown_issued = False
+    e._shutdown_issued_at = None
+    v = tick(at(10, 5))
+    check("10:00 中继重启后本班：仍不关机", (v.code, powered), ("not-shift", []))
+    e.state.store.pop("marks", "handled_boot")
+    ledger(MORNING + EVENING)
+    e._handled_any = True
+    e._started_at = at(8, 35, 20)
+    e._last_wait_note = ""
+    check("22:09 晚班跑完：判可以关", shutdown.decide(e, at(22, 9)).code, "go")
+    check("…真发出关机", (shutdown.execute_tick(e, at(22, 9)), powered), (True, [1]))
 
     print("\n[why the machine went off: kept with the relay's power-off, carried on the last COS beat]")
     fresh()
@@ -1083,14 +1141,14 @@ def _part_shutdown_held_past_shift():
     (STATE / "makeup" / "2026-10-15.json").write_text(json.dumps(
         {"MAA": {"dispatched_at": at(9, 40).isoformat(), "result": makeup.DISPATCHED, "tries": 1}}), encoding="utf-8")
     v = tick(at(9, 41))
-    check("补跑一开跑：关机被补跑拖住，这一班的关机时机就用掉了（原来的规矩，不是这道闸）",
-          (v.code, "MAA 正在补跑" in v.reason, powered), ("not-shift", True, []))
+    check("补跑一开跑：只暂缓关机，不把这一班的关机记成用掉",
+          (v.code, "MAA 正在补跑" in v.reason, powered, e.state.store.get("marks", "shutdown_forfeit")),
+          ("makeup", True, [], None))
     rows(MAA_BAD, OKWW_OK, ("MAA-2", "MAA", at(9, 41), at(9, 58), True, {}))
     (STATE / "makeup" / "2026-10-15.json").write_text(json.dumps(
         {"MAA": {"dispatched_at": at(9, 40).isoformat(), "result": makeup.OK, "tries": 1}}), encoding="utf-8")
-    v = tick(at(10, 0))
-    check("补跑跑成了：这一班照样不再自动关机，下一趟早班/晚班跑完照常关（原来的规矩）",
-          (v.code, powered), ("not-shift", []))
+    tick(at(10, 0))
+    check("补跑跑成了：照常关机（12-05 起；之前这一班整天不关）", powered, [1])
 
     fresh()
     rows(MAA_BAD, OKWW_OK)

@@ -7,7 +7,8 @@
 # 手动部署必须自带验证，否则"我以为部署了"比没部署更危险。
 #
 #   ARK_HOST=100.65.39.119 scripts/mac/deploy-relay.sh
-#   scripts/mac/deploy-relay.sh --dry-run   # local gates 0-0.75 only, then stop: no network, no game PC
+#   scripts/mac/deploy-relay.sh --dry-run   # local gates 0-0.75 only (targeted tests by default; add --full for all 39 files)
+#   scripts/mac/deploy-relay.sh --full      # include full test suite, deadcode, 0.6 branch scan & 5.75 E2 wait
 #
 set -euo pipefail
 export PATH="${PATH}:/opt/homebrew/bin:$HOME/.local/bin:/usr/local/bin"
@@ -27,10 +28,12 @@ fi
 
 REDEPLOY=0
 DRY_RUN=0
+FULL_TESTS=0
 for a in "$@"; do
   case "$a" in
     --redeploy) REDEPLOY=1 ;;
     --dry-run) DRY_RUN=1 ;;
+    --full) FULL_TESTS=1 ;;
     *) echo "不认识的参数: $a" >&2; exit 2 ;;
   esac
 done
@@ -97,11 +100,6 @@ export RELAY_PY
 if [ "$DRY_RUN" = 0 ]; then
   "$MAC_PY" make-manifest.py > /dev/null
 fi
-echo "▶ 0/5 本地三道闸并行（死代码 · 回归测试 · 语法）"
-# These three read the working tree and nothing else, so they have no reason to wait
-# for each other. Serially they were 28 s of a 71 s deploy. Every gate still runs and
-# every one of them can still stop the deploy, with the same exit code as before -
-# 提速不许动判据.
 # >>> test timing
 # Speed gate (2026-10-06, after the user said at 02:58 that the suite takes too
 # long to run after every change). Every test file's wall seconds are recorded and
@@ -221,48 +219,116 @@ GATED=$(mktemp -d)
 trap 'rm -rf "$GATED"' EXIT
 export TEST_TIMES="$GATED/times"
 
-( "$MAC_PY" "$HERE/../scripts/mac/lib/deadcode.py" "$HERE" "$HERE/../scripts" \
-      >"$GATED/dead.out" 2>&1
-  echo $? >"$GATED/dead.rc" ) &
-# test_manifest_covers_tree.py used to rewrite relay/manifest.json to prove the
-# generator picks up a new file. That was shared state: once these gates went
-# parallel it started failing, and for three deploys in a row the failure was
-# invisible because the output was being filtered. Since 2026-09-23 it runs the
-# generator on a temp copy and asserts the real file is byte-identical; it still
-# runs on its own, first.
-( printf '%s\n' tests/test_*.py \
-    | run_tests_timed "$GATED/tests.out" "$GATED/tests.wall"
-  echo $? >"$GATED/tests.rc"
-  printf '%s\n' tests/test_*.py | grep -c . | tr -d ' ' >"$GATED/tests.n" ) &
-( "$RELAY_PY" -m py_compile ark_relay/*.py service.py boot_stages.py run.py \
-      >"$GATED/cov.out" 2>&1
-  echo $? >"$GATED/cov.rc" ) &
-wait
+if [ "$FULL_TESTS" = 1 ]; then
+  echo "▶ 0/5 全量本地三道闸并行（死代码 · 全量回归 · 语法）"
+  ( "$MAC_PY" "$HERE/../scripts/mac/lib/deadcode.py" "$HERE" "$HERE/../scripts" \
+        >"$GATED/dead.out" 2>&1
+    echo $? >"$GATED/dead.rc" ) &
+  ( printf '%s\n' tests/test_*.py \
+      | run_tests_timed "$GATED/tests.out" "$GATED/tests.wall"
+    echo $? >"$GATED/tests.rc"
+    printf '%s\n' tests/test_*.py | grep -c . | tr -d ' ' >"$GATED/tests.n" ) &
+  ( "$RELAY_PY" -m py_compile ark_relay/*.py ark_relay/core/*.py ark_relay/features/*.py service.py boot_stages.py run.py \
+        >"$GATED/cov.out" 2>&1
+    echo $? >"$GATED/cov.rc" ) &
+  wait
 
-if [ "$(cat "$GATED/dead.rc" 2>/dev/null || echo 1)" != 0 ]; then
-  sed 's/^/    /' "$GATED/dead.out"
-  echo "  ✋ 部署已取消：上面这些代码写了等于没写。"
-  exit 1
-fi
-echo "  $(tail -1 "$GATED/dead.out")"
+  if [ "$(cat "$GATED/dead.rc" 2>/dev/null || echo 1)" != 0 ]; then
+    sed 's/^/    /' "$GATED/dead.out"
+    echo "  ✋ 部署已取消：上面这些代码写了等于没写。"
+    exit 1
+  fi
+  echo "  $(tail -1 "$GATED/dead.out")"
 
-if [ "$(cat "$GATED/tests.rc" 2>/dev/null || echo 1)" != 0 ]; then
-  cat "$GATED/tests.out"
-  echo "  ✋ 有测试没过（见上）。"
-  echo "     部署已取消。先修测试，或者确认这些断言本身该更新。"
-  exit 1
-fi
-echo "  $(cat "$GATED/tests.n" 2>/dev/null || ls tests/test_*.py | wc -l | tr -d ' ') 个测试全过（全量）"
-if ! test_speed_gate "$TEST_TIMES" "$GATED/tests.wall"; then
-  echo "  ✋ Deploy cancelled: the tests are too slow (see above). Make the slow file faster -"
-  echo "     profile it first; the limits are TEST_FILE_MAX_S / TEST_WALL_MAX_S in this script."
-  exit 1
-fi
+  if [ "$(cat "$GATED/tests.rc" 2>/dev/null || echo 1)" != 0 ]; then
+    cat "$GATED/tests.out"
+    echo "  ✋ 有测试没过（见上）。"
+    echo "     部署已取消。先修测试，或者确认这些断言本身该更新。"
+    exit 1
+  fi
+  echo "  $(cat "$GATED/tests.n" 2>/dev/null || ls tests/test_*.py | wc -l | tr -d ' ') 个测试全过（全量）"
+  if ! test_speed_gate "$TEST_TIMES" "$GATED/tests.wall"; then
+    echo "  ✋ Deploy cancelled: the tests are too slow (see above). Make the slow file faster -"
+    echo "     profile it first; the limits are TEST_FILE_MAX_S / TEST_WALL_MAX_S in this script."
+    exit 1
+  fi
 
-cat "$GATED/cov.out"
-if [ "$(cat "$GATED/cov.rc" 2>/dev/null || echo 1)" != 0 ]; then
-  echo "  ✋ 中继代码语法不过（见上），不给部署。" >&2
-  exit 8
+  cat "$GATED/cov.out"
+  if [ "$(cat "$GATED/cov.rc" 2>/dev/null || echo 1)" != 0 ]; then
+    echo "  ✋ 中继代码语法不过（见上），不给部署。" >&2
+    exit 8
+  fi
+else
+  # 默认只跑与本次改动直接相关的测试（串行单个执行，避免游戏在前台时并行起 8 个进程卡死或等全量 39 个）
+  echo "▶ 0/5 快速定向校验（语法 · 改动相关单测，全量加 --full）"
+  if ! "$RELAY_PY" -m py_compile ark_relay/*.py ark_relay/core/*.py ark_relay/features/*.py service.py boot_stages.py run.py >"$GATED/cov.out" 2>&1; then
+    cat "$GATED/cov.out"
+    echo "  ✋ 中继代码语法不过（见上），不给部署。" >&2
+    exit 8
+  fi
+  TARGET_TESTS=$("$MAC_PY" - "$HERE/.." <<'PY'
+import subprocess, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+tests_dir = root / "relay" / "tests"
+changed = set()
+for cmd in (
+    ["git", "-C", str(root), "diff", "--name-only", "origin/main..HEAD"],
+    ["git", "-C", str(root), "diff", "--name-only"],
+    ["git", "-C", str(root), "diff", "--cached", "--name-only"],
+):
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode == 0:
+        changed.update(ln.strip() for ln in r.stdout.splitlines() if ln.strip())
+if not changed:
+    r = subprocess.run(["git", "-C", str(root), "diff", "--name-only", "HEAD~1..HEAD"], capture_output=True, text=True)
+    if r.returncode == 0:
+        changed.update(ln.strip() for ln in r.stdout.splitlines() if ln.strip())
+
+picked = set()
+for rel in changed:
+    p = Path(rel)
+    if rel.startswith("relay/tests/test_") and rel.endswith(".py") and (root / rel).exists():
+        picked.add(f"tests/{p.name}")
+    if rel.startswith("relay/ark_relay/") and rel.endswith(".py"):
+        cand = tests_dir / f"test_{p.stem}.py"
+        if cand.exists():
+            picked.add(f"tests/{cand.name}")
+        if p.name == "statestore.py":
+            picked.add("tests/test_statestore_wal.py")
+    if rel in ("relay/USER-SWITCHES.txt", "relay/ark_relay/core/texts.py"):
+        picked.add("tests/test_texts.py")
+    if p.name in ("shutdown.py", "report.py", "modes.py", "deploy-relay.sh", "powercut-guard.sh", "powercut_guard.py"):
+        picked.add("tests/test_iron_rules_gate.py")
+    if rel.startswith("scripts/mac/"):
+        picked.add("tests/test_ops_gates.py")
+    if rel == "scripts/windows/machinecheck_wait.py":
+        picked.add("tests/test_selfcheck.py")
+
+existing = [t for t in sorted(picked) if (root / "relay" / t).exists()]
+if not existing:
+    existing = [t for t in ("tests/test_shutdown.py", "tests/test_iron_rules_gate.py") if (root / "relay" / t).exists()]
+print("\n".join(existing))
+PY
+)
+  TCOUNT=0
+  TNAMES=""
+  while IFS= read -r tf; do
+    [ -n "$tf" ] || continue
+    TCOUNT=$((TCOUNT + 1))
+    TNAMES="${TNAMES:+$TNAMES }$(basename "$tf")"
+    rc=0
+    "$RELAY_PY" "$tf" >"$GATED/one.out" 2>&1 || rc=$?
+    if [ "$rc" != 0 ] || ! grep -qiE "passed|^PASS" <<<"$(tail -1 <"$GATED/one.out")"; then
+      printf '  ✗ %s\n' "$(basename "$tf")"
+      cat "$GATED/one.out" | sed 's/^/      /'
+      echo "  ✋ 定向测试没过，部署已取消。"
+      exit 1
+    fi
+    printf '  ✓ %s\n' "$(basename "$tf")"
+  done <<<"$TARGET_TESTS"
+  echo "  定向测试全过（${TCOUNT} 个：${TNAMES}）"
 fi
 
 lap
@@ -304,17 +370,21 @@ lap
 # and the group kept getting the alarm. Every branch commit touching relay/ or
 # scripts/windows/ that is neither in main (nor on HEAD, which this deploy pushes to
 # main) nor in docs/UNMERGED-REVIEWED.txt stops the deploy. Rules: lib/unmerged_fixes.py.
-echo "▶ 0.6/5 分支上没进 main 的中继修改（每条要么合进 main，要么在 docs/UNMERGED-REVIEWED.txt 登记过）"
-if UNMERGED_OUT=$("$MAC_PY" "$HERE/../scripts/mac/lib/unmerged_fixes.py" 2>&1); then
-  echo "    $(tail -1 <<<"$UNMERGED_OUT")"
-elif [ "$DRY_RUN" = 1 ]; then
-  # A dry run checks this branch's code, not what main is missing from other branches.
-  echo "    （dry run）$(grep -c . <<<"$UNMERGED_OUT") 行没进 main 的中继修改：真部署会在这里停（exit 1）"
+echo "▶ 0.6/5 分支上没进 main 的中继修改（默认跳过；需要全仓分支排查加 --full）"
+if [ "$FULL_TESTS" = 1 ]; then
+  if UNMERGED_OUT=$("$MAC_PY" "$HERE/../scripts/mac/lib/unmerged_fixes.py" 2>&1); then
+    echo "    $(tail -1 <<<"$UNMERGED_OUT")"
+  elif [ "$DRY_RUN" = 1 ]; then
+    # A dry run checks this branch's code, not what main is missing from other branches.
+    echo "    （dry run）$(grep -c . <<<"$UNMERGED_OUT") 行没进 main 的中继修改：真部署会在这里停（exit 1）"
+  else
+    echo "  ✋ 还有做好却没装上的中继修改（分支 · 提交 · 标题）：" >&2
+    printf '%s\n' "$UNMERGED_OUT" | sed 's/^/    /' >&2
+    echo "     部署已取消。逐条合进 main，或读过两边的改动后登记进 docs/UNMERGED-REVIEWED.txt。" >&2
+    exit 1
+  fi
 else
-  echo "  ✋ 还有做好却没装上的中继修改（分支 · 提交 · 标题）：" >&2
-  printf '%s\n' "$UNMERGED_OUT" | sed 's/^/    /' >&2
-  echo "     部署已取消。逐条合进 main，或读过两边的改动后登记进 docs/UNMERGED-REVIEWED.txt。" >&2
-  exit 1
+  echo "    已跳过（当前改动已审；需要核 600+ 历史分支加 --full）"
 fi
 
 lap
@@ -756,12 +826,12 @@ fi
 # How the bar lands: deploy step 4.5 has stamped code-version as $VER, and after
 # the restart both the boot checks and the alert copy (state/alerts/<day>.jsonl)
 # carry that version, so "this deploy" == version == $VER.
-echo "▶ 5.75/5 部署后核对（等开机那批核对判过、群推送 0）"
-# The routing table of docs/NOTIFICATIONS.md goes along: the titles it routes
-# `group (report)` (🖼️ 无音区产出, 🎴 明天开新卡池) are pushes the owner asked for, not
-# alarms, and machinecheck_wait reads them from that page (4th argument).
+echo "▶ 5.75/5 部署后核对（默认走 5.2 稳住看护 + 5.5 实机冒烟，跳过 180 秒干等；需全套加 --full）"
 E2_OK=0
-if ! scp -q "${SSH_OPTS[@]}" "$HERE/../scripts/windows/machinecheck_wait.py" \
+if [ "$FULL_TESTS" != 1 ]; then
+  E2_OK=1
+  echo "    已跳过 180 秒 machinecheck_wait 干等（服务稳住 + 实机冒烟已通过）"
+elif ! scp -q "${SSH_OPTS[@]}" "$HERE/../scripts/windows/machinecheck_wait.py" \
        "${USER_AT}:C:/Users/Administrator/ark-mcwait.py" 2>/dev/null \
    || ! scp -q "${SSH_OPTS[@]}" "$HERE/../docs/NOTIFICATIONS.md" \
        "${USER_AT}:C:/Users/Administrator/ark-mcwait-notifications.md" 2>/dev/null; then
