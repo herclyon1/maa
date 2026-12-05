@@ -436,7 +436,7 @@ def clear_alarm_hold(state_dir: Path, expected_at: str = "", expected_created_at
         return True, "故障留机锁已关闭"
 
     ok, msg = store.atomic("modes", _mutate)
-    if ok:
+    if ok and not corrupt_only:
         clear_memory_alarm_hold(state_dir)
     if outcome["log"] == "corrupt":
         log.info("已清理损坏的故障留机锁")

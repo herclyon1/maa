@@ -305,6 +305,7 @@ class _EventProcessSource:
         *,
         snapshot_fn=None,
         targets: "tuple[str, ...]" = WATCH_TARGETS,
+        min_interval: float = 0.5,
     ) -> None:
         from pathlib import Path  # noqa: PLC0415
         from ark_relay.core import watch as dir_watch  # noqa: PLC0415
@@ -314,6 +315,8 @@ class _EventProcessSource:
         self._wake = threading.Event()
         self._snapshot_fn = snapshot_fn or winproc.snapshot
         self._targets = {t.lower() for t in targets if t}
+        self._min_interval = max(0.0, float(min_interval))
+        self._last_scan = 0.0
         state, rows = self._snapshot_fn()
         if state is winproc.ProcState.UNKNOWN:
             raise RuntimeError("程序列表不可读（UNKNOWN）")
@@ -324,7 +327,7 @@ class _EventProcessSource:
             try:
                 if dir_watch.start(Path(d), self._wake, stop_event=self._local_stop):
                     self._watchers_started += 1
-            except Exception:  # noqa: BLE001
+            except Exception:
                 log.debug("启动进程事件目录监听失败：%s", d)
                 log.warning("启动程序变动目录通知失败", exc_info=True)
         if not self._watchers_started:
@@ -345,11 +348,18 @@ class _EventProcessSource:
             if self._local_stop.is_set():
                 return "done", ("本轮程序启动通知已取消", "event process source cancelled")
             self._wake.wait()
+            # 高频日志写入防抖：合并同一窗口内的目录事件，避免每秒反复枚举全机进程表打满 CPU；
+            # 空闲期纯事件阻塞（0 轮询），仅在刚做过一次扫描且短时间内又有新事件时等待剩余冷却窗。
+            if self._min_interval > 0.0 and self._last_scan > 0.0:
+                rem = self._min_interval - (time.monotonic() - self._last_scan)
+                if rem > 0.0:
+                    self._local_stop.wait(timeout=rem)
             self._wake.clear()
             if self._outer_stop.is_set():
                 return "stop"
             if self._local_stop.is_set():
                 return "done", ("本轮程序启动通知已取消", "event process source cancelled")
+            self._last_scan = time.monotonic()
             state, rows = self._snapshot_fn()
             if state is winproc.ProcState.UNKNOWN:
                 return "done", ("读取系统程序列表失败", "winproc.snapshot returned ProcState.UNKNOWN")
@@ -365,7 +375,7 @@ class _EventProcessSource:
         try:
             from ark_relay.core import watch as dir_watch  # noqa: PLC0415
             dir_watch.stop(self._local_stop, timeout=1.0)
-        except Exception:  # noqa: BLE001
+        except Exception:
             log.debug("停止进程事件目录监听时清理失败", exc_info=True)
 
 
@@ -616,15 +626,16 @@ def _start_process_watch(evt, alive: dict, log, *, snapshot_fn=None,
     snap = snapshot_fn or winproc.snapshot
     try:
         state, _rows = snap()
-    except Exception:  # noqa: BLE001 - 启动探活失败走降级
+    except Exception:
         log.warning("启动程序运行通知时读取初始程序列表失败，改走保底巡检", exc_info=True)
         return False
     if state is winproc.ProcState.UNKNOWN:
         log.warning("启动程序运行通知时程序列表不可读，改走保底巡检")
         return False
 
-    # 外层整线程停机事件：仅在 stopping() 时通过 _wake_stop 置位并同步取消当前活跃源（零桥接线程、零轮询）。
+    # 外层整线程停机事件：仅在 stopping() 时通过 _wake_stop 置位并同步取消当前活跃源（加锁防构造期竞态）。
     outer_stop = threading.Event()
+    active_lock = threading.Lock()
     active_src: list = [None]
     use_event_src = (
         config.IS_WINDOWS
@@ -637,12 +648,17 @@ def _start_process_watch(evt, alive: dict, log, *, snapshot_fn=None,
         src = (_EventProcessSource(outer_stop, watch_dirs, snapshot_fn=snap)
                if (use_event_src and watch_dirs)
                else _SnapshotSource(outer_stop, snapshot_fn=snap, interval=interval))
-        active_src[0] = src
+        with active_lock:
+            active_src[0] = src
+            stopped_now = outer_stop.is_set()
+        if stopped_now:
+            src.cancel()
         return src
 
     def _wake_stop() -> None:
-        outer_stop.set()
-        src = active_src[0]
+        with active_lock:
+            outer_stop.set()
+            src = active_src[0]
         if src is not None:
             src.cancel()
 

@@ -220,6 +220,117 @@ def _part_no_expired_pilots_or_old_tacet():
     check("生产源码零过期 #217 试点（_OBS217_UNTIL / obs217）与旧版 TACET_BEFORE_3_7", hits, [])
 
 
+def _part_alarm_hold_cas_and_redteam_gates():
+    """门禁 6：禁裸调 clear_alarm_hold + 零 mock 真盘/线程防回流（内存锁保留、读锁失败不虚报、事件防抖、Win32句柄锁）。"""
+    import logging
+    import threading
+    import time
+    import types
+    from datetime import datetime
+
+    bare_calls: list[str] = []
+    for path in PROD_PY_FILES:
+        rel = path.relative_to(RELAY).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            fn = node.func
+            name = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+            if name != "clear_alarm_hold":
+                continue
+            kw_names = {k.arg for k in node.keywords if k.arg}
+            has_cas = ("expected_at" in kw_names) or ("expected_created_at" in kw_names)
+            has_corrupt_only = any(
+                k.arg == "corrupt_only" and isinstance(k.value, ast.Constant) and k.value.value is True
+                for k in node.keywords
+            )
+            if not (has_cas or has_corrupt_only):
+                bare_calls.append(f"{rel}:{node.lineno}")
+    check("生产源码禁止裸调 clear_alarm_hold()（必须带 expected_* CAS 或 corrupt_only=True）", bare_calls, [])
+
+    if str(RELAY) not in sys.path:
+        sys.path.insert(0, str(RELAY))
+    import boot_stages
+    from ark_relay.core import texts, winproc
+    from ark_relay.core.config import SERVER_TZ
+    from ark_relay.core.statestore import StateStore
+    from ark_relay.features import modes, procwatch
+
+    sd = Path(tmp := __import__("tempfile").mkdtemp(prefix="w2-redteam-"))
+    try:
+        now = datetime.now(tz=SERVER_TZ)
+        # 6a. corrupt_only=True clears corrupt disk entry WITHOUT wiping active in-memory boot alarm hold
+        modes.set_memory_alarm_hold(sd, "写盘失败留机", now=now)
+        StateStore(sd).set("modes", "alarm_hold", {"until": "坏掉的值"})
+        ok_c, _ = modes.clear_alarm_hold(sd, corrupt_only=True)
+        check("corrupt_only=True 清理损坏盘锁时绝不误清内存级故障留机锁",
+              (ok_c, modes.alarm_hold_raw(sd), bool(modes.alarm_hold_info(sd, now=now))),
+              (True, None, True))
+        modes.clear_memory_alarm_hold(sd)
+
+        # 6b. boot_stages read error & clear error send truthful plain-Chinese wording (never fake 已强制清理)
+        sent: list[tuple[str, str]] = []
+        notifier = types.SimpleNamespace(send=lambda title, body, **_k: sent.append((title, body)) or [])
+        real_raw = modes.alarm_hold_raw
+        modes._BOOT_HOLD_SNAP = {"_read_error": "OSError: locked"}
+        try:
+            modes.alarm_hold_raw = lambda _sd: (_ for _ in ()).throw(OSError("still locked"))
+            boot_stages.audit_boot_alarm_hold(
+                types.SimpleNamespace(state_dir=sd), notifier,
+                logging.getLogger("ark.test_wave2_hard_gates"),
+            )
+        finally:
+            modes.alarm_hold_raw = real_raw
+            modes._BOOT_HOLD_SNAP = None
+        body = sent[-1][1] if sent else ""
+        check("开机读锁失败告警绝不虚报「已强制清理」且文案过 texts.plain()",
+              (bool(sent), "保留原锁未清理" in body, "已强制清理" not in body, texts.plain(body)),
+              (True, True, True, []))
+
+        # 6c. _EventProcessSource burst debounce: rapid wake storm coalesces instead of spinning snapshot
+        outer_stop = threading.Event()
+        scans: list[float] = []
+
+        def fake_snap():
+            scans.append(time.monotonic())
+            return winproc.ProcState.GONE, []
+
+        src = procwatch._EventProcessSource.__new__(procwatch._EventProcessSource)
+        src._outer_stop = outer_stop
+        src._local_stop = threading.Event()
+        src._wake = threading.Event()
+        src._snapshot_fn = fake_snap
+        src._targets = {"python.exe"}
+        src._min_interval = 0.25
+        src._last_scan = 0.0
+        src._seen = set()
+        src._watch_dirs = []
+        src._watchers_started = 0
+
+        res: list = []
+        t = threading.Thread(target=lambda: res.append(src.wait()), daemon=True)
+        t.start()
+        for _ in range(30):
+            src._wake.set()
+            time.sleep(0.002)
+        time.sleep(0.06)
+        outer_stop.set()
+        src._local_stop.set()
+        src._wake.set()
+        t.join(timeout=2.0)
+        check("_EventProcessSource 高频事件风暴防抖生效（30 次连发仅扫 ≤2 次且瞬间退出）",
+              (not t.is_alive(), res, 1 <= len(scans) <= 2),
+              (True, ["stop"], True))
+
+        # 6d. watch._windows protects stop_h with lock + closed guard
+        watch_src = (RELAY / "ark_relay" / "core" / "watch.py").read_text(encoding="utf-8")
+        check("watch._windows 对 stop_h 具备 stop_h_lock + stop_h_closed 防释放后误用护栏",
+              ("stop_h_lock" in watch_src, "stop_h_closed" in watch_src), (True, True))
+    finally:
+        __import__("shutil").rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     raise SystemExit(run_parts([
         _part_no_legacy_v57_config_or_def_legacy,
@@ -227,4 +338,5 @@ if __name__ == "__main__":
         _part_no_overseas_cdn_strings,
         _part_no_direct_bak_in_configfile,
         _part_no_expired_pilots_or_old_tacet,
+        _part_alarm_hold_cas_and_redteam_gates,
     ]))

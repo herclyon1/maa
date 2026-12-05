@@ -69,7 +69,7 @@ def _revive_automas() -> None:
                 kill_failed = True
                 log.debug("重新打开 AUTO-MAS：结束旧进程 %s 未成功（%s）", name, detail)
                 log.warning("重新打开 AUTO-MAS：结束旧程序未成功")
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             kill_failed = True
             log.debug("重新打开 AUTO-MAS：结束旧进程 %s 异常（%s: %s）", name, type(exc).__name__, exc)
             log.warning("重新打开 AUTO-MAS：结束旧程序失败", exc_info=True)
@@ -80,7 +80,7 @@ def _revive_automas() -> None:
                 kill_failed = True
                 log.debug("重新打开 AUTO-MAS：结束残留后端 pid=%s 未成功（%s）", pid, detail)
                 log.warning("重新打开 AUTO-MAS：结束残留后端程序未成功")
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             kill_failed = True
             log.debug("重新打开 AUTO-MAS：结束残留后端 pid=%s 异常（%s: %s）", pid, type(exc).__name__, exc)
             log.warning("重新打开 AUTO-MAS：结束残留后端程序失败", exc_info=True)
@@ -223,7 +223,7 @@ def await_backend(log, step: str, cfg=None) -> "tuple[bool, float]":
     if cfg is not None:
         try:
             limit = min(limit, _seconds_to_next_queue(cfg.automas_dir, datetime.now(tz=SERVER_TZ)))
-        except Exception as exc:  # noqa: BLE001 - not knowing the schedule keeps the plain limit
+        except Exception as exc:
             log.debug("%s前读取排班时刻表失败（%s: %s），改用默认等待上限 %.0f 秒",
                       step, type(exc).__name__, exc, limit)
             log.warning("%s前读取排班时刻表失败，改用默认等待上限 %.0f 秒", step, limit, exc_info=True)
@@ -251,7 +251,7 @@ def _boot_stamp(now: datetime) -> str:
         ctypes.windll.kernel32.GetTickCount64.restype = ctypes.c_ulonglong  # 64-bit; do not truncate
         up_ms = ctypes.windll.kernel32.GetTickCount64()
         return (now - timedelta(milliseconds=int(up_ms))).strftime("%Y%m%d%H%M")
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log.debug("读取开机运行时间失败（%s: %s），改用进程启动时刻作为本次开机标记", type(exc).__name__, exc)
         log.warning("读取开机运行时间失败，改用本次服务启动时刻作为开机标记", exc_info=True)
         return _PROCESS_STARTED_AT.strftime("%Y%m%d%H%M")
@@ -446,6 +446,53 @@ def _parse_6008_cut_time(xmls: "list[str] | None", t_boot) -> "datetime | None":
     return None
 
 
+def _resolve_boot_hold_snap(cfg, notifier, log, snap):
+    """重试一次开机读锁失败的快照；仍读不出则仅报警、绝不清锁，返回 (ok, resolved_snap)。"""
+    from ark_relay.core import texts  # noqa: PLC0415
+    from ark_relay.features import errwatch, modes  # noqa: PLC0415
+
+    if not (isinstance(snap, dict) and ("_read_error" in snap or "_corrupt" in snap)):
+        return True, snap
+    first_err = snap.get("_read_error") or snap.get("_corrupt")
+    try:
+        reread = modes.alarm_hold_raw(cfg.state_dir)
+    except Exception as exc:
+        log.debug("开机核查重读故障留机锁仍失败（初次=%s；重读=%s: %s）",
+                  first_err, type(exc).__name__, exc)
+        log.warning("开机核查重读故障留机锁失败，保留原锁状态不清理并告警", exc_info=True)
+        body = "开机核查读取故障留机锁失败，已保留原锁未清理；已交由这边核查。"
+        errs = notifier.send(texts.ALARM_EARLY_SHUTDOWN, body, alert=True)
+        if errs:
+            log.warning("故障留机锁读失败告警没推出去",
+                        extra=errwatch.alarm(texts.ALARM_EARLY_SHUTDOWN, body))
+        return False, None
+    return reread is not None, reread
+
+
+def _clear_corrupt_boot_hold(cfg, notifier, log, snap) -> None:
+    """仅当盘上仍为损坏留机锁时才清理并告警；若开机期间已写入有效新锁则完整保留且不误报。"""
+    from ark_relay.core import texts  # noqa: PLC0415
+    from ark_relay.features import errwatch, modes  # noqa: PLC0415
+
+    try:
+        cleared, clear_msg = modes.clear_alarm_hold(cfg.state_dir, corrupt_only=True)
+    except Exception as exc:
+        log.debug("清理损坏的故障留机锁失败（%s: %s）", type(exc).__name__, exc)
+        log.warning("清理损坏的故障留机锁失败", exc_info=True)
+        body = "故障留机锁的保存内容损坏，且清理失败，已保留原锁未删；已交由这边核查。"
+    else:
+        if not cleared:
+            log.info("开机快照曾见损坏留机锁，核查时盘上已更新（%s），保留现锁", clear_msg)
+            return
+        log.debug("开机核查发现故障留机锁内容损坏（%r），已清理并告警", snap)
+        log.warning("开机核查发现故障留机锁内容损坏，已清理并告警")
+        body = texts.ALARM_HOLD_CORRUPT
+    errs = notifier.send(texts.ALARM_EARLY_SHUTDOWN, body, alert=True)
+    if errs:
+        log.warning("故障留机锁损坏告警没推出去",
+                    extra=errwatch.alarm(texts.ALARM_EARLY_SHUTDOWN, body))
+
+
 def audit_boot_alarm_hold(cfg, notifier, log) -> None:
     """Audit whether the previous boot shut down early while an alarm_hold was active."""
     from datetime import datetime, timedelta  # noqa: PLC0415
@@ -457,38 +504,12 @@ def audit_boot_alarm_hold(cfg, notifier, log) -> None:
     modes._BOOT_HOLD_SNAP = None
     if snap is None or not getattr(cfg, "state_dir", None) or notifier is None:
         return
-    if isinstance(snap, dict) and ("_read_error" in snap or "_corrupt" in snap):
-        first_err = snap.get("_read_error") or snap.get("_corrupt")
-        try:
-            snap = modes.alarm_hold_raw(cfg.state_dir)
-        except Exception as exc:  # noqa: BLE001 - 仍读不出只报警，绝不误清有效留机锁
-            log.debug("开机核查重读故障留机锁仍失败（初次=%s；重读=%s: %s）",
-                      first_err, type(exc).__name__, exc)
-            log.warning("开机核查重读故障留机锁失败，保留原锁状态不清理并告警", exc_info=True)
-            errs = notifier.send(texts.ALARM_EARLY_SHUTDOWN, texts.ALARM_HOLD_CORRUPT, alert=True)
-            if errs:
-                log.warning("故障留机锁读失败告警没推出去",
-                            extra=errwatch.alarm(texts.ALARM_EARLY_SHUTDOWN, texts.ALARM_HOLD_CORRUPT))
-            return
-        if snap is None:
-            return
+    ok, snap = _resolve_boot_hold_snap(cfg, notifier, log, snap)
+    if not ok:
+        return
     parsed = modes._valid_alarm_hold(snap)
     if parsed is None:
-        try:
-            cleared, clear_msg = modes.clear_alarm_hold(cfg.state_dir, corrupt_only=True)
-        except Exception as exc:  # noqa: BLE001 - state db itself may be unreadable
-            log.debug("清理损坏的故障留机锁失败（%s: %s）", type(exc).__name__, exc)
-            log.warning("清理损坏的故障留机锁失败", exc_info=True)
-        else:
-            if not cleared:
-                log.info("开机快照曾见损坏留机锁，核查时盘上已更新（%s），保留现锁", clear_msg)
-                return
-            log.debug("开机核查发现故障留机锁内容损坏（%r），已清理并告警", snap)
-            log.warning("开机核查发现故障留机锁内容损坏，已清理并告警")
-        errs = notifier.send(texts.ALARM_EARLY_SHUTDOWN, texts.ALARM_HOLD_CORRUPT, alert=True)
-        if errs:
-            log.warning("故障留机锁损坏告警没推出去",
-                        extra=errwatch.alarm(texts.ALARM_EARLY_SHUTDOWN, texts.ALARM_HOLD_CORRUPT))
+        _clear_corrupt_boot_hold(cfg, notifier, log, snap)
         return
 
     end_dt, _boot_dt, created_dt, _at_dt = parsed
@@ -894,7 +915,7 @@ def _once_more(cfg, log, name: str, budget_s: float, problems: list[str], step):
         return out
     try:
         left = _seconds_to_next_queue(cfg.automas_dir, datetime.now(tz=SERVER_TZ))
-    except Exception as exc:  # noqa: BLE001 - not knowing the schedule is no reason to risk the queue
+    except Exception as exc:
         log.debug("预更新：%s 重试前读取排班时刻表失败（%s: %s），保守放弃重试", name, type(exc).__name__, exc)
         log.warning("预更新：%s 重试前读取排班时刻表失败，保守放弃重试", name, exc_info=True)
         left = 0.0

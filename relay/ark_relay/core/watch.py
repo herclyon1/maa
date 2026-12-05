@@ -266,7 +266,7 @@ def _watchdog(path: str, wake: threading.Event, *, stop_event: "threading.Event 
                 if os.path.isdir(abs_target):
                     try:
                         rebuilt = _open_observer()
-                    except Exception:  # noqa: BLE001
+                    except Exception:
                         log.debug("目录监听即时重建失败：%s", abs_target)
                         log.warning("目录变动通知即时重建失败", exc_info=True)
                         rebuilt = None
@@ -296,7 +296,7 @@ def _watchdog(path: str, wake: threading.Event, *, stop_event: "threading.Event 
                     break
                 try:
                     rebuilt = _open_observer()
-                except Exception:  # noqa: BLE001
+                except Exception:
                     log.debug("目录监听重试重建失败：%s", abs_target)
                     log.warning("目录变动通知重试重建失败", exc_info=True)
                     rebuilt = None
@@ -396,12 +396,22 @@ def _windows(path: str, wake: threading.Event, *, stop_event: "threading.Event |
             return False
 
     ev_stop = stop_event if stop_event is not None else threading.Event()
+    stop_h_lock = threading.Lock()
+    stop_h_closed = False
     if stop_h and ev_stop.is_set():
         k.SetEvent(stop_h)
 
     def _signal_stop() -> None:
-        if stop_h:
-            k.SetEvent(stop_h)
+        with stop_h_lock:
+            if stop_h and not stop_h_closed:
+                k.SetEvent(stop_h)
+
+    def _close_stop_h() -> None:
+        nonlocal stop_h_closed
+        with stop_h_lock:
+            if stop_h and not stop_h_closed:
+                stop_h_closed = True
+                k.CloseHandle(stop_h)
 
     watch_handle = _WatchHandle(path, wake, ev_stop, on_stop=_signal_stop if stop_h else None)
 
@@ -459,8 +469,7 @@ def _windows(path: str, wake: threading.Event, *, stop_event: "threading.Event |
             if handle is not None:
                 k.FindCloseChangeNotification(handle)
                 handle = None
-            if stop_h:
-                k.CloseHandle(stop_h)
+            _close_stop_h()
             with _ACTIVE_LOCK:
                 if watch_handle in _ACTIVE_WATCHERS:
                     _ACTIVE_WATCHERS.remove(watch_handle)
