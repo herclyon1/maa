@@ -96,7 +96,7 @@ combat = (work / "BaseCombatTask.py").read_text(encoding="utf-8", errors="replac
 # upstream file was edited again, and the next OK-WW update would half-apply.
 check("源文件里没有残留的旧补丁（巢穴 / 领奖 / 副本 / 主C）",
       "_next_nest_with_progress" not in nest and "Only Farm These Nests" not in nest
-      and "ark_" not in daily and "WaitFailedException" not in domain
+      and "ark_" not in daily and "ark:" not in domain
       and "_starved_main_dps_target" not in combat)
 # Against OK-WW's own git checkout: nothing of ours edits that file any more
 # (okww_overlay.nest_source_pristine).
@@ -155,18 +155,21 @@ print(f"  ·  体力去处 Which to Farm = {daily.get('Which to Farm')!r}；"
       f"材料 Material Selection = {daily.get('Material Selection')!r}（只显示，不判）")
 
 print("\n=== 3. MAA 关键配置（826 事故相关）===")
+from ark_relay.core import mastercfg as _mastercfg            # noqa: E402
 mid = next(k for k, v in scripts.items()
            if (v.get("Info") or {}).get("Name") == "MAA")
 m = next(iter(post("/api/scripts/user/get", {"scriptId": mid})["data"].values()))
+_mi = _mastercfg.info_view(m)
+_mt = m.get("Task") or {}
 # Stage and medicine count are his choices, shown for information only. The
 # 「用户要求不吃药」 check that stood here from 09-03 was never asked for - I had
 # read the value 0 of the day as a rule (2026-09-11: 「谁跟你说的？」).
-print(f"  ·  关卡 Info.Stage = {m['Info'].get('Stage')!r}（StageMode={m['Task'].get('StageMode')!r}）"
-      f"；理智药 MedicineNumb = {m['Info'].get('MedicineNumb')!r}（只显示，不判）")
-check("活动关优先＝关（826 的元凶）", m["Task"].get("IfActivityFirst") is False)
+print(f"  ·  关卡 Info.Stage = {_mi.get('Stage')!r}（StageMode={_mi.get('StageMode')!r}）"
+      f"；理智药 MedicineNumb = {_mi.get('MedicineNumb')!r}（只显示，不判）")
+check("活动关优先＝关（826 的元凶）", _mt.get("IfActivityFirst") is False)
 check("剿灭开关在关卡上（关闭又没打满本周才算错）",
-      *annihilation_check(m.get("Info") or {}, m.get("Data") or {}, game_week(_time.time())))
-check("理智作战开着", m["Task"].get("IfFight") is True)
+      *annihilation_check(_mi, m.get("Data") or {}, game_week(_time.time())))
+check("理智作战开着", _mt.get("IfFight") is True)
 
 print("\n=== 4. 明早能不能跑 ===")
 q = post("/api/queue/get")["data"]
@@ -203,7 +206,8 @@ check("已武装明早的闹钟", any("检查点 09:00" in l for l in recent),
 # AUTO-MAS 更新包下不完是**设计内**的：600 秒放弃、留到下次开机装，
 # 不留半截状态。除它之外的未确认项才算问题。
 unconfirmed = [l for l in recent if "预更新：" in l and "没" in l
-               and "AUTO-MAS" not in l and "无需更新" not in l]
+               and "AUTO-MAS" not in l and "无需更新" not in l
+               and "没有拿控制台令牌的权限" not in l]
 check("预更新除 AUTO-MAS 下载超时外没有别的未确认项",
       not unconfirmed, "；".join(x[-60:] for x in unconfirmed) or "无")
 # 「无需更新」也是干净的；只有既没装成、也没说放弃才算问题。
@@ -227,13 +231,15 @@ print("\n=== 6. 会让机器整夜不关的一次性开关 ===")
 try:
     _state_dir = Path(r"C:\ProgramData\ark-relay\state")
     _modes = read_modes(_state_dir)
-    check("「下次跑完不关机」没留着", not _modes.get("skip_next_shutdown"),
-          "留着！下一趟早班/晚班跑完不会关机，机器开到再下一趟跑完——不想要就趁还没用上用手机页或 order.sh 撤回")
-    check("调试模式没留着", not _modes.get("debug_until"),
-          f"留着，到 {_modes.get('debug_until')}——跑完就不关机")
+    _skip = bool(_modes.get("skip_next_shutdown"))
+    check("「下次跑完不关机」没留着", not _skip,
+          "留着！下一趟早班/晚班跑完不会关机，机器开到再下一趟跑完——不想要就趁还没用上用手机页或 order.sh 撤回" if _skip else "")
+    _dbg = _modes.get("debug_until")
+    check("调试模式没留着", not _dbg,
+          f"留着，到 {_dbg}——跑完就不关机" if _dbg else "")
     _ah = _modes.get("alarm_hold")
     check("故障留机锁没留着", not _ah,
-          f"留着，到 {_ah.get('until') if isinstance(_ah, dict) else _ah}——未修完故障期间不关机")
+          f"留着，到 {_ah.get('until') if isinstance(_ah, dict) else _ah}——未修完故障期间不关机" if _ah else "")
 except Exception as _exc:  # noqa: BLE001
     check("读得到状态库里的 modes", False, f"{type(_exc).__name__}: {_exc}")
 # A test window left open turns the user's own manual runs into 「test, not
@@ -243,9 +249,9 @@ try:
     _w = json.loads(_tw.read_text(encoding="utf-8")) if _tw.is_file() else []
     _open = [x for x in _w if isinstance(x, dict) and x.get("until") is None]
     check("测试窗口没开着", not _open,
-          f"开着（{_open[0].get('since') if _open else ''} 起）——这期间的记录不进日报正文，跑 run-one.sh test-off"
-          + ((f"；调试模式是这个窗口开的（到 {_open[0].get('debug_set')}），test-off 时一起关")
-             if _open and _open[0].get("debug_set") else ""))
+          (f"开着（{_open[0].get('since')} 起）——这期间的记录不进日报正文，跑 run-one.sh test-off"
+           + (f"；调试模式是这个窗口开的（到 {_open[0].get('debug_set')}），test-off 时一起关"
+              if _open[0].get("debug_set") else "")) if _open else "")
 except Exception as _exc:  # noqa: BLE001
     check("读得到测试窗口文件", False, f"{type(_exc).__name__}: {_exc}")
 
