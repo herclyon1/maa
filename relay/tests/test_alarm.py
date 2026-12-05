@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _parts import check, fails, fx_dir, require, run_parts, tmpdir
+from _parts import check, fails, fx_dir, mas_queue, mas_script, require, run_parts, tmpdir, write_mas_yaml
 
 _SHARED = (check, fails, fx_dir, require, tmpdir)
 # relay/ first for every part, as each part used to put it (run_parts restores sys.path after one)
@@ -495,7 +495,12 @@ nothing is dropped when the group refuses; nothing loops back from the push path
         han.warning("⚠️ MAA 有项目没干成", extra=errwatch.group_pushed(texts.ROUND_INCOMPLETE, ["发不出去"]))
         _wait(n, 1)
         check("没推出去：这一行照报", len(n.sent), 1)
-        check("只进日志的标题不算进了群", errwatch.group_pushed("🗓️ 周常", []), {})
+        from ark_relay.core.notify import route_of as _route_of
+        check("不带 alert 的只进日志标题走 log", _route_of("🗓️ 周常", alert=False), "log")
+        check("带 alert=True 绝不被日志前缀吞掉，算进了群", errwatch.group_pushed("🗓️ 周常", []), {errwatch.PUSHED: True})
+        check("没进群（went_to_group=False）不算进了群",
+              errwatch.group_pushed(texts.ROUND_INCOMPLETE, [], type("_N", (), {"went_to_group": staticmethod(lambda: False)})()),
+              {})
         check("进群的标题、送达了：带标记", errwatch.group_pushed(texts.ROUND_INCOMPLETE, []), {errwatch.PUSHED: True})
         drop(h)
 
@@ -891,9 +896,7 @@ def _part_uptime_alarm():
 
     TMP = tmpdir()
     AUTOMAS = TMP / "AUTO-MAS"
-    (AUTOMAS / "config").mkdir(parents=True)
-    (AUTOMAS / "config" / "QueueConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
-    (AUTOMAS / "config" / "ScriptConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
+    write_mas_yaml(AUTOMAS, scripts=[], queues=[])
     (TMP / "history").mkdir()
     os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_AUTOMAS_DIR=str(AUTOMAS),
                       ARK_STATE_DIR=str(TMP / "state"), ARK_SHUTDOWN_AFTER_RUN="1",
@@ -1015,25 +1018,20 @@ def _part_unresolved():
     def automas_dir(queues) -> Path:
         """An AUTO-MAS config dir: queues = [(name, [times], [script kinds])]."""
         root = tmpdir()
-        (root / "config").mkdir()
-        paths = {"MAA": r"D:\ark\MAA", "MaaEnd": r"D:\ark\MaaEnd", "OK-WW": r"D:\ark\okww"}
-        sc = {"instances": [{"uid": f"s-{k}"} for k in paths]}
-        for k, p in paths.items():
-            sc[f"s-{k}"] = {"Info": {"Name": k, "Path": p}}
-        qc = {"instances": []}
-        for n, (name, times, kinds) in enumerate(queues):
-            uid = f"q{n}"
-            qc["instances"].append({"uid": uid})
-            ts = {"instances": []}
-            for i, t in enumerate(times):
-                ts[f"t{i}"] = {"Info": {"Enabled": True, "Time": t}}
-            items = {"instances": []}
-            for i, k in enumerate(kinds):
-                items[f"i{i}"] = {"Info": {"ScriptId": f"s-{k}"}}
-            qc[uid] = {"Info": {"Name": name, "TimeEnabled": True},
-                       "SubConfigsInfo": {"TimeSet": ts, "QueueItem": items}}
-        (root / "config" / "ScriptConfig.json").write_text(json.dumps(sc), encoding="utf-8")
-        (root / "config" / "QueueConfig.json").write_text(json.dumps(qc), encoding="utf-8")
+        specs = [("MAA", "MaaConfig", r"D:\ark\MAA"),
+                 ("MaaEnd", "MaaEndConfig", r"D:\ark\MaaEnd"),
+                 ("OK-WW", "OkwwConfig", r"D:\ark\okww")]
+        scripts = [mas_script(f"s-{k}", typ, {"Info": {"Name": k, "Path": p}}) for k, typ, p in specs]
+        qlist = [
+            mas_queue(
+                f"q{n}",
+                {"Name": name, "TimeEnabled": True},
+                times=[(f"t{i}", {"Enabled": True, "Time": t}) for i, t in enumerate(times)],
+                items=[(f"i{i}", {"ScriptId": f"s-{k}"}) for i, k in enumerate(kinds)],
+            )
+            for n, (name, times, kinds) in enumerate(queues)
+        ]
+        write_mas_yaml(root, scripts=scripts, queues=qlist)
         return root
 
     AUTOMAS = automas_dir([("早班", ["09:00"], ["MAA", "MaaEnd", "OK-WW"]), ("晚班", ["21:30"], ["MAA"])])
@@ -1749,14 +1747,14 @@ def _part_alertlog_main():
     n = Notifier(cfg)
     n._fan_out = lambda title, body, **kw: (["企业微信机器人"], {})
     fake = FakeCos()
-    fake.delay = 0.25
+    fake.delay = 0.45
     n._alerts = alertlog.AlertLog(cfg.state_dir, put=fake.put, get=fake.get)
     t0 = time.monotonic()
     check("报警送达", n.send(texts.ROUND_INCOMPLETE, WW_BODY, alert=True), [])
-    check("COS 慢 0.25 秒，推送不等它", time.monotonic() - t0 < 0.15)
+    check("COS 慢 0.45 秒，推送不等它", time.monotonic() - t0 < 0.35)
     n.send("📋 10-05 · 全绿 ✅", "正文", daily=True)
     n.send("🆕 游戏更新", "正文")
-    n.send("🔄 中继已更新", "正文", alert=True)
+    n.send("🔄 中继已更新", "正文")
     n.send_group("📣 明天开卡池", "正文")
     fake.delay = 0.0
     wait_puts(fake, 2)
@@ -2023,7 +2021,7 @@ does not silence the next one.
     t.join(5)
     al.sync()          # on this (non-push) thread: errwatch would take this WARNING
     logging.getLogger(alertlog._log_alertlog.name).removeHandler(grab)
-    said = [n for n, m in grab.lines if "COS 没成" in m]
+    said = [n for n, m in grab.lines if "报警同步到腾讯云对象存储失败" in m or "COS 没成" in m]
     check("the failure is said off the push path too", said, [f"{errwatch.PUSH_THREAD}-copy", "MainThread"])
 
 
@@ -2172,7 +2170,7 @@ def _part_macpush():  # noqa: C901
     check("队列文件删掉了", (TMP / "ok" / macpush.QUEUE_FILE).exists(), False)
     n.send("📋 10-11 · 全绿 ✅", "正文", daily=True)
     n.send("🆕 游戏更新", "正文")
-    n.send("🔄 中继已更新", "正文", alert=True)
+    n.send("🔄 中继已更新", "正文")
     n.send_group("📣 明天开卡池", "正文")
     last_threads(n)
     check("日报、普通信息、只记日志的不送；send_group 送", mac.titles(),
@@ -2396,21 +2394,20 @@ def _part_every_failure_pushed():
     def automas_dir(queues) -> Path:
         """An AUTO-MAS config dir: queues = [(name, [times], [script kinds])]."""
         root = tmpdir()
-        (root / "config").mkdir()
-        paths = {"MAA": r"D:\ark\MAA", "MaaEnd": r"D:\ark\MaaEnd", "OK-WW": r"D:\ark\okww"}
-        sc = {"instances": [{"uid": f"s-{k}"} for k in paths]}
-        for k, p in paths.items():
-            sc[f"s-{k}"] = {"Info": {"Name": k, "Path": p}}
-        qc = {"instances": []}
-        for n, (name, times, kinds) in enumerate(queues):
-            uid = f"q{n}"
-            qc["instances"].append({"uid": uid})
-            ts = {"instances": [], **{f"t{i}": {"Info": {"Enabled": True, "Time": t}} for i, t in enumerate(times)}}
-            items = {"instances": [], **{f"i{i}": {"Info": {"ScriptId": f"s-{k}"}} for i, k in enumerate(kinds)}}
-            qc[uid] = {"Info": {"Name": name, "TimeEnabled": True},
-                       "SubConfigsInfo": {"TimeSet": ts, "QueueItem": items}}
-        (root / "config" / "ScriptConfig.json").write_text(json.dumps(sc), encoding="utf-8")
-        (root / "config" / "QueueConfig.json").write_text(json.dumps(qc), encoding="utf-8")
+        specs = [("MAA", "MaaConfig", r"D:\ark\MAA"),
+                 ("MaaEnd", "MaaEndConfig", r"D:\ark\MaaEnd"),
+                 ("OK-WW", "OkwwConfig", r"D:\ark\okww")]
+        scripts = [mas_script(f"s-{k}", typ, {"Info": {"Name": k, "Path": p}}) for k, typ, p in specs]
+        qlist = [
+            mas_queue(
+                f"q{n}",
+                {"Name": name, "TimeEnabled": True},
+                times=[(f"t{i}", {"Enabled": True, "Time": t}) for i, t in enumerate(times)],
+                items=[(f"i{i}", {"ScriptId": f"s-{k}"}) for i, k in enumerate(kinds)],
+            )
+            for n, (name, times, kinds) in enumerate(queues)
+        ]
+        write_mas_yaml(root, scripts=scripts, queues=qlist)
         return root
 
     AUTOMAS = automas_dir([("早班", ["09:00"], ["MAA", "MaaEnd", "OK-WW"]), ("晚班", ["21:30"], ["MAA"])])
@@ -2470,7 +2467,9 @@ def _part_every_failure_pushed():
     BAD = ["OK-WW 升级后，中继的改动有 1 处和新版对不上：NightmareNestTask.find_nest 这一处先按 OK-WW 新版跑，等我们重抄"]
     GOOD = ["中继给 OK-WW 的改动文件已装到 D:\\ark\\okww"]
     check("the title routes to the group", route_of(texts.patches(1, BAD), alert=True), "group")
-    check("the healthy title stays log-only even with alert=True", route_of(texts.patches(1, GOOD), alert=True), "log")
+    check("the healthy title is log-only as the callers send it (alert=bool(faults) = False)",
+          route_of(texts.patches(1, GOOD), alert=False), "log")
+    check("alert=True is never swallowed by the 🩹 prefix", route_of(texts.patches(1, GOOD), alert=True), "group")
     # okww_overlay.report_line() wording: a skipped override and a crashed override file are trouble too
     for line in ["OK-WW 有改动没贴上（上游源码和登记的不一致）：x（y）", "中继给 OK-WW 的改动文件自己报错了，改动一条都没生效：boom"]:
         check(f"report_line trouble routes to the group: {line[:12]}", route_of(texts.patches(1, [line]), alert=True), "group")
@@ -2547,17 +2546,17 @@ def _part_recovered_daily_only():  # noqa: C901
     def automas_dir() -> Path:
         """AUTO-MAS's config with one 早班 09:00 queue running all three scripts."""
         root = tmpdir()
-        (root / "config").mkdir()
-        paths = {"MAA": r"D:\ark\MAA", "MaaEnd": r"D:\ark\MaaEnd", "OK-WW": r"D:\ark\okww"}
-        sc = {"instances": [{"uid": f"s-{k}"} for k in paths], **{f"s-{k}": {"Info": {"Name": k, "Path": p}}
-                                                                for k, p in paths.items()}}
-        qc = {"instances": [{"uid": "q0"}],
-              "q0": {"Info": {"Name": "早班", "TimeEnabled": True},
-                     "SubConfigsInfo": {"TimeSet": {"instances": [], "t0": {"Info": {"Enabled": True, "Time": "09:00"}}},
-                                        "QueueItem": {"instances": [], **{f"i{i}": {"Info": {"ScriptId": f"s-{k}"}}
-                                                                          for i, k in enumerate(paths)}}}}}
-        (root / "config" / "ScriptConfig.json").write_text(json.dumps(sc), encoding="utf-8")
-        (root / "config" / "QueueConfig.json").write_text(json.dumps(qc), encoding="utf-8")
+        specs = [("MAA", "MaaConfig", r"D:\ark\MAA"),
+                 ("MaaEnd", "MaaEndConfig", r"D:\ark\MaaEnd"),
+                 ("OK-WW", "OkwwConfig", r"D:\ark\okww")]
+        scripts = [mas_script(f"s-{k}", typ, {"Info": {"Name": k, "Path": p}}) for k, typ, p in specs]
+        qlist = [mas_queue(
+            "q0",
+            {"Name": "早班", "TimeEnabled": True},
+            times=[("t0", {"Enabled": True, "Time": "09:00"})],
+            items=[(f"i{i}", {"ScriptId": f"s-{k}"}) for i, (k, _, _) in enumerate(specs)],
+        )]
+        write_mas_yaml(root, scripts=scripts, queues=qlist)
         return root
 
     AUTOMAS = automas_dir()
@@ -2672,17 +2671,17 @@ def _part_recovered_daily_only():  # noqa: C901
     e._flush_pending()
     check("没跑成进群", alarms(e), [texts.unresolved("明日方舟", "早班")])
 
-    print("\n[更新那一串后面有一次成功：属正常更新重启闭环，仅记 INFO，不推群也不进日报]")
+    print("\n[真实失败 + 后续更新重启 + 成功：重启只解释自己，不洗白前面真实失败]")
     e = build()
     handle._handle(e, rec("OK-WW", at(9, 10), failed=["日常"]))
     handle._handle(e, restart("OK-WW", at(9, 18)))
     check("前面压着的失败还是它（重启不顶替它）", e._pending[("OK-WW", "wuwa")].started, at(9, 10))
     handle._handle(e, rec("OK-WW", at(9, 28), ok=True))
     e._flush_pending()
-    check("正常更新重启闭环什么都不推", e.notifier.sent, [])
-    check("日志记为更新/中途重启后重跑成功（INFO）", LINES.said("更新/中途重启后重跑成功"))
+    check("前面有真实失败：后面有重启也直推群，不把真实失败洗白成更新重启", alarms(e), [texts.self_healed("OK-WW")])
     title, body = daily(e)
-    check("日报全绿且不塞更新重启 ↪️ 过渡行", ("全绿 ✅" in title, body.count("↪️ 鸣潮"), "不算失败" in body), (True, 0, False))
+    check("日报中性不误标全绿且不塞更新重启 ↪️ 过渡行", (title, body.count("↪️ 鸣潮"), "不算失败" in body),
+          (f"📋 {D[5:]} · 今日日报", 0, False))
     print("  …那一串后面没有成功：照样进群，报的是前面那次失败")
     e = build()
     handle._handle(e, rec("OK-WW", at(9, 10), failed=["日常"]))
@@ -2700,7 +2699,10 @@ def _part_recovered_daily_only():  # noqa: C901
     handle._handle(e, rec("OK-WW", at(9, 28), ok=True))
     e._flush_pending()
     check("后面成功了：什么都没发", e.notifier.sent, [])
+    check("日志记为更新/中途重启后重跑成功（INFO）", LINES.said("更新/中途重启后重跑成功"))
     check("放下了", dict(e._pending), {})
+    title, body = daily(e)
+    check("纯更新重启日报全绿且不塞 ↪️ 过渡行", ("全绿 ✅" in title, body.count("↪️ 鸣潮"), "不算失败" in body), (True, 0, False))
     check("日报不含 ↪️ 更新过渡行", ("↪️ 鸣潮" in daily(e)[1], "更新后重跑" in daily(e)[1]), (False, False))
     print("  …后面没有再跑：最终失败进群，写着 AUTO-MAS 记的什么")
     e = build()
@@ -2856,7 +2858,7 @@ def _part_manual_stop_backfill():
     from ark_relay.features import commands
     from ark_relay.features import handle
     from ark_relay.features import report
-    handle._screenshot_to = lambda out: False   # the real one waits up to 10 s for a Windows screenshot file
+    handle._screenshot_to = lambda out, state_dir=None: False   # the real one asks the Windows desktop agent
     from ark_relay.core import engine as eng_mod
     from ark_relay.core.config import SERVER_TZ, Config, RunRecord
     from ark_relay.core.ledger import State
@@ -3058,20 +3060,17 @@ def _part_manual_stop_not_selfheal():
 
     TMP = tmpdir()
     AUTOMAS = TMP / "AUTO-MAS"
-    (AUTOMAS / "config").mkdir(parents=True)
-    (AUTOMAS / "config" / "QueueConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
-    (AUTOMAS / "config" / "ScriptConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
+    write_mas_yaml(AUTOMAS, scripts=[], queues=[])
     HIST = TMP / "history"
     HIST.mkdir()
     os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS),
                       ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
 
-    from ark_relay.features import collect_retry
     from ark_relay.features import commands
     from ark_relay.features import handle
     from ark_relay.core import ledger as core
-    handle._screenshot_to = lambda out: False   # the real one waits up to 10 s for a Windows screenshot file
+    handle._screenshot_to = lambda out, state_dir=None: False   # the real one asks the Windows desktop agent
     from ark_relay.core import engine as eng_mod
     from ark_relay.core.config import SERVER_TZ, Config, RunRecord
     from ark_relay.core.ledger import State
@@ -3147,17 +3146,6 @@ def _part_manual_stop_not_selfheal():
     check("没进待推", dict(e._pending), {})
     check("AUTO-MAS 记的失败照报一条（2026-10-06）", [t for t, _ in e.notifier.sent], ["❌ MaaEnd 失败"])
     check("说明是停一切停掉的", all("停一切停掉" in b for _, b in e.notifier.sent), True)
-
-    print("\n[MaaEnd 被停掉：母本路线照样改回]")
-    restored = []
-    real_restore = collect_retry.restore_master
-    collect_retry.restore_master = lambda cfg: restored.append(1) or ""
-    e = build()
-    press(e, at(9, 46, 40), at(9, 47, 30))
-    e._handle(rec("2026-09-30/endfield/09-47-11", at(9, 47, 0), at(9, 47, 12),
-                  script="MaaEnd", user="endfield", ok=True))
-    check("restore_master 跑了", restored, [1])
-    collect_retry.restore_master = real_restore
 
     print("\n[回归：窗口外的成功照旧算重试后通过，立即直推群排查]")
     gates.clear()
@@ -3304,9 +3292,11 @@ def _part_notify_routing_main():
               "🗂️ 证据包已送出机器", "✅ 自动采集：补跑后全部走完",
               "🩹 OK-WW 补丁（18 条）", "🥚 开始刷声骸", "✅ 无音区结算截图：不发了"):
         check(f"只记日志：{t}", route_of(t, alert=t.startswith("⚠️")), "log")
-    # Success and acknowledgements only: a healthy patch round is log-only even when
-    # the caller sends texts.patches() with alert=True for its failure variant.
-    check("补丁全贴上（alert=True 也只记日志）", route_of("🩹 OK-WW 补丁（18 条）", alert=True), "log")
+    # alert=True is checked first: a real alarm whose title happens to start with a
+    # log-only prefix still reaches the group (callers send healthy rounds with alert=False).
+    check("补丁全贴上、不带 alert：只记日志", route_of("🩹 OK-WW 补丁（18 条）"), "log")
+    for t in ("✅ 自动采集：补跑后全部走完", "🩹 OK-WW 补丁（18 条）", "🔄 中继已更新（3 个文件）"):
+        check(f"带 alert=True 的绝不被前缀吞掉：{t}", route_of(t, alert=True), "group")
     n, log = build()
     check("只记日志的返回空（调用方不再重推）", n.send("🔄 中继已更新", "正文"), [])
     check("一个通道都没碰", log, [])
@@ -3665,6 +3655,15 @@ def _part_notify_channels():  # noqa: C901
     except RuntimeError as exc:
         check("原因里带着返回码", "40001" in str(exc), True)
 
+    print("\n[没有 code / errno 的回答也不算成功（不认识的回答不许洗成送到了）]")
+    reset(("sctapi.ftqq.com", once({"message": "something else"})))
+    try:
+        sct.send_text("标题", "正文")
+        check("必须抛异常", "没抛", "抛了")
+    except RuntimeError as exc:
+        check("原因里带着原回答", "something else" in str(exc), True)
+        check("原因里没有 key", "SCTabc" in str(exc), False)
+
     print("\n[正文换行要加倍：Server酱 按 Markdown 渲染，单换行会被吃掉，日报糊成一坨]")
     reset(("sctapi.ftqq.com", once({"code": 0})))
     sct.send_text("标" * 200, "第一行\n第二行")
@@ -3745,6 +3744,48 @@ def _part_notify_channels():  # noqa: C901
     except RuntimeError as exc:
         check("说清是 gettoken 失败", "gettoken" in str(exc) and "40001" in str(exc), True)
     check("没有硬着头皮去发", urls("message/send"), [])
+
+    print("\n[token 失效（42001 / 40014）：扔掉缓存、重取一次、重发一次]")
+    for stale_code in (42001, 40014):
+        reset(("gettoken", once(TOKEN, {"errcode": 0, "access_token": "tok-2", "expires_in": 7200})),
+              ("message/send", once({"errcode": stale_code, "errmsg": "access_token expired"}, OK)))
+        w3 = WeCom(WECOM_CFG)
+        w3.send_text("正文")
+        check(f"{stale_code}：取了两次 token", len(urls("gettoken")), 2)
+        check(f"{stale_code}：先用旧 token、重发用新 token",
+              [("access_token=tok-1" in u, "access_token=tok-2" in u) for u in urls("message/send")],
+              [(True, False), (False, True)])
+    print("\n[重取后还失效：只重发一次，抛出来、原因里没有 token]")
+    reset(("gettoken", once(TOKEN)),
+          ("message/send", once({"errcode": 42001, "errmsg": "access_token expired, hint: access_token=tok-1"})))
+    try:
+        WeCom(WECOM_CFG).send_text("正文")
+        check("必须抛异常", "没抛", "抛了")
+    except RuntimeError as exc:
+        check("原因里有 42001", "42001" in str(exc), True)
+        check("原因里没有 token", "tok-1" in str(exc), False)
+    check("message/send 只试了 2 次", len(urls("message/send")), 2)
+
+    print("\n[取 token 网络断了：抛出的原因里没有 corpsecret]")
+    reset(("gettoken", once(urllib.error.URLError("down corpsecret=sec&x"))))
+    try:
+        WeCom(WECOM_CFG).send_text("正文")
+        check("必须抛异常", "没抛", "抛了")
+    except RuntimeError as exc:
+        check("说清是 gettoken 失败", "gettoken" in str(exc), True)
+        check("密钥打了码", "sec&" in str(exc) or "=sec" in str(exc), False)
+
+    print("\n[几个线程一起发：token 只取一次（缓存有锁）]")
+    import threading as _th
+    reset(("gettoken", once(TOKEN)), ("message/send", once(OK)))
+    w4 = WeCom(WECOM_CFG)
+    workers = [_th.Thread(target=w4.send_text, args=(f"第{i}条",)) for i in range(6)]
+    for th in workers:
+        th.start()
+    for th in workers:
+        th.join()
+    check("只取了一次 token", len(urls("gettoken")), 1)
+    check("六条都发了", len(urls("message/send")), 6)
 
     # ------------------------------------------------------------ 群机器人
     print("\n[群机器人：errcode 非 0 抛出；它的字节上限比自建应用更严]")
@@ -3994,21 +4035,17 @@ def _part_maaend_chained_update_restart():
     try:
         def _mk_automas_dir() -> Path:
             root = tmpdir()
-            (root / "config").mkdir()
-            paths = {"MAA": r"D:\ark\MAA", "MaaEnd": r"D:\ark\MaaEnd", "OK-WW": r"D:\ark\okww"}
-            sc = {"instances": [{"uid": f"s-{k}"} for k in paths]}
-            for k, p in paths.items():
-                sc[f"s-{k}"] = {"Info": {"Name": k, "Path": p}}
-            qc = {"instances": [{"uid": "q0"}]}
-            qc["q0"] = {
-                "Info": {"Name": "早班", "TimeEnabled": True},
-                "SubConfigsInfo": {
-                    "TimeSet": {"instances": [{"uid": "t0"}], "t0": {"Info": {"Enabled": True, "Time": "09:00"}}},
-                    "QueueItem": {"instances": [{"uid": "i0"}], "i0": {"Info": {"ScriptId": "s-MaaEnd"}}},
-                },
-            }
-            (root / "config" / "ScriptConfig.json").write_text(json.dumps(sc), encoding="utf-8")
-            (root / "config" / "QueueConfig.json").write_text(json.dumps(qc), encoding="utf-8")
+            specs = [("MAA", "MaaConfig", r"D:\ark\MAA"),
+                     ("MaaEnd", "MaaEndConfig", r"D:\ark\MaaEnd"),
+                     ("OK-WW", "OkwwConfig", r"D:\ark\okww")]
+            scripts = [mas_script(f"s-{k}", typ, {"Info": {"Name": k, "Path": p}}) for k, typ, p in specs]
+            qlist = [mas_queue(
+                "q0",
+                {"Name": "早班", "TimeEnabled": True},
+                times=[("t0", {"Enabled": True, "Time": "09:00"})],
+                items=[("i0", {"ScriptId": "s-MaaEnd"})],
+            )]
+            write_mas_yaml(root, scripts=scripts, queues=qlist)
             mdir = root / "data" / "s-MaaEnd" / "Default" / "ConfigFile"
             mdir.mkdir(parents=True)
             (mdir / "mxu-MaaEnd.json").write_text(

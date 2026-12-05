@@ -395,8 +395,12 @@ def _part_t18_procwatch_transient_unknown_recovery():
     try:
         procwatch.GOING_DOWN_SETTLE_SECONDS = 0.01
         procwatch._SETTLE_STEP = 0.005
-        # 仅压短退避 sleep，保留 100% 真实 _start_process_watch / _ProcessWatch / _SnapshotSource 接线
-        with mock.patch.object(procwatch.time, "sleep", side_effect=lambda s: real_sleep(min(float(s), 0.01))):
+        # 仅压短退避等待上限（cycle 已改用 _stop.wait 替代裸 time.sleep），保留 100% 真实接线
+        orig_failed = procwatch._ProcessWatch._failed
+        with mock.patch.object(
+            procwatch._ProcessWatch, "_failed",
+            lambda self, failure: min(float(orig_failed(self, failure)), 0.01),
+        ):
             started = procwatch._start_process_watch(evt, alive, test_log, snapshot_fn=_flaky_snap, interval=0.01)
             check("T18: _start_process_watch 启动返回 True", started, True)
             watch = alive.get("watch")

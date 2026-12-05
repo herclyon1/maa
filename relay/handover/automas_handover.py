@@ -12,7 +12,7 @@ ark_relay, whose layout is being moved while this file is written.
 (POST http://127.0.0.1:<ARK_MAS_PORT or 36163>/api/...) and reads every value
 back; the values it replaced are saved to <state-dir>/automas-handover.json
 first, and `rollback` puts exactly those back - except, with --old-relay-gone (switch.py
-passes it once packaging/legacy.py old_relay_present() is False), the settings of steps
+always passes it: the old relay was retired 2026-10-11), the settings of steps
 13, 10a and 10b (KEPT_WITHOUT_OLD_RELAY): they were the old relay's jobs, and with no
 old relay to take them back AUTO-MAS keeps doing them. Exit code 0 = every step done
 (or already in place), 1 = a step was refused or could not be read back,
@@ -63,7 +63,9 @@ import argparse
 import json
 import os
 import re
+import sqlite3
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -135,9 +137,23 @@ def nest(path: str, value) -> dict:
 
 # ---------- where each value lives ----------
 
+_TYPE_BY_NAME = {
+    "maa": "MaaConfig",
+    "maaend": "MaaEndConfig",
+    "ok-ww": "OkwwConfig",
+    "okww": "OkwwConfig",
+}
+
+
 def script_id(name: str) -> str:
-    """The script whose Info.Name is `name` (MAA / MaaEnd / OK-WW), by name as the relay does."""
-    for sid, sc in (mas("/api/scripts/get").get("data") or {}).items():
+    """按脚本类型优先（MaaConfig/MaaEndConfig/OkwwConfig），再按 Info.Name 匹配。"""
+    data = mas("/api/scripts/get").get("data") or {}
+    want_type = _TYPE_BY_NAME.get(name.lower())
+    if want_type:
+        for sid, sc in data.items():
+            if isinstance(sc, dict) and str(sc.get("type") or "") == want_type:
+                return sid
+    for sid, sc in data.items():
         if isinstance(sc, dict) and str((sc.get("Info") or {}).get("Name") or "").lower() == name.lower():
             return sid
     raise Refused(f"no script named {name!r}")
@@ -218,13 +234,44 @@ class Target:
 
 # ---------- the steps ----------
 
-def annihilation_state(state_dir: Path) -> dict:
-    """The old relay's weekly annihilation record: done_week, restore_to (state.json)."""
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    tmp = Path(tmp_name)
     try:
-        data = json.loads((state_dir / "state.json").read_text(encoding="utf-8"))
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def annihilation_state(state_dir: Path) -> dict:
+    """优先从 state.db（SQLite 唯一真源）读 weekly.annihilation，缺库时兼容旧 state.json；损坏必显式报错。"""
+    db = state_dir / "state.db"
+    if db.is_file():
+        con = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=5)
+        try:
+            row = con.execute("SELECT value FROM kv WHERE section=? AND key=?", ("weekly", "annihilation")).fetchone()
+        finally:
+            con.close()
+        if not row:
+            return {}
+        rec = json.loads(row[0])
+        if not isinstance(rec, dict):
+            raise Refused(f"state.db weekly.annihilation 格式异常：{type(rec).__name__}")
+        return rec
+    legacy_json = state_dir / "state.json"
+    if not legacy_json.is_file():
+        return {}
+    try:
+        data = json.loads(legacy_json.read_text(encoding="utf-8"))
         rec = (data.get("weekly") or {}).get("annihilation") or {}
-    except (OSError, ValueError, AttributeError):
-        rec = {}
+    except (OSError, ValueError, AttributeError) as exc:
+        raise Refused(f"读取 {legacy_json} 失败：{type(exc).__name__}: {exc}") from exc
     return rec if isinstance(rec, dict) else {}
 
 
@@ -381,10 +428,11 @@ def plan(state_dir: Path, okww_dir: Path, with_wuwa: bool, do_apply: bool,
             planned[t.key] = want
             continue
         saved.setdefault(t.key, cur)  # the value before the first apply, never overwritten
-        _backup_path(state_dir).parent.mkdir(parents=True, exist_ok=True)
-        _backup_path(state_dir).write_text(json.dumps(
-            {"old": saved, "at": datetime.now().isoformat(timespec="seconds")},
-            ensure_ascii=False, indent=1), encoding="utf-8")
+        _atomic_write_text(
+            _backup_path(state_dir),
+            json.dumps({"old": saved, "at": datetime.now().isoformat(timespec="seconds")},
+                       ensure_ascii=False, indent=1),
+        )
         try:
             t.write(want)
             planned[t.key] = want

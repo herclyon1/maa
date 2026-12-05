@@ -12,11 +12,13 @@
   不能算失败——把它和真正的未确认项分开。
 """
 import json
-import sqlite3
+import re
+import sys
 import urllib.request
+from datetime import timedelta
 from pathlib import Path
 
-from arklog import RELAY_LOG, mtime, since
+from arklog import RELAY_LOG, mtime, server_today, since
 # 顶格 import：winrun.sh --py 按顶格 import 语句把同目录模块一起送上机（host_env.py 随之上机）
 from host_env import mas_base
 from relay_code import use_relay_code
@@ -53,20 +55,10 @@ def annihilation_check(info: dict, data: dict, week: str) -> tuple:
 
 
 def read_modes(state_dir: Path) -> dict:
-    """只读读取状态库里的 modes；未装 ark_relay 或 state.db 损坏时安全回退读取完好的 state.json。"""
-    try:
-        from ark_relay.core import statestore as _ss  # noqa: PLC0415
-        got = _ss.StateStore(state_dir, read_only=True).section("modes")
-        return got if isinstance(got, dict) else {}
-    except (ImportError, OSError, sqlite3.Error, ValueError, RuntimeError) as _db_exc:
-        fallback = state_dir / "state.json"
-        if not fallback.is_file():
-            raise _db_exc
-        _st = json.loads(fallback.read_text(encoding="utf-8"))
-        if not isinstance(_st, dict):
-            raise ValueError(f"state.json 顶层不是对象：{type(_st).__name__}") from _db_exc
-        _modes = _st.get("modes")
-        return _modes if isinstance(_modes, dict) else {}
+    """只读读取中继状态库 state.db 里的 modes（唯一真源；读不出就照实报错，不退回别的文件）。"""
+    from ark_relay.core import statestore as _ss  # noqa: PLC0415
+    got = _ss.StateStore(state_dir, read_only=True).section("modes")
+    return got if isinstance(got, dict) else {}
 
 
 def post(path, body=None):
@@ -188,8 +180,24 @@ for qid, qq in q.items():
           f"{len(items)} 个脚本，{len(t0.get('Days') or [])} 天")
 
 print("\n=== 5. 中继 ===")
-check("日志在动", True, mtime(RELAY_LOG))
-recent = since(RELAY_LOG, "00:45")
+# 「在动」按最后写入离现在多久实判（原来第一个参数写死 True，死了三周也是绿勾）。
+# 中继开着机时每趟队列、每次开机都写日志；三小时一行没写就该看一眼它还在不在。
+RELAY_LOG_FRESH_S = 3 * 3600
+try:
+    _log_age = _time.time() - Path(RELAY_LOG).stat().st_mtime
+    check("日志在动（三小时内写过）", _log_age <= RELAY_LOG_FRESH_S,
+          f"最后写入 {mtime(RELAY_LOG)}，{int(_log_age // 60)} 分钟前")
+except OSError as _exc:
+    check("日志在动（三小时内写过）", False, f"读不到 relay.log：{type(_exc).__name__}: {_exc}")
+# 今天 00:45 起的日志；00:45 之前跑就看昨天 00:45 起的（原来写死今天 00:45，凌晨跑必抛「起点还没到」崩掉）。
+# 窗口里一行没有不算崩：下面每一项按空表判，该失败的照样失败。
+_lt = _time.localtime()   # 跑在机器上 = 机器的钟；日期取 arklog.server_today()（winrun 的时间闸门）
+_from_day = server_today() if (_lt.tm_hour, _lt.tm_min) >= (0, 45) else server_today() - timedelta(days=1)
+try:
+    recent = since(RELAY_LOG, "00:45", on=_from_day, allow_empty=True)
+except (OSError, ValueError) as _exc:
+    check("读得出今天的 relay.log", False, f"{type(_exc).__name__}: {_exc}")
+    recent = []
 check("已武装明早的闹钟", any("检查点 09:00" in l for l in recent),
       "（下一个闹钟 09:02 检查点 09:00）")
 # AUTO-MAS 更新包下不完是**设计内**的：600 秒放弃、留到下次开机装，
@@ -202,9 +210,10 @@ check("预更新除 AUTO-MAS 下载超时外没有别的未确认项",
 check("AUTO-MAS 预更新有明确结论（装了 / 无需更新 / 干净放弃）",
       any(("留到下次开机再装" in l or "无需更新" in l or "已更新" in l)
           and "AUTO-MAS" in l for l in recent))
-# Every ERROR the relay writes is a fault by definition - list them, do not let them hide.
-errors = [l for l in recent if " ERROR " in l[:40]]
-check("今天 relay.log 没有 ERROR 行", not errors,
+# Every ERROR / CRITICAL the relay writes is a fault by definition, and so is a traceback that
+# escaped without one - list them, do not let them hide.
+errors = [l for l in recent if re.search(r" (ERROR|CRITICAL) ", l[:40]) or l.startswith("Traceback")]
+check("今天 relay.log 没有 ERROR / CRITICAL / Traceback 行", not errors,
       "；".join(x.rstrip()[:90] for x in errors[:5]) or "无")
 # Since v5.5.0-beta.6 AUTO-MAS needs 20-25 s of bootstrap before its API opens;
 # the relay now waits for it. A boot where it still had to be killed and
@@ -241,3 +250,5 @@ except Exception as _exc:  # noqa: BLE001
     check("读得到测试窗口文件", False, f"{type(_exc).__name__}: {_exc}")
 
 print(f"\n{'=' * 46}\n通过 {len(OK)} 项" + (f"，失败 {len(BAD)} 项：{BAD}" if BAD else "，全部通过"))
+# 有失败就以 1 退出（原来打印完「失败 N 项」照样回 0，调用方当成体检通过）
+sys.exit(1 if BAD else 0)

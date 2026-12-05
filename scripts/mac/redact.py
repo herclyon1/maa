@@ -36,16 +36,29 @@ SECRET_KEY_ALLOW = (
 )
 
 
+# A PIN (the phone's ARK_PHONE_PIN, "pin", "pinCode", "lockPin") is matched as its own word, not as a
+# substring: "pin" sits inside "mapping", "shipping", "typing" and "ping", which are not secrets.
+_PIN_KEY = re.compile(r"(?:^|[^A-Za-z0-9])(?:pin|PIN|Pin)(?![a-z]|G)|[a-z0-9]Pin(?![a-z])")
+
+
 def is_secret_key(key: str) -> bool:
     k = key.lower()
     if any(a in k for a in SECRET_KEY_ALLOW):
         return False
-    return any(h in k for h in SECRET_KEY_HINTS)
+    return (any(h in k for h in SECRET_KEY_HINTS) or "pincode" in k or "passcode" in k
+            or bool(_PIN_KEY.search(key)))
+
+
+def _secret_value(v) -> bool:
+    """A value worth masking: a non-empty string, or a number (a PIN or numeric token is an int in JSON)."""
+    if isinstance(v, bool):
+        return False
+    return (isinstance(v, str) and bool(v)) or isinstance(v, (int, float))
 
 
 def walk(obj):
     if isinstance(obj, dict):
-        return {k: (MASK if (is_secret_key(str(k)) and isinstance(v, str) and v)
+        return {k: (MASK if (is_secret_key(str(k)) and _secret_value(v))
                     else walk(v))
                 for k, v in obj.items()}
     if isinstance(obj, list):
@@ -55,7 +68,7 @@ def walk(obj):
 
 # For plain text: KEY=value, KEY: value, "KEY": "value", --key=value
 _TEXT = re.compile(
-    r'(?i)([\'"]?[\w.\-]*(?:' + "|".join(SECRET_KEY_HINTS) + r')[\w.\-]*[\'"]?'
+    r'(?i)([\'"]?[\w.\-]*(?:' + "|".join((*SECRET_KEY_HINTS, "pin", "passcode")) + r')[\w.\-]*[\'"]?'
     r'\s*[:=]\s*)([\'"]?)([^\s,;\'"}\]]{4,})(\2)')
 
 

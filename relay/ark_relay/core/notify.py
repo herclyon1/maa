@@ -53,6 +53,23 @@ _rng = random.Random()  # module-level so a test can make the jitter determinist
 _BUSY_CODE = -1
 
 
+# 企业微信 access_token invalid / expired: drop the cached token, fetch a new one and resend once
+# (https://developer.work.weixin.qq.com/document/path/90313).
+_TOKEN_STALE = frozenset({40014, 42001})
+# Secrets that ride in a URL's query (corpsecret, access_token, the robot's key): masked in any
+# text that may reach a log line or a push.
+_URL_SECRET = re.compile(r"((?:corpsecret|access_token|key)=)[^&\s'\"]+")
+
+
+def _redact(text: object, *secrets: str) -> str:
+    """`text` with URL query secrets and each of `secrets` (a Server酱 key in a URL path) masked."""
+    out = _URL_SECRET.sub(r"\1***", str(text))
+    for secret in secrets:
+        if secret:
+            out = out.replace(secret, "***")
+    return out
+
+
 def _backoff(attempt: int) -> float:
     """Full-jitter delay before retry `attempt` (0-based)."""
     return _rng.uniform(0.0, min(_BACKOFF_CAP, _BACKOFF_BASE * (2 ** attempt)))
@@ -129,26 +146,35 @@ class WeCom:
         self.cfg = cfg
         self._token = ""
         self._token_expires = 0.0
+        self._lock = threading.Lock()   # the token cache is shared by every thread that pushes
 
     @property
     def enabled(self) -> bool:
         return bool(self.cfg.wecom_corpid and self.cfg.wecom_secret)
 
-    def _access_token(self) -> str:
-        if self._token and time.time() < self._token_expires:
+    def _access_token(self, stale: str = "") -> str:
+        """The cached token, fetched again when it is past its time or equals `stale` (the one
+        企业微信 just refused with 40014/42001; another thread may already have replaced it)."""
+        with self._lock:
+            if stale and self._token == stale:
+                self._token = ""
+            if self._token and time.time() < self._token_expires:
+                return self._token
+            url = (
+                "https://qyapi.weixin.qq.com/cgi-bin/gettoken"
+                f"?corpid={self.cfg.wecom_corpid}&corpsecret={self.cfg.wecom_secret}"
+            )
+            try:
+                data = _post(urllib.request.Request(url))     # GET (no body), with _post's retries
+            except Exception as exc:  # noqa: BLE001 - re-raised with the secret masked
+                raise RuntimeError(_redact(f"gettoken 失败: {exc}", self.cfg.wecom_secret)) from None
+            if data.get("errcode") != 0:
+                raise RuntimeError(_redact(f"gettoken 失败: {data.get('errcode')} {data.get('errmsg')}",
+                                           self.cfg.wecom_secret))
+            self._token = data["access_token"]
+            # Tokens last 7200s; refresh a little early.
+            self._token_expires = time.time() + int(data.get("expires_in", 7200)) - 300
             return self._token
-        url = (
-            "https://qyapi.weixin.qq.com/cgi-bin/gettoken"
-            f"?corpid={self.cfg.wecom_corpid}&corpsecret={self.cfg.wecom_secret}"
-        )
-        with urllib.request.urlopen(url, timeout=_TIMEOUT) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        if data.get("errcode") != 0:
-            raise RuntimeError(f"gettoken 失败: {data.get('errcode')} {data.get('errmsg')}")
-        self._token = data["access_token"]
-        # Tokens last 7200s; refresh a little early.
-        self._token_expires = time.time() + int(data.get("expires_in", 7200)) - 300
-        return self._token
 
     # 企业微信 text messages are capped at 2048 BYTES (not characters) and the API
     # truncates silently past that, so long text is split on line boundaries.
@@ -197,19 +223,32 @@ class WeCom:
         return [f"（{i}/{total}）\n{p}" for i, p in enumerate(parts, 1)]
 
     def _message(self, msgtype: str, content: dict, failed: str) -> None:
-        """POST one message/send call; raise RuntimeError("<failed>: errcode errmsg") on refusal."""
-        url = (
-            "https://qyapi.weixin.qq.com/cgi-bin/message/send"
-            f"?access_token={self._access_token()}"
-        )
-        r = _post_json(url, {
+        """POST one message/send call; raise RuntimeError("<failed>: errcode errmsg") on refusal.
+
+        A token 企业微信 calls invalid or expired (40014/42001) is fetched again and the message
+        sent once more; secrets in the URL never reach the error text."""
+        payload = {
             "touser": self.cfg.wecom_touser,
             "msgtype": msgtype,
             "agentid": int(self.cfg.wecom_agentid),
             msgtype: content,
-        })
-        if r.get("errcode") != 0:
-            raise RuntimeError(f"{failed}: {r.get('errcode')} {r.get('errmsg')}")
+        }
+        stale = ""
+        for attempt in range(2):
+            token = self._access_token(stale)
+            try:
+                r = _post_json("https://qyapi.weixin.qq.com/cgi-bin/message/send"
+                               f"?access_token={token}", payload)
+            except Exception as exc:  # noqa: BLE001 - re-raised with the token masked
+                raise RuntimeError(_redact(f"{failed}: {exc}", token)) from None
+            code = r.get("errcode")
+            if code == 0:
+                return
+            if code in _TOKEN_STALE and attempt == 0:
+                log.info("企业微信 access_token 失效（%s），重取后重发一次", code)
+                stale = token
+                continue
+            raise RuntimeError(_redact(f"{failed}: {code} {r.get('errmsg')}", token))
 
     def _send_one(self, text: str) -> None:
         self._message("text", {"content": text}, "企业微信发送失败")
@@ -297,7 +336,9 @@ class WeComBot:
                 break
             kept.append(line)
             size += n
-        log.warning("群机器人：一条消息 %d 字节、要切成 %d 段，只发前 %d 段：%s",
+        # INFO: the message itself says it was cut; a WARNING here would push one more group
+        # alarm (errwatch) for every long message.
+        log.info("群机器人：一条消息 %d 字节、要切成 %d 段，只发前 %d 段：%s",
                     len(text.encode("utf-8")), len(WeCom._split(text, cls._LIMIT)), cls.MAX_PARTS,
                     text.split("\n", 1)[0][:80])
         return "\n".join(kept) + "\n（中间还有很长一段没发，免得刷屏）" + "".join("\n" + ln for ln in tail) \
@@ -309,8 +350,8 @@ class WeComBot:
                 "msgtype": "text", "text": {"content": part},
             })
             if data.get("errcode") != 0:
-                raise RuntimeError(
-                    f"群机器人发送失败: {data.get('errcode')} {data.get('errmsg')}")
+                raise RuntimeError(_redact(
+                    f"群机器人发送失败: {data.get('errcode')} {data.get('errmsg')}"))
 
     def send_image(self, path: Path) -> None:
         """A group robot image message: base64 + md5; official cap 2MB, jpg/png."""
@@ -323,8 +364,8 @@ class WeComBot:
                       "md5": hashlib.md5(raw).hexdigest()},
         })
         if data.get("errcode") != 0:
-            raise RuntimeError(
-                f"群机器人发图失败: {data.get('errcode')} {data.get('errmsg')}")
+            raise RuntimeError(_redact(
+                f"群机器人发图失败: {data.get('errcode')} {data.get('errmsg')}"))
 
 
 class ServerChan:
@@ -364,10 +405,10 @@ class ServerChan:
             try:
                 r = _post_form(url, payload)
             except Exception as exc:  # noqa: BLE001 - try the next endpoint
-                errors.append(f"{url.split('/')[2]}: {exc}")
+                errors.append(_redact(f"{url.split('/')[2]}: {exc}", self.key))
                 continue
             code = r.get("code", r.get("errno"))
-            if code in (0, None):
+            if code == 0:
                 # A 0 here only means accepted, NOT delivered: if the account's
                 # message channel is misconfigured it silently goes nowhere.
                 if errors:
@@ -375,7 +416,7 @@ class ServerChan:
                     log.warning("Server酱 前面的地址没送到（%s），换 %s 送到了", "；".join(errors),
                                 url.split("/")[2])
                 return
-            errors.append(f"{url.split('/')[2]}: {r}")
+            errors.append(_redact(f"{url.split('/')[2]}: {r}", self.key))
         raise RuntimeError("Server酱 发送失败 -> " + "；".join(errors))
 
 
@@ -397,7 +438,8 @@ _INFO_ORDER = ("Server酱",)
 _ORDERS = {"group": _GROUP_ORDER, "daily": _DAILY_ORDER, "info": _INFO_ORDER}
 
 # Titles already shown by the daily report or the phone page are logged, not
-# pushed, and count as delivered. docs/NOTIFICATIONS.md has the reason for each;
+# pushed, and count as delivered - unless the caller says alert=True (route_of
+# checks that first). docs/NOTIFICATIONS.md has the reason for each;
 # test_notify_routing.py pins it.
 _LOG_ONLY_PREFIXES = (
     "🔄 中继已更新",            # every deploy; the phone page shows the version
@@ -427,10 +469,10 @@ def route_of(title: str, *, alert: bool = False, daily: bool = False) -> str:
     """'group' | 'daily' | 'info' | 'log' for a title. Pure, so the doc table can be checked against it."""
     if daily:
         return "daily"
+    if alert:            # a real alarm is never swallowed by a log-only prefix
+        return "group"
     if title.startswith(_LOG_ONLY_PREFIXES):
         return "log"
-    if alert:
-        return "group"
     return "info"
 
 

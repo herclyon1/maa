@@ -20,8 +20,8 @@ Every option name, case and default comes from MaaEnd's own definitions
 (tasks/AutoEssence/AutoEssence.json, Location/ChooseLocation.json, Target/Target.json,
 v2.33.0-rc.1); a definition that is not there refuses the change. A write happens only
 when no AUTO-MAS task runs and no make-up or collect retry has a temporary change in the
-master; the whole file is read, changed, backed up beside itself
-(mxu-MaaEnd.json.bak-essence-<what>-<time>), written atomically and read back whole.
+master; the whole file is read, changed, backed up (config.backup_file, tag
+essence-<what>), written atomically and read back whole.
 """
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from ark_relay.core import notify, texts
-from ark_relay.core.config import SERVER_TZ, atomic_write_text, quarantine_corrupt_file, read_json_loud
+from ark_relay.core.config import SERVER_TZ, atomic_write_text, backup_file, quarantine_corrupt_file, read_json_loud
 
 log = logging.getLogger("ark.essence")
 
@@ -228,15 +228,15 @@ def restore_broken(state_dir) -> bool:
 
 
 def _busy_common(cfg, scripts_running, *, check_own_narrow: bool) -> str:
-    from ark_relay.features import collect_retry, makeup  # noqa: PLC0415
+    from ark_relay.features import makeup  # noqa: PLC0415
     if scripts_running():
         return "AUTO-MAS 还有任务在跑"
     sd = getattr(cfg, "state_dir", None)
     if sd is not None:
         if "MaaEnd" in makeup.in_flight(sd):
             return "终末地补跑还没跑完"
-        if makeup._narrow_file(sd).exists() or collect_retry._narrow_file(sd).exists():
-            return "补跑或采集重试临时改过的母本还没改回"
+        if makeup._narrow_file(sd).exists():
+            return "补跑临时改过的母本还没改回"
         if check_own_narrow and _narrow_file(sd).exists():
             return "基质刷垫子补刷临时改过的母本还没改回"
     return ""
@@ -258,15 +258,15 @@ def _ess_options_snapshot(doc: dict) -> list[dict]:
 def narrow_for_filler(cfg, run_id: str, now: datetime) -> "tuple[bool, str]":
     """临时把 MaaEnd 母本收紧成只勾 AutoEssence（保留各任务原有参数与顺序），并保存完整备份。"""
     from ark_relay.core import mastercfg  # noqa: PLC0415
-    from ark_relay.features import collect_retry, makeup  # noqa: PLC0415
+    from ark_relay.features import makeup  # noqa: PLC0415
 
     sd = getattr(cfg, "state_dir", None)
     if not sd:
         return False, "没有状态目录"
     if restore_broken(sd) or makeup.restore_broken(sd):
         return False, "上次临时改过的母本还没改回，先不动"
-    if makeup._narrow_file(sd).exists() or collect_retry._narrow_file(sd).exists():
-        return False, "补跑或采集重试正在临时改动母本"
+    if makeup._narrow_file(sd).exists():
+        return False, "补跑正在临时改动母本"
     f = makeup._master_file(cfg)
     if f is None:
         return False, "找不到终末地的母本"
@@ -305,7 +305,11 @@ def narrow_for_filler(cfg, run_id: str, now: datetime) -> "tuple[bool, str]":
     )
     if not flags_ok or mode(back) != RANDOM or _ess_options_snapshot(back) != ess_opts0:
         log.warning("基质刷垫子补刷：单跑设置写完后核对不对，改回原样")
-        restore(cfg)
+        _, r_err = try_restore(cfg)
+        if r_err:
+            log.debug("基质刷垫子补刷：核对失败后把终末地母本改回原样也没成（%s）", r_err)
+            log.warning("基质刷垫子补刷：核对失败后把终末地母本改回原样也没成")
+            return False, f"单跑基质刷取后读出来不对，且改回原样失败（{r_err}）"
         return False, "单跑基质刷取后读出来不对，已改回原样"
     return True, ""
 
@@ -316,105 +320,22 @@ def restore(cfg, notifier=None) -> str:
 
 def try_restore(cfg, notifier=None) -> "tuple[str, str]":
     """把临时改为只跑基质刷取的 MaaEnd 母本改回原样；永不向外抛异常。"""
-    try:
-        return _try_restore(cfg, notifier)
-    except Exception:
-        log.debug("essence try_restore failed", exc_info=True)
-        return "", "母本改回时读写没成功"
-
-
-def _restore_from_backup(cfg, f: Path, nf: Path, bf: Path, notifier) -> "tuple[str, str]":
-    try:
-        text = bf.read_text(encoding="utf-8")
-        json.loads(text)
-    except (OSError, ValueError):
-        _restore_failed(cfg, f, nf, notifier)
-        return "", "临时改动的记录和完整备份都读不出来，母本没法自动改回"
-    try:
-        atomic_write_text(f, text)
-        same = f.read_text(encoding="utf-8") == text
-    except OSError:
-        return "", "母本用完整备份改回时写不进去"
-    if not same:
-        return "", "母本用完整备份改回后读出来不一样"
-    nf.unlink()
-    bf.unlink(missing_ok=True)
-    log.warning("基质刷垫子补刷：临时改动的记录读不出来，母本已用完整备份改回")
-    return "母本里的终末地任务已用完整备份改回原样", ""
-
-
-def _restore_failed(cfg, f: Path, nf: Path, notifier) -> None:
-    bfile = _broken_file(cfg.state_dir)
-    stamp, _corrupt = read_json_loud(bfile, what="基质补刷恢复失败记录", logger=log, expect_type=dict)
-    if not isinstance(stamp, dict):
-        stamp = {
-            "at": datetime.now(tz=SERVER_TZ).isoformat(),
-            "alerted": False,
-            "master": str(f),
-            "narrow": str(nf),
-        }
-        log.warning("基质刷垫子补刷：终末地母本临时改过，记录和备份都读不出来，没法自动改回")
-    if not stamp.get("alerted") and notifier is not None:
-        errs = notifier.send(
-            texts.ESSENCE_FOLLOWUP_RESTORE_FAILED,
-            texts.makeup_restore_failed_body(str(f), str(nf)),
-            alert=True,
-        )
-        stamp["alerted"] = not errs
-    try:
-        bfile.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(bfile, json.dumps(stamp, ensure_ascii=False))
-    except OSError:
-        log.warning("基质刷垫子补刷：没能记下母本恢复失败标记", exc_info=True)
-
-
-def _try_restore(cfg, notifier) -> "tuple[str, str]":
     from ark_relay.features import makeup  # noqa: PLC0415
 
     sd = getattr(cfg, "state_dir", None)
     if not sd:
         return "", ""
-    nf, bf = _narrow_file(sd), _backup_file(sd)
-    if not nf.exists():
-        for stale in (bf, _broken_file(sd)):
-            stale.unlink(missing_ok=True)
-        return "", ""
-    f = makeup._master_file(cfg)
-    if f is None:
-        return "", "找不到终末地的母本"
-    saved, _corrupt = read_json_loud(nf, what="基质补刷临时改动记录", logger=log, expect_type=dict)
-    if not makeup._saved_ok(saved):
-        return _restore_from_backup(cfg, f, nf, bf, notifier)
-    try:
-        doc = json.loads(f.read_text(encoding="utf-8"))
-        for inst, s in zip(doc.get("instances") or [], saved["instances"], strict=False):
-            tasks = inst.get("tasks") or []
-            rank = {k: n for n, k in enumerate(s["order"])}
-            pairs = sorted(zip(makeup._keys(tasks), tasks, strict=True), key=lambda kt: rank.get(kt[0], len(rank)))
-            for k, t in pairs:
-                if not isinstance(old := s["flags"].get(k), dict):
-                    continue
-                for fk in makeup._FLAG_KEYS:
-                    if fk in old:
-                        t[fk] = old[fk]
-                    else:
-                        t.pop(fk, None)
-            if "tasks" in inst:
-                inst["tasks"] = [t for _, t in pairs]
-        atomic_write_text(f, json.dumps(doc, ensure_ascii=False, indent=2))
-        back = json.loads(f.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError, AttributeError):
-        log.debug("essence restore master read/write failed", exc_info=True)
-        return "", "母本改回时读写不成"
-    got = makeup._snapshot(back)
-    for i, s in enumerate(saved["instances"][:len(got)]):
-        g = got[i]
-        if (any(g["flags"].get(k) != v for k, v in s["flags"].items() if k in g["flags"])
-                or [k for k in g["order"] if k in s["flags"]] != [k for k in s["order"] if k in s["flags"]]):
-            return "", "母本改回后读出来和原样不一样"
-    nf.unlink()
-    bf.unlink(missing_ok=True)
-    return f"母本里的终末地任务已改回原样（{saved.get('run_id', '')} 切刷垫子补刷时临时改过）", ""
+    return makeup.restore_narrowed_master(
+        cfg,
+        narrow_file=_narrow_file(sd),
+        backup_file=_backup_file(sd),
+        broken_file=_broken_file(sd),
+        alert_title=texts.ESSENCE_FOLLOWUP_RESTORE_FAILED,
+        label="基质刷垫子补刷",
+        ok_suffix="切刷垫子补刷时临时改过",
+        notifier=notifier,
+        logger=log,
+    )
 
 
 def _read_followup(state_dir, day: str) -> dict:
@@ -576,8 +497,7 @@ def apply(cfg, change, tag: str, *args) -> Result:
         res.changed = False
         res.note = res.note or "母本本来就是这样，没有改动"
         return res
-    bak = f.with_name(f"{f.name}.bak-essence-{tag}-{datetime.now(tz=SERVER_TZ).strftime('%Y%m%d-%H%M%S')}")
-    bak.write_bytes(raw)
+    bak = backup_file(f, f"essence-{tag}")
     atomic_write_text(f, json.dumps(doc, ensure_ascii=False, indent=2))
     try:
         back = json.loads(f.read_text(encoding="utf-8"))
@@ -641,9 +561,12 @@ def on_record(eng, rec, day: str) -> None:
                     finished_at=finished.astimezone(SERVER_TZ).isoformat(),
                 )
                 _write_followup(sd, d, fup)
-            back = restore(cfg, getattr(eng, "notifier", None))
+            back, r_err = try_restore(cfg, getattr(eng, "notifier", None))
             if back:
                 log.info("🔁 %s", back)
+            elif r_err:
+                log.debug("基质刷垫子补刷：这一趟跑完后把终末地母本改回原样失败（%s）", r_err)
+                log.warning("基质刷垫子补刷：这一趟跑完后把终末地母本改回原样失败")
             log.info("基质刷垫子补刷：这一趟的记录到了（%s）", rec.run_id)
             break
     if rec.script != "MaaEnd" or not raw.get("maaend_essence_met") or raw.get("manual_stop"):

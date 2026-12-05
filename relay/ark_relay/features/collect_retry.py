@@ -38,6 +38,7 @@ power-off waits for it.
 """
 from __future__ import annotations
 
+import contextvars
 import gzip
 import json
 import logging
@@ -55,6 +56,9 @@ from ark_relay.core import winproc
 log = logging.getLogger("ark.collect_retry")
 
 MXU = "http://127.0.0.1:12701/api"
+_MXU_BASE: contextvars.ContextVar[str] = contextvars.ContextVar("ark_collect_retry_mxu_base", default="")
+_STAMP_ERR_SAID: set[tuple[str, str]] = set()
+_MAX_UNREADABLE_BACKUPS = 5
 ENTRY = "AutoCollectSchedule"
 _ROUTE_KEY = re.compile(r"^(AutoCollect(?:Common)?Route\d+)(Start|Dispatch)$")
 _FAILED_LINE = re.compile(r"^\[[^\]]+\]\s*(.+?采集失败)\s*$")
@@ -312,58 +316,21 @@ def node_lines(maafw_log: str, routes: list[str], since: str) -> dict[str, str]:
 
 # --------------------------------------------------------- recurrence store
 
-# Route lists narrowed by older relay versions: those versions cut the master's
-# gathering route lists down to the failed routes and saved the originals in
-# state/collect-retry/narrow.json. No current code narrows them; restore_master
-# puts a leftover save back (called when a record lands, from the shutdown
-# decision via maybe_run, at boot, and from the live watch on an attempt's start).
-_ROUTE_OPT = re.compile(r"^AutoCollect.*Routes$")
 
-
-def _narrow_file(state_dir) -> Path:
-    return Path(state_dir) / "collect-retry" / "narrow.json"
-
-
-def _route_lists(doc: dict) -> "tuple[dict | None, dict[str, list[str]]]":
-    from ark_relay.core import mastercfg  # noqa: PLC0415
-    task = mastercfg._maaend_task(doc, ENTRY.replace("Schedule", ""))
-    if task is None:
-        return None, {}
-    ov = task.get("optionValues") or {}
-    lists = {k: list(v.get("caseNames") or []) for k, v in ov.items()
-             if isinstance(v, dict) and v.get("type") == "checkbox" and _ROUTE_OPT.match(k)}
-    return task, lists
-
-
-def restore_master(cfg) -> str:
-    """Put the saved route lists back. '' when there is nothing to restore."""
-    from ark_relay.core import mastercfg  # noqa: PLC0415
-    from ark_relay.core.config import atomic_write_text  # noqa: PLC0415
-    nf = _narrow_file(cfg.state_dir)
-    if not nf.exists():
-        return ""
+def _prune_unreadable_backups(parent: Path) -> None:
+    """只保留最近 _MAX_UNREADABLE_BACKUPS 份 failures.unreadable-*.json，防止磁盘堆积。"""
     try:
-        saved = json.loads(nf.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        log.exception("收窄记录读不出来，母本路线没法自动改回")
-        return ""
-    f = mastercfg.maaend_master(cfg.automas_dir) if cfg.automas_dir else None
-    if not f or not f.is_file():
-        return ""
-    doc = json.loads(f.read_text(encoding="utf-8"))
-    task, _ = _route_lists(doc)
-    if task is None:
-        return ""
-    for k, v in (saved.get("lists") or {}).items():
-        task.setdefault("optionValues", {}).setdefault(k, {"type": "checkbox"})["caseNames"] = list(v)
-    atomic_write_text(f, json.dumps(doc, ensure_ascii=False, indent=2))
-    _, after = _route_lists(json.loads(f.read_text(encoding="utf-8")))
-    if {k: after.get(k) for k in saved.get("lists") or {}} != saved.get("lists"):
-        log.error("母本路线改回后回读不对：%s", after)
-        return ""
-    nf.unlink()
-    total = sum(len(v) for v in (saved.get("lists") or {}).values())
-    return f"母本里的采集路线已改回原来的 {total} 条（{saved.get('run_id', '')} 那趟之后临时改过）"
+        items = sorted(parent.glob("failures.unreadable-*.json"), key=lambda p: p.name)
+    except OSError:
+        log.debug("自动采集补跑：扫描 failures.unreadable-*.json 失败（%s）", parent, exc_info=True)
+        log.warning("自动采集补跑：扫描旧损坏备份失败", exc_info=True)
+        return
+    for old in items[:-_MAX_UNREADABLE_BACKUPS]:
+        try:
+            old.unlink(missing_ok=True)
+        except OSError:
+            log.debug("自动采集补跑：清理旧损坏备份 %s 失败", old.name, exc_info=True)
+            log.warning("自动采集补跑：清理旧损坏备份失败", exc_info=True)
 
 
 def record_failures(store: Path, day: str, routes: list[str]) -> dict[str, list[str]]:
@@ -380,6 +347,7 @@ def record_failures(store: Path, day: str, routes: list[str]) -> dict[str, list[
             aside = store.with_name(f"failures.unreadable-{datetime.now(tz=SERVER_TZ):%Y%m%d-%H%M%S}.json")
             try:
                 shutil.copy2(store, aside)
+                _prune_unreadable_backups(store.parent)
                 kept = f"原文件另存为 {aside.name}"
             except OSError as copy_exc:
                 kept = f"原文件另存也没成（{copy_exc}）"
@@ -402,7 +370,10 @@ def clear_failures(store: Path, routes: list[str]) -> None:
         return
     try:
         data = json.loads(store.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(f"not dict: {type(data).__name__}")
     except (OSError, ValueError):
+        log.warning("自动采集补跑：读取 %s 失败，本次走通的路线未能清除连败记录", store, exc_info=True)
         return
     for rid in routes:
         data.pop(rid, None)
@@ -433,7 +404,11 @@ def mxu_port(maaend_dir: Path, default: int = 12701) -> int:
     p = maaend_dir / "debug" / "mxu-tauri.log"
     try:
         lines = p.read_text(encoding="utf-8", errors="replace").splitlines()[-400:]
+    except FileNotFoundError:
+        return default
     except OSError:
+        log.debug("自动采集补跑：读取 %s 探测 MXU 端口失败，暂用默认端口 %d", p, default, exc_info=True)
+        log.warning("自动采集补跑：读取 MXU 日志探测端口失败，暂用默认端口 %d", default, exc_info=True)
         return default
     port = default
     for line in lines:
@@ -443,8 +418,9 @@ def mxu_port(maaend_dir: Path, default: int = 12701) -> int:
 
 
 def api(path: str, body: dict | None = None, timeout: int = 30):
+    base = _MXU_BASE.get() or MXU
     data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(MXU + path, data=data,
+    req = urllib.request.Request(base + path, data=data,
                                  headers={"Content-Type": "application/json"} if data else {},
                                  method="POST" if data is not None else "GET")
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -455,12 +431,12 @@ def api(path: str, body: dict | None = None, timeout: int = 30):
 _TASKLIST_TIMEOUT_S = 30
 
 
-def _running(names: tuple[str, ...]) -> set[str]:
-    """查询指定程序当前是否在跑（底层走 winproc.any_running，读不到时记纯中文告警并返回空集）。"""
+def _running(names: tuple[str, ...]) -> "set[str] | None":
+    """查询指定程序当前是否在跑（底层走 winproc.any_running；读不到返回 None 保守拒启，绝不按没在跑双开）。"""
     state, matched = winproc.any_running(names)
     if state is winproc.ProcState.UNKNOWN:
-        log.warning("自动采集补跑：查程序列表超过 %d 秒没返回或没能运行，按没在跑处理", _TASKLIST_TIMEOUT_S)
-        return set()
+        log.warning("自动采集补跑：查程序列表超过 %d 秒没返回或读不到，拒绝猜测是否在跑", _TASKLIST_TIMEOUT_S)
+        return None
     return matched
 
 
@@ -476,14 +452,17 @@ def _kill(name: str) -> None:
 
 def _game_exe(maaend_dir: Path) -> Path | None:
     """The game path MXU itself has saved (`savedDevice.connectedProgramPath`), never a guess."""
+    cfg_file = maaend_dir / "config" / "mxu-MaaEnd.json"
     try:
-        doc = json.loads((maaend_dir / "config" / "mxu-MaaEnd.json").read_text(encoding="utf-8"))
+        doc = json.loads(cfg_file.read_text(encoding="utf-8"))
         for inst in doc.get("instances") or []:
             p = (inst.get("savedDevice") or {}).get("connectedProgramPath")
             if p:
                 return Path(p)
-    except (OSError, ValueError):
+    except FileNotFoundError:
         pass
+    except (OSError, ValueError):
+        log.warning("自动采集补跑：读取 %s 获取游戏路径失败", cfg_file, exc_info=True)
     return None
 
 
@@ -504,18 +483,28 @@ def _latest_logged_override(debug: Path) -> list[dict] | None:
     try:
         candidates = list(debug.glob("20??-??-??-*.log"))
     except OSError:
+        log.debug("自动采集补跑：扫描 MXU 日志目录 %s 失败", debug, exc_info=True)
+        log.warning("自动采集补跑：扫描 MXU 日志目录失败", exc_info=True)
         return None
     dated: list[tuple[float, Path]] = []
     for p in candidates:
         try:
             dated.append((p.stat().st_mtime, p))
+        except FileNotFoundError:
+            continue
         except OSError:
+            log.debug("自动采集补跑：读取 MXU 日志时间失败（%s）", p, exc_info=True)
+            log.warning("自动采集补跑：读取 MXU 日志时间失败", exc_info=True)
             continue
     dated.sort()
     for _, p in reversed(dated):
         try:
             text = p.read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            continue
         except OSError:
+            log.debug("自动采集补跑：读取 MXU 日志失败（%s）", p, exc_info=True)
+            log.warning("自动采集补跑：读取 MXU 日志内容失败", exc_info=True)
             continue
         if parts := logged_override(text):
             return parts
@@ -573,19 +562,37 @@ def _bring_up_and_run(maaend_dir: Path, routes: list[str], override: dict, *, sp
                       evidence: "dict | None", state_dir=None, again=None) -> tuple[dict[str, bool | None], str]:
     """`again(routes)` builds the override of the second round (run_retry); None: one round."""
     debug = maaend_dir / "debug"
-    global MXU  # noqa: PLW0603 - the port is discovered per launch
-    running = "MaaEnd.exe" in _running(("MaaEnd.exe",))
+    token = _MXU_BASE.set(f"http://127.0.0.1:{mxu_port(maaend_dir)}/api")
+    try:
+        return _bring_up_and_run_inner(
+            maaend_dir, debug, routes, override,
+            spawn=spawn, timeout=timeout, evidence=evidence, state_dir=state_dir, again=again,
+        )
+    finally:
+        _MXU_BASE.reset(token)
+
+
+def _bring_up_and_run_inner(maaend_dir: Path, debug: Path, routes: list[str], override: dict, *, spawn,
+                            timeout: int, evidence: "dict | None", state_dir=None,
+                            again=None) -> tuple[dict[str, bool | None], str]:
+    procs = _running(("MaaEnd.exe",))
+    if procs is None:
+        return {r: None for r in routes}, "读不到正在运行的程序列表，不敢启动 MaaEnd，这次不补跑"
+    running = "MaaEnd.exe" in procs
     if running:
-        MXU = f"http://127.0.0.1:{mxu_port(maaend_dir)}/api"
+        _MXU_BASE.set(f"http://127.0.0.1:{mxu_port(maaend_dir)}/api")
         if not _wait(lambda: api("/maa/state", timeout=5) is not None, 10, step=2):
             # Running but deaf: a leftover instance whose port is gone. Start over.
             _kill("MaaEnd.exe")
             time.sleep(3)
-            running = "MaaEnd.exe" in _running(("MaaEnd.exe",))
+            procs_after = _running(("MaaEnd.exe",))
+            if procs_after is None:
+                return {r: None for r in routes}, "杀掉无响应的 MaaEnd 后读不到程序列表，不敢重开，这次不补跑"
+            running = "MaaEnd.exe" in procs_after
     if not running:
         spawn(maaend_dir / "MaaEnd.exe", maaend_dir, ())
         time.sleep(8)
-    MXU = f"http://127.0.0.1:{mxu_port(maaend_dir)}/api"
+    _MXU_BASE.set(f"http://127.0.0.1:{mxu_port(maaend_dir)}/api")
     if not _wait(lambda: api("/maa/state", timeout=5) is not None, 60):
         return {r: None for r in routes}, "MaaEnd 起来 60 秒了还不响应"
     if state_dir is None:
@@ -626,7 +633,13 @@ def _bring_up_and_run(maaend_dir: Path, routes: list[str], override: dict, *, sp
         return {r: None for r in routes}, _not_restored("控制器没连上游戏窗口", "控制器没连上", evidence)
     if not _state().get("resource_loaded"):
         api(f"/maa/instances/{inst}/resource/load", {"paths": [str(maaend_dir / "resource")]}, timeout=120)
-        _wait(lambda: _state().get("resource_loaded"), 120)
+        if not _wait(lambda: _state().get("resource_loaded"), 120):
+            closed = _close_game(inst, restore, _state, maaend_dir)
+            _stop_agents(inst)
+            note = "MaaEnd 资源 2 分钟没加载完成，中止补跑"
+            if closed:
+                note = _not_restored(note, closed, evidence)
+            return {r: None for r in routes}, note
     from ark_relay.features import collector_maaend  # noqa: PLC0415
     start = lambda over: api(f"/maa/instances/{inst}/tasks/start", {  # noqa: E731 - one start, both rounds
         "tasks": [{"entry": ENTRY, "pipeline_override": json.dumps(over, ensure_ascii=False)}],
@@ -641,7 +654,7 @@ def _bring_up_and_run(maaend_dir: Path, routes: list[str], override: dict, *, sp
             try:
                 api(f"/maa/instances/{inst}/tasks/stop", {})
             except (urllib.error.URLError, OSError):
-                pass
+                log.warning("自动采集补跑：任务超时后请求 MXU 停止失败", exc_info=True)
         return finished
     since = time.strftime(STAMP_FMT)
     done = _run(override)
@@ -687,6 +700,8 @@ def _maafw_text(debug: Path) -> str:
     try:
         found = [*debug.glob("maafw*.log"), *debug.glob("maafw.bak.*.log.gz")]
     except OSError:
+        log.debug("自动采集补跑：扫描 maafw 日志目录 %s 失败", debug, exc_info=True)
+        log.warning("自动采集补跑：扫描 MaaEnd 日志目录失败", exc_info=True)
         return ""
     for p in found:
         stem = p.name[:-3] if p.suffix == ".gz" else p.name
@@ -696,7 +711,11 @@ def _maafw_text(debug: Path) -> str:
     for p in by_stem.values():
         try:
             cands.append((p.stat().st_mtime, p))
+        except FileNotFoundError:
+            continue
         except OSError:
+            log.debug("自动采集补跑：读取 maafw 日志时间失败（%s）", p, exc_info=True)
+            log.warning("自动采集补跑：读取 MaaEnd 日志时间失败", exc_info=True)
             continue
     text = ""
     for _, p in sorted(cands)[-2:]:
@@ -707,6 +726,8 @@ def _maafw_text(debug: Path) -> str:
             else:
                 text += p.read_text(encoding="utf-8", errors="replace")
         except (OSError, EOFError, zlib.error):
+            log.debug("自动采集补跑：读取 maafw 日志内容失败（%s）", p, exc_info=True)
+            log.warning("自动采集补跑：读取 MaaEnd 日志内容失败", exc_info=True)
             continue
     return text
 
@@ -715,7 +736,8 @@ def _stop_agents(inst: str) -> None:
     try:
         api(f"/maa/instances/{inst}/agent/stop", {})
     except (urllib.error.URLError, OSError):
-        pass
+        log.debug("自动采集补跑：请求停止 MaaEnd 代理失败（inst=%s）", inst, exc_info=True)
+        log.warning("自动采集补跑：请求停止 MaaEnd 代理失败", exc_info=True)
 
 
 def _close_game(inst: str, override: dict, state, maaend_dir: Path) -> str:
@@ -744,7 +766,7 @@ def _close_game(inst: str, override: dict, state, maaend_dir: Path) -> str:
         try:
             api(f"/maa/instances/{inst}/tasks/stop", {})
         except (urllib.error.URLError, OSError):
-            pass
+            log.warning("自动采集补跑：关游戏超时后请求停止任务失败", exc_info=True)
         return f"MaaEnd 关游戏 {CLOSE_TIMEOUT_S} 秒没做完"
     return ""
 
@@ -766,7 +788,7 @@ def _not_restored(note: str, why: str, evidence: "dict | None") -> str:
     fullscreen back at its end (Game.RestoreDisplayType, efstart_setup). The note reaches
     the group with the retry's alarm; when every route passed there is none, and maybe_run
     says it on its own (evidence["not_restored"])."""
-    log.info("自动采集补跑：游戏开成窗口后没改回全屏（%s）", why)
+    log.warning("自动采集补跑：游戏开成窗口后没改回全屏（%s）", why)
     if evidence is not None:
         evidence["not_restored"] = why
     tail = f"游戏开成窗口后没改回全屏（{why}），下次调度程序跑完终末地会改回"
@@ -919,10 +941,14 @@ def retry_ahead(eng, rec) -> "tuple[list[str], str]":
     day = rec.started.astimezone(SERVER_TZ).strftime("%Y-%m-%d")
     stamp = Path(cfg.state_dir) / "collect-retry" / f"{day}.json"
     try:
-        if "finished" in json.loads(stamp.read_text(encoding="utf-8")):
+        prev = json.loads(stamp.read_text(encoding="utf-8"))
+        if isinstance(prev, dict) and "finished" in prev:
             return names, AHEAD_SPENT
-    except (OSError, ValueError, TypeError):
+    except FileNotFoundError:
         pass
+    except (OSError, ValueError, TypeError):
+        log.debug("自动采集补跑：检查印记文件 %s 失败", stamp, exc_info=True)
+        log.warning("自动采集补跑：检查当日补跑记录失败", exc_info=True)
     if modes.debug_active(Path(cfg.state_dir)):
         return names, AHEAD_DEBUG
     return names, AHEAD
@@ -936,8 +962,13 @@ _LOCALE_SAID: set[str] = set()
 def _locale(maaend_dir: Path) -> dict:
     p = maaend_dir / "locales" / "interface" / "zh_cn.json"
     try:
-        return json.loads(p.read_text(encoding="utf-8"))
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
     except (OSError, ValueError):
+        log.debug("自动采集补跑：读取语言文件 %s 失败", p, exc_info=True)
+        log.warning("自动采集补跑：读取语言对照文件失败", exc_info=True)
         return {}
 
 
@@ -971,15 +1002,47 @@ def maybe_run(eng, now: datetime | None = None, day: str | None = None) -> bool:
     day = day or now.strftime("%Y-%m-%d")
     state_dir = Path(cfg.state_dir)
     stamp = state_dir / "collect-retry" / f"{day}.json"
-    if back := restore_master(cfg):
-        log.info("自动采集补跑：%s", back)
     cut_off = ""
     if stamp.exists():
+        err_key = (str(state_dir), day)
         try:
             prev = json.loads(stamp.read_text(encoding="utf-8"))
+            if not isinstance(prev, dict):
+                raise ValueError(f"not dict: {type(prev).__name__}")
             begun = datetime.fromisoformat(prev["started"])
-        except (OSError, ValueError, TypeError, KeyError):
-            prev, begun = {"finished": "?"}, now
+            if begun.tzinfo is None:
+                begun = begun.replace(tzinfo=SERVER_TZ)
+        except OSError as exc:
+            if err_key not in _STAMP_ERR_SAID:
+                _STAMP_ERR_SAID.add(err_key)
+                log.debug("自动采集补跑：读不到当日印记 %s（%s: %s），保守跳过以防重复补跑",
+                          stamp, type(exc).__name__, exc)
+                log.warning("自动采集补跑：读不到当日补跑记录，保守跳过以防重复补跑", exc_info=True)
+            return False
+        except (ValueError, TypeError, KeyError) as exc:
+            moved = config.quarantine_corrupt_file(stamp)
+            now_iso = now.isoformat()
+            try:
+                atomic_write_text(
+                    stamp,
+                    json.dumps(
+                        {"started": now_iso, "finished": now_iso, "note": "当日补跑记录损坏，今天不再补"},
+                        ensure_ascii=False,
+                    ),
+                )
+            except OSError as w_exc:
+                log.debug("自动采集补跑：写回保守闭合印记 %s 失败（%s: %s）",
+                          stamp, type(w_exc).__name__, w_exc)
+                log.warning("自动采集补跑：写回当日防重复补跑记录失败", exc_info=True)
+            if err_key not in _STAMP_ERR_SAID:
+                _STAMP_ERR_SAID.add(err_key)
+                aside = f"已隔离至 {moved.name}" if moved is not None else "未能隔离"
+                log.debug("自动采集补跑：当日印记 %s 损坏（%s: %s，%s），已写入闭合印记防重复补跑",
+                          stamp.name, type(exc).__name__, exc, aside)
+                moved_zh = "已移走隔离" if moved is not None else "未能移走"
+                log.warning("自动采集补跑：当日补跑记录损坏（%s），今天保守不再补跑", moved_zh, exc_info=True)
+            return False
+        _STAMP_ERR_SAID.discard(err_key)
         # The stamp is written before the retry runs. One without `finished` long past
         # any retry's length means the relay stopped mid-retry (s16 #2): MaaEnd and
         # the game were left up and no verdict was ever given. Run it once more.

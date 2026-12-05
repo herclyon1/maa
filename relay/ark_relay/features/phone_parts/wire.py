@@ -292,19 +292,20 @@ def hb_key(topic: str) -> str:
 def cos_put(cos, key: str, data: bytes, timeout: float, *, public: bool = True,
             content_type: str = "application/json; charset=utf-8", retry: bool = True) -> "str | None":
     """往 COS 写一个对象（默认公有读无缓存，供 App 直接读取；成功返回 None，失败返回原因不抛异常）。"""
-    headers = {"Authorization": cos.authorization("PUT", key),
-               "Cache-Control": "no-store",
-               "Content-Type": content_type,
-               "User-Agent": _UA}
-    if public:
-        headers["x-cos-acl"] = "public-read"
-    url = f"https://{cos.host}/" + _url_quote(key, safe="/")
-    req = urllib.request.Request(url, data=data, method="PUT", headers=headers)
-
-    def once(left):
-        with urllib.request.urlopen(req, timeout=left) as r:
-            return r.status
     try:
+        headers = {"Authorization": cos.authorization("PUT", key),
+                   "Cache-Control": "no-store",
+                   "Content-Type": content_type,
+                   "User-Agent": _UA}
+        if public:
+            headers["x-cos-acl"] = "public-read"
+        url = f"https://{cos.host}/" + _url_quote(key, safe="/")
+        req = urllib.request.Request(url, data=data, method="PUT", headers=headers)
+
+        def once(left):
+            with urllib.request.urlopen(req, timeout=left) as r:
+                return r.status
+
         status = netretry.call(once, "写腾讯云", timeout, detail=key) if retry else once(timeout)
     except urllib.error.HTTPError as exc:
         return f"回 {exc.code}"
@@ -315,15 +316,16 @@ def cos_put(cos, key: str, data: bytes, timeout: float, *, public: bool = True,
 
 def cos_get(cos, key: str, timeout: float) -> "tuple[bytes | None, str]":
     """从 COS 签名读取单个对象：存在返回 (bytes, '')，404 返回 (None, '')，其余失败返回 (None, 原因)。"""
-    url = f"https://{cos.host}/" + _url_quote(key, safe="/")
-    req = urllib.request.Request(url,
-                                 headers={"Authorization": cos.authorization("GET", key),
-                                          "User-Agent": _UA})
-
-    def once(left):
-        with urllib.request.urlopen(req, timeout=left) as r:
-            return r.read()
     try:
+        url = f"https://{cos.host}/" + _url_quote(key, safe="/")
+        req = urllib.request.Request(url,
+                                     headers={"Authorization": cos.authorization("GET", key),
+                                              "User-Agent": _UA})
+
+        def once(left):
+            with urllib.request.urlopen(req, timeout=left) as r:
+                return r.read()
+
         return netretry.call(once, "读腾讯云", timeout, detail=key), ""
     except urllib.error.HTTPError as exc:
         return None, ("" if exc.code == 404 else f"回 {exc.code}")
@@ -475,6 +477,8 @@ def fetch_cos_cmds(
     out: list[dict] = []
     fresh: list[str] = []
     bad_pin_count = 0
+    bad_fmt_count = 0
+    read_err_count = 0
     deadline = (_monotonic() + max_sec) if (max_sec and max_sec > 0) else None
     for idx, key in enumerate(obj_keys):
         if deadline is not None and _monotonic() >= deadline:
@@ -484,6 +488,7 @@ def fetch_cos_cmds(
         raw, gerr = _read_cos_object(cos, key, timeout)
         if raw is None:
             if gerr:
+                read_err_count += 1
                 log.info("读取腾讯云离线指令 %s 没成（%s），留待下次补收", key, gerr)
             continue
         raw_msg = raw.decode("utf-8", "replace")
@@ -493,6 +498,7 @@ def fetch_cos_cmds(
                 bad_pin_count += 1
                 log.debug("云端离线指令对象 %s 口令不匹配，拒绝执行并立即清理", key)
             elif bad_reason != "expired":
+                bad_fmt_count += 1
                 log.info("COS 离线指令对象 %s 格式非法（%s），立即清理", key, bad_reason)
             if derr := cos_delete(cos, key, timeout):
                 log.info("清理无效 COS 离线指令 %s 没成（%s）", key, derr)
@@ -513,6 +519,10 @@ def fetch_cos_cmds(
     if bad_pin_count:
         # 匿名只写桶允许外部写入，每轮最多汇总 1 条纯中文告警，杜绝错口令对象逐条刷群
         log.warning("云端补收发现 %d 条口令不对的离线指令，已忽略并清理", bad_pin_count)
+    if bad_fmt_count:
+        log.warning("云端补收发现 %d 条格式不对的离线指令，已忽略并清理", bad_fmt_count)
+    if read_err_count:
+        log.warning("云端补收有 %d 条离线指令暂时没读出来，留待下次再试", read_err_count)
     out.sort(key=_cos_sort_ts)
     return out, fresh, ""
 
@@ -540,6 +550,9 @@ class Quota:
     _lock = threading.RLock()
     # 内存兜底记录各状态目录被 ntfy 拒收的 UTC 日期，防止写盘失败时同一天反复刷群告警。
     _full_day: dict = {}
+    # 每个状态目录每天最多清一次 7 天前的旧计数账本，避免无限制堆积。
+    _pruned_day: dict = {}
+    KEEP_DAYS = 7
 
     def __init__(self, state_dir: Path):
         self.state_dir = Path(state_dir)
@@ -551,35 +564,66 @@ class Quota:
     def _file(self) -> Path:
         return self.state_dir / f"ntfy-{self.day()}.json"
 
-    def read(self) -> dict:
-        """读取今日账本；新的一天文件尚不存在返回空字典，读盘异常或内容损坏必记告警不静默吞错。"""
+    def _prune_old_files(self) -> None:
+        today = self.day()
+        key = str(self.state_dir)
+        if self._pruned_day.get(key) == today:
+            return
+        self._pruned_day[key] = today
+        cutoff = self.day(time.time() - self.KEEP_DAYS * 86400)
+        try:
+            entries = list(self.state_dir.glob("ntfy-????-??-??.json"))
+        except OSError:
+            log.warning("清理旧手机信箱计数账本时列目录失败", exc_info=True)
+            return
+        for p in entries:
+            stem_day = p.stem[len("ntfy-"):]
+            if stem_day < cutoff:
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    log.debug("清理过期手机信箱计数账本失败：%s", p.name)
+                    log.warning("清理过期手机信箱计数账本失败", exc_info=True)
+
+    def read(self, *, strict: bool = False) -> dict:
+        """读取今日账本；新的一天文件尚不存在返回空字典，读盘异常或内容损坏必记告警；strict=True 时抛错拒覆写。"""
         path = self._file()
         try:
             with self._lock:
                 text = path.read_text(encoding="utf-8")
             data = json.loads(text)
+            if not isinstance(data, dict):
+                raise ValueError("ntfy quota root is not a JSON object")
+            return data
         except FileNotFoundError:
             return {}
         except (OSError, ValueError) as exc:
-            log.debug("手机信箱每日计数账本读取失败（%s）：%s", path, exc)
-            log.warning("手机信箱每日计数账本读不出来，按空重新计数")
+            log.debug("读取手机信箱每日计数账本 %s 失败：%s", path, exc)
+            if strict:
+                log.warning("手机信箱每日计数账本读不出来，本次拒绝覆写以免清空今日用量", exc_info=True)
+                raise
+            log.warning("手机信箱每日计数账本读不出来，按空重新计数", exc_info=True)
             return {}
-        return data if isinstance(data, dict) else {}
 
     def _write(self, data: dict) -> None:
-        """原子写回今日账本；磁盘不可写时明确记告警，不再静默吞掉 OSError。"""
+        """原子写回今日账本并清理 7 天前旧账本；磁盘不可写时明确记告警，不再静默吞掉 OSError。"""
         path = self._file()
         try:
             self.state_dir.mkdir(parents=True, exist_ok=True)
             from ark_relay.core.config import atomic_write_text  # noqa: PLC0415
             atomic_write_text(path, json.dumps(data, ensure_ascii=False))
         except OSError as exc:
-            log.debug("手机信箱每日计数账本写入失败（%s）：%s", path, exc)
-            log.warning("手机信箱每日计数账本写不进去，本次用量未记账")
+            log.debug("写入手机信箱每日计数账本 %s 失败：%s", path, exc)
+            log.warning("手机信箱每日计数账本写不进去，本次用量未记账", exc_info=True)
+            return
+        self._prune_old_files()
 
     def add(self, kind: str, n: int = 1) -> None:
         with self._lock:
-            data = self.read()
+            try:
+                data = self.read(strict=True)
+            except (OSError, ValueError):
+                return
             try:
                 data[kind] = int(data.get(kind) or 0) + n
             except (TypeError, ValueError):
@@ -611,7 +655,7 @@ class Quota:
             try:
                 return max(own, int(seen["n"]) + own - int(seen["own"]))
             except (KeyError, TypeError, ValueError):
-                pass
+                log.warning("手机信箱每日计数账本里的校准数据格式损坏，改按本机计数算")
         return own
 
     def sync(self, account) -> "int | None":
@@ -623,7 +667,10 @@ class Quota:
         except (TypeError, KeyError, ValueError):
             return None
         with self._lock:
-            data = self.read()
+            try:
+                data = self.read(strict=True)
+            except (OSError, ValueError):
+                return n
             data["ntfy"] = {"n": n, "own": self._own(data), "at": int(time.time())}
             self._write(data)
         if left <= 0:
@@ -633,17 +680,26 @@ class Quota:
     def mark_full(self, why: str = "") -> bool:
         """标记今日 ntfy 额度已用尽（同一 UTC 日仅首次返回 True 并输出一条群告警）。"""
         with self._lock:
-            data = self.read()
-            if data.get("full") is True or self._full_day.get(str(self.state_dir)) == self.day():
+            if self._full_day.get(str(self.state_dir)) == self.day():
                 return False
-            data["full"] = True
-            self._full_day[str(self.state_dir)] = self.day()
-            self._write(data)
-            own = self._own(data)
-        log.warning("ntfy 今天 %d 条的额度用完了（%s；中继这一天自己发了 %d 条）："
-                    "北京时间 8 点 ntfy 清零之前，中继不再往 ntfy 发心跳和状态通知，"
-                    "手机经 ntfy 发来的指令也可能被拒；腾讯云 COS 上的状态和心跳照常写，App 打开或刷新时读得到",
-                    NTFY_DAILY_LIMIT, why or "ntfy 回 42908", own)
+            try:
+                data = self.read(strict=True)
+            except (OSError, ValueError):
+                # 盘上账本损坏/不可读时仍记内存满额标记保护当日通道，但不拿空壳覆写盘上文件。
+                self._full_day[str(self.state_dir)] = self.day()
+                own = 0
+            else:
+                if data.get("full") is True:
+                    self._full_day[str(self.state_dir)] = self.day()
+                    return False
+                data["full"] = True
+                self._full_day[str(self.state_dir)] = self.day()
+                self._write(data)
+                own = self._own(data)
+        log.warning("手机信箱今天 %d 条的额度用完了（中继这一天自己发了 %d 条）："
+                    "北京时间 8 点信箱清零之前，中继不再往信箱发心跳和状态通知，"
+                    "手机经信箱发来的指令信箱有时也拒收；腾讯云存储上的状态和心跳照常写，手机打开或刷新时读得到\n原因：%s",
+                    NTFY_DAILY_LIMIT, own, why or "ntfy 回 42908")
         return True
 
     def full(self) -> bool:
@@ -663,12 +719,23 @@ def ntfy_account(timeout: float = 10) -> dict:
 
 
 def _ntfy_code(exc) -> "tuple[int, str]":
-    """从 ntfy 返回的 HTTPError 正文里提取错误码（区分 42901 突发限流与 42908 当日配额耗尽）。"""
+    """从 ntfy 返回的 HTTPError 正文里提取错误码（区分 42901 突发限流与 42908 当日配额耗尽，并缓存避免二次读空）。"""
+    cached = getattr(exc, "_ark_ntfy_code", None)
+    if isinstance(cached, tuple) and len(cached) == 2:
+        return cached
     try:
-        data = json.loads(exc.read().decode("utf-8", "replace") or "{}")
-        return int(data.get("code") or 0), str(data.get("error") or "")
+        raw = exc.read()
+        text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw or "")
+        data = json.loads(text or "{}")
+        res = (int(data.get("code") or 0), str(data.get("error") or "")) if isinstance(data, dict) else (0, "")
     except Exception:  # noqa: BLE001
-        return 0, ""
+        log.debug("解析手机信箱错误响应体失败", exc_info=True)
+        res = (0, "")
+    try:
+        setattr(exc, "_ark_ntfy_code", res)
+    except Exception:  # noqa: BLE001
+        pass
+    return res
 
 
 SEEN_WAIT_WHY = "state.json 暂时读不出来，拿不到已处理指令名单"

@@ -43,6 +43,7 @@ _unparsed_warned: set[str] = set()     # already said in this process
 _unparsed_new: list[str] = []          # found, not said yet
 _corrupt_warned: set[str] = set()      # corrupt/unreadable history records already warned
 _refresh_warned: set[str] = set()      # refresh_raw failures already warned
+_rejudge_said: set[str] = set()        # run_ids whose re-judged verdict differs, already said
 
 # Only public names are re-exported. `_maaend_all_done` and `_split_failed` are
 # imported because `_judge_result` calls them; other private names are imported
@@ -288,28 +289,50 @@ def refresh_raw(entry: dict, history_root: Path | None, maaend_dir: Path | None 
     # booked before it reads as unread rather than 0.
     if _mark_sanity_unread(raw, str(script)) and out.get("sanity") == 0 and not out.get("sanity_full_at"):
         out["sanity"] = None
-    # Re-judge with today's rules, in one direction only: an entry marked failed
-    # is overwritten when parse_record now says ok; an entry parse_record says
-    # is not ok is left as it was booked.
-    try:
-        rec = parse_record(log_path.with_suffix(".json"), Path(history_root), maaend_dir)
-    except Exception:  # noqa: BLE001
-        rec = None
-    if rec is not None and rec.ok and not out.get("ok"):
-        out["ok"], out["failed_tasks"] = True, []
-        for k in ("maaend_name_mismatch", "okww_exit_race"):
-            if k in rec.raw:
-                raw[k] = rec.raw[k]
-    elif rec is None and raw.get("automas_record_id") and not out.get("ok"):
-        judged = _judge_result(raw, log_path.with_suffix(".json"), run_id.rsplit("/", 1)[-1])
-        if judged is not None and judged[2]:
-            out["ok"], out["failed_tasks"] = True, []
+    _rejudge(out, raw, log_path, run_id)
     return out
+
+
+def _rejudge(out: dict, raw: dict, log_path: Path, run_id: str) -> None:
+    """Judge a history.db entry again with today's rules (_judge_result on a copy of its raw).
+    A verdict that differs from the booked one - either way - is taken and said: a WARNING,
+    once per run, naming both. A transitional record (superseded by the next attempt) and a
+    record that cannot be judged keep the booked verdict."""
+    rid = str(raw.get("automas_record_id") or "")
+    if not rid:
+        return
+    stem = run_id.rsplit("/", 1)[-1]
+    if stem.endswith(tail := f"-{rid[:8]}"):       # scan's suffix for a second row of the same second
+        stem = stem[:-len(tail)]
+    copy = dict(raw)
+    try:
+        judged = _judge_result(copy, log_path.with_suffix(".json"), stem)
+    except Exception as exc:  # noqa: BLE001 - the booked verdict stays; said once
+        if run_id not in _rejudge_said:
+            _rejudge_said.add(run_id)
+            log.debug("运行记录 %s 重判失败（%s: %s）", run_id or "没有编号", type(exc).__name__, exc)
+            log.warning("运行记录按现在的规则重判失败，沿用记账时的结论", exc_info=True)
+        return
+    if judged is None or _is_transitional(judged[1]) or bool(judged[2]) == bool(out.get("ok")):
+        return
+    _script, _result, ok, failed = judged
+    if run_id not in _rejudge_said:
+        _rejudge_said.add(run_id)
+        log.warning("运行记录 %s 按现在的规则重判和记账时不一样：记账时%s，现在%s%s",
+                    run_id or "没有编号", "成功" if out.get("ok") else "失败", "成功" if ok else "失败",
+                    "" if ok else f"（{'、'.join(map(str, failed))}）")
+    out["ok"], out["failed_tasks"] = bool(ok), ([] if ok else list(failed))
+    for k in ("maaend_name_mismatch", "maaend_done_then_hung", "okww_exit_race"):
+        if k in copy:
+            raw[k] = copy[k]
+        else:
+            raw.pop(k, None)
 
 
 def parse_record(json_path: Path, history_root: Path,
                  maaend_dir: Path | None = None) -> RunRecord | None:
-    """Parse one result JSON. Returns None if it is not a run record.
+    """Parse one result JSON (the record shape AUTO-MAS wrote before history.db; scan no longer
+    reads that layout, the tests feed _build_record through it). None if it is not a run record.
 
     `maaend_dir` (Config.maaend_dir) reaches parse_maaend_log, which reads
     MaaEnd's framework log there to prove a full bag.
@@ -330,10 +353,10 @@ def _build_record(raw: dict, json_path: Path, history_root: Path, maaend_dir: Pa
         return None
     script, result, ok, failed = judged
 
+    # Superseded by the next attempt when one follows (ledger / shutdown / handle decide that
+    # from the records after it); the reason stays, so a transitional record that turns out
+    # to be the last one is not a failure without words.
     transitional = _is_transitional(result)
-    if transitional:
-        # Superseded by the next attempt: keep it out of the failure list.
-        failed = []
 
     log_path = json_path.with_suffix(".log")
     # Prefer the log's own timestamps; fall back to filename/mtime only when
@@ -435,9 +458,7 @@ def _automas_ended_maaend(history_root: Path, result_at) -> "datetime | None":
 # AUTO-MAS v5.8.0-beta.2 history.db: script_name -> the result key _judge_result reads.
 # OK-WW is a 通用脚本 there, under general_result with the script named by the stem prefix.
 _DB_RESULT_KEY = {"MAA": "maa_result", "MaaEnd": "maaend_result"}
-_db_said: set[str] = set()     # history.db read errors already logged in this process
 _db_fail_streak = [0]          # history.db reads failed in a row (a scan runs on each wake of the loop)
-DB_FAIL_WARN_AFTER = 3         # this many in a row and the group hears it, once per streak
 _db_log_missing: dict[str, float] = {}   # record id -> when its 0.log was first found missing
 # When each record the last scan put off (its log still missing, waited out for 120 s) is
 # booked without it; rebuilt by every scan, read by next_moment.
@@ -461,14 +482,11 @@ def _db_rows(history_root: Path) -> list[tuple]:
             con.close()
     except (sqlite3.Error, OSError) as e:
         _db_fail_streak[0] += 1
-        if str(e) not in _db_said:
-            _db_said.add(str(e))
-            log.info("AUTO-MAS 的 history.db 这次读不了（%s），下一轮再读", e)
-        if _db_fail_streak[0] == DB_FAIL_WARN_AFTER:
-            log.warning("AUTO-MAS 的 history.db 连续 %d 次读不了（%s），这期间跑完的记录都记不上账",
-                        DB_FAIL_WARN_AFTER, e)
+        if _db_fail_streak[0] == 1:      # the first failure of a streak: the group hears it
+            log.debug("AUTO-MAS 的 history.db 读不了：%s", e)
+            log.warning("调度程序的历史记录库读不了，读回来之前跑完的记录都记不上账，下一轮再读", exc_info=True)
         return []
-    if _db_fail_streak[0] >= DB_FAIL_WARN_AFTER:
+    if _db_fail_streak[0]:
         log.info("AUTO-MAS 的 history.db 又读得了（之前连续 %d 次读不了）", _db_fail_streak[0])
     _db_fail_streak[0] = 0
     return rows
@@ -745,40 +763,15 @@ def _enrich_record(raw: dict, script: str, log_path: Path, ok: bool, failed: lis
 
 
 def scan(history_root: Path, seen: set[str], maaend_dir: Path | None = None) -> list[RunRecord]:
-    """Return records not in `seen`, oldest first. `maaend_dir` goes to parse_record.
+    """Return the history.db records (AUTO-MAS v5.8.0-beta.2 on) not in `seen`, oldest first.
+    `maaend_dir` goes to parse_db_record.
 
-    Only files that have stopped changing are returned: a run still being
-    written would otherwise be reported as finished.
+    A row whose 0.log is not there yet is waited out for 120 s: a run still being written
+    would otherwise be booked without its log.
     """
     out: list[RunRecord] = []
     now = datetime.now(tz=SERVER_TZ).timestamp()
     _put_off.clear()
-    for path in sorted(history_root.rglob("*.json")):
-        try:
-            age = now - path.stat().st_mtime
-        except OSError:
-            continue
-        # Skip a .json younger than 120s whose .log is not there: a record parsed
-        # without its log would be booked with filename/mtime times and no drops,
-        # and never re-parsed once seen. AUTO-MAS writes the .log before the .json
-        # (amas-src app/task/MAA/tools/log_statistics.py:246-248, app/core/config.py
-        # 4302-4303), so this is only a margin; a half-written .json fails
-        # json.loads, is skipped, and comes back on its next write event
-        # (dirwatch subscribes to LAST_WRITE). Past 120s the run is taken to have
-        # no log. Negative age (mtime in the future, clock skew) is never skipped.
-        if 0 <= age < 120 and not path.with_suffix(".log").exists():
-            _put_off.append(now - age + 120)
-            continue
-        # Skip records already processed by run_id from the path, before parsing.
-        try:
-            rel = path.relative_to(history_root)
-            if f"{rel.parts[0]}/{rel.parts[1]}/{path.stem}" in seen:
-                continue
-        except (ValueError, IndexError):
-            pass
-        rec = parse_record(path, history_root, maaend_dir)
-        if rec and rec.run_id not in seen:
-            out.append(rec)
     taken: set[str] = set()
     for row in _db_rows(history_root):
         got = _db_identity(row, history_root)

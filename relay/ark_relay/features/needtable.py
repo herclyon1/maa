@@ -455,21 +455,42 @@ class _HttpxResponse:
         return False
 
 
-def _attach_pinned_backend(client, pin_host: str, pin_ip: str) -> None:
-    """在 httpx 直连传输层挂接指定 IP 拨号后端（保留原 Host 头与 TLS SNI，不动代理挂载）。"""
+def _attach_pinned_backend(
+    client,
+    pin_host: str,
+    pin_ip: str = "",
+    peer_out: "list[str] | None" = None,
+) -> None:
+    """在 httpx 直连传输层挂接 IP 拨号/观测后端（保留原 Host 与 TLS SNI；失败前也记录实际尝试对端 IP）。"""
     import httpcore  # noqa: PLC0415
 
-    class _PinnedSyncBackend(httpcore.SyncBackend):
+    class _TrackedSyncBackend(httpcore.SyncBackend):
         def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
-            target = pin_ip if (host or "").lower() == pin_host else host
-            return super().connect_tcp(
+            use_pin = bool(pin_ip) and bool(pin_host) and (host or "").lower() == pin_host
+            target = pin_ip if use_pin else host
+            if use_pin and peer_out is not None:
+                peer_out[0] = pin_ip
+            stream = super().connect_tcp(
                 target, port, timeout=timeout,
                 local_address=local_address, socket_options=socket_options,
             )
+            if peer_out is not None and not peer_out[0]:
+                sock = stream.get_extra_info("socket")
+                if sock is not None:
+                    try:
+                        peer = sock.getpeername()
+                        if peer:
+                            peer_out[0] = str(peer[0])
+                    except OSError:
+                        pass
+            return stream
 
     pool = getattr(getattr(client, "_transport", None), "_pool", None)
     if pool is not None:
-        pool._network_backend = _PinnedSyncBackend()
+        pool._network_backend = _TrackedSyncBackend()
+    elif pin_ip:
+        log.debug("国内请求无法绑定指定边缘 IP（%s -> %s）：当前传输层不含直连连接池", pin_host, pin_ip)
+        log.warning("国内请求无法切到指定线路地址，改按默认线路请求")
 
 
 class _DomesticRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -494,23 +515,31 @@ def open_domestic_url(
     opener=None,
     handlers=(),
     pin_ip: str = "",
+    peer_out: "list[str] | None" = None,
 ):
     """统一国内游戏数据 HTTP(S) 拉取入口（基于 httpx + 严格国内域名白名单 + 逐跳重定向拦截）。
 
     - 同时接受 `str` 与 `urllib.request.Request`；
     - 首跳与任意 301/302/303/307/308 跳转目标在建连/发 CONNECT 之前一律按国内白名单复查，
       未列入白名单立即抛出纯中文 `ForbiddenOverseasError` 且零重试；
-    - 支持 `pin_ip` 指定边缘节点 IP（保留 Host 与 TLS SNI）及 `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`；
+    - 支持 `pin_ip` 指定边缘节点 IP（保留 Host 与 TLS SNI）及 `peer_out` 传出实际连接 IP（含失败前）；
     - 若单测替换了 `urllib.request.urlopen`（或显式传入自定义 `opener`），仍走测试替身。
     """
     _ = handlers  # 保留参数签名兼容既有调用方；httpx 路径内置逐跳白名单校验
     url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
     base = opener if opener is not None else urllib.request.urlopen
+    if peer_out is not None and pin_ip:
+        peer_out[0] = pin_ip
     if not netretry.is_real_urlopen(base):
         if not is_allowed_domestic_url(url) and not _is_offline_mock_stub_url(url):
             log.debug("请求地址不在国内允许名单内，已按规则拦截：%s", url)
             raise ForbiddenOverseasError("地址不在国内允许名单内，已按规则拦截")
-        return base(req, timeout=timeout)
+        resp = base(req, timeout=timeout)
+        if peer_out is not None and not peer_out[0]:
+            ip = netretry.response_peer_ip(resp)
+            if ip:
+                peer_out[0] = ip
+        return resp
 
     if not is_allowed_domestic_url(url):
         log.debug("请求地址不在国内允许名单内，已按规则拦截：%s", url)
@@ -526,8 +555,8 @@ def open_domestic_url(
     pin_host = (urllib.parse.urlsplit(url).hostname or "").lower().rstrip(".")
 
     client = httpx.Client(follow_redirects=False, trust_env=True, timeout=httpx.Timeout(timeout))
-    if pin_ip and pin_host:
-        _attach_pinned_backend(client, pin_host, pin_ip)
+    if (pin_ip and pin_host) or peer_out is not None:
+        _attach_pinned_backend(client, pin_host, pin_ip, peer_out=peer_out)
 
     cur_url = url
     cur_method = method
@@ -589,12 +618,15 @@ def open_domestic_url(
 
 
 def _is_retryable_needtable_error(exc: BaseException) -> bool:
-    """判定需求表网络调用是否可重试：严禁重试境外域名拦截与 HTTP 4xx，仅放行 5xx 与网络/瞬态异常。"""
+    """判定需求表网络调用是否可重试：仅放行 HTTP 5xx 与网络/超时/协议瞬态异常，严禁重试鉴权错、格式错与 4xx。"""
     if isinstance(exc, ForbiddenOverseasError):
         return False
     if isinstance(exc, urllib.error.HTTPError):
         return exc.code >= 500
-    return isinstance(exc, Exception)
+    return isinstance(
+        exc,
+        (urllib.error.URLError, TimeoutError, ConnectionError, OSError, http.client.HTTPException),
+    )
 
 
 def _retry(fn, tries=4, wait=2):
@@ -664,12 +696,21 @@ class RulesSource:
         for prefix, fname in self.MERGED.items():
             if name.startswith(prefix):
                 p = self.save / fname
-                allitems = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+                allitems: dict = {}
+                if p.exists():
+                    try:
+                        loaded = json.loads(p.read_text(encoding="utf-8"))
+                        allitems = loaded if isinstance(loaded, dict) else {}
+                    except (OSError, ValueError):
+                        log.debug("需求表夹具文件 %s 读取失败", fname)
+                        log.warning("需求表本地记录读取失败，按空重建", exc_info=True)
                 allitems[name[len(prefix):]] = kept
-                p.write_text(json.dumps(allitems, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+                atomic_write_text(p, json.dumps(allitems, ensure_ascii=False, separators=(",", ":")))
                 return
-        (self.save / f"{name}.json").write_text(
-            json.dumps(kept, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        atomic_write_text(
+            self.save / f"{name}.json",
+            json.dumps(kept, ensure_ascii=False, separators=(",", ":")),
+        )
 
     def _load(self, name: str):
         for prefix, fname in self.MERGED.items():
@@ -700,16 +741,18 @@ class RulesSource:
 
         def once():
             req = urllib.request.Request(url, headers=self.skland.sign_headers(self.cred, url))
-            peer_ip = ""
+            peer_box = [""]
             try:
                 with open_domestic_url(
                     req, timeout=30, pin_ip=pin[0], opener=urllib.request.urlopen,
+                    peer_out=peer_box,
                 ) as r:
-                    peer_ip = netretry.response_peer_ip(r)
+                    if not peer_box[0]:
+                        peer_box[0] = netretry.response_peer_ip(r)
                     raw = r.read()
             except Exception as exc:
                 if netretry.transient(exc):
-                    alt = netretry.next_cdn_ip(url, tried_ips, peer_ip, pin[0],
+                    alt = netretry.next_cdn_ip(url, tried_ips, peer_box[0], pin[0],
                                                opener=urllib.request.urlopen)
                     pin[0] = alt
                     if alt:
@@ -721,8 +764,12 @@ class RulesSource:
             return json.loads(_decode_utf8_body(raw))
 
         d = _retry(once)
+        if not isinstance(d, dict):
+            raise RuntimeError(f"{path} 返回的不是对象")
         if d.get("code") not in (0, None):
             raise RuntimeError(f"{path} → code {d.get('code')} {d.get('message')}")
+        if "data" not in d:
+            raise RuntimeError(f"{path} 应答缺少内容")
         # The trimmed shape is the one `build()` reads, live and offline alike.
         data = trim(d["data"]) if trim else d["data"]
         self._store(name, data)
@@ -832,7 +879,7 @@ class RulesSource:
         name, rel = what
         if name in self._memo:
             return self._memo[name]
-        from ark_relay.core.mastercfg import _jsonc  # noqa: PLC0415 - only this read needs it
+        from ark_relay.core.mastercfg import jsonc  # noqa: PLC0415 - only this read needs it
         if self.offline is not None:
             self.maaend_from[name] = "保存的应答"
             return self.get_url(name, "")
@@ -842,7 +889,7 @@ class RulesSource:
             raise FileNotFoundError(
                 f"本机 MaaEnd 目录未配置或缺少文件 {rel}（maaend_dir={md!r}），不再绕 GitHub 拉取"
             )
-        data = _jsonc(f)
+        data = jsonc(f)
         data = trim(data) if trim else data
         self._store(name, data)
         self._memo[name] = data
@@ -1059,6 +1106,8 @@ def essence_advice(src: RulesSource, weapon: str) -> dict:
     try:
         _essence(src, weapon, out)
     except Exception as e:  # noqa: BLE001 - advice is optional; the need table must still ship
+        log.debug("需求表：读取 %s 的 MaaEnd 基质数据失败（%s: %s）", weapon, type(e).__name__, e)
+        log.warning("需求表：读取 %s 的终末地基质数据失败", weapon, exc_info=True)
         out.update(terms=None, points=None, reason=f"读不到 MaaEnd 的基质数据：{type(e).__name__}: {e}")
     where = "、".join(dict.fromkeys(src.maaend_from.values())) or "无"
     out["source"] = ("词条和能量淤积点取自 MaaEnd 的 data/EssenceFilter（weapons_output / skill_pools / locations），"
@@ -1436,6 +1485,8 @@ def build(src: RulesSource, pulled_at: str, today: str, char_name: str = "", wea
                 raise
             if not next_error:
                 next_error = f"{who}：{type(exc).__name__}: {exc}"
+                log.debug("需求表：下一位干员 %s 构建失败（%s: %s）", who, type(exc).__name__, exc)
+                log.warning("需求表：下一位干员 %s 核算失败，主表照常产出", who, exc_info=True)
     first = standards[0]
     nxt = next((s for s in standards[1:] if s["role"] == "next"), None)
     return {
@@ -1711,7 +1762,7 @@ def _mark(state_dir, mark: dict) -> None:
     try:
         atomic_write_text(state_dir / MARK, json.dumps(mark, ensure_ascii=False))
     except OSError:
-        log.info("需求表的当天记号写不进去；这台机器今天照样最多建 %d 次", BUILDS_A_DAY, exc_info=True)
+        log.warning("需求表的当天记号写不进去；这台机器今天照样最多建 %d 次", BUILDS_A_DAY, exc_info=True)
 
 
 def _settle(cfg, today: str, at: datetime, ok: bool, what: str, *, skip=False, exc=None) -> None:
@@ -1746,18 +1797,15 @@ def _settle(cfg, today: str, at: datetime, ok: bool, what: str, *, skip=False, e
         mark.update(missed_days=0, fails_in_row=0, unpushed_fails=0, last_ok_day=today)
     else:
         later = "过半小时再试一次" if tries < BUILDS_A_DAY else "明天再试"
-        log.info("终末地「最新六星满练要多少」表今天第 %d 次没重算成：%s。App 库存页还用%s的表，%s",
-                 tries, what, last_ok, later, exc_info=exc)
+        in_row += 1
         techlog.add_red(today, "需求表没重算成", [f"终末地需求表今天第 {tries} 次没重算成：{what}"],
                         state_dir=cfg.state_dir, now=at)
-        in_row += 1
-        unpushed += 1
-        if tries >= BUILDS_A_DAY or unpushed >= BUILDS_A_DAY:
-            # No traceback here: the INFO line above carries it, and a pushed body is read on a phone.
-            log.warning("终末地「最新六星满练要多少」表连着 %d 次没重算成（这次：%s）。App 库存页还用%s的表，%s",
-                        in_row, what, last_ok, later)
-            unpushed = 0
-        mark.update(fails_in_row=in_row, unpushed_fails=unpushed)
+        # D210：首次失败即打 WARNING 直推群告警，绝不压低到第 2 次才报（早班机器可能当天就关机）。
+        log.warning("终末地「最新六星满练要多少」表今天第 %d 次没重算成（连败 %d 次，这次：%s）。App 库存页还用%s的表，%s",
+                    tries, in_row, what, last_ok, later)
+        if exc is not None:
+            log.debug("需求表构建失败堆栈", exc_info=exc)
+        mark.update(fails_in_row=in_row, unpushed_fails=0)
     _mark(cfg.state_dir, mark)
 
 

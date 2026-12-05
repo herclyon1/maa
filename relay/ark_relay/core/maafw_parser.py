@@ -482,7 +482,7 @@ def _open_fw_text(path: Path):
 
 
 def _read_file_lines(path: Path, lo: str | None, hi: str | None) -> list[str]:
-    """安全读取单个日志文件中落入时间前缀 `[lo, hi]` 内的行；文件缺失或压缩包损坏时静默跳过。"""
+    """安全读取单个日志文件中落入时间前缀 `[lo, hi]` 内的行；文件缺失忽略，读错或压缩包损坏记 WARNING。"""
     out: list[str] = []
     try:
         with _open_fw_text(path) as fh:
@@ -495,7 +495,12 @@ def _read_file_lines(path: Path, lo: str | None, hi: str | None) -> list[str]:
                     if hi is not None and prefix > hi:
                         continue
                 out.append(line)
-    except (OSError, EOFError, zlib.error):
+    except FileNotFoundError:
+        log.debug("MaaFW 日志 %s 读取时已不存在（轮转竞态）", path.name)
+        return out
+    except (OSError, EOFError, zlib.error) as exc:
+        log.debug("读取 MaaFW 日志 %s 失败（%s: %s）", path.name, type(exc).__name__, exc)
+        log.warning("读取终末地运行日志失败，已跳过该文件", exc_info=True)
         return out
     return out
 
@@ -621,8 +626,23 @@ def _tail_lines(path: Path, max_bytes: int = _TAIL_READ_BYTES) -> list[str]:
             # 从文件中间截断读起时丢掉第一条不完整残行
             lines = lines[1:]
         return lines
-    except (OSError, EOFError, zlib.error):
+    except FileNotFoundError:
+        log.debug("MaaFW 尾部日志 %s 读取时已不存在", path.name)
         return []
+    except (OSError, EOFError, zlib.error) as exc:
+        log.debug("读取 MaaFW 尾部日志 %s 失败（%s: %s）", path.name, type(exc).__name__, exc)
+        log.warning("读取终末地运行日志尾部失败，已跳过该文件", exc_info=True)
+        return []
+
+
+def _rotated_sort_key(path: Path) -> tuple[datetime, float, str]:
+    """跨双目录按真实轮转时刻（及 mtime）排序，避免按路径名排序漏掉更新的轮转日志。"""
+    bt = bak_time(path.name) or datetime.min
+    try:
+        mt = path.stat().st_mtime
+    except OSError:
+        mt = 0.0
+    return (bt, mt, str(path))
 
 
 def latest_progress_stamp(maaend_dir: Path | str | None, *, include_gz: bool = False) -> str:
@@ -632,7 +652,9 @@ def latest_progress_stamp(maaend_dir: Path | str | None, *, include_gz: bool = F
     """
     if not maaend_dir:
         return ""
+    best_event_ts: datetime | None = None
     best_event = ""
+    best_any_ts: datetime | None = None
     best_any = ""
 
     # 优先看双目录活跃 maafw.log（开销极低）；仅在活跃日志无记录且允许读压缩包时补查最新轮转
@@ -645,16 +667,23 @@ def latest_progress_stamp(maaend_dir: Path | str | None, *, include_gz: bool = F
                 active_files.append(f)
 
     def _scan(paths: Sequence[Path]) -> None:
-        nonlocal best_event, best_any
+        nonlocal best_event_ts, best_event, best_any_ts, best_any
         for p in paths:
             for line in reversed(_tail_lines(p)):
                 stamp = _line_stamp_str(line)
                 if not stamp:
                     continue
-                if stamp > best_any:
+                ts = parse_line_time(line)
+                if ts is not None:
+                    if best_any_ts is None or ts > best_any_ts:
+                        best_any_ts, best_any = ts, stamp
+                elif not best_any or stamp > best_any:
                     best_any = stamp
                 if parse_event_line(line) is not None:
-                    if stamp > best_event:
+                    if ts is not None:
+                        if best_event_ts is None or ts > best_event_ts:
+                            best_event_ts, best_event = ts, stamp
+                    elif not best_event or stamp > best_event:
                         best_event = stamp
                     break
 
@@ -663,6 +692,7 @@ def latest_progress_stamp(maaend_dir: Path | str | None, *, include_gz: bool = F
         return best_event
     if include_gz and not best_any:
         rotated = [f for f in fw_files(maaend_dir, include_gz=True) if f not in active_files]
+        rotated.sort(key=_rotated_sort_key)
         _scan(rotated[-4:])
     return best_event or best_any
 

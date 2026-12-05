@@ -35,6 +35,7 @@ import json
 import logging
 import re
 import stat
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -43,6 +44,8 @@ from pathlib import Path
 from ark_relay.core.config import SERVER_TZ, atomic_write_text
 
 log = logging.getLogger("ark.trigger")
+_DISPATCH_LOCK = threading.Lock()
+_APP_LOG_ERR_SAID: set[str] = set()
 
 MANUAL = "manual_task"
 
@@ -67,8 +70,12 @@ class Task:
     ended: datetime | None = None
 
 
-def _when(s: str) -> datetime:
-    return datetime.fromisoformat(s).replace(tzinfo=SERVER_TZ)
+def _when(s: str) -> datetime | None:
+    try:
+        return datetime.fromisoformat(s).replace(tzinfo=SERVER_TZ)
+    except ValueError:
+        log.warning("解析 AUTO-MAS 调度日志时间戳失败：%r", s)
+        return None
 
 
 def parse(lines) -> list[Task]:
@@ -81,11 +88,15 @@ def parse(lines) -> list[Task]:
             # 同一个任务的「创建任务」行出现两次（轮转旧文件和新文件里各有一份）时只认第一次，
             # 不能让后面那份把已经读到的结束时间冲掉。
             if m.group(2) not in tasks:
-                tasks[m.group(2)] = Task(m.group(2), m.group(3), m.group(4), _when(m.group(1)))
+                ts = _when(m.group(1))
+                if ts is not None:
+                    tasks[m.group(2)] = Task(m.group(2), m.group(3), m.group(4), ts)
         elif m := _END.match(line):
             t = tasks.get(m.group(2) or m.group(3) or m.group(4))
             if t is not None and t.ended is None:
-                t.ended = _when(m.group(1))
+                ts = _when(m.group(1))
+                if ts is not None:
+                    t.ended = ts
     return sorted(tasks.values(), key=lambda t: t.created)
 
 
@@ -106,14 +117,22 @@ def _log_files(automas_dir, now_wall: float | None = None) -> list[Path]:
     rotated: list[tuple[float, str, Path]] = []
     try:
         entries = list(debug.iterdir())
-    except OSError:
+    except FileNotFoundError:
+        entries = []
+    except OSError as exc:
+        log.debug("列 AUTO-MAS 调度日志目录 %s 失败：%s", debug, exc)
+        log.warning("查看调度日志目录失败，本轮判不出任务来源", exc_info=True)
         entries = []
     for p in entries:
         if not _ROTATED.match(p.name):
             continue
         try:
             st = p.stat()
-        except OSError:
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            log.debug("读取轮转调度日志文件属性失败（%s）：%s", p.name, exc)
+            log.warning("读取历史调度日志属性失败，已跳过该文件", exc_info=True)
             continue
         # 只认普通文件：忽略恰好叫 app.log.99 这类名字的子目录，免得挤占 ROTATED_MAX_FILES 名额。
         if not stat.S_ISREG(st.st_mode):
@@ -131,7 +150,11 @@ def _read_tail(path: Path, limit: int) -> str | None:
             size = fh.seek(0, 2)
             fh.seek(max(0, size - limit))
             raw = fh.read()
-    except OSError:
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        log.debug("读取轮转调度日志 %s 失败：%s", path.name, exc)
+        log.warning("读取历史调度日志失败，已跳过该文件", exc_info=True)
         return None
     text = raw.decode("utf-8", errors="replace")
     if size > limit:
@@ -141,15 +164,24 @@ def _read_tail(path: Path, limit: int) -> str | None:
 
 def read(automas_dir) -> list[Task]:
     """The tasks in AUTO-MAS's app.log and its recent rotations (oldest first); [] when
-    app.log cannot be read."""
+    app.log cannot be read (non-FileNotFoundError logs WARNING)."""
     if not automas_dir:
         return []
     files = _log_files(automas_dir)
     path = files[-1]
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    except FileNotFoundError:
         return []
+    except OSError as exc:
+        key = f"{path}:{type(exc).__name__}"
+        if key not in _APP_LOG_ERR_SAID:
+            log.debug("读取 AUTO-MAS 调度日志 %s 失败：%s", path.name, exc)
+            log.warning("读取调度日志失败，本次判不出任务来源", exc_info=True)
+            _APP_LOG_ERR_SAID.clear()
+            _APP_LOG_ERR_SAID.add(key)
+        return []
+    _APP_LOG_ERR_SAID.clear()
     lines: list[str] = []
     for old in files[:-1]:
         got = _read_tail(old, ROTATED_MAX_BYTES)
@@ -177,11 +209,9 @@ def _same_task(a: str, b: str) -> bool:
 
 def tasks_at(tasks: list[Task], when: datetime) -> list[Task]:
     """Every task open when a script attempt started at `when` (two seconds of slack for
-    the clocks' rounding).
-
-    More than one task can be open at once, and app.log does not say which one an
-    attempt belongs to, so hand_started_at requires every open task to be hand-started.
-    """
+    the clocks' rounding). Naive `when` is normalized to SERVER_TZ."""
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=SERVER_TZ)
     return [t for t in tasks
             if t.created <= when + timedelta(seconds=2)
             and (t.ended >= when if t.ended else when - t.created <= OPEN_CAP)]
@@ -201,20 +231,29 @@ _DISPATCH_SAID: set[str] = set()
 
 def _read_dispatches(state_dir) -> list[dict]:
     p = _dispatch_path(state_dir)
-    try:
-        got = json.loads(p.read_text(encoding="utf-8")) if p else []
-    except FileNotFoundError:
-        got = []                        # nothing dispatched yet: the normal case
-    except (OSError, ValueError) as exc:
-        key = f"{p}:{type(exc).__name__}"
-        if key not in _DISPATCH_SAID:
-            log.warning("读不出中继自己发起的运行记录（%s：%s），中继自己开的运行会被当成有人手动开的",
-                        p.name, type(exc).__name__)
-            _DISPATCH_SAID.clear()
-            _DISPATCH_SAID.add(key)
-        return []
-    _DISPATCH_SAID.clear()
-    return got if isinstance(got, list) else []
+    with _DISPATCH_LOCK:
+        try:
+            got = json.loads(p.read_text(encoding="utf-8")) if p else []
+        except FileNotFoundError:
+            got = []                        # nothing dispatched yet: the normal case
+        except (OSError, ValueError) as exc:
+            key = f"{p}:{type(exc).__name__}"
+            if key not in _DISPATCH_SAID:
+                log.debug("读不出中继自己发起的运行记录 %s：%s", p.name, exc)
+                log.warning("读不出中继自己发起的运行记录，中继自己开的运行会被当成有人手动开的", exc_info=True)
+                _DISPATCH_SAID.clear()
+                _DISPATCH_SAID.add(key)
+            return []
+        if not isinstance(got, list):
+            key = f"{p}:not_list"
+            if key not in _DISPATCH_SAID:
+                log.debug("中继运行记录 %s 格式不是列表", p.name if p else DISPATCH_FILE)
+                log.warning("中继自己发起的运行记录格式不是列表，已忽略")
+                _DISPATCH_SAID.clear()
+                _DISPATCH_SAID.add(key)
+            return []
+        _DISPATCH_SAID.clear()
+        return got
 
 
 def note_dispatch(state_dir, what: str, now: datetime | None = None, task_id: str = "") -> None:
@@ -225,18 +264,36 @@ def note_dispatch(state_dir, what: str, now: datetime | None = None, task_id: st
     if p is None:
         return
     now = now or datetime.now(tz=SERVER_TZ)
-    keep = [d for d in _read_dispatches(state_dir)
-            if isinstance(d, dict)
-            and str(d.get("at") or "") >= (now - timedelta(days=KEEP_DAYS)).isoformat()]
-    entry = {"at": now.isoformat(), "what": what}
-    if str(task_id or "").strip():
-        entry["task_id"] = str(task_id).strip()
-    keep.append(entry)
-    try:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(p, json.dumps(keep, ensure_ascii=False))
-    except OSError:
-        log.warning("没能记下中继自己发起的运行（%s），这一趟会被当成有人手动开的", what)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=SERVER_TZ)
+    cutoff = now - timedelta(days=KEEP_DAYS)
+    with _DISPATCH_LOCK:
+        try:
+            raw_list = json.loads(p.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            raw_list = []
+        except (OSError, ValueError) as exc:
+            log.debug("写入中继运行记录前读旧文件 %s 失败：%s", p.name, exc)
+            log.warning("写入中继运行记录前读旧记录失败，不丢弃当前条", exc_info=True)
+            raw_list = []
+        if not isinstance(raw_list, list):
+            log.debug("中继运行记录 %s 格式不是列表", p.name)
+            log.warning("中继自己发起的运行记录格式不对，重置后再记")
+            raw_list = []
+        keep = []
+        for d in raw_list:
+            at = _dispatch_at(d)
+            if at is not None and at >= cutoff:
+                keep.append(d)
+        entry = {"at": now.isoformat(), "what": what}
+        if str(task_id or "").strip():
+            entry["task_id"] = str(task_id).strip()
+        keep.append(entry)
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(p, json.dumps(keep, ensure_ascii=False))
+        except OSError:
+            log.warning("没能记下中继自己发起的运行（%s），这一趟会被当成有人手动开的", what)
 
 
 def _dispatch_at(d) -> datetime | None:

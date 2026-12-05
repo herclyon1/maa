@@ -461,7 +461,7 @@ def _part_essence_followup_lifecycle():
     makeup._dispatch = lambda script: (dispatched_calls.append(script) or (True, "ok"))
     engine.forget_scripts_cache = lambda: cache_clears.append(1)
     engine._automas_snapshot = (
-        lambda: {"tasks": [{"task_info": [{"name": "MaaEnd", "status": "Running"}]}]}
+        lambda: {"tasks": [{"task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "MaaEnd", "status": "Running"}}}}}}]}
         if snap_state["running"]
         else {"tasks": []}
     )
@@ -733,8 +733,8 @@ def _part_silent_skip_fail_loud():
         t_act = datetime(2026, 11, 29, 12, 0, tzinfo=config.SERVER_TZ)
         hold_msg = activity.holding(fake_eng, t_act)
         quarantined = sorted(x.name for x in act_f.parent.glob("2026-11-29.json.corrupt-*"))
-        check("activity.holding on corrupt file: no block, 1 WARNING, file quarantined",
-              (hold_msg, len(g.recs), len(quarantined), act_f.exists()), ("", 1, 1, False))
+        check("activity.holding on corrupt file: no block, WARNINGs emitted, file quarantined",
+              (hold_msg, len(g.recs), len(quarantined), act_f.exists()), ("", 2, 1, False))
         check("activity.holding 6h later still not blocking",
               activity.holding(fake_eng, t_act + timedelta(hours=6)), "")
         check("activity corrupt WARNING has no user-dump wording", any(w in g.recs[0][1] for w in USER_DUMP), False)
@@ -826,9 +826,9 @@ def _part_silent_skip_fail_loud():
     sp_f = am_bad / "data" / "s_maaend" / "Default" / "ConfigFile" / "mxu-MaaEnd.json"
     sp_f.parent.mkdir(parents=True, exist_ok=True)
     sp_f.write_text("{bad", encoding="utf-8")
-    maa_f = am_bad / "config" / "ScriptConfig.json"
+    maa_f = am_bad / "config" / "scripts.yaml"
     maa_f.parent.mkdir(parents=True, exist_ok=True)
-    maa_f.write_text("{bad", encoding="utf-8")
+    maa_f.write_text("{bad: [", encoding="utf-8")
 
     g_wb, rel_wb = _cap(weeklyboss)
     g_sp, rel_sp = _cap(sanity_plan)

@@ -61,6 +61,7 @@ class Watcher:
         self.agreement_seen = 0
         self.logout_seen = 0
         self._shots_broken = False       # 本趟任务截图排队异常仅告警一次
+        self._read_err_warned: set[str] = set()  # 读日志异常按路径去重告警，恢复后清除
 
     # ---------------------------------------------------------------- parsing
 
@@ -112,29 +113,12 @@ class Watcher:
         return notes
 
     def _task_event(self, kind: str, line: str) -> list[str]:
-        notes: list[str] = []
         if kind == "Starting":
-            # 新一趟开始：配置已拷贝完毕，先把旧版本可能留下的收窄路线改回母本
-            notes.extend(self._restore())
             self.failed = []
         elif kind == "Failed":
             when = (_STAMP.match(line) or [None, "?"])[1]
             log.info("自动采集这一趟失败（%s），没走通：%s", when,
                      "、".join(self.failed) if self.failed else "日志里没有点名哪条路线")
-        return notes
-
-    # ---------------------------------------------------------------- effects
-
-    def _restore(self) -> list[str]:
-        from ark_relay.features import collect_retry  # noqa: PLC0415
-        try:
-            back = collect_retry.restore_master(self.cfg)
-        except Exception:
-            log.exception("母本路线改回出错")
-            return []
-        if back:
-            log.info("🔁 新一趟开始，%s", back)
-            return [back]
         return []
 
     # ---------------------------------------------------------------- the files
@@ -166,8 +150,15 @@ class Watcher:
                 self._offset = st.st_size
                 self._last_mtime = st.st_mtime
                 self._read_baks = baks
-        except OSError:
+            self._read_err_warned.discard(str(p))
+        except FileNotFoundError:
             pass
+        except OSError:
+            key = str(p)
+            if key not in self._read_err_warned:
+                self._read_err_warned.add(key)
+                log.debug("初始化定位 MaaEnd 日志末尾失败（%s）", p, exc_info=True)
+                log.warning("初始化定位 MaaEnd 日志末尾失败", exc_info=True)
 
     def _poll_one(self, p: Path | None, *, cpp: bool = False) -> list[str]:
         """按单个日志流增量读取最新字节，并跟进该目录独立的 `.bak.*.log[.gz]` 轮转。"""
@@ -176,7 +167,14 @@ class Watcher:
         try:
             st = p.stat()
             size, mtime = st.st_size, st.st_mtime
+        except FileNotFoundError:
+            return []
         except OSError:
+            key = str(p)
+            if key not in self._read_err_warned:
+                self._read_err_warned.add(key)
+                log.debug("读取 MaaEnd 日志状态失败（%s）", p, exc_info=True)
+                log.warning("读取 MaaEnd 日志状态失败，日志跟踪暂时失明", exc_info=True)
             return []
         offset = self._cpp_offset if cpp else self._offset
         last_mtime = self._cpp_last_mtime if cpp else self._last_mtime
@@ -226,8 +224,16 @@ class Watcher:
             with opener as fh:
                 fh.seek(offset)
                 data = fh.read()
-        except (OSError, EOFError, zlib.error):
+        except FileNotFoundError:
             return []
+        except (OSError, EOFError, zlib.error):
+            key = str(p)
+            if key not in self._read_err_warned:
+                self._read_err_warned.add(key)
+                log.debug("读取 MaaEnd 日志内容失败（%s）", p, exc_info=True)
+                log.warning("读取 MaaEnd 日志内容失败，采集与看门狗已漏读本段日志", exc_info=True)
+            return []
+        self._read_err_warned.discard(str(p))
         if not data:
             return []
         prev_tail = self._cpp_tail if cpp else self._tail

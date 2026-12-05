@@ -18,6 +18,7 @@ import re
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import traceback
 
@@ -227,21 +228,21 @@ def check_sig_compat(up_sig: inspect.Signature, ours_sig: inspect.Signature, *, 
 
 
 def _sig_mismatch(old, fn) -> str:
-    """校验我们的覆盖函数 `fn` 能否安全承接上游 `old` 的全部合法调用；兼容返空串，否则返纯中文原因。"""
+    """校验我们的覆盖函数 `fn` 能否安全承接上游 `old` 的全部合法调用；兼容返空串，否则返纯中文原因（签名解析失败 fail-closed）。"""
     try:
         up_sig = inspect.signature(old)
         ours_sig = inspect.signature(fn)
     except (TypeError, ValueError):
-        return ""
+        return "上游参数签名无法解析"
     return check_sig_compat(up_sig, ours_sig)
 
 
 def _contract_params_mismatch(old, expected_params) -> str:
-    """通过统一签名引擎按契约 `params` 双向核验上游签名（与静态探针 100% 对齐）。"""
+    """通过统一签名引擎按契约 `params` 双向核验上游签名（与静态探针 100% 对齐；解析失败 fail-closed）。"""
     try:
         up_sig = inspect.signature(old)
     except (TypeError, ValueError):
-        return ""
+        return "上游参数签名无法解析"
     contract_sig = _params_to_signature(tuple(expected_params))
     if why := check_sig_compat(up_sig, contract_sig):
         return why
@@ -352,11 +353,18 @@ class _Marker:
     """ok-script 仅执行定义有顶层类的文件；此类不继承 BaseTask，确保 onetime_tasks 零偏移。"""
 
 
+def _is_stop_exc(exc) -> bool:
+    """判断异常是否为 OK-WW 主动停任务信号（TaskDisabledException），凡捕获 Exception 前均需放行。"""
+    return TaskDisabledException is not Exception and isinstance(exc, TaskDisabledException)
+
+
 def _screen_read(task):
-    """整屏 OCR 一次，返回 (boxes, 拼接文本)；失败时返回 ([], 错误描述)。"""
+    """整屏 OCR 一次，返回 (boxes, 拼接文本)；失败时返回 ([], 错误描述)，停任务信号照抛。"""
     try:
         found = task.ocr(box=task.box_of_screen(0.0, 0.0, 1.0, 1.0)) or []
     except Exception as exc:
+        if _is_stop_exc(exc):
+            raise
         return [], f"读不出（{exc!r}）"
     return found, " ".join(str(b) for b in found)
 
@@ -394,8 +402,9 @@ def _say_if_kicked(task, where) -> bool:
         return False
     try:
         task._ark_kicked = True
-    except Exception:  # noqa: BLE001
-        pass
+    except AttributeError as exc:
+        if logger is not None:
+            logger.warning(f"ark: 标记 _ark_kicked 失败：{exc!r}")
     task.log_info(f"{KICKED_LINE}{where}屏幕上读到：{said[:200]}")
     return True
 
@@ -451,5 +460,8 @@ def _topup_takes_backup(task, where) -> bool:
 def _shot(task, name):
     try:
         task.screenshot(name)
-    except Exception:
-        pass
+    except Exception as exc:
+        if _is_stop_exc(exc):
+            raise
+        if logger is not None:
+            logger.warning(f"ark: 留证截图 {name} 失败：{exc!r}")

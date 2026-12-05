@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _parts import check, fails, fx_dir, require, run_parts, tmpdir
+from _parts import check, copy_automas_yaml, dump_yaml, fails, fx_dir, mas_queue, mas_script, require, run_parts, tmpdir, write_mas_yaml
 
 _SHARED = (check, fails, fx_dir, require, tmpdir)
 
@@ -27,21 +27,22 @@ class _Lines(logging.Handler):
 
 def _maaend_automas(automas: Path, master: Path, automas_fx: Path, maaend: Path, edit) -> Path:
     """An AUTO-MAS dir holding the MaaEnd master `master`, each of its tasks passed through
-    `edit`, whose ScriptConfig points the MaaEnd script at `maaend`."""
+    `edit`, whose scripts.yaml points the MaaEnd script at `maaend`."""
+    from ark_relay.core import mastercfg
     cfg = automas / "data" / "59da8762" / "Default" / "ConfigFile"
     cfg.mkdir(parents=True)
     data = json.loads(master.read_text(encoding="utf-8"))
     for t in data["instances"][0]["tasks"]:
         edit(t)
     (cfg / "mxu-MaaEnd.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    shutil.copytree(automas_fx, automas / "config")
-    sc = automas / "config" / "ScriptConfig.json"
-    d = json.loads(sc.read_text(encoding="utf-8"))
-    for inst in d["instances"]:
-        info = d[inst["uid"]]["Info"]
+    copy_automas_yaml(automas_fx.parent, automas)
+    sc = automas / "config" / "scripts.yaml"
+    d = mastercfg.read(sc)
+    for _entry, node in mastercfg.iter_nodes(d):
+        info = node.get("Info") or {}
         if "maaend" in str(info.get("Path", "")).lower():
             info["Path"] = str(maaend)
-    sc.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+    sc.write_text(dump_yaml(d), encoding="utf-8")
     return automas
 
 
@@ -203,14 +204,16 @@ def _part_annihilation_not_healed_by_routine():
 
     def automas_dir() -> Path:
         root = tmpdir()
-        (root / "config").mkdir()
-        sc = {"instances": [{"uid": "s-MAA"}], "s-MAA": {"Info": {"Name": "MAA", "Path": r"D:\ark\MAA"}}}
-        qc = {"instances": [{"uid": "q0"}], "q0": {
-            "Info": {"Name": "早班", "TimeEnabled": True},
-            "SubConfigsInfo": {"TimeSet": {"instances": [], "t0": {"Info": {"Enabled": True, "Time": "09:00"}}},
-                               "QueueItem": {"instances": [], "i0": {"Info": {"ScriptId": "s-MAA"}}}}}}
-        (root / "config" / "ScriptConfig.json").write_text(json.dumps(sc), encoding="utf-8")
-        (root / "config" / "QueueConfig.json").write_text(json.dumps(qc), encoding="utf-8")
+        write_mas_yaml(
+            root,
+            scripts=[mas_script("s-MAA", "MaaConfig", {"Info": {"Name": "MAA", "Path": r"D:\ark\MAA"}})],
+            queues=[mas_queue(
+                "q0",
+                {"Name": "早班", "TimeEnabled": True},
+                times=[("t0", {"Enabled": True, "Time": "09:00"})],
+                items=[("i0", {"ScriptId": "s-MAA"})],
+            )],
+        )
         return root
 
 
@@ -410,23 +413,22 @@ def _part_annihilation_status():
 
 
     def user(week, switch="Annihilation"):
-        return {"Info": {"Name": "arknights", "Annihilation": switch, "IfQuickConfig": True},
+        return {"Info": {"Name": "arknights", "IfQuickConfig": True}, "Task": {"Annihilation": switch},
                 "Data": {"AnnihilationCompletedWeek": week}}
 
 
     def world(backend_user, file_user=None, mode="up"):
         root = tmpdir()
         automas = root / "automas"
-        (automas / "config").mkdir(parents=True)
-        cfg = {
-            "instances": [{"uid": MAA_SID}, {"uid": END_SID}],
-            MAA_SID: {"Info": {"Name": "MAA", "Path": "D:\\ark\\maa"},
-                      "SubConfigsInfo": {"UserData": {"instances": [{"uid": MAA_UID}],
-                                                      MAA_UID: file_user or backend_user}}},
-            END_SID: {"Info": {"Name": "MaaEnd", "Path": "D:\\ark\\maaend"},
-                      "SubConfigsInfo": {"UserData": {END_UID: {"Info": {"Name": "endfield"}}}}},
-        }
-        (automas / "config" / "ScriptConfig.json").write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+        write_mas_yaml(
+            automas,
+            scripts=[
+                mas_script(MAA_SID, "MaaConfig", {"Info": {"Name": "MAA", "Path": "D:\\ark\\maa"}},
+                           users=[(MAA_UID, file_user or backend_user)]),
+                mas_script(END_SID, "MaaEndConfig", {"Info": {"Name": "MaaEnd", "Path": "D:\\ark\\maaend"}},
+                           users=[(END_UID, {"Info": {"Name": "endfield"}})]),
+            ],
+        )
         be = Backend(backend_user, mode)
         urllib.request.urlopen = be.urlopen
         return A.WeeklyGate(root / "state", automas), be
@@ -489,7 +491,7 @@ def _part_annihilation_status():
         check("no alarm line", g.switch_off_line(MON_0846), "")
 
         print("\n[never recorded: not done]")
-        g, be = world({"Info": {"Name": "arknights", "Annihilation": "Annihilation"}})
+        g, be = world({"Info": {"Name": "arknights"}, "Task": {"Annihilation": "Annihilation"}})
         check("no Data section -> not done", g.settings(MON_0846)["本周已完成"], False)
 
         print("\n[backend down: the file is safe and read]")
@@ -584,10 +586,10 @@ def _part_annihilation_unreadable_none():
         check("AUTO-MAS unreadable", A.WeeklyGate(None, Path("automas")).settings(MON),
               {"本周已完成": None, "当前": ""})
     check("no AUTO-MAS dir", A.WeeklyGate(None, None).settings(MON), {"本周已完成": None, "当前": ""})
-    done = {"Info": {"Annihilation": "Annihilation"}, "Data": {"AnnihilationCompletedWeek": A.week_key(MON)}}
+    done = {"Task": {"Annihilation": "Annihilation"}, "Data": {"AnnihilationCompletedWeek": A.week_key(MON)}}
     with mock.patch.object(A, "_maa_user", lambda d: done):
         check("readable and done", A.WeeklyGate(None, Path("automas")).settings(MON)["本周已完成"], True)
-    not_done = {"Info": {"Annihilation": "Annihilation"}, "Data": {}}
+    not_done = {"Task": {"Annihilation": "Annihilation"}, "Data": {}}
     with mock.patch.object(A, "_maa_user", lambda d: not_done):
         check("readable, never recorded: False", A.WeeklyGate(None, Path("automas")).settings(MON)["本周已完成"], False)
 
@@ -596,17 +598,17 @@ def _part_annihilation_unreadable_none():
     check("Monday 03:59 is the old one", A.week_key(datetime(2026, 10, 12, 3, 59, tzinfo=SERVER_TZ)), "2026-W41")
 
     print("\n[tomorrow's plan says it cannot tell]")
+    from ark_relay.core import mastercfg
     automas = tmpdir() / "automas"
-    shutil.copytree(AUTOMAS_FX, automas / "config")
-    sc = automas / "config" / "ScriptConfig.json"
-    cfg = json.loads(sc.read_text(encoding="utf-8"))
-    for inst in cfg["instances"]:
-        node = cfg[inst["uid"]]
-        if node.get("Info", {}).get("Path", "").lower().endswith("maa"):
-            for uid, user in node["SubConfigsInfo"]["UserData"].items():
+    copy_automas_yaml(AUTOMAS_FX.parent, automas)
+    sc = automas / "config" / "scripts.yaml"
+    cfg = mastercfg.read(sc)
+    for entry, node in mastercfg.iter_nodes(cfg):
+        if entry.get("type") == "MaaConfig":
+            for user in mastercfg.script_users(entry, node).values():
                 if isinstance(user, dict):
-                    user["Info"]["Annihilation"] = "Annihilation"
-    sc.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+                    user.setdefault("Task", {})["Annihilation"] = "Annihilation"
+    sc.write_text(dump_yaml(cfg), encoding="utf-8")
     plan._tomorrow = lambda: TUE_NOON
     with mock.patch.object(A, "_maa_user", lambda d: {}):
         plan._last_error.clear()
@@ -623,22 +625,22 @@ def _part_annihilation_unreadable_none():
         lines = [ln.strip() for ln in plan.next_plan(automas).splitlines() if "剿灭" in ln]
     check("readable, not done: the map, as before", bool(lines) and all("读不到" not in ln for ln in lines), True)
 
-    print("\n[a ScriptConfig.json of the wrong shape: settings() raises, the plan still says 读不到]")
+    print("\n[a scripts.yaml of the wrong shape: settings() returns unknown + warns once, plan answers None]")
     bad = tmpdir() / "bad"
     (bad / "config").mkdir(parents=True)
-    (bad / "config" / "ScriptConfig.json").write_text("[]", encoding="utf-8")
+    (bad / "config" / "scripts.yaml").write_text("[]", encoding="utf-8")
+    A._FILE_ERR_SAID.clear()
     grab = Grab()
     logging.getLogger().addHandler(grab)
     with mock.patch.object(A, "_going_down", lambda: True):      # read the file, skip the backend
-        try:
-            A.WeeklyGate(None, bad).settings(MON)
-            raised = False
-        except AttributeError:
-            raised = True
-        check("settings() raises", raised, True)
+        check("settings() returns unknown on bad shape",
+              A.WeeklyGate(None, bad).settings(MON), {"本周已完成": None, "当前": ""})
         check("plan answers None", plan._annihilation_done_tomorrow(bad), None)
     logging.getLogger().removeHandler(grab)
-    check("one WARNING", len([r for r in grab.records if "剿灭" in r.getMessage()]), 1)
+    check("one WARNING per layer (annihilation read + plan)",
+          (len([r for r in grab.records if r.name == "ark.annihilation" and "剿灭" in r.getMessage()]),
+           len([r for r in grab.records if r.name == "ark.plan" and "剿灭" in r.getMessage()])),
+          (1, 1))
 
     print("\n" + ("FAILED: " + ", ".join(fails) if fails else "all checks passed"))
     sys.exit(1 if fails else 0)
@@ -1158,13 +1160,13 @@ def _part_sanity_plan_reward_names():
 
     print("\n[set_plan(): MaaEnd's definition unreadable -> refuse rather than guess]")
     am3 = setup("nodefs")
-    sc = am3 / "config" / "ScriptConfig.json"
-    d = json.loads(sc.read_text(encoding="utf-8"))
-    for inst in d["instances"]:
-        info = d[inst["uid"]]["Info"]
+    sc = am3 / "config" / "scripts.yaml"
+    d = mastercfg.read(sc)
+    for _entry, node in mastercfg.iter_nodes(d):
+        info = node.get("Info") or {}
         if str(info.get("Path", "")) == str(MAAEND):
             info["Path"] = str(tmpdir() / "no-maaend-here")
-    sc.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+    sc.write_text(dump_yaml(d), encoding="utf-8")
     ok, msg = sanity_plan.set_plan(am3, "OperatorProgression", "OperatorEXP", "CognitiveCarriers")
     check("refused", ok, False)
     check("says the definition could not be read", "读不到" in msg, True)
@@ -1540,9 +1542,9 @@ def _part_weeklyboss_cycle():
     _real_write = W._write
 
 
-    def _spy(f, cfg):
+    def _spy(f, cfg, **kw):
         order.append(Path(f).name)
-        return _real_write(f, cfg)
+        return _real_write(f, cfg, **kw)
 
 
     W._write = _spy
@@ -1554,7 +1556,7 @@ def _part_weeklyboss_cycle():
     check("…and listed", W.TASK_NAME in tasks(), True)
     (CFG / "DailyTask.json").write_text(json.dumps({W.KEY: []}), encoding="utf-8")
     (CFG / "FarmEchoTask.json").write_text(json.dumps({"Teleport to Boss": "No"}), encoding="utf-8")
-    W._write = lambda f, cfg: False if Path(f).name == W.FARM else _real_write(f, cfg)
+    W._write = lambda f, cfg, **kw: False if Path(f).name == W.FARM else _real_write(f, cfg, **kw)
     try:
         g.enforce(MON)
     finally:
@@ -1584,10 +1586,9 @@ def _part_weeklyboss_reopen():
     (CFG / "FarmEchoTask.json").write_text(json.dumps({}), encoding="utf-8")
 
     MON = datetime(2026, 9, 7, 8, 48, tzinfo=SERVER_TZ)          # 2026-W37
-    (STATE / "weeklyboss.json").write_text(json.dumps(
-        {"enabled": True, "index": 1, "count": 3, "level": "90",
-         "name": "千傀重楼", "done_week": "2026-W36"}), encoding="utf-8")
     g = W.WeeklyBossGate(STATE, TMP / "automas")
+    g._save({"enabled": True, "index": 1, "count": 3, "level": "90",
+             "name": "千傀重楼", "done_week": "2026-W36"})
 
     print("[机器上 09-07 的状态：上周领满，周一开机]")
     line = g.maybe_reopen(MON)
@@ -1672,6 +1673,7 @@ def _part_garden_gate():
     from ark_relay.features import annihilation as garden
     from ark_relay.features.annihilation import week_key
     from ark_relay.core.config import SERVER_TZ
+    from ark_relay.core.statestore import StateStore
 
 
     def test_week_boundary() -> None:
@@ -1719,7 +1721,7 @@ def _part_garden_gate():
         check("第一次记账有回话", bool(msg), True)
         check("记账**不碰配置**（落盘留给 enforce）",
               garden.TASK_NAME in _read(automas), True)
-        check("状态文件记下了本周", json.loads((tmp / "state.json").read_text())["weekly"]["garden"]["done_week"],
+        check("状态文件记下了本周", StateStore(tmp, read_only=True).get("weekly", "garden")["done_week"],
               week_key(now))
         check("同一周重复记账不再啰嗦", g.on_success(now), "")
 
@@ -1732,10 +1734,10 @@ def _part_garden_gate():
         nxt = now + timedelta(days=7)
         check("新的一周会把检查放回去", g.enforce(nxt), True)
         check("检查回来了", garden.TASK_NAME in _read(automas), True)
-        check("过期记账留给开机清", json.loads((tmp / "state.json").read_text())["weekly"]["garden"].get("done_week"),
+        check("过期记账留给开机清", StateStore(tmp, read_only=True).get("weekly", "garden").get("done_week"),
               week_key(now))
         check("开机清账并说新的一周", bool(g.maybe_reopen(nxt)), True)
-        check("过期记账已清掉", json.loads((tmp / "state.json").read_text())["weekly"].get("garden") or {}, {})
+        check("过期记账已清掉", StateStore(tmp, read_only=True).get("weekly", "garden") or {}, {})
 
         g.on_success(nxt)
         real_write = garden.atomic_write_text
@@ -1905,9 +1907,17 @@ def _part_nest_patch_visible():
     from ark_relay.features.okww_overlay import nest_patch_present
 
 
+    import hashlib
+    _FAKE_OVERLAY = b"# fake installed overlay\n"
+    _FAKE_SHA = hashlib.sha256(_FAKE_OVERLAY).hexdigest()[:16]
+
     def okww(_body):
-        """An OK-WW folder; presence is read from the overlay report, not from its files."""
-        return tmpdir()
+        """An OK-WW folder with an installed ark_overrides.py matching _FAKE_SHA."""
+        root = tmpdir()
+        dest = okww_overlay.target(root)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(_FAKE_OVERLAY)
+        return root
 
 
     print("[改动在不在，看 OK-WW 自己写下的那份报告，不看配置也不看源文件]")
@@ -1915,18 +1925,22 @@ def _part_nest_patch_visible():
     _real_report = okww_overlay.last_report
     try:
         okww_overlay.last_report = lambda: {"applied": ["NightmareNestTask.find_nest"],
-                                            "skipped": [], "error": ""}
+                                            "skipped": [], "error": "", "overlay_sha": _FAKE_SHA}
         check("绑上了就是在", nest_patch_present(okww(None)), True)
         okww_overlay.last_report = lambda: {
-            "applied": [], "error": "",
+            "applied": [], "error": "", "overlay_sha": _FAKE_SHA,
             "skipped": [{"what": "NightmareNestTask.find_nest", "why": "上游正文变了"}]}
         check("被跳过了就是不在", nest_patch_present(okww(None)), False)
-        okww_overlay.last_report = lambda: {"error": "Traceback ..."}
+        okww_overlay.last_report = lambda: {"error": "Traceback ...", "overlay_sha": _FAKE_SHA}
         check("整个文件炸了也是不在", nest_patch_present(okww(None)), False)
-        okww_overlay.last_report = lambda: {"applied": ["NightmareNestTask.find_nest"], "error": "Traceback ..."}
+        okww_overlay.last_report = lambda: {"applied": ["NightmareNestTask.find_nest"], "error": "Traceback ...",
+                                            "overlay_sha": _FAKE_SHA}
         check("raised after binding find_nest: present", nest_patch_present(okww(None)), True)
-        okww_overlay.last_report = lambda: {"applied": ["FarmEchoTask.run"], "error": "Traceback ..."}
+        okww_overlay.last_report = lambda: {"applied": ["FarmEchoTask.run"], "error": "Traceback ...",
+                                            "overlay_sha": _FAKE_SHA}
         check("raised before binding find_nest: absent", nest_patch_present(okww(None)), False)
+        okww_overlay.last_report = lambda: {"applied": ["NightmareNestTask.find_nest"], "overlay_sha": "0000000000000000"}
+        check("报告 sha 过期时说不知道，不拿旧报告当真", nest_patch_present(okww(None)), None)
         okww_overlay.last_report = lambda: {}
         check("还没有报告时说不知道，不瞎猜", nest_patch_present(okww(None)), None)
     finally:
@@ -1941,14 +1955,16 @@ def _part_nest_patch_visible():
     zh = {"Tacet Discord Nest": "残象聚落"}
 
     os.environ["ARK_OKWW_DIR"] = str(okww(None))
-    okww_overlay.last_report = lambda: {"applied": ["NightmareNestTask.find_nest"], "skipped": []}
+    okww_overlay.last_report = lambda: {"applied": ["NightmareNestTask.find_nest"], "skipped": [],
+                                        "overlay_sha": _FAKE_SHA}
     good = plan._okww_nest_bit({}, nest, [], zh)
     if good is None:
         print("  · 这一段的函数名变了，跳过（下面的标题检查照跑）")
     else:
         check("贴上了就照常说只打南丘", "只打落渊南丘" in good, True)
         okww_overlay.last_report = lambda: {
-            "applied": [], "skipped": [{"what": "NightmareNestTask.find_nest", "why": "结构变了"}]}
+            "applied": [], "overlay_sha": _FAKE_SHA,
+            "skipped": [{"what": "NightmareNestTask.find_nest", "why": "结构变了"}]}
         import logging as _logging
         _nest_warns: list[str] = []
 
@@ -2033,8 +2049,8 @@ def _part_nest_strings_pinned():
     from ark_relay.features import outcome as collector_okww, outcome
 
 
-    patched = (Path(__file__).resolve().parents[1] / "ark_relay" / "features" / "okww_files"
-               / "ark_overrides.tasks.py").read_text(encoding="utf-8")
+    from ark_relay.features import okww_overlay
+    patched = okww_overlay.source_text()
 
     print("[读的那两句话，写的一侧必须还在补丁源码里]")
     check("「已打满」在补丁里", outcome._NEST_ALL_FULL in patched, True)
@@ -2410,10 +2426,17 @@ def _part_boss_table_matches():
 
 
 def _part_sanity_plan_write_rollback():
-    """sanity_plan.set_plan handles backup/write/rollback PermissionError without crashing phone batches."""
+    """sanity_plan.set_plan handles backup/write/rollback PermissionError without crashing phone batches;
+    the backup goes to <state>/backups (config.backup_file), never beside the master."""
+    import os
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from ark_relay.features import phone as inbox
     from ark_relay.features import sanity_plan
+
+    STATE = tmpdir()
+    saved_sd = os.environ.get("ARK_STATE_DIR")
+    os.environ["ARK_STATE_DIR"] = str(STATE)
+    BAKS = STATE / "backups" / "mxu-MaaEnd.json"
 
     def make_master(name: str) -> tuple[Path, Path, str]:
         root = tmpdir() / name / "automas"
@@ -2439,31 +2462,32 @@ def _part_sanity_plan_write_rollback():
         mf.write_text(raw, encoding="utf-8")
         return root, mf, raw
 
-    saved_write = sanity_plan.atomic_write_text
-    saved_copy2 = sanity_plan.shutil.copy2
+    def baks() -> list[Path]:
+        return sorted(BAKS.glob("mxu-MaaEnd.json.*.bak"))
+
+    def corrupt_then_fail(path, text, newline=None):
+        Path(path).write_text("{corrupt", encoding="utf-8")
+        raise OSError("disk full")
+
+    saved = (sanity_plan.atomic_write_text, sanity_plan.atomic_write_bytes, sanity_plan.backup_file)
 
     try:
         print("[1. 目标文件被锁：atomic_write_text 报 PermissionError 且原文件未坏 → 不覆写、不抛异常、批处理不中断]")
         am, mf, before = make_master("locked-intact")
-        copy_calls = []
-
-        def lock_copy2(src, dst, *a, **kw):
-            copy_calls.append((Path(src), Path(dst)))
-            if Path(dst) == mf:
-                raise PermissionError(13, "target file locked", str(dst))
-            return saved_copy2(src, dst, *a, **kw)
+        written_back: list = []
 
         def lock_write(path, text, newline=None):
             raise PermissionError(13, "file locked by MaaEnd", str(path))
 
-        sanity_plan.shutil.copy2 = lock_copy2
         sanity_plan.atomic_write_text = lock_write
+        sanity_plan.atomic_write_bytes = lambda path, data: written_back.append(Path(path))
         ok, msg = sanity_plan.set_plan(am, "Essence")
         check("返回失败而非未捕获 PermissionError", ok, False)
         check("说明原文件未改动", "写入失败，原文件未改动" in msg, True)
-        check("没有往锁住的原文件写回", [dst for _, dst in copy_calls if dst == mf], [])
+        check("没有往锁住的原文件写回", written_back, [])
         check("原文件内容一字未动", mf.read_text(encoding="utf-8"), before)
-        check("未留多余的空跑备份文件", list(mf.parent.glob("*.bak-*")), [])
+        check("备份在 state 目录，母本旁边什么也没留",
+              (len(baks()), sorted(p.name for p in mf.parent.iterdir())), (1, ["mxu-MaaEnd.json"]))
 
         print("\n[1b. 手机指令批处理：sanity_plan 遇文件锁后继续执行后续指令并保留完整回执]")
         box = inbox.Inbox(tmpdir() / "state", automas_dir=am)
@@ -2482,47 +2506,41 @@ def _part_sanity_plan_write_rollback():
 
         print("\n[2. 写入中途损坏原文件且目标可写 → 正常从备份回滚]")
         am2, mf2, before2 = make_master("corrupt-rollback")
-        sanity_plan.shutil.copy2 = saved_copy2
-
-        def corrupt_then_fail(path, text, newline=None):
-            Path(path).write_text("{corrupt", encoding="utf-8")
-            raise OSError("disk full")
-
+        sanity_plan.atomic_write_bytes = saved[1]
         sanity_plan.atomic_write_text = corrupt_then_fail
         ok, msg = sanity_plan.set_plan(am2, "Essence")
         check("返回失败并说明已回滚", (ok, "写入失败，已回滚" in msg), (False, True))
         check("原文件已恢复成备份内容", mf2.read_text(encoding="utf-8"), before2)
 
-        print("\n[3. 原文件损坏/不可读且回滚也报 PermissionError → 不抛异常并保留备份名]")
+        print("\n[3. 原文件损坏且回滚也报 PermissionError → 不抛异常并点出备份在哪]")
         am3, mf3, _before3 = make_master("rollback-fail")
 
-        def fail_rollback_copy2(src, dst, *a, **kw):
-            if Path(dst) == mf3:
-                raise PermissionError(13, "rollback denied", str(dst))
-            return saved_copy2(src, dst, *a, **kw)
+        def fail_rollback(path, data):
+            raise PermissionError(13, "rollback denied", str(path))
 
-        sanity_plan.shutil.copy2 = fail_rollback_copy2
+        sanity_plan.atomic_write_bytes = fail_rollback
         sanity_plan.atomic_write_text = corrupt_then_fail
         ok, msg = sanity_plan.set_plan(am3, "Essence")
-        baks3 = list(mf3.parent.glob("*.bak-*"))
         check("回滚失败也不抛异常", ok, False)
-        check("回执说明未能回滚并点出备份名",
-              ("未能回滚" in msg, bool(baks3) and baks3[0].name in msg), (True, True))
+        check("回执说明未能回滚并点出备份", ("未能回滚" in msg, bool(baks()) and str(baks()[-1]) in msg), (True, True))
 
         print("\n[4. 备份阶段自身报 PermissionError → 不抛异常、原文件未动]")
         am4, mf4, before4 = make_master("backup-fail")
 
-        def fail_backup_copy2(src, dst, *a, **kw):
-            raise PermissionError(13, "dir read-only", str(dst))
+        def fail_backup(src, tag="", *a, **kw):
+            raise PermissionError(13, "dir read-only", str(src))
 
-        sanity_plan.shutil.copy2 = fail_backup_copy2
-        sanity_plan.atomic_write_text = saved_write
+        sanity_plan.backup_file = fail_backup
+        sanity_plan.atomic_write_text, sanity_plan.atomic_write_bytes = saved[0], saved[1]
         ok, msg = sanity_plan.set_plan(am4, "Essence")
         check("备份失败返回失败不抛异常", (ok, "备份母本失败" in msg), (False, True))
         check("原文件未动", mf4.read_text(encoding="utf-8"), before4)
     finally:
-        sanity_plan.atomic_write_text = saved_write
-        sanity_plan.shutil.copy2 = saved_copy2
+        sanity_plan.atomic_write_text, sanity_plan.atomic_write_bytes, sanity_plan.backup_file = saved
+        if saved_sd is None:
+            os.environ.pop("ARK_STATE_DIR", None)
+        else:
+            os.environ["ARK_STATE_DIR"] = saved_sd
 
 
 if __name__ == "__main__":

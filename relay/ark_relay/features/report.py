@@ -47,8 +47,18 @@ def record(store, code_version: str, ok: bool, transitional: bool = False,
         row["failed"] = int(row.get("failed") or 0) + 1
     row.setdefault("since", datetime.now(tz=SERVER_TZ).isoformat(timespec="seconds"))
     board[code_version] = row
-    for old in sorted(board)[:-KEEP_VERSIONS]:
-        board.pop(old, None)
+    if len(board) > KEEP_VERSIONS:
+        def _since_key(ver: str) -> tuple[float, str]:
+            raw_since = (board.get(ver) or {}).get("since")
+            try:
+                t = datetime.fromisoformat(str(raw_since))
+                if t.tzinfo is None:
+                    t = t.replace(tzinfo=SERVER_TZ)
+                return (t.timestamp(), ver)
+            except (TypeError, ValueError):
+                return (0.0, ver)
+        for old in sorted(board, key=_since_key)[:-KEEP_VERSIONS]:
+            board.pop(old, None)
     store.set("versions", "scoreboard", board)
 
 
@@ -61,12 +71,15 @@ def line(store, code_version: str) -> str:
         return f"代码 v{code_version} · 这版还没跑过一趟"
     runs, failed = int(row["runs"]), int(row.get("failed") or 0)
     since = ""
-    try:
-        t = datetime.fromisoformat(str(row.get("since") or ""))
-        # Machine time, like every other line of relay.log.
-        since = f"（自 {t.astimezone(SERVER_TZ):%m-%d %H:%M} 起）"
-    except ValueError:
-        pass
+    raw_since = row.get("since")
+    if raw_since:
+        try:
+            t = datetime.fromisoformat(str(raw_since))
+            # Machine time, like every other line of relay.log.
+            since = f"（自 {t.astimezone(SERVER_TZ):%m-%d %H:%M} 起）"
+        except ValueError as exc:
+            log.debug("版本 v%s 记分起始时间 %r 解析失败：%s", code_version, raw_since, exc)
+            log.warning("版本记分起始时间格式异常，已跳过展示", exc_info=True)
     if failed:
         return f"代码 v{code_version} · 这版跑过 {runs} 趟，失败 {failed} 趟{since}"
     return f"代码 v{code_version} · 这版跑过 {runs} 趟，一趟没失败{since}"
@@ -130,17 +143,20 @@ def _alert_daily_missing_readings(entries: list[dict]) -> None:
             elif farm and runs and e.get("sanity") is None and not raw.get("sanity_exhausted"):
                 log.warning("终末地剩余理智读数缺失，已从日报省略（记录 %s）", rid)
         elif script == "OK-WW":
-            unread_steps = [str(s) for s in (raw.get("okww_steps") or [])
+            raw_steps = list(raw.get("okww_steps") or []) + list(raw.get("okww_step_errors") or [])
+            unread_steps = [str(s) for s in raw_steps
                             if "没读到" in str(s) and core.UNVERIFIED_STEP not in str(s)]
             if unread_steps:
                 log.warning("鸣潮今日有 %d 项步骤未读到完整结果，已从日报省略：%s（记录 %s）",
                             len(unread_steps), "、".join(unread_steps), rid)
+            other_step_errs = [str(s) for s in (raw.get("okww_step_errors") or [])
+                               if str(s) not in unread_steps and core.UNVERIFIED_STEP not in str(s)]
+            if other_step_errs:
+                log.warning("鸣潮今日有 %d 项步骤异常，已从日报省略：%s（记录 %s）",
+                            len(other_step_errs), "、".join(other_step_errs), rid)
     for script, items in core.day_unverified_items(entries):
         log.warning("%s 今日有 %d 项没读到游戏内完成证据，已从日报省略：%s",
                     core._game(script), len(items), "、".join(items))
-    if unjudged := core.day_unjudged_items(entries):
-        log.warning("终末地今日有 %d 项日志未读到核验记录，已从日报省略：%s",
-                    len(unjudged), "、".join(unjudged))
 
 
 def _has_day_external_anomalies(state_dir, day: str) -> bool:
@@ -216,7 +232,9 @@ def _report_cutoff(eng, now: datetime) -> datetime:
     hhmm = times[-1] if times else eng.cfg.last_run_after
     try:
         hh, mm = (int(x) for x in hhmm.split(":"))
-    except ValueError:
+    except ValueError as exc:
+        log.debug("日报截止时刻 %r 格式无效：%s", hhmm, exc)
+        log.warning("日报截止时刻格式无效，暂按 21:30 处理", exc_info=True)
         hh, mm = 21, 30
     return now.replace(hour=hh, minute=mm, second=0, microsecond=0)
 
@@ -399,20 +417,25 @@ def _maybe_daily_report(eng, now: datetime | None = None) -> None:
         # Do not mark it sent - retry on the next tick rather than lose the day.
         log.error("日报推送失败，稍后重试: %s", "；".join(errors))
         return
-    eng.state.mark_report_sent(day)
+    try:
+        eng.state.mark_report_sent(day)
+    except StateCorruptError as exc:
+        log.debug("当日日报发送后写入已发标记失败：%s", exc)
+        log.error("当日日报发送后写入已发记录失败", exc_info=True)
     log.info("📋 %s 日报已推送（%d 条记录）", day, len(entries))
     _attach_tacet_shots(eng, day)
 
 
 def _compose_daily(eng, day: str, entries: list[dict]) -> tuple[str, str]:
-    """按严格正向白名单 Schema 组装用户日报（绝对 0 字节报错/失败/自愈/没读到文案，报错一律推企微群）。"""
+    """按严格正向白名单 Schema 组装用户日报（单家卡池未读到留纯中文中性占位，其余照常显示；报错一律推企微群）。"""
     # 先从原始历史日志刷新 raw，保证解析升级后字段一致
     entries = [collector.refresh_raw(e, eng.cfg.history_dir, getattr(eng.cfg, "maaend_dir", None))
                for e in entries]
     _fill_single_run_sanity(entries)
     tomorrow = plan.next_plan(eng.cfg.automas_dir)
     act = plan.activity_countdown(eng.cfg.automas_dir)
-    # 卡池倒计时：读不到或异常时 log.warning 直推企微群，日报里那一块写「卡池：没取到」加原因（12-01 起不再整块省略）
+    # 卡池倒计时按 12-01 拍板：单家未读到时交给 banners.render 留中性占位并保留其余两家；
+    # 含非白话/英文异常名时先收敛为游戏名，外层整体异常仅走 log.warning 推群，绝不把 str(exc) 塞进日报正文
     pool = ""
     try:
         bnow = datetime.now(tz=SERVER_TZ).replace(tzinfo=None)
@@ -424,15 +447,24 @@ def _compose_daily(eng, day: str, entries: list[dict]) -> tuple[str, str]:
                                     trace=tr, leads=leads,
                                     read_image=banners.image_reader(eng.cfg.state_dir),
                                     state_dir=eng.cfg.state_dir)
-        pool = banners.render(rows, bnow, nxt, notes, tr, banner_failed, leads)
+        safe_failed: list[str] = []
+        for f in banner_failed:
+            if not texts.plain(f):
+                safe_failed.append(f)
+            else:
+                log.debug("卡池失败原因含非白话词，日报占位只保留游戏名：%s", f)
+                game_head = next((g for g in ("明日方舟", "终末地", "鸣潮") if str(f).startswith(g)), "")
+                if game_head:
+                    safe_failed.append(game_head)
+        pool = banners.render(rows, bnow, nxt, notes, tr, safe_failed, leads)
         banners.save_trace(eng.cfg.state_dir, bnow, pool, tr)
         eng._announce_banners(bnow, nxt)
         for changed in banners.update_history(eng.cfg.state_dir, bnow):
             log.info("%s", changed)
     except Exception as exc:
-        log.warning("卡池那一段整体失败", exc_info=True)
-        # 原因推群（上一行），日报里明说没取到，不整段消失（2026-12-01 A 拍板）
-        pool = texts.banner_not_read_section(str(exc) or type(exc).__name__)
+        log.debug("卡池那一段整体失败：%s: %s", type(exc).__name__, exc)
+        log.warning("卡池那一段整体失败（已从日报省略）", exc_info=True)
+        pool = ""
     # 代码版本记分仅记日志，不入用户日报
     log.info("记分：%s", scoreboard.line(eng.state.store, str(eng.state.store.get("versions", "code") or "")))
     log.info("日报用白名单结构化模板（报错一律推群，绝不进日报）")
@@ -465,7 +497,7 @@ def _shifts(eng) -> list[tuple[str, str]]:
         return [(str(q.get("name") or ""), str(t)) for q in plan.schedule(eng.cfg.automas_dir)
                 for t in q.get("times", [])]
     except Exception:
-        log.info("日报读不到排班，班次名不写", exc_info=True)
+        log.warning("日报读不到排班，班次名不写", exc_info=True)
         return []
 
 
@@ -525,8 +557,16 @@ def _announce_banners(eng, now: datetime,
     来龙去脉见 docs/CODE-HISTORY.md「report.py:_announce_banners」。
     """
     due = banners.opening_tomorrow(now, nxt)
-    fresh = [d for d in due
-             if not eng.state.banner_announced(f"{d[0]}-{d[1]:%Y%m%d%H%M}")]
+    fresh = []
+    for d in due:
+        key = f"{d[0]}-{d[1]:%Y%m%d%H%M}"
+        try:
+            if not eng.state.banner_announced(key):
+                fresh.append(d)
+        except StateCorruptError as exc:
+            log.debug("读取明日新卡池已播报标记失败：%s", exc)
+            log.error("读取明日新卡池已播报记录失败，本轮暂不重复播报", exc_info=True)
+            return
     if not fresh:
         return
     from ark_relay.features import hardlock  # noqa: PLC0415
@@ -546,7 +586,11 @@ def _announce_banners(eng, now: datetime,
     if eng.notifier.send_group(title, body):
         return                      # Not delivered, so do not mark it; retry next round
     for game, when, _ in fresh:
-        eng.state.mark_banner_announced(f"{game}-{when:%Y%m%d%H%M}")
+        try:
+            eng.state.mark_banner_announced(f"{game}-{when:%Y%m%d%H%M}")
+        except StateCorruptError as exc:
+            log.debug("明日新卡池播报后写入已播报标记失败：%s", exc)
+            log.error("明日新卡池播报后写入已播报记录失败", exc_info=True)
     _emit_friend_banners(eng, fresh, now, extra)
     log.info("📣 已在群里播报明天开的卡池：%s",
              "、".join(g for g, _, _ in fresh))
@@ -578,7 +622,11 @@ def send_daily_now(eng, mark: bool = True, label: str = "临时查看") -> bool:
         log.error("日报推送失败: %s", "；".join(errors))
         return False
     if mark:
-        eng.state.mark_report_sent(day)
+        try:
+            eng.state.mark_report_sent(day)
+        except StateCorruptError as exc:
+            log.debug("手动日报发送后写入已发标记失败：%s", exc)
+            log.error("手动日报发送后写入已发记录失败", exc_info=True)
     _attach_tacet_shots(eng, day)
     return True
 
@@ -606,21 +654,29 @@ def _tacet_caption(eng, day: str = "") -> str:
         daily = weeklyboss._read(weeklyboss._file(eng.cfg.automas_dir, "DailyTask.json"))
         want = int((daily or {}).get("Which Tacet Suppression to Farm") or 0) or None
     except Exception:  # noqa: BLE001
+        log.warning("读取无音区母本配置序号失败", exc_info=True)
         want = None
     got = None
     try:
-        for e in reversed(eng.state.read_ledger(day or "")):
+        raw_entries = eng.state.read_ledger(day or "")
+        sd = getattr(getattr(eng, "cfg", None), "state_dir", None) or getattr(getattr(eng, "state", None), "dir", None)
+        real_entries, _tests = core.split_test(raw_entries, test_windows(sd))
+        for e in reversed(real_entries):
+            if not e.get("ok") or core.manual_stop(e):
+                continue
             v = (e.get("raw") or {}).get("okww_info") or {}
             if "Teleport to Tacet Suppression" in v:
                 got = int(v["Teleport to Tacet Suppression"]) + 1   # Upstream counts from 0
                 break
     except Exception:  # noqa: BLE001
+        log.warning("读取当日账本无音区实际刷取序号失败", exc_info=True)
         got = None
     if got is not None:
         line = f"实际刷了第 {got} 个：{wuwa_tacet.label(got, day)}，掉 {wuwa_tacet.reward(got, day)}"
         if want is not None and want != got:
-            log.warning("无音区实际刷取第 %d 个，与设置第 %d 个不一致", got, want)
-            line += f"。注意：设置里写的是第 {want} 个（{wuwa_tacet.label(want, day)}），两者不一样"
+            # 设置与实际不一致仅走 log.warning 推群告警，图注严守纯白名单不混入告警文案
+            log.warning("无音区实际刷取第 %d 个，与设置第 %d 个不一致（设置：%s）",
+                        got, want, wuwa_tacet.label(want, day))
         return line
     if want is not None:
         # 读不到实际无音区序号时走 log.warning 直推企微群，产出图说明只保留干净白名单信息
@@ -650,7 +706,11 @@ def changes_of_day(state_dir, day: str) -> str:
         return ""
     try:
         return _changes_file(state_dir, day).read_text(encoding="utf-8").strip()
-    except OSError:
+    except FileNotFoundError:
+        return ""
+    except OSError as exc:
+        log.debug("读取当日更新说明 %s 失败：%s", _changes_file(state_dir, day).name, exc)
+        log.warning("读取当日更新说明失败", exc_info=True)
         return ""
 
 
@@ -851,8 +911,12 @@ def _attach_tacet_shots(eng, day: str) -> list[str]:
     sent_file = Path(eng.state.dir) / f"tacet-shots-{day}.sent"
     try:
         already = set(sent_file.read_text(encoding="utf-8").split())
-    except OSError:
+    except FileNotFoundError:
         already = set()
+    except OSError as exc:
+        log.debug("读取无音区截图已发记录 %s 失败：%s", sent_file.name, exc)
+        log.warning("读取无音区截图已发记录失败，本轮暂停补发防重复刷图", exc_info=True)
+        return []
     # Send exactly one: the newest settlement screen of the day not sent yet.
     cands = [p for p in shots.glob("*_tacet_drops_original.png")
              if datetime.fromtimestamp(p.stat().st_mtime, tz=SERVER_TZ).strftime("%Y-%m-%d") == day

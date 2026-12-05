@@ -1,4 +1,4 @@
-"""Check (read-only by default) and fix MaaEnd pre-update settings on AUTO-MAS v5.8+ (R-02).
+"""Check (read-only by default) and fix MaaEnd pre-update settings on AUTO-MAS v5.10 (R-02).
 
 On AUTO-MAS v5.8+, `MaaEndConfig.Update` defaults to `TakeoverEnabled: false` and
 `Channel: stable`. With those defaults, AUTO-MAS never pre-updates MaaEnd before the
@@ -18,12 +18,9 @@ import argparse
 import copy
 import json
 import os
-import re
 import sys
-import tempfile
 import urllib.error
 import urllib.request
-from datetime import datetime
 from pathlib import Path
 
 _REPO = Path(__file__).resolve().parents[2]
@@ -32,6 +29,7 @@ if str(_RELAY) not in sys.path:
     sys.path.insert(0, str(_RELAY))
 
 from ark_relay.core import mastercfg  # noqa: E402
+from ark_relay.core.config import atomic_write_text, backup_file  # noqa: E402
 from ark_relay.features import hardlock as _relay_hardlock  # noqa: E402
 
 DEFAULT_SCRIPTS_YAML = Path(r"D:\ark\automas\config\scripts.yaml")
@@ -82,159 +80,90 @@ def _mas_post(path: str, body: dict | None = None, timeout: int = 15) -> dict:
     return reply
 
 
+def _maaend_entries(doc) -> list[tuple[str, dict]]:
+    """[(uid, node)] of the MaaEnd scripts (type MaaEndConfig) in scripts.yaml's {order, data}."""
+    return [(str(e.get("uid") or ""), n) for e, n in mastercfg.iter_nodes(doc)
+            if mastercfg.TYPE_KIND.get(str(e.get("type") or "")) == "MaaEnd"]
+
+
+def _audit(sid: str, node: dict) -> dict:
+    upd = node.get("Update") if isinstance(node.get("Update"), dict) else {}
+    gaps = mastercfg.check_maaend_preupdate(scripts={sid or "maaend": node})
+    return {"found": True, "script_id": sid, "takeover": upd.get("TakeoverEnabled"),
+            "channel": upd.get("Channel"), "ok": not gaps, "gaps": gaps}
+
+
+_NOT_FOUND = {"found": False, "script_id": "", "takeover": None, "channel": None, "ok": False,
+              "gaps": ["终末地开跑前由调度程序接管更新：调度程序里没有 MaaEnd 这个脚本"]}
+
+
 def inspect_yaml_text(text: str, *, name: str = "scripts.yaml") -> dict:
-    """Parse `scripts.yaml` text and return structured MaaEnd pre-update audit info."""
-    parsed = mastercfg.parse_text(Path(name), text)
-    maaend_id, maaend_node = None, None
-    for inst, node in mastercfg._nodes(parsed):
-        if mastercfg._script_kind(inst, node) == "MaaEnd":
-            maaend_id = str(inst.get("uid") or "")
-            maaend_node = node
-            break
-    if maaend_node is None:
-        return {
-            "found": False, "script_id": "", "takeover": None, "channel": None,
-            "ok": False, "gaps": ["终末地开跑前由调度程序接管更新：调度程序里没有 MaaEnd 这个脚本"],
-        }
-    upd = maaend_node.get("Update") if isinstance(maaend_node.get("Update"), dict) else {}
-    gaps = mastercfg.check_maaend_preupdate(scripts={maaend_id or "maaend": maaend_node}, version="v5.8.0")
-    return {
-        "found": True,
-        "script_id": maaend_id,
-        "takeover": upd.get("TakeoverEnabled"),
-        "channel": upd.get("Channel"),
-        "ok": not gaps,
-        "gaps": gaps,
-    }
+    """Parse `scripts.yaml` text ({order, data}) and return structured MaaEnd pre-update audit info."""
+    hits = _maaend_entries(mastercfg.loads(text.lstrip("\ufeff")))
+    if len(hits) > 1:
+        return {**_NOT_FOUND, "gaps": [f"{name} 里 MaaEnd 脚本有 {len(hits)} 个，不知道该看哪个"]}
+    return _audit(*hits[0]) if hits else dict(_NOT_FOUND)
 
 
 def inspect_scripts_dict(scripts: dict) -> dict:
     """Audit live `/api/scripts/get` data dict without writing anything."""
-    maaend_id, maaend_node = None, None
     for sid, node in (scripts or {}).items():
-        if not isinstance(node, dict):
-            continue
-        name = str((node.get("Info") or {}).get("Name") or "")
-        if name.lower() == "maaend":
-            maaend_id, maaend_node = str(sid), node
-            break
-    if maaend_node is None:
-        return {
-            "found": False, "script_id": "", "takeover": None, "channel": None,
-            "ok": False, "gaps": ["终末地开跑前由调度程序接管更新：调度程序里没有 MaaEnd 这个脚本"],
-        }
-    upd = maaend_node.get("Update") if isinstance(maaend_node.get("Update"), dict) else {}
-    gaps = mastercfg.check_maaend_preupdate(scripts=scripts, version="v5.8.0")
-    return {
-        "found": True,
-        "script_id": maaend_id,
-        "takeover": upd.get("TakeoverEnabled"),
-        "channel": upd.get("Channel"),
-        "ok": not gaps,
-        "gaps": gaps,
-    }
-
-
-def _block_end(lines: list[str], start_idx: int, base_indent: int) -> int:
-    i = start_idx + 1
-    while i < len(lines):
-        raw = lines[i]
-        stripped = raw.strip()
-        if stripped and not stripped.startswith("#"):
-            ind = len(raw) - len(raw.lstrip(" "))
-            if ind <= base_indent:
-                return i
-        i += 1
-    return len(lines)
+        if isinstance(node, dict) and str((node.get("Info") or {}).get("Name") or "").lower() == "maaend":
+            return _audit(str(sid), node)
+    return dict(_NOT_FOUND)
 
 
 def patch_yaml_text(text: str) -> str:
-    """Surgically update MaaEnd's `Update.TakeoverEnabled` -> true and `Update.Channel` -> beta.
+    """MaaEnd's `Update.TakeoverEnabled` -> true and `Update.Channel` -> beta in scripts.yaml.
 
-    Preserves all unrelated scripts, comments and formatting, then verifies round-trip
-    equivalence on every non-Update field via `mastercfg.parse_text`.
+    A value that is there is replaced in place (mastercfg.set_scalar: only its characters change);
+    a missing one is added through a ruamel round trip. Either way the result must read back as
+    the original with exactly those two values set, or nothing is written.
     """
-    before_parsed = mastercfg.parse_text(Path("scripts.yaml"), text)
-    info = inspect_yaml_text(text)
-    if not info["found"] or not info["script_id"]:
-        raise ValueError("scripts.yaml 里找不到 MaaEnd 脚本")
-    sid = info["script_id"]
-    lines = text.splitlines(keepends=True)
-    nl = "\r\n" if "\r\n" in text else "\n"
-
-    # Locate `data:` mapping -> `<sid>:` block.
-    data_idx = next((i for i, ln in enumerate(lines) if re.match(r"^data:\s*$", ln)), None)
-    if data_idx is None:
-        raise ValueError("scripts.yaml 缺少顶层 data: 块")
-    data_end = _block_end(lines, data_idx, 0)
-    sid_pat = re.compile(rf"^(\s+)(?:['\"])?{re.escape(sid)}(?:['\"])?:\s*$")
-    sid_idx = next((i for i in range(data_idx + 1, data_end) if sid_pat.match(lines[i])), None)
-    if sid_idx is None:
-        raise ValueError(f"scripts.yaml data 块里找不到 MaaEnd 条目 {sid}")
-    sid_indent = len(lines[sid_idx]) - len(lines[sid_idx].lstrip(" "))
-    sid_end = _block_end(lines, sid_idx, sid_indent)
-
-    upd_pat = re.compile(rf"^(\s{{{sid_indent + 1},}})Update:\s*(\{{\}})?\s*$")
-    upd_idx = next((i for i in range(sid_idx + 1, sid_end) if upd_pat.match(lines[i])), None)
-
-    if upd_idx is None:
-        # Infer child indent under <sid>:
-        child_indent = sid_indent + 2
-        for i in range(sid_idx + 1, sid_end):
-            st = lines[i].strip()
-            if st and not st.startswith("#"):
-                child_indent = len(lines[i]) - len(lines[i].lstrip(" "))
-                break
-        pad = " " * child_indent
-        sub = " " * (child_indent + 2)
-        insert_lines = [
-            f"{pad}Update:{nl}",
-            f"{sub}TakeoverEnabled: true{nl}",
-            f"{sub}Channel: {WANT_CHANNEL}{nl}",
-        ]
-        lines[sid_end:sid_end] = insert_lines
-    else:
-        upd_indent = len(lines[upd_idx]) - len(lines[upd_idx].lstrip(" "))
-        upd_end = _block_end(lines, upd_idx, upd_indent)
-        if lines[upd_idx].rstrip().endswith("{}"):
-            lines[upd_idx] = " " * upd_indent + f"Update:{nl}"
-        sub_indent = upd_indent + 2
-        for i in range(upd_idx + 1, upd_end):
-            st = lines[i].strip()
-            if st and not st.startswith("#"):
-                sub_indent = len(lines[i]) - len(lines[i].lstrip(" "))
-                break
-        sub = " " * sub_indent
-        found_tk = False
-        found_ch = False
-        for i in range(upd_idx + 1, upd_end):
-            if re.match(rf"^\s{{{sub_indent}}}TakeoverEnabled\s*:", lines[i]):
-                lines[i] = f"{sub}TakeoverEnabled: true{nl}"
-                found_tk = True
-            elif re.match(rf"^\s{{{sub_indent}}}Channel\s*:", lines[i]):
-                lines[i] = f"{sub}Channel: {WANT_CHANNEL}{nl}"
-                found_ch = True
-        add: list[str] = []
-        if not found_tk:
-            add.append(f"{sub}TakeoverEnabled: true{nl}")
-        if not found_ch:
-            add.append(f"{sub}Channel: {WANT_CHANNEL}{nl}")
-        if add:
-            lines[upd_end:upd_end] = add
-
-    patched = "".join(lines)
-    after_parsed = mastercfg.parse_text(Path("scripts.yaml"), patched)
-    expected = copy.deepcopy(before_parsed)
-    expected[sid].setdefault("Update", {})
-    expected[sid]["Update"]["TakeoverEnabled"] = WANT_TAKEOVER
-    expected[sid]["Update"]["Channel"] = WANT_CHANNEL
-    if after_parsed != expected:
+    before = mastercfg.loads(text.lstrip("\ufeff"))
+    hits = _maaend_entries(before)
+    if len(hits) != 1:
+        raise ValueError(f"scripts.yaml 里 MaaEnd 脚本有 {len(hits)} 个，预期恰好 1 个")
+    sid = hits[0][0]
+    expected = copy.deepcopy(before)
+    upd = expected["data"][sid].setdefault("Update", {})
+    if not isinstance(upd, dict):
+        raise ValueError("scripts.yaml 里 MaaEnd 的 Update 不是一组设置")
+    upd["TakeoverEnabled"] = WANT_TAKEOVER
+    upd["Channel"] = WANT_CHANNEL
+    patched = text
+    try:
+        for key, want in (("TakeoverEnabled", WANT_TAKEOVER), ("Channel", WANT_CHANNEL)):
+            patched = mastercfg.set_scalar(patched, ("data", sid, "Update", key), want)
+    except KeyError:
+        patched = _round_trip_set(text, sid)
+    if mastercfg.loads(patched.lstrip("\ufeff")) != expected:
         raise ValueError("修改后的 scripts.yaml 校验发现非 Update 字段发生意外变化，已中止写入")
     return patched
 
 
+def _round_trip_set(text: str, sid: str) -> str:
+    """The two Update values set through ruamel's round trip (comments and order kept), for an
+    Update block or key that is not there yet."""
+    import io  # noqa: PLC0415
+    bom = text.startswith("\ufeff")
+    body = text[1:] if bom else text
+    crlf = "\r\n" in body
+    y = mastercfg._rt()
+    doc = y.load(body.replace("\r\n", "\n") if crlf else body)
+    node = doc["data"][sid]
+    if "Update" not in node or node["Update"] is None:
+        node["Update"] = {}
+    node["Update"]["TakeoverEnabled"] = WANT_TAKEOVER
+    node["Update"]["Channel"] = WANT_CHANNEL
+    buf = io.StringIO()
+    y.dump(doc, buf)
+    out = buf.getvalue().replace("\n", "\r\n") if crlf else buf.getvalue()
+    return ("\ufeff" + out) if bom else out
+
+
 def apply_yaml_file(path: Path, *, hardlock_file: Path = DEFAULT_HARDLOCK) -> dict:
-    """Backup and atomically patch `scripts.yaml` (refuses while hardlocked)."""
+    """Back up (the relay's backup folder) and atomically patch `scripts.yaml` (refuses while hardlocked)."""
     if why := check_hardlock(hardlock_file):
         raise PermissionError(f"{why}，禁止写入 {path}")
     # 以 newline="" 保留原文件 CRLF 换行符，避免落盘后丢失 Windows 换行格式
@@ -244,20 +173,8 @@ def apply_yaml_file(path: Path, *, hardlock_file: Path = DEFAULT_HARDLOCK) -> di
     if before["ok"]:
         return {**before, "changed": False, "backup": ""}
     patched = patch_yaml_text(raw)
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    backup = path.with_name(f"{path.name}.bak-maaend-preupdate-{stamp}")
-    backup.write_bytes(path.read_bytes())
-    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
-            fh.write(patched)
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    backup = backup_file(path, "maaend-preupdate", hardlock_file.parent)
+    atomic_write_text(path, patched, newline="")
     with path.open("r", encoding="utf-8", newline="") as fh:
         after = inspect_yaml_text(fh.read(), name=path.name)
     if not after["ok"]:

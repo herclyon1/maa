@@ -383,12 +383,10 @@ def _part_f5_state_locks_shutdown():
     )
     ledger.State(sd).save_pending({"pending": [record_to_payload(rec)], "recovered": [], "unsent": []})
     import sqlite3
-    sf = sd / statestore.FILE
     db_file = sd / statestore.DB_FILE
-    before_bytes = sf.read_bytes()
-    for p_clear in (sf, db_file):
-        statestore._LAST_GOOD.pop(str(p_clear), None)
-        statestore._UNREAD.pop(str(p_clear), None)
+    before_bytes = db_file.read_bytes()
+    statestore._LAST_GOOD.pop(str(db_file), None)
+    statestore._UNREAD.pop(str(db_file), None)
     orig_open = statestore._open_conn
     orig_waits = statestore.LOCK_WAITS
     statestore._open_conn = lambda p, *a, **kw: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")) if Path(p) == db_file else orig_open(p, *a, **kw)
@@ -404,13 +402,12 @@ def _part_f5_state_locks_shutdown():
         except PermissionError:
             refused = True
         check("boot read-lock refuses empty overwrite and keeps disk state intact",
-              (refused, sf.read_bytes() == before_bytes), (True, True))
+              (refused, db_file.read_bytes() == before_bytes), (True, True))
     finally:
         statestore._open_conn = orig_open
         statestore.LOCK_WAITS = orig_waits
-        for p_clear in (sf, db_file):
-            statestore._LAST_GOOD.pop(str(p_clear), None)
-            statestore._UNREAD.pop(str(p_clear), None)
+        statestore._LAST_GOOD.pop(str(db_file), None)
+        statestore._UNREAD.pop(str(db_file), None)
     check("after unlock, state.db still holds the seeded pending alarm",
           len((statestore.StateStore(sd).get("queues", "pending") or {}).get("pending", [])), 1)
 

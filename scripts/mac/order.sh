@@ -78,8 +78,30 @@ box, body = sys.argv[1], sys.argv[2]
 # echo_farm was refused by this script while the machine accepted it perfectly well.
 # `python3 -` has no __file__, so the repo root comes from the inbox path itself
 # ($REPO/queue/config.json).
-sys.path.insert(0, str(Path(box).resolve().parents[1] / "relay"))
-from ark_relay.features.commands import ALLOWED  # noqa: E402
+# Read out of commands.py as literals, not imported: importing the relay package drags in its own
+# dependencies (ruamel.yaml since 12-05), which the Mac's plain python3 does not have.
+import ast  # noqa: E402
+
+
+def _consts(path):
+    vals = {}
+    for n in ast.parse(Path(path).read_text(encoding="utf-8")).body:
+        if not (isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)):
+            continue
+        try:
+            vals[n.targets[0].id] = ast.literal_eval(n.value)
+        except ValueError:
+            v = n.value          # ALLOWED = REVERSIBLE | MUTATING
+            if (isinstance(v, ast.BinOp) and isinstance(v.op, ast.BitOr)
+                    and all(isinstance(x, ast.Name) and x.id in vals for x in (v.left, v.right))):
+                vals[n.targets[0].id] = vals[v.left.id] | vals[v.right.id]
+    return vals
+
+
+try:
+    ALLOWED = _consts(Path(box).resolve().parents[1] / "relay" / "ark_relay" / "features" / "commands.py")["ALLOWED"]
+except (OSError, SyntaxError, KeyError) as exc:
+    sys.exit(f"✋ 读不出中继 commands.py 里的白名单 ALLOWED（{type(exc).__name__}: {exc}），不写")
 
 cmds = json.loads(body)
 if isinstance(cmds, dict):
@@ -136,9 +158,16 @@ import json, sys, time, urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 box = Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(box.parents[1] / "relay"))
+import ast  # noqa: E402
+
 from ark_relay.features.evidence import Cos  # noqa: E402
-from ark_relay.features.phone import COS_INBOX_KEY  # noqa: E402
 from ark_relay.features.selfupdate import COS_PREFIX  # noqa: E402
+
+# The inbox key is a literal in phone_parts/inbox.py; importing that module drags in ruamel.yaml,
+# which the Mac's plain python3 does not have (12-05), so it is read, not imported.
+_inbox_src = box.parents[1] / "relay" / "ark_relay" / "features" / "phone_parts" / "inbox.py"
+COS_INBOX_KEY = next(ast.literal_eval(n.value) for n in ast.parse(_inbox_src.read_text(encoding="utf-8")).body
+                     if isinstance(n, ast.Assign) and any(getattr(t, "id", "") == "COS_INBOX_KEY" for t in n.targets))
 
 env = {}
 for line in (Path.home() / ".config" / "ark" / "push.env").read_text(encoding="utf-8").splitlines():

@@ -13,13 +13,13 @@
 #   - 房间清单里有训练室；
 #   - 「继续专精」开着。
 #   这样 MAA 先进训练室，收掉练完的那一级，马上续下一级，把人锁在训练室里，再跑常规换班。
-# 不改上游文件，只在写出去的任务队列里插一项。任何异常都吞掉，照原样写，绝不影响 AUTO-MAS 起 MAA。
-# （v5.7 时核的）AUTO-MAS 跑完写回母本时（AutoProxy._merge_task_queue 会追加「基线有、存档没有」的条目），母本里也会带上这一项。
-#   它不影响下一趟：AutoProxy 重建队列时按名字取「基建换班」；中继开机去重按名字放过它。
-# 删掉这两个文件即恢复原样。中继侧的 mastercfg.TRAINING_FIRST_NAME 必须和这里的 NAME 一字不差：
-#   开机去重靠这个名字放过这一项。
+# 不改上游文件，只在写出去给 MAA 的配置副本里插一项（绝不原地修改调用方字典，写回母本 ConfigFile 时顺手剥离该项）。
+# 异常记入宿主日志或诊断日志，照原样写，绝不影响 AUTO-MAS 起 MAA。
+# 删掉这两个文件即恢复原样。
+import os
 import sys
 from copy import deepcopy
+from datetime import datetime
 
 # 包的是 AUTO-MAS 写文件那个 io 模块里的 write_file：各版给 MAA 写 gui.new.json 都经它（11-30 审查 a63c 核上游）。
 #   v5.7：app/task/MAA/AutoProxy.py `from app.utils.io import (... write_file)`，导入时绑名字，所以赶在 AutoProxy 导入前包好；
@@ -82,13 +82,55 @@ def add_training_first(gui_new_set, why=None) -> bool:
     return no("；".join(seen) if seen else "任务队列里没有基建任务")
 
 
+def _strip_training_first(gui_new_set) -> bool:
+    """写回母本 ConfigFile/gui.new.json 前剥离临时注入的「训练室先续练」，防止污染用户母本。"""
+    try:
+        queue = gui_new_set["Configurations"]["Default"]["TaskQueue"]
+    except Exception:
+        return False
+    if not isinstance(queue, list):
+        return False
+    before = len(queue)
+    queue[:] = [t for t in queue if not (isinstance(t, dict) and t.get("Name") == NAME)]
+    return len(queue) != before
+
+
 _pending = []
+
+
+def _diag_fallback(text):
+    """宿主日志不可用时的兜底诊断输出：写 stderr，且若本机存在 ark-relay 数据目录则追加到 hooks 日志。"""
+    line = f"[{datetime.now():%Y-%m-%d %H:%M:%S}] [zz_automas_training_first] {text}\n"
+    try:
+        sys.stderr.write(line)
+    except Exception:
+        pass
+    try:
+        base = os.environ.get("ProgramData") or ""
+        if base:
+            log_dir = os.path.join(base, "ark-relay")
+            if os.path.isdir(log_dir):
+                with open(os.path.join(log_dir, "automas-hooks.log"), "a", encoding="utf-8") as fh:
+                    fh.write(line)
+    except Exception:
+        pass
 
 
 def _note(text):
     """攒一句要写进 AUTO-MAS app.log 的话。装上的时候宿主日志可能还没就绪，也不该提前去导入它的日志模块，
     所以先攒着，等第一次真写文件时由 _flush 一起写出去。"""
     _pending.append(text)
+
+
+def _warn(text):
+    """异常告警：优先走宿主 warning 日志，不可用时退回诊断输出。"""
+    try:
+        from app.utils import get_logger
+
+        get_logger("训练室先续练").warning(text)
+        return
+    except Exception:
+        _diag_fallback(text)
 
 
 def _flush():
@@ -101,9 +143,11 @@ def _flush():
     except Exception:
         return
     while _pending:
+        msg = _pending.pop(0)
         try:
-            log.info(_pending.pop(0))
-        except Exception:
+            log.info(msg)
+        except Exception as exc:
+            _diag_fallback(f"写宿主日志失败（{type(exc).__name__}: {exc}）：{msg}")
             return
 
 
@@ -126,6 +170,7 @@ def _install(module):
         return
 
     def write_file(path, payload, *args, **kwargs):
+        out = payload
         try:
             caller = str(sys._getframe(1).f_globals.get("__name__", ""))
             name, parent = _parts(path)
@@ -133,14 +178,22 @@ def _install(module):
                 why = []
                 if not isinstance(payload, dict):
                     _note("没插「" + NAME + "」：写给 MAA 的 gui.new.json 内容不是字典")
-                elif add_training_first(payload, why):
-                    _note("基建换班前面插了「训练室先续练」：先收练完的专精、马上续下一级，再跑常规换班")
                 else:
-                    _note("没插「" + NAME + "」：" + ("；".join(why) or "原因不明"))
+                    work = deepcopy(payload)
+                    if add_training_first(work, why):
+                        out = work
+                        _note("基建换班前面插了「训练室先续练」：先收练完的专精、马上续下一级，再跑常规换班")
+                    else:
+                        _note("没插「" + NAME + "」：" + ("；".join(why) or "原因不明"))
+            elif name == "gui.new.json" and parent.lower() == "configfile" and isinstance(payload, dict):
+                work = deepcopy(payload)
+                if _strip_training_first(work):
+                    out = work
+                    _note("写回母本 ConfigFile/gui.new.json 前已剥离临时项「" + NAME + "」，保持母本干净")
         except Exception as exc:
-            _note("没插「" + NAME + "」：检查时出错 " + type(exc).__name__)
+            _warn("处理「" + NAME + "」时出错 " + type(exc).__name__ + ": " + str(exc))
         _flush()
-        return original(path, payload, *args, **kwargs)
+        return original(path, out, *args, **kwargs)
 
     write_file._training_first = True
     module.write_file = write_file
@@ -158,7 +211,8 @@ class _WhenImported:
             import importlib.util
 
             spec = importlib.util.find_spec(name)
-        except Exception:
+        except Exception as exc:
+            _diag_fallback(f"查找模块 {name} 失败：{type(exc).__name__}: {exc}")
             return None
         finally:
             if self not in sys.meta_path and not _installed():
@@ -175,8 +229,8 @@ class _WhenImported:
                 real.exec_module(module)
                 try:
                     _install(module)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _warn(f"挂载 {getattr(module, '__name__', '?')} 失败：{type(exc).__name__}: {exc}")
                 _settle()
 
             def __getattr__(self, attr):
@@ -208,5 +262,5 @@ try:
             _install(sys.modules[_m])
     if not _installed():
         sys.meta_path.insert(0, _finder)
-except Exception:
-    pass
+except Exception as _exc:
+    _diag_fallback(f"启动初始化失败：{type(_exc).__name__}: {_exc}")

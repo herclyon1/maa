@@ -166,7 +166,11 @@ def _read_note(path: Path) -> "dict | None":
     """A JSON note's object without consuming it; None when missing or unreadable."""
     try:
         note = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        log.debug("读取更新通知文件 %s 失败（%s: %s）", path, type(exc).__name__, exc)
+        log.warning("读取更新通知文件失败", exc_info=True)
         return None
     return note if isinstance(note, dict) else None
 
@@ -174,13 +178,29 @@ def _read_note(path: Path) -> "dict | None":
 # A file of its own, not a state.json field: StateStore only writes registered fields
 # (docs/STATE-MODEL.md), and this one belongs to the packaged layout alone.
 PIN_FILE = "rolled-back-from.txt"
+# 损坏回滚标记时的 fail-closed 锁顶版本，阻止自更新盲目重装刚回滚的坏版
+_CORRUPT_PIN_SENTINEL = 99999999999999
 
 
 def _pinned(code: Path) -> int:
+    p = code / "state" / PIN_FILE
     try:
-        return int((code / "state" / PIN_FILE).read_text(encoding="ascii").strip() or 0)
-    except (OSError, ValueError):
+        raw = p.read_text(encoding="ascii").strip()
+    except FileNotFoundError:
         return 0
+    except OSError as exc:
+        log.debug("回滚锁定文件 %s 不可读（%s: %s），保守锁停自更新防重装坏版", p, type(exc).__name__, exc)
+        log.error("回滚锁定文件不可读，保守锁停自更新防重装坏版", exc_info=True)
+        return _CORRUPT_PIN_SENTINEL
+    if not raw:
+        return 0
+    try:
+        return int(raw)
+    except ValueError as exc:
+        log.debug("回滚锁定文件 %s 内容损坏（%r：%s: %s），保守锁停自更新防重装坏版",
+                  p, raw[:40], type(exc).__name__, exc)
+        log.error("回滚锁定文件内容损坏，保守锁停自更新防重装坏版", exc_info=True)
+        return _CORRUPT_PIN_SENTINEL
 
 
 def _pin(code: Path, version: int) -> None:
@@ -198,10 +218,19 @@ def _is_link(p: Path) -> bool:
 def _dotenv_value(env_file: Path, key: str) -> str:
     """按与 ark_relay.__main__ 一致的 Windows 安全规则读取 .env 同名首条非空值。"""
     try:
-        text = env_file.read_text(encoding="utf-8-sig").removeprefix("\ufeff")
-    except OSError:
+        text = env_file.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
         return ""
-    for raw_line in text.splitlines():
+    except OSError as exc:
+        log.debug("读取 %s 失败（%s: %s），退回默认状态目录", env_file, type(exc).__name__, exc)
+        log.warning("读取环境配置文件失败，退回默认状态目录", exc_info=True)
+        return ""
+    try:
+        from ark_relay.__main__ import _parse_dotenv_text  # noqa: PLC0415
+        return _parse_dotenv_text(text).get(key, "")
+    except ImportError:
+        pass
+    for raw_line in text.removeprefix("\ufeff").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -274,7 +303,13 @@ def _drop(folder: Path) -> None:
             os.rmdir(link)      # removes the junction only
         else:
             link.unlink()       # the tests' symlink, off Windows
-    shutil.rmtree(folder, ignore_errors=True)
+    try:
+        shutil.rmtree(folder)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        log.debug("清理旧版本目录 %s 失败（%s: %s）", folder, type(exc).__name__, exc)
+        log.warning("清理旧版本目录失败", exc_info=True)
 
 
 def _drop_stale_packages(code: Path) -> list[str]:

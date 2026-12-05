@@ -226,7 +226,7 @@ log-level: "warn"
         raise __import__("urllib.error").error.URLError(ConnectionRefusedError(61, "Connection refused"))
 
 
-    commands._mas = offline_mas       # set_wait_time takes its file path (ScriptConfig.json)
+    commands._mas = offline_mas       # set_wait_time takes its file path (scripts.yaml)
 
 
     class Logs(logging.Handler):
@@ -260,10 +260,20 @@ log-level: "warn"
             self.sd = STATE_ROOT / name
             self.mas = STATE_ROOT / f"{name}-mas"
             self.sd.mkdir()
-            cfgf = self.mas / "config" / "ScriptConfig.json"
+            cfgf = self.mas / "config" / "scripts.yaml"
             cfgf.parent.mkdir(parents=True)
-            cfgf.write_text(json.dumps({SID: {"Info": {"Name": "MaaEnd"}, "Game": {"WaitTime": 60}}},
-                                       indent=2), encoding="utf-8")
+            cfgf.write_text(
+                "order:\n"
+                f"  - uid: {SID}\n"
+                "    type: MaaEndConfig\n"
+                "data:\n"
+                f"  {SID}:\n"
+                "    Info:\n"
+                "      Name: MaaEnd\n"
+                "    Game:\n"
+                "      WaitTime: 60\n",
+                encoding="utf-8",
+            )
             self.cfgf = cfgf
             self.box = None
             self.stop = threading.Event()
@@ -271,8 +281,9 @@ log-level: "warn"
             self.sent: list = []
 
         def wait_time(self) -> int:
+            from ark_relay.core import mastercfg
             try:
-                return json.loads(self.cfgf.read_text(encoding="utf-8"))[SID]["Game"]["WaitTime"]
+                return mastercfg.read(self.cfgf)["data"][SID]["Game"]["WaitTime"]
             except PermissionError:
                 return -1
 
@@ -285,7 +296,7 @@ log-level: "warn"
             cfg = types.SimpleNamespace(state_dir=self.sd, automas_dir=self.mas)
             push_state = phone.StatePusher(lambda why: box.publish(phone.state_payload(cfg, self.sd)))
             engine = types.SimpleNamespace(scripts_running=lambda: False)
-            notifier = types.SimpleNamespace(send=lambda *a, **k: self.sent.append(a) or True)
+            notifier = types.SimpleNamespace(send=lambda *a, **k: self.sent.append(a) or [])
             hb = types.SimpleNamespace(watch=lambda: None)
             run = phone_channel._make_phone_cmd(engine, notifier, log, hb, push_state, self.sd)
             self.stop.clear()

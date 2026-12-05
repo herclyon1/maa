@@ -7,7 +7,7 @@ import types
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _parts import check, fails, fx_dir, require, run_parts, tmpdir
+from _parts import check, fails, fx_dir, mas_queue, mas_script, require, run_parts, tmpdir, write_mas_yaml
 
 _SHARED = (check, fails, fx_dir, require, tmpdir)
 
@@ -962,49 +962,46 @@ def _part_evidence_notify_once():
         def __init__(self): self.sent = []
         def send(self, title, body, *a, **k): self.sent.append((title, body))
 
-    def run(state, upstream):
-        def fake_check():
-            evidence.LAST_SEEN.clear()
-            evidence.LAST_SEEN.update(upstream)
-            return list(upstream), []
-        evidence.check_sources, saved = fake_check, evidence.check_sources
+    with tempfile.TemporaryDirectory() as root:
+        d = Path(root) / "state"
+        d.mkdir()
+        # 开机阶段已停用海外 cdn.jsdelivr.net 校验，仅执行 30 天过期本地证据目录清理
+        # （evidence.prune 按目录 mtime 判新旧：旧目录把时间拨回 40 天前，新目录留着做对照）
+        import os
+        import time as _time
+        old_ev = d / "evidence" / "2020-01-01_x"
+        old_ev.mkdir(parents=True)
+        (old_ev / "a.txt").write_text("x", encoding="utf-8")
+        long_ago = _time.time() - 40 * 86400
+        os.utime(old_ev, (long_ago, long_ago))
+        new_ev = d / "evidence" / "today_y"
+        new_ev.mkdir()
+        called = []
+        saved_check = evidence.check_sources
+        evidence.check_sources = lambda *a, **k: called.append(1) or ([], [])
         try:
-            cfg = types.SimpleNamespace(state_dir=state)
+            cfg = types.SimpleNamespace(state_dir=d)      # Config.state_dir is a Path
             n, log = _Notifier(), _Log()
             boot_stages._stage_evidence_sources(cfg, n, log)
-            return n, log
         finally:
-            evidence.check_sources = saved
-
-    from ark_relay.core import statestore as techlog
-
-    def new_reds(d, before):
-        import glob
-        text = "".join(Path(f).read_text(encoding="utf-8") for f in sorted(glob.glob(str(techlog.tech_dir(d) / "*.md"))))
-        got = techlog.unhandled(text)
-        return got[len(before):], got
-
-    with tempfile.TemporaryDirectory() as root:
-        d = str(Path(root) / "state")
-        Path(d).mkdir()
-        n, log = run(d, {"MAA": "aaa"})
-        fresh, seen = new_reds(d, [])
-        assert n.sent == [], n.sent                                   # nothing to him
-        assert len(fresh) == 1 and "MAA" in fresh[0][1], fresh        # one red item for us
-        assert any("上游导出代码变了" in x for x in log.lines), log.lines   # the WARNING for the group
-        n, log = run(d, {"MAA": "aaa"})
-        fresh, seen = new_reds(d, seen)
-        assert n.sent == [] and fresh == [], (n.sent, fresh)
-        assert any("都已报过" in x for x in log.lines), log.lines
-        n, _ = run(d, {"MAA": "bbb"})
-        fresh, seen = new_reds(d, seen)
-        assert len(fresh) == 1 and "MAA" in fresh[0][1], fresh
-        n, _ = run(d, {"MAA": "bbb", "MaaEnd": "ccc"})
-        fresh, seen = new_reds(d, seen)
-        assert len(fresh) == 1 and "MaaEnd" in fresh[0][1] and "MAA、" not in fresh[0][1], fresh
-        n, _ = run(d, {})
-        fresh, seen = new_reds(d, seen)
-        assert n.sent == [] and fresh == []
+            evidence.check_sources = saved_check
+        assert n.sent == [], n.sent
+        assert called == [], called
+        assert not old_ev.exists()
+        assert new_ev.exists()
+        assert not any("出错" in x for x in log.lines), log.lines
+        assert log.lines == ["清掉 1 个超过 30 天的本地证据目录"], log.lines
+        # 传字符串路径同样清得掉（不再 TypeError 后被开机阶段吞成一条异常日志）
+        stale = d / "evidence" / "2020-01-02_z"
+        stale.mkdir()
+        os.utime(stale, (long_ago, long_ago))
+        assert evidence.prune(str(d)) == 1 and not stale.exists() and new_ev.exists()
+        # 默认未注入 fetch 时直接跳过海外校验
+        assert evidence.check_sources() == ([], [])
+        # 注入自定义 fetch 时照常按内容哈希检测变更
+        ch, un = evidence.check_sources(fetch=lambda u: b"changed-content")
+        assert len(ch) == len(evidence.PINS) and un == [], (ch, un)
+        assert set(evidence.LAST_SEEN) == {p.name for p in evidence.PINS}
 
     print("all checks passed")
 
@@ -1221,22 +1218,28 @@ def _part_evidence_sources_unreachable():
     _stub_pywin32()
 
     import boot_stages
+    from ark_relay.features import evidence
+
+    opened = []
 
     def down(*a, **k):
+        opened.append(a)
         raise urllib.error.URLError(TimeoutError("timed out"))
 
-    print("[jsDelivr unreachable on boot: the log line carries the reason]")
+    print("[boot never hits overseas jsDelivr; injected check_sources still records unreachable errors]")
     saved, urllib.request.urlopen = urllib.request.urlopen, down
     try:
         log = _Log()
         boot_stages._stage_evidence_sources(types.SimpleNamespace(state_dir=tmpdir()), None, log)
     finally:
         urllib.request.urlopen = saved
-    line = next((ln for ln in log.lines if ln.startswith("上游导出代码核对")), "")
-    print("   ", line)
-    check("one line about the unreachable files", line.startswith("上游导出代码核对：3 个文件"))
-    check("it names the exception", "timed out" in line and "URLError" in line)
-    check("it says the next boot compares again, not tomorrow", ("下次开机再比" in line, "明天" in line), (True, False))
+    check("boot does not call urlopen for overseas sources", opened, [])
+    changed, unreachable = evidence.check_sources(fetch=down)
+    check("injected failing fetch marks all pins unreachable", (changed, len(unreachable)), ([], len(evidence.PINS)))
+    check("LAST_ERRORS names URLError and timed out for every pin",
+          all("URLError" in evidence.LAST_ERRORS.get(p.name, "") and "timed out" in evidence.LAST_ERRORS.get(p.name, "")
+              for p in evidence.PINS),
+          True)
 
 
 
@@ -1495,16 +1498,17 @@ def _part_error_evidence():
     from ark_relay.core import engine as eng_mod
 
     AUTOMAS2 = tmpdir() / "AUTO-MAS2"
-    (AUTOMAS2 / "config").mkdir(parents=True)
-    (AUTOMAS2 / "config" / "QueueConfig.json").write_text(json.dumps({
-        "instances": [{"uid": "q1"}],
-        "q1": {"Info": {"Name": "Evening-MAA", "TimeEnabled": True, "AfterAccomplish": "NoAction"},
-               "SubConfigsInfo": {"TimeSet": {"t1": {"Info": {"Enabled": True, "Time": "21:30"}}},
-                                  "QueueItem": {"i1": {"Info": {"ScriptId": "s1"}}}}}}), encoding="utf-8")
-    (AUTOMAS2 / "config" / "ScriptConfig.json").write_text(json.dumps({
-        "instances": [{"uid": "s1"}],
-        "s1": {"Info": {"Name": "arknights", "Path": "D:\\MAA"},
-               "SubConfigsInfo": {"UserData": {"u1": {"Info": {"Name": "arknights"}}}}}}), encoding="utf-8")
+    write_mas_yaml(
+        AUTOMAS2,
+        scripts=[mas_script("s1", "MaaConfig", {"Info": {"Name": "arknights", "Path": "D:\\MAA"}},
+                            users=[("u1", {"Info": {"Name": "arknights"}})])],
+        queues=[mas_queue(
+            "q1",
+            {"Name": "Evening-MAA", "TimeEnabled": True, "AfterAccomplish": "NoAction"},
+            times=[("t1", {"Enabled": True, "Time": "21:30"})],
+            items=[("i1", {"ScriptId": "s1"})],
+        )],
+    )
 
     cfg2 = Config()
     cfg2.state_dir = tmpdir()
@@ -1818,9 +1822,9 @@ def _part_game_evidence():
 
     print("\n[鸣潮周常乐园：只跑了没读到做完，不算完成且不进日报白名单]")
     G = "2026-09-14 10:02:11,001 INFO TaskExecutor GardenTask:Garden current: [Box(name='2000/2000')]\n"
-    steps = collector_okww._okww_steps(G, 0)
-    check("步骤写不算完成", steps, ["周常乐园（没读到做完，不算完成）"])
-    ww = ent("2026-10-05/wuwa/OK-WW-1", "OK-WW", 9, 0, 20, raw={"okww_steps": steps})
+    steps, step_errs = collector_okww._okww_steps_split(G, 0)
+    check("异常步骤拆入 okww_step_errors、白名单步骤为空", (steps, step_errs), ([], ["周常乐园（没读到做完，不算完成）"]))
+    ww = ent("2026-10-05/wuwa/OK-WW-1", "OK-WW", 9, 0, 20, raw={"okww_steps": steps, "okww_step_errors": step_errs})
     ww_t, ww_b = core.format_daily("2026-10-05", [ww])
     check("日报省略未核实步骤且标题中性", (ww_t, "没读到" not in ww_b), ("📋 10-05 · 今日日报", True))
     done_g = collector_okww._okww_steps(G + "2026-09-14 10:02:12,001 INFO TaskExecutor GardenTask:乐园任务完成, 已达到上限\n", 0)
@@ -1865,17 +1869,14 @@ def _part_game_evidence():
 
 def _part_held_push_keeps_evidence():
     """A held failure pushed later is pushed with the evidence captured when it was held."""
-    import json
     import os
     from collections import Counter
     from datetime import datetime, timedelta
 
     TMP = tmpdir()
     AUTOMAS = TMP / "AUTO-MAS"
-    (AUTOMAS / "config").mkdir(parents=True)
+    write_mas_yaml(AUTOMAS, scripts=[], queues=[])
     (AUTOMAS / "debug").mkdir()
-    for name in ("QueueConfig.json", "ScriptConfig.json"):
-        (AUTOMAS / "config" / name).write_text(json.dumps({"instances": []}), encoding="utf-8")
     HIST = TMP / "history"
     HIST.mkdir()
     os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS),
@@ -1953,9 +1954,7 @@ def _part_task_shots():
 
     TMP = tmpdir()
     AUTOMAS = TMP / "AUTO-MAS"
-    (AUTOMAS / "config").mkdir(parents=True)
-    (AUTOMAS / "config" / "QueueConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
-    (AUTOMAS / "config" / "ScriptConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
+    write_mas_yaml(AUTOMAS, scripts=[], queues=[])
     (TMP / "history").mkdir()
     MAAEND = TMP / "maaend"
     (MAAEND / "debug").mkdir(parents=True)
@@ -1966,7 +1965,6 @@ def _part_task_shots():
                       COS_BUCKET="", COS_REGION="")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-    from ark_relay.features import collect_retry
     from ark_relay.features import collect_watch
     from ark_relay.features import evidence, task_shots
     from ark_relay.features import handle
@@ -2165,7 +2163,6 @@ def _part_task_shots():
         "2026-10-01 16:11:06 INFO  [App] 开始安装更新: D:/ark/maaend/cache\\10697.zip -> D:\\ark\\maaend",
         "2026-10-01 16:11:07 INFO  [App] 更新安装完成",
     ]) + "\n", encoding="utf-8")
-    collect_retry.restore_master = lambda cfg: ""
     handle._weekly_gates = lambda eng, rec: None
     up = Up()
     evidence.uploaders = lambda cfg, run_id: [up]
@@ -2307,7 +2304,7 @@ def _part_tacet_shots():
 
     day = datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d")
     # 账本里带着 OK-WW 自己报的「实际传送到第 3 个（0 起算）」= 第 4 个无音区（3.7 起的玄幽东岳，wuwa_tacet.NEW_LIST_FROM）
-    LEDGER = [{"script": "OK-WW", "raw": {"okww_info": {"Teleport to Tacet Suppression": 3}}}]
+    LEDGER = [{"script": "OK-WW", "ok": True, "raw": {"okww_info": {"Teleport to Tacet Suppression": 3}}}]
     e = Eng()
     print("[开关默认关：一张都不发（用户 2026-09-14：先关掉）]")
     check("默认不发", report._attach_tacet_shots(e, day), [])
@@ -2354,16 +2351,37 @@ def _part_tacet_shots():
     small = TMP / "small.png"; png(small, 200, 100)
     check("小图原样发", notify._image_bytes_for_wecom(small) == small.read_bytes(), True)
 
-    print("[设置和实际不一样时，两个都说出来]")
-    e4 = Eng(); e4.state._ledger = [{"raw": {"okww_info": {"Teleport to Tacet Suppression": 4}}}]
-    cap = report._tacet_caption(e4, day)
-    check("说实际刷的是第 5 个", "实际刷了第 5 个" in cap, True)
-    check("并指出设置写的是第 2 个", "设置里写的是第 2 个" in cap, True)
+    print("[设置和实际不一样时，图注保纯白名单写实际第 5 个，不一致走 log.warning 报群]")
+    import logging as _logging
+    _tacet_warns = []
+
+    class _TW(_logging.Handler):
+        def emit(self, r):
+            if r.levelno >= _logging.WARNING:
+                _tacet_warns.append(r.getMessage())
+
+    _twh = _TW()
+    report.log.addHandler(_twh)
+    try:
+        e4 = Eng(); e4.state._ledger = [{"ok": True, "raw": {"okww_info": {"Teleport to Tacet Suppression": 4}}}]
+        cap = report._tacet_caption(e4, day)
+    finally:
+        report.log.removeHandler(_twh)
+    check("说实际刷的是第 5 个且图注不含注意告警词", ("实际刷了第 5 个" in cap, "注意：设置里写的是" in cap), (True, False))
+    check("设置写的是第 2 个通过 log.warning 报群",
+          any("实际刷取第 5 个" in m and "设置第 2 个不一致" in m for m in _tacet_warns), True)
 
     print("[读不到实际序号时：产出图说明保持白名单干净（不含「没读到」），读数异常走 log.warning 报群]")
-    e5 = Eng(); e5.state._ledger = []
-    cap5 = report._tacet_caption(e5, day)
+    _tacet_warns.clear()
+    report.log.addHandler(_twh)
+    try:
+        e5 = Eng(); e5.state._ledger = []
+        cap5 = report._tacet_caption(e5, day)
+    finally:
+        report.log.removeHandler(_twh)
     check("按配置标注且不含「没读到」", ("第 2 个" in cap5, "没读到" not in cap5), (True, True))
+    check("读不到实际序号走 log.warning 报群（不混进图注）",
+          any("实际刷取序号未读到" in m and "第 2 个" in m for m in _tacet_warns), True)
 
     print("[关掉之后又不发了]")
     check("关的回话", modes.set_tacet_shots(state, False), "无音区结算截图：不发了")
@@ -2915,21 +2933,20 @@ def _part_scripts_running_asks_automas():
     from ark_relay.core import engine
 
     REAL = {"tasks": [{"taskId": "8cebb1be", "mode": "AutoProxy", "stopping": False,
-                       "task_info": [
-                           {"name": "MAA", "status": "完成", "userList": [{"name": "arknights", "status": "完成"}]},
-                           {"name": "OK-WW", "status": "异常", "userList": [{"name": "wuwa", "status": "异常"}]},
-                           {"name": "MaaEnd", "status": "运行", "userList": [{"name": "endfield", "status": "运行"}]}]}],
+                       "task": {"scripts": {"order": [{"uid": "s0"}, {"uid": "s1"}, {"uid": "s2"}], "data": {"s0": {"info": {"name": "MAA", "status": "完成", "userList": [{"name": "arknights", "status": "完成"}]}}, "s1": {"info": {"name": "OK-WW", "status": "异常", "userList": [{"name": "wuwa", "status": "异常"}]}}, "s2": {"info": {"name": "MaaEnd", "status": "运行", "userList": [{"name": "endfield", "status": "运行"}]}}}}}}],
             "scheduledScripts": []}
     check("MaaEnd 运行中 → 在跑", engine._judge_snapshot(REAL), True)
 
-    waiting = {"tasks": [{"task_info": [{"name": "MAA", "status": "完成"}, {"name": "OK-WW", "status": "等待"}]}]}
+    waiting = {"tasks": [{"task": {"scripts": {"order": [{"uid": "s0"}, {"uid": "s1"}], "data": {"s0": {"info": {"name": "MAA", "status": "完成"}}, "s1": {"info": {"name": "OK-WW", "status": "等待"}}}}}}]}
     check("OK-WW 还在等待 → 在跑（假报警就是这一格）", engine._judge_snapshot(waiting), True)
-    check("刚派下去、还没有状态 → 在跑", engine._judge_snapshot({"tasks": [{"task_info": []}]}), True)
-    done = {"tasks": [{"task_info": [{"name": "MAA", "status": "完成"}, {"name": "OK-WW", "status": "异常"}]}]}
+    check("刚派下去、还没有状态 → 在跑", engine._judge_snapshot({"tasks": [{"task": {"scripts": {"order": [], "data": {}}}}]}), True)
+    done = {"tasks": [{"task": {"scripts": {"order": [{"uid": "s0"}, {"uid": "s1"}], "data": {"s0": {"info": {"name": "MAA", "status": "完成"}}, "s1": {"info": {"name": "OK-WW", "status": "异常"}}}}}}]}
     check("全部终态 → 没在跑", engine._judge_snapshot(done), False)
     check("没有任务 → 没在跑", engine._judge_snapshot({"tasks": []}), False)
     check("空回复 → 没在跑", engine._judge_snapshot(None), False)
-    check("没见过的状态 → 当作在跑", engine._judge_snapshot({"tasks": [{"task_info": [{"status": "重试中"}]}]}), True)
+    check("没见过的状态 → 当作在跑", engine._judge_snapshot({"tasks": [{"task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"status": "重试中"}}}}}}]}), True)
+    check("v5.8 及以前的 task_info 不再读（机器上是 v5.10，12-05 核过）",
+          engine._task_items({"task_info": [{"name": "MAA", "status": "运行"}]}), [])
 
     print("\n[AUTO-MAS v5.9 新版快照（无 task_info，改放 task.scripts）以及接口超时不误判空闲（#190）]")
     import json

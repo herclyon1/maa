@@ -50,18 +50,50 @@ def _key(name):
     return (int(head), int(tail or 0)) if (head + tail).isdigit() else (0, 0)
 
 
-def _code_folder():
-    """current.txt's folder; when that is missing or broken, the newest complete one
-    (otherwise every start would fail the same way until someone fixed the file)."""
+class CodeFolderError(RuntimeError):
+    """current.txt does not name a complete version folder."""
+
+
+def _current_folder():
+    """current.txt's folder. Raises CodeFolderError when current.txt cannot be read, is
+    empty, or names a folder without app_main.py."""
     try:
-        cur = APP / "versions" / (APP / "current.txt").read_text(encoding="ascii").strip()
-        if (cur / "app_main.py").is_file():
-            return cur
-    except (OSError, ValueError):
-        pass
-    ok = [p for p in (APP / "versions").iterdir()
-          if not p.name.startswith(".") and (p / "app_main.py").is_file()]
-    return max(ok, key=lambda p: _key(p.name))
+        name = (APP / "current.txt").read_text(encoding="ascii").strip()
+    except (OSError, ValueError) as exc:
+        raise CodeFolderError(f"current.txt 读不出来（{type(exc).__name__}: {exc}）") from exc
+    if not name:
+        raise CodeFolderError("current.txt 是空的")
+    cur = APP / "versions" / name
+    if not (cur / "app_main.py").is_file():
+        raise CodeFolderError(f"current.txt 指的版本目录 {name} 不完整（没有 app_main.py）")
+    return cur
+
+
+def _code_folder(start: "bool | None" = None):
+    """current.txt's folder. `start` defaults to whether this run is a start (no command,
+    or `run`).
+
+    A start never runs another folder in its place: CodeFolderError, recorded in
+    START_ERROR, so the watchdog's alarm after 3 failed starts says why. Before 12-05 it
+    quietly took the newest complete folder, which can be the version a rollback moved
+    away from (wave2 P1-18). `stop` / `stop-push` / `rollback` (start=False) only talk
+    to the running relay or switch current.txt, and are the way to fix this very state
+    (the installer runs `switch.py stop`): they take the newest complete folder, and say
+    so on stderr (switch.log for the installer's runs)."""
+    if start is None:
+        start = sys.argv[1:] in ([], ["run"])
+    try:
+        return _current_folder()
+    except CodeFolderError as exc:
+        if start:
+            raise CodeFolderError(f"{exc}：不自己换别的版本目录启动，要人到机器上看") from exc
+        ok = [p for p in (APP / "versions").iterdir()
+              if not p.name.startswith(".") and (p / "app_main.py").is_file()]
+        if not ok:
+            raise CodeFolderError(f"{exc}，也没有任何完整的版本目录") from exc
+        newest = max(ok, key=lambda p: _key(p.name))
+        print(f"launch.py: {exc}；这次（不是启动）用最新的完整版本目录 {newest.name}", file=sys.stderr)
+        return newest
 
 
 def _main_running() -> bool:

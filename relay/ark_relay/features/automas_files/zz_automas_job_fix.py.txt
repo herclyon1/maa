@@ -5,8 +5,27 @@
 #   - TerminateJobObject 之后这个 Job 再放进程会被拒：记下它，之后放进程直接用新 Job；结束时连新 Job 一起结束。
 # 11-08 21:30 起 AUTO-MAS 启动 MAA、MAA 更新器、游戏更新检查都报 (5, 'AssignProcessToJobObject', '拒绝访问。')。
 # 文件名带 zz_：site 按文件名顺序处理 .pth，要排在 pywin32.pth 之后，win32job 才导入得了；导入不了就等 win32job 被导入时再装。
-# 任何异常都吞掉，绝不影响 AUTO-MAS 启动。删掉这两个文件即恢复原样。
+# 异常记入宿主日志或诊断日志，绝不影响 AUTO-MAS 启动。删掉这两个文件即恢复原样。
+import os
 import sys
+from datetime import datetime
+
+
+def _diag_fallback(message):
+    line = f"[{datetime.now():%Y-%m-%d %H:%M:%S}] [zz_automas_job_fix] {message}\n"
+    try:
+        sys.stderr.write(line)
+    except Exception:
+        pass
+    try:
+        base = os.environ.get("ProgramData") or ""
+        if base:
+            log_dir = os.path.join(base, "ark-relay")
+            if os.path.isdir(log_dir):
+                with open(os.path.join(log_dir, "automas-hooks.log"), "a", encoding="utf-8") as fh:
+                    fh.write(line)
+    except Exception:
+        pass
 
 
 def _install(win32job):
@@ -31,7 +50,23 @@ def _install(win32job):
 
             get_logger("进程管理").warning("任务 Job 兜底：" + message)
         except Exception:
-            pass
+            _diag_fallback("任务 Job 兜底：" + message)
+
+    def close_handle(handle):
+        if handle is None:
+            return
+        try:
+            close = getattr(handle, "Close", None)
+            if callable(close):
+                close()
+                return
+            try:
+                import win32api
+            except ImportError:
+                return
+            win32api.CloseHandle(handle)
+        except Exception as exc:
+            warn(f"关闭旧替补 Job 句柄失败：{type(exc).__name__}: {exc}")
 
     def assign(job, process):
         k = key(job)
@@ -43,7 +78,10 @@ def _install(win32job):
                 raise
         try:
             fresh = orig_create(None, "")
+            old = repl.get(k)
             repl[k] = fresh
+            if old is not None and old is not fresh:
+                close_handle(old)
             result = orig_assign(fresh, process)
             warn("放进任务 Job 被拒绝访问，换新 Job 后放进去了")
             return result
@@ -55,19 +93,21 @@ def _install(win32job):
 
     def terminate(job, code):
         k = key(job)
-        spare = repl.get(k)
+        spare = repl.pop(k, None)
         if spare is not None:
             try:
                 orig_term(spare, code)
-            except pywintypes.error:
-                pass
+            except pywintypes.error as exc:
+                warn(f"结束替补 Job 失败（winerror={getattr(exc, 'winerror', '?')}）：{exc}")
+            finally:
+                close_handle(spare)
         try:
             return orig_term(job, code)
         finally:
             try:
                 repl[k] = orig_create(None, "")
-            except Exception:
-                pass
+            except Exception as exc:
+                warn(f"预建替补 Job 失败：{type(exc).__name__}: {exc}")
 
     win32job.AssignProcessToJobObject = assign
     win32job.TerminateJobObject = terminate
@@ -88,7 +128,8 @@ class _WhenImported:
             import importlib.util
 
             spec = importlib.util.find_spec(name)
-        except Exception:
+        except Exception as exc:
+            _diag_fallback(f"查找 win32job 失败：{type(exc).__name__}: {exc}")
             return None
         if spec is None or spec.loader is None:
             return spec
@@ -102,8 +143,8 @@ class _WhenImported:
                 real.exec_module(module)
                 try:
                     _install(module)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _diag_fallback(f"挂载 win32job 失败：{type(exc).__name__}: {exc}")
 
         spec.loader = _Loader()
         return spec
@@ -113,8 +154,10 @@ try:
     import win32job as _w
 
     _install(_w)
-except Exception:
+except Exception as _exc:
+    if not isinstance(_exc, ImportError):
+        _diag_fallback(f"启动时挂载 win32job 失败，退回延迟挂钩：{type(_exc).__name__}: {_exc}")
     try:
         sys.meta_path.insert(0, _WhenImported())
-    except Exception:
-        pass
+    except Exception as _exc2:
+        _diag_fallback(f"安装 win32job 延迟挂钩失败：{type(_exc2).__name__}: {_exc2}")

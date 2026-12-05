@@ -110,6 +110,152 @@ def _cleanup() -> None:
         shutil.rmtree(d, ignore_errors=True)
 
 
+def dump_yaml(doc: dict) -> str:
+    """Serialize a Python dict/list structure to clean YAML 1.2 text using ruamel.yaml."""
+    import io
+    from ruamel.yaml import YAML
+
+    y = YAML(typ="safe")
+    y.default_flow_style = False
+    y.allow_unicode = True
+    y.width = 4096
+    buf = io.StringIO()
+    y.dump(doc, buf)
+    return buf.getvalue()
+
+
+def mas_coll(items: list[tuple[str, str, dict]]) -> dict:
+    """Build an AUTO-MAS native {'order': [{'uid', 'type'}], 'data': {uid: body}} collection."""
+    return {
+        "order": [{"uid": uid, "type": kind} for uid, kind, _ in items],
+        "data": {uid: body for uid, _, body in items},
+    }
+
+
+def mas_script(uid: str, kind: str, body: dict, *, users: list[tuple[str, dict]] | tuple = ()) -> tuple[str, str, dict]:
+    """Build one scripts.yaml entry with users placed under the schema key for `kind`
+    (MaaConfig -> `users`, MaaEndConfig / OkwwConfig -> `UserData`). Pass `users=None` to omit."""
+    out = dict(body)
+    if users is not None:
+        user_kind = {"MaaConfig": "MaaUserConfig", "MaaEndConfig": "MaaEndUserConfig",
+                     "OkwwConfig": "OkwwUserConfig"}.get(kind, "UserConfig")
+        ukey = "users" if kind == "MaaConfig" else "UserData"
+        out[ukey] = mas_coll([(u_uid, user_kind, u_body) for u_uid, u_body in users])
+    return (uid, kind, out)
+
+
+def mas_queue(uid: str, info: dict, *, times: list[tuple[str, dict]] = (),
+              items: list[tuple[str, dict]] = ()) -> tuple[str, str, dict]:
+    """Build one queues.yaml entry in native {order, data} shape."""
+    t_rows = [(tid, "TimeSet", t_body if "Info" in t_body else {"Info": dict(t_body)})
+              for tid, t_body in times]
+    i_rows = [(iid, "QueueItem", i_body if "Info" in i_body else {"Info": dict(i_body)})
+              for iid, i_body in items]
+    return (uid, "QueueConfig", {
+        "Info": dict(info),
+        "TimeSet": mas_coll(t_rows),
+        "QueueItem": mas_coll(i_rows),
+    })
+
+
+def write_mas_yaml(automas_dir: Path, *, scripts: dict | list | tuple | None = None,
+                   queues: dict | list | tuple | None = None,
+                   plans: dict | list | tuple | None = None) -> Path:
+    """Write native AUTO-MAS v5.10 YAML files under `<automas_dir>/config/`.
+    Each argument may be an already-built {'order', 'data'} mapping or a sequence of
+    (uid, kind, body) tuples."""
+    cfg = Path(automas_dir) / "config"
+    cfg.mkdir(parents=True, exist_ok=True)
+    for name, value in (("scripts.yaml", scripts), ("queues.yaml", queues), ("plans.yaml", plans)):
+        if value is not None:
+            doc = value if isinstance(value, dict) else mas_coll(list(value))
+            (cfg / name).write_text(dump_yaml(doc), encoding="utf-8")
+    return cfg
+
+
+def copy_automas_yaml(src_dir: Path, dst_dir: Path | None = None) -> Path:
+    """Copy a fixture AUTO-MAS directory into `dst_dir` (or a new tmpdir), converting any
+    legacy v5.7 config/{ScriptConfig,QueueConfig,PlanConfig}.json into native v5.10
+    {order, data} config/{scripts,queues,plans}.yaml (with MaaConfig users under `users:`
+    and MOVED keys placed in Stage/Task)."""
+    import copy as _copy
+
+    MOVED = {
+        "Stage": "Stage", "Stage_1": "Stage", "Stage_2": "Stage", "Stage_3": "Stage",
+        "StageMode": "Stage", "MedicineNumb": "Stage", "SeriesNumb": "Stage",
+        "Annihilation": "Task", "AnnihilationStartWeekday": "Task",
+        "InfrastMode": "Task", "InfrastName": "Task",
+    }
+
+    def _to_coll(raw: dict, default_kind: str = "") -> dict:
+        insts = raw.get("instances")
+        order, data = [], {}
+        if isinstance(insts, list):
+            for entry in insts:
+                if not isinstance(entry, dict) or not entry.get("uid"):
+                    continue
+                uid = str(entry["uid"])
+                if uid in raw and isinstance(raw[uid], dict):
+                    order.append({"uid": uid, "type": entry.get("type") or default_kind})
+                    data[uid] = _copy.deepcopy(raw[uid])
+        else:
+            for uid, node in raw.items():
+                if uid != "instances" and isinstance(node, dict):
+                    order.append({"uid": str(uid), "type": default_kind})
+                    data[str(uid)] = _copy.deepcopy(node)
+        return {"order": order, "data": data}
+
+    src = Path(src_dir)
+    dst = Path(dst_dir) if dst_dir is not None else tmpdir("automas-yaml-")
+    dst.mkdir(parents=True, exist_ok=True)
+    for child in src.iterdir():
+        if child.name == "config":
+            continue
+        target = dst / child.name
+        if child.is_dir():
+            shutil.copytree(child, target, dirs_exist_ok=True)
+        else:
+            shutil.copy2(child, target)
+    src_cfg = src / "config" if (src / "config").is_dir() else src
+    dst_cfg = dst / "config"
+    dst_cfg.mkdir(parents=True, exist_ok=True)
+
+    for old_name, new_name, default_kind in (
+        ("ScriptConfig.json", "scripts.yaml", ""),
+        ("QueueConfig.json", "queues.yaml", "QueueConfig"),
+        ("PlanConfig.json", "plans.yaml", "MaaPlanConfig"),
+    ):
+        src_yaml = src_cfg / new_name
+        src_json = src_cfg / old_name
+        if src_yaml.is_file():
+            shutil.copy2(src_yaml, dst_cfg / new_name)
+            continue
+        if not src_json.is_file():
+            continue
+        raw = json.loads(src_json.read_text(encoding="utf-8"))
+        coll = _to_coll(raw, default_kind)
+        for entry in coll["order"]:
+            uid, kind = entry["uid"], entry["type"]
+            node = coll["data"][uid]
+            subs = node.pop("SubConfigsInfo", None)
+            if isinstance(subs, dict):
+                for sub_key, sub_val in subs.items():
+                    if not isinstance(sub_val, dict):
+                        continue
+                    sub_coll = _to_coll(sub_val, sub_key)
+                    if old_name == "ScriptConfig.json" and sub_key == "UserData" and kind == "MaaConfig":
+                        for u in sub_coll["data"].values():
+                            info = u.get("Info")
+                            if isinstance(info, dict):
+                                for k in [k for k in info if k in MOVED]:
+                                    u.setdefault(MOVED[k], {})[k] = info.pop(k)
+                        node["users"] = sub_coll
+                    else:
+                        node[sub_key] = sub_coll
+        (dst_cfg / new_name).write_text(dump_yaml(coll), encoding="utf-8")
+    return dst
+
+
 def stagegate_fx():
     """Shared MAA stage-gate and AUTO-MAS config fixture builders."""
     yw_morning = ("YW-6", "YW-7", "YW-8")
@@ -148,44 +294,49 @@ def stagegate_fx():
                              "ActivityStageIndex": 1},
                     "Data": {"AnnihilationCompletedWeek": "2000-W01"}}
         else:
-            user = {"Info": {"Name": "arknights", **stage_items}, "Task": {"IfFight": fight}}
-        scripts = {
-            "instances": [{"uid": "S-MAA"}, {"uid": "S-END"}],
-            "S-MAA": {"Info": {"Name": "MAA", "Path": "D:\\ark\\maa"},
-                      "SubConfigsInfo": {"UserData": {"instances": [{"uid": "U1"}], "U1": user}}},
-            "S-END": {"Info": {"Name": "MaaEnd", "Path": "D:\\ark\\maaend"},
-                      "SubConfigsInfo": {"UserData": {"instances": [{"uid": "U2"}],
-                                                      "U2": {"Info": {"Name": "x"}, "Task": {}}}}},
-        }
+            user = {"Info": {"Name": "arknights"}, "Stage": stage_items, "Task": {"IfFight": fight}}
+        maa_body: dict = {"Info": {"Name": "MAA", "Path": "D:\\ark\\maa"}}
+        end_user: dict = {"Info": {"Name": "x"}, "Task": {}}
+        end_body: dict = {"Info": {"Name": "MaaEnd", "Path": "D:\\ark\\maaend"}}
         if beta3:
-            scripts["S-MAA"]["Run"] = {"IfCheckGameUpdate": True, "IfAutoInstallGameApk": True}
-            scripts["S-END"]["Game"] = {"WaitTime": 60,
-                                        "Path": "D:\\endfield\\Hypergryph Launcher\\games\\Endfield Game\\Endfield.exe",
-                                        "ControllerType": "Win32-Front", "SetResolution": False, "CloseOnFinish": True,
-                                        "RestoreDisplayType": "Window", "RestoreResolution": "Off"}
-            scripts["S-END"]["SubConfigsInfo"]["UserData"]["U2"]["Task"] = {
-                "IfSanity": True, "IfAutoUseSpMedication": False, "SanityTaskType": "ProtocolSpace",
-                "AutoEssenceSpecifiedLocation": ""}
-        (cfg / "ScriptConfig.json").write_text(json.dumps(scripts, ensure_ascii=False), encoding="utf-8")
+            maa_body["Run"] = {"IfCheckGameUpdate": True, "IfAutoInstallGameApk": True}
+            end_body["Game"] = {"WaitTime": 60,
+                                "Path": "D:\\endfield\\Hypergryph Launcher\\games\\Endfield Game\\Endfield.exe",
+                                "ControllerType": "Win32-Front", "SetResolution": False, "CloseOnFinish": True,
+                                "RestoreDisplayType": "Window", "RestoreResolution": "Off"}
+            end_user["Task"] = {
+                "IfProtocolSpace": True, "IfAutoEssence": False, "IfAutoUseSpMedication": False,
+                "SanityTaskType": "ProtocolSpace", "AutoEssenceSpecifiedLocation": ""}
+        scripts = mas_coll([
+            mas_script("S-MAA", "MaaConfig", maa_body, users=[("U1", user)]),
+            mas_script("S-END", "MaaEndConfig", end_body, users=[("U2", end_user)]),
+        ])
         sid = {"MAA": "S-MAA", "MaaEnd": "S-END"}
         queues = queues or {"早班": ("09:00", ["MAA", "MaaEnd"]), "晚班": ("21:30", ["MAA"])}
-        qc: dict = {"instances": []}
         week = {"Days": ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]} if beta3 else {}
+        q_entries = []
         for n, (name, (hhmm, kinds)) in enumerate(queues.items()):
             uid = f"Q{n}"
-            qc["instances"].append({"uid": uid})
-            qc[uid] = {"Info": {"Name": name, "TimeEnabled": True,
-                                **({"CycleEnabled": False, "AfterAccomplish": "NoAction", "StartUpMode": "Never"}
-                                   if beta3 else {})},
-                       "SubConfigsInfo": {
-                           "TimeSet": {"instances": [], "T1": {"Info": {"Enabled": True, "Time": hhmm, **week}}},
-                           "QueueItem": {"instances": [],
-                                         **{f"I{i}": {"Info": {"ScriptId": sid[k]},
-                                                      **({"Schedule": dict(week)} if beta3 else {})}
-                                            for i, k in enumerate(kinds)}}}}
-        (cfg / "QueueConfig.json").write_text(json.dumps(qc, ensure_ascii=False), encoding="utf-8")
+            q_info = {"Name": name, "TimeEnabled": True,
+                      **({"CycleEnabled": False, "AfterAccomplish": "NoAction", "StartUpMode": "Never"}
+                         if beta3 else {})}
+            t_list = [("T1", {"Info": {"Enabled": True, "Time": hhmm, **week}})]
+            i_list = [(f"I{i}", {"Info": {"ScriptId": sid[k]},
+                                 **({"Schedule": dict(week)} if beta3 else {})})
+                      for i, k in enumerate(kinds)]
+            q_entries.append(mas_queue(uid, q_info, times=t_list, items=i_list))
+        plans_doc = None
         if plan is not None:
-            (cfg / "PlanConfig.json").write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+            if isinstance(plan, dict) and "order" in plan and "data" in plan:
+                plans_doc = plan
+            elif isinstance(plan, dict):
+                p_items = []
+                for k, v in plan.items():
+                    if k == "instances" or not isinstance(v, dict):
+                        continue
+                    p_items.append((k, "MaaPlanConfig", v))
+                plans_doc = mas_coll(p_items)
+        write_mas_yaml(root, scripts=scripts, queues=mas_coll(q_entries), plans=plans_doc)
         return root
 
     return types.SimpleNamespace(
@@ -229,7 +380,8 @@ def stage_mac_script(root: Path, name: str) -> Path:
     return dst
 
 
-__all__ = ["check", "fails", "fx_dir", "require", "run_parts", "stage_mac_script", "stagegate_fx", "tmpdir"]
+__all__ = ["check", "dump_yaml", "fails", "fx_dir", "mas_coll", "mas_queue", "mas_script",
+           "require", "run_parts", "stage_mac_script", "stagegate_fx", "tmpdir", "write_mas_yaml"]
 
 # The failed checks of the part running now; emptied before each part.
 fails: list[str] = []
@@ -354,6 +506,9 @@ def run_parts(parts) -> int:
         print(f"\n===== {part.__name__}", flush=True)
         fails.clear()
         snap = _snapshot()
+        # Backups and state go under ARK_STATE_DIR (config.backup_file, Config.state_dir); a part
+        # that picks none gets its own, so nothing lands in ./ark-state beside the tests.
+        os.environ.setdefault("ARK_STATE_DIR", str(tmpdir("arkstate-")))
         code = 0
         t0 = time.monotonic()
         try:

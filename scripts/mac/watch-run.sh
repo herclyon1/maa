@@ -6,7 +6,7 @@
 # a lookup returned nothing, and stayed silent instead of saying anything when
 # the machine powered off mid-run.
 #
-#   ARK_HOST=100.65.39.119 scripts/mac/watch-run.sh [YYYY-MM-DD]
+#   scripts/mac/watch-run.sh [YYYY-MM-DD]     # 游戏机地址取自 lib/host_env.sh（ARK_HOST 可临时改）
 #
 #   OK <stem> <script> <result>     a run finished successfully
 #   FAIL <stem> <script> <result>   a run failed
@@ -28,7 +28,15 @@ if [ -f "$ARK_PC_LIB" ]; then
   ark_powercut_guard 1 "watch-run.sh" || exit $?
 fi
 
-HOST="${ARK_HOST:?set ARK_HOST to the game machine Tailscale IP}"
+# 游戏机地址只从 lib/host_env.sh 取（唯一出处）；找不到就大声报错退出，不猜地址
+ARK_HOST_ENV_LIB="$(dirname "${BASH_SOURCE[0]}")/lib/host_env.sh"
+if [ ! -f "$ARK_HOST_ENV_LIB" ]; then
+  echo "watch-run.sh: 找不到 ${ARK_HOST_ENV_LIB}（游戏机地址的唯一出处），不知道该连哪台机器" >&2
+  exit 1
+fi
+# shellcheck source=lib/host_env.sh
+. "$ARK_HOST_ENV_LIB"
+HOST="$ARK_GAME_HOST"
 USER_AT="Administrator@${HOST}"
 # 游戏机现役中继无版本号滚动 Python 入口（彻底废弃 3.12.0 旧 automas\environment\python 路径）
 PY_EXE='C:\Program Files\ArkRelay\runtime\python\python.exe'

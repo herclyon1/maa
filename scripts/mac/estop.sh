@@ -20,11 +20,9 @@
 #
 # **It stops the relay too**: the relay brings AUTO-MAS back (evidence at step ⓪), so
 # without that this red button does nothing. The cost is no notifications while it is
-# stopped, so --restore has to follow. Two relay layouts are recognised (relay_layout below): the installed one
-# (packaging/: task \ArkRelay\main + watchdog service ArkRelayWatchdog) and the
-# old Windows service ark-relay. The old path is taken only when the machine says so;
-# no answer means the installed relay, the one every machine has run since the old
-# service was deleted on 2026-10-11 (scripts/windows/retire_legacy.py).
+# stopped, so --restore has to follow. Only the installed relay exists (packaging/: task
+# \ArkRelay\main + watchdog service ArkRelayWatchdog); the old Windows service ark-relay
+# was deleted on 2026-10-11 (scripts/windows/retire_legacy.py) and nothing here touches it.
 set -uo pipefail
 export PATH="${PATH}:/opt/homebrew/bin:$HOME/.local/bin:/usr/local/bin"
 MAC_PY="${MAC_PY:-/opt/homebrew/bin/python3}"
@@ -41,16 +39,17 @@ if [ -f "$ARK_ACTION_LIB" ]; then
   . "$ARK_ACTION_LIB"; ark_action_log ${1+"$@"}
 fi
 
-# 游戏机地址统一从 lib/host_env.sh 取（找不到该文件时保留原默认值，单独拷走的脚本照样能跑）
+# 游戏机地址和 AUTO-MAS 端口只从 lib/host_env.sh 取（唯一出处）；找不到就大声报错退出，不猜地址
 ARK_HOST_ENV_LIB="$(dirname "${BASH_SOURCE[0]}")/lib/host_env.sh"
-if [ -f "$ARK_HOST_ENV_LIB" ]; then
-  # shellcheck source=lib/host_env.sh
-  . "$ARK_HOST_ENV_LIB"
+if [ ! -f "$ARK_HOST_ENV_LIB" ]; then
+  echo "estop: 找不到 ${ARK_HOST_ENV_LIB}（游戏机地址的唯一出处），不知道该停哪台机器" >&2
+  exit 1
 fi
-HOST="${ARK_GAME_HOST:-${ARK_HOST:-100.65.39.119}}"
+# shellcheck source=lib/host_env.sh
+. "$ARK_HOST_ENV_LIB"
+HOST="$ARK_GAME_HOST"
 USER_AT="Administrator@${HOST}"
-# AUTO-MAS 端口同样从 host_env.sh 取（认 ARK_MAS_PORT），找不到库时用原默认 36163
-API="http://${HOST}:${ARK_GAME_MAS_PORT:-36163}"
+API="http://${HOST}:${ARK_GAME_MAS_PORT}"
 SSH=(ssh -o ConnectTimeout=25 -o ServerAliveInterval=5 -o ServerAliveCountMax=3)
 
 # ── 关停顺序：MAS → 脚本 → 游戏。顺序错了等于没关。 ───────────
@@ -133,13 +132,9 @@ run_ps() {
 # MUTEX), which is how "running" is told - the same test as the phone page
 # (relay/ark_relay/features/snapshot.py _relay_state). The install folder is read
 # off the task, not assumed: the installer lets it be chosen.
-# The installed relay is the one in use while its task or its watchdog is enabled.
-# With both disabled or missing the machine is reported as legacy (the old service
-# ark-relay) — EXCEPT when estop itself disabled them (watchdog-stopped.txt starts with
-# `estop`) or when the legacy ark-relay service is absent/disabled, so `--restore` after
-# a cross-reboot estop still restores the installed relay instead of the retired service.
-# An empty answer (ssh timed out, pwsh failed) is neither: the callers then stop and
-# start the installed relay, whose stop also sends `sc stop ark-relay`.
+# relay_layout says `pkg` when the task or the watchdog is registered (enabled or not:
+# estop itself disables both) and `missing` when neither is. An empty answer (ssh timed
+# out, pwsh failed) is neither: the callers then stop / start the installed relay anyway.
 PS_PKG=$(cat <<'PSFN'
 $ErrorActionPreference = 'Continue'
 function Test-Main {
@@ -156,30 +151,32 @@ function Test-Main {
 $task = Get-ScheduledTask -TaskPath '\ArkRelay\' -TaskName 'main' -ErrorAction SilentlyContinue
 $wd = Get-Service ArkRelayWatchdog -ErrorAction SilentlyContinue
 $estopMarker = 'C:\ProgramData\ark-relay\watchdog-stopped.txt'
-$estopLocked = (Test-Path -LiteralPath $estopMarker) -and ((Get-Content -LiteralPath $estopMarker -Raw -ErrorAction SilentlyContinue) -match '^estop\b')
-$legacy = Get-Service ark-relay -ErrorAction SilentlyContinue
-$legacyOn = $legacy -and "$($legacy.StartType)" -ne 'Disabled'
-$pkg = ($task -and "$($task.State)" -ne 'Disabled') -or ($wd -and "$($wd.StartType)" -ne 'Disabled') -or (($task -or $wd) -and ($estopLocked -or -not $legacyOn))
+function Test-EstopMarker {
+  (Test-Path -LiteralPath $estopMarker) -and ((Get-Content -LiteralPath $estopMarker -Raw -ErrorAction SilentlyContinue) -match '^estop\b')
+}
+$pkg = [bool]($task -or $wd)
 PSFN
 )
 
 relay_layout() {
   local out
   out=$(run_ps "$PS_PKG
-if (\$pkg) { 'LAYOUT=pkg' } else { 'LAYOUT=legacy' }" | tr -d '\r')
+if (\$pkg) { 'LAYOUT=pkg' } else { 'LAYOUT=missing' }" | tr -d '\r')
   sed -n 's/^LAYOUT=//p' <<<"$out" | head -1
 }
 
 # Stop the installed relay and lock it across reboots:
 # 1) Write watchdog-stopped.txt (`estop <timestamp>`) so the relay never restarts the
-#    watchdog and `--restore` still recognizes `LAYOUT=pkg` after reboot.
+#    watchdog, and deploy-relay.sh / dispatch see the machine as stopped by estop.
 # 2) Set ArkRelayWatchdog StartType=Disabled and stop it (wait up to 30 s).
 # 3) Disable scheduled tasks `\ArkRelay\main` and `AUTO-MAS_AutoStart`, stop `launch.py`
 #    and end `\ArkRelay\main` if still alive.
-# The old service is stopped and disabled too (normally a no-op).
+# Every step is read back (MARKER/WATCHDOG/WATCHDOG_START/MAIN_TASK/MAIN/MAS_TASK lines);
+# the bash side treats anything but the locked value as a failed lock.
 PS_PKG_STOP="$PS_PKG
 New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\ark-relay' -EA SilentlyContinue | Out-Null
 Set-Content -Path 'C:\\ProgramData\\ark-relay\\watchdog-stopped.txt' -Value ('estop ' + (Get-Date -Format s)) -EA SilentlyContinue
+Write-Output ('MARKER=' + \$(if (Test-EstopMarker) { 'SET' } else { 'MISSING' }))
 if (\$wd) {
   Set-Service -Name ArkRelayWatchdog -StartupType Disabled -EA SilentlyContinue
   if (\$wd.Status -ne 'Stopped') {
@@ -195,10 +192,6 @@ Write-Output ('WATCHDOG_START=' + \$(if (\$wd) { \$wd.StartType } else { 'NOTFOU
 Get-CimInstance Win32_Process -Filter \"Name='pythonw.exe'\" -EA SilentlyContinue |
   Where-Object { \$_.CommandLine -like '*launch.py*relaunch*' } |
   ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -EA SilentlyContinue; Write-Output ('HELPER_ENDED=' + \$_.ProcessId) }
-if (\$legacy) {
-  Set-Service -Name ark-relay -StartupType Disabled -EA SilentlyContinue
-}
-& sc.exe stop ark-relay 2>&1 | Out-Null
 if (\$task) {
   Disable-ScheduledTask -TaskPath '\\ArkRelay\\' -TaskName 'main' -EA SilentlyContinue | Out-Null
   \$pyw = \$task.Actions[0].Execute.Trim().Trim('\"')
@@ -226,6 +219,7 @@ Write-Output ('MAS_TASK=' + \$(if (\$masTask) { \$masTask.State } else { 'NOTFOU
 # set ArkRelayWatchdog StartType=Automatic BEFORE starting it, then run `\ArkRelay\main`.
 PS_PKG_START="$PS_PKG
 Remove-Item -Path 'C:\\ProgramData\\ark-relay\\watchdog-stopped.txt' -Force -EA SilentlyContinue
+Write-Output ('MARKER=' + \$(if (Test-Path -LiteralPath \$estopMarker) { 'LEFT' } else { 'GONE' }))
 if (\$task) {
   Enable-ScheduledTask -TaskPath '\\ArkRelay\\' -TaskName 'main' -EA SilentlyContinue | Out-Null
 }
@@ -243,14 +237,30 @@ if (\$wd) {
 }
 Write-Output ('WATCHDOG=' + \$(if (\$wd) { \$wd.Status } else { 'NOTFOUND' }))
 Write-Output ('WATCHDOG_START=' + \$(if (\$wd) { \$wd.StartType } else { 'NOTFOUND' }))
-if (\$task) { & schtasks.exe /run /tn '\\ArkRelay\\main' 2>&1 | Out-Null }
+if (\$task) { & schtasks.exe /run /tn '\\ArkRelay\\main' 2>&1 | Out-Null; Write-Output ('MAIN_RUN_RC=' + \$LASTEXITCODE) }
 for (\$i = 0; \$i -lt 20 -and -not (Test-Main); \$i++) { Start-Sleep -Seconds 1 }
 \$taskAfter = Get-ScheduledTask -TaskPath '\\ArkRelay\\' -TaskName 'main' -EA SilentlyContinue
 Write-Output ('MAIN_TASK=' + \$(if (\$taskAfter) { \$taskAfter.State } else { 'NOTFOUND' }))
 Write-Output ('MAIN=' + \$(if (Test-Main) { 'RUNNING' } else { 'STOPPED' }))"
 
 list_ps="$PS_TARGETS
-Get-Targets '$PATTERN' | ForEach-Object { '  ' + \$_.ProcessName + '  pid=' + \$_.Id }"
+Get-Targets '$PATTERN' | ForEach-Object { '  ' + \$_.ProcessName + '  pid=' + \$_.Id }
+'LIST_DONE'"
+
+# What still runs, one line each. LIST_DONE is the proof the listing ran to the end: an ssh that
+# failed or a pwsh that never started gives no lines either, and until 12-05 that read as
+# 「✅ 进程干净了」 (Gemini B P0-7). Not reached = return 1, said on stderr.
+list_targets() {
+  local out rc=0
+  out=$(run_ps "$list_ps") || rc=$?
+  out=$(tr -d '\r' <<<"$out")
+  if [[ "$rc" != 0 ]] || ! grep -q '^LIST_DONE$' <<<"$out"; then
+    echo "  ❌ 问不到游戏机上在跑什么（ssh rc=${rc}）：" >&2
+    tail -3 <<<"$out" | sed 's/^/    /' >&2
+    return 1
+  fi
+  grep -v '^LIST_DONE$' <<<"$out" || true
+}
 
 # 杀一层，然后原地等它真的消失（最多 ~6 秒），再返回。
 # 「发了 Stop-Process」不等于「它死了」；不等就进下一层，等于没分层。
@@ -277,16 +287,23 @@ for (\$i = 0; \$i -lt 12; \$i++) {
 foreach (\$p in (Get-Targets \$re)) {
   Write-Output ('STUCK ' + \$p.ProcessName + ' ' + \$p.Id)
 }
+Write-Output 'TIER_DONE'
 PSEOF
 }
 
-# 把上面那些 ASCII 行翻成中文。杀不掉的返回非零，让调用方能判死。
+# 把上面那些 ASCII 行翻成中文。杀不掉的返回 1；没连上、或那段 PowerShell 没跑完（没有 TIER_DONE）返回 2。
 kill_tier() {
-  local re="$1" label="$2" out rc=0
+  local re="$1" label="$2" out rc=0 ssh_rc=0
   # 必须 tr -d '\r'：Windows 行尾会让 `NONE\r` / `GONE\r` 匹配不上 case 分支，
   # 于是那两层一行都不打印，看着像「什么都没发生」。KILL 那行反而正常，
   # 因为 \r 挂在最后一个字段（pid）上，动词没被污染——这种半哑的失败最难发现。
-  out=$(run_ps "$(mk_kill_tier "$re")" | tr -d '\r')
+  out=$(run_ps "$(mk_kill_tier "$re")") || ssh_rc=$?
+  out=$(tr -d '\r' <<<"$out")
+  if [[ "$ssh_rc" != 0 ]] || ! grep -q '^TIER_DONE$' <<<"$out"; then
+    echo "  [$label] ❌ 这一层没做成：连不上游戏机或命令没跑完（ssh rc=${ssh_rc}）" >&2
+    tail -2 <<<"$out" | sed 's/^/    /' >&2
+    return 2
+  fi
   while IFS=' ' read -r verb nm pid; do
     case "$verb" in
       KILL)  echo "  [$label] 已终止 $nm (pid=$pid)" ;;
@@ -301,65 +318,68 @@ kill_tier() {
 # ── 只看不动 ────────────────────────────────────────────────
 if [[ "$MODE" == "list" ]]; then
   echo "== 现在在跑的（匹配红按钮清单）=="
-  out=$(run_ps "$list_ps")
-  [[ -z "${out// /}" ]] && echo "  （没有）" || echo "$out"
+  out=$(list_targets) || exit 4
+  if [[ -z "${out// /}" ]]; then echo "  （没有）"; else echo "$out"; fi
   exit 0
 fi
 
 # ── 恢复：中继服务 + 队列定时 ───────────────────────────────
+# 每一步都按机器回报的真实状态判成败；有一步没恢复好，最后退出码非零（照样把后面能恢复的恢复完）。
 if [[ "$MODE" == "restore" ]]; then
+  RESTORE_BAD=0
   echo "-- 先把中继拉回来（红按钮停过它，不恢复就再也收不到任何通知）--"
   LAYOUT=$(relay_layout)
-  if [[ "$LAYOUT" != "legacy" ]]; then
-    # Not starting ark-relay as well: next to the installed relay that would be two relays.
-    [[ "$LAYOUT" == "pkg" ]] || echo "  ⚠️ 没问到机器上是哪种中继，按安装版拉起（老服务 10-11 已退役）" >&2
-    st=$(run_ps "$PS_PKG_START" | tr -d '\r')
-    wd_start=$(sed -n 's/^WATCHDOG_START=//p' <<<"$st")
-    case "$wd_start" in
-      Automatic|NOTFOUND) echo "  ✅ 看门服务开机自启已恢复（${wd_start}）" ;;
-      *) echo "  ⚠️ 看门服务开机自启未恢复为 Automatic（${wd_start:-空}）" >&2 ;;
-    esac
-    grep -q '^WATCHDOG=Running' <<<"$st" \
-      && echo "  ✅ 看门服务已在运行" \
-      || echo "  ⚠️ 看门服务没起来（$(sed -n 's/^WATCHDOG=//p' <<<"$st")）——中继再退出就没人拉了" >&2
-    main_task=$(sed -n 's/^MAIN_TASK=//p' <<<"$st")
-    case "$main_task" in
-      Ready|Running|NOTFOUND) echo "  ✅ 中继计划任务已恢复启用（${main_task}）" ;;
-      *) echo "  ⚠️ 中继计划任务 \\ArkRelay\\main 未恢复启用（${main_task:-空}）" >&2 ;;
-    esac
-    mas_task=$(sed -n 's/^MAS_TASK=//p' <<<"$st")
-    case "$mas_task" in
-      Ready|Running|NOTFOUND) echo "  ✅ AUTO-MAS 计划任务已恢复启用（${mas_task}）" ;;
-      *) echo "  ⚠️ AUTO-MAS_AutoStart 计划任务未恢复启用（${mas_task:-空}）" >&2 ;;
-    esac
-    case "$st" in
-      *MAIN=RUNNING*) echo "  ✅ 中继（安装版）已在运行" ;;
-      *) echo "  ❌ 中继（安装版）没起来，通知链路是断的，必须人工看一眼" >&2 ;;
-    esac
+  case "$LAYOUT" in
+    pkg) : ;;
+    missing) echo "  ❌ 机器上既没有中继计划任务 \\ArkRelay\\main 也没有看门服务，安装版中继没装，拉不回来" >&2; RESTORE_BAD=1 ;;
+    *) echo "  ⚠️ 没问到机器上中继装没装，照安装版拉起（老服务 10-11 已退役）" >&2 ;;
+  esac
+  st=$(run_ps "$PS_PKG_START" | tr -d '\r')
+  case "$(sed -n 's/^MARKER=//p' <<<"$st")" in
+    GONE) echo "  ✅ 急停标记已删" ;;
+    *) echo "  ❌ 急停标记 watchdog-stopped.txt 没删掉（$(sed -n 's/^MARKER=//p' <<<"$st" | head -1)）——中继不会再拉看门，部署也会当它还在急停" >&2; RESTORE_BAD=1 ;;
+  esac
+  wd_start=$(sed -n 's/^WATCHDOG_START=//p' <<<"$st")
+  case "$wd_start" in
+    Automatic|NOTFOUND) echo "  ✅ 看门服务开机自启已恢复（${wd_start}）" ;;
+    *) echo "  ❌ 看门服务开机自启未恢复为 Automatic（${wd_start:-空}）" >&2; RESTORE_BAD=1 ;;
+  esac
+  if grep -q '^WATCHDOG=Running' <<<"$st"; then
+    echo "  ✅ 看门服务已在运行"
+  elif grep -q '^WATCHDOG=NOTFOUND' <<<"$st"; then
+    echo "  · 看门服务没装（只有计划任务）"
   else
-    "${SSH[@]}" "$USER_AT" 'sc config ark-relay start= auto' >/dev/null 2>&1 || true
-    "${SSH[@]}" "$USER_AT" 'sc start ark-relay' >/dev/null 2>&1 || true
-    for _ in 1 2 3 4 5 6; do
-      st=$("${SSH[@]}" "$USER_AT" 'sc query ark-relay' 2>/dev/null | tr -d '\r')
-      case "$st" in
-        *RUNNING*) echo "  ✅ ark-relay 已在运行"; break ;;
-        *)         sleep 2 ;;
-      esac
-    done
-    case "${st:-}" in
-      *RUNNING*) : ;;
-      *) echo "  ❌ ark-relay 没起来，通知链路是断的，必须人工看一眼" >&2 ;;
-    esac
-    "${SSH[@]}" "$USER_AT" 'schtasks /change /tn AUTO-MAS_AutoStart /enable' >/dev/null 2>&1 || true
+    echo "  ❌ 看门服务没起来（$(sed -n 's/^WATCHDOG=//p' <<<"$st")）——中继再退出就没人拉了" >&2; RESTORE_BAD=1
   fi
+  main_task=$(sed -n 's/^MAIN_TASK=//p' <<<"$st")
+  case "$main_task" in
+    Ready|Running) echo "  ✅ 中继计划任务已恢复启用（${main_task}）" ;;
+    *) echo "  ❌ 中继计划任务 \\ArkRelay\\main 未恢复启用（${main_task:-空}）" >&2; RESTORE_BAD=1 ;;
+  esac
+  main_rc=$(sed -n 's/^MAIN_RUN_RC=//p' <<<"$st")
+  [[ -z "$main_rc" || "$main_rc" == "0" ]] || { echo "  ❌ schtasks /run \\ArkRelay\\main 返回 ${main_rc}" >&2; RESTORE_BAD=1; }
+  mas_task=$(sed -n 's/^MAS_TASK=//p' <<<"$st")
+  case "$mas_task" in
+    Ready|Running) echo "  ✅ AUTO-MAS 计划任务已恢复启用（${mas_task}）" ;;
+    *) echo "  ❌ AUTO-MAS_AutoStart 计划任务未恢复启用（${mas_task:-空}）" >&2; RESTORE_BAD=1 ;;
+  esac
+  case "$st" in
+    *MAIN=RUNNING*) echo "  ✅ 中继（安装版）已在运行" ;;
+    *) echo "  ❌ 中继（安装版）没起来，通知链路是断的，必须人工看一眼" >&2; RESTORE_BAD=1 ;;
+  esac
   # 中继要等 180 秒（REVIVE_FIRST_WAIT）才会去救 AUTO-MAS，而队列 API 就住在
   # AUTO-MAS 里。2026-08-26 第一版 --restore 启动中继后立刻调 API，必然超时失败。
   # 直接踢它的计划任务——中继内部 `_revive_automas()` 也是这么干的，不用干等。
   echo "-- 拉起 AUTO-MAS（不等中继那 180 秒）--"
-  "${SSH[@]}" "$USER_AT" 'schtasks /run /tn AUTO-MAS_AutoStart' >/dev/null 2>&1 || true
+  if mas_run=$("${SSH[@]}" "$USER_AT" 'schtasks /run /tn AUTO-MAS_AutoStart' 2>&1); then
+    echo "  ✅ 已踢 AUTO-MAS_AutoStart"
+  else
+    echo "  ❌ schtasks /run /tn AUTO-MAS_AutoStart 失败：$(tr -d '\r' <<<"$mas_run" | tail -2)" >&2
+    RESTORE_BAD=1
+  fi
   MAS_UP=0
   for _ in $(seq 1 30); do
-    if curl -s --max-time 4 -X POST -H 'Content-Type: application/json' -d '{}' \
+    if curl -sf --max-time 4 -X POST -H 'Content-Type: application/json' -d '{}' \
          "$API/api/queue/get" >/dev/null 2>&1; then MAS_UP=1; break; fi
     sleep 4
   done
@@ -382,15 +402,29 @@ def post(p, b):
         return json.loads(x.read().decode())
 try:
     q = post("/api/queue/get", {})
+    bad = []
+    for uid, cfg in q["data"].items():
+        cfg["Info"]["TimeEnabled"] = True
+        r = post("/api/queue/update", {"queueId": uid, "data": cfg})
+        if str(r.get("status", "success")).lower() != "success":
+            bad.append(f"{cfg['Info']['Name']}（{r.get('message', r)}）")
+    # 读回为准：写入回了成功也要看它真的变成 True 没有
+    for uid, cfg in post("/api/queue/get", {})["data"].items():
+        on = cfg["Info"].get("TimeEnabled") is True
+        print(f"  {cfg['Info']['Name']}  定时启用 = {cfg['Info'].get('TimeEnabled')}")
+        if not on:
+            bad.append(f"{cfg['Info']['Name']}（读回仍是 {cfg['Info'].get('TimeEnabled')}）")
 except Exception as e:
-    sys.exit(f"✗ 连不上 MAS（是不是没开？）：{e}")
-for uid, cfg in q["data"].items():
-    cfg["Info"]["TimeEnabled"] = True
-    post("/api/queue/update", {"queueId": uid, "data": cfg})
-for uid, cfg in post("/api/queue/get", {})["data"].items():
-    print(f"  {cfg['Info']['Name']}  定时启用 = {cfg['Info']['TimeEnabled']}")
+    sys.exit(f"✗ 连不上 MAS 或它回的不对（{type(e).__name__}: {e}）")
+if bad:
+    sys.exit("✗ 这些队列定时没恢复：" + "；".join(bad))
 PY
-  exit $?
+  q_rc=$?
+  if [[ "$RESTORE_BAD" != "0" ]]; then
+    echo "  ❌ 恢复没做全（上方有 ❌ 项），必须人工看一眼" >&2
+    exit 1
+  fi
+  exit "$q_rc"
 fi
 
 # ── 停 ──────────────────────────────────────────────────────
@@ -411,13 +445,24 @@ def post(p, b):
         return json.loads(x.read().decode())
 try:
     q = post("/api/queue/get", {})
+    bad = []
     for uid, cfg in q["data"].items():
         cfg["Info"]["TimeEnabled"] = False
-        post("/api/queue/update", {"queueId": uid, "data": cfg})
-        print(f"  [队列] {cfg['Info']['Name']} 定时已关")
+        r = post("/api/queue/update", {"queueId": uid, "data": cfg})
+        if str(r.get("status", "success")).lower() != "success":
+            bad.append(f"{cfg['Info']['Name']}（{r.get('message', r)}）")
+    # 读回为准：只有读回确实是关着的才算关了
+    for uid, cfg in post("/api/queue/get", {})["data"].items():
+        if cfg["Info"].get("TimeEnabled") is False:
+            print(f"  [队列] {cfg['Info']['Name']} 定时已关（已读回确认）")
+        else:
+            bad.append(f"{cfg['Info']['Name']}（读回仍是 {cfg['Info'].get('TimeEnabled')}）")
 except Exception as exc:                     # 一行话，不许甩 traceback
     print(f"  [队列] 关不掉（{type(exc).__name__}）——MAS 可能已经不在了",
           file=sys.stderr)
+    sys.exit(1)
+if bad:
+    print("  [队列] 这些没关掉：" + "；".join(bad), file=sys.stderr)
     sys.exit(1)
 PYQ
   # shellcheck disable=SC2181  # 上面是一整段 heredoc 送进 Python，退出码只能这样接
@@ -437,88 +482,84 @@ fi
 #
 # 事故当天我以为是 MAS 自己复活，其实是中继救的。**不先停中继，这个红按钮是废的。**
 # 代价：停了中继就没有任何通知了（包括「机器出事」的通知），所以 --restore 必须拉回来。
+# The installed relay runs the same service code, _revive_automas included
+# (relay/app_main.py: service.ArkRelayService.main), so the same reason holds.
 LAYOUT=$(relay_layout)
 LOCK_FAILED=0
-if [[ "$LAYOUT" != "legacy" ]]; then
-  # The installed relay runs the same service code, _revive_automas included
-  # (relay/app_main.py: service.ArkRelayService.main), so the same reason holds.
-  # No answer about the layout lands here too: the old service is gone since 10-11, and
-  # PS_PKG_STOP sends `sc stop ark-relay` as well.
-  [[ "$LAYOUT" == "pkg" ]] || echo "  [中继] ⚠️ 没问到机器上是哪种中继，按安装版停（老服务 10-11 已退役，顺带也发了停老服务）" >&2
-  echo "-- ⓪ 中继（安装版：禁用并停看门服务，禁用计划任务并停主程序，跨重启硬锁）--"
-  st=$(run_ps "$PS_PKG_STOP" | tr -d '\r')
-  case "$(sed -n 's/^WATCHDOG=//p' <<<"$st")" in
-    Stopped)  echo "  [看门] 已确认停止" ;;
-    NOTFOUND) echo "  [看门] 没装（只有计划任务）" ;;
-    *)        echo "  [看门] ⚠️ 没停下（$(sed -n 's/^WATCHDOG=//p' <<<"$st")）——30 秒内可能又把中继拉起来" >&2; LOCK_FAILED=1 ;;
-  esac
-  wd_start=$(sed -n 's/^WATCHDOG_START=//p' <<<"$st")
-  case "$wd_start" in
-    Disabled|NOTFOUND) echo "  [看门] 跨重启硬锁已就绪（StartType=${wd_start}）" ;;
-    *) echo "  [看门] ⚠️ 未能禁用开机自启（StartType=${wd_start:-空}），重启后会自启" >&2; LOCK_FAILED=1 ;;
-  esac
-  grep -q '^ENDED' <<<"$st" && echo "  [中继] 正常停止没停下，已直接结束计划任务"
-  main_task=$(sed -n 's/^MAIN_TASK=//p' <<<"$st")
-  case "$main_task" in
-    Disabled|NOTFOUND) echo "  [中继计划任务] \\ArkRelay\\main 已禁用（跨重启硬锁）" ;;
-    *) echo "  [中继计划任务] ⚠️ 未能禁用 \\ArkRelay\\main（状态=${main_task:-空}），重启后会自启" >&2; LOCK_FAILED=1 ;;
-  esac
-  mas_task=$(sed -n 's/^MAS_TASK=//p' <<<"$st")
-  case "$mas_task" in
-    Disabled|NOTFOUND) echo "  [AUTO-MAS 计划任务] AUTO-MAS_AutoStart 已禁用（跨重启硬锁）" ;;
-    *) echo "  [AUTO-MAS 计划任务] ⚠️ 未能禁用 AUTO-MAS_AutoStart（状态=${mas_task:-空}），重启后会自启" >&2; LOCK_FAILED=1 ;;
-  esac
-  case "$st" in
-    *MAIN=STOPPED*) echo "  [中继] 已确认停止" ;;
-    *) echo "  [中继] ⚠️ 没停下——它会把 AUTO-MAS 救活，下面杀完可能又回来" >&2; LOCK_FAILED=1 ;;
-  esac
-else
-  echo "-- ⓪ ark-relay 服务（它会把 AUTO-MAS 救活，必须第一个停并禁用跨重启自启）--"
-  "${SSH[@]}" "$USER_AT" 'sc config ark-relay start= disabled' >/dev/null 2>&1 || LOCK_FAILED=1
-  if "${SSH[@]}" "$USER_AT" 'sc stop ark-relay' >/dev/null 2>&1; then
-    echo "  [中继] 已发停止指令"
-  else
-    echo "  [中继] 停止指令返回非零（可能本来就没在跑）"
-  fi
-  for _ in 1 2 3 4 5 6; do
-    st=$("${SSH[@]}" "$USER_AT" 'sc query ark-relay' 2>/dev/null | tr -d '\r')
-    case "$st" in
-      *STOPPED*) echo "  [中继] 已确认停止"; break ;;
-      *)         sleep 2 ;;
-    esac
-  done
-  "${SSH[@]}" "$USER_AT" 'schtasks /change /tn AUTO-MAS_AutoStart /disable' >/dev/null 2>&1 || LOCK_FAILED=1
-fi
+case "$LAYOUT" in
+  pkg) : ;;
+  missing) echo "  [中继] 机器上没装安装版中继（计划任务和看门服务都没有），照样写急停标记、锁 AUTO-MAS 自启" ;;
+  *) echo "  [中继] ⚠️ 没问到机器上中继装没装，按安装版停" >&2 ;;
+esac
+echo "-- ⓪ 中继（安装版：禁用并停看门服务，禁用计划任务并停主程序，跨重启硬锁）--"
+st=$(run_ps "$PS_PKG_STOP" | tr -d '\r')
+case "$(sed -n 's/^MARKER=//p' <<<"$st")" in
+  SET) echo "  [急停标记] watchdog-stopped.txt 已写" ;;
+  *) echo "  [急停标记] ⚠️ watchdog-stopped.txt 没写进去——中继会把看门服务拉回来" >&2; LOCK_FAILED=1 ;;
+esac
+case "$(sed -n 's/^WATCHDOG=//p' <<<"$st")" in
+  Stopped)  echo "  [看门] 已确认停止" ;;
+  NOTFOUND) echo "  [看门] 没装（只有计划任务）" ;;
+  *)        echo "  [看门] ⚠️ 没停下（$(sed -n 's/^WATCHDOG=//p' <<<"$st")）——30 秒内可能又把中继拉起来" >&2; LOCK_FAILED=1 ;;
+esac
+wd_start=$(sed -n 's/^WATCHDOG_START=//p' <<<"$st")
+case "$wd_start" in
+  Disabled|NOTFOUND) echo "  [看门] 跨重启硬锁已就绪（StartType=${wd_start}）" ;;
+  *) echo "  [看门] ⚠️ 未能禁用开机自启（StartType=${wd_start:-空}），重启后会自启" >&2; LOCK_FAILED=1 ;;
+esac
+grep -q '^ENDED' <<<"$st" && echo "  [中继] 正常停止没停下，已直接结束计划任务"
+main_task=$(sed -n 's/^MAIN_TASK=//p' <<<"$st")
+case "$main_task" in
+  Disabled|NOTFOUND) echo "  [中继计划任务] \\ArkRelay\\main 已禁用（跨重启硬锁）" ;;
+  *) echo "  [中继计划任务] ⚠️ 未能禁用 \\ArkRelay\\main（状态=${main_task:-空}），重启后会自启" >&2; LOCK_FAILED=1 ;;
+esac
+mas_task=$(sed -n 's/^MAS_TASK=//p' <<<"$st")
+case "$mas_task" in
+  Disabled|NOTFOUND) echo "  [AUTO-MAS 计划任务] AUTO-MAS_AutoStart 已禁用（跨重启硬锁）" ;;
+  *) echo "  [AUTO-MAS 计划任务] ⚠️ 未能禁用 AUTO-MAS_AutoStart（状态=${mas_task:-空}），重启后会自启" >&2; LOCK_FAILED=1 ;;
+esac
+case "$st" in
+  *MAIN=STOPPED*) echo "  [中继] 已确认停止" ;;
+  *) echo "  [中继] ⚠️ 没停下——它会把 AUTO-MAS 救活，下面杀完可能又回来" >&2; LOCK_FAILED=1 ;;
+esac
 
+# 每一层的成败都记下（不再 `|| true` 吞掉）；进程到底停没停，以最后那次「最终确认」为准。
+KILL_BAD=0
 echo "-- ① AUTO-MAS（编排器，杀在中继之后，否则会被救活）--"
-kill_tier "$TIER1_MAS" "MAS" || true
+kill_tier "$TIER1_MAS" "MAS" || KILL_BAD=1
 
 echo "-- ② 脚本（MAA / MaaEnd / OK-WW）--"
-kill_tier "$TIER2_SCRIPT" "脚本" || true
+kill_tier "$TIER2_SCRIPT" "脚本" || KILL_BAD=1
 
 echo "-- ③ 游戏（终末地 / 鸣潮 / 库洛启动器）--"
-kill_tier "$TIER3_GAME" "游戏" || true
+kill_tier "$TIER3_GAME" "游戏" || KILL_BAD=1
 
 # 收尾再扫一遍全清单：万一 ① 死之前恰好拉起了什么，这一轮兜掉。
 echo "-- ④ 兜底复扫（防止 ① 咽气前又拉起了东西）--"
-kill_tier "$PATTERN" "兜底" || true
+kill_tier "$PATTERN" "兜底" || KILL_BAD=1
 
 
 echo "-- 最终确认 --"
-left=$(run_ps "$list_ps")
+if ! left=$(list_targets); then
+  echo "  ❌ 最终确认做不了（问不到机器），不能说停干净了——再跑一次，或人工看一眼" >&2
+  exit 4
+fi
 if [[ -z "${left// /}" ]]; then
   echo "  ✅ 进程干净了，一个都没剩"
+  [[ "$KILL_BAD" == "0" ]] || echo "  · 上面有一层没做成，但最终确认已经一个都不剩"
   case "$QUEUE_OFF" in
     done)    echo "  ⚠️  队列定时已关闭 —— 恢复用 scripts/mac/estop.sh --restore" ;;
-    failed)  echo "  ⚠️  队列定时**没能关掉**。现在没进程在跑所以安全，但下次 MAS 起来会照常触发。" >&2 ;;
+    failed)  echo "  ❌ 队列定时**没能关掉**。现在没进程在跑，但下次 MAS 起来会照常触发。" >&2 ;;
     skipped) echo "  · 队列定时未改动（--keep-queue）" ;;
   esac
   echo "  · 中继已停且已挂跨重启硬锁 —— 通知链路是断的，恢复用 scripts/mac/estop.sh --restore"
+  STOP_BAD=0
   if [[ "$LOCK_FAILED" != "0" ]]; then
     echo "  ❌ 跨重启硬锁未完全生效（上方有 ⚠️ 项），重启后可能自启，请排查权限" >&2
-    exit 1
+    STOP_BAD=1
   fi
-  exit 0
+  [[ "$QUEUE_OFF" == "failed" ]] && STOP_BAD=1
+  exit "$STOP_BAD"
 fi
 echo "  ❌ 还有残留："
 echo "$left"

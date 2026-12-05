@@ -369,17 +369,25 @@ def _parse_dotenv_text(text: str) -> dict[str, str]:
     return parsed
 
 
-def _load_dotenv(path: Path) -> None:
+def _load_dotenv(path: Path, *, strict: bool = False) -> bool:
     """加载 .env（支持 UTF-8 BOM、CRLF、引号内 #、Windows 原样反斜杠与首条生效），仅填充尚未设置的环境变量。"""
     if not path.is_file():
-        return
+        return True
     try:
         text = path.read_text(encoding="utf-8-sig")
-    except OSError:
-        return
+    except OSError as exc:
+        detail = f"无法读取环境配置文件 {path}：{type(exc).__name__}: {exc}"
+        if strict:
+            print(f"✗ {detail}", file=sys.stderr)
+            return False
+        _ark_log = logging.getLogger("ark")
+        _ark_log.debug(detail)
+        _ark_log.error("无法读取环境配置文件", exc_info=True)
+        return False
     for key, value in _parse_dotenv_text(text).items():
         if key not in os.environ:
             os.environ[key] = value
+    return True
 
 
 # ---------- commands ----------
@@ -504,11 +512,19 @@ def evidence_window(cfg: Config, script: str, run_id: str = "", hours: float = 0
 
 def cmd_evidence(cfg: Config, script: str, run_id: str, hours: float = 0.0, since: str = "") -> int:
     """Build and upload the upstream-format evidence bundle for one time window."""
+    from ark_relay.core import collector  # noqa: PLC0415
     from ark_relay.features import evidence  # noqa: PLC0415
     run_id, window = evidence_window(cfg, script, run_id, hours, since)
-    extra = []
+    extra: list[Path] = []
     if cfg.history_dir and not run_id.startswith("manual/"):
-        extra = [f for f in (Path(cfg.history_dir) / (run_id + s) for s in (".log", ".json")) if f.is_file()]
+        entry = next((e for e in _ledger_runs(cfg, script) if e.get("run_id") == run_id), None)
+        resolved = collector.resolve_history_log(cfg.history_dir, entry or {"run_id": run_id})
+        if resolved is not None and resolved.is_file():
+            extra.append(resolved)
+        for suffix in (".log", ".json"):
+            cand = Path(cfg.history_dir) / (run_id + suffix)
+            if cand.is_file() and cand not in extra:
+                extra.append(cand)
     res = evidence.save_and_upload(cfg, script, run_id, extra, window=window)
     res["window"] = [datetime_str(window[0]), datetime_str(window[1])]
     print(json.dumps(res, ensure_ascii=False, indent=1))
@@ -663,9 +679,8 @@ def cmd_local(cfg: Config) -> int:
         if _singleton_lock is None:
             return 1
     except Exception:
-        # The lock is a convenience, not a precondition. A relay that refuses
-        # to start because its own guard misbehaved is worse than two relays.
-        logging.getLogger("ark").exception("单实例锁异常，忽略并继续启动")
+        logging.getLogger("ark").exception("中继防双开锁异常，拒绝启动以防双开中继")
+        return 1
     engine = _build_local_engine(cfg)
     log = get_struct_logger("ark")
     log.info("本机模式启动，监视 %s", cfg.history_dir)
@@ -742,8 +757,9 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
 
     _force_utf8_console()   # before anything prints or logs
+    if not _load_dotenv(args.env, strict=True):
+        return 1
     _setup_logging(args.verbose)
-    _load_dotenv(args.env)
 
     cfg = Config()
 

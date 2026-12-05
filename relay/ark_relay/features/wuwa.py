@@ -10,7 +10,7 @@ import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
 from ark_relay.features import banners as hub
-from ark_relay.core.config import SERVER_TZ
+from ark_relay.core.config import SERVER_TZ, quarantine_corrupt_file
 from ark_relay.features.banners import record_history, _UA_BROWSER, log, _stamps, Trace, Banner, crosscheck_fix, newest_version, _SWAP, upcoming
 from ark_relay.features.needtable import (
     ForbiddenOverseasError,
@@ -19,6 +19,45 @@ from ark_relay.features.needtable import (
 )
 
 _WW_HIST_TITLE = re.compile(r"^[\[「<《]([^\]」>》]+)[\]」>》](角色|武器)(?:活动|联动|忆旅)?唤取(?:——「([^」]+)」概率UP)?")
+
+
+def _subseq_miss(seq: str, full: str, max_miss: int) -> bool:
+    """`seq` 作为 `full` 的子序列，最多跳过 `max_miss` 个字符（应对 OCR 漏字，如「余心所向九悔」匹配「余心所向九死未悔」）。"""
+    i = skipped = 0
+    for ch in seq:
+        while i < len(full) and full[i] != ch:
+            i += 1
+            skipped += 1
+            if skipped > max_miss:
+                return False
+        if i == len(full):
+            return False
+        i += 1
+    return True
+
+
+def _fuzzy_name_in(want: str, text: str, max_miss: int) -> bool:
+    """在 OCR 行里宽松匹配池名（支持最多 max_miss 个错字替换或漏字），替代跨模块私有引用 desktop._name_in。"""
+    if not want:
+        return False
+    if want in text:
+        return True
+    if max_miss <= 0:
+        return False
+    n = len(want)
+    if len(text) >= n:
+        for i in range(len(text) - n + 1):
+            if sum(1 for a, b in zip(want, text[i:i + n], strict=True) if a != b) <= max_miss:
+                return True
+    return len(text) >= n - max_miss and _subseq_miss(text, want, max_miss)
+
+
+def _safe_dt(*parts: int, what: str = "时间") -> "datetime | None":
+    try:
+        return datetime(*parts)
+    except ValueError:
+        log.warning("鸣潮公告里的%s不合法（%s），已跳过", what, parts)
+        return None
 
 
 def wuwa_maint_window(articles: list, article_text, ver: str) -> "tuple[datetime, datetime] | None":
@@ -31,25 +70,29 @@ def wuwa_maint_window(articles: list, article_text, ver: str) -> "tuple[datetime
             w = _WW_MAINT.search(txt)
             if w:
                 g = [int(x) for x in w.groups()]
-                return datetime(g[0], g[1], g[2], g[3], g[4]), datetime(g[5], g[6], g[7], g[8], g[9])
+                start = _safe_dt(g[0], g[1], g[2], g[3], g[4], what="维护开始时间")
+                end = _safe_dt(g[5], g[6], g[7], g[8], g[9], what="维护结束时间")
+                if start is not None and end is not None:
+                    return start, end
     return None
 
 
 def wuwa_history(events: list, detail_of, articles: list, article_text, now: datetime) -> "list[dict]":
     """Every ended period still readable, oldest first: {ver, part, pools, weapons,
-    start, start_how, end, where}. `part` is 第一期 for a half that opens with the version,
-    第二期 for one with its own start date. A half's pools are the notices that share
-    one span; its version is the one whose maintenance window ended last before its
-    start (the notice's own 「X版本更新后」 when it has one), 1.0 before the first."""
+    start, start_how, end, where}."""
     rows = []
+    bad_ts = 0
     for e in events or []:
         title = str(e.get("postTitle") or "").replace("\xa0", " ")
         try:
             at = datetime.fromtimestamp(int(e.get("publishTime")) / 1000, tz=SERVER_TZ).replace(tzinfo=None)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError, OSError):
+            bad_ts += 1
             continue
         if "唤取" in title and "【" not in title:
             rows.append((at, str(e.get("postId") or ""), title))
+    if bad_ts:
+        log.warning("鸣潮历史唤取列表里有 %d 条发布时间格式异常，已跳过", bad_ts)
     rows.sort()
     wins: "dict[str, tuple[datetime, datetime]]" = {}
     for a in articles or []:
@@ -63,8 +106,10 @@ def wuwa_history(events: list, detail_of, articles: list, article_text, now: dat
         if not m:
             continue
         g = m.groups()
-        end = datetime(*[int(x) for x in g[6:]])
-        start = datetime(*[int(x) for x in g[:5]]) if g[0] else None
+        end = _safe_dt(*[int(x) for x in g[6:]], what="历史卡池结束时间")
+        start = _safe_dt(*[int(x) for x in g[:5]], what="历史卡池开始时间") if g[0] else None
+        if end is None or (g[0] and start is None):
+            continue
         key = (g[5] or start, end)
         h = halves.setdefault(key, {"ver": g[5], "part": "第一期" if g[5] else "第二期", "pools": [], "weapons": [],
                                     "start": start, "start_how": "公告原文" if start else "",
@@ -89,28 +134,42 @@ def wuwa_history(events: list, detail_of, articles: list, article_text, now: dat
 
 def update_wuwa_history(state_dir, now: datetime, get=None, article_get=None, budget: int = 80
                         ) -> "tuple[list[dict], list[str]]":
-    """Read the ended Wuthering Waves periods the way the next one is read and record them.
-    Post texts never change, so each is fetched once into `banners/ww-notices.json`
-    (at most `budget` fetches a run, the site's maintenance notices first, then the newest
-    notices, so the whole history fills in over a few days)."""
+    """Read the ended Wuthering Waves periods and record them into `banners/ww-notices.json`.
+    Corrupt/unreadable cache files are never silently overwritten with empty dicts."""
     from ark_relay.core.config import atomic_write_text  # noqa: PLC0415
     get = get or _kuro_default
     article_get = article_get or (lambda u: hub._text(u, _UA_BROWSER))
     cache_f = Path(state_dir) / "banners" / "ww-notices.json"
+    can_write_cache = True
     try:
-        cache = json.loads(cache_f.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        loaded = json.loads(cache_f.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            raise ValueError("ww-notices.json root is not a JSON object")
+        cache = loaded
+    except FileNotFoundError:
         cache = {}
-    texts, art_texts = cache.setdefault("text", {}), cache.setdefault("articles", {})
+    except ValueError:
+        quarantined = quarantine_corrupt_file(cache_f)
+        if quarantined is None:
+            can_write_cache = False
+            log.warning("鸣潮卡池历史本地记录损坏且无法隔离备份，本次不覆写原文件")
+        else:
+            log.debug("鸣潮卡池历史缓存已隔离为 %s", quarantined.name)
+            log.warning("鸣潮卡池历史本地记录内容损坏，已隔离旧文件后重新积累")
+        cache = {}
+    except OSError:
+        can_write_cache = False
+        log.warning("鸣潮卡池历史本地记录读不出来，本次不覆写原文件", exc_info=True)
+        cache = {}
+    texts = cache.setdefault("text", {}) if isinstance(cache.get("text"), dict) else {}
+    art_texts = cache.setdefault("articles", {}) if isinstance(cache.get("articles"), dict) else {}
+    cache["text"], cache["articles"] = texts, art_texts
     events = (kuro_checked(get(_KURO_NEWS, {"gameId": 3, "eventType": 3, "pageSize": 1000}), "唤取公告列表")
               .get("data") or {}).get("list") or []
     gacha = sorted((e for e in events if "唤取" in str(e.get("postTitle") or "")),
                    key=lambda e: -int(e.get("publishTime") or 0))
     articles = [a for a in json.loads(article_get(_WW_SITE_ARTICLES))
                 if "版本更新维护预告" in str(a.get("articleTitle") or "")]
-    # A fetch that fails raises out of here (update_history reports it); what was
-    # fetched before it is kept, and the failed post is fetched again next run
-    # instead of being cached as an empty text for ever.
     try:
         for a in articles:
             if str(a.get("articleId")) not in art_texts and budget > 0:
@@ -126,8 +185,9 @@ def update_wuwa_history(state_dir, now: datetime, get=None, article_get=None, bu
                      .get("postDetail") or {})
                 texts[pid] = _kuro_text(d)
     finally:
-        cache_f.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(cache_f, json.dumps(cache, ensure_ascii=False))
+        if can_write_cache:
+            cache_f.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(cache_f, json.dumps(cache, ensure_ascii=False))
     hist = wuwa_history([e for e in gacha if str(e.get("postId")) in texts],
                         lambda pid: {"postContent": [{"contentType": 1, "content": texts[pid]}]},
                         [a for a in articles if str(a.get("articleId")) in art_texts],
@@ -153,6 +213,7 @@ def wuwa_site_post(articles: list, ver: "str | None", now: datetime) -> "tuple[s
     返回 (articleId, 标题, 发布时间)，未找到返回 None。
     """
     best = None
+    bad_ts = 0
     ver_pat = re.compile(rf"(?<![\d.]){re.escape(ver)}版本") if ver else None
     for a in articles or []:
         if not isinstance(a, dict):
@@ -163,10 +224,13 @@ def wuwa_site_post(articles: list, ver: "str | None", now: datetime) -> "tuple[s
         try:
             at = datetime.strptime(str(a.get("startTime") or a.get("createTime"))[:19], "%Y-%m-%d %H:%M:%S")
         except (ValueError, TypeError):
+            bad_ts += 1
             continue
         aid = str(a.get("articleId") or "").strip()
         if aid and at <= now and (best is None or at > best[2]):
             best = (aid, title, at)
+    if bad_ts:
+        log.warning("鸣潮官网文章列表里有 %d 篇版本资讯发布时间解析失败，已跳过", bad_ts)
     return best
 
 
@@ -281,6 +345,7 @@ def wuwa_maint_notice(articles: list, now: datetime, get=None) -> "tuple[str, da
     """
     get = get or (lambda u: hub._text(u, _UA_BROWSER))
     cands = []
+    bad_ts = 0
     for a in articles or []:
         title = str(a.get("articleTitle") or "")
         m = re.search(r"(\d+\.\d+)版本更新维护预告", title)
@@ -288,9 +353,12 @@ def wuwa_maint_notice(articles: list, now: datetime, get=None) -> "tuple[str, da
             try:
                 at = datetime.strptime(str(a.get("startTime") or a.get("createTime"))[:19], "%Y-%m-%d %H:%M:%S")
             except (ValueError, TypeError):
+                bad_ts += 1
                 continue
             if at <= now:
                 cands.append((at, m.group(1), a.get("articleId")))
+    if bad_ts:
+        log.warning("鸣潮官网维护预告列表里有 %d 篇发布时间解析失败，已跳过", bad_ts)
     if not cands:
         return None
     _at, ver, aid = max(cands)
@@ -300,7 +368,11 @@ def wuwa_maint_notice(articles: list, now: datetime, get=None) -> "tuple[str, da
     if not w:
         return None
     g = [int(x) for x in w.groups()]
-    return ver, datetime(g[0], g[1], g[2], g[3], g[4]), datetime(g[5], g[6], g[7], g[8], g[9])
+    start = _safe_dt(g[0], g[1], g[2], g[3], g[4], what="维护开始时间")
+    end = _safe_dt(g[5], g[6], g[7], g[8], g[9], what="维护结束时间")
+    if start is None or end is None:
+        return None
+    return ver, start, end
 
 
 _KURO = "https://api.kurobbs.com"
@@ -318,16 +390,20 @@ def wuwa_news_post(events: list, ver: "str | None", now: datetime) -> "tuple[str
     """(post id, title, published) of the newest 「版本资讯」 post up to `now`,
     for version `ver` when known."""
     best = None
+    bad_ts = 0
     for e in events or []:
         title = str(e.get("postTitle") or "").replace("\xa0", " ")
         if "版本资讯" not in title or (ver and f"{ver}版本" not in title):
             continue
         try:
             at = datetime.fromtimestamp(int(e.get("publishTime")) / 1000, tz=SERVER_TZ).replace(tzinfo=None)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError, OSError):
+            bad_ts += 1
             continue
         if at <= now and (best is None or at > best[2]):
             best = (str(e.get("postId") or ""), title, at)
+    if bad_ts:
+        log.warning("库街区版本资讯列表里有 %d 条发布时间解析失败，已跳过", bad_ts)
     return best
 
 
@@ -344,17 +420,12 @@ def _rows(lines: list) -> "list[tuple[int, str]]":
 
 
 def parse_wuwa_poster(lines: list, pool: str, char: str = "") -> "tuple[datetime, datetime] | None":
-    """(start, end) of `pool` from a version-news poster: the 「(服务器时间)」 row
-    nearest above the banner's name, when that row is a full date span. The
-    first-half block 「3.7版本更新后～2026年10月22日09:59」 has no start date, so a
-    banner under it gets nothing. The name tolerates OCR errors
-    (「余心所向九死未啊角色活动典取」); 「<char>UP」 under the name also counts."""
-    from ark_relay.core.desktop import _name_in  # noqa: PLC0415
+    """(start, end) of `pool` from a version-news poster."""
     want = pool.replace(" ", "")
     miss = 2 if len(want) >= 6 else 1 if len(want) >= 4 else 0
     rows = _rows(lines)
     for i, (_y, txt) in enumerate(rows):
-        if not (_name_in(want, txt, miss) or (char and f"{char}U" in txt.upper())):
+        if not (_fuzzy_name_in(want, txt, miss) or (char and f"{char}U" in txt.upper())):
             continue
         k = next((j for j in range(i - 1, -1, -1) if "服务器时间" in rows[j][1]), None)
         if k is None:
@@ -368,7 +439,8 @@ def parse_wuwa_poster(lines: list, pool: str, char: str = "") -> "tuple[datetime
         try:
             return datetime(g[0], g[1], g[2], g[3], g[4]), datetime(g[5], g[6], g[7], g[8], g[9])
         except ValueError:
-            return None
+            # 某一行 OCR 误识别出非法日期时继续往后找，不直接提前放弃整张海报
+            continue
     return None
 
 
@@ -387,6 +459,8 @@ _BILI_PAGES = 12
 _BILI_OLDEST = timedelta(days=50)
 _BILI_TRIES = 5
 _BILI_OPUS_TRIES = 3
+# B 站翻页/退避的单次最大墙钟预算（秒），避免风控连睡数分钟卡死同步日报线程。
+_BILI_BUDGET_S = 45.0
 
 
 class BiliFeedProblem(RuntimeError):
@@ -541,13 +615,19 @@ def _bili_opus_poster(ver: "str | None", now: datetime, get, sleep, cookie: str 
     重试（attempt > 0）时主动调用 SPI 重新刷新 buvid3/buvid4 访客 Cookie，避免拿着过期
     或被风控的旧 Cookie 原地空转重试。空列表/非 0 响应仍抛出 BiliFeedProblem，绝不误判为无帖。
     """
+    import time as _time  # noqa: PLC0415
+    deadline = _time.monotonic() + _BILI_BUDGET_S
     offset = ""
     for page in range(_BILI_PAGES):
         if page:
+            if _time.monotonic() >= deadline:
+                raise BiliFeedProblem(f"opus feed timed out after {_BILI_BUDGET_S:.0f}s at page {page + 1}")
             sleep(1)
         shapes = []
         for attempt in range(_BILI_OPUS_TRIES):
             if attempt:
+                if _time.monotonic() >= deadline:
+                    raise BiliFeedProblem(f"opus feed timed out after {_BILI_BUDGET_S:.0f}s at page {page + 1}")
                 sleep(2 * attempt)
                 # 关键修复：每次重试都刷新一次 buvid3/buvid4 访客 Cookie，避免风控 Cookie 复用
                 cookie = _bili_visitor_cookie(cookie_get or get)
@@ -603,23 +683,28 @@ def _bili_opus_poster(ver: "str | None", now: datetime, get, sleep, cookie: str 
 
 def _bili_space_feed(ver: "str | None", now: datetime, get, sleep, clock, cookie: str):
     """B 站版本资讯次兜底：旧 WBI 签名 feed/space 接口（仅在 opus/feed/space 主路径异常时启用）。"""
+    import time as _time  # noqa: PLC0415
+    deadline = _time.monotonic() + _BILI_BUDGET_S
     img_key, sub_key = bili_wbi_keys(get(_BILI_NAV, cookie))   # once per run
     preview_at: datetime | None = None
     offset = ""
     for page in range(_BILI_PAGES):
         if page:
+            if _time.monotonic() >= deadline:
+                raise BiliFeedProblem(f"space feed timed out after {_BILI_BUDGET_S:.0f}s at page {page + 1}")
             sleep(2)   # a second page fetched within a second came back empty
         shapes = []
         for attempt in range(_BILI_TRIES):
             if attempt:
+                if _time.monotonic() >= deadline:
+                    raise BiliFeedProblem(f"space feed timed out after {_BILI_BUDGET_S:.0f}s at page {page + 1}")
                 sleep(3 * attempt)
                 cookie = _bili_visitor_cookie(get)
             q = bili_sign({"host_mid": _BILI_UID, "offset": offset, "timezone_offset": -480, "platform": "web",
                            "features": "itemOpusStyle,listOnlyfans,opusBigCover,onlyfansVote",
                            "web_location": "333.1387", "dm_img_list": "[]",
                            "dm_img_str": "V2ViR0wgMS4wIChPcGVuR0wgRVMgMi4wIENocm9taXVtKQ",
-                           "dm_cover_img_str": "QU5HTEUgKEFwcGxlLCBBTkdMRSBNZXRhbCBSZW5kZXJlcjogQXBwbGUgTTEgUHJvLCBV"
-                                               "bnNwZWNpZmllZCBWZXJzaW9uKUdvb2dsZSBJbmMuIChBcHBsZS",
+                           "dm_cover_img_str": "QU5HTEUgKEdvb2dsZSwgVnVsa2FuIDEuMy4wIChTd2lmdFNoYWRlciBEZXZpY2UpKQ",
                            "dm_img_inter": '{"ds":[],"wh":[0,0,0],"of":[0,0,0]}'},
                           img_key, sub_key, int(clock()))
             d = get(f"{_BILI_FEED}?{q}", cookie)
@@ -771,14 +856,18 @@ def wuwa_gacha_notice(events: list, detail_of, ver: "str | None", pool: str, now
     from the version's first-half notice, else None. `detail_of(post id)` is the
     getPostDetail postDetail."""
     rows = []
+    bad_ts = 0
     for e in events or []:
         title = str(e.get("postTitle") or "").replace("\xa0", " ")
         try:
             at = datetime.fromtimestamp(int(e.get("publishTime")) / 1000, tz=SERVER_TZ).replace(tzinfo=None)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError, OSError):
+            bad_ts += 1
             continue
         if at <= now and "唤取" in title:
             rows.append((at, str(e.get("postId") or ""), title))
+    if bad_ts:
+        log.warning("库街区唤取公告列表里有 %d 条发布时间解析失败，已跳过", bad_ts)
     rows.sort(reverse=True)
     tag = f"【{ver}版本】" if ver else ""
     own = [r for r in rows if f"[{pool}]" in r[2] or (tag and tag in r[2] and "第二期" in r[2])]
@@ -790,13 +879,18 @@ def wuwa_gacha_notice(events: list, detail_of, ver: "str | None", pool: str, now
         m = _WW_GACHA_SPAN.search(text)
         if m and m.group(1):
             g = [int(x) for x in m.groups()[:5]] + [int(x) for x in m.groups()[6:]]
-            start, end = datetime(*g[:5]), datetime(*g[5:])
+            start = _safe_dt(*g[:5], what="唤取公告开始时间")
+            end = _safe_dt(*g[5:], what="唤取公告结束时间")
+            if start is None or end is None:
+                continue
             return "公告原文", start, end, f"{_KURO_POST_URL.format(id=pid)}「{title}」{at:%m-%d %H:%M} 发"
     for at, pid, title in first[:1]:
         m = _WW_GACHA_SPAN.search(_kuro_text(detail_of(pid)))
         if m:
             g = [int(x) for x in m.groups()[6:]]
-            end1 = datetime(*g)
+            end1 = _safe_dt(*g, what="第一期唤取结束时间")
+            if end1 is None:
+                continue
             return ("推导", end1 + timedelta(minutes=1), None,
                     f"{_KURO_POST_URL.format(id=pid)}「{title}」{at:%m-%d %H:%M} 发，第一期 {end1:%m-%d %H:%M} 结束")
     return None
@@ -970,9 +1064,26 @@ def image_reader(state_dir):
     cache_f = d / "image-ocr.json"
 
     def read(url: str) -> "list | None":
+        can_write_cache = True
         try:
-            cache = json.loads(cache_f.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            loaded = json.loads(cache_f.read_text(encoding="utf-8"))
+            if not isinstance(loaded, dict):
+                raise ValueError("image-ocr.json root is not a JSON object")
+            cache = loaded
+        except FileNotFoundError:
+            cache = {}
+        except ValueError:
+            quarantined = quarantine_corrupt_file(cache_f)
+            if quarantined is None:
+                can_write_cache = False
+                log.warning("官方海报读图本地记录内容损坏且无法隔离，本次不覆写原文件")
+            else:
+                log.debug("官方海报读图缓存已隔离为 %s", quarantined.name)
+                log.warning("官方海报读图本地记录内容损坏，已隔离旧文件后重新积累")
+            cache = {}
+        except OSError:
+            can_write_cache = False
+            log.warning("官方海报读图本地记录读不出来，本次不覆写原文件", exc_info=True)
             cache = {}
         key = f"{url}#2x"
         if key not in cache:
@@ -986,22 +1097,34 @@ def image_reader(state_dir):
             def ocr_png(png: bytes, i: int) -> "list | None":
                 p = d / f"{stem}-{i}.png"
                 atomic_write_bytes(p, png)
-                return desktop.Desktop(state_dir).read_file(p)
+                try:
+                    return desktop.Desktop(state_dir).read_file(p)
+                finally:
+                    try:
+                        p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             try:
-                # The CDN serves WebP whatever the extension says; the Windows
-                # decoder only reads WebP with the Store codec installed.
                 got = ocr_strips(raw, ocr_png)
             except Exception:
                 log.warning("官方图转 PNG 失败，原样交给系统 OCR", exc_info=True)
                 path = d / f"{stem}.webp"
                 atomic_write_bytes(path, raw)
-                got = desktop.Desktop(state_dir).read_file(path)
-            # [] is a read that found no text: cached too, so a poster of ten strips
-            # is not read again every evening
+                try:
+                    got = desktop.Desktop(state_dir).read_file(path)
+                finally:
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             if got is None:
                 return None
+            # 读出空列表 [] 绝不永久写进缓存，避免一次性空白帧或识别异常永久毒化该海报 URL
+            if not got:
+                return []
             cache[key] = [vars(x) for x in got]
-            atomic_write_text(cache_f, json.dumps(cache, ensure_ascii=False))
+            if can_write_cache:
+                atomic_write_text(cache_f, json.dumps(cache, ensure_ascii=False))
         return [desktop.Line(**o) for o in cache[key]]
     return read
 
@@ -1068,9 +1191,7 @@ _WW_FIRST_END = re.compile(r"版本更新后[~～\-—一至、]*(\d{4})年(\d{1
 
 
 def parse_wuwa_poster_first_end(lines: list) -> "datetime | None":
-    """The first half's end off a version-news poster: the 「…版本更新后～<date>」 row
-    under a 「…活动唤取」 heading. The poster prints the same shape for plain
-    activities (「3.6版本更新后、2026年9月29日03:59」), which is why the heading is required."""
+    """The first half's end off a version-news poster."""
     rows = _rows(lines)
     for i, (_y, txt) in enumerate(rows):
         m = _WW_FIRST_END.search(txt)
@@ -1078,28 +1199,32 @@ def parse_wuwa_poster_first_end(lines: list) -> "datetime | None":
             try:
                 return datetime(*[int(x) for x in m.groups()])
             except ValueError:
-                return None
+                continue
     return None
 
 
 def wuwa_first_half_notice_end(events: list, detail_of, ver: str, now: datetime
                                ) -> "tuple[datetime, str] | None":
-    """(end, where) of version `ver`'s first half from its Kuro BBS banner notice
-    (「【3.7版本】[角色/武器活动唤取・第一期]」, out the day before the version opens)."""
+    """(end, where) of version `ver`'s first half from its Kuro BBS banner notice."""
     rows = []
+    bad_ts = 0
     for e in events or []:
         title = str(e.get("postTitle") or "").replace("\xa0", " ")
         try:
             at = datetime.fromtimestamp(int(e.get("publishTime")) / 1000, tz=SERVER_TZ).replace(tzinfo=None)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError, OSError):
+            bad_ts += 1
             continue
         if at <= now and f"【{ver}版本】" in title and "第一期" in title and "唤取" in title:
             rows.append((at, str(e.get("postId") or ""), title))
+    if bad_ts:
+        log.warning("库街区第一期唤取公告列表里有 %d 条发布时间解析失败，已跳过", bad_ts)
     for at, pid, title in sorted(rows, reverse=True)[:1]:
         m = _WW_GACHA_SPAN.search(_kuro_text(detail_of(pid)))
         if m:
-            end = datetime(*[int(x) for x in m.groups()[6:]])
-            return end, f"{_KURO_POST_URL.format(id=pid)}「{title}」{at:%m-%d %H:%M} 发"
+            end = _safe_dt(*[int(x) for x in m.groups()[6:]], what="第一期唤取结束时间")
+            if end is not None:
+                return end, f"{_KURO_POST_URL.format(id=pid)}「{title}」{at:%m-%d %H:%M} 发"
     return None
 
 
@@ -1167,6 +1292,7 @@ def parse_wuwa(home: dict, name_of) -> list[Banner]:
 def wuwa_teased(records: list, now: datetime) -> list[str]:
     """Characters the Kuro wiki marks as previewed (announced, not yet released)."""
     out: list[str] = []
+    bad_ts = 0
     for r in records or []:
         c = r.get("content") or {}
         if not c.get("showTeaserIcon") or str(c.get("showTeaserIconNum")) != "2":
@@ -1176,10 +1302,13 @@ def wuwa_teased(records: list, now: datetime) -> list[str]:
             a = datetime.strptime(str(rng[0])[:19], "%Y-%m-%d %H:%M:%S")
             b = datetime.strptime(str(rng[1])[:19], "%Y-%m-%d %H:%M:%S")
         except (ValueError, TypeError, IndexError):
+            bad_ts += 1
             continue
         name = _one_dot(str(r.get("name") or "").strip())
         if name and a <= now <= b:
             out.append(name)
+    if bad_ts:
+        log.warning("库街区预告角色里有 %d 条预告时间解析失败，已跳过", bad_ts)
     return out
 
 
@@ -1244,9 +1373,12 @@ def parse_wuwa_notice_banners(notice: dict) -> list[Banner]:
         if not up or not sp:
             continue
         g = sp.groups()
-        start = datetime(*map(int, g[:5])) if g[0] else None
+        start = _safe_dt(*map(int, g[:5]), what="游戏公告卡池开始时间") if g[0] else None
+        end = _safe_dt(*map(int, g[6:]), 59, what="游戏公告卡池结束时间")
+        if end is None or (g[0] and start is None):
+            continue
         out.append(Banner("鸣潮", tm.group(1).strip(), (_one_dot(up.group(1).strip()),), start,
-                          datetime(*map(int, g[6:]), 59), g[5] or ""))
+                          end, g[5] or ""))
     return out
 
 
@@ -1279,19 +1411,12 @@ def wuwa_calendar_image(notice: dict) -> "tuple[str, str, str] | None":
 
 
 def parse_wuwa_calendar(lines: list, pool: str, now: datetime) -> "datetime | None":
-    """The start date on the calendar label just above `pool`'s card (a date, the
-    time left at 00:00, which _stamp prints as a bare date).
-
-    `lines` are OCR lines (desktop.Line: text, x, y, w, h). The label sits a
-    little above the name and starts at about the same x; OCR junk after the
-    end date (「10.22~11.11/1」) and a slightly wrong name character are tolerated.
-    """
-    from ark_relay.core.desktop import _name_in  # noqa: PLC0415 - desktop is Windows-side machinery
+    """The start date on the calendar label just above `pool`'s card."""
     want = pool.replace(" ", "")
     miss = 2 if len(want) >= 6 else 1 if len(want) >= 4 else 0
     for nm in lines:
         txt = nm.text.replace(" ", "")
-        if not _name_in(want, txt, miss):
+        if not _fuzzy_name_in(want, txt, miss):
             continue
         h = max(nm.h, 1)
         best = None
@@ -1300,10 +1425,6 @@ def parse_wuwa_calendar(lines: list, pool: str, now: datetime) -> "datetime | No
             dy = nm.y - ln.y
             if not 0 < dy <= 3 * h:
                 continue
-            # An OCR engine may join two labels on the same row (「9.30~10.22」 and
-            # 「10.22~11.11」, 480 px apart) into one line. The gap has no characters,
-            # so place the first label at the line's left edge and the last one back
-            # from its right edge (digits are about half as wide as the label is tall).
             spans = list(_WW_CAL_SPAN.finditer(t))
             for i, m in enumerate(spans):
                 x = (ln.x if i == 0 else
@@ -1315,7 +1436,7 @@ def parse_wuwa_calendar(lines: list, pool: str, now: datetime) -> "datetime | No
             try:
                 day = datetime(now.year, best[1], best[2])
             except ValueError:
-                return None
+                continue
             # a calendar read in December can show January
             return day.replace(year=now.year + 1) if (now - day).days > 180 else day
     return None
@@ -1445,14 +1566,19 @@ def _wuwa_first_half_end(ver: str, now: datetime, read_image, tr: "Trace", kuro_
                     .get("postDetail") or {})
         hit = wuwa_first_half_notice_end(events or [], detail_of, ver, now)
     except Exception as e:
+        log.debug("库街区唤取公告取不到详情：%s: %s", type(e).__name__, e)
         log.info("库街区唤取公告取不到，下一版第一期的结束时刻改看长图", exc_info=True)
-        failed.append(f"库街区唤取公告取不到（{type(e).__name__}）")
+        failed.append(f"库街区唤取公告取不到（{_door_err_zh(e)}）")
         hit = None
     if hit:
         tr.src("鸣潮", "唤取公告", hit[1], f"{ver} 第一期 {hit[0]:%Y-%m-%d %H:%M} 结束（公告原文）")
         return hit[0]
     end = _wuwa_first_end_poster(ver, now, read_image, tr, get, bili_get, failed, site=site) if read_image else None
-    if end is None and failed:
+    if end is not None and failed:
+        # D210：前面数据源出错虽由后续门补到，仍必用纯中文 WARNING 直推群暴露异常
+        log.warning("鸣潮 %s 版本第一期结束时刻有 %d 处没取到，由后续来源补上了\n%s",
+                    ver, len(failed), "；".join(failed))
+    elif end is None and failed:
         # the first line is quoted in the daily report: no Latin letters
         log.warning("鸣潮 %s 版本第一期的结束时刻这次没读到，下期一行只能写官方未公告\n%s",
                     ver, "；".join(failed))
@@ -1463,13 +1589,14 @@ def _wuwa_first_end_poster(ver: str, now: datetime, read_image, tr: "Trace", get
                            failed: "list[str]", site=_SITE_UNSET) -> "datetime | None":
     """_wuwa_first_half_end 的三门版本资讯长图瀑布（库街区 → 鸣潮官网 → B 站）。"""
     for what, find in _poster_doors(ver, now, get, bili_get, site):
-        who = "哔哩哔哩" if what == "B 站" else what
+        who = _door_zh(what)
         try:
             found = find()
         except Exception as e:
+            log.debug("%s版本资讯帖取不到详情：%s: %s", what, type(e).__name__, e)
             log.info("%s版本资讯帖取不到", what, exc_info=True)
             tr.problems.append(f"鸣潮｜版本资讯｜{what}｜{type(e).__name__}: {e}")
-            failed.append(f"{who}版本资讯帖取不到（{type(e).__name__}）")
+            failed.append(f"{who}版本资讯帖取不到（{_door_err_zh(e)}）")
             _door(tr, what, f"取不到：{type(e).__name__}: {e}")
             continue
         if not found:
@@ -1483,8 +1610,9 @@ def _wuwa_first_end_poster(ver: str, now: datetime, read_image, tr: "Trace", get
             try:
                 lines = read_image(url)
             except Exception as e:
+                log.debug("%s版本资讯第 %d 张图读图失败详情：%s: %s", what, n, type(e).__name__, e)
                 log.info("%s版本资讯第 %d 张图读图失败", what, n, exc_info=True)
-                failed.append(f"{who}那一帖第 {n} 张图没读下来（{type(e).__name__}）")
+                failed.append(f"{who}那一帖第 {n} 张图没读下来（{_door_err_zh(e)}）")
                 continue
             if lines is None:
                 failed.append(f"{who}那一帖第 {n} 张图没读出来（读图没有结果）")
@@ -1653,9 +1781,10 @@ def _wuwa(now: datetime, notes: "dict[str, str] | None" = None,
 
     articles = None
     maint = None
+    _site_fetch = site_get if callable(site_get) else (lambda u: hub._text(u, _UA_BROWSER))
     try:
-        articles = json.loads(hub._text(_WW_SITE_ARTICLES, _UA_BROWSER))
-        maint = wuwa_maintenance(articles, now)
+        articles = json.loads(_site_fetch(_WW_SITE_ARTICLES))
+        maint = wuwa_maintenance(articles, now, get=_site_fetch)
         if maint:
             tr.starts |= _stamps(maint[1]) | _stamps(maint[2])
             tr.src("鸣潮", "版本维护", _WW_SITE_ARTICLES, f"{maint[0]} 维护 {maint[1]:%Y-%m-%d %H:%M}~{maint[2]:%Y-%m-%d %H:%M}")

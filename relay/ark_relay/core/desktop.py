@@ -87,11 +87,16 @@ _WAIT_OBJECT_0 = 0x00000000
 _WAIT_ABANDONED = 0x00000080
 _WAIT_TIMEOUT = 0x00000102
 _ERROR_ACCESS_DENIED = 5
+_MUTEX_MODIFY_STATE = 0x00000001
 _SYNCHRONIZE = 0x00100000
 _RUN_LOCK = threading.Lock()
 _DESKTOP_LOCK_TL = threading.local()
 # 测试可替换此钩子模拟 Windows kernel32 跨进程排他锁行为
 _WIN_LOCK_BACKEND = None
+_OCR_POOL_LOCK = threading.Lock()
+_OCR_POOL: ThreadPoolExecutor | None = None
+_OCR_HUNG_WORKERS = 0
+_OCR_MAX_HUNG_WORKERS = 2
 
 
 def _win_kernel32():
@@ -124,7 +129,7 @@ def _win_lock_acquire(name: str, timeout: float) -> int:
     if not handle:
         err = ctypes.get_last_error() if _WIN_LOCK_BACKEND is None else getattr(k32, "last_error", 0)
         if err == _ERROR_ACCESS_DENIED:
-            handle = k32.OpenMutexW(_SYNCHRONIZE, False, name)
+            handle = k32.OpenMutexW(_SYNCHRONIZE | _MUTEX_MODIFY_STATE, False, name)
         if not handle:
             log.debug("无法创建或打开桌面排他锁 %s（错误码 %s）", name, err)
             raise OSError("无法打开桌面操作排他锁")
@@ -143,13 +148,15 @@ def _win_lock_acquire(name: str, timeout: float) -> int:
 
 
 def _win_lock_release(handle: int) -> None:
-    """释放并关闭 Windows 跨进程桌面排他锁句柄。"""
+    """释放并关闭 Windows 跨进程桌面排他锁句柄（即使 ReleaseMutex 失败也确保 CloseHandle）。"""
     if not handle:
         return
     try:
         k32 = _win_kernel32()
-        k32.ReleaseMutex(handle)
-        k32.CloseHandle(handle)
+        try:
+            k32.ReleaseMutex(handle)
+        finally:
+            k32.CloseHandle(handle)
     except Exception:
         log.debug("释放桌面操作排他锁句柄失败", exc_info=True)
 
@@ -231,14 +238,20 @@ def resolve_pwsh() -> Path:
                             best = (ver_k, cand)
             if best is not None:
                 return best[1]
-        except OSError:
+        except FileNotFoundError:
             pass
+        except OSError as exc:
+            log.debug("读取注册表里的 PowerShell 7 安装路径失败：%s", exc)
+            log.warning("读取注册表里的脚本运行程序安装路径失败，改按默认位置查找", exc_info=True)
     for candidate in (PWSH,):
         if candidate.is_file():
             return candidate
     found = shutil.which("pwsh")
     if found:
         return Path(found)
+    if _config.IS_WINDOWS:
+        log.debug("未找到 pwsh.exe，退回默认路径 %s", PWSH)
+        log.warning("未找到已安装的脚本运行程序，改按默认位置查找")
     return PWSH
 
 
@@ -418,7 +431,9 @@ $log = New-Object System.Collections.ArrayList
 $out = @{ ok = $false; log = $log; ocr = @(); clicked = @() }
 function Save {
   $json = $out | ConvertTo-Json -Depth 6
-  [IO.File]::WriteAllText($res, $json, [Text.Encoding]::UTF8)
+  $tmp = "$res.tmp"
+  [IO.File]::WriteAllText($tmp, $json, [Text.Encoding]::UTF8)
+  Move-Item -LiteralPath $tmp -Destination $res -Force
 }
 try {
   Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -434,13 +449,33 @@ public class ArkD {
   public delegate bool EnumProc(IntPtr h, IntPtr l);
   [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr l);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, System.Text.StringBuilder s, int n);
+  public static bool IsBrowserName(string procName) {
+    if (string.IsNullOrEmpty(procName)) return false;
+    var s = procName.Trim().ToLowerInvariant();
+    if (s.EndsWith(".exe")) s = s.Substring(0, s.Length - 4);
+    if (s == "explorer") return false;
+    if (s == "chrome" || s == "chromium" || s == "msedge" || s == "firefox" || s == "iexplore" ||
+        s == "brave" || s == "opera" || s == "vivaldi" || s == "maxthon" || s == "theworld" ||
+        s == "quark" || s == "liebao") return true;
+    return s.Contains("browser") || s.EndsWith("explorer") || s.StartsWith("360se") || s.StartsWith("360chrome");
+  }
   public static IntPtr FindByTitle(string part) {
     IntPtr found = IntPtr.Zero;
     EnumWindows((h, l) => {
       if (!IsWindowVisible(h)) return true;
       var sb = new System.Text.StringBuilder(512); GetWindowText(h, sb, 512);
-      if (sb.ToString().Contains(part)) { found = h; return false; }
+      if (sb.ToString().Contains(part)) {
+        uint pid = 0; GetWindowThreadProcessId(h, out pid);
+        if (pid != 0) {
+          try {
+            var pr = System.Diagnostics.Process.GetProcessById((int)pid);
+            if (IsBrowserName(pr.ProcessName)) return true;
+          } catch {}
+        }
+        found = h; return false;
+      }
       return true;
     }, IntPtr.Zero);
     return found;
@@ -458,7 +493,7 @@ public class ArkD {
     if ($f -like 'title:*') {
       $want = $f.Substring(6)
       $p = Get-Process -ErrorAction SilentlyContinue |
-           Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -like "*$want*" } |
+           Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -like "*$want*" -and -not [ArkD]::IsBrowserName($_.ProcessName) } |
            Select-Object -First 1
     } else {
       $p = Get-Process -Name $f -ErrorAction SilentlyContinue |
@@ -555,25 +590,32 @@ public class ArkD {
   # 坐标映射回屏幕。2026-09-02 实测整屏那遍读到 15 行就是没有按钮。
   function OcrWindow([string]$shotPath, [string]$outPath) {
     if ($null -eq $win -or $win.R -le $win.L -or $win.B -le $win.T) { return @() }
-    $src = [Drawing.Image]::FromFile($shotPath)
-    $w = [Math]::Max(1, $win.R - $win.L); $h = [Math]::Max(1, $win.B - $win.T)
-    $dst = New-Object Drawing.Bitmap ($w * 2), ($h * 2)
-    $g = [Drawing.Graphics]::FromImage($dst)
-    $g.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-    $cm = New-Object Drawing.Imaging.ColorMatrix
-    # 灰度（Rec.601 权重）再乘 3 拉对比，偏移 -1.0 把中灰以上推成白
-    $k = 3.0
-    $cm.Matrix00 = 0.299*$k; $cm.Matrix01 = 0.299*$k; $cm.Matrix02 = 0.299*$k
-    $cm.Matrix10 = 0.587*$k; $cm.Matrix11 = 0.587*$k; $cm.Matrix12 = 0.587*$k
-    $cm.Matrix20 = 0.114*$k; $cm.Matrix21 = 0.114*$k; $cm.Matrix22 = 0.114*$k
-    $cm.Matrix40 = -1.0; $cm.Matrix41 = -1.0; $cm.Matrix42 = -1.0
-    $cm.Matrix33 = 1.0; $cm.Matrix44 = 1.0
-    $ia = New-Object Drawing.Imaging.ImageAttributes
-    $ia.SetColorMatrix($cm)
-    $rect = New-Object Drawing.Rectangle 0, 0, ($w * 2), ($h * 2)
-    $g.DrawImage($src, $rect, $win.L, $win.T, $w, $h, [Drawing.GraphicsUnit]::Pixel, $ia)
-    $g.Dispose(); $src.Dispose()
-    $dst.Save($outPath, [Drawing.Imaging.ImageFormat]::Png); $dst.Dispose()
+    $src = $null; $dst = $null; $g = $null; $ia = $null
+    try {
+      $src = [Drawing.Image]::FromFile($shotPath)
+      $w = [Math]::Max(1, $win.R - $win.L); $h = [Math]::Max(1, $win.B - $win.T)
+      $dst = New-Object Drawing.Bitmap ($w * 2), ($h * 2)
+      $g = [Drawing.Graphics]::FromImage($dst)
+      $g.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+      $cm = New-Object Drawing.Imaging.ColorMatrix
+      # 灰度（Rec.601 权重）再乘 3 拉对比，偏移 -1.0 把中灰以上推成白
+      $k = 3.0
+      $cm.Matrix00 = 0.299*$k; $cm.Matrix01 = 0.299*$k; $cm.Matrix02 = 0.299*$k
+      $cm.Matrix10 = 0.587*$k; $cm.Matrix11 = 0.587*$k; $cm.Matrix12 = 0.587*$k
+      $cm.Matrix20 = 0.114*$k; $cm.Matrix21 = 0.114*$k; $cm.Matrix22 = 0.114*$k
+      $cm.Matrix40 = -1.0; $cm.Matrix41 = -1.0; $cm.Matrix42 = -1.0
+      $cm.Matrix33 = 1.0; $cm.Matrix44 = 1.0
+      $ia = New-Object Drawing.Imaging.ImageAttributes
+      $ia.SetColorMatrix($cm)
+      $rect = New-Object Drawing.Rectangle 0, 0, ($w * 2), ($h * 2)
+      $g.DrawImage($src, $rect, $win.L, $win.T, $w, $h, [Drawing.GraphicsUnit]::Pixel, $ia)
+      $dst.Save($outPath, [Drawing.Imaging.ImageFormat]::Png)
+    } finally {
+      if ($null -ne $ia) { $ia.Dispose() }
+      if ($null -ne $g) { $g.Dispose() }
+      if ($null -ne $src) { $src.Dispose() }
+      if ($null -ne $dst) { $dst.Dispose() }
+    }
     $found = Ocr $outPath
     $mapped = New-Object System.Collections.ArrayList
     foreach ($ln in $found) {
@@ -608,16 +650,20 @@ public class ArkD {
       # 仅唤醒屏幕不截屏：供 display_wake.py 在 AUTO-MAS 拉起终末地启动器时使用
       'wake' { WakeDisplay; [void]$log.Add("wake") }
       'ocr' {
-        Shot $shot
-        # 函数返回的 ArrayList 会被 PowerShell 展开成定长数组，重新装一遍才能 Add
-        # 聚焦窗口拿到边界时：窗口增强排在前面，整屏结果只保留中心点落在 $win 内的行，
-        # 避免桌面图标或后台其他窗口的同名文字混入或抢先命中。
-        $lines = New-Object System.Collections.ArrayList
-        $extra = @(OcrWindow $shot ($shot -replace '\.png$', '-x2.png'))
-        foreach ($e in $extra) { [void]$lines.Add($e) }
-        foreach ($e in @(Ocr $shot)) { if (InWin $e) { [void]$lines.Add($e) } }
-        $out.ocr = @($lines)
-        [void]$log.Add("ocr $($lines.Count) 行（窗口增强 $($extra.Count) 行）")
+        if ($focusMissing) {
+          [void]$log.Add("skip ocr: focus missing")
+        } else {
+          Shot $shot
+          # 函数返回的 ArrayList 会被 PowerShell 展开成定长数组，重新装一遍才能 Add
+          # 聚焦窗口拿到边界时：窗口增强排在前面，整屏结果只保留中心点落在 $win 内的行，
+          # 避免桌面图标或后台其他窗口的同名文字混入或抢先命中。
+          $lines = New-Object System.Collections.ArrayList
+          $extra = @(OcrWindow $shot ($shot -replace '\.png$', '-x2.png'))
+          foreach ($e in $extra) { [void]$lines.Add($e) }
+          foreach ($e in @(Ocr $shot)) { if (InWin $e) { [void]$lines.Add($e) } }
+          $out.ocr = @($lines)
+          [void]$log.Add("ocr $($lines.Count) 行（窗口增强 $($extra.Count) 行）")
+        }
       }
       'ocrfile' {
         # 识别已下载的本地图片文件（如鸣潮版本活动日历长图），不截屏
@@ -666,7 +712,10 @@ public class ArkD {
           }
         }
       }
-      default { [void]$log.Add("不认识的动作 $($a.act)") }
+      default {
+        [void]$log.Add("不认识的动作 $($a.act)")
+        throw "不认识的动作 $($a.act)"
+      }
     }
   }
   $out.ok = $true
@@ -891,21 +940,69 @@ class Desktop:
             (log.warning if warn_error else log.info)("桌面助手没能在交互会话里起来")
             _drop(req)
             return {"ok": False, "log": ["没能起来"], "ocr": [], "shot": str(shot)}
-        deadline = time.monotonic() + (timeout or self.timeout)
-        while time.monotonic() < deadline:
-            if res.exists():
-                try:
-                    data = json.loads(res.read_text(encoding="utf-8-sig"))
-                    data["shot"] = str(shot)
-                except (OSError, ValueError):
-                    time.sleep(0.5)
-                    continue
-                # The answer is in `data` now; the request and the result file are
-                # not read again. The screenshot stays (WORK_KEEP_SECONDS).
-                _drop(req, res)
+        def _try_read_res() -> "dict | None":
+            if not res.exists():
+                return None
+            try:
+                data = json.loads(res.read_text(encoding="utf-8-sig"))
+                if not isinstance(data, dict):
+                    return None
+                data["shot"] = str(shot)
                 return data
-            time.sleep(1)
+            except (OSError, ValueError):
+                return None
+
+        # 先检查同步返回的结果（如测试替身或极快完成），无需额外建目录监听
+        data = _try_read_res()
+        if data is not None:
+            _drop(req, res)
+            return data
+
+        from ark_relay.core import watch as _dir_watch  # noqa: PLC0415
+
+        wake = threading.Event()
+        stop_watch = threading.Event()
+        watching = False
+        try:
+            watching = _dir_watch.start(self.dir, wake, stop_event=stop_watch)
+        except Exception:  # noqa: BLE001 - 监听建不起时仍靠有限超时退避兜底
+            watching = False
+        deadline = time.monotonic() + (timeout or self.timeout)
+        try:
+            while True:
+                data = _try_read_res()
+                if data is not None:
+                    # The answer is in `data` now; the request and the result file are
+                    # not read again. The screenshot stays (WORK_KEEP_SECONDS).
+                    _drop(req, res)
+                    return data
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                wake.clear()
+                # 再查一次防止结果在 wake.clear() 前瞬间落盘
+                data = _try_read_res()
+                if data is not None:
+                    _drop(req, res)
+                    return data
+                # 有原生目录监听时事件驱动唤醒（上限 5s 兜底）；无监听时退避等待
+                wait_cap = 5.0 if watching else 0.5
+                wake.wait(timeout=min(left, wait_cap))
+        finally:
+            if watching:
+                stop_watch.set()
+                _dir_watch.stop(stop_watch, timeout=1.0)
         (log.warning if warn_error else log.info)("桌面助手 %s 超时没有结果", rid)
+        # 超时后主动清理遗留请求文件并回收对应孤儿 pwsh 进程
+        _drop(req, self.dir / f"res-{rid}.json.tmp")
+        if _config.IS_WINDOWS:
+            try:
+                st, orphan = winproc.find_by_name(("pwsh.exe",), cmdline_sub=req.name)
+                if st is winproc.ProcState.ALIVE:
+                    for proc in orphan:
+                        winproc.terminate_pid(proc.pid, expected_name="pwsh.exe", tree=True, timeout=3.0)
+            except Exception:  # noqa: BLE001
+                log.debug("桌面助手 %s 超时回收孤儿进程失败", rid, exc_info=True)
         return {"ok": False, "log": ["超时"], "ocr": [], "shot": str(shot)}
 
     # -- common combinations --
@@ -1341,24 +1438,52 @@ def uia_click_button(focus: str | None, texts: "str | tuple[str, ...] | list[str
 def ocr_image_file(path: Path, timeout: float = 15.0) -> "str | None":
     """直接使用 Python 原生 WinRT（Windows.Media.Ocr）识别一张本地图片，不碰桌面、不闪黑框、不调 PowerShell 5.1。
 
+    复用模块级有界工作线程防止超时泄漏 COM 线程；超时与失败均记 WARNING。
     成功返回按行拼接的文本（可能为空串）；非 Windows、文件缺失、超时或 OCR 出错时返回 None。
     """
+    global _OCR_POOL, _OCR_HUNG_WORKERS  # noqa: PLW0603
     if not _config.IS_WINDOWS or not Path(path).is_file():
         return None
     target = Path(path).resolve()
-    pool = ThreadPoolExecutor(max_workers=1)
-    fut = pool.submit(_winrt_ocr_lines, target)
+    with _OCR_POOL_LOCK:
+        if _OCR_POOL is None:
+            if _OCR_HUNG_WORKERS >= _OCR_MAX_HUNG_WORKERS:
+                log.debug("本地读图跳过（%s）：已有 %d 个 WinRT OCR 线程挂死", target.name, _OCR_HUNG_WORKERS)
+                log.warning("本地读图跳过：已有 %d 个读图任务卡死，停止继续新开", _OCR_HUNG_WORKERS)
+                return None
+            _OCR_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="winrt-ocr")
+        pool = _OCR_POOL
+    done_ev = threading.Event()
+    hung_counted = False
+
+    def _run_ocr():
+        global _OCR_HUNG_WORKERS  # noqa: PLW0603
+        try:
+            return _winrt_ocr_lines(target)
+        finally:
+            with _OCR_POOL_LOCK:
+                if hung_counted:
+                    _OCR_HUNG_WORKERS = max(0, _OCR_HUNG_WORKERS - 1)
+                done_ev.set()
+
+    fut = pool.submit(_run_ocr)
     try:
         lines = fut.result(timeout=timeout)
     except FutureTimeoutError:
-        log.info("本地读图超时（%s，超过 %.1f 秒）", target.name, timeout)
+        with _OCR_POOL_LOCK:
+            if not done_ev.is_set():
+                hung_counted = True
+                _OCR_HUNG_WORKERS += 1
+            if _OCR_POOL is pool:
+                _OCR_POOL = None
         pool.shutdown(wait=False, cancel_futures=True)
+        log.debug("本地读图超时（%s，超过 %.1f 秒）", target.name, timeout)
+        log.warning("本地读图超时（超过 %.0f 秒）", timeout)
         return None
     except Exception as exc:  # noqa: BLE001 - WinRT 依赖缺失或图片损坏时记录并安全返回 None
-        log.info("本地读图失败（%s）：%s", target.name, exc)
-        pool.shutdown(wait=False, cancel_futures=True)
+        log.debug("本地读图失败（%s）：%s", target.name, exc)
+        log.warning("本地读图失败", exc_info=True)
         return None
-    pool.shutdown(wait=False)
     return "\n".join(str(ln.get("text") or "") for ln in lines).strip()
 
 

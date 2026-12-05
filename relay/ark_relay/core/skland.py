@@ -41,6 +41,7 @@ import hashlib
 import hmac
 import json
 import logging
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -144,10 +145,16 @@ def _open(req: urllib.request.Request) -> dict:
         try:
             with open_domestic_url(
                 req, timeout=_TIMEOUT, pin_ip=pin_ip, opener=urllib.request.urlopen,
+                peer_out=peer_box,
             ) as r:
-                peer_box[0] = netretry.response_peer_ip(r)
+                if not peer_box[0]:
+                    peer_box[0] = netretry.response_peer_ip(r)
                 return _read(r)
         except urllib.error.HTTPError as e:
+            if not peer_box[0]:
+                peer_box[0] = netretry.response_peer_ip(e) or pin_ip
+            if e.code in (401, 403):
+                _invalidate_sync()
             trans = netretry.transient(e)
             alt = (netretry.next_cdn_ip(url, tried_ips, peer_box[0], pin_ip,
                                         opener=urllib.request.urlopen)
@@ -164,6 +171,8 @@ def _open(req: urllib.request.Request) -> dict:
             note = f"（换地址 {alt}）" if alt else ""
             log.info("森空岛 %s 回了 %d，%.0f 秒后再试一次%s", safe_url, e.code, _RETRY_PAUSE, note)
         except Exception as exc:
+            if not peer_box[0] and pin_ip:
+                peer_box[0] = pin_ip
             if not netretry.transient(exc):
                 raise
             alt = (netretry.next_cdn_ip(url, tried_ips, peer_box[0], pin_ip,
@@ -225,31 +234,43 @@ V4_EP = (
 ORG_ID = "UWXspnCCJN4sfYlNfqps"
 
 
+_STATE_LOCK = threading.Lock()
 _did_cache = ""
 
 
 def get_did() -> str:
     """Fetch the device fingerprint. Cached for the session - do not request one per call."""
     global _did_cache  # noqa: PLW0603
-    if _did_cache:
-        return _did_cache
+    with _STATE_LOCK:
+        if _did_cache:
+            return _did_cache
     payload = {"appId": "default", "organization": ORG_ID, "os": "web",
                "orgId": ORG_ID, "data": V4_DATA, "ep": V4_EP,
                "encode": 5, "compress": 2}
     r = _post(V4_URL, payload)
-    if r.get("code") != 1100:
-        raise SklandError(f"取设备指纹失败：{r.get('msg')}")
-    dev = (r.get("detail") or {}).get("deviceId")
+    if not isinstance(r, dict) or r.get("code") != 1100:
+        raise SklandError(f"取设备指纹失败：{r.get('msg') if isinstance(r, dict) else r}")
+    dev = (r.get("detail") or {}).get("deviceId") if isinstance(r.get("detail"), dict) else None
     if not dev:
         raise SklandError("设备指纹返回里没有 deviceId")
-    _did_cache = f"B{dev}"
-    return _did_cache
+    with _STATE_LOCK:
+        _did_cache = f"B{dev}"
+        return _did_cache
 
 
-# Server time minus local time. Recorded once at refresh; every later request is
-# corrected by it.
+# Server time minus local time. Recorded at refresh; refreshed after TTL or auth/clock failure.
 _clock_skew = 0
 _synced = False
+_synced_at = 0.0
+_SYNC_TTL_S = 1800.0
+
+
+def _invalidate_sync() -> None:
+    """遇到 401/403 或时钟错时强制下次调用重新同步森空岛时钟与令牌。"""
+    global _synced, _synced_at  # noqa: PLW0603
+    with _STATE_LOCK:
+        _synced = False
+        _synced_at = 0.0
 
 
 def server_now() -> int:
@@ -259,7 +280,9 @@ def server_now() -> int:
     「请勿修改设备本地时间」; using the fixed value refresh returned means it
     becomes a stale timestamp after a while. Hence the recorded offset.
     """
-    return int(time.time()) + _clock_skew
+    with _STATE_LOCK:
+        skew = _clock_skew
+    return int(time.time()) + skew
 
 
 def sign_headers(cred: Cred, url: str) -> dict:
@@ -284,14 +307,20 @@ def login(token: str, d_id: str = "") -> Cred:
     """
     d_id = d_id or get_did()
     r = _post(GRANT_URL, {"appCode": SKLAND_APP_CODE, "token": token, "type": 0})
-    if r.get("status") not in (0, None):
-        raise SklandError(f"换 code 失败，森空岛没接受这个 token：{r.get('msg')}")
-    code = r["data"]["code"]
+    if not isinstance(r, dict) or r.get("status") not in (0, None):
+        raise SklandError(f"换 code 失败，森空岛没接受这个 token：{r.get('msg') if isinstance(r, dict) else r}")
+    data = r.get("data")
+    if not isinstance(data, dict) or not data.get("code"):
+        raise SklandError("换 code 返回里缺少 data.code")
+    code = data["code"]
     r2 = _post(CRED_URL, {"code": code, "kind": 1}, {"dId": d_id})
-    if r2.get("code") not in (0, None) or "data" not in r2:
-        raise SklandError(f"换 cred 失败：{r2.get('message') or r2.get('messgae')}")
+    if not isinstance(r2, dict) or r2.get("code") not in (0, None) or not isinstance(r2.get("data"), dict):
+        msg = (r2.get("message") or r2.get("messgae")) if isinstance(r2, dict) else r2
+        raise SklandError(f"换 cred 失败：{msg}")
     d = r2["data"]
-    return Cred(cred=d["cred"], token=d["token"],
+    if not d.get("cred") or not d.get("token"):
+        raise SklandError("换 cred 返回里缺少 cred 或 token")
+    return Cred(cred=str(d["cred"]), token=str(d["token"]),
                 userId=str(d.get("userId", "")), dId=d_id)
 
 
@@ -301,16 +330,25 @@ def refresh(cred: Cred) -> Cred:
     **It must be called once before any business endpoint**, otherwise the
     timestamps are not aligned.
     """
-    global _clock_skew  # noqa: PLW0603
+    global _clock_skew, _synced, _synced_at  # noqa: PLW0603
     r = _get(REFRESH_URL, {**_HEADERS, "cred": cred.cred, "dId": cred.dId})
-    if r.get("code") not in (0, None):
-        raise SklandError(f"刷新失败：{r.get('message')}")
-    global _synced  # noqa: PLW0603
+    if not isinstance(r, dict) or r.get("code") not in (0, None):
+        raise SklandError(f"刷新失败：{r.get('message') if isinstance(r, dict) else r}")
+    data = r.get("data")
+    if not isinstance(data, dict) or not data.get("token"):
+        raise SklandError("刷新返回里缺少 data.token")
     if server_ts := r.get("timestamp"):
-        _clock_skew = int(server_ts) - int(time.time())
-        _synced = True
-        log.debug("森空岛：与服务器时差 %d 秒", _clock_skew)
-    return Cred(cred=cred.cred, token=r["data"]["token"],
+        try:
+            skew = int(server_ts) - int(time.time())
+        except (TypeError, ValueError):
+            skew = None
+        if skew is not None:
+            with _STATE_LOCK:
+                _clock_skew = skew
+                _synced = True
+                _synced_at = time.monotonic()
+            log.debug("森空岛：与服务器时差 %d 秒", skew)
+    return Cred(cred=cred.cred, token=str(data["token"]),
                 userId=cred.userId, dId=cred.dId)
 
 
@@ -349,8 +387,10 @@ def endfield_role(cred: Cred, role_id: str = "") -> tuple[str, str]:
 
 
 def _synced_cred(cred: Cred) -> Cred:
-    """`cred`, refreshed first when this process has not aligned clocks yet."""
-    return cred if _synced else refresh(cred)
+    """`cred`, refreshed first when this process has not aligned clocks yet or the sync TTL expired."""
+    with _STATE_LOCK:
+        fresh = _synced and (_synced_at == 0.0 or (time.monotonic() - _synced_at) < _SYNC_TTL_S)
+    return cred if fresh else refresh(cred)
 
 
 def endfield_card(cred: Cred, role_id: str = "", server_id: str = "") -> dict:
@@ -412,6 +452,9 @@ def bindings(cred: Cred) -> list[dict]:
     """The list of bound game accounts (Endfield included)."""
     cred = _synced_cred(cred)
     r = _get(BINDING_URL, sign_headers(cred, BINDING_URL))
-    if r.get("code") not in (0, None):
-        raise SklandError(f"取绑定角色失败：{r.get('message')}")
-    return r["data"]["list"]
+    if not isinstance(r, dict) or r.get("code") not in (0, None):
+        raise SklandError(f"取绑定角色失败：{r.get('message') if isinstance(r, dict) else r}")
+    data = r.get("data")
+    if not isinstance(data, dict) or not isinstance(data.get("list"), list):
+        raise SklandError("取绑定角色返回里缺少 data.list")
+    return data["list"]

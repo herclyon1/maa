@@ -783,7 +783,7 @@ scripts/mac/deploy-relay.sh          # deploys live to 100.65.39.119 (override v
 ```
 
 Two more hard gates sit in `deploy-relay.sh` (user 2026-10-06): step 0.75 replays the
-checked-in false-alarm log fragments (`relay/tests/fixtures/`, `python -m ark_relay.features.selfcheck`) through this
+checked-in false-alarm log fragments (`relay/tests/fixtures/`, `python tests/replay_gate.py` from relay/) through this
 version's outcome / errwatch offline and refuses the deploy when any would push to the group; step 5.75
 copies `scripts/windows/machinecheck_wait.py` to the machine and waits for this version's boot batch of
 machine checks to judge with zero group pushes before it prints 部署完成 (machine off: skipped, check

@@ -434,7 +434,8 @@ def _parse_news_item(get, post_text, cid: str, title: str, posted: datetime) -> 
         body = _fetch_post_body(get, cid, post_text=post_text)
         return parse_activity_bulletin(cid, title, body, posted)
     except Exception as exc:  # noqa: BLE001 - one bad bulletin must not hide others
-        log.info("读取方舟活动公告详情 %s 失败（%s），跳过该条", cid, exc)
+        log.debug("读取方舟活动公告详情 %s 失败（%s: %s），跳过该条", cid, type(exc).__name__, exc)
+        log.warning("读取明日方舟活动公告详情失败，已跳过该条", exc_info=True)
         return None
 
 
@@ -746,8 +747,10 @@ def step(eng, now: datetime | None = None, *, cache_path: Path | None = None,
         try:
             news_acts = fetch_official_activities(get=get, post_text=post_text)
         except Exception as exc:  # noqa: BLE001 - local MAA source still works when news API fails
-            log.info("拉取明日方舟官网活动列表失败（%s），本轮仅用本地活动表，%d 秒后再试",
-                     exc, int(NEWS_RETRY_AFTER_FAIL_S))
+            log.debug("拉取明日方舟官网活动列表失败（%s: %s），%d 秒后再试",
+                      type(exc).__name__, exc, int(NEWS_RETRY_AFTER_FAIL_S))
+            log.warning("拉取明日方舟官网活动列表失败，本轮仅用本地活动表，%d 秒后再试",
+                        int(NEWS_RETRY_AFTER_FAIL_S), exc_info=True)
             if get is None:
                 _note_news_failed(state_key, store)
     all_acts = merge_activities(cache_acts, news_acts)
@@ -760,7 +763,8 @@ def step(eng, now: datetime | None = None, *, cache_path: Path | None = None,
         title, body = format_notice(act, now_bj)
         errs = eng.notifier.send_group(title, body)
         if errs:
-            log.info("明日方舟活动开启提醒暂未送到群（%s），下轮重试：%s", "；".join(errs), act.name)
+            log.debug("明日方舟活动开启提醒没送到群（%s），下轮重试：%s", "；".join(errs), act.name)
+            log.warning("明日方舟活动开启提醒没送到群，下轮重试：%s", act.name)
             continue
         mark_notified(eng.state.store, act, now_bj)
         _emit_friend_activity(eng, act, title, body, now_bj,
@@ -814,7 +818,12 @@ def read_stage_entries(automas_dir: Path | None, *, maa_dir: Path | None = None,
         path = Path(base) / "cache" / "gui" / "StageActivityV2.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as exc:
+        log.debug("MAA 活动关卡表 %s 读不了（%s: %s），活动结束时间这次按本地备份判",
+                  path, type(exc).__name__, exc)
+        log.warning("MAA 活动关卡表读不出来，活动结束时间这次改按本地备份判", exc_info=True)
         return []
     side_story = ((data.get("Official") if isinstance(data, dict) else None) or {}).get("sideStoryStage")
     if not isinstance(side_story, dict):
@@ -909,7 +918,9 @@ def expired_stage_info(stage: str, automas_dir: Path | None, *, maa_dir: Path | 
     if state_dir:
         try:
             cached = _sync_stage_expiry_cache(state_dir, entries, cur)
-        except Exception:  # noqa: BLE001 - unreadable cache falls back to local entries
+        except Exception as exc:  # noqa: BLE001 - unreadable cache falls back to local entries
+            log.debug("活动关卡结束时间本地备份读写失败（%s: %s）", type(exc).__name__, exc)
+            log.warning("活动关卡结束时间本地备份读写失败，这次只按 MAA 自己的活动表判", exc_info=True)
             cached = {}
     matched = [e for e in entries if _entry_matches_stage(code, e["stages"])]
     if matched:
@@ -930,24 +941,24 @@ def expired_stage_info(stage: str, automas_dir: Path | None, *, maa_dir: Path | 
     return None
 
 
+_users_said: set = set()   # the unreadable-users reason said (engine runs this every tick)
+
+
 def _active_fixed_maa_users(automas_dir: Path, mas_get=None) -> list[dict[str, Any]]:
-    from ark_relay.core import mastercfg as masuser  # noqa: PLC0415
+    """The Stage view (mastercfg.info_view) of every running MAA user on a fixed stage."""
+    from ark_relay.core import mastercfg  # noqa: PLC0415
     from ark_relay.features import stagegate  # noqa: PLC0415
-    users = stagegate._live_maa_users(mas_get)
+    users, err_type, err_msg = stagegate._resolve_maa_users(Path(automas_dir) / "config", mas_get=mas_get)
     if users is None:
-        cfg_dir = Path(automas_dir) / "config"
-        try:
-            data = masuser.read(cfg_dir / "ScriptConfig.json")
-        except (OSError, ValueError):
-            return []
-        script = stagegate._maa_script(data)
-        if script is None:
-            return []
-        users = [u for u in masuser.user_data(script[1]).values()
-                 if isinstance(u, dict) and masuser.runs(masuser.info_view(u))]
+        why = f"{err_msg}，{err_type}" if err_type else err_msg
+        if why not in _users_said:
+            _users_said.add(why)
+            log.warning("活动过期切关：读不到 MAA 的用户设置（%s），读到之前不查", why)
+        return []
+    _users_said.clear()
     out: list[dict[str, Any]] = []
     for u in users:
-        info = masuser.info_view(u)
+        info = mastercfg.info_view(u)
         if info.get("StageMode", "Fixed") == "Fixed":
             out.append(info)
     return out
@@ -970,8 +981,9 @@ def fallback_expired_stage(cfg, notifier=None, *, now: datetime | None = None,
     if sd and entries:
         try:
             _sync_stage_expiry_cache(sd, entries, cur)
-        except Exception:
-            log.debug("同步活动关卡结束时间缓存失败", exc_info=True)
+        except Exception as exc:  # noqa: BLE001 - the check below still reads MAA's own table
+            log.debug("同步活动关卡结束时间本地备份失败（%s: %s）", type(exc).__name__, exc)
+            log.warning("同步活动关卡结束时间本地备份失败", exc_info=True)
     users = _active_fixed_maa_users(Path(automas_dir), mas_get=mas_get)
     if not users:
         return False, ""
@@ -1006,7 +1018,7 @@ def fallback_expired_stage(cfg, notifier=None, *, now: datetime | None = None,
         for alt, exp_alt in exp_alts:
             first_exp = first_exp or exp_alt
             ok_a, msg_a = exec_cmd({"action": "set_config", "script": "MAA",
-                                    "path": f"Info.{alt}", "value": "-", "confirmed": True})
+                                    "path": f"Stage.{alt}", "value": "-", "confirmed": True})
             if ok_a:
                 switched.append(f"备选关卡 {alt[-1]}（{exp_alt['stage']}）→ 清空")
             else:
@@ -1024,5 +1036,5 @@ def fallback_expired_stage(cfg, notifier=None, *, now: datetime | None = None,
     if notifier is not None:
         body = (f"活动「{first_exp['name']}」已于 {end_txt} 结束。\n"
                 f"已自动把明日方舟改回保底设置：{detail}。")
-        notifier.send(texts.AK_STAGE_EXPIRED_FALLBACK, body, alert=False)
+        notifier.send(texts.AK_STAGE_EXPIRED_FALLBACK, body, alert=True)
     return True, detail

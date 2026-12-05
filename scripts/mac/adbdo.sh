@@ -43,13 +43,15 @@ case "${1:-}" in
     ;;
 esac
 
-# 游戏机地址统一从 lib/host_env.sh 取（找不到该文件时保留原默认值，单独拷走的脚本照样能跑）
+# 游戏机地址只从 lib/host_env.sh 取（唯一出处）；找不到就大声报错退出，不猜地址
 ARK_HOST_ENV_LIB="$(dirname "${BASH_SOURCE[0]}")/lib/host_env.sh"
-if [ -f "$ARK_HOST_ENV_LIB" ]; then
-  # shellcheck source=lib/host_env.sh
-  . "$ARK_HOST_ENV_LIB"
+if [ ! -f "$ARK_HOST_ENV_LIB" ]; then
+  echo "adbdo.sh: 找不到 ${ARK_HOST_ENV_LIB}（游戏机地址的唯一出处），不知道该连哪台机器" >&2
+  exit 1
 fi
-HOST="${ARK_GAME_HOST:-${ARK_HOST:-100.65.39.119}}"
+# shellcheck source=lib/host_env.sh
+. "$ARK_HOST_ENV_LIB"
+HOST="$ARK_GAME_HOST"
 USER_AT="Administrator@${HOST}"
 # 连接复用交给 ~/.ssh/config 里的 `Host ins` 那一段（ControlMaster/ControlPath/
 # ControlPersist 都在那儿）。**这里不许再自带 ControlPath**：自带等于另开一条主连接，
@@ -64,14 +66,16 @@ REMOTE_PNG='C:\ProgramData\ark-shot.png'
 # 复用通道偶尔会死（对面重启网络、笔记本睡醒）。表现是 "read from master
 # failed: Broken pipe"，而且**这一条命令会挂到超时**。所以失败就把套接字扔掉
 # 重来一次——第二次会自己重新建通道。2026-09-04 手动打保全时被卡过一次。
+# 只有连接本身坏了（ssh 自己的 255）才重来：远端命令自己失败时重来，会把已经点成功的那几下再点一遍。
 run() {
-  if ! ssh "${SSH_OPTS[@]}" -o BatchMode=yes "$USER_AT" "$@" 2>/dev/null; then
-    # `-O exit` 让 ssh 自己按配置里的 ControlPath 去关掉那条主连接，
-    # 不用我们知道它在哪——路径现在归 ~/.ssh/config 管。
-    ssh -O exit "$USER_AT" 2>/dev/null || true
-    # shellcheck disable=SC2029  # 命令本来就要在 Mac 这边拼好再整段送到游戏机上跑
-    ssh "${SSH_OPTS[@]}" "$USER_AT" "$@"
-  fi
+  local rc=0
+  ssh "${SSH_OPTS[@]}" -o BatchMode=yes "$USER_AT" "$@" 2>/dev/null || rc=$?
+  [ "$rc" = 255 ] || return "$rc"
+  # `-O exit` 让 ssh 自己按配置里的 ControlPath 去关掉那条主连接，
+  # 不用我们知道它在哪——路径现在归 ~/.ssh/config 管。
+  ssh -O exit "$USER_AT" 2>/dev/null || true
+  # shellcheck disable=SC2029  # 命令本来就要在 Mac 这边拼好再整段送到游戏机上跑
+  ssh "${SSH_OPTS[@]}" "$USER_AT" "$@"
 }
 
 # 一条命令里先 connect 再干活，省一趟往返。
@@ -79,10 +83,19 @@ with_connect() { run "\"$ADB\" connect $DEV >nul 2>&1 & $*"; }
 
 # 下面几处 tr '\\' '/' 是把 Windows 反斜杠路径换成 scp 认的正斜杠，不是想转义单引号
 # shellcheck disable=SC1003
+# 一次截图：先把手机上和游戏机上的旧图都删掉，再截、再拉，截不成或拉不成整条就失败。
+# 原来是单 & 串起来：截图失败照样把上一张 /sdcard/ark.png 拉回来，当成新图交出去。
+SHOT_STEPS="(del /f /q $REMOTE_PNG >nul 2>&1 & \"$ADB\" -s $DEV shell rm -f /sdcard/ark.png) \
+ && \"$ADB\" -s $DEV shell screencap -p /sdcard/ark.png \
+ && \"$ADB\" -s $DEV pull /sdcard/ark.png $REMOTE_PNG >nul 2>&1"
+
 fetch_shot() {
-  local dest="${1:-shot.png}"
-  with_connect "\"$ADB\" -s $DEV shell screencap -p /sdcard/ark.png & \
-                \"$ADB\" -s $DEV pull /sdcard/ark.png $REMOTE_PNG >nul 2>&1" >/dev/null
+  local dest="${1:-shot.png}" out
+  out=$(with_connect "$SHOT_STEPS && echo SHOT_OK") || true
+  case "$out" in
+    *SHOT_OK*) ;;
+    *) echo "adbdo: 截图没做成（截不了或拉不回游戏机），不交旧图" >&2; return 1 ;;
+  esac
   scp -q "${SSH_OPTS[@]}" "${USER_AT}:$(printf '%s' "$REMOTE_PNG" | tr '\\' '/')" "$dest" \
     || { ssh -O exit "$USER_AT" 2>/dev/null || true; scp -q "${SSH_OPTS[@]}" \
          "${USER_AT}:$(printf '%s' "$REMOTE_PNG" | tr '\\' '/')" "$dest"; }
@@ -99,6 +112,7 @@ case "${1:-}" in
   raw)    shift; with_connect "\"$ADB\" -s $DEV $*" ;;
   seq)
     # 一趟 ssh 里按顺序做完，最后如果有 shot 再单独取回图。
+    # 每一步用 && 接上：哪一步失败，后面的不做，最后的 SEQ_DONE 也不出现，整条报错（原来单 & 一路吞到底，回 0）。
     shift
     cmd=""
     want_shot=""
@@ -106,22 +120,27 @@ case "${1:-}" in
       # shellcheck disable=SC2086  # 故意按空格拆开：每一步是「动作 参数...」一整串
       set -- $step
       case "$1" in
-        tap)   cmd+="\"$ADB\" -s $DEV shell input tap $2 $3 & " ;;
-        swipe) cmd+="\"$ADB\" -s $DEV shell input swipe $2 $3 $4 $5 ${6:-400} & " ;;
-        key)   cmd+="\"$ADB\" -s $DEV shell input keyevent $2 & " ;;
-        sleep) cmd+="ping -n $(( $2 + 1 )) 127.0.0.1 >nul & " ;;
-        shot)  cmd+="\"$ADB\" -s $DEV shell screencap -p /sdcard/ark.png & \
-                     \"$ADB\" -s $DEV pull /sdcard/ark.png $REMOTE_PNG >nul 2>&1 & "
+        tap)   cmd+="\"$ADB\" -s $DEV shell input tap $2 $3 && " ;;
+        swipe) cmd+="\"$ADB\" -s $DEV shell input swipe $2 $3 $4 $5 ${6:-400} && " ;;
+        key)   cmd+="\"$ADB\" -s $DEV shell input keyevent $2 && " ;;
+        sleep) cmd+="ping -n $(( $2 + 1 )) 127.0.0.1 >nul && " ;;
+        shot)  cmd+="$SHOT_STEPS && "
                want_shot=1 ;;
         *) echo "seq 不认识这一步：$step" >&2; exit 2 ;;
       esac
     done
-    with_connect "$cmd echo done" >/dev/null
-    # shellcheck disable=SC1003  # 同 fetch_shot：反斜杠换正斜杠
-    [ -n "$want_shot" ] && scp -q "${SSH_OPTS[@]}" \
-      "${USER_AT}:$(printf '%s' "$REMOTE_PNG" | tr '\\' '/')" "${ARK_SHOT:-shot.png}" \
-      && printf '%s  %s 字节\n' "${ARK_SHOT:-shot.png}" \
-         "$(wc -c < "${ARK_SHOT:-shot.png}" | tr -d ' ')"
+    seq_out=$(with_connect "(${cmd}echo SEQ_DONE)") || true
+    case "$seq_out" in
+      *SEQ_DONE*) ;;
+      *) echo "adbdo: seq 中途有一步失败，后面的没做${want_shot:+（不取图，免得交出旧图）}" >&2; exit 1 ;;
+    esac
+    # 没有 shot 的 seq 到这里就做完了（原来这行 [ -n "" ] && … 的 1 成了整个脚本的退出码）
+    if [ -n "$want_shot" ]; then
+      # shellcheck disable=SC1003  # 同 fetch_shot：反斜杠换正斜杠
+      scp -q "${SSH_OPTS[@]}" "${USER_AT}:$(printf '%s' "$REMOTE_PNG" | tr '\\' '/')" "${ARK_SHOT:-shot.png}" \
+        || { echo "adbdo: seq 的截图取不回来" >&2; exit 1; }
+      printf '%s  %s 字节\n' "${ARK_SHOT:-shot.png}" "$(wc -c < "${ARK_SHOT:-shot.png}" | tr -d ' ')"
+    fi
     ;;
   *)
     sed -n '/^# 用法：/,/^set -euo/p' "$0" | sed '$d'

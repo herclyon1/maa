@@ -37,6 +37,7 @@ import json
 import logging
 import os
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -344,15 +345,35 @@ class FriendEventQueue:
         self._coord = _coord_for(self.state_dir)
         self._lock = self._coord.io_lock
 
-    def _load_queue(self) -> list[dict[str, Any]]:
+    def _quarantine(self, path: Path, name: str, exc: Exception) -> None:
+        aside = path.with_name(f"{path.stem}.corrupt-{int(time.time())}{path.suffix}")
         try:
-            data = json.loads(self._queue_path.read_text(encoding="utf-8"))
+            path.replace(aside)
+        except OSError:
+            aside = path
+        log.debug("%s 已损坏（%s: %s），原文件已挪到 %s 并重建", name, type(exc).__name__, exc, aside.name)
+        log.warning("好友事件记录文件已损坏，原文件已移走并重建", exc_info=exc)
+
+    def _load_queue(self, *, strict: bool = False) -> list[dict[str, Any]]:
+        try:
+            raw = self._queue_path.read_text(encoding="utf-8")
         except FileNotFoundError:
             return []
-        except (OSError, ValueError):
-            log.warning("%s 读不出来，按空队列处理", QUEUE_FILE, exc_info=True)
+        except OSError:
+            log.debug("%s 读不出来，无法安全读写好友事件队列", QUEUE_FILE, exc_info=True)
+            log.warning("好友事件队列文件读不出来，无法安全读写好友事件队列", exc_info=True)
+            if strict:
+                raise
             return []
-        return [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
+        try:
+            data = json.loads(raw)
+        except ValueError as exc:
+            self._quarantine(self._queue_path, QUEUE_FILE, exc)
+            return []
+        if not isinstance(data, list):
+            self._quarantine(self._queue_path, QUEUE_FILE, ValueError("not a list"))
+            return []
+        return [x for x in data if isinstance(x, dict)]
 
     def _save_queue(self, rows: list[dict[str, Any]]) -> None:
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -361,15 +382,25 @@ class FriendEventQueue:
             return
         atomic_write_text(self._queue_path, json.dumps(rows[-MAX_QUEUE:], ensure_ascii=False, indent=1))
 
-    def _load_seen(self) -> dict[str, str]:
+    def _load_seen(self, *, strict: bool = False) -> dict[str, str]:
         try:
-            data = json.loads(self._seen_path.read_text(encoding="utf-8"))
+            raw = self._seen_path.read_text(encoding="utf-8")
         except FileNotFoundError:
             return {}
-        except (OSError, ValueError):
-            log.warning("%s 读不出来，按空记录处理", SEEN_FILE, exc_info=True)
+        except OSError:
+            log.warning("%s 读不出来，无法安全读写好友事件去重记录", SEEN_FILE, exc_info=True)
+            if strict:
+                raise
             return {}
-        return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+        try:
+            data = json.loads(raw)
+        except ValueError as exc:
+            self._quarantine(self._seen_path, SEEN_FILE, exc)
+            return {}
+        if not isinstance(data, dict):
+            self._quarantine(self._seen_path, SEEN_FILE, ValueError("not a dict"))
+            return {}
+        return {str(k): str(v) for k, v in data.items()}
 
     def _save_seen(self, seen: dict[str, str]) -> None:
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -391,8 +422,8 @@ class FriendEventQueue:
         clean = validate_event(event)
         eid = clean["event_id"]
         with self._lock:
-            seen = self._load_seen()
-            queue = self._load_queue()
+            seen = self._load_seen(strict=True)
+            queue = self._load_queue(strict=True)
             if eid in seen or any(str(item.get("event_id") or "") == eid for item in queue):
                 return False
             queue.append(clean)
@@ -457,7 +488,10 @@ class FriendEventQueue:
                 log.info("好友微信事件通道硬锁中（%s），零外发，%d 条留在本地队列", why, left)
                 return left
             with self._lock:
-                queue = self._load_queue()
+                try:
+                    queue = self._load_queue(strict=True)
+                except OSError:
+                    return 0
                 if not queue:
                     return 0
                 head = queue[0]
@@ -465,7 +499,10 @@ class FriendEventQueue:
             if clean is None:
                 log.warning("队列里发现不合规的好友事件并已拦截丢弃（%s）：%s", bad_why, head.get("event_id", ""))
                 with self._lock:
-                    queue = self._load_queue()
+                    try:
+                        queue = self._load_queue(strict=True)
+                    except OSError:
+                        return 0
                     if queue and queue[0].get("event_id") == head.get("event_id"):
                         queue.pop(0)
                         self._save_queue(queue)
@@ -479,12 +516,16 @@ class FriendEventQueue:
                 log.info("好友微信事件暂未送达 Mac（%s），%d 条留在本地队列", why, left)
                 return left
             with self._lock:
-                queue = self._load_queue()
+                try:
+                    queue = self._load_queue(strict=True)
+                except OSError:
+                    return 0
                 if queue and queue[0].get("event_id") == clean["event_id"]:
                     queue.pop(0)
                     self._save_queue(queue)
             if verdict == "drop":
-                log.info("Mac 端拒收好友事件（%s），已丢弃：%s", why, clean["event_id"])
+                log.debug("Mac 端拒收好友事件（%s），已丢弃：%s", why, clean["event_id"])
+                log.warning("Mac 端拒收好友事件，已丢弃")
 
     def flush(self) -> int:
         """Deliver queued events oldest-first when unlocked. Serialized per state_dir."""

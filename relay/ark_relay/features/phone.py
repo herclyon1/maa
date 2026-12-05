@@ -5,7 +5,7 @@
 2. `mas_options.py` —— AUTO-MAS 中文标注与可选项提取
 3. `heartbeat.py`   —— `Heartbeat` 按需心跳与 COS 心跳同步
 4. `monthcard.py`   —— 月卡到期登记/提醒 + 脚本运行时指令排队队列 `CmdQueue`
-5. `inbox.py`       —— `Inbox` 离线待办（`queue/config.json` COS 命中即止，GitHub 4 门默认关闭）
+5. `inbox.py`       —— `Inbox` 离线待办（仅走国内腾讯云 COS `relay/queue/config.json`）
 6. `channel.py`     —— `Mailbox`（ntfy 长连接 + 断流/42908 退避 COS 补收）、指令编排与 `StatePusher`
 """
 from __future__ import annotations
@@ -20,7 +20,6 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-import boot_stages
 try:
     import win32event
 except ImportError:
@@ -48,7 +47,6 @@ from ark_relay.features.phone_parts.channel import (
     _cmd_order_ts,
     _last_error,
     _make_phone_cmd,
-    _monthcard_stamp_at,
     _phone_answer,
     _phone_enqueue,
     _phone_execute,
@@ -65,41 +63,25 @@ from ark_relay.features.phone_parts.heartbeat import HB_COS_SEC, Heartbeat
 from ark_relay.features.phone_parts.inbox import (
     COS_DOOR,
     COS_INBOX_KEY,
-    DEFAULT_URL,
-    GITHUB_FALLBACK_ENV,
     Inbox,
-    _alternates,
     _cos_client,
     _fetch,
     _fetch_cos_once,
-    _fetch_once,
-    _github_fallback_enabled,
     _got_on_retry,
     _log_inbox,
-    _netloc,
     label_version,
     receipt_failed,
 )
 from ark_relay.features.phone_parts.mas_options import (
     SHOWN,
-    _CLASS,
     _CLASS_OF,
-    _DEF,
-    _ITEM_HEAD,
-    _OPTS,
-    _QUOTED,
-    _SEC_KEY,
-    _TOP_LEVEL,
     _PydanticModelIndex,
     _ast_dotted,
     _ast_field_desc,
     _ast_group_type,
     _ast_literal_options,
     _ast_str,
-    _call_args,
-    _helpers,
     _is_skipped_annotation,
-    _items,
     _mas_labels,
     _mas_model_files,
     _options,
@@ -238,32 +220,41 @@ def _start_phone_channel(svc, cfg, engine, notifier, log):
                                     wake=getattr(svc, "wake", None))
     engine._phone_drain = run_phone_cmd.drain
 
+    import boot_stages  # noqa: PLC0415
     boot_stages.ensure_automas(notifier=notifier)
     started = getattr(getattr(engine, "_started_at", None), "timestamp", lambda: None)()
+    backlog_lock = threading.Lock()
 
     def run_backlog(cmds) -> None:
-        with push_state.held():
+        with backlog_lock, push_state.held():
             if hasattr(box, "dispatch_backlog"):
                 box.dispatch_backlog(cmds, run_phone_cmd, started=started, log=log)
                 return
             kept = boot_backlog(cmds, log, started)
             kept_ids = {id(b) for b in kept}
             for body in cmds:
+                done_safe = False
                 try:
                     if id(body) in kept_ids:
                         run_phone_cmd(body)
+                    done_safe = True
                 finally:
-                    # 开机补收的 COS 离线指令在执行完（或过期丢弃）后立即删除云端对象
-                    if hasattr(box, "ack_cos_cmd"):
+                    # 开机补收的 COS 离线指令在确认执行/过滤后立即删除云端对象
+                    if done_safe and hasattr(box, "ack_cos_cmd"):
                         box.ack_cos_cmd(body)
 
     push_state("开机")
     if box.enabled:
         def _stopped() -> bool:
-            return (
-                win32event.WaitForSingleObject(svc.stop_event, 0)
-                == win32event.WAIT_OBJECT_0
-            )
+            ev = getattr(svc, "stop_event", None)
+            if hasattr(ev, "is_set"):
+                return bool(ev.is_set())
+            if win32event is not None:
+                return (
+                    win32event.WaitForSingleObject(ev, 0)
+                    == win32event.WAIT_OBJECT_0
+                )
+            return False
 
         if hasattr(box, "_boot_async"):
             box._boot_async = True
@@ -274,8 +265,9 @@ def _start_phone_channel(svc, cfg, engine, notifier, log):
             except Exception:
                 log.exception("开机补收手机离线积压指令没成功，实时通道照常运行")
             finally:
-                if hasattr(box, "_boot_async"):
-                    box._boot_async = False
+                with backlog_lock:
+                    if hasattr(box, "_boot_async"):
+                        box._boot_async = False
 
         # 立刻拉起 ntfy 实时监听和心跳线程，开机积压（ntfy + COS cmd/*）在独立守护线程并行补收，
         # 绝不让开机 COS/ntfy 慢响应阻塞实时长连接线程启动。
@@ -316,7 +308,7 @@ def send_state(box, cfg, why: str, log=log) -> "tuple[bool, dict | None, str]":
             from ark_relay.features import macpush  # noqa: PLC0415
             macpush.flush_after_network_ok(cfg)
         except Exception:
-            log.info("报警直送 Mac 的补交没起来", exc_info=True)
+            log.warning("报警直送 Mac 的补交没起来", exc_info=True)
         if why == STOP_WHY:
             try:
                 atomic_write_text(
@@ -342,7 +334,8 @@ class _PhoneFacade(types.ModuleType):
 
     def __setattr__(self, name: str, value) -> None:
         if name == "_last_good":
-            _inbox._last_good = value
+            with _inbox._LAST_GOOD_LOCK:
+                _inbox._last_good = value
             return
         super().__setattr__(name, value)
         if name.startswith("__"):
@@ -358,15 +351,15 @@ sys.modules[__name__].__class__ = _PhoneFacade
 _COMPAT_REFS = (
     urllib,
     apply_command,
-    _CLASS, _CLASS_OF, _DEF, _ITEM_HEAD, _OPTS, _QUOTED, _SEC_KEY, _TOP_LEVEL,
+    _CLASS_OF,
     _PydanticModelIndex, _ast_dotted, _ast_field_desc, _ast_group_type,
-    _ast_literal_options, _ast_str, _call_args, _helpers, _is_skipped_annotation,
-    _items, _mas_labels, _mas_model_files, _options, _pydantic_labels,
+    _ast_literal_options, _ast_str, _is_skipped_annotation,
+    _mas_labels, _mas_model_files, _options, _pydantic_labels,
     _MONTHCARD_LOCK, _int, _iso_date, _line, _load, _log_monthcard, _md,
     _parse_monthcard_cmd, _save, _status_from, _today, _when,
-    _alternates, _cos_client, _fetch, _fetch_cos_once, _fetch_once,
-    _github_fallback_enabled, _got_on_retry, _log_inbox, _netloc,
-    _before, _cmd_order_key, _cmd_order_ts, _make_phone_cmd, _monthcard_stamp_at,
+    _cos_client, _fetch, _fetch_cos_once,
+    _got_on_retry, _log_inbox,
+    _before, _cmd_order_key, _cmd_order_ts, _make_phone_cmd,
     _phone_answer, _phone_enqueue, _phone_execute, _phone_stamp_sent,
     _push_farm_trouble,
 )
@@ -391,7 +384,7 @@ __all__ = [
     'apply', 'status', 'due_items', 'due_notice', 'mark_sent',
     'CMD_QUEUE_DONE_KEEP', 'CMD_QUEUE_FILE', 'DISPATCHING_ACTIONS', 'QUEUED', 'RESENT', 'SAME',
     '_CMD_QUEUE_LOCK', '_content', '_item_keys', 'CmdQueue', 'cmd_expired', 'cmd_key', 'item_sent',
-    'COS_DOOR', 'COS_INBOX_KEY', 'DEFAULT_URL', 'GITHUB_FALLBACK_ENV', 'Inbox',
+    'COS_DOOR', 'COS_INBOX_KEY', 'Inbox',
     'label_version', 'receipt_failed',
     'LIVE_ONLY_ACTIONS', 'STOP_WHY', 'STOP_PUSHED_FILE', 'boot_backlog', 'clear_stop_pushed',
     'receipt_target', 'send_state', 'stop_pushed',

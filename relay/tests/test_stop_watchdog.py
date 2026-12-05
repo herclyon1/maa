@@ -422,7 +422,9 @@ def _part_deploy_watch():
     check("--root 传到 watch，其余参数位置不变", got, [("relay.log", S1016, 120.0, "deploy", "", "C:\\A B\\versions\\9")])
     pkg_sh = (ROOT / "scripts/mac/lib/deploy-pkg.sh").read_text(encoding="utf-8")
     check("安装版部署把刚起来的版本文件夹交给盯梢", '"$WATCH_S" deploy --pkg \\\n      --root "$APP_WIN\\\\versions\\\\$NEW"' in pkg_sh, True)
-    check("老服务部署也交代码目录", "$WATCH_S deploy --root ${REMOTE_DIR" in (ROOT / "scripts/mac/deploy-relay.sh").read_text(encoding="utf-8"), True)
+    dep_sh = (ROOT / "scripts/mac/deploy-relay.sh").read_text(encoding="utf-8")
+    check("老服务（ark-relay，10-11 退役）的直推分支已删：不存档、不直推、不重启老服务、不按老服务退回",
+          [w for w in ("REMOTE_DIR", "restart_service", "snapshot ${", "restore ${", "LAYOUT=legacy") if w in dep_sh], [])
 
     print("\n[退回之后：一次启动、版本是上一版]")
     check("版本对：通过", j(GOOD, "2026-10-10 16:05:29", total=60, mode="rollback", version="v20261010080447")[0], "ok")
@@ -457,15 +459,24 @@ def _part_deploy_watch():
         dw.snapshot(root, backup, ["service.py"], "v2")
         check("再存一次是新的一份，不叠旧的", sorted(p.name for p in (backup / "files").rglob("*") if p.is_file()), ["service.py"])
 
-    print("\n[部署脚本的顺序：先存再推；盯完才发 COS、才说部署完成；失败退回]")
+    print("\n[部署脚本的顺序（安装版）：新文件夹先建好再推、核对过才切；盯完才发 COS、才说部署完成；失败退回]")
     sh = (ROOT / "scripts/mac/deploy-relay.sh").read_text(encoding="utf-8")
-    pos = {k: sh.find(k) for k in ("snapshot ${REMOTE_DIR", "tar --no-mac-metadata -czf - $CHANGED", "\nrestart_service\n",
-                                    "$WATCH_S deploy", "publish-cos.py\"", "echo \"✅ 部署完成", "restore ${REMOTE_DIR", "\n    exit 12", "\n  exit 13")}
+    src_line = 'source "$HERE/../scripts/mac/lib/deploy-pkg.sh"'
+    check("部署脚本在这一处载入安装版的 3–5.2 步", sh.count(src_line), 1)
+    full = sh.replace(src_line, pkg_sh)
+    keys = ('pkg_py "$PKG_DEPLOY" stage', "tar --no-mac-metadata -czf - manifest.json $FILES", 'pkg_py "$PKG_DEPLOY" commit',
+            "\n  pkg_restart\n", '"$WATCH_S" deploy --pkg', 'BACK=$(pkg_py "$PKG_DEPLOY" back "$APP_WIN" "$PREV")',
+            "\n    exit 12", "\n  exit 13", "publish-cos.py\"", "echo \"✅ 部署完成")
+    pos = {k: full.find(k) for k in keys}
     check("每一段都在", [k for k, v in pos.items() if v < 0], [])
-    check("存档在推文件之前", pos["snapshot ${REMOTE_DIR"] < pos["tar --no-mac-metadata -czf - $CHANGED"])
-    check("盯梢在重启之后、发 COS 之前", pos["\nrestart_service\n"] < pos["$WATCH_S deploy"] < pos["publish-cos.py\""])
-    check("盯梢在「部署完成」之前", pos["$WATCH_S deploy"] < pos["echo \"✅ 部署完成"])
-    check("没稳住就退回，退回后报失败", pos["$WATCH_S deploy"] < pos["restore ${REMOTE_DIR"] < pos["\n    exit 12"] < pos["\n  exit 13"])
+    check("新文件夹建好才推文件，推完核对哈希才切过去",
+          pos['pkg_py "$PKG_DEPLOY" stage'] < pos["tar --no-mac-metadata -czf - manifest.json $FILES"]
+          < pos['pkg_py "$PKG_DEPLOY" commit'])
+    check("盯梢在重启之后、发 COS 之前", pos["\n  pkg_restart\n"] < pos['"$WATCH_S" deploy --pkg'] < pos["publish-cos.py\""])
+    check("盯梢在「部署完成」之前", pos['"$WATCH_S" deploy --pkg'] < pos["echo \"✅ 部署完成"])
+    check("没稳住就退回上一版文件夹，退回后报失败",
+          pos['"$WATCH_S" deploy --pkg'] < pos['BACK=$(pkg_py "$PKG_DEPLOY" back "$APP_WIN" "$PREV")']
+          < pos["\n    exit 12"] < pos["\n  exit 13"])
     check("默认盯 120 秒", 'WATCH_S="${WATCH_S:-120}"' in sh)
 
     print()
@@ -775,8 +786,8 @@ def _part_maaend_watchdog_startup_lines():
     from ark_relay.core import texts
     from ark_relay.features import maaend_watchdog
 
-    RUNNING = {"tasks": [{"task_info": [{"name": "MaaEnd", "status": "运行"}]}]}
-    WAITING = {"tasks": [{"task_info": [{"name": "MaaEnd", "status": "等待"}]}]}
+    RUNNING = {"tasks": [{"task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "MaaEnd", "status": "运行"}}}}}}]}
+    WAITING = {"tasks": [{"task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "MaaEnd", "status": "等待"}}}}}}]}
     PID1, PID2 = 21260, 200
 
     def procs_for(pid):

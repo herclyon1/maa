@@ -37,6 +37,9 @@ me, args = sys.argv[2], sys.argv[3:]
 if me == "adbdo.sh" and args[:1] == ["text"]:
     args = ["text", MASK]
 s = re.sub(r"[\r\n\t]+", " ", " ".join(args))
+if me == "adbdo.sh":
+    # seq / raw can carry a text step too (seq with a text step, raw shell input text CODE): masked up to the next ;
+    s = re.sub(r"(?i)(\btext\s+)[^;]*", lambda m: m.group(1) + MASK, s)
 # Bearer first: redact_text would mask the word "Bearer" as the value and leave the token.
 s = re.sub(r"(?i)\b(bearer|basic)(\s+)[^\s\x27\x22]{6,}", lambda m: m.group(1) + m.group(2) + MASK, s)
 s = redact_text(s)

@@ -23,7 +23,6 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-import boot_stages
 from ark_relay.core import config, texts
 from ark_relay.core.config import SERVER_TZ
 from ark_relay.features.phone_parts.mas_options import SHOWN, _options
@@ -71,6 +70,7 @@ from ark_relay.features.phone_parts.wire import (
 )
 
 log = logging.getLogger("ark.phone")
+_REAL_SLEEP = time.sleep
 
 
 def _cmd_order_key(body: "dict | None") -> "tuple[str, str] | None":
@@ -92,8 +92,6 @@ def _cmd_order_key(body: "dict | None") -> "tuple[str, str] | None":
     if action in ("skip_today", "unskip_today"):
         # skip_today 与 unskip_today 操作同一队列的跳过状态，共用主键防止旧跳过覆盖新恢复
         return ("skip_today_state", str(body.get("queue") or "").strip())
-    if action == "toggle_task":
-        return ("toggle_task", str(body.get("name") or "").strip())
     return None
 
 
@@ -140,10 +138,13 @@ class Mailbox:
         self._applied_order: dict[tuple[str, str], int] = {}
         # 单线程异步清理在线 ntfy 已执行指令对应的 COS 副本（惰性启动，不阻塞实时长连接）
         self._cleanup_lock = threading.Lock()
-        self._cleanup_q: "queue.Queue[str] | None" = None
+        self._cleanup_cond = threading.Condition(self._cleanup_lock)
+        self._cleanup_q: "queue.Queue[str | None] | None" = None
         self._cleanup_pending: set[str] = set()
         self._cleanup_stop = threading.Event()
+        self._stop_ev = threading.Event()
         self._cleanup_thread: "threading.Thread | None" = None
+        self._mark_lock = threading.Lock()
         try:
             self._ensure_seen()
         except SeenUnread as exc:
@@ -183,19 +184,22 @@ class Mailbox:
 
     def _save_mark(self, *, force: bool = False, upto: "int | None" = None) -> None:
         """定期把信箱已读时刻落盘，用于下次开机判断有没有超出 ntfy 缓存的空窗。"""
-        m = upto if upto is not None else self._mark
-        if m is None:
-            return
-        m = int(m)
-        if self._mark_saved is not None and (m <= self._mark_saved or
-                                             (not force and m - self._mark_saved < MARK_SAVE_SEC)):
-            return
+        with self._mark_lock:
+            m = upto if upto is not None else self._mark
+            if m is None:
+                return
+            m = int(m)
+            if self._mark_saved is not None and (m <= self._mark_saved or
+                                                 (not force and m - self._mark_saved < MARK_SAVE_SEC)):
+                return
         try:
             self._store().set("queues", "phone_mark", m)
         except OSError:
             log.warning("手机信箱读到哪儿没存下来，下次开机算读不到的时段会偏长", exc_info=True)
             return
-        self._mark_saved = m
+        with self._mark_lock:
+            if self._mark_saved is None or m > self._mark_saved:
+                self._mark_saved = m
 
     def _note_blind(self, read_at: int) -> None:
         """若距上次读取已超过 ntfy 12 小时缓存，记录这段信箱空窗到 state.json 供 App 展示。"""
@@ -521,15 +525,15 @@ class Mailbox:
         check_live_only: bool = False,
         err_msg: str = "手机指令执行没成功，通道继续运行",
     ) -> bool:
-        """在 `_cmd_lock` 下原子完成「去重校验 → 仅实时/防乱序校验 → 落账 → 执行回调」，杜绝跨线程并发交错覆盖。"""
+        """在 `_cmd_lock` 下原子完成「去重校验 → 仅实时/防乱序校验 → 落账」，释放锁后再执行回调，避免慢指令锁死全通道。"""
         with self._cmd_lock:
             if not self._claim_locked(body, check_live_only=check_live_only):
                 return False
-            try:
-                on_cmd(body)
-            except Exception:
-                log.exception(err_msg)
-            return True
+        try:
+            on_cmd(body)
+        except Exception:
+            log.exception(err_msg)
+        return True
 
     def mark_seen(self, body: dict) -> None:
         """把被开机过滤拦截的指令记入去重名单（不改写防乱序时间戳账），避免下次重读刷屏。"""
@@ -544,52 +548,65 @@ class Mailbox:
                 self._save_seen()
 
     def dispatch_backlog(self, cmds: "list[dict]", on_cmd, *, started: "float | None" = None, log=log) -> int:
-        """逐条执行开机积压或迟到补读指令：每条在执行前经唯一原子闸门复核去重与新旧顺序，锁外再清理 COS 副本。"""
+        """逐条执行开机积压或迟到补读指令：每条确认认领/过滤后才删云端 COS 副本；遇 SeenUnread 绝不删未执行指令。"""
         kept = boot_backlog(cmds, log, started)
         kept_ids = {id(b) for b in kept}
         ran = 0
         for body in cmds:
+            done_safe = False
             try:
                 if id(body) in kept_ids:
                     if self.dispatch_one(body, on_cmd, err_msg="开机积压的手机指令执行没成功，通道继续运行"):
                         ran += 1
                 else:
                     self.mark_seen(body)
+                done_safe = True
+            except SeenUnread as exc:
+                log.debug("处理开机积压手机指令时拿不到已处理名单：%s", exc)
+                log.warning("处理开机积压手机指令时拿不到已处理名单，保留云端指令留待下次补收", exc_info=True)
+                break
             finally:
-                # 删 COS 对象必须在 _cmd_lock 之外进行，绝不让慢删除挡住实时指令
-                self.ack_cos_cmd(body)
-                meta = (body or {}).get("_meta") or {}
-                if not meta.get("cos_key"):
-                    ck = cos_cmd_key(meta.get("sent"), str(meta.get("cmd_id") or ""))
-                    if ck:
-                        self._schedule_cos_cleanup(ck)
+                if done_safe:
+                    # 删 COS 对象必须在 _cmd_lock 之外进行，且仅在确认已认领或过滤后才清理
+                    self.ack_cos_cmd(body)
+                    meta = (body or {}).get("_meta") or {}
+                    if not meta.get("cos_key"):
+                        ck = cos_cmd_key(meta.get("sent"), str(meta.get("cmd_id") or ""))
+                        if ck:
+                            self._schedule_cos_cleanup(ck)
         return ran
 
-    def _cos_cleanup_loop(self, q: "queue.Queue[str]") -> None:
-        """单个后台清理线程：把在线经 ntfy 已执行指令的 COS 副本逐一 DELETE，防止堆积与 SEEN_KEEP 溢出重放。"""
-        while not self._cleanup_stop.is_set():
+    def _cos_cleanup_loop(self, q: "queue.Queue[str | None]") -> None:
+        """单个后台清理线程：把在线经 ntfy 已执行指令的 COS 副本逐一 DELETE，防止堆积与 SEEN_KEEP 溢出重放。
+
+        阻塞等下一条，不定时醒；close() 塞一个 None 叫醒它。停了以后剩下的键不再删（下次开机 COS 补收照样清），
+        清到队列空或拿到 None 就退出。
+        """
+        while True:
+            cos_key = q.get()
             try:
-                cos_key = q.get(timeout=0.5)
-            except queue.Empty:
-                continue
-            try:
-                if self.cmd_cos is not None:
+                if cos_key is not None and not self._cleanup_stop.is_set() and self.cmd_cos is not None:
                     derr = cos_delete(self.cmd_cos, cos_key, self.COS_TIMEOUT)
                     if derr:
                         log.debug("在线异步清理 COS 指令副本 %s 未成功（%s），下次巡检再清", cos_key, derr)
             except Exception:
                 log.debug("在线异步清理 COS 指令副本出错", exc_info=True)
             finally:
-                with self._cleanup_lock:
-                    self._cleanup_pending.discard(cos_key)
+                if cos_key is not None:
+                    with self._cleanup_cond:
+                        self._cleanup_pending.discard(cos_key)
+                        if not self._cleanup_pending:
+                            self._cleanup_cond.notify_all()
                 q.task_done()
+            if self._cleanup_stop.is_set() and (cos_key is None or q.empty()):
+                return
 
     def _schedule_cos_cleanup(self, cos_key: str) -> None:
         """非阻塞投递一条待删 COS 指令键到单线程后台清理队列（404 视为已删，若尚未写完则由 60s 巡检兜底清掉）。"""
         key = str(cos_key or "").strip()
         if not key or self.cmd_cos is None or self._cleanup_stop.is_set():
             return
-        with self._cleanup_lock:
+        with self._cleanup_cond:
             if key in self._cleanup_pending:
                 return
             if self._cleanup_q is None:
@@ -608,15 +625,15 @@ class Mailbox:
                 log.debug("COS 副本清理队列已满，%s 留待下轮在线巡检清理", key)
 
     def flush_cos_cleanup(self, timeout: float = 5.0) -> bool:
-        """等待当前排队的 COS 副本异步删除全部完成（供测试与优雅退出使用）。"""
+        """等待当前排队的 COS 副本异步删除全部完成（事件通知等待，零忙轮询）。"""
         deadline = time.monotonic() + max(0.0, timeout)
-        while time.monotonic() < deadline:
-            with self._cleanup_lock:
-                if not self._cleanup_pending:
-                    return True
-            time.sleep(0.005)
-        with self._cleanup_lock:
-            return not self._cleanup_pending
+        with self._cleanup_cond:
+            while self._cleanup_pending:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return False
+                self._cleanup_cond.wait(timeout=left)
+            return True
 
     def ack_cos_cmd(self, body: dict) -> bool:
         """执行完一条来自 COS `cmd/*` 的指令后立即删除对应云端对象，防止下次开机再下载。"""
@@ -652,7 +669,7 @@ class Mailbox:
                 self.cos_cmd_error = err
                 if self._cos_cmd_down is None:
                     self._cos_cmd_down = time.time()
-                    log.debug("从腾讯云 COS 补收离线指令失败：%s", err)
+                    log.debug("从腾讯云补收离线指令没成功：%s", err)
                     log.warning("从腾讯云补收离线指令没成功，稍后再试")
                 else:
                     log.info("从腾讯云 COS 补收离线指令仍未成功（%s）", err)
@@ -711,7 +728,7 @@ class Mailbox:
                 self.cos_cmd_error = err
                 if self._cos_cmd_down is None:
                     self._cos_cmd_down = time.time()
-                    log.debug("从腾讯云 COS 补收离线指令失败：%s", err)
+                    log.debug("从腾讯云补收离线指令没成功：%s", err)
                     log.warning("从腾讯云补收离线指令没成功，稍后再试")
                 else:
                     log.info("从腾讯云 COS 补收离线指令仍未成功（%s）", err)
@@ -722,6 +739,7 @@ class Mailbox:
                 self._cos_cmd_down = None
             ran = 0
             for body in cmds:
+                done_safe = False
                 try:
                     if self.dispatch_one(
                         body,
@@ -730,8 +748,14 @@ class Mailbox:
                         err_msg="云端补收的手机指令执行没成功，通道继续运行",
                     ):
                         ran += 1
+                    done_safe = True
+                except SeenUnread as exc:
+                    log.debug("云端补收手机指令时拿不到已处理名单：%s", exc)
+                    log.warning("云端补收手机指令时拿不到已处理名单，保留云端指令留待下次补收", exc_info=True)
+                    break
                 finally:
-                    self.ack_cos_cmd(body)
+                    if done_safe:
+                        self.ack_cos_cmd(body)
             return ran
         finally:
             self._cos_sweep_lock.release()
@@ -871,18 +895,29 @@ class Mailbox:
             if fresh:
                 self._seen = list(dict.fromkeys([*self._seen, *fresh]))[-SEEN_KEEP:]
                 self._save_seen()
-            if newest is not None:
-                self._mark = newest if self._mark is None else max(self._mark, newest)
-            elif self._mark is None:
-                self._mark = started - 300
-            self._save_mark(force=True, upto=max(self._mark, started - 300))
+            with self._mark_lock:
+                if newest is not None:
+                    self._mark = newest if self._mark is None else max(self._mark, newest)
+                elif self._mark is None:
+                    self._mark = started - 300
+                upto = max(self._mark, started - 300)
+            self._save_mark(force=True, upto=upto)
         return out
 
     # ---------- 长连接监听（在线 60s 安全兜底巡检 COS；断流/429/42908 时 30s→60s→120s 退避补收 COS） ----------
 
     def close(self) -> None:
         """立刻切断阻塞中的长连接并停止后台清理线程，保证 Windows 服务停止不卡死在 STOP_PENDING。"""
+        self._stop_ev.set()
         self._cleanup_stop.set()
+        with self._cleanup_cond:
+            self._cleanup_cond.notify_all()
+            cleanup_q = self._cleanup_q
+        if cleanup_q is not None:
+            try:
+                cleanup_q.put_nowait(None)      # 叫醒阻塞在 get() 上的清理线程
+            except queue.Full:
+                pass                            # 它正忙着；停了以后清到队列空就自己退出
         r, self._resp = self._resp, None
         self._save_mark(force=True)
         if r is not None:
@@ -906,11 +941,13 @@ class Mailbox:
         """重连时的 since 起点：从上次读到的时刻回退 30 秒重叠补漏（由去重表防重跑），最多回溯 12 小时。
         若开机积压正在后台线程并行补收且尚未写入水位，则从本进程开机时刻起订阅，防止关机期间的仅实时指令绕过 boot_backlog。
         """
-        if self._mark is None:
+        with self._mark_lock:
+            mark = self._mark
+        if mark is None:
             return str(self._booted) if self._boot_async else "10m"
-        return str(max(int(self._mark) - 30, int(time.time()) - 12 * 3600))
+        return str(max(int(mark) - 30, int(time.time()) - 12 * 3600))
 
-    OUTAGE_SEC = 600
+    OUTAGE_SEC = 0
 
     def _late_backlog(self, on_cmd, on_backlog) -> None:
         """开机读手机信箱失败、连上长连接后补读：开机读失败属于真实通道异常，保持 warning 直推企微群。"""
@@ -985,7 +1022,8 @@ class Mailbox:
         真网下两者同步；测试灌入带递增服务端时间戳的 keepalive 流时也能按虚拟时间触发巡检。
         """
         now = time.time()
-        mark = self._mark
+        with self._mark_lock:
+            mark = self._mark
         if isinstance(mark, int) and mark > now:
             return float(mark)
         return now
@@ -1036,7 +1074,8 @@ class Mailbox:
         if not isinstance(env, dict):
             return
         if isinstance(env.get("time"), int):
-            self._mark = env["time"]
+            with self._mark_lock:
+                self._mark = env["time"]
             self._save_mark()
         if env.get("event") != "message":
             return
@@ -1055,11 +1094,18 @@ class Mailbox:
             return
         dedup_id = cmd_dedup_id(msg, env)
         cos_key = cos_cmd_key(msg.get("ts"), str(msg.get("cmd_id") or ""))
+        stamped = None
+        claimed = False
         with self._cmd_lock:
             self._ensure_seen()
             if not (dedup_id and dedup_id in self._seen):
                 stamped = stamp(msg, env, "live")
-                self.dispatch_one(stamped, on_cmd, err_msg="手机指令执行没成功，通道继续运行")
+                claimed = self._claim_locked(stamped)
+        if claimed and stamped is not None:
+            try:
+                on_cmd(stamped)
+            except Exception:
+                log.exception("手机指令执行没成功，通道继续运行")
         if cos_key:
             self._schedule_cos_cleanup(cos_key)
 
@@ -1179,18 +1225,31 @@ class Mailbox:
                         if cos_next_at is None:
                             cos_step = 0
                             cos_next_at = now + COS_FALLBACK_BACKOFF[0]
-                    if not warned and now - down_since >= self.OUTAGE_SEC:
+                    if not warned and ((not idle and now - down_since >= self.OUTAGE_SEC) or (idle and self.OUTAGE_SEC > 0 and now - down_since >= self.OUTAGE_SEC)):
                         warned = True
-                        log.warning("手机通道连不上 ntfy 已经 %.0f 分钟（%s）：这段时间手机发的指令到不了机器，"
-                                    "页面也等不到应答%s；连上后自动补收这段时间的指令",
-                                    (now - down_since) / 60, why,
-                                    "，开机前手机上按的指令也还没读到" if self.backlog_missed else "")
+                        # The first line is what the group reads (plain words); the raw reason
+                        # goes on the next line, as in _connected.
+                        log.warning("手机通道连不上手机信箱：这段时间手机发的指令到不了机器，"
+                                    "页面也等不到应答%s；连上后自动补收这段时间的指令\n断开原因：%s",
+                                    "，开机前手机上按的指令也还没读到" if self.backlog_missed else "",
+                                    why)
                     else:
                         log.info("手机通道断了（%s），%d 秒后重连", why, delay)
-                for _ in range(delay):
-                    if stop():
-                        return
-                    self._sleep(1)
+                remaining = float(delay)
+                while remaining > 0 and not stop():
+                    step = remaining
+                    if self.cmd_cos is not None and cos_next_at is not None:
+                        until_cos = cos_next_at - time.time()
+                        if until_cos <= 0:
+                            cos_next_at, cos_step = self._tick_cos_fallback(on_cmd, cos_next_at, cos_step)
+                            continue
+                        step = min(step, until_cos)
+                    if self._sleep is not _REAL_SLEEP:
+                        self._sleep(step)
+                    else:
+                        if self._stop_ev.wait(timeout=step):
+                            return
+                    remaining -= step
                     if self.cmd_cos is not None and cos_next_at is not None:
                         cos_next_at, cos_step = self._tick_cos_fallback(on_cmd, cos_next_at, cos_step)
                 delay = min(delay * 2, 60)
@@ -1241,7 +1300,8 @@ def boot_backlog(cmds: list[dict], log, started: float | None = None) -> list[di
         action = str((body or {}).get("action") or "")
         if action in LIVE_ONLY_ACTIONS and _before(body, started):
             if action == "estop":
-                log.warning("信箱里有一条关机期间按的「%s」，开机不执行（当时和现在都没有在跑的东西）", action)
+                log.warning("信箱里有一条关机期间按的「%s」，开机不执行（当时和现在都没有在跑的东西）",
+                            texts.action_name(action))
             else:
                 log.info("信箱里有一条关机期间按的仅实时指令「%s」，开机不重放", action)
             continue
@@ -1277,17 +1337,6 @@ def _phone_stamp_sent(body: dict, sent, meta: dict | None) -> None:
         body["sent"] = when
 
 
-def _monthcard_stamp_at(body: dict, sent, meta: dict | None) -> None:
-    """旧版 App 未带 `at` 的月卡指令按发出时刻补全，避免排队后错算购买日期。"""
-    from datetime import timezone  # noqa: PLC0415
-    ntime = (meta or {}).get("ntfy_time")
-    when = ntime if isinstance(ntime, int) else sent
-    if isinstance(when, int):
-        when = datetime.fromtimestamp(when, tz=timezone.utc)
-    if isinstance(when, datetime):
-        body["at"] = when.isoformat()
-
-
 def _push_farm_trouble(notifier, log) -> None:
     """手动停刷声骸收尾出错时补发与到点同款的群告警。"""
     from ark_relay.features import echofarm  # noqa: PLC0415
@@ -1304,8 +1353,6 @@ def _phone_execute(apply_command, notifier, log, push_state, receipt,
     from ark_relay.core import engine as _engine_mod  # noqa: PLC0415
     if action == "echo_farm":
         _phone_stamp_sent(body, sent, meta)
-    if action == "monthcard" and body.get("at") is None:
-        _monthcard_stamp_at(body, sent, meta)
     ok, msg = apply_command(body)
     if ok and action == "alarm_hold" and body.get("off") and wake is not None:
         wake()
@@ -1323,7 +1370,10 @@ def _phone_execute(apply_command, notifier, log, push_state, receipt,
     except Exception:
         log.exception("手机指令回执没记下")
     if notify or not ok:
-        notifier.send(texts.CONFIG_CHANGED if ok else texts.CONFIG_FAILED, msg, alert=not ok)
+        errs = notifier.send(texts.CONFIG_CHANGED if ok else texts.CONFIG_FAILED, msg, alert=not ok)
+        if errs:
+            log.debug("手机指令结果推送失败（%s）：%s", action, "；".join(str(e) for e in errs))
+            log.error("手机指令结果推送失败")
     push_state("改完配置")
 
 
@@ -1384,7 +1434,11 @@ def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, w
             while True:
                 if engine.scripts_running():
                     break
-                item = queue.pop()
+                try:
+                    item = queue.pop()
+                except (OSError, ValueError):
+                    log.error("读取手机指令排队文件失败，停止排空以免丢失排队指令", exc_info=True)
+                    break
                 if item is None:
                     break
                 body = dict(item["body"])
@@ -1399,15 +1453,17 @@ def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, w
                     span = _expired_span_label(action, meta)
                     msg = (f"「{texts.action_name(action)}」等这一趟跑完时已过了 {span}，"
                            "过期没执行；需要就重新发一次")
-                    log.warning("📱 排队的手机指令 %s 过期没执行（id %s）",
-                                action, meta.get("cmd_id") or meta.get("ntfy_id") or "?")
+                    log.warning("📱 排队的手机指令「%s」过期没执行\n指令编号：%s",
+                                texts.action_name(action), meta.get("cmd_id") or meta.get("ntfy_id") or "?")
                     _phone_answer(_receipt, log, push_state, action, sent, False, msg, target=receipt_target(body))
                     n += 1
                     continue
+                try:
+                    qts = datetime.fromtimestamp(int(item.get("queued") or 0), tz=SERVER_TZ).strftime("%H:%M:%S")
+                except (TypeError, ValueError, OverflowError, OSError):
+                    qts = "?"
                 log.info("📱 脚本已停，执行排队的手机指令 %s（id %s，%s 排进来）",
-                         action, meta.get("cmd_id") or meta.get("ntfy_id") or "?",
-                         datetime.fromtimestamp(int(item.get("queued") or 0), tz=SERVER_TZ)
-                         .strftime("%H:%M:%S"))
+                         action, meta.get("cmd_id") or meta.get("ntfy_id") or "?", qts)
                 _execute(body, action, sent, notify=False, meta=meta, via="drained",
                          queued_at=item.get("queued"))
                 n += 1
@@ -1428,6 +1484,7 @@ def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, w
             answered = getattr(push_state, "answered", None)
             if answered is not None and answered(meta.get("ntfy_time")):
                 return
+            import boot_stages  # noqa: PLC0415
             boot_stages.ensure_automas()
             push_state("手机请求")
             return
@@ -1443,7 +1500,10 @@ def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, w
                 receipt(ok, msg)
             except Exception:
                 log.exception("红按钮回执没记下")
-            notifier.send(texts.ESTOP if ok else texts.ESTOP_FAILED, msg, alert=not ok)
+            errs = notifier.send(texts.ESTOP if ok else texts.ESTOP_FAILED, msg, alert=not ok)
+            if errs:
+                log.debug("红按钮结果推送失败：%s", "；".join(str(e) for e in errs))
+                log.error("红按钮结果推送失败")
             push_state("红按钮")
             return
         if action not in ("skip_shutdown", "debug_mode", "alarm_hold", "echo_farm_stop", "echo_farm_until",
@@ -1561,6 +1621,7 @@ def state_payload(cfg, state_dir: Path) -> dict:
         maa = snapshot.maa_from_files(getattr(cfg, "automas_dir", None))
         out["config"] = {"MAA": {k: v for k, v in maa.items() if k in keep}}
     except Exception as exc:  # noqa: BLE001
+        log.warning("手机状态里明日方舟配置读不到", exc_info=True)
         out["config"] = {"_错误": f"{type(exc).__name__}: {exc}"}
     try:
         out["queues"] = plan.queue_rows(getattr(cfg, "automas_dir", None))
@@ -1568,19 +1629,30 @@ def state_payload(cfg, state_dir: Path) -> dict:
         log.warning("班次名单读不到", exc_info=True)
         out["queues"] = [{"_错误": f"{type(exc).__name__}: {exc}"}]
     try:
-        from ark_relay.features import annihilation, annihilation as garden, weeklyboss  # noqa: PLC0415
+        from ark_relay.features import annihilation, annihilation as garden, echofarm, weeklyboss  # noqa: PLC0415
         automas = getattr(cfg, "automas_dir", None)
         wb = weeklyboss.WeeklyBossGate(state_dir, automas).settings()
+        farm_cur = echofarm.current(state_dir)
+        farm_out = (
+            {
+                "名字": farm_cur.get("name"),
+                "到": farm_cur.get("until"),
+                "从": farm_cur.get("started"),
+                **({
+                    "目标词条": farm_cur.get("target_stat"),
+                    "目标套装": farm_cur.get("target_set") or "",
+                    "目标数": farm_cur.get("target_count"),
+                    "已出": farm_cur.get("已出", 0),
+                    "总捡": farm_cur.get("总捡", 0),
+                    "未读出": farm_cur.get("未读出", 0),
+                    "参考剩余分钟": farm_cur.get("参考剩余分钟"),
+                } if farm_cur.get("target_count") else {}),
+            }
+            if farm_cur else {}
+        )
         out["relay"] = {
             "调试模式": modes.debug_until(state_dir) if modes.debug_active(state_dir) else "",
-            "刷声骸": (lambda r: {"名字": r.get("name"), "到": r.get("until"), "从": r.get("started"),
-                                  **({"目标词条": r.get("target_stat"), "目标套装": r.get("target_set") or "",
-                                      "目标数": r.get("target_count"),
-                                      "已出": r.get("已出", 0), "总捡": r.get("总捡", 0),
-                                      "未读出": r.get("未读出", 0),
-                                      "参考剩余分钟": r.get("参考剩余分钟")} if r.get("target_count") else {})}
-                       if r else {})(
-                __import__("ark_relay.features.echofarm", fromlist=["x"]).current(state_dir)),
+            "刷声骸": farm_out,
             "下次别关机": modes.skip_armed(state_dir),
             "今天跳过": modes.skipped_today(state_dir) or "",
             "今天跳过队列": modes.skipped_today_all(state_dir),
@@ -1604,6 +1676,7 @@ def state_payload(cfg, state_dir: Path) -> dict:
     try:
         out["options"] = _options(cfg)
     except Exception:  # noqa: BLE001
+        log.warning("手机状态里配置项中文名整理失败", exc_info=True)
         out["options"] = {}
     try:
         from ark_relay.core import mastercfg  # noqa: PLC0415
@@ -1649,4 +1722,4 @@ def clear_stop_pushed(state_dir) -> None:
     try:
         (Path(state_dir) / STOP_PUSHED_FILE).unlink(missing_ok=True)
     except OSError:
-        log.info("上次停止前那份的记号删不掉，这次关机时看门服务可能不补发", exc_info=True)
+        log.warning("上次停止前那份的记号删不掉，这次关机时看门服务可能不补发", exc_info=True)

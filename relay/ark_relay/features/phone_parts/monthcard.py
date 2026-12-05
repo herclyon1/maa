@@ -60,13 +60,25 @@ def _load(state_dir, *, strict: bool = False) -> dict:
                 raise ValueError("monthcard.json root is not a JSON object")
             return data
         except ValueError:
-            # 文件内容损坏时把坏文件另存为 .bad，避免下次登记直接覆盖掉历史记录。
+            # 文件内容损坏时把坏文件另存为 .bad，strict 模式下绝不返回空字典以免覆写清库。
             bad = Path(state_dir) / (FILE + ".bad")
+            saved_bad = False
+            bad_err = ""
             try:
                 atomic_write_bytes(bad, raw)
-            except OSError:
-                pass
-            _log_monthcard.error("月卡记录 monthcard.json 内容损坏，按空的记\n旧内容另存为 %s", bad, exc_info=True)
+                saved_bad = True
+            except OSError as bexc:
+                bad_err = str(bexc) or type(bexc).__name__
+            if saved_bad:
+                _log_monthcard.debug("月卡记录文件已另存为 %s", bad)
+                _log_monthcard.error("月卡记录文件内容损坏，旧内容已另存备份%s",
+                                     "（本次拒绝覆写）" if strict else "，本次按空展示", exc_info=True)
+            else:
+                _log_monthcard.debug("月卡记录另存备份失败：%s", bad_err)
+                _log_monthcard.error("月卡记录文件内容损坏且另存备份失败%s",
+                                     "，本次拒绝覆写" if strict else "，本次按空展示", exc_info=True)
+            if strict:
+                raise
             return {}
 
 
@@ -160,8 +172,10 @@ def apply(state_dir, cmd: dict, today: "date | None" = None) -> tuple[bool, str]
         try:
             data = _load(state_dir, strict=True)
         except OSError:
-            _log_monthcard.warning("月卡记录 monthcard.json 暂时读不到，本次登记没写进去", exc_info=True)
-            return False, "月卡：记录文件 monthcard.json 暂时读不到，这次没改动"
+            _log_monthcard.warning("月卡记录文件暂时读不到，本次登记没写进去", exc_info=True)
+            return False, "月卡：记录文件暂时读不到，这次没改动"
+        except ValueError:
+            return False, "月卡：记录文件内容损坏，已拒绝覆写以免清空旧登记"
         raw_rec = data.get(game)
         rec = dict(raw_rec) if isinstance(raw_rec, dict) else {}
         stored = _when(rec.get("set"))
@@ -247,8 +261,8 @@ def mark_sent(state_dir, today: "date | None" = None) -> None:
     with _MONTHCARD_LOCK:
         try:
             data = _load(state_dir, strict=True)
-        except OSError:
-            _log_monthcard.warning("月卡记录 monthcard.json 暂时读不到，本次不记已提醒以免盖掉登记", exc_info=True)
+        except (OSError, ValueError):
+            _log_monthcard.warning("月卡记录文件暂时读不到或内容损坏，本次不记已提醒以免盖掉登记", exc_info=True)
             return
         data["_notified"] = (today or _today()).isoformat()
         try:
@@ -296,7 +310,8 @@ def _item_keys(item: dict) -> list[str]:
 def item_sent(item: dict) -> "int | None":
     """排队项最新一次按键的发出时间戳，供最终回执一次应答所有重复按键（D207）。"""
     meta = (item.get("body") or {}).get("_meta") or {}
-    times = [t for t in (meta.get("sent"), item.get("resent")) if isinstance(t, int)]
+    times = [t for t in (meta.get("sent"), item.get("resent"))
+             if isinstance(t, int) and not isinstance(t, bool)]
     return max(times) if times else None
 
 
@@ -321,14 +336,26 @@ class CmdQueue:
                     continue
                 if strict:
                     raise
-                log.warning("手机指令排队文件读不出来，按空的处理：%s", self.path, exc_info=True)
+                log.warning("手机指令排队文件读不出来，按空的处理\n文件：%s", self.path, exc_info=True)
                 return {"items": [], "done": []}
         try:
             data = json.loads(text)
+            if not isinstance(data, dict):
+                raise ValueError("phone-queue root is not a JSON object")
         except ValueError:
-            log.warning("手机指令排队文件读不出来，按空的处理：%s", self.path, exc_info=True)
-            return {"items": [], "done": []}
-        if not isinstance(data, dict):
+            bad = self.path.with_name(self.path.name + ".bad")
+            saved_bad = False
+            try:
+                atomic_write_text(bad, text)
+                saved_bad = True
+            except OSError:
+                saved_bad = False
+            note = "旧内容已另存备份" if saved_bad else "旧内容另存备份也失败"
+            log.debug("手机指令排队文件 %s 内容损坏（备份：%s）", self.path, bad if saved_bad else "失败")
+            if strict:
+                log.error("手机指令排队文件内容损坏（%s），拒绝覆写清空队列", note, exc_info=True)
+                raise
+            log.warning("手机指令排队文件内容损坏（%s），本次按空查看", note, exc_info=True)
             return {"items": [], "done": []}
         items = [i for i in data.get("items") or [] if isinstance(i, dict) and isinstance(i.get("body"), dict)]
         done = [str(d) for d in data.get("done") or []]
@@ -396,6 +423,6 @@ def cmd_expired(item: dict, now: "float | None" = None) -> bool:
     sent = item_sent(item)
     if sent is None:
         sent = item.get("queued")
-    if not isinstance(sent, (int, float)):
+    if isinstance(sent, bool) or not isinstance(sent, (int, float)):
         return False
     return (now if now is not None else time.time()) - sent > limit

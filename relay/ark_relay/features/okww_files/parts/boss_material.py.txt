@@ -74,8 +74,10 @@ def _boss_material(task):
             task.log_info(f"{BOSS_LINE}F2 指南没打开（{exc!r}），回主界面再试（第 {retries} 次）")
             try:
                 task.ensure_main(time_out=180)
-            except Exception:  # noqa: BLE001
-                pass
+            except TaskDisabledException:
+                raise
+            except Exception as em:  # noqa: BLE001
+                task.log_info(f"{BOSS_LINE}回主界面失败（{em!r}），继续下一轮重试")
             continue
         # 在左侧栏定位「培养目标」真实文字框点击，避免目标练满消失后盲点固定坐标点进模拟领域。
         entry, menu_seen = None, 0
@@ -117,8 +119,10 @@ def _boss_material(task):
             task.log_info(f"{BOSS_LINE}培养目标页没出来，回主界面再试（第 {retries} 次）")
             try:
                 task.ensure_main(time_out=180)
-            except Exception:  # noqa: BLE001
-                pass
+            except TaskDisabledException:
+                raise
+            except Exception as em:  # noqa: BLE001
+                task.log_info(f"{BOSS_LINE}回主界面失败（{em!r}），继续下一轮重试")
             continue
         if want["target"] not in text:
             _shot(task, "boss_material_target")
@@ -176,10 +180,14 @@ def _boss_material(task):
             task.log_info(f"{BOSS_LINE}这一圈没打成（{exc!r}），回塔回血后从培养目标页重进（第 {retries} 次）")
             try:
                 task.ensure_main(time_out=180)
-            except Exception:  # noqa: BLE001
-                pass
+            except TaskDisabledException:
+                raise
+            except Exception as em:  # noqa: BLE001
+                task.log_info(f"{BOSS_LINE}回主界面失败（{em!r}），继续尝试回塔回血")
             try:
                 task.teleport_to_heal()
+            except TaskDisabledException:
+                raise
             except Exception as heal:  # noqa: BLE001
                 task.log_info(f"{BOSS_LINE}回塔回血没成（{heal!r}），照样重进")
             continue

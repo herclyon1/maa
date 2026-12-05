@@ -38,7 +38,7 @@ import relay_code
 API = "http://127.0.0.1:36163"
 # 游戏进程留给 AUTO-MAS/脚本自己关；这里只认「脚本在不在跑」
 SCRIPT_EXES = ("MAA.exe", "MaaEnd.exe")
-GAME_EXES = ("dnplayer.exe", "Client-Win64-Shipping.exe", "Endfield.exe")
+GAME_EXES = ("dnplayer.exe", "Client-Win64-Shipping.exe", "Endfield.exe", "Wuthering Waves.exe")
 OKWW_PY_HOSTS = ("pythonw.exe", "python.exe")
 OKWW_CMD_SUB = "\\ok-ww\\"
 TZ_BJ = timezone(timedelta(hours=8))
@@ -329,14 +329,23 @@ def running():
     return busy, games
 
 
+def _table(path: str, what: str):
+    """{name: id} from an AUTO-MAS list endpoint; None (said why) when the answer is not a list.
+    post() turns an HTTP error into {"HTTP": code, ...}: indexing ["data"] crashed on it (KeyError)."""
+    r = post(path)
+    data = r.get("data") if isinstance(r, dict) else None
+    if not isinstance(data, dict):
+        print(f"❌ 问不到 AUTO-MAS 的{what}表（{path} 回的是：{str(r)[:160]}）")
+        return None
+    return {(v.get("Info") or {}).get("Name", ""): k for k, v in data.items() if isinstance(v, dict)}
+
+
 def ids():
-    sc = post("/api/scripts/get")["data"]
-    return {(v.get("Info") or {}).get("Name", ""): sid for sid, v in sc.items()}
+    return _table("/api/scripts/get", "脚本")
 
 
 def qids():
-    qs = post("/api/queue/get")["data"]
-    return {(q.get("Info") or {}).get("Name", ""): qid for qid, q in qs.items()}
+    return _table("/api/queue/get", "队列")
 
 
 def _proc_start_times() -> list[str]:
@@ -507,8 +516,8 @@ def _status_details(busy, games, *, now_epoch: float | None = None, today_str: s
             starts = _proc_start_times()
             if starts:
                 print("进程启动:", "；".join(starts))
-        except (OSError, ValueError, RuntimeError):
-            pass
+        except (OSError, ValueError, RuntimeError) as e:
+            print(f"进程启动: 查询出错（{type(e).__name__}: {e}）")
     try:
         live = live_tasks(timeout=3, quiet=True)
         if live is None:
@@ -517,16 +526,16 @@ def _status_details(busy, games, *, now_epoch: float | None = None, today_str: s
             print("AUTO-MAS 在跑:", "；".join(f"{lbl}({tid[:8]})" for tid, lbl in live))
         else:
             print("AUTO-MAS 在跑: 无")
-    except (OSError, ValueError, urllib.error.URLError):
-        pass
+    except (OSError, ValueError, urllib.error.URLError) as e:
+        print(f"AUTO-MAS 在跑: 查询出错（{type(e).__name__}: {e}）")
     try:
         hist = _recent_history_today(limit=3, today_str=today_str)
         if hist:
             print("今日最近记录:")
             for row in hist:
                 print(" ", row)
-    except (OSError, ValueError, sqlite3.Error):
-        pass
+    except (OSError, ValueError, sqlite3.Error) as e:
+        print(f"今日最近记录: 查询出错（{type(e).__name__}: {e}）")
     try:
         mt, lines = _tail_ts_lines(RELAY_LOG, limit=5, skip_re=_HEARTBEAT_RE)
         if mt is not None:
@@ -536,8 +545,8 @@ def _status_details(busy, games, *, now_epoch: float | None = None, today_str: s
                     print(" ", ln)
             else:
                 print("  (最近 64KB 无非心跳记录)")
-    except (OSError, ValueError):
-        pass
+    except (OSError, ValueError) as e:
+        print(f"relay.log: 读不了 {RELAY_LOG}（{type(e).__name__}: {e}）")
     now_ts = now_epoch if now_epoch is not None else time.time()
     busy_set = set(busy or ())
     for script_name, label, log_path in SCRIPT_LOGS:
@@ -554,16 +563,18 @@ def _status_details(busy, games, *, now_epoch: float | None = None, today_str: s
                 print(f"{script_name}/{label}（写入 {mt}，{tag}）:")
                 for ln in lines:
                     print(" ", ln)
-        except (OSError, ValueError):
-            continue
+        except (OSError, ValueError) as e:
+            print(f"{script_name}/{label}: 读不了日志 {log_path}（{type(e).__name__}: {e}）")
 
 
 def status(detail: bool = False):
+    """What runs: the scripts, and the games too - a game left open is not idle (a dispatch on top
+    of it is two games online). Returns busy + games."""
     busy, games = running()
     print("脚本在跑:", busy or "无", "｜游戏在跑:", games or "无")
     if detail:
         _status_details(busy, games)
-    return busy
+    return busy + games
 
 
 def live_tasks(timeout: int = 10, quiet: bool = False):
@@ -582,14 +593,11 @@ def live_tasks(timeout: int = 10, quiet: bool = False):
         return None
     out = []
     for t in d.get("tasks") or []:
-        if "task_info" in t:
-            items = t.get("task_info") or []
-        else:
-            scripts = (t.get("task") or {}).get("scripts") or {}
-            data = scripts.get("data") or {}
-            order = [r.get("uid") for r in (scripts.get("order") or []) if isinstance(r, dict)]
-            uids = [u for u in order if u in data] + [u for u in data if u not in order]
-            items = [(data[u] or {}).get("info") or {} for u in uids if isinstance(data[u], dict)]
+        scripts = (t.get("task") or {}).get("scripts") or {}
+        data = scripts.get("data") or {}
+        order = [r.get("uid") for r in (scripts.get("order") or []) if isinstance(r, dict)]
+        uids = [u for u in order if u in data] + [u for u in data if u not in order]
+        items = [(data[u] or {}).get("info") or {} for u in uids if isinstance(data[u], dict)]
         names = [i.get("name", "") for i in items if isinstance(i, dict) and i.get("name")]
         out.append((t.get("taskId", ""), "、".join(names) or t.get("mode", "?")))
     return out
@@ -609,18 +617,91 @@ def _api_stop():
     return True
 
 
+# Longest stop_all waits for processes to exit after a stop (hard caps, not sleeps: the wait ends
+# the moment the last one is gone).
+STOP_WAIT_API_S = 12
+STOP_WAIT_S = 8
+
+
+def _target_pids(*, scripts_only: bool) -> "list[int] | None":
+    """PIDs of the scripts (and, unless scripts_only, the games) that stop_all stops; None when the
+    process table cannot be read."""
+    procs = _list_procs()
+    if procs is None:
+        return None
+    exes = {e.lower() for e in (SCRIPT_EXES if scripts_only else SCRIPT_EXES + GAME_EXES)}
+    return [pid for pid, name, cmd, _ct in procs
+            if name.lower() in exes or (name.lower() in OKWW_PY_HOSTS and _is_okww_cmdline(cmd))]
+
+
+def _ctypes_wait_gone(pids: "list[int]", timeout: float) -> bool:
+    """标准库 Win32 ctypes 兜底：对进程句柄 WaitForMultipleObjects（进程一退内核即刻通知），带硬超时。"""
+    if os.name != "nt":
+        return False
+    import ctypes  # noqa: PLC0415
+    from ctypes import wintypes  # noqa: PLC0415
+    k32 = ctypes.windll.kernel32
+    _bind_win32_proc_apis(k32)
+    k32.WaitForMultipleObjects.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE), wintypes.BOOL,
+                                           wintypes.DWORD]
+    k32.WaitForMultipleObjects.restype = wintypes.DWORD
+    handles = []
+    try:
+        for pid in pids:
+            h = k32.OpenProcess(0x00100000, False, int(pid))  # SYNCHRONIZE: 只为等它退出
+            if h:
+                handles.append(h)
+        deadline = time.monotonic() + timeout
+        for i in range(0, len(handles), 64):  # 一次最多等 64 个句柄
+            chunk = handles[i:i + 64]
+            left_ms = max(0, int((deadline - time.monotonic()) * 1000))
+            if k32.WaitForMultipleObjects(len(chunk), (wintypes.HANDLE * len(chunk))(*chunk), True,
+                                          left_ms) == 0x102:  # WAIT_TIMEOUT
+                return False
+        return True
+    finally:
+        for h in handles:
+            k32.CloseHandle(h)
+
+
+def _wait_gone(pids, timeout: float) -> bool:
+    """Wait until every one of `pids` has exited, at most `timeout` seconds; True when all are gone.
+
+    Ends the moment the last one exits (psutil waits on each process handle; the ctypes fallback is
+    WaitForMultipleObjects) - stop_all used to sleep a fixed 12 + 8 + 8 + 8 s whether or not anything
+    was still running."""
+    pids = [int(p) for p in (pids or ()) if int(p) > 0]
+    if not pids:
+        return True
+    try:
+        import psutil  # noqa: PLC0415
+    except ImportError:
+        return _ctypes_wait_gone(pids, timeout)
+    procs = []
+    for pid in pids:
+        try:
+            procs.append(psutil.Process(pid))
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
+            continue
+    if not procs:
+        return True
+    _gone, alive = psutil.wait_procs(procs, timeout=timeout)
+    return not alive
+
+
 def stop_all():
     # ① 全部经 API 停——AUTO-MAS 才不会视作异常去重试
     api_ok = _api_stop()
     if api_ok:
-        time.sleep(12)
+        # 等脚本进程真退出（最多 STOP_WAIT_API_S 秒，一退就往下走），再问 AUTO-MAS 还在不在跑
+        _wait_gone(_target_pids(scripts_only=True), STOP_WAIT_API_S)
         again = live_tasks()
         if again is None:
             api_ok = False
         elif again:
-            print("  ⚠️ API 停了 12 秒后 AUTO-MAS 还说在跑，再停一次")
+            print("  ⚠️ API 停了、脚本也等过了，AUTO-MAS 还说在跑，再停一次")
             api_ok = _api_stop()
-            time.sleep(8)
+            _wait_gone(_target_pids(scripts_only=True), STOP_WAIT_S)
     # ② 还有残留才动刀。A game left open counts as residue: the relay's
     # _scripts_running() sees Endfield.exe and holds every retry and the
     # shutdown, so 「停干净」 with the game still up (2026-09-12 02:17) was a lie.
@@ -632,16 +713,17 @@ def stop_all():
               "整队重试（2026-09-01 那条连锁）。等 AUTO-MAS 接口能连上再 stop")
     elif busy or games:
         print("  残留:", busy + games, "→ 原生进程树终止")
+        doomed = _target_pids(scripts_only=False)
         for exe in SCRIPT_EXES + GAME_EXES:
             _kill_by_name(exe)
         _kill_pids([int(pid) for pid in okww_pids() if str(pid).isdigit()])
-        time.sleep(8)
+        _wait_gone(doomed, STOP_WAIT_S)
     # ③ 复查有没有被重新拉起——拉起就再停一轮，并且出声
     busy, games = running()
     if busy and api_ok:
         print("  ⚠️ 被 AUTO-MAS 重新拉起:", busy, "→ 再停一轮")
         _api_stop()
-        time.sleep(8)
+        _wait_gone(_target_pids(scripts_only=True), STOP_WAIT_S)
         busy, games = running()
     left = busy + games
     print("停干净:" if not left else "❌ 还没停干净:", left or "是")
@@ -682,7 +764,8 @@ def _now_iso():
     return datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
 
 
-# The relay's state folder: debug mode lives in its state.json (modes.debug_until).
+# The relay's state folder: debug mode lives in its state.db (modes.debug_until), read and written
+# only through the relay's own modes module below.
 STATE_DIR = os.path.dirname(TEST_WINDOWS)
 
 
@@ -715,14 +798,15 @@ def _debug_for_test():
         return False, "", f"{type(e).__name__}: {e}"
 
 
-def test_on(what, debug_set=""):
+def test_on(what, debug_set="") -> bool:
+    """Open a test window (True), or count this run into the one already open (False)."""
     w = _windows()
     if w and w[-1].get("until") is None:
         if debug_set:
             w[-1]["debug_set"] = debug_set
             _save_windows(w)
         print(f"  测试窗口已经开着（{w[-1]['since']} 起），这趟算在里面")
-        return
+        return False
     entry = {"since": _now_iso(), "until": None, "what": what}
     if debug_set:
         # This window turned debug mode on (the debug_until it wrote): test-off turns
@@ -731,6 +815,7 @@ def test_on(what, debug_set=""):
     w.append(entry)
     _save_windows(w)
     print(f"  测试窗口已开（{w[-1]['since']}）——这之后落盘的记录日报只记一句，不成行。跑完记得 run-one.sh test-off")
+    return True
 
 
 def test_off() -> int:
@@ -790,9 +875,12 @@ def start(name, test=False) -> int:
               "带病派发就是上午三个游戏同时在线的起点。")
         return 2
     table = ids()
+    if table is None:
+        return 4
     if name not in table:
         print(f"❌ 没有叫「{name}」的脚本。有：{'、'.join(table)}")
         return 3
+    opened = False
     if test:
         # Read the window file first: a corrupt one exits here (SystemExit 5). Read
         # after debug mode was switched on, it left debug on with no window holding
@@ -804,10 +892,17 @@ def start(name, test=False) -> int:
                   "关了的机器远程开不回来")
             return 6
         print(line)
-        test_on(name, debug_set)
+        opened = test_on(name, debug_set)
     r = post("/api/dispatch/start", start_body(script_id=table[name]))
     print(f"派发「{name}」:", _said(r))
-    return 0 if str(r.get("status", "")).lower() == "success" else 4
+    if str(r.get("status", "")).lower() == "success":
+        return 0
+    if opened:
+        # Nothing was dispatched: the window this call opened (and the debug mode it turned on)
+        # must not stay behind, holding the shutdown and keeping later real runs out of the report.
+        print("  派发没成，撤掉这次开的测试窗口和调试模式：")
+        test_off()
+    return 4
 
 
 def start_queue(name) -> int:
@@ -819,6 +914,8 @@ def start_queue(name) -> int:
         print(f"❌ 拒绝：{busy} 在跑。")
         return 2
     table = qids()
+    if table is None:
+        return 4
     if name not in table:
         print(f"❌ 没有叫「{name}」的队列。有：{'、'.join(table)}")
         return 3

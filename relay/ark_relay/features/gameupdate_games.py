@@ -62,11 +62,15 @@ def read_endfield_local_version(game: Path | None, launcher: Path | None = None)
         try:
             text = fp.read_text(encoding="utf-8", errors="replace")
         except OSError:
+            log.debug("游戏更新：读取终末地本地版本文件 %s 失败", fp, exc_info=True)
+            log.warning("游戏更新：读取终末地本地版本文件失败", exc_info=True)
             continue
         if fp.suffix.lower() == ".json":
             try:
                 obj = json.loads(text)
             except ValueError:
+                log.debug("游戏更新：解析终末地本地版本文件 %s 失败", fp, exc_info=True)
+                log.warning("游戏更新：解析终末地本地版本文件失败", exc_info=True)
                 continue
             if isinstance(obj, dict):
                 for key in ("version", "client_version", "game_version", "resVersion"):
@@ -185,17 +189,33 @@ def _launcher_note(desk, game: str, stage: str, scr, busy_words, ready_words,
 # ─────────────────────────── Endfield 终末地 ───────────────────────────
 
 def endfield_paths(maaend_dir: Path | None) -> tuple[Path | None, Path | None]:
-    """(game exe, launcher exe). The game path is read from MaaEnd's own config, not guessed."""
+    """(game exe, launcher exe). The game path is parsed as JSON from MaaEnd's own config, never guessed."""
     if not maaend_dir:
         return None, None
     cfg = Path(maaend_dir) / "config" / "mxu-MaaEnd.json"
     try:
-        m = re.search(r'"connectedProgramPath"\s*:\s*"([^"]+)"', cfg.read_text(encoding="utf-8"))
-    except OSError:
+        doc = json.loads(cfg.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return None, None
-    if not m:
+    except (OSError, ValueError):
+        log.warning("游戏更新：读取或解析 %s 获取终末地路径失败", cfg, exc_info=True)
         return None, None
-    game = Path(m.group(1).replace("\\\\", "\\"))
+    raw_path = ""
+    if isinstance(doc, dict):
+        for inst in doc.get("instances") or []:
+            if not isinstance(inst, dict):
+                continue
+            p = (inst.get("savedDevice") or {}).get("connectedProgramPath")
+            if isinstance(p, str) and p.strip():
+                raw_path = p.strip()
+                break
+        if not raw_path and isinstance(doc.get("savedDevice"), dict):
+            p = doc["savedDevice"].get("connectedProgramPath")
+            if isinstance(p, str) and p.strip():
+                raw_path = p.strip()
+    if not raw_path:
+        return None, None
+    game = Path(raw_path)
     # D:\endfield\Hypergryph Launcher\games\Endfield Game\Endfield.exe -> three
     # levels up is the launcher directory
     launcher = game.parents[2] / "Launcher.exe" if len(game.parents) >= 3 else None

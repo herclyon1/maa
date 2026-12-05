@@ -9,10 +9,10 @@ import json
 import urllib.request
 import logging
 from ark_relay.features import selfcheck as tape
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from ark_relay.core import config, texts, winproc
-from ark_relay.core.config import SERVER_TZ, atomic_write_text
+from ark_relay.core.config import SERVER_TZ, atomic_write_text, quarantine_corrupt_file
 
 # The address has exactly one source; see config.mas_base()
 def _mas_api() -> str:
@@ -129,30 +129,15 @@ def _estop_live_tasks() -> "list[tuple[str, str]] | None":
     return live
 
 
-def _estop_stop_by_config_ids() -> None:
-    """Post every script and queue id to /api/dispatch/stop."""
-    try:
-        ids = [sid for sid in _mas("/api/scripts/get")["data"]]
-        ids += [qid for qid in _mas("/api/queue/get")["data"]]
-        for tid in ids:
-            try:
-                _mas("/api/dispatch/stop", {"taskId": tid})
-            except Exception:  # noqa: BLE001
-                pass
-    except Exception as exc:  # noqa: BLE001
-        log.warning("红按钮：AUTO-MAS 接口停不了（%s），直接杀进程", exc)
-
-
 def _estop_stop_via_mas() -> list[str]:
     """Stop every unfinished AUTO-MAS task by its dispatch taskId. Returns the labels stopped.
 
-    Only the dispatch taskId stops a task; script and queue ids are accepted and
-    ignored (_estop_stop_by_config_ids).
+    Only the dispatch taskId stops a task; when runtime-snapshot cannot be read,
+    go straight to process termination instead of sending useless script/queue IDs.
     """
     live = _estop_live_tasks()
     if live is None:
-        log.warning("红按钮：读不到在跑的任务，退回按脚本和队列编号发停止（这条停不到正在跑的任务）")
-        _estop_stop_by_config_ids()
+        log.warning("红按钮：读不到在跑的任务，直接转强杀程序")
         return []
     stopped: list[str] = []
     for tid, label in live:
@@ -185,13 +170,15 @@ def _estop_kill() -> None:
         try:
             ok, why = winproc.terminate_by_name((exe,), tree=True, timeout=float(_ESTOP_KILL_TIMEOUT))
             if not ok:
-                log.info("红按钮：结束 %s 未完成（%s），继续停其余程序", exe, why)
+                log.debug("红按钮：结束 %s 未完成（%s）", exe, why)
+                log.warning("红按钮：结束「%s」未完成，继续停其余程序", _ESTOP_LABELS.get(exe, "相关程序"))
         except Exception as exc:  # noqa: BLE001
-            log.info("红按钮：结束 %s 未完成（%s），继续停其余程序", exe, exc)
+            log.debug("红按钮：结束 %s 出错（%s）", exe, exc)
+            log.warning("红按钮：结束「%s」失败，继续停其余程序", _ESTOP_LABELS.get(exe, "相关程序"), exc_info=True)
     try:
         _okww_quiesce()
     except Exception:
-        log.info("红按钮：收尾鸣潮脚本没完成，继续复查还在跑的程序", exc_info=True)
+        log.warning("红按钮：收尾鸣潮脚本没完成，继续复查还在跑的程序", exc_info=True)
 
 
 # When the red button was pressed. handle._handle reads it back so that the run
@@ -208,16 +195,26 @@ def _estop_windows_path(state_dir) -> Path:
     return Path(_env_path("ARK_STATE_DIR", "./ark-state")) / ESTOP_WINDOWS_FILE
 
 
+_UNCLOSED_WINDOW_MINUTES = 5
+
+
 def _estop_windows_raw(path: Path) -> list[dict]:
     try:
         got = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return []
     except ValueError:
-        # A torn file must not stop the next press from being recorded.
-        log.warning("红按钮时间记录 %s 读不懂，从空的重新记", path)
+        # 坏文件隔离备份后再返回空，避免无声吞错或覆盖原始证据。
+        quarantine_corrupt_file(path)
+        log.debug("红按钮时间记录 %s 读不懂", path)
+        log.warning("红按钮时间记录读不懂，已隔离并从空的重新记", exc_info=True)
         return []
-    return [w for w in got if isinstance(w, dict)] if isinstance(got, list) else []
+    if not isinstance(got, list):
+        quarantine_corrupt_file(path)
+        log.debug("红按钮时间记录 %s 格式不是列表", path)
+        log.warning("红按钮时间记录格式不是列表，已隔离并从空的重新记")
+        return []
+    return [w for w in got if isinstance(w, dict)]
 
 
 def _estop_window_mark(state_dir, start: str, end: "str | None" = None) -> None:
@@ -244,28 +241,41 @@ def _estop_window_mark(state_dir, start: str, end: "str | None" = None) -> None:
 def estop_windows(state_dir=None) -> "list[tuple[datetime, datetime]]":
     """Every recorded press as (start, end), SERVER_TZ-aware.
 
-    A press with no end (the relay died mid-stop, or the stop is still running)
-    is left out: when it ended is unknown, so which runs it cut short is too.
-    Such a run is 「原因不明」 - not booked as a manual stop, so its own ok stands."""
+    A press with no end (relay crashed mid-stop) is conservatively kept as
+    [start, start + 5min] with a WARNING so runs cut short by the red button
+    cannot be washed into ok=True.
+    """
     out = []
     try:
         rows = _estop_windows_raw(_estop_windows_path(state_dir))
     except Exception:
         log.exception("红按钮时间记录读不了")
         return []
+    unclosed = 0
     for w in rows:
-        if not w.get("end"):
-            continue
         try:
             start = datetime.fromisoformat(str(w["start"]))
-            end = datetime.fromisoformat(str(w["end"]))
         except (KeyError, TypeError, ValueError):
+            log.warning("红按钮时间记录里有一条开始时刻解析失败，已跳过")
             continue
         if start.tzinfo is None:
             start = start.replace(tzinfo=SERVER_TZ)
-        if end.tzinfo is None:
-            end = end.replace(tzinfo=SERVER_TZ)
+        if not w.get("end"):
+            unclosed += 1
+            end = start + timedelta(minutes=_UNCLOSED_WINDOW_MINUTES)
+        else:
+            try:
+                end = datetime.fromisoformat(str(w["end"]))
+            except (TypeError, ValueError):
+                log.warning("红按钮时间记录里有一条结束时刻解析失败，按 %d 分钟保守计入急停窗口",
+                            _UNCLOSED_WINDOW_MINUTES)
+                end = start + timedelta(minutes=_UNCLOSED_WINDOW_MINUTES)
+            if end.tzinfo is None:
+                end = end.replace(tzinfo=SERVER_TZ)
         out.append((start, end))
+    if unclosed:
+        log.warning("红按钮时间记录里有 %d 条缺少结束时刻，已按 %d 分钟保守计入急停窗口",
+                    unclosed, _UNCLOSED_WINDOW_MINUTES)
     return out
 
 
@@ -295,38 +305,39 @@ def estop_label(windows, started: datetime, finished: datetime) -> str:
 ESTOP_LAST: dict = {}
 
 
-def estop(sleep=None, state_dir=None) -> tuple[bool, str]:
-    """The red button: stop every script and game. The red one on the phone page.
-
-The order is the one in scripts/windows/dispatch_guard.py:
-    (1) stop every running AUTO-MAS task by its dispatch taskId, so it does not
-    treat this as a fault and retry; (2) wait 12 seconds, and only taskkill what
-    is left; (3) check again - both the process list and AUTO-MAS's own list of
-    unfinished tasks - and if either still shows something, run another stop
-    round.
-
-Killing AUTO-MAS itself is deliberately NOT done here: service.py's reviver
-    holds its process handle and brings it back within seconds. When the relay
-    cannot get the machine quiet, the honest answer is to say so and let the
-    operator use scripts/mac/estop.sh, which stops this service first.
-
-Start and end of the press go to <state_dir>/estop-windows.json (see
-    estop_windows), so the run it cut short is not booked as a success.
-    """
+def _wait_quiet(seconds: float, sleep, *, custom_sleep: bool) -> bool:
+    """有界等待脚本/游戏退出：真实环境一旦目标进程清零即提前返回 True，避免白睡满 24–38 秒。"""
+    if custom_sleep:
+        sleep(seconds)
+        return False
     import time  # noqa: PLC0415
+    deadline = time.monotonic() + max(0.0, float(seconds))
+    while True:
+        if not _estop_alive():
+            return True
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        sleep(min(0.5, left))
+
+
+def estop(sleep=None, state_dir=None, cfg=None) -> tuple[bool, str]:
+    """The red button: stop every script and game. The red one on the phone page."""
+    import time  # noqa: PLC0415
+    custom_sleep = sleep is not None
     sleep = sleep or time.sleep
     began = datetime.now(tz=SERVER_TZ).isoformat(timespec="seconds")
     _estop_window_mark(state_dir, began)
     ESTOP_LAST.clear()
     rounds = 1
     try:
-        farm, farm_ok = _estop_echo_farm(state_dir)
+        farm, farm_ok = _estop_echo_farm(state_dir, cfg=cfg)
         stopped = _estop_stop_via_mas()
-        sleep(12 if stopped else 2)
+        _wait_quiet(12 if stopped else 2, sleep, custom_sleep=custom_sleep)
         _estop_kill()
-        sleep(6)
-        _estop_kill()
-        sleep(6)
+        if not _wait_quiet(6, sleep, custom_sleep=custom_sleep):
+            _estop_kill()
+            _wait_quiet(6, sleep, custom_sleep=custom_sleep)
 
         alive, live = _estop_alive(), _estop_live_tasks()
         if alive or live is None or live:
@@ -334,9 +345,9 @@ Start and end of the press go to <state_dir>/estop-windows.json (see
             # another stop round, then the truth either way.
             log.warning("红按钮：杀完还活着 %s，AUTO-MAS 未结束任务 %s，再停一轮", alive, live)
             stopped += [s for s in _estop_stop_via_mas() if s not in stopped]
-            sleep(8)
+            _wait_quiet(8, sleep, custom_sleep=custom_sleep)
             _estop_kill()
-            sleep(6)
+            _wait_quiet(6, sleep, custom_sleep=custom_sleep)
             alive, live = _estop_alive(), _estop_live_tasks()
             rounds = 2
     finally:
@@ -360,21 +371,17 @@ Start and end of the press go to <state_dir>/estop-windows.json (see
     return True, f"已停一切：{head}；脚本和游戏都确认没了，AUTO-MAS 也没有在跑的任务了{farm}"
 
 
-def _estop_echo_farm(state_dir) -> tuple[str, bool]:
-    """End a running echo farm first, so the red button stops it for good.
-
-    While the farm's record stays, echofarm.tick (every engine tick) relaunches
-    OK-WW within minutes and farms on until the deadline, holding off the
-    shutdown. It goes first so the tick cannot relaunch it while the stop rounds
-    run. Returns (what to add to the answer, ok).
-    """
+def _estop_echo_farm(state_dir, cfg=None) -> tuple[str, bool]:
+    """End a running echo farm first, so the red button stops it for good."""
     from ark_relay.features import echofarm  # noqa: PLC0415
     from ark_relay.core.config import Config  # noqa: PLC0415
     try:
-        cfg = Config()
-        if state_dir:
-            cfg.state_dir = Path(state_dir)
-        note = echofarm.finish(cfg, "停止一切")
+        active_cfg = cfg if cfg is not None else Config()
+        if state_dir and getattr(active_cfg, "state_dir", None) != Path(state_dir):
+            active_cfg = Config(state_dir=Path(state_dir)) if cfg is None else active_cfg
+            if cfg is None:
+                active_cfg.state_dir = Path(state_dir)
+        note = echofarm.finish(active_cfg, "停止一切")
     except Exception as exc:
         log.exception("红按钮：结束刷声骸失败")
         return f"结束刷声骸时出错：{exc}", False

@@ -241,21 +241,24 @@ PINS = (
 )
 
 
-JSDELIVR = "https://cdn.jsdelivr.net/gh/{repo}@{branch}/{path}"
+PIN_URI = "pin://{repo}@{branch}/{path}"
 
 
 def check_sources(fetch=None, timeout: int = 30) -> tuple[list[str], list[str]]:
-    """(changed pin names, unreachable pin names) against the upstream default branches."""
-    def _get(url: str) -> bytes:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
-            return r.read()
-    fetch = fetch or _get
-    changed, unreachable = [], []
+    """(changed pin names, unreachable pin names) against injected upstream fetcher.
+
+    国内游戏机默认不直连海外上游源码站点，未注入 `fetch` 时直接返回空结果；
+    单测或显式注入 `fetch` 时按传入函数执行校验。
+    """
     LAST_SEEN.clear()
     LAST_ERRORS.clear()
+    if fetch is None:
+        log.info("未注入上游抓取函数，跳过海外源码校验（国内环境默认关闭）")
+        return [], []
+    changed, unreachable = [], []
     for pin in PINS:
         try:
-            raw = fetch(JSDELIVR.format(repo=pin.repo, branch=pin.branch, path=pin.path))
+            raw = fetch(PIN_URI.format(repo=pin.repo, branch=pin.branch, path=pin.path))
         except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
             unreachable.append(pin.name)
             LAST_ERRORS[pin.name] = f"{type(exc).__name__}: {getattr(exc, 'reason', None) or exc}"
@@ -423,6 +426,7 @@ class Cos:
         except urllib.error.HTTPError as exc:
             if exc.code in self._REFUSED:
                 return f"COS 回了 {exc.code}：{self._REFUSED[exc.code]}"
+            raise
         return ""
 
     def size(self, key: str, timeout: int = 20) -> "int | None":
@@ -802,9 +806,14 @@ def bundle_for(script: str, cfg, out_dir: Path, window: "tuple[float, float]") -
     if script == "MaaEnd" and cfg.maaend_dir:
         version = "unknown"
         try:
-            version = json.loads((Path(cfg.maaend_dir) / "interface.json").read_text(encoding="utf-8")).get("version", version)
-        except (OSError, ValueError):
-            pass
+            from ark_relay.core import mastercfg  # noqa: PLC0415
+            meta = mastercfg.jsonc(Path(cfg.maaend_dir) / "interface.json")
+            if isinstance(meta, dict) and meta.get("version"):
+                version = str(meta["version"])
+        except (OSError, ValueError) as exc:
+            log.debug("读取 MaaEnd/interface.json 版本失败（%s: %s），证据包暂记为 unknown",
+                      type(exc).__name__, exc)
+            log.warning("读取 MaaEnd 版本文件失败，证据包暂记为未知版本", exc_info=True)
         return bundle_maaend(Path(cfg.maaend_dir), out_dir, version, window)
     if script == "MAA" and cfg.maa_dir:
         return bundle_maa(Path(cfg.maa_dir), out_dir, window)
@@ -1079,8 +1088,9 @@ def save_and_upload(cfg, script: str, run_id: str, extra: list[Path] = (), *,
         result["store"] = result["uploaded"][0].get("store", "cos")
     idx = state_dir / "evidence" / "index.jsonl"
     idx.parent.mkdir(parents=True, exist_ok=True)
-    with idx.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(result, ensure_ascii=False) + "\n")
+    with _index_lock:
+        with idx.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(result, ensure_ascii=False) + "\n")
     return result
 
 
@@ -1090,7 +1100,7 @@ def prune(state_dir: Path, days: int = 30) -> int:
     `daily/` (error_evidence.py) gets new files every day, which keeps the
     folder's own time fresh: its files are pruned one by one instead (audit
     s17 F4)."""
-    root = state_dir / "evidence"
+    root = Path(state_dir) / "evidence"
     if not root.is_dir():
         return 0
     cutoff = time.time() - days * 86400
@@ -1128,6 +1138,7 @@ THROTTLE_S = 60.0
 # Serializes error-path and shutdown daily uploads so both threads never race on
 # _last_attempt/_last_day/_last_ok/_last_errors/_ocr_sent or overwrite COS out of order.
 _daily_lock = threading.Lock()
+_index_lock = threading.Lock()
 # The last error-path upload attempt (epoch seconds, the caller's clock) and its
 # server day (YYYY-MM-DD). Module state so errwatch and shutdown share one throttle;
 # tests pass a fake clock.
@@ -1156,19 +1167,26 @@ def _daily_uploader(cfg):
     return None
 
 
-def _day_tail(src: Path, day_start: datetime, day_end: datetime, max_bytes: int) -> tuple[bytes, bool]:
+def _day_tail(src: Path, day_start: datetime, day_end: datetime, max_bytes: int,
+              *, errors: "list[str] | None" = None) -> tuple[bytes, bool]:
     """The lines of `src` stamped inside the day, capped to the last `max_bytes`.
 
-    Returns (bytes, truncated). b"" when the file cannot be read or has no line
-    in the day. The relay log stamps MM-DD without a year (the day's year is
-    passed to _line_ts); AUTO-MAS's app.log stamps the full date.
+    Returns (bytes, truncated). b"" when the file does not exist or has no line
+    in the day. Real OSErrors (permission/lock/IO) are logged at WARNING and,
+    when `errors` is supplied, recorded in it.
     """
     try:
         # A day's lines live at the tail; reading twice the cap is enough to
         # catch a day boundary that lands inside the cap. Through tail_bytes, so
         # a rotation earlier today does not cut the morning off (logfile.py).
         raw = tail_bytes(src, max_bytes * 2)[0].decode("utf-8", errors="replace")
-    except OSError:
+    except FileNotFoundError:
+        return b"", False
+    except OSError as exc:
+        _log_error_evidence.debug("读每日日志 %s 失败（%s: %s）", src, type(exc).__name__, exc)
+        _log_error_evidence.warning("读取每日日志失败，该文件未纳入故障包", exc_info=True)
+        if errors is not None:
+            errors.append(f"读 {src.name} 失败: {type(exc).__name__}: {exc}")
         return b"", False
     year = day_start.year
     keep = False
@@ -1234,7 +1252,7 @@ def upload_daily_logs(cfg, *, force: bool = False, now: "datetime | None" = None
             return result
         try:
             for kind, src in _sources(cfg):
-                data, truncated = _day_tail(src, day_start, at, DAY_MAX_BYTES)
+                data, truncated = _day_tail(src, day_start, at, DAY_MAX_BYTES, errors=result["errors"])
                 if not data:
                     continue
                 tmp = stage_dir / f"{kind}-{day}.log"
@@ -1264,7 +1282,8 @@ def upload_daily_logs(cfg, *, force: bool = False, now: "datetime | None" = None
 # A week: a day missed while the machine stayed up, or while the line was down for
 # days, is still in relay.log / app.log and gets sent at the next start.
 BACKFILL_DAYS = 7
-_backfill: dict = {"day": None, "thread": None}
+BACKFILL_RETRY_S = 600.0
+_backfill: dict = {"day": None, "thread": None, "retry_after": 0.0, "failed_day": None, "failed_sd": ""}
 _backfill_lock = threading.Lock()
 
 
@@ -1303,7 +1322,7 @@ def backfill_past_days(cfg, *, now: "datetime | None" = None, uploader=None, day
             day_end = day_start + timedelta(days=1) - timedelta(microseconds=1)
             day = day_start.strftime("%Y-%m-%d")
             for kind, src in _sources(cfg):
-                data, _truncated = _day_tail(src, day_start, day_end, DAY_MAX_BYTES)
+                data, _truncated = _day_tail(src, day_start, day_end, DAY_MAX_BYTES, errors=result["errors"])
                 if not data:
                     continue               # the machine holds nothing of that day (it was off, or the log moved on)
                 tmp = stage_dir / f"{kind}-{day}.log"
@@ -1332,30 +1351,54 @@ def backfill_past_days(cfg, *, now: "datetime | None" = None, uploader=None, day
 def _run_backfill(cfg, now: datetime) -> None:
     """One back-fill pass and its lines in relay.log. What it sent is an INFO line per
     object; a pass that could not finish is one WARNING (the group hears a day's log is
-    still missing on COS), and the next start or midnight looks again."""
+    still missing on COS), and clears today's lock so backfill_step retries after
+    BACKFILL_RETRY_S instead of giving up for the rest of the day."""
+    today = now.astimezone(SERVER_TZ).strftime("%Y-%m-%d")
+    sd_key = str(getattr(cfg, "state_dir", "") or "")
+
+    def _mark_retry() -> None:
+        with _backfill_lock:
+            if _backfill.get("day") == today:
+                _backfill["day"] = None
+            _backfill["failed_day"] = today
+            _backfill["failed_sd"] = sd_key
+            _backfill["retry_after"] = time.monotonic() + BACKFILL_RETRY_S
+
     try:
         got = backfill_past_days(cfg, now=now)
     except Exception:  # noqa: BLE001 - belt and braces: a thread must not die without a word
-        _log_error_evidence.warning("前几天的中继日志有没有传到云上，这次没查成，下次中继启动或过零点再查", exc_info=True)
+        _log_error_evidence.warning("前几天的中继日志有没有传到云上，这次没查成，稍后再重试", exc_info=True)
+        _mark_retry()
         return
     for day, kind, held, sent in got["sent"]:
         _log_error_evidence.info("云上 %s 那天的%s日志%s，已把机器上这一天的 %d 字节补传上去", day[5:],
                  "中继" if kind == "relay" else "调度程序",
                  "没有" if held is None else f"只有 {held} 字节", sent)
     if got["errors"]:
-        _log_error_evidence.warning("前几天的日志有 %d 份没补传到云上，下次中继启动或过零点再补：%s",
+        _log_error_evidence.warning("前几天的日志有 %d 份没补传到云上，稍后再重试：%s",
                     len(got["errors"]), "；".join(got["errors"])[:300])
+        _mark_retry()
+    else:
+        with _backfill_lock:
+            _backfill["failed_day"] = None
+            _backfill["retry_after"] = 0.0
 
 
 def backfill_step(cfg, now: "datetime | None" = None, *, start=None) -> bool:
     """The main loop's step (day_roll._DayRoll.check): one back-fill pass on a thread of
     its own, the first time it is called after the relay starts and the first time on
-    each new server day. True when one was started. No timer of its own: it rides the
-    loop's rounds. `start` replaces the thread in tests."""
+    each new server day (retrying after BACKFILL_RETRY_S if a pass fails). True when
+    one was started. No timer of its own: it rides the loop's rounds. `start` replaces
+    the thread in tests."""
     at = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
     today = at.strftime("%Y-%m-%d")
+    sd_key = str(getattr(cfg, "state_dir", "") or "")
     with _backfill_lock:
         if _backfill.get("day") == today:
+            return False
+        if (_backfill.get("failed_day") == today
+                and _backfill.get("failed_sd") == sd_key
+                and time.monotonic() < float(_backfill.get("retry_after") or 0.0)):
             return False
         t = _backfill.get("thread")
         if t is not None and t.is_alive():
@@ -1387,4 +1430,4 @@ def _upload_ocr_samples(cfg, up, tmp_dir: Path, day: str) -> None:
     except Exception:  # noqa: BLE001 - samples must never break the evidence upload
         _log_error_evidence.warning("海报识别结果没传上去", exc_info=True)
 
-__all__ = ['Cos', 'JSDELIVR', 'LAST_ERRORS', 'LAST_SEEN', 'MAAEND_MAX_IMAGES', 'MAAEND_MAX_VOLUME', 'MAA_PART', 'PINS', 'Pin', 'WINDOW_SLACK', 'WeComBotFiles', 'WeComFiles', 'ZIP_CENTRAL_DIR_FIXED_BYTES', 'ZIP_EOCD_BYTES', 'ZIP_LOCAL_HEADER_OVERHEAD', '_CTX_TS', '_HEADER', '_IMAGE_EXT', '_TEXT_EXT', '_dedup', '_estimate_compressed', '_in_window', '_line_ts', '_measure_compressed', '_volumes', '_walk_sorted', 'bundle_maa', 'bundle_maaend', 'bundle_okww', 'check_sources', 'desktop_shot', 'log', 'maaend_entries', 'pick_uploader', 'pinned_text', 'prune', 'region_text', 'run_window', 'save_and_upload', 'slice_log', 'uploaders']
+__all__ = ['Cos', 'LAST_ERRORS', 'LAST_SEEN', 'MAAEND_MAX_IMAGES', 'MAAEND_MAX_VOLUME', 'MAA_PART', 'PINS', 'PIN_URI', 'Pin', 'WINDOW_SLACK', 'WeComBotFiles', 'WeComFiles', 'ZIP_CENTRAL_DIR_FIXED_BYTES', 'ZIP_EOCD_BYTES', 'ZIP_LOCAL_HEADER_OVERHEAD', '_CTX_TS', '_HEADER', '_IMAGE_EXT', '_TEXT_EXT', '_dedup', '_estimate_compressed', '_in_window', '_line_ts', '_measure_compressed', '_volumes', '_walk_sorted', 'bundle_maa', 'bundle_maaend', 'bundle_okww', 'check_sources', 'desktop_shot', 'log', 'maaend_entries', 'pick_uploader', 'pinned_text', 'prune', 'region_text', 'run_window', 'save_and_upload', 'slice_log', 'uploaders']

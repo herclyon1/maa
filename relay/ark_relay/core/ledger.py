@@ -8,13 +8,13 @@ from __future__ import annotations
 
 import re
 import json
-import inspect
+import os
 import logging
 import threading
 from datetime import datetime, timedelta
 from ark_relay.core import texts
 from ark_relay.core.config import SERVER_TZ, USER_TZ, RunRecord, both_clocks, GAME_ZH, atomic_write_text, read_json_loud
-from ark_relay.features.collector_maaend import _END_CLOSING_TASKS, _END_STOP_MARK, TRAIL_MISS_FAIL, trail_unread
+from ark_relay.features.collector_maaend import _END_CLOSING_TASKS, _END_STOP_MARK, trail_unread
 from pathlib import Path
 from ark_relay.core.statestore import StateStore
 
@@ -158,18 +158,32 @@ def _block_okww(raw: dict, finished: datetime) -> tuple[list[str], ...]:
             s += "，" + full
         left.append(s)
     for step in raw.get("okww_steps") or []:
-        # 已在「做了」列出的刷本步骤不重复；未核实/没读到的异常步骤绝不塞进日报（群报警负责汇报）。
+        # 已在「做了」列出的刷本步骤不重复；只收明确正常完成的步骤（正向白名单），
+        # 其余一律不进日报（异常由群报警与技术日志汇报）。
         if any(k in step for k in ("模拟领域", "凝素领域", "无音区")):
             continue
-        if UNVERIFIED_STEP in step or "没读到" in step:
-            continue
-        notes.append(step)
+        if okww_step_fine(step):
+            notes.append(step)
     if raw.get("okww_nest_full") and not any("残象聚落" in n or "残像聚落" in n for n in notes):
         notes.append("残象聚落（已刷满）")
     if raw.get("okww_daily_done_at_start"):
         notes.append("今日日常此前已完成，本轮仅领奖")
 
     return did, cost, out, left, notes
+
+
+# The OK-WW steps outcome._okww_steps_split files as plainly done (okww_steps); anything else
+# (an old entry booked before the split, a new wording) stays out of the daily report.
+_OKWW_STEP_FINE = re.compile(
+    r"(?:.+ ×\d+"                                  # a domain run N times
+    r"|(?:残象聚落|梦魇巢穴)(?:（已刷满）)?"            # the nest, fought or already full
+    r"|周本（已完成[：，][^）]*）|周本（已完成，本周已领满）"
+    r"|周常乐园（本周已完成）)")
+
+
+def okww_step_fine(step) -> bool:
+    """Whether an okww_steps line is one of the plainly-done shapes (the daily report's whitelist)."""
+    return bool(_OKWW_STEP_FINE.fullmatch(str(step)))
 
 
 def _block_maaend(e: dict, raw: dict, finished: datetime,
@@ -218,8 +232,7 @@ def _block_maaend(e: dict, raw: dict, finished: datetime,
     # 日报严格白名单：仅列有证据确认已完成的正常日常任务；
     # 失败、无证据、没读到、没走通、受阻路线全部由企微群告警负责，绝对 0 字节进日报。
     unverified = maaend_unverified(raw)
-    unjudged = maaend_unjudged(raw)
-    done = [t for t in done if t not in unverified and t not in unjudged]
+    done = [t for t in done if t not in unverified]
     if done:
         if len(done) <= 3 or (footnote is not None and footnote[:len(done)] != done):
             n = "做了 " + "、".join(done)
@@ -309,29 +322,12 @@ A record booked before raw['tasks_trail'] existed (no such key) is read by the r
         shot = set(raw.get("tasks_shot") or [])
         return [t for t in _maaend_listed(raw) if not ev.get(t) and t not in shot]
     trail = raw.get("tasks_trail") or {}
-    unjudged = set(maaend_unjudged(raw))
 
     def backed(t: str) -> bool:
-        if t in unjudged:
-            return True
         if isinstance(trail.get(t), dict):
             return bool(trail[t].get("ok"))
         return bool(ev.get(t))
     return [t for t in _maaend_listed(raw) if not backed(t)]
-
-
-def maaend_unjudged(raw: dict) -> list[str]:
-    """Listed tasks of raw['tasks_trail'] left unjudged this run: unread (MaaFW's log held
-    none of the four, or does not reach back to that task's start - maaend_fwlog.
-    trail_table; raw['tasks_trail_miss'] counts the runs in a row with one) and that has
-    not yet happened maaend_fwlog.TRAIL_MISS_FAIL times in a row - as machine check #28
-    waits. The tasks of the run the log does hold are judged as usual. The daily report
-    says so; neither done nor 「没证据」 (core.day_unverified_items)."""
-    miss = int(raw.get("tasks_trail_miss") or 0)
-    if not 0 < miss < TRAIL_MISS_FAIL:
-        return []
-    trail = raw.get("tasks_trail") or {}
-    return [t for t in _maaend_listed(raw) if isinstance(trail.get(t), dict) and trail_unread(trail[t])]
 
 
 def maaend_unbacked_why(raw: dict, task: str) -> str:
@@ -341,9 +337,9 @@ def maaend_unbacked_why(raw: dict, task: str) -> str:
     if not isinstance(e, dict):
         return ""
     if e.get("found") is False:
-        miss = int(raw.get("tasks_trail_miss") or 0)
-        if miss and trail_unread(e):
-            return f"终末地自己的记录连续 {miss} 趟没读到这一项"
+        if trail_unread(e):
+            miss = int(raw.get("tasks_trail_miss") or 0)
+            return f"终末地自己的记录连续 {miss} 趟没读到这一项" if miss > 1 else "终末地自己的记录没读到这一项"
         return "终末地自己的记录里找不到这一项"
     return str(e.get("said") or "")
 
@@ -503,9 +499,12 @@ def episode_kinds(entries: list[dict]) -> dict[str, str]:
                     for x in streak:
                         if (x.get("raw") or {}).get("maaend_update_restart"):
                             kinds.setdefault(x["run_id"], "update")
-                elif any(x.get("transitional") for x in streak):
+                else:
+                    # A transitional record (「游戏更新成功，即将重启任务」) explains only
+                    # itself; the real failures in the same streak stay failures.
                     for x in streak:
-                        kinds.setdefault(x["run_id"], "update")
+                        if x.get("transitional"):
+                            kinds.setdefault(x["run_id"], "update")
                 streak = []
             else:
                 streak.append(e)
@@ -590,17 +589,14 @@ def retried_notes(entries: list[dict]) -> dict[str, str]:
                 st = datetime.fromisoformat(later["started"])
                 when = f"{_hm(st)}（东京 {st.astimezone(USER_TZ):%H:%M}）开始的"
                 # Said per task: a MaaEnd retry's 「任务完成」 with nothing from the game
-                # is not 「做成了」 (the day's title counts it as unverified), and one of
-                # the four MaaEnd's own record did not cover is not judged yet
-                # (maaend_unjudged); the others the retry did are 做成了. A 「超时」 item
-                # goes with the done ones: the later success is what covers it.
+                # (its own record not read included) is not 「做成了」 (the day's title
+                # counts it as unverified); the others the retry did are 做成了. A 「超时」
+                # item goes with the done ones: the later success is what covers it.
                 lraw = later.get("raw") or {}
                 end = later.get("script") == "MaaEnd"
                 bare = named & set(maaend_unverified(lraw)) if end else set()
-                unread = named & set(maaend_unjudged(lraw)) if end else set()
                 out[e["run_id"]] = texts.retry_outcome(
-                    sorted(want), when, [t for t in sorted(want) if t not in bare and t not in unread],
-                    sorted(bare), sorted(unread))
+                    sorted(want), when, [t for t in sorted(want) if t not in bare], sorted(bare))
                 break
     return out
 
@@ -613,7 +609,7 @@ def footnote_tasks(entries: list[dict]) -> list[str]:
         if e.get("script") != "MaaEnd":
             continue
         raw = e.get("raw") or {}
-        unverified = {*maaend_unverified(raw), *maaend_unjudged(raw)}
+        unverified = set(maaend_unverified(raw))
         # The same list the run's row counts (ledger_rows._block_maaend).
         done = [t for t in _maaend_listed(raw) if t not in unverified]
         # The longest list of the day, whether or not that run was marked failed.
@@ -765,12 +761,7 @@ def day_unverified_items(entries: list[dict]) -> list[tuple[str, list[str]]]:
         script = e.get("script")
         if script == "MaaEnd":
             unv = maaend_unverified(raw)
-            # Left unjudged this run (MaaFW's log held none of the four, not yet
-            # TRAIL_MISS_FAIL runs in a row): neither backs nor lacks evidence.
-            unj = set(maaend_unjudged(raw))
             for t in _maaend_listed(raw):
-                if t in unj:
-                    continue
                 end_listed[t] = None
                 if t not in unv:
                     end_ok.add(t)
@@ -789,6 +780,10 @@ def day_unverified_items(entries: list[dict]) -> list[tuple[str, list[str]]]:
                     ww_unv[name] = None
                 else:
                     ww_ok.add(name)
+            for step in raw.get("okww_step_errors") or []:
+                s = str(step)
+                if UNVERIFIED_STEP in s or "没读到" in s or "不算完成" in s:
+                    ww_unv[s.split("（", 1)[0]] = None
     out = []
     if items := [t for t in end_listed if t not in end_ok]:
         out.append(("MaaEnd", items))
@@ -800,25 +795,11 @@ def day_unverified_items(entries: list[dict]) -> list[tuple[str, list[str]]]:
 
 
 def day_unjudged_items(entries: list[dict]) -> list[str]:
-    """MaaEnd tasks of the day left unjudged in some run (maaend_unjudged: MaaFW's log not
-    read, fewer than TRAIL_MISS_FAIL runs in a row) that no run of the day backs. Not pushed -
-    one unread run is MaaEnd clearing its debug folder or MaaFW rotating its log as often as
-    anything - but not green either: the title says 待核 (audit 2026-11-08 C-02; until then
-    backed() let such a day read 全绿 ✅ while the run's row said 不算做成)."""
-    unj: dict[str, None] = {}
-    backed: set[str] = set()
-    for e in entries:
-        if e.get("script") != "MaaEnd" or manual_stop(e):
-            continue
-        raw = e.get("raw") or {}
-        skip = set(maaend_unjudged(raw))
-        unv = set(maaend_unverified(raw))
-        for t in _maaend_listed(raw):
-            if t in skip:
-                unj[t] = None
-            elif t not in unv:
-                backed.add(t)
-    return [t for t in unj if t not in backed]
+    """Always empty since Wave-2: a MaaEnd task MaaFW's log did not cover is unbacked
+    from its first run (day_unverified_items), no longer left unjudged for a run.
+    Kept only for report.py's call (package B drops it in the Stage 2 merge)."""
+    _ = entries
+    return []
 
 
 def day_unverified(entries: list[dict]) -> list[tuple[str, int]]:
@@ -857,6 +838,23 @@ def _launch_miss(e: dict) -> bool:
             and any("模拟器启动失败" in str(t) for t in (e.get("failed_tasks") or [])))
 
 
+def fold_launch_misses(entries: list[dict], shifts: "list[tuple[str, str]] | None" = None) -> list[dict]:
+    """`entries` without the launch misses (_launch_miss) a later success of the same script and
+    account in the same shift (shift_of; the same day when the shifts are not known) made good.
+    A launch miss nothing made good stays: it is that script's failure for the shift."""
+    def key(e: dict) -> tuple:
+        return (e.get("script"), e.get("user"), shift_of(e.get("started") or "", shifts) if shifts else "")
+
+    out = []
+    for e in entries:
+        if _launch_miss(e) and any(
+                x.get("ok") and key(x) == key(e) and (x.get("started") or "") > (e.get("started") or "")
+                for x in entries):
+            continue
+        out.append(e)
+    return out
+
+
 def _warn_bad_ledger_lines(p: Path, bad_lines: list[tuple[str, str]]) -> None:
     """运行账本坏行/残缺行去重打 WARNING，避免跳过整天账本或反复刷屏。"""
     said = _LEDGER_TORN_SAID.get(str(p), frozenset())
@@ -882,6 +880,21 @@ def test_windows(state_dir) -> list[dict]:
 OPEN_TEST_WINDOW_MAX_H = 3
 
 
+_BAD_WINDOW_SAID: set[str] = set()     # unreadable test windows already said
+_NAIVE_SAID: set[str] = set()          # kinds of time already said to have no time zone
+
+
+def _aware(at: datetime, what: str) -> datetime:
+    """`at` with a time zone: one without is taken as SERVER_TZ (the relay writes these times),
+    said once per kind as a WARNING; compared as is it would raise TypeError."""
+    if at.tzinfo is not None:
+        return at
+    if what not in _NAIVE_SAID:
+        _NAIVE_SAID.add(what)
+        log.warning("%s的时间没带时区，按服务器时区算：%s", what, at.isoformat())
+    return at.replace(tzinfo=SERVER_TZ)
+
+
 def split_test(entries: list[dict], windows: list[dict]) -> tuple[list[dict], list[dict]]:
     """(real records, records inside a marked test window).
 
@@ -894,10 +907,14 @@ def split_test(entries: list[dict], windows: list[dict]) -> tuple[list[dict], li
     spans = []
     for w in windows or []:
         try:
-            since = datetime.fromisoformat(w["since"])
-            until = (datetime.fromisoformat(w["until"]) if w.get("until")
+            since = _aware(datetime.fromisoformat(w["since"]), "测试窗口开始")
+            until = (_aware(datetime.fromisoformat(w["until"]), "测试窗口结束") if w.get("until")
                      else since + timedelta(hours=OPEN_TEST_WINDOW_MAX_H))
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError) as exc:
+            if (said := repr(w)[:200]) not in _BAD_WINDOW_SAID:
+                _BAD_WINDOW_SAID.add(said)
+                log.debug("有一个测试窗口记录认不出（%s: %s）：%s", type(exc).__name__, exc, said)
+                log.warning("有一条测试窗口记录格式认不出，已跳过不算测试窗口", exc_info=True)
             continue
         spans.append((since, until))
     if not spans:
@@ -905,8 +922,8 @@ def split_test(entries: list[dict], windows: list[dict]) -> tuple[list[dict], li
     real, test = [], []
     for e in entries:
         try:
-            started = datetime.fromisoformat(e["started"])
-        except (KeyError, ValueError):
+            started = _aware(datetime.fromisoformat(e["started"]), "运行记录开始")
+        except (KeyError, TypeError, ValueError):
             real.append(e)
             continue
         inside = any(since <= started and (until is None or started <= until) for since, until in spans)
@@ -969,7 +986,9 @@ def _maaend_collect_partial_fail(raw: dict) -> bool:
 
 
 def _okww_step_unread(raw: dict) -> bool:
-    """判断鸣潮步骤列表中是否包含未核实或「没读到」异常项。"""
+    """判断鸣潮步骤列表或拆分后的报错步骤中是否包含未核实、没读到或异常项。"""
+    if raw.get("okww_step_errors"):
+        return True
     return any(
         UNVERIFIED_STEP in str(step) or "没读到" in str(step)
         for step in (raw.get("okww_steps") or [])
@@ -987,12 +1006,11 @@ def format_daily(day: str, entries: list[dict], prose: str = "",
     - 只要存在任一账本内异常（理智缺失、采集部分失败、鸣潮步骤没读到、失败/未完/未核/待核、剿灭未读）
       或外部当日异常（extra_anomalies：采集补跑失败、脚本补跑失败、关卡门拦截），标题必为中性「今日日报」，绝不误标全绿。
     """
-    _ = shifts
     tech = tech if tech is not None else []
     restarts = sum(1 for e in entries if _maaend_restart(e))
     if restarts:
         tech.append(f"终末地装新版后自己重启 {restarts} 次")
-    entries = [e for e in entries if not _launch_miss(e)]
+    entries = fold_launch_misses(entries, shifts)
     if not entries:
         return f"📋 {day} 日报", "今天没有任何运行记录。"
 
@@ -1005,7 +1023,7 @@ def format_daily(day: str, entries: list[dict], prose: str = "",
     foot = footnote_tasks(entries)
     lines: list[str] = []
     shown_kinds: dict[str, str] = {}
-    has_anomalies = bool(extra_anomalies or day_unverified_items(entries) or day_unjudged_items(entries))
+    has_anomalies = bool(extra_anomalies or day_unverified_items(entries))
     for e, attempts in _collapse_retries(entries, kinds):
         started = datetime.fromisoformat(e["started"])
         finished = datetime.fromisoformat(attempts[-1]["finished"])
@@ -1069,7 +1087,7 @@ def format_daily(day: str, entries: list[dict], prose: str = "",
         did, cost, out, left, notes = _rows_for(e, finished, foot)
         # 若整行正常产出为空且存在未核实/待核/未读到项（即全部内容被白名单过滤），不在日报中输出空壳
         if not (did or cost or out or left or notes) and (
-            (e.get("script") == "MaaEnd" and (maaend_unverified(raw) or maaend_unjudged(raw)))
+            (e.get("script") == "MaaEnd" and maaend_unverified(raw))
             or (e.get("script") == "OK-WW" and _okww_step_unread(raw))
         ):
             continue
@@ -1185,21 +1203,29 @@ class State:
 
     @property
     def seen(self) -> set[str]:
-        if self._seen is None:
-            if self.seen_path.exists():
-                self._seen = {
-                    ln.strip()
-                    for ln in self.seen_path.read_text(encoding="utf-8").splitlines()
-                    if ln.strip()
-                }
-            else:
-                self._seen = set()
-        return self._seen
+        with _LEDGER_LOCK:
+            if self._seen is None:
+                if self.seen_path.exists():
+                    # errors="replace": one bad byte costs that one line, not every tick.
+                    text = self.seen_path.read_text(encoding="utf-8", errors="replace")
+                    if "\ufffd" in text:
+                        log.warning("已记账名单里有坏字节（%d 行），那几行按原样读，会有记录被再记一次",
+                                    sum(1 for ln in text.splitlines() if "\ufffd" in ln))
+                    self._seen = {ln.strip() for ln in text.splitlines() if ln.strip()}
+                else:
+                    self._seen = set()
+            return self._seen
 
     def mark_seen(self, run_id: str) -> None:
-        self.seen.add(run_id)
-        with self.seen_path.open("a", encoding="utf-8") as f:
-            f.write(run_id + "\n")
+        """On disk first (flushed and synced), then in memory: a write that fails leaves the
+        record unseen, so it is handled again rather than lost."""
+        with _LEDGER_LOCK:
+            seen = self.seen
+            with self.seen_path.open("a", encoding="utf-8") as f:
+                f.write(run_id + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            seen.add(run_id)
 
     def ledger_path(self, day: str) -> Path:
         return self.dir / f"ledger-{day}.jsonl"
@@ -1240,13 +1266,9 @@ class State:
         try:
             # A run the red button cut short says nothing about the code version.
             if not (rec.raw or {}).get("manual_stop"):
-                kw = {}
-                # Judge a test run by when it started (scoreboard.record takes
-                # `started` from relay-report on; older versions judge by now).
-                if "started" in inspect.signature(scoreboard.record).parameters:
-                    kw["started"] = rec.started
+                # A test run is judged by when it started.
                 scoreboard.record(self.store, str(self.store.get("versions", "code") or ""),
-                                  rec.ok, rec.transitional, **kw)
+                                  rec.ok, rec.transitional, started=rec.started)
         except Exception:
             # The scoreboard must never take the bookkeeping down with it.
             log.warning("记分牌没记上", exc_info=True)
@@ -1348,11 +1370,13 @@ class State:
 
     def read_ledger(self, day: str) -> list[dict]:
         p = self.ledger_path(day)
-        if not p.exists():
-            return []
+        with _LEDGER_LOCK:          # _rewrite_entry replaces the file; never read it half-way
+            if not p.exists():
+                return []
+            text = p.read_text(encoding="utf-8")
         out = []
         bad_lines: list[tuple[str, str]] = []
-        for ln in p.read_text(encoding="utf-8").splitlines():
+        for ln in text.splitlines():
             ln = ln.strip()
             if not ln:
                 continue
@@ -1362,6 +1386,7 @@ class State:
                 bad_lines.append((ln, "账目里有一行不是完整的 JSON，已跳过: %.120s"))
                 continue  # tolerate one torn line rather than lose the day
             if not isinstance(entry, dict):
+                bad_lines.append((ln, "账目里有一行不是一条记录，已跳过: %.120s"))
                 continue
             if missing := [k for k in self._LEDGER_REQUIRED if k not in entry]:
                 # A line can be valid JSON yet incomplete (power cut mid-write).

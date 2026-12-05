@@ -72,27 +72,9 @@ except ImportError:
 
 try:
     import host_env as _host_env  # 游戏机地址与端口的唯一出处（lib/host_env.py）
-except ImportError:
-    class _host_env:  # 单独拷走缺 lib/ 时的默认值回退（与 lib/host_env.py 一致）
-        DEFAULT_GAME_HOST = "100.65.39.119"
-        DEFAULT_MAS_PORT = 36163
-        _ASCII_WS = " \t\n\r\v\f"
-
-        @classmethod
-        def game_host(cls) -> str:
-            return (os.environ.get("ARK_HOST") or "").strip(cls._ASCII_WS) or cls.DEFAULT_GAME_HOST
-
-        @classmethod
-        def mas_port(cls) -> int:
-            raw = (os.environ.get("ARK_MAS_PORT") or "").strip(cls._ASCII_WS)
-            if not (raw.isascii() and raw.isdigit() and len(raw) <= 5):
-                return cls.DEFAULT_MAS_PORT
-            port = int(raw)
-            return port if 1 <= port <= 65535 else cls.DEFAULT_MAS_PORT
-
-        @classmethod
-        def mas_base(cls, host=None) -> str:
-            return f"http://{host or cls.game_host()}:{cls.mas_port()}"
+except ImportError as exc:  # 缺 lib/host_env.py 就大声报错退出，不猜地址
+    print(f"mas-api.py: 找不到 lib/host_env.py（游戏机地址的唯一出处），不知道该连哪台机器：{exc}", file=sys.stderr)
+    raise SystemExit(1) from None
 
 
 # 地址与端口统一由 lib/host_env.py 给出：认 ARK_HOST / ARK_MAS_PORT，没设、为空或端口写错都回落默认值

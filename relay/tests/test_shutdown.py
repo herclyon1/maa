@@ -6,9 +6,11 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _parts import check, fails, fx_dir, require, run_parts, tmpdir
+from _parts import (
+    check, fails, fx_dir, mas_queue, mas_script, require, run_parts, tmpdir, write_mas_yaml,
+)
 
-_SHARED = (check, fails, fx_dir, require, tmpdir)
+_SHARED = (check, fails, fx_dir, mas_queue, mas_script, require, tmpdir, write_mas_yaml)
 # relay/ first for every part, as each part used to put it (run_parts restores sys.path after one)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -51,22 +53,16 @@ def _part_shutdown_main():
     STATE = TMP / "state"; STATE.mkdir()
     HIST = TMP / "history"; HIST.mkdir()
 
-    # AUTO-MAS's real config shape: instances[] + a node per uid.
-    (AUTOMAS / "config" / "QueueConfig.json").write_text(json.dumps({
-        "instances": [{"uid": "q1"}],
-        "q1": {"Info": {"Name": "Evening-MAA", "TimeEnabled": True,
-                        "AfterAccomplish": "NoAction"},
-               "SubConfigsInfo": {
-                   "TimeSet": {"t1": {"Info": {"Enabled": True, "Time": "21:30"}}},
-                   "QueueItem": {"i1": {"Info": {"ScriptId": "s1"}}}}}}),
-        encoding="utf-8")
-    (AUTOMAS / "config" / "ScriptConfig.json").write_text(json.dumps({
-        "instances": [{"uid": "s1"}],
-        "s1": {"Info": {"Name": "arknights", "Path": "D:\\MAA-v5.1.0-win-x64"},
-               "SubConfigsInfo": {"UserData": {"u1": {
-                   "Info": {"Name": "arknights", "Stage": "1-7", "MedicineNumb": 0},
-                   "Task": {}}}}}}),
-        encoding="utf-8")
+    # AUTO-MAS v5.10 native YAML config.
+    write_mas_yaml(
+        AUTOMAS,
+        queues=[mas_queue("q1", {"Name": "Evening-MAA", "TimeEnabled": True, "AfterAccomplish": "NoAction"},
+                          times=[("t1", {"Enabled": True, "Time": "21:30"})],
+                          items=[("i1", {"ScriptId": "s1"})])],
+        scripts=[mas_script("s1", "MaaConfig", {"Info": {"Name": "arknights", "Path": "D:\\MAA-v5.1.0-win-x64"}},
+                            users=[("u1", {"Info": {"Name": "arknights"},
+                                           "Stage": {"Stage": "1-7", "MedicineNumb": 0}, "Task": {}})])],
+    )
 
     os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS),
                       ARK_STATE_DIR=str(STATE), ARK_SHUTDOWN_AFTER_RUN="1",
@@ -312,13 +308,13 @@ def _part_shutdown_main():
     E._scripts_running = _saved_running
     skipped_clear()
 
-    # 拉不到不等于有人喊停
+    # Wave-2 fail-closed: 非 GO_CUT 钩子（关机前最后一拉）抛异常时保守留机，不盲关
     skipped_clear(); store.pop("modes", "skip_next_shutdown")
     def boom():
         raise RuntimeError("网络不通")
     E._before_shutdown = boom
     E._shutdown_issued = False; issued.clear()
-    check("关机前那一拉失败：按原计划关机", E._maybe_shutdown(at(23, 0)), True)
+    check("关机前那一拉抛异常：fail-closed 保守留机", (E._maybe_shutdown(at(23, 0)), len(issued)), (False, 0))
     E._before_shutdown = None
     skipped_clear()
 
@@ -520,17 +516,20 @@ def _part_shutdown_after_restart():
     STATE = TMP / "state"
     STATE.mkdir()
     (TMP / "history").mkdir()
-    doc = {"instances": [{"uid": "m"}, {"uid": "e"}]}
-    for uid, name, t in (("m", "早班", "09:00"), ("e", "晚班", "21:30")):
-        doc[uid] = {"Info": {"Name": name, "TimeEnabled": True, "AfterAccomplish": "NoAction"},
-                    "SubConfigsInfo": {"TimeSet": {"t": {"Info": {"Enabled": True, "Time": t}}},
-                                       "QueueItem": {i: {"Info": {"ScriptId": i}} for i in ("s1", "s2", "s3")}}}
-    (AUTOMAS / "config" / "QueueConfig.json").write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
-    # The machine's three scripts, kinds told by install path as plan._script_kind reads them.
-    scripts = {"instances": [{"uid": "s1"}, {"uid": "s2"}, {"uid": "s3"}]}
-    for uid, path in (("s1", "D:\\MAA"), ("s2", "D:\\ark\\okww"), ("s3", "D:\\MaaEnd")):
-        scripts[uid] = {"Info": {"Name": uid, "Path": path}, "SubConfigsInfo": {}}
-    (AUTOMAS / "config" / "ScriptConfig.json").write_text(json.dumps(scripts), encoding="utf-8")
+    write_mas_yaml(
+        AUTOMAS,
+        queues=[
+            mas_queue(uid, {"Name": name, "TimeEnabled": True, "AfterAccomplish": "NoAction"},
+                      times=[("t", {"Enabled": True, "Time": t})],
+                      items=[(i, {"ScriptId": i}) for i in ("s1", "s2", "s3")])
+            for uid, name, t in (("m", "早班", "09:00"), ("e", "晚班", "21:30"))
+        ],
+        scripts=[
+            mas_script("s1", "MaaConfig", {"Info": {"Name": "s1", "Path": "D:\\MAA"}}),
+            mas_script("s2", "OkwwConfig", {"Info": {"Name": "s2", "Path": "D:\\ark\\okww"}}),
+            mas_script("s3", "MaaEndConfig", {"Info": {"Name": "s3", "Path": "D:\\MaaEnd"}}),
+        ],
+    )
     os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_AUTOMAS_DIR=str(AUTOMAS),
                       ARK_STATE_DIR=str(STATE), ARK_SHUTDOWN_AFTER_RUN="1",
                       ARK_SHUTDOWN_MIN_UPTIME="600", SERVERCHAN_KEY="",
@@ -859,20 +858,24 @@ def _part_shutdown_held_past_shift():
     (TMP / "history").mkdir()
     ALL_DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
     NOT_THURSDAY = [d for d in ALL_DAYS if d != "Thursday"]     # 2026-10-15 is a Thursday
-    doc = {"instances": [{"uid": "m"}, {"uid": "e"}]}
-    for uid, name, t in (("m", "早班", "08:50"), ("e", "晚班", "21:30")):
-        doc[uid] = {"Info": {"Name": name, "TimeEnabled": True, "AfterAccomplish": "NoAction"},
-                    "SubConfigsInfo": {"TimeSet": {"t": {"Info": {"Enabled": True, "Time": t}}},
-                                       "QueueItem": {
-                                           "i1": {"Info": {"ScriptId": "s1"}},
-                                           "i2": {"Info": {"ScriptId": "s2"}},
-                                           # the maintenance skip: today's weekday dropped from the item
-                                           "i3": {"Info": {"ScriptId": "s3"}, "Schedule": {"Days": NOT_THURSDAY}}}}}
-    (AUTOMAS / "config" / "QueueConfig.json").write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
-    scripts = {"instances": [{"uid": "s1"}, {"uid": "s2"}, {"uid": "s3"}]}
-    for uid, path in (("s1", "D:\\MAA"), ("s2", "D:\\ark\\okww"), ("s3", "D:\\MaaEnd")):
-        scripts[uid] = {"Info": {"Name": uid, "Path": path}, "SubConfigsInfo": {}}
-    (AUTOMAS / "config" / "ScriptConfig.json").write_text(json.dumps(scripts), encoding="utf-8")
+    write_mas_yaml(
+        AUTOMAS,
+        queues=[
+            mas_queue(uid, {"Name": name, "TimeEnabled": True, "AfterAccomplish": "NoAction"},
+                      times=[("t", {"Enabled": True, "Time": t})],
+                      items=[
+                          ("i1", {"Info": {"ScriptId": "s1"}}),
+                          ("i2", {"Info": {"ScriptId": "s2"}}),
+                          ("i3", {"Info": {"ScriptId": "s3"}, "Schedule": {"Days": NOT_THURSDAY}}),
+                      ])
+            for uid, name, t in (("m", "早班", "08:50"), ("e", "晚班", "21:30"))
+        ],
+        scripts=[
+            mas_script("s1", "MaaConfig", {"Info": {"Name": "s1", "Path": "D:\\MAA"}}),
+            mas_script("s2", "OkwwConfig", {"Info": {"Name": "s2", "Path": "D:\\ark\\okww"}}),
+            mas_script("s3", "MaaEndConfig", {"Info": {"Name": "s3", "Path": "D:\\MaaEnd"}}),
+        ],
+    )
     os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_AUTOMAS_DIR=str(AUTOMAS),
                       ARK_STATE_DIR=str(STATE), ARK_SHUTDOWN_AFTER_RUN="1",
                       ARK_SHUTDOWN_MIN_UPTIME="600", SERVERCHAN_KEY="",
@@ -1191,6 +1194,9 @@ def _part_shutdown_notice():
         def set(self, ns, key, value):
             self.d[(ns, key)] = value
 
+        def pop(self, ns, key):
+            return self.d.pop((ns, key), None)
+
     def engine(cutoff):
         sent = []
         return SimpleNamespace(
@@ -1222,10 +1228,11 @@ def _part_shutdown_notice():
     later = NIGHT + timedelta(minutes=STUCK_MIN)
     v = shutdown.decide(e, later)
     check(f"{STUCK_MIN} 分钟后还在判：没关下去", v.code, "not-down")
-    check("原因写着几点发的命令", "22:00" in v.reason and "没有关下去" in v.reason)
+    check("原因写着几点发的命令且系统日志读不出时提示核查", "22:00" in v.reason and "系统事件日志读不出" in v.reason)
     shutdown._say_if_moment_passed(e, later, v)
     check("pushed 「关机被取消」 at once", [(t, a) for t, _, a in e.sent], [(texts.SHUTDOWN_CANCELLED, True)])
-    check("one plain line with the time", e.sent[0][1] if e.sent else "", f"关机没成功（关机命令 22:00 发出，过了 {STUCK_MIN} 分钟机器还开着）")
+    check("one plain line with the time (fail-closed when system log unreadable)", e.sent[0][1] if e.sent else "",
+          f"关机没成功（关机命令 22:00 发出，过了 {STUCK_MIN} 分钟机器还开着；系统日志读不出，请核查是否被取消）")
     shutdown._say_if_moment_passed(e, later + timedelta(hours=1), shutdown.decide(e, later + timedelta(hours=1)))
     check("同一次没关下去：只推一次", len(e.sent), 1)
     check("文字是人话", texts.plain(e.sent[0][1]) if e.sent else [], [])
@@ -1553,16 +1560,20 @@ def _part_shutdown_stale_shift():
     STATE = TMP / "state"
     STATE.mkdir()
     (TMP / "history").mkdir()
-    doc = {"instances": [{"uid": "m"}, {"uid": "e"}]}
-    for uid, name, t, items in (("m", "早班", "09:00", ("s1", "s3", "s2")), ("e", "晚班", "21:30", ("s1",))):
-        doc[uid] = {"Info": {"Name": name, "TimeEnabled": True, "AfterAccomplish": "NoAction"},
-                    "SubConfigsInfo": {"TimeSet": {"t": {"Info": {"Enabled": True, "Time": t}}},
-                                       "QueueItem": {f"i{n}": {"Info": {"ScriptId": sid}} for n, sid in enumerate(items)}}}
-    (AUTOMAS / "config" / "QueueConfig.json").write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
-    scripts = {"instances": [{"uid": "s1"}, {"uid": "s2"}, {"uid": "s3"}]}
-    for uid, path in (("s1", "D:\\MAA"), ("s2", "D:\\ark\\okww"), ("s3", "D:\\MaaEnd")):
-        scripts[uid] = {"Info": {"Name": uid, "Path": path}, "SubConfigsInfo": {}}
-    (AUTOMAS / "config" / "ScriptConfig.json").write_text(json.dumps(scripts), encoding="utf-8")
+    write_mas_yaml(
+        AUTOMAS,
+        queues=[
+            mas_queue(uid, {"Name": name, "TimeEnabled": True, "AfterAccomplish": "NoAction"},
+                      times=[("t", {"Enabled": True, "Time": t})],
+                      items=[(f"i{n}", {"ScriptId": sid}) for n, sid in enumerate(items)])
+            for uid, name, t, items in (("m", "早班", "09:00", ("s1", "s3", "s2")), ("e", "晚班", "21:30", ("s1",)))
+        ],
+        scripts=[
+            mas_script("s1", "MaaConfig", {"Info": {"Name": "s1", "Path": "D:\\MAA"}}),
+            mas_script("s2", "OkwwConfig", {"Info": {"Name": "s2", "Path": "D:\\ark\\okww"}}),
+            mas_script("s3", "MaaEndConfig", {"Info": {"Name": "s3", "Path": "D:\\MaaEnd"}}),
+        ],
+    )
     os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_AUTOMAS_DIR=str(AUTOMAS),
                       ARK_STATE_DIR=str(STATE), ARK_SHUTDOWN_AFTER_RUN="1",
                       ARK_SHUTDOWN_MIN_UPTIME="600", SERVERCHAN_KEY="",
@@ -1693,16 +1704,20 @@ def _part_shutdown_whitelist():
     STATE = TMP / "state"
     STATE.mkdir()
     (TMP / "history").mkdir()
-    doc = {"instances": [{"uid": "m"}, {"uid": "e"}]}
-    for uid, name, t in (("m", "早班", "09:00"), ("e", "晚班", "21:30")):
-        doc[uid] = {"Info": {"Name": name, "TimeEnabled": True, "AfterAccomplish": "NoAction"},
-                    "SubConfigsInfo": {"TimeSet": {"t": {"Info": {"Enabled": True, "Time": t}}},
-                                       "QueueItem": {i: {"Info": {"ScriptId": i}} for i in ("s1", "s2", "s3")}}}
-    (AUTOMAS / "config" / "QueueConfig.json").write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
-    scripts = {"instances": [{"uid": "s1"}, {"uid": "s2"}, {"uid": "s3"}]}
-    for uid, path in (("s1", "D:\\MAA"), ("s2", "D:\\ark\\okww"), ("s3", "D:\\MaaEnd")):
-        scripts[uid] = {"Info": {"Name": uid, "Path": path}, "SubConfigsInfo": {}}
-    (AUTOMAS / "config" / "ScriptConfig.json").write_text(json.dumps(scripts), encoding="utf-8")
+    write_mas_yaml(
+        AUTOMAS,
+        queues=[
+            mas_queue(uid, {"Name": name, "TimeEnabled": True, "AfterAccomplish": "NoAction"},
+                      times=[("t", {"Enabled": True, "Time": t})],
+                      items=[(i, {"ScriptId": i}) for i in ("s1", "s2", "s3")])
+            for uid, name, t in (("m", "早班", "09:00"), ("e", "晚班", "21:30"))
+        ],
+        scripts=[
+            mas_script("s1", "MaaConfig", {"Info": {"Name": "s1", "Path": "D:\\MAA"}}),
+            mas_script("s2", "OkwwConfig", {"Info": {"Name": "s2", "Path": "D:\\ark\\okww"}}),
+            mas_script("s3", "MaaEndConfig", {"Info": {"Name": "s3", "Path": "D:\\MaaEnd"}}),
+        ],
+    )
     os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_AUTOMAS_DIR=str(AUTOMAS),
                       ARK_STATE_DIR=str(STATE), ARK_SHUTDOWN_AFTER_RUN="1",
                       ARK_SHUTDOWN_MIN_UPTIME="600", SERVERCHAN_KEY="",
@@ -1859,7 +1874,7 @@ def _part_shutdown_whitelist():
     from ark_relay.core.notify import route_of
     check("…routes to the group", route_of(title, alert=alert), "group")
     runwatch.check_overrun(e, past + timedelta(minutes=1),
-                           {"tasks": [{"queueId": "m", "taskId": "t1", "task_info": [{"name": "MaaEnd", "status": "运行"}]}]})
+                           {"tasks": [{"queueId": "m", "taskId": "t1", "task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "MaaEnd", "status": "运行"}}}}}}]})
     check("AUTO-MAS answers again a minute later, task unfinished: check_overrun does not push the same run",
           len(e.notifier.sent), 1)
     for later in (deadline + timedelta(minutes=2), deadline + timedelta(hours=3)):
@@ -1890,7 +1905,7 @@ def _part_shutdown_whitelist():
     e.notifier.sent.clear()
     e._scripts_running = lambda: True
     own_end = at(9, 13, 15) + timedelta(minutes=64 + runwatch.OVERRUN_SLACK_MIN)
-    unfinished = {"tasks": [{"queueId": "m", "taskId": "t1", "task_info": [{"name": "MaaEnd", "status": "运行"}]}]}
+    unfinished = {"tasks": [{"queueId": "m", "taskId": "t1", "task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "MaaEnd", "status": "运行"}}}}}}]}
     with mock.patch.object(runwatch, "planned_minutes", lambda *a: (20, 3)), \
             mock.patch.object(runwatch, "script_minutes", lambda eng, script, hh, mm, today: {"MaaEnd": 64}.get(script)):
         check("the loop is woken when MaaEnd's own time is up, not at the queue's 09:50",
@@ -2360,8 +2375,8 @@ def _part_skip_flag_collision():
         check("旧格式恢复标记照读", modes.skipped_today_all(S3, T0), ["早班"])
         modes.add_day_queue(S3, D3, "晚班")
         check("再跳晚班：两个都算今天跳过", modes.skipped_today_all(S3, T0), ["晚班", "早班"])
-        check("存的还是单个字符串（只有一个未生效）",
-              StateStore(S3).get("queues", f"skip_day:{D3}"), "晚班")
+        check("统一以列表存储（只有一个未生效也是列表）",
+              StateStore(S3).get("queues", f"skip_day:{D3}"), ["晚班"])
         msgs = modes.process_skip(S3, AM, T0)
         check("晚班停用了", live["晚班"], False)
         check("早班没被提前恢复", live["早班"], False)
@@ -2370,8 +2385,8 @@ def _part_skip_flag_collision():
         check("晚班的跳过标记用掉了", StateStore(S3).get("queues", f"skip_day:{D3}"), None)
         ok, _ = modes.unskip(S3, AM, "晚班", T0)
         check("取消晚班：晚班立刻恢复、早班仍停", (ok, live["晚班"], live["早班"]), (True, True, False))
-        check("剩下早班一条，存回单个 dict（旧版也读得懂）",
-              StateStore(S3).get("queues", "skip_restore"), {"queue": "早班", "day": D3, "last_time": "09:00"})
+        check("剩下早班一条，统一存列表",
+              StateStore(S3).get("queues", "skip_restore"), [{"queue": "早班", "day": D3, "last_time": "09:00"}])
         # two flags, same tick
         modes.add_day_queue(S3, D3, "晚班")
         ok, msg = modes.unskip(S3, AM, "中班", T0)
@@ -2412,7 +2427,7 @@ def _part_skip_flag_collision():
         StateStore(S4).set("queues", f"skip_day:{D3}", "早班")
         modes.process_skip(S4, AM, T0)
         check("停早班途中拨了晚班：晚班的跳过没被写掉",
-              StateStore(S4).get("queues", f"skip_day:{D3}"), "晚班")
+              StateStore(S4).get("queues", f"skip_day:{D3}"), ["晚班"])
         modes.process_skip(S4, AM, T0)
         check("下一拍晚班也停了", (live["早班"], live["晚班"]), (False, False))
     finally:
@@ -2672,17 +2687,14 @@ def _part_skip_sat_out():
     HIST = TMP / "history"
     HIST.mkdir()
 
-    (AUTOMAS / "config" / "QueueConfig.json").write_text(json.dumps({
-        "instances": [{"uid": "q1"}],
-        "q1": {"Info": {"Name": "晚班", "TimeEnabled": True},
-               "SubConfigsInfo": {
-                   "TimeSet": {"t1": {"Info": {"Enabled": True, "Time": "21:30"}}},
-                   "QueueItem": {"i1": {"Info": {"ScriptId": "s1"}}}}}}), encoding="utf-8")
-    (AUTOMAS / "config" / "ScriptConfig.json").write_text(json.dumps({
-        "instances": [{"uid": "s1"}],
-        "s1": {"Info": {"Name": "arknights", "Path": "D:\\MAA-v5.1.0-win-x64"},
-               "SubConfigsInfo": {"UserData": {"u1": {"Info": {"Name": "arknights"}}}}}}),
-        encoding="utf-8")
+    write_mas_yaml(
+        AUTOMAS,
+        queues=[mas_queue("q1", {"Name": "晚班", "TimeEnabled": True},
+                          times=[("t1", {"Enabled": True, "Time": "21:30"})],
+                          items=[("i1", {"ScriptId": "s1"})])],
+        scripts=[mas_script("s1", "MaaConfig", {"Info": {"Name": "arknights", "Path": "D:\\MAA-v5.1.0-win-x64"}},
+                            users=[("u1", {"Info": {"Name": "arknights"}})])],
+    )
 
     os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS),
                       ARK_STATE_DIR=str(STATE), SERVERCHAN_KEY="")
@@ -2847,7 +2859,7 @@ def _part_place_desktop_bat():
 
 
 def _part_statestore_main():
-    """state.json：一个文件、登记过的字段才能写、原子落盘、旧文件自动迁入。"""
+    """state.db：唯一的状态真源、登记过的字段才能写、事务落盘、旧散文件和 state.json 一律不认。"""
     import json, logging
 
     from ark_relay.core.statestore import StateStore
@@ -2867,12 +2879,14 @@ def _part_statestore_main():
     s = StateStore(d)
     print("[空目录：读到空段，不落盘]")
     check("weekly 空", s.section("weekly"), {})
-    check("还没有文件", (d / "state.json").exists(), False)
+    check("还没有文件", sorted(p.name for p in d.iterdir()), [])
 
     print("[登记过的能写，没登记的拒绝]")
     s.set("weekly", "garden", {"done_week": "2026-W37"})
     check("写进去", s.get("weekly", "garden"), {"done_week": "2026-W37"})
-    check("落盘了", json.loads((d / "state.json").read_text(encoding="utf-8"))["weekly"]["garden"], {"done_week": "2026-W37"})
+    check("落盘了（另开只读实例从 state.db 读回）",
+          StateStore(d, read_only=True).get("weekly", "garden"), {"done_week": "2026-W37"})
+    check("不再导出 state.json", (d / "state.json").exists(), False)
     try:
         s.set("weekly", "made_up", 1); check("未登记键被拒", False, True)
     except KeyError as e:
@@ -2888,38 +2902,24 @@ def _part_statestore_main():
     s2.set("versions", "okww", "v3.6.7")
     check("第一个实例也看到", s.get("versions", "okww"), "v3.6.7")
 
-    print("[旧文件迁入]")
+    print("[旧散文件不再迁入：留在目录里也不读]")
     d2 = tmpdir()
     (d2 / "garden.json").write_text(json.dumps({"done_week": "2026-W36"}), encoding="utf-8")
-    (d2 / "weeklyboss.json").write_text(json.dumps({"index": 1, "name": "千傀重楼", "done_week": "2026-W37"}), encoding="utf-8")
     (d2 / "okww-version.txt").write_text("v3.6.7", encoding="utf-8")
-    (d2 / "annihilation.json").write_text("{}", encoding="utf-8")   # 空的不迁
-    t = StateStore(d2)
-    check("garden 迁入", t.get("weekly", "garden"), {"done_week": "2026-W36"})
-    check("boss 迁入", t.get("weekly", "boss")["name"], "千傀重楼")
-    check("版本迁入", t.get("versions", "okww"), "v3.6.7")
-    check("空文件不迁", t.get("weekly", "annihilation"), None)
-    check("旧文件改名保留", (d2 / "garden.json.migrated").exists() and not (d2 / "garden.json").exists(), True)
-    check("再来一个实例不重复迁", StateStore(d2).get("weekly", "garden"), {"done_week": "2026-W36"})
+    (d2 / "report-2026-09-06.sent").write_text("", encoding="utf-8")
+    t2 = StateStore(d2)
+    check("旧文件的值没进状态库", (t2.get("weekly", "garden"), t2.get("versions", "okww"),
+                                t2.get("marks", "report:2026-09-06")), (None, None, None))
+    check("旧文件原样留着，不改名", sorted(p.name for p in d2.iterdir()),
+          ["garden.json", "okww-version.txt", "report-2026-09-06.sent"])
 
-    print("[按天/按卡池的旧标记也迁：一次全搬]")
     d3 = tmpdir()
-    (d3 / "report-2026-09-06.sent").write_text("", encoding="utf-8")
-    (d3 / "interim-2026-09-06.sent").write_text("7", encoding="utf-8")
-    (d3 / "interim-2026-09-05.sent").write_text("", encoding="utf-8")     # 旧空标记
-    (d3 / "banner-明日方舟-202609041200.sent").write_text("", encoding="utf-8")
-    (d3 / "skip-next-shutdown.flag").write_text("skip", encoding="utf-8")
-    (d3 / "shutdown-skipped.txt").write_text("2026-09-06:1", encoding="utf-8")
-    (d3 / "pending.json").write_text(json.dumps({"MaaEnd|endfield": {"run_id": "x"}}), encoding="utf-8")
     u = StateStore(d3)
-    check("日报标记", u.get("marks", "report:2026-09-06"), True)
-    check("临时日报带条数", u.get("marks", "interim:2026-09-06"), "7")
-    check("旧空标记原样保留（条数不详）", u.get("marks", "interim:2026-09-05"), "")
-    check("卡池标记", u.get("marks", "banner:明日方舟-202609041200"), True)
-    check("别关机开关", u.get("modes", "skip_next_shutdown"), True)
-    check("被吃掉的关机机会", u.get("modes", "shutdown_skipped"), "2026-09-06:1")
-    check("告警队列", u.get("queues", "pending"), {"MaaEnd|endfield": {"run_id": "x"}})
-    check("旧文件都改名了", sorted(p.name for p in d3.glob("*.sent")), [])
+    u.set("marks", "report:2026-09-06", True)
+    u.set("marks", "interim:2026-09-06", "7")
+    u.set("marks", "interim:2026-09-05", "")     # 旧空标记
+    u.set("marks", "banner:明日方舟-202609041200", True)
+    u.set("queues", "pending", {"MaaEnd|endfield": {"run_id": "x"}})
 
     print("[State 读回来的语义没变]")
     from ark_relay.core.ledger import State
@@ -2946,65 +2946,39 @@ def _part_statestore_main():
     st.mark_report_sent("2026-09-07")
     check("写完能读回", st.report_sent("2026-09-07"), True)
 
-    print("[state.json 已存在时，后来才补的旧文件也要迁——不能只在首次建档时迁]")
-    d4 = tmpdir()
     import ark_relay.core.statestore as SS
-    SS._SWEPT.clear()
-    first = StateStore(d4)
-    first.set("weekly", "garden", {"done_week": "2026-W37"})    # 先有了 state.json
-    (d4 / "report-2026-09-07.sent").write_text("", encoding="utf-8")
-    (d4 / "pending.json").write_text(json.dumps({"MaaEnd|endfield": {"run_id": "y"}}), encoding="utf-8")
-    (d4 / "gameupdate-pending.json").write_text(json.dumps({"鸣潮": "客户端待更新"}), encoding="utf-8")
-    SS._SWEPT.clear()                                            # 模拟下一次进程启动
-    later = StateStore(d4)
-    check("后补的日报标记迁进来了", later.get("marks", "report:2026-09-07"), True)
-    check("后补的告警队列迁进来了", later.get("queues", "pending"), {"MaaEnd|endfield": {"run_id": "y"}})
-    check("后补的待更新登记迁进来了", later.get("updates", "gameupdate_pending"), {"鸣潮": "客户端待更新"})
-    check("原有的值没被动", later.get("weekly", "garden"), {"done_week": "2026-W37"})
-    check("旧文件收走了", sorted(p.name for p in d4.glob("*.sent")), [])
 
-    print("[state.json 里已有值时，旧文件不许覆盖它]")
-    d5 = tmpdir()
-    SS._SWEPT.clear()
-    s5 = StateStore(d5)
-    s5.set("versions", "okww", "v3.6.7")
-    (d5 / "okww-version.txt").write_text("v3.6.5", encoding="utf-8")   # 陈旧的遗留
-    SS._SWEPT.clear()
-    check("以 state.json 为准", StateStore(d5).get("versions", "okww"), "v3.6.7")
-    check("陈旧文件也收走", (d5 / "okww-version.txt").exists(), False)
-
-    print("[state.json unreadable: fail-closed, copied aside before anything can overwrite it, never wiped]")
+    print("[state.db unreadable: fail-closed, copied aside before anything can overwrite it, never wiped]")
     import os
     d6 = tmpdir()
     SS._SWEPT.clear()
     SS._CORRUPT_SAID.clear()
-    broken1 = '{"weekly": {"garden": {"done_week": "2026-W4'
-    (d6 / "state.json").write_text(broken1, encoding="utf-8")
-    os.utime(d6 / "state.json", (1_790_000_000, 1_790_000_000))
+    broken1 = b"NOT-A-SQLITE-DB weekly garden 2026-W4"
+    (d6 / SS.DB_FILE).write_bytes(broken1)
+    os.utime(d6 / SS.DB_FILE, (1_790_000_000, 1_790_000_000))
     sw = Warns("ark.statestore")
     try:
         StateStore(d6).section("weekly")
-        check("损坏文件读失败必须 fail-closed 抛 StateCorruptError", False, True)
+        check("损坏状态库读失败必须 fail-closed 抛 StateCorruptError", False, True)
     except SS.StateCorruptError:
-        check("损坏文件读失败必须 fail-closed 抛 StateCorruptError", True, True)
-    copies = sorted(d6.glob("state.json.corrupt-*"))
+        check("损坏状态库读失败必须 fail-closed 抛 StateCorruptError", True, True)
+    copies = sorted(d6.glob("state.db.corrupt-*"))
     check("另存了一份", len(copies), 1)
-    check("另存的是原样", copies and copies[0].read_text(encoding="utf-8"), broken1)
+    check("另存的是原样", copies and copies[0].read_bytes(), broken1)
     check("日志记录了另存文件名", any(copies[0].name in ln for ln in sw.lines) if copies else False, True)
     try:
         StateStore(d6).set("versions", "okww", "v3.6.7")
-        check("损坏文件写操作 fail-closed 拒绝覆写清盘", False, True)
+        check("损坏状态库写操作 fail-closed 拒绝覆写清盘", False, True)
     except SS.StateCorruptError:
-        check("损坏文件写操作 fail-closed 拒绝覆写清盘", True, True)
-    check("损坏原文件未被覆写且未建空 state.db",
-          ((d6 / "state.json").read_text(encoding="utf-8"), (d6 / SS.DB_FILE).exists()), (broken1, False))
-    (d6 / "state.json").write_text("{bad", encoding="utf-8")
-    os.utime(d6 / "state.json", (1_790_000_100, 1_790_000_100))
+        check("损坏状态库写操作 fail-closed 拒绝覆写清盘", True, True)
+    check("损坏原文件未被覆写", (d6 / SS.DB_FILE).read_bytes(), broken1)
+    (d6 / SS.DB_FILE).write_bytes(b"{bad")
+    os.utime(d6 / SS.DB_FILE, (1_790_000_100, 1_790_000_100))
     try:
         StateStore(d6).get("versions", "okww")
     except SS.StateCorruptError:
         pass
-    check("又坏了（新的 mtime）再存一份", len(list(d6.glob("state.json.corrupt-*"))), 2)
+    check("又坏了（新的 mtime）再存一份", len(list(d6.glob("state.db.corrupt-*"))), 2)
 
     print("\n[清单-1108 A-07：同一进程里另一个实例刚写过，mtime 碰巧一样也不读旧缓存；写的副本是深拷贝]")
     d7 = tmpdir()
@@ -3017,16 +2991,15 @@ def _part_statestore_main():
     check("a 写过之后，b 读到的是新的（不是 mtime 相同的旧缓存）", b.get("updates", "queue_skips"), [])
     c = StateStore(d7)
     c.set("updates", "queue_skips", [{"script": "OK-WW"}])
-    data = c._writable()
+    data = {"updates": c.section("updates")}
     data["updates"]["queue_skips"].append({"script": "MaaEnd"})
     check("改写副本里的列表，不动缓存", c.get("updates", "queue_skips"), [{"script": "OK-WW"}])
 
 
 def _part_state_read_lock():  # noqa: C901
-    """state.json reads that a Windows lock refuses, and alarm day marks written by two
+    """state.db reads that a Windows lock refuses, and alarm day marks written by two
 writers: no alarm pushed twice, no mark lost, no relay state lost.
     """
-    import json
     import logging
     import os
     import types
@@ -3037,7 +3010,6 @@ writers: no alarm pushed twice, no mark lost, no relay state lost.
 
     DAY = "2026-10-08"
     MARK = f"alerted:{DAY}"
-    REAL_READ_TEXT = Path.read_text
     REAL_OPEN_CONN = statestore._open_conn
     NO_WAITS = (0.0, 0.0, 0.0)
 
@@ -3058,7 +3030,7 @@ writers: no alarm pushed twice, no mark lost, no relay state lost.
 
 
     class read_fails:
-        """拦截 state.db 连接与旧 state.json 读取以模拟 Windows 锁/IO 报错。"""
+        """拦截 state.db 连接以模拟 Windows 锁/IO 报错。"""
 
         def __init__(self, exc=None):
             self.exc = exc or PermissionError(13, "state.db being scanned (test)")
@@ -3068,22 +3040,14 @@ writers: no alarm pushed twice, no mark lost, no relay state lost.
             self.waits = statestore.LOCK_WAITS
             statestore.LOCK_WAITS = NO_WAITS
 
-            def _read(path, *a, **kw):
-                if Path(path).name == statestore.FILE:
-                    self.tries += 1
-                    raise self.exc
-                return REAL_READ_TEXT(path, *a, **kw)
-
             def _open(db_path, *a, **kw):
                 self.tries += 1
                 raise self.exc
 
-            Path.read_text = _read
             statestore._open_conn = _open
             return self
 
         def __exit__(self, *a):
-            Path.read_text = REAL_READ_TEXT
             statestore._open_conn = REAL_OPEN_CONN
             statestore.LOCK_WAITS = self.waits
 
@@ -3112,34 +3076,38 @@ writers: no alarm pushed twice, no mark lost, no relay state lost.
 
 
     def folder(data=None):
+        """A state folder whose state.db holds `data` ({section: {key: value}}); nothing of
+        it read by this process yet."""
         d = tmpdir()
         if data is not None:
-            (d / statestore.FILE).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            statestore._open_conn(d / statestore.DB_FILE, init=True).close()
+            seed = StateStore(d)
+            for sec, kv in data.items():
+                for k, v in kv.items():
+                    seed.set(sec, k, v)
+            forget(d)
         return d
 
 
     def bump(d, by=5):
         """推进主库 mtime，模拟外部写盘。"""
-        p = d / statestore.DB_FILE if (d / statestore.DB_FILE).exists() else d / statestore.FILE
+        p = d / statestore.DB_FILE
         st = p.stat()
         os.utime(p, (st.st_atime, st.st_mtime + by))
 
 
     def on_disk(d):
-        if (d / statestore.DB_FILE).exists():
-            return StateStore(d)._load(fresh=True)
-        return json.loads(REAL_READ_TEXT(d / statestore.FILE, encoding="utf-8"))
+        return StateStore(d)._load(fresh=True)
 
 
     def corrupt_copies(d):
-        return sorted(p.name for p in list(d.glob(statestore.FILE + ".corrupt-*")) + list(d.glob(statestore.DB_FILE + ".corrupt-*")))
+        return sorted(p.name for p in d.glob(statestore.DB_FILE + ".corrupt-*"))
 
 
     def forget(d):
         """This process has read nothing of `d` yet (a relay just started)."""
-        for name in (statestore.DB_FILE, statestore.FILE):
-            getattr(statestore, "_LAST_GOOD", {}).pop(str(d / name), None)
-            getattr(statestore, "_UNREAD", {}).pop(str(d / name), None)
+        getattr(statestore, "_LAST_GOOD", {}).pop(str(d / statestore.DB_FILE), None)
+        getattr(statestore, "_UNREAD", {}).pop(str(d / statestore.DB_FILE), None)
 
 
     def section(title, fn):
@@ -3150,7 +3118,6 @@ writers: no alarm pushed twice, no mark lost, no relay state lost.
         except Exception as exc:  # noqa: BLE001
             check(f"{title}: ran to the end", f"{type(exc).__name__}: {exc}", "")
         finally:
-            Path.read_text = REAL_READ_TEXT
             statestore._open_conn = REAL_OPEN_CONN
 
 
@@ -3168,25 +3135,29 @@ writers: no alarm pushed twice, no mark lost, no relay state lost.
               (again, eng.notifier.sent.count(title)), (True, 1))
         check("state.db locked: its day mark still reads as sent", marked, True)
         check("a healthy file a lock refused is not copied aside", corrupt_copies(d), [])
-        check("no WARNING / ERROR (group message) for a lock on a plain read", LINES.lines, [])
+        check("first read refusal logs one ERROR straight to group",
+              (len(LINES.lines), "读不出来" in LINES.lines[0] if LINES.lines else False), (1, True))
         check("the lock gone, the next read sees what the other writer wrote",
               eng.state.store.get("versions", "okww"), "v9")
 
 
     def item1b():
         d = folder({"marks": {MARK: ["k"]}, "modes": {"debug_until": "2026-10-08 23:00"}})
-        before = (d / statestore.FILE).read_bytes()
         cold = StateStore(d)
         forget(d)
         cold._data = None
+        raised = ""
         with read_fails() as lock:
-            cold.get("marks", MARK)
+            try:
+                cold.get("marks", MARK)
+            except statestore.StateCorruptError:
+                raised = "StateCorruptError"
+        check("a never-read locked state.db fails closed with StateCorruptError", raised, "StateCorruptError")
         check("a first read waits the lock out before giving up", lock.tries, len(NO_WAITS) + 1)
         check("the lock gone, the same instance reads the file (nothing cached from the lock)",
               cold.get("marks", MARK), ["k"])
-        check("the original state.json backup is preserved", (d / statestore.JSON_BACKUP_FILE).read_bytes(), before)
         check("and not copied aside", corrupt_copies(d), [])
-        check("no WARNING / ERROR", LINES.lines, [])
+        check("first refusal logs one ERROR", len(LINES.lines), 1)
 
 
     def item1c():
@@ -3196,7 +3167,8 @@ writers: no alarm pushed twice, no mark lost, no relay state lost.
         with read_fails() as lock:
             got = (StateStore(d).get("marks", MARK), StateStore(d).get("modes", "skip_next_shutdown"))
         check("a store built per call answers with what this process read last", got, (["k"], True))
-        check("and does not sleep through the lock waits for it", lock.tries, 2)
+        check("first refusal waits LOCK_WAITS, second skips sleep while refusal run is active",
+              lock.tries, len(NO_WAITS) + 2)
 
 
     def item1d():
@@ -3219,30 +3191,24 @@ writers: no alarm pushed twice, no mark lost, no relay state lost.
 
 
     def item1e():
+        import sqlite3
         d = folder()
-        (d / statestore.FILE).write_text("[1, 2]", encoding="utf-8")
+        other = sqlite3.connect(str(d / statestore.DB_FILE))
+        other.execute("CREATE TABLE notkv (x)")
+        other.commit()
+        other.close()
+        (d / (statestore.DB_FILE + "-wal")).write_bytes(b"fake-wal")
+        (d / (statestore.DB_FILE + "-shm")).write_bytes(b"fake-shm")
         try:
             StateStore(d).get("marks", MARK)
             got = "NO_ERROR"
         except statestore.StateCorruptError:
             got = "StateCorruptError"
-        check("state.json holding a list (not a table) fails closed with StateCorruptError", got, "StateCorruptError")
-        check("and is copied aside before anything overwrites it", len(corrupt_copies(d)), 1)
-
-
-    def item1f():
-        d = folder({"versions": {"code": "20261017"}, "marks": {MARK: ["k"]}})
-        (d / "okww-version.txt").write_text("v3.6.5", encoding="utf-8")
-        forget(d)
-        statestore._SWEPT.discard(str(d))
-        with read_fails():
-            StateStore(d)
-        check("legacy sweep with state.json locked leaves it as it was", on_disk(d),
-              {"versions": {"code": "20261017"}, "marks": {MARK: ["k"]}})
-        check("and moves no legacy file", (d / "okww-version.txt").exists(), True)
-        StateStore(d)
-        check("the lock gone, the next StateStore sweeps it in",
-              (on_disk(d)["versions"].get("okww"), on_disk(d)["marks"].get(MARK)), ("v3.6.5", ["k"]))
+        check("state.db that is SQLite but holds no kv table fails closed with StateCorruptError", got, "StateCorruptError")
+        copies = corrupt_copies(d)
+        check("db + wal + shm are all copied aside before anything overwrites them",
+              (len(copies), any(c.endswith("-wal") for c in copies), any(c.endswith("-shm") for c in copies)),
+              (3, True, True))
 
 
     def item2():
@@ -3261,12 +3227,11 @@ writers: no alarm pushed twice, no mark lost, no relay state lost.
               (True, True))
 
 
-    for title, fn in (("1a: state.json locked after an alarm went out: not pushed again", item1a),
-                      ("1b: the first read of state.json locked", item1b),
-                      ("1c: a store built per call while state.json is locked", item1c),
+    for title, fn in (("1a: state.db locked after an alarm went out: not pushed again", item1a),
+                      ("1b: the first read of state.db locked", item1b),
+                      ("1c: a store built per call while state.db is locked", item1c),
                       ("1d: a write whose read meets an OSError other than a lock", item1d),
-                      ("1e: state.json that is JSON but not a table", item1e),
-                      ("1f: the legacy sweep while state.json is locked", item1f),
+                      ("1e: state.db that is SQLite but not the relay's table", item1e),
                       ("2: two writers marking one day's alarms", item2)):
         section(title, fn)
 
@@ -3290,9 +3255,7 @@ def _part_state_unread():
 
     TMP = tmpdir()
     AUTOMAS = TMP / "AUTO-MAS"
-    (AUTOMAS / "config").mkdir(parents=True)
-    (AUTOMAS / "config" / "QueueConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
-    (AUTOMAS / "config" / "ScriptConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
+    write_mas_yaml(AUTOMAS, queues=[], scripts=[])
     (TMP / "history").mkdir()
     os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_AUTOMAS_DIR=str(AUTOMAS),
                       ARK_STATE_DIR=str(TMP / "state"),
@@ -3350,15 +3313,18 @@ def _part_state_unread():
     st.update("weekly", "garden", lambda _: {"done_week": "2026-W45"})
     path = d / statestore.DB_FILE
 
-    print("[读不出来：一条 INFO，接着用上次读到的，写照样报错]")
+    print("[读不出来：首次拒读立刻一条 ERROR 报群，接着用上次读到的，写照样报错]")
     rows.rows.clear()
+    at_errwatch.clear()
     lock["on"] = True
     lock["tries"] = 0
-    # 新建实例读不出来：返回上次读到的缓存并记录 refused_since
+    # 新建实例读不出来：返回上次读到的缓存并记录 refused_since，立刻记一条 ERROR
     check("新建的实例读不出来：拿到的是上次读到的那份", statestore.StateStore(d).get("weekly", "garden"),
           {"done_week": "2026-W45"})
     check("记下了从什么时候开始读不出来", statestore.refused_since(path), 1000.0)
-    check("一条 INFO", levels(), ["INFO"])
+    check("首次拒读立刻一条 ERROR（同时记 DEBUG 详情，不等 10 分钟）",
+          [lv for lv in levels() if lv != "DEBUG"], ["ERROR"])
+    check("这条 ERROR 立刻到了 errwatch 挂的 logger（直推群）", at_errwatch.count("ERROR"), 1)
     raised = ""
     try:
         st.update("weekly", "garden", lambda _: {"done_week": "2026-W46"})
@@ -3368,24 +3334,14 @@ def _part_state_unread():
     lock["tries"] = 0
     st.get("weekly", "garden")
     check("读不出来期间每次读都再去读主库（不用过期缓存）", lock["tries"], 1)
-    check("还是只有那一条 INFO", levels(), ["INFO"])
+    check("同一段拒读里不重复发第二条 ERROR", [lv for lv in levels() if lv != "DEBUG"], ["ERROR"])
 
-    print("\n[连着 10 分钟读不出来：一条进群的 WARNING，同一段里不再重复]")
-    check("和别的中断报警同一个时长", (statestore.UNREAD_WARN_S, statestore.UNREAD_RETRY_S), (600, 45))
-    from ark_relay.features.phone import Mailbox
-    check("就是 Mailbox.OUTAGE_SEC", float(statestore.UNREAD_WARN_S), float(Mailbox.OUTAGE_SEC))
-    clock[0] = 1000.0 + 599
-    st.get("weekly", "garden")
-    check("599 秒：还没有 WARNING", "WARNING" in levels(), False)
-    clock[0] = 1000.0 + 600
-    st.get("weekly", "garden")
-    w = [(m, r) for lv, m, r in rows.rows if lv == "WARNING"]
-    check("600 秒：一条 WARNING，没标自己好了，说 10 分钟、带原因",
-          [(r, "10 分钟" in m, "PermissionError" in m) for m, r in w], [(False, True, True)])
-    check("这条 WARNING 到了 errwatch 挂的那个 logger（会进群）", at_errwatch.count("WARNING"), 1)
+    print("\n[重读间隔保持 45 秒；持续拒读期间不再刷屏]")
+    check("重读间隔仍为 45 秒，已无 UNREAD_WARN_S 延迟窗口",
+          (statestore.UNREAD_RETRY_S, hasattr(statestore, "UNREAD_WARN_S")), (45, False))
     clock[0] = 1000.0 + 1800
     st.get("weekly", "garden")
-    check("再过 20 分钟：不再发第二条", levels().count("WARNING"), 1)
+    check("过了 30 分钟：同一段拒读里仍只有首条 ERROR", levels().count("ERROR"), 1)
 
     print("\n[读回来了：一条 INFO，说之前报过；再锁住是新的一段]")
     lock["on"] = False
@@ -3400,10 +3356,8 @@ def _part_state_unread():
     clock[0] = 5000.0
     rows.rows.clear()
     statestore.StateStore(d).get("weekly", "garden")
-    check("再锁住：新的一段从这次算起", statestore.refused_since(path), 5000.0)
-    clock[0] = 5000.0 + 600
-    st.get("weekly", "garden")
-    check("新的一段到 10 分钟：又一条 WARNING", levels().count("WARNING"), 1)
+    check("再锁住：新的一段从这次算起且立刻再报一条 ERROR",
+          (statestore.refused_since(path), levels().count("ERROR")), (5000.0, 1))
     lock["on"] = False
     st.get("weekly", "garden")
 
@@ -3472,14 +3426,32 @@ def _part_state_unread():
     check("next_deadline 里有它", e3.next_deadline(NOW), (NOW + timedelta(seconds=45), "重读 AUTO-MAS 的 history.db"))
     collector._db_fail_streak[0] = 0
 
-    hist = TMP / "history2"
-    young = hist / "2026-11-08" / "MAA" / "10-00-00.json"
-    young.parent.mkdir(parents=True)
-    young.write_text("{}", encoding="utf-8")
+    import sqlite3
+    base2 = TMP / "mas2"
+    hist = base2 / "history"
+    hist.mkdir(parents=True)
+    db2 = base2 / "data" / "history.db"
+    db2.parent.mkdir(parents=True)
+    con2 = sqlite3.connect(db2)
+    con2.execute(
+        "CREATE TABLE records (id TEXT, time TEXT, date TEXT, username TEXT, "
+        "script_name TEXT, message TEXT, data TEXT, log_path TEXT, timestamp REAL)"
+    )
+    con2.execute(
+        "INSERT INTO records VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("rid-young", "2026-11-08T10:00:00", "2026-11-08", "arknights", "MAA",
+         "Success!", "{}", "2026-11-08/rid-young/0.log", 1.0),
+    )
+    con2.commit()
+    con2.close()
+    collector._db_log_missing.clear()
+    before_scan = datetime.now(tz=SERVER_TZ).timestamp()
     collector.scan(hist, set())
     check("扫到一条没日志的新记录：记下它 120 秒后补记", len(collector._put_off), 1)
-    check("…时刻就是它写下后 120 秒", round(collector._put_off[0] - young.stat().st_mtime), 120)
-    (young.with_suffix(".log")).write_text("", encoding="utf-8")
+    check("…时刻约在扫描后 120 秒", abs((collector._put_off[0] - before_scan) - 120) < 5, True)
+    log_p = hist / "2026-11-08" / "rid-young" / "0.log"
+    log_p.parent.mkdir(parents=True, exist_ok=True)
+    log_p.write_text("", encoding="utf-8")
     collector.scan(hist, set())
     check("日志来了：不再等", collector._put_off, [])
 
@@ -3534,7 +3506,6 @@ def _part_atomic_write():
     STATE_WRITERS = (
         "ark_relay/features/collect_retry.py",   # collect-retry/failures.json, <day>.json
         "ark_relay/features/report.py",          # tacet-shots-<day>.sent
-        "boot_stages.py",                               # evidence-source-notified.json
         "ark_relay/features/phone.py",            # ntfy-<utc day>.json
         "ark_relay/features/errwatch.py",         # alert day file re-seeded from COS
         "ark_relay/features/evidence.py",        # evidence/gofile.json
@@ -3547,6 +3518,10 @@ def _part_atomic_write():
         check(f"{name} has no direct state-file overwrite", direct, [])
         check(f"{name} writes via atomic_write_*",
               bool(re.search(r"atomic_write_(text|bytes)\(", src)), True)
+    boot_src = (ROOT / "boot_stages.py").read_text(encoding="utf-8")
+    check("boot_stages.py has no direct state-file overwrite",
+          [f"boot_stages.py:{boot_src[:m.start()].count(chr(10)) + 1}"
+           for m in DIRECT_OVERWRITE.finditer(boot_src)], [])
 
 
 def _part_state_pending():
@@ -3592,7 +3567,7 @@ def _part_state_pending():
 
 
 def _part_statestore_threads():
-    """Two threads writing state.json must not lose each other's key."""
+    """Two threads writing state.db must not lose each other's key."""
     import os
     import threading
     import time
@@ -3603,12 +3578,14 @@ def _part_statestore_threads():
     print("[a second writer runs while the first is between its read and its write]")
     d = tmpdir()
     StateStore(d).set("queues", "phone_seen", [])
-    real_write = statestore.atomic_write_text
+    # The writer's read inside its transaction (_prepare_write_conn reads the table after
+    # BEGIN IMMEDIATE): slowed down once, so the other thread tries to write in between.
+    real_read = statestore._read_kv
     errors: list = []
     other: list = []
 
-    def slow_first_write(path, text, *a, **k):
-        # Only the first write is slowed down: the engine-thread writer below.
+    def slow_first_write(conn):
+        # Only the first read is slowed down: the engine-thread writer below.
         if not other:
             def phone_thread():
                 try:
@@ -3619,13 +3596,13 @@ def _part_statestore_threads():
             other.append(t)
             t.start()
             time.sleep(0.3)          # the phone thread gets every chance to write now
-        return real_write(path, text, *a, **k)
+        return real_read(conn)
 
-    statestore.atomic_write_text = slow_first_write
+    statestore._read_kv = slow_first_write
     try:
         StateStore(d).set("modes", "debug_until", "2026-10-13 21:10")
     finally:
-        statestore.atomic_write_text = real_write
+        statestore._read_kv = real_read
     other[0].join(5)
     s = StateStore(d)
     check("the engine thread's key is there", s.get("modes", "debug_until"), "2026-10-13 21:10")
@@ -3635,19 +3612,19 @@ def _part_statestore_threads():
     print("\n[pop is under the same lock]")
     other.clear()
 
-    def slow_first_write2(path, text, *a, **k):
+    def slow_first_write2(conn):
         if not other:
             t = threading.Thread(target=lambda: StateStore(d).set("queues", "phone_seen", ["ntfy-2"]))
             other.append(t)
             t.start()
             time.sleep(0.3)
-        return real_write(path, text, *a, **k)
+        return real_read(conn)
 
-    statestore.atomic_write_text = slow_first_write2
+    statestore._read_kv = slow_first_write2
     try:
         StateStore(d).pop("modes", "debug_until")
     finally:
-        statestore.atomic_write_text = real_write
+        statestore._read_kv = real_read
     other[0].join(5)
     s = StateStore(d)
     check("the popped key is gone", s.get("modes", "debug_until"), None)
@@ -3655,7 +3632,7 @@ def _part_statestore_threads():
 
     print("\n[two writes of the same file never share a temp file]")
     d2 = tmpdir()
-    target = d2 / "state.json"
+    target = d2 / "errwatch-queue.json"
     real_fsync = config.os.fsync
     inner_err: list = []
     nested = []
@@ -3681,28 +3658,24 @@ def _part_statestore_threads():
     check("the inner write did not fail", inner_err, [])
     check("the outer write did not fail", repr(outer_err) if outer_err else None, None)
     check("the last write wins, whole", target.read_bytes(), b'{"a": 1}')
-    check("no temp file left behind", sorted(p.name for p in d2.iterdir()), ["state.json"])
+    check("no temp file left behind", sorted(p.name for p in d2.iterdir()), ["errwatch-queue.json"])
 
-    print("\n[a temp file a power cut left behind is removed at the next start once it is a day old]")
+    print("\n[temp files a kill or power cut left in the state folder are removed at the next start]")
     d3 = tmpdir()
-    (d3 / "state.json").write_text("{}", encoding="utf-8")
     old_tmp = d3 / "state.json.abc123.tmp"
-    fresh_tmp = d3 / "state.json.def456.tmp"
+    fresh_tmp = d3 / "errwatch-queue.json.def456.tmp"
     legacy_tmp = d3 / "state.json.tmp"
-    other_tmp = d3 / "ledger-2026-10-13.jsonl.xyz.tmp"
-    for f in (old_tmp, fresh_tmp, legacy_tmp, other_tmp):
+    queue_tmp = d3 / "errwatch-queue.json.xyz.tmp"
+    keep = d3 / "errwatch-queue.json"
+    for f in (old_tmp, fresh_tmp, legacy_tmp, queue_tmp, keep):
         f.write_text("{", encoding="utf-8")
-    two_days_ago = time.time() - 2 * 86400
-    for f in (old_tmp, legacy_tmp, other_tmp):
-        os.utime(f, (two_days_ago, two_days_ago))
+    stale = time.time() - statestore.STRAY_TMP_AGE_S - 60
+    for f in (old_tmp, legacy_tmp, queue_tmp):
+        os.utime(f, (stale, stale))
     statestore._SWEPT.discard(str(d3))
     statestore.StateStore(d3)
-    present = {p.name for p in d3.iterdir()}
-    check("old state.json temp files are gone, a fresh one (a live write), other files, and state.db stay",
-          (old_tmp.name not in present, legacy_tmp.name not in present,
-           fresh_tmp.name in present, other_tmp.name in present,
-           statestore.DB_FILE in present, statestore.JSON_BACKUP_FILE in present),
-          (True, True, True, True, True, True))
+    check("stale temp files are gone; a fresh one (a live write) and the real file stay",
+          sorted(p.name for p in d3.iterdir()), sorted([fresh_tmp.name, keep.name]))
 
 
 def _part_alarm_hold_root_cure():
@@ -3939,16 +3912,12 @@ def _part_alarm_hold_root_cure():
           (True, True, False))
 
 
-def _part_statestore_stat_and_legacy_errors():
-    """Slice F regressions: stat() transient/persistent OSError in _load(fresh=True), and
-    _sweep_legacy skipping unreadable LEGACY files without renaming them to .migrated."""
-    import json
-
+def _part_statestore_stat_errors():
+    """Slice F regressions: stat() transient/persistent OSError in _load(fresh=True)."""
     from ark_relay.core import statestore
     from ark_relay.core.statestore import StateStore
 
     REAL_STAT = Path.stat
-    REAL_READ = Path.read_text
     REAL_WAITS = statestore.LOCK_WAITS
     NO_WAITS = (0.0, 0.0, 0.0)
 
@@ -3980,8 +3949,10 @@ def _part_statestore_stat_and_legacy_errors():
         "updates": {"preupdate": {"day": "2026-11-26"}},
         "versions": {"code": "20261126"},
     }
-    (d / statestore.FILE).write_text(json.dumps(seed, ensure_ascii=False), encoding="utf-8")
     store = StateStore(d)
+    for sec, kv in seed.items():
+        for k, v in kv.items():
+            store.set(sec, k, v)
     check("baseline read sees alarm_hold", store.get("modes", "alarm_hold"), seed["modes"]["alarm_hold"])
     target = d / statestore.DB_FILE
     statestore.LOCK_WAITS = NO_WAITS
@@ -4048,49 +4019,51 @@ def _part_statestore_stat_and_legacy_errors():
     s_new.set("versions", "okww", "v1.0.0")
     check("first write creates state.db", _on_disk(d_new)["versions"]["okww"], "v1.0.0")
 
-    print("\n[_sweep_legacy: unreadable/corrupt LEGACY files are skipped and NOT renamed .migrated]")
-    d_leg = tmpdir()
-    garden = d_leg / "garden.json"
-    boss = d_leg / "weeklyboss.json"
-    pending = d_leg / "pending.json"
-    bad_utf8 = d_leg / "okww-version.txt"
-    empty_json = d_leg / "annihilation.json"
-    garden.write_text(json.dumps({"done_week": "2026-W48"}), encoding="utf-8")
-    boss.write_text(json.dumps({"index": 2, "name": "test", "done_week": "2026-W48"}), encoding="utf-8")
-    pending.write_text("{not-valid-json", encoding="utf-8")
-    bad_utf8.write_bytes(b"\xff\xfe\xfd")
-    empty_json.write_text("{}", encoding="utf-8")
 
-    def _read_fail_garden(self, *a, **kw):
-        if self == garden:
-            raise PermissionError(13, "garden.json locked (test)")
-        return REAL_READ(self, *a, **kw)
+def _part_override_audit_fail_closed():
+    """A shutdown let past the guard (ARK_SHUTDOWN_OVERRIDE) must leave its OVERRIDE line; when the line
+    cannot be written the override is refused (exit 5), never let through without a trace."""
+    import importlib.util
+    import os
+    import subprocess
 
-    statestore._SWEPT.discard(str(d_leg))
-    Path.read_text = _read_fail_garden
+    lib = Path(__file__).resolve().parents[2] / "scripts" / "mac" / "lib"
+    spec = importlib.util.spec_from_file_location("shutdown_guard_ovr", lib / "shutdown_guard.py")
+    sg = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sg)
+    d = tmpdir("sg-override-")
+    blocker = d / "not-a-dir"
+    blocker.write_text("x", encoding="utf-8")
+    bad_log = blocker / "mac_actions.log"          # its parent is a file: the line cannot be written
+    good_log = d / "logs" / "mac_actions.log"
+    saved = os.environ.get("ARK_ACTION_LOG")
     try:
-        s_leg = StateStore(d_leg)
+        print("[写不进审计行：拒绝越过]")
+        os.environ["ARK_ACTION_LOG"] = str(bad_log)
+        check("log_override 返回 False", sg.log_override("test", "why"), False)
+        check("log-override 子命令退出 5", sg.main(["log-override", "test", "why"]), 5)
+        print("[写得进：放行并留痕]")
+        os.environ["ARK_ACTION_LOG"] = str(good_log)
+        check("log_override 返回 True", sg.log_override("test", "因为\n换行"), True)
+        line = good_log.read_text(encoding="utf-8").strip()
+        check("审计行带 OVERRIDE 和原因（换行压成空格）", ("\ttest\tOVERRIDE 因为 换行" in line), True)
+        check("审计文件只给本人读写", oct(good_log.stat().st_mode & 0o777), "0o600")
+        os.environ["ARK_ACTION_LOG"] = os.devnull
+        check("ARK_ACTION_LOG=/dev/null 是调用方明说不留日志，不算失败", sg.log_override("test", "why"), True)
     finally:
-        Path.read_text = REAL_READ
+        if saved is None:
+            os.environ.pop("ARK_ACTION_LOG", None)
+        else:
+            os.environ["ARK_ACTION_LOG"] = saved
 
-    check("readable legacy file migrated and renamed",
-          (s_leg.get("weekly", "boss"), boss.exists(), (d_leg / "weeklyboss.json.migrated").exists()),
-          ({"index": 2, "name": "test", "done_week": "2026-W48"}, False, True))
-    check("empty valid JSON still retired to .migrated",
-          (empty_json.exists(), (d_leg / "annihilation.json.migrated").exists()), (False, True))
-    check("locked garden.json NOT renamed .migrated",
-          (garden.exists(), (d_leg / "garden.json.migrated").exists(), s_leg.get("weekly", "garden")),
-          (True, False, None))
-    check("corrupt JSON pending.json NOT renamed .migrated",
-          (pending.exists(), (d_leg / "pending.json.migrated").exists()), (True, False))
-    check("invalid UTF-8 okww-version.txt did not crash init and NOT renamed .migrated",
-          (bad_utf8.exists(), (d_leg / "okww-version.txt.migrated").exists()), (True, False))
-
-    statestore._SWEPT.discard(str(d_leg))
-    s_leg2 = StateStore(d_leg)
-    check("after lock clears, garden.json migrates on next sweep and renames to .migrated",
-          (s_leg2.get("weekly", "garden"), garden.exists(), (d_leg / "garden.json.migrated").exists()),
-          ({"done_week": "2026-W48"}, False, True))
+    print("[bash 侧 ark_sg_check_local：写不进就返回 5，不打印「已越过」]")
+    script = (f'. "{lib}/shutdown-guard.sh"; ARK_SG_PYTHON="{sys.executable}"; '
+              'ark_sg_check_local test-caller; echo "RC=$?"')
+    for log, want_rc, want_said in ((bad_log, "RC=5", False), (good_log, "RC=0", True)):
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30,
+                           env={**os.environ, "ARK_SHUTDOWN_OVERRIDE": "演练", "ARK_ACTION_LOG": str(log)})
+        check(f"{log.name}@{log.parent.name}: {want_rc}",
+              (r.stdout.strip().splitlines()[-1:], "shutdown guard overridden" in r.stderr), ([want_rc], want_said))
 
 
 def _part_debug_expiry_redecides():
@@ -4112,21 +4085,18 @@ def _part_debug_expiry_redecides():
     mas_dir = base / "automas"
     (mas_dir / "config").mkdir(parents=True)
     # Schedule matching 2026-10-06 (morning 09:00, evening 21:30)
-    (mas_dir / "config" / "QueueConfig.json").write_text(json.dumps({
-        "instances": [{"uid": "q_am"}, {"uid": "q_pm"}],
-        "q_am": {"Info": {"Name": "早班", "TimeEnabled": True, "AfterAccomplish": "NoAction"},
-                 "SubConfigsInfo": {
-                     "TimeSet": {"t1": {"Info": {"Enabled": True, "Time": "09:00"}}},
-                     "QueueItem": {"i1": {"Info": {"ScriptId": "s1"}}}}},
-        "q_pm": {"Info": {"Name": "晚班", "TimeEnabled": True, "AfterAccomplish": "NoAction"},
-                 "SubConfigsInfo": {
-                     "TimeSet": {"t1": {"Info": {"Enabled": True, "Time": "21:30"}}},
-                     "QueueItem": {"i2": {"Info": {"ScriptId": "s1"}}}}},
-    }), encoding="utf-8")
-    (mas_dir / "config" / "ScriptConfig.json").write_text(json.dumps({
-        "instances": [{"uid": "s1"}],
-        "s1": {"Info": {"Name": "MAA", "Path": "D:\\MAA-v5.1.0-win-x64"}, "type": "MaaConfig"},
-    }), encoding="utf-8")
+    write_mas_yaml(
+        mas_dir,
+        queues=[
+            mas_queue("q_am", {"Name": "早班", "TimeEnabled": True, "AfterAccomplish": "NoAction"},
+                      times=[("t1", {"Enabled": True, "Time": "09:00"})],
+                      items=[("i1", {"ScriptId": "s1"})]),
+            mas_queue("q_pm", {"Name": "晚班", "TimeEnabled": True, "AfterAccomplish": "NoAction"},
+                      times=[("t1", {"Enabled": True, "Time": "21:30"})],
+                      items=[("i2", {"ScriptId": "s1"})]),
+        ],
+        scripts=[mas_script("s1", "MaaConfig", {"Info": {"Name": "MAA", "Path": "D:\\MAA-v5.1.0-win-x64"}})],
+    )
 
     cfg = Config(history_dir=base / "hist", state_dir=state_dir, automas_dir=mas_dir,
                  shutdown_after_run=True, shutdown_min_uptime=300)
@@ -4221,4 +4191,4 @@ def _part_debug_expiry_redecides():
 
 
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_shutdown_main, _part_shutdown_after_restart, _part_shutdown_unfixed_shift, _part_shutdown_hand_and_test_runs, _part_shutdown_held_past_shift, _part_shutdown_notice, _part_shutdown_open_test_window, _part_shutdown_round, _part_shutdown_stale_shift, _part_shutdown_waits_for_farm, _part_shutdown_whitelist, _part_exit_shutdown_window, _part_power_off_returncode, _part_poweroff_ok, _part_skip_shutdown_wording, _part_skip_failed_pushed, _part_skip_flag_collision, _part_skip_receipt_lost, _part_skip_receipts, _part_skip_sat_out, _part_skip_shutdown_bat_error, _part_farm_poweroff, _part_place_desktop_bat, _part_statestore_main, _part_state_read_lock, _part_state_unread, _part_atomic_write, _part_state_pending, _part_statestore_threads, _part_alarm_hold_root_cure, _part_statestore_stat_and_legacy_errors, _part_debug_expiry_redecides]))
+    sys.exit(run_parts([_part_shutdown_main, _part_shutdown_after_restart, _part_shutdown_unfixed_shift, _part_shutdown_hand_and_test_runs, _part_shutdown_held_past_shift, _part_shutdown_notice, _part_shutdown_open_test_window, _part_shutdown_round, _part_shutdown_stale_shift, _part_shutdown_waits_for_farm, _part_shutdown_whitelist, _part_exit_shutdown_window, _part_power_off_returncode, _part_poweroff_ok, _part_skip_shutdown_wording, _part_skip_failed_pushed, _part_skip_flag_collision, _part_skip_receipt_lost, _part_skip_receipts, _part_skip_sat_out, _part_skip_shutdown_bat_error, _part_farm_poweroff, _part_place_desktop_bat, _part_statestore_main, _part_state_read_lock, _part_state_unread, _part_atomic_write, _part_state_pending, _part_statestore_threads, _part_alarm_hold_root_cure, _part_statestore_stat_errors, _part_debug_expiry_redecides, _part_override_audit_fail_closed]))

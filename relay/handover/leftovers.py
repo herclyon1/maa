@@ -32,23 +32,42 @@ def _run(cmd: list[str]) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, capture_output=True, timeout=60)
 
 
+def _decode(raw: bytes) -> str:
+    return raw.decode("utf-8", "replace") + "\n" + raw.decode("gbk", "replace")
+
+
 def service_exists(name: str) -> bool:
-    return _run(["sc", "query", name]).returncode == 0
+    r = _run(["sc", "query", name])
+    if r.returncode == 0:
+        return True
+    out = _decode(r.stdout + r.stderr)
+    if r.returncode == 1060 or "1060" in out:
+        return False
+    raise RuntimeError(f"sc query {name} failed (rc={r.returncode}): {out.strip()[:200]}")
 
 
 def service_restarts(name: str) -> bool:
     """`sc qfailure` lists a restart action (the text is localised; RESTART / 重新启动 / 重启动)."""
     r = _run(["sc", "qfailure", name])
-    out = r.stdout.decode("utf-8", "replace") + r.stdout.decode("gbk", "replace")
+    out = _decode(r.stdout)
     return r.returncode == 0 and any(w in out for w in ("RESTART", "重新启动", "重启动"))
 
 
 def task_exists(name: str) -> bool:
-    return _run(["schtasks", "/query", "/tn", name]).returncode == 0
+    r = _run(["schtasks", "/query", "/tn", name])
+    if r.returncode == 0:
+        return True
+    out = _decode(r.stdout + r.stderr).lower()
+    if any(m in out for m in ("cannot find", "does not exist", "找不到", "不存在")):
+        return False
+    raise RuntimeError(f"schtasks /query {name} failed (rc={r.returncode}): {out.strip()[:200]}")
 
 
 def tasks_with_prefix(prefix: str) -> list[str]:
     r = _run(["schtasks", "/query", "/fo", "csv", "/nh"])
+    if r.returncode != 0:
+        out = _decode(r.stdout + r.stderr).strip()[:200]
+        raise RuntimeError(f"schtasks /query failed (rc={r.returncode}): {out}")
     names = []
     for raw in (r.stdout.decode("utf-8", "replace"), r.stdout.decode("gbk", "replace")):
         for line in raw.splitlines():
@@ -74,7 +93,7 @@ def uninstall_key_exists(app_id: str) -> bool:
         try:
             winreg.CloseKey(winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, sub, 0, winreg.KEY_READ | view))
             return True
-        except OSError:
+        except FileNotFoundError:
             continue
     return False
 

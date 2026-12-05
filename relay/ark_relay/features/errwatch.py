@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -112,6 +113,7 @@ class AlertLog:
         # a WARNING logged on its own push threads, so a failure first met there
         # was never said, yet it silenced every later one (keyed by in_push_path()).
         self._ok = {False: True, True: True}
+        self._last_err = {False: "", True: ""}
 
     # ---------- local ----------
 
@@ -122,11 +124,25 @@ class AlertLog:
         return self.dir / f"{day}.cos.json"
 
     def _mark(self, day: str) -> dict:
+        p = self._mark_path(day)
         try:
-            data = json.loads(self._mark_path(day).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except FileNotFoundError:
             return {"seeded": False, "synced": -1}
-        return data if isinstance(data, dict) else {"seeded": False, "synced": -1}
+        except (OSError, ValueError):
+            _log_alertlog.debug("报警 COS 同步标记 %s 损坏或读不出来，跳过重复合并", p, exc_info=True)
+            _log_alertlog.warning("报警云端同步标记损坏或读不出来，跳过重复合并", exc_info=True)
+            data = None
+        if isinstance(data, dict):
+            return data
+        if data is not None:
+            _log_alertlog.debug("报警 COS 同步标记 %s 格式不对（非对象），跳过重复合并", p)
+            _log_alertlog.warning("报警云端同步标记格式不对，跳过重复合并")
+        try:
+            has_local = self._file(day).stat().st_size > 0
+        except OSError:
+            has_local = False
+        return {"seeded": has_local, "synced": -1}
 
     def _set_mark(self, day: str, mark: dict) -> None:
         from ark_relay.core.config import atomic_write_text  # noqa: PLC0415
@@ -153,7 +169,10 @@ class AlertLog:
     def _days(self) -> list[str]:
         try:
             names = sorted(p.stem for p in self.dir.glob("*.jsonl"))
+        except FileNotFoundError:
+            return []
         except OSError:
+            _log_alertlog.warning("列举报警日志目录 %s 失败", self.dir, exc_info=True)
             return []
         return [d for d in names if _DAY.match(d)]
 
@@ -169,11 +188,14 @@ class AlertLog:
             with self._lock:
                 self._prune()
         push = in_push_path()
-        if problems and self._ok[push]:
-            _log_alertlog.warning("报警抄到腾讯云 COS 没成，下一条报警或下次开机再补：%s", "；".join(problems))
+        summary = "；".join(problems)
+        if problems and (self._ok[push] or summary != self._last_err[push]):
+            _log_alertlog.debug("报警抄到腾讯云 COS 没成（%s）", summary)
+            _log_alertlog.warning("报警同步到腾讯云对象存储失败，下一条报警或下次开机再补")
         elif not problems and not self._ok[push]:
             _log_alertlog.info("报警抄到腾讯云 COS 又成了")
         self._ok[push] = not problems
+        self._last_err[push] = summary
         return problems
 
     def _sync_day(self, day: str) -> str:
@@ -220,8 +242,11 @@ class AlertLog:
                 if self._mark(day).get("synced") == f.stat().st_size:
                     f.unlink()
                     self._mark_path(day).unlink(missing_ok=True)
-            except OSError:
+            except FileNotFoundError:
                 pass
+            except OSError:
+                _log_alertlog.debug("清理旧报警日志 %s 失败", f, exc_info=True)
+                _log_alertlog.warning("清理旧报警日志失败", exc_info=True)
 
     def flush_async(self) -> "threading.Thread | None":
         """Sync on a thread of its own (never raises into the caller)."""
@@ -572,8 +597,13 @@ class ErrorKindAlert(logging.Handler):
             from ark_relay.core.config import atomic_write_text  # noqa: PLC0415
             path.parent.mkdir(parents=True, exist_ok=True)
             atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=1))
-        except OSError:
-            pass   # still in memory; only a restart right now would lose it
+        except OSError as exc:
+            # Cannot emit through logging here (would re-enter ErrorKindAlert); surface to stderr.
+            try:
+                sys.stderr.write(f"[ark.errwatch] persist failed ({path}): {type(exc).__name__}: {exc}\n")
+                sys.stderr.flush()
+            except OSError:
+                pass
 
     def _read_queue(self) -> list[dict]:
         if not self._dir:

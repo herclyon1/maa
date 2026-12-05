@@ -81,7 +81,9 @@ if ! scp -q "${SSH_OPTS[@]}" "$HERE/../scripts/windows/pkg_deploy.py" "${USER_AT
   echo "  ✋ 部署用的两个脚本没送上机器，什么都没改" >&2
   exit 5
 fi
-trap 'rm -rf "$GATED"; ssh "${SSH_OPTS[@]}" "$USER_AT" "del $PKG_DEPLOY & del $WATCH_PY & del $WD_STAGED" >/dev/null 2>&1 || true' EXIT
+# One EXIT trap for the whole deploy (it replaces deploy-relay.sh's, which only removed GATED):
+# also the watch output below and deploy-relay.sh's DEPLOYED_NOTES, set later and read at exit.
+trap 'rm -rf "$GATED" "${WATCH_OUT:-}" "${DEPLOYED_NOTES:-}"; ssh "${SSH_OPTS[@]}" "$USER_AT" "del $PKG_DEPLOY & del $WATCH_PY & del $WD_STAGED" >/dev/null 2>&1 || true' EXIT
 # The plain installer-written files: info returns each one's sha1 on the machine, and
 # step 4.5p swaps only the ones that differ from the repo.
 APPFILES_LIST=$("${RELAY_HOST_PY:-/opt/homebrew/bin/python3}" "$HERE/../scripts/mac/lib/pkg_appfiles.py" list)
@@ -229,9 +231,22 @@ APPFILES_SWAPPED=0
 if [ -n "$APP_CHANGED" ]; then
   echo "▶ 4.5/5 安装目录里这几个文件改了，重启前换上：$(tr '\n' ' ' <<<"$APP_CHANGED")"
   if ! pkg_appfiles_step; then
-    echo "  ✋ 没换成（${APPFILES_WHY}），换了一半的放回去、current.txt 退回 ${PREV}，中继没动过：" >&2
-    pkg_py "$PKG_DEPLOY" appfiles-back "$APP_WIN" | tail -1 | sed 's/^/      /' >&2 || true
-    pkg_py "$PKG_DEPLOY" back "$APP_WIN" "$PREV" | tail -1 | sed 's/^/      /' >&2 || true
+    echo "  ✋ 没换成（${APPFILES_WHY}），中继没动过；先把换了一半的放回去、current.txt 退回 ${PREV}：" >&2
+    # 两步回退都按真实结果报：放回去要退出码 0，退回要读回 CURRENT=<上一版>，做不成就大声说并按「机器是坏的」退出
+    BACK45_BAD=""
+    if ! BACK45=$(pkg_py "$PKG_DEPLOY" appfiles-back "$APP_WIN"); then
+      BACK45_BAD+="安装目录里换了一半的文件没放回去；"
+    fi
+    printf '%s\n' "$BACK45" | tail -1 | sed 's/^/      /' >&2
+    if ! BACK45=$(pkg_py "$PKG_DEPLOY" back "$APP_WIN" "$PREV") || ! grep -qx "CURRENT=${PREV}" <<<"$BACK45"; then
+      BACK45_BAD+="current.txt 没退回 ${PREV}；"
+    fi
+    printf '%s\n' "$BACK45" | tail -1 | sed 's/^/      /' >&2
+    if [ -n "$BACK45_BAD" ]; then
+      echo "  ❌❌❌ 回退没做成：${BACK45_BAD}机器上现在新旧混着，中继下次启动可能起不来——必须立刻有人处理。" >&2
+      exit 13
+    fi
+    echo "  ↩️ 已放回、current.txt 已退回 ${PREV}，中继没动过。这次部署失败。" >&2
     exit 8
   fi
   APPFILES_SWAPPED=1
@@ -273,6 +288,10 @@ fi
 # Stop (launch.py stop waits until the relay has exited), then the logon task. If the
 # watchdog starts it first, the task run is ignored (IgnoreNew) - either way it runs
 # the folder current.txt now names.
+# "Running" counts only a relay process that was not there before the stop: when
+# launch.py stop did not get the old one out, it is still matched by its command line, and
+# until 12-05 that read as the new version up (Gemini B P0-3). An old one still alive is
+# STATE=OldStillRunning, so the deploy fails and takes the way back.
 read -r -d '' PKG_RESTART_PS1 <<'PS1' || true
 $ErrorActionPreference = 'Continue'
 $app = 'C:\Program Files\ArkRelay'
@@ -280,18 +299,23 @@ $py = "$app\runtime\python\python.exe"
 # T0 before the stop: the watchdog may start the new folder while launch.py stop is still waiting
 # (10-11 17:50:49 the new folder logged its start before T0 was read, so the watch missed it and rolled back).
 Write-Output ("T0=" + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
+function Get-Relay {
+  @(Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" -EA SilentlyContinue |
+    Where-Object { $_.CommandLine -like '*ArkRelay\launch.py*' -and $_.CommandLine -notlike '*relaunch*' })
+}
+$old = @(Get-Relay | ForEach-Object { $_.ProcessId })
 & $py "$app\launch.py" stop | Out-Null
 Write-Output ("STOPPED_OK=" + ($LASTEXITCODE -eq 0))
+$left = @(Get-Relay | Where-Object { $old -contains $_.ProcessId })
 & schtasks.exe /run /tn '\ArkRelay\main' | Out-Null
+Write-Output ("RUN_RC=" + $LASTEXITCODE)
 $deadline = (Get-Date).AddSeconds(40)
 $up = $false
-while ((Get-Date) -lt $deadline) {
+while (-not $left.Count -and (Get-Date) -lt $deadline) {
   Start-Sleep -Seconds 2
-  $p = Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" -EA SilentlyContinue |
-       Where-Object { $_.CommandLine -like '*ArkRelay\launch.py*' -and $_.CommandLine -notlike '*relaunch*' }
-  if ($p) { $up = $true; break }
+  if (@(Get-Relay | Where-Object { $old -notcontains $_.ProcessId }).Count) { $up = $true; break }
 }
-Write-Output ("STATE=" + $(if ($up) { 'Running' } else { 'Stopped' }))
+Write-Output ("STATE=" + $(if ($left.Count) { 'OldStillRunning' } elseif ($up) { 'Running' } else { 'Stopped' }))
 Write-Output ("CURRENT=" + (Get-Content "$app\current.txt" -Raw).Trim())
 Start-Sleep -Seconds 3
 try {
@@ -303,6 +327,8 @@ PKG_ENC=$(printf '%s' "$PKG_RESTART_PS1" | iconv -f UTF-8 -t UTF-16LE | base64 |
 pkg_restart() {
   OUT=$(pkg_ssh "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -NoProfile -EncodedCommand $PKG_ENC" || true)
   STATE=$(sed -n 's/^STATE=//p' <<<"$OUT")
+  [ "$STATE" = OldStillRunning ] && echo "    ❌ 旧中继没停下（launch.py stop 之后还在跑），不能当新版本起来了" >&2
+  grep -q '^RUN_RC=0$' <<<"$OUT" || echo "    ⚠️ schtasks /run \\ArkRelay\\main 退出码 $(sed -n 's/^RUN_RC=//p' <<<"$OUT")（看门服务先拉起时也会这样，以上面的进程判断为准）" >&2
   T0=$(sed -n 's/^T0=//p' <<<"$OUT")
   CURRENT=$(sed -n 's/^CURRENT=//p' <<<"$OUT")
 }
@@ -336,24 +362,28 @@ if [ -z "$FAILED_WHY" ]; then
 fi
 if [ -n "$FAILED_WHY" ]; then
   echo "❌❌ $FAILED_WHY"
+  ROLLBACK_BAD=""
   if [ "$RUNTIME_TOUCHED" = 1 ]; then
     echo "▶ 运行环境换回原来的（runtime\\python.prev）"
-    pkg_py_at "$RUNTIME_PY_EXE" "$PKG_DEPLOY" runtime-back "$APP_WIN" | tail -1 | sed 's/^/    /' || true
+    pkg_py_at "$RUNTIME_PY_EXE" "$PKG_DEPLOY" runtime-back "$APP_WIN" | tail -1 | sed 's/^/    /' \
+      || { ROLLBACK_BAD+="运行环境没换回 runtime\\python.prev；"; echo "    ❌ 运行环境没换回去（runtime-back 失败）" >&2; }
   fi
   echo "▶ 自动退回上一版 ${PREV}（current.txt 改回去，新文件夹留着查）"
-  BACK=$(pkg_py "$PKG_DEPLOY" back "$APP_WIN" "$PREV" || true)
+  BACK=$(pkg_py "$PKG_DEPLOY" back "$APP_WIN" "$PREV") || ROLLBACK_BAD+="back 命令失败；"
   printf '%s\n' "$BACK" | tail -2 | sed 's/^/    /'
   if [ "$APPFILES_SWAPPED" = 1 ]; then
-    pkg_py "$PKG_DEPLOY" appfiles-back "$APP_WIN" | tail -1 | sed 's/^/    /' || true
+    pkg_py "$PKG_DEPLOY" appfiles-back "$APP_WIN" | tail -1 | sed 's/^/    /' \
+      || { ROLLBACK_BAD+="安装目录文件没放回去；"; echo "    ❌ 安装目录文件没放回去（appfiles-back 失败）" >&2; }
   fi
   pkg_restart
   echo "    退回后：中继 ${STATE:-未知}，current.txt $CURRENT"
   pkg_py "$WATCH_PY" watch 'C:\ProgramData\ark-relay\relay.log' "$T0" 60 rollback "$PREV" --pkg \
     | tee "$WATCH_OUT" | sed 's/^/    /' || true
-  if [ "$CURRENT" = "$PREV" ] && [ "$STATE" = "Running" ] && grep -q '^WATCH_OK' "$WATCH_OUT"; then
+  if [ -z "$ROLLBACK_BAD" ] && [ "$CURRENT" = "$PREV" ] && [ "$STATE" = "Running" ] && grep -q '^WATCH_OK' "$WATCH_OUT"; then
     echo "↩️  已自动退回上一版 ${PREV}，退回后 60 秒没有重启。这次部署失败，没有发到 COS。"
     exit 12
   fi
+  [ -z "$ROLLBACK_BAD" ] || echo "❌❌❌ 回退有几步没做成：${ROLLBACK_BAD}"
   echo "❌❌❌ 退回上一版后也没稳住——中继现在可能是坏的，必须立刻有人处理。"
   exit 13
 fi

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 from pathlib import Path
 from datetime import datetime, timedelta
@@ -200,20 +201,29 @@ def _today(state_dir: Path, now: datetime) -> list[dict]:
     p = Path(state_dir) / f"ledger-{now:%Y-%m-%d}.jsonl"
     try:
         lines = p.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return []
     except (OSError, ValueError):
+        log.debug("游戏更新：读取当日账本 %s 失败", p, exc_info=True)
+        log.warning("游戏更新：读取当日账本失败", exc_info=True)
         return []
     # Parsed line by line, so one torn line (power-off mid-append) skips only that
     # line. core.State.read_ledger is the reader that reports torn lines.
     out = []
+    bad = 0
     for ln in lines:
         if not ln.strip():
             continue
         try:
             e = json.loads(ln)
         except ValueError:
+            bad += 1
             continue
         if isinstance(e, dict):
             out.append(e)
+    if bad:
+        log.debug("游戏更新：当日账本 %s 有 %d 条损坏行已跳过", p.name, bad)
+        log.warning("游戏更新：当日账本有 %d 条损坏行已跳过", bad)
     return out
 
 
@@ -574,11 +584,17 @@ def windows(state_dir: Path) -> dict[str, tuple[datetime, datetime, str]]:
     d = _store(state_dir).get("updates", "maintenance_windows")
     if not isinstance(d, dict):
         return {}
-    try:
-        return {g: (datetime.fromisoformat(v["start"]), datetime.fromisoformat(v["end"]), str(v.get("why") or ""))
-                for g, v in d.items()}
-    except (ValueError, KeyError, TypeError):
-        return {}
+    out: dict[str, tuple[datetime, datetime, str]] = {}
+    for g, v in d.items():
+        try:
+            if not isinstance(v, dict):
+                raise TypeError(f"not dict: {type(v).__name__}")
+            out[g] = (datetime.fromisoformat(v["start"]), datetime.fromisoformat(v["end"]), str(v.get("why") or ""))
+        except (ValueError, KeyError, TypeError) as exc:
+            # 单条窗口损坏只跳过该游戏并记 WARNING，绝不连带清空其余游戏的有效维护窗口
+            log.debug("游戏更新：已存维护窗口 %s 数据损坏已跳过（%s: %s）", g, type(exc).__name__, exc)
+            log.warning("游戏更新：已存维护窗口「%s」数据损坏，已跳过", g, exc_info=True)
+    return out
 
 
 def in_maintenance(state_dir: Path, script: str, at: datetime) -> str:
@@ -719,7 +735,6 @@ def run_deferred(cfg, *, now: datetime | None = None, desk: Desktop | None = Non
     notes: list[str] = []
     problems: list[str] = []
     reran: list[str] = []
-    _LAST_DESK[0] = desk
     todo = pending(cfg.state_dir)
     if not todo or off(cfg.state_dir):
         if done := restore_skips(cfg.state_dir, manual_too=False):
@@ -734,33 +749,36 @@ def run_deferred(cfg, *, now: datetime | None = None, desk: Desktop | None = Non
     return notes, problems, reran
 
 
-# The Desktop of the latest run_deferred. Its trace (Desktop.trace) is every screen
-# that run read; engine._maybe_deferred_update hands it to the machine checks.
-_LAST_DESK: list = [None]
-
-
-def last_trace() -> list[dict]:
-    """Every screen the latest run_deferred read and what its flows made of them; [] when none."""
-    return list(getattr(_LAST_DESK[0], "trace", None) or [])
+def _sleep_interruptible(seconds: float, sleep, stopping) -> bool:
+    """可响应停机信号的等待：实机 time.sleep 切片走 Event.wait 快速响应停机；单测注入自定义 sleep 时直调保兼容。"""
+    if sleep is not time.sleep:
+        sleep(seconds)
+        return not stopping()
+    ev = threading.Event()
+    deadline = time.monotonic() + max(0.0, seconds)
+    while True:
+        if stopping():
+            return False
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return True
+        ev.wait(timeout=min(2.0, rem))
 
 
 def _wait_for_open(end: datetime, clock, sleep, stopping) -> bool:
-    """Wait until `end` (polling once a minute) plus a 2-minute settle.
+    """Wait until `end` plus a 2-minute settle.
     Returns False if `stopping()` becomes true before the wait finishes."""
     if stopping():
         return False
     while clock() < end:
-        sleep(60)
-        if stopping():
+        if not _sleep_interruptible(60, sleep, stopping):
             return False
-    sleep(120)
-    return not stopping()
+    return _sleep_interruptible(120, sleep, stopping)
 
 
 def _work_deferred(cfg, now, todo, desk, dispatch, sleep, clock, notes, problems, reran,
                    stopping=None) -> None:
     desk = desk or Desktop(cfg.state_dir)
-    _LAST_DESK[0] = desk
     wins = windows(cfg.state_dir)
     from ark_relay.features import maintenance  # noqa: PLC0415
     if stopping is None:
@@ -815,4 +833,4 @@ def _work_deferred(cfg, now, todo, desk, dispatch, sleep, clock, notes, problems
         _rerun_script(cfg, now, dispatch, script, reran, problems, notes)
         clear_pending(cfg.state_dir, game)
 
-__all__ = ['READY_WORDS', '_OFF_RECORDS', 'SPMED_NODE', 'SPMED_NODES', 'SPMED_NODE_V232', 'boot_check', 'clear_pending', 'endfield_paths', 'in_maintenance', 'last_run_ok', 'last_trace', 'log', 'mark_pending', 'mark_run', 'needs_rerun', 'off', 'pending', 'rerun_verdict', 'restore_queue_skips_new_day', 'restore_skips', 'run_deferred', 'save_windows', 'should_run', 'skips', 'spmed_check', 'spmed_shape', 'stopped_today', 'update_endfield', 'windows']
+__all__ = ['READY_WORDS', '_OFF_RECORDS', 'SPMED_NODE', 'SPMED_NODES', 'SPMED_NODE_V232', 'boot_check', 'clear_pending', 'endfield_paths', 'in_maintenance', 'last_run_ok', 'log', 'mark_pending', 'mark_run', 'needs_rerun', 'off', 'pending', 'rerun_verdict', 'restore_queue_skips_new_day', 'restore_skips', 'run_deferred', 'save_windows', 'should_run', 'skips', 'spmed_check', 'spmed_shape', 'stopped_today', 'update_endfield', 'windows']

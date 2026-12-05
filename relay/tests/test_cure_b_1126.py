@@ -142,15 +142,25 @@ def _part_r02_maaend_preupdate():
     check("mastercfg.check(v5.7.0-beta.4) skips v5.8.0-only Update items",
           [m.key for m in res_v57.missing if m.use == "maaend_update"], [])
 
-    # Legacy v5.7 JSON config without Update group must NOT false-alarm
-    v57_dir = root / "automas_v57"
-    (v57_dir / "config").mkdir(parents=True)
-    (v57_dir / "config" / "ScriptConfig.json").write_text(json.dumps({
-        "instances": [{"uid": "s-end"}],
-        "s-end": {"Info": {"Name": "MaaEnd", "Path": "D:\\ark\\maaend"}, "Run": {"HardTimeLimit": 120}},
-    }), encoding="utf-8")
-    check("v5.7 config without scripts.yaml or Update group has 0 false alarms",
-          mastercfg.check_maaend_preupdate(v57_dir), [])
+    # Native scripts.yaml without Update group flags missing Update settings cleanly
+    no_upd_yaml_dir = root / "automas_no_upd"
+    (no_upd_yaml_dir / "config").mkdir(parents=True)
+    (no_upd_yaml_dir / "config" / "scripts.yaml").write_text(
+        "order:\n"
+        "  - uid: s-end\n"
+        "    type: MaaEndConfig\n"
+        "data:\n"
+        "  s-end:\n"
+        "    Info:\n"
+        "      Name: MaaEnd\n"
+        "      Path: 'D:\\ark\\maaend'\n"
+        "    Run:\n"
+        "      HardTimeLimit: 120\n",
+        encoding="utf-8",
+    )
+    check("scripts.yaml without Update group reports missing update config",
+          mastercfg.check_maaend_preupdate(no_upd_yaml_dir),
+          ["终末地开跑前由调度程序接管更新：读不到更新设置"])
 
     print("\n[2. real entry point: selfcheck.report pushes group alarm on broken MaaEnd pre-update]")
     state_dir = root / "state"
@@ -281,8 +291,12 @@ def _part_r02_maaend_preupdate():
         rc_apply = fx.main(["--apply", "--file", str(yaml_path), "--hardlock-file", str(hardlock), "--json"])
     res_apply = json.loads(buf3.getvalue())
     check("--apply succeeds after unlock (exit 0)", (rc_apply, res_apply["ok"]), (0, True))
-    check("created .bak-* backup next to scripts.yaml", bool(list(cfg_dir.glob("scripts.yaml.bak-*"))), True)
-    parsed = mastercfg.parse_text(yaml_path, yaml_path.read_text(encoding="utf-8"))
+    bak_p = Path(res_apply["backup"])
+    check("created backup under state backups/scripts.yaml (not next to scripts.yaml)",
+          (bak_p.is_file(), bak_p.parent == hl_state / "backups" / "scripts.yaml",
+           list(cfg_dir.glob("scripts.yaml.bak-*"))),
+          (True, True, []))
+    parsed = mastercfg.loads(yaml_path.read_text(encoding="utf-8"))["data"]
     check("patched MaaEnd Update.TakeoverEnabled=True & Channel=beta",
           (parsed["s-end"]["Update"]["TakeoverEnabled"], parsed["s-end"]["Update"]["Channel"]),
           (True, "beta"))
@@ -351,7 +365,9 @@ def _part_r07_wuwa_tacet_sets():
     print("\n[2. mastercfg.read_okww & write_okww real entry points]")
     root = tmpdir("r07-")
     okww_root = root / "okww"
-    okww_root.mkdir(parents=True)
+    okww_tasks = okww_root / "data" / "apps" / "ok-ww" / "working" / "src" / "task"
+    okww_tasks.mkdir(parents=True)
+    (okww_tasks / "TacetTask.py").write_text("class TacetTask:\n    def __init__(self):\n        self.structure = [7]\n", encoding="utf-8")
     mas_dir = root / "automas"
     cfg_dir = mas_dir / "data" / "s-ok" / "Default" / "ConfigFile"
     cfg_dir.mkdir(parents=True)
@@ -362,10 +378,17 @@ def _part_r07_wuwa_tacet_sets():
         "Use Stamina": "Tacet Suppression",
     }, ensure_ascii=False), encoding="utf-8")
     (mas_dir / "config").mkdir(parents=True)
-    (mas_dir / "config" / "ScriptConfig.json").write_text(json.dumps({
-        "instances": [{"uid": "s-ok"}],
-        "s-ok": {"Info": {"Name": "OK-WW", "Path": str(okww_root / "ok-ww.exe")}},
-    }, ensure_ascii=False), encoding="utf-8")
+    (mas_dir / "config" / "scripts.yaml").write_text(
+        "order:\n"
+        "  - uid: s-ok\n"
+        "    type: OkwwConfig\n"
+        "data:\n"
+        "  s-ok:\n"
+        "    Info:\n"
+        "      Name: OK-WW\n"
+        f"      RootPath: {json.dumps(str(okww_root))}\n",
+        encoding="utf-8",
+    )
 
     read = mastercfg.read_okww(mas_dir, okww_root)
     t_key = "DailyTask.json/Which Tacet Suppression to Farm"
@@ -414,13 +437,16 @@ def _part_r07_wuwa_tacet_sets():
           want_set3 in (ok_master.get("display") or {}).get(t_key, "")
           and len((ok_master.get("options") or {}).get(t_key) or []) == 7, True)
 
-    orig_ad = snapshot._automas_dir
-    snapshot._automas_dir = lambda: str(mas_dir)
+    old_ad = os.environ.get("ARK_AUTOMAS_DIR")
+    os.environ["ARK_AUTOMAS_DIR"] = str(mas_dir)
     try:
         snap_out = {}
         snapshot._okww(snap_out)
     finally:
-        snapshot._automas_dir = orig_ad
+        if old_ad is None:
+            os.environ.pop("ARK_AUTOMAS_DIR", None)
+        else:
+            os.environ["ARK_AUTOMAS_DIR"] = old_ad
     snap_daily = snap_out["OK-WW(母本·生效的)"]["DailyTask"]
     check("snapshot._okww includes 无音区声骸套装 + 无音区名称 + 凝素领域名称",
           (want_set3 in snap_daily.get("无音区声骸套装", ""),
@@ -669,14 +695,13 @@ def _part_r11_ledger_15_and_boot_lock():
     })
     st_seed.store.set("queues", "phone_seen", ["msg-old-1", "msg-old-2"])
     import sqlite3
-    state_file = sd / statestore.FILE
     db_file = sd / statestore.DB_FILE
-    seeded_bytes = state_file.read_bytes()
+    # Every writer has closed its connection: the whole state is in state.db itself (WAL checkpointed).
+    seeded_bytes = db_file.read_bytes()
 
     # Simulate fresh process boot (clear _LAST_GOOD / _UNREAD) with SQLite WAL state.db locked
-    for p_clear in (state_file, db_file):
-        statestore._LAST_GOOD.pop(str(p_clear), None)
-        statestore._UNREAD.pop(str(p_clear), None)
+    statestore._LAST_GOOD.pop(str(db_file), None)
+    statestore._UNREAD.pop(str(db_file), None)
     orig_open = statestore._open_conn
     orig_waits = statestore.LOCK_WAITS
     locked = {"on": True}
@@ -714,10 +739,10 @@ def _part_r11_ledger_15_and_boot_lock():
         except PermissionError:
             refused_persist = True
         check("_persist_pending refuses to wipe held alarms while unread", refused_persist, True)
-        check("state.json on disk untouched during boot lock", state_file.read_bytes(), seeded_bytes)
+        check("state.db on disk untouched during boot lock", db_file.read_bytes(), seeded_bytes)
 
         e.tick()
-        check("tick skips source.fetch while state.json unread", (fetched["n"], e._fetch_owed), (0, True))
+        check("tick skips source.fetch while state.db unread", (fetched["n"], e._fetch_owed), (0, True))
         now_dl = now_r11
         nxt = e.next_deadline(now_dl)
         check("next_deadline schedules 重读 state.json in UNREAD_RETRY_S",
@@ -758,9 +783,9 @@ def _part_r11_ledger_15_and_boot_lock():
                   (cmds_locked, mb.backlog_missed, ntfy_hits["n"], phone.SEEN_WAIT_WHY in mb.backlog_why),
                   ([], True, 0, True))
             mb._save_seen()
-            check("_save_seen refused to overwrite phone_seen on disk", state_file.read_bytes(), seeded_bytes)
+            check("_save_seen refused to overwrite phone_seen on disk", db_file.read_bytes(), seeded_bytes)
 
-            # Unlock state.json -> both Engine & Mailbox recover cleanly
+            # Unlock state.db -> both Engine & Mailbox recover cleanly
             locked["on"] = False
             e.tick()
             check("after unlock, Engine restores pending, delivers unsent alarm, and fetches records",
@@ -780,9 +805,8 @@ def _part_r11_ledger_15_and_boot_lock():
     finally:
         statestore._open_conn = orig_open
         statestore.LOCK_WAITS = orig_waits
-        for p_clear in (state_file, db_file):
-            statestore._LAST_GOOD.pop(str(p_clear), None)
-            statestore._UNREAD.pop(str(p_clear), None)
+        statestore._LAST_GOOD.pop(str(db_file), None)
+        statestore._UNREAD.pop(str(db_file), None)
 
     print("\n[B. #179: stagegate reads live AUTO-MAS backend right after boot set_stage]")
     fx = stagegate_fx()
@@ -903,7 +927,7 @@ def _part_r11_ledger_15_and_boot_lock():
 
     # #142: queues.step enforces Endfield Run.RunTimesLimit=1
     check("#142 queues targets MaaEnd Run.RunTimesLimit=1",
-          (queues.PATH, queues.WANT.get("MaaEnd")), ("Run.RunTimesLimit", 1))
+          (queues.PATH, queues.SCRIPT, queues.LIMIT), ("Run.RunTimesLimit", "MaaEnd", 1))
 
     # #146: maa_start_watchdog catches stuck StartUp / ANR hang cleanly
     from ark_relay.features import maa_start_watchdog as msw
@@ -922,7 +946,7 @@ def _part_r11_ledger_15_and_boot_lock():
         SimpleNamespace(send=lambda *a, **k: []),
         wd_root,
         now=lambda: wd_clock[0],
-        snapshot=lambda: {"tasks": [{"task_info": [{"name": "MAA", "status": "运行"}]}]},
+        snapshot=lambda: {"tasks": [{"task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "MAA", "status": "运行"}}}}}}]},
         processes=lambda: [("MAA.exe", 9999)],
         kill=lambda pid, img: (killed146.append((pid, img)), (True, ""))[1],
         active=True,

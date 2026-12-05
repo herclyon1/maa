@@ -1249,7 +1249,8 @@ def _part_pkg_state_dir():
     check("then: <data>/ark-state", Path(os.path.realpath(v / "state")), Path(os.path.realpath(DATA / "ark-state")))
     selfupdate._remember_version(v, 20261013)
     check("boot line after the change", boot_version_line(), "v20261013")
-    check("the old folder's data is still there", (DATA / "state" / "state.json").exists(), True)
+    check("the old folder's data is still there (state.db, the only state store since M6)",
+          (DATA / "state" / "state.db").exists(), True)
 
     print("\n[清单-1108 A-07: a crash of the main flow goes where the watchdog reads start errors]")
     crash = TMP / "crash"
@@ -1593,12 +1594,20 @@ def _part_pkg_watchdog_update():
 
 
     class FakeService:
-        """Records each call; `fail` names the step that returns a reason."""
+        """Records each call; `fail` names the step that returns a reason - once (the same
+    step on the previous file works), or every time with `always`."""
 
-        def __init__(self, app: Path, kind="AUTO", fail="", running=True):
+        def __init__(self, app: Path, kind="AUTO", fail="", running=True, always=False):
             self.dst = app / "watchdog" / "ark_watchdog.py"
-            self.kind, self.fail, self.is_running = kind, fail, running
+            self.kind, self.fail, self.is_running, self.always = kind, fail, running, always
             self.calls = []
+
+        def _fails(self, step):
+            if self.fail != step:
+                return False
+            if not self.always:
+                self.fail = ""
+            return True
 
         def start_type(self):
             self.calls.append("start_type")
@@ -1607,18 +1616,15 @@ def _part_pkg_watchdog_update():
         def install(self, script):
             # What the file holds when install runs proves the copy came first.
             self.calls.append(("install", Path(script).read_text(encoding="utf-8")))
-            return "exit 1" if self.fail == "install" else ""
+            return "exit 1" if self._fails("install") else ""
 
         def stop(self):
             self.calls.append("stop")
-            return "stuck" if self.fail == "stop" else ""
+            return "stuck" if self._fails("stop") else ""
 
         def start(self):
             self.calls.append(("start", self.dst.read_text(encoding="utf-8")))
-            if self.fail == "start":
-                self.fail = ""          # the second start (on the previous file) works
-                return "stopped again during its start"
-            return ""
+            return "stopped again during its start" if self._fails("start") else ""
 
         def running(self):
             self.calls.append("running")
@@ -1663,6 +1669,8 @@ def _part_pkg_watchdog_update():
                "WATCHDOG_STEP start", "WATCHDOG_STEP verify", "WATCHDOG=updated"])
         check("installed file is the new one", (app / "watchdog" / "ark_watchdog.py").read_text(encoding="utf-8"), "NEW")
         check("no .new left behind", (app / "watchdog" / "ark_watchdog.py.new").exists(), False)
+        check("no .prev left behind once it runs on the new file (wave2 P0-13)",
+              (app / "watchdog" / "ark_watchdog.py.prev").exists(), False)
 
     print("[update_watchdog: nothing changed when it must not]")
     with tempfile.TemporaryDirectory() as td:
@@ -1686,11 +1694,12 @@ def _part_pkg_watchdog_update():
         check("file sent does not match its sha1: exit 1, no service call", (rc, svc.calls), (1, []))
         check("bad transfer: file untouched", (app / "watchdog" / "ark_watchdog.py").read_text(encoding="utf-8"), "OLD")
 
-    print("[update_watchdog: a failed step puts the previous file back and starts it]")
+    print("[update_watchdog: a failed step puts the previous file back, registers it again and starts it]")
     for step, want_calls in (
-            ("install", ["start_type", ("install", "NEW"), "stop", ("start", "OLD")]),
-            ("stop", ["start_type", ("install", "NEW"), "stop", "stop", ("start", "OLD")]),
-            ("start", ["start_type", ("install", "NEW"), "stop", ("start", "NEW"), "stop", ("start", "OLD")])):
+            ("install", ["start_type", ("install", "NEW"), ("install", "OLD"), "stop", ("start", "OLD")]),
+            ("stop", ["start_type", ("install", "NEW"), "stop", ("install", "OLD"), "stop", ("start", "OLD")]),
+            ("start", ["start_type", ("install", "NEW"), "stop", ("start", "NEW"), ("install", "OLD"), "stop",
+                       ("start", "OLD")])):
         with tempfile.TemporaryDirectory() as td:
             app, staged = setup(td)
             svc = FakeService(app, fail=step)
@@ -1706,6 +1715,15 @@ def _part_pkg_watchdog_update():
         svc = FakeService(app, running=False)
         rc, out = run(app, sha("NEW"), staged, svc)
         check("not RUNNING at the verify: exit 1, verify named", (rc, any(x.startswith("WATCHDOG_FAIL verify:") for x in out)), (1, True))
+    print("[update_watchdog: a way back that fails too says NOT back, and still tries every step]")
+    with tempfile.TemporaryDirectory() as td:
+        app, staged = setup(td)
+        svc = FakeService(app, fail="install", always=True)
+        rc, out = run(app, sha("NEW"), staged, svc)
+        check("install fails every time: exit 1, NOT back named with the step",
+              (rc, out[-1]), (1, "WATCHDOG_RESTORED NOT back: install: exit 1"))
+        check("... the stop and the start on the previous file still tried",
+              svc.calls[-2:], ["stop", ("start", "OLD")])
 
     print("[WinService.stop / start: the stop marker, and the relay's guard meanwhile]")
 
@@ -1861,11 +1879,14 @@ echo "FAIL_WHY=$WATCHDOG_FAIL_WHY"
     q = {k: sh.find(k) for k in ('\nWATCHDOG_FAIL_WHY=""\n', 'lib/deploy-pkg.sh"', "grep -q '^SMOKE_OK$'", 'publish-cos.py"',
                                  'if [ -n "$WATCHDOG_FAIL_WHY" ]; then\n  echo "❌❌ 中继已上线', 'echo "✅ 部署完成',
                                  "push -q origin HEAD:refs/heads/main", "lib/ff-toplevel.sh",
-                                 'if [ -n "$WATCHDOG_FAIL_WHY" ]; then\n  echo "❌❌ 再说一遍', "\n  exit 14\nfi")}
+                                 'if [ "$COS_OK" != 1 ] && [ -z "$WATCHDOG_FAIL_WHY" ]; then', "\n  exit 15\nfi",
+                                 'echo "❌❌ 再说一遍：$WATCHDOG_FAIL_WHY"', "\n  exit 14\nfi")}
     check("deploy-relay.sh: every anchor there", [k for k, v in q.items() if v < 0], [])
     order = list(q.values())
-    check("deploy-relay.sh: set for both layouts first; reported after the smoke and COS; exit 14 last",
+    check("deploy-relay.sh: set for both layouts first; reported after the smoke and COS; a COS miss exits 15 before; exit 14 last",
           order == sorted(order), True)
+    check("deploy-relay.sh: the clean-up of the watchdog step also says when COS was missed too",
+          '[ "$COS_OK" = 1 ] || echo "❌❌ 另外 COS 也没推上' in sh, True)
     check("deploy-relay.sh: exit 14 is the last command", sh.rstrip().endswith("exit 14\nfi"), True)
 
     if fails:
@@ -2274,7 +2295,7 @@ restart helper before it stops the relay.
     steps = []
     real_run, real_wd, real_helpers = switch.run, switch.stop_watchdog, switch.end_relaunch_helpers
     switch.run = lambda *cmd: steps.append(("run", tuple(map(str, cmd)))) or 0
-    switch.stop_watchdog = lambda: steps.append(("watchdog",))
+    switch.stop_watchdog = lambda: steps.append(("watchdog",)) or 0
     switch.end_relaunch_helpers = lambda: steps.append(("helper",)) or 0
     try:
         switch.stop()
@@ -2359,7 +2380,7 @@ restart helper before it stops the relay.
              switch.legacy.remove, switch.delete_task_folder)
     sched = FakeScheduler()
     real_delete = switch.delete_task_folder
-    switch.stop = lambda: steps.append("stop")
+    switch.stop = lambda: steps.append("stop") or 0
     switch._handover_rollback = lambda: 0
     switch.run = lambda *cmd: steps.append(" ".join(map(str, cmd[:2]))) or 0
     switch._mark_watchdog_stopped = lambda on: None
@@ -2751,5 +2772,426 @@ def _part_selfupdate_pyc_locked():
         su._cos, su._cos_get = real_cos, real_get
 
 
+def _part_wave2_pkg_return_codes():
+    """wave2 P0-9..P0-13 / P1-18 / P2-10 (12-05): every packaging step says when it failed.
+
+    switch.py stop/start/resume/uninstall and the switch back on; the installer's stop
+    before it copies; legacy.py's task query and exit code; the watchdog's session query,
+    its alarm retries and its own errors; build.py's download; launch.py's version folder;
+    pkg_deploy.py's two hashes and its ways back; the two CI smokes' fixtures and clean-up."""
+    import hashlib
+    import json
+    import os
+    import subprocess
+    import tempfile
+    import types
+    from unittest import mock
+
+    ROOT = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(ROOT / "packaging"))
+    import legacy
+    import switch
+
+    print("[switch.stop(): each part tried, any failure is non-zero]")
+    saved = switch.stop_watchdog, switch.end_relaunch_helpers, switch.run
+    try:
+        for wd, helper, relay, want in ((0, 0, 0, 0), (1, 0, 0, 1), (0, 1, 0, 1), (0, 0, 5, 5), (1, 0, 5, 5)):
+            calls = []
+            switch.stop_watchdog = lambda wd=wd: calls.append("watchdog") or wd
+            switch.end_relaunch_helpers = lambda helper=helper: calls.append("helper") or helper
+            switch.run = lambda *cmd, relay=relay: calls.append("relay") or relay
+            rc, _ = _quiet(switch.stop)
+            check(f"watchdog {wd} helper {helper} relay {relay}: exit {want}, all three tried",
+                  (rc, calls), (want, ["watchdog", "helper", "relay"]))
+    finally:
+        switch.stop_watchdog, switch.end_relaunch_helpers, switch.run = saved
+
+    print("[switch.start(): the task run's failure counts too]")
+    saved = switch.start_watchdog, switch.run
+    try:
+        switch.start_watchdog = lambda: 0
+        switch.run = lambda *cmd: 1
+        check("watchdog up, schtasks /run exit 1: exit 1", _quiet(switch.start)[0], 1)
+        switch.run = lambda *cmd: 0
+        check("both: exit 0", _quiet(switch.start)[0], 0)
+    finally:
+        switch.start_watchdog, switch.run = saved
+
+    print("[switch.resume(): current.txt not put back still starts, and says so]")
+    with tempfile.TemporaryDirectory() as td:
+        app = Path(td) / "ArkRelay"
+        (app / "versions" / "1310").mkdir(parents=True)
+        (app / "versions" / "1310" / "app_main.py").write_text("", encoding="ascii")
+        (app / "versions" / "1300").mkdir()                  # not complete
+        (app / "current.txt").write_text("1310\n", encoding="ascii")
+        saved = switch.APP, switch.start
+        started = []
+        switch.APP, switch.start = app, lambda: started.append(1) or 0
+        try:
+            rc, _ = _quiet(switch.resume, "1300")
+        finally:
+            switch.APP, switch.start = saved
+        check("previous folder incomplete: started anyway, exit 1", (started, rc), ([1], 1))
+
+    print("[switch._switch_on_new(): a failed step is a failed switch back on]")
+    saved = switch.run, switch.start_watchdog
+    try:
+        switch.run = lambda *cmd: 1 if "/enable" in cmd else 0
+        switch.start_watchdog = lambda: 0
+        rc, out = _quiet(switch._switch_on_new)
+        check("task enable fails: exit 1, named", (rc, any("logon task enable" in x for x in out)), (1, True))
+    finally:
+        switch.run, switch.start_watchdog = saved
+
+    print("[switch.uninstall(): the relay not stopped = nothing removed, exit 4]")
+    saved = switch.stop, switch._handover_rollback, getattr(switch, "UNINSTALL_LEFT")
+    with tempfile.TemporaryDirectory() as td:
+        steps = []
+        switch.stop = lambda: steps.append("stop") or 1
+        switch._handover_rollback = lambda: steps.append("rollback") or 0
+        switch.UNINSTALL_LEFT = Path(td) / "uninstall-left.txt"
+        try:
+            rc, _ = _quiet(switch.uninstall)
+        finally:
+            switch.stop, switch._handover_rollback, switch.UNINSTALL_LEFT = saved
+        check("exit 4, AUTO-MAS not touched, nothing removed", (rc, steps), (switch.UNINSTALL_NOT_STOPPED, ["stop"]))
+    iss = (ROOT / "packaging" / "ark-relay.iss").read_text(encoding="utf-8-sig")
+    unins = _iss_proc(iss.split("[Code]", 1)[1], "CurUninstallStepChanged")
+    check("the uninstaller's catch-all branch (Rc <> 0) starts the relay again and stops before deleting",
+          "else if Rc <> 0 then" in unins and "RunSwitch('start')" in unins and "RaiseException(" in unins, True)
+
+    print("[switch.uninstall(): a task folder that stays is listed (exit 7), not silently fine]")
+    NAMES = ("APP", "stop", "_handover_rollback", "run", "delete_task_folder", "_mark_watchdog_stopped",
+             "UNINSTALL_LEFT")
+    saved = {n: getattr(switch, n) for n in NAMES}
+    saved_remove = legacy.remove
+    with tempfile.TemporaryDirectory() as td:
+        switch.APP = Path(td) / "ArkRelay"
+        switch.stop = lambda: 0
+        switch._handover_rollback = lambda: 0
+        switch.run = lambda *cmd: 0
+        switch.delete_task_folder = lambda: False
+        switch._mark_watchdog_stopped = lambda on: 0
+        switch.UNINSTALL_LEFT = Path(td) / "uninstall-left.txt"
+        legacy.remove = lambda: []
+        try:
+            rc, _ = _quiet(switch.uninstall)
+            left = switch.UNINSTALL_LEFT.read_text(encoding="utf-8") if switch.UNINSTALL_LEFT.exists() else ""
+        finally:
+            for n, v in saved.items():
+                setattr(switch, n, v)
+            legacy.remove = saved_remove
+        check("exit 7, the folder named in uninstall-left.txt", (rc, "task folder: not done" in left),
+              (switch.UNINSTALL_PARTIAL, True))
+
+    print("[switch.stop_watchdog(): an unreadable state is not 'stopped'; not installed is]")
+
+    class PyErr(Exception):
+        def __init__(self, winerror):
+            super().__init__(winerror)
+            self.winerror = winerror
+
+    def stop_wd(err):
+        def query(name):
+            raise PyErr(err)
+        fakes = {"pywintypes": types.SimpleNamespace(error=PyErr),
+                 "win32service": types.SimpleNamespace(SERVICE_STOPPED=1, SERVICE_RUNNING=4),
+                 "win32serviceutil": types.SimpleNamespace(QueryServiceStatus=query)}
+        with mock.patch.dict(sys.modules, fakes), \
+                mock.patch.object(switch, "run", lambda *c: 0), \
+                mock.patch.object(switch, "_mark_watchdog_stopped", lambda on: 0):
+            return _quiet(switch.stop_watchdog)[0]
+
+    check("not installed (1060): 0", stop_wd(1060), 0)
+    check("access denied (5): 1", stop_wd(5), 1)
+
+    print("[installer: PrepareToInstall refuses to copy over a relay that did not stop]")
+    prep = _iss_proc(iss.split("[Code]", 1)[1], "PrepareToInstall")
+    check("Exec's own result checked", "if not Exec(" in prep and "stop'," in prep, True)
+    check("a non-zero stop code checked and turned into Result (Setup ends, nothing copied)",
+          "else if Code <> 0 then" in prep and prep.count("Result := '") >= 2, True)
+
+    print("[legacy.py: a task query that fails is a failure, the CLI exit says so]")
+    saved = legacy.items, legacy._task_names, legacy.TAKEOVER_RECORD
+    with tempfile.TemporaryDirectory() as td:
+        legacy.items = lambda: [{"kind": "task", "name": "ark-old", "action": "remove"}]
+        legacy._task_names = lambda: (_ for _ in ()).throw(RuntimeError("schtasks /query exit 1"))
+        legacy.TAKEOVER_RECORD = Path(td) / "takeover.json"
+        try:
+            failed, _ = _quiet(legacy.remove)
+        finally:
+            legacy.items, legacy._task_names, legacy.TAKEOVER_RECORD = saved
+        check("remove() lists it", any("schtasks /query exit 1" in x for x in failed), True)
+    with mock.patch.object(legacy.subprocess, "run",
+                           lambda *a, **k: subprocess.CompletedProcess(a, 1, b"", b"")):
+        try:
+            legacy._task_names()
+            raised = ""
+        except RuntimeError as exc:
+            raised = str(exc)
+    check("_task_names(): non-zero exit raises, not []", "exit 1" in raised, True)
+    with mock.patch.object(legacy.subprocess, "run",
+                           side_effect=subprocess.TimeoutExpired(["schtasks"], 30)):
+        try:
+            legacy._task_names()
+            raised = ""
+        except RuntimeError as exc:
+            raised = str(exc)
+    check("_task_names(): a time-out raises, not []", "did not run" in raised, True)
+    lsrc = (ROOT / "packaging" / "legacy.py").read_text(encoding="utf-8")
+    check("CLI: exit 1 when anything was not removed", "raise SystemExit(1 if remove() else 0)" in lsrc, True)
+
+    print("[watchdog: session unknown, alarm retries, its own errors, log rotation]")
+    with tempfile.TemporaryDirectory() as td:
+        class WinErr(Exception):
+            pass
+
+        fakes = {
+            "pywintypes": types.SimpleNamespace(error=WinErr),
+            "servicemanager": types.SimpleNamespace(LogMsg=lambda *a: None, EVENTLOG_INFORMATION_TYPE=4,
+                                                    PYS_SERVICE_STARTED=1),
+            "win32api": types.SimpleNamespace(GetSystemMetrics=lambda i: 0, CloseHandle=lambda h: None),
+            "win32event": types.SimpleNamespace(CreateEvent=lambda *a: None, SetEvent=lambda e: None,
+                                                WaitForSingleObject=lambda *a: 0, WAIT_TIMEOUT=258),
+            "win32service": types.SimpleNamespace(SERVICE_ACCEPT_PRESHUTDOWN=0x100, SERVICE_CONTROL_PRESHUTDOWN=0xF,
+                                                  SERVICE_STOP_PENDING=3, SERVICE_AUTO_START=2),
+            "win32serviceutil": types.SimpleNamespace(ServiceFramework=object),
+            "win32ts": types.SimpleNamespace(WTSGetActiveConsoleSessionId=lambda: 1, WTS_CURRENT_SERVER_HANDLE=0,
+                                             WTSUserName=5, WTSQuerySessionInformation=None),
+        }
+        with mock.patch.dict(sys.modules, fakes), mock.patch.dict(os.environ, {"ARK_HOME": td}):
+            W = _load("ark_watchdog_wave2", ROOT / "packaging" / "watchdog" / "ark_watchdog.py")
+
+            def no_session(*a):
+                raise WinErr("RPC server unavailable")
+
+            W.win32ts.WTSQuerySessionInformation = no_session
+            check("session query error: None (unknown), not False", W.someone_logged_on(), None)
+            pushes, starts = [], []
+            W.push = lambda text: pushes.append(text) or False
+            W.main_running = lambda: False
+            W.start_main = lambda: starts.append(1) or False
+            W.someone_logged_on = lambda: None
+            W._test_no_logon = lambda: False
+            w = W.Watch()
+            for t in range(0, W.NOBODY_LIMIT_S + 120, W.CHECK_S):
+                w.tick(float(t), wall=1_000_000.0 + t)
+            check("unknown session: no 「没人登录」 push, the relay still started",
+                  (any("没人登录" in p for p in pushes), bool(starts)), (False, True))
+
+            pushes.clear()
+            w = W.Watch()
+            t = 0.0
+            for _ in range(60):                              # 30 minutes of looks, nothing gets through
+                w.tick(t, wall=1_000_000.0 + t)
+                t += W.CHECK_S
+            downs = [p for p in pushes if "中继停了" in p]
+            check("「中继停了」 never delivered: still tried after PUSH_TRIES (backing off), never marked done",
+                  (len(downs) > W.PUSH_TRIES, len(downs) < 30, w.alerted), (True, True, False))
+            W.push = lambda text: pushes.append(text) or True
+            for _ in range(int(W.PUSH_BACKOFF_MAX_S / W.CHECK_S) + 1):
+                w.tick(t, wall=1_000_000.0 + t)
+                t += W.CHECK_S
+            check("... and delivered once the bot takes it", w.alerted, True)
+
+            pushes.clear()
+            w = W.Watch()
+            for k in range(W.TICK_ERROR_LIMIT):
+                try:
+                    raise ValueError(f"boom {k}")
+                except ValueError as exc:
+                    w.tick_failed(float(k), exc)
+            log_text = W.LOG.read_text(encoding="utf-8")
+            check("each failed look logs its traceback", ("Traceback" in log_text, "boom 2" in log_text), (True, True))
+            check(f"{W.TICK_ERROR_LIMIT} in a row: one 「看门服务没能正常检查」 push",
+                  [p.split("\n")[0] for p in pushes], ["🔌 看门服务没能正常检查"])
+            w.tick_ok()
+            check("a normal look ends the run", (w.tick_errors, w.broken_alerted), (0, False))
+
+            W.LOG.write_text("x" * W.LOG_MAX_BYTES, encoding="utf-8")
+            W._log("after the limit")
+            check("watchdog.log past LOG_MAX_BYTES moved to .1, the new line in a fresh file",
+                  (W.LOG.with_name(W.LOG.name + ".1").stat().st_size >= W.LOG_MAX_BYTES,
+                   W.LOG.read_text(encoding="utf-8").count("\n")), (True, 1))
+
+    print("[build.py: the embeddable zip is checked against python.org's SHA-256]")
+    build = _load("build_wave2", ROOT / "packaging" / "build.py")
+
+    class Body:
+        def __init__(self, data):
+            self.data = io.BytesIO(data)
+
+        def read(self, n=-1):
+            return self.data.read(n)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    with tempfile.TemporaryDirectory() as td:
+        cache = Path(td) / "cache"
+        cache.mkdir()
+        zip_name = Path(build.EMBED_URL).name
+        good = b"good zip"
+        timeouts = []
+
+        def urlopen(url, timeout=None):
+            timeouts.append(timeout)
+            return Body(good)
+
+        with mock.patch.object(build, "EMBED_SHA256", hashlib.sha256(good).hexdigest()), \
+                mock.patch.object(build.urllib.request, "urlopen", urlopen):
+            (cache / zip_name).write_bytes(b"half a zi")
+            got, _ = _quiet(build.fetch_embed, cache)
+            check("a cached zip that does not match: moved aside, fetched again, with a time-out",
+                  (got.read_bytes(), (cache / (zip_name + ".bad")).exists(), timeouts),
+                  (good, True, [build.DOWNLOAD_TIMEOUT_S]))
+            _quiet(build.fetch_embed, cache)
+            check("a matching cache is used as it is", len(timeouts), 1)
+        (cache / zip_name).unlink()
+        with mock.patch.object(build, "EMBED_SHA256", "0" * 64), \
+                mock.patch.object(build.urllib.request, "urlopen", urlopen):
+            try:
+                _quiet(build.fetch_embed, cache)
+                raised = ""
+            except SystemExit as exc:
+                raised = str(exc)
+        check("a download that does not match: stops the build, leaves neither zip nor .tmp",
+              (bool(raised), (cache / zip_name).exists(), (cache / (zip_name + ".tmp")).exists()), (True, False, False))
+    check("EMBED_SHA256 is python.org's for 3.14.8 (api/v2 release_file, 12-05)",
+          build.EMBED_SHA256, "a93abe456ab01bd96d7a085b3cdb6566b3063f4241360d114142fbdb07f0a310")
+
+    print("[launch.py: a start never runs another version folder than current.txt names]")
+    launch = _load("launch_wave2", ROOT / "packaging" / "launch.py")
+    with tempfile.TemporaryDirectory() as td:
+        app = Path(td)
+        for name in ("100", "200"):
+            (app / "versions" / name).mkdir(parents=True)
+            (app / "versions" / name / "app_main.py").write_text("", encoding="ascii")
+        launch.APP = app
+        (app / "current.txt").write_text("100\n", encoding="ascii")
+        check("current.txt good: its folder", launch._code_folder(start=True).name, "100")
+        for label, text in (("names a folder that is not complete", "300"), ("empty", "")):
+            (app / "current.txt").write_text(text + "\n", encoding="ascii")
+            try:
+                launch._code_folder(start=True)
+                raised = ""
+            except launch.CodeFolderError as exc:
+                raised = str(exc)
+            check(f"start, current.txt {label}: CodeFolderError, not the newest folder",
+                  bool(raised) and "不自己换" in raised, True)
+        (app / "current.txt").unlink()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            got = launch._code_folder(start=False)
+        check("stop / rollback with current.txt missing: the newest complete folder, said on stderr",
+              (got.name, "current.txt" in err.getvalue()), ("200", True))
+
+    print("[pkg_deploy.py: both hashes, and ways back that say when they fail]")
+    pd = _load("pkg_deploy_wave2", ROOT / "scripts" / "windows" / "pkg_deploy.py")
+    with tempfile.TemporaryDirectory() as td:
+        app = Path(td)
+        inc = app / "versions" / pd.INCOMING
+        inc.mkdir(parents=True)
+        body = b"print('x')\n"
+        (inc / "a.py").write_bytes(body)
+        manifest = {"version": 7, "files": {"a.py": hashlib.sha1(body).hexdigest()},
+                    "sha256": {"a.py": "0" * 64}}
+        (inc / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        rc, out = _quiet(pd.commit, app)
+        check("sha1 right, sha256 wrong: MISMATCH, nothing committed",
+              (rc, any(x.startswith("MISMATCH") and "sha256" in x for x in out), inc.exists()), (1, True, True))
+        manifest["sha256"] = {}
+        (inc / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        rc, out = _quiet(pd.commit, app)
+        check("no sha256 for a file: MISMATCH", (rc, any("no sha256" in x for x in out)), (1, True))
+
+    class Ops:
+        def __init__(self, wd_why):
+            self.wd_why = wd_why
+
+        def start_type(self):
+            return "AUTO"
+
+        def start_watchdog(self):
+            return self.wd_why
+
+    with tempfile.TemporaryDirectory() as td:
+        app = Path(td)
+        (app / "runtime").mkdir()
+        rc, out = _quiet(pd.runtime_back, app, Ops("not running 60 s after the start"))
+        check("runtime-back, nothing to put back but the watchdog does not start: exit 1",
+              (rc, out[-1].startswith("RUNTIME_BACK_FAIL")), (1, True))
+        rc, out = _quiet(pd.runtime_back, app, Ops(""))
+        check("... and with it running: exit 0", (rc, out[-1]), (0, "RUNTIME_BACK nothing"))
+
+    with tempfile.TemporaryDirectory() as td:
+        app = Path(td)
+        prev = app / pd.APPFILES_PREV
+        prev.mkdir()
+        (prev / "launch.py").write_text("old", encoding="utf-8")
+        (app / "launch.py").mkdir()                          # a directory there: the rename back fails
+        rc, out = _quiet(pd.appfiles_back, app)
+        check("appfiles-back that cannot put a file back: exit 1, APPFILES_PREV kept for a hand fix",
+              (rc, out[-1].startswith("APPFILES_BACK_FAIL"), (prev / "launch.py").exists()), (1, True, True))
+
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td) / "x"
+        d.mkdir()
+        with mock.patch.object(pd.shutil, "rmtree", side_effect=PermissionError(5, "Access is denied")):
+            why = pd._rmtree(d)
+        check("_rmtree: a folder that will not go is said, not ignored", "not removed" in why, True)
+        check("_rmtree: gone already is fine", pd._rmtree(Path(td) / "never"), "")
+    src = (ROOT / "scripts" / "windows" / "pkg_deploy.py").read_text(encoding="utf-8")
+    import ast
+    check("pkg_deploy.py: no rmtree(..., ignore_errors=True) call left",
+          [n.lineno for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Call)
+           and getattr(n.func, "attr", getattr(n.func, "id", "")) == "rmtree"
+           and any(k.arg == "ignore_errors" for k in n.keywords)], [])
+
+    print("[CI smokes: state.db fixtures, scripts.yaml, every process and file closed]")
+    sw = (ROOT / "scripts" / "ci" / "package_switch_smoke.py").read_text(encoding="utf-8")
+    sm = (ROOT / "scripts" / "ci" / "package_smoke.py").read_text(encoding="utf-8")
+    check("switch smoke writes no state.json any more",
+          [ln.strip() for ln in sw.splitlines() if "state.json" in ln and "write" in ln], [])
+    check("switch smoke reads scripts.yaml {order, data}, not ScriptConfig.json",
+          ('"scripts.yaml"' in sw, "ScriptConfig.json" in sw, 'scripts["data"]' in sw), (True, False, True))
+    check("both release what they started on every way out (__main__ finally)",
+          ("release_owned()" in sw.split('if __name__ == "__main__":', 1)[1],
+           "_release()" in sm.split('if __name__ == "__main__":', 1)[1]), (True, True))
+    check("package_smoke checks switch.py stop's exit", "3b stopped before the task's start" in sm, True)
+
+    sys.path.insert(0, str(ROOT / "scripts" / "ci"))
+    smoke = _load("package_switch_smoke_wave2", ROOT / "scripts" / "ci" / "package_switch_smoke.py")
+    with tempfile.TemporaryDirectory() as td:
+        sd = Path(td) / "state"
+        smoke.seed_state(sd, {"done_week": "2026-W49", "restore_to": "Chernobog"})
+        import sqlite3 as _sq
+        with contextlib.closing(_sq.connect(sd / "state.db")) as con:
+            row = con.execute("SELECT value FROM kv WHERE section='weekly' AND key='annihilation'").fetchone()
+        check("seed_state: weekly.annihilation in state.db as the relay keeps it",
+              json.loads(row[0]), {"done_week": "2026-W49", "restore_to": "Chernobog"})
+        sys.path.insert(0, str(ROOT / "relay"))
+        from ark_relay.core import statestore as _ss
+        check("... and the relay's own StateStore reads it", _ss.StateStore(sd, read_only=True).get("weekly", "annihilation"),
+              {"done_week": "2026-W49", "restore_to": "Chernobog"})
+        mas = Path(td) / "mas"
+        (mas / "config").mkdir(parents=True)
+        import fake_automas as F
+        (mas / "config" / "scripts.yaml").write_text(json.dumps({
+            "order": [{"uid": F.MAA, "type": "MaaConfig"}],
+            "data": {F.MAA: {"Info": {"Name": "MAA"}, "Run": {"IfCheckGameUpdate": True, "IfAutoInstallGameApk": False},
+                             "users": {"order": [{"uid": F.UID, "type": "MaaUserConfig"}],
+                                       "data": {F.UID: {"Info": {"Name": "u"}, "Task": {"Annihilation": "Close"},
+                                                        "Data": {"AnnihilationCompletedWeek": "2026-W40"}}}}}}}),
+            encoding="utf-8")
+        (mas / "config" / "Config.json").write_text(json.dumps({"Start": {"IfSelfStart": False}}), encoding="utf-8")
+        check("fake_values reads the v5.10 layout (Annihilation in Task)", smoke.fake_values(mas),
+              {"Annihilation": "Close", "AnnihilationCompletedWeek": "2026-W40", "IfCheckGameUpdate": True,
+               "IfAutoInstallGameApk": False, "IfSelfStart": False})
+
+
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_pkg_appfiles_update, _part_pkg_install_messages, _part_pkg_layout_names, _part_pkg_pin_whole_write, _part_pkg_runtime_update, _part_pkg_stale_package_dirs, _part_pkg_state_dir, _part_pkg_switch_failed_announce, _part_pkg_switch_flushed, _part_pkg_update_nothing_changed, _part_pkg_watchdog_update, _part_stop_denied, _part_stop_event_manual_reset, _part_stop_push_errwatch_budget, _part_switch_resume, _part_switch_run_encoding, _part_switch_stop, _part_switch_uninstall, _part_manifest_covers_tree, _part_selfupdate_pyc_locked]))
+    sys.exit(run_parts([_part_pkg_appfiles_update, _part_pkg_install_messages, _part_pkg_layout_names, _part_pkg_pin_whole_write, _part_pkg_runtime_update, _part_pkg_stale_package_dirs, _part_pkg_state_dir, _part_pkg_switch_failed_announce, _part_pkg_switch_flushed, _part_pkg_update_nothing_changed, _part_pkg_watchdog_update, _part_stop_denied, _part_stop_event_manual_reset, _part_stop_push_errwatch_budget, _part_switch_resume, _part_switch_run_encoding, _part_switch_stop, _part_switch_uninstall, _part_manifest_covers_tree, _part_selfupdate_pyc_locked, _part_wave2_pkg_return_codes]))

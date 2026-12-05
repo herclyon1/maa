@@ -63,12 +63,14 @@ def read(state_dir, day: str) -> dict:
     f = _file(state_dir, day)
     rec, corrupt = read_json_loud(f, what=f"鸣潮活跃晚班补记录（{day}）", logger=log, expect_type=dict)
     if corrupt:
-        # 坏文件不能卡住关机和日报：挪开当作没有记录，隔离不了也照样放行
+        # 坏文件不能卡住关机和日报：挪开当作没有记录，隔离不了也照样放行；
+        # 这一天的晚班补记录丢了（补没补、报没报都不知道），所以是 WARNING（群里知道）。
         moved = quarantine_corrupt_file(f)
         if moved is not None:
-            log.info("鸣潮活跃晚班补记录（%s）损坏已隔离至 %s，不阻塞日报与关机", day, moved.name)
+            log.debug("鸣潮活跃晚班补记录（%s）损坏，已隔离到 %s", day, moved.name)
+            log.warning("鸣潮活跃晚班补记录（%s）损坏，已移走隔离并按没有记录处理（这天的晚班补将跳过且不再补报）", day)
         else:
-            log.info("鸣潮活跃晚班补记录（%s）损坏且未能隔离，跳过本记录，不阻塞日报与关机", day)
+            log.warning("鸣潮活跃晚班补记录（%s）损坏且挪不开，按没有记录处理（这天的晚班补将跳过且不再补报）", day)
         return {}
     return rec if isinstance(rec, dict) else {}
 
@@ -405,9 +407,15 @@ def _alarm(eng, day: str, rec: dict, why: str) -> None:
     """The day stays short of 100 with no top-up round to judge: one alarm, then marked."""
     if rec.get("alarmed"):
         return
+    body = texts.activity_topup_failed(rec.get("points"), why)
+    errs = eng.notifier.send(texts.ROUND_INCOMPLETE, body, alert=True)
+    if errs:
+        # Not marked: the next look sends it again. INFO here: Notifier.send has already
+        # said (ERROR) that nobody received it.
+        log.info("鸣潮活跃晚班补没补成，报警没送到（%s），下一轮再报：%s", "；".join(errs), why)
+        return
     rec["alarmed"] = datetime.now(tz=SERVER_TZ).isoformat()
     _write(eng.cfg.state_dir, day, rec)
-    eng.notifier.send(texts.ROUND_INCOMPLETE, texts.activity_topup_failed(rec.get("points"), why), alert=True)
     log.info("鸣潮活跃晚班补没补成，已报：%s", why)
 
 

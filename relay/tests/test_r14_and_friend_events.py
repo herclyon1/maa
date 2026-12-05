@@ -1,13 +1,11 @@
 """Adversarial & replay tests for R-14 (Arknights activity open reminder),
-strict 3-category friend WeChat event channel + dual hardlock, and the
-hardlock-gated MAA OS-4 / MedicineNumb=999 script.
+strict 3-category friend WeChat event channel + dual hardlock, and sidestory stage autonav/expiry.
 """
 from __future__ import annotations
 
 # ruff: noqa: PLC0415
 import http.server
 import json
-import subprocess
 import sys
 import threading
 from datetime import datetime, timedelta
@@ -18,7 +16,6 @@ from _parts import check, fails, require, run_parts, tmpdir
 
 _SHARED = (check, fails, require, tmpdir)
 ROOT = Path(__file__).resolve().parents[1]
-REPO = ROOT.parent
 sys.path.insert(0, str(ROOT))
 
 _SNOW_BULLETIN_HTML = (
@@ -70,8 +67,8 @@ def _make_engine(tmp: Path, notifier: _FakeNotifier):
 
     automas = tmp / "AUTO-MAS"
     (automas / "config").mkdir(parents=True, exist_ok=True)
-    (automas / "config" / "QueueConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
-    (automas / "config" / "ScriptConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
+    (automas / "config" / "queues.yaml").write_text("order: []\ndata: {}\n", encoding="utf-8")
+    (automas / "config" / "scripts.yaml").write_text("order: []\ndata: {}\n", encoding="utf-8")
     state_dir = tmp / "state"
     state_dir.mkdir(parents=True, exist_ok=True)
     hist_dir = tmp / "history"
@@ -556,210 +553,6 @@ def _part_friend_events_dual_hardlock_and_http():
     finally:
         srv.shutdown()
         srv.server_close()
-
-
-def _part_set_maa_os4_medicine999():
-    """Verify set_maa_os4_medicine999.py: --check (0/2), HARDLOCK RC=4, --apply backup + write + 8-field verify."""
-    script_path = REPO / "scripts" / "windows" / "set_maa_os4_medicine999.py"
-    require("锁控脚本存在", script_path.is_file(), str(script_path))
-
-    state: dict = {
-        "calls": [],
-        "drop_medicine": False,
-        "user": {
-            "Info": {"Name": "arknights", "Status": True, "RemainedDay": -1},
-            "Stage": {
-                "StageMode": "Plan-UUID",
-                "Stage": "1-7",
-                "Stage_1": "CE-6",
-                "Stage_2": "LS-6",
-                "Stage_3": "AP-5",
-                "MedicineNumb": 0,
-            },
-            "Task": {
-                "IfFight": False,
-                "IfActivityFirst": True,
-                "Annihilation": "Annihilation",
-            },
-        },
-    }
-
-    class _MasHandler(http.server.BaseHTTPRequestHandler):
-        def do_POST(self):
-            n = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
-            state["calls"].append((self.path, body))
-            if self.path == "/api/scripts/get":
-                reply = {
-                    "code": 200,
-                    "data": {
-                        "S-MAA": {"Info": {"Name": "MAA", "Path": r"D:\ark\maa"}},
-                        "S-END": {"Info": {"Name": "MaaEnd", "Path": r"D:\ark\maaend"}},
-                    },
-                }
-            elif self.path == "/api/scripts/user/get":
-                reply = {"code": 200, "data": {"U-AK": state["user"]}}
-            elif self.path == "/api/scripts/user/update":
-                patch = body.get("data") or {}
-                for grp, vals in patch.items():
-                    state["user"].setdefault(grp, {})
-                    for k, v in vals.items():
-                        if state["drop_medicine"] and grp == "Stage" and k == "MedicineNumb":
-                            continue
-                        state["user"][grp][k] = v
-                reply = {"code": 200, "message": "ok"}
-            else:
-                self.send_response(404)
-                self.end_headers()
-                return
-            raw = json.dumps(reply, ensure_ascii=False).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(raw)
-
-        def log_message(self, _fmt, *_args):
-            return
-
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MasHandler)
-    port = srv.server_address[1]
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
-    t.start()
-    base_url = f"http://127.0.0.1:{port}"
-    py = sys.executable
-
-    try:
-        tmp = tmpdir("maa-os4-")
-        hl_file = tmp / "state" / "HARDLOCK.json"
-        hl_file.parent.mkdir(parents=True)
-        bak_dir = tmp / "backups"
-
-        # 1. Default / --check on drifted config -> RC=2, zero writes.
-        r_chk = subprocess.run(
-            [py, str(script_path), "--check", "--mas-url", base_url],
-            capture_output=True, text=True, check=False,
-        )
-        check("未修改前 --check 退出码为 2（待修改）", r_chk.returncode, 2)
-        chk_out = json.loads(r_chk.stdout)
-        check("未修改前检出全部 8 个漂移字段", len(chk_out["diffs"]), 8)
-        check("--check 期间零写入 API",
-              any(p == "/api/scripts/user/update" for p, _ in state["calls"]), False)
-
-        # 2. --apply under HARDLOCK.json -> RC=4, ZERO HTTP calls!
-        from ark_relay.features import hardlock as hl
-        valid_rel = {
-            "release": {
-                "problems": [
-                    {"ledger_id": x, "problem": "p", "fix": "f", "test": "t", "evidence": "/e", "rc": 0}
-                    for x in hl.LEDGERS["relay"]
-                ],
-                "unresolved": 0,
-                "confirmed_root_cured": True,
-                "fixed_by": ["fixer-1"],
-                "main_sessions": ["main-1"],
-                "verifier": {
-                    "agent_id": "verifier-9",
-                    "question": hl.QUESTION,
-                    "verdict": hl.VERDICT,
-                    "transcript": "/t",
-                },
-            }
-        }
-        state["calls"].clear()
-        hl_file.write_text(json.dumps({"locked": True, "reason": "11-26 硬锁"}), encoding="utf-8")
-        r_lk = subprocess.run(
-            [py, str(script_path), "--apply", "--mas-url", base_url,
-             "--hardlock", str(hl_file), "--backup-dir", str(bak_dir)],
-            capture_output=True, text=True, check=False,
-        )
-        check("HARDLOCK 锁态 --apply 退出码为 4", r_lk.returncode, 4)
-        check("HARDLOCK 锁态零 API 请求", len(state["calls"]), 0)
-        check("HARDLOCK 锁态不建备份", bak_dir.exists(), False)
-
-        # 2b. Deleting HARDLOCK.json while state.json holds sticky mark -> STILL RC=4!
-        hl_file.unlink()
-        r_sticky = subprocess.run(
-            [py, str(script_path), "--apply", "--mas-url", base_url,
-             "--hardlock", str(hl_file), "--backup-dir", str(bak_dir)],
-            capture_output=True, text=True, check=False,
-        )
-        check("删掉 HARDLOCK.json 保留 state.json 粘性锁仍拒写 RC=4", r_sticky.returncode, 4)
-        check("粘性锁态零 API 请求", len(state["calls"]), 0)
-
-        # 2c. Forged {"locked": false} and {"unlocked": true} -> STILL RC=4!
-        for fake_name, fake_body in (("locked=false", {"locked": False}), ("unlocked=true", {"unlocked": True})):
-            hl_file.write_text(json.dumps(fake_body), encoding="utf-8")
-            r_fake = subprocess.run(
-                [py, str(script_path), "--apply", "--mas-url", base_url,
-                 "--hardlock", str(hl_file), "--backup-dir", str(bak_dir)],
-                capture_output=True, text=True, check=False,
-            )
-            check(f"伪造 {fake_name} 仍拒写 RC=4", r_fake.returncode, 4)
-            check(f"伪造 {fake_name} 零 API 请求", len(state["calls"]), 0)
-
-        # 3. Corrupt HARDLOCK.json -> fail-closed RC=4, zero calls.
-        hl_file.write_text("not-json", encoding="utf-8")
-        r_bad = subprocess.run(
-            [py, str(script_path), "--apply", "--mas-url", base_url,
-             "--hardlock", str(hl_file), "--backup-dir", str(bak_dir)],
-            capture_output=True, text=True, check=False,
-        )
-        check("损坏 HARDLOCK.json 按锁拒写 RC=4", r_bad.returncode, 4)
-        check("损坏 HARDLOCK.json 零 API 请求", len(state["calls"]), 0)
-
-        # 4. Valid release unlocks --apply -> RC=0, backup written, all 8 fields written & read-back verified!
-        hl_file.write_text(json.dumps(valid_rel, ensure_ascii=False), encoding="utf-8")
-        r_app = subprocess.run(
-            [py, str(script_path), "--apply", "--mas-url", base_url,
-             "--hardlock", str(hl_file), "--backup-dir", str(bak_dir)],
-            capture_output=True, text=True, check=False,
-        )
-        check("解封后 --apply 退出码为 0", r_app.returncode, 0)
-        app_out = json.loads(r_app.stdout)
-        check("解封后回读核验 8 字段全部到位", app_out["verified_fields"], 8)
-        check("写入值精确为 OS-4 与 MedicineNumb=999 等 8 项",
-              (state["user"]["Stage"]["StageMode"],
-               state["user"]["Stage"]["Stage"],
-               state["user"]["Stage"]["Stage_1"],
-               state["user"]["Stage"]["Stage_2"],
-               state["user"]["Stage"]["Stage_3"],
-               state["user"]["Stage"]["MedicineNumb"],
-               state["user"]["Task"]["IfFight"],
-               state["user"]["Task"]["IfActivityFirst"]),
-              ("Fixed", "OS-4", "-", "-", "-", 999, True, False))
-        bak_path = Path(app_out["backup"])
-        check("备份文件已落盘且保留修改前原值",
-              bak_path.is_file() and json.loads(bak_path.read_text(encoding="utf-8"))["before"]["Stage"]["Stage"] == "1-7",
-              True)
-
-        # 5. Re-running --check now -> RC=0!
-        r_chk2 = subprocess.run(
-            [py, str(script_path), "--mas-url", base_url],
-            capture_output=True, text=True, check=False,
-        )
-        check("修改后默认只读模式退出码为 0（已到位）", r_chk2.returncode, 0)
-
-        # 6. Simulated silent API drop on MedicineNumb -> read-back catches it and exits 1!
-        state["user"]["Stage"]["MedicineNumb"] = 0
-        state["drop_medicine"] = True
-        r_mismatch = subprocess.run(
-            [py, str(script_path), "--apply", "--mas-url", base_url,
-             "--hardlock", str(hl_file), "--backup-dir", str(bak_dir)],
-            capture_output=True, text=True, check=False,
-        )
-        check("回读发现字段未生效时 --apply 退出码为 1", r_mismatch.returncode, 1)
-    finally:
-        srv.shutdown()
-        srv.server_close()
-
-    # Exercise module imports directly as well (ensures deadcode coverage).
-    sys.path.insert(0, str(REPO / "scripts" / "windows"))
-    import set_maa_os4_medicine999 as mod
-    check("TARGET_FIELDS 包含精确 8 项", len(mod.TARGET_FIELDS), 8)
-    check("Stage 目标为 OS-4（非 GS-4）", mod.TARGET_FIELDS["Stage.Stage"], "OS-4")
-    check("diff_target 可直接调用", mod.diff_target(state["user"]) != {}, True)
-    check("check_hardlock 缺省锁文件返回空", mod.check_hardlock(tmp / "no_lock.json", explicit=True), "")
-    check("run_check/run_apply 可导入", (callable(mod.run_check), callable(mod.run_apply)), (True, True))
 
 
 def _part_engine_tick_flush_and_dual_lock_transition():
@@ -1320,16 +1113,38 @@ def _part_expired_stage_fallback_and_restore_1203():
         },
         "Task": {"IfFight": True, "IfActivityFirst": False},
     }
-    script_cfg = {
-        "instances": [{"uid": "sid-maa", "type": "MaaConfig"}],
-        "sid-maa": {
-            "Info": {"Name": "MAA", "Path": str(maa_dir)},
-            "Data": {"LastProxyDate": "2026-12-03"},
-            "UserData": {"uid-1": user_state},
-        },
-    }
-    (automas_dir / "config" / "ScriptConfig.json").write_text(
-        json.dumps(script_cfg, ensure_ascii=False), encoding="utf-8",
+    (automas_dir / "config" / "scripts.yaml").write_text(
+        "order:\n"
+        "  - uid: sid-maa\n"
+        "    type: MaaConfig\n"
+        "data:\n"
+        "  sid-maa:\n"
+        "    Info:\n"
+        "      Name: MAA\n"
+        f"      Path: {json.dumps(str(maa_dir))}\n"
+        "    Data:\n"
+        "      LastProxyDate: '2026-12-03T01:00:00Z'\n"
+        "    users:\n"
+        "      order:\n"
+        "        - uid: uid-1\n"
+        "          type: MaaUserConfig\n"
+        "      data:\n"
+        "        uid-1:\n"
+        "          Info:\n"
+        "            Name: arknights\n"
+        "            Status: true\n"
+        "            RemainedDay: 10\n"
+        "          Stage:\n"
+        "            StageMode: Fixed\n"
+        "            Stage: OS-4\n"
+        "            Stage_1: OS-5\n"
+        "            Stage_2: '-'\n"
+        "            Stage_3: '-'\n"
+        "            MedicineNumb: 999\n"
+        "          Task:\n"
+        "            IfFight: true\n"
+        "            IfActivityFirst: false\n",
+        encoding="utf-8",
     )
 
     # Stateful fake AUTO-MAS backend API for real commands.apply_for_cfg execution
@@ -1565,35 +1380,66 @@ def _part_sidestory_early_stage_autonav_and_expiry_1203():
         "Stage": {"StageMode": "Fixed", "Stage": "1-7", "Stage_1": "-", "Stage_2": "-", "Stage_3": "-", "MedicineNumb": 999},
         "Task": {"IfFight": True, "IfActivityFirst": False},
     }
-    script_cfg = {
-        "instances": [{"uid": "sid-maa", "type": "MaaConfig"}],
-        "sid-maa": {
-            "Info": {"Name": "MAA", "Path": str(maa_dir)},
-            "Data": {"LastProxyDate": "2026-12-03"},
-            "UserData": {"uid-1": user_state},
-        },
-        "QueueConfig": {},
-    }
-    (automas_dir / "config" / "ScriptConfig.json").write_text(
-        json.dumps(script_cfg, ensure_ascii=False), encoding="utf-8",
+    (automas_dir / "config" / "scripts.yaml").write_text(
+        "order:\n"
+        "  - uid: sid-maa\n"
+        "    type: MaaConfig\n"
+        "data:\n"
+        "  sid-maa:\n"
+        "    Info:\n"
+        "      Name: MAA\n"
+        f"      Path: {json.dumps(str(maa_dir))}\n"
+        "    Data:\n"
+        "      LastProxyDate: '2026-12-03T01:00:00Z'\n"
+        "    users:\n"
+        "      order:\n"
+        "        - uid: uid-1\n"
+        "          type: MaaUserConfig\n"
+        "      data:\n"
+        "        uid-1:\n"
+        "          Info:\n"
+        "            Name: arknights\n"
+        "            Status: true\n"
+        "            RemainedDay: 10\n"
+        "          Stage:\n"
+        "            StageMode: Fixed\n"
+        "            Stage: 1-7\n"
+        "            Stage_1: '-'\n"
+        "            Stage_2: '-'\n"
+        "            Stage_3: '-'\n"
+        "            MedicineNumb: 999\n"
+        "          Task:\n"
+        "            IfFight: true\n"
+        "            IfActivityFirst: false\n",
+        encoding="utf-8",
     )
-    (automas_dir / "config" / "QueueConfig.json").write_text(
-        json.dumps({
-            "instances": [{"uid": "q-night", "type": "QueueConfig"}],
-            "q-night": {
-                "Info": {"Name": "晚班", "TimeEnabled": True, "CycleEnabled": False},
-                "SubConfigsInfo": {
-                    "QueueItem": {
-                        "instances": [{"uid": "qi-1"}],
-                        "qi-1": {"Info": {"ScriptId": "sid-maa"}},
-                    },
-                    "TimeSet": {
-                        "instances": [{"uid": "qt-1"}],
-                        "qt-1": {"Info": {"Enabled": True, "Time": "21:30"}},
-                    },
-                },
-            },
-        }, ensure_ascii=False),
+    (automas_dir / "config" / "queues.yaml").write_text(
+        "order:\n"
+        "  - uid: q-night\n"
+        "    type: QueueConfig\n"
+        "data:\n"
+        "  q-night:\n"
+        "    Info:\n"
+        "      Name: 晚班\n"
+        "      TimeEnabled: true\n"
+        "      CycleEnabled: false\n"
+        "    QueueItem:\n"
+        "      order:\n"
+        "        - uid: qi-1\n"
+        "          type: QueueItem\n"
+        "      data:\n"
+        "        qi-1:\n"
+        "          Info:\n"
+        "            ScriptId: sid-maa\n"
+        "    TimeSet:\n"
+        "      order:\n"
+        "        - uid: qt-1\n"
+        "          type: TimeSet\n"
+        "      data:\n"
+        "        qt-1:\n"
+        "          Info:\n"
+        "            Enabled: true\n"
+        "            Time: '2000-01-01T13:30:00Z'\n",
         encoding="utf-8",
     )
 
@@ -1674,7 +1520,6 @@ if __name__ == "__main__":
         _part_friend_events_dual_hardlock_and_http,
         _part_engine_tick_flush_and_dual_lock_transition,
         _part_friend_events_concurrent_stress,
-        _part_set_maa_os4_medicine999,
         _part_full_fields_1201,
         _part_multipool_ef_ww_1201,
         _part_expired_stage_fallback_and_restore_1203,

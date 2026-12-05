@@ -506,7 +506,7 @@ def _part_wire_audit_final_race_and_hazards():  # noqa: C901
             "云端补收发现 50 条口令不对的离线指令，已忽略并清理",
             "手机信箱每日计数账本读不出来，按空重新计数",
             "手机信箱每日计数账本写不进去，本次用量未记账",
-            "待办文件没配腾讯云存储，也未开启海外备用开关，本次不拉取",
+            "待办文件没配腾讯云存储，本次不拉取",
         ]
         bad_plain = [(m, texts.plain(m)) for m in checked_msgs if texts.plain(m)]
         # 同时确认源码里确实包含这些已整改的纯中文告警且不含已废旧串

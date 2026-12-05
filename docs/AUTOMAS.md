@@ -121,7 +121,7 @@ OK-WW is an ok-script family program. Its task list can be read straight off the
 The relay runs the weekly boss:
 `relay/ark_relay/features/weeklyboss.py` switches it on in OK-WW's config each week and
 off once the three claims are used, and the OK-WW overlay
-(`relay/ark_relay/features/okww_files/ark_overrides.tasks.py`, `_install_claim`) inserts the claim step upstream lacks.
+(`relay/ark_relay/features/okww_files/parts/weekly_boss.py.txt`, `_install_claim`) inserts the claim step upstream lacks.
 What follows is why that patch is needed.
 
 Upstream's `FarmEchoTask.py`: **it only picks up echoes, it does

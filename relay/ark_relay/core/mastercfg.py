@@ -1,19 +1,20 @@
-"""Read the YAML AUTO-MAS writes - and only that much YAML.
+"""AUTO-MAS's own settings, read and written as AUTO-MAS keeps them, and the game configs the
+relay reads and writes through it.
 
-* block mappings and sequences, including a sequence at its parent key's indent;
-* plain scalars (null / ~, YAML 1.1 booleans, ints, floats, else strings), folded over lines;
-* single- and double-quoted scalars, folded over lines (scripts.yaml folds long JSON strings);
-* the empty flow collections {} and [].
+AUTO-MAS (v5.10 on the machine, checked 12-05) keeps its settings in config/scripts.yaml,
+queues.yaml and plans.yaml. Each file, and each collection inside one (a script's users, a
+queue's TimeSet / QueueItem), is {"order": [{"uid", "type"}], "data": {uid: item}}:
+iter_nodes walks one in AUTO-MAS's order; script_users gives a script's users from the one
+key its type keeps them under (USERS_KEY_OF). Times are UTC ISO ('2000-01-01T01:00:00Z');
+local_time puts one on the server clock.
 
-Anything else - a non-empty flow collection, a block scalar (| or >), an anchor or a tag - is
-refused with ValueError rather than guessed at. Keys are always strings, as they were in the
-JSON. Checked against PyYAML on the machine's own files (relay/tests/test_mas.py
-has synthetic copies of every construct; the repo is public, so not the files themselves).
+The YAML goes through ruamel.yaml (relay/requirements.txt): loads/read give plain dicts, lists
+and scalars (YAML 1.2; a timestamp stays the text AUTO-MAS wrote), set_scalar replaces one
+value in the file's own text and leaves every other byte as it was.
 """
 from __future__ import annotations
 
-import sys as _sys
-import os
+import io
 import re
 import json
 import logging
@@ -21,237 +22,222 @@ import threading
 from datetime import datetime
 from pathlib import Path
 from dataclasses import dataclass
-from ark_relay.core.config import atomic_write_text, master_config_dir
+from typing import Any
+
+from ruamel.yaml import YAML
+from ruamel.yaml.constructor import SafeConstructor
+from ruamel.yaml.error import YAMLError
+
+from ark_relay.core.config import atomic_write_text, backup_file, master_config_dir
 from ark_relay.features import errwatch
 from ark_relay.core import texts
-masuser = _sys.modules[__name__]  # tests read mastercfg.masuser
 
-_BOOL = {"yes": True, "true": True, "on": True, "no": False, "false": False, "off": False}
-_INT = re.compile(r"[-+]?[0-9]+")
-_FLOAT = re.compile(r"[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?")
-_ESCAPES = {"0": "\0", "a": "\a", "b": "\b", "t": "\t", "\t": "\t", "n": "\n", "v": "\v", "f": "\f",
-            "r": "\r", "e": "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\", "N": "\x85",
-            "_": "\xa0", "L": " ", "P": " "}
-_HEX = {"x": 2, "u": 4, "U": 8}
+log = logging.getLogger("ark.mastercfg")
+
+# AUTO-MAS's settings files under <automas>/config.
+SCRIPTS, QUEUES, PLANS = "scripts.yaml", "queues.yaml", "plans.yaml"
+
+
+class _Constructor(SafeConstructor):
+    """The safe constructor, but a timestamp stays a string: AUTO-MAS writes its times as
+    quoted UTC ISO text and the relay reads them as that text (local_time)."""
+
+
+_Constructor.add_constructor("tag:yaml.org,2002:timestamp", SafeConstructor.construct_yaml_str)
+
+
+def _safe() -> YAML:
+    y = YAML(typ="safe", pure=True)
+    y.Constructor = _Constructor
+    return y
 
 
 def loads(text: str):
-    """The document in `text` as dicts, lists and scalars."""
-    p = _Parser(text.splitlines())
-    p.skip()
-    if p.i >= len(p.lines):
-        return None
-    value = p.node(p.indent())
-    p.skip()
-    if p.i < len(p.lines):
-        raise ValueError(f"line {p.i + 1}: unexpected content after the document")
-    return value
+    """The YAML document in `text` as dicts, lists and scalars (None when it is empty).
+    Raises ValueError when it is not YAML (a repeated key included)."""
+    try:
+        return _safe().load(text)
+    except YAMLError as exc:
+        raise ValueError(str(exc)) from exc
 
 
-def _miniyaml_plain(s: str):
-    if s in ("", "~") or s.lower() == "null":
-        return None
-    if s.lower() in _BOOL:
-        return _BOOL[s.lower()]
-    if _INT.fullmatch(s):
-        return int(s)
-    if _FLOAT.fullmatch(s) and any(c.isdigit() for c in s):
-        return float(s)
-    if s.lower() in (".inf", "+.inf"):
-        return float("inf")
-    if s.lower() == "-.inf":
-        return float("-inf")
-    if s.lower() == ".nan":
-        return float("nan")
-    return s
+def read(path: Path) -> dict:
+    """The settings file at `path` (scripts.yaml, queues.yaml, plans.yaml). Raises OSError when
+    it cannot be read and ValueError when it is not a YAML mapping."""
+    path = Path(path)
+    doc = loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(doc, dict):
+        raise ValueError(f"{path.name}: not a mapping")
+    return doc
 
 
-class _Parser:
-    def __init__(self, lines: list[str]):
-        self.lines = list(lines)
-        self.i = 0
-
-    def skip(self) -> None:
-        while self.i < len(self.lines) and (not self.lines[self.i].strip()
-                                            or self.lines[self.i].lstrip().startswith("#")):
-            self.i += 1
-
-    def indent(self) -> int:
-        line = self.lines[self.i]
-        return len(line) - len(line.lstrip(" "))
-
-    def body(self) -> str:
-        return self.lines[self.i].strip()
-
-    def node(self, ind: int):
-        b = self.body()
-        if b == "-" or b.startswith("- "):
-            return self.sequence(ind)
-        if self.split_key(b) is not None:
-            return self.mapping(ind)
-        return self.scalar(b, ind - 1)
-
-    def split_key(self, b: str) -> "tuple[str, str] | None":
-        """(key, rest) when `b` is a mapping entry, else None."""
-        if b[:1] in ("'", '"'):
-            q = b[0]
-            j = 1
-            while j < len(b):
-                if b[j] == q:
-                    if q == "'" and b[j + 1:j + 2] == "'":
-                        j += 2
-                        continue
-                    break
-                j += 2 if (q == '"' and b[j] == "\\") else 1
-            after = b[j + 1:]
-            if after == ":" or after.startswith(": "):
-                return _Parser([b[1:j + 1]]).quoted_line(q), after[1:].strip()
-            return None
-        if b[:1] in ("{", "[", "|", ">", "&", "*", "!"):
-            return None
-        if b.endswith(":") and ": " not in b:
-            return b[:-1], ""
-        k = b.find(": ")
-        return (b[:k], b[k + 2:].strip()) if k > 0 else None
-
-    def quoted_line(self, q: str) -> str:
-        # A quoted key: the text up to and including its closing quote, on one line.
-        return self.quoted(self.lines[0], q, consume=False)
-
-    def mapping(self, ind: int) -> dict:
-        out: dict = {}
-        while True:
-            self.skip()
-            if self.i >= len(self.lines) or self.indent() != ind:
-                break
-            b = self.body()
-            if b == "-" or b.startswith("- "):
-                break
-            kv = self.split_key(b)
-            if kv is None:
-                raise ValueError(f"line {self.i + 1}: expected 'key: value', got {b[:40]!r}")
-            key, rest = kv
-            if rest:
-                out[str(key)] = self.scalar(rest, ind)
-                continue
-            self.i += 1
-            self.skip()
-            if self.i < len(self.lines) and self.indent() > ind:
-                out[str(key)] = self.node(self.indent())
-            elif self.i < len(self.lines) and self.indent() == ind and (
-                    self.body() == "-" or self.body().startswith("- ")):
-                out[str(key)] = self.sequence(ind)
-            else:
-                out[str(key)] = None
-        return out
-
-    def sequence(self, ind: int) -> list:
-        out: list = []
-        while True:
-            self.skip()
-            if self.i >= len(self.lines) or self.indent() != ind:
-                break
-            b = self.body()
-            if not (b == "-" or b.startswith("- ")):
-                break
-            content = b[2:].strip()
-            if not content:
-                self.i += 1
-                self.skip()
-                out.append(self.node(self.indent()) if self.i < len(self.lines)
-                           and self.indent() > ind else None)
-                continue
-            # The item's own content, re-read as if it started on a line of its own at ind + 2.
-            self.lines[self.i] = " " * (ind + 2) + content
-            out.append(self.node(ind + 2))
-        return out
-
-    def scalar(self, rest: str, parent: int):
-        """The value `rest` begins on the current line; consumes it and any continuation."""
-        if rest[:1] in ("'", '"'):
-            return self.quoted(rest[1:], rest[0])
-        if rest == "{}":
-            self.i += 1
-            return {}
-        if rest == "[]":
-            self.i += 1
-            return []
-        if rest[:1] in ("{", "[", "|", ">", "&", "*", "!"):
-            raise ValueError(f"line {self.i + 1}: unsupported YAML construct {rest[:20]!r}")
-        if " #" in rest:
-            rest = rest[:rest.index(" #")].rstrip()
-        parts = [rest]
-        self.i += 1
-        while self.i < len(self.lines):
-            line = self.lines[self.i]
-            if not line.strip():
-                # A blank line inside a plain scalar is a line break, if the scalar goes on.
-                j = self.i
-                while j < len(self.lines) and not self.lines[j].strip():
-                    j += 1
-                if j < len(self.lines) and len(self.lines[j]) - len(self.lines[j].lstrip(" ")) > parent:
-                    parts.append("\n" * (j - self.i))
-                    self.i = j
-                    continue
-                break
-            if len(line) - len(line.lstrip(" ")) <= parent or line.lstrip().startswith("#"):
-                break
-            parts.append(" " + line.strip() if not parts[-1].endswith("\n") else line.strip())
-            self.i += 1
-        return _miniyaml_plain("".join(parts)) if len(parts) == 1 else "".join(parts)
-
-    def quoted(self, text: str, q: str, consume: bool = True) -> str:
-        """A quoted scalar whose text after the opening quote is `text`, folded over lines."""
-        out: list[str] = []
-        while True:
-            j, escaped_break = 0, False
-            while j < len(text):
-                c = text[j]
-                if c == q:
-                    if q == "'" and text[j + 1:j + 2] == "'":
-                        out.append("'")
-                        j += 2
-                        continue
-                    if consume:
-                        tail = text[j + 1:].strip()
-                        if tail and not tail.startswith("#"):
-                            raise ValueError(f"line {self.i + 1}: text after a closing quote")
-                        self.i += 1
-                    return "".join(out)
-                if q == '"' and c == "\\":
-                    if j + 1 == len(text):
-                        escaped_break = True
-                        break
-                    e = text[j + 1]
-                    if e in _HEX:
-                        n = _HEX[e]
-                        out.append(chr(int(text[j + 2:j + 2 + n], 16)))
-                        j += 2 + n
-                        continue
-                    if e not in _ESCAPES:
-                        raise ValueError(f"line {self.i + 1}: unknown escape \\{e}")
-                    out.append(_ESCAPES[e])
-                    j += 2
-                    continue
-                out.append(c)
-                j += 1
-            if not consume:
-                raise ValueError("unterminated quoted key")
-            if not escaped_break:
-                while out and out[-1] in " \t":
-                    out.pop()
-            self.i += 1
-            blanks = 0
-            while self.i < len(self.lines) and not self.lines[self.i].strip():
-                blanks += 1
-                self.i += 1
-            if self.i >= len(self.lines):
-                raise ValueError("unterminated quoted scalar")
-            out.append("\n" * blanks if blanks else ("" if escaped_break else " "))
-            text = self.lines[self.i].lstrip(" \t")
+def is_collection(v) -> bool:
+    """Whether `v` is one of AUTO-MAS's {"order", "data"} collections."""
+    return isinstance(v, dict) and isinstance(v.get("order"), list) and isinstance(v.get("data"), dict)
 
 
-# key -> the group AUTO-MAS v5.7.0-beta.3 keeps it in (Info before that).
+def iter_nodes(coll) -> list[tuple[dict, dict]]:
+    """[(entry, item)] of an {"order", "data"} collection, in its order: entry is the order row
+    ({"uid", "type"}), item the data under that uid. A row with no item is left out."""
+    if not is_collection(coll):
+        return []
+    data = coll["data"]
+    out = []
+    for entry in coll["order"]:
+        if isinstance(entry, dict) and isinstance(item := data.get(entry.get("uid")), dict):
+            out.append((entry, item))
+    return out
+
+
+# The key each script type keeps its users under in scripts.yaml: on the machine's AUTO-MAS
+# v5.10 (checked 12-05) the MAA plugin adapter's MaaConfig has `users`, MaaEndConfig and
+# OkwwConfig `UserData`.
+USERS_KEY_OF: dict[str, str] = {
+    "MaaConfig": "users",
+    "MaaEndConfig": "UserData",
+    "OkwwConfig": "UserData",
+}
+_users_key_said: set[tuple[str, str]] = set()
+
+
+def script_users(entry: dict, node: dict) -> dict[str, dict]:
+    """{user uid: user} of the script `node` (`entry` its scripts.yaml order row), in
+    AUTO-MAS's order, from the key its type keeps them under. {} for a type with no users;
+    users moved elsewhere are said once (a WARNING) rather than looked for."""
+    kind = str((entry or {}).get("type") or "")
+    key = USERS_KEY_OF.get(kind)
+    if key is None or not isinstance(node, dict):
+        return {}
+    coll = node.get(key)
+    if not is_collection(coll):
+        if (kind, key) not in _users_key_said:
+            _users_key_said.add((kind, key))
+            log.debug("AUTO-MAS 的 %s 脚本账号不在 %s 下了（这一层有：%s）",
+                      kind, key, "、".join(sorted(k for k, v in node.items() if is_collection(v))) or "没有账号集合")
+            log.warning("调度程序的脚本账号结构变了，中继读不到它的账号")
+        return {}
+    return {str(e.get("uid")): u for e, u in iter_nodes(coll)}
+
+
+_ISO_Z = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z")
+# The form the relay reads and shows each AUTO-MAS time in.
+_TIME_FORM = {"Time": "%H:%M", "LastTimedStart": "%Y-%m-%d %H:%M", "LastStartupTime": "%Y-%m-%d",
+              "LastProxyDate": "%Y-%m-%d"}
+
+
+def local_time(v, key: str = ""):
+    """An AUTO-MAS UTC ISO time ('2000-01-01T01:00:00Z') on the server clock, in the form for
+    `key` (_TIME_FORM: a queue's Time is '09:00'); any other value as it is."""
+    if isinstance(v, str) and _ISO_Z.fullmatch(v):
+        from ark_relay.core.config import SERVER_TZ  # noqa: PLC0415 - config imports a lot
+        at = datetime.fromisoformat(v.replace("Z", "+00:00")).astimezone(SERVER_TZ)
+        return at.strftime(_TIME_FORM.get(key, "%Y-%m-%d %H:%M:%S"))
+    return v
+
+
+def _rt() -> YAML:
+    y = YAML(typ="rt")
+    y.width = 4096
+    return y
+
+
+def _format_scalar(value: Any, *, flow: bool, quote_style: "str | None") -> str:
+    """`value` as ruamel writes one scalar, in the old value's quoting."""
+    from ruamel.yaml.scalarstring import DoubleQuotedScalarString, SingleQuotedScalarString  # noqa: PLC0415
+
+    val = value
+    if isinstance(value, str) and "\n" not in value and "\r" not in value:
+        if quote_style == '"':
+            val = DoubleQuotedScalarString(value)
+        elif quote_style == "'":
+            val = SingleQuotedScalarString(value)
+    y = _rt()
+    buf = io.StringIO()
+    if flow:
+        y.default_flow_style = True
+        y.dump([val], buf)
+        return buf.getvalue().strip()[1:-1].strip()
+    y.dump({"_": val}, buf)
+    return buf.getvalue().rstrip("\n").split(":", 1)[1].lstrip(" ")
+
+
+def _value_node(root, path: tuple) -> tuple:
+    """(mapping node, key node, value node) of `path` in a composed document."""
+    from ruamel.yaml.nodes import MappingNode  # noqa: PLC0415
+
+    node, found = root, None
+    for key in path:
+        if not isinstance(node, MappingNode):
+            raise ValueError(f"{'.'.join(map(str, path))}：上一层不是映射")
+        found = None
+        for k_node, v_node in node.value:
+            if getattr(k_node, "value", None) == str(key):
+                if found is not None:
+                    raise ValueError(f"{'.'.join(map(str, path))}：键 {key} 出现了不止一次")
+                found = (node, k_node, v_node)
+        if found is None:
+            raise KeyError(".".join(map(str, path)))
+        node = found[2]
+    return found
+
+
+def set_scalar(raw: str, path: tuple, value: Any) -> str:
+    """`raw` (a YAML file's text) with the scalar at `path` (keys from the top) replaced by
+    `value`. Only that value's characters change: comments, quoting, indentation, CRLF and a
+    BOM stay. Raises KeyError when `path` is not there and ValueError when its value is not a
+    scalar or the edited text does not read back as exactly that one change."""
+    from ruamel.yaml.nodes import ScalarNode  # noqa: PLC0415
+
+    has_bom = raw.startswith("﻿")
+    body = raw[1:] if has_bom else raw
+    crlf = "\r\n" in body
+    norm = body.replace("\r\n", "\n") if crlf else body
+    try:
+        root = _rt().compose(norm)
+    except YAMLError as exc:
+        raise ValueError(str(exc)) from exc
+    map_node, key_node, val_node = _value_node(root, tuple(path))
+    if not isinstance(val_node, ScalarNode):
+        raise ValueError(f"{'.'.join(map(str, path))} 不是单个值")
+    style = getattr(val_node, "style", None)
+    rendered = _format_scalar(value, flow=bool(getattr(map_node, "flow_style", False)),
+                              quote_style=style if style in ('"', "'") else None)
+    start, end = val_node.start_mark.index, val_node.end_mark.index
+    if start < end:
+        old = norm[start:end]
+        tail = "\n" * (len(old) - len(old.rstrip("\n"))) if style in ("|", ">") else ""
+        cand = norm[:start] + rendered + tail + norm[end:]
+    else:
+        # An empty value (`key:`): it goes after the colon.
+        colon = norm.find(":", key_node.end_mark.index)
+        if colon < 0:
+            raise ValueError(f"{'.'.join(map(str, path))} 后面找不到冒号")
+        after = norm[colon + 1:]
+        if after.startswith(" "):
+            pad = "" if (len(after) == 1 or after[1] in " \t\n,}") else " "
+            cand = norm[:colon + 2] + rendered + pad + norm[colon + 2:]
+        else:
+            cand = norm[:colon + 1] + " " + rendered + norm[colon + 1:]
+    want = loads(norm)
+    node = want
+    for key in path[:-1]:
+        node = node[key]
+    node[path[-1]] = value
+    got = loads(cand)
+    if got != want or type(_dig(got, path)) is not type(value):
+        raise ValueError(f"{'.'.join(map(str, path))} 改写后读回来不对，已拒绝改写")
+    out = cand.replace("\n", "\r\n") if crlf else cand
+    return ("﻿" + out) if has_bom else out
+
+
+def _dig(doc, path: tuple):
+    for key in path:
+        doc = doc[key]
+    return doc
+
+
+# key -> the group AUTO-MAS keeps it in for a user (scripts.yaml, AUTO-MAS v5.10 on the
+# machine, checked 12-05); every other user key the relay reads is in Info.
 MOVED = {
     "Stage": "Stage", "Stage_1": "Stage", "Stage_2": "Stage", "Stage_3": "Stage",
     "StageMode": "Stage", "MedicineNumb": "Stage", "SeriesNumb": "Stage",
@@ -259,31 +245,19 @@ MOVED = {
     "InfrastMode": "Task", "InfrastName": "Task",
 }
 
-# (kind, group, new_key) -> legacy key in pre-v5.8 AUTO-MAS.
-# AUTO-MAS v5.8 split MaaEndUserConfig Task.IfSanity into Task.IfProtocolSpace
-# and Task.IfAutoEssence (app/models/config/script.py, shared.py: task.pop("IfSanity")).
-SPLIT_USER_KEYS: dict[tuple[str, str, str], str] = {
-    ("MaaEnd", "Task", "IfProtocolSpace"): "IfSanity",
-    ("MaaEnd", "Task", "IfAutoEssence"): "IfSanity",
-}
-
 
 def group_of(user: dict, key: str) -> str:
-    """The group that holds `key` for this user: its new group when the user has it there,
-    else Info (an AUTO-MAS from before v5.7.0-beta.3)."""
-    new = MOVED.get(key)
-    if new and isinstance(user.get(new), dict) and key in user[new]:
-        return new
-    return "Info"
+    """The group that holds `key` for a user (MOVED, else Info)."""
+    return MOVED.get(key, "Info")
 
 
 def get(user: dict, key: str, default=None):
-    """The value of `key` wherever this user keeps it."""
+    """The value of `key` in the group that holds it."""
     return (user.get(group_of(user, key)) or {}).get(key, default)
 
 
 def resolve(user: dict, old_path: str) -> str:
-    """An "Info.<key>" path rewritten to where this user keeps the key now; other paths as is."""
+    """An "Info.<key>" path rewritten to the group that holds the key; other paths as is."""
     group, _, key = old_path.partition(".")
     if group == "Info" and key in MOVED:
         return f"{group_of(user, key)}.{key}"
@@ -291,12 +265,13 @@ def resolve(user: dict, old_path: str) -> str:
 
 
 def info_view(user: dict) -> dict:
-    """把账号配置里的 Info 与迁移到 Stage/Task 分组的配置合并成统一视图。
+    """把账号配置里的 Info 与 Stage/Task 分组里的配置合并成统一视图。
 
-    兼容 AUTO-MAS v5.7.0-beta.3 起的分组拆分，以及 v5.10 插件适配器（UserEntry）
-    仅有小写 info 分组时的基础字段（name/enabled/if_quick_config），不覆盖显式 Info。
+    MOVED 里的键只从它所在的分组取（Info 里同名的不算）。v5.10 插件适配器（UserEntry）
+    的账号同时有小写 info 分组：只取其基础字段（name/enabled/if_quick_config）补 Info
+    里没有的，不覆盖显式 Info。
     """
-    out = dict(user.get("Info") or {})
+    out = {k: v for k, v in (user.get("Info") or {}).items() if k not in MOVED}
     low = user.get("info")
     if isinstance(low, dict):
         if "Name" not in out and low.get("name"):
@@ -312,38 +287,6 @@ def info_view(user: dict) -> dict:
     return out
 
 
-def user_data(node: dict | None) -> dict:
-    """取出脚本节点下的账号集合字典，同时兼容旧键 UserData 与 v5.10 插件新键 users。
-
-    读路径只返回视图，不改写原始 scripts.yaml 的键名，保证回写时不破坏 v5.10 结构。
-    """
-    if not isinstance(node, dict):
-        return {}
-    sub = node.get("SubConfigsInfo")
-    if isinstance(sub, dict):
-        # 优先取有实际账号条目的集合，避免空占位键遮蔽真实账号数据
-        for key in ("UserData", "users"):
-            val = sub.get(key)
-            if isinstance(val, dict) and any(k != "instances" for k in val):
-                return val
-        for key in ("UserData", "users"):
-            val = sub.get(key)
-            if isinstance(val, dict):
-                return val
-    # 兼容直接传入未经过 legacy() 转换的原始脚本字典（同样两轮非空优先，防止空 UserData 遮蔽真实 users）
-    raw_views: list[dict] = []
-    for key in ("UserData", "users"):
-        val = node.get(key)
-        if isinstance(val, dict):
-            view = legacy(val) if _collection(val) else val
-            if _has_collection_entries(view):
-                return view
-            raw_views.append(view)
-    if raw_views:
-        return raw_views[0]
-    return {}
-
-
 def runs(info: dict) -> bool:
     """Whether AUTO-MAS runs this user at all: app/task/manager_base.py is_user_selected
     (AUTO-MAS-Project/AUTO-MAS 9e605ff7, 2026-10-13) takes a user only when Info.Status is
@@ -352,108 +295,12 @@ def runs(info: dict) -> bool:
 
 
 def pick(users) -> "tuple[str, dict] | None":
-    """(user id, user) of a script's UserData (the file) or /api/scripts/user/get reply
-    (the backend): the first user AUTO-MAS runs, else the first user; None when there is
-    none. One choice for every reader and writer (audit 11-08 D-11: the phone's changes
-    went to the first user while its snapshot and the plan showed the last). The file's
-    "instances" list and any other non-user entry are skipped."""
-    found = [(str(k), v) for k, v in (users or {}).items() if k != "instances" and isinstance(v, dict)]
+    """(user id, user) of a script's users ({uid: user}: script_users, or the backend's
+    /api/scripts/user/get reply): the first user AUTO-MAS runs, else the first user; None when
+    there is none. One choice for every reader and writer (audit 11-08 D-11: the phone's
+    changes went to the first user while its snapshot and the plan showed the last)."""
+    found = [(str(k), v) for k, v in (users or {}).items() if isinstance(v, dict)]
     return next((x for x in found if runs(info_view(x[1]))), found[0] if found else None)
-
-
-# The JSON file a reader asks for -> the YAML file v5.8 keeps the same settings in.
-YAML_OF = {"ScriptConfig.json": "scripts.yaml", "QueueConfig.json": "queues.yaml",
-           "PlanConfig.json": "plans.yaml"}
-_ISO_Z = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z")
-_TIME_FORM = {"Time": "%H:%M", "LastTimedStart": "%Y-%m-%d %H:%M", "LastStartupTime": "%Y-%m-%d",
-              "LastProxyDate": "%Y-%m-%d"}
-
-
-def source(path: Path) -> Path:
-    """The file that holds what `path` names: the JSON while it exists, else its YAML."""
-    path = Path(path)
-    alt = YAML_OF.get(path.name)
-    if alt and not path.exists() and (path.parent / alt).exists():
-        return path.parent / alt
-    return path
-
-
-def parse_text(src: Path, text: str) -> dict:
-    """Parse `text` from `src` (.json or .yaml) into the v5.7 JSON shape."""
-    if Path(src).suffix == ".json":
-        return json.loads(text)
-    doc = loads(text)
-    if not isinstance(doc, dict):
-        raise ValueError(f"{Path(src).name}: not a mapping")
-    return legacy(doc)
-
-
-def read(path: Path) -> dict:
-    """The settings `path` names, in the v5.7 JSON shape.
-
-    Raises what reading the JSON would (OSError, ValueError) when neither file can be read,
-    so a reader's error handling stays as it was."""
-    src = source(path)
-    return parse_text(src, Path(src).read_text(encoding="utf-8"))
-
-
-def legacy(node: dict) -> dict:
-    """v5.8's {"order", "data"} collection as v5.7's {"instances", <uid>: ...}."""
-    out: dict = {"instances": list(node.get("order") or [])}
-    for uid, item in (node.get("data") or {}).items():
-        out[str(uid)] = _item(item)
-    return out
-
-
-# AUTO-MAS v5.10 起插件化脚本适配器（ScriptEntry，如 maa_adapter.MaaConfig）
-# 在 scripts.yaml 里将账号集合子键由 UserData 改为 users；
-# 读路径把 users 归一映射到 SubConfigsInfo.UserData，让全仓调用方无缝读取，
-# 且不生成重复副本，避免离线改配置时 diff 计数翻倍；写路径仍按原文本保留 users 键名。
-_SUB_COLLECTION_ALIAS: dict[str, str] = {
-    "users": "UserData",
-}
-
-
-def _has_collection_entries(block) -> bool:
-    """判断转换后的子集合字典里是否真的有账号/条目（排除仅含 instances 列表的空壳）。"""
-    return isinstance(block, dict) and any(k != "instances" for k in block)
-
-
-def _item(item):
-    if not isinstance(item, dict):
-        return item
-    plain, subs = {}, {}
-    for k, v in item.items():
-        if _collection(v):
-            subs[k] = legacy(v)
-        else:
-            plain[k] = _local(v, k)
-    for src_key, dst_key in _SUB_COLLECTION_ALIAS.items():
-        if src_key not in subs:
-            continue
-        # 目标键不存在，或目标键是空壳而新键有真实账号数据时，把新键归一为旧键名
-        if dst_key not in subs or (not _has_collection_entries(subs[dst_key]) and _has_collection_entries(subs[src_key])):
-            subs[dst_key] = subs.pop(src_key)
-    if subs:
-        plain["SubConfigsInfo"] = subs
-    return plain
-
-
-def _local(v, key: str = ""):
-    """`v` with v5.8's UTC ISO times put back into v5.7's local forms (_TIME_FORM)."""
-    if isinstance(v, dict):
-        return {k: _local(x, k) for k, x in v.items()}
-    if isinstance(v, list):
-        return [_local(x, key) for x in v]
-    if isinstance(v, str) and _ISO_Z.fullmatch(v):
-        from ark_relay.core.config import SERVER_TZ  # noqa: PLC0415 - config imports a lot
-        at = datetime.fromisoformat(v.replace("Z", "+00:00")).astimezone(SERVER_TZ)
-        return at.strftime(_TIME_FORM.get(key, "%Y-%m-%d %H:%M:%S"))
-    return v
-
-
-def _collection(v) -> bool:
-    return isinstance(v, dict) and set(v) == {"order", "data"}
 
 
 @dataclass(frozen=True)
@@ -483,8 +330,7 @@ OWNER = {
     ("queue", "queue"): "QueueConfig", ("queue", "timeset"): "TimeSet",
     ("queue", "queueitem"): "QueueItem", ("plan", "plan"): "MaaPlanConfig",
 }
-# A ScriptConfig.json instance's "type" -> script kind (the machine's file has it; older test
-# layouts do not, then the install path decides, as plan._script_kind does).
+# A scripts.yaml order row's "type" -> script kind.
 TYPE_KIND = {"MaaConfig": "MAA", "MaaEndConfig": "MaaEnd", "OkwwConfig": "OK-WW"}
 
 
@@ -493,7 +339,7 @@ def _items(kind, level, group, keys, use, source, since=""):
 
 
 CONTRACT: tuple[Item, ...] = tuple([
-    # ---- script level (ScriptConfig.json <script uid>.<group>)
+    # ---- script level (scripts.yaml data.<script uid>.<group>)
     *_items("MAA", "script", "Info", ("Path",), "script_path",
             "plan.py:_scripts/_script_kind, stagegate.py:_maa_script, annihilation.py:_maa_users"),
     *_items("MaaEnd", "script", "Info", ("Path",), "script_path",
@@ -522,7 +368,7 @@ CONTRACT: tuple[Item, ...] = tuple([
             "efstart_setup.py:install/restore (write)"),
     *_items("MaaEnd", "script", "Update", ("TakeoverEnabled", "Channel"), "maaend_update",
             "mastercfg.py:check_maaend_preupdate, selfcheck.py:_handed_updates_gaps", since="v5.8.0"),
-    # ---- MAA user (SubConfigsInfo.UserData.<uid>); Stage.* and Task.Annihilation via masuser
+    # ---- MAA user (script_users); Stage.* and Task.Annihilation (MOVED)
     *_items("MAA", "user", "Stage", ("StageMode", "Stage", "Stage_1", "Stage_2", "Stage_3", "SeriesNumb"),
             "stage", "plan.py:_scripts, stagegate.py:run_verdict, snapshot.py:maa_fields, "
             "commands.py:_set_stage (write)"),
@@ -530,9 +376,9 @@ CONTRACT: tuple[Item, ...] = tuple([
             "plan.py:_stage_bits, snapshot.py:maa_fields, commands.py:_set_medicine (write)"),
     # Whether AUTO-MAS runs the user at all (app/task/manager_base.py is_user_selected): the
     # stage gate leaves out a user it does not run, and the phone and the plan take the
-    # first one it does run (masuser.pick).
+    # first one it does run (pick).
     *_items("MAA", "user", "Info", ("Status", "RemainedDay"), "stage",
-            "masuser.py:runs/pick, stagegate.py:run_verdict, commands.py:_find_user, snapshot.py"),
+            "mastercfg.py:runs/pick, stagegate.py:run_verdict, commands.py:_find_user, snapshot.py"),
     *_items("MAA", "user", "Task", ("IfFight",), "fight",
             "plan.py:_scripts, stagegate.py:run_verdict, snapshot.py:maa_fields"),
     *_items("MAA", "user", "Task", ("Annihilation",), "annihilation",
@@ -542,8 +388,6 @@ CONTRACT: tuple[Item, ...] = tuple([
     *_items("MAA", "user", "Task", ("IfActivityFirst", "ActivityStageIndex"), "activity",
             "snapshot.py:maa_fields, phone.py:state_payload"),
     # ---- MaaEnd user: the items the phone shows and changes (mas_labels.SHOWN)
-    # AUTO-MAS v5.8 split Task.IfSanity into Task.IfProtocolSpace + Task.IfAutoEssence;
-    # pre-v5.8 configs keeping only Task.IfSanity stay accepted via SPLIT_USER_KEYS.
     *_items("MaaEnd", "user", "Task", ("IfProtocolSpace", "IfAutoEssence",
                                        "IfAutoUseSpMedication", "SanityTaskType",
                                        "AutoEssenceSpecifiedLocation"), "maaend_phone",
@@ -554,7 +398,7 @@ CONTRACT: tuple[Item, ...] = tuple([
                                       "WhichForgeryChallengeToFarm", "MaterialSelection",
                                       "FarmNightmareNestForDailyEcho", "AdditionalTasks"), "okww_quick",
             "plan.py:_okww_quick_overrides, mas_labels.py:SHOWN"),
-    # ---- QueueConfig.json
+    # ---- queues.yaml
     *_items("queue", "queue", "Info", ("Name", "TimeEnabled", "CycleEnabled"), "queue_timer",
             "plan.py:_queues/queue_rows, queues.py:apply (write TimeEnabled), commands.py:skip_script_in_queue"),
     *_items("queue", "queue", "Info", ("AfterAccomplish",), "queue_after", "plan.py:_queues/next_plan"),
@@ -565,7 +409,7 @@ CONTRACT: tuple[Item, ...] = tuple([
             "plan.py:_queues/queue_rows, commands.py:skip_script_in_queue, snapshot.py"),
     *_items("queue", "queueitem", "Schedule", ("Days",), "queue_items",
             "plan.py:_queues, commands.py:skip_script_in_queue (write)"),
-    # ---- PlanConfig.json (the MAA stage plan a user's StageMode may point at)
+    # ---- plans.yaml (the MAA stage plan a user's StageMode may point at)
     *_items("plan", "plan", "Info", ("Mode",), "plan_table", "plan.py:_stage_bits, stagegate.py"),
     *_items("plan", "plan", "ALL", ("Stage", "Stage_1", "Stage_2", "Stage_3", "MedicineNumb"),
             "plan_table", "plan.py:_stage_bits, stagegate.py"),
@@ -575,64 +419,22 @@ CONTRACT: tuple[Item, ...] = tuple([
 @dataclass
 class Result:
     missing: list          # [Item] not found where the relay reads it
-    unreadable: list       # [file name] that could not be read as JSON
+    unreadable: list       # [file name] that could not be read
     judged: int            # how many items had at least one node to be judged on
 
 
 def _load(path: Path):
-    """The file's settings - the JSON, or AUTO-MAS v5.8's YAML in the same shape (masconfig,
-    ledger #113); None when it is not there; raises ValueError / OSError otherwise."""
+    """The settings file at `path`; None when it is not there; raises ValueError / OSError
+    otherwise."""
     try:
         return read(path)
     except FileNotFoundError:
         return None
 
 
-def _nodes(data) -> list[tuple[dict, dict]]:
-    """[(instance, node)] of a MultipleConfig file / SubConfigsInfo block, in instance order."""
-    if not isinstance(data, dict):
-        return []
-    out = []
-    for inst in data.get("instances") or []:
-        node = data.get(inst.get("uid")) if isinstance(inst, dict) else None
-        if isinstance(node, dict):
-            out.append((inst, node))
-    return out
-
-
-def _entries(block) -> list[dict]:
-    """The entries of a TimeSet / QueueItem block: every dict value but the instances list."""
-    if not isinstance(block, dict):
-        return []
-    return [v for k, v in block.items() if k != "instances" and isinstance(v, dict)]
-
-
-def _script_kind(inst: dict, node: dict) -> str:
-    from ark_relay.core import plan  # noqa: PLC0415 - plan imports config; keep this module light
-    kind = TYPE_KIND.get(str(inst.get("type") or ""))
-    if kind:
-        return kind
-    info = node.get("Info") or {}
-    return plan._script_kind(info.get("Path") or info.get("RootPath") or "")
-
-
 def _has(node: dict, group: str, key: str) -> bool:
     g = node.get(group)
     return isinstance(g, dict) and key in g
-
-
-def _user_has(user: dict, item: Item) -> bool:
-    if MOVED.get(item.key) == item.group:
-        return _has(user, group_of(user, item.key), item.key)
-    if _has(user, item.group, item.key):
-        return True
-    legacy_key = SPLIT_USER_KEYS.get((item.kind, item.group, item.key))
-    if legacy_key and _has(user, item.group, legacy_key):
-        siblings = [k for (kd, g, k), lk in SPLIT_USER_KEYS.items()
-                    if kd == item.kind and g == item.group and lk == legacy_key]
-        if not any(_has(user, item.group, k) for k in siblings):
-            return True
-    return False
 
 
 def nodes_by_level(cfg_dir: Path, unreadable: list) -> dict[tuple[str, str], list[dict]]:
@@ -645,22 +447,19 @@ def nodes_by_level(cfg_dir: Path, unreadable: list) -> dict[tuple[str, str], lis
             unreadable.append(name)
             return None
     out: dict = {k: [] for k in OWNER}
-    for inst, node in _nodes(load("ScriptConfig.json")):
-        kind = _script_kind(inst, node)
+    for entry, node in iter_nodes(load(SCRIPTS)):
+        kind = TYPE_KIND.get(str(entry.get("type") or ""))
         if not kind:
             continue
         out[(kind, "script")].append(node)
-        users = user_data(node)
-        out[(kind, "user")] += [u for _, u in _nodes(users)] or _entries(users)
-    for _, node in _nodes(load("QueueConfig.json")):
+        out[(kind, "user")] += list(script_users(entry, node).values())
+    for _, node in iter_nodes(load(QUEUES)):
         out[("queue", "queue")].append(node)
-        sub = node.get("SubConfigsInfo") or {}
-        out[("queue", "timeset")] += _entries(sub.get("TimeSet"))
-        out[("queue", "queueitem")] += _entries(sub.get("QueueItem"))
-    plans = load("PlanConfig.json")
-    for inst, node in _nodes(plans) or [({}, v) for v in _entries(plans)]:
+        out[("queue", "timeset")] += [t for _, t in iter_nodes(node.get("TimeSet"))]
+        out[("queue", "queueitem")] += [q for _, q in iter_nodes(node.get("QueueItem"))]
+    for entry, node in iter_nodes(load(PLANS)):
         # Only the MAA stage plans: the file may hold MaaEnd / BAAH / MSS plans as well.
-        if inst.get("type", "MaaPlanConfig") == "MaaPlanConfig" and isinstance(node.get("ALL"), dict):
+        if entry.get("type") == "MaaPlanConfig" and isinstance(node.get("ALL"), dict):
             out[("plan", "plan")].append(node)
     return out
 
@@ -701,10 +500,7 @@ def check(automas_dir, version: str = "") -> Result:
         if item.since and (have is None or have < version_key(item.since)):
             continue
         judged += 1
-        if item.level == "user":
-            ok = all(_user_has(n, item) for n in nodes)
-        else:
-            ok = all(_has(n, item.group, item.key) for n in nodes)
+        ok = all(_has(n, item.group, item.key) for n in nodes)
         if not ok:
             missing.append(item)
     return Result(missing, unreadable, judged)
@@ -713,43 +509,30 @@ def check(automas_dir, version: str = "") -> Result:
 MAAEND_PREUPDATE_WANT_CHANNEL = "beta"
 
 
-def _find_maaend_script(automas_dir=None, scripts=None) -> "tuple[dict | None, bool]":
-    """(MaaEnd script node, on_v58_yaml) from live `/api/scripts/get` dict or disk config."""
-    has_yaml = bool(automas_dir and (Path(automas_dir) / "config" / "scripts.yaml").is_file())
+def _find_maaend_script(automas_dir=None, scripts=None) -> "dict | None":
+    """The MaaEnd script node: from the backend's /api/scripts/get reply when given, else
+    from scripts.yaml."""
     if isinstance(scripts, dict):
         for sc in scripts.values():
-            if not isinstance(sc, dict):
-                continue
-            info = sc.get("Info") or {}
-            name = str(info.get("Name") or "")
-            if name.lower() == "maaend":
-                return sc, has_yaml
+            if isinstance(sc, dict) and str((sc.get("Info") or {}).get("Name") or "").lower() == "maaend":
+                return sc
     if automas_dir:
-        cfg_dir = Path(automas_dir) / "config"
         try:
-            data = _load(cfg_dir / "ScriptConfig.json")
+            data = _load(Path(automas_dir) / "config" / SCRIPTS)
         except (OSError, ValueError):
             data = None
-        for inst, node in _nodes(data):
-            if _script_kind(inst, node) == "MaaEnd":
-                return node, has_yaml
-    return None, has_yaml
+        for entry, node in iter_nodes(data):
+            if TYPE_KIND.get(str(entry.get("type") or "")) == "MaaEnd":
+                return node
+    return None
 
 
-def check_maaend_preupdate(automas_dir=None, scripts=None, version: str = "") -> list[str]:
-    """Detect MaaEnd pre-update chain break on AUTO-MAS v5.8+ (`Update.TakeoverEnabled` / `Channel`).
-
-    On v5.8+, AUTO-MAS took over MaaEnd updating (relay preupdate_maaend removed 21fa826f),
-    defaulting Update.TakeoverEnabled=false and Channel=stable; when either stays at default,
-    MaaEnd runs stale and only updates after the shift. Legacy v5.7 configs without an Update
-    group, scripts.yaml, or version >= v5.8.0 return [].
-    """
-    node, has_yaml = _find_maaend_script(automas_dir, scripts)
-    vk = version_key(version)
-    v58 = bool(vk is not None and vk >= version_key("v5.8.0"))
-    has_update = isinstance(node, dict) and isinstance(node.get("Update"), dict)
-    if not (has_update or has_yaml or v58):
-        return []
+def check_maaend_preupdate(automas_dir=None, scripts=None) -> list[str]:
+    """What keeps AUTO-MAS from updating MaaEnd before a run (Update.TakeoverEnabled / Channel):
+    [] when nothing. AUTO-MAS took over MaaEnd updating (relay preupdate_maaend removed
+    21fa826f) and defaults to TakeoverEnabled=false and Channel=stable; left that way, MaaEnd
+    runs stale and only updates after the shift."""
+    node = _find_maaend_script(automas_dir, scripts)
     if node is None:
         return ["终末地开跑前由调度程序接管更新：调度程序里没有 MaaEnd 这个脚本"]
     upd = node.get("Update")
@@ -772,8 +555,6 @@ def check_maaend_preupdate(automas_dir=None, scripts=None, version: str = "") ->
         gaps.append(f"终末地更新通道：{now}")
     return gaps
 
-
-log = logging.getLogger("ark.mastercfg")
 
 # read_maa runs on every phone publish and a WARNING is a group message
 # (errwatch): each condition is said once and forgotten once it clears.
@@ -811,11 +592,6 @@ MAA_AWARD: tuple[tuple[str, str], ...] = (
 
 # MAA's one-of-a-kind tasks and the names AUTO-MAS gives them (MAA_TASKS /
 # MAA_TASKS_ZH in app/utils/constants.py, pinned by test_gl's guinew case).
-# The training-room-first Infrast task AUTO-MAS's AutoProxy gets from the relay's overlay
-# (automas_files/zz_automas_training_first.py, NAME there - the two must match): a second Infrast
-# on purpose, so the boot dedup below leaves it alone (Gemini A 11-30, option 甲).
-TRAINING_FIRST_NAME = "训练室先续练"
-
 MAA_SINGLETON_TASKS: dict[str, str] = {
     "StartUp": "开始唤醒",
     "Infrast": "基建换班",
@@ -829,8 +605,24 @@ MAA_AWARD_PATHS = {f"Award/{k}": zh for k, zh in MAA_AWARD}
 
 
 def maa_master(automas_dir) -> Path | None:
-    root = Path(automas_dir) / "data" if automas_dir else None
-    return next((f for f in (root.glob("*/Default/ConfigFile/gui.new.json") if root else [])), None)
+    """data/<MAA script uid>/Default/ConfigFile/gui.new.json, the uid being the one MAA script
+    scripts.yaml lists. None (said) when scripts.yaml cannot be read or does not list exactly
+    one MAA script: a guess could write another script's folder."""
+    if not automas_dir:
+        return None
+    root = Path(automas_dir)
+    try:
+        doc = read(root / "config" / SCRIPTS)
+    except (OSError, ValueError) as exc:
+        _maa_warn_once("master_uid", f"{type(exc).__name__}: {exc}",
+                       "读不到调度程序的 scripts.yaml（%s），找不到 MAA 的母本", type(exc).__name__)
+        return None
+    uids = [str(e.get("uid")) for e, _ in iter_nodes(doc) if e.get("type") == "MaaConfig"]
+    if len(uids) != 1:
+        _maa_warn_once("master_uid", f"{len(uids)}", "调度程序里有 %d 个 MAA 脚本，母本认不准，不读也不改", len(uids))
+        return None
+    _maa_said.pop("master_uid", None)
+    return root / "data" / uids[0] / "Default" / "ConfigFile" / "gui.new.json"
 
 
 def _maa_tasks(doc: dict, match, canonical_name: str = "") -> list[dict]:
@@ -906,189 +698,81 @@ def read_maa(automas_dir) -> dict:
     return out
 
 
-def write_maa(automas_dir, maa_dir, path: str, value) -> tuple[bool, str]:
-    """Change what the infrastructure drones are used on. Both the master copy
-    and the copy in the MAA directory are written; only the seven values MAA
-    itself declares are accepted.
+def write_maa(automas_dir, path: str, value) -> tuple[bool, str]:
+    """Change what the infrastructure drones are used on, or one switch of the
+    领取奖励 task, in the master gui.new.json (_write_maa_copies); for the drones
+    only the seven values MAA itself declares are accepted.
     """
     if str(path) in MAA_AWARD_PATHS:
-        return _write_maa_award(automas_dir, maa_dir, str(path), value)
+        return _write_maa_award(automas_dir, str(path), value)
     if str(path) != MAA_DRONES_PATH:
         return False, f"MAA 只开放 {MAA_DRONES_PATH} 和 {sorted(MAA_AWARD_PATHS)} 这几项，已拒绝 {path!r}"
     keys = {k for k, _ in MAA_DRONES}
     if str(value) not in keys:
         return False, f"无人机用途不认识取值 {value!r}，它只接受 {sorted(keys)}"
-    err, before, written = _write_maa_copies(
-        automas_dir, maa_dir, _maa_infrasts, "UsesOfDrones", str(value),
+    err, before, _written = _write_maa_copies(
+        automas_dir, _maa_infrasts, "UsesOfDrones", str(value),
         "里找不到带 UsesOfDrones 的基建任务，已拒绝", lambda t: t.get("UsesOfDrones"))
     if err:
         return False, err
     zh = dict(MAA_DRONES)
     if before == str(value):
         return True, f"基建无人机本来就用在{zh[str(value)]}"
-    return True, f"基建无人机用在哪：{zh.get(str(before), before)} → {zh[str(value)]}（写了 {len(written)} 份）"
+    return True, f"基建无人机用在哪：{zh.get(str(before), before)} → {zh[str(value)]}"
 
 
-def _write_maa_award(automas_dir, maa_dir, path: str, value) -> tuple[bool, str]:
-    """Flip one switch of the 领取奖励 task in both copies of gui.new.json."""
+def _write_maa_award(automas_dir, path: str, value) -> tuple[bool, str]:
+    """Flip one switch of the 领取奖励 task in the master gui.new.json."""
     if not isinstance(value, bool):
         return False, f"{path} 只接受开/关，已拒绝 {value!r}"
     key = path.split("/", 1)[1]
     zh = MAA_AWARD_PATHS[path]
-    err, before, written = _write_maa_copies(
-        automas_dir, maa_dir, _maa_awards, key, value,
+    err, before, _written = _write_maa_copies(
+        automas_dir, _maa_awards, key, value,
         "里找不到领取奖励任务，已拒绝", lambda t: bool(t.get(key, False)))
     if err:
         return False, err
     state = "开" if value else "关"
     if before is value:
         return True, f"「{zh}」本来就是{state}的"
-    return True, f"「{zh}」：{'开' if before else '关'} → {state}（写了 {len(written)} 份）"
+    return True, f"「{zh}」：{'开' if before else '关'} → {state}"
 
 
-def _write_maa_copies(automas_dir, maa_dir, find_all, key: str, value, no_task: str,
+def _write_maa_copies(automas_dir, find_all, key: str, value, no_task: str,
                       read_before) -> "tuple[str, object, list[str]]":
-    """Set t[key] = value for every t in find_all(doc), in the master gui.new.json
-    and in MAA's own copy. find_all puts the entry AUTO-MAS uses first; every
-    copy of the task is written, so whichever one is used carries the value.
-
-    The master copy is the one that counts: AUTO-MAS copies
-    data/<script>/<user>/ConfigFile over MAA's config dir before each run
-    (task/MAA/AutoProxy.py _copy_source_config), so without it nothing is
-    written. Both files are parsed and checked before either is written, so a
-    refusal leaves both untouched. Each file is written atomically and read
-    back. `read_before(task)` gives the old value, from the master's first entry.
-    Returns (error, old value, names of the files written); error is "" on
-    success and, when it is not, names the files already written.
+    """Set t[key] = value for every t in find_all(doc) in the master gui.new.json,
+    the only copy that counts: before every run AUTO-MAS copies
+    data/<script>/Default/ConfigFile over MAA's own config folder, one way
+    (AutoProxy.py, manager.py; UpdateMAA.py only touches MAA's updater flags
+    there and never writes back - read on the machine, AUTO-MAS v5.10, 12-05).
+    find_all puts the entry AUTO-MAS uses first; every entry of the task is
+    written, so whichever one is used carries the value. The file is written
+    atomically and read back. `read_before(task)` gives the old value, from the
+    first entry. Returns (error, old value, names of the files written); error
+    is "" on success.
     """
     master = maa_master(automas_dir)
     if not master or not master.is_file():
-        return ("找不到 AUTO-MAS 里 MAA 的母本配置，没改（只改 MAA 自己那份，"
-                "下次开跑前会被母本盖掉）"), None, []
-    targets = [master]
-    if maa_dir and (own := Path(maa_dir) / "config" / "gui.new.json").is_file():
-        targets.append(own)
-    docs = []
-    for f in targets:
-        try:
-            doc = json.loads(f.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            return f"{f} 读不出来（{type(exc).__name__}），两份都没改", None, []
-        if not find_all(doc):
-            return f"{f.name} {no_task}（两份都没改）", None, []
-        docs.append(doc)
-    before = read_before(find_all(docs[0])[0])
-    written: list[str] = []
-    for f, doc in zip(targets, docs, strict=True):
-        for t in find_all(doc):
-            t[key] = value
-        try:
-            atomic_write_text(f, json.dumps(doc, ensure_ascii=False, indent=4))
-            back = find_all(json.loads(f.read_text(encoding="utf-8")))
-        except (OSError, ValueError) as exc:
-            back, problem = [], f"写的时候出错（{type(exc).__name__}）"
-        else:
-            problem = "写进去之后读出来和写的不一样"
-        if not back or any(t.get(key) != value for t in back):
-            # Only the master can come before: it is already changed, and
-            # AUTO-MAS copies it over MAA's own file before the next run.
-            done = "；母本已经改好，下次开跑会照它覆盖 MAA 自己那份" if written else ""
-            return f"{f} {problem}{done}", before, written
-        written.append(f)
-    return "", before, [w.name for w in written]
-
-
-def _placeholder(v) -> bool:
-    """MAA's unfilled default, e.g. "{{ HighPriorityDefault }}" (see AutoProxy.py's
-    comment where it fills a missing source from the preset)."""
-    return isinstance(v, str) and "{{" in v
-
-
-def dedup_maa_task_queue(doc: dict) -> list[str]:
-    """Fold each one-of-a-kind task's copies into one entry, in every configuration.
-
-    The first entry of the type is kept in its place; a later copy only fills a
-    key the first lacks or holds as a placeholder ("Name" and "IsEnable" are not
-    taken, placeholders never are). The Award switches are on when any copy has
-    them on. The kept entry is named as AUTO-MAS names it, so its exact match
-    finds it and its write-back no longer appends a copy, and "$type" stays the
-    first key (MAA's System.Text.Json reads it from there; AutoProxy.py
-    _with_type_first). Returns what was folded, e.g. ["领取奖励（2 条合成 1 条）"].
-    """
-    folded: list[str] = []
-    award_keys = [k for k, _ in MAA_AWARD]
-    for scheme, c in (doc.get("Configurations") or {}).items():
-        queue = c.get("TaskQueue") if isinstance(c, dict) else None
-        if not isinstance(queue, list):
-            continue
-        for task_type, zh in MAA_SINGLETON_TASKS.items():
-            idxs = [i for i, t in enumerate(queue) if isinstance(t, dict) and _is_type(t, task_type)
-                    and t.get("Name") != TRAINING_FIRST_NAME]
-            if len(idxs) < 2:
-                continue
-            merged = dict(queue[idxs[0]])
-            for i in idxs[1:]:
-                for k, v in queue[i].items():
-                    if k in ("Name", "IsEnable") or _placeholder(v):
-                        continue
-                    if k not in merged or _placeholder(merged[k]):
-                        merged[k] = v
-            if task_type == "Award":
-                for k in award_keys:
-                    merged[k] = any(bool(queue[i].get(k, False)) for i in idxs)
-            merged["Name"] = zh
-            merged["TaskType"] = task_type
-            queue[idxs[0]] = {"$type": merged.get("$type") or f"{task_type}Task", **merged}
-            for i in reversed(idxs[1:]):
-                del queue[i]
-            where = "" if scheme == "Default" else f"「{scheme}」方案的"
-            folded.append(f"{where}{zh}（{len(idxs)} 条合成 1 条）")
-    return folded
-
-
-def heal_maa_master(automas_dir, maa_dir=None) -> tuple[list[str], str]:
-    """Run dedup_maa_task_queue on the master gui.new.json and on MAA's own copy.
-
-    Returns (what was folded, note); ([], "") when there was nothing to fold or
-    no master (read_maa already says that one). The master is backed up first,
-    one level above ConfigFile: AUTO-MAS copies that whole folder into MAA's
-    config dir before every run. Each file is read back after writing.
-    """
-    master = maa_master(automas_dir)
-    if not master or not master.is_file():
-        return [], ""
-    targets = [master]
-    if maa_dir and (own := Path(maa_dir) / "config" / "gui.new.json").is_file():
-        targets.append(own)
-    folded: list[str] = []
-    notes: list[str] = []
-    for f in targets:
-        try:
-            raw = f.read_bytes()
-            doc = json.loads(raw.decode("utf-8"))
-        except (OSError, ValueError) as exc:
-            notes.append(f"{f} 读不出来（{type(exc).__name__}），没去重")
-            continue
-        merged = dedup_maa_task_queue(doc)
-        if not merged:
-            continue
-        bak = None
-        if f == master:
-            bak = f.parent.parent / f"{f.name}.bak-dedup-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
-            bak.write_bytes(raw)
-        try:
-            atomic_write_text(f, json.dumps(doc, ensure_ascii=False, indent=4))
-            left = dedup_maa_task_queue(json.loads(f.read_text(encoding="utf-8")))
-        except (OSError, ValueError) as exc:
-            notes.append(f"{f} 写的时候出错（{type(exc).__name__}）" + (f"，{bak.name} 是原样" if bak else ""))
-            continue
-        if left:
-            notes.append(f"{f} 写进去之后再读还有重复：{'、'.join(left)}" + (f"，{bak.name} 是原样" if bak else ""))
-            continue
-        which = "母本" if f == master else "MAA 自己那份"
-        folded += [m for m in merged if m not in folded]
-        notes.append(f"MAA {which}里重复的任务合并了：{'、'.join(merged)}" + (f"（原文件备份为 {bak.name}）" if bak else ""))
-    return folded, "；".join(notes)
+        return "找不到 AUTO-MAS 里 MAA 的母本配置，没改", None, []
+    try:
+        doc = json.loads(master.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return f"{master} 读不出来（{type(exc).__name__}），没改", None, []
+    if not find_all(doc):
+        return f"{master.name} {no_task}", None, []
+    before = read_before(find_all(doc)[0])
+    for t in find_all(doc):
+        t[key] = value
+    try:
+        atomic_write_text(master, json.dumps(doc, ensure_ascii=False, indent=4))
+        back = find_all(json.loads(master.read_text(encoding="utf-8")))
+    except (OSError, ValueError) as exc:
+        back, problem = [], f"写的时候出错（{type(exc).__name__}）"
+    else:
+        problem = "写进去之后读出来和写的不一样"
+    if not back or any(t.get(key) != value for t in back):
+        return f"{master} {problem}", before, []
+    return "", before, [master.name]
 
 
 # read_okww runs on every phone-state publish and a WARNING is a group message:
@@ -1148,8 +832,10 @@ def _okww_cases(okww_dir) -> dict[str, list[str]]:
          / "task" / "DailyTask.py")
     try:
         text = f.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    except OSError as exc:
+        _okww_src_warn(f, exc)
         return out
+    _last_error.pop(f"src:{f}", None)
     for key, pat in _LIST.items():
         m = re.search(pat, text, re.S)
         if m:
@@ -1159,33 +845,43 @@ def _okww_cases(okww_dir) -> dict[str, list[str]]:
     return out
 
 
+def _okww_src_warn(f: Path, exc: BaseException) -> None:
+    """OK-WW's own source cannot be read: said once per condition (the phone's candidates and
+    the write checks come from it)."""
+    why = f"{type(exc).__name__}: {exc}"
+    if _last_error.get(f"src:{f}") != why:
+        log.debug("读不到 OK-WW 自己的源码 %s（%s）", f.name, why)
+        log.warning("读不到鸣潮脚本的选项源码，手机上鸣潮的候选和改值核对用不了", exc_info=True)
+        _last_error[f"src:{f}"] = why
+
+
 # The serial keys and the task file whose `self.structure = [...]` sums to the list
 # length; upstream raises IndexError past it (v3.7.4: TacetTask.py:18 [4, 5, 5, 7]
 # and :69 / :111-112, index = serial - 1 must be < 21; ForgeryTask.py:23
-# [5, 5, 5, 5] and :39 / :63-64, serial must be <= 20). The fallback is those sums,
-# used only when OK-WW's source cannot be read.
+# [5, 5, 5, 5] and :39 / :63-64, serial must be <= 20).
 _SERIAL = {
-    "Which Tacet Suppression to Farm": ("TacetTask.py", 21),
-    "Which Forgery Challenge to Farm": ("ForgeryTask.py", 20),
+    "Which Tacet Suppression to Farm": "TacetTask.py",
+    "Which Forgery Challenge to Farm": "ForgeryTask.py",
 }
 _STRUCTURE = re.compile(r"self\.structure\s*=\s*\[([\d,\s]+)\]")
 
 
 def _okww_serial_max(okww_dir, key: str) -> "int | None":
-    """How many entries OK-WW's list for `key` has, read from its own source; the
-    v3.7.4 fallback when that cannot be read; None for a key that is not a serial."""
-    if key not in _SERIAL:
+    """How many entries OK-WW's list for the serial key `key` has, read from its own
+    source; None when that cannot be read (said)."""
+    if not okww_dir:
         return None
-    name, fallback = _SERIAL[key]
-    if okww_dir:
-        f = (Path(okww_dir) / "data" / "apps" / "ok-ww" / "working" / "src" / "task" / name)
-        try:
-            m = _STRUCTURE.search(f.read_text(encoding="utf-8", errors="replace"))
-        except OSError:
-            m = None
-        if m:
-            return sum(int(x) for x in re.findall(r"\d+", m.group(1)))
-    return fallback
+    f = Path(okww_dir) / "data" / "apps" / "ok-ww" / "working" / "src" / "task" / _SERIAL[key]
+    try:
+        m = _STRUCTURE.search(f.read_text(encoding="utf-8", errors="replace"))
+    except OSError as exc:
+        _okww_src_warn(f, exc)
+        return None
+    _last_error.pop(f"src:{f}", None)
+    if not m:
+        _okww_src_warn(f, ValueError("没有 self.structure 这一行"))
+        return None
+    return sum(int(x) for x in re.findall(r"\d+", m.group(1)))
 
 
 def _okww_doc(f: Path) -> "dict | None":
@@ -1232,11 +928,8 @@ def read_okww(automas_dir, okww_dir) -> dict:
     """
     out: dict = {"values": {}, "options": {}, "labels": {}, "display": {}, "readonly": {},
                  "subs": OKWW_SUBS}
-    try:
-        from ark_relay.core import plan  # noqa: PLC0415
-        zh = plan._okww_zh(Path(okww_dir) if okww_dir else None)
-    except Exception:  # noqa: BLE001
-        zh = {}
+    from ark_relay.core import plan  # noqa: PLC0415
+    zh = plan._okww_zh(Path(okww_dir) if okww_dir else None)
     cases = _okww_cases(okww_dir)
     for name, wanted in OKWW_SHOWN.items():
         f = okww_file(automas_dir, name)
@@ -1276,7 +969,8 @@ def write_okww(automas_dir, path: str, value, okww_dir=None) -> tuple[bool, str]
     one of the candidates read from OK-WW's own source (`okww_dir`): upstream sends
     any 「Which to Farm」 that is not Tacet or Forgery to the simulation domain
     (v3.7.4, DailyTask.py:125-127), so a stray string would farm the wrong thing
-    without a word. When the source cannot be read, nothing is checked, as before."""
+    without a word. When the source cannot be read nothing can be checked, and nothing
+    is written."""
     name, _, key = str(path).partition("/")
     if name in OKWW_READONLY and key in OKWW_READONLY[name]:
         return False, f"{key} 在手机上是只读的（死命令：残象聚落只刷梦枢天罗、落渊南丘）"
@@ -1285,7 +979,14 @@ def write_okww(automas_dir, path: str, value, okww_dir=None) -> tuple[bool, str]
     f = okww_file(automas_dir, name)
     if not f or not f.is_file():
         return False, f"找不到 OK-WW 的母本 {name}"
-    doc = json.loads(f.read_text(encoding="utf-8"))
+    try:
+        doc = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        log.debug("鸣潮母本 %s 读不出来（%s: %s）", name, type(exc).__name__, exc)
+        log.warning("鸣潮母本读不出来，手机上的改动没写", exc_info=True)
+        return False, f"OK-WW 的母本 {name} 读不出来（{type(exc).__name__}），没改"
+    if not isinstance(doc, dict):
+        return False, f"OK-WW 的母本 {name} 不是一张设置表，没改"
     if key not in doc:
         return False, (f"{name} 里没有「{key}」这一项，已拒绝"
                        "（设置里本来没有它，中继不会自己新建）")
@@ -1297,21 +998,33 @@ def write_okww(automas_dir, path: str, value, okww_dir=None) -> tuple[bool, str]
             new = int(value)
         except (TypeError, ValueError):
             return False, f"「{key}」要一个整数，收到 {value!r}"
-        top = _okww_serial_max(okww_dir, key)
-        if top is not None and not 1 <= new <= top:
-            return False, f"「{key}」只能是 1 到 {top}（OK-WW 的列表就这么多个），收到 {new}，已拒绝"
+        if key in _SERIAL:
+            top = _okww_serial_max(okww_dir, key)
+            if top is None:
+                return False, f"读不到 OK-WW 自己的列表，核对不了「{key}」能填几，没改"
+            if not 1 <= new <= top:
+                return False, f"「{key}」只能是 1 到 {top}（OK-WW 的列表就这么多个），收到 {new}，已拒绝"
     else:
         new = str(value)
-        allowed = _okww_cases(okww_dir).get(key)
-        if allowed and new not in allowed:
-            return False, f"「{key}」只能是 {'、'.join(allowed)} 之一，收到 {new!r}，已拒绝"
+        if key in _LIST:
+            allowed = _okww_cases(okww_dir).get(key)
+            if not allowed:
+                return False, f"读不到 OK-WW 自己的候选列表，核对不了「{key}」，没改"
+            if new not in allowed:
+                return False, f"「{key}」只能是 {'、'.join(allowed)} 之一，收到 {new!r}，已拒绝"
     if before == new:
         disp = _okww_index_display(key, before)
         shown = f"{before}（{disp}）" if disp else repr(before)
         return True, f"「{key}」本来就是 {shown}，没有改动"
     doc[key] = new
-    atomic_write_text(f, json.dumps(doc, ensure_ascii=False, indent=2))
-    now = json.loads(f.read_text(encoding="utf-8")).get(key)
+    try:
+        backup_file(f, "phone")
+        atomic_write_text(f, json.dumps(doc, ensure_ascii=False, indent=2))
+        now = json.loads(f.read_text(encoding="utf-8")).get(key)
+    except (OSError, ValueError) as exc:
+        log.debug("鸣潮母本 %s 写的时候出错（%s: %s）", name, type(exc).__name__, exc)
+        log.warning("鸣潮母本写不进去", exc_info=True)
+        return False, f"OK-WW 的母本 {name} 写的时候出错（{type(exc).__name__}）"
     if now != new:
         return False, f"写了但没生效：「{key}」现在是 {now!r}"
     b_disp, n_disp = _okww_index_display(key, before), _okww_index_display(key, now)
@@ -1415,7 +1128,7 @@ def _strip_jsonc(text: str) -> str:
     return json.dumps(json5.loads(text), ensure_ascii=False)
 
 
-def _jsonc(path: Path) -> dict:
+def jsonc(path: Path) -> dict:
     """读取 MaaEnd JSON / JSONC 定义文件：热路径走 (path, mtime_ns, size) 有界缓存 + C 速 msgspec.json.decode。
 
     - 严格 JSON 文件直接由 msgspec.json.decode（缺依赖时退回 json.loads）毫秒级解析，绝不进入 json5；
@@ -1546,7 +1259,7 @@ def _read_maaend_defs(maaend_dir) -> "tuple[dict, dict, list[tuple[Path, str | N
     root = Path(maaend_dir)
     files: list[Path] = []
     try:
-        iface = _jsonc(root / "interface.json")
+        iface = jsonc(root / "interface.json")
         files = [root / rel for rel in (iface.get("import") or []) if isinstance(rel, str)]
     except (OSError, ValueError, TypeError) as exc:
         _warn_once("interface", f"{root}: {type(exc).__name__}", "读不到 MaaEnd 的 interface.json，退回按文件名找定义")
@@ -1557,7 +1270,7 @@ def _read_maaend_defs(maaend_dir) -> "tuple[dict, dict, list[tuple[Path, str | N
         files = sorted((root / "tasks").glob("**/*.json"))
     for f in files:
         try:
-            d = _jsonc(f)
+            d = jsonc(f)
         except (OSError, ValueError, TypeError) as exc:
             log.debug("MaaEnd 定义文件读不了 %s: %s", f.name, exc)
             if not f.exists():
@@ -1797,7 +1510,12 @@ def write_maaend(automas_dir, maaend_dir, path: str, value) -> tuple[bool, str]:
     f = maaend_master(automas_dir)
     if not f or not f.is_file():
         return False, "找不到 MaaEnd 的母本配置"
-    doc = json.loads(f.read_text(encoding="utf-8"))
+    try:
+        doc = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        log.debug("MaaEnd 母本 %s 读不出来（%s: %s）", f.name, type(exc).__name__, exc)
+        log.warning("终末地母本读不出来，手机上的改动没写", exc_info=True)
+        return False, f"MaaEnd 的母本读不出来（{type(exc).__name__}），没改"
     task = _maaend_task(doc, task_name)
     if task is None:
         return False, f"母本里没有任务 {task_name}，已拒绝"
@@ -1813,13 +1531,18 @@ def write_maaend(automas_dir, maaend_dir, path: str, value) -> tuple[bool, str]:
         set_maaend_enabled(task, bool(value), ctrl)
     else:
         d = _maaend_option_def(maaend_dir, task_name, opt)
+        if not d:
+            # The values a write may take come from MaaEnd's own definition of the item:
+            # without it nothing can be checked, and nothing is written.
+            log.warning("读不到 MaaEnd 对 %s 的 %s 的定义，手机上的改动没写", task_name, opt)
+            return False, f"读不到 MaaEnd 自己对 {opt} 的定义，核对不了，没改"
         cur = (task.get("optionValues") or {}).get(opt)
         if cur is None:
             # Only a key MaaEnd's own definition declares for this task may be
             # created, in the shape the definition gives it; nothing else is
             # invented.
             declared = {str(c.get("name")) for c in (d.get("cases") or [])}
-            made = _maaend_default(d) if d else None
+            made = _maaend_default(d)
             if made is None and d.get("type") == "select" and str(value) in declared:
                 # A select with no default_case (ProtocolSpaceTab, the three
                 # lines, the four A/B sets): created with the value being written.
@@ -1843,13 +1566,13 @@ def write_maaend(automas_dir, maaend_dir, path: str, value) -> tuple[bool, str]:
                 return False, f"{opt} 是开关，只接受真或假，收到的是 {value!r}"
         elif kind == "select":
             before = cur.get("caseName")
-            if allowed and str(value) not in allowed:
+            if str(value) not in allowed:
                 return False, f"{opt} 不认识取值 {value!r}，它只接受 {sorted(allowed)}"
             cur["caseName"] = str(value)
         elif kind == "checkbox":
             before = list(cur.get("caseNames") or [])
             picked = [str(v) for v in (value if isinstance(value, list) else [value])]
-            if allowed and not set(picked) <= allowed:
+            if not set(picked) <= allowed:
                 return False, f"{opt} 里有不认识的取值：{sorted(set(picked) - allowed)}"
             if not picked:
                 return False, f"{opt} 不能一个都不选"
@@ -1877,126 +1600,17 @@ def write_maaend(automas_dir, maaend_dir, path: str, value) -> tuple[bool, str]:
         else:
             return False, f"{opt} 是没见过的类型 {kind!r}，不敢动"
         label = f"{task_name} 的 {opt}"
-    atomic_write_text(f, json.dumps(doc, ensure_ascii=False, indent=2))
+    try:
+        backup_file(f, "phone")
+        atomic_write_text(f, json.dumps(doc, ensure_ascii=False, indent=2))
+    except OSError as exc:
+        log.debug("MaaEnd 母本 %s 写的时候出错（%s: %s）", f.name, type(exc).__name__, exc)
+        log.warning("终末地母本写不进去", exc_info=True)
+        return False, f"MaaEnd 的母本写的时候出错（{type(exc).__name__}），原文件没动"
     if opt == "@enabled":
-        ok_rb, msg_rb = _maaend_readback(f, task_name, opt, label, task["enabled"], "@enabled", before, None)
-        if ok_rb and task_name in ("ProtocolSpace", "AutoEssence"):
-            _note_sanity_switch_intent(doc)
-        return ok_rb, msg_rb
+        return _maaend_readback(f, task_name, opt, label, task["enabled"], "@enabled", before, None)
     return _maaend_readback(f, task_name, opt, label, cur, kind, before,
                             next(iter(want)) if kind == "input" else None)
-
-
-_SANITY_GUARD_TASKS = ("ProtocolSpace", "AutoEssence")
-
-
-def _note_sanity_switch_intent(doc: dict, state_dir=None) -> None:
-    """Record the active MaaEnd sanity tasks after an intentional relay edit so
-    guard_maaend_protocol_space never fights a deliberate switch off."""
-    sd = state_dir or os.environ.get("ARK_STATE_DIR")
-    if not sd:
-        return
-    try:
-        from ark_relay.core.statestore import StateStore  # noqa: PLC0415
-        ins = _maaend_instance(doc)
-        have = {t.get("taskName"): t for t in (ins.get("tasks") or []) if isinstance(t, dict)}
-        active = [n for n in _SANITY_GUARD_TASKS if n in have and bool(have[n].get("enabled"))]
-        StateStore(Path(sd)).set("updates", "protocol_space_guard", {"active": active})
-    except Exception:  # guard memory is advisory
-        log.debug("未能记下协议空间开关意图", exc_info=True)
-
-
-def guard_maaend_protocol_space(automas_dir, state_dir=None) -> tuple[list[str], str]:
-    """Protect MaaEnd's ProtocolSpace switch & per-controller cache against accidental unticking
-    (e.g. AUTO-MAS 「设置脚本」 rewriting mxu-MaaEnd.json on open/close, 2026-10-17).
-
-    1) Refuses to write while an AUTO-MAS ScriptConfig session is open (prevents race).
-    2) Keeps `enabledByController[controllerName]` aligned with `enabled` for ProtocolSpace /
-       AutoEssence so opening 「设置脚本」 never resets the checkbox from stale controller cache.
-    3) If an external rewrite leaves BOTH ProtocolSpace and AutoEssence disabled while the last
-       known active sanity task included ProtocolSpace (and it was not deliberately turned off
-       via write_maaend/set_plan), backs up mxu-MaaEnd.json, restores ProtocolSpace=True, verifies
-       readback, and logs a WARNING.
-    """
-    from ark_relay.core import engine as engine_mod  # noqa: PLC0415
-    if engine_mod.script_config_open(automas_dir):
-        return [], "AUTO-MAS 正在「设置脚本」，暂不改母本"
-    sd = Path(state_dir) if state_dir else (Path(os.environ["ARK_STATE_DIR"]) if os.environ.get("ARK_STATE_DIR") else None)
-    if sd is not None:
-        from ark_relay.features import essence, makeup  # noqa: PLC0415
-        if makeup._narrow_file(sd).exists() or essence._narrow_file(sd).exists():
-            return [], "补跑或基质刷垫子正在临时改动母本，暂不恢复开关"
-    f = maaend_master(automas_dir)
-    if not f or not f.is_file():
-        return [], ""
-    try:
-        doc = json.loads(f.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return [], ""
-    ins = _maaend_instance(doc)
-    if not ins:
-        return [], ""
-    ctrl = ins.get("controllerName")
-    have = {t.get("taskName"): t for t in (ins.get("tasks") or []) if isinstance(t, dict)}
-    ps = have.get("ProtocolSpace")
-    if ps is None:
-        return [], ""
-
-    saved_active: list[str] | None = None
-    if sd is not None:
-        try:
-            from ark_relay.core.statestore import StateStore  # noqa: PLC0415
-            raw = StateStore(sd).get("updates", "protocol_space_guard")
-            if isinstance(raw, dict) and isinstance(raw.get("active"), list):
-                saved_active = [str(x) for x in raw["active"]]
-        except Exception:  # noqa: BLE001
-            saved_active = None
-
-    active = [n for n in _SANITY_GUARD_TASKS if n in have and bool(have[n].get("enabled"))]
-    changes: list[str] = []
-    restored_ps = False
-
-    if not active and saved_active and "ProtocolSpace" in saved_active:
-        set_maaend_enabled(ps, True, ctrl)
-        changes.append("协议空间开关被外部改成了关，已恢复勾选")
-        restored_ps = True
-        active = ["ProtocolSpace"]
-
-    for name in _SANITY_GUARD_TASKS:
-        t = have.get(name)
-        if t is None or not ctrl or not bool(t.get("enabled")):
-            continue
-        ctl = t.get("enabledByController")
-        if isinstance(ctl, dict) and str(ctrl) in ctl and not bool(ctl[str(ctrl)]):
-            set_maaend_enabled(t, True, ctrl)
-            changes.append(f"{name} 已同步控制器开关")
-
-    if sd is not None and active and active != saved_active:
-        try:
-            from ark_relay.core.statestore import StateStore  # noqa: PLC0415
-            StateStore(sd).set("updates", "protocol_space_guard", {"active": active})
-        except Exception:
-            log.debug("未能保存协议空间开关记录", exc_info=True)
-
-    if not changes:
-        return [], ""
-
-    bak = f.with_name(f.name + f".bak-guard-{datetime.now().strftime('%Y%m%d-%H%M%S')}")
-    try:
-        bak.write_bytes(f.read_bytes())
-        atomic_write_text(f, json.dumps(doc, ensure_ascii=False, indent=2))
-        back_ps = _maaend_task(json.loads(f.read_text(encoding="utf-8")), "ProtocolSpace") or {}
-        if restored_ps and not bool(back_ps.get("enabled")):
-            return [], f"协议空间恢复勾选后读回来仍是关，备份在 {bak.name}"
-    except (OSError, ValueError) as exc:
-        return [], f"协议空间开关保护写入失败：{exc}"
-
-    note = f"MaaEnd 母本保护：{'；'.join(changes)}（原文件备份为 {bak.name}）"
-    if restored_ps:
-        log.warning("%s", note)
-    else:
-        log.info("%s", note)
-    return changes, note
 
 
 def _maaend_readback(f: Path, task_name: str, opt: str, label: str, wrote, kind: str,
@@ -2005,7 +1619,10 @@ def _maaend_readback(f: Path, task_name: str, opt: str, label: str, wrote, kind:
     with what was written (read_maaend covers only the items the phone shows).
     `wrote` is the enabled flag or the option's whole value; `box` is the one
     input box changed when a single box was written."""
-    back_task = _maaend_task(json.loads(f.read_text(encoding="utf-8")), task_name) or {}
+    try:
+        back_task = _maaend_task(json.loads(f.read_text(encoding="utf-8")), task_name) or {}
+    except (OSError, ValueError) as exc:
+        return False, f"{label} 写进去之后读不回来（{type(exc).__name__}），没确认改成"
     if kind == "@enabled":
         now = back_task.get("enabled")
         if now is not wrote:
@@ -2060,7 +1677,10 @@ def prune_maaend_orphans(automas_dir, maaend_dir) -> tuple[list[str], str]:
     zh = _Locale(Path(maaend_dir) if maaend_dir else None)
     if not zh.table:
         return _prune_refused("读不到 MaaEnd 的语言包，不动配置")
-    doc = json.loads(f.read_text(encoding="utf-8"))
+    try:
+        doc = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return _prune_refused(f"MaaEnd 的母本读不出来（{type(exc).__name__}），不动配置")
     removed: list[str] = []
     named: list[str] = []          # 「name（开着/关着）」 for the warning
     for inst in doc.get("instances") or []:
@@ -2080,10 +1700,12 @@ def prune_maaend_orphans(automas_dir, maaend_dir) -> tuple[list[str], str]:
         inst["tasks"] = keep
     if not removed:
         return [], ""
-    bak = f.with_name(f.name + f".bak-orphans-{datetime.now().strftime('%Y%m%d-%H%M%S')}")
-    bak.write_bytes(f.read_bytes())
-    atomic_write_text(f, json.dumps(doc, ensure_ascii=False, indent=2))
-    back = json.loads(f.read_text(encoding="utf-8"))
+    try:
+        bak = backup_file(f, "orphans")
+        atomic_write_text(f, json.dumps(doc, ensure_ascii=False, indent=2))
+        back = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return _prune_refused(f"删 MaaEnd 的死条目时写出错（{type(exc).__name__}），不动配置")
     left = [t.get("taskName") for inst in back.get("instances") or [] for t in inst.get("tasks") or []]
     if any(n in left for n in removed):
         return _prune_refused(f"删 MaaEnd 的死条目时写进去之后读出来和写的不一样，{bak.name} 是原样")
@@ -2262,9 +1884,15 @@ def migrate_maaend_options(automas_dir, maaend_dir) -> tuple[list[str], str]:
         return [], why
 
     zh = _Locale(Path(maaend_dir))
-    doc = json.loads(f.read_text(encoding="utf-8"))
+    try:
+        doc = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return [], f"MaaEnd 的母本读不出来（{type(exc).__name__}: {exc}）"
     changes: list[str] = []
     switched: list[str] = []
+    # Items a new MaaEnd added that the master has no value for: what to pick is the
+    # player's call (collecting on, the random menu, eating potions), not the relay's.
+    asks: list[str] = []
     for inst in doc.get("instances") or []:
         for task in inst.get("tasks") or []:
             name = str(task.get("taskName") or "")
@@ -2282,23 +1910,15 @@ def migrate_maaend_options(automas_dir, maaend_dir) -> tuple[list[str], str]:
                     mine = [c for c in _cases(opts, new) if c in picked]
                     ov[new] = {"type": "checkbox", "caseNames": mine}
                     region = "AutoCollectValleyIV" if "ValleyIV" in new else "AutoCollectWuling"
-                    ov.setdefault(region, {"type": "switch", "value": True})
+                    # On only where routes were picked: the old list ran exactly those.
+                    ov.setdefault(region, {"type": "switch", "value": bool(mine)})
                 changes.append(f"{name}/{old} → 按区域拆成 {valley}、{wuling}"
                                f"（保留原来勾的 {len(picked)} 条）")
             changes += _routes_to_items(name, ov, opts)
-            if name == "AutoCollect" and "AutoCollectMode" in opts and "AutoCollectMode" not in ov:
-                ov["AutoCollectMode"] = {"type": "select", "caseName": "Always"}
-                changes.append(f"{name}/AutoCollectMode 补上默认值 Always")
-            # 基质刷取: the location list now hangs under AutoEssenceMenu=Random;
-            # without the menu key MaaEnd falls back to its default location.
-            if name == "AutoEssence":
-                if "AutoEssenceMenu" in opts and "AutoEssenceMenu" not in ov:
-                    ov["AutoEssenceMenu"] = {"type": "select", "caseName": "Random"}
-                    changes.append(f"{name}/AutoEssenceMenu 补上 Random（原来的按地点随机刷）")
-                if ("AutoUseSpMedication" in opts and "AutoUseSpMedication" not in ov
-                        and "AutoEssenceSpMedicationExpireWithinDays" in ov):
-                    ov["AutoUseSpMedication"] = {"type": "select", "caseName": "UseMedication"}
-                    changes.append(f"{name}/AutoUseSpMedication 补上 UseMedication（原来就在吃药）")
+            for task_of, key in (("AutoCollect", "AutoCollectMode"), ("AutoEssence", "AutoEssenceMenu"),
+                                 ("AutoEssence", "AutoUseSpMedication")):
+                if name == task_of and key in opts and key not in ov:
+                    asks.append(f"{name}/{key}")
             for k in list(ov):
                 if line := _checkbox_to_switch(name, k, ov, opts, zh):
                     changes.append(line)
@@ -2315,15 +1935,24 @@ def migrate_maaend_options(automas_dir, maaend_dir) -> tuple[list[str], str]:
         return [], why
     if dropped := _prune_recently_closed(doc, opts, tasks):
         changes.append(f"清掉界面里 {dropped} 条「最近关闭」的旧记录（全是旧格式的设置）")
+    if asks:
+        _warn_once("migrate_ask", "、".join(asks),
+                   "MaaEnd 新版本多了这几项、母本里还没有值，中继不替你挑：%s（在 MaaEnd 界面里选一次就有了）",
+                   "、".join(asks))
+    else:
+        _cleared("migrate_ask")
     if not changes:
         return [], ""
-    bak = f.with_name(f.name + f".bak-migrate-{datetime.now().strftime('%Y%m%d-%H%M%S')}")
-    bak.write_bytes(f.read_bytes())
-    atomic_write_text(f, json.dumps(doc, ensure_ascii=False, indent=2))
-    if what := _migrate_left_over(json.loads(f.read_text(encoding="utf-8")), opts, tasks, switched):
+    try:
+        bak = backup_file(f, "migrate")
+        atomic_write_text(f, json.dumps(doc, ensure_ascii=False, indent=2))
+        back = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return [], f"MaaEnd 母本改写出错（{type(exc).__name__}: {exc}）"
+    if what := _migrate_left_over(back, opts, tasks, switched):
         return [], f"写进去之后再读，{what}，{bak.name} 是原样"
     return changes, ("MaaEnd 换了版本后旧设置的写法它不认了，母本已按原意改写：\n"
                      + "\n".join(f"· {c}" for c in changes)
                      + f"\n（原文件备份为 {bak.name}）")
 
-__all__ = ['MAAEND_SHOWN', 'MAAEND_TREE_GROUP', 'MAAEND_TREE_TASKS', 'MAA_AWARD', 'MAA_AWARD_PATHS', 'MAA_DRONES', 'MAA_DRONES_PATH', 'MAA_SINGLETON_TASKS', 'OKWW_READONLY', 'OKWW_SHOWN', 'OKWW_SUBS', '_LIST', '_last_error', '_maa_award', '_maa_awards', '_maa_infrast', '_maa_infrasts', '_maa_task', '_maa_tasks', '_okww_cases', '_okww_doc', '_write_maa_award', '_write_maa_copies', 'dedup_maa_task_queue', 'guard_maaend_protocol_space', 'heal_maa_master', 'log', 'maa_master', 'maaend_master', 'migrate_maaend_options', 'okww_file', 'prune_maaend_orphans', 'read_maa', 'read_maaend', 'read_okww', 'set_maaend_enabled', 'write_maa', 'write_maaend', 'write_okww']
+__all__ = ['MAAEND_SHOWN', 'MAAEND_TREE_GROUP', 'MAAEND_TREE_TASKS', 'MAA_AWARD', 'MAA_AWARD_PATHS', 'MAA_DRONES', 'MAA_DRONES_PATH', 'MAA_SINGLETON_TASKS', 'OKWW_READONLY', 'OKWW_SHOWN', 'OKWW_SUBS', '_LIST', '_last_error', '_maa_award', '_maa_awards', '_maa_infrast', '_maa_infrasts', '_maa_task', '_maa_tasks', '_okww_cases', '_okww_doc', '_write_maa_award', '_write_maa_copies', 'log', 'maa_master', 'maaend_master', 'migrate_maaend_options', 'okww_file', 'prune_maaend_orphans', 'read_maa', 'read_maaend', 'read_okww', 'set_maaend_enabled', 'write_maa', 'write_maaend', 'write_okww']

@@ -12,7 +12,7 @@ now changes nothing).
   2 leftovers    stand-ins for what the old relay and the Mac-side tools left (tasks,
                  files, old relay code in C:\\ProgramData\\ark-relay) for the uninstall to
                  remove. A stand-in AUTO-MAS backend (fake_automas.py) on 127.0.0.1:36163
-                 with the old relay's weekly annihilation record in state\\state.json.
+                 with the old relay's weekly annihilation record in state\\state.db.
   3 install      the installer, handover on (no /SKIPHANDOVER): new relay running,
                  AUTO-MAS settings handed over and their old values in
                  state\\automas-handover.json
@@ -47,8 +47,10 @@ Each check prints [ok] / [FAIL] / [UNTESTED]; the run fails if any check failed.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -127,17 +129,82 @@ def new_running(pkg: dict) -> bool:
     return bool(P.main_pids(pkg["main_process_match"]))
 
 
+# The user groups a setting may sit in (relay/ark_relay/core/mastercfg.py MOVED: on AUTO-MAS
+# v5.10 Annihilation moved from Info to Task), looked at in this order.
+_USER_GROUPS = ("Task", "Stage", "Info")
+
+
+def _in_groups(node: dict, key: str, groups=_USER_GROUPS):
+    for g in groups:
+        if isinstance(node.get(g), dict) and key in node[g]:
+            return node[g][key]
+    raise KeyError(f"{key} in none of {groups}")
+
+
 def fake_values(d: Path) -> dict:
-    scripts = json.loads((d / "config" / "ScriptConfig.json").read_text(encoding="utf-8"))
+    """The settings the handover changes, from the stand-in's config as AUTO-MAS v5.10 keeps
+    it (relay/ark_relay/core/mastercfg.py): config/scripts.yaml, an {order, data} collection,
+    the MAA script's users an {order, data} collection under `users` (MaaConfig). The
+    stand-in writes it as JSON, which is YAML 1.2 (this runner's Python has no YAML library)."""
+    scripts = json.loads((d / "config" / "scripts.yaml").read_text(encoding="utf-8-sig"))
     setting = json.loads((d / "config" / "Config.json").read_text(encoding="utf-8"))
     import fake_automas as F  # noqa: PLC0415
-    maa = scripts[F.MAA]
-    user = maa["SubConfigsInfo"]["UserData"][F.UID]
-    return {"Annihilation": user["Info"]["Annihilation"],
-            "AnnihilationCompletedWeek": user["Data"].get("AnnihilationCompletedWeek"),
+    maa = scripts["data"][F.MAA]
+    user = maa["users"]["data"][F.UID]
+    return {"Annihilation": _in_groups(user, "Annihilation"),
+            "AnnihilationCompletedWeek": (user.get("Data") or {}).get("AnnihilationCompletedWeek"),
             "IfCheckGameUpdate": maa["Run"]["IfCheckGameUpdate"],
             "IfAutoInstallGameApk": maa["Run"]["IfAutoInstallGameApk"],
             "IfSelfStart": setting["Start"]["IfSelfStart"]}
+
+
+def seed_state(state_dir: Path, rec: "dict | None") -> None:
+    """state.db (relay/ark_relay/core/statestore.py: the relay's only state, kv table) with
+    weekly.annihilation = rec, as the relay leaves it; rec None = no record. Not the
+    retired state.json."""
+    state_dir.mkdir(parents=True, exist_ok=True)
+    with contextlib.closing(sqlite3.connect(state_dir / "state.db")) as con, con:
+        con.execute("CREATE TABLE IF NOT EXISTS kv (section TEXT NOT NULL, key TEXT NOT NULL, "
+                    "value TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (section, key))")
+        if rec is not None:
+            con.execute("INSERT OR REPLACE INTO kv VALUES ('weekly', 'annihilation', ?, ?)",
+                        (json.dumps(rec, ensure_ascii=False), time.strftime("%Y-%m-%dT%H:%M:%S+09:00")))
+
+
+def clear_dir(d: Path) -> None:
+    """Remove a folder this run made (gone is fine); one it cannot remove fails loudly."""
+    try:
+        shutil.rmtree(d)
+    except FileNotFoundError:
+        pass
+    if d.exists():
+        raise RuntimeError(f"{d} could not be removed")
+
+
+def must(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+    """run(), and a non-zero exit raises: for set-up steps every check after them relies on."""
+    r = run(cmd, **kw)
+    if r.returncode != 0:
+        raise RuntimeError(f"{' '.join(cmd)} exit {r.returncode}: {(r.stdout + r.stderr).strip()[-500:]}")
+    return r
+
+
+# The stand-in backends this run started and their log files: ended and closed on every
+# way out (release_owned, from __main__), an early return included.
+_OWNED: "list[tuple[subprocess.Popen, object]]" = []
+
+
+def release_owned() -> None:
+    for proc, fh in _OWNED:
+        try:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(30)
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"could not end pid {proc.pid}: {exc}")
+        finally:
+            fh.close()
+    _OWNED.clear()
 
 
 def update_calls(d: Path) -> int:
@@ -148,10 +215,15 @@ def update_calls(d: Path) -> int:
 
 
 def start_fake(d: Path, port: int, over: dict) -> subprocess.Popen:
-    run([sys.executable, str(CI / "fake_automas.py"), "seed", str(d), json.dumps(over)])
+    must([sys.executable, str(CI / "fake_automas.py"), "seed", str(d), json.dumps(over)])
     log = (OUT / f"fake-{port}.log").open("a", encoding="utf-8")
-    proc = subprocess.Popen([sys.executable, str(CI / "fake_automas.py"), "serve", str(d), str(port)],
-                            stdout=log, stderr=subprocess.STDOUT)
+    try:
+        proc = subprocess.Popen([sys.executable, str(CI / "fake_automas.py"), "serve", str(d), str(port)],
+                                stdout=log, stderr=subprocess.STDOUT)
+    except OSError:
+        log.close()
+        raise
+    _OWNED.append((proc, log))
 
     def up() -> bool:
         try:
@@ -207,16 +279,17 @@ def plant_leftovers(pkg: dict) -> None:
     for rel in OLD_CODE:
         (data / rel).parent.mkdir(parents=True, exist_ok=True)
         (data / rel).write_text("old relay stand-in\n", encoding="utf-8")
-    run(["schtasks", "/create", "/tn", OLD_TASK, "/sc", "onlogon", "/ru", "SYSTEM", "/f", "/tr",
-         "cmd /c exit 0"])
-    run(["schtasks", "/change", "/tn", OLD_TASK, "/disable"])
+    rcs = [run(["schtasks", "/create", "/tn", OLD_TASK, "/sc", "onlogon", "/ru", "SYSTEM", "/f", "/tr",
+                "cmd /c exit 0"]).returncode,
+           run(["schtasks", "/change", "/tn", OLD_TASK, "/disable"]).returncode]
     for t in OLD_EXTRA_TASKS:
-        run(["schtasks", "/create", "/tn", t, "/sc", "once", "/st", "23:59", "/ru", "SYSTEM", "/f",
-             "/tr", "cmd /c exit 0"])
+        rcs.append(run(["schtasks", "/create", "/tn", t, "/sc", "once", "/st", "23:59", "/ru", "SYSTEM", "/f",
+                        "/tr", "cmd /c exit 0"]).returncode)
     for f in OLD_EXTRA_FILES:
         Path(f).write_text("legacy\n", encoding="utf-8")
     check("2 leftovers planted", all((data / rel).exists() for rel in OLD_CODE)
-          and task_state(OLD_TASK) == "Disabled", task_state(OLD_TASK))
+          and task_state(OLD_TASK) == "Disabled" and not any(rcs),
+          f"{task_state(OLD_TASK)}; schtasks exits {rcs}")
 
 
 def expect_new_on(pkg: dict, stage: str, at: int) -> None:
@@ -245,7 +318,8 @@ def guard(pkg: dict) -> None:
     log = Path(pkg["log_file"])
     at = size(log)
     back = GUARD_FIRST_S + 2 * GUARD_EVERY_S + 30
-    run(["sc.exe", "stop", WD])
+    rc = run(["sc.exe", "stop", WD]).returncode
+    check("3g guard: sc stop accepted", rc == 0, f"exit {rc}")
     check("3g guard: watchdog stopped by a plain sc stop",
           wait_until(lambda: sc_field("query", WD, "STATE") == "STOPPED", 30), sc_field("query", WD, "STATE"))
     check(f"3g guard: the relay started it again within {back} s",
@@ -254,7 +328,8 @@ def guard(pkg: dict) -> None:
     check("3g guard: relay.log says so", wait_for_line(log, "已重新打开，确认在跑", at, 20))
 
     marker(pkg).write_text("ci\n", encoding="utf-8")
-    run(["sc.exe", "stop", WD])
+    rc = run(["sc.exe", "stop", WD]).returncode
+    check("3g guard: sc stop with the marker accepted", rc == 0, f"exit {rc}")
     check("3g guard: watchdog stopped with the marker",
           wait_until(lambda: sc_field("query", WD, "STATE") == "STOPPED", 30), sc_field("query", WD, "STATE"))
     time.sleep(2 * GUARD_EVERY_S + 5)
@@ -303,16 +378,15 @@ def main() -> int:
     env = dict(P.TEST_ENV)
     env.update({"ARK_AUTOMAS_DIR": str(FAKE), "ARK_HISTORY_DIR": str(FAKE / "history"),
                 # the machine's old relay keeps its state here (docs/OPERATIONS.md:548,
-                # deploy-relay.sh MC_STATE_ARG); the handover reads state.json from it
+                # deploy-relay.sh MC_STATE_ARG); the handover reads state.db from it
                 "ARK_STATE_DIR": str(state),
                 "ARK_WDGUARD_FIRST_S": str(GUARD_FIRST_S), "ARK_WDGUARD_EVERY_S": str(GUARD_EVERY_S)})
     for d in (FAKE / "history", Path(env["ARK_MAA_DIR"]), Path(env["ARK_MAAEND_DIR"]), Path(env["ARK_OKWW_DIR"])):
         d.mkdir(parents=True, exist_ok=True)
     state.mkdir(parents=True, exist_ok=True)
     Path(pkg["env_file"]).write_text("".join(f"{k}={v}\n" for k, v in env.items()), encoding="utf-8")
-    (state / "state.json").write_text(json.dumps(
-        {"weekly": {"annihilation": {"done_week": WEEK, "restore_to": ANN_RESTORE}}}), encoding="utf-8")
-    fake = start_fake(FAKE, PORT, {})
+    seed_state(state, {"done_week": WEEK, "restore_to": ANN_RESTORE})
+    start_fake(FAKE, PORT, {})  # closed by release_owned() in __main__
     before = fake_values(FAKE)
     print("AUTO-MAS stand-in before:", before)
 
@@ -378,7 +452,7 @@ def main() -> int:
     left = [n for n in OLD_CODE if (data / n).exists()]
     check("9 uninstall: old relay code gone from the data folder", not left, ", ".join(left))
     check("9 uninstall: his .env kept", Path(pkg["env_file"]).exists())
-    fake.kill()
+    release_owned()
     print("\nFAILED: " + "; ".join(FAILED) if FAILED else "\nall checks passed")
     return 1 if FAILED else 0
 
@@ -429,12 +503,10 @@ def handover_cases(inst: Path) -> None:
         return r.returncode
 
     def case(name: str, over: dict, rec: "dict | None", want_rc: int, want: dict) -> None:
-        run([sys.executable, str(CI / "fake_automas.py"), "seed", str(CASES), json.dumps(over)])
+        must([sys.executable, str(CI / "fake_automas.py"), "seed", str(CASES), json.dumps(over)])
         sd = OUT / "cases" / name
-        shutil.rmtree(sd, ignore_errors=True)
-        sd.mkdir(parents=True)
-        if rec is not None:
-            (sd / "state.json").write_text(json.dumps({"weekly": {"annihilation": rec}}), encoding="utf-8")
+        clear_dir(sd)
+        seed_state(sd, rec)
         start = fake_values(CASES)
         rc = ho("plan", sd)
         check(f"8 {name}: plan exit {want_rc}, writes nothing",
@@ -458,10 +530,10 @@ def handover_cases(inst: Path) -> None:
          {"Annihilation": "Close", "AnnihilationCompletedWeek": "2026-W40", "IfCheckGameUpdate": True})
 
     # AUTO-MAS busy: every update refused; nothing changes, the backup stays for a later rollback
-    run([sys.executable, str(CI / "fake_automas.py"), "seed", str(CASES), "{}"])
+    must([sys.executable, str(CI / "fake_automas.py"), "seed", str(CASES), "{}"])
     sd = OUT / "cases" / "busy"
-    sd.mkdir(parents=True, exist_ok=True)
-    (sd / "state.json").write_text(json.dumps({"weekly": {"annihilation": done}}), encoding="utf-8")
+    clear_dir(sd)
+    seed_state(sd, done)
     start = fake_values(CASES)
     (CASES / "mode.txt").write_text("running", encoding="utf-8")
     rc = ho("apply", sd)
@@ -475,7 +547,7 @@ def handover_cases(inst: Path) -> None:
           and not (sd / H.BACKUP_FILE).exists(), f"exit {rc}")
 
     proc.kill()
-    proc.wait()
+    proc.wait(30)
     rc = ho("plan", sd)
     check("8 not answering: exit 2", rc == 2, f"exit {rc}")
 
@@ -487,7 +559,7 @@ def keep_logs() -> None:
         if src.exists():
             shutil.copy2(src, OUT / f"data-{name}")
     for d in (FAKE, CASES):
-        for f in ("config/ScriptConfig.json", "config/Config.json", "calls.log"):
+        for f in ("config/scripts.yaml", "config/Config.json", "calls.log"):
             if (d / f).exists():
                 shutil.copy2(d / f, OUT / f"{d.name}-{f.replace('/', '-')}")
     # The Service Control Manager's own record (start timeouts 7000/7009, crashes 7031/7034):
@@ -507,6 +579,7 @@ if __name__ == "__main__":
     try:
         rc = main()
     finally:
+        release_owned()
         try:
             keep_logs()
         except OSError as exc:

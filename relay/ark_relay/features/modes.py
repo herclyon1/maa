@@ -49,9 +49,21 @@ RESTORE_GRACE_MIN = 30
 # the board's "restore on AC" boots it, the evening one is the board's own RTC
 # alarm. Neither leaves a record on the machine. Override with ARK_BOOT_TIMES
 # ("HH:MM,HH:MM") if the plug or the BIOS alarm is moved.
-BOOT_TIMES = tuple(
+_BOOT_TIMES_DEFAULT = tuple(
     s.strip() for s in os.environ.get("ARK_BOOT_TIMES", "08:40,21:20").split(",")
     if s.strip())
+BOOT_TIMES = _BOOT_TIMES_DEFAULT
+
+
+def boot_times() -> tuple[str, ...]:
+    """调用期读取 ARK_BOOT_TIMES（避免 import 早于 .env 加载锁死），同时兼容测试改写 modes.BOOT_TIMES。"""
+    if BOOT_TIMES != _BOOT_TIMES_DEFAULT:
+        return BOOT_TIMES
+    return tuple(
+        s.strip() for s in os.environ.get("ARK_BOOT_TIMES", "08:40,21:20").split(",")
+        if s.strip())
+
+
 # How far ahead of a power-on debug mode releases, so the ordinary cycle starts
 # with the mode already gone rather than racing it.
 DEBUG_LEAD_MIN = 10
@@ -69,7 +81,7 @@ def next_boot(now: datetime, min_ahead_min: int = 0) -> datetime:
     floor = now + timedelta(minutes=min_ahead_min)
     cands = []
     for day in (0, 1, 2):
-        for hhmm in BOOT_TIMES:
+        for hhmm in boot_times():
             try:
                 hh, mm = (int(x) for x in hhmm.split(":"))
             except ValueError:
@@ -191,7 +203,7 @@ def in_preboot_blackout(now: datetime) -> bool:
     cur = now.astimezone(SERVER_TZ)
     hi = cur + timedelta(minutes=DEBUG_LEAD_MIN)
     for day in (0, 1):
-        for hhmm in BOOT_TIMES:
+        for hhmm in boot_times():
             try:
                 hh, mm = (int(x) for x in hhmm.split(":"))
             except ValueError:
@@ -277,6 +289,9 @@ def alarm_hold_raw(state_dir: Path):
     return _store(state_dir).get("modes", "alarm_hold")
 
 
+_CORRUPT_LOCK_SAID: set[tuple[str, str]] = set()
+
+
 def alarm_hold_info(state_dir: Path, now: datetime | None = None) -> dict | None:
     """读取当前生效的故障留机锁（读库失败时优先用内存留机锁，否则 fail-closed 返回损坏留机禁止误关机）。"""
     cur = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
@@ -294,6 +309,11 @@ def alarm_hold_info(state_dir: Path, now: datetime | None = None) -> dict | None
         return _memory_alarm_hold_info(state_dir, cur)
     parsed = _valid_alarm_hold(raw)
     if parsed is None:
+        ckey = (_mem_hold_key(state_dir), f"alarm:{raw!r}")
+        if ckey not in _CORRUPT_LOCK_SAID:
+            _CORRUPT_LOCK_SAID.add(ckey)
+            log.debug("故障留机锁 alarm_hold 内容损坏（%r），fail-closed 保守留机禁止误关机", raw)
+            log.error("故障留机锁内容损坏，保守留机禁止误关机")
         return {"corrupt": True, "reason": "留机锁状态损坏"}
     end_dt = parsed[0]
     if cur < end_dt:
@@ -473,27 +493,18 @@ def expire_alarm_hold_if_due(state_dir: Path, now: datetime | None = None) -> tu
 
 
 def debug_until(state_dir: Path) -> str:
-    """The moment debug mode holds through, '' when off.
-
-    "YYYY-MM-DD HH:MM". A bare "YYYY-MM-DD" (the older format) is still
-    accepted and means end of that day; reading it as malformed would turn the
-    mode off under someone who had just switched it on.
-    """
+    """The moment debug mode holds through ('YYYY-MM-DD HH:MM'), '' when off."""
     return str(_store(state_dir).get("modes", "debug_until") or "")
 
 
 def _parse_debug_until(until: str) -> datetime | None:
-    """Parse debug_until ('YYYY-MM-DD HH:MM' or legacy 'YYYY-MM-DD'); None if empty/malformed."""
+    """Parse debug_until ('YYYY-MM-DD HH:MM'); None if empty/malformed."""
     if not until:
         return None
     try:
         return datetime.strptime(until, "%Y-%m-%d %H:%M").replace(tzinfo=SERVER_TZ)
     except ValueError:
-        try:                                   # legacy: a bare date
-            return (datetime.strptime(until, "%Y-%m-%d").replace(tzinfo=SERVER_TZ)
-                    + timedelta(days=1))
-        except ValueError:
-            return None
+        return None
 
 
 def debug_end(state_dir: Path) -> datetime | None:
@@ -514,7 +525,11 @@ def debug_active(state_dir: Path, now: datetime | None = None) -> bool:
         return False
     end = _parse_debug_until(until)
     if end is None:
-        # 截止时刻字符串损坏时保守按调试模式开启处理，防止误关正在维护的机器
+        ckey = (_mem_hold_key(state_dir), f"debug:{until!r}")
+        if ckey not in _CORRUPT_LOCK_SAID:
+            _CORRUPT_LOCK_SAID.add(ckey)
+            log.debug("调试模式截止时刻 debug_until 格式损坏（%r），fail-closed 按调试模式生效处理禁止误关机", until)
+            log.error("调试模式截止时刻格式损坏，按调试模式生效处理禁止误关机")
         return True
     cur = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
     return cur < end
@@ -630,12 +645,12 @@ def _drop_day_queue(store, day: str, queue: str) -> None:
 
 
 def _save_markers(state_dir: Path, markers: list) -> None:
-    # Atomic set of the whole value: a torn marker strands a queue disabled.
+    # 统一落盘为列表形态（读取端 _restore_markers 仍兼容历史单条 dict）
     store = _store(state_dir)
     if not markers:
         store.pop("queues", "skip_restore")
     else:
-        store.set("queues", "skip_restore", markers[0] if len(markers) == 1 else markers)
+        store.set("queues", "skip_restore", list(markers))
 
 
 def _marker_queue(info) -> str | None:
@@ -665,11 +680,12 @@ def _day_queues(store, day: str) -> list[str]:
 
 
 def _set_day_queues(store, day: str, queues: list[str]) -> None:
+    # 统一落盘为列表形态（读取端 _day_queues 仍兼容历史单条字符串）
     key = f"skip_day:{day}"
     if not queues:
         store.pop("queues", key)
     else:
-        store.set("queues", key, queues[0] if len(queues) == 1 else list(queues))
+        store.set("queues", key, list(queues))
 
 
 def add_day_queue(state_dir: Path, day: str, queue: str) -> None:
@@ -797,18 +813,16 @@ def _skip_receipt(state_dir: Path, action: str, ok: bool, text: str) -> None:
     the skip itself.
     """
     try:
-        # 优先使用带年份的完整日期前缀（at_iso / 旧带年 at）去重，同时向后兼容磁盘上无年份 MM-DD 旧回执
+        # 仅按带年份的完整 YYYY-MM-DD 日期前缀去重，杜绝无年份 MM-DD 跨年撞期
         now = datetime.now(tz=SERVER_TZ)
         today = now.strftime("%Y-%m-%d")
-        today_legacy = today[5:]
         text = str(text)[:200]
 
         def _is_today(r: dict) -> bool:
             at_iso = str(r.get("at_iso") or "")
             if at_iso:
                 return at_iso.startswith(today)
-            at_raw = str(r.get("at") or "")
-            return at_raw.startswith(today) or at_raw.startswith(today_legacy)
+            return str(r.get("at") or "").startswith(today)
 
         if any(r.get("action") == action and r.get("ok") is bool(ok) and r.get("text") == text
                and _is_today(r)
@@ -819,16 +833,17 @@ def _skip_receipt(state_dir: Path, action: str, ok: bool, text: str) -> None:
         log.exception("跳过队列的回执没记下")
         # engine.skip_failed tells a failure from an acknowledgement by its red
         # receipt; a lost one must not turn a failed skip into a quiet 「已跳过」.
-        # Kept in memory, receipts() lists it for the rest of this process.
+        # Kept in memory under _RECEIPTS_LOCK, receipts() lists it for the rest of this process.
         now_fb = datetime.now(tz=SERVER_TZ)
-        _UNWRITTEN.append((str(Path(state_dir)), {
-            "at": now_fb.strftime("%m-%d %H:%M"),
-            "at_iso": now_fb.strftime("%Y-%m-%d %H:%M:%S"),
-            "action": action,
-            "ok": bool(ok),
-            "text": str(text)[:200],
-        }))
-        del _UNWRITTEN[:-RECEIPTS_KEEP]
+        with _RECEIPTS_LOCK:
+            _UNWRITTEN.append((str(Path(state_dir)), {
+                "at": now_fb.strftime("%m-%d %H:%M"),
+                "at_iso": now_fb.strftime("%Y-%m-%d %H:%M:%S"),
+                "action": action,
+                "ok": bool(ok),
+                "text": str(text)[:200],
+            }))
+            del _UNWRITTEN[:-RECEIPTS_KEEP]
 
 
 # Skip receipts add_receipt could not write: (state_dir, receipt), listed by receipts().
@@ -1095,9 +1110,10 @@ def add_receipt(state_dir, action: str, ok: bool, text: str, sent: "int | None" 
 
 
 def unwritten_receipts(state_dir) -> list[dict]:
-    """返回本进程因磁盘回执读写失败暂存于内存 _UNWRITTEN 的回执列表（不碰磁盘）。"""
+    """返回本进程因磁盘回执读写失败暂存于内存 _UNWRITTEN 的回执列表（线程安全，不碰磁盘）。"""
     key = str(Path(state_dir))
-    return [dict(r) for d, r in list(_UNWRITTEN) if d == key]
+    with _RECEIPTS_LOCK:
+        return [dict(r) for d, r in _UNWRITTEN if d == key]
 
 
 def receipts(state_dir) -> list[dict]:

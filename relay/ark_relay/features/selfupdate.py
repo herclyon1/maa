@@ -1,34 +1,13 @@
-"""The relay updates its own code at boot.
+"""The relay updates its own code at boot — domestic Tencent COS only.
 
-Doors, in order:
+Domestic game machine cannot reach GitHub/jsDelivr, so the dead 4-door overseas
+fallback has been removed completely. Deploy writes `relay/latest.json` and
+`relay/<version>/{manifest.json, bundle.zip}` to Tencent COS (`evidence.Cos`).
 
-1. The COS bucket evidence bundles go to (evidence.Cos, signed GET). The deploy
-   script writes relay/latest.json ({"version": N, "uploaded": ...}) and, under
-   relay/<N>/, the manifest and bundle.zip holding every file. COS has no cache layer.
-2. Only when SELFUPDATE_GITHUB_FALLBACK=1 (off by default, GITHUB_FALLBACK_ENV): the
-   repo through three jsDelivr mirrors and raw.githubusercontent (_alternates). The
-   manifest is read from `main`, the files from the manifest's own tag
-   `relay-<version>` (_pinned_base).
-
-When COS answers and its latest version is not newer than the local one, the round
-ends there: every deploy writes COS last, so GitHub cannot be ahead of it. When COS
-cannot be used and the fallback is off, the round is recorded as failed,
-reported at the next boot, and that boot tries again.
-
-The manifest lists every file with its hash: the `sha256` map (SHA-256) and `files`
-(SHA-1, for machines whose code reads only `files`). A file is fetched only when its
-local copy differs, and every fetched file is checked against the manifest.
-
-All or nothing: every changed file is downloaded and verified first (_stage_files),
-written to a staging directory, then swapped in (_write_staged); a failed swap puts
-back the files already swapped.
-
-This module never reloads code into the running process. check() returns the files
-that landed; boot_stages._stage_selfupdate restarts the relay as a fresh process
-when that list is not empty.
-
-Trust: whoever can push to the repo or write to the bucket can run code on this
-machine. Both are the user's own; the transport is HTTPS.
+All or nothing: every changed file is extracted and verified against the
+manifest (SHA-256 preferred, SHA-1 legacy), staged under `STAGING_DIR`, then
+swapped in atomically (`_write_staged`); a failed swap rolls back and never
+wipes a preserved rollback backup in `STAGING_DIR/.pruned`.
 """
 from __future__ import annotations
 
@@ -39,44 +18,29 @@ import logging
 import os
 import re
 import shutil
-import time
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-from ark_relay.core.config import SERVER_TZ, atomic_write_bytes
+from ark_relay.core.config import SERVER_TZ, atomic_write_bytes, quarantine_corrupt_file
+from ark_relay.core.statestore import StateCorruptError
 
 log = logging.getLogger("ark.selfupdate")
 
-DEFAULT_BASE = "https://raw.githubusercontent.com/herclyon1/maa/main/relay/"
 MANIFEST = "manifest.json"
-# Wall-clock budget for one whole round. The relay is up about 10 minutes before the
-# evening queue (21:20 / 21:30) and 15 before the morning one (08:45 / 09:00); relay.log
-# shows its first update check at 21:20:2x and 08:45:3x.
-# When the budget runs out the round gives up; the next boot tries again.
 BUDGET_SECONDS = 240
-# Per-attempt timeout for raw.githubusercontent, the only door with no CDN cache.
-# Measured from the machine, a successful fetch from it averaged 38 s; 45 leaves
-# headroom, and BUDGET_SECONDS still caps the round.
-RAW_TIMEOUT = 45
-
-
-# How many files are fetched at once from the GitHub doors.
-PARALLEL_FETCHES = 6
-GITHUB_FALLBACK_ENV = "SELFUPDATE_GITHUB_FALLBACK"
 COS_PREFIX = "relay"
 COS_LATEST = "latest.json"
 COS_BUNDLE = "bundle.zip"
 COS_TIMEOUT = 20
 
-
-def github_fallback() -> bool:
-    """Whether the GitHub doors may be asked at all this round."""
-    return os.environ.get(GITHUB_FALLBACK_ENV, "").strip() == "1"
+# Sentinel returned when rolled-back-from.txt exists but cannot be read/parsed:
+# blocks auto-update so the relay never reinstalls a rolled-back bad version.
+_ROLLBACK_FLOOR_CORRUPT = -1
 
 
 def _cos():
@@ -89,39 +53,45 @@ def _cos():
 
 
 def _cos_get(cos, key: str, timeout: int = COS_TIMEOUT) -> bytes | None:
-    """One signed GET. None for anything that is not a body: a missing object
-    (the lifecycle rule, or a version never uploaded), a refused key, a dead
-    link. The caller falls back; nothing here is worth an alarm."""
-    import urllib.parse  # noqa: PLC0415
+    """One signed GET from Tencent COS. Non-404 HTTP errors log WARNING."""
     full = f"{cos.prefix}/{key}"
     url = f"https://{cos.host}/" + urllib.parse.quote(full, safe="/")
-    req = urllib.request.Request(url, headers={"Authorization": cos.authorization("GET", full),
-                                               "User-Agent": "ark-relay"})
     try:
+        req = urllib.request.Request(url, headers={"Authorization": cos.authorization("GET", full),
+                                                   "User-Agent": "ark-relay"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.read()
     except urllib.error.HTTPError as exc:
-        log.info("COS 没有 %s（%s）", key, exc.code)
+        if exc.code == 404:
+            log.info("腾讯云更新包没有 %s（404）", key)
+        else:
+            log.debug("取不到腾讯云更新文件 %s（HTTP %s）", key, exc.code)
+            log.warning("取不到腾讯云更新文件（状态码 %s）", exc.code)
     except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
-        log.warning("取不到 COS 的 %s: %s", key, exc)
+        log.debug("取不到腾讯云更新文件 %s: %s", key, exc)
+        log.warning("取不到腾讯云更新文件", exc_info=True)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("请求腾讯云更新文件 %s 失败: %s", key, exc)
+        log.warning("请求腾讯云更新文件失败", exc_info=True)
     return None
 
 
 def _cos_manifest(cos, local_ver: int) -> tuple[dict | None, int] | None:
-    """What COS says about the latest deploy. Three answers:
-
-    * None: COS could not be used (no object, refused key, dead link, bad data);
-    * (None, N): COS answered and N is not newer than `local_ver` - nothing to do
-      anywhere, since every deploy writes COS last;
+    """What COS says about the latest deploy:
+    * None: COS could not be used (missing, refused, dead link, malformed);
+    * (None, N): COS answered and N is not newer than `local_ver`;
     * (manifest, N): N is newer and its manifest checked out.
     """
     data = _cos_get(cos, COS_LATEST)
     if data is None:
         return None
     try:
-        ver = int(json.loads(data).get("version") or 0)
+        parsed_latest = json.loads(data)
+        ver = int(parsed_latest.get("version") or 0) if isinstance(parsed_latest, dict) else 0
+        if ver <= 0:
+            raise ValueError("missing version")
     except (ValueError, TypeError, AttributeError):
-        log.warning("COS 的 latest.json 不是合法的版本记录")
+        log.warning("腾讯云上的最新版本号记录 latest.json 格式不对")
         return None
     if ver <= local_ver:
         return None, ver
@@ -131,19 +101,19 @@ def _cos_manifest(cos, local_ver: int) -> tuple[dict | None, int] | None:
     try:
         m = json.loads(data)
     except json.JSONDecodeError:
-        log.warning("COS 的 manifest 不是合法 JSON")
+        log.warning("腾讯云上的更新清单 manifest.json 内容损坏，解析不出来")
         return None
     if not isinstance(m, dict) or not isinstance(m.get("files"), dict):
+        log.warning("腾讯云上的更新清单 manifest.json 缺少文件表，本次不更新")
         return None
     if _manifest_version(m) != ver:
-        log.warning("COS 的 latest.json 说 v%s，manifest 却是 v%s，不信它", ver, _manifest_version(m))
+        log.warning("腾讯云上的 latest.json 说 v%s，清单里却是 v%s，不信它", ver, _manifest_version(m))
         return None
     return m, ver
 
 
 def _cos_bundle(cos, ver: int, files: dict, wanted: list[str]) -> dict[str, bytes] | None:
-    """Every wanted file out of one bundle.zip on COS, each verified against the
-    manifest. None when the bundle is missing or any wanted file is wrong."""
+    """Every wanted file out of one bundle.zip on COS, each verified against the manifest."""
     data = _cos_get(cos, f"{ver}/{COS_BUNDLE}", timeout=60)
     if data is None:
         return None
@@ -153,102 +123,18 @@ def _cos_bundle(cos, ver: int, files: dict, wanted: list[str]) -> dict[str, byte
             names = set(z.namelist())
             for rel in wanted:
                 if rel not in names:
-                    log.warning("COS 的 bundle 里没有 %s", rel)
+                    log.warning("腾讯云更新包里缺少文件 %s", rel)
                     return None
                 body = z.read(rel)
                 if not _matches(body, files[rel]):
-                    log.warning("COS 的 bundle 里 %s 哈希不对", rel)
+                    log.warning("腾讯云更新包里 %s 校验哈希不对", rel)
                     return None
                 out[rel] = body
     except (zipfile.BadZipFile, KeyError, OSError) as exc:
-        log.warning("COS 的 bundle 读不了: %s", exc)
+        log.debug("腾讯云更新包 bundle.zip 读不了: %s", exc)
+        log.warning("腾讯云更新压缩包读不了", exc_info=True)
         return None
     return out
-
-
-def _get_once(url: str, timeout: int = 20) -> bytes | None:
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "ark-relay"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.read()
-    except (urllib.error.URLError, OSError, ValueError,
-            http.client.HTTPException) as exc:
-        # HTTPException (e.g. IncompleteRead out of resp.read()) is not an OSError.
-        log.warning("取不到 %s: %s", url, exc)
-        return None
-
-
-def _alternates(url: str) -> list[str]:
-    """The doors to one raw.githubusercontent URL: the three jsDelivr mirrors of the
-    same repo path, then the URL itself. Any other URL is its only door.
-
-    Every fetched file is checked against the manifest, so a stale CDN copy can only
-    mean "no update yet". inbox.py has its own copy of this function.
-    """
-    prefix = "https://raw.githubusercontent.com/"
-    if not url.startswith(prefix):
-        return [url]
-    parts = url[len(prefix):].split("/", 3)
-    if len(parts) < 4:
-        return [url]
-    owner, repo, branch, path = parts
-    ref = f"gh/{owner}/{repo}@{branch}/{path}"
-    return [
-        f"https://fastly.jsdelivr.net/{ref}",
-        f"https://cdn.jsdelivr.net/{ref}",
-        f"https://gcore.jsdelivr.net/{ref}",
-        url,
-    ]
-
-
-# Netloc of the door that answered most recently; tried first from then on, so the
-# files after the first do not each wait out a timeout on a dead door.
-_last_good = ""
-
-
-def _netloc(url: str) -> str:
-    """Host part of an http(s) URL; the URL itself when it has no host. Never raises."""
-    parts = url.split("/")
-    return parts[2] if len(parts) > 2 else url
-
-
-def _remaining(deadline: float | None) -> float:
-    """Seconds left before the budget runs out; unlimited when there is none."""
-    return 1e9 if deadline is None else deadline - time.monotonic()
-
-
-def _get_with_retry(url: str, attempts: int = 3, timeout: int = 20,
-                    expect_sha: str = "", deadline: float | None = None) -> bytes | None:
-    """Fetch `url` through every door, up to `attempts` passes, within `deadline`.
-
-    With `expect_sha`, a body that does not match is a stale copy and the next door
-    is tried. Returns the first matching body, or None.
-    """
-    global _last_good  # noqa: PLW0603
-    urls = _alternates(url)
-    urls.sort(key=lambda u: _netloc(u) != _last_good)  # stable: keeps order
-    for i in range(attempts):
-        for u in urls:
-            left = _remaining(deadline)
-            if left <= 1:
-                log.warning("更新时间预算用尽，放弃取 %s", url.rsplit("/", 1)[-1])
-                return None
-            per = min(timeout, left)
-            if "raw.githubusercontent.com" in u:
-                per = min(per, RAW_TIMEOUT)
-            if (data := _get_once(u, int(max(2, per)))) is None:
-                continue
-            if expect_sha and not _matches(data, expect_sha):
-                log.warning("%s 给的内容和清单对不上（缓存里是旧副本），换下一扇门", _netloc(u))
-                continue
-            _last_good = _netloc(u)
-            return data
-        if i + 1 < attempts:
-            nap = min(3 * (i + 1), max(0.0, _remaining(deadline) - 1))
-            if nap <= 0:
-                return None
-            time.sleep(nap)
-    return None
 
 
 def _sha1(data: bytes) -> str:
@@ -256,9 +142,7 @@ def _sha1(data: bytes) -> str:
 
 
 def _matches(data: bytes, want) -> bool:
-    """Does `data` hash to `want`? The algorithm follows the digest's length:
-    64 hex digits is SHA-256 (the manifest's `sha256` map), 40 is SHA-1 (`files`).
-    Anything else matches nothing."""
+    """Does `data` hash to `want`? 64 hex = SHA-256, 40 hex = SHA-1."""
     if not isinstance(want, str):
         return False
     if len(want) == 64:
@@ -272,10 +156,7 @@ _HEX = re.compile(r"[0-9a-f]+")
 
 
 def _expected_hashes(manifest: dict) -> "dict | None":
-    """The hash each file is checked against: the `sha256` map when the manifest
-    has one, `files` (SHA-1) when it has none. None when the `sha256` map is there
-    but does not cover exactly the files listed, or holds anything but SHA-256
-    digests: a manifest that disagrees with itself is not used."""
+    """The hash each file is checked against: `sha256` when present, else `files` (SHA-1)."""
     files = manifest["files"]
     s256 = manifest.get("sha256")
     if s256 is None:
@@ -311,31 +192,58 @@ def _safe_target(root: Path, rel: str) -> Path | None:
 
 
 # ------------------------------------------------------------------ on-disk notes
-# state.json versions.code / versions.announced; state/update-failed.json (a round
-# that did not land, reported and cleared at the next boot); state/update-announce.json
-# (a round that landed, announced by the process that boots on the new code).
 
-def _stored_version(root: Path, key: str) -> int:
-    """state.json versions.<key> as a number; 0 when missing or not a number."""
+def _stored_version(root: Path, key: str, *, strict: bool = False) -> int:
+    """state versions.<key> as int; strict=True propagates StateCorruptError/OSError."""
     from ark_relay.core.statestore import StateStore  # noqa: PLC0415
     try:
-        return int(str(StateStore(root / "state").get("versions", key) or 0).strip() or 0)
+        raw = StateStore(root / "state").get("versions", key)
+    except (StateCorruptError, OSError):
+        if strict:
+            raise
+        log.debug("读取状态库版本号 versions.%s 失败", key)
+        log.warning("读取状态库里的版本号失败", exc_info=True)
+        return 0
+    try:
+        return int(str(raw or 0).strip() or 0)
     except (TypeError, ValueError):
+        log.debug("状态库版本号 versions.%s 格式不对（%r）", key, raw)
+        log.warning("状态库里的版本号格式不对，暂按 0 处理")
         return 0
 
 
 def _applied_version(root: Path) -> int:
-    """The code version this machine is running (state.json versions.code)."""
+    """The code version this machine is running (state versions.code)."""
     return _stored_version(root, "code")
 
 
 def _rollback_floor(root: Path) -> int:
-    """The version a rollback moved away from (pkg_layout.PIN_FILE in the state folder),
-    0 when there is none - also off the packaged layout, where nothing writes it."""
+    """The version a rollback moved away from (`state/rolled-back-from.txt`).
+
+    Returns 0 when the file does not exist; returns `_ROLLBACK_FLOOR_CORRUPT` (-1)
+    and logs ERROR when the file exists but cannot be read or parsed, so `check()`
+    blocks auto-update instead of reinstalling a rolled-back bad version.
+    """
+    path = root / "state" / "rolled-back-from.txt"
     try:
-        return int((root / "state" / "rolled-back-from.txt").read_text(encoding="ascii").strip() or 0)
-    except (OSError, ValueError):
+        raw = path.read_text(encoding="ascii").strip()
+    except FileNotFoundError:
         return 0
+    except OSError:
+        log.debug("回滚版本防线文件 %s 读不出来", path.name)
+        log.error("回滚版本防线文件读不出来，暂停自动更新以免重新装回已回滚的坏版本", exc_info=True)
+        return _ROLLBACK_FLOOR_CORRUPT
+    if not raw:
+        return 0
+    try:
+        val = int(raw)
+        if val < 0:
+            raise ValueError("negative version")
+        return val
+    except ValueError:
+        log.debug("回滚版本防线文件 %s 内容损坏（%r）", path.name, raw[:40])
+        log.error("回滚版本防线文件内容损坏，暂停自动更新以免重新装回已回滚的坏版本")
+        return _ROLLBACK_FLOOR_CORRUPT
 
 
 def _announced_version(root: Path) -> int:
@@ -343,19 +251,28 @@ def _announced_version(root: Path) -> int:
 
 
 def _take_note(path: Path) -> dict | None:
-    """The JSON object in `path`, once: the file is removed whether or not it parses
-    (a torn write would otherwise fail to parse at every boot)."""
+    """Read a one-shot JSON note. Corrupt or non-dict files are quarantined to `.bad`
+    with a WARNING instead of being silently deleted."""
     if not path.exists():
         return None
     try:
         note = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        note = None
+        log.debug("读取更新记录文件 %s 失败或内容损坏", path.name)
+        log.warning("读取更新记录文件失败或内容损坏，已隔离保留以便排查", exc_info=True)
+        quarantine_corrupt_file(path)
+        return None
+    if not isinstance(note, dict):
+        log.debug("更新记录文件 %s 顶层不是对象", path.name)
+        log.warning("更新记录文件格式不对，已隔离保留以便排查")
+        quarantine_corrupt_file(path)
+        return None
     try:
         path.unlink(missing_ok=True)
     except OSError:
-        log.warning("删不掉状态记录 %s，下次启动可能再读一次", path.name, exc_info=True)
-    return note if isinstance(note, dict) else None
+        log.debug("删不掉状态记录 %s", path.name)
+        log.warning("删不掉更新状态记录，下次启动会再读一次", exc_info=True)
+    return note
 
 
 def _failure_path(root: Path) -> Path:
@@ -396,14 +313,7 @@ def take_announcement(root: Path) -> dict | None:
 
 
 def pending_announcement(root: Path) -> dict | None:
-    """What to tell the user about a code update, or None if nothing new.
-
-    Two sources, in order:
-    1. the note written by the round that applied the update (it carries the file list);
-    2. the applied version compared with the last version announced. A machine that
-       has announced nothing yet counts as having something to announce (a first boot
-       of this code, or a fresh install).
-    """
+    """What to tell the user about a code update, or None if nothing new."""
     note = take_announcement(root)
     current = _applied_version(root)
     announced = _announced_version(root)
@@ -421,8 +331,7 @@ def _remember_announced(root: Path, version: int) -> None:
     from ark_relay.core.statestore import StateStore  # noqa: PLC0415
     try:
         StateStore(root / "state").set("versions", "announced", str(version))
-    except OSError:
-        # Worst case the same update is announced twice.
+    except (StateCorruptError, OSError):
         log.warning("记不住已通知的版本号，可能重复推送一次", exc_info=True)
 
 
@@ -431,7 +340,6 @@ def _record_announcement(root: Path, note: dict) -> None:
         _atomic_write(_announce_path(root),
                       json.dumps(note, ensure_ascii=False).encode("utf-8"))
     except OSError:
-        # The update has landed either way; only its announcement is lost.
         log.warning("记不下更新通知，本次更新不会有推送", exc_info=True)
 
 
@@ -439,51 +347,12 @@ def _remember_version(root: Path, version: int) -> None:
     from ark_relay.core.statestore import StateStore  # noqa: PLC0415
     try:
         StateStore(root / "state").set("versions", "code", str(version))
-    except OSError:
+    except (StateCorruptError, OSError):
         log.warning("记不住代码版本号，下次可能重复检查", exc_info=True)
 
 
-def _best_manifest(base: str, deadline: float | None = None) -> dict | None:
-    """Fetch the manifest from every door and keep the highest version.
-
-    The manifest itself cannot be verified, and a CDN door may serve the previous
-    one; versions only go up, so the highest is the newest. When no manifest has a
-    version, the first one fetched is used.
-    """
-    best: dict | None = None
-    best_ver = -1
-    fallback: dict | None = None
-    for url in _alternates(base + MANIFEST):
-        left = _remaining(deadline)
-        if left <= 1:
-            log.warning("取 manifest 时预算已用尽，用手头最好的一份")
-            break
-        per = min(20.0, left)
-        if "raw.githubusercontent.com" in url:
-            per = min(max(per, float(RAW_TIMEOUT)), left)
-        if (data := _get_once(url, int(max(2, per)))) is None:
-            continue
-        try:
-            m = json.loads(data)
-        except json.JSONDecodeError:
-            log.warning("%s 给的 manifest 不是合法 JSON", _netloc(url))
-            continue
-        if not isinstance(m, dict) or not isinstance(m.get("files"), dict):
-            continue
-        if fallback is None:
-            fallback = m
-        ver = _manifest_version(m)
-        if ver > best_ver:
-            best, best_ver = m, ver
-    if best is not None and best_ver > 0:
-        log.debug("选用 v%s 的 manifest", best_ver)
-        return best
-    return fallback
-
-
 def _manifest_version(manifest: dict) -> int:
-    """The version the manifest claims; no such field, or a non-number, is 0.
-    _is_downgrade compares that 0 like any other version."""
+    """The version the manifest claims; no such field, or a non-number, is 0."""
     try:
         return int(manifest.get("version") or 0)
     except (TypeError, ValueError):
@@ -491,19 +360,11 @@ def _manifest_version(manifest: dict) -> int:
 
 
 def _is_downgrade(remote_ver: int, local_ver: int) -> bool:
-    """Whether the manifest just fetched is older than the version already applied here.
-
-    A CDN can serve a whole previous release (old manifest and old files with
-    matching hashes). Once this machine has applied a versioned manifest, anything
-    older is refused - including an unversioned manifest (remote_ver 0), which is
-    why the test is not `remote_ver and local_ver and ...`.
-    """
+    """Whether the manifest just fetched is older than the version already applied here."""
     return bool(local_ver and remote_ver < local_ver)
 
 
 _NEW_FILE_SUFFIXES = (".py", ".md", ".txt", ".json")
-# Where _write_staged lands a round before swapping it in. Under root, so the
-# swap is a rename on the same volume; make-manifest.py never lists it.
 STAGING_DIR = ".selfupdate-staging"
 
 
@@ -512,8 +373,7 @@ def _may_create(rel: str) -> bool:
 
 
 def _wanted_files(root: Path, files: dict) -> list[str]:
-    """The files this round intends to change, worked out before any download, so a
-    failure report can list what did not land."""
+    """The files this round intends to change, worked out before any download."""
     wanted: list[str] = []
     for rel, want in sorted(files.items()):
         target = _safe_target(root, rel)
@@ -528,115 +388,58 @@ def _wanted_files(root: Path, files: dict) -> list[str]:
     return wanted
 
 
-_REF_OK = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
-_RAW_PREFIX = "https://raw.githubusercontent.com/"
+def _stage_files(root: Path, files: dict, remote_ver: int, local_ver: int,
+                 cos) -> tuple[list[tuple[str, Path, bytes]] | None, list[str]]:
+    """Compute changed files in a single hash pass, download and verify them from COS bundle.
 
-
-def _pinned_base(base: str, manifest: dict) -> str:
-    """The base URL to fetch this manifest's files from: its own git tag, not the branch.
-
-    make-manifest.py writes `ref` (`relay-<version>`) into every manifest and
-    deploy-relay.sh pushes a tag of that name on the same commit. A tag never moves,
-    so every door serves the right bytes for it; jsDelivr caches a branch for up to
-    12 hours.
-
-    A manifest without `ref`, or with one that is not a plain tag name, keeps the
-    branch (the manifest is network data, so `ref` is checked before it goes into a URL).
-    """
-    ref = manifest.get("ref")
-    if not isinstance(ref, str) or not _REF_OK.fullmatch(ref):
-        return base
-    if not base.startswith(_RAW_PREFIX):
-        return base
-    parts = base[len(_RAW_PREFIX):].split("/", 3)
-    if len(parts) < 4:
-        return base
-    owner, repo, _branch, path = parts
-    return f"{_RAW_PREFIX}{owner}/{repo}/{ref}/{path}"
-
-
-def _stage_files(root: Path, base: str, files: dict, deadline: float | None,
-                 remote_ver: int, local_ver: int,
-                 wanted: list[str], cos=None) -> list[tuple[str, Path, bytes]] | None:
-    """Download and verify every file that needs changing; write nothing; return the batch.
-
-    When any file cannot be fetched with the right content, the failure is recorded
-    and None returned: the round is abandoned as a whole.
-
-    Doors: the COS bundle (one request for everything), then - only with the GitHub
-    fallback on - the GitHub doors file by file, PARALLEL_FETCHES at a time.
+    Returns `(staged_batch_or_None, wanted_list)`.
     """
     plan: list[tuple[str, Path]] = []
+    wanted: list[str] = []
     for rel, want in sorted(files.items()):
         target = _safe_target(root, rel)
         if target is None:
-            log.warning("manifest 里的路径越界，已忽略: %s", rel)
+            log.warning("更新清单里的路径越界，已忽略: %s", rel)
             continue
         if not target.exists() and not _may_create(rel):
             log.warning("清单里有本机没有的新文件 %s，不是源码文件，整轮更新放弃"
-                        "（这种文件只能由我们这边部署一次送上来）", rel)
+                        "（这种文件只能由部署脚本送上来）", rel)
             _record_failure(root, f"{rel}：清单里的新文件不是源码文件，自更新不创建它。"
-                            "已交给我们这边在电脑上跑一次部署脚本补上",
-                            remote_ver, local_ver, wanted)
-            return None
+                            "请跑一次部署脚本补上",
+                            remote_ver, local_ver, wanted + [rel])
+            return None, wanted + [rel]
         if target.exists() and _matches(target.read_bytes(), want):
             continue
         if not target.exists():
             log.info("清单里的新文件 %s 本机没有，这轮一起创建", rel)
         plan.append((rel, target))
+        wanted.append(rel)
     if not plan:
-        return []
+        return [], []
 
     bodies: dict[str, bytes] = {}
     if cos is not None and remote_ver:
-        got = _cos_bundle(cos, remote_ver, files, [rel for rel, _ in plan])
+        got = _cos_bundle(cos, remote_ver, files, wanted)
         if got is not None:
-            log.info("从 COS 的 bundle 里取到 %d 个文件", len(got))
+            log.info("从腾讯云更新包里取到 %d 个文件", len(got))
             bodies = got
 
     missing = [rel for rel, _ in plan if rel not in bodies]
-    if missing and not github_fallback():
-        log.warning("COS 的更新包里拿不到 %d 个文件（例如 %s），备用线路已关，本次不更新",
-                    len(missing), missing[0])
-        _record_failure(root, "腾讯云桶上的更新包拿不到或校验不对（原因见日志），备用线路已关，"
-                        "本次不更新；下次开机会再试", remote_ver, local_ver, wanted)
-        return None
     if missing:
-        def fetch(rel: str) -> tuple[str, bytes | None]:
-            return rel, _get_with_retry(base + rel, expect_sha=files[rel], deadline=deadline)
-        with ThreadPoolExecutor(max_workers=min(PARALLEL_FETCHES, len(missing))) as pool:
-            for rel, data in pool.map(fetch, missing):
-                if data is None:
-                    log.warning("%s 所有门都拿不到正确内容，本次更新整体放弃（已下 %d 个"
-                                "文件都不落盘，下次启动重来）", rel, len(bodies))
-                    _record_failure(root, f"{rel}：几条下载线路都没拿到新代码（线路上还是旧内容，"
-                                    "或最慢那条来不及走完）",
-                                    remote_ver, local_ver, wanted)
-                    return None
-                bodies[rel] = data
-    return [(rel, target, bodies[rel]) for rel, target in plan]
+        log.warning("腾讯云更新包里拿不到 %d 个文件（例如 %s），本次不更新",
+                    len(missing), missing[0])
+        _record_failure(root, "腾讯云桶上的更新包拿不到或校验不对（原因见日志），"
+                        "本次不更新；下次开机会再试", remote_ver, local_ver, wanted)
+        return None, wanted
+    return [(rel, target, bodies[rel]) for rel, target in plan], wanted
 
 
-# Inside STAGING_DIR: where _write_staged parks what the manifest no longer lists,
-# until the round is known to have landed (so a failed round can put it all back).
 PRUNED_DIR = ".pruned"
-# Only the package is pruned: next to it sit the state link, the logs and the
-# files a deploy places by hand, none of which a manifest lists.
 PRUNE_ROOT = "ark_relay"
 
 
 def _unlisted(root: Path, listed) -> list[str]:
-    """What sits under PRUNE_ROOT that the manifest does not list, as paths relative
-    to root, topmost first; a directory holding no listed file is one entry ending
-    in "/" (its __pycache__ goes with it).
-
-    A package that became a module (features/phone/__init__.py -> features/phone.py)
-    leaves its directory behind in a tree that is only ever written into, and Python
-    imports the directory before the .py beside it: the old code would keep running.
-
-    __pycache__ and *.pyc in directories that stay are left alone, links are never
-    entered, and a manifest that lists nothing under PRUNE_ROOT prunes nothing.
-    """
+    """What sits under PRUNE_ROOT that the manifest does not list, topmost first."""
     keep = {rel for rel in listed if rel.startswith(PRUNE_ROOT + "/")}
     top = root / PRUNE_ROOT
     if not keep or not top.is_dir():
@@ -666,27 +469,42 @@ def _park(src: Path, dst: Path) -> None:
     os.replace(src, dst)
 
 
+def _has_preserved_pruned(stage: Path) -> bool:
+    pruned = stage / PRUNED_DIR
+    if not pruned.is_dir():
+        return False
+    try:
+        return any(pruned.iterdir())
+    except OSError:
+        return True
+
+
+def _clean_stage(stage: Path) -> None:
+    if not stage.exists():
+        return
+    try:
+        shutil.rmtree(stage)
+    except OSError:
+        log.debug("清理自更新暂存目录 %s 失败", stage.name)
+        log.warning("清理自更新暂存目录失败", exc_info=True)
+
+
 def _write_staged(root: Path, staged: list[tuple[str, Path, bytes]],
                   remote_ver: int, local_ver: int, wanted: list[str],
                   listed=None) -> "list[str] | None":
     """Put the staged content in place, all of it or none; what changed, or None.
 
-    Four steps, each of which leaves the originals in place when it fails:
-    1. every new file is written to STAGING_DIR and read back; every original is
-       read into memory;
-    2. the staged files are swapped in one by one (a rename on the same volume);
-    3. with `listed` (the manifest's paths), what it no longer lists under PRUNE_ROOT
-       (_unlisted) is moved into STAGING_DIR/PRUNED_DIR, also a rename, and is only
-       deleted with the staging directory once everything went through;
-    4. if a swap or a move fails, what was moved out is moved back, the files already
-       swapped get their original bytes back and files that did not exist before are
-       removed.
-    A failure here is a disk or permission fault, recorded as such.
-
-    Returns the files that landed followed by what was pruned.
+    Refuses to overwrite if `STAGING_DIR/.pruned` holds preserved rollback backup
+    from an earlier incomplete rollback.
     """
     stage = root / STAGING_DIR
-    shutil.rmtree(stage, ignore_errors=True)       # a round killed mid-way leaves one
+    if _has_preserved_pruned(stage):
+        log.error("暂存区 %s/%s 里还留着上次未恢复的旧文件备份，拒绝清空覆盖，暂停自动更新",
+                  STAGING_DIR, PRUNED_DIR)
+        _record_failure(root, "上次更新回滚时有旧文件备份留在暂存区未恢复，已暂停本次自动更新以防丢备份",
+                        remote_ver, local_ver, wanted)
+        return None
+    _clean_stage(stage)
     originals: list["bytes | None"] = []
     try:
         for rel, target, data in staged:
@@ -698,7 +516,7 @@ def _write_staged(root: Path, staged: list[tuple[str, Path, bytes]],
             originals.append(target.read_bytes() if target.exists() else None)
     except OSError:
         log.exception("暂存这一轮的新文件失败，原文件一个都没动，本次不更新")
-        shutil.rmtree(stage, ignore_errors=True)
+        _clean_stage(stage)
         _record_failure(root, "写入新代码失败（磁盘或权限），原文件一个都没动，本次不更新；下次开机会再试",
                         remote_ver, local_ver, wanted)
         return None
@@ -706,11 +524,17 @@ def _write_staged(root: Path, staged: list[tuple[str, Path, bytes]],
     done = 0
     doomed = _unlisted(root, listed) if listed else []
     parked: list[str] = []
+    created_dirs: list[Path] = []
     try:
         for rel, target, _data in staged:
-            # A new module may sit in a new package directory; the path itself
-            # was confined to root by _safe_target when it was staged.
+            # 记录本轮新建的父目录，回滚时可一并清净空目录
+            cur = target.parent
+            missing_chain: list[Path] = []
+            while cur != root and not cur.exists():
+                missing_chain.append(cur)
+                cur = cur.parent
             target.parent.mkdir(parents=True, exist_ok=True)
+            created_dirs.extend(missing_chain)
             _swap_in(stage / rel, target)
             done += 1
         for rel in doomed:
@@ -744,31 +568,32 @@ def _write_staged(root: Path, staged: list[tuple[str, Path, bytes]],
             except OSError:
                 log.exception("把 %s 改回原样也失败了", back_rel)
                 put_back.append(back_rel)
+        for new_dir in sorted(set(created_dirs), key=lambda p: len(p.parts), reverse=True):
+            try:
+                new_dir.rmdir()
+            except OSError:
+                pass
         if not any(r in parked for r in put_back):
-            shutil.rmtree(stage, ignore_errors=True)    # else it still holds what could not go back
+            _clean_stage(stage)    # else it still holds what could not go back
         _record_failure(root, (f"{what}（磁盘或权限，或文件被占用），"
                                + (f"{'、'.join(put_back)} 没能改回原样，机器上新旧代码混着"
                                   if put_back else "已换上的都改回了原样")
                                + "，本次不更新；下次开机会再试"),
                         remote_ver, local_ver, wanted)
         return None
-    shutil.rmtree(stage, ignore_errors=True)
+    _clean_stage(stage)
     if parked:
         log.info("清单里已经没有的旧文件清掉 %d 处: %s", len(parked), "、".join(parked))
     return [rel for rel, _target, _data in staged] + parked
 
 
 def _clear_pycache(root: Path) -> None:
-    """Remove compiled bytecode under `root` so the restart cannot run stale .pyc files.
-
-    A locked or unreadable .pyc is skipped rather than aborting a round whose new
-    files have already landed (on Windows an antivirus scan or the running process
-    can hold a .pyc open briefly)."""
+    """Remove compiled bytecode under `root` so the restart cannot run stale .pyc files."""
     skipped: list[str] = []
     try:
         caches = list(root.rglob("__pycache__"))
     except OSError:
-        log.info("扫描旧编译缓存目录时出错，跳过清理", exc_info=True)
+        log.warning("扫描旧编译残留目录失败，跳过清理", exc_info=True)
         return
     for cache in caches:
         try:
@@ -787,53 +612,48 @@ def _clear_pycache(root: Path) -> None:
 
 def check(root: Path, base_url: str = "",
           budget_s: float = BUDGET_SECONDS) -> list[str]:
-    """Fetch and apply any changed files. Returns the manifest paths that landed, then
-    what was removed because the manifest no longer lists it (_unlisted).
+    """Fetch and apply any changed files from Tencent COS only.
 
-    `budget_s` is the wall-clock budget for the whole round (0: none); when it runs
-    out the round gives up rather than hold up the queue.
+    `base_url` and `budget_s` are kept for signature compatibility; overseas
+    GitHub/jsDelivr fallback is permanently removed.
     """
-    base = (base_url or DEFAULT_BASE).rstrip("/") + "/"
-    deadline = time.monotonic() + budget_s if budget_s else None
-    # A rolled-back relay records the version it runs (pkg_layout.record_running_version);
-    # the version it rolled away from is the floor here, so that one is not "new".
-    local_ver = max(_applied_version(root), _rollback_floor(root))
+    del base_url, budget_s
+    floor = _rollback_floor(root)
+    if floor == _ROLLBACK_FLOOR_CORRUPT:
+        _record_failure(root, "回滚版本防线文件损坏或读不出来，已暂停自动更新以免装回坏版本",
+                        0, 0, [])
+        return []
+    try:
+        applied = _stored_version(root, "code", strict=True)
+    except (StateCorruptError, OSError):
+        log.error("状态库读不出当前代码版本号，暂停本次自动更新以免误判版本", exc_info=True)
+        _record_failure(root, "状态库读不出当前代码版本号，已暂停本次自动更新", 0, floor, [])
+        return []
+    local_ver = max(applied, floor)
+
     cos = None
-    manifest = None
-    fallback = github_fallback()
     try:
         cos = _cos()
-    except Exception:  # a broken COS client must not stop the GitHub path
-        log.warning("COS 客户端建不起来", exc_info=True)
-    if cos is None and not fallback:
-        # No door at all: a WARNING, since from outside "no update" looks like
-        # "up to date".
-        log.warning("自更新没有线路：COS 没配置（或建不起来），GitHub 备用线路已关")
-        _record_failure(root, "腾讯云桶没配置好，备用线路又是关着的，这次没法更新",
-                        0, local_ver, [])
+    except Exception:
+        log.warning("腾讯云存储客户端建不起来", exc_info=True)
+    if cos is None:
+        log.warning("自更新没有可用线路：腾讯云存储没配置好，本次不更新")
+        _record_failure(root, "腾讯云桶没配置好，这次没法更新", 0, local_ver, [])
         return []
-    if cos is not None:
-        found = _cos_manifest(cos, local_ver)
-        if found is not None:
-            manifest, cos_ver = found
-            if manifest is None:
-                log.info("COS 上最新一次部署是 v%s，本机 v%s，已是最新，不再问 GitHub",
-                         cos_ver, local_ver)
-                _clear_failure(root)    # up to date means nothing is outstanding
-                return []
-            log.info("COS 上有新版 v%s（本机 v%s）", cos_ver, local_ver)
-    if manifest is None:
-        if not fallback:
-            log.warning("COS 上拿不到最新一次部署，备用线路已关，本次不更新，下次开机再试")
-            _record_failure(root, "腾讯云桶上拿不到这次部署的清单（原因见日志），备用线路已关，"
-                            "本次不更新；下次开机会再试", 0, local_ver, [])
-            return []
-        # The manifest is GitHub's: its bundle is not on COS under that version
-        # (or COS is what just failed), so the files come from GitHub too.
-        cos = None
-        manifest = _best_manifest(base, deadline)
-    if manifest is None:
+
+    found = _cos_manifest(cos, local_ver)
+    if found is None:
+        log.warning("腾讯云上拿不到最新一次部署清单，本次不更新，下次开机再试")
+        _record_failure(root, "腾讯云桶上拿不到这次部署的清单（原因见日志），"
+                        "本次不更新；下次开机会再试", 0, local_ver, [])
         return []
+    manifest, cos_ver = found
+    if manifest is None:
+        log.info("腾讯云上最新一次部署是 v%s，本机 v%s，已是最新", cos_ver, local_ver)
+        _clear_failure(root)    # up to date means nothing is outstanding
+        return []
+    log.info("腾讯云上有新版 v%s（本机 v%s）", cos_ver, local_ver)
+
     remote_ver = _manifest_version(manifest)
     files = _expected_hashes(manifest)
     if files is None:
@@ -842,35 +662,26 @@ def check(root: Path, base_url: str = "",
         return []
 
     if _is_downgrade(remote_ver, local_ver):
-        log.warning("拿到的清单更旧（v%s < 本机 v%s，0 表示没有版本号），"
-                    "多半是缓存未刷新，本次不更新", remote_ver, local_ver)
+        log.warning("拿到的清单更旧（v%s < 本机 v%s，0 表示没有版本号），本次不更新",
+                    remote_ver, local_ver)
         return []
 
-    wanted = _wanted_files(root, files)
-    if not wanted:
-        _clear_failure(root)        # nothing to do means nothing is outstanding
-
-    staged = _stage_files(root, _pinned_base(base, manifest), files, deadline,
-                          remote_ver, local_ver, wanted, cos)
+    staged, wanted = _stage_files(root, files, remote_ver, local_ver, cos)
     if staged is None:
         return []
 
     updated = _write_staged(root, staged, remote_ver, local_ver, wanted, listed=set(files))
     if updated is None:
-        # Nothing landed (the originals are back in place) and the failure is
-        # recorded; none of the success bookkeeping below may run.
         return []
 
     if updated:
-        # Remove compiled bytecode so the restart cannot run stale .pyc files.
         _clear_pycache(root)
         log.info("代码已更新 %d 个文件: %s", len(updated), "、".join(updated))
-    # Reached only when the whole manifest is in place (including when nothing
-    # needed changing), so the version is recorded; a failed round returned above.
     if remote_ver:
         _remember_version(root, remote_ver)
+    # 仅在整轮下载、替换与清理全部完成后才清除旧失败记录
+    _clear_failure(root)
     if updated:
-        _clear_failure(root)        # this round landed; the old complaint is stale
         _record_announcement(root, {
             "version": remote_ver, "previous": local_ver, "files": updated,
             "at": datetime.now(tz=SERVER_TZ).isoformat(),

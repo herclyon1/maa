@@ -6,7 +6,7 @@
 # 超时（raw + jsDelivr），所以"推 GitHub 等它自己更新"当晚根本不成立。
 # 手动部署必须自带验证，否则"我以为部署了"比没部署更危险。
 #
-#   ARK_HOST=100.65.39.119 scripts/mac/deploy-relay.sh
+#   scripts/mac/deploy-relay.sh            # 游戏机地址只从 lib/host_env.sh 取（ARK_HOST 可临时改）
 #   scripts/mac/deploy-relay.sh --dry-run   # local gates 0-0.75 only (targeted tests by default; add --full for all 39 files)
 #   scripts/mac/deploy-relay.sh --full      # include full test suite, deadcode, 0.6 branch scan & 5.75 E2 wait
 #
@@ -49,7 +49,20 @@ if [ "$DRY_RUN" = 0 ]; then
 fi
 
 # A dry run stops before step 1, the first step that reaches the machine, so it needs no host.
-if [ "$DRY_RUN" = 1 ]; then HOST="${ARK_HOST:-dry-run}"; else HOST="${ARK_HOST:-100.65.39.119}"; fi
+# Every other run takes the machine's address from lib/host_env.sh, the one place it is
+# written; without that file the deploy stops instead of guessing an address.
+if [ "$DRY_RUN" = 1 ]; then
+  HOST="${ARK_HOST:-dry-run}"
+else
+  ARK_HOST_ENV_LIB="$(dirname "${BASH_SOURCE[0]}")/lib/host_env.sh"
+  if [ ! -f "$ARK_HOST_ENV_LIB" ]; then
+    echo "  ✋ 找不到 ${ARK_HOST_ENV_LIB}（游戏机地址的唯一出处），部署取消" >&2
+    exit 1
+  fi
+  # shellcheck source=lib/host_env.sh
+  . "$ARK_HOST_ENV_LIB"
+  HOST="$ARK_GAME_HOST"
+fi
 USER_AT="Administrator@${HOST}"
 # 跨境到乌鲁木齐，每次 ssh/scp 都要重新握手一次；这个脚本要跑四十多次，
 # 光握手就占掉大半时间。开连接复用：第一次连上之后所有后续调用走同一条
@@ -59,9 +72,6 @@ USER_AT="Administrator@${HOST}"
 # 和别的脚本、和我在命令行随手敲的 ssh 各连各的。2026-09-08 实测：不共享每次握手
 # 2.3 秒，共享之后 0.37 秒——跨境每个远程操作都要先付这笔钱，一天付几百次。
 SSH_OPTS=(-o ConnectTimeout=15)
-REMOTE_DIR='C:/ProgramData/ark-relay'
-# 游戏机现役中继无版本号滚动 Python 入口（彻底废弃 3.12.0 旧 automas\environment\python 路径）
-PY='C:\Program Files\ArkRelay\runtime\python\python.exe'
 # 两个绝对路径都要在任何 cd 之前算好。2026-08-26 我在 cd 之后才去解析
 # "$(dirname "${BASH_SOURCE[0]}")"，相对路径当场失效，取日志那步静静失败了。
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../relay" && pwd)"
@@ -228,7 +238,7 @@ if [ "$FULL_TESTS" = 1 ]; then
       | run_tests_timed "$GATED/tests.out" "$GATED/tests.wall"
     echo $? >"$GATED/tests.rc"
     printf '%s\n' tests/test_*.py | grep -c . | tr -d ' ' >"$GATED/tests.n" ) &
-  ( "$RELAY_PY" -m py_compile ark_relay/*.py ark_relay/core/*.py ark_relay/features/*.py service.py boot_stages.py run.py \
+  ( "$RELAY_PY" -m py_compile ark_relay/*.py ark_relay/core/*.py ark_relay/features/*.py ark_relay/features/phone_parts/*.py ./*.py \
         >"$GATED/cov.out" 2>&1
     echo $? >"$GATED/cov.rc" ) &
   wait
@@ -261,7 +271,7 @@ if [ "$FULL_TESTS" = 1 ]; then
 else
   # 默认只跑与本次改动直接相关的测试（串行单个执行，避免游戏在前台时并行起 8 个进程卡死或等全量 39 个）
   echo "▶ 0/5 快速定向校验（语法 · 改动相关单测，全量加 --full）"
-  if ! "$RELAY_PY" -m py_compile ark_relay/*.py ark_relay/core/*.py ark_relay/features/*.py service.py boot_stages.py run.py >"$GATED/cov.out" 2>&1; then
+  if ! "$RELAY_PY" -m py_compile ark_relay/*.py ark_relay/core/*.py ark_relay/features/*.py ark_relay/features/phone_parts/*.py ./*.py >"$GATED/cov.out" 2>&1; then
     cat "$GATED/cov.out"
     echo "  ✋ 中继代码语法不过（见上），不给部署。" >&2
     exit 8
@@ -400,7 +410,7 @@ lap
 # false-alarm classes verbatim, and the bar is exact: this version must not push
 # these lines again. Extra logs for one run: REPLAY_LOGS="a.log b.log" scripts/mac/deploy-relay.sh
 echo "▶ 0.75/5 部署前回放（outcome / errwatch 离线跑这一版，有推送就拒绝）"
-if REPLAY_OUT=$("$RELAY_PY" -m ark_relay.features.selfcheck \
+if REPLAY_OUT=$("$RELAY_PY" tests/replay_gate.py \
       tests/fixtures/okww-1006-run.log \
       tests/fixtures/relay-1006-false-alarms.log \
       ${REPLAY_LOGS:-} 2>&1); then
@@ -427,284 +437,57 @@ lap
 # lib/deploy-pkg.sh reads it too, and with `set -u` an unset WATCH_S killed the
 # installed-relay deploy right after its restart, before the watch and COS (10-11).
 WATCH_S="${WATCH_S:-120}"
-echo "▶ 2/5 机器上是哪种中继"
-# Everything below pushes into C:\ProgramData\ark-relay and restarts the Windows
-# service ark-relay. On a machine switched to the installed relay (packaging/switch.py:
-# task \ArkRelay\main + service ArkRelayWatchdog) that folder is data only - the code
-# that runs is {app}\versions\<n>\ (relay/pkg_layout.py) - and the old service is
-# disabled. Pushing there would pass the hash check and restart nothing that reads it:
-# a deploy that only looks done (08-20). So that machine takes its own steps 3-5.2
-# (scripts/mac/lib/deploy-pkg.sh: a new version folder, current.txt switched only after
-# every hash matched, the previous folder as the way back; COS still only after the
-# watch). In use = its task or its watchdog enabled:
-# `switch.py revert` disables both and leaves them registered (same test as estop.sh).
+echo "▶ 2/5 机器上的中继是否在用"
+# Only the installed relay (packaging/switch.py: task \ArkRelay\main + service
+# ArkRelayWatchdog; the code that runs is {app}\versions\<n>\) is deployed. The old Windows
+# service ark-relay was retired on 10-11 and is no longer pushed to. In use = its task or its
+# watchdog enabled. Both disabled means someone stopped it on purpose - estop.sh (its
+# watchdog-stopped.txt starts with `estop`) or `switch.py revert` - so the deploy refuses and
+# says which; it never pushes into a stopped machine. Neither registered: refused too.
 read -r -d '' LAYOUT_PS1 <<'PS1' || true
 $task = Get-ScheduledTask -TaskPath '\ArkRelay\' -TaskName 'main' -ErrorAction SilentlyContinue
 $wd = Get-Service ArkRelayWatchdog -ErrorAction SilentlyContinue
+$mark = 'C:\ProgramData\ark-relay\watchdog-stopped.txt'
 if (($task -and "$($task.State)" -ne 'Disabled') -or ($wd -and "$($wd.StartType)" -ne 'Disabled')) {
-  'LAYOUT=pkg' } else { 'LAYOUT=legacy' }
+  'LAYOUT=pkg'
+} elseif ($task -or $wd) {
+  'LAYOUT=stopped'
+  if (Test-Path -LiteralPath $mark) { 'MARK=' + [string](Get-Content -LiteralPath $mark -TotalCount 1) }
+} else { 'LAYOUT=missing' }
 PS1
-LAYOUT=$(ssh "${SSH_OPTS[@]}" "$USER_AT" \
+LAYOUT_OUT=$(ssh "${SSH_OPTS[@]}" "$USER_AT" \
   "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -NoProfile -EncodedCommand $(printf '%s' "$LAYOUT_PS1" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')" \
-  2>/dev/null | tr -d '\r' | sed -n 's/^LAYOUT=//p' | head -1 || true)
+  2>&1 | tr -d '\r') || true
+LAYOUT=$(sed -n 's/^LAYOUT=//p' <<<"$LAYOUT_OUT" | head -1)
+STOP_MARK=$(sed -n 's/^MARK=//p' <<<"$LAYOUT_OUT" | head -1)
 case "$LAYOUT" in
-  legacy) echo "    老服务 ark-relay，照常直推" ;;
   pkg) echo "    安装版中继（计划任务 \\ArkRelay\\main + 看门服务），推进新的版本文件夹" ;;
+  stopped)
+    case "$STOP_MARK" in
+      estop*) echo "  ✋ 机器在急停中（${STOP_MARK}）：中继计划任务和看门服务都被禁用，部署取消，什么都没改。先 scripts/mac/estop.sh --restore 再部署。" >&2 ;;
+      *) echo "  ✋ 机器上的中继被停用了（计划任务和看门服务都是 Disabled${STOP_MARK:+，标记：${STOP_MARK}}，多半是 switch.py revert）：部署取消，什么都没改。先把中继恢复启用再部署。" >&2 ;;
+    esac
+    exit 5 ;;
+  missing)
+    echo "  ✋ 机器上没有安装版中继（没有 \\ArkRelay\\main 也没有看门服务；老服务 ark-relay 10-11 已退役，不再直推）：部署取消，什么都没改" >&2
+    exit 5 ;;
   *)
-    echo "  ✋ 没问到机器上是哪种中继（连不上？），什么都没改" >&2
+    echo "  ✋ 没问到机器上的中继状态（连不上？），什么都没改：" >&2
+    printf '%s\n' "$LAYOUT_OUT" | tail -3 | sed 's/^/    /' >&2
     exit 5 ;;
 esac
 
 lap
-# Steps 3-5.2, and what the steps after read from them (VER, LOGB64, CHANGED, the smoke's
-# interpreter and arguments, the state dir): the installed relay's own, or the old service's.
-SMOKE_PY="\"$PY\""; SMOKE_ARGS=""
+# Steps 3-5.2 are the installed relay's own (lib/deploy-pkg.sh: a new version folder,
+# current.txt switched only after every hash matched, the previous folder as the way back,
+# the watch); they set what the steps after read (VER, CHANGED, the smoke's interpreter and
+# arguments).
 # Set by the installed relay's watchdog step (lib/deploy-pkg.sh 5.3) when the watchdog
-# service's file could not be updated; read after the smoke and COS (exit 14). Set here
-# for both layouts: under `set -u` an unset one would kill the old layout's deploy.
+# service's file could not be updated; read after the smoke and COS (exit 14).
 WATCHDOG_FAIL_WHY=""
-if [ "$LAYOUT" = pkg ]; then
-  # shellcheck source=lib/deploy-pkg.sh
-  source "$HERE/../scripts/mac/lib/deploy-pkg.sh"
-else
-# 远端算哈希：用 AUTO-MAS 自带的 python，避免 certutil 的 GBK 输出问题。
-cat > /tmp/ark-verify.py <<'PY'
-import hashlib, json, pathlib, sys
-root = pathlib.Path(r"C:\ProgramData\ark-relay")
-want = json.loads((root / "_manifest_check.json").read_text(encoding="utf-8"))["files"]
-listing = "--list" in sys.argv
-bad = []
-for rel, sha in want.items():
-    p = root / rel
-    got = hashlib.sha1(p.read_bytes()).hexdigest() if p.exists() else "MISSING"
-    if got != sha:
-        bad.append(rel if listing else f"{rel}: {got[:8]} != {sha[:8]}")
-if listing:
-    # 只报差异，退出码恒 0——这一趟是用来决定推哪些文件的，不是判决。
-    print("\n".join(bad))
-    sys.exit(0)
-print("MISMATCH " + "; ".join(bad) if bad else f"HASH-OK {len(want)}")
-sys.exit(1 if bad else 0)
-PY
-
-echo "▶ 3/5 推送 $(wc -w <<<"$FILES") 个文件"
-# One round trip for all the preparation (2026-09-18: this used to be four -
-# mkdir, check dirs, scp manifest, scp verify script, then the diff - each paying
-# the cross-border handshake and command start-up): the helper files ride in on
-# the same tar stream, and the directory creation, the check and the hash diff
-# run in one remote command.
-DIRS=$(printf '%s\n' $FILES | xargs -n1 dirname | sort -u | grep -v '^\.$' || true)
-MKDIRS=""; CHECK=""
-for d in $DIRS; do
-  win="${REMOTE_DIR//\//\\}\\${d//\//\\}"
-  MKDIRS="${MKDIRS}${MKDIRS:+ & }if not exist \"$win\" mkdir \"$win\""
-  CHECK="${CHECK}${CHECK:+ & }if not exist \"$win\" (echo MISSING $d)"
-done
-PREP="${MKDIRS:+$MKDIRS & }${CHECK:+$CHECK & }"
-if ! out=$(ssh "${SSH_OPTS[@]}" "$USER_AT" "${PREP}echo PREP-OK" 2>&1 | tr -d '\r'); then
-  echo "  ✋ 机器上建目录失败：$out" >&2
-  exit 5
-fi
-if grep -q MISSING <<<"$out"; then
-  echo "  ✋ 机器上这些目录没建起来：$(grep MISSING <<<"$out")" >&2
-  exit 5
-fi
-cp manifest.json /tmp/_manifest_check.json
-CHANGED=$( (cd /tmp && COPYFILE_DISABLE=1 tar --no-mac-metadata -czf - _manifest_check.json ark-verify.py) \
-  | ssh "${SSH_OPTS[@]}" "$USER_AT" "tar xzf - -C ${REMOTE_DIR} && move /Y ${REMOTE_DIR//\//\\}\\ark-verify.py C:\\Users\\Administrator\\ark-verify.py >nul && \"$PY\" -X utf8 C:\\Users\\Administrator\\ark-verify.py --list" 2>/dev/null | tr -d '\r')
-# >>> deploy watch: snapshot
-# The way back is made before anything is overwritten (deploy_watch.py, step 5.2):
-# the files this deploy is about to replace and the current code version go to
-# BACKUP_DIR. No way back, no deploy.
-WATCH_PY='C:\Users\Administrator\ark-deploy-watch.py'
-BACKUP_DIR='C:\ProgramData\ark-relay-deploy-prev'
-if ! scp -q "${SSH_OPTS[@]}" "$HERE/../scripts/windows/deploy_watch.py" \
-     "${USER_AT}:C:/Users/Administrator/ark-deploy-watch.py"; then
-  echo "  ✋ 退回用的脚本没送上机器——没有退路就不上线" >&2
-  exit 5
-fi
-trap 'rm -rf "$GATED"; ssh "${SSH_OPTS[@]}" "$USER_AT" "del $WATCH_PY" >/dev/null 2>&1 || true' EXIT
-SNAP=$(printf '%s\n' $CHANGED | ssh "${SSH_OPTS[@]}" "$USER_AT" \
-  "\"$PY\" -X utf8 $WATCH_PY snapshot ${REMOTE_DIR//\//\\} $BACKUP_DIR" 2>&1 | tr -d '\r' || true)
-if ! grep -q '^SNAPSHOT ' <<<"$SNAP"; then
-  echo "  ✋ 上一版没存下来——没有退路就不上线：" >&2
-  printf '%s\n' "$SNAP" | tail -5 | sed 's/^/      /' >&2
-  exit 5
-fi
-PREV_VER=$(awk '/^SNAPSHOT /{print $3}' <<<"$SNAP")
-echo "    上一版已存好（$(awk '/^SNAPSHOT /{print $2}' <<<"$SNAP") 个要被覆盖的文件，版本 ${PREV_VER}）"
-# <<< deploy watch: snapshot
-if [ -z "$CHANGED" ]; then
-  echo "    机器上的文件和本地一致，无需推送"
-else
-  echo "    需要推送 $(printf '%s\n' "$CHANGED" | grep -c .) 个（共 $(wc -w <<<"$FILES") 个）"
-  # **一条流推完，不要一个文件一次 scp。** 2026-09-08 量的：复用连接的前提下，
-  # 每个 scp 仍要 1.7 秒（跨境 190ms 往返 × 每次会话建立的那几个来回），
-  # 71 个文件推了 119 秒，占整趟部署的三分之二；同样这 71 个文件用一条
-  # tar 管道 **2 秒**。判据一个字没松：推完那道逐文件哈希核对照跑。
-  # Windows 10 起自带 bsdtar（C:\Windows\System32\tar.exe），所以两头都有 tar。
-  # COPYFILE_DISABLE + --no-mac-metadata：macOS 的 tar 默认会把扩展属性打成
-  # `._文件名` 一并塞进包里。2026-09-08 第一次用打包推送就在机器上撒了 18 个
-  # `._xxx.py`，而逐文件哈希核对**发现不了**——它只检查清单里有的文件，
-  # 多出来的东西它不看。是机器上那道冒烟（挨个 import）把它们抓出来的。
-  if ! COPYFILE_DISABLE=1 tar --no-mac-metadata -czf - $CHANGED \
-       | ssh "${SSH_OPTS[@]}" "$USER_AT" "tar xzf - -C ${REMOTE_DIR}"; then
-    echo "    ⚠️ 打包推送失败，退回一个一个推（会慢很多，顺便看看机器上 tar 还在不在）" >&2
-    for f in $CHANGED; do
-      scp -q "${SSH_OPTS[@]}" "$f" "${USER_AT}:${REMOTE_DIR}/${f}" || {
-        echo "  ✋ 推 $f 失败" >&2; exit 5; }
-    done
-  fi
-fi
-
-lap
-echo "▶ 4/5 逐文件核对哈希"
-# 清单和校验脚本在第 3 步已经送上去了，而清单是第 1 步生成的、中间不会变，
-# 所以这里**不再重送一遍**。2026-09-08 量的：跨境每次 scp 1.7 秒（即使复用连接，
-# 它也要另谈一条 SFTP 通道），这一对白送两遍就是 3.4 秒。
-ssh "${SSH_OPTS[@]}" "$USER_AT" "\"$PY\" -X utf8 C:\\Users\\Administrator\\ark-verify.py"
-ssh "${SSH_OPTS[@]}" "$USER_AT" \
-  "del C:\\Users\\Administrator\\ark-verify.py & del ${REMOTE_DIR//\//\\}\\_manifest_check.json" >/dev/null 2>&1 || true
-
-lap
-echo "▶ 4.5/5 写入代码版本号（否则自更新会拿旧清单把这次部署顶回去）"
-# 手动部署之后必须把本地 manifest 的版本号刻到机器上。不写的话，机器的
-# code-version 还停在上一次自更新的值，下次启动时某扇缓存落后的门给一份
-# 更旧（甚至没有版本号）的 manifest，自更新就会认为"机器落后了"，把刚
-# 部署好的文件覆盖回旧版——2026-08-21 就这么被静默降级过一次。
-VER=$("$MAC_PY" -c "import json;print(json.load(open('manifest.json'))['version'])")
-# 走中继自己的写入路径与游戏机最新运行环境 Python，严禁再用 3.12.0 旧路径。
-if ! ssh "${SSH_OPTS[@]}" "$USER_AT" \
-  "\"$PY\" -c \"import sys; sys.path.insert(0, r'C:\\ProgramData\\ark-relay'); from pathlib import Path; from ark_relay.core.statestore import StateStore; StateStore(Path(r'C:\\ProgramData\\ark-relay\\state')).set('versions', 'code', '$VER')\"" >/dev/null; then
-  echo "✋ 代码版本号没写进去——下次开机自更新可能把这次部署顶回旧版" >&2
-  exit 8
-fi
-echo "    code-version = $VER"
-
-lap
-echo "▶ 5/5 重启服务并确认真的起来了"
-# Wait until the service has really stopped, start it, poll until RUNNING; not up means a non-zero exit.
-# Tailing the log is not a confirmation.
-
-# 整个停—等—清—起—等，一次往返在机器上做完。
-# 原来是 stop 一次 ssh，然后每 2 秒 sc query 一次直到 STOPPED，start 再来一遍，
-# 一次部署二十来个跨境往返，光这一段 54 秒。判据一条没松：
-# 还是要真的等到 STOPPED 才启动，还是要等到 RUNNING 才算成功，
-# 起不来照样非零退出——只是等待发生在机器本地，不再是跨境轮询。
-# __pycache__ 里的旧 .pyc 会盖住新代码，必须在启动之前清掉。
-read -r -d '' RESTART_PS1 <<'PS1' || true
-$ErrorActionPreference = 'Continue'
-$svc = Get-Service ark-relay -ErrorAction SilentlyContinue
-if (-not $svc) { Write-Output 'STATE=NOTFOUND'; exit 0 }
-if ($svc.Status -ne 'Stopped') {
-  # 用 sc.exe 而不是 Stop-Service：Stop-Service **自己会阻塞等待**，
-  # 服务不响应它就一直等下去——2026-08-31 一上午四次部署各卡十分钟，
-  # 根源就在这里。sc stop 只是把停止请求投递出去，等待由下面这段自己控制。
-  & sc.exe stop ark-relay | Out-Null
-  $deadline = (Get-Date).AddSeconds(25)
-  while ((Get-Date) -lt $deadline) {
-    Start-Sleep -Milliseconds 800
-    $svc.Refresh()
-    if ($svc.Status -eq 'Stopped') { break }
-  }
-}
-$svc.Refresh()
-if ($svc.Status -ne 'Stopped') {
-  # 等不到就强杀。2026-08-31 连着三次卡在 STOP_PENDING，每次白等十分钟——
-  # 服务里有个挂在网络读上的线程，Stop-Service 等不下来。代码已经修过
-  # （读超时 + 重连补漏），这里是兜底：卡住时部署不该整个瘫掉。
-  $p = Get-CimInstance Win32_Service -Filter "Name='ark-relay'" -EA SilentlyContinue
-  if ($p -and $p.ProcessId -gt 0) {
-    Stop-Process -Id $p.ProcessId -Force -EA SilentlyContinue
-    Start-Sleep -Seconds 3
-  }
-  $svc.Refresh()
-}
-Write-Output ("STOPPED_OK=" + ($svc.Status -eq 'Stopped'))
-Remove-Item 'C:\ProgramData\ark-relay\ark_relay\__pycache__\*.pyc' `
-  -Force -ErrorAction SilentlyContinue
-# The watch (step 5.2) reads the log from this moment on.
-Write-Output ("T0=" + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
-Start-Service ark-relay -ErrorAction SilentlyContinue
-try { $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(40)) } catch {}
-$svc.Refresh()
-Write-Output ("STATE=" + $svc.Status)
-# 顺手把日志尾巴带回来，省一次跨境往返。
-# base64 是纯 ASCII，绕开「中文穿过 936 控制台」那一层——winrun 存在的
-# 理由是同一件事，只是这里已经在机器上了，不必再跑一趟。
-Start-Sleep -Seconds 3
-try {
-  $tail = Get-Content 'C:\ProgramData\ark-relay\relay.log' -Tail 6 -Encoding utf8
-  $joined = ($tail -join "`n")
-  Write-Output ("LOG=" + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($joined)))
-} catch {}
-PS1
-# 闸门要求：送到机器上的 PowerShell 一律走 base64，不许内联拼接。
-ENC=$(printf '%s' "$RESTART_PS1" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')
-restart_service() {
-  OUT=$(ssh "${SSH_OPTS[@]}" "$USER_AT" \
-    "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -NoProfile -EncodedCommand $ENC" \
-    2>/dev/null | tr -d '\r')
-  STATE=$(sed -n 's/^STATE=//p' <<<"$OUT")
-  T0=$(sed -n 's/^T0=//p' <<<"$OUT")
-}
-restart_service
-grep -q 'STOPPED_OK=True' <<<"$OUT" \
-  && echo "    停止确认：STOPPED" \
-  || echo "    停止确认：没等到 STOPPED（继续尝试启动了）"
-
-if [ "$STATE" != "Running" ]; then
-  echo "  ✋ ark-relay 没能启动（当前状态 ${STATE:-未知}）。" >&2
-  echo "     代码已经推上去了，但服务是停的——通知链路是断的，必须立刻处理：" >&2
-  echo "     ssh $USER_AT 'sc start ark-relay'" >&2
-  exit 6
-fi
-echo "    启动确认：RUNNING"
-
-# 日志尾巴已经跟着重启那次调用一起回来了（base64，绕开 936 控制台）。
-# 原来这里是 sleep 10 再跑一趟 winrun --get，光这两步就二三十秒，
-# 而这一整段的产出只是给人看六行日志。
-if LOGB64=$(sed -n 's/^LOG=//p' <<<"$OUT") && [ -n "$LOGB64" ]; then
-  printf '%s' "$LOGB64" | base64 -d 2>/dev/null | sed 's/^/    /' \
-    || echo "    （日志解码失败，不影响部署结果——服务状态上面已确认）"
-else
-  echo "    （没取到日志，不影响部署结果——服务状态上面已确认）"
-fi
-
-# >>> deploy watch: watch
-# 2026-10-10 16:27 a deploy left a relay that crashed a few seconds after every
-# start - 17 restarts in five minutes - and this script printed green, because
-# each restart came up RUNNING first. So before COS gets this version and before
-# 部署完成: two minutes of watching (deploy_watch.py). A restart, a self-check
-# that is not all green, or no 「已挂上 AUTO-MAS 进程句柄」 puts the previous
-# version back by itself and fails the deploy (exit 12; 13 when the previous
-# version does not hold either). 验收 10-10 17:3x.
-WATCH_S="${WATCH_S:-120}"
-echo "▶ 5.2/5 上线后盯到稳（不重启满 24 秒即过，最多 ${WATCH_S} 秒，开机预更新在跑就再等它跑完；不许重启、开机自检要全过、要挂上调度程序句柄）"
-WATCH_OUT=$(mktemp)
-ssh "${SSH_OPTS[@]}" "$USER_AT" \
-  "\"$PY\" -X utf8 $WATCH_PY watch C:\\ProgramData\\ark-relay\\relay.log \"$T0\" $WATCH_S deploy --root ${REMOTE_DIR//\//\\}" 2>&1 \
-  | tr -d '\r' | tee "$WATCH_OUT" | sed 's/^/    /' || true
-if ! grep -q '^WATCH_OK' "$WATCH_OUT"; then
-  echo "❌❌ 上线后没稳住：$(sed -n 's/^WATCH_FAIL //p' "$WATCH_OUT" | tail -1)"
-  echo "▶ 自动退回上一版 $PREV_VER"
-  RESTORED=$(ssh "${SSH_OPTS[@]}" "$USER_AT" \
-    "\"$PY\" -X utf8 $WATCH_PY restore ${REMOTE_DIR//\//\\} $BACKUP_DIR" 2>&1 | tr -d '\r' || true)
-  printf '%s\n' "$RESTORED" | tail -3 | sed 's/^/    /'
-  restart_service
-  echo "    退回后服务状态：${STATE:-未知}"
-  ssh "${SSH_OPTS[@]}" "$USER_AT" \
-    "\"$PY\" -X utf8 $WATCH_PY watch C:\\ProgramData\\ark-relay\\relay.log \"$T0\" 60 rollback $PREV_VER" 2>&1 \
-    | tr -d '\r' | tee "$WATCH_OUT" | sed 's/^/    /' || true
-  if grep -q '^RESTORED ' <<<"$RESTORED" && [ "$STATE" = "Running" ] && grep -q '^WATCH_OK' "$WATCH_OUT"; then
-    echo "↩️  已自动退回上一版 ${PREV_VER}，退回后 60 秒没有重启。这次部署失败，没有发到 COS。"
-    exit 12
-  fi
-  echo "❌❌❌ 退回上一版后也没稳住——中继现在可能是坏的，必须立刻有人处理。"
-  exit 13
-fi
-# <<< deploy watch: watch
-fi
+# shellcheck source=lib/deploy-pkg.sh
+source "$HERE/../scripts/mac/lib/deploy-pkg.sh"
+# <<< deploy steps 3-5.2
 # >>> smoke gate
 # The smoke runs right after the watch, **before** COS gets this version and before the
 # notes stamp: until 2026-10-13 it ran after publish-cos.py, so a version whose code did
@@ -715,31 +498,21 @@ fi
 # has dropped the staged runtime whose python.exe runtime-back runs on; python.prev stays
 # for a hand restore) and the watchdog service's file (5.3, outside the version folders).
 smoke_way_back() {
-  if [ "$LAYOUT" = pkg ]; then
-    [ "$RUNTIME_TOUCHED" = 1 ] && echo "    运行环境这次换过，不跟着退（旧的留在 runtime\\python.prev，要退得手动）"
-    echo "▶ 自动退回上一版 ${PREV}（current.txt 改回去，新文件夹留着查）"
-    BACK=$(pkg_py "$PKG_DEPLOY" back "$APP_WIN" "$PREV" || true)
-    printf '%s\n' "$BACK" | tail -2 | sed 's/^/    /'
-    if [ "$APPFILES_SWAPPED" = 1 ]; then
-      pkg_py "$PKG_DEPLOY" appfiles-back "$APP_WIN" | tail -1 | sed 's/^/    /' || true
-    fi
-    pkg_restart
-    echo "    退回后：中继 ${STATE:-未知}，current.txt $CURRENT"
-    pkg_py "$WATCH_PY" watch 'C:\ProgramData\ark-relay\relay.log' "$T0" 60 rollback "$PREV" --pkg \
-      | tee "$WATCH_OUT" | sed 's/^/    /' || true
-    [ "$CURRENT" = "$PREV" ] && [ "$STATE" = "Running" ] && grep -q '^WATCH_OK' "$WATCH_OUT"
-    return
+  local bad=""
+  [ "$RUNTIME_TOUCHED" = 1 ] && echo "    运行环境这次换过，不跟着退（旧的留在 runtime\\python.prev，要退得手动）"
+  echo "▶ 自动退回上一版 ${PREV}（current.txt 改回去，新文件夹留着查）"
+  BACK=$(pkg_py "$PKG_DEPLOY" back "$APP_WIN" "$PREV") || bad+="back 命令失败；"
+  printf '%s\n' "$BACK" | tail -2 | sed 's/^/    /'
+  if [ "$APPFILES_SWAPPED" = 1 ]; then
+    pkg_py "$PKG_DEPLOY" appfiles-back "$APP_WIN" | tail -1 | sed 's/^/    /' \
+      || { bad+="安装目录文件没放回去；"; echo "    ❌ 安装目录文件没放回去（appfiles-back 失败）" >&2; }
   fi
-  echo "▶ 自动退回上一版 $PREV_VER"
-  RESTORED=$(ssh "${SSH_OPTS[@]}" "$USER_AT" \
-    "\"$PY\" -X utf8 $WATCH_PY restore ${REMOTE_DIR//\//\\} $BACKUP_DIR" 2>&1 | tr -d '\r' || true)
-  printf '%s\n' "$RESTORED" | tail -3 | sed 's/^/    /'
-  restart_service
-  echo "    退回后服务状态：${STATE:-未知}"
-  ssh "${SSH_OPTS[@]}" "$USER_AT" \
-    "\"$PY\" -X utf8 $WATCH_PY watch C:\\ProgramData\\ark-relay\\relay.log \"$T0\" 60 rollback $PREV_VER" 2>&1 \
-    | tr -d '\r' | tee "$WATCH_OUT" | sed 's/^/    /' || true
-  grep -q '^RESTORED ' <<<"$RESTORED" && [ "$STATE" = "Running" ] && grep -q '^WATCH_OK' "$WATCH_OUT"
+  pkg_restart
+  echo "    退回后：中继 ${STATE:-未知}，current.txt $CURRENT"
+  pkg_py "$WATCH_PY" watch 'C:\ProgramData\ark-relay\relay.log' "$T0" 60 rollback "$PREV" --pkg \
+    | tee "$WATCH_OUT" | sed 's/^/    /' || true
+  [ -z "$bad" ] || echo "    ❌ 回退有几步没做成：${bad}" >&2
+  [ -z "$bad" ] && [ "$CURRENT" = "$PREV" ] && [ "$STATE" = "Running" ] && grep -q '^WATCH_OK' "$WATCH_OUT"
 }
 # 「部署完成」这四个字只能在冒烟过了之后打印（用户 2026-09-06 的死命令）。
 # 哈希对得上只证明**字节到了**，不证明**代码跑得起来**：一个坏 import、
@@ -748,15 +521,17 @@ smoke_way_back() {
 echo "▶ 5.5/5 冒烟（机器上导入全部模块、读状态表、读启动后的日志）"
 scp -q "${SSH_OPTS[@]}" "$HERE/../scripts/windows/smoke.py" \
   "${USER_AT}:C:/Users/Administrator/ark-smoke.py"
-CHANGED_CSV=$(printf '%s\n' $CHANGED | paste -sd, - 2>/dev/null || true)
-[ -z "$SMOKE_ARGS" ] && SMOKE_ARGS="--changed=$CHANGED_CSV"
+# smoke.py exits 1 when it fails: under `set -e` a bare `SMOKE=$(...)` would end the deploy right
+# here, before the way back below (Gemini B 12-05 P0-1). The exit code is kept and judged with the output.
+SMOKE_RC=0
 SMOKE=$(ssh "${SSH_OPTS[@]}" "$USER_AT" \
-  "$SMOKE_PY -X utf8 C:\\Users\\Administrator\\ark-smoke.py $SMOKE_ARGS" 2>&1 | tr -d '\r')
-ssh "${SSH_OPTS[@]}" "$USER_AT" "del C:\\Users\\Administrator\\ark-smoke.py" >/dev/null 2>&1 || true
+  "$SMOKE_PY -X utf8 C:\\Users\\Administrator\\ark-smoke.py $SMOKE_ARGS" 2>&1 | tr -d '\r') || SMOKE_RC=$?
+ssh "${SSH_OPTS[@]}" "$USER_AT" "del C:\\Users\\Administrator\\ark-smoke.py" >/dev/null 2>&1 \
+  || echo "    （机器上的 ark-smoke.py 没删掉，下次部署会覆盖它）" >&2
 sed 's/^/    /' <<<"$SMOKE"
-if ! grep -q '^SMOKE_OK$' <<<"$SMOKE"; then
+if [ "$SMOKE_RC" != 0 ] || ! grep -q '^SMOKE_OK$' <<<"$SMOKE"; then
   echo
-  echo "❌❌ 冒烟没过——文件到了、服务也 RUNNING，但代码跑不起来（原因见上面几行）。"
+  echo "❌❌ 冒烟没过（退出码 ${SMOKE_RC}）——文件到了、服务也 RUNNING，但代码跑不起来（原因见上面几行）。"
   if smoke_way_back; then
     echo "↩️  已自动退回上一版，退回后 60 秒没有重启。这次部署失败，没有发到 COS。"
     exit 7
@@ -765,6 +540,28 @@ if ! grep -q '^SMOKE_OK$' <<<"$SMOKE"; then
   exit 13
 fi
 # <<< smoke gate
+# 补丁贴不上／叠了两层，是**静默失败**：服务照样 RUNNING、部署照样成功，
+# 只有启动日志里那一行会说。2026-09-01 我 grep 部署输出时只筛了
+# 「部署完成/❌」，把「贴不上了」漏了过去，机器上空转了 95 分钟我却
+# 以为新补丁在跑。所以这里单独挑出来，用醒目的记号，漏不掉。
+# ark.notify lines quote the release notes, whose wording is free (2026-10-03 a note
+# saying COS 「写不进时只记一行日志」 stopped a good deploy here), so they are skipped.
+# Checked before the notes stamp, COS and the notes being cleared (until 12-05 it ran after all
+# three, so a version that was not what it claimed was already on COS with its notes gone), and
+# it takes the smoke's way back.
+PATCH_TROUBLE=$(printf '%s' "${LOGB64:-}" | base64 -d 2>/dev/null \
+  | grep -v 'ark\.notify' | grep -E '贴不上|叠了|写不进|没能检查' || true)
+if [ -n "$PATCH_TROUBLE" ]; then
+  echo
+  echo "❌❌ 补丁没贴上——服务是起来了，但它跑的不是你以为的那份代码："
+  printf '%s\n' "$PATCH_TROUBLE" | sed 's/^/      /'
+  if smoke_way_back; then
+    echo "↩️  已自动退回上一版，退回后 60 秒没有重启。这次部署失败，没有发到 COS，更新说明原样留着。"
+    exit 3
+  fi
+  echo "❌❌❌ 退回上一版后也没稳住——中继现在可能是坏的，必须立刻有人处理。"
+  exit 13
+fi
 printf '%s' "$NOTES_SHA" > "$NOTES_STAMP"
 if [ -n "${VER:-}" ] && [ -f "$HERE/../scripts/mac/lib/shutdown_guard.py" ]; then
   "$RELAY_PY" -B -c "import sys; sys.path.insert(0, sys.argv[1]); import shutdown_guard as sg; sg.reconcile_pending_file(sg._ver_int(sys.argv[2]))" \
@@ -795,27 +592,11 @@ ARK_FROM_DEPLOY_RELAY=1 "$MAC_PY" "$HERE/../scripts/mac/publish-cos.py" || {
 # 因为你面对的是一张白纸，只能从头写这次干了什么。
 # The notes as deployed are kept for the manifest commit below: the tag must name a
 # tree whose RELEASE-NOTES.md matches the manifest's hash (audit s25, 10-13).
-DEPLOYED_NOTES=$(mktemp)
+DEPLOYED_NOTES=$(mktemp)   # removed by deploy-pkg.sh's EXIT trap
 cp "$NOTES" "$DEPLOYED_NOTES"
 if [ "$COS_OK" = 1 ]; then
   : > "$NOTES"
 fi
-# 补丁贴不上／叠了两层，是**静默失败**：服务照样 RUNNING、部署照样成功，
-# 只有启动日志里那一行会说。2026-09-01 我 grep 部署输出时只筛了
-# 「部署完成/❌」，把「贴不上了」漏了过去，机器上空转了 95 分钟我却
-# 以为新补丁在跑。所以这里单独挑出来，用醒目的记号，漏不掉。
-# ark.notify lines quote the release notes, whose wording is free (2026-10-03 a note
-# saying COS 「写不进时只记一行日志」 stopped a good deploy here), so they are skipped.
-PATCH_TROUBLE=$(printf '%s' "$LOGB64" | base64 -d 2>/dev/null \
-  | grep -v 'ark\.notify' | grep -E '贴不上|叠了|写不进|没能检查' || true)
-if [ -n "$PATCH_TROUBLE" ]; then
-  echo
-  echo "❌❌ 补丁没贴上——服务是起来了，但它跑的不是你以为的那份代码："
-  printf '%s\n' "$PATCH_TROUBLE" | sed 's/^/      /'
-  echo "      （先修补丁，别拿这次部署当数）"
-  exit 3
-fi
-
 E2_OK=1
 
 # The watchdog step failed: the relay is live and on COS, the manifest still goes to
@@ -823,6 +604,9 @@ E2_OK=1
 if [ -n "$WATCHDOG_FAIL_WHY" ]; then
   echo "❌❌ 中继已上线、冒烟已过，但$WATCHDOG_FAIL_WHY"
   echo "     这次不算「部署完成」：看门服务那一步要有人处理（下面照常完成本地 manifest 提交与标签）"
+elif [ "$COS_OK" != 1 ]; then
+  echo "❌❌ 中继已上线、冒烟已过，但 COS 没推上：关着机时推的版本，机器开机自更新读不到"
+  echo "     这次不算「部署完成」：网稳后重跑 scripts/mac/publish-cos.py（下面照常完成本地 manifest 提交与标签，最后 exit 15）"
 else
   echo "✅ 部署完成：文件哈希已核对，服务已确认 RUNNING，机器上冒烟已通过"
 fi
@@ -917,11 +701,16 @@ fi
 "$HERE/../scripts/mac/lib/ff-toplevel.sh" "$HERE/.." || true
 
 VERIFY_PY="${ARK_VERIFY_PY:-$HOME/Money/styl-work/remote-ref/tools/verify.py}"
-if [ "$E2_OK" = 1 ] && [ -z "$WATCHDOG_FAIL_WHY" ] && [ -f "$VERIFY_PY" ]; then
+if [ "$E2_OK" = 1 ] && [ "$COS_OK" = 1 ] && [ -z "$WATCHDOG_FAIL_WHY" ] && [ -f "$VERIFY_PY" ]; then
   "$RELAY_PY" "$VERIFY_PY" release-if-clear || echo "⚠️ 自动释放留机锁未完成，请核查" >&2
 fi
 
+if [ "$COS_OK" != 1 ] && [ -z "$WATCHDOG_FAIL_WHY" ]; then
+  echo "❌❌ 再说一遍：COS 没推上，网稳后重跑 scripts/mac/publish-cos.py" >&2
+  exit 15
+fi
 if [ -n "$WATCHDOG_FAIL_WHY" ]; then
+  [ "$COS_OK" = 1 ] || echo "❌❌ 另外 COS 也没推上，网稳后重跑 scripts/mac/publish-cos.py" >&2
   echo "❌❌ 再说一遍：$WATCHDOG_FAIL_WHY" >&2
   exit 14
 fi

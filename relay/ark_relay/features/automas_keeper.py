@@ -256,6 +256,7 @@ The loop's timeout stays, because some of what tick() does is genuinely
         self.lost_since = None     # monotonic time the watch was lost; None while armed
         self.lost_why = ""
         self.lost_told = False     # this loss reached OUTAGE_ALARM_SECONDS and was pushed
+        self._loss_warned = False  # 首次断开已记 WARNING，避免退避重试每分钟刷屏
         try:
             if cfg.history_dir:
                 self.handle = win32file.FindFirstChangeNotification(
@@ -265,7 +266,8 @@ The loop's timeout stays, because some of what tick() does is genuinely
                 log.info("已挂上目录变更通知，记录一落盘立即处理")
         except Exception as exc:  # decided by maybe_rebuild
             self._lost(exc)
-            log.info("目录变更通知挂载失败，先退回定时检查，稍后自动重试", exc_info=True)
+            self._loss_warned = True
+            log.warning("目录变更通知挂载失败，先退回定时检查，稍后自动重试", exc_info=True)
             self.handle = None
         # The rebuild cadence. Failing to arm at boot (because the directory is
         # not ready yet, say) has to enter the retry path as well - not only the
@@ -314,6 +316,7 @@ The loop's timeout stays, because some of what tick() does is genuinely
         """Armed again: a loss the relay got over by itself goes to the daily report only."""
         since, self.lost_since = self.lost_since, None
         told, self.lost_told = self.lost_told, False
+        self._loss_warned = False
         if since is None:
             self.log.info("目录变更通知已重建，恢复「记录一落盘立即处理」")
             return
@@ -327,11 +330,8 @@ The loop's timeout stays, because some of what tick() does is genuinely
                              wmi_diag._span(time.monotonic() - since), self.lost_why)
 
     def _still_lost(self) -> None:
-        """A rebuild failed: INFO until the loss reaches OUTAGE_ALARM_SECONDS, then the
-        group alarm once, and INFO for every failed rebuild after it - one fault, one
-        push. Until 2026-10-13 those were WARNINGs, which errwatch pushes: about 50 an
-        hour after the one alarm, each with different numbers so none merged (audit
-        s15 #2). The end of the loss is still said (_rebuilt, stopping)."""
+        """目录变更通知重建失败：首次失败立即记 WARNING 报群，后续退避重试降为 INFO 防刷屏，
+        持续满 OUTAGE_ALARM_SECONDS 仍未恢复时再补发一次专项 WATCH_LOST 群告警。"""
         down = time.monotonic() - (self.lost_since or time.monotonic())
         if self.lost_told:
             self.log.info("目录变更通知重建失败，%.0f 秒后再试（已经断了 %s）",
@@ -340,10 +340,13 @@ The loop's timeout stays, because some of what tick() does is genuinely
             self.lost_told = True
             self.log.info("目录变更通知断了 %s 还没重建（%s），报到群里", wmi_diag._span(down), self.lost_why)
             self.notifier.send(texts.WATCH_LOST, texts.watch_lost_body(), alert=True)
+        elif not self._loss_warned:
+            self._loss_warned = True
+            self.log.warning("目录变更通知重建失败（%s），%.0f 秒后再试；%d 分钟还没重建将补发专项告警",
+                             self.lost_why, self.retry_delay, procwatch.OUTAGE_ALARM_SECONDS // 60)
         else:
-            self.log.info("目录变更通知重建失败（%s），%.0f 秒后再试；重建好了报到群里（断开的原因还没查清），"
-                          "%d 分钟还没重建报到群里", self.lost_why, self.retry_delay,
-                          procwatch.OUTAGE_ALARM_SECONDS // 60)
+            self.log.info("目录变更通知重建失败（%s），%.0f 秒后再试（已断 %s）",
+                          self.lost_why, self.retry_delay, wmi_diag._span(down))
 
     def stopping(self) -> None:
         """The service is stopping with the watch still lost and not yet pushed: not recovered, a WARNING."""
@@ -372,8 +375,9 @@ The loop's timeout stays, because some of what tick() does is genuinely
             win32file.FindNextChangeNotification(self.handle)
         except Exception as exc:  # decided by maybe_rebuild
             self._lost(exc)
-            self.log.info("目录变更通知重新武装失败，改用闹钟兜底，5 秒后重建；重建好了报到群里（断开的原因还没查清），"
-                          "%d 分钟还没重建报到群里", procwatch.OUTAGE_ALARM_SECONDS // 60, exc_info=True)
+            self._loss_warned = True
+            self.log.warning("目录变更通知重新武装失败，改用定时检查，5 秒后重建；%d 分钟还没重建将补发专项告警",
+                             procwatch.OUTAGE_ALARM_SECONDS // 60, exc_info=True)
             self.close()
             self.retry_at = time.monotonic() + 5.0
             self.retry_delay = 5.0
@@ -786,7 +790,7 @@ Two of the four things that can wake the loop live here: the backend dying,
                           asked["user"] or "读不到")
             return
         if xmls is None:
-            self.log.info("AUTO-MAS 后台退出：系统日志读不到，判断不了是不是 Windows 在关机，按没在关机处理")
+            self.log.warning("AUTO-MAS 后台退出：系统日志读不到，判断不了是不是系统在关机，按没在关机处理")
         out = _tasklist()
         installer = out is not None and any(h in out for h in INSTALLER_HINTS)
         if installer:
@@ -799,10 +803,11 @@ Two of the four things that can wake the loop live here: the backend dying,
             how = f"窗口{'还在' if b'auto-mas.exe' in out else '也没了'}，当时机器没在关机，也没在装更新"
         self.gone = {"at": time.monotonic(), "clock": datetime.now(tz=SERVER_TZ).strftime("%H:%M:%S"),
                      "said": said, "how": how, "installer": installer, "checks": 0, "decided": False}
-        self.log.info("AUTO-MAS 后台%s退出了（退出码 %s，%s）；%s，查 %d 次还没起来报到群里",
-                      "" if installer else "意外", said, how,
-                      "装完更新重新起来了记入日志" if installer else "重新起来了也报到群里（退出的原因还没查清）",
-                      REVIVE_ALERT_AFTER)
+        exit_log = self.log.info if installer else self.log.warning
+        exit_log("AUTO-MAS 后台%s退出了（退出码 %s，%s）；%s，查 %d 次还没起来报到群里",
+                 "" if installer else "意外", said, how,
+                 "装完更新重新起来了记入日志" if installer else "正在重新打开",
+                 REVIVE_ALERT_AFTER)
 
     def _gone_line(self) -> str:
         """The pending exit in words, for a push that says it did not recover."""
@@ -845,13 +850,11 @@ Two of the four things that can wake the loop live here: the backend dying,
             self.log.warning("%s，中继停下时还没重新起来", self._gone_line())
 
     def _revive(self, now: float, after_exit: bool = False) -> None:
-        # While an exit nothing explained is undecided (self.gone), every step
-        # here is INFO: whether the backend comes back decides (_adopted: daily
-        # report; the REVIVE_ALERT_AFTER-th check below: group). Reached from
-        # the deadline with no such exit - or after it was pushed - AUTO-MAS did
-        # not come back: a fault of its own, WARNING.
+        # 安装程序更新退出期暂记 INFO；意外退出首轮已由 _exited() 立刻发 WARNING 推群，
+        # 同毫秒的首次自动重开动作记 INFO 避免单次崩溃连推两条；后续重试或无退出信号的后台失踪均记 WARNING。
         pending = self.gone is not None and not self.gone["decided"]
-        say = self.log.info if (after_exit or pending) else self.log.warning
+        installer_exit = pending and bool(self.gone.get("installer"))
+        say = self.log.info if (installer_exit or (after_exit and pending)) else self.log.warning
         holding = ""     # why the relay does not revive it on this check, in words
 
         def say_hold(reason: str, *args) -> None:
@@ -894,7 +897,7 @@ Two of the four things that can wake the loop live here: the backend dying,
                         SHELL_GRACE_SECONDS // 60)
                 holding = f"窗口开着、后台不在，中继等满 {SHELL_GRACE_SECONDS // 60} 分钟再关掉它重新打开"
             else:
-                (self.log.info if pending else self.log.warning)(
+                (self.log.info if installer_exit else self.log.warning)(
                     "AUTO-MAS 窗口开着、后台已经 %d 分钟没在运行，中继正在关掉它重新打开（第 %d 次）",
                     int(waited // 60), self.revive_failures + 1)
                 self.hold_said = None

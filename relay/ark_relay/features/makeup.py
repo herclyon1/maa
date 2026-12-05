@@ -409,7 +409,10 @@ def stash_first(cfg, run_id: str, now: datetime) -> tuple[bool, str]:
     if not stash_on or not others_same:
         log.warning("补跑：开存放背包后回读不对（存放背包%s、其他任务%s），改回原样、按原设置跑",
                     "开着" if stash_on else "没开", "没动" if others_same else "变了")
-        restore(cfg)
+        _, err = try_restore(cfg)
+        if err:
+            log.debug("补跑：开存放背包回读失败后回滚母本也没成（%s）", err)
+            log.warning("补跑：开存放背包核对失败后，恢复母本也没成")
         return False, "开存放背包后读出来不对，已改回原样"
     return True, ""
 
@@ -425,6 +428,138 @@ def _others(doc: dict) -> list:
     return out
 
 
+def restore_narrowed_master(
+    cfg,
+    *,
+    narrow_file: Path,
+    backup_file: Path,
+    broken_file: Path,
+    alert_title: str,
+    label: str,
+    ok_suffix: str,
+    notifier=None,
+    logger=None,
+) -> tuple[str, str]:
+    """公共母本恢复事务（makeup 与 essence 共用）：把临时改过的 MaaEnd 母本改回原样。
+
+    - 若 narrow.json 不存在，说明人工已按告警指引删掉 narrow.json（或本就未临时改动），
+      自动清理残留的 restore-failed.json 与孤立备份 master-backup.json；
+    - narrow.json 损坏时回退完整备份 master-backup.json；两者皆损坏时写 restore-failed.json 并群告警；
+    - 全部异常一律按 WARNING 记录，严禁静默降到 DEBUG。
+    """
+    lg = logger or log
+    try:
+        if not narrow_file.exists():
+            if broken_file.exists():
+                lg.info("%s：narrow.json 已不在，自动清理残留恢复失败标记 %s", label, broken_file.name)
+                broken_file.unlink(missing_ok=True)
+            if backup_file.exists():
+                lg.info("%s：清理孤立的母本备份 %s（无对应 narrow.json）", label, backup_file.name)
+                backup_file.unlink(missing_ok=True)
+            return "", ""
+        f = _master_file(cfg)
+        if f is None:
+            return "", "找不到终末地的母本"
+        saved = _read_json(narrow_file)
+        if not _saved_ok(saved):
+            return _restore_narrowed_from_backup(
+                f, narrow_file, backup_file, broken_file,
+                alert_title=alert_title, label=label, notifier=notifier, logger=lg,
+            )
+        try:
+            doc = json.loads(f.read_text(encoding="utf-8"))
+            for inst, s in zip(doc.get("instances") or [], saved["instances"], strict=False):
+                tasks = inst.get("tasks") or []
+                rank = {k: n for n, k in enumerate(s["order"])}
+                pairs = sorted(zip(_keys(tasks), tasks, strict=True), key=lambda kt: rank.get(kt[0], len(rank)))
+                for k, t in pairs:
+                    if not isinstance(old := s["flags"].get(k), dict):
+                        continue
+                    for fk in _FLAG_KEYS:
+                        if fk in old:
+                            t[fk] = old[fk]
+                        else:
+                            t.pop(fk, None)
+                if "tasks" in inst:
+                    inst["tasks"] = [t for _, t in pairs]
+            atomic_write_text(f, json.dumps(doc, ensure_ascii=False, indent=2))
+            back = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            lg.warning("%s：母本改回时读写不成", label, exc_info=True)
+            return "", f"母本改回时读写不成（{type(exc).__name__}: {exc}）"
+        got = _snapshot(back)
+        for i, s in enumerate(saved["instances"][:len(got)]):
+            g = got[i]
+            if (any(g["flags"].get(k) != v for k, v in s["flags"].items() if k in g["flags"])
+                    or [k for k in g["order"] if k in s["flags"]] != [k for k in s["order"] if k in g["flags"]]):
+                return "", "母本改回后读出来和原样不一样"
+        narrow_file.unlink()
+        backup_file.unlink(missing_ok=True)
+        broken_file.unlink(missing_ok=True)
+        return f"母本里的终末地任务已改回原样（{saved.get('run_id', '')} {ok_suffix}）", ""
+    except Exception as exc:  # noqa: BLE001
+        lg.warning("%s：母本改回时发生未预期异常", label, exc_info=True)
+        return "", f"母本改回时出错（{type(exc).__name__}: {exc}）"
+
+
+def _restore_narrowed_from_backup(
+    f: Path,
+    nf: Path,
+    bf: Path,
+    bfile: Path,
+    *,
+    alert_title: str,
+    label: str,
+    notifier,
+    logger,
+) -> tuple[str, str]:
+    try:
+        text = bf.read_text(encoding="utf-8")
+        json.loads(text)
+    except (OSError, ValueError):
+        _stamp_restore_failed(f, nf, bfile, alert_title=alert_title, label=label, notifier=notifier, logger=logger)
+        return "", "临时改动的记录和完整备份都读不出来，母本没法自动改回"
+    try:
+        atomic_write_text(f, text)
+        same = f.read_text(encoding="utf-8") == text
+    except OSError as exc:
+        logger.warning("%s：母本用完整备份改回时写不进去", label, exc_info=True)
+        return "", f"母本用完整备份改回时写不进去（{type(exc).__name__}: {exc}）"
+    if not same:
+        return "", "母本用完整备份改回后读出来不一样"
+    nf.unlink()
+    bf.unlink(missing_ok=True)
+    bfile.unlink(missing_ok=True)
+    logger.warning("%s：临时改动的记录读不出来，母本已用完整备份改回", label)
+    return "母本里的终末地任务已用完整备份改回原样（临时改动的记录读不出来）", ""
+
+
+def _stamp_restore_failed(
+    f: Path,
+    nf: Path,
+    bfile: Path,
+    *,
+    alert_title: str,
+    label: str,
+    notifier,
+    logger,
+) -> None:
+    from ark_relay.core import texts  # noqa: PLC0415
+    stamp = _read_json(bfile)
+    if not isinstance(stamp, dict):
+        stamp = {"at": datetime.now(tz=SERVER_TZ).isoformat(), "alerted": False,
+                 "master": str(f), "narrow": str(nf)}
+        logger.warning("%s：终末地母本临时改过，记录和备份都读不出来，没法自动改回（%s）", label, nf)
+    if not stamp.get("alerted") and notifier is not None:
+        errs = notifier.send(alert_title, texts.makeup_restore_failed_body(str(f), str(nf)), alert=True)
+        stamp["alerted"] = not errs
+    try:
+        bfile.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(bfile, json.dumps(stamp, ensure_ascii=False))
+    except OSError:
+        logger.warning("%s：没能记下母本改回失败（%s）", label, bfile, exc_info=True)
+
+
 def restore(cfg, notifier=None) -> str:
     """Put the saved enabled flags and task order back. '' when there is nothing to
     restore or it did not work (see `try_restore` for why)."""
@@ -433,106 +568,22 @@ def restore(cfg, notifier=None) -> str:
 
 def try_restore(cfg, notifier=None) -> tuple[str, str]:
     """(log line, '') when the master was put back, ('', '') when there was nothing to
-    put back, ('', why) when it could not be. Never raises on a bad file.
-
-    narrow.json unreadable: the full copy taken before the change goes back.
-    Both unreadable: the files stay, no make-up changes the master again, and the group gets
-    one alarm (`notifier`, whichever caller first has one).
-
-    Anything else that goes wrong (a locked file that cannot be removed, the
-    master's path not resolvable) comes back as the reason too: its callers log
-    an exception as ERROR, and an ERROR line is itself a group alarm (errwatch)."""
-    try:
-        return _try_restore(cfg, notifier)
-    except Exception as exc:  # noqa: BLE001
-        return "", f"母本改回时出错（{type(exc).__name__}: {exc}）"
-
-
-def _try_restore(cfg, notifier) -> tuple[str, str]:
-    state_dir = cfg.state_dir
-    nf, bf = _narrow_file(state_dir), _backup_file(state_dir)
-    if not nf.exists():
-        # Nothing changed. A backup without its narrow.json is from a change that
-        # never got written; a stamp without it means a person cleared it.
-        for stale in (bf, _broken_file(state_dir)):
-            stale.unlink(missing_ok=True)
-        return "", ""
-    f = _master_file(cfg)
-    if f is None:
-        return "", "找不到终末地的母本"
-    saved = _read_json(nf)
-    if not _saved_ok(saved):
-        return _restore_from_backup(cfg, f, nf, bf, notifier)
-    try:
-        doc = json.loads(f.read_text(encoding="utf-8"))
-        for inst, s in zip(doc.get("instances") or [], saved["instances"], strict=False):
-            tasks = inst.get("tasks") or []
-            rank = {k: n for n, k in enumerate(s["order"])}
-            pairs = sorted(zip(_keys(tasks), tasks, strict=True), key=lambda kt: rank.get(kt[0], len(rank)))  # stable: unknown ones keep their place at the end
-            for k, t in pairs:
-                if not isinstance(old := s["flags"].get(k), dict):
-                    continue
-                for fk in _FLAG_KEYS:
-                    if fk in old:
-                        t[fk] = old[fk]
-                    else:
-                        t.pop(fk, None)
-            if "tasks" in inst:
-                inst["tasks"] = [t for _, t in pairs]
-        atomic_write_text(f, json.dumps(doc, ensure_ascii=False, indent=2))
-        back = json.loads(f.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError, AttributeError) as exc:
-        return "", f"母本改回时读写不成（{type(exc).__name__}: {exc}）"
-    got = _snapshot(back)
-    for i, s in enumerate(saved["instances"][:len(got)]):
-        g = got[i]
-        if any(g["flags"].get(k) != v for k, v in s["flags"].items() if k in g["flags"]) \
-                or [k for k in g["order"] if k in s["flags"]] != [k for k in s["order"] if k in g["flags"]]:
-            return "", "母本改回后读出来和原样不一样"
-    nf.unlink()
-    bf.unlink(missing_ok=True)
-    return f"母本里的终末地任务已改回原样（{saved.get('run_id', '')} 补跑时临时改过）", ""
-
-
-def _restore_from_backup(cfg, f: Path, nf: Path, bf: Path, notifier) -> tuple[str, str]:
-    try:
-        text = bf.read_text(encoding="utf-8")
-        json.loads(text)
-    except (OSError, ValueError):
-        _restore_failed(cfg, f, nf, notifier)
-        return "", "临时改动的记录和完整备份都读不出来，母本没法自动改回"
-    try:
-        atomic_write_text(f, text)
-        same = f.read_text(encoding="utf-8") == text
-    except OSError as exc:
-        return "", f"母本用完整备份改回时写不进去（{type(exc).__name__}: {exc}）"
-    if not same:
-        return "", "母本用完整备份改回后读出来不一样"
-    nf.unlink()
-    bf.unlink(missing_ok=True)
-    log.warning("补跑：临时改动的记录读不出来，母本已用完整备份改回")
-    return "母本里的终末地任务已用完整备份改回原样（临时改动的记录读不出来）", ""
-
-
-def _restore_failed(cfg, f: Path, nf: Path, notifier) -> None:
-    """Stamp restore-failed.json (no change to the master until a person clears narrow.json) and
-    push the one alarm, once: the stamp remembers it was delivered."""
+    put back, ('', why) when it could not be. Never raises on a bad file."""
     from ark_relay.core import texts  # noqa: PLC0415
-    bfile = _broken_file(cfg.state_dir)
-    stamp = _read_json(bfile)
-    if not isinstance(stamp, dict):
-        stamp = {"at": datetime.now(tz=SERVER_TZ).isoformat(), "alerted": False,
-                 "master": str(f), "narrow": str(nf)}
-        log.warning("补跑：终末地母本临时改过，记录和备份都读不出来，没法自动改回（%s）", nf)
-    if not stamp.get("alerted") and notifier is not None:
-        errs = notifier.send(texts.MAKEUP_RESTORE_FAILED, texts.makeup_restore_failed_body(str(f), str(nf)),
-                             alert=True)
-        stamp["alerted"] = not errs
-    try:
-        bfile.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(bfile, json.dumps(stamp, ensure_ascii=False))
-    except OSError:
-        log.warning("补跑：没能记下母本改回失败（%s）", bfile, exc_info=True)
+    state_dir = getattr(cfg, "state_dir", None)
+    if not state_dir:
+        return "", ""
+    return restore_narrowed_master(
+        cfg,
+        narrow_file=_narrow_file(state_dir),
+        backup_file=_backup_file(state_dir),
+        broken_file=_broken_file(state_dir),
+        alert_title=texts.MAKEUP_RESTORE_FAILED,
+        label="补跑",
+        ok_suffix="补跑时临时改过",
+        notifier=notifier,
+        logger=log,
+    )
 
 
 # ---------------------------------------------------------------- dispatch
@@ -722,7 +773,8 @@ def maaend_round_only_gathering(read_ledger, last: dict, history_dir=None) -> st
     try:
         ledger = read_ledger(_day(started_at))
     except Exception:  # noqa: BLE001
-        return ""
+        log.warning("补跑：读终末地账本失败，保守按无法确认跳过整轮补跑", exc_info=True)
+        return "账本读不出来，拿不准前面几次是不是只差自动采集"
     rows = [last]
     earlier = []
     for e in ledger:
@@ -802,7 +854,7 @@ def _restore_at_top(eng, now: datetime, day: str, marker: dict) -> None:
     if err != getattr(eng, "_makeup_restore_note", ""):
         eng._makeup_restore_note = err
         if err:
-            # WARNING, not ERROR: an ERROR line is itself a group alarm (errwatch).
+            # WARNING 直推企微群（errwatch），同一错误按 _makeup_restore_note 去重。
             log.warning("补跑：终末地母本没能改回（%s）", err)
     if err and (held := [r for r in candidates(eng, now) if r.script == "MaaEnd"]):
         _give_up(eng.cfg.state_dir, day, marker, "MaaEnd", f"母本没能改回原样（{err}）", held[0].run_id)
@@ -874,10 +926,11 @@ def maybe_run(eng, now: datetime | None = None) -> bool:
         try:
             ok, ent = _prepare_maaend(eng, rec, ent, now)
         except Exception as exc:  # a bad master must not raise every tick
-            # WARNING, not ERROR: an ERROR line is itself a group alarm (errwatch),
-            # and the outcome is already in the marker and the daily report.
             log.warning("补跑：准备终末地母本出错", exc_info=True)
-            restore(eng.cfg, eng.notifier)    # never raises (try_restore)
+            _, r_err = try_restore(eng.cfg, eng.notifier)    # never raises
+            if r_err:
+                log.debug("补跑：准备终末地母本出错后回滚也没成（%s）", r_err)
+                log.warning("补跑：准备终末地母本失败后，恢复母本也没成")
             ok = False
             ent.update(result=GAVE_UP, note=f"母本读写出错（{type(exc).__name__}: {exc}）")
         if not ok:
@@ -897,7 +950,10 @@ def maybe_run(eng, now: datetime | None = None) -> bool:
         ok, msg = False, f"{type(exc).__name__}: {exc}"
     if not ok:
         if rec.script == "MaaEnd":
-            restore(eng.cfg, eng.notifier)
+            _, r_err = try_restore(eng.cfg, eng.notifier)
+            if r_err:
+                log.debug("补跑：终末地派跑失败后母本没能改回（%s）", r_err)
+                log.warning("补跑：终末地派跑失败后母本没能改回")
         ent["result"] = COULDNT_RUN if tries < MAX_TRIES else GAVE_UP
         ent["note"] = msg
         marker[rec.script] = ent
@@ -939,7 +995,7 @@ def _prepare_maaend(eng, rec, ent: dict, now: datetime) -> tuple[bool, dict]:
         changed, why_not = stash_first(cfg, rec.run_id, now)
         if why_not:
             note = f"背包满了，但{why_not}"
-            log.info("补跑：终末地背包满了，%s；按原设置跑", why_not)
+            log.warning("补跑：终末地背包满了，%s；按原设置跑", why_not)
         else:
             tasks = [_labels(cfg.maaend_dir).get(STASH) or "存放背包", WHOLE_MAAEND]
             log.info("补跑：终末地背包满了，%s", "存放背包暂时开着并排到最前" if changed
@@ -1065,12 +1121,53 @@ def on_record(eng, rec) -> None:
         except Exception:
             log.warning("补跑：前一天的账本读不出来，跨午夜那几次没记上补跑做成", exc_info=True)
     _TIE_UP[rec.run_id] = (day, rec.script, rows, when)
+    # 持久化 _TIE_UP 到当日 marker，防止 on_record 与 after_outcome 之间中继重启后丢失待结账列表
+    ent["tie_up"] = {
+        "day": day,
+        "script": rec.script,
+        "when": when,
+        "rows": [[d, e.get("run_id"), bool(e.get("ok")), bool(e.get("incomplete"))]
+                 for d, e in rows if e.get("run_id")],
+    }
+    marker[rec.script] = ent
+    _write_marker(eng.cfg.state_dir, day, marker)
     log.info("✅ 补跑：%s %s AUTO-MAS 记成功，等结果核对过了再记到之前那几次上", rec.script, rec.run_id)
 
 
 # run_id -> (dispatch day, script, ledger rows, HH:MM) of a make-up provisionally booked OK,
 # until its outcome check is done.
 _TIE_UP: dict[str, tuple] = {}
+
+
+def _pop_persisted_tie_up(state_dir, script: str, started: datetime, run_id: str):
+    """重启恢复：从 marker 里取回持久化的 tie_up 账目（并清掉 marker 上的 tie_up 字段）。"""
+    if not state_dir or script not in SCRIPTS or started is None:
+        return None
+    for d, marker in _recent(state_dir, started):
+        ent = marker.get(script)
+        if not isinstance(ent, dict) or ent.get("record") != run_id or ent.get("result") != OK:
+            continue
+        tu = ent.pop("tie_up", None)
+        if isinstance(tu, dict):
+            _write_marker(state_dir, d, marker)
+            rows = [
+                (str(r[0]), {"run_id": r[1], "ok": bool(r[2]), "incomplete": bool(r[3])})
+                for r in (tu.get("rows") or [])
+                if isinstance(r, (list, tuple)) and len(r) >= 4 and r[1]
+            ]
+            return str(tu.get("day") or d), str(tu.get("script") or script), rows, str(tu.get("when") or "")
+    return None
+
+
+def _clear_persisted_tie_up(state_dir, day: str, script: str, run_id: str) -> None:
+    if not state_dir:
+        return
+    marker = read_marker(state_dir, day)
+    ent = marker.get(script)
+    if isinstance(ent, dict) and ent.get("record") == run_id and "tie_up" in ent:
+        ent.pop("tie_up", None)
+        marker[script] = ent
+        _write_marker(state_dir, day, marker)
 
 
 def is_pending_ok(state_dir, rec) -> bool:
@@ -1111,6 +1208,7 @@ def _mark_outcome_failed(eng, day: str, script: str, run_id: str, undone: str) -
     prep = str(ent.get("prep_note") or "").strip()
     ent["result"] = FAILED
     ent["note"] = f"{why}；{prep}" if prep else why
+    ent.pop("tie_up", None)
     marker[script] = ent
     _write_marker(eng.cfg.state_dir, day, marker)
     return True
@@ -1125,6 +1223,13 @@ def after_outcome(eng, rec, undone: "str | None") -> None:
     OK does nothing."""
     run_id = getattr(rec, "run_id", None)
     got = _TIE_UP.pop(run_id, None)
+    if got is None and run_id:
+        got = _pop_persisted_tie_up(
+            getattr(eng.cfg, "state_dir", None),
+            getattr(rec, "script", ""),
+            getattr(rec, "started", None),
+            run_id,
+        )
     if got is None:
         # Replay after a crash between on_record and _verify_outcome: on_record skipped
         # re-booking the same run_id, so still revert the marker on disk when undone.
@@ -1149,4 +1254,5 @@ def after_outcome(eng, rec, undone: "str | None") -> None:
         elif e.get("incomplete"):
             # The make-up ran the whole script again and it went through.
             eng.state.mark_incomplete(d, e["run_id"], "")
+    _clear_persisted_tie_up(getattr(eng.cfg, "state_dir", None), day, script, run_id)
     log.info("✅ 补跑：%s %s 走通", rec.script, rec.run_id)

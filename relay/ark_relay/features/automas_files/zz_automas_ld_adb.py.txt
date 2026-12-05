@@ -11,24 +11,51 @@
 # else pass unchanged. Imported at interpreter start by zz_automas_ld_adb.pth next to it; LDManager.getInfo is
 # wrapped once the ldplayer module is imported. Every exception is swallowed: it must never stop AUTO-MAS
 # starting. Deleting the two files undoes it.
+import os
 import sys
+from datetime import datetime
 
 _TARGETS = ("app.utils.common.emulator.ldplayer", "app.utils.emulator.ldplayer")
 _said = {}  # instance -> the wrong address last logged; each wrong address is logged once (status polls call getInfo too)
+
+
+def _diag_fallback(message):
+    line = f"[{datetime.now():%Y-%m-%d %H:%M:%S}] [zz_automas_ld_adb] {message}\n"
+    try:
+        sys.stderr.write(line)
+    except Exception:
+        pass
+    try:
+        base = os.environ.get("ProgramData") or ""
+        if base:
+            log_dir = os.path.join(base, "ark-relay")
+            if os.path.isdir(log_dir):
+                with open(os.path.join(log_dir, "automas-hooks.log"), "a", encoding="utf-8") as fh:
+                    fh.write(line)
+    except Exception:
+        pass
+
+
+def _warn(message):
+    try:
+        from app.utils import get_logger
+
+        get_logger("雷电模拟器管理").warning("ADB 地址兜底：" + message)
+    except Exception:
+        _diag_fallback("ADB 地址兜底：" + message)
 
 
 def _note(idx, wrong, right):
     if _said.get(idx) == wrong:
         return
     _said[idx] = wrong
+    msg = f"ADB 地址兜底：实例 {idx} 查出的 {wrong} 不是约定端口（那是雷电进程开着的别的端口），改交 {right}"
     try:
         from app.utils import get_logger
 
-        get_logger("雷电模拟器管理").info(
-            f"ADB 地址兜底：实例 {idx} 查出的 {wrong} 不是约定端口（那是雷电进程开着的别的端口），改交 {right}"
-        )
-    except Exception:
-        pass
+        get_logger("雷电模拟器管理").info(msg)
+    except Exception as exc:
+        _diag_fallback(f"写宿主日志失败（{type(exc).__name__}: {exc}）：{msg}")
 
 
 def fix(idx, address):
@@ -69,8 +96,8 @@ def _patch(module):
                     continue
                 result[k] = _with_address(info, new)
                 _note(k, old, new)
-        except Exception:
-            pass
+        except Exception as exc:
+            _warn(f"修正实例 ADB 地址失败：{type(exc).__name__}: {exc}")
         return result
 
     cls.getInfo = getInfo
@@ -106,8 +133,8 @@ class _Hook:
                 real.exec_module(module)
                 try:
                     _patch(module)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _warn(f"挂载 {getattr(module, '__name__', '?')} 失败：{type(exc).__name__}: {exc}")
 
             def __getattr__(self, attr):
                 return getattr(real, attr)
@@ -121,5 +148,5 @@ try:
         if _name in sys.modules:
             _patch(sys.modules[_name])
     sys.meta_path.insert(0, _Hook())
-except Exception:
-    pass
+except Exception as _exc:
+    _diag_fallback(f"启动初始化失败：{type(_exc).__name__}: {_exc}")

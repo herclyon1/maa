@@ -37,7 +37,7 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _parts import check, require, run_parts, tmpdir
+from _parts import check, mas_coll, mas_queue, mas_script, require, run_parts, tmpdir, write_mas_yaml
 
 _REAL_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_REAL_ROOT / "relay"))
@@ -146,23 +146,24 @@ def _part_g1_d1010_shutdown():
     hist_dir = tmp / "history"
     hist_dir.mkdir()
 
-    (automas / "config" / "QueueConfig.json").write_text(json.dumps({
-        "instances": [{"uid": "q1"}],
-        "q1": {
-            "Info": {"Name": "Evening-MAA", "TimeEnabled": True, "AfterAccomplish": "NoAction"},
-            "SubConfigsInfo": {
-                "TimeSet": {"t1": {"Info": {"Enabled": True, "Time": "21:30"}}},
-                "QueueItem": {"i1": {"Info": {"ScriptId": "s1"}}},
-            },
-        },
-    }), encoding="utf-8")
-    (automas / "config" / "ScriptConfig.json").write_text(json.dumps({
-        "instances": [{"uid": "s1"}],
-        "s1": {
-            "Info": {"Name": "arknights", "Path": r"D:\MAA"},
-            "SubConfigsInfo": {"UserData": {"u1": {"Info": {"Name": "arknights", "Stage": "1-7"}, "Task": {}}}},
-        },
-    }), encoding="utf-8")
+    write_mas_yaml(
+        automas,
+        queues=mas_coll([
+            mas_queue(
+                "q1",
+                {"Name": "Evening-MAA", "TimeEnabled": True, "AfterAccomplish": "NoAction"},
+                times=[("t1", {"Info": {"Enabled": True, "Time": "21:30"}})],
+                items=[("i1", {"Info": {"ScriptId": "s1"}})],
+            ),
+        ]),
+        scripts=mas_coll([
+            mas_script(
+                "s1", "MaaConfig",
+                {"Info": {"Name": "arknights", "Path": r"D:\MAA"}},
+                users=[("u1", {"Info": {"Name": "arknights"}, "Stage": {"Stage": "1-7"}, "Task": {}})],
+            ),
+        ]),
+    )
 
     os.environ.update(
         ARK_HISTORY_DIR=str(hist_dir),
@@ -292,44 +293,40 @@ def _g2_make_broken_automas(base: Path) -> Path:
     cfg = automas / "config"
     cfg.mkdir(parents=True)
     # 排班：早班 09:00 包含 MAA1(缺计划表+剿灭读不到)、MAA2(缺关卡设置)、MaaEnd(未知页签)、OK-WW(坏 FarmEchoTask + 巢穴未贴补丁)
-    (cfg / "QueueConfig.json").write_text(json.dumps({
-        "instances": [{"uid": "q1"}],
-        "q1": {
-            "Info": {"Name": "Morning", "TimeEnabled": True, "AfterAccomplish": "NoAction"},
-            "SubConfigsInfo": {
-                "TimeSet": {"t1": {"Info": {"Enabled": True, "Time": "09:00"}}},
-                "QueueItem": {
-                    "i1": {"Info": {"ScriptId": "s_maa1"}},
-                    "i2": {"Info": {"ScriptId": "s_maa2"}},
-                    "i3": {"Info": {"ScriptId": "s_end"}},
-                    "i4": {"Info": {"ScriptId": "s_ww"}},
-                },
-            },
-        },
-    }, ensure_ascii=False), encoding="utf-8")
-    (cfg / "ScriptConfig.json").write_text(json.dumps({
-        "instances": [{"uid": "s_maa1"}, {"uid": "s_maa2"}, {"uid": "s_end"}, {"uid": "s_ww"}],
-        "s_maa1": {
-            "Info": {"Name": "MAA-1", "Path": r"D:\ark\maa"},
-            "SubConfigsInfo": {"UserData": {"u1": {
-                "Info": {"Name": "u1", "StageMode": "missing_plan_uid", "Annihilation": "Annihilation"},
-                "Task": {"IfFight": True},
-            }}},
-        },
-        "s_maa2": {
-            "Info": {"Name": "MAA-2", "Path": r"D:\ark\maa"},
-            "SubConfigsInfo": {"UserData": {"u2": {"Info": {"Name": "u2"}, "Task": {}}}},
-        },
-        "s_end": {
-            "Info": {"Name": "MaaEnd", "Path": r"D:\ark\maaend"},
-            "SubConfigsInfo": {"UserData": {"u3": {"Info": {"Name": "u3"}, "Task": {}}}},
-        },
-        "s_ww": {
-            "Info": {"Name": "OK-WW", "Path": r"D:\ark\okww"},
-            "SubConfigsInfo": {"UserData": {"u4": {"Info": {"Name": "u4"}, "Task": {}}}},
-        },
-    }, ensure_ascii=False), encoding="utf-8")
-    (cfg / "PlanConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
+    write_mas_yaml(
+        automas,
+        queues=mas_coll([
+            mas_queue(
+                "q1",
+                {"Name": "Morning", "TimeEnabled": True, "AfterAccomplish": "NoAction"},
+                times=[("t1", {"Info": {"Enabled": True, "Time": "09:00"}})],
+                items=[
+                    ("i1", {"Info": {"ScriptId": "s_maa1"}}),
+                    ("i2", {"Info": {"ScriptId": "s_maa2"}}),
+                    ("i3", {"Info": {"ScriptId": "s_end"}}),
+                    ("i4", {"Info": {"ScriptId": "s_ww"}}),
+                ],
+            ),
+        ]),
+        scripts=mas_coll([
+            mas_script("s_maa1", "MaaConfig", {"Info": {"Name": "MAA-1", "Path": r"D:\ark\maa"}}, users=[
+                ("u1", {
+                    "Info": {"Name": "u1"}, "Stage": {"StageMode": "missing_plan_uid"},
+                    "Task": {"IfFight": True, "Annihilation": "Annihilation"},
+                }),
+            ]),
+            mas_script("s_maa2", "MaaConfig", {"Info": {"Name": "MAA-2", "Path": r"D:\ark\maa"}}, users=[
+                ("u2", {"Info": {"Name": "u2"}, "Task": {}}),
+            ]),
+            mas_script("s_end", "MaaEndConfig", {"Info": {"Name": "MaaEnd", "Path": r"D:\ark\maaend"}}, users=[
+                ("u3", {"Info": {"Name": "u3"}, "Task": {}}),
+            ]),
+            mas_script("s_ww", "OkwwConfig", {"Info": {"Name": "OK-WW", "RootPath": r"D:\ark\okww"}}, users=[
+                ("u4", {"Info": {"Name": "u4"}, "Task": {}}),
+            ]),
+        ]),
+        plans=mas_coll([]),
+    )
     # OK-WW 母本：正常体力刷模拟领域 + 坏 FarmEchoTask.json + 指定巢穴但补丁未贴上
     ww_d = automas / "data" / "s_ww" / "Default" / "ConfigFile"
     ww_d.mkdir(parents=True)
@@ -483,16 +480,16 @@ def _g2_schema_and_negative_behavior(root: Path) -> None:
         bad_hits_crash = [w for w in _G2_FORBIDDEN_DAILY_WORDS if w in (title_crash + body_crash)]
         check("G2 负向(真实 plan.next_plan + 卡池崩 + 多类异常): 日报 0 字节报错/读不到/补丁未贴文案",
               bad_hits_crash, [])
-        # 12-01 A 拍板：卡池整段崩了不整段消失，日报写一行没取到加原因（原因照样推群）
-        check("G2 卡池整段崩：日报明说没取到并带原因",
-              "· 卡池：没取到（三个游戏这次都没取到：卡池源连接超时；原因已推群）" in body_crash, True)
+        # Wave-2 白名单收口：卡池整段崩时仅推群与技术日志，日报彻底省略（零报错/没取到文案进日报）
+        check("G2 卡池整段崩：日报严格省略卡池错误文案（仅推群）",
+              "没取到" not in body_crash and "卡池源连接超时" not in body_crash, True)
         check("G2 负向(真实 plan.next_plan): 日报保留正常白名单产出、明日安排正常项与中性标题",
               ("今日日报" in title_crash, "全绿" in title_crash,
                "✅ 明日方舟" in body_crash, "✅ 终末地" in body_crash,
                "📅 明日安排" in body_crash, "体力刷 模拟领域" in body_crash),
               (True, False, True, True, True, True))
 
-        # 补充直测 plan.py 另外两处读不到：周本记账读不到 + ScriptConfig.json 坏 JSON
+        # 补充直测 plan.py 另外两处读不到：周本记账读不到 + scripts.yaml 坏 YAML
         wb_dir = tmp / "wb_cfg"
         wb_dir.mkdir()
         (wb_dir / "FarmEchoTask.json").write_text(json.dumps({
@@ -504,7 +501,7 @@ def _g2_schema_and_negative_behavior(root: Path) -> None:
 
         bad_quick = tmp / "bad_quick"
         (bad_quick / "config").mkdir(parents=True)
-        (bad_quick / "config" / "ScriptConfig.json").write_text("{bad", encoding="utf-8")
+        (bad_quick / "config" / "scripts.yaml").write_text("order: [\n", encoding="utf-8")
         qd = bad_quick / "data" / "ww" / "Default" / "ConfigFile"
         qd.mkdir(parents=True)
         (qd / "DailyTask.json").write_text(json.dumps({
@@ -512,7 +509,7 @@ def _g2_schema_and_negative_behavior(root: Path) -> None:
             "Additional Tasks to Run After Daily Task": ["Some Task"],
         }), encoding="utf-8")
         q_bits = plan_mod._okww_plan_bits(bad_quick)
-        check("G2 负向(ScriptConfig 坏 JSON): 日报省略附加任务且 0 读不到词",
+        check("G2 负向(scripts.yaml 坏 YAML): 日报省略附加任务且 0 读不到词",
               any("读不到" in b or "附加" in b for b in q_bits), False)
 
         # 注入 1b: 单游戏卡池拉取失败 + render 仅出白名单正常行
@@ -566,8 +563,8 @@ def _g2_schema_and_negative_behavior(root: Path) -> None:
           any("维护公告：明日方舟 官方公告取不到" in m for _, m in spy.captured), True)
     check("G2 告警通道 100% 收到 plan.next_plan 全部读不到/未贴补丁 WARNING",
           ("巢穴补丁没贴上" in msgs, "FarmEchoTask.json 读不到" in msgs,
-           "周本记账读不到" in msgs, "ScriptConfig.json 读不到" in msgs,
-           "PlanConfig.json 里找不到" in msgs, "剿灭本周进度读不到" in msgs,
+           "周本记账读不到" in msgs, "scripts.yaml 读不到" in msgs,
+           "plans.yaml 里找不到" in msgs, "剿灭本周进度读不到" in msgs,
            "明日方舟关卡设置读不到" in msgs, "终末地理智计划配置读不懂" in msgs),
           (True, True, True, True, True, True, True, True))
 
@@ -712,23 +709,24 @@ def _g2_hardening_checks(root: Path) -> None:
     state_dir.mkdir()
     automas = tmp / "AUTO-MAS"
     (automas / "config").mkdir(parents=True)
-    (automas / "config" / "QueueConfig.json").write_text(json.dumps({
-        "instances": [{"uid": "q1"}],
-        "q1": {
-            "Info": {"Name": "Evening-MAA", "TimeEnabled": True, "AfterAccomplish": "NoAction"},
-            "SubConfigsInfo": {
-                "TimeSet": {"t1": {"Info": {"Enabled": True, "Time": "21:30"}}},
-                "QueueItem": {"i1": {"Info": {"ScriptId": "s1"}}},
-            },
-        },
-    }), encoding="utf-8")
-    (automas / "config" / "ScriptConfig.json").write_text(json.dumps({
-        "instances": [{"uid": "s1"}],
-        "s1": {
-            "Info": {"Name": "arknights", "Path": r"D:\MAA"},
-            "SubConfigsInfo": {"UserData": {"u1": {"Info": {"Name": "arknights"}, "Task": {}}}},
-        },
-    }), encoding="utf-8")
+    write_mas_yaml(
+        automas,
+        queues=mas_coll([
+            mas_queue(
+                "q1",
+                {"Name": "Evening-MAA", "TimeEnabled": True, "AfterAccomplish": "NoAction"},
+                times=[("t1", {"Info": {"Enabled": True, "Time": "21:30"}})],
+                items=[("i1", {"Info": {"ScriptId": "s1"}})],
+            ),
+        ]),
+        scripts=mas_coll([
+            mas_script(
+                "s1", "MaaConfig",
+                {"Info": {"Name": "arknights", "Path": r"D:\MAA"}},
+                users=[("u1", {"Info": {"Name": "arknights"}, "Task": {}})],
+            ),
+        ]),
+    )
 
     err_lines: list[str] = []
 

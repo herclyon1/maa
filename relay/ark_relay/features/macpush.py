@@ -62,6 +62,7 @@ class MacPush:
         self._busy = False           # a drain is running
         self._again = False          # a row came in while it ran: go round once more
         self._ok = True              # the last attempt reached the Mac
+        self._load_failed = False    # True when startup read hit OSError; never clobber disk queue
         self._queue: list[dict] = self._load()
 
     @property
@@ -89,13 +90,37 @@ class MacPush:
                         QUEUE_FILE, type(exc).__name__, aside.name)
             return []
         except OSError as exc:
-            log.info("%s 读不出来（%s），按空队列处理", QUEUE_FILE, type(exc).__name__)
+            self._load_failed = True
+            log.debug("%s 读不出来（%s: %s），暂不覆写磁盘队列以免丢掉未送出的报警",
+                      QUEUE_FILE, type(exc).__name__, exc)
+            log.warning("本地待发报警队列读不出来，暂不覆写磁盘队列以免丢掉未送出的报警", exc_info=True)
             return []
+        self._load_failed = False
         return [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
 
     def _save(self) -> None:
         """Write the queue (called with the lock held)."""
         from ark_relay.core.config import atomic_write_text  # noqa: PLC0415
+        if self._load_failed:
+            # 启动时磁盘队列可读失败，先重试读回并合并旧队列；若仍不可读绝不 unlink/覆盖原文件。
+            try:
+                raw = self._path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                self._load_failed = False
+            except OSError as exc:
+                log.debug("%s 仍读不出来（%s: %s），跳过写回以免覆写未送出的报警",
+                          QUEUE_FILE, type(exc).__name__, exc)
+                log.warning("本地待发报警队列仍读不出来，跳过写回以免覆写未送出的报警", exc_info=True)
+                return
+            else:
+                try:
+                    old = json.loads(raw)
+                except ValueError:
+                    old = []
+                if isinstance(old, list):
+                    merged = [x for x in old if isinstance(x, dict)] + list(self._queue)
+                    self._queue = merged[-MAX_QUEUE:]
+                self._load_failed = False
         if not self._queue:
             self._path.unlink(missing_ok=True)
             return
@@ -151,7 +176,8 @@ class MacPush:
                     self._queue.pop(0)
                     self._save()
             if verdict == "drop":
-                log.info("Mac 拒收这条报警（%s），丢掉不再补：%s", why, head.get("title", ""))
+                log.debug("Mac 拒收这条报警（%s），丢掉不再补：%s", why, head.get("title", ""))
+                log.warning("Mac 拒收这条报警，丢掉不再补")
             else:
                 sent += 1
         if not self._ok:

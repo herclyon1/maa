@@ -37,23 +37,22 @@ that one file:
 
 The rule: whichever step fails, the machine is left with a relay that runs. The old
 relay (service `ark-relay`) was retired on 2026-10-11 (by a one-off script, removed 2026-11-17),
-so nothing here switches it on or off any more.
+so nothing here switches it on or off or checks for it any more (its service checked
+gone on the machine 2026-12-05).
 
 - `switch.py install`:
-  1. Refuse (exit 8, nothing changed, the new relay not started) while the old relay's
-     service still exists: two relays would both push and power off.
-  2. Hand AUTO-MAS the jobs it already does (`handover/automas_handover.py`: `plan`
+  1. Hand AUTO-MAS the jobs it already does (`handover/automas_handover.py`: `plan`
      must pass, then `apply`; skipped on an upgrade, when the handover's backup exists).
-  3. Register `\ArkRelay\main`.
-  4. Register (or update) and start the watchdog.
-  5. Start the relay. With someone logged on at the console, it must be running (its
+  2. Register `\ArkRelay\main`.
+  3. Register (or update) and start the watchdog.
+  4. Start the relay. With someone logged on at the console, it must be running (its
      mutex) within 60 s and still 15 s later, or this step fails. With nobody there the task cannot run
      yet; that is not a failure, and the watchdog starts it at logon.
 
-  If any step after 1 fails, the new relay is switched on again as it is (the watchdog
+  If any step fails, the new relay is switched on again as it is (the watchdog
   retries it and alerts) and AUTO-MAS's settings stay handed over; the way back to the
   version before is `launch.py rollback`. The installer shows why (a silent one exits 1). `/SKIPHANDOVER=1` on the
-  setup command line skips step 2 (for the cloud test machine, which has no AUTO-MAS).
+  setup command line skips step 1 (for the cloud test machine, which has no AUTO-MAS).
 - `switch.py revert` (by hand): changes nothing and exits 6; it says the way back is the
   previous version folder (`launch.py rollback`). It switched back to the old relay
   before that was retired.
@@ -70,7 +69,8 @@ so nothing here switches it on or off any more.
      uninstaller says so and ends without deleting a file.
   3. Remove the version folders' `state` junctions.
   4. Unregister the service and the task.
-  5. Remove what the old relay left (`legacy.py remove`, from
+  5. Remove what the old relay left and what the relay itself put outside its folder
+     (the OK-WW tasks and overlay, the ark-okww-* files: `legacy.py remove`, from
      `handover/legacy-items.json`). The uninstall removes everything except his data
      and his settings backups.
 

@@ -57,14 +57,15 @@ _RESTORE_OPTIONS = {
 def read_decls(maaend_dir) -> "tuple[list[dict], dict, dict, list[str], str]":
     """(pretasks, options, tasks, controller names, why) from MaaEnd's interface.json and
     the files it imports. why is "" when interface.json could be read."""
-    from ark_relay.core.mastercfg import _jsonc  # noqa: PLC0415 - MaaEnd's files are JSON with comments
+    from ark_relay.core import mastercfg  # noqa: PLC0415 - MaaEnd's files are JSON with comments
     if not maaend_dir:
         return [], {}, {}, [], "不知道 MaaEnd 装在哪"
     root = Path(str(maaend_dir))
     try:
-        iface = _jsonc(root / "interface.json")
+        iface = mastercfg.jsonc(root / "interface.json")
     except (OSError, ValueError, TypeError) as exc:
-        log.info("MaaEnd 的 interface.json 读不了：%s: %s", type(exc).__name__, exc)
+        log.debug("MaaEnd 的 interface.json 读不了：%s: %s", type(exc).__name__, exc)
+        log.warning("MaaEnd 的任务定义总表读不出来", exc_info=True)
         return [], {}, {}, [], "读不到 MaaEnd 的定义文件清单"
     pretasks: list[dict] = []
     opts: dict = {}
@@ -83,9 +84,10 @@ def read_decls(maaend_dir) -> "tuple[list[dict], dict, dict, list[str], str]":
         if not isinstance(rel, str):
             continue
         try:
-            take(_jsonc(root / rel))
+            take(mastercfg.jsonc(root / rel))
         except (OSError, ValueError, TypeError) as exc:
-            log.info("MaaEnd 的定义文件 %s 读不了：%s", rel, exc)
+            log.debug("MaaEnd 的定义文件 %s 读不了（%s: %s）", rel, type(exc).__name__, exc)
+            log.warning("MaaEnd 的部分定义文件读不出来，已跳过", exc_info=True)
     controllers = [str(c.get("name")) for c in iface.get("controller") or [] if isinstance(c, dict)]
     return pretasks, opts, tasks, controllers, ""
 

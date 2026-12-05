@@ -312,12 +312,8 @@ def _probe_remote_version(user_at: str) -> tuple[int, str]:
         sys.path.insert(0, _lib_dir)
     import powercut_guard as _pcg  # noqa: PLC0415
     _pcg.guard_or_exit(1, "shutdown_guard.py")
-    # One read-only SSH probe: current.txt first, fallback to legacy state.json versions.code.
-    cmd = (
-        'if exist "C:\\Program Files\\ArkRelay\\current.txt" '
-        '(type "C:\\Program Files\\ArkRelay\\current.txt") '
-        'else (type "C:\\ProgramData\\ark-relay\\state\\state.json")'
-    )
+    # One read-only SSH probe of the installed relay's version: current.txt is its only source.
+    cmd = 'type "C:\\Program Files\\ArkRelay\\current.txt"'
     try:
         r = subprocess.run(
             ["ssh", "-o", "ConnectTimeout=15", "-o", "BatchMode=yes", user_at, cmd],
@@ -327,13 +323,7 @@ def _probe_remote_version(user_at: str) -> tuple[int, str]:
         return 0, f"SSH 核验远端版本失败（{type(exc).__name__}）"
     out = (r.stdout or "").strip()
     if not out:
-        return 0, f"远端版本读不到（SSH rc={r.returncode}）"
-    if out.startswith("{"):
-        try:
-            ver = _ver_int(str((json.loads(out).get("versions") or {}).get("code") or ""))
-            return (ver, "") if ver else (0, "state.json 里没有有效的 versions.code")
-        except ValueError:
-            return 0, "state.json 无法解析"
+        return 0, f"远端版本读不到（current.txt，SSH rc={r.returncode}）"
     first = out.splitlines()[0].strip()
     ver = _ver_int(first)
     return (ver, "") if ver else (0, f"current.txt 内容异常：{first!r}")
@@ -399,6 +389,27 @@ def check_ssh1(repo: Path, user_at: str) -> str | None:
     return None
 
 
+# modes.alarm_hold, read straight from the relay's state.db (its only state source) by the
+# installed relay's own Python, since PowerShell has no SQLite. Fed on stdin; it prints one
+# line, ARKHOLD=<the value as JSON, null when unset> or ARKERR=<why>, never a traceback.
+RELAY_PY_WIN = r"C:\Program Files\ArkRelay\runtime\python\python.exe"
+STATE_DB_WIN = r"C:\ProgramData\ark-relay\state\state.db"
+HOLD_READER_PY = (
+    "import json, pathlib, sqlite3, sys\n"
+    "try:\n"
+    "    con = sqlite3.connect(pathlib.Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True, timeout=5)\n"
+    "    row = con.execute('SELECT value FROM kv WHERE section=? AND key=?', ('modes', 'alarm_hold')).fetchone()\n"
+    "    print('ARKHOLD=' + (json.dumps(json.loads(row[0])) if row else 'null'))\n"
+    "except Exception as exc:\n"
+    "    print('ARKERR=' + ascii(type(exc).__name__ + ': ' + str(exc)))\n"
+)
+
+
+def _ps_quote(text: str) -> str:
+    """A PowerShell single-quoted literal of `text` (a quote inside is doubled)."""
+    return "'" + text.replace("'", "''") + "'"
+
+
 def ps_atomic_guard_snippet(busy_names: str, out_file: str = "") -> str:
     tail = (
         f"if ($__refused) {{ [IO.File]::WriteAllText('{out_file}', 'WINPS_REFUSED: ' + $__refused, "
@@ -411,11 +422,11 @@ def ps_atomic_guard_snippet(busy_names: str, out_file: str = "") -> str:
         f"$__busy = @(Get-Process -Name {busy_names} -ErrorAction SilentlyContinue "
         "| ForEach-Object { $_.ProcessName } | Sort-Object -Unique); "
         "if ($__busy.Count) { return ('任务在跑: ' + ($__busy -join ', ')) }; "
-        "$__sf = 'C:\\ProgramData\\ark-relay\\state\\state.json'; "
-        "if (Test-Path -LiteralPath $__sf) { "
-        "$__st = Get-Content -LiteralPath $__sf -Raw -Encoding UTF8 | ConvertFrom-Json; "
-        "$__ah = $null; "
-        "if ($null -ne $__st -and $null -ne $__st.modes) { $__ah = $__st.modes.alarm_hold }; "
+        f"$__db = {_ps_quote(STATE_DB_WIN)}; "
+        "if (Test-Path -LiteralPath $__db) { "
+        f"$__rd = (@({_ps_quote(HOLD_READER_PY)} | & {_ps_quote(RELAY_PY_WIN)} -X utf8 - $__db) -join ' ').Trim(); "
+        "if ($LASTEXITCODE -ne 0 -or $__rd -notmatch '^ARKHOLD=(.*)$') { return ('状态库读不出: ' + $__rd) }; "
+        "$__ah = $Matches[1] | ConvertFrom-Json; "
         "if ($null -ne $__ah) { "
         "$__u = $__ah.until; "
         "if ($null -eq $__u -or ([string]$__u).Trim() -eq '') { return '故障留机锁状态损坏(缺少 until)' }; "
@@ -433,10 +444,16 @@ def ps_atomic_guard_snippet(busy_names: str, out_file: str = "") -> str:
     )
 
 
-def log_override(caller: str, reason: str) -> None:
+def log_override(caller: str, reason: str) -> bool:
+    """Write the OVERRIDE audit line for a shutdown let past the guard. True = written.
+
+    Fail-closed: a line that cannot be written means the override does not happen
+    (the caller refuses), so no shutdown ever gets past the guard without a trace.
+    ARK_ACTION_LOG=/dev/null is the caller's own explicit choice to keep no log
+    (tests), not a failure."""
     log_env = os.environ.get("ARK_ACTION_LOG", "")
-    if log_env == "/dev/null":
-        return
+    if log_env == os.devnull:
+        return True
     path = Path(log_env) if log_env else (Path.home() / ".cache/ark-relay/mac_actions.log")
     try:
         old_umask = os.umask(0o077)
@@ -449,8 +466,11 @@ def log_override(caller: str, reason: str) -> None:
             os.chmod(path, 0o600)
         finally:
             os.umask(old_umask)
-    except OSError:
-        pass
+    except OSError as exc:
+        print(f"{caller}: 越过关机守卫的审计行写不进 {path}（{type(exc).__name__}: {exc}），拒绝越过。",
+              file=sys.stderr)
+        return False
+    return True
 
 
 def _run_preflight(argv: list[str]) -> int:
@@ -469,7 +489,8 @@ def _run_preflight(argv: list[str]) -> int:
         return 0
     override = os.environ.get("ARK_SHUTDOWN_OVERRIDE", "")
     if override:
-        log_override(caller, override)
+        if not log_override(caller, override):
+            return 5
         print(f"{caller}: shutdown guard overridden: {override}", file=sys.stderr)
         return 0
     if kind == "launch":
@@ -529,8 +550,7 @@ def main(argv: list[str]) -> int:
         sys.stdout.write(ps_atomic_guard_snippet(busy, out_file))
         return 0
     if cmd == "log-override":
-        log_override(argv[1], argv[2] if len(argv) > 2 else "")
-        return 0
+        return 0 if log_override(argv[1], argv[2] if len(argv) > 2 else "") else 5
     return 2
 
 

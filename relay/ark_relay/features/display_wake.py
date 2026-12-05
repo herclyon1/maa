@@ -99,16 +99,26 @@ class Tail:
         self.path = path
         self._offset = 0
         self._tail = ""
+        self._read_err_warned = False
         if from_end:
             try:
                 self._offset = path.stat().st_size   # from now, not the lines of an earlier run
-            except OSError:
+            except FileNotFoundError:
                 pass
+            except OSError:
+                log.debug("初始化读取调度程序日志大小失败（%s）", path, exc_info=True)
+                log.warning("初始化读取调度程序日志大小失败", exc_info=True)
 
     def read(self) -> list[str]:
         try:
             size = self.path.stat().st_size
+        except FileNotFoundError:
+            return []
         except OSError:
+            if not self._read_err_warned:
+                self._read_err_warned = True
+                log.debug("读取调度程序日志状态失败（%s）", self.path, exc_info=True)
+                log.warning("读取调度程序日志状态失败，终末地亮屏监测暂时失明", exc_info=True)
             return []
         if size < self._offset:
             self._offset, self._tail = 0, ""
@@ -116,8 +126,15 @@ class Tail:
             with self.path.open("rb") as fh:
                 fh.seek(self._offset)
                 data = fh.read()
-        except OSError:
+        except FileNotFoundError:
             return []
+        except OSError:
+            if not self._read_err_warned:
+                self._read_err_warned = True
+                log.debug("读取调度程序日志内容失败（%s）", self.path, exc_info=True)
+                log.warning("读取调度程序日志内容失败，终末地亮屏监测暂时失明", exc_info=True)
+            return []
+        self._read_err_warned = False
         if not data:
             return []
         self._offset += len(data)
@@ -242,7 +259,11 @@ def start(cfg) -> bool:
     waker, tail = Waker(), Tail(debug / "app.log")
     guard = KeepAwakeGuard()
     changed = threading.Event()
+    coalesce = threading.Event()
     watching = watch.start(debug, changed)
+    if not watching:
+        log.debug("挂不上调度程序 debug 目录变更通知（%s），退回每 %.0f 秒检查一次", debug, POLL_SECONDS)
+        log.warning("挂不上调度程序日志目录变更通知，终末地亮屏监测退回每 %.0f 秒检查一次", POLL_SECONDS)
 
     def _wake_locked() -> bool:
         with acquire_desktop_lock(timeout=30.0):
@@ -251,9 +272,16 @@ def start(cfg) -> bool:
     def run() -> None:
         try:
             while True:
-                if changed.wait(timeout=POLL_SECONDS):
+                if watching and waker.until is None:
+                    wait_s = None
+                elif waker.until is not None:
+                    rem = (waker.until - datetime.now(tz=SERVER_TZ)).total_seconds()
+                    wait_s = min(POLL_SECONDS, max(0.5, rem))
+                else:
+                    wait_s = POLL_SECONDS
+                if changed.wait(timeout=wait_s):
                     changed.clear()
-                    threading.Event().wait(COALESCE_SECONDS)
+                    coalesce.wait(COALESCE_SECONDS)
                 try:
                     step(waker, tail, _wake_locked, datetime.now(tz=SERVER_TZ), guard=guard)
                 except Exception:

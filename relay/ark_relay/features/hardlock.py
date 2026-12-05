@@ -60,12 +60,23 @@ ORDERS_WHILE_LOCKED = frozenset({"debug_mode"})
 # the 150 minutes before a power-on is stretched over the next cycle (modes.set_debug,
 # CURRENT_CYCLE_MIN), so it can hold past 08:40; while locked, nothing holds the machine on in
 # the CUT_LEAD_MIN before the cut (shutdown._locked_verdict, code GO_CUT).
-POWER_CUT = os.environ.get("ARK_POWER_CUT", "08:40")
+_POWER_CUT_DEFAULT = os.environ.get("ARK_POWER_CUT", "08:40")
+POWER_CUT = _POWER_CUT_DEFAULT
+
+
+def power_cut() -> str:
+    """调用期读取 ARK_POWER_CUT（避免 import 早于 .env 加载锁死），同时兼容测试改写 hardlock.POWER_CUT。"""
+    if POWER_CUT != _POWER_CUT_DEFAULT:
+        return POWER_CUT
+    return os.environ.get("ARK_POWER_CUT", "08:40")
+
+
 CUT_LEAD_MIN = 15
 GO_CUT = "go-cut"
 # How often a locked relay puts AUTO-MAS's queue timers back to off (timers_off).
 TIMERS_EVERY_S = 60
-_timers_at = [0.0]
+_timers_at_map: dict[str, float] = {}
+_LOCK_ERR_SAID: set[tuple[str, str]] = set()
 REFUSED = "🔒 硬锁中，不可用（用户 11-26 令）：{what}没做。逐个根治、独立子代理确认验收后才解除。"
 
 
@@ -131,19 +142,43 @@ def active(state_dir, kind: str = "relay") -> bool:
         if not state_dir:
             return False
     path = Path(state_dir) / lock_file
+    sd_key = str(Path(state_dir))
     try:
         sticky = _store(state_dir).get("modes", mark)
-    except Exception:  # noqa: BLE001 - cannot tell whether it was ever locked: locked (fail-closed)
+        _LOCK_ERR_SAID.discard((sd_key, f"sticky:{mark}"))
+    except Exception as exc:  # noqa: BLE001 - cannot tell whether it was ever locked: locked (fail-closed)
+        ek = (sd_key, f"sticky:{mark}")
+        if ek not in _LOCK_ERR_SAID:
+            _LOCK_ERR_SAID.add(ek)
+            log.debug("硬锁状态库读取失败（%s/%s：%s: %s），fail-closed 保守按硬锁生效处理",
+                      state_dir, mark, type(exc).__name__, exc)
+            log.error("硬锁状态库读取失败，保守按硬锁生效处理", exc_info=True)
         sticky = {"unreadable": True}
     try:
         raw = path.read_text(encoding="utf-8-sig")
+        _LOCK_ERR_SAID.discard((sd_key, f"file:{lock_file}"))
     except FileNotFoundError:
+        _LOCK_ERR_SAID.discard((sd_key, f"file:{lock_file}"))
+        _LOCK_ERR_SAID.discard((sd_key, f"json:{lock_file}"))
         return bool(sticky)
-    except OSError:
+    except OSError as exc:
+        ek = (sd_key, f"file:{lock_file}")
+        if ek not in _LOCK_ERR_SAID:
+            _LOCK_ERR_SAID.add(ek)
+            log.debug("硬锁文件 %s 读取失败（%s: %s），fail-closed 保守按硬锁生效处理",
+                      path, type(exc).__name__, exc)
+            log.error("硬锁文件读取失败，保守按硬锁生效处理", exc_info=True)
         return True
     try:
         data = json.loads(raw)
-    except ValueError:
+        _LOCK_ERR_SAID.discard((sd_key, f"json:{lock_file}"))
+    except ValueError as exc:
+        ek = (sd_key, f"json:{lock_file}")
+        if ek not in _LOCK_ERR_SAID:
+            _LOCK_ERR_SAID.add(ek)
+            log.debug("硬锁文件 %s JSON 损坏（%s: %s），fail-closed 保守按硬锁生效处理",
+                      path, type(exc).__name__, exc)
+            log.error("硬锁文件内容损坏，保守按硬锁生效处理", exc_info=True)
         data = None
     if isinstance(data, dict) and released_ok(data.get("release"), kind):
         if sticky:
@@ -175,7 +210,7 @@ def scheduled_boot(booted: datetime, boot_times=None) -> bool:
     """Was this boot one of the scheduled power-ons (not a boot by hand)?"""
     if boot_times is None:
         from ark_relay.features import modes  # noqa: PLC0415
-        boot_times = modes.BOOT_TIMES
+        boot_times = modes.boot_times()
     b = booted.astimezone(SERVER_TZ)
     for day in (-1, 0, 1):
         for hhmm in boot_times:
@@ -193,24 +228,24 @@ def before_power_cut(now: datetime) -> bool:
     """Inside the CUT_LEAD_MIN before the plug cuts the mains (POWER_CUT)?"""
     cur = now.astimezone(SERVER_TZ)
     try:
-        hh, mm = (int(x) for x in POWER_CUT.split(":"))
+        hh, mm = (int(x) for x in power_cut().split(":"))
     except ValueError:
         return False
     cut = cur.replace(hour=hh, minute=mm, second=0, microsecond=0)
     return cut - timedelta(minutes=CUT_LEAD_MIN) <= cur < cut
 
 
-def timers_off(mas, force: bool = False) -> list[str]:
+def timers_off(mas, force: bool = False, *, key: str = "") -> list[str]:
     """Put every AUTO-MAS queue's timer (TimeEnabled) and start-up run (StartUpMode) back to off.
 
     AUTO-MAS starts a shift from its own timer, not through the relay, so the lock re-asserts
-    the off state itself (at most every TIMERS_EVERY_S) instead of trusting nobody turns it back
-    on (11-26: a direct API call or an unlocked checkout's estop.sh --restore would). Returns the
-    queue names it had to switch off."""
+    the off state itself (at most every TIMERS_EVERY_S, isolated per key/caller) instead of
+    trusting nobody turns it back on. Returns the queue names it had to switch off."""
+    slot = str(key) if key else f"id:{id(mas)}"
     now = time.monotonic()
-    if not force and now - _timers_at[0] < TIMERS_EVERY_S:
+    if not force and now - _timers_at_map.get(slot, 0.0) < TIMERS_EVERY_S:
         return []
-    _timers_at[0] = now
+    _timers_at_map[slot] = now
     have = mas("/api/queue/get")["data"]
     out = []
     for qid, q in (have or {}).items():

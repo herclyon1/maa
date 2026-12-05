@@ -18,7 +18,9 @@ relay picks up the new ones without a restart.
 """
 from __future__ import annotations
 
+import os
 import re
+import threading
 import xml.etree.ElementTree as ET
 import logging
 import bisect
@@ -32,9 +34,8 @@ from ark_relay.core.wuwa_tables import wuwa_forgery, wuwa_tacet
 from ark_relay.core.config import okww_root
 
 PO_REL = Path("data") / "apps" / "ok-ww" / "working" / "i18n" / "zh_CN" / "LC_MESSAGES" / "ok.po"
-TS_REL = (Path("data") / "apps" / "ok-ww" / "python" / "Lib" / "site-packages" / "ok" / "ui" / "qt"
-          / "i18n" / "zh_CN.ts")
-TS_WORK_REL = Path("data") / "apps" / "ok-ww" / "working" / "ok" / "ui" / "qt" / "i18n" / "zh_CN.ts"
+# OK-WW's Qt catalog: on the machine only the working copy exists (checked 12-05).
+TS_REL = Path("data") / "apps" / "ok-ww" / "working" / "ok" / "ui" / "qt" / "i18n" / "zh_CN.ts"
 
 _HAN = re.compile(r"[\u4e00-\u9fff]")
 _LATIN = re.compile(r"[A-Za-z]")
@@ -140,7 +141,10 @@ def ts_pairs(text: str) -> list[tuple[str, str]]:
     vanished is not compiled into the .qm the program runs with, so it is left out."""
     try:
         root = ET.fromstring(text)
-    except ET.ParseError:
+    except ET.ParseError as exc:
+        _lg = logging.getLogger("ark.outcome")
+        _lg.debug("解析 OK-WW 翻译表 zh_CN.ts 失败：%s", exc)
+        _lg.warning("解析鸣潮脚本界面翻译表失败", exc_info=True)
         return []
     pairs = []
     for msg in root.iter("message"):
@@ -248,6 +252,7 @@ def build(pairs: list[tuple[str, str]]) -> Tables:
     return t
 
 
+_CACHE_LOCK = threading.Lock()
 _CACHE: dict[str, tuple[tuple, Tables]] = {}
 
 
@@ -266,20 +271,30 @@ def tables(okww_dir: Path | None = None) -> Tables:
     """The reverse tables from the catalogs under OK-WW's install root, rebuilt when a file changes;
     empty tables when neither catalog is there."""
     root = Path(okww_dir) if okww_dir else config.okww_root()
-    po, ts_work, ts_legacy = root / PO_REL, root / TS_WORK_REL, root / TS_REL
-    ts = ts_work if ts_work.is_file() else ts_legacy
-    stamp = _stamp(po, ts_work, ts_legacy)
-    got = _CACHE.get(str(root))
-    if got and got[0] == stamp:
-        return got[1]
+    po, ts = root / PO_REL, root / TS_REL
+    stamp = _stamp(po, ts)
+    with _CACHE_LOCK:
+        got = _CACHE.get(str(root))
+        if got and got[0] == stamp:
+            return got[1]
     pairs: list[tuple[str, str]] = []
+    read_failed = False
     for path, parse in ((po, po_pairs), (ts, ts_pairs)):
         try:
-            pairs += parse(path.read_text(encoding="utf-8", errors="replace"))
-        except OSError:
-            pass
+            raw = path.read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            read_failed = True
+            _lg = logging.getLogger("ark.outcome")
+            _lg.debug("读取 OK-WW 翻译文件 %s 失败：%s", path.name, exc)
+            _lg.warning("读取鸣潮脚本翻译文件失败", exc_info=True)
+            continue
+        pairs += parse(raw)
     t = build(pairs)
-    _CACHE[str(root)] = (stamp, t)
+    if not read_failed:
+        with _CACHE_LOCK:
+            _CACHE[str(root)] = (stamp, t)
     return t
 
 
@@ -388,7 +403,6 @@ def error_lines(script: str, text: str) -> "list[str]":
     if mark is None:
         return []
     if script == "OK-WW":
-        pass
         text = normalize_okww_log(text)
     return [ln.rstrip() for ln in text.splitlines() if mark.search(ln)]
 
@@ -750,7 +764,7 @@ _NEST_UNREACHABLE = re.compile(r"nightmare nest unreachable")
 #   NightmareNestTask:nightmare nest: 传送两次都不过去，这一轮不打了 go_nest:48:18（梦枢天罗残象聚落）
 _NEST_GAVE_UP = re.compile(r"nightmare nest: 传送两次都不过去，这一轮不打了 \S+（([^）\n]*)）")
 # The overrides' line when find_nest could not be installed at all: no nests this run
-# rather than upstream's 「every nest that reads 0」 (ark_overrides.tasks.py, NightmareNestTask.run).
+# rather than upstream's 「every nest that reads 0」 (okww_files/parts/echo_nest.py.txt, NightmareNestTask.run).
 _NEST_FILTER_MISSING = "只刷指定点位的改动没装上，这一轮不刷巢穴"
 # The overrides' find_nest when a wanted nest's name was read and its count was not
 # (NEST_COUNT_UNREAD there): stopped on that page, with screenshot nest_count_unread.
@@ -778,14 +792,14 @@ _BOSS_SHORT = re.compile(_STAMINA_TASK + r"强敌领奖：体力 -?\d+ \+ 备用
 # DomainTask.py:73 (FarmEchoTask's own 「farm 4c: …」 is not stamina farming).
 _STAMINA_DIED = re.compile(_STAMINA_TASK + r"farm_(?:tacet|domain): exceeded recovery retries \((\d+)\)")
 # A stamina reading. Our get_stamina override logs 「…按没读到处理（-1）…」 and returns -1
-# when 数/数 could not be read (okww_files/ark_overrides.tasks.py _read_stamina);
+# when 数/数 could not be read (okww_files/parts/stamina_daily.py.txt _read_stamina);
 # upstream then compares -1 with one run's cost and says 「used all stamina」 /
 # 「not enough stamina」 though nothing was read (TacetTask.py:61-66, DomainTask.py:61-63).
 # A real reading is logged by info_set (BaseWWTask.py:422; -1 does not match).
 _STAMINA_READ = re.compile(_STAMINA_TASK + r"(?:[^\n]*(按没读到处理（-1）)|info_set current_stamina \d)")
 STAMINA_UNREAD_SAY = "体力读不出来，没刷"
 # The 「不刷体力」 flag file was there: the overlay's farm hook logs this line and
-# returns without farming (okww_files/ark_overrides.tasks.py, _farm_hook). Only the
+# returns without farming (okww_files/parts/stamina_daily.py.txt, _farm_hook). Only the
 # line's start is matched: the rest names the file, a word the texts gate keeps out
 # of the relay's literals; no other overlay line starts this way.
 _STAMINA_FLAGGED = re.compile(_STAMINA_TASK + r"刷体力已禁用（")
@@ -801,12 +815,12 @@ _DAILY_POINTS = re.compile(r"info_set total daily points (\d+)")
 # at 180 it skips the farm with no line of its own (:117-128).
 _DAILY_PROGRESS = re.compile(r"DailyTask:info_set current daily progress (\d+)")
 # The overlay's claim_daily then farms what upstream skipped (「刷到空」), saying so
-# first, and logs an error line when that farm raised (okww_files/ark_overrides.tasks.py
+# first, and logs an error line when that farm raised (okww_files/parts/stamina_daily.py.txt
 # claim_daily_after_farm).
 _LEFTOVER_FARM = re.compile(r"DailyTask:(上游这趟不刷体力（[^）\n]*）)")
 _LEFTOVER_FAILED = re.compile(r"DailyTask:补刷体力出错，照常领日常奖励: ([^\n]*)")
 # The overlay's line when a failed step had the game's 「连接已断开｜账号在别处登录」 notice on
-# screen (okww_files/ark_overrides.tasks.py KICKED_LINE): the account was logged in somewhere
+# screen (okww_files/parts/common.py.txt KICKED_LINE): the account was logged in somewhere
 # else and the game went off the server, so the reason is that, not the step's own error
 # (11-20 11:03: 「按 F2 打不开图鉴——先核对键位」 was said for it).
 KICKED_LINE = "鸣潮账号在别处登录，游戏被顶下线："
@@ -819,7 +833,7 @@ _RUN_BOUNDS = ("Daily Task Completed", " MainThread ok:pyappify ")
 # Full value of the daily activity meter; the reading can go above it.
 _DAILY_POINTS_TARGET = 100
 
-# The overlay's daily-chest lines (okww_files/ark_overrides.tasks.py DAILY_*): every
+# The overlay's daily-chest lines (okww_files/parts/stamina_daily.py.txt DAILY_*): every
 # chest up to the points is clicked and checked for the claimed tick. A chest not
 # claimed is an item undone; so are points under 100, saying only the score
 # (docs/NOTIFICATIONS.md, 「⚠️ 这一轮没干完」).
@@ -846,7 +860,7 @@ WEEKLY_CLAIM_SAME = re.compile(r"周本领奖：回读次数没变（(\d+)/3）�
 WEEKLY_CLAIM_UNREAD = "周本领奖：回读没读到本周剩余次数"
 # The pre-entry reading, e.g. 「本周剩余可收取次数：2/3」 inside 周本本周剩余次数原文.
 WEEKLY_READ = re.compile(r"本周剩余可收取次数[：:]\s*(\d+)\s*[/／]\s*(\d+)")
-# The overlay's end-as-failed mark (okww_files/ark_overrides.tasks.py FAILED_MARK)
+# The overlay's end-as-failed mark (okww_files/parts/common.py.txt FAILED_MARK)
 # and the line it starts.
 FAILED_MARK = "这一趟按失败结束："
 _WEEKLY_FAILED = re.compile(FAILED_MARK + r"(.+)")
@@ -982,8 +996,27 @@ def latest_okww_run_log(history_dir) -> "tuple[Path, str] | None":
                 logs.append(f)
     if not logs:
         return None
-    newest = max(logs, key=lambda f: f.stat().st_mtime)
-    return newest, newest.read_text(encoding="utf-8", errors="replace")
+    best: tuple[float, Path] | None = None
+    for f in logs:
+        try:
+            mt = f.stat().st_mtime
+        except OSError as exc:
+            _lg = logging.getLogger("ark.outcome")
+            _lg.debug("读取 OK-WW 日志时间 %s 失败：%s", f.name, exc)
+            _lg.warning("读取鸣潮脚本日志时间失败，已跳过该文件", exc_info=True)
+            continue
+        if best is None or mt > best[0]:
+            best = (mt, f)
+    if best is None:
+        return None
+    newest = best[1]
+    try:
+        return newest, newest.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        _lg = logging.getLogger("ark.outcome")
+        _lg.debug("读取最新 OK-WW 运行日志 %s 失败：%s", newest.name, exc)
+        _lg.warning("读取最新鸣潮脚本运行日志失败", exc_info=True)
+        return None
 
 
 _PATCH_EFFECTS = (
@@ -1055,6 +1088,7 @@ BEHAVIOUR_TESTS = {
     "BaseWWTask.walk_to_treasure": "test_okww.py",
     "BaseWWTask.find_f_with_text": "test_okww.py",
     "BaseWWTask.pick_f": "test_okww.py",
+    "BaseWWTask.tr": "test_okww.py",
     "DailyTask.get_total_daily_points": "test_okww.py",
 }
 
@@ -1218,7 +1252,7 @@ def battle_pass_checks(text: str) -> list[Check]:
         return [Check(texts.OKWW_BATTLE_PASS_LABEL, True,
                       texts.OKWW_BATTLE_PASS_RETRIED if _BATTLE_PASS_RETRY in text else "")]
     if _BATTLE_PASS_UNCHECKED in text:
-        return [Check(texts.OKWW_BATTLE_PASS_LABEL, True, texts.OKWW_BATTLE_PASS_UNCHECKED)]
+        return [Check(texts.OKWW_BATTLE_PASS_LABEL, False, texts.OKWW_BATTLE_PASS_UNCHECKED)]
     return []
 
 
@@ -1327,7 +1361,7 @@ def okww_checks(text: str, *, expect_nest: bool, expect_daily: bool = True,
         done = _DAILY_DONE in text
         out.append(Check("今日日常此前已完成，本轮仅领奖", done,
                          "" if done else "但连领奖收尾都没跑完"))
-        expect_daily = expect_stamina = False
+        expect_daily = False
         expect_nest = expect_nest and "NightmareNestTask" in text
 
     if expect_daily:
@@ -1504,8 +1538,14 @@ def _maaend_segments(text: str):
             t0, t1 = _MAAEND_TS.match(lines[start[0]]), _MAAEND_TS.match(line)
             if t0 and t1:
                 fmt = "%Y-%m-%d %H:%M:%S"
-                secs = int((datetime.strptime(t1.group(1), fmt)
-                            - datetime.strptime(t0.group(1), fmt)).total_seconds())
+                try:
+                    secs = int((datetime.strptime(t1.group(1), fmt)
+                                - datetime.strptime(t0.group(1), fmt)).total_seconds())
+                except ValueError as exc:
+                    _lg = logging.getLogger("ark.outcome")
+                    _lg.debug("解析终末地任务耗时时间戳失败：%s", exc)
+                    _lg.warning("解析终末地任务耗时时间失败，耗时暂记为 0", exc_info=True)
+                    secs = 0
             yield start[1], seg, secs
             start = None
 
@@ -1626,7 +1666,9 @@ def maaend_checks(text: str, on_error_names: list[str], own_log: bool = False,
                          f"有 {len(all_names)} 张出错截图："
                          + "、".join(all_names[:3])))
     elif on_error_names:
-        out.append(Check(f"出错截图 {len(on_error_names)} 张（已重试恢复）", True))
+        out.append(Check("界面没卡住", False,
+                         f"运行中产生 {len(on_error_names)} 张未归类出错截图："
+                         + "、".join(on_error_names[:3])))
     else:
         out.append(Check("界面没卡住", True))
     return out
@@ -1793,7 +1835,7 @@ _OKWW_TACET_INDEX = re.compile(r"info_set Teleport to Tacet Suppression (\d+)")
 
 
 _LOG_DAY = re.compile(r"\d{4}-\d{2}-\d{2}(?= \d\d:\d\d)")
-# The overlay's boss-material lines (ark_overrides.tasks.py BOSS_LINE): a claim, and the count read
+# The overlay's boss-material lines (okww_files/parts/boss_material.py.txt BOSS_LINE): a claim, and the count read
 # on the 培养目标 page before each lap (「强敌领奖：莉莉的共鸣者突破材料 1/46」).
 _OKWW_BOSS_CLAIM = "强敌领奖：领了一次"
 _OKWW_BOSS_COUNT = re.compile(r"强敌领奖：(\S+?)的(\S+?) (\d+)/(\d+)")
@@ -2223,8 +2265,11 @@ def parse_okww_log(log_path: Path) -> dict:
     _okww_farm_fields(text, out)
     _okww_stamina_left(text, out, readings)
     _okww_progress(text, out)
-    if steps := _okww_steps(text, entries):
+    steps, step_errors = _okww_steps_split(text, entries)
+    if steps:
         out["okww_steps"] = steps
+    if step_errors:
+        out["okww_step_errors"] = step_errors
     if "游戏更新成功, 游戏即将重启" in text:
         out["okww_restart_dialog"] = True
         out["okww_client_change"], out["okww_client_files"] = _client_change(log_path, text)
@@ -2234,15 +2279,18 @@ def parse_okww_log(log_path: Path) -> dict:
 _OKWW_TS = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", re.M)
 
 
+_CLIENT_SCAN_LIMIT = 4000
+_CLIENT_SKIP_DIRS = frozenset({"saved", "logs", "crashes", "cache", "webcache", "shader_cache"})
+
+
 def _client_change(log_path: Path, text: str) -> "tuple[str, list[str]]":
     """What the game client changed on disk during this run: (「none」 (nothing
     outside saves) / 「anticheat」 (only files under AntiCheatExpert) / 「patch」
     (anything else) / 「unknown」 (game root not found), the changed paths relative
     to the game root, at most twelve).
 
-    OK-WW logs 「游戏更新成功, 游戏即将重启」 for any dialog that says 游戏即将重启
-    (BaseWWTask.py:777), including an anti-cheat refresh, so the files on disk
-    decide which it was.
+    优先只扫描游戏可执行目录（Client/Binaries/Win64）与资源包目录（Client/Content/Paks），
+    并跳过 Saved/Logs 等目录、设置文件上限，彻底杜绝同步全量 rglob("*") 扫描数万文件卡死。
     """
     stamps = _OKWW_TS.findall(text)
     if not stamps:
@@ -2255,22 +2303,65 @@ def _client_change(log_path: Path, text: str) -> "tuple[str, list[str]]":
     root = wuwa_game_root(log_path)
     if root is None:
         return "unknown", []
+    client_dir = root / "Client"
+    if not client_dir.is_dir():
+        return "none", []
     anticheat: list[str] = []
     other: list[str] = []
-    for p in (root / "Client").rglob("*"):
+    lo_ts, hi_ts = lo.timestamp(), hi.timestamp()
+    scanned = 0
+
+    # 优先扫描关键更新目录（Win64 含 AntiCheatExpert，Paks 含资源热更包），再补扫 Client 根层
+    scan_roots: list[tuple[Path, bool]] = []
+    for rel_sub in (Path("Binaries") / "Win64", Path("Content") / "Paks"):
+        sub = client_dir / rel_sub
+        if sub.is_dir():
+            scan_roots.append((sub, True))
+    scan_roots.append((client_dir, False))
+
+    seen_files: set[str] = set()
+
+    def _inspect_file(p: Path) -> None:
+        nonlocal scanned
+        key = str(p)
+        if key in seen_files:
+            return
+        seen_files.add(key)
+        scanned += 1
         try:
-            if not p.is_file():
-                continue
             rel = str(p.relative_to(root))
             if "\\Saved\\" in rel or "/Saved/" in rel or ".quality" in rel:
-                continue
-            if lo.timestamp() <= p.stat().st_mtime <= hi.timestamp():
-                # Shown as the part under Client\Binaries\Win64 when it is there:
-                # 「AntiCheatExpert\pld.dat」 says more than the full path.
+                return
+            if lo_ts <= p.stat().st_mtime <= hi_ts:
                 short = rel.split("Win64" + ("\\" if "\\" in rel else "/"), 1)[-1]
                 (anticheat if "AntiCheatExpert" in rel else other).append(short)
         except OSError:
+            return
+
+    for base_dir, recursive in scan_roots:
+        if scanned >= _CLIENT_SCAN_LIMIT:
+            break
+        if not recursive:
+            try:
+                with os.scandir(base_dir) as it:
+                    for ent in it:
+                        if scanned >= _CLIENT_SCAN_LIMIT:
+                            break
+                        if ent.is_file(follow_symlinks=False):
+                            _inspect_file(Path(ent.path))
+            except OSError:
+                continue
             continue
+        for cur_root, dirnames, filenames in os.walk(base_dir):
+            dirnames[:] = [d for d in dirnames if d.lower() not in _CLIENT_SKIP_DIRS]
+            cur_path = Path(cur_root)
+            for fn in filenames:
+                if scanned >= _CLIENT_SCAN_LIMIT:
+                    break
+                _inspect_file(cur_path / fn)
+            if scanned >= _CLIENT_SCAN_LIMIT:
+                break
+
     if other:
         return "patch", sorted(other)[:12]
     return ("anticheat", sorted(anticheat)[:12]) if anticheat else ("none", [])
@@ -2482,14 +2573,19 @@ def _nest_step(text: str) -> str:
     return line
 
 
-def _okww_steps(text: str, entries: int) -> list[str]:
-    """The step list in the daily report's 「备注」, each item marked with its
-    own success or failure.
+_CLEAN_NEST_STATES = frozenset({"fought", "full"})
+
+
+def _okww_steps_split(text: str, entries: int) -> "tuple[list[str], list[str]]":
+    """把 OK-WW 步骤拆分为纯白名单完成项 (`okww_steps`) 与异常/报错明细 (`okww_step_errors`)。
+
+    - `okww_steps` 严格只放正常完成的业务产出（供用户日报与 handle._weekly_gates 使用），绝不含任何报错文案；
+    - `okww_step_errors` 存放未进本、传送失败、补丁缺失、周本异常、周常乐园未读到完成等异常项（仅推群与技术日志）。
     """
-    # Listed: the farmed domain, Nightmare Nests, the weekly boss, the weekly
-    # garden and echo merging; each with its own outcome. Mail, radio and daily
-    # rewards are not listed.
-    steps = []
+    steps: list[str] = []
+    step_errors: list[str] = []
+    t = _task_lines(text)
+
     for needle, name in (
         ("ForgeryTask:", _forgery_label(text)),
         ("TacetTask:", "无音区"),
@@ -2500,39 +2596,40 @@ def _okww_steps(text: str, entries: int) -> list[str]:
         if entries:
             steps.append(f"{name} ×{entries}")
         else:
-            steps.append(f"{name}（未进本）")
+            step_errors.append(f"{name}（未进本）")
+
     if "NightmareNestTask:" in text:
-        steps.append(_nest_step(text))
-    # The weekly boss; handle.py books the week from this step.
-    t = _task_lines(text)
+        nst = nest_state(text)
+        nest = "残象聚落" if "canxiang" in text else "梦魇巢穴"
+        if nst in _CLEAN_NEST_STATES:
+            steps.append(nest + _NEST_STEP[nst])
+            if _NEST_ADAPTED in text:
+                step_errors.append(f"{nest}（只刷指定点位的过滤按 OK-WW 新版适配，请核对）")
+        else:
+            step_errors.append(_nest_step(text))
+
+    # The weekly boss; handle.py books the week from 「周本…已完成」 in okww_steps.
     if "Teleport to Boss Weekly Challenge" in t:
-        # Only a claim the overlay re-read the counter for counts (outcome.weekly_claims);
-        # 「已点确认」 alone is a click, not a claim. handle.py books the week on
-        # 「周本…已完成」, so no unverified / dropped-lap wording below may contain 已完成.
         c = weekly_claims(t)
         claims, tried = c["verified"], c["attempted"]
         unverified = weekly_unverified(c)
         left = [int(m) for m in re.findall(r"本周剩余可收取次数[：:]\s*(\d+)\s*/", t)]
-        # The same shortage reading as the run's result check (outcome.WEEKLY_SHORT).
         short = bool(WEEKLY_SHORT.search(t))
         stopped = _WEEKLY_FAILED.search(t)
         incomplete = weekly_incomplete_reason(t, c)
         if "本周周本次数已领满" in t and not tried:
-            # Read 0/3 before entering and skipped: full, but not by this run.
             steps.append("周本（已完成：进本前读到本周 0/3，早已领满，这一趟没领）")
         elif "Teleport to boss failed" in t and not tried:
-            steps.append("周本（没进本，一次没打，原因见失败于）")
+            step_errors.append("周本（没进本，一次没打，原因见失败于）")
         elif short and not tried:
-            # The overrides' own skip lines (old and current wording).
-            steps.append("周本（奖励没领：结晶波片不足，这一趟没打）")
+            step_errors.append("周本（奖励没领：结晶波片不足，这一趟没打）")
         elif "farm 4c error" in t:
-            steps.append(f"周本（领了 {claims} 次，之后出错，原因见失败于）" if claims
-                         else f"周本（{unverified}，之后出错，原因见失败于）" if tried
-                         else "周本（没做完，原因见失败于）")
+            step_errors.append(f"周本（领了 {claims} 次，之后出错，原因见失败于）" if claims
+                               else f"周本（{unverified}，之后出错，原因见失败于）" if tried
+                               else "周本（没做完，原因见失败于）")
         elif not claims and ("收取物资次数已达到上限" in t or (left and left[-1] == 0 and not tried)):
             steps.append("周本（已完成，本周已领满）")
         elif claims:
-            # The newest reading of the game's counter, pre-entry or read-back.
             remain = weeklyboss.left_after_claims(t)
             if remain is None:
                 where = "本周剩余次数没读到"
@@ -2543,28 +2640,30 @@ def _okww_steps(text: str, entries: int) -> list[str]:
             extra = f"；另有{unverified}" if unverified else ""
             if short:
                 extra += "；剩下的奖励没领：结晶波片不足"
-            if (stopped and not short) or incomplete or unverified:
+            if (stopped and not short) or incomplete or unverified or remain is None or short:
                 prefix = "未领满：只领了" if (remain is not None and remain > 0) else "领奖有异常：领了"
-                steps.append(f"周本（{prefix} {claims} 次，{where}{extra}）")
+                step_errors.append(f"周本（{prefix} {claims} 次，{where}{extra}）")
             else:
-                steps.append(f"周本（已完成，领了 {claims} 次，{where}{extra}）")
+                steps.append(f"周本（已完成，领了 {claims} 次，{where}）")
         elif tried:
-            steps.append(f"周本（{unverified}）")
+            step_errors.append(f"周本（{unverified}）")
         elif _WEEKLY_FOUGHT.search(t):
-            steps.append("周本（打了，没领到奖励）")
+            step_errors.append("周本（打了，没领到奖励）")
         elif "teleport_to_boss prepared as" in t:
-            # Landed in the realm, no fight line.
-            steps.append("周本（进了本，没打起来，没领到奖励）")
+            step_errors.append("周本（进了本，没打起来，没领到奖励）")
         else:
-            steps.append("周本（没进本，一次没打）")
-    # GardenTask logs 「乐园任务完成, 已达到上限」 / 「Garden task completed; limit reached」
-    # when the week is already done and right after finishing it; DailyTask logs 「weekly garden already completed」.
-    if ("weekly garden already completed" in text
-            or "Garden task completed; limit reached" in text
-            or "乐园任务完成" in text):
+            step_errors.append("周本（没进本，一次没打）")
+
+    # 仅匹配结构化任务行（_task_lines），绝不拿原始整份日志裸搜「乐园任务完成」防堆栈/OCR 误判
+    if ("weekly garden already completed" in t
+            or "Garden task completed; limit reached" in t
+            or "乐园任务完成" in t):
         steps.append("周常乐园（本周已完成）")
-    elif "GardenTask:" in text:
-        # Ran, but no 「乐园任务完成」: the counter read alone does not show it done
-        # (core.UNVERIFIED_STEP; the daily title counts it as unverified).
-        steps.append("周常乐园（没读到做完，不算完成）")
-    return steps
+    elif "GardenTask:" in t:
+        step_errors.append("周常乐园（没读到做完，不算完成）")
+    return steps, step_errors
+
+
+def _okww_steps(text: str, entries: int) -> list[str]:
+    """返回纯白名单的 OK-WW 正常完成步骤列表（异常明细已拆分至 _okww_steps_split / okww_step_errors）。"""
+    return _okww_steps_split(text, entries)[0]

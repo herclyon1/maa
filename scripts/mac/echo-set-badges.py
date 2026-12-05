@@ -6,7 +6,7 @@
 The 11 sonata-set icons of ark-remote (Sources/ArkRemote/Resources/Module.xcassets/
 echo-set-N.imageset, 76x76 PNGs from the Kuro wiki; names from WuwaPage.setIcons), each cut
 12% at every edge (the badge's ring), laid on black and scaled to 15x15 RGB, base64 of the
-raw bytes. The output is pasted into relay/ark_relay/features/okww_files/ark_overrides.tasks.py
+raw bytes. The output is pasted into relay/ark_relay/features/okww_files/parts/weekly_boss.py.txt
 as ECHO_SET_BADGES: on the machine the overlay is one file, so the templates travel inside it.
 
 Checked 2026-11-20 against nine real 千傀重楼 toasts (relay/tests/fixtures/echo_badges): each

@@ -119,8 +119,24 @@ begin
   begin
     // Set before the stop: one that stopped only part of it needs the start too.
     StoppedForUpgrade := True;
-    Exec(ExpandConstant('{#Py}'), '"' + ExpandConstant('{app}\switch.py') + '" stop',
-         ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, Code);
+    // Files are replaced only once everything stopped (CloseApplications=no: Setup does
+    // not stop anything itself): a watchdog or relay still running holds files open and
+    // a copy over them leaves old and new mixed. Not stopped = no install; Setup ends
+    // here, and DeinitializeSetup starts the previous version again (resume).
+    if not Exec(ExpandConstant('{#Py}'), '"' + ExpandConstant('{app}\switch.py') + '" stop',
+                ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, Code) then
+    begin
+      Log('switch.py stop did not run: ' + SysErrorMessage(Code));
+      Result := '没能运行停中继的步骤（' + SysErrorMessage(Code) + '），这次不安装，什么都没换。' +
+                '原来的中继会重新开起来。';
+    end
+    else if Code <> 0 then
+    begin
+      Log('switch.py stop -> ' + IntToStr(Code));
+      Result := '正在运行的中继没能停下来（代码 ' + IntToStr(Code) + '），为免新旧文件混在一起，' +
+                '这次不安装，什么都没换。原来的中继会重新开起来。原因写在 ' +
+                'C:\ProgramData\ark-relay\switch.log 里。';
+    end;
   end;
 end;
 
@@ -156,17 +172,11 @@ begin
   Rc := RunSwitch(Args);
   SwitchFailed := Rc <> 0;
   if SwitchFailed and not WizardSilent() then
-    // 8: the old relay is still installed (switch.py install refuses; nothing started).
-    if Rc = 8 then
-      MsgBox('没有装上：老中继还在这台电脑上，两个中继不能同时跑，新中继没有打开。' +
-             '先撤掉老中继再装。原因写在 C:\ProgramData\ark-relay\switch.log 里。',
-             mbError, MB_OK)
-    else
-      MsgBox('新中继没有装好，已经把它按原样重新打开。' +
-             '要退回上一个版本，运行：' + #13#10 + '"' + ExpandConstant('{#Py}') + '" "' +
-             ExpandConstant('{app}\launch.py') + '" rollback' + #13#10 +
-             '原因写在 C:\ProgramData\ark-relay\switch.log 里。',
-             mbError, MB_OK);
+    MsgBox('新中继没有装好，已经把它按原样重新打开。' +
+           '要退回上一个版本，运行：' + #13#10 + '"' + ExpandConstant('{#Py}') + '" "' +
+           ExpandConstant('{app}\launch.py') + '" rollback' + #13#10 +
+           '原因写在 C:\ProgramData\ark-relay\switch.log 里。',
+           mbError, MB_OK);
 end;
 
 // A silent install (the updater, the cloud test) sees the failure in the exit code.

@@ -107,8 +107,11 @@ def _echo_drop_stat(task):
     try:
         task.log_info(f"{ECHO_DROP_LINE}stat={stat or 'unknown'} set={sonata or 'unknown'} "
                       f"setscore={score:.2f}/{lead:.2f} looks={looks} raw={raw[:60]!r}")
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        if stop(exc):
+            raise
+        if logger is not None:
+            logger.warning(f"ark: 记录声骸掉落日志失败：{exc!r}")
     return stat
 
 
@@ -162,8 +165,8 @@ def _after_claim(task):
             task.ensure_main(time_out=60)
         except TaskDisabledException:
             raise
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as em:  # noqa: BLE001
+            task.log_info(f"周本领奖：重进失败后回主界面也没成（{em!r}）")
         _skip_round(task, "weekly_reenter_failed", f"周本领奖：重新进本试了 2 次都没做成（{failed!r}），回主界面、跳过周本")
     return True
 
@@ -420,6 +423,8 @@ def _install_teleport():
     def click_on_book_target(self, serial_number, total_number, structure=None):
         try:
             return inner(self, serial_number, total_number, structure)
+        except TaskDisabledException:
+            raise
         except Exception:
             try:
                 found = self.ocr(box=self.box_of_screen(0.25, 0.40, 0.78, 0.56)) or []
@@ -502,10 +507,7 @@ def _confirm_solo(task):
             task.log_info(f"周本：{_SOLO_WAIT} 秒没等到开启挑战，屏上也没有单人挑战，整屏读到: {text[:160]}")
             return n
         b = solo[0]
-        try:
-            task.screenshot(f"solo_retry_{n + 1}")
-        except Exception:
-            pass
+        _shot(task, f"solo_retry_{n + 1}")
         task.log_info(f"周本：点单人挑战后 {_SOLO_WAIT} 秒没等到开启挑战，屏上仍是单人挑战，"
                       f"补点第 {n + 1} 次 ({b.x + b.width // 2},{b.y + b.height // 2})")
         task.click_box(b, after_sleep=0)

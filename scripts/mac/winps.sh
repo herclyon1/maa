@@ -35,13 +35,15 @@ if [ -f "$ARK_ACTION_LIB" ]; then
   . "$ARK_ACTION_LIB"; ark_action_log ${1+"$@"}
 fi
 
-# 游戏机地址统一从 lib/host_env.sh 取（找不到该文件时保留原默认值，单独拷走的脚本照样能跑）
+# 游戏机地址只从 lib/host_env.sh 取（唯一出处）；找不到就大声报错退出，不猜地址
 ARK_HOST_ENV_LIB="$(dirname "${BASH_SOURCE[0]}")/lib/host_env.sh"
-if [ -f "$ARK_HOST_ENV_LIB" ]; then
-  # shellcheck source=lib/host_env.sh
-  . "$ARK_HOST_ENV_LIB"
+if [ ! -f "$ARK_HOST_ENV_LIB" ]; then
+  echo "winps.sh: 找不到 ${ARK_HOST_ENV_LIB}（游戏机地址的唯一出处），不知道该连哪台机器" >&2
+  exit 1
 fi
-HOST="${ARK_GAME_HOST:-${ARK_HOST:-100.65.39.119}}"
+# shellcheck source=lib/host_env.sh
+. "$ARK_HOST_ENV_LIB"
+HOST="$ARK_GAME_HOST"
 USER_AT="Administrator@${HOST}"
 PWSH='C:\Program Files\PowerShell\7\pwsh.exe'
 TIMEOUT="${WINPS_TIMEOUT:-60}"
@@ -75,26 +77,24 @@ fi
 # The relay shuts the machine down itself once the shift is done (debug mode only skips that one shutdown).
 # shutdown /a (abort) is never stopped. ARK_SHUTDOWN_OVERRIDE='<his own words>' lets a shutdown through anyway.
 BUSY_NAMES='MAA,MaaEnd,Endfield,ok-ww,Client-Win64-Shipping,dnplayer'
+# 守卫是必需的：找不到就不跑（原来找不到时退回一段没经审计、也不记 override 的简易判断）。
 ARK_SG_LIB="$(dirname "${BASH_SOURCE[0]}")/lib/shutdown-guard.sh"
-if [ -f "$ARK_SG_LIB" ]; then
-  # shellcheck source=lib/shutdown-guard.sh
-  . "$ARK_SG_LIB"
-  _sg_rc=0
-  ark_sg_preflight ps "winps" "$USER_AT" "$BUSY_NAMES" "" "$SCRIPT" || _sg_rc=$?
-  if [ "$_sg_rc" != 0 ] && [ "$_sg_rc" != 10 ]; then
-    exit 5   # fail-closed：5 拒绝，其余异常返回码也一律拒绝
-  elif [ "$_sg_rc" = 10 ]; then
-    SCRIPT="${ARK_SG_SNIPPET}
+if [ ! -f "$ARK_SG_LIB" ]; then
+  echo "winps: 找不到 ${ARK_SG_LIB}（关机守卫），不跑任何远程命令" >&2
+  exit 5
+fi
+# shellcheck source=lib/shutdown-guard.sh
+. "$ARK_SG_LIB"
+_sg_rc=0
+ark_sg_preflight ps "winps" "$USER_AT" "$BUSY_NAMES" "" "$SCRIPT" || _sg_rc=$?
+if [ "$_sg_rc" != 0 ] && [ "$_sg_rc" != 10 ]; then
+  exit 5   # fail-closed：5 拒绝，其余异常返回码也一律拒绝
+fi
+GUARDED=0
+if [ "$_sg_rc" = 10 ]; then
+  GUARDED=1
+  SCRIPT="${ARK_SG_SNIPPET}
 ${SCRIPT}"
-  fi
-elif grep -qiE '(^|[^a-z])shutdown(\.exe)?[^;|]*[/-][sr]([^a-z]|$)|Stop-Computer|Restart-Computer' <<<"$SCRIPT"; then
-  if [ -n "${ARK_SHUTDOWN_OVERRIDE:-}" ]; then
-    echo "winps: shutdown guard overridden: ${ARK_SHUTDOWN_OVERRIDE}" >&2
-  else
-    SCRIPT="\$__busy = @(Get-Process -Name ${BUSY_NAMES} -ErrorAction SilentlyContinue | ForEach-Object { \$_.ProcessName } | Sort-Object -Unique)
-if (\$__busy.Count) { 'WINPS_REFUSED: ' + (\$__busy -join ', '); return }
-${SCRIPT}"
-  fi
 fi
 
 # 输出落 UTF-8 文件再整体取回。直接读 stdout 会经过 936 的控制台，中文必碎。
@@ -105,11 +105,16 @@ trap 'rm -f "$TMP"' EXIT
 
 # 把「结果写文件」这段和用户脚本拼在一起——拼的是 PowerShell 源码，不是命令行，
 # 所以不涉及任何 shell 层的转义。
+# 脚本自己的成败（同 pwsh -Command 的规矩）：最后一句成功 → 0；最后一句失败 → 它的退出码（原生程序）
+# 或 1；抛异常 → 1（异常之前的输出照样带回来）。以 WINPS_RC= 一行带回，本地原样退出。
 FULL="\$ErrorActionPreference='Continue'
-\$__out = @()
-try { \$__out = @(& { ${SCRIPT} } 2>&1 | Out-String -Stream) }
-catch { \$__out = @('winps: 脚本抛异常: ' + \$_.Exception.Message) }
+\$global:LASTEXITCODE = 0; \$global:__wok = \$true; \$global:__wthrew = \$false
+\$__out = @(& { try {
+${SCRIPT}
+\$global:__wok = \$? } catch { 'winps: 脚本抛异常: ' + \$_.Exception.Message; \$global:__wthrew = \$true } } 2>&1 | Out-String -Stream)
+\$__rc = if (\$__wthrew) { 1 } elseif (\$__wok) { 0 } elseif (\$LASTEXITCODE) { \$LASTEXITCODE } else { 1 }
 \$__out -join \"\`n\" | Set-Content -Path '${OUT}' -Encoding utf8
+Write-Output ('WINPS_RC=' + \$__rc)
 # 结果在**同一次连接里**用 base64 带回来，顺手删掉临时文件。
 # 原来是写文件 → scp 取回 → 再 ssh 删，三次跨境往返；scp 还要单独谈一条 SFTP 通道。
 # 2026-09-08 实测那两步占 winps 的一大半。base64 是纯 ASCII，照样绕开 936 控制台。
@@ -131,7 +136,7 @@ fi
 printf '%s' "$OUTB64" | base64 -d > "$TMP" 2>/dev/null || {
   echo "winps: 输出解码失败，远端可能中途被打断" >&2; exit 4; }
 
-if grep -q 'WINPS_REFUSED: ' "$TMP"; then
+if [ "$GUARDED" = 1 ] && grep -q 'WINPS_REFUSED: ' "$TMP"; then
   busy=$(sed -n 's/.*WINPS_REFUSED: //p' "$TMP" | tr -d '\r' | head -1)
   echo "winps: 拒绝关机——${busy}。请先处理完当前任务或故障，或等中继收工后自动关机。" >&2
   exit 5
@@ -149,3 +154,14 @@ if not s.strip():
 else:
     sys.stdout.write(s if s.endswith("\n") else s + "\n")
 PY
+
+# 远端脚本自己的退出码；没带回来说明包装没跑完，按失败算
+RC=$(sed -n 's/^WINPS_RC=//p' <<<"$RAW" | tail -1)
+case "$RC" in
+  0) exit 0 ;;
+  '') echo "winps: 远端没写出退出码（包装没跑完），按失败算" >&2; exit 1 ;;
+  *[!0-9]*) echo "winps: 远端脚本以 ${RC} 结束" >&2; exit 1 ;;
+  *) echo "winps: 远端脚本以 ${RC} 结束" >&2
+     if [ "$RC" -ge 1 ] && [ "$RC" -le 255 ]; then exit "$RC"; fi
+     exit 1 ;;
+esac

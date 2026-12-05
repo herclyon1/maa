@@ -327,9 +327,8 @@ def _part_mc28_task_trail():  # noqa: C901
     aborted = dict(day08.rows[1], ok=False, failed_tasks=FAILED_0631)
     check("06-31-06 is the aborted run", aborted["run_id"].endswith("06-31-06"), True)
     later = day08.rows[-1]["raw"]
-    check("in 06-34-21 only 选剑演武 lacks evidence among them, none is left unjudged",
-          ([t for t in ledger_rows.maaend_unverified(later) if t in aborted["failed_tasks"]],
-           ledger_rows.maaend_unjudged(later)), (["选剑演武"], []))
+    check("in 06-34-21 only 选剑演武 lacks evidence among them",
+          [t for t in ledger_rows.maaend_unverified(later) if t in aborted["failed_tasks"]], ["选剑演武"])
     note = core.retried_notes([day08.rows[0], aborted, day08.rows[-1]]).get(aborted["run_id"], "")
     print(f"    {note}")
     rest = sorted(t for t in aborted["failed_tasks"] if t != "选剑演武")
@@ -339,8 +338,8 @@ def _part_mc28_task_trail():  # noqa: C901
     unread_later = dict(day08.rows[-1], raw=dict(later, tasks_trail_miss=1, tasks_trail={
         t: dict(v, found=False, unread=True, ok=False) for t, v in later["tasks_trail"].items()}))
     note = core.retried_notes([aborted, unread_later]).get(aborted["run_id"], "")
-    check("a retry whose own record was not read: those two 先不判, not 做成了",
-          "环境监测、转交委托 终末地自己的记录没读到，先不判" in note and "选剑演武 程序说做完了" in note, True)
+    check("a retry whose own record was not read: unread tasks count as 没证据, not 做成了",
+          "环境监测" in note and "转交委托" in note and "选剑演武" in note and "程序说做完了，但没证据，不算完成" in note, True)
     all_backed = dict(day08.rows[-1], raw=dict(later, tasks_evidence=dict(later.get("tasks_evidence") or {}, 选剑演武=["x"])))
     check("all backed: one wording for the whole list, as before",
           core.retried_notes([aborted, all_backed]).get(aborted["run_id"], "").endswith("开始的那趟重试里做成了"), True)
@@ -408,21 +407,20 @@ def _part_mc28_task_trail():  # noqa: C901
     hlog.setLevel(old_level)
     first = book.rows[-1]["raw"]
     check("first run without MaaFW's log: booked as the first miss in a row", first.get("tasks_trail_miss"), 1)
-    check("…the ledger leaves the four unjudged, not unbacked",
-          (ledger_rows.maaend_unverified(first), ledger_rows.maaend_unjudged(first)), ([], FOUR))
-    check("…so the day has no 「没证据」 item to push (pushes._push_unverified)",
-          dict(core.day_unverified_items(book.rows)).get("MaaEnd"), None)
-    check("…said at INFO, nothing at WARNING or above (errwatch would push that to the group)",
-          ([m for lv, m in levels.got if lv >= logging.WARNING],
-           any(lv == logging.INFO and "连续第 1 趟" in m and "先不判" in m for lv, m in levels.got)), ([], True))
+    check("…the ledger calls the four unverified right away (no grace period)",
+          ledger_rows.maaend_unverified(first), FOUR)
+    check("…so the day has 「没证据」 items to push immediately",
+          dict(core.day_unverified_items(book.rows)).get("MaaEnd"), FOUR)
+    check("…said at WARNING right away",
+          any(lv == logging.WARNING and "按没证据算" in m for lv, m in levels.got), True)
     notes = ledger_rows._rows_for(book.rows[-1], datetime(2026, 10, 13, 10, 0, tzinfo=SERVER_TZ))[4]
-    check("…and the daily report omits unread/unjudged notice and does not count the four done",
+    check("…and the daily report omits unread notice and does not count the four done",
           (any("没读到" in n or "先不判" in n for n in notes), any("赠送干员礼物" in n for n in notes if n.startswith("做了"))),
           (False, False))
     check("…in plain Chinese", texts.plain(" ".join(notes)), [])
     judge("2026-10-13_MaaEnd-05-36-57.log", empty, state, ledger=book, later=60)
     second = book.rows[-1]["raw"]
-    check("second in a row: the ledger now calls them unbacked, so 「没证据」 goes to the group too",
+    check("second in a row: streak increments to 2 and stays unbacked",
           (second.get("tasks_trail_miss"), ledger_rows.maaend_unverified(second),
            dict(core.day_unverified_items(book.rows[-1:])).get("MaaEnd")), (2, FOUR, FOUR))
     st, _, _ = judge("2026-10-13_MaaEnd-05-36-57.log", maaend("maafw-2026-10-13.log.gz"), state, ledger=book,
@@ -430,8 +428,8 @@ def _part_mc28_task_trail():  # noqa: C901
     check("with the log again: all done, the streak starts over",
           (st, book.rows[-1]["raw"].get("tasks_trail_miss")), (True, 0))
     judge("2026-10-13_MaaEnd-05-36-57.log", empty, state, ledger=book, later=180)
-    check("one miss after that: a first miss again, unjudged",
-          (book.rows[-1]["raw"].get("tasks_trail_miss"), ledger_rows.maaend_unverified(book.rows[-1]["raw"])), (1, []))
+    check("one miss after that: a first miss again, immediately unverified",
+          (book.rows[-1]["raw"].get("tasks_trail_miss"), ledger_rows.maaend_unverified(book.rows[-1]["raw"])), (1, FOUR))
 
     print("\n[框架日志在一趟里面换了文件、前一段没了：没盖到的任务先不判，盖到的照判]")
     SPLIT = "[2026-10-08 09:38:30"
@@ -468,13 +466,12 @@ def _part_mc28_task_trail():  # noqa: C901
                                                             datetime(2026, 10, 8, 9, 39, 28)),
                                    datetime(2026, 10, 8, 9, 37, 39)), False)
     check("环境监测 is booked done from the part that is there", ev["环境监测"].startswith("接了委托"), True)
-    check("…the ledger leaves the three unjudged, none unbacked, no 「没证据」 for the day",
-          (ledger_rows.maaend_unjudged(raw), ledger_rows.maaend_unverified(raw),
-           dict(core.day_unverified_items(part.rows)).get("MaaEnd")), (OLD3, [], None))
-    check("…said at INFO with what the log lacks, nothing at WARNING or above",
-          ([m for lv, m in levels.got if lv >= logging.WARNING],
-           any(lv == logging.INFO and "赠送干员礼物、装备制造、转交委托 在终末地自己的记录里读不到" in m
-               and "开始前 5 秒里一条记录也没有" in m and "连续第 1 趟" in m for lv, m in levels.got)), ([], True))
+    check("…the ledger calls the three unverified immediately, 环境监测 remains verified",
+          (ledger_rows.maaend_unverified(raw),
+           dict(core.day_unverified_items(part.rows)).get("MaaEnd")), (OLD3, OLD3))
+    check("…said at WARNING with what the log lacks",
+          any(lv == logging.WARNING and "赠送干员礼物、装备制造、转交委托 在终末地自己的记录里读不到" in m
+              and "开始前 5 秒里一条记录也没有" in m and "按没证据算" in m for lv, m in levels.got), True)
     notes = ledger_rows._rows_for(part.rows[-1], datetime(2026, 10, 8, 10, 31, tzinfo=SERVER_TZ))[4]
     check("…and the daily report row omits the unread/unjudged notice and omits the three unjudged tasks",
           (any("没读到" in n or "先不判" in n for n in notes),
@@ -656,10 +653,10 @@ def _part_mc28_task_trail():  # noqa: C901
                        finished=started + timedelta(minutes=3), ok=True, failed_tasks=[],
                        raw={"tasks_done": ["赠送干员礼物"]}, log_path=abort_log)
     handle._mark_task_trails(SimpleNamespace(cfg=SimpleNamespace(maaend_dir=None), state=Ledger()), no_dir)
-    check("no MaaEnd folder configured: the gift is booked as not found, a first miss, so unjudged",
+    check("no MaaEnd folder configured: the gift is booked as not found and immediately unverified",
           ({t: v.get("found") for t, v in no_dir.raw.get("tasks_trail").items()}, no_dir.raw.get("tasks_trail_miss"),
-           ledger_rows.maaend_unverified(no_dir.raw), ledger_rows.maaend_unjudged(no_dir.raw)),
-          ({"赠送干员礼物": False}, 1, [], ["赠送干员礼物"]))
+           ledger_rows.maaend_unverified(no_dir.raw)),
+          ({"赠送干员礼物": False}, 1, ["赠送干员礼物"]))
 
     print("\n[「没证据」的原因按项写：四个任务看终末地自己的记录，其余看日志里的回显]")
     judged = [{"script": "MaaEnd", "raw": {"tasks_trail": {"装备制造": {"found": True, "ok": False}}}},
@@ -728,9 +725,9 @@ def _part_maaend_app_log():
         print("\n=== 连 app 日志一起看（修好之后）===")
         got2 = outcome.maaend_checks(HISTORY + "\n" + APP, SHOTS)
         check("不再误判没跑完", "MaaEnd 跑完" in _bad(got2), False)
-        check("已恢复的截图不算故障", _bad(got2), [])
-        check("但截图仍如实列出",
-              any("出错截图" in c.label for c in got2), True)
+        check("未归类出错截图不再洗绿，记为界面没卡住失败", _bad(got2), ["界面没卡住"])
+        check("且明细如实列出出错截图名",
+              any("未归类出错截图" in (c.detail or "") and "ScenePrivateMapZoomOut" in (c.detail or "") for c in got2), True)
 
         print("\n=== 万能跳转失败：跑完了也照样算故障 ===")
         got3 = outcome.maaend_checks(HISTORY + "\n" + APP, STUCK)
@@ -771,10 +768,17 @@ def _part_maaend_dir_resolve():
         """造一个最小的 AUTO-MAS 配置目录，只够 plan.script_dir 认出 MaaEnd。"""
         cfg = tmp / "config"
         cfg.mkdir(parents=True, exist_ok=True)
-        (cfg / "ScriptConfig.json").write_text(json.dumps({
-            "instances": [{"uid": "u1"}],
-            "u1": {"Info": {"Name": "终末地", "Path": path_value}},
-        }, ensure_ascii=False), encoding="utf-8")
+        (cfg / "scripts.yaml").write_text(
+            "order:\n"
+            "  - uid: u1\n"
+            "    type: MaaEndConfig\n"
+            "data:\n"
+            "  u1:\n"
+            "    Info:\n"
+            "      Name: 终末地\n"
+            f"      Path: {json.dumps(path_value)}\n",
+            encoding="utf-8",
+        )
         return tmp
 
     def main() -> None:
@@ -1211,7 +1215,7 @@ def _part_maaend_recovered():
         ARK_LOGGER.removeHandler(h)
         h.close()
 
-    RUNNING = {"tasks": [{"task_info": [{"name": "MaaEnd", "status": "运行"}]}]}
+    RUNNING = {"tasks": [{"task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "MaaEnd", "status": "运行"}}}}}}]}
     PID = 11224
     PROCS = [("MaaEnd.exe", PID), ("Endfield.exe", 18800)]   # no plugins: the kill loop stays quiet
     CRASH_LINE = "Exception 0xc0000005 0x0 0xffffffffffffffff 0x7ffc630b5456"
@@ -1344,11 +1348,12 @@ def _part_maaend_recovered():
         eng = _Eng(automas_app_log([MAS_RESULT, MAS_ENDED]))
         handle._mark_no_self_exit(eng, rec)
         rows = LINES.said("MaaEnd", "任务全部完成", "AUTO-MAS")
-        check("one INFO line naming AUTO-MAS's kill", [r.levelno for r in rows], [logging.INFO])
+        check("one WARNING line naming AUTO-MAS's kill", [r.levelno for r in rows], [logging.WARNING])
         red = [t for f in sorted(techlog.tech_dir(sd).glob("*.md")) for _, t in techlog.unhandled(f.read_text(encoding="utf-8"))
                if "任务全部完成" in t]
         check("no red item for it", red, [])
-        check("nothing queued for the group", h.pending(), [])
+        check("queued for the group (errwatch pushes WARNING)",
+              any("AUTO-MAS" in str(x.get("line")) for x in h.pending()), True)
         check("still booked for the technical log", [m[2:] for m in eng.state.marks], [("maaend_no_self_exit", 0)])
         check("still ships its evidence bundle", SHIPPED, [rec.run_id])
     finally:
@@ -1398,7 +1403,6 @@ def _part_maaend_reenable():  # noqa: C901
         sys.modules.setdefault(_n, _Stub(_n))
 
     import boot_stages
-    from ark_relay.features import collect_retry
     from ark_relay.features import errwatch
     from ark_relay.features import gameupdate
     from ark_relay.core import mastercfg, notify, texts
@@ -1417,7 +1421,6 @@ def _part_maaend_reenable():  # noqa: C901
     FOUR = ["GiftOperator", "GearAssembly", "DeliveryJobs", "EnvironmentMonitoring"]
     SP = "AutoUseSpMedication"
     SPMED = {"taskName": SP, "enabled": False, "enabledByController": {"Win32-Front": False}, "optionValues": {}}
-    RSP = {"maaend_disabled_spmed": {"tasks": [SP], "since": "v2.28.0-beta.4"}}
     FIXED = {"AutoUseSpMedicationQuickUse": {"recognition": {"param": {"all_of": [
         "YellowConfirmButtonType2", {"recognition": "OCR", "expected": "确认"}]}}}}
     BROKEN = {"AutoUseSpMedicationQuickUse": {"recognition": {"param": {"all_of": [
@@ -1457,7 +1460,6 @@ def _part_maaend_reenable():  # noqa: C901
     # stage (dead entries, option migration, route restore) are stubbed.
     mastercfg.prune_maaend_orphans = lambda *a: ([], "")
     mastercfg.migrate_maaend_options = lambda *a: ([], "")
-    collect_retry.restore_master = lambda cfg: ""
     TITLE = getattr(texts, "SPMED_UNRECOGNISED", "<no such title>")
 
     def machine(*, version=None, nodes=None, off=(), extra_tasks=(), master=True, record=None):
@@ -1561,16 +1563,19 @@ def _part_maaend_reenable():  # noqa: C901
     check("master not rewritten", target.read_bytes(), before)
     check("no push", sent, [])
 
-    print("\n[a leftover switch-off record: left alone, the master is not touched (s18 F5)]")
-    cfg, target, store = machine(version=V_BETA5, nodes=FIXED, off=FOUR + ["AutoCollect"], extra_tasks=[SPMED],
-                                 record={"maaend_disabled_1_5_3": {"disabled": FOUR},
-                                         "maaend_reenable_next_boot": {"tasks": ["AutoCollect"]},
-                                         **RSP})
+    print("\n[obsolete switch-off record keys are unregistered and re-enable functions are gone]")
+    cfg, target, store = machine(version=V_BETA5, nodes=FIXED, off=FOUR + ["AutoCollect"], extra_tasks=[SPMED])
     before = target.read_bytes()
     sent, lines = boot(cfg)
     check("master not rewritten", target.read_bytes(), before)
-    check("records left as they were", sorted(k for k in updates(store) if k.startswith("maaend_")),
-          ["maaend_disabled_1_5_3", "maaend_disabled_spmed", "maaend_reenable_next_boot"])
+    rejected = []
+    for old_key in ("maaend_disabled_1_5_3", "maaend_reenable_next_boot", "maaend_disabled_spmed"):
+        try:
+            store.set("updates", old_key, {"tasks": ["AutoCollect"]})
+        except KeyError:
+            rejected.append(old_key)
+    check("legacy switch-off keys rejected by StateStore schema", rejected,
+          ["maaend_disabled_1_5_3", "maaend_reenable_next_boot", "maaend_disabled_spmed"])
     check("nothing pushed, nothing logged about them", (sent, [m for _lv, m in lines if "开回" in m]), ([], []))
     check("the re-enable functions are gone",
           [n for n in ("maaend_enable", "maaend_reenable_records", "maaend_set_enabled") if hasattr(gameupdate, n)], [])
@@ -1737,7 +1742,7 @@ def _part_maaend_stub_record():
         check("解析出来了", stub is not None)
         check("不算成功", stub.ok, False)
         check("标为中途重启", stub.transitional, True)
-        check("失败清单为空", stub.failed_tasks, [])
+        check("保留失败原因文本（防成最后一趟时无词可报）", stub.failed_tasks, ["未捕获到日志"])
         real1, real3 = recs["MaaEnd-05-26-03"], recs["MaaEnd-05-54-44"]
         check("真失败的两趟照旧：不是中途重启、失败清单有基质刷取",
               (real1.transitional, real3.transitional, real1.failed_tasks, real3.failed_tasks),
@@ -1958,12 +1963,39 @@ def _part_maaend_bagfull_collect():
     STEM = "MaaEnd-05-47-21"
 
     def history() -> Path:
-        root = tmpdir()
+        import sqlite3
+        base = tmpdir()
+        root = base / "history"
         d = root / "2026-09-25" / "endfield"
         d.mkdir(parents=True)
         (d / f"{STEM}.json").write_text(json.dumps({"maaend_result": "MaaEnd 部分任务执行失败: 🎱基质刷取"},
                                                    ensure_ascii=False), encoding="utf-8")
         (d / f"{STEM}.log").write_bytes((FIX / "maaend_bagfull_2026-09-25.log").read_bytes())
+        db = base / "data" / "history.db"
+        db.parent.mkdir(parents=True)
+        con = sqlite3.connect(db)
+        try:
+            con.execute(
+                "CREATE TABLE records (id TEXT, timestamp REAL, time TEXT, date TEXT, "
+                "username TEXT, script_name TEXT, message TEXT, data TEXT, log_path TEXT)"
+            )
+            con.execute(
+                "INSERT INTO records VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "rec-bagfull-0925",
+                    1790300841.0,
+                    "2026-09-25T05:47:21+04:00",
+                    "2026-09-25",
+                    "endfield",
+                    "MaaEnd",
+                    "MaaEnd 部分任务执行失败: 🎱基质刷取",
+                    "{}",
+                    f"2026-09-25/endfield/{STEM}.log",
+                ),
+            )
+            con.commit()
+        finally:
+            con.close()
         return root
 
     def maaend(with_notice: bool) -> Path:

@@ -9,6 +9,7 @@ import ast
 import json
 import logging
 import os
+import threading
 import types
 from pathlib import Path
 
@@ -21,31 +22,30 @@ _CFG_REL = ("data", "apps", "ok-ww", "working", "configs", "ark_wuwa_tables.json
 _JSON_CACHE: dict[str, tuple[tuple[int, int], dict]] = {}
 # 按 (路径, (mtime_ns, size)) 记录已告警的损坏对照表，避免每次查询刷屏重复报警。
 _BAD_WARNED: dict[str, tuple[int, int]] = {}
+_AST_WARNED: dict[str, tuple[int, int]] = {}
+_LOCK = threading.Lock()       # the caches above: the phone and the engine read from their own threads
 
 
 def _okww_from_automas(automas_dir) -> "Path | None":
-    """若给定 AUTO-MAS 目录，从其 ScriptConfig.json 里读取 OK-WW 安装路径。"""
+    """若给定 AUTO-MAS 目录，从其 scripts.yaml 里 OK-WW 脚本（type OkwwConfig）的
+    Info.RootPath 读取 OK-WW 安装路径。"""
     if not automas_dir:
         return None
-    sc = Path(automas_dir) / "config" / "ScriptConfig.json"
-    if not sc.is_file():
-        return None
+    from ark_relay.core import mastercfg  # noqa: PLC0415 - mastercfg imports config, keep this module light
+    sc = Path(automas_dir) / "config" / mastercfg.SCRIPTS
     try:
-        doc = json.loads(sc.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        doc = mastercfg.read(sc)
+    except FileNotFoundError:
         return None
-    if not isinstance(doc, dict):
+    except (OSError, ValueError) as exc:
+        log.warning("调度程序的脚本设置读不了，鸣潮对照表不从它找鸣潮脚本的位置", exc_info=True)
+        log.debug("读 %s 失败：%s: %s", sc, type(exc).__name__, exc)
         return None
-    for inst in doc.get("instances") or []:
-        uid = inst.get("uid") if isinstance(inst, dict) else None
-        node = doc.get(uid) if uid else None
-        info = node.get("Info") if isinstance(node, dict) else None
-        if not isinstance(info, dict):
-            continue
-        name = str(info.get("Name") or "").lower()
-        path = str(info.get("Path") or "").strip()
-        if path and ("ok-ww" in name or "okww" in name or "okww" in path.lower() or "ok-ww" in path.lower()):
-            return Path(path)
+    for entry, node in mastercfg.iter_nodes(doc):
+        if entry.get("type") == "OkwwConfig":
+            path = str((node.get("Info") or {}).get("RootPath") or "").strip()
+            if path:
+                return Path(path)
     return None
 
 
@@ -85,7 +85,18 @@ def _parse_file_ast(path: "Path | None") -> "ast.Module | None":
         return None
     try:
         return ast.parse(path.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, SyntaxError, ValueError):
+    except (OSError, SyntaxError, ValueError) as exc:
+        try:
+            st = path.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = (0, 0)
+        with _LOCK:
+            said = _AST_WARNED.get(str(path)) == sig
+            _AST_WARNED[str(path)] = sig
+        if not said:
+            log.warning("鸣潮脚本的任务定义读不了，鸣潮对照表这一项用内置默认值", exc_info=True)
+            log.debug("解析 %s 失败：%s: %s", path, type(exc).__name__, exc)
         return None
 
 
@@ -187,23 +198,28 @@ def _load_local_overrides(okww_dir=None) -> dict:
             continue
         key = str(p)
         sig = (st.st_mtime_ns, st.st_size)
-        cached = _JSON_CACHE.get(key)
+        with _LOCK:
+            cached = _JSON_CACHE.get(key)
         if cached and cached[0] == sig:
             return cached[1]
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:
-            _JSON_CACHE.pop(key, None)
-            if _BAD_WARNED.get(key) != sig:
+            with _LOCK:
+                _JSON_CACHE.pop(key, None)
+                said = _BAD_WARNED.get(key) == sig
                 _BAD_WARNED[key] = sig
+            if not said:
                 # WARNING 经 errwatch 直推企微群，严禁夹带路径或英文异常原文；原文仅记入 debug 日志。
                 log.warning("鸣潮本地对照表格式坏了（第 %d 行附近），已改用内置默认表", exc.lineno)
                 log.debug("鸣潮本地对照表解析失败：%s ｜ %s: %s", p, type(exc).__name__, exc)
             continue
         except (OSError, UnicodeDecodeError, ValueError) as exc:
-            _JSON_CACHE.pop(key, None)
-            if _BAD_WARNED.get(key) != sig:
+            with _LOCK:
+                _JSON_CACHE.pop(key, None)
+                said = _BAD_WARNED.get(key) == sig
                 _BAD_WARNED[key] = sig
+            if not said:
                 if isinstance(exc, UnicodeDecodeError):
                     log.warning("鸣潮本地对照表编码坏了，已改用内置默认表")
                 else:
@@ -211,12 +227,15 @@ def _load_local_overrides(okww_dir=None) -> dict:
                 log.debug("鸣潮本地对照表读取失败：%s ｜ %s: %s", p, type(exc).__name__, exc)
             continue
         if isinstance(data, dict):
-            _BAD_WARNED.pop(key, None)
-            _JSON_CACHE[key] = (sig, data)
+            with _LOCK:
+                _BAD_WARNED.pop(key, None)
+                _JSON_CACHE[key] = (sig, data)
             return data
-        _JSON_CACHE.pop(key, None)
-        if _BAD_WARNED.get(key) != sig:
+        with _LOCK:
+            _JSON_CACHE.pop(key, None)
+            said = _BAD_WARNED.get(key) == sig
             _BAD_WARNED[key] = sig
+        if not said:
             log.warning("鸣潮本地对照表内容结构不对（顶层不是键值表），已改用内置默认表")
             log.debug("鸣潮本地对照表顶层类型错误：%s ｜ root=%s", p, type(data).__name__)
     return {}
@@ -374,7 +393,6 @@ FORGERY = wuwa_forgery.FORGERY
 
 
 def _make_wuwa_tacet():
-    NEW_LIST_FROM = "2026-09-30"
     TACET: dict[int, tuple[str, tuple[str, str]]] = {
         1: ("沉心域", ("衔梦照世之心", "茜染怀想之花")),
         2: ("烬心域", ("衔梦照世之心", "镜影流电之瞬")),
@@ -384,12 +402,11 @@ def _make_wuwa_tacet():
         6: ("冰原运输港", ("听唤语义之愿", "长路启航之星")),
         7: ("加拉尔冠阶", ("长路启航之星", "斑驳粉饰之沫")),
     }
-    TACET_BEFORE_3_7: dict[int, tuple[str, tuple[str, str]]] = {i - 2: v for i, v in TACET.items() if i > 2}
 
     def _table(day: "str | None", okww_dir=None) -> dict:
-        """按日期选择对应版本表（3.7 之前用历史映射），当前版本自动合并本地 JSON 覆写。"""
-        if day and str(day)[:10] < NEW_LIST_FROM:
-            return TACET_BEFORE_3_7
+        """当前版本的无音区表，合并本地 JSON 覆写。`day` 不再用来选表（3.7 之前的旧表已退场），
+        留着只为调用方不用改签名。"""
+        _ = day
         extra = _load_local_overrides(okww_dir).get("tacet")
         if not isinstance(extra, dict):
             return TACET
@@ -446,9 +463,7 @@ def _make_wuwa_tacet():
                                      okww_dir=okww_dir, automas_dir=automas_dir)
 
     return types.SimpleNamespace(
-        NEW_LIST_FROM=NEW_LIST_FROM,
         TACET=TACET,
-        TACET_BEFORE_3_7=TACET_BEFORE_3_7,
         _table=_table,
         label=label,
         sets=sets,
@@ -460,6 +475,4 @@ def _make_wuwa_tacet():
 
 
 wuwa_tacet = _make_wuwa_tacet()
-NEW_LIST_FROM = wuwa_tacet.NEW_LIST_FROM
 TACET = wuwa_tacet.TACET
-TACET_BEFORE_3_7 = wuwa_tacet.TACET_BEFORE_3_7

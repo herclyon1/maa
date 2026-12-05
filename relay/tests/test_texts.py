@@ -6,11 +6,23 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _parts import check, fails, fx_dir, require, run_parts, tmpdir
+from _parts import (
+    check, fails, fx_dir, mas_queue, mas_script, require, run_parts, tmpdir, write_mas_yaml,
+)
 
-_SHARED = (check, fails, fx_dir, require, tmpdir)
+_SHARED = (check, fails, fx_dir, mas_queue, mas_script, require, tmpdir, write_mas_yaml)
 # relay/ first for every part, as each part used to put it (run_parts restores sys.path after one)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+# The OK-WW overlay has no file of its own in the repository: okww_overlay.source_text()
+# joins okww_files/parts/*.py.txt into the one file it installs as ok_tasks/ark_overrides.py.
+# The gates read it under that name, next to its parts.
+OVERLAY_REL = "ark_relay/features/okww_files/ark_overrides.py"
+
+
+def overlay_source() -> str:
+    from ark_relay.features import okww_overlay  # noqa: PLC0415
+    return okww_overlay.source_text()
 
 
 def _part_texts_gate_main():  # noqa: C901
@@ -432,7 +444,7 @@ def _part_texts_structured_faults():
           (texts.format_fault_reason("可能，大概，落盘失败"),
            texts.format_fault_reason("中继更新出错"),
            texts.plain(texts.format_fault_reason("这一步可能有问题，不确定是否落盘"))),
-          ("保存失败", "中继更新失败", []))
+          ("程序发生运行异常，原文已记日志", "中继更新失败", []))
 
     print("\n[4. P1-3 & P1-4 回归：HTTPError(response=None) 优先级 / 兜底 winerror+file / RC 1 / URL 内 0x]")
     class _RequestException(Exception):
@@ -681,7 +693,7 @@ def _part_user_switches():  # noqa: C901
     R4_FILES = {"service.py", "ark_relay/features/automas_keeper.py", "ark_relay/features/procwatch.py"}
     RELAY_POWER_OFF = "ark_relay/features/errwatch.py:relay_shutdown_issued"
     R4_WRAPPER = "ark_relay/features/procwatch.py:_going_down_soon"
-    WRAPPER_PLAIN_CALLS = {"monotonic", "sleep", "min"}
+    WRAPPER_PLAIN_CALLS = {"monotonic", "sleep", "min", "is_set", "wait"}
 
     # R7: the one log line of the log route, and the function that picks the route.
     LOG_ROUTE_SITE = "ark_relay/core/notify.py:Notifier.send"
@@ -708,7 +720,7 @@ def _part_user_switches():  # noqa: C901
     API_REMOVE = re.compile(r"^/api/.*/(?:delete|remove|disable)\b")
     KEEP_LOG = re.compile(r"继续关着|继续关闭|保持关闭|先关着|一直关着|不开回|keeps? (?:it |them |the task )?off", re.I)
     MUTE_NAME = re.compile(r"soft_?fail|soft_only|(?:^|_)SOFT(?:_|$)|SKIP_TASKS|NO_?ALARM|NOT_?ALARM|LOG_?ONLY|"
-                       r"REPORT_?ONLY|DAILY_?ONLY|SUPPRESS|(?:^|_)MUTE|DEMOTE", re.I)
+                       r"REPORT_?ONLY|DAILY_?ONLY|SUPPRESS|(?:^|_)MUTE(?!X)|DEMOTE", re.I)
     CAP_NAME = re.compile(r"^_?(?:MAX_PER\w*|\w*PER_HOUR\w*|\w*PER_DAY\w*|HOURLY\w*|RATE_LIMIT\w*|MAX_(?:PUSH|ALERT|ALARM|SEND)\w*)$")
     MUTE_LOG = re.compile(r"只进日报|记日报|只记日报|只记日志|不报警|不拉警报|(?<!暂)不推送|不进群|不报群|不发群|"
                       r"不算失败|不算故障|不报漏跑|daily report only|not an alarm|no alarm|not pushed|never pushed", re.I)
@@ -2179,7 +2191,10 @@ def _part_user_switches():  # noqa: C901
     def relay_sources(root: Path = RELAY) -> dict[str, str]:
         files = sorted((root / "ark_relay").rglob("*.py")) + [root / "service.py", root / "boot_stages.py",
                                                                    root / "watchdog_guard.py"]
-        return {f.relative_to(root).as_posix(): f.read_text(encoding="utf-8") for f in files if f.is_file()}
+        out = {f.relative_to(root).as_posix(): f.read_text(encoding="utf-8") for f in files if f.is_file()}
+        if root == RELAY:
+            out[OVERLAY_REL] = overlay_source()
+        return out
 
     def command_records_hold(scan: Scan) -> list[str]:
         """Rule 2's readers are what COMMAND_RECORDS says: whitelisted, dispatched, present."""
@@ -2212,6 +2227,38 @@ def _part_user_switches():  # noqa: C901
     # other and needs its line with the user's words. Read from the source (a literal
     # True / False at module level), not by importing the module.
     SWITCHED_PULLS = {"ark_relay/features/stagegate.py:_gate_due": "PULL_FROM_QUEUE"}
+
+    # User-approved config mutators that do not write a literal OFF value (e.g. stage swap,
+    # RunTimesLimit, or task-gate enforcement) so USER-SWITCHES.txt tracks them with the same
+    # quote + timestamp + verdict gate as OFF-literal hits.
+    CONFIG_MUTATORS = {
+        "ark_relay/features/ak_activity.py:fallback_expired_stage": "rewrites expired MAA activity stage to fallback stage",
+        "ark_relay/features/annihilation.py:GardenGate.enforce": "enforces weekly annihilation switch in AUTO-MAS master",
+        "ark_relay/features/weeklyboss.py:WeeklyBossGate.enforce": "enforces weekly boss switch in OK-WW master",
+        "ark_relay/features/queues.py:step": "maintains Endfield RunTimesLimit=1 and queue schedule in master",
+    }
+
+    def config_mutators(sources: dict[str, str]) -> tuple[list[Hit], list[str]]:
+        """(a hit for each CONFIG_MUTATORS place that exists in source, what is wrong with the table)."""
+        hits, problems = [], []
+        for key, desc in CONFIG_MUTATORS.items():
+            rel, _, dotted = key.partition(":")
+            if rel not in sources:
+                problems.append(f"CONFIG_MUTATORS: {rel} is gone")
+                continue
+            node: ast.AST | None = ast.parse(sources[rel])
+            for part in dotted.split("."):
+                body = getattr(node, "body", [])
+                node = next((n for n in body
+                             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                             and n.name == part), None)
+                if node is None:
+                    break
+            if node is None or not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                problems.append(f"CONFIG_MUTATORS: {key} - no such function any more")
+            else:
+                hits.append(Hit(rel, node.lineno, key, "CONFIG-write", desc))
+        return hits, problems
 
     def switched_pulls(sources: dict[str, str]) -> tuple[list[Hit], list[str]]:
         """(a hit for each SWITCHED_PULLS place whose switch is on, what is wrong with the table)."""
@@ -2950,10 +2997,11 @@ def _part_user_switches():  # noqa: C901
         scan = Scan(sources)
         need, applied, allowed = findings(scan)
         pulls, pull_problems = switched_pulls(sources)
-        need = sorted(need + pulls, key=lambda h: (h.rel, h.line, h.rule))
-        for p in pull_problems:
+        muts, mut_problems = config_mutators(sources)
+        need = sorted(need + pulls + muts, key=lambda h: (h.rel, h.line, h.rule))
+        for p in pull_problems + mut_problems:
             print("  ✗ " + p)
-        fails += pull_problems
+        fails += pull_problems + mut_problems
         fails += command_records_hold(scan)
         if scan.log_route_used:
             fails += scan.log_route_problems()
@@ -3002,11 +3050,11 @@ def _part_mute_verdicts():  # noqa: C901
         "outcome and a shutdown.exe request at most 30 min later (ark_relay/features/procwatch.py:"
         "farm_poweroff_planned); relay.log 2026-11-13 08:20:06 / 08:22:20 is such a power-off. Every other "
         "shutdown exit is still the WARNING in ark_relay/features/automas_keeper.py:_AutomasKeeper.stopping",
-        "ark_relay/features/okww_files/ark_overrides.tasks.py:_skip_round":
+        "ark_relay/features/okww_files/ark_overrides.py:_skip_round":
             "only the skip is normal: a screen the weekly boss cannot read or name after re-reading is skipped, not "
         "stopping the whole task (11-30 08:27); the reward not taken is still red in the run's result check "
         "(ark_relay/features/outcome.py:okww_checks)",
-        "ark_relay/features/okww_files/ark_overrides.tasks.py:_skip_short":
+        "ark_relay/features/okww_files/ark_overrides.py:_skip_short":
             "only the skip is normal: no fight for no reward and no AUTO-MAS retry that would find no more "
         "waveplates; the shortage itself is red and pushed (ark_relay/features/outcome.py:okww_checks)",
         "ark_relay/features/shutdown.py:_say_if_moment_passed":
@@ -3045,12 +3093,14 @@ def _part_mute_verdicts():  # noqa: C901
 
     def code_ref_holds(path: str, name: str) -> bool:
         """`path.py:name` names a file under relay/ (or the repo) that defines or assigns `name`'s last part."""
+        leaf = re.escape(name.split(".")[-1].split("[")[0])
+        pattern = rf"^\s*(?:async\s+)?(?:def|class)\s+{leaf}\b|^\s*{leaf}\s*[:=]"
+        if path == OVERLAY_REL:
+            return bool(re.search(pattern, overlay_source(), re.M))
         for base in (RELAY, REPO):
             f = base / path
             if f.is_file():
-                leaf = re.escape(name.split(".")[-1].split("[")[0])
-                src = f.read_text(encoding="utf-8")
-                return bool(re.search(rf"^\s*(?:async\s+)?(?:def|class)\s+{leaf}\b|^\s*{leaf}\s*[:=]", src, re.M))
+                return bool(re.search(pattern, f.read_text(encoding="utf-8"), re.M))
         return False
 
     def reason_problems(why: str, has_commit=commit_exists) -> list[str]:
@@ -3088,7 +3138,7 @@ def _part_mute_verdicts():  # noqa: C901
         file, _, dotted = key.partition(":")
         path = RELAY / file
         try:
-            text = path.read_text(encoding="utf-8")
+            text = overlay_source() if file == OVERLAY_REL else path.read_text(encoding="utf-8")
             node = ast.parse(text)
         except (OSError, SyntaxError):
             return None
@@ -3357,14 +3407,15 @@ def _part_daily_format():
           "raw": {"tasks_done": ["赠送干员礼物", "日常奖励领取"], "tasks_trail_miss": 1,
                   "tasks_trail": {"赠送干员礼物": {"found": False, "unread": True}},
                   "tasks_evidence": {"日常奖励领取": "获得 x"}}}
-    check("unjudged this day", _lr.day_unjudged_items([_e]), ["赠送干员礼物"])
+    check("unjudged always empty after Wave-2 (routed to unverified)", _lr.day_unjudged_items([_e]), [])
+    check("unverified this day", _lr.day_unverified_items([_e]), [("MaaEnd", ["赠送干员礼物"])])
     _t, _ = _lr.format_daily("2026-11-08", [_e])
     check("title uses neutral 今日日报, not 全绿 and no error tag",
           ("今日日报" in _t, "全绿" in _t, "待核" in _t), (True, False, False))
     _e2 = dict(_e, run_id="2026-11-08/endfield/MaaEnd-13-30-00", started="2026-11-08T17:30:00+08:00",
                raw={"tasks_done": ["赠送干员礼物"], "tasks_trail_miss": 0,
                     "tasks_trail": {"赠送干员礼物": {"found": True, "ok": True}}})
-    check("another run of the day backed it: not 待核", _lr.day_unjudged_items([_e, _e2]), [])
+    check("another run of the day backed it: not unverified", _lr.day_unverified_items([_e, _e2]), [])
 
 
 def _part_daily_partial_failure():
@@ -4530,15 +4581,6 @@ def _part_ledger_scoreboard_started():
         r = rec("05-00-00")
         st.append_ledger(r)
         check("passed the run's start time", calls, [r.started])
-
-        print("[older scoreboard.record without started]")
-        calls.clear()
-
-        def old_record(store, code_version, ok, transitional=False):
-            calls.append("called")
-        ledger.scoreboard.record = old_record
-        st.append_ledger(rec("06-00-00"))
-        check("still called, no TypeError", calls, ["called"])
     finally:
         ledger.scoreboard.record = real
 
@@ -4919,12 +4961,35 @@ def _part_record_names():
         p.with_suffix(".log").write_text("", encoding="utf-8")
         return collector.parse_record(p, root)
 
+    def add_db_row(base: Path, rid: str, day: str, time_s: str, user: str, script: str,
+                   message: str = "Success!", data: dict | None = None, ts: float = 1.0):
+        import sqlite3
+        db = base / "data" / "history.db"
+        db.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(db)
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS records (id TEXT, time TEXT, date TEXT, username TEXT, "
+            "script_name TEXT, message TEXT, data TEXT, log_path TEXT, timestamp REAL)"
+        )
+        log_rel = f"{day}/{rid}/0.log"
+        log_file = base / "history" / log_rel
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        log_file.write_text("", encoding="utf-8")
+        con.execute(
+            "INSERT INTO records VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (rid, time_s, day, user, script, message, json.dumps(data or {"sanity": 1}), log_rel, ts),
+        )
+        con.commit()
+        con.close()
+
     def main(root: Path) -> int:
-        old = one(root, "2026-08-22", "arknights", "05-00-01")
+        hist = root / "history"
+        hist.mkdir(parents=True, exist_ok=True)
+        old = one(hist, "2026-08-22", "arknights", "05-00-01")
         check("旧命名能解析", old is not None, True)
-        new = one(root, "2026-08-23", "arknights", "MAA-05-00-00")
+        new = one(hist, "2026-08-23", "arknights", "MAA-05-00-00")
         check("新命名能解析", new is not None, True)
-        end = one(root, "2026-08-23", "endfield", "MaaEnd-05-17-35")
+        end = one(hist, "2026-08-23", "endfield", "MaaEnd-05-17-35")
         check("MaaEnd 新命名能解析", end is not None, True)
 
         if new:
@@ -4934,11 +4999,13 @@ def _part_record_names():
             check("脚本识别正确", new.script, "MAA")
             check("成功状态正确", new.ok, True)
 
-        junk = one(root, "2026-08-23", "arknights", "readme")
+        junk = one(hist, "2026-08-23", "arknights", "readme")
         check("非记录文件仍被拒绝", junk is None, True)
 
-        # scan() must see both days
-        recs = collector.scan(root, set())
+        # scan() reads history.db and must see both days
+        add_db_row(root, "r1", "2026-08-22", "2026-08-22T05:00:01", "arknights", "MAA", ts=1.0)
+        add_db_row(root, "r2", "2026-08-23", "2026-08-23T05:00:00", "arknights", "MAA", ts=2.0)
+        recs = collector.scan(hist, set())
         days = {r.started.astimezone(SERVER_TZ).strftime("%Y-%m-%d") for r in recs}
         check("scan 同时看到两天", "2026-08-23" in days and "2026-08-22" in days, True)
 
@@ -4948,27 +5015,30 @@ def _part_record_names():
         h = type("W", (logging.Handler,), {"emit": lambda self, r: warned.append(r.getMessage())})(level=logging.WARNING)
         collector.log.addHandler(h)
         boot = root / "boot"
+        boot_hist = boot / "history"
+        boot_hist.mkdir(parents=True, exist_ok=True)
         try:
             for attr in ("_unparsed_warned", "_unparsed_new"):
                 getattr(collector, attr, set()).clear()
             bad = [f"MAA_05h{i:02d}m00s" for i in range(5)]
             for stem in bad:
-                one(boot, "2026-10-10", "arknights", stem)
-            one(boot, "2026-10-10", "arknights", "MAA-09-00-00")
-            (boot / "2026-10-10" / "arknights" / "notes.json").write_text(json.dumps({"something": 1}),
-                                                                           encoding="utf-8")
+                one(boot_hist, "2026-10-10", "arknights", stem)
+            add_db_row(boot, "r3", "2026-10-10", "2026-10-10T09:00:00", "arknights", "MAA", ts=3.0)
+            (boot_hist / "2026-10-10" / "arknights" / "notes.json").write_text(
+                json.dumps({"something": 1}), encoding="utf-8")
+            collector.parse_record(boot_hist / "2026-10-10" / "arknights" / "notes.json", boot_hist)
             warned.clear()
-            recs = collector.scan(boot, set())
+            recs = collector.scan(boot_hist, set())
             check("the well-named record is still booked", [r.run_id for r in recs], ["2026-10-10/arknights/MAA-09-00-00"])
             check("five badly named records after a boot -> one WARNING", len(warned), 1)
             check("it gives the count and names the first files",
                   bool(warned) and "5" in warned[0] and bad[0] in warned[0], True)
             check("a JSON with no result key is not among them", bool(warned) and "notes" not in warned[0], True)
-            collector.scan(boot, set())
-            collector.scan(boot, set())
+            collector.scan(boot_hist, set())
+            collector.scan(boot_hist, set())
             check("rescans -> nothing new, no WARNING", len(warned), 1)
-            one(boot, "2026-10-10", "arknights", "MAA_21h30m00s")
-            collector.scan(boot, set())
+            one(boot_hist, "2026-10-10", "arknights", "MAA_21h30m00s")
+            collector.scan(boot_hist, set())
             check("one more badly named record -> one WARNING for just that one",
                   (len(warned), "MAA_21h30m00s" in warned[-1], bad[0] in warned[-1]), (2, True, False))
         finally:
@@ -5022,19 +5092,25 @@ def _part_config_skip():
     MORNING, EVENING = "cc32e55a-55d0-408d-980d-642e66d111ae", "6f09a385-b0ae-4ff6-9890-50339bdaddeb"
     S_MAA, S_OKWW, S_END = ("754d129e-d587-435b-b75f-a0b91aac7020", "c5e96ddc-aae9-4a73-b6fe-1312a417382d",
                             "59da8762-8fa7-4260-8aee-10f9ca00097a")
-    doc = {"instances": [{"uid": MORNING, "type": "QueueConfig"}, {"uid": EVENING, "type": "QueueConfig"}]}
-    for uid, name, t, items in ((MORNING, "早班", "09:00", (S_MAA, S_OKWW, S_END)), (EVENING, "晚班", "21:30", (S_MAA,))):
-        doc[uid] = {"Info": {"Name": name, "TimeEnabled": True},
-                    "SubConfigsInfo": {"TimeSet": {"0": {"Info": {"Enabled": True, "Time": t}}},
-                                       "QueueItem": {str(i): {"Info": {"ScriptId": s}} for i, s in enumerate(items)}}}
-    (AUTOMAS / "config" / "QueueConfig.json").write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
-    scripts = {"instances": [{"uid": s} for s in (S_MAA, S_OKWW, S_END)]}
-    for uid, name, path, user in ((S_MAA, "maa明日方舟", "D:\\ark\\MAA", "arknights"),
-                                  (S_OKWW, "鸣潮", "D:\\ark\\okww", "wuwa"),
-                                  (S_END, "MaaEnd", "D:\\ark\\maaend", "endfield")):
-        scripts[uid] = {"Info": {"Name": name, "Path": path},
-                        "SubConfigsInfo": {"UserData": {"u1": {"Info": {"Name": user}}}}}
-    (AUTOMAS / "config" / "ScriptConfig.json").write_text(json.dumps(scripts, ensure_ascii=False), encoding="utf-8")
+    write_mas_yaml(
+        AUTOMAS,
+        queues=[
+            mas_queue(MORNING, {"Name": "早班", "TimeEnabled": True},
+                      times=[("0", {"Enabled": True, "Time": "09:00"})],
+                      items=[(str(i), {"ScriptId": s}) for i, s in enumerate((S_MAA, S_OKWW, S_END))]),
+            mas_queue(EVENING, {"Name": "晚班", "TimeEnabled": True},
+                      times=[("0", {"Enabled": True, "Time": "21:30"})],
+                      items=[("0", {"ScriptId": S_MAA})]),
+        ],
+        scripts=[
+            mas_script(S_MAA, "MaaConfig", {"Info": {"Name": "maa明日方舟", "Path": "D:\\ark\\MAA"}},
+                       users=[("u1", {"Info": {"Name": "arknights"}})]),
+            mas_script(S_OKWW, "OkwwConfig", {"Info": {"Name": "鸣潮", "Path": "D:\\ark\\okww"}},
+                       users=[("u1", {"Info": {"Name": "wuwa"}})]),
+            mas_script(S_END, "MaaEndConfig", {"Info": {"Name": "MaaEnd", "Path": "D:\\ark\\maaend"}},
+                       users=[("u1", {"Info": {"Name": "endfield"}})]),
+        ],
+    )
     HIST = TMP / "history"
     HIST.mkdir()
     os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS),
@@ -5319,13 +5395,13 @@ def _part_config_warn_once():
     mastercfg_maa.read_maa(automas)
     require("MAA 「母本配置文件不在」 said once", said("母本配置文件不在") == 1, repr(catch.msgs))
 
-    print("[AUTO-MAS QueueConfig.json broken, read on every tick]")
+    print("[AUTO-MAS queues.yaml broken, read on every tick]")
     cfg = root / "AUTO-MAS" / "config"
     cfg.mkdir(parents=True)
-    (cfg / "QueueConfig.json").write_text("{broken", encoding="utf-8")
+    (cfg / "queues.yaml").write_text(":\n  - [broken", encoding="utf-8")
     for _ in range(3):
         plan.schedule(root / "AUTO-MAS")
-    require("「读取 QueueConfig.json 失败」 said once", said("读取 QueueConfig.json 失败") == 1, repr(catch.msgs))
+    require("「读取 queues.yaml 失败」 said once", said("读取 queues.yaml 失败") == 1, repr(catch.msgs))
 
     print("[no AUTO-MAS config directory, plan built twice]")
     plan.next_plan(root / "nowhere")
@@ -5351,6 +5427,7 @@ sanity-booster step.
     def maa_tree(drones="Money"):
         """An AUTO-MAS data dir holding MAA's master config, plus a MAA dir."""
         root = tmpdir()
+        write_mas_yaml(root / "AUTO-MAS", scripts=[mas_script("abc123", "MaaConfig", {"Info": {"Name": "MAA"}})])
         master = root / "AUTO-MAS" / "data" / "abc123" / "Default" / "ConfigFile"
         master.mkdir(parents=True)
         doc = {"Current": "Default", "Configurations": {"Default": {"TaskQueue": [
@@ -5371,58 +5448,60 @@ sanity-booster step.
         return mastercfg._maa_infrast(doc)["UsesOfDrones"]
 
 
-    print("[无人机用途：改一次，两份都写到了]")
+    print("[无人机用途：只写母本；MAA 目录那份不碰，AUTO-MAS 每次运行前从母本单向拷过去]")
     automas, maa = maa_tree("Money")
-    ok, msg = mastercfg.write_maa(automas, maa, "Infrast/UsesOfDrones", "PureGold")
+    master = automas / "data" / "abc123" / "Default" / "ConfigFile" / "gui.new.json"
+    ok, msg = mastercfg.write_maa(automas, "Infrast/UsesOfDrones", "PureGold")
     check("成功", ok, True)
-    check("母本写了", drones_in(automas / "data" / "abc123" / "Default" / "ConfigFile" / "gui.new.json"),
-          "PureGold")
-    check("MAA 目录那份也写了", drones_in(maa / "config" / "gui.new.json"), "PureGold")
+    check("母本写了", drones_in(master), "PureGold")
+    check("MAA 目录那份没碰", drones_in(maa / "config" / "gui.new.json"), "Money")
     check("报告写清前后", ("龙门币" in msg and "赤金" in msg), True)
-    check("报告说了写了几份", "2 份" in msg, True)
+    check("母本外面没留备份", sorted(p.name for p in master.parent.parent.rglob("*.bak*")), [])
 
     print("\n[本来就是这个值：照样算成功，但不许假装改过]")
-    ok, msg = mastercfg.write_maa(automas, maa, "Infrast/UsesOfDrones", "PureGold")
+    ok, msg = mastercfg.write_maa(automas, "Infrast/UsesOfDrones", "PureGold")
     check("成功", ok, True)
     check("说的是「本来就用在」", "本来就用在" in msg, True)
 
     print("\n[不认识的取值必须当场拒绝——826 就是编了一个含义写进去]")
-    ok, msg = mastercfg.write_maa(automas, maa, "Infrast/UsesOfDrones", "黄金")
+    ok, msg = mastercfg.write_maa(automas, "Infrast/UsesOfDrones", "黄金")
     check("拒绝", ok, False)
-    check("盘上没被改", drones_in(maa / "config" / "gui.new.json"), "PureGold")
+    check("盘上没被改", drones_in(master), "PureGold")
     check("报告列出合法取值", "_NotUse" in msg, True)
 
     print("\n[没开放的路径一律拒绝，不许顺手写别的字段]")
-    ok, msg = mastercfg.write_maa(automas, maa, "Infrast/Drones", "Money")
+    ok, msg = mastercfg.write_maa(automas, "Infrast/Drones", "Money")
     check("拒绝", ok, False)
     check("说清只开放哪一项", "Infrast/UsesOfDrones" in msg, True)
 
     print("\n[母本里没有基建任务：拒绝，而不是凭空造一个]")
-    automas2, maa2 = maa_tree()
+    automas2, _ = maa_tree()
     f = automas2 / "data" / "abc123" / "Default" / "ConfigFile" / "gui.new.json"
     f.write_text(json.dumps({"Current": "Default",
                              "Configurations": {"Default": {"TaskQueue": [{"Type": "StartUp"}]}}}),
                  encoding="utf-8")
-    ok, msg = mastercfg.write_maa(automas2, maa2, "Infrast/UsesOfDrones", "Money")
+    ok, msg = mastercfg.write_maa(automas2, "Infrast/UsesOfDrones", "Money")
     check("拒绝", ok, False)
     check("说清找不到什么", "UsesOfDrones" in msg, True)
 
     print("\n[领取奖励的开关：邮件那项 09-14 发现一直是关的]")
     automas3, maa3 = maa_tree("Money")
     check("读出来是关", mastercfg.read_maa(automas3)["values"].get("Award/Mail"), False)
-    ok, msg = mastercfg.write_maa(automas3, maa3, "Award/Mail", True)
+    ok, msg = mastercfg.write_maa(automas3, "Award/Mail", True)
     check("成功", ok, True)
     check("报告写清前后", "关 → 开" in msg and "邮件" in msg, True)
-    for f in (automas3 / "data" / "abc123" / "Default" / "ConfigFile" / "gui.new.json", maa3 / "config" / "gui.new.json"):
-        check(f"{f.parent.parent.name} 那份写了", mastercfg._maa_award(json.loads(f.read_text(encoding="utf-8")))["Mail"], True)
+    f = automas3 / "data" / "abc123" / "Default" / "ConfigFile" / "gui.new.json"
+    check("母本写了", mastercfg._maa_award(json.loads(f.read_text(encoding="utf-8")))["Mail"], True)
+    f = maa3 / "config" / "gui.new.json"
+    check("MAA 目录那份没碰", mastercfg._maa_award(json.loads(f.read_text(encoding="utf-8")))["Mail"], False)
     check("读回是开", mastercfg.read_maa(automas3)["values"].get("Award/Mail"), True)
-    ok, msg = mastercfg.write_maa(automas3, maa3, "Award/Mail", True)
+    ok, msg = mastercfg.write_maa(automas3, "Award/Mail", True)
     check("本来就是开的", ok and "本来就是" in msg, True)
-    ok, msg = mastercfg.write_maa(automas3, maa3, "Award/Mail", "yes")
+    ok, msg = mastercfg.write_maa(automas3, "Award/Mail", "yes")
     check("非布尔值拒绝", ok, False)
-    ok, msg = mastercfg.write_maa(automas3, maa3, "Award/FreeGacha", True)
+    ok, msg = mastercfg.write_maa(automas3, "Award/FreeGacha", True)
     check("免费单抽现在开放，写得进去", ok, True)
-    ok, msg = mastercfg.write_maa(automas3, maa3, "Award/NoSuchSwitch", True)
+    ok, msg = mastercfg.write_maa(automas3, "Award/NoSuchSwitch", True)
     check("没有的开关拒绝", ok, False)
     check("七个开关都读得出来", set(k for k in mastercfg.read_maa(automas3)["values"] if k.startswith("Award/")),
           {f"Award/{k}" for k in ("Award", "Mail", "FreeGacha", "Orundum", "Mining", "SpecialAccess", "SignInEvent")})
@@ -5433,6 +5512,7 @@ sanity-booster step.
         """The machine's master as Gemini found it on 2026-11-08: MAA's nameless entries
         hold the user's settings, the named copies appended at the end hold defaults."""
         root = tmpdir()
+        write_mas_yaml(root / "AUTO-MAS", scripts=[mas_script("abc123", "MaaConfig", {"Info": {"Name": "MAA"}})])
         master = root / "AUTO-MAS" / "data" / "abc123" / "Default" / "ConfigFile"
         master.mkdir(parents=True)
         award_off = {"Award": True, "Mail": False, "FreeGacha": False, "Orundum": False, "Mining": False,
@@ -5467,65 +5547,21 @@ sanity-booster step.
     shown = mastercfg.read_maa(automas4)["values"]
     check("手机页读的是 AUTO-MAS 交给 MAA 的有名那条：邮件关", shown.get("Award/Mail"), False)
     check("手机页读的是有名那条：无人机用在龙门币", shown.get("Infrast/UsesOfDrones"), "Money")
-    ok, msg = mastercfg.write_maa(automas4, maa4, "Award/SignInEvent", True)
+    ok, msg = mastercfg.write_maa(automas4, "Award/SignInEvent", True)
     check("写签到开关：成功", ok, True)
-    for f in (master4, maa4 / "config" / "gui.new.json"):
-        awards = [t for t in queue_of(f) if t.get("TaskType") == "Award"]
-        check(f"{f.parent.parent.name} 那份：两条领取奖励都写上了", [t["SignInEvent"] for t in awards], [True, True])
-        check(f"{f.parent.parent.name} 那份：别的任务一个字没动",
-              [t for t in queue_of(f) if t.get("TaskType") != "Award"] == untouched, True)
+    awards = [t for t in queue_of(master4) if t.get("TaskType") == "Award"]
+    check("母本：两条领取奖励都写上了", [t["SignInEvent"] for t in awards], [True, True])
+    check("母本：别的任务一个字没动",
+          [t for t in queue_of(master4) if t.get("TaskType") != "Award"] == untouched, True)
+    awards = [t for t in queue_of(maa4 / "config" / "gui.new.json") if t.get("TaskType") == "Award"]
+    check("MAA 目录那份没碰", [t["SignInEvent"] for t in awards], [False, False])
     check("读回是开", mastercfg.read_maa(automas4)["values"].get("Award/SignInEvent"), True)
-    ok, msg = mastercfg.write_maa(automas4, maa4, "Infrast/UsesOfDrones", "Chip")
+    ok, msg = mastercfg.write_maa(automas4, "Infrast/UsesOfDrones", "Chip")
     check("写无人机：两条基建都写上了",
           [t["UsesOfDrones"] for t in queue_of(master4) if t.get("TaskType") == "Infrast"], ["Chip", "Chip"])
 
-    print("\n[开机合并：留下无名那条的真设置，占位符一个不留，名字改成 AUTO-MAS 认的]")
-    automas5, maa5, master5 = dup_tree()
-    before = master5.read_bytes()
-    folded, note = mastercfg.heal_maa_master(automas5, maa5)
-    check("合并了四种任务", sorted(folded), sorted(["开始唤醒（2 条合成 1 条）", "基建换班（2 条合成 1 条）",
-                                               "信用收支（2 条合成 1 条）", "领取奖励（2 条合成 1 条）"]))
-    check("报告说了两份都合了", "母本" in note and "MAA 自己那份" in note, True)
-    baks = list(master5.parent.parent.glob("gui.new.json.bak-dedup-*"))
-    check("母本先备份，放在 ConfigFile 外面（AUTO-MAS 会整个拷那个文件夹）", len(baks), 1)
-    check("备份是原样", bool(baks) and baks[0].read_bytes() == before, True)
-    for f in (master5, maa5 / "config" / "gui.new.json"):
-        q = queue_of(f)
-        who = f.parent.parent.name
-        for task_type, zh in mastercfg.MAA_SINGLETON_TASKS.items():
-            if task_type == "Recruit":   # not in this queue: nothing to fold, nothing made up
-                check(f"{who}：没有的自动公招不会凭空造一条", [t for t in q if t.get("TaskType") == task_type], [])
-                continue
-            same = [t for t in q if t.get("TaskType") == task_type]
-            check(f"{who}：{zh} 只剩一条，名字是 AUTO-MAS 认的", [t.get("Name") for t in same], [zh])
-            check(f"{who}：{zh} 的 $type 在第一位", next(iter(same[0])), "$type")
-        award = next(t for t in q if t.get("TaskType") == "Award")
-        check(f"{who}：领取奖励留的是真设置（幸运墙开）", award["Orundum"], True)
-        check(f"{who}：领取奖励的邮件开（任何一条开就开）", award["Mail"], True)
-        check(f"{who}：免费单抽两条都关，还是关", award["FreeGacha"], False)
-        mall = next(t for t in q if t.get("TaskType") == "Mall")
-        check(f"{who}：信用收支优先买的还是招聘许可", mall["FirstList"], "招聘许可")
-        check(f"{who}：空壳里有、真设置里没有的项补上了", mall.get("Shopping"), True)
-        check(f"{who}：文件里一个占位符都没剩", "{{" in f.read_text(encoding="utf-8"), False)
-        check(f"{who}：无人机还是真设置的赤金", next(t for t in q if t.get("TaskType") == "Infrast")["UsesOfDrones"],
-              "PureGold")
-        check(f"{who}：理智作战、剿灭作战两条都还在（不是一种一条的任务）",
-              [t["Name"] for t in q if t.get("TaskType") == "Fight"], ["理智作战", "剿灭作战"])
-        check(f"{who}：领取奖励留在原来的位置", [t.get("TaskType") for t in q].index("Award"), 4)
-    check("合并后手机页读到的就是真设置", mastercfg.read_maa(automas5)["values"].get("Award/Orundum"), True)
-    check("再开机一次：没有可合并的，什么都不写", mastercfg.heal_maa_master(automas5, maa5), ([], ""))
-    check("再开机一次：不再多备份", len(list(master5.parent.parent.glob("gui.new.json.bak-dedup-*"))), 1)
-
-    print("\n[合并：母本读不出来就不动，说清楚]")
-    automas6, maa6, master6 = dup_tree()
-    master6.write_text("{ broken", encoding="utf-8")
-    folded, note = mastercfg.heal_maa_master(automas6, maa6)
-    check("母本没合并", "读不出来" in note and str(master6) in note, True)
-    check("母本没被改", master6.read_text(encoding="utf-8"), "{ broken")
-    check("没有母本：什么都不做也不报", mastercfg.heal_maa_master(tmpdir(), None), ([], ""))
-
     print("\n[找不到母本时不许说成功]")
-    ok, msg = mastercfg.write_maa(tmpdir(), None, "Infrast/UsesOfDrones", "Money")
+    ok, msg = mastercfg.write_maa(tmpdir(), "Infrast/UsesOfDrones", "Money")
     check("拒绝", ok, False)
     check("说清是找不到母本", "找不到" in msg, True)
 
@@ -5599,9 +5635,7 @@ def _part_engine_pending():  # noqa: C901
 
     TMP = tmpdir()
     AUTOMAS = TMP / "AUTO-MAS"
-    (AUTOMAS / "config").mkdir(parents=True)
-    (AUTOMAS / "config" / "QueueConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
-    (AUTOMAS / "config" / "ScriptConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
+    write_mas_yaml(AUTOMAS, queues=[], scripts=[])
     HIST = TMP / "history"
     HIST.mkdir()
     os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS),
@@ -5977,7 +6011,7 @@ def _part_engine_pending():  # noqa: C901
     for _ in range(6):                       # more ticks than the cap allows
         e13.tick()
     logging.getLogger(ARK_ROOT).removeHandler(group)
-    check("群里只收到一条：最后那句「不再重试」", (len(group.taken), "不再重试" in "".join(group.taken)), (1, True))
+    check("群里收到两条：首错立即报群＋最终「不再重试」", (len(group.taken), "不再重试" in "".join(group.taken)), (2, True))
     check("放弃后不再每轮重试", len(calls13), eng.HANDLE_TRIES)
     check("放弃的记录没混进「已处理」，记在放弃清单里带代码版本",
           ("bad" in e13.state.seen, (e13.state.store.get("queues", "given_up") or {}).get("bad", {}).get("code")),
@@ -6115,18 +6149,19 @@ def _part_loop_parts():  # noqa: C901
         w.rearm()
         return w, lg, n
 
-    print("[目录监听：重新武装失败、几秒后自己重建好了 -> 报群（断开的原因还没查清，2026-10-10 起）]")
+    print("[目录监听：重新武装失败立即报群、几秒后自己重建好了 -> 再报重建闭环]")
     now[0] = 5000.0
     w, lg, n = lost_watch()
-    check("re-arm failure: nothing pushed yet", (lg.loud(), n.sent), ([], []))
+    check("re-arm failure: one immediate WARNING, no WATCH_LOST alarm yet",
+          (len(lg.loud()), "重新武装失败" in lg.loud()[0], n.sent), (1, True, []))
     ok_file = _Stub("win32file")
     ok_file.FindFirstChangeNotification = lambda *a: "handle:9"
     dirwatch.win32file = ok_file
     now[0] = w.retry_at
     w.maybe_rebuild()
-    check("rebuilt: one WARNING straight to group", len(lg.loud()), 1)
+    check("rebuilt: second WARNING straight to group", len(lg.loud()), 2)
     check("it says how long and that results are handled at once again",
-          bool(lg.loud()) and "目录变更通知断过" in lg.loud()[0] and "马上处理" in lg.loud()[0], True)
+          bool(lg.loud()) and "目录变更通知断过" in lg.loud()[-1] and "马上处理" in lg.loud()[-1], True)
     check("no WATCH_LOST alarm on top", n.sent, [])
     check("armed again", (w.handle, w.lost_since), ("handle:9", None))
 
@@ -6138,7 +6173,8 @@ def _part_loop_parts():  # noqa: C901
         now[0] = max(w.retry_at, now[0])
         w.maybe_rebuild()
         now[0] += 100
-    check("under 10 minutes: no alarm", n.sent, [])
+    check("under 10 minutes: no WATCH_LOST alarm yet (only initial re-arm WARNING)",
+          (len(lg.loud()), n.sent), (1, []))
     now[0] = w.lost_since + procwatch.OUTAGE_ALARM_SECONDS + 1
     w.retry_at = now[0]
     w.maybe_rebuild()
@@ -6147,28 +6183,29 @@ def _part_loop_parts():  # noqa: C901
     w.retry_at = now[0]
     w.maybe_rebuild()
     check("a failed rebuild after the alarm: INFO (not pushed), no second alarm",
-          (len(lg.loud()), n.sent), (0, [dirwatch.texts.WATCH_LOST]))
+          (len(lg.loud()), n.sent), (1, [dirwatch.texts.WATCH_LOST]))
     check("the failed rebuild is still in the log", [lv for lv, m in lg.lines if "重建失败" in m][-1:], ["INFO"])
     for _ in range(60):     # an hour of failed rebuilds at the 60 s cap
         now[0] += 61
         w.retry_at = now[0]
         w.maybe_rebuild()
-    check("an hour after the alarm: still nothing pushed, still one alarm",
-          (len(lg.loud()), n.sent), (0, [dirwatch.texts.WATCH_LOST]))
+    check("an hour after the alarm: still no extra loud warning, still one alarm",
+          (len(lg.loud()), n.sent), (1, [dirwatch.texts.WATCH_LOST]))
     dirwatch.win32file = ok_file
     now[0] += 61
     w.retry_at = now[0]
     w.maybe_rebuild()
     check("rebuilt at last: logged as INFO closure (not pushed again, never enters daily report)",
-          (len(lg.loud()), any("期间报过群" in m for m in lg.infos())), (0, True))
+          (len(lg.loud()), any("期间报过群" in m for m in lg.infos())), (1, True))
 
     print("[目录监听：断着时服务停了 -> WARNING（报群）]")
     now[0] = 9000.0
     w, lg, n = lost_watch()
     w.stopping()
-    check("one WARNING", [("到中继停下时还没重建" in m) for m in lg.loud()], [True])
+    check("stopping WARNING added once",
+          (len(lg.loud()), any("到中继停下时还没重建" in m for m in lg.loud())), (2, True))
     w.stopping()
-    check("said once", len(lg.loud()), 1)
+    check("said once", len(lg.loud()), 2)
     dirwatch.win32file = orig_file
 
     print("[目录监听：没配历史目录就彻底不管]")
@@ -6493,11 +6530,10 @@ def _part_tick_isolation():
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from _parts import tmpdir
     TMP = tmpdir()
-    AUTOMAS = TMP / "AUTO-MAS"; (AUTOMAS / "config").mkdir(parents=True)
+    AUTOMAS = TMP / "AUTO-MAS"
+    write_mas_yaml(AUTOMAS, queues=[], scripts=[])
     STATE = TMP / "state"; STATE.mkdir()
     HIST = TMP / "history"; HIST.mkdir()
-    (AUTOMAS / "config" / "QueueConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
-    (AUTOMAS / "config" / "ScriptConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
     os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS),
                       ARK_STATE_DIR=str(STATE), SERVERCHAN_KEY="")
 

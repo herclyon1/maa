@@ -104,59 +104,99 @@ def _install_nest():
     upstream_denoms = _upstream_nest_denominators(upstream_find, NightmareNestTask)
 
     def _read_nest_json(path):
+        """读取残象聚落配置文件，返回 (dict或None, 错误原因)；缺失返 (None, '')，损坏/读错返回错误原因。"""
         try:
-            got = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
-            return got if isinstance(got, dict) else {}
-        except Exception:  # noqa: BLE001 - 文件缺失或损坏按未配置处理
-            return {}
+            raw_text = pathlib.Path(path).read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None, ""
+        except OSError as exc:
+            return None, f"读取 {path} 失败：{exc!r}"
+        try:
+            got = json.loads(raw_text)
+        except ValueError as exc:
+            return None, f"解析 {path} JSON 失败：{exc!r}"
+        if not isinstance(got, dict):
+            return None, f"{path} 内容不是 JSON 对象"
+        return got, ""
 
     def _read_only(path):
-        return str(_read_nest_json(path).get(ONLY_NESTS) or "").strip()
+        doc, err = _read_nest_json(path)
+        if err:
+            return "", err
+        return str((doc or {}).get(ONLY_NESTS) or "").strip(), ""
 
     def _master_dir_path():
+        """读取母本指路文件，返回 (Path或None, 错误原因)；缺失返 (None, '')，读错返回错误原因。"""
         try:
             master = pathlib.Path(MASTER_POINTER).read_text(encoding="utf-8").strip()
-        except OSError:
-            return None
-        return pathlib.Path(master) if master else None
+        except FileNotFoundError:
+            return None, ""
+        except OSError as exc:
+            return None, f"读取母本指路文件 {MASTER_POINTER} 失败：{exc!r}"
+        return (pathlib.Path(master) if master else None), ""
 
     def known_denominators(self) -> "tuple[str, ...]":
         """合法残象聚落分母：优先本地配置 → 上游 NightmareNestTask 定义 → 现役默认值。"""
         cfg_val = _parse_denominators(self.config.get(KNOWN_DENOMINATORS_KEY))
         if cfg_val:
             return cfg_val
-        if mdir := _master_dir_path():
-            cfg_val = _parse_denominators(_read_nest_json(mdir / "NightmareNestTask.json").get(KNOWN_DENOMINATORS_KEY))
+        mdir, _merr = _master_dir_path()
+        if mdir is not None:
+            mdoc, _derr = _read_nest_json(mdir / "NightmareNestTask.json")
+            cfg_val = _parse_denominators((mdoc or {}).get(KNOWN_DENOMINATORS_KEY))
             if cfg_val:
                 return cfg_val
-        cfg_val = _parse_denominators(
-            _read_nest_json(pathlib.Path(os.getcwd()) / "configs" / "NightmareNestTask.json").get(KNOWN_DENOMINATORS_KEY)
-        )
+        cdoc, _cerr = _read_nest_json(pathlib.Path(os.getcwd()) / "configs" / "NightmareNestTask.json")
+        cfg_val = _parse_denominators((cdoc or {}).get(KNOWN_DENOMINATORS_KEY))
         if cfg_val:
             return cfg_val
         return upstream_denoms or _DEFAULT_DENOMINATORS
 
     def only_names(self):
-        """读取指定要刷的残象聚落名（依次查运行配置 → 母本 → configs 目录），全空则报错。"""
+        """读取指定要刷的残象聚落名（依次查运行配置 → 母本 → configs 目录）。
+
+        严格区分「未配置」与「读取/解析配置失败」：只要读配置出错且未从其他来源拿齐指定点位，
+        记录 `self._ark_only_read_err` 并拒刷本轮，绝不放任 OK-WW 全图乱刷所有聚落。
+        """
+        read_errs = []
         raw, src = (self.config.get(ONLY_NESTS) or "").strip(), "运行中的设置"
         if not raw:
-            if mdir := _master_dir_path():
-                raw, src = _read_only(mdir / "NightmareNestTask.json"), "母本"
+            mdir, merr = _master_dir_path()
+            if merr:
+                read_errs.append(merr)
+            elif mdir is not None:
+                raw, err = _read_only(mdir / "NightmareNestTask.json")
+                src = "母本"
+                if err:
+                    read_errs.append(err)
         if not raw:
-            raw, src = _read_only(pathlib.Path(os.getcwd()) / "configs" / "NightmareNestTask.json"), "configs 目录"
+            raw, err = _read_only(pathlib.Path(os.getcwd()) / "configs" / "NightmareNestTask.json")
+            src = "configs 目录"
+            if err:
+                read_errs.append(err)
         names = [n.strip() for n in re.split(r"[,，]", raw) if n.strip()]
-        if getattr(self, "_ark_only_logged", None) != names:
-            self._ark_only_logged = names
+        read_err = "" if names else "；".join(read_errs)
+        self._ark_only_read_err = read_err
+        log_key = (tuple(names), read_err)
+        if getattr(self, "_ark_only_logged", None) != log_key:
+            self._ark_only_logged = log_key
             if names:
                 self.log_info(f"nightmare nest: 只刷 {names}（设置来自{src}）")
+            elif read_err:
+                self.log_error(
+                    f"nightmare nest: 读取「只刷指定点位」设置失败（{read_err}），为防全图乱刷本轮拒绝刷残象聚落",
+                    notify=True,
+                )
             else:
                 self.log_error("nightmare nest: 没有「只刷指定点位」的设置，会按上游行为刷全部点位；"
                                "母本、configs 目录和运行中的设置里都没有", notify=True)
         return names
 
     def wanted_rows(self):
-        """读取指定点位名称所在的纵坐标列表；未配置指定点位时返回 None。"""
+        """读取指定点位名称所在的纵坐标列表；读配置失败返 [] 拒刷，确未配置时返回 None。"""
         names = only_names(self)
+        if getattr(self, "_ark_only_read_err", ""):
+            return []
         if not names:
             return None
         for _ in range(NEST_LIST_TIMEOUT):
@@ -353,6 +393,7 @@ def _install_nest():
         self._ark_nest_progress = {}
         self._ark_travel_retried = set()
         self._ark_only_logged = None
+        self._ark_only_read_err = ""
         self._ark_close_map = False
         self._ark_nest_names = {}
         self._ark_nest_named_rows = []
@@ -362,11 +403,15 @@ def _install_nest():
         unreachable = getattr(self, "_unreachable_nests", None)
         if unreachable is not None:
             unreachable.clear()
-        if "NightmareNestTask.find_nest" not in _applied and only_names(self):
+        want_list = only_names(self)
+        if getattr(self, "_ark_only_read_err", ""):
+            # 读取指定点位配置失败时直接拒刷本轮，绝不放任上游全图乱刷
+            return None
+        if "NightmareNestTask.find_nest" not in _applied and want_list:
             # 过滤钩子没装上时宁可这一轮不刷，绝不放任上游去刷全部未指定的聚落。
             self.log_info("nightmare nest: 只刷指定点位的改动没装上，这一轮不刷巢穴")
             return None
-        if any(a.get("what") == "NightmareNestTask.find_nest" for a in _adapted) and only_names(self):
+        if any(a.get("what") == "NightmareNestTask.find_nest" for a in _adapted) and want_list:
             self.log_info(f"nightmare nest: {NEST_ADAPTED}，这一轮请核对只进了指定点位")
         try:
             return upstream()

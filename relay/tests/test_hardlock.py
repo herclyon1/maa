@@ -226,8 +226,12 @@ def _part_selfcheck_while_locked():
         got = SC.report(types.SimpleNamespace(state_dir=d), notifier, log_=lg)
     finally:
         SC.run = real_run
-    check("locked: only the queue-timer line is skipped when contract passes", [c.ok for c in got], [True, True, True])
-    check("locked: what the queue-timer check found stays on the line", "没有一条开着定时的队列" in got[0].name, True)
+    check("locked: only the queue-timer line is not judged (ok=None) when contract passes",
+          [c.ok for c in got], [None, True, True])
+    check("locked: what the queue-timer check found stays on the line",
+          ("硬锁中不判" in got[0].name and "没有一条开着定时的队列" in got[0].detail
+           and any("硬锁中不判" in ln and "没有一条开着定时的队列" in ln for ln in lines)),
+          True)
     check("locked: no self-check alarm pushed when only queue timer is off", sent, [])
     check("locked: the all-pass line the deploy watch waits for", any("项全部成立" in ln for ln in lines), True)
 
@@ -245,7 +249,7 @@ def _part_selfcheck_while_locked():
     finally:
         SC.run = real_run
     check("locked: MAS_CONTRACT_CHECK failure is still judged False (no fake green)",
-          [c.ok for c in got], [True, False, True])
+          [c.ok for c in got], [None, False, True])
     check("locked: MAS_CONTRACT_CHECK failure logs ✗",
           any(f"开机自检 ✗ {texts.MAS_CONTRACT_CHECK}" in ln for ln in lines), True)
     check("locked: MAS_CONTRACT_CHECK failure pushes SELFCHECK_FAILED alarm",
@@ -310,8 +314,8 @@ def _part_selfcheck_while_locked():
     check("locked e2e: missing IfAutoEssence reports MAS_CONTRACT_CHECK as False (✗)",
           (c_map[texts.MAS_CONTRACT_CHECK].ok, "终末地的理智用途和基质设置" in c_map[texts.MAS_CONTRACT_CHECK].detail),
           (False, True))
-    check("locked e2e: queue timer off stays skipped (✓)",
-          any(c.name.startswith("队列的排期读得到、至少一条开着定时（硬锁中不判") and c.ok for c in got_e2e), True)
+    check("locked e2e: queue timer off stays not judged (ok=None, ？ INFO)",
+          any(c.name.startswith("队列的排期读得到、至少一条开着定时（硬锁中不判") and c.ok is None for c in got_e2e), True)
     check("locked e2e: pushes SELFCHECK_FAILED alarm for the broken contract",
           (len(sent), sent[0][0] if sent else ""), (1, texts.SELFCHECK_FAILED))
 

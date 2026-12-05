@@ -6,9 +6,11 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _parts import check, fails, fx_dir, require, run_parts, tmpdir
+from _parts import (
+    check, dump_yaml, fails, fx_dir, mas_queue, mas_script, require, run_parts, tmpdir, write_mas_yaml,
+)
 
-_SHARED = (check, fails, fx_dir, require, tmpdir)
+_SHARED = (check, dump_yaml, fails, fx_dir, mas_queue, mas_script, require, tmpdir, write_mas_yaml)
 # relay/ first for every part, as each part used to put it (run_parts restores sys.path after one)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -48,25 +50,22 @@ job since the 2026-10-11 switch-over. The launching itself is Windows-only.
 
     def write_schedule(*queues):
         """queues: (name, time, [script kinds])"""
-        q, s, insts, sinsts = {}, {}, [], []
+        type_of = {"MAA": "MaaConfig", "MaaEnd": "MaaEndConfig", "OK-WW": "OkwwConfig"}
+        q_list, s_list = [], []
         for i, (name, t, kinds) in enumerate(queues):
             quid = f"q{i}"
-            insts.append({"uid": quid})
-            items = {}
+            items = []
             for j, kind in enumerate(kinds):
                 suid = f"s{i}{j}"
-                sinsts.append({"uid": suid})
                 path = {"MaaEnd": "D:\\ark\\MaaEnd", "OK-WW": "D:\\ark\\okww"}.get(
                     kind, "D:\\MAA-v5.1.0-win-x64")
-                s[suid] = {"Info": {"Name": kind, "Path": path},
-                           "SubConfigsInfo": {"UserData": {}}}
-                items[f"i{j}"] = {"Info": {"ScriptId": suid}}
-            q[quid] = {"Info": {"Name": name, "TimeEnabled": True},
-                       "SubConfigsInfo": {"TimeSet": {"t": {"Info": {"Enabled": True, "Time": t}}},
-                                          "QueueItem": items}}
-        q["instances"] = insts; s["instances"] = sinsts
-        (AUTOMAS / "config" / "QueueConfig.json").write_text(json.dumps(q), encoding="utf-8")
-        (AUTOMAS / "config" / "ScriptConfig.json").write_text(json.dumps(s), encoding="utf-8")
+                s_list.append(mas_script(suid, type_of.get(kind, "MaaConfig"),
+                                         {"Info": {"Name": kind, "Path": path}}))
+                items.append((f"i{j}", {"ScriptId": suid}))
+            q_list.append(mas_queue(quid, {"Name": name, "TimeEnabled": True},
+                                    times=[("t", {"Enabled": True, "Time": t})],
+                                    items=items))
+        write_mas_yaml(AUTOMAS, queues=q_list, scripts=s_list)
 
     os.environ.update(ARK_HISTORY_DIR=str(TMP), ARK_AUTOMAS_DIR=str(AUTOMAS),
                       ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="")
@@ -95,7 +94,8 @@ job since the 2026-10-11 switch-over. The launching itself is Windows-only.
 
 def _part_preupdate_automas_carry():
     """An AUTO-MAS install the first try could not see land, found landed by the second try
-(audit 11-08 A-20; dispatch relay-opt-round4-1108 R4-04; preupdate_automas.run_automas `carry`).
+(audit 11-08 A-20; dispatch relay-opt-round4-1108 R4-04; preupdate.run_automas `carry`), on the
+v5.10 flow (MirrorChyan, precheck, silent installer).
     """
     import logging
     import types
@@ -114,29 +114,31 @@ def _part_preupdate_automas_carry():
 
 
     class Machine:
-        """AUTO-MAS v1 with v2 on offer. The install's own wait never sees v2; when `lands`, the
-    backend reports v2 from the end of that wait on (the 155 s case), else stays on v1."""
+        """AUTO-MAS v5.10.0 with v5.10.1 on MirrorChyan. The install's own wait never sees
+    v5.10.1; when `lands`, the backend reports it from the end of that wait on (the 155 s
+    case), else stays on v5.10.0."""
 
         def __init__(self, lands):
             self.lands, self.installed, self.waited = lands, False, False
 
         def live(self):
-            return "v2" if self.lands and self.installed and self.waited else "v1"
+            return "v5.10.1" if self.lands and self.installed and self.waited else "v5.10.0"
 
         def wait(self, want, deadline, stopping=None):
             self.waited = self.installed
-            return "v1"
+            return "v5.10.0"
 
-        def post(self, path, body=None):
-            if path == "/api/update/install":
-                self.installed = True
-            if path == "/api/update/check":
-                return {"code": 200, "if_need_update": self.live() != "v2", "latest_version": "v2"}
-            return {"code": 200}
+        def spawn(self, installer, root):
+            self.installed = True
+            return True
 
 
-    saved = (P._mas_post, P._automas_version, P._live_version, P._wait_for_package, P._wait_for_version,
-             boot_stages._seconds_to_next_queue, boot_stages._stop_requested)
+    names = ("_live_version", "_wait_for_version", "_mas_openapi_paths", "_mas_update_settings",
+             "_mas_query_mirrorchyan", "_mas_precheck_v510", "_mas_cleanup_old_stages",
+             "_mas_download_urls_v510", "_mas_download_file", "_mas_extract_setup_v510",
+             "_mas_close_backend", "_mas_spawn_installer_v510")
+    saved = {n: getattr(P, n) for n in names}
+    saved_boot = (boot_stages._seconds_to_next_queue, boot_stages._stop_requested)
     rows = Rows()
     lg = logging.getLogger("ark.test_preupdate")
     lg.handlers[:] = [rows]
@@ -146,10 +148,16 @@ def _part_preupdate_automas_carry():
 
     def run(lands, carry=True):
         m = Machine(lands)
-        P._mas_post, P._live_version = m.post, m.live
-        P._automas_version = lambda root: "v1"
-        P._wait_for_package = lambda root, deadline, stopping=None: Path("AUTO-MAS-v2.zip")
-        P._wait_for_version = m.wait
+        P._live_version, P._wait_for_version, P._mas_spawn_installer_v510 = m.live, m.wait, m.spawn
+        P._mas_openapi_paths = lambda: set(P._MAS_CORE_PATHS) | set(P._MAS_V510_UPDATE_PATHS)
+        P._mas_update_settings = lambda root: {"proxy": ""}
+        P._mas_query_mirrorchyan = lambda version, settings, purpose="check": {"version_name": "v5.10.1"}
+        P._mas_precheck_v510 = lambda latest, settings, stopping: ("ok", "")
+        P._mas_cleanup_old_stages = lambda root, keep_name: None
+        P._mas_download_urls_v510 = lambda version, latest, settings: ["https://example.invalid/x.zip"]
+        P._mas_download_file = lambda url, dest, **kw: "ok"
+        P._mas_extract_setup_v510 = lambda zip_path: Path("AUTO-MAS-Setup.exe")
+        P._mas_close_backend = lambda stopping: None
         boot_stages._seconds_to_next_queue = lambda d, now: 3600.0
         boot_stages._stop_requested = lambda: False
         rows.rows.clear()
@@ -158,15 +166,16 @@ def _part_preupdate_automas_carry():
         out = boot_stages._once_more(types.SimpleNamespace(automas_dir="x"), lg, "AUTO-MAS", 1.0, problems,
                                      lambda problems: P.run_automas(Path("x"), budget_s=1.0, problems=problems,
                                                                     after_update=after.append,
+                                                                    stopping=lambda: False,
                                                                     **({"carry": box} if carry else {})))
         return out, problems, after, [lv for lv, _ in rows.rows if lv != "INFO"]
 
 
     try:
-        print("[第一次点了安装、没等到新版；第二次看到已经是新版：说已更新，补做更新后的核对]")
+        print("[第一次装了、没等到新版；第二次看到已经是新版：说已更新，补做更新后的核对]")
         out, problems, after, logged = run(lands=True)
-        check("说已更新（旧 → 新）", out, "AUTO-MAS 已更新：v1 → v2")
-        check("更新后的核对补做了一次，用的是新版本号", after, ["v2"])
+        check("说已更新（旧 → 新）", out, "AUTO-MAS 已更新：v5.10.0 → v5.10.1")
+        check("更新后的核对补做了一次，用的是新版本号", after, ["v5.10.1"])
         check("没有留下「没确认装成」的问题", problems, [])
         check("瞬态重试记 INFO，无 WARNING/ERROR",
               (logged, any(lv == "INFO" and "再试一次给出了结论" in m for lv, m in rows.rows)), ([], True))
@@ -177,183 +186,14 @@ def _part_preupdate_automas_carry():
         check("没做核对", after, [])
         check("留着没确认的问题", len(problems), 1)
 
-        print("\n[不带 carry 的调用：和以前一样]")
+        print("\n[不带 carry 的调用：第二次没东西可说，第一次的话留着]")
         out, problems, after, _ = run(lands=True, carry=False)
-        check("第二次没东西可说，第一次的话留着", out.endswith("（安装已启动，还没确认装成）"), True)
+        check("第一次的话留着", out.endswith("（安装已启动，还没确认装成）"), True)
         check("不补核对", after, [])
     finally:
-        (P._mas_post, P._automas_version, P._live_version, P._wait_for_package, P._wait_for_version,
-         boot_stages._seconds_to_next_queue, boot_stages._stop_requested) = saved
-
-
-def _part_preupdate_mas_force():
-    """AUTO-MAS 查更新必须带 if_force，否则下载地址是过期的一次性令牌。"""
-    import types
-
-    from ark_relay.features import preupdate as P  # run_automas 住在这个模块里，猴子补丁要打在它身上
-
-    def main() -> int:
-        calls = []
-
-        def fake_post(path, body=None):
-            calls.append((path, dict(body or {})))
-            if path == "/api/update/check":
-                return {"if_need_update": False, "latest_version": "v5.4.0"}
-            return {}
-
-        orig_post, orig_ver, orig_live = P._mas_post, P._automas_version, P._live_version
-        P._mas_post = fake_post
-        P._automas_version = lambda _root: "v5.4.0"
-        P._live_version = lambda: ""
-        try:
-            P.run_automas(Path("."), budget_s=1)
-        finally:
-            P._mas_post, P._automas_version, P._live_version = orig_post, orig_ver, orig_live
-
-        checks = [b for p, b in calls if p == "/api/update/check"]
-        print("=== 查更新的调用 ===")
-        for c in checks:
-            print("  ", c)
-        check("确实调了 /api/update/check", bool(checks), True)
-        check("带了当前版本号",
-              all(c.get("current_version") == "v5.4.0" for c in checks), True)
-        check("带了 if_force=True（不带就会拿到过期令牌）",
-              all(c.get("if_force") is True for c in checks), True)
-
-        # res/version.json is stale since the Electron build; the backend's own
-        # /api/core/health answer must be what the update check is asked with.
-        calls.clear()
-        P._mas_post, P._automas_version, P._live_version = fake_post, (lambda _root: "v5.5.0-beta.2"), (lambda: "v5.5.0-beta.4")
-        try:
-            P.run_automas(Path("."), budget_s=1)
-        finally:
-            P._mas_post, P._automas_version, P._live_version = orig_post, orig_ver, orig_live
-        checks = [b for p, b in calls if p == "/api/update/check"]
-        check("后端自报的版本压过 res/version.json 里的旧值",
-              bool(checks) and all(c.get("current_version") == "v5.5.0-beta.4" for c in checks), True)
-        # And when the backend cannot be asked, the file value still goes out.
-        P._live_version = lambda: ""
-        calls.clear()
-        P._mas_post, P._automas_version = fake_post, (lambda _root: "v5.5.0-beta.2")
-        try:
-            P.run_automas(Path("."), budget_s=1)
-        finally:
-            P._mas_post, P._automas_version, P._live_version = orig_post, orig_ver, orig_live
-        checks = [b for p, b in calls if p == "/api/update/check"]
-        check("问不到后端时退回文件里的版本号",
-              bool(checks) and all(c.get("current_version") == "v5.5.0-beta.2" for c in checks), True)
-
-        # The install path must end with a verdict: the backend came back on the new
-        # version (note says 已更新) or it did not (a problem is recorded).
-        def post_with_update(path, body=None):
-            calls.append((path, dict(body or {})))
-            if path == "/api/update/check":
-                return {"if_need_update": True, "latest_version": "v5.5.0-beta.4"}
-            return {}
-        orig_pack, orig_wait = P._wait_for_package, P._wait_for_version
-        P._mas_post, P._automas_version = post_with_update, (lambda _root: "v5.5.0-beta.2")
-        P._live_version = lambda: "v5.5.0-beta.2"
-        P._wait_for_package = lambda _root, _deadline, *_a: Path("UpdatePack_v5.5.0-beta.4.zip")
-        P._wait_for_version = lambda want, deadline, *_a: want
-        problems = []
-        note = P.run_automas(Path("."), budget_s=1, problems=problems)
-        check("装成后通知说「已更新」", "已更新" in note and not problems, True)
-        P._wait_for_version = lambda want, deadline, *_a: "v5.5.0-beta.2"
-        try:
-            problems = []
-            note = P.run_automas(Path("."), budget_s=1, problems=problems)
-        finally:
-            P._mas_post, P._automas_version, P._live_version = orig_post, orig_ver, orig_live
-            P._wait_for_package, P._wait_for_version = orig_pack, orig_wait
-        check("没确认装成时记为未确认项", bool(problems) and "还没确认" in note, True)
-
-        stop_hears_each_wait()
-
-        return 0 if not fails else 1
-
-    def stop_hears_each_wait() -> None:
-        """2026-10-16 02:35: a stop came while the pre-update could not hear it and the 15 s
-    hard exit killed the relay. Each AUTO-MAS wait ends at its next poll once the relay
-    is stopping, with no problem note (nothing was judged; the next boot runs it again)."""
-        import time
-        print("\n[a stop during each AUTO-MAS wait ends it at the next poll]")
-
-        def stop_after(n):
-            asked = [0]
-
-            def stopping():
-                asked[0] += 1
-                return asked[0] > n
-            return stopping
-
-        slept = []
-        far = time.monotonic() + 3600
-        # The waits sleep through the module's `time`: a fake one records the sleeps instead.
-        real_time = P.time
-        P.time = types.SimpleNamespace(sleep=slept.append, monotonic=time.monotonic)
-        try:
-            _stop_hears_each_wait(stop_after, slept, far)
-        finally:
-            P.time = real_time
-
-    def _stop_hears_each_wait(stop_after, slept, far) -> None:
-        import tempfile
-
-        # The wait for the package (download running).
-        with tempfile.TemporaryDirectory() as td:
-            got = P._wait_for_package(Path(td), far, stop_after(1))
-        check("package wait: None at the 2nd poll", (got, len(slept)), (None, 2))
-        check("package wait: well inside the 15 s hard exit", sum(slept) <= 6, True)
-
-        # The wait for the restarted backend (install running).
-        slept.clear()
-        orig_live = P._live_version
-        P._live_version = lambda: ""
-        try:
-            got = P._wait_for_version("v5.7.0-beta.4", far, stop_after(1))
-        finally:
-            P._live_version = orig_live
-        check("version wait: ends after one 5 s poll", (got, sum(slept)), ("", 5))
-
-        # The wait for the backend to answer at all: no 「没有检查更新」 note.
-        slept.clear()
-        orig = (P._mas_post, P._automas_version, P._live_version, P._wait_for_package, P._wait_for_version)
-
-        def refused(path, body=None):
-            raise OSError("refused")
-        P._mas_post, P._automas_version, P._live_version = refused, (lambda _r: "v5.7.0-beta.3"), (lambda: "")
-        try:
-            problems = []
-            note = P.run_automas(Path("."), problems=problems, stopping=stop_after(1))
-            check("backend wait: stops after one poll, no note", (note, problems, sum(slept)), ("", [], 5))
-
-            # Download running, then the stop: no install, no note.
-            posts = []
-
-            def post(path, body=None):
-                posts.append(path)
-                return {"if_need_update": True, "latest_version": "v5.7.0-beta.4"} if path == "/api/update/check" else {}
-            P._mas_post = post
-            P._wait_for_package, P._wait_for_version = orig[3], orig[4]
-            slept.clear()
-            problems = []
-            with tempfile.TemporaryDirectory() as td:
-                note = P.run_automas(Path(td), problems=problems, stopping=stop_after(1))
-            check("download wait: stop -> no install, no note",
-                  (note, problems, "/api/update/install" in posts, sum(slept) <= 6), ("", [], False, True))
-
-            # Install started, then the stop while waiting for the new version: no note.
-            posts.clear()
-            slept.clear()
-            P._wait_for_package = lambda _root, _deadline, *_a: Path("UpdatePack_v5.7.0-beta.4.zip")
-            problems = []
-            note = P.run_automas(Path("."), problems=problems, stopping=stop_after(1))
-            check("install wait: stop -> no note, no 「还没确认」",
-                  (note, problems, "/api/update/install" in posts, sum(slept) <= 6), ("", [], True, True))
-        finally:
-            (P._mas_post, P._automas_version, P._live_version, P._wait_for_package, P._wait_for_version) = orig
-
-    raise SystemExit(main())
+        for n, f in saved.items():
+            setattr(P, n, f)
+        boot_stages._seconds_to_next_queue, boot_stages._stop_requested = saved_boot
 
 
 def _part_preupdate_not_alarm():
@@ -658,7 +498,7 @@ def _part_main_2():
         # run_okww end to end, with the machine-touching steps recorded instead of run.
         (d / "ok-ww.exe").write_text("", encoding="utf-8")
         saved = {k: getattr(m, k) for k in ("_spawn_interactive", "_okww_quiesce", "_okww_close", "_close",
-                                            "_okww_await_update", "_okww_timeout_shot")}
+                                            "_okww_await_update", "_okww_timeout_shot", "ensure_okww_deps")}
         order = []
         try:
             m._okww_quiesce = lambda *a, **kw: order.append("quiesce")
@@ -667,6 +507,7 @@ def _part_main_2():
             m._okww_timeout_shot = lambda: order.append("shot") or Path("t.png")
             m._okww_await_update = lambda *a, **kw: ("", True, "", "downloading", ())
             m._spawn_interactive = lambda *a, **kw: order.append("spawn") or True
+            m.ensure_okww_deps = lambda *a, **kw: ""
             probs = []
             check("超时下载中：不报已更新", m.run_okww(d, budget_s=240, problems=probs), "")
             check("超时下载中：问题里是没更新完", ["没更新完" in p for p in probs], [True])
@@ -1019,7 +860,7 @@ relay-opt-round3-1108 O-01; preupdate_okww.ensure_okww_deps).
 
     REQ = ("# autogenerated\nok-script[ocr,qt]==3.0.3\n    # via -r\nopencv-python==4.12.0.88\npywin32==311\n"
            "onnxocr-ppocrv5>=0.0.20\n")
-    FLAGS = ["--disable-pip-version-check", "--no-input"]
+    FLAGS = ["-i", "https://pypi.tuna.tsinghua.edu.cn/simple", "--disable-pip-version-check", "--no-input"]
     REAL_REQ = (fx_dir(Path(__file__), "gamesim") / "upstream" / "okww-v3.7.14-beta.2"
                 / "requirements.txt.txt").read_text(encoding="utf-8")
 
@@ -1146,11 +987,11 @@ def _part_preupdate_once():
               (True, bad_db_bytes))
         d_bad_json = tmpdir()
         (d_bad_json / "state.json").write_text("{坏的", encoding="utf-8")     # 旧状态文件损坏
-        check("旧记账文件损坏（state.json）→ 照跑", should_run(d_bad_json, now), True)
-        check("损坏旧 state.json 留存 .corrupt-* 备份且原件未被覆写",
-              (bool(list(d_bad_json.glob("state.json.corrupt-*"))),
+        check("目录里残留坏的旧 state.json（不再读它）→ 照跑", should_run(d_bad_json, now), True)
+        check("旧 state.json 不读不动：不另存 .corrupt-*、原件原样",
+              (list(d_bad_json.glob("state.json.corrupt-*")),
                (d_bad_json / "state.json").read_text(encoding="utf-8")),
-              (True, "{坏的"))
+              ([], "{坏的"))
         StateStore(d).set("updates", "preupdate", {"day": "2026-08-31"})   # 缺 at
         check("记账缺时间戳 → 照跑", should_run(d, now), True)
 
@@ -1185,18 +1026,24 @@ def _part_preupdate_problems():
         check(f"{name} 的问题里点名了程序", any(name in p for p in problems))
 
     print("\n[AUTO-MAS 读不到版本号也要报]")
-    problems = []
-    preupdate.run_automas(empty, budget_s=1, problems=problems)
-    check("报了一条", len(problems), 1)
-    check("说的是没有检查更新", any("没有检查更新" in p for p in problems))
-
-    print("\n[problems 为 None 时不能炸]")
+    orig_wait, orig_ver = preupdate.MAS_WAIT_SECONDS, preupdate._live_version
+    preupdate.MAS_WAIT_SECONDS = 0
+    preupdate._live_version = lambda: ""
     try:
-        preupdate.run_okww(empty, budget_s=1)
-        preupdate.run_automas(empty, budget_s=1)
-        check("默认不传也安全", True)
-    except Exception as e:  # noqa: BLE001
-        check(f"默认不传也安全（炸了：{e}）", False)
+        problems = []
+        preupdate.run_automas(empty, budget_s=1, problems=problems)
+        check("报了一条", len(problems), 1)
+        check("说的是没有检查更新", any("没有检查更新" in p for p in problems))
+
+        print("\n[problems 为 None 时不能炸]")
+        try:
+            preupdate.run_okww(empty, budget_s=1)
+            preupdate.run_automas(empty, budget_s=1)
+            check("默认不传也安全", True)
+        except Exception as e:  # noqa: BLE001
+            check(f"默认不传也安全（炸了：{e}）", False)
+    finally:
+        preupdate.MAS_WAIT_SECONDS, preupdate._live_version = orig_wait, orig_ver
 
     print("\n[开机流程照样说出来，当报警进群（2026-10-06 起）]")
     src = (Path(__file__).resolve().parents[1] / "boot_stages.py").read_text(encoding="utf-8")
@@ -1285,26 +1132,29 @@ def _part_preupdate_session():
             require("run_automas 不启动任何进程",
                   not popen_calls(fns_node["run_automas"]) and
                   not calls_named(fns_node["run_automas"], "_spawn_interactive"))
-        # AUTO-MAS installs by extracting UpdatePack_*.zip and launching
-        # AUTO-MAS-Setup.exe, and install_update() refuses outright when the package
-        # is not on disk. So the order matters: check, download, wait for the
-        # package to settle, only then install. Calling install straight after
-        # download returns would just get "未检测到更新包, 请先下载更新".
+        # AUTO-MAS v5.10 (the machine's, checked 12-05) updates the way its Electron
+        # appUpdateService.js does: MirrorChyan, the plugin precheck, download, extract
+        # AUTO-MAS-Setup.exe, close the backend, then start the silent installer. The order
+        # matters; v5.8's /api/update/check flow is gone.
         if "run_automas" in fns_node:
-            literals = [n.value for n in ast.walk(fns_node["run_automas"])
-                        if isinstance(n, ast.Constant) and isinstance(n.value, str)]
-            joined = " ".join(literals)
-            for ep in ("/api/update/check", "/api/update/download",
-                       "/api/update/install"):
-                require(f"run_automas 会调 {ep}", ep in joined)
-            require("安装前先等更新包落地",
-                  calls_named(fns_node["run_automas"], "_wait_for_package"))
+            require("run_automas 走 v5.10 流程", calls_named(fns_node["run_automas"], "_run_automas_v510"))
             has_loop = any(isinstance(n, (ast.While, ast.For))
                            for n in ast.walk(fns_node["run_automas"]))
             require("等 AUTO-MAS 后端起来（不是问一次就放弃）", has_loop)
             require("等待时长有上限", "MAS_WAIT_SECONDS" in src)
-        src_all = src
-        require("等包的实现在", "def _wait_for_package" in src_all)
+        if "_run_automas_v510" in fns_node:
+            first = {}
+            for n in ast.walk(fns_node["_run_automas_v510"]):
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
+                    first.setdefault(n.func.id, n.lineno)
+                    first[n.func.id] = min(first[n.func.id], n.lineno)
+            order = ["_mas_query_mirrorchyan", "_mas_precheck_v510", "_mas_download_file",
+                     "_mas_extract_setup_v510", "_mas_close_backend", "_mas_spawn_installer_v510"]
+            got = [first.get(name) for name in order]
+            require("查新版 → 兼容预检 → 下载 → 解出安装程序 → 关后端 → 静默安装，按这个顺序",
+                    None not in got and got == sorted(got), f"行号 {dict(zip(order, got))}")
+        require("v5.8 的 /api/update/check 流程不在了",
+                "/api/update/check" not in src and "def _wait_for_package" not in src)
         # The gate that makes this safe lives in the relay's AUTO-MAS process probes, not here.
         svc = (Path(__file__).resolve().parents[1] / "ark_relay" / "features" / "automas_keeper.py").read_text(
             encoding="utf-8")
@@ -1466,90 +1316,64 @@ def _part_preupdate_unknown_not_fine():
             else:
                 sys.modules[m] = v
 
-    # ── 2. AUTO-MAS answers that are not a verdict ─────────────────────────────
-    # Upstream error body for a failed check (app/api/update.py:63-72, c6ca4fb).
-    # Field set and the message format f"{type(e).__name__}: {e}" are upstream's;
-    # the message text is illustrative - no real error body has been captured
-    # (relay.log only logs our verdict, not AUTO-MAS's answer).
-    CHECK_ERROR = {"code": 500, "status": "error",
-                   "message": "ConnectError: All connection attempts failed",
-                   "if_need_update": False, "latest_version": "", "update_info": {}}
-    # Upstream OutBase on a failed download/install (update.py:100-102, 177-179).
-    OUT_ERROR = {"code": 500, "status": "error", "message": "RuntimeError: boom"}
-    CHECK_UPDATE = {"code": 200, "status": "success", "message": "操作成功",
-                    "if_need_update": True, "latest_version": "v5.5.0-beta.5",
-                    "update_info": {}}
+    # ── 2. AUTO-MAS v5.10 answers that are not a verdict ───────────────────────
+    def run_mas(*, rel, dl="ok", spawn=True):
+        """run_automas (v5.10) with v5.10.0 running and MirrorChyan answering `rel` (raised when
+        an exception); returns (note, problems, steps taken, restart waits)."""
+        steps, waits = [], []
+        names = ("_live_version", "_wait_for_version", "_mas_openapi_paths", "_mas_update_settings",
+                 "_mas_query_mirrorchyan", "_mas_precheck_v510", "_mas_cleanup_old_stages",
+                 "_mas_download_urls_v510", "_mas_download_file", "_mas_extract_setup_v510",
+                 "_mas_close_backend", "_mas_spawn_installer_v510")
+        saved = {n: getattr(A, n) for n in names}
 
-    def run_mas(answers, *, pack=Path("UpdatePack_v5.5.0-beta.5.zip")):
-        """Run run_automas against scripted answers; returns (note, problems, paths posted, waits)."""
-        posted, waits = [], []
+        def query(version, settings, purpose="check"):
+            if isinstance(rel, Exception):
+                raise rel
+            return rel
 
-        def fake_post(path, body=None):
-            posted.append(path)
-            a = answers.get(path, {})
-            if isinstance(a, Exception):
-                raise a
-            return a
-
-        saved = (A._mas_post, A._automas_version, A._live_version,
-                 A._wait_for_package, A._wait_for_version)
-        A._mas_post = fake_post
-        A._automas_version = lambda _root: "v5.5.0-beta.4"
-        A._live_version = lambda: ""
-        A._wait_for_package = lambda _root, _deadline, *_a: waits.append("package") or pack
-        A._wait_for_version = lambda want, deadline, *_a: waits.append("version") or "v5.5.0-beta.4"
+        A._live_version = lambda: "v5.10.0"
+        A._wait_for_version = lambda want, deadline, *_a: waits.append("version") or "v5.10.0"
+        A._mas_openapi_paths = lambda: set(A._MAS_CORE_PATHS) | set(A._MAS_V510_UPDATE_PATHS)
+        A._mas_update_settings = lambda root: {"proxy": ""}
+        A._mas_query_mirrorchyan = query
+        A._mas_precheck_v510 = lambda latest, settings, stopping: steps.append("precheck") or ("ok", "")
+        A._mas_cleanup_old_stages = lambda root, keep_name: None
+        A._mas_download_urls_v510 = lambda version, latest, settings: ["https://example.invalid/a.zip"]
+        A._mas_download_file = lambda url, dest, **kw: steps.append("download") or dl
+        A._mas_extract_setup_v510 = lambda zip_path: steps.append("extract") or Path("AUTO-MAS-Setup.exe")
+        A._mas_close_backend = lambda stopping: steps.append("close")
+        A._mas_spawn_installer_v510 = lambda installer, root: steps.append("spawn") or spawn
         try:
             problems = []
-            note = A.run_automas(TMP, budget_s=1, problems=problems)
+            note = A.run_automas(TMP, budget_s=1, problems=problems, stopping=lambda: False)
         finally:
-            (A._mas_post, A._automas_version, A._live_version,
-             A._wait_for_package, A._wait_for_version) = saved
-        return note, problems, posted, waits
+            for n, f in saved.items():
+                setattr(A, n, f)
+        return note, problems, steps, waits
 
-    print("\n[AUTO-MAS check fails: HTTP 200, code 500, if_need_update=False]")
-    note, problems, posted, _ = run_mas({"/api/update/check": CHECK_ERROR})
-    check("not reported as 无需更新 - one problem recorded", len(problems), 1)
-    check("problem says the check did not happen",
-          bool(problems) and "没有检查更新" in problems[0], True)
-    check("problem carries AUTO-MAS's own message",
-          bool(problems) and "ConnectError" in problems[0], True)
-    check("no download attempted", "/api/update/download" in posted, False)
-
-    print("\n[AUTO-MAS check answer without if_need_update]")
-    _, problems, _, _ = run_mas({"/api/update/check": {"latest_version": "v5.5.0"}})
-    check("missing field is a problem, not 无需更新",
-          len(problems) == 1 and "if_need_update" in problems[0], True)
+    print("\n[MirrorChyan answer without version_name]")
+    note, problems, steps, _ = run_mas(rel={"version_name": ""})
+    check("a problem saying the check did not happen, not 无需更新, nothing downloaded",
+          (note, len(problems), bool(problems) and "没有检查更新" in problems[0], steps), ("", 1, True, []))
 
     print("\n[AUTO-MAS genuinely current]")
-    note, problems, posted, _ = run_mas({"/api/update/check": {
-        "code": 200, "status": "success", "message": "操作成功",
-        "if_need_update": False, "latest_version": "v5.5.0-beta.4", "update_info": {}}})
-    check("no problem, no note, no download",
-          (note, problems, "/api/update/download" in posted), ("", [], False))
+    check("no problem, no note, nothing downloaded", run_mas(rel={"version_name": "v5.10.0"})[:3], ("", [], []))
 
-    print("\n[AUTO-MAS download refused (code 409 in HTTP 200)]")
-    _, problems, _, waits = run_mas({
-        "/api/update/check": CHECK_UPDATE,
-        # update.py:91-94, verbatim
-        "/api/update/download": {"code": 409, "status": "error",
-                                 "message": "已有更新任务在进行中, 请勿重复操作"}})
-    check("recorded as 下载没能启动", len(problems) == 1 and "下载没能启动" in problems[0], True)
-    check("did not wait out the download budget", "package" in waits, False)
+    print("\n[the update package does not download]")
+    note, problems, steps, waits = run_mas(rel={"version_name": "v5.10.1"}, dl="error")
+    check("recorded as 下载失败, no installer started, no restart waited for",
+          (note, len(problems), bool(problems) and "下载失败" in problems[0], "spawn" in steps, waits),
+          ("", 1, True, False, []))
+    _, problems, _, _ = run_mas(rel={"version_name": "v5.10.1"}, dl="timeout")
+    check("out of time is 没下完, not a failure of AUTO-MAS",
+          len(problems) == 1 and "没下完" in problems[0], True)
 
-    print("\n[AUTO-MAS install request raises]")
-    note, problems, _, waits = run_mas({
-        "/api/update/check": CHECK_UPDATE,
-        "/api/update/install": OSError("connection reset")})
-    check("install failure is in the problem list",
-          len(problems) == 1 and "安装没能启动" in problems[0], True)
+    print("\n[the installer does not start]")
+    note, problems, steps, waits = run_mas(rel={"version_name": "v5.10.1"}, spawn=False)
+    check("install failure is in the problem list", len(problems) == 1 and "安装程序没能启动" in problems[0], True)
     check("nothing reported as updated", note, "")
-
-    print("\n[AUTO-MAS install answers code 500 in HTTP 200]")
-    note, problems, _, waits = run_mas({
-        "/api/update/check": CHECK_UPDATE, "/api/update/install": OUT_ERROR})
-    check("install error body is in the problem list",
-          len(problems) == 1 and "安装没能启动" in problems[0], True)
-    check("did not wait for a restart that was never started", "version" in waits, False)
+    check("did not wait for a restart that was never started", waits, [])
 
 
 def _part_okww_shape():
@@ -1713,7 +1537,8 @@ def _part_gameupdate_main():  # noqa: C901
     cfg.maaend_dir = ST / "maaend"; (cfg.maaend_dir / "config").mkdir(parents=True, exist_ok=True)
     game = ST / "hg" / "games" / "Endfield Game" / "Endfield.exe"; game.parent.mkdir(parents=True, exist_ok=True); game.write_bytes(b"")
     (ST / "hg" / "Launcher.exe").write_bytes(b"")
-    (cfg.maaend_dir / "config" / "mxu-MaaEnd.json").write_text(json.dumps({"connectedProgramPath": str(game)}), encoding="utf-8")
+    (cfg.maaend_dir / "config" / "mxu-MaaEnd.json").write_text(
+        json.dumps({"savedDevice": {"connectedProgramPath": str(game)}}), encoding="utf-8")
     (ST / "ledger-2026-09-02.jsonl").write_text(json.dumps({"script": "MaaEnd", "ok": False, "raw": {"maaend_unreachable": True}}) + "\n", encoding="utf-8")
     gu.mark_pending(ST, "终末地", "今天 MaaEnd 进不了游戏")
     dispatched = []
@@ -2212,7 +2037,7 @@ def _part_gameupdate_wait_open():
     game.write_bytes(b"")
     (ST / "hg" / "Launcher.exe").write_bytes(b"")
     (cfg.maaend_dir / "config" / "mxu-MaaEnd.json").write_text(
-        json.dumps({"connectedProgramPath": str(game)}), encoding="utf-8")
+        json.dumps({"savedDevice": {"connectedProgramPath": str(game)}}), encoding="utf-8")
 
     saved = (gug._spawn, gug.kill, gu.kill, gu.restore_skips)
     gug._spawn = lambda exe, cwd=None: True
@@ -2513,7 +2338,7 @@ def _part_efstart_main():
 
     from ark_relay.features import maaend_watchdog
 
-    RUNNING = {"tasks": [{"task_info": [{"name": "MaaEnd", "status": "运行"}]}]}
+    RUNNING = {"tasks": [{"task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "MaaEnd", "status": "运行"}}}}}}]}
     procs = [("MaaEnd.exe", 100), ("pythonw.exe", 4242)]          # no go-service yet: tasks not started
     clock = {"t": 1000.0}
     killed = []
@@ -2710,7 +2535,6 @@ def _part_efstart_main():
               sorted(k for w in writes for k in w["data"]["Game"]), ["LaunchMode", "Path", "WaitTime"])
         back = json.loads(master.read_text(encoding="utf-8"))["instances"][0]["preActions"]
         check("母本读回来：只剩调度程序自己那条，没有助手，也没放回直接开 Endfield.exe", back, [mas_entry])
-        check("批处理删了", cmd.exists(), False)
         check("开游戏助手的入口还在（中继自己的补采集要用）",
               repr(str(Path("C:/relay/versions/7"))) in (home / ef.TRAMPOLINE).read_text(encoding="utf-8"), True)
         tgt = json.loads((home / ef.TARGET).read_text(encoding="utf-8"))
@@ -2735,14 +2559,7 @@ def _part_efstart_main():
         check("这句是人话", texts.plain(texts.ENDFIELD_NO_LAUNCHER), [])
         (lroot / "1.6.0" / "Games.exe").write_text("", encoding="utf-8")
         mas["data"]["s1"]["Info"]["Path"] = str(FX)
-
-        master.write_text(json.dumps({"instances": [{"name": "automas", "preActions": [dict(mas_entry), dict(ours)]}]}),
-                          encoding="utf-8")
-        g["WaitTime"] = 180
-        okr, _ = setup.restore(cfg)
-        back = json.loads(master.read_text(encoding="utf-8"))["instances"][0]["preActions"]
-        check("restore：母本里没有直接开 Endfield.exe 的那条，也没有助手", back, [mas_entry])
-        check("restore：路径还是游戏本体（不放回批处理）、等待改回", (okr, g["Path"], g["WaitTime"]), (True, game_exe, 60))
+        check("Wave-2 已移除不再使用的 efstart.restore 死代码", hasattr(setup, "restore"), False)
     finally:
         commands._mas = saved_mas
 
@@ -3052,13 +2869,9 @@ def _part_maaend_windowed_start():  # noqa: C901
         check("…and said", any(NO_MAAEND_START in x for x in notes))
         refuse.clear()
 
-        print("\n[restore (by hand): back to 「启动器启动」 and the values before]")
+        print("\n[restore 已按 Wave-2 清理移除]")
         setup.install(cfg, code_root=Path("C:/relay/versions/7"))
-        okr, _ = setup.restore(cfg)
-        check("restore", (okr, {k: game[k] for k in ("LaunchMode", "SetResolution", "CloseOnFinish",
-                                                     "RestoreDisplayType", "RestoreResolution")}),
-              (True, {"LaunchMode": "Launcher", "SetResolution": False, "CloseOnFinish": True,
-                      "RestoreDisplayType": "Window", "RestoreResolution": "Off"}))
+        check("restore 已移除", hasattr(setup, "restore"), False)
     finally:
         commands._mas = saved_mas
 
@@ -3240,16 +3053,16 @@ def _part_maaend_windowed_start():  # noqa: C901
             if not_restored and evidence is not None:
                 evidence["not_restored"] = "MaaEnd 关游戏时没能把显示设置写回"
             return {"AutoCollectRoute15": True}, ""
-        saved = (cr.latest_gathering_run, cr.run_retry, cr._locale, cr.restore_master)
+        saved = (cr.latest_gathering_run, cr.run_retry, cr._locale)
         cr.latest_gathering_run = lambda entries, hist, labels: ({"run_id": "r1"}, ["AutoCollectRoute15"])
-        cr.run_retry, cr._locale, cr.restore_master = fake_retry, (lambda d: zh), (lambda cfg: "")
+        cr.run_retry, cr._locale = fake_retry, (lambda d: zh)
         h = _Warn()
         cr.log.addHandler(h)
         try:
             cr.maybe_run(eng, now=_dt(2026, 10, 17, 21, 0).astimezone(), day="2026-10-17")
         finally:
             cr.log.removeHandler(h)
-            cr.latest_gathering_run, cr.run_retry, cr._locale, cr.restore_master = saved
+            cr.latest_gathering_run, cr.run_retry, cr._locale = saved
         return [x for x in h.lines if "全屏" in x], sent
 
     warned, sent = outcome(True)
@@ -3640,18 +3453,23 @@ runtime as well when it does restart, and the keeper must not go blind without w
     import importlib
     from ark_relay.core import winproc as _wp
     importlib.reload(boot_stages)
+    boot_stages._stop_requested = lambda: False
     real_tbn, real_tpid = _wp.terminate_by_name, _wp.terminate_pid
+    real_any, real_pidst = _wp.any_running, _wp.pid_state
     boot_stages.time.sleep = lambda s: None
     _wp.terminate_by_name = lambda names, *, tree=False, timeout=10.0: (
         ran.append(f"kill_name:{','.join(names)}:tree={tree}"), (True, ""))[1]
     _wp.terminate_pid = lambda pid, *, expected_name=None, tree=False, timeout=10.0: (
         ran.append(f"kill_pid:{pid}:tree={tree}"), (True, ""))[1]
+    _wp.any_running = lambda names: (_wp.ProcState.GONE, set())
+    _wp.pid_state = lambda pid: _wp.ProcState.GONE
     boot_stages.subprocess.run = lambda cmd, **kw: (ran.append(" ".join(cmd)),
                                                     types.SimpleNamespace(returncode=0, stdout=b""))[1]
     try:
         boot_stages._revive_automas()
     finally:
         _wp.terminate_by_name, _wp.terminate_pid = real_tbn, real_tpid
+        _wp.any_running, _wp.pid_state = real_any, real_pidst
     check("先杀窗口", any("kill_name:AUTO-MAS.exe:tree=True" == c for c in ran))
     check("再杀 runtime（不杀它，新窗口会卡在 MUTATION_IN_PROGRESS）",
           any("kill_name:auto-mas-runtime.exe:tree=True" == c for c in ran))
@@ -3702,52 +3520,155 @@ runtime as well when it does restart, and the keeper must not go blind without w
 
 
 def _part_automas_contract_watch():
-    """scripts/mac/lib/automas_contract_watch.py: a new AUTO-MAS release is compared with the settings
-the relay reads before the game machine installs it.
+    """scripts/mac/lib/automas_contract_watch.py: a new AUTO-MAS release (v5.8+ Pydantic models; on
+v5.10 the MAA classes come from the adapter wheel) is compared with the settings and HTTP endpoints
+the relay reads before the game machine installs it. The pre-v5.8 ConfigItem config.py is not read.
     """
     import io
+    import json as _json
+    import os as _os
+    import urllib.error as _ue
+    import zipfile as _zf
     from contextlib import redirect_stdout
 
     HERE = Path(__file__).resolve().parent
     sys.path.insert(0, str(HERE.parents[1] / "scripts" / "mac" / "lib"))
     sys.path.insert(0, str(HERE.parent))
-    from ark_relay.core import mastercfg as masuser  # after the sys.path lines above
     try:
         import automas_contract_watch as w
         from ark_relay.core import mastercfg as mascontract
     except ImportError:          # the code before this change
         w = mascontract = None
 
-    BETA2 = fx_dir(HERE, "fixtures") / "automas-models" / "config.py.txt"
-    BETA3 = fx_dir(HERE, "fixtures") / "automas-models" / "config-v5.7.0-beta.3-excerpt.py.txt"
-    BETA4 = fx_dir(HERE, "fixtures") / "automas-models" / "config-v5.7.0-beta.4-excerpt.py.txt"
+    OLD_CONFIGITEM = fx_dir(HERE, "fixtures") / "automas-models" / "config-v5.7.0-beta.4-excerpt.py.txt"
     NEW_IN_BETA4 = ["MaaEndConfig Game.LaunchMode", "MaaEndConfig Game.LauncherPath"]
     NEW_IN_V58 = ["MaaEndConfig Update.Channel", "MaaEndConfig Update.TakeoverEnabled"]
 
 
     def run_main(*argv):
+        saved = _os.environ.pop("ARK_AUTOMAS_DIR", None)
         buf = io.StringIO()
-        with redirect_stdout(buf):
-            code = w.main(list(argv))
+        try:
+            with redirect_stdout(buf):
+                code = w.main(list(argv))
+        finally:
+            if saved is not None:
+                _os.environ["ARK_AUTOMAS_DIR"] = saved
         return code, buf.getvalue()
 
 
+    def named(gaps):
+        return sorted(g.split(":")[0] for g in gaps)
+
+
+    def model(items, legacy=None):
+        """A v5.8+ Pydantic model source defining exactly `items`: one DomainEntry per owner, one
+        ConfigGroup per group; `legacy` maps (owner, group, key) to its legacy(group, name)."""
+        by: dict = {}
+        for it in items:
+            by.setdefault(it.owner, {}).setdefault(it.group, {})[it.key] = None
+        lines = ["from typing import Annotated", "from pydantic import Field", ""]
+        for owner, groups in by.items():
+            lines.append(f"class {owner}(DomainEntry):")
+            for grp, keys in groups.items():
+                lines.append(f"    class {grp}Fields(ConfigGroup):")
+                for key in keys:
+                    lg = (legacy or {}).get((owner, grp, key))
+                    ann = f'Annotated[str, legacy(group="{lg[0]}", name="{lg[1]}")]' if lg else "str"
+                    lines.append(f'        {key}: {ann} = Field(default="")')
+                lines.append(f"    {grp}: {grp}Fields = Field(default_factory={grp}Fields)")
+            lines.append("")
+        return "\n".join(lines)
+
+
+    def put(path, text):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+
+    api_tree = {
+        "app/api/core.py": (
+            "from fastapi import APIRouter\n"
+            "router = APIRouter(prefix='/api/core')\n"
+            "@router.get('/health')\nasync def h(): pass\n"
+            "@router.post('/close')\nasync def c(): pass\n"
+        ),
+        "app/api/dispatch.py": (
+            "router = APIRouter(prefix='/api/dispatch')\n"
+            "@router.get('/runtime-snapshot')\ndef rs(): pass\n"
+            "@router.post('/start')\ndef st(): pass\n"
+            "@router.post('/stop')\ndef sp(): pass\n"
+        ),
+        "app/api/queue.py": (
+            "router = APIRouter(prefix='/api/queue')\n"
+            "@router.post('/get')\ndef g(): pass\n"
+            "@router.post('/update')\ndef u(): pass\n"
+        ),
+        "app/api/setting.py": (
+            "router = APIRouter(prefix='/api/setting')\n"
+            "@router.post('/get')\ndef g(): pass\n"
+        ),
+        "app/api/update.py": (
+            "router = APIRouter(prefix='/api/update')\n"
+            "@router.post('/precheck')\ndef pc(): pass\n"
+        ),
+        "app/api/scripts/__init__.py": (
+            "router = APIRouter(prefix='/api/scripts')\n"
+            "router.include_router(management.router)\n"
+            "router.include_router(users.router)\n"
+        ),
+        "app/api/scripts/management.py": (
+            "router = APIRouter()\n"
+            "@router.post('/get')\ndef g(): pass\n"
+            "@router.post('/update')\ndef u(): pass\n"
+        ),
+        "app/api/scripts/users.py": (
+            "router = APIRouter()\n"
+            "@router.post('/user/get')\ndef ug(): pass\n"
+            "@router.post('/user/update')\ndef uu(): pass\n"
+        ),
+    }
+    broken_tree = dict(api_tree)
+    broken_tree["app/api/update.py"] = "router = APIRouter(prefix='/api/update')\n"
+    broken_tree["app/api/core.py"] = (
+        "router = APIRouter(prefix='/api/core')\n"
+        "@router.get('/health')\ndef h(): pass\n"
+    )
+
     check("the tool and the relay's list exist", w is not None and mascontract is not None)
     if w is not None and mascontract is not None:
-        beta2, beta3 = w.parse(BETA2.read_text(encoding="utf-8")), w.parse(BETA3.read_text(encoding="utf-8"))
-        beta4 = w.parse(BETA4.read_text(encoding="utf-8"))
+        CONTRACT = mascontract.CONTRACT
+        MOVED = mascontract.MOVED
+        # AUTO-MAS marks the MAA user items it moved out of Info with legacy(group="Info", ...).
+        moved_from = {(i.owner, i.group, i.key): ("Info", i.key) for i in CONTRACT
+                      if i.owner == "MaaUserConfig" and i.key in MOVED}
+        full = w.parse(model(CONTRACT, moved_from))
+        since = [i for i in CONTRACT if i.since]
+        no_since = w.parse(model([i for i in CONTRACT if not i.since], moved_from))
 
-        def named(gaps):
-            return [g.split(":")[0] for g in gaps]
-        # The list as it stood before masuser: the moved MAA user items read from Info only.
-        before = [mascontract.Item(i.kind, i.level, "Info", i.key, i.use, i.source)
-                  if i.level == "user" and i.key in masuser.MOVED else i for i in mascontract.CONTRACT]
+        print("[a release that keeps every item the relay reads]")
+        check("v5.10.0: nothing changed", w.compare(full, CONTRACT, version="v5.10.0"), [])
+        check("unversioned: nothing changed", w.compare(full, CONTRACT), [])
 
-        print("[v5.7.0-beta.3 against the list before masuser: the 10-14 move is named]")
-        gaps = w.compare(beta3, before, version="v5.7.0-beta.4")
+        print("\n[items a release brought in are judged only from that release on]")
+        check("the list's dated items are the two from beta.4 and the two from v5.8.0",
+              sorted(f"{i.owner} {i.path}" for i in since), sorted(NEW_IN_BETA4 + NEW_IN_V58))
+        check("v5.7.0-beta.3 without them: nothing changed",
+              w.compare(no_since, CONTRACT, version="v5.7.0-beta.3"), [])
+        check("v5.7.0-beta.4 without them: the two beta.4 settings",
+              named(w.compare(no_since, CONTRACT, version="v5.7.0-beta.4")), NEW_IN_BETA4)
+        check("v5.8.0 without them: all four",
+              named(w.compare(no_since, CONTRACT, version="v5.8.0")), sorted(NEW_IN_BETA4 + NEW_IN_V58))
+        check("unversioned without them: all four",
+              named(w.compare(no_since, CONTRACT)), sorted(NEW_IN_BETA4 + NEW_IN_V58))
+
+        print("\n[the 10-14 move: a list that still read the moved MAA user items from Info]")
+        before = tuple(mascontract.Item(i.kind, i.level, "Info", i.key, i.use, i.source, i.since)
+                       if i.owner == "MaaUserConfig" and i.key in MOVED else i for i in CONTRACT)
+        gaps = w.compare(full, before, version="v5.10.0")
         moved = sorted(g.split(":")[0] + " -> " + g.split("moved to ")[1].split(" (")[0]
                        for g in gaps if "moved to" in g)
-        check("every MAA user item the relay read from Info is reported moved", moved, [
+        check("every MAA user item read from Info is reported moved to its group", moved, [
             "MaaUserConfig Info.Annihilation -> Task.Annihilation",
             "MaaUserConfig Info.MedicineNumb -> Stage.MedicineNumb",
             "MaaUserConfig Info.SeriesNumb -> Stage.SeriesNumb",
@@ -3757,41 +3678,17 @@ the relay reads before the game machine installs it.
             "MaaUserConfig Info.Stage_2 -> Stage.Stage_2",
             "MaaUserConfig Info.Stage_3 -> Stage.Stage_3",
         ])
-        check("nothing else is reported but the two settings beta.4 brought in",
-              sorted(set(named(gaps)) - {m.split(" -> ")[0] for m in moved}), NEW_IN_BETA4)
-        check("v5.7.0-beta.2 against that same list: only those two (it still kept the rest in Info)",
-              named(w.compare(beta2, before, version="v5.7.0-beta.4")), NEW_IN_BETA4)
-
-        print("\n[the current list (mascontract + masuser)]")
-        check("v5.7.0-beta.4 with version: nothing changed",
-              w.compare(beta4, mascontract.CONTRACT, masuser.MOVED, version="v5.7.0-beta.4"), [])
-        check("v5.7.0-beta.4 unversioned: flags only v5.8.0 MaaEnd Update items",
-              sorted(named(w.compare(beta4, mascontract.CONTRACT, masuser.MOVED))), NEW_IN_V58)
-        check("v5.7.0-beta.3: only the two settings beta.4 brought in",
-              named(w.compare(beta3, mascontract.CONTRACT, masuser.MOVED, version="v5.7.0-beta.4")), NEW_IN_BETA4)
-        check("v5.7.0-beta.2: the same two",
-              named(w.compare(beta2, mascontract.CONTRACT, masuser.MOVED, version="v5.7.0-beta.4")), NEW_IN_BETA4)
-        v58 = {k: dict(v) for k, v in beta4.items()}
-        v58["MaaEndConfig"][("Update", "TakeoverEnabled")] = None
-        v58["MaaEndConfig"][("Update", "Channel")] = None
-        check("v5.8.0 with MaaEnd Update.TakeoverEnabled + Channel: nothing changed",
-              w.compare(v58, mascontract.CONTRACT, masuser.MOVED, version="v5.8.0"), [])
+        check("nothing else is reported", len(gaps), len(moved))
 
         print("\n[a key a release drops is reported, a whole class too]")
         fake = [mascontract.Item("MAA", "user", "Stage", "NoSuchKey", "stage", "x.py:f"),
                 mascontract.Item("plan", "plan", "Info", "Mode", "plan_table", "x.py:f")]
-        no_plan = {k: v for k, v in beta3.items() if k != "MaaPlanConfig"}
-        out = w.compare(no_plan, fake, masuser.MOVED)
+        no_plan = {k: v for k, v in full.items() if k != "MaaPlanConfig"}
+        out = w.compare(no_plan, fake)
         check("a dropped key", any(g.startswith("MaaUserConfig Stage.NoSuchKey: no longer defined") for g in out))
         check("a dropped class", any(g.startswith("MaaPlanConfig Info.Mode: class MaaPlanConfig is gone") for g in out))
 
-        print("\n[parsing: helpers called with self, f-string keys, loop rows]")
-        check("MaaEnd's helper items count for MaaEndUserConfig",
-              ("Task", "SanityTaskType") in beta3["MaaEndUserConfig"])
-        check("f\"If{task}\" becomes the pattern If*", ("Task", "If*") in beta3["MaaEndUserConfig"])
-        check("legacy_group is read", beta3["MaaUserConfig"][("Stage", "Stage")], ("Info", "Stage"))
-
-        print("\n[v5.8+/v5.10 Pydantic multi-file parsing, cross-file inheritance, SPLIT_USER_KEYS, and 404 fallback]")
+        print("\n[Pydantic parsing: several files, inheritance across files, Annotated legacy()]")
         pyd_shared = '''\
 from typing import Annotated, Literal
 from pydantic import Field
@@ -3842,206 +3739,155 @@ class OkwwUserConfig(DomainEntry):
     Task: TaskFields = Field(default_factory=TaskFields)
 '''
         pyd = w.parse({"shared.py": pyd_shared, "script.py": pyd_script})
-        check("Pydantic cross-file inheritance resolves OkwwUserConfig Task.WhichToFarm & Info.Status",
+        check("inheritance across files resolves OkwwUserConfig Task.WhichToFarm, Task.AdditionalTasks, Info.Status",
               (("Task", "WhichToFarm") in pyd["OkwwUserConfig"],
                ("Task", "AdditionalTasks") in pyd["OkwwUserConfig"],
                ("Info", "Status") in pyd["OkwwUserConfig"]),
               (True, True, True))
-        check("Pydantic Annotated legacy() records moved origin on MaaUserConfig Stage.Stage",
+        check("Annotated legacy() records where MaaUserConfig Stage.Stage came from",
               pyd["MaaUserConfig"][("Stage", "Stage")], ("Info", "Stage"))
-        check("Pydantic MaaEndUserConfig defines IfProtocolSpace & IfAutoEssence",
+        check("MaaEndUserConfig defines IfProtocolSpace and IfAutoEssence",
               (("Task", "IfProtocolSpace") in pyd["MaaEndUserConfig"],
                ("Task", "IfAutoEssence") in pyd["MaaEndUserConfig"]),
               (True, True))
-        # SPLIT_USER_KEYS: pre-v5.8 explicit IfSanity (without If* wildcard) satisfies both split keys,
-        # while a partial v5.8 schema (IfProtocolSpace only, missing IfAutoEssence) must be flagged.
-        end_items = [i for i in mascontract.CONTRACT if i.kind == "MaaEnd" and i.level == "user"]
-        pre58_explicit = {"MaaEndUserConfig": {
+        check("a release with this model keeps every MaaEnd user item",
+              w.compare(pyd, [i for i in CONTRACT if i.owner == "MaaEndUserConfig"], version="v5.10.0"), [])
+
+        print("\n[the old Task.IfSanity does not stand in for the v5.8 keys]")
+        end_items = [i for i in CONTRACT if i.owner == "MaaEndUserConfig"]
+        only_ifsanity = {"MaaEndUserConfig": {
             ("Task", "IfSanity"): None, ("Task", "IfAutoUseSpMedication"): None,
             ("Task", "SanityTaskType"): None, ("Task", "AutoEssenceSpecifiedLocation"): None,
         }}
-        partial_split = {"MaaEndUserConfig": {
+        no_essence = {"MaaEndUserConfig": {
             ("Task", "IfProtocolSpace"): ("Task", "IfSanity"), ("Task", "IfAutoUseSpMedication"): None,
             ("Task", "SanityTaskType"): None, ("Task", "AutoEssenceSpecifiedLocation"): None,
         }}
-        check("SPLIT_USER_KEYS accepts pre-v5.8 explicit Task.IfSanity",
-              w.compare(pre58_explicit, end_items, masuser.MOVED, version="v5.7.0",
-                        split_keys=masuser.SPLIT_USER_KEYS), [])
-        check("SPLIT_USER_KEYS flags missing Task.IfAutoEssence when Task.IfProtocolSpace exists",
-              named(w.compare(partial_split, end_items, masuser.MOVED, version="v5.8.0",
-                              split_keys=masuser.SPLIT_USER_KEYS)),
+        check("only Task.IfSanity: both IfProtocolSpace and IfAutoEssence are named missing",
+              named(w.compare(only_ifsanity, end_items, version="v5.10.0")),
+              ["MaaEndUserConfig Task.IfAutoEssence", "MaaEndUserConfig Task.IfProtocolSpace"])
+        check("IfProtocolSpace without IfAutoEssence: IfAutoEssence is named missing",
+              named(w.compare(no_essence, end_items, version="v5.10.0")),
               ["MaaEndUserConfig Task.IfAutoEssence"])
-        # 恢复装前上游预检能力，且全量切换至国内 CNB 镜像与清华 TUNA PyPI（零 GitHub 外链）
-        check("上游预检符号全部保留且指向国内 CNB + TUNA PyPI（零 GitHub）",
+
+        print("\n[the pre-v5.8 ConfigItem config.py is not read any more]")
+        check("parse() finds no class in it", w.parse(OLD_CONFIGITEM.read_text(encoding="utf-8")), {})
+        code_old, text_old = run_main("--file", str(OLD_CONFIGITEM))
+        check("--file on it exits 3 and says no model class was found",
+              (code_old, "未解析到配置模型类" in text_old), (3, True))
+
+        print("\n[upstream pre-check from the CNB mirror + TUNA PyPI, offline stubs]")
+        check("pre-check pieces are there and point at CNB + TUNA (no GitHub)",
               (hasattr(w, "newest_tag"), hasattr(w, "fetch_config"), hasattr(w, "fetch_api"),
                hasattr(w, "_fetch_plugin_adapters"), hasattr(w, "ADAPTER_REPOS"),
                "cnb.cool" in w.CNB_BASE, "tuna.tsinghua.edu.cn" in w.PYPI_SIMPLE_BASE,
                hasattr(w, "_gh")),
               (True, True, True, True, True, True, True, False))
+        core_src = model([i for i in CONTRACT if i.owner not in w.ADAPTER_REPOS])
+        adapter_src = model([i for i in CONTRACT if i.owner in w.ADAPTER_REPOS], moved_from)
+        TAG = "v5.10.1"
+        raw = f"/-/git/raw/{TAG}/"
+        seen: list[str] = []
+        whl_urls: list[str] = []
 
-        # 离线桩验证 CNB 上游预检：releases -> tree -> raw -> 404 回退旧版 config.py + TUNA 插件轮子
-        import json as _json, urllib.error as _ue, zipfile as _zf
-        seen_cnb: list[str] = []
-        orig_http, orig_bytes = w._http, w._http_bytes
-        beta4_src = BETA4.read_text(encoding="utf-8")
-
-        def _fake_cnb_http(url: str, accept: str = "application/json") -> str:
-            seen_cnb.append(url)
+        def fake_http(url: str, accept: str = "application/json") -> str:
+            seen.append(url)
             if url.endswith("/-/releases"):
                 return _json.dumps([
-                    {"tag_name": "v5.7.0-beta.4", "published_at": "2026-10-15T00:00:00Z", "is_draft": False},
-                    {"tag_name": "v5.7.0-beta.3", "published_at": "2026-10-13T00:00:00Z", "is_draft": False},
+                    {"tag_name": "v5.10.0", "published_at": "2026-11-20T00:00:00Z", "is_draft": False},
+                    {"tag_name": TAG, "published_at": "2026-12-01T00:00:00Z", "is_draft": False},
                 ])
-            if "/-/tree/v5.7.0-beta.4/" in url or url.endswith("/app/models/config/__init__.py"):
-                raise _ue.HTTPError(url, 404, "not found", {}, None)
-            if url.endswith("/-/git/raw/v5.7.0-beta.4/app/models/config.py"):
-                return beta4_src
-            if "/-/git/raw/v5.7.0-beta.4/app/api/" in url:
-                raise _ue.HTTPError(url, 404, "not found", {}, None)
+            if url.endswith(f"/-/tree/{TAG}/app/models/config"):
+                return ('<a href="/x/-/blob/v5.10.1/app/models/config/core.py">core.py</a>'
+                        '<a href="/x/-/blob/v5.10.1/app/models/config/plugin.py">plugin.py</a>')
+            if url.endswith(raw + "app/models/config/core.py"):
+                return core_src
+            if url.endswith(raw + "app/models/config/plugin.py"):
+                return "class PluginConfig:\n    pass\n"
+            for rel, text in api_tree.items():
+                if url.endswith(raw + rel):
+                    return text
             if url.endswith("/simple/auto-mas-maa-adapter/"):
-                return '<a href="../../packages/auto_mas_maa_adapter-0.1.7-py3-none-any.whl">whl</a>'
+                return ('<a href="../../packages/auto_mas_maa_adapter-0.1.6-py3-none-any.whl">old</a>'
+                        '<a href="../../packages/auto_mas_maa_adapter-0.1.7-py3-none-any.whl">new</a>')
             raise _ue.HTTPError(url, 404, "not found", {}, None)
 
         whl_buf = io.BytesIO()
         with _zf.ZipFile(whl_buf, "w") as zf:
-            zf.writestr("maa_adapter/config/user.py", pyd_script)
+            zf.writestr("maa_adapter/config/__init__.py", "")
+            zf.writestr("maa_adapter/config/user.py", adapter_src)
 
-        w._http = _fake_cnb_http
-        w._http_bytes = lambda _u: whl_buf.getvalue()
+        def fake_bytes(url: str) -> bytes:
+            whl_urls.append(url.rsplit("/", 1)[-1])
+            return whl_buf.getvalue()
+
+        orig_http, orig_bytes = w._http, w._http_bytes
+        w._http, w._http_bytes = fake_http, fake_bytes
         try:
-            check("newest_tag 从 CNB releases 取最新标签", w.newest_tag(), "v5.7.0-beta.4")
-            cfg_fb = w.fetch_config("v5.7.0-beta.4")
-            check("fetch_config 遇 404 目录时平滑回退旧版 app/models/config.py",
-                  any(k.endswith("app/models/config.py") for k in cfg_fb), True)
-            adapter_srcs = w._fetch_plugin_adapters(
-                {"AUTO-MAS:app/models/config/plugin.py": "class P: pass"},
-                {}, mascontract.CONTRACT,
-            )
-            check("_fetch_plugin_adapters 经清华 TUNA 轮子补齐 MaaUserConfig",
-                  "MaaUserConfig" in w.parse(adapter_srcs), True)
-            import os as _os
-            saved_env = _os.environ.pop("ARK_AUTOMAS_DIR", None)
-            try:
-                code_up, text_up = run_main()
-            finally:
-                if saved_env is not None:
-                    _os.environ["ARK_AUTOMAS_DIR"] = saved_env
-            check("不传 --dir/--file 时默认走 CNB 装前预检并返回 exit 0",
-                  (code_up, "v5.7.0-beta.4" in text_up, all("github.com" not in u for u in seen_cnb)),
-                  (0, True, True))
+            check("newest_tag takes the newest CNB release", w.newest_tag(), TAG)
+            cfg = w.fetch_config(TAG)
+            check("fetch_config reads app/models/config/*.py from the CNB tree",
+                  sorted(k.rsplit("/", 1)[-1] for k in cfg), ["core.py", "plugin.py"])
+            check("on v5.10 the MAA classes are not in AUTO-MAS itself", "MaaUserConfig" in w.parse(cfg), False)
+            merged = w._fetch_plugin_adapters(cfg, w.parse(cfg), CONTRACT)
+            check("_fetch_plugin_adapters fills them in from the newest TUNA adapter wheel",
+                  ("MaaUserConfig" in w.parse(merged), whl_urls),
+                  (True, ["auto_mas_maa_adapter-0.1.7-py3-none-any.whl"]))
+            seen.clear()
+            code_up, text_up = run_main()
+            check("no --dir/--file: CNB pre-check of the newest release, settings and endpoints all there, exit 0",
+                  (code_up, TAG in text_up, "API endpoints" in text_up), (0, True, True))
+            check("and nothing was asked of GitHub", [u for u in seen if "github" in u], [])
         finally:
             w._http, w._http_bytes = orig_http, orig_bytes
 
-        # 本机目录（含 res/version.json + 旧版单文件 app/models/config.py）自动识别版本并校验
-        local_legacy = tmpdir("contract-local-legacy-")
-        (local_legacy / "res").mkdir()
-        (local_legacy / "res" / "version.json").write_text('{"version": "5.7.0-beta.4"}', encoding="utf-8")
-        (local_legacy / "app" / "models").mkdir(parents=True)
-        (local_legacy / "app" / "models" / "config.py").write_text(beta4_src, encoding="utf-8")
-        check("detect_local_version 自动识别 res/version.json 版本",
-              w.detect_local_version(local_legacy), "v5.7.0-beta.4")
-        code_l, text_l = run_main("--dir", str(local_legacy))
-        check("本机旧版单文件目录零联网校验通过 (exit 0)", (code_l, "v5.7.0-beta.4" in text_l), (0, True))
-
-        print("\n[exit codes]")
-        code, text = run_main("--file", str(BETA4))
-        check("nothing changed: exit 0", code, 0)
-        orig = mascontract.CONTRACT
-        mascontract.CONTRACT = tuple(before)
-        try:
-            code, text = run_main("--file", str(BETA4))
-        finally:
-            mascontract.CONTRACT = orig
-        check("something changed: exit 2", code, 2)
-        check("and it is printed", "Info.Stage: moved to Stage.Stage" in text)
-        orig_http2 = w._http
         w._http = lambda _u, accept="application/json": (_ for _ in ()).throw(_ue.URLError("offline"))
-        import os as _os2
-        saved_env2 = _os2.environ.pop("ARK_AUTOMAS_DIR", None)
         try:
             code, text = run_main()
         finally:
-            w._http = orig_http2
-            if saved_env2 is not None:
-                _os2.environ["ARK_AUTOMAS_DIR"] = saved_env2
-        check("CNB 上游不可达时明确报错并退出 3", (code, "CNB 上游源读取失败" in text), (3, True))
+            w._http = orig_http
+        check("CNB unreachable: says so and exits 3", (code, "CNB 上游源读取失败" in text), (3, True))
 
-        print("\n[HTTP endpoint contract check: parse_api_routes + compare_endpoints + local dir]")
-        api_tree = {
-            "app/api/core.py": (
-                "from fastapi import APIRouter\n"
-                "router = APIRouter(prefix='/api/core')\n"
-                "@router.get('/health')\nasync def h(): pass\n"
-                "@router.post('/close')\nasync def c(): pass\n"
-            ),
-            "app/api/dispatch.py": (
-                "router = APIRouter(prefix='/api/dispatch')\n"
-                "@router.get('/runtime-snapshot')\ndef rs(): pass\n"
-                "@router.post('/start')\ndef st(): pass\n"
-                "@router.post('/stop')\ndef sp(): pass\n"
-            ),
-            "app/api/queue.py": (
-                "router = APIRouter(prefix='/api/queue')\n"
-                "@router.post('/get')\ndef g(): pass\n"
-                "@router.post('/update')\ndef u(): pass\n"
-            ),
-            "app/api/setting.py": (
-                "router = APIRouter(prefix='/api/setting')\n"
-                "@router.post('/get')\ndef g(): pass\n"
-            ),
-            "app/api/update.py": (
-                "router = APIRouter(prefix='/api/update')\n"
-                "@router.post('/precheck')\ndef pc(): pass\n"
-            ),
-            "app/api/scripts/__init__.py": (
-                "router = APIRouter(prefix='/api/scripts')\n"
-                "router.include_router(management.router)\n"
-                "router.include_router(users.router)\n"
-            ),
-            "app/api/scripts/management.py": (
-                "router = APIRouter()\n"
-                "@router.post('/get')\ndef g(): pass\n"
-                "@router.post('/update')\ndef u(): pass\n"
-            ),
-            "app/api/scripts/users.py": (
-                "router = APIRouter()\n"
-                "@router.post('/user/get')\ndef ug(): pass\n"
-                "@router.post('/user/update')\ndef uu(): pass\n"
-            ),
-        }
-        core_eps, v510_eps, legacy_eps = w._relay_endpoints()
+        print("\n[a local AUTO-MAS install: version from res/version.json, MAA adapter from plugins]")
+        loc = tmpdir("cw-local-")
+        put(loc / "res" / "version.json", '{"version": "5.10.0"}')
+        put(loc / "app" / "models" / "config" / "core.py", core_src)
+        put(loc / "plugins" / "pypi" / "site-packages" / "maa_adapter" / "config" / "user.py", adapter_src)
+        for rel, text in api_tree.items():
+            put(loc / rel, text)
+        check("detect_local_version reads res/version.json", w.detect_local_version(loc), "v5.10.0")
+        code_l, text_l = run_main("--dir", str(loc))
+        check("a complete install passes offline: exit 0, settings and endpoints",
+              (code_l, "v5.10.0" in text_l, "API endpoints" in text_l), (0, True, True))
+
+        print("\n[exit codes]")
+        orig = mascontract.CONTRACT
+        mascontract.CONTRACT = before
+        try:
+            code, text = run_main("--dir", str(loc))
+        finally:
+            mascontract.CONTRACT = orig
+        check("a moved setting: exit 2, and it is printed", (code, "Info.Stage: moved to Stage.Stage" in text), (2, True))
+
+        print("\n[HTTP endpoints: parse_api_routes + compare_endpoints]")
+        core_eps, v510_eps = w._relay_endpoints()
         routes_ok = w.parse_api_routes(api_tree)
         check("parse_api_routes resolves subpackage /api/scripts/user/update and /api/update/precheck",
               ("/api/scripts/user/update" in routes_ok, "/api/update/precheck" in routes_ok),
               (True, True))
-        check("complete v5.10 routes pass compare_endpoints with 0 gaps",
-              w.compare_endpoints(routes_ok, core_eps, v510_update=v510_eps, legacy_update=legacy_eps,
-                                  version="v5.10.0-beta.1"),
-              [])
-        broken_tree = dict(api_tree)
-        broken_tree["app/api/update.py"] = "router = APIRouter(prefix='/api/update')\n"
-        broken_tree["app/api/core.py"] = (
-            "router = APIRouter(prefix='/api/core')\n"
-            "@router.get('/health')\ndef h(): pass\n"
-        )
-        ep_gaps = w.compare_endpoints(w.parse_api_routes(broken_tree), core_eps,
-                                      v510_update=v510_eps, legacy_update=legacy_eps,
-                                      version="v5.10.0-beta.1")
+        check("complete v5.10 routes: no gap", w.compare_endpoints(routes_ok, core_eps, v510_update=v510_eps), [])
+        ep_gaps = w.compare_endpoints(w.parse_api_routes(broken_tree), core_eps, v510_update=v510_eps)
         check("missing /api/core/close and /api/update/precheck are flagged",
               (any("/api/core/close" in g for g in ep_gaps),
                any("/api/update/precheck" in g for g in ep_gaps)),
               (True, True))
-        # Local directory checkout with missing route causes main() to exit 2.
-        loc = tmpdir("cw-api-dir-")
-        (loc / "app" / "models" / "config").mkdir(parents=True)
-        (loc / "app" / "models" / "config" / "all.py").write_text(
-            BETA4.read_text(encoding="utf-8"), encoding="utf-8")
-        for rel, content in broken_tree.items():
-            dst = loc / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_text(content, encoding="utf-8")
-        code_ep, text_ep = run_main("--file", str(loc), "--tag", "v5.10.0-beta.1")
-        check("local dir missing API routes exits 2 and names missing endpoint",
+        loc2 = tmpdir("cw-api-dir-")
+        put(loc2 / "app" / "models" / "config" / "core.py", core_src)
+        put(loc2 / "plugins" / "pypi" / "site-packages" / "maa_adapter" / "config" / "user.py", adapter_src)
+        for rel, text in broken_tree.items():
+            put(loc2 / rel, text)
+        code_ep, text_ep = run_main("--file", str(loc2), "--tag", "v5.10.0")
+        check("a local dir missing API routes exits 2 and names them",
               (code_ep, "/api/update/precheck" in text_ep, "/api/core/close" in text_ep),
               (2, True, True))
 
@@ -4442,13 +4288,13 @@ def _part_automas_jobfix():
     import boot_stages
     from ark_relay.features import automas_keeper as jf
 
-    print("[the payload: the two files session 2499 tried on the machine, byte for byte]")
+    print("[the payload: Wave-2 hardened job_fix module & .pth]")
     check("module unchanged", hashlib.sha256(jf.payload("zz_automas_job_fix.py")).hexdigest(),
-          "979bea5fe532c281e6a843018fc48dd14b8a79e9ff3423beb0094f27d623a7b2")
+          "ae909e99f639eb6d69622010ffe5be0e9b2b29c627852c18a4e6f8666a907a58")
     check(".pth imports the module", jf.payload("zz_automas_job_fix.pth"), b"import zz_automas_job_fix\n")
     tree = ast.parse(jf.payload("zz_automas_job_fix.py").decode("utf-8"))
-    check("the module is Python and imports only sys at its top",
-          [n.names[0].name for n in tree.body if isinstance(n, ast.Import)], ["sys"])
+    check("the module is Python and imports only stdlib os/sys at its top",
+          sorted(n.names[0].name for n in tree.body if isinstance(n, ast.Import)), ["os", "sys"])
     # site.addsitedir reads .pth files in sorted order: after pywin32.pth, so win32job imports.
     check(".pth sorts after pywin32.pth and _virtualenv.pth",
           sorted(["_virtualenv.pth", "pywin32.pth", "zz_automas_job_fix.pth"])[-1], "zz_automas_job_fix.pth")
@@ -4500,7 +4346,7 @@ def _part_automas_jobfix():
         boot_stages._stage_automas_jobfix(types.SimpleNamespace(), lg)
         check("no AUTO-MAS in the config: silent", lines, [])
         boot_stages._stage_automas_jobfix(types.SimpleNamespace(automas_dir=bare), lg)
-        check("no venv: one INFO", [(lv, "没地方放" in m) for lv, m in lines], [(logging.INFO, True)])
+        check("no venv: one WARNING", [(lv, "没地方放" in m) for lv, m in lines], [(logging.WARNING, True)])
         lines.clear()
         (site / "zz_automas_job_fix.py").unlink()
         with mock.patch.object(jf, "atomic_write_bytes", mock.Mock(side_effect=PermissionError(13, "denied"))):
@@ -4534,8 +4380,9 @@ def _part_automas_ld_adb():
     src = jf.payload("zz_automas_ld_adb.py").decode("utf-8")
     check(".pth imports the module", jf.payload("zz_automas_ld_adb.pth"), b"import zz_automas_ld_adb\n")
     tree = ast.parse(src)
-    check("the module imports only sys at its top",
-          [n.names[0].name for n in tree.body if isinstance(n, ast.Import | ast.ImportFrom)], ["sys"])
+    check("the module imports only stdlib datetime/os/sys at its top",
+          sorted(n.names[0].name for n in tree.body if isinstance(n, ast.Import | ast.ImportFrom)),
+          ["datetime", "os", "sys"])
     check(".pth sorts after pywin32.pth",
           sorted(["_virtualenv.pth", "pywin32.pth", "zz_automas_ld_adb.pth"])[-1], "zz_automas_ld_adb.pth")
 
@@ -4684,70 +4531,62 @@ def _part_mas_api_silent():
 
 
 def _part_mas_labels():
-    """AUTO-MAS field labels: every labelled ConfigItem is read (audit 11 #4, 2026-10-13)."""
+    """AUTO-MAS v5.8+/v5.10 Pydantic field labels & Literal options (ConfigItem pre-v5.8 removed in Wave-2)."""
 
     from ark_relay.features import phone as mas_labels
 
-    # Kept as .txt so the repo's Python tools (ruff, the comment ratchet) do not read
-    # upstream code as ours; laid out as AUTO-MAS's app/models for the run.
-    SRC = fx_dir(Path(__file__), "fixtures") / "automas-models" / "config.py.txt"
-    AM = tmpdir()
-    (AM / "app" / "models").mkdir(parents=True)
-    (AM / "app" / "models" / "config.py").write_bytes(SRC.read_bytes())
-    out = mas_labels._mas_labels(AM)
+    d = tmpdir()
+    cfg_dir = d / "app" / "models" / "config"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "models.py").write_text('''
+from typing import Literal
+from pydantic import BaseModel, Field
+
+AnnihMode = Literal["Close", "Annihilation"]
+
+class MaaStageGroup(BaseModel):
+    MedicineNumb: int = Field(0, description="理智药数量")
+    Stage: str = Field("-", description="主关卡")
+
+class MaaTaskGroup(BaseModel):
+    IfFight: bool = Field(True, description="是否理智作战")
+    Annihilation: AnnihMode = Field("Close", description="剿灭模式")
+
+class MaaUserConfig(BaseModel):
+    Stage: MaaStageGroup
+    Task: MaaTaskGroup
+
+class MaaEndTaskGroup(BaseModel):
+    SanityTaskType: Literal["OperatorProgression", "AutoEssence"] = Field("AutoEssence", description="理智任务类型")
+    AutoEssenceSpecifiedLocation: Literal["VFTheHub", "WLSwordVaultDale"] = Field("VFTheHub", description="基质刷取地点")
+
+class MaaEndUserConfig(BaseModel):
+    Task: MaaEndTaskGroup
+
+class OkwwTaskGroup(BaseModel):
+    WhichToFarm: Literal["Tacet Suppression", "Simulation Challenge"] = Field("Simulation Challenge", description="每日任务体力用途")
+
+class OkwwUserConfig(BaseModel):
+    Task: OkwwTaskGroup
+''', encoding="utf-8")
+    out = mas_labels._mas_labels(d)
 
     def label(game, path):
         return (out[game].get(path) or {}).get("label")
 
-    print("[the AUTO-MAS source audit 11 ran on]")
-    check("MAA Info.MedicineNumb (one-line ConfigItem before it)", label("MAA", "Info.MedicineNumb"), "理智药数量")
-    check("MAA Task.IfFight (one-line ConfigItem)", label("MAA", "Task.IfFight"), "是否理智作战")
-    check("MAA Task.IfStartUp keeps its own label (not swallowed)", label("MAA", "Task.IfStartUp"), "是否自动唤醒")
-    check("MAA Info.Notes (one line) keeps its own label", label("MAA", "Info.Notes"), "备注")
-    check("MaaEnd Task.SanityTaskType (config. in init_maaend_task_config)",
-          label("MaaEnd", "Task.SanityTaskType"), "理智任务类型")
-    check("MaaEnd Task.AutoEssenceSpecifiedLocation", label("MaaEnd", "Task.AutoEssenceSpecifiedLocation"), "基质刷取地点")
-    check("multi-line items still read: MAA Info.Annihilation options",
-          (label("MAA", "Info.Annihilation"), (out["MAA"].get("Info.Annihilation") or {}).get("options", [])[:2]),
+    print("[Pydantic v5.8+/v5.10 model labels & Literal options]")
+    check("MAA Stage.MedicineNumb", label("MAA", "Stage.MedicineNumb"), "理智药数量")
+    check("MAA Task.IfFight", label("MAA", "Task.IfFight"), "是否理智作战")
+    check("MAA Task.Annihilation label + alias Literal options",
+          (label("MAA", "Task.Annihilation"), (out["MAA"].get("Task.Annihilation") or {}).get("options")),
           ("剿灭模式", ["Close", "Annihilation"]))
+    check("MaaEnd Task.SanityTaskType", label("MaaEnd", "Task.SanityTaskType"), "理智任务类型")
+    check("MaaEnd Task.AutoEssenceSpecifiedLocation",
+          label("MaaEnd", "Task.AutoEssenceSpecifiedLocation"), "基质刷取地点")
     check("OK-WW Task.WhichToFarm", label("OK-WW", "Task.WhichToFarm"), "每日任务体力用途")
-    shown = sorted(f"{g}|{p}" for g in out for p in mas_labels.SHOWN if p in out[g])
-    check("SHOWN fields labelled: 16 of 19 (TaskIndex, IfSanity, IfAutoUseSpMedication have none)", len(shown), 16)
-    # No label may land on a field other than its own: each `##` line is the line
-    # right above its ConfigItem in the source.
-    src = SRC.read_text(encoding="utf-8")
-    wrong = [f"{g}|{p}" for g, items in out.items() for p, info in items.items()
-             if f'## {info["label"]}\n' not in src]
-    check("every label is a `## ` line of the source", wrong, [])
-
-    print("\n[a wrapped one-line call and a comment with a parenthesis]")
-    d = tmpdir()
-    (d / "app" / "models").mkdir(parents=True)
-    (d / "app" / "models" / "config.py").write_text('''
-def init_x(config) -> None:
-    ## 甲
-    config.Task_A = ConfigItem("Task", "A", 0)  # a (comment
-    ## 乙
-    config.Task_B = ConfigItem(
-        "Task",
-        "B",
-        "x)",  # a ) in a string and a comment
-        OptionsValidator(["p", "q"]),
-    )
-
-
-class MaaEndUserConfig(ConfigBase):
-    def __init__(self):
-        ## 丙
-        self.Info_C = ConfigItem("Info", "C", f(1, 2))
-        ## 丁
-        self.Info_D = ConfigItem("Info", "D", 1)
-        init_x(self)
-''', encoding="utf-8")
-    got = mas_labels._mas_labels(d)["MaaEnd"]
-    check("labels", {k: v["label"] for k, v in got.items()},
-          {"Info.C": "丙", "Info.D": "丁", "Task.A": "甲", "Task.B": "乙"})
-    check("options inside a wrapped call", got.get("Task.B", {}).get("options"), ["p", "q"])
+    check("OK-WW Task.WhichToFarm options",
+          (out["OK-WW"].get("Task.WhichToFarm") or {}).get("options"),
+          ["Tacet Suppression", "Simulation Challenge"])
 
 
 def _part_mas_user_pick():
@@ -4761,19 +4600,20 @@ def _part_mas_user_pick():
 
 
     def user(stage, **info):
-        return {"Info": {"Name": stage, "Stage": stage, "Stage_1": "-", "Stage_2": "-", "Stage_3": "-",
-                         "StageMode": "Fixed", "MedicineNumb": 0, **info}, "Task": {"IfFight": True}}
+        return {"Info": {"Name": stage, **info},
+                "Stage": {"Stage": stage, "Stage_1": "-", "Stage_2": "-", "Stage_3": "-",
+                          "StageMode": "Fixed", "MedicineNumb": 0}, "Task": {"IfFight": True}}
 
 
     def world(first_info=None, second_info=None):
-        users = {"instances": [{"uid": "U1"}, {"uid": "U2"}],
-                 "U1": user("1-7", **(first_info or {})), "U2": user("CE-6", **(second_info or {}))}
+        u1, u2 = user("1-7", **(first_info or {})), user("CE-6", **(second_info or {}))
+        users = {"instances": [{"uid": "U1"}, {"uid": "U2"}], "U1": u1, "U2": u2}
         d = tmpdir()
-        (d / "config").mkdir()
-        (d / "config" / "ScriptConfig.json").write_text(json.dumps(
-            {"instances": [{"uid": "S"}], "S": {"Info": {"Name": "MAA", "Path": "D:\\ark\\maa"},
-                                                "SubConfigsInfo": {"UserData": users}}}, ensure_ascii=False),
-            encoding="utf-8")
+        write_mas_yaml(
+            d,
+            scripts=[mas_script("S", "MaaConfig", {"Info": {"Name": "MAA", "Path": "D:\\ark\\maa"}},
+                                users=[("U1", u1), ("U2", u2)])],
+        )
         return d, users
 
 
@@ -4797,7 +4637,7 @@ def _part_mas_user_pick():
             commands._mas, snapshot._post = saved
         files = snapshot.maa_from_files(d)["关卡"]
         planned = next(iter(plan._scripts(d / "config").values())).get("stage_info", {}).get("Stage")
-        return users[uid]["Info"]["Stage"], shown, files, planned
+        return users[uid]["Stage"]["Stage"], shown, files, planned
 
 
     print("[两个账号都会跑：都看第一个]")
@@ -4863,14 +4703,17 @@ data:
     check("a plain scalar folded over lines", doc["data"]["aaa"]["Long"], "a plain line that folds")
     check("{} and []", (doc["data"]["aaa"]["Empty"], doc["data"]["aaa"]["None"]), ({}, []))
     check("a quoted key stays a string", doc["data"]["aaa"]["2026-10-22"], "date key")
-    for bad in ("a: [1, 2]\n", "a: |\n  text\n", "a: &x 1\n", "a: !!str 1\n"):
+    check("ruamel.yaml parses standard YAML constructs",
+          (miniyaml.loads("a: [1, 2]\n"), miniyaml.loads("a: |\n  text\n")),
+          ({"a": [1, 2]}, {"a": "text\n"}))
+    for bad in (":\n  - [broken\n", "a: [1, 2\n"):
         try:
             miniyaml.loads(bad)
-            check(f"refuses {bad.strip()!r}", "parsed", "ValueError")
+            check(f"refuses invalid YAML {bad.strip()!r}", "parsed", "ValueError")
         except ValueError:
-            check(f"refuses {bad.strip()!r}", True)
+            check(f"refuses invalid YAML {bad.strip()!r}", True)
 
-    print("\n[masconfig: v5.8's layout read in v5.7's shape]")
+    print("\n[mastercfg: native v5.10 YAML collection & UTC ISO local_time]")
     QUEUES = """\
 order:
 - uid: q1
@@ -4922,34 +4765,34 @@ data:
             Mode: fixed_time
             Time: '1999-12-31T16:00:00Z'
 """
-    old = masconfig.legacy(miniyaml.loads(QUEUES))
-    check("order -> instances", old["instances"], [{"uid": "q1", "type": "QueueConfig"}])
-    check("sub-collections go under SubConfigsInfo", sorted(old["q1"]["SubConfigsInfo"]), ["QueueItem", "TimeSet"])
-    ts = old["q1"]["SubConfigsInfo"]["TimeSet"]["t1"]["Info"]
-    check("09:00 Beijing written as 2000-01-01T01:00:00Z reads back as 09:00 (v5.7's form)", ts["Time"], "09:00")
-    check("LastTimedStart in v5.7's form", old["q1"]["Data"]["LastTimedStart"], "2026-10-22 09:00")
+    parsed = miniyaml.loads(QUEUES)
+    q_nodes = masconfig.iter_nodes(parsed)
+    check("iter_nodes preserves order", [e["uid"] for e, _ in q_nodes], ["q1"])
+    q1 = q_nodes[0][1]
+    t1 = masconfig.iter_nodes(q1["TimeSet"])[0][1]["Info"]
+    i1 = masconfig.iter_nodes(q1["QueueItem"])[0][1]["Schedule"]
+    check("09:00 Beijing written as 2000-01-01T01:00:00Z reads back as 09:00",
+          masconfig.local_time(t1["Time"], "Time"), "09:00")
+    check("LastTimedStart formatted to local time",
+          masconfig.local_time(q1["Data"]["LastTimedStart"], "LastTimedStart"), "2026-10-22 09:00")
     check("a queue item's time too",
-          old["q1"]["SubConfigsInfo"]["QueueItem"]["i1"]["Schedule"]["Time"], "00:00")
+          masconfig.local_time(i1["Time"], "Time"), "00:00")
 
-    print("\n[the reader finds the YAML only when the JSON is gone]")
+    print("\n[the reader reads queues.yaml natively]")
     root = tmpdir()
     cfg = root / "config"
     cfg.mkdir()
     (cfg / "queues.yaml").write_text(QUEUES, encoding="utf-8")
-    check("no JSON: the YAML", masconfig.source(cfg / "QueueConfig.json").name, "queues.yaml")
     sched = plan.schedule(root)
     check("plan.schedule sees the 09:00 morning queue (10-23 it saw none)",
           [(q["name"], q["times"], q["items"]) for q in sched], [("早班", ["09:00"], ["s1"])])
-    (cfg / "QueueConfig.json").write_text(json.dumps(old, ensure_ascii=False), encoding="utf-8")
-    check("JSON there (AUTO-MAS before v5.8): the JSON", masconfig.source(cfg / "QueueConfig.json").name,
-          "QueueConfig.json")
     try:
-        masconfig.read(cfg / "ScriptConfig.json")
-        check("neither file: the error reading the JSON gives", "read", "FileNotFoundError")
+        masconfig.read(cfg / "scripts.yaml")
+        check("missing scripts.yaml raises FileNotFoundError", "read", "FileNotFoundError")
     except FileNotFoundError:
-        check("neither file: the error reading the JSON gives", True)
+        check("missing scripts.yaml raises FileNotFoundError", True)
 
-    print("\n[offline file-edit fallback on v5.8 YAML (11-08 [D-05])]")
+    print("\n[offline file-edit fallback on v5.10 YAML (11-08 [D-05])]")
     import os
     from ark_relay.features import commands
     from ark_relay.features import queues
@@ -4961,21 +4804,22 @@ data:
     SCRIPTS_YAML = """\
 order:
 - uid: s1
-  type: ScriptConfig
+  type: MaaConfig
 - uid: s2
-  type: ScriptConfig
+  type: MaaEndConfig
 data:
   s1:
     Info:
       Name: MAA
-    UserData:
+    users:
       order:
       - uid: u1
-        type: MAAUserConfig
+        type: MaaUserConfig
       data:
         u1:
           Info:
             Name: 默认用户
+          Stage:
             Stage: CE-6
             MedicineNumb: 0
   s2:
@@ -4995,16 +4839,20 @@ data:
     try:
         ok_s, msg_s = commands._set_stage("1-7")
         check("YAML _set_stage ok", ok_s, True)
-        check("YAML _set_stage read back", masconfig.read(ycfg / "ScriptConfig.json")["s1"]["SubConfigsInfo"]["UserData"]["u1"]["Info"]["Stage"], "1-7")
+        check("YAML _set_stage read back",
+              masconfig.read(ycfg / "scripts.yaml")["data"]["s1"]["users"]["data"]["u1"]["Stage"]["Stage"], "1-7")
         ok_m, msg_m = commands._set_medicine(5)
         check("YAML _set_medicine ok", ok_m, True)
-        check("YAML _set_medicine read back", masconfig.read(ycfg / "ScriptConfig.json")["s1"]["SubConfigsInfo"]["UserData"]["u1"]["Info"]["MedicineNumb"], 5)
+        check("YAML _set_medicine read back",
+              masconfig.read(ycfg / "scripts.yaml")["data"]["s1"]["users"]["data"]["u1"]["Stage"]["MedicineNumb"], 5)
         ok_w, msg_w = commands._set_wait_time(120)
         check("YAML _set_wait_time ok", ok_w, True)
-        check("YAML _set_wait_time read back", masconfig.read(ycfg / "ScriptConfig.json")["s2"]["Game"]["WaitTime"], 120)
+        check("YAML _set_wait_time read back",
+              masconfig.read(ycfg / "scripts.yaml")["data"]["s2"]["Game"]["WaitTime"], 120)
         ok_q, msg_q = queues.apply(yroot, "早班", enabled=False)
         check("YAML queues.apply ok", ok_q, True)
-        check("YAML queues.apply read back", masconfig.read(ycfg / "QueueConfig.json")["q1"]["Info"]["TimeEnabled"], False)
+        check("YAML queues.apply read back",
+              masconfig.read(ycfg / "queues.yaml")["data"]["q1"]["Info"]["TimeEnabled"], False)
         check("no stray JSON written next to YAML", (ycfg / "QueueConfig.json").exists() or (ycfg / "ScriptConfig.json").exists(), False)
     finally:
         commands._backend_scripts = orig_backend
@@ -5032,11 +4880,11 @@ def _part_mascontract():
         mascontract = None
 
     def edit_user(root: Path, fn) -> Path:
-        """Apply fn to the MAA user of the fixture's ScriptConfig.json."""
-        f = root / "config" / "ScriptConfig.json"
-        data = json.loads(f.read_text(encoding="utf-8"))
-        fn(data["S-MAA"]["SubConfigsInfo"]["UserData"]["U1"])
-        f.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        """Apply fn to the MAA user of the fixture's scripts.yaml."""
+        f = root / "config" / "scripts.yaml"
+        data = mascontract.read(f)
+        fn(data["data"]["S-MAA"]["users"]["data"]["U1"])
+        f.write_text(dump_yaml(data), encoding="utf-8")
         return root
 
     def drop_stage(user):
@@ -5065,12 +4913,15 @@ def _part_mascontract():
         check("beta.3 layout: no file unreadable", res.unreadable, [])
 
         def to_info(user):
-            """The same user as an AUTO-MAS before beta.3 keeps it: the moved items in Info."""
-            for k, g in mascontract.masuser.MOVED.items():
+            """The same user as an AUTO-MAS before beta.3 kept it: the moved items in Info."""
+            for k, g in mascontract.MOVED.items():
                 if k in (user.get(g) or {}):
                     user["Info"][k] = user[g].pop(k)
         old = edit_user(fx.automas_dir(tmpdir(), beta3=True), to_info)
-        check("the same items kept in Info (before beta.3) also pass", [i.path for i in mascontract.check(old).missing], [])
+        check("the same items kept only in Info (before beta.3) are named missing: Info is not read for them",
+              sorted(i.path for i in mascontract.check(old).missing),
+              ["Stage.MedicineNumb", "Stage.SeriesNumb", "Stage.Stage", "Stage.StageMode",
+               "Stage.Stage_1", "Stage.Stage_2", "Stage.Stage_3", "Task.Annihilation"])
 
         gone = edit_user(fx.automas_dir(tmpdir(), beta3=True), drop_stage)
         res = mascontract.check(gone)
@@ -5099,19 +4950,19 @@ def _part_mascontract():
         check("version unknown: not judged either", mascontract.check(b3, "").missing, [])
 
         def add_launch(root):
-            f = root / "config" / "ScriptConfig.json"
-            data = json.loads(f.read_text(encoding="utf-8"))
-            data["S-END"]["Game"].update(LaunchMode="Launcher", LauncherPath="")
-            f.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            f = root / "config" / "scripts.yaml"
+            data = mascontract.read(f)
+            data["data"]["S-END"]["Game"].update(LaunchMode="Launcher", LauncherPath="")
+            f.write_text(dump_yaml(data), encoding="utf-8")
             return root
         check("beta.4 with them in place: nothing missing",
               mascontract.check(add_launch(fx.automas_dir(tmpdir(), beta3=True)), "v5.7.0-beta.4").missing, [])
 
         def drop_path(root):
-            f = root / "config" / "ScriptConfig.json"
-            data = json.loads(f.read_text(encoding="utf-8"))
-            data["S-END"]["Game"].pop("Path")
-            f.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            f = root / "config" / "scripts.yaml"
+            data = mascontract.read(f)
+            data["data"]["S-END"]["Game"].pop("Path")
+            f.write_text(dump_yaml(data), encoding="utf-8")
             return root
         check("Game.Path is judged on every version",
               [(i.kind, i.path) for i in mascontract.check(drop_path(fx.automas_dir(tmpdir(), beta3=True))).missing],
@@ -5129,11 +4980,11 @@ def _part_mascontract():
               window, [("MaaEnd", f"Game.{k}", "") for k in WINDOW_KEYS])
 
         def drop_window(root):
-            f = root / "config" / "ScriptConfig.json"
-            data = json.loads(f.read_text(encoding="utf-8"))
+            f = root / "config" / "scripts.yaml"
+            data = mascontract.read(f)
             for k in (*WINDOW_KEYS, "ControllerType"):
-                data["S-END"]["Game"].pop(k)
-            f.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                data["data"]["S-END"]["Game"].pop(k)
+            f.write_text(dump_yaml(data), encoding="utf-8")
             return root
         gone = mascontract.check(drop_window(fx.automas_dir(tmpdir(), beta3=True)))
         check("an AUTO-MAS that drops them: all five named",
@@ -5189,25 +5040,35 @@ def _part_mascontract():
     check("run_automas takes an after_update hook", has_hook)
 
     def update_run(*, need: bool, confirmed: bool) -> list:
-        """run_automas against a fake backend; the versions after_update was called with."""
+        """run_automas (v5.10) against a fake machine; the versions after_update was called with."""
         seen: list = []
-        orig = (P._mas_post, P._automas_version, P._live_version, P._wait_for_package, P._wait_for_version)
-
-        def post(path, body=None):
-            if path == "/api/update/check":
-                return {"if_need_update": need, "latest_version": "v5.7.0-beta.3"}
-            return {}
-        P._mas_post, P._automas_version, P._live_version = post, (lambda _r: "v5.7.0-beta.2"), (lambda: "v5.7.0-beta.2")
-        P._wait_for_package = lambda _root, _deadline, *_a: Path("UpdatePack_v5.7.0-beta.3.zip")
-        P._wait_for_version = (lambda want, _d, *_a: want) if confirmed else (lambda want, _d, *_a: "v5.7.0-beta.2")
+        names = ("_live_version", "_wait_for_version", "_mas_openapi_paths", "_mas_update_settings",
+                 "_mas_query_mirrorchyan", "_mas_precheck_v510", "_mas_cleanup_old_stages",
+                 "_mas_download_urls_v510", "_mas_download_file", "_mas_extract_setup_v510",
+                 "_mas_close_backend", "_mas_spawn_installer_v510")
+        orig = {n: getattr(P, n) for n in names}
+        P._live_version = lambda: "v5.10.0"
+        P._wait_for_version = (lambda want, _d, *_a: want) if confirmed else (lambda want, _d, *_a: "v5.10.0")
+        P._mas_openapi_paths = lambda: set(P._MAS_CORE_PATHS) | set(P._MAS_V510_UPDATE_PATHS)
+        P._mas_update_settings = lambda root: {"proxy": ""}
+        P._mas_query_mirrorchyan = lambda version, settings, purpose="check": {
+            "version_name": "v5.10.1" if need else "v5.10.0"}
+        P._mas_precheck_v510 = lambda latest, settings, stopping: ("ok", "")
+        P._mas_cleanup_old_stages = lambda root, keep_name: None
+        P._mas_download_urls_v510 = lambda version, latest, settings: ["https://example.invalid/a.zip"]
+        P._mas_download_file = lambda url, dest, **kw: "ok"
+        P._mas_extract_setup_v510 = lambda zip_path: Path("AUTO-MAS-Setup.exe")
+        P._mas_close_backend = lambda stopping: None
+        P._mas_spawn_installer_v510 = lambda installer, root: True
         try:
             kw = {"after_update": seen.append} if has_hook else {}
-            P.run_automas(Path("."), budget_s=1, problems=[], **kw)
+            P.run_automas(Path("."), budget_s=1, problems=[], stopping=lambda: False, **kw)
         finally:
-            (P._mas_post, P._automas_version, P._live_version, P._wait_for_package, P._wait_for_version) = orig
+            for n, f in orig.items():
+                setattr(P, n, f)
         return seen
 
-    check("a new version came up: the check runs once, with it", update_run(need=True, confirmed=True), ["v5.7.0-beta.3"])
+    check("a new version came up: the check runs once, with it", update_run(need=True, confirmed=True), ["v5.10.1"])
     check("no update: no check", update_run(need=False, confirmed=False), [])
     check("install not confirmed (version unchanged): no check", update_run(need=True, confirmed=False), [])
     boot = (Path(__file__).resolve().parents[1] / "boot_stages.py").read_text(encoding="utf-8")
@@ -5270,13 +5131,16 @@ def _part_masuser_beta3():
     NEW = {"Info": {"Name": "x"}, "Stage": {"Stage": "YW-4", "MedicineNumb": 3},
            "Task": {"Annihilation": "Close"}}
 
-    print("[masuser]")
-    for name, u in (("old (Info)", OLD), ("beta.3 (Stage / Task)", NEW)):
-        check(f"{name}: Stage", masuser.get(u, "Stage"), "YW-4")
-        check(f"{name}: MedicineNumb", masuser.get(u, "MedicineNumb"), 3)
-        check(f"{name}: Annihilation", masuser.get(u, "Annihilation"), "Close")
-        check(f"{name}: info_view has the stage", masuser.info_view(u).get("Stage"), "YW-4")
-    check("old: Info.MedicineNumb stays", masuser.resolve(OLD, "Info.MedicineNumb"), "Info.MedicineNumb")
+    print("[masuser: a moved item is read from its group only]")
+    check("Stage", masuser.get(NEW, "Stage"), "YW-4")
+    check("MedicineNumb", masuser.get(NEW, "MedicineNumb"), 3)
+    check("Annihilation", masuser.get(NEW, "Annihilation"), "Close")
+    check("info_view has the stage", masuser.info_view(NEW).get("Stage"), "YW-4")
+    check("a copy left in Info (before beta.3) is not read",
+          (masuser.get(OLD, "Stage"), masuser.get(OLD, "MedicineNumb"), masuser.get(OLD, "Annihilation"),
+           masuser.info_view(OLD).get("Stage")), (None, None, None, None))
+    check("Info.MedicineNumb goes to Stage.MedicineNumb even then",
+          masuser.resolve(OLD, "Info.MedicineNumb"), "Stage.MedicineNumb")
     check("beta.3: Info.MedicineNumb -> Stage.MedicineNumb", masuser.resolve(NEW, "Info.MedicineNumb"), "Stage.MedicineNumb")
     check("beta.3: Info.Annihilation -> Task.Annihilation", masuser.resolve(NEW, "Info.Annihilation"), "Task.Annihilation")
     check("an item that did not move keeps its path", masuser.resolve(NEW, "Task.IfFight"), "Task.IfFight")
@@ -5286,7 +5150,8 @@ def _part_masuser_beta3():
     print("[stage gate on a beta.3 config]")
     check("beta.3: the gate reads Stage.Stage (YW-4 is a definite no on the 10-10 files)",
           sg.run_verdict(fx.automas_dir(tmpdir(), beta3=True), MORNING, SAT9)[:2], (sg.NO, "YW-4"))
-    check("old layout unchanged", sg.run_verdict(fx.automas_dir(tmpdir()), MORNING, SAT9)[:2], (sg.NO, "YW-4"))
+    check("the default fixture (MaaEnd before v5.8) reads the same stage",
+          sg.run_verdict(fx.automas_dir(tmpdir()), MORNING, SAT9)[:2], (sg.NO, "YW-4"))
 
     print("[plan and snapshot on a beta.3 config]")
     d = fx.automas_dir(tmpdir(), beta3=True)
@@ -5322,70 +5187,10 @@ def _part_masuser_beta3():
     print("\n" + ("FAILED: " + "; ".join(fails) if fails else "all checks passed"))
 
 
-def _part_preupdate_pack_vanished():
-    """_wait_for_package tolerates OSError/FileNotFoundError when a candidate
-    UpdatePack_*.zip disappears or gets renamed between glob() and stat()."""
-    import types
-    from ark_relay.features import preupdate as P
-
-    clock = [1000.0]
-    real_time, real_stat, real_glob = P.time, Path.stat, Path.glob
-
-    def fake_sleep(s: float) -> None:
-        clock[0] += s
-
-    P.time = types.SimpleNamespace(sleep=fake_sleep, monotonic=lambda: clock[0])
-    try:
-        print("[一个候选包 stat() 时被清理消失：跳过它，继续等另一个稳住返回]")
-        root = tmpdir()
-        vanishing = root / "UpdatePack_old.zip"
-        good = root / "UpdatePack_new.zip"
-        vanishing.write_bytes(b"old-pack")
-        good.write_bytes(b"new-pack-bytes")
-        stat_hits = [0]
-
-        def flaky_stat(self, *a, **k):
-            if self.name == "UpdatePack_old.zip":
-                stat_hits[0] += 1
-                raise FileNotFoundError(2, "vanished mid-poll", str(self))
-            return real_stat(self, *a, **k)
-
-        Path.stat = flaky_stat
-        try:
-            got = P._wait_for_package(root, clock[0] + 60.0, stopping=lambda: False)
-        finally:
-            Path.stat = real_stat
-        check("did not crash on vanished pack and returned good pack", got, good)
-        check("vanished pack stat() actually hit FileNotFoundError", stat_hits[0] >= 1, True)
-
-        print("[首轮所有候选包都消失 + 一次 glob 抛 OSError：重置稳定计时并最终拿到新包]")
-        root2 = tmpdir()
-        p2 = root2 / "UpdatePack_v2.zip"
-        p2.write_bytes(b"v2-pack-bytes")
-        poll_n = [0]
-
-        def flaky_glob(self, pattern, *a, **k):
-            if self == root2 and pattern == "UpdatePack_*.zip":
-                poll_n[0] += 1
-                if poll_n[0] == 1:
-                    raise OSError("transient directory read failure")
-                if poll_n[0] == 2:
-                    return iter([root2 / "UpdatePack_gone.zip"])
-            return real_glob(self, pattern, *a, **k)
-
-        Path.glob = flaky_glob
-        try:
-            got2 = P._wait_for_package(root2, clock[0] + 60.0, stopping=lambda: False)
-        finally:
-            Path.glob = real_glob
-        check("survived glob OSError and missing file then stabilized", got2, p2)
-    finally:
-        P.time = real_time
-
-
 def _part_maaend_v58_sanity_split():
-    """AUTO-MAS v5.8 split MaaEndUserConfig Task.IfSanity into Task.IfProtocolSpace + Task.IfAutoEssence:
-    mastercfg contract, selfcheck boot check, phone labels/SHOWN/set_config, snapshot, and R-09 guard."""
+    """AUTO-MAS v5.8 split MaaEndUserConfig Task.IfSanity into Task.IfProtocolSpace + Task.IfAutoEssence
+    (the machine's scripts.yaml has no IfSanity, checked 12-05): mastercfg contract, selfcheck boot check,
+    phone labels/SHOWN/set_config, snapshot; the old key is read nowhere."""
     import json
     import os
     import types
@@ -5408,7 +5213,7 @@ data:
     Run:
       IfCheckGameUpdate: true
       IfAutoInstallGameApk: true
-    UserData:
+    users:
       order:
       - uid: u-maa
         type: MaaUserConfig
@@ -5574,8 +5379,9 @@ data:
             IfAutoUseSpMedication: true
             SanityTaskType: OperatorProgression
             AutoEssenceSpecifiedLocation: VFTheHub"""), version="v5.7.0-beta.4")
-    check("legacy pre-v5.8 config keeping only IfSanity stays smoothly compatible",
-          legacy_only.missing, [])
+    check("a pre-v5.8 config keeping only IfSanity names both v5.8 switches missing",
+          [(i.kind, i.path) for i in legacy_only.missing],
+          [("MaaEnd", "Task.IfProtocolSpace"), ("MaaEnd", "Task.IfAutoEssence")])
 
     print("\n[2. selfcheck boot contract check & report_contract on real v5.8 layout]")
     state_dir = v58_dir / "state"
@@ -5629,8 +5435,9 @@ data:
                 os.environ[k] = v
 
     print("\n[3. phone SHOWN, v5.8 package labels (config/script.py + shared.py), receipt_target, and set_config]")
-    check("SHOWN contains IfProtocolSpace, IfAutoEssence, and legacy IfSanity",
-          all(k in phone.SHOWN for k in ("Task.IfProtocolSpace", "Task.IfAutoEssence", "Task.IfSanity")), True)
+    check("SHOWN contains IfProtocolSpace and IfAutoEssence, not the old IfSanity",
+          (all(k in phone.SHOWN for k in ("Task.IfProtocolSpace", "Task.IfAutoEssence")), "Task.IfSanity" in phone.SHOWN),
+          (True, False))
     check("receipt_target for Task.IfProtocolSpace & Task.IfAutoEssence",
           (phone.receipt_target({"action": "set_config", "script": "MaaEnd", "path": "Task.IfProtocolSpace"}),
            phone.receipt_target({"action": "set_config", "script": "MaaEnd", "path": "Task.IfAutoEssence"})),
@@ -5940,75 +5747,40 @@ class OkwwUserConfig(DomainEntry):
               (snap_off["MaaEnd"]["开理智"], snap_off["MaaEnd"]["协议空间"], snap_off["MaaEnd"]["自动刷基质"]),
               (False, False, False))
 
-        # Legacy v5.7 Task (IfSanity only) -> snapshot & set_config stay compatible
+        # A v5.7 Task (IfSanity only): the old key is not read, 开理智 is unknown, not on
         live_user["Task"] = {
             "IfSanity": True, "IfAutoUseSpMedication": False,
             "SanityTaskType": "ProtocolSpace", "AutoEssenceSpecifiedLocation": "",
         }
         snap_v57: dict = {}
         snapshot._mas(snap_v57)
-        ok_v57, _ = commands._set_config({"script": "MaaEnd", "path": "Task.IfSanity", "value": False})
-        check("legacy v5.7 Task keeps snapshot 开理智=True and set_config Task.IfSanity working",
-              (snap_v57["MaaEnd"]["开理智"], "协议空间" in snap_v57["MaaEnd"], ok_v57, live_user["Task"]["IfSanity"]),
-              (True, False, True, False))
+        check("a v5.7 Task with only IfSanity: snapshot 开理智/协议空间/自动刷基质 all unknown",
+              (snap_v57["MaaEnd"]["开理智"], snap_v57["MaaEnd"]["协议空间"], snap_v57["MaaEnd"]["自动刷基质"]),
+              (None, None, None))
     finally:
         commands._mas = orig_mas2
         snapshot._post = orig_snap_post
 
-    print("\n[5. R-09 guard_maaend_protocol_space works alongside v5.8 scripts.yaml]")
+    print("\n[5. no protocol-space guard: the relay leaves MaaEnd's master as it is written]")
+    check("guard_maaend_protocol_space is gone", hasattr(mastercfg, "guard_maaend_protocol_space"), False)
     cfg_dir_m = v58_dir / "data" / "s-end" / "Default" / "ConfigFile"
     cfg_dir_m.mkdir(parents=True)
     master = cfg_dir_m / "mxu-MaaEnd.json"
-
-    def _write_m(ps_on: bool, ae_on: bool, ps_ctl: bool | None = None):
-        doc = {
-            "instances": [{
-                "id": "automas",
-                "name": "AUTO-MAS",
-                "controllerName": "Win32",
-                "tasks": [
-                    {
-                        "taskName": "ProtocolSpace",
-                        "enabled": ps_on,
-                        "enabledByController": {"Win32": ps_on if ps_ctl is None else ps_ctl},
-                        "optionValues": {},
-                    },
-                    {
-                        "taskName": "AutoEssence",
-                        "enabled": ae_on,
-                        "enabledByController": {"Win32": ae_on},
-                        "optionValues": {},
-                    },
-                ],
-            }]
-        }
-        master.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
-
+    master.write_text(json.dumps({"instances": [{
+        "id": "automas", "name": "AUTO-MAS", "controllerName": "Win32",
+        "tasks": [{"taskName": name, "enabled": on, "enabledByController": {"Win32": on}, "optionValues": {}}
+                  for name, on in (("ProtocolSpace", True), ("AutoEssence", False))],
+    }]}, ensure_ascii=False, indent=2), encoding="utf-8")
     saved_sd = os.environ.get("ARK_STATE_DIR")
     os.environ["ARK_STATE_DIR"] = str(state_dir)
     try:
-        _write_m(ps_on=True, ae_on=False)
-        ch1, _ = mastercfg.guard_maaend_protocol_space(v58_dir, state_dir)
-        check("healthy ProtocolSpace records intent without changes", ch1, [])
-
-        # External rewrite unticks both ProtocolSpace and AutoEssence -> auto-restored
-        _write_m(ps_on=False, ae_on=False, ps_ctl=False)
-        ch2, note2 = mastercfg.guard_maaend_protocol_space(v58_dir, state_dir)
-        ps_after = mastercfg._maaend_task(json.loads(master.read_text(encoding="utf-8")), "ProtocolSpace")
-        check("accidental external untick restored to ProtocolSpace=True with controller sync",
-              (bool(ch2), "协议空间" in note2, ps_after["enabled"], ps_after["enabledByController"]["Win32"]),
-              (True, True, True, True))
-
-        # Intentional switch via write_maaend to AutoEssence is respected
         ok_w1, _ = mastercfg.write_maaend(v58_dir, None, "AutoEssence/@enabled", True)
         ok_w2, _ = mastercfg.write_maaend(v58_dir, None, "ProtocolSpace/@enabled", False)
-        ch3, _ = mastercfg.guard_maaend_protocol_space(v58_dir, state_dir)
         doc_final = json.loads(master.read_text(encoding="utf-8"))
-        check("intentional write_maaend switch to AutoEssence is never reverted",
-              (ok_w1, ok_w2, ch3,
-               mastercfg._maaend_task(doc_final, "ProtocolSpace")["enabled"],
+        check("a phone switch from ProtocolSpace to AutoEssence is written as asked",
+              (ok_w1, ok_w2, mastercfg._maaend_task(doc_final, "ProtocolSpace")["enabled"],
                mastercfg._maaend_task(doc_final, "AutoEssence")["enabled"]),
-              (True, True, [], False, True))
+              (True, True, False, True))
     finally:
         if saved_sd is None:
             os.environ.pop("ARK_STATE_DIR", None)
@@ -6017,9 +5789,9 @@ class OkwwUserConfig(DomainEntry):
 
 
 def _part_preupdate_automas_v510():
-    """AUTO-MAS v5.10+ pre-update: instant 404 switch (0s sleep), MirrorChyan check,
-    precheck + silent installer, conflict/network errors, OpenAPI path verification,
-    and <v5.10 backward compatibility (ledger #204/#205).
+    """AUTO-MAS v5.10+ pre-update (the only flow; the machine runs v5.10, checked 12-05):
+    MirrorChyan check, precheck + silent installer, conflict/network errors, OpenAPI path
+    verification (ledger #204/#205). The v5.8 /api/update/check flow is gone.
     """
     import json
     import logging
@@ -6043,10 +5815,9 @@ def _part_preupdate_automas_v510():
     P.log.setLevel(logging.DEBUG)
 
     ALL_V510_ROUTES = set(P._MAS_CORE_PATHS) | set(P._MAS_V510_UPDATE_PATHS)
-    ALL_LEGACY_ROUTES = set(P._MAS_CORE_PATHS) | set(P._MAS_LEGACY_UPDATE_PATHS)
 
     saved = (
-        P._mas_post, P._automas_version, P._live_version, P._wait_for_version,
+        P._mas_post, P._live_version, P._wait_for_version,
         P._mas_openapi_paths, P._mas_http_get, P._mas_download_file,
         P._mas_spawn_installer_v510, P.time,
     )
@@ -6059,9 +5830,6 @@ def _part_preupdate_automas_v510():
 
     fake_time = types.SimpleNamespace(sleep=_sleep, monotonic=lambda: now_t[0])
 
-    def _http_err(code: int, msg: str = "err"):
-        return urllib.error.HTTPError("http://127.0.0.1:36163/api/update/check", code, msg, {}, None)
-
     try:
         P.time = fake_time
 
@@ -6071,7 +5839,7 @@ def _part_preupdate_automas_v510():
         check("missing v prefix equals with v", P._mas_compare_versions("5.10.0-beta.1", "v5.10.0-beta.1"), 0)
         check("PEP440 beta core version", P._mas_expected_core_version("v5.10.0-beta.2"), "5.10.0b2")
 
-        print("\n[1. HTTP 404 on /api/update/check -> 0s sleep, switches to v5.10 MirrorChyan (already latest)]")
+        print("\n[1. MirrorChyan says already latest -> no sleep, /api/update/check never asked]")
         tmp = tmpdir("mas-v510-")
         (tmp / "config").mkdir()
         (tmp / "config" / "frontend_config.json").write_text(json.dumps({
@@ -6082,8 +5850,6 @@ def _part_preupdate_automas_v510():
 
         def post_404(path, body=None):
             check_calls.append(path)
-            if path == "/api/update/check":
-                raise _http_err(404, "Not Found")
             if path == "/api/setting/get":
                 return {"code": 200, "data": {"Update": {"Channel": "beta", "Source": "MirrorChyan", "ProxyAddress": ""}}}
             return {"code": 200}
@@ -6096,7 +5862,6 @@ def _part_preupdate_automas_v510():
             }).encode("utf-8")
 
         P._mas_post = post_404
-        P._automas_version = lambda _r: "v5.5.0-beta.2"
         P._live_version = lambda: "v5.10.0-beta.1"
         P._mas_openapi_paths = lambda: set(ALL_V510_ROUTES)
         P._mas_http_get = get_latest
@@ -6104,23 +5869,12 @@ def _part_preupdate_automas_v510():
         cap.records.clear()
         problems: list[str] = []
         note = P.run_automas(tmp, budget_s=10, problems=problems)
-        check("404 switch sleeps 0 seconds (no 180s stall)", slept, [])
-        check("/api/update/check only tried once before switching",
-              check_calls.count("/api/update/check"), 1)
+        check("no sleep (no 180s stall)", slept, [])
+        check("the v5.8 /api/update/check is never asked", check_calls.count("/api/update/check"), 0)
         check("MirrorChyan queried with beta channel & v5.10.0-beta.1 without cdk on check",
               bool(http_urls) and "channel=beta" in http_urls[0] and "cdk=" not in http_urls[0], True)
         check("already latest -> empty note, no problems, zero WARNING",
               (note, problems, [r for r in cap.records if r[0] == "WARNING"]), ("", [], []))
-
-        print("\n[2. Non-404 4xx (405) -> 0s sleep, fails fast with plain-Chinese WARNING]")
-        slept.clear()
-        cap.records.clear()
-        P._mas_post = lambda path, body=None: (_ for _ in ()).throw(_http_err(405, "Method Not Allowed"))
-        problems = []
-        note = P.run_automas(tmp, budget_s=10, problems=problems)
-        warns = [m for lv, m in cap.records if lv == "WARNING"]
-        check("405 fails fast with 0 sleep & 1 problem", (slept, len(problems), note), ([], 1, ""))
-        check("405 WARNING is plain Chinese", bool(warns) and texts.plain(warns[0]) == [], True)
 
         print("\n[3. v5.10 upgrade available -> precheck pass -> download -> extract -> /api/core/close -> silent install -> after_update]")
         events: list[str] = []
@@ -6130,8 +5884,6 @@ def _part_preupdate_automas_v510():
 
         def post_upgrade(path, body=None):
             events.append(f"post:{path}")
-            if path == "/api/update/check":
-                raise _http_err(404, "Not Found")
             if path == "/api/setting/get":
                 return {"code": 200, "data": {"Update": {"Channel": "beta", "Source": "MirrorChyan", "ProxyAddress": "", "MirrorChyanCDK": "k123"}}}
             if path == "/api/update/precheck":
@@ -6195,8 +5947,6 @@ def _part_preupdate_automas_v510():
         live_state[0] = "v5.10.0-beta.1"
 
         def post_conflict(path, body=None):
-            if path == "/api/update/check":
-                raise _http_err(404, "Not Found")
             if path == "/api/update/precheck":
                 return {"code": 200, "status": "success", "compatible": False,
                         "conflicts": [{"message": "插件不兼容"}]}
@@ -6227,27 +5977,17 @@ def _part_preupdate_automas_v510():
         P._mas_openapi_paths = lambda: ALL_V510_ROUTES - {"/api/core/close", "/api/update/precheck"}
         cap.records.clear()
         ep_probs: list[str] = []
-        missing = P._check_mas_endpoints("v5.10.0-beta.1", mode="post_upgrade", problems=ep_probs)
+        missing = P._check_mas_endpoints("v5.10.0-beta.1", problems=ep_probs)
         warns = [m for lv, m in cap.records if lv == "WARNING"]
         check("missing paths returned accurately", sorted(missing or []), ["/api/core/close", "/api/update/precheck"])
         check("missing paths recorded in problems",
               len(ep_probs) == 1 and "/api/core/close" in ep_probs[0] and "/api/update/precheck" in ep_probs[0],
               True)
         check("missing endpoint WARNING is plain Chinese", bool(warns) and texts.plain(warns[0]) == [], True)
-
-        print("\n[7. Legacy <v5.10 compatibility: 200 OK stays on legacy path without hitting MirrorChyan]")
-        mirror_hit = [False]
-        P._mas_post = lambda path, body=None: {"code": 200, "status": "success", "if_need_update": False, "latest_version": "v5.9.0"}
-        P._live_version = lambda: "v5.9.0"
-        P._mas_openapi_paths = lambda: set(ALL_LEGACY_ROUTES)
-        P._mas_http_get = lambda *a, **k: (mirror_hit.__setitem__(0, True) or b"{}")
-        problems = []
-        note = P.run_automas(tmp, budget_s=10, problems=problems)
-        check("legacy path stays intact and skips MirrorChyan", (note, problems, mirror_hit[0]), ("", [], False))
     finally:
         P.log.removeHandler(cap)
         (
-            P._mas_post, P._automas_version, P._live_version, P._wait_for_version,
+            P._mas_post, P._live_version, P._wait_for_version,
             P._mas_openapi_paths, P._mas_http_get, P._mas_download_file,
             P._mas_spawn_installer_v510, P.time,
         ) = saved
@@ -6414,9 +6154,9 @@ def _part_c2_preupdate_domestic_and_gameupdate():
         boot_stages._stage_evidence_sources(types.SimpleNamespace(state_dir=sd), None, _CapLog())
     finally:
         evidence.check_sources = orig_check
-    check("开机路径保留 evidence.check_sources 且正常清理 >30 天过期证据目录",
+    check("开机路径已停用海外 evidence.check_sources 且正常清理 >30 天过期证据目录",
           (checked_calls[0], old_ev.exists(), any("清掉 1 个超过 30 天的本地证据目录" in ln for ln in logs)),
-          (1, False, True))
+          (0, False, True))
 
 
 def _part_automas_training_first():
@@ -6425,20 +6165,20 @@ def _part_automas_training_first():
     import copy
     import json
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from ark_relay.core import mastercfg
     from ark_relay.features import automas_keeper as jf
 
     src = jf.payload("zz_automas_training_first.py").decode("utf-8")
     check(".pth imports the module", jf.payload("zz_automas_training_first.pth"), b"import zz_automas_training_first\n")
     tree = ast.parse(src)
-    check("top-level imports are only sys and copy",
+    check("top-level imports are only stdlib copy/datetime/os/sys",
           sorted([n.names[0].name for n in tree.body if isinstance(n, ast.Import)]
-                 + [n.module for n in tree.body if isinstance(n, ast.ImportFrom)]), ["copy", "sys"])
+                 + [n.module for n in tree.body if isinstance(n, ast.ImportFrom)]),
+          ["copy", "datetime", "os", "sys"])
     ns: dict = {}
     BOOT = "\ntry:\n    for _m in IO_MODULES:"
     check("bootstrap marker present", BOOT in src, True)
     exec(compile(src.split(BOOT)[0], "zz_automas_training_first.py", "exec"), ns)
-    check("relay's dedup skips exactly this name", ns["NAME"], mastercfg.TRAINING_FIRST_NAME)
+    check("the task it inserts is named 训练室先续练", ns["NAME"], "训练室先续练")
 
     # The 11-29 AUTO-MAS master's Infrast entry, as it reached MAA (D:\ark\maa\config\gui.new.json).
     rooms = [{"Room": r} for r in ("Mfg", "Trade", "Control", "Power", "Reception", "Office", "Dorm", "Processing", "Training")]
@@ -6484,7 +6224,10 @@ def _part_automas_training_first():
     import tempfile
     notes = []
     fake_app, fake_utils = types.ModuleType("app"), types.ModuleType("app.utils")
-    fake_utils.get_logger = lambda name: types.SimpleNamespace(info=lambda text: notes.append((name, text)))
+    fake_utils.get_logger = lambda name: types.SimpleNamespace(
+        info=lambda text: notes.append((name, text)),
+        warning=lambda text: notes.append((name, text)),
+    )
     fake_app.utils = fake_utils
     saved = {k: sys.modules.get(k) for k in ("app", "app.utils", "app.utils.common", "app.utils.common.io")}
     sys.modules["app"], sys.modules["app.utils"] = fake_app, fake_utils
@@ -6545,8 +6288,9 @@ def _part_automas_training_first():
         check("装两次也只包一层", names(), ["开始唤醒", "训练室先续练", "基建换班"])
         ns3["add_training_first"] = lambda payload, why=None: 1 / 0
         caller("maa_adapter.tasks.auto_proxy")(maa_cfg, {"a": 1})
-        check("检查时出错：照原样写，说出错了", (written[-1], notes[-1][1]),
-              ((str(maa_cfg), {"a": 1}), "没插「训练室先续练」：检查时出错 ZeroDivisionError"))
+        check("检查时出错：照原样写，说出错了",
+              (written[-1], notes[-1][1].startswith("处理「训练室先续练」时出错 ZeroDivisionError")),
+              ((str(maa_cfg), {"a": 1}), True))
         ns3["_install"](types.ModuleType("app.utils.io"))
         ns3["_flush"]()
         check("io 模块里找不到 write_file：说没挂上", notes[-1][1],
@@ -6594,14 +6338,5 @@ def _part_automas_training_first():
                 sys.modules[k] = v
 
 
-    print("\n[开机去重放过前置任务：MAA 自己那份里有两个基建，不合并、不报]")
-    d = doc(start, {**infrast, "Name": mastercfg.TRAINING_FIRST_NAME, "RoomList": [{"Room": "Training"}]}, infrast)
-    check("没合并", mastercfg.dedup_maa_task_queue(d), [])
-    check("两个都在、各自原样", [(t["Name"], len(t.get("RoomList") or [])) for t in d["Configurations"]["Default"]["TaskQueue"]],
-          [("开始唤醒", 0), ("训练室先续练", 1), ("基建换班", 9)])
-    d = doc(start, infrast, {**infrast, "Name": ""})
-    check("真重复的基建照旧合并", mastercfg.dedup_maa_task_queue(d), ["基建换班（2 条合成 1 条）"])
-
-
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_preupdate_main, _part_preupdate_automas_carry, _part_preupdate_mas_force, _part_preupdate_not_alarm, _part_main_2, _part_okww_deps, _part_preupdate_once, _part_preupdate_problems, _part_preupdate_session, _part_preupdate_span, _part_preupdate_token, _part_preupdate_unknown_not_fine, _part_okww_shape, _part_gameupdate_main, _part_gameupdate_wait_open, _part_gameupdate_restore_paths, _part_efstart_main, _part_maaend_windowed_start, _part_automas_backend_match, _part_automas_boot_one_alarm, _part_automas_boot_revival, _part_automas_contract_watch, _part_automas_handover, _part_automas_jobfix, _part_automas_ld_adb, _part_mas_address, _part_mas_api_silent, _part_mas_labels, _part_mas_user_pick, _part_masconfig_yaml, _part_mascontract, _part_masuser_beta3, _part_preupdate_pack_vanished, _part_maaend_v58_sanity_split, _part_preupdate_automas_v510, _part_c2_preupdate_domestic_and_gameupdate, _part_automas_training_first]))
+    sys.exit(run_parts([_part_preupdate_main, _part_preupdate_automas_carry, _part_preupdate_not_alarm, _part_main_2, _part_okww_deps, _part_preupdate_once, _part_preupdate_problems, _part_preupdate_session, _part_preupdate_span, _part_preupdate_token, _part_preupdate_unknown_not_fine, _part_okww_shape, _part_gameupdate_main, _part_gameupdate_wait_open, _part_gameupdate_restore_paths, _part_efstart_main, _part_maaend_windowed_start, _part_automas_backend_match, _part_automas_boot_one_alarm, _part_automas_boot_revival, _part_automas_contract_watch, _part_automas_handover, _part_automas_jobfix, _part_automas_ld_adb, _part_mas_address, _part_mas_api_silent, _part_mas_labels, _part_mas_user_pick, _part_masconfig_yaml, _part_mascontract, _part_masuser_beta3, _part_maaend_v58_sanity_split, _part_preupdate_automas_v510, _part_c2_preupdate_domestic_and_gameupdate, _part_automas_training_first]))

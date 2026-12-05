@@ -13,8 +13,8 @@ import json
 from datetime import datetime, timedelta
 from pathlib import Path
 from ark_relay.core.statestore import StateStore
-from ark_relay.core.config import SERVER_TZ, master_config_dir, atomic_write_text
-from ark_relay.core import texts, mastercfg as masconfig, mastercfg as masuser
+from ark_relay.core.config import SERVER_TZ, master_config_dir, atomic_write_text, backup_file
+from ark_relay.core import texts, mastercfg
 
 KEY = "Additional Tasks to Run After Daily Task"
 DAILY = "DailyTask.json"
@@ -43,6 +43,7 @@ class WeekGate:
 
     def __init__(self, state_dir: Path, automas_dir=None):
         self._store = StateStore(state_dir)
+        self.state_dir = state_dir
         self.automas_dir = automas_dir
 
     def _load(self) -> dict:
@@ -77,21 +78,17 @@ SWITCH_OFF = "Close"
 
 
 def _script_config(automas_dir: Path) -> Path:
-    return Path(automas_dir) / "config" / "ScriptConfig.json"
+    return Path(automas_dir) / "config" / mastercfg.SCRIPTS
 
 
 def _maa_users(data: dict):
-    """Every MAA user-config node, found by install path rather than by name."""
-    for inst in data.get("instances", []):
-        node = data.get(inst.get("uid")) or {}
-        path = ((node.get("Info") or {}).get("Path") or "").lower()
-        if "maaend" in path or "maa" not in path:
+    """Every MAA user-config node, found by the script's type rather than by name."""
+    for entry, node in mastercfg.iter_nodes(data):
+        if entry.get("type") != "MaaConfig":
             continue
-        # 兼容旧键 UserData 与 AUTO-MAS v5.10 插件适配器新键 users
-        for uid, user in masuser.user_data(node).items():
-            if uid == "instances" or not isinstance(user, dict):
-                continue
-            yield user
+        for user in mastercfg.script_users(entry, node).values():
+            if isinstance(user, dict):
+                yield user
 
 
 def week_key(now: datetime) -> str:
@@ -143,8 +140,8 @@ def _maa_user(automas_dir: Path | None) -> dict:
                 # the file is the stale copy the docstring warns about.
                 # Said once per condition: the phone's state publish calls this constantly.
                 if "backend-error" not in _READ_SAID:
-                    log.warning("AUTO-MAS 后端有回应但读不出方舟账号的设置（%s: %s），不拿配置文件里的旧值顶替",
-                                type(exc).__name__, exc)
+                    log.debug("AUTO-MAS 后端有回应但读不出方舟账号设置（%s: %s）", type(exc).__name__, exc)
+                    log.warning("AUTO-MAS 后端有回应但读不出方舟账号的设置，不拿配置文件里的旧值顶替", exc_info=True)
                     _READ_SAID.add("backend-error")
                 return {}
         else:
@@ -155,15 +152,15 @@ def _maa_user(automas_dir: Path | None) -> dict:
         return {}
     cfg_path = _script_config(automas_dir)
     try:
-        data = masconfig.read(cfg_path)   # or v5.8's YAML (ledger #113)
+        data = mastercfg.read(cfg_path)
     except FileNotFoundError:
         _FILE_ERR_SAID.discard("file-error")
         return {}
     except (OSError, ValueError) as exc:
-        log.debug("读取方舟配置文件 %s 失败：%s: %s", cfg_path, type(exc).__name__, exc)
         if "file-error" not in _FILE_ERR_SAID:
             _FILE_ERR_SAID.add("file-error")
-            log.warning("调度程序里的方舟设置读不出来，剿灭开关检查这一轮先跳过")
+            log.debug("调度程序方舟设置 %s 读不出来（%s: %s）", cfg_path, type(exc).__name__, exc)
+            log.warning("调度程序里的方舟设置读不出来，剿灭开关检查这一轮先跳过", exc_info=True)
         return {}
     _FILE_ERR_SAID.discard("file-error")
     for user in _maa_users(data):
@@ -189,7 +186,7 @@ def _field(user: dict, section: str, key: str) -> str:
 def _backend_unreachable(exc: BaseException) -> bool:
     """Whether nothing answered: the connection to the backend was refused.
 
-    That is the one state in which editing ScriptConfig.json is safe - no
+    That is the one state in which editing scripts.yaml is safe - no
     AUTO-MAS process holds an in-memory copy to write back over it. An HTTP
     error, a timeout on an accepted connection, a missing "MAA" script or a
     malformed answer all mean something is listening, and a file edit then is
@@ -223,7 +220,7 @@ class WeeklyGate:
         if not user:
             return None, ""
         return (_field(user, "Data", "AnnihilationCompletedWeek") == week,
-                str(masuser.get(user, "Annihilation") or ""))
+                str(mastercfg.get(user, "Annihilation") or ""))
 
     def settings(self, now: datetime | None = None) -> dict:
         """{"本周已完成": True / False, or None when AUTO-MAS could not be read, "当前": the switch}.
@@ -341,8 +338,17 @@ class GardenGate(WeekGate):
             tasks.remove(TASK_NAME)
 
         cfg[KEY] = tasks
+        from ark_relay.core import engine  # noqa: PLC0415 - engine imports the features
+        if engine.script_config_open(self.automas_dir, now):
+            # AUTO-MAS copies its open 「设置脚本」 session back over the master when it
+            # closes: a write now would be undone. The next enforce() tries again.
+            if self._last_write_error != "script-config-open":
+                _log_garden.info("调度程序正开着「设置脚本」，周常乐园开关等它关了再改")
+                self._last_write_error = "script-config-open"
+            return False
         # Atomic replace: AUTO-MAS may be copying this folder now; a torn JSON file stops OK-WW.
         try:
+            backup_file(f, "garden", self.state_dir)
             atomic_write_text(f, json.dumps(cfg, ensure_ascii=False, indent=2))
         except OSError as exc:
             if str(exc) != self._last_write_error:

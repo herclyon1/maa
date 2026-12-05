@@ -3,14 +3,16 @@
 The list itself is relay/handover/legacy-items.json (網页-检查, 10-11: every item with
 its source line or commit). This file only carries it out:
 
-    old_relay_present()  whether the old relay's service still exists; switch.py install
-                         refuses while it does (two relays would both push and power off)
     remove()             at uninstall: delete every item marked `remove` or `takeover`
 
 The one-off retire_legacy.py (removed from the repository 2026-11-17; git show 1c8b5828:scripts/windows/retire_legacy.py)
 retired the old relay on 2026-10-11 (its service deleted,
-its code moved to C:\\ProgramData\\ark-relay-retired-1011), so nothing here switches it on
-or off any more; remove() skips what is already gone.
+its code moved to C:\\ProgramData\\ark-relay-retired-1011). Nothing checks for it any more:
+its service was checked gone on the machine 2026-12-05. remove() is not only about the
+old relay: the `takeover` items are what the relay itself uses today (the OK-WW tasks
+ark-okww-farm / ark-okww-stop, ok_tasks\\ark_overrides.py, the ark-okww-* files; all
+present on the machine 2026-12-05), so the uninstall still needs it. It skips what is
+already gone.
 
 Data the user may want kept is never deleted here: in C:\\ProgramData\\ark-relay only the
 old relay's code files go; .env, state\\ and the logs stay, and the uninstaller asks
@@ -32,8 +34,6 @@ DATA = Path(r"C:\ProgramData\ark-relay")
 OLD_CODE = ["ark_relay", "run.py", "service.py", "boot_stages.py", "app_main.py",
             "pkg_layout.py", "manifest.json", "RELEASE-NOTES.md", "requirements.txt",
             "make-manifest.py", "USER-SWITCHES.txt", "README.md", "ark-relay.ps1"]
-# The old relay's service; switch.py install refuses while it exists.
-OLD_SERVICE = "ark-relay"
 # Written at install by packages from before the old relay's retirement (it recorded the
 # launcher task's state for a way back that no longer exists); kept by the retirement,
 # deleted at uninstall.
@@ -57,7 +57,7 @@ def _run(*cmd: str) -> int:
 
 
 def service_exists(name: str) -> bool:
-    """用 sc query 查旧服务是否存在（带 30 秒超时，超时/异常按存在算 fail-closed，绝不双开中继）。"""
+    """用 sc query 查服务是否存在（带 30 秒超时，超时/异常按存在算：remove() 照样去删，删不掉会报出来）。"""
     try:
         r = subprocess.run(["sc", "query", name], capture_output=True, timeout=30,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -66,24 +66,23 @@ def service_exists(name: str) -> bool:
     return r.returncode != ERROR_SERVICE_DOES_NOT_EXIST
 
 
-def old_relay_present() -> bool:
-    """False once the old relay is retired (done 2026-10-11) or uninstalled."""
-    return service_exists(OLD_SERVICE)
-
-
 def items() -> list[dict]:
     return json.loads(ITEMS.read_text(encoding="utf-8"))["items"]
 
 
 def _task_names() -> list[str]:
-    """查询当前全部计划任务名称列表（带 30 秒超时与返回码校验）。"""
+    """查询当前全部计划任务名称列表（带 30 秒超时与返回码校验）。
+
+    查不出来（超时、起不来、非零退出）就抛 RuntimeError：不当成「一个都没有」——那样
+    remove() 一个任务都不删还记 0 失败，留下的老计划任务没人知道（wave2 P0-11）。"""
     try:
         r = subprocess.run(["schtasks", "/query", "/fo", "csv", "/nh"], capture_output=True,
                            timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except (OSError, subprocess.SubprocessError):
-        return []
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"schtasks /query did not run: {type(exc).__name__}: {exc}") from exc
     if r.returncode != 0:
-        return []
+        err = r.stderr.decode("mbcs", "replace").strip() if r.stderr else ""
+        raise RuntimeError(f"schtasks /query exit {r.returncode}" + (f": {err}" if err else ""))
     out = (r.stdout or b"").decode("mbcs", "replace")
     return sorted({line.split('","')[0].strip('"').lstrip("\\") for line in out.splitlines() if line})
 
@@ -159,4 +158,8 @@ def remove() -> "list[str]":
 
 if __name__ == "__main__":
     import sys
-    {"remove": remove}[sys.argv[1]]()
+    if sys.argv[1:2] != ["remove"]:
+        print("usage: legacy.py remove")
+        raise SystemExit(2)
+    # 0 = everything marked is gone; 1 = something was not removed (listed above).
+    raise SystemExit(1 if remove() else 0)

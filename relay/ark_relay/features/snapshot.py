@@ -1,8 +1,8 @@
 """The config **actually in effect** on the machine: read in one place, used in two.
 
-So what the phone shows and what `scripts/mac/config-check.py` shows come out of
-**the same code**: two readers would sooner or later disagree. config-check calls
-read() here.
+So what the phone shows and what the self-check reads come out of **the same
+code**: two readers would sooner or later disagree. Both call read() here, inside
+the relay, where .env is already loaded.
 
 The data comes from AUTO-MAS's own backend API, not from its config files: while the
 backend is running it overwrites those files from its in-memory copy, so reading a file
@@ -14,12 +14,11 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
-import os
-import subprocess
 import threading
 import time
 from pathlib import Path
-from ark_relay.core import mastercfg as masconfig, mastercfg as masuser, winproc
+from ark_relay.core import mastercfg, winproc
+from ark_relay.core.config import _env_path, master_config_dir
 
 log = logging.getLogger("ark.snapshot")
 
@@ -34,6 +33,7 @@ _last_error: dict[str, str] = {}
 # OKWW_ALIVE_TTL seconds; the stop / power-off pushes never ask and report the last one.
 OKWW_ALIVE_TTL = 30.0
 _okww_alive: dict = {"at": None, "alive": None}
+_okww_alive_lock = threading.Lock()
 _no_query = threading.local()
 
 
@@ -51,14 +51,15 @@ def no_process_query():
 def _okww_python_cached() -> "bool | None":
     """Whether OK-WW's python is up: cached for OKWW_ALIVE_TTL; inside no_process_query
     the last answer of any age, None when there is none yet (not asked)."""
-    at = _okww_alive["at"]
-    if getattr(_no_query, "on", False):
-        return _okww_alive["alive"] if at is not None else None
-    if at is None or time.monotonic() - at >= OKWW_ALIVE_TTL:
-        from ark_relay.features.redbutton import _okww_python_alive  # noqa: PLC0415
-        _okww_alive["alive"] = _okww_python_alive()
-        _okww_alive["at"] = time.monotonic()
-    return _okww_alive["alive"]
+    with _okww_alive_lock:
+        at = _okww_alive["at"]
+        if getattr(_no_query, "on", False):
+            return _okww_alive["alive"] if at is not None else None
+        if at is None or time.monotonic() - at >= OKWW_ALIVE_TTL:
+            from ark_relay.features.redbutton import _okww_python_alive  # noqa: PLC0415
+            _okww_alive["alive"] = _okww_python_alive()
+            _okww_alive["at"] = time.monotonic()
+        return _okww_alive["alive"]
 
 # Read the **master copy**, not OK-WW's own. Before every run AUTO-MAS copies the
 # master over wholesale (see the comment on config.master_config_dir), so the copy in
@@ -86,9 +87,9 @@ def _mas(out: dict) -> None:
             # user (audit 11 #5); _queues marks the same case 「脚本读不到」.
             out[_section_of(name)] = {"用户读不到": f"{type(exc).__name__}: {exc}"}
             continue
-        for _, u in [got] if (got := masuser.pick(users)) else []:
+        for _, u in [got] if (got := mastercfg.pick(users)) else []:
             if name == "MAA":
-                out["MAA"] = maa_fields(masuser.info_view(u), u.get("Task", {}))
+                out["MAA"] = maa_fields(mastercfg.info_view(u), u.get("Task", {}))
             elif name == "MaaEnd":
                 t = u.get("Task", {})
                 st = t.get("SanityTaskType")
@@ -96,33 +97,25 @@ def _mas(out: dict) -> None:
                 # down: MaaEnd runs from its own mxu-MaaEnd.json and this section
                 # is a dead copy, so it is not printed under the 「真实生效」 heading.
                 # 经 info_view 读取，兼容 v5.10 仅含小写 info.if_quick_config 的账号条目
-                quick = bool(masuser.info_view(u).get("IfQuickConfig"))
-                # AUTO-MAS v5.8 split Task.IfSanity into Task.IfProtocolSpace + Task.IfAutoEssence.
-                has_split = "IfProtocolSpace" in t or "IfAutoEssence" in t
-                if has_split:
-                    if_ps = t.get("IfProtocolSpace")
-                    if_ae = t.get("IfAutoEssence")
-                    sanity_on = None if (if_ps is None and if_ae is None) else (bool(if_ps) or bool(if_ae))
-                else:
-                    if_ps = None
-                    if_ae = None
-                    sanity_on = t.get("IfSanity")
+                quick = bool(mastercfg.info_view(u).get("IfQuickConfig"))
+                # 理智开关是 v5.8 起的两项（机器上 12-05 核过，scripts.yaml 里没有旧的 IfSanity）。
+                if_ps = t.get("IfProtocolSpace")
+                if_ae = t.get("IfAutoEssence")
                 maaend_snap = {
                     "这些设置生效吗": "生效" if quick else
                         "❌ 不生效：快速配置是关的，真正跑的是 mxu-MaaEnd.json（母本）",
                     "理智任务": st,
                     "详细": t.get(st) if st else None,
-                    "开理智": sanity_on,
+                    "开理智": None if (if_ps is None and if_ae is None) else (bool(if_ps) or bool(if_ae)),
+                    "协议空间": if_ps,
+                    "自动刷基质": if_ae,
                 }
-                if has_split:
-                    maaend_snap["协议空间"] = if_ps
-                    maaend_snap["自动刷基质"] = if_ae
                 maaend_snap["自动吃药"] = t.get("IfAutoUseSpMedication")
                 maaend_snap["基质地点"] = t.get("AutoEssenceSpecifiedLocation")
                 out["MaaEnd"] = maaend_snap
             elif "OK-WW" in str(name) or "ok-ww" in str(name):
                 # 经 info_view 读取，兼容 v5.10 仅含小写 info.if_quick_config 的账号条目
-                quick = bool(masuser.info_view(u).get("IfQuickConfig"))
+                quick = bool(mastercfg.info_view(u).get("IfQuickConfig"))
                 task = dict(u.get("Task", {}) or {})
                 out["OK-WW(MAS侧)"] = {
                     "这些设置生效吗": "生效" if quick else
@@ -160,7 +153,7 @@ def maa_fields(i: dict, t: dict) -> dict:
 
 
 def maa_from_files(automas_dir) -> dict:
-    """The Arknights section read from AUTO-MAS's ScriptConfig.json, the file
+    """The Arknights section read from AUTO-MAS's scripts.yaml, the file
     the plan text reads (plan._scripts). Raises when it cannot be read or holds
     no MAA user, so the phone state says so instead of sending {}.
 
@@ -170,18 +163,17 @@ def maa_from_files(automas_dir) -> dict:
     service-stop push)."""
     if not automas_dir:
         raise FileNotFoundError("没配 AUTO-MAS 目录")
-    data = masconfig.read(Path(automas_dir) / "config" / "ScriptConfig.json")   # or v5.8's YAML
+    data = mastercfg.read(Path(automas_dir) / "config" / mastercfg.SCRIPTS)
     found = None
-    for inst in data.get("instances", []):
-        node = data.get(inst.get("uid")) or {}
-        if (node.get("Info") or {}).get("Name") != "MAA":
+    for inst, node in mastercfg.iter_nodes(data):
+        if inst.get("type") != "MaaConfig":
             continue
-        # 兼容旧键 UserData 与 AUTO-MAS v5.10 插件适配器新键 users（与 _mas / 手机修改选同一账号）
-        if got := masuser.pick(masuser.user_data(node)):
+        # The same user _mas and the phone's changes pick (mastercfg.pick).
+        if got := mastercfg.pick(mastercfg.script_users(inst, node)):
             u = got[1]
-            found = maa_fields(masuser.info_view(u), u.get("Task") or {})
+            found = maa_fields(mastercfg.info_view(u), u.get("Task") or {})
     if found is None:
-        raise LookupError("ScriptConfig.json 里没有 MAA 脚本的用户")
+        raise LookupError("scripts.yaml 里没有 MAA 脚本的用户")
     return found
 
 
@@ -220,26 +212,6 @@ def _queues(out: dict) -> None:
         out["队列"][str(info.get("Name") or "?")] = row
 
 
-def _automas_dir() -> "str | None":
-    """AUTO-MAS root directory. Environment variable first, then the relay's .env.
-
-    This module is imported by the service process (where the environment is complete)
-    and also run by config-check.py as a standalone probe (where nothing is set), so
-    os.environ alone is not enough.
-    """
-    if v := os.environ.get("ARK_AUTOMAS_DIR"):
-        return v
-    env = Path(r"C:\ProgramData\ark-relay\.env")
-    try:
-        for line in env.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line.startswith("ARK_AUTOMAS_DIR=") and not line.startswith("#"):
-                return line.split("=", 1)[1].strip() or None
-    except OSError:
-        pass
-    return None
-
-
 def _okww_readable_fields(tacet_idx, forgery_idx) -> dict:
     """Human-readable WuWa echo-set and forgery labels derived from F2 indices (R-07)."""
     from ark_relay.core.wuwa_tables import wuwa_forgery, wuwa_tacet  # noqa: PLC0415
@@ -253,9 +225,7 @@ def _okww_readable_fields(tacet_idx, forgery_idx) -> dict:
 
 
 def _okww(out: dict) -> None:
-    from ark_relay.core.config import master_config_dir  # noqa: PLC0415 - avoid an import cycle
-
-    d = master_config_dir(_automas_dir(), "DailyTask.json")
+    d = master_config_dir(_env_path("ARK_AUTOMAS_DIR"), "DailyTask.json")
     if d is None:
         out["OK-WW(母本)"] = "找不到母本目录（ARK_AUTOMAS_DIR 没设或结构变了）"
         return
@@ -266,8 +236,10 @@ def _okww(out: dict) -> None:
             continue
         try:
             doc = json.loads(p.read_text(encoding="utf-8"))
-        except Exception as exc:  # noqa: BLE001
+        except (OSError, ValueError) as exc:
             ok[f[:-5]] = f"读不了: {exc}"
+            log.debug("鸣潮母本 %s 读不了（%s: %s）", f, type(exc).__name__, exc)
+            log.warning("鸣潮母本读不了", exc_info=True)
             continue
         if f == "DailyTask.json" and isinstance(doc, dict):
             doc = {
@@ -290,8 +262,7 @@ _SYNCHRONIZE = 0x00100000
 
 def _relay_state() -> str:
     """RUNNING / STOPPED / ?. The packaged relay (scheduled task \\ArkRelay\\main) is
-    running exactly while its mutex exists; without it, the old Windows service ark-relay
-    is asked, for a machine not switched over yet or rolled back to it."""
+    running exactly while its mutex exists."""
     import pywintypes  # noqa: PLC0415 - Windows only
     import win32api  # noqa: PLC0415
     import win32event  # noqa: PLC0415
@@ -304,43 +275,37 @@ def _relay_state() -> str:
             return "RUNNING"
         if exc.winerror != 2:        # anything but "no such mutex" says nothing
             return "?"
-    q = subprocess.run(["sc", "query", "ark-relay"], capture_output=True,
-                       text=True, errors="replace", timeout=15)
-    if "RUNNING" in q.stdout:
-        return "RUNNING"
-    # STOPPED, or no such service (1060): either way nothing is running the relay.
-    return "STOPPED" if "STOPPED" in q.stdout or q.returncode == 1060 else "?"
+    return "STOPPED"
 
 
 def _runtime(out: dict) -> None:
-    """采集当前运行态快照（中继服务状态 + 业务进程存活表 + 一次性不刷体力开关）。"""
-    try:
-        out["ark-relay"] = _relay_state()
-    except Exception:  # noqa: BLE001
-        out["ark-relay"] = "?"
-    try:
-        # 共享 config.py 里定义的忙碌进程列表，底层走 Win32 原生 winproc.any_running（零 tasklist 子进程）。
-        from ark_relay.core.config import BUSY_PROCS, ORCHESTRATOR_PROC  # noqa: PLC0415
-        names = (ORCHESTRATOR_PROC,) + BUSY_PROCS
-        state, matched = winproc.any_running(names)
-        if state is winproc.ProcState.UNKNOWN:
-            raise RuntimeError("winproc.any_running returned UNKNOWN")
-        progs = {n[:-4] if n.endswith(".exe") else n: n in matched for n in names}
-        # OK-WW 以 pythonw.exe 运行，继续通过带缓存的命令行查询确认（读不到保守按存活算）。
-        py = _okww_python_cached()
-        if py is None:
-            out["OK-WW python"] = "没查"
-        progs["ok-ww"] = progs.get("ok-ww", False) or bool(py)
-        out["程序"] = progs
-    except Exception:  # noqa: BLE001
-        pass
+    """采集当前运行态快照（中继服务状态 + 业务进程存活表 + 一次性不刷体力开关）。
+    进程表读不出来时整段抛给 read()，由它记进 _运行时错误 并告警。"""
     # A hand-set one-shot switch with no display anywhere is a switch that gets
     # forgotten. This one stops all stamina spending, so forgetting it means
     # waveplates sit at the cap overflowing while every other surface says farming
     # is happening.
-    from ark_relay.core.config import no_stamina_farm  # noqa: PLC0415
+    from ark_relay.core.config import BUSY_PROCS, ORCHESTRATOR_PROC, no_stamina_farm  # noqa: PLC0415
     if no_stamina_farm():
         out["⚠️ 不刷体力"] = "开着（一次性开关，关掉它才恢复）"
+    try:
+        out["ark-relay"] = _relay_state()
+    except Exception as exc:  # noqa: BLE001 - pywin32 missing or broken: the rest still reads
+        out["ark-relay"] = "?"
+        log.debug("查不了中继自己在不在跑（%s: %s）", type(exc).__name__, exc)
+        log.warning("查不了中继自己在不在跑", exc_info=True)
+    # 共享 config.py 里定义的忙碌进程列表，底层走 Win32 原生 winproc.any_running（零 tasklist 子进程）。
+    names = (ORCHESTRATOR_PROC,) + BUSY_PROCS
+    state, matched = winproc.any_running(names)
+    if state is winproc.ProcState.UNKNOWN:
+        raise RuntimeError("看不出游戏机上有哪些程序在跑（winproc.any_running 没答上）")
+    progs = {n[:-4] if n.endswith(".exe") else n: n in matched for n in names}
+    # OK-WW 以 pythonw.exe 运行，继续通过带缓存的命令行查询确认（读不到保守按存活算）。
+    py = _okww_python_cached()
+    if py is None:
+        out["OK-WW python"] = "没查"
+    progs["ok-ww"] = progs.get("ok-ww", False) or bool(py)
+    out["程序"] = progs
 
 
 def read_runtime() -> dict:
@@ -356,7 +321,7 @@ def read_runtime() -> dict:
 
 
 def read(only: "tuple[str, ...] | None" = None) -> dict:
-    """Read one full snapshot (config-check.py); `only` limits it to the sections
+    """Read one full snapshot (the self-check); `only` limits it to the sections
     with those error labels. A section that fails records an error; the rest is unaffected.
     """
     out: dict = {}

@@ -68,9 +68,19 @@ if [ -f "$ARK_PC_LIB" ]; then
   ark_powercut_guard 1 "wingui.sh" || exit $?
 fi
 
-HOST="${ARK_HOST:?请先 export ARK_HOST=<游戏机 Tailscale IP>}"
+# 游戏机地址只从 lib/host_env.sh 取（唯一出处）；找不到就大声报错退出，不猜地址
+ARK_HOST_ENV_LIB="$(dirname "${BASH_SOURCE[0]}")/lib/host_env.sh"
+if [ ! -f "$ARK_HOST_ENV_LIB" ]; then
+  echo "wingui.sh: 找不到 ${ARK_HOST_ENV_LIB}（游戏机地址的唯一出处），不知道该连哪台机器" >&2
+  exit 1
+fi
+# shellcheck source=lib/host_env.sh
+. "$ARK_HOST_ENV_LIB"
+HOST="$ARK_GAME_HOST"
 USER_AT="Administrator@${HOST}"
 PWSH='C:\Program Files\PowerShell\7\pwsh.exe'
+# 中继自己的 Python：只读查它的状态库 state.db（刷声骸在不在跑），见下面 FARM_READ_PY
+RELAY_PY_WIN='C:\Program Files\ArkRelay\runtime\python\python.exe'
 REMOTE_PS='C:/ProgramData/ark-gui.ps1'
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -450,6 +460,19 @@ if grep -q '__[A-Z_]*__' "$TMP/ark-gui.ps1"; then
   echo "✋ wingui.sh 自己的毛病：远端脚本里还有没替换的占位符" >&2; exit 2
 fi
 
+# 在游戏机上由中继自己的 Python 跑（经 stdin 送过去）：只读打开状态库 state.db（中继唯一的
+# 状态真源），把 queues.echo_farm 按 {"queues": {"echo_farm": ...}} 打出来给下面的 FARM_PY。
+# 库不在、读不出都非零退出、不打东西，FARM_PY 拿到空串就按「状态读不出」拒绝。
+FARM_READ_PY='
+import json, pathlib, sqlite3, sys
+db = pathlib.Path(r"C:\ProgramData\ark-relay\state\state.db")
+if not db.is_file():
+    sys.exit(3)
+con = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=5)
+row = con.execute("SELECT value FROM kv WHERE section=? AND key=?", ("queues", "echo_farm")).fetchone()
+print(json.dumps({"queues": {"echo_farm": json.loads(row[0])} if row else {}}))
+'
+
 # 刷声骸在跑时读出来的样子：一段说明，含停和续刷的原样命令；没在刷就什么也不打；
 # 状态读不出就退出 1。
 FARM_PY='
@@ -491,13 +514,15 @@ case "$ACTION" in
     shift
     LAUNCH_ARG="${*:-wuwa}"
     ARK_SG_LIB="$(dirname "${BASH_SOURCE[0]}")/lib/shutdown-guard.sh"
-    if [ -f "$ARK_SG_LIB" ]; then
-      # shellcheck source=lib/shutdown-guard.sh
-      . "$ARK_SG_LIB"
-      _sg_rc=0
-      ark_sg_preflight launch "wingui launch" "" "" "" "$LAUNCH_ARG" || _sg_rc=$?
-      { [ "$_sg_rc" = 0 ] || [ "$_sg_rc" = 10 ]; } || exit 5
+    if [ ! -f "$ARK_SG_LIB" ]; then
+      echo "wingui: 找不到 ${ARK_SG_LIB}（关机守卫），不启动任何程序" >&2
+      exit 5
     fi
+    # shellcheck source=lib/shutdown-guard.sh
+    . "$ARK_SG_LIB"
+    _sg_rc=0
+    ark_sg_preflight launch "wingui launch" "" "" "" "$LAUNCH_ARG" || _sg_rc=$?
+    { [ "$_sg_rc" = 0 ] || [ "$_sg_rc" = 10 ]; } || exit 5
     CMD="launch ${LAUNCH_ARG}" ;;   # wuwa 或完整 exe 路径
   key)  CMD="${ARG:?用法: wingui.sh key <esc|esc2|enter|space|shift|tab|f1-f12|单个字母或数字>}" ;;
   focus) CMD="focus" ;;
@@ -530,9 +555,10 @@ esac
 # 刷声骸在跑时，除了只读的 shot 一律不动画面（见文件头）。状态读不出也不动：宁可让人
 # 看一眼再加开关，也不能在不知道的时候跟 OK-WW 抢键鼠。
 if [ "$ACTION" != shot ] && [ "${ARK_GUI_DURING_FARM:-}" != 1 ]; then
-  STATE=$(ssh -o ConnectTimeout=20 "$USER_AT" 'type C:\ProgramData\ark-relay\state\state.json' 2>/dev/null | tr -d '\r') || STATE=""
+  # 远端命令行只有包住 Python 路径的那 2 个双引号（cmd.exe /c 多于 2 个会剥引号拆路径）
+  STATE=$(printf '%s' "$FARM_READ_PY" | ssh -o ConnectTimeout=20 "$USER_AT" "\"$RELAY_PY_WIN\" -X utf8 -" 2>/dev/null | tr -d '\r') || STATE=""
   if ! FARM=$(printf '%s' "$STATE" | "$MAC_PY" -c "$FARM_PY"); then
-    echo "✋ 读不到游戏机上中继的状态（C:\\ProgramData\\ark-relay\\state\\state.json），不知道刷声骸在不在跑，没有动画面。" >&2
+    echo "✋ 读不到游戏机上中继的状态库（C:\\ProgramData\\ark-relay\\state\\state.db），不知道刷声骸在不在跑，没有动画面。" >&2
     echo "   确认没在刷（或者就是要边刷边动）再加 ARK_GUI_DURING_FARM=1 重跑。" >&2
     exit 7
   fi
@@ -551,11 +577,19 @@ scp -q -o ConnectTimeout=20 "$TMP/proc.txt" "${USER_AT}:C:/ProgramData/ark-gui-p
 
 # -WindowStyle Hidden 很重要：不加的话 pwsh 的黑控制台会**盖在游戏上**，
 # 截出来的图中间一大块黑，而且它自己抢了前台。2026-08-26 第一版就这样。
-ssh -o ConnectTimeout=20 "$USER_AT" \
+# 上一次的 ark-gui.txt / ark-gui.png 必须先确认删掉了，任务也必须真的建起来、跑起来，才说 STARTED；
+# 原来一串单 & 无条件往下走：删不掉旧文件或建任务失败时，下面立刻读到上一次的结果和旧截图并回 0。
+START_OUT=$(ssh -o ConnectTimeout=20 "$USER_AT" \
   "schtasks /delete /tn ark-gui /f >nul 2>&1 & \
-   schtasks /create /tn ark-gui /tr \"\\\"${PWSH}\\\" -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\\ProgramData\\ark-gui.ps1\" /sc once /st 00:00 /ru Administrator /rl highest /it /f >nul 2>&1 & \
-   del C:\\ProgramData\\ark-gui.png C:\\ProgramData\\ark-gui.txt >nul 2>&1 & \
-   schtasks /run /tn ark-gui >nul 2>&1 & echo STARTED" >/dev/null 2>&1
+   del /f /q C:\\ProgramData\\ark-gui.png C:\\ProgramData\\ark-gui.txt >nul 2>&1 & \
+   if exist C:\\ProgramData\\ark-gui.txt (echo STALE) else if exist C:\\ProgramData\\ark-gui.png (echo STALE) else \
+   (schtasks /create /tn ark-gui /tr \"\\\"${PWSH}\\\" -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\\ProgramData\\ark-gui.ps1\" /sc once /st 00:00 /ru Administrator /rl highest /it /f >nul 2>&1 \
+     && schtasks /run /tn ark-gui >nul 2>&1 && echo STARTED)" 2>&1 | tr -d '\r') || true
+case "$START_OUT" in
+  *STARTED*) ;;
+  *STALE*) echo "✋ 上一次的 ark-gui.txt / ark-gui.png 删不掉，这次的结果会和旧的混在一起，不跑。" >&2; exit 3 ;;
+  *) echo "✋ 计划任务 ark-gui 没建起来或没跑起来（机器不可达也是这样）：${START_OUT:-没有任何回应}" >&2; exit 3 ;;
+esac
 
 # 等结果文件出现。计划任务是异步的，schtasks /run 一返回不代表跑完了。
 #

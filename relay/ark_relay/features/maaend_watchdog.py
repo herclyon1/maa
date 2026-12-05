@@ -29,7 +29,7 @@ from ark_relay.core.config import SERVER_TZ
 
 log = logging.getLogger("ark.maaend_watchdog")
 
-SCRIPT = "MaaEnd"                  # the script's name in AUTO-MAS's task_info
+SCRIPT = "MaaEnd"                  # the script's name in AUTO-MAS's runtime snapshot (task.scripts)
 RUNNING = "运行"
 MAAEND_EXE = "maaend.exe"
 GO_SERVICE = "go-service.exe"

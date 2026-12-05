@@ -15,7 +15,6 @@ import logging
 import os
 import re
 import threading
-import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -24,7 +23,7 @@ from ark_relay.features import maaend_watchdog
 
 log = logging.getLogger("ark.maa_start_watchdog")
 
-SCRIPT = "MAA"                     # AUTO-MAS task_info 里的脚本名
+SCRIPT = "MAA"                     # AUTO-MAS 运行快照（task.scripts）里的脚本名
 RUNNING = "运行"
 MAA_EXE = "maa.exe"
 STARTUP_LIMIT_SECONDS = 5 * 60     # 普通开游戏无进展容忍上限（5 分钟）
@@ -141,7 +140,10 @@ def _automas_hot_update_seen(automas_dir: Path | str | None, since: datetime, un
             size = fh.seek(0, os.SEEK_END)
             fh.seek(max(0, size - _APP_LOG_TAIL_BYTES))
             raw = fh.read()
+    except FileNotFoundError:
+        return False
     except OSError:
+        log.warning("读取 AUTO-MAS app.log 检查热更新信号失败（%s）", app_log, exc_info=True)
         return False
     text = raw.decode("utf-8", "replace")
     lo = since.replace(tzinfo=None) - timedelta(seconds=HOT_UPDATE_LOOKBACK_SECONDS)
@@ -180,6 +182,8 @@ class Watchdog:
         self._head = b""
         self._rest = b""
         self._handled: set = set()
+        self._io_err_warned = False
+        self._read_err_warned = False
 
     def _sample_emulator_io(self, s: Start, now: datetime) -> bool:
         """信号③：单令牌漏桶 + 拍距缩放流式差分 I/O 追踪器，判断模拟器是否在真下载热更新。
@@ -196,7 +200,12 @@ class Watchdog:
         try:
             io_state, cur = self.emu_io()
         except Exception:  # noqa: BLE001 - I/O 采样异常不得阻断看门狗
+            if not self._io_err_warned:
+                self._io_err_warned = True
+                log.debug("明日方舟开游戏看门狗：采样模拟器 I/O 失败，本拍按无热更新 I/O 处理", exc_info=True)
+                log.warning("明日方舟开游戏看门狗：采样模拟器读写流量失败，本拍按无热更新读写处理", exc_info=True)
             return False
+        self._io_err_warned = False
         if io_state is not winproc.ProcState.ALIVE:
             return False
         cap = s.log_progress + timedelta(seconds=MAX_IO_ONLY_GRACE_SECONDS)
@@ -293,8 +302,15 @@ class Watchdog:
                     self._offset, self._rest = 0, b""
                 fh.seek(self._offset)
                 data = fh.read()
-        except OSError:
+        except FileNotFoundError:
             return
+        except OSError:
+            if not self._read_err_warned:
+                self._read_err_warned = True
+                log.debug("读取 MAA asst.log 失败，明日方舟开游戏看门狗暂时失明（%s）", self.path, exc_info=True)
+                log.warning("读取 MAA 日志失败，明日方舟开游戏看门狗暂时失明", exc_info=True)
+            return
+        self._read_err_warned = False
         self._head = head
         if not data:
             return
@@ -316,7 +332,10 @@ class Watchdog:
                     return
                 fh.seek(offset)
                 data = fh.read(BACKLOG_BYTES)
+        except FileNotFoundError:
+            return
         except OSError:
+            log.warning("补读轮转后的 %s 失败", bak, exc_info=True)
             return
         lines = (self._rest + data).split(b"\n")
         for line in lines:
@@ -408,7 +427,8 @@ def mark_restart(state_dir, script: str, now: datetime) -> None:
 
 
 def start(cfg, notifier) -> bool:
-    """启动明日方舟开游戏三信号看门狗线程（仅 Windows 且已配 MAA 目录时启动）。"""
+    """启动明日方舟开游戏三信号看门狗线程（仅 Windows 且已配 MAA 目录时启动；事件驱动目录监听）。"""
+    from ark_relay.core import watch  # noqa: PLC0415
     if not config.IS_WINDOWS:
         return False
     if not cfg.maa_dir:
@@ -420,10 +440,31 @@ def start(cfg, notifier) -> bool:
         state_dir=cfg.state_dir,
         automas_dir=getattr(cfg, "automas_dir", None),
     )
+    debug = Path(cfg.maa_dir) / "debug"
+    wake = threading.Event()
+    stop_ev = threading.Event()
+    watching = watch.start(debug, wake) if debug.is_dir() else False
+    if debug.is_dir() and not watching:
+        log.debug("挂不上 MAA debug 目录变更通知（%s），明日方舟开游戏看门狗退回定时巡检", debug)
+        log.warning("挂不上 MAA 日志目录变更通知，明日方舟开游戏看门狗退回定时巡检")
 
     def run() -> None:
-        while True:
-            time.sleep(CHECK_EVERY_SECONDS)
+        nonlocal watching
+        try:
+            dog.tick()
+        except Exception:
+            log.exception("明日方舟开游戏看门狗首次巡检失败，继续")
+        while not stop_ev.is_set():
+            if not watching and debug.is_dir():
+                watching = watch.start(debug, wake)
+                if watching:
+                    log.info("明日方舟开游戏看门狗已补挂 MAA debug 目录变更通知")
+            # 空闲期有目录变更通知时纯事件阻塞等待；进入开游戏流程后按 CHECK_EVERY_SECONDS 采样 I/O 与超时
+            wait_s = CHECK_EVERY_SECONDS if (dog.start is not None or not watching) else None
+            if wake.wait(timeout=wait_s):
+                wake.clear()
+                if stop_ev.wait(timeout=0.5):
+                    break
             try:
                 dog.tick()
             except Exception:
@@ -431,5 +472,7 @@ def start(cfg, notifier) -> bool:
 
     threading.Thread(target=run, name="maa-start-watch", daemon=True).start()
     log.info("已挂上明日方舟开游戏看门狗：结合日志节点推进、热更新信号与模拟器读写量，"
-             "%d 分钟无进展且无热更新读写才结束 MAA 让 AUTO-MAS 重开", STARTUP_LIMIT_SECONDS // 60)
+             "%d 分钟无进展且无热更新读写才结束 MAA 让 AUTO-MAS 重开%s",
+             STARTUP_LIMIT_SECONDS // 60,
+             "" if watching else f"（未挂上目录变更通知，暂按 {CHECK_EVERY_SECONDS:.0f} 秒巡检）")
     return True

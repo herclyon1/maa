@@ -26,19 +26,27 @@ _EVT_NS = "{http://schemas.microsoft.com/win/2004/08/events/event}"
 
 
 _SETTLE_STEP = 0.5
+_REAL_TIME = time
 
 
-def _going_down_soon(seconds: "float | None" = None) -> bool:
+def _going_down_soon(seconds: "float | None" = None, stop: "threading.Event | None" = None) -> bool:
     """True when the relay ITSELF has issued the machine power-off, now or within `seconds`."""
     from ark_relay.features import errwatch  # noqa: PLC0415
     if seconds is None:
         seconds = GOING_DOWN_SETTLE_SECONDS
     deadline = time.monotonic() + seconds
     while not errwatch.relay_shutdown_issued():
+        if stop is not None and stop.is_set():
+            return False
         left = deadline - time.monotonic()
         if left <= 0:
             return False
-        time.sleep(min(_SETTLE_STEP, left))
+        step = min(_SETTLE_STEP, left)
+        if stop is not None and time is _REAL_TIME:
+            if stop.wait(timeout=step):
+                return False
+        else:
+            time.sleep(step)
     return True
 
 
@@ -66,6 +74,7 @@ def shutdown_requested(xmls: "list[str]") -> "dict | None":
         try:
             ev = ET.fromstring(x)
         except ET.ParseError:
+            log.warning("解析系统关机事件日志内容失败，已跳过一条损坏记录", exc_info=True)
             continue
         eid = (ev.findtext(f"{_EVT_NS}System/{_EVT_NS}EventID") or "").strip()
         if eid in ("1075", "6005"):
@@ -102,11 +111,16 @@ def farm_poweroff_planned(asked: "dict | None", base=None) -> "dict | None":
     from ark_relay.core.config import PROGRAMDATA  # noqa: PLC0415
     if not asked or "shutdown.exe" not in str(asked.get("process") or "").lower() or asked.get("at") is None:
         return None
+    mark_path = Path(base or PROGRAMDATA) / FARM_POWEROFF_MARK
     try:
-        mark = json.loads((Path(base or PROGRAMDATA) / FARM_POWEROFF_MARK).read_text(encoding="utf-8"))
+        mark = json.loads(mark_path.read_text(encoding="utf-8"))
         at = float(mark.get("at") or 0)
         by, outcome = str(mark.get("by") or ""), str(mark.get("outcome") or "")
+    except FileNotFoundError:
+        return None
     except (OSError, ValueError, TypeError, AttributeError):
+        log.debug("读取刷声骸计划关机标记文件失败：%s", mark_path.name)
+        log.warning("读取刷声骸计划关机记录失败，不按计划关机处理", exc_info=True)
         return None
     lead = asked["at"].timestamp() - at
     if by not in FARM_POWEROFF_SCRIPTS or not outcome or outcome == "failed" \
@@ -223,21 +237,16 @@ class _SnapshotSource:
         return out
 
     def _wait_interval(self) -> "str | None":
-        """按轮询间隔等待：外层停机立刻返回 'stop'，本轮取消返回 'cancelled'，到期返回 None。"""
+        """等待外层停机、本轮取消或间隔到期（使用事件等待而非紧轮询）。"""
         if self._outer_stop.is_set():
             return "stop"
         if self._cancelled.is_set():
             return "cancelled"
-        # 分段等待（上限 0.2s）：既保证外层停机零延迟唤醒，也保证并发调用单轮 cancel() 能及时退出当前轮次。
-        deadline = time.monotonic() + self._interval
-        while True:
-            left = deadline - time.monotonic()
-            if left <= 0:
-                return None
-            if self._outer_stop.wait(min(left, 0.2)):
-                return "stop"
-            if self._cancelled.is_set():
-                return "cancelled"
+        if self._outer_stop.wait(self._interval):
+            return "stop"
+        if self._cancelled.is_set():
+            return "cancelled"
+        return None
 
     def wait(self):
         """阻塞等待直到：① 外层停机 -> 'stop'；② 本轮取消/快照失败 -> ('done', ...)；③ 发现新目标进程 -> 'event'。"""
@@ -259,6 +268,108 @@ class _SnapshotSource:
     def cancel(self) -> None:
         """仅置位本轮订阅取消事件，绝不置位外层 outer_stop（幂等、无 COM 句柄、永不抛异常）。"""
         self._cancelled.set()
+
+
+def _event_watch_dirs() -> "list[str]":
+    """收集事件驱动进程监听关注的真实运行目录（AUTO-MAS debug/ 与 OK-WW logs/）。"""
+    from pathlib import Path  # noqa: PLC0415
+    from ark_relay.core import config  # noqa: PLC0415
+    dirs: list[str] = []
+    try:
+        cfg = config.Config()
+    except Exception:  # noqa: BLE001
+        return dirs
+    for base, sub in ((getattr(cfg, "automas_dir", None), "debug"),
+                      (getattr(cfg, "okww_dir", None), "logs")):
+        if not base:
+            continue
+        cand = Path(base) / sub
+        if cand.is_dir():
+            dirs.append(str(cand))
+        elif Path(base).is_dir():
+            dirs.append(str(base))
+    return list(dict.fromkeys(dirs))
+
+
+class _EventProcessSource:
+    """事件驱动的纯 Win32 进程监听源（零 2 秒全机轮询、零 WMI COM）：
+
+    通过原生目录变更通知（`watch.start` 监听 AUTO-MAS/OK-WW 日志目录）与运行中目标进程的 Win32
+    `SYNCHRONIZE` 退出句柄唤醒，仅在收到内核事件时做 1 次 `winproc.snapshot()` 差量核对。
+    """
+
+    def __init__(
+        self,
+        outer_stop: threading.Event,
+        watch_dirs: "list[str]",
+        *,
+        snapshot_fn=None,
+        targets: "tuple[str, ...]" = WATCH_TARGETS,
+    ) -> None:
+        from pathlib import Path  # noqa: PLC0415
+        from ark_relay.core import watch as dir_watch  # noqa: PLC0415
+
+        self._outer_stop = outer_stop
+        self._local_stop = threading.Event()
+        self._wake = threading.Event()
+        self._snapshot_fn = snapshot_fn or winproc.snapshot
+        self._targets = {t.lower() for t in targets if t}
+        state, rows = self._snapshot_fn()
+        if state is winproc.ProcState.UNKNOWN:
+            raise RuntimeError("程序列表不可读（UNKNOWN）")
+        self._seen = self._extract(rows)
+        self._watch_dirs = list(watch_dirs)
+        self._watchers_started = 0
+        for d in self._watch_dirs:
+            try:
+                if dir_watch.start(Path(d), self._wake, stop_event=self._local_stop):
+                    self._watchers_started += 1
+            except Exception:  # noqa: BLE001
+                log.debug("启动进程事件目录监听失败：%s", d)
+                log.warning("启动程序变动目录通知失败", exc_info=True)
+        if not self._watchers_started:
+            raise RuntimeError("没有可用的程序变动目录观察器")
+
+    def _extract(self, rows: "list[winproc.ProcInfo]") -> "set[tuple[int, str, float]]":
+        out: set[tuple[int, str, float]] = set()
+        for p in rows:
+            low = (p.name or "").lower()
+            if not self._targets or low in self._targets:
+                out.add((int(p.pid), low, float(p.create_time)))
+        return out
+
+    def wait(self):
+        while True:
+            if self._outer_stop.is_set():
+                return "stop"
+            if self._local_stop.is_set():
+                return "done", ("本轮程序启动通知已取消", "event process source cancelled")
+            self._wake.wait()
+            self._wake.clear()
+            if self._outer_stop.is_set():
+                return "stop"
+            if self._local_stop.is_set():
+                return "done", ("本轮程序启动通知已取消", "event process source cancelled")
+            state, rows = self._snapshot_fn()
+            if state is winproc.ProcState.UNKNOWN:
+                return "done", ("读取系统程序列表失败", "winproc.snapshot returned ProcState.UNKNOWN")
+            cur = self._extract(rows)
+            added = cur - self._seen
+            self._seen = cur
+            if added:
+                return "event"
+
+    def cancel(self) -> None:
+        self._local_stop.set()
+        self._wake.set()
+        try:
+            from ark_relay.core import watch as dir_watch  # noqa: PLC0415
+            dir_watch.stop(self._local_stop, timeout=1.0)
+        except Exception:  # noqa: BLE001
+            log.debug("停止进程事件目录监听时清理失败", exc_info=True)
+
+
+_DEFAULT_SNAPSHOT_SOURCE = _SnapshotSource
 
 
 # 沿用 ark.service 日志名，与主循环和既有日志查询口径保持一致。
@@ -297,7 +408,8 @@ class _ProcessWatch:
         self.ended = threading.Event()
         self.delay = 5.0
         self.down_since = None     # 当前掉线周期的单调时钟起点；正常监听时为 None
-        self.alarmed = False       # 本轮掉线是否已推送过长时故障告警或归因于关机
+        self.alarmed = False       # 本轮掉线是否已推送过长时 ERROR 群告警或归因于关机
+        self._warned_first = False  # 本轮掉线是否已在首次失败时直推 WARNING 群告警
         self.sub = None            # 当前活跃监听信息：{"at", "events", "last"}
         # 当前掉线周期尚未结案的故障上下文：{"why", "detail", "live", "t0", "diag"}
         self.fault = None
@@ -338,7 +450,18 @@ class _ProcessWatch:
                 self._busy = False
         if failure is None or self._stop.is_set():
             return False
-        time.sleep(self._failed(failure))
+        wait_s = self._failed(failure)
+        sec = max(0.0, float(wait_s))
+        if sec > 0.0:
+            if time is _REAL_TIME:
+                if self._stop.wait(timeout=sec):
+                    return False
+            else:
+                time.sleep(sec)
+                if self._stop.is_set():
+                    return False
+        elif self._stop.is_set():
+            return False
         self.delay = min(self.delay * 2, 60.0)
         return True
 
@@ -349,9 +472,9 @@ class _ProcessWatch:
             down = time.monotonic() - self.down_since
             fault = self.fault
             if fault is not None and (fault["diag"] or released):
-                # 期间已报过群的恢复属事后闭环，改记 info（不重复刷群、不进日报）；
-                # 未报过群的真实断连恢复必须保持 warning 直推企微群暴露故障。
-                if self.alarmed:
+                # 期间已报过群（首次 WARNING 或长时 ERROR）的恢复属事后闭环，改记 info（不重复刷群、不进日报）；
+                # 仅当关机取消释放后尚未报过群时，在恢复时发 warning 暴露原因。
+                if self.alarmed or self._warned_first:
                     self.log.info("系统的程序启动通知%s %.0f 秒（%s），已经自己%s订上（期间报过群）\n%s",
                                   "断过" if fault["live"] else "订不上的情况持续了", down, fault["why"],
                                   "重新" if fault["live"] else "", fault["diag"])
@@ -362,7 +485,7 @@ class _ProcessWatch:
             else:
                 self.log.info("系统的程序启动通知已重新订上（断了 %.0f 秒），不再每 %d 秒查一次 AUTO-MAS",
                               down, AUTOMAS_CHECK_SECONDS)
-        self.down_since, self.alarmed, self.delay, self.fault = None, False, 5.0, None
+        self.down_since, self.alarmed, self._warned_first, self.delay, self.fault = None, False, False, 5.0, None
         self.alive["ok"] = True
 
     def stopping(self) -> None:
@@ -454,7 +577,7 @@ class _ProcessWatch:
             return self.delay
         if first:
             self.fault = {"why": why, "detail": detail, "live": live, "t0": t0, "diag": ""}
-        if _going_down_soon():
+        if _going_down_soon(stop=self._stop):
             self.alarmed = True
             self.fault["held"] = True
             self.log.info("%s，系统的程序启动通知此时断开，按关机处理，不算故障\n%s",
@@ -469,40 +592,64 @@ class _ProcessWatch:
                            (t0 - self.down_since) / 60, why, AUTOMAS_CHECK_SECONDS, diag)
             return left
         self.fault["diag"] = diag
-        minutes = OUTAGE_ALARM_SECONDS // 60
+        # 首次故障即打 WARNING 直推群告警（遵守 D210 禁 600 秒压告警），不抢占 alarmed（保留 600 秒 ERROR 与停机 ERROR 升级）
+        self._warned_first = True
         if live:
-            self.log.info("系统的程序启动通知断了（%s），先改为每 %d 秒查一次 AUTO-MAS 在不在，"
-                          "%s重新订阅；订回来了报到群里（断开的原因还没查清），%d 分钟还没订回来也报到群里\n%s",
-                          why, AUTOMAS_CHECK_SECONDS, when, minutes, diag)
+            self.log.warning("系统的程序启动通知断了（%s），先改为每 %d 秒查一次 AUTO-MAS 在不在，"
+                             "%s重新订阅\n%s",
+                             why, AUTOMAS_CHECK_SECONDS, when, diag)
         else:
-            self.log.info("系统的程序启动通知订不上（%s），先改为每 %d 秒查一次 AUTO-MAS 在不在，"
-                          "%s再试；订上了报到群里（订不上的原因还没查清），%d 分钟还没订上也报到群里\n%s",
-                          why, AUTOMAS_CHECK_SECONDS, when, minutes, diag)
+            self.log.warning("系统的程序启动通知订不上（%s），先改为每 %d 秒查一次 AUTO-MAS 在不在，"
+                             "%s再试\n%s",
+                             why, AUTOMAS_CHECK_SECONDS, when, diag)
         return left
 
 
 def _start_process_watch(evt, alive: dict, log, *, snapshot_fn=None,
                          interval: float = POLL_INTERVAL_SECONDS) -> bool:
-    """启动基于 winproc.snapshot() 差量对比的纯 Win32/psutil 进程监听线程（零 WMI / 零 COM）。
+    """启动纯 Win32 进程监听线程（生产 Windows 优先事件驱动 `_EventProcessSource`，零 WMI / 零 COM）。
 
-    启动前同步做一次快照探活：若连初始进程表都读不到（UNKNOWN）直接返回 False，
+    启动前同步做一次快照探活：若连初始进程表都读不到（UNKNOWN）直接告警并返回 False，
     让主循环立刻走 AUTOMAS_CHECK_SECONDS 兜底巡检，不假装监听已建立。
     """
+    from ark_relay.core import config  # noqa: PLC0415
     snap = snapshot_fn or winproc.snapshot
     try:
         state, _rows = snap()
     except Exception:  # noqa: BLE001 - 启动探活失败走降级
+        log.warning("启动程序运行通知时读取初始程序列表失败，改走保底巡检", exc_info=True)
         return False
     if state is winproc.ProcState.UNKNOWN:
+        log.warning("启动程序运行通知时程序列表不可读，改走保底巡检")
         return False
 
-    # 外层整线程停机事件：仅在 stopping() 时通过 wake 置位；单轮 _SnapshotSource.cancel() 绝不触碰它，
-    # 防止遇到 1 次瞬态 UNKNOWN 后误置位停机事件导致重连假恢复并永久退出监听线程。
+    # 外层整线程停机事件：仅在 stopping() 时通过 _wake_stop 置位并同步取消当前活跃源（零桥接线程、零轮询）。
     outer_stop = threading.Event()
+    active_src: list = [None]
+    use_event_src = (
+        config.IS_WINDOWS
+        and snapshot_fn is None
+        and _SnapshotSource is _DEFAULT_SNAPSHOT_SOURCE
+    )
+    watch_dirs = _event_watch_dirs() if use_event_src else []
+
+    def _make_source():
+        src = (_EventProcessSource(outer_stop, watch_dirs, snapshot_fn=snap)
+               if (use_event_src and watch_dirs)
+               else _SnapshotSource(outer_stop, snapshot_fn=snap, interval=interval))
+        active_src[0] = src
+        return src
+
+    def _wake_stop() -> None:
+        outer_stop.set()
+        src = active_src[0]
+        if src is not None:
+            src.cancel()
+
     watch = _ProcessWatch(
         evt, alive, log,
-        lambda: _SnapshotSource(outer_stop, snapshot_fn=snap, interval=interval),
-        wake=outer_stop.set,
+        _make_source,
+        wake=_wake_stop,
     )
     alive["watch"] = watch      # automas_keeper.stopping() 通过这里取消监听并回收线程
 
@@ -519,9 +666,10 @@ def _start_process_watch(evt, alive: dict, log, *, snapshot_fn=None,
 _PENDING_EXT_TTL_S = 2 * 3600.0
 
 
-def _make_evt_callback(q):
+def _make_evt_callback(q, log_obj=None):
     """Build an EvtSubscribe callback capturing only the SimpleQueue (no reference cycle)."""
     import win32evtlog  # noqa: PLC0415
+    lg = log_obj or logging.getLogger("ark.procwatch")
 
     def _cb(action, _ctx, event) -> None:
         if action != win32evtlog.EvtSubscribeActionDeliver:
@@ -529,6 +677,7 @@ def _make_evt_callback(q):
         try:
             xml = win32evtlog.EvtRender(event, win32evtlog.EvtRenderEventXml)
         except Exception:  # noqa: BLE001 - pywintypes.error is not an OSError
+            lg.warning("读取系统关机事件日志内容失败，这次外部关机通知未读出", exc_info=True)
             return
         if xml:
             q.put(("xml", str(xml)))
@@ -555,7 +704,7 @@ class ShutdownGuardWatch:
         if subscribe:
             try:
                 import win32evtlog  # noqa: PLC0415
-                cb = _make_evt_callback(self._q)
+                cb = _make_evt_callback(self._q, self._log)
                 self._sub = win32evtlog.EvtSubscribe(
                     "System",
                     win32evtlog.EvtSubscribeToFutureEvents,
@@ -579,7 +728,7 @@ class ShutdownGuardWatch:
                 if hasattr(sub, "Close"):
                     sub.Close()
             except Exception:  # noqa: BLE001 - closing Win32 handle on teardown
-                pass
+                self._log.debug("关闭外部关机事件订阅句柄失败", exc_info=True)
         self._q.put(None)
         t = self._thread
         if t is not None and t.is_alive() and t is not threading.current_thread():
@@ -604,6 +753,7 @@ class ShutdownGuardWatch:
         try:
             ev = ET.fromstring(xml)
         except ET.ParseError:
+            self._log.warning("解析外部关机事件内容失败，已忽略损坏事件", exc_info=True)
             return
         eid = (ev.findtext(f"{_EVT_NS}System/{_EVT_NS}EventID") or "").strip()
         if eid == "1075":
@@ -634,7 +784,9 @@ class ShutdownGuardWatch:
             str(asked.get("comment") or ""),
         )
         self._log.info("故障留机期间收到外部 1074，尝试取消关机（rc=%s，%s）", rc, asked.get("process"))
-        self._notifier.send(texts.ALARM_SHUTDOWN_ABORTED, body, alert=True)
+        errs = self._notifier.send(texts.ALARM_SHUTDOWN_ABORTED, body, alert=True)
+        if errs:
+            self._log.error("故障留机取消外部关机通知推送失败：%s", "；".join(str(e) for e in errs))
 
     def _handle_alarm_hold(self) -> None:
         from ark_relay.core import texts  # noqa: PLC0415
@@ -660,7 +812,9 @@ class ShutdownGuardWatch:
             str(asked.get("comment") or ""),
         )
         self._log.info("挂起故障留机锁后尝试取消先前外部 1074（rc=%s，%s）", rc, asked.get("process"))
-        self._notifier.send(texts.ALARM_SHUTDOWN_ABORTED, body, alert=True)
+        errs = self._notifier.send(texts.ALARM_SHUTDOWN_ABORTED, body, alert=True)
+        if errs:
+            self._log.error("补发故障留机取消外部关机通知推送失败：%s", "；".join(str(e) for e in errs))
 
 
 def start_shutdown_guard(cfg, eng, notifier, log_obj=None) -> "ShutdownGuardWatch | None":

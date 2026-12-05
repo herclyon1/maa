@@ -35,44 +35,55 @@ def _load_script(name: str, rel_path: str):
     return mod
 
 
-def _part_wal_concurrency_and_migration():
-    """① SQLite WAL PRAGMA 实证 ＋ 12 线程高并发读写零 WinError 32/零丢失 ＋ 旧 state.json 平滑迁移与备份。"""
+
+def _mas_config(mas: Path, queues, scripts) -> None:
+    """AUTO-MAS v5.10's own settings under <mas>/config, as it keeps them (mastercfg): queues.yaml
+    and scripts.yaml, each an {order, data} collection (json.dumps writes them: JSON is YAML 1.2).
+    queues: [(uid, name, "HH:MM", script uid, extra queue Info)], one time and one item each;
+    scripts: [(uid, name, path)], each a MaaConfig with one user named ark."""
+    def coll(rows):
+        return {"order": [{"uid": u, "type": t} for u, t, _ in rows], "data": {u: it for u, _, it in rows}}
+    qdoc = coll([(uid, "QueueConfig", {
+        "Info": {"Name": name, "TimeEnabled": True, **extra},
+        "TimeSet": coll([("t1", "TimeSetConfig", {"Info": {"Enabled": True, "Time": hhmm}})]),
+        "QueueItem": coll([("i1", "QueueItemConfig", {"Info": {"ScriptId": sid}})]),
+    }) for uid, name, hhmm, sid, extra in queues])
+    sdoc = coll([(uid, "MaaConfig", {
+        "Info": {"Name": name, "Path": path},
+        "users": coll([("u1", "MaaUserConfig", {"Info": {"Name": "ark"}})]),
+    }) for uid, name, path in scripts])
+    (mas / "config" / "queues.yaml").write_text(json.dumps(qdoc, ensure_ascii=False), encoding="utf-8")
+    (mas / "config" / "scripts.yaml").write_text(json.dumps(sdoc, ensure_ascii=False), encoding="utf-8")
+
+def _part_wal_single_source():
+    """① state.db 是唯一状态真源：WAL PRAGMA 实证 ＋ 12 线程高并发读写零丢失 ＋ 不再写/读/迁任何 state.json 与备份 ＋ 清死 .tmp。"""
     from ark_relay.core import statestore
     from ark_relay.core.statestore import StateStore
 
-    print("[1. 旧 state.json 首次启动自动平滑迁入 state.db，保留原备份不丢旧数据]")
-    d_mig = tmpdir("wal-mig-")
-    legacy_payload = {
-        "marks": {"report:2026-11-28": "2026-11-28T22:00:00", "alerted:2026-11-28": ["k1", "k2"]},
-        "modes": {"debug_until": "2026-11-29 08:30", "skip_next_shutdown": True},
-        "weekly": {"garden": {"done_week": "2026-W48"}, "boss": {"index": 2, "name": "角", "done_week": "2026-W48"}},
-        "versions": {"code": "20261128010000", "okww": "v3.9.1"},
-        "updates": {"preupdate": {"day": "2026-11-28", "at": "2026-11-28T08:46:00+08:00", "clean": True}},
-        "queues": {"phone_seen": ["m1", "m2"], "inbox_version": "42"},
-    }
-    raw_orig = json.dumps(legacy_payload, ensure_ascii=False, indent=2)
-    (d_mig / statestore.FILE).write_text(raw_orig, encoding="utf-8")
+    print("[1. 全新目录：写入只落 state.db（WAL），不导出 state.json、不留任何 .bak]")
+    d_new = tmpdir("wal-single-")
+    st = StateStore(d_new)
+    st.set("versions", "code", "20261205000000")
+    st.update("queues", "phone_seen", lambda cur: [*(cur or []), "m1"])
+    st.atomic("modes", lambda sec: sec.__setitem__("debug_until", "2026-12-06 08:30"))
+    st.pop("modes", "debug_until")
+    check("目录里只有 state.db（WAL 副文件除外），没有 state.json 和任何备份",
+          sorted(p.name for p in d_new.iterdir() if not p.name.endswith(("-wal", "-shm"))), ["state.db"])
+    for gone in ("FILE", "JSON_BACKUP_FILE", "MIRROR_REV_KEY", "LEGACY", "LEGACY_GLOB", "_read_legacy",
+                 "_serialize_mirror_json", "_merge_rollback_state", "_bump_mirror_rev", "_read_mirror_baseline"):
+        check(f"statestore.{gone} 已删", hasattr(statestore, gone), False)
+    for gone in ("_migrate_json_if_needed", "_reconcile_mirror_json", "_mirror_json_best_effort",
+                 "_save_mirror_baseline", "_load_readonly_json", "_sweep_legacy", "_flush", "_writable"):
+        check(f"StateStore.{gone} 已删", hasattr(StateStore, gone), False)
 
-    st = StateStore(d_mig)
-    check("自动生成了 state.db", (d_mig / statestore.DB_FILE).is_file(), True)
-    bak = d_mig / statestore.JSON_BACKUP_FILE
-    check("保留了迁移前原 state.json 备份且逐字节一致", bak.is_file() and bak.read_text(encoding="utf-8") == raw_orig, True)
-    for sec, kv in legacy_payload.items():
-        check(f"迁移后 {sec} 分区完整一致", st.section(sec), kv)
-
-    # 验证真实 SQLite WAL PRAGMA 与 meta 迁移记录
-    conn = sqlite3.connect(str(d_mig / statestore.DB_FILE))
+    conn = sqlite3.connect(str(d_new / statestore.DB_FILE))
     try:
         jmode = conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
-        meta_rows = dict(conn.execute("SELECT k, v FROM meta").fetchall())
+        tables = sorted(r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'"))
     finally:
         conn.close()
-    check("state.db 持久化 journal_mode 为 wal", jmode, "wal")
-    check("meta 记录了 migrated_from_json 与 schema_version",
-          ("migrated_from_json" in meta_rows, meta_rows.get("schema_version")), (True, "1"))
-
-    # 校验 _open_conn 的运行时 PRAGMA（WAL + busy_timeout=5000 + synchronous=FULL(2)）
-    c2 = statestore._open_conn(d_mig / statestore.DB_FILE, init=False)
+    check("state.db 持久化 journal_mode 为 wal，新库只有 kv 一张表", (jmode, tables), ("wal", ["kv"]))
+    c2 = statestore._open_conn(d_new / statestore.DB_FILE, init=False)
     try:
         jm = c2.execute("PRAGMA journal_mode").fetchone()[0].lower()
         bt = c2.execute("PRAGMA busy_timeout").fetchone()[0]
@@ -81,21 +92,15 @@ def _part_wal_concurrency_and_migration():
         c2.close()
     check("运行时 PRAGMA 锁定 journal_mode=wal / busy_timeout=5000 / synchronous=FULL(2)",
           (jm, bt, sy), ("wal", 5000, 2))
+    statestore._LAST_GOOD.pop(str(d_new / statestore.DB_FILE), None)
+    check("换一个实例读回：versions.code、phone_seen 在，debug_until 已删",
+          (StateStore(d_new).get("versions", "code"), StateStore(d_new).get("queues", "phone_seen"),
+           StateStore(d_new).get("modes", "debug_until")),
+          ("20261205000000", ["m1"], None))
 
-    print("\n[2. 12 线程高并发混合读写（含模拟杀软锁 state.json 触发 WinError 32）：零异常、零丢键]")
+    print("\n[2. 12 线程高并发混合读写：零异常、零丢键]")
     d_conc = tmpdir("wal-conc-")
     StateStore(d_conc).set("marks", "alerted:2026-11-28", [])
-
-    real_atomic_write = statestore.atomic_write_text
-
-    def av_locked_json(path, text):
-        # 模拟 Windows 杀软随机锁住兼容快照 state.json（WinError 32），验证主库 WAL 写盘完全不受影响
-        if Path(path).name == statestore.FILE:
-            exc = PermissionError(13, "The process cannot access the file because it is being used")
-            exc.winerror = 32
-            raise exc
-        return real_atomic_write(path, text)
-
     errors: list[str] = []
     n_threads = 12
     n_iters = 25
@@ -116,17 +121,12 @@ def _part_wal_concurrency_and_migration():
         except Exception as exc:  # noqa: BLE001
             errors.append(f"T{tid}: {type(exc).__name__}: {exc}")
 
-    statestore.atomic_write_text = av_locked_json
-    try:
-        threads = [threading.Thread(target=worker, args=(tid,)) for tid in range(n_threads)]
-        for th in threads:
-            th.start()
-        for th in threads:
-            th.join(timeout=30)
-    finally:
-        statestore.atomic_write_text = real_atomic_write
-
-    check("12 线程并发 + state.json WinError 32 锁干扰下零异常", errors, [])
+    threads = [threading.Thread(target=worker, args=(tid,)) for tid in range(n_threads)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=30)
+    check("12 线程并发零异常", errors, [])
     final_store = StateStore(d_conc)
     marks_got = final_store.get("marks", "alerted:2026-11-28") or []
     check("alerted 列表精确保存全部 300 次更新（零覆盖丢失）", len(marks_got), n_threads * n_iters)
@@ -136,69 +136,74 @@ def _part_wal_concurrency_and_migration():
     seen_list = final_store.get("queues", "phone_seen") or []
     expected_seen = n_threads * len([i for i in range(n_iters) if i % 7 == 0])
     check("并发 atomic 写入的 phone_seen 零丢失", len(seen_list), expected_seen)
+    check("并发写完目录里仍然没有 state.json", (d_conc / "state.json").exists(), False)
 
-    print("\n[3. D-31 回退旧版再升级：较新 state.json 安全合并迁入 state.db（保留备份，并集去重记号，自写快照不误重迁）]")
-    d_rb = tmpdir("wal-rollback-")
-    s_rb = StateStore(d_rb)
-    s_rb.set("queues", "phone_seen", ["m1", "m2"])
-    s_rb.set("marks", "alerted:2026-11-28", ["k-db-only", "k-shared"])
-    s_rb.set("modes", "debug_until", "2026-11-29 08:30")
-    s_rb.set("versions", "code", "20261129010000")
-    # 模拟正常重启（state.json 是本版刚导出的镜像，即使 mtime 略晚也不应触发重迁）
-    json_p = d_rb / statestore.FILE
-    db_p = d_rb / statestore.DB_FILE
-    future_ts = time.time() + 10.0
-    os.utime(json_p, (future_ts, future_ts))
-    statestore._SWEPT.discard(str(d_rb))
-    _ = StateStore(d_rb)
-    check("本版自写兼容快照 mtime 较新时不触发误重迁（0 份 reimport 备份）",
-          list(d_rb.glob("*.pre-reimport-*.bak")), [])
-    # 模拟回退到旧版中继：旧版修改 state.json（新增 m3 / k-rollback，撤掉 debug_until，写入新版本）
-    rb_payload = json.loads(json_p.read_text(encoding="utf-8"))
-    rb_payload["queues"]["phone_seen"] = ["m1", "m3"]
-    rb_payload["marks"]["alerted:2026-11-28"] = ["k-shared", "k-rollback"]
-    rb_payload["modes"].pop("debug_until", None)
-    rb_payload["versions"]["code"] = "20261128090000"
-    json_p.write_text(json.dumps(rb_payload, ensure_ascii=False, indent=1), encoding="utf-8")
-    rb_ts = max(db_p.stat().st_mtime, time.time()) + 20.0
-    os.utime(json_p, (rb_ts, rb_ts))
-    statestore._SWEPT.discard(str(d_rb))
-    statestore._LAST_GOOD.pop(str(db_p), None)
-    s_up = StateStore(d_rb)
-    check("回退再升级：phone_seen 取并集保留双边消息不丢失不重放",
-          s_up.get("queues", "phone_seen"), ["m1", "m2", "m3"])
-    check("回退再升级：alerted:* 取并集保留双边告警记号",
-          s_up.get("marks", "alerted:2026-11-28"), ["k-db-only", "k-shared", "k-rollback"])
-    check("回退再升级：采纳旧版期间的删除与更新（debug_until 已撤、versions.code 更新）",
-          (s_up.get("modes", "debug_until"), s_up.get("versions", "code")),
-          (None, "20261128090000"))
-    check("回退再升级：同时留存 state.db 与 state.json 重迁备份",
-          (bool(list(d_rb.glob("state.db.pre-reimport-*.bak"))),
-           bool(list(d_rb.glob("state.json.reimport-*.bak")))),
-          (True, True))
+    print("\n[3. 目录里留着的旧 state.json、旧散文件、旧备份：不读、不迁、不改名、不覆盖 state.db]")
+    d_old = tmpdir("wal-old-files-")
+    StateStore(d_old).set("versions", "code", "db-truth")
+    old_files = {
+        "state.json": json.dumps({"versions": {"code": "json-stale"}, "modes": {"skip_next_shutdown": True}}),
+        "state.json.pre-wal.bak": "{}",
+        "code-version.txt": "legacy-file",
+        "skip-next-shutdown.flag": "",
+        "report-2026-11-28.sent": "",
+    }
+    for name, text in old_files.items():
+        (d_old / name).write_text(text, encoding="utf-8")
+    statestore._SWEPT.discard(str(d_old))
+    statestore._LAST_GOOD.pop(str(d_old / statestore.DB_FILE), None)
+    s_old = StateStore(d_old)
+    check("主库的值不被旧文件改：versions.code 仍是 db-truth，skip_next_shutdown 没被旧文件带进来",
+          (s_old.get("versions", "code"), s_old.get("modes", "skip_next_shutdown"),
+           s_old.get("marks", "report:2026-11-28")),
+          ("db-truth", None, None))
+    s_old.set("modes", "debug_until", "2026-12-06 08:30")
+    check("旧文件原样留着、一个都没被改名成 .migrated、也没多出 .bak",
+          sorted(p.name for p in d_old.iterdir() if not p.name.endswith(("-wal", "-shm"))),
+          sorted([*old_files, "state.db"]))
+    check("旧 state.json 内容没被写入覆盖",
+          (d_old / "state.json").read_text(encoding="utf-8"), old_files["state.json"])
+    d_json_only = tmpdir("wal-json-only-")
+    (d_json_only / "state.json").write_text(json.dumps({"versions": {"code": "json-only"}}), encoding="utf-8")
+    s_jo = StateStore(d_json_only)
+    check("只有旧 state.json、没有 state.db：按空表读（不迁入），写入时只建 state.db",
+          (s_jo.get("versions", "code"), (d_json_only / statestore.DB_FILE).exists()), (None, False))
 
-    print("\n[4. StateStore(read_only=True)：供 smoke.py 纯只读巡检，零建库、零迁移、零改盘]")
-    d_ro_json = tmpdir("ro-json-")
-    (d_ro_json / statestore.FILE).write_text(json.dumps(legacy_payload, ensure_ascii=False), encoding="utf-8")
-    (d_ro_json / "state.json.stray.tmp").write_text("old", encoding="utf-8")
-    os.utime(d_ro_json / "state.json.stray.tmp", (1_700_000_000, 1_700_000_000))
-    before_files = sorted(p.name for p in d_ro_json.iterdir())
-    s_ro = StateStore(d_ro_json, read_only=True)
-    check("read_only=True 可读全部 6 分区旧 state.json",
-          (s_ro.section("weekly"), s_ro.get("versions", "code")),
-          (legacy_payload["weekly"], "20261128010000"))
-    check("read_only=True 零写盘（不建 state.db、不建 .bak、不清残留文件）",
-          sorted(p.name for p in d_ro_json.iterdir()), before_files)
+    print("\n[4. 进程启动时清掉状态目录里没写完的死 .tmp（真机见过 state.json.*.tmp、errwatch-queue.json.*.tmp）]")
+    d_tmp = tmpdir("wal-stray-tmp-")
+    old_ts = time.time() - statestore.STRAY_TMP_AGE_S - 60
+    stale = ["state.json.k2j3h4.tmp", "errwatch-queue.json.a1b2c3.tmp", "test-windows.json.tmp", "state.db.x9.tmp"]
+    for name in stale:
+        (d_tmp / name).write_text("half", encoding="utf-8")
+        os.utime(d_tmp / name, (old_ts, old_ts))
+    (d_tmp / "errwatch-queue.json.live.tmp").write_text("being written", encoding="utf-8")
+    (d_tmp / "errwatch-queue.json").write_text("[]", encoding="utf-8")
+    sub = d_tmp / "evidence"
+    sub.mkdir()
+    (sub / "keep.tmp").write_text("not ours", encoding="utf-8")
+    os.utime(sub / "keep.tmp", (old_ts, old_ts))
+    statestore._SWEPT.discard(str(d_tmp))
+    StateStore(d_tmp, read_only=True).get("versions", "code")
+    check("只读打开不清（零写盘）", all((d_tmp / n).exists() for n in stale), True)
+    StateStore(d_tmp)
+    check("读写打开：超过 STRAY_TMP_AGE_S 的死 .tmp 全清，刚写的那份和正式文件、子目录都不动",
+          (sorted(p.name for p in d_tmp.iterdir()), (sub / "keep.tmp").exists()),
+          (["errwatch-queue.json", "errwatch-queue.json.live.tmp", "evidence"], True))
+
+    print("\n[5. StateStore(read_only=True)：纯只读巡检，零建库、零改盘、拒写]")
+    d_ro_empty = tmpdir("ro-empty-")
+    s_ro_empty = StateStore(d_ro_empty, read_only=True)
+    check("没有 state.db 时只读打开得到空的 6 段且不建库",
+          ({sec: s_ro_empty.section(sec) for sec in statestore.SECTIONS}, sorted(d_ro_empty.iterdir())),
+          ({sec: {} for sec in statestore.SECTIONS}, []))
     ro_refused = False
     try:
-        s_ro.set("versions", "code", "999")
+        s_ro_empty.set("versions", "code", "999")
     except PermissionError:
         ro_refused = True
     check("read_only=True 拒绝写操作", ro_refused, True)
-    # 同样验证已迁移到 state.db 的目录用 read_only=True 纯只读打开成功且拒写
-    s_ro_db = StateStore(d_rb, read_only=True)
-    check("read_only=True 纯只读打开 state.db 正常读出全部段",
-          s_ro_db.get("queues", "phone_seen"), ["m1", "m2", "m3"])
+    check("read_only=True 读出已有 state.db 的全部段",
+          StateStore(d_conc, read_only=True).get("queues", "phone_seen"), seen_list)
 
 
 def _part_fail_closed_corruption():
@@ -440,31 +445,9 @@ def _part_shutdown_fsm_16_priority_truth_table():
         (mas / "config").mkdir(parents=True)
         sd = base / "state"
         sd.mkdir()
-        (mas / "config" / "QueueConfig.json").write_text(json.dumps({
-            "instances": [{"uid": "q_am"}, {"uid": "q_pm"}],
-            "q_am": {
-                "Info": {"Name": "早班", "TimeEnabled": True, "AfterAccomplish": "NoAction"},
-                "SubConfigsInfo": {
-                    "TimeSet": {"t1": {"Info": {"Enabled": True, "Time": "09:00"}}},
-                    "QueueItem": {"i1": {"Info": {"ScriptId": "s1"}}},
-                },
-            },
-            "q_pm": {
-                "Info": {"Name": "晚班", "TimeEnabled": True, "AfterAccomplish": "NoAction"},
-                "SubConfigsInfo": {
-                    "TimeSet": {"t1": {"Info": {"Enabled": True, "Time": "21:30"}}},
-                    "QueueItem": {"i1": {"Info": {"ScriptId": "s1"}}},
-                },
-            },
-        }), encoding="utf-8")
-        (mas / "config" / "ScriptConfig.json").write_text(json.dumps({
-            "instances": [{"uid": "s1"}],
-            "s1": {
-                "Info": {"Name": "MAA", "Path": r"D:\MAA"},
-                "type": "MaaConfig",
-                "SubConfigsInfo": {"UserData": {"u1": {"Info": {"Name": "ark"}}}},
-            },
-        }), encoding="utf-8")
+        _mas_config(mas, [("q_am", "早班", "09:00", "s1", {"AfterAccomplish": "NoAction"}),
+                          ("q_pm", "晚班", "21:30", "s1", {"AfterAccomplish": "NoAction"})],
+                    (("s1", "MAA", r"D:\MAA"),))
         st = State(sd)
         if evening_done:
             lp = st.ledger_path("2026-11-28")
@@ -697,17 +680,8 @@ def _part_runwatch_liveness_and_hardcap():
     mas = base / "AUTO-MAS"
     (mas / "config").mkdir(parents=True)
     (mas / "debug").mkdir()
-    (mas / "config" / "QueueConfig.json").write_text(json.dumps({
-        "instances": [{"uid": "q_am", "type": "QueueConfig"}],
-        "q_am": {
-            "Info": {"Name": "早班", "TimeEnabled": True},
-            "SubConfigsInfo": {
-                "TimeSet": {"0": {"Info": {"Enabled": True, "Time": "09:00"}}},
-                "QueueItem": {"0": {"Info": {"ScriptId": "s1"}}},
-            },
-        },
-    }), encoding="utf-8")
-    (mas / "config" / "ScriptConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
+    _mas_config(mas, [("q_am", "早班", "09:00", "s1", {})],
+                ())
     (mas / "debug" / "app.log").write_text("", encoding="utf-8")
 
     def mk_eng():
@@ -731,7 +705,7 @@ def _part_runwatch_liveness_and_hardcap():
     live_snap = {"tasks": [{
         "taskId": "live-1", "mode": "AutoProxy", "queueId": "q_am",
         "log": "2026-11-28 10:43:10 正在打周本第 2 轮...",
-        "task_info": [{"name": "MAA", "status": "完成"}, {"name": "OK-WW", "status": "运行"}],
+        "task": {"scripts": {"order": [{"uid": "s0"}, {"uid": "s1"}], "data": {"s0": {"info": {"name": "MAA", "status": "完成"}}, "s1": {"info": {"name": "OK-WW", "status": "运行"}}}}},
     }]}
     with mock.patch.object(runwatch, "planned_minutes", lambda *a: (60, 7)):
         runwatch.check_overrun(e1, at(10, 45), live_snap)
@@ -742,7 +716,7 @@ def _part_runwatch_liveness_and_hardcap():
     stalled_snap = {"tasks": [{
         "taskId": "stall-1", "mode": "AutoProxy", "queueId": "q_am",
         "log": "2026-11-28 09:20:00 卡在加载界面...",
-        "task_info": [{"name": "MAA", "status": "完成"}, {"name": "OK-WW", "status": "运行"}],
+        "task": {"scripts": {"order": [{"uid": "s0"}, {"uid": "s1"}], "data": {"s0": {"info": {"name": "MAA", "status": "完成"}}, "s1": {"info": {"name": "OK-WW", "status": "运行"}}}}},
     }]}
     with mock.patch.object(runwatch, "planned_minutes", lambda *a: (220, 7)):
         runwatch.check_overrun(e2, at(9, 45), stalled_snap)
@@ -755,7 +729,7 @@ def _part_runwatch_liveness_and_hardcap():
     loop_snap = {"tasks": [{
         "taskId": "loop-1", "mode": "AutoProxy", "queueId": "q_am",
         "log": "2026-11-28 11:34:55 重试点击按钮中...",
-        "task_info": [{"name": "OK-WW", "status": "运行"}],
+        "task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "OK-WW", "status": "运行"}}}}},
     }]}
     with mock.patch.object(runwatch, "planned_minutes", lambda *a: (220, 7)):
         runwatch.check_overrun(e3, at(11, 35), loop_snap)
@@ -768,14 +742,14 @@ def _part_runwatch_liveness_and_hardcap():
     spam_snap = {"tasks": [{
         "taskId": "spam-1", "mode": "AutoProxy", "queueId": "q_am",
         "log": "2026-11-28 10:24:55 正在重试点击...",
-        "task_info": [{"name": "MAA", "status": "运行"}],
+        "task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "MAA", "status": "运行"}}}}},
     }]}
     with mock.patch.object(runwatch, "planned_minutes", lambda *a: (20, 7)):
         # 10:10 = 70m（deadline 50m + 20m < +30m 延展上限）：健康慢跑仍不误报
         runwatch.check_overrun(e4, at(10, 10), {"tasks": [{
             "taskId": "spam-1", "mode": "AutoProxy", "queueId": "q_am",
             "log": "2026-11-28 10:09:50 仍在正常打关...",
-            "task_info": [{"name": "MAA", "status": "运行"}],
+            "task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "MAA", "status": "运行"}}}}},
         }]})
         check("D-07 延展宽限内（70m < 80m）健康慢跑不误报", sent4, [])
         # 10:25 = 85m（超过 deadline 50m + 30m = 80m，仍低于 MAA 90m 硬上限）：立即告警
@@ -890,7 +864,7 @@ def _part_cross_year_iso_timestamps():
           (len(rc["at"]) == 11, rc["sent"], len(rc["at_iso"]) == 19 and rc["at_iso"][4] == "-", rc["sent_iso"]),
           (True, "12-31 23:59", True, "2026-12-31 23:59:58"))
 
-    # _skip_receipt 当日去重优先读 at_iso（区分跨年同月日），同时兼容旧无年份 at 行
+    # _skip_receipt 当日去重只认带年份的 at_iso（区分跨年同月日）；只有裸 MM-DD 的旧行不算今天（wave2 删裸日期旧格式）
     d_dedup = tmpdir("receipt-dedup-")
     now_bj = datetime.now(tz=SERVER_TZ)
     prev_year_iso = f"{now_bj.year - 1}-{now_bj:%m-%d} 08:00:00"
@@ -904,10 +878,10 @@ def _part_cross_year_iso_timestamps():
     modes._skip_receipt(d_dedup, "skip_today", False, "跨年同月日旧回执")
     modes._skip_receipt(d_dedup, "skip_today", False, "旧无年份当日回执")
     got_dedup = modes.receipts(d_dedup)
-    check("_skip_receipt 跨年同月日按 at_iso 不误去重、同年当日去重、兼容旧无年份行",
+    check("_skip_receipt 跨年同月日按 at_iso 不误去重、同年当日去重、无年份旧行不当今天",
           (sum(1 for r in got_dedup if r["text"] == "跨年同月日旧回执"),
            sum(1 for r in got_dedup if r["text"] == "旧无年份当日回执")),
-          (2, 1))
+          (2, 2))
 
     # selfcheck 兼容新带年份 ISO relay.log 与旧无年份行（且按年份隔离去年同月日）
     from ark_relay.features import selfcheck
@@ -992,7 +966,7 @@ def _part_prune_evidence_dir():
 
 
 def _part_d1_signoff_regressions():
-    """⑥ 独立验收回归锁死：read_only 零写盘/555目录、texts.plain 全零违规、D-31 回到S0、符号链接防误删、坏回执 _UNWRITTEN。"""
+    """⑥ 独立验收回归锁死：read_only 零写盘/555目录、texts.plain 全零违规、符号链接防误删、坏回执 _UNWRITTEN。"""
     from ark_relay import __main__ as cli_main
     from ark_relay.core import engine as engine_mod, statestore, texts
     from ark_relay.core.config import SERVER_TZ, Config
@@ -1003,7 +977,7 @@ def _part_d1_signoff_regressions():
     d_ro = tmpdir("ro-wal-clean-")
     StateStore(d_ro).set("versions", "code", "wal-ro-clean")
     before_names = sorted(p.name for p in d_ro.iterdir())
-    check("写完关闭后仅留 state.db 与 state.json（无残留副文件）", before_names, ["state.db", "state.json"])
+    check("写完关闭后仅留 state.db（无残留副文件、无 state.json）", before_names, ["state.db"])
 
     statestore._LAST_GOOD.pop(str(d_ro / statestore.DB_FILE), None)
     statestore._DB_INITIALIZED.discard(str(d_ro / statestore.DB_FILE))
@@ -1146,39 +1120,6 @@ def _part_d1_signoff_regressions():
           (second_lock is None, "编号 " in stderr_line, "pid" not in stderr_line.lower(), texts.plain(stderr_line)),
           (True, True, True, []))
 
-    print("\n[3. MEDIUM-1 (V2.7): D-31 回退旧版改回历史快照 S0 时精准检测并重迁，正常重启零误重迁]")
-    d_v27 = tmpdir("wal-rb-s0-")
-    s_v27 = StateStore(d_v27)
-    s_v27.set("versions", "code", "v2")
-    s_v27.set("queues", "phone_seen", ["m1"])
-    json_v27 = d_v27 / statestore.FILE
-    db_v27 = d_v27 / statestore.DB_FILE
-    s0_text = json_v27.read_text(encoding="utf-8")
-    # 升级态写入 S1（挂 skip_next_shutdown + 新 phone_seen + 新 alerted）
-    s_v27.set("modes", "skip_next_shutdown", True)
-    s_v27.set("queues", "phone_seen", ["m1", "m2"])
-    s_v27.set("marks", "alerted:2026-11-28", ["k-db-only"])
-    # 模拟回退 v1 并把状态改回 S0（mtime 更晚）
-    json_v27.write_text(s0_text, encoding="utf-8")
-    t_future = max(db_v27.stat().st_mtime, time.time()) + 20.0
-    os.utime(json_v27, (t_future, t_future))
-    statestore._SWEPT.discard(str(d_v27))
-    statestore._LAST_GOOD.pop(str(db_v27), None)
-    s_v27_re = StateStore(d_v27)
-    check("V2.7 回退改回 S0：skip_next_shutdown 准确清除，不再被历史哈希表掩盖",
-          s_v27_re.get("modes", "skip_next_shutdown"), None)
-    check("V2.7 回退改回 S0：phone_seen 与 alerted:* 仍并集保留不丢记号",
-          (s_v27_re.get("queues", "phone_seen"), s_v27_re.get("marks", "alerted:2026-11-28")),
-          (["m1", "m2"], ["k-db-only"]))
-    baks_after_rb = len(list(d_v27.glob("state.db.pre-reimport-*.bak")))
-    # 紧接着正常重启（哪怕 state.json mtime 略晚）绝不重复重迁
-    t_future2 = max(db_v27.stat().st_mtime, time.time()) + 30.0
-    os.utime(json_v27, (t_future2, t_future2))
-    statestore._SWEPT.discard(str(d_v27))
-    _ = StateStore(d_v27)
-    check("V2.7 重迁后正常重启不再新增重迁备份",
-          len(list(d_v27.glob("state.db.pre-reimport-*.bak"))), baks_after_rb)
-
     print("\n[4. MEDIUM-2 (V10.5): prune_evidence_dir 全程 lstat，外部大文件符号链接绝不撑爆配额误删本地证据]")
     if os.name != "nt":
         d_sym_base = tmpdir("ev-symlink-")
@@ -1272,24 +1213,8 @@ def _part_corrupt_db_engine_shutdown_lifecycle():
         (mas / "config").mkdir(parents=True)
         sd = base / "state"
         sd.mkdir()
-        (mas / "config" / "QueueConfig.json").write_text(json.dumps({
-            "instances": [{"uid": "q_am"}],
-            "q_am": {
-                "Info": {"Name": "早班", "TimeEnabled": True, "AfterAccomplish": "NoAction"},
-                "SubConfigsInfo": {
-                    "TimeSet": {"t1": {"Info": {"Enabled": True, "Time": "09:00"}}},
-                    "QueueItem": {"i1": {"Info": {"ScriptId": "s1"}}},
-                },
-            },
-        }), encoding="utf-8")
-        (mas / "config" / "ScriptConfig.json").write_text(json.dumps({
-            "instances": [{"uid": "s1"}],
-            "s1": {
-                "Info": {"Name": "MAA", "Path": r"D:\MAA"},
-                "type": "MaaConfig",
-                "SubConfigsInfo": {"UserData": {"u1": {"Info": {"Name": "ark"}}}},
-            },
-        }), encoding="utf-8")
+        _mas_config(mas, [("q_am", "早班", "09:00", "s1", {"AfterAccomplish": "NoAction"})],
+                    (("s1", "MAA", r"D:\MAA"),))
         st = State(sd)
         if morning_done:
             day_s = boot_at.strftime("%Y-%m-%d")
@@ -1450,11 +1375,10 @@ def _part_corrupt_db_engine_shutdown_lifecycle():
 
 
 def _part_kernel_lock_singleton_stress():
-    """⑧ OS 内核非阻塞文件锁单实例并发压力闸门（8 线程×10 轮死 PID 零竞态、永不 unlink、人话文案）＋ LOW-1 WAL 备份保真。"""
+    """⑧ OS 内核非阻塞文件锁单实例并发压力闸门（8 线程×10 轮死 PID 零竞态、永不 unlink、人话文案）。"""
     from ark_relay import __main__ as cli_main
-    from ark_relay.core import statestore, texts
+    from ark_relay.core import texts
     from ark_relay.core.config import Config
-    from ark_relay.core.statestore import StateStore
 
     print("[1. 预埋死 PID「99999999」＋ 8 线程 Barrier × 10 轮并发抢锁：每轮严格 1/8 胜出、relay.lock 绝不 unlink]")
     d_stress = tmpdir("singleton-kernel-stress-")
@@ -1581,164 +1505,8 @@ def _part_kernel_lock_singleton_stress():
            "from filelock import FileLock" in main_src, "def _parse_dotenv_text" in main_src),
           (False, False, False, True, True))
 
-    print("\n[3. LOW-1 回归：_reconcile_mirror_json 备份包含未 checkpoint 的 -wal 提交页]")
-    d_wal_src = tmpdir("reimport-wal-src-")
-    StateStore(d_wal_src).set("versions", "code", "base-v1")
-    d_wal_bak = tmpdir("reimport-wal-bak-")
-    live_conn = sqlite3.connect(str(d_wal_src / statestore.DB_FILE), isolation_level=None)
-    try:
-        live_conn.execute("PRAGMA journal_mode=WAL")
-        live_conn.execute("PRAGMA wal_autocheckpoint=0")
-        live_conn.execute("BEGIN IMMEDIATE")
-        live_conn.execute(
-            "INSERT OR REPLACE INTO kv(section, key, value, updated_at) "
-            "VALUES ('marks', 'alerted:2026-11-29', '[\"wal-only-alert\"]', '2026-11-29T00:00:00+08:00')"
-        )
-        live_conn.execute("COMMIT")
-        shutil.copyfile(d_wal_src / statestore.DB_FILE, d_wal_bak / statestore.DB_FILE)
-        shutil.copyfile(d_wal_src / (statestore.DB_FILE + "-wal"), d_wal_bak / (statestore.DB_FILE + "-wal"))
-        shutil.copyfile(d_wal_src / statestore.FILE, d_wal_bak / statestore.FILE)
-    finally:
-        live_conn.close()
-    # 写入一个比 state.db 更晚且内容不同的旧版 state.json 触发重迁
-    json_p = d_wal_bak / statestore.FILE
-    payload = json.loads(json_p.read_text(encoding="utf-8"))
-    payload["versions"]["code"] = "v1-rollback"
-    json_p.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
-    t_future = time.time() + 30.0
-    os.utime(json_p, (t_future, t_future))
-    statestore._SWEPT.discard(str(d_wal_bak))
-    statestore._LAST_GOOD.pop(str(d_wal_bak / statestore.DB_FILE), None)
-    s_merged = StateStore(d_wal_bak)
-    baks = sorted(d_wal_bak.glob("state.db.pre-reimport-*.bak"))
-    require("生成了 state.db.pre-reimport-*.bak 备份", bool(baks))
-    bak_conn = sqlite3.connect(str(baks[-1]))
-    try:
-        row = bak_conn.execute(
-            "SELECT value FROM kv WHERE section='marks' AND key='alerted:2026-11-29'"
-        ).fetchone()
-    finally:
-        bak_conn.close()
-    check("LOW-1：.pre-reimport-*.bak 独立包含原未 checkpoint 的 -wal 提交页",
-          (row[0] if row else None, s_merged.get("marks", "alerted:2026-11-29")),
-          ('["wal-only-alert"]', ["wal-only-alert"]))
-
-
-def _check_base_failsafe_and_dotenv(statestore, StateStore, _block_json, real_write) -> None:
-    """Finding #2（Claude N1/N2/N4b/N7）基线缺失/损坏/双故障/38bcf804 升级主库必胜 ＋ python-dotenv 回归。"""
-    def _reopen_fresh(d: Path) -> StateStore:
-        for cache in (statestore._DB_INITIALIZED, statestore._SWEPT):
-            cache.discard(str(d / statestore.DB_FILE))
-            cache.discard(str(d))
-        statestore._LAST_GOOD.pop(str(d / statestore.DB_FILE), None)
-        return StateStore(d)
-
-    def _with_av_lock(fn):
-        statestore.atomic_write_text = _block_json
-        try:
-            fn()
-        finally:
-            statestore.atomic_write_text = real_write
-
-    # N1: 基线两行缺失 + 杀软锁盘滞后镜像 → 主库 True 保留，0 备份，镜像与基线对齐
-    d_n1 = tmpdir("d31-n1-missing-base-")
-    s_n1 = StateStore(d_n1)
-    s_n1.set("modes", "skip_next_shutdown", False)
-    _with_av_lock(lambda: s_n1.set("modes", "skip_next_shutdown", True))
-    c_n1 = sqlite3.connect(str(d_n1 / statestore.DB_FILE))
-    try:
-        c_n1.execute("DELETE FROM meta WHERE k IN ('mirror_exported_json','mirror_exported_rev')")
-        c_n1.commit()
-    finally:
-        c_n1.close()
-    s_n1_re = _reopen_fresh(d_n1)
-    check("N1 基线缺失 + 滞后镜像：主库 True 必胜、0 .bak、镜像自动补齐为 True",
-          (s_n1_re.get("modes", "skip_next_shutdown", fresh=True),
-           list(d_n1.glob("state.db.pre-reimport-*.bak")),
-           json.loads((d_n1 / statestore.FILE).read_text(encoding="utf-8"))["modes"]["skip_next_shutdown"]),
-          (True, [], True))
-
-    # N2: 基线损坏为非法 JSON + 滞后镜像 → 主库 True 必胜，0 备份，基线自愈
-    d_n2 = tmpdir("d31-n2-corrupt-base-")
-    s_n2 = StateStore(d_n2)
-    s_n2.set("modes", "skip_next_shutdown", False)
-    _with_av_lock(lambda: s_n2.set("modes", "skip_next_shutdown", True))
-    c_n2 = sqlite3.connect(str(d_n2 / statestore.DB_FILE))
-    try:
-        c_n2.execute("UPDATE meta SET v = '{坏的基线' WHERE k = 'mirror_exported_json'")
-        c_n2.commit()
-    finally:
-        c_n2.close()
-    s_n2_re = _reopen_fresh(d_n2)
-    check("N2 基线损坏 + 滞后镜像：主库 True 必胜、0 .bak、镜像补齐为 True",
-          (s_n2_re.get("modes", "skip_next_shutdown", fresh=True),
-           list(d_n2.glob("state.db.pre-reimport-*.bak")),
-           json.loads((d_n2 / statestore.FILE).read_text(encoding="utf-8"))["modes"]["skip_next_shutdown"]),
-          (True, [], True))
-
-    # N4b (P2): 基线写入失败一次 + 下一次写遇杀软锁盘 → 主库 False 必胜，0 备份
-    d_n4b = tmpdir("d31-n4b-double-fault-")
-    s_n4b = StateStore(d_n4b)
-    s_n4b.set("modes", "skip_next_shutdown", False)
-    orig_save_base = StateStore._save_mirror_baseline
-    StateStore._save_mirror_baseline = lambda *a, **k: None
-    try:
-        s_n4b.set("modes", "skip_next_shutdown", True)
-    finally:
-        StateStore._save_mirror_baseline = orig_save_base
-    _with_av_lock(lambda: s_n4b.set("modes", "skip_next_shutdown", False))
-    s_n4b_re = _reopen_fresh(d_n4b)
-    check("N4b 基线写失败 + 下次杀软锁盘：主库 False 必胜、0 .bak、镜像补齐为 False",
-          (s_n4b_re.get("modes", "skip_next_shutdown", fresh=True),
-           list(d_n4b.glob("state.db.pre-reimport-*.bak")),
-           json.loads((d_n4b / statestore.FILE).read_text(encoding="utf-8"))["modes"]["skip_next_shutdown"]),
-          (False, [], False))
-
-    # N7: 模拟从 38bcf804（无 mirror_rev / 无基线）升级上来且升级前镜像被杀软锁住 → 主库 True 必胜并建立基线
-    d_n7 = tmpdir("d31-n7-upgrade-38bcf804-")
-    s_n7 = StateStore(d_n7)
-    s_n7.set("modes", "skip_next_shutdown", False)
-    s_n7.set("queues", "phone_seen", ["A"])
-    _with_av_lock(lambda: (s_n7.set("modes", "skip_next_shutdown", True),
-                           s_n7.set("queues", "phone_seen", ["A", "B-旧中继新收"])))
-    c_n7 = sqlite3.connect(str(d_n7 / statestore.DB_FILE))
-    try:
-        c_n7.execute("DELETE FROM meta WHERE k IN ('mirror_rev','mirror_exported_json','mirror_exported_rev')")
-        c_n7.commit()
-    finally:
-        c_n7.close()
-    jp_n7 = d_n7 / statestore.FILE
-    pl_n7 = json.loads(jp_n7.read_text(encoding="utf-8"))
-    pl_n7.pop(statestore.MIRROR_REV_KEY, None)
-    jp_n7.write_text(json.dumps(pl_n7, ensure_ascii=False, indent=1), encoding="utf-8")
-    s_n7_re = _reopen_fresh(d_n7)
-    check("N7 从 38bcf804 升级遇滞后镜像：主库 True 与 phone_seen 必胜、0 .bak 且补齐代次与镜像",
-          (s_n7_re.get("modes", "skip_next_shutdown", fresh=True),
-           s_n7_re.get("queues", "phone_seen", fresh=True),
-           list(d_n7.glob("state.db.pre-reimport-*.bak")),
-           json.loads(jp_n7.read_text(encoding="utf-8"))["modes"]["skip_next_shutdown"],
-           isinstance(json.loads(jp_n7.read_text(encoding="utf-8")).get(statestore.MIRROR_REV_KEY), int)),
-          (True, ["A", "B-旧中继新收"], [], True, True))
-
-    # Finding #4: 部分缺失或分区类型非字典的 BASE（{} / {"modes":5} / {"modes":{}}）一律判非法 → 主库必胜、0 .bak
-    for bad_base in ("{}", '{"modes": 5}', '{"modes": {}}'):
-        d_b = tmpdir("d31-bad-base-schema-")
-        s_b = StateStore(d_b)
-        s_b.set("modes", "skip_next_shutdown", False)
-        _with_av_lock(lambda _s=s_b: _s.set("modes", "skip_next_shutdown", True))
-        c_b = sqlite3.connect(str(d_b / statestore.DB_FILE))
-        try:
-            c_b.execute("UPDATE meta SET v = ? WHERE k = 'mirror_exported_json'", (bad_base,))
-            c_b.commit()
-        finally:
-            c_b.close()
-        s_b_re = _reopen_fresh(d_b)
-        check(f"坏基线 {bad_base} + 滞后镜像：主库 True 必胜、0 .bak、镜像补齐为 True",
-              (s_b_re.get("modes", "skip_next_shutdown", fresh=True),
-               list(d_b.glob("state.db.pre-reimport-*.bak")),
-               json.loads((d_b / statestore.FILE).read_text(encoding="utf-8"))["modes"]["skip_next_shutdown"]),
-              (True, [], True))
-
+def _check_dotenv() -> None:
+    """python-dotenv 回归：Windows 安全 .env 解析与四端同源一致。"""
     # Finding #5: Windows 安全 .env 解析（BOM、CRLF、原样反斜杠、首条生效、零 ${VAR} 展开、拒绝 export、未闭合引号不吞下行）
     import importlib.util
     import pkg_layout
@@ -1830,7 +1598,7 @@ def _check_base_failsafe_and_dotenv(statestore, StateStore, _block_json, real_wr
 
 
 def _part_claude_audit_regressions():
-    """⑨ Claude 独立审校全 4 项回归：健康/坏库 08:30 GO_CUT 补发对照、D-31 三方代次对账、原文人话零术语。"""
+    """⑨ Claude 独立审校回归：健康/坏库 08:30 GO_CUT 补发对照、旧对账符号已删、原文人话零术语。"""
     from ark_relay.core import engine as engine_mod, statestore, texts
     from ark_relay.core.config import SERVER_TZ, Config
     from ark_relay.core.ledger import State
@@ -1845,24 +1613,8 @@ def _part_claude_audit_regressions():
         (mas / "config").mkdir(parents=True)
         sd = base / "state"
         sd.mkdir()
-        (mas / "config" / "QueueConfig.json").write_text(json.dumps({
-            "instances": [{"uid": "qa"}],
-            "qa": {
-                "Info": {"Name": "早班", "TimeEnabled": True, "AfterAccomplish": "NoAction"},
-                "SubConfigsInfo": {
-                    "TimeSet": {"t": {"Info": {"Enabled": True, "Time": "09:00"}}},
-                    "QueueItem": {"i": {"Info": {"ScriptId": "s1"}}},
-                },
-            },
-        }), encoding="utf-8")
-        (mas / "config" / "ScriptConfig.json").write_text(json.dumps({
-            "instances": [{"uid": "s1"}],
-            "s1": {
-                "Info": {"Name": "MAA", "Path": r"D:\MAA"},
-                "type": "MaaConfig",
-                "SubConfigsInfo": {"UserData": {"u1": {"Info": {"Name": "ark"}}}},
-            },
-        }), encoding="utf-8")
+        _mas_config(mas, [("qa", "早班", "09:00", "s1", {"AfterAccomplish": "NoAction"})],
+                    (("s1", "MAA", r"D:\MAA"),))
         st = State(sd)
         if has_ledger:
             st.ledger_path("2026-11-29").write_text(json.dumps({
@@ -1975,153 +1727,12 @@ def _part_claude_audit_regressions():
                [texts.plain(m) for m, _ in g3_errs]),
               (True, 1, True, True, [[] for _ in g3_errs]))
 
-    print("\n[3. Finding #1 (R-3STRIKE 换实现): 彻底拔除 mtime/sha256 启发式，验证三方代次对账全部边界]")
+    print("\n[3. state.db 唯一真源：旧启发式、三方代次对账、回退重迁的符号全部删除 ＋ python-dotenv 回归]")
     for dead_sym in ("_reimport_newer_json_if_needed", "_last_mirror_hash", "_record_mirror_hash",
-                     "_db_latest_mtime_ns", "_text_sha256"):
-        check(f"旧启发式符号 {dead_sym} 已彻底删除", hasattr(statestore, dead_sym) or hasattr(StateStore, dead_sym), False)
-
-    # 3a. 模拟旧版 7e2766c7 回退改写（保留原 _db_mirror_rev！）且 mtime 倒拨 1 小时 / 完全相同纳秒 mtime
-    d_skew = tmpdir("d31-clock-skew-")
-    s_sk = StateStore(d_skew)
-    s_sk.set("queues", "phone_seen", ["A"])
-    s_sk.set("marks", "alerted:2026-11-29", ["k1"])
-    s_sk.set("modes", "skip_next_shutdown", False)
-    json_sk = d_skew / statestore.FILE
-    db_sk = d_skew / statestore.DB_FILE
-    s0_snap = json_sk.read_text(encoding="utf-8")
-    check("导出 state.json 携带正整数代次印章 _db_mirror_rev",
-          isinstance(json.loads(s0_snap).get(statestore.MIRROR_REV_KEY), int)
-          and json.loads(s0_snap)[statestore.MIRROR_REV_KEY] >= 3, True)
-
-    # 升级态写入 S1，并在另开读连接压住 checkpoint 的情况下写入未合并 WAL
-    s_sk.set("modes", "skip_next_shutdown", True)
-    s_sk.set("queues", "phone_seen", ["A", "B"])
-    s_sk.set("marks", "alerted:2026-11-29", ["k1", "k2"])
-    # 模拟 7e2766c7：读 state.json（保留 _db_mirror_rev！）并把状态改回 S0 + 新增 C / k3，同时把 mtime 倒拨 1 小时
-    legacy_edit = json.loads(json_sk.read_text(encoding="utf-8"))
-    old_rev_kept = legacy_edit[statestore.MIRROR_REV_KEY]
-    legacy_edit["modes"]["skip_next_shutdown"] = False
-    legacy_edit["queues"]["phone_seen"] = ["A", "C-旧版新收"]
-    legacy_edit["marks"]["alerted:2026-11-29"] = ["k1", "k3-旧版新报"]
-    json_sk.write_text(json.dumps(legacy_edit, ensure_ascii=False, indent=1), encoding="utf-8")
-    db_st = db_sk.stat()
-    # 时钟倒拨 1 小时（mtime 严格小于 state.db）
-    os.utime(json_sk, (db_st.st_atime - 3600, db_st.st_mtime - 3600))
-    statestore._SWEPT.discard(str(d_skew))
-    statestore._LAST_GOOD.pop(str(db_sk), None)
-    s_after_skew = StateStore(d_skew)
-    check("时钟倒拨 1 小时 ＋ 旧版保留 _db_mirror_rev：仍 100% 检出并安全合并",
-          (s_after_skew.get("modes", "skip_next_shutdown"),
-           s_after_skew.get("queues", "phone_seen"),
-           s_after_skew.get("marks", "alerted:2026-11-29")),
-          (False, ["A", "B", "C-旧版新收"], ["k1", "k2", "k3-旧版新报"]))
-    new_rev = json.loads(json_sk.read_text(encoding="utf-8")).get(statestore.MIRROR_REV_KEY)
-    check("重迁后代次印章 _db_mirror_rev 单调递增", isinstance(new_rev, int) and new_rev > old_rev_kept, True)
-
-    # 3b. 同纳秒 mtime 改回早期历史快照 S0 -> 同样 100% 检出
-    s_after_skew.set("modes", "skip_next_shutdown", True)
-    json_sk.write_text(s0_snap, encoding="utf-8")
-    db_st2 = db_sk.stat()
-    os.utime(json_sk, ns=(db_st2.st_atime_ns, db_st2.st_mtime_ns))
-    statestore._SWEPT.discard(str(d_skew))
-    statestore._LAST_GOOD.pop(str(db_sk), None)
-    s_after_same = StateStore(d_skew)
-    check("相同纳秒 mtime 改回早期历史快照 S0：仍 100% 检出并并集保留去重表",
-          (s_after_same.get("modes", "skip_next_shutdown"),
-           s_after_same.get("queues", "phone_seen"),
-           s_after_same.get("marks", "alerted:2026-11-29")),
-          (False, ["A", "B", "C-旧版新收"], ["k1", "k2", "k3-旧版新报"]))
-    bak_cnt = len(list(d_skew.glob("state.db.pre-reimport-*.bak")))
-    # 正常重启（无论 mtime 前移还是后移）均 0 新增备份
-    for delta in (0, 120, -120):
-        cur_mt = db_sk.stat().st_mtime
-        os.utime(json_sk, (cur_mt + delta, cur_mt + delta))
-        statestore._SWEPT.discard(str(d_skew))
-        _ = StateStore(d_skew)
-    check("重迁后连续 3 次正常重启（同/前/后 mtime）：0 新增 .bak",
-          len(list(d_skew.glob("state.db.pre-reimport-*.bak"))), bak_cnt)
-
-    # 3c. AV 锁住 state.json 导致导出滞后（JSON == BASE != DB）：重启绝不拿滞后快照覆盖主库！
-    d_stale = tmpdir("d31-stale-mirror-")
-    s_st = StateStore(d_stale)
-    s_st.set("versions", "code", "S0-exported")
-    real_write = statestore.atomic_write_text
-
-    def _block_json(path, text):
-        if Path(path).name == statestore.FILE:
-            exc = PermissionError(13, "av locked state.json")
-            exc.winerror = 32
-            raise exc
-        return real_write(path, text)
-
-    statestore.atomic_write_text = _block_json
-    try:
-        s_st.set("versions", "code", "S1-in-db-only")
-        s_st.set("modes", "skip_next_shutdown", True)
-    finally:
-        statestore.atomic_write_text = real_write
-    # 确认此时 state.json 停留在 S0，且故意把 state.json mtime 拨快 60 秒模拟时钟偏移
-    check("杀软锁盘后 state.json 确实停留在滞后态 S0",
-          json.loads((d_stale / statestore.FILE).read_text(encoding="utf-8"))["versions"]["code"], "S0-exported")
-    os.utime(d_stale / statestore.FILE, (time.time() + 60, time.time() + 60))
-    statestore._SWEPT.discard(str(d_stale))
-    statestore._LAST_GOOD.pop(str(d_stale / statestore.DB_FILE), None)
-    s_st2 = StateStore(d_stale)
-    check("滞后镜像重启（JSON==BASE）：绝不回滚覆盖主库 S1，0 份 .bak 且自动把 state.json 补齐为 S1",
-          (s_st2.get("versions", "code"),
-           s_st2.get("modes", "skip_next_shutdown"),
-           list(d_stale.glob("state.db.pre-reimport-*.bak")),
-           json.loads((d_stale / statestore.FILE).read_text(encoding="utf-8"))["versions"]["code"]),
-          ("S1-in-db-only", True, [], "S1-in-db-only"))
-
-    # 3d. 未 checkpoint 的 -wal 提交页在时钟倒拨回退重迁时经在线 conn.backup() 完整保全进独立 .bak
-    d_wal_sk = tmpdir("d31-wal-skew-")
-    s_ws = StateStore(d_wal_sk)
-    s_ws.set("modes", "skip_next_shutdown", False)
-    s_ws.set("queues", "phone_seen", ["A"])
-    ws_json = d_wal_sk / statestore.FILE
-    ws_db = d_wal_sk / statestore.DB_FILE
-    ws_s0 = ws_json.read_text(encoding="utf-8")
-    # 开一个只读事务压住 SQLite checkpoint，让 S1 提交留在 -wal 里
-    pin_conn = sqlite3.connect(str(ws_db), isolation_level=None)
-    try:
-        pin_conn.execute("BEGIN")
-        pin_conn.execute("SELECT COUNT(*) FROM kv").fetchone()
-        s_ws.set("modes", "skip_next_shutdown", True)
-        s_ws.set("queues", "phone_seen", ["A", "B-in-wal"])
-        wal_p = d_wal_sk / f"{statestore.DB_FILE}-wal"
-        check("压住 checkpoint 后 S1 提交页留在非空 -wal 文件中", wal_p.is_file() and wal_p.stat().st_size > 0, True)
-        # 模拟回退旧版写回 S0 + C 并把 mtime 倒拨 2 小时
-        rb_ws = json.loads(ws_s0)
-        rb_ws["queues"]["phone_seen"] = ["A", "C-rollback"]
-        ws_json.write_text(json.dumps(rb_ws, ensure_ascii=False, indent=1), encoding="utf-8")
-        os.utime(ws_json, (ws_db.stat().st_atime - 7200, ws_db.stat().st_mtime - 7200))
-    finally:
-        pin_conn.execute("ROLLBACK")
-        pin_conn.close()
-    statestore._SWEPT.discard(str(d_wal_sk))
-    statestore._LAST_GOOD.pop(str(ws_db), None)
-    s_ws_re = StateStore(d_wal_sk)
-    ws_baks = sorted(d_wal_sk.glob("state.db.pre-reimport-*.bak"))
-    require("时钟倒拨未合并 WAL 重迁产出独立 .pre-reimport-*.bak", bool(ws_baks))
-    # 单独复制 .bak 到干净空目录（确保零 -wal）验证其中完好保存着 S1
-    d_bak_iso = tmpdir("d31-bak-iso-")
-    iso_bak = d_bak_iso / "isolated.db"
-    shutil.copyfile(ws_baks[-1], iso_bak)
-    bc = sqlite3.connect(str(iso_bak))
-    try:
-        bak_kv = {(r[0], r[1]): json.loads(r[2]) for r in bc.execute("SELECT section, key, value FROM kv")}
-    finally:
-        bc.close()
-    check("孤立打开 .bak（零 -wal）读到 S1（skip_next_shutdown=True, B-in-wal），重迁后恢复 S0 且并集保留双边去重",
-          (bak_kv.get(("modes", "skip_next_shutdown")),
-           bak_kv.get(("queues", "phone_seen")),
-           s_ws_re.get("modes", "skip_next_shutdown"),
-           s_ws_re.get("queues", "phone_seen")),
-          (True, ["A", "B-in-wal"], False, ["A", "B-in-wal", "C-rollback"]))
-
-    # 3e. Finding #2 回归（Claude N1/N2/N4b/N7）＋ python-dotenv 回归
-    _check_base_failsafe_and_dotenv(statestore, StateStore, _block_json, real_write)
+                     "_db_latest_mtime_ns", "_text_sha256", "_reconcile_mirror_json", "_record_mirror_exported",
+                     "_canonical_sections_json", "_union_list"):
+        check(f"旧符号 {dead_sym} 已彻底删除", hasattr(statestore, dead_sym) or hasattr(StateStore, dead_sym), False)
+    _check_dotenv()
 
     print("\n[4. 原文纯白话零术语（不经 format_fault_reason 过滤，原串直接过 texts.plain() == []）]")
     raw_logs: list[tuple[str, str]] = []
@@ -2142,46 +1753,6 @@ def _part_claude_audit_regressions():
         handle._mark_alerted(fake_eng, "2026-11-29", "k1")
         shutdown.ShutdownExecutionFSM(eng_bad, t_cut)._pre_report(fail_open=True)
         shutdown.ShutdownExecutionFSM(eng_bad, t_cut)._pre_report(fail_open=False)
-        # 触发缺失基线 WARNING 与 _save_mirror_baseline 写失败 WARNING
-        d_warn = tmpdir("raw-plain-base-warn-")
-        s_w = StateStore(d_warn)
-        s_w.set("modes", "skip_next_shutdown", False)
-        statestore.atomic_write_text = _block_json
-        try:
-            s_w.set("modes", "skip_next_shutdown", True)
-        finally:
-            statestore.atomic_write_text = real_write
-        c_w = sqlite3.connect(str(d_warn / statestore.DB_FILE))
-        try:
-            c_w.execute("DELETE FROM meta WHERE k IN ('mirror_exported_json','mirror_exported_rev')")
-            c_w.commit()
-        finally:
-            c_w.close()
-        statestore._SWEPT.discard(str(d_warn))
-        statestore._LAST_GOOD.pop(str(d_warn / statestore.DB_FILE), None)
-        StateStore(d_warn)
-        # 触发 _save_mirror_baseline 写失败 WARNING（非静默 debug）
-        class _FailConn:
-            def execute(self, *_a, **_k):
-                raise sqlite3.OperationalError("database is locked")
-        s_w._save_mirror_baseline(_FailConn(), 1, {sec: {} for sec in statestore.SECTIONS})
-        # 触发 _reconcile_mirror_json 在线备份失败分支的原始 WARNING
-        d_fb = tmpdir("raw-plain-fb-")
-        StateStore(d_fb).set("versions", "code", "v1")
-        jp_fb = d_fb / statestore.FILE
-        pl_fb = json.loads(jp_fb.read_text(encoding="utf-8"))
-        pl_fb["versions"]["code"] = "v0-edit"
-        jp_fb.write_text(json.dumps(pl_fb, ensure_ascii=False, indent=1), encoding="utf-8")
-        statestore._SWEPT.discard(str(d_fb))
-        orig_connect = sqlite3.connect
-
-        def _fail_bak_connect(target, *a, **k):
-            if ".pre-reimport-" in str(target):
-                raise sqlite3.OperationalError("simulated backup fail")
-            return orig_connect(target, *a, **k)
-
-        with mock.patch.object(statestore.sqlite3, "connect", side_effect=_fail_bak_connect):
-            StateStore(d_fb)
     finally:
         for lg_name in ("ark.handle", "ark.statestore", "ark.shutdown"):
             logging.getLogger(lg_name).removeHandler(rcap)
@@ -2199,13 +1770,10 @@ def _part_claude_audit_regressions():
             bad_raw.append((lg_name, msg, viol))
     check("handle / statestore / shutdown 新增与修正日志原文全部过 texts.plain() == []（无 WAL / 进程）",
           bad_raw, [])
-    check("已实测捕获到 handle 与 statestore 的目标日志（含基线缺失与写失败 WARNING）",
+    check("已实测捕获到 handle 的目标日志",
           (any("改查本程序内存去重表" in m for _, m in raw_logs),
-           any("已改记本程序内存去重表" in m for _, m in raw_logs),
-           any("附带状态库日志副文件" in m for _, m in raw_logs),
-           any("状态镜像基线缺失或已损坏" in m for _, m in raw_logs),
-           any("记录状态镜像基线失败" in m for _, m in raw_logs)),
-          (True, True, True, True, True))
+           any("已改记本程序内存去重表" in m for _, m in raw_logs)),
+          (True, True))
 
 
 def _part_evidence_import_error_shutdown():
@@ -2222,24 +1790,8 @@ def _part_evidence_import_error_shutdown():
         (mas / "config").mkdir(parents=True)
         sd = base / "state"
         sd.mkdir()
-        (mas / "config" / "QueueConfig.json").write_text(json.dumps({
-            "instances": [{"uid": "qa"}],
-            "qa": {
-                "Info": {"Name": "早班", "TimeEnabled": True, "AfterAccomplish": "NoAction"},
-                "SubConfigsInfo": {
-                    "TimeSet": {"t": {"Info": {"Enabled": True, "Time": "09:00"}}},
-                    "QueueItem": {"i": {"Info": {"ScriptId": "s1"}}},
-                },
-            },
-        }), encoding="utf-8")
-        (mas / "config" / "ScriptConfig.json").write_text(json.dumps({
-            "instances": [{"uid": "s1"}],
-            "s1": {
-                "Info": {"Name": "MAA", "Path": r"D:\MAA"},
-                "type": "MaaConfig",
-                "SubConfigsInfo": {"UserData": {"u1": {"Info": {"Name": "ark"}}}},
-            },
-        }), encoding="utf-8")
+        _mas_config(mas, [("qa", "早班", "09:00", "s1", {"AfterAccomplish": "NoAction"})],
+                    (("s1", "MAA", r"D:\MAA"),))
         st = State(sd)
         st.ledger_path("2026-11-29").write_text(json.dumps(ledger_entry) + "\n", encoding="utf-8")
         if mark_report:
@@ -2328,9 +1880,167 @@ def _part_evidence_import_error_shutdown():
           ("go", True, 1, True))
 
 
+def _part_wave2_no_stale_no_silence():
+    """D-HIGH #25 / D-MED #36（12-05 wave2）：state.db 读不出不当空表、不退回 immutable=1 无视 -wal、
+    首次即 ERROR（一下下的锁先等过去不报）；坏库备份带 -wal/-shm；不认识的分区记 WARNING；
+    relay.log.1 在却读不了不吞；轮转提示多线程同时收尾只报一次。"""
+    from ark_relay.core import statestore
+
+    class _Cap(logging.Handler):
+        def __init__(self):
+            super().__init__(logging.DEBUG)
+            self.rows: list = []
+
+        def emit(self, record):
+            self.rows.append((record.levelname, record.getMessage()))
+
+    cap = _Cap()
+    statestore.log.addHandler(cap)
+    old_level = statestore.log.level
+    statestore.log.setLevel(logging.DEBUG)
+    try:
+        print("[1. 只读巡检（另一进程）：-wal 有数据、快照拷不出来 -> 抛 StateCorruptError，绝不 immutable=1 读主库旧状态]")
+        d = tmpdir("w2-ro-snap-")
+        statestore.StateStore(d).set("modes", "alarm_hold", {"until": "x"})
+        db = d / statestore.DB_FILE
+        statestore._LAST_GOOD.pop(str(db), None)          # 巡检是另一个进程：没读到过
+        immut: list = []
+        real_open_ro = statestore._open_conn_readonly
+
+        def spy_open_ro(path, *, immutable=False):
+            immut.append(immutable)
+            return real_open_ro(path, immutable=immutable)
+
+        def snap_fails(path):
+            raise OSError(5, "快照拷不出来")
+
+        cap.rows.clear()
+        with mock.patch.object(statestore, "_wal_has_data", lambda p: True), \
+                mock.patch.object(statestore, "_read_kv_via_temp_snapshot", snap_fails), \
+                mock.patch.object(statestore, "_open_conn_readonly", spy_open_ro):
+            got = []
+            for _ in range(2):
+                try:
+                    got.append(statestore.StateStore(d, read_only=True).get("modes", "alarm_hold"))
+                except statestore.StateCorruptError as exc:
+                    got.append(type(exc).__name__)
+        check("两次读都抛 StateCorruptError（不给空表、不给旧状态）", got, ["StateCorruptError", "StateCorruptError"])
+        check("一次都没用 immutable=1 去读主库", True in immut, False)
+        check("第一次就一条 ERROR，第二次不重复", [lv for lv, _ in cap.rows if lv in ("WARNING", "ERROR")], ["ERROR"])
+        check("ERROR 说了读不出、不当空表", any("读不出来" in m and "不当空的" in m for _, m in cap.rows), True)
+        cap.rows.clear()
+        check("能读了照常读到", statestore.StateStore(d, read_only=True).get("modes", "alarm_hold"), {"until": "x"})
+        check("读回来记一条 INFO", [lv for lv, m in cap.rows if "读回来了" in m], ["INFO"])
+
+        print("\n[2. 本进程读过：读不出时给上次读到的真内容，同样首次就 ERROR]")
+        st = statestore.StateStore(d)
+        st.get("modes", "alarm_hold")
+        cap.rows.clear()
+        locked_err = sqlite3.OperationalError("database is locked")
+        with mock.patch.object(statestore, "_open_conn", side_effect=locked_err), \
+                mock.patch.object(statestore, "LOCK_WAITS", (0.0, 0.0, 0.0)):
+            check("读不出：拿到的是上次读到的那份", statestore.StateStore(d).get("modes", "alarm_hold"), {"until": "x"})
+        check("一条 ERROR（不压 10 分钟）", [lv for lv, _ in cap.rows if lv in ("WARNING", "ERROR")], ["ERROR"])
+        check("UNREAD_WARN_S 已删", hasattr(statestore, "UNREAD_WARN_S"), False)
+        statestore.StateStore(d).get("modes", "alarm_hold")
+
+        print("\n[3. 一下下的锁（杀毒扫描）先等过去：不报 ERROR，读到最新]")
+        real_open = statestore._open_conn
+        tries = {"n": 0}
+
+        def flaky_open(path, *, init=False):
+            tries["n"] += 1
+            if tries["n"] == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return real_open(path, init=init)
+
+        cap.rows.clear()
+        with mock.patch.object(statestore, "_open_conn", flaky_open), \
+                mock.patch.object(statestore, "LOCK_WAITS", (0.0, 0.0, 0.0)):
+            check("锁一下就放：读到的是库里的", statestore.StateStore(d).get("modes", "alarm_hold"), {"until": "x"})
+        check("等过去的锁不报 ERROR/WARNING", [lv for lv, _ in cap.rows if lv in ("WARNING", "ERROR")], [])
+        check("确实重试了", tries["n"], 2)
+
+        print("\n[4. 坏库另存：state.db 连同 -wal/-shm 一起另存]")
+        d4 = tmpdir("w2-aside-")
+        bad = d4 / statestore.DB_FILE
+        bad.write_bytes(b"not sqlite")
+        (d4 / (statestore.DB_FILE + "-wal")).write_bytes(b"wal-bytes")
+        (d4 / (statestore.DB_FILE + "-shm")).write_bytes(b"shm-bytes")
+        said = statestore.set_aside(bad, bad.stat().st_mtime, said={})
+        copies = sorted(f.name.split(".corrupt-")[1][15:] for f in d4.glob("state.db.corrupt-*"))
+        check("主库、-wal、-shm 三份都另存了", copies, ["", "-shm", "-wal"])
+        check("-wal 另存的是原字节", [f.read_bytes() for f in d4.glob("state.db.corrupt-*-wal")], [b"wal-bytes"])
+        check("回执说另存到哪", "旧内容已另存为" in (said or ""), True)
+
+        print("\n[5. state.db 里有不认识的分区：不读，但记一条 WARNING，不静默丢]")
+        d5 = tmpdir("w2-stray-")
+        statestore.StateStore(d5).set("modes", "alarm_hold", None)
+        with sqlite3.connect(d5 / statestore.DB_FILE) as c:
+            c.execute("INSERT INTO kv VALUES ('w2_future_section', 'k', '1', 'now')")
+        c.close()
+        cap.rows.clear()
+        statestore._LAST_GOOD.pop(str(d5 / statestore.DB_FILE), None)
+        statestore.StateStore(d5).section("modes")
+        statestore.StateStore(d5).section("modes")
+        check("一条 WARNING 点名那个分区", [(lv, "w2_future_section" in m) for lv, m in cap.rows if lv == "WARNING"],
+              [("WARNING", True)])
+    finally:
+        statestore.log.removeHandler(cap)
+        statestore.log.setLevel(old_level)
+
+    print("\n[6. tail_bytes：relay.log.1 不在是没有更早的；在却读不了就抛，不吞]")
+    d6 = tmpdir("w2-tail-")
+    lf = d6 / "relay.log"
+    lf.write_bytes(b"new\n")
+    check("没有 .1：只回当前文件", statestore.tail_bytes(lf, 100), (b"new\n", False))
+    (d6 / "relay.log.1").mkdir()
+    try:
+        statestore.tail_bytes(lf, 100)
+        raised = ""
+    except OSError as exc:
+        raised = type(exc).__name__
+    check(".1 在却读不了：抛 OSError", bool(raised), True)
+
+    print("\n[7. RelayLogHandler：8 个线程同时收尾，待报的轮转提示只报一次]")
+    d7 = tmpdir("w2-rlh-")
+    h = statestore.RelayLogHandler(d7 / "relay.log")
+    seen: list = []
+
+    class _Pend(logging.Handler):
+        def emit(self, record):
+            if "W2-PENDING-ONCE" in record.getMessage():
+                seen.append(record.thread)
+
+    ph = _Pend()
+    statestore._log_logfile.addHandler(ph)
+    lf_level = statestore._log_logfile.level
+    statestore._log_logfile.setLevel(logging.DEBUG)
+    try:
+        h._pending = (logging.INFO, "W2-PENDING-ONCE")
+        gate = threading.Barrier(8)
+        rec = logging.LogRecord("ark.x", logging.INFO, __file__, 1, "line", None, None)
+
+        def go():
+            gate.wait()
+            h.handle(rec)
+
+        ts = [threading.Thread(target=go) for _ in range(8)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        check("只报了一次", len(seen), 1)
+        check("报完清空、没卡在报告中", (h._pending, h._reporting), (None, False))
+    finally:
+        statestore._log_logfile.removeHandler(ph)
+        statestore._log_logfile.setLevel(lf_level)
+        h.close()
+
+
 if __name__ == "__main__":
     sys.exit(run_parts([
-        _part_wal_concurrency_and_migration,
+        _part_wal_single_source,
         _part_fail_closed_corruption,
         _part_shutdown_fsm_16_priority_truth_table,
         _part_runwatch_liveness_and_hardcap,
@@ -2341,4 +2051,5 @@ if __name__ == "__main__":
         _part_kernel_lock_singleton_stress,
         _part_claude_audit_regressions,
         _part_evidence_import_error_shutdown,
+        _part_wave2_no_stale_no_silence,
     ]))

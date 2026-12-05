@@ -1,14 +1,15 @@
 # shellcheck shell=bash
 # 游戏机地址与 AUTO-MAS 端口的唯一出处（Mac 侧 bash 脚本用）。
 #
-# 用法（和 powercut-guard.sh 一样先看文件在不在：`.` 一个不存在的文件会让脚本直接退出，
-# 单独拷走一份脚本时仍要能跑，所以各脚本在找不到本文件时保留原来的默认值）：
+# 用法（游戏机地址只写在这里和 host_env.py；脚本找不到本文件就大声报错退出，绝不自带兜底地址）：
 #   ARK_HOST_ENV_LIB="$(dirname "${BASH_SOURCE[0]}")/lib/host_env.sh"
-#   if [ -f "$ARK_HOST_ENV_LIB" ]; then
-#     # shellcheck source=lib/host_env.sh
-#     . "$ARK_HOST_ENV_LIB"
+#   if [ ! -f "$ARK_HOST_ENV_LIB" ]; then
+#     echo "xxx.sh: 找不到 ${ARK_HOST_ENV_LIB}（游戏机地址的唯一出处），不知道该连哪台机器" >&2
+#     exit 1
 #   fi
-#   HOST="${ARK_GAME_HOST:-${ARK_HOST:-100.65.39.119}}"
+#   # shellcheck source=lib/host_env.sh
+#   . "$ARK_HOST_ENV_LIB"
+#   HOST="$ARK_GAME_HOST"
 #
 # 载入后得到两个变量（只设值，不 export，不改调用方的 ARK_HOST / ARK_MAS_PORT）：
 #   ARK_GAME_HOST      游戏机地址：ARK_HOST 非空就用它，否则默认地址

@@ -1,4 +1,4 @@
-"""AUTO-MAS 配置项中文标签与可选项提取层（兼容 v5.7 旧版 ConfigItem 与 v5.8+/v5.10 Pydantic 模型）。
+"""AUTO-MAS 配置项中文标签与可选项提取层（解析 v5.8+/v5.10 Pydantic 配置模型）。
 
 只把手机页面实际展示的 `SHOWN` 字段中文名随状态发给 App，避免整份大表撑爆单条消息体积。
 """
@@ -6,22 +6,11 @@ from __future__ import annotations
 
 import ast
 import logging
-import re
 from pathlib import Path
 
 log = logging.getLogger("ark.phone")
 
-_ITEM_HEAD = re.compile(r"##\s*(?P<label>[^\n]+)\n\s*(?:self|config)\.\w+\s*=\s*ConfigItem\(")
-_SEC_KEY = re.compile(r'\s*"(?P<sec>\w+)"\s*,\s*"(?P<key>\w+)"\s*(?:,|$)')
-_DEF = re.compile(r"^def\s+(\w+)\s*\(", re.M)
-# 顶格且不是注释或续行闭合括号的行，用于切出模块级辅助函数源码。
-_TOP_LEVEL = re.compile(r"^(?=[^\s#)\]])", re.M)
-_OPTS = re.compile(r"OptionsValidator\(\s*\[(.*?)\]", re.S)
-_QUOTED = re.compile(r"""["']([^"']+)["']""")
-
-
 # 三个脚本分别对应各自的配置类，避免同名 section.key 串台。
-_CLASS = re.compile(r"^class\s+(\w+)", re.M)
 _CLASS_OF = {"MaaUserConfig": "MAA", "MaaEndUserConfig": "MaaEnd",
              "OkwwUserConfig": "OK-WW"}
 
@@ -144,18 +133,21 @@ def _is_skipped_annotation(expr: ast.AST) -> bool:
 class _PydanticModelIndex:
     """用 AST 索引 AUTO-MAS v5.8+/v5.10 的 Pydantic ConfigGroup / DomainEntry 定义（支持跨文件继承）。"""
 
-    def __init__(self, texts: list[str]) -> None:
+    def __init__(self, texts: list[str], names: list[str] | None = None) -> None:
         self.file_classes: list[dict[str, ast.ClassDef]] = []
         self.top_classes: dict[str, tuple[int, ast.ClassDef]] = {}
         self.literal_aliases: dict[str, list[str]] = {}
         self.tuple_aliases: dict[str, list[str]] = {}
         for idx, text in enumerate(texts):
-            self._index_file(idx, text)
+            fname = names[idx] if names and idx < len(names) else f"#{idx}"
+            self._index_file(idx, text, fname)
 
-    def _index_file(self, idx: int, text: str) -> None:
+    def _index_file(self, idx: int, text: str, fname: str = "") -> None:
         try:
             tree = ast.parse(text)
-        except SyntaxError:
+        except SyntaxError as exc:
+            log.debug("解析 AUTO-MAS 配置模型文件 %s 语法失败：%s", fname or f"#{idx}", exc)
+            log.warning("解析调度程序设置说明文件失败，已跳过该文件", exc_info=True)
             self.file_classes.append({})
             return
         local_cls: dict[str, ast.ClassDef] = {}
@@ -259,10 +251,10 @@ class _PydanticModelIndex:
         return found
 
 
-def _pydantic_labels(texts: list[str]) -> dict[str, dict[str, dict]]:
+def _pydantic_labels(texts: list[str], names: list[str] | None = None) -> dict[str, dict[str, dict]]:
     """从 Pydantic 模型文本提取 `{游戏: {"Group.Key": {"label": 中文名, "options": 可选项}}}`。"""
     out: dict[str, dict[str, dict]] = {"MAA": {}, "MaaEnd": {}, "OK-WW": {}}
-    index = _PydanticModelIndex(texts)
+    index = _PydanticModelIndex(texts, names=names)
     for file_idx, local_cls in enumerate(index.file_classes):
         for name, cls_node in local_cls.items():
             game = _CLASS_OF.get(name)
@@ -272,99 +264,27 @@ def _pydantic_labels(texts: list[str]) -> dict[str, dict[str, dict]]:
 
 
 def _mas_labels(automas_dir) -> dict:
-    """读取三个游戏在 AUTO-MAS 里的字段中文标注与合法枚举值。"""
+    """读取三个游戏在 AUTO-MAS v5.8+/v5.10 Pydantic 模型里的字段中文标注与合法枚举值。"""
     out: dict = {"MAA": {}, "MaaEnd": {}, "OK-WW": {}}
     if not automas_dir:
         return out
     model_files, found_dir = _mas_model_files(automas_dir)
     if not found_dir:
-        log.warning("找不到 AUTO-MAS 的 models 目录，手机上只能显示英文字段名")
+        log.warning("找不到调度程序的设置说明目录，手机上只能显示英文选项名")
         return out
     texts: list[str] = []
+    names: list[str] = []
     for f in model_files:
         try:
             texts.append(f.read_text(encoding="utf-8", errors="replace"))
+            names.append(f.name)
         except OSError:
+            log.debug("读取 AUTO-MAS 配置模型文件失败：%s", f)
+            log.warning("读取调度程序设置说明文件失败，已跳过该文件", exc_info=True)
             continue
-    # 兼容 v5.7 旧版 ConfigItem 写法
-    if any("ConfigItem(" in t for t in texts):
-        files: list[tuple[str, dict[str, str]]] = []
-        all_helpers: dict[str, str] = {}
-        for text in texts:
-            helpers = _helpers(text)
-            files.append((text, helpers))
-            for name, src in helpers.items():
-                all_helpers.setdefault(name, src)
-        for text, helpers in files:
-            marks = list(_CLASS.finditer(text))
-            for i, cm in enumerate(marks):
-                game = _CLASS_OF.get(cm.group(1))
-                if not game:
-                    continue
-                end = marks[i + 1].start() if i + 1 < len(marks) else len(text)
-                body = text[cm.end():end]
-                found = _items(body)
-                for name in dict.fromkeys(re.findall(r"\b(\w+)\(self\)", body)):
-                    src = helpers.get(name) or all_helpers.get(name, "")
-                    for path, info in _items(src).items():
-                        found.setdefault(path, info)
-                out[game].update(found)
-    # v5.8+/v5.10 Pydantic 模型优先覆盖旧版结果
-    for game, items in _pydantic_labels(texts).items():
+    for game, items in _pydantic_labels(texts, names=names).items():
         if items:
             out[game].update(items)
-    return out
-
-
-def _helpers(text: str) -> dict[str, str]:
-    """切出模块级函数名到函数体源码的映射。"""
-    out = {}
-    for m in _DEF.finditer(text):
-        line_end = text.find("\n", m.end())
-        nxt = _TOP_LEVEL.search(text, line_end + 1) if line_end >= 0 else None
-        out[m.group(1)] = text[m.start():nxt.start() if nxt else len(text)]
-    return out
-
-
-def _call_args(text: str, start: int) -> "str | None":
-    """从左括号后一位开始扫描，返回配对右括号前的参数文本（自动跳过字符串与注释）。"""
-    depth, i, quote = 1, start, ""
-    while i < len(text):
-        c = text[i]
-        if quote:
-            if c == "\\":
-                i += 1
-            elif c == quote:
-                quote = ""
-        elif c in "\"'":
-            quote = c
-        elif c == "#":
-            j = text.find("\n", i)
-            i = len(text) if j < 0 else j
-            continue
-        elif c == "(":
-            depth += 1
-        elif c == ")":
-            depth -= 1
-            if depth == 0:
-                return text[start:i]
-        i += 1
-    return None
-
-
-def _items(text: str) -> dict:
-    """提取旧版 ConfigItem("Section", "Key", ...) 的中文标注与选项表。"""
-    out: dict = {}
-    for m in _ITEM_HEAD.finditer(text):
-        args = _call_args(text, m.end())
-        sk = _SEC_KEY.match(args) if args is not None else None
-        if not sk:
-            continue
-        o = _OPTS.search(args)
-        out[f'{sk.group("sec")}.{sk.group("key")}'] = {
-            "label": m.group("label").strip(),
-            "options": _QUOTED.findall(o.group(1)) if o else None,
-        }
     return out
 
 
@@ -375,7 +295,7 @@ SHOWN = (
     "Stage.Stage", "Stage.StageMode", "Stage.MedicineNumb", "Stage.SeriesNumb",
     "Task.Annihilation", "Task.IfFight", "Task.IfActivityFirst",
     "Task.ActivityStageIndex", "Task.ActivityMedicineNumb",
-    "Task.IfSanity", "Task.IfProtocolSpace", "Task.IfAutoEssence",
+    "Task.IfProtocolSpace", "Task.IfAutoEssence",
     "Task.IfAutoUseSpMedication", "Task.SanityTaskType",
     "Task.AutoEssenceSpecifiedLocation",
     "Task.WhichToFarm", "Task.WhichTacetSuppressionToFarm",

@@ -1,95 +1,86 @@
-"""Keep Endfield's failure retry limit in AUTO-MAS at 1.
+"""Endfield's failure retry limit in AUTO-MAS checked once per boot, and AUTO-MAS's queues.
 
-The limit is AUTO-MAS's own setting, written through its API. An AUTO-MAS update, or one click
-in its window, puts it back to 3 with nobody noticing. So every engine tick reads it, and a
-value other than 1 is written back and read back (commands._script_item_via_api). AUTO-MAS
-refuses the write while that script runs (「正在运行，无法更新配置项」, 11-05 13:1x); the next tick
-tries again, and a tick comes when the run's record lands. A write that worked is one Server-chan
-line a day; ALARM_AFTER failures in a row for another reason are one group alarm.
+The retry limit is 1 by the user's decision of 11-05 (USER-SWITCHES.txt): a failed MaaEnd run is
+not run again by AUTO-MAS on its own; the relay judges what is missing and makes up only that.
+It is AUTO-MAS's own setting, written through its API, and an AUTO-MAS update or one click in
+its window puts it back to 3. So it is read once per boot (Engine._run_limit_guard) and a value
+other than LIMIT is written back and read back (commands._script_item_via_api). AUTO-MAS refuses
+the write while that script runs (「正在运行，无法更新配置项」, 11-05 13:1x); that look, and one
+AUTO-MAS could not answer, is tried again on the next tick. A write that worked is a log line
+only; a write refused for another reason, or a limit that cannot be found, is a group alarm.
 """
 from __future__ import annotations
 
 import logging
 import os
-import json
-import re
-import shutil
 import urllib.error
-from datetime import datetime
 from ark_relay.core import texts, config as names
-from ark_relay.core.config import SERVER_TZ, atomic_write_text
+from datetime import datetime
+from ark_relay.core.config import SERVER_TZ, atomic_write_text, backup_file
 from pathlib import Path
 
 _log_run_limit = logging.getLogger(__name__)
 
-WANT = {"MaaEnd": 1}
-GAME = {"MaaEnd": "终末地"}
+SCRIPT = "MaaEnd"
+GAME = "终末地"
+LIMIT = 1            # the user's 11-05 decision
 PATH = "Run.RunTimesLimit"
-SINCE = "2026-11-05"
 BUSY = "正在运行"
-ALARM_AFTER = 3
 
 
-def _read(script: str) -> "tuple[dict | None, object]":
-    """(the /api/scripts/get reply, the current limit), or (None, None) when the
-    backend is down or the script / item is not there (nothing to guard then)."""
+def _read(script: str) -> "tuple[dict | None, object, str]":
+    """(the /api/scripts/get reply, the current limit, why not): reply None and `why` empty when
+    AUTO-MAS cannot be asked right now (look again later); reply None and `why` set when it
+    answered but the limit cannot be read (nothing to look at again this boot)."""
     from ark_relay.features import commands  # noqa: PLC0415
-    reply, _why = commands._backend_scripts()
+    reply, why = commands._backend_scripts()
     scripts = reply.get("data") if isinstance(reply, dict) else None
     if not isinstance(scripts, dict):
-        return None, None
-    for sc in scripts.values():
-        if isinstance(sc, dict) and str((sc.get("Info") or {}).get("Name") or "").lower() == script.lower():
-            try:
-                return reply, commands._dig(sc, PATH)
-            except KeyError:
-                return None, None
-    return None, None
+        if why:
+            _log_run_limit.info("读终末地失败重试上限：%s", why)
+        return None, None, ""
+    hits = [sc for sc in scripts.values()
+            if isinstance(sc, dict) and str((sc.get("Info") or {}).get("Name") or "").lower() == script.lower()]
+    if len(hits) != 1:
+        return None, None, (f"调度程序里叫 {script} 的脚本有 {len(hits)} 个" if hits
+                            else f"调度程序里没有叫 {script} 的脚本")
+    try:
+        return reply, commands._dig(hits[0], PATH), ""
+    except KeyError:
+        return None, None, f"{script} 的设置里没有「失败重试上限」这一项"
 
 
-def _fails(eng) -> dict:
-    """{script: {"n": write-backs failed in a row, "alarmed": the group has it}}, on the engine."""
-    got = getattr(eng, "_run_limit_fails", None)
-    if not isinstance(got, dict):
-        got = {}
-        eng._run_limit_fails = got
-    return got
+def _alarm(eng, cur, why: str) -> None:
+    """The group alarm for a limit that is not LIMIT and could not be put back (or found)."""
+    from ark_relay.features import errwatch  # noqa: PLC0415
+    title, body = texts.RUN_LIMIT_STUCK, texts.run_limit_stuck_body(GAME, cur, LIMIT, why)
+    errs = eng.notifier.send(title, body, alert=True)
+    _log_run_limit.warning("%s 的失败重试上限是 %s，没能改回 %s：%s", SCRIPT, cur, LIMIT, why,
+                           extra=errwatch.alarm(title, body) if errs else errwatch.group_pushed(title, errs, eng.notifier))
 
 
-def step(eng, now: "datetime | None" = None) -> None:
-    """One look per engine tick; a limit other than WANT is written back."""
-    now = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
-    day = now.strftime("%Y-%m-%d")
-    if day < SINCE:
-        return
+def step(eng) -> bool:
+    """The once-per-boot look. True when done for this boot (the limit reads LIMIT, was written
+    back, or the trouble was said); False to look again next tick (AUTO-MAS could not be asked,
+    or the script is running)."""
     from ark_relay.features import commands  # noqa: PLC0415
-    for script, want in WANT.items():
-        reply, cur = _read(script)
-        if reply is None:
-            continue
-        fails = _fails(eng)
-        if cur == want:
-            fails.pop(script, None)
-            continue
-        ok, msg = commands._script_item_via_api(reply, script, PATH, want)
-        game = GAME.get(script, script)
-        if ok:
-            _log_run_limit.info("%s 的失败重试上限被改成了 %s，已改回 %s：%s", script, cur, want, msg)
-            fails.pop(script, None)
-            if getattr(eng, "_run_limit_noted", "") != day and \
-                    not eng.notifier.send(texts.RUN_LIMIT_RESET, texts.run_limit_reset_body(game, cur, want)):
-                eng._run_limit_noted = day
-            continue
-        if BUSY in msg:
-            _log_run_limit.info("%s 正在跑，失败重试上限 %s 先不改回 %s，下一轮再改", script, cur, want)
-            continue
-        st = fails.setdefault(script, {"n": 0, "alarmed": False})
-        st["n"] += 1
-        n = st["n"]
-        _log_run_limit.info("%s 的失败重试上限是 %s，改回 %s 没成（第 %d 次）：%s", script, cur, want, n, msg)
-        if n >= ALARM_AFTER and not st["alarmed"]:
-            errs = eng.notifier.send(texts.RUN_LIMIT_STUCK, texts.run_limit_stuck_body(game, cur, want, msg), alert=True)
-            st["alarmed"] = not errs
+    reply, cur, why = _read(SCRIPT)
+    if why:
+        _alarm(eng, "读不出", why)
+        return True
+    if reply is None:
+        return False
+    if cur == LIMIT:
+        return True
+    ok, msg = commands._script_item_via_api(reply, SCRIPT, PATH, LIMIT)
+    if ok:
+        _log_run_limit.info("%s 的失败重试上限被改成了 %s，已改回 %s：%s", SCRIPT, cur, LIMIT, msg)
+        return True
+    if BUSY in msg:
+        _log_run_limit.info("%s 正在跑，失败重试上限 %s 先不改回 %s，下一轮再改", SCRIPT, cur, LIMIT)
+        return False
+    _alarm(eng, cur, msg)
+    return True
 
 
 log = logging.getLogger("ark.queues")
@@ -100,11 +91,6 @@ log = logging.getLogger("ark.queues")
 QUEUE_READ_TIMEOUT_S = 5
 QUEUE_UPDATE_TIMEOUT_S = 15
 QUEUE_READBACK_TIMEOUT_S = 10
-
-# 改 QueueConfig 文件前留的 .bak-时间戳 备份最多留几份（含刚留的这份）。
-# 每次改都留一份、从来不删，几个月就在 config 目录里堆出几百个文件（D-48）。
-BACKUP_KEEP = 10
-
 
 def _timed_out(exc: BaseException) -> bool:
     """这次调用是不是「等太久超时」：直接的 TimeoutError（socket.timeout 也是它），
@@ -147,31 +133,9 @@ def _no_answer(exc: BaseException, seconds: "int | None" = None) -> str:
     return f"没应答（{_why_zh(exc)}）"
 
 
-def _prune_backups(path: Path, keep: int = BACKUP_KEEP) -> list[str]:
-    """只留最新的 keep 份 `<名>.bak-YYYYMMDD-HHMMSS<后缀>` 备份，更旧的删掉，返回删掉的文件名。
-
-    只认 apply() 自己留的这一种名字（别的模块的 .bak-orphans-*、.bak-migrate-* 之类一律不碰）。
-    新旧按文件名里的时间戳排，不按修改时间：shutil.copy2 会把原文件的修改时间抄过来，
-    备份的修改时间不代表它是什么时候留的。删不掉的只记一行日志，不影响这次改队列。
-    """
-    pat = re.compile(rf"^{re.escape(path.stem)}\.bak-\d{{8}}-\d{{6}}{re.escape(path.suffix)}$")
-    try:
-        found = sorted(p for p in path.parent.iterdir() if pat.match(p.name) and p.is_file())
-    except OSError as exc:
-        log.info("清理 %s 的旧备份时列不出目录（%s），这次先不清", path.name, exc)
-        return []
-    dropped: list[str] = []
-    for old in found[:max(0, len(found) - max(1, keep))]:
-        try:
-            old.unlink()
-            dropped.append(old.name)
-        except OSError as exc:
-            log.info("旧备份 %s 删不掉（%s），留着下次再清", old.name, exc)
-    return dropped
-
-
 def _path(automas_dir: Path) -> Path:
-    return Path(automas_dir) / "config" / "QueueConfig.json"
+    from ark_relay.core.mastercfg import QUEUES  # noqa: PLC0415
+    return Path(automas_dir) / "config" / QUEUES
 
 
 def _apply_enabled(target: dict, enabled: bool, changes: list[str]) -> str | None:
@@ -233,8 +197,8 @@ def _apply_scripts(state_dir: Path | None, name: str, scripts: list[str],
     from ark_relay.features import gameupdate  # noqa: PLC0415 - avoids an import cycle
     try:
         qid = commands._queue_id(name)
-        known = {str((sc.get("Info") or {}).get("Name") or ""): sid
-                 for sid, sc in commands._mas("/api/scripts/get")["data"].items()}
+        listed = [(str((sc.get("Info") or {}).get("Name") or ""), sid)
+                  for sid, sc in commands._mas("/api/scripts/get")["data"].items()]
         items = commands._mas("/api/queue/item/get", {"queueId": qid})
     except KeyError as exc:
         raw = str(exc.args[0] if exc.args else exc)
@@ -243,6 +207,14 @@ def _apply_scripts(state_dir: Path | None, name: str, scripts: list[str],
     except Exception as exc:  # noqa: BLE001
         log.warning("队列「%s」读取脚本清单时调度程序没应答：%s: %s", name, type(exc).__name__, exc)
         return False, f"队列「{name}」没改：调度程序{_no_answer(exc)}"
+    seen: dict[str, int] = {}
+    for n, _sid in listed:
+        seen[n.lower()] = seen.get(n.lower(), 0) + 1
+    if twice := sorted(n for n, c in seen.items() if c > 1):
+        # A name for two scripts: which one to skip or put back cannot be told.
+        log.warning("队列「%s」没改：调度程序里脚本重名：%s", name, "、".join(twice or ["（空名）"]))
+        return False, f"队列「{name}」没改：调度程序里有重名的脚本（{'、'.join(n or '空名' for n in twice)}），分不清是哪个"
+    known = dict(listed)
     by_lower = {k.lower(): k for k in known}
     if unknown := [s for s in scripts if s.lower() not in by_lower]:
         return False, f"认不出脚本 {'、'.join(unknown)}（可用：{'、'.join(k for k in known if k)}）"
@@ -367,38 +339,38 @@ def _enabled_via_backend(name: str, enabled: bool) -> tuple[bool, str] | None:
 def _find_queue_in_file_data(
     data, path_name: str, name: str,
 ) -> "tuple[dict | None, str, list, str | None]":
-    """校验并从 QueueConfig 文件解析结果中定位目标队列；结构损坏时返回中文错误文案。"""
-    if not isinstance(data, dict):
-        log.warning("读取 %s 失败：顶层不是对象（%s）", path_name, type(data).__name__)
+    """The queue called `name` in queues.yaml's {order, data} (type QueueConfig):
+    (its node, its uid, every queue name, None), or a Chinese error as the last item when the
+    file is not that shape or two queues share the name."""
+    from ark_relay.core import mastercfg  # noqa: PLC0415
+    if not mastercfg.is_collection(data):
+        log.debug("读取 %s 失败：顶层不是 order/data 结构（%s）", path_name,
+                  "、".join(map(str, data)) if isinstance(data, dict) else type(data).__name__)
+        log.warning("读取排班设置失败：顶层结构不对")
         return None, "", [], f"读不了 {path_name}（配置文件格式损坏）"
-    raw_instances = data.get("instances", [])
-    if not isinstance(raw_instances, list):
-        log.warning("读取 %s 失败：instances 字段不是列表（%s）", path_name, type(raw_instances).__name__)
-        return None, "", [], f"读不了 {path_name}（配置文件格式损坏）"
-
-    target = None
-    target_uid = ""
+    hits: list[tuple[str, dict]] = []
     have = []
-    for inst in raw_instances:
-        if not isinstance(inst, dict):
-            log.warning("%s 里有一条队列索引不是对象（%s），已跳过", path_name, type(inst).__name__)
-            continue
-        uid = str(inst.get("uid") or "")
-        node = data.get(uid)
-        if not isinstance(node, dict):
-            if node is not None:
-                log.warning("%s 里队列 %s 的配置不是对象（%s），已跳过", path_name, uid, type(node).__name__)
+    for entry, node in mastercfg.iter_nodes(data):
+        if entry.get("type") != "QueueConfig":
+            log.debug("%s 里有一条不是队列（%s），已跳过", path_name, entry.get("type"))
+            log.warning("排班设置里有一条不是队列，已跳过")
             continue
         info = node.get("Info")
-        if info is not None and not isinstance(info, dict):
-            log.warning("%s 里队列 %s 的 Info 字段不是对象（%s），已跳过", path_name, uid, type(info).__name__)
+        if not isinstance(info, dict):
+            log.debug("%s 里队列 %s 的 Info 不是对象（%s），已跳过", path_name, entry.get("uid"), type(info).__name__)
+            log.warning("排班设置里有一条队列信息损坏，已跳过")
             continue
-        qn = (info or {}).get("Name")
+        qn = info.get("Name")
         have.append(qn)
         if qn == name:
-            target = node
-            target_uid = uid
-    return target, target_uid, have, None
+            hits.append((str(entry.get("uid")), node))
+    if len(hits) > 1:
+        log.debug("%s 里叫「%s」的队列有 %d 个", path_name, name, len(hits))
+        log.warning("排班设置里叫「%s」的队列有 %d 个，不知道改哪个", name, len(hits))
+        return None, "", have, f"叫「{name}」的队列有 {len(hits)} 个，没改（不知道是哪个）"
+    if not hits:
+        return None, "", have, None
+    return hits[0][1], hits[0][0], have, None
 
 
 def apply(automas_dir: Path, name: str, enabled: bool | None = None,
@@ -415,7 +387,7 @@ def apply(automas_dir: Path, name: str, enabled: bool | None = None,
     if scripts is not None:
         out = []
         if enabled is not None:
-            ok, detail = apply(automas_dir, name, enabled)
+            ok, detail = apply(automas_dir, name, enabled, state_dir=state_dir)
             if not ok:
                 return ok, detail
             out.append(detail)
@@ -424,13 +396,15 @@ def apply(automas_dir: Path, name: str, enabled: bool | None = None,
     if enabled is not None:
         if (via := _enabled_via_backend(name, enabled)) is not None:
             return via
-    from ark_relay.core import mastercfg as masconfig  # noqa: PLC0415
-    path = masconfig.source(_path(automas_dir))
+    from ark_relay.core import mastercfg  # noqa: PLC0415
+    path = _path(automas_dir)
     try:
-        original = path.read_text(encoding="utf-8")
-        data = masconfig.parse_text(path, original)
+        with path.open("r", encoding="utf-8", newline="") as _fh:
+            original = _fh.read()
+        data = mastercfg.loads(original)
     except (OSError, ValueError) as exc:
-        log.warning("读取 %s 失败：%s: %s", path.name, type(exc).__name__, exc)
+        log.debug("读取 %s 失败（%s: %s）", path.name, type(exc).__name__, exc)
+        log.warning("队列设置文件读不出来，这次不改", exc_info=True)
         return False, f"读不了 {path.name}（{_why_zh(exc, file_op=True)}）"
 
     target, target_uid, have, fmt_err = _find_queue_in_file_data(data, path.name, name)
@@ -447,35 +421,26 @@ def apply(automas_dir: Path, name: str, enabled: bool | None = None,
     if not changes:
         return True, "已经是这个状态，无需改动"
 
-    if path.suffix == ".yaml":
-        pat = re.compile(rf"(?ms)(^  {re.escape(target_uid)}:\n.*?^\s*TimeEnabled:\s*)(?:true|false)(\s*$)")
-        updated, count = pat.subn(rf"\g<1>{'true' if enabled else 'false'}\2", original, count=1)
-        try:
-            if count != 1 or masconfig.parse_text(path, updated) != data:
-                return False, f"改动 {path.name} 后核对不符，已放弃"
-        except ValueError as exc:
-            log.warning("改动 %s 后语法非法：%s: %s", path.name, type(exc).__name__, exc)
-            return False, f"改动 {path.name} 后语法非法，已放弃"
-    else:
-        updated = json.dumps(data, ensure_ascii=False, indent=2)
-
-    stamp = datetime.now(tz=SERVER_TZ)
-    backup = path.with_suffix(f".bak-{stamp:%Y%m%d-%H%M%S}{path.suffix}")
     try:
-        shutil.copy2(path, backup)
+        # Only that one value's characters change (comments, quoting, CRLF stay); refused unless
+        # the text reads back as exactly that one change.
+        updated = mastercfg.set_scalar(original, ("data", target_uid, "Info", "TimeEnabled"), enabled)
+    except (KeyError, ValueError) as exc:
+        log.debug("改动 %s 失败：%s: %s", path.name, type(exc).__name__, exc)
+        log.warning("改动排班设置失败", exc_info=True)
+        return False, f"改动 {path.name} 后核对不符，已放弃"
+
+    try:
+        backup = backup_file(path, "queue", state_dir)
     except OSError as exc:
-        log.warning("备份 %s 失败：%s: %s", path.name, type(exc).__name__, exc)
+        log.debug("备份 %s 失败：%s: %s", path.name, type(exc).__name__, exc)
+        log.warning("备份排班设置失败，已放弃改动", exc_info=True)
         return False, f"备份 {path.name} 失败，已放弃改动（{_why_zh(exc, file_op=True)}）"
     try:
         atomic_write_text(path, updated)
     except OSError as exc:
-        log.warning("写入 %s 失败，已回滚：%s: %s", path.name, type(exc).__name__, exc)
-        try:
-            shutil.copy2(backup, path)
-        except OSError as rb_exc:
-            log.warning("回滚 %s 失败：%s: %s", path.name, type(rb_exc).__name__, rb_exc)
-        return False, f"写入失败，已回滚（{_why_zh(exc, file_op=True)}）"
-    # 写成功之后才清旧备份（写失败要回滚时一份都不动），刚留的这份一定在保留之列。
-    if dropped := _prune_backups(path):
-        log.info("QueueConfig 旧备份超过 %d 份，清掉最旧的 %d 份：%s", BACKUP_KEEP, len(dropped), "、".join(dropped))
+        # atomic_write_text replaces the file only at its last step: the original is as it was.
+        log.debug("写入 %s 失败，原文件没动：%s: %s", path.name, type(exc).__name__, exc)
+        log.warning("排班设置写不进去，原文件没动", exc_info=True)
+        return False, f"写入失败，原文件没动（{_why_zh(exc, file_op=True)}）"
     return True, f"队列「{name}」：{'；'.join(changes)}（备份 {backup.name}）"

@@ -22,9 +22,16 @@ def _install_param_start():
     from ok.core.start_controller import StartController
 
     log = Logger.get_logger("ark_overrides")
-    if not isinstance(inspect.getattr_static(StartController, "_pending", None), property):
-        return          # 旧版没有 _pending 列表，不会误吞命令行任务
     label = "StartController._do_start"
+    pending_attr = inspect.getattr_static(StartController, "_pending", None)
+    if pending_attr is None:
+        return          # 旧版没有 _pending 属性，不会误吞命令行任务
+    if not isinstance(pending_attr, property):
+        _skipped.append({
+            "what": f"{label}（{PARAM_START}）",
+            "why": "上游 _pending 结构变了（不再是属性），无法安全登记待启动任务",
+        })
+        return
     upstream = getattr(StartController, "_do_start", None)
     if upstream is None:
         _skipped.append({"what": f"{label}（{PARAM_START}）", "why": "上游没有这个方法了（改名或删了）"})
@@ -44,8 +51,10 @@ def _install_param_start():
             if obj is not None:
                 try:
                     self._discard_pending(obj)
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    if _is_stop_exc(exc):
+                        raise
+                    log.warning(f"ark: 清理待启动任务登记失败：{exc!r}")
 
     if why := _sig_mismatch(upstream, _do_start):
         _skipped.append({"what": f"{label}（{PARAM_START}）", "why": why})
@@ -61,6 +70,7 @@ _HOTFIX_RESTART_RE = re.compile(
 )
 _HOTFIX_GRACE_S = 180.0
 _hotfix_restart_until = [0.0]
+_HOTFIX_GC_LOCK = threading.Lock()
 
 
 class _HotfixBasicOptionsView:
@@ -118,13 +128,14 @@ def _install_hotfix_restart_guard():
         else:
             def do_update_window_size(self):
                 if time.monotonic() < _hotfix_restart_until[0]:
-                    orig_gc = getattr(self, "global_config", None)
-                    if orig_gc is not None:
-                        self.global_config = _HotfixGlobalConfigProxy(orig_gc)
-                        try:
-                            return win_upstream(self)
-                        finally:
-                            self.global_config = orig_gc
+                    with _HOTFIX_GC_LOCK:
+                        orig_gc = getattr(self, "global_config", None)
+                        if orig_gc is not None:
+                            self.global_config = _HotfixGlobalConfigProxy(orig_gc)
+                            try:
+                                return win_upstream(self)
+                            finally:
+                                self.global_config = orig_gc
                 return win_upstream(self)
 
             if why := _sig_mismatch(win_upstream, do_update_window_size):
@@ -162,8 +173,11 @@ def _install_hotfix_restart_guard():
                     if first:
                         try:
                             orig_log(f"ark: 检测到游戏热更新重启（{why}），重启等待期间暂不因游戏退出而关闭 OK-WW")
-                        except Exception:  # noqa: BLE001
-                            pass
+                        except Exception as exc:  # noqa: BLE001
+                            if _is_stop_exc(exc):
+                                raise
+                            if logger is not None:
+                                logger.warning(f"ark: 写入热更新防误退提示失败：{exc!r}")
 
                 def guarded_log_info(message, *a, **kw):
                     if _HOTFIX_RESTART_RE.search(str(message or "")):
@@ -208,8 +222,12 @@ def _current_overlay_sha() -> str:
             p = pathlib.Path(src_file)
             if p.is_file():
                 return hashlib.sha256(p.read_bytes()).hexdigest()[:16]
-        except OSError:
-            pass
+        except OSError as exc:
+            msg = f"ark_overrides: 计算自身文件摘要失败（{exc!r}）\n"
+            if logger is not None:
+                logger.warning(msg.strip())
+            else:
+                sys.stderr.write(msg)
     return str(globals().get("_OVERLAY_SHA_OVERRIDE") or "")
 
 
@@ -249,12 +267,18 @@ def _write_report(error=""):
                 if attempt == 5:
                     raise
                 time.sleep(0.01)
-    except OSError:
+    except OSError as exc:
+        msg = f"ark_overrides: 写出覆盖层启动报告 {target} 失败（{exc!r}）\n"
+        if logger is not None:
+            logger.warning(msg.strip())
+        else:
+            sys.stderr.write(msg)
         if tmp is not None:
             try:
                 tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
+            except OSError as uexc:
+                if logger is not None:
+                    logger.warning(f"ark_overrides: 清理临时报告文件 {tmp} 失败（{uexc!r}）")
 
 
 # The launch-argument hook (-krqlv=hd) 已由 OK-WW 原生内置，此处仅按顺序执行覆盖装配。

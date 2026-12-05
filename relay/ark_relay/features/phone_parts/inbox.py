@@ -1,15 +1,13 @@
-"""离线待办文件（queue/config.json）拉取与执行层：腾讯云 COS 命中即止，GitHub/jsDelivr 门默认关闭。
+"""离线待办文件（queue/config.json）拉取与执行层：仅走国内腾讯云 COS（`relay/queue/config.json`）。
 
-国内游戏机连不上 GitHub，此前每次拉待办都会串行撞完 4 扇 GitHub/jsDelivr 门白白浪费 20 秒超时。
-现在改为优先读 COS `relay/queue/config.json`，命中合法 JSON 立刻返回；GitHub 4 门收进显式开关
-`ARK_INBOX_GITHUB_FALLBACK=1`（默认关），COS 失败时直接报错而不拖慢流程。
+国内游戏机无法访问 GitHub/jsDelivr，彻底移除海外 4 门回退；COS 读不到直接报错而不拖慢流程，
+状态库损坏时 fail-closed 拒执行以免重复跑旧待办。
 """
 from __future__ import annotations
 
 import http.client
 import json
 import logging
-import os
 import threading
 import time
 import urllib.error
@@ -20,6 +18,7 @@ from urllib.parse import quote as _url_quote
 
 from ark_relay.core import texts
 from ark_relay.core.config import SERVER_TZ, both_clocks
+from ark_relay.core.statestore import StateCorruptError
 from ark_relay.features import queues, sanity_plan
 from ark_relay.features.commands import apply_command
 
@@ -42,68 +41,24 @@ def label_version(version: int) -> str:
         return f"v{version}"
 
 
-DEFAULT_URL = ("https://raw.githubusercontent.com/herclyon1/maa/main/"
-               "queue/config.json")
-
 # scripts/mac/order.sh 同步写入 COS 的相对对象键（位于 selfupdate 的 relay/ 前缀下，避开桶 30 天清理规则）。
 COS_INBOX_KEY = "queue/config.json"
 COS_DOOR = "cos"
-# 显式开关：默认关闭；仅置为 "1" 时才在 COS 失败或未配置时回退查 GitHub/jsDelivr 4 门。
-GITHUB_FALLBACK_ENV = "ARK_INBOX_GITHUB_FALLBACK"
 
-
-def _github_fallback_enabled() -> bool:
-    """是否显式开启了 GitHub/jsDelivr 备用门（默认关闭）。"""
-    return os.environ.get(GITHUB_FALLBACK_ENV, "").strip() == "1"
-
-
-def _alternates(url: str) -> list[str]:
-    """把 raw.githubusercontent.com 地址展开成 jsDelivr CDN + raw 源站列表（仅在显式开关开启时使用）。"""
-    prefix = "https://raw.githubusercontent.com/"
-    if not url.startswith(prefix):
-        return [url]
-    parts = url[len(prefix):].split("/", 3)
-    if len(parts) < 4:
-        return [url]
-    owner, repo, branch, path = parts
-    ref = f"gh/{owner}/{repo}@{branch}/{path}"
-    return [
-        f"https://fastly.jsdelivr.net/{ref}",
-        f"https://cdn.jsdelivr.net/{ref}",
-        f"https://gcore.jsdelivr.net/{ref}",
-        url,
-    ]
-
-
-# 记住最近一次成功应答的门域名，下一轮优先试它。
+# 记住最近一次成功应答的来源标识（加锁保护多线程读写）。
+_LAST_GOOD_LOCK = threading.Lock()
 _last_good = ""
 # 线程局部状态：记录本次 `_fetch_cos_once` 是否命中确定性 HTTP 404（对象不存在），用于 `_fetch` 零重试快退。
 _cos_probe_state = threading.local()
 
 
-def _netloc(url: str) -> str:
-    """取 http(s) 地址里的主机名部分，地址畸形时安全退回原串不抛异常。"""
-    parts = url.split("/")
-    return parts[2] if len(parts) > 2 else url
-
-
-def _fetch(url: str, timeout: int = 20, attempts: int = 3) -> dict | None:
-    """拉取待办文件：优先查 COS `relay/queue/config.json`，命中合法 JSON 立刻返回，0 次请求 GitHub/jsDelivr。
-
-    - COS 命中有效 JSON：立刻返回（即使打开了 GitHub 备用开关也不再白跑海外 4 门）；
-    - COS 失败且未显式开启 `ARK_INBOX_GITHUB_FALLBACK=1`（默认）：只重试 COS，全失败直接打 WARNING 返回 None；
-    - 显式开启 `ARK_INBOX_GITHUB_FALLBACK=1` 时，仅当 COS 失败或未配置才尝试 GitHub/jsDelivr 4 门并取最高版本。
-    """
-    global _last_good  # noqa: PLW0603 - 进程内记住最近可用的门
+def _fetch(url: str = "", timeout: int = 20, attempts: int = 3) -> dict | None:
+    """仅从国内腾讯云 COS 拉取 `relay/queue/config.json`；保留 `url` 形参兼容旧签名但绝不请求海外源。"""
+    global _last_good  # noqa: PLW0603 - 进程内记住最近可用来源
+    del url
     cos = _cos_client()
-    use_github = _github_fallback_enabled()
-    urls = _alternates(url) if use_github else []
-    if urls:
-        urls.sort(key=lambda u: _netloc(u) != _last_good)
-    doors = ([COS_DOOR] if cos is not None else []) + urls
-    if not doors:
-        _log_inbox.debug("待办文件未配置腾讯云 COS 且未开启 %s=1，不请求海外备用源", GITHUB_FALLBACK_ENV)
-        _log_inbox.warning("待办文件没配腾讯云存储，也未开启海外备用开关，本次不拉取")
+    if cos is None:
+        _log_inbox.warning("待办文件没配腾讯云存储，本次不拉取")
         return None
     errors: list[str] = []
     cos_not_found = False
@@ -111,69 +66,42 @@ def _fetch(url: str, timeout: int = 20, attempts: int = 3) -> dict | None:
     for i in range(attempts):
         rounds = i + 1
         before = errors[:]
-        if cos is not None and not cos_not_found:
-            _cos_probe_state.not_found = False
-            cos_data = _fetch_cos_once(cos, timeout, errors)
-            if cos_data is not None:
+        _cos_probe_state.not_found = False
+        cos_data = _fetch_cos_once(cos, timeout, errors)
+        if cos_data is not None:
+            with _LAST_GOOD_LOCK:
                 _last_good = COS_DOOR
-                _log_inbox.debug("待办文件命中腾讯云 COS（v%s），立即返回", cos_data.get("version") or "?")
-                _got_on_retry(i, before)
-                return cos_data
-            if getattr(_cos_probe_state, "not_found", False):
-                cos_not_found = True
-        if urls:
-            best: dict | None = None
-            best_ver = -1
-            fallback: dict | None = None
-            for u in urls:
-                data = _fetch_once(u, timeout, errors)
-                if data is None:
-                    continue
-                if fallback is None:
-                    fallback = data
-                    _last_good = _netloc(u)
-                try:
-                    ver = int(data.get("version") or 0)
-                except (TypeError, ValueError):
-                    ver = 0
-                if ver > best_ver:
-                    best, best_ver = data, ver
-                    if ver > 0:
-                        _last_good = _netloc(u)
-            if best is not None and best_ver > 0:
-                _log_inbox.debug("待办文件取自备用门中最新的一份 v%s", best_ver)
-                _got_on_retry(i, before)
-                return best
-            if fallback is not None:
-                _got_on_retry(i, before)
-                return fallback
-        if cos_not_found and not urls:
-            # COS 明确返回 404（当前无待办对象）且未开 GitHub 备用门：直接结束，不白等 9 秒重试
+            _log_inbox.debug("待办文件命中腾讯云 COS（v%s），立即返回", cos_data.get("version") or "?")
+            _got_on_retry(i, before)
+            return cos_data
+        if getattr(_cos_probe_state, "not_found", False):
+            cos_not_found = True
+            # COS 明确返回 404（当前无待办对象）：直接结束，不白等 9 秒重试
             break
         if i + 1 < attempts:
             time.sleep(3 * (i + 1))
-    if cos_not_found and not urls:
+    if cos_not_found:
         _log_inbox.info("待办文件在腾讯云 COS 不存在（HTTP 404），跳过重试")
         return None
-    _log_inbox.warning("待办文件一扇门都没取到（试了 %d 扇 × %d 轮）：%s",
-                       len(doors), rounds, "；".join(errors[-len(doors):]) or "无详情")
+    _log_inbox.warning("待办文件连不上腾讯云存储（试了 %d 轮）\n原因：%s",
+                       rounds, "；".join(errors[-3:]) or "无详情")
     return None
 
 
 def _got_on_retry(round_: int, errors: "list[str]") -> None:
     """前几轮没取到、后续重试成功时记一条 INFO 闭环（绝不写进日报）。"""
     if round_:
-        _log_inbox.info("待办文件前 %d 轮一扇门都没取到，第 %d 轮取到了\n前几轮：%s", round_, round_ + 1,
+        _log_inbox.info("待办文件前 %d 轮没取到，第 %d 轮取到了\n前几轮：%s", round_, round_ + 1,
                         "；".join(errors) or "无详情")
 
 
 def _cos_client():
-    """复用自更新模块的 COS 客户端；未配齐 COS_* 时返回 None。"""
+    """复用自更新模块的 COS 客户端；未配齐 COS_* 时返回 None，初始化异常记告警。"""
     from ark_relay.features import selfupdate  # noqa: PLC0415 - selfupdate 绝不反引 inbox
     try:
         return selfupdate._cos()
     except Exception:  # noqa: BLE001 - COS 初始化失败不应抛炸外层
-        _log_inbox.debug("待办：COS 客户端建不起来", exc_info=True)
+        _log_inbox.warning("待办文件：腾讯云存储初始化失败，本次跳过拉取", exc_info=True)
         return None
 
 
@@ -201,40 +129,33 @@ def _fetch_cos_once(cos, timeout: int = 20,
         if errors is not None:
             errors.append(f"{COS_DOOR}: {exc}")
         return None
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        _log_inbox.warning("COS 上的待办文件不是合法 JSON: %s", exc)
-        return None
-    return data if isinstance(data, dict) else None
-
-
-def _fetch_once(url: str, timeout: int = 20,
-                errors: "list[str] | None" = None) -> dict | None:
-    """向单个备用 HTTP 地址拉取待办 JSON（失败仅记 debug，全门失败再由 _fetch 统一打 WARNING）。"""
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "ark-relay"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
-    except (urllib.error.URLError, OSError, ValueError,
-            http.client.HTTPException) as exc:
-        _log_inbox.debug("待办：%s 没答应（%s）", _netloc(url), exc)
+    except Exception as exc:  # noqa: BLE001 - 签名等意外错误回报而不崩溃
+        _log_inbox.debug("待办文件向腾讯云存储发请求失败：%s", exc)
+        _log_inbox.warning("待办文件向腾讯云存储发请求失败", exc_info=True)
         if errors is not None:
-            errors.append(f"{_netloc(url)}: {exc}")
+            errors.append(f"{COS_DOOR}: {exc}")
         return None
     try:
         data = json.loads(raw)
     except json.JSONDecodeError as exc:
-        _log_inbox.warning("待办文件不是合法 JSON: %s", exc)
+        _log_inbox.debug("腾讯云存储上的待办文件内容损坏：%s", exc)
+        _log_inbox.warning("腾讯云存储上的待办文件内容损坏，解析不出来", exc_info=True)
+        if errors is not None:
+            errors.append(f"{COS_DOOR}: 内容损坏（{exc}）")
         return None
-    return data if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        _log_inbox.warning("腾讯云存储上的待办文件顶层不是对象，已忽略")
+        if errors is not None:
+            errors.append(f"{COS_DOOR}: 顶层不是对象")
+        return None
+    return data
 
 
 class Inbox:
     """记住已执行过的最高待办版本号，仅对严格更新的版本执行一次全部指令。"""
 
     def __init__(self, state_dir: Path, url: str = "", automas_dir: Path | None = None):
-        self.url = url or DEFAULT_URL
+        self.url = url
         self.state_dir = Path(state_dir)
         self.automas_dir = automas_dir
         self.last_fetch_ok = True
@@ -243,19 +164,39 @@ class Inbox:
         from ark_relay.core.statestore import StateStore  # noqa: PLC0415
         return StateStore(self.state_dir)
 
+    def _read_applied_version(self) -> int:
+        raw = self._store().get("queues", "inbox_version", fresh=True)
+        try:
+            return int(str(raw or 0).strip() or 0)
+        except (TypeError, ValueError):
+            _log_inbox.debug("状态库待办版本号格式不对：%r", raw)
+            _log_inbox.warning("状态库里记录的待办版本号格式不对，按 0 处理")
+            return 0
+
     @property
     def applied_version(self) -> int:
         try:
-            return int(str(self._store().get("queues", "inbox_version") or 0).strip() or 0)
-        except (TypeError, ValueError):
+            return self._read_applied_version()
+        except (StateCorruptError, OSError):
+            _log_inbox.warning("读不出已执行的待办版本号，本次按 0 返回", exc_info=True)
             return 0
 
-    def _remember(self, version: int) -> None:
-        self._store().set("queues", "inbox_version", str(version))
+    def _remember(self, version: int) -> bool:
+        try:
+            self._store().set("queues", "inbox_version", str(version))
+            return True
+        except (StateCorruptError, OSError):
+            _log_inbox.error("待办版本号 %s 写不进状态库，下次开机会重复执行这一批指令", version, exc_info=True)
+            return False
 
     def poll(self) -> tuple[int, list[str]]:
         """拉取一次待办文件并在版本严格更新时应用，返回 `(当前版本号, 回执消息行)`。"""
-        have = self.applied_version
+        try:
+            have = self._read_applied_version()
+        except (StateCorruptError, OSError):
+            _log_inbox.error("状态库读不出已执行待办版本号，本次跳过待办执行以免重复重跑", exc_info=True)
+            self.last_fetch_ok = False
+            return 0, []
         data = self._fetch_or_none()
         self.last_fetch_ok = data is not None
         if data is None:
@@ -264,7 +205,7 @@ class Inbox:
         try:
             version = int(data.get("version") or 0)
         except (TypeError, ValueError):
-            _log_inbox.warning("待办文件的 version 不是整数，忽略")
+            _log_inbox.warning("待办文件的版本号不是整数，忽略")
             return have, []
 
         if version <= have:
@@ -273,7 +214,7 @@ class Inbox:
         note = str(data.get("note") or "").strip()
         commands = data.get("commands")
         if not isinstance(commands, list):
-            _log_inbox.warning("待办文件 v%s 没有 commands 数组，忽略", version)
+            _log_inbox.warning("待办文件 v%s 缺少指令列表，忽略", version)
             return have, []
 
         name = str(data.get("name") or "").strip()
@@ -284,7 +225,8 @@ class Inbox:
             _log_inbox.exception("待办 v%s 应用中途出错", version)
             messages = [f"✗ 应用中途出错：{exc}。出错前的指令已生效，出错后的没有；"
                         "这批指令不会再执行一遍——请核对设置，没生效的指令用新版本重发"]
-        self._remember(version)
+        if not self._remember(version):
+            messages.append("✗ 本批待办版本号未能写入状态库，下次会重跑，请尽快核对")
         head = texts.CONFIG_FAILED if receipt_failed(messages) else texts.INBOX_APPLIED
         title = f"{head}：{name}" if name else head
         body = [f"{both_clocks(datetime.now(tz=SERVER_TZ))} · {label_version(version)}"]
@@ -293,22 +235,20 @@ class Inbox:
         return version, [title, "", *body, "", *messages]
 
     def _fetch_or_none(self) -> dict | None:
-        data = _fetch(self.url)
-        if data is None and self.url != DEFAULT_URL:
-            _log_inbox.warning("配置的待办地址 %s 一扇门都取不到，改试内置地址 %s", self.url, DEFAULT_URL)
-            data = _fetch(DEFAULT_URL)
-            if data is not None:
-                self.url = DEFAULT_URL
-                _log_inbox.warning("内置地址取到了：.env 里的 ARK_INBOX_URL 指着一个已经不存在的文件，请删掉那一行")
-        return data
+        """只查腾讯云 COS，绝不擅自覆写 self.url。"""
+        return _fetch(self.url)
 
     def _apply(self, commands: list) -> list[str]:
         out: list[str] = []
-        others = [c for c in commands if isinstance(c, dict)]
         from ark_relay.features import hardlock  # noqa: PLC0415
         locked = hardlock.active(self.state_dir)
 
-        for cmd in others:
+        for idx, cmd in enumerate(commands, 1):
+            if not isinstance(cmd, dict):
+                _log_inbox.debug("待办第 %d 条格式不是字典（%s）", idx, type(cmd).__name__)
+                _log_inbox.warning("待办第 %d 条格式不对，已跳过", idx)
+                out.append(f"✗ 待办第 {idx} 条格式不是字典，已跳过")
+                continue
             act = cmd.get("action")
             if locked and act not in hardlock.ORDERS_WHILE_LOCKED:
                 out.append("✗ " + hardlock.refused(f"信箱指令「{act}」"))

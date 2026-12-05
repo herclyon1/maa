@@ -66,14 +66,25 @@ if [ -z "${WINRUN_DRY_RUN:-}" ]; then
   fi
 fi
 
-HOST="${ARK_HOST:-100.65.39.119}"
+# 游戏机地址只从 lib/host_env.sh 取（唯一出处）；找不到就大声报错退出，不猜地址
+ARK_HOST_ENV_LIB="$(dirname "${BASH_SOURCE[0]}")/lib/host_env.sh"
+if [ ! -f "$ARK_HOST_ENV_LIB" ]; then
+  echo "winrun.sh: 找不到 ${ARK_HOST_ENV_LIB}（游戏机地址的唯一出处），不知道该连哪台机器" >&2
+  exit 1
+fi
+# shellcheck source=lib/host_env.sh
+. "$ARK_HOST_ENV_LIB"
+HOST="$ARK_GAME_HOST"
 USER_AT="Administrator@${HOST}"
 BUSY_NAMES='MAA,MaaEnd,Endfield,ok-ww,Client-Win64-Shipping,dnplayer'
+# 关机守卫是必需的：找不到就什么都不跑（原来找不到时整段守卫静默跳过，关机命令畅通无阻）。
 ARK_SG_LIB="$(dirname "${BASH_SOURCE[0]}")/lib/shutdown-guard.sh"
-if [ -f "$ARK_SG_LIB" ]; then
-  # shellcheck source=lib/shutdown-guard.sh
-  . "$ARK_SG_LIB"
+if [ ! -f "$ARK_SG_LIB" ]; then
+  echo "winrun.sh: 找不到 ${ARK_SG_LIB}（关机守卫），不跑任何远程命令" >&2
+  exit 5
 fi
+# shellcheck source=lib/shutdown-guard.sh
+. "$ARK_SG_LIB"
 
 # 连接复用。一次 winrun 里要开五六条 ssh/scp，每条重新握手＋认证要一两秒；
 # 跨境链路更明显。ControlMaster 让后面的都走第一条已经建好的通道，
@@ -165,8 +176,9 @@ if [ "${1:-}" = "--put" ]; then
   if [ "$PARENT" != "$DEST" ]; then
     MK_B64=$(printf '%s' "New-Item -ItemType Directory -Force -Path '${PARENT}' | Out-Null" \
              | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')
-    ssh "${SSH_OPTS[@]}" -o ConnectTimeout=30 "$USER_AT" \
-      "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -NoProfile -EncodedCommand ${MK_B64}" >/dev/null 2>&1 || true
+    MK_ERR=$(ssh "${SSH_OPTS[@]}" -o ConnectTimeout=30 "$USER_AT" \
+      "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -NoProfile -EncodedCommand ${MK_B64}" 2>&1 >/dev/null) || {
+      echo "winrun --put: 远端父目录 ${PARENT} 建不起来：$(tr -d '\r' <<<"$MK_ERR" | tail -2)" >&2; exit 1; }
   fi
   scp -q "${SSH_OPTS[@]}" -o ConnectTimeout=30 "$LOCAL" "${USER_AT}:${DEST}" || {
     echo "winrun --put: 传输失败（上面是 scp 的报错）" >&2; exit 1; }
@@ -216,30 +228,42 @@ if [ "${1:-}" = "--py1" ]; then
   LOCAL_PY="${2:?用法: winrun.sh --py1 <本地 .py 文件> [参数...]}"
   [ -f "$LOCAL_PY" ] || { echo "找不到 $LOCAL_PY" >&2; exit 1; }
   shift 2
+  # 和 --py 一样的两道发送前闸门（12-05 前 --py1 漏了这两道）
+  preflight_scan_check "$LOCAL_PY" || exit 2
+  preflight_timefilter_check "$LOCAL_PY" || exit 2
+  # 每次调用用唯一的文件名和任务名（同 --py）：两个会话同时 --py1 时不再互相覆盖、互相杀进程。
+  RUN_ID="py1-$$-$(date +%s)"
+  PY1_TASK="winrun-${RUN_ID}"
+  PY1_PY_WIN="C:\\ProgramData\\winrun-${RUN_ID}.py"
+  PY1_PS1_WIN="C:\\ProgramData\\winrun-${RUN_ID}.ps1"
+  PY1_OUT_WIN="C:\\ProgramData\\winrun-${RUN_ID}.out"
   PY1_GUARD_PS=""
   if [ -f "$ARK_SG_LIB" ]; then
     _sg_rc=0
-    ark_sg_preflight py1 "winrun --py1" "$USER_AT" "$BUSY_NAMES" 'C:\ProgramData\winrun.out' "$LOCAL_PY" "$*" || _sg_rc=$?
+    ark_sg_preflight py1 "winrun --py1" "$USER_AT" "$BUSY_NAMES" "$PY1_OUT_WIN" "$LOCAL_PY" "$*" || _sg_rc=$?
     { [ "$_sg_rc" = 0 ] || [ "$_sg_rc" = 10 ]; } || exit 5
     [ "$_sg_rc" = 10 ] && PY1_GUARD_PS="$ARK_SG_SNIPPET"
   fi
-  scp -q "${SSH_OPTS[@]}" -o ConnectTimeout=30 "$LOCAL_PY" "${USER_AT}:C:/ProgramData/winrun-run.py"
+  if [ -n "${WINRUN_DRY_RUN:-}" ]; then
+    echo "winrun: 闸门放行（dry-run，未发送）"
+    exit 0
+  fi
   ARGS="$*"
   TMP="$(mktemp)"
   LOCAL_PS1="$(mktemp)"
+  PY1_ERR="$(mktemp)"
+  trap 'rm -f "$TMP" "$LOCAL_PS1" "$PY1_ERR"' EXIT
+  scp -q "${SSH_OPTS[@]}" -o ConnectTimeout=30 "$LOCAL_PY" "${USER_AT}:$(tr '\\' '/' <<<"$PY1_PY_WIN")" \
+    || { echo "winrun1: 脚本送不上机（scp 失败）" >&2; exit 3; }
   {
     printf '\xef\xbb\xbf'
     cat <<PS1EOF
 \$ErrorActionPreference = "SilentlyContinue"
-Remove-Item C:\\ProgramData\\winrun.out -Force -ErrorAction SilentlyContinue
 ${PY1_GUARD_PS}
-# 先清上一轮残留：脚本超时（比如误遍历整个 APPDATA）时任务会被注销，但 python
-# 进程还在，占着 winrun.out，下一次调用只能拿到 0 字节空文件。2026-08-24 连着
-# 两次静默失败就是这么来的，表面看像断网。
+# 上一轮超时（任务注销了、python 还在跑）的残留：只收超过 6 分钟的那些，别的会话正在跑的 --py1 不碰。
 Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
-  Where-Object { \$_.CommandLine -like "*winrun-run.py*" } |
+  Where-Object { \$_.CommandLine -like "*winrun-py1-*" -and ((Get-Date) - \$_.CreationDate).TotalSeconds -gt 360 } |
   ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }
-Unregister-ScheduledTask -TaskName "winrun-py1" -Confirm:\$false -ErrorAction SilentlyContinue
 # 动态解析游戏机现役最新 Python（优先中继无版本号运行环境，其次按注册表语义版本降序取最高版）
 \$py = "C:\\Program Files\\ArkRelay\\runtime\\python\\python.exe"
 if (-not (Test-Path -LiteralPath \$py)) {
@@ -263,44 +287,57 @@ if (-not (Test-Path -LiteralPath \$py)) {
     }
   } | Sort-Object Ver -Descending | Select-Object -First 1 -ExpandProperty Exe
 if (-not \$pwshExe) { \$pwshExe = Join-Path \$PSHOME 'pwsh.exe' }
-\$inner = '[Console]::OutputEncoding=[Text.Encoding]::UTF8; \$env:PYTHONUTF8=1; \$env:PYTHONIOENCODING="utf-8"; & "' + \$py + '" C:\\ProgramData\\winrun-run.py $ARGS *>&1 | Out-File -FilePath C:\\ProgramData\\winrun.out -Encoding utf8'
+# 脚本自己的退出码写在输出最后一行（[winrun-rc] N，同 --py 的暗号），本地取出来原样退出。
+\$inner = '[Console]::OutputEncoding=[Text.Encoding]::UTF8; \$env:PYTHONUTF8=1; \$env:PYTHONIOENCODING="utf-8"; & "' + \$py + '" ${PY1_PY_WIN} $ARGS *>&1 | Out-File -FilePath ${PY1_OUT_WIN} -Encoding utf8; Add-Content -LiteralPath ${PY1_OUT_WIN} -Value ("[winrun-rc] " + \$LASTEXITCODE) -Encoding utf8'
 \$b64 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes(\$inner))
 \$act = New-ScheduledTaskAction -Execute \$pwshExe -Argument ("-WindowStyle Hidden -NoProfile -ExecutionPolicy Bypass -EncodedCommand " + \$b64)
 \$pri = New-ScheduledTaskPrincipal -UserId "administrator" -LogonType Interactive -RunLevel Highest
-Register-ScheduledTask -TaskName "winrun-py1" -Action \$act -Principal \$pri -Force | Out-Null
-Start-ScheduledTask -TaskName "winrun-py1"
+Register-ScheduledTask -TaskName "${PY1_TASK}" -Action \$act -Principal \$pri -Force | Out-Null
+Start-ScheduledTask -TaskName "${PY1_TASK}"
 # 等它跑完：任务状态回到 Ready 就算结束，最多等 5 分钟。
 for (\$i = 0; \$i -lt 150; \$i++) {
   Start-Sleep -Milliseconds 2000
-  if ((Get-ScheduledTask -TaskName "winrun-py1").State -ne "Running") { break }
+  if ((Get-ScheduledTask -TaskName "${PY1_TASK}").State -ne "Running") { break }
 }
-Unregister-ScheduledTask -TaskName "winrun-py1" -Confirm:\$false -ErrorAction SilentlyContinue
+Unregister-ScheduledTask -TaskName "${PY1_TASK}" -Confirm:\$false -ErrorAction SilentlyContinue
 PS1EOF
   } > "$LOCAL_PS1"
-  scp -q "${SSH_OPTS[@]}" -o ConnectTimeout=30 "$LOCAL_PS1" "${USER_AT}:C:/ProgramData/winrun1.ps1" \
-    || { echo "winrun1: 送不上去 ps1（scp 失败）" >&2; rm -f "$TMP" "$LOCAL_PS1"; exit 3; }
-  # 严格走 pwsh 7（零 5.1 回退）；计划任务是否成功看产出文件。
+  scp -q "${SSH_OPTS[@]}" -o ConnectTimeout=30 "$LOCAL_PS1" "${USER_AT}:$(tr '\\' '/' <<<"$PY1_PS1_WIN")" \
+    || { echo "winrun1: 送不上去 ps1（scp 失败）" >&2; exit 3; }
+  # 严格走 pwsh 7（零 5.1 回退）。这一步的退出码和报错留着：没有 pwsh 7（127）、连不上，都要说出来。
+  PY1_RC=0
   ssh "${SSH_OPTS[@]}" -o ConnectTimeout=330 "$USER_AT" \
-    'if exist "C:\Program Files\PowerShell\7\pwsh.exe" ("C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -ExecutionPolicy Bypass -File C:\ProgramData\winrun1.ps1) else (echo WINRUN_NO_PWSH7 >&2 & exit /b 127)' \
-    >/dev/null 2>&1 || true
-  if ! scp -q "${SSH_OPTS[@]}" -o ConnectTimeout=30 "${USER_AT}:C:/ProgramData/winrun.out" "$TMP" 2>/dev/null; then
-    echo "winrun1: 远端没有产生 winrun.out（计划任务可能没跑起来）" >&2
-    rm -f "$TMP" "$LOCAL_PS1"; exit 4
+    "if exist \"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" (\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -NoProfile -ExecutionPolicy Bypass -File ${PY1_PS1_WIN}) else (echo WINRUN_NO_PWSH7 >&2 & exit /b 127)" \
+    >/dev/null 2>"$PY1_ERR" || PY1_RC=$?
+  if ! scp -q "${SSH_OPTS[@]}" -o ConnectTimeout=30 "${USER_AT}:$(tr '\\' '/' <<<"$PY1_OUT_WIN")" "$TMP" 2>/dev/null; then
+    echo "winrun1: 远端没有产生输出文件（计划任务可能没跑起来；ssh rc=${PY1_RC}）" >&2
+    [ -s "$PY1_ERR" ] && tail -3 "$PY1_ERR" | sed 's/^/  /' >&2
+    exit 4
   fi
+  ssh "${SSH_OPTS[@]}" -o ConnectTimeout=30 "$USER_AT" "del /Q ${PY1_PY_WIN} ${PY1_PS1_WIN} ${PY1_OUT_WIN}" >/dev/null 2>&1 \
+    || echo "winrun1: 远端这次的 winrun-${RUN_ID}.* 没删掉（十分钟后 --py 会顺手清）" >&2
+  if [ -n "$PY1_GUARD_PS" ] && grep -q 'WINPS_REFUSED: ' "$TMP"; then
+    busy=$(sed -n 's/.*WINPS_REFUSED: //p' "$TMP" | tr -d '\r' | head -1)
+    echo "winrun1: 拒绝关机——${busy}。请先处理完当前任务或故障。" >&2
+    exit 5
+  fi
+  RC=$(sed -n 's/^\[winrun-rc\] //p' "$TMP" | tail -1 | tr -d '\r')
+  { grep -v '^\[winrun-rc\] ' "$TMP" || true; } > "$TMP.clean"
+  mv "$TMP.clean" "$TMP"
   if [ ! -s "$TMP" ]; then
     # 和 --py 同样的道理：空输出不是成功。--py1 走计划任务，最常见的原因是
     # 交互会话不存在（没登录）或任务被策略拦下。
     echo "winrun1: 脚本没有任何输出（0 字节）。检查是否有交互桌面会话在。" >&2
-    rm -f "$TMP" "$LOCAL_PS1"; exit 5
-  fi
-  if [ -n "$PY1_GUARD_PS" ] && grep -q 'WINPS_REFUSED: ' "$TMP"; then
-    busy=$(sed -n 's/.*WINPS_REFUSED: //p' "$TMP" | tr -d '\r' | head -1)
-    echo "winrun1: 拒绝关机——${busy}。请先处理完当前任务或故障。" >&2
-    rm -f "$TMP" "$LOCAL_PS1"; exit 5
+    exit 5
   fi
   "$MAC_PY" -c "$STRIP" "$TMP"
-  rm -f "$TMP" "$LOCAL_PS1"
-  exit 0
+  case "$RC" in
+    0) exit 0 ;;
+    '') echo "winrun1: 远端脚本没有报出退出码——多半是 5 分钟到了被打断，或进程被杀" >&2; exit 1 ;;
+    *[!0-9]*) echo "winrun1: 远端退出码读不懂（${RC}）" >&2; exit 1 ;;
+    *) echo "winrun1: 远端脚本以退出码 ${RC} 结束（上面是它的输出）" >&2
+       [ "$RC" -ge 1 ] && [ "$RC" -le 255 ] && exit "$RC"; exit 1 ;;
+  esac
 fi
 
 if [ "${1:-}" = "--py" ]; then
@@ -340,7 +377,8 @@ if [ "${1:-}" = "--py" ]; then
   REMOTE_GUARD="C:/ProgramData/winrun-guard-${RUN_ID}.py"
   REMOTE_OUT="C:/ProgramData/winrun-${RUN_ID}.out"
   TMP="$(mktemp)"
-  trap 'rm -f "$TMP" "$TMP.guard"' EXIT
+  STAGE=""
+  trap 'rm -f "$TMP" "$TMP.guard" "$TMP.err"; [ -z "$STAGE" ] || rm -rf "$STAGE"' EXIT
 
   # ① 上一轮的残留由**看门狗自己顺手收**（见下面 guard 里那几行），不再单开一次 pwsh。
   #
@@ -464,11 +502,17 @@ GUARD
             if _hits:
                 _refuse = "任务在跑: " + ", ".join(_hits)
             else:
-                _sf = r"C:\ProgramData\ark-relay\state\state.json"
-                if os.path.exists(_sf):
-                    with open(_sf, encoding="utf-8") as _fh:
-                        _st = _json.loads(_fh.read())
-                    _ah = (_st.get("modes") or {}).get("alarm_hold") if isinstance(_st, dict) else None
+                # 故障留机锁只在中继的状态库 state.db 里（唯一真源），只读打开查 modes.alarm_hold
+                _db = r"C:\ProgramData\ark-relay\state\state.db"
+                if os.path.exists(_db):
+                    import pathlib as _pl, sqlite3 as _sq
+                    _con = _sq.connect(_pl.Path(_db).as_uri() + "?mode=ro", uri=True, timeout=5)
+                    try:
+                        _row = _con.execute("SELECT value FROM kv WHERE section=? AND key=?",
+                                            ("modes", "alarm_hold")).fetchone()
+                    finally:
+                        _con.close()
+                    _ah = _json.loads(_row[0]) if _row else None
                     if _ah is not None:
                         if not isinstance(_ah, dict) or not str(_ah.get("until") or "").strip():
                             _refuse = "故障留机锁状态损坏(缺少 until)"
@@ -556,14 +600,18 @@ BOOTEOF
   # 送文件和跑脚本合成**一次** ssh：`tar xzf -` 先把这一趟要用的文件解出来，
   # `&&` 保证解包成功才跑（解包失败就没有任何暗号回来，走下面的「没有输出」那条路）。
   # 2026-09-08 实测：分成两次是 4.8 秒，合并成一次 2.6 秒——跨境每一次往返都是钱。
+  # `|| PIPE_RC=$?`：under set -e a failed ssh/tar used to end the script right here, before the
+  # message below and the STAGE cleanup (Gemini B 12-05 P0-4). Its stderr is kept for that message.
+  PIPE_RC=0
   RAW=$( (cd "$STAGE" && COPYFILE_DISABLE=1 tar --no-mac-metadata -czf - .) \
         | ssh "${SSH_OPTS[@]}" -o ConnectTimeout=30 -o ServerAliveInterval=15 \
           -o ServerAliveCountMax=$(( WINRUN_TIMEOUT / 15 + 4 )) "$USER_AT" \
-          "tar xzf - -C C:/ProgramData && $RUN_CMD" 2>/dev/null | tr -d '\r')
+          "tar xzf - -C C:/ProgramData && $RUN_CMD" 2>"$TMP.err" | tr -d '\r') || PIPE_RC=$?
   rm -rf "$STAGE"
   B64=$(sed -n 's/^WINRUN_B64=//p' <<<"$RAW")
   if [ -z "$B64" ]; then
-    echo "winrun: 远端没有产生输出（脚本可能根本没跑起来，或机器不可达）" >&2
+    echo "winrun: 远端没有产生输出（脚本可能根本没跑起来，或机器不可达；管道 rc=${PIPE_RC}）" >&2
+    [ -s "$TMP.err" ] && tail -3 "$TMP.err" | tr -d '\r' | sed 's/^/  /' >&2
     exit 4
   fi
   printf '%s' "$B64" | base64 -d > "$TMP" 2>/dev/null || {
@@ -613,10 +661,17 @@ MODE="cmd"
 if [ "${1:-}" = "--ps" ]; then MODE="ps"; shift; fi
 CMD="${1:?用法: winrun.sh [--ps|--get] '<命令或路径>'}"
 
+# 每次调用用唯一的远端文件名（同 --py）：共用 winrun.ps1 / winrun.out 时，两个会话同时调用会
+# 互相覆盖；上一轮的僵尸攥着 winrun.out 时旧文件既删不掉、新结果也写不进，读回来的就是上一轮的输出。
+# 名字唯一了，不用先删旧文件，也读不到别人的结果；十分钟前的残留由 --py 的看门狗顺手收掉（winrun-*）。
+RUN_ID="cmd-$$-$(date +%s)"
+REMOTE_PS="C:/ProgramData/winrun-${RUN_ID}.ps1"
+REMOTE_OUT="C:/ProgramData/winrun-${RUN_ID}.out"
+REMOTE_OUT_WIN="C:\ProgramData\winrun-${RUN_ID}.out"
 CMD_GUARD_PS=""
 if [ -f "$ARK_SG_LIB" ]; then
   _sg_rc=0
-  ark_sg_preflight "$MODE" "winrun" "$USER_AT" "$BUSY_NAMES" 'C:\ProgramData\winrun.out' "$CMD" || _sg_rc=$?
+  ark_sg_preflight "$MODE" "winrun" "$USER_AT" "$BUSY_NAMES" "$REMOTE_OUT_WIN" "$CMD" || _sg_rc=$?
   { [ "$_sg_rc" = 0 ] || [ "$_sg_rc" = 10 ]; } || exit 5
   [ "$_sg_rc" = 10 ] && CMD_GUARD_PS="$ARK_SG_SNIPPET"
 fi
@@ -641,35 +696,52 @@ LOCAL_PS="$(mktemp)"
     echo '$OutputEncoding = [Text.Encoding]::UTF8'
     echo '$env:PYTHONUTF8 = "1"'
     echo '$env:PYTHONIOENCODING = "utf-8"'
-    printf '$out = & {\n%s\n} 2>&1 | Out-String\n' "$CMD"
+    # 命令自己的成败（同 pwsh -Command 的规矩）：最后一句成功 → 0；最后一句失败 → 它的退出码
+    # （原生程序）或 1；抛异常 → 1。写在输出末行 [winrun-rc] N，本地取出来原样退出。
+    echo '$global:LASTEXITCODE = 0; $global:__wok = $true; $global:__wthrew = $false'
+    printf '$out = & { try {\n%s\n$global:__wok = $? } catch { $_ | Out-String; $global:__wthrew = $true } } 2>&1 | Out-String\n' "$CMD"
+    echo '$rc = if ($__wthrew) { 1 } elseif ($__wok) { 0 } elseif ($LASTEXITCODE) { $LASTEXITCODE } else { 1 }'
   else
     # chcp 65001 first: cmd's default codepage here is 936, so a UTF-8
     # command line reaches it as mojibake before it ever runs.
     echo '$enc = [Console]::OutputEncoding'
     echo '[Console]::OutputEncoding = [Text.Encoding]::UTF8'
-    printf '$out = & cmd /c "chcp 65001 >nul & %s" 2>&1 | Out-String\n' "$CMD"
+    # 命令原样放进单引号 here-string：PowerShell 不再展开里面的 $ 和 `，" 也不会提前截断字符串。
+    printf "\$__cmd = @'\n%s\n'@\n" "$CMD"
+    echo '$out = & cmd /c "chcp 65001 >nul & $__cmd" 2>&1 | Out-String'
+    echo '$rc = $LASTEXITCODE'
     echo '[Console]::OutputEncoding = $enc'
   fi
-  echo '[IO.File]::WriteAllText("C:\ProgramData\winrun.out", $out, (New-Object Text.UTF8Encoding($false)))'
+  echo 'if ($out -and -not $out.EndsWith("`n")) { $out += "`n" }'
+  echo '$out += "[winrun-rc] $rc`n"'
+  printf '[IO.File]::WriteAllText("%s", $out, (New-Object Text.UTF8Encoding($false)))\n' "$REMOTE_OUT_WIN"
 } > "$LOCAL_PS"
 
-# Delete the previous output first. Without this, a command that fails to
-# produce output leaves the last run's file in place - and reading that as if
-# it were the current result is exactly how stale data gets reported as fresh.
-ssh "${SSH_OPTS[@]}" -o ConnectTimeout=30 "$USER_AT" 'del /Q C:\ProgramData\winrun.out 2>nul' >/dev/null 2>&1 || true
-scp -q "${SSH_OPTS[@]}" -o ConnectTimeout=30 "$LOCAL_PS" "${USER_AT}:C:/ProgramData/winrun.ps1"
-# 严格使用 PowerShell 7（pwsh.exe），找不到直接 fail-closed 报错退出，零 5.1 回退。
-ssh "${SSH_OPTS[@]}" -o ConnectTimeout=90 "$USER_AT" \
-  'if exist "C:\Program Files\PowerShell\7\pwsh.exe" ("C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -ExecutionPolicy Bypass -File C:\ProgramData\winrun.ps1) else (echo WINRUN_NO_PWSH7 >&2 & exit /b 127)' \
-  >/dev/null 2>&1 || true
 TMP="$(mktemp)"
-trap 'rm -f "$TMP" "$LOCAL_PS"' EXIT
+RUN_ERR="$(mktemp)"
+trap 'rm -f "$TMP" "$LOCAL_PS" "$RUN_ERR"' EXIT
+scp -q "${SSH_OPTS[@]}" -o ConnectTimeout=30 "$LOCAL_PS" "${USER_AT}:${REMOTE_PS}" \
+  || { echo "winrun: 脚本送不上机（scp 失败，上面是它的报错）" >&2; exit 3; }
+# 严格使用 PowerShell 7（pwsh.exe），找不到直接 fail-closed 报错退出，零 5.1 回退。
+# 远端命令自己的成败写在输出文件里；这一步的退出码和报错留着，输出文件取不回时一起报出来。
+RUN_RC=0
+ssh "${SSH_OPTS[@]}" -o ConnectTimeout=90 "$USER_AT" \
+  "if exist \"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" (\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -NoProfile -ExecutionPolicy Bypass -File ${REMOTE_PS//\//\\}) else (echo WINRUN_NO_PWSH7 >&2 & exit /b 127)" \
+  >/dev/null 2>"$RUN_ERR" || RUN_RC=$?
 # 取不回输出文件是硬错误：说明脚本压根没跑（机器不可达 / pwsh 没起来），
 # 而不是「这条命令没有输出」。这两件事必须分开报，混在一起就是静默失败。
-if ! scp -q "${SSH_OPTS[@]}" -o ConnectTimeout=30 "${USER_AT}:C:/ProgramData/winrun.out" "$TMP" 2>/dev/null; then
-  echo "winrun: 远端没有产生 winrun.out（命令没跑起来，或机器不可达）" >&2
+if ! scp -q "${SSH_OPTS[@]}" -o ConnectTimeout=30 "${USER_AT}:${REMOTE_OUT}" "$TMP" 2>/dev/null; then
+  echo "winrun: 远端没有产生 ${REMOTE_OUT##*/}（命令没跑起来，或机器不可达；ssh rc=${RUN_RC}）" >&2
+  [ -s "$RUN_ERR" ] && sed 's/^/  /' "$RUN_ERR" >&2
   exit 4
 fi
+# 用完即删；删不掉要说出来（不影响这次结果：名字唯一，下一次读不到它）
+ssh "${SSH_OPTS[@]}" -o ConnectTimeout=30 "$USER_AT" "del /Q ${REMOTE_PS//\//\\} ${REMOTE_OUT_WIN}" >/dev/null 2>&1 \
+  || echo "winrun: 远端这次的 ${REMOTE_PS##*/} / ${REMOTE_OUT##*/} 没删掉（十分钟后 --py 会顺手清）" >&2
+# 末行 [winrun-rc] N 是远端命令自己的退出码；没有这一行说明包装脚本没跑完，按失败算。
+RC=$(sed -n 's/^\[winrun-rc\] //p' "$TMP" | tail -1 | tr -d '\r')
+{ grep -v '^\[winrun-rc\] ' "$TMP" || true; } > "$TMP.clean"
+mv "$TMP.clean" "$TMP"
 # 空输出在 cmd/ps 模式下可能是合法的（比如 Get-Process 没匹配到），
 # 所以不当失败，但要在 stderr 说一声，免得又被当成「成功且无事发生」。
 [ -s "$TMP" ] || echo "winrun: 命令执行了，但没有任何输出（可能正常，也可能是命令写错了）" >&2
@@ -679,3 +751,11 @@ if [ -n "$CMD_GUARD_PS" ] && grep -q 'WINPS_REFUSED: ' "$TMP"; then
   exit 5
 fi
 "$MAC_PY" -c "$STRIP" "$TMP"
+case "$RC" in
+  0) exit 0 ;;
+  '') echo "winrun: 远端没写出退出码（包装脚本没跑完），按失败算" >&2; exit 1 ;;
+  *[!0-9]*) echo "winrun: 远端命令以 ${RC} 结束" >&2; exit 1 ;;
+  *) echo "winrun: 远端命令以 ${RC} 结束" >&2
+     if [ "$RC" -ge 1 ] && [ "$RC" -le 255 ]; then exit "$RC"; fi
+     exit 1 ;;
+esac

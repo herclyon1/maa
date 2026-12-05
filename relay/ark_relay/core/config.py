@@ -124,6 +124,45 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
         raise
 
 
+# How many backups of one file backup_file keeps.
+BACKUP_KEEP = 5
+
+
+def backup_dir(src: Path, state_dir=None) -> Path:
+    """Where backup_file keeps the backups of `src`: <state dir>/backups/<file name>/."""
+    sd = state_dir or os.environ.get("ARK_STATE_DIR") or "./ark-state"
+    return Path(sd) / "backups" / Path(src).name
+
+
+def backup_file(src: Path, tag: str = "", state_dir=None, keep: int = BACKUP_KEEP) -> Path:
+    """The one way the relay backs a file up before changing it. Returns the backup.
+
+    The copy goes to <state dir>/backups/<file name>/, never beside the file:
+    AUTO-MAS copies a script's whole ConfigFile folder into the program's own
+    config folder before every run, so a backup left there was carried along
+    each time, and nothing ever cleared the ones left in automas/config. The
+    name is `<file name>.<YYYYmmdd-HHMMSS-ffffff>[-<tag>].bak`, so name order is
+    age order; only the newest `keep` of that file are kept (the one just made
+    always among them). Raises OSError when the copy cannot be made, so the
+    caller changes nothing; a backup that cannot be pruned is only logged.
+    """
+    src = Path(src)
+    d = backup_dir(src, state_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    bak = d / f"{src.name}.{stamp}{'-' + tag if tag else ''}.bak"
+    atomic_write_bytes(bak, src.read_bytes())
+    prefix = f"{src.name}."
+    found = sorted(p for p in d.iterdir()
+                   if p.is_file() and p.name.startswith(prefix) and p.name.endswith(".bak"))
+    for old in found[:max(0, len(found) - max(1, keep))]:
+        try:
+            old.unlink()
+        except OSError as exc:
+            _CONFIG_LOG.info("旧备份 %s 删不掉（%s），留着下次再清", old.name, exc)
+    return bak
+
+
 _READ_JSON_ERRS: set[tuple[str, str]] = set()
 _CONFIG_LOG = logging.getLogger("ark.config")
 
@@ -200,7 +239,9 @@ def quarantine_corrupt_file(path: Path) -> "Path | None":
             dest = path.with_name(f"{path.name}.corrupt-{ts}-{n}")
         os.replace(path, dest)
         return dest
-    except OSError:
+    except OSError as exc:
+        _CONFIG_LOG.debug("读不出来的状态文件 %s 没能挪开：%s", path, exc)
+        _CONFIG_LOG.warning("读不出来的状态文件没能挪开，照常放行", exc_info=True)
         return None
 
 
@@ -223,9 +264,12 @@ def _env(name: str, default: str = "") -> str:
 
 
 def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "")
     try:
-        return int(os.environ.get(name, "") or default)
+        return int(raw or default)
     except ValueError:
+        _CONFIG_LOG.debug("配置项 %s 不是整数（%r），按默认值 %d", name, raw, default)
+        _CONFIG_LOG.warning("环境变量里有一项数字设置不是整数，改按默认值 %d", default)
         return default
 
 
@@ -366,7 +410,10 @@ class Config:
                 self.maaend_dir = plan.script_dir(self.automas_dir, "MaaEnd")
             if not self.maa_dir:
                 self.maa_dir = plan.script_dir(self.automas_dir, "MAA")
-        except Exception:  # noqa: BLE001 - resolution must never break startup
+        except Exception as exc:  # noqa: BLE001 - resolution must never break startup
+            _CONFIG_LOG.debug("没从调度程序的脚本设置里找到 MAA / MaaEnd 安装位置：%s: %s", type(exc).__name__, exc)
+            _CONFIG_LOG.warning("没从调度程序的脚本设置里找到明日方舟和终末地脚本的安装位置，"
+                                "用到它们的功能这次没有位置可用", exc_info=True)
             self.maaend_dir = self.maaend_dir or None
             self.maa_dir = self.maa_dir or None
 
@@ -428,7 +475,7 @@ class RunRecord:
     @property
     def sanity(self) -> int | None:
         v = self.raw.get("sanity")
-        return v if isinstance(v, int) else None
+        return v if isinstance(v, int) and not isinstance(v, bool) else None
 
     @property
     def sanity_full_at(self) -> str:
@@ -470,11 +517,19 @@ def master_config_dir(automas_dir: "str | Path | None", marker: str) -> "Path | 
     root = Path(automas_dir) / "data"
     if not root.is_dir():
         return None
-    for sid in sorted(root.iterdir()):
-        d = sid / "Default" / "ConfigFile"
-        if (d / marker).is_file():
-            return d
-    return None
+    found = [sid / "Default" / "ConfigFile" for sid in sorted(root.iterdir())
+             if (sid / "Default" / "ConfigFile" / marker).is_file()]
+    if len(found) > 1:
+        said = (str(root), marker, tuple(map(str, found)))
+        if said not in _MULTI_MASTER_SAID:
+            _MULTI_MASTER_SAID.add(said)
+            _CONFIG_LOG.debug("调度程序里有 %d 个脚本的母本都带 %s，中继改的是第一个（%s）",
+                              len(found), marker, found[0].parent.parent.name)
+            _CONFIG_LOG.warning("调度程序里有 %d 个脚本的母本重复，中继只改第一个，别的不动", len(found))
+    return found[0] if found else None
+
+
+_MULTI_MASTER_SAID: set = set()   # (data dir, marker, the folders) already said
 
 
 # ---------------------------------------------------------------- process names

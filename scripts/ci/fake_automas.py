@@ -6,10 +6,11 @@ This serves the endpoints the handover uses, with the shapes it reads
 (relay/tests/test_automas.py Backend), and keeps the settings in a folder
 laid out as AUTO-MAS keeps them:
 
-    <dir>/config/ScriptConfig.json   {"instances": [{"uid": ...}], "<uid>": {"Info": ...,
-                                     "Run": ..., "SubConfigsInfo": {"UserData": {"instances":
-                                     [...], "<user uid>": {"Info": ..., "Data": ...}}}}}
-                                     (the walk in relay/ark_relay/core/plan.py _scripts)
+    <dir>/config/scripts.yaml        AUTO-MAS v5.10 native {order: [{uid, type}], data: {<uid>:
+                                     {Info, Run, users|UserData: {order, data: {<user uid>:
+                                     {Info, Data}}}}}} (MaaConfig keeps users under "users",
+                                     the others under "UserData"; relay/ark_relay/core/mastercfg.py).
+                                     Written as JSON text, which every YAML reader loads.
     <dir>/config/Config.json         the global settings (Start.IfSelfStart)
 
 Every request is appended to <dir>/calls.log (one "path<TAB>body" line), so the test
@@ -32,32 +33,33 @@ MAA, END, OKWW, UID = "11111111-maa", "22222222-maaend", "33333333-okww", "aaaaa
 
 
 def default_config(over: dict) -> tuple[dict, dict]:
-    """(ScriptConfig.json, Config.json). `over` keys: annihilation, quick, server,
+    """(scripts.yaml, Config.json). `over` keys: annihilation, quick, server,
     selfstart, completed_week."""
     def user(info: dict, data: dict | None = None) -> dict:
         return {"Info": info, "Data": data or {}}
 
-    def script(name: str, path: str, run: dict, users: dict, extra: dict | None = None) -> dict:
+    def script(name: str, path: str, run: dict, users: dict, extra: dict | None = None,
+               key: str = "UserData") -> dict:
         node = {"Info": {"Name": name, "Path": path}, "Run": run,
-                "SubConfigsInfo": {"UserData": {"instances": [{"uid": u, "type": "UserConfig"} for u in users],
-                                                **users}}}
+                key: {"order": [{"uid": u, "type": "UserConfig"} for u in users], "data": users}}
         node.update(extra or {})
         return node
 
-    scripts = {
-        "instances": [{"uid": MAA, "type": "MaaConfig"}, {"uid": END, "type": "GeneralConfig"},
-                      {"uid": OKWW, "type": "GeneralConfig"}],
+    data = {
         MAA: script("MAA", "D:\\ark\\maa", {"IfCheckGameUpdate": False, "IfAutoInstallGameApk": False,
                                             "HardTimeLimit": 120},
                     {UID: user({"Annihilation": over.get("annihilation", "Close"),
                                 "IfQuickConfig": over.get("quick", True),
                                 "Server": over.get("server", "Official"),
                                 "AnnihilationStartWeekday": "Monday"},
-                               {"AnnihilationCompletedWeek": over.get("completed_week", "2026-W40")})}),
+                               {"AnnihilationCompletedWeek": over.get("completed_week", "2026-W40")})},
+                    key="users"),
         END: script("MaaEnd", "D:\\ark\\maaend", {"HardTimeLimit": 120}, {UID: user({})}),
         OKWW: script("OK-WW", "D:\\ark\\okww", {"HardTimeLimit": 120, "RunTimeLimit": 120},
                      {UID: user({})}, {"Game": {"Enabled": False, "Path": "", "IfAutoUpdate": True}}),
     }
+    scripts = {"order": [{"uid": MAA, "type": "MaaConfig"}, {"uid": END, "type": "MaaEndConfig"},
+                         {"uid": OKWW, "type": "OkwwConfig"}], "data": data}
     setting = {"Start": {"IfSelfStart": over.get("selfstart", False)}}
     return scripts, setting
 
@@ -71,13 +73,13 @@ def seed(d: Path, over: dict) -> None:
 
 
 def _load(d: Path) -> tuple[dict, dict]:
-    return (json.loads((d / "config" / "ScriptConfig.json").read_text(encoding="utf-8")),
+    return (json.loads((d / "config" / "scripts.yaml").read_text(encoding="utf-8")),
             json.loads((d / "config" / "Config.json").read_text(encoding="utf-8")))
 
 
 def _save(d: Path, scripts: dict, setting: dict) -> None:
-    (d / "config" / "ScriptConfig.json").write_text(json.dumps(scripts, ensure_ascii=False, indent=1),
-                                                    encoding="utf-8")
+    (d / "config" / "scripts.yaml").write_text(json.dumps(scripts, ensure_ascii=False, indent=1),
+                                               encoding="utf-8")
     (d / "config" / "Config.json").write_text(json.dumps(setting, ensure_ascii=False, indent=1),
                                               encoding="utf-8")
 
@@ -90,8 +92,12 @@ def _merge(dst: dict, src: dict) -> None:
             dst[k] = v
 
 
+def _users(node: dict) -> dict:
+    return node["users"] if "users" in node else node["UserData"]
+
+
 def _strip(node: dict) -> dict:
-    return {k: v for k, v in node.items() if k != "SubConfigsInfo"}
+    return {k: v for k, v in node.items() if k not in ("users", "UserData")}
 
 
 def answer(d: Path, path: str, body: dict) -> dict | None:
@@ -106,16 +112,16 @@ def answer(d: Path, path: str, body: dict) -> dict | None:
         return {"code": 500, "status": "error", "message": "正在运行, 无法更新配置项"}
     scripts, setting = _load(d)
     if path == "/api/scripts/get":
-        return {"code": 200, "data": {i["uid"]: _strip(scripts[i["uid"]]) for i in scripts["instances"]}}
+        return {"code": 200, "data": {i["uid"]: _strip(scripts["data"][i["uid"]]) for i in scripts["order"]}}
     if path == "/api/scripts/user/get":
-        users = scripts[body["scriptId"]]["SubConfigsInfo"]["UserData"]
-        return {"code": 200, "data": {i["uid"]: users[i["uid"]] for i in users["instances"]}}
+        users = _users(scripts["data"][body["scriptId"]])
+        return {"code": 200, "data": {i["uid"]: users["data"][i["uid"]] for i in users["order"]}}
     if path == "/api/setting/get":
         return {"code": 200, "data": setting}
     if path == "/api/scripts/update":
-        _merge(scripts[body["scriptId"]], body["data"])
+        _merge(scripts["data"][body["scriptId"]], body["data"])
     elif path == "/api/scripts/user/update":
-        _merge(scripts[body["scriptId"]]["SubConfigsInfo"]["UserData"][body["userId"]], body["data"])
+        _merge(_users(scripts["data"][body["scriptId"]])["data"][body["userId"]], body["data"])
     elif path == "/api/setting/update":
         _merge(setting, body["data"])
     else:

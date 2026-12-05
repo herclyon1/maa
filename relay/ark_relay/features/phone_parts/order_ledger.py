@@ -98,17 +98,25 @@ class OrderLedger:
         return sent * 1000
 
     def load_dict(self, raw_order: object, *, now_ms: "int | None" = None) -> "dict[tuple[str, str], int]":
-        """从状态文件的 `queues.phone_order` 加载有效项，自动忽略非字典、坏键名、非整数、布尔、`<= 0` 及远未来项。"""
+        """从状态文件的 `queues.phone_order` 加载有效项，丢弃损坏或远未来异常项并汇总记告警。"""
         cur_ms = self.current_ms() if now_ms is None else int(now_ms)
-        if not isinstance(raw_order, dict):
+        if raw_order is None:
             return dict(self.entries)
+        if not isinstance(raw_order, dict):
+            log.debug("手机指令新旧顺序账本格式不是字典（%s）", type(raw_order).__name__)
+            log.warning("手机指令新旧顺序账本格式不对，已忽略")
+            return dict(self.entries)
+        dropped = 0
         for rk, rv in raw_order.items():
             dk = self.decode_key(rk)
             if dk is None or not self.is_valid_ts(rv, cur_ms):
+                dropped += 1
                 continue
             prev = self.entries.get(dk)
             if prev is None or rv > prev:
                 self.entries[dk] = rv
+        if dropped:
+            log.warning("读取手机指令新旧顺序账本时丢弃了 %d 条损坏或异常时间记录", dropped)
         return dict(self.entries)
 
     def merge_snapshot(
@@ -119,22 +127,31 @@ class OrderLedger:
         keep: "int | None" = None,
         now_ms: "int | None" = None,
     ) -> "dict[str, int]":
-        """合并磁盘旧账与内存新账：两边先过滤非整数/布尔/`<= 0`/超 5 分钟远未来项，再同键取大并保留最近 `keep` 条。"""
+        """合并磁盘旧账与内存新账：两边先过滤非整数/布尔/`<= 0`/超 5 分钟远未来项（丢弃时汇总告警），再同键取大并保留最近 `keep` 条。"""
         cur_ms = self.current_ms() if now_ms is None else int(now_ms)
         limit = self.keep if keep is None else max(1, int(keep))
         merged: dict[str, int] = {}
-        if isinstance(cur, dict):
+        dropped = 0
+        if cur is not None and not isinstance(cur, dict):
+            log.debug("合并手机指令新旧顺序账本时磁盘旧账格式不是字典（%s）", type(cur).__name__)
+            log.warning("合并手机指令新旧顺序账本时磁盘旧账格式不对，已忽略")
+        elif isinstance(cur, dict):
             for rk, rv in cur.items():
                 if self.decode_key(rk) is not None and self.is_valid_ts(rv, cur_ms):
                     merged[rk] = rv
+                else:
+                    dropped += 1
         source = self.entries if current is None else current
         for dk, dv in source.items():
             if not self.is_valid_ts(dv, cur_ms):
+                dropped += 1
                 continue
             ek = self.encode_key(dk)
             prev = merged.get(ek)
             if prev is None or dv > prev:
                 merged[ek] = dv
+        if dropped:
+            log.warning("合并手机指令新旧顺序账本时丢弃了 %d 条损坏或异常时间记录", dropped)
         if len(merged) > limit:
             top = sorted(merged.items(), key=lambda kv: kv[1], reverse=True)[:limit]
             merged = dict(top)

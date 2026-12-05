@@ -335,16 +335,34 @@ def _part_outcome_echofarm_activity_zh():
     print("[2.3 activity.morning 支持 zh_CN 体力已用尽 / 体力不足，拒绝 ERROR 洗绿触发]")
     automas = tmpdir("act-zh-")
     (automas / "config").mkdir()
-    (automas / "config" / "QueueConfig.json").write_text(json.dumps({
-        "instances": [{"uid": "q1"}],
-        "q1": {
-            "Info": {"Name": "Evening", "TimeEnabled": True},
-            "SubConfigsInfo": {
-                "TimeSet": {"t1": {"Info": {"Enabled": True, "Time": "21:30"}}},
-                "QueueItem": {"i1": {"Info": {"ScriptId": "s1"}}},
-            },
-        },
-    }), encoding="utf-8")
+    (automas / "config" / "queues.yaml").write_text(
+        "order:\n"
+        "  - uid: q1\n"
+        "    type: QueueConfig\n"
+        "data:\n"
+        "  q1:\n"
+        "    Info:\n"
+        "      Name: Evening\n"
+        "      TimeEnabled: true\n"
+        "    TimeSet:\n"
+        "      order:\n"
+        "        - uid: t1\n"
+        "          type: TimeSet\n"
+        "      data:\n"
+        "        t1:\n"
+        "          Info:\n"
+        "            Enabled: true\n"
+        "            Time: '2000-01-01T13:30:00Z'\n"
+        "    QueueItem:\n"
+        "      order:\n"
+        "        - uid: i1\n"
+        "          type: QueueItem\n"
+        "      data:\n"
+        "        i1:\n"
+        "          Info:\n"
+        "            ScriptId: s1\n",
+        encoding="utf-8",
+    )
 
     def _run_morning(log_text: str):
         sd = tmpdir("act-sd-")
@@ -605,7 +623,7 @@ def _part_maaend_watchdog_antilivelock():
           (w.agreement_seen, w.last_stamp), (1, "2026-11-28 09:34:28"))
 
     print("[4.2 maaend_watchdog: go-service.exe 缺席但日志推进 -> 0 误杀；停滞 -> 准确介入]")
-    RUNNING = {"tasks": [{"task_info": [{"name": "MaaEnd", "status": "运行"}]}]}
+    RUNNING = {"tasks": [{"task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "MaaEnd", "status": "运行"}}}}}}]}
     PROCS_NO_GO = [("MaaEnd.exe", 21260), ("cpp-algo.exe", 21940), ("Endfield.exe", 18800)]
     agent = str(root / "agent")
     paths = {21940: os.path.join(agent, "cpp-algo.exe")}
@@ -717,7 +735,7 @@ def _part_maa_start_watchdog_3signals():
 
     T0 = datetime(2026, 11, 28, 9, 0, 0)
     PID = 16328
-    SNAP = {"tasks": [{"task_info": [{"name": "MAA", "status": "运行"}]}]}
+    SNAP = {"tasks": [{"task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "MAA", "status": "运行"}}}}}}]}
     PROCS = [("MAA.exe", PID), ("dnplayer.exe", 9000), ("Ld9BoxHeadless.exe", 9001)]
 
     def _ln(at: datetime, body: str) -> bytes:

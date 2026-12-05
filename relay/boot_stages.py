@@ -28,7 +28,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from ark_relay.core import texts, winproc
-from ark_relay.core.config import SERVER_TZ, atomic_write_text, both_clocks
+from ark_relay.core.config import SERVER_TZ, both_clocks
 
 # The module logger, so tests can capture it as <module>.log (scripts/mac/lib/loggernames.py).
 log = logging.getLogger("ark.service")
@@ -38,6 +38,7 @@ log = logging.getLogger("ark.service")
 HERE = Path(__file__).resolve().parent
 
 AUTOMAS_TASK = "AUTO-MAS_AutoStart"
+_PROCESS_STARTED_AT = datetime.now(tz=SERVER_TZ)
 
 
 def shell_running() -> bool:
@@ -53,38 +54,74 @@ def _revive_automas() -> None:
     1. 先用 winproc 连带子进程树（tree=True）清掉残留的 Electron 壳（AUTO-MAS.exe / auto-mas-runtime.exe）
        以及任何滞留占着 36163 端口的 AUTO-MAS 后台 python.exe；
     2. 再执行 schtasks /end 清除计划任务「运行中」状态（否则 /run 返回 0x41301 静默不启）；
-    3. 等 4 秒让壳彻底退出后执行 schtasks /run 重新拉起。
+    3. 实测确认旧壳和旧后端进程已退出后再执行 schtasks /run 重新拉起，未杀净则报 WARNING 绝不叠开第二份。
     """
     from ark_relay.features import automas_keeper as automas_procs  # noqa: PLC0415
     leftover_pids = [
         pid for pid, cmd in (automas_procs._python_processes() or [])
         if automas_procs.is_backend(cmd)
     ]
+    kill_failed = False
     for name in ("AUTO-MAS.exe", "auto-mas-runtime.exe"):
         try:
-            winproc.terminate_by_name((name,), tree=True, timeout=30.0)
-        except Exception:  # noqa: BLE001
-            pass
+            ok, detail = winproc.terminate_by_name((name,), tree=True, timeout=30.0)
+            if not ok:
+                kill_failed = True
+                log.debug("重新打开 AUTO-MAS：结束旧进程 %s 未成功（%s）", name, detail)
+                log.warning("重新打开 AUTO-MAS：结束旧程序未成功")
+        except Exception as exc:  # noqa: BLE001
+            kill_failed = True
+            log.debug("重新打开 AUTO-MAS：结束旧进程 %s 异常（%s: %s）", name, type(exc).__name__, exc)
+            log.warning("重新打开 AUTO-MAS：结束旧程序失败", exc_info=True)
     for pid in leftover_pids:
         try:
-            winproc.terminate_pid(pid, expected_name="python.exe", tree=True, timeout=30.0)
-        except Exception:  # noqa: BLE001
-            pass
+            ok, detail = winproc.terminate_pid(pid, expected_name="python.exe", tree=True, timeout=30.0)
+            if not ok:
+                kill_failed = True
+                log.debug("重新打开 AUTO-MAS：结束残留后端 pid=%s 未成功（%s）", pid, detail)
+                log.warning("重新打开 AUTO-MAS：结束残留后端程序未成功")
+        except Exception as exc:  # noqa: BLE001
+            kill_failed = True
+            log.debug("重新打开 AUTO-MAS：结束残留后端 pid=%s 异常（%s: %s）", pid, type(exc).__name__, exc)
+            log.warning("重新打开 AUTO-MAS：结束残留后端程序失败", exc_info=True)
     try:
-        subprocess.run(["schtasks", "/end", "/tn", AUTOMAS_TASK], capture_output=True, timeout=30)
-    except (OSError, subprocess.SubprocessError):
-        pass
-    time.sleep(4)  # 等 Electron 外壳彻底退出后再重跑计划任务
+        end_r = subprocess.run(["schtasks", "/end", "/tn", AUTOMAS_TASK], capture_output=True, timeout=30)
+        if end_r.returncode:
+            out = (end_r.stdout or b"").decode("gbk", "replace").strip()[:200]
+            log.info("重新打开 AUTO-MAS：schtasks /end 返回 0x%X：%s", end_r.returncode & 0xFFFFFFFF, out)
+    except (OSError, subprocess.SubprocessError) as exc:
+        log.debug("重新打开 AUTO-MAS：schtasks /end 失败（%s: %s）", type(exc).__name__, exc)
+        log.warning("重新打开 AUTO-MAS：停止旧计划任务失败", exc_info=True)
+    # 实测等待旧进程彻底退出（最多 10 秒），不再盲睡固定 4 秒或顶着活进程叠开第二份
+    deadline = time.monotonic() + 10.0
+    while True:
+        if _stop_requested():
+            log.info("服务正在停止，不再重启 AUTO-MAS")
+            return
+        shell_st, _ = winproc.any_running(("AUTO-MAS.exe", "auto-mas-runtime.exe"))
+        alive_pids = [pid for pid in leftover_pids if winproc.pid_state(pid) is not winproc.ProcState.GONE]
+        if shell_st is winproc.ProcState.GONE and not alive_pids:
+            break
+        if time.monotonic() >= deadline:
+            log.debug("重新打开 AUTO-MAS：旧进程 10 秒后仍未退净（壳=%s，残留后端=%s），放弃重拉以防叠开",
+                      shell_st.name, alive_pids)
+            log.warning("重新打开 AUTO-MAS：旧程序 10 秒后仍未退净，放弃重开以防叠开")
+            return
+        time.sleep(0.5)
+    if kill_failed:
+        log.warning("重新打开 AUTO-MAS：旧程序清理阶段曾报错，现已确认退出，继续启动计划任务")
     try:
         r = subprocess.run(["schtasks", "/run", "/tn", AUTOMAS_TASK],
                            capture_output=True, timeout=30)
     except (OSError, subprocess.SubprocessError) as exc:
-        log.info("重新打开 AUTO-MAS：计划任务没能启动（%s），下次检查再试", exc)
+        log.debug("重新打开 AUTO-MAS：计划任务没能启动（%s: %s）", type(exc).__name__, exc)
+        log.warning("重新打开 AUTO-MAS：计划任务没能启动", exc_info=True)
         return
-    # 后续成败由 keeper 看接口决定；这里把非零返回码记进日志方便排障。
     if r.returncode:
-        log.info("重新打开 AUTO-MAS：schtasks /run 返回 0x%X：%s", r.returncode & 0xFFFFFFFF,
-                 (r.stdout or b"").decode("gbk", "replace").strip()[:200])
+        code = r.returncode & 0xFFFFFFFF
+        out = (r.stdout or b"").decode("gbk", "replace").strip()[:200]
+        log.debug("重新打开 AUTO-MAS：schtasks /run 返回 0x%X：%s", code, out)
+        log.warning("重新打开 AUTO-MAS：启动计划任务失败，返回码 0x%X", code)
 
 
 SHELL_STARTUP_GRACE = 150
@@ -186,8 +223,10 @@ def await_backend(log, step: str, cfg=None) -> "tuple[bool, float]":
     if cfg is not None:
         try:
             limit = min(limit, _seconds_to_next_queue(cfg.automas_dir, datetime.now(tz=SERVER_TZ)))
-        except Exception:  # noqa: BLE001 - not knowing the schedule keeps the plain limit
-            pass
+        except Exception as exc:  # noqa: BLE001 - not knowing the schedule keeps the plain limit
+            log.debug("%s前读取排班时刻表失败（%s: %s），改用默认等待上限 %.0f 秒",
+                      step, type(exc).__name__, exc, limit)
+            log.warning("%s前读取排班时刻表失败，改用默认等待上限 %.0f 秒", step, limit, exc_info=True)
     log.info("%s前调度程序没应答，先等它（最多 %.0f 秒）", step, limit)
     t0 = time.monotonic()
     while time.monotonic() - t0 < limit:
@@ -212,8 +251,10 @@ def _boot_stamp(now: datetime) -> str:
         ctypes.windll.kernel32.GetTickCount64.restype = ctypes.c_ulonglong  # 64-bit; do not truncate
         up_ms = ctypes.windll.kernel32.GetTickCount64()
         return (now - timedelta(milliseconds=int(up_ms))).strftime("%Y%m%d%H%M")
-    except Exception:  # noqa: BLE001
-        return now.strftime("%Y%m%d%H")
+    except Exception as exc:  # noqa: BLE001
+        log.debug("读取开机运行时间失败（%s: %s），改用进程启动时刻作为本次开机标记", type(exc).__name__, exc)
+        log.warning("读取开机运行时间失败，改用本次服务启动时刻作为开机标记", exc_info=True)
+        return _PROCESS_STARTED_AT.strftime("%Y%m%d%H%M")
 
 
 QUEUE_MARGIN_S = 90.0
@@ -314,8 +355,8 @@ def _stage_bootstrap():
     from ark_relay.core.statestore import StateStore  # noqa: PLC0415
     try:
         modes._BOOT_HOLD_SNAP = modes.alarm_hold_raw(cfg.state_dir) if getattr(cfg, "state_dir", None) else None
-    except (OSError, ValueError, KeyError, TypeError):
-        modes._BOOT_HOLD_SNAP = None
+    except Exception as exc:  # noqa: BLE001 - 读失败≠内容损坏：保留读失败标记，审计时重读且绝不清锁
+        modes._BOOT_HOLD_SNAP = {"_read_error": f"{type(exc).__name__}: {exc}"}
     built: list = []          # the engine, once there is one: the power-off probe reads it
     errwatch.install(notifier, lambda: bool(built) and _relay_poweroff_live(built[0]),
                      version=lambda: StateStore(cfg.state_dir).get("versions", "code"))
@@ -416,10 +457,30 @@ def audit_boot_alarm_hold(cfg, notifier, log) -> None:
     modes._BOOT_HOLD_SNAP = None
     if snap is None or not getattr(cfg, "state_dir", None) or notifier is None:
         return
+    if isinstance(snap, dict) and ("_read_error" in snap or "_corrupt" in snap):
+        first_err = snap.get("_read_error") or snap.get("_corrupt")
+        try:
+            snap = modes.alarm_hold_raw(cfg.state_dir)
+        except Exception as exc:  # noqa: BLE001 - 仍读不出只报警，绝不误清有效留机锁
+            log.debug("开机核查重读故障留机锁仍失败（初次=%s；重读=%s: %s）",
+                      first_err, type(exc).__name__, exc)
+            log.warning("开机核查重读故障留机锁失败，保留原锁状态不清理并告警", exc_info=True)
+            errs = notifier.send(texts.ALARM_EARLY_SHUTDOWN, texts.ALARM_HOLD_CORRUPT, alert=True)
+            if errs:
+                log.warning("故障留机锁读失败告警没推出去",
+                            extra=errwatch.alarm(texts.ALARM_EARLY_SHUTDOWN, texts.ALARM_HOLD_CORRUPT))
+            return
+        if snap is None:
+            return
     parsed = modes._valid_alarm_hold(snap)
     if parsed is None:
-        modes.clear_alarm_hold(cfg.state_dir)
-        log.warning("开机核查发现故障留机锁内容损坏，已清理")
+        try:
+            modes.clear_alarm_hold(cfg.state_dir)
+        except Exception as exc:  # noqa: BLE001 - state db itself may be unreadable
+            log.debug("清理损坏的故障留机锁失败（%s: %s）", type(exc).__name__, exc)
+            log.warning("清理损坏的故障留机锁失败", exc_info=True)
+        log.debug("开机核查发现故障留机锁内容损坏（%r），已清理并告警", snap)
+        log.warning("开机核查发现故障留机锁内容损坏，已清理并告警")
         errs = notifier.send(texts.ALARM_EARLY_SHUTDOWN, texts.ALARM_HOLD_CORRUPT, alert=True)
         if errs:
             log.warning("故障留机锁损坏告警没推出去",
@@ -515,6 +576,13 @@ def _stage_flush_copies(notifier, log) -> None:
         log.warning("报警直送 Mac 补发没能开始", exc_info=True)
 
 
+_PATCH_EXTRA_TROUBLE = ("损坏", "读不出来")
+
+
+def _is_patch_fault(line: str, base_trouble: tuple[str, ...]) -> bool:
+    return any(k in line for k in base_trouble) or any(k in line for k in _PATCH_EXTRA_TROUBLE)
+
+
 def _stage_patch_okww(cfg, notifier, log) -> None:
     """Install the OK-WW overrides once per startup (idempotent)."""
     # Idempotent: it writes nothing at all when they are already in place.
@@ -545,14 +613,20 @@ def _stage_patch_okww(cfg, notifier, log) -> None:
             except _overlay.OverlayTrouble as exc:
                 notes.append(str(exc))
                 faults.append(str(exc))
-        if line := _overlay.report_line(okww_at_boot):
-            notes.append(line)
-        if line := _overlay.drift_line(okww_at_boot, cfg.state_dir):
-            notes.append(line)
+        for line in (_overlay.report_line(okww_at_boot), _overlay.drift_line(okww_at_boot, cfg.state_dir)):
+            if line:
+                notes.append(line)
+                if _is_patch_fault(line, texts._PATCH_TROUBLE):
+                    faults.append(line)
         for note in notes:
             log.info("启动：%s", note)
         if notes:
-            notifier.send(texts.patches(len(notes), notes, faults), "\n".join(f"· {n}" for n in notes), alert=True)
+            title = texts.patches(len(notes), notes, faults)
+            body = "\n".join(f"· {n}" for n in notes)
+            if faults or title.startswith("⚠️"):
+                notifier.send(title, body, alert=True)
+            else:
+                notifier.send(title, body, alert=False)
     except Exception:
         log.exception("启动时贴 OK-WW 补丁失败，服务照常继续")
 
@@ -574,36 +648,29 @@ def _automas_jobfix(cfg, log, when: str) -> None:
         if put := automas_jobfix.heal(automas_dir):
             log.info("%s：AUTO-MAS 的兜底文件补回去了：%s（AUTO-MAS 后端下次启动时生效）", when, "、".join(put))
         elif automas_dir and automas_jobfix.site_dir(automas_dir) is None:
-            log.info("%s：AUTO-MAS 自带的 Python 目录不在（%s），兜底文件没地方放", when,
-                     Path(automas_dir).joinpath(*automas_jobfix.SITE_PACKAGES))
+            log.debug("%s：AUTO-MAS 自带的 Python 目录不在（%s），补丁文件没地方放", when,
+                      Path(automas_dir).joinpath(*automas_jobfix.SITE_PACKAGES))
+            log.warning("%s：AUTO-MAS 自带的运行环境目录不在，修复文件没地方放", when)
     except Exception as exc:  # noqa: BLE001 - the boot goes on; the WARNING says what is missing
         log.warning("%s：AUTO-MAS 的兜底文件没能放好（%s），AUTO-MAS 启动 MAA 时可能又报「拒绝访问」，"
                     "或交给 MAA 的模拟器端口不对、连不上", when, exc)
 
 
-# The installed relay runs app_main._packaged_selfupdate instead (app_main.py swaps it in); this body runs in tests/test_selfupdate.py.
+# 安装版由 app_main._packaged_selfupdate 接管自更新并经 pkg_layout.restart_soon 重启；
+# 退役老 Windows 服务 ark-relay 已于 2026-10-11 清除，这里绝不再执行 net stop/start ark-relay。
 def _stage_selfupdate(log) -> bool:
-    """Pull new code; when something really updated, trigger a restart and return True so the caller exits at once."""
+    """Pull new code; in packaged layout app_main swaps this hook. Returns True when updated."""
     try:
         from ark_relay.features import selfupdate  # noqa: PLC0415
+        import pkg_layout  # noqa: PLC0415
 
         if changed := selfupdate.check(HERE):
-            # Take effect now, not next boot. The files are on disk but this
-            # process imported the old ones, so the only honest way to run
-            # the new code is to be a new process. Waiting for the next boot
-            # meant a fix pushed in the morning sat unused all day - and a
-            # queued command that needs that fix could not be understood.
-            #
-            # A detached restarter rather than exiting and trusting the SCM's
-            # failure actions: if those are ever unset, exiting would leave
-            # the relay down until tomorrow, which is worse than the problem
-            # being fixed.
-            log.info("代码已更新，重启以立即生效: %s", "、".join(changed))
-            subprocess.Popen(
-                ["cmd", "/c", "timeout /t 3 /nobreak >nul & "
-                              "net stop ark-relay & net start ark-relay"],
-                creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP
-                               | subprocess.DETACHED_PROCESS))
+            log.info("代码已更新，准备重启以立即生效: %s", "、".join(changed))
+            app = pkg_layout.app_root(HERE)
+            if app is not None:
+                pkg_layout.restart_soon(app)
+            else:
+                log.warning("非安装版目录自更新完成，需由宿主重启以加载新代码：%s", "、".join(changed))
             return True
     except Exception:
         log.exception("自更新出错，跳过")
@@ -627,57 +694,14 @@ def _stage_backfill_manual_stops(engine, log) -> None:
 
 
 def _stage_evidence_sources(cfg, notifier, log) -> None:
-    """Compare the pinned upstream export sources with their default branches; say so if they moved.
-
-    The evidence bundles copy three upstream functions (evidence.py). If any
-    of those files changes upstream, the copy may no longer match what the
-    project's own button produces - and nobody would know. So every boot
-    fetches the current file (jsDelivr, reachable from the machine) and
-    compares hashes. Unreachable is only logged: that is the CDN, not a change.
-    """
+    """开机清理超过 30 天的本地证据目录（已停用直连海外 cdn.jsdelivr.net 核对上游源码）。"""
     try:
         from ark_relay.features import evidence  # noqa: PLC0415
-        from ark_relay.core import texts  # noqa: PLC0415
-        changed, unreachable = evidence.check_sources()
-        # One upstream change is one notice. Every boot compared again and
-        # re-sent the same change until somebody re-pinned. Remember what was
-        # announced, by the upstream text's fingerprint; a further upstream
-        # change to the same file has a new fingerprint and is sent again.
-        import json  # noqa: PLC0415
-        seen_file = Path(cfg.state_dir) / "evidence-source-notified.json"
-        try:
-            told = json.loads(seen_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            told = {}
-        new = [n for n in changed if told.get(n) != evidence.LAST_SEEN.get(n)]
-        if changed:
-            log.warning("上游导出代码变了：%s%s", "、".join(changed),
-                        "" if new else "（都已报过，不再重发）")
-        if new:
-            # Our work, not his: a red item in the technical log, which the sessions read
-            # (scripts/mac/techlog.py red), instead of a Server酱 notice to him. The
-            # WARNING above still goes to the group every boot until it is re-pinned.
-            from datetime import datetime as _dt  # noqa: PLC0415
-            from ark_relay.core import statestore as techlog  # noqa: PLC0415
-            techlog.add_red(_dt.now(tz=SERVER_TZ).strftime("%Y-%m-%d"), "上游导出代码变了",
-                            [f"{texts.EVIDENCE_SOURCE_CHANGED}：{texts.evidence_source_changed_body(new)}"],
-                            state_dir=cfg.state_dir)
-            told.update({n: evidence.LAST_SEEN.get(n) for n in new})
-            try:
-                atomic_write_text(seen_file, json.dumps(told, ensure_ascii=False))
-            except OSError:
-                log.exception("记不下已报过的上游变化，下次开机可能重报")
-        elif unreachable:
-            # Compared again on the next boot (this stage runs on every boot).
-            log.info("上游导出代码核对：%d 个文件这次拉不到，下次开机再比（%s）", len(unreachable),
-                     "；".join(f"{n}：{evidence.LAST_ERRORS.get(n, '原因没记下')}" for n in unreachable))
-        else:
-            log.info("上游导出代码核对：三处都和登记的一致")
         n = evidence.prune(cfg.state_dir)
         if n:
             log.info("清掉 %d 个超过 30 天的本地证据目录", n)
     except Exception:  # a check must never stop the boot
-        log.exception("核对上游导出代码时出错")
+        log.exception("清理过期本地证据目录失败")
 
 
 def _stage_announce_update(notifier, log, state_dir: Path) -> None:
@@ -866,7 +890,9 @@ def _once_more(cfg, log, name: str, budget_s: float, problems: list[str], step):
         return out
     try:
         left = _seconds_to_next_queue(cfg.automas_dir, datetime.now(tz=SERVER_TZ))
-    except Exception:  # noqa: BLE001 - not knowing the schedule is no reason to risk the queue
+    except Exception as exc:  # noqa: BLE001 - not knowing the schedule is no reason to risk the queue
+        log.debug("预更新：%s 重试前读取排班时刻表失败（%s: %s），保守放弃重试", name, type(exc).__name__, exc)
+        log.warning("预更新：%s 重试前读取排班时刻表失败，保守放弃重试", name, exc_info=True)
         left = 0.0
     if left < budget_s + 60:
         log.info("预更新：%s 没给出结论，离下一个队列只有 %.0f 秒，不再试", name, left)
@@ -908,17 +934,24 @@ def _preupdate_okww(cfg, notifier, log, problems) -> None:
         # retry_pending writes OK-WW's files: nothing more in a stopping process.
         return
     patch_notes: list[str] = []
+    patch_faults: list[str] = []
     # The pre-update closed OK-WW: put a skipped overlay in place now (a relay
     # restart mid-run left it pending; a WARNING when it still cannot be).
     from ark_relay.features import okww_overlay  # noqa: PLC0415
     okww_overlay.retry_pending("预更新后")
     if line := okww_overlay.drift_line(okww, cfg.state_dir):
         patch_notes.append(line)
+        if _is_patch_fault(line, texts._PATCH_TROUBLE):
+            patch_faults.append(line)
     for note in patch_notes:
         log.info("预更新：%s", note)
     if patch_notes:      # one combined push, not one per patch; the ⚠️ variant to the group
-        notifier.send(texts.patches(len(patch_notes), patch_notes),
-                      "\n".join(f"· {n}" for n in patch_notes), alert=True)
+        title = texts.patches(len(patch_notes), patch_notes, patch_faults)
+        body = "\n".join(f"· {n}" for n in patch_notes)
+        if patch_faults or title.startswith("⚠️"):
+            notifier.send(title, body, alert=True)
+        else:
+            notifier.send(title, body, alert=False)
 
 
 def _stage_selfcheck(cfg, notifier, log) -> None:
@@ -1066,33 +1099,6 @@ def _stage_reenable_maaend(cfg, notifier, log) -> None:
             log.warning("MaaEnd 设置格式迁移没做：%s", note)
     except Exception:
         log.exception("迁移 MaaEnd 设置格式出错")
-    try:
-        from ark_relay.core import mastercfg as _mc_ps  # noqa: PLC0415
-        healed, note = _mc_ps.guard_maaend_protocol_space(cfg.automas_dir, cfg.state_dir)
-        if healed:
-            log.info("开机：%s", note)
-    except Exception:
-        log.exception("检查 MaaEnd 协议空间开关出错")
-    # MAA's master can hold two entries of one task (MAA's nameless one and the
-    # named copy AUTO-MAS appended on a write-back); AUTO-MAS runs the named one
-    # while the phone page had been reading and writing the other (Gemini's
-    # 中继-App-MAA领奖励治本-1108). Folded back into one entry before anything runs.
-    try:
-        from ark_relay.core import mastercfg as _mc3  # noqa: PLC0415
-        folded, note = _mc3.heal_maa_master(cfg.automas_dir, getattr(cfg, "maa_dir", None))
-        if folded:
-            log.info("开机：%s", note)
-        elif note:
-            log.warning("MAA 母本重复任务合并没做：%s", note)
-    except Exception:
-        log.exception("合并 MAA 母本重复任务出错")
-    # 上次关机前未能改回的采集/补跑母本配置在本次开机时发现并修复：属于上次收尾异常，直推企微群暴露问题。
-    try:
-        from ark_relay.features import collect_retry as _cr  # noqa: PLC0415
-        if back := _cr.restore_master(cfg):
-            log.warning("开机：%s（上次关机前没改回，这次开机改回了）", back)
-    except Exception:
-        log.exception("开机改回母本路线出错")
     # 补跑改过的母本同样在开机时核查改回（若补跑进程仍在跑则等它的记录出来再改回）。
     try:
         from ark_relay.features import makeup as _mk  # noqa: PLC0415
@@ -1156,7 +1162,13 @@ def _stage_gameupdate(cfg, notifier, log) -> None:
         _boot_id = _boot_stamp(_gu_now)
         if gameupdate.should_run(cfg.state_dir, _gu_now, boot_id=_boot_id):
             # Taking a game off the queue for its update goes through the AUTO-MAS API.
-            await_backend(log, "游戏更新检查", cfg)
+            up, _waited = await_backend(log, "游戏更新检查", cfg)
+            if _stop_requested():
+                log.info("服务正在停止，游戏更新检查这次不做")
+                return
+            if not up:
+                log.warning("游戏更新检查前调度程序未应答，本次跳过检查")
+                return
             budget = _seconds_to_next_queue(cfg.automas_dir, datetime.now(tz=SERVER_TZ))
             log.info("游戏更新：开始检查三家客户端（预算 %.0f 秒）", budget)
             notes, gproblems = gameupdate.boot_check(cfg, budget_s=budget, now=_gu_now)
@@ -1182,7 +1194,13 @@ def _stage_stagegate(engine, log) -> None:
     the boot window up to 90 s before the queue (stagegate.py, "Where it runs")."""
     try:
         from ark_relay.features import stagegate  # noqa: PLC0415
-        await_backend(log, "开机关卡门", getattr(engine, "cfg", None))
+        up, _waited = await_backend(log, "开机关卡门", getattr(engine, "cfg", None))
+        if _stop_requested():
+            log.info("服务正在停止，开机关卡门这次不做")
+            return
+        if not up:
+            log.warning("开机关卡门前调度程序未应答，本次跳过（循环里每一轮还会再查）")
+            return
         engine._stage_gate(lead_min=stagegate.BOOT_LEAD_MIN)
     except Exception:
         log.exception("开机关卡门出错，跳过（循环里每一轮还会再查）")

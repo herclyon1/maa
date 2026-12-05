@@ -36,7 +36,7 @@ row, `warned`), once per refused order at set time. A missing `cache/resource/ta
 
 **Which stage AUTO-MAS will send** (app/task/Maa/AutoProxy.py set_maa, ~842-897):
 StageMode "Fixed" -> Info.Stage / Stage_1 / Stage_2 / Stage_3, otherwise
-PlanConfig[<StageMode uuid>] with Info.Mode ALL -> group "ALL", Weekly -> the weekday
+plans.yaml data[<StageMode uuid>] with Info.Mode ALL -> group "ALL", Weekly -> the weekday
 group of the game day (MaaPlanConfig.get_current_info: game_now, UTC+4 for the CN
 servers, i.e. 04:00 Beijing). "-" is dropped, "*" is sent as "" (current stage).
 Only when the user's Task.IfFight is on. Deliberately NOT checked, so never blocked on:
@@ -108,7 +108,7 @@ from pathlib import Path
 
 from ark_relay.core import texts
 from ark_relay.core.config import SERVER_TZ
-from ark_relay.core import mastercfg as masconfig, mastercfg as masuser
+from ark_relay.core import mastercfg
 
 log = logging.getLogger("ark.stagegate")
 
@@ -198,9 +198,12 @@ def _load_stage_codes(maa_dir) -> frozenset[str] | None:
     try:
         raw = json.loads(stages_path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as exc:
-        log.warning("关卡门：stages.json 读不了（%s）：%s", stages_path, exc)
+        log.debug("关卡门：stages.json 读不了（%s）：%s", stages_path, exc)
+        log.warning("关卡门：活动关卡表读不了", exc_info=True)
         return None
     if not isinstance(raw, list):
+        log.debug("关卡门：stages.json 不是关卡列表（%s 是 %s）", stages_path, type(raw).__name__)
+        log.warning("关卡门：活动关卡表格式不对，不是关卡列表")
         return None
     codes = frozenset(
         str(item.get("code") or "").strip().upper()
@@ -211,8 +214,9 @@ def _load_stage_codes(maa_dir) -> frozenset[str] | None:
     return codes
 
 
-def _other_task_keys(maa_dir, exclude: Path) -> set[str]:
-    """Task keys loaded from all MAA task JSON files except `exclude`."""
+def _other_task_keys(maa_dir, exclude: Path) -> "set[str] | None":
+    """Task keys loaded from all MAA task JSON files except `exclude`; None (said) when
+    one cannot be read: a key we cannot see could be one our file would then shadow."""
     ex_norm = os.path.normcase(os.path.abspath(exclude))
     keys: set[str] = set()
     for f in _task_files(maa_dir):
@@ -220,8 +224,10 @@ def _other_task_keys(maa_dir, exclude: Path) -> set[str]:
             continue
         try:
             data = json.loads(f.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            continue
+        except (OSError, ValueError) as exc:
+            log.debug("关卡门：MAA 任务文件 %s 读不了（%s: %s）", f, type(exc).__name__, exc)
+            log.warning("关卡门：明日方舟脚本任务文件读不了，活动关导航这次不补", exc_info=True)
+            return None
         if isinstance(data, dict):
             keys.update(str(k) for k in data)
     return keys
@@ -244,7 +250,9 @@ def _ensure_stage_activity_entry(code: str, prefix: str, maa_dir, *, now: dateti
             continue
         try:
             data = json.loads(p.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            log.debug("关卡门：活动表 %s 读不了（%s: %s）", p, type(exc).__name__, exc)
+            log.warning("关卡门：活动表读不了，这份不补", exc_info=True)
             continue
         official = data.get("Official") if isinstance(data, dict) else None
         side = official.get("sideStoryStage") if isinstance(official, dict) else None
@@ -280,11 +288,11 @@ def _ensure_stage_activity_entry(code: str, prefix: str, maa_dir, *, now: dateti
         if not file_changed:
             continue
         try:
-            tmp = p.with_name(f".{name}.{os.getpid()}.tmp")
-            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            os.replace(tmp, p)
+            from ark_relay.core import config  # noqa: PLC0415
+            config.atomic_write_text(p, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
         except OSError as exc:
-            log.warning("关卡门：更新活动表失败（%s -> %s）：%s", code, p, exc)
+            log.debug("关卡门：更新活动表失败（%s -> %s）：%s", code, p, exc)
+            log.warning("关卡门：更新活动表写不进去（%s）", code, exc_info=True)
             continue
         first_written = first_written or str(p)
         log.info("关卡门：已将活动关 %s 补进活动表（MAA GUI 识别开放）→ %s", code, p)
@@ -319,16 +327,23 @@ def ensure_sidestory_stage_task(stage: str, maa_dir, *, now: datetime | None = N
     target = Path(maa_dir) / "resource" / "tasks" / "Stages" / _CUSTOM_STAGE_FILE
     if code not in keys:
         official = _other_task_keys(maa_dir, exclude=target)
-        if code not in official and f"{code}@SideStoryStage" not in official:
-            existing: dict = {}
-            if target.is_file():
-                try:
-                    loaded = json.loads(target.read_text(encoding="utf-8-sig"))
-                    if isinstance(loaded, dict):
-                        existing = loaded
-                except (OSError, ValueError):
-                    existing = {}
-
+        existing: "dict | None" = {}
+        if official is not None and target.is_file():
+            # Unreadable or not an object: leave it as it is. Writing ours over it
+            # would drop every other event stage's navigation it holds.
+            try:
+                loaded = json.loads(target.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError) as exc:
+                loaded = exc
+            if not isinstance(loaded, dict):
+                existing = None
+                log.debug("关卡门：%s 读不了（%s），活动关 %s 不补",
+                          target, loaded if isinstance(loaded, Exception) else type(loaded).__name__, code)
+                log.warning("关卡门：导航覆盖文件读不了，不覆盖它，活动关 %s 的导航这次不补", code)
+            else:
+                existing = loaded
+        if official is not None and existing is not None \
+                and code not in official and f"{code}@SideStoryStage" not in official:
             merged: dict = {}
             for k, v in existing.items():
                 ks = str(k)
@@ -348,15 +363,15 @@ def ensure_sidestory_stage_task(stage: str, maa_dir, *, now: datetime | None = N
             merged[f"{code}@SideStoryStage"] = {"text": [code]}
 
             try:
+                from ark_relay.core import config  # noqa: PLC0415
                 target.parent.mkdir(parents=True, exist_ok=True)
-                tmp = target.with_name(f".{_CUSTOM_STAGE_FILE}.{os.getpid()}.tmp")
-                tmp.write_text(json.dumps(merged, ensure_ascii=False, indent=4) + "\n", encoding="utf-8")
-                os.replace(tmp, target)
+                config.atomic_write_text(target, json.dumps(merged, ensure_ascii=False, indent=4) + "\n")
                 _cache.update(sig=None, keys=None)
                 nav_written = str(target)
                 log.info("关卡门：已为活动关 %s 自动补齐导航定义 → %s", code, target)
             except OSError as exc:
-                log.warning("关卡门：写入活动导航补全文件失败（%s -> %s）：%s", code, target, exc)
+                log.debug("关卡门：写入活动导航补全文件失败（%s -> %s）：%s", code, target, exc)
+                log.warning("关卡门：写入活动关 %s 导航补全文件失败", code, exc_info=True)
 
     act_written = _ensure_stage_activity_entry(code, prefix, maa_dir, now=now)
     return bool(nav_written or act_written), (nav_written or act_written)
@@ -427,7 +442,7 @@ def check(stage: str, maa_dir, problems: list | None = None) -> tuple[str, str]:
 # ---------- what AUTO-MAS will send ----------
 
 def _load(path: Path):
-    return masconfig.read(path)   # the JSON, or AUTO-MAS v5.8's YAML (ledger #113)
+    return mastercfg.read(path)
 
 
 def _plan_of(src: dict) -> list[str] | None:
@@ -448,12 +463,12 @@ def _user_plan(info: dict, cfg_dir: Path, at: datetime) -> tuple[list[str] | Non
         plan = _plan_of(info)
         return plan, "" if plan is not None else "关卡项不是文字"
     try:
-        tables = _load(cfg_dir / "PlanConfig.json")
+        tables = _load(cfg_dir / mastercfg.PLANS)
     except (OSError, ValueError) as exc:
         return None, f"计划表读不了（{type(exc).__name__}）"
-    table = tables.get(str(mode)) if isinstance(tables, dict) else None
+    table = next((node for entry, node in mastercfg.iter_nodes(tables) if entry.get("uid") == str(mode)), None)
     if not isinstance(table, dict):
-        return None, f"选关模式指向的计划表 {mode} 不在 PlanConfig.json 里"
+        return None, f"选关模式指向的计划表 {mode} 不在 plans.yaml 里"
     pmode = (table.get("Info") or {}).get("Mode", "ALL")
     if pmode == "ALL":
         groups = [table.get("ALL")]
@@ -475,26 +490,32 @@ def _user_plan(info: dict, cfg_dir: Path, at: datetime) -> tuple[list[str] | Non
     return plans[0], ""
 
 
-def _maa_script(data: dict) -> tuple[str, dict] | None:
-    """(display name, node) of the one MAA script in ScriptConfig.json, None unless exactly one."""
-    from ark_relay.core import plan  # noqa: PLC0415 - plan imports config, keep this module light
-    found = []
-    for inst in data.get("instances", []) if isinstance(data, dict) else []:
-        node = data.get(inst.get("uid")) if isinstance(inst, dict) else None
-        info = (node or {}).get("Info") or {}
-        if plan._script_kind(info.get("Path") or info.get("RootPath") or "") == "MAA":
-            found.append((str(info.get("Name") or "MAA"), node))
+def _maa_script(data: dict) -> "tuple[str, dict] | None":
+    """(display name, users) of the one MAA script in scripts.yaml, None unless exactly one."""
+    found = [(str((node.get("Info") or {}).get("Name") or "MAA"), mastercfg.script_users(entry, node))
+             for entry, node in mastercfg.iter_nodes(data) if entry.get("type") == "MaaConfig"]
     return found[0] if len(found) == 1 else None
+
+
+_live_said: set = set()
+
+
+def _live_fallback(why: str) -> None:
+    """Say once per reason that the live backend was not used (cleared on a good read)."""
+    if why not in _live_said:
+        _live_said.add(why)
+        log.debug("关卡门：调度程序的在线设置读不到：%s", why)
+        log.warning("关卡门：调度程序的在线设置读不到，改按磁盘上的设置判，刚在手机上改的关卡还没写进去时会有延迟")
 
 
 def _live_maa_users(mas_get=None) -> "list[dict] | None":
     """Active MAA users from the live AUTO-MAS backend, or None when unavailable.
 
     On boot, inbox/phone `set_stage` updates AUTO-MAS in memory seconds before
-    `_stage_stagegate` runs, while disk `scripts.yaml` / `ScriptConfig.json` can
+    `_stage_stagegate` runs, while disk `scripts.yaml` can
     still hold the pre-update stage (verify-ledger #179: 08:46:43 logged TL-4 right
     after confirming 1-7). Only queries the live backend on Windows (or when
-    `mas_get` is injected) and falls back cleanly to disk files on any failure."""
+    `mas_get` is injected); falling back to the disk files is said (WARNING)."""
     if mas_get is None:
         from ark_relay.core import config  # noqa: PLC0415
         if not config.IS_WINDOWS:
@@ -507,6 +528,7 @@ def _live_maa_users(mas_get=None) -> "list[dict] | None":
         from ark_relay.core import plan  # noqa: PLC0415
         scripts = (mas_get("/api/scripts/get") or {}).get("data")
         if not isinstance(scripts, dict):
+            _live_fallback("脚本清单不是对象")
             return None
         maa = [
             sid for sid, sc in scripts.items()
@@ -515,31 +537,34 @@ def _live_maa_users(mas_get=None) -> "list[dict] | None":
             ) == "MAA"
         ]
         if len(maa) != 1:
+            _live_fallback(f"MAA 脚本有 {len(maa)} 个")
             return None
         raw_users = (mas_get("/api/scripts/user/get", {"scriptId": maa[0]}) or {}).get("data")
         if not isinstance(raw_users, dict):
+            _live_fallback("MAA 的用户清单不是对象")
             return None
-        return [u for u in raw_users.values()
-                if isinstance(u, dict) and masuser.runs(masuser.info_view(u))]
-    except Exception:  # noqa: BLE001 - fall back to disk files
+    except Exception as exc:  # noqa: BLE001 - the disk files are the fallback, said
+        _live_fallback(f"{type(exc).__name__}: {exc}")
         return None
+    _live_said.clear()
+    return [u for u in raw_users.values()
+            if isinstance(u, dict) and mastercfg.runs(mastercfg.info_view(u))]
 
 
 def _resolve_maa_users(cfg_dir: Path | None, *, mas_get=None) -> "tuple[list[dict] | None, str, str]":
-    """Resolve enabled MAA users from live API or disk ScriptConfig: (users, err_type, err_msg)."""
+    """Resolve enabled MAA users from live API or disk scripts.yaml: (users, err_type, err_msg)."""
     users = _live_maa_users(mas_get)
     if users is not None:
         return users, "", ""
     try:
-        data = _load(cfg_dir / "ScriptConfig.json") if cfg_dir else None
+        data = _load(cfg_dir / mastercfg.SCRIPTS) if cfg_dir else None
     except (OSError, ValueError) as exc:
         return None, type(exc).__name__, "脚本设置读不了"
     script = _maa_script(data) if data else None
     if script is None:
         return None, "", "找不到唯一的 MAA 脚本"
-    # 兼容旧键 UserData 与 AUTO-MAS v5.10 插件适配器新键 users
-    return [u for u in masuser.user_data(script[1]).values()
-            if isinstance(u, dict) and masuser.runs(masuser.info_view(u))], "", ""
+    return [u for u in script[1].values()
+            if isinstance(u, dict) and mastercfg.runs(mastercfg.info_view(u))], "", ""
 
 
 def _ensure_configured_sidestory_tasks(automas_dir, maa_dir, at: datetime, *, mas_get=None) -> None:
@@ -551,7 +576,7 @@ def _ensure_configured_sidestory_tasks(automas_dir, maa_dir, at: datetime, *, ma
     if users is None:
         return
     for u in users:
-        info, task = masuser.info_view(u), u.get("Task") or {}
+        info, task = mastercfg.info_view(u), u.get("Task") or {}
         if not task.get("IfFight"):
             continue
         stages, _why = _user_plan(info, cfg_dir, at)
@@ -591,8 +616,8 @@ def run_verdict(automas_dir, maa_dir, at: datetime, problems: list | None = None
         return UNKNOWN, "", err_msg
     verdicts: list[tuple[str, str, str]] = []
     for u in users:
-        # masuser: AUTO-MAS v5.7.0-beta.3 keeps the stage items in a Stage group, not Info.
-        info, task = masuser.info_view(u), u.get("Task") or {}
+        # info_view: the stage items live in the Stage group, StageMode with them.
+        info, task = mastercfg.info_view(u), u.get("Task") or {}
         n0 = len(verdicts)
         if "IfFight" not in task:
             verdicts.append((UNKNOWN, "", "用户设置里没有理智作战开关"))
@@ -739,7 +764,8 @@ def tech_report_line(state_dir, day: str) -> str:
     """供技术日志记录当日关卡门拦截明细（绝不进入用户日报，拦截当时已直推企微群）。"""
     rows = []
     for key, row in sorted((_dues(state_dir).get(day) or {}).items()) if state_dir else ():
-        if isinstance(row, dict) and row.get("verdict") == NO and row.get("pulled") in (True, False):
+        if isinstance(row, dict) and row.get("verdict") == NO and (
+                row.get("pulled") in (True, False) or row.get("alarm_only") or row.get("absent")):
             rows.append((key.rpartition("/")[0], row.get("stage", ""), row.get("why", "")))
     return texts.stage_gate_report(rows)
 
@@ -757,7 +783,7 @@ def _files_sig(cfg) -> str:
     parts = []
     try:
         files = (_task_files(cfg.maa_dir) if cfg.maa_dir else []) + [
-            masconfig.source(Path(cfg.automas_dir) / "config" / n) for n in ("ScriptConfig.json", "PlanConfig.json")]
+            Path(cfg.automas_dir) / "config" / n for n in (mastercfg.SCRIPTS, mastercfg.PLANS)]
         for f in files:
             if f.exists():
                 st = f.stat()
@@ -899,36 +925,49 @@ def _gate_due(cfg, notifier, q: dict, maa_name: str, due: datetime, now: datetim
         if row.get("warned") or "final" not in row:
             _note_due(cfg.state_dir, due, q["name"], row)
         return
-    from ark_relay.features import errwatch  # noqa: PLC0415
     # Pulling MAA out takes it from every user: only when no user's stage is reachable.
     if not PULL_FROM_QUEUE or not all(x[0] == NO for x in every):
         _note_due(cfg.state_dir, due, q["name"], {"verdict": NO, "alarm_only": True, "stage": stage, "why": why})
-        title = texts.stage_gate_warn(q["name"])
-        errs = notifier.send(title, texts.stage_gate_warn_body(q["name"], stage, why), alert=True)
-        log.warning("关卡门：%s %s 的 MAA 关卡 %s 走不到（%s），MAA 照跑", q["name"], f"{due:%H:%M}", stage, why,
-                    extra=errwatch.group_pushed(title, errs, notifier))
+        _alarm(cfg, notifier, q["name"], due)
         return
     try:
         rec = skipper(q["name"], maa_name)
     except Exception as exc:  # noqa: BLE001 - the alarm below says it
         log.info("关卡门：从队列「%s」拿掉 MAA 失败（%s: %s）", q["name"], type(exc).__name__, exc)
         _note_due(cfg.state_dir, due, q["name"], {"verdict": NO, "pulled": False, "stage": stage, "why": why})
-        pulled = False
     else:
         if rec:
             note_pull(cfg.state_dir, rec, due=due, stage=stage, why=why, others=q["others"], sig=_files_sig(cfg))
-            pulled = True
         else:
             # Already out of the queue (a maintenance pull got there first): this run
             # does not hand MAA the stage, the next one will - still said, once.
             log.info("关卡门：队列「%s」里已经没有 MAA，不用拿", q["name"])
             _note_due(cfg.state_dir, due, q["name"], {"verdict": NO, "absent": True, "stage": stage, "why": why})
-            pulled = None
-    title = texts.stage_gate(q["name"])
-    errs = notifier.send(title, texts.stage_gate_body(stage, why, pulled), alert=True)
-    log.warning("关卡门：%s %s 的 MAA 关卡 %s 走不到（%s），%s", q["name"], f"{due:%H:%M}", stage, why,
-                {True: "这一班先拿掉 MAA", False: "没能拿掉 MAA", None: "这一班队列里本来就没有 MAA"}[pulled],
+    _alarm(cfg, notifier, q["name"], due)
+
+
+def _alarm(cfg, notifier, queue: str, due: datetime) -> None:
+    """Send the group alarm for the "no" row kept for this due. A send that failed
+    leaves the row not final, so the next tick before the due sends it again
+    (and only the alarm: the pull itself is already done and kept)."""
+    from ark_relay.features import errwatch  # noqa: PLC0415
+    row = _row(cfg.state_dir, queue, due)
+    stage, why = row.get("stage", ""), row.get("why", "")
+    if row.get("alarm_only"):
+        title = texts.stage_gate_warn(queue)
+        errs = notifier.send(title, texts.stage_gate_warn_body(queue, stage, why), alert=True)
+        what = "MAA 照跑"
+    else:
+        pulled = None if row.get("absent") else row.get("pulled") is True
+        title = texts.stage_gate(queue)
+        errs = notifier.send(title, texts.stage_gate_body(stage, why, pulled), alert=True)
+        what = {True: "这一班先拿掉 MAA", False: "没能拿掉 MAA", None: "这一班队列里本来就没有 MAA"}[pulled]
+    log.warning("关卡门：%s %s 的 MAA 关卡 %s 走不到（%s），%s", queue, f"{due:%H:%M}", stage, why, what,
                 extra=errwatch.group_pushed(title, errs, notifier))
+    if errs:
+        _note_due(cfg.state_dir, due, queue, dict(row, final=False))
+    elif row.get("final") is False:
+        _note_due(cfg.state_dir, due, queue, {k: v for k, v in row.items() if k != "final"})
 
 
 def step(cfg, notifier, now: datetime | None = None, *, busy=lambda: False,
@@ -938,10 +977,21 @@ def step(cfg, notifier, now: datetime | None = None, *, busy=lambda: False,
     lead_min: how far ahead a due is checked. The boot pass uses BOOT_LEAD_MIN; only a
     "no" found that early is kept (and acted on), so the tick still checks again in
     the last LEAD_MIN minutes - a stage changed after boot is not missed."""
-    from ark_relay.core import plan  # noqa: PLC0415
+    from ark_relay.core.statestore import StateCorruptError  # noqa: PLC0415
     now = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
     if not getattr(cfg, "automas_dir", None):
         return
+    try:
+        _step(cfg, notifier, now, busy, skipper, restorer, lead_min, mas_get)
+    except StateCorruptError as exc:
+        # The gate's records cannot be read: no put-back or pull is decided blind.
+        # The relay keeps running; the corrupt store is said where it is detected.
+        log.debug("关卡门：状态库读不了：%s", exc)
+        log.error("关卡门：状态库读不了，这一轮不放回也不拿掉明日方舟脚本", exc_info=True)
+
+
+def _step(cfg, notifier, now: datetime, busy, skipper, restorer, lead_min: int, mas_get) -> None:
+    from ark_relay.core import plan  # noqa: PLC0415
     _put_back(cfg, now, busy, restorer or _restore_default)
     maa_name, queues = _maa_queues(cfg.automas_dir)
     day = now.strftime("%Y-%m-%d")
@@ -959,6 +1009,9 @@ def step(cfg, notifier, now: datetime | None = None, *, busy=lambda: False,
                 continue
             row = (_dues(cfg.state_dir).get(day) or {}).get(f"{q['name']}/{hhmm}")
             if isinstance(row, dict) and row.get("final", True):
+                continue
+            if isinstance(row, dict) and row.get("verdict") == NO:
+                _alarm(cfg, notifier, q["name"], due)     # decided already; its alarm did not go out
                 continue
             due_q = dict(q, others=_other_kinds(running, q["maa_uid"], q["kinds"]))
             _gate_due(cfg, notifier, due_q, maa_name, due, now, skipper or _skip_default, mas_get=mas_get)

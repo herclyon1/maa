@@ -90,7 +90,7 @@ def _part_boot_backend_wait():
     sys.path.insert(0, str(ROOT))
 
     import boot_stages
-    from ark_relay.core import texts
+    from ark_relay.core import mastercfg, texts
     from ark_relay.features import efstart as efstart_setup
     from ark_relay.features import commands
     from ark_relay.features import selfcheck
@@ -170,6 +170,7 @@ def _part_boot_backend_wait():
     selfcheck.run = _run
     # The scripts' update settings are another line's business (an empty fake reply has none).
     selfcheck._handed_updates_gaps = lambda data: []
+    mastercfg.check_maaend_preupdate = lambda *a, **k: []
 
 
     def boot(down_for):
@@ -394,9 +395,7 @@ last session and put back at boot is a fault the relay got over by itself.
     _stub_win32()
 
     import boot_stages
-    from ark_relay.features import collect_retry, makeup
-    from ark_relay.features import errwatch
-    from ark_relay.features import gameupdate
+    from ark_relay.features import errwatch, essence, gameupdate, makeup
     from ark_relay.core import mastercfg
     from ark_relay.core.config import SERVER_TZ
 
@@ -406,7 +405,7 @@ last session and put back at boot is a fault the relay got over by itself.
             return [r.getMessage() for r in self.records if r.levelno == logging.WARNING]
 
 
-    def run(restore_master, try_restore):
+    def run(essence_restore, try_restore):
         """One pass of the stage with the two restores faked; (records, pushes, state dir)."""
         state = tmpdir("boot-restore-")
         rec, pushes = Records(), _Pushes()
@@ -416,7 +415,7 @@ last session and put back at boot is a fault the relay got over by itself.
         lg.addHandler(rec)
         h = errwatch.ErrorKindAlert(pushes, state_dir=state, known={}, pace=0, retry=(0.05,))
         lg.addHandler(h)
-        collect_retry.restore_master = restore_master
+        essence.try_restore = essence_restore
         makeup.maaend_still_running = lambda state_dir: False
         makeup.try_restore = try_restore
         cfg = types.SimpleNamespace(state_dir=state, automas_dir=state, maaend_dir=state)
@@ -430,16 +429,16 @@ last session and put back at boot is a fault the relay got over by itself.
 
 
     saved = (gameupdate.spmed_check, mastercfg.prune_maaend_orphans,
-             mastercfg.migrate_maaend_options, collect_retry.restore_master, makeup.maaend_still_running,
+             mastercfg.migrate_maaend_options, essence.try_restore, makeup.maaend_still_running,
              makeup.try_restore)
     gameupdate.spmed_check = lambda cfg: None
     mastercfg.prune_maaend_orphans = lambda a, m: ([], "")
     mastercfg.migrate_maaend_options = lambda a, m: (False, "")
-    ROUTES = "母本里的采集路线已改回原来的 12 条（2026-10-05/endfield/MaaEnd-21-40-00 那趟之后临时改过）"
+    ESSENCE = "母本里的终末地任务已改回原样（2026-10-05/endfield/MaaEnd-21-40-00 切刷垫子补刷时临时改过）"
     MAKEUP = "终末地母本已改回补跑前的样子"
     try:
         print("[both narrowings left over and put back at boot: real fault, pushed to group]")
-        rec, pushes, state = run(lambda cfg: ROUTES, lambda cfg, notifier=None: (MAKEUP, ""))
+        rec, pushes, state = run(lambda cfg, notifier=None: (ESSENCE, ""), lambda cfg, notifier=None: (MAKEUP, ""))
         warns = rec.warnings()
         check("two WARNINGs for leftover narrowings", len(warns), 2)
         check("they say what was put back and that it was left over",
@@ -447,19 +446,19 @@ last session and put back at boot is a fault the relay got over by itself.
         check("both reached the group (zero recovered suppression)", len(pushes.sent), 2)
         section = errwatch.daily_section(state, datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d"))
         check("techlog errkinds lists them as pushed, never 「只进日报」",
-              ("采集路线已改回" in section, "只进日报" in section), (True, False))
+              ("切刷垫子补刷时临时改过" in section, "只进日报" in section), (True, False))
 
         print("\n[the make-up's narrowing could not be put back: pushed]")
-        rec, pushes, state = run(lambda cfg: "", lambda cfg, notifier=None: ("", "找不到终末地的母本"))
+        rec, pushes, state = run(lambda cfg, notifier=None: ("", ""), lambda cfg, notifier=None: ("", "找不到终末地的母本"))
         check("one WARNING", len(rec.warnings()), 1)
         check("it reached the group", len(pushes.sent), 1)
 
         print("\n[nothing left over: nothing said]")
-        rec, pushes, state = run(lambda cfg: "", lambda cfg, notifier=None: ("", ""))
+        rec, pushes, state = run(lambda cfg, notifier=None: ("", ""), lambda cfg, notifier=None: ("", ""))
         check("no WARNING", rec.warnings(), [])
     finally:
         (gameupdate.spmed_check, mastercfg.prune_maaend_orphans,
-         mastercfg.migrate_maaend_options, collect_retry.restore_master, makeup.maaend_still_running,
+         mastercfg.migrate_maaend_options, essence.try_restore, makeup.maaend_still_running,
          makeup.try_restore) = saved
 
 
@@ -825,15 +824,16 @@ def _part_keeper_exit():  # noqa: C901
         check("ruled at once: an exit nothing explained, no 15 s stall",
               (k.gone is not None, any("不算故障" in m for m in rec.at(logging.INFO))), (True, False))
 
-        print("\n[a `shutdown /s` by hand: the service stop control comes 2 s later - pushed at the stop]")
+        print("\n[a `shutdown /s` by hand: unexpected exit warns at once, and the stop warns not back]")
         rec, rv, k = run_exit(1, down_after=2.0)
         check("not called 「not a fault」", any("不算故障" in m for m in rec.at(logging.INFO)), False)
         stop(k)
         warns = rec.at(logging.WARNING)
-        check("the stop: one WARNING, the backend not back", len(warns) == 1 and "中继停下时还没重新起来" in warns[0])
-        check("it reached the group", len(pushed(rec, 1)), 1)
+        check("the stop: WARNING on exit + WARNING on stop not back",
+              len(warns) == 2 and "意外退出" in warns[0] and "中继停下时还没重新起来" in warns[1])
+        check("both reached the group", len(pushed(rec, 2)), 2)
         stop(k)
-        check("said once", len(rec.at(logging.WARNING)), 1)
+        check("stop said once", len(rec.at(logging.WARNING)), 2)
 
         print("\n[10-10 04:28: Windows shut down by hand, the stop notice right after the exit was ruled on - pushed, said as the shutdown]")
         rec, rv, k = run_exit(1)
@@ -849,10 +849,10 @@ def _part_keeper_exit():  # noqa: C901
             errwatch._stopping.clear()
             errwatch._os_shutdown.clear()
         warns = rec.at(logging.WARNING)
-        check("one WARNING", len(warns), 1)
-        check("it says Windows shut down, not 「意外退出…没在关机」",
-              bool(warns) and "Windows 关机" in warns[0] and "没在关机" not in warns[0] and "意外" not in warns[0])
-        check("it reached the group", len(pushed(rec, 1)), 1)
+        check("exit WARNING + shutdown stop WARNING", len(warns), 2)
+        check("the stop line says Windows shut down, not 「意外退出…没在关机」",
+              bool(warns) and "Windows 关机" in warns[-1] and "没在关机" not in warns[-1] and "意外" not in warns[-1])
+        check("both reached the group", len(pushed(rec, 2)), 2)
 
         print("\n[10-10 04:28 sample: a 1074 80 s before the exit - no revival, the stop says who shut down]")
         events["xml"] = [ev1074("2026-10-09T20:27:24.5512345Z", r"C:\Windows\system32\shutdown.exe (INS)",
@@ -893,7 +893,7 @@ def _part_keeper_exit():  # noqa: C901
         finally:
             events["xml"] = []
         check("revived once", len(rv), 1)
-        check("said as an unexpected exit", any("意外退出" in m for m in rec.at(logging.INFO)))
+        check("said as an unexpected exit (WARNING)", any("意外退出" in m for m in rec.at(logging.WARNING)))
 
         print("\n[a 1074 but the machine stays up past SHUTDOWN_NO_SHOW_SECONDS: revived then]")
         events["xml"] = [ev1074("2026-10-09T20:27:24Z", r"C:\Windows\system32\shutdown.exe (INS)", r"INS\Administrator")]
@@ -941,25 +941,25 @@ def _part_keeper_exit():  # noqa: C901
             errwatch.system_shutting_down = lambda: False
         check("not called 「not a fault」", any("不算故障" in m for m in rec.at(logging.INFO)), False)
         stop(k)
-        check("the stop: one WARNING", len(rec.at(logging.WARNING)), 1)
-        check("it reached the group", len(pushed(rec, 1)), 1)
+        check("the stop: exit WARNING + stop WARNING", len(rec.at(logging.WARNING)), 2)
+        check("both reached the group", len(pushed(rec, 2)), 2)
 
-        print("\n[an exit nothing explains: INFO with the evidence, then the revival at INFO; nothing pushed yet]")
+        print("\n[an exit nothing explains: immediate WARNING with the evidence, immediate revival INFO (no double push)]")
         rec, rv, k = run_exit(0xC0000005)
-        check("no WARNING yet (undecided)", rec.at(logging.WARNING), [])
-        said = [m for m in rec.at(logging.INFO) if "意外退出" in m]
+        said = [m for m in rec.at(logging.WARNING) if "意外退出" in m]
         line = first(said[0]) if said else ""
-        check("one INFO line on the exit", len(said), 1)
+        check("one WARNING line on the exit immediately", len(rec.at(logging.WARNING)), 1)
+        check("one unexpected-exit WARNING", len(said), 1)
         check("it is plain Chinese", texts.plain(line), [])
         check("it carries the exit code", "0xC0000005" in line)
         check("and what was ruled out", "没在关机" in line and "没在装更新" in line)
         check("and whether the window was there", "窗口也没了" in line)
         check("revived once", len(rv), 1)
-        check("the revival line itself is INFO",
+        check("the immediate revival action line is INFO (no duplicate push)",
               any("正在重新打开" in m for m in rec.at(logging.INFO)))
-        check("nothing reached the group", pushed(rec), [])
+        check("exit WARNING reached the group immediately", len(pushed(rec, 1)), 1)
 
-        print("\n[... and the relay's revival brings it back: ONE WARNING, pushed - why it exits is not known (2026-10-10)]")
+        print("\n[... and the relay's revival brings it back: recovery WARNING, pushed]")
         set_time(VClock())
         automas_procs._automas_running = lambda: True
         automas_procs._automas_handle = lambda: "handle:31000"
@@ -968,23 +968,23 @@ def _part_keeper_exit():  # noqa: C901
         finally:
             set_time(orig[1])
         warns = rec.at(logging.WARNING)
-        check("one WARNING", len(warns), 1)
-        line = first(warns[0]) if warns else ""
+        check("exit WARNING + recovery WARNING", len(warns), 2)
+        line = first(warns[-1]) if warns else ""
         check("「AUTO-MAS 后台意外退出过（…退出码…），中继已重新打开」",
               line.startswith("AUTO-MAS 后台意外退出过（") and "退出码 0xC0000005" in line and "中继已重新打开" in line)
         check("it is plain Chinese (the daily report quotes it)", texts.plain(line), [])
-        check("pushed, once", [("中继已重新打开" in x) for x in pushed(rec)], [True])
+        check("recovery pushed once", [x for x in pushed(rec, 2) if "中继已重新打开" in x] != [], True)
         section = daily(rec)
         check("techlog lists it as pushed, never 「只进日报」",
               "中继已重新打开" in section and "只进日报" not in section)
         check("the keeper holds the new backend", (k.handle, k.gone), ("handle:31000", None))
 
-        print("\n[the exit code cannot be read: said so, at INFO]")
+        print("\n[the exit code cannot be read: said so, at WARNING immediately]")
         rec, rv, _ = run_exit(None, task_list="shell")
-        said = [m for m in rec.at(logging.INFO) if "意外退出" in m]
-        check("INFO saying the code could not be read and the window is up",
+        said = [m for m in rec.at(logging.WARNING) if "意外退出" in m]
+        check("WARNING saying the code could not be read and the window is up",
               len(said) == 1 and "读不到" in said[0] and "窗口还在" in said[0])
-        check("no WARNING yet", rec.at(logging.WARNING), [])
+        check("only one WARNING (grace line stays INFO)", len(rec.at(logging.WARNING)), 1)
 
         print("\n[an update installer is running when it exits: INFO, hands off]")
         rec, rv, k = run_exit(0, task_list="setup")
@@ -1046,15 +1046,16 @@ def _part_keeper_exit():  # noqa: C901
         check("that title goes to the group", route_of(texts.AUTOMAS_DOWN, alert=True), "group")
         body = calls[0][1] if calls else ""
         check("its body names the exit that started it", "起因" in body and "0xC0000005" in body)
-        check("the revivals up to it were INFO (no WARNING)", rec.at(logging.WARNING), [])
+        check("exit + subsequent revivals warned immediately (no 3-round suppression)",
+              len(rec.at(logging.WARNING)), automas_keeper.REVIVE_ALERT_AFTER)
         set_time(vt)
         try:
             vt.now = k.revive_deadline + 1
             k.check(False, vt.now)
         finally:
             set_time(orig[1])
-        check("a revival after the alarm is a WARNING again (pushed, as before)",
-              len(rec.at(logging.WARNING)), 1)
+        check("a revival after the alarm emits another WARNING",
+              len(rec.at(logging.WARNING)), automas_keeper.REVIVE_ALERT_AFTER + 1)
 
         print("\n[the deadline passes with no backend (not after an exit): plain WARNING]")
         revived.clear()
@@ -1186,7 +1187,7 @@ def _part_keeper_exit():  # noqa: C901
         check("the shell and the runtime with their children (tree=True)",
               killed_names, [(("AUTO-MAS.exe",), True), (("auto-mas-runtime.exe",), True)])
         check("the leftover backend by its pid, nothing else", killed_pids, [(31000, "python.exe", True)])
-        check("schtasks /run's refusal is said with its code", any("0x41301" in m for m in grab.at(logging.INFO)), True)
+        check("schtasks /run's refusal is said with its code at WARNING", any("0x41301" in m for m in grab.at(logging.WARNING)), True)
     finally:
         (errwatch.system_shutting_down, procwatch.time, subprocess.run, boot_stages._revive_automas,
          automas_procs._automas_running, automas_procs._automas_handle, procwatch._start_process_watch,
@@ -1577,14 +1578,26 @@ def _part_update_announce_main():
     from ark_relay.features import selfupdate as su
 
 
+    from ark_relay.core.statestore import StateStore
+
     def fresh():
         root = tmpdir()
         (root / "state").mkdir()
         return root
 
-    print("[first update ever - old code applied it, left no marker]")
+    def seed(r, key, value):
+        """The versions live in state.db alone (the old code-version.txt / announced-version.txt are
+        neither read nor migrated since the WAL single-source change), so the fixtures go there too."""
+        StateStore(r / "state").set("versions", key, value)
+
+    print("[an old code-version.txt / announced-version.txt left on disk is not a version source]")
     r = fresh()
     (r / "state" / "code-version.txt").write_text("20260821200000")
+    check("a leftover text file alone says nothing", su.pending_announcement(r), None)
+
+    print("[first update ever - old code applied it, left no marker]")
+    r = fresh()
+    seed(r, "code", "20260821200000")
     n = su.pending_announcement(r)
     check("announces", bool(n), True)
     check("version", n and n["version"], 20260821200000)
@@ -1593,8 +1606,8 @@ def _part_update_announce_main():
 
     print("\n[normal update - marker carries the file list]")
     r = fresh()
-    (r / "state" / "code-version.txt").write_text("20260822090000")
-    (r / "state" / "announced-version.txt").write_text("20260821200000")
+    seed(r, "code", "20260822090000")
+    seed(r, "announced", "20260821200000")
     su._record_announcement(r, {"version": 20260822090000, "previous": 20260821200000,
                                 "files": ["ark_relay/core/engine.py"], "at": "2026-08-22T09:00:00+08:00"})
     n = su.pending_announcement(r)
@@ -1604,14 +1617,14 @@ def _part_update_announce_main():
 
     print("\n[no update - must stay silent]")
     r = fresh()
-    (r / "state" / "code-version.txt").write_text("20260822090000")
-    (r / "state" / "announced-version.txt").write_text("20260822090000")
+    seed(r, "code", "20260822090000")
+    seed(r, "announced", "20260822090000")
     check("silent", su.pending_announcement(r), None)
 
     print("\n[corrupt marker must not crash or block]")
     r = fresh()
-    (r / "state" / "code-version.txt").write_text("20260822090000")
-    (r / "state" / "announced-version.txt").write_text("20260821200000")
+    seed(r, "code", "20260822090000")
+    seed(r, "announced", "20260821200000")
     (r / "state" / "update-announce.json").write_text("{not json")
     n = su.pending_announcement(r)
     check("falls back to version comparison", bool(n), True)
@@ -1646,13 +1659,14 @@ def _part_update_announce_main():
 
     print("\n[failure and success markers are independent]")
     r = fresh()
-    (r / "state" / "code-version.txt").write_text("20260822090000")
+    seed(r, "code", "20260822090000")
     su._record_failure(r, "x", 1, 2, ["a.py"])
     check("failure present", bool(su.take_failure(r)), True)
     check("announcement still works", bool(su.pending_announcement(r)), True)
 
-    print("\n[raw gets a timeout above its measured median]")
-    check("RAW_TIMEOUT > 38s median", su.RAW_TIMEOUT > 38, True)
+    print("\n[COS gets a bounded timeout (overseas GitHub/RAW fallback retired)]")
+    check("COS_TIMEOUT > 0 and RAW_TIMEOUT retired",
+          (su.COS_TIMEOUT > 0, not hasattr(su, "RAW_TIMEOUT")), (True, True))
 
 
 def _part_update_announce_dedup():

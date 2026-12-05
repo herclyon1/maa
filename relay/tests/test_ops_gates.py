@@ -621,7 +621,7 @@ def _part_replay_gate():
     ROOT = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(ROOT))
     from ark_relay.features import outcome
-    from ark_relay.features import selfcheck as replay
+    import replay_gate as replay
 
     FIX = fx_dir(Path(__file__), "fixtures")
     OKWW = (FIX / "okww-1006-run.log").read_text(encoding="utf-8")
@@ -736,7 +736,6 @@ def _part_tools_import_installed_relay():
     ALLOW = {
         "scripts/mac/lib/relay_code.py": "the fallback for a machine without the installed relay",
         "scripts/windows/skip-shutdown.bat": "the same fallback, inline (checked in section 4)",
-        "scripts/mac/deploy-relay.sh": "its old-layout branch deploys the old relay into that folder",
         "scripts/windows/smoke.py": "deploy smoke; deploy-pkg.sh passes --pkg-version, the default is the old layout",
     }
 
@@ -971,13 +970,116 @@ def _part_unmerged_fixes():
     deploy = (ROOT / "scripts/mac/deploy-relay.sh").read_text(encoding="utf-8")
     gate = deploy.find("lib/unmerged_fixes.py")
     check("deploy-relay.sh runs the gate before the pre-deploy replay",
-          0 < gate < deploy.find("ark_relay.features.selfcheck"), True)
+          0 < gate < deploy.find("tests/replay_gate.py"), True)
     check("a failed gate exits the deploy", "exit 1" in deploy[gate:gate + 600], True)
 
     if fails:
         print("FAILED:", fails)
         sys.exit(1)
     print("all checks passed")
+
+
+def _part_alarm_hold_read_from_state_db():
+    """The Mac-side shutdown guards read modes.alarm_hold from the relay's state.db (its only
+    state source), for real: the PowerShell guard's reader (run by the relay's own Python),
+    the winrun.sh Python guard; and the version probe reads current.txt only."""
+    import json
+    import os
+    import subprocess
+    import types
+    from datetime import datetime, timedelta, timezone
+    from unittest import mock
+
+    root = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(root / "relay"))
+    sys.path.insert(0, str(root / "scripts" / "mac" / "lib"))
+    import shutdown_guard as sg
+    from ark_relay.core.statestore import StateStore
+
+    bj = timezone(timedelta(hours=8))
+    future = (datetime.now(bj) + timedelta(hours=3)).strftime("%Y-%m-%d %H:%M")
+    past = (datetime.now(bj) - timedelta(hours=3)).strftime("%Y-%m-%d %H:%M")
+    hold = {"until": future, "reason": "本班有未修完的群报警（测试）"}
+
+    def reader(db: Path):
+        r = subprocess.run([sys.executable, "-X", "utf8", "-", str(db)], input=sg.HOLD_READER_PY,
+                           capture_output=True, text=True, timeout=30)
+        return r.returncode, r.stdout.strip(), r.stderr
+
+    print("[the PowerShell guard's reader, run for real against a state.db]")
+    d = tmpdir("hold-db-")
+    StateStore(d).set("modes", "alarm_hold", hold)
+    rc, out, err = reader(d / "state.db")
+    got = json.loads(out.split("=", 1)[1]) if out.startswith("ARKHOLD=") else None
+    check("hold set: one ARKHOLD=<the hold> line in ASCII, exit 0, nothing on stderr",
+          (rc, got, out.isascii(), len(out.splitlines()), err), (0, hold, True, 1, ""))
+    StateStore(d).pop("modes", "alarm_hold")
+    check("no hold: ARKHOLD=null", reader(d / "state.db")[:2], (0, "ARKHOLD=null"))
+    bad = tmpdir("hold-db-bad-") / "state.db"
+    bad.write_bytes(b"not a database")
+    rc, out, err = reader(bad)
+    check("broken state.db: one ARKERR= line, no traceback (the guard then refuses)",
+          (rc, out.startswith("ARKERR="), "Traceback" in err), (0, True, False))
+    snippet = sg.ps_atomic_guard_snippet("MAA,MaaEnd")
+    check("the PowerShell guard reads state.db, never state.json", ("state.db" in snippet, "state.json" in snippet),
+          (True, False))
+    check("it carries the reader verbatim as a PowerShell single-quoted literal",
+          sg._ps_quote(sg.HOLD_READER_PY) in snippet, True)
+    check("run by the installed relay's own Python on stdin",
+          f"| & {sg._ps_quote(sg.RELAY_PY_WIN)} -X utf8 - $__db)" in snippet, True)
+    check("anything but an ARKHOLD= line refuses the shutdown",
+          "if ($LASTEXITCODE -ne 0 -or $__rd -notmatch '^ARKHOLD=(.*)$') { return ('状态库读不出: ' + $__rd) }" in snippet,
+          True)
+
+    print("\n[the winrun.sh Python guard, run against a state.db]")
+    txt = (root / "scripts" / "mac" / "winrun.sh").read_text(encoding="utf-8")
+    start = "cat >> \"$TMP.guard\" <<'PYGUARD'\n"
+    i0 = txt.index(start) + len(start)
+    i1 = txt.index("\nPYGUARD", i0)
+    lines = [ln[4:] if ln.startswith("    ") else ln for ln in txt[i0:i1].splitlines()]
+    cut = next(i for i, ln in enumerate(lines) if "runpy.run_path(" in ln)
+    code = "\n".join(lines[:cut] + ["    _ran = True"])
+    win_db = r"C:\ProgramData\ark-relay\state\state.db"
+    check("the winrun guard reads state.db, never state.json", (win_db in code, "state.json" in code), (True, False))
+    idle = types.SimpleNamespace(process_iter=lambda attrs=None: [types.SimpleNamespace(info={"name": "explorer.exe"})],
+                                 NoSuchProcess=LookupError, ZombieProcess=LookupError)
+
+    def guard(db: "Path | str"):
+        ns = {"os": os, "_rc": 0, "_ran": False}
+        with mock.patch.dict(sys.modules, {"psutil": idle}):
+            exec(code.replace(win_db, str(db)), ns)
+        return ns["_rc"], ns["_ran"], ns.get("_refuse", "")
+
+    d2 = tmpdir("winrun-hold-")
+    StateStore(d2).set("modes", "alarm_hold", hold)
+    rc, ran, why = guard(d2 / "state.db")
+    check("a live hold refuses: exit 5, the script not run, the reason said",
+          (rc, ran, "故障留机锁生效至" in why and "未修完" in why), (5, False, True))
+    StateStore(d2).set("modes", "alarm_hold", {**hold, "until": past})
+    check("an expired hold lets it through", guard(d2 / "state.db")[:2], (0, True))
+    StateStore(d2).pop("modes", "alarm_hold")
+    check("no hold lets it through", guard(d2 / "state.db")[:2], (0, True))
+    check("no state.db lets it through (nothing held)", guard(tmpdir("winrun-none-") / "state.db")[:2], (0, True))
+    rc, ran, why = guard(bad)
+    check("a broken state.db refuses (fail-closed)", (rc, ran, "关机前检查失败" in why), (5, False, True))
+
+    print("\n[the version probe reads current.txt only]")
+    fake = tmpdir("probe-ssh-")
+    (fake / "ssh").write_text('#!/bin/sh\nfor a in "$@"; do last="$a"; done\n'
+                              f'printf "%s" "$last" > "{fake}/cmd.txt"\ncat "{fake}/out.txt"\n', encoding="utf-8")
+    (fake / "ssh").chmod(0o755)
+    with mock.patch.dict(os.environ, {"PATH": f"{fake}:{os.environ['PATH']}"}):
+        (fake / "out.txt").write_text("20261205093524\r\n", encoding="utf-8")
+        got = sg._probe_remote_version("Administrator@test")
+        cmd = (fake / "cmd.txt").read_text(encoding="utf-8")
+        check("reads current.txt and nothing else", (got, "current.txt" in cmd, "state.json" in cmd),
+              ((20261205093524, ""), True, False))
+        (fake / "out.txt").write_text(json.dumps({"versions": {"code": "20261205093524"}}), encoding="utf-8")
+        ver, why = sg._probe_remote_version("Administrator@test")
+        check("a state.json-shaped answer is not taken as a version", (ver, "current.txt" in why), (0, True))
+        (fake / "out.txt").write_text("", encoding="utf-8")
+        ver, why = sg._probe_remote_version("Administrator@test")
+        check("no current.txt: unknown, and says it was current.txt", (ver, "current.txt" in why), (0, True))
 
 
 def _part_winps_shutdown_guard():
@@ -1032,7 +1134,10 @@ case "$cmd" in
       esac
     else
       out="ran"
+      [ -f "$here/out.txt" ] && out=$(cat "$here/out.txt")
     fi
+    rc=$(cat "$here/rc.txt" 2>/dev/null || echo 0)
+    [ "$rc" = none ] || printf 'WINPS_RC=%s\\n' "$rc"
     printf 'WINPS_B64=%s\\n' "$(printf '%s' "$out" | base64 | tr -d '\\n')"
     ;;
 esac
@@ -1040,9 +1145,13 @@ esac
     fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
     (tmp / "cur.txt").write_text("20261124000000\n", encoding="utf-8")
 
-    def run(script, busy="", override="", ledger=None, pending=None, repo=None):
+    def run(script, busy="", override="", ledger=None, pending=None, repo=None, rc="0", out=None, full=False):
         sent.unlink(missing_ok=True)
         (tmp / "busy.txt").write_text(busy, encoding="utf-8")
+        (tmp / "rc.txt").write_text(rc, encoding="utf-8")
+        (tmp / "out.txt").unlink(missing_ok=True)
+        if out is not None:
+            (tmp / "out.txt").write_text(out, encoding="utf-8")
         env = dict(
             os.environ,
             PATH=f"{tmp}:{py_dir}:{os.environ['PATH']}",
@@ -1056,6 +1165,8 @@ esac
         if override:
             env["ARK_SHUTDOWN_OVERRIDE"] = override
         p = subprocess.run(["bash", str(winps), script], capture_output=True, text=True, env=env, timeout=30)
+        if full:
+            return p
         return p.returncode, sent.read_text(encoding="utf-8") if sent.exists() else ""
 
     print("[a shutdown while OK-WW runs: refused, exit 5]")
@@ -1120,10 +1231,37 @@ esac
     check("the names checked are the relay's game processes",
           sorted(re.search(r"BUSY_NAMES='([^']+)'", winps.read_text(encoding="utf-8")).group(1).split(",")),
           sorted(["MAA", "MaaEnd", "Endfield", "ok-ww", "Client-Win64-Shipping", "dnplayer"]))
+    print("\n[the script's own exit code comes back: nonzero is no longer swallowed]")
+    p = run("Get-Item C:\\nope", rc="3", full=True)
+    check("remote rc 3 -> winps exits 3, output still printed",
+          (p.returncode, "ran" in p.stdout, "以 3 结束" in p.stderr), (3, True, True))
+    check("the wrapper reads $? right after the script's last line, and a throw counts as 1",
+          ("Get-Item C:\\nope\n$global:__wok = $?" in sent.read_text(encoding="utf-8"),
+           "$__rc = if ($__wthrew) { 1 }" in sent.read_text(encoding="utf-8")), (True, True))
+    check("an exit code outside 1-255 (1116) still fails, as 1", run("x", rc="1116")[0], 1)
+    check("a negative exit code still fails, as 1", run("x", rc="-1073741819")[0], 1)
+    check("no WINPS_RC line (the wrapper never finished) -> 1", run("x", rc="none")[0], 1)
+    print("\n[a script that merely prints WINPS_REFUSED (reading a log) is not a refusal]")
+    p = run("Get-Content C:\\x.log", out="old line: WINPS_REFUSED: MAA", full=True)
+    check("unguarded script: exit 0 and the line is printed", (p.returncode, "WINPS_REFUSED: MAA" in p.stdout), (0, True))
+    print("\n[the shutdown guard is required: without lib/shutdown-guard.sh nothing runs]")
+    lone = tmpdir() / "mac"
+    (lone / "lib").mkdir(parents=True)
+    import shutil as _sh
+    _sh.copy2(winps, lone / "winps.sh")
+    for lib_name in ("host_env.sh", "host_env.py", "mac-action-log.sh", "powercut-guard.sh", "powercut_guard.py"):
+        if (root / "scripts" / "mac" / "lib" / lib_name).exists():
+            _sh.copy2(root / "scripts" / "mac" / "lib" / lib_name, lone / "lib" / lib_name)
+    env_l = dict(os.environ, PATH=f"{tmp}:{py_dir}:{os.environ['PATH']}", ARK_HOST="127.0.0.1",
+                 ARK_ACTION_LOG="/dev/null")
+    sent.unlink(missing_ok=True)
+    p = subprocess.run(["bash", str(lone / "winps.sh"), "Get-Date"], capture_output=True, text=True, env=env_l, timeout=30)
+    check("no guard lib -> exit 5, nothing sent", (p.returncode, sent.exists(), "关机守卫" in p.stderr), (5, False, True))
 
 
 def _part_estop_layout():
     import os
+    import re
     import subprocess
     import tempfile
 
@@ -1152,35 +1290,46 @@ if [ "$kind" = "PS" ]; then
       case "$FAKE_LAYOUT" in
         timeout) printf 'ssh: connect to host 127.0.0.1 port 22: Operation timed out\n' >&2; exit 255 ;;
         pkg) printf 'LAYOUT=pkg\n' ;;
-        legacy) printf 'LAYOUT=legacy\n' ;;
+        missing) printf 'LAYOUT=missing\n' ;;
         garbage) printf "pwsh : The term 'pwsh' is not recognized\n" ;;
       esac
       ;;
     *"sc.exe stop ArkRelayWatchdog"*)
-      wd_start="Disabled"; main_task="Disabled"; mas_task="Disabled"
+      marker="SET"; wd_start="Disabled"; main_task="Disabled"; mas_task="Disabled"
       case "${FAKE_LOCK_FAIL:-}" in
+        marker) marker="MISSING" ;;
         wd) wd_start="Automatic" ;;
         main) main_task="Ready" ;;
         mas) mas_task="Ready" ;;
       esac
-      printf 'WATCHDOG=Stopped\r\nWATCHDOG_START=%s\r\nSTOP_RC=0\r\nMAIN_TASK=%s\r\nMAIN=STOPPED\r\nMAS_TASK=%s\n' \
-        "$wd_start" "$main_task" "$mas_task"
+      printf 'MARKER=%s\r\nWATCHDOG=Stopped\r\nWATCHDOG_START=%s\r\nSTOP_RC=0\r\nMAIN_TASK=%s\r\nMAIN=STOPPED\r\nMAS_TASK=%s\n' \
+        "$marker" "$wd_start" "$main_task" "$mas_task"
       ;;
     *"sc.exe start ArkRelayWatchdog"*)
-      printf 'MAS_TASK=Ready\r\nWATCHDOG=Running\r\nWATCHDOG_START=Automatic\r\nMAIN_TASK=Ready\r\nMAIN=RUNNING\n'
+      marker="GONE"; wd="Running"; main_task="Ready"; main_rc=0; mas_task="Ready"
+      case "${FAKE_RESTORE_FAIL:-}" in
+        marker) marker="LEFT" ;;
+        wd) wd="Stopped" ;;
+        main) main_task="Disabled" ;;
+        run) main_rc=1 ;;
+        mas) mas_task="Disabled" ;;
+      esac
+      printf 'MARKER=%s\r\nMAS_TASK=%s\r\nWATCHDOG=%s\r\nWATCHDOG_START=Automatic\r\nMAIN_RUN_RC=%s\r\nMAIN_TASK=%s\r\nMAIN=RUNNING\n' \
+        "$marker" "$mas_task" "$wd" "$main_rc" "$main_task"
       ;;
     *"Write-Output 'NONE'"*)
-      printf 'NONE\r\nGONE\n'
+      [ -n "${FAKE_TIER_FAIL:-}" ] && { printf 'ssh: connect to host 127.0.0.1 port 22: Connection refused\n' >&2; exit 255; }
+      printf 'NONE\r\nGONE\r\nTIER_DONE\n'
+      ;;
+    *"'LIST_DONE'"*)
+      [ -n "${FAKE_LIST_FAIL:-}" ] && { printf 'ssh: connect to host 127.0.0.1 port 22: Connection refused\n' >&2; exit 255; }
+      [ -n "${FAKE_LEFT:-}" ] && printf '  MAA  pid=4242\r\n'
+      printf 'LIST_DONE\r\n'
       ;;
   esac
-else
-  if [ "$cmd" = "sc query ark-relay" ]; then
-    if grep -q 'sc start ark-relay' "$log" 2>/dev/null; then
-      printf '        STATE              : 4  RUNNING\n'
-    else
-      printf '        STATE              : 1  STOPPED\n'
-    fi
-  fi
+elif [ "$cmd" = "schtasks /run /tn AUTO-MAS_AutoStart" ] && [ "${FAKE_RESTORE_FAIL:-}" = "masrun" ]; then
+  printf 'ERROR: Access is denied.\r\n' >&2
+  exit 1
 fi
 '''
 
@@ -1227,6 +1376,12 @@ fi
         return [i for i, (k, b) in enumerate(sent) if k == "RAW" and b == cmd]
 
 
+    def no_old_service(sent):
+        """Nothing sent mentions the old service ark-relay (deleted 10-11); the data folder C:\\ProgramData\\ark-relay is not it."""
+        return [b[:80] for _, b in sent if "Get-Service ark-relay" in b or "sc.exe stop ark-relay" in b
+                or re.search(r"\bsc (config|start|stop|query) ark-relay", b)]
+
+
     def first_kill(sent):
         """Index of the first kill tier (mk_kill_tier; PS_PKG_STOP has a Stop-Process of its own)."""
         return next((i for i, (k, b) in enumerate(sent) if k == "PS" and "Write-Output 'NONE'" in b), None)
@@ -1245,17 +1400,17 @@ fi
             check("installed-relay stop was sent", len(stops), 1)
             kill = first_kill(sent)
             check("it went before the first kill", bool(stops) and kill is not None and stops[0] < kill, True)
-            check("no bare sc stop ark-relay", raw(sent, "sc stop ark-relay"), [])
-            check("says the layout was not known", "没问到机器上是哪种中继" in out, True)
+            check("nothing sent touches the old service", no_old_service(sent), [])
+            check("says the layout was not known", "没问到机器上中继装没装" in out, True)
             check("says it stopped the installed one", "按安装版停" in out, True)
-            check("does not say it stops the old service", "按老服务停" in out, False)
             check("reports the relay stopped", "[中继] 已确认停止" in out, True)
 
             print(f"\n[{why}, --restore: start the installed relay, not the old service]")
             rc, out, sent = run(d, env, layout, "--restore")
             check("installed-relay start was sent", len(pkg_start(sent)), 1)
-            check("no sc start ark-relay", raw(sent, "sc start ark-relay"), [])
+            check("nothing sent touches the old service", no_old_service(sent), [])
             check("reports the relay running", "中继（安装版）已在运行" in out, True)
+            check("unknown layout alone is not a failed restore", "恢复没做全" in out, False)
 
         print("\n[installed layout: cross-reboot hardlock on stop & full restore]")
         rc, out, sent = run(d, env, "pkg", "--keep-queue")
@@ -1271,14 +1426,14 @@ fi
               "Disable-ScheduledTask -TaskName 'AUTO-MAS_AutoStart'" in stop_ps, True)
         check("stop writes watchdog-stopped.txt estop marker",
               "watchdog-stopped.txt" in stop_ps and "'estop '" in stop_ps, True)
-        check("PS_PKG layout check preserves LAYOUT=pkg when estop disabled both service and task",
-              "$estopLocked" in sent[0][1] and "($task -or $wd) -and ($estopLocked -or -not $legacyOn)" in sent[0][1],
-              True)
-        check("no bare sc stop ark-relay", raw(sent, "sc stop ark-relay"), [])
-        check("no unknown-layout warning", "没问到机器上是哪种中继" in out, False)
+        check("PS_PKG: a registered task or watchdog is the installed relay, disabled or not (estop disables both)",
+              "$pkg = [bool]($task -or $wd)" in sent[0][1], True)
+        check("nothing sent touches the old service", no_old_service(sent), [])
+        check("no unknown-layout warning", "没问到机器上中继装没装" in out, False)
+        check("stop reads the estop marker back", "MARKER=" in stop_ps and "[急停标记] watchdog-stopped.txt 已写" in out, True)
 
         # Partial cross-reboot lock failure must exit non-zero and never silently succeed
-        for which in ("wd", "main", "mas"):
+        for which in ("marker", "wd", "main", "mas"):
             rc_f, out_f, _ = run(d, env, "pkg", "--keep-queue", extra_env={"FAKE_LOCK_FAIL": which})
             check(f"lock failure ({which}) exits non-zero", rc_f != 0, True)
             check(f"lock failure ({which}) reports incomplete lock", "跨重启硬锁未完全生效" in out_f, True)
@@ -1297,27 +1452,96 @@ fi
                < start_ps.find("schtasks.exe /run /tn '\\ArkRelay\\main'")), True)
         check("--restore re-enables AUTO-MAS_AutoStart inside PS_PKG_START before bash runs it",
               "Enable-ScheduledTask -TaskName 'AUTO-MAS_AutoStart'" in start_ps, True)
-        check("--restore does not start the old service", raw(sent, "sc start ark-relay"), [])
+        check("--restore does not touch the old service", no_old_service(sent), [])
+        check("--restore reads the marker back and kicks AUTO-MAS once",
+              ("急停标记已删" in out, len(raw(sent, "schtasks /run /tn AUTO-MAS_AutoStart"))), (True, 1))
+        check("a full restore is not reported as partial", "恢复没做全" in out, False)
 
-        print("\n[the machine says legacy: the old service, and only it]")
-        rc, out, sent = run(d, env, "legacy", "--keep-queue")
-        check("legacy stop exits 0", rc, 0)
-        check("legacy stop disables ark-relay autostart",
-              len(raw(sent, "sc config ark-relay start= disabled")), 1)
-        check("sc stop ark-relay was sent", len(raw(sent, "sc stop ark-relay")), 1)
-        check("legacy stop disables AUTO-MAS_AutoStart",
-              len(raw(sent, "schtasks /change /tn AUTO-MAS_AutoStart /disable")), 1)
-        check("no installed-relay stop", pkg_stop(sent), [])
-        check("reports the old service stopped", "[中继] 已确认停止" in out, True)
-        rc, out, sent = run(d, env, "legacy", "--restore")
-        check("legacy restore re-enables ark-relay before start",
-              (raw(sent, "sc config ark-relay start= auto")[0] < raw(sent, "sc start ark-relay")[0]), True)
-        check("legacy restore re-enables AUTO-MAS_AutoStart before run",
-              (raw(sent, "schtasks /change /tn AUTO-MAS_AutoStart /enable")[0]
-               < raw(sent, "schtasks /run /tn AUTO-MAS_AutoStart")[0]), True)
-        check("--restore sends sc start ark-relay", len(raw(sent, "sc start ark-relay")), 1)
-        check("--restore does not start the installed relay", pkg_start(sent), [])
-        check("--restore reports ark-relay running", "ark-relay 已在运行" in out, True)
+        print("\n[--restore: every step that did not come back is a loud failure, not a warning]")
+        for which, said in (("marker", "急停标记 watchdog-stopped.txt 没删掉"),
+                            ("wd", "看门服务没起来"),
+                            ("main", "中继计划任务 \\ArkRelay\\main 未恢复启用"),
+                            ("run", "schtasks /run \\ArkRelay\\main 返回 1"),
+                            ("mas", "AUTO-MAS_AutoStart 计划任务未恢复启用"),
+                            ("masrun", "schtasks /run /tn AUTO-MAS_AutoStart 失败：ERROR: Access is denied.")):
+            rc_f, out_f, _ = run(d, env, "pkg", "--restore", extra_env={"FAKE_RESTORE_FAIL": which})
+            check(f"restore failure ({which}) exits non-zero and says so",
+                  (rc_f != 0, said in out_f, "恢复没做全" in out_f), (True, True, True))
+
+        print("\n[the machine has no installed relay at all: stop still locks AUTO-MAS; restore says it cannot]")
+        rc, out, sent = run(d, env, "missing", "--keep-queue")
+        check("stop exits 0", rc, 0)
+        check("says no installed relay", "机器上没装安装版中继" in out, True)
+        check("installed-relay stop still sent (marker + AUTO-MAS_AutoStart lock)", len(pkg_stop(sent)), 1)
+        check("nothing sent touches the old service", no_old_service(sent), [])
+        rc, out, sent = run(d, env, "missing", "--restore")
+        check("restore exits non-zero and says it cannot bring the relay back",
+              (rc != 0, "安装版中继没装，拉不回来" in out, "恢复没做全" in out), (True, True, True))
+        check("nothing sent touches the old service", no_old_service(sent), [])
+
+        print("\n[the final listing is the proof: unreachable is never 「✅ 进程干净了」]")
+        rc, out, _ = run(d, env, "pkg", "--keep-queue", extra_env={"FAKE_LIST_FAIL": "1"})
+        check("final list unreachable: exit 4, no clean claim",
+              (rc, "最终确认做不了" in out, "进程干净了" in out), (4, True, False))
+        rc, out, _ = run(d, env, "pkg", "--list", extra_env={"FAKE_LIST_FAIL": "1"})
+        check("--list unreachable: exit 4, says it could not ask", (rc, "问不到游戏机上在跑什么" in out), (4, True))
+        rc, out, _ = run(d, env, "pkg", "--keep-queue", extra_env={"FAKE_LEFT": "1"})
+        check("something left: exit 1 and listed", (rc, "MAA  pid=4242" in out, "还有残留" in out), (1, True, True))
+        rc, out, _ = run(d, env, "pkg", "--keep-queue", extra_env={"FAKE_TIER_FAIL": "1"})
+        check("kill tiers unreachable but the final list is clean: 0, and each failed tier is said",
+              (rc, out.count("这一层没做成"), "上面有一层没做成" in out), (0, 4, True))
+        print("\n[queue timers that could not be turned off fail the stop (AUTO-MAS API refused)]")
+        rc, out, _ = run(d, env, "pkg", extra_env={"ARK_MAS_PORT": "1"})
+        check("QUEUE_OFF failed: exit 1, said loudly", (rc, "队列定时**没能关掉**" in out), (1, True))
+
+        print("\n[queue timers: AUTO-MAS's answer to /api/queue/update and the read-back decide, both ways]")
+        import http.server
+        import json as _json
+        import threading
+        mas = {"mode": "ok", "queues": {"q1": {"Info": {"Name": "早班", "TimeEnabled": True}}}}
+
+        class _Mas(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                body = _json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                if self.path == "/api/queue/get":
+                    resp = {"status": "success", "data": mas["queues"]}
+                elif self.path == "/api/queue/update" and mas["mode"] == "reject":
+                    resp = {"status": "error", "message": "写不进去"}
+                elif self.path == "/api/queue/update":
+                    mas["queues"][body["queueId"]] = body["data"]
+                    resp = {"status": "success"}
+                else:
+                    resp = {"status": "error"}
+                raw = _json.dumps(resp).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Mas)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        port = {"ARK_MAS_PORT": str(srv.server_address[1])}
+        try:
+            rc, out, _ = run(d, env, "pkg", extra_env=port)
+            check("stop: update accepted and read back off -> 0",
+                  (rc, "定时已关（已读回确认）" in out, mas["queues"]["q1"]["Info"]["TimeEnabled"]), (0, True, False))
+            mas["mode"] = "reject"
+            mas["queues"]["q1"]["Info"]["TimeEnabled"] = True
+            rc, out, _ = run(d, env, "pkg", extra_env=port)
+            check("stop: update refused -> exit 1, the queue named", (rc, "早班（写不进去）" in out), (1, True))
+            mas["queues"]["q1"]["Info"]["TimeEnabled"] = False
+            rc, out, _ = run(d, env, "pkg", "--restore", extra_env=port)
+            check("restore: update refused -> non-zero, the queue named",
+                  (rc != 0, "这些队列定时没恢复" in out, "早班（写不进去）" in out), (True, True, True))
+            mas["mode"] = "ok"
+            rc, out, _ = run(d, env, "pkg", "--restore", extra_env=port)
+            check("restore: accepted and read back on -> 0", (rc, mas["queues"]["q1"]["Info"]["TimeEnabled"]), (0, True))
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
     print("\n" + ("FAILED: " + ", ".join(fails) if fails else "all checks passed"))
     sys.exit(1 if fails else 0)
@@ -1513,5 +1737,192 @@ def _part_ff_toplevel():
     print("all checks passed")
 
 
+def _part_healthcheck_fails_loud():
+    """healthcheck.py: any ❌ exits 1; 「日志在动」 is a real age check; no crash before 00:45;
+    ERROR / CRITICAL / Traceback lines all count."""
+    import ast
+    import os
+    import time as _t
+    from datetime import date, timedelta
+
+    root = Path(__file__).resolve().parents[2]
+    hc = root / "scripts" / "mac" / "lib" / "healthcheck.py"
+    src = hc.read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    check("the file ends with sys.exit(1 if BAD else 0)",
+          ast.unparse(tree.body[-1]).strip(), "sys.exit(1 if BAD else 0)")
+    sec5 = src[src.index('print("\\n=== 5. 中继 ===")'):src.index('revive = [')]
+    sys.path.insert(0, str(root / "scripts" / "mac" / "lib"))
+    import arklog
+
+    def run_sec5(log_text, age_s, *, hour, minute):
+        tmp = tmpdir("hc5-")
+        log = tmp / "relay.log"
+        if log_text is not None:
+            log.write_text(log_text, encoding="utf-8")
+            os.utime(log, (_t.time() - age_s, _t.time() - age_s))
+        bad = []
+
+        def check_(name, cond, detail=""):
+            if not cond:
+                bad.append((name, detail))
+
+        n = _t.localtime()
+        lt = _t.struct_time((n.tm_year, n.tm_mon, n.tm_mday, hour, minute, 0, n.tm_wday, n.tm_yday, n.tm_isdst))
+
+        class _T:
+            time = staticmethod(_t.time)
+            localtime = staticmethod(lambda *a: lt if not a else _t.localtime(*a))
+
+        ns = {"_time": _T, "Path": Path, "RELAY_LOG": str(log), "mtime": arklog.mtime,
+              "since": arklog.since, "server_today": arklog.server_today, "timedelta": timedelta,
+              "check": check_, "re": __import__("re"), "print": lambda *a, **k: None}
+        exec(compile(sec5, "healthcheck-sec5", "exec"), ns)
+        return bad, ns["recent"]
+
+    today = date.today()
+    yday = today - timedelta(days=1)
+    good = (f"{today:%Y-%m-%d} 01:00:00 INFO 检查点 09:00 已武装\n"
+            f"{today:%Y-%m-%d} 01:00:01 INFO AUTO-MAS 无需更新\n")
+    bad, _ = run_sec5(good, 60, hour=23, minute=0)
+    check("fresh log, clean day: nothing fails", [k for k, _ in bad], [])
+    bad, _ = run_sec5(good, 4 * 3600, hour=23, minute=0)
+    check("log last written 4 h ago: 「日志在动」 fails (it was hardwired True)",
+          [k for k, _ in bad], ["日志在动（三小时内写过）"])
+    bad, _ = run_sec5(None, 0, hour=23, minute=0)
+    check("no relay.log at all: the age check and the read both fail, no crash",
+          {"日志在动（三小时内写过）", "读得出今天的 relay.log"} <= {k for k, _ in bad}, True)
+    early = (f"{yday:%Y-%m-%d} 22:00:00 INFO 检查点 09:00 已武装\n"
+             f"{yday:%Y-%m-%d} 22:00:01 INFO AUTO-MAS 无需更新\n")
+    bad, recent = run_sec5(early, 60, hour=0, minute=30)
+    check("run at 00:30: reads from yesterday 00:45 instead of crashing on a future start",
+          (len(recent), [k for k, _ in bad]), (2, []))
+    errs = (f"{today:%Y-%m-%d} 01:00:00 INFO 检查点 09:00\n{today:%Y-%m-%d} 01:00:01 INFO AUTO-MAS 无需更新\n"
+            f"{today:%Y-%m-%d} 02:00:00 CRITICAL 中继要退出了\n"
+            f"{today:%Y-%m-%d} 02:00:01 INFO 线程崩了\nTraceback (most recent call last):\n  File x\n")
+    bad, _ = run_sec5(errs, 60, hour=23, minute=0)
+    hit = dict(bad).get("今天 relay.log 没有 ERROR / CRITICAL / Traceback 行", "")
+    check("CRITICAL and a bare Traceback both counted", ("CRITICAL" in hit, "Traceback" in hit), (True, True))
+
+
+def _part_relay_python_lock():
+    """relay-python.sh: the venv rebuild lock is a kernel flock with a cap - a leftover old
+    directory lock or a killed holder never hangs lint / deploy, a live holder past the cap fails loud."""
+    import os
+    import signal
+    import subprocess
+    import time as _t
+
+    root = Path(__file__).resolve().parents[2]
+    rp = root / "scripts" / "mac" / "lib" / "relay-python.sh"
+    tmp = tmpdir("relay-py-lock-")
+    (tmp / "bin").mkdir()
+    (tmp / "cellar").mkdir()
+    uv = tmp / "bin" / "uv"
+    uv.write_text("#!/bin/bash\n"
+                  'case "$1" in\n'
+                  '  venv) d="${@: -1}"; mkdir -p "$d/bin"; ln -sf "$FAKE_BASE_PY" "$d/bin/python" ;;\n'
+                  '  pip) cat >/dev/null; echo pip >> "$FAKE_UV_LOG" ;;\n'
+                  "esac\n", encoding="utf-8")
+    uv.chmod(0o755)
+    base_py = "/opt/homebrew/bin/python3"
+    env = dict(os.environ, PATH=f"{tmp / 'bin'}:{os.environ['PATH']}", RELAY_HOMEBREW_CELLAR=str(tmp / "cellar"),
+               FAKE_UV_LOG=str(tmp / "uv.log"), FAKE_BASE_PY=base_py, RELAY_BASE_PY=base_py)
+
+    def run(venv, wait_s="5"):
+        t0 = _t.monotonic()
+        r = subprocess.run(["bash", str(rp)], capture_output=True, text=True, timeout=30,
+                           env=dict(env, RELAY_VENV=str(venv), RELAY_VENV_LOCK_WAIT_S=wait_s))
+        return r.returncode, r.stdout.strip(), r.stderr, _t.monotonic() - t0
+
+    print("[an old-style directory lock left by a killed run does not block (it spun on sleep 1 forever)]")
+    (tmp / "v1.lock").mkdir()
+    rc, out, _err, _s = run(tmp / "v1")
+    check("rebuilt and answered", (rc, out), (0, str(tmp / "v1" / "bin" / "python")))
+    check("no mkdir spin lock left in the script", "while ! mkdir" in rp.read_text(encoding="utf-8"), False)
+
+    def holder(lock):
+        return subprocess.Popen([base_py, "-c", "import fcntl, os, sys, time\n"
+                                 f"fd = os.open({str(lock)!r}, os.O_CREAT | os.O_RDWR)\n"
+                                 "fcntl.flock(fd, fcntl.LOCK_EX); print('held', flush=True); time.sleep(60)"],
+                                stdout=subprocess.PIPE, text=True)
+
+    print("\n[a live holder past the cap: exit 5, said out loud]")
+    h = holder(tmp / "v2.flock")
+    try:
+        h.stdout.readline()
+        rc, _out, err, secs = run(tmp / "v2", wait_s="1")
+        check("exit 5 after about the cap", (rc, secs < 5), (5, True))
+        check("says it gave up waiting", "不再等" in err, True)
+        print("\n[the holder killed with -9: the lock goes with it, the next run goes straight through]")
+        h.send_signal(signal.SIGKILL)
+        h.wait(timeout=5)
+        rc, out, _err, secs = run(tmp / "v2", wait_s="5")
+        check("answered at once", (rc, out, secs < 4), (0, str(tmp / "v2" / "bin" / "python"), True))
+    finally:
+        if h.poll() is None:
+            h.kill()
+            h.wait(timeout=5)
+    print("\n[a missing .want is rebuilt, not a crash]")
+    (tmp / "v2" / ".want").unlink()
+    rc, out, _err, _s = run(tmp / "v2")
+    check("rebuilt", (rc, (tmp / "v2" / ".want").is_file()), (0, True))
+
+
+def _part_winrun_remote_rc():
+    """winrun.sh cmd / --ps: the remote command's own exit code comes back as winrun's (it was always 0),
+    a missing rc line is a failure, the rc line never reaches the caller, and cmd mode's command sits in a
+    single-quoted here-string (PowerShell no longer expands its $ and `)."""
+    import os
+    import stat
+    import subprocess
+
+    root = Path(__file__).resolve().parents[2]
+    winrun = stage_mac_script(root, "winrun.sh")
+    tmp = tmpdir("winrun-rc-")
+    fake_ssh = tmp / "ssh"
+    fake_ssh.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_scp = tmp / "scp"
+    fake_scp.write_text(f"""#!/bin/sh
+here='{tmp}'
+src=""; dst=""; for a in "$@"; do src="$dst"; dst="$a"; done
+case "$dst" in
+  *:*) cp "$src" "$here/up.ps1" ;;
+  *) [ -f "$here/out.txt" ] || exit 1; cp "$here/out.txt" "$dst" ;;
+esac
+""", encoding="utf-8")
+    for f in (fake_ssh, fake_scp):
+        f.chmod(f.stat().st_mode | stat.S_IEXEC)
+    py_dir = str(Path(sys.executable).parent)
+
+    def run(mode_args, out):
+        (tmp / "out.txt").write_bytes(out.encode("utf-8"))
+        env = dict(os.environ, PATH=f"{tmp}:{py_dir}:{os.environ['PATH']}", ARK_HOST="127.0.0.1",
+                   ARK_ACTION_LOG="/dev/null")
+        env.pop("ARK_SHUTDOWN_OVERRIDE", None)
+        p = subprocess.run(["bash", str(winrun), *mode_args], capture_output=True, text=True, env=env, timeout=30)
+        return p.returncode, p.stdout, p.stderr
+
+    rc, out, err = run(["--ps", "Get-Item C:\\nope"], "\ufeffGet-Item: not found\r\n[winrun-rc] 1\r\n")
+    check("--ps: remote rc 1 -> exit 1, output kept, rc line stripped",
+          (rc, "not found" in out, "[winrun-rc]" in out, "以 1 结束" in err), (1, True, False, True))
+    ps1 = (tmp / "up.ps1").read_text(encoding="utf-8-sig")
+    check("--ps: $? is read right after the command's last line, a throw counts as 1",
+          ("Get-Item C:\\nope\n$global:__wok = $? }" in ps1, "if ($__wthrew) { 1 }" in ps1), (True, True))
+    rc, out, _err = run(["--ps", "Get-Date"], "Saturday\n[winrun-rc] 0\n")
+    check("--ps: rc 0 -> exit 0, only the command's output", (rc, out), (0, "Saturday\n"))
+    rc, out, _err = run(["echo $HOME `x & exit 3"], "x\n[winrun-rc] 3\n")
+    ps1 = (tmp / "up.ps1").read_text(encoding="utf-8-sig")
+    check("cmd: remote rc 3 -> exit 3", rc, 3)
+    check("cmd: the command sits verbatim in a single-quoted here-string",
+          "$__cmd = @'\necho $HOME `x & exit 3\n'@\n" in ps1, True)
+    rc, _out, err = run(["dir"], "listing without an rc line\n")
+    check("no rc line (the wrapper never finished) -> 1", (rc, "按失败算" in err), (1, True))
+    rc, _out, _err = run(["dir"], "x\n[winrun-rc] 1116\n")
+    check("an rc outside 1-255 still fails, as 1", rc, 1)
+    rc, _out, _err = run(["dir"], "x\n[winrun-rc] -1073741819\n")
+    check("a negative rc still fails, as 1", rc, 1)
+
+
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_techlog_tool, _part_build_notes_at_deploy_tip, _part_dead_helpers_gone, _part_diag_pull_silent, _part_release_notes, _part_replay_gate, _part_tools_import_installed_relay, _part_unmerged_fixes, _part_winps_shutdown_guard, _part_estop_layout, _part_mac_one_at_a_time_main, _part_ff_toplevel]))
+    sys.exit(run_parts([_part_techlog_tool, _part_build_notes_at_deploy_tip, _part_dead_helpers_gone, _part_diag_pull_silent, _part_release_notes, _part_replay_gate, _part_tools_import_installed_relay, _part_unmerged_fixes, _part_winps_shutdown_guard, _part_alarm_hold_read_from_state_db, _part_estop_layout, _part_mac_one_at_a_time_main, _part_ff_toplevel, _part_healthcheck_fails_loud, _part_relay_python_lock, _part_winrun_remote_rc]))

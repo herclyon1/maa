@@ -38,6 +38,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -48,6 +49,11 @@ from pathlib import Path
 PY_VERSION = "3.14.8"
 PY_TAG = "314"
 EMBED_URL = f"https://www.python.org/ftp/python/{PY_VERSION}/python-{PY_VERSION}-embed-amd64.zip"
+# python.org's own SHA-256 of EMBED_URL (www.python.org/api/v2/downloads/release_file/
+# ?release=1126, sha256_sum, read 2026-12-05): a download, and a cached copy before each
+# use, must match it. Change it together with PY_VERSION.
+EMBED_SHA256 = "a93abe456ab01bd96d7a085b3cdb6566b3063f4241360d114142fbdb07f0a310"
+DOWNLOAD_TIMEOUT_S = 60
 REPO = Path(__file__).resolve().parents[1]
 RELAY = REPO / "relay"
 HERE = Path(__file__).resolve().parent
@@ -67,14 +73,50 @@ def runtime_pins() -> "list[str]":
     return [f"{name}=={version}" for name, version in sorted(pins.items())]
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def fetch_embed(cache: Path) -> Path:
+    """The embeddable Python zip in `cache`, its SHA-256 checked against EMBED_SHA256.
+
+    A cached copy that does not match is moved aside (<name>.bad) and fetched again. The
+    download streams into <name>.tmp with a time-out on every read, is checked, and only
+    then renamed into place: a cut-off or wrong download never becomes the cached zip
+    (before 12-05 urlretrieve, no time-out and no check, left a half zip there for good)."""
+    cache.mkdir(parents=True, exist_ok=True)
+    zip_path = cache / Path(EMBED_URL).name
+    if zip_path.exists():
+        got = _sha256_file(zip_path)
+        if got == EMBED_SHA256:
+            return zip_path
+        bad = zip_path.with_name(zip_path.name + ".bad")
+        os.replace(zip_path, bad)
+        print(f"cached {zip_path.name} has SHA-256 {got}, not {EMBED_SHA256}: moved to {bad.name}")
+    tmp = zip_path.with_name(zip_path.name + ".tmp")
+    print("download", EMBED_URL)
+    h = hashlib.sha256()
+    try:
+        with urllib.request.urlopen(EMBED_URL, timeout=DOWNLOAD_TIMEOUT_S) as r, tmp.open("wb") as f:
+            for chunk in iter(lambda: r.read(1 << 20), b""):
+                h.update(chunk)
+                f.write(chunk)
+        if h.hexdigest() != EMBED_SHA256:
+            raise SystemExit(f"{EMBED_URL}: SHA-256 {h.hexdigest()}, python.org says {EMBED_SHA256}")
+        os.replace(tmp, zip_path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return zip_path
+
+
 def stage_runtime(stage: Path, cache: Path) -> Path:
     py = stage / "runtime" / "python"
     py.mkdir(parents=True)
-    cache.mkdir(parents=True, exist_ok=True)
-    zip_path = cache / Path(EMBED_URL).name
-    if not zip_path.exists():
-        print("download", EMBED_URL)
-        urllib.request.urlretrieve(EMBED_URL, zip_path)
+    zip_path = fetch_embed(cache)
     with zipfile.ZipFile(zip_path) as z:
         z.extractall(py)
     pth = py / f"python{PY_TAG}._pth"

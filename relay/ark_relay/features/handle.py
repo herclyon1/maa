@@ -8,9 +8,7 @@ import json
 import logging
 import re
 import dataclasses
-import os
 import shutil
-import tempfile
 import time
 from pathlib import Path
 from datetime import datetime, timedelta
@@ -24,7 +22,8 @@ def _maintenance_today(eng, game: str) -> bool:
     try:
         from ark_relay.features import gameupdate  # noqa: PLC0415
         return game in gameupdate.windows(eng.state.dir)
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - no window known: judged as an ordinary run
+        log.warning("查不了 %s 今天有没有登记维护窗口，按没有算", game, exc_info=True)
         return False
 
 
@@ -33,13 +32,6 @@ def _maintenance_today(eng, game: str) -> bool:
 # 来龙去脉见 docs/CODE-HISTORY.md「handle.py:(模块级)」
 def _alert_key(eng, rec) -> str:
     return f"{rec.script}|{rec.user}|{','.join(sorted(rec.failed_tasks or ['?']))}"
-
-
-def _alerted_file(eng, day: str) -> Path:
-    """The path of the old per-day alerted file. Nothing calls it (Engine._alerted_file
-    wraps it and is itself never called); the marks live in state.json under
-    marks.alerted:<day>."""
-    return Path(eng.state.dir) / f"alerted-{day}.json"
 
 
 def _already_alerted(eng, day: str, key: str) -> bool:
@@ -101,7 +93,9 @@ def _okww_master_config(automas_dir: str | Path | None, name: str) -> dict:
         if f.is_file():
             try:
                 d = json.loads(f.read_text(encoding="utf-8", errors="replace"))
-            except (OSError, ValueError):
+            except (OSError, ValueError) as exc:
+                log.debug("OK-WW 设置 %s 读不了（%s: %s）", f, type(exc).__name__, exc)
+                log.warning("OK-WW 设置文件读不出来，已跳过", exc_info=True)
                 continue
             if isinstance(d, dict) and d:
                 return d
@@ -195,7 +189,11 @@ def _maaend_app_log(maaend_dir: "str | Path | None",
             if f.stat().st_mtime < cut:
                 continue
             text = f.read_text(encoding="utf-8", errors="replace")[-200_000:]
-        except OSError:
+        except FileNotFoundError:
+            continue          # rotated away between the listing and the read
+        except OSError as exc:
+            log.debug("MaaEnd 日志 %s 读不了（%s: %s）", f, type(exc).__name__, exc)
+            log.warning("MaaEnd 日志文件读不出来，已跳过", exc_info=True)
             continue
         if until is not None:
             text = _in_window(text, started, until)
@@ -223,7 +221,9 @@ def _maa_app_log(maa_dir: "str | Path | None", started: datetime,
             if size > _MAA_LOG_TAIL:
                 fh.seek(size - _MAA_LOG_TAIL)
             raw = fh.read().decode("utf-8", errors="replace")
-    except OSError:
+    except OSError as exc:
+        log.debug("MAA 日志 %s 读不了（%s: %s）", f, type(exc).__name__, exc)
+        log.warning("MAA 日志文件读不出来，本次核验按缺日志处理", exc_info=True)
         return None
     # An upper bound is mandatory: a start with no end sweeps in lines from the
     # **later rounds** as well, which is charging this morning's error to last
@@ -334,9 +334,6 @@ def backfill_manual_stops(eng, now: datetime | None = None) -> int:
 
 def _push_before_stop(eng, failed: RunRecord, stop: str) -> list:
     """A failure that a 停一切 cut off from its retries / make-up: pushed now, saying so."""
-    # Imported at call time: handle imports this module, and _failure_alarm stays in
-    # handle with the evidence helpers tests rebind there.
-    pass
     day = run_day(failed)
     # held=True: its evidence was captured when it was held; what is on the screen
     # and in the logs now is the stopped run's.
@@ -407,7 +404,7 @@ def _gathering_retry_note(eng, rec: RunRecord, msg: str) -> str:
     try:
         names, state = collect_retry.retry_ahead(eng, rec)
     except Exception:  # the alarm must go out; the usual words then
-        log.info("没读出 %s 哪几条采集路线会单独补，报警照旧用原来那句", rec.run_id, exc_info=True)
+        log.warning("没读出 %s 哪几条采集路线会单独补，报警照旧用原来那句", rec.run_id, exc_info=True)
         return ""
     return texts.NO_WHOLE_MAKEUP + "，" + texts.collect_retry_ahead(names, state) if names else ""
 
@@ -462,8 +459,6 @@ def _push_unverified(eng, rec: RunRecord) -> None:
     round's end, after AUTO-MAS's own retries: an item another run of the day backs up is not on the list, so what is
     pushed is what nothing recovered. Never raises: bookkeeping goes on."""
     try:
-        # Read from handle at call time: tests rebind handle._ship_evidence.
-        pass
         day = run_day(rec)
         entries = eng.state.read_ledger(day)
         items = dict(core.day_unverified_items(entries)).get(rec.script)
@@ -523,8 +518,6 @@ def _evidence_note(eng, rec: RunRecord) -> str:
     either way. An alarm without its evidence cannot be checked.
     """
     try:
-        # Read from handle at call time: tests rebind handle._ship_evidence.
-        pass
         raw = rec.raw
         if raw.get("evidence_page"):
             return ""
@@ -725,11 +718,9 @@ def _mark_task_trails(eng, rec: RunRecord) -> None:
     none of them is in MaaFW's log - the folder is not configured, MaaEnd cleared it at
     a restart, a file could not be read - or the log, rotated or cleared inside the run,
     does not reach back to that task's start), how many MaaEnd runs in a row that is,
-    this one included (_trail_miss_streak); 0 otherwise. Below
-    maaend_fwlog.TRAIL_MISS_FAIL the unread tasks are left unjudged - logged at
-    INFO and written to the technical log (reported to the group by
-    report._alert_daily_missing_readings and never put into the daily report);
-    the tasks the log does hold are judged as usual.
+    this one included (_trail_miss_streak); 0 otherwise or when the earlier runs cannot
+    be read. An unread task is unbacked from the first run (core.maaend_unverified)
+    and said at WARNING; the tasks the log does hold are judged as usual.
 
     Booked here, while MaaFW's log still holds the run: MaaEnd clears its debug folder
     when it restarts. Keys of their own, so collector.refresh_raw keeps them. Always
@@ -755,16 +746,8 @@ def _mark_task_trails(eng, rec: RunRecord) -> None:
         miss = _trail_miss_streak(eng, rec)
         rec.raw["tasks_trail_miss"] = miss
         unread = [t for t, e in table.items() if e.get("unread")]
-        log.info("%s：%s 在终末地自己的记录里读不到（%s），连续第 %d 趟；%s", rec.run_id, "、".join(unread), why,
-                 miss, "到了次数，按没证据算" if miss >= maaend_fwlog.TRAIL_MISS_FAIL else "这一趟先不判，写入技术日志")
-        if unread and miss < maaend_fwlog.TRAIL_MISS_FAIL:
-            try:
-                from ark_relay.core import statestore as techlog  # noqa: PLC0415
-                techlog.self_heal(f"MaaEnd {rec.run_id} 自己的记录没读到",
-                                  f"{'、'.join(unread)} 这一趟先不判（{why}），连续第 {miss} 趟",
-                                  state_dir=getattr(eng.cfg, "state_dir", None))
-            except Exception:  # the booking stands; only the red item is missing
-                log.info("「自己的记录没读到」的红项没写进技术日志（%s）", rec.run_id, exc_info=True)
+        log.warning("%s：%s 在终末地自己的记录里读不到（%s）%s，按没证据算", rec.run_id, "、".join(unread), why,
+                    f"，连续第 {miss} 趟" if miss > 1 else "")
     except Exception:
         log.warning("没读成终末地自己的任务记录（这一趟的四个任务只按日志里的行算）", exc_info=True)
 
@@ -772,8 +755,9 @@ def _mark_task_trails(eng, rec: RunRecord) -> None:
 def _trail_miss_streak(eng, rec: RunRecord) -> int:
     """1 + the tasks_trail_miss of the MaaEnd run booked last before this one (today's
     and yesterday's ledger) among those that asked MaaFW's log about any of the four
-    tasks; 1 when that run found them or there is none. Read from the ledger, so a
-    record handled again (handle._append_ledger_once) does not count twice."""
+    tasks; 1 when that run found them or there is none; 0 (not known) when the ledger
+    cannot be read. Read from the ledger, so a record handled again
+    (handle._append_ledger_once) does not count twice."""
     try:
         day = datetime.strptime(run_day(rec), "%Y-%m-%d")
         rows = [*eng.state.read_ledger((day - timedelta(days=1)).strftime("%Y-%m-%d")),
@@ -782,9 +766,9 @@ def _trail_miss_streak(eng, rec: RunRecord) -> int:
                          and (e.get("started") or "") < rec.started.isoformat()
                          and (e.get("raw") or {}).get("tasks_trail")),
                         key=lambda e: e.get("started") or "")
-    except Exception:  # no history: this run counts as the first in a row
-        log.info("读不到前几趟的账，这一趟按连续第 1 趟算", exc_info=True)
-        return 1
+    except Exception:  # noqa: BLE001 - the count is only said; the verdict does not use it
+        log.warning("读不到前几趟终末地的账，这一趟连续第几趟没读到记录不知道", exc_info=True)
+        return 0
     if not before:
         return 1
     return int((before[-1].get("raw") or {}).get("tasks_trail_miss") or 0) + 1
@@ -800,17 +784,9 @@ def _state_relative(state_dir, p: Path) -> str:
 
 def _restore_after_maaend(eng) -> None:
     """A MaaEnd record has landed: put back what a retry or a make-up narrowed."""
-    # A MaaEnd record ending means AUTO-MAS's retry round (if any) is over:
-    # whatever narrowing was done for it must go back before anything else.
-    try:
-        from ark_relay.features import collect_retry  # noqa: PLC0415
-        if back := collect_retry.restore_master(eng.cfg):
-            log.info("🔁 %s", back)
-    except Exception:
-        log.exception("母本路线改回出错")
-    # Same for the make-up's narrowing (makeup.py): AUTO-MAS writes a
-    # script's records once all its attempts are over, so the make-up run
-    # and its own retries are done by now.
+    # The make-up's narrowing (makeup.py): AUTO-MAS writes a script's records
+    # once all its attempts are over, so the make-up run and its own retries
+    # are done by now.
     try:
         from ark_relay.features import makeup  # noqa: PLC0415
         back, err = makeup.try_restore(eng.cfg, eng.notifier)
@@ -906,6 +882,7 @@ def _attempts(eng, rec: RunRecord, day: str) -> int:
     try:
         shift = where(eng, rec)
     except Exception:  # noqa: BLE001 - no shift known: the streak alone bounds the count
+        log.warning("查不了 %s 属于哪一班，跑了几次只按连着失败的算", rec.run_id, exc_info=True)
         shift = None
     rows = []
     for d in dict.fromkeys((day, shift[0] if shift else day)):
@@ -924,7 +901,8 @@ def _attempts(eng, rec: RunRecord, day: str) -> int:
                 if where(eng, _row_rec(e)) != shift:
                     continue
             except Exception:  # noqa: BLE001 - unknown shift: judged by the streak alone
-                pass
+                log.debug("查不了 %s 属于哪一班，跑了几次只按连着失败的算", e.get("run_id"), exc_info=True)
+                log.warning("查不了历史运行记录属于哪一班，连败次数只按连续失败记录计算", exc_info=True)
         if e.get("ok"):
             if _row_started(e) >= rec.started:
                 return n + 1   # the success that healed it is the streak's last try
@@ -1130,14 +1108,11 @@ def _mark_no_self_exit(eng, rec: RunRecord) -> None:
     The idle span runs from the log's last line to AUTO-MAS's own result line in
     app.log, in minutes; 0 when that line is not there to read.
 
-    The hang is upstream MistEO/MXU#371. AUTO-MAS v5.7.0-beta.2 ends such a MaaEnd
-    itself right after recording the result (collector._automas_ended_maaend reads
-    its line): the run is done and AUTO-MAS handles it by design, so that case is an
-    INFO line only. No such AUTO-MAS line and the WARNING is pushed (errwatch).
+    The hang is upstream MistEO/MXU#371. AUTO-MAS ends such a MaaEnd itself right
+    after recording the result (collector._automas_ended_maaend reads its line).
+    Either way it is a WARNING (pushed by errwatch): the game sat idle for that long.
     """
     from ark_relay.core.collector import _automas_ended_maaend, _automas_result_time  # noqa: PLC0415
-    # Read from handle at call time: tests rebind handle._ship_evidence.
-    pass
     idle, ended_by_mas = 0, None
     if eng.cfg.history_dir and (ended := _automas_result_time(eng.cfg.history_dir, rec.script, rec.started)):
         idle = max(0, int((ended - rec.finished).total_seconds() // 60))
@@ -1146,11 +1121,8 @@ def _mark_no_self_exit(eng, rec: RunRecord) -> None:
     day = run_day(rec)
     eng.state.mark_raw(day, rec.run_id, "maaend_no_self_exit", idle)
     if ended_by_mas is not None:
-        # Handled: AUTO-MAS ends it on its own path every time, the run's work is
-        # done and the cause is known (MXU#371), so there is nothing to look into.
-        # Kept in the relay log and the technical section of the daily report.
-        log.info("MaaEnd %s 任务全部完成，跑完没自己退出（空等 %d 分钟）；AUTO-MAS %s 记下结果后按设计结束了它"
-                 "（上游 MXU#371）", rec.run_id, idle, ended_by_mas.strftime("%H:%M:%S"))
+        log.warning("🟠 MaaEnd %s 任务全部完成，跑完没自己退出（空等 %d 分钟）；AUTO-MAS %s 记下结果后结束了它"
+                    "（上游 MXU#371）", rec.run_id, idle, ended_by_mas.strftime("%H:%M:%S"))
     else:
         # Every task was done; only the exit was missing, and AUTO-MAS did not end
         # it on its own path: pushed (errwatch).
@@ -1288,6 +1260,7 @@ def _sat_out(eng, day: str, queue: str) -> bool:
     try:
         return names.canonical(queue) in modes.sat_out(eng.cfg.state_dir, day)
     except Exception:  # noqa: BLE001 - a broken skip record must not silence a real missed run
+        log.warning("队列「%s」%s 是不是有意跳过的记录读不了，按没跳过算", queue, day, exc_info=True)
         return False
 
 
@@ -1430,6 +1403,7 @@ def shifts(automas_dir, state_dir, script: str, day: str) -> list[tuple[datetime
     try:
         skipped = {names.canonical(q) for q in modes.skipped_today_all(Path(state_dir), base + timedelta(hours=12))}
     except Exception:  # noqa: BLE001 - an unreadable skip flag counts as no skip
+        log.warning("%s 的跳过记录读不了，按没跳过算", day, exc_info=True)
         skipped = set()
     kinds = {uid: s.get("kind") for uid, s in plan._scripts(cfg_dir).items()}
     out: list[tuple[datetime, str]] = []
@@ -1458,6 +1432,7 @@ def _origin_started(eng, rec) -> datetime:
         try:
             rows = eng.state.read_ledger(day)
         except Exception:  # noqa: BLE001 - an unreadable ledger leaves the record's own time
+            log.warning("%s 的账读不了，%s 按自己的时间算", day, rec.run_id, exc_info=True)
             rows = []
         for e in rows:
             if e.get("run_id") == ent["run_id"] and (t := _at(e.get("started"))) is not None:
@@ -1498,6 +1473,8 @@ def done_in_shift(eng, rec) -> str:
         try:
             rows = eng.state.read_ledger(d)
         except Exception:  # noqa: BLE001 - an unreadable ledger finds nothing (keeps today's path)
+            log.debug("%s 的账读不了，%s 同班有没有做完的那趟不知道", d, rec.run_id, exc_info=True)
+            log.warning("%s 的运行账本读不出来，无法确认同班是否已有完成记录", d, exc_info=True)
             rows = []
         for e in rows:
             raw = e.get("raw") or {}
@@ -1684,39 +1661,25 @@ def _warn_if_evidence_stale(eng, rec: RunRecord, dst: Path) -> None:
         log.warning("证据时间范围检查失败（这一份证据没核是不是这一轮的）", exc_info=True)
 
 
-# Take a full-screen shot. **Must run in an interactive session** - the relay is
-# a service running in session 0, which has no desktop at all, so shooting from
-# here only ever yields a black image.
-_SHOT_PS1 = r"""
-Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-$b = [Windows.Forms.SystemInformation]::VirtualScreen
-$bmp = New-Object Drawing.Bitmap $b.Width, $b.Height
-$g = [Drawing.Graphics]::FromImage($bmp)
-$g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size)
-$bmp.Save('%OUT%', [Drawing.Imaging.ImageFormat]::Png)
-"""
+def _screenshot_to(out: Path, state_dir=None) -> bool:
+    """A picture of the interactive desktop saved to `out`; True on success.
 
-
-def _screenshot_to(out: Path) -> bool:
-    """Take a screenshot in an interactive session and save it to `out`. True on success."""
-    from ark_relay.features.preupdate import _PWSH7, _spawn_hidden_via_task  # noqa: PLC0415 - avoids an import cycle
-    ps1 = Path(tempfile.gettempdir()) / f"ark-shot-{os.getpid()}.ps1"
+    Taken by the desktop agent (desktop.Desktop.screenshot), which runs in the
+    user's session - the relay is a service in session 0, which has no desktop,
+    so shooting from here only ever yields a black image - and answers when the
+    picture is written, so nothing here waits on a timer."""
+    from ark_relay.core.config import _env_path  # noqa: PLC0415
+    from ark_relay.core.desktop import Desktop  # noqa: PLC0415 - Windows-only, heavy import
     try:
-        ps1.write_text(_SHOT_PS1.replace("%OUT%", str(out)), encoding="utf-8")
-        _spawn_hidden_via_task(_PWSH7, ps1.parent,
-                               ("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1)))
-        # The scheduled task starts asynchronously, so wait for the image to
-        # land. Nothing after 10 seconds means the shot did not happen.
-        for _ in range(20):
-            if out.is_file() and out.stat().st_size > 10_000:
-                return True
-            time.sleep(0.5)
-        return False
+        shot = Desktop(Path(state_dir) if state_dir else _env_path("ARK_STATE_DIR", "./ark-state")).screenshot()
+        if shot is None:
+            log.warning("截图没拍成（桌面助手没给图）")
+            return False
+        shutil.copy2(shot, out)
+        return True
     except Exception:   # a failed screenshot must never take bookkeeping down
         log.warning("截图失败", exc_info=True)
         return False
-    finally:
-        ps1.unlink(missing_ok=True)
 
 
 def _history_files(eng, rec: RunRecord) -> list:
@@ -1760,7 +1723,7 @@ def _archive_okww_evidence(eng, rec: RunRecord) -> None:
             shutil.copy2(src_f, dst / ("automas-" + src_f.name))
             n += 1
         # The screen. This is the reason this function exists.
-        if _screenshot_to(dst / "screen.png"):
+        if _screenshot_to(dst / "screen.png", eng.cfg.state_dir):
             n += 1
         else:
             log.error("❌ OK-WW 失败截图没拍成——下次还是只能猜屏幕上是什么")
@@ -1921,6 +1884,7 @@ def _day_unbacked_skips(eng, rec: RunRecord) -> list:
     try:
         rows = eng.state.read_ledger(run_day(rec))
     except Exception:  # noqa: BLE001 - an unreadable ledger only means nothing more to check
+        log.warning("%s 的账读不了，同一天别的剿灭跳过没核", run_day(rec), exc_info=True)
         rows = []
     for e in rows:
         raw = e.get("raw") if isinstance(e.get("raw"), dict) else {}
@@ -1992,21 +1956,15 @@ def _annihilation_sanity_short(eng, rec: RunRecord) -> "dict | None":
 
 
 def _maa_fight_context(eng) -> tuple[bool | None, str]:
-    """Read (Task.IfFight, Stage) for active MAA users (live AUTO-MAS API first, else ScriptConfig.json)."""
+    """Read (Task.IfFight, Stage) for active MAA users (live AUTO-MAS API first, else scripts.yaml)."""
     try:
-        from ark_relay.core import mastercfg as masuser  # noqa: PLC0415
-        from ark_relay.features import stagegate  # noqa: PLC0415
-        users = stagegate._live_maa_users()
-        if users is None:
-            automas_dir = getattr(getattr(eng, "cfg", None), "automas_dir", None)
-            if not automas_dir:
-                return None, ""
-            data = masuser.read(Path(automas_dir) / "config" / "ScriptConfig.json")
-            script = stagegate._maa_script(data)
-            if script is None:
-                return None, ""
-            users = [u for u in masuser.user_data(script[1]).values()
-                     if isinstance(u, dict) and masuser.runs(masuser.info_view(u))]
+        from ark_relay.core import mastercfg  # noqa: PLC0415
+        automas_dir = getattr(getattr(eng, "cfg", None), "automas_dir", None)
+        users, err_type, err_msg = stagegate._resolve_maa_users(
+            Path(automas_dir) / "config" if automas_dir else None)
+        if users is None and err_type:
+            log.debug("MAA 的用户设置读不了（%s，%s），理智作战开没开只按日志判", err_msg, err_type)
+            log.warning("MAA 的用户设置读不出来，理智作战开没开只按日志判")
         if not users:
             return None, ""
         fight_vals: list[bool] = []
@@ -2018,7 +1976,7 @@ def _maa_fight_context(eng) -> tuple[bool | None, str]:
             on = bool(task.get("IfFight"))
             fight_vals.append(on)
             if on and not stage:
-                info = masuser.info_view(u)
+                info = mastercfg.info_view(u)
                 stage = str(info.get("Stage") or "").strip()
         if not fight_vals:
             return None, ""
@@ -2026,6 +1984,7 @@ def _maa_fight_context(eng) -> tuple[bool | None, str]:
             return True, stage
         return False, ""
     except Exception:  # noqa: BLE001 - unreadable config falls back to log signal
+        log.warning("MAA 的理智作战设置没查成，只按日志判", exc_info=True)
         return None, ""
 
 
@@ -2178,10 +2137,10 @@ def _retry_healed(eng, rec: RunRecord, key: tuple) -> None:
 
 
 def _drop_update_after_done(eng, rec: RunRecord, done: str) -> None:
-    """本班已做完后 MaaEnd 装新版自重启：属正常更新重启闭环，仅记 info，不推群、不进日报。"""
+    """本班已做完后 MaaEnd 装新版自重启：不压着、不补跑、不进日报；AUTO-MAS 记成失败的这一趟照样 WARNING 报群。"""
     _mark_raw_on_ledger(eng, rec, "maaend_update_after_done", done)
-    log.info("↪️ MaaEnd %s 前面那趟已经做完（%s），这趟是装新版 %s 重启（%s）",
-             rec.run_id, done, rec.raw.get("maaend_update_restart"), texts.MAAEND_UPDATE_AFTER_DONE)
+    log.warning("↪️ MaaEnd %s 前面那趟已经做完（%s），这趟是装新版 %s 重启（%s）",
+                rec.run_id, done, rec.raw.get("maaend_update_restart"), texts.MAAEND_UPDATE_AFTER_DONE)
 
 
 def _update_restart_done(eng, rec: RunRecord) -> bool:
@@ -2542,9 +2501,9 @@ def _book(eng, rec: RunRecord) -> None:
             _drop_update_after_done(eng, rec, done)
             return
         if later := _later_success(eng, rec):
-            # 装新版后的正常重启已有后续成功记录接住：属更新重启闭环，仅记 info（绝不进日报）。
-            log.info("↪️ MaaEnd %s 是装新版 %s 后的自重启，后面那次 %s 已经成功", rec.run_id,
-                     rec.raw["maaend_update_restart"], later)
+            # 装新版后的自重启已有后续成功记录接住：不进日报，AUTO-MAS 记成失败的这一趟照样 WARNING 报群。
+            log.warning("↪️ MaaEnd %s 是装新版 %s 后的自重启，后面那次 %s 已经成功", rec.run_id,
+                        rec.raw["maaend_update_restart"], later)
             return
         _mark_downtime(eng, rec)   # held like _hold_for_retry: marked before it is persisted
         if key not in eng._pending or (eng._pending[key].raw or {}).get("maaend_update_restart"):
@@ -2749,4 +2708,4 @@ def _flush_pending(eng) -> None:
         log.info("❌ %s 最终失败，告警已推送（尝试 %d 次）", rec.script, attempts)
 
 
-__all__ = ['MAAEND_NOTHING_TO_RUN', 'MAAEND_NOTHING_TO_RUN_LOG', 'SAME_ROUND', 'SHOT_AFTER_S', 'SHOT_BEFORE_S', 'UNVERIFIED_KIND', '_MAA_LOG_TAIL', '_MAA_TS', '_UNVERIFIED_WHY', '_alert_key', '_alerted_file', '_already_alerted', '_drop_alarms_for_manual', '_judged', '_maaend_app_log', '_maaend_new_shots', '_maintenance_today', '_mark_alerted', '_mark_no_self_exit', '_okww_master_config', '_okww_nest_expected', '_state_relative', '_verify_outcome', 'backfill_manual_stops', 'log']
+__all__ = ['MAAEND_NOTHING_TO_RUN', 'MAAEND_NOTHING_TO_RUN_LOG', 'SAME_ROUND', 'SHOT_AFTER_S', 'SHOT_BEFORE_S', 'UNVERIFIED_KIND', '_MAA_LOG_TAIL', '_MAA_TS', '_UNVERIFIED_WHY', '_alert_key', '_already_alerted', '_drop_alarms_for_manual', '_judged', '_maaend_app_log', '_maaend_new_shots', '_maintenance_today', '_mark_alerted', '_mark_no_self_exit', '_okww_master_config', '_okww_nest_expected', '_state_relative', '_verify_outcome', 'backfill_manual_stops', 'log']

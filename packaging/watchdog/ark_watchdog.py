@@ -47,6 +47,7 @@ import re
 import subprocess
 import sys
 import time
+import traceback
 import urllib.request
 from pathlib import Path
 
@@ -74,6 +75,8 @@ ALERT_DOWN = ("🔌 中继停了，自己重开没成功\n"
               "游戏机上的中继没在跑，重开了 {n} 次（每次隔 {s} 秒）都没起来，要人到机器上看一眼。")
 ALERT_NOBODY = ("🔌 游戏机开着，没人登录\n"
                 "游戏机开着已经 15 分钟，桌面没有人登录，中继要登录以后才会跑。要人登录一下。")
+ALERT_BROKEN = ("🔌 看门服务没能正常检查\n"
+                "游戏机上的看门服务连着 {n} 次都没能把检查做完，中继停了它也不会重开、不会报，要人到机器上看一眼。")
 ALERT_CRASHLOOP = ("🔌 中继反复崩溃重开\n"
                    "游戏机上的中继起来不久又停，看门服务 {m} 分钟内重开了 {n} 次，这段时间中继基本没在干活"
                    "（不跑任务、不推送、不关机），要人到机器上看一眼。")
@@ -93,7 +96,16 @@ LOOP_QUIET_S = 60 * 60
 # (developer.work.weixin.qq.com/document/path/90313). A rate limit (errcode 45009) that
 # lasts would otherwise be hit again every CHECK_S.
 PUSH_TRIES = 3
+# Past PUSH_TRIES an alarm is not given up (a 90 s network drop would otherwise lose the
+# whole outage's alarm): it is tried again after CHECK_S * 2, 4, 8 ... seconds, at most
+# PUSH_BACKOFF_MAX_S apart, until it gets through or the stretch ends.
+PUSH_BACKOFF_MAX_S = 30 * 60
+# SvcDoRun: this many looks in a row ending in an exception push ALERT_BROKEN (once per run
+# of them); each one's traceback goes to watchdog.log.
+TICK_ERROR_LIMIT = 3
 LOG = DATA / "watchdog.log"
+# watchdog.log is moved to watchdog.log.1 (one older copy) once it passes this size.
+LOG_MAX_BYTES = 1024 * 1024
 APP = Path(__file__).resolve().parents[1]      # {app}: watchdog\ark_watchdog.py, launch.py
 # relay/app_main.py SESSION_ENDING: the relay writes it when its session ends (logoff or
 # shutdown) and deletes it when it starts. Programs in that session are going away, so a
@@ -115,6 +127,11 @@ PUSH_TIMEOUT_S = 45
 def _log(line: str) -> None:
     try:
         DATA.mkdir(parents=True, exist_ok=True)
+        try:
+            if LOG.stat().st_size >= LOG_MAX_BYTES:
+                os.replace(LOG, LOG.with_name(LOG.name + ".1"))
+        except FileNotFoundError:
+            pass
         with LOG.open("a", encoding="utf-8") as f:
             f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {line}\n")
     except OSError:
@@ -131,14 +148,18 @@ def main_running() -> bool:
     return True
 
 
-def someone_logged_on() -> bool:
+def someone_logged_on() -> "bool | None":
+    """Whether a user is logged on at the console. None = could not be asked (the session
+    query failed): not the same as nobody, so the caller neither alerts 「没人登录」 nor
+    stops starting the relay on it."""
     sid = win32ts.WTSGetActiveConsoleSessionId()
     if sid == 0xFFFFFFFF:
-        return False
+        return False                # no session attached to the console
     try:
         user = win32ts.WTSQuerySessionInformation(win32ts.WTS_CURRENT_SERVER_HANDLE, sid, win32ts.WTSUserName)
-    except pywintypes.error:
-        return False
+    except pywintypes.error as exc:
+        _log(f"桌面会话查不出来（{exc!r}），这次按有人登录处理")
+        return None
     return bool(user)
 
 
@@ -281,23 +302,52 @@ class Watch:
         self.nobody_since: "float | None" = None
         self.nobody_alerted = False
         self.tries: dict = {}           # alarm -> pushes not delivered in this stretch
+        self.next_try: dict = {}        # alarm -> monotonic time before which it is not pushed again
+        self.tick_errors = 0            # looks in a row that ended in an exception (SvcDoRun)
+        self.broken_alerted = False
         self.shutting_down = False      # set on SERVICE_CONTROL_PRESHUTDOWN
         self.streak_wall = 0.0          # wall time of the first start of the current streak
         self.starts: list = []          # (monotonic, wall) of each start within LOOP_WINDOW_S
         self.loop_alerted_at: "float | None" = None
 
-    def deliver(self, alarm: str, text: str) -> bool:
-        """Push `text`; True when this alarm is done with for the stretch: delivered, or
-        PUSH_TRIES pushes failed (given up, in watchdog.log). False: try again next look."""
+    def deliver(self, alarm: str, text: str, now: "float | None" = None) -> bool:
+        """Push `text`; True only once it is delivered. False: tried again on a later look -
+        the next ones while fewer than PUSH_TRIES failed, then backing off (CHECK_S * 2,
+        4, 8 ... up to PUSH_BACKOFF_MAX_S), never given up for the stretch."""
+        now = time.monotonic() if now is None else now
+        if now < self.next_try.get(alarm, 0.0):
+            return False
         if push(text):
             self.tries.pop(alarm, None)
+            self.next_try.pop(alarm, None)
             return True
         n = self.tries[alarm] = self.tries.get(alarm, 0) + 1
-        if n < PUSH_TRIES:
-            return False
-        _log(f"进群 {n} 次都没送到，这一段不再重试：{text}")
-        self.tries.pop(alarm, None)
-        return True
+        if n >= PUSH_TRIES:
+            wait = min(CHECK_S * 2 ** (n - PUSH_TRIES + 1), PUSH_BACKOFF_MAX_S)
+            self.next_try[alarm] = now + wait
+            _log(f"进群第 {n} 次没送到，{wait // 60} 分 {wait % 60} 秒后再试：{text}")
+        return False
+
+    def _clear(self, *alarms: str) -> None:
+        for alarm in alarms:
+            self.tries.pop(alarm, None)
+            self.next_try.pop(alarm, None)
+
+    def tick_failed(self, now: float, exc: BaseException) -> None:
+        """A look ended in `exc` (SvcDoRun): its traceback to watchdog.log; TICK_ERROR_LIMIT
+        in a row push ALERT_BROKEN until it is delivered (once per run of them)."""
+        self.tick_errors += 1
+        _log(f"检查出错（连续第 {self.tick_errors} 次）：{exc!r}\n"
+             + "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).rstrip())
+        if self.tick_errors >= TICK_ERROR_LIMIT and not self.broken_alerted:
+            self.broken_alerted = self.deliver("broken", ALERT_BROKEN.format(n=self.tick_errors), now)
+
+    def tick_ok(self) -> None:
+        """A look ended normally: the run of failed looks is over."""
+        if self.tick_errors and self.broken_alerted:
+            _log("看门服务的检查又正常了")
+        self.tick_errors, self.broken_alerted = 0, False
+        self._clear("broken")
 
     def tick(self, now: float, wall: "float | None" = None) -> None:
         wall = time.time() if wall is None else wall
@@ -312,33 +362,34 @@ class Watch:
             self.fails, self.alerted = 0, False
             self.nobody_since, self.nobody_alerted = None, False
             # A crash-loop push keeps its count: that stretch has the relay up in between.
-            self.tries.pop("down", None)
-            self.tries.pop("nobody", None)
+            self._clear("down", "nobody")
             return
-        if not someone_logged_on() and not _test_no_logon():
+        # None = the session could not be asked: not "nobody" (no 「没人登录」, and the relay
+        # is still started; a start that keeps failing then says so as 「中继停了」).
+        if someone_logged_on() is False and not _test_no_logon():
             self.nobody_since = self.nobody_since or now
             if now - self.nobody_since >= NOBODY_LIMIT_S and not self.nobody_alerted:
-                self.nobody_alerted = self.deliver("nobody", ALERT_NOBODY)
+                self.nobody_alerted = self.deliver("nobody", ALERT_NOBODY, now)
             return
         self.nobody_since = None
-        self.tries.pop("nobody", None)
+        self._clear("nobody")
         ok = start_main()
         if self.fails == 0:
             self.streak_wall = wall
         self.fails += 1
         self.starts = [st for st in self.starts if now - st[0] < LOOP_WINDOW_S] + [(now, wall)]
         if len(self.starts) < LOOP_STARTS:
-            self.tries.pop("loop", None)    # that crash loop is over
+            self._clear("loop")             # that crash loop is over
         _log(f"主程序不在，跑了一次计划任务（{'成功' if ok else '失败'}），连续第 {self.fails} 次，"
              f"{LOOP_WINDOW_S // 60} 分钟内第 {len(self.starts)} 次")
         # The relay may have died up to CHECK_S before the look that found it gone.
         if self.fails >= FAIL_LIMIT and not self.alerted:
             self.alerted = self.deliver(
-                "down", with_reason(ALERT_DOWN.format(n=self.fails, s=CHECK_S), self.streak_wall - CHECK_S))
+                "down", with_reason(ALERT_DOWN.format(n=self.fails, s=CHECK_S), self.streak_wall - CHECK_S), now)
         elif (not self.alerted and len(self.starts) >= LOOP_STARTS
               and (self.loop_alerted_at is None or now - self.loop_alerted_at >= LOOP_QUIET_S)):
             if self.deliver("loop", with_reason(ALERT_CRASHLOOP.format(n=len(self.starts), m=LOOP_WINDOW_S // 60),
-                                                self.starts[0][1] - CHECK_S)):
+                                                self.starts[0][1] - CHECK_S), now):
                 self.loop_alerted_at = now
 
 
@@ -378,10 +429,16 @@ class WatchdogService(win32serviceutil.ServiceFramework):
                               servicemanager.PYS_SERVICE_STARTED, (self._svc_name_, ""))
         _log("看门服务启动")
         while win32event.WaitForSingleObject(self.stop_event, CHECK_S * 1000) == win32event.WAIT_TIMEOUT:
+            now = time.monotonic()
             try:
-                self.watch.tick(time.monotonic())
+                self.watch.tick(now)
             except Exception as exc:  # noqa: BLE001 - the watchdog itself must keep going
-                _log(f"检查出错：{exc!r}")
+                try:
+                    self.watch.tick_failed(now, exc)
+                except Exception as exc2:  # noqa: BLE001 - nor stop on its own report
+                    _log(f"检查出错，报的时候又出错：{exc!r} / {exc2!r}")
+            else:
+                self.watch.tick_ok()
         if self.watch.shutting_down:
             try:
                 _log(f"Windows 关机，停止前那份状态：{last_push()}")

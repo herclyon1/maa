@@ -39,7 +39,15 @@ if [ -f "$ARK_PC_LIB" ]; then
   ark_powercut_guard 1 "okww-task.sh" || exit $?
 fi
 
-HOST="${ARK_HOST:?请先 export ARK_HOST=<游戏机 Tailscale IP>}"
+# 游戏机地址只从 lib/host_env.sh 取（唯一出处）；找不到就大声报错退出，不猜地址
+ARK_HOST_ENV_LIB="$(dirname "${BASH_SOURCE[0]}")/lib/host_env.sh"
+if [ ! -f "$ARK_HOST_ENV_LIB" ]; then
+  echo "okww-task.sh: 找不到 ${ARK_HOST_ENV_LIB}（游戏机地址的唯一出处），不知道该连哪台机器" >&2
+  exit 1
+fi
+# shellcheck source=lib/host_env.sh
+. "$ARK_HOST_ENV_LIB"
+HOST="$ARK_GAME_HOST"
 USER_AT="Administrator@${HOST}"
 PY='D:\ark\okww\data\apps\ok-ww\python\python.exe'
 MAIN='D:\ark\okww\data\apps\ok-ww\working\main.py'
@@ -92,11 +100,16 @@ cd /d "${CWD}"
 BAT
 scp -q -o ConnectTimeout=20 "$TMP/okww-run.bat" "${USER_AT}:C:/ProgramData/okww-run.bat" \
   || { echo "okww-task: .bat 送不上去" >&2; exit 4; }
-ssh -o ConnectTimeout=20 "$USER_AT" \
+# 建任务、跑任务都成功了才出 STARTED（原来单 & 一路吞到底：建不起来也照样往下等日志，最后报成「没人登录」）
+START_OUT=$(ssh -o ConnectTimeout=20 "$USER_AT" \
   "schtasks /delete /tn ark-okww /f >nul 2>&1 & \
    schtasks /create /tn ark-okww /tr C:\\ProgramData\\okww-run.bat \
-     /sc once /st 00:00 /ru Administrator /it /f >nul 2>&1 & \
-   schtasks /run /tn ark-okww >nul 2>&1 & echo STARTED" >/dev/null 2>&1
+     /sc once /st 00:00 /ru Administrator /it /f >nul 2>&1 \
+   && schtasks /run /tn ark-okww >nul 2>&1 && echo STARTED" 2>&1 | tr -d '\r') || true
+case "$START_OUT" in
+  *STARTED*) ;;
+  *) echo "okww-task: 计划任务 ark-okww 没建起来或没跑起来（机器不可达也是这样）：${START_OUT:-没有任何回应}" >&2; exit 4 ;;
+esac
 
 # schtasks /run 立刻返回，进程是异步起的。等它真的出现，别一返回就说成功。
 for _ in $(seq 1 15); do

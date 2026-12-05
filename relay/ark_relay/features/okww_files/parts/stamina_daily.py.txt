@@ -51,10 +51,7 @@ def _read_stamina(task, in_dialog):
         got = _parse_stamina(names)
         if got:
             return got
-    try:
-        task.screenshot("stamina_error")
-    except Exception:
-        pass
+    _shot(task, "stamina_error")
     task.log_info(f"体力{where}读了 {reads} 次都没有「数/数」，按没读到处理（-1），不当 0")
     return None
 
@@ -158,8 +155,11 @@ def tier_scores(gray, labels, step):
 def _gray(task):
     try:
         task.next_frame()
-    except Exception:
-        pass
+    except Exception as exc:
+        if _is_stop_exc(exc):
+            raise
+        if logger is not None:
+            logger.warning(f"ark: 活跃宝箱取新帧失败（{exc!r}），退用当前帧")
     frame = getattr(task, "frame", None)
     if frame is None:
         return None
@@ -373,94 +373,6 @@ def _install_battle_pass():
         return claim(self)
 
 
-# -- #217 只读观测（11-30 Gemini A 定：领奖先拿真机画面再设计，不再凭仿真猜）--------------------------------
-# STATUS: PILOT｜created 2026-11-30｜review_by 2026-12-04
-# problem：领奖重做卡在四件只有真机画面才能定的事：宝箱 F 刚出现时宝箱图标多高；宝箱和声骸同在列表时谁排第一；
-#   列表多一项时选中框回不回顶上；单行滚轮会不会拉镜头（最后这件只读看不到，上游单行不滚）。
-# kill_if：明早鸣潮早班拍回的图答出前三件就撤（连同游戏机上的 obs217 截图一起清）；或者发现它让哪一趟漏领、卡住、变慢，当场撤。
-# 做法：只留画面，不改上游任何一步——不多按 F、不滚轮、不多走、不在任务线程里写图。
-#   走去宝箱途中（上游 walk_to_treasure 里）：上游自己找到 F 时，复制一份当前画面、记下 F 的位置（几毫秒，不找图标、不写日志）；
-#     F 位置变了才再留；上游找 F 但读字没过、走了 2 秒以上时，每隔 1 秒留一张（字读不出的情况）。
-#   调用方紧接着按 F（pick_f）时：按之前、按之后（上游按完本来就等 1 秒）各留一张。
-#   这些都在调用方按完 F 以后才交给上游的截图线程存盘（screenshot(name, frame=…)），再写一行日志；存不下只记一句，不拿别的画面顶替。
-# 每个 OK-WW 进程最多观测 _OBS217_WALKS 趟，每趟最多 _OBS217_MAX 张。观测本身出错一律吞掉，只有停任务照抛。
-_OBS217_WALKS = 3
-_OBS217_MAX = 7
-_OBS217_GAP_S = 1.0
-_OBS217_UNTIL = "2026-12-04"        # 试点到期：这天以后不再观测（钩子还挂着也只是原样转调上游）
-_obs217_left = {"walks": _OBS217_WALKS}
-
-
-def _obs217_cached_frame(task):
-    """走路途中取画面：只拿框架里上游刚判过的那一帧，绝不当场抓新帧。
-    ok-script 的滚轮、按键会把缓存的画面清掉，这时再读 task.frame 会当场抓一帧（最长等 6 秒），而移动键还按着、人会多走。
-    executor._last_frame 在抓帧时赋值、清画面时不清，正是上游刚做过找 F、读字的那一帧（滚轮之前的画面）；
-    没有这个属性就退到 executor.nullable_frame()（有就给、没有不抓）；都拿不到返回 None，只记一句。"""
-    ex = getattr(task, "executor", None)
-    frame = getattr(ex, "_last_frame", None)
-    if frame is None:
-        nullable = getattr(ex, "nullable_frame", None)
-        frame = nullable() if callable(nullable) else None
-    return frame
-
-
-def _obs217_keep(task, tag, f=None, walking=True):
-    """复制一份画面留着（不存盘、不找图标、不写日志）。走路途中（walking）只用缓存的那一帧，不抓新帧；
-    按 F 前后（人已停下）用 task.frame。"""
-    obs = getattr(task, "_ark_obs217", None)
-    if not obs or len(obs["frames"]) >= _OBS217_MAX:
-        return
-    try:
-        frame = _obs217_cached_frame(task) if walking else getattr(task, "frame", None)
-        fbox = None if f is None else (getattr(f, "x", "?"), getattr(f, "y", "?"), getattr(f, "width", "?"), getattr(f, "height", "?"))
-        obs["frames"].append((f"obs217_w{obs['walk']}_{len(obs['frames']) + 1}_{tag}",
-                              frame.copy() if hasattr(frame, "copy") else frame, fbox, round(time.time() - obs["start"], 2)))
-        obs["at"] = time.time()
-    except TaskDisabledException:
-        raise
-    except Exception:  # noqa: BLE001 - 观测出错不影响上游
-        pass
-
-
-def _obs217_on_f(task, f, target_text):
-    obs = getattr(task, "_ark_obs217", None)
-    if not obs or obs["phase"] != "walk":
-        return
-    now = time.time()
-    if f:
-        fy = getattr(f, "y", None)
-        if fy != obs["fy"]:
-            obs["fy"] = fy
-            _obs217_keep(task, "F", f)
-    elif target_text and now - obs["start"] >= 2.0 and now - obs["at"] >= _OBS217_GAP_S and obs["waits"] < 2:
-        obs["waits"] += 1
-        _obs217_keep(task, "wait")
-
-
-def _obs217_flush(task):
-    """调用方按完 F 以后：交给上游的截图线程存盘，写一行日志，关掉这一趟的观测。"""
-    obs, task._ark_obs217 = getattr(task, "_ark_obs217", None), None
-    if not obs or not obs["frames"]:
-        return
-    saved = []
-    for name, frame, fbox, at in obs["frames"]:
-        try:
-            if frame is None:
-                raise RuntimeError("这一刻没有现成画面，没有当场去抓")
-            task.screenshot(name, frame=frame)
-            saved.append(f"{name}（{at} 秒，F {fbox if fbox else '-'}）")
-        except TaskDisabledException:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            saved.append(f"{name} 没存下（{exc!r}）")
-    try:
-        task.log_info(f"#217 观测第 {obs['walk']} 趟：" + "；".join(saved))
-    except TaskDisabledException:
-        raise
-    except Exception:  # noqa: BLE001
-        pass
-
-
 # -- #223 领奖交互列表下滚选行与防越箱兜底（真机 09:21:17 静静聆听占首行＋越箱丢失实证） --------------------
 _CLAIM_TEXT_RE = re.compile(r"领取|領取|Claim", re.IGNORECASE)
 
@@ -501,8 +413,9 @@ def _align_f_target_row(task, f, target_text, upstream_find_f=None):
         if cur_y <= row1_max_y:
             try:
                 task.log_info("宝箱交互列表有前置项，已滚轮下切选中目标项")
-            except Exception:
-                pass
+            except Exception as exc:
+                if _is_stop_exc(exc):
+                    raise
             return (upstream_find_f(task, target_text=None) if callable(upstream_find_f) else f) or f
         if step == 0 and direction == -1 and cur_y >= prev_y - 2:
             direction = 1
@@ -511,7 +424,7 @@ def _align_f_target_row(task, f, target_text, upstream_find_f=None):
 
 
 def _is_claim_dialog_open(task):
-    """按完领取交互键后核对领奖弹框是否真的打开（离开大世界或出现单/双倍确认按钮）。"""
+    """按完领取交互键后核对领奖弹框是否真的打开（离开大世界或出现单/双倍确认按钮；缺检测方法 fail-closed 返 False）。"""
     in_world = getattr(task, "in_team_and_world", None)
     if callable(in_world) and not in_world():
         return True
@@ -520,9 +433,12 @@ def _is_claim_dialog_open(task):
         try:
             if find_one(_CONFIRM_BTNS, horizontal_variance=0.1, vertical_variance=0.1):
                 return True
-        except Exception:
-            pass
-    return not callable(in_world)
+        except Exception as exc:
+            if _is_stop_exc(exc):
+                raise
+            if logger is not None:
+                logger.warning(f"ark: 检测领奖确认框失败（{exc!r}）")
+    return False
 
 
 def _install_hooks():
@@ -541,8 +457,13 @@ def _install_hooks():
     logger = Logger.get_logger("ark_overrides")
     TaskDisabledException, CharRevivedException = _TDE, _CRE
     _ArkStop = type("ArkStop", (_TDE,), {"__doc__": "周本/刷声骸失败收尾专用异常（由 FarmEchoTask.run 转为 ArkStopped）。"})
-    # 保持任务日志输出英文原文（不经 ok.BaseTask.tr 翻成中文），避免 AUTO-MAS 漏判 Daily Task Completed。
-    BaseWWTask.tr = lambda self, message: message
+    # 保持任务日志输出英文原文（不经 ok.BaseTask.tr 翻成中文），经统一 @override 登记挂载。
+    if callable(getattr(BaseWWTask, "tr", None)):
+        @override(BaseWWTask, "tr")
+        def tr(self, message, *a, **kw):
+            return message
+    else:
+        BaseWWTask.tr = lambda self, message, *a, **kw: message
 
     # -- 4C 刷声骸/周本：限制连续失败次数，主动停机按失败收尾 --------------------
     farm_run = FarmEchoTask.run
@@ -600,6 +521,8 @@ def _install_hooks():
             try:
                 left = raw = self.ocr(box=self.box_of_screen(0.58, 0.80, 0.98, 0.90))
                 self.log_info(f"周本本周剩余次数原文: {left}")
+            except TaskDisabledException:
+                raise
             except Exception as exc:
                 raw = f"读不出（{exc!r}）"
             now = _weekly_left(" ".join(str(b) for b in (left or [])))
@@ -618,14 +541,18 @@ def _install_hooks():
             self.log_info("本周周本次数已领满（0/3），不进本，跳过")
             try:
                 self.ensure_main(time_out=30)
-            except Exception:
-                pass
+            except TaskDisabledException:
+                raise
+            except Exception as em:
+                self.log_info(f"周本 0/3 跳过后回主界面失败（{em!r}）")
             raise TaskDisabledException()
         try:
             name = self.ocr(box=self.box_of_screen(0.62, 0.13, 0.86, 0.20))
             self.log_info(f"周本名称原文: {name}")
-        except Exception:
-            pass
+        except TaskDisabledException:
+            raise
+        except Exception as exc:
+            self.log_info(f"周本名称读取失败（{exc!r}）")
         return pick_level(self)
 
     # -- 周本单人挑战：拦截「无法获取奖励」弹窗，绝不勾选不再提示或白打 -----------
@@ -677,10 +604,14 @@ def _install_hooks():
             return
         try:
             listed = " ".join(str(b) for b in (self.ocr(box=self.box_of_screen(0.030, 0.113, 0.323, 0.660)) or []))
+        except TaskDisabledException:
+            raise
         except Exception as exc:  # noqa: BLE001
             listed = f"读不出（{exc!r}）"
         try:
             pick_level(self)
+        except TaskDisabledException:
+            raise
         except Exception as exc:  # noqa: BLE001
             self.log_info(f"{BOSS_LEVEL_LINE}选等级页上没找到 Lv.{level}（{exc}），按游戏记住的等级进。读到 {listed[:300]}")
         else:
@@ -701,17 +632,24 @@ def _install_hooks():
             try:
                 self.wait_click_feature("team_start_challenge", raise_if_not_found=True,
                                         click_after_delay=0.5, after_sleep=1)
+            except TaskDisabledException:
+                raise
             except Exception:
                 seen = []
                 try:
                     seen = self.ocr(box=self.box_of_screen(0.0, 0.0, 1.0, 1.0)) or []
-                except Exception:
-                    pass
+                except TaskDisabledException:
+                    raise
+                except Exception as oexc:
+                    seen = [f"读不出({oexc!r})"]
+                _shot(self, "no_start_btn")
                 try:
-                    self.screenshot("no_start_btn")
                     self.log_info(f"找不到开启挑战，整屏读到: {seen}")
-                except Exception:
-                    pass
+                except TaskDisabledException:
+                    raise
+                except Exception as lexc:
+                    if logger is not None:
+                        logger.warning(f"ark: 记录找不到开启挑战日志失败：{lexc!r}")
                 raise
             dialog = None
             for n in range(_CHALLENGE_LOOKS):
@@ -738,25 +676,41 @@ def _install_hooks():
     # -- 体力读数：数/数读不到返回 -1（绝不当成 0 导致只花 60 停刷） ---------------
     @override(BaseWWTask, "get_stamina", contract="BaseWWTask.get_stamina")
     def get_stamina(self):
-        in_dialog = sys._getframe(1).f_code.co_name == "use_stamina"
+        in_dialog = bool(getattr(self, "_ark_in_stamina_dialog", False))
         got = _read_stamina(self, in_dialog)
         current, back_up = got if got else (-1, -1)
         self.info_set("current_stamina", current)
         self.info_set("back_up_stamina", back_up)
         return current, back_up, (current + back_up if got else -1)
 
-    # -- 无音区结算页留一张截图，供日报与复盘查验掉落 -----------------------------
+    # -- 无音区结算页留一张截图，供日报与复盘查验掉落；显式标记领奖框上下文替代调用栈名探测 ---
     tacet_stamina = TacetTask.use_stamina
 
     @override(TacetTask, "use_stamina")
     def use_stamina(self, *a, **kw):
-        can_continue, used = tacet_stamina(self, *a, **kw)
+        prev_in_dialog = getattr(self, "_ark_in_stamina_dialog", False)
+        self._ark_in_stamina_dialog = True
+        try:
+            can_continue, used = tacet_stamina(self, *a, **kw)
+        finally:
+            self._ark_in_stamina_dialog = prev_in_dialog
         if not can_continue:
-            try:
-                self.screenshot("tacet_drops")
-            except Exception:
-                pass
+            _shot(self, "tacet_drops")
         return can_continue, used
+
+    for _stamina_cls in (ForgeryTask, SimulationTask):
+        _orig_use = getattr(_stamina_cls, "use_stamina", None)
+        if callable(_orig_use):
+            def _wrap_use_stamina(orig):
+                def _wrapped(self, *a, **kw):
+                    prev_in_dialog = getattr(self, "_ark_in_stamina_dialog", False)
+                    self._ark_in_stamina_dialog = True
+                    try:
+                        return orig(self, *a, **kw)
+                    finally:
+                        self._ark_in_stamina_dialog = prev_in_dialog
+                return _wrapped
+            override(_stamina_cls, "use_stamina")(_wrap_use_stamina(_orig_use))
 
     # -- 日常：把附加任务（含周本与聚落）提前到刷体力之前，且一趟只跑一次 ---------
     farm_called = {"ran": False}
@@ -780,10 +734,7 @@ def _install_hooks():
                 raise
             except Exception as exc:  # noqa: BLE001
                 self.log_error(f"附加任务出错，不拖垮当趟日常: {exc}", exception=exc)
-                try:
-                    self.screenshot("additional_tasks_error")
-                except Exception:
-                    pass
+                _shot(self, "additional_tasks_error")
         got = open_daily(self)
         self._ark_daily_read = got
         return got
@@ -821,8 +772,10 @@ def _install_hooks():
                     self.log_error(f"{BOSS_LINE}出错，剩下的体力不刷（无音区关着）: {exc}", exception=exc)
                     try:
                         self.ensure_main(time_out=180)
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except TaskDisabledException:
+                        raise
+                    except Exception as em:  # noqa: BLE001
+                        self.log_info(f"{BOSS_LINE}出错后回主界面失败（{em!r}）")
                 return None
             return original(self, *a, **kw)
 
@@ -832,7 +785,7 @@ def _install_hooks():
     _farm_hook(ForgeryTask, "farm_forgery")
     _farm_hook(SimulationTask, "farm_simulation")
 
-    # -- #217 只读观测 ＋ #223 宝箱对齐防越箱：保留观测语义，修复错向滚轮与冲过宝箱不自恢复 -------------
+    # -- #223 宝箱对齐防越箱：修复错向滚轮与冲过宝箱不自恢复（已清理过期 2026-12-04 #217 试点观测） --------
     upstream_walk_to_treasure = getattr(BaseWWTask, "walk_to_treasure", None)
     upstream_find_f = getattr(BaseWWTask, "find_f_with_text", None)
     upstream_pick_f = getattr(BaseWWTask, "pick_f", None)
@@ -840,13 +793,6 @@ def _install_hooks():
     @override(BaseWWTask, "walk_to_treasure")
     @refuse("" if callable(upstream_walk_to_treasure) else "上游没有走去宝箱的方法了")
     def walk_to_treasure(self, send_f=True, raise_if_not_found=True):
-        if getattr(self, "_ark_obs217", None):
-            _obs217_flush(self)                 # 上一趟没等到按 F：先存掉
-        if _obs217_left["walks"] > 0 and time.strftime("%Y-%m-%d") <= _OBS217_UNTIL:
-            _obs217_left["walks"] -= 1
-            now = time.time()
-            self._ark_obs217 = {"walk": _OBS217_WALKS - _obs217_left["walks"], "phase": "walk", "start": now,
-                                "at": now, "fy": None, "waits": 0, "frames": []}
         try:
             real_walk = bool(send_f) and all(
                 callable(getattr(self, m, None))
@@ -857,6 +803,8 @@ def _install_hooks():
                 return upstream_walk_to_treasure(self, send_f=send_f, raise_if_not_found=raise_if_not_found)
             try:
                 self.log_info(self.tr("start walk_to_treasure"))
+            except TaskDisabledException:
+                raise
             except Exception:
                 self.log_info("开始走向宝箱")
             if not self.walk_to_box(self.find_treasure_icon, end_condition=self.find_f_with_claim_text):
@@ -883,12 +831,7 @@ def _install_hooks():
             return None
         except BaseException:
             self._ark_after_treasure_walk = None
-            _obs217_flush(self)                 # 这一趟没走成（停任务、倒下、超时）：留下的照样存，异常原样往外抛
             raise
-        finally:
-            obs = getattr(self, "_ark_obs217", None)
-            if obs:
-                obs["phase"] = "after"          # 等调用方按 F，按前按后再各留一张
 
     @override(BaseWWTask, "find_f_with_text")
     @refuse("" if callable(upstream_find_f) else "上游没有找交互键的方法了")
@@ -905,13 +848,11 @@ def _install_hooks():
                 f = _align_f_target_row(self, f, target_text, upstream_find_f=upstream_find_f)
         else:
             f = upstream_find_f(self, target_text=target_text)
-        _obs217_on_f(self, f, target_text)
         return f
 
     @override(BaseWWTask, "pick_f")
     @refuse("" if callable(upstream_pick_f) else "上游没有按交互键的方法了")
     def pick_f(self, handle_claim=True):
-        obs = getattr(self, "_ark_obs217", None)
         after_ts = getattr(self, "_ark_after_treasure_walk", None)
         self._ark_after_treasure_walk = None
         after_treasure = bool(after_ts and (time.time() - after_ts) <= 15.0)
@@ -923,45 +864,34 @@ def _install_hooks():
                 for m in ("walk_to_box", "find_treasure_icon", "find_f_with_claim_text", "walk_until_f", "in_team_and_world")
             )
         )
-
-        def _run_pick():
-            if not can_retry_claim:
-                return upstream_pick_f(self, handle_claim=handle_claim)
-            got = None
-            for attempt in (1, 2):
-                f = self.find_f_with_claim_text()
-                if not f:
-                    self.walk_until_f(
-                        direction="w",
-                        time_out=1.5,
-                        backward_time=0.8,
-                        target_text=[_CLAIM_TEXT_RE],
-                        raise_if_not_found=False,
-                    )
-                    if not self.find_f_with_claim_text():
-                        self.walk_to_box(self.find_treasure_icon, end_condition=self.find_f_with_claim_text, time_out=12)
-                got = upstream_pick_f(self, handle_claim=handle_claim)
-                if _is_claim_dialog_open(self):
-                    return got
-                if attempt == 1:
-                    self.log_info("按交互键后未弹出领奖框，重试回找宝箱并对齐领取奖励")
-            return got
-
-        if not obs or obs["phase"] != "after":
-            return _run_pick()
-        _obs217_keep(self, "before", walking=False)
-        try:
-            got = _run_pick()
-            _obs217_keep(self, "after", walking=False)   # 上游按完 F 本来就等 1 秒，这一张是按完 1 秒后的画面
-            return got
-        finally:
-            _obs217_flush(self)
+        if not can_retry_claim:
+            return upstream_pick_f(self, handle_claim=handle_claim)
+        got = None
+        for attempt in (1, 2):
+            f = self.find_f_with_claim_text()
+            if not f:
+                self.walk_until_f(
+                    direction="w",
+                    time_out=1.5,
+                    backward_time=0.8,
+                    target_text=[_CLAIM_TEXT_RE],
+                    raise_if_not_found=False,
+                )
+                if not self.find_f_with_claim_text():
+                    self.walk_to_box(self.find_treasure_icon, end_condition=self.find_f_with_claim_text, time_out=12)
+            got = upstream_pick_f(self, handle_claim=handle_claim)
+            if _is_claim_dialog_open(self):
+                return got
+            if attempt == 1:
+                self.log_info("按交互键后未弹出领奖框，重试回找宝箱并对齐领取奖励")
+        return got
 
     # -- 活跃度总分读取：用 _read_points 取代上游误读碎片与 >100 截断 -------------
     @override(DailyTask, "get_total_daily_points", contract="DailyTask.get_total_daily_points")
     def get_total_daily_points(self):
-        points = _read_points(self)
+        points, raw_texts = _points_read(self)
         if points is None:
+            self.log_info(f"活跃度总分未读到（原文 {_said_boxes(raw_texts)}），按 0 回退供上游继续判断")
             points = 0
         self.info_set('total daily points', points)
         return points
@@ -993,11 +923,13 @@ def _install_hooks():
             except Exception as exc:  # noqa: BLE001
                 self.log_error(f"补刷体力出错，照常领日常奖励: {exc}", exception=exc)
                 _say_if_kicked(self, "补刷体力出错时，")
+                _shot(self, "leftover_farm_error")
                 try:
-                    self.screenshot("leftover_farm_error")
                     self.ensure_main(time_out=180)
-                except Exception:
-                    pass
+                except TaskDisabledException:
+                    raise
+                except Exception as em:
+                    self.log_info(f"补刷体力出错后回主界面失败（{em!r}）")
         if not claim_contract_err:
             return _claim_daily_checked(self)
         self.log_info(f"{DAILY_UNCHECKED}{claim_contract_err}，照上游点 100 档")

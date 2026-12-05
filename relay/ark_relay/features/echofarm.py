@@ -81,9 +81,19 @@ def _store(state_dir):
     return StateStore(Path(state_dir))
 
 
+CLOSE_RETRY_SECONDS = 300
+MAX_CLOSE_RETRIES = 5
+
+
 def current(state_dir) -> dict:
     """The farm in progress, or {}."""
     rec = _store(state_dir).get("queues", "echo_farm")
+    return dict(rec) if isinstance(rec, dict) else {}
+
+
+def closing_pending(state_dir) -> dict:
+    """收工未彻底清理完时的独立重试记录（queues.echo_farm_closing），或 {}。"""
+    rec = _store(state_dir).get("queues", "echo_farm_closing")
     return dict(rec) if isinstance(rec, dict) else {}
 
 
@@ -172,10 +182,11 @@ def _launch() -> tuple[bool, str]:
     # game, and OK-WW, which screenshots the game window, would read the console
     # instead (every teleport then fails). pythonw.exe has no console of its own, so
     # once the .bat exits nothing covers the game.
-    Path(BAT).write_text(
+    atomic_write_text(
+        Path(BAT),
         f'@echo off\r\ncd /d "{main.parent}"\r\n'
         f'start "" "{py}" "{main}" -t {OKWW_TASK_INDEX} -e\r\n',
-        encoding="utf-8")
+    )
     _, del_err = _run_schtasks(["/delete", "/tn", TASK_NAME, "/f"])
     if del_err:
         log.warning("开刷声骸：删旧计划任务失败（%s），继续重建", del_err)
@@ -200,8 +211,7 @@ def _set_no_claim(on: bool) -> None:
     even when the marker cannot be removed, and the removal is reported instead."""
     try:
         if on:
-            Path(NO_CLAIM).write_text("farming 4c echoes, do not spend waveplates\n",
-                                      encoding="utf-8")
+            atomic_write_text(Path(NO_CLAIM), "farming 4c echoes, do not spend waveplates\n")
         else:
             Path(NO_CLAIM).unlink(missing_ok=True)
     except OSError:
@@ -245,6 +255,15 @@ def _line_time(line: str) -> "datetime | None":
         return datetime.strptime(line[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=SERVER_TZ)
     except ValueError:
         return None
+
+
+_LOG_READ_WARNED: set[str] = set()
+
+
+def _warn_log_read(key: str, msg: str, *args) -> None:
+    if key not in _LOG_READ_WARNED:
+        _LOG_READ_WARNED.add(key)
+        log.warning(msg, *args, exc_info=True)
 
 
 def quiet_minutes(now: datetime | None = None, since: "datetime | None" = None) -> "float | None":
@@ -307,9 +326,12 @@ def quiet_minutes(now: datetime | None = None, since: "datetime | None" = None) 
                 fh.seek(max(0, size - _TAIL_BYTES))
                 tail = fh.read().decode("utf-8", "replace")
         except OSError:
+            log.debug("刷声骸：读取 OK-WW 日志失败（%s）", q, exc_info=True)
+            _warn_log_read(f"quiet:{q}", "刷声骸：读取 OK-WW 日志失败，停滞监控暂时失明")
             if q is f:
                 return None
             continue
+        _LOG_READ_WARNED.discard(f"quiet:{q}")
         for line in tail.splitlines():
             at = _line_time(line)
             if at is None:
@@ -363,14 +385,17 @@ def _lines_since(started: "datetime | None", only: str = "") -> "list[tuple[date
                 if at is not None and at >= started:
                     out.append((at, line))
         out.sort(key=lambda x: x[0])
+        _LOG_READ_WARNED.discard(f"lines:{f}")
         return out
     except OSError:
+        log.debug("刷声骸：读取 OK-WW 进展/掉落日志失败（%s）", f, exc_info=True)
+        _warn_log_read(f"lines:{f}", "刷声骸：读取 OK-WW 进展与掉落日志失败")
         return None
 
 
 # Farming by main stat (2026-11-20, the owner: 「收工要确认真的刷到」, not by time or by
 # what probability says). The overlay logs one 「刷声骸掉落：stat=<stat|unknown> …」 line per
-# echo picked up (okww_files/ark_overrides.tasks.py, _echo_drop_stat); these are counted.
+# echo picked up (okww_files/parts/weekly_boss.py.txt, _echo_drop_stat); these are counted.
 # The same six stats as the overlay's ECHO_STATS (test_okww checks the two match).
 ECHO_STATS = ("暴击伤害", "暴击", "治疗效果加成", "攻击", "生命", "防御")
 # The 3.x sonata sets the overlay tells apart by the toast's badge (its ECHO_SET_BADGES keys).
@@ -555,9 +580,7 @@ def _kill_on_desktop(pids=()) -> None:
     lines = [f'taskkill /F /IM "{n}"' for n in GAME_PROCS]
     lines += [f"taskkill /F /PID {int(p)}" for p in pids]
     try:
-        Path(STOP_BAT).write_text(
-            "@echo off\r\n" + "\r\n".join(lines) + "\r\n",
-            encoding="utf-8")
+        atomic_write_text(Path(STOP_BAT), "@echo off\r\n" + "\r\n".join(lines) + "\r\n")
     except OSError:
         log.warning("收工：写不出 %s，没法从桌面那边关游戏", STOP_BAT)
         return
@@ -622,22 +645,28 @@ RESTORE_KEYS = ("Teleport to Boss", "Boss Level", "Repeat Farm Count",
                 "Which Boss Challenge to Teleport", "Which Weekly Boss to Teleport")
 
 
-def _truth(cfg, working: Path) -> dict:
-    """What FarmEchoTask.json should look like after the farm: the AUTO-MAS master.
+def _truth(cfg, working: Path) -> "dict | None":
+    """What FarmEchoTask.json should look like after the farm: the AUTO-MAS master ONLY.
 
-    AUTO-MAS copies the master over the working file before every run and puts
-    the working file back afterwards, so the working file is whatever the last
-    farm left there; restoring a copy of it could restore another farm's settings.
-    The daily runs from the master.
+    绝不退回脏 working/configs/FarmEchoTask.json 顶包：working 可能残留上一趟声骸的 100000 次设置，
+    母本读不到或损坏时必须返回 None 让 start() 拒绝开刷，避免污染周本配置。
     """
     from ark_relay.core.config import master_config_dir  # noqa: PLC0415
     d = master_config_dir(getattr(cfg, "automas_dir", None), "DailyTask.json")
-    if d and (d / "FarmEchoTask.json").is_file():
-        try:
-            return json.loads((d / "FarmEchoTask.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            log.exception("母本的 FarmEchoTask.json 读不出来，退回 working 那份")
-    return json.loads(working.read_text(encoding="utf-8"))
+    master = (d / "FarmEchoTask.json") if d else None
+    if not master or not master.is_file():
+        log.debug("刷声骸：找不到 AUTO-MAS 母本 FarmEchoTask.json（master=%s），拒绝拿 working 顶包", master)
+        log.warning("刷声骸：找不到 AUTO-MAS 刷声骸母本配置，拒绝拿运行目录临时文件顶包")
+        return None
+    try:
+        data = json.loads(master.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(f"not dict: {type(data).__name__}")
+        return data
+    except (OSError, ValueError):
+        log.debug("刷声骸：母本 %s 读不出来或损坏，拒绝拿 working 顶包", master, exc_info=True)
+        log.warning("刷声骸：AUTO-MAS 刷声骸母本配置读不出来或损坏，拒绝拿运行目录临时文件顶包", exc_info=True)
+        return None
 
 
 def start(cfg, boss: int, until_hhmm: str, name: str = "",
@@ -712,6 +741,8 @@ def start(cfg, boss: int, until_hhmm: str, name: str = "",
                        "要换目标先停掉现在这一趟")
 
     saved = _truth(cfg, path)
+    if saved is None:
+        return False, "读不到 AUTO-MAS 母本的 FarmEchoTask 配置，拒绝拿工作目录顶包，没有开刷"
     which = "Which Weekly Boss to Teleport" if weekly else "Which Boss Challenge to Teleport"
     back = _write_cfg(path, {"Teleport to Boss": WEEKLY if weekly else "Boss Challenge",
                              which: boss,
@@ -731,7 +762,9 @@ def start(cfg, boss: int, until_hhmm: str, name: str = "",
         return False, f"{why}；配置已还原"
 
     begun = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
-    _store(cfg.state_dir).set("queues", "echo_farm", {
+    st = _store(cfg.state_dir)
+    st.pop("queues", "echo_farm_closing")
+    st.set("queues", "echo_farm", {
         "boss": boss, "name": name or f"第 {boss} 个", "weekly": weekly,
         "until": until.strftime("%Y-%m-%d %H:%M"),
         "started": begun.strftime("%Y-%m-%d %H:%M"),
@@ -787,6 +820,8 @@ def finish(cfg, why: str) -> str:
     """Stop the farm and put the config back. '' when nothing was running."""
     note, failed = _finish(cfg, why)
     if failed:
+        # 立即记 WARNING 走 errwatch 直推，不再仅依赖纯内存 MANUAL_TROUBLE（防崩溃丢告警）
+        log.warning("刷声骸手动收工异常：%s", note)
         MANUAL_TROUBLE.append(note)
     return note
 
@@ -829,12 +864,11 @@ def _finish(cfg, why: str, failed: bool = False, judge_progress: bool = False,
     path = _cfg_path(getattr(cfg, "okww_dir", None) or os.environ.get("ARK_OKWW_DIR"))
     saved = rec.get("saved")
     if path and path.is_file():
-        try:
-            fresh = _truth(cfg, path)
-            if isinstance(fresh, dict) and fresh.get("Repeat Farm Count") != BIG_COUNT:
-                saved = fresh
-        except (OSError, ValueError):
-            log.warning("收工时母本读不出来，用开刷时记下的那份还原", exc_info=True)
+        fresh = _truth(cfg, path)
+        if isinstance(fresh, dict) and fresh.get("Repeat Farm Count") != BIG_COUNT:
+            saved = fresh
+        elif fresh is None:
+            log.warning("收工时母本读不出来，用开刷时记下的那份还原")
     if path and path.is_file() and isinstance(saved, dict):
         try:
             atomic_write_text(path, json.dumps(saved, ensure_ascii=False, indent=1))
@@ -845,11 +879,24 @@ def _finish(cfg, why: str, failed: bool = False, judge_progress: bool = False,
             note += texts.echo_farm_boss_not_back(False)
     else:
         note += "；**找不到配置文件，没能还原**"
-    _store(cfg.state_dir).pop("queues", "echo_farm")
+    end = datetime.now(tz=SERVER_TZ)
+    st = _store(cfg.state_dir)
+    st.pop("queues", "echo_farm")
+    if note:
+        # 进程未关净或配置未还原：先清掉已过期的 echo_farm 主键（绝不留给 current()/关机/闹钟 1 秒空转），
+        # 改存独立键 queues.echo_farm_closing，按 retry_at +300s 温和重试至上限后报警放手。
+        st.set("queues", "echo_farm_closing", {
+            "saved": saved,
+            "name": rec.get("name") or "",
+            "close_error": note,
+            "retry_at": (end + timedelta(seconds=CLOSE_RETRY_SECONDS)).isoformat(),
+            "retries": 0,
+        })
+    else:
+        st.pop("queues", "echo_farm_closing")
     # 「从 12:54 刷到 12:57」 on the phone's clock; no 「配置已还原」 (the App's reader acts on
     # nothing there: a failure to put things back is still said, in bold, by `note`)
     begun = _started_at(rec)
-    end = datetime.now(tz=SERVER_TZ)
     span = f"从 {user_clock(begun, end)} 刷到 {user_clock(end, end)}" if begun else f"{rec.get('started') or '?'} 开始"
     tries = int(rec.get("restarts") or 0)
     again = f"，中途角色阵亡重开了 {tries} 次" if tries else ""
@@ -869,16 +916,63 @@ def tick(cfg, now: datetime | None = None) -> str:
     return tick_result(cfg, now)[0]
 
 
+def _retry_recover_closing(cfg, rec: dict, now: datetime) -> None:
+    """后台温和重试收尾未成功的收工（按 retry_at 每 5 分钟一次，满 MAX_CLOSE_RETRIES 次报警放手）。"""
+    retry_iso = rec.get("retry_at")
+    if retry_iso:
+        try:
+            due = datetime.fromisoformat(str(retry_iso))
+            if due.tzinfo is None:
+                due = due.replace(tzinfo=SERVER_TZ)
+            if now < due:
+                return
+        except ValueError:
+            pass
+    note = stop_okww() or ""
+    _set_no_claim(False)
+    if no_claim_on():
+        note += texts.echo_farm_no_claim_left(NO_CLAIM)
+    path = _cfg_path(getattr(cfg, "okww_dir", None) or os.environ.get("ARK_OKWW_DIR"))
+    saved = rec.get("saved")
+    if path and path.is_file() and isinstance(saved, dict):
+        try:
+            atomic_write_text(path, json.dumps(saved, ensure_ascii=False, indent=1))
+            back = json.loads(path.read_text(encoding="utf-8"))
+            if any(back.get(k) != saved.get(k) for k in RESTORE_KEYS):
+                note += texts.echo_farm_boss_not_back(True)
+        except OSError:
+            note += texts.echo_farm_boss_not_back(False)
+    else:
+        note += "；**找不到配置文件，没能还原**"
+    st = _store(cfg.state_dir)
+    if not note:
+        st.pop("queues", "echo_farm_closing")
+        log.info("刷声骸：此前收工未彻底清理的状态现已全部恢复并还原配置")
+        return
+    retries = int(rec.get("retries") or 0) + 1
+    if retries >= MAX_CLOSE_RETRIES:
+        st.pop("queues", "echo_farm_closing")
+        log.debug("刷声骸：收工失败连续重试 %d 次仍未恢复，放弃继续重试（%s）", retries, note)
+        log.warning("刷声骸：收工失败后连续重试 %d 次仍未能清理恢复，已停止自动重试", retries)
+        return
+    rec["retries"] = retries
+    rec["close_error"] = note
+    rec["retry_at"] = (now + timedelta(seconds=CLOSE_RETRY_SECONDS)).isoformat()
+    st.set("queues", "echo_farm_closing", rec)
+
+
 def tick_result(cfg, now: datetime | None = None) -> "tuple[str, bool]":
     """tick(), and whether the wrap-up line says something went wrong (_finish): the
     engine pushes such a line to the group, a clean one to Server酱."""
+    now = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
+    if closing := closing_pending(cfg.state_dir):
+        _retry_recover_closing(cfg, closing, now)
     rec = current(cfg.state_dir)
     if not rec:
         return "", False
     until = deadline_of(rec)
     if until is None:
         return _finish(cfg, "结束时刻读不出来，为安全起见停掉", failed=True)
-    now = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
     target = rec.get("target_count") if type(rec.get("target_count")) is int else 0
     if target > 0:
         # By main stat: done only when the count read off the toasts reaches the target.

@@ -838,7 +838,7 @@ SSH_OPTS=(-o ConnectTimeout=15); USER_AT=Administrator@host
 APP_WIN='C:\Program Files\ArkRelay'; PKG_DEPLOY='C:\x\ark-pkg-deploy.py'; WATCH_PY='C:\x\w.py'
 PREV=41; NEW=42; VER=20261013000000; T0='2026-10-13 11:00:00'; INC='C:\x\.incoming'
 APPFILES_WHY=boom; RUNTIME_WHY=boom; MC_STATE='C:\Program Data\ark'; RUNTIME_PY_EXE='C:\x\python.exe'
-FAILED_WHY="上线后没稳住：test"; RUNTIME_TOUCHED=0; APPFILES_SWAPPED=0
+FAILED_WHY="上线后没稳住：test"; RUNTIME_TOUCHED=0; APPFILES_SWAPPED=0; BACK45_BAD="back 命令失败；"; ROLLBACK_BAD=""
 STATE=Stopped; CURRENT=42; WATCH_OUT=$(mktemp)
 ssh() { :; }
 scp() { :; }
@@ -879,19 +879,22 @@ def _part_deploy_smoke_gate():
 
 
     print("[where the smoke sits]")
-    pos = {k: SH.find(k) for k in ("# <<< deploy watch: watch\nfi\n", "# >>> smoke gate", "grep -q '^SMOKE_OK$'",
-                                   "# <<< smoke gate", 'printf \'%s\' "$NOTES_SHA" > "$NOTES_STAMP"',
+    pos = {k: SH.find(k) for k in ("# <<< deploy steps 3-5.2", "# >>> smoke gate", "grep -q '^SMOKE_OK$'",
+                                   "# <<< smoke gate", 'if [ -n "$PATCH_TROUBLE" ]; then',
+                                   'printf \'%s\' "$NOTES_SHA" > "$NOTES_STAMP"',
                                    'publish-cos.py"', 'echo "✅ 部署完成')}
     check("every anchor is there", [k for k, v in pos.items() if v < 0], [])
     order = list(pos.values())
-    check("watch, then the smoke, then the notes stamp, then COS, then 部署完成", order == sorted(order), True)
+    check("watch, then the smoke, then the patch check (it rolls back, so before the notes stamp and COS), "
+          "then the notes stamp, then COS, then 部署完成", order == sorted(order), True)
+    check("the patch check exists once (moved, not copied)", SH.count('if [ -n "$PATCH_TROUBLE" ]; then'), 1)
     check("one smoke only", SH.count("ark-smoke.py $SMOKE_ARGS"), 1)
 
     start, end = SH.find("# >>> smoke gate"), SH.find("# <<< smoke gate")
     block = SH[start:end] if 0 <= start < end else "exit 99\n"
 
 
-    def run(layout: str, smoke_out: str, *, back_holds: bool = True, appfiles: int = 0):
+    def run(smoke_out: str, *, back_holds: bool = True, appfiles: int = 0, smoke_rc: int = 0):
         """(exit code, stdout, calls) of the smoke gate block for one case."""
         with tempfile.TemporaryDirectory() as td:
             calls = Path(td) / "calls"
@@ -901,12 +904,8 @@ LOG={str(calls)!r}
 HERE={str(ROOT / "relay")!r}
 SSH_OPTS=(-o ConnectTimeout=15)
 USER_AT=Administrator@host
-LAYOUT={layout}
 CHANGED="ark_relay/core/texts.py"
-SMOKE_PY='"C:\\py\\python.exe"'; SMOKE_ARGS=""
-PY='C:\\Program Files\\ArkRelay\\runtime\\python\\python.exe'
-REMOTE_DIR='C:/ProgramData/ark-relay'
-BACKUP_DIR='C:\\ProgramData\\ark-relay-deploy-prev'
+SMOKE_PY='"C:\\py\\python.exe"'; SMOKE_ARGS="--pkg-version=42"
 WATCH_PY='C:\\Users\\Administrator\\ark-deploy-watch.py'
 PKG_DEPLOY='C:\\Users\\Administrator\\ark-pkg-deploy.py'
 APP_WIN='C:\\Program Files\\ArkRelay'
@@ -917,9 +916,7 @@ WATCH_OUT=$(mktemp)
 ssh() {{
   echo "ssh $*" >>"$LOG"
   case "$*" in
-    *ark-smoke.py*) printf '%s\\n' "$SMOKE_OUT" ;;
-    *" restore "*) echo "RESTORED 2 files" ;;
-    *" watch "*) echo "WATCH_OK" ;;
+    *ark-smoke.py*) printf '%s\\n' "$SMOKE_OUT"; return "$FAKE_SMOKE_RC" ;;
   esac
 }}
 scp() {{ echo "scp $*" >>"$LOG"; }}
@@ -928,12 +925,11 @@ pkg_py() {{
   case "$*" in *" watch "*) echo "WATCH_OK" ;; *" back "*) echo "BACK to 41" ;; esac
 }}
 pkg_restart() {{ echo "pkg_restart" >>"$LOG"; STATE=$BACK_STATE; CURRENT=$PREV; }}
-restart_service() {{ echo "restart_service" >>"$LOG"; STATE=$BACK_STATE; }}
 {block}
 echo "GATE_PASSED"
 """
             r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, encoding="utf-8", errors="replace",
-                               env={**os.environ, "SMOKE_OUT": smoke_out, "LC_ALL": "en_US.UTF-8",
+                               env={**os.environ, "SMOKE_OUT": smoke_out, "FAKE_SMOKE_RC": str(smoke_rc), "LC_ALL": "en_US.UTF-8",
                                     "BACK_STATE": "Running" if back_holds else "Stopped"})
             if r.stderr.strip():
                 print("    bash stderr:", r.stderr.strip()[-300:])
@@ -958,12 +954,12 @@ echo "GATE_PASSED"
     BAD = "SMOKE 导入 3 个模块（共 90 个），失败 1 个\nSMOKE_FAIL\n  import ark_relay.core.texts 失败：SyntaxError"
 
     print("\n[installed relay, smoke passes: on to COS, nothing put back]")
-    rc, out, calls = run("pkg", OK)
+    rc, out, calls = run(OK)
     check("the block falls through", (rc, "GATE_PASSED" in out), (0, True))
     check("no way back", [k for k in kinds(calls) if k not in ("scp", "ssh ark-smoke.py", "ssh del")], [])
 
     print("\n[installed relay, smoke fails: the previous version back, restarted, watched]")
-    rc, out, calls = run("pkg", BAD, appfiles=1)
+    rc, out, calls = run(BAD, appfiles=1)
     check("exit 7, never reaches COS", (rc, "GATE_PASSED" in out), (7, False))
     check("back to the previous folder, the swapped files back, restart, 60 s rollback watch",
           [k for k in kinds(calls) if k not in ("scp", "ssh ark-smoke.py", "ssh del")],
@@ -974,29 +970,37 @@ echo "GATE_PASSED"
     check("the reason and the way back are printed", ("SyntaxError" in out, "已自动退回上一版" in out), (True, True))
 
     print("\n[installed relay, smoke fails and the previous version does not come back up]")
-    rc, out, calls = run("pkg", BAD, back_holds=False)
+    rc, out, calls = run(BAD, back_holds=False)
     check("exit 13", (rc, "必须立刻有人处理" in out), (13, True))
     check("no appfiles-back when this deploy swapped none", "pkg_py appfiles-back" in kinds(calls), False)
 
-    print("\n[old service layout, smoke fails: the snapshot restored, restart, watched]")
-    rc, out, calls = run("legacy", BAD)
-    check("exit 7", rc, 7)
-    check("restore, restart_service, rollback watch",
-          [k for k in kinds(calls) if k not in ("scp", "ssh ark-smoke.py", "ssh del")],
-          ["ssh restore", "restart_service", "ssh watch"])
+    print("\n[the smoke gate has no old-service way back any more (ark-relay retired 10-11)]")
+    check("no snapshot restore / restart_service / layout branch in the gate",
+          [w for w in ("restore ${REMOTE_DIR", "restart_service", "LAYOUT", "SMOKE_PY=\"\\\"$PY") if w in block], [])
+    rc, out, calls = run(BAD, back_holds=True)
+    check("a failed smoke always takes the installed relay's way back", (rc, "pkg_py back" in kinds(calls)), (7, True))
+
+    print("\n[the real smoke exits 1 on SMOKE_FAIL: under set -e that used to end the deploy before the way back]")
+    rc, out, calls = run(BAD, smoke_rc=1, appfiles=1)
+    check("exit 7 with the previous version back (not a bare abort with the broken one left live)",
+          (rc, "pkg_py back" in kinds(calls), "pkg_restart" in kinds(calls), "退出码 1" in out), (7, True, True, True))
+    rc, out, calls = run(OK, smoke_rc=1)
+    check("SMOKE_OK but a non-zero exit is still a failure", (rc, "pkg_py back" in kinds(calls)), (7, True))
 
     print("\n[a smoke that answers nothing is a failure too]")
-    rc, out, calls = run("pkg", "")
+    rc, out, calls = run("")
     check("exit 7 and the way back ran", (rc, "pkg_py back" in kinds(calls)), (7, True))
 
 
 def _part_wingui_guards():
     """scripts/mac/wingui.sh (2026-11-19): no input while the echo farm runs, a launch budget
     that covers the machine's own wait, ERR is a non-zero exit, every call logged."""
-    import json
     import os
     import re
     import subprocess
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from ark_relay.core import statestore
 
     ROOT = Path(__file__).resolve().parents[2]
     MAC = ROOT / "scripts" / "mac"
@@ -1004,15 +1008,24 @@ def _part_wingui_guards():
     FAKE = tmpdir("wingui-")
     (FAKE / "bin").mkdir()
     (FAKE / "tmp").mkdir()
-    # ssh: the state read answers from state.json (none = unreachable), the result read
+    # The machine's relay Python running what wingui.sh feeds it on stdin, for real, against
+    # a real state.db in FAKE (the script's Windows path pointed there).
+    (FAKE / "bin" / "remote_py.py").write_text(
+        "import os, sys\n"
+        "src = sys.stdin.read().replace(r'C:\\ProgramData\\ark-relay\\state\\state.db',"
+        " os.path.join(os.environ['FAKE_DIR'], 'state.db'))\n"
+        "sys.argv = ['-']\n"
+        "exec(compile(src, '<remote>', 'exec'), {'__name__': '__main__'})\n", encoding="utf-8")
+    # ssh: the state read (the relay's Python on stdin) runs remote_py.py, the result read
     # from gui.txt (none = not written yet), anything else is the scheduled task.
     (FAKE / "bin" / "ssh").write_text(
         "#!/bin/sh\n"
         f"F='{FAKE}'\n"
         'case "$*" in\n'
         '  *"type C:"*ark-gui.txt*) [ -f "$F/gui.txt" ] && cat "$F/gui.txt"; exit 0 ;;\n'
-        '  *state.json*) printf "%s\\n" "ssh $*" >>"$F/calls"; [ -f "$F/state.json" ] || exit 255; cat "$F/state.json" ;;\n'
-        '  *) printf "%s\\n" "ssh $*" >>"$F/calls"; echo STARTED ;;\n'
+        '  *python.exe*) printf "%s\\n" "ssh STATE-READ $*" >>"$F/calls"; '
+        f'FAKE_DIR="$F" "{sys.executable}" "$F/bin/remote_py.py" ;;\n'
+        '  *) printf "%s\\n" "ssh $*" >>"$F/calls"; if [ -f "$F/start.txt" ]; then cat "$F/start.txt"; else echo STARTED; fi ;;\n'
         'esac\n', encoding="utf-8")
     # scp: an upload is kept as pushed-<name>, a download writes a stand-in picture.
     (FAKE / "bin" / "scp").write_text(
@@ -1030,15 +1043,27 @@ def _part_wingui_guards():
                                      "until": "2099-11-19 21:15", "started": "2099-11-19 16:13"}}}
     PY_DIR = str(Path(sys.executable).parent)
 
+    def seed_db(state: "dict | None") -> None:
+        """FAKE/state.db holding `state` ({section: {key: value}}); None: no state.db at all."""
+        for name in ("state.db", "state.db-wal", "state.db-shm"):
+            (FAKE / name).unlink(missing_ok=True)
+        statestore._LAST_GOOD.pop(str(FAKE / "state.db"), None)
+        if state is None:
+            return
+        statestore._open_conn(FAKE / "state.db", init=True).close()
+        store = statestore.StateStore(FAKE)
+        for sec, kv in state.items():
+            for k, v in kv.items():
+                store.set(sec, k, v)
+
     def run(*args: str, state: "dict | None", gui: "str | None", **extra: str):
-        for name in ("calls", "state.json", "gui.txt"):
+        for name in ("calls", "gui.txt"):
             (FAKE / name).unlink(missing_ok=True)
         for old in FAKE.glob("pushed-*"):
             old.unlink()
         for old in (FAKE / "tmp").glob("*"):
             old.unlink()
-        if state is not None:
-            (FAKE / "state.json").write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        seed_db(state)
         if gui is not None:
             (FAKE / "gui.txt").write_text(gui, encoding="utf-8")
         # The action log only where a check reads it (log=True): writing it starts python3 for the redaction, and
@@ -1064,18 +1089,22 @@ def _part_wingui_guards():
     check("says how to stop first", "echo_farm_stop" in out, True)
     check("gives the resume order with its boss and end", '"boss": 2' in out and '"until": "21:15"' in out, True)
     check("nothing pushed, no task started", ("ark-gui.ps1" in calls, "schtasks" in calls), (False, False))
+    read_line = next((ln for ln in calls.splitlines() if "STATE-READ" in ln), "")
+    check("the state is read by the relay's own Python, the command line holding exactly 2 double quotes",
+          (read_line.endswith('"C:\\Program Files\\ArkRelay\\runtime\\python\\python.exe" -X utf8 -'),
+           read_line.count('"')), (True, 2))
     for action in (("click", "960", "540"), ("launch",), ("focus",), ("scroll", "-3"), ("seq", "focus; wait 100")):
         check(f"{action[0]} refused too", run(*action, state=FARM, gui="x")[0], 7)
 
     print("\n[shot is read-only: never stopped, never reads the state]")
     code, out, calls = run("shot", state=FARM, gui="cmd=shot\nshot 1920x1080 22:00:00")
     check("shot goes through", code, 0)
-    check("shot does not read the relay state", "state.json" in calls, False)
+    check("shot does not read the relay state", "STATE-READ" in calls, False)
 
     print("\n[ARK_GUI_DURING_FARM=1 is the one way through while it farms]")
     code, out, calls = run("key", "esc", state=FARM, gui="cmd=esc\nsent esc", ARK_GUI_DURING_FARM="1")
     check("with the switch: sent", code, 0)
-    check("with the switch: the state is not read", "state.json" in calls, False)
+    check("with the switch: the state is not read", "STATE-READ" in calls, False)
 
     print("\n[state unreadable: refused, not guessed]")
     code, out, calls = run("click", "1", "2", state=None, gui="cmd=click 1 2\nclicked 1,2")
@@ -1127,23 +1156,23 @@ def _part_wingui_guards():
     print("\n[wingui with no action is a shot: let through while it farms]")
     code, out, calls = run(state=FARM, gui="cmd=shot\nshot 1920x1080")
     check("bare wingui.sh: exit 0", code, 0)
-    check("bare wingui.sh: no state read", "state.json" in calls, False)
+    check("bare wingui.sh: no state read", "STATE-READ" in calls, False)
 
-    print("\n[state shapes: no farm record, an empty one, a broken file]")
+    print("\n[state shapes: no farm record, an empty one, no state.db, a broken state.db]")
     for label, st in (("echo_farm null", {"queues": {"echo_farm": None}}), ("echo_farm {}", {"queues": {"echo_farm": {}}}),
                       ("no queues", {})):
         check(f"{label}: input goes through", run("key", "esc", state=st, gui="cmd=esc\nsent esc")[0], 0)
-    (FAKE / "state.json").unlink(missing_ok=True)
     code, out, calls = run("key", "esc", state=None, gui="cmd=esc\nsent esc")
-    check("no state file: refused", code, 7)
+    check("no state.db: refused", code, 7)
     for name in ("calls", "gui.txt"):
         (FAKE / name).unlink(missing_ok=True)
-    (FAKE / "state.json").write_text("{not json", encoding="utf-8")
+    seed_db(None)
+    (FAKE / "state.db").write_bytes(b"{not a database")
     env = {**os.environ, "PATH": f"{FAKE / 'bin'}:{PY_DIR}:{os.environ['PATH']}", "ARK_HOST": "test-host",
            "ARK_ACTION_LOG": os.devnull, "TMPDIR": str(FAKE / "tmp")}
     env.pop("ARK_GUI_DURING_FARM", None)
     r = subprocess.run(["bash", str(WINGUI), "key", "esc"], capture_output=True, env=env, timeout=60)
-    check("broken state.json: refused", r.returncode, 7)
+    check("broken state.db: refused", r.returncode, 7)
 
     print("\n[launch keeps every argument after the action, quoted or not]")
     run("launch", "wuwa", "--", "-krqlv=sd", state={"queues": {}}, gui="cmd=launch\nERR x")
@@ -1200,6 +1229,24 @@ def _part_wingui_guards():
     check("masked, not dropped", text.count("<已隐藏>") >= 5, True)
     check("the log is 0600 (it was 0644)", oct(ALOG.stat().st_mode & 0o777), "0o600")
     check("one line per call so far", len(text.splitlines()), 3)
+    rc, so, _ = drive("seq", "tap 1 2", "text 559013", "shot")
+    rc, so, _ = drive("raw", "shell", "input", "text", "771942")
+    rc, so, _ = drive("seq", "tap 5 6; text 330187; key 4")
+    rc, so, _ = drive("ARK_PHONE_PIN=246813", "pin: 135792")
+    text = ALOG.read_text(encoding="utf-8")
+    for secret in ("559013", "771942", "330187", "246813", "135792"):
+        check(f"seq / raw text step and PIN {secret} not in the log", secret in text, False)
+    check("the steps around a masked text step stay readable",
+          ("seq tap 1 2 text <已隐藏>" in text, "text <已隐藏>; key 4" in text), (True, True))
+    sys.path.insert(0, str(MAC))
+    import redact as _redact
+    check("redact.py masks numeric values under secret keys (a PIN is an int in JSON), never booleans",
+          _redact.walk({"pin": 1234, "token": 99, "PhonePin": 4321, "enabled": True, "count": 5}),
+          {"pin": _redact.MASK, "token": _redact.MASK, "PhonePin": _redact.MASK, "enabled": True, "count": 5})
+    check("pin is matched as a word: mapping / shipping / ping / typing are not secrets",
+          [_redact.is_secret_key(k) for k in ("ARK_PHONE_PIN", "pinCode", "lockPin", "mapping", "Client-Win64-Shipping",
+                                             "ping", "typing", "pinned")],
+          [True, True, True, False, False, False, False, False])
 
     print("\n[fail closed: no redact.py, or no python3, and the arguments are not written]")
     BARE = FAKE / "bare-lib"
@@ -1230,7 +1277,7 @@ def _part_wingui_guards():
     check("no python3: no argument written", ("hunter2xyz" in PLOG.read_text(encoding="utf-8"),
                                               "脱敏没跑成" in PLOG.read_text(encoding="utf-8")), (False, True))
 
-    print("\n[a copy of wingui.sh without the lib still runs]")
+    print("\n[a copy of wingui.sh without lib/host_env.sh refuses: it no longer guesses the machine]")
     ALONE = FAKE / "alone"
     ALONE.mkdir()
     (ALONE / "wingui.sh").write_text(WINGUI.read_text(encoding="utf-8"), encoding="utf-8")
@@ -1238,7 +1285,26 @@ def _part_wingui_guards():
         (FAKE / name).unlink(missing_ok=True)
     (FAKE / "gui.txt").write_text("cmd=shot\nshot", encoding="utf-8")
     r = subprocess.run(["bash", str(ALONE / "wingui.sh"), "shot"], capture_output=True, env=env, timeout=60)
-    check("no lib next to it: shot still works", r.returncode, 0)
+    check("no lib next to it: exit 1, nothing sent, says where the address lives",
+          (r.returncode, (FAKE / "calls").exists(), "唯一出处" in r.stderr.decode("utf-8", "replace")), (1, False, True))
+
+    print("\n[the old result is deleted and the task really started before any result is read]")
+    try:
+        (FAKE / "start.txt").write_text("STALE\n", encoding="utf-8")
+        code, out, calls = run("shot", state=None, gui="cmd=shot\nold shot from last time")
+        check("old ark-gui.txt / png could not be deleted: exit 3, the old result is never read",
+              (code, "删不掉" in out, "type C:" in calls, "old shot from last time" in out), (3, True, False, False))
+        (FAKE / "start.txt").write_text("", encoding="utf-8")
+        code, out, calls = run("shot", state=None, gui="cmd=shot\nold shot from last time")
+        check("schtasks create/run failed (no STARTED): exit 3, nothing read",
+              (code, "没建起来" in out, "old shot from last time" in out), (3, True, False))
+    finally:
+        (FAKE / "start.txt").unlink(missing_ok=True)
+    code, out, calls = run("shot", state=None, gui="cmd=shot\nshot")
+    start_line = next((ln for ln in calls.splitlines() if "schtasks /create" in ln), "")
+    check("the delete comes first, then a check that both files are gone, and create && run && STARTED",
+          (start_line.index("del /f /q") < start_line.index("if exist") < start_line.index("schtasks /create"),
+           "/f >nul 2>&1      && schtasks /run /tn ark-gui >nul 2>&1 && echo STARTED" in start_line), (True, True))
 
     print("\n[the entry scripts that drive the machine all log]")
     check("the shared log file exists", (MAC / "lib" / "mac-action-log.sh").is_file(), True)
@@ -1246,6 +1312,14 @@ def _part_wingui_guards():
                  "estop.sh", "okww-task.sh", "adbdo.sh", "deploy-relay.sh"):
         text = (MAC / name).read_text(encoding="utf-8")
         check(f"{name} logs its calls", "lib/mac-action-log.sh" in text and "ark_action_log" in text, True)
+    for name in ("wingui.sh", "okww-task.sh"):
+        text = (MAC / name).read_text(encoding="utf-8")
+        check(f"{name} takes the machine's address only from lib/host_env.sh (no bare ARK_HOST:? left)",
+              ('. "$ARK_HOST_ENV_LIB"' in text, 'HOST="$ARK_GAME_HOST"' in text, "ARK_HOST:?" in text), (True, True, False))
+    okww = (MAC / "okww-task.sh").read_text(encoding="utf-8")
+    check("okww-task.sh: STARTED only after schtasks /create && /run both succeed, and it is checked",
+          (bool(__import__("re").search(r"/it /f >nul 2>&1\s*\\\s*&& schtasks /run /tn ark-okww >nul 2>&1 && echo STARTED", okww)),
+           "*STARTED*) ;;" in okww), (True, True))
 
 
 if __name__ == "__main__":

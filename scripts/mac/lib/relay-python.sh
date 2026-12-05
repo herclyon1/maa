@@ -48,18 +48,38 @@ venv="${RELAY_VENV:-$(dirname "$common")/.venv-relaytest}"
 # numpy 仅供 relay/tests 图像测试夹具使用，非游戏机中继运行依赖
 want="$(grep -vE '^\s*(#|$)' "$here/relay/requirements.txt" | grep -v 'sys_platform == "win32"' | sort | tr '\n' ' ')numpy|Python ${BASE_VER}"
 
-if [ ! -x "$venv/bin/python" ] || [ "$(cat "$venv/.want" 2>/dev/null)" != "$want" ]; then
+if [ ! -x "$venv/bin/python" ] || [ "$(cat "$venv/.want" 2>/dev/null || true)" != "$want" ]; then
   command -v uv >/dev/null || { echo "relay-python: 缺少 uv（brew install uv）" >&2; exit 3; }
-  lock="$venv.lock"
-  # 多 worktree 同时跑 lint 时用目录锁串行重建虚拟环境
-  while ! mkdir "$lock" 2>/dev/null; do sleep 1; done
-  trap 'rmdir "$lock" 2>/dev/null || true' EXIT
-  if [ ! -x "$venv/bin/python" ] || [ "$(cat "$venv/.want" 2>/dev/null)" != "$want" ]; then
-    uv venv -q --clear --python "$RELAY_BASE_PY" "$venv" >&2
-    grep -vE '^\s*(#|$)' "$here/relay/requirements.txt" | grep -v 'sys_platform == "win32"' \
-      | uv pip install -q --python "$venv/bin/python" -r /dev/stdin numpy >&2
-    printf '%s' "$want" > "$venv/.want"
-  fi
+  # 多 worktree 同时跑 lint 时串行重建虚拟环境。锁是内核的 flock：持锁的进程不管怎么死（包括 kill -9），
+  # 锁都随它的文件描述符一起放掉。原来是 mkdir 目录锁 + while sleep 1 死等：重建被杀掉一次，
+  # 目录锁就永远留着，之后所有 lint / 部署都在这里无限卡住。等锁有上限，到点大声失败。
+  # 锁文件和原来的目录锁不同名（$venv.lock 若是残留目录，open 不了它）。
+  "$RELAY_BASE_PY" - "$venv.flock" "${RELAY_VENV_LOCK_WAIT_S:-900}" bash -c '
+    set -euo pipefail
+    venv="$1"; base_py="$2"; here="$3"; want="$4"
+    if [ ! -x "$venv/bin/python" ] || [ "$(cat "$venv/.want" 2>/dev/null || true)" != "$want" ]; then
+      uv venv -q --clear --python "$base_py" "$venv" >&2
+      grep -vE "^\s*(#|$)" "$here/relay/requirements.txt" | grep -v "sys_platform == \"win32\"" \
+        | uv pip install -q --python "$venv/bin/python" -r /dev/stdin numpy >&2
+      printf "%s" "$want" > "$venv/.want"
+    fi' _ "$venv" "$RELAY_BASE_PY" "$here" "$want" <<'PY'
+import fcntl, os, signal, subprocess, sys
+path, wait_s, cmd = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
+fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+
+
+def _late(*_):
+    sys.stderr.write(f"relay-python: 等了 {wait_s} 秒还拿不到 {path}（别的进程正在重建虚拟环境、迟迟不完），不再等\n")
+    os._exit(5)
+
+
+signal.signal(signal.SIGALRM, _late)
+signal.alarm(wait_s)
+fcntl.flock(fd, fcntl.LOCK_EX)
+signal.alarm(0)
+# 锁的描述符传给重建进程：只杀掉这个 Python 时，正在跑的 uv 仍攥着锁，别人不会同时重建同一个目录
+sys.exit(subprocess.run(cmd, stdin=subprocess.DEVNULL, pass_fds=(fd,)).returncode)
+PY
 fi
 
 # 二次核验：确保虚拟环境实际运行版本 == 本机最新版（防悬空旧软链）

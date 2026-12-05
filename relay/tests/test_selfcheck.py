@@ -140,7 +140,7 @@ def _part_mc_system_fixes():
     clock = [1000.0]
     sent = []
     dog = wd.Watchdog(types.SimpleNamespace(send=lambda t, b="", **k: sent.append(t) or []), debug,
-                      clock=lambda: clock[0], snapshot=lambda: {"tasks": [{"task_info": [{"name": "MaaEnd", "status": "运行"}]}]},
+                      clock=lambda: clock[0], snapshot=lambda: {"tasks": [{"task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "MaaEnd", "status": "运行"}}}}}}]},
                       processes=lambda: [("MaaEnd.exe", 30000)], kill=lambda pid, image: (True, ""),
                       plugin_paths=lambda: {}, active=True)
     h = Lines()
@@ -167,7 +167,6 @@ def _part_selfcheck_main():
 once; the daily report gets the two relay lines a person used to run by hand.
     """
     import copy
-    import json
     import tempfile
     import types
 
@@ -177,15 +176,21 @@ once; the daily report gets the two relay lines a person used to run by hand.
     from ark_relay.core.notify import route_of
     from ark_relay.features import commands
 
-    _CFG = json.loads((fx_dir(Path(__file__), "fixtures") / "automas-config-2026-10-11" / "config"
-                       / "ScriptConfig.json").read_text(encoding="utf-8"))
-    MACHINE_SCRIPTS = {sid: {"Info": dict(sc["Info"])} for sid, sc in _CFG.items() if sid != "instances"}
-    for _sc in MACHINE_SCRIPTS.values():
-        if _sc["Info"]["Name"] == "MAA":
-            _sc["Run"] = {"IfCheckGameUpdate": True, "IfAutoInstallGameApk": True, "HardTimeLimit": 120}
-        if _sc["Info"]["Name"] == "OK-WW":
-            _sc["Game"] = {"Enabled": True, "Type": "Client", "Path": "D:\\Wuthering Waves\\launcher.exe",
-                           "IfAutoUpdate": True}
+    MACHINE_SCRIPTS = {
+        "754d129e-d587-435b-b75f-a0b91aac7020": {
+            "Info": {"Name": "MAA", "Path": "D:\\ark\\maa"},
+            "Run": {"IfCheckGameUpdate": True, "IfAutoInstallGameApk": True, "HardTimeLimit": 120},
+        },
+        "59da8762-8fa7-4260-8aee-10f9ca00097a": {
+            "Info": {"Name": "MaaEnd", "Path": "D:\\ark\\maaend"},
+            "Update": {"TakeoverEnabled": True, "Channel": "beta"},
+        },
+        "c5e96ddc-aae9-4a73-b6fe-1312a417382d": {
+            "Info": {"Name": "OK-WW", "RootPath": "D:\\ark\\okww"},
+            "Game": {"Enabled": True, "Type": "Client", "Path": "D:\\Wuthering Waves\\launcher.exe",
+                     "IfAutoUpdate": True},
+        },
+    }
     mas_scripts = {"data": MACHINE_SCRIPTS}
 
     def _fake_mas(path, body=None, timeout=20):
@@ -346,9 +351,9 @@ once; the daily report gets the two relay lines a person used to run by hand.
         crosses = [r for r in rec.records if "✗" in r.getMessage()]
         check("✗ 行有 3 条", len(crosses), 3)
         check("✗ 行都标了「已进群」，不再单独推", all(getattr(r, errwatch.PUSHED, False) for r in crosses))
-        check("判不了那项记成 ？、不是警告",
+        check("判不了那项记成 ？、按警告记录",
               [(r.levelno, "？" in r.getMessage()) for r in rec.records if "后台程序在跑" in r.getMessage()],
-              [(logging.INFO, True)])
+              [(logging.WARNING, True)])
         n2 = _Notifier()
         n2.send = lambda *a, **k: ["企业微信机器人：超时"]
         rec.records.clear()

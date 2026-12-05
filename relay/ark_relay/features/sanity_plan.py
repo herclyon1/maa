@@ -30,11 +30,11 @@ from __future__ import annotations
 
 import json
 import logging
-import shutil
 from datetime import datetime
 from pathlib import Path
 
-from ark_relay.core.config import SERVER_TZ, atomic_write_text, master_config_dir, read_json_loud
+from ark_relay.core.config import (atomic_write_bytes, atomic_write_text, backup_file,
+                                     master_config_dir, read_json_loud)
 
 log = logging.getLogger("ark.sanity_plan")
 
@@ -351,44 +351,29 @@ def _write_options(ov: dict, want_task: str, tab: str, line: str,
     return None
 
 
-def _unlink_quietly(path: Path) -> None:
-    try:
-        path.unlink(missing_ok=True)
-    except OSError:
-        pass
-
-
 def _commit_master(f: Path, original: str, data: dict) -> "tuple[Path | None, str]":
-    """Back up `f` and atomically write `data`. Returns `(backup, "")` or `(None, error)`."""
-    stamp = datetime.now(tz=SERVER_TZ)
-    backup = f.with_suffix(f".json.bak-{stamp:%Y%m%d-%H%M%S}")
-    had_backup = False
+    """Back up `f` (config.backup_file) and atomically write `data`.
+    Returns `(backup, "")` or `(None, error)`."""
     try:
-        had_backup = backup.exists()
-        shutil.copy2(f, backup)
+        backup = backup_file(f, "sanity")
     except OSError as exc:
-        if not had_backup:
-            _unlink_quietly(backup)
         return None, f"备份母本失败，原文件未改动: {exc}"
     try:
         atomic_write_text(f, json.dumps(data, ensure_ascii=False, indent=2))
     except OSError as exc:
-        # atomic_write_text writes a temp file and calls os.replace, so when it
-        # fails (e.g. PermissionError on a locked file) the original is usually
-        # untouched. Do not blindly overwrite a locked file; only roll back if
-        # needed, and guard rollback itself so a phone command batch never aborts.
+        # atomic_write_text replaces the file only at its last step, so a failure
+        # (e.g. PermissionError on a locked file) normally leaves it as it was;
+        # the backup is written back only when it does not.
         try:
             intact = f.read_text(encoding="utf-8") == original
         except OSError:
             intact = False
         if intact:
-            if not had_backup:
-                _unlink_quietly(backup)
             return None, f"写入失败，原文件未改动: {exc}"
         try:
-            shutil.copy2(backup, f)
+            atomic_write_bytes(f, backup.read_bytes())
         except OSError as rb_exc:
-            return None, f"写入失败，未能回滚（备份在 {backup.name}）: {exc}；回滚失败: {rb_exc}"
+            return None, f"写入失败，未能回滚（备份在 {backup}）: {exc}；回滚失败: {rb_exc}"
         return None, f"写入失败，已回滚: {exc}"
     return backup, ""
 
@@ -451,8 +436,6 @@ def set_plan(automas_dir: "Path | None", tab: str, line: str = "",
     backup, err = _commit_master(f, original, data)
     if backup is None:
         return False, err
-    from ark_relay.core import mastercfg as _mc  # noqa: PLC0415
-    _mc._note_sanity_switch_intent(data)
     log.info("理智方案改动: %s", "；".join(changes))
     return True, (f"{before_label or '(未知)'}\n改成 {read(automas_dir).get('label', '?')}"
                   f"\n（备份 {backup.name}）")

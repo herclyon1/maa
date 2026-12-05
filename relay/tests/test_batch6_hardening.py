@@ -1,5 +1,5 @@
 """Batch 6 hardening (DISPATCH-B6-20261129-0229): D-47 boot watchdog wording and shift times,
-D-48 queue backend timeouts and .bak-* cap, D-49 official-news poll throttle across restarts and
+D-48 queue backend timeouts and the backup cap, D-49 official-news poll throttle across restarts and
 fetch retries, D-50 trigger taskId binding / app.log rotation / concurrent tasks, and the single
 game-PC address source scripts/mac/lib/host_env.{sh,py}.
 """
@@ -27,7 +27,7 @@ MAC = REPO / "scripts" / "mac"
 sys.path.insert(0, str(ROOT))
 
 # The nine scripts wired to host_env (dispatch section 二.2).
-_HOST_ENV_SH = ("adbdo.sh", "stream-ins.sh", "estop.sh", "evidence.sh", "winps.sh")
+_HOST_ENV_SH = ("adbdo.sh", "stream-ins.sh", "estop.sh", "evidence.sh", "winps.sh", "winrun.sh", "watch-run.sh")
 _HOST_ENV_PY = ("techlog.py", "mas-api.py", "publish-cos.py", "lib/healthcheck.py")
 
 
@@ -119,10 +119,17 @@ def _part_d48_queue_timeouts():
     def automas_dir():
         d = tmpdir("b6-q-")
         (d / "config").mkdir()
-        (d / "config" / "QueueConfig.json").write_text(json.dumps({
-            "instances": [{"uid": "q1"}],
-            "q1": {"Info": {"Name": "早班", "TimeEnabled": True}},
-        }, ensure_ascii=False), encoding="utf-8")
+        (d / "config" / "queues.yaml").write_text(
+            "order:\n"
+            "  - uid: q1\n"
+            "    type: QueueConfig\n"
+            "data:\n"
+            "  q1:\n"
+            "    Info:\n"
+            "      Name: 早班\n"
+            "      TimeEnabled: true\n",
+            encoding="utf-8",
+        )
         return d
 
     class Backend:
@@ -184,9 +191,10 @@ def _part_d48_queue_timeouts():
                 check(f"{step} 慢({vname})：回执过 texts.plain() 人话门禁", texts.plain(msg), [])
                 check(f"{step} 慢({vname})：原始异常写进内部日志",
                       any(type(exc).__name__ in ln for ln in captured_logs), True)
-                on_disk = json.loads((d / "config" / "QueueConfig.json").read_text(encoding="utf-8"))
+                from ark_relay.core import mastercfg
+                on_disk = mastercfg.read(d / "config" / "queues.yaml")
                 check(f"{step} 慢({vname})：文件不动（后端开着时改文件会被盖回去）",
-                      on_disk["q1"]["Info"]["TimeEnabled"], True)
+                      on_disk["data"]["q1"]["Info"]["TimeEnabled"], True)
 
         print("\n[非超时错误（连接被拒 / URLError / OSError / HTTP 500）全部过 texts.plain()]")
         non_timeout_errs = (
@@ -241,8 +249,10 @@ def _part_d48_queue_timeouts():
 
 
 def _part_d48_backup_cap():
-    """A file edit keeps at most BACKUP_KEEP `<stem>.bak-YYYYMMDD-HHMMSS<suffix>` backups, newest
-    kept, nothing else in the folder touched; a failed write prunes nothing."""
+    """A queue edit backs queues.yaml up into <state>/backups/queues.yaml/, never next
+    to it in AUTO-MAS's config folder, and keeps the newest config.BACKUP_KEEP; a failed write
+    leaves the file as it was."""
+    from ark_relay.core import config, texts
     from ark_relay.features import commands, queues
 
     def down(path, body=None, timeout=20):
@@ -251,55 +261,56 @@ def _part_d48_backup_cap():
     d = tmpdir("b6-bak-")
     cfg = d / "config"
     cfg.mkdir()
-    qc = cfg / "QueueConfig.json"
-    qc.write_text(json.dumps({"instances": [{"uid": "q1"}],
-                              "q1": {"Info": {"Name": "早班", "TimeEnabled": True}}},
-                             ensure_ascii=False), encoding="utf-8")
-    old_names = [f"QueueConfig.bak-202611{day:02d}-120000.json" for day in range(1, 15)]
-    for n in old_names:
-        (cfg / n).write_text("{}", encoding="utf-8")
-    others = ["QueueConfig.bak-orphans-20261101.json", "ScriptConfig.bak-20261101-120000.json",
-              "QueueConfig.bak-2026110-12000.json", "notes.txt"]
+    qc = cfg / "queues.yaml"
+    qc.write_text(
+        "order:\n"
+        "  - uid: q1\n"
+        "    type: QueueConfig\n"
+        "data:\n"
+        "  q1:\n"
+        "    Info:\n"
+        "      Name: 早班\n"
+        "      TimeEnabled: true\n",
+        encoding="utf-8",
+    )
+    others = ["QueueConfig.bak-20261101-120000.json", "notes.txt"]     # not ours to touch
     for n in others:
         (cfg / n).write_text("x", encoding="utf-8")
-    (cfg / "QueueConfig.bak-20261131-235959.json").mkdir()      # a folder with the name: left alone
-    pat = re.compile(r"^QueueConfig\.bak-\d{8}-\d{6}\.json$")
+    bdir = d / "state" / "backups" / "queues.yaml"
 
-    real = commands._mas
+    real, old_env = commands._mas, os.environ.get("ARK_STATE_DIR")
+    os.environ["ARK_STATE_DIR"] = str(d / "state")
     try:
         commands._mas = down
-        ok, msg = queues.apply(d, "早班", enabled=False)
-        check("后端不在：改文件成功", ok, True)
-        kept = sorted(p.name for p in cfg.iterdir() if pat.match(p.name) and p.is_file())
-        check(f"同名备份只留 {queues.BACKUP_KEEP} 份", len(kept), queues.BACKUP_KEEP)
+        for i in range(config.BACKUP_KEEP + 3):
+            ok, msg = queues.apply(d, "早班", enabled=bool(i % 2))
+            require(f"后端不在：第 {i + 1} 次改文件成功", ok, msg)
+        kept = sorted(p.name for p in bdir.iterdir())
+        check("AUTO-MAS 的 config 文件夹里一份备份都没多", sorted(p.name for p in cfg.iterdir()),
+              sorted(["queues.yaml", *others]))
+        check(f"状态目录里只留 {config.BACKUP_KEEP} 份", len(kept), config.BACKUP_KEEP)
         new = re.search(r"备份 (\S+?)）", msg)
-        check("刚留的这份在保留之列", bool(new) and new.group(1) in kept, True)
-        check("留下的是最新的那几份", kept[:-1], sorted(old_names)[-(queues.BACKUP_KEEP - 1):])
-        check("别的文件一个不碰", sorted(n for n in others if (cfg / n).exists()), sorted(others))
-        check("同名的文件夹不碰", (cfg / "QueueConfig.bak-20261131-235959.json").is_dir(), True)
+        check("刚留的这份是保留的最新一份", bool(new) and new.group(1) == kept[-1], True)
 
-        print("\n[写失败要回滚时一份备份都不清]")
-        before = sorted(p.name for p in cfg.iterdir() if pat.match(p.name) and p.is_file())
+        print("\n[写失败：原文件没动，说清楚]")
+        before = qc.read_bytes()
         real_write = queues.atomic_write_text
 
         def broken(path, text):
             raise OSError("disk full")
         queues.atomic_write_text = broken
         try:
-            time.sleep(1.05)        # a new second, so the backup gets a new name
-            ok, msg = queues.apply(d, "早班", enabled=True)
+            ok, msg = queues.apply(d, "早班", enabled=False)
         finally:
             queues.atomic_write_text = real_write
-        after = sorted(p.name for p in cfg.iterdir() if pat.match(p.name) and p.is_file())
-        from ark_relay.core import texts
-        check("写失败：报回滚且过人话门禁", (ok, "已回滚" in msg, texts.plain(msg)), (False, True, []))
-        check("写失败：旧备份一份不少（多了这次的）", set(before) <= set(after) and len(after) == len(before) + 1, True)
-
-        print("\n[_prune_backups 边界]")
-        check("keep 小于 1 也至少留 1 份", len(queues._prune_backups(qc, keep=0)) == len(after) - 1, True)
-        check("目录列不出来：什么都不删", queues._prune_backups(d / "nope" / "QueueConfig.json"), [])
+        check("写失败：报原文件没动且过人话门禁", (ok, "原文件没动" in msg, texts.plain(msg)), (False, True, []))
+        check("写失败：文件一个字节没变", qc.read_bytes(), before)
     finally:
         commands._mas = real
+        if old_env is None:
+            os.environ.pop("ARK_STATE_DIR", None)
+        else:
+            os.environ["ARK_STATE_DIR"] = old_env
 
 
 # ── D-49 ───────────────────────────────────────────────────────────
@@ -662,7 +673,7 @@ def _part_d50_binding():
     check("坏条目不影响判定", trigger.hand_started_task(relay_t, s4, tasks), False)
     trigger.note_dispatch(s4, "y", now=at(10, 5))
     kept = json.loads((s4 / trigger.DISPATCH_FILE).read_text(encoding="utf-8"))
-    check("非对象的坏条目被清掉，新记录追加", [k.get("what") for k in kept], [None, "x", "y"])
+    check("非对象和坏时间的坏条目被清掉，新记录追加", [k.get("what") for k in kept], ["x", "y"])
 
 
 # ── host_env ───────────────────────────────────────────────────────
@@ -720,12 +731,8 @@ def _part_host_env_values():
     check("sh 载入后不改调用方的 ARK_HOST/ARK_MAS_PORT", "export" in re.sub(r"#.*", "", sh), False)
 
 
-def _code_literals(text: str, needle: str, *, skip_fallback_class: bool = False) -> list[str]:
-    """Code constants (not docstrings) holding `needle`, as "line:value".
-
-    When `skip_fallback_class=True`, literals inside `except ImportError:` fallback `class _host_env:`
-    are allowed (checked separately to equal host_env defaults).
-    """
+def _code_literals(text: str, needle: str) -> list[str]:
+    """Code constants (not docstrings) holding `needle`, as "line:value"."""
     import ast
     tree = ast.parse(text)
     skip: set[int] = set()
@@ -734,37 +741,44 @@ def _code_literals(text: str, needle: str, *, skip_fallback_class: bool = False)
             first = node.body[0]
             if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant):
                 skip.add(id(first.value))
-        if skip_fallback_class and isinstance(node, ast.ClassDef) and node.name == "_host_env":
-            for sub in ast.walk(node):
-                if isinstance(sub, ast.Constant):
-                    skip.add(id(sub))
     return [f"{n.lineno}:{n.value!r}" for n in ast.walk(tree)
             if isinstance(n, ast.Constant) and id(n) not in skip and needle in str(n.value)]
 
 
 def _part_host_env_wiring():
-    """The nine scripts take the address from host_env; a fallback literal (for a copy without lib/)
-    must equal host_env's default, and nothing else hard-codes the address."""
+    """The game machine's address is written only in lib/host_env.sh / host_env.py. Every script takes it
+    from there; a copy without lib/ stops with a loud error instead of falling back to an address of its own."""
     he = _load("host_env_b6w", MAC / "lib" / "host_env.py")
     ip = re.escape(he.DEFAULT_GAME_HOST)
-    for name in _HOST_ENV_SH:
+    print("[整仓只有 host_env.sh / host_env.py 写着游戏机地址]")
+    owners = {MAC / "lib" / "host_env.sh", MAC / "lib" / "host_env.py"}
+    where = []
+    for top in (REPO / "scripts", REPO / "packaging", REPO / "relay" / "ark_relay"):
+        for f in sorted(top.rglob("*")):
+            if f.is_file() and f.suffix in (".sh", ".py", ".ps1", ".cmd", ".bat", ".json", ".mjs") and f not in owners \
+                    and "__pycache__" not in f.parts and re.search(ip, f.read_text(encoding="utf-8", errors="replace")):
+                where.append(str(f.relative_to(REPO)))
+    for f in sorted(REPO.glob("relay/*.py")):
+        if re.search(ip, f.read_text(encoding="utf-8", errors="replace")):
+            where.append(str(f.relative_to(REPO)))
+    check("scripts/ packaging/ relay 代码里再没有第二处写着游戏机地址（注释也算）", where, [])
+    for name in (*_HOST_ENV_SH, "deploy-relay.sh"):
         text = (MAC / name).read_text(encoding="utf-8")
         code = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
-        check(f"{name} 载入 lib/host_env.sh", "lib/host_env.sh" in code and "ARK_GAME_HOST" in code, True)
-        bare = re.findall(ip, code)
-        fallback = re.findall(r"\$\{ARK_GAME_HOST:-\$\{ARK_HOST:-" + ip + r"\}\}", code)
-        check(f"{name} 里的地址只出现在找不到库时的回落写法里", len(bare), len(fallback))
-        check(f"{name} 至少有一处用 host_env 的地址", len(fallback) >= 1, True)
-        check(f"{name} 不再写死 :36163 端口", re.search(r":36163\b", code) is None, True)
+        check(f"{name} 载入 lib/host_env.sh 并用 $ARK_GAME_HOST",
+              "host_env.sh" in code and '"$ARK_GAME_HOST"' in code, True)
+        check(f"{name} 找不到 host_env.sh 就报错退出（不回落任何地址）",
+              bool(re.search(r'if \[ ! -f "\$(ARK_HOST_ENV_LIB|HOST_ENV)" \]; then\n[^\n]*HOST_ENV[^\n]*唯一出处[^\n]*>&2\n\s*exit 1\n', code)),
+              True)
+        check(f"{name} 没有 ${{ARK_HOST:-…}} 式的兜底地址", re.search(r"\$\{ARK_(GAME_)?HOST:-[0-9]", code), None)
+        check(f"{name} 不再写死 :36163 端口", re.search(r":36163\b|ARK_GAME_MAS_PORT:-", code), None)
     for name in _HOST_ENV_PY:
         text = (MAC / name).read_text(encoding="utf-8")
-        is_lib = name.startswith("lib/")
         check(f"{name} 用 host_env",
               re.search(r"^\s*(?:import host_env|from host_env import)", text, re.M) is not None, True)
-        check(f"{name} 除回退类外不再写死地址",
-              _code_literals(text, he.DEFAULT_GAME_HOST, skip_fallback_class=not is_lib), [])
-        check(f"{name} 除回退类外不再写死 36163",
-              _code_literals(text, "36163", skip_fallback_class=not is_lib), [])
+        check(f"{name} 没有自带地址的回退类", "class _host_env" in text, False)
+        check(f"{name} 不再写死地址", _code_literals(text, he.DEFAULT_GAME_HOST), [])
+        check(f"{name} 不再写死 36163", _code_literals(text, "36163"), [])
     hc = (MAC / "lib" / "healthcheck.py").read_text(encoding="utf-8")
     shipped = set(re.findall(r"^(?:from|import) +([a-z_][a-z0-9_]*)", hc, re.M))
     check("winrun.sh --py 会把 host_env.py 随 healthcheck.py 一起送上机（顶格 import）", "host_env" in shipped, True)
@@ -806,51 +820,47 @@ def _part_host_env_wiring():
         check(f"stream-ins.sh（ARK_HOST={host!r}）串流到 {want}",
               (r.returncode, f"moonlight stream {want} Desktop" in log.read_text()), (0, True))
 
-    print("\n[单独拷走、旁边没有 lib/ 的 5 个脚本全部照样能跑（且断电硬锁绝不放水）]")
+    print("\n[单独拷走、旁边没有 lib/ 的脚本：大声报错退出，一个包都不发]")
     alone = tmpdir("b6-alone-")
-    for script in ("adbdo.sh", "estop.sh", "mas-api.py", "techlog.py", "publish-cos.py"):
+    for script in ("adbdo.sh", "estop.sh", "stream-ins.sh", "mas-api.py", "techlog.py", "publish-cos.py"):
         dst = alone / script
         dst.write_text((MAC / script).read_text(encoding="utf-8"), encoding="utf-8")
         dst.chmod(dst.stat().st_mode | stat.S_IXUSR)
     env = {k: v for k, v in base_env.items() if k not in ("ARK_HOST", "ARK_GAME_HOST", "ARK_MAS_PORT", "TECHLOG_PROBE")}
-    log.write_text("", encoding="utf-8")
-    r = subprocess.run(["bash", str(alone / "adbdo.sh"), "focus"], capture_output=True, text=True, env=env, timeout=30)
-    check("无 lib/ 的 adbdo.sh 连默认地址", (r.returncode, f"Administrator@{he.DEFAULT_GAME_HOST}" in log.read_text()),
-          (0, True))
-    log.write_text("", encoding="utf-8")
-    r = subprocess.run(["bash", str(alone / "estop.sh"), "--list"], capture_output=True, text=True, env=env, timeout=30)
-    check("无 lib/ 的 estop.sh --list 连默认地址",
-          (r.returncode, f"Administrator@{he.DEFAULT_GAME_HOST}" in log.read_text()), (0, True))
+    for script, args in (("adbdo.sh", ["focus"]), ("estop.sh", ["--list"]), ("stream-ins.sh", [])):
+        log.write_text("", encoding="utf-8")
+        r = subprocess.run(["bash", str(alone / script), *args], capture_output=True, text=True, env=env, timeout=30)
+        check(f"无 lib/ 的 {script} 退出码 1、说清缺 host_env.sh、没连任何地址",
+              (r.returncode, "host_env.sh" in r.stderr and "唯一出处" in r.stderr, log.read_text()), (1, True, ""))
     est = (MAC / "estop.sh").read_text(encoding="utf-8")
-    check("estop.sh 的 AUTO-MAS 端口认 host_env", 'API="http://${HOST}:${ARK_GAME_MAS_PORT:-36163}"' in est, True)
+    check("estop.sh 的 AUTO-MAS 端口只认 host_env", 'API="http://${HOST}:${ARK_GAME_MAS_PORT}"' in est, True)
     for py_name in ("mas-api.py", "techlog.py", "publish-cos.py"):
         r = subprocess.run([sys.executable, "-B", str(alone / py_name), "--help"],
                            capture_output=True, text=True, env=env, timeout=15)
-        check(f"无 lib/ 的 {py_name} --help 返回 0", r.returncode, 0)
-    # 独立进程（彻底隔离 sys.path，不含仓库 lib/）核对 host+port 回退解析与 08:40 断电硬锁
+        check(f"无 lib/ 的 {py_name} --help 退出码 1、说清缺 host_env.py",
+              (r.returncode, "lib/host_env.py" in r.stderr and "唯一出处" in r.stderr), (1, True))
+    # 独立进程（彻底隔离 sys.path，不含仓库 lib/）导入：同样报错，不给出任何地址
     probe_code = (
         "import importlib.util, sys; p = sys.argv[1]; "
         "spec = importlib.util.spec_from_file_location('sa', p); "
         "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
         "print(getattr(m, 'BASE', getattr(m, 'PROBE', getattr(m, 'DEFAULT_GAME_HOST', ''))))"
     )
-    for py_name, extra_env, want in (
-        ("mas-api.py", {}, f"http://{he.DEFAULT_GAME_HOST}:{he.DEFAULT_MAS_PORT}"),
-        ("mas-api.py", {"ARK_HOST": " 10.9.8.7 ", "ARK_MAS_PORT": " 36164\n"}, "http://10.9.8.7:36164"),
-        ("mas-api.py", {"ARK_HOST": "   ", "ARK_MAS_PORT": "bad"}, f"http://{he.DEFAULT_GAME_HOST}:{he.DEFAULT_MAS_PORT}"),
-        ("techlog.py", {}, f"{he.DEFAULT_GAME_HOST}:22"),
-        ("techlog.py", {"ARK_HOST": " 10.9.8.7\n"}, "10.9.8.7:22"),
-        ("publish-cos.py", {}, he.DEFAULT_GAME_HOST),
-    ):
+    for py_name in ("mas-api.py", "techlog.py", "publish-cos.py"):
         r = subprocess.run([sys.executable, "-B", "-I", "-c", probe_code, str(alone / py_name)],
-                           capture_output=True, text=True, env={**env, **extra_env}, timeout=15)
-        check(f"无 lib/ 独立导入 {py_name} ({extra_env or 'default'})",
-              (r.returncode, r.stdout.strip()), (0, want))
+                           capture_output=True, text=True, env=env, timeout=15)
+        check(f"无 lib/ 独立导入 {py_name}：退出码 1、不打印任何地址",
+              (r.returncode, r.stdout.strip(), "lib/host_env.py" in r.stderr), (1, "", True))
     pc_env = {**env, "ARK_CLOCK_OVERRIDE": "2026-11-28T08:40:00+08:00"}
     for py_name, args in (("mas-api.py", ["paths"]), ("techlog.py", ["red"])):
         r = subprocess.run([sys.executable, "-B", "-I", str(alone / py_name), *args],
                            capture_output=True, text=True, env=pc_env, timeout=15)
-        check(f"无 lib/ 的 {py_name} 在 08:40 仍被断电硬锁拦截 (RC=78)", r.returncode, 78)
+        check(f"无 lib/ 的 {py_name} 在 08:40 照样先停在缺 host_env.py（什么都不发）",
+              (r.returncode, "lib/host_env.py" in r.stderr), (1, True))
+    for py_name, args in (("mas-api.py", ["paths"]), ("techlog.py", ["red"])):
+        r = subprocess.run([sys.executable, "-B", "-I", str(MAC / py_name), *args],
+                           capture_output=True, text=True, env=pc_env, timeout=15)
+        check(f"仓库里的 {py_name} 在 08:40 被断电硬锁拦截 (RC=78)", r.returncode, 78)
 
 
 if __name__ == "__main__":

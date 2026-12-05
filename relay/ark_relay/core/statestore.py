@@ -66,15 +66,18 @@ class RelayLogHandler(logging.handlers.RotatingFileHandler):
 
     def handle(self, record):
         rv = super().handle(record)
-        if self._pending is not None and not self._reporting:
+        # Check-and-claim under the lock: two threads finishing a record at once must not
+        # both log the same pending line, nor one log it while the other is mid-report.
+        with self._pending_lock:
+            if self._reporting or self._pending is None:
+                return rv
+            pending, self._pending = self._pending, None
+            self._reporting = True
+        try:
+            _log_logfile.log(*pending)
+        finally:
             with self._pending_lock:
-                pending, self._pending = self._pending, None
-            if pending is not None:
-                self._reporting = True
-                try:
-                    _log_logfile.log(*pending)
-                finally:
-                    self._reporting = False
+                self._reporting = False
         return rv
 
     def shouldRollover(self, record) -> bool:  # noqa: N802 - logging's name
@@ -129,12 +132,14 @@ class RelayLogHandler(logging.handlers.RotatingFileHandler):
             # docstring): the group hears it once per streak, not every retry.
             if not self._failing:
                 self._failing = True
-                self._pending = (logging.WARNING,
-                                 f"relay.log 轮转没成（{exc}），接着写在原文件里，"
-                                 f"{RETRY_SECONDS / 60:.0f} 分钟后再试；一直不成的话它会一直变大")
+                pending = (logging.WARNING,
+                           f"relay.log 轮转没成（{exc}），接着写在原文件里，"
+                           f"{RETRY_SECONDS / 60:.0f} 分钟后再试；一直不成的话它会一直变大")
             else:
-                self._pending = (logging.INFO, f"relay.log 轮转还是没成（{exc}），"
-                                               f"{RETRY_SECONDS / 60:.0f} 分钟后再试")
+                pending = (logging.INFO, f"relay.log 轮转还是没成（{exc}），"
+                                         f"{RETRY_SECONDS / 60:.0f} 分钟后再试")
+            with self._pending_lock:
+                self._pending = pending
         else:
             self._retry_at = 0.0
             self._failing = False
@@ -146,7 +151,9 @@ def tail_bytes(path, nbytes: int) -> "tuple[bytes, bool]":
 
     Returns (data, cut): `cut` is True when older bytes exist before `data`, so
     its first line may be partial. Raises OSError when the current file cannot
-    be read, as open() would; a missing or unreadable `<path>.1` is no older part.
+    be read, as open() would. A missing `<path>.1` is no older part; one that is
+    there but cannot be read raises too (the caller says the log is unreadable,
+    not a tail that silently lost the rotated half).
     """
     p = Path(path)
     with p.open("rb") as fh:
@@ -165,7 +172,7 @@ def tail_bytes(path, nbytes: int) -> "tuple[bytes, bool]":
             ostart = max(0, osize - need)
             fh.seek(ostart)
             older = fh.read()
-    except OSError:
+    except FileNotFoundError:
         return data, False
     if older and not older.endswith(b"\n"):
         older += b"\n"
@@ -295,11 +302,9 @@ def handled_line(item_id: str, commit: str) -> str:
 
 log = logging.getLogger("ark.statestore")
 
-FILE = "state.json"
 DB_FILE = "state.db"
-JSON_BACKUP_FILE = "state.json.pre-wal.bak"
-MIRROR_REV_KEY = "_db_mirror_rev"
-STRAY_TMP_AGE_S = 24 * 3600
+# 原子写临时文件（<文件名>.<随机>.tmp）超过这么多秒没动过就是没写完的死文件：进程启动时清掉
+STRAY_TMP_AGE_S = 600
 SECTIONS = ("marks", "modes", "weekly", "versions", "updates", "queues")
 # SQLite WAL 事务配置（单文件并发读写、避免 Windows WinError 32 锁冲突、断电不丢已提交状态）
 WAL_BUSY_TIMEOUT_MS = 5000
@@ -327,7 +332,6 @@ FIELDS: dict[str, dict[str, str]] = {
         "banner:*": "某个卡池的开服播报已发（键=游戏+开始时刻）",
         "ak_activity:*": "某个明日方舟活动开启提醒已发（键=活动唯一标识）",
         "alerted:*": "某天已经告警过的事（键=日期，值=告警标识列表）",
-        "noted:*": "某天已经记进日报的不关机原因（10-10 23:22 起不再写，旧的留着无害）",
         "handled_boot": "这次开机里中继看到运行记录落账：{boot, at}（重启后同一次开机接着判关机；shutdown.note_handled）",
         "relay_poweroff": "中继自己发出关机命令的时刻（看门服务代发停止前状态时据此认出是中继自己关的机；取消倒计时清掉；shutdown.relay_poweroff_recorded）",
         "relay_poweroff_why": "中继自己关机的原因：{why, shift, due, finished, at}（哪一班、几点跑完；最后一跳心跳带给 App；取消倒计时清掉；shutdown.poweroff_note）",
@@ -366,15 +370,10 @@ FIELDS: dict[str, dict[str, str]] = {
         "stagegate_dues": "关卡门最近几天每一班查过的结论：{日期: {队列/HH:MM: {verdict, stage, why, pulled, others}}}",
         "essence_filler_pending": "基质刷取目标都齐了、等没有任务在跑时切成刷垫子的那趟记录：{run_id, day, at, sanity_left}（essence.on_record 写，essence.step 切完或切不成清掉）",
         "essence_filler_done_for": "上一趟已经处理过切刷垫子的运行标识（同一趟记录重新记账时不再切；essence.step）",
-        "protocol_space_guard": "MaaEnd 母本当前启用的理智任务开关记录：{active: [...]}（用于发现「设置脚本」意外取消协议空间勾选并自动恢复）",
-        # Leftovers only: nothing writes these any more, and since 840c3f4c nothing
-        # switches their tasks back on or drops them either (machine check #63 reads them).
-        "maaend_disabled_1_5_3": "旧记录：9 月初为 1.5.3 关掉的 MaaEnd 任务 {disabled 或 tasks, since}；开机开回那一步 10-13 已删，留下的不动",
-        "maaend_reenable_next_boot": "旧记录：补跑时关掉的 MaaEnd 任务 {tasks}；开机开回那一步 10-13 已删，留下的不动",
-        "maaend_disabled_spmed": "旧记录：9 月初关掉的应急理智加强剂 {tasks, since}；开机开回那一步 10-13 已删，留下的不动",
     },
     "queues": {
         "echo_farm": "正在刷的声骸 boss：{boss, name, weekly, until, started, started_s（到秒）, saved, restarts, restarted；按主词条刷时还有 target_stat, target_set, target_count 和 tick 写的 已出, 总捡, 未读出, 参考剩余分钟}",
+        "echo_farm_closing": "刷声骸收工失败待温和重试的恢复记录：{saved, name, close_error, retry_at, retries}（独立于 echo_farm 主键，不阻塞关机与新闹钟）",
         "pending": "还没推出去的失败告警：{脚本|账号: 记录}",
         "phone_seen": "手机指令去重用的消息 id 列表",
         "phone_order": "手机配置类指令各目标键已执行的最新发出时刻（毫秒），防止跨通道或重启后旧指令覆写新设置",
@@ -389,82 +388,21 @@ FIELDS: dict[str, dict[str, str]] = {
     },
 }
 
-# Old file -> (section, key, how to read). How: json = the whole file is JSON;
-# text = plain text, stripped.
-# Wildcard migration: filename pattern -> (section, key template, how to read).
-# Whatever `*` captures is filled into the {} of the key template.
-LEGACY_GLOB = {
-    "report-*.sent": ("marks", "report:{}", "flag"),
-    "interim-*.sent": ("marks", "interim:{}", "text"),
-    "banner-*.sent": ("marks", "banner:{}", "flag"),
-    "alerted-*.json": ("marks", "alerted:{}", "json"),
-    "skip-*.flag": ("queues", "skip_day:{}", "text"),
-}
-
-LEGACY = {
-    "annihilation.json": ("weekly", "annihilation", "json"),
-    "pending.json": ("queues", "pending", "json"),
-    "skip-next-shutdown.flag": ("modes", "skip_next_shutdown", "flag"),
-    "preupdate.json": ("updates", "preupdate", "json"),
-    "gameupdate.json": ("updates", "gameupdate", "json"),
-    "gameupdate-pending.json": ("updates", "gameupdate_pending", "json"),
-    "gameupdate-off.flag": ("updates", "gameupdate_off", "flag"),
-    "arknights-client.json": ("updates", "arknights_client", "json"),
-    "queue-skips.json": ("updates", "queue_skips", "json"),
-    "maaend-disabled-for-1.5.3.json": ("updates", "maaend_disabled_1_5_3", "json"),
-    "maaend-reenable-next-boot.json": ("updates", "maaend_reenable_next_boot", "json"),
-    "maaend-disabled-spmed.json": ("updates", "maaend_disabled_spmed", "json"),
-    "channels-down.json": ("queues", "channels_down", "json"),
-    "phone-seen.json": ("queues", "phone_seen", "json"),
-    "inbox-version.txt": ("queues", "inbox_version", "text"),
-    "skip-restore.json": ("queues", "skip_restore", "json"),
-    "maintenance-today.json": ("updates", "maintenance_windows", "json"),
-    "shutdown-skipped.txt": ("modes", "shutdown_skipped", "text"),
-    "garden.json": ("weekly", "garden", "json"),
-    "weeklyboss.json": ("weekly", "boss", "json"),
-    "okww-version.txt": ("versions", "okww", "text"),
-    "code-version.txt": ("versions", "code", "text"),
-    "announced-version.txt": ("versions", "announced", "text"),
-    "maaend-version.txt": ("versions", "maaend", "text"),
-    "debug-until.txt": ("modes", "debug_until", "text"),
-}
-
-
-def _read_legacy(f: Path, how: str):
-    """Read an old file into a value per `how`. Returns None if unreadable (the caller skips it)."""
-    try:
-        raw = f.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        log.warning("旧状态文件 %s 读不出来，跳过", f.name)
-        return None
-    if how == "json":
-        try:
-            return json.loads(raw)
-        except ValueError:
-            log.warning("旧状态文件 %s 不是 JSON，跳过", f.name)
-            return None
-    if how == "flag":
-        return True         # the file existing is itself the value
-    return raw.strip()
-
-
 def _registered(section: str, key: str) -> bool:
     return any(fnmatch.fnmatchcase(key, pat) for pat in FIELDS.get(section, {}))
 
 
-# Directories whose old files this process has already swept. The sweep runs
-# once per process, not only when state.json is missing: old files can sit next
-# to an existing state.json, and an unmigrated `report-*.sent` would make
-# yesterday's daily report count as unsent and go out again.
+# Directories whose stray *.tmp files this process has already swept (once per
+# process per directory: StateStore is built fresh at most call sites).
 _SWEPT: set = set()
 
-# Unreadable state.json files already said and copied aside: path -> the mtime
+# Unreadable state.db files already said and copied aside: path -> the mtime
 # that was. A StateStore is built fresh at most call sites (phone state, notify,
 # inbox ...), so an instance cache alone would say it on every read; module-level,
 # like _SWEPT. Dropped once the file reads again.
 _CORRUPT_SAID: dict[str, float] = {}
 
-# The last state.json content this process read or wrote, per path: what a plain read
+# The last state.db content this process read or wrote, per path: what a plain read
 # answers with while the file refuses to be read (a Windows lock), for the StateStore
 # built fresh at most call sites as for the long-lived ones. Never written to disk
 # from here: a write reads the file itself (_load fresh).
@@ -476,44 +414,41 @@ _LAST_GOOD: dict[str, dict] = {}
 _WRITE_SEQ: dict[str, int] = {}
 
 UNREAD_RETRY_S = 45
-UNREAD_WARN_S = 600
-# path -> [time.monotonic() of the first refusal of the current run, its WARNING sent].
+# path -> [time.monotonic() of the first refusal of the current run, its ERROR sent].
 _UNREAD: dict[str, list] = {}
 
 
 def _refused(path: Path, exc: OSError) -> None:
-    """A read of `path` was refused for good this time: start or go on with its run of
-    refusals; one INFO line when the run starts, one WARNING once it lasts UNREAD_WARN_S."""
-    now = time.monotonic()
+    """A read of `path` was refused for good this time (a lock already waited out for
+    LOCK_WAITS): start or go on with its run of refusals. The run's first refusal is one
+    ERROR at once, not held back for minutes; later refusals of the same run add nothing."""
     run = _UNREAD.get(str(path))
     if run is None:
-        run = _UNREAD[str(path)] = [now, False]
-        log.info("%s 这次读不出来（%s），先用上次读到的；读回来之前写不进去，每 %d 秒再读一次",
-                 path.name, type(exc).__name__, UNREAD_RETRY_S)
-    if not run[1] and now - run[0] >= UNREAD_WARN_S:
-        run[1] = True
-        log.warning("中继自己的状态文件 %s 已经 %d 分钟读不出来（%s: %s）。这期间只能用上次读到的内容，"
-                    "要写进去的报警记号、运行记录和手机指令都写不进去；读回来后自动接着用",
-                    path.name, int((now - run[0]) // 60), type(exc).__name__, exc)
+        _UNREAD[str(path)] = [time.monotonic(), True]
+        log.debug("中继状态文件 %s 读不出来（%s: %s）", path.name, type(exc).__name__, exc)
+        log.error("中继自己的状态文件读不出来。读回来之前只能用本次启动上次读到的内容"
+                  "（一次都没读到过就按异常处理，不当空的），要写进去的报警记号、运行记录和手机指令都写不进去；"
+                  "每 %d 秒再读一次，读回来后自动接着用",
+                  UNREAD_RETRY_S, exc_info=True)
 
 
 def _read_back(path: Path) -> None:
     """状态文件/数据库重新可读：结束本轮拒读计时并记一条 INFO 日志。"""
     p = Path(path)
     run = None
-    for cand in (p, p.with_name(DB_FILE), p.with_name(FILE)):
+    for cand in (p, p.with_name(DB_FILE)):
         got = _UNREAD.pop(str(cand), None)
         if got is not None and run is None:
             run = got
     if run is not None:
-        log.info("%s 读回来了（读不出来持续了约 %d 分钟%s）", p.name,
-                 int((time.monotonic() - run[0]) // 60), "，之前已报过一条「读不出来」" if run[1] else "")
+        log.info("%s 读回来了（读不出来持续了约 %d 分钟，之前已报过一条「读不出来」）", p.name,
+                 int((time.monotonic() - run[0]) // 60))
 
 
 def refused_since(path: Path) -> "float | None":
     """返回该状态目录当前连续拒读开始的单调时钟秒数；正常可读时返回 None（engine.next_deadline 使用）。"""
     p = Path(path)
-    for cand in (p, p.with_name(DB_FILE), p.with_name(FILE)):
+    for cand in (p, p.with_name(DB_FILE)):
         run = _UNREAD.get(str(cand))
         if run is not None:
             return run[0]
@@ -532,9 +467,22 @@ def set_aside(path: Path, mtime: float, said: "dict[str, float] | None" = None) 
     copy = path.with_name(f"{path.name}.corrupt-{datetime.fromtimestamp(mtime):%Y%m%d-%H%M%S}")
     try:
         shutil.copy2(path, copy)
-        return f"旧内容已另存为 {copy.name}"
     except OSError as exc:
         return f"旧内容没能另存（{type(exc).__name__}），下一次写入会把它盖掉"
+    # A WAL database's newest commits live in -wal (and its index in -shm): a copy of the
+    # main file alone is not what was on disk. Each one there is copied beside it.
+    lost = []
+    for side in ("-wal", "-shm"):
+        src = path.with_name(path.name + side)
+        if not src.exists():
+            continue
+        try:
+            shutil.copy2(src, copy.with_name(copy.name + side))
+        except OSError as exc:
+            lost.append(f"{side}（{type(exc).__name__}）")
+    if lost:
+        return f"旧内容已另存为 {copy.name}，但 {'、'.join(lost)} 没能一起另存，备份可能缺最近的写入"
+    return f"旧内容已另存为 {copy.name}"
 
 
 # A Windows lock on a state file is waited out this long before a read or write of it
@@ -565,12 +513,11 @@ def write_waiting(path: Path, text: str, write=None, waits=None) -> None:
                 raise
             time.sleep(wait)
 
-# Held around every load-modify-write of state.json. The phone listen thread
+# Held around every load-modify-write of state.db. The phone listen thread
 # (queues.phone_seen, modes.* from live commands) and the engine thread write the
 # same file through StateStore instances of their own; without one lock for the
 # process, the slower writer overwrote the other's key with the copy it had read.
-# Re-entrant: _sweep_legacy runs inside __init__, which a caller may reach while
-# holding it.
+# Re-entrant: a caller holding it may build another StateStore and write through it.
 _WRITE_LOCK = threading.RLock()
 _WRITE_DEPTH = threading.local()
 
@@ -630,12 +577,6 @@ def _open_conn(db_path: Path, *, init: bool = False) -> sqlite3.Connection:
                 "  value TEXT NOT NULL,"
                 "  updated_at TEXT NOT NULL,"
                 "  PRIMARY KEY (section, key)"
-                ")"
-            )
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS meta ("
-                "  k TEXT PRIMARY KEY,"
-                "  v TEXT NOT NULL"
                 ")"
             )
             _DB_INITIALIZED.add(key)
@@ -700,8 +641,9 @@ def _read_kv_readonly(db_path: Path) -> dict:
        在可写目录也 100% 不生成 -shm/-wal 副文件，在 chmod 555 目录也绝不报 readonly 错。
     2. 若存在非空 -wal 且已有 -shm（活跃写入者打开中）：先用 `?mode=ro` 挂载现有 -shm 读最新提交，
        若遇只读目录权限受限再走临时目录快照合并读取（仍不碰原 state_dir）。
-    3. 若存在非空 -wal 但没有 -shm：直接走临时目录快照合并读取，避免 SQLite 在原目录顺手建出 -shm；
-       若复制快照本身遇权限/IO 失败，再回退到 `?mode=ro&immutable=1` 读主库。
+    3. 若存在非空 -wal 但没有 -shm：直接走临时目录快照合并读取，避免 SQLite 在原目录顺手建出 -shm。
+       复制快照本身遇权限/IO 失败就把 OSError 抛给 _load（按读不出处理）：绝不退回
+       `?mode=ro&immutable=1` 只读主库——那会无视 -wal 里刚写入的报警记号/硬锁，静默返回旧状态。
     """
     if not _wal_has_data(db_path):
         conn = _open_conn_readonly(db_path, immutable=True)
@@ -723,123 +665,27 @@ def _read_kv_readonly(db_path: Path) -> dict:
             if conn is not None:
                 conn.close()
 
-    try:
-        return _read_kv_via_temp_snapshot(db_path)
-    except OSError:
-        conn = _open_conn_readonly(db_path, immutable=True)
-        try:
-            return _read_kv(conn)
-        finally:
-            conn.close()
+    return _read_kv_via_temp_snapshot(db_path)
+
+
+# Sections found in state.db that SECTIONS does not know: said once per process each.
+_STRAY_SECTIONS_SAID: set = set()
 
 
 def _read_kv(conn: sqlite3.Connection) -> dict:
-    """从已打开的 SQLite 连接读取全量分区键值并反序列化 JSON；任意行损坏直接抛异常。"""
+    """从已打开的 SQLite 连接读取全量分区键值并反序列化 JSON；任意行损坏直接抛异常。
+    不认识的分区（SECTIONS 里没有）不读进来，但每个分区每个进程记一条 WARNING，不静默丢。"""
     data: dict = {sec: {} for sec in SECTIONS}
     for sec, key, raw_val in conn.execute("SELECT section, key, value FROM kv"):
         val = json.loads(raw_val)
         if sec in data:
             data[sec][key] = val
+        elif sec not in _STRAY_SECTIONS_SAID:
+            _STRAY_SECTIONS_SAID.add(sec)
+            log.debug("state.db 里有不认识的分区 %r（例如键 %r）", sec, key)
+            log.warning("状态库里有不认识的分区（%s），中继不读它；"
+                        "是新版本写的就先装上新版本，是旧版本留下的就没人用了", sec)
     return data
-
-
-def _normalize_sections(raw: dict) -> dict:
-    """规范化提取全部 6 个正式分区字典，忽略顶层元数据标记键（如 _db_mirror_rev）。"""
-    return {sec: raw[sec] if isinstance(raw.get(sec), dict) else {} for sec in SECTIONS}
-
-
-def _canonical_sections_json(data: dict) -> str:
-    """将 6 分区状态序列化为与键序/缩进无关的紧凑 JSON，用于主库三方对账基线存档。"""
-    return json.dumps(_normalize_sections(data), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-
-
-def _serialize_mirror_json(data: dict, *, rev: int | None = None) -> str:
-    """将状态表序列化为只读兼容快照 state.json（附带单调写入代次 _db_mirror_rev 供回退对账）。"""
-    payload: dict = {}
-    if rev is not None and rev > 0:
-        payload[MIRROR_REV_KEY] = int(rev)
-    for sec in SECTIONS:
-        payload[sec] = data[sec] if isinstance(data.get(sec), dict) else {}
-    return json.dumps(payload, ensure_ascii=False, indent=1)
-
-
-def _read_meta_int(conn: sqlite3.Connection, key: str) -> int:
-    """从 meta 表读取整数代次；缺失或非数字返回 0。"""
-    try:
-        row = conn.execute("SELECT v FROM meta WHERE k=?", (key,)).fetchone()
-        return int(row[0]) if row and row[0] is not None else 0
-    except (sqlite3.Error, ValueError, TypeError):
-        return 0
-
-
-def _bump_mirror_rev(conn: sqlite3.Connection) -> int:
-    """在当前 SQLite 写事务内单调递增写入代次 mirror_rev 并返回新代次。"""
-    rev = _read_meta_int(conn, "mirror_rev") + 1
-    conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('mirror_rev', ?)", (str(rev),))
-    return rev
-
-
-def _record_mirror_exported(conn: sqlite3.Connection, rev: int, data: dict) -> None:
-    """记录最近一次成功导出到 state.json 的写入代次与 6 分区基线快照（三方对账唯一基线）。"""
-    conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('mirror_exported_rev', ?)", (str(int(rev)),))
-    conn.execute(
-        "INSERT OR REPLACE INTO meta(k, v) VALUES ('mirror_exported_json', ?)",
-        (_canonical_sections_json(data),),
-    )
-
-
-def _read_mirror_baseline(conn: sqlite3.Connection) -> tuple[int, int, dict | None]:
-    """读取主库代次 mirror_rev、最近成功导出代次 mirror_exported_rev 及导出基线 6 分区。
-
-    有效基线要求同时具备正整数导出代次（mirror_exported_rev > 0）与合法的 6 分区字典；
-    任一项缺失、损坏或类型异常均返回 base_sections=None，由对账层走 fail-safe 主库优先。
-    """
-    db_rev = _read_meta_int(conn, "mirror_rev")
-    exp_rev = _read_meta_int(conn, "mirror_exported_rev")
-    if exp_rev <= 0:
-        return db_rev, exp_rev, None
-    base_sections: dict | None = None
-    try:
-        row = conn.execute("SELECT v FROM meta WHERE k='mirror_exported_json'").fetchone()
-        if row and row[0]:
-            loaded = json.loads(str(row[0]))
-            if (
-                isinstance(loaded, dict)
-                and set(loaded.keys()) == set(SECTIONS)
-                and all(isinstance(loaded[k], dict) for k in SECTIONS)
-            ):
-                base_sections = _normalize_sections(loaded)
-    except (sqlite3.Error, ValueError):
-        base_sections = None
-    return db_rev, exp_rev, base_sections
-
-
-def _union_list(old_val, new_val) -> list:
-    """合并去重列表（保持原顺序），确保回退再升级不丢 phone_seen / alerted:* 记号。"""
-    out: list = []
-    for src in (old_val, new_val):
-        if isinstance(src, list):
-            for item in src:
-                if item not in out:
-                    out.append(item)
-    return out
-
-
-def _merge_rollback_state(db_data: dict, json_data: dict) -> dict:
-    """将回退旧版期间更新的 state.json 安全合并入 state.db：以新版 state.json 为主，并集保留去重记号。"""
-    merged: dict = {}
-    for sec in SECTIONS:
-        raw_sec = json_data.get(sec)
-        merged[sec] = copy.deepcopy(raw_sec) if isinstance(raw_sec, dict) else {}
-    # 手机已处理指令名单（phone_seen）与按日已告警记号（alerted:*）取并集，防双边漏记或重放
-    db_q = db_data.get("queues") or {}
-    if isinstance(db_q.get("phone_seen"), list) or isinstance(merged["queues"].get("phone_seen"), list):
-        merged["queues"]["phone_seen"] = _union_list(db_q.get("phone_seen"), merged["queues"].get("phone_seen"))
-    db_m = db_data.get("marks") or {}
-    for k, old_v in db_m.items():
-        if str(k).startswith("alerted:") and isinstance(old_v, list):
-            merged["marks"][k] = _union_list(old_v, merged["marks"].get(k))
-    return merged
 
 
 def _now_iso() -> str:
@@ -848,12 +694,11 @@ def _now_iso() -> str:
 
 
 class StateStore:
-    """单一 SQLite WAL 状态与锁引擎（<state_dir>/state.db）。
+    """中继唯一的状态真源：<state_dir>/state.db（SQLite WAL）。
 
-    对外 100% 保持既有 API（section/get/set/update/pop/atomic），首次启动自动平滑迁移
-    既有 state.json（保留 state.json.pre-wal.bak 备份不丢旧数据）及更早的单文件遗留标记；
-    支持回退旧版后再升级的安全重迁（D-31）及 `read_only=True` 纯只读巡检（零写盘）；
-    遇到损坏数据库或损坏旧 state.json 一律 fail-closed（另存 .corrupt 并显式报错，绝不按空覆写清盘）。
+    对外 API：section/get/set/update/pop/atomic；`read_only=True` 纯只读巡检（零写盘）。
+    库损坏一律 fail-closed（另存 .corrupt 并显式报错，绝不按空覆写清盘）。
+    外部脚本（Mac 侧 wingui.sh、winrun.sh、shutdown_guard.py、healthcheck.py）也只读这一个库。
     """
 
     _seq = -1           # 上次读到的写入序号，便于同进程缓存一致性追踪
@@ -861,40 +706,32 @@ class StateStore:
     def __init__(self, state_dir: Path, *, read_only: bool = False):
         self.dir = Path(state_dir)
         self.db_path = self.dir / DB_FILE
-        self.json_path = self.dir / FILE
-        # self.path 指向权威主库 state.db（refused_since 同时兼容传 state.db 或 state.json）
+        # self.path 指向主库 state.db（engine 按它查 refused_since）
         self.path = self.db_path
         self._read_only = bool(read_only)
         self._data: dict | None = None
         self._mtime = -1.0
         if not self._read_only and str(self.dir) not in _SWEPT:
             _SWEPT.add(str(self.dir))
-            try:
-                with _WRITE_LOCK:
-                    _WRITE_DEPTH.n = getattr(_WRITE_DEPTH, "n", 0) + 1
-                    try:
-                        self._sweep_legacy()
-                    finally:
-                        _WRITE_DEPTH.n -= 1
-            except (OSError, sqlite3.Error):
-                # 迁入阶段若遇文件被锁或损坏，不标已清扫、不建空库、不动遗留文件，留待下次重试或人工排查
-                _SWEPT.discard(str(self.dir))
-                log.warning("清扫或迁移旧状态文件时出错，下一次再试", exc_info=True)
             self._sweep_stray_tmp()
 
     def _sweep_stray_tmp(self) -> None:
-        """清理超过 STRAY_TMP_AGE_S 的残留临时写盘文件（state.json.*.tmp / state.db.*.tmp）。"""
+        """删掉状态目录里没写完的临时文件（*.tmp，超过 STRAY_TMP_AGE_S 没动过的）。
+
+        原子写（config.atomic_write_bytes）先在同目录写 <文件名>.<随机>.tmp 再改名；进程被杀、
+        断电时改名前的那份会留下（真机见过 errwatch-queue.json.*.tmp）。正在写的那份只活几毫秒，
+        超过 STRAY_TMP_AGE_S 的都是死的。每个进程对每个目录只清一次。"""
         if not self.dir.is_dir():
             return
         cut = time.time() - STRAY_TMP_AGE_S
-        for pat in (FILE + ".*tmp", DB_FILE + ".*tmp"):
-            for f in self.dir.glob(pat):
-                try:
-                    if f.is_file() and f.stat().st_mtime < cut:
-                        f.unlink()
-                        log.info("删掉了没写完的状态临时文件: %s", f.name)
-                except OSError:
-                    log.warning("删不掉没写完的状态临时文件 %s，下次进程启动再试", f.name, exc_info=True)
+        for f in self.dir.glob("*.tmp"):
+            try:
+                if f.is_file() and f.stat().st_mtime < cut:
+                    f.unlink()
+                    log.info("删掉了没写完的状态临时文件: %s", f.name)
+            except OSError:
+                log.debug("删不掉没写完的状态临时文件：%s", f.name)
+                log.warning("删不掉没写完的状态临时文件，下次启动再试", exc_info=True)
 
     # ---------- 底层文件状态与损坏保护 ----------
 
@@ -914,7 +751,7 @@ class StateStore:
         return None, None
 
     def _handle_corrupt(self, path: Path, mtime: float, exc: BaseException):
-        """发现状态库或旧 state.json 损坏：另存副本（只读模式不写盘）、打 ERROR 日志并 fail-closed 抛 StateCorruptError。"""
+        """发现状态库损坏：另存副本（只读模式不写盘）、打 ERROR 日志并 fail-closed 抛 StateCorruptError。"""
         if self._read_only:
             log.error("只读检查发现状态文件 %s 已损坏（%s: %s），fail-closed 拒绝返回空表",
                       path.name, type(exc).__name__, exc)
@@ -928,325 +765,31 @@ class StateStore:
                       path.name, type(exc).__name__, exc)
         raise StateCorruptError(f"状态文件 {path.name} 已损坏，拒绝静默按空覆写清盘: {exc}") from exc
 
-    def _migrate_json_if_needed(self, *, fresh: bool = True) -> bool:
-        """首次启动若目录里有既有 state.json 且尚无 state.db，平滑迁入 SQLite WAL 并保留原备份。"""
-        if self.db_path.is_file() or not self.json_path.is_file():
-            return False
-        waits = LOCK_WAITS if fresh else ()
-        jst, jerr = self._stat_path(self.json_path, waits)
-        if jerr is not None:
-            _refused(self.db_path, jerr)
-            if fresh:
-                raise jerr
-            return False
-        if jst is None:
-            return False
-
-        raw_text = None
-        for wait in (*waits, None):
-            try:
-                raw_text = self.json_path.read_text(encoding="utf-8")
-                break
-            except FileNotFoundError:
-                return False
-            except OSError as exc:
-                if wait is not None and locked(exc):
-                    time.sleep(wait)
-                    continue
-                _refused(self.db_path, exc)
-                if fresh:
-                    raise
-                return False
-        if raw_text is None:
-            return False
-
-        try:
-            parsed = json.loads(raw_text)
-        except ValueError as exc:
-            self._handle_corrupt(self.json_path, jst.st_mtime, exc)
-        if not isinstance(parsed, dict):
-            self._handle_corrupt(self.json_path, jst.st_mtime,
-                                 ValueError(f"顶层必须是 JSON 对象，实际是 {type(parsed).__name__}"))
-
-        # 保留原 state.json 的只读历史备份，确保升级 SQLite WAL 绝不丢失旧数据
-        bak = self.dir / JSON_BACKUP_FILE
-        if not bak.exists():
-            try:
-                shutil.copy2(self.json_path, bak)
-            except OSError as exc:
-                log.warning("留存旧状态备份 %s 失败（%s），仍继续安全迁入 %s", bak.name, exc, DB_FILE)
-
-        self.dir.mkdir(parents=True, exist_ok=True)
-        now_s = _now_iso()
-        conn = _open_conn(self.db_path, init=True)
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            for sec in SECTIONS:
-                sec_map = parsed.get(sec)
-                if not isinstance(sec_map, dict):
-                    continue
-                for k, v in sec_map.items():
-                    conn.execute(
-                        "INSERT OR IGNORE INTO kv(section, key, value, updated_at) VALUES (?, ?, ?, ?)",
-                        (sec, str(k), json.dumps(v, ensure_ascii=False), now_s),
-                    )
-            conn.execute(
-                "INSERT OR REPLACE INTO meta(k, v) VALUES ('migrated_from_json', ?)",
-                (now_s,),
-            )
-            conn.execute(
-                "INSERT OR REPLACE INTO meta(k, v) VALUES ('schema_version', '1')"
-            )
-            data = _read_kv(conn)
-            rev = _bump_mirror_rev(conn)
-            _record_mirror_exported(conn, rev, data)
-            conn.execute("COMMIT")
-        except BaseException:
-            try:
-                conn.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
-            raise
-        finally:
-            conn.close()
-
-        _CORRUPT_SAID.pop(str(self.json_path), None)
-        _read_back(self.db_path)
-        self._data = data
-        _LAST_GOOD[str(self.db_path)] = data
-        _WRITE_SEQ[str(self.db_path)] = self._seq = _WRITE_SEQ.get(str(self.db_path), 0) + 1
-        log.info("状态已从 %s 平滑迁入 SQLite WAL（%s），原备份保留为 %s", FILE, DB_FILE, bak.name)
-        return True
-
-    def _reconcile_mirror_json(self) -> bool:
-        """D-31 三方对账与代次印章回退重迁（零 mtime 比较、零哈希猜谜，免疫时钟偏移或同时间戳）。
-
-        启动时同时存在 state.db 与 state.json，用三份状态做确定性判定：
-        - DB：state.db 当前 6 分区状态与单调写入代次 mirror_rev；
-        - BASE：主库 meta 记录的最近一次成功导出到 state.json 的 6 分区基线与 mirror_exported_rev；
-        - JSON：磁盘上当前 state.json 的 6 分区内容与写入代次印章 _db_mirror_rev。
-
-        1. JSON == DB：双边内容完全一致 → 立即跳过（正常重启、touch、时钟偏移均 0 备份、0 写入；若升级初启
-           尚无基线则顺手补建基线）；
-        2. BASE 缺失、损坏、代次倒挂或落后于 state.json 自带的本库代次（exp_rev < json_rev <= db_rev）：
-           无法证明 state.json 经外部改写（含老版升级遇杀软锁盘、基线写盘失败后又遇锁盘等）
-           → fail-safe 主库必胜！记中文 WARNING，按主库刷新 state.json 并补齐/修复基线（0 备份）；
-        3. BASE 有效且 JSON == BASE：state.json 仍是本程序上次导出的未改动滞后镜像（如上次写盘遇杀软锁住）
-           → 绝不拿滞后镜像覆写主库，只按主库最新态补写 state.json 并推进导出基线（0 备份）；
-        4. BASE 有效且 JSON != DB 且 JSON != BASE：数学上确证 state.json 曾被旧版中继或外部写入改过
-           （即使旧版保留了原 _db_mirror_rev、即使改回早期历史状态 S0、即使修改时间相同或时钟倒拨）
-           → 先用在线备份把主库连同未合并日志页完整存进 .pre-reimport-*.bak，
-             再并集保留 phone_seen / alerted:* 合并迁入主库、递增 mirror_rev 并回写新代次快照。
-        """
-        if self._read_only or not self.db_path.is_file() or not self.json_path.is_file():
-            return False
-        jst, jerr = self._stat_path(self.json_path, ())
-        dst, derr = self._stat_path(self.db_path, ())
-        if jerr is not None or derr is not None or jst is None or dst is None or dst.st_size == 0:
-            return False
-        try:
-            raw_text = self.json_path.read_text(encoding="utf-8")
-        except OSError:
-            return False
-        try:
-            parsed = json.loads(raw_text)
-        except ValueError as exc:
-            log.warning("兼容快照 %s 无法解析（%s），保留主库 %s 不重迁", FILE, exc, DB_FILE)
-            return False
-        if not isinstance(parsed, dict) or not any(sec in parsed for sec in SECTIONS):
-            log.warning("兼容快照 %s 结构异常，保留主库 %s 不重迁", FILE, DB_FILE)
-            return False
-        if any(sec in parsed and not isinstance(parsed[sec], dict) for sec in SECTIONS):
-            log.warning("兼容快照 %s 分区格式异常，保留主库 %s 不重迁", FILE, DB_FILE)
-            return False
-
-        json_sections = _normalize_sections(parsed)
-        raw_rev = parsed.get(MIRROR_REV_KEY)
-        json_rev = raw_rev if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) else None
-
-        conn = _open_conn(self.db_path, init=False)
-        try:
-            db_rev, exp_rev, base_sections = _read_mirror_baseline(conn)
-            db_sections = _read_kv(conn)
-
-            # 情形 1：双边 6 分区完全一致，直接跳过（免疫 touch 与时钟偏移；缺基线或基线落后时顺手对齐）
-            if json_sections == db_sections:
-                if db_rev <= 0:
-                    conn.execute("BEGIN IMMEDIATE")
-                    db_rev = _bump_mirror_rev(conn)
-                    _record_mirror_exported(conn, db_rev, db_sections)
-                    conn.execute("COMMIT")
-                elif base_sections is None or ((exp_rev != db_rev or base_sections != db_sections) and json_rev == db_rev):
-                    self._save_mirror_baseline(conn, db_rev, db_sections)
-                return False
-
-            # 情形 2：基线缺失、损坏、代次倒挂，或 state.json 携带本库更高代次（上次写基线失败后又遇锁盘）
-            # 无法证明外部改写 → fail-safe 主库必胜，记中文 WARNING 并按主库重新对齐镜像与基线（0 备份）
-            base_behind_json = json_rev is not None and exp_rev < json_rev <= db_rev
-            if base_sections is None or db_rev <= 0 or exp_rev > db_rev or base_behind_json:
-                log.warning("状态镜像基线缺失或已损坏，以主状态库为准并重新对齐镜像")
-                if db_rev <= 0:
-                    conn.execute("BEGIN IMMEDIATE")
-                    db_rev = _bump_mirror_rev(conn)
-                    conn.execute("COMMIT")
-                if self._mirror_json_best_effort(db_sections, rev=db_rev):
-                    self._save_mirror_baseline(conn, db_rev, db_sections)
-                return False
-
-            # 情形 3：state.json 与上次本程序成功导出基线一致 → 未被外部改动，仅滞后于主库，按主库补齐
-            if json_sections == base_sections:
-                if self._mirror_json_best_effort(db_sections, rev=db_rev):
-                    self._save_mirror_baseline(conn, db_rev, db_sections)
-                log.info("兼容快照 %s 仍是本程序上次导出的旧镜像，已按主库 %s 补齐同步", FILE, DB_FILE)
-                return False
-
-            # 情形 4：BASE 有效且 JSON != DB 且 JSON != BASE → 确认为回退旧版或外部修改，完整备份并合并
-            stamp = datetime.now(tz=SERVER_TZ).strftime("%Y%m%d-%H%M%S")
-            db_bak = self.dir / f"{DB_FILE}.pre-reimport-{stamp}.bak"
-            try:
-                # 优先使用 SQLite 在线备份接口产出独立单文件备份，连同尚未合并的日志副文件提交页一并保全
-                bak_conn = sqlite3.connect(str(db_bak))
-                try:
-                    conn.backup(bak_conn)
-                finally:
-                    bak_conn.close()
-            except (sqlite3.Error, OSError) as exc:
-                log.warning("回退重迁前在线备份 %s 失败（%s），改用文件拷贝并附带状态库日志副文件", db_bak.name, exc)
-                try:
-                    shutil.copy2(self.db_path, db_bak)
-                    wal_src = self.dir / f"{DB_FILE}-wal"
-                    if wal_src.is_file() and wal_src.stat().st_size > 0:
-                        shutil.copy2(wal_src, self.dir / f"{db_bak.name}-wal")
-                except OSError as exc2:
-                    log.warning("回退重迁前留存备份 %s 失败（%s），继续安全合并", db_bak.name, exc2)
-            json_bak = self.dir / f"{FILE}.reimport-{stamp}.bak"
-            try:
-                shutil.copy2(self.json_path, json_bak)
-            except OSError as exc:
-                log.warning("回退重迁前留存备份 %s 失败（%s），继续安全合并", json_bak.name, exc)
-
-            merged = _merge_rollback_state(db_sections, json_sections)
-            now_s = _now_iso()
-            conn.execute("BEGIN IMMEDIATE")
-            conn.execute("DELETE FROM kv")
-            for sec in SECTIONS:
-                for k, v in merged[sec].items():
-                    conn.execute(
-                        "INSERT INTO kv(section, key, value, updated_at) VALUES (?, ?, ?, ?)",
-                        (sec, str(k), json.dumps(v, ensure_ascii=False), now_s),
-                    )
-            new_rev = _bump_mirror_rev(conn)
-            conn.execute(
-                "INSERT OR REPLACE INTO meta(k, v) VALUES ('reimported_from_json', ?)",
-                (now_s,),
-            )
-            conn.execute("COMMIT")
-            if self._mirror_json_best_effort(merged, rev=new_rev):
-                self._save_mirror_baseline(conn, new_rev, merged)
-        except BaseException:
-            try:
-                conn.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
-            raise
-        finally:
-            conn.close()
-
-        self._finish_write(merged)
-        log.info("检测到回退旧版期间改写的 %s，已留存备份并安全合并迁入状态库 %s", FILE, DB_FILE)
-        return True
-
-    def _mirror_json_best_effort(self, data: dict, *, rev: int | None = None) -> bool:
-        """状态库提交成功后，尽力导出带代次印章的只读兼容快照 state.json（供外部脚本查询）。
-
-        若 state.json 恰好被杀软锁住（WinError 32），返回 False 且绝不反过来导致主库写入失败。
-        """
-        try:
-            text = _serialize_mirror_json(data, rev=rev)
-            atomic_write_text(self.json_path, text)
-            return True
-        except OSError as exc:
-            log.debug("兼容快照 %s 写入被跳过（%s），主库 %s 已安全保存", FILE, exc, DB_FILE)
-            return False
-
-    def _save_mirror_baseline(self, conn: sqlite3.Connection, rev: int, data: dict) -> None:
-        """在兼容快照 state.json 成功写盘后，将导出代次与 6 分区基线记入主库 meta。"""
-        if rev <= 0:
-            return
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            _record_mirror_exported(conn, rev, data)
-            conn.execute("COMMIT")
-        except (sqlite3.Error, OSError) as exc:
-            try:
-                conn.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
-            log.warning("记录状态镜像基线失败（%s），主状态库已安全保存", exc)
-
     # ---------- 读操作 ----------
 
-    def _load_readonly_json(self, waits: tuple[float, ...], fresh: bool, last: dict | None) -> dict:
-        """只读模式下尚无 state.db 时直接内存解析旧 state.json，零建库、零写盘。"""
-        jst, jerr = self._stat_path(self.json_path, waits)
-        if jerr is not None:
-            _refused(self.db_path, jerr)
-            if fresh:
-                raise jerr
-            return last if last is not None else {sec: {} for sec in SECTIONS}
-        if jst is None:
-            return {sec: {} for sec in SECTIONS}
-        try:
-            parsed = json.loads(self.json_path.read_text(encoding="utf-8"))
-        except OSError as exc:
-            _refused(self.db_path, exc)
-            if fresh:
-                raise
-            return last if last is not None else {sec: {} for sec in SECTIONS}
-        except ValueError as exc:
-            self._handle_corrupt(self.json_path, jst.st_mtime, exc)
-        if not isinstance(parsed, dict):
-            self._handle_corrupt(self.json_path, jst.st_mtime,
-                                 ValueError(f"顶层必须是 JSON 对象，实际是 {type(parsed).__name__}"))
-        return {sec: dict(parsed.get(sec) or {}) if isinstance(parsed.get(sec), dict) else {} for sec in SECTIONS}
-
     def _load(self, fresh: bool = False) -> dict:
-        """以字典形式返回当前全部状态；主库来自 SQLite WAL，遇损坏一律 fail-closed 抛错。"""
+        """以字典形式返回当前全部状态（来自 state.db）；遇损坏一律 fail-closed 抛错。"""
         key = str(self.db_path)
         last = self._data if self._data is not None else _LAST_GOOD.get(key)
-        waits = LOCK_WAITS if fresh or last is None else ()
+        # A momentary lock (an antivirus scan) is waited out before it counts as a refusal:
+        # a refusal is an ERROR in the group, so it is said only for one that lasts. Once a
+        # run of refusals is on (its ERROR already out) and there is a last-good copy, each
+        # plain read tries the file once and does not sleep: a tick reads the store many times.
+        waits = () if (not fresh and last is not None and key in _UNREAD) else LOCK_WAITS
 
         st, stat_err = self._stat_path(self.db_path, waits)
         if stat_err is not None:
             _refused(self.db_path, stat_err)
             if fresh:
                 raise stat_err
-            return last if last is not None else {sec: {} for sec in SECTIONS}
+            return self._unread(last, stat_err)
 
         if st is None:
-            # 尚未生成 state.db：只读模式直接内存读旧 state.json 零写盘；读写模式自动平滑迁入
-            if self.json_path.is_file():
-                if self._read_only:
-                    return self._load_readonly_json(waits, fresh, last)
-                with _WRITE_LOCK:
-                    _WRITE_DEPTH.n = getattr(_WRITE_DEPTH, "n", 0) + 1
-                    try:
-                        self._migrate_json_if_needed(fresh=fresh)
-                    finally:
-                        _WRITE_DEPTH.n -= 1
-                st, stat_err = self._stat_path(self.db_path, waits)
-                if stat_err is not None:
-                    _refused(self.db_path, stat_err)
-                    if fresh:
-                        raise stat_err
-                    return last if last is not None else {sec: {} for sec in SECTIONS}
-                if st is None:
-                    return last if last is not None else {sec: {} for sec in SECTIONS}
-            else:
-                _read_back(self.db_path)
-                empty = {sec: {} for sec in SECTIONS}
-                self._data = empty
-                return empty
+            # 还没有 state.db（全新的状态目录）：空表，第一次写入时建库
+            _read_back(self.db_path)
+            empty = {sec: {} for sec in SECTIONS}
+            self._data = empty
+            return empty
 
         # 已落盘的 state.db 绝不可能是 0 字节；0 字节代表文件被截断损坏，必须 fail-closed
         if st.st_size == 0:
@@ -1269,7 +812,7 @@ class StateStore:
                     _refused(self.db_path, err)
                     if fresh:
                         raise err from exc
-                    return last if last is not None else {sec: {} for sec in SECTIONS}
+                    return self._unread(last, err)
                 self._handle_corrupt(self.db_path, st.st_mtime, exc)
             except (sqlite3.DatabaseError, ValueError) as exc:
                 self._handle_corrupt(self.db_path, st.st_mtime, exc)
@@ -1280,7 +823,7 @@ class StateStore:
                 _refused(self.db_path, exc)
                 if fresh:
                     raise
-                return last if last is not None else {sec: {} for sec in SECTIONS}
+                return self._unread(last, exc)
             else:
                 _CORRUPT_SAID.pop(key, None)
                 _read_back(self.db_path)
@@ -1293,7 +836,16 @@ class StateStore:
                 if conn is not None:
                     conn.close()
 
-        return last if last is not None else {sec: {} for sec in SECTIONS}
+        raise PermissionError(13, "state.db 读锁一直没等到")  # every try above returns or raises
+
+    def _unread(self, last: "dict | None", exc: OSError) -> dict:
+        """What a plain read answers while state.db refuses to be read: what this process last
+        read or wrote of it. Never an empty table when there is none: that would read every
+        hold, hard lock and alarm mark as off."""
+        if last is not None:
+            return last
+        raise StateCorruptError(f"状态文件 {self.db_path.name} 读不出来，这个进程也没读到过它，"
+                                f"拒绝当空表用: {type(exc).__name__}: {exc}") from exc
 
     def section(self, name: str) -> dict:
         if name not in SECTIONS:
@@ -1309,11 +861,7 @@ class StateStore:
         """在 _WRITE_LOCK 内准备好可写 SQLite WAL 连接，并验证现有库完好（损坏绝不覆写）。"""
         if self._read_only:
             raise PermissionError("StateStore 以只读模式打开，禁止写入")
-        # 1. 若尚无 state.db 但存在旧 state.json，先做安全迁移（旧文件损坏会直接抛 StateCorruptError）
-        if not self.db_path.is_file() and self.json_path.is_file():
-            self._migrate_json_if_needed(fresh=True)
-
-        # 2. 若 state.db 已存在，先检查 stat 和字节长度，防止对损坏/被锁库强行建表覆写
+        # 若 state.db 已存在，先检查 stat 和字节长度，防止对损坏/被锁库强行建表覆写
         st, stat_err = self._stat_path(self.db_path, LOCK_WAITS)
         if stat_err is not None:
             _refused(self.db_path, stat_err)
@@ -1395,14 +943,12 @@ class StateStore:
         _WRITE_SEQ[key] = self._seq = _WRITE_SEQ.get(key, 0) + 1
         _LAST_GOOD[key] = data
 
-    def _finalize_committed_write(self, conn: sqlite3.Connection, data: dict, rev: int) -> None:
-        """主库事务提交后尽力导出带代次印章的 state.json 并推进三方基线，随后关闭连接并刷新缓存。"""
+    @staticmethod
+    def _rollback(conn: sqlite3.Connection) -> None:
         try:
-            if self._mirror_json_best_effort(data, rev=rev):
-                self._save_mirror_baseline(conn, rev, data)
-        finally:
-            conn.close()
-        self._finish_write(data)
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
 
     def set(self, section: str, key: str, value) -> None:
         if self._read_only:
@@ -1414,27 +960,19 @@ class StateStore:
             _WRITE_DEPTH.n = getattr(_WRITE_DEPTH, "n", 0) + 1
             try:
                 conn, data = self._prepare_write_conn()
-                committed = False
-                rev = 0
                 try:
                     data[section][key] = json.loads(encoded)
                     conn.execute(
                         "INSERT OR REPLACE INTO kv(section, key, value, updated_at) VALUES (?, ?, ?, ?)",
                         (section, key, encoded, _now_iso()),
                     )
-                    rev = _bump_mirror_rev(conn)
                     conn.execute("COMMIT")
-                    committed = True
                 except BaseException:
-                    try:
-                        conn.execute("ROLLBACK")
-                    except sqlite3.Error:
-                        pass
+                    self._rollback(conn)
                     raise
                 finally:
-                    if not committed:
-                        conn.close()
-                self._finalize_committed_write(conn, data, rev)
+                    conn.close()
+                self._finish_write(data)
             finally:
                 _WRITE_DEPTH.n -= 1
 
@@ -1448,8 +986,6 @@ class StateStore:
             _WRITE_DEPTH.n = getattr(_WRITE_DEPTH, "n", 0) + 1
             try:
                 conn, data = self._prepare_write_conn()
-                committed = False
-                rev = 0
                 try:
                     new_val = change(copy.deepcopy(data[section].get(key)))
                     encoded = json.dumps(new_val, ensure_ascii=False)
@@ -1458,19 +994,13 @@ class StateStore:
                         "INSERT OR REPLACE INTO kv(section, key, value, updated_at) VALUES (?, ?, ?, ?)",
                         (section, key, encoded, _now_iso()),
                     )
-                    rev = _bump_mirror_rev(conn)
                     conn.execute("COMMIT")
-                    committed = True
                 except BaseException:
-                    try:
-                        conn.execute("ROLLBACK")
-                    except sqlite3.Error:
-                        pass
+                    self._rollback(conn)
                     raise
                 finally:
-                    if not committed:
-                        conn.close()
-                self._finalize_committed_write(conn, data, rev)
+                    conn.close()
+                self._finish_write(data)
             finally:
                 _WRITE_DEPTH.n -= 1
 
@@ -1482,27 +1012,21 @@ class StateStore:
             try:
                 conn, data = self._prepare_write_conn()
                 changed = False
-                rev = 0
                 try:
                     if key in data.get(section, {}):
                         del data[section][key]
                         conn.execute("DELETE FROM kv WHERE section=? AND key=?", (section, key))
-                        rev = _bump_mirror_rev(conn)
                         conn.execute("COMMIT")
                         changed = True
                     else:
                         conn.execute("ROLLBACK")
                 except BaseException:
-                    try:
-                        conn.execute("ROLLBACK")
-                    except sqlite3.Error:
-                        pass
+                    self._rollback(conn)
                     raise
                 finally:
-                    if not changed:
-                        conn.close()
+                    conn.close()
                 if changed:
-                    self._finalize_committed_write(conn, data, rev)
+                    self._finish_write(data)
             finally:
                 _WRITE_DEPTH.n -= 1
 
@@ -1517,7 +1041,6 @@ class StateStore:
             try:
                 conn, data = self._prepare_write_conn()
                 changed = False
-                rev = 0
                 try:
                     sec = data[section]
                     before = copy.deepcopy(sec)
@@ -1539,132 +1062,20 @@ class StateStore:
                                     (section, k, json.dumps(v, ensure_ascii=False), now_s),
                                 )
                         data[section] = copy.deepcopy(sec)
-                        rev = _bump_mirror_rev(conn)
                         conn.execute("COMMIT")
                         changed = True
                     else:
                         conn.execute("ROLLBACK")
                 except BaseException:
-                    try:
-                        conn.execute("ROLLBACK")
-                    except sqlite3.Error:
-                        pass
+                    self._rollback(conn)
                     raise
                 finally:
-                    if not changed:
-                        conn.close()
+                    conn.close()
                 if changed:
-                    self._finalize_committed_write(conn, data, rev)
+                    self._finish_write(data)
                 return res
             finally:
                 _WRITE_DEPTH.n -= 1
-
-    def _writable(self) -> dict:
-        """返回从磁盘新鲜读取的深拷贝副本，供兼容旧测试调用。"""
-        return copy.deepcopy(self._load(fresh=True))
-
-    def _flush(self, data: dict) -> None:
-        """将整张状态表原子写入 SQLite WAL 主库（供兼容迁移及旧测试直接调用）。"""
-        if self._read_only:
-            raise PermissionError("StateStore 以只读模式打开，禁止写入")
-        with _WRITE_LOCK:
-            _WRITE_DEPTH.n = getattr(_WRITE_DEPTH, "n", 0) + 1
-            try:
-                conn, _cur = self._prepare_write_conn()
-                now_s = _now_iso()
-                clean = {sec: dict(data.get(sec) or {}) for sec in SECTIONS}
-                committed = False
-                rev = 0
-                try:
-                    conn.execute("DELETE FROM kv")
-                    for sec in SECTIONS:
-                        for k, v in clean[sec].items():
-                            conn.execute(
-                                "INSERT INTO kv(section, key, value, updated_at) VALUES (?, ?, ?, ?)",
-                                (sec, k, json.dumps(v, ensure_ascii=False), now_s),
-                            )
-                    rev = _bump_mirror_rev(conn)
-                    conn.execute("COMMIT")
-                    committed = True
-                except BaseException:
-                    try:
-                        conn.execute("ROLLBACK")
-                    except sqlite3.Error:
-                        pass
-                    raise
-                finally:
-                    if not committed:
-                        conn.close()
-                self._finalize_committed_write(conn, clean, rev)
-            finally:
-                _WRITE_DEPTH.n -= 1
-
-    # ---------- 历史文件迁移 ----------
-
-    def _sweep_legacy(self) -> None:
-        """首次启动自动迁移既有 state.json 与更早期的散落状态文件到 SQLite WAL。
-
-        主库里已有的键绝不被旧文件覆盖；旧文件迁入成功后统一改名为 `.migrated` 留档。
-        """
-        if not self.dir.is_dir():
-            return
-        # 第一步：优先将既有 state.json 平滑迁入 state.db（保留 state.json.pre-wal.bak 备份）；
-        # 若两者皆在，走 D-31 三方对账与代次印章校验，识别回退旧版或外部修改并安全合并迁入。
-        if not self.db_path.is_file() and self.json_path.is_file():
-            self._migrate_json_if_needed(fresh=True)
-        elif self.db_path.is_file() and self.json_path.is_file():
-            self._reconcile_mirror_json()
-
-        data = None
-        moved = []
-
-        def take(section: str, key: str, value) -> bool:
-            nonlocal data
-            if value in ("", {}, None) and value is not False:
-                return False
-            if data is None:
-                data = self._writable()
-            if key in data.get(section, {}):
-                return False        # 主库已有值，以主库为准
-            data.setdefault(section, {})[key] = value
-            return True
-
-        for name, (section, key, how) in LEGACY.items():
-            f = self.dir / name
-            if not f.is_file():
-                continue
-            value = _read_legacy(f, how)
-            if value is None:
-                continue
-            take(section, key, value)
-            moved.append(name)
-        for pattern, (section, tmpl, how) in LEGACY_GLOB.items():
-            head, _, tail = pattern.partition("*")
-            for f in sorted(self.dir.glob(pattern)):
-                if f.name in LEGACY:
-                    continue        # 避免 skip-next-shutdown.flag 与 skip-*.flag 重叠
-                stem = f.name[len(head):-len(tail)] if tail else f.name[len(head):]
-                value = _read_legacy(f, how)
-                if value is None:
-                    continue
-                if value == "" and how == "text":
-                    if data is None:
-                        data = self._writable()
-                    data.setdefault(section, {}).setdefault(tmpl.format(stem), "")
-                    moved.append(f.name)
-                    continue
-                take(section, tmpl.format(stem), value)
-                moved.append(f.name)
-        if not moved:
-            return
-        if data is not None:
-            self._flush(data)
-        for name in moved:
-            try:
-                (self.dir / name).replace(self.dir / f"{name}.migrated")
-            except OSError:
-                log.warning("旧状态文件 %s 收不走，下次启动再试（不影响读写）", name)
-        log.info("旧状态文件已迁入 %s：%s", DB_FILE, "、".join(sorted(moved)))
 
 
 # ---------------------------------------------------------------------------

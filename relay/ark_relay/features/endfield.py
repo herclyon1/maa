@@ -510,7 +510,22 @@ def _ef_wanted(title: str) -> bool:
             or ("版本" in title and "预告" in title))
 
 
-def ef_banner_posts(posts: "list[tuple[str, str, int, str]]") -> "list[dict]":
+def _ef_ts(ts, *, cid: str = "", title: str = "") -> "int | None":
+    """解析终末地公告的 Unix 秒级发布时间；缺失返回 None，不伪造 1970-01-01。"""
+    if ts is None or ts == "":
+        return None
+    try:
+        val = int(ts)
+    except (TypeError, ValueError):
+        log.debug("终末地公告 %s「%s」发布时间非法（displayTime=%r）", cid, title, ts)
+        log.warning("终末地公告「%s」发布时间格式不对，已跳过", title, exc_info=True)
+        return None
+    if val <= 0:
+        return None
+    return val
+
+
+def ef_banner_posts(posts: "list[tuple[str, str, int | None, str]]") -> "list[dict]":
     """Read every 特许寻访 notice in `posts` [(cid, title, displayTime, text)].
 
     One dict per banner, newest notice first: who (operator「banner」), start, end,
@@ -527,7 +542,7 @@ def ef_banner_posts(posts: "list[tuple[str, str, int, str]]") -> "list[dict]":
         if launch is None and (m := _EF_LAUNCH.search(text)):
             launch = _ef_dt(m.groups())
     out: list[dict] = []
-    for cid, title, ts, text in sorted(posts, key=lambda p: -int(p[2] or 0)):
+    for cid, title, ts, text in sorted(posts, key=lambda p: -(_ef_ts(p[2], cid=p[0], title=p[1]) or 0)):
         if "特许寻访说明" not in title:
             continue
         six, span = _EF_SIX_UP.search(text), _EF_SPAN.search(text)
@@ -560,7 +575,7 @@ def ef_banner_posts(posts: "list[tuple[str, str, int, str]]") -> "list[dict]":
         pool = re.search(r"「([^」]+)」特许寻访说明", title)
         out.append({"who": six.group(1).strip() + (f"「{pool.group(1)}」" if pool else ""),
                     "start": start, "end": end, "version": version, "how": "；".join(how),
-                    "cid": cid, "posted": int(ts or 0)})
+                    "cid": cid, "posted": _ef_ts(ts, cid=cid, title=title)})
     return out
 
 
@@ -816,7 +831,7 @@ def ef_cms_posts(get=None, max_pages: int = 20) -> "list[tuple[str, str, int, st
         text = body(cid)
         if v and ("预告" in title or "版本更新说明" in title) and _EF_WINDOW.search(text):
             covered.add(v.group(1))
-        posts.append((cid, title, int(it.get("displayTime") or 0), text))
+        posts.append((cid, title, _ef_ts(it.get("displayTime"), cid=cid, title=title), text))
     return posts
 
 

@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _parts import check, fails, fx_dir, require, run_parts, tmpdir
+from _parts import check, fails, fx_dir, require, run_parts, tmpdir, write_mas_yaml
 
 _SHARED = (check, fails, fx_dir, require, tmpdir)
 
@@ -72,7 +72,8 @@ def _part_collect_history_db():
 
         first = by.get("2026-10-28/wuwa/OK-WW-05-18-01")
         if first:
-            check("OK-WW 游戏更新那一趟算过渡、不算失败", (first.transitional, first.failed_tasks), (True, []))
+            check("OK-WW 游戏更新那一趟算过渡且保留失败原文", (first.transitional, first.failed_tasks),
+                  (True, ["游戏更新成功，即将重启任务"]))
             check("OK-WW 脚本名从前缀读出", first.script, "OK-WW")
         okww = by.get("2026-10-28/wuwa/OK-WW-05-19-51")
         check("OK-WW 重跑那一趟成功", bool(okww and okww.ok))
@@ -148,8 +149,8 @@ def _part_collect_history_db():
         collector._db_fail_streak[0] = 0
         for _ in range(5):
             collector._db_rows(bad / "history")
-        warns = [m for lv, m in cap.rows if lv == "WARNING" and "history.db" in m]
-        check("unreadable 5 times in a row: one WARNING (at the 3rd)", len(warns), 1)
+        warns = [m for lv, m in cap.rows if lv == "WARNING" and "历史记录库读不了" in m]
+        check("unreadable 5 times in a row: one WARNING (at the 1st)", len(warns), 1)
         collector._db_rows(history)
         check("read again: the streak is reset", collector._db_fail_streak[0], 0)
         logging.getLogger(collector.log.name).removeHandler(cap)
@@ -219,14 +220,14 @@ def _part_collect_main():
                                     clear_incomplete_items=lambda *a: True),
             notifier=types.SimpleNamespace(send=lambda t, b, **kw: sent.append((t, kw.get("alert", False))) or []),
             _scripts_running=lambda: False)
-        saved = (cr.latest_gathering_run, cr.run_retry, cr._locale, cr.restore_master)
+        saved = (cr.latest_gathering_run, cr.run_retry, cr._locale)
         cr.latest_gathering_run = lambda entries, hist, labels: ({"run_id": "r1"}, list(verdict))
         cr.run_retry = lambda *a, **k: (dict(verdict), "")
-        cr._locale, cr.restore_master = (lambda d: zh), (lambda cfg: "")
+        cr._locale = lambda d: zh
         try:
             cr.maybe_run(eng, now=_dt(2026, 9, 12, 12, 0).astimezone(), day="2026-09-12")
         finally:
-            cr.latest_gathering_run, cr.run_retry, cr._locale, cr.restore_master = saved
+            cr.latest_gathering_run, cr.run_retry, cr._locale = saved
         return sent, sd
 
 
@@ -352,35 +353,7 @@ def _part_collect_main():
 
     print("\n[不再收窄母本路线（2026-10-06「我开的任务是谁说要关的」）；旧版本收窄过的照样改回]")
     check("收窄母本的函数没了", hasattr(cr, "narrow_master"), False)
-    root = tmpdir()
-    mdir = root / "data" / "abc" / "Default" / "ConfigFile"
-    mdir.mkdir(parents=True)
-    FULL_W = ["Route1", "Route2", "Route3", "Route15", "Route16", "Route17"]
-    FULL_V = ["Route4", "Route5", "Route6", "Route13", "Route14"]
-    master = {"instances": [{"tasks": [{"taskName": "AutoCollect", "enabled": True, "optionValues": {
-        "AutoCollectSchedule": {"type": "checkbox", "caseNames": ["AutoCollectScheduleSaturday"]},
-        "AutoCollectValleyIVRareRoutes": {"type": "checkbox", "caseNames": ["Route4"]},
-        "AutoCollectWulingRareRoutes": {"type": "checkbox", "caseNames": ["Route15", "Route16"]},
-        "AutoCollectValleyIVCommonRoutes": {"type": "checkbox", "caseNames": []},
-        "AutoCollectMode": {"type": "select", "caseName": "Always"}}}]}]}
-    (mdir / "mxu-MaaEnd.json").write_text(json.dumps(master, ensure_ascii=False), encoding="utf-8")
-    class Cfg2:
-        automas_dir = root; state_dir = root / "state"
-    (Cfg2.state_dir / "collect-retry").mkdir(parents=True)
-    (Cfg2.state_dir / "collect-retry" / "narrow.json").write_text(json.dumps({
-        "run_id": "2026-09-12/endfield/MaaEnd-10-05-00", "at": "2026-09-12T10:34:00",
-        "lists": {"AutoCollectValleyIVRareRoutes": FULL_V, "AutoCollectWulingRareRoutes": FULL_W,
-                  "AutoCollectValleyIVCommonRoutes": []}}, ensure_ascii=False), encoding="utf-8")
-    back = cr.restore_master(Cfg2)
-    check("改回有说明", "改回原来的 11 条" in back, True)
-    doc = json.loads((mdir / "mxu-MaaEnd.json").read_text(encoding="utf-8"))
-    ov = doc["instances"][0]["tasks"][0]["optionValues"]
-    check("武陵改回", ov["AutoCollectWulingRareRoutes"]["caseNames"], FULL_W)
-    check("四号谷地改回", ov["AutoCollectValleyIVRareRoutes"]["caseNames"], FULL_V)
-    check("排班和模式不动", (ov["AutoCollectSchedule"]["caseNames"], ov["AutoCollectMode"]["caseName"]), (["AutoCollectScheduleSaturday"], "Always"))
-    check("记录删掉了", (Cfg2.state_dir / "collect-retry" / "narrow.json").exists(), False)
-    check("没有记录时改回是空操作", cr.restore_master(Cfg2), "")
-    check("母本里一个字都没再动", json.loads((mdir / "mxu-MaaEnd.json").read_text(encoding="utf-8")), doc)
+    check("历史收窄改回函数已删除（母本不再收窄）", hasattr(cr, "restore_master"), False)
 
     # ---------------------------------------------------------------- silent-failure audit
     import types
@@ -411,10 +384,9 @@ def _part_collect_main():
                                     clear_incomplete_items=lambda *a: True),
         notifier=types.SimpleNamespace(send=lambda *a, **k: []),
         _scripts_running=lambda: False)
-    _saved = (cr.latest_gathering_run, cr.restore_master)
+    _saved = cr.latest_gathering_run
     # What the real one gives: with no labels nothing is recognised as failed.
     cr.latest_gathering_run = lambda entries, hist, labels: ({"run_id": "r1"}, ["AutoCollectRoute15"] if labels else [])
-    cr.restore_master = lambda cfg: ""
     cr._LOCALE_SAID.clear()
     try:
         _LOG.lines.clear()
@@ -428,9 +400,12 @@ def _part_collect_main():
         cr._LOCALE_SAID.clear()
         _LOG.lines.clear()
         cr.maybe_run(_eng, now=_dt2(2026, 9, 12, 12, 0).astimezone(), day="2026-09-12")
-        check("corrupt locale: warned too", len([m for lv, m in _LOG.lines if lv == "WARNING"]), 1)
+        check("corrupt locale: warned too",
+              (any("读取语言对照文件失败" in m for lv, m in _LOG.lines if lv == "WARNING"),
+               any("路线失败文案" in m for lv, m in _LOG.lines if lv == "WARNING")),
+              (True, True))
     finally:
-        cr.latest_gathering_run, cr.restore_master = _saved
+        cr.latest_gathering_run = _saved
 
     # docs/SILENT-FAILURES-AUDIT.md collect_retry.py:235 - a corrupt failures.json was
     # silently reset, so the two-day 复发性 alarm could never fire.
@@ -583,13 +558,13 @@ MaaEnd's debug/on_error; the 10-05 one is recorded to the second only
                                         clear_incomplete_items=lambda *a: True),
             notifier=types.SimpleNamespace(send=lambda t, b, **kw: sent.append((t, b, kw.get("alert", False))) or []),
             _scripts_running=lambda: False)
-        saved = (cr.run_retry, cr._locale, cr.restore_master)
+        saved = (cr.run_retry, cr._locale)
         cr.run_retry = lambda md, routes, *a, **k: (asked.append(list(routes)) or {r: verdict for r in routes}, "")
-        cr._locale, cr.restore_master = (lambda d: ZH), (lambda cfg: "")
+        cr._locale = lambda d: ZH
         try:
             cr.maybe_run(eng, now=datetime(2026, 10, 8, 12, 0, tzinfo=SERVER_TZ), day=day)
         finally:
-            cr.run_retry, cr._locale, cr.restore_master = saved
+            cr.run_retry, cr._locale = saved
         stamp = sd / "collect-retry" / f"{day}.json"
         return asked, sent, (json.loads(stamp.read_text(encoding="utf-8")) if stamp.exists() else {}), (sd, md)
 
@@ -806,9 +781,9 @@ MaaEnd's debug/on_error; the 10-05 one is recorded to the second only
         done_log = log("MaaEnd-06-58-38.log") + "\n2026-10-12 11:32:00 自动执行任务完成\n"
         loot_checks = outcome.maaend_checks(done_log, [P1012], maaend_dir=md_ocr)
         check("核对：路边捡东西不记 RETRY", [c for c in loot_checks if c.kind == outcome.RETRY], [])
-        check("核对：落进「出错截图 1 张（已重试恢复）」且为绿",
-              [(c.label, c.ok) for c in loot_checks if "出错截图" in c.label],
-              [("出错截图 1 张（已重试恢复）", True)])
+        check("核对：不再静默洗白为已重试恢复，未归类出错截图按「界面没卡住」判红",
+              [(c.label, c.ok, "未归类出错截图" in c.detail) for c in loot_checks if c.label == "界面没卡住"],
+              [("界面没卡住", False, True)])
         src_loot = tmpdir() / "MaaEnd-06-58-38-loot.log"
         src_loot.write_text(log("MaaEnd-06-58-38.log"), encoding="utf-8")
         raw_loot = cm.parse_maaend_log(src_loot, md_ocr)
@@ -965,12 +940,12 @@ MaaEnd's debug/on_error; the 10-05 one is recorded to the second only
                                         mark_incomplete=lambda *a: True, clear_incomplete_items=lambda *a: True),
             notifier=types.SimpleNamespace(send=lambda t, b, **kw: sent.append((t, b, kw.get("alert", False))) or []),
             _scripts_running=lambda: False)
-        saved = (cr.run_retry, cr._locale, cr.restore_master)
-        cr.run_retry, cr._locale, cr.restore_master = fake_rr(verdict_of), (lambda d: ZH), (lambda cfg: "")
+        saved = (cr.run_retry, cr._locale)
+        cr.run_retry, cr._locale = fake_rr(verdict_of), (lambda d: ZH)
         try:
             cr.maybe_run(eng, now=datetime(2026, 10, 8, 12, 0, tzinfo=SERVER_TZ), day="2026-10-08")
         finally:
-            cr.run_retry, cr._locale, cr.restore_master = saved
+            cr.run_retry, cr._locale = saved
         return sent, json.loads((sd / "collect-retry" / "2026-10-08.json").read_text(encoding="utf-8"))
 
 
@@ -1020,17 +995,17 @@ def _part_collect_retry_cutoff():
             state=types.SimpleNamespace(read_ledger=lambda d: [], mark_incomplete=lambda *a: True,
                                     clear_incomplete_items=lambda *a: True),
             notifier=types.SimpleNamespace(send=lambda t, b, **kw: []), _scripts_running=lambda: False)
-        saved = (cr.latest_gathering_run, cr.run_retry, cr._locale, cr.restore_master, pc.going_down)
+        saved = (cr.latest_gathering_run, cr.run_retry, cr._locale, pc.going_down)
         cr.latest_gathering_run = lambda entries, hist, labels: ({"run_id": "r1"}, ["AutoCollectRoute15"])
         cr.run_retry = lambda *a, **k: (ran.append(1), ({"AutoCollectRoute15": None}, "中继正在停止，不等开游戏的助手了")
                                         if stopping else ({"AutoCollectRoute15": True}, ""))[1]
-        cr._locale, cr.restore_master = (lambda d: zh), (lambda cfg: "")
+        cr._locale = lambda d: zh
         pc.going_down = lambda: bool(ran) and stopping
         del ran[:], killed[:]
         try:
             cr.maybe_run(eng, now=NOW, day="2026-09-12")
         finally:
-            cr.latest_gathering_run, cr.run_retry, cr._locale, cr.restore_master, pc.going_down = saved
+            cr.latest_gathering_run, cr.run_retry, cr._locale, pc.going_down = saved
         return bool(ran), json.loads(f.read_text(encoding="utf-8"))
 
 
@@ -1077,9 +1052,9 @@ def _part_collect_retry_cutoff():
     eng = types.SimpleNamespace(
         cfg=types.SimpleNamespace(state_dir=sd, maaend_dir=str(sd), history_dir=str(sd), automas_dir=None),
         state=types.SimpleNamespace(read_ledger=lambda d: []), _scripts_running=lambda: True)
-    saved = (cr.latest_gathering_run, cr._locale, cr.restore_master)
+    saved = (cr.latest_gathering_run, cr._locale)
     cr.latest_gathering_run = lambda entries, hist, labels: ({"run_id": "r1"}, ["AutoCollectRoute15"])
-    cr._locale, cr.restore_master = (lambda d: zh), (lambda cfg: "")
+    cr._locale = lambda d: zh
     w = _Messages()
     cr.log.addHandler(w)
     del killed[:]
@@ -1088,7 +1063,7 @@ def _part_collect_retry_cutoff():
         r2 = cr.maybe_run(eng, now=NOW + timedelta(minutes=1), day="2026-09-12")
     finally:
         cr.log.removeHandler(w)
-        cr.latest_gathering_run, cr._locale, cr.restore_master = saved
+        cr.latest_gathering_run, cr._locale = saved
     check("两次都没补（脚本还在跑）", (r1, r2), (False, False))
     check("只报一次没跑完", sum("没跑完" in m for m in w.lines), 1)
     check("只关一次 MaaEnd 和游戏", killed, ["MaaEnd.exe", "Endfield.exe"])
@@ -1322,15 +1297,14 @@ lists an older relay version narrowed go back at the next attempt's start.
                  raw={"maaend_agreement_at": "09:34:28", "maaend_logged_out_at": "10:30:00"})
     check("两样都有：协议窗口优先，不补跑", _mk.eligible(r_both, now_t), False)
 
-    print("\n[旧版本收窄过的母本：新一趟（Tasker.Task.Starting）一开始就改回]")
+    print("\n[新一趟（Tasker.Task.Starting）只清本趟失败表，不再动母本]")
     cfg, f, n = _setup()
-    nf = _old_narrowing(cfg, f, (["Route10"], []))
     w = collect_watch.Watcher(cfg, n)
+    w.feed("\n".join(failed_lines))
+    check("清空前记着没走通的路线", w.failed, ["Route10"])
     notes = w.feed(start_line.replace("10:53:13", "11:21:43"))
-    check("改回有说明", any("改回原来的 12 条" in x for x in notes), True)
-    check("母本改回", _lists(f), FULL)
-    check("收窄记录删掉", nf.exists(), False)
-    check("没有记录时开始一趟什么都不做", w.feed(start_line), [])
+    check("新一趟开始清空失败表且不动母本", (w.failed, notes, _lists(f)), ([], [], FULL))
+    check("没有失败时开始一趟什么都不做", w.feed(start_line), [])
 
     print("\n[只认调度器自己那一行；agent 回显的同一事件不算第二次]")
     cfg, f, n = _setup()
@@ -1356,12 +1330,11 @@ lists an older relay version narrowed go back at the next attempt's start.
     w.poll()
     check("补完那半行就认出失败", w.failed, ["Route10"])
     # Rotation: MaaFW renames the file and starts over; the retry's Task.Starting
-    # lands in the new one.
-    _old_narrowing(cfg, f, (["Route10"], []))
+    # lands in the new one and clears w.failed.
     lp.rename(lp.parent / "maafw.bak.2026.09.14-11.20.24.685.log")
     lp.write_text(start_line.replace("10:53:13", "11:21:43") + "\n", encoding="utf-8")
-    notes = w.poll()
-    check("轮转后读新文件，新一趟开始就改回旧收窄", _lists(f), FULL)
+    w.poll()
+    check("轮转后读新文件，新一趟开始清空失败表且不动母本", (w.failed, _lists(f)), ([], FULL))
     check("偏移量重置到新文件", w._offset, lp.stat().st_size)
 
     print("\n[09-14 的时序：Failed 写进旧文件两秒后就轮转，尾巴要从 .bak 里补读]")
@@ -1394,19 +1367,34 @@ lists an older relay version narrowed go back at the next attempt's start.
 
     print("\n[线程：目录一有变化就读，不用定时]")
     cfg, f, n = _setup()
-    nf = _old_narrowing(cfg, f, (["Route10"], []))
     lp = Path(cfg.maaend_dir) / "debug" / "maafw.log"
     lp.write_text("\n".join(before_failed) + "\n", encoding="utf-8")
-    check("挂上了", collect_watch.start(cfg, n), True)
-    with lp.open("a", encoding="utf-8") as fh:
-        fh.write("\n".join(failed_lines) + "\n" + start_line.replace("10:53:13", "11:21:43") + "\n")
-    # On Windows FILE_NOTIFY_CHANGE_LAST_WRITE fires for the append itself; the Mac
-    # kqueue in watch.py only sees the directory entry, so poke it with a new file.
-    (lp.parent / "mxu-agent-0-1.log").write_text("x", encoding="utf-8")
-    deadline = time.monotonic() + 8
-    while time.monotonic() < deadline and nf.exists():
-        time.sleep(0.2)
-    check("几秒内旧收窄就改回了", (_lists(f), nf.exists()), (FULL, False))
+    _info_seen = []
+
+    class _InfoCap(logging.Handler):
+        def emit(self, record):
+            _info_seen.append(record.getMessage())
+
+    _ic = _InfoCap()
+    collect_watch.log.addHandler(_ic)
+    saved_lvl = collect_watch.log.level
+    collect_watch.log.setLevel(logging.INFO)
+    try:
+        check("挂上了", collect_watch.start(cfg, n), True)
+        fail_end = start_line.replace("Tasker.Task.Starting", "Tasker.Task.Failed").replace("10:53:13", "11:21:43")
+        with lp.open("a", encoding="utf-8") as fh:
+            fh.write("\n".join(failed_lines) + "\n" + fail_end + "\n")
+        # On Windows FILE_NOTIFY_CHANGE_LAST_WRITE fires for the append itself; the Mac
+        # kqueue in watch.py only sees the directory entry, so poke it with a new file.
+        (lp.parent / "mxu-agent-0-1.log").write_text("x", encoding="utf-8")
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline and not any("Route10" in m for m in _info_seen):
+            time.sleep(0.2)
+        check("几秒内目录监听读到新增失败行", any("Route10" in m for m in _info_seen), True)
+    finally:
+        collect_watch.stop_all(timeout=2.0)
+        collect_watch.log.removeHandler(_ic)
+        collect_watch.log.setLevel(saved_lvl)
 
     print("\n[没有 MaaEnd 目录就不挂监听，并说明]")
     class _NoDir:
@@ -1429,9 +1417,7 @@ def _part_makeup_main():  # noqa: C901
 
     TMP = tmpdir()
     AUTOMAS = TMP / "AUTO-MAS"
-    (AUTOMAS / "config").mkdir(parents=True)
-    (AUTOMAS / "config" / "QueueConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
-    (AUTOMAS / "config" / "ScriptConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
+    write_mas_yaml(AUTOMAS, scripts=[], queues=[])
     HIST = TMP / "history"
     HIST.mkdir()
     os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS),
@@ -2048,23 +2034,21 @@ def _part_makeup_main():  # noqa: C901
                "servicemanager", "win32process", "win32security", "win32ts", "win32profile", "wmi", "pythoncom"):
         sys.modules.setdefault(_n, _Stub(_n))
     import boot_stages
-    from ark_relay.features import collect_retry
     from ark_relay.features import gameupdate
     from ark_relay.core import mastercfg
     saved_fns = (gameupdate.spmed_check, mastercfg.prune_maaend_orphans,
-                 mastercfg.migrate_maaend_options, collect_retry.restore_master, eng_mod._automas_snapshot)
+                 mastercfg.migrate_maaend_options, eng_mod._automas_snapshot)
     gameupdate.spmed_check = lambda cfg: ""
     mastercfg.prune_maaend_orphans = mastercfg.migrate_maaend_options = lambda a, b: (0, "")
-    collect_retry.restore_master = lambda cfg: ""
     try:
         for label, snap, ago, restored in (
                 ("补跑 2 分钟前派出、AUTO-MAS 说终末地还在跑 → 不改回",
-                 {"tasks": [{"task_info": [{"name": "MaaEnd", "status": "运行"}]}]}, 2, False),
+                 {"tasks": [{"task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "MaaEnd", "status": "运行"}}}}}}]}, 2, False),
                 ("AUTO-MAS 说终末地跑完了 → 改回",
-                 {"tasks": [{"task_info": [{"name": "MaaEnd", "status": "完成"}]}]}, 2, True),
+                 {"tasks": [{"task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "MaaEnd", "status": "完成"}}}}}}]}, 2, True),
                 ("AUTO-MAS 问不到（刚开机）→ 改回", None, 2, True),
                 ("补跑是 30 分钟前派的、早没动静 → 改回",
-                 {"tasks": [{"task_info": [{"name": "MaaEnd", "status": "运行"}]}]}, 30, True)):
+                 {"tasks": [{"task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "MaaEnd", "status": "运行"}}}}}}]}, 30, True)):
             root7 = put_master(MSTASH)
             cfg7 = types.SimpleNamespace(automas_dir=root7, state_dir=tmpdir(), maaend_dir=FX)
             now7 = datetime.now(tz=SERVER_TZ)
@@ -2077,7 +2061,7 @@ def _part_makeup_main():  # noqa: C901
             check(label, master_of(root7) == MSTASH, restored)
     finally:
         (gameupdate.spmed_check, mastercfg.prune_maaend_orphans,
-         mastercfg.migrate_maaend_options, collect_retry.restore_master, eng_mod._automas_snapshot) = saved_fns
+         mastercfg.migrate_maaend_options, eng_mod._automas_snapshot) = saved_fns
 
     print("\n[补跑算中继自己派的：commands.run_script 记下「脚本 MaaEnd」，关机判断读它，不靠更新重跑的时刻]")
     from ark_relay.features import commands
@@ -2205,17 +2189,15 @@ def _part_hand_started_retry():
     """A task a person started at AUTO-MAS that retried inside itself gives one outcome."""
     import json
     import os
-    from datetime import datetime, timedelta
-
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
 
     FX = fx_dir(Path(__file__), "fixtures") / "hand-started-1016"
     REAL_DAY = "2026-10-16"
     TMP = tmpdir()
     AUTOMAS = TMP / "AUTO-MAS"
-    (AUTOMAS / "config").mkdir(parents=True)
+    write_mas_yaml(AUTOMAS, scripts=[], queues=[])
     (AUTOMAS / "debug").mkdir()
-    (AUTOMAS / "config" / "QueueConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
-    (AUTOMAS / "config" / "ScriptConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
     HIST = TMP / "history"
     HIST.mkdir()
     os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS),
@@ -2228,7 +2210,7 @@ def _part_hand_started_retry():
     from ark_relay.core.config import SERVER_TZ, Config, RunRecord
     from ark_relay.core.ledger import State
     from ark_relay.features import handle
-    from ark_relay.features import collect_retry, makeup, makeup as marker
+    from ark_relay.features import makeup, makeup as marker
 
 
     TODAY = datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d")
@@ -2240,10 +2222,34 @@ def _part_hand_started_retry():
 
 
     (AUTOMAS / "debug" / "app.log").write_bytes(moved((FX / "app.log").read_bytes()))
-    DAY_DIR = HIST / TODAY / "endfield"
-    DAY_DIR.mkdir(parents=True)
-    for f in (FX / "history" / REAL_DAY / "endfield").iterdir():
-        (DAY_DIR / f.name).write_bytes(moved(f.read_bytes()))
+    # Populate v5.8+ data/history.db + history/<TODAY>/<rid>/0.log from the fixture pairs
+    (TMP / "data").mkdir(parents=True, exist_ok=True)
+    _con = sqlite3.connect(TMP / "data" / "history.db")
+    _con.execute(
+        "CREATE TABLE records ("
+        "id TEXT PRIMARY KEY, time TEXT NOT NULL, timestamp REAL NOT NULL, "
+        "date TEXT NOT NULL, username TEXT NOT NULL, script_name TEXT NOT NULL, "
+        "status TEXT NOT NULL, message TEXT NOT NULL, data TEXT NOT NULL, "
+        "log_path TEXT, log_text_fallback TEXT, storage_errors TEXT NOT NULL)"
+    )
+    _utc4 = timezone(timedelta(hours=4))
+    for _idx, _jf in enumerate(sorted((FX / "history" / REAL_DAY / "endfield").glob("*.json")), 1):
+        _jdoc = json.loads(_jf.read_text(encoding="utf-8"))
+        _msg = _jdoc.get("maaend_result", "")
+        _hms = _jf.stem.removeprefix("MaaEnd-").split("-")
+        _dt4 = datetime(*map(int, TODAY.split("-")), int(_hms[0]), int(_hms[1]), int(_hms[2]), tzinfo=_utc4)
+        _rid = f"hs1016-{_idx:04d}-0000-0000-000000000000"
+        _rel = f"{TODAY}/{_rid}/0.log"
+        _lp = HIST / _rel
+        _lp.parent.mkdir(parents=True, exist_ok=True)
+        _lp.write_bytes(moved(_jf.with_suffix(".log").read_bytes()))
+        _con.execute(
+            "INSERT INTO records VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (_rid, _dt4.isoformat(), _dt4.timestamp(), TODAY, "endfield", "MaaEnd",
+             "ok" if _msg == "Success!" else "error", _msg, "{}", _rel, "", "[]"),
+        )
+    _con.commit()
+    _con.close()
 
 
     class Notes:
@@ -2260,7 +2266,6 @@ def _part_hand_started_retry():
     handle._ship_evidence = lambda eng, rec: ""
     handle._weekly_gates = lambda eng, rec: None
     handle._push_unverified = lambda eng, rec: None   # task screenshots are not in the fixture
-    collect_retry.restore_master = lambda cfg: ""
     dispatched = []
     makeup._dispatch = lambda script: (dispatched.append(script), (True, "ok"))[1]
     makeup._kill_game = lambda: None
@@ -2538,10 +2543,8 @@ its failures are pushed like any other's, saying whose run it was.
 
     TMP = tmpdir()
     AUTOMAS = TMP / "AUTO-MAS"
-    (AUTOMAS / "config").mkdir(parents=True)
+    write_mas_yaml(AUTOMAS, scripts=[], queues=[])
     (AUTOMAS / "debug").mkdir()
-    (AUTOMAS / "config" / "QueueConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
-    (AUTOMAS / "config" / "ScriptConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
     HIST = TMP / "history"
     HIST.mkdir()
     os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS),
@@ -2707,7 +2710,7 @@ its failures are pushed like any other's, saying whose run it was.
         got = [trigger._read_dispatches(sd) for _ in range(3)]
         check("corrupt: still []", got, [[], [], []])
         check("corrupt: one WARNING naming the consequence",
-              len([ln for ln in _w.lines if "当成有人手动开的" in ln and trigger.DISPATCH_FILE in ln]), 1)
+              len([ln for ln in _w.lines if "当成有人手动开的" in ln]), 1)
         (sd / trigger.DISPATCH_FILE).write_text("[]", encoding="utf-8")
         trigger._read_dispatches(sd)
         (sd / trigger.DISPATCH_FILE).write_text("{bad", encoding="utf-8")
@@ -2737,13 +2740,13 @@ def _part_collect_retry_robustness():
     saved_any = winproc.any_running
     saved_term = winproc.terminate_by_name
     try:
-        print("[_running: 走 winproc.any_running，UNKNOWN 时降级返回空集并记一条纯中文告警]")
+        print("[_running: 走 winproc.any_running，UNKNOWN 时返回 None 保守拒启并记一条纯中文告警]")
         winproc.any_running = lambda names: (winproc.ProcState.ALIVE, {"MaaEnd.exe"} & set(names))
         check("_running matches running targets", cr._running(("MaaEnd.exe", "Endfield.exe")), {"MaaEnd.exe"})
 
         warns.lines.clear()
         winproc.any_running = lambda names: (winproc.ProcState.UNKNOWN, set())
-        check("_running on UNKNOWN returns empty set instead of hanging", cr._running(("MaaEnd.exe",)), set())
+        check("_running on UNKNOWN returns None fail-closed instead of guessing", cr._running(("MaaEnd.exe",)), None)
         check("_running logs one plain-Chinese WARNING",
               (len(warns.lines), [texts.plain(m) for m in warns.lines]), (1, [[]]))
 
@@ -3074,7 +3077,7 @@ def _part_oss_kuro_polib_structlog_tenacity():
     po_file.write_text(po_text, encoding="utf-8")
     saved_po_cache = plan._OKWW_PO_CACHE
     try:
-        plan._OKWW_PO_CACHE = None
+        plan._OKWW_PO_CACHE = {}
         zh = plan._okww_zh(po_root)
         check("plan._okww_zh 复用 polib 过滤 fuzzy 且读出多行译文",
               (zh.get("Forgery Challenge"), "Fuzzy Task" in zh), ("凝素领域", False))
@@ -3392,7 +3395,6 @@ def _part_preaudit_p2_p3_fixes():
     import ast
     import io
     import json
-    import sqlite3
     import threading
     import types
     import urllib.error
@@ -3432,7 +3434,7 @@ def _part_preaudit_p2_p3_fixes():
     pf2.write_text(adj_po, encoding="utf-8")
     saved_cache2 = plan._OKWW_PO_CACHE
     try:
-        plan._OKWW_PO_CACHE = None
+        plan._OKWW_PO_CACHE = {}
         check("plan._okww_zh 复用统一解析结果完全一致", plan._okww_zh(po_dir2), dict(want_pairs))
     finally:
         plan._OKWW_PO_CACHE = saved_cache2
@@ -3582,18 +3584,28 @@ def _part_preaudit_p2_p3_fixes():
         config.IS_WINDOWS = saved_is_win
 
     print("[9. P2-4/5 & P3-2/4/5: healthcheck 坏库回退、shutdown 兜底、winproc 纯中文、trigger strip、banners 线程私有、smoke state_dir]")
-    # healthcheck.read_modes 坏 state.db 回退完好 state.json
+    # healthcheck.read_modes 只读 state.db：读得出照实给 modes；坏库照实报错，不退回任何 state.json
     hc_src = (Path(__file__).resolve().parents[2] / "scripts" / "mac" / "lib" / "healthcheck.py").read_text(encoding="utf-8")
     hc_tree = ast.parse(hc_src)
     rm_node = next(n for n in hc_tree.body if isinstance(n, ast.FunctionDef) and n.name == "read_modes")
-    hc_ns = {"json": json, "sqlite3": sqlite3, "Path": Path}
+    hc_ns = {"Path": Path}
     exec(compile(ast.Module(body=[rm_node], type_ignores=[]), "healthcheck.py", "exec"), hc_ns)
+    from ark_relay.core.statestore import StateCorruptError, StateStore
     hc_dir = tmpdir("p2-4-hc-") / "state"
     hc_dir.mkdir()
-    (hc_dir / "state.db").write_bytes(b"corrupt-sqlite-bytes-not-a-db")
-    (hc_dir / "state.json").write_text(json.dumps({"modes": {"debug_until": "2026-11-29T12:00:00+08:00"}}), encoding="utf-8")
-    check("healthcheck.read_modes 坏 state.db 时回退读完好 state.json",
+    StateStore(hc_dir).set("modes", "debug_until", "2026-11-29T12:00:00+08:00")
+    check("healthcheck.read_modes 从 state.db 读出 modes",
           hc_ns["read_modes"](hc_dir), {"debug_until": "2026-11-29T12:00:00+08:00"})
+    hc_bad = tmpdir("p2-4-hc-bad-") / "state"
+    hc_bad.mkdir()
+    (hc_bad / "state.db").write_bytes(b"corrupt-sqlite-bytes-not-a-db")
+    (hc_bad / "state.json").write_text(json.dumps({"modes": {"debug_until": "2026-11-29T12:00:00+08:00"}}), encoding="utf-8")
+    try:
+        hc_ns["read_modes"](hc_bad)
+        hc_bad_got = "NO_ERROR"
+    except StateCorruptError:
+        hc_bad_got = "StateCorruptError"
+    check("healthcheck.read_modes 坏 state.db 照实报损坏（不拿旁边的 state.json 顶替）", hc_bad_got, "StateCorruptError")
 
     # shutdown._handle_alarm_hold_side_effects 捕 collect_retry 异常并继续补发进度
     orig_cr = collect_retry.maybe_run

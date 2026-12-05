@@ -326,19 +326,12 @@ def log_reaches(events: list, t0: datetime) -> bool:
     return any(lo <= w < t0 for w, _, _ in events)
 
 
-# Runs in a row with a task left unread before that counts: machine check #28 FAILs and
-# the ledger calls those tasks unbacked (core.maaend_unverified). A task is unread when
-# MaaFW's log holds none of the four, or when it holds no run of this task and does not
-# reach back to its start (log_reaches). One such run is left unjudged: MaaEnd clears
-# its debug folder when it restarts, MaaFW rotates its log, and a folder that is not
-# configured or not readable says nothing about the game.
-TRAIL_MISS_FAIL = 2
-
-
 def trail_unread(e: dict) -> bool:
-    """A booked trail_entry left unread. A row booked before the 「unread」 key read a
-    missing task as unread only when none of the four was found, and then its
-    raw['tasks_trail_miss'] is above 0 - which the callers ask first."""
+    """A booked trail_entry left unread: MaaFW's log holds none of the four, or holds no
+    run of this task and does not reach back to its start (log_reaches). Such a task is
+    unbacked (core.maaend_unverified) from the first run it happens in. A row booked
+    before the 「unread」 key read a missing task as unread only when none of the four
+    was found."""
     return bool(e.get("unread", not e.get("found", True)))
 
 _RUN_LINE = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)[.\d]*\] (.+)$", re.M)
@@ -451,8 +444,9 @@ _FAILED_LIST = re.compile(r"失败[:：]\s*(.+)$")
 def _maaend_all_done(text: str, failed: "list[str] | None" = None) -> bool:
     """MaaEnd's own log shows the whole round finished: every 「任务开始」has a
     「任务完成」with the same name, there is no 「任务失败」at all, at least one
-    task ran, and either the round reached its closing task (`_maaend_round_closed`)
-    or every task AUTO-MAS lists as failed (`failed`) is one it could not name.
+    task ran, every task AUTO-MAS lists as failed (`failed`) either started or is a key
+    it could not name, and the round reached its closing task (`_maaend_round_closed`).
+    A round that never closed is not finished, whatever AUTO-MAS could or could not name.
     """
     started = [_strip_emoji(m.group(1)) for m in _END_TASK_START.finditer(text)]
     done = Counter(_strip_emoji(m.group(1)) for m in _END_TASK_DONE.finditer(text))
@@ -462,9 +456,7 @@ def _maaend_all_done(text: str, failed: "list[str] | None" = None) -> bool:
         return False
     if failed and any(not _AUTOMAS_KEY.fullmatch(n) and n not in started for n in failed):
         return False
-    if _maaend_round_closed(text):
-        return True
-    return bool(failed) and all(_AUTOMAS_KEY.fullmatch(n) for n in failed)
+    return _maaend_round_closed(text)
 
 
 _AUTOMAS_KEY = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
@@ -1593,8 +1585,9 @@ def parse_maaend_log(log_path: Path, maaend_dir=None) -> dict:
         out["tasks_done"] = tasks
         # What each finished task left in the log besides 「任务完成」 (core.task_unverified).
         out["tasks_evidence"] = task_evidence(text)
+    # Every 「任务失败」 counts, the closing 「结束进程」 included: a round that could not
+    # end its game process did not close.
     failed = [_strip_emoji(m.group(1)) for m in _END_TASK_FAIL.finditer(text)]
-    failed = [f for f in failed if "结束进程" not in f]
     if failed:
         out["tasks_failed"] = list(dict.fromkeys(failed))
     # The framework logs run to ~90 MB each; read them only when a claim click

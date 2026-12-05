@@ -5,8 +5,8 @@ ok-script 在启动时会执行工作目录下 `ok_tasks/` 里的 `.py` 文件�
 `ok_tasks/ark_overrides.py` 落盘（目标目录严格 1 个文件、零 `BaseTask` 子类、`-t 1 -e` 下标零偏移，
 同字节跳过不触碰 `mtime` 防热重载重复套壳）。
 
-上游兼容性校验已彻底拔除 6 处全文源码 SHA 死盯，改为结构契约＋参数签名探针；报告新鲜度同时校验
-`overlay_sha`（已安装文件字节 SHA-256 前 16 位）与 `mtime`/`written_ts`，根治同秒重装误读旧报告（#208）。
+上游兼容性校验已彻底拔除 6 处全文源码 SHA 死盯，改为结构契约＋参数签名探针；报告新鲜度只认
+`overlay_sha`（已安装文件字节 SHA-256 前 16 位），根治同秒重装误读旧报告（#208）。
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ import logging
 import re
 from pathlib import Path
 
-from ark_relay.core import texts
+from ark_relay.core import config as _config, texts
 from ark_relay.core.config import atomic_write_text, master_config_dir, programdata_path, read_json_loud
 
 log = logging.getLogger("ark.okww_overlay")
@@ -50,9 +50,10 @@ _TARGET_CN: dict[str, str] = {
     "TacetTask.use_stamina": "无音区体力消耗",
     "ForgeryTask.farm_forgery": "凝素领域刷图",
     "SimulationTask.farm_simulation": "模拟领域刷图",
-    "BaseWWTask.walk_to_treasure": "打完副本走去宝箱（只读观测）",
-    "BaseWWTask.find_f_with_text": "找交互键（只读观测）",
-    "BaseWWTask.pick_f": "按交互键（只读观测）",
+    "BaseWWTask.tr": "任务日志英文原文保留",
+    "BaseWWTask.walk_to_treasure": "打完副本走去宝箱",
+    "BaseWWTask.find_f_with_text": "找交互键对齐领取",
+    "BaseWWTask.pick_f": "按交互键防越箱重试",
     "NightmareNestTask.find_nest": "梦魇巢穴定位",
     "NightmareNestTask.get_nest_to_go": "梦魇巢穴目标选取",
     "NightmareNestTask.combat_nest": "梦魇巢穴战斗",
@@ -124,10 +125,10 @@ MASTER_POINTER = Path(programdata_path("ark-okww-master.txt"))
 
 _FILES_DIR = Path(__file__).with_name("okww_files")
 _PARTS_DIR = _FILES_DIR / "parts"
-_SOURCE = _FILES_DIR / "ark_overrides.tasks.py"
+# 覆盖层源码只有 parts/ 这一份：装进 OK-WW 的、测试和门禁读的都是 source_text() 当场拼出来的文本。
 # 确定性装配顺序：common 居首（保留模块文档字符串与全局导入），entry 居末（执行安装与写报告）。
-# 子模块使用 .py.txt 模板后缀：既被 make-manifest.py / packaging/build.py / selfupdate.py 完整打进游戏机包，
-# 又不会让仓库级 .py 静态扫描器（如 USER-SWITCHES 门禁）把模板碎片与装配体 ark_overrides.tasks.py 重复计数。
+# 子模块使用 .py.txt 模板后缀：被 make-manifest.py / packaging/build.py / selfupdate.py 完整打进游戏机包，
+# 又不会被当成中继自己的模块导入或被逐文件的 .py 扫描器当成残缺代码。
 PART_FILES = (
     "common.py.txt",
     "weekly_boss.py.txt",
@@ -144,9 +145,9 @@ _NEST_TOP_BASELINE = 0.25
 
 
 def assemble_source() -> str:
-    """将仓库 `okww_files/parts/` 下业务子模块按固定顺序确定性组装为单份 `ark_overrides.py` 文本。"""
-    if not _PARTS_DIR.is_dir():
-        return _SOURCE.read_text(encoding="utf-8")
+    """将仓库 `okww_files/parts/` 下业务子模块按固定顺序确定性组装为单份 `ark_overrides.py` 文本。
+
+    缺任何一片就抛 OSError（不退回别的副本），install() 照常把它报成装不上。"""
     chunks: list[str] = []
     for idx, name in enumerate(PART_FILES):
         raw = (_PARTS_DIR / name).read_text(encoding="utf-8").replace("\r\n", "\n").rstrip("\n")
@@ -163,10 +164,14 @@ def source_text() -> str:
 
 
 def file_sha(path: Path) -> str:
-    """计算目标文件字节的 SHA-256 前 16 位；文件不可读时返回空串。"""
+    """计算目标文件字节的 SHA-256 前 16 位；文件不可读时记录告警并返回空串。"""
     try:
         return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
-    except OSError:
+    except FileNotFoundError:
+        return ""
+    except OSError as exc:
+        log.debug("计算 OK-WW 改动文件 %s 摘要失败：%s", path.name, exc)
+        log.warning("计算鸣潮脚本改动文件校验值失败", exc_info=True)
         return ""
 
 
@@ -206,11 +211,18 @@ def install(okww_dir) -> str:
         if dest.is_file() and dest.read_bytes() == data:
             _pending.clear()
             return ""
-        if okww_running():
+        running = okww_running()
+        if running is True:
             # OK-WW 运行中暂缓替换；等中继下次自启任务或预更新关掉 OK-WW 后由 retry_pending 补装。
             _pending["dir"] = okww_dir
             return ("OK-WW 正在运行，中继的改动文件这次先不换（换了它会把新文件再执行一遍，改动套两层），"
                     "中继下次自己开跑或预更新前再装")
+        if running is None and (_config.IS_WINDOWS or okww_running is not _DEFAULT_OKWW_RUNNING):
+            # 进程表不可读时严格 fail-closed：绝不冒险热覆盖导致双层套壳，记 WARNING 并挂入待重试。
+            _pending["dir"] = okww_dir
+            log.warning("程序列表读不到，无法确认 OK-WW 是否正在运行，为防热覆盖双层套壳暂缓更换改动文件")
+            return ("程序列表读不到，无法确认 OK-WW 是否正在运行，中继的改动文件这次先不换，"
+                    "等程序列表恢复或下次发车/预更新前再装")
         dest.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_text(dest, want)
         if dest.read_bytes() != data:
@@ -234,7 +246,7 @@ def retry_pending(where: str) -> str:
     try:
         line = install(_pending["dir"])
     except OverlayTrouble as exc:
-        _pending.clear()
+        # 保留 _pending["dir"]，允许后续发车或预更新再次补装（不因瞬态占用永久放弃重试）
         log.warning("%s：%s", where, exc)
         return str(exc)
     if "dir" in _pending:
@@ -256,9 +268,12 @@ def okww_running() -> "bool | None":
     from ark_relay.core.config import OKWW_CMDLINE, PYTHON_HOSTS  # noqa: PLC0415
     rows = procs.python_processes(hosts=PYTHON_HOSTS, warn=False)
     if rows is None:
-        log.info("程序列表读不到，不知道 OK-WW 开没开着，照常装中继的改动文件")
+        log.warning("程序列表读不到，无法确认 OK-WW 是否正在运行")
         return None
     return any(OKWW_CMDLINE in cmd.lower() for _pid, cmd in rows)
+
+
+_DEFAULT_OKWW_RUNNING = okww_running
 
 
 def write_master_pointer(automas_dir) -> str:
@@ -291,43 +306,22 @@ def last_report() -> dict:
 
 
 def _report_is_stale(got: dict, okww_dir) -> bool:
-    """校验磁盘报告是否已过期（#208）：优先严校 overlay_sha，无该字段的旧报告才按 mtime/written_ts 判过期。
-
-    - 报告带 `overlay_sha`：
-      - 与当前已安装 `ark_overrides.py` 的 SHA 不一致 → 立即判过期（即便同秒或时间戳更新）；
-      - 与当前已安装文件的 SHA 严格一致 → 就是同一份代码写下的有效报告，不因单纯 touch mtime 误判过期；
-    - 报告缺 `overlay_sha`（旧格式）：
-      - 已安装文件已支持写出 `overlay_sha` → 必为升级前遗留旧报告，直接判过期；
-      - 否则退回按文件 `mtime` 与 `written_ts` 判过期。
-    """
+    """校验磁盘报告是否已过期（#208）：报告里的 `overlay_sha` 必须等于当前已安装 `ark_overrides.py`
+    的 SHA，不一致或报告里没有这一项（现行覆盖层每次都写它）都判过期；同一份代码写下的报告
+    不因单纯 touch mtime 误判过期。"""
     if okww_dir is None:
         return False
     dest = target(okww_dir)
     if dest is None or not dest.is_file():
-        return False
-    try:
-        dest_bytes = dest.read_bytes()
-    except OSError:
-        return False
-    cur_sha = hashlib.sha256(dest_bytes).hexdigest()[:16]
-    rep_sha = str(got.get("overlay_sha") or "").strip()
-    if rep_sha:
-        return rep_sha != cur_sha
-    # 无 overlay_sha 的旧格式报告：若当前覆盖层已支持写出 overlay_sha，必为升级前遗留旧报告。
-    if b'"overlay_sha"' in dest_bytes:
+        log.warning("已安装的 OK-WW 改动文件不存在（%s），上次覆盖层启动报告视为过期", dest)
         return True
     try:
-        dest_mtime = dest.stat().st_mtime
-        rep_mtime = REPORT.stat().st_mtime
-    except OSError:
-        return False
-    if rep_mtime <= dest_mtime:
+        cur_sha = hashlib.sha256(dest.read_bytes()).hexdigest()[:16]
+    except OSError as exc:
+        log.debug("读取已安装的 OK-WW 改动文件失败：%s", exc)
+        log.warning("读取已安装的鸣潮脚本改动文件失败，上次启动报告视为过期", exc_info=True)
         return True
-    written_ts = got.get("written_ts")
-    if isinstance(written_ts, (int, float)) and not isinstance(written_ts, bool):
-        if written_ts < dest_mtime:
-            return True
-    return False
+    return str(got.get("overlay_sha") or "").strip() != cur_sha
 
 
 def report_snapshot() -> dict:
@@ -398,7 +392,9 @@ def _error_line(got: dict, err: str) -> str:
                           if isinstance(s, dict)]
     try:
         sites = [f"{c}.{m}" for c, m in _SITE.findall(source_text())]
-    except (OSError, UnicodeDecodeError):
+    except (OSError, UnicodeDecodeError) as exc:
+        log.debug("读取覆盖层源码汇总挂载点失败：%s", exc)
+        log.warning("读取鸣潮改动源码汇总清单失败", exc_info=True)
         sites = []
     missing_raw = [t for t in dict.fromkeys(sites)
                    if not any(a == t or a.endswith("." + t) for a in done)]
@@ -457,11 +453,15 @@ def contracts(text: str | None = None) -> dict:
     if text is None:
         try:
             text = source_text()
-        except (OSError, UnicodeDecodeError):
+        except (OSError, UnicodeDecodeError) as exc:
+            log.debug("读取覆盖层源码解析契约表失败：%s", exc)
+            log.warning("读取鸣潮改动源码核对清单失败", exc_info=True)
             return {}
     try:
         tree = ast.parse(text)
-    except (SyntaxError, ValueError):
+    except (SyntaxError, ValueError) as exc:
+        log.debug("解析覆盖层契约表语法失败：%s", exc)
+        log.warning("解析鸣潮改动源码核对清单语法失败", exc_info=True)
         return {}
     for node in tree.body:
         if (isinstance(node, ast.Assign) and len(node.targets) == 1
@@ -855,8 +855,9 @@ def drift_line(okww_dir, state_dir=None) -> str:
             return ""
         if mark is not None:
             atomic_write_text(mark, sig)
-    except OSError:
-        pass
+    except OSError as exc:
+        log.debug("读写 OK-WW 漂移去重标记 %s 失败：%s", mark, exc)
+        log.warning("读写鸣潮脚本改动核对去重记录失败", exc_info=True)
     for d in found:
         log.debug("OK-WW 静态探针命中：what=%s got=%s adapt=%s detail=%s",
                   d.get("what"), d.get("got"), d.get("adapt"), d.get("detail", ""))

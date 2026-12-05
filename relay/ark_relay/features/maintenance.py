@@ -83,7 +83,16 @@ def update_hint(now: datetime | None = None, fetch=None, strict: bool = False) -
             head = str(it.get("header") or it.get("title") or "")
             if "版本更新说明" not in head:
                 continue
-            at = datetime.fromtimestamp(int(it.get("startAt") or 0), tz=SERVER_TZ)
+            raw_ts = it.get("startAt")
+            try:
+                ts_val = int(raw_ts)
+            except (TypeError, ValueError):
+                ts_val = 0
+            if ts_val <= 0:
+                log.debug("终末地版本更新公告「%s」缺少有效 startAt（%r），跳过", head, raw_ts)
+                log.warning("终末地版本更新公告「%s」缺少有效 startAt，已跳过", head)
+                continue
+            at = datetime.fromtimestamp(ts_val, tz=SERVER_TZ)
             if at.date() != now.date():
                 continue
             m = re.search(r"「([^」]+)」", head)
@@ -94,6 +103,8 @@ def update_hint(now: datetime | None = None, fetch=None, strict: bool = False) -
             tape.answer("web", _URL, error=exc)
         if strict:
             raise
+        log.debug("终末地官方公告更新提示读取失败（%s: %s）", type(exc).__name__, exc)
+        log.warning("终末地官方公告更新提示读取失败", exc_info=True)
         return ""
     return ""
 
@@ -127,9 +138,12 @@ def _limit(timeout: float) -> float:
 
 
 def _read_whole(req, end: float, limit: float, *,
-                pin_ip: str = "", peer_box: "list[str] | None" = None) -> str:
+                pin_ip: str = "", peer_box: "list[str] | None" = None,
+                resp_box: "list | None" = None) -> str:
     """One request, read to the end unless time.monotonic() passes `end` first."""
     with open_domestic_url(req, timeout=limit, pin_ip=pin_ip, opener=urllib.request.urlopen) as r:
+        if resp_box is not None:
+            resp_box.append(r)
         req.status = getattr(r, "status", None)     # for the day's tape (_get)
         if peer_box is not None:
             peer_box[0] = netretry.response_peer_ip(r)
@@ -158,15 +172,16 @@ def _read_whole(req, end: float, limit: float, *,
 
 
 def _try(req, limit: float, *, pin_ip: str = "", peer_box: "list[str] | None" = None) -> str:
-    """_read_whole within `limit` seconds. In a thread of its own: a stalled DNS
-    lookup or a server that dribbles its headers is out of the body loop's reach; it
-    is left to end at its socket time-out."""
+    """_read_whole within `limit` seconds. In a thread of its own so a stalled DNS
+    or header dribble cannot exceed `limit`; if timed out after a response object
+    was opened, actively close it to unblock the worker instead of leaking sockets."""
     end = time.monotonic() + limit
     box: dict = {}
+    resp_box: list = []
 
     def run():
         try:
-            box["page"] = _read_whole(req, end, limit, pin_ip=pin_ip, peer_box=peer_box)
+            box["page"] = _read_whole(req, end, limit, pin_ip=pin_ip, peer_box=peer_box, resp_box=resp_box)
         except BaseException as exc:  # noqa: BLE001 - handed to the caller as is
             box["exc"] = exc
 
@@ -174,6 +189,12 @@ def _try(req, limit: float, *, pin_ip: str = "", peer_box: "list[str] | None" = 
     worker.start()
     worker.join(limit)
     if worker.is_alive():
+        for r in list(resp_box):
+            try:
+                r.close()
+            except Exception:  # noqa: BLE001
+                pass
+        worker.join(0.1)
         raise TimeoutError("timed out")
     if "exc" in box:
         raise box["exc"]

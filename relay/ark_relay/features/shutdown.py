@@ -7,6 +7,7 @@ countdown when a phone order asks for it.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -103,11 +104,18 @@ def _shift_queues(eng, now: datetime, booted: datetime) -> list[dict]:
     No two-hour cut-off as in recent_due_queues' default: an OK-WW shift can run for two
     hours, and its end would fall out of the window it began in. A shift the stage gate
     emptied (stagegate.recent_pulled) is a shift too.
+    今日已按 skip_today 有意跳过的队列（missed._sat_out 为真）不计入本轮到点排期：
+    既严守 D-1010「跳过不关机」，也防止恢复定时后触发假 LANDING_UNSEEN 告警与假 alarm_hold（#233）。
     """
+    from ark_relay.features import handle as missed  # noqa: PLC0415
     window = int((now - booted).total_seconds() // 60) + 1
     found = (plan.recent_due_queues(eng.cfg.automas_dir, now, window_minutes=window)
              + stagegate.recent_pulled(eng.cfg.state_dir, now, window_min=window))
-    return [q for q in found if q["due"] >= booted]
+    return [
+        q for q in found
+        if q["due"] >= booted
+        and not missed._sat_out(eng, q["due"].astimezone(SERVER_TZ).strftime("%Y-%m-%d"), q["name"])
+    ]
 
 
 BOOT_UNKNOWN = "看不出这次是什么时候开的机"
@@ -192,6 +200,14 @@ def _incomplete_unfixed(e: dict) -> str:
     return why
 
 
+_LEADING_EMOJI = re.compile(r"^[^\u4e00-\u9fffA-Za-z0-9]+")
+
+
+def _strip_task_emoji(name: str) -> str:
+    """去掉任务名前缀 emoji/符号，避免跨模块导入 collector_maaend 私有 helper。"""
+    return _LEADING_EMOJI.sub("", str(name or "")).strip()
+
+
 def _shift_unfixed(shift: list[dict], entries: list[dict], off: "set[int] | frozenset" = frozenset()) -> list[str]:
     """「明日方舟（开始唤醒）」 for each (script, user, mode) of the current shift (_current_shift)
     whose latest record since the shift's time failed or ended incomplete, unless that failure is
@@ -204,7 +220,6 @@ def _shift_unfixed(shift: list[dict], entries: list[dict], off: "set[int] | froz
     with RunTimesLimit=1) still holds."""
     from ark_relay.core import ledger as core  # noqa: PLC0415
     from ark_relay.features.handle import GAME  # noqa: PLC0415 - handle imports this module
-    from ark_relay.features.collector_maaend import _strip_emoji  # noqa: PLC0415
     from ark_relay.features.makeup import GATHERING  # noqa: PLC0415
     cur = _current_shift(shift)
     if not cur:
@@ -213,6 +228,7 @@ def _shift_unfixed(shift: list[dict], entries: list[dict], off: "set[int] | froz
     kinds = {k for q in cur for k in q.get("kinds", [])}
     latest_final: dict = {}
     latest_trans: dict = {}
+    corrupt_count = 0
     for e in entries:
         try:
             if e.get("script") not in kinds or _entry_time(e) < since or core.manual_stop(e):
@@ -224,10 +240,14 @@ def _shift_unfixed(shift: list[dict], entries: list[dict], off: "set[int] | froz
             bucket = latest_trans if e.get("transitional") else latest_final
             if key not in bucket or _entry_time(e) >= _entry_time(bucket[key]):
                 bucket[key] = e
-        except (KeyError, TypeError, ValueError):
-            continue
+        except (KeyError, TypeError, ValueError) as exc:
+            corrupt_count += 1
+            log.debug("核查本班账本条目损坏（%s: %s）", type(exc).__name__, exc)
+            log.warning("核查本班账本条目时内容或时间损坏，保守按未修异常留机", exc_info=True)
     latest = {**latest_trans, **latest_final}
     out = []
+    if corrupt_count:
+        out.append(f"账本有 {corrupt_count} 条记录时间或内容损坏，保守留机")
     for (script, _user, mode), e in sorted(latest.items()):
         raw = e.get("raw") or {}
         label = ({"OK-WW": "鸣潮", **GAME}).get(script, script) + ("剿灭" if mode == "剿灭" else "")
@@ -243,7 +263,7 @@ def _shift_unfixed(shift: list[dict], entries: list[dict], off: "set[int] | froz
                 for (s2, _u2, m2), e2 in latest_final.items()):
             continue
         failed = [str(t) for t in e.get("failed_tasks") or []]
-        if failed and all(_strip_emoji(t) == GATHERING for t in failed):
+        if failed and all(_strip_task_emoji(t) == GATHERING for t in failed):
             continue
         what = "、".join(failed[:3]) + ("…" if len(failed) > 3 else "")
         out.append(f"{label}（{what or '没说是哪一项'}）")
@@ -306,7 +326,9 @@ def _shift_finished(eng, now: datetime, q: dict) -> "datetime | None":
         try:
             if e.get("script") in q.get("kinds", []) and _entry_time(e) >= since:
                 ends.append(_entry_time(e, "finished") if e.get("finished") else _entry_time(e))
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError) as exc:
+            log.debug("计算班次结束时刻时跳过损坏账本记录（%s: %s）", type(exc).__name__, exc)
+            log.warning("计算班次结束时刻时跳过一条损坏的账本记录", exc_info=True)
             continue
     return max(ends) if ends else None
 
@@ -390,8 +412,10 @@ def _round_is_manual(eng, new_entries: list[dict]) -> bool:
         return False
     try:
         first = min(_entry_time(e) for e in new_entries)
-    except (KeyError, ValueError):
-        return False
+    except (KeyError, TypeError, ValueError) as exc:
+        log.debug("判断本轮是否手动触发时账本时间戳解析失败（%s: %s）", type(exc).__name__, exc)
+        log.warning("判断本轮是否手动触发时账本时间解析失败，保守按手动触发留机", exc_info=True)
+        return True
     return not _near_due(first, times)
 
 
@@ -440,6 +464,8 @@ def shutdown_event_xml(window_s: int, ids: "tuple[int, ...]" = (1074, 1075)) -> 
                 break
             out += [win32evtlog.EvtRender(e, win32evtlog.EvtRenderEventXml) for e in got]
     except Exception as exc:  # noqa: BLE001 - unknown, not "no event"; the caller says so
+        log.debug("读取 Windows 系统事件日志（%s）失败：%s: %s", ids, type(exc).__name__, exc)
+        log.warning("读取系统关机事件日志失败", exc_info=True)
         tape.syslog(ids, window_s, None, error=exc)
         return None
     tape.syslog(ids, window_s, out)
@@ -452,7 +478,9 @@ def _stamp(ev) -> "datetime | None":
     raw = (t.get("SystemTime") or "") if t is not None else ""
     try:
         return datetime.fromisoformat(raw.rstrip("Z").split(".")[0]).replace(tzinfo=timezone.utc)
-    except ValueError:
+    except ValueError as exc:
+        log.debug("解析系统事件时间戳 %r 失败：%s", raw, exc)
+        log.warning("解析系统事件时间失败，已忽略该条时间", exc_info=True)
         return None
 
 
@@ -462,7 +490,9 @@ def _events(xmls: "list[str]") -> list:
     for x in xmls:
         try:
             ev = ET.fromstring(x)
-        except ET.ParseError:
+        except ET.ParseError as exc:
+            log.debug("解析系统事件 XML 失败：%s", exc)
+            log.warning("解析系统事件记录内容失败，跳过该条", exc_info=True)
             continue
         eid = (ev.findtext(f"{_EVT_NS}System/{_EVT_NS}EventID") or "").strip()
         data = {d.get("Name") or str(k): (d.text or "").strip()
@@ -605,8 +635,10 @@ def _last_round_manual(eng, now: datetime, entries: list[dict]) -> bool:
         return False
     try:
         newest_entry = max(entries, key=_entry_time)
-    except (KeyError, ValueError):
-        return False
+    except (KeyError, TypeError, ValueError) as exc:
+        log.debug("判定最近一轮是否手动触发时账本时间戳损坏（%s: %s）", type(exc).__name__, exc)
+        log.warning("判定最近一轮是否手动触发时账本时间损坏，保守按手动触发留机", exc_info=True)
+        return True
     newest = _entry_time(newest_entry)
     off = _off_shift(eng, entries)
     if id(newest_entry) in off:
@@ -617,8 +649,10 @@ def _last_round_manual(eng, now: datetime, entries: list[dict]) -> bool:
         return False
     try:
         group = _round_of_newest([e for e in entries if id(e) not in off])
-    except (KeyError, ValueError, TypeError):
-        return False
+    except (KeyError, TypeError, ValueError) as exc:
+        log.debug("归并最近一轮账本记录时时间戳损坏（%s: %s）", type(exc).__name__, exc)
+        log.warning("归并最近一轮账本记录时时间损坏，保守按手动触发留机", exc_info=True)
+        return True
     if _relay_dispatched(eng, group):
         return False
     return eng._round_is_manual(group)
@@ -798,9 +832,10 @@ class ShutdownFSM(StateMachine):
         | normal_branch.to(go, on="a_normal_go")
     )
 
-    def __init__(self, eng, now: datetime) -> None:
+    def __init__(self, eng, now: datetime, *, force_hardlock: bool = False) -> None:
         self.eng = eng
         self.now = now
+        self._force_hardlock = bool(force_hardlock)
         self.verdict: Verdict | None = None
         # 本次单轮判定内的惰性缓存，保证昂贵探针（事件日志/账本/开机时刻）只读一次且纯判定零写盘
         self._stuck_probed = False
@@ -857,6 +892,13 @@ class ShutdownFSM(StateMachine):
             self.eng._cancel_verdict = (at, v)
             self._stuck_verdict = v
             return v
+        if xmls is None:
+            self._stuck_verdict = Verdict(
+                False, "not-down",
+                f"关机命令 {at:%H:%M} 就发出去了，过了 {ISSUED_STUCK_MIN} 分钟机器还开着（系统事件日志读不出，无法区分是否被 1075 取消）",
+                f"关机没成功（关机命令 {at:%H:%M} 发出，过了 {ISSUED_STUCK_MIN} 分钟机器还开着；系统日志读不出，请核查是否被取消）",
+            )
+            return self._stuck_verdict
         self._stuck_verdict = Verdict(False, "not-down",
                                       f"关机命令 {at:%H:%M} 就发出去了，过了 {ISSUED_STUCK_MIN} 分钟机器还开着，没有关下去",
                                       f"关机没成功（关机命令 {at:%H:%M} 发出，过了 {ISSUED_STUCK_MIN} 分钟机器还开着）")
@@ -883,6 +925,8 @@ class ShutdownFSM(StateMachine):
         self.verdict = Verdict(False, "issued", "关机命令已经发出去了，机器正在关")
 
     def g_hardlock_active(self) -> bool:
+        if self._force_hardlock:
+            return True
         from ark_relay.features import hardlock  # noqa: PLC0415
         return bool(hardlock.active(self.eng.state.dir))
 
@@ -1120,9 +1164,9 @@ class ShutdownFSM(StateMachine):
     # ---- 统一运行入口 ----
 
     @classmethod
-    def evaluate(cls, eng, now: datetime) -> Verdict:
+    def evaluate(cls, eng, now: datetime, *, force_hardlock: bool = False) -> Verdict:
         """执行完整关机有限状态机判定并返回最终 Verdict（纯判定，不写磁盘）。"""
-        fsm = cls(eng, now)
+        fsm = cls(eng, now, force_hardlock=force_hardlock)
         fsm.send("route")
         if fsm.hardlock_branch.is_active:
             fsm.send("eval_hardlock")
@@ -1133,17 +1177,8 @@ class ShutdownFSM(StateMachine):
 
 
 def _locked_verdict(eng, now: datetime) -> Verdict:
-    """硬锁状态下的关机判定入口（统一委托给 ShutdownFSM 硬锁支路执行，保证单一真源）。"""
-    fsm = ShutdownFSM(eng, now)
-    fsm.send("route")
-    if fsm.hardlock_branch.is_active:
-        fsm.send("eval_hardlock")
-    elif fsm.normal_branch.is_active:
-        # 兼容极少数直接调用 _locked_verdict 的测试（不要求磁盘真挂 HARDLOCK.json）
-        fsm.configuration = {fsm.hardlock_branch}
-        fsm.send("eval_hardlock")
-    assert fsm.verdict is not None
-    return fsm.verdict
+    """硬锁状态下的关机判定入口（统一委托给 ShutdownFSM 硬锁支路执行，不私改 FSM 内部状态）。"""
+    return ShutdownFSM.evaluate(eng, now, force_hardlock=True)
 
 
 def decide(eng, now: datetime) -> Verdict:
@@ -1170,12 +1205,16 @@ def _say_if_moment_passed(eng, now: datetime, v) -> None:
     # one fault, one push: one per power-off command
     if getattr(eng, "_cancel_noted", None) == at:
         return
-    eng._cancel_noted = at
     log.info("关机被取消，进群：%s（%s）", v.say, v.reason)
     try:
-        eng.notifier.send(texts.SHUTDOWN_CANCELLED, v.say, alert=True)
+        errs = eng.notifier.send(texts.SHUTDOWN_CANCELLED, v.say, alert=True)
     except Exception:
-        log.warning("「关机被取消」这条没推出去", exc_info=True)
+        log.warning("「关机被取消」这条没推出去，下轮再试", exc_info=True)
+        return
+    if errs:
+        log.error("「关机被取消」推送失败，下轮再试：%s", "；".join(map(str, errs)))
+        return
+    eng._cancel_noted = at
 
 
 def _shift_overdue(eng, now: datetime):
@@ -1301,14 +1340,19 @@ def _handle_alarm_hold_side_effects(eng, now: datetime) -> bool:
     return False
 
 
-def _issue_poweroff(eng, now: datetime, live_clock: bool, gen0: int, why: dict) -> bool:
-    """Issue eng._power_off() with Condition + try/finally anti-deadlock & instant mid-issue abort."""
+def _issue_poweroff(eng, now: datetime, live_clock: bool, gen0: int, why: dict, *,
+                    is_go_cut: bool = False) -> bool:
+    """Issue eng._power_off() with Condition + try/finally anti-deadlock & instant mid-issue abort.
+
+    `is_go_cut=True`（08:25–08:40 断电前软关机）免疫 gen 变更与故障留机锁打断，防止 08:40 硬断电。
+    """
     with _SHUTDOWN_COND:
-        if _ISSUE_STATE["gen"] != gen0:
+        if (not is_go_cut) and _ISSUE_STATE["gen"] != gen0:
             log.info("🚨 关机准备期间出现新故障留机：取消本次关机")
             return False
         _ISSUE_STATE.update(
-            issuing=True, tid=threading.get_ident(), abort=False, mark_skipped=False, outcome=None,
+            issuing=True, tid=threading.get_ident(), abort=False, mark_skipped=False,
+            outcome=None, go_cut=bool(is_go_cut),
         )
         _ISSUED[0] = eng
     from ark_relay.features import errwatch  # noqa: PLC0415
@@ -1320,19 +1364,20 @@ def _issue_poweroff(eng, now: datetime, live_clock: bool, gen0: int, why: dict) 
         issue_t1 = datetime.now(tz=SERVER_TZ)
         if not ok:
             with _SHUTDOWN_COND:
-                _ISSUE_STATE.update(outcome=("none", ""), issuing=False, tid=None)
+                _ISSUE_STATE.update(outcome=("none", ""), issuing=False, tid=None, go_cut=False)
                 _ISSUED[0] = None
                 _SHUTDOWN_COND.notify_all()
             _record_poweroff(eng, None)
             return False
         with _SHUTDOWN_COND:
-            need_abort = _ISSUE_STATE["abort"] or (_ISSUE_STATE["gen"] != gen0)
+            need_abort = _ISSUE_STATE["abort"] or ((not is_go_cut) and _ISSUE_STATE["gen"] != gen0)
             want_skip = _ISSUE_STATE["mark_skipped"]
             if not need_abort:
                 eng._shutdown_issued = True
                 eng._shutdown_issued_at = issued_at
+                eng._shutdown_is_go_cut = bool(is_go_cut)
                 eng._poweroff_window = (issue_t0, issue_t1)
-                _ISSUE_STATE.update(issuing=False, tid=None)
+                _ISSUE_STATE.update(issuing=False, tid=None, go_cut=False)
                 errwatch.mark_stopping()
                 _SHUTDOWN_COND.notify_all()
                 issued_done = True
@@ -1347,7 +1392,7 @@ def _issue_poweroff(eng, now: datetime, live_clock: bool, gen0: int, why: dict) 
                 _record_self_abort((issue_t0, issue_t1))
                 _ISSUE_STATE.update(
                     outcome=("aborted", "已取消正在倒计时的关机，这一次不关；下一趟早班/晚班跑完照常关机"),
-                    issuing=False, tid=None,
+                    issuing=False, tid=None, go_cut=False,
                 )
                 _ISSUED[0] = None
                 errwatch.clear_stopping()
@@ -1363,10 +1408,11 @@ def _issue_poweroff(eng, now: datetime, live_clock: bool, gen0: int, why: dict) 
         with _SHUTDOWN_COND:
             _ISSUE_STATE.update(
                 outcome=("failed", f"取消关机失败（退出码 {rc}），机器还会关"),
-                issuing=False, tid=None,
+                issuing=False, tid=None, go_cut=False,
             )
             eng._shutdown_issued = True
             eng._shutdown_issued_at = issued_at
+            eng._shutdown_is_go_cut = bool(is_go_cut)
             eng._poweroff_window = (issue_t0, issue_t1)
             errwatch.mark_stopping()
             _SHUTDOWN_COND.notify_all()
@@ -1380,7 +1426,7 @@ def _issue_poweroff(eng, now: datetime, live_clock: bool, gen0: int, why: dict) 
         cleanup_needed = False
         with _SHUTDOWN_COND:
             if _ISSUE_STATE["issuing"]:
-                _ISSUE_STATE.update(issuing=False, tid=None, outcome=("none", ""))
+                _ISSUE_STATE.update(issuing=False, tid=None, outcome=("none", ""), go_cut=False)
                 _ISSUED[0] = None
                 _SHUTDOWN_COND.notify_all()
                 cleanup_needed = True
@@ -1532,14 +1578,18 @@ class ShutdownExecutionFSM(StateMachine):
             return True
         return True
 
-    def _invoke_hook(self) -> bool:
+    def _invoke_hook(self, *, fail_open: bool = False) -> bool:
         if self.eng._before_shutdown is None:
             return False
         self._hook_ran = True
         try:
             self.eng._before_shutdown()
         except Exception:
-            log.warning("关机前的待办检查失败", exc_info=True)
+            if fail_open:
+                log.warning("断电前软关机的待办检查失败，继续按设计软关机", exc_info=True)
+            else:
+                log.warning("关机前的待办检查失败，保守暂缓本次普通关机（防止漏接「下次跑完不关机」）", exc_info=True)
+                self._blocked = True
         return True
 
     def _capture_gen(self) -> None:
@@ -1595,7 +1645,7 @@ class ShutdownExecutionFSM(StateMachine):
 
     def on_enter_cutting(self) -> None:
         self._pre_report(fail_open=True)
-        self._invoke_hook()
+        self._invoke_hook(fail_open=True)
         self._capture_gen()
 
     def on_enter_pre_reporting(self) -> None:
@@ -1603,7 +1653,9 @@ class ShutdownExecutionFSM(StateMachine):
 
     def on_enter_checking_guards(self) -> None:
         sd = self.eng.state.dir
-        if self._invoke_hook():
+        if self._invoke_hook(fail_open=False):
+            if self._blocked:
+                return
             if modes.debug_active(sd, self.now):
                 key, _ = self._persist_skip("debug")
                 log.info("🔧 关机前刚收到调试模式：这一次关机跳过（%s）", key)
@@ -1657,7 +1709,10 @@ class ShutdownExecutionFSM(StateMachine):
             self._why = {"why": f"中继 {self.now:%H:%M} 判定本轮已处理完毕，发出关机"}
 
     def on_enter_done(self) -> None:
-        self.powered_off = _issue_poweroff(self.eng, self.now, self.live_clock, self._gen0, self._why)
+        self.powered_off = _issue_poweroff(
+            self.eng, self.now, self.live_clock, self._gen0, self._why,
+            is_go_cut=self.is_go_cut(),
+        )
 
     @classmethod
     def run_tick(cls, eng, now: datetime | None = None) -> ShutdownExecutionFSM:
@@ -1686,6 +1741,7 @@ def _give_up_poweroff(eng, now: datetime, v: "Verdict") -> None:
     with _SHUTDOWN_COND:
         eng._shutdown_issued = False
         eng._shutdown_issued_at = None
+        eng._shutdown_is_go_cut = False
         eng._poweroff_window = None
         eng._cancel_verdict = None
         _ISSUED[0] = None
@@ -1734,7 +1790,7 @@ def poweroff_note(state_dir, now: datetime | None = None) -> dict:
             return {"by": "relay", "why": why or "中继发出了关机命令（原因没记下）",
                     "at": int(issued.timestamp())}
     except Exception:  # fall through to what Windows says
-        log.debug("中继自己的关机记录读不出", exc_info=True)
+        log.warning("中继自己的关机记录读不出，改按系统关机状态判断", exc_info=True)
     if errwatch.os_shutdown() or errwatch.system_shutting_down():
         return {"by": "windows", "why": "Windows 在关机，不是中继发的关机命令（有人关机或系统自己关）",
                 "at": int(now.timestamp())}
@@ -1775,6 +1831,7 @@ _ISSUE_STATE: dict = {
     "abort": False,
     "mark_skipped": False,
     "outcome": None,
+    "go_cut": False,
 }
 _RECENT_SELF_ABORTS: list[tuple[datetime, datetime, float]] = []
 _ABORT_ERR_TLS = threading.local()
@@ -1818,23 +1875,33 @@ def poweroff_in_progress(event_at: datetime | None = None) -> bool:
 
 
 def on_alarm_hold() -> None:
-    """Bump alarm generation and cancel any relay or pending external shutdown countdown."""
+    """Bump alarm generation and cancel any relay or pending external shutdown countdown.
+
+    08:25–08:40 断电前软关机（GO_CUT）免疫故障留机锁打断，避免 08:40 插座硬断电。
+    """
     with _SHUTDOWN_COND:
         _ISSUE_STATE["gen"] += 1
         if _ISSUE_STATE["issuing"]:
+            if _ISSUE_STATE.get("go_cut"):
+                log.info("断电前软关机（GO_CUT）进行中，忽略故障留机锁打断")
+                return
             _ISSUE_STATE["abort"] = True
             return
         eng = _ISSUED[0]
         issued = eng is not None and getattr(eng, "_shutdown_issued", False)
+        issued_go_cut = eng is not None and bool(getattr(eng, "_shutdown_is_go_cut", False))
         guard_q = _GUARD_QUEUE[0]
     if issued and not in_abort_error():
+        if issued_go_cut:
+            log.info("断电前软关机（GO_CUT）倒计时中，忽略故障留机锁撤回")
+            return
         abort_countdown(mark_skipped=False)
         return
     if guard_q is not None:
         try:
             guard_q.put(("alarm_hold", None))
         except Exception:  # noqa: BLE001 - guard queue put must never raise
-            pass
+            log.warning("通知外部关机守卫队列失败", exc_info=True)
 
 
 def abort_countdown(now: datetime | None = None, *, mark_skipped: bool = True) -> tuple[str, str]:
@@ -1884,6 +1951,7 @@ def abort_countdown(now: datetime | None = None, *, mark_skipped: bool = True) -
                     if _ISSUED[0] is eng and getattr(eng, "_shutdown_issued_at", None) == issued_at:
                         eng._shutdown_issued = False
                         eng._shutdown_issued_at = None
+                        eng._shutdown_is_go_cut = False
                         eng._poweroff_window = None
                         eng._cancel_verdict = None
                         _ISSUED[0] = None
@@ -1902,6 +1970,7 @@ def abort_countdown(now: datetime | None = None, *, mark_skipped: bool = True) -
             _record_self_abort(win)
             eng._shutdown_issued = False
             eng._shutdown_issued_at = None
+            eng._shutdown_is_go_cut = False
             eng._poweroff_window = None
             eng._cancel_verdict = None
             _ISSUED[0] = None

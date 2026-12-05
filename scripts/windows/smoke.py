@@ -291,12 +291,10 @@ def main(argv: "list[str] | None" = None) -> None:
         from ark_relay.features import phone as _inbox  # noqa: PLC0415
         _env = (data / ".env").read_text(encoding="utf-8", errors="replace")
         _load_missing_cos_env(_env)
-        _m = re.search(r"^ARK_INBOX_URL=(.*)$", _env, re.M)
-        _url = (_m.group(1).strip().strip('"') if _m else "") or _inbox.DEFAULT_URL
-        if _inbox._fetch(_url) is None:
-            bad.append(f"待办通道取不到：{_url}（服务用的就是这个地址；.env 的 ARK_INBOX_URL 是不是指着已删掉的文件？）")
+        if _inbox._fetch() is None:
+            bad.append("待办通道取不到：COS relay/queue/config.json（检查 COS 凭据与对象是否存在）")
         else:
-            print(f"  ✓ 待办通道能取到：{_url}")
+            print("  ✓ 待办通道能取到：COS relay/queue/config.json")
     except Exception as _exc:  # noqa: BLE001
         bad.append(f"待办通道检查本身出错：{type(_exc).__name__}: {_exc}")
 

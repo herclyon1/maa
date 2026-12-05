@@ -13,7 +13,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 
-from ark_relay.core.config import SERVER_TZ, atomic_write_text, okww_root, read_json_loud
+from ark_relay.core.config import SERVER_TZ, atomic_write_text, backup_file, okww_root, read_json_loud
 from ark_relay.core.wuwa_tables import _to_pos_int, read_okww_boss_levels, read_okww_int
 from ark_relay.features import outcome
 from ark_relay.features.annihilation import DAILY, KEY, WeekGate, master_file, week_key
@@ -42,13 +42,20 @@ def _read(f: "Path | None") -> "dict | None":
     return data if isinstance(data, dict) else None
 
 
-def _write(f: Path, cfg: dict) -> bool:
-    # 原地原子替换：AUTO-MAS 可能正在拷贝母本目录，绝不留下半截设置。
+def _write(f: Path, cfg: dict, *, state_dir: "Path | None" = None) -> bool:
+    # 写母本前先走统一 backup_file 备份，再原地原子替换：绝不留下半截设置。
+    if f.is_file():
+        try:
+            backup_file(f, tag="weeklyboss", state_dir=state_dir)
+        except OSError as exc:
+            log.debug("备份鸣潮周本母本 %s 失败（%s: %s）", f, type(exc).__name__, exc)
+            log.warning("备份鸣潮周本设置失败，拒绝覆盖原文件", exc_info=True)
+            return False
     try:
         atomic_write_text(f, json.dumps(cfg, ensure_ascii=False, indent=2))
     except OSError as exc:
-        log.debug("写入鸣潮周本设置 %s 失败：%s: %s", f, type(exc).__name__, exc)
-        log.warning("鸣潮周本设置写不进去，先按原样保留")
+        log.debug("写入鸣潮周本母本 %s 失败（%s: %s）", f, type(exc).__name__, exc)
+        log.warning("鸣潮周本设置写不进去，先按原样保留", exc_info=True)
         return False
     return True
 
@@ -76,14 +83,27 @@ def max_boss_level(okww_dir=None, automas_dir=None) -> str:
     return max(opts, key=int) if opts else MAX_LEVEL
 
 
+_OKWW_LOG_NAME = re.compile(r"^[^/\\]+\.log(?:\.\d+)?$", re.I)
+
+
 def _okww_log() -> "Path | None":
-    """定位 OK-WW 最新日志（优先 `ARK_OKWW_LOG`，否则取 `ARK_OKWW_DIR` 下 logs/ 最新文件）。"""
+    """定位 OK-WW 最新日志（优先 `ARK_OKWW_LOG`，否则取 `ARK_OKWW_DIR` 下 logs/ 最新 `.log`/`.log.N` 文件）。"""
     if path := os.environ.get("ARK_OKWW_LOG"):
         return Path(path)
     root = okww_root()
     logs = Path(root) / "data" / "apps" / "ok-ww" / "working" / "logs"
     try:
-        return max(logs.glob("*.log*"), key=lambda q: q.stat().st_mtime)
+        cands: list[tuple[float, Path]] = []
+        for q in logs.iterdir():
+            if not q.is_file() or not _OKWW_LOG_NAME.match(q.name):
+                continue
+            try:
+                cands.append((q.stat().st_mtime, q))
+            except OSError:
+                continue
+        if not cands:
+            raise ValueError("empty")
+        return max(cands, key=lambda x: x[0])[1]
     except (OSError, ValueError):
         log.warning("OK-WW 的日志目录 %s 里没有日志，周本记账这一轮跳过", logs)
         return None
@@ -101,7 +121,9 @@ def _okww_log_text() -> "str | None":
         return None
     try:
         return Path(str(f)).read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    except OSError as exc:
+        log.debug("读取 OK-WW 日志 %s 失败（%s: %s）", f, type(exc).__name__, exc)
+        log.warning("鸣潮脚本运行日志读不出来，周本记账这一轮跳过", exc_info=True)
         return None
 
 
@@ -109,7 +131,7 @@ def _since(text: str, since: "datetime | None") -> str:
     """只截取 `since` 时刻及之后的日志行（无时间戳续行跟随上一行）；since 为 None 时返回全文。"""
     if since is None:
         return text
-    since = since.replace(microsecond=0)   # 日志时间戳精确到秒
+    since = (since.astimezone(SERVER_TZ) if since.tzinfo else since.replace(tzinfo=SERVER_TZ)).replace(microsecond=0)
     keep, out = False, []
     for line in text.splitlines():
         try:
@@ -131,12 +153,14 @@ def left_after_claims(text: str) -> "int | None":
 _NAME_RE = re.compile(r"周本名称原文:\s*\[(.*?)\]")
 
 
-def name_from_log() -> str:
-    """从 OK-WW 日志读取最新一次周本 OCR 名称；读不到返回空串。"""
-    text = _okww_log_text()
-    if text is None:
+def name_from_log(text: "str | None" = None, since: "datetime | None" = None) -> str:
+    """从 OK-WW 日志读取最新一次周本 OCR 名称；可传入已过滤文本避免重复读盘与串读旧名。"""
+    raw = _okww_log_text() if text is None else text
+    if raw is None:
         return ""
-    hits = _NAME_RE.findall(text)
+    if since is not None:
+        raw = _since(raw, since)
+    hits = _NAME_RE.findall(raw)
     if not hits:
         return ""
     first = hits[-1].split(",")[0].strip().strip("'\"")
@@ -154,6 +178,25 @@ class WeeklyBossGate(WeekGate):
     def __init__(self, state_dir: Path, automas_dir=None):
         super().__init__(state_dir, automas_dir)
         self._last_error = ""
+
+    @property
+    def last_error(self) -> str:
+        """最近一次 enforce() 的错误码（空串表示正常）。"""
+        return self._last_error
+
+    def current_index(self) -> "int | None":
+        """返回状态库里当前登记的周本序号（未配置过时返回 None），供 commands.py 回滚使用。"""
+        val = self._load().get("index")
+        return _to_pos_int(val) if val is not None else None
+
+    def restore_index(self, idx: "int | None") -> None:
+        """将状态库里的周本序号恢复为 `idx`（None 表示清空 index 字段），供 commands.py 写母本失败时回滚。"""
+        s = self._load()
+        if idx is None:
+            s.pop("index", None)
+        else:
+            s["index"] = idx
+        self._save(s)
 
     def settings(self, now: "datetime | None" = None) -> dict:
         """返回给手机页与日报读取的当前周本设置。"""
@@ -192,12 +235,13 @@ class WeeklyBossGate(WeekGate):
         week = week_key(now or datetime.now(tz=SERVER_TZ))
         if s.get("done_week") == week:
             return ""
-        if nm := name_from_log():
+        text = _okww_log_text()
+        scoped = None if text is None else _since(text, since)
+        if scoped is not None and (nm := name_from_log(scoped)):
             if s.get("name") != nm:
                 s["name"] = nm
                 self._save(s)
-        text = _okww_log_text()
-        left = None if text is None else left_after_claims(_since(text, since))
+        left = None if scoped is None else left_after_claims(scoped)
         if left is None:
             log.warning("周本：这趟打完了，但读不到本周剩余次数，没记成打完；下一趟再看，一直读不到就一直不记")
             return ""
@@ -223,6 +267,13 @@ class WeeklyBossGate(WeekGate):
                 self._last_error = "no-master"
             return False
 
+        from ark_relay.core import engine as _engine  # noqa: PLC0415
+        if _engine.script_config_open(self.automas_dir, now=now):
+            if self._last_error != "config-open":
+                log.warning("AUTO-MAS 正在编辑脚本设置，本轮暂缓修改鸣潮周本母本配置")
+                self._last_error = "config-open"
+            return False
+
         tasks = list(daily.get(KEY) or [])
         has = TASK_NAME in tasks
         changed = False
@@ -245,7 +296,7 @@ class WeeklyBossGate(WeekGate):
                                 "周本先不挂（挂着没目标，上游会让整个日常在登录前报错）", FARM)
             elif any(farm.get(k) != v for k, v in want.items()):
                 farm.update(want)
-                back = _read(farm_f) if _write(farm_f, farm) else None
+                back = _read(farm_f) if _write(farm_f, farm, state_dir=self.state_dir) else None
                 if back is not None and all(back.get(k) == v for k, v in want.items()):
                     changed = True
                 else:
@@ -260,7 +311,7 @@ class WeeklyBossGate(WeekGate):
             tasks.remove(TASK_NAME)
         if list_it != has:
             daily[KEY] = tasks
-            if not _write(daily_f, daily):
+            if not _write(daily_f, daily, state_dir=self.state_dir):
                 log.warning("周本开关写不进 %s", DAILY)
                 self._last_error = farm_error or "daily-write"
                 return False

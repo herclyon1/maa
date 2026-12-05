@@ -381,7 +381,7 @@ def maaend_agreement_reason() -> str:
     """maaend_watchdog: the game held at the one-time 「协议更新」 dialog (2026-11-20, #187)."""
     return ("判定原因：终末地停在一次性的「协议更新」窗口，要点「同意」才进得去；MaaEnd 认不出这个窗口，"
             "后面的任务只会一个个等到超时（11 月 20 日早班这样白等了 83 分钟）。"
-            "程序不替你点同意，也不做无效补跑，机器留着等你点完再跑。")
+            "MaaEnd 和中继都没有点这个窗口的步骤，所以不做补跑（补跑也会停在这里），机器开着等这个窗口点掉再跑。")
 
 
 def maaend_logged_out_reason() -> str:
@@ -614,26 +614,18 @@ def maaend_unverified_why(trail_items: list, line_items: list) -> str:
     return _END_TRAIL_WHY if trail_items else _END_LINE_WHY
 
 
-def trail_unread_note(tasks: list, miss: int, fail_at: int) -> str:
-    """The daily-report note for MaaEnd tasks left unjudged because MaaEnd's own record
-    (its framework log) held none of them (core.maaend_unjudged)."""
-    return (f"终末地自己的记录这一趟没读到（连续第 {miss} 趟），{'、'.join(tasks)} 先不判："
-            f"不算做成，也不报没证据；连续 {fail_at} 趟都读不到才报到群里")
-
-
 # How a later retry did each of a failed run's tasks (core.retried_notes).
 RETRY_DONE = "做成了"
 RETRY_BARE = "程序说做完了，但没证据，不算完成"
-RETRY_UNREAD = "终末地自己的记录没读到，先不判"
 
 
-def retry_outcome(tasks: list, when: str, done: list, bare: list, unread: list) -> str:
+def retry_outcome(tasks: list, when: str, done: list, bare: list) -> str:
     """The daily report's note on a failed run whose `tasks` a later retry (started
     `when`, 「10:35（东京 11:35）开始的」) went on to do: one wording when they all
-    fared alike, else each kind with its tasks - done, done without evidence from the
-    game, and not judged because MaaEnd's own record did not cover them."""
+    fared alike, else each kind with its tasks - done, and done without evidence from
+    the game."""
     head = f"{'、'.join(tasks)}　后来在 {when}那趟重试里"
-    kinds = [(xs, w) for xs, w in ((done, RETRY_DONE), (bare, RETRY_BARE), (unread, RETRY_UNREAD)) if xs]
+    kinds = [(xs, w) for xs, w in ((done, RETRY_DONE), (bare, RETRY_BARE)) if xs]
     if len(kinds) <= 1:
         return head + (kinds[0][1] if kinds else RETRY_DONE)
     return head + "：" + "；".join(f"{'、'.join(xs)} {w}" for xs, w in kinds)
@@ -842,17 +834,11 @@ def makeup_no_fight(failed: str) -> str:
     return f"失败的不只是开始唤醒或连模拟器（{failed}），日志里这一轮一仗都没打"
 
 
-RUN_LIMIT_RESET = "终末地失败重试上限已改回 1"
 RUN_LIMIT_STUCK = "⚠️ 终末地失败重试上限改不回 1"
 
 
-def run_limit_reset_body(game: str, cur, want) -> str:
-    return (f"{game}在 AUTO-MAS 里的「失败重试上限」变成了 {cur}（AUTO-MAS 升级、或者有人在它界面上改过），"
-            f"中继已经改回 {want}：失败时不再让它自己白跑几遍，缺什么由中继判断只补缺的")
-
-
 def run_limit_stuck_body(game: str, cur, want, why: str) -> str:
-    return (f"{game}在 AUTO-MAS 里的「失败重试上限」是 {cur}，中继连着 3 次没改回 {want}：{why}。"
+    return (f"{game}在 AUTO-MAS 里的「失败重试上限」是 {cur}，中继没能改回 {want}：{why}。"
             f"不改回来，{game}一失败 AUTO-MAS 会自己连跑几遍；已交给我们这边去查")
 
 
@@ -940,7 +926,6 @@ _ACTION_ZH = {
     "set_stage": "改关卡",
     "set_medicine": "改吃几瓶理智药",
     "set_wait_time": "改等待时间",
-    "toggle_task": "开关某个任务",
     "run_now": "现在就跑一趟",
     "skip_today": "今天这趟跳过",
     "unskip_today": "取消今天的跳过",
@@ -1079,8 +1064,8 @@ MAS_SETTING_BREAKS = {
 # The AUTO-MAS setting groups by the column they are shown in.
 MAS_GROUP_ZH = {"Info": "基本信息", "Stage": "关卡", "Task": "任务", "Data": "数据",
                 "Run": "运行", "Game": "游戏", "Update": "更新", "Schedule": "日程", "ALL": "计划表全周"}
-MAS_FILE_ZH = {"ScriptConfig.json": "脚本设置", "QueueConfig.json": "队列设置",
-               "PlanConfig.json": "关卡计划表", "config": "设置文件夹"}
+MAS_FILE_ZH = {"scripts.yaml": "脚本设置", "queues.yaml": "队列设置",
+               "plans.yaml": "关卡计划表", "config": "设置文件夹"}
 MAS_CONTRACT_CHECK = "中继要读的调度程序设置都在原处"
 
 
@@ -1130,6 +1115,8 @@ SHIFTCHECK_SKIP = "「下次跑完不关机」"
 # Read before the shutdown step spends the mark, so it is this shift's power-off it skips.
 SHIFTCHECK_SKIP_ON = "这趟跑完时标记还没用上：这一趟跑完不关机，开到下一趟早班/晚班跑完才关"
 SHIFTCHECK_DEBUG = "调试模式"
+# Items 2 / 3 when the state store cannot be read: not known, so not 「对」.
+SHIFTCHECK_STATE_UNREAD = "状态记录读不出来，不知道现在开没开"
 SHIFTCHECK_TEST_WINDOW = "测试窗口"
 
 
@@ -1163,7 +1150,7 @@ def shiftcheck_broken(shift: str) -> str:
 # no level digits read on the battle-pass page, the claim is skipped, the run goes on).
 OKWW_BATTLE_PASS_UNCLAIMED = "战令奖励这次没领（战令页上没读到等级数字：这期战令已经结束，或者页面没打开）"
 # The battle-pass item of 「⚠️ 这一轮没干完」 (outcome.battle_pass_checks), from the
-# overlay's lines (ark_overrides.tasks.py BATTLE_PASS_*). The overlay opens the page a
+# overlay's lines (okww_files/parts/stamina_daily.py.txt BATTLE_PASS_*). The overlay opens the page a
 # second time in the same run before it gives up; the claim clicks themselves are not
 # checked, so the green label says the buttons were pressed, not that points arrived.
 OKWW_BATTLE_PASS_LABEL = "战令（先约电台）点了领取"
@@ -1291,8 +1278,10 @@ _ZH_PLAIN_MAP = (
     ("落盘", "保存"), ("回读", "重读"), ("兜底", "备用方式"), ("字段", "内容项"), ("判据", "依据"), ("监听", "监测"), ("句柄", "连接号"), ("进程", "程序"), ("线程", "后台任务"), ("缓存", "本地记录"),
     ("重放", "重跑"), ("拉起", "启动"), ("收窄", "缩小范围"), ("节点", "步骤"), ("实例", "运行项"), ("退避", "延后重试"), ("死键", "无效项"), ("冲掉", "盖掉"), ("原子", "完整"), ("幂等", "防重复"),
     ("接口", "数据入口"), ("数据入口数据", "返回数据"), ("数据数据入口", "数据入口"), ("保存保存", "保存"),
-    ("未知错误", "未识别故障"), ("这一步", "该环节"), ("有问题", "不正常"), ("出错", "失败"), ("不确定", "未能确认"), ("不一定", "未必"), ("约一", "一"),
-    ("应该是", ""), ("差不多", ""), ("多半", ""), ("可能", ""), ("大概", ""), ("大约", ""), ("似乎", ""), ("疑似", ""), ("也许", ""), ("或许", ""), ("估计", ""), ("左右", ""), ("好像", ""), ("貌似", ""), ("大致", ""), ("约 ", ""),
+    ("未知错误", "未识别故障"), ("这一步", "该环节"), ("有问题", "不正常"), ("出错", "失败"), ("不确定", "未能确认"), ("不一定", "未必"),
+    # Hedges (可能 / 大概 / 似乎 ...) are not deleted: dropping one turns a guess into a
+    # claim (「不可能」 into 「不」). A line still vague after this is not pure Chinese
+    # (_pure_zh) and its caller says it in its own words.
 )
 
 
@@ -1366,9 +1355,10 @@ class _FaultSpec:
         return FaultRecord(ec, http, exit_c, cls.pos_int(fault.get("winerror")), cls.pos_int(fault.get("errno")), hex_c, cls.norm_file(str(fault.get("file") or ""))) if (ec != ErrorCode.UNKNOWN or hex_c) else None
 
 
-def fault_from_exc(exc: BaseException | type[BaseException] | None) -> dict | None:
-    """源头活异常采集：直接读异常类与属性（winerror/errno/status_code/returncode/filename），零文本猜测。"""
-    if exc is None:
+def fault_from_exc(exc: BaseException | type[BaseException] | None, _seen: "frozenset[int]" = frozenset()) -> dict | None:
+    """源头活异常采集：直接读异常类与属性（winerror/errno/status_code/returncode/filename），零文本猜测。
+    `_seen`：沿 .reason 往里追过的异常（id），遇环即停。"""
+    if exc is None or id(exc) in _seen:
         return None
     cls, inst = (exc, None) if isinstance(exc, type) else (type(exc), exc)
     mro = {c.__name__ for c in cls.__mro__}
@@ -1387,7 +1377,7 @@ def fault_from_exc(exc: BaseException | type[BaseException] | None) -> dict | No
             return _FaultSpec.pack(ErrorCode.HTTP_ERROR, http=st, **kw)
     if (ec := _FaultSpec.os_code(winerr, err_no, pre=True) or next((c for c, ns in _FaultSpec.MRO_PRE if mro & ns), None) or (ErrorCode.SSL_ERROR if any(n.startswith("SSL") for n in mro) else None)):
         return _FaultSpec.pack(ec, exit=exit_c if ec == ErrorCode.TIMEOUT else None, **kw)
-    if isinstance(reason := getattr(inst, "reason", None) if inst is not None else None, BaseException) and (inner := fault_from_exc(reason)) and inner.get("code") != ErrorCode.UNKNOWN.value:
+    if isinstance(reason := getattr(inst, "reason", None) if inst is not None else None, BaseException) and (inner := fault_from_exc(reason, _seen | {id(exc)})) and inner.get("code") != ErrorCode.UNKNOWN.value:
         return inner
     if (mro & _FaultSpec.HTTP_EXCS) and not any(100 <= v < 400 for v in raw_sts):
         return _FaultSpec.pack(ErrorCode.HTTP_ERROR, **kw)
@@ -1752,12 +1742,6 @@ def skip_restore_failed(queue: str, detail: str) -> str:
     return f"跳过「{queue}」后恢复失败：{detail}；已交给我们这边去查"
 
 
-def queue_item_deleted_old_way(queue: str, script: str) -> str:
-    """commands.restore_script_in_queue: a skip from before 2026-10-11 deleted the item (a WARNING)."""
-    return (f"队列「{queue}」里 {script} 是按旧办法整项删掉的，中继不再加回；"
-            "已交给我们这边在调度程序里把它加回这个队列")
-
-
 # Why the make-up leaves the Endfield settings alone (makeup.stash_first / _prepare_maaend).
 MAKEUP_WAIT_FOR_US = "等我们这边改回"
 MAKEUP_RESTORE_PENDING = "上次临时改过的终末地设置还没改回，" + MAKEUP_WAIT_FOR_US
@@ -1812,7 +1796,7 @@ def samples() -> list[str]:
         unresolved("明日方舟", "早班"), unresolved_undone("终末地", "早班"), unresolved_settings("终末地", "早班"),
         unresolved_head("明日方舟", "早班", "补跑也没成", "开始唤醒", "https://gofile.io/d/xxxx"),
         unresolved_head("终末地", "早班", MAKEUP_STOPPED_PHRASE, "自动采集", ""),
-        RUN_LIMIT_RESET, RUN_LIMIT_STUCK, run_limit_reset_body("终末地", 3, 1),
+        RUN_LIMIT_STUCK,
         run_limit_stuck_body("终末地", 3, 1, "调度程序没有接受这次修改：正在运行，无法更新配置项"),
         unresolved_head("明日方舟", "晚班", "没补跑：这一轮已经开始干活（打过关），再跑一遍会再吃一份理智药",
                         "开始唤醒", ""),
@@ -1826,9 +1810,8 @@ def samples() -> list[str]:
                               maaend_unverified_why(["赠送干员礼物"], ["基建任务"]), "https://gofile.io/d/xxxx"),
         maaend_unverified_why(["装备制造"], []),
         maaend_unverified_why([], ["基建任务"]),
-        trail_unread_note(["赠送干员礼物", "装备制造"], 1, 2),
-        retry_outcome(["基建任务", "选剑演武"], "10:35（东京 11:35）开始的", ["基建任务"], ["选剑演武"], []),
-        retry_outcome(["装备制造", "转交委托"], "10:35（东京 11:35）开始的", [], [], ["装备制造", "转交委托"]),
+        retry_outcome(["基建任务", "选剑演武"], "10:35（东京 11:35）开始的", ["基建任务"], ["选剑演武"]),
+        retry_outcome(["装备制造", "转交委托"], "10:35（东京 11:35）开始的", [], ["装备制造", "转交委托"]),
         unverified_trail_lines([("装备制造", "终末地自己检查画面没过，把后面的任务全停了，这一项没做成")]),
         phone_busy_reason("echo_farm"),
         makeup_restore_failed_body(r"D:\ark\automas\data\x\Default\ConfigFile\mxu-MaaEnd.json",
@@ -1869,6 +1852,7 @@ def samples() -> list[str]:
                            [(SHIFTCHECK_SKIP, SHIFTCHECK_SKIP_ON),
                             (SHIFTCHECK_DEBUG, shiftcheck_debug_on("2026-10-11 20:50"))]),
         shiftcheck_summary("晚班", 4, [], [], [(SHIFTCHECK_SKIP, SHIFTCHECK_SKIP_ON)]),
+        shiftcheck_summary("早班", 4, [(SHIFTCHECK_SKIP, SHIFTCHECK_STATE_UNREAD)], []),
         shiftcheck_test_window_on(""), shiftcheck_broken("晚班"), OKWW_BATTLE_PASS_UNCLAIMED,
         OKWW_BATTLE_PASS_LABEL, OKWW_BATTLE_PASS_FAILED, OKWW_BATTLE_PASS_RETRIED, OKWW_BATTLE_PASS_UNCHECKED,
         OKWW_BATTLE_PASS_CLOSED,
@@ -1937,7 +1921,7 @@ def samples() -> list[str]:
         echo_farm_boss_not_back(True), echo_farm_boss_not_back(False),
         okww_autostart_not_restored(True), okww_autostart_not_restored(False),
         SKIP_MARK_BROKEN, skip_restore_failed("早班", "写不进队列设置"),
-        queue_item_deleted_old_way("早班", "OK-WW"),
+
         MAKEUP_RESTORE_PENDING, makeup_restore_skipped(""), makeup_restore_skipped("读不出母本"),
         ESSENCE_FOLLOWUP_WAIT, ESSENCE_FOLLOWUP_FAILED, ESSENCE_FOLLOWUP_RESTORE_FAILED,
         essence_followup_failed(169, "读写母本失败"),

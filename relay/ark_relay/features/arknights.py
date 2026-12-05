@@ -166,7 +166,15 @@ def _ak_posted(ts) -> datetime:
     platform's local date and time" (https://docs.python.org/3/library/datetime.html#datetime.datetime.fromtimestamp),
     i.e. the clock of whichever machine runs this.
     """
-    return datetime.fromtimestamp(int(ts or 0), tz=SERVER_TZ).replace(tzinfo=None)
+    if ts is None or ts == "":
+        raise ValueError(f"方舟公告发布时间缺失: {ts!r}")
+    try:
+        val = int(ts)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"方舟公告发布时间非法: {ts!r}") from exc
+    if val <= 0:
+        raise ValueError(f"方舟公告发布时间无效: {ts!r}")
+    return datetime.fromtimestamp(val, tz=SERVER_TZ).replace(tzinfo=None)
 
 
 def ak_news_pages(get, category: str, max_pages: int):
@@ -180,8 +188,17 @@ def ak_news_pages(get, category: str, max_pages: int):
             raise ValueError(f"方舟官网列表 {category} 第 {page} 页返回 code={d.get('code')!r}")
         data = d.get("data") or {}
         items = data.get("list") or []
-        yield [(str(it.get("cid") or ""), str(it.get("title") or ""), _ak_posted(it.get("displayTime")))
-               for it in items]
+        page_rows = []
+        for it in items:
+            try:
+                posted = _ak_posted(it.get("displayTime"))
+            except ValueError as exc:
+                log.debug("方舟官网列表 %s 第 %d 页跳过时间异常帖子（cid=%s, title=%r）：%s",
+                          category, page, it.get("cid"), it.get("title"), exc)
+                log.warning("明日方舟官网公告列表第 %d 页有帖子时间格式不对，已跳过该条", page, exc_info=True)
+                continue
+            page_rows.append((str(it.get("cid") or ""), str(it.get("title") or ""), posted))
+        yield page_rows
         if data.get("end") or not items:
             return
 
@@ -348,7 +365,12 @@ def arknights_game_bulletins(now: datetime, get=None, limit: int = 3
         if re.fullmatch(r"\d{4}-\d{2}-\d{2}", dt_str):
             posted = datetime.strptime(dt_str, "%Y-%m-%d")
         else:
-            posted = _ak_posted(it.get("updatedAt") or data.get("updatedAt"))
+            try:
+                posted = _ak_posted(it.get("updatedAt") or data.get("updatedAt"))
+            except ValueError as exc:
+                log.debug("方舟游戏内公告 %s「%s」缺少有效时间，跳过：%s", cid, header, exc)
+                log.warning("明日方舟游戏内公告「%s」缺少有效时间，已跳过", header, exc_info=True)
+                continue
         for sec in parse_ak_post(header, _ef_cms_text(body_html), posted):
             if sec.rerun or any(k in sec.name for k in _RERUN + _NOT_DEBUT) or (sec.name, sec.start) in seen:
                 continue
@@ -758,12 +780,35 @@ def update_arknights_history(state_dir, get=None, prts_rows=None, budget: int = 
     text never changes, so each is fetched once into `banners/ak-posts.json` (at most
     `budget` new ones a run; the rest come in on the following days)."""
     from ark_relay.core.config import atomic_write_text  # noqa: PLC0415
+    import time  # noqa: PLC0415
     raw = get or (lambda u: hub._text(u, _UA_BROWSER))
     cache_f = Path(state_dir) / "banners" / "ak-posts.json"
+    can_write_cache = True
     try:
-        cache = json.loads(cache_f.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        raw_cache = cache_f.read_text(encoding="utf-8")
+    except FileNotFoundError:
         cache = {}
+    except OSError:
+        log.debug("方舟往期公告本地备份 %s 读不出来，本次不覆写", cache_f, exc_info=True)
+        log.warning("方舟往期公告本地备份读不出来，本次不覆写", exc_info=True)
+        cache = {}
+        can_write_cache = False
+    else:
+        try:
+            loaded = json.loads(raw_cache)
+        except ValueError:
+            loaded = None
+        if isinstance(loaded, dict):
+            cache = loaded
+        else:
+            aside = cache_f.with_name(f"{cache_f.stem}.corrupt-{int(time.time())}{cache_f.suffix}")
+            try:
+                cache_f.replace(aside)
+            except OSError:
+                aside = cache_f
+            log.debug("方舟往期公告本地备份 %s 已损坏，已挪到 %s 并重建", cache_f, aside.name)
+            log.warning("方舟往期公告本地备份已损坏，已移走原文件并重建")
+            cache = {}
     left = [budget]
 
     def post_text(cid: str) -> str:
@@ -777,7 +822,8 @@ def update_arknights_history(state_dir, get=None, prts_rows=None, budget: int = 
     try:
         rows = arknights_history(get=raw, prts_rows=prts_rows, max_pages=max_pages, post_text=post_text)
     finally:
-        cache_f.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(cache_f, json.dumps(cache, ensure_ascii=False))
+        if can_write_cache:
+            cache_f.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(cache_f, json.dumps(cache, ensure_ascii=False))
     periods = [{"ver": r.name, "part": "复刻" if r.rerun else "首发", "start": r.start, "end": r.end} for r in rows]
     return rows, record_history(state_dir, "明日方舟", periods)

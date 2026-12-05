@@ -24,12 +24,15 @@ if [ ! -x "$MAC_PY" ]; then
   exit 1
 fi
 HERE="$(cd "$(dirname "$0")" && pwd)"
-# 游戏机地址统一从 lib/host_env.sh 取（找不到该文件时保留原默认值，单独拷走的脚本照样能跑）
+# 游戏机地址只从 lib/host_env.sh 取（唯一出处）；找不到就大声报错退出，不猜地址
 ARK_HOST_ENV_LIB="$HERE/lib/host_env.sh"
-if [ -f "$ARK_HOST_ENV_LIB" ]; then
-  # shellcheck source=lib/host_env.sh
-  . "$ARK_HOST_ENV_LIB"
+if [ ! -f "$ARK_HOST_ENV_LIB" ]; then
+  echo "evidence.sh: 找不到 ${ARK_HOST_ENV_LIB}（游戏机地址的唯一出处），不知道该连哪台机器" >&2
+  exit 1
 fi
+# shellcheck source=lib/host_env.sh
+. "$ARK_HOST_ENV_LIB"
+GAME_HOST="$ARK_GAME_HOST"
 MIRROR="$HOME/Claude/ark-evidence/index.jsonl"
 mkdir -p "$(dirname "$MIRROR")"
 
@@ -38,7 +41,7 @@ refresh() {
   # the "external script writes relay state" pattern the lint guards against.
   # shellcheck disable=SC1003  # Windows 路径里的反斜杠，不是想转义单引号
   idx='C:\ProgramData\ark-relay\'"state"'\evidence\index.jsonl'
-  if ARK_HOST="${ARK_GAME_HOST:-${ARK_HOST:-100.65.39.119}}" "$HERE/winrun.sh" --get "$idx" > "$MIRROR.tmp" 2>/dev/null \
+  if ARK_HOST="$GAME_HOST" "$HERE/winrun.sh" --get "$idx" > "$MIRROR.tmp" 2>/dev/null \
      && [ -s "$MIRROR.tmp" ]; then
     mv "$MIRROR.tmp" "$MIRROR"
     echo "（索引刚从机器同步）"

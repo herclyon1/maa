@@ -7,13 +7,12 @@ from __future__ import annotations
 import logging
 import os
 import re
-import shutil
 import threading
 from typing import Any, Callable
 from ark_relay.core import config as names, texts, mastercfg as masuser
 from datetime import datetime
 from pathlib import Path
-from ark_relay.core.config import SERVER_TZ, atomic_write_text
+from ark_relay.core.config import SERVER_TZ, atomic_write_text, backup_file
 from ark_relay.features import hardlock
 from ark_relay.features.redbutton import _mas, mas_post, ESTOP_LAST, ESTOP_WINDOWS_FILE, estop, estop_label, estop_windows
 
@@ -97,7 +96,7 @@ REVERSIBLE = {"skip_today", "unskip_today", "debug_mode", "alarm_hold", "skip_sh
 
 # Actions that change configuration (AUTO-MAS through its API while the backend
 # is up, otherwise its config file; or a script's master copy / relay state).
-MUTATING = {"set_stage", "set_medicine", "toggle_task", "set_wait_time",
+MUTATING = {"set_stage", "set_medicine", "set_wait_time",
             "set_config", "set_master", "run_now", "echo_farm"}
 
 ALLOWED = REVERSIBLE | MUTATING
@@ -123,29 +122,36 @@ def _automas_dir() -> "str | None":
     return os.environ.get("ARK_AUTOMAS_DIR")
 
 
+def _cfg():
+    """The relay's Config for the commands that need more than the two paths: the one
+    apply_for_cfg was handed, else one built from the environment."""
+    if (cfg := getattr(_CFG_OVERRIDE, "cfg", None)) is not None:
+        return cfg
+    from ark_relay.core.config import Config  # noqa: PLC0415
+    return Config()
+
+
 def _script_config() -> Path:
     root = _automas_dir()
     if not root:
         raise RuntimeError("ARK_AUTOMAS_DIR 未设置")
-    return Path(root) / "config" / "ScriptConfig.json"
+    return Path(root) / "config" / masuser.SCRIPTS
 
 
 # ---------- gate ③ : safe write ----------
 
 def _safe_rewrite(path: Path, mutate: Callable[[str], str],
                   expect_changed: int) -> tuple[bool, str]:
-    """Back up, edit, validate, diff. Roll back unless exactly as expected."""
-    from ark_relay.core import mastercfg as masconfig  # noqa: PLC0415
-    path = masconfig.source(path)
+    """Back up, edit, validate, diff scripts.yaml. Roll back unless exactly as expected."""
     if not path.exists():
         return False, f"配置文件不存在: {path}"
     # 以 newline="" 读取，完整保留 Windows 配置文件原有的 CRLF 换行符，避免落盘时清零 CRLF
     with path.open("r", encoding="utf-8", newline="") as fh:
         original = fh.read()
     try:
-        before = masconfig.parse_text(path, original.lstrip("\ufeff"))
+        before = masuser.loads(original.lstrip("\ufeff"))
     except ValueError as exc:
-        return False, f"原文件已经不是合法 JSON，拒绝改动: {exc}"
+        return False, f"原文件已经不是合法 YAML，拒绝改动: {exc}"
 
     try:
         updated = mutate(original)
@@ -153,9 +159,9 @@ def _safe_rewrite(path: Path, mutate: Callable[[str], str],
         return False, f"生成改动失败: {exc}"
 
     try:
-        after = masconfig.parse_text(path, updated.lstrip("\ufeff"))
+        after = masuser.loads(updated.lstrip("\ufeff"))
     except ValueError as exc:
-        return False, f"改动后 JSON 非法，已放弃: {exc}"
+        return False, f"改动后 YAML 非法，已放弃: {exc}"
 
     a, b = _flatten(before), _flatten(after)
     added, removed = set(b) - set(a), set(a) - set(b)
@@ -173,23 +179,52 @@ def _safe_rewrite(path: Path, mutate: Callable[[str], str],
             f"（预期改动 {expect_changed}、新增 0、删除 0）"
         )
 
-    stamp = datetime.now(tz=SERVER_TZ)
-    backup = path.with_suffix(path.suffix + f".bak-{stamp:%Y%m%d-%H%M%S}")
-    shutil.copy2(path, backup)
+    try:
+        backup_file(path, "phone", _state_dir())
+    except OSError as exc:
+        return False, f"备份 {path.name} 失败，没改: {exc}"
     try:
         atomic_write_text(path, updated, newline="")
     except OSError as exc:
-        shutil.copy2(backup, path)
-        return False, f"写入失败，已回滚: {exc}"
+        # atomic_write_text replaces the file only once the new text is fully written.
+        return False, f"写入失败，原文件没动: {exc}"
 
     detail = "；".join(_humanize(k, x, y) for k, (x, y) in sorted(changed.items()))
     return True, detail
 
 
+def _native_path(raw: str, kind: str, path: str, *, user: bool) -> tuple:
+    """The key path, from the top of scripts.yaml ({order, data}), of `path` ("Stage.Stage",
+    "Game.WaitTime") in the one script of `kind` ("MAA", "MaaEnd": mastercfg.TYPE_KIND) - in
+    its user (mastercfg.pick, the same one the backend path writes) when `user`. Raises
+    ValueError when there is not exactly one such script or it has no user."""
+    doc = masuser.loads(raw.lstrip("\ufeff"))
+    hits = [(e, n) for e, n in masuser.iter_nodes(doc) if masuser.TYPE_KIND.get(str(e.get("type"))) == kind]
+    if len(hits) != 1:
+        raise ValueError(f"scripts.yaml 里 {kind} 脚本有 {len(hits)} 个，预期恰好 1 个")
+    entry, node = hits[0]
+    keys: tuple = ("data", str(entry.get("uid")))
+    if user:
+        got = masuser.pick(masuser.script_users(entry, node))
+        if got is None:
+            raise ValueError(f"{kind} 脚本下面没有账号")
+        keys += (masuser.USERS_KEY_OF[str(entry.get("type"))], "data", got[0])
+    return keys + tuple(path.split("."))
+
+
+def _file_write(kind: str, path: str, value: Any, *, user: bool) -> tuple[bool, str]:
+    """`path` of the `kind` script (its user when `user`) set to `value` in scripts.yaml: only
+    that one value's characters change (mastercfg.set_scalar), checked by _safe_rewrite."""
+    def mutate(raw: str) -> str:
+        return masuser.set_scalar(raw, _native_path(raw, kind, path, user=user), value)
+
+    return _safe_rewrite(_script_config(), mutate, expect_changed=1)
+
+
 # ---------- the actions ----------
 
-# The stage items of an MAA user that AUTO-MAS hands to MAA's Fight task
-# (Info.* before AUTO-MAS v5.7.0-beta.3, Stage.* from v5.7.0-beta.3 on).
+# The stage items of an MAA user that AUTO-MAS hands to MAA's Fight task: Stage.*, and the
+# phone's Info.* names for them (masuser.resolve writes those to Stage.*): both are gated.
 _STAGE_PATHS = (
     "Info.Stage", "Info.Stage_1", "Info.Stage_2", "Info.Stage_3",
     "Stage.Stage", "Stage.Stage_1", "Stage.Stage_2", "Stage.Stage_3",
@@ -204,17 +239,27 @@ def _stage_refusal(stage: str) -> str:
     files that cannot be read never block a setting.
     """
     from ark_relay.features import stagegate  # noqa: PLC0415
-    from ark_relay.core.config import Config  # noqa: PLC0415
     try:
-        maa_dir = Config().maa_dir
-    except Exception:  # noqa: BLE001 - no config, no gate
-        return ""
+        maa_dir = _cfg().maa_dir
+    except Exception as exc:  # noqa: BLE001 - fail closed: no MAA folder, no setting
+        log.debug("关卡门：读不出 MAA 的安装位置（%s: %s），%s 没改", type(exc).__name__, exc, stage)
+        log.warning("关卡门：读不出 MAA 的安装位置，关卡设置未改", exc_info=True)
+        return texts.stage_refused(stage, "读不出 MAA 的安装位置，走不走得到没法确认")
     try:
         stagegate.ensure_sidestory_stage_task(stage, maa_dir)
     except Exception as exc:  # noqa: BLE001 - auto-heal failure falls through to check
-        log.warning("关卡门：补写活动关导航失败（%s）：%s", stage, exc)
-    verdict, why = stagegate.check(stage, maa_dir)
-    return texts.stage_refused(stage, why) if verdict == stagegate.NO else ""
+        log.debug("关卡门：补写活动关导航失败（%s）：%s: %s", stage, type(exc).__name__, exc)
+        log.warning("关卡门：补写活动关导航失败", exc_info=True)
+    problems: list = []
+    verdict, why = stagegate.check(stage, maa_dir, problems)
+    if verdict == stagegate.NO:
+        return texts.stage_refused(stage, why)
+    if verdict == stagegate.UNKNOWN and (problems or not maa_dir):
+        # The task files could not be read (or MAA's folder is not known): fail closed.
+        log.debug("关卡门：%s，%s 没改", "；".join(problems) or why, stage)
+        log.warning("关卡门：MAA 关卡资料读不出来，关卡设置未改")
+        return texts.stage_refused(stage, f"MAA 的关卡资料读不了（{why}），走不走得到没法确认")
+    return ""
 
 
 def _is_maa(script: str) -> bool:
@@ -226,162 +271,6 @@ def _is_maa(script: str) -> bool:
             if str(s.get("name") or "").lower() == script.lower():
                 return s.get("kind") == "MAA"
     return script.lower() == "maa"
-
-
-def _yaml_format_scalar(value: Any, *, flow: bool, quote_style: str | None) -> str:
-    """用 ruamel.yaml 仅序列化单个标量值（绝不 dump 整份文档），尊重流式语法与原有引号风格。"""
-    from io import StringIO  # noqa: PLC0415
-    from ruamel.yaml import YAML  # noqa: PLC0415
-    from ruamel.yaml.scalarstring import DoubleQuotedScalarString, SingleQuotedScalarString  # noqa: PLC0415
-
-    val = value
-    if isinstance(value, str) and "\n" not in value and "\r" not in value:
-        if quote_style == '"':
-            val = DoubleQuotedScalarString(value)
-        elif quote_style == "'":
-            val = SingleQuotedScalarString(value)
-
-    y = YAML(typ="rt")
-    y.width = 4096
-    buf = StringIO()
-    if flow:
-        y.default_flow_style = True
-        y.dump([val], buf)
-        return buf.getvalue().strip()[1:-1].strip()
-    y.dump({"_": val}, buf)
-    return buf.getvalue().rstrip("\n").split(":", 1)[1].lstrip(" ")
-
-
-def _yaml_find_span_by_lc(root_node, key_pos: tuple[int, int]):
-    """在 ruamel.yaml compose 节点树里按 (key_line, key_col) 精准定位 (MappingNode, KeyNode, ValNode)。"""
-    from ruamel.yaml.nodes import MappingNode, SequenceNode  # noqa: PLC0415
-
-    seen: set[int] = set()
-
-    def _walk(node):
-        nid = id(node)
-        if nid in seen:
-            return None
-        seen.add(nid)
-        if isinstance(node, MappingNode):
-            for k_node, v_node in node.value:
-                if (k_node.start_mark.line, k_node.start_mark.column) == key_pos:
-                    return node, k_node, v_node
-                hit = _walk(v_node)
-                if hit is not None:
-                    return hit
-        elif isinstance(node, SequenceNode):
-            for item in node.value:
-                hit = _walk(item)
-                if hit is not None:
-                    return hit
-        return None
-
-    return _walk(root_node)
-
-
-def _yaml_replace_scalar_by_lc(raw: str, key: str, value: Any) -> str:
-    """[3STRIKE-REBUILD] 基于 ruamel.yaml AST + lc.data 精确坐标的定点标量区间替换器。
-
-    彻底淘汰整份 yml.dump() 再按行拼回的旧机制：
-    1. 用 YAML(typ="rt") 解析整份文档（自动拒绝同映射重复键），定位唯一标量叶子项；
-    2. 直接读取 mapping.lc.data[key] 的 (key_line, key_col, val_line, val_col) 坐标，
-       通过 yml.compose() 取出该标量值节点的精确字符区间 [start_mark.index, end_mark.index]；
-    3. 仅替换该标量区间本身——行内 # 注释、多空格注释对齐、裸 `-`、流式空值 `{x: , y: ~}`、
-       6 格列表缩进、null/`~`/空值原风格、CRLF 与 UTF-8 BOM 等其余全部字节 100% 原样不动；
-    4. 二次 yml.load(candidate) 强校验新文档与内存变更后的 AST 完全一致（含值类型一致）。
-    """
-    from ruamel.yaml import YAML  # noqa: PLC0415
-
-    has_bom = raw.startswith("\ufeff")
-    body = raw[1:] if has_bom else raw
-    use_crlf = "\r\n" in body
-    norm = body.replace("\r\n", "\n") if use_crlf else body
-
-    yml = YAML(typ="rt")
-    doc = yml.load(norm)
-
-    hits: list[dict] = []
-
-    def _walk(node: Any) -> None:
-        if isinstance(node, dict):
-            for k, v in node.items():
-                if k == key and not isinstance(v, (dict, list)):
-                    hits.append(node)
-                else:
-                    _walk(v)
-        elif isinstance(node, list):
-            for item in node:
-                _walk(item)
-
-    _walk(doc)
-    if len(hits) != 1:
-        raise ValueError(f'找到 {len(hits)} 处 "{key}"，预期恰好 1 处')
-
-    target_map = hits[0]
-    lc_info = getattr(target_map, "lc", None)
-    lc_row = lc_info.data.get(key) if lc_info and hasattr(lc_info, "data") else None
-    if not (isinstance(lc_row, list) and len(lc_row) >= 4):
-        raise ValueError(f'无法获取 "{key}" 的配置位置')
-    k_line, k_col, v_line, v_col = lc_row[0], lc_row[1], lc_row[2], lc_row[3]
-
-    root_node = yml.compose(norm)
-    found = _yaml_find_span_by_lc(root_node, (k_line, k_col))
-    if found is None:
-        raise ValueError(f'无法在配置原文里定位 "{key}" 的值区间')
-    map_node, key_node, val_node = found
-    if (val_node.start_mark.line, val_node.start_mark.column) != (v_line, v_col):
-        raise ValueError(f'"{key}" 的值位置核对不一致，已拒绝改写')
-
-    in_flow = bool(getattr(map_node, "flow_style", False))
-    val_style = getattr(val_node, "style", None)
-    quote_style = val_style if val_style in ('"', "'") else None
-    rendered = _yaml_format_scalar(value, flow=in_flow, quote_style=quote_style)
-
-    v_start = val_node.start_mark.index
-    v_end = val_node.end_mark.index
-    if v_start < v_end:
-        if val_style in ("|", ">"):
-            old_span = norm[v_start:v_end]
-            trailing_nls = len(old_span) - len(old_span.rstrip("\n"))
-            replacement = rendered + ("\n" * trailing_nls)
-        else:
-            replacement = rendered
-        cand = norm[:v_start] + replacement + norm[v_end:]
-    else:
-        colon_idx = norm.find(":", key_node.end_mark.index)
-        if colon_idx < 0:
-            raise ValueError(f'无法定位 "{key}" 后的冒号分隔符')
-        after = norm[colon_idx + 1 :]
-        if after.startswith(" "):
-            pad = "" if (len(after) == 1 or after[1] in (" ", "\t", "\n", ",", "}")) else " "
-            cand = norm[: colon_idx + 2] + rendered + pad + norm[colon_idx + 2 :]
-        else:
-            cand = norm[: colon_idx + 1] + " " + rendered + norm[colon_idx + 1 :]
-
-    target_map[key] = value
-    reloaded = yml.load(cand)
-    if reloaded != doc:
-        raise ValueError(f'"{key}" 改写后的配置内容核对不一致，已拒绝改写')
-    reloaded_vals: list[Any] = []
-
-    def _collect(node: Any) -> None:
-        if isinstance(node, dict):
-            for k, v in node.items():
-                if k == key and not isinstance(v, (dict, list)):
-                    reloaded_vals.append(v)
-                else:
-                    _collect(v)
-        elif isinstance(node, list):
-            for item in node:
-                _collect(item)
-
-    _collect(reloaded)
-    if len(reloaded_vals) != 1 or type(reloaded_vals[0]) is not type(value):
-        raise ValueError(f'"{key}" 改写后的值类型核对未通过，已拒绝改写')
-
-    out = cand.replace("\n", "\r\n") if use_crlf else cand
-    return ("\ufeff" + out) if has_bom else out
 
 
 def _set_stage(value: str) -> tuple[bool, str]:
@@ -398,18 +287,8 @@ def _set_stage(value: str) -> tuple[bool, str]:
     if why:
         return False, why
     if scripts is not None:
-        return _user_item_report("MAA", "Info.Stage", stage)
-
-    def mutate(raw: str) -> str:
-        # 非 JSON（scripts.yaml）一律走 ruamel.yaml 无损回写，淘汰易误伤嵌套 JSON/注释的正则
-        if masuser.source(_script_config()).suffix != ".json":
-            return _yaml_replace_scalar_by_lc(raw, "Stage", stage)
-        hits = re.findall(r'"Stage":\s*"[^"]*"', raw)
-        if len(hits) == 1:
-            return re.sub(r'("Stage":\s*)"[^"]*"', rf'\1"{stage}"', raw, count=1)
-        raise ValueError(f'找到 {len(hits)} 处 "Stage"，预期恰好 1 处')
-
-    return _safe_rewrite(_script_config(), mutate, expect_changed=1)
+        return _user_item_report("MAA", "Stage.Stage", stage)
+    return _file_write("MAA", "Stage.Stage", stage, user=True)
 
 
 def _set_medicine(value: Any) -> tuple[bool, str]:
@@ -428,18 +307,8 @@ def _set_medicine(value: Any) -> tuple[bool, str]:
     if why:
         return False, why
     if scripts is not None:
-        return _user_item_report("MAA", "Info.MedicineNumb", n)
-
-    def mutate(raw: str) -> str:
-        # 同 _set_stage：YAML 走 ruamel.yaml 无损回写，绝不误伤 StaminaPipelineBackup 嵌套串
-        if masuser.source(_script_config()).suffix != ".json":
-            return _yaml_replace_scalar_by_lc(raw, "MedicineNumb", n)
-        hits = re.findall(r'"MedicineNumb":\s*\d+', raw)
-        if len(hits) == 1:
-            return re.sub(r'("MedicineNumb":\s*)\d+', rf"\g<1>{n}", raw, count=1)
-        raise ValueError(f'找到 {len(hits)} 处 "MedicineNumb"，预期恰好 1 处')
-
-    return _safe_rewrite(_script_config(), mutate, expect_changed=1)
+        return _user_item_report("MAA", "Stage.MedicineNumb", n)
+    return _file_write("MAA", "Stage.MedicineNumb", n, user=True)
 
 
 def _set_wait_time(value: Any) -> tuple[bool, str]:
@@ -469,25 +338,7 @@ def _set_wait_time(value: Any) -> tuple[bool, str]:
         return False, why
     if scripts is not None:
         return _script_item_via_api(scripts, "MaaEnd", "Game.WaitTime", n)
-
-    def mutate(raw: str) -> str:
-        # 同 _set_stage：YAML 走 ruamel.yaml 无损回写，保留原注释/键序/CRLF
-        if masuser.source(_script_config()).suffix != ".json":
-            return _yaml_replace_scalar_by_lc(raw, "WaitTime", n)
-        hits = re.findall(r'"WaitTime":\s*\d+', raw)
-        if len(hits) == 1:
-            return re.sub(r'("WaitTime":\s*)\d+', rf"\g<1>{n}", raw, count=1)
-        raise ValueError(f'找到 {len(hits)} 处 "WaitTime"，预期恰好 1 处')
-
-    return _safe_rewrite(_script_config(), mutate, expect_changed=1)
-
-
-def _toggle_task(name: str, on: bool) -> tuple[bool, str]:
-    # Deliberately unimplemented: task names live in a different file per
-    # script and getting this wrong silently disables the wrong task.
-    which = "开" if on else "关"
-    return False, (f"toggle_task 不用了（{name} → {which}）："
-                   "用 set_config 指名道姓地写路径，比猜任务名安全")
+    return _file_write("MaaEnd", "Game.WaitTime", n, user=False)
 
 
 def _find_user(script: str) -> "tuple[str, str, dict]":
@@ -551,8 +402,8 @@ def _user_item_via_api(script: str, path: str, value: Any) -> "tuple[str, Any, A
         sid, uid, user = _find_user(script)
     except Exception as exc:  # noqa: BLE001
         return f"找不到脚本或用户: {exc}", None, None
-    # AUTO-MAS v5.7.0-beta.3 keeps Info.Stage / MedicineNumb / Annihilation ... under Stage or
-    # Task and refuses the old path; write wherever this user keeps the item (masuser).
+    # The phone names the stage items Info.Stage / MedicineNumb / Annihilation ...; AUTO-MAS
+    # keeps them under Stage or Task (masuser.MOVED) and refuses the Info path.
     path = masuser.resolve(user, path)
     try:
         before = _dig(user, path)
@@ -699,15 +550,11 @@ def _set_master(cmd: dict) -> tuple[bool, str]:
         return False, "AUTO-MAS 正在「设置脚本」，现在改设置会在关窗时被覆盖，请先关掉设置脚本再改"
     try:
         if game == "MaaEnd":
-            from ark_relay.core.config import Config  # noqa: PLC0415
-            return mastercfg.write_maaend(automas, Config().maaend_dir,
-                                          path, cmd["value"])
+            return mastercfg.write_maaend(automas, _cfg().maaend_dir, path, cmd["value"])
         if game == "OK-WW":
-            from ark_relay.core.config import Config  # noqa: PLC0415
-            return mastercfg.write_okww(automas, path, cmd["value"], Config().okww_dir)
+            return mastercfg.write_okww(automas, path, cmd["value"], _cfg().okww_dir)
         if game == "MAA":
-            from ark_relay.core.config import Config  # noqa: PLC0415
-            return mastercfg.write_maa(automas, Config().maa_dir, path, cmd["value"])
+            return mastercfg.write_maa(automas, path, cmd["value"])
     except Exception as exc:  # noqa: BLE001
         return False, f"写母本失败: {type(exc).__name__}: {exc}"
     return False, f"不认识的游戏 {game!r}"
@@ -848,7 +695,10 @@ def skip_script_all_items(queue: str, script: str) -> list[dict]:
 def restore_script_in_queue(rec: dict) -> bool:
     """Write back the run days the skip_script_in_queue record saved, and read them back."""
     if not isinstance(rec.get("days"), list):
-        log.warning("%s", texts.queue_item_deleted_old_way(str(rec.get("queue")), str(rec.get("script"))))
+        # Every skip record carries the run days it took out (skip_script_in_queue); one
+        # without them cannot be put back. Said, and dropped rather than retried each tick.
+        log.warning("队列「%s」里 %s 的跳过记录没有原来的运行日，没法改回，这条记录丢掉；请在调度程序里核对它的运行日",
+                    rec.get("queue"), rec.get("script"))
         return True
     qid, want = rec["queueId"], list(rec["days"])
     uid, _, item = _queue_item(qid, uid=str(rec.get("queueItemId") or ""), sid=str(rec.get("scriptId") or ""))
@@ -874,7 +724,7 @@ def _note_dispatch(what: str) -> None:
     """AUTO-MAS labels this start 「manual_task」 like a click on its own screen; note it as
     the relay's, so its failures keep their alarms (trigger.py)."""
     from ark_relay.features import trigger  # noqa: PLC0415
-    trigger.note_dispatch(Path(os.environ.get("ARK_STATE_DIR", "./ark-state")), what)
+    trigger.note_dispatch(_state_dir(), what)
 
 
 def _overlay_before_start(where: str) -> None:
@@ -1005,15 +855,13 @@ def _weekly_boss(cmd: dict) -> tuple[bool, str]:
     from ark_relay.features.weeklyboss import WeeklyBossGate  # noqa: PLC0415
     state_dir = _state_dir()
     gate = WeeklyBossGate(state_dir, _automas_dir())
-    before = gate._load().get("index")
+    before = gate.current_index()
     ok, msg = gate.configure(index=cmd.get("index"))
     if ok:
         gate.enforce()
-        if gate._last_error:
-            s = gate._load()
-            s["index"] = before
-            gate._save(s)
-            return False, f"周本序号没改成：OK-WW 的设置文件写不进去或读回来不对（{gate._last_error}），还是原来的第 {before or 1} 个"
+        if gate.last_error:
+            gate.restore_index(before)
+            return False, f"周本序号没改成：OK-WW 的设置文件写不进去或读回来不对（{gate.last_error}），还是原来的第 {before or 1} 个"
     return ok, msg
 
 
@@ -1023,7 +871,6 @@ def _echo_farm_cmd(cmd: dict) -> tuple[bool, str]:
     # boss, or with "weekly": true the boss-th weekly boss.
     # The count OK-WW understands is set high; echofarm owns the clock.
     from ark_relay.features import echofarm  # noqa: PLC0415
-    from ark_relay.core.config import Config  # noqa: PLC0415
     from ark_relay.core.wuwa_tables import wuwa_boss as _wt; label = _wt.label  # noqa: PLC0415
     # "sent" (the phone's send time, put in by run_phone_cmd) makes a
     # backlog order mean the deadline its sender meant - see echofarm.start.
@@ -1035,7 +882,7 @@ def _echo_farm_cmd(cmd: dict) -> tuple[bool, str]:
                                           else label(cmd.get("boss")))
     # "target_stat" + "target_count" (2026-11-20): stop once that many echoes with that
     # main stat were picked up; "until" is then the backstop. Without them, by time.
-    return echofarm.start(Config(), cmd.get("boss"), cmd.get("until"), name,
+    return echofarm.start(_cfg(), cmd.get("boss"), cmd.get("until"), name,
                           sent=sent, weekly=weekly, target_stat=cmd.get("target_stat") or "",
                           target_count=cmd.get("target_count"),
                           target_set=cmd.get("target_set") or "")
@@ -1043,9 +890,9 @@ def _echo_farm_cmd(cmd: dict) -> tuple[bool, str]:
 
 def _skip_shutdown_cmd(cmd: dict) -> tuple[bool, str]:
     from ark_relay.features.modes import set_skip_shutdown  # noqa: PLC0415
-    state_dir = Path(os.environ.get("ARK_STATE_DIR", "./ark-state"))
+    state_dir = _state_dir()
     # Both spellings of "pull back" are accepted. The canonical form is
-    # off:true, but other actions (weekly_boss / toggle_task) use `on`,
+    # off:true, but another action (weekly_boss) uses `on`,
     # and two spellings in one interface get sent wrongly sooner or
     # later, so both are treated as cancel.
     off = bool(cmd.get("off")) or cmd.get("on") is False
@@ -1086,8 +933,6 @@ def apply_command(cmd: dict) -> tuple[bool, str]:
             return _set_medicine(cmd.get("value"))
         if action == "set_wait_time":
             return _set_wait_time(cmd.get("value"))
-        if action == "toggle_task":
-            return _toggle_task(str(cmd.get("name", "")), bool(cmd.get("on")))
         if action == "run_now":
             return _run_now(str(cmd.get("queue") or names.MORNING))
         if action == "skip_today":
@@ -1102,11 +947,9 @@ def apply_command(cmd: dict) -> tuple[bool, str]:
         if action == "debug_mode":
             from ark_relay.features.modes import set_debug  # noqa: PLC0415
             state_dir = _state_dir()
-            # "cycles" counts scheduled power-ons to sit out; "days" is the
-            # old spelling and is still honoured so an older inbox file keeps
-            # working. One cycle - the default - means "until ten minutes
-            # before the next boot", not "until midnight".
-            n = cmd.get("cycles", cmd.get("days", 1))
+            # "cycles" counts scheduled power-ons to sit out. One cycle - the default -
+            # means "until ten minutes before the next boot", not "until midnight".
+            n = cmd.get("cycles", 1)
             # Off from a person (phone / order-now.sh) also releases a skip the spent
             # skip-next-shutdown mark recorded (modes.set_debug release_skip).
             return set_debug(state_dir, n, bool(cmd.get("off")), release_skip=bool(cmd.get("off")))
@@ -1122,21 +965,17 @@ def apply_command(cmd: dict) -> tuple[bool, str]:
             return _echo_farm_cmd(cmd)
         if action == "echo_farm_until":
             from ark_relay.features.echofarm import retime  # noqa: PLC0415
-            from ark_relay.core.config import Config  # noqa: PLC0415
-            return retime(Config(), cmd.get("until"))
+            return retime(_cfg(), cmd.get("until"))
         if action == "echo_farm_stop":
             from ark_relay.features import echofarm  # noqa: PLC0415
-            from ark_relay.core.config import Config  # noqa: PLC0415
-            cfg = Config()
-            note = echofarm.finish(cfg, "手动停止")
+            note = echofarm.finish(_cfg(), "手动停止")
             return (True, note) if note else (True, "本来就没有在刷声骸")
         if action == "monthcard":
             from ark_relay.features import phone as monthcard  # noqa: PLC0415
-            return monthcard.apply(Path(os.environ.get("ARK_STATE_DIR", "./ark-state")), cmd)
+            return monthcard.apply(_state_dir(), cmd)
         if action == "tacet_shots":
             from ark_relay.features.modes import set_tacet_shots  # noqa: PLC0415
-            state_dir = Path(os.environ.get("ARK_STATE_DIR", "./ark-state"))
-            return True, set_tacet_shots(state_dir, bool(cmd.get("on", False)))
+            return True, set_tacet_shots(_state_dir(), bool(cmd.get("on", False)))
         if action == "skip_shutdown":
             return _skip_shutdown_cmd(cmd)
     except Exception as exc:
@@ -1146,7 +985,7 @@ def apply_command(cmd: dict) -> tuple[bool, str]:
 
 def _alarm_hold_cmd(cmd: dict) -> tuple[bool, str]:
     from ark_relay.features import modes, shutdown  # noqa: PLC0415
-    state_dir = Path(os.environ.get("ARK_STATE_DIR", "./ark-state"))
+    state_dir = _state_dir()
     on_flag = bool(cmd.get("on"))
     off_flag = bool(cmd.get("off"))
     if on_flag == off_flag:
@@ -1174,15 +1013,15 @@ def _alarm_hold_cmd(cmd: dict) -> tuple[bool, str]:
 
 def apply_for_cfg(cfg, cmd: dict) -> tuple[bool, str]:
     """Apply one internal command using paths from `cfg` (falls back to env vars)."""
-    prev_s = getattr(_CFG_OVERRIDE, "state_dir", None)
-    prev_a = getattr(_CFG_OVERRIDE, "automas_dir", None)
+    prev = (getattr(_CFG_OVERRIDE, "state_dir", None), getattr(_CFG_OVERRIDE, "automas_dir", None),
+            getattr(_CFG_OVERRIDE, "cfg", None))
     _CFG_OVERRIDE.state_dir = getattr(cfg, "state_dir", None)
     _CFG_OVERRIDE.automas_dir = getattr(cfg, "automas_dir", None)
+    _CFG_OVERRIDE.cfg = cfg
     try:
         return apply_command(cmd)
     finally:
-        _CFG_OVERRIDE.state_dir = prev_s
-        _CFG_OVERRIDE.automas_dir = prev_a
+        _CFG_OVERRIDE.state_dir, _CFG_OVERRIDE.automas_dir, _CFG_OVERRIDE.cfg = prev
 
 
 __all__ = ['ALLOWED', 'DISPATCH_MODE', 'ESTOP_LAST', 'ESTOP_WINDOWS_FILE', 'MUTATING', 'REVERSIBLE', 'START_SHAPE_REFUSED', 'apply_command', 'apply_for_cfg', 'dispatch_body', 'estop', 'estop_label', 'estop_windows', 'mas_post', 'mas_up', 'restore_script_in_queue', 'run_script', 'SkipError', 'skip_script_all_items', 'skip_script_in_queue']

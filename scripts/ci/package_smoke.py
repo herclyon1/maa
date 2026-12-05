@@ -66,6 +66,24 @@ TEST_ENV = {
 }
 
 
+# What this run started and opened itself (the relay started by hand in stage 4, its
+# output file): ended and closed on every way out (_release, from __main__).
+_OWNED: "list[tuple[subprocess.Popen, object]]" = []
+
+
+def _release() -> None:
+    for proc, fh in _OWNED:
+        try:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(30)
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"could not end pid {proc.pid}: {exc}")
+        finally:
+            fh.close()
+    _OWNED.clear()
+
+
 def say(stage: str, ok: "bool | None", detail: str = "") -> None:
     """ok True/False; None = could not be tried here (UNTESTED, does not fail the run)."""
     word = "UNTESTED" if ok is None else "ok" if ok else "FAIL"
@@ -160,8 +178,11 @@ def main() -> int:
     # stage 5.
     inst = Path(pkg["install_dir"])
     inst_py = str(inst / "runtime" / "python" / "python.exe")
-    run([inst_py, str(inst / "switch.py"), "stop"], timeout=120)
-    failed = False
+    r = run([inst_py, str(inst / "switch.py"), "stop"], timeout=120)
+    print(r.stdout[-2000:] + r.stderr[-1000:])
+    failed = r.returncode != 0
+    say("3b stopped before the task's start (switch.py stop)", not failed,
+        "" if not failed else f"exit {r.returncode}")
     task = pkg["tasks"][0]
     folder, _, name = task.rpartition("\\")
     r = run(["pwsh", "-NoProfile", "-Command",
@@ -173,9 +194,10 @@ def main() -> int:
     log = Path(pkg["log_file"])
     start = log.stat().st_size if log.exists() else 0
     main_proc = None
-    run(["schtasks", "/run", "/tn", task])
-    up = wait_for_line(log, pkg["startup_log_line"], start, 120)
-    say("4b started by the scheduled task", up, "" if up else f"{task} did not bring it up within 120 s")
+    r = run(["schtasks", "/run", "/tn", task])
+    up = r.returncode == 0 and wait_for_line(log, pkg["startup_log_line"], start, 120)
+    say("4b started by the scheduled task", up,
+        "" if up else f"schtasks /run exit {r.returncode}" if r.returncode else f"{task} did not bring it up within 120 s")
     failed |= not up
     if not up and main_pids(pkg["main_process_match"]):
         # The task did start it, only slowly: keep waiting rather than start a second
@@ -188,12 +210,17 @@ def main() -> int:
         # dies before its log is set up leaves its traceback only there.
         cmd[0] = cmd[0].replace("pythonw.exe", "python.exe")
         direct_log = (OUT / "main-direct.log").open("w", encoding="utf-8")
-        main_proc = subprocess.Popen(cmd, stdout=direct_log, stderr=subprocess.STDOUT)
+        try:
+            main_proc = subprocess.Popen(cmd, stdout=direct_log, stderr=subprocess.STDOUT)
+        except OSError:
+            direct_log.close()
+            raise
+        _OWNED.append((main_proc, direct_log))
         up = wait_for_line(log, pkg["startup_log_line"], start, 180)
     say("4 one round", up, "" if up else f"no {pkg['startup_log_line']!r} in {log} within 180 s")
     if not up:
         if main_proc:
-            main_proc.kill()
+            _release()
             try:
                 print((OUT / "main-direct.log").read_text(encoding="utf-8", errors="replace")[-4000:])
             except OSError:
@@ -202,7 +229,10 @@ def main() -> int:
 
     failed |= not restart_after_update(pkg, inst, inst_py, log)
 
-    run(["sc.exe", "start", pkg["services"][0]["name"]])
+    r = run(["sc.exe", "start", pkg["services"][0]["name"]])
+    if r.returncode != 0:
+        say("5a watchdog started", False, f"sc start exit {r.returncode}: {(r.stdout + r.stderr).strip()[-300:]}")
+        failed = True
     wd_log = Path(pkg["data_dir"]) / "watchdog.log"
     time.sleep(5)                      # its first check is 30 s after the start
     wd_start = wd_log.stat().st_size if wd_log.exists() else 0
@@ -224,6 +254,13 @@ def main() -> int:
     failed |= not ok5
     for pid in main_pids(pkg["main_process_match"]):
         run(["taskkill", "/PID", str(pid), "/F"])
+    _release()
+    # taskkill's own code is not the answer (a process gone meanwhile fails it): what is
+    # still running is.
+    left = main_pids(pkg["main_process_match"])
+    if left:
+        say("5b relay ended before the uninstall", False, f"still running: {left}")
+        failed = True
 
     unins = Path(pkg["install_dir"]) / "unins000.exe"
     r = run([str(unins), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
@@ -280,8 +317,15 @@ def restart_after_update(pkg: dict, inst: Path, inst_py: str, log: Path) -> bool
              f"Register-ScheduledTask -TaskPath '{folder}\\' -TaskName '{name}' -Action $a -Principal $p -Force"
              " | Out-Null"])
     print(r.stdout + r.stderr)
+    if r.returncode != 0:
+        say("4c restart after an update", False, f"{CI_TASK} not registered (exit {r.returncode})")
+        return False
     before = set(main_pids("relaunch"))
-    run(["schtasks", "/run", "/tn", CI_TASK])
+    r = run(["schtasks", "/run", "/tn", CI_TASK])
+    if r.returncode != 0:
+        run(["schtasks", "/delete", "/tn", CI_TASK, "/f"])
+        say("4c restart after an update", False, f"schtasks /run {CI_TASK} exit {r.returncode}")
+        return False
     helper: set[int] = set()
     deadline = time.time() + 30
     while time.time() < deadline:
@@ -291,7 +335,10 @@ def restart_after_update(pkg: dict, inst: Path, inst_py: str, log: Path) -> bool
                      f"(Get-ScheduledTask -TaskPath '{folder}\\' -TaskName '{name}').State"]).stdout.strip()
         if helper and state != "Running":
             break
-    run(["schtasks", "/delete", "/tn", CI_TASK, "/f"])
+    r = run(["schtasks", "/delete", "/tn", CI_TASK, "/f"])
+    if r.returncode != 0:
+        say("4c CI task removed", False, f"schtasks /delete {CI_TASK} exit {r.returncode}: left on the runner")
+        return False
     if not helper:
         say("4c restart after an update", False, f"no launch.py relaunch alive after {CI_TASK} ended")
         return False
@@ -364,6 +411,7 @@ if __name__ == "__main__":
     try:
         rc = main()
     finally:
+        _release()
         try:
             keep_logs()
         except OSError as exc:

@@ -8,7 +8,7 @@ import types
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _parts import check, fails, fx_dir, require, run_parts, tmpdir
+from _parts import check, fails, fx_dir, mas_script, require, run_parts, tmpdir, write_mas_yaml
 
 _SHARED = (check, fails, fx_dir, require, tmpdir)
 
@@ -577,11 +577,13 @@ def _part_episodes():
     ]
     k = core.episode_kinds(today)
     check("更新重启那条", k.get("ww1"), "update")
-    check("紧跟的失败也是插曲", k.get("ww2"), "update")
+    check("紧跟的真实失败不被洗白成插曲", k.get("ww2"), None)
     check("成功那条不标", k.get("ww3"), None)
     check("终末地三条都是维护", [k.get(x) for x in ("ef1", "ef2", "ef3")], ["maintenance"] * 3)
     title, body = core.format_daily("2026-09-02", today)
-    check("标题不再是 5 项失败", "维护日跳过，其余全绿 ✅" in title, True)
+    check("含真实失败时不误标全绿（中性标题）", title, "📋 09-02 · 今日日报")
+    pure_title, _ = core.format_daily("2026-09-02", [x for x in today if x["run_id"] != "ww2"])
+    check("无真实失败（仅更新重启+维护跳过）标维护日跳过其余全绿", "维护日跳过，其余全绿 ✅" in pure_title, True)
     check("没有 ❌", "❌" in body, False)
     check("更新重启过渡行不进用户日报（仅记技术日志）", body.count("↪️ 鸣潮"), 0)
     check("终末地画 ⏸", body.count("⏸ 终末地"), 3)
@@ -658,10 +660,7 @@ def _part_flush_waits_own_script():
     def snap(okww, maaend):
         """The runtime-snapshot read on the machine at 2026-10-01 16:11, two statuses swapped in."""
         return {"tasks": [{"taskId": "8f47a684", "mode": "AutoProxy", "stopping": False,
-                           "task_info": [
-                               {"name": "MAA", "status": "完成", "userList": [{"name": "arknights", "status": "完成"}]},
-                               {"name": "OK-WW", "status": okww, "userList": [{"name": "wuwa", "status": okww}]},
-                               {"name": "MaaEnd", "status": maaend, "userList": [{"name": "endfield", "status": maaend}]}]}],
+                           "task": {"scripts": {"order": [{"uid": "s0"}, {"uid": "s1"}, {"uid": "s2"}], "data": {"s0": {"info": {"name": "MAA", "status": "完成", "userList": [{"name": "arknights", "status": "完成"}]}}, "s1": {"info": {"name": "OK-WW", "status": okww, "userList": [{"name": "wuwa", "status": okww}]}}, "s2": {"info": {"name": "MaaEnd", "status": maaend, "userList": [{"name": "endfield", "status": maaend}]}}}}}}],
                 "scheduledScripts": []}
 
     TODAY = snap("异常", "运行")
@@ -737,7 +736,7 @@ def _part_flush_waits_own_script():
         check("MaaEnd 运行 → MaaEnd 在跑", eng._script_unfinished(TODAY, "MaaEnd"), True)
         check("OK-WW 异常 → OK-WW 不在跑", eng._script_unfinished(TODAY, "OK-WW"), False)
         check("MAA 完成 → MAA 不在跑", eng._script_unfinished(TODAY, "MAA"), False)
-        check("刚派下去没状态 → 当作在跑", eng._script_unfinished({"tasks": [{"task_info": []}]}, "OK-WW"), True)
+        check("刚派下去没状态 → 当作在跑", eng._script_unfinished({"tasks": [{"task": {"scripts": {"order": [], "data": {}}}}]}, "OK-WW"), True)
         check("没有任务 → 不在跑", eng._script_unfinished({"tasks": []}, "OK-WW"), False)
     finally:
         eng.config.IS_WINDOWS, eng._automas_snapshot = real_win, real_snapshot
@@ -910,7 +909,9 @@ def _part_gathering_route_node_failed():
     def broken(day):
         raise OSError("unreadable")
 
-    check("an unreadable ledger: make-up as before", makeup.maaend_round_only_gathering(broken, ROWS[2]), "")
+    check("an unreadable ledger: fail-closed refuses whole make-up",
+          makeup.maaend_round_only_gathering(broken, ROWS[2]),
+          "账本读不出来，拿不准前面几次是不是只差自动采集")
     check("the held attempt itself left only gathering", makeup.maaend_round_only_gathering(ledger_of(ROWS[:1]), ROWS[0]),
           texts.makeup_only_gathering("10:24"))
 
@@ -1043,7 +1044,7 @@ def _part_kuro_error_code():
         _b.log.removeHandler(g)
     check("no end", end, None)
     check("one WARNING naming the failed notice fetch",
-          [m for lv, m in g.recs if lv == logging.WARNING and "库街区唤取公告取不到" in m and "KuroAnswerProblem" in m] != [], True)
+          [m for lv, m in g.recs if lv == logging.WARNING and "库街区唤取公告取不到" in m] != [], True)
 
     print("[_wuwa: the wiki homepage error is \"not read\", an entry error is warned]")
     real = _b._json, _b._text
@@ -1375,11 +1376,11 @@ def _part_monthcard():
     check("最后领取日当天（还剩 0）还发", "鸣潮月卡还剩 0 天" in monthcard.due_notice(n, today=date(2026, 9, 27))[1], True)
     check("全过期后不发", monthcard.due_notice(n, today=date(2026, 10, 2)), None)
 
-    print("\n[登记文件坏了：按没登记处理，不抛]")
+    print("\n[登记文件坏了：只读按空展示、写入拒绝覆写，旧内容留备份]")
     b = tmpdir()
     (b / monthcard.FILE).write_text("{坏", encoding="utf-8")
     check("状态为空", monthcard.status(b, today=D), {})
-    check("仍能登记", monthcard.apply(b, {"game": "鸣潮", "left": 2}, today=D)[0], True)
+    check("损坏文件写入拒绝覆写", monthcard.apply(b, {"game": "鸣潮", "left": 2}, today=D)[0], False)
     check("坏文件留了副本", (b / (monthcard.FILE + ".bad")).read_text(encoding="utf-8"), "{坏")
 
     print("\n[主循环那一步：送到才记已发]")
@@ -1545,24 +1546,45 @@ def _part_revive_gates():
 
 
 def _part_scan_skips_seen():
-    """scan() 对处理过的记录不再解析：先按路径算 run_id，见过的直接跳过。"""
-    import json, os, sys, time
+    """scan() 对处理过的 history.db 记录不再解析：先按行算 run_id，见过的直接跳过。"""
+    import sqlite3, sys
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from ark_relay.core import collector
 
-    root = tmpdir()
-    for day, stem in (("2026-08-25", "MAA-05-00-00"), ("2026-09-07", "MAA-05-00-00")):
-        d = root / day / "arknights"; d.mkdir(parents=True)
-        (d / f"{stem}.json").write_text(json.dumps({"maa_result": "Success!"}), encoding="utf-8")
-        (d / f"{stem}.log").write_text("x\n", encoding="utf-8")
-        old = time.time() - 600
-        os.utime(d / f"{stem}.json", (old, old))
+    base = tmpdir()
+    root = base / "history"
+    (base / "data").mkdir(parents=True)
+    db = base / "data" / "history.db"
+    con = sqlite3.connect(db)
+    con.execute(
+        "CREATE TABLE records ("
+        "id TEXT PRIMARY KEY, time TEXT NOT NULL, timestamp REAL NOT NULL, "
+        "date TEXT NOT NULL, username TEXT NOT NULL, script_name TEXT NOT NULL, "
+        "status TEXT NOT NULL, message TEXT NOT NULL, data TEXT NOT NULL, "
+        "log_path TEXT, log_text_fallback TEXT, storage_errors TEXT NOT NULL)"
+    )
+    rows = [
+        ("id-old", "2026-08-25T05:00:00+04:00", 1787619600.0, "2026-08-25", "arknights", "MAA",
+         "ok", "Success!", "{}", "2026-08-25/id-old/0.log", "", "[]"),
+        ("id-new", "2026-09-07T05:00:00+04:00", 1788742800.0, "2026-09-07", "arknights", "MAA",
+         "ok", "Success!", "{}", "2026-09-07/id-new/0.log", "", "[]"),
+    ]
+    con.executemany("INSERT INTO records VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+    con.commit()
+    con.close()
+    for day, rid in (("2026-08-25", "id-old"), ("2026-09-07", "id-new")):
+        lp = root / day / rid / "0.log"
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        lp.write_text("x\n", encoding="utf-8")
     calls = []
-    orig = collector.parse_record
-    collector.parse_record = lambda p, r, *a: calls.append(p.name) or orig(p, r, *a)
-    seen = {"2026-08-25/arknights/MAA-05-00-00"}
-    out = collector.scan(root, seen)
+    orig = collector.parse_db_record
+    try:
+        collector.parse_db_record = lambda row, r, *a, **k: calls.append(row[0]) or orig(row, r, *a, **k)
+        seen = {"2026-08-25/arknights/MAA-05-00-00"}
+        out = collector.scan(root, seen)
+    finally:
+        collector.parse_db_record = orig
     check("只返回没见过的", [r.run_id for r in out], ["2026-09-07/arknights/MAA-05-00-00"])
     check("见过的根本不解析（解析次数）", len(calls), 1)
 
@@ -1683,7 +1705,7 @@ def _part_tape():  # noqa: C901
         st = fresh(bj(2026, 10, 12, 10, 0, 0))
         base = "http://127.0.0.1:36163"
         real = urllib.request.urlopen
-        snap = {"tasks": [{"taskId": "t1", "task_info": [{"name": "MAA", "status": "运行"}]}]}
+        snap = {"tasks": [{"taskId": "t1", "task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "MAA", "status": "运行"}}}}}}]}
         urllib.request.urlopen = serve({
             base + "/api/queue/get": json.dumps({"code": 200, "data": {"q": 1}}).encode(),
             base + "/api/dispatch/runtime-snapshot": json.dumps(snap).encode(),
@@ -1861,7 +1883,7 @@ def _part_tape():  # noqa: C901
         print("\n[Beijing day boundary; a repeat is written once, also across a restart]")
         automas = tmpdir()
         (automas / "config").mkdir()
-        (automas / "config" / "QueueConfig.json").write_text('{"Queue": 1, "Token": "abc"}', encoding="utf-8")
+        (automas / "config" / "queues.yaml").write_text('{"Queue": 1, "Token": "abc"}', encoding="utf-8")
         st = fresh(bj(2026, 10, 12, 23, 59, 50), automas)
         tape.answer("mas", "/api/queue/get", body=b'{"a": 1}')
         Clock.at = bj(2026, 10, 12, 23, 59, 58)
@@ -1882,8 +1904,8 @@ def _part_tape():  # noqa: C901
               [r["kind"] for r in d13], ["mas", *cfg3, "mas", "boot"])
         check("config: masked by key name; a missing file says so",
               [(r["file"], r.get("json") or r["error"].split(":")[0]) for r in d12[1:4]],
-              [("QueueConfig.json", {"Queue": 1, "Token": tape.MASK}), ("ScriptConfig.json", "FileNotFoundError"),
-               ("PlanConfig.json", "FileNotFoundError")])
+              [("queues.yaml", {"Queue": 1, "Token": tape.MASK}), ("scripts.yaml", "FileNotFoundError"),
+               ("plans.yaml", "FileNotFoundError")])
         changed = d13[1 + len(cfg3)]
         check("a changed answer says when the old one was last seen, and how often",
               (changed["json"], changed["prev_seen"], changed["repeats"]), ({"a": 2}, "2026-10-13T00:05:00.000+08:00", 1))
@@ -1932,7 +1954,7 @@ def _part_transitional():
             check("解析出来了", rec is not None, True)
             check("不算成功", rec.ok, False)
             check("标为中途重启", rec.transitional, True)
-            check("失败清单是空的", rec.failed_tasks, [])
+            check("保留原因为防末次失败无词", rec.failed_tasks, ["游戏更新成功，即将重启任务"])
 
             print("\n[真故障：照旧算失败]")
             f2 = write(root, "OK-WW-05-40-00", "OK-WW 流程产生错误，请检查游戏状态")
@@ -2213,6 +2235,11 @@ def _part_weekly_three_claims():
         f.write_text(text, encoding="utf-8")
         return collector.parse_okww_log(f).get("okww_steps") or []
 
+    def step_errors(text):
+        f = d / "x.log"
+        f.write_text(text, encoding="utf-8")
+        return collector.parse_okww_log(f).get("okww_step_errors") or []
+
     HEAD = "2026-10-05 10:01:00,000 INFO TaskExecutor FarmEchoTask:info_set Teleport to Boss Weekly Challenge 0\n"
     OCR = "2026-10-05 10:02:00,000 INFO TaskExecutor FarmEchoTask:周本本周剩余次数原文: [本周剩余可收取次数：{k}/3_0.99, x60_0.79]\n"
     CLAIM = "2026-10-05 10:03:00,000 INFO TaskExecutor FarmEchoTask:周本领奖：已点确认\n"
@@ -2245,25 +2272,29 @@ def _part_weekly_three_claims():
     dropped_lap = HEAD + OCR.format(k=3) + GO + claim(3) + OCR.format(k=2) + GO + claim(2) + OCR.format(k=1) + GO + TACET
     w_chk = [c for c in outcome.okww_checks(dropped_lap, expect_nest=False, expect_daily=False, expect_stamina=False) if c.label == "周本领到了奖励"]
     check("3 圈去领奖只领 2 次：核对判失败", [(c.ok, "3 圈" in c.detail and "2 次" in c.detail) for c in w_chk], [(False, True)])
-    check("3 圈去领奖只领 2 次：日报不写已完成", steps(dropped_lap),
-          ["无音区（未进本）", "周本（未领满：只领了 2 次，本周还剩 1 次）"])
+    check("3 圈去领奖只领 2 次：日报纯白名单为空、异常拆入 okww_step_errors",
+          (steps(dropped_lap), step_errors(dropped_lap)),
+          ([], ["无音区（未进本）", "周本（未领满：只领了 2 次，本周还剩 1 次）"]))
     check("漏领核对文案过 plain()", _texts.plain(w_chk[0].detail), [])
     stamina_after = HEAD + OCR.format(k=3) + claim(3) + OCR.format(k=2) + claim(2) + TACET
     w_chk2 = [c for c in outcome.okww_checks(stamina_after, expect_nest=False, expect_daily=False, expect_stamina=False) if c.label == "周本领到了奖励"]
     check("剩 1 次非波片不足却后续刷体力：核对判失败", [(c.ok, "后续又刷了体力" in c.detail) for c in w_chk2], [(False, True)])
     check("剩 1 次后续刷体力：文案过 plain()", _texts.plain(w_chk2[0].detail), [])
-    check("剩 1 次后续刷体力：日报不写已完成", steps(stamina_after),
-          ["无音区（未进本）", "周本（未领满：只领了 2 次，本周还剩 1 次）"])
+    check("剩 1 次后续刷体力：日报纯白名单为空、异常拆入 okww_step_errors",
+          (steps(stamina_after), step_errors(stamina_after)),
+          ([], ["无音区（未进本）", "周本（未领满：只领了 2 次，本周还剩 1 次）"]))
     err_mid = HEAD + OCR.format(k=3) + claim(3) + "2026-11-23 10:08:00,000 ERROR TaskExecutor FarmEchoTask:farm 4c error\n"
     w_chk3 = [c for c in outcome.okww_checks(err_mid, expect_nest=False, expect_daily=False, expect_stamina=False) if c.label == "周本领到了奖励"]
     check("领 1 次后 farm 4c error：核对判失败且文案过 plain()",
           [(c.ok, _texts.plain(c.detail)) for c in w_chk3], [(False, [])])
-    check("领 1 次后 farm 4c error：日报不写已完成", steps(err_mid), ["周本（领了 1 次，之后出错，原因见失败于）"])
+    check("领 1 次后 farm 4c error：日报不写已完成、异常进 step_errors",
+          (steps(err_mid), step_errors(err_mid)),
+          ([], ["周本（领了 1 次，之后出错，原因见失败于）"]))
     extra_click_full = three + CLAIM
     w_chk4 = [c for c in outcome.okww_checks(extra_click_full, expect_nest=False, expect_daily=False, expect_stamina=False) if c.label == "周本领到了奖励"]
-    check("领满 3 次另有未核实点击：核对判失败且日报写领奖有异常",
-          ([(c.ok, _texts.plain(c.detail)) for c in w_chk4], steps(extra_click_full)),
-          ([(False, [])], ["周本（领奖有异常：领了 3 次，本周已领满；另有点了确认 1 次、领完没再读次数，没核实领到）"]))
+    check("领满 3 次另有未核实点击：核对判失败且异常拆入 step_errors 写领奖有异常",
+          ([(c.ok, _texts.plain(c.detail)) for c in w_chk4], steps(extra_click_full), step_errors(extra_click_full)),
+          ([(False, [])], [], ["周本（领奖有异常：领了 3 次，本周已领满；另有点了确认 1 次、领完没再读次数，没核实领到）"]))
     check("新 _stop 文案全部过 plain()",
           (_texts.plain("周本领奖：走到结晶交互两次都没弹出领奖框，不让它静默退本漏领，停下"),
            _texts.plain("周本领奖：交互后没弹出领奖框，再次环顾也没看到结晶，停下")), ([], []))
@@ -2274,7 +2305,9 @@ def _part_weekly_three_claims():
 
     print("\n[只点了确认、没回读：不算领到，开关不记账]")
     clicks = HEAD + OCR.format(k=3) + CLAIM + OCR.format(k=2) + CLAIM + OCR.format(k=1) + CLAIM
-    check("三次只点确认：日报不写已完成", steps(clicks), ["周本（点了确认 3 次、领完没再读次数，没核实领到）"])
+    check("三次只点确认：日报纯白名单为空、异常拆入 step_errors",
+          (steps(clicks), step_errors(clicks)),
+          ([], ["周本（点了确认 3 次、领完没再读次数，没核实领到）"]))
     check("三次只点确认：剩余按最后一次读数 1，不减", weeklyboss.left_after_claims(clicks), 1)
     check("回读次数没变：剩余按回读的数", weeklyboss.left_after_claims(
         HEAD + OCR.format(k=2) + CLAIM + "x FarmEchoTask:周本领奖：回读次数没变（2/3），这次没领到\n"), 2)
@@ -2591,8 +2624,7 @@ def _part_maa_start_watchdog():
             self.log = self.dir / "debug" / "asst.log"
             self.log.write_bytes(b"")
             self.clock = T0
-            self.snap = {"tasks": [{"task_info": [{"name": "MAA", "status": "运行"},
-                                                  {"name": "MaaEnd", "status": "等待"}]}]}
+            self.snap = {"tasks": [{"task": {"scripts": {"order": [{"uid": "s0"}, {"uid": "s1"}], "data": {"s0": {"info": {"name": "MAA", "status": "运行"}}, "s1": {"info": {"name": "MaaEnd", "status": "等待"}}}}}}]}
             self.procs = [("System", 4), ("MAA.exe", PID), ("dnplayer.exe", 9000)]
             self.kills, self.sent = [], []
             self.kill_result = (True, "")
@@ -2670,7 +2702,7 @@ def _part_maa_start_watchdog():
 
     print("[never blind]")
     for label, change in (("no snapshot", lambda w: setattr(w, "snap", None)),
-                          ("MAA 完成 in the snapshot", lambda w: setattr(w, "snap", {"tasks": [{"task_info": [{"name": "MAA", "status": "完成"}]}]})),
+                          ("MAA 完成 in the snapshot", lambda w: setattr(w, "snap", {"tasks": [{"task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "MAA", "status": "完成"}}}}}}]})),
                           ("no process list", lambda w: setattr(w, "procs", None)),
                           ("a different MAA.exe PID", lambda w: setattr(w, "procs", [("MAA.exe", 19236)])),
                           ("PID there but not MAA.exe", lambda w: setattr(w, "procs", [("svchost.exe", PID)]))):
@@ -2879,9 +2911,8 @@ def _part_maa_window_overlap():
 
 
 def _part_maa_write_master_first():
-    """MAA setting writes: the master copy is required, and a failure says what was written."""
-    #!/usr/bin/env python3
-
+    """MAA setting writes go to the master copy only (AUTO-MAS copies it over MAA's own config
+folder before every run, one way; read on the machine, v5.10, 12-05); a failure leaves it as it was."""
     import json
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -2894,59 +2925,65 @@ def _part_maa_write_master_first():
     def drones(f: Path) -> str:
         return mastercfg._maa_infrast(json.loads(f.read_text(encoding="utf-8")))["UsesOfDrones"]
 
-    def tree(master_doc=DOC, own_doc=DOC):
+    def tree(master_doc=DOC):
         root = tmpdir()
         automas, maa = root / "AUTO-MAS", root / "MAA"
+        write_mas_yaml(automas, scripts=[mas_script("abc123", "MaaConfig", {"Info": {"Name": "MAA", "Path": str(maa)}})])
         mf = automas / "data" / "abc123" / "Default" / "ConfigFile" / "gui.new.json"
         mf.parent.mkdir(parents=True)
         if master_doc is not None:
-            mf.write_text(json.dumps(master_doc), encoding="utf-8")
+            mf.write_text(master_doc if isinstance(master_doc, str) else json.dumps(master_doc), encoding="utf-8")
         own = maa / "config" / "gui.new.json"
         own.parent.mkdir(parents=True)
-        own.write_text(own_doc if isinstance(own_doc, str) else json.dumps(own_doc), encoding="utf-8")
-        return automas, maa, mf, own
+        own.write_text(json.dumps(DOC), encoding="utf-8")
+        return automas, mf, own
 
-    def write(automas, maa):
+    def write(automas):
         """write_maa's reply; an exception escaping it is a failure, kept as text."""
         try:
-            return mastercfg.write_maa(automas, maa, "Infrast/UsesOfDrones", "PureGold")
+            return mastercfg.write_maa(automas, "Infrast/UsesOfDrones", "PureGold")
         except Exception as exc:  # noqa: BLE001
             return None, f"raised {type(exc).__name__}: {exc}"
 
-    print("[no master copy, MAA's own copy present]")
-    automas, maa, mf, own = tree(master_doc=None)
-    ok, msg = write(automas, maa)
-    require("refused", ok is False, msg)
+    print("[the master is written, MAA's own copy is not touched]")
+    automas, mf, own = tree()
+    ok, msg = write(automas)
+    require("written", ok is True, msg)
+    require("master has the new value", drones(mf) == "PureGold", drones(mf))
     require("MAA's own copy untouched", drones(own) == "Money", drones(own))
-    require("says the master is missing", "母本" in msg, msg)
 
-    print("[MAA's own copy has no Infrast task]")
-    automas, maa, mf, own = tree(own_doc={"Current": "Default", "Configurations": {"Default": {"TaskQueue": []}}})
-    ok, msg = write(automas, maa)
+    print("[no master copy]")
+    automas, mf, own = tree(master_doc=None)
+    ok, msg = write(automas)
     require("refused", ok is False, msg)
-    require("the master was not written either", drones(mf) == "Money", drones(mf))
+    require("says the master is missing", "母本" in msg, msg)
+    require("MAA's own copy untouched", drones(own) == "Money", drones(own))
 
-    print("[MAA's own copy does not parse]")
-    automas, maa, mf, own = tree(own_doc="{broken")
-    ok, msg = write(automas, maa)
-    require("refused without an exception, master untouched", ok is False and drones(mf) == "Money", msg)
+    print("[the master has no Infrast task]")
+    automas, mf, own = tree(master_doc={"Current": "Default", "Configurations": {"Default": {"TaskQueue": []}}})
+    ok, msg = write(automas)
+    require("refused", ok is False, msg)
 
-    print("[MAA's own copy fails at write time, after the master]")
-    automas, maa, mf, own = tree()
+    print("[the master does not parse]")
+    automas, mf, own = tree(master_doc="{broken")
+    ok, msg = write(automas)
+    require("refused without an exception, master untouched",
+            ok is False and mf.read_text(encoding="utf-8") == "{broken", msg)
+
+    print("[the master fails at write time]")
+    automas, mf, own = tree()
     real = mastercfg._write_maa_copies.__globals__["atomic_write_text"]
 
-    def fail_own(path, text):
-        if Path(path) == own:
-            raise PermissionError("locked")
-        real(path, text)
+    def locked(path, text):
+        raise PermissionError("locked")
 
-    mastercfg._write_maa_copies.__globals__["atomic_write_text"] = fail_own
+    mastercfg._write_maa_copies.__globals__["atomic_write_text"] = locked
     try:
-        ok, msg = write(automas, maa)
+        ok, msg = write(automas)
     finally:
         mastercfg._write_maa_copies.__globals__["atomic_write_text"] = real
-    require("master is written", drones(mf) == "PureGold", drones(mf))
-    require("the reply says the master is already changed", "母本已经改好" in msg, msg)
+    require("refused without an exception", ok is False and "写的时候出错" in msg, msg)
+    require("master untouched", drones(mf) == "Money", drones(mf))
 
 
 def _part_maa_unreachable():
@@ -3274,9 +3311,12 @@ def _part_outcome_main():
                  "DailyTask:info_set total daily points 110\n"
                  "DailyTask:info_set current task claim daily\n"
                  "DailyTask:Daily Task Completed\n")
-        got6 = okww_checks(text6, expect_nest=True)
-        check("开始时已完成→不报警", summarize(got6, "OK-WW"), None)
-        check("开始时已完成→只有一条「仅领奖」",
+        # 活跃度 >= 100 仍保留 expect_stamina（防只领奖跳过刷体力被放行）
+        got6_st = okww_checks(text6, expect_nest=True)
+        check("开始时已完成仍保留刷体力检查", [c.label for c in got6_st], ["今日日常此前已完成，本轮仅领奖", "刷体力"])
+        got6 = okww_checks(text6, expect_nest=True, expect_stamina=False)
+        check("开始时已完成（不要求刷体力）→不报警", summarize(got6, "OK-WW"), None)
+        check("开始时已完成（不要求刷体力）→只有一条「仅领奖」",
               [c.label for c in got6], ["今日日常此前已完成，本轮仅领奖"])
         # 已完成但连领奖收尾都没跑完——这个才要报
         got7 = okww_checks("DailyTask:info_set total daily points 110\n",
@@ -3549,12 +3589,12 @@ def _part_outcome_nest_words():
     check("说了停在哪", "没等到结算页" in got["周本领到了奖励"].detail)
     nest = [x.ok for k, x in got.items() if k.startswith("残象聚落") and "点位" not in k]
     check("聚落照判（跑了就判）", nest, [True])
-    check("不要刷体力那项", "刷体力" in got, False)
+    check("活跃度>=100仍保留刷体力项", "刷体力" in got, True)
     got = {x.label for x in outcome.okww_checks(SECOND.replace("NightmareNestTask", "X"), expect_nest=True)}
     check("这趟没跑聚落就不判聚落", [k for k in got if k.startswith("残象聚落") and "点位" not in k], [])
 
     # Since a8cc86b6 the overlay no longer ends the run as failed here: it logs the line below
-    # (okww_files/ark_overrides.tasks.py, weekly claim) and hands the lap back to upstream.
+    # (okww_files/parts/weekly_boss.py.txt, weekly claim) and hands the lap back to upstream.
     # Same run with today's line: still no confirmed claim, so still not claimed.
     SECOND_NOW = SECOND.replace(
         "FarmEchoTask:" + outcome.FAILED_MARK + "周本领奖：点了确认后没等到结算页（没有「退出副本」），停下不按 ESC。\n",
@@ -3576,7 +3616,7 @@ def _part_outcome_nest_words():
                  + " Traceback (most recent call last):\n"
                  '  File "D:\\ark\\okww\\data\\apps\\ok-ww\\working\\src\\task\\DailyTask.py", line 1, in run\n'
                  + TAIL)
-    got = outcome.okww_checks(REAL_1141, expect_nest=False)
+    got = outcome.okww_checks(REAL_1141, expect_nest=False, expect_stamina=False)
     bad = [x for x in got if not x.ok]
     check("11:41 那种：判没干成", bool(bad))
     check("11:41 那种：同一个原因只报一条（周本那项已经说了）", len(bad), 1)
@@ -3603,7 +3643,8 @@ def _part_outcome_nest_words():
     check("刷声骸按失败结束（不是周本）：判没干成",
           [(x.ok, x.detail) for x in got if x.label == "这一趟按失败结束"],
           [(False, "连续 3 次失败，退出本次任务，不再重试")])
-    check("干净的日常早做完：照旧全绿", outcome.summarize(outcome.okww_checks(TAIL, expect_nest=False), "OK-WW"), None)
+    check("干净的日常早做完（不要求刷体力）：照旧全绿",
+          outcome.summarize(outcome.okww_checks(TAIL, expect_nest=False, expect_stamina=False), "OK-WW"), None)
 
 
 def _part_gamelog_errors():
@@ -3921,7 +3962,7 @@ def _part_m6_counts():
     check("采集路线 新两键", plan._collect_route_count(ov), 17)
     ov["AutoCollectWuling"]["value"] = False
     check("采集路线 关掉的区不算", plan._collect_route_count(ov), 5)
-    check("采集路线 旧键仍认", plan._collect_route_count({"AutoCollectRoutes": {"caseNames": ["a", "b"]}}), 2)
+    check("采集路线 已删旧键不再误计", plan._collect_route_count({"AutoCollectRoutes": {"caseNames": ["a", "b"]}}), 0)
 
     sun = datetime(2026, 9, 20, 21, 0, tzinfo=SERVER_TZ)
     done_this_week = {"Info": {"Annihilation": "Annihilation"},
@@ -3946,7 +3987,10 @@ fixtures/m6-okww, cut from the 09-21 and 09-22 runs pulled back on 09-23).
     r = c.parse_okww_log(FX / "0921-weekly.log")
     t = (FX / "0921-weekly.log").read_text(encoding="utf-8")
     check("09-21 失败原因不再说「没能退出副本」", r.get("okww_error"), "周本：选了等级后没等到「开启挑战」，没进本，一次没打（等了 10 秒）")
-    check("09-21 步骤：没进本", [s for s in r.get("okww_steps", []) if "周本" in s], ["周本（没进本，一次没打，原因见失败于）"])
+    check("09-21 异常步骤拆到 okww_step_errors、白名单步骤为空",
+          ([s for s in r.get("okww_steps", []) if "周本" in s],
+           [s for s in r.get("okww_step_errors", []) if "周本" in s]),
+          ([], ["周本（没进本，一次没打，原因见失败于）"]))
     check("09-21 核对：没进本不说「打了」",
           [(k.label, k.ok, k.detail) for k in o.okww_checks(t, expect_nest=False) if "周本" in k.label],
           [("周本", False, "没进本，一次没打：选了等级后没等到「开启挑战」")])
@@ -4061,8 +4105,8 @@ def _part_collector_db_order_and_oserror():
         now = datetime(2026, 11, 26, 10, 0, tzinfo=SERVER_TZ)
         check("next_moment schedules retry when stat failed",
               collector.next_moment(now), (now + timedelta(seconds=45), "重读 AUTO-MAS 的 history.db"))
-        check("exactly one WARNING emitted at threshold 3",
-              len([r for r in warns.records if "history.db" in r.getMessage()]), 1)
+        check("exactly one WARNING emitted on first failure of streak",
+              len([r for r in warns.records if "历史记录库读不了" in r.getMessage()]), 1)
     finally:
         Path.stat = real_stat
         collector.log.removeHandler(warns)
@@ -4075,7 +4119,7 @@ def _part_collector_db_order_and_oserror():
           (collector._db_rows(empty_root), collector._db_fail_streak[0]), ([], 0))
     collector._db_fail_streak[0] = saved_streak
 
-    print("\n[_record_identity: corrupt UTF-8 JSON and transient stat() OSError never crash scan()]")
+    print("\n[_record_identity: corrupt UTF-8 JSON and transient stat() OSError never crash parse_record()]")
     hroot = tmpdir() / "hist_bad"
     day_dir = hroot / "2026-11-26" / "arknights"
     day_dir.mkdir(parents=True)
@@ -4088,9 +4132,10 @@ def _part_collector_db_order_and_oserror():
     old = time.time() - 600
     for f in (bad_json, good_json):
         os.utime(f, (old, old))
-    recs = collector.scan(hroot, set())
-    check("corrupt UTF-8 JSON skipped, sibling valid JSON still scanned",
-          [r.run_id for r in recs], ["2026-11-26/arknights/MAA-05-05-00"])
+    bad_rec = collector.parse_record(bad_json, hroot)
+    good_rec = collector.parse_record(good_json, hroot)
+    check("corrupt UTF-8 JSON skipped, sibling valid JSON still parsed",
+          (bad_rec, good_rec.run_id if good_rec else ""), (None, "2026-11-26/arknights/MAA-05-05-00"))
 
     # stat() fails right inside _record_identity after read_text() succeeds
     no_log_json = day_dir / "MAA-05-06-00.json"
@@ -4180,10 +4225,10 @@ def _part_slice_l_activity_and_okww_outcome():
     reason = outcome.weekly_incomplete_reason(mixed)
     check("第 1 圈核实 + 第 2 圈未核实 + 第 3 圈波片不足：weekly_incomplete_reason 非空",
           ("没核实领到" in reason, texts.plain(reason)), (True, []))
-    steps_mixed = outcome._okww_steps(mixed, 0)
+    steps_mixed, errs_mixed = outcome._okww_steps_split(mixed, 0)
     check("日报步骤绝不写「已完成」", any("已完成" in s for s in steps_mixed), False)
-    check("日报步骤写清未领满、未核实与波片不足", steps_mixed,
-          ["周本（未领满：只领了 1 次，本周还剩 2 次；另有点了确认 1 次、领完没再读次数，没核实领到；剩下的奖励没领：结晶波片不足）"])
+    check("异常步骤拆入 okww_step_errors 写清未领满、未核实与波片不足", (steps_mixed, errs_mixed),
+          ([], ["周本（未领满：只领了 1 次，本周还剩 2 次；另有点了确认 1 次、领完没再读次数，没核实领到；剩下的奖励没领：结晶波片不足）"]))
     chk_mixed = [c for c in outcome.okww_checks(mixed, expect_nest=False, expect_daily=False, expect_stamina=False)
                  if "周本" in c.label]
     check("okww_checks 判失败并同时带波片不足与未核实明细",
@@ -4204,14 +4249,14 @@ def _part_slice_l_activity_and_okww_outcome():
           (True, False))
 
     full_unv_short = HEAD + OCR.format(k=1) + CLAIM + BACK.format(k=1, n=0) + CLAIM + SHORT
-    check("剩余 0/3 但另有未核实点击 + 波片不足：写「领奖有异常」且不写已完成",
-          outcome._okww_steps(full_unv_short, 0),
-          ["周本（领奖有异常：领了 1 次，本周已领满；另有点了确认 1 次、领完没再读次数，没核实领到；剩下的奖励没领：结晶波片不足）"])
+    check("剩余 0/3 但另有未核实点击 + 波片不足：异常进 step_errors 写「领奖有异常」且白名单为空",
+          outcome._okww_steps_split(full_unv_short, 0),
+          ([], ["周本（领奖有异常：领了 1 次，本周已领满；另有点了确认 1 次、领完没再读次数，没核实领到；剩下的奖励没领：结晶波片不足）"]))
 
     legit_short = HEAD + OCR.format(k=3) + CLAIM + BACK.format(k=3, n=2) + NOWAVE + NOWAVE_END
-    check("对照：全部已核实 + 波片不足：仍返回空 reason 且日报照常",
-          (outcome.weekly_incomplete_reason(legit_short), outcome._okww_steps(legit_short, 0)),
-          ("", ["周本（已完成，领了 1 次，本周还剩 2 次；剩下的奖励没领：结晶波片不足）"]))
+    check("对照：全部已核实 + 波片不足：仍返回空 reason，因未领满拆入 step_errors",
+          (outcome.weekly_incomplete_reason(legit_short), *outcome._okww_steps_split(legit_short, 0)),
+          ("", [], ["周本（未领满：只领了 1 次，本周还剩 2 次；剩下的奖励没领：结晶波片不足）"]))
 
     print("\n[3. 强敌突破材料已满停刷：_okww_farm 不误报「无音区（日志里没有序号）」]")
     L = "2026-11-26 09:20:0{} INFO TaskExecutor TacetTask:{}\n"

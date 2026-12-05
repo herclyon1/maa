@@ -771,14 +771,12 @@ def _part_wire_audit_h1_m1_m2_m3_low():  # noqa: C901
         box_to.close()
         check("满额且配有 COS 桶时 ntfy 读超时为 60s（>45s keepalive）", seen_timeouts, [60])
 
-        # Low-L6：Inbox 遇到 COS 404 不白等 9 秒重试；遇到 503 照常重试
+        # Low-L6：Inbox 仅走 COS，遇到 COS 404 不白等 9 秒重试；遇到 503 照常重试
         saved_cos_client = phone._cos_client
         saved_sleep = phone.time.sleep
-        saved_fb = os.environ.get(phone.GITHUB_FALLBACK_ENV)
         sleeps: list[float] = []
         cos_hits = {"n": 0}
         try:
-            os.environ.pop(phone.GITHUB_FALLBACK_ENV, None)
             phone._cos_client = lambda: _FakeInboxCos()
             phone.time.sleep = sleeps.append
 
@@ -790,7 +788,7 @@ def _part_wire_audit_h1_m1_m2_m3_low():  # noqa: C901
                 request=types.SimpleNamespace(Request=urllib.request.Request, urlopen=_open_404),
                 error=urllib.error,
             )
-            res_404 = phone._fetch(phone.DEFAULT_URL)
+            res_404 = phone._fetch()
             check("Inbox COS 404：0 次重试、0 秒等待、仅请求 1 次",
                   (res_404, cos_hits["n"], sleeps), (None, 1, []))
 
@@ -805,16 +803,12 @@ def _part_wire_audit_h1_m1_m2_m3_low():  # noqa: C901
                 request=types.SimpleNamespace(Request=urllib.request.Request, urlopen=_open_503),
                 error=urllib.error,
             )
-            res_503 = phone._fetch(phone.DEFAULT_URL)
+            res_503 = phone._fetch()
             check("Inbox COS 503：仍按 3 轮退避重试（3s + 6s）",
                   (res_503, cos_hits["n"], sleeps), (None, 3, [3, 6]))
         finally:
             phone._cos_client = saved_cos_client
             phone.time.sleep = saved_sleep
-            if saved_fb is None:
-                os.environ.pop(phone.GITHUB_FALLBACK_ENV, None)
-            else:
-                os.environ[phone.GITHUB_FALLBACK_ENV] = saved_fb
 
         # Low-L3：scripts/mac/order-now.sh 支持 COS_REGION 环境变量覆盖
         if os.name == "posix":

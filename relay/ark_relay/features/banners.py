@@ -951,11 +951,26 @@ def _html_plain_text(html_body: str, *, sep: str = " ") -> str:
     return re.sub(r"\s+", " ", text)
 
 
+_AK_ESC_RE = re.compile(r'\\(?:u([0-9A-Fa-f]{4})|x([0-9A-Fa-f]{2})|(["\\/bfnrt]))')
+_AK_SIMPLE_ESC = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+
+
 def _ak_article_text(raw: str) -> str:
-    """Official-site articles are Next.js rendered: the body sits inside a JSON
-    string and the HTML is escaped twice.
+    """Official-site articles are Next.js rendered: decode JSON/Unicode escapes directly
+    on Unicode text (preserving literal backslashes such as 「干员A \\ 干员B」 and real
+    \\uXXXX CJK escapes without latin-1 round-tripping).
     """
-    body = raw.encode("utf-8").decode("unicode_escape", errors="ignore").encode("latin-1", errors="ignore").decode("utf-8", errors="ignore")
+    def _rep(m: re.Match) -> str:
+        u4, x2, ch = m.groups()
+        if u4 is not None:
+            return chr(int(u4, 16))
+        if x2 is not None:
+            return chr(int(x2, 16))
+        return _AK_SIMPLE_ESC[ch]
+
+    body = _AK_ESC_RE.sub(_rep, raw or "")
+    if any(0xD800 <= ord(c) <= 0xDFFF for c in body):
+        body = body.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
     return _html_plain_text(body)
 
 
@@ -1057,7 +1072,7 @@ def crosscheck_fix(game: str, a_name: str, a: Banner, b_name: str, b: "Banner | 
 
 def official_fill(game: str, main: str, b: Banner, by: str, tr: "Trace") -> None:
     """主数据源漏掉已开启的官方当期卡池时按官方来源补全；
-    已知结束时间时打 WARNING 直推企微群暴露主源漏漏项，未知结束时间时由 #66 报群（绝不进日报）。
+    无论官方是否已公布结束时刻，均打 WARNING 直推企微群暴露主源漏项（绝不进日报）。
     """
     when = f"{b.start:%m-%d %H:%M}" if b.start else (b.start_note or "开始时刻没写")
     if b.end is not None:
@@ -1070,8 +1085,8 @@ def official_fill(game: str, main: str, b: Banner, by: str, tr: "Trace") -> None
         return
     tr.checks.append(f"{game}：{main}里没有在开的「{b.name}」，{by}写着 {when} 开，"
                      f"结束时刻官方还没公布，已补进当期但没有倒计时 ✗")
-    log.info("%s：%s里没有正在开的「%s」（%s），%s写着 %s 开，结束时刻哪个官方来源都没给，当期一行没有倒计时",
-             game, main, b.name, "、".join(b.chars), by, when)
+    log.warning("%s：%s里没有正在开的「%s」（%s），%s写着 %s 开，结束时刻哪个官方来源都没给，当期一行没有倒计时",
+                game, main, b.name, "、".join(b.chars), by, when)
 
 
 def _ef_cms_text(html_body: str) -> str:
@@ -1093,12 +1108,35 @@ def record_history(state_dir, game: str, periods: "list[dict]") -> "list[str]":
     is not in what is read now means one of the two reads is wrong: it is returned as a
     sentence (the caller warns) and the record is replaced, so it is said once."""
     from ark_relay.core.config import atomic_write_text  # noqa: PLC0415
+    import time  # noqa: PLC0415
     path = Path(state_dir) / "banners" / "history.json"
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        raw_text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
         data = {}
+    except OSError:
+        log.debug("往期卡池记录 %s 读不出来，跳过写回以免盖掉历史", path, exc_info=True)
+        log.warning("往期卡池记录读不出来，跳过写回以免盖掉历史", exc_info=True)
+        return []
+    else:
+        try:
+            loaded = json.loads(raw_text)
+        except ValueError:
+            loaded = None
+        if isinstance(loaded, dict):
+            data = loaded
+        else:
+            aside = path.with_name(f"{path.stem}.corrupt-{int(time.time())}{path.suffix}")
+            try:
+                path.replace(aside)
+            except OSError:
+                aside = path
+            log.debug("往期卡池记录 %s 已损坏，已挪到 %s 并重建", path, aside.name)
+            log.warning("往期卡池记录已损坏，已移走原文件并重建")
+            data = {}
     old = data.get(game, {})
+    if not isinstance(old, dict):
+        old = {}
     new: "dict[str, list]" = {}
     for p in periods:
         new.setdefault(f"{p['ver']}|{p['part']}", []).append(
@@ -1125,7 +1163,7 @@ def update_history(state_dir, now: datetime) -> "list[str]":
         try:
             out += step()[1]
         except Exception:
-            log.info("%s往期卡池这一步没做成", game, exc_info=True)
+            log.warning("%s往期卡池更新没做成", game, exc_info=True)
     return out
 
 
@@ -1317,8 +1355,8 @@ def check_continuity(state_dir, now: datetime, rows: "list[Banner]", failed: "li
             continue
         failed.append(f"{game}（{start:%m-%d %H:%M} 已预告开的{who}）")
         tr.continuity.append([game, "lost", f"{said}，今天各来源都没有，按没读到报"])
-        log.info("%s：之前预告 %s 开的%s今天哪个来源都没读到，日报已省略该游戏，不写「当期无新角色卡池」",
-                 game, f"{start:%m-%d %H:%M}", who)
+        log.warning("%s：之前预告 %s 开的%s今天哪个来源都没读到，日报已省略该游戏，不写「当期无新角色卡池」",
+                    game, f"{start:%m-%d %H:%M}", who)
 
 
 def save_trace(state_dir, now: datetime, text: str, tr: "Trace", notifier=None) -> None:

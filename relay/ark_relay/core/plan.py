@@ -14,10 +14,9 @@ import logging
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from ark_relay.core import mastercfg as masconfig, mastercfg
+from ark_relay.core import mastercfg
 from ark_relay.core.config import SERVER_TZ, USER_TZ, atomic_write_text
 from ark_relay.core.config import GAME_ZH
-from ark_relay.core import mastercfg as masuser
 
 log = logging.getLogger("ark.plan")
 
@@ -60,8 +59,7 @@ def _tokyo(hhmm: str) -> str:
 
 def _load(path: Path) -> dict:
     try:
-        # The JSON, or AUTO-MAS v5.8's YAML in the same shape (masconfig, ledger #113).
-        doc = masconfig.read(path)
+        doc = mastercfg.read(path)
     except (OSError, ValueError) as exc:
         # Read on every engine tick (schedule) and every phone publish (next_plan).
         _say_once(f"load:{path}", exc, "读取 %s 失败: %s", path.name, exc)
@@ -71,11 +69,13 @@ def _load(path: Path) -> dict:
 
 
 def _script_kind(path: str) -> str:
-    """Classify a script by its install path: "MAA" | "MaaEnd" | "".
+    """Classify a script the AUTO-MAS backend reports (/api/scripts/get, which carries no
+    type) by its install path: "MAA" | "MaaEnd" | "OK-WW" | "".
 
     The display name is whatever the operator typed ("maa明日方舟", "新 MaaEnd
     脚本"), so the install path (set by AUTO-MAS, D:\\ark\\okww and the like) is
-    matched instead; the kinds match the script names the collector books.
+    matched instead; the kinds match the script names the collector books. The
+    files carry each script's type (mastercfg.TYPE_KIND).
     """
     p = (path or "").lower()
     if "maaend" in p:
@@ -95,30 +95,27 @@ _STAGE_KEYS = ("Stage", "Stage_1", "Stage_2", "Stage_3", "MedicineNumb")
 def _scripts(cfg_dir: Path) -> dict[str, dict]:
     """{script_uid: {name, kind, path, fight, stage_mode, stage_info, annihilation, sanity_use}}
 
-    Scripts and users are found by walking ScriptConfig.json's instances (opaque
-    uids), not by hard-coded ids.
+    Scripts and users are found by walking scripts.yaml in its order (opaque uids, the
+    kind from each script's type), not by hard-coded ids.
     """
-    data = _load(cfg_dir / "ScriptConfig.json")
     out: dict[str, dict] = {}
-    for inst in data.get("instances", []):
-        uid = inst.get("uid")
-        node = data.get(uid) or {}
+    for inst, node in mastercfg.iter_nodes(_load(cfg_dir / mastercfg.SCRIPTS)):
+        uid = str(inst.get("uid"))
         info_node = node.get("Info") or {}
         entry = {
             "name": info_node.get("Name") or "?",
-            "kind": _script_kind(info_node.get("Path") or info_node.get("RootPath") or ""),
+            "kind": mastercfg.TYPE_KIND.get(str(inst.get("type") or ""), ""),
             "path": info_node.get("Path") or info_node.get("RootPath") or "",
         }
-        # 兼容旧键 UserData 与 AUTO-MAS v5.10 插件适配器新键 users
-        for _uid, user in [got] if (got := masuser.pick(masuser.user_data(node))) else []:
-            # masuser: AUTO-MAS v5.7.0-beta.3 moved the stage and annihilation items out of Info.
-            info, task = masuser.info_view(user), user.get("Task") or {}
+        for _uid, user in [got] if (got := mastercfg.pick(mastercfg.script_users(inst, node))) else []:
+            # The stage and annihilation items sit in their own groups (mastercfg.MOVED).
+            info, task = mastercfg.info_view(user), user.get("Task") or {}
             # The combat switch: off means no stage is farmed, and the plan says so.
             if "IfFight" in task:
                 entry["fight"] = bool(task.get("IfFight"))
             if info.get("StageMode"):
                 # Fixed: the stages are these; otherwise StageMode is a
-                # PlanConfig uid and the plan table supplies them (_stage_bits).
+                # plans.yaml uid and the plan table supplies them (_stage_bits).
                 entry["stage_mode"] = info["StageMode"]
                 entry["stage_info"] = {k: info.get(k) for k in _STAGE_KEYS}
             if info.get("Annihilation"):
@@ -132,10 +129,11 @@ def _scripts(cfg_dir: Path) -> dict[str, dict]:
 
 
 def _hhmm(raw) -> "str | None":
-    """A queue time as "HH:MM", from its first two fields ("09:00:00" counts);
-    None when it does not read as a time of day."""
+    """A queue time as "HH:MM" on the server clock: AUTO-MAS's UTC ISO time
+    ('2000-01-01T01:00:00Z', mastercfg.local_time) or "HH:MM[:SS]"; None when it does
+    not read as a time of day."""
     try:
-        hh, mm = (int(x) for x in str(raw).split(":")[:2])
+        hh, mm = (int(x) for x in str(mastercfg.local_time(raw, "Time")).split(":")[:2])
     except ValueError:
         return None
     return f"{hh:02d}:{mm:02d}" if 0 <= hh < 24 and 0 <= mm < 60 else None
@@ -161,18 +159,13 @@ def _queues(cfg_dir: Path) -> list[dict]:
     * an item runs only on its own Schedule.Days ("entries": [(script id,
       weekdays)]); an item whose ScriptId is "-" (none picked) is not a script.
     """
-    data = _load(cfg_dir / "QueueConfig.json")
     out = []
     bad_now: set[str] = set()
-    for inst in data.get("instances", []):
-        node = data.get(inst.get("uid")) or {}
+    for inst, node in mastercfg.iter_nodes(_load(cfg_dir / mastercfg.QUEUES)):
         info = node.get("Info") or {}
-        sub = node.get("SubConfigsInfo") or {}
         times = []
         days: dict[str, tuple[str, ...]] = {}
-        for tid, t in (sub.get("TimeSet") or {}).items():
-            if tid == "instances" or not isinstance(t, dict):
-                continue
+        for _, t in mastercfg.iter_nodes(node.get("TimeSet")):
             ti = t.get("Info") or {}
             if ti.get("Enabled") and ti.get("Time"):
                 # Every reader of these times (the overrun alarm, the
@@ -190,9 +183,7 @@ def _queues(cfg_dir: Path) -> list[dict]:
                                 info.get("Name") or "?", ti["Time"])
                     _last_error[site] = "unparsable"
         entries = []
-        for qid, q in (sub.get("QueueItem") or {}).items():
-            if qid == "instances" or not isinstance(q, dict):
-                continue
+        for _, q in mastercfg.iter_nodes(node.get("QueueItem")):
             sid = str((q.get("Info") or {}).get("ScriptId") or "").strip()
             if sid and sid != "-":
                 entries.append((sid, _days((q.get("Schedule") or {}).get("Days"))))
@@ -224,35 +215,26 @@ def runs_at(q: dict, hhmm: str, when) -> list[str]:
 
 
 def _startup_runs(info: dict) -> "bool | None":
-    """Whether AUTO-MAS runs the queue when it starts. v5.7 stores StartUpMode
-    (Never / Always / DailyFirst, models/config.py); an older config's bool
-    StartUpEnabled is migrated to it the same way (config.py: True -> Always).
-    None when neither is there."""
+    """Whether AUTO-MAS runs the queue when it starts: StartUpMode (Never / Always /
+    DailyFirst, models/config.py) is not Never. None when it is not there."""
     mode = info.get("StartUpMode")
-    if isinstance(mode, str):
-        return mode != "Never"
-    old = info.get("StartUpEnabled")
-    return old if isinstance(old, bool) else None
+    return mode != "Never" if isinstance(mode, str) else None
 
 
 def queue_rows(automas_dir) -> list[dict]:
     """Every queue as the phone state lists it: {"名", "定时", "开机跑", "脚本", "时刻"}.
 
-    Read from the same QueueConfig.json / ScriptConfig.json next_plan reads (not
+    Read from the same queues.yaml / scripts.yaml next_plan reads (not
     from the AUTO-MAS backend, which snapshot.read skips once power-off is
     issued), so the queue list and the plan text in one state agree."""
     if not automas_dir:
         return []
     cfg_dir = Path(automas_dir) / "config"
     names = {uid: s["name"] for uid, s in _scripts(cfg_dir).items()}
-    data = _load(cfg_dir / "QueueConfig.json")
     out = []
-    for inst in data.get("instances", []):
-        node = data.get(inst.get("uid")) or {}
+    for _, node in mastercfg.iter_nodes(_load(cfg_dir / mastercfg.QUEUES)):
         info = node.get("Info") or {}
-        items = (node.get("SubConfigsInfo") or {}).get("QueueItem") or {}
-        sids = [(q.get("Info") or {}).get("ScriptId") for k, q in items.items()
-                if k != "instances" and isinstance(q, dict)]
+        sids = [str((q.get("Info") or {}).get("ScriptId")) for _, q in mastercfg.iter_nodes(node.get("QueueItem"))]
         out.append({"名": str(info.get("Name") or "?"),
                     "定时": info.get("TimeEnabled"),
                     "开机跑": _startup_runs(info),
@@ -267,9 +249,7 @@ def _queue_times(node: dict) -> list[str]:
     plan then leaves the shift out, so the phone takes the time from here to keep showing
     it (App review 10-14: the skipped shift's row lost its time)."""
     out = set()
-    for tid, t in ((node.get("SubConfigsInfo") or {}).get("TimeSet") or {}).items():
-        if tid == "instances" or not isinstance(t, dict):
-            continue
+    for _, t in mastercfg.iter_nodes(node.get("TimeSet")):
         ti = t.get("Info") or {}
         if ti.get("Enabled") and ti.get("Time") and (hhmm := _hhmm(ti["Time"])) is not None:
             out.add(hhmm)
@@ -287,33 +267,35 @@ def schedule(automas_dir: Path | None) -> list[dict]:
     return _queues(cfg_dir) if cfg_dir.is_dir() else []
 
 
-_OKWW_PO_CACHE: dict[str, str] | None = None
+# ok.po path -> (mtime_ns, its table): a table read once is kept until the file changes.
+_OKWW_PO_CACHE: dict[str, tuple[int, dict[str, str]]] = {}
 
 
 def _okww_zh(okww_dir: Path | None) -> dict[str, str]:
     """OK-WW's own official Simplified Chinese translation table (msgid -> msgstr),
     from its ok.po. Reports carry no English task names, and no translation is
-    made up here. Cached for the process.
+    made up here. Cached per file until it changes; a file that cannot be read is
+    said (once) and not cached, so the next read tries again.
     """
-    global _OKWW_PO_CACHE  # noqa: PLW0603
-    if _OKWW_PO_CACHE is not None:
-        return _OKWW_PO_CACHE
-    _OKWW_PO_CACHE = {}
     if not okww_dir:
-        return _OKWW_PO_CACHE
+        return {}
     po = (Path(okww_dir) / "data" / "apps" / "ok-ww" / "working"
           / "i18n" / "zh_CN" / "LC_MESSAGES" / "ok.po")
-    if not po.is_file():
-        return _OKWW_PO_CACHE
     try:
+        mtime = po.stat().st_mtime_ns
+        hit = _OKWW_PO_CACHE.get(str(po))
+        if hit and hit[0] == mtime:
+            return hit[1]
         text = po.read_text(encoding="utf-8-sig", errors="replace")
-    except OSError:
-        return _OKWW_PO_CACHE
+    except OSError as exc:
+        _say_once("okww_po", exc, "读不到 OK-WW 自己的中文翻译 ok.po（%s），鸣潮的选项这次只能显示英文", exc)
+        return {}
+    _last_error.pop("okww_po", None)
     # 统一复用 outcome.po_pairs（polib 主路径 + 条目边界对齐的纯标准库降级兜底），保持两处解析 100% 一致
     from ark_relay.features.outcome import po_pairs  # noqa: PLC0415
-    for src, dst in po_pairs(text):
-        _OKWW_PO_CACHE[src] = dst
-    return _OKWW_PO_CACHE
+    table = dict(po_pairs(text))
+    _OKWW_PO_CACHE[str(po)] = (mtime, table)
+    return table
 
 
 # The key for the 「刷满所有梦魇巢穴」 entry in OK-WW's additional-task list. The
@@ -439,44 +421,37 @@ def _okww_extra_bit(cfg_dir: Path, adds: list[str], zh: dict[str, str]) -> str:
 def _okww_plan_bits(automas_dir: Path | None,
                     okww_dir: Path | None = None) -> list[str]:
     """What OK-WW will farm tomorrow, read from the master config that takes
-    effect: `<automas>/data/<script id>/Default/ConfigFile/` (copied wholesale to
-    OK-WW before each run), with the quick-config overrides on top.
+    effect (mastercfg.okww_file: `<automas>/data/<script id>/Default/ConfigFile/`,
+    copied wholesale to OK-WW before each run), with the quick-config overrides on top.
     """
-    if not automas_dir:
+    daily_f = mastercfg.okww_file(automas_dir, "DailyTask.json") if automas_dir else None
+    if daily_f is None:
         return []
-    root = Path(automas_dir) / "data"
-    if not root.is_dir():
+    d = daily_f.parent
+    try:
+        daily = json.loads(daily_f.read_text(encoding="utf-8"))
+        nest_f = d / "NightmareNestTask.json"
+        nest = (json.loads(nest_f.read_text(encoding="utf-8"))
+                if nest_f.is_file() else {})
+        _last_error.pop(f"okww_cfg:{d}", None)
+    except (OSError, ValueError) as exc:
+        _say_once(f"okww_cfg:{d}", exc, "鸣潮配置文件读不到（%s）：%s", d, exc)
         return []
-    for sid in root.iterdir():
-        d = sid / "Default" / "ConfigFile"
-        daily_f = d / "DailyTask.json"
-        if not daily_f.is_file():
-            continue
-        try:
-            daily = json.loads(daily_f.read_text(encoding="utf-8"))
-            nest_f = d / "NightmareNestTask.json"
-            nest = (json.loads(nest_f.read_text(encoding="utf-8"))
-                    if nest_f.is_file() else {})
-            _last_error.pop(f"okww_cfg:{d}", None)
-        except (OSError, ValueError) as exc:
-            _say_once(f"okww_cfg:{d}", exc, "鸣潮配置文件读不到（%s）：%s", d, exc)
-            continue
-        # Quick config overrides the corresponding master keys with Task.* from
-        # the AUTO-MAS user config, so the master's values are not the ones that run.
-        quick = _okww_quick_overrides(automas_dir)
-        if isinstance(quick, dict):
-            daily = {**daily, **quick}
+    # Quick config overrides the corresponding master keys with Task.* from
+    # the AUTO-MAS user config, so the master's values are not the ones that run.
+    quick = _okww_quick_overrides(automas_dir)
+    if isinstance(quick, dict):
+        daily = {**daily, **quick}
 
-        zh = _okww_zh(okww_dir)
-        adds = [str(a) for a in (daily.get(
-            "Additional Tasks to Run After Daily Task") or [])]
-        # 快速配置读不到时已由 _okww_quick_overrides 推企微群报警；日报严格省略附加任务项，绝不写「附加任务读不到」。
-        extra = ("" if quick is _UNREADABLE
-                 else _okww_extra_bit(d, adds, zh))
-        return [b for b in (_okww_farm_bit(daily, zh),
-                            _okww_nest_bit(daily, nest, adds, zh),
-                            extra) if b]
-    return []
+    zh = _okww_zh(okww_dir)
+    adds = [str(a) for a in (daily.get(
+        "Additional Tasks to Run After Daily Task") or [])]
+    # 快速配置读不到时已由 _okww_quick_overrides 推企微群报警；日报严格省略附加任务项，绝不写「附加任务读不到」。
+    extra = ("" if quick is _UNREADABLE
+             else _okww_extra_bit(d, adds, zh))
+    return [b for b in (_okww_farm_bit(daily, zh),
+                        _okww_nest_bit(daily, nest, adds, zh),
+                        extra) if b]
 
 
 def _weekly_boss_state() -> "tuple[bool | None, str]":
@@ -496,7 +471,7 @@ def _weekly_boss_state() -> "tuple[bool | None, str]":
     return bool(v.get("本周已打")), str(v.get("名字") or "")
 
 
-# _okww_quick_overrides: ScriptConfig.json exists but cannot be read, so it is
+# _okww_quick_overrides: scripts.yaml exists but cannot be read, so it is
 # unknown whether quick config is on.
 _UNREADABLE = object()
 
@@ -505,19 +480,19 @@ def _okww_quick_overrides(automas_dir: Path | None) -> "dict | None | object":
     """The keys AUTO-MAS's 「快速配置」 (quick config) actually pushes to OK-WW.
 
     None means quick config is off (the master config takes effect as written).
-    _UNREADABLE means ScriptConfig.json could not be read.
+    _UNREADABLE means scripts.yaml could not be read.
     The key mapping is copied from `app/task/Okww/AutoProxy.py`; when that
     changes, this has to change with it.
     """
     if not automas_dir:
         return None
-    f = Path(automas_dir) / "config" / "ScriptConfig.json"
-    if not masconfig.source(f).is_file():
+    f = Path(automas_dir) / "config" / mastercfg.SCRIPTS
+    if not f.is_file():
         return None
     try:
-        root = masconfig.read(f)
+        root = mastercfg.read(f)
     except (OSError, ValueError) as exc:
-        _say_once("quick", exc, "AUTO-MAS ScriptConfig.json 读不到（%s），明日安排已省略鸣潮附加任务", exc)
+        _say_once("quick", exc, "AUTO-MAS 的 scripts.yaml 读不到（%s），明日安排已省略鸣潮附加任务", exc)
         return _UNREADABLE
     _last_error.pop("quick", None)
     mapping = {
@@ -528,23 +503,12 @@ def _okww_quick_overrides(automas_dir: Path | None) -> "dict | None | object":
         "FarmNightmareNestForDailyEcho": "Farm Nightmare Nest for Daily Echo",
         "AdditionalTasks": "Additional Tasks to Run After Daily Task",
     }
-    if not isinstance(root, dict):
-        return None
-    for script in root.values():
-        # The top level mixes script nodes with lists and other values.
-        if not isinstance(script, dict):
+    for inst, script in mastercfg.iter_nodes(root):
+        if inst.get("type") != "OkwwConfig":
             continue
-        if (script.get("Info") or {}).get("Name") != "OK-WW":
-            continue
-        # 兼容旧键 UserData 与 AUTO-MAS v5.10 插件适配器新键 users
-        users = masuser.user_data(script)
-        if not isinstance(users, dict):
-            continue
-        for user in users.values():
-            if not isinstance(user, dict):
-                continue
+        for user in mastercfg.script_users(inst, script).values():
             # 经 info_view 读取，兼容 v5.10 插件适配器仅含小写 info.if_quick_config 的账号条目
-            if not masuser.info_view(user).get("IfQuickConfig"):
+            if not mastercfg.info_view(user).get("IfQuickConfig"):
                 continue
             task = user.get("Task") or {}
             return {dst: task[src] for src, dst in mapping.items()
@@ -570,39 +534,37 @@ def _maaend_extra_bits(automas_dir, maaend_dir: Path | None, when) -> list[str]:
     except (OSError, ValueError) as exc:
         _say_once(f"maaend_master:{f}", exc, "终末地主配置读不到（%s）：%s", f.name, exc)
         return []
-    days = {"Monday": 0, "Tuesday": 1, "Wednesday": 2, "Thursday": 3,
-            "Friday": 4, "Saturday": 5, "Sunday": 6}
+    days = {name: i for i, name in enumerate(_WEEKDAYS)}
     zh = "一二三四五六日"
-    for inst in d.get("instances") or []:
-        if inst.get("id") != "automas":
+    # The AUTO-MAS instance, found the one way mastercfg finds it.
+    inst = mastercfg._maaend_instance(d)
+    for t in inst.get("tasks") or []:
+        if t.get("taskName") != "AutoCollect" or not t.get("enabled"):
             continue
-        for t in inst.get("tasks") or []:
-            if t.get("taskName") != "AutoCollect" or not t.get("enabled"):
-                continue
-            opts = (t.get("optionValues") or {}).get("AutoCollectSchedule")
-            if opts is None:
-                defs = mastercfg._maaend_defs(maaend_dir)[0] if maaend_dir else {}
-                names = (defs.get("AutoCollectSchedule") or {}).get("default_case") or []
-            else:
-                names = opts.get("caseNames") or []
-            picked = sorted(days[n.replace("AutoCollectSchedule", "")]
-                            for n in names
-                            if n.replace("AutoCollectSchedule", "") in days)
-            if not picked:
-                return []
-            label = "周" + "、".join(zh[i] for i in picked)
-            routes = _collect_route_count(t.get("optionValues") or {})
-            if when.weekday() in picked:
-                return [f"⏳ 先跑自动采集（{routes} 条路线，上次实测 33 分钟）"]
-            return [f"自动采集仅 {label} 跑"]
+        opts = (t.get("optionValues") or {}).get("AutoCollectSchedule")
+        if opts is None:
+            defs = mastercfg._maaend_defs(maaend_dir)[0] if maaend_dir else {}
+            names = (defs.get("AutoCollectSchedule") or {}).get("default_case") or []
+        else:
+            names = opts.get("caseNames") or []
+        picked = sorted(days[n.replace("AutoCollectSchedule", "")]
+                        for n in names
+                        if n.replace("AutoCollectSchedule", "") in days)
+        if not picked:
+            return []
+        label = "周" + "、".join(zh[i] for i in picked)
+        routes = _collect_route_count(t.get("optionValues") or {})
+        if when.weekday() in picked:
+            return [f"⏳ 先跑自动采集（{routes} 条路线，上次实测 33 分钟）"]
+        return [f"自动采集仅 {label} 跑"]
     return []
 
 
 def _stage_bits(cfg_dir: Path, s: dict, when) -> list[str]:
     """The stage and sanity-potion lines for one MAA script, the way AUTO-MAS
-    v5.7 hands them to MAA (task/MAA/AutoProxy.py): StageMode "Fixed" takes
+    hands them to MAA (task/MAA/AutoProxy.py): StageMode "Fixed" takes
     Stage/Stage_1..3/MedicineNumb from the user's own settings; any other value
-    is a PlanConfig uid whose table supplies them - its "ALL" row, or with Mode
+    is a plans.yaml uid whose table supplies them - its "ALL" row, or with Mode
     "Weekly" the row for that weekday (models/config.py get_current_info).
     "-" is an empty slot and is left out; "*" is passed to MAA as "", which MAA
     takes as the current / last stage (MAA docs protocol/integration.md, Fight
@@ -610,14 +572,14 @@ def _stage_bits(cfg_dir: Path, s: dict, when) -> list[str]:
     mode, info = s.get("stage_mode"), s.get("stage_info") or {}
     how = "固定"
     if mode != "Fixed":
-        node = _load(cfg_dir / "PlanConfig.json").get(mode)
+        node = {str(e.get("uid")): n for e, n in mastercfg.iter_nodes(_load(cfg_dir / mastercfg.PLANS))}.get(mode)
         if not isinstance(node, dict):
             # 找不到计划表时直推企微群报警，日报严格省略理智关卡项（绝不写「读不到计划表」）。
-            _say_once("plan_table", mode, "MAA 计划表 %s 在 PlanConfig.json 里找不到，明日安排已省略理智关卡项", mode)
+            _say_once("plan_table", mode, "MAA 计划表 %s 在 plans.yaml 里找不到，明日安排已省略理智关卡项", mode)
             return []
         _last_error.pop("plan_table", None)
         pinfo = node.get("Info") or {}
-        day = when.strftime("%A") if pinfo.get("Mode") == "Weekly" else "ALL"
+        day = _WEEKDAYS[when.weekday()] if pinfo.get("Mode") == "Weekly" else "ALL"
         info = node.get(day) or node.get("ALL") or {}
         how = f"计划表「{pinfo.get('Name') or '?'}」"
     stages = ["当前/上次关卡" if v == "*" else str(v)
@@ -659,11 +621,10 @@ def _annihilation_done_tomorrow(automas_dir) -> "bool | None":
 def _collect_route_count(ov: dict) -> int:
     """Routes the gathering task will walk, from the master's option values.
 
-    Counts the old single AutoCollectRoutes list plus the per-region lists
-    (AutoCollect<Region><Rare|Common>Routes), each region only when its own
-    AutoCollect<Region> switch is not off.
+    Counts the per-region lists (AutoCollect<Region><Rare|Common>Routes), each region
+    only when its own AutoCollect<Region> switch is not off.
     """
-    total = len((ov.get("AutoCollectRoutes") or {}).get("caseNames") or [])
+    total = 0
     for key, val in ov.items():
         m = re.fullmatch(r"AutoCollect(\w+?)(?:Rare|Common)Routes", key)
         if not m:
@@ -758,7 +719,7 @@ def _asar_value_labels(automas_dir, state_dir) -> dict:
     return out
 
 
-# QueueConfig Info.AfterAccomplish (AUTO-MAS v5.7 models/config.py), labels from
+# queues.yaml Info.AfterAccomplish (AUTO-MAS models/config.py), labels from
 # its frontend i18n/locales/zh-CN.ts queue.action. NoAction says nothing.
 _AFTER_ZH = {"Shutdown": "关机", "ShutdownForce": "强制关机", "Reboot": "重启",
              "Hibernate": "休眠", "Sleep": "睡眠", "KillSelf": "退出 AUTO-MAS",

@@ -2187,7 +2187,8 @@ def _part_banners():  # noqa: C901
         check("silent 2655: not published, no OCR, says nothing", (got, warns), (None, []))
         end = datetime(2026, 11, 11, 9, 59)
         got, warns = run(down, lambda: post, down, lambda url: [], first_end=end)
-        check("silent 2666: the poster giving the end is no group message", (got, warns), (end, []))
+        check("Wave-2 D210: poster giving the end after notice failure emits 1 WARNING",
+              (got, len(warns), bool(warns) and "唤取公告" in warns[0]), (end, 1, True))
 
     EF1107 = FX / "ef-1107"
     EF_NOW = datetime(2026, 11, 7, 23, 28)
@@ -2418,9 +2419,9 @@ def _part_banners():  # noqa: C901
               [(b.name, b.end) for b in got], [("烟火邀星河", None)])
         check("1108 ef: its line says the end is not published",
               "· 当期：烟火邀星河 · 明河 · 版本更新维护前结束（几点官方还没公布）" in out, True)
-        check("1108 ef: and that is a ✗ (#66 pushes it once), no WARNING of its own",
-              (any("✗" in c and "烟火邀星河" in c for c in tr.checks), _warned_msgs(recs, "烟火邀星河"),
-               [r.levelno for r in recs if "结束时刻哪个官方来源都没给" in r.getMessage()]), (True, [], [logging.INFO]))
+        check("1108 ef: and that is a ✗ and emits WARNING directly (#66 retired)",
+              (any("✗" in c and "烟火邀星河" in c for c in tr.checks), bool(_warned_msgs(recs, "烟火邀星河")),
+               [r.levelno for r in recs if "结束时刻哪个官方来源都没给" in r.getMessage()]), (True, True, [logging.WARNING]))
         check("1108 ef: the briefing is said once, where the next banner needed it", _warned(recs, "新版本导览取不到"), 1)
         check("1108 ef: not read is not the game failing", failed, [])
 
@@ -2690,9 +2691,9 @@ def _part_banners():  # noqa: C901
               (failed, _block(out, "终末地")),
               (["终末地（11-05 12:00 已预告开的明河「烟火邀星河」）"],
                "终末地\n· 卡池：没取到（11-05 12:00 已预告开的明河「烟火邀星河」；原因已推群）"))
-        check("1108 gate: the verdict for #68 (which pushes it once), no WARNING of its own",
-              (_warned_msgs(recs, "之前预告"), [r.levelno for r in recs if "之前预告" in r.getMessage()],
-               [r[1] for r in tr.continuity]), ([], [logging.INFO], ["lost"]))
+        check("1108 gate: emits WARNING directly when lost (#68 retired)",
+              (bool(_warned_msgs(recs, "之前预告")), [r.levelno for r in recs if "之前预告" in r.getMessage()],
+               [r[1] for r in tr.continuity]), (True, [logging.WARNING], ["lost"]))
         ming = _b.Banner("终末地", "烟火邀星河", ("明河",), datetime(2026, 11, 5, 12), datetime(2026, 11, 26, 6))
         rows, failed, tr, recs = gate([ming])
         check("1108 gate: in today's 当期 -> ok", ([r[1] for r in tr.continuity], failed), (["ok"], []))
@@ -3677,7 +3678,7 @@ def _part_needtable_publish():
     check("tick 里有这一步", '("需求表", self._need_table)' in src, True)
     check("这一步调 needtable.step", "needtable.step(self.cfg)" in inspect.getsource(engine.Engine._need_table), True)
 
-    print("\n[第一次建不成：INFO + 技术日志红项，不推送；表还是上次的]")
+    print("\n[第一次建不成：Wave-2 D210 首败即 WARNING 推群 + 技术日志红项；表还是上次的]")
     rec.rows.clear()
     puts.clear()
     c3 = cfg_with()
@@ -3691,16 +3692,17 @@ def _part_needtable_publish():
 
     check("建不成返回 False", needtable.refresh(c3, D1, make=broken, cos="COS", put=put_ok), False)
     check("没放（COS 上留着上次那份）", puts, [])
-    check("一条 INFO，带原因，没有 WARNING", [(lv, "cannot pick hers" in m) for lv, m in rec.rows], [("INFO", True)])
+    check("首败即 WARNING，带原因（D210 禁压告警）",
+          [(lv, "cannot pick hers" in m) for lv, m in rec.rows if lv != "DEBUG"], [("WARNING", True)])
     check("技术日志一条红项，带原因", [("cannot pick hers" in t) for t in reds(c3)], [True])
     check("30 分钟内不再试", needtable.due(c3.state_dir, T, mins(10)), False)
     check("30 分钟后再试一次", needtable.due(c3.state_dir, T, mins(31)), True)
 
-    print("\n[当天第二次也没建成：当场一条进群的 WARNING]")
+    print("\n[当天第二次也没建成：照常一条进群的 WARNING]")
     rec.rows.clear()
     check("第二次也建不成", needtable.refresh(c3, mins(31), make=broken, cos="COS", put=put_ok), False)
-    check("一条 INFO 带原因，一条进群的 WARNING",
-          [lv for lv, _ in rec.rows], ["INFO", "WARNING"])
+    check("进群一条 WARNING（无额外 INFO 重复）",
+          [lv for lv, _ in rec.rows if lv != "DEBUG"], ["WARNING"])
     check("WARNING 说连着 2 次、带原因、不带报错堆栈",
           [("2 次" in m and "cannot pick hers" in m, "Traceback" not in m) for lv, m in rec.rows if lv == "WARNING"],
           [(True, True)])
@@ -3710,7 +3712,8 @@ def _part_needtable_publish():
     rec.rows.clear()
     c3b = cfg_with()
     check("放不上返回 False", needtable.refresh(c3b, D1, make=offline, cos="COS", put=lambda *a: "回 403"), False)
-    check("放不上也是 INFO，带原因", [(lv, "回 403" in m) for lv, m in rec.rows], [("INFO", True)])
+    check("放不上首败即 WARNING，带原因",
+          [(lv, "回 403" in m) for lv, m in rec.rows if lv != "DEBUG"], [("WARNING", True)])
     check("放不上也记红项", [("回 403" in t) for t in reds(c3b)], [True])
 
     def fail_day(c, day, tries=2):
@@ -3723,16 +3726,16 @@ def _part_needtable_publish():
     def infos():
         return [m for lv, m in rec.rows if lv == "INFO"]
 
-    print("\n[每天两次都没建成：每天都当场进群一条，不等三天、不只报一次]")
+    print("\n[每天两次都没建成：每次失败都当场进群一条，不压制]")
     rec.rows.clear()
     c5 = cfg_with()
     fail_day(c5, D1, tries=1)
-    check("第一次没成：还没有 WARNING", warnings(), [])
+    check("第一次没成：当场 1 条 WARNING", len(warnings()), 1)
     needtable.refresh(c5, mins(31, D1), make=broken, cos="COS", put=put_ok)
-    check("当天第二次也没成：一条进群的 WARNING", len(warnings()), 1)
+    check("当天第二次也没成：累计 2 条 WARNING", len(warnings()), 2)
     fail_day(c5, D2)
     fail_day(c5, D3)
-    check("第二天、第三天各一条，都进群", len(warnings()), 3)
+    check("三天共 6 次失败每次均推群", len(warnings()), 6)
 
     print("\n[失败几天后建成：记 INFO 闭环，说漏了几天（既不进日报也不重复刷群）]")
     rec.rows.clear()
@@ -3753,12 +3756,13 @@ def _part_needtable_publish():
     check("INFO 说明第一次为什么没成、没说漏了几天",
           any("cannot pick hers" in m and "天没算成" not in m for m in infos()), True)
 
-    print("\n[一天只试了一次（第二次没轮到），第二天第一次又没成：当场进群，不再往后拖]")
+    print("\n[一天只试了一次（第二次没轮到），第二天第一次又没成：每次失败直推，连败计数准确]")
     rec.rows.clear()
     c7 = cfg_with()
     fail_day(c7, D1, tries=1)
     fail_day(c7, D2, tries=1)
-    check("两次连着没成：一条进群的 WARNING", ["2 次" in m for m in warnings()], [True])
+    check("两天各失败 1 次：各 1 条 WARNING 且第 2 条记连败 2 次",
+          ["2 次" in m for m in warnings()], [False, True])
     rec.rows.clear()
     needtable.refresh(c7, mins(31, D2), make=broken, cos="COS", put=put_ok)
     check("当天第二次也没成：照样进群一条，说连着 3 次", ["3 次" in m for m in warnings()], [True])

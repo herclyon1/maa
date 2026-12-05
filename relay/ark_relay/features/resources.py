@@ -13,6 +13,7 @@ Nothing here runs on a timer.
 from __future__ import annotations
 
 import logging
+import threading
 import time
 
 from ark_relay.core.ledger import _launch_miss, episode_kinds, manual_stop, retried_notes, split_test
@@ -24,22 +25,35 @@ log = logging.getLogger("ark.resources")
 # forgotten once it reads again.
 _last_error: dict[str, str] = {}
 
-_session: dict = {"sk": None}     # Skland creates creds sparingly; one per process
+_SESSION_LOCK = threading.Lock()
+_SESSION_TTL_S = 1800.0
+_session: dict = {"sk": None, "made_at": 0.0}     # 带 TTL 与锁保护，防休眠/令牌轮换后永久失效
 # When this process made the session, and Endfield's stamina block as Skland gave it to the
 # same session - the keys web/stamina.js endfieldFromDungeon reads first
 # (curStamina / maxStamina / maxTs). Never credentials.
 _probe: dict = {"p": {}}    # one slot, replaced whole (see _probe_stamina)
 
 
+def invalidate_skland_session() -> None:
+    """使缓存的森空岛会话失效，下次状态上报时重新登录刷新。"""
+    with _SESSION_LOCK:
+        _session["sk"] = None
+        _session["made_at"] = 0.0
+        _probe["p"] = {}
+
+
 def probe() -> dict:
     """{"at": unix time the session was made, "dungeon": {...}} or {"at", "错误": why};
     {} before any session (or after one failed)."""
-    return dict(_probe["p"])
+    with _SESSION_LOCK:
+        return dict(_probe["p"])
 
 
-def _probe_stamina(skland, cred, sk: dict) -> None:
-    """One read of card/detail with the session just made, kept for the check #10."""
+def _probe_stamina(skland, cred, sk: dict) -> bool:
+    """One read of card/detail with the session just made, kept for the check #10.
+    Returns False when an auth error (401/403) suggests the session should not be cached."""
     p: dict = {"at": time.time()}
+    auth_bad = False
     if not sk.get("efRole"):
         p["错误"] = "会话里没有终末地的角色"
     else:
@@ -52,8 +66,11 @@ def _probe_stamina(skland, cred, sk: dict) -> None:
                 p["错误"] = f"森空岛的终末地详情里没有 detail.dungeon（有：{sorted(card)[:8] if isinstance(card, dict) else card}）"
         except Exception as exc:  # noqa: BLE001 - the check says it; the tile reads on its own
             p["错误"] = f"{type(exc).__name__}: {exc}"[:160]
-            log.info("终末地体力没读到：%s", p["错误"])
+            log.warning("终末地体力没读到：%s", p["错误"])
+            if "401" in str(exc) or "403" in str(exc):
+                auth_bad = True
     _probe["p"] = p     # one store: probe() sees the old result or the new one, never a mix
+    return not auth_bad
 
 
 # One phone watch lease (quota.WATCH_LEASE_SEC): a page someone is looking at gets
@@ -66,51 +83,59 @@ def skland_session(cfg) -> dict:
     from ark_relay.core import skland  # noqa: PLC0415
     if not getattr(cfg, "skland_token", ""):
         return {"错误": "没配森空岛 token"}
-    try:
-        if (_session["sk"] is not None and "efRole" not in _session["sk"]
-                and time.monotonic() >= _session.get("ef_retry_at", float("inf"))):
+    with _SESSION_LOCK:
+        try:
+            now_m = time.monotonic()
+            if _session["sk"] is not None:
+                made_at = float(_session.get("made_at") or 0.0)
+                if made_at and now_m - made_at >= _SESSION_TTL_S:
+                    _session["sk"] = None
+                elif ("efRole" not in _session["sk"]
+                      and now_m >= _session.get("ef_retry_at", float("inf"))):
+                    _session["sk"] = None
+            if _session["sk"] is None:
+                _session.pop("ef_retry_at", None)
+                did = skland.get_did()
+                cred = skland.login(cfg.skland_token, did)
+                cred = skland.refresh(cred)
+                sk = {"cred": cred.cred, "token": cred.token, "dId": did}
+                # 统一复用 skland.arknights_uid（遵循 isDefault 与多角色保护），不再盲选第一条绑定
+                try:
+                    ak_uid = skland.arknights_uid(cred)
+                    if ak_uid:
+                        sk["uid"] = str(ak_uid)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("明日方舟绑定角色没读到：%s", exc)
+                # Endfield wants roles[].roleId / serverId - uid + channelMasterId only earn a 403
+                try:
+                    sk["efRole"], sk["efServer"] = skland.endfield_role(cred)
+                except skland.SklandMultiRole as exc:
+                    from ark_relay.features import errwatch  # noqa: PLC0415
+                    from ark_relay.core import texts  # noqa: PLC0415
+                    log.warning("终末地角色不止一个，没有读：%s", exc,
+                                extra=errwatch.alarm(texts.SKLAND_MULTI_ROLE,
+                                                     texts.skland_multi_role_body([r for r, _ in exc.roles])))
+                except Exception as exc:  # noqa: BLE001 - the tile says so, and the group hears it
+                    log.warning("终末地角色没找到：%s", exc)
+                    _session["ef_retry_at"] = now_m + EF_ROLE_RETRY_S
+                if _probe_stamina(skland, cred, sk):
+                    _session["sk"] = sk
+                    _session["made_at"] = now_m
+                    _session.pop("failed", None)
+                else:
+                    _session["sk"] = None
+                    _session["made_at"] = 0.0
+                    return dict(sk)
+            return dict(_session["sk"])
+        except Exception as exc:  # noqa: BLE001 - the page shows the reason in the tile
             _session["sk"] = None
-        if _session["sk"] is None:
-            _session.pop("ef_retry_at", None)
-            did = skland.get_did()
-            cred = skland.login(cfg.skland_token, did)
-            cred = skland.refresh(cred)
-            sk = {"cred": cred.cred, "token": cred.token, "dId": did}
-            for app in skland.bindings(cred):
-                if app.get("appCode") == "arknights":
-                    for b in app.get("bindingList", []):
-                        if b.get("uid") and "uid" not in sk:
-                            sk["uid"] = str(b["uid"])
-            # Endfield wants roles[].roleId / serverId - uid + channelMasterId only earn a 403
-            try:
-                sk["efRole"], sk["efServer"] = skland.endfield_role(cred)
-            except skland.SklandMultiRole as exc:
-                # Refused rather than guessed (skland.endfield_role): a refusal the
-                # group hears of (errwatch, extra=alarm), once per session made.
-                from ark_relay.features import errwatch  # noqa: PLC0415
-                from ark_relay.core import texts  # noqa: PLC0415
-                log.warning("终末地角色不止一个，没有读：%s", exc,
-                            extra=errwatch.alarm(texts.SKLAND_MULTI_ROLE,
-                                                 texts.skland_multi_role_body([r for r, _ in exc.roles])))
-            except Exception as exc:  # noqa: BLE001 - the tile says so, and the group hears it
-                # Once per session made (a session is kept until it fails): the account
-                # has an Endfield role, so not finding it is a fault, not a state.
-                log.warning("终末地角色没找到：%s", exc)
-                _session["ef_retry_at"] = time.monotonic() + EF_ROLE_RETRY_S
-            _probe_stamina(skland, cred, sk)
-            _session["sk"] = sk
-            _session.pop("failed", None)
-        return dict(_session["sk"])
-    except Exception as exc:  # noqa: BLE001 - the page shows the reason in the tile
-        _session["sk"] = None
-        _probe["p"] = {}
-        msg = f"{type(exc).__name__}: {exc}"[:120]
-        # A WARNING (the group) for each new reason; the same reason again on the next
-        # state publish is the same outage, not a new fault. Reset once a session is made.
-        if _session.get("failed") != msg:
-            log.warning("森空岛会话给不了手机页：%s", msg)
-        _session["failed"] = msg
-        return {"错误": msg}
+            _session["made_at"] = 0.0
+            _probe["p"] = {}
+            msg = f"{type(exc).__name__}: {exc}"[:120]
+            if _session.get("failed") != msg:
+                log.warning("森空岛会话给不了手机页：%s", msg)
+            _session["failed"] = msg
+            return {"错误": msg}
 
 
 def today(state, day: str) -> dict:
@@ -132,17 +157,22 @@ def today(state, day: str) -> dict:
 
 
 def _failed(entries: list[dict], state_dir) -> int:
-    """The day's failures by the daily headline's rule (ledger_report.format_daily,
-    after report._compose_daily drops the test windows), so the App never says
-    「失败 N 趟」 where the report says all green (audit 11, 2026-10-13: 10-06 and
-    10-07 each showed 失败 1 for a MaaEnd self-update restart). Not a failure:
-    a run in a test window (run-one.sh --test), a launch miss or a MaaEnd
-    update restart (_launch_miss), a run the red button cut short, a client
-    update / maintenance / sanity-short run (episode_kinds), a run whose failed
-    tasks a later run finished (retried_notes)."""
+    """The day's failures aligned with ledger headline rules:
+    only fold a `_launch_miss` entry when a later successful run for the same
+    script exists in the day's real runs (never wash a script that only failed
+    to launch all day into 0 failures).
+    """
     from ark_relay.features.report import test_windows  # noqa: PLC0415 - avoids an import cycle
     real, _tests = split_test(entries, test_windows(state_dir))
-    real = [e for e in real if not _launch_miss(e)]
-    kinds, retried = episode_kinds(real), retried_notes(real)
-    return sum(1 for e in real if not e.get("ok") and not manual_stop(e)
+    # 仅折叠同脚本后续确有成功记录覆写的启动失败；整天无成功覆写的启动失败保留计入失败数
+    last_ok_idx: dict[str, int] = {}
+    for i, e in enumerate(real):
+        if e.get("ok"):
+            last_ok_idx[str(e.get("script") or "")] = i
+    filtered = [
+        e for i, e in enumerate(real)
+        if not (_launch_miss(e) and last_ok_idx.get(str(e.get("script") or ""), -1) > i)
+    ]
+    kinds, retried = episode_kinds(filtered), retried_notes(filtered)
+    return sum(1 for e in filtered if not e.get("ok") and not manual_stop(e)
                and e.get("run_id") not in kinds and e.get("run_id") not in retried)

@@ -8,9 +8,12 @@ import types
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _parts import check, fails, fx_dir, require, run_parts, tmpdir
+from _parts import (
+    check, copy_automas_yaml, dump_yaml, fails, fx_dir, mas_queue, mas_script, require,
+    run_parts, tmpdir, write_mas_yaml,
+)
 
-_SHARED = (check, fails, fx_dir, require, tmpdir)
+_SHARED = (check, copy_automas_yaml, dump_yaml, fails, fx_dir, mas_queue, mas_script, require, tmpdir, write_mas_yaml)
 
 
 class _Any:
@@ -125,11 +128,13 @@ def _mas_runner(commands, clock):
 
 
 def _doc_editor(pristine, path):
-    """edit(fn): write `path` as the pristine JSON document with fn applied to it."""
+    """edit(fn): write `path` as the pristine YAML document with fn applied to it."""
+    from ark_relay.core import mastercfg
+
     def edit(fn) -> None:
-        doc = json.loads(pristine)
+        doc = mastercfg.loads(pristine)
         fn(doc)
-        path.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+        path.write_text(dump_yaml(doc), encoding="utf-8")
 
     return edit
 
@@ -441,16 +446,22 @@ are not looked at, and a pull never takes MAA from a user whose stage is reachab
     MORNING = fx.maa_dir(tmpdir())          # YW-4 has no navigation task here; 1-7 has
 
     def two_users(second_stage="1-7", first_info=None):
-        """The fixture's MAA user 「arknights」 on YW-4, plus 「小号」 on `second_stage`."""
+        """The fixture's MAA user 「arknights」 on YW-4, plus 「小号」 on `second_stage`;
+        `first_info` items go to the group AUTO-MAS keeps them in (mastercfg.MOVED, else Info)."""
+        from ark_relay.core import mastercfg
+        from ark_relay.core.mastercfg import MOVED
         d = fx.automas_dir(tmpdir())
-        p = d / "config" / "ScriptConfig.json"
-        data = json.loads(p.read_text(encoding="utf-8"))
-        users = data["S-MAA"]["SubConfigsInfo"]["UserData"]
-        users["U1"]["Info"].update(first_info or {})
-        users["instances"].append({"uid": "U3"})
-        users["U3"] = {"Info": {"Name": "小号", "Stage": second_stage, "Stage_1": "-", "Stage_2": "-", "Stage_3": "-",
-                                "StageMode": "Fixed", "MedicineNumb": 0}, "Task": {"IfFight": True}}
-        p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        p = d / "config" / "scripts.yaml"
+        data = mastercfg.read(p)
+        users = data["data"]["S-MAA"]["users"]
+        for k, v in (first_info or {}).items():
+            users["data"]["U1"].setdefault(MOVED.get(k, "Info"), {})[k] = v
+        users["order"].append({"uid": "U3", "type": "MaaUserConfig"})
+        users["data"]["U3"] = {"Info": {"Name": "小号"},
+                               "Stage": {"Stage": second_stage, "Stage_1": "-", "Stage_2": "-", "Stage_3": "-",
+                                         "StageMode": "Fixed", "MedicineNumb": 0},
+                               "Task": {"IfFight": True}}
+        p.write_text(dump_yaml(data), encoding="utf-8")
         return d
 
     print("[两个用户，一个走不到：说走不到，点名是哪个用户]")
@@ -468,11 +479,12 @@ are not looked at, and a pull never takes MAA from a user whose stage is reachab
     check("走不到的那个 RemainedDay 0：走得到", sg.run_verdict(two_users(first_info={"RemainedDay": 0}), MORNING, SAT9)[0],
           sg.YES)
     check("RemainedDay 还有天数：照看", sg.run_verdict(two_users(first_info={"RemainedDay": 3}), MORNING, SAT9)[0], sg.NO)
+    from ark_relay.core import mastercfg as _mc
     one = fx.automas_dir(tmpdir())
-    p1 = one / "config" / "ScriptConfig.json"
-    d1 = json.loads(p1.read_text(encoding="utf-8"))
-    d1["S-MAA"]["SubConfigsInfo"]["UserData"]["U1"]["Info"]["Status"] = False
-    p1.write_text(json.dumps(d1, ensure_ascii=False), encoding="utf-8")
+    p1 = one / "config" / "scripts.yaml"
+    d1 = _mc.read(p1)
+    d1["data"]["S-MAA"]["users"]["data"]["U1"]["Info"]["Status"] = False
+    p1.write_text(dump_yaml(d1), encoding="utf-8")
     check("只有一个用户、它不跑：没有用户可看，不拦", sg.run_verdict(one, MORNING, SAT9), (sg.YES, "", "MAA 没有用户"))
 
     print("\n[一个用户、首关走不到、备选走得到：照旧不拦（MAA 按开放日挑，中继不复刻）]")
@@ -563,14 +575,16 @@ def _part_stage_set_refused():
     check("a reachable stage is written", (ok, writes), (True, [("MAA", "Info.Stage", "1-7")]))
 
     print("\n[the MAA script under another display name]")
-    data = json.loads((AUTOMAS / "config" / "ScriptConfig.json").read_text(encoding="utf-8"))
-    data["S-MAA"]["Info"]["Name"] = "maa明日方舟"
-    (AUTOMAS / "config" / "ScriptConfig.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    from ark_relay.core import mastercfg as _mc_ref
+    sp = AUTOMAS / "config" / "scripts.yaml"
+    data = _mc_ref.read(sp)
+    data["data"]["S-MAA"]["Info"]["Name"] = "maa明日方舟"
+    sp.write_text(dump_yaml(data), encoding="utf-8")
     writes.clear()
     (ok, msg), _sent = phone({"action": "set_config", "script": "maa明日方舟", "path": "Info.Stage", "value": "YW-4"})
     check("refused by the script's install path, not its name", (ok, PHRASE in msg, writes), (False, True, []))
-    data["S-MAA"]["Info"]["Name"] = "MAA"
-    (AUTOMAS / "config" / "ScriptConfig.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    data["data"]["S-MAA"]["Info"]["Name"] = "MAA"
+    sp.write_text(dump_yaml(data), encoding="utf-8")
 
     print("\n[order.sh: the repo inbox applied at boot / before power-off]")
     box = inbox.Inbox(TMP / "state", automas_dir=AUTOMAS)
@@ -581,22 +595,21 @@ def _part_stage_set_refused():
 
     print("\n[AUTO-MAS down: set_stage would edit the file - refused before that]")
     commands._backend_scripts = lambda: (None, "")
-    before = (AUTOMAS / "config" / "ScriptConfig.json").read_text(encoding="utf-8")
+    before = sp.read_text(encoding="utf-8")
     ok, msg = commands.apply_command({"action": "set_stage", "value": "YW-4", "confirmed": True})
     check("refused with the phrase", (ok, PHRASE in msg), (False, True))
-    check("the config file is untouched", (AUTOMAS / "config" / "ScriptConfig.json").read_text(encoding="utf-8"),
-          before)
+    check("the config file is untouched", sp.read_text(encoding="utf-8"), before)
     commands._backend_scripts = lambda: ({"stub": {}}, "")
 
-    print("\n[reachable / could not tell: goes through]")
+    print("\n[reachable goes through; unreadable task files fail closed]")
     os.environ["ARK_MAA_DIR"] = str(AFTERNOON)
     writes.clear()
     (ok, msg), _sent = phone({"action": "set_stage", "value": "YW-4"})
-    check("afternoon files: YW-4 is written", (ok, writes), (True, [("MAA", "Info.Stage", "YW-4")]))
+    check("afternoon files: YW-4 is written", (ok, writes), (True, [("MAA", "Stage.Stage", "YW-4")]))
     os.environ["ARK_MAA_DIR"] = str(TMP / "no-such-maa")
     writes.clear()
     (ok, msg), _sent = phone({"action": "set_stage", "value": "YW-4"})
-    check("task files unreadable: written (unknown never blocks)", (ok, writes), (True, [("MAA", "Info.Stage", "YW-4")]))
+    check("task files unreadable: refused fail-closed", (ok, PHRASE in msg, writes), (False, True, []))
 
 
 def _part_stagegate_hooks():
@@ -654,8 +667,8 @@ for the missed-run checks and the shutdown decision.
     check("afternoon files: goes on to the backend", backend_calls, [1])
     os.environ["ARK_MAA_DIR"] = str(TMP / "no-such-maa")
     backend_calls.clear()
-    commands._set_stage("YW-4")
-    check("task files unreadable: not refused (unknown never blocks)", backend_calls, [1])
+    ok_u, msg_u = commands._set_stage("YW-4")
+    check("task files unreadable: refused fail-closed", (ok_u, "读不了" in msg_u, backend_calls), (False, True, []))
     os.environ["ARK_MAA_DIR"] = str(MORNING)
     backend_calls.clear()
     commands._set_stage("1-7")
@@ -784,16 +797,18 @@ def _part_plan_after_accomplish():
 
     REAL = fx_dir(Path(__file__), "fixtures") / "automas-config-2026-10-11"
 
+    from ark_relay.core import mastercfg
+
     def power_lines(after: "str | None") -> list[str]:
         root = tmpdir()
-        shutil.copytree(REAL, root / "a")
-        qf = root / "a" / "config" / "QueueConfig.json"
-        d = json.loads(qf.read_text(encoding="utf-8"))
+        am = copy_automas_yaml(REAL, root / "a")
+        qf = am / "config" / "queues.yaml"
+        d = mastercfg.read(qf)
         if after is not None:
-            for inst in d["instances"]:
-                d[inst["uid"]]["Info"]["AfterAccomplish"] = after
-        qf.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
-        return [ln for ln in plan.next_plan(root / "a").splitlines() if ln.startswith("⏻")]
+            for _, node in mastercfg.iter_nodes(d):
+                node["Info"]["AfterAccomplish"] = after
+        qf.write_text(dump_yaml(d), encoding="utf-8")
+        return [ln for ln in plan.next_plan(am).splitlines() if ln.startswith("⏻")]
 
     require("real config (NoAction): no power line", power_lines(None) == [], repr(power_lines(None)))
     require("Shutdown still says 关机", power_lines("Shutdown") == ["⏻ 跑完自动关机"] * 2, repr(power_lines("Shutdown")))
@@ -841,14 +856,15 @@ def _part_plan_collect_days_master():
         (maaend / "config" / "mxu-MaaEnd.json").write_text(json.dumps(doc(own_days)), encoding="utf-8")
         (maaend / "interface.json").write_text('{"import": ["tasks/AutoCollect.json"]}', encoding="utf-8")
         shutil.copy(FIX, maaend / "tasks" / "AutoCollect.json")
-        shutil.copytree(AUTOMAS_FX, automas / "config")
-        sc = automas / "config" / "ScriptConfig.json"
-        d = json.loads(sc.read_text(encoding="utf-8"))
-        for inst in d["instances"]:
-            info = d[inst["uid"]]["Info"]
+        copy_automas_yaml(AUTOMAS_FX.parent, automas)
+        from ark_relay.core import mastercfg
+        sc = automas / "config" / "scripts.yaml"
+        d = mastercfg.read(sc)
+        for _, node in mastercfg.iter_nodes(d):
+            info = node["Info"]
             if "maaend" in str(info.get("Path", "")).lower():
                 info["Path"] = str(maaend)
-        sc.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+        sc.write_text(dump_yaml(d), encoding="utf-8")
         return automas
 
     def maaend_lines(automas, tomorrow):
@@ -885,8 +901,7 @@ def _part_plan_queue_weekdays():
 
     FX = fx_dir(Path(__file__), "fixtures") / "automas-config-2026-10-11"
     TMP = tmpdir()
-    AUTOMAS = TMP / "AUTO-MAS"
-    shutil.copytree(FX / "config", AUTOMAS / "config")
+    AUTOMAS = copy_automas_yaml(FX, TMP / "AUTO-MAS")
     STATE = TMP / "state"; STATE.mkdir()
     HIST = TMP / "history"; HIST.mkdir()
     os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS),
@@ -900,7 +915,7 @@ def _part_plan_queue_weekdays():
     from ark_relay.core.notify import Notifier
     from ark_relay.features import shutdown
 
-    QC = AUTOMAS / "config" / "QueueConfig.json"
+    QC = AUTOMAS / "config" / "queues.yaml"
     PRISTINE = QC.read_text(encoding="utf-8")
     MORNING = "cc32e55a-55d0-408d-980d-642e66d111ae"       # 早班 09:00: MAA, OK-WW, MaaEnd
     EVENING = "6f09a385-b0ae-4ff6-9890-50339bdaddeb"       # 晚班 21:30: MAA
@@ -913,8 +928,8 @@ def _part_plan_queue_weekdays():
     edit = _doc_editor(PRISTINE, QC)
 
     def timeset(doc, queue):
-        ts = doc[queue]["SubConfigsInfo"]["TimeSet"]
-        return ts[ts["instances"][0]["uid"]]["Info"]
+        ts = doc["data"][queue]["TimeSet"]
+        return ts["data"][ts["order"][0]["uid"]]["Info"]
 
     def due(now, window=120):
         return {q["name"]: q["kinds"] for q in plan.recent_due_queues(AUTOMAS, now, window_minutes=window)}
@@ -928,7 +943,7 @@ def _part_plan_queue_weekdays():
             due(at(12, 9, 30)) == {"早班": ["MAA", "OK-WW", "MaaEnd"]}, repr(due(at(12, 9, 30))))
 
     print("[MaaEnd skipped today through Schedule.Days, as the relay's skip writes it]")
-    edit(lambda d: d[MORNING]["SubConfigsInfo"]["QueueItem"][MAAEND_ITEM]["Schedule"].update(Days=without("Monday")))
+    edit(lambda d: d["data"][MORNING]["QueueItem"]["data"][MAAEND_ITEM]["Schedule"].update(Days=without("Monday")))
     require("早班 no longer waits for MaaEnd on Monday",
             due(at(12, 9, 30)) == {"早班": ["MAA", "OK-WW"]}, repr(due(at(12, 9, 30))))
     require("on Tuesday it waits for MaaEnd again",
@@ -968,14 +983,14 @@ def _part_plan_queue_weekdays():
             repr(due(at(12, 0, 10), 180)))
 
     print("[a cycle queue ignores its timed settings]")
-    edit(lambda d: d[MORNING]["Info"].update(CycleEnabled=True))
+    edit(lambda d: d["data"][MORNING]["Info"].update(CycleEnabled=True))
     require("早班 as a cycle queue is not timed", [q["name"] for q in plan.schedule(AUTOMAS)] == ["晚班"],
             repr([q["name"] for q in plan.schedule(AUTOMAS)]))
 
     def add_empty_item(d):
-        items = d[MORNING]["SubConfigsInfo"]["QueueItem"]
-        items["instances"].append({"uid": "empty", "type": "QueueItem"})
-        items["empty"] = {"Info": {"ScriptId": "-"}, "Schedule": {"Days": ALL}}
+        items = d["data"][MORNING]["QueueItem"]
+        items["order"].append({"uid": "empty", "type": "QueueItem"})
+        items["data"]["empty"] = {"Info": {"ScriptId": "-"}, "Schedule": {"Days": ALL}}
 
     print("[an item with no script picked]")
     edit(add_empty_item)
@@ -1062,7 +1077,7 @@ docs/SILENT-FAILURES-AUDIT.md, plan.py rows).
         plan._okww_extra_bit(weekly, ["Teleport and Farm 4C Echo"], {})
         check("broken again after a good read -> WARNING again", len(grab.warnings()), 1)
 
-    print("[row 3: AUTO-MAS ScriptConfig.json unreadable]")
+    print("[row 3: AUTO-MAS scripts.yaml unreadable]")
     fresh()
 
     def automas(script_config):
@@ -1073,17 +1088,17 @@ docs/SILENT-FAILURES-AUDIT.md, plan.py rows).
             "Which to Farm": "Simulation Challenge", "Material Selection": "Shell Credit",
             "Additional Tasks to Run After Daily Task": ["Some Master Task"]}), encoding="utf-8")
         (root / "config").mkdir()
-        (root / "config" / "ScriptConfig.json").write_text(script_config, encoding="utf-8")
+        (root / "config" / "scripts.yaml").write_text(script_config, encoding="utf-8")
         return root
 
-    bad_root = automas("{broken")
+    bad_root = automas(":\n  - [broken")
     bits = plan._okww_plan_bits(bad_root)
     check("unreadable -> omitted from daily plan (never writes 附加任务读不到 or master list)",
           [b for b in bits if b.startswith("附加")], [])
     check("unreadable -> one WARNING", len(grab.warnings()), 1)
     plan._okww_plan_bits(bad_root)
     check("same condition again -> no second WARNING", len(grab.warnings()), 0)
-    off_root = automas(json.dumps({}))
+    off_root = automas("order: []\ndata: {}\n")
     check("readable, quick config off -> the master's list",
           [b for b in plan._okww_plan_bits(off_root) if b.startswith("附加")], ["附加 Some Master Task"])
     check("readable -> no WARNING", len(grab.warnings()), 0)
@@ -1140,28 +1155,32 @@ def _part_plan_stage_modes():
     # fetches on Windows until the 180 s limit).
     plan.maintenance_lines = lambda day: []
 
+    from ark_relay.core.mastercfg import MOVED
+
     REAL = fx_dir(Path(__file__), "fixtures") / "automas-config-2026-10-11"
     PLAN_UID = "c88cfe9e-6617-4fb8-9225-183ca571e3ae"
 
+    from ark_relay.core import mastercfg
+
     def maa_block(edit_info=None, edit_plan=None) -> list[str]:
+        """「▸ 明日方舟」 of next_plan on the 10-11 config in native v5.10 YAML."""
         root = tmpdir()
-        shutil.copytree(REAL, root / "a")
-        cfg = root / "a" / "config"
-        sf = cfg / "ScriptConfig.json"
-        d = json.loads(sf.read_text(encoding="utf-8"))
-        for inst in d["instances"]:
-            node = d[inst["uid"]]
-            if node["Info"].get("Name") == "MAA" and edit_info:
-                for u in node["SubConfigsInfo"]["UserData"].values():
-                    if isinstance(u, dict):
-                        u["Info"].update(edit_info)
-        sf.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+        am = copy_automas_yaml(REAL, root / "a")
+        cfg = am / "config"
+        sf = cfg / "scripts.yaml"
+        d = mastercfg.read(sf)
+        for entry, node in mastercfg.iter_nodes(d):
+            if entry.get("type") == "MaaConfig":
+                for u in mastercfg.script_users(entry, node).values():
+                    for k, v in (edit_info or {}).items():
+                        u.setdefault(MOVED.get(k, "Info"), {})[k] = v
+        sf.write_text(dump_yaml(d), encoding="utf-8")
         if edit_plan:
-            pf = cfg / "PlanConfig.json"
-            pd = json.loads(pf.read_text(encoding="utf-8"))
-            edit_plan(pd[PLAN_UID])
-            pf.write_text(json.dumps(pd, ensure_ascii=False), encoding="utf-8")
-        text = plan.next_plan(root / "a")
+            pf = cfg / "plans.yaml"
+            pd = mastercfg.read(pf)
+            edit_plan(pd["data"][PLAN_UID])
+            pf.write_text(dump_yaml(pd), encoding="utf-8")
+        text = plan.next_plan(am)
         lines = text.splitlines()
         i = lines.index("▸ 明日方舟")
         out = []
@@ -1230,22 +1249,23 @@ def _part_plan_startup_mode():
 
     from ark_relay.core import plan
 
-    REAL = fx_dir(Path(__file__), "fixtures") / "automas-config-2026-10-11"
+    from ark_relay.core import mastercfg
+    REAL_YAML = copy_automas_yaml(fx_dir(Path(__file__), "fixtures") / "automas-config-2026-10-11")
 
     print("[real 10-11 config: both queues StartUpMode Never]")
-    rows = plan.queue_rows(REAL)
+    rows = plan.queue_rows(REAL_YAML)
     require("开机跑 is False, not None", [r["开机跑"] for r in rows] == [False, False], repr(rows))
 
     print("[Always and DailyFirst both run at start-up]")
     root = tmpdir()
-    shutil.copytree(REAL, root / "a")
-    qf = root / "a" / "config" / "QueueConfig.json"
-    d = json.loads(qf.read_text(encoding="utf-8"))
-    uids = [i["uid"] for i in d["instances"]]
-    d[uids[0]]["Info"]["StartUpMode"] = "Always"
-    d[uids[1]]["Info"]["StartUpMode"] = "DailyFirst"
-    qf.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
-    rows = plan.queue_rows(root / "a")
+    am = copy_automas_yaml(REAL_YAML, root / "a")
+    qf = am / "config" / "queues.yaml"
+    d = mastercfg.read(qf)
+    uids = [e["uid"] for e, _ in mastercfg.iter_nodes(d)]
+    d["data"][uids[0]]["Info"]["StartUpMode"] = "Always"
+    d["data"][uids[1]]["Info"]["StartUpMode"] = "DailyFirst"
+    qf.write_text(dump_yaml(d), encoding="utf-8")
+    rows = plan.queue_rows(am)
     require("both say True", [r["开机跑"] for r in rows] == [True, True], repr(rows))
 
 
@@ -1263,18 +1283,21 @@ def _part_queue_apply_backend():
     from ark_relay.core.config import SERVER_TZ
     from ark_relay.core.statestore import StateStore
 
+    from ark_relay.core import mastercfg
+
     def automas_dir():
         d = tmpdir()
-        (d / "config").mkdir()
-        (d / "config" / "QueueConfig.json").write_text(json.dumps({
-            "instances": [{"uid": "q1"}, {"uid": "q2"}],
-            "q1": {"Info": {"Name": "早班", "TimeEnabled": True}},
-            "q2": {"Info": {"Name": "晚班", "TimeEnabled": True}},
-        }, ensure_ascii=False), encoding="utf-8")
+        write_mas_yaml(
+            d,
+            queues=[
+                mas_queue("q1", {"Name": "早班", "TimeEnabled": True}),
+                mas_queue("q2", {"Name": "晚班", "TimeEnabled": True}),
+            ],
+        )
         return d
 
     def file_enabled(d, qid):
-        return json.loads((d / "config" / "QueueConfig.json").read_text(encoding="utf-8"))[qid]["Info"]["TimeEnabled"]
+        return mastercfg.read(d / "config" / "queues.yaml")["data"][qid]["Info"]["TimeEnabled"]
 
     class Backend:
         """Fake AUTO-MAS backend. `sticks=False` accepts updates but never applies them."""
@@ -1400,19 +1423,17 @@ def _part_queue_apply_runnow():
     from ark_relay.features import queues
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
+    from ark_relay.core import mastercfg
+
     # ---- queues.apply：真跑一遍，改完读回 ----
     tmp = tmpdir()
-    (tmp / "config").mkdir()
-    (tmp / "config" / "QueueConfig.json").write_text(json.dumps({
-        "instances": [{"uid": "q1"}],
-        "q1": {"Info": {"Name": "早班", "TimeEnabled": True},
-               "SubConfigsInfo": {"TimeSet": {"t1": {"Info": {"Enabled": True, "Time": "09:00"}}},
-                                  "QueueItem": {"i1": {"Info": {"ScriptId": "s1"}}}}},
-    }, ensure_ascii=False), encoding="utf-8")
-    (tmp / "config" / "ScriptConfig.json").write_text(json.dumps({
-        "instances": [{"uid": "s1"}],
-        "s1": {"Info": {"Name": "MAA", "Path": "D:\\ark\\maa"}, "SubConfigsInfo": {"UserData": {}}},
-    }), encoding="utf-8")
+    write_mas_yaml(
+        tmp,
+        queues=[mas_queue("q1", {"Name": "早班", "TimeEnabled": True},
+                          times=[("t1", {"Enabled": True, "Time": "09:00"})],
+                          items=[("i1", {"ScriptId": "s1"})])],
+        scripts=[mas_script("s1", "MaaConfig", {"Info": {"Name": "MAA", "Path": "D:\\ark\\maa"}})],
+    )
 
     try:
         ok, msg = queues.apply(tmp, "早班", enabled=False)
@@ -1421,8 +1442,8 @@ def _part_queue_apply_runnow():
     else:
         if not ok:
             fails.append(f"queues.apply 应成功：{msg}")
-        got = json.loads((tmp / "config" / "QueueConfig.json").read_text(encoding="utf-8"))
-        if got["q1"]["Info"]["TimeEnabled"] is not False:
+        got = mastercfg.read(tmp / "config" / "queues.yaml")
+        if got["data"]["q1"]["Info"]["TimeEnabled"] is not False:
             fails.append("queues.apply 没把定时关掉")
         # 旧名字要能认（names.canonical 的用武之地）
         ok2, msg2 = queues.apply(tmp, "新队列", enabled=True)
@@ -1480,7 +1501,7 @@ def _part_queue_names():
     ok, msg = commands._skip_today("Evening-MAA")
     marks = {k: v for k, v in StateStore(STATE).section("queues").items() if k.startswith("skip_day:")}
     check("成功", ok, True)
-    check("标记内容", list(marks.values()), ["晚班"])
+    check("标记内容", list(marks.values()), [["晚班"]])
     check("提示用现名", "「晚班」" in msg, True)
 
     print("[默认队列是早班]")
@@ -1488,7 +1509,7 @@ def _part_queue_names():
     for k in marks:
         StateStore(STATE).pop("queues", k)
     ok, msg = commands.apply_command({"action": "skip_today"})
-    check("默认早班", any(v == "早班" for k, v in StateStore(STATE).section("queues").items()
+    check("默认早班", any((v == ["早班"] or v == "早班") for k, v in StateStore(STATE).section("queues").items()
                         if k.startswith("skip_day:")), True)
 
 
@@ -1503,7 +1524,8 @@ def _part_queue_rows_times():
 
     from ark_relay.core import plan
 
-    REAL = fx_dir(Path(__file__), "fixtures") / "automas-config-2026-10-11"
+    from ark_relay.core import mastercfg
+    REAL = copy_automas_yaml(fx_dir(Path(__file__), "fixtures") / "automas-config-2026-10-11")
 
     print("[real 10-11 config]")
     rows = plan.queue_rows(REAL)
@@ -1513,13 +1535,13 @@ def _part_queue_rows_times():
 
     print("[a queue skipped today: timer off, times kept]")
     root = tmpdir()
-    shutil.copytree(REAL, root / "a")
-    qf = root / "a" / "config" / "QueueConfig.json"
-    d = json.loads(qf.read_text(encoding="utf-8"))
-    uid = d["instances"][0]["uid"]
-    d[uid]["Info"]["TimeEnabled"] = False
-    qf.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
-    off = plan.queue_rows(root / "a")
+    am = copy_automas_yaml(REAL, root / "a")
+    qf = am / "config" / "queues.yaml"
+    d = mastercfg.read(qf)
+    uid = d["order"][0]["uid"]
+    d["data"][uid]["Info"]["TimeEnabled"] = False
+    qf.write_text(dump_yaml(d), encoding="utf-8")
+    off = plan.queue_rows(am)
     require("定时 off but 时刻 still there", off[0]["定时"] is False and off[0].get("时刻") == rows[0].get("时刻"), repr(off[0]))
 
 
@@ -1968,8 +1990,7 @@ and the daily report's 「明日安排」 listed skipped items).
 
     FX = fx_dir(Path(__file__), "fixtures") / "automas-config-2026-10-11"
     TMP = tmpdir()
-    AUTOMAS = TMP / "AUTO-MAS"
-    shutil.copytree(FX / "config", AUTOMAS / "config")
+    AUTOMAS = copy_automas_yaml(FX, TMP / "AUTO-MAS")
     STATE = TMP / "state"; STATE.mkdir()
     HIST = TMP / "history"; HIST.mkdir()
     os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS),
@@ -1991,7 +2012,7 @@ and the daily report's 「明日安排」 listed skipped items).
     # fetches on Windows until the 180 s limit).
     plan.maintenance_lines = lambda day: []
 
-    QC = AUTOMAS / "config" / "QueueConfig.json"
+    QC = AUTOMAS / "config" / "queues.yaml"
     PRISTINE = QC.read_text(encoding="utf-8")
     MORNING = "cc32e55a-55d0-408d-980d-642e66d111ae"       # 早班 09:00: MAA, OK-WW, MaaEnd
     EVENING = "6f09a385-b0ae-4ff6-9890-50339bdaddeb"       # 晚班 21:30: MAA
@@ -2004,8 +2025,8 @@ and the daily report's 「明日安排」 listed skipped items).
     edit = _doc_editor(PRISTINE, QC)
 
     def timeset(doc, queue):
-        ts = doc[queue]["SubConfigsInfo"]["TimeSet"]
-        return ts[ts["instances"][0]["uid"]]["Info"]
+        ts = doc["data"][queue]["TimeSet"]
+        return ts["data"][ts["order"][0]["uid"]]["Info"]
 
     def without(day):
         return [d for d in ALL if d != day]
@@ -2014,7 +2035,7 @@ and the daily report's 「明日安排」 listed skipped items).
         timeset(d, MORNING).update(Days=without("Monday"))
 
     def maaend_off_tuesday(d):
-        d[MORNING]["SubConfigsInfo"]["QueueItem"][MAAEND_ITEM]["Schedule"].update(Days=without("Tuesday"))
+        d["data"][MORNING]["QueueItem"]["data"][MAAEND_ITEM]["Schedule"].update(Days=without("Tuesday"))
 
     def dues_today(now):
         return {q["name"]: [x.strftime("%H:%M") for x in q["dues"]] for q in gameupdate._queues_today(AUTOMAS, now)}
@@ -2143,12 +2164,12 @@ def _part_shift_clock_after_retry():
 
     print("[runwatch.overrun_moments: the overrun deadline]")
     auto = TMP / "automas"
-    (auto / "config").mkdir(parents=True)
-    doc = {"instances": [{"uid": "q1", "type": "QueueConfig"}],
-           "q1": {"Info": {"Name": "早班", "TimeEnabled": True},
-                  "SubConfigsInfo": {"TimeSet": {"0": {"Info": {"Enabled": True, "Time": "09:00"}}},
-                                     "QueueItem": {"0": {"Info": {"ScriptId": "s0"}}}}}}
-    (auto / "config" / "QueueConfig.json").write_text(json.dumps(doc), encoding="utf-8")
+    write_mas_yaml(
+        auto,
+        queues=[mas_queue("q1", {"Name": "早班", "TimeEnabled": True},
+                          times=[("0", {"Enabled": True, "Time": "09:00"})],
+                          items=[("0", {"ScriptId": "s0"})])],
+    )
     with mock.patch.object(runwatch, "planned_minutes", lambda *a: (LIMIT, 7)):
         for label, marks, want in (("no retry: 09:00 + 87 + 30", {}, t(10, 57)),
                                    ("MAA retried at 09:48: 09:48 + 87 + 30", {DAY: ["超时|MAA|09:48:12"]}, t(11, 45, 12))):
@@ -2358,8 +2379,10 @@ check for, judged once after every finished morning / evening shift.
             check("crash is a relay fault: ERROR with its traceback (errwatch pushes it), saying the shift was not checked",
                   [(r.levelno, r.getMessage(), bool(r.exc_info)) for r in rec.records],
                   [(logging.ERROR, texts.shiftcheck_broken("晚班"), True)])
-            check("crashed shift not retried on every tick", shiftcheck.maybe_run(eng, due3 + timedelta(hours=1, minutes=1)),
-                  None)
+            # Wave-2: crashed shift is NOT marked done, so next tick retries and succeeds once healthy.
+            retried = shiftcheck.maybe_run(eng, due3 + timedelta(hours=1, minutes=1))
+            check("crashed shift retries on next tick and completes", bool(retried) and len(retried) == 4, True)
+            check("once completed, not run again", shiftcheck.maybe_run(eng, due3 + timedelta(hours=1, minutes=2)), None)
         finally:
             shutdown._shift_queues = real_queues
 
@@ -2426,25 +2449,19 @@ whether the relay wakes up at all.
     (AUTOMAS / "config").mkdir(parents=True)
 
     def write_queues(times_by_name):
-        """A QueueConfig.json shaped the way AUTO-MAS writes it."""
-        doc = {"instances": []}
-        for i, (name, times) in enumerate(times_by_name.items()):
-            uid = f"q{i}"
-            doc["instances"].append({"uid": uid})
-            doc[uid] = {
-                "Info": {"Name": name, "TimeEnabled": True},
-                "SubConfigsInfo": {
-                    "TimeSet": {str(n): {"Info": {"Enabled": True, "Time": t}}
-                                for n, t in enumerate(times)},
-                    "QueueItem": {"0": {"Info": {"ScriptId": "s0"}}},
-                },
-            }
-        (AUTOMAS / "config" / "QueueConfig.json").write_text(
-            json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+        """A queues.yaml shaped the way AUTO-MAS v5.10 writes it."""
+        write_mas_yaml(
+            AUTOMAS,
+            queues=[
+                mas_queue(f"q{i}", {"Name": name, "TimeEnabled": True},
+                          times=[(str(n), {"Enabled": True, "Time": t}) for n, t in enumerate(times)],
+                          items=[("0", {"ScriptId": "s0"})])
+                for i, (name, times) in enumerate(times_by_name.items())
+            ],
+            scripts=[],
+        )
 
     write_queues({"早班": ["09:00"], "晚班": ["21:30"]})
-    (AUTOMAS / "config" / "ScriptConfig.json").write_text(
-        json.dumps({"instances": []}), encoding="utf-8")
 
     os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_AUTOMAS_DIR=str(AUTOMAS),
                       ARK_STATE_DIR=str(TMP / "state"),
@@ -2537,10 +2554,7 @@ whether the relay wakes up at all.
     write_queues({"早班": ["09:00"], "晚班": ["21:30"]})
 
     print("\n[队列时间写坏了不许把整个循环带走]")
-    doc = json.loads((AUTOMAS / "config" / "QueueConfig.json").read_text(encoding="utf-8"))
-    doc["q0"]["SubConfigsInfo"]["TimeSet"]["0"]["Info"]["Time"] = "坏掉的时刻"
-    (AUTOMAS / "config" / "QueueConfig.json").write_text(json.dumps(doc, ensure_ascii=False),
-                                                         encoding="utf-8")
+    write_queues({"早班": ["坏掉的时刻"], "晚班": ["21:30"]})
     e6 = build()
     raised = ""
     try:
@@ -2739,7 +2753,7 @@ def _part_dispatch_guard_silent():
 
     REFUSED = urllib.error.URLError(ConnectionRefusedError(61, "refused"))
     SNAP_EMPTY = json.dumps({"tasks": []}).encode()
-    SNAP_MAA = json.dumps({"tasks": [{"taskId": "t1", "task_info": [{"name": "MAA"}]}]}).encode()
+    SNAP_MAA = json.dumps({"tasks": [{"taskId": "t1", "task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "MAA"}}}}}}]}).encode()
 
     def snapshots(*answers):
         """urlopen answering the runtime-snapshot with each item in turn (the last one repeats);
@@ -2781,9 +2795,20 @@ def _part_dispatch_guard_silent():
         g._kill_by_name = lambda exe: kills.append(("name", exe))
         g._kill_pids = lambda pids: kills.extend(("pid", p) for p in pids)
         g.okww_pids = lambda: []
-        g.time.sleep = lambda s: None
-        ok, out = quiet(g.stop_all)
+        real = (g.time.sleep, g._target_pids, g._wait_gone)
+        g.time.sleep = lambda s: sleeps.append(s)
+        g._target_pids = lambda **k: [4242]
+        g._wait_gone = lambda pids, timeout: waits.append((tuple(pids), timeout)) or True
+        sleeps.clear()
+        waits.clear()
+        try:
+            ok, out = quiet(g.stop_all)
+        finally:
+            g.time.sleep, g._target_pids, g._wait_gone = real
         return ok, out, kills
+
+    sleeps: list = []
+    waits: list = []
 
     print("[stop with AUTO-MAS unreachable and MAA still up: no taskkill]")
     ok, out, kills = stop_with(snapshots(REFUSED), [(["MAA"], [])])
@@ -2801,6 +2826,28 @@ def _part_dispatch_guard_silent():
     ok, out, kills = stop_with(snapshots(SNAP_EMPTY), [([], ["Endfield"]), ([], [])])
     check("taskkill was run", len(kills) > 0, True)
     check("stop_all reports clean after taskkill", ok, True)
+    check("no fixed sleep: it waits on the processes, capped 12 s after the API stop and 8 s after the kill",
+          (sleeps, waits), ([], [((4242,), g.STOP_WAIT_API_S), ((4242,), g.STOP_WAIT_S)]))
+
+    print("[_wait_gone ends the moment the process exits, and gives up at the cap]")
+    import subprocess as _sp
+    import time as _t
+    short = _sp.Popen([sys.executable, "-c", "import time; time.sleep(0.3)"])
+    t0 = _t.monotonic()
+    gone = g._wait_gone([short.pid], 10)
+    took = _t.monotonic() - t0
+    check("a process that exits in 0.3 s: True well before the 10 s cap", (gone, took < 5), (True, True))
+    long = _sp.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        t0 = _t.monotonic()
+        gone = g._wait_gone([long.pid], 0.5)
+        took = _t.monotonic() - t0
+        check("a process still running at the cap: False after ~0.5 s", (gone, 0.4 < took < 5), (False, True))
+    finally:
+        long.kill()
+        long.wait()
+    check("no pids (or an unreadable process table): nothing to wait for", (g._wait_gone([], 5), g._wait_gone(None, 5)),
+          (True, True))
 
     print("[AUTO-MAS unreachable but nothing running: clean]")
     ok, out, kills = stop_with(snapshots(REFUSED), [([], [])])
@@ -2961,6 +3008,50 @@ def _part_dispatch_guard_test_debug():
     check("nothing dispatched", dispatched, [])
     check("the window file is left as it was", Path(g.TEST_WINDOWS).read_text(encoding="utf-8"), "{not json")
 
+    print("\n[a test dispatch AUTO-MAS refuses -> the window and the debug mode this call opened are taken back]")
+    state = setup()
+    saved_post = g.post
+    g.post = lambda path, body=None: {"HTTP": 500, "msg": "boom"}
+    try:
+        rc, out = run(g.start, "OK-WW", test=True)
+    finally:
+        g.post = saved_post
+    check("refused: exit 4, says it takes them back", (rc, "撤掉这次开的测试窗口和调试模式" in out), (4, True))
+    check("refused: window closed, debug mode off again",
+          (windows()[-1]["until"] is not None, modes.debug_active(state)), (True, False))
+    print("[... but a window that was already open is left open]")
+    state = setup()
+    run(g.start, "OK-WW", test=True)
+    g.post = lambda path, body=None: {"status": "failed", "message": "busy"}
+    try:
+        rc, out = run(g.start, "OK-WW", test=True)
+    finally:
+        g.post = saved_post
+    check("refused inside an open window: exit 4, the window stays open, debug stays on",
+          (rc, windows()[-1]["until"], modes.debug_active(state)), (4, None, True))
+    run(g.test_off)
+
+    print("\n[AUTO-MAS answers the script list with an HTTP error -> a refusal in words, not a KeyError]")
+    import importlib.util as _ilu
+    _spec = _ilu.spec_from_file_location("dispatch_guard_fresh", ROOT / "scripts" / "windows" / "dispatch_guard.py")
+    fresh = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(fresh)      # its own copy: the stubs above stay on g
+    fresh.running = lambda: ([], [])
+    fresh.post = lambda path, body=None: {"HTTP": 502, "msg": "Bad Gateway"}
+    rc, out = run(fresh.start, "OK-WW")
+    check("start: exit 4, says the list could not be read", (rc, "问不到 AUTO-MAS 的脚本表" in out), (4, True))
+    rc, out = run(fresh.start_queue, "早班")
+    check("start_queue: exit 4, says the list could not be read", (rc, "问不到 AUTO-MAS 的队列表" in out), (4, True))
+
+    print("\n[a game left open is not idle: status() counts it, so a dispatch is refused]")
+    fresh.running = lambda: ([], ["Endfield"])
+    fresh._status_details = lambda *a, **k: None
+    rc, out = run(fresh.start, "OK-WW")
+    check("refused with the game named", (rc, "Endfield" in out and "拒绝派发" in out), (2, True))
+    rc, out = run(fresh.start_queue, "早班")
+    check("start_queue refused too", (rc, "Endfield" in out), (2, True))
+    check("Wuthering Waves.exe (the launcher) is a game too", "Wuthering Waves.exe" in fresh.GAME_EXES, True)
+
     print("\n[a normal (non-test) dispatch does not touch debug mode]")
     state = setup()
     g._modes = lambda: modes
@@ -3036,13 +3127,16 @@ def _part_runwatch_main():
     (AUTOMAS / "config").mkdir(parents=True)
     (AUTOMAS / "debug").mkdir()
     MORNING_UID, EVENING_UID = "cc32e55a-55d0-408d-980d-642e66d111ae", "6f09a385-b0ae-4ff6-9890-50339bdaddeb"
-    doc = {"instances": [{"uid": MORNING_UID, "type": "QueueConfig"}, {"uid": EVENING_UID, "type": "QueueConfig"}]}
-    for uid, name, t in ((MORNING_UID, "早班", "09:00"), (EVENING_UID, "晚班", "21:30")):
-        doc[uid] = {"Info": {"Name": name, "TimeEnabled": True},
-                    "SubConfigsInfo": {"TimeSet": {"0": {"Info": {"Enabled": True, "Time": t}}},
-                                       "QueueItem": {"0": {"Info": {"ScriptId": "s0"}}}}}
-    (AUTOMAS / "config" / "QueueConfig.json").write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
-    (AUTOMAS / "config" / "ScriptConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
+    write_mas_yaml(
+        AUTOMAS,
+        queues=[
+            mas_queue(uid, {"Name": name, "TimeEnabled": True},
+                      times=[("0", {"Enabled": True, "Time": t})],
+                      items=[("0", {"ScriptId": "s0"})])
+            for uid, name, t in ((MORNING_UID, "早班", "09:00"), (EVENING_UID, "晚班", "21:30"))
+        ],
+        scripts=[],
+    )
     HIST = TMP / "history"
     HIST.mkdir()
     os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS),
@@ -3209,8 +3303,7 @@ def _part_runwatch_main():
 
     def snap(okww, maaend, queue=MORNING_UID):
         return {"tasks": [{"taskId": "8f47a684", "mode": "AutoProxy", "queueId": queue, "log": "正在启动游戏...",
-                           "task_info": [{"name": "MAA", "status": "完成"}, {"name": "OK-WW", "status": okww},
-                                         {"name": "MaaEnd", "status": maaend}]}]}
+                           "task": {"scripts": {"order": [{"uid": "s0"}, {"uid": "s1"}, {"uid": "s2"}], "data": {"s0": {"info": {"name": "MAA", "status": "完成"}}, "s1": {"info": {"name": "OK-WW", "status": okww}}, "s2": {"info": {"name": "MaaEnd", "status": maaend}}}}}}]}
 
     print("\n[planned end = longest finish of the last 7 days, from the ledger]")
     e5 = build()
@@ -3327,6 +3420,7 @@ def _part_runwatch_main():
         el = late_engine()
         run_watch(el, datetime(2026, 10, 2, 0, 52, 28, tzinfo=SERVER_TZ))
         check("00:52:28, 7 s into the late run: no alarm", alarms(el), [])
+        el = late_engine()
         run_watch(el, datetime(2026, 10, 2, 1, 41, tzinfo=SERVER_TZ))
         check("01:41, before 00:52:21 + 19 + 30: no alarm", alarms(el), [])
         run_watch(el, datetime(2026, 10, 2, 1, 42, tzinfo=SERVER_TZ))
@@ -3384,13 +3478,13 @@ def _part_runwatch_main():
     from ark_relay.features import runwatch as _rw
 
     odd = TMP / "odd-automas"
-    (odd / "config").mkdir(parents=True)
-    odd_doc = {"instances": [{"uid": "q1", "type": "QueueConfig"}]}
-    odd_doc["q1"] = {"Info": {"Name": "早班", "TimeEnabled": True},
-                     "SubConfigsInfo": {"TimeSet": {"0": {"Info": {"Enabled": True, "Time": "09:00:00"}},
-                                                    "1": {"Info": {"Enabled": True, "Time": "nine"}}},
-                                        "QueueItem": {"0": {"Info": {"ScriptId": "s0"}}}}}
-    (odd / "config" / "QueueConfig.json").write_text(json.dumps(odd_doc), encoding="utf-8")
+    write_mas_yaml(
+        odd,
+        queues=[mas_queue("q1", {"Name": "早班", "TimeEnabled": True},
+                          times=[("0", {"Enabled": True, "Time": "09:00:00"}),
+                                 ("1", {"Enabled": True, "Time": "nine"})],
+                          items=[("0", {"ScriptId": "s0"})])],
+    )
     warned = []
     wh = type("W", (logging.Handler,), {"emit": lambda self, r: warned.append(r.getMessage())})(level=logging.WARNING)
     _plan.log.addHandler(wh)
@@ -3437,14 +3531,14 @@ def _part_runwatch_chain_retry():
 
 
 def _part_run_limit():
-    """Endfield's failure retry limit in AUTO-MAS kept at 1 (run_limit.py)."""
-    from datetime import datetime
+    """Endfield's failure retry limit in AUTO-MAS checked once per boot, kept at 1 (the user's
+    11-05 decision; queues.step via Engine._run_limit_guard)."""
+    import logging as _logging
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from ark_relay.core import texts
-    from ark_relay.core.config import SERVER_TZ
+    from ark_relay.core import engine as engine_mod, texts
     from ark_relay.core.notify import route_of
-    from ark_relay.features import commands
+    from ark_relay.features import commands, errwatch
     from ark_relay.features import queues as R
 
     Notifier = _Notes
@@ -3453,13 +3547,17 @@ def _part_run_limit():
         def __init__(self):
             self.notifier = Notifier()
 
-    state = {"limit": 1, "up": True, "refuse": "", "writes": 0}
+    state = {"limit": 1, "up": True, "refuse": "", "writes": 0, "reads": 0, "dupe": False, "nokey": False}
 
     def fake_backend():
+        state["reads"] += 1
         if not state["up"]:
             return None, ""
-        return {"data": {"sid-end": {"Info": {"Name": "MaaEnd"}, "Run": {"RunTimesLimit": state["limit"]}},
-                         "sid-ark": {"Info": {"Name": "MAA"}, "Run": {"RunTimesLimit": 3}}}}, ""
+        end = {"Info": {"Name": "MaaEnd"}, "Run": {} if state["nokey"] else {"RunTimesLimit": state["limit"]}}
+        data = {"sid-end": end, "sid-ark": {"Info": {"Name": "MAA"}, "Run": {"RunTimesLimit": 3}}}
+        if state["dupe"]:
+            data["sid-end2"] = {"Info": {"Name": "maaend"}, "Run": {"RunTimesLimit": 3}}
+        return {"data": data}, ""
 
     def fake_write(reply, script, path, value):
         state["writes"] += 1
@@ -3469,84 +3567,106 @@ def _part_run_limit():
         state["limit"] = value
         return True, "失败重试上限 3 → 1（调度程序已确认）"
 
+    class Lines(_logging.Handler):
+        def __init__(self):
+            super().__init__()
+            self.recs = []
+
+        def emit(self, record):
+            self.recs.append(record)
+
+    LINES = Lines()
+    _logging.getLogger(R.__name__).addHandler(LINES)
+    _logging.getLogger(R.__name__).setLevel(_logging.DEBUG)
+
     commands._backend_scripts = fake_backend
     commands._script_item_via_api = fake_write
-    DAY = datetime(2026, 11, 6, 9, 0, tzinfo=SERVER_TZ)
-    NEXT_DAY = datetime(2026, 11, 7, 9, 0, tzinfo=SERVER_TZ)
+    check("目标：终末地 Run.RunTimesLimit = 1", (R.SCRIPT, R.PATH, R.LIMIT), ("MaaEnd", "Run.RunTimesLimit", 1))
+    check("不再有日期门、不再攒 3 次才报", [hasattr(R, n) for n in ("SINCE", "ALARM_AFTER", "WANT")], [False] * 3)
 
-    print("[是 1：不写、不通知]")
+    print("[是 1：不写、不通知，这次开机就算核过了]")
     e = Eng()
-    R.step(e, DAY)
+    check("核过", R.step(e), True)
     check("没写", state["writes"], 0)
     check("没通知", e.notifier.sent, [])
 
-    print("\n[被改回 3：改回 1，Server酱说一句，同一天只说一次]")
+    print("\n[被改回 3：改回 1，只记技术日志，不推送]")
     state["limit"] = 3
-    R.step(e, DAY)
+    LINES.recs.clear()
+    check("核过", R.step(e), True)
     check("改回 1", (state["writes"], state["limit"]), (1, 1))
-    check("说了一句，不进群", [(t, a) for t, _, a in e.notifier.sent], [(texts.RUN_LIMIT_RESET, False)])
-    check("这句走 Server酱", route_of(texts.RUN_LIMIT_RESET), "info")
-    check("说清楚是几改回几", "变成了 3" in e.notifier.sent[0][1] and "改回 1" in e.notifier.sent[0][1], True)
-    state["limit"] = 3
-    R.step(e, DAY)
-    check("同一天又被改回：照改", (state["writes"], state["limit"]), (2, 1))
-    check("同一天不再说第二遍", len(e.notifier.sent), 1)
-    state["limit"] = 3
-    R.step(e, NEXT_DAY)
-    check("第二天又被改回：再说一句", len(e.notifier.sent), 2)
+    check("没推送", e.notifier.sent, [])
+    check("技术日志记了一行 INFO", [(r.levelname, "改回 1" in r.getMessage()) for r in LINES.recs], [("INFO", True)])
 
-    print("\n[调度程序在跑、不收改动：不算失败，下一轮改]")
+    print("\n[调度程序在跑、不收改动：不算失败、不报警，下一轮再核]")
     e = Eng()
     state.update(limit=3, refuse="正在运行，无法更新配置项", writes=0)
-    for _ in range(R.ALARM_AFTER + 1):
-        R.step(e, DAY)
-    check("每一轮都试了", state["writes"], R.ALARM_AFTER + 1)
+    check("这次没核完", R.step(e), False)
     check("在跑时改不了：不报警", e.notifier.sent, [])
     state["refuse"] = ""
-    R.step(e, DAY)
-    check("跑完那一轮改回去了", state["limit"], 1)
-    check("改回来了说一句", [t for t, _, _ in e.notifier.sent], [texts.RUN_LIMIT_RESET])
+    check("跑完那一轮核完", R.step(e), True)
+    check("改回去了", state["limit"], 1)
+    check("还是没推送", e.notifier.sent, [])
 
-    print("\n[别的原因连着改不回来：进群一次]")
+    print("\n[别的原因改不回来：第一次就进群报警，这次开机不再重试]")
     e = Eng()
     state.update(limit=3, refuse="写入失败: 连接被拒绝", writes=0)
-    for _ in range(R.ALARM_AFTER):
-        R.step(e, DAY)
-    check("第 3 次进群报警一次", [(t, a) for t, _, a in e.notifier.sent], [(texts.RUN_LIMIT_STUCK, True)])
+    LINES.recs.clear()
+    check("核完（已报）", R.step(e), True)
+    check("第一次就进群", [(t, a) for t, _, a in e.notifier.sent], [(texts.RUN_LIMIT_STUCK, True)])
     check("报警进群", route_of(texts.RUN_LIMIT_STUCK, alert=True), "group")
     check("报警里有调度程序的原话", "连接被拒绝" in e.notifier.sent[0][1], True)
-    R.step(e, DAY)
-    check("第 4 次不再重复报", len(e.notifier.sent), 1)
+    check("日志是 WARNING、标了已推群", [(r.levelname, getattr(r, errwatch.PUSHED, False)) for r in LINES.recs],
+          [("WARNING", True)])
 
-    print("\n[读不到调度程序、或者回放 11-05 以前的日子：什么都不做]")
+    print("\n[报警没送到：日志行交给 errwatch 补推]")
     e = Eng()
-    state.update(limit=3, up=False, refuse="", writes=0)
-    R.step(e, DAY)
+    e.notifier.send = lambda title, body, **_k: (e.notifier.sent.append((title, body, True)) or ["群机器人没回"])
+    LINES.recs.clear()
+    R.step(e)
+    check("errwatch 拿到这条报警的标题和正文", [getattr(r, errwatch.ALARM, (None,))[0] for r in LINES.recs],
+          [texts.RUN_LIMIT_STUCK])
+    state["refuse"] = ""
+
+    print("\n[读不到调度程序：什么都不做，下一轮再核]")
+    e = Eng()
+    state.update(limit=3, up=False, writes=0)
+    check("这次没核完", R.step(e), False)
     check("调度程序没开：没写", state["writes"], 0)
-    state["up"] = True
-    R.step(e, datetime(2026, 10, 13, 8, 55, tzinfo=SERVER_TZ))
-    check("11-05 以前的日子：没写", state["writes"], 0)
     check("什么都没说", e.notifier.sent, [])
+    state["up"] = True
+
+    print("\n[读不出这一项 / 有两个同名脚本：进群报一次，不乱改]")
+    for key, why in (("nokey", "没有「失败重试上限」"), ("dupe", "有 2 个")):
+        e = Eng()
+        state.update(limit=3, writes=0, **{key: True})
+        check(f"{key}：核完（已报）", R.step(e), True)
+        check(f"{key}：没写", state["writes"], 0)
+        check(f"{key}：进群一次、说清原因", [(t, a, why in b) for t, b, a in e.notifier.sent],
+              [(texts.RUN_LIMIT_STUCK, True, True)])
+        state[key] = False
+
+    print("\n[引擎：一次开机只核一次，不再每一轮都去问调度程序]")
+    eng = engine_mod.Engine.__new__(engine_mod.Engine)
+    eng.notifier = Notifier()
+    state.update(limit=1, reads=0)
+    for _ in range(5):
+        eng._run_limit_guard()
+    check("五轮只问了一次", state["reads"], 1)
+    eng2 = engine_mod.Engine.__new__(engine_mod.Engine)
+    eng2.notifier = Notifier()
+    state.update(limit=3, refuse="正在运行，无法更新配置项", reads=0)
+    eng2._run_limit_guard()
+    eng2._run_limit_guard()
+    state["refuse"] = ""
+    eng2._run_limit_guard()
+    eng2._run_limit_guard()
+    check("在跑时每轮再核，改回后不再问", state["reads"], 3)
+    _logging.getLogger(R.__name__).removeHandler(LINES)
 
     print("\n[文案]")
-    for s in (texts.run_limit_reset_body("终末地", 3, 1), texts.run_limit_stuck_body("终末地", 3, 1, "x")):
-        check("没有英文变量名", "RunTimesLimit" in s, False)
-
-    print("\n[audit 11-08 B-07: an alarm whose send failed is sent again on the next failed tick]")
-    e = Eng()
-    _down = {"n": 0}
-
-    def _send_fails_once(title, body, *, alert=False, daily=False):
-        _down["n"] += 1
-        e.notifier.sent.append((title, body, alert))
-        return ["群机器人没回"] if _down["n"] == 1 else []
-
-    e.notifier.send = _send_fails_once
-    state.update(limit=3, refuse="写入失败: 连接被拒绝", writes=0)
-    for _ in range(R.ALARM_AFTER + 2):
-        R.step(e, DAY)
-    check("the 3rd tick's send failed, the 4th sent it, the 5th is quiet",
-          [t for t, _, _ in e.notifier.sent], [texts.RUN_LIMIT_STUCK, texts.RUN_LIMIT_STUCK])
+    check("没有英文变量名", "RunTimesLimit" in texts.run_limit_stuck_body("终末地", 3, 1, "x"), False)
+    check("不再说「连着 3 次」", "3 次" in texts.run_limit_stuck_body("终末地", 3, 1, "x"), False)
 
 
 def _part_run_probe():
@@ -3743,17 +3863,14 @@ when the machine simply was not awake for it.
     STATE = TMP / "state"; STATE.mkdir()
     HIST = TMP / "history"; HIST.mkdir()
 
-    (AUTOMAS / "config" / "QueueConfig.json").write_text(json.dumps({
-        "instances": [{"uid": "q1"}],
-        "q1": {"Info": {"Name": "Evening-MAA", "TimeEnabled": True},
-               "SubConfigsInfo": {
-                   "TimeSet": {"t1": {"Info": {"Enabled": True, "Time": "21:30"}}},
-                   "QueueItem": {"i1": {"Info": {"ScriptId": "s1"}}}}}}), encoding="utf-8")
-    (AUTOMAS / "config" / "ScriptConfig.json").write_text(json.dumps({
-        "instances": [{"uid": "s1"}],
-        "s1": {"Info": {"Name": "arknights", "Path": "D:\\MAA-v5.1.0-win-x64"},
-               "SubConfigsInfo": {"UserData": {"u1": {"Info": {"Name": "arknights"}}}}}}),
-        encoding="utf-8")
+    write_mas_yaml(
+        AUTOMAS,
+        queues=[mas_queue("q1", {"Name": "Evening-MAA", "TimeEnabled": True},
+                          times=[("t1", {"Enabled": True, "Time": "21:30"})],
+                          items=[("i1", {"ScriptId": "s1"})])],
+        scripts=[mas_script("s1", "MaaConfig", {"Info": {"Name": "arknights", "Path": "D:\\MAA-v5.1.0-win-x64"}},
+                            users=[("u1", {"Info": {"Name": "arknights"}})])],
+    )
 
     os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS),
                       ARK_STATE_DIR=str(STATE), SERVERCHAN_KEY="")
@@ -3955,8 +4072,7 @@ def _part_missed_weekdays():
 
     FX = fx_dir(Path(__file__), "fixtures") / "automas-config-2026-10-11"
     TMP = tmpdir()
-    AUTOMAS = TMP / "AUTO-MAS"
-    shutil.copytree(FX / "config", AUTOMAS / "config")
+    AUTOMAS = copy_automas_yaml(FX, TMP / "AUTO-MAS")
     STATE = TMP / "state"; STATE.mkdir()
     HIST = TMP / "history"; HIST.mkdir()
     os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS),
@@ -3969,7 +4085,7 @@ def _part_missed_weekdays():
     from ark_relay.core.ledger import State
     from ark_relay.core.notify import Notifier
 
-    QC = AUTOMAS / "config" / "QueueConfig.json"
+    QC = AUTOMAS / "config" / "queues.yaml"
     PRISTINE = QC.read_text(encoding="utf-8")
     EVENING = "6f09a385-b0ae-4ff6-9890-50339bdaddeb"       # 晚班 21:30: MAA only
     ALL = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
@@ -3980,14 +4096,14 @@ def _part_missed_weekdays():
     edit = _doc_editor(PRISTINE, QC)
 
     def evening_timeset(doc):
-        ts = doc[EVENING]["SubConfigsInfo"]["TimeSet"]
-        return ts[ts["instances"][0]["uid"]]["Info"]
+        ts = doc["data"][EVENING]["TimeSet"]
+        return ts["data"][ts["order"][0]["uid"]]["Info"]
 
     def skip_evening_items(day):
         def fn(doc):
-            items = doc[EVENING]["SubConfigsInfo"]["QueueItem"]
-            for inst in items["instances"]:
-                items[inst["uid"]].setdefault("Schedule", {})["Days"] = [d for d in ALL if d != day]
+            items = doc["data"][EVENING]["QueueItem"]
+            for inst in items["order"]:
+                items["data"][inst["uid"]].setdefault("Schedule", {})["Days"] = [d for d in ALL if d != day]
         return fn
 
     sent: list[str] = []
@@ -4064,12 +4180,11 @@ def _part_debug_window():
         check("cycles=2 跨到晚班开机前",
               modes.debug_until(tmp), "2026-08-23 21:10")
 
-        # Legacy bare-date files on disk must keep meaning end-of-day, not "off".
+        # Wave-2: bare date (non YYYY-MM-DD HH:MM) is unparseable and fails closed (True),
+        # so the machine is never accidentally powered off on a malformed debug_until value.
         StateStore(tmp).set("modes", "debug_until", "2026-08-22")
-        check("旧格式当天 23:59 仍生效",
-              modes.debug_active(tmp, at("2026-08-22 23:59")), True)
-        check("旧格式次日 00:01 失效",
-              modes.debug_active(tmp, at("2026-08-23 00:01")), False)
+        check("非标准日期格式保守按生效处理（fail-closed）",
+              modes.debug_active(tmp, at("2026-08-23 00:01")), True)
 
         # Garbage fails towards ON: the wrong failure powers off a box in use.
         StateStore(tmp).set("modes", "debug_until", "???")
@@ -4283,6 +4398,21 @@ def _part_dispatch_guard_status_details():
         check("返回空闲列表", res, [])
         check("首行完整", "脚本在跑: 无 ｜游戏在跑: 无" in out3)
         check("显示 AUTO-MAS 连不上", "AUTO-MAS 在跑: 连不上" in out3)
+
+        # Case 6: a block that fails says so, instead of vanishing from the output
+        def boom(*a, **k):
+            raise OSError("拒绝访问")
+        g.running = lambda: (["MAA"], [])
+        g._proc_start_times = boom
+        g.live_tasks = boom
+        g.RELAY_LOG = str(d)   # a folder: is_file() is False, so it is skipped, not an error
+        buf4 = io.StringIO()
+        with contextlib.redirect_stdout(buf4):
+            g.status(detail=True)
+        out4 = buf4.getvalue()
+        print("[某块查询出错：明确打印出错原因，不静默丢段]")
+        check("进程启动查询出错写明", "进程启动: 查询出错（OSError: 拒绝访问）" in out4)
+        check("AUTO-MAS 查询出错写明", "AUTO-MAS 在跑: 查询出错（OSError: 拒绝访问）" in out4)
     finally:
         g.running, g._proc_start_times, g.live_tasks, g.HISTORY_DIR, g.RELAY_LOG, g.SCRIPT_LOGS = saved
 
@@ -4297,18 +4427,13 @@ def _part_runwatch_queue_task_terminal_ahead():
     (AUTOMAS / "config").mkdir(parents=True)
     (AUTOMAS / "debug").mkdir()
     MORNING_UID = "cc32e55a-55d0-408d-980d-642e66d111ae"
-    doc = {
-        "instances": [{"uid": MORNING_UID, "type": "QueueConfig"}],
-        MORNING_UID: {
-            "Info": {"Name": "早班", "TimeEnabled": True},
-            "SubConfigsInfo": {
-                "TimeSet": {"0": {"Info": {"Enabled": True, "Time": "09:00"}}},
-                "QueueItem": {"0": {"Info": {"ScriptId": "s0"}}},
-            },
-        },
-    }
-    (AUTOMAS / "config" / "QueueConfig.json").write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
-    (AUTOMAS / "config" / "ScriptConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
+    write_mas_yaml(
+        AUTOMAS,
+        queues=[mas_queue(MORNING_UID, {"Name": "早班", "TimeEnabled": True},
+                          times=[("0", {"Enabled": True, "Time": "09:00"})],
+                          items=[("0", {"ScriptId": "s0"})])],
+        scripts=[],
+    )
     (AUTOMAS / "debug" / "app.log").write_text("", encoding="utf-8")
     HIST = TMP / "history"
     HIST.mkdir()
@@ -4341,22 +4466,14 @@ def _part_runwatch_queue_task_terminal_ahead():
         "mode": "AutoProxy",
         "queueId": MORNING_UID,
         "log": "历史终态日志",
-        "task_info": [
-            {"name": "MAA", "status": "完成"},
-            {"name": "OK-WW", "status": "异常"},
-            {"name": "MaaEnd", "status": "完成"},
-        ],
+        "task": {"scripts": {"order": [{"uid": "s0"}, {"uid": "s1"}, {"uid": "s2"}], "data": {"s0": {"info": {"name": "MAA", "status": "完成"}}, "s1": {"info": {"name": "OK-WW", "status": "异常"}}, "s2": {"info": {"name": "MaaEnd", "status": "完成"}}}}},
     }
     live_v58 = {
         "taskId": "live-v58-run",
         "mode": "AutoProxy",
         "queueId": MORNING_UID,
         "log": "当前卡住日志",
-        "task_info": [
-            {"name": "MAA", "status": "完成"},
-            {"name": "OK-WW", "status": "运行"},
-            {"name": "MaaEnd", "status": "等待"},
-        ],
+        "task": {"scripts": {"order": [{"uid": "s0"}, {"uid": "s1"}, {"uid": "s2"}], "data": {"s0": {"info": {"name": "MAA", "status": "完成"}}, "s1": {"info": {"name": "OK-WW", "status": "运行"}}, "s2": {"info": {"name": "MaaEnd", "status": "等待"}}}}},
     }
     old_v59 = {
         "taskId": "old-v59-done",
@@ -4399,8 +4516,8 @@ def _part_runwatch_queue_task_terminal_ahead():
         "taskId": "other-q-run",
         "mode": "AutoProxy",
         "queueId": "someone-else",
-        "task": {"info": {"name": "早班", "status": "running"}},
-        "task_info": [{"name": "MAA", "status": "运行"}],
+        "task": {"info": {"name": "早班", "status": "running"},
+                 "scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "MAA", "status": "运行"}}}}},
     }
 
     print("[_queue_task 跳过排在前面的历史终态，命中同队列/同名当前在跑任务]")
@@ -4565,15 +4682,17 @@ def _part_stagegate_weekdays():
     SAT_0900 = datetime(2026, 10, 10, 9, 0, tzinfo=SERVER_TZ)
     SUN_0900 = datetime(2026, 10, 11, 9, 0, tzinfo=SERVER_TZ)
 
+    from ark_relay.core import mastercfg
+
     def make_world(*, time_days=ALL_DAYS, maa_days=ALL_DAYS, maaend_days=ALL_DAYS):
         am = fx.automas_dir(tmpdir(), beta3=True)
-        qf = am / "config" / "QueueConfig.json"
-        qc = json.loads(qf.read_text(encoding="utf-8"))
+        qf = am / "config" / "queues.yaml"
+        qc = mastercfg.read(qf)
         # Q0 is 早班 (09:00): I0=S-MAA, I1=S-END
-        qc["Q0"]["SubConfigsInfo"]["TimeSet"]["T1"]["Info"]["Days"] = list(time_days)
-        qc["Q0"]["SubConfigsInfo"]["QueueItem"]["I0"]["Schedule"]["Days"] = list(maa_days)
-        qc["Q0"]["SubConfigsInfo"]["QueueItem"]["I1"]["Schedule"]["Days"] = list(maaend_days)
-        qf.write_text(json.dumps(qc, ensure_ascii=False), encoding="utf-8")
+        qc["data"]["Q0"]["TimeSet"]["data"]["T1"]["Info"]["Days"] = list(time_days)
+        qc["data"]["Q0"]["QueueItem"]["data"]["I0"]["Schedule"]["Days"] = list(maa_days)
+        qc["data"]["Q0"]["QueueItem"]["data"]["I1"]["Schedule"]["Days"] = list(maaend_days)
+        qf.write_text(dump_yaml(qc), encoding="utf-8")
         return types.SimpleNamespace(state_dir=tmpdir(), automas_dir=am, maa_dir=fx.maa_dir(tmpdir()))
 
     saved_pull = sg.PULL_FROM_QUEUE

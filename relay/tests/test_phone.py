@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _parts import check, fails, fx_dir, require, run_parts, tmpdir
+from _parts import check, fails, fx_dir, mas_queue, mas_script, require, run_parts, tmpdir, write_mas_yaml
 
 _SHARED = (check, fails, fx_dir, require, tmpdir)
 # relay/ first for every part, as each part used to put it (run_parts restores sys.path after one)
@@ -400,7 +400,7 @@ def _part_phone_cmd_gate():
         boot_stages.ensure_automas = _real_ensure
 
     print("\n[每一个能按的按钮都有中文名字]")
-    missing = [a for a in ("set_stage", "set_medicine", "set_wait_time", "toggle_task",
+    missing = [a for a in ("set_stage", "set_medicine", "set_wait_time",
                            "run_now", "skip_today", "debug_mode", "set_config",
                            "set_master", "weekly_boss", "skip_shutdown",
                            "refresh", "watch", "queue", "sanity_plan")
@@ -473,18 +473,18 @@ def _part_phone_cmd_queue():
     APPLIED.clear()
     fn(order("set_config", "m1", value="1-7"))
     fn(order("skip_today", "m2", queue="晚班", day="2026-10-05"))
-    fn(order("toggle_task", "m3", name="基建", on=True))
+    fn(order("weekly_boss", "m3", name="基建", on=True))
     check("一条也没执行", APPLIED, [])
     check("群 / Server酱 什么都没推", notes.sent, [])
     rq = modes.receipts(d)
     check("每条一张「排队中」回执（D207）", [(r["action"], r["ok"], r.get("queued")) for r in rq],
-          [("set_config", True, True), ("skip_today", True, True), ("toggle_task", True, True)])
+          [("set_config", True, True), ("skip_today", True, True), ("weekly_boss", True, True)])
     check("排队回执的话", {r["text"] for r in rq}, {"排队中，这一趟跑完执行"})
     check("排队回执带发出时间（App 按它对上是哪一次按的）", all("sent" in r for r in rq), True)
     check("每次排队推一次状态，App 马上看到", pushed, ["指令排队"] * 3)
     q = phone.CmdQueue(d)
     check("三条按到达顺序落在盘上", [i["body"]["action"] for i in q._read()["items"]],
-          ["set_config", "skip_today", "toggle_task"])
+          ["set_config", "skip_today", "weekly_boss"])
     check("落盘的带着 _meta（回执要 sent，去重要 id）",
           q._read()["items"][0]["body"]["_meta"]["ntfy_id"], "m1")
     check("日志说了排队", any("排队" in x for x in lg.lines), True)
@@ -504,10 +504,10 @@ def _part_phone_cmd_queue():
     fn2 = make(eng2, d, notes2, pushed2)
     APPLIED.clear()
     check("跑了三条", fn2.drain(), 3)
-    check("按到达顺序走同一个 apply_command", APPLIED, ["set_config:1-7", "skip_today", "toggle_task"])
+    check("按到达顺序走同一个 apply_command", APPLIED, ["set_config:1-7", "skip_today", "weekly_boss"])
     rc = [r for r in modes.receipts(d) if not r.get("queued")]
     check("每条一张最终回执", [(r["action"], r["ok"]) for r in rc],
-          [("set_config", True), ("skip_today", True), ("toggle_task", True)])
+          [("set_config", True), ("skip_today", True), ("weekly_boss", True)])
     check("最终回执不带 queued", any("queued" in r for r in rc), False)
     check("最终回执排在排队回执后面", [r.get("queued", False) for r in modes.receipts(d)],
           [True, True, True, False, False, False])
@@ -698,12 +698,14 @@ def _part_phone_cmd_queue():
     E.tick()
     check("照旧", calls, ["modes", "shutdown"])
 
-    print("\n[坏掉的队列文件：当空的，不抛]")
+    print("\n[坏掉的队列文件：查看当空的不抛；排队拒绝覆写（wave2 契约，test_wave2_d_phone_and_features）]")
     d9 = tmpdir()
     (d9 / phone.CMD_QUEUE_FILE).write_text("{坏的", encoding="utf-8")
     check("读成空", len(phone.CmdQueue(d9)), 0)
-    check("还能接着排", phone.CmdQueue(d9).add(order("set_config", "z1", value="1")), phone.QUEUED)
-    check("排进去了", len(phone.CmdQueue(d9)), 1)
+    check("排队时抛出去让上层报错，不拿空队列盖掉原文件",
+          _raises(lambda: phone.CmdQueue(d9).add(order("set_config", "z1", value="1"))), True)
+    check("原文一个字没动", (d9 / phone.CMD_QUEUE_FILE).read_text(encoding="utf-8"), "{坏的")
+    check("坏掉的原文另存在 .bad 里", (d9 / (phone.CMD_QUEUE_FILE + ".bad")).read_text(encoding="utf-8"), "{坏的")
 
     print("\n[D207：排着的时候同一条（action + 内容一样）又按一次：不重复排，这次也有排队回执]")
     d14 = tmpdir()
@@ -741,11 +743,11 @@ def _part_phone_cmd_queue():
     print("\n[D207：只和同一动作最近排着的那条比：开 → 关 → 开 最后是开]")
     d15 = tmpdir()
     fn15 = make(_Eng(busy=True), d15)
-    fn15(order("toggle_task", "f1", name="基建", on=True))
-    fn15(order("toggle_task", "f2", name="基建", on=False))
-    fn15(order("toggle_task", "f3", name="基建", on=True))
+    fn15(order("weekly_boss", "f1", name="基建", on=True))
+    fn15(order("weekly_boss", "f2", name="基建", on=False))
+    fn15(order("weekly_boss", "f3", name="基建", on=True))
     check("三条都排上", [i["body"]["on"] for i in phone.CmdQueue(d15)._read()["items"]], [True, False, True])
-    fn15(order("toggle_task", "f4", name="基建", on=True))
+    fn15(order("weekly_boss", "f4", name="基建", on=True))
     check("紧接着又按一次开：不再排", len(phone.CmdQueue(d15)), 3)
 
     print("\n[D207：没在跑、前面有排着的：直接执行，不写排队回执]")
@@ -761,13 +763,13 @@ def _part_phone_cmd_queue():
     print("\n[D207：排队回执原样进推给 App 的状态（relay.最近指令），queued 跟着出去]")
     from ark_relay.core import plan as _plan
     from ark_relay.features import snapshot as _snap
-    _saved = (_snap.read, _plan.next_plan)
-    _snap.read, _plan.next_plan = (lambda: {}), (lambda automas_dir: "")
+    _saved = (_snap.read_runtime, _plan.next_plan)
+    _snap.read_runtime, _plan.next_plan = (lambda: {}), (lambda automas_dir: "")
     try:
         st = phone.state_payload(types.SimpleNamespace(automas_dir=str(tmpdir()), maaend_dir=str(tmpdir()),
                                                        okww_dir=str(tmpdir())), d14)
     finally:
-        _snap.read, _plan.next_plan = _saved
+        _snap.read_runtime, _plan.next_plan = _saved
     recent = st["relay"]["最近指令"]
     check("状态里的回执和盘上一样", recent, modes.receipts(d14))
     check("排队回执带 queued: true 出去", [r.get("queued") for r in recent if r.get("queued")], [True, True, True])
@@ -1277,11 +1279,13 @@ def _part_phone_quiet():  # noqa: C901
                       TimeoutError("again"))
         use(net)
         mb.listen(lambda b: None, lambda: len(net.sent) >= 6)
-        check("……每次断开记一行 INFO", len(logs.infos("手机通道断了")), 3)
+        # D210: the first real drop goes to the group at once; the rest of that outage is INFO.
+        check("……第一次真断记一条 WARNING 直推群", warned_ok("手机通道连不上手机信箱"), (1, [], True, False))
+        check("……同一次断线后面几次断开记 INFO（不刷群）", len(logs.infos("手机通道断了")), 2)
         check("……重连从读到的最后一行接着要（不是固定的 10 分钟）",
               [u.split("since=")[1] for u, _, _ in net.sent[1:4]], [str(t + 45 - 30)] * 3)
-        check("……真实断线重连后记一条 WARNING 直推群",
-              warned_ok("手机通道断过"), (1, [], True, False))
+        check("……期间报过群，重连那行记 INFO 闭环、不再报第二条",
+              (bool(logs.infos("期间报过群")), [m for m in logs.warnings() if "手机通道断过" in m]), (True, []))
         logs.clear()
         mb = mailbox()
         net = FakeNet(Idle(ntfy_lines({"id": "o", "time": t, "event": "open"})),
@@ -1300,7 +1304,9 @@ def _part_phone_quiet():  # noqa: C901
         before = settled()
         mb.listen(lambda b: None, lambda: len(net.sent) >= 4)
         check("一直连不上到时限：一次断线只记一条 WARNING for the group", len(logs.warnings()), 1)
-        check("……说清连不上多久、手机发的指令到不了", "手机通道连不上 ntfy" in (logs.warnings() or [""])[0], True)
+        check("……说清连不上、手机发的指令到不了",
+              ("手机通道连不上手机信箱" in (logs.warnings() or [""])[0], "手机发的指令到不了" in (logs.warnings() or [""])[0]),
+              (True, True))
         check("……it reached the group", len(pushed(before + 1)) - before, 1)
         check("……期间已报过群，恢复行改记 INFO 闭环（不重复刷群、不进日报）",
               bool(logs.infos("期间报过群")), True)
@@ -1314,23 +1320,23 @@ def _part_phone_quiet():  # noqa: C901
         # Between beats a COS heartbeat is one try: the next beat is the retry (dispatch
         # relay-opt-round3b-1108), so a flaky link writes no red item per beat.
         check("……这一跳只写了一次（不在这一跳里重试）", sum(1 for _, m, _ in net.sent if m == "PUT"), 1)
-        check("……不记 WARNING（10-03 00:16:44 那条）", logs.warnings(), [])
-        check("……记一行 INFO", bool(logs.infos("腾讯云 COS")), True)
+        # D210 (heartbeat.COS_OUTAGE_SEC = 0): the first failure goes to the group at once.
+        check("……第一次写不进就报一条 WARNING", len(logs.warnings()), 1)
         use(FakeNet())
         check("the next COS beat works", hb.cos_beat(), True)
-        check("……瞬态心跳重试恢复记 INFO，无 WARNING",
-              (logs.warnings(), bool(logs.infos("心跳又写得进腾讯云了"))), ([], True))
+        check("……恢复记 INFO 闭环（说期间报过群），不再报第二条",
+              (len(logs.warnings()), bool(logs.infos("心跳又写得进腾讯云了")), bool(logs.infos("期间报过群"))),
+              (1, True, True))
         logs.clear()
         hb2 = phone.Heartbeat(TOPIC, tmpdir(), post=lambda p, t: None, cos=COS)
         use(FakeNet(*[urllib.error.URLError("timed out")] * 3))
-        hb2.cos_beat()
-        hb2._cos_down -= hb2.COS_OUTAGE_SEC          # "ten minutes ago" without waiting
         before = settled()
         hb2.cos_beat()
         hb2.cos_beat()
-        check("still failing 10 minutes on: one WARNING for the group", len(logs.warnings()), 1)
+        hb2.cos_beat()
+        check("still failing beat after beat: one WARNING for the group, not one per beat", len(logs.warnings()), 1)
         check("……it says since when and that the App reads an old beat",
-              "一直写不进腾讯云" in (logs.warnings() or [""])[0], True)
+              [w in (logs.warnings() or [""])[0] for w in ("写进腾讯云存储", "从 ", "上一跳")], [True, True, True])
         check("……it reached the group", len(pushed(before + 1)) - before, 1)
         use(FakeNet())
         hb2.cos_beat()
@@ -1520,14 +1526,6 @@ def _part_phone_sent():
     old = json.dumps({"v": 1, "kind": "cmd", "pin": "p", "ts": T, "body": {"action": "x"}})
     check("丢掉", phone.unpack("p", old, now=T + 30 * 3600), None)
     check("那一行有发出时刻", "09-30 08:46:23 发出" in grab.lines[-1], True)
-
-    print("\n[月卡没带 at：按发出时刻记，不按机器收到的时刻（11-08 [D-07]）]")
-    _b = {"action": "monthcard"}
-    phone_channel._monthcard_stamp_at(_b, None, {"ntfy_time": 1762560000})
-    check("用 ntfy 的发出时刻", _b.get("at"), "2025-11-08T00:00:00+00:00")
-    _b = {"action": "monthcard"}
-    phone_channel._monthcard_stamp_at(_b, None, None)
-    check("什么时刻都没有：不编一个", "at" in _b, False)
 
 
 def _part_phone_silent():
@@ -1792,57 +1790,46 @@ def _part_phone_state():  # noqa: C901
     STATE = tmpdir()
     AUTOMAS = tmpdir()
 
-    models = AUTOMAS / "app" / "models"
+    # AUTO-MAS v5.8+'s Pydantic config models (mas_options reads their Field descriptions).
+    models = AUTOMAS / "app" / "models" / "config"
     models.mkdir(parents=True)
     (models / "user_config.py").write_text('''
-class MaaUserConfig(ConfigBase):
-    def __init__(self):
-        ## 刷取关卡
-        self.Stage = ConfigItem(
-            "Info", "Stage", "AT-4"
-        )
-        ## 选关模式
-        self.StageMode = ConfigItem(
-            "Info", "StageMode", "Fixed", OptionsValidator(["Fixed", "Auto"])
-        )
-        ## 失败重试上限
-        self.RunTimesLimit = ConfigItem(
-            "Info", "RunTimesLimit", 3
-        )
+class MaaUserConfig(DomainEntry):
+    class InfoFields(ConfigGroup):
+        RunTimesLimit: int = Field(default=3, description="失败重试上限")
+
+    Info: InfoFields = Field(default_factory=InfoFields)
+
+    class StageFields(ConfigGroup):
+        Stage: str = Field(default_factory=lambda: "AT-4", description="刷取关卡")
+        StageMode: Literal["Fixed", "Auto"] = Field(default_factory=lambda: "Fixed", description="选关模式")
+
+    Stage: StageFields = Field(default_factory=StageFields)
 
 
-class OkwwUserConfig(ConfigBase):
-    def __init__(self):
-        ## 刷什么
-        self.WhichToFarm = ConfigItem(
-            "Task", "WhichToFarm", "", OptionsValidator(["残象聚落", "无音区"])
-        )
+class OkwwUserConfig(DomainEntry):
+    class TaskFields(ConfigGroup):
+        WhichToFarm: Literal["残象聚落", "无音区"] = Field(default="", description="刷什么")
+
+    Task: TaskFields = Field(default_factory=TaskFields)
 ''', encoding="utf-8")
 
-    (AUTOMAS / "config").mkdir()
-    SCRIPTS = {"s1": "MAA", "s2": "MaaEnd", "s3": "OK-WW"}
-    (AUTOMAS / "config" / "ScriptConfig.json").write_text(json.dumps(
-        {"instances": [{"uid": u} for u in SCRIPTS],
-         **{u: {"Info": {"Name": n}} for u, n in SCRIPTS.items()},
-         # The MAA user, Info / Task as AUTO-MAS saves them (snapshot._mas reads the
-         # same two groups from the backend).
-         "s1": {"Info": {"Name": "MAA"}, "SubConfigsInfo": {"UserData": {
-             "instances": [{"uid": "u1"}],
-             "u1": {"Info": {"Stage": "AT-4", "MedicineNumb": 0, "StageMode": "Fixed",
-                             "SeriesNumb": "6", "Annihilation": "Close"},
-                    "Task": {"IfFight": True, "IfActivityFirst": False,
-                             "ActivityStageIndex": 2}}}}}}), encoding="utf-8")
+    # AUTO-MAS v5.10's scripts.yaml / queues.yaml: the MAA user under `users`, its Stage / Task
+    # as AUTO-MAS saves them (snapshot._mas reads the same groups from the backend).
     QUEUES = {"早班": ("09:00", ["s1", "s2", "s3"]), "晚班": ("21:30", ["s1"])}
-    qdoc: dict = {"instances": []}
-    for i, (name, (at, sids)) in enumerate(QUEUES.items()):
-        qdoc["instances"].append({"uid": f"q{i}"})
-        qdoc[f"q{i}"] = {"Info": {"Name": name, "TimeEnabled": True, "StartUpEnabled": False},
-                         "SubConfigsInfo": {
-                             "TimeSet": {"instances": [], "t0": {"Info": {"Enabled": True, "Time": at}}},
-                             "QueueItem": {"instances": [], **{f"i{n}": {"Info": {"ScriptId": sid}}
-                                                               for n, sid in enumerate(sids)}}}}
-    (AUTOMAS / "config" / "QueueConfig.json").write_text(
-        json.dumps(qdoc, ensure_ascii=False), encoding="utf-8")
+    write_mas_yaml(
+        AUTOMAS,
+        scripts=[mas_script("s1", "MaaConfig", {"Info": {"Name": "MAA"}}, users=[
+                     ("u1", {"Info": {"Name": "arknights"},
+                             "Stage": {"Stage": "AT-4", "MedicineNumb": 0, "StageMode": "Fixed", "SeriesNumb": "6"},
+                             "Task": {"Annihilation": "Close", "IfFight": True, "IfActivityFirst": False,
+                                      "ActivityStageIndex": 2}})]),
+                 mas_script("s2", "MaaEndConfig", {"Info": {"Name": "MaaEnd"}}, users=None),
+                 mas_script("s3", "OkwwConfig", {"Info": {"Name": "OK-WW"}}, users=None)],
+        queues=[mas_queue(f"q{i}", {"Name": name, "TimeEnabled": True, "StartUpEnabled": False},
+                          times=[("t0", {"Enabled": True, "Time": at})],
+                          items=[(f"i{n}", {"ScriptId": sid}) for n, sid in enumerate(sids)])
+                for i, (name, (at, sids)) in enumerate(QUEUES.items())])
 
     cfg = types.SimpleNamespace(automas_dir=str(AUTOMAS),
                                 maaend_dir=str(tmpdir()),
@@ -1930,8 +1917,8 @@ class OkwwUserConfig(ConfigBase):
     check("「下次别关机」是布尔，页面拿它决定按钮文案",
           isinstance(out["relay"]["下次别关机"], bool), True)
 
-    check("中文标注按「脚本|路径」发过去，正是页面查表用的键",
-          out["options"]["_labels"].get("MAA|Info.Stage"), "刷取关卡")
+    check("中文标注按「脚本|路径」发过去，正是页面查表用的键（v5.10 关卡在 Stage 组）",
+          out["options"]["_labels"].get("MAA|Stage.Stage"), "刷取关卡")
     check("另一个脚本的标注也读得到",
           out["options"]["_labels"].get("OK-WW|Task.WhichToFarm"), "刷什么")
     check("不在 SHOWN 里的标注不发（154 条全发会撑爆单条消息）",
@@ -2737,7 +2724,8 @@ phone_channel.receipt_target).
     rt = phone_channel.receipt_target
     check("set_master", rt({"action": "set_master", "game": "终末地", "path": "AutoEssence/AutoEssenceMenu"}),
           "终末地:AutoEssence/AutoEssenceMenu")
-    check("set_config", rt({"action": "set_config", "script": "MaaEnd", "path": "Task.IfSanity"}), "MaaEnd:Task.IfSanity")
+    check("set_config", rt({"action": "set_config", "script": "MaaEnd", "path": "Task.IfProtocolSpace"}),
+          "MaaEnd:Task.IfProtocolSpace")
     check("skip_today", rt({"action": "skip_today", "queue": "晚班"}), "晚班")
     check("unskip_today", rt({"action": "unskip_today", "queue": "早班"}), "早班")
     check("别的指令：没有", rt({"action": "run_now", "queue": "早班"}), "")
@@ -2754,7 +2742,9 @@ phone_channel.receipt_target).
 
 def _part_channel_down():
     """A channel that refuses a send is announced every time it refuses one."""
-    import json, os
+    import os
+
+    from ark_relay.core.statestore import StateStore
 
     TMP = tmpdir()
     os.environ.update(ARK_STATE_DIR=str(TMP), ARK_HISTORY_DIR=str(TMP),
@@ -2798,8 +2788,7 @@ def _part_channel_down():
     n2._announce_outage({"企业微信": ERR1}, ["Server酱"])
     check("after a restart too", len(sent), 3)
     check("nothing kept on disk to stay quiet with",
-          "channels_down" in json.loads((TMP / "state.json").read_text(encoding="utf-8")).get("queues", {})
-          if (TMP / "state.json").exists() else False, False)
+          "channels_down" in StateStore(TMP, read_only=True).section("queues"), False)
     check("the title names the channel", sent[-1], "🔌 推送通道故障：企业微信")
 
     print("\n[the log line for each refusal]")
@@ -2973,25 +2962,39 @@ def _part_commands_gates():  # noqa: C901
     from ark_relay.core.config import SERVER_TZ
     from ark_relay.core.statestore import StateStore
     from ark_relay.core import texts
+    from ark_relay.core import mastercfg as masuser
 
-    # The real config's shape, cut down to what these gates touch: one script uuid,
-    # one user uuid, Info/* per user and Game/WaitTime per script (docs/CONFIG.md).
+    # AUTO-MAS v5.10's scripts.yaml, cut down to what these gates touch: an MAA script with
+    # one user under `users` (Stage/* and Task/* per user) and a MaaEnd script with
+    # Game/WaitTime (mastercfg.USERS_KEY_OF). JSON text is YAML, so json.dumps writes it.
     SID = "59da8762-8fa7-4f2b-9c1e-000000000001"
     UID = "b0c1d2e3-0000-0000-0000-000000000002"
+    EID = "6e7f8091-0000-0000-0000-000000000003"
 
     def sample() -> dict:
-        return {SID: {
-            "Info": {"Name": "MAA"},
-            "Game": {"WaitTime": 60},
-            "SubConfigsInfo": {"UserData": {UID: {"Info": {
-                "Stage": "AT-4", "StageMode": "Fixed", "MedicineNumb": 0,
-                "Annihilation": "Close", "RunTimesLimit": 3}}}}}}
+        return {"order": [{"uid": SID, "type": "MaaConfig"}, {"uid": EID, "type": "MaaEndConfig"}],
+                "data": {
+                    SID: {"Info": {"Name": "MAA"},
+                          "users": {"order": [{"uid": UID, "type": "MaaUserConfig"}],
+                                    "data": {UID: {
+                                        "Info": {"RunTimesLimit": 3},
+                                        "Stage": {"Stage": "AT-4", "StageMode": "Fixed", "MedicineNumb": 0},
+                                        "Task": {"Annihilation": "Close"}}}}},
+                    EID: {"Info": {"Name": "MaaEnd"}, "Game": {"WaitTime": 60}}}}
 
-    CFG = AUTOMAS / "config" / "ScriptConfig.json"
+    def maa_user(doc: dict, uid: str = UID) -> dict:
+        return doc["data"][SID]["users"]["data"][uid]
+
+    CFG = AUTOMAS / "config" / masuser.SCRIPTS
+    BAKS = STATE / "backups" / masuser.SCRIPTS     # config.backup_file
+
+    # Whether MAA can navigate to a stage is stagegate's (test_schedule _part_stagegate_main and
+    # friends); here every well-formed stage passes so the write path itself is what is tested.
+    saved_refusal, commands._stage_refusal = commands._stage_refusal, lambda stage: ""
 
     def reset_cfg(data: "dict | None" = None) -> str:
         CFG.parent.mkdir(parents=True, exist_ok=True)
-        for old in CFG.parent.glob("ScriptConfig.json.bak-*"):
+        for old in BAKS.glob(f"{masuser.SCRIPTS}.*.bak"):
             old.unlink()
         raw = json.dumps(data if data is not None else sample(),
                          ensure_ascii=False, indent=2)
@@ -3002,7 +3005,8 @@ def _part_commands_gates():  # noqa: C901
         return CFG.read_text(encoding="utf-8")
 
     def backups() -> list[Path]:
-        return sorted(CFG.parent.glob("ScriptConfig.json.bak-*"))
+        """The backups the phone's edits left: in the state dir, never next to the config."""
+        return sorted(BAKS.glob(f"{masuser.SCRIPTS}.*.bak")) + sorted(CFG.parent.glob(f"{masuser.SCRIPTS}.bak*"))
 
     # ---------------------------------------------------------------- 闸门 ①
 
@@ -3035,7 +3039,7 @@ def _part_commands_gates():  # noqa: C901
     commands._mas = offline_mas
     minimal = {
         "set_stage": {"value": ""}, "set_medicine": {"value": None},
-        "set_wait_time": {"value": None}, "toggle_task": {"name": "x"},
+        "set_wait_time": {"value": None},
         "set_config": {}, "set_master": {}, "run_now": {},
         "skip_today": {}, "unskip_today": {}, "debug_mode": {"off": True}, "alarm_hold": {"off": True}, "weekly_boss": {},
         "echo_farm": {"boss": 1, "until": "08:30"}, "echo_farm_stop": {},
@@ -3092,11 +3096,13 @@ def _part_commands_gates():  # noqa: C901
 
     ok, msg = commands._set_stage("to-5")
     check("小写自动转大写后写入", ok, True)
-    check("写进去的是大写",
-          json.loads(cfg_raw())[SID]["SubConfigsInfo"]["UserData"][UID]["Info"]["Stage"],
-          "TO-5")
+    check("写进去的是大写，写在 MAA 脚本那个账号的 Stage.Stage",
+          maa_user(masuser.loads(cfg_raw()))["Stage"]["Stage"], "TO-5")
+    check("只动了那一个值的字符，别的一个字节没变",
+          cfg_raw() == before.replace('"Stage": "AT-4"', '"Stage": "TO-5"'), True)
     check("回报是人话，不是路径", msg, "刷取关卡：AT-4 → TO-5")
-    check("写之前留了备份", len(backups()), 1)
+    check("写之前留了备份（在 state 目录，配置旁边没有）",
+          (len(backups()), sorted(p.name for p in CFG.parent.iterdir())), (1, [masuser.SCRIPTS]))
     check("备份里是原来的内容", backups()[0].read_text(encoding="utf-8"), before)
 
     reset_cfg()
@@ -3105,15 +3111,26 @@ def _part_commands_gates():  # noqa: C901
           (True, "已经是这个状态，无需改动"))
     check("没改动就不留备份", backups(), [])
 
-    # Two users in the file: which one did the operator mean? The regex would hit
-    # the first one silently.
+    # Two users under the MAA script: the file path writes the same one the backend path
+    # and the snapshot use (mastercfg.pick: the first one AUTO-MAS runs), never both.
     two = sample()
-    two[SID]["SubConfigsInfo"]["UserData"]["another-uid"] = {"Info": {"Stage": "1-7"}}
-    before = reset_cfg(two)
+    two["data"][SID]["users"]["order"].insert(0, {"uid": "off-uid", "type": "MaaUserConfig"})
+    two["data"][SID]["users"]["data"]["off-uid"] = {"Info": {"Status": False}, "Stage": {"Stage": "1-7"}}
+    reset_cfg(two)
     ok, msg = commands._set_stage("CE-6")
-    check("文件里有两处 Stage 时拒绝改，不挑一个下手",
-          (ok, "预期恰好 1 处" in msg), (False, True))
-    check("拒绝时文件没动", cfg_raw(), before)
+    doc = masuser.loads(cfg_raw())
+    check("两个账号：改的是调度程序会跑的那个", (ok, maa_user(doc)["Stage"]["Stage"]), (True, "CE-6"))
+    check("两个账号：停用的那个没动", maa_user(doc, "off-uid")["Stage"]["Stage"], "1-7")
+
+    # Two MAA scripts: which one did the operator mean? Refuse rather than pick one.
+    twin = sample()
+    twin["order"].append({"uid": "twin-sid", "type": "MaaConfig"})
+    twin["data"]["twin-sid"] = json.loads(json.dumps(twin["data"][SID]))
+    before = reset_cfg(twin)
+    ok, msg = commands._set_stage("CE-6")
+    check("文件里有两个 MAA 脚本时拒绝改，不挑一个下手",
+          (ok, "预期恰好 1 个" in msg), (False, True))
+    check("拒绝时文件没动", (cfg_raw(), backups()), (before, []))
 
     CFG.unlink()
     check("配置文件不存在时拒绝", commands._set_stage("1-7")[0], False)
@@ -3164,9 +3181,11 @@ def _part_commands_gates():  # noqa: C901
             check(f"{label}: {what} file untouched, no backup", (cfg_raw() == before, backups()), (True, []))
     commands._mas = offline_mas
 
-    print("\n[toggle_task 明确拒绝，不猜任务名]")
-    ok, msg = commands._toggle_task("自动战斗", True)
-    check("toggle_task 一律拒绝", (ok, "set_config" in msg), (False, True))
+    print("\n[toggle_task 已删（wave2）：当不认识的指令拒绝，不猜任务名、不碰配置]")
+    before = reset_cfg()
+    ok, msg = commands.apply_command({"action": "toggle_task", "name": "自动战斗", "on": True, "confirmed": True})
+    check("toggle_task 一律拒绝", (ok, msg), (False, texts.action_not_allowed("toggle_task")))
+    check("配置文件没动", cfg_raw() == before, True)
 
     # ---------------------------------------------------------------- 闸门 ③
 
@@ -3187,7 +3206,7 @@ def _part_commands_gates():  # noqa: C901
 
     def add_key(raw: str) -> str:
         d = json.loads(raw)
-        d[SID]["Info"]["凭空造的"] = 1
+        d["data"][SID]["Info"]["凭空造的"] = 1
         return json.dumps(d, ensure_ascii=False, indent=2)
 
     ok, msg = commands._safe_rewrite(CFG, add_key, expect_changed=1)
@@ -3196,7 +3215,7 @@ def _part_commands_gates():  # noqa: C901
 
     def drop_key(raw: str) -> str:
         d = json.loads(raw)
-        del d[SID]["Game"]["WaitTime"]
+        del d["data"][EID]["Game"]["WaitTime"]
         return json.dumps(d, ensure_ascii=False, indent=2)
 
     ok, msg = commands._safe_rewrite(CFG, drop_key, expect_changed=0)
@@ -3211,13 +3230,13 @@ def _part_commands_gates():  # noqa: C901
     check("抛异常时文件没动", cfg_raw(), before)
 
     ok, msg = commands._safe_rewrite(CFG, lambda raw: raw[:-3], expect_changed=1)
-    check("改完不是合法 JSON，放弃", (ok, "JSON 非法" in msg), (False, True))
-    check("非法 JSON 时文件没动", cfg_raw(), before)
+    check("改完不是合法 YAML，放弃", (ok, "YAML 非法" in msg), (False, True))
+    check("非法 YAML 时文件没动", cfg_raw(), before)
 
-    CFG.write_text("{这不是 JSON", encoding="utf-8")
+    CFG.write_text("{这不是 YAML", encoding="utf-8")
     ok, msg = commands._safe_rewrite(CFG, lambda raw: raw, expect_changed=1)
-    check("原文件就不是 JSON 时拒绝改（不许在坏文件上叠改动）",
-          (ok, "不是合法 JSON" in msg), (False, True))
+    check("原文件就不是 YAML 时拒绝改（不许在坏文件上叠改动）",
+          (ok, "不是合法 YAML" in msg), (False, True))
 
     before = reset_cfg()
     saved_write = commands.atomic_write_text
@@ -3229,8 +3248,8 @@ def _part_commands_gates():  # noqa: C901
     ok, msg = commands._safe_rewrite(CFG, lambda raw: raw.replace('"Fixed"', '"Auto"'),
                                      expect_changed=1)
     commands.atomic_write_text = saved_write
-    check("写盘失败要回滚并说出来", (ok, "已回滚" in msg), (False, True))
-    check("回滚后内容和原来一模一样", cfg_raw(), before)
+    check("写盘失败要说出来：原文件没动", (ok, "原文件没动" in msg), (False, True))
+    check("内容和原来一模一样", cfg_raw(), before)
 
     # ---------------------------------------------------------------- _flatten
 
@@ -3281,7 +3300,7 @@ def _part_commands_gates():  # noqa: C901
             self.calls: list[tuple[str, dict]] = []
             self.honour_writes = honour_writes
             self.scripts = {SID: {"Info": {"Name": "MAA"}}}
-            self.users = {SID: {UID: {"Info": {"Stage": "AT-4", "MedicineNumb": 0}}}}
+            self.users = {SID: {UID: {"Info": {}, "Stage": {"Stage": "AT-4", "MedicineNumb": 0}}}}
 
         def __call__(self, path, body=None, timeout=20):
             body = body or {}
@@ -3347,8 +3366,8 @@ def _part_commands_gates():  # noqa: C901
     check("脚本名大小写不敏感，改得动", ok, True)
     check("回报带上「原值 → 新值」", msg, "maa 的 Info.Stage：'AT-4' → '1-7'")
     check("确实只写了一次", len(f.wrote()), 1)
-    check("写的是嵌套结构，不是拍平的键",
-          f.wrote()[0][1]["data"], {"Info": {"Stage": "1-7"}})
+    check("写的是嵌套结构，不是拍平的键；手机说的 Info.Stage 写到 Stage.Stage",
+          f.wrote()[0][1]["data"], {"Stage": {"Stage": "1-7"}})
 
     f = FakeMas(honour_writes=False)
     ok, msg = with_mas(f, lambda: commands._set_config(
@@ -3390,13 +3409,13 @@ def _part_commands_gates():  # noqa: C901
     b = BackendMas()
     ok, msg = with_mas(b, lambda: commands._set_stage("to-5"))
     check("关卡：后端在时成功", ok, True)
-    check("关卡：写的是 MAA 用户的 Info.Stage",
+    check("关卡：写的是 MAA 用户的 Stage.Stage",
           [c[1] for c in b.wrote()],
-          [{"scriptId": SID, "userId": UID, "data": {"Info": {"Stage": "TO-5"}}}])
-    check("关卡：调度程序里现在是 TO-5", b.users[SID][UID]["Info"]["Stage"], "TO-5")
+          [{"scriptId": SID, "userId": UID, "data": {"Stage": {"Stage": "TO-5"}}}])
+    check("关卡：调度程序里现在是 TO-5", b.users[SID][UID]["Stage"]["Stage"], "TO-5")
     check("关卡：回报是人话并说调度程序已确认", msg, "刷取关卡：AT-4 → TO-5（调度程序已确认）")
     check("关卡：配置文件一个字节没动", cfg_raw(), before)
-    check("关卡：没留 ScriptConfig 备份", backups(), [])
+    check("关卡：没留 scripts.yaml 备份", backups(), [])
 
     b = BackendMas()
     ok, msg = with_mas(b, lambda: commands._set_stage("AT-4"))
@@ -3407,8 +3426,8 @@ def _part_commands_gates():  # noqa: C901
     b = BackendMas()
     ok, msg = with_mas(b, lambda: commands._set_medicine(3))
     check("理智药：后端在时成功", (ok, msg), (True, "理智药上限：0 个 → 3 个（调度程序已确认）"))
-    check("理智药：写的是 Info.MedicineNumb",
-          [c[1]["data"] for c in b.wrote()], [{"Info": {"MedicineNumb": 3}}])
+    check("理智药：写的是 Stage.MedicineNumb",
+          [c[1]["data"] for c in b.wrote()], [{"Stage": {"MedicineNumb": 3}}])
     check("理智药：配置文件没动、没备份", (cfg_raw(), backups()), (before, []))
 
     before = reset_cfg()
@@ -3472,7 +3491,8 @@ def _part_commands_gates():  # noqa: C901
     reset_cfg()
     ok, msg = with_mas(refused, lambda: commands._set_wait_time(90))
     check("等待秒数：连不上 → 改文件", (ok, msg), (True, "终末地启动后等待：60 秒 → 90 秒"))
-    check("等待秒数：文件里真的是 90", json.loads(cfg_raw())[SID]["Game"]["WaitTime"], 90)
+    check("等待秒数：文件里 MaaEnd 脚本的 Game.WaitTime 真的是 90",
+          masuser.loads(cfg_raw())["data"][EID]["Game"]["WaitTime"], 90)
 
     print("\n[set_config 同样认回复体里的 code]")
     f = BackendMas(refuse="配置被锁")
@@ -3507,8 +3527,8 @@ def _part_commands_gates():  # noqa: C901
 
     ok, msg = commands._skip_today("新队列")
     check("老队列名映射成现名", ok, True)
-    check("状态里存的是现名",
-          StateStore(STATE).get("queues", f"skip_day:{today}"), "早班")
+    check("状态里存的是现名（统一存成列表，modes._set_day_queues）",
+          StateStore(STATE).get("queues", f"skip_day:{today}"), ["早班"])
     ok, msg = commands._skip_today("晚班", today)
     check("今天已跳过别的队列：两个都存下，原来的不许被换掉（2026-09-30）",
           (ok, StateStore(STATE).get("queues", f"skip_day:{today}")),
@@ -3519,11 +3539,11 @@ def _part_commands_gates():  # noqa: C901
           (True, True, ["早班", "晚班"]))
     ok, msg = modes.unskip(STATE, None, "早班")
     check("取消其中一个：只删它，另一个还在",
-          (ok, StateStore(STATE).get("queues", f"skip_day:{today}")), (True, "晚班"))
+          (ok, StateStore(STATE).get("queues", f"skip_day:{today}")), (True, ["晚班"]))
     StateStore(STATE).pop("queues", f"skip_day:{today}")
     ok, _ = commands._skip_today("晚班", today)
     check("带上今天的日期照样生效",
-          StateStore(STATE).get("queues", f"skip_day:{today}"), "晚班")
+          StateStore(STATE).get("queues", f"skip_day:{today}"), ["晚班"])
     ok, msg = modes.unskip(STATE, None, "早班")
     check("取消没跳过的队列：说出今天跳过的是哪个", (ok, "晚班" in msg), (False, True))
     StateStore(STATE).pop("queues", f"skip_day:{today}")
@@ -3630,8 +3650,8 @@ def _part_commands_gates():  # noqa: C901
     legacy = {"queue": "早班", "queueId": "queue-0001", "script": "MAA", "scriptId": SID, "position": 1, "day": "2026-10-10"}
     check("a record from the item/delete days: dropped (True) ...",
           with_mas(FakeQueueMas(), lambda: commands.restore_script_in_queue(legacy)), True)
-    check("... with a WARNING saying our side adds the item back",
-          [lv for lv, m in _warned if "把它加回" in m and "整项删掉" in m], [logging.WARNING])
+    check("... with a WARNING saying it has no run days to put back and is dropped",
+          [lv for lv, m in _warned if "没有原来的运行日" in m and "丢掉" in m], [logging.WARNING])
     _warned.clear()
     q6 = FakeQueueMas()
     q6.order.remove("u2")
@@ -3712,6 +3732,7 @@ def _part_commands_gates():  # noqa: C901
                                       "confirmed": True})
     commands._set_stage = saved
     check("底层抛异常也被兜住并回报", (ok, "执行出错" in msg), (False, True))
+    commands._stage_refusal = saved_refusal
 
     print("\n" + ("FAILED: " + "; ".join(fails) if fails else "all checks passed"))
 
@@ -4074,7 +4095,7 @@ rest on the mailbox's heartbeat alone).
     check("ntfy 收到 hb", posted, ["hb"])
     flaky.beat()
     flaky.beat()
-    cos_lines = [l for l in logs.lines if "腾讯云 COS" in l]
+    cos_lines = [l for l in logs.lines if "写进腾讯云存储" in l]
     check("连失败三次只记一行", len(cos_lines), 1)
     check("那一行说了原因", "网断了" in (cos_lines or [""])[0], True)
     net.fail = urllib.error.HTTPError(f"https://{COS.host}/{key}", 403, "Forbidden", None, None)
@@ -4194,10 +4215,13 @@ def _part_resources():
     def boom(c):
         raise RuntimeError("HTTP Error 401")
 
+    # A failed bindings read only leaves the uid out (skland.arknights_uid, caught); the
+    # session itself fails when the credential does - here its refresh answers 401.
     resources._session["sk"] = None
-    skland.bindings = boom
-    check("失败给原因", resources.skland_session(Tok)["错误"].startswith("RuntimeError: HTTP Error 401"), True)
+    _ok_refresh, skland.refresh = skland.refresh, boom
+    check("失败给原因", resources.skland_session(Tok).get("错误", "").startswith("RuntimeError: HTTP Error 401"), True)
     check("失败后不留半个会话", resources._session["sk"], None)
+    skland.refresh = _ok_refresh
 
     print("\n[终末地角色这次没读到：过一阵重做会话，不一直缺（11-08 [D-04]）]")
     _saved_role, _saved_bind = skland.endfield_role, skland.bindings
@@ -4583,7 +4607,7 @@ def _part_snapshot():
             raise TimeoutError("timed out")
         if path == "/api/scripts/user/get" and body["scriptId"] == "s3":
             raise urllib.error.URLError("refused")
-        return {"data": {"u1": {"Info": {"Stage": "1-7"}, "Task": {}}}}
+        return {"data": {"u1": {"Info": {}, "Stage": {"Stage": "1-7"}, "Task": {}}}}
 
     o = {}
     with mock.patch.object(snapshot, "_post", users_post):
@@ -4615,12 +4639,9 @@ class _FakeInboxCos:
         return f"sig {method} {key}"
 
 
-def _verify_inbox_cos_doors(inbox, _lines, _real_once, _real_sleep, _real_cos_client):
-    """验证 Inbox COS 命中即止（0 次 GitHub/jsDelivr 请求）与显式开关 ARK_INBOX_GITHUB_FALLBACK。"""
-    import os
-
+def _verify_inbox_cos_doors(inbox, _lines, _real_sleep, _real_cos_client):
+    """Inbox 只读腾讯云 COS：命中即返回、不碰任何海外门；GitHub/jsDelivr 那几扇门和开关已整套删掉。"""
     _cos_answer: list = []
-    _gh_answer: list = [None]
     _order: list = []
 
     def _fake_cos_once(cos, timeout=20, errors=None):
@@ -4630,51 +4651,35 @@ def _verify_inbox_cos_doors(inbox, _lines, _real_once, _real_sleep, _real_cos_cl
             errors.append("cos: timed out")
         return got
 
-    def _gh_once(url, timeout=20, errors=None):
-        _order.append(inbox._netloc(url))
-        return _gh_answer[0]
-
-    saved_fb = os.environ.get(inbox.GITHUB_FALLBACK_ENV)
     inbox._log_inbox.addHandler(_lines)
     _real_cos_once = inbox._fetch_cos_once
-    inbox._fetch_cos_once, inbox._fetch_once = _fake_cos_once, _gh_once
+    inbox._fetch_cos_once = _fake_cos_once
     inbox._cos_client = lambda: _FakeInboxCos()
     inbox.time.sleep = lambda s: None
-    print("\n[COS door: COS 命中即止（0 次 GitHub/jsDelivr 请求），GitHub 4 门默认关闭须显式开关]")
+    print("\n[COS door: 只读腾讯云，命中即止；海外门和备用开关都没了]")
     try:
-        os.environ.pop(inbox.GITHUB_FALLBACK_ENV, None)
-        _cos_answer[:], _gh_answer[:], _order[:] = [{"version": 12, "commands": []}], [{"version": 11, "commands": []}], []
+        _cos_answer[:], _order[:] = [{"version": 12, "commands": []}], []
         _lines.got.clear()
-        check("COS 命中有效 JSON 立即返回", (inbox._fetch(inbox.DEFAULT_URL) or {}).get("version"), 12)
-        check("COS 命中时 0 次请求 GitHub/jsDelivr", _order, ["cos"])
-        _cos_answer[:], _gh_answer[:], _order[:] = [], [{"version": 11, "commands": []}], []
-        _lines.got.clear()
-        check("默认开关关闭且 COS 失败：直接返回 None 不回退 GitHub", inbox._fetch(inbox.DEFAULT_URL), None)
-        check("默认开关关闭且 COS 失败：0 次请求 GitHub/jsDelivr", all(x == "cos" for x in _order), True)
-        check("the WARNING names the COS door too", any("cos: timed out" in m for m in _lines.got), True)
-        os.environ[inbox.GITHUB_FALLBACK_ENV] = "1"
-        _cos_answer[:], _gh_answer[:], _order[:] = [{"version": 10, "commands": []}], [{"version": 11, "commands": []}], []
-        check("开启备用开关但 COS 已命中：仍以 COS 立即返回", (inbox._fetch(inbox.DEFAULT_URL) or {}).get("version"), 10)
-        check("开启备用开关但 COS 已命中：仍 0 次请求 GitHub/jsDelivr", _order, ["cos"])
+        check("COS 命中有效 JSON 立即返回，只问了一次 COS",
+              ((inbox._fetch("https://raw.githubusercontent.com/x/y/main/inbox/todo.json") or {}).get("version"), _order),
+              (12, ["cos"]))
         _cos_answer[:], _order[:] = [], []
         _lines.got.clear()
-        check("开启备用开关且 COS 挂了：GitHub 备用门兜底交付", (inbox._fetch(inbox.DEFAULT_URL) or {}).get("version"), 11)
-        check("COS down while fallback door answered: nothing said", _lines.got, [])
-        _gh_answer[:] = [None]
-        _lines.got.clear()
-        check("COS and every GitHub door down: None", inbox._fetch(inbox.DEFAULT_URL), None)
+        check("COS 失败：None，不去别处找", inbox._fetch(), None)
+        check("……每一轮问的都只是 COS", (set(_order), len(_order)), ({"cos"}, 3))
+        check("……WARNING 说出是 COS 没答应", any("cos: timed out" in m for m in _lines.got), True)
+        check("海外门的代码都不在了",
+              [n for n in ("DEFAULT_URL", "GITHUB_FALLBACK_ENV", "_alternates", "_fetch_once", "_netloc")
+               if hasattr(inbox, n)], [])
         inbox._cos_client = lambda: None
-        _gh_answer[:], _order[:] = [{"version": 11, "commands": []}], []
-        inbox._fetch(inbox.DEFAULT_URL)
-        check("COS not configured on the machine (fallback on): COS not asked", "cos" in _order, False)
+        _order[:] = []
+        _lines.got.clear()
+        check("机器上没配 COS：None、一次都不问", (inbox._fetch(), _order), (None, []))
+        check("……并说一句没配", any("没配腾讯云存储" in m for m in _lines.got), True)
     finally:
-        inbox._fetch_cos_once, inbox._fetch_once = _real_cos_once, _real_once
+        inbox._fetch_cos_once = _real_cos_once
         inbox._cos_client, inbox.time.sleep = _real_cos_client, _real_sleep
         inbox._log_inbox.removeHandler(_lines)
-        if saved_fb is None:
-            os.environ.pop(inbox.GITHUB_FALLBACK_ENV, None)
-        else:
-            os.environ[inbox.GITHUB_FALLBACK_ENV] = saved_fb
 
 
 def _part_inbox_poll():
@@ -4683,6 +4688,7 @@ def _part_inbox_poll():
     from pathlib import Path
 
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from ark_relay.core.statestore import StateStore
     from ark_relay.features import phone as inbox
     from _parts import tmpdir
 
@@ -4746,15 +4752,15 @@ def _part_inbox_poll():
     check("说了是中途出错", any("应用中途出错" in m for m in msgs), True)
     check("说了这批指令不会再执行一遍", any("不会再执行一遍" in m for m in msgs), True)
 
-    print("\n[记账落在 state.json 里，换一个实例也读得到]")
+    print("\n[记账落在 state.db 里，换一个实例也读得到]")
     d = tmpdir()
     b1 = FakeInbox(d)
     b1.payload = {"version": 21, "commands": []}
     b1.poll()
     b2 = FakeInbox(d)
     check("另一个实例读到同一个版本号", b2.applied_version, 21)
-    saved = json.loads((d / "state.json").read_text(encoding="utf-8"))
-    check("存在 queues/inbox_version 里", saved["queues"]["inbox_version"], "21")
+    check("存在 queues/inbox_version 里（另开只读实例从 state.db 读）",
+          StateStore(d, read_only=True).get("queues", "inbox_version"), "21")
 
     print("\n[用户写的 note 要原样出现在推送正文里]")
     b = box({"version": 31, "name": "改基质地点", "note": "换成清波寨，VFTheHub 刷不出来",
@@ -4796,15 +4802,13 @@ def _part_inbox_poll():
     _real_fetch = inbox._fetch
     inbox._fetch = _fake_fetch
     try:
-        _ib = inbox.Inbox(tmpdir(), "https://raw.githubusercontent.com/herclyon1/maa/main/inbox/todo.json")
-        _got = _ib._fetch_or_none()
-        check("过期地址取不到时退回内置地址", _got is not None and _got.get("version"), 5)
-        check("先试了配置的，再试内置的", [("todo.json" in u) for u in _calls], [True, False])
-        check("之后直接用内置地址", _ib.url, inbox.DEFAULT_URL)
-        _calls.clear()
-        _ib2 = inbox.Inbox(tmpdir(), inbox.DEFAULT_URL)
-        _ib2._fetch_or_none()
-        check("本来就是内置地址时不重复试", len(_calls), 1)
+        # The inbox reads only Tencent COS now (inbox._fetch): no overseas built-in address to
+        # fall back to, and the configured url is never rewritten behind the operator's back.
+        _old_url = "https://raw.githubusercontent.com/herclyon1/maa/main/inbox/todo.json"
+        _ib = inbox.Inbox(tmpdir(), _old_url)
+        check("取不到就是取不到，不换别的地址再试", (_ib._fetch_or_none(), len(_calls)), (None, 1))
+        check("配置的地址原样留着", _ib.url, _old_url)
+        check("没有海外内置地址可退", hasattr(inbox, "DEFAULT_URL"), False)
     finally:
         inbox._fetch = _real_fetch
 
@@ -4826,57 +4830,57 @@ def _part_inbox_poll():
     inbox._log_inbox.addHandler(_lines)
     old_inbox_lvl = inbox._log_inbox.level
     inbox._log_inbox.setLevel(logging.DEBUG)
-    _real_once, _real_sleep = inbox._fetch_once, inbox.time.sleep
+    _real_sleep = inbox.time.sleep
     inbox.time.sleep = lambda s: None
     _answers: list = []
+    _cos_calls: list = []
 
-    def _fake_once(url, timeout=20, errors=None):
+    def _fake_cos_once(cos, timeout=20, errors=None):
+        _cos_calls.append(1)
         got = _answers.pop(0) if _answers else None
+        if got == 404:
+            inbox._cos_probe_state.not_found = True
+            got = None
         if got is None and errors is not None:
-            errors.append(f"{inbox._netloc(url)}: timed out")
+            errors.append("cos: timed out")
         return got
 
-    import os
-
-    def _restore_env(name: str, saved_val) -> None:
-        if saved_val is None:
-            os.environ.pop(name, None)
-        else:
-            os.environ[name] = saved_val
-
-    print("\n[a round with no door answering, then a later round got it: transient retry at INFO]")
-    inbox._fetch_once = _fake_once
-    _real_cos_client = inbox._cos_client
-    inbox._cos_client = lambda: None     # GitHub doors only in this section (with explicit opt-in switch)
-    _saved_gh_fb = os.environ.get(inbox.GITHUB_FALLBACK_ENV)
-    os.environ[inbox.GITHUB_FALLBACK_ENV] = "1"
+    print("\n[a COS round missed, a later round got it: transient retry at INFO]")
+    _real_cos_once, _real_cos_client = inbox._fetch_cos_once, inbox._cos_client
+    inbox._fetch_cos_once = _fake_cos_once
+    inbox._cos_client = lambda: _FakeInboxCos()
     try:
-        doors = len(inbox._alternates(inbox.DEFAULT_URL))
-        _answers[:] = [None] * doors + [{"version": 7, "commands": []}] + [None] * (doors - 1)
+        _answers[:] = [None, {"version": 7, "commands": []}]
         _lines.got.clear()
         _lines.infos.clear()
-        got = inbox._fetch(inbox.DEFAULT_URL)
-        check("round 1 no door, round 2 got it", (got or {}).get("version"), 7)
+        got = inbox._fetch()
+        check("round 1 missed, round 2 got it", (got or {}).get("version"), 7)
         check("no WARNING for transient retry; recorded at INFO", _lines.got, [])
         check("it says which round got it, plain first line",
-              [m.splitlines()[0] for m in _lines.infos if "待办文件前" in m], ["待办文件前 1 轮一扇门都没取到，第 2 轮取到了"])
+              [m.splitlines()[0] for m in _lines.infos if "待办文件前" in m], ["待办文件前 1 轮没取到，第 2 轮取到了"])
         _answers[:] = []
         _lines.got.clear()
-        check("every round fails: None", inbox._fetch(inbox.DEFAULT_URL), None)
+        check("every round fails: None", inbox._fetch(), None)
         check("a plain WARNING (pushed)",
-              [("一扇门都没取到（试了" in m) for m in _lines.got], [True])
-        _answers[:] = [{"version": 8, "commands": []}] + [None] * (doors - 1)
+              [("待办文件连不上腾讯云存储（试了 3 轮）" in m) for m in _lines.got], [True])
+        _answers[:] = [{"version": 8, "commands": []}]
         _lines.got.clear()
-        inbox._fetch(inbox.DEFAULT_URL)
-        check("first round got it (other doors failing is not a fault): nothing said", _lines.got, [])
+        inbox._fetch()
+        check("first round got it: nothing said", _lines.got, [])
+        _answers[:], _cos_calls[:] = [404], []
+        _lines.got.clear()
+        _lines.infos.clear()
+        check("COS 404 (no inbox object): None after one ask, no 9-second retries, no WARNING",
+              (inbox._fetch(), len(_cos_calls), _lines.got), (None, 1, []))
     finally:
-        inbox._fetch_once, inbox.time.sleep = _real_once, _real_sleep
-        inbox._cos_client = _real_cos_client
+        inbox._fetch_cos_once, inbox._cos_client = _real_cos_once, _real_cos_client
+        inbox.time.sleep = _real_sleep
         inbox._log_inbox.removeHandler(_lines)
         inbox._log_inbox.setLevel(old_inbox_lvl)
-        _restore_env(inbox.GITHUB_FALLBACK_ENV, _saved_gh_fb)
 
-    _verify_inbox_cos_doors(inbox, _lines, _real_once, _real_sleep, _real_cos_client)
+    _verify_inbox_cos_doors(inbox, _lines, _real_sleep, _real_cos_client)
+
+    import os
 
     print("\n[COS not configured (no COS_* in the environment): no COS door]")
 
@@ -4981,8 +4985,9 @@ def _part_inbox_poll():
     title, body, alert = collected({"version": 2026101204, "name": "会炸的一批", "commands": [{}]}, None)
     check("broken mid-batch: the group", route_of(title, alert=alert), "group")
     check("broken mid-batch: says so", "应用中途出错" in body, True)
-    check("the receipt title is log only even with alert=True, so a failure must not use it",
-          route_of("⚙️ 配置已更新：x", alert=True), "log")
+    check("the receipt title is log only without alert ...", route_of("⚙️ 配置已更新：x"), "log")
+    check("... and alert=True still reaches the group (notify.route_of: a log-only prefix never swallows an alarm)",
+          route_of("⚙️ 配置已更新：x", alert=True), "group")
 
 
 def _part_monthcard_concurrency_and_io():
@@ -5409,8 +5414,11 @@ def _part_snapshot_runtime_csv():
                 mock.patch.object(winproc, "snapshot", lambda: (winproc.ProcState.UNKNOWN, [])), \
                 mock.patch.object(redbutton, "_okww_python_alive", lambda: False):
             out4: dict = {}
-            snapshot._runtime(out4)
-        check("winproc UNKNOWN 不伪造全 False 程序表", "程序" in out4, False)
+            raised4 = _raises(lambda: snapshot._runtime(out4))
+            got4 = snapshot.read_runtime()
+        check("winproc UNKNOWN：_runtime 抛出去，不伪造全 False 程序表", (raised4, "程序" in out4), (True, False))
+        check("……read_runtime 把这一段记成 _运行时错误（read 报群），也不带程序表",
+              ("_运行时错误" in got4, "程序" in got4), (True, False))
 
         with snapshot.no_process_query():
             with snapshot.no_process_query():

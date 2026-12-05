@@ -68,9 +68,17 @@ PY
 # from here without it did exactly that. Refuse it here, before anything is sent. The list
 # of changing actions is the relay's own (MUTATING), not a copy.
 RELAY_DIR="$(cd "$(dirname "$0")/../../relay" && pwd)"
-PYTHONPATH="$RELAY_DIR" "$MAC_PY" - "$BODY" <<'PY' || exit 1
-import json, math, sys
-from ark_relay.features.commands import MUTATING
+# MUTATING is read straight out of commands.py (a literal set), not imported: importing the relay
+# package drags in its own dependencies (ruamel.yaml since 12-05), which the Mac's plain python3 does
+# not have, and the gate then died on an ImportError before any order could go out. Not found = refuse.
+"$MAC_PY" - "$BODY" "$RELAY_DIR/ark_relay/features/commands.py" <<'PY' || exit 1
+import ast, json, math, sys
+try:
+    _tree = ast.parse(open(sys.argv[2], encoding="utf-8").read())
+    MUTATING = next(ast.literal_eval(n.value) for n in _tree.body if isinstance(n, ast.Assign)
+                    and any(isinstance(t, ast.Name) and t.id == "MUTATING" for t in n.targets))
+except (OSError, SyntaxError, ValueError, StopIteration) as exc:
+    sys.exit(f"✗ 读不出中继 commands.py 里的 MUTATING（{type(exc).__name__}: {exc}），不知道哪些指令要 confirmed，不发")
 
 def _no_nan(tok):
     raise ValueError(f"非有限数字 {tok}")

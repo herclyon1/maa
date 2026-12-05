@@ -6,9 +6,11 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _parts import check, fails, fx_dir, require, run_parts, tmpdir
+from _parts import (
+    check, fails, fx_dir, mas_queue, mas_script, require, run_parts, tmpdir, write_mas_yaml,
+)
 
-_SHARED = (check, fails, fx_dir, require, tmpdir)
+_SHARED = (check, fails, fx_dir, mas_queue, mas_script, require, tmpdir, write_mas_yaml)
 # relay/ first for every part, as each part used to put it (run_parts restores sys.path after one)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -203,12 +205,20 @@ def _part_mastercfg_main():
         require("地区里混进没声明的→拒绝", not ok, msg)
 
         print("\n=== 4. 鸣潮：读写母本 ===")
+        okww = automas.parent / "okww"
+        src = okww / "data" / "apps" / "ok-ww" / "working" / "src" / "task"
+        src.mkdir(parents=True)
+        (src / "DailyTask.py").write_text(
+            "        self.support_tasks = ['Tacet Suppression', 'Forgery Challenge', 'Simulation Challenge']\n",
+            encoding="utf-8")
+        (src / "TacetTask.py").write_text("        self.structure = [4, 5, 5, 7]\n", encoding="utf-8")
+        (src / "ForgeryTask.py").write_text("        self.structure = [5, 5, 5, 5]\n", encoding="utf-8")
         got = mastercfg.read_okww(automas, None)
         require("体力刷什么读得到",
               got["values"].get("DailyTask.json/Which to Farm") == "Simulation Challenge")
         require("残象聚落点位是只读的",
               got["readonly"].get("NightmareNestTask.json/Only Farm These Nests") == "落渊南丘")
-        ok, msg = mastercfg.write_okww(automas, "DailyTask.json/Which Forgery Challenge to Farm", 3)
+        ok, msg = mastercfg.write_okww(automas, "DailyTask.json/Which Forgery Challenge to Farm", 3, okww)
         now = mastercfg.read_okww(automas, None)["values"]
         require("序号写进去且保持整数",
               ok and now["DailyTask.json/Which Forgery Challenge to Farm"] == 3, msg)
@@ -216,12 +226,6 @@ def _part_mastercfg_main():
         require("只读项→拒绝（死命令：只刷落渊南丘）", not ok, msg)
         ok, msg = mastercfg.write_okww(automas, "DailyTask.json/Not A Key", 1)
         require("不存在的键→拒绝", not ok, msg)
-        okww = automas.parent / "okww"
-        src = okww / "data" / "apps" / "ok-ww" / "working" / "src" / "task"
-        src.mkdir(parents=True)
-        (src / "DailyTask.py").write_text(
-            "        self.support_tasks = ['Tacet Suppression', 'Forgery Challenge', 'Simulation Challenge']\n",
-            encoding="utf-8")
         ok, msg = mastercfg.write_okww(automas, "DailyTask.json/Which to Farm", "Tacet Supression", okww)
         now = mastercfg.read_okww(automas, None)["values"]
         require("Which to Farm: a value OK-WW does not list -> refused, file unchanged",
@@ -231,8 +235,6 @@ def _part_mastercfg_main():
         require("Which to Farm: a listed value is written",
                 ok and now["DailyTask.json/Which to Farm"] == "Forgery Challenge", msg)
         mastercfg.write_okww(automas, "DailyTask.json/Which to Farm", "Simulation Challenge", okww)
-        (src / "TacetTask.py").write_text("        self.structure = [4, 5, 5, 7]\n", encoding="utf-8")
-        (src / "ForgeryTask.py").write_text("        self.structure = [5, 5, 5, 5]\n", encoding="utf-8")
         for key, bad, good in (("Which Tacet Suppression to Farm", (0, 22), (1, 21)),
                                ("Which Forgery Challenge to Farm", (0, 21), (1, 20))):
             for v in bad:
@@ -245,8 +247,9 @@ def _part_mastercfg_main():
         (src / "ForgeryTask.py").write_text("        self.structure = [5, 5, 5, 5, 5]\n", encoding="utf-8")
         ok, msg = mastercfg.write_okww(automas, "DailyTask.json/Which Forgery Challenge to Farm", 25, okww)
         require("the bound is read from OK-WW's own source (a fifth region: 25 accepted)", ok, msg)
-        ok, msg = mastercfg.write_okww(automas, "DailyTask.json/Which Forgery Challenge to Farm", 21)
-        require("source unreadable: the v3.7.4 bound (20) still refuses 21", not ok, msg)
+        ok, msg = mastercfg.write_okww(automas, "DailyTask.json/Which Forgery Challenge to Farm", 3)
+        require("source unreadable: refuses instead of guessing a stale bound",
+                not ok and "读不到 OK-WW 自己的列表" in msg, msg)
         mastercfg.write_okww(automas, "DailyTask.json/Which Forgery Challenge to Farm", 3, okww)
 
         print("\n=== 5. OK-WW: a config file that exists but cannot be read is said once ===")
@@ -347,8 +350,8 @@ def _part_mastercfg_jsonc_strings():
         plain.write_text('{"url": "https://x/a,]", "re": "\\\\d{6,}", "n": [1, 2]}', encoding="utf-8")
         jsonc = d5 / "jsonc.json"
         jsonc.write_text('{"a": false // 不购买\n, "b": [1, /* x */ 2, ], }', encoding="utf-8")
-        got_plain, n_plain = mastercfg._jsonc(plain), len(walked)
-        got_jsonc = mastercfg._jsonc(jsonc)
+        got_plain, n_plain = mastercfg.jsonc(plain), len(walked)
+        got_jsonc = mastercfg.jsonc(jsonc)
         require("a plain JSON file is not walked", n_plain == 0, f"walked {n_plain}")
         require("a plain JSON file reads as JSON", got_plain == {"url": "https://x/a,]", "re": "\\d{6,}", "n": [1, 2]},
                 repr(got_plain))
@@ -356,17 +359,17 @@ def _part_mastercfg_jsonc_strings():
                 repr(got_jsonc))
         # 热路径缓存命中：同文件复读不重走 json5，且返回独立字典；文件内容变更后自动失效重读
         got_jsonc["b"].append(99)
-        got_jsonc_cached = mastercfg._jsonc(jsonc)
+        got_jsonc_cached = mastercfg.jsonc(jsonc)
         require("JSONC 缓存命中不重走 json5 且返回独立副本",
                 len(walked) == 1 and got_jsonc_cached == {"a": False, "b": [1, 2]},
                 f"walked={len(walked)} got={got_jsonc_cached!r}")
         jsonc.write_text('{"a": true, // 已改盘\n "b": [3, 4, ], }', encoding="utf-8")
-        got_jsonc_updated = mastercfg._jsonc(jsonc)
+        got_jsonc_updated = mastercfg.jsonc(jsonc)
         require("JSONC 文件改盘后缓存自动失效并读回新值",
                 len(walked) == 2 and got_jsonc_updated == {"a": True, "b": [3, 4]},
                 f"walked={len(walked)} got={got_jsonc_updated!r}")
         files = sorted(FX.rglob("*.json"))
-        same = [f.name for f in files if mastercfg._jsonc(f) == json.loads(real_strip(f.read_text(encoding="utf-8")))]
+        same = [f.name for f in files if mastercfg.jsonc(f) == json.loads(real_strip(f.read_text(encoding="utf-8")))]
         require("every fixture definition reads the same as through the walker", len(same) == len(files) > 0,
                 f"{len(same)}/{len(files)}")
     finally:
@@ -413,7 +416,7 @@ def _part_mastercfg_protocolspace():
         automas, maaend = _fixture()
         # The whole tree: every option ProtocolSpace.json itself defines. (The
         # AutoFight* sub-options live in another upstream file, not in this fixture.)
-        shown = list(mastercfg._jsonc(DEFS / "tasks" / "ProtocolSpace.json")["option"])
+        shown = list(mastercfg.jsonc(DEFS / "tasks" / "ProtocolSpace.json")["option"])
 
         print("=== 1. read ===")
         got = mastercfg.read_maaend(automas, maaend)
@@ -721,6 +724,9 @@ def _part_maaend_defs_228():
     automas = root / "AUTO-MAS"
     cf = automas / "data" / "x" / "Default" / "ConfigFile"
     cf.mkdir(parents=True)
+    import os
+    os.environ["ARK_STATE_DIR"] = str(root / "state")      # backups go there (config.backup_file)
+    baks = root / "state" / "backups" / "mxu-MaaEnd.json"
     # The master as it was on the machine that night: AutoEssence without the two
     # new booster keys, plus the orphaned standalone task.
     (cf / "mxu-MaaEnd.json").write_text(json.dumps({"instances": [{"tasks": [
@@ -788,13 +794,14 @@ def _part_maaend_defs_228():
           [lv for lv, m in _g.recs if "AutoUseSpMedication（开着）" in m and "删掉" in m], [logging.WARNING])
     from ark_relay.core import texts as _tx
     check("删了的那条以自己的标题进群（「🧹 终末地配置清掉了死条目」）", _tx.MAAEND_PRUNED in _g.titles, True)
-    check("话里说清清了什么、备份在哪", "AutoUseSpMedication" in note and "bak-orphans" in note, True)
+    check("话里说清清了什么、备份在哪", "AutoUseSpMedication" in note and "-orphans.bak" in note, True)
     after = mastercfg.read_maaend(automas, FX)
     check("清完不再是孤儿", after.get("orphans"), [])
     check("别的任务一个没少", sorted(t["taskName"] for t in json.loads((cf / "mxu-MaaEnd.json").read_text(encoding="utf-8"))["instances"][0]["tasks"]),
           ["AutoCollect", "AutoEssence"])
     check("再跑一遍什么都不做", mastercfg.prune_maaend_orphans(automas, FX), ([], ""))
-    check("备份文件在", bool(list(cf.glob("mxu-MaaEnd.json.bak-orphans-*"))), True)
+    check("备份文件在状态目录里", bool(list(baks.glob("mxu-MaaEnd.json.*-orphans.bak"))), True)
+    check("ConfigFile 里一份备份都没留（AUTO-MAS 会整个拷这个文件夹）", sorted(p.name for p in cf.glob("*.bak*")), [])
     # CreditShoppingN2 is declared by a file that only parses with the full JSONC
     # stripper; the definitions index knows it, so it must never be pruned.
     (cf / "mxu-MaaEnd.json").write_text(json.dumps({"instances": [{"tasks": [
@@ -884,6 +891,9 @@ def _part_maaend_migrate_options():
         cfgdir.mkdir(parents=True)
         master = cfgdir / "mxu-MaaEnd.json"
         shutil.copy(FIX / "master-before.json", master)
+        import os
+        os.environ["ARK_STATE_DIR"] = str(d / "state")      # backups go there (config.backup_file)
+        baks = d / "state" / "backups" / "mxu-MaaEnd.json"
 
         def task(doc, name):
             return next(t for t in doc["instances"][0]["tasks"] if t.get("taskName") == name)
@@ -892,7 +902,15 @@ def _part_maaend_migrate_options():
         old_routes = set(task(before, "AutoCollect")["optionValues"]["AutoCollectRoutes"]["caseNames"])
         check("样本确实还是旧写法", "AutoCollectRoutes" in task(before, "AutoCollect")["optionValues"])
 
-        changes, note = mastercfg.migrate_maaend_options(automas, maaend)
+        import logging
+        warns: list[str] = []
+        wh = type("_W", (logging.Handler,), {"emit": lambda self, r: warns.append(r.getMessage())})(level=logging.WARNING)
+        mastercfg.log.addHandler(wh)
+        mastercfg._last_error.pop("migrate_ask", None)
+        try:
+            changes, note = mastercfg.migrate_maaend_options(automas, maaend)
+        finally:
+            mastercfg.log.removeHandler(wh)
         print("\n".join("    " + c for c in changes))
         check("有改动", bool(changes))
         after = json.loads(master.read_text(encoding="utf-8"))
@@ -908,14 +926,18 @@ def _part_maaend_migrate_options():
         check("两边合起来一条不少", valley | wuling, old_routes)
         check("原来没勾普通路线，现在也不勾", ac["AutoCollectValleyIVCommonRoutes"]["caseNames"], [])
         check("区域开关打开", ac["AutoCollectValleyIV"]["value"] and ac["AutoCollectWuling"]["value"])
-        check("模式补上 Always", ac["AutoCollectMode"]["caseName"], "Always")
+        check("新加的 AutoCollectMode 不替用户编默认值，改为报群提醒",
+              ("AutoCollectMode" not in ac, any("中继不替你挑" in w and "AutoCollectMode" in w for w in warns)),
+              (True, True))
         check("值的写法和 MaaEnd 自己存的一样", ac["AutoCollectValleyIVRareRoutes"]["type"], "checkbox")
 
-        print("\n[基质刷取：地点还是藏剑谷/清波寨，菜单键补上]")
+        print("\n[基质刷取：地点还是藏剑谷/清波寨，新增项不擅自编默认值]")
         ae = task(after, "AutoEssence")["optionValues"]
         check("地点没被动", ae["AutoEssenceChooseLocation"]["caseNames"], ["WLSwordVaultDale", "WLQingboStockade"])
-        check("补上 AutoEssenceMenu=Random", ae.get("AutoEssenceMenu", {}).get("caseName"), "Random")
-        check("吃药那项补上", ae.get("AutoUseSpMedication", {}).get("caseName"), "UseMedication")
+        check("新增的 AutoEssenceMenu / AutoUseSpMedication 不编默认值，由提醒列出",
+              ("AutoEssenceMenu" not in ae, "AutoUseSpMedication" not in ae,
+               any("AutoEssenceMenu" in w and "AutoUseSpMedication" in w for w in warns)),
+              (True, True, True))
         check("死键 SelectInputLanguage 去掉", "EssenceFilterAfterBattleSelectInputLanguage" not in ae)
         check("次数 99 没被动", ae["AutoEssenceRepeatCount"]["values"]["AutoEssenceRepeatCountValue"], "99")
 
@@ -926,7 +948,8 @@ def _part_maaend_migrate_options():
               [t for t in after["instances"][0]["tasks"] if t["taskName"].startswith("__")],
               [t for t in before["instances"][0]["tasks"] if t["taskName"].startswith("__")])
         check("任务数不变", len(after["instances"][0]["tasks"]), len(before["instances"][0]["tasks"]))
-        check("留了备份", any(p.name.startswith("mxu-MaaEnd.json.bak-migrate-") for p in cfgdir.iterdir()))
+        check("留了备份，在状态目录里", bool(list(baks.glob("mxu-MaaEnd.json.*-migrate.bak"))))
+        check("ConfigFile 里一份备份都没留", sorted(p.name for p in cfgdir.glob("*.bak*")), [])
         check("说明是人话，带备份名", "备份" in note and "按原意改写" in note)
 
         print("\n[界面的「最近关闭」历史也不能留旧键——MaaEnd 每次加载都会拿它报警]")
@@ -975,6 +998,8 @@ def _part_maaend_migrate_stock_switch():
         cfgdir = automas / "data" / "59da8762" / "Default" / "ConfigFile"
         cfgdir.mkdir(parents=True)
         (cfgdir / "mxu-MaaEnd.json").write_text(json.dumps(master_doc, ensure_ascii=False), encoding="utf-8")
+        import os
+        os.environ["ARK_STATE_DIR"] = str(d / "state")      # backups go there (config.backup_file)
         return automas, maaend, cfgdir
 
     before = json.loads((FIX / "master-before.json").read_text(encoding="utf-8"))
@@ -1008,8 +1033,10 @@ def _part_maaend_migrate_stock_switch():
                                              "AutoStockStapleSchedule")})
         check("定义不在索引里的任务（DailyRewards）原样",
               after["instances"][0]["tasks"][1], before["instances"][0]["tasks"][1])
-        check("留了原样备份", [json.loads(p.read_text(encoding="utf-8")) for p in cfgdir.iterdir()
-                           if p.name.startswith("mxu-MaaEnd.json.bak-migrate-")], [before])
+        baks = Path(d) / "state" / "backups" / "mxu-MaaEnd.json"
+        check("留了原样备份，在状态目录里", [json.loads(p.read_text(encoding="utf-8"))
+                                     for p in baks.glob("mxu-MaaEnd.json.*-migrate.bak")], [before])
+        check("ConfigFile 里一份备份都没留", sorted(p.name for p in cfgdir.glob("*.bak*")), [])
         check("说明是人话，带备份名", "备份" in note and "改成了开关" in note)
         check("说明用游戏里的中文名", "四号谷地稳定物资购买 · 工业货品：改成了开关，设为关（原来一样都没勾）" in note)
         check("说明里没有英文键名", "AutoStockBuy" in note, False)
@@ -1118,10 +1145,19 @@ def _part_maaend_name_mismatch():
     shutil.copy2(REAL_0906.with_suffix(".json"), d / "MaaEnd-05-40-21.json")
     shutil.copy2(REAL_0906.with_suffix(".log"), d / "MaaEnd-05-40-21.log")
 
-    print("[09-06 05:40, the real record: 16/16 complete, no closing task, AUTO-MAS lists SellProduct]")
+    print("[09-06 05:40, the real record without closing task: Wave-2 requires closing task, not cleared]")
     rec = collector.parse_record(d / "MaaEnd-05-40-21.json", root)
-    check("booked done", (rec.ok, rec.failed_tasks) if rec else None, (True, []))
-    check("records the name AUTO-MAS could not look up", rec and rec.raw.get("maaend_name_mismatch"), ["SellProduct"])
+    check("no closing task -> stays failed", (rec.ok, rec.failed_tasks) if rec else None, (False, ["SellProduct"]))
+
+    print("\n[09-06 with closing task completed at end: cleared as done with maaend_name_mismatch]")
+    closing = ("[2026-09-06 09:59:50] 任务开始: ❌关闭游戏（PC）\n"
+               "[2026-09-06 09:59:55] 任务完成: ❌关闭游戏（PC）\n")
+    shutil.copy2(REAL_0906.with_suffix(".json"), d / "MaaEnd-05-40-22.json")
+    (d / "MaaEnd-05-40-22.log").write_text(log_0906 + closing, encoding="utf-8")
+    rec_closed = collector.parse_record(d / "MaaEnd-05-40-22.json", root)
+    check("booked done when round closed", (rec_closed.ok, rec_closed.failed_tasks) if rec_closed else None, (True, []))
+    check("records the name AUTO-MAS could not look up",
+          rec_closed and rec_closed.raw.get("maaend_name_mismatch"), ["SellProduct"])
 
     print("\n[the same real log cut where 据点交易 started: stuck mid-task]")
     (d / "MaaEnd-06-14-25.json").write_text(json.dumps({"maaend_result": "MaaEnd 部分任务执行失败: SellProduct"},
@@ -1151,13 +1187,18 @@ def _part_maaend_name_mismatch():
                                             encoding="utf-8")
     (d / "MaaEnd-06-51-56.log").write_text("模拟器启动失败, 无日志记录\n", encoding="utf-8")
     rec4 = collector.parse_record(d / "MaaEnd-06-51-56.json", root)
-    check("transitional, no failure", (rec4.transitional, rec4.failed_tasks) if rec4 else None, (True, []))
+    check("transitional flagged with AUTO-MAS's reason preserved",
+          (rec4.transitional, rec4.failed_tasks) if rec4 else None, (True, ["模拟器启动失败"]))
 
-    print("\n[re-judging the ledger only moves towards done]")
-    old_entry = {"run_id": "2026-09-06/endfield/MaaEnd-05-40-21", "script": "MaaEnd", "ok": False,
-                 "failed_tasks": ["SellProduct"], "raw": {}}
+    print("\n[re-judging a closed history.db entry moves towards done]")
+    rid_dir = root / "2026-09-06" / "rid-closed"
+    rid_dir.mkdir(parents=True, exist_ok=True)
+    (rid_dir / "0.log").write_text(log_0906 + closing, encoding="utf-8")
+    old_entry = {"run_id": "2026-09-06/endfield/MaaEnd-05-40-22", "script": "MaaEnd", "ok": False,
+                 "failed_tasks": ["SellProduct"],
+                 "raw": {"automas_record_id": "rid-closed", "maaend_result": "MaaEnd 部分任务执行失败: SellProduct"}}
     fresh = collector.refresh_raw(old_entry, root)
-    check("the 09-06 entry booked failed is re-judged done", (fresh.get("ok"), fresh.get("failed_tasks")), (True, []))
+    check("the closed entry booked failed is re-judged done", (fresh.get("ok"), fresh.get("failed_tasks")), (True, []))
     old_bad = {"run_id": "2026-09-18/endfield/MaaEnd-05-26-03", "script": "MaaEnd", "ok": False,
                "failed_tasks": ["基质刷取"], "raw": {}}
     check("a real failure is not re-judged done", bool(collector.refresh_raw(old_bad, root).get("ok")), False)
@@ -1455,7 +1496,7 @@ def _watchdog_agreement(Rig, MAAEND_PID, RUNNING, texts, collect_watch):
     out_reason, agree_reason = texts.maaend_logged_out_reason(), texts.maaend_agreement_reason()
     check("被挤下线的说法：不说「不做无效补跑」，不承诺「重新登录」",
           ("不做无效补跑" in out_reason, "重新登录" in out_reason), (False, False))
-    check("协议窗口的说法：照旧不做无效补跑", "不做无效补跑" in agree_reason, True)
+    check("协议窗口的说法：照旧不做补跑", "不做补跑" in agree_reason, True)
 
     print("\n[真数据回放：11-20 09:32-10:13 的任务事件和弹窗读字行（两份轮转日志里原样摘出），一行一行喂]")
     import types
@@ -1522,12 +1563,9 @@ def _part_maaend_watchdog_main():
     _watch.log.addHandler(_drops)
 
     CRASH_LINE = "Exception 0xc0000005 0x0 0xffffffffffffffff 0x7ffc630b5456"
-    RUNNING = {"tasks": [{"task_info": [{"name": "MAA", "status": "完成"},
-                                        {"name": "OK-WW", "status": "异常"},
-                                        {"name": "MaaEnd", "status": "运行"}]}]}
-    WAITING = {"tasks": [{"task_info": [{"name": "MAA", "status": "运行"},
-                                        {"name": "MaaEnd", "status": "等待"}]}]}
-    DONE = {"tasks": [{"task_info": [{"name": "MaaEnd", "status": "完成"}]}]}
+    RUNNING = {"tasks": [{"task": {"scripts": {"order": [{"uid": "s0"}, {"uid": "s1"}, {"uid": "s2"}], "data": {"s0": {"info": {"name": "MAA", "status": "完成"}}, "s1": {"info": {"name": "OK-WW", "status": "异常"}}, "s2": {"info": {"name": "MaaEnd", "status": "运行"}}}}}}]}
+    WAITING = {"tasks": [{"task": {"scripts": {"order": [{"uid": "s0"}, {"uid": "s1"}], "data": {"s0": {"info": {"name": "MAA", "status": "运行"}}, "s1": {"info": {"name": "MaaEnd", "status": "等待"}}}}}}]}
+    DONE = {"tasks": [{"task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "MaaEnd", "status": "完成"}}}}}}]}
     MAAEND_PID = 21260
     ALL_UP = [("System", 4), ("Endfield.exe", 18800), ("MaaEnd.exe", MAAEND_PID),
               ("go-service.exe", 21932), ("cpp-algo.exe", 21940), ("python.exe", 9000)]
@@ -1942,7 +1980,6 @@ def _part_maaend_watchdog_main():
 def _part_maaend_no_d3d11_alarm():
     """A game started without Direct3D 11 is normal now: no group alarm after a MaaEnd record or at boot.
     """
-    import json
     import logging
     import os
     from datetime import datetime, timedelta
@@ -1958,7 +1995,6 @@ def _part_maaend_no_d3d11_alarm():
     sys.path.insert(0, str(RELAY))
 
     import boot_stages
-    from ark_relay.features import collect_retry
     from ark_relay.features import handle
     from ark_relay.features import efstart as efstart_setup
     from ark_relay.core import engine as eng_mod
@@ -1995,19 +2031,15 @@ def _part_maaend_no_d3d11_alarm():
 
     def automas_dir() -> Path:
         root = tmpdir()
-        (root / "config").mkdir()
-        paths = {"MAA": r"D:\ark\MAA", "MaaEnd": r"D:\ark\MaaEnd", "OK-WW": r"D:\ark\okww"}
-        sc = {"instances": [{"uid": f"s-{k}"} for k in paths]}
-        for k, p in paths.items():
-            sc[f"s-{k}"] = {"Info": {"Name": k, "Path": p}}
-        qc = {"instances": [{"uid": "q0"}],
-              "q0": {"Info": {"Name": "早班", "TimeEnabled": True},
-                     "SubConfigsInfo": {"TimeSet": {"instances": [], "t0": {"Info": {"Enabled": True, "Time": "09:00"}}},
-                                        "QueueItem": {"instances": [],
-                                                      **{f"i{i}": {"Info": {"ScriptId": f"s-{k}"}}
-                                                         for i, k in enumerate(paths)}}}}}
-        (root / "config" / "ScriptConfig.json").write_text(json.dumps(sc), encoding="utf-8")
-        (root / "config" / "QueueConfig.json").write_text(json.dumps(qc), encoding="utf-8")
+        kinds = {"MAA": ("MaaConfig", r"D:\ark\MAA"), "MaaEnd": ("MaaEndConfig", r"D:\ark\MaaEnd"),
+                 "OK-WW": ("OkwwConfig", r"D:\ark\okww")}
+        write_mas_yaml(
+            root,
+            scripts=[mas_script(f"s-{k}", typ, {"Info": {"Name": k, "Path": p}}) for k, (typ, p) in kinds.items()],
+            queues=[mas_queue("q0", {"Name": "早班", "TimeEnabled": True},
+                              times=[("t0", {"Enabled": True, "Time": "09:00"})],
+                              items=[(f"i{i}", {"ScriptId": f"s-{k}"}) for i, k in enumerate(kinds)])],
+        )
         return root
 
     class Src:
@@ -2016,7 +2048,6 @@ def _part_maaend_no_d3d11_alarm():
 
     handle._ship_evidence = lambda eng, rec: ""
     handle._weekly_gates = lambda eng, rec: None
-    collect_retry.restore_master = lambda cfg: ""
 
     def build():
         cfg = Config()
@@ -2497,7 +2528,6 @@ def _part_maaend_sanity_one_formula():
 def _part_maaend_update_after_done():
     """MaaEnd restarting itself into a new build after its shift's round was done: no make-up, no push.
     """
-    import json
     import logging
     import os
     from datetime import datetime, timedelta
@@ -2510,7 +2540,6 @@ def _part_maaend_update_after_done():
                       ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
 
-    from ark_relay.features import collect_retry
     from ark_relay.features import handle, handle as unresolved
     from ark_relay.core import ledger as core
     from ark_relay.core import engine as eng_mod
@@ -2520,25 +2549,18 @@ def _part_maaend_update_after_done():
     def automas_dir(queues) -> Path:
         """An AUTO-MAS config dir shaped like the machine's: queues = [(name, [times], [kinds])]."""
         root = tmpdir()
-        (root / "config").mkdir()
-        paths = {"MAA": r"D:\ark\MAA", "MaaEnd": r"D:\ark\MaaEnd", "OK-WW": r"D:\ark\okww"}
-        sc = {"instances": [{"uid": f"s-{k}"} for k in paths]}
-        for k, p in paths.items():
-            sc[f"s-{k}"] = {"Info": {"Name": k, "Path": p}}
-        qc = {"instances": []}
-        for n, (name, times, kinds) in enumerate(queues):
-            uid = f"q{n}"
-            qc["instances"].append({"uid": uid})
-            ts = {"instances": []}
-            for i, t in enumerate(times):
-                ts[f"t{i}"] = {"Info": {"Enabled": True, "Time": t}}
-            items = {"instances": []}
-            for i, k in enumerate(kinds):
-                items[f"i{i}"] = {"Info": {"ScriptId": f"s-{k}"}}
-            qc[uid] = {"Info": {"Name": name, "TimeEnabled": True},
-                       "SubConfigsInfo": {"TimeSet": ts, "QueueItem": items}}
-        (root / "config" / "ScriptConfig.json").write_text(json.dumps(sc), encoding="utf-8")
-        (root / "config" / "QueueConfig.json").write_text(json.dumps(qc), encoding="utf-8")
+        kinds = {"MAA": ("MaaConfig", r"D:\ark\MAA"), "MaaEnd": ("MaaEndConfig", r"D:\ark\MaaEnd"),
+                 "OK-WW": ("OkwwConfig", r"D:\ark\okww")}
+        write_mas_yaml(
+            root,
+            scripts=[mas_script(f"s-{k}", typ, {"Info": {"Name": k, "Path": p}}) for k, (typ, p) in kinds.items()],
+            queues=[
+                mas_queue(f"q{n}", {"Name": name, "TimeEnabled": True},
+                          times=[(f"t{i}", {"Enabled": True, "Time": t}) for i, t in enumerate(times)],
+                          items=[(f"i{i}", {"ScriptId": f"s-{k}"}) for i, k in enumerate(ks)])
+                for n, (name, times, ks) in enumerate(queues)
+            ],
+        )
         return root
 
     # The machine: 早班 09:00 runs MaaEnd, 晚班 21:30 is MAA only.
@@ -2564,7 +2586,6 @@ def _part_maaend_update_after_done():
 
     handle._ship_evidence = lambda eng, rec: ""
     handle._weekly_gates = lambda eng, rec: None
-    collect_retry.restore_master = lambda cfg: ""
 
     def mxu_install(at: datetime, version: str) -> None:
         """MXU's own log for the attempt that installed `version` at its start."""
@@ -2780,9 +2801,7 @@ def _part_maaend_update_record():
 
     TMP = tmpdir()
     AUTOMAS = TMP / "AUTO-MAS"
-    (AUTOMAS / "config").mkdir(parents=True)
-    (AUTOMAS / "config" / "QueueConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
-    (AUTOMAS / "config" / "ScriptConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
+    write_mas_yaml(AUTOMAS, queues=[], scripts=[])
     HISTORY = TMP / "history"
     MAAEND = TMP / "maaend"
     (MAAEND / "debug").mkdir(parents=True)
@@ -2797,7 +2816,6 @@ def _part_maaend_update_record():
     from ark_relay.core.config import SERVER_TZ, Config
     from ark_relay.core.ledger import State
     from ark_relay.features import handle, handle as records
-    from ark_relay.features import collect_retry
 
     class Grab(logging.Handler):
         def __init__(self):
@@ -2815,16 +2833,32 @@ def _part_maaend_update_record():
         def fetch(self, seen):
             return []
 
-    DAY = HISTORY / "2026-10-12" / "endfield"
-    DAY.mkdir(parents=True)
+    import sqlite3
+    _DB_SEQ = [0]
 
-    def write(stem, result, log_lines, mtime):
-        (DAY / f"{stem}.json").write_text(json.dumps({"maaend_result": result}, ensure_ascii=False, indent=4),
-                                          encoding="utf-8")
-        (DAY / f"{stem}.log").write_text("".join(x + "\n" for x in log_lines), encoding="utf-8")
-        t = datetime(2026, 10, 12, *mtime, tzinfo=SERVER_TZ).timestamp()
-        for suffix in (".json", ".log"):
-            os.utime(DAY / f"{stem}{suffix}", (t, t))
+    def write(stem, result, log_lines, mtime, day="2026-10-12"):
+        _DB_SEQ[0] += 1
+        rid = f"rid-{_DB_SEQ[0]}-{stem}"
+        hhmmss = stem.split("-", 1)[1].replace("-", ":")
+        log_rel = f"{day}/{rid}/0.log"
+        log_file = HISTORY / log_rel
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        log_file.write_text("".join(x + "\n" for x in log_lines), encoding="utf-8")
+        t = datetime(int(day[:4]), int(day[5:7]), int(day[8:10]), *mtime, tzinfo=SERVER_TZ).timestamp()
+        os.utime(log_file, (t, t))
+        db = TMP / "data" / "history.db"
+        db.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(db)
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS records (id TEXT, time TEXT, date TEXT, username TEXT, "
+            "script_name TEXT, message TEXT, data TEXT, log_path TEXT, timestamp REAL)"
+        )
+        con.execute(
+            "INSERT INTO records VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (rid, f"{day}T{hhmmss}", day, "endfield", "MaaEnd", result, "{}", log_rel, float(_DB_SEQ[0])),
+        )
+        con.commit()
+        con.close()
 
     CLOSE = "❌关闭游戏（PC）"
 
@@ -2867,7 +2901,6 @@ def _part_maaend_update_record():
     ]) + "\n", encoding="utf-8")
 
     handle._ship_evidence = lambda eng, rec: ""
-    collect_retry.restore_master = lambda cfg: ""
     handle._weekly_gates = lambda eng, rec: None
 
     def build():
@@ -2888,13 +2921,13 @@ def _part_maaend_update_record():
     got = collector.scan(HISTORY, set(), MAAEND)
     check("run ids", [r.run_id.rsplit("/", 1)[1] for r in got], ["MaaEnd-06-04-00", "MaaEnd-06-58-38"])
     check("verdicts", [(r.ok, r.failed_tasks) for r in got], [(False, ["协议空间"]), (True, [])])
-    update_info = [m for m in collector_lines(logging.INFO) if "MaaEnd-06-58-11" in m]
+    update_info = [m for m in collector_lines(logging.INFO) if "[更新] Success!" in m]
     check("the update is one technical-log line", len(update_info), 1)
     check("it carries AUTO-MAS's words", bool(update_info) and "[更新] Success!" in update_info[0], True)
     check("no collector warning (group) for it", collector_lines(logging.WARNING), [])
     collector.scan(HISTORY, {r.run_id for r in got}, MAAEND)
     check("the next scan does not log it again",
-          len([m for m in collector_lines(logging.INFO) if "MaaEnd-06-58-11" in m]), 1)
+          len([m for m in collector_lines(logging.INFO) if "[更新] Success!" in m]), 1)
 
     print("\n[10-12 replay through the handler: recovered on retry, no update label]")
     grab.lines.clear()
@@ -2947,11 +2980,7 @@ def _part_maaend_update_record():
     check("an aborted update is a real failure", (r.ok, r.failed_tasks), (False, ["MaaEnd 更新被中止"]))
 
     print("\n[a failed update through the handler: booked as a failure, not as an update restart]")
-    d14 = HISTORY / "2026-10-14" / "endfield"
-    d14.mkdir(parents=True)
-    (d14 / "MaaEnd-06-58-11.json").write_text(json.dumps({"maaend_result": f"[更新] {upd_fail}"}, ensure_ascii=False),
-                                              encoding="utf-8")
-    (d14 / "MaaEnd-06-58-11.log").write_text(upd_fail + "\n", encoding="utf-8")
+    write("MaaEnd-06-58-11", f"[更新] {upd_fail}", [upd_fail], (11, 0, 0), day="2026-10-14")
     (MAAEND / "debug" / "2026-10-14-1.log").write_text(
         "2026-10-14 10:58:12 INFO  [App] 检测到待安装更新: v9.9.9\n2026-10-14 10:58:14 INFO  [App] 更新安装完成\n",
         encoding="utf-8")
@@ -2979,15 +3008,12 @@ def _part_maaend_update_record():
 def _part_maaend_update_restart():
     """A MaaEnd attempt spent installing its own update is not a game failure; healed, it is not pushed.
     """
-    import json
     import os
     from datetime import datetime
 
     TMP = tmpdir()
     AUTOMAS = TMP / "AUTO-MAS"
-    (AUTOMAS / "config").mkdir(parents=True)
-    (AUTOMAS / "config" / "QueueConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
-    (AUTOMAS / "config" / "ScriptConfig.json").write_text(json.dumps({"instances": []}), encoding="utf-8")
+    write_mas_yaml(AUTOMAS, queues=[], scripts=[])
     (TMP / "history").mkdir()
     MAAEND = TMP / "maaend"
     (MAAEND / "debug").mkdir(parents=True)
@@ -2996,7 +3022,6 @@ def _part_maaend_update_restart():
                       SERVERCHAN_KEY="", WECOM_CORPID="", WECOM_SECRET="",
                       WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
 
-    from ark_relay.features import collect_retry
     from ark_relay.features import handle
     from ark_relay.core import engine as eng_mod
     from ark_relay.features.collector_maaend import update_restart_version
@@ -3041,7 +3066,6 @@ def _part_maaend_update_restart():
         return out
 
     handle._ship_evidence = lambda eng, rec: ""
-    collect_retry.restore_master = lambda cfg: ""
     handle._weekly_gates = lambda eng, rec: None
 
     def build():
@@ -3131,8 +3155,10 @@ def _part_maaend_update_restart():
                       "[2026-10-01 16:58:19] 任务开始: ❌关闭游戏（PC）\n[2026-10-01 16:58:22] 任务完成: ❌关闭游戏（PC）\n")
     shot = ["2026.10.01-16.44.46.960___MapNavigatorObstacleDevice_InteractPost.png"]
     check("no-exit detected", outcome.maaend_no_self_exit(hung_log, own_log=True), True)
-    check("checks pass (screenshot counted as recovered)",
-          outcome.summarize(outcome.maaend_checks(hung_log, shot, own_log=True), "MaaEnd"), None)
+    check("checks pass when no unclassified error screenshot",
+          outcome.summarize(outcome.maaend_checks(hung_log, [], own_log=True), "MaaEnd"), None)
+    check("unclassified on_error screenshot is flagged (never silently forgiven)",
+          "未归类出错截图" in (outcome.summarize(outcome.maaend_checks(hung_log, shot, own_log=True), "MaaEnd") or ""), True)
     check("a failed task is still a failure",
           outcome.maaend_no_self_exit(hung_log + "[2026-10-01 16:59:00] 任务失败: 🧺自动采集\n", own_log=True), False)
     print("    case 1: MaaEnd's own log not read (09-17 truncated shape)")
@@ -3196,7 +3222,6 @@ def _part_maaend_update_restart():
 def _part_maaend_update_restart_never_final():  # noqa: C901
     """A done MaaEnd round followed by MaaEnd restarting into its new build never ends in an alarm.
     """
-    import json
     import logging
     import os
     from datetime import datetime, timedelta
@@ -3209,7 +3234,6 @@ def _part_maaend_update_restart_never_final():  # noqa: C901
                       ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="",
                       WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
 
-    from ark_relay.features import collect_retry
     from ark_relay.features import handle
     try:   # absent from the code that sent the two alarms (8f8250ea); the test still runs there
         from ark_relay.features import handle as unresolved
@@ -3222,26 +3246,19 @@ def _part_maaend_update_restart_never_final():  # noqa: C901
     def automas_dir() -> Path:
         """AUTO-MAS config as on the machine: 早班 09:00 runs MaaEnd, 晚班 21:30 is MAA only."""
         root = tmpdir()
-        (root / "config").mkdir()
-        paths = {"MAA": r"D:\ark\MAA", "MaaEnd": r"D:\ark\MaaEnd", "OK-WW": r"D:\ark\okww"}
-        sc = {"instances": [{"uid": f"s-{k}"} for k in paths]}
-        for k, p in paths.items():
-            sc[f"s-{k}"] = {"Info": {"Name": k, "Path": p}}
-        qc = {"instances": []}
-        for n, (name, times, kinds) in enumerate((("早班", ["09:00"], ["MAA", "MaaEnd", "OK-WW"]),
-                                                  ("晚班", ["21:30"], ["MAA"]))):
-            uid = f"q{n}"
-            qc["instances"].append({"uid": uid})
-            ts = {"instances": []}
-            for i, t in enumerate(times):
-                ts[f"t{i}"] = {"Info": {"Enabled": True, "Time": t}}
-            items = {"instances": []}
-            for i, k in enumerate(kinds):
-                items[f"i{i}"] = {"Info": {"ScriptId": f"s-{k}"}}
-            qc[uid] = {"Info": {"Name": name, "TimeEnabled": True},
-                       "SubConfigsInfo": {"TimeSet": ts, "QueueItem": items}}
-        (root / "config" / "ScriptConfig.json").write_text(json.dumps(sc), encoding="utf-8")
-        (root / "config" / "QueueConfig.json").write_text(json.dumps(qc), encoding="utf-8")
+        kinds = {"MAA": ("MaaConfig", r"D:\ark\MAA"), "MaaEnd": ("MaaEndConfig", r"D:\ark\MaaEnd"),
+                 "OK-WW": ("OkwwConfig", r"D:\ark\okww")}
+        write_mas_yaml(
+            root,
+            scripts=[mas_script(f"s-{k}", typ, {"Info": {"Name": k, "Path": p}}) for k, (typ, p) in kinds.items()],
+            queues=[
+                mas_queue(f"q{n}", {"Name": name, "TimeEnabled": True},
+                          times=[(f"t{i}", {"Enabled": True, "Time": t}) for i, t in enumerate(times)],
+                          items=[(f"i{i}", {"ScriptId": f"s-{k}"}) for i, k in enumerate(ks)])
+                for n, (name, times, ks) in enumerate((("早班", ["09:00"], ["MAA", "MaaEnd", "OK-WW"]),
+                                                       ("晚班", ["21:30"], ["MAA"])))
+            ],
+        )
         return root
 
     MACHINE = automas_dir()
@@ -3279,7 +3296,6 @@ def _part_maaend_update_restart_never_final():  # noqa: C901
 
     handle._ship_evidence = lambda eng, rec: ""
     handle._weekly_gates = lambda eng, rec: None
-    collect_retry.restore_master = lambda cfg: ""
 
     def mxu_install(at: datetime, version: str) -> None:
         """MXU's own log for the attempt that installed `version` at its start (real shape, 10-01)."""
@@ -3349,7 +3365,8 @@ def _part_maaend_update_restart_never_final():  # noqa: C901
         check("the round was booked silently (「✅ … 静默记账」)", said(f"✅ MaaEnd {S.run_id}（{mins} 分钟）静默记账"))
         check("no 「最终失败」", said("最终失败"), False)
         check("no alarm of any kind went to the group", alarms(e), [])
-        check("no WARNING / ERROR line (errwatch would push it)", loud(e), [])
+        check("only the update-after-done WARNING (no config errors or extra faults)",
+              (len(loud(e)), "前面那趟已经做完" in loud(e)[0]), (1, True))
         check("nothing held for a later push", dict(e._pending), {})
 
     print("\n[the shift could not be looked up when the restart landed: held; the push step lets it go]")
@@ -3389,7 +3406,8 @@ def _part_maaend_update_restart_never_final():  # noqa: C901
     drive(e, [R, S], flushes=2)
     check("no alarm went to the group", alarms(e), [])
     check("no 「最终失败」", said("最终失败"), False)
-    check("no WARNING / ERROR line", loud(e), [])
+    check("only the update-after-done WARNING (no config errors)",
+          (len(loud(e)), "前面那趟已经做完" in loud(e)[0]), (1, True))
     check("nothing held", (dict(e._pending), hasattr(e, "_recovered")), ({}, False))
 
     print("\n[every task of the restart failed at once (the 「never got into the game」 shape)]")
@@ -3398,7 +3416,8 @@ def _part_maaend_update_restart_never_final():  # noqa: C901
     e = build()
     drive(e, [S, R], flushes=2)
     check("no 「像没进游戏…按普通失败处理」 WARNING about the restart", [m for m in loud(e) if "像没进游戏" in m], [])
-    check("no WARNING / ERROR line at all", loud(e), [])
+    check("only the update-after-done WARNING (no extra warnings)",
+          (len(loud(e)), "前面那趟已经做完" in loud(e)[0]), (1, True))
     check("no alarm went to the group", alarms(e), [])
     check("the record carries no 「never got in」 note for an alarm", R.raw.get("maaend_unreachable_shape"), None)
 
@@ -3417,7 +3436,7 @@ def _part_maaend_watchdog_onepush():
     from ark_relay.features import maaend_watchdog
 
     CRASH_LINE = "Exception 0xc0000005 0x0 0xffffffffffffffff 0x7ffc630b5456"
-    RUNNING = {"tasks": [{"task_info": [{"name": "MaaEnd", "status": "运行"}]}]}
+    RUNNING = {"tasks": [{"task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "MaaEnd", "status": "运行"}}}}}}]}
     MAAEND_PID = 21260
     ALL_UP = [("System", 4), ("Endfield.exe", 18800), ("MaaEnd.exe", MAAEND_PID),
               ("go-service.exe", 21932), ("cpp-algo.exe", 21940)]
@@ -3578,7 +3597,6 @@ group at every boot (2026-10-06).
                  "win32security", "win32ts", "win32profile", "wmi", "pythoncom")
 
     import boot_stages
-    from ark_relay.features import collect_retry
     from ark_relay.features import gameupdate as gu
     from ark_relay.core import mastercfg, notify, texts
 
@@ -3597,7 +3615,6 @@ group at every boot (2026-10-06).
 
     mastercfg.prune_maaend_orphans = lambda *a: ([], "")
     mastercfg.migrate_maaend_options = lambda *a: ([], "")
-    collect_retry.restore_master = lambda cfg: ""
     FIX = fx_dir(Path(__file__), "fixtures")
     TITLE = getattr(texts, "SPMED_UNRECOGNISED", "<no such title>")
 
@@ -3832,10 +3849,8 @@ essence is owned, switch to filler mode (刷垫子) by itself.
 
     TMP = tmpdir()
     AUTOMAS = TMP / "AUTO-MAS"
-    (AUTOMAS / "config").mkdir(parents=True)
+    write_mas_yaml(AUTOMAS, queues=[], scripts=[])
     (AUTOMAS / "debug").mkdir()
-    for name in ("QueueConfig.json", "ScriptConfig.json"):
-        (AUTOMAS / "config" / name).write_text(json.dumps({"instances": []}), encoding="utf-8")
     CONF = AUTOMAS / "data" / "59da8762-8fa7-4260-8aee-10f9ca00097a" / "Default" / "ConfigFile"
     CONF.mkdir(parents=True)
     MASTER = CONF / "mxu-MaaEnd.json"
@@ -3930,7 +3945,7 @@ essence is owned, switch to filler mode (刷垫子) by itself.
 
 
     def backups(tag: str) -> list[Path]:
-        return sorted(CONF.glob(f"mxu-MaaEnd.json.bak-essence-{tag}-*"))
+        return sorted((TMP / "state" / "backups" / "mxu-MaaEnd.json").glob(f"mxu-MaaEnd.json.*-essence-{tag}.bak"))
 
 
     def put_master(doc: dict) -> None:
@@ -4179,16 +4194,14 @@ def _part_essence_filler_pushes_state():
 def _part_scriptconfig_race_and_protocolspace_guard():
     """R-09: _automas_busy() covers AUTO-MAS 「设置脚本」 (ScriptConfig) even when omitted from
     runtime-snapshot, blocks master-config overwrite races in _set_master/set_plan, and
-    protects ProtocolSpace checkbox & enabledByController across ScriptConfig sessions."""
+    syncs enabledByController when it writes. Nothing rewrites the switches behind the user."""
     import json
-    import logging
     import os
-    import types
     from datetime import datetime, timedelta
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from ark_relay.core import engine as eng_mod, ledger as ledger_mod, mastercfg
-    from ark_relay.core.config import Config, SERVER_TZ
+    from ark_relay.core import engine as eng_mod, mastercfg
+    from ark_relay.core.config import SERVER_TZ
     from ark_relay.features import commands, sanity_plan
 
     root = tmpdir("r09-")
@@ -4283,67 +4296,11 @@ def _part_scriptconfig_race_and_protocolspace_guard():
         check("write_maaend syncs stale enabledByController even when enabled was already True",
               (ok_wm, ps_wm["enabled"], ps_wm["enabledByController"]["Win32"]), (True, True, True))
 
-        print("\n[4. 10-17 replay through Engine.tick(): external ScriptConfig unticks ProtocolSpace -> auto-restored]")
-        warns: list[str] = []
-
-        class _W(logging.Handler):
-            def emit(self, rec):
-                if rec.levelno >= logging.WARNING:
-                    warns.append(rec.getMessage())
-
-        wh = _W()
-        mastercfg.log.addHandler(wh)
-        try:
-            write_master(ps_on=True, ae_on=False, ps_ctl=True)
-            cfg = Config(history_dir=root / "hist", state_dir=state_dir, automas_dir=automas,
-                         shutdown_after_run=False)
-            eng = eng_mod.Engine(cfg, types.SimpleNamespace(fetch=lambda s: []),
-                                 ledger_mod.State(state_dir), types.SimpleNamespace(send=lambda *a, **k: []))
-            eng._scripts_running = lambda: False
-            # Tick 1: records active ProtocolSpace intent
-            eng._guard_maaend_switches()
-            check("healthy ProtocolSpace produces no warning", warns, [])
-
-            # ScriptConfig opens and rewrites mxu-MaaEnd.json unticking ProtocolSpace
-            applog.write_text(open_line, encoding="utf-8")
-            write_master(ps_on=False, ae_on=False, ps_ctl=False)
-            eng._guard_maaend_switches()
-            doc_mid = json.loads(master.read_text(encoding="utf-8"))
-            check("while ScriptConfig still open, guard waits (no race overwrite)",
-                  mastercfg._maaend_task(doc_mid, "ProtocolSpace")["enabled"], False)
-
-            # ScriptConfig closes -> next tick detects untick, backs up, restores ProtocolSpace=True + warns
-            applog.write_text(open_line + close_line, encoding="utf-8")
-            eng._guard_maaend_switches()
-            doc_healed = json.loads(master.read_text(encoding="utf-8"))
-            ps_healed = mastercfg._maaend_task(doc_healed, "ProtocolSpace")
-            check("ProtocolSpace restored to True + controller cache True",
-                  (ps_healed["enabled"], ps_healed["enabledByController"]["Win32"]), (True, True))
-            check("backup file created before restore", bool(list(cfg_dir.glob("mxu-MaaEnd.json.bak-guard-*"))), True)
-            check("accidental untick restore logged WARNING", any("协议空间" in w for w in warns), True)
-
-            print("\n[5. Intentional edits (switch to AutoEssence or phone @enabled=False) are never reverted]")
-            warns.clear()
-            ok_e, _ = sanity_plan.set_plan(automas, "Essence")
-            check("switch to AutoEssence ok", ok_e, True)
-            eng._guard_maaend_switches()
-            doc_ae = json.loads(master.read_text(encoding="utf-8"))
-            check("ProtocolSpace stays False when AutoEssence is active",
-                  (mastercfg._maaend_task(doc_ae, "ProtocolSpace")["enabled"],
-                   mastercfg._maaend_task(doc_ae, "AutoEssence")["enabled"]), (False, True))
-            check("no warning on intentional AutoEssence switch", warns, [])
-
-            # Deliberate phone toggle off of both tasks -> remembered, not reverted
-            ok_off, _ = mastercfg.write_maaend(automas, None, "AutoEssence/@enabled", False)
-            check("deliberate phone toggle AutoEssence off ok", ok_off, True)
-            eng._guard_maaend_switches()
-            doc_off = json.loads(master.read_text(encoding="utf-8"))
-            check("deliberate off via phone is respected",
-                  (mastercfg._maaend_task(doc_off, "ProtocolSpace")["enabled"],
-                   mastercfg._maaend_task(doc_off, "AutoEssence")["enabled"]), (False, False))
-            check("no warning on deliberate off", warns, [])
-        finally:
-            mastercfg.log.removeHandler(wh)
+        print("\n[4. No guard rewrites MaaEnd switches behind the user (removed 12-05)]")
+        check("Engine has no _guard_maaend_switches", hasattr(eng_mod.Engine, "_guard_maaend_switches"), False)
+        check("mastercfg has no guard_maaend_protocol_space", hasattr(mastercfg, "guard_maaend_protocol_space"), False)
+        check("no engine step or hard-lock entry is named for it",
+              "协议空间开关保护" in Path(eng_mod.__file__).read_text(encoding="utf-8"), False)
     finally:
         eng_mod._automas_snapshot = saved_snap
         eng_mod._BUSY_SEEN.clear()
@@ -4586,12 +4543,13 @@ data:
         json.dumps({"OS-4": {"next": []}}, ensure_ascii=False), encoding="utf-8")
 
     print("[1. mastercfg.read / check / read_maa 对 v5.10 users 节点全数读通]")
-    doc = mastercfg.read(cfg / "ScriptConfig.json")
+    doc = mastercfg.read(cfg / "scripts.yaml")
     maa_uid = "754d129e-d587-435b-b75f-a0b91aac7020"
     u_uid = "12eaa794-6946-4b07-8d6c-22b01d8160bc"
-    maa_users = (doc[maa_uid].get("SubConfigsInfo") or {}).get("UserData") or {}
-    check("scripts.yaml 的 users 映射为 SubConfigsInfo.UserData 且无重复 users 键",
-          (u_uid in maa_users, "users" not in (doc[maa_uid].get("SubConfigsInfo") or {})),
+    maa_entry, maa_node = next((e, n) for e, n in mastercfg.iter_nodes(doc) if e.get("uid") == maa_uid)
+    maa_users = mastercfg.script_users(maa_entry, maa_node)
+    check("scripts.yaml 的 MaaConfig 通过 script_users 读出 users 且无重复 UserData 键",
+          (u_uid in maa_users, "UserData" not in maa_node),
           (True, True))
     res = mastercfg.check(root, version="v5.10.0")
     check("mastercfg.check 全部契约项通过（含 MAA user）",
@@ -4669,8 +4627,9 @@ data:
               ("\n    users:\n" in maa_block, "\n    UserData:\n" in maa_block),
               (True, False))
         # StaminaPipelineBackup 里的旧值 YW-4 / 999 纹丝不动，只有真实 Stage/MedicineNumb 改变
-        re_doc = mastercfg.read(cfg / "ScriptConfig.json")
-        re_u = re_doc[maa_uid]["SubConfigsInfo"]["UserData"][u_uid]
+        re_doc = mastercfg.read(cfg / "scripts.yaml")
+        re_entry, re_node = next((e, n) for e, n in mastercfg.iter_nodes(re_doc) if e.get("uid") == maa_uid)
+        re_u = mastercfg.script_users(re_entry, re_node)[u_uid]
         check("回读 Stage=1-7、MedicineNumb=5 且 StaminaPipelineBackup 原样未动",
               (re_u["Stage"]["Stage"], re_u["Stage"]["MedicineNumb"],
                '"Stage": "YW-4"' in re_u["Data"]["StaminaPipelineBackup"],
@@ -4730,9 +4689,10 @@ data:
               (ok_cw, "120" in msg_cw, b3.count(b"\r\n"), b3.count(b"\n") - b3.count(b"\r\n")),
               (True, True, orig_crlf, 0))
 
-        crlf_doc = mastercfg.read(crlf_cfg / "ScriptConfig.json")
-        crlf_maa_u = crlf_doc[maa_uid]["SubConfigsInfo"]["UserData"][u_uid]
-        crlf_maaend = crlf_doc["59da8762-8fa7-4260-8aee-10f9ca00097a"]
+        crlf_doc = mastercfg.read(crlf_cfg / "scripts.yaml")
+        crlf_entry, crlf_node = next((e, n) for e, n in mastercfg.iter_nodes(crlf_doc) if e.get("uid") == maa_uid)
+        crlf_maa_u = mastercfg.script_users(crlf_entry, crlf_node)[u_uid]
+        crlf_maaend = crlf_doc["data"]["59da8762-8fa7-4260-8aee-10f9ca00097a"]
         check("CRLF 回写后数值准确且 StaminaPipelineBackup 纹丝不动、users 键名保留",
               (crlf_maa_u["Stage"]["Stage"], crlf_maa_u["Stage"]["MedicineNumb"],
                crlf_maaend["Game"]["WaitTime"],
@@ -4751,32 +4711,49 @@ data:
                b"\r\n    users:\r\n" in b4.split(b"59da8762-8fa7-4260-8aee-10f9ca00097a:")[0]),
               (True, True, orig_crlf, 0, True))
 
-        print("[5. mastercfg.user_data(raw_node) 空 UserData 不遮蔽非空 users]")
-        raw_node_dual = {
-            "Info": {"Name": "MAA"},
-            "UserData": {"order": [], "data": {}},
-            "users": {
-                "order": [{"uid": "u-active", "type": "MaaUserConfig"}],
-                "data": {"u-active": {"Info": {"Name": "ark-real", "Status": True}}},
+        print("[5. 账号集合按脚本类型取（MaaConfig → users，MaaEnd / OK-WW → UserData，实机 v5.10 12-05 核过），不猜]")
+        typed = {
+            "order": [{"uid": "m", "type": "MaaConfig"}, {"uid": "e", "type": "MaaEndConfig"},
+                      {"uid": "o", "type": "OkwwConfig"}],
+            "data": {
+                "m": {"Info": {"Name": "MAA"},
+                      "UserData": {"order": [{"uid": "u-stale", "type": "MaaUserConfig"}],
+                                   "data": {"u-stale": {"Info": {"Name": "ark-stale"}}}},
+                      "users": {"order": [{"uid": "u-active", "type": "MaaUserConfig"}],
+                                "data": {"u-active": {"Info": {"Name": "ark-real"}}}}},
+                "e": {"Info": {"Name": "MaaEnd"},
+                      "UserData": {"order": [{"uid": "u-end", "type": "MaaEndUserConfig"}],
+                                   "data": {"u-end": {"Info": {"Name": "endfield"}}}}},
+                "o": {"Info": {"Name": "OK-WW"},
+                      "users": {"order": [{"uid": "u-ww", "type": "OkwwUserConfig"}],
+                                "data": {"u-ww": {"Info": {"Name": "wuwa"}}}}},
             },
         }
-        got_raw = mastercfg.user_data(raw_node_dual)
-        check("raw_node 空 UserData + 非空 users 命中真实 users",
-              ("u-active" in got_raw, (got_raw.get("u-active") or {}).get("Info", {}).get("Name")),
-              (True, "ark-real"))
-        raw_node_plain_empty = {
-            "Info": {"Name": "MAA"},
-            "UserData": {},
-            "users": {"u-plain": {"Info": {"Name": "ark-plain"}}},
-        }
-        check("raw_node 空字典 UserData + 非空字典 users 命中真实 users",
-              "u-plain" in mastercfg.user_data(raw_node_plain_empty), True)
-        raw_node_both_empty = {
-            "Info": {"Name": "MAA"},
-            "UserData": {"order": [], "data": {}},
-            "users": {"order": [], "data": {}},
-        }
-        check("raw_node 双空返回空集合结构", mastercfg.user_data(raw_node_both_empty), {"instances": []})
+        said: list[logging.LogRecord] = []
+
+        class _Said(logging.Handler):
+            def emit(self, rec):
+                said.append(rec)
+
+        h = _Said()
+        mastercfg.log.addHandler(h)
+        mastercfg._users_key_said.clear()
+        try:
+            got_users = {str(e["uid"]): sorted(mastercfg.script_users(e, n))
+                         for e, n in mastercfg.iter_nodes(typed)}
+            # Second pass must not repeat the warning
+            for e, n in mastercfg.iter_nodes(typed):
+                mastercfg.script_users(e, n)
+        finally:
+            mastercfg.log.removeHandler(h)
+
+        check("MaaConfig：读 users，旁边的旧 UserData 不读", got_users["m"], ["u-active"])
+        check("MaaEndConfig：读 UserData", got_users["e"], ["u-end"])
+        check("OkwwConfig：不在 UserData 下就读不到，不去 users 里猜", got_users["o"], [])
+        # The group line is plain words (texts.plain): which type and key go to the DEBUG line only.
+        check("读不到的说一次（一条进群的 WARNING），不是每读一次说一次",
+              [r.getMessage() for r in said if r.levelno >= logging.WARNING],
+              ["调度程序的脚本账号结构变了，中继读不到它的账号"])
 
         print("[6. info_view 接线闭环：仅含小写 info 的账号在 plan / runwatch / snapshot 全链生效]")
         low_root = tmpdir()
@@ -4791,7 +4768,7 @@ data:
     Info:
       Name: OK-WW
       RootPath: D:\\ark\\okww
-    users:
+    UserData:
       order:
       - uid: u-low-1
         type: OkwwUserConfig
@@ -4948,12 +4925,14 @@ def _part_c2_ruamel_yaml_roundtrip():
                '"WaitTime":90' in a3),
               (True, 1, "WaitTime: 120", "WaitTime: 180", 0, True))
 
-        # 4) 负向用例：文件里出现两处标量 Stage 时拒绝改盘
-        dup = a3 + "  maa-2:\r\n    Stage:\r\n      Stage: CE-6\r\n"
+        # 4) 负向用例：scripts.yaml 出现两个 MaaConfig 脚本时拒绝改盘
+        from ark_relay.core import mastercfg
+        dup = (a3.replace("- uid: end-1\r\n", "- uid: maa-2\r\n  type: MaaConfig\r\n- uid: end-1\r\n", 1)
+               + "  maa-2:\r\n    Stage:\r\n      Stage: CE-6\r\n")
         sp.write_bytes(dup.encode("utf-8"))
         ok_dup, msg_dup = commands._set_stage("LS-6")
-        check("存在两处标量 Stage 时拒绝写盘且原文件不动",
-              (ok_dup, "预期恰好 1 处" in msg_dup, sp.read_bytes().decode("utf-8") == dup),
+        check("存在两个 MaaConfig 时拒绝写盘且原文件不动",
+              (ok_dup, "预期恰好 1 个" in msg_dup, sp.read_bytes().decode("utf-8") == dup),
               (False, True, True))
 
         # 5) 中等隐患 2 回归：BOM 保留 + ~ / 空值 / null 三种风格共存 + 6 格列表缩进精准单行 diff + 重复键拒绝
@@ -4972,7 +4951,7 @@ def _part_c2_ruamel_yaml_roundtrip():
             "      - a\r\n"
             "      - b\r\n"
         )
-        mixed_out = commands._yaml_replace_scalar_by_lc(mixed_yml, "Stage", "TO-5")
+        mixed_out = mastercfg.set_scalar(mixed_yml, ("users", "甲", "Info", "Stage"), "TO-5")
         mixed_diffs = line_diffs(mixed_yml, mixed_out)
         check("BOM + ~/空值/null 三种空写法 + 6 格列表缩进 + 多空格注释 + CRLF 全部无损，仅改 Stage 一行",
               (mixed_out.startswith("\ufeff"),
@@ -4998,35 +4977,31 @@ def _part_c2_ruamel_yaml_roundtrip():
         # 同一映射出现重复键时 ruamel.yaml 拒绝解析（不静默覆盖）
         dup_key_rejected = False
         try:
-            commands._yaml_replace_scalar_by_lc("a:\n  Stage: 1-7\n  Stage: CE-6\n", "Stage", "TO-5")
+            mastercfg.set_scalar("a:\n  Stage: 1-7\n  Stage: CE-6\n", ("a", "Stage"), "TO-5")
         except Exception:  # noqa: BLE001
             dup_key_rejected = True
         check("同一映射出现重复键直接拒改", dup_key_rejected, True)
 
-        # Y1-Y4 回归：列表裸 `-`、流式 `{x: , y: ~}`、列表首键 `- Stage: 1`、块标量 `Stage: |`/`>` 与流式 `{Stage: 1, x: }` 全保真
+        # Y1-Y4 回归：列表裸 `-`、流式 `{x: , y: ~}`、块标量 `Stage: |`/`>` 与流式 `{Stage: 1, x: }` 全保真
         l3_in = "a:\n  Stage: 1\n  L:\n  -\n  O: {x: , y: ~}\n"
-        l3_out = commands._yaml_replace_scalar_by_lc(l3_in, "Stage", "2")
+        l3_out = mastercfg.set_scalar(l3_in, ("a", "Stage"), "2")
         check("低 3 回归：裸 `-` 与流式空值 `{x: , y: ~}` 逐字节无损",
               l3_out, "a:\n  Stage: '2'\n  L:\n  -\n  O: {x: , y: ~}\n")
-        list_first_in = "items:\n  - Stage: 1\n    L:\n    -\n    O: {x: , y: ~}\n"
-        check("Y1 回归：列表项首键 `- Stage: 1` 定点替换，其余 `-` 与 `{x: , y: ~}` 逐字节无损",
-              commands._yaml_replace_scalar_by_lc(list_first_in, "Stage", "2"),
-              "items:\n  - Stage: '2'\n    L:\n    -\n    O: {x: , y: ~}\n")
         block_lit_in = "a:\n  Stage: |\n    1-7\n  L:\n  -\n  O: {x: , y: ~}\n"
         check("Y2 回归：块标量 `Stage: |` 定点替换为单行，其余 `-` 与 `{x: , y: ~}` 逐字节无损",
-              commands._yaml_replace_scalar_by_lc(block_lit_in, "Stage", "TO-5"),
+              mastercfg.set_scalar(block_lit_in, ("a", "Stage"), "TO-5"),
               "a:\n  Stage: TO-5\n  L:\n  -\n  O: {x: , y: ~}\n")
         block_fold_in = "a:\n  Stage: >\n    1-7\n  L:\n  -\n  O: {x: , y: ~}\n"
         check("Y3 回归：折叠块标量 `Stage: >` 定点替换为单行，其余 `-` 与 `{x: , y: ~}` 逐字节无损",
-              commands._yaml_replace_scalar_by_lc(block_fold_in, "Stage", "TO-5"),
+              mastercfg.set_scalar(block_fold_in, ("a", "Stage"), "TO-5"),
               "a:\n  Stage: TO-5\n  L:\n  -\n  O: {x: , y: ~}\n")
         flow_in = "a:\n  O: {Stage: 1, x: }\n"
         check("Y4 回归：流式映射 `{Stage: 1, x: }` 仅替换 Stage 值，保留空值 `x: `",
-              commands._yaml_replace_scalar_by_lc(flow_in, "Stage", "2"),
+              mastercfg.set_scalar(flow_in, ("a", "O", "Stage"), "2"),
               "a:\n  O: {Stage: '2', x: }\n")
         empty_in = "a:\n  Stage:\n  L:\n  -\n"
         check("空标量 `Stage:` 定点写入，不伤后续行",
-              commands._yaml_replace_scalar_by_lc(empty_in, "Stage", "TO-5"),
+              mastercfg.set_scalar(empty_in, ("a", "Stage"), "TO-5"),
               "a:\n  Stage: TO-5\n  L:\n  -\n")
     finally:
         commands._backend_scripts = orig_backend

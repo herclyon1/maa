@@ -67,6 +67,7 @@ ACTIVE_EXTEND_CAP_MIN = 30
 
 _ANY_ISO_TS = re.compile(r"^\[?(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)")
 _STAMP = r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\.\d+ \|[^|]*\| (\S+) 自动代理 \| "
+_PROGRESS = re.compile(_STAMP)      # any line a script's own AutoProxy writes
 _TIMEOUT = re.compile(_STAMP + r".*?任务结果: \S+ (\S{2}超时)")
 _ATTEMPT = re.compile(_STAMP + r"用户 .*?尝试次数: (\d+)/(\d+)")
 _SCRIPT_START = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\.\d+ \|[^|]*\| 业务调度 \| 任务开始: ([0-9a-fA-F-]{36})\s*$")
@@ -240,21 +241,25 @@ class AppLog:
         self._tail = ""
         self._attempt: dict[str, tuple[int, int, datetime]] = {}
         self._started_uid = ""
-        # 记录 app.log 最近一次观测到带时间戳日志行的时刻，供停滞检测读取
-        self.last_activity_at: datetime | None = None
+        self._ino: int | None = None
+        self._said = ""                  # the read failure said last (one push per failure)
+        # 每个脚本自己的「<脚本> 自动代理」行最近一次的时刻，供停滞检测按正在跑的那个脚本读取；
+        # AUTO-MAS 别的杂项行不算这个脚本在推进。
+        self.activity_at: dict[str, datetime] = {}
         # Config-check skips read so far and not yet taken (take_skips).
         self.skips: list[ConfigSkip] = []
 
     def feed(self, lines) -> list[Timeout]:
         out: list[Timeout] = []
         for line in lines:
-            if m_ts := _ANY_ISO_TS.match(line):
+            if m_p := _PROGRESS.match(line):
                 try:
-                    ts = _when(f"{m_ts.group(1)} {m_ts.group(2)}")
-                    if self.last_activity_at is None or ts > self.last_activity_at:
-                        self.last_activity_at = ts
+                    ts = _when(m_p.group(1))
                 except ValueError:
-                    pass
+                    ts = None
+                if ts is not None and (self.activity_at.get(m_p.group(2)) is None
+                                       or ts > self.activity_at[m_p.group(2)]):
+                    self.activity_at[m_p.group(2)] = ts
             if "业务调度" in line and (m := _SCRIPT_START.match(line)):
                 self._started_uid = m.group(2).lower()
                 continue
@@ -272,27 +277,42 @@ class AppLog:
                 out.append(Timeout(_when(m.group(1)), script, m.group(3), n, of, began))
         return out
 
+    def _unreadable(self, exc: OSError) -> list[Timeout]:
+        said = f"{type(exc).__name__}: {exc}"
+        if said != self._said:
+            self._said = said
+            log.warning("AUTO-MAS 的 app.log 读不了（%s），单次超时和开跑前没过检查的告警这段时间看不到", said)
+        return []
+
     def poll(self) -> list[Timeout]:
         if self.path is None:
             return []
         try:
-            size = self.path.stat().st_size
-        except OSError:
-            return []
-        if size < self._offset:          # AUTO-MAS rotates app.log when it starts
+            st = self.path.stat()
+        except FileNotFoundError:
+            return []                    # AUTO-MAS has not written one yet
+        except OSError as exc:
+            return self._unreadable(exc)
+        # AUTO-MAS rotates app.log when it starts: a new file (another inode), or one
+        # shorter than what was read. A new file that already grew past the old offset
+        # is still read from its start.
+        if st.st_size < self._offset or (self._ino is not None and st.st_ino != self._ino):
             self._offset, self._tail = 0, ""
+        self._ino = st.st_ino
         try:
             with self.path.open("rb") as fh:
                 fh.seek(self._offset)
                 data = fh.read()
-        except OSError:
+        except FileNotFoundError:
             return []
+        except OSError as exc:
+            return self._unreadable(exc)
+        self._said = ""
         if not data:
             return []
         self._offset += len(data)
         text, _, self._tail = (self._tail + data.decode("utf-8", "replace")).rpartition("\n")
         return self.feed(text.splitlines())
-
 
     def take_skips(self) -> list[ConfigSkip]:
         got, self.skips = self.skips, []
@@ -344,16 +364,19 @@ def check_timeouts(eng, events: list[Timeout], now: datetime) -> list[Timeout]:
 # ---------------------------------------------------------------- config-check skip
 
 def _script_of(automas_dir, uid: str) -> tuple[str, str]:
-    """(kind, first user's name) of script `uid` in AUTO-MAS's ScriptConfig.json; "" where unknown."""
+    """(kind, first user's name) of script `uid` in AUTO-MAS's scripts.yaml; "" where
+    unknown. Raises (OSError / ValueError) when scripts.yaml cannot be read."""
     if not automas_dir or not uid:
         return "", ""
-    cfg_dir = Path(automas_dir) / "config"
-    kind = (plan._scripts(cfg_dir).get(uid) or {}).get("kind") or ""
-    node = plan._load(cfg_dir / "ScriptConfig.json").get(uid) or {}
-    # 兼容旧键 UserData 与 AUTO-MAS v5.10 插件适配器新键 users；经 info_view 兼容小写 info.name
-    users = mastercfg.user_data(node).values()
-    names = [str(mastercfg.info_view(u).get("Name") or "") for u in users if isinstance(u, dict)]
-    return kind, next((n for n in names if n), "")
+    data = mastercfg.read(Path(automas_dir) / "config" / mastercfg.SCRIPTS)
+    for entry, node in mastercfg.iter_nodes(data):
+        if str(entry.get("uid") or "").lower() != uid.lower():
+            continue
+        kind = mastercfg.TYPE_KIND.get(str(entry.get("type") or ""), "")
+        users = mastercfg.script_users(entry, node).values()
+        names = [str(mastercfg.info_view(u).get("Name") or "") for u in users if isinstance(u, dict)]
+        return kind, next((n for n in names if n), "")
+    return "", ""
 
 
 def _shift_of_skip(eng, uid: str, kind: str, at: datetime):
@@ -391,7 +414,11 @@ def _book_skip(eng, ref: ConfigSkip, kind: str, user: str, queue: str, now: date
     rec = RunRecord(run_id=f"{ref.at:%Y-%m-%d}/{who}/{kind}-skip-{ref.at:%H-%M-%S}", script=kind, user=who,
                     started=ref.at, finished=ref.at, ok=False, failed_tasks=[],
                     raw={"automas_config_skip": ref.reason, "queue": queue})
-    if any(e.get("run_id") == rec.run_id for e in eng.state.read_ledger(f"{ref.at:%Y-%m-%d}")):
+    # The same refusal line read again (a restart re-reads app.log): known by what it is,
+    # not by the run_id, whose user part depends on reading scripts.yaml that time.
+    if any(e.get("script") == kind and e.get("started") == rec.started.isoformat()
+           and (e.get("raw") or {}).get("automas_config_skip") == ref.reason
+           for e in eng.state.read_ledger(f"{ref.at:%Y-%m-%d}")):
         return
     eng.state.append_ledger(rec)
     # The shift's last result, seen by this process (a line read again after a restart is not:
@@ -413,7 +440,12 @@ def check_config_skips(eng, refusals: list[ConfigSkip], now: datetime) -> list[C
     unsent: list[ConfigSkip] = []
     tasks = None
     for ref in refusals:
-        kind, user = _script_of(eng.cfg.automas_dir, ref.uid)
+        try:
+            kind, user = _script_of(eng.cfg.automas_dir, ref.uid)
+        except (OSError, ValueError) as exc:
+            log.debug("scripts.yaml 读不了（%s: %s），%s 按 app.log 名字报", type(exc).__name__, exc, ref.script)
+            log.warning("调度程序的脚本设置读不了，开跑前没过检查这一条按日志里的名字报", exc_info=True)
+            kind, user = "", ""
         kind = kind or ref.script
         if tasks is None:
             tasks = trigger.read(eng.cfg.automas_dir)
@@ -665,6 +697,9 @@ def turn_deadline(eng, due: datetime, start: datetime, deadline: datetime, kinds
     return (min(own_end, cap), turn) if own_end > deadline else (deadline, None)
 
 
+_kinds_said: set = set()   # queue_kinds failures said (check_overrun asks every minute)
+
+
 def queue_kinds(eng, q: dict, hhmm: str, due: datetime) -> list[str]:
     """The scripts AUTO-MAS runs for queue `q` at `hhmm` that day, in the queue's order
     (as plan.recent_due_queues lists them); [] when the config cannot be read."""
@@ -676,8 +711,18 @@ def queue_kinds(eng, q: dict, hhmm: str, due: datetime) -> list[str]:
             if kind and kind not in kinds:
                 kinds.append(kind)
         return kinds
-    except Exception:  # noqa: BLE001 - without the list the queue's own deadline stands
+    except Exception as exc:  # noqa: BLE001 - without the list the queue's own deadline stands
+        said = f"{q.get('name')}|{type(exc).__name__}: {exc}"
+        if said not in _kinds_said:
+            _kinds_said.add(said)
+            log.debug("队列「%s」%s 这一班跑哪些脚本读不出来（%s: %s）",
+                      q.get("name"), hhmm, type(exc).__name__, exc)
+            log.warning("队列「%s」%s 这一班跑哪些脚本读不出来，超时只按整个队列的时限判",
+                        q.get("name"), hhmm, exc_info=True)
         return []
+
+
+_RETRY_CLOCK_SAID: dict = {}     # the corrupt-store reason retry_clock already said
 
 
 def retry_clock(eng, due: datetime, limit: int) -> datetime | None:
@@ -691,12 +736,19 @@ def retry_clock(eng, due: datetime, limit: int) -> datetime | None:
         store = eng.state.store
     except AttributeError:
         return None
+    from ark_relay.core.statestore import StateCorruptError  # noqa: PLC0415
     latest = None
     for day in sorted({due.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")}):
         try:
             got = store.get("marks", f"alerted:{day}")
-        except Exception:  # noqa: BLE001 - a state read error must not stop the overrun check
-            continue
+        except StateCorruptError as exc:
+            # No retry moment can be read: the shift's deadline is placed from its start
+            # alone, so the overrun alarm still goes out (said once per reason, ERROR).
+            if _RETRY_CLOCK_SAID.get("why") != str(exc):
+                _RETRY_CLOCK_SAID["why"] = str(exc)
+                log.debug("状态库坏了，读不出班次超时后重试时刻：%s", exc)
+                log.error("状态库坏了，读不出班次超时后重试的时刻，班次截止按开跑时刻算", exc_info=True)
+            return None
         for key in got if isinstance(got, list) else []:
             parts = str(key).split("|")
             if len(parts) != 3 or parts[0] != "超时":
@@ -880,7 +932,10 @@ def check_overrun(eng, now: datetime, snap) -> None:
 
         items = _engine._task_items(task)
         states = "、".join(f"{i.get('name')} {i.get('status')}" for i in items)
-        running_scripts = [str(i.get("name") or "") for i in items if str(i.get("status") or "") == "运行"]
+        # Every script not finished counts (运行, and 等待 / 启动中 stuck before it runs);
+        # the first in the queue's order is the one the shift is on.
+        running_scripts = [str(i.get("name") or "") for i in items
+                           if str(i.get("status") or "") not in _engine._SNAPSHOT_DONE]
         active_script = running_scripts[0] if running_scripts else ""
 
         app = _app_task(eng, task)
@@ -893,7 +948,7 @@ def check_overrun(eng, now: datetime, snap) -> None:
         else:
             eff_start = base_start
 
-        raw_app_ts = getattr(getattr(eng, "_applog", None), "last_activity_at", None)
+        raw_app_ts = (getattr(getattr(eng, "_applog", None), "activity_at", None) or {}).get(active_script)
         app_ts = raw_app_ts if (raw_app_ts is not None and raw_app_ts >= eff_start - timedelta(minutes=2)) else None
         task_key = f"{day}|{q['name']}|{hhmm}|{task.get('taskId') or ''}"
         liveness = tracker.observe(

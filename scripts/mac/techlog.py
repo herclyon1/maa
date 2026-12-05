@@ -108,14 +108,9 @@ except ImportError:
 
 try:
     import host_env as _host_env  # 游戏机地址的唯一出处（lib/host_env.py）
-except ImportError:
-    class _host_env:  # 单独拷走缺 lib/ 时的默认值回退（与 lib/host_env.py 一致）
-        DEFAULT_GAME_HOST = "100.65.39.119"
-        _ASCII_WS = " \t\n\r\v\f"
-
-        @classmethod
-        def game_host(cls) -> str:
-            return (os.environ.get("ARK_HOST") or "").strip(cls._ASCII_WS) or cls.DEFAULT_GAME_HOST
+except ImportError as exc:  # 缺 lib/host_env.py 就大声报错退出，不猜地址
+    print(f"techlog.py: 找不到 lib/host_env.py（游戏机地址的唯一出处），不知道该连哪台机器：{exc}", file=sys.stderr)
+    raise SystemExit(1) from None
 
 # The format - identical to relay/ark_relay/core/statestore.py (ac38f466).
 RED_LINE = re.compile(r"^🔴 (R-\d{8}-\d{4}-\d+) (.*)$")

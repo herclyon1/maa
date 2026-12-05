@@ -117,8 +117,13 @@ def _force_exit() -> None:
         dump.append(f"[{names.get(ident, ident)}]\n" + "".join(stack))
     logging.getLogger("ark.service").warning(
         "停止 15 秒后进程仍未退出，硬保险强制退出。各线程卡在：\n%s", "\n".join(dump))
+    try:
+        from ark_relay.features import errwatch  # noqa: PLC0415
+        errwatch.drain(3.0)
+    except Exception:  # noqa: BLE001 - hard exit must never hang on drain
+        pass
     logging.shutdown()
-    os._exit(0)
+    os._exit(2)
 
 
 class ArkRelayService(win32serviceutil.ServiceFramework):
@@ -235,8 +240,10 @@ SvcStop sets the stop event and only then pushes, on the SCM's thread; the
         if evt is not None:
             try:
                 win32event.SetEvent(evt)
-            except Exception:  # noqa: BLE001 - wake must never raise into phone thread
-                pass
+            except Exception as exc:  # noqa: BLE001 - wake must never raise into phone thread
+                _svc_log = logging.getLogger("ark.service")
+                _svc_log.debug("唤醒主循环事件失败（%s: %s）", type(exc).__name__, exc)
+                _svc_log.warning("唤醒主循环事件失败", exc_info=True)
 
     def _stop_in_boot(self, log) -> bool:
         """A stop has arrived while the boot sequence is still running: skip the rest."""

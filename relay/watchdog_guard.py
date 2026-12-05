@@ -65,6 +65,7 @@ class Guard:
         self.stop_pushed = False         # STOPPED_UNASKED logged since the last look found it running
         self.seen_installed = False      # some look found the service (any state but MISSING)
         self.missing_pushed = False      # MISSING_AFTER_SEEN logged since it was last seen
+        self.disabled_pushed = False     # disabled/manual start_type warning logged once until running
 
     def tick(self) -> str:
         """One look; returns what it did, for the log and the tests."""
@@ -73,9 +74,13 @@ class Guard:
         # in between (on purpose, pending, disabled) clears it.
         stayed_down, self.just_started = self.just_started, False
         if state == "MISSING":
-            if self.seen_installed and not self.missing_pushed and not self.marker_this_boot():
+            if not self.missing_pushed and not self.marker_this_boot():
                 self.missing_pushed = True
-                log.warning(MISSING_AFTER_SEEN)
+                if self.seen_installed:
+                    log.warning(MISSING_AFTER_SEEN)
+                else:
+                    log.debug("看门服务 %s 未安装或查不到，中继退出后将无人拉活", NAME)
+                    log.warning("看门服务未安装或查不到，中继退出后将无人拉活")
             return "missing"
         self.seen_installed, self.missing_pushed = True, False
         if state == "RUNNING":
@@ -84,11 +89,16 @@ class Guard:
                 log.info("看门服务在跑；之前连续 %d 次查不了它在不在跑，这次查到了", self.fails)
             elif self.fails:
                 log.info("看门服务又在跑了（之前连续 %d 次没能让它一直跑着）", self.fails)
-            self.fails, self.alerted, self.stop_pushed = 0, False, False
+            self.fails, self.alerted, self.stop_pushed, self.disabled_pushed = 0, False, False, False
             return "running"
         if state != "STOPPED":
             return state.lower()                 # on its way up / down
         if start_type != "AUTO":
+            if not self.disabled_pushed and not self.marker_this_boot():
+                self.disabled_pushed = True
+                log.debug("看门服务 %s 启动类型不是自动（%s），且无本次急停标记，中继退出后将无人拉活",
+                          NAME, start_type)
+                log.warning("看门服务启动类型不是自动，且无本次急停标记，中继退出后将无人拉活")
             return "disabled"
         if self.marker_this_boot():
             return "stopped on purpose"
@@ -98,28 +108,35 @@ class Guard:
         if why is None:
             return "relay stopping"
         self.just_started = not why
+        just_pushed_stop = False
         if not self.stop_pushed and not self.alerted:
             # Found stopped, nobody stopped it: pushed (errwatch), once until it runs.
             self.stop_pushed = True
+            just_pushed_stop = True
             log.warning(STOPPED_UNASKED, f"重新打开没成（{why}），过一会儿再试" if why else "中继已经把它重新打开，确认在跑")
         if why:
-            self.failed(why)
+            self.failed(why, quiet=just_pushed_stop)
             return "start failed"
         if stayed_down:
-            self.failed("上次重新打开后没撑到这次查看，又停了，这次又打开了")
+            self.failed("上次重新打开后没撑到这次查看，又停了，这次又打开了", quiet=just_pushed_stop)
             return "started again"
         log.info("看门服务没在跑（不是有人停的），已重新打开，确认在跑")
         return "started"
 
-    def failed(self, why: str, looked: bool = True) -> None:
-        """A start that did not work (looked), or a look that raised: INFO each time, one
-        ERROR (pushed by errwatch) at FAIL_LIMIT in a row, none again until it runs."""
+    def failed(self, why: str, looked: bool = True, *, quiet: bool = False) -> None:
+        """A start that did not work (looked), or a look that raised: WARNING on failure
+        (unless STOPPED_UNASKED already warned on this same tick), one ERROR (pushed by
+        errwatch) at FAIL_LIMIT in a row, none again until it runs."""
         self.fails += 1
         what = "看门服务停了，没能让它一直跑着" if looked else "查不了看门服务在不在跑"
-        log.info("%s（%s），连续第 %d 次", what, why, self.fails)
         if self.fails >= FAIL_LIMIT and not self.alerted:
+            log.info("%s（%s），连续第 %d 次", what, why, self.fails)
             log.error(ALERT_GAVE_UP if looked else ALERT_CANNOT_LOOK, self.fails, why)
             self.alerted = True
+        elif quiet or self.alerted:
+            log.info("%s（%s），连续第 %d 次", what, why, self.fails)
+        else:
+            log.warning("%s（%s），连续第 %d 次", what, why, self.fails)
 
 
 # ---------- Windows ----------

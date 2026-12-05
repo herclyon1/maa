@@ -46,6 +46,8 @@ class ProcInfo:
     exe: str
     cmdline: tuple[str, ...]
     create_time: float
+    exe_denied: bool = False
+    cmdline_denied: bool = False
 
 
 def _norm_path(raw: Path | str | None) -> str:
@@ -69,16 +71,29 @@ def snapshot() -> tuple[ProcState, list[ProcInfo]]:
                 info = proc.info
                 pid = int(info.get("pid") or 0)
                 name = str(info.get("name") or "")
-                exe = str(info.get("exe") or "")
+                raw_exe = info.get("exe")
+                exe_denied = ("exe" in info and raw_exe is None)
+                exe = str(raw_exe or "")
                 raw_cmd = info.get("cmdline")
+                cmdline_denied = ("cmdline" in info and raw_cmd is None)
                 cmdline = tuple(str(x) for x in raw_cmd) if raw_cmd else ()
                 ctime = float(info.get("create_time") or 0.0)
             except (psutil.NoSuchProcess, psutil.ZombieProcess):
                 # 枚举瞬间刚退出的进程直接略过，不算进程表读取失败
                 continue
+            except psutil.AccessDenied:
+                try:
+                    pid = int(getattr(proc, "pid", 0) or 0)
+                    name = str(proc.name() or "")
+                except Exception:  # noqa: BLE001
+                    continue
+                rows.append(ProcInfo(pid=pid, name=name, exe="", cmdline=(), create_time=0.0,
+                                     exe_denied=True, cmdline_denied=True))
+                continue
             except (TypeError, ValueError):
                 continue
-            rows.append(ProcInfo(pid=pid, name=name, exe=exe, cmdline=cmdline, create_time=ctime))
+            rows.append(ProcInfo(pid=pid, name=name, exe=exe, cmdline=cmdline, create_time=ctime,
+                                 exe_denied=exe_denied, cmdline_denied=cmdline_denied))
     except Exception as exc:  # noqa: BLE001 - 任何系统层枚举失败统一按 UNKNOWN 保守返回
         log.debug("抓取系统程序列表失败（%s: %s）", type(exc).__name__, exc)
         return ProcState.UNKNOWN, []
@@ -146,15 +161,28 @@ def find_by_name(
     under = (_norm_path(exe_under).rstrip("\\") + "\\") if exe_under is not None else None
 
     matched: list[ProcInfo] = []
+    uncertain = False
     for info in rows:
         if want and info.name.lower() not in want:
             continue
-        if sub is not None and sub not in _norm_path(" ".join(info.cmdline)):
-            continue
-        if under is not None and not _norm_path(info.exe).startswith(under):
-            continue
+        if sub is not None:
+            if info.cmdline_denied:
+                uncertain = True
+                continue
+            if sub not in _norm_path(" ".join(info.cmdline)):
+                continue
+        if under is not None:
+            if info.exe_denied:
+                uncertain = True
+                continue
+            if not _norm_path(info.exe).startswith(under):
+                continue
         matched.append(info)
-    return (ProcState.ALIVE, matched) if matched else (ProcState.GONE, [])
+    if matched:
+        return ProcState.ALIVE, matched
+    if uncertain:
+        return ProcState.UNKNOWN, []
+    return ProcState.GONE, []
 
 
 def _terminate_targets(
@@ -279,15 +307,18 @@ def terminate_pid(
             return False, f"编号 {pid} 程序名不匹配，防复用拒绝误杀"
 
     targets: list[psutil.Process] = []
+    pre_denied: list[str] = []
     if tree:
         try:
             targets.extend(proc.children(recursive=True))
         except (psutil.NoSuchProcess, psutil.ZombieProcess):
             pass
         except (psutil.AccessDenied, psutil.Error, OSError) as exc:
-            log.debug("读取 PID %s 下级程序失败（%s），继续结束主程序", pid, type(exc).__name__)
+            log.debug("读取编号 %s 下级程序失败（%s: %s）", pid, type(exc).__name__, exc)
+            log.warning("读取编号 %s 的下级程序失败，不能确认子程序树已清净", pid, exc_info=True)
+            pre_denied.append(f"编号 {pid} 的下级程序")
     targets.append(proc)
-    return _terminate_targets(targets, timeout=timeout)
+    return _terminate_targets(targets, timeout=timeout, pre_denied=pre_denied)
 
 
 def terminate_by_name(
@@ -320,8 +351,13 @@ def terminate_by_name(
             if tree:
                 try:
                     targets.extend(proc.children(recursive=True))
-                except (psutil.NoSuchProcess, psutil.ZombieProcess, psutil.AccessDenied, psutil.Error, OSError):
+                except (psutil.NoSuchProcess, psutil.ZombieProcess):
                     pass
+                except (psutil.AccessDenied, psutil.Error, OSError) as exc:
+                    log.debug("按名结束 %s（编号 %s）时读取下级程序失败（%s: %s）",
+                              info.name, info.pid, type(exc).__name__, exc)
+                    log.warning("按名结束程序（编号 %s）时读取下级程序失败", info.pid, exc_info=True)
+                    pre_denied.append(f"编号 {info.pid} 的下级程序")
             targets.append(proc)
         except (psutil.NoSuchProcess, psutil.ZombieProcess):
             # 刚退出，直接视为已结束

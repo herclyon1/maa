@@ -31,10 +31,13 @@ import threading
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+from ark_relay.core.config import SERVER_TZ
+
 log = logging.getLogger("ark.task_shots")
 
 KEEP_DAYS = 3
 ECHO_SECONDS = 5
+QUEUE_MAX = 256
 
 # MaaFW names a finished task Tasker.Task.Succeeded (MaaEnd's own log-analysis
 # notes, .agents/skills/maaend-issue-log-analysis/SKILL.md: 「Starting / Succeeded /
@@ -92,7 +95,7 @@ class Shooter:
         self.root = root(state_dir)
         self.labels = labels or {}
         self._shot = shot
-        self.queue: "queue.Queue[tuple[Path, str]]" = queue.Queue()
+        self.queue: "queue.Queue[tuple[Path, str]]" = queue.Queue(maxsize=QUEUE_MAX)
         self.run_dir: "Path | None" = None
         self._seen: set = set()          # (kind, task_id) this run: the agent echoes each event once more
         self._last_id = 0
@@ -118,7 +121,11 @@ class Shooter:
         except (TypeError, ValueError):
             task_id = 0
         day, hh, mm, ss = st.groups()
-        at = datetime.strptime(f"{day} {hh}:{mm}:{ss}", "%Y-%m-%d %H:%M:%S")
+        try:
+            at = datetime.strptime(f"{day} {hh}:{mm}:{ss}", "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            log.warning("任务截图忽略无效日志时间戳：%s %s:%s:%s", day, hh, mm, ss)
+            return None
         key = (kind, task_id)
         new_run = self.run_dir is None
         if key in self._seen:
@@ -140,7 +147,12 @@ class Shooter:
         if kind == "Starting" and not new_run:
             return None
         name = f"{hh}{mm}{ss}-{plain_name(self.labels.get(entry) or entry)}"
-        self.queue.put((run_dir, name))
+        try:
+            self.queue.put_nowait((run_dir, name))
+        except queue.Full:
+            log.debug("任务截图队列已满（上限 %d），丢弃：%s", QUEUE_MAX, name)
+            log.warning("任务截图队列已满（上限 %d），已丢弃本次截图请求", QUEUE_MAX)
+            return None
         return run_dir / f"{name}.png"
 
     # ---------------------------------------------------------------- pictures
@@ -157,18 +169,21 @@ class Shooter:
 
     def _take(self, out_dir: Path, name: str) -> int:
         from ark_relay.core import desktop  # noqa: PLC0415
+        why = ""
         try:
             # 统一持全局跨进程桌面排他锁 Global\ArkRelayDesktopLock，避免与启动器 OCR/UIA/亮屏争抢桌面
             with desktop.acquire_desktop_lock(timeout=45.0):
                 got = self._shoot(out_dir, name)
-        except Exception:  # 单张截图失败绝不中断下一张任务截图
+        except Exception as exc:  # 单张截图失败绝不中断下一张任务截图
             got = None
+            why = f"{type(exc).__name__}: {exc}"
             log.debug("任务截图出错 %s", name, exc_info=True)
         if got:
             return 1
         if self._warned != out_dir:
             self._warned = out_dir
-            log.warning("MaaEnd 任务截图没拿到（%s，这一趟后面的失败不再逐张记）", name)
+            log.debug("MaaEnd 任务截图没拿到（%s；原因：%s）", name, why or "无返回")
+            log.warning("终末地任务截图没拿到（这一趟后面的失败不再逐张记）")
         return 0
 
     def _shoot(self, out_dir: Path, name: str):
@@ -216,11 +231,11 @@ def in_window(state_dir, window: "tuple[float, float]") -> list[Path]:
 
 
 def prune(state_dir, today: "date | None" = None, keep_days: int = KEEP_DAYS) -> list[str]:
-    """Delete day folders under state/shots/ older than `keep_days` (today counts as one). Returns their names."""
+    """Delete day folders under state/shots/ older than `keep_days` (today counts as one, SERVER_TZ). Returns deleted names."""
     r = root(state_dir)
     if not r.is_dir():
         return []
-    today = today or date.today()
+    today = today or datetime.now(tz=SERVER_TZ).date()
     oldest = today - timedelta(days=keep_days - 1)
     gone = []
     for d in sorted(r.iterdir()):
@@ -231,8 +246,15 @@ def prune(state_dir, today: "date | None" = None, keep_days: int = KEEP_DAYS) ->
         except ValueError:
             continue
         if day < oldest:
-            shutil.rmtree(r / d.name, ignore_errors=True)
-            gone.append(d.name)
+            target = r / d.name
+            try:
+                shutil.rmtree(target)
+            except OSError:
+                log.debug("清理过期任务截图目录失败：%s", d.name)
+                log.warning("清理过期任务截图目录失败", exc_info=True)
+                continue
+            if not target.exists():
+                gone.append(d.name)
     if gone:
         log.info("任务截图只留 %d 天，删了 %s", keep_days, "、".join(gone))
     return gone

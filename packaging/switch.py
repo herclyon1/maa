@@ -14,11 +14,11 @@
 The rule for all of them: whichever step fails, the machine is left with a relay that
 runs.
 
-install: refuse while the old relay is present (below) -> hand AUTO-MAS its jobs
+install: hand AUTO-MAS its jobs
 (relay/handover/automas_handover.py: plan must pass, then apply) -> register the logon task -> register and start the watchdog
 -> start the relay (with someone at the console: running within 60 s and still 15 s
-later, else a failure; nobody there: the watchdog starts it at logon). If any step after
-the old-relay check fails, the same new relay is switched back on as it is (watchdog and
+later, else a failure; nobody there: the watchdog starts it at logon). If any step
+fails, the same new relay is switched back on as it is (watchdog and
 task enabled and started; the watchdog keeps retrying it and alerts), AUTO-MAS's
 settings stay handed over, and the way back to the version before is `launch.py
 rollback`. Exit code 1, and the installer exits non-zero too and says so (since
@@ -27,8 +27,8 @@ e1033fb1; before, this switched the old relay back on).
 
 The old relay (service ark-relay) was retired on 2026-10-11 (by the one-off retire_legacy.py,
 removed from the repository 2026-11-17; git show 1c8b5828:scripts/windows/retire_legacy.py;
-BOARD DECISIONS 【现状 10-12】), so nothing here switches it on or off any more. install
-refuses while it is still present (exit 8): two relays would both push and power off.
+BOARD DECISIONS 【现状 10-12】), so nothing here switches it on or off or checks for it
+any more (its service checked gone on the machine 2026-12-05).
 
 revert: there is no old relay to go back to: nothing changes, exit 6, and it says the way
 back is the previous version folder (`launch.py rollback`).
@@ -47,9 +47,15 @@ First the watchdog and the relay stop and AUTO-MAS's settings are put back - wit
 relay retired, all but the jobs it did (handover steps 13, 10a, 10b), which then stay with
 AUTO-MAS (_handover_rollback). If that cannot be done (AUTO-MAS busy or not answering), nothing is removed: the relay is started
 again, exit code 3, and the uninstaller stops before deleting anything and says why.
+If the watchdog or the relay does not stop, nothing is removed either: exit code 4, and the
+uninstaller starts the relay again and stops before deleting anything.
 After that point each removal step runs on its own: one that fails (or raises) does not
 stop the rest. Exit 7 = everything else removed; the steps that failed are in switch.log
 and in UNINSTALL_LEFT, which the uninstaller shows, then it goes on deleting the files.
+
+Every step's exit code is checked (2026-12-05 wave2 P0-9): stop, start, resume and the
+switch back on after a failed install say 0 only when each of their steps did; a step
+that failed is named in switch.log and the code is non-zero.
 """
 from __future__ import annotations
 
@@ -94,6 +100,7 @@ HELPER_LIKE = "*launch.py*relaunch*"
 # uninstaller's message box (ark-relay.iss reads it after exit 7).
 UNINSTALL_LEFT = legacy.DATA / "uninstall-left.txt"
 UNINSTALL_PARTIAL = 7
+UNINSTALL_NOT_STOPPED = 4
 
 
 def run(*cmd: "str | Path", timeout: float = 60.0) -> int:
@@ -211,7 +218,8 @@ def register_task(user: str) -> int:
     return run(_resolve_pwsh(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps)
 
 
-def _mark_watchdog_stopped(on: bool) -> None:
+def _mark_watchdog_stopped(on: bool) -> int:
+    """Write (on) or delete the watchdog stop marker. 0 = done, 1 = not (said why)."""
     try:
         if on:
             WATCHDOG_MARKER.parent.mkdir(parents=True, exist_ok=True)
@@ -219,30 +227,44 @@ def _mark_watchdog_stopped(on: bool) -> None:
         else:
             WATCHDOG_MARKER.unlink(missing_ok=True)
     except OSError as exc:
-        print("watchdog marker:", exc)
+        print("watchdog marker not", "written:" if on else "deleted:", exc)
+        return 1
+    return 0
 
 
-def stop_watchdog() -> None:
+# QueryServiceStatus's error for a service that is not installed (ERROR_SERVICE_DOES_NOT_EXIST).
+_NO_SUCH_SERVICE = 1060
+
+
+def stop_watchdog() -> int:
     """`sc stop` returns at once; wait until the service has really stopped, so its
     pythonservice.exe no longer holds the runtime's DLLs the installer is replacing.
     The marker goes first, so the relay (still running until launch.py stop) does not
-    start the watchdog again meanwhile; should it be running again anyway, stop it again."""
+    start the watchdog again meanwhile; should it be running again anyway, stop it again.
+
+    0 = stopped (or not installed). 1 = still not stopped after 30 s, its state could not
+    be read (any error but not-installed), or the marker could not be written (the relay
+    could start the watchdog again)."""
     import pywintypes  # noqa: PLC0415
     import win32service  # noqa: PLC0415
     import win32serviceutil  # noqa: PLC0415
-    _mark_watchdog_stopped(True)
+    marker_rc = _mark_watchdog_stopped(True)
     run("sc.exe", "stop", WATCHDOG)
     for _ in range(30):
         try:
             state = win32serviceutil.QueryServiceStatus(WATCHDOG)[1]
-        except pywintypes.error:
-            return                   # not installed
+        except pywintypes.error as exc:
+            if getattr(exc, "winerror", None) == _NO_SUCH_SERVICE:
+                return marker_rc     # not installed
+            print(f"watchdog state unknown ({exc}): not counted as stopped")
+            return 1
         if state == win32service.SERVICE_STOPPED:
-            return
+            return marker_rc
         if state == win32service.SERVICE_RUNNING:
             run("sc.exe", "stop", WATCHDOG)
         time.sleep(1)
     print("watchdog still not stopped after 30 s")
+    return 1
 
 
 def start_watchdog() -> int:
@@ -440,25 +462,39 @@ def end_relaunch_helpers() -> int:
     return 0
 
 
+def _failed(rcs: "dict[str, int]") -> "list[str]":
+    """The names of the steps in `rcs` ({name: exit code}) that did not give 0."""
+    return [f"{name} (exit {rc})" for name, rc in rcs.items() if rc != 0]
+
+
 def stop() -> int:
     """Watchdog first (it would start the relay again), then any update restart helper
-    (likewise), then the relay; all waited for."""
-    stop_watchdog()
-    end_relaunch_helpers()
-    return run(PY, APP / "launch.py", "stop")
+    (likewise), then the relay; all waited for. Each is tried whatever the one before did.
+    0 = all three stopped; else the relay's own code when it did not stop, or 1."""
+    rcs = {"watchdog": stop_watchdog(), "update helpers": end_relaunch_helpers()}
+    rcs["relay"] = run(PY, APP / "launch.py", "stop")
+    bad = _failed(rcs)
+    if not bad:
+        return 0
+    print("stop: not stopped:", ", ".join(bad))
+    return rcs["relay"] or 1
 
 
 def start() -> int:
     """Start the watchdog (which deletes the stop marker) and run the logon task: the way
     back after `stop` when no switch-over follows. The task runs even when the watchdog
     did not come up: the relay's guard starts it then (relay/watchdog_guard.py), the
-    marker being gone. 0 = the watchdog is running."""
-    rc = start_watchdog()
-    run("schtasks.exe", "/run", "/tn", TASK_PATH + TASK_NAME)
-    return rc
+    marker being gone. 0 = the watchdog is running and the task was run."""
+    rcs = {"watchdog": start_watchdog(),
+           "logon task": run("schtasks.exe", "/run", "/tn", TASK_PATH + TASK_NAME)}
+    bad = _failed(rcs)
+    if bad:
+        print("start: not started:", ", ".join(bad))
+        return 1
+    return 0
 
 
-def _restore_current(name: str) -> None:
+def _restore_current(name: str) -> int:
     """current.txt back to `name`, the version folder in use before the upgrade.
 
     Setup's rollback deletes only the files that did not exist before; a file it had
@@ -466,32 +502,45 @@ def _restore_current(name: str) -> None:
     skips utDeleteFile records flagged utDeleteFile_ExistedBeforeInstall, and nothing
     restores them). So a cancel after current.txt was copied leaves it naming the new
     version, whose folder the rollback may have removed. Written as
-    relay/pkg_layout._set_current does (that module lives in the version folders)."""
+    relay/pkg_layout._set_current does (that module lives in the version folders).
+
+    0 = current.txt names `name` (or there is no name to go back to). 1 = it could not be
+    put back: the previous folder is not complete, or current.txt could not be written."""
     path = APP / "current.txt"
     try:
         now = path.read_text(encoding="ascii").strip()
-    except (OSError, ValueError):
+    except FileNotFoundError:
         now = ""
+    except (OSError, ValueError) as exc:
+        print(f"current.txt unreadable ({type(exc).__name__}: {exc}): written again")
+        now = "(unreadable)"
     if not name or now == name:
         print(f"current.txt: {now or '(none)'}, unchanged")
-        return
+        return 0
     if not (APP / "versions" / name / "app_main.py").is_file():
         print(f"current.txt left on {now or '(none)'}: the previous version {name} is not complete")
-        return
+        return 1
     try:
         tmp = APP / "current.txt.tmp"
         tmp.write_text(name + "\n", encoding="ascii")
         os.replace(tmp, path)
-        print(f"current.txt: {now or '(none)'} -> {name} (in use before the upgrade)")
     except OSError as exc:
         print("current.txt not written:", exc)
+        return 1
+    print(f"current.txt: {now or '(none)'} -> {name} (in use before the upgrade)")
+    return 0
 
 
 def resume(current: str) -> int:
     """After `stop`, Setup ended without `install`: start the version that ran before.
-    0 = its watchdog is running."""
-    _restore_current(current)
-    return start()
+    Started even when current.txt could not be put back (a relay that runs, whichever
+    version, beats none until his next logon), and then the code says so.
+    0 = current.txt put back and its watchdog and task started."""
+    rc_current = _restore_current(current)
+    rc_start = start()
+    if rc_current:
+        print("resume: current.txt not put back on", current, "- started what it names")
+    return 1 if (rc_current or rc_start) else 0
 
 
 def _handover_rollback() -> int:
@@ -501,21 +550,25 @@ def _handover_rollback() -> int:
     one caller that gets here then; revert and a failed install stop earlier)."""
     if not (STATE / "automas-handover.json").exists():
         return 0
-    args = [PY, HANDOVER, "rollback", "--state-dir", STATE]
-    if not legacy.old_relay_present():
-        args.append("--old-relay-gone")
-    rc = run(*args)
+    rc = run(PY, HANDOVER, "rollback", "--state-dir", STATE, "--old-relay-gone")
     if rc != 0:
         print("AUTO-MAS settings NOT put back (exit %d): state/automas-handover.json still "
               "holds the old values; run `switch.py uninstall` again once AUTO-MAS is idle" % rc)
     return rc
 
 
-def _switch_on_new() -> None:
-    run("sc.exe", "config", WATCHDOG, "start=", "auto")
-    run("schtasks.exe", "/change", "/tn", TASK_PATH + TASK_NAME, "/enable")
-    start_watchdog()
-    run("schtasks.exe", "/run", "/tn", TASK_PATH + TASK_NAME)
+def _switch_on_new() -> int:
+    """Switch the new relay on as it is: each step tried whatever the one before did.
+    0 = all four did."""
+    rcs = {"watchdog auto start": run("sc.exe", "config", WATCHDOG, "start=", "auto"),
+           "logon task enable": run("schtasks.exe", "/change", "/tn", TASK_PATH + TASK_NAME, "/enable"),
+           "watchdog start": start_watchdog(),
+           "logon task run": run("schtasks.exe", "/run", "/tn", TASK_PATH + TASK_NAME)}
+    bad = _failed(rcs)
+    if bad:
+        print("switching the relay back on: not done:", ", ".join(bad))
+        return 1
+    return 0
 
 
 def revert() -> int:
@@ -527,25 +580,19 @@ def revert() -> int:
     return 6
 
 
-def _switch_back_on_after_failed_install() -> None:
+def _switch_back_on_after_failed_install() -> int:
     """The switch-over failed part way: there is no old relay to switch on, so the new
     one is switched on again as it is (the watchdog retries it and alerts), AUTO-MAS's
-    settings stay handed over, and the way back is the previous version folder."""
+    settings stay handed over, and the way back is the previous version folder.
+    0 = switched back on (the install still failed: its caller returns 1)."""
     print("no old relay to go back to (retired): the new relay is switched on again as it "
           f'is; the way back to the version before is "{PY}" "{APP / "launch.py"}" rollback')
-    _switch_on_new()
+    return _switch_on_new()
 
 
 def install(user: str, skip_handover: bool) -> int:
     user = console_user(user)
     print("task user:", user)
-    if legacy.old_relay_present():
-        # Stopping and disabling it was legacy.takeover(), removed with the old relay's
-        # retirement; starting the new relay next to it would have both push and power off.
-        print(f"没有切换：老中继（服务 {legacy.OLD_SERVICE}）还在这台电脑上，两个中继不能同时跑。"
-              "新中继没有打开；先撤掉老中继再装（撤老中继的一次性脚本已从仓库删掉，要用就取回："
-              "git show 1c8b5828:scripts/windows/retire_legacy.py）。")
-        return 8
     # An upgrade over an earlier install: the handover is done and its backup holds the
     # settings from before the first one; doing it again could only change more.
     if (STATE / "automas-handover.json").exists():
@@ -618,12 +665,17 @@ def _remove_state_links() -> "list[str]":
 
 def uninstall() -> int:
     """0 = everything removed; 3 = AUTO-MAS not put back, nothing removed, the relay
-    started again; 7 = removed except the steps listed in UNINSTALL_LEFT."""
+    started again; 4 = the watchdog or the relay did not stop, nothing removed (the
+    uninstaller starts it again); 7 = removed except the steps listed in UNINSTALL_LEFT."""
     try:
         UNINSTALL_LEFT.unlink(missing_ok=True)
     except OSError as exc:
         print("uninstall-left.txt:", exc)
-    stop()
+    if (rc := stop()) != 0:
+        # Deleting files under a running watchdog or relay half-removes them (locked
+        # files) and the watchdog starts what is left: remove nothing.
+        print(f"uninstall: the relay did not stop (exit {rc}): nothing removed")
+        return UNINSTALL_NOT_STOPPED
     if _handover_rollback() != 0:
         # Removing now would leave AUTO-MAS with the handover's settings and nobody
         # holding the old ones: keep everything, start the relay again, say so.
@@ -641,6 +693,8 @@ def uninstall() -> int:
             return
         if isinstance(out, list):
             left.extend(f"{name}: {x}" for x in out)
+        elif out is False:
+            left.append(f"{name}: not done")
         elif isinstance(out, int) and not isinstance(out, bool) and out != 0:
             left.append(f"{name}: exit {out}")
 
@@ -649,7 +703,7 @@ def uninstall() -> int:
     step("watchdog stop marker", lambda: _mark_watchdog_stopped(False))   # no watchdog left to keep down
     step(f"task {TASK_PATH}{TASK_NAME}",
          lambda: run("schtasks.exe", "/delete", "/tn", TASK_PATH + TASK_NAME, "/f"))
-    step("task folder", delete_task_folder)          # never fails: says so itself
+    step("task folder", delete_task_folder)          # False = still there: listed
     step("old relay leftovers", legacy.remove)
     if not left:
         return 0
@@ -668,7 +722,8 @@ def delete_task_folder(connect=None) -> bool:
     """Remove the now empty \\ArkRelay\\ folder in Task Scheduler: `schtasks /delete`
     removes the task and leaves its folder, and schtasks has no verb for folders. The Task
     Scheduler COM API has one (ITaskFolder::DeleteFolder, flags 0; it fails while the
-    folder still holds a task, which then stays visible). Never fails the uninstall.
+    folder still holds a task, which then stays visible). False = not deleted: listed in
+    UNINSTALL_LEFT (exit 7), the other steps still run.
     `connect` returns a connected Schedule.Service (tests pass a fake)."""
     name = TASK_PATH.strip("\\")
     try:

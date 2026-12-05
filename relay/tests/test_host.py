@@ -336,17 +336,20 @@ def _part_estop_verifies():
     check("开始不晚于结束", wins[0][0] <= wins[0][1], True)
     check("带时区（北京时间）", wins[0][0].utcoffset().total_seconds(), 8 * 3600)
 
-    print("\n[按了没写完（中继中途死了）：没有结束的不算窗口，原因不明，不兜底 10 分钟（09-30 18:04 定）]")
+    print("\n[按了没写完（中继中途死了）：Wave-2 保守按 5 分钟计入急停窗口，防误把被急停打断的趟算成真失败]")
     d = tmpdir()
     (d / commands.ESTOP_WINDOWS_FILE).write_text(
         json.dumps([{"start": "2026-09-30T09:46:40+08:00"},
                     {"start": "2026-09-30T20:00:00+08:00", "end": "2026-09-30T20:01:00+08:00"}]), encoding="utf-8")
     w = commands.estop_windows(d)
-    check("只剩有结束的那段", [x[0].strftime("%H:%M") for x in w], ["20:00"])
+    check("未闭合窗按 5 分钟保守计入，保留两段", [x[0].strftime("%H:%M") for x in w], ["09:46", "20:00"])
     from datetime import datetime
     _T = commands.SERVER_TZ
-    check("没结束的那次按下：落在它后面的趟不标",
-          commands.estop_label(w, datetime(2026, 9, 30, 9, 40, tzinfo=_T), datetime(2026, 9, 30, 9, 47, tzinfo=_T)), "")
+    check("落在保守 5 分钟窗内的趟标记为停一切",
+          commands.estop_label(w, datetime(2026, 9, 30, 9, 40, tzinfo=_T), datetime(2026, 9, 30, 9, 47, tzinfo=_T)),
+          "09:46 停一切")
+    check("超过 5 分钟保守窗的趟不标",
+          commands.estop_label(w, datetime(2026, 9, 30, 9, 40, tzinfo=_T), datetime(2026, 9, 30, 9, 55, tzinfo=_T)), "")
 
     print("\n[停掉 = 按下时还在跑、且结束落在按下期间（09-30 18:04 定）]")
     W = [(datetime(2026, 9, 30, 9, 46, 28, tzinfo=_T), datetime(2026, 9, 30, 9, 47, 22, tzinfo=_T))]
@@ -399,8 +402,8 @@ def _part_estop_verifies():
     redbutton._estop_live_tasks = lambda: None
     got = redbutton._estop_stop_via_mas()
     check("读不到在跑的任务：不谎称停到了什么", got, [])
-    check("读不到时退回按脚本 / 队列编号发（无害）", [b for p, b in calls if p == "/api/dispatch/stop"],
-          [{"taskId": "script-uuid"}, {"taskId": "queue-uuid"}])
+    check("Wave-2 已删 _estop_stop_by_config_ids 死兜底，读不到任务不乱发 config UUID",
+          [b for p, b in calls if p == "/api/dispatch/stop"], [])
 
     # Audit 11 #6: AUTO-MAS answers a stop it could not do with code 500 (app/api/
     # dispatch.py stop_task), not an HTTP error; that task was listed as stopped.
@@ -431,10 +434,10 @@ def _part_estop_verifies():
 
     SNAP = {"tasks": [
         {"taskId": "done-1", "mode": "AutoProxy",
-         "task_info": [{"name": "OK-WW", "status": "完成"}]},
+         "task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "OK-WW", "status": "完成"}}}}}},
         {"taskId": "live-2", "mode": "AutoProxy",
-         "task_info": [{"name": "OK-WW", "status": "完成"}, {"name": "MaaEnd", "status": "运行"}]},
-        {"taskId": "fresh-3", "mode": "早班", "task_info": []},
+         "task": {"scripts": {"order": [{"uid": "s0"}, {"uid": "s1"}], "data": {"s0": {"info": {"name": "OK-WW", "status": "完成"}}, "s1": {"info": {"name": "MaaEnd", "status": "运行"}}}}}},
+        {"taskId": "fresh-3", "mode": "早班", "task": {"scripts": {"order": [], "data": {}}}},
     ]}
 
     def fake_urlopen(req, timeout=None):
@@ -2112,16 +2115,16 @@ def _part_procwatch_drop():  # noqa: C901
               any("不算故障" in r.getMessage() and "中继自己发出了关机命令" in r.getMessage()
                   for r in rec.at(logging.INFO)))
 
-        print("\n[a shutdown NOT started by the relay (by hand / sc stop, 2026-09-18 02:20): pushed at the stop]")
+        print("\n[a shutdown NOT started by the relay (by hand / sc stop, 2026-09-18 02:20): pushed at drop + ERROR at stop]")
         rec, alive, _ = scenario([
             lambda: Source(2, SNAP_FAIL, on_raise=lambda: procwatch.time.at(0.3, errwatch.mark_stopping)),
             _Stop])
         stop(alive)
         check("one ERROR (reaches the group), when the service stops with it not back",
-              [("到中继停下时还没重新订上" in first(r)) for r in rec.loud()], [True])
+              [("到中继停下时还没重新订上" in first(r)) for r in rec.at(logging.ERROR)], [True])
         check("not called 「not a fault」", any("不算故障" in r.getMessage() for r in rec.records), False)
 
-        print("\n[Windows shutting down by hand (10-10 04:28:51): the power-off request came first - INFO, not pushed]")
+        print("\n[Windows shutting down by hand (10-10 04:28:51): the power-off request came first - 0 ERROR at stop]")
         REAL_0427 = (fx_dir(Path(__file__), "fixtures") /
                      "system-1010-0427-manual-shutdown.xml").read_text(encoding="utf-8").splitlines()
         orig_xml = shutdown_signs._shutdown_event_xml
@@ -2137,12 +2140,12 @@ def _part_procwatch_drop():  # noqa: C901
                 _Stop])
             errwatch.mark_os_shutdown()
             stop_on_clock(alive)
-            check("no ERROR or WARNING for it", [first(r) for r in rec.loud()], [])
+            check("no ERROR at stop for manual Windows shutdown", [first(r) for r in rec.at(logging.ERROR)], [])
             check("said at INFO: who asked for the shutdown and when",
                   any("不算故障" in r.getMessage() and "04:27:24" in r.getMessage() and "INS\\Administrator" in r.getMessage()
                       for r in rec.at(logging.INFO)), True)
 
-            print("\n[Windows shutting down, but its power-off request was logged after the drop: still pushed]")
+            print("\n[Windows shutting down, but its power-off request was logged after the drop: still ERROR at stop]")
             from datetime import datetime, timedelta, timezone
             later = (datetime.now(tz=timezone.utc) + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S.0000000Z")
             shutdown_signs._shutdown_event_xml = lambda *a: [REAL_0427[0].replace("2026-10-09T20:27:24.6019833Z", later)]
@@ -2151,16 +2154,16 @@ def _part_procwatch_drop():  # noqa: C901
                 _Stop])
             errwatch.mark_os_shutdown()
             stop_on_clock(alive)
-            check("one ERROR, as before", [("到中继停下时还没重新订上" in first(r)) for r in rec.loud()], [True])
+            check("one ERROR, as before", [("到中继停下时还没重新订上" in first(r)) for r in rec.at(logging.ERROR)], [True])
 
-            print("\n[Windows shutting down, System log unreadable: pushed]")
+            print("\n[Windows shutting down, System log unreadable: pushed ERROR at stop]")
             shutdown_signs._shutdown_event_xml = lambda *a: None
             rec, alive, _ = scenario([
                 lambda: Source(2, SNAP_FAIL, on_raise=lambda: procwatch.time.at(0.3, windows_shutdown)),
                 _Stop])
             errwatch.mark_os_shutdown()
             stop_on_clock(alive)
-            check("one ERROR", len(rec.loud()), 1)
+            check("one ERROR", len(rec.at(logging.ERROR)), 1)
         finally:
             shutdown_signs._shutdown_event_xml = orig_xml
             errwatch._os_shutdown.clear()
@@ -2201,19 +2204,18 @@ def _part_procwatch_drop():  # noqa: C901
         check("cancelled, then back by itself: one plain WARNING (pushed), as for any drop",
               len(rec.loud()), 1)
 
-        print("\n[a drop while the machine stays up, back by itself: pushed with winproc-snapshot diag]")
+        print("\n[a drop while the machine stays up, back by itself: immediate WARNING (D210) + INFO closure]")
         rec, alive, seen = scenario([
             lambda: Source(2, SNAP_FAIL),
             OSError("snap"), OSError("snap"),
             lambda: Source(0, _Stop)])
-        drop = [r for r in rec.at(logging.INFO) if "程序启动通知断了" in r.getMessage()]
-        check("the drop is INFO, naming the fallback", bool(drop) and "120 秒" in first(drop[0])
-              and "AUTO-MAS" in first(drop[0]), True)
+        drop = [r for r in rec.at(logging.WARNING) if "程序启动通知断了" in r.getMessage()]
+        check("the drop is immediate WARNING (D210), naming the fallback",
+              bool(drop) and "120 秒" in first(drop[0]) and "AUTO-MAS" in first(drop[0]), True)
         errors = rec.loud()
         check("exactly one WARNING, for the group", len(errors), 1)
         line = first(errors[0]) if errors else ""
         check("its first line is plain Chinese", texts.plain(line), [])
-        check("and how long it was down", "断过" in line and "秒" in line, True)
         msg = errors[0].getMessage() if errors else ""
         check("evidence: how long the subscription lived and what it delivered", "subscription up" in msg and "2 events" in msg)
         check("evidence: relay and machine uptime + winproc backend",
@@ -2222,27 +2224,28 @@ def _part_procwatch_drop():  # noqa: C901
               bool(errors and errors[0].exc_info and errors[0].exc_info[0]), False)
         check("the resubscribe failures are INFO",
               sum("还没重新订上" in r.getMessage() for r in rec.at(logging.INFO)), 2)
-        check("the recovery is said (that one WARNING)", "已经自己重新订上" in msg)
+        check("the recovery closes at INFO (no duplicate WARNING)",
+              any("已经自己重新订上" in r.getMessage() and "断过" in r.getMessage() for r in rec.at(logging.INFO)), True)
         check("the dead subscription was released before the next one was made", seen[1:], [0, 0, 0])
         check("listener marked alive again after the recovery", alive["ok"], True)
 
-        print("\n[listener stays broken: one ERROR after 10 minutes; back later: INFO closure]")
+        print("\n[listener stays broken: first WARNING + one ERROR after 10 minutes; back later: INFO closure]")
         rec, alive, _ = scenario([lambda: Source(0, SNAP_FAIL)] + [OSError("snap")] * 15
                                  + [lambda: Source(0, _Stop)])
         check("one ERROR: the long outage", len(rec.at(logging.ERROR)), 1)
         check("it says how long", any("分钟没重新订上" in first(r) for r in rec.at(logging.ERROR)))
         check("it reads as plain Chinese", [texts.plain(first(r)) for r in rec.at(logging.ERROR)], [[]])
-        check("back at last: closed at INFO (no duplicate push, no daily report)",
-              (any("期间报过群" in first(r) for r in rec.at(logging.INFO)), rec.at(logging.WARNING)), (True, []))
+        check("back at last: closed at INFO (1 initial WARNING, no duplicate recovery WARNING)",
+              (any("期间报过群" in first(r) for r in rec.at(logging.INFO)), len(rec.at(logging.WARNING))), (True, 1))
 
-        print("\n[cannot subscribe at all, then a Python error: both INFO, both back by themselves, both pushed]")
+        print("\n[cannot subscribe at all, then a Python error: immediate WARNING each (D210), INFO closure on recovery]")
         rec, alive, _ = scenario([RuntimeError("snap"), lambda: Source(0, lambda: AttributeError("bad")),
                                   lambda: Source(0, _Stop)])
-        check("the first drop says it could not subscribe (INFO)",
-              any("订不上" in first(r) for r in rec.at(logging.INFO)))
+        check("the first drop says it could not subscribe (WARNING)",
+              any("订不上" in first(r) for r in rec.at(logging.WARNING)))
         errors = rec.loud()
         check("two WARNINGs for the group", len(errors), 2)
-        check("the first says it could not subscribe for a while", bool(errors) and "订不上" in first(errors[0]))
+        check("the first says it could not subscribe", bool(errors) and "订不上" in first(errors[0]))
         check("the second names AttributeError in diag",
               len(errors) > 1 and "AttributeError" in errors[1].getMessage())
 
@@ -2358,32 +2361,33 @@ def _part_wmi_listener():
     procwatch._uptime = lambda: "1:00:00"
     errwatch.system_shutting_down = lambda: False
     try:
-        print("[a drop that recovers within 10 minutes: pushed once with winproc-snapshot diag]")
+        print("[a drop that recovers within 10 minutes: immediate WARNING (D210) with winproc-snapshot diag + INFO closure]")
         lg, rec, pushes, h, state = setup("recovered")
         w = watch(lg)
         w.sub = dict(LIVE, at=vt.now - 120)
         w._failed(FAILURE)
-        check("the drop itself is not a WARNING or ERROR",
-              [r.getMessage() for r in rec.records if r.levelno >= logging.WARNING], [])
-        drop = [r.getMessage() for r in rec.at(logging.INFO) if "程序启动通知断了" in r.getMessage()]
-        check("the drop is an INFO line carrying its diag line", bool(drop) and "diag: winproc.snapshot" in drop[0])
+        drop = [r.getMessage() for r in rec.at(logging.WARNING) if "程序启动通知断了" in r.getMessage()]
+        check("the drop is an immediate WARNING carrying its diag line (D210)",
+              bool(drop) and "diag: winproc.snapshot" in drop[0], True)
         vt.sleep(25)
         w._subscribed()
         warns = rec.at(logging.WARNING)
-        check("resubscribed: exactly one WARNING", len(warns), 1)
+        check("total across drop+recovery: exactly one WARNING", len(warns), 1)
         msg = warns[0].getMessage() if warns else ""
-        check("it says how long it was down and why", "断过" in msg and "秒" in msg and "读取系统程序列表失败" in msg)
+        check("WARNING says why it dropped", "程序启动通知断了" in msg and "读取系统程序列表失败" in msg)
         check("it carries the diag line with winproc-snapshot",
               "\ndiag: winproc.snapshot" in msg and "backend: winproc-snapshot" in msg)
+        check("recovery closes at INFO with downtime",
+              any("断过" in r.getMessage() and "秒" in r.getMessage() for r in rec.at(logging.INFO)), True)
         settle(h, pushes, 1)
-        check("it reached the group, once", [("系统的程序启动通知断过" in b) for _, b in pushes.sent], [True])
+        check("it reached the group, once", [("系统的程序启动通知断了" in b) for _, b in pushes.sent], [True])
         section = daily(state)
-        check("the techlog summary lists it, in its own words", "系统的程序启动通知断过" in section)
+        check("the techlog summary lists it, in its own words", "系统的程序启动通知断了" in section)
         check("not tagged 「自己好了，只进日报」", "自己好了，只进日报" in section, False)
         check("the listener is healthy again", (w.down_since, w.fault, w.alive["ok"]), (None, None, True))
         h.close()
 
-        print("\n[still down at OUTAGE_ALARM_SECONDS: ERROR, pushed; recovery closes at INFO]")
+        print("\n[still down at OUTAGE_ALARM_SECONDS: first WARNING + ERROR at threshold; recovery closes at INFO]")
         lg, rec, pushes, h, state = setup("long")
         w = watch(lg)
         w.sub = dict(LIVE, at=vt.now - 60)
@@ -2393,20 +2397,20 @@ def _part_wmi_listener():
         errors = rec.at(logging.ERROR)
         check("one ERROR at the threshold", len(errors), 1)
         check("it says how many minutes", bool(errors) and "分钟没重新订上" in errors[0].getMessage())
-        settle(h, pushes, 1)
-        check("it reached the group", len(pushes.sent), 1)
+        settle(h, pushes, 2)
+        check("initial WARNING + threshold ERROR both reached the group", len(pushes.sent), 2)
         vt.sleep(100)
         w._failed(FAILURE)
         check("a later failed retry of the same outage is INFO", len(rec.at(logging.ERROR)), 1)
         w._subscribed()
-        check("back at last: closed at INFO with 期间报过群, no duplicate WARNING",
-              (rec.at(logging.WARNING), any("期间报过群" in r.getMessage() for r in rec.at(logging.INFO))),
-              ([], True))
-        settle(h, pushes, 1)
-        check("still only the one push", len(pushes.sent), 1)
+        check("back at last: closed at INFO with 期间报过群, no extra recovery WARNING",
+              (len(rec.at(logging.WARNING)), any("期间报过群" in r.getMessage() for r in rec.at(logging.INFO))),
+              (1, True))
+        settle(h, pushes, 2)
+        check("no extra push on recovery", len(pushes.sent), 2)
         h.close()
 
-        print("\n[the service stops with the drop not back: ERROR, pushed]")
+        print("\n[the service stops with the drop not back: initial WARNING + ERROR at stop]")
         lg, rec, pushes, h, state = setup("stopped")
         w = watch(lg)
         w.sub = dict(LIVE, at=vt.now - 60)
@@ -2418,8 +2422,8 @@ def _part_wmi_listener():
         check("it says it was still not back when the relay stopped",
               bool(errors) and "到中继停下时还没重新订上" in errors[0].getMessage())
         check("with the diag line", bool(errors) and "\ndiag: winproc.snapshot" in errors[0].getMessage())
-        settle(h, pushes, 1)
-        check("it reached the group", len(pushes.sent), 1)
+        settle(h, pushes, 2)
+        check("initial WARNING + stop ERROR both reached the group", len(pushes.sent), 2)
         w.stopping()
         check("a second stop call says nothing more", len(rec.at(logging.ERROR)), 1)
         h.close()
@@ -2435,13 +2439,14 @@ def _part_wmi_listener():
               [(True, True)])
         h.close()
 
-        print("\n[a listener that never subscribed at all: same rules]")
+        print("\n[a listener that never subscribed at all: same D210 immediate WARNING rule]")
         lg, rec, pushes, h, state = setup("never")
         w = watch(lg)
         w._failed(FAILURE)
-        check("INFO 订不上", [r.levelno for r in rec.records if "订不上" in r.getMessage()], [logging.INFO])
+        check("WARNING 订不上 immediately on first failure",
+              [r.levelno for r in rec.records if "订不上" in r.getMessage()], [logging.WARNING])
         w._subscribed()
-        check("subscribed later: one WARNING for the group", len(rec.at(logging.WARNING)), 1)
+        check("subscribed later: still one WARNING total (INFO closure)", len(rec.at(logging.WARNING)), 1)
         h.close()
 
         print("\n[the relay's own power-off: INFO, nothing pushed, nothing in the report]")
@@ -2552,8 +2557,8 @@ def _part_watchdog_copy():
     doc = (ROOT / "docs" / "NOTIFICATIONS.md").read_text(encoding="utf-8")
 
     bad = 0
-    if set(texts) != {"ALERT_DOWN", "ALERT_NOBODY", "ALERT_CRASHLOOP", "REASON_HEAD", "REASON_NONE"}:
-        print("FAIL: expected ALERT_DOWN, ALERT_NOBODY, ALERT_CRASHLOOP and the two REASON_ lines, found",
+    if set(texts) != {"ALERT_DOWN", "ALERT_NOBODY", "ALERT_BROKEN", "ALERT_CRASHLOOP", "REASON_HEAD", "REASON_NONE"}:
+        print("FAIL: expected ALERT_DOWN, ALERT_NOBODY, ALERT_BROKEN, ALERT_CRASHLOOP and the two REASON_ lines, found",
               sorted(texts))
         bad += 1
     for name, text in texts.items():
@@ -2836,7 +2841,7 @@ def _part_watchdog_guard():  # noqa: C901
             got = g.tick()
         check(label, (got, len(started)), (want, 1 if want == "started" else 0))
 
-    print("[a start that fails: INFO each time, one ERROR at the third, quiet until it runs]")
+    print("[a start that fails: WARNING immediately, one ERROR at the third, quiet until it runs]")
     g, started = guard([("STOPPED", "AUTO")] * 6 + [("RUNNING", "AUTO")] + [("STOPPED", "AUTO")] * 3,
                        ["1053 timeout"] * 9)
     with Logs() as logs:
@@ -2849,7 +2854,7 @@ def _part_watchdog_guard():  # noqa: C901
           ("已交给我们这边" in errors[0], "看一眼" in errors[0]), (True, False))
     check("recovery is INFO only", [lvl for lvl, m in logs.lines if "又在跑了" in m], ["INFO"])
     check("the ERROR comes with the third failure, not before",
-          [lvl for lvl, _ in logs.lines][:5], ["INFO", "INFO", "INFO", "ERROR", "INFO"])
+          [lvl for lvl, _ in logs.lines][:4], ["INFO", "INFO", "ERROR", "INFO"])
 
     print("[a look that raises counts as a failure]")
     g = G.Guard(lambda: ("STOPPED", "AUTO"), lambda: "", lambda: False)
@@ -2893,24 +2898,24 @@ def _part_watchdog_guard():  # noqa: C901
     with WarnLogs() as logs:
         for _ in range(3):
             g.tick()
-    check("three failed starts: the WARNING at the first look, the ERROR at the third",
-          [lvl for lvl, _ in logs.lines if lvl != "INFO"], ["WARNING", "ERROR"])
+    check("three failed starts: WARNING at 1st and 2nd looks, ERROR at the 3rd",
+          [lvl for lvl, _ in logs.lines if lvl != "INFO"], ["WARNING", "WARNING", "ERROR"])
 
-    print("[a look that raised once, then worked: transient retry recorded at INFO, not pushed, not daily]")
+    print("[a look that raised once, then worked: WARNING on first failure, recovery at INFO]")
     g, started = guard([("RUNNING", "AUTO")])
     with WarnLogs() as logs:
         g.failed("OSError()", looked=False)
         g.tick()
-    check("no WARNING/ERROR, INFO notes it could look again",
+    check("WARNING on first failure, INFO notes it could look again",
           ([lvl for lvl, _ in logs.lines if lvl != "INFO"],
-           any(lvl == "INFO" and "查不了" in m for lvl, m in logs.lines)), ([], True))
+           any(lvl == "INFO" and "查不了" in m for lvl, m in logs.lines)), (["WARNING"], True))
     g, started = guard([("RUNNING", "AUTO")])
     with WarnLogs() as logs:
         for _ in range(3):
             g.failed("OSError()", looked=False)
         g.tick()
-    check("after the ERROR was pushed, the end is not a second report",
-          [lvl for lvl, _ in logs.lines if lvl != "INFO"], ["ERROR"])
+    check("after two WARNINGs and the ERROR, recovery is INFO only",
+          [lvl for lvl, _ in logs.lines if lvl != "INFO"], ["WARNING", "WARNING", "ERROR"])
 
     print("[the marker counts only when written since the boot]")
     with tempfile.TemporaryDirectory() as d:
@@ -3118,10 +3123,10 @@ def _part_watchdog_guard_missing():
 
     R, M, S = ("RUNNING", "AUTO"), ("MISSING", "OTHER"), ("STOPPED", "AUTO")
 
-    print("[never installed (dev run, old relay): quiet]")
+    print("[never installed (packaged install missing watchdog): one WARNING immediately, deduped]")
     got, loud, _ = run([M, M, M])
     check("missing at every look", got, ["missing"] * 3)
-    check("no WARNING or ERROR", loud, [])
+    check("one WARNING immediately (not silenced)", loud, ["WARNING"])
 
     print("[installed, then gone: one WARNING, not one per look]")
     got, loud, lines = run([R, M, M, M])
@@ -3257,25 +3262,29 @@ def _part_watchdog_push_delivery():
     w.tick(120, wall=1_000_120.0)
     check("no third push once delivered", len(posts), 2)
 
-    print(f"\n[「中继停了」 never gets through: {CAP} pushes, then give up and say so]")
+    print(f"\n[「中继停了」 never gets through: {CAP} consecutive pushes, then exponential backoff instead of giving up]")
     posts.clear()
     logged.clear()
     w = new_watch()
     answers[:] = [refused() for _ in range(10)]
     for k in range(10):
         w.tick(30 * k, wall=1_000_000.0 + 30 * k)
-    check(f"pushed exactly {CAP} times", len(posts), CAP)
-    check("given up: no more pushes this stretch", w.alerted, True)
-    check("the give-up is in watchdog.log", any("不再重试" in x for x in logged), True)
+    # Ticks 60, 90, 120 (3 tries -> backoff 60s), 180 (4th -> backoff 120s -> next 300)
+    check("backed off after PUSH_TRIES (4 pushes over 10 ticks, not 8)", len(posts), CAP + 1)
+    check("not given up: still retries after backoff", w.alerted, False)
+    check("the backoff is logged in watchdog.log", any("后再试" in x for x in logged), True)
+    answers[:] = [_Resp(200, {"errcode": 0, "errmsg": "ok"})]
+    w.tick(300, wall=1_000_300.0)
+    check("delivered once backoff window opens and bot recovers", (len(posts), w.alerted), (CAP + 2, True))
     running["on"] = True
     w.tick(2900, wall=1_002_900.0)     # up again, past LOOP_WINDOW_S: no crash-loop alarm mixed in
     running["on"] = False
     answers[:] = [refused()]
     for k in range(100, 103):
         w.tick(30 * k, wall=1_000_000.0 + 30 * k)
-    check("a new stretch after the relay ran again: tried again", len(posts), CAP + 1)
+    check("a new stretch after the relay ran again: tried again", len(posts), CAP + 3)
 
-    print("\n[HTTPException from the bot: no endless re-send every 30 s]")
+    print("\n[HTTPException from the bot: exponential backoff prevents 30 s spam]")
     posts.clear()
     w = new_watch()
     answers[:] = [dropped() for _ in range(20)]
@@ -3284,7 +3293,8 @@ def _part_watchdog_push_delivery():
             w.tick(30 * k, wall=1_000_000.0 + 30 * k)
         except http.client.HTTPException:
             pass                        # what SvcDoRun's 「检查出错」 caught on the old code
-    check(f"bounded by {CAP}", len(posts), CAP)
+    # 60, 90, 120, 180, 300, 540 -> 6 pushes across 20 ticks (bounded by exponential backoff)
+    check("bounded by exponential backoff (6 pushes across 20 ticks)", len(posts), 6)
 
     print("\n[「没人登录」: same rule]")
     posts.clear()

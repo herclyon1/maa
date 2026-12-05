@@ -90,9 +90,19 @@ def _not_here(why: str) -> bool:
     return False
 
 
+_CDK_RE = re.compile(r"([?&]cdk=)[^&\s'\"`]+", re.I)
+_PYPI_MIRROR = "https://pypi.tuna.tsinghua.edu.cn/simple"
+
+
+def _redact_secrets(text: object) -> str:
+    """脱敏 URL/异常中的 MirrorChyan cdk 参数，避免敏感密钥落盘或进群告警。"""
+    return _CDK_RE.sub(r"\1***", str(text))
+
+
 def _here_in_console() -> bool:
     """Whether this process runs elevated in the active console session (the installed
     relay). False when it cannot be told: the scheduled task is the route then."""
+    tok = None
     try:
         import win32api  # noqa: PLC0415
         import win32security  # noqa: PLC0415
@@ -107,11 +117,18 @@ def _here_in_console() -> bool:
         return True
     except Exception as exc:  # noqa: BLE001 - not Windows, no pywin32, a call refused: the task route
         return _not_here(f"看不出中继是不是在桌面会话里（{type(exc).__name__}: {exc}）")
+    finally:
+        if tok is not None:
+            try:
+                tok.Close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def _logon_env() -> "dict | None":
     """The logged-on user's own environment (what a new logon gives a program), None when
     it cannot be built."""
+    tok = None
     try:
         import win32api  # noqa: PLC0415
         import win32con  # noqa: PLC0415
@@ -125,6 +142,12 @@ def _logon_env() -> "dict | None":
     except Exception:  # the task route then
         log.debug("预更新：取不到登录用户的环境变量，走计划任务", exc_info=True)
         return None
+    finally:
+        if tok is not None:
+            try:
+                tok.Close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def _spawn_here(exe: Path, cwd: Path, args: tuple[str, ...] = (), *, minimized: bool = False,
@@ -172,6 +195,27 @@ def _ps_literal(text: str) -> str:
     return "'" + str(text).replace("'", "''") + "'"
 
 
+def _interactive_user() -> str:
+    """动态解析交互桌面登录用户名（优先 ARK_DESKTOP_USER，其次 WTS 活跃控制台会话用户，最后当前非 SYSTEM 用户名）。"""
+    env_u = (os.environ.get("ARK_DESKTOP_USER") or "").strip()
+    if env_u:
+        return env_u
+    try:
+        import win32ts  # noqa: PLC0415
+        session = win32ts.WTSGetActiveConsoleSessionId()
+        if session not in (0, 0xFFFFFFFF):
+            name = str(win32ts.WTSQuerySessionInformation(
+                win32ts.WTS_CURRENT_SERVER_HANDLE, session, win32ts.WTSUserName) or "").strip()
+            if name:
+                return name
+    except Exception:  # noqa: BLE001
+        pass
+    cur = (os.environ.get("USERNAME") or "").strip()
+    if cur and not cur.endswith("$") and cur.upper() != "SYSTEM":
+        return cur
+    return "Administrator"
+
+
 def _spawn_via_task(exe: Path, cwd: Path, args: tuple[str, ...] = (),
                     *, task: "str | None" = None, label: "str | None" = None) -> bool:
     """Start exe in the interactive desktop session via a one-shot scheduled task. True on success.
@@ -180,6 +224,7 @@ def _spawn_via_task(exe: Path, cwd: Path, args: tuple[str, ...] = (),
     """
     task = f"{task or _task_name(exe.stem)}-{uuid.uuid4().hex[:8]}"
     quoted = subprocess.list2cmdline(list(args)) if args else ""
+    user = _interactive_user()
     ps = (
         f'$ErrorActionPreference="Stop";'
         f'Unregister-ScheduledTask -TaskName "{task}" -Confirm:$false '
@@ -187,7 +232,7 @@ def _spawn_via_task(exe: Path, cwd: Path, args: tuple[str, ...] = (),
         f'$a=New-ScheduledTaskAction -Execute {_ps_literal(exe)} '
         + (f'-Argument {_ps_literal(quoted)} ' if quoted else "")
         + f'-WorkingDirectory {_ps_literal(cwd)};'
-        f'$p=New-ScheduledTaskPrincipal -UserId "administrator" '
+        f'$p=New-ScheduledTaskPrincipal -UserId {_ps_literal(user)} '
         f'-LogonType Interactive -RunLevel Highest;'
         f'Register-ScheduledTask -TaskName "{task}" -Action $a -Principal $p '
         f'-Force | Out-Null;'
@@ -253,7 +298,7 @@ def _spawn_hidden_via_task(exe: Path, cwd: Path, args: tuple[str, ...] = ()) -> 
     try:
         if not (launcher.is_file() and launcher.read_text(encoding="utf-8") == HIDDEN_LAUNCHER):
             Path(cwd).mkdir(parents=True, exist_ok=True)
-            launcher.write_text(HIDDEN_LAUNCHER, encoding="utf-8")
+            atomic_write_text(launcher, HIDDEN_LAUNCHER)
     except OSError:
         log.warning("预更新：写不了无窗口启动器 %s，%s 只能带窗口启动", launcher, exe.name, exc_info=True)
         return _spawn_via_task(exe, cwd, args)
@@ -265,12 +310,15 @@ _PWSH7 = Path(r"C:\Program Files\PowerShell\7\pwsh.exe")
 
 
 def _pwsh() -> str:
-    """The PowerShell 7 path. There is no fallback to 5.1, which decodes
-    Chinese paths through the ANSI code page.
-
-    When it is missing this logs an ERROR and still returns the path, so the
-    caller's subprocess call raises OSError.
-    """
+    """解析 PowerShell 7 路径（复用 desktop.resolve_pwsh，严禁退回 5.1）。"""
+    try:
+        from ark_relay.core import desktop  # noqa: PLC0415
+        if resolved := desktop.resolve_pwsh():
+            return str(resolved)
+    except Exception:  # noqa: BLE001
+        pass
+    if found := shutil.which("pwsh"):
+        return found
     if not _PWSH7.exists():
         log.error("找不到 %s：这台机器必须装 PowerShell 7", _PWSH7)
     return str(_PWSH7)
@@ -371,6 +419,7 @@ def _spawn_fallback(exe: Path, cwd: Path, args: tuple[str, ...],
 def _tcb_enabled() -> bool:
     """True when this process may call WTSQueryUserToken (SE_TCB_NAME enabled), enabling it if held.
     """
+    tok = None
     try:
         import win32api  # noqa: PLC0415
         import win32security  # noqa: PLC0415
@@ -388,6 +437,12 @@ def _tcb_enabled() -> bool:
     except Exception:
         log.debug("预更新：查不了 SE_TCB_NAME，当作没有", exc_info=True)
         return False
+    finally:
+        if tok is not None:
+            try:
+                tok.Close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def _spawn_interactive(exe: Path, cwd: Path,
@@ -539,17 +594,6 @@ _MAS_CORE_PATHS = (
     "/api/scripts/user/update",
 )
 _MAS_V510_UPDATE_PATHS = ("/api/update/precheck",)
-_MAS_LEGACY_UPDATE_PATHS = ("/api/update/check", "/api/update/download", "/api/update/install")
-
-
-def _automas_version(automas_dir: Path) -> str:
-    """The version in AUTO-MAS's res/version.json; "" when unreadable."""
-    try:
-        data = json.loads(
-            (Path(automas_dir) / "res" / "version.json").read_text(encoding="utf-8"))
-        return str(data.get("version") or "")
-    except (OSError, ValueError, TypeError, AttributeError):
-        return ""
 
 
 def _live_version() -> str:
@@ -601,8 +645,7 @@ def _mas_openapi_paths() -> set[str] | None:
     return set(paths.keys()) if isinstance(paths, dict) and paths else None
 
 
-def _check_mas_endpoints(version: str, *, mode: str = "auto",
-                         problems: list[str] | None = None) -> list[str] | None:
+def _check_mas_endpoints(version: str, *, problems: list[str] | None = None) -> list[str] | None:
     """Verify the running AUTO-MAS OpenAPI schema still exposes every path the relay uses.
 
     Returns the list of missing paths ([] when all present), or None if /openapi.json
@@ -612,13 +655,7 @@ def _check_mas_endpoints(version: str, *, mode: str = "auto",
     paths = _mas_openapi_paths()
     if paths is None:
         return None
-    if mode == "v510":
-        required = _MAS_CORE_PATHS + _MAS_V510_UPDATE_PATHS
-    elif mode == "legacy":
-        required = _MAS_CORE_PATHS + _MAS_LEGACY_UPDATE_PATHS
-    else:
-        upd = _MAS_LEGACY_UPDATE_PATHS if "/api/update/check" in paths else _MAS_V510_UPDATE_PATHS
-        required = _MAS_CORE_PATHS + upd
+    required = _MAS_CORE_PATHS + _MAS_V510_UPDATE_PATHS
     missing = [p for p in required if p not in paths]
     if missing:
         log.info("预更新：AUTO-MAS %s 后端缺少中继依赖路径：%s", version, "、".join(missing))
@@ -746,7 +783,7 @@ def _mas_download_file(url: str, dest: Path, *, proxy: str = "",
         os.replace(part, dest)
         return "ok"
     except Exception as e:  # noqa: BLE001 - caller tries next source or reports failure
-        log.info("预更新：下载 AUTO-MAS 更新包失败（%s: %s）", type(e).__name__, e)
+        log.info("预更新：下载 AUTO-MAS 更新包失败（%s: %s）", type(e).__name__, _redact_secrets(e))
         return "stopped" if stopping() else ("timeout" if time.monotonic() >= deadline else "error")
     finally:
         if part.exists():
@@ -758,8 +795,11 @@ def _mas_download_file(url: str, dest: Path, *, proxy: str = "",
 
 def _mas_update_settings(root: Path) -> dict[str, str]:
     """Read Update.{Channel, Source, ProxyAddress, MirrorChyanCDK} from live backend,
-    then frontend_config.json, then setting.yaml. Never logs the CDK."""
+    then frontend_config.json, then setting.yaml. Never logs the CDK.
+    全部来源均读取失败时返回 _unreadable='1'，绝不盲目回退硬编码 stable 频道。"""
     merged: dict[str, object] = {}
+    sources_ok = 0
+    errs: list[str] = []
 
     def _merge(obj) -> None:
         if not isinstance(obj, dict):
@@ -774,22 +814,42 @@ def _mas_update_settings(root: Path) -> dict[str, str]:
     try:
         res = _mas_post("/api/setting/get", {})
         if isinstance(res, dict) and isinstance(res.get("data"), dict):
+            sources_ok += 1
             _merge(res["data"].get("Update"))
-    except Exception:  # noqa: BLE001 - fall back to disk files
-        pass
+        else:
+            errs.append("setting/get 返回格式不对")
+    except Exception as exc:  # noqa: BLE001 - fall back to disk files
+        errs.append(f"setting/get:{type(exc).__name__}")
+    fc_path = root / "config" / "frontend_config.json"
     try:
-        fc = json.loads((root / "config" / "frontend_config.json").read_text(encoding="utf-8"))
+        fc = json.loads(fc_path.read_text(encoding="utf-8"))
         if isinstance(fc, dict):
+            sources_ok += 1
             _merge(fc.get("Update"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         pass
+    except (OSError, ValueError) as exc:
+        errs.append(f"frontend_config:{type(exc).__name__}")
+        log.debug("预更新：读取 %s 失败（%s）", fc_path, exc)
+        log.warning("预更新：读取调度程序前端更新设置失败", exc_info=True)
+    sy_path = root / "config" / "setting.yaml"
     try:
         from ark_relay.core import mastercfg  # noqa: PLC0415
-        sy = mastercfg.loads((root / "config" / "setting.yaml").read_text(encoding="utf-8"))
+        sy = mastercfg.loads(sy_path.read_text(encoding="utf-8"))
         if isinstance(sy, dict):
+            sources_ok += 1
             _merge(sy.get("Update"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         pass
+    except (OSError, ValueError) as exc:
+        errs.append(f"setting.yaml:{type(exc).__name__}")
+        log.debug("预更新：读取 %s 失败（%s）", sy_path, exc)
+        log.warning("预更新：读取调度程序本地更新设置失败", exc_info=True)
+    if sources_ok == 0:
+        detail = "；".join(errs) or "配置文件均不存在"
+        log.debug("预更新：读取 AUTO-MAS 更新设置全部失败（%s）", detail)
+        log.warning("预更新：读取调度程序更新设置全部失败，拒绝回退默认稳定频道")
+        return {"_unreadable": "1", "error": detail, "channel": "", "source": "", "proxy": "", "cdk": ""}
     return {
         "channel": str(merged.get("Channel") or "stable"),
         "source": str(merged.get("Source") or "CNB"),
@@ -893,7 +953,8 @@ def _mas_download_urls_v510(version: str, latest: str, settings: dict[str, str])
             if rel_ver == latest and rel_url:
                 urls.append(rel_url)
         except Exception as e:  # noqa: BLE001 - MirrorChyan 拿不到地址时切 CNB / 官网镜像
-            log.info("预更新：MirrorChyan 取下载地址失败（%s: %s），改走国内 CNB/官网源", type(e).__name__, e)
+            log.info("预更新：MirrorChyan 取下载地址失败（%s: %s），改走国内 CNB/官网源",
+                     type(e).__name__, _redact_secrets(e))
         urls.extend([cnb_url, auto_url])
     elif src == "CNB":
         urls.extend([cnb_url, auto_url])
@@ -981,7 +1042,7 @@ def _finish_automas_install(version: str, latest: str, after_update,
         return ""
     if got == latest:
         log.info("预更新：AUTO-MAS 已更新到 %s（后端重启后自报）", latest)
-        _check_mas_endpoints(latest, mode="post_upgrade", problems=problems)
+        _check_mas_endpoints(latest, problems=problems)
         _after(after_update, latest)
         return f"AUTO-MAS 已更新：{_span(version, latest)}"
     log.warning("预更新：AUTO-MAS 装完 %.0f 秒内后端没有自报 %s（最后一次说的是 %s），留到下次开机再看",
@@ -998,8 +1059,11 @@ def _run_automas_v510(root: Path, version: str, budget_s: float,
                       stopping, carry: "dict | None") -> str:
     """Unattended AUTO-MAS v5.10+ pre-update aligned with Electron appUpdateService.js."""
     landed = _landed(carry, version, after_update, problems)
-    _check_mas_endpoints(version, mode="v510", problems=problems)
+    _check_mas_endpoints(version, problems=problems)
     settings = _mas_update_settings(root)
+    if settings.get("_unreadable"):
+        _note(problems, f"AUTO-MAS 预更新：读不到更新频道与源设置（{settings.get('error') or '全部来源失败'}），**没有检查更新**")
+        return landed
     try:
         rel = _mas_query_mirrorchyan(version, settings, purpose="check")
         raw_latest = str(rel.get("version_name") or "").strip()
@@ -1010,7 +1074,7 @@ def _run_automas_v510(root: Path, version: str, budget_s: float,
         if stopping():
             log.info("预更新：中继正在停止，AUTO-MAS 的更新这次不查了")
             return landed
-        log.info("预更新：查 AUTO-MAS 新版本失败详情：%s: %s", type(e).__name__, e)
+        log.info("预更新：查 AUTO-MAS 新版本失败详情：%s: %s", type(e).__name__, _redact_secrets(e))
         log.warning("预更新：查 AUTO-MAS 新版本失败，本轮没有检查更新")
         _note(problems, "AUTO-MAS 预更新：查新版本没拿到结果，**没有检查更新**（不是「无需更新」）")
         return landed
@@ -1094,49 +1158,6 @@ def _mas_error(answer) -> str | None:
     return f"code={code} status={status} {answer.get('message') or ''}".strip()[:200]
 
 
-def _wait_for_package(automas_dir: Path, deadline: float, stopping=going_down) -> Path | None:
-    """Wait for UpdatePack_*.zip to appear and keep the same size for 9 s; None when
-    the deadline passes or `stopping()` first.
-
-    install_update() refuses when the package is not there yet.
-    """
-    stable_at = None
-    last_pack: Path | None = None
-    last_size = -1
-    while time.monotonic() < deadline:
-        time.sleep(3)
-        if stopping():
-            return None
-        try:
-            candidates = list(Path(automas_dir).glob("UpdatePack_*.zip"))
-        except OSError:
-            continue
-        dated: list[tuple[float, int, Path]] = []
-        for f in candidates:
-            try:
-                st = f.stat()
-            except OSError:
-                continue
-            dated.append((st.st_mtime, st.st_size, f))
-        if not dated:
-            stable_at = None
-            last_pack = None
-            last_size = -1
-            continue
-        dated.sort(key=lambda item: (item[0], item[2].name))
-        _mtime, size, pack = dated[-1]
-        if pack == last_pack and size == last_size and size > 0:
-            if stable_at is None:
-                stable_at = time.monotonic()
-            elif time.monotonic() - stable_at >= 9:
-                return pack
-        else:
-            stable_at = None
-            last_pack = pack
-            last_size = size
-    return None
-
-
 def run_automas(automas_dir: Path | None,
                 budget_s: float = MAS_BUDGET_SECONDS,
                 problems: list[str] | None = None,
@@ -1162,123 +1183,21 @@ def run_automas(automas_dir: Path | None,
     if not automas_dir:
         return ""
     root = Path(automas_dir)
-    version = _automas_version(root)
-    if not version:
-        version = _live_version()
-    if not version:
-        log.info("预更新：读不到 AUTO-MAS 版本号，跳过")
-        _note(problems, "AUTO-MAS 预更新：读不到版本号，**没有检查更新**")
-        return ""
-    # The backend may not be listening yet at boot: retry for MAS_WAIT_SECONDS.
-    # Deterministic HTTP 404 means AUTO-MAS v5.10+ removed /api/update/check and
-    # switches immediately (0 s wasted) to the v5.10 flow.
-    answer = None
-    legacy_gone = False
+    # The installed version is what the running backend reports (GET /api/core/health;
+    # Electron builds no longer rewrite res/version.json). At boot it may not be listening
+    # yet: asked again every 5 s for MAS_WAIT_SECONDS.
     wait_until = time.monotonic() + MAS_WAIT_SECONDS
-    while True:
-        try:
-            # if_force bypasses AUTO-MAS's 4-hour cache of the check result. The
-            # MirrorChyan download URL in that result is single-use, so a cached
-            # one returns 404 on download.
-            live = _live_version()
-            if live and live != version:
-                log.info("预更新：AUTO-MAS 后端自报 %s（res/version.json 还写着 %s，新版不再改那个文件）",
-                         live, version)
-                version = live
-            answer = _mas_post("/api/update/check",
-                               {"current_version": version, "if_force": True})
-            break
-        except urllib.error.HTTPError as e:
-            if e.code == 404:
-                log.info("预更新：AUTO-MAS 后端已移除旧更新地址（HTTP 404），切到新版预更新流程")
-                legacy_gone = True
-                break
-            if 400 <= e.code < 500:
-                log.info("预更新：AUTO-MAS /api/update/check 返回 HTTP %d: %s", e.code, e.reason)
-                log.warning("预更新：AUTO-MAS 查更新返回状态码 %d，跳过", e.code)
-                _note(problems,
-                      f"AUTO-MAS 预更新：查更新返回状态码 {e.code}，**没有检查更新**")
-                return _landed(carry, version, after_update, problems)
-            if stopping():
-                log.info("预更新：中继正在停止，AUTO-MAS 的更新这次不查了")
-                return ""
-            if time.monotonic() >= wait_until:
-                log.info("预更新：AUTO-MAS 查更新连续失败的最后状态码：HTTP %d (%s)", e.code, e.reason)
-                log.warning("预更新：等了 %.0f 秒仍问不到 AUTO-MAS 更新状态，跳过",
-                            MAS_WAIT_SECONDS)
-                _note(problems,
-                      f"AUTO-MAS 预更新：等了 {MAS_WAIT_SECONDS:.0f} 秒仍问不到"
-                      "更新状态，**没有检查更新**")
-                return ""
-            time.sleep(5)
-        except Exception as e:  # noqa: BLE001 - not up yet, or genuinely unreachable
-            if stopping():
-                log.info("预更新：中继正在停止，AUTO-MAS 的更新这次不查了")
-                return ""
-            if time.monotonic() >= wait_until:
-                log.info("预更新：AUTO-MAS 查更新连续失败的最后原因：%s: %s", type(e).__name__, e)
-                log.warning("预更新：等了 %.0f 秒仍问不到 AUTO-MAS 更新状态，跳过",
-                            MAS_WAIT_SECONDS)
-                _note(problems,
-                      f"AUTO-MAS 预更新：等了 {MAS_WAIT_SECONDS:.0f} 秒仍问不到"
-                      "更新状态，**没有检查更新**")
-                return ""
-            time.sleep(5)
-    if legacy_gone:
-        return _run_automas_v510(root, version, budget_s, problems, after_update, stopping, carry)
-    landed = _landed(carry, version, after_update, problems)
-    _check_mas_endpoints(version, mode="legacy", problems=problems)
-    failed = _mas_error(answer)
-    if failed is None and not isinstance(answer.get("if_need_update"), bool):
-        failed = "回答里没有 if_need_update"
-    if failed is not None:
-        log.warning("预更新：AUTO-MAS 查更新没有结论（%s），本轮没有检查更新", failed)
-        _note(problems, f"AUTO-MAS 预更新：查更新没有结论（{failed}），**没有检查更新**"
-                        "（不是「无需更新」）")
-        return landed
-    if not answer["if_need_update"]:
-        log.info("预更新：AUTO-MAS 已是 %s（无需更新）", version)
-        return landed
-
-    latest = answer.get("latest_version") or "新版本"
-    log.info("预更新：AUTO-MAS 有更新 %s → %s，开始下载", version, latest)
-    deadline = time.monotonic() + budget_s
-    try:
-        failed = _mas_error(_mas_post("/api/update/download"))
-    except Exception as e:
-        failed = f"{type(e).__name__}: {e}"
-        log.warning("预更新：AUTO-MAS 下载没能启动，本轮照旧", exc_info=True)
-    if failed is not None:
-        log.warning("预更新：AUTO-MAS 下载没能启动（%s）", failed)
-        _note(problems, f"AUTO-MAS 预更新：查到有 {latest}，但下载没能启动（{failed}）")
-        return landed
-
-    pack = _wait_for_package(root, deadline, stopping)
-    if pack is None and stopping():
-        # The partial package stays; the next boot continues from it.
-        log.info("预更新：中继正在停止，AUTO-MAS 的更新包留到下次开机再装")
-        return landed
-    if pack is None:
-        # The partial package stays; the next boot continues from it.
-        log.warning("预更新：AUTO-MAS 更新包 %.0f 秒内没下完，留到下次开机再装", budget_s)
-        _note(problems,
-              f"AUTO-MAS 预更新：{latest} 的更新包 {budget_s:.0f} 秒内没下完，"
-              "留到下次开机再装")
-        return landed
-
-    log.info("预更新：更新包就绪（%s），开始安装", pack.name)
-    try:
-        failed = _mas_error(_mas_post("/api/update/install"))
-    except Exception as e:
-        failed = f"{type(e).__name__}: {e}"
-        log.warning("预更新：AUTO-MAS 安装没能启动，本轮照旧", exc_info=True)
-    if failed is not None:
-        log.warning("预更新：AUTO-MAS 安装没能启动（%s）", failed)
-        _note(problems, f"AUTO-MAS 预更新：{latest} 的更新包已下好，但安装没能启动"
-                        f"（{failed}），留到下次开机再装")
-        return landed
-    # The backend restarts itself after install; wait for it to report the new version.
-    return _finish_automas_install(version, latest, after_update, problems, stopping, carry) or landed
+    while not (version := _live_version()):
+        if stopping():
+            log.info("预更新：中继正在停止，AUTO-MAS 的更新这次不查了")
+            return ""
+        if time.monotonic() >= wait_until:
+            log.warning("预更新：等了 %.0f 秒 AUTO-MAS 后端仍没报版本号，跳过", MAS_WAIT_SECONDS)
+            _note(problems,
+                  f"AUTO-MAS 预更新：等了 {MAS_WAIT_SECONDS:.0f} 秒后端仍没报版本号，**没有检查更新**")
+            return ""
+        time.sleep(5)
+    return _run_automas_v510(root, version, budget_s, problems, after_update, stopping, carry)
 
 
 def _after(after_update, version: str) -> None:
@@ -1300,7 +1219,7 @@ def _landed(carry: "dict | None", live: str, after_update,
     old = str(carry.get("from") or "")
     carry.clear()
     log.info("预更新：上一次装的 AUTO-MAS %s 已经装上了（后端现在自报 %s）", live, live)
-    _check_mas_endpoints(live, mode="post_upgrade", problems=problems)
+    _check_mas_endpoints(live, problems=problems)
     _after(after_update, live)
     return f"AUTO-MAS 已更新：{_span(old, live)}"
 
@@ -1331,14 +1250,23 @@ def _is_okww_python(cmdline: str) -> bool:
     return _OKWW_PY_SUB in _norm(cmdline)
 
 
-def _stop_okww_python(timeout: "float | None" = None) -> None:
-    """只停 OK-WW 自己的 Python 进程（不碰鸣潮游戏本体）；底层走 winproc，零 PowerShell/CIM 子进程。"""
+def _stop_okww_python(timeout: "float | None" = None) -> bool:
+    """只停 OK-WW 自己的 Python 进程（不碰鸣潮游戏本体）；返回是否确认全部停净（UNKNOWN/杀失败返回 False）。"""
     state, infos = winproc.find_by_name(_OKWW_PY_HOSTS, cmdline_sub=_OKWW_PY_SUB)
-    if state is winproc.ProcState.UNKNOWN or not infos:
-        return
+    if state is winproc.ProcState.UNKNOWN:
+        log.warning("预更新：查不到鸣潮脚本运行列表，无法确认已停净")
+        return False
+    if not infos:
+        return True
     per_t = float(TASKKILL_GUARD_S) if timeout is None else max(1.0, float(timeout))
+    all_ok = True
     for info in infos:
-        winproc.terminate_pid(info.pid, expected_name=info.name, tree=False, timeout=per_t)
+        ok, why = winproc.terminate_pid(info.pid, expected_name=info.name, tree=False, timeout=per_t)
+        if not ok:
+            all_ok = False
+            log.debug("预更新：停止 OK-WW Python（PID %d，%s）失败：%s", info.pid, info.name, why)
+            log.warning("预更新：停止鸣潮脚本（编号 %d）失败", info.pid)
+    return all_ok
 
 
 def okww_python_pids(timeout: "float | None" = None) -> "list[int] | None":
@@ -1350,17 +1278,25 @@ def okww_python_pids(timeout: "float | None" = None) -> "list[int] | None":
     return [p.pid for p in infos]
 
 
-def _okww_quiesce(sleep=time.sleep, launcher_root: Path | None = None, left=None) -> None:
-    """按严格顺序清场：先停 OK-WW Python（防它拉回游戏或覆盖配置），再停游戏本体，最后停库洛启动器。"""
-    _stop_okww_python(timeout=left() if left else None)
+def _okww_quiesce(sleep=time.sleep, launcher_root: Path | None = None, left=None) -> bool:
+    """按严格顺序清场：先停 OK-WW Python（防它拉回游戏或覆盖配置），再停游戏本体，最后停库洛启动器。
+    返回 True 表示全部终止步骤无报错；UNKNOWN 或终止失败时记 WARNING 并返回 False。"""
+    all_ok = _stop_okww_python(timeout=left() if left else None)
     for name in _QUIESCE_EXES:
         try:
-            winproc.terminate_by_name((name,), tree=False, timeout=float(TASKKILL_GUARD_S))
+            ok, why = winproc.terminate_by_name((name,), tree=False, timeout=float(TASKKILL_GUARD_S))
+            if not ok:
+                all_ok = False
+                log.debug("预更新：清场关闭 %s 失败：%s", name, why)
+                log.warning("预更新：清场关闭鸣潮相关程序失败")
         except Exception:  # noqa: BLE001
-            pass
+            all_ok = False
+            log.debug("预更新：清场关闭 %s 异常", name)
+            log.warning("预更新：清场关闭鸣潮相关程序失败", exc_info=True)
     _stop_wuwa_launcher(launcher_root, timeout=left() if left else None)
     # 留 2 秒给进程彻底退出；sleep 可注入以便单测加速
     sleep(_QUIESCE_SETTLE_S)
+    return all_ok
 
 
 def _okww_close(sleep=time.sleep, launcher_root: Path | None = None, clock=time.monotonic) -> list[str]:
@@ -1669,7 +1605,10 @@ def _memo_read(memo: "Path | None") -> bool | None:
         return None
     try:
         value = json.loads(memo.read_text(encoding="utf-8")).get("was")
+    except FileNotFoundError:
+        return None
     except (OSError, ValueError, TypeError, AttributeError):
+        log.warning("预更新：读取 OK-WW 开关备份文件 %s 失败或损坏，保留原文件不静默覆盖", memo, exc_info=True)
         return None
     return value if isinstance(value, bool) else None
 
@@ -1852,6 +1791,10 @@ def ensure_okww_deps(okww_dir: Path, problems: "list[str] | None" = None, *, run
     root = Path(okww_dir)
     py, working = root.joinpath(*_OKWW_PYTHON), root.joinpath(*_OKWW_WORKING)
     if not py.is_file() or not working.is_dir():
+        if (root / "ok-ww.exe").is_file():
+            log.debug("预更新：找不到 OK-WW 自带 Python 或工作目录（%s / %s）", py, working)
+            log.warning("预更新：找不到鸣潮脚本自带运行环境或工作目录，无法核对依赖包")
+            _note(problems, "OK-WW 预更新：找不到 OK-WW 自带的 Python 或工作目录，没能核对 Python 包齐不齐")
         return ""
     run = run or subprocess.run
     dists, modules, why = _deps_probe(py, working, run)
@@ -1865,7 +1808,8 @@ def ensure_okww_deps(okww_dir: Path, problems: "list[str] | None" = None, *, run
     pip_rc = "没装"
     if specs:
         try:
-            r = run([str(py), "-m", "pip", "install", "--disable-pip-version-check", "--no-input", *specs],
+            r = run([str(py), "-m", "pip", "install", "-i", _PYPI_MIRROR,
+                     "--disable-pip-version-check", "--no-input", *specs],
                     cwd=str(working), capture_output=True, timeout=PWSH_GUARD_S,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             pip_rc = r.returncode
@@ -1929,8 +1873,18 @@ def run_okww(okww_dir: Path | None,
         # The stop came during the quiesce: no switch flip, no launch.
         log.info("预更新：中继正在停止，不启动 OK-WW")
         return ""
+    py_still = okww_python_pids()
+    if py_still is None or py_still:
+        why = "仍在运行" if py_still else "在不在跑查不到"
+        log.debug("预更新：清场后 OK-WW Python %s，拒绝改写 Basic Options.json", why)
+        log.warning("预更新：清场后鸣潮脚本%s，拒绝改写设置，跳过本轮预更新", why)
+        _note(problems, f"OK-WW 预更新：清场后 OK-WW 程序{why}，不敢改配置，本轮**没有检查更新**")
+        return ""
     memo = _memo_path(state_dir)
     kept = _memo_read(memo)
+    if kept is None and memo is not None and memo.exists():
+        _note(problems, f"OK-WW 预更新：开关备份文件 {memo.name} 损坏，不敢覆盖原开关，本轮**没有检查更新**")
+        return ""
     if kept is None and (now := _okww_autostart_now(root)) is not None:
         _memo_write(memo, now)
     was = _okww_autostart(root, False)
@@ -2035,18 +1989,21 @@ def should_run(state_dir: "Path | None", now: datetime,
         last = datetime.fromisoformat(str(st.get("at")))
     except (TypeError, ValueError):
         return True
-    return (now - last).total_seconds() >= RETRY_MIN * 60
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=SERVER_TZ)
+    cur = now.astimezone(SERVER_TZ) if now.tzinfo else now.replace(tzinfo=SERVER_TZ)
+    return (cur - last).total_seconds() >= RETRY_MIN * 60
 
 
 def mark_run(state_dir: "Path | None", now: datetime, *, clean: bool) -> None:
     if not state_dir:
         return
-    from ark_relay.core.statestore import StateStore  # noqa: PLC0415
+    from ark_relay.core.statestore import StateCorruptError, StateStore  # noqa: PLC0415
     try:
         StateStore(state_dir).set("updates", "preupdate",
                                   {"day": now.strftime("%Y-%m-%d"), "at": now.isoformat(),
                                    "clean": bool(clean)})
-    except OSError:
+    except (OSError, StateCorruptError):
         log.warning("预更新的记账写不下来，下次重启可能会重跑一遍", exc_info=True)
 
 

@@ -38,21 +38,23 @@ gathering retry, through efstart.run_on_desktop) runs the same pretask through i
 """
 from __future__ import annotations
 
+import argparse
+import contextlib
 import json
 import logging
 import os
-import argparse
-import contextlib
 import subprocess
+import threading
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PureWindowsPath
-from ark_relay.core import texts
-from ark_relay.core.config import atomic_write_bytes, atomic_write_text
-from ark_relay.features import efstart, maaend_launch
-from dataclasses import dataclass
 from typing import Callable
+
+from ark_relay.core import texts
+from ark_relay.core.config import atomic_write_bytes, atomic_write_text, backup_file
+from ark_relay.features import maaend_launch
 
 _log_efstart_setup = logging.getLogger("ark.efstart_setup")
 
@@ -65,34 +67,35 @@ def _subdirs(path: str) -> "list[str]":
     """The folders directly inside `path` (upstream _has_version_dir walks root.iterdir())."""
     try:
         return [e.path for e in os.scandir(path) if e.is_dir()]
+    except FileNotFoundError:
+        return []
     except OSError:
+        _log_efstart_setup.debug("扫描终末地目录 %s 失败", path, exc_info=True)
+        _log_efstart_setup.warning("扫描终末地安装目录失败", exc_info=True)
         return []
 
 
 AUTOMAS_PREACTION_ID = "automas-endfield"     # AUTO-MAS's own entry (AutoProxy.py:301-327)
-LAUNCH_MODE = "MaaEnd"                        # AUTO-MAS v5.7.0-beta.5 Game.LaunchMode 「MaaEnd 启动」
-FALLBACK_MODE = "Launcher"                    # 「启动器启动」 (v5.7.0-beta.4, PR #1394)
+LAUNCH_MODE = "MaaEnd"                        # AUTO-MAS Game.LaunchMode 「MaaEnd 启动」
+FALLBACK_MODE = "Launcher"                    # 异常降级模式（仍标 ok=False 并群告警）
 WINDOWED = {"SetResolution": True, "CloseOnFinish": True,
             "RestoreDisplayType": "Fullscreen", "RestoreResolution": "1920x1080"}
-WINDOWED_BEFORE = {"SetResolution": False, "CloseOnFinish": True,
-                   "RestoreDisplayType": "Window", "RestoreResolution": "Off"}
 # MaaEnd's declarations, read from its folder; the day simulator answers it from its sim tree.
 _launch_check = maaend_launch.check
 # upstream app/services/endfield_launcher.py @0fec00e0
 _LAUNCHER_EXE = "Launcher.exe"
 _LAUNCHER_EXE_NAMES = ("launcher.exe", "games.exe")
 _VERSION_MARKER = "Games.exe"
-# AUTO-MAS's lower bound for Game.WaitTime: RangeValidator(60, 9999) in
-# https://github.com/AUTO-MAS-Project/AUTO-MAS/blob/v5.7.0-beta.4/app/models/config.py
+# AUTO-MAS's lower bound for Game.WaitTime: RangeValidator(60, 9999)
 WAIT_MIN_S = 60
 
 
 def _is_game(prog: str) -> bool:
-    return PureWindowsPath(str(prog or "")).name.lower() == efstart.GAME_EXE.lower()
+    return PureWindowsPath(str(prog or "")).name.lower() == GAME_EXE.lower()
 
 
 def _ours(action: dict) -> bool:
-    return efstart.TRAMPOLINE in str(action.get("args") or "")
+    return TRAMPOLINE in str(action.get("args") or "")
 
 
 def remove_preactions(doc: dict) -> "tuple[bool, list[dict]]":
@@ -193,8 +196,7 @@ def _clean_master(mfile: "Path | None", master: "dict | None") -> "tuple[bool, l
     changed, _removed = remove_preactions(master)
     if not changed:
         return True, []
-    bak = mfile.with_name(mfile.name + f".bak-efstart-{datetime.now().strftime('%Y%m%d-%H%M%S')}")
-    bak.write_bytes(mfile.read_bytes())
+    bak = backup_file(mfile, "efstart")
     atomic_write_text(mfile, json.dumps(master, ensure_ascii=False, indent=2))
     if remove_preactions(json.loads(mfile.read_text(encoding="utf-8")))[0]:
         return False, [f"MaaEnd 母本里中继的开游戏助手删了读出来还在，{bak.name} 是原样"]
@@ -216,23 +218,17 @@ def install(cfg, *, pythonw: "Path | None" = None, code_root: "Path | None" = No
     from ark_relay.features import commands  # noqa: PLC0415
 
     notes: list[str] = []
-    home = Path(cfg.state_dir) / efstart.HOME
+    home = Path(cfg.state_dir) / HOME
     home.mkdir(parents=True, exist_ok=True)
-    target = efstart._read_json(home / efstart.TARGET)
+    target = _read_json(home / TARGET)
     original = dict(target.get("original") or {})
 
-    # The trampoline: the relay's own starts (efstart.run_on_desktop) run the helper through it.
+    # The trampoline: the relay's own starts (run_on_desktop) run the helper through it.
     import ark_relay  # noqa: PLC0415
     root = code_root or Path(ark_relay.__file__).resolve().parents[1]
-    trampoline = home / efstart.TRAMPOLINE
+    trampoline = home / TRAMPOLINE
     if _write_if_changed(trampoline, trampoline_text(root)):
         notes.append(f"开游戏助手的入口已指向 {root}")
-    stale = home / "start-endfield.cmd"        # what AUTO-MAS started until 10-16
-    if stale.is_file():
-        try:
-            stale.unlink()
-        except OSError:
-            pass
 
     mfile = mastercfg.maaend_master(cfg.automas_dir)
     master, unreadable = _read_master(mfile)
@@ -264,9 +260,10 @@ def install(cfg, *, pythonw: "Path | None" = None, code_root: "Path | None" = No
         notes.append(("调度程序的终末地路径已改回游戏本体：" if done else "调度程序的终末地路径没改成：") + text)
     mode = str(game_cfg.get("LaunchMode") or "")
     if "LaunchMode" not in game_cfg:
-        # An AUTO-MAS older than v5.7.0-beta.4 has no launcher mode; the boot self-check's
-        # settings line (mascontract) is the one place that says a setting is missing.
-        _log_efstart_setup.info("调度程序还没有「开终末地的方式」这一项（比 v5.7.0-beta.4 旧），没改")
+        ok = False
+        notes.append(f"{texts.ENDFIELD_NO_MAAEND_START}：调度程序配置缺少启动方式设置项")
+        _log_efstart_setup.debug("调度程序 MaaEnd 配置缺少 Game.LaunchMode 字段，无法确认窗口启动设置")
+        _log_efstart_setup.warning("调度程序 MaaEnd 配置缺少启动方式设置项，无法确认窗口启动设置")
     else:
         maaend_dir = str((script.get("Info") or {}).get("Path") or "") or cfg.maaend_dir
         why = (_launch_check(maaend_dir, str(game_cfg.get("ControllerType") or ""))
@@ -310,38 +307,7 @@ def install(cfg, *, pythonw: "Path | None" = None, code_root: "Path | None" = No
     new_target = {"game": str(game), "launcher": str(launcher or target.get("launcher") or ""),
                   "trampoline": str(trampoline), "original": original}
     if new_target != target:
-        atomic_write_text(home / efstart.TARGET, json.dumps(new_target, ensure_ascii=False, indent=1))
-    return ok, notes
-
-
-def restore(cfg) -> "tuple[bool, list[str]]":
-    """Undo what the relay itself set: its helper preAction in the MaaEnd master, the raised
-    Game.WaitTime, and 「MaaEnd 启动」 with its four window settings (back to 「启动器启动」 and
-    WINDOWED_BEFORE; the launcher's 「DirectX 11 启动」 box must then be ticked by hand again).
-    Never puts back the direct Endfield.exe start (1.6.3 refuses it) or the helper's .cmd
-    as Game.Path. For going back by hand; nothing calls it on its own."""
-    from ark_relay.core import mastercfg  # noqa: PLC0415
-    from ark_relay.features import commands  # noqa: PLC0415
-
-    home = Path(cfg.state_dir) / efstart.HOME
-    original = efstart._read_json(home / efstart.TARGET).get("original") or {}
-    mfile = mastercfg.maaend_master(cfg.automas_dir)
-    master, unreadable = _read_master(mfile)
-    ok, notes = (False, [unreadable]) if unreadable else _clean_master(mfile, master)
-    reply, why = commands._backend_scripts()
-    if reply is None:
-        return False, notes + [f"调度程序没应答：{why or '连不上'}"]
-    wait = original.get("wait_time")
-    if isinstance(wait, int) and wait >= WAIT_MIN_S:
-        done, text = commands._script_item_via_api(reply, "MaaEnd", "Game.WaitTime", wait)
-        ok &= done
-        notes.append(text)
-    script = _mas_script(reply) or {}
-    if "LaunchMode" in (script.get("Game") or {}):
-        for key, value in [("LaunchMode", FALLBACK_MODE), *WINDOWED_BEFORE.items()]:
-            done, text = commands._script_item_via_api(reply, "MaaEnd", f"Game.{key}", value)
-            ok &= done
-            notes.append(text)
+        atomic_write_text(home / TARGET, json.dumps(new_target, ensure_ascii=False, indent=1))
     return ok, notes
 
 
@@ -514,15 +480,20 @@ def _single(wait_s: float):
 
 
 def _setup_log(home: Path) -> None:
-    f = home / LOG
+    f = (home / LOG).resolve()
     try:
         if f.is_file() and f.stat().st_size > LOG_KEEP:
-            f.write_bytes(f.read_bytes()[-LOG_KEEP // 2:])
+            atomic_write_bytes(f, f.read_bytes()[-LOG_KEEP // 2:])
     except OSError:
-        pass
+        log.debug("终末地：截断超大日志 %s 失败", f, exc_info=True)
+        log.warning("终末地：截断超大日志失败", exc_info=True)
+    root = logging.getLogger()
+    for existing in root.handlers:
+        if isinstance(existing, logging.FileHandler) and Path(existing.baseFilename).resolve() == f:
+            root.setLevel(logging.INFO)
+            return
     h = logging.FileHandler(f, encoding="utf-8")
     h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s [%(process)d] %(message)s"))
-    root = logging.getLogger()
     root.addHandler(h)
     root.setLevel(logging.INFO)
 
@@ -533,13 +504,22 @@ def _drop(f: Path) -> None:
         Path(f).unlink(missing_ok=True)
     except OSError:
         log.debug("终末地：%s 没删掉", f, exc_info=True)
+        log.warning("终末地：清理开游戏助手临时文件失败", exc_info=True)
 
 
 def _read_json(f: Path) -> dict:
     try:
         d = json.loads(Path(f).read_text(encoding="utf-8"))
-        return d if isinstance(d, dict) else {}
+        if not isinstance(d, dict):
+            log.debug("终末地：%s 内容不是 JSON 对象", f)
+            log.warning("终末地：开游戏助手状态文件格式不对")
+            return {}
+        return d
+    except FileNotFoundError:
+        return {}
     except (OSError, ValueError):
+        log.debug("终末地：读取 %s 失败", f, exc_info=True)
+        log.warning("终末地：读取开游戏助手状态文件失败", exc_info=True)
         return {}
 
 
@@ -629,13 +609,36 @@ def run_on_desktop(state_dir, spawn, maaend_dir, *, wait_s: float = 2 * WHOLE_S,
     if not spawn(Path(pythonw), home, (str(trampoline), "--caller", "relay", "--maaend", str(maaend_dir),
                                        "--result", str(result))):
         return Result(LAUNCHER, "开游戏的助手没能在桌面会话里起来")
+    wake = threading.Event()
+    watching = False
+    if sleep is time.sleep:
+        try:
+            from ark_relay.core import watch  # noqa: PLC0415
+            watching = watch.start(home, wake)
+        except Exception:
+            watching = False
     deadline = clock() + wait_s
     while clock() < deadline:
         if stopping():
             return Result(STOPPED, "中继正在停止，不等开游戏的助手了")
         if result.is_file():
-            d = _read_json(result)
+            try:
+                raw = result.read_text(encoding="utf-8")
+                d = json.loads(raw)
+                if not isinstance(d, dict):
+                    raise ValueError(f"not dict: {type(d).__name__}")
+            except (OSError, ValueError) as exc:
+                # 保留损坏的结果文件作排障证据，绝不删掉
+                log.debug("终末地：开游戏助手结果文件 %s 损坏或读不了（保留原文件）：%s: %s",
+                          result.name, type(exc).__name__, exc)
+                log.warning("终末地：开游戏助手结果文件损坏或读不了，已保留原文件", exc_info=True)
+                return Result(LAUNCHER, f"开游戏助手结果文件损坏（{result.name}）")
             _drop(result)
             return Result(int(d.get("code", LAUNCHER)), str(d.get("reason") or ""), str(d.get("shot") or ""))
-        sleep(poll_s)
+        step = min(poll_s, max(0.1, deadline - clock()))
+        if watching:
+            if wake.wait(timeout=step):
+                wake.clear()
+        else:
+            sleep(step)
     return Result(TIMED_OUT, f"开游戏的助手 {wait_s / 60:.0f} 分钟没给结果")

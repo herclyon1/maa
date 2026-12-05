@@ -119,11 +119,29 @@ def _layout(code: Path):
     return pkg_layout
 
 
-def _drop(folder: Path) -> None:
+def _rmtree(folder: Path) -> str:
+    """Remove `folder` (gone already is fine); "" or why it is still there. Not
+    rmtree(ignore_errors=True): a folder left half-deleted then made the next rename or
+    copy fail with a misleading error, or was silently reused (wave2 P0-13)."""
+    try:
+        shutil.rmtree(folder)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        return f"{folder.name} not removed: {exc}"
+    return "" if not os.path.lexists(folder) else f"{folder.name} still there"
+
+
+def _drop(folder: Path) -> str:
+    """Remove a version folder; its state junction first (the link only, never the data
+    behind it). "" or why not."""
     link = folder / "state"
-    if link.is_symlink() or os.path.isjunction(link):
-        os.rmdir(link)                      # the junction only, never the data behind it
-    shutil.rmtree(folder, ignore_errors=True)
+    try:
+        if link.is_symlink() or os.path.isjunction(link):
+            os.rmdir(link)
+    except OSError as exc:
+        return f"{link} not removed: {exc}"
+    return _rmtree(folder)
 
 
 def _state_dir() -> Path:
@@ -198,8 +216,10 @@ def appfiles_stage(app: Path) -> int:
     """An empty APPFILES_IN; also drops an earlier deploy's APPFILES_PREV, so an
     appfiles-back in this deploy can only put back what this deploy replaced."""
     inc = app / APPFILES_IN
-    shutil.rmtree(inc, ignore_errors=True)
-    shutil.rmtree(app / APPFILES_PREV, ignore_errors=True)
+    why = _rmtree(inc) or _rmtree(app / APPFILES_PREV)
+    if why:
+        print(f"APPFILES_FAIL stage: {why}")
+        return 1
     inc.mkdir(parents=True)
     print(f"APPFILES_IN={inc}")
     return 0
@@ -231,9 +251,13 @@ def appfiles(app: Path, pairs: "list[str]") -> int:
         bad = [why for why in (_loads(inc / rel) for rel in want) if why]
     if bad:
         print("APPFILES_FAIL nothing changed: " + "; ".join(bad))
-        shutil.rmtree(inc, ignore_errors=True)
+        _note_left(_rmtree(inc))
         return 1
-    shutil.rmtree(prev, ignore_errors=True)
+    why = _rmtree(prev)
+    if why:
+        print(f"APPFILES_FAIL nothing changed: {why}")
+        _note_left(_rmtree(inc))
+        return 1
     prev.mkdir()
     new = []
     try:
@@ -254,12 +278,19 @@ def appfiles(app: Path, pairs: "list[str]") -> int:
             print(f"APPFILE {rel}")
     except OSError as exc:
         print(f"APPFILES_FAIL {exc}")
-        appfiles_back(app)
+        if appfiles_back(app) != 0:
+            print("APPFILES_FAIL and the files replaced so far are NOT all back (APPFILES_BACK_FAIL above)")
         return 1
     finally:
-        shutil.rmtree(inc, ignore_errors=True)
+        _note_left(_rmtree(inc))
     print(f"APPFILES_OK {len(want)}")
     return 0
+
+
+def _note_left(why: str) -> None:
+    """A leftover that changes nothing (the next stage clears it, or refuses): said."""
+    if why:
+        print(f"NOTE left behind: {why}")
 
 
 def appfiles_back(app: Path) -> int:
@@ -268,20 +299,33 @@ def appfiles_back(app: Path) -> int:
     if not prev.is_dir():
         print("APPFILES_BACK 0")
         return 0
-    n = 0
+    n, bad = 0, []
     for p in sorted(prev.rglob("*")):
         rel = p.relative_to(prev).as_posix()
         if p.is_file() and rel != APPFILES_NEW:
-            os.replace(p, app / rel)
-            n += 1
+            try:
+                os.replace(p, app / rel)
+                n += 1
+            except OSError as exc:
+                bad.append(f"{rel}: {exc}")
     try:
         added = (prev / APPFILES_NEW).read_text(encoding="utf-8").split()
-    except OSError:
+    except FileNotFoundError:
+        added = []                          # this appfiles added no file
+    except OSError as exc:
         added = []
+        bad.append(f"{APPFILES_NEW} unreadable, files it added not removed: {exc}")
     for rel in added:
-        (app / rel).unlink(missing_ok=True)
-        n += 1
-    shutil.rmtree(prev, ignore_errors=True)
+        try:
+            (app / rel).unlink(missing_ok=True)
+            n += 1
+        except OSError as exc:
+            bad.append(f"{rel} (added) not removed: {exc}")
+    if bad:
+        # APPFILES_PREV stays: what is still in it is the way back by hand.
+        print(f"APPFILES_BACK_FAIL {n} back, not: " + "; ".join(bad))
+        return 1
+    _note_left(_rmtree(prev))
     print(f"APPFILES_BACK {n}")
     return 0
 
@@ -289,7 +333,10 @@ def appfiles_back(app: Path) -> int:
 def stage(app: Path) -> int:
     inc = app / "versions" / INCOMING
     if inc.exists():
-        _drop(inc)
+        why = _drop(inc)
+        if why:
+            print(f"STAGE_FAIL {why}")
+            return 1
     inc.mkdir(parents=True)
     print(f"INCOMING={inc}")
     return 0
@@ -298,16 +345,25 @@ def stage(app: Path) -> int:
 def commit(app: Path) -> int:
     inc = app / "versions" / INCOMING
     manifest = json.loads((inc / "manifest.json").read_text(encoding="utf-8"))
+    # Both hashes the manifest carries, for every file either lists: before 12-05 only
+    # sha1 was compared and manifest["sha256"] never looked at (wave2 P0-13).
+    sha1s, sha256s = manifest.get("files") or {}, manifest.get("sha256") or {}
     bad = []
-    for rel, sha in manifest["files"].items():
+    for rel in sorted(set(sha1s) | set(sha256s)):
         p = inc / rel
-        got = hashlib.sha1(p.read_bytes()).hexdigest() if p.is_file() else "MISSING"
-        if got != sha:
-            bad.append(f"{rel}: {got[:8]} != {sha[:8]}")
+        data = p.read_bytes() if p.is_file() else None
+        for kind, want, fn in (("sha1", sha1s.get(rel), hashlib.sha1), ("sha256", sha256s.get(rel), hashlib.sha256)):
+            got = fn(data).hexdigest() if data is not None else "MISSING"
+            if want is None:
+                bad.append(f"{rel}: no {kind} in manifest.json")
+            elif got != want:
+                bad.append(f"{rel}: {kind} {got[:8]} != {want[:8]}")
+    if not sha1s:
+        bad.append("manifest.json lists no files")
     if bad:
         print("MISMATCH " + "; ".join(bad))
         return 1
-    print(f"HASH-OK {len(manifest['files'])}")
+    print(f"HASH-OK {len(sha1s)}")
     pl = _layout(inc)
     prev = pl.current(app)
     pl.link_state(inc, pl.state_dir(DATA))
@@ -493,15 +549,32 @@ def update_watchdog(app: Path, want: str, staged: Path, svc) -> int:
     else:
         if svc.running():
             print("WATCHDOG_STEP verify")
+            if had:
+                try:
+                    prev.unlink(missing_ok=True)
+                except OSError as exc:
+                    print(f"NOTE left behind: {prev.name}: {exc}")
             print("WATCHDOG=updated")
             return 0
         step, why = "verify", "not RUNNING after the start"
     print(f"WATCHDOG_FAIL {step}: {why}")
+    # The way back, each step checked and each tried whatever the one before did (a
+    # watchdog running on something beats none): the previous file, registered again
+    # (the install above may have changed the service), stopped, started on it.
+    back = []
+    restored = not had
     if had:
-        os.replace(prev, dst)
-    svc.stop()
-    back = svc.start()
-    print("WATCHDOG_RESTORED " + ("running on the previous file" if not back else f"previous file back, but {back}"))
+        try:
+            os.replace(prev, dst)
+            restored = True
+        except OSError as exc:
+            back.append(f"previous file not put back: {exc}")
+    steps = ((("install", lambda: svc.install(dst)),) if restored else ()) + (("stop", svc.stop), ("start", svc.start))
+    for name, call in steps:
+        why = call()
+        if why:
+            back.append(f"{name}: {why}")
+    print("WATCHDOG_RESTORED " + ("running on the previous file" if not back else "NOT back: " + "; ".join(back)))
     return 1
 
 
@@ -641,19 +714,20 @@ def _ctypes_terminate_pid(pid: int) -> None:
         k32.CloseHandle(h)
 
 
-def _stop_relaunch_helpers() -> None:
-    """结束所有残留的 pythonw.exe launch.py relaunch 助手（优先 psutil，无 psutil 回退标准库 ctypes）。"""
+def _stop_relaunch_helpers() -> str:
+    """结束所有残留的 pythonw.exe launch.py relaunch 助手（优先 psutil，无 psutil 回退标准库 ctypes）。
+    返回 "" 或没能查/没能停的原因（进程列表读不出不再当成「没有助手」）。"""
     pattern = HELPER_LIKE.lower()
     try:
         import psutil  # noqa: PLC0415
     except ImportError:
         raw = _ctypes_list_procs()
         if raw is None:
-            return
+            return "relaunch helpers: process list unreadable"
         for pid, name, _exe, cmdline in raw:
             if name.lower() == "pythonw.exe" and fnmatch.fnmatchcase(cmdline.lower(), pattern):
                 _ctypes_terminate_pid(pid)
-        return
+        return ""
 
     targets = []
     try:
@@ -667,8 +741,8 @@ def _stop_relaunch_helpers() -> None:
                     targets.append(proc)
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                 continue
-    except Exception:  # noqa: BLE001
-        return
+    except Exception as exc:  # noqa: BLE001
+        return f"relaunch helpers: process list unreadable: {type(exc).__name__}: {exc}"
     for proc in targets:
         try:
             proc.terminate()
@@ -682,7 +756,10 @@ def _stop_relaunch_helpers() -> None:
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                 continue
         if alive:
-            psutil.wait_procs(alive, timeout=2.0)
+            _gone, alive = psutil.wait_procs(alive, timeout=2.0)
+        if alive:
+            return "relaunch helpers still running: " + ", ".join(str(p.pid) for p in alive)
+    return ""
 
 
 class WinRuntime:
@@ -704,11 +781,14 @@ class WinRuntime:
 
     def stop_relay(self) -> str:
         """先清掉残留的更新重启助手，再用当前解释器调 launch.py stop 等待中继彻底退出（零 PowerShell）。"""
-        _stop_relaunch_helpers()
+        helpers = _stop_relaunch_helpers()
         r = subprocess.run([sys.executable, str(self.app / "launch.py"), "stop"],
                            capture_output=True, text=True, encoding="utf-8", errors="replace",
                            timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        return "" if r.returncode == 0 else f"launch.py stop exit {r.returncode}"
+        why = [helpers] if helpers else []
+        if r.returncode != 0:
+            why.append(f"launch.py stop exit {r.returncode}")
+        return "; ".join(why)
 
     def holders(self) -> "list[str]":
         """查询仍从 {app}\\runtime\\python 启动的残留进程（优先 psutil，无 psutil 回退标准库 ctypes，零 PowerShell）。"""
@@ -771,7 +851,10 @@ def runtime_stage(app: Path) -> int:
     swapped out."""
     rt = app / "runtime"
     for name in (RUNTIME_IN, RUNTIME_PREV, RUNTIME_NEXT, RUNTIME_FAILED):
-        shutil.rmtree(rt / name, ignore_errors=True)
+        why = _rmtree(rt / name)
+        if why:
+            print(f"RUNTIME_FAIL stage: {why}")
+            return 1
     (rt / RUNTIME_IN).mkdir(parents=True)
     print(f"RUNTIME_IN={rt / RUNTIME_IN}")
     return 0
@@ -858,11 +941,14 @@ def runtime_swap(app: Path, want_py: str, pins: "list[str]", ops) -> int:
     if not (inc / "python.exe").is_file():
         print("RUNTIME_FAIL check: nothing staged (runtime-stage, runtime-check first); nothing changed")
         return 1
-    shutil.rmtree(nxt, ignore_errors=True)
+    why = _rmtree(nxt)
+    if why:
+        print(f"RUNTIME_FAIL copy: {why}; nothing changed")
+        return 1
     try:
         shutil.copytree(inc, nxt)
     except OSError as exc:
-        shutil.rmtree(nxt, ignore_errors=True)
+        _note_left(_rmtree(nxt))
         print(f"RUNTIME_FAIL copy: {exc}; nothing changed")
         return 1
     print("RUNTIME_STEP copy")
@@ -874,8 +960,10 @@ def runtime_swap(app: Path, want_py: str, pins: "list[str]", ops) -> int:
         print("RUNTIME_RESTORED " + ("nothing was changed" if not back else f"nothing was changed, but watchdog: {back}"))
         return 1
     print("RUNTIME_STEP stop")
-    shutil.rmtree(prev, ignore_errors=True)
     try:
+        why = _rmtree(prev)
+        if why:
+            raise OSError(why)
         _rename(cur, prev, ops.sleep)
     except OSError as exc:
         print(f"RUNTIME_FAIL rename: {exc}; nothing changed")
@@ -918,7 +1006,9 @@ def _restore(app: Path, ops, kind: str) -> str:
         return why
     try:
         if cur.exists():
-            shutil.rmtree(failed, ignore_errors=True)
+            why = _rmtree(failed)
+            if why:
+                return f"rename: {why}"
             _rename(cur, failed, ops.sleep)
         _rename(prev, cur, ops.sleep)
     except OSError as exc:
@@ -934,7 +1024,11 @@ def runtime_back(app: Path, ops) -> int:
     kind = ops.start_type()
     if not (app / "runtime" / RUNTIME_PREV).is_dir():
         why = _start_watchdog(ops, kind)
-        print("RUNTIME_BACK nothing" + (f" (watchdog: {why})" if why else ""))
+        if why:
+            # Nothing to put back, but the watchdog is not running: not a success.
+            print(f"RUNTIME_BACK_FAIL nothing to put back, but watchdog: {why}")
+            return 1
+        print("RUNTIME_BACK nothing")
         return 0
     why = _restore(app, ops, kind)
     if why:
@@ -946,8 +1040,12 @@ def runtime_back(app: Path, ops) -> int:
 
 def runtime_done(app: Path) -> int:
     """The deploy passed on the new runtime: RUNTIME_IN is not needed any more (python.prev
-    stays, the way back by hand, until the next runtime change)."""
-    shutil.rmtree(app / "runtime" / RUNTIME_IN, ignore_errors=True)
+    stays, the way back by hand, until the next runtime change). 1 when it could not be
+    removed (the next runtime-stage refuses then, so it is said now)."""
+    why = _rmtree(app / "runtime" / RUNTIME_IN)
+    if why:
+        print(f"RUNTIME_DONE_FAIL {why}")
+        return 1
     print("RUNTIME_DONE")
     return 0
 

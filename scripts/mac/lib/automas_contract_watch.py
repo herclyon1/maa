@@ -5,7 +5,7 @@
 本机离线目录核对模式：
 1. 上游预检模式（默认或 `--tag vX.Y.Z`）：
    - 通过 CNB Releases 接口（兜底 MirrorChyan）获取最新版本号（含 beta）；
-   - 通过 CNB 源码拉取 v5.8+/v5.10+ `app/models/config/*.py`（404 时回退旧版 `app/models/config.py`）
+   - 通过 CNB 源码拉取 v5.8+/v5.10+ `app/models/config/*.py`
      以及 `app/api/*.py` 路由源码；
    - v5.10+ 插件化版本缺省内置适配器时，从清华 TUNA PyPI 拉取 `auto-mas-maa-adapter` 轮子里的配置模型；
 2. 本机目录模式（`--dir` / `--file` / `ARK_AUTOMAS_DIR`）：
@@ -39,7 +39,6 @@ CNB_BASE = "https://cnb.cool"
 PYPI_SIMPLE_BASE = "https://pypi.tuna.tsinghua.edu.cn/simple"
 MIRRORCHYAN_LATEST_URL = "https://mirrorchyan.com/api/resources/AUTO_MAS/latest?channel=beta&os=win&arch=x64"
 CONFIG_DIR = "app/models/config"
-CONFIG_PATH = "app/models/config.py"
 API_DIR = "app/api"
 API_ROUTE_FILES = (
     "app/api/core.py",
@@ -53,7 +52,6 @@ API_SCRIPTS_FILES = (
     "app/api/scripts/management.py",
     "app/api/scripts/users.py",
 )
-API_SCRIPTS_LEGACY = "app/api/scripts.py"
 # AUTO-MAS v5.10+ 将内置 MAA 适配器拆分至独立插件包，上游预检经国内清华 TUNA PyPI 轮子读取其配置模型
 ADAPTER_REPOS: dict[str, tuple[str, str]] = {
     "MaaConfig": ("auto-mas-maa-adapter", "maa_adapter/config"),
@@ -62,147 +60,6 @@ ADAPTER_REPOS: dict[str, tuple[str, str]] = {
 }
 _RELAY = Path(__file__).resolve().parents[3] / "relay"
 _TIMEOUT = 30
-
-_CLASS = re.compile(r"^class\s+(\w+)\s*(?:\(([^)]*)\))?\s*:", re.M)
-_DEF = re.compile(r"^def\s+(\w+)\s*\(", re.M)
-# A line at column 0 that is not blank, a comment or the close of a wrapped signature.
-_TOP_LEVEL = re.compile(r"^(?=[^\s#)\]])", re.M)
-_CALL = re.compile(r"\bConfigItem\(")
-_STR = re.compile(r"""\s*(f?)(?:"([^"\\]*)"|'([^'\\]*)')\s*$""", re.S)
-_KW = re.compile(r"""\b(legacy_group|legacy_name)\s*=\s*["']([^"']+)["']""")
-WILD = "*"
-
-
-# ------------------------------------------------------------------ upstream source (legacy ConfigItem)
-
-def _call_args(text: str, start: int) -> str:
-    """The text between the "(" at `start` - 1 and its matching ")", quotes respected."""
-    depth, i, quote = 1, start, ""
-    while i < len(text):
-        c = text[i]
-        if quote:
-            if c == "\\":
-                i += 1
-            elif c == quote:
-                quote = ""
-        elif c in "\"'":
-            quote = c
-        elif c == "(":
-            depth += 1
-        elif c == ")":
-            depth -= 1
-            if depth == 0:
-                return text[start:i]
-        i += 1
-    return text[start:]
-
-
-def _split_top(args: str) -> list[str]:
-    """`args` split at commas outside brackets and quotes."""
-    out, depth, quote, cur = [], 0, "", []
-    i = 0
-    while i < len(args):
-        c = args[i]
-        if quote:
-            if c == "\\" and i + 1 < len(args):
-                cur.append(c)
-                i += 1
-                c = args[i]
-            elif c == quote:
-                quote = ""
-        elif c in "\"'":
-            quote = c
-        elif c in "([{":
-            depth += 1
-        elif c in ")]}":
-            depth -= 1
-        elif c == "," and depth == 0:
-            out.append("".join(cur))
-            cur = []
-            i += 1
-            continue
-        cur.append(c)
-        i += 1
-    if "".join(cur).strip():
-        out.append("".join(cur))
-    return out
-
-
-def _literal(arg: str) -> str:
-    """A string literal's value; an f-string as a pattern with "*" for each {...}
-    (f"If{MAAEND_DELIVERY_TASK}" -> "If*"); WILD for anything else (a loop variable)."""
-    m = _STR.match(arg)
-    if not m:
-        return WILD
-    value = m.group(2) if m.group(2) is not None else m.group(3)
-    return re.sub(r"\{[^}]*\}", "*", value) if m.group(1) else value
-
-
-def _items(body: str) -> dict[tuple[str, str], "tuple[str, str] | None"]:
-    """{(group, key): (legacy group, legacy key) or None} of the ConfigItem calls in `body`."""
-    out: dict = {}
-    for m in _CALL.finditer(body):
-        args = _split_top(_call_args(body, m.end()))
-        if len(args) < 2:
-            continue
-        group, key = _literal(args[0]), _literal(args[1])
-        kws = dict(_KW.findall(",".join(args[2:])))
-        legacy = None
-        if kws:
-            legacy = (kws.get("legacy_group", group), kws.get("legacy_name", key))
-        out[(group, key)] = legacy
-    return out
-
-
-def _helpers(text: str) -> dict[str, str]:
-    """Module-level functions: name -> source, up to the next top-level line."""
-    out = {}
-    for m in _DEF.finditer(text):
-        line_end = text.find("\n", m.end())
-        nxt = _TOP_LEVEL.search(text, line_end + 1) if line_end >= 0 else None
-        out[m.group(1)] = text[m.start():nxt.start() if nxt else len(text)]
-    return out
-
-
-def _parse_legacy(texts: list[str]) -> dict[str, dict]:
-    """Legacy pre-v5.8 ConfigItem parser across one or more source texts."""
-    if not any("ConfigItem(" in t for t in texts):
-        return {}
-    all_helpers: dict[str, str] = {}
-    file_helpers: list[tuple[str, dict[str, str]]] = []
-    for text in texts:
-        h = _helpers(text)
-        file_helpers.append((text, h))
-        for name, src in h.items():
-            all_helpers.setdefault(name, src)
-    own: dict[str, dict] = {}
-    bases: dict[str, str] = {}
-    for text, helpers in file_helpers:
-        marks = list(_CLASS.finditer(text))
-        for i, cm in enumerate(marks):
-            end = marks[i + 1].start() if i + 1 < len(marks) else len(text)
-            nxt = _TOP_LEVEL.search(text, text.find("\n", cm.end()) + 1)
-            if nxt and nxt.start() < end:
-                end = nxt.start()
-            body = text[cm.end():end]
-            found = _items(body)
-            for name in dict.fromkeys(re.findall(r"\b(\w+)\(self\)", body)):
-                src = helpers.get(name) or all_helpers.get(name, "")
-                for k, v in _items(src).items():
-                    found.setdefault(k, v)
-            own[cm.group(1)] = found
-            bases[cm.group(1)] = (cm.group(2) or "").split(",")[0].strip()
-    out = {}
-    for name in own:
-        merged: dict = {}
-        seen, cur = set(), name
-        while cur in own and cur not in seen:       # own items first, then the bases'
-            seen.add(cur)
-            for k, v in own[cur].items():
-                merged.setdefault(k, v)
-            cur = bases.get(cur, "")
-        out[name] = merged
-    return out
 
 
 # ------------------------------------------------------------------ upstream source (v5.8+ Pydantic AST)
@@ -377,20 +234,14 @@ def _parse_pydantic(texts: list[str]) -> dict[str, dict]:
 
 def parse(source: "str | dict[str, str] | list[str]") -> dict[str, dict]:
     """{class name: {(group, key): legacy or None}} for every config class in AUTO-MAS model
-    source(s), supporting both pre-v5.8 ConfigItem and v5.8+/v5.10 Pydantic ConfigGroup models."""
+    source(s): the v5.8+/v5.10 Pydantic ConfigGroup / DomainEntry models."""
     if isinstance(source, str):
         texts = [source]
     elif isinstance(source, dict):
         texts = list(source.values())
     else:
         texts = list(source)
-    out = _parse_legacy(texts)
-    for name, items in _parse_pydantic(texts).items():
-        if items:
-            merged = dict(out.get(name) or {})
-            merged.update(items)
-            out[name] = merged
-    return out
+    return _parse_pydantic(texts)
 
 
 # ------------------------------------------------------------------ upstream FastAPI route AST
@@ -511,21 +362,13 @@ def parse_api_routes(source: "str | dict[str, str]") -> set[str]:
     return found
 
 
-def compare_endpoints(routes: set[str], core_paths, *,
-                      v510_update=(), legacy_update=(), version: str = "") -> list[str]:
+def compare_endpoints(routes: set[str], core_paths, *, v510_update=()) -> list[str]:
     """Flag every AUTO-MAS HTTP path the relay depends on that is absent from `routes`."""
-    have = _ver_key(version)
     gaps: list[str] = []
     for p in core_paths:
         if p not in routes:
             gaps.append(f"API {p}: endpoint missing (required by relay)")
-    if "/api/update/check" in routes:
-        upd_req = legacy_update
-    elif have is not None and have < (5, 10, 0, 0, 0):
-        upd_req = legacy_update
-    else:
-        upd_req = v510_update
-    for p in upd_req:
+    for p in v510_update:
         if p not in routes:
             gaps.append(f"API {p}: endpoint missing (required by relay preupdate)")
     return gaps
@@ -549,15 +392,10 @@ def _ver_key(version: str):
     return (*parts, 0 if beta else 1, int(beta or 0))
 
 
-def compare(classes: dict[str, dict], contract, moved: "dict[str, str] | None" = None,
-            version: str = "", split_keys: "dict[tuple[str, str, str], str] | None" = None) -> list[str]:
+def compare(classes: dict[str, dict], contract, version: str = "") -> list[str]:
     """One plain line per listed item `classes` (parse()) no longer keeps where the relay
-    reads it; [] when every item is kept. `moved` is masuser.MOVED: those keys are read from
-    their new group or from Info. `split_keys` is mastercfg.SPLIT_USER_KEYS: pre-split schemas
-    keeping only the legacy key count as kept. When `version` is given, items introduced after
+    reads it; [] when every item is kept. When `version` is given, items introduced after
     it (`since`) are skipped."""
-    moved = moved or {}
-    split_keys = split_keys or {}
     have = _ver_key(version)
     out = []
     for it in contract:
@@ -571,14 +409,6 @@ def compare(classes: dict[str, dict], contract, moved: "dict[str, str] | None" =
             continue
         if _defines(items, it.group, it.key):
             continue
-        if it.key in moved and _defines(items, "Info", it.key):
-            continue
-        legacy_key = split_keys.get((it.kind, it.group, it.key))
-        if legacy_key and _defines(items, it.group, legacy_key):
-            siblings = [k for (kd, g, k), lk in split_keys.items()
-                        if kd == it.kind and g == it.group and lk == legacy_key]
-            if not any(_defines(items, it.group, k) for k in siblings):
-                continue
         # Moved: the release defines the key somewhere else and names the old place as its legacy.
         to = [f"{g}.{k}" for (g, k), legacy in items.items()
               if legacy == (it.group, it.key) and (g, k) != (it.group, it.key)]
@@ -685,19 +515,12 @@ def _fetch_dir_sources(repo: str, dir_path: str, ref: str) -> dict[str, str]:
 
 
 def fetch_config(tag: str) -> dict[str, str]:
-    """从 CNB 拉取指定标签的 AUTO-MAS 配置模型源码：v5.8+ `app/models/config/*.py`，404 回退旧版 `app/models/config.py`。"""
-    try:
-        sources = _fetch_dir_sources(REPO, CONFIG_DIR, tag)
-        if sources:
-            return sources
-    except urllib.error.HTTPError as exc:
-        if exc.code != 404:
-            raise
-    return {f"{REPO}:{CONFIG_PATH}": _http(_cnb_raw_url(REPO, tag, CONFIG_PATH), accept="text/plain")}
+    """从 CNB 拉取指定标签的 AUTO-MAS 配置模型源码 `app/models/config/*.py`。"""
+    return _fetch_dir_sources(REPO, CONFIG_DIR, tag)
 
 
 def fetch_api(tag: str) -> dict[str, str]:
-    """从 CNB 拉取中继依赖的 AUTO-MAS FastAPI 路由模块源码（v5.8+ 拆分目录与旧版单文件均兼容）。"""
+    """从 CNB 拉取中继依赖的 AUTO-MAS FastAPI 路由模块源码；不在的文件跳过，缺的接口由 compare_endpoints 报出。"""
     out: dict[str, str] = {}
     for p in API_ROUTE_FILES:
         try:
@@ -705,19 +528,9 @@ def fetch_api(tag: str) -> dict[str, str]:
         except urllib.error.HTTPError as exc:
             if exc.code != 404:
                 raise
-    scripts_loaded = False
     for p in API_SCRIPTS_FILES:
         try:
             out[f"{REPO}:{p}"] = _http(_cnb_raw_url(REPO, tag, p), accept="text/plain")
-            scripts_loaded = True
-        except urllib.error.HTTPError as exc:
-            if exc.code != 404:
-                raise
-    if not scripts_loaded:
-        try:
-            out[f"{REPO}:{API_SCRIPTS_LEGACY}"] = _http(
-                _cnb_raw_url(REPO, tag, API_SCRIPTS_LEGACY), accept="text/plain",
-            )
         except urllib.error.HTTPError as exc:
             if exc.code != 404:
                 raise
@@ -797,7 +610,7 @@ def detect_local_version(path: Path) -> str:
 
 
 def _read_local(path: Path) -> dict[str, str]:
-    """读取本机 AUTO-MAS 模型源码：支持单文件、v5.8+/v5.10+ 多文件目录（含插件适配器）及旧版单文件 config.py。"""
+    """读取本机 AUTO-MAS 模型源码：单文件，或 v5.8+/v5.10+ 多文件目录（含插件适配器）。"""
     if path.is_file():
         return {path.name: path.read_text(encoding="utf-8", errors="replace")}
     if not path.is_dir():
@@ -809,10 +622,6 @@ def _read_local(path: Path) -> dict[str, str]:
             roots.append(cand)
             break
     else:
-        for legacy in (path / "repo" / "app" / "models" / "config.py",
-                       path / "app" / "models" / "config.py"):
-            if legacy.is_file():
-                return {str(legacy): legacy.read_text(encoding="utf-8", errors="replace")}
         roots.append(path)
     sp = path / "plugins" / "pypi" / "site-packages"
     if sp.is_dir():
@@ -852,18 +661,14 @@ def _read_local_api(path: Path) -> dict[str, str]:
 
 def _relay_contract():
     sys.path.insert(0, str(_RELAY))
-    from ark_relay.core import mastercfg as masuser, mastercfg as mascontract  # noqa: PLC0415
-    return mascontract.CONTRACT, masuser.MOVED, masuser.SPLIT_USER_KEYS
+    from ark_relay.core import mastercfg as mascontract  # noqa: PLC0415
+    return mascontract.CONTRACT
 
 
 def _relay_endpoints():
     sys.path.insert(0, str(_RELAY))
     from ark_relay.features import preupdate  # noqa: PLC0415
-    return (
-        preupdate._MAS_CORE_PATHS,
-        preupdate._MAS_V510_UPDATE_PATHS,
-        preupdate._MAS_LEGACY_UPDATE_PATHS,
-    )
+    return preupdate._MAS_CORE_PATHS, preupdate._MAS_V510_UPDATE_PATHS
 
 
 def main(argv: list[str]) -> int:
@@ -886,8 +691,8 @@ def main(argv: list[str]) -> int:
     if not target and not explicit_tag:
         target = os.environ.get("ARK_AUTOMAS_DIR", "").strip()
 
-    contract, moved, split_keys = _relay_contract()
-    core_eps, v510_eps, legacy_eps = _relay_endpoints()
+    contract = _relay_contract()
+    core_eps, v510_eps = _relay_endpoints()
     api_sources: dict[str, str] = {}
     try:
         if target:
@@ -910,15 +715,14 @@ def main(argv: list[str]) -> int:
         print(f"{where}：{type(exc).__name__}: {exc}")
         return 3
     if not classes:
-        print(f"{tag}: {CONFIG_DIR} / {CONFIG_PATH} 未解析到配置模型类，请确认目标是否为 AUTO-MAS 源码或安装目录")
+        print(f"{tag}: {CONFIG_DIR} 未解析到配置模型类，请确认目标是否为 AUTO-MAS 源码或安装目录")
         return 3
-    gaps = compare(classes, contract, moved, version=tag, split_keys=split_keys)
+    gaps = compare(classes, contract, version=tag)
     ep_count = 0
     if api_sources:
         routes = parse_api_routes(api_sources)
-        ep_count = len(core_eps) + (len(legacy_eps) if "/api/update/check" in routes else len(v510_eps))
-        gaps.extend(compare_endpoints(
-            routes, core_eps, v510_update=v510_eps, legacy_update=legacy_eps, version=tag))
+        ep_count = len(core_eps) + len(v510_eps)
+        gaps.extend(compare_endpoints(routes, core_eps, v510_update=v510_eps))
     if not gaps:
         ep_note = f" + {ep_count} API endpoints" if ep_count else ""
         print(f"{tag}: all {len(contract)} AUTO-MAS settings{ep_note} the relay reads are still there")

@@ -19,7 +19,8 @@ ark_sg_detect() {
 ark_sg_check_local() {
   local caller="$1"
   if [ -n "${ARK_SHUTDOWN_OVERRIDE:-}" ]; then
-    "$ARK_SG_PYTHON" -B "$ARK_SG_PY" log-override "$caller" "$ARK_SHUTDOWN_OVERRIDE"
+    # 审计行写不进就不放行（log-override 自己会说写不进哪里），越过关机守卫必须留痕
+    "$ARK_SG_PYTHON" -B "$ARK_SG_PY" log-override "$caller" "$ARK_SHUTDOWN_OVERRIDE" || return 5
     echo "${caller}: shutdown guard overridden: ${ARK_SHUTDOWN_OVERRIDE}" >&2
     return 0
   fi
