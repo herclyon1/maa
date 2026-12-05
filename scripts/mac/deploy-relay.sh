@@ -447,6 +447,7 @@ echo "▶ 2/5 机器上的中继是否在用"
 # watchdog-stopped.txt starts with `estop`) or `switch.py revert` - so the deploy refuses and
 # says which; it never pushes into a stopped machine. Neither registered: refused too.
 read -r -d '' LAYOUT_PS1 <<'PS1' || true
+$ProgressPreference = 'SilentlyContinue'
 $task = Get-ScheduledTask -TaskPath '\ArkRelay\' -TaskName 'main' -ErrorAction SilentlyContinue
 $wd = Get-Service ArkRelayWatchdog -ErrorAction SilentlyContinue
 $mark = 'C:\ProgramData\ark-relay\watchdog-stopped.txt'
@@ -460,8 +461,8 @@ PS1
 LAYOUT_OUT=$(ssh "${SSH_OPTS[@]}" "$USER_AT" \
   "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -NoProfile -EncodedCommand $(printf '%s' "$LAYOUT_PS1" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')" \
   2>&1 | LC_ALL=C tr -d '\r') || true
-LAYOUT=$(sed -n 's/^LAYOUT=//p' <<<"$LAYOUT_OUT" | head -1)
-STOP_MARK=$(sed -n 's/^MARK=//p' <<<"$LAYOUT_OUT" | head -1)
+LAYOUT=$(LC_ALL=C sed -n 's/^LAYOUT=//p' <<<"$LAYOUT_OUT" | head -1)
+STOP_MARK=$(LC_ALL=C sed -n 's/^MARK=//p' <<<"$LAYOUT_OUT" | head -1)
 case "$LAYOUT" in
   pkg) echo "    安装版中继（计划任务 \\ArkRelay\\main + 看门服务），推进新的版本文件夹" ;;
   stopped)

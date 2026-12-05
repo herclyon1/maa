@@ -293,6 +293,7 @@ fi
 # until 12-05 that read as the new version up (Gemini B P0-3). An old one still alive is
 # STATE=OldStillRunning, so the deploy fails and takes the way back.
 read -r -d '' PKG_RESTART_PS1 <<'PS1' || true
+$ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Continue'
 $app = 'C:\Program Files\ArkRelay'
 $py = "$app\runtime\python\python.exe"
@@ -326,11 +327,11 @@ PS1
 PKG_ENC=$(printf '%s' "$PKG_RESTART_PS1" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')
 pkg_restart() {
   OUT=$(pkg_ssh "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -NoProfile -EncodedCommand $PKG_ENC" || true)
-  STATE=$(sed -n 's/^STATE=//p' <<<"$OUT")
+  STATE=$(LC_ALL=C sed -n 's/^STATE=//p' <<<"$OUT")
   [ "$STATE" = OldStillRunning ] && echo "    ❌ 旧中继没停下（launch.py stop 之后还在跑），不能当新版本起来了" >&2
-  grep -q '^RUN_RC=0$' <<<"$OUT" || echo "    ⚠️ schtasks /run \\ArkRelay\\main 退出码 $(sed -n 's/^RUN_RC=//p' <<<"$OUT")（看门服务先拉起时也会这样，以上面的进程判断为准）" >&2
-  T0=$(sed -n 's/^T0=//p' <<<"$OUT")
-  CURRENT=$(sed -n 's/^CURRENT=//p' <<<"$OUT")
+  LC_ALL=C grep -q '^RUN_RC=0$' <<<"$OUT" || echo "    ⚠️ schtasks /run \\ArkRelay\\main 退出码 $(LC_ALL=C sed -n 's/^RUN_RC=//p' <<<"$OUT")（看门服务先拉起时也会这样，以上面的进程判断为准）" >&2
+  T0=$(LC_ALL=C sed -n 's/^T0=//p' <<<"$OUT")
+  CURRENT=$(LC_ALL=C sed -n 's/^CURRENT=//p' <<<"$OUT")
 }
 
 lap
