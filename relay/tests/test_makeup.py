@@ -2812,9 +2812,8 @@ def _part_preaudit_p2_p3_fixes():
         ("CleanLast", "最后\r\n干净"),
         ("AfterObsolete", "废弃后干净"),
     ]
-    check("polib 与降级分支输出 100% 一致",
-          (outcome.po_pairs(adj_po), outcome._po_pairs_fallback(adj_po)),
-          (want_pairs, want_pairs))
+    check("polib 解析严格按条目边界过滤 fuzzy/废弃/复数",
+          outcome.po_pairs(adj_po), want_pairs)
     check("plan._okww_zh 复用统一解析结果完全一致", _okww_zh(adj_po), dict(want_pairs))
     print("[7. P2-2 & P3-1: 库街区跨日/04:00 前/缺时间戳旧缓存 + 429 拒吞晚班补，_safe_int 防 inf/nan]")
     check("_safe_int 安全拒绝 inf/-inf/nan/bool",

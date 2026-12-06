@@ -670,14 +670,7 @@ def _part_cdn_ip_rotation():
     M.log.addHandler(logs)
     M.log.setLevel(logging.INFO)
     try:
-        print("[1. open_pinned keeps Host header while connecting TCP to pinned IP]")
-        req = urllib.request.Request(f"http://cdn-test.ak.hypergryph.com:{good_port}/notice", headers={"User-Agent": "t"})
-        with N.open_pinned(req, 5, pin_ip="127.0.0.1") as r:
-            body = r.read().decode("utf-8")
-        check("open_pinned returned body", '"healthy"' in body, True)
-        check("Host header kept original domain", seen_hosts[-1], f"cdn-test.ak.hypergryph.com:{good_port}")
-
-        print("[2. maintenance._get rotates away from resetting edge IP (2-IP pool)]")
+        print("[1. maintenance._get rotates away from resetting edge IP (2-IP pool)]")
         socket.create_connection = fake_create
         N.resolve_ips = lambda u: list(dns_map.get(u, []))
         M._sleep = lambda s: None

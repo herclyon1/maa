@@ -867,43 +867,6 @@ def is_real_urlopen(fn) -> bool:
     return mod == "urllib.request" and qual in ("urlopen", "OpenerDirector.open")
 
 
-def _pinned_create(pin_host: str, pin_ip: str):
-    def create(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None):
-        host, port = address
-        target = pin_ip if (host or "").lower() == pin_host else host
-        return socket.create_connection((target, port), timeout, source_address)
-    return create
-
-
-class _Pinned:
-    """Shared by the two pinned handlers: each connection (http.client.<_CONN>, looked up
-    at connect time) opens its TCP to pin_ip whenever the host is pin_host."""
-    _CONN = "HTTPConnection"
-
-    def __init__(self, pin_host: str, pin_ip: str):
-        super().__init__()
-        self._pin_host = pin_host
-        self._pin_ip = pin_ip
-
-    def _conn(self, host, **kw):
-        conn = getattr(http.client, self._CONN)(host, **kw)
-        conn._create_connection = _pinned_create(self._pin_host, self._pin_ip)
-        return conn
-
-
-class _PinnedHTTPHandler(_Pinned, urllib.request.HTTPHandler):
-    def http_open(self, req):
-        return urllib.request.AbstractHTTPHandler.do_open(self, self._conn, req)
-
-
-class _PinnedHTTPSHandler(_Pinned, urllib.request.HTTPSHandler):
-    _CONN = "HTTPSConnection"
-
-    def https_open(self, req):
-        return urllib.request.AbstractHTTPHandler.do_open(
-            self, self._conn, req, context=getattr(self, "_context", None))
-
-
 def response_peer_ip(resp) -> str:
     """读取已打开 HTTP 响应（urllib 或 httpx 包装对象）的对端 IP；拿不到时返回 ''。"""
     direct = getattr(resp, "peer_ip", "")
@@ -969,25 +932,3 @@ def next_cdn_ip(url: str, tried_ips: set[str], peer_ip: str, pin_ip: str, *,
         if ip not in tried_ips:
             return ip
     return ""
-
-
-def open_pinned(req: urllib.request.Request, timeout: float,
-                pin_ip: str = "", *, opener=None, handlers=()):
-    """Open `req`, optionally pinning TCP to `pin_ip` while keeping Host and TLS SNI.
-
-    `handlers` 可附带额外 urllib 处理器（如防海外重定向护栏），仅在实网请求（未替换 urlopen）时挂载。
-    """
-    base = opener or urllib.request.urlopen
-    if not is_real_urlopen(base):
-        return base(req, timeout=timeout)
-    host = (urllib.parse.urlsplit(req.full_url).hostname or "").lower() if pin_ip else ""
-    if not host:
-        if handlers:
-            return urllib.request.build_opener(*handlers).open(req, timeout=timeout)
-        return base(req, timeout=timeout)
-    built = urllib.request.build_opener(
-        _PinnedHTTPHandler(host, pin_ip),
-        _PinnedHTTPSHandler(host, pin_ip),
-        *handlers,
-    )
-    return built.open(req, timeout=timeout)

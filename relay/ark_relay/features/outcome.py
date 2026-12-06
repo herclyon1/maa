@@ -54,80 +54,16 @@ _TB_OR_EXC_LINE = re.compile(
 _CONCAT_END = (" ", ":", "：")
 
 
-def _unquote(s: str) -> str:
-    """A PO string body without its quotes: C escapes \\n \\r \\t \\" \\\\ resolved."""
-    return re.sub(
-        r"\\(.)",
-        lambda m: {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\"}.get(m.group(1), m.group(1)),
-        s,
-    )
-
-
-_PO_ENTRY_RE = re.compile(r'^(msgctxt|msgid_plural|msgid|msgstr(?:\[\d+\])?)\s+"((?:\\.|[^"\\])*)"$')
-_PO_CONT_RE = re.compile(r'^"((?:\\.|[^"\\])*)"$')
-
-
-def _po_pairs_fallback(text: str) -> list[tuple[str, str]]:
-    """无 polib 时的纯标准库兜底解析（兼容无虚拟环境的裸 Mac Python），严格按条目边界过滤 fuzzy/obsolete/plural。"""
-    pairs: list[tuple[str, str]] = []
-    cur: dict[str, str] = {}
-    key = ""
-    fuzzy = False
-
-    def flush() -> None:
-        if not fuzzy and cur.get("msgid") and cur.get("msgstr") and "msgid_plural" not in cur:
-            pairs.append((cur["msgid"], cur["msgstr"]))
-
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line:
-            if cur:
-                flush()
-                cur, key = {}, ""
-            fuzzy = False
-            continue
-        if line.startswith("#"):
-            # PO 注释行永远属于紧随其后的新条目：必须先落盘前一条再更新 fuzzy，绝不反向污染前一条。
-            if cur:
-                flush()
-                cur, key, fuzzy = {}, "", False
-            if line.startswith("#~"):
-                fuzzy = False
-            elif line.startswith("#,") and "fuzzy" in {t.strip() for t in line[2:].split(",")}:
-                fuzzy = True
-            continue
-        m = _PO_ENTRY_RE.match(line)
-        if m:
-            field = m.group(1)
-            if (field == "msgctxt" and cur) or (field == "msgid" and "msgid" in cur):
-                flush()
-                cur, fuzzy = {}, False
-            key = field
-            cur[key] = _unquote(m.group(2))
-            continue
-        mc = _PO_CONT_RE.match(line)
-        if mc and key:
-            cur[key] = cur.get(key, "") + _unquote(mc.group(1))
-        else:
-            key = ""
-    if cur:
-        flush()
-    return pairs
-
-
 def po_pairs(text: str) -> list[tuple[str, str]]:
     """用 polib 解析 gettext .po 的 (msgid, msgstr) 对：保留 BOM 与多行拼接，自动过滤 fuzzy、废弃(#~)、复数与空译文。"""
     clean = str(text or "").lstrip("\ufeff")
     if "\n" not in clean and "\r" not in clean:
         return []
-    try:
-        import polib  # noqa: PLC0415
-    except ImportError:
-        return _po_pairs_fallback(clean)
+    import polib  # noqa: PLC0415
     try:
         catalog = polib.pofile(clean)
     except (OSError, ValueError):
-        return _po_pairs_fallback(clean)
+        return []
     return [
         (entry.msgid, entry.msgstr)
         for entry in catalog

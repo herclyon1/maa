@@ -835,123 +835,6 @@ log = logging.getLogger("ark.evidence")
 WINDOW_SLACK = 300
 
 
-# ------------------------------------------------- WeCom stores (not in uploaders())
-# WeCom error codes a retry cannot change.
-_WECOM_PERMANENT = {40001, 40013, 40014, 41001, 42001, 60020, 60011, 81013, 93000}
-
-
-class WeComFiles:
-    """Evidence as WeCom file messages to the same person the relay already pushes to.
-
-    WeCom caps a file at 20 MB and keeps uploaded media for three days. The
-    message reaches his phone the moment it is sent, so the evidence is readable
-    with the machine off; the media id in the index lets the Mac fetch the bytes
-    back within the three days. Bigger archives are refused here and go to the
-    next store - never cut into pieces.
-    """
-
-    LIMIT = 20 * 1024 * 1024
-
-    def __init__(self, cfg):
-        self.cfg = cfg
-        self._token = ""
-        self._until = 0.0
-
-    def token(self) -> str:
-        if self._token and time.time() < self._until:
-            return self._token
-        url = ("https://qyapi.weixin.qq.com/cgi-bin/gettoken"
-               f"?corpid={self.cfg.wecom_corpid}&corpsecret={self.cfg.wecom_secret}")
-        with urllib.request.urlopen(url, timeout=30) as r:
-            d = json.loads(r.read().decode("utf-8"))
-        if d.get("errcode") != 0:
-            raise RuntimeError(f"企业微信 gettoken: {d.get('errcode')} {d.get('errmsg')}")
-        self._token, self._until = d["access_token"], time.time() + int(d.get("expires_in", 7200)) - 300
-        return self._token
-
-    def _post(self, url: str, data: bytes, ctype: str, timeout: int) -> dict:
-        return _wecom_post(url, data, ctype, timeout)
-
-    def _upload_piece(self, name: str, data: bytes, timeout: int) -> str:
-        body, ctype = _multipart(name, data)
-        d = self._post("https://qyapi.weixin.qq.com/cgi-bin/media/upload"
-                       f"?access_token={self.token()}&type=file", body, ctype, timeout)
-        return d["media_id"]
-
-    def _send_file(self, media_id: str) -> None:
-        self._post(f"https://qyapi.weixin.qq.com/cgi-bin/message/send?access_token={self.token()}",
-                   json.dumps({"touser": self.cfg.wecom_touser, "msgtype": "file",
-                               "agentid": int(self.cfg.wecom_agentid), "file": {"media_id": media_id}}).encode(),
-                   "application/json", 60)
-
-    def upload(self, path: Path, timeout: int = 600) -> dict:
-        data = _capped(path, self.LIMIT)
-        mid = self._upload_piece(path.name, data, timeout)
-        self._send_file(mid)
-        return {"name": path.name, "size": len(data), "store": "wecom", "media_id": mid,
-                "expires": (datetime.now() + timedelta(days=3)).isoformat(timespec="seconds"),
-                "page": "企业微信"}
-
-
-def _capped(path: Path, limit: int) -> bytes:
-    """The file's bytes. One file per run, never cut into pieces: over WeCom's cap
-    the file goes to the next store instead."""
-    data = path.read_bytes()
-    if len(data) > limit:
-        raise PermanentUploadError(f"企业微信文件上限 20 MB，这份 {len(data) // 1_000_000} MB")
-    return data
-
-
-def _multipart(name: str, data: bytes) -> tuple[bytes, str]:
-    """(body, Content-Type) of a WeCom media upload of `data` named `name`."""
-    boundary = "----ark" + uuid.uuid4().hex
-    body = b"".join([
-        f"--{boundary}\r\n".encode(),
-        f'Content-Disposition: form-data; name="media"; filename="{name}"\r\n'.encode(),
-        b"Content-Type: application/octet-stream\r\n\r\n", data, f"\r\n--{boundary}--\r\n".encode()])
-    return body, f"multipart/form-data; boundary={boundary}"
-
-
-def _wecom_post(url: str, data: bytes, ctype: str, timeout: int) -> dict:
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": ctype}, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        d = json.loads(r.read().decode("utf-8"))
-    if d.get("errcode") != 0:
-        msg = f"企业微信: {d.get('errcode')} {str(d.get('errmsg'))[:80]}"
-        # 60020 = the machine's dial-up IP is not on the app's trusted list; only
-        # the WeCom admin console can change that.
-        if d.get("errcode") in _WECOM_PERMANENT:
-            raise PermanentUploadError(msg)
-        raise RuntimeError(msg)
-    return d
-
-
-class WeComBotFiles:
-    """The same, through the group robot's webhook: no trusted-IP list, so it
-    works from the dial-up line when the app API answers 60020. The file lands
-    in the group he reads; nothing fetches it back by script (webhook media
-    has no download API), so this is for his eyes, and the local copy stays
-    under state/evidence/.
-    """
-
-    LIMIT = 20 * 1024 * 1024
-
-    def __init__(self, webhook: str):
-        self.webhook = webhook
-        q = urllib.parse.parse_qs(urllib.parse.urlparse(webhook).query)
-        self.key = (q.get("key") or [""])[0]
-
-    def upload(self, path: Path, timeout: int = 600) -> dict:
-        data = _capped(path, self.LIMIT)
-        body, ctype = _multipart(path.name, data)
-        d = _wecom_post(f"https://qyapi.weixin.qq.com/cgi-bin/webhook/upload_media?key={self.key}&type=file",
-                        body, ctype, timeout)
-        mid = d["media_id"]
-        _wecom_post(self.webhook, json.dumps({"msgtype": "file", "file": {"media_id": mid}}).encode(),
-                    "application/json", 60)
-        return {"name": path.name, "size": len(data), "store": "wecom-bot", "media_id": mid, "page": "企业微信群"}
-
-
 def pick_uploader(cfg, run_id: str = ""):
     """The first store in `uploaders(cfg)`, or None when COS is not configured."""
     ups = uploaders(cfg, run_id)
@@ -959,7 +842,7 @@ def pick_uploader(cfg, run_id: str = ""):
 
 
 def uploaders(cfg, run_id: str = "") -> list:
-    """当前启用的上传通道：仅腾讯云 COS（WeComFiles / WeComBotFiles 不自动排队）。返回空列表表示未配 COS。"""
+    """当前启用的上传通道：仅腾讯云 COS。返回空列表表示未配 COS。"""
     cos = _cos(cfg, run_id.replace("/", "_"))
     return [cos] if cos is not None else []
 
@@ -1426,4 +1309,4 @@ def _upload_ocr_samples(cfg, up, tmp_dir: Path, day: str) -> None:
     except Exception:  # noqa: BLE001 - samples must never break the evidence upload
         _log_error_evidence.info("海报识别结果没传上去", exc_info=True)
 
-__all__ = ['Cos', 'LAST_ERRORS', 'LAST_SEEN', 'MAAEND_MAX_IMAGES', 'MAAEND_MAX_VOLUME', 'MAA_PART', 'PINS', 'PIN_URI', 'Pin', 'WINDOW_SLACK', 'WeComBotFiles', 'WeComFiles', 'ZIP_CENTRAL_DIR_FIXED_BYTES', 'ZIP_EOCD_BYTES', 'ZIP_LOCAL_HEADER_OVERHEAD', '_CTX_TS', '_HEADER', '_IMAGE_EXT', '_TEXT_EXT', '_dedup', '_estimate_compressed', '_in_window', '_line_ts', '_measure_compressed', '_volumes', '_walk_sorted', 'bundle_maa', 'bundle_maaend', 'bundle_okww', 'check_sources', 'desktop_shot', 'log', 'maaend_entries', 'pick_uploader', 'pinned_text', 'prune', 'region_text', 'run_window', 'save_and_upload', 'slice_log', 'uploaders']
+__all__ = ['Cos', 'LAST_ERRORS', 'LAST_SEEN', 'MAAEND_MAX_IMAGES', 'MAAEND_MAX_VOLUME', 'MAA_PART', 'PINS', 'PIN_URI', 'Pin', 'WINDOW_SLACK', 'ZIP_CENTRAL_DIR_FIXED_BYTES', 'ZIP_EOCD_BYTES', 'ZIP_LOCAL_HEADER_OVERHEAD', '_CTX_TS', '_HEADER', '_IMAGE_EXT', '_TEXT_EXT', '_dedup', '_estimate_compressed', '_in_window', '_line_ts', '_measure_compressed', '_volumes', '_walk_sorted', 'bundle_maa', 'bundle_maaend', 'bundle_okww', 'check_sources', 'desktop_shot', 'log', 'maaend_entries', 'pick_uploader', 'pinned_text', 'prune', 'region_text', 'run_window', 'save_and_upload', 'slice_log', 'uploaders']

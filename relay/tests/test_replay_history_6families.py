@@ -143,9 +143,8 @@ def _part_f2_external_api_cdn_risk():
 
     print("[F2.2 #196: CDN single-edge TCP RST rotates away from bad IP]")
     from ark_relay.core import notify as netretry
-    check("netretry exposes open_pinned + response_peer_ip + next_cdn_ip for CDN IP rotation",
-          callable(netretry.open_pinned) and callable(netretry.response_peer_ip)
-          and callable(netretry.next_cdn_ip), True)
+    check("netretry exposes response_peer_ip + next_cdn_ip for CDN IP rotation",
+          callable(netretry.response_peer_ip) and callable(netretry.next_cdn_ip), True)
     seen_ips: list[str] = []
     maintenance.GET_PAUSE = 0.0
     netretry.next_cdn_ip = lambda url, tried, peer, pin, **kw: "2.2.2.2" if "2.2.2.2" not in tried else ""

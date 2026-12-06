@@ -322,23 +322,6 @@ def _report_is_stale(got: dict, okww_dir) -> bool:
     return str(got.get("overlay_sha") or "").strip() != cur_sha
 
 
-def report_snapshot() -> dict:
-    """返回当前磁盘报告的快照（含 applied/skipped/adapted/error/written，及可选 overlay_sha/written_ts）。"""
-    got = last_report()
-    if not isinstance(got, dict) or not got:
-        return {}
-    try:
-        mtime = REPORT.stat().st_mtime
-    except OSError:
-        return {}
-    from datetime import datetime  # noqa: PLC0415
-    from ark_relay.core.config import SERVER_TZ  # noqa: PLC0415
-    out = {k: got.get(k) for k in ("applied", "skipped", "adapted", "error")}
-    out.update({k: got.get(k) for k in ("overlay_sha", "written_ts") if k in got})
-    out["written"] = datetime.fromtimestamp(mtime, tz=SERVER_TZ).isoformat(timespec="seconds")
-    return out
-
-
 def report_line(okww_dir=None) -> str:
     """有未贴上/报错/已适配项时返回纯中文说明，全部正常或报告已过期返回空串。"""
     got = last_report()
@@ -563,117 +546,18 @@ def _ast_func_to_signature(fn: "ast.FunctionDef | ast.AsyncFunctionDef") -> insp
     return inspect.Signature(params)
 
 
-def _params_to_signature(expected_params: "tuple[str, ...]") -> inspect.Signature:
-    """将契约参数元组（如 ('self',) 或 ('self', '*args', '**kw')）转为标准 inspect.Signature。"""
-    P = inspect.Parameter
-    params: list[inspect.Parameter] = []
-    seen_star = False
-    for raw in expected_params:
-        if raw == "/":
-            params = [
-                p.replace(kind=P.POSITIONAL_ONLY) if p.kind == P.POSITIONAL_OR_KEYWORD else p
-                for p in params
-            ]
-        elif raw == "*":
-            seen_star = True
-        elif raw.startswith("**"):
-            params.append(P(raw[2:] or "kw", P.VAR_KEYWORD))
-        elif raw.startswith("*"):
-            params.append(P(raw[1:] or "args", P.VAR_POSITIONAL))
-            seen_star = True
-        else:
-            kind = P.KEYWORD_ONLY if seen_star else P.POSITIONAL_OR_KEYWORD
-            params.append(P(raw, kind))
-    return inspect.Signature(params)
+def _load_sig_compat_from_common():
+    """直接从唯一真源 `okww_files/parts/common.py.txt` 加载 `_params_to_signature` 与 `check_sig_compat`，避免双份拷贝漂移。"""
+    src = (_PARTS_DIR / "common.py.txt").read_text(encoding="utf-8")
+    tree = ast.parse(src, filename="common.py.txt")
+    want = {"_params_to_signature", "check_sig_compat"}
+    mod = ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in want], type_ignores=[])
+    ns: dict = {"inspect": inspect}
+    exec(compile(mod, str(_PARTS_DIR / "common.py.txt"), "exec"), ns)
+    return ns["_params_to_signature"], ns["check_sig_compat"]
 
 
-def check_sig_compat(
-    up_sig: inspect.Signature,
-    ours_sig: inspect.Signature,
-    *,
-    reverse: bool = False,
-) -> str:
-    """统一签名兼容校验引擎（与 `parts/common.py.txt` 逐逻辑完全一致，覆盖全部 5 种参数形态）。
-
-    判定 `ours_sig` 能否安全承接 `up_sig` 全部合法调用且不发生跨下标错位绑定：
-    1. 位置参数上限；2. 关键字允许集；3. 位置与关键字冲突；4. 必填参数保底满足。
-    兼容返回空串；不兼容返回纯中文原因。
-    """
-    P = inspect.Parameter
-    PO, PK, VP, KO, VK = (
-        P.POSITIONAL_ONLY,
-        P.POSITIONAL_OR_KEYWORD,
-        P.VAR_POSITIONAL,
-        P.KEYWORD_ONLY,
-        P.VAR_KEYWORD,
-    )
-    up = list(up_sig.parameters.values())
-    ours = list(ours_sig.parameters.values())
-    up_pos = [p for p in up if p.kind in (PO, PK)]
-    ours_pos = [p for p in ours if p.kind in (PO, PK)]
-    up_star = next((p for p in up if p.kind == VP), None)
-    ours_star = next((p for p in ours if p.kind == VP), None)
-    up_kw = next((p for p in up if p.kind == VK), None)
-    ours_kw = next((p for p in ours if p.kind == VK), None)
-
-    up_pos_pk = {p.name: (i, p) for i, p in enumerate(up_pos) if p.kind == PK}
-    up_kwonly = {p.name: p for p in up if p.kind == KO}
-    up_kw_accept = {p.name for p in up if p.kind in (PK, KO)}
-    ours_kw_accept = {p.name for p in ours if p.kind in (PK, KO)}
-    n_min_up = sum(1 for p in up_pos if p.kind == PO and p.default is P.empty)
-
-    gaps: list[str] = []
-
-    def add(msg: str) -> None:
-        if msg not in gaps:
-            gaps.append(msg)
-
-    if up_star is not None and ours_star is None:
-        add("缺少可变位置参数" if reverse else "不收可变位置参数")
-    elif up_star is None and ours_star is None and len(up_pos) > len(ours_pos):
-        add("缺少位置参数" if reverse else "位置参数数量不够")
-
-    if up_kw is not None and ours_kw is None:
-        add("缺少可变关键字参数" if reverse else "不收可变关键字参数")
-    elif up_kw is None and ours_kw is None:
-        if any(name not in ours_kw_accept for name in up_kw_accept):
-            add("缺少按名字传的参数" if reverse else "有按名字传的参数接不住")
-
-    for j, q in enumerate(ours_pos):
-        if q.kind != PK:
-            continue
-        x = q.name
-        if x in up_pos_pk:
-            i, _ = up_pos_pk[x]
-            if j != i:
-                add("位置参数和按名字传参顺序冲突")
-        elif x in up_kwonly:
-            if up_star is not None or j < len(up_pos):
-                add("位置参数和按名字传参顺序冲突")
-        elif up_kw is not None and (up_star is not None or j < len(up_pos)):
-            add("位置参数和按名字传参顺序冲突")
-
-    req_msg = "多出了契约未约定的必填参数" if reverse else "要求了上游可不传的必填参数"
-    for j, q in enumerate(ours_pos):
-        if q.default is not P.empty:
-            continue
-        if q.kind == PO:
-            if j >= n_min_up:
-                add(req_msg)
-        else:
-            x = q.name
-            ok_by_po = j < n_min_up
-            ok_by_ko = x in up_kwonly and up_kwonly[x].default is P.empty
-            ok_by_pk = x in up_pos_pk and up_pos_pk[x][1].default is P.empty and j <= up_pos_pk[x][0]
-            if not (ok_by_po or ok_by_ko or ok_by_pk):
-                add(req_msg)
-
-    for q in ours:
-        if q.kind == KO and q.default is P.empty:
-            if not (q.name in up_kwonly and up_kwonly[q.name].default is P.empty):
-                add(req_msg)
-
-    return f"上游参数变了（{'；'.join(gaps)}）" if gaps else ""
+_params_to_signature, check_sig_compat = _load_sig_compat_from_common()
 
 
 def _contract_params_mismatch(up_sig: inspect.Signature, expected_params) -> str:

@@ -155,12 +155,6 @@ def cos_action_max_age(action: str) -> int:
     return COS_CMD_MAX_AGE
 
 
-def make_cmd_id(now_ms: "int | None" = None) -> str:
-    """生成客户端唯一指令 ID：`<13位毫秒时间戳>-<8位小写十六进制>`，与 App 端 BLOCKER-02 协议严格字节对齐。"""
-    ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
-    return f"{ms}-{uuid.uuid4().hex[:8]}"
-
-
 def pack(pin: str, body: dict, kind: str = "cmd", *, gz: bool = False, cmd_id: "str | None" = None) -> str:
     """把一条消息装进 PIN 校验信封；`gz=True` 时正文做 gzip+base64 压缩，`cmd_id` 用于双通道跨端去重。"""
     env: dict = {"v": 1, "kind": kind, "pin": pin, "ts": int(time.time())}

@@ -209,10 +209,7 @@ for wait in (3, 10, None):
 sys.exit(f"COS 写不上：{why}")
 PY
 
-# 清缓存并等到各扇门真的发新版本——不等就等于没推。
-"$MAC_PY" "$HERE/purge-cdn.py"
-
 if [ "$COS_OK" != 1 ]; then
-  echo "✋ COS 没写上：GitHub 已推，机器只能等 jsDelivr 缓存过期才拿到（最长 12 小时）。重跑本脚本即可（版本号会再抬一位）" >&2
+  echo "✋ COS 没写上：游戏机走国内腾讯云 COS 取件，重跑本脚本即可（版本号会再抬一位）" >&2
   exit 1
 fi

@@ -380,7 +380,7 @@ def _part_deploy_watch():
     try:
         dw.main(["deploy_watch.py", "watch", "relay.log", S1016, "120", "deploy", "--pkg", "--root", "C:\\A B\\versions\\9"])
     finally:
-        dw.watch, dw.PKG = real_watch, False
+        dw.watch = real_watch
     check("--root 传到 watch，其余参数位置不变", got, [("relay.log", S1016, 120.0, "deploy", "", "C:\\A B\\versions\\9")])
     pkg_sh = (ROOT / "scripts/mac/lib/deploy-pkg.sh").read_text(encoding="utf-8")
     check("安装版部署把刚起来的版本文件夹交给盯梢", '"$WATCH_S" deploy --pkg \\\n      --root "$APP_WIN\\\\versions\\\\$NEW"' in pkg_sh, True)
@@ -395,31 +395,6 @@ def _part_deploy_watch():
     check("版本不对：失败", j(GOOD, "2026-10-10 16:05:29", total=60, mode="rollback", version="v20261010083249")[0], "fail")
     check("退回后又重启：失败", j(CRASH_LOOP, "2026-10-10 16:28:02", elapsed=20, total=60, mode="rollback",
                               version="v20261010082756")[0], "fail")
-
-    print("\n[存一份、放回去]")
-    with tempfile.TemporaryDirectory() as td:
-        root, backup = Path(td) / "ark-relay", Path(td) / "prev"
-        (root / "ark_relay" / "__pycache__").mkdir(parents=True)
-        (root / "ark_relay" / "core").mkdir()
-        (root / "ark_relay" / "core" / "desktop.py").write_text("old procs", encoding="utf-8")
-        (root / "service.py").write_text("old service", encoding="utf-8")
-        (root / "ark_relay" / "__pycache__" / "procs.cpython-314.pyc").write_bytes(b"x")
-        (root / ".env").write_text("secret", encoding="utf-8")
-        info = dw.snapshot(root, backup, ["ark_relay/core/desktop.py", "service.py", "ark_relay/brand_new.py"], "v1")
-        check("存下两份旧文件、记下一份新文件", (sorted(info["kept"]), info["new"]),
-              (["ark_relay/core/desktop.py", "service.py"], ["ark_relay/brand_new.py"]))
-        (root / "ark_relay" / "core" / "desktop.py").write_text("new procs", encoding="utf-8")
-        (root / "service.py").write_text("crashing service", encoding="utf-8")
-        (root / "ark_relay" / "brand_new.py").write_text("new file", encoding="utf-8")
-        info = dw.restore(root, backup)
-        check("旧文件放回", ((root / "ark_relay" / "core" / "desktop.py").read_text(encoding="utf-8"),
-                           (root / "service.py").read_text(encoding="utf-8")), ("old procs", "old service"))
-        check("新加的文件删掉", (root / "ark_relay" / "brand_new.py").exists(), False)
-        check("旧的 .pyc 清掉", (root / "ark_relay" / "__pycache__").exists(), False)
-        check("没碰别的文件", (root / ".env").read_text(encoding="utf-8"), "secret")
-        check("记得上一版的版本号", info["code_version"], "v1")
-        dw.snapshot(root, backup, ["service.py"], "v2")
-        check("再存一次是新的一份，不叠旧的", sorted(p.name for p in (backup / "files").rglob("*") if p.is_file()), ["service.py"])
 
     print("\n[部署脚本的顺序（安装版）：新文件夹先建好再推、核对过才切；盯完才发 COS、才说部署完成；失败退回]")
     src_line = 'source "$HERE/../scripts/mac/lib/deploy-pkg.sh"'
@@ -606,10 +581,10 @@ def _part_publish_cos_notes():
     check("仅在该行前置 ARK_FROM_DEPLOY_RELAY=1（不全局 export）",
           'ARK_FROM_DEPLOY_RELAY=1 "$MAC_PY" "$HERE/../scripts/mac/publish-cos.py"' in sh
           and "export ARK_FROM_DEPLOY_RELAY" not in sh, True)
-    check("不把公开仓库推送拆进 --push 开关，默认推 origin/main 并清 CDN 与快进顶层",
+    check("不把公开仓库推送拆进 --push 开关，默认推 origin/main 并快进顶层（已退役海外 purge-cdn.py）",
           "PUSH_GITHUB" not in sh
           and "push -q origin HEAD:refs/heads/main" in sh
-          and 'purge-cdn.py" --no-wait' in sh
+          and "purge-cdn.py" not in sh
           and 'lib/ff-toplevel.sh"' in sh, True)
     check("COS 失败不清空说明且不提交清空提交",
           sh.count('if [ "$COS_OK" = 1 ]; then') >= 3, True)

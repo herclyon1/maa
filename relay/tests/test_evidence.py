@@ -462,33 +462,8 @@ def _part_evidence_main():  # noqa: C901
               ("COS 回了 403：密钥不对或没有这个桶的权限", ["HEAD", "PUT"]))
     finally:
         urllib.request.urlopen = _real_open
-    big = b"x" * (ev.WeComFiles.LIMIT + 5)
-    f = tmpdir() / "MaaEnd-logs-part001.zip"; f.write_bytes(big)
-    calls = []
-    class FakeWe(ev.WeComFiles):
-        def token(self): return "T"
-        def _upload_piece(self, name, data, timeout): calls.append(("up", name, len(data))); return "MID" + str(len(calls))
-        def _send_file(self, media_id): calls.append(("send", media_id))
-    got = str(_raised(lambda: FakeWe(C1).upload(f), ev.PermanentUploadError))
-    check("超过 20 MB：不切段，直接说太大让下一条路接手", "20 MB" in got and calls == [], True)
-    small = tmpdir() / "MaaEnd-06-05-40.log"; small.write_bytes(b"log")
-    r = FakeWe(C1).upload(small)
-    check("装得下就一个文件一条消息", [c[0] for c in calls], ["up", "send"])
-    check("结果记下 media_id 和 3 天有效期", (r["store"], "expires" in r, r["page"], r["media_id"]), ("wecom", True, "企业微信", "MID1"))
-    # token(): cached until near expiry, and a refusal from WeCom is an error, not a silent ""
-    orig_open = ev.urllib.request.urlopen
-    ev.urllib.request.urlopen = lambda url, timeout=0: _Resp2(b'{"errcode":0,"access_token":"TOK","expires_in":7200}')
-    w = ev.WeComFiles(C1)
-    try:
-        check("取到 access_token", w.token(), "TOK")
-        ev.urllib.request.urlopen = lambda url, timeout=0: _Resp2(b'{"errcode":40001,"errmsg":"invalid credential"}')
-        check("没过期就用缓存的，不再请求", w.token(), "TOK")
-        w._until = 0
-        check("企业微信拒绝时报错说明", "40001" in str(_raised(w.token, RuntimeError)), True)
-    finally:
-        ev.urllib.request.urlopen = orig_open
 
-    print("\n[一条路被拒就换下一条：60020（机器 IP 不在企业微信可信名单）不重试三次，直接换路]")
+    print("\n[一条路被拒就换下一条：永久错误不重试三次，直接换路]")
     class Refuse:
         n = 0
         def upload(self, path):
@@ -514,25 +489,10 @@ def _part_evidence_main():  # noqa: C901
     check("被拒记在错误里但不算传输失败", any("60020" in e for e in res3["errors"]) and len(res3["errors"]) == 1, True)
     class C3(C1):
         wecom_bot_url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=KEY123"
-    check("备用路全关：配了企业微信应用和群机器人也不排进去", [type(u).__name__ for u in ev.uploaders(C3)], [])
-    check("备用路代码保留企业微信，已彻底删掉停用的 Gofile",
-          (hasattr(ev, "WeComFiles"), hasattr(ev, "WeComBotFiles"), hasattr(ev, "Gofile"), hasattr(ev, "GOFILE")),
-          (True, True, False, False))
-    check("群机器人从网址里取 key", ev.WeComBotFiles(C3.wecom_bot_url).key, "KEY123")
-    posts = []
-    def fake_post(url, data, ctype, timeout):
-        posts.append(url.split("?")[0].rsplit("/", 1)[-1])
-        return {"errcode": 0, "media_id": "M" + str(len(posts))}
-    orig_post = ev._wecom_post
-    ev._wecom_post = fake_post
-    try:
-        r3 = ev.WeComBotFiles(C3.wecom_bot_url).upload(small)
-        big_got = str(_raised(lambda: ev.WeComBotFiles(C3.wecom_bot_url).upload(f), ev.PermanentUploadError))
-    finally:
-        ev._wecom_post = orig_post
-    check("群机器人：先 upload_media 再 send，一个文件一条", posts, ["upload_media", "send"])
-    check("群机器人的结果标 wecom-bot", (r3["store"], r3["media_id"]), ("wecom-bot", "M1"))
-    check("群机器人也不切段", "20 MB" in big_got, True)
+    check("备用路全关：仅腾讯云 COS 通道，已彻底删掉停用的企业微信文件通道与 Gofile",
+          ([type(u).__name__ for u in ev.uploaders(C3)],
+           hasattr(ev, "WeComFiles"), hasattr(ev, "WeComBotFiles"), hasattr(ev, "Gofile"), hasattr(ev, "GOFILE")),
+          ([], False, False, False, False))
 
 
 def _part_evidence_archive():  # noqa: C901

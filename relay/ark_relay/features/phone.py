@@ -16,8 +16,6 @@ import sys
 import threading
 import time
 import types
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 try:
@@ -26,7 +24,6 @@ except ImportError:
     win32event = None  # type: ignore[assignment]
 
 from ark_relay.core.config import atomic_write_text
-from ark_relay.features.commands import apply_command
 from ark_relay.features.phone_parts import (
     channel as _channel,
     heartbeat as _heartbeat,
@@ -36,155 +33,17 @@ from ark_relay.features.phone_parts import (
     wire as _wire,
 )
 from ark_relay.features.phone_parts.channel import (
-    LIVE_ONLY_ACTIONS,
-    REFRESH_ANSWERED_SEC,
     STOP_PUSHED_FILE,
     STOP_WHY,
     Mailbox,
     StatePusher,
-    _before,
-    _cmd_order_key,
-    _cmd_order_ts,
-    _last_error,
     _make_phone_cmd,
-    _phone_answer,
-    _phone_enqueue,
-    _phone_execute,
-    _phone_stamp_sent,
-    _push_farm_trouble,
     boot_backlog,
     clear_stop_pushed,
-    mailbox_status,
-    receipt_target,
     state_payload,
-    stop_pushed,
 )
-from ark_relay.features.phone_parts.heartbeat import HB_COS_SEC, Heartbeat
-from ark_relay.features.phone_parts.inbox import (
-    COS_DOOR,
-    COS_INBOX_KEY,
-    Inbox,
-    _cos_client,
-    _fetch,
-    _fetch_cos_once,
-    _got_on_retry,
-    _log_inbox,
-    label_version,
-    receipt_failed,
-)
-from ark_relay.features.phone_parts.mas_options import (
-    SHOWN,
-    _CLASS_OF,
-    _PydanticModelIndex,
-    _ast_dotted,
-    _ast_field_desc,
-    _ast_group_type,
-    _ast_literal_options,
-    _ast_str,
-    _is_skipped_annotation,
-    _mas_labels,
-    _mas_model_files,
-    _options,
-    _pydantic_labels,
-)
-from ark_relay.features.phone_parts.monthcard import (
-    CMD_QUEUE_DONE_KEEP,
-    CMD_QUEUE_FILE,
-    DAYS,
-    DISPATCHING_ACTIONS,
-    FILE,
-    MAX_ADD,
-    MAX_AHEAD,
-    MAX_LEFT,
-    QUEUED,
-    RESENT,
-    SAME,
-    WARN_DAYS,
-    CmdQueue,
-    _CMD_QUEUE_LOCK,
-    _MONTHCARD_LOCK,
-    _content,
-    _int,
-    _iso_date,
-    _item_keys,
-    _line,
-    _load,
-    _log_monthcard,
-    _md,
-    _parse_monthcard_cmd,
-    _save,
-    _status_from,
-    _today,
-    _when,
-    apply,
-    cmd_expired,
-    cmd_key,
-    due_items,
-    due_notice,
-    item_sent,
-    mark_sent,
-    status,
-)
-from ark_relay.features.phone_parts.wire import (
-    BLIND_KEEP,
-    COS_CMD_MAX_AGE,
-    COS_CMD_PREFIX,
-    COS_FALLBACK_BACKOFF,
-    COS_FETCH_BUDGET_SEC,
-    COS_IMMEDIATE_ACTIONS,
-    COS_IMMEDIATE_MAX_AGE,
-    COS_LIVE_MAX_AGE,
-    COS_LIVE_ONLY_ACTIONS,
-    COS_ONLINE_SWEEP_SEC,
-    COS_TIMEOUT,
-    HB_CRAWL_SEC,
-    HB_FAST_UNTIL,
-    HB_KICK_GAP,
-    HB_SLOW_SEC,
-    HB_SLOW_UNTIL,
-    HB_STOP_AT,
-    HEARTBEAT_SEC,
-    MARK_SAVE_SEC,
-    MAX_AGE,
-    NOTICE_STOP_AT,
-    NTFY,
-    NTFY_ACCOUNT,
-    NTFY_CACHE_SEC,
-    NTFY_DAILY_LIMIT,
-    QUOTA_SYNC_SEC,
-    SEEN_KEEP,
-    SEEN_WAIT_WHY,
-    STATE_PREFIX,
-    WATCH_LEASE_SEC,
-    Quota,
-    SeenUnread,
-    _QUIET_ACTIONS,
-    _UA,
-    _bj,
-    _idle_timeout,
-    _ntfy_code,
-    _retry_after,
-    _why,
-    cmd_dedup_id,
-    cos_action_max_age,
-    cos_cmd_key,
-    cos_delete,
-    cos_get,
-    cos_list,
-    cos_put,
-    diag_cos,
-    fetch_cos_cmds,
-    hb_key,
-    make_cmd_id,
-    ntfy_account,
-    pack,
-    pack_chunks,
-    stale_cmd,
-    stamp,
-    state_cos,
-    state_key,
-    unpack,
-)
+from ark_relay.features.phone_parts.heartbeat import Heartbeat
+from ark_relay.features.phone_parts.wire import diag_cos, state_cos
 
 log = logging.getLogger("ark.phone")
 
@@ -346,46 +205,3 @@ class _PhoneFacade(types.ModuleType):
 
 
 sys.modules[__name__].__class__ = _PhoneFacade
-
-# 保留测试或外部脚本直接访问的模块引用（不进 __all__，仅避免静态检查报无用导入）。
-_COMPAT_REFS = (
-    urllib,
-    apply_command,
-    _CLASS_OF,
-    _PydanticModelIndex, _ast_dotted, _ast_field_desc, _ast_group_type,
-    _ast_literal_options, _ast_str, _is_skipped_annotation,
-    _mas_labels, _mas_model_files, _options, _pydantic_labels,
-    _MONTHCARD_LOCK, _int, _iso_date, _line, _load, _log_monthcard, _md,
-    _parse_monthcard_cmd, _save, _status_from, _today, _when,
-    _cos_client, _fetch, _fetch_cos_once,
-    _got_on_retry, _log_inbox,
-    _before, _cmd_order_key, _cmd_order_ts, _make_phone_cmd,
-    _phone_answer, _phone_enqueue, _phone_execute, _phone_stamp_sent,
-    _push_farm_trouble,
-)
-
-__all__ = [
-    'log', '_last_error', 'REFRESH_ANSWERED_SEC', 'StatePusher', 'mailbox_status', 'state_payload',
-    'BLIND_KEEP', 'COS_CMD_MAX_AGE', 'COS_CMD_PREFIX', 'COS_FALLBACK_BACKOFF', 'COS_FETCH_BUDGET_SEC',
-    'COS_IMMEDIATE_ACTIONS', 'COS_IMMEDIATE_MAX_AGE', 'COS_LIVE_MAX_AGE', 'COS_LIVE_ONLY_ACTIONS',
-    'COS_ONLINE_SWEEP_SEC', 'COS_TIMEOUT',
-    'MARK_SAVE_SEC', 'MAX_AGE', 'NTFY', 'NTFY_CACHE_SEC', 'SEEN_KEEP', 'SEEN_WAIT_WHY',
-    '_QUIET_ACTIONS', '_UA', '_bj', 'cmd_dedup_id', 'cos_action_max_age', 'cos_cmd_key',
-    'make_cmd_id', 'pack', 'pack_chunks',
-    'stale_cmd', 'stamp', 'unpack',
-    'HB_CRAWL_SEC', 'HB_FAST_UNTIL', 'HB_KICK_GAP', 'HB_SLOW_SEC', 'HB_SLOW_UNTIL', 'HB_STOP_AT',
-    'HEARTBEAT_SEC', 'NOTICE_STOP_AT', 'NTFY_ACCOUNT', 'NTFY_DAILY_LIMIT', 'QUOTA_SYNC_SEC',
-    'WATCH_LEASE_SEC', 'Quota', 'SeenUnread', '_idle_timeout', '_ntfy_code', '_retry_after',
-    '_why', 'ntfy_account',
-    'STATE_PREFIX', 'cos_delete', 'cos_get', 'cos_list', 'cos_put', 'diag_cos', 'fetch_cos_cmds',
-    'hb_key', 'state_cos', 'state_key',
-    'Mailbox', 'HB_COS_SEC', 'Heartbeat', 'SHOWN',
-    'DAYS', 'WARN_DAYS', 'MAX_ADD', 'MAX_LEFT', 'FILE', 'MAX_AHEAD',
-    'apply', 'status', 'due_items', 'due_notice', 'mark_sent',
-    'CMD_QUEUE_DONE_KEEP', 'CMD_QUEUE_FILE', 'DISPATCHING_ACTIONS', 'QUEUED', 'RESENT', 'SAME',
-    '_CMD_QUEUE_LOCK', '_content', '_item_keys', 'CmdQueue', 'cmd_expired', 'cmd_key', 'item_sent',
-    'COS_DOOR', 'COS_INBOX_KEY', 'Inbox',
-    'label_version', 'receipt_failed',
-    'LIVE_ONLY_ACTIONS', 'STOP_WHY', 'STOP_PUSHED_FILE', 'boot_backlog', 'clear_stop_pushed',
-    'receipt_target', 'send_state', 'stop_pushed',
-]

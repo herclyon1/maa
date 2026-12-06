@@ -1,62 +1,21 @@
-"""Deploy watch and rollback: deploy-relay.sh runs this on the game machine.
+"""安装版中继部署后盯梢：deploy-relay.sh / deploy-pkg.sh 在游戏机上运行。
 
-2026-10-10 16:27 a deploy (v20261010082756) put a relay on the machine that
-crashed pythonservice.exe a few seconds after every start: 17 restarts in five
-minutes, until someone looked. The deploy script had printed green - files,
-hashes, RUNNING and the smoke import were all fine, because each restart came
-up RUNNING first. And from 16:14 the boot self-check had been red and the keeper
-had no handle on AUTO-MAS, also without the deploy noticing. The rule since
-(验收, 10-10 17:3x): after a restart, watch the relay for two minutes; a restart,
-a self-check that is not all green, or no 「已挂上 AUTO-MAS 进程句柄」 puts the
-previous version back by itself and fails the deploy.
+重启后按实测最短崩溃间隔盯梢：再重启、开机自检出现 ✗、或迟迟未「已挂上 AUTO-MAS 进程句柄」
+即判 WATCH_FAIL，交由部署脚本自动切回上一版本文件夹。
 
-Three subcommands:
-
-  snapshot <root> <backup_dir>   the files about to be overwritten (their relative
-                                 paths on stdin) and the current code version are
-                                 copied to backup_dir; prints "SNAPSHOT <n> <version>"
-  restore <root> <backup_dir>    puts them back, deletes the files that were new,
-                                 writes the old code version back, clears __pycache__;
-                                 prints "RESTORED <n> <version>"
-  watch <log> <since> <seconds> <mode> [version] [--root <code root>]
-                                 mode "deploy": the three conditions above;
-                                 mode "rollback": one start, no restart, and the
-                                 relay names `version` as its code version.
-                                 `since` is the machine-local time just before
-                                 the service was started ("YYYY-MM-DD HH:MM:SS").
-                                 `--root`: the code that was just started; while its
-                                 boot pre-update runs, the handle line may come up to
-                                 that code's preupdate.worst_case_seconds() later.
-                                 Prints one line per milestone and a last line
-                                 "WATCH_OK ..." or "WATCH_FAIL <why>"; exit 0 / 1.
-
-Read-only apart from the two copy steps: it never starts a queue or spends stamina.
+  watch <log> <since> <seconds> <mode> [version] [--pkg] [--root <code root>]
 """
 from __future__ import annotations
 
-import json
 import re
-import shutil
-import subprocess
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 
-SERVICE = "ark-relay"
-DISPLAY_NAME = "Ark Relay"            # service.py _svc_display_name_ starts with it
 POLL_S = 2.0
-# How long the relay must stay up before the watch passes. Measured, not picked: the relay.log
-# starts on the machine (687 since 08-16, read 10-11 19:17) hold one crash loop, 10-10 16:28,
-# 16 restarts 17-22 s apart; no other run of 3+ restarts under 120 s apart exists. So no restart
-# within the longest gap (22 s) plus one poll means that kind of crash did not happen. The old
-# flat 120 s (验收 10-10 17:3x) had no measurement behind it and made every deploy sit idle.
 CRASH_GAP_S = 22
 QUIET_S = CRASH_GAP_S + POLL_S
-# The installed relay (packaging/ark-relay.iss) is no service: it is a program in the
-# logon session that holds this mutex while it runs (relay/app_main.py). `watch ... --pkg`
-# reads "running" from the mutex; a restart still shows as a second 「服务模式启动」 line.
-PKG = False
 PKG_MUTEX = "Global\\ArkRelayMain"
 TAIL_BYTES = 2_000_000
 
@@ -212,42 +171,6 @@ def _pkg_running() -> tuple[int, str]:
         return 0, "RUNNING" if exc.winerror == 5 else "STOPPED"
 
 
-def _service() -> tuple[int, str]:
-    if PKG:
-        return _pkg_running()
-    try:
-        out = subprocess.run(["sc", "queryex", SERVICE], capture_output=True, timeout=10).stdout
-    except (OSError, subprocess.SubprocessError):
-        return 0, "UNKNOWN"
-    text = out.decode("utf-8", errors="replace")
-    pid = re.search(r"PID\s*:\s*(\d+)", text)
-    state = re.search(r"STATE\s*:\s*\d+\s+(\w+)", text)
-    return (int(pid.group(1)) if pid else 0), (state.group(1) if state else "UNKNOWN")
-
-
-def _crash_events(since: datetime) -> list[str]:
-    """Service Control Manager 7031 / 7034 (a service terminated unexpectedly) about
-    the relay since `since`."""
-    if PKG:
-        return []                       # not a service: the SCM logs nothing about it
-    utc = datetime.fromtimestamp(since.timestamp(), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
-    q = (f"*[System[(EventID=7031 or EventID=7034) and TimeCreated[@SystemTime>='{utc}']]]")
-    try:
-        out = subprocess.run(["wevtutil", "qe", "System", f"/q:{q}", "/f:xml"],
-                             capture_output=True, timeout=20).stdout
-    except (OSError, subprocess.SubprocessError) as exc:
-        # Unread is not "no crash": the watch fails rather than pass blind.
-        return [f"系统日志读不到（{type(exc).__name__}），判不了中继有没有意外退出"]
-    text = out.decode("utf-8", errors="replace")
-    found = []
-    for ev in re.findall(r"<Event .*?</Event>", text, flags=re.S):
-        if DISPLAY_NAME.lower() in ev.lower() or f">{SERVICE}<" in ev:
-            eid = re.search(r"<EventID[^>]*>(\d+)</EventID>", ev)
-            at = re.search(r"SystemTime='([^']+)'", ev)
-            found.append(f"事件 {eid.group(1) if eid else '?'}（{at.group(1)[:19] if at else '?'} UTC）")
-    return found
-
-
 def _tail(log: str) -> str:
     try:
         with open(log, "rb") as fh:
@@ -270,7 +193,7 @@ def watch(log: str, since_s: str, total: float, mode: str, version: str = "",
     pids, states, said = [], [], set()
     while True:
         elapsed = time.monotonic() - t0
-        pid, state = _service()
+        pid, state = _pkg_running()
         pids.append(pid)
         states.append(state)
         lines = lines_since(_tail(log), since)
@@ -282,7 +205,7 @@ def watch(log: str, since_s: str, total: float, mode: str, version: str = "",
             if SELFCHECK_OK.search(ln) and "selfcheck" not in said:
                 said.add("selfcheck")
                 print(f"  {ln[:120]}", flush=True)
-        verdict, why = judge(lines, pids=pids, states=states, events=_crash_events(since),
+        verdict, why = judge(lines, pids=pids, states=states, events=[],
                              elapsed=elapsed, total=total, mode=mode, version=version,
                              preupdate_cap=cap)
         if verdict == "ok":
@@ -294,72 +217,14 @@ def watch(log: str, since_s: str, total: float, mode: str, version: str = "",
         time.sleep(POLL_S)
 
 
-# ---------- snapshot / restore ----------
-
-def _code_version(root: Path):
-    sys.path.insert(0, str(root))
-    from ark_relay.core.statestore import StateStore  # noqa: PLC0415 - the machine's own copy
-    return StateStore(root / "state")
-
-
-def snapshot(root: Path, backup: Path, rels: list[str], version: str) -> dict:
-    if backup.exists():
-        shutil.rmtree(backup)
-    (backup / "files").mkdir(parents=True)
-    kept, new = [], []
-    for rel in rels:
-        src = root / rel
-        if src.is_file():
-            dst = backup / "files" / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
-            kept.append(rel)
-        else:
-            new.append(rel)
-    info = {"kept": kept, "new": new, "code_version": version}
-    (backup / "snapshot.json").write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
-    return info
-
-
-def restore(root: Path, backup: Path) -> dict:
-    info = json.loads((backup / "snapshot.json").read_text(encoding="utf-8"))
-    for rel in info["kept"]:
-        dst = root / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(backup / "files" / rel, dst)
-    for rel in info["new"]:
-        (root / rel).unlink(missing_ok=True)
-    for cache in root.rglob("__pycache__"):
-        shutil.rmtree(cache, ignore_errors=True)
-    return info
-
-
 def main(argv: list[str]) -> int:
-    global PKG  # noqa: PLW0603
-    if "--pkg" in argv:
-        PKG = True
-        argv = [a for a in argv if a != "--pkg"]
+    argv = [a for a in argv if a != "--pkg"]
     root = None
     if "--root" in argv:
         i = argv.index("--root")
         root = argv[i + 1] if i + 1 < len(argv) else None
         argv = argv[:i] + argv[i + 2:]
-    cmd = argv[1] if len(argv) > 1 else ""
-    if cmd == "snapshot":
-        root, backup = Path(argv[2]), Path(argv[3])
-        rels = [ln.strip() for ln in sys.stdin.read().split() if ln.strip()]
-        version = _code_version(root).get("versions", "code", "") or ""
-        info = snapshot(root, backup, rels, version)
-        print(f"SNAPSHOT {len(info['kept'])} {version or '-'}")
-        return 0
-    if cmd == "restore":
-        root, backup = Path(argv[2]), Path(argv[3])
-        info = restore(root, backup)
-        if info["code_version"]:
-            _code_version(root).set("versions", "code", info["code_version"])
-        print(f"RESTORED {len(info['kept'])} {info['code_version'] or '-'}")
-        return 0
-    if cmd == "watch":
+    if len(argv) > 1 and argv[1] == "watch":
         return watch(argv[2], argv[3], float(argv[4]), argv[5], argv[6] if len(argv) > 6 else "", root)
     print(__doc__)
     return 2
