@@ -147,11 +147,10 @@ def _part_automas_hooks():
     base = RELAY_ROOT / "ark_relay" / "features" / "automas_files"
     tf_src = (base / "zz_automas_training_first.py.txt").read_text(encoding="utf-8")
     jf_src = (base / "zz_automas_job_fix.py.txt").read_text(encoding="utf-8")
-    ld_src = (base / "zz_automas_ld_adb.py.txt").read_text(encoding="utf-8")
 
-    # All three must parse cleanly as Python and have zero bare `except Exception: pass`
+    # Both active hooks must parse cleanly as Python and have zero bare `except Exception: pass`
     # outside _diag_fallback's own last-resort stderr/file fallback.
-    for name, src in (("training_first", tf_src), ("job_fix", jf_src), ("ld_adb", ld_src)):
+    for name, src in (("training_first", tf_src), ("job_fix", jf_src)):
         tree = ast.parse(src, filename=name)
         diag_lines: set[int] = set()
         for fn in ast.walk(tree):

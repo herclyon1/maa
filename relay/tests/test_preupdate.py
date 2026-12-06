@@ -1844,10 +1844,10 @@ def _part_automas_keeper_and_boot():
         [texts.unconfirmed("预更新", 1)], [False], True, None))
 
 
-# ------------------------------------------------------------ 8. AUTO-MAS venv hooks: jobfix, ld_adb & training_first
+# ------------------------------------------------------------ 8. AUTO-MAS venv hooks: jobfix & training_first
 
 def _part_automas_venv_hooks():
-    """automas_keeper.heal (3 .pth payloads), zz_automas_ld_adb ADB port rewrite & zz_automas_training_first hook."""
+    """automas_keeper.heal (2 .pth payloads) & zz_automas_training_first hook."""
     import app_main
     import boot_stages
     from ark_relay.features import automas_keeper as jf, selfcheck
@@ -1888,12 +1888,12 @@ def _part_automas_venv_hooks():
         boot_stages._contract_after_update(types.SimpleNamespace(automas_dir=root), None, lg, "v5.2.0")
     check("payload hashes/imports, heal lifecycle & _stage_automas_jobfix", (
         hashlib.sha256(jf.payload("zz_automas_job_fix.py")).hexdigest(),
-        [jf.payload(f"zz_automas_{n}.pth") for n in ("job_fix", "ld_adb", "training_first")],
+        [jf.payload(f"zz_automas_{n}.pth") for n in ("job_fix", "training_first")],
         all(sorted(["_virtualenv.pth", "pywin32.pth", f"zz_automas_{n}.pth"])[-1] == f"zz_automas_{n}.pth"
-            for n in ("job_fix", "ld_adb", "training_first")),
+            for n in ("job_fix", "training_first")),
         [sorted([n.names[0].name for n in ast.parse(jf.payload(fn).decode()).body if isinstance(n, ast.Import)]
                 + [n.module for n in ast.parse(jf.payload(fn).decode()).body if isinstance(n, ast.ImportFrom)])
-         for fn in ("zz_automas_job_fix.py", "zz_automas_ld_adb.py", "zz_automas_training_first.py")],
+         for fn in ("zz_automas_job_fix.py", "zz_automas_training_first.py")],
         (jf.site_dir(None), jf.heal(None), jf.site_dir(bare), jf.heal(bare)), w_all,
         [(site / n).read_bytes() == jf.payload(n) for n in jf.FILES], w_id, mt_ok, w_one, "读回来不一样" in err_rb,
         [(lv, "补回去了" in m and "zz_automas_job_fix.py" in m) for lv, m in r_heal], r_sil,
@@ -1901,54 +1901,12 @@ def _part_automas_venv_hooks():
         (site / "zz_automas_job_fix.py").read_bytes() == jf.payload("zz_automas_job_fix.py"),
         any("调度程序升级到 v5.2.0 后" in m for _, m in lines),
     ), ("ae909e99f639eb6d69622010ffe5be0e9b2b29c627852c18a4e6f8666a907a58",
-        [b"import zz_automas_job_fix\n", b"import zz_automas_ld_adb\n", b"import zz_automas_training_first\n"], True,
-        [["datetime", "os", "sys"], ["datetime", "os", "sys"], ["copy", "datetime", "os", "sys"]],
-        (None, [], None, []), list(jf.FILES), [True] * 6, [], True, ["zz_automas_job_fix.pth"], True,
+        [b"import zz_automas_job_fix\n", b"import zz_automas_training_first\n"], True,
+        [["datetime", "os", "sys"], ["copy", "datetime", "os", "sys"]],
+        (None, [], None, []), list(jf.FILES), [True] * 4, [], True, ["zz_automas_job_fix.pth"], True,
         [(logging.INFO, True)], [], [(logging.WARNING, True)], [(logging.WARNING, True)], True, True))
 
-    # 2. zz_automas_ld_adb: fix(), _with_address & isolated -I .pth import test
-    ns_ld: dict = {}
-    exec(compile(jf.payload("zz_automas_ld_adb.py").decode().split("\nclass _Hook")[0], "zz_automas_ld_adb.py", "exec"), ns_ld)
-
-    @dataclasses.dataclass
-    class _DevInfo:
-        title: str
-        status: int
-        adb_address: str
-        app_launch: str = ""
-
-    old_i = _DevInfo("t", 0, "127.0.0.1:12508", "launched")
-    new_i = ns_ld["_with_address"](old_i, "emulator-7554")
-    r_ld = _write_files(tmpdir(), {
-        "site/zz_automas_ld_adb.py": jf.payload("zz_automas_ld_adb.py"),
-        "site/zz_automas_ld_adb.pth": jf.payload("zz_automas_ld_adb.pth"),
-        "proj/app/__init__.py": "", "proj/app/utils/common/__init__.py": "", "proj/app/utils/common/emulator/__init__.py": "",
-        "proj/app/utils/__init__.py": "import logging\ndef get_logger(n): return logging.getLogger(n)\n",
-        "proj/app/utils/common/emulator/ldplayer.py": (
-            "import dataclasses\n@dataclasses.dataclass\nclass DeviceInfo:\n    title: str\n    status: int\n    adb_address: str\n"
-            "class LDManager:\n    def __init__(self, port): self.port = port\n"
-            "    async def getInfo(self, idx):\n        ids = [idx] if idx is not None else ['1000', '0']\n"
-            "        return {i: DeviceInfo('t', 1, f'127.0.0.1:{self.port}' if self.port else f'emulator-{5554 + int(i) * 2}') for i in ids}\n"
-            "class LDPlayer14Manager(LDManager):\n    async def getInfo(self, idx): return await super().getInfo(idx)\n"),
-    })
-    drive = (
-        "import asyncio, site, sys\nsite.addsitedir(sys.argv[1]); sys.path.insert(0, sys.argv[2])\n"
-        "from app.utils.common.emulator import ldplayer as m\nasync def go():\n"
-        "    out = [m.LDManager._automas_ld_adb_fix, *[(await m.LDManager(p).getInfo('1000'))['1000'].adb_address for p in (12508, 7555, 0)],\n"
-        "           {k: v.adb_address for k, v in (await m.LDManager(5555).getInfo(None)).items()},\n"
-        "           (await m.LDPlayer14Manager(14245).getInfo('1000'))['1000'].adb_address]\n    print(repr(out))\nasyncio.run(go())\n"
-    )
-    res_ld = subprocess.run([sys.executable, "-I", "-c", drive, str(r_ld / "site"), str(r_ld / "proj")],
-                            capture_output=True, text=True, timeout=60)
-    check("zz_automas_ld_adb fix, dataclass & isolated .pth import", (
-        [ns_ld["fix"](i, a) for i, a in (("1000", "127.0.0.1:12508"), ("1000", "127.0.0.1:11159"), ("1000", "127.0.0.1:7555"),
-                                         ("1000", "emulator-7554"), ("0", "127.0.0.1:5555"), ("0", "127.0.0.1:16384"), ("1000", ""))],
-        (new_i.adb_address, new_i.app_launch, old_i.adb_address), res_ld.stdout.strip(), res_ld.stderr,
-    ), (["emulator-7554", "emulator-7554", "127.0.0.1:7555", "emulator-7554", "127.0.0.1:5555", "emulator-5554", ""],
-        ("emulator-7554", "launched", "127.0.0.1:12508"),
-        repr([True, "emulator-7554", "127.0.0.1:7555", "emulator-7554", {"1000": "emulator-7554", "0": "127.0.0.1:5555"}, "emulator-7554"]), ""))
-
-    # 3. zz_automas_training_first: add_training_first, _install(io) & meta_path finder
+    # 2. zz_automas_training_first: add_training_first, _install(io) & meta_path finder
     tf_src, BOOT, notes = jf.payload("zz_automas_training_first.py").decode(), "\ntry:\n    for _m in IO_MODULES:", []
     fake_app, fake_utils = types.ModuleType("app"), types.ModuleType("app.utils")
     fake_utils.get_logger = lambda n: types.SimpleNamespace(info=lambda t: notes.append((n, t)), warning=lambda t: notes.append((n, t)))
