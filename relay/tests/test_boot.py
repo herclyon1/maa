@@ -16,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _fakes import Lines, Notes, Notes2, Notes4, _Notifier, _Stub, _stub_win32
+from _fakes import Lines, Notes, Notes2, Notes4, _LogGrab, _Notifier, _Stub, _stub_win32
 from _fakes import Pushes as _Pushes
 from _fakes import Rows as _Keep
 from _parts import check, fx_dir, run_parts, tmpdir
@@ -28,31 +28,10 @@ _WIN32 = ("win32serviceutil", "win32service", "win32event", "win32api",
           "win32security", "win32ts", "win32profile", "wmi", "pythoncom")
 
 
-class _Records(logging.Handler):
+class _Records(_LogGrab):
     """Keeps every record."""
-
-    def __init__(self, level=logging.DEBUG):
-        super().__init__(level)
-        self.records = []
-
-    def emit(self, record):
-        self.records.append(record)
-
-    def at(self, level):
-        return [r.getMessage() for r in self.records if r.levelno == level]
-
     def warnings(self):
         return [r.getMessage() for r in self.records if r.levelno >= logging.WARNING]
-
-
-class _TitleNotifier:
-    """A notifier that keeps the title of every push."""
-
-    def __init__(self):
-        self.sent = []
-
-    def send(self, title, *a, **k):
-        self.sent.append(title)
 
 
 def _logger(name, *handlers, level=None):
@@ -370,7 +349,7 @@ def _part_keeper_blind_backoff():
     def waits(at, n):
         """A keeper made at `at`, checked `n` times at its revival deadline; the wait each check sets."""
         clock[0] = at
-        k = automas_keeper._AutomasKeeper(automas_keeper.log, _TitleNotifier())
+        k = automas_keeper._AutomasKeeper(automas_keeper.log, Notes2())
         out = []
         for _ in range(n):
             clock[0] = k.revive_deadline
@@ -379,7 +358,7 @@ def _part_keeper_blind_backoff():
         return out
 
     print("[进程表读不到、接口有应答：没拉起过就不退避，按活性检查间隔查]")
-    k = automas_keeper._AutomasKeeper(automas_keeper.log, _TitleNotifier())
+    k = automas_keeper._AutomasKeeper(automas_keeper.log, Notes2())
     check("no handle at start", k.handle, None)
     keep.rows.clear()
     checks = []
@@ -732,10 +711,8 @@ def _part_keeper_exit():  # noqa: C901
 
     print("\n[Windows itself says it is shutting down (SM_SHUTTINGDOWN), not the relay: pushed at the stop]")
     errwatch.system_shutting_down = lambda: True
-    try:
-        rec, rv, k = run_exit(1)
-    finally:
-        errwatch.system_shutting_down = lambda: False
+    rec, rv, k = run_exit(1)
+    errwatch.system_shutting_down = lambda: False
     check("not called 「not a fault」", not_a_fault(rec), False)
     stop(k)
     check("the stop: exit WARNING + stop WARNING", len(rec.at(logging.WARNING)), 2)
@@ -844,13 +821,10 @@ def _part_keeper_exit():  # noqa: C901
     with virtual() as vt:
         k, rec = keeper(handle=None)
         relay_poweroff()
-        try:
-            vt.now = k.revive_deadline + 1
-            k.check(False, vt.now)
-            wait = k.cap_wait(3600.0)
-        finally:
-            errwatch._stopping.clear()
-            errwatch._relay_poweroff[0] = lambda: False
+        vt.now = k.revive_deadline + 1
+        k.check(False, vt.now)
+        wait = k.cap_wait(3600.0)
+        errwatch._relay_poweroff[0] = lambda: False
     check("no revival", revived, [])
     check("no WARNING", rec.at(logging.WARNING), [])
     check("and the loop is not woken every second meanwhile", wait >= 60, True)
@@ -949,7 +923,7 @@ def _part_keeper_hold_once():
         automas_keeper._installer_running = lambda: installer
         revives.clear()
         clock[0] += 100000.0
-        k = automas_keeper._AutomasKeeper(automas_keeper.log, _TitleNotifier())
+        k = automas_keeper._AutomasKeeper(automas_keeper.log, Notes2())
         keep.rows.clear()
         checks = 0
         start = clock[0]
@@ -1130,14 +1104,10 @@ def _part_stop_during_boot():
             errwatch.mark_stopping()
         return ""
 
-    log = logging.getLogger("ark.test_boot")
     rec = _Records()
-    log.addHandler(rec)
-    try:
-        boot_stages._once_more(types.SimpleNamespace(automas_dir=Path("automas")), log, "OK-WW", 240.0, [], step)
-    finally:
-        errwatch._stopping.clear()
-        log.removeHandler(rec)
+    log = _logger("ark.test_boot.once_more", rec)
+    boot_stages._once_more(types.SimpleNamespace(automas_dir=Path("automas")), log, "OK-WW", 240.0, [], step)
+    errwatch._stopping.clear()
     check("the retry ran (the stop came during it)", len(tries), 2)
     check("no WARNING and no recovered-tagged line",
           [r for r in rec.records if r.levelname == "WARNING" or getattr(r, errwatch.RECOVERED, False)], [])
@@ -1341,7 +1311,7 @@ def _part_keeper_wmi_down_backoff():
     automas_keeper._automas_handle = lambda: None
     automas_keeper._installer_running = lambda: False
     automas_keeper._automas_shell_running = lambda: False
-    k = automas_keeper._AutomasKeeper(automas_keeper.log, _TitleNotifier())
+    k = automas_keeper._AutomasKeeper(automas_keeper.log, Notes2())
     check("WMI unavailable at start", k.wmi_alive["ok"], False)
 
     print("[WMI 不可用且拉起连败：按 180->360->720->1440->1800 退避，不每 2 分钟死循环]")
