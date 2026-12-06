@@ -17,7 +17,9 @@ import subprocess
 import threading
 import time
 from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
+import types
 
 from ark_relay.core import config, texts, winproc
 from ark_relay.features import handle, handle as missed
@@ -76,25 +78,14 @@ _GU_LOCK = threading.Lock()
 _SNAP_STATE = threading.local()
 
 
-def _is_timeout(exc: BaseException) -> bool:
-    """True when talking to AUTO-MAS timed out (listener is up, event loop is busy)."""
-    if isinstance(exc, TimeoutError):
-        return True
-    return isinstance(getattr(exc, "reason", None), TimeoutError)
-
-
 def _task_items(task) -> list[dict]:
     """Per-script status dicts ({name, status, ...}) of one runtime-snapshot task:
     task["task"]["scripts"] (order + data[uid]["info"]), where AUTO-MAS v5.9 and later
     keep them. Returns [] when a task was just dispatched and has no script items yet.
     """
-    if not isinstance(task, dict):
-        return []
-    tree = task.get("task")
+    tree = task.get("task") if isinstance(task, dict) else None
     scripts = tree.get("scripts") if isinstance(tree, dict) else None
-    if not isinstance(scripts, dict):
-        return []
-    data = scripts.get("data")
+    data = scripts.get("data") if isinstance(scripts, dict) else None
     if not isinstance(data, dict):
         return []
     out: list[dict] = []
@@ -104,8 +95,7 @@ def _task_items(task) -> list[dict]:
     for uid in (*order, *data):
         if uid in data and uid not in seen:
             seen.add(uid)
-            info = data[uid].get("info") if isinstance(data[uid], dict) else None
-            if isinstance(info, dict):
+            if isinstance(info := data[uid].get("info") if isinstance(data[uid], dict) else None, dict):
                 out.append(info)
     return out
 
@@ -152,46 +142,38 @@ def _automas_snapshot():
     """AUTO-MAS's runtime-snapshot, parsed; None when it cannot be asked."""
     import json  # noqa: PLC0415
     import urllib.request  # noqa: PLC0415
-
     from ark_relay.core.config import mas_base  # noqa: PLC0415
     _SNAP_STATE.timed_out = False
     try:
         with urllib.request.urlopen(mas_base() + _RUNTIME_PATH, timeout=3) as r:
             raw = r.read()
     except Exception as exc:  # noqa: BLE001 - no endpoint -> fall back to the process check
-        if _is_timeout(exc):
-            log_capped = False
-            with _SNAP_TIMEOUT_LOCK:
+        log_capped = False
+        with _SNAP_TIMEOUT_LOCK:
+            if isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError):
                 now_m = time.monotonic()
-                since = _SNAP_TIMEOUT["since"]
-                if since is None:
-                    since = now_m
-                    _SNAP_TIMEOUT["since"] = since
+                if (since := _SNAP_TIMEOUT["since"]) is None:
+                    since = _SNAP_TIMEOUT["since"] = now_m
                     _SNAP_TIMEOUT["capped_logged"] = False
                 if now_m - since <= _SNAP_TIMEOUT_CAP_S:
                     _SNAP_STATE.timed_out = True
                 elif not _SNAP_TIMEOUT["capped_logged"]:
-                    _SNAP_TIMEOUT["capped_logged"] = True
-                    log_capped = True
-            if log_capped:
-                log.info("调度程序运行快照已连续超时超过 %d 秒，改回查程序列表", int(_SNAP_TIMEOUT_CAP_S))
-        else:
-            with _SNAP_TIMEOUT_LOCK:
-                _SNAP_TIMEOUT["since"] = None
-                _SNAP_TIMEOUT["capped_logged"] = False
+                    _SNAP_TIMEOUT["capped_logged"] = log_capped = True
+            else:
+                _SNAP_TIMEOUT.update(since=None, capped_logged=False)
+        if log_capped:
+            log.info("调度程序运行快照已连续超时超过 %d 秒，改回查程序列表", int(_SNAP_TIMEOUT_CAP_S))
         tape.answer("mas", _RUNTIME_PATH, error=exc)
         return None
     with _SNAP_TIMEOUT_LOCK:
-        _SNAP_TIMEOUT["since"] = None
-        _SNAP_TIMEOUT["capped_logged"] = False
+        _SNAP_TIMEOUT.update(since=None, capped_logged=False)
     tape.answer("mas", _RUNTIME_PATH, body=raw, resp=r)
     try:
         got = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         # No answer (the process check decides), but said: once per streak of unreadable answers.
         with _SNAP_TIMEOUT_LOCK:
-            first = not _SNAP_TIMEOUT["garbled_said"]
-            _SNAP_TIMEOUT["garbled_said"] = True
+            first, _SNAP_TIMEOUT["garbled_said"] = not _SNAP_TIMEOUT["garbled_said"], True
         if first:
             log.debug("AUTO-MAS 运行快照回答读不懂（%s）：%r", type(exc).__name__, raw[:120])
             log.info("调度程序运行快照的回答读不懂，改查程序列表", exc_info=True)
@@ -261,18 +243,15 @@ def _automas_busy(automas_dir=None, now: "datetime | None" = None):
             log.info("AUTO-MAS 运行快照超时，暂按有脚本在跑处理")
             return True
         if amas and (app_open := _open_other_mode_tasks(amas, None, cur)):
-            log.info("AUTO-MAS 日志里有未结束的 %s 任务（%s），按在忙处理",
-                     app_open[0].mode, app_open[0].id[:8])
+            log.info("AUTO-MAS 日志里有未结束的 %s 任务（%s），按在忙处理", app_open[0].mode, app_open[0].id[:8])
             return True
         return None
-    busy = _judge_snapshot(snap)
-    if not busy and amas:
-        app_open = _open_other_mode_tasks(amas, snap, cur)
-        if app_open:
-            busy = True
-            log.info("AUTO-MAS 运行快照未列，但日志里有未结束的 %s 任务（%s），按在忙处理",
-                     app_open[0].mode, app_open[0].id[:8])
-    return busy
+    if _judge_snapshot(snap):
+        return True
+    if amas and (app_open := _open_other_mode_tasks(amas, snap, cur)):
+        log.info("AUTO-MAS 运行快照未列，但日志里有未结束的 %s 任务（%s），按在忙处理", app_open[0].mode, app_open[0].id[:8])
+        return True
+    return False
 
 
 def _okww_up() -> bool:
@@ -355,12 +334,23 @@ def skip_failed(state_dir, msg: str) -> bool:
                for r in modes.receipts_with_fallback(state_dir))
 
 
+class _Forward:
+    """动态转发到拆分模块函数（保持测试对目标模块属性的 monkeypatch 生效）。"""
+    __slots__ = ("_mod", "_attr")
+
+    def __init__(self, mod, fn):
+        self._mod, self._attr = mod, fn.__name__
+
+    def __get__(self, obj, objtype=None):
+        fn = getattr(self._mod, self._attr)
+        if obj is None:
+            return fn
+        return types.MethodType(fn, obj) if isinstance(fn, types.FunctionType) else partial(fn, obj)
+
+
 class Engine:
     def __init__(self, cfg: Config, source: Source, state: State, notifier: Notifier):
-        self.cfg = cfg
-        self.source = source
-        self.state = state
-        self.notifier = notifier
+        self.cfg, self.source, self.state, self.notifier = cfg, source, state, notifier
         _BUSY_SEEN.update(state_dir=cfg.state_dir, automas_dir=cfg.automas_dir)
         # Hook for the last pull of pending orders before powering off, wired up by
         # service (see _maybe_shutdown). None when running tests standalone, and then
@@ -388,8 +378,7 @@ class Engine:
         # 暂存本轮运行中尚未决定最终告警的失败记录（等待脚本自身重试/补跑结果）；
         # 彻底废除旧版 _recovered 自愈压报警旁路：更新重启后成功仅记 info，真失败一律推企微群、绝不进日报。
         self._pending: dict[tuple[str, str], RunRecord] = {}
-        self._pending_restored = False
-        self._fetch_owed = False
+        self._pending_restored = self._fetch_owed = False
         self._restore_pending()
         self._missed_alerted: set[str] = set()
         # run_id -> how many ticks _handle raised on it (tick, HANDLE_TRIES).
@@ -400,13 +389,12 @@ class Engine:
         self._last_wait_note = ""  # so the guard does not repeat itself every poll
         self._mode_notified: set[str] = set()  # skip-mode messages already pushed
         self._debug_last: bool | None = None  # log mode transitions, not every tick
-        from ark_relay.features.annihilation import WeeklyGate  # noqa: PLC0415 - optional feature
+        from ark_relay.features.annihilation import GardenGate, WeeklyGate  # noqa: PLC0415 - optional feature
         self._annihilation = WeeklyGate(state.dir, cfg.automas_dir)
         # The weekly garden and annihilation are the same shape of problem: something
         # that only needs doing once a week should not be visited every day. The only
         # difference is which switch gets turned off - annihilation's is MAA's, this
         # one's is OK-WW's "Check Weekly Garden" additional task.
-        from ark_relay.features.annihilation import GardenGate  # noqa: PLC0415 - optional feature
         # Writes the OK-WW master copy directly, not through the MAS API (that path
         # needs quick-config on, and quick-config is off).
         self._garden = GardenGate(state.dir, cfg.automas_dir)
@@ -455,14 +443,11 @@ class Engine:
             except Exception:
                 log.exception("跳过队列后状态没能上报到手机")
         try:
-            expired_until = modes.expire_debug_if_due(self.state.dir)
+            if expired_until := modes.expire_debug_if_due(self.state.dir):
+                log.info("🔧 调试模式（至 %s）已到期，释放被吞的关机机会，本轮重新判关机", expired_until)
         except StateCorruptError as exc:
             log.error("检查调试模式到期失败（%s），保守按未到期处理", exc)
-            expired_until = None
-        if expired_until:
-            log.info("🔧 调试模式（至 %s）已到期，释放被吞的关机机会，本轮重新判关机", expired_until)
-        active = modes.debug_active(self.state.dir)
-        if active != self._debug_last:
+        if (active := modes.debug_active(self.state.dir)) != self._debug_last:
             if active:
                 try:
                     until_s = modes.debug_until(self.state.dir) or "未知"
@@ -513,8 +498,7 @@ class Engine:
             except (KeyError, ValueError, TypeError):
                 # 开机恢复阶段：无法反序列化的待推告警必须直接告警，绝不静默丢弃
                 got = item if isinstance(item, dict) else {}
-                dropped.append(" ".join(str(got.get(k) or "") for k in ("script", "run_id")).strip()
-                               or "（认不出是哪条）")
+                dropped.append(" ".join(str(got.get(k) or "") for k in ("script", "run_id")).strip() or "（认不出是哪条）")
                 continue
             self._pending[(rec.script, rec.user)] = rec
             if tail := item.get("log_tail"):
@@ -525,11 +509,9 @@ class Engine:
             else:
                 dropped.append(str(item)[:80])
         if dropped:
-            log.warning("磁盘上有 %d 条未送达的告警恢复不出来，已丢弃：%s",
-                        len(dropped), "；".join(dropped))
+            log.warning("磁盘上有 %d 条未送达的告警恢复不出来，已丢弃：%s", len(dropped), "；".join(dropped))
         if self._pending or self._unsent_unresolved:
-            log.info("从磁盘恢复了 %d 条未送达的告警",
-                     len(self._pending) + len(self._unsent_unresolved))
+            log.info("从磁盘恢复了 %d 条未送达的告警", len(self._pending) + len(self._unsent_unresolved))
         self._pending_restored = True
         return True
 
@@ -537,16 +519,14 @@ class Engine:
         if not getattr(self, "_pending_restored", True) and not self._restore_pending():
             raise PermissionError("state.json 开机还没读回来，拒绝把未送达告警覆盖成空的")
         from ark_relay.core.collector import record_to_payload  # noqa: PLC0415 - avoid cycle
-        def payload(r: RunRecord) -> dict:
+        pending = []
+        for r in self._pending.values():
             p = record_to_payload(r)
             # 从磁盘恢复的记录本地可能无日志，需保留随记录保存的日志尾部
             if not p.get("log_tail") and self.log_tails.get(r.run_id):
                 p["log_tail"] = self.log_tails[r.run_id]
-            return p
-        self.state.save_pending({
-            "pending": [payload(r) for r in self._pending.values()],
-            "unsent": [list(x) for x in self._unsent_unresolved],
-        })
+            pending.append(p)
+        self.state.save_pending({"pending": pending, "unsent": [list(x) for x in self._unsent_unresolved]})
 
     # ---------- first ever start ----------
 
@@ -590,13 +570,26 @@ class Engine:
         except Exception:
             log.exception("读模式开关出错，本轮按「没开任何模式」继续")
         if not getattr(self, "_pending_restored", True) and not self._restore_pending():
-            self._fetch_owed = True
-            records = []
-            landed = False
+            self._fetch_owed, records, landed = True, [], False
         else:
             self._fetch_owed = False
-            given_up = self._given_up()
-            code = self._code_version()
+            given_up: dict = {}
+            try:
+                raw_gu = self.state.store.get("queues", "given_up") or {}
+            except Exception:
+                log.warning("读不出放弃过的运行记录，本轮按没有处理", exc_info=True)
+                raw_gu = {}
+            cut = datetime.now(tz=SERVER_TZ) - timedelta(days=GIVEN_UP_KEEP_DAYS)
+            for rid, v in raw_gu.items() if isinstance(raw_gu, dict) else ():
+                try:
+                    if isinstance(v, dict) and datetime.fromisoformat(str(v.get("at"))) >= cut:
+                        given_up[str(rid)] = v
+                except ValueError:
+                    continue
+            try:
+                code = str(self.state.store.get("versions", "code") or "")
+            except Exception:  # noqa: BLE001 - no version only means no retry after a deploy
+                code = ""
             try:
                 # A given-up record stays out until the code changes: a deploy (the fix
                 # for the alarm below) gets one more round of HANDLE_TRIES at it.
@@ -607,6 +600,7 @@ class Engine:
                 records = []
             landed = False
             for rec in records:
+                save_gu = False
                 try:
                     self._handle(rec)
                 except Exception:
@@ -622,16 +616,22 @@ class Engine:
                                   "等修好部署后再补记一次: %s %s", n, rec.script, rec.run_id)
                     self._handle_fails.pop(rec.run_id, None)
                     given_up[rec.run_id] = {"code": code, "at": datetime.now(tz=SERVER_TZ).isoformat()}
-                    self._set_given_up(given_up)
                     # Not booked, so not 「handled」: a run nobody judged must not count
                     # towards the shutdown (shutdown.note_handled).
-                    continue
-                self._handle_fails.pop(rec.run_id, None)
-                self.state.mark_seen(rec.run_id)
-                if given_up.pop(rec.run_id, None) is not None:
-                    log.info("之前放弃的运行记录这次记进账了: %s", rec.run_id)
-                    self._set_given_up(given_up)
-                self._handled_any = landed = True
+                    save_gu = True
+                else:
+                    self._handle_fails.pop(rec.run_id, None)
+                    self.state.mark_seen(rec.run_id)
+                    if given_up.pop(rec.run_id, None) is not None:
+                        log.info("之前放弃的运行记录这次记进账了: %s", rec.run_id)
+                        save_gu = True
+                    self._handled_any = landed = True
+                if save_gu:
+                    try:
+                        (self.state.store.set("queues", "given_up", dict(given_up)) if given_up
+                         else self.state.store.pop("queues", "given_up"))
+                    except Exception:
+                        log.warning("放弃过的运行记录没能存盘", exc_info=True)
         if landed:
             # On disk too: a restart on the same boot (a deploy) still knows it saw them land.
             shutdown.note_handled(self, datetime.now(tz=SERVER_TZ))
@@ -655,7 +655,7 @@ class Engine:
             ("推送积压告警", self._flush_pending),
             ("周常门", self._weekly_gates),
             ("月卡提醒", self._monthcard_notice),
-            ("明日方舟活动提醒", self._ak_activity_notice),
+            ("明日方舟活动提醒", "ak_activity"),
             ("需求表", self._need_table),
             # Before the missed-run check and the shutdown decision: both read what
             # the stage gate pulled (stagegate.excused / recent_pulled).
@@ -670,7 +670,7 @@ class Engine:
             ("补跑", self._maybe_makeup),
             # The evening top-up of a waveplate-short daily activity (activity.py), after
             # the queue and before the reports and the shutdown decision, which wait for it.
-            ("补活跃", self._maybe_activity_topup),
+            ("补活跃", "activity"),
             # After the make-up (it may hold a temporary change in the master) and
             # before the reports (the switch is one line in the daily report).
             ("基质刷垫子", self._essence_filler),
@@ -678,9 +678,9 @@ class Engine:
             ("队列后更新", self._maybe_deferred_update),
             # Before the report (it quotes the line) and the shutdown step (which
             # spends the 「下次跑完不关机」 mark the check reads).
-            ("收工体检", self._shift_check),
+            ("收工体检", "shiftcheck"),
             ("日报", self._maybe_daily_report),
-            ("留机锁到期", self._check_alarm_hold_expiry),
+            ("留机锁到期", "alarm_hold"),
             ("关机", self._maybe_shutdown),
         ):
             if locked and what in LOCKED_STEPS:
@@ -689,14 +689,29 @@ class Engine:
                 # 即使状态库开机未读回/已损坏，也必须放行：
                 # 1) 已发出关机的事件 1075 取消群报收尾；
                 # 2) 08:25-08:40 断电前硬锁软关机窗（GO_CUT），防止 08:40 智能插座硬断电。
-                allow_shutdown = (
-                    what == "关机"
-                    and (self._shutdown_issued or (locked and hardlock.before_power_cut(datetime.now(tz=SERVER_TZ))))
-                )
-                if not allow_shutdown:
+                if not (what == "关机" and (self._shutdown_issued or (locked and hardlock.before_power_cut(datetime.now(tz=SERVER_TZ))))):
                     continue
             try:
-                step()
+                if callable(step):
+                    step()
+                elif step == "ak_activity":
+                    from ark_relay.features import ak_activity  # noqa: PLC0415
+                    ak_activity.step(self)
+                elif step == "activity":
+                    from ark_relay.features import activity  # noqa: PLC0415
+                    activity.maybe_run(self, None)
+                elif step == "shiftcheck":
+                    tape.maybe_run(self, datetime.now(tz=SERVER_TZ))
+                elif step == "alarm_hold":
+                    old, in_window = modes.expire_alarm_hold_if_due(self.cfg.state_dir, datetime.now(tz=SERVER_TZ))
+                    if old:
+                        reason, boot = str(old.get("reason") or ""), str(old.get("boot") or old.get("until") or "")
+                        body = texts.alarm_hold_expired_body(reason, boot, in_window)
+                        errs = self.notifier.send(texts.ALARM_HOLD_EXPIRED, body, alert=True)
+                        from ark_relay.features import errwatch  # noqa: PLC0415
+                        log.warning("⏰ 故障留机锁到期释放（预定开机 %s，窗内=%s，原原因：%s）", boot, in_window, reason,
+                                    extra=errwatch.alarm(texts.ALARM_HOLD_EXPIRED, body) if errs
+                                    else errwatch.group_pushed(texts.ALARM_HOLD_EXPIRED, errs, self.notifier))
             except Exception:
                 log.exception("本轮「%s」这一段出错，跳过它继续", what)
         return len(records)
@@ -728,26 +743,15 @@ class Engine:
         from ark_relay.features import friend_events, hardlock, phone as monthcard  # noqa: PLC0415
         if hardlock.active(self.state.dir, "wechat"):
             return
-        items = monthcard.due_items(self.state.dir)
-        due = monthcard.due_notice(self.state.dir)
+        items, due = monthcard.due_items(self.state.dir), monthcard.due_notice(self.state.dir)
         if due and not self.notifier.send(*due):
             monthcard.mark_sent(self.state.dir)
             try:
                 for it in items:
                     friend_events.emit_monthcard_expiring(
-                        self.cfg,
-                        game=it["game"],
-                        days_left=it["days_left"],
-                        last_date=it["last"],
-                        text=it["line"],
-                    )
+                        self.cfg, game=it["game"], days_left=it["days_left"], last_date=it["last"], text=it["line"])
             except Exception:
                 log.warning("月卡到期好友提醒入队失败", exc_info=True)
-
-    def _ak_activity_notice(self) -> None:
-        """Notify once when a new or rerun Arknights activity opens (ak_activity.py)."""
-        from ark_relay.features import ak_activity  # noqa: PLC0415
-        ak_activity.step(self)
 
     def _need_table(self) -> None:
         """Once a server day, on a thread of its own: the App's need table rebuilt and put on COS (needtable.py)."""
@@ -795,41 +799,35 @@ class Engine:
         re-run is a script dispatched by AUTO-MAS, so once it starts
         _scripts_running blocks shutdown as usual. At most once a day.
         """
-        from ark_relay.features import gameupdate  # noqa: PLC0415
-        from ark_relay.features import makeup as makeup_marker  # noqa: PLC0415
+        from ark_relay.features import gameupdate, makeup as makeup_marker  # noqa: PLC0415
         if self._deferred_update_busy() or not gameupdate.pending(self.state.dir):
             return
         now = datetime.now(tz=SERVER_TZ)
         day = now.strftime("%Y-%m-%d")
-        why = ""
-        if getattr(self, "_gu_day", "") == day:
-            why = "今天已经起过一次"
-        elif self._scripts_running():
-            why = "有脚本在跑"
-        elif inflight := makeup_marker.in_flight(self.cfg.state_dir, now):
-            # The make-up step runs just before this one in the same tick, and
-            # _scripts_running's answer is cached for _SCRIPTS_TTL, so a make-up
-            # dispatched a moment ago does not show as running yet. Started now,
-            # the re-run (needs_rerun) would read the failure the make-up is for
-            # (e.g. a never-started MAA, maa_unreachable) and dispatch the same
-            # script a second time; the make-up's record decides instead.
-            why = "补跑还没跑完：" + "、".join(inflight)
-        elif not self.state.read_ledger(day):
-            why = "今天还没有任何运行记录"
-        elif unfinished := self._unfinished_queues(now, self._recent_entries(now)):
-            why = "队列没跑完：" + "；".join(unfinished)
+        # The make-up step runs just before this one in the same tick, and
+        # _scripts_running's answer is cached for _SCRIPTS_TTL, so a make-up
+        # dispatched a moment ago does not show as running yet. Started now,
+        # the re-run (needs_rerun) would read the failure the make-up is for
+        # (e.g. a never-started MAA, maa_unreachable) and dispatch the same
+        # script a second time; the make-up's record decides instead.
+        why = (
+            "今天已经起过一次" if getattr(self, "_gu_day", "") == day
+            else "有脚本在跑" if self._scripts_running()
+            else f"补跑还没跑完：{'、'.join(inflight)}" if (inflight := makeup_marker.in_flight(self.cfg.state_dir, now))
+            else "今天还没有任何运行记录" if not self.state.read_ledger(day)
+            else f"队列没跑完：{'；'.join(unfinished)}" if (unfinished := self._unfinished_queues(now, self._recent_entries(now)))
+            else ""
+        )
         if why:
             # One line only when the reason changes, not every 30 s.
             if why != getattr(self, "_gu_wait_note", ""):
                 self._gu_wait_note = why
                 log.info("游戏更新：有登记但先不动（%s）", why)
             return
-        self._gu_wait_note = ""
-        import threading  # noqa: PLC0415
-        self._gu_day = day
+        self._gu_wait_note, self._gu_day = "", day
 
         def work() -> None:
-            from ark_relay.features import commands  # noqa: PLC0415
+            from ark_relay.features import commands, errwatch  # noqa: PLC0415
             try:
                 def _dispatch(name: str):
                     with _GU_LOCK:      # read by the tick thread (shutdown._shift_overdue)
@@ -843,8 +841,7 @@ class Engine:
                         # the next tick must ask AUTO-MAS, not reuse a 「nothing runs」
                         # read cached before the re-run was dispatched (清单-1108 A-14).
                         forget_scripts_cache()
-                notes, problems, reran = gameupdate.run_deferred(
-                    self.cfg, now=now, dispatch=_dispatch)
+                notes, problems, reran = gameupdate.run_deferred(self.cfg, now=now, dispatch=_dispatch)
                 # A refused info push is already an ERROR in Notifier.send; a refused alarm
                 # goes to errwatch, which keeps trying.
                 for n in notes:
@@ -853,13 +850,10 @@ class Engine:
                     self.notifier.send(texts.RERUN_AFTER_UPDATE, "、".join(reran) + " 已单独开跑")
                 if problems:
                     # A group alarm, each time.
-                    from ark_relay.features import errwatch  # noqa: PLC0415
-                    title = texts.unconfirmed("游戏更新", len(problems))
-                    body = "\n".join(f"· {x}" for x in problems)
+                    title, body = texts.unconfirmed("游戏更新", len(problems)), "\n".join(f"· {x}" for x in problems)
                     errs = self.notifier.send(title, body, alert=True)
                     log.warning("游戏更新（队列后）有 %d 项没能确认", len(problems),
-                                extra=errwatch.alarm(title, body) if errs
-                                else errwatch.group_pushed(title, errs, self.notifier))
+                                extra=errwatch.alarm(title, body) if errs else errwatch.group_pushed(title, errs, self.notifier))
             except Exception:
                 log.exception("游戏更新（队列后）出错")
 
@@ -897,9 +891,7 @@ class Engine:
                 log.info("AUTO-MAS 运行快照超时，暂按 %s 还在跑处理", name)
                 with _SCRIPTS_CACHE_LOCK:
                     if _SCRIPTS_CACHE.get("gen", 0) == gen:
-                        _SCRIPTS_CACHE["at"] = time.monotonic()
-                        _SCRIPTS_CACHE["val"] = True
-                        _SCRIPTS_CACHE["gen"] = gen + 1
+                        _SCRIPTS_CACHE.update(at=time.monotonic(), val=True, gen=gen + 1)
                 return True
             return self._scripts_running()
         return _script_unfinished(snap, name)
@@ -923,8 +915,7 @@ class Engine:
             if now - _SCRIPTS_CACHE["at"] < _SCRIPTS_TTL:
                 return _SCRIPTS_CACHE["val"]
             gen = _SCRIPTS_CACHE.get("gen", 0)
-        busy = _automas_busy()
-        if busy:
+        if _automas_busy():
             val = True
         else:
             # 走 Win32 原生 fail-closed 进程查询（零 tasklist 子进程与 25 字符截断）：
@@ -932,15 +923,10 @@ class Engine:
             # - Endfield.exe 必须计入：MaaEnd 由 AUTO-MAS 进程内驱动、没有独立进程，
             #   只盯 MaaEnd.exe 会整段失明（来龙去脉见 docs/CODE-HISTORY.md「engine.py:_scripts_running」）。
             state, _matched = winproc.any_running(("MAA.exe", "MaaEnd.exe", "Endfield.exe"))
-            if state is winproc.ProcState.UNKNOWN:
-                val = True
-            else:
-                val = (state is winproc.ProcState.ALIVE) or _okww_up()
+            val = True if state is winproc.ProcState.UNKNOWN else ((state is winproc.ProcState.ALIVE) or _okww_up())
         with _SCRIPTS_CACHE_LOCK:
             if _SCRIPTS_CACHE.get("gen", 0) == gen:
-                _SCRIPTS_CACHE["at"] = now
-                _SCRIPTS_CACHE["val"] = val
-                _SCRIPTS_CACHE["gen"] = gen + 1
+                _SCRIPTS_CACHE.update(at=now, val=val, gen=gen + 1)
         return val
 
     # ---------- daily wrap-up ----------
@@ -1004,22 +990,19 @@ class Engine:
             if at is not None and (check := at + timedelta(minutes=ISSUED_STUCK_MIN)) > now:
                 return (check, "核对关机有没有关下去")
             return None
+        from ark_relay.features import activity, echofarm, essence, hardlock, makeup, runwatch  # noqa: PLC0415
         cands: list[tuple[datetime, str]] = []
         # Hard-locked (features/hardlock.py): wake every minute to put AUTO-MAS's timers back to
         # off and to judge the power-off again (debug mode's end and the 08:25 pre-cut window
         # have no deadline of their own).
-        from ark_relay.features import hardlock  # noqa: PLC0415
         if hardlock.active(self.cfg.state_dir):
             cands.append((now + timedelta(seconds=hardlock.TIMERS_EVERY_S), "硬锁：核一次调度程序定时，再判一次关机"))
-
         try:
             cands.extend(self._reread_moments(now))
         except Exception:
             log.exception("算重读的时刻出错，跳过")
-
         # An echo farm: its deadline, and a look every RESTART_QUIET_MINUTES while
         # it runs to notice the task has died.
-        from ark_relay.features import echofarm  # noqa: PLC0415
         try:
             farm_rec = echofarm.current(self.cfg.state_dir)
         except StateCorruptError as exc:
@@ -1028,56 +1011,38 @@ class Engine:
         if farm_rec:
             if until := echofarm.deadline_of(farm_rec):
                 cands.append((until, "刷声骸到点收工"))
-            cands.append((now + timedelta(minutes=echofarm.RESTART_QUIET_MINUTES),
-                          "看一眼刷声骸还活着没"))
-
+            cands.append((now + timedelta(minutes=echofarm.RESTART_QUIET_MINUTES), "看一眼刷声骸还活着没"))
         cands.extend(self._missed_moments(now))
-
         try:
             entries = self._recent_entries(now)
             for q in plan.recent_due_queues(self.cfg.automas_dir, now, window_minutes=self.cfg.partial_window):
-                matched = missed._matched_runs(entries, q, q["due"])
-                moment = missed._partial_deadline(q["due"], self.cfg.partial_grace, matched)
+                moment = missed._partial_deadline(q["due"], self.cfg.partial_grace, missed._matched_runs(entries, q, q["due"]))
                 day, hhmm = q["due"].strftime("%Y-%m-%d"), q["due"].strftime("%H:%M")
                 if moment > now and any(not missed._settled(self, day, f"{day}/{q['name']}/{hhmm}/{k}")
                                         for k in shutdown._missing_kinds(self, q, entries)):
                     cands.append((moment, f"核对队列「{q['name']}」{hhmm} 有没有缺项"))
         except Exception:
             log.exception("算缺项核对的时刻出错，跳过")
-
         # A running queue is only visible through AUTO-MAS's own log and snapshot,
         # neither of which wakes the loop (runwatch.next_moments).
-        try:
-            from ark_relay.features import runwatch  # noqa: PLC0415
-            cands.extend(runwatch.next_moments(self, now, self._scripts_running()))
-        except Exception:
-            log.exception("算在跑巡查的时刻出错，跳过")
-
         # A shift still lacking a record becomes overdue (shutdown._alarm_shift_overdue):
         # with no script running and AUTO-MAS silent, nothing else wakes the loop then.
-        try:
-            cands.extend(shutdown.overdue_moments(self, now))
-        except Exception:
-            log.exception("算班次超时的时刻出错，跳过")
-
-        # The shutdown floor (shutdown.py: 「开机不够久」 until _started_at +
-        # shutdown_min_uptime): re-judge shutdown when it passes.
-        if self.cfg.shutdown_after_run:
-            floor = self._started_at + timedelta(seconds=self.cfg.shutdown_min_uptime)
-            if floor > now:
-                cands.append((floor, "开机满下限，重新判一次关机"))
-
         # A make-up dispatch that did not take is tried again after a gap, and one
         # that never produced a record is closed out after a while; both are
         # moments nothing else wakes the loop for.
-        try:
-            from ark_relay.features import activity, essence, makeup  # noqa: PLC0415
-            for feature in (makeup, activity, essence):
-                if moment := feature.next_moment(self.cfg.state_dir, now):
-                    cands.append(moment)
-        except Exception:
-            log.exception("算补跑的时刻出错，跳过")
-
+        for label, probe in (
+            ("算在跑巡查的时刻出错，跳过", lambda: runwatch.next_moments(self, now, self._scripts_running())),
+            ("算班次超时的时刻出错，跳过", lambda: shutdown.overdue_moments(self, now)),
+            ("算补跑的时刻出错，跳过", lambda: [m for f in (makeup, activity, essence) if (m := f.next_moment(self.cfg.state_dir, now))]),
+        ):
+            try:
+                cands.extend(probe())
+            except Exception:
+                log.exception(label)
+        # The shutdown floor (shutdown.py: 「开机不够久」 until _started_at +
+        # shutdown_min_uptime): re-judge shutdown when it passes.
+        if self.cfg.shutdown_after_run and (floor := self._started_at + timedelta(seconds=self.cfg.shutdown_min_uptime)) > now:
+            cands.append((floor, "开机满下限，重新判一次关机"))
         try:
             report_done = self.state.report_sent(now.strftime("%Y-%m-%d"))
         except StateCorruptError as exc:
@@ -1085,126 +1050,48 @@ class Engine:
             log.debug("计算日报截止时刻读取状态库失败：%s", exc)
             log.error("计算日报截止时刻读取状态库失败，按日报还没发保留唤醒", exc_info=True)
             report_done = False
-        if not report_done:
-            cutoff = self._report_cutoff(now)
-            if cutoff > now:
-                cands.append((cutoff, "日报截止"))
-
+        if not report_done and (cutoff := self._report_cutoff(now)) > now:
+            cands.append((cutoff, "日报截止"))
         cands.extend(self._debug_deadline(now))
         cands.extend(self._alarm_hold_deadline(now))
-
         return min(cands) if cands else None
 
-    def _deadline_unread(self, what: str, exc: "BaseException | None") -> None:
+    def _mode_deadline(self, what: str, label: str, now: datetime, *, is_hold: bool = False) -> list[tuple[datetime, str]]:
         """Say (WARNING, once per reason) that `what`'s record cannot be read, so its wake-up
         is not scheduled; said again as INFO once it reads."""
         said = self.__dict__.setdefault("_deadline_said", {})
-        if exc is None:
-            if said.pop(what, None) is not None:
-                log.info("%s的记录又读得出了，到期唤醒恢复", what)
-            return
-        why = f"{type(exc).__name__}: {exc}"
-        if said.get(what) != why:
-            said[what] = why
-            log.debug("%s的记录读不出：%s", what, why)
-            log.warning("%s的记录读不出，它的到期唤醒排不上：状态库或时间格式坏了", what, exc_info=True)
+        try:
+            if is_hold:
+                hold = modes.alarm_hold_raw(self.cfg.state_dir)
+                dt = modes._parse_bj(hold["until"]) if isinstance(hold, dict) and hold.get("until") else None
+            else:
+                dt = modes.debug_end(self.cfg.state_dir)
+        except (OSError, ValueError, TypeError, StateCorruptError) as exc:
+            why = f"{type(exc).__name__}: {exc}"
+            if said.get(what) != why:
+                said[what] = why
+                log.debug("%s的记录读不出：%s", what, why)
+                log.warning("%s的记录读不出，它的到期唤醒排不上：状态库或时间格式坏了", what, exc_info=True)
+            return []
+        if said.pop(what, None) is not None:
+            log.info("%s的记录又读得出了，到期唤醒恢复", what)
+        return [(dt, label)] if dt is not None and dt > now else []
 
     def _debug_deadline(self, now: datetime) -> list[tuple[datetime, str]]:
-        try:
-            end_dt = modes.debug_end(self.cfg.state_dir)
-        except (OSError, ValueError, TypeError, StateCorruptError) as exc:
-            self._deadline_unread("调试模式", exc)
-            return []
-        self._deadline_unread("调试模式", None)
-        if end_dt is not None and end_dt > now:
-            return [(end_dt, "调试模式到期，重新判一次关机")]
-        return []
+        return self._mode_deadline("调试模式", "调试模式到期，重新判一次关机", now)
 
     def _alarm_hold_deadline(self, now: datetime) -> list[tuple[datetime, str]]:
-        try:
-            hold = modes.alarm_hold_raw(self.cfg.state_dir)
-            until_dt = (modes._parse_bj(hold["until"])
-                        if isinstance(hold, dict) and hold.get("until") else None)
-        except (OSError, ValueError, TypeError, StateCorruptError) as exc:
-            self._deadline_unread("故障留机锁", exc)
-            return []
-        self._deadline_unread("故障留机锁", None)
-        if until_dt is not None and until_dt > now:
-            return [(until_dt, "故障留机锁到期释放")]
-        return []
-
-    def _check_alarm_hold_expiry(self, now: datetime | None = None) -> None:
-        """Expire an alarm_hold whose `until` has arrived and notify the group honestly."""
-        cur = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
-        old, in_window = modes.expire_alarm_hold_if_due(self.cfg.state_dir, cur)
-        if not old:
-            return
-        reason = str(old.get("reason") or "")
-        boot = str(old.get("boot") or old.get("until") or "")
-        body = texts.alarm_hold_expired_body(reason, boot, in_window)
-        errs = self.notifier.send(texts.ALARM_HOLD_EXPIRED, body, alert=True)
-        from ark_relay.features import errwatch  # noqa: PLC0415
-        log.warning("⏰ 故障留机锁到期释放（预定开机 %s，窗内=%s，原原因：%s）", boot, in_window, reason,
-                    extra=errwatch.alarm(texts.ALARM_HOLD_EXPIRED, body) if errs
-                    else errwatch.group_pushed(texts.ALARM_HOLD_EXPIRED, errs, self.notifier))
+        return self._mode_deadline("故障留机锁", "故障留机锁到期释放", now, is_hold=True)
 
     # ---------- bookkeeping and alerts (handle.py) ----------
-    def _code_version(self) -> str:
-        try:
-            return str(self.state.store.get("versions", "code") or "")
-        except Exception:  # noqa: BLE001 - no version only means no retry after a deploy
-            return ""
-
-    def _given_up(self) -> dict:
-        """queues.given_up: run_id -> {code, at} for records tick gave up on, minus
-        the ones older than GIVEN_UP_KEEP_DAYS."""
-        try:
-            raw = self.state.store.get("queues", "given_up") or {}
-        except Exception:
-            log.warning("读不出放弃过的运行记录，本轮按没有处理", exc_info=True)
-            return {}
-        cut = datetime.now(tz=SERVER_TZ) - timedelta(days=GIVEN_UP_KEEP_DAYS)
-        out = {}
-        for rid, v in raw.items() if isinstance(raw, dict) else ():
-            try:
-                if isinstance(v, dict) and datetime.fromisoformat(str(v.get("at"))) >= cut:
-                    out[str(rid)] = v
-            except ValueError:
-                continue
-        return out
-
-    def _set_given_up(self, given_up: dict) -> None:
-        try:
-            if given_up:
-                self.state.store.set("queues", "given_up", dict(given_up))
-            else:
-                self.state.store.pop("queues", "given_up")
-        except Exception:
-            log.warning("放弃过的运行记录没能存盘", exc_info=True)
-
-    def _handle(self, rec: RunRecord) -> None:
-        return handle._handle(self, rec)
-
-    def _verify_outcome(self, rec: RunRecord) -> str | None:
-        return handle._verify_outcome(self, rec)
-
-    def _archive_maaend_evidence(self, rec: RunRecord) -> None:
-        return handle._archive_maaend_evidence(self, rec)
-
-    def _warn_if_evidence_stale(self, rec: RunRecord, dst: Path) -> None:
-        return handle._warn_if_evidence_stale(self, rec, dst)
-
-    def _maintenance_today(self, game: str) -> bool:
-        return handle._maintenance_today(self, game)
-
-    def _alert_key(self, rec) -> str:
-        return handle._alert_key(self, rec)
-
-    def _already_alerted(self, day: str, key: str) -> bool:
-        return handle._already_alerted(self, day, key)
-
-    def _mark_alerted(self, day: str, key: str) -> None:
-        return handle._mark_alerted(self, day, key)
+    _handle = _Forward(handle, handle._handle)
+    _verify_outcome = _Forward(handle, handle._verify_outcome)
+    _archive_maaend_evidence = _Forward(handle, handle._archive_maaend_evidence)
+    _warn_if_evidence_stale = _Forward(handle, handle._warn_if_evidence_stale)
+    _maintenance_today = _Forward(handle, handle._maintenance_today)
+    _alert_key = _Forward(handle, handle._alert_key)
+    _already_alerted = _Forward(handle, handle._already_alerted)
+    _mark_alerted = _Forward(handle, handle._mark_alerted)
 
     def _flush_pending(self) -> None:
         unsent = len(self._unsent_unresolved)
@@ -1225,10 +1112,6 @@ class Engine:
         from ark_relay.features import essence  # noqa: PLC0415
         essence.step(self, now)
 
-    def _maybe_activity_topup(self, now: datetime | None = None) -> bool:
-        from ark_relay.features import activity  # noqa: PLC0415
-        return activity.maybe_run(self, now)
-
     def _maybe_makeup(self, now: datetime | None = None) -> bool:
         from ark_relay.features import makeup  # noqa: PLC0415
         return makeup.maybe_run(self, now)
@@ -1240,8 +1123,7 @@ class Engine:
         now = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
         if self._applog is None:
             self._applog = runwatch.AppLog(runwatch.applog_path(self.cfg.automas_dir))
-        events = self._unsent_timeouts + self._applog.poll()
-        self._unsent_timeouts = runwatch.check_timeouts(self, events, now)
+        self._unsent_timeouts = runwatch.check_timeouts(self, self._unsent_timeouts + self._applog.poll(), now)
         self._unsent_skips = runwatch.check_config_skips(self, self._unsent_skips + self._applog.take_skips(), now)
         if config.IS_WINDOWS:
             runwatch.check_overrun(self, now, _automas_snapshot())
@@ -1251,30 +1133,18 @@ class Engine:
                            grace_min: int = MISSED_GRACE_MIN) -> None:
         return missed._check_missed_runs(self, now, grace_min)
 
-    def _check_partial_queues(self, now: datetime, day: str,
-                              entries: list[dict]) -> None:
-        return missed._check_partial_queues(self, now, day, entries)
+    _check_partial_queues = _Forward(missed, missed._check_partial_queues)
 
     # ---------- daily report and interim view (report.py) ----------
-    def _report_cutoff(self, now: datetime) -> datetime:
-        return report._report_cutoff(self, now)
+    _report_cutoff = _Forward(report, report._report_cutoff)
+    _compose_daily = _Forward(report, report._compose_daily)
+    _announce_banners = _Forward(report, report._announce_banners)
 
     def _maybe_interim_report(self, now: datetime | None = None) -> None:
         return report._maybe_interim_report(self, now)
 
     def _maybe_daily_report(self, now: datetime | None = None) -> None:
         return report._maybe_daily_report(self, now)
-
-    def _shift_check(self, now: datetime | None = None) -> None:
-        """The after-shift check, once per finished morning / evening shift (selfcheck/shiftcheck.py)."""
-        from ark_relay.features import selfcheck as shiftcheck  # noqa: PLC0415
-        shiftcheck.maybe_run(self, (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ))
-
-    def _compose_daily(self, day: str, entries: list[dict]) -> tuple[str, str]:
-        return report._compose_daily(self, day, entries)
-
-    def _announce_banners(self, now: datetime, nxt) -> None:
-        return report._announce_banners(self, now, nxt)
 
     def send_daily_now(self, mark: bool = True, label: str = "临时查看") -> bool:
         return report.send_daily_now(self, mark, label)
@@ -1283,20 +1153,11 @@ class Engine:
     def _boot_time(self, now: datetime | None = None) -> datetime | None:
         return shutdown._boot_time(self, now)
 
-    def _recent_entries(self, now: datetime) -> list[dict]:
-        return shutdown._recent_entries(self, now)
-
-    def _unfinished_queues(self, now: datetime, entries: list[dict]) -> list[str]:
-        return shutdown._unfinished_queues(self, now, entries)
-
-    def _round_is_manual(self, new_entries: list[dict]) -> bool:
-        return shutdown._round_is_manual(self, new_entries)
-
-    def _last_round_manual(self, now: datetime, entries: list[dict]) -> bool:
-        return shutdown._last_round_manual(self, now, entries)
-
-    def _shutdown_key(self, now: datetime) -> str:
-        return shutdown._shutdown_key(self, now)
+    _recent_entries = _Forward(shutdown, shutdown._recent_entries)
+    _unfinished_queues = _Forward(shutdown, shutdown._unfinished_queues)
+    _round_is_manual = _Forward(shutdown, shutdown._round_is_manual)
+    _last_round_manual = _Forward(shutdown, shutdown._last_round_manual)
+    _shutdown_key = _Forward(shutdown, shutdown._shutdown_key)
 
     def _maybe_shutdown(self, now: datetime | None = None) -> bool:
         return shutdown.execute_tick(self, now)
@@ -1315,8 +1176,7 @@ class Engine:
         # shutdown is unplanned."
         # https://learn.microsoft.com/windows-server/administration/windows-commands/shutdown
         try:
-            r = subprocess.run(["shutdown", "/s", "/t", "60", "/d", "p:4:1",
-                                "/c", "ark-relay: run complete"],
+            r = subprocess.run(["shutdown", "/s", "/t", "60", "/d", "p:4:1", "/c", "ark-relay: run complete"],
                                capture_output=True, timeout=20, check=False)
         except (OSError, subprocess.SubprocessError):
             log.exception("关机命令执行失败")

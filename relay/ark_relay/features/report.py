@@ -241,50 +241,6 @@ def _report_cutoff(eng, now: datetime) -> datetime:
     return now.replace(hour=hh, minute=mm, second=0, microsecond=0)
 
 
-def _makeup_in_flight(eng, now: datetime) -> list[str]:
-    """Scripts whose make-up (makeup.py) is dispatched and has not produced a record yet.
-
-    The report waits for it: sent in between, it describes the day with the
-    failure and without the make-up that may already have fixed it.
-    """
-    try:
-        from ark_relay.features import makeup  # noqa: PLC0415
-        return makeup.in_flight(eng.cfg.state_dir, now)
-    except Exception:
-        log.exception("读补跑状态出错，日报不等它")
-        return []
-
-
-def _activity_holding(eng, now: datetime) -> str:
-    """The evening top-up of a waveplate-short daily activity is due or running (activity.py):
-    the report waits for it, as for a make-up."""
-    try:
-        from ark_relay.features import activity  # noqa: PLC0415
-        if why := activity.holding(eng, now):
-            return why
-        if eng.cfg.state_dir:
-            yday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
-            old = activity.read(eng.cfg.state_dir, yday)
-            if old.get("result") == "dispatched" and not old.get("alarmed"):
-                sent = activity._at(old.get("dispatched_at"))
-                if sent is not None and now - sent <= activity.STALE:
-                    return texts.ACTIVITY_TOPUP_WAIT
-        return ""
-    except Exception:
-        log.exception("读鸣潮活跃晚班补的状态出错，日报不等它")
-        return ""
-
-
-def _essence_holding(eng, now: datetime) -> str:
-    """基质切刷垫子后正在等/跑单趟补刷时，日报与关机一并等待。"""
-    try:
-        from ark_relay.features import essence  # noqa: PLC0415
-        return essence.holding(eng, now)
-    except Exception:
-        log.exception("读终末地基质补刷状态出错，日报不等它")
-        return ""
-
-
 def _report_wait(eng, now: datetime, entries: list[dict]) -> str | None:
     """None when the daily report may go out; '' when scripts are running (quiet wait),
     else the reason logged as 「日报再等等」."""
@@ -292,12 +248,30 @@ def _report_wait(eng, now: datetime, entries: list[dict]) -> str | None:
         return ""
     if unfinished := eng._unfinished_queues(now, entries):
         return "；".join(unfinished)
-    if going := _makeup_in_flight(eng, now):
-        return f"{'、'.join(going)} 的补跑还没出结果"
-    if why := _activity_holding(eng, now):
-        return why
-    if why := _essence_holding(eng, now):
-        return why
+    try:
+        from ark_relay.features import makeup  # noqa: PLC0415
+        if going := makeup.in_flight(eng.cfg.state_dir, now):
+            return f"{'、'.join(going)} 的补跑还没出结果"
+    except Exception:
+        log.exception("读补跑状态出错，日报不等它")
+    try:
+        from ark_relay.features import activity  # noqa: PLC0415
+        if why := activity.holding(eng, now):
+            return why
+        if eng.cfg.state_dir:
+            old = activity.read(eng.cfg.state_dir, (now - timedelta(days=1)).strftime("%Y-%m-%d"))
+            if old.get("result") == "dispatched" and not old.get("alarmed"):
+                sent = activity._at(old.get("dispatched_at"))
+                if sent is not None and now - sent <= activity.STALE:
+                    return texts.ACTIVITY_TOPUP_WAIT
+    except Exception:
+        log.exception("读鸣潮活跃晚班补的状态出错，日报不等它")
+    try:
+        from ark_relay.features import essence  # noqa: PLC0415
+        if why := essence.holding(eng, now):
+            return why
+    except Exception:
+        log.exception("读终末地基质补刷状态出错，日报不等它")
     return None
 
 
@@ -501,53 +475,6 @@ def _shifts(eng) -> list[tuple[str, str]]:
         return []
 
 
-def _emit_friend_banners(eng, fresh: "list[tuple[str, datetime, str]]", now: datetime,
-                         extra: "dict | None" = None) -> None:
-    """One friend event per (game, opening): its text lines and `details` carry every
-    banner of that game opening then (`extra` from _banner_extras), each with pool, UP,
-    start and end (friend_events.emit_next_day_banner)."""
-    ends, notes, also = extra or ({}, {}, {})
-    try:
-        from ark_relay.features import friend_events  # noqa: PLC0415
-        for game, when, who in fresh:
-            rows = [(game, when, who)] + [(game, st, w) for st, w, _en in also.get(game, ())]
-            items = [banners.notice_item(g, st, w, ends, notes) for g, st, w in rows]
-            friend_events.emit_next_day_banner(eng.cfg, game, when, who, now=now, items=items)
-    except Exception:
-        log.warning("明日新卡池好友提醒入队失败", exc_info=True)
-
-
-def _banner_extras(eng, now: datetime, nxt) -> "tuple[dict, dict, dict]":
-    """What the day's banner trace (banners/<day>.json, written by save_trace just
-    before) adds to `nxt` for the 「明天开新卡池」 notice: ({(game, who): end},
-    {game: note}, {game: [(start, who, end)]}). Empty when the file is not there."""
-    sd = getattr(getattr(eng, "cfg", None), "state_dir", None)
-    snap: dict = {}
-    if sd:
-        snap, _bad = read_json_loud(Path(sd) / "banners" / f"{now:%Y-%m-%d}.json",
-                                    what="卡池来源记录", logger=log, expect_type=dict)
-        snap = snap if isinstance(snap, dict) else {}
-
-    def at(x):
-        try:
-            return datetime.strptime(x, "%Y-%m-%d %H:%M") if x else None
-        except (TypeError, ValueError):
-            return None
-    ends: dict = {}
-    for game, (_w, who) in (nxt or {}).items():
-        if end := at((snap.get("until") or {}).get(game)):
-            ends[(game, who)] = end
-    also: dict = {}
-    for game, rows in (snap.get("also") or {}).items():
-        for row in rows if isinstance(rows, list) else ():
-            if isinstance(row, list) and len(row) == 3 and (st := at(row[0])) and row[1]:
-                also.setdefault(game, []).append((st, str(row[1]), at(row[2])))
-                if en := at(row[2]):
-                    ends[(game, str(row[1]))] = en
-    notes = {g: str(v) for g, v in (snap.get("notes") or {}).items()}
-    return ends, notes, also
-
-
 def _announce_banners(eng, now: datetime,
                       nxt: "dict[str, tuple[datetime, str]]") -> None:
     """Announce in the WeCom group, the day before, a banner that opens tomorrow.
@@ -556,12 +483,10 @@ def _announce_banners(eng, now: datetime,
     end; one the source did not give a field for says so (banners.group_notice).
     来龙去脉见 docs/CODE-HISTORY.md「report.py:_announce_banners」。
     """
-    due = banners.opening_tomorrow(now, nxt)
     fresh = []
-    for d in due:
-        key = f"{d[0]}-{d[1]:%Y%m%d%H%M}"
+    for d in banners.opening_tomorrow(now, nxt):
         try:
-            if not eng.state.banner_announced(key):
+            if not eng.state.banner_announced(f"{d[0]}-{d[1]:%Y%m%d%H%M}"):
                 fresh.append(d)
         except StateCorruptError as exc:
             log.debug("读取明日新卡池已播报标记失败：%s", exc)
@@ -570,20 +495,36 @@ def _announce_banners(eng, now: datetime,
     if not fresh:
         return
     from ark_relay.features import hardlock  # noqa: PLC0415
-    sd = getattr(getattr(eng, "cfg", None), "state_dir", None) or getattr(getattr(eng, "state", None), "dir", None)
+    cfg_sd = getattr(getattr(eng, "cfg", None), "state_dir", None)
+    sd = cfg_sd or getattr(getattr(eng, "state", None), "dir", None)
     if hardlock.active(sd, "wechat"):
-        log.info("明天开新卡池播报暂缓（微信推送硬锁中，解锁后补发）：%s",
-                 "、".join(g for g, _, _ in fresh))
+        log.info("明天开新卡池播报暂缓（微信推送硬锁中，解锁后补发）：%s", "、".join(g for g, _, _ in fresh))
         return
-    extra = _banner_extras(eng, now, nxt)
-    ends, notes, also = extra
+    snap: dict = {}
+    if cfg_sd:
+        got_s, _bad = read_json_loud(Path(cfg_sd) / "banners" / f"{now:%Y-%m-%d}.json",
+                                     what="卡池来源记录", logger=log, expect_type=dict)
+        snap = got_s if isinstance(got_s, dict) else {}
+    def _parse_bt(x):
+        try:
+            return datetime.strptime(x, "%Y-%m-%d %H:%M") if x else None
+        except (TypeError, ValueError):
+            return None
+    ends = {(g, who): en for g, (_w, who) in (nxt or {}).items() if (en := _parse_bt((snap.get("until") or {}).get(g)))}
+    also: dict = {}
+    for g, rows in (snap.get("also") or {}).items():
+        for row in rows if isinstance(rows, list) else ():
+            if isinstance(row, list) and len(row) == 3 and (st := _parse_bt(row[0])) and row[1]:
+                en = _parse_bt(row[2])
+                also.setdefault(g, []).append((st, str(row[1]), en))
+                if en:
+                    ends[(g, str(row[1]))] = en
+    notes = {g: str(v) for g, v in (snap.get("notes") or {}).items()}
     listed = sorted(fresh + [(g, st, w) for g, _, _ in fresh for st, w, _en in also.get(g, ())
                              if st.date() == (now + timedelta(days=1)).date()],
                     key=lambda x: x[1])
     title, body = banners.group_notice(listed, ends, notes)
-    if not title:
-        return
-    if eng.notifier.send_group(title, body):
+    if not title or eng.notifier.send_group(title, body):
         return                      # Not delivered, so do not mark it; retry next round
     for game, when, _ in fresh:
         try:
@@ -591,9 +532,15 @@ def _announce_banners(eng, now: datetime,
         except StateCorruptError as exc:
             log.debug("明日新卡池播报后写入已播报标记失败：%s", exc)
             log.error("明日新卡池播报后写入已播报记录失败", exc_info=True)
-    _emit_friend_banners(eng, fresh, now, extra)
-    log.info("📣 已在群里播报明天开的卡池：%s",
-             "、".join(g for g, _, _ in fresh))
+    try:
+        from ark_relay.features import friend_events  # noqa: PLC0415
+        for game, when, who in fresh:
+            rows = [(game, when, who)] + [(game, st, w) for st, w, _en in also.get(game, ())]
+            items = [banners.notice_item(g, st, w, ends, notes) for g, st, w in rows]
+            friend_events.emit_next_day_banner(eng.cfg, game, when, who, now=now, items=items)
+    except Exception:
+        log.warning("明日新卡池好友提醒入队失败", exc_info=True)
+    log.info("📣 已在群里播报明天开的卡池：%s", "、".join(g for g, _, _ in fresh))
 
 
 def send_daily_now(eng, mark: bool = True, label: str = "临时查看") -> bool:
@@ -629,14 +576,6 @@ def send_daily_now(eng, mark: bool = True, label: str = "临时查看") -> bool:
             log.error("手动日报发送后写入已发记录失败", exc_info=True)
     _attach_tacet_shots(eng, day)
     return True
-
-
-def _tacet_shots_dir(eng) -> "Path | None":
-    root = getattr(eng.cfg, "okww_dir", None)
-    if not root:
-        return None
-    d = Path(root) / "data" / "apps" / "ok-ww" / "working" / "screenshots"
-    return d if d.is_dir() else None
 
 
 def _tacet_caption(eng, day: str = "") -> str:
@@ -687,14 +626,10 @@ def _tacet_caption(eng, day: str = "") -> str:
     return "鸣潮无音区结算页"
 
 
-def _changes_file(state_dir, day: str) -> Path:
-    return Path(state_dir) / f"changes-{day}.txt"
-
-
 def remember_change(state_dir, notes: str, version: str = "", day: str | None = None) -> None:
     """Keep a deploy's release notes for the day's report (the push is log-only)."""
     day = day or datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d")
-    f = _changes_file(state_dir, day)
+    f = Path(state_dir) / f"changes-{day}.txt"
     f.parent.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(tz=SERVER_TZ).strftime("%H:%M")
     with f.open("a", encoding="utf-8") as fh:
@@ -705,12 +640,13 @@ def changes_of_day(state_dir, day: str) -> str:
     """The day's accumulated release notes, '' when nothing was deployed."""
     if not state_dir:
         return ""
+    f = Path(state_dir) / f"changes-{day}.txt"
     try:
-        return _changes_file(state_dir, day).read_text(encoding="utf-8").strip()
+        return f.read_text(encoding="utf-8").strip()
     except FileNotFoundError:
         return ""
     except OSError as exc:
-        log.debug("读取当日更新说明 %s 失败：%s", _changes_file(state_dir, day).name, exc)
+        log.debug("读取当日更新说明 %s 失败：%s", f.name, exc)
         log.info("读取当日更新说明失败", exc_info=True)
         return ""
 
@@ -735,16 +671,12 @@ def daily_tech_sections(eng, day: str) -> list[tuple[str, str]]:
     sd = eng.cfg.state_dir
     out: list[tuple[str, str]] = []
 
-    def titled(text: str) -> None:
-        # these sections start with their own heading line
+    if changes := changes_of_day(sd, day):
+        out.append(("今天中继改了什么", changes))
+    for text in (selfcheck.daily_section(day), errwatch.daily_section(sd, day)):
         head, _, rest = (text or "").strip().partition("\n")
         if rest.strip():
             out.append((head.strip(), rest.strip()))
-
-    if changes := changes_of_day(sd, day):
-        out.append(("今天中继改了什么", changes))
-    titled(selfcheck.daily_section(day))
-    titled(errwatch.daily_section(sd, day))
     # Same steps as _compose_daily, so the lines match the rows the report shows.
     entries = [collector.refresh_raw(e, eng.cfg.history_dir, getattr(eng.cfg, "maaend_dir", None))
                for e in eng.state.read_ledger(day)]
@@ -829,20 +761,6 @@ def retry_line(state_dir, day: str, maaend_dir=None) -> str:
 _MAKEUP_GAME = {"MAA": "明日方舟", "MaaEnd": "终末地"}
 
 
-def _plain_makeup_reason(note: str) -> str:
-    """将补跑跳过理由转成白话（供技术日志使用）。"""
-    why = note.removeprefix("不补跑：").strip()
-    if "拿不准" in why and "打过仗" in why:
-        return "拿不准第一次打没打过仗，怕重复花理智"
-    if "一仗都没打" in why:
-        return "第一次开起来了但没做完、一仗没打，这种不自动整轮重跑"
-    if m := re.search(r"不接受这份配置（(.*)）", why):
-        return ledger_report.plain_rejected(m.group(1)) + "，原样补跑还是一样"
-    if "已经开始干活" in why:
-        return "第一次已经开始干活，再跑一遍会再吃一份理智药"
-    return ledger_report.plain_words(why)
-
-
 def _makeup_tech_line(state_dir, day: str, entries: "list[dict] | None" = None,
                       shifts: "list[tuple[str, str]] | None" = None) -> str:
     """仅供技术日志记录当日自动补跑明细，绝不输出到用户日报（补跑成败均已直推企微群）。"""
@@ -861,8 +779,7 @@ def _makeup_tech_line(state_dir, day: str, entries: "list[dict] | None" = None,
         res = ent.get("result")
         if res == makeup.OK:
             failed = "、".join(ent.get("failed") or [])
-            said = [f"原来失败于：{failed}"] if failed and failed != what else []
-            said += [note] if note else []
+            said = ([f"原来失败于：{failed}"] if failed and failed != what else []) + ([note] if note else [])
             line = f"{head}失败后自动补跑{redo}，走通了" + (f"（{'；'.join(said)}）" if said else "")
         elif res == makeup.FAILED:
             line = f"{head}失败后自动补跑{redo}，还是没成" + (f"（{note}）" if note else "")
@@ -871,7 +788,13 @@ def _makeup_tech_line(state_dir, day: str, entries: "list[dict] | None" = None,
         elif res == makeup.NO_RECORD:
             line = f"{head}失败后派了自动补跑{redo}，{makeup.STALE_MIN} 分钟没跑出记录"
         elif res == makeup.GAVE_UP and note.startswith("不补跑"):
-            line = f"{head}失败后没有自动补跑（{_plain_makeup_reason(note)}）"
+            why = note.removeprefix("不补跑：").strip()
+            plain_why = ("拿不准第一次打没打过仗，怕重复花理智" if ("拿不准" in why and "打过仗" in why)
+                         else "第一次开起来了但没做完、一仗没打，这种不自动整轮重跑" if "一仗都没打" in why
+                         else ledger_report.plain_rejected(m.group(1)) + "，原样补跑还是一样" if (m := re.search(r"不接受这份配置（(.*)）", why))
+                         else "第一次已经开始干活，再跑一遍会再吃一份理智药" if "已经开始干活" in why
+                         else ledger_report.plain_words(why))
+            line = f"{head}失败后没有自动补跑（{plain_why}）"
             if failed_run and (later := ledger_report.later_success(entries or [], failed_run, shifts)):
                 line += f"，{later[0]} " + ("已手动补上" if later[1] else "已补上")
         else:
@@ -901,8 +824,9 @@ def _attach_tacet_shots(eng, day: str) -> list[str]:
     from ark_relay.features import modes  # noqa: PLC0415
     if not modes.tacet_shots_on(eng.state.dir):
         return []
-    shots = _tacet_shots_dir(eng)
-    if shots is None:
+    root = getattr(eng.cfg, "okww_dir", None)
+    shots = Path(root) / "data" / "apps" / "ok-ww" / "working" / "screenshots" if root else None
+    if shots is None or not shots.is_dir():
         return []
     sent_file = Path(eng.state.dir) / f"tacet-shots-{day}.sent"
     try:

@@ -596,7 +596,7 @@ def _part_maaend_watchdog():
     from ark_relay.core.config import SERVER_TZ
     from ark_relay.core.notify import route_of
     from ark_relay.core.statestore import StateStore
-    from ark_relay.features import collect_watch, errwatch, maaend_watchdog
+    from ark_relay.features import errwatch, maaend_watchdog, maaend_watchdog as collect_watch
 
     _relay_env(ARK_STATE_DIR=tmpdir() / "state"); drops = _Recs(logging.WARNING); _watch.log.addHandler(drops)
     waiting, done = _scripts_snap(("MAA", "运行"), ("MaaEnd", "等待")), _scripts_snap(("MaaEnd", "完成"))

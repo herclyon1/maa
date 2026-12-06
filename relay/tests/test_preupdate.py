@@ -976,12 +976,12 @@ def _part_gameupdate_endfield_and_boot():
     import boot_stages
     from ark_relay.core import plan as _plan, texts
     from ark_relay.core.desktop import Line, Screen
-    from ark_relay.features import errwatch, evidence, gameupdate as gu, gameupdate_games as gug, maintenance as _mt
+    from ark_relay.features import errwatch, evidence, gameupdate as gu, maintenance as _mt
 
     FakeDesk = _make_fake_desk(Line, Screen)
     spawned: list[str] = []
-    gug._spawn = lambda e, cwd=None: spawned.append(Path(e).name) or True
-    gug.kill = gu.kill = lambda *n: None
+    gu._spawn = lambda e, cwd=None: spawned.append(Path(e).name) or True
+    gu.kill = gu.kill = lambda *n: None
     nosleep = lambda s: None  # noqa: E731
     T = lambda d, hh, mm=0, ss=0: datetime(2026, 9, d, hh, mm, ss, tzinfo=gu.SERVER_TZ)  # noqa: E731
     ticking = lambda s, m: (lambda t=[s]: (t.append(t[-1] + timedelta(minutes=m)), t[-1])[1])  # noqa: E731
@@ -1005,9 +1005,9 @@ def _part_gameupdate_endfield_and_boot():
     })
     gexe, lexe = ef_dir / "games" / "Endfield Game" / "Endfield.exe", ef_dir / "Launcher.exe"
     k_c2, s_c2 = [], []
-    with patched(gug, kill=lambda *n: k_c2.extend(n) or True, _spawn=lambda e, cwd=None: s_c2.append(e) or True):
+    with patched(gu, kill=lambda *n: k_c2.extend(n) or True, _spawn=lambda e, cwd=None: s_c2.append(e) or True):
         pr_s, pr_u = [], []
-        o_same = gug.update_endfield(FakeDesk([], forbid=True), gexe, lexe, problems=pr_s, sleep=nosleep, fetch_latest=lambda: "1.7.2")
+        o_same = gu.update_endfield(FakeDesk([], forbid=True), gexe, lexe, problems=pr_s, sleep=nosleep, fetch_latest=lambda: "1.7.2")
         ks_same, ss_same = list(k_c2), list(s_c2)
         d_uia = FakeDesk([
             Screen([Line("更新游戏", 800, 600, 120, 40)]),
@@ -1015,20 +1015,20 @@ def _part_gameupdate_endfield_and_boot():
             Screen([Line("开始游戏", 800, 600, 120, 40)]),
             Screen([Line("点击任意位置继续", 500, 800, 200, 30)]),
         ], uia_ok=True)
-        o_upd = gug.update_endfield(d_uia, gexe, lexe, problems=pr_u, sleep=nosleep, fetch_latest=lambda: "1.8.0")
+        o_upd = gu.update_endfield(d_uia, gexe, lexe, problems=pr_u, sleep=nosleep, fetch_latest=lambda: "1.8.0")
     fb = FakeDesk([], uia_ok=False, ocr_fail=("确认",))
-    how = gug._confirm_space(fb, Screen([Line("系统提示", 929, 416, 80, 24), Line("所需空间：2 GB", 749, 475, 160, 24)]))
+    how = gu._confirm_space(fb, Screen([Line("系统提示", 929, 416, 80, 24), Line("所需空间：2 GB", 749, 475, 160, 24)]))
     sd_ev = _write_files(tmpdir("c2-ev-"), {"evidence/2020-01-01/stale.txt": "old"})
     os.utime(sd_ev / "evidence" / "2020-01-01", (time.time() - 40 * 86400,) * 2)
     ev_c, ev_lg = [0], _WarnLog()
     with patched(evidence, check_sources=lambda: ev_c.__setitem__(0, ev_c[0] + 1) or ([], [])):
         boot_stages._stage_evidence_sources(types.SimpleNamespace(state_dir=sd_ev), None, ev_lg)
     check("C2 precheck, UIA->OCR->anchor fallback, fail-open & evidence cleanup", (
-        gug.read_endfield_local_version(gexe, lexe),
-        gug.fetch_endfield_latest_version(get=lambda _u: '{"version":"1.7.2","client_version":"1.7.2"}'),
+        gu.read_endfield_local_version(gexe, lexe),
+        gu.fetch_endfield_latest_version(get=lambda _u: '{"version":"1.7.2","client_version":"1.7.2"}'),
         (o_same, ks_same, ss_same, pr_s), (o_upd, len(s_c2), pr_u, d_uia.uia_clicks, d_uia.ocr_clicks),
         (how, fb.uia_clicks, fb.ocr_clicks),
-        gug.endfield_needs_update(gexe, lexe, fetch_latest=lambda: (_ for _ in ()).throw(OSError("timeout"))),
+        gu.endfield_needs_update(gexe, lexe, fetch_latest=lambda: (_ for _ in ()).throw(OSError("timeout"))),
         (ev_c[0], (sd_ev / "evidence" / "2020-01-01").exists(), any("清掉 1 个超过 30 天的本地证据目录" in ln for ln in ev_lg.infos)),
     ), ("1.7.2", "1.7.2", ("", [], [], []),
         ("终末地 客户端已通过启动器更新", 1, [], [("Games", "更新游戏"), ("Games", "确认"), ("Games", "开始游戏")], []),
@@ -1072,7 +1072,7 @@ def _part_gameupdate_endfield_and_boot():
     ww_ord = deferred([{"script": "OK-WW", "ok": False, "raw": {}}], "鸣潮", "x")[2]
     check("deferred Endfield / off-switch / WuWa handover", (
         n_ef, r_ef, r_ok, r_ord, off_res, (ww_sp, ww_cl, n_ww, p_ww, r_ww, ww_pend, ww_ord),
-        any(hasattr(mod, n) for mod in (gu, gug) for n in ("update_wuwa", "wuwa_launcher", "wuwa_update_day")),
+        any(hasattr(mod, n) for mod in (gu, gu) for n in ("update_wuwa", "wuwa_launcher", "wuwa_update_day")),
     ), (["终末地 客户端已通过启动器更新（依据：进不了游戏）"], ["MaaEnd"], ([], [], []), [], ([], [], []),
         ([], [], [], [], ["OK-WW"], {}, []), False))
 
@@ -1117,7 +1117,7 @@ def _part_gameupdate_endfield_and_boot():
         (r_ak, 600 in sl_ak, p_ak), (sl_ef.count(60) >= 1, 120 in sl_ef, r_efm, k_ef),
         (sl_d, r_d, p_d, "明日方舟" in gu.pending(st_d), gu.relay_updates_client("终末地"), gu.relay_updates_client("明日方舟")),
         sk_m, (r_sk, dispatched, p_sk, k_sk, done_sk, restored, gu.skips(st_sk)),
-    ), (True, True, "", "", (["MAA"], False, []), (True, True, ["MaaEnd"], [("Endfield.exe",)]),
+    ), (True, True, "", "", (["MAA"], False, []), (True, True, ["MaaEnd"], [("Endfield.exe",), ("Games.exe",), ("Endfield.exe",)]),
         ([], [], [], False, True, False), ([("早班", "MAA")], True, ["MAA"], True),
         (["MAA"], ["MAA"], [], [], ["MAA→「早班」"], ["MAA"], [])))
 
@@ -1261,12 +1261,12 @@ def _part_gameupdate_endfield_and_boot():
 def _part_gameupdate_wait_and_restore():
     """Open wait skip/stop/abandon, midnight-crossing maintenance windows & queue-skip restoration on every path."""
     from ark_relay.core.desktop import Line, Screen
-    from ark_relay.features import errwatch, gameupdate as gu, gameupdate_games as gug
+    from ark_relay.features import errwatch, gameupdate as gu
 
     FakeDesk = _make_fake_desk(Line, Screen)
     st, cfg, _ = _endfield_cfg()
-    gug._spawn = lambda e, cwd=None: True
-    gug.kill = gu.kill = lambda *n: None
+    gu._spawn = lambda e, cwd=None: True
+    gu.kill = gu.kill = lambda *n: None
     restored, real_restore = [], gu.restore_skips
     gu.restore_skips = lambda sd, restorer=None, **kw: real_restore(
         sd, restorer=lambda r: restored.append((r["script"], r.get("day"))) or True, **kw

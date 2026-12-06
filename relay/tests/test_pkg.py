@@ -1188,7 +1188,7 @@ def _part_pkg_watchdog_update():
     import time
     import types
     sys.path.insert(0, str(RELAY))
-    import watchdog_guard as G
+    import app_main as G
     pd = _load("pkg_deploy", ROOT / "scripts/windows/pkg_deploy.py")
 
     def sha(text: str) -> str:

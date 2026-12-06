@@ -407,94 +407,10 @@ def _xml_event_info(xml: str) -> tuple[str, "datetime | None"]:
     return eid, when
 
 
-def _parse_6008_cut_time(xmls: "list[str] | None", t_boot) -> "datetime | None":
-    """Parse unexpected power-loss timestamp from current boot's Event 6008 EventData[0..1]."""
-    if not xmls:
-        return None
-    import re  # noqa: PLC0415
-    import xml.etree.ElementTree as ET  # noqa: PLC0415
-    from datetime import datetime  # noqa: PLC0415
-    from ark_relay.core.config import SERVER_TZ  # noqa: PLC0415
-    ns = "{http://schemas.microsoft.com/win/2004/08/events/event}"
-    for xml in xmls:
-        eid, created = _xml_event_info(xml)
-        if eid != "6008" or created is None:
-            continue
-        if abs((created - t_boot).total_seconds()) > 600:
-            continue
-        try:
-            ev = ET.fromstring(xml)
-        except ET.ParseError:
-            continue
-        data = [(d.text or "").replace("\u200e", "").replace("\u200f", "").strip()
-                for d in ev.iter(f"{ns}Data")]
-        if len(data) < 2:
-            continue
-        tm, dt_s = data[0], data[1]
-        m_d = re.fullmatch(r"(\d{4})[/-](\d{1,2})[/-](\d{1,2})", dt_s)
-        m_t = re.fullmatch(r"(\d{1,2}):(\d{1,2}):(\d{1,2})", tm)
-        if not (m_d and m_t):
-            continue
-        try:
-            return datetime(
-                int(m_d.group(1)), int(m_d.group(2)), int(m_d.group(3)),
-                int(m_t.group(1)), int(m_t.group(2)), int(m_t.group(3)),
-                tzinfo=SERVER_TZ,
-            )
-        except ValueError:
-            continue
-    return None
-
-
-def _resolve_boot_hold_snap(cfg, notifier, log, snap):
-    """重试一次开机读锁失败的快照；仍读不出则仅报警、绝不清锁，返回 (ok, resolved_snap)。"""
-    from ark_relay.core import texts  # noqa: PLC0415
-    from ark_relay.features import errwatch, modes  # noqa: PLC0415
-
-    if not (isinstance(snap, dict) and ("_read_error" in snap or "_corrupt" in snap)):
-        return True, snap
-    first_err = snap.get("_read_error") or snap.get("_corrupt")
-    try:
-        reread = modes.alarm_hold_raw(cfg.state_dir)
-    except Exception as exc:
-        log.debug("开机核查重读故障留机锁仍失败（初次=%s；重读=%s: %s）",
-                  first_err, type(exc).__name__, exc)
-        log.warning("开机核查重读故障留机锁失败，保留原锁状态不清理并告警", exc_info=True)
-        body = "开机核查读取故障留机锁失败，已保留原锁未清理；已交由这边核查。"
-        errs = notifier.send(texts.ALARM_EARLY_SHUTDOWN, body, alert=True)
-        if errs:
-            log.warning("故障留机锁读失败告警没推出去",
-                        extra=errwatch.alarm(texts.ALARM_EARLY_SHUTDOWN, body))
-        return False, None
-    return reread is not None, reread
-
-
-def _clear_corrupt_boot_hold(cfg, notifier, log, snap) -> None:
-    """仅当盘上仍为损坏留机锁时才清理并告警；若开机期间已写入有效新锁则完整保留且不误报。"""
-    from ark_relay.core import texts  # noqa: PLC0415
-    from ark_relay.features import errwatch, modes  # noqa: PLC0415
-
-    try:
-        cleared, clear_msg = modes.clear_alarm_hold(cfg.state_dir, corrupt_only=True)
-    except Exception as exc:
-        log.debug("清理损坏的故障留机锁失败（%s: %s）", type(exc).__name__, exc)
-        log.warning("清理损坏的故障留机锁失败", exc_info=True)
-        body = "故障留机锁的保存内容损坏，且清理失败，已保留原锁未删；已交由这边核查。"
-    else:
-        if not cleared:
-            log.info("开机快照曾见损坏留机锁，核查时盘上已更新（%s），保留现锁", clear_msg)
-            return
-        log.debug("开机核查发现故障留机锁内容损坏（%r），已清理并告警", snap)
-        log.warning("开机核查发现故障留机锁内容损坏，已清理并告警")
-        body = texts.ALARM_HOLD_CORRUPT
-    errs = notifier.send(texts.ALARM_EARLY_SHUTDOWN, body, alert=True)
-    if errs:
-        log.warning("故障留机锁损坏告警没推出去",
-                    extra=errwatch.alarm(texts.ALARM_EARLY_SHUTDOWN, body))
-
-
 def audit_boot_alarm_hold(cfg, notifier, log) -> None:
     """Audit whether the previous boot shut down early while an alarm_hold was active."""
+    import re  # noqa: PLC0415
+    import xml.etree.ElementTree as ET  # noqa: PLC0415
     from datetime import datetime, timedelta  # noqa: PLC0415
     from ark_relay.core import texts  # noqa: PLC0415
     from ark_relay.core.config import SERVER_TZ  # noqa: PLC0415
@@ -504,12 +420,36 @@ def audit_boot_alarm_hold(cfg, notifier, log) -> None:
     modes._BOOT_HOLD_SNAP = None
     if snap is None or not getattr(cfg, "state_dir", None) or notifier is None:
         return
-    ok, snap = _resolve_boot_hold_snap(cfg, notifier, log, snap)
-    if not ok:
-        return
+    if isinstance(snap, dict) and ("_read_error" in snap or "_corrupt" in snap):
+        first_err = snap.get("_read_error") or snap.get("_corrupt")
+        try:
+            snap = modes.alarm_hold_raw(cfg.state_dir)
+        except Exception as exc:
+            log.debug("开机核查重读故障留机锁仍失败（初次=%s；重读=%s: %s）", first_err, type(exc).__name__, exc)
+            log.warning("开机核查重读故障留机锁失败，保留原锁状态不清理并告警", exc_info=True)
+            body = "开机核查读取故障留机锁失败，已保留原锁未清理；已交由这边核查。"
+            if notifier.send(texts.ALARM_EARLY_SHUTDOWN, body, alert=True):
+                log.warning("故障留机锁读失败告警没推出去", extra=errwatch.alarm(texts.ALARM_EARLY_SHUTDOWN, body))
+            return
+        if snap is None:
+            return
     parsed = modes._valid_alarm_hold(snap)
     if parsed is None:
-        _clear_corrupt_boot_hold(cfg, notifier, log, snap)
+        try:
+            cleared, clear_msg = modes.clear_alarm_hold(cfg.state_dir, corrupt_only=True)
+        except Exception as exc:
+            log.debug("清理损坏的故障留机锁失败（%s: %s）", type(exc).__name__, exc)
+            log.warning("清理损坏的故障留机锁失败", exc_info=True)
+            body = "故障留机锁的保存内容损坏，且清理失败，已保留原锁未删；已交由这边核查。"
+        else:
+            if not cleared:
+                log.info("开机快照曾见损坏留机锁，核查时盘上已更新（%s），保留现锁", clear_msg)
+                return
+            log.debug("开机核查发现故障留机锁内容损坏（%r），已清理并告警", snap)
+            log.warning("开机核查发现故障留机锁内容损坏，已清理并告警")
+            body = texts.ALARM_HOLD_CORRUPT
+        if notifier.send(texts.ALARM_EARLY_SHUTDOWN, body, alert=True):
+            log.warning("故障留机锁损坏告警没推出去", extra=errwatch.alarm(texts.ALARM_EARLY_SHUTDOWN, body))
         return
 
     end_dt, _boot_dt, created_dt, _at_dt = parsed
@@ -517,48 +457,43 @@ def audit_boot_alarm_hold(cfg, notifier, log) -> None:
     boot_tick = shutdown._boot_time(None, now)
     xmls = shutdown.shutdown_event_xml(7 * 86400, (1074, 1075, 6005))
 
-    t_boot = None
-    asked = None
+    t_boot, asked = boot_tick, None
     if xmls is not None:
-        boots = []
-        for idx, x in enumerate(xmls):
-            eid, when = _xml_event_info(x)
-            if eid == "6005" and when is not None:
-                boots.append((idx, when))
+        boots = [(idx, when) for idx, x in enumerate(xmls) if (ei := _xml_event_info(x))[0] == "6005" and (when := ei[1]) is not None]
         if boots and (boot_tick is None or abs((boots[0][1] - boot_tick).total_seconds()) <= 600):
             idx0, t_boot = boots[0]
-            idx1 = boots[1][0] if len(boots) > 1 else len(xmls)
-            asked = procwatch.shutdown_requested(xmls[idx0 + 1:idx1])
-        else:
-            t_boot = boot_tick
-            if t_boot is not None:
-                older = [x for x in xmls if (_xml_event_info(x)[1] or t_boot) < t_boot]
-                asked = procwatch.shutdown_requested(older)
-                if asked and asked.get("at") is not None and snap.get("boot_at"):
-                    try:
-                        prev_boot = modes._parse_bj(snap["boot_at"])
-                        if asked["at"].astimezone(SERVER_TZ) < prev_boot - timedelta(seconds=60):
-                            asked = None
-                    except ValueError:
-                        pass
-    else:
-        t_boot = boot_tick
+            asked = procwatch.shutdown_requested(xmls[idx0 + 1:(boots[1][0] if len(boots) > 1 else len(xmls))])
+        elif t_boot is not None:
+            asked = procwatch.shutdown_requested([x for x in xmls if (_xml_event_info(x)[1] or t_boot) < t_boot])
+            if asked and asked.get("at") is not None and snap.get("boot_at"):
+                try:
+                    if asked["at"].astimezone(SERVER_TZ) < modes._parse_bj(snap["boot_at"]) - timedelta(seconds=60):
+                        asked = None
+                except ValueError:
+                    pass
 
     if t_boot is None or not (created_dt < t_boot):
         return
 
-    modes.clear_alarm_hold(
-        cfg.state_dir,
-        expected_created_at=str(snap["created_at"]),
-        expected_at=str(snap["at"]),
-        now=now,
-    )
+    modes.clear_alarm_hold(cfg.state_dir, expected_created_at=str(snap["created_at"]), expected_at=str(snap["at"]), now=now)
 
     if xmls is None:
         detail = texts.ALARM_EARLY_NO_LOG
     elif asked is None:
-        xmls_6008 = shutdown.shutdown_event_xml(7 * 86400, (6008,))
-        t_cut = _parse_6008_cut_time(xmls_6008, t_boot)
+        t_cut = None
+        ns = "{http://schemas.microsoft.com/win/2004/08/events/event}"
+        for xml in shutdown.shutdown_event_xml(7 * 86400, (6008,)) or ():
+            eid, created = _xml_event_info(xml)
+            if eid != "6008" or created is None or abs((created - t_boot).total_seconds()) > 600:
+                continue
+            try:
+                data = [(d.text or "").replace("\u200e", "").replace("\u200f", "").strip()
+                        for d in ET.fromstring(xml).iter(f"{ns}Data")]
+                if len(data) >= 2 and (m_t := re.fullmatch(r"(\d{1,2}):(\d{1,2}):(\d{1,2})", data[0])) and (m_d := re.fullmatch(r"(\d{4})[/-](\d{1,2})[/-](\d{1,2})", data[1])):
+                    t_cut = datetime(*map(int, (*m_d.groups(), *m_t.groups())), tzinfo=SERVER_TZ)
+                    break
+            except (ET.ParseError, ValueError):
+                continue
         if t_cut is not None and t_cut >= end_dt:
             log.info("上次异常断电发生在留机锁到期后（断电 %s，到期 %s）",
                      t_cut.strftime("%Y-%m-%d %H:%M:%S"), snap["until"])
@@ -568,23 +503,14 @@ def audit_boot_alarm_hold(cfg, notifier, log) -> None:
         detail = "系统日志里有上次关机记录，但读不出具体时刻，无法确认发起时刻。"
     else:
         asked_at = asked["at"].astimezone(SERVER_TZ)
-        if not (asked_at < t_boot and asked_at < end_dt):
+        if not (asked_at < t_boot and asked_at < end_dt) or procwatch.farm_poweroff_planned(asked):
             return
-        if procwatch.farm_poweroff_planned(asked):
-            return
-        parts = [p for p in (
-            f"关机时刻：{asked.get('clock')}" if asked.get("clock") else "",
-            f"发起账号：{asked.get('user')}" if asked.get("user") else "",
-            f"发起程序：{asked.get('process')}" if asked.get("process") else "",
-            f"说明：{asked.get('comment')}" if asked.get("comment") else "",
-        ) if p]
+        parts = [f"{lbl}：{v}" for lbl, k in (("关机时刻", "clock"), ("发起账号", "user"), ("发起程序", "process"), ("说明", "comment")) if (v := asked.get(k))]
         detail = "；".join(parts) if parts else "系统日志里有上次关机记录，但没写发起方。"
 
     body = texts.alarm_early_shutdown_body(str(snap.get("reason") or ""), str(snap.get("until") or ""), detail)
-    errs = notifier.send(texts.ALARM_EARLY_SHUTDOWN, body, alert=True)
-    if errs:
-        log.warning("上次提前关机告警没推出去",
-                    extra=errwatch.alarm(texts.ALARM_EARLY_SHUTDOWN, body))
+    if notifier.send(texts.ALARM_EARLY_SHUTDOWN, body, alert=True):
+        log.warning("上次提前关机告警没推出去", extra=errwatch.alarm(texts.ALARM_EARLY_SHUTDOWN, body))
 
 
 def _stage_flush_copies(notifier, log) -> None:
@@ -1124,39 +1050,30 @@ def _stage_reenable_maaend(cfg, notifier, log) -> None:
             log.warning("MaaEnd 设置格式迁移没做：%s", note)
     except Exception:
         log.exception("迁移 MaaEnd 设置格式出错")
-    # 补跑改过的母本同样在开机时核查改回（若补跑进程仍在跑则等它的记录出来再改回）。
-    try:
-        from ark_relay.features import makeup as _mk  # noqa: PLC0415
-        if _mk.maaend_still_running(cfg.state_dir):
-            log.info("开机：终末地补跑还在跑，母本等它的记录出来再改回")
-        else:
-            back, err = _mk.try_restore(cfg, notifier)
-            if back:
-                log.warning("开机：%s（上次关机前没改回，这次开机改回了）", back)
-            elif err:
-                log.warning("开机：补跑改过的母本没能改回（%s）", err)
-    except Exception:
-        log.exception("开机改回补跑改过的母本出错")
-    # 基质刷垫子补跑临时改过的母本同样在开机时核查改回。
-    try:
-        from ark_relay.features import essence as _es  # noqa: PLC0415
-        if _es.filler_still_running(cfg.state_dir):
-            log.info("开机：终末地基质刷垫子补跑还在跑，母本等它的记录出来再改回")
-        else:
-            back, err = _es.try_restore(cfg, notifier)
-            if back:
-                log.warning("开机：%s（上次关机前没改回，这次开机改回了）", back)
-            elif err:
-                log.warning("开机：基质刷垫子补跑改过的母本没能改回（%s）", err)
-    except Exception:
-        log.exception("开机改回基质刷垫子补跑母本出错")
+    # 补跑与基质刷垫子临时改过的母本同样在开机时核查改回（若进程仍在跑则等记录出来再改回）。
+    from ark_relay.features import essence as _es, makeup as _mk  # noqa: PLC0415
+    for label, still_fn, restore_fn in (
+        ("补跑", _mk.maaend_still_running, _mk.try_restore),
+        ("基质刷垫子补跑", _es.filler_still_running, _es.try_restore),
+    ):
+        try:
+            if still_fn(cfg.state_dir):
+                log.info("开机：终末地%s还在跑，母本等它的记录出来再改回", label)
+            else:
+                back, err = restore_fn(cfg, notifier)
+                if back:
+                    log.warning("开机：%s（上次关机前没改回，这次开机改回了）", back)
+                elif err:
+                    log.warning("开机：%s改过的母本没能改回（%s）", label, err)
+        except Exception:
+            log.exception("开机改回%s改过的母本出错", label)
 
 
 def _stage_collect_watch(cfg, notifier, log) -> None:
     """Arm the live watch on MaaEnd's log: records failed gathering routes, puts back a narrowing left by old code."""
     try:
-        from ark_relay.features import collect_watch  # noqa: PLC0415
-        collect_watch.start(cfg, notifier)
+        from ark_relay.features import maaend_watchdog  # noqa: PLC0415
+        maaend_watchdog.start(cfg, notifier)
     except Exception:
         log.exception("挂 MaaEnd 日志监听出错，采集路线失败记不下来")
 
@@ -1164,8 +1081,8 @@ def _stage_collect_watch(cfg, notifier, log) -> None:
 def _stage_display_wake(cfg, notifier, log) -> None:
     """Arm the watch on AUTO-MAS's log that wakes the display while Endfield's launcher starts."""
     try:
-        from ark_relay.features import display_wake  # noqa: PLC0415
-        display_wake.start(cfg)
+        from ark_relay.core import desktop  # noqa: PLC0415
+        desktop.start(cfg)
     except Exception:
         log.exception("挂调度程序日志监听出错，终末地开游戏时不会叫醒屏幕")
 
@@ -1257,23 +1174,15 @@ def _stage_annihilation(engine, notifier, log) -> None:
                 # said in the message too, not left out of it (2026-12-01 「信息严重缺失」)
                 lines.append(f"{'明日方舟' if name == '剿灭' else '鸣潮'} · {name}：这周的状态没读出来")
         notifier.send(texts.NEW_WEEK, "\n".join(lines))
-    _annihilation_switch_off(engine, notifier, log)
-
-
-def _annihilation_switch_off(engine, notifier, log) -> None:
-    """Alarm when MAA's annihilation switch is "Close" and this game-week is not done."""
-    gate = getattr(engine, "_annihilation", None)
-    if gate is None:
-        return
-    try:
-        line = gate.switch_off_line()
-    except Exception:
-        log.exception("剿灭开关读不出来")
-        return
-    if not line:
-        return
-    from ark_relay.features import errwatch  # noqa: PLC0415
-    errs = notifier.send(texts.ANNIHILATION_OFF, line, alert=True)
-    log.warning("剿灭：%s", line, extra=errwatch.group_pushed(texts.ANNIHILATION_OFF, errs, notifier))
+    if (gate := getattr(engine, "_annihilation", None)) is not None:
+        try:
+            line = gate.switch_off_line()
+        except Exception:
+            log.exception("剿灭开关读不出来")
+        else:
+            if line:
+                from ark_relay.features import errwatch  # noqa: PLC0415
+                errs = notifier.send(texts.ANNIHILATION_OFF, line, alert=True)
+                log.warning("剿灭：%s", line, extra=errwatch.group_pushed(texts.ANNIHILATION_OFF, errs, notifier))
 
 

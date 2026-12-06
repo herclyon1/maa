@@ -205,20 +205,14 @@ class _DayRoll:
             wait_s = min(wait_s, self.RETRY_S)
         return wait_s
 
-    def _backfill_logs(self, now: datetime) -> None:
-        """The first round after the relay starts and the first one of each new day: past
-        days' logs COS lacks go up on a thread of their own (error_evidence.backfill_step)."""
-        if not getattr(self.cfg, "state_dir", None):
-            return
-        try:
-            from ark_relay.features import evidence as error_evidence  # noqa: PLC0415
-            error_evidence.backfill_step(self.cfg, now)
-        except Exception:
-            self.log.exception("补传前几天日志这一步没起来，下次醒来再试")
-
     def check(self, now: datetime | None = None) -> list[str]:
         now = now or datetime.now(tz=SERVER_TZ)
-        self._backfill_logs(now)
+        if getattr(self.cfg, "state_dir", None):
+            try:
+                from ark_relay.features import evidence as error_evidence  # noqa: PLC0415
+                error_evidence.backfill_step(self.cfg, now)
+            except Exception:
+                self.log.exception("补传前几天日志这一步没起来，下次醒来再试")
         if now.date() != self.day:
             self.day, self.pending = now.date(), True
         if not self.pending or not getattr(self.cfg, "state_dir", None):
@@ -279,23 +273,51 @@ The loop's timeout stays, because some of what tick() does is genuinely
 
     def maybe_rebuild(self) -> None:
         """Rebuild with backoff once the watch has dropped. After a successful rebuild, run records are processed the moment they land again."""
-        if self.handle is not None or not self.cfg.history_dir:
-            return
-        if time.monotonic() < self.retry_at:
+        if self.handle is not None or not self.cfg.history_dir or time.monotonic() < self.retry_at:
             return
         try:
             self.handle = win32file.FindFirstChangeNotification(
                 str(self.cfg.history_dir), True,
-                win32con.FILE_NOTIFY_CHANGE_FILE_NAME
-                | win32con.FILE_NOTIFY_CHANGE_LAST_WRITE)
+                win32con.FILE_NOTIFY_CHANGE_FILE_NAME | win32con.FILE_NOTIFY_CHANGE_LAST_WRITE)
             self.retry_delay = 5.0
         except Exception as exc:  # noqa: BLE001 - a failed rebuild just waits longer
             self.handle = None
             self.retry_delay = min(self.retry_delay * 2, 60.0)
             self._lost(exc)
-            self._still_lost()
+            # 目录变更通知重建失败：首次失败立即记 WARNING 报群，后续退避重试降为 INFO 防刷屏，
+            # 持续满 OUTAGE_ALARM_SECONDS 仍未恢复时再补发一次专项 WATCH_LOST 群告警。
+            down = time.monotonic() - (self.lost_since or time.monotonic())
+            if self.lost_told:
+                self.log.info("目录变更通知重建失败，%.0f 秒后再试（已经断了 %s）",
+                              self.retry_delay, wmi_diag._span(down))
+            elif down >= procwatch.OUTAGE_ALARM_SECONDS:
+                self.lost_told = True
+                self.log.info("目录变更通知断了 %s 还没重建（%s），报到群里", wmi_diag._span(down), self.lost_why)
+                self.notifier.send(texts.WATCH_LOST, "脚本跑完的结果暂时要等到下一次定时检查才处理（最长一小时），不再是一跑完就处理。中继会自己反复尝试恢复；这条已交给我们这边，一直没恢复就由我们这边去修。", alert=True)
+            elif not self._loss_warned:
+                from ark_relay.features import errwatch  # noqa: PLC0415
+                self._loss_warned = True
+                self.log.warning("目录变更通知重建失败（%s），%.0f 秒后再试；%d 分钟还没重建将补发专项告警",
+                                 self.lost_why, self.retry_delay, procwatch.OUTAGE_ALARM_SECONDS // 60,
+                                 extra=errwatch.no_hold())
+            else:
+                self.log.info("目录变更通知重建失败（%s），%.0f 秒后再试（已断 %s）",
+                              self.lost_why, self.retry_delay, wmi_diag._span(down))
         else:
-            self._rebuilt()
+            since, self.lost_since = self.lost_since, None
+            told, self.lost_told = self.lost_told, False
+            self._loss_warned = False
+            if since is None:
+                self.log.info("目录变更通知已重建，恢复「记录一落盘立即处理」")
+            else:
+                # 已报过群的重建恢复属事后闭环，改记 info（不重复刷群、不进日报）；
+                # 断开期间未报过群的异常断连必须保持 warning 直推企微群，避免真错被自愈隐藏。
+                span = wmi_diag._span(time.monotonic() - since)
+                if told:
+                    self.log.info("目录变更通知断过 %s，已经自己重建，跑完的结果又能马上处理了（期间报过群）\n原因：%s", span, self.lost_why)
+                else:
+                    from ark_relay.features import errwatch  # noqa: PLC0415
+                    self.log.warning("目录变更通知断过 %s，已经自己重建，跑完的结果又能马上处理了\n原因：%s", span, self.lost_why, extra=errwatch.no_hold())
         self.retry_at = time.monotonic() + self.retry_delay
 
     def cap_wait(self, wait_s: float) -> float:
@@ -313,46 +335,6 @@ The loop's timeout stays, because some of what tick() does is genuinely
         if self.lost_since is None:
             self.lost_since = time.monotonic()
             self.lost_why = f"{type(exc).__name__}: {exc}"
-
-    def _rebuilt(self) -> None:
-        """Armed again: a loss the relay got over by itself goes to the daily report only."""
-        since, self.lost_since = self.lost_since, None
-        told, self.lost_told = self.lost_told, False
-        self._loss_warned = False
-        if since is None:
-            self.log.info("目录变更通知已重建，恢复「记录一落盘立即处理」")
-            return
-        # 已报过群的重建恢复属事后闭环，改记 info（不重复刷群、不进日报）；
-        # 断开期间未报过群的异常断连必须保持 warning 直推企微群，避免真错被自愈隐藏。
-        if told:
-            self.log.info("目录变更通知断过 %s，已经自己重建，跑完的结果又能马上处理了（期间报过群）\n原因：%s",
-                          wmi_diag._span(time.monotonic() - since), self.lost_why)
-        else:
-            from ark_relay.features import errwatch  # noqa: PLC0415
-            self.log.warning("目录变更通知断过 %s，已经自己重建，跑完的结果又能马上处理了\n原因：%s",
-                             wmi_diag._span(time.monotonic() - since), self.lost_why,
-                             extra=errwatch.no_hold())
-
-    def _still_lost(self) -> None:
-        """目录变更通知重建失败：首次失败立即记 WARNING 报群，后续退避重试降为 INFO 防刷屏，
-        持续满 OUTAGE_ALARM_SECONDS 仍未恢复时再补发一次专项 WATCH_LOST 群告警。"""
-        down = time.monotonic() - (self.lost_since or time.monotonic())
-        if self.lost_told:
-            self.log.info("目录变更通知重建失败，%.0f 秒后再试（已经断了 %s）",
-                             self.retry_delay, wmi_diag._span(down))
-        elif down >= procwatch.OUTAGE_ALARM_SECONDS:
-            self.lost_told = True
-            self.log.info("目录变更通知断了 %s 还没重建（%s），报到群里", wmi_diag._span(down), self.lost_why)
-            self.notifier.send(texts.WATCH_LOST, "脚本跑完的结果暂时要等到下一次定时检查才处理（最长一小时），不再是一跑完就处理。中继会自己反复尝试恢复；这条已交给我们这边，一直没恢复就由我们这边去修。", alert=True)
-        elif not self._loss_warned:
-            from ark_relay.features import errwatch  # noqa: PLC0415
-            self._loss_warned = True
-            self.log.warning("目录变更通知重建失败（%s），%.0f 秒后再试；%d 分钟还没重建将补发专项告警",
-                             self.lost_why, self.retry_delay, procwatch.OUTAGE_ALARM_SECONDS // 60,
-                             extra=errwatch.no_hold())
-        else:
-            self.log.info("目录变更通知重建失败（%s），%.0f 秒后再试（已断 %s）",
-                          self.lost_why, self.retry_delay, wmi_diag._span(down))
 
     def stopping(self) -> None:
         """The service is stopping with the watch still lost and not yet pushed: not recovered, a WARNING."""
@@ -628,42 +610,8 @@ Two of the four things that can wake the loop live here: the backend dying,
             wait_s = min(wait_s, procwatch.AUTOMAS_CHECK_SECONDS)
         return wait_s
 
-    def _adopted(self) -> None:
-        gone, self.gone = self.gone, None
-        if gone is not None:
-            # 区分事后闭环（已报过群或更新安装程序引起的正常重启）与未报过群的意外退出：
-            # 事后闭环改记 info（不重复刷群、不进日报），未报过群的意外退出直推企微群。
-            from ark_relay.features import errwatch  # noqa: PLC0415
-            down = wmi_diag._span(time.monotonic() - gone["at"])
-            if self.revive_failures:
-                if gone["decided"]:
-                    self.log.info("AUTO-MAS 后台意外退出过（%s 退出，退出码 %s），中继已重新打开（断了 %s，"
-                                  "第 %d 次打开后起来的，期间已报群）\n%s", gone["clock"], gone["said"], down,
-                                  self.revive_failures, gone["how"])
-                else:
-                    self.log.warning("AUTO-MAS 后台意外退出过（%s 退出，退出码 %s），中继已重新打开（断了 %s，"
-                                     "第 %d 次打开后起来的）\n%s", gone["clock"], gone["said"], down,
-                                     self.revive_failures, gone["how"], extra=errwatch.no_hold())
-            else:
-                if gone["installer"] or gone["decided"]:
-                    self.log.info("AUTO-MAS 后台%s退出过（%s 退出，退出码 %s），现在又在运行了（断了 %s，"
-                                  "不是中继打开的）\n%s", "" if gone["installer"] else "意外", gone["clock"],
-                                  gone["said"], down, gone["how"])
-                else:
-                    self.log.warning("AUTO-MAS 后台意外退出过（%s 退出，退出码 %s），现在又在运行了（断了 %s，"
-                                     "不是中继打开的）\n%s", gone["clock"], gone["said"], down, gone["how"],
-                                     extra=errwatch.no_hold())
-        self.shell_only_since = None
-        self.shell_grace_noted = False
-        self.revive_deadline = None
-        self.revive_wait = float(REVIVE_FIRST_WAIT)
-        self.revive_failures = 0
-        self.revive_alerted = False
-        self.unattached_noted = False
-        self.hold_said = None
-
     def _confirm(self) -> None:
-        """A backend handle is held: its revival state is reset (_adopted) only once its
+        """A backend handle is held: its revival state is reset only once its
         API answers. Until then the loop asks every API_RECHECK_SECONDS (check), and a
         backend still silent API_GRACE_SECONDS after its process appeared is pushed once."""
         if _api_up():
@@ -671,7 +619,24 @@ Two of the four things that can wake the loop live here: the backend dying,
                 self.log.info("AUTO-MAS 后台接口响应了（进程起来后 %s）",
                               wmi_diag._span(time.monotonic() - self.api_since))
             self.api_since, self.api_warned = None, False
-            self._adopted()
+            gone, self.gone = self.gone, None
+            if gone is not None:
+                # 区分事后闭环（已报过群或更新安装程序引起的正常重启）与未报过群的意外退出：
+                # 事后闭环改记 info（不重复刷群、不进日报），未报过群的意外退出直推企微群。
+                from ark_relay.features import errwatch  # noqa: PLC0415
+                down = wmi_diag._span(time.monotonic() - gone["at"])
+                revived = bool(self.revive_failures)
+                tail = (f"中继已重新打开（断了 {down}，第 {self.revive_failures} 次打开后起来的{'，期间已报群' if gone['decided'] else ''}）"
+                        if revived else f"现在又在运行了（断了 {down}，不是中继打开的）")
+                tag = "" if (not revived and gone["installer"]) else "意外"
+                msg = "AUTO-MAS 后台%s退出过（%s 退出，退出码 %s），%s\n%s"
+                if gone["decided"] or (not revived and gone["installer"]):
+                    self.log.info(msg, tag, gone["clock"], gone["said"], tail, gone["how"])
+                else:
+                    self.log.warning(msg, tag, gone["clock"], gone["said"], tail, gone["how"], extra=errwatch.no_hold())
+            self.shell_only_since = self.revive_deadline = self.hold_said = None
+            self.shell_grace_noted = self.revive_alerted = self.unattached_noted = False
+            self.revive_wait, self.revive_failures = float(REVIVE_FIRST_WAIT), 0
             return
         if self.api_since is None:
             self.api_since = time.monotonic()
@@ -870,34 +835,22 @@ Two of the four things that can wake the loop live here: the backend dying,
         pending = self.gone is not None and not self.gone["decided"]
         installer_exit = pending and bool(self.gone.get("installer"))
         use_info = installer_exit or (after_exit and pending)
-        say = self.log.info if use_info else (lambda *a, **kw: self.log.warning(*a, extra=errwatch.no_hold(), **kw))
+        warn = lambda *a, **kw: self.log.warning(*a, extra=errwatch.no_hold(), **kw)  # noqa: E731
+        say = self.log.info if use_info else warn
         holding = ""     # why the relay does not revive it on this check, in words
-
-        def say_hold(reason: str, *args) -> None:
-            # The same hold at every REVIVE_FIRST_WAIT check went to the group
-            # through errwatch every 3 minutes (40 WARNINGs in 2 hours, review
-            # of bd80586d): said by `say` the first time, at INFO while it lasts.
-            (say if self.hold_said != reason else self.log.info)(*args)
-            self.hold_said = reason
         # Two gates before the force-kill, because reviving is not
         # free: it kills a window somebody may be looking at.
         installer = _installer_running()
-        if installer is None:
-            # Unknown is not "no installer": killing a window mid-install is the
-            # worse mistake (test_verify.py), so hands off - but said as
-            # what it is. Same level rule as every step here (say); a hold that
-            # outlasts REVIVE_ALERT_AFTER checks reaches the group below with
-            # this `holding` as the reason.
-            say_hold("unreadable", "AUTO-MAS 后端不在，但读不到正在运行的程序列表，"
-                     "判断不了有没有安装程序开着——这次不动它，下次再查")
-            self.shell_only_since = None
-            self.shell_grace_noted = False
-            holding = "读不到正在运行的程序列表，判断不了有没有安装程序开着，中继不去动它"
-        elif installer:
-            say_hold("installer", "AUTO-MAS 后端不在，但安装程序正在运行——不动它")
-            self.shell_only_since = None
-            self.shell_grace_noted = False
-            holding = "安装或卸载程序还开着，中继不去动它"
+        if installer is None or installer:
+            # Unknown is not "no installer": killing a window mid-install is the worse mistake
+            # (test_verify.py), so hands off. Same hold is said by `say` once, at INFO while it lasts.
+            reason = "unreadable" if installer is None else "installer"
+            (say if self.hold_said != reason else self.log.info)(
+                "AUTO-MAS 后端不在，但读不到正在运行的程序列表，判断不了有没有安装程序开着——这次不动它，下次再查"
+                if installer is None else "AUTO-MAS 后端不在，但安装程序正在运行——不动它")
+            self.hold_said, self.shell_only_since, self.shell_grace_noted = reason, None, False
+            holding = ("读不到正在运行的程序列表，判断不了有没有安装程序开着，中继不去动它"
+                       if installer is None else "安装或卸载程序还开着，中继不去动它")
         elif _automas_shell_running():
             # Shell up, backend down: it may be doing first-run setup or a
             # self-update, so give it a grace period first.
@@ -907,13 +860,11 @@ Two of the four things that can wake the loop live here: the backend dying,
             if waited < SHELL_GRACE_SECONDS:
                 if not self.shell_grace_noted:
                     self.shell_grace_noted = True
-                    say(
-                        "AUTO-MAS 窗口在、后端不在，先等 %d 分钟再动"
-                        "（AUTO-MAS 首次配置或自己更新时会这样）",
+                    say("AUTO-MAS 窗口在、后端不在，先等 %d 分钟再动（AUTO-MAS 首次配置或自己更新时会这样）",
                         SHELL_GRACE_SECONDS // 60)
                 holding = f"窗口开着、后台不在，中继等满 {SHELL_GRACE_SECONDS // 60} 分钟再关掉它重新打开"
             else:
-                (self.log.info if installer_exit else (lambda *a, **kw: self.log.warning(*a, extra=errwatch.no_hold(), **kw)))(
+                (self.log.info if installer_exit else warn)(
                     "AUTO-MAS 窗口开着、后台已经 %d 分钟没在运行，中继正在关掉它重新打开（第 %d 次）",
                     int(waited // 60), self.revive_failures + 1)
                 self.hold_said = None

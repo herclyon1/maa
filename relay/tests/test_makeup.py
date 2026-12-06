@@ -433,7 +433,7 @@ def _part_collect_watch():
     """collect_watch live maafw tailing, no master narrowing, #187/#209 agreement/logout + .log.gz, and kqueue thread."""
     from ark_relay.core import watch as _watch
     from ark_relay.core.config import SERVER_TZ, RunRecord
-    from ark_relay.features import collect_retry as _cr, collect_watch, makeup as _mk
+    from ark_relay.features import collect_retry as _cr, maaend_watchdog as collect_watch, makeup as _mk
 
     with _cap(_watch.log) as drops:
         LINES = (_fx("collect-watch-2026-09-14") / "maafw-attempt3.log").read_text(encoding="utf-8").splitlines()
@@ -471,7 +471,7 @@ def _part_collect_watch():
             _, fb, _, wb = setup(); lpb = wb.log_path(); lpb.write_text("\n".join(bf) + "\n", encoding="utf-8"); wb.poll()
             lpb.open("a", encoding="utf-8").write(tail); lpb.rename(lpb.parent / "maafw.bak.2026.09.14-11.20.24.685.log"); lpb.write_text("x\n", encoding="utf-8"); wb.poll(); baks.append((wb.failed, lists(fb)))
         cfgt, _, n_t, _ = setup(); lpt = Path(cfgt.maaend_dir) / "debug" / "maafw.log"; lpt.write_text("\n".join(bf) + "\n", encoding="utf-8")
-        with _cap(collect_watch.log, Lines, logging.INFO) as ic, _swap(collect_watch, COALESCE_SECONDS=0.05):
+        with _cap(collect_watch.cw_log, Lines, logging.INFO) as ic, _swap(collect_watch, COALESCE_SECONDS=0.05):
             st_ok = collect_watch.start(cfgt, n_t)
             lpt.open("a", encoding="utf-8").write("\n".join(fl) + "\n" + sl.replace("Tasker.Task.Starting", "Tasker.Task.Failed").replace("10:53:13", "11:21:43") + "\n")
             (lpt.parent / "mxu-agent-0-1.log").write_text("x", encoding="utf-8"); dl = time.monotonic() + 8

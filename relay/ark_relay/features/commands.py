@@ -111,15 +111,11 @@ _CFG_OVERRIDE = threading.local()
 
 def _state_dir() -> Path:
     """The relay's state dir, as _skip_today / _weekly_boss read it."""
-    if v := getattr(_CFG_OVERRIDE, "state_dir", None):
-        return Path(v)
-    return Path(os.environ.get("ARK_STATE_DIR", "./ark-state"))
+    return Path(v) if (v := getattr(_CFG_OVERRIDE, "state_dir", None)) else Path(os.environ.get("ARK_STATE_DIR", "./ark-state"))
 
 
 def _automas_dir() -> "str | None":
-    if v := getattr(_CFG_OVERRIDE, "automas_dir", None):
-        return str(v)
-    return os.environ.get("ARK_AUTOMAS_DIR")
+    return str(v) if (v := getattr(_CFG_OVERRIDE, "automas_dir", None)) else os.environ.get("ARK_AUTOMAS_DIR")
 
 
 def _cfg():
@@ -129,13 +125,6 @@ def _cfg():
         return cfg
     from ark_relay.core.config import Config  # noqa: PLC0415
     return Config()
-
-
-def _script_config() -> Path:
-    root = _automas_dir()
-    if not root:
-        raise RuntimeError("ARK_AUTOMAS_DIR 未设置")
-    return Path(root) / "config" / masuser.SCRIPTS
 
 
 # ---------- gate ③ : safe write ----------
@@ -212,23 +201,12 @@ def _native_path(raw: str, kind: str, path: str, *, user: bool) -> tuple:
     return keys + tuple(path.split("."))
 
 
-def _file_write(kind: str, path: str, value: Any, *, user: bool) -> tuple[bool, str]:
-    """`path` of the `kind` script (its user when `user`) set to `value` in scripts.yaml: only
-    that one value's characters change (mastercfg.set_scalar), checked by _safe_rewrite."""
-    def mutate(raw: str) -> str:
-        return masuser.set_scalar(raw, _native_path(raw, kind, path, user=user), value)
-
-    return _safe_rewrite(_script_config(), mutate, expect_changed=1)
-
-
 # ---------- the actions ----------
 
 # The stage items of an MAA user that AUTO-MAS hands to MAA's Fight task: Stage.*, and the
 # phone's Info.* names for them (masuser.resolve writes those to Stage.*): both are gated.
-_STAGE_PATHS = (
-    "Info.Stage", "Info.Stage_1", "Info.Stage_2", "Info.Stage_3",
-    "Stage.Stage", "Stage.Stage_1", "Stage.Stage_2", "Stage.Stage_3",
-)
+_STAGE_PATHS = ("Info.Stage", "Info.Stage_1", "Info.Stage_2", "Info.Stage_3",
+                "Stage.Stage", "Stage.Stage_1", "Stage.Stage_2", "Stage.Stage_3")
 
 
 def _stage_refusal(stage: str) -> str:
@@ -262,24 +240,12 @@ def _stage_refusal(stage: str) -> str:
     return ""
 
 
-def _is_maa(script: str) -> bool:
-    """Is `script` (an AUTO-MAS display name) the MAA script?"""
-    automas = _automas_dir()
-    if automas:
-        from ark_relay.core import plan  # noqa: PLC0415
-        for s in plan._scripts(Path(automas) / "config").values():
-            if str(s.get("name") or "").lower() == script.lower():
-                return s.get("kind") == "MAA"
-    return script.lower() == "maa"
-
-
 def _set_stage(value: str) -> tuple[bool, str]:
     stage = str(value).strip().upper()
     if not _STAGE_RE.match(stage):
         return False, f"关卡格式不合法: {value!r}（应形如 TO-5 / CE-6 / 1-7）"
     if why := _stage_refusal(stage):
         return False, why
-
     return _backend_or_file("MAA", "Stage.Stage", stage, user=True)
 
 
@@ -292,22 +258,23 @@ def _backend_or_file(kind: str, path: str, value: Any, *, user: bool) -> tuple[b
     if why:
         return False, why
     if scripts is not None:
-        if user:
-            return _user_item_report(kind, path, value)
-        return _script_item_via_api(scripts, kind, path, value)
-    return _file_write(kind, path, value, user=user)
+        return _user_item_report(kind, path, value) if user else _script_item_via_api(scripts, kind, path, value)
+    if not (root := _automas_dir()):
+        raise RuntimeError("ARK_AUTOMAS_DIR 未设置")
+    return _safe_rewrite(Path(root) / "config" / masuser.SCRIPTS,
+                         lambda raw: masuser.set_scalar(raw, _native_path(raw, kind, path, user=user), value),
+                         expect_changed=1)
 
 
 def _set_medicine(value: Any) -> tuple[bool, str]:
-    if isinstance(value, (bool, float)):
-        return False, f"理智药数量不是整数: {value!r}"
     try:
+        if isinstance(value, (bool, float)):
+            raise TypeError
         n = int(value)
     except (TypeError, ValueError):
         return False, f"理智药数量不是整数: {value!r}"
     if not 0 <= n <= 999:
         return False, f"理智药数量超出范围 0–999: {n}"
-
     return _backend_or_file("MAA", "Stage.MedicineNumb", n, user=True)
 
 
@@ -320,15 +287,14 @@ def _set_wait_time(value: Any) -> tuple[bool, str]:
     early handle and dies within seconds (docs/PITFALLS.md). Waiting past the
     recreation window avoids it.
     """
-    if isinstance(value, (bool, float)):
-        return False, f"等待秒数不是整数: {value!r}"
     try:
+        if isinstance(value, (bool, float)):
+            raise TypeError
         n = int(value)
     except (TypeError, ValueError):
         return False, f"等待秒数不是整数: {value!r}"
     if not 60 <= n <= 600:
         return False, f"等待秒数超出范围 60–600: {n}（AUTO-MAS 最小值就是 60，写小了会被它改回去）"
-
     # WaitTime is a script-level key (MaaEnd's top-level keys are Game/Info/Run),
     # so it goes through /api/scripts/update rather than the per-user endpoint
     # _set_config uses.
@@ -337,18 +303,16 @@ def _set_wait_time(value: Any) -> tuple[bool, str]:
 
 def _script_named(scripts: dict, script: str) -> "str | None":
     """The id of the script named `script` (case ignored) in `/api/scripts/get` data, else None."""
-    return next((sid for sid, sc in scripts.items()
-                 if str((sc.get("Info") or {}).get("Name") or "").lower() == script.lower()), None)
+    return next((sid for sid, sc in scripts.items() if isinstance(sc, dict)
+                 and str((sc.get("Info") or {}).get("Name") or "").lower() == script.lower()), None)
 
 
 def _find_user(script: str) -> "tuple[str, str, dict]":
     """Find (scriptId, userId, current user config) by script name."""
     sid = _script_id(script)
-    users = _mas("/api/scripts/user/get", {"scriptId": sid}).get("data") or {}
-    if (got := masuser.pick(users)) is None:
+    if (got := masuser.pick(_mas("/api/scripts/user/get", {"scriptId": sid}).get("data") or {})) is None:
         raise KeyError(f"脚本「{script}」下面没有用户")
-    uid, user = got
-    return sid, uid, user
+    return sid, got[0], got[1]
 
 
 def _backend_scripts() -> "tuple[dict | None, str]":
@@ -374,17 +338,27 @@ def _backend_scripts() -> "tuple[dict | None, str]":
                       "它开着时改文件，会被它用自己记着的那份盖回去")
 
 
-def _refused(resp: Any) -> str:
-    """The backend's own complaint about an update, or '' when it accepted it.
-
-    AUTO-MAS v5.6.0 answers a failed update with HTTP 200 and `code: 500` in
-    the body (app/api/scripts.py:288-306); while the script is running the
-    message says 「正在运行, 无法更新配置项」 (app/core/config.py:1056). Only
-    the read-back would catch it otherwise, and its text would hide why.
-    """
+def _api_write_verify(target: dict, script: str, path: str, value: Any,
+                      update_ep: str, update_body: dict, read_back: Callable[[], dict],
+                      mismatch_fmt: Callable[[Any], str]) -> "tuple[str, Any, Any]":
+    """Read before, update via AUTO-MAS API (checking HTTP-200 failure `code`), read back & verify."""
+    try:
+        before = _dig(target, path)
+    except KeyError:
+        return f"「{script}」里没有 {path} 这一项，已拒绝（设置里本来没有它，中继不会自己新建）", None, None
+    if before == value:
+        return "", before, before
+    try:
+        resp = _mas(update_ep, update_body)
+    except Exception as exc:  # noqa: BLE001
+        return f"写入失败: {exc}", before, None
     if isinstance(resp, dict) and "code" in resp and resp.get("code") != 200:
-        return str(resp.get("message") or f"返回码 {resp.get('code')}")
-    return ""
+        return f"调度程序没有接受这次修改：{resp.get('message') or ('返回码 ' + str(resp.get('code')))}", before, None
+    try:
+        now = _dig(read_back(), path)
+    except Exception as exc:  # noqa: BLE001
+        return f"写进去了，但读出来核对时失败，没法确认: {exc}", before, None
+    return (mismatch_fmt(now), before, now) if now != value else ("", before, now)
 
 
 def _user_item_via_api(script: str, path: str, value: Any) -> "tuple[str, Any, Any]":
@@ -400,29 +374,12 @@ def _user_item_via_api(script: str, path: str, value: Any) -> "tuple[str, Any, A
     # The phone names the stage items Info.Stage / MedicineNumb / Annihilation ...; AUTO-MAS
     # keeps them under Stage or Task (masuser.MOVED) and refuses the Info path.
     path = masuser.resolve(user, path)
-    try:
-        before = _dig(user, path)
-    except KeyError:
-        return (f"「{script}」里没有 {path} 这一项，已拒绝"
-                "（设置里本来没有它，中继不会自己新建）"), None, None
-    if before == value:
-        return "", before, before
-    try:
-        resp = _mas("/api/scripts/user/update",
-                    {"scriptId": sid, "userId": uid, "data": _nest(path, value)})
-    except Exception as exc:  # noqa: BLE001
-        return f"写入失败: {exc}", before, None
-    if why := _refused(resp):
-        return f"调度程序没有接受这次修改：{why}", before, None
-    try:
-        users = _mas("/api/scripts/user/get", {"scriptId": sid})["data"]
-        now = _dig(users[uid], path)
-    except Exception as exc:  # noqa: BLE001
-        return f"写进去了，但读出来核对时失败，没法确认: {exc}", before, None
-    if now != value:
-        return (f"写了但没生效：{script} 的 {path} 现在是 {now!r}，"
-                f"不是 {value!r}"), before, now
-    return "", before, now
+    return _api_write_verify(
+        user, script, path, value, "/api/scripts/user/update",
+        {"scriptId": sid, "userId": uid, "data": _nest(path, value)},
+        lambda: _mas("/api/scripts/user/get", {"scriptId": sid})["data"][uid],
+        lambda now: f"写了但没生效：{script} 的 {path} 现在是 {now!r}，不是 {value!r}",
+    )
 
 
 def _user_item_report(script: str, path: str, value: Any) -> tuple[bool, str]:
@@ -430,9 +387,7 @@ def _user_item_report(script: str, path: str, value: Any) -> tuple[bool, str]:
     failed, before, now = _user_item_via_api(script, path, value)
     if failed:
         return False, failed
-    if before == value:
-        return True, "已经是这个状态，无需改动"
-    return True, _humanize("/" + path.replace(".", "/"), before, now) + "（调度程序已确认）"
+    return (True, "已经是这个状态，无需改动") if before == value else (True, _humanize("/" + path.replace(".", "/"), before, now) + "（调度程序已确认）")
 
 
 def _script_item_via_api(reply: Any, script: str, path: str,
@@ -447,30 +402,18 @@ def _script_item_via_api(reply: Any, script: str, path: str,
     scripts = reply.get("data") if isinstance(reply, dict) else None
     if not isinstance(scripts, dict):
         return False, "调度程序给的脚本列表读不懂，没有改"
-    sid = next((k for k, sc in scripts.items() if isinstance(sc, dict)
-                and str((sc.get("Info") or {}).get("Name") or "").lower() == script.lower()),
-               None)
-    if sid is None:
+    if (sid := _script_named(scripts, script)) is None:
         return False, f"没有叫「{script}」的脚本"
-    try:
-        before = _dig(scripts[sid], path)
-    except KeyError:
-        return False, (f"「{script}」里没有 {path} 这一项，已拒绝"
-                       "（设置里本来没有它，中继不会自己新建）")
+    failed, before, now = _api_write_verify(
+        scripts[sid], script, path, value, "/api/scripts/update",
+        {"scriptId": sid, "data": _nest(path, value)},
+        lambda: _mas("/api/scripts/get")["data"][sid],
+        lambda n: f"写了但没生效：现在是 {n}",
+    )
+    if failed:
+        return False, failed
     if before == value:
         return True, "已经是这个状态，无需改动"
-    try:
-        resp = _mas("/api/scripts/update", {"scriptId": sid, "data": _nest(path, value)})
-    except Exception as exc:  # noqa: BLE001
-        return False, f"写入失败: {exc}"
-    if why := _refused(resp):
-        return False, f"调度程序没有接受这次修改：{why}"
-    try:
-        now = _dig(_mas("/api/scripts/get")["data"][sid], path)
-    except Exception as exc:  # noqa: BLE001
-        return False, f"写进去了，但读出来核对时失败，没法确认: {exc}"
-    if now != value:
-        return False, f"写了但没生效：现在是 {now}"
     log.info("%s %s=%r via backend, read back", script, path, now)
     return True, _humanize("/" + path.replace(".", "/"), before, now) + "（调度程序已确认）"
 
@@ -489,30 +432,35 @@ Three things are mandatory here and none may be skipped:
     set_medicine), which also refuses when the update reply carries a failure
     `code` in its body.
     """
-    script = str(cmd.get("script") or "").strip()
-    path = str(cmd.get("path") or "").strip()
+    script, path = str(cmd.get("script") or "").strip(), str(cmd.get("path") or "").strip()
     if not script or not path:
         return False, "set_config 需要 script 和 path"
     if "value" not in cmd:
         return False, "set_config 需要 value"
     value = cmd["value"]
+    is_maa = script.lower() == "maa"
+    if automas := _automas_dir():
+        from ark_relay.core import plan  # noqa: PLC0415
+        for s in plan._scripts(Path(automas) / "config").values():
+            if str(s.get("name") or "").lower() == script.lower():
+                is_maa = s.get("kind") == "MAA"
+                break
     # Same gate as _set_stage: the phone's stage picker writes Info.Stage / Stage.Stage through here.
-    if path in _STAGE_PATHS and isinstance(value, str) and value.strip() not in ("-", "") and _is_maa(script):
+    if is_maa and path in _STAGE_PATHS and isinstance(value, str) and value.strip() not in ("-", ""):
         if why := _stage_refusal("" if value.strip() == "*" else value.strip()):
             return False, why
-    restore_day = ""
-    if _is_maa(script) and (path == "IfFight" or path.endswith(".IfFight")) and value is False:
-        restore_day = str(cmd.get("restore_after_day") or "").strip()
-        if restore_day:
-            try:
-                datetime.strptime(restore_day, "%Y-%m-%d")
-            except ValueError as exc:
-                return False, f"restore_after_day 日期格式不对（应为 YYYY-MM-DD）：{exc}"
+    is_fight = is_maa and (path == "IfFight" or path.endswith(".IfFight"))
+    restore_day = str(cmd.get("restore_after_day") or "").strip() if is_fight and value is False else ""
+    if restore_day:
+        try:
+            datetime.strptime(restore_day, "%Y-%m-%d")
+        except ValueError as exc:
+            return False, f"restore_after_day 日期格式不对（应为 YYYY-MM-DD）：{exc}"
     failed, before, now = _user_item_via_api(script, path, value)
     if failed:
         return False, failed
     note = ""
-    if _is_maa(script) and (path == "IfFight" or path.endswith(".IfFight")):
+    if is_fight:
         from ark_relay.features import modes  # noqa: PLC0415
         if value is False and restore_day:
             modes.set_maa_fight_restore_after(_state_dir(), restore_day)
@@ -532,27 +480,25 @@ def _set_master(cmd: dict) -> tuple[bool, str]:
     mastercfg module). On the phone, those two sections edit the master copy,
     not MAS.
     """
-    from ark_relay.core import mastercfg  # noqa: PLC0415
-    game = str(cmd.get("game") or "").strip()
-    path = str(cmd.get("path") or "").strip()
+    from ark_relay.core import engine as engine_mod, mastercfg  # noqa: PLC0415
+    game, path = str(cmd.get("game") or "").strip(), str(cmd.get("path") or "").strip()
     if not game or not path or "value" not in cmd:
         return False, "set_master 需要 game、path 和 value"
-    automas = _automas_dir()
-    if not automas:
+    if not (automas := _automas_dir()):
         return False, "ARK_AUTOMAS_DIR 未设置"
-    from ark_relay.core import engine as engine_mod  # noqa: PLC0415
     if engine_mod.script_config_open(automas):
         return False, "AUTO-MAS 正在「设置脚本」，现在改设置会在关窗时被覆盖，请先关掉设置脚本再改"
+    writers = {
+        "MaaEnd": lambda: mastercfg.write_maaend(automas, _cfg().maaend_dir, path, cmd["value"]),
+        "OK-WW": lambda: mastercfg.write_okww(automas, path, cmd["value"], _cfg().okww_dir),
+        "MAA": lambda: mastercfg.write_maa(automas, path, cmd["value"]),
+    }
+    if game not in writers:
+        return False, f"不认识的游戏 {game!r}"
     try:
-        if game == "MaaEnd":
-            return mastercfg.write_maaend(automas, _cfg().maaend_dir, path, cmd["value"])
-        if game == "OK-WW":
-            return mastercfg.write_okww(automas, path, cmd["value"], _cfg().okww_dir)
-        if game == "MAA":
-            return mastercfg.write_maa(automas, path, cmd["value"])
+        return writers[game]()
     except Exception as exc:  # noqa: BLE001
         return False, f"写母本失败: {type(exc).__name__}: {exc}"
-    return False, f"不认识的游戏 {game!r}"
 
 
 def mas_up() -> bool:
@@ -721,17 +667,6 @@ def _note_dispatch(what: str) -> None:
     trigger.note_dispatch(_state_dir(), what)
 
 
-def _overlay_before_start(where: str) -> None:
-    """Put a skipped OK-WW overlay in place before the relay itself starts a run
-    (okww_overlay.retry_pending; a no-op unless an install is waiting). Never stops
-    the dispatch."""
-    try:
-        from ark_relay.features import okww_overlay  # noqa: PLC0415
-        okww_overlay.retry_pending(where)
-    except Exception:      # the dispatch goes ahead regardless
-        log.exception("%s：重装 OK-WW 改动文件这一步自己出错", where)
-
-
 # AUTO-MAS's /api/dispatch/start body: TaskCreateIn {mode, tasks} (app/api/dispatch.py, extra
 # keys refused), `tasks` holding exactly one top node at index 0 (app/models/schema.py
 # TaskSelectionNode: uid, params, children; indices from 0 without gaps). A queue is that node's
@@ -758,11 +693,6 @@ def dispatch_body(*, script_id: str = "", queue_id: str = "") -> dict:
 START_SHAPE_REFUSED = "调度程序不认这次派发的写法（它回 422），它升级后改过派发的格式，中继要跟着改"
 
 
-def _start_failed(exc: Exception) -> str:
-    """Why /api/dispatch/start did not start anything, said for a 422 in words."""
-    return START_SHAPE_REFUSED if getattr(exc, "code", None) == 422 else str(exc)
-
-
 def run_script(script: str) -> tuple[bool, str]:
     """Dispatch a single script (not a whole queue) through the AUTO-MAS dispatch API.
 
@@ -783,7 +713,11 @@ def run_script(script: str) -> tuple[bool, str]:
 
 def _start_dispatch(label: str, where: str, what: str, started: str, **ids: str) -> tuple[bool, str]:
     """Start one script or queue (dispatch_body's `ids`) through the AUTO-MAS dispatch API."""
-    _overlay_before_start(where)
+    try:
+        from ark_relay.features import okww_overlay  # noqa: PLC0415
+        okww_overlay.retry_pending(where)
+    except Exception:      # the dispatch goes ahead regardless
+        log.exception("%s：重装 OK-WW 改动文件这一步自己出错", where)
     # Noted after the overlay step, which has no time limit: noted before it, a
     # slow one put the dispatch outside trigger.MATCH_AFTER_S and the relay's
     # own run was booked as hand-started.
@@ -793,10 +727,8 @@ def _start_dispatch(label: str, where: str, what: str, started: str, **ids: str)
         # app/models/task.py); a wrong mode or body shape gets a 422.
         r = _mas("/api/dispatch/start", dispatch_body(**ids))
     except Exception as exc:  # noqa: BLE001
-        return False, f"{label}没能启动: {_start_failed(exc)}"
-    if str(r.get("status")) != "success":
-        return False, f"{label}没能启动: {r.get('message')}"
-    return True, started
+        return False, f"{label}没能启动: {START_SHAPE_REFUSED if getattr(exc, 'code', None) == 422 else exc}"
+    return (True, started) if str(r.get("status")) == "success" else (False, f"{label}没能启动: {r.get('message')}")
 
 
 def _run_now(queue: str) -> tuple[bool, str]:
@@ -842,64 +774,6 @@ def _skip_today(queue: str, want_day: str = "") -> tuple[bool, str]:
     return True, f"今天（{day}）将跳过队列「{queue}」"
 
 
-def _weekly_boss(cmd: dict) -> tuple[bool, str]:
-    from ark_relay.features.weeklyboss import WeeklyBossGate  # noqa: PLC0415
-    state_dir = _state_dir()
-    gate = WeeklyBossGate(state_dir, _automas_dir())
-    before = gate.current_index()
-    ok, msg = gate.configure(index=cmd.get("index"))
-    if ok:
-        gate.enforce()
-        if gate.last_error:
-            gate.restore_index(before)
-            return False, f"周本序号没改成：OK-WW 的设置文件写不进去或读回来不对（{gate.last_error}），还是原来的第 {before or 1} 个"
-    return ok, msg
-
-
-def _echo_farm_cmd(cmd: dict) -> tuple[bool, str]:
-    """Start one echo-farm session from a phone/inbox command."""
-    # Farm one boss for its 4-cost echoes until a wall-clock time: an overworld
-    # boss, or with "weekly": true the boss-th weekly boss.
-    # The count OK-WW understands is set high; echofarm owns the clock.
-    from ark_relay.features import echofarm  # noqa: PLC0415
-    from ark_relay.core.wuwa_tables import wuwa_boss as _wt; label = _wt.label  # noqa: PLC0415
-    # "sent" (the phone's send time, put in by run_phone_cmd) makes a
-    # backlog order mean the deadline its sender meant - see echofarm.start.
-    sent = cmd.get("sent")
-    sent = (datetime.fromtimestamp(sent, tz=SERVER_TZ)
-            if isinstance(sent, int) and not isinstance(sent, bool) else None)
-    weekly = cmd.get("weekly") is True
-    name = str(cmd.get("name") or "") or (f"周本第 {cmd.get('boss')} 个" if weekly
-                                          else label(cmd.get("boss")))
-    # "target_stat" + "target_count" (2026-11-20): stop once that many echoes with that
-    # main stat were picked up; "until" is then the backstop. Without them, by time.
-    return echofarm.start(_cfg(), cmd.get("boss"), cmd.get("until"), name,
-                          sent=sent, weekly=weekly, target_stat=cmd.get("target_stat") or "",
-                          target_count=cmd.get("target_count"),
-                          target_set=cmd.get("target_set") or "")
-
-
-def _skip_shutdown_cmd(cmd: dict) -> tuple[bool, str]:
-    from ark_relay.features.modes import set_skip_shutdown  # noqa: PLC0415
-    state_dir = _state_dir()
-    # Both spellings of "pull back" are accepted. The canonical form is
-    # off:true, but another action (weekly_boss) uses `on`,
-    # and two spellings in one interface get sent wrongly sooner or
-    # later, so both are treated as cancel.
-    off = bool(cmd.get("off")) or cmd.get("on") is False
-    if not off:
-        # Pressed inside the relay's own 60-second power-off countdown,
-        # where storing the mark would be too late: cancel the countdown.
-        # That uses the order up on this shutdown, so no mark is stored.
-        from ark_relay.features import shutdown  # noqa: PLC0415
-        outcome, text = shutdown.abort_countdown()
-        if outcome == "aborted":
-            return True, text
-        if outcome == "failed":
-            return False, text
-    return set_skip_shutdown(state_dir, not off)
-
-
 def apply_command(cmd: dict) -> tuple[bool, str]:
     """Validate and apply one command. Never raises; always reports.
 
@@ -912,94 +786,105 @@ def apply_command(cmd: dict) -> tuple[bool, str]:
     # 硬锁（hardlock.py）：只剩调试模式能下，别的指令一律不做。
     if action not in hardlock.ORDERS_WHILE_LOCKED and hardlock.active(_state_dir()):
         return False, hardlock.refused(f"指令「{action}」")
-
     # Gate ②: mutating actions must carry the operator's confirmation.
     if action in MUTATING and not cmd.get("confirmed"):
         return False, f"「{texts.action_name(action)}」需要人工确认，未确认前不执行"
-
     try:
-        if action == "set_stage":
-            return _set_stage(cmd.get("value", ""))
-        if action == "set_medicine":
-            return _set_medicine(cmd.get("value"))
-        if action == "set_wait_time":
-            return _set_wait_time(cmd.get("value"))
-        if action == "run_now":
-            return _run_now(str(cmd.get("queue") or names.MORNING))
-        if action == "skip_today":
-            return _skip_today(str(cmd.get("queue") or names.MORNING),
-                               str(cmd.get("day") or "").strip())
-        if action == "unskip_today":
-            # The phone's skip switch turned back on: drop the flag, or re-enable
-            # the queue if the skip already engaged.
-            from ark_relay.features.modes import unskip  # noqa: PLC0415
-            return unskip(_state_dir(), _automas_dir(),
-                          str(cmd.get("queue") or names.MORNING))
-        if action == "debug_mode":
-            from ark_relay.features.modes import set_debug  # noqa: PLC0415
+        simple = {
+            "set_stage": lambda: _set_stage(cmd.get("value", "")),
+            "set_medicine": lambda: _set_medicine(cmd.get("value")),
+            "set_wait_time": lambda: _set_wait_time(cmd.get("value")),
+            "run_now": lambda: _run_now(str(cmd.get("queue") or names.MORNING)),
+            "skip_today": lambda: _skip_today(str(cmd.get("queue") or names.MORNING), str(cmd.get("day") or "").strip()),
+            "set_config": lambda: _set_config(cmd),
+            "set_master": lambda: _set_master(cmd),
+        }
+        if action in simple:
+            return simple[action]()
+        if action in ("unskip_today", "debug_mode", "tacet_shots", "skip_shutdown", "alarm_hold"):
+            from ark_relay.features import modes, shutdown  # noqa: PLC0415
             state_dir = _state_dir()
-            # "cycles" counts scheduled power-ons to sit out. One cycle - the default -
-            # means "until ten minutes before the next boot", not "until midnight".
-            n = cmd.get("cycles", 1)
-            # Off from a person (phone / order-now.sh) also releases a skip the spent
-            # skip-next-shutdown mark recorded (modes.set_debug release_skip).
-            return set_debug(state_dir, n, bool(cmd.get("off")), release_skip=bool(cmd.get("off")))
-        if action == "alarm_hold":
-            return _alarm_hold_cmd(cmd)
-        if action == "set_config":
-            return _set_config(cmd)
-        if action == "set_master":
-            return _set_master(cmd)
+            if action == "unskip_today":
+                # The phone's skip switch turned back on: drop the flag, or re-enable
+                # the queue if the skip already engaged.
+                return modes.unskip(state_dir, _automas_dir(), str(cmd.get("queue") or names.MORNING))
+            if action == "debug_mode":
+                # "cycles" counts scheduled power-ons to sit out. One cycle - the default -
+                # means "until ten minutes before the next boot", not "until midnight".
+                # Off from a person (phone / order-now.sh) also releases a skip the spent
+                # skip-next-shutdown mark recorded (modes.set_debug release_skip).
+                return modes.set_debug(state_dir, cmd.get("cycles", 1), bool(cmd.get("off")), release_skip=bool(cmd.get("off")))
+            if action == "tacet_shots":
+                return True, modes.set_tacet_shots(state_dir, bool(cmd.get("on", False)))
+            if action == "skip_shutdown":
+                # Both spellings of "pull back" are accepted. The canonical form is
+                # off:true, but another action (weekly_boss) uses `on`,
+                # and two spellings in one interface get sent wrongly sooner or
+                # later, so both are treated as cancel.
+                off = bool(cmd.get("off")) or cmd.get("on") is False
+                if not off:
+                    # Pressed inside the relay's own 60-second power-off countdown,
+                    # where storing the mark would be too late: cancel the countdown.
+                    # That uses the order up on this shutdown, so no mark is stored.
+                    outcome, text = shutdown.abort_countdown()
+                    if outcome in ("aborted", "failed"):
+                        return outcome == "aborted", text
+                return modes.set_skip_shutdown(state_dir, not off)
+            on_flag, off_flag = bool(cmd.get("on")), bool(cmd.get("off"))
+            if on_flag == off_flag:
+                return False, "故障留机锁指令必须明确只传 on:true 或 off:true"
+            if on_flag:
+                if alert_ts := str(cmd.get("alert_ts") or "").strip():
+                    try:
+                        modes._parse_bj(alert_ts)
+                    except ValueError:
+                        return False, f"故障时间格式不对：{alert_ts!r}"
+                reason = str(cmd.get("reason") or "").strip() or "外部指令要求留机"
+                if modes.set_alarm_hold(state_dir, reason, at=alert_ts or None, external=bool(cmd.get("internal") or alert_ts)):
+                    shutdown.on_alarm_hold()
+                    return True, f"故障留机锁已开启：{reason}"
+                return True, "当前未开启故障留机锁（处于定时开机前缓冲窗，或已有更新的解锁记录）"
+            return modes.clear_alarm_hold(state_dir, expected_at=str(cmd.get("expected_at") or "").strip(),
+                                          expected_created_at=str(cmd.get("expected_created_at") or "").strip())
         if action == "weekly_boss":
-            return _weekly_boss(cmd)
-        if action == "echo_farm":
-            return _echo_farm_cmd(cmd)
-        if action == "echo_farm_until":
-            from ark_relay.features.echofarm import retime  # noqa: PLC0415
-            return retime(_cfg(), cmd.get("until"))
-        if action == "echo_farm_stop":
+            from ark_relay.features.weeklyboss import WeeklyBossGate  # noqa: PLC0415
+            gate = WeeklyBossGate(_state_dir(), _automas_dir())
+            before = gate.current_index()
+            ok, msg = gate.configure(index=cmd.get("index"))
+            if ok:
+                gate.enforce()
+                if gate.last_error:
+                    gate.restore_index(before)
+                    return False, f"周本序号没改成：OK-WW 的设置文件写不进去或读回来不对（{gate.last_error}），还是原来的第 {before or 1} 个"
+            return ok, msg
+        if action in ("echo_farm", "echo_farm_until", "echo_farm_stop"):
             from ark_relay.features import echofarm  # noqa: PLC0415
-            note = echofarm.finish(_cfg(), "手动停止")
-            return (True, note) if note else (True, "本来就没有在刷声骸")
+            if action == "echo_farm_until":
+                return echofarm.retime(_cfg(), cmd.get("until"))
+            if action == "echo_farm_stop":
+                return True, echofarm.finish(_cfg(), "手动停止") or "本来就没有在刷声骸"
+            # Farm one boss for its 4-cost echoes until a wall-clock time: an overworld
+            # boss, or with "weekly": true the boss-th weekly boss.
+            # The count OK-WW understands is set high; echofarm owns the clock.
+            from ark_relay.core.wuwa_tables import wuwa_boss as _wt  # noqa: PLC0415
+            # "sent" (the phone's send time, put in by run_phone_cmd) makes a
+            # backlog order mean the deadline its sender meant - see echofarm.start.
+            sent = cmd.get("sent")
+            sent = datetime.fromtimestamp(sent, tz=SERVER_TZ) if isinstance(sent, int) and not isinstance(sent, bool) else None
+            weekly = cmd.get("weekly") is True
+            name = str(cmd.get("name") or "") or (f"周本第 {cmd.get('boss')} 个" if weekly else _wt.label(cmd.get("boss")))
+            # "target_stat" + "target_count" (2026-11-20): stop once that many echoes with that
+            # main stat were picked up; "until" is then the backstop. Without them, by time.
+            return echofarm.start(_cfg(), cmd.get("boss"), cmd.get("until"), name, sent=sent, weekly=weekly,
+                                  target_stat=cmd.get("target_stat") or "", target_count=cmd.get("target_count"),
+                                  target_set=cmd.get("target_set") or "")
         if action == "monthcard":
             from ark_relay.features import phone as monthcard  # noqa: PLC0415
             return monthcard.apply(_state_dir(), cmd)
-        if action == "tacet_shots":
-            from ark_relay.features.modes import set_tacet_shots  # noqa: PLC0415
-            return True, set_tacet_shots(_state_dir(), bool(cmd.get("on", False)))
-        if action == "skip_shutdown":
-            return _skip_shutdown_cmd(cmd)
     except Exception as exc:
         log.exception("执行指令失败: %s", action)
         return False, f"执行出错: {exc}"
     return False, f"未处理的动作: {action}"
-
-def _alarm_hold_cmd(cmd: dict) -> tuple[bool, str]:
-    from ark_relay.features import modes, shutdown  # noqa: PLC0415
-    state_dir = _state_dir()
-    on_flag = bool(cmd.get("on"))
-    off_flag = bool(cmd.get("off"))
-    if on_flag == off_flag:
-        return False, "故障留机锁指令必须明确只传 on:true 或 off:true"
-    if on_flag:
-        alert_ts = str(cmd.get("alert_ts") or "").strip()
-        if alert_ts:
-            try:
-                modes._parse_bj(alert_ts)
-            except ValueError:
-                return False, f"故障时间格式不对：{alert_ts!r}"
-        reason = str(cmd.get("reason") or "").strip() or "外部指令要求留机"
-        ext = bool(cmd.get("internal") or alert_ts)
-        changed = modes.set_alarm_hold(state_dir, reason, at=alert_ts or None, external=ext)
-        if changed:
-            shutdown.on_alarm_hold()
-            return True, f"故障留机锁已开启：{reason}"
-        return True, "当前未开启故障留机锁（处于定时开机前缓冲窗，或已有更新的解锁记录）"
-    return modes.clear_alarm_hold(
-        state_dir,
-        expected_at=str(cmd.get("expected_at") or "").strip(),
-        expected_created_at=str(cmd.get("expected_created_at") or "").strip(),
-    )
 
 
 def apply_for_cfg(cfg, cmd: dict) -> tuple[bool, str]:

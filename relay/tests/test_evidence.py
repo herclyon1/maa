@@ -750,7 +750,7 @@ def _part_shots_task_and_tacet():  # noqa: C901
     from ark_relay.core import engine as eng_mod, notify, texts
     from ark_relay.core.config import SERVER_TZ, Config, RunRecord
     from ark_relay.core.ledger import State
-    from ark_relay.features import collect_watch, evidence, handle, modes, report, task_shots
+    from ark_relay.features import maaend_watchdog as collect_watch, evidence, handle, modes, report, task_shots
 
     ROUND = [("10:41:07", "10:43:33", "🎁赠送干员礼物", "GiftOperatorMain"), ("10:43:33", "10:43:53", "🔧装备制造", "GearAssemblyStart"),
              ("10:43:53", "10:45:58", "🤝拜访好友", "VisitFriendsMain"), ("10:45:59", "10:46:43", "🎁基建任务", "DijiangRewards"),

@@ -47,16 +47,6 @@ _SANITY_USE = {
 }
 
 
-def _tokyo(hhmm: str) -> str:
-    """'09:00' on the server clock -> '10:00' in Tokyo."""
-    try:
-        hh, mm = (int(x) for x in hhmm.split(":"))
-    except ValueError:
-        return ""
-    shift = int((USER_TZ.utcoffset(None) - SERVER_TZ.utcoffset(None)).total_seconds() // 3600)
-    return f"{(hh + shift) % 24:02d}:{mm:02d}"
-
-
 def _load(path: Path) -> dict:
     try:
         doc = mastercfg.read(path)
@@ -150,15 +140,6 @@ def _days(raw) -> tuple[str, ...]:
     return tuple(d for d in _WEEKDAYS if d in {str(x) for x in raw})
 
 
-def _enabled_times(node: dict):
-    """(TimeSet Info, its time as _hhmm reads it - None when unreadable) for each enabled
-    time of queue `node`."""
-    for _, t in mastercfg.iter_nodes(node.get("TimeSet")):
-        ti = t.get("Info") or {}
-        if ti.get("Enabled") and ti.get("Time"):
-            yield ti, _hhmm(ti["Time"])
-
-
 def _queues(cfg_dir: Path) -> list[dict]:
     """The timed queues, as AUTO-MAS v5.7 schedules them (app/core/timer.py
     _due_timed_slots, app/core/task_manager.py _queue_script_entries):
@@ -174,11 +155,14 @@ def _queues(cfg_dir: Path) -> list[dict]:
         info = node.get("Info") or {}
         times = []
         days: dict[str, tuple[str, ...]] = {}
-        for ti, hhmm in _enabled_times(node):
+        for _, t in mastercfg.iter_nodes(node.get("TimeSet")):
+            ti = t.get("Info") or {}
+            if not (ti.get("Enabled") and ti.get("Time")):
+                continue
             # Every reader of these times (the overrun alarm, the
             # don't-power-off-mid-queue guard, the plan) parses "HH:MM";
             # a time that is not is skipped, and said once.
-            if hhmm is not None:
+            if (hhmm := _hhmm(ti["Time"])) is not None:
                 if hhmm not in days:
                     times.append(hhmm)
                 days[hhmm] = _days([*days.get(hhmm, ()), *_days(ti.get("Days"))])
@@ -189,21 +173,13 @@ def _queues(cfg_dir: Path) -> list[dict]:
                 log.warning("队列 %s 的定时「%s」认不出是几点几分，这个时刻不看超时、不防关机",
                             info.get("Name") or "?", ti["Time"])
                 _last_error[site] = "unparsable"
-        entries = []
-        for _, q in mastercfg.iter_nodes(node.get("QueueItem")):
-            sid = str((q.get("Info") or {}).get("ScriptId") or "").strip()
-            if sid and sid != "-":
-                entries.append((sid, _days((q.get("Schedule") or {}).get("Days"))))
+        entries = [(sid, _days((q.get("Schedule") or {}).get("Days")))
+                   for _, q in mastercfg.iter_nodes(node.get("QueueItem"))
+                   if (sid := str((q.get("Info") or {}).get("ScriptId") or "").strip()) and sid != "-"]
         if info.get("TimeEnabled") and times and not info.get("CycleEnabled"):
-            out.append({
-                "uid": inst.get("uid"),    # runtime-snapshot's queueId
-                "name": info.get("Name") or "?",
-                "times": sorted(times),
-                "days": days,
-                "after": info.get("AfterAccomplish"),
-                "items": [sid for sid, _ in entries],
-                "entries": entries,
-            })
+            out.append({"uid": inst.get("uid"), "name": info.get("Name") or "?", "times": sorted(times),
+                        "days": days, "after": info.get("AfterAccomplish"),
+                        "items": [sid for sid, _ in entries], "entries": entries})
     for site in [k for k in _last_error if k.startswith("time:") and k not in bad_now]:
         _last_error.pop(site, None)
     out.sort(key=lambda q: q["times"][0])
@@ -242,26 +218,13 @@ def queue_rows(automas_dir) -> list[dict]:
     for _, node in mastercfg.iter_nodes(_load(cfg_dir / mastercfg.QUEUES)):
         info = node.get("Info") or {}
         sids = [str((q.get("Info") or {}).get("ScriptId")) for _, q in mastercfg.iter_nodes(node.get("QueueItem"))]
-        out.append({"名": str(info.get("Name") or "?"),
-                    "定时": info.get("TimeEnabled"),
-                    "开机跑": _startup_runs(info),
-                    "脚本": [names[s] for s in sids if s in names],
-                    "时刻": _queue_times(node)})
+        # A queue's enabled start times ("HH:MM"), kept whether or not the timer is on (App review 10-14).
+        qtimes = sorted({h for _, t in mastercfg.iter_nodes(node.get("TimeSet"))
+                         if (ti := t.get("Info") or {}).get("Enabled") and ti.get("Time")
+                         and (h := _hhmm(ti["Time"])) is not None})
+        out.append({"名": str(info.get("Name") or "?"), "定时": info.get("TimeEnabled"),
+                    "开机跑": _startup_runs(info), "脚本": [names[s] for s in sids if s in names], "时刻": qtimes})
     return out
-
-
-def _queue_times(node: dict) -> list[str]:
-    """A queue's enabled start times, "HH:MM" on the server clock, sorted; kept whether or
-    not the queue's timer is on. A skip for today turns the timer off (modes.py) and the
-    plan then leaves the shift out, so the phone takes the time from here to keep showing
-    it (App review 10-14: the skipped shift's row lost its time)."""
-    return sorted({hhmm for _ti, hhmm in _enabled_times(node) if hhmm is not None})
-
-
-def _cfg_dir(automas_dir: Path | None) -> Path | None:
-    """AUTO-MAS's config folder, or None when there is no AUTO-MAS dir or no such folder."""
-    cfg_dir = Path(automas_dir) / "config" if automas_dir else None
-    return cfg_dir if cfg_dir and cfg_dir.is_dir() else None
 
 
 def schedule(automas_dir: Path | None) -> list[dict]:
@@ -269,8 +232,8 @@ def schedule(automas_dir: Path | None) -> list[dict]:
     Read rather than hard-coded, so a queue time changed in AUTO-MAS is the time
     the relay watches.
     """
-    cfg_dir = _cfg_dir(automas_dir)
-    return _queues(cfg_dir) if cfg_dir else []
+    cfg_dir = Path(automas_dir) / "config" if automas_dir else None
+    return _queues(cfg_dir) if cfg_dir and cfg_dir.is_dir() else []
 
 
 # ok.po path -> (mtime_ns, its table): a table read once is kept until the file changes.
@@ -562,45 +525,6 @@ def _maaend_extra_bits(automas_dir, maaend_dir: Path | None, when) -> list[str]:
     return []
 
 
-def _stage_bits(cfg_dir: Path, s: dict, when) -> list[str]:
-    """The stage and sanity-potion lines for one MAA script, the way AUTO-MAS
-    hands them to MAA (task/MAA/AutoProxy.py): StageMode "Fixed" takes
-    Stage/Stage_1..3/MedicineNumb from the user's own settings; any other value
-    is a plans.yaml uid whose table supplies them - its "ALL" row, or with Mode
-    "Weekly" the row for that weekday (models/config.py get_current_info).
-    "-" is an empty slot and is left out; "*" is passed to MAA as "", which MAA
-    takes as the current / last stage (MAA docs protocol/integration.md, Fight
-    "stage"). MAA tries the stages in order."""
-    mode, info = s.get("stage_mode"), s.get("stage_info") or {}
-    how = "固定"
-    if mode != "Fixed":
-        node = {str(e.get("uid")): n for e, n in mastercfg.iter_nodes(_load(cfg_dir / mastercfg.PLANS))}.get(mode)
-        if not isinstance(node, dict):
-            # 找不到计划表时直推企微群报警，日报严格省略理智关卡项（绝不写「读不到计划表」）。
-            _say_once("plan_table", mode, "MAA 计划表 %s 在 plans.yaml 里找不到，明日安排已省略理智关卡项", mode)
-            return []
-        _last_error.pop("plan_table", None)
-        pinfo = node.get("Info") or {}
-        day = _WEEKDAYS[when.weekday()] if pinfo.get("Mode") == "Weekly" else "ALL"
-        info = node.get(day) or node.get("ALL") or {}
-        how = f"计划表「{pinfo.get('Name') or '?'}」"
-    stages = ["当前/上次关卡" if v == "*" else str(v)
-              for v in (info.get(k, "-") for k in _STAGE_KEYS[:4])
-              if v not in ("-", None, "")]
-    out = []
-    if stages:
-        line = f"理智 {stages[0]}（{how}）"
-        if len(stages) > 1:
-            line += "，打不了依次换 " + "、".join(stages[1:])
-        out.append(line)
-    else:
-        out.append(f"理智 没设关卡（{how}）")
-    med = info.get("MedicineNumb")
-    if med is not None:
-        out.append("不吃理智药" if int(med) <= 0 else f"理智药最多 {med} 个")
-    return out
-
-
 def _annihilation_done_tomorrow(automas_dir) -> "bool | None":
     """检查明天是否跳过剿灭（读取 AUTO-MAS 记录的 Data.AnnihilationCompletedWeek）：
     读不到或抛异常时经 _say_once 直推企微群报警并返回 None，日报严格省略该项（绝不写「读不到」）。
@@ -661,14 +585,12 @@ def maintenance_lines(day) -> list[str]:
         return []
     _last_error.pop("maintenance", None)
     tomorrow_user = (datetime.now(tz=USER_TZ) + timedelta(days=1)).date()
-
-    def when(t) -> str:
-        t = t.astimezone(USER_TZ)
-        return "明天" if t.date() == tomorrow_user else f"{t:%m-%d}"
-
-    lines = [f"⚠️ {game} {when(start)} {start.astimezone(USER_TZ):%H:%M}–{end.astimezone(USER_TZ):%H:%M} 停服维护："
-             f"这一班先跳过它，跑完就更新它，{end.astimezone(USER_TZ):%H:%M} 开服后单独补跑"
-             for game, (start, end, _why) in wins.items()]
+    lines = []
+    for game, (start, end, _why) in wins.items():
+        su, eu = start.astimezone(USER_TZ), end.astimezone(USER_TZ)
+        when_s = "明天" if su.date() == tomorrow_user else f"{su:%m-%d}"
+        lines.append(f"⚠️ {game} {when_s} {su:%H:%M}–{eu:%H:%M} 停服维护："
+                     f"这一班先跳过它，跑完就更新它，{eu:%H:%M} 开服后单独补跑")
     # 日报严格白名单：未读到维护公告的游戏绝不往日报塞「公告没读到」警告（拉取失败已由 maintenance.today 直推企微群）。
     return lines
 
@@ -726,28 +648,6 @@ _AFTER_ZH = {"Shutdown": "关机", "ShutdownForce": "强制关机", "Reboot": "�
              "Logoff": "注销"}
 
 
-def _maaend_plan_bits(automas_dir: Path | None, s: dict, tomorrow) -> list[str]:
-    """读取终末地明日理智计划与自动采集安排：读不懂的异常页签直推企微群，日报仅保留正常白名单项。"""
-    from ark_relay.features import sanity_plan  # noqa: PLC0415 - avoids a cycle
-    bits: list[str] = []
-    sp = sanity_plan.read(automas_dir, when=tomorrow, maaend_dir=s.get("path"))
-    if sp.get("understood") is False:
-        bad_labels = [d.get("label") or d.get("tab") or "未知页签"
-                      for d in (sp.get("tasks") or [sp]) if not d.get("understood", True)]
-        _say_once("maaend_sanity_plan", "；".join(bad_labels),
-                  "终末地理智计划配置读不懂（%s），明日安排已省略异常项", "；".join(bad_labels))
-        good_labels = [d.get("label") for d in (sp.get("tasks") or [])
-                       if d.get("understood", True) and d.get("label")]
-        if good_labels:
-            bits.append("理智用于 " + "，用完再 ".join(good_labels))
-    else:
-        _last_error.pop("maaend_sanity_plan", None)
-        if label := sp.get("label"):
-            bits.append(f"理智用于 {label}" if sp.get("enabled", True) else label)
-    bits += _maaend_extra_bits(automas_dir, s.get("path"), tomorrow)
-    return bits
-
-
 def next_plan(automas_dir: Path | None) -> str:
     """Human-readable summary of what will run next. '' if it cannot be read."""
     if not automas_dir:
@@ -765,21 +665,48 @@ def next_plan(automas_dir: Path | None) -> str:
     lines = ["📅 明日安排"]
     lines += maintenance_lines((datetime.now(tz=SERVER_TZ) + timedelta(days=1)).date())
     tomorrow = _tomorrow()
+    tz_shift = int((USER_TZ.utcoffset(None) - SERVER_TZ.utcoffset(None)).total_seconds() // 3600)
     for q in queues:
         times = [t for t in q["times"] if runs_at(q, t, tomorrow)]
         if not times:
             continue
         running = {uid for t in times for uid in runs_at(q, t, tomorrow)}
         for t in times:
-            lines.append(f"🕘 {t}　东京 {_tokyo(t)}")
+            try:
+                hh, mm = (int(x) for x in t.split(":"))
+                tokyo = f"{(hh + tz_shift) % 24:02d}:{mm:02d}"
+            except ValueError:
+                tokyo = ""
+            lines.append(f"🕘 {t}　东京 {tokyo}")
         for uid in [u for u in q["items"] if u in running]:
             s = scripts.get(uid) or {}
             bits = []
             if s.get("fight") is False:
                 # Combat off: no stage is farmed tomorrow.
                 bits.append("不刷关卡（只做日常）")
-            elif s.get("stage_mode"):
-                bits += _stage_bits(cfg_dir, s, _tomorrow())
+            elif mode := s.get("stage_mode"):
+                # StageMode "Fixed" takes Stage/Stage_1..3/MedicineNumb from user settings;
+                # otherwise it is a plans.yaml uid ("ALL" or weekday row when Mode == "Weekly").
+                info, how = s.get("stage_info") or {}, "固定"
+                if mode != "Fixed":
+                    node = {str(e.get("uid")): n for e, n in mastercfg.iter_nodes(_load(cfg_dir / mastercfg.PLANS))}.get(mode)
+                    if not isinstance(node, dict):
+                        # 找不到计划表时直推企微群报警，日报严格省略理智关卡项（绝不写「读不到计划表」）。
+                        _say_once("plan_table", mode, "MAA 计划表 %s 在 plans.yaml 里找不到，明日安排已省略理智关卡项", mode)
+                        info = None
+                    else:
+                        _last_error.pop("plan_table", None)
+                        pinfo = node.get("Info") or {}
+                        day = _WEEKDAYS[tomorrow.weekday()] if pinfo.get("Mode") == "Weekly" else "ALL"
+                        info = node.get(day) or node.get("ALL") or {}
+                        how = f"计划表「{pinfo.get('Name') or '?'}」"
+                if info is not None:
+                    stages = ["当前/上次关卡" if v == "*" else str(v)
+                              for v in (info.get(k, "-") for k in _STAGE_KEYS[:4]) if v not in ("-", None, "")]
+                    bits.append((f"理智 {stages[0]}（{how}）" + ("，打不了依次换 " + "、".join(stages[1:]) if len(stages) > 1 else ""))
+                                if stages else f"理智 没设关卡（{how}）")
+                    if (med := info.get("MedicineNumb")) is not None:
+                        bits.append("不吃理智药" if int(med) <= 0 else f"理智药最多 {med} 个")
             if (anni := s.get("annihilation")):
                 # "Close" is a switch closed by hand: nothing reopens it since the
                 # relay stopped closing it weekly (hand-over item 13). Otherwise
@@ -788,8 +715,7 @@ def next_plan(automas_dir: Path | None) -> str:
                 # AUTO-MAS frontend bundle.
                 zh = {}
                 try:
-                    zh = _asar_value_labels(automas_dir, Path(os.environ.get(
-                        "ARK_STATE_DIR", "./ark-state")))
+                    zh = _asar_value_labels(automas_dir, Path(os.environ.get("ARK_STATE_DIR", "./ark-state")))
                     _last_error.pop("asar_labels", None)
                 except Exception as exc:  # noqa: BLE001
                     _say_once("asar_labels", exc, "调度程序中文标签读不出来，明日安排部分选项暂按英文显示")
@@ -799,12 +725,23 @@ def next_plan(automas_dir: Path | None) -> str:
                     # 剿灭本周打满状态读不到：已由 _annihilation_done_tomorrow 推企微群（兜底防单测直返 None），日报严格省略。
                     if "annihilation" not in _last_error:
                         _say_once("annihilation", "none", "剿灭本周进度读不到，明日安排已省略剿灭项")
-                elif done:
-                    bits.append("剿灭 本周已打满，跳过")
                 else:
-                    bits.append(f"剿灭 {zh.get(anni, anni)}")
+                    bits.append("剿灭 本周已打满，跳过" if done else f"剿灭 {zh.get(anni, anni)}")
             if s.get("kind") == "MaaEnd":
-                bits += _maaend_plan_bits(automas_dir, s, _tomorrow())
+                # 读取终末地明日理智计划与自动采集安排：读不懂的异常页签直推企微群，日报仅保留正常白名单项。
+                from ark_relay.features import sanity_plan  # noqa: PLC0415 - avoids a cycle
+                sp = sanity_plan.read(automas_dir, when=tomorrow, maaend_dir=s.get("path"))
+                if sp.get("understood") is False:
+                    bad = "；".join(d.get("label") or d.get("tab") or "未知页签"
+                                   for d in (sp.get("tasks") or [sp]) if not d.get("understood", True))
+                    _say_once("maaend_sanity_plan", bad, "终末地理智计划配置读不懂（%s），明日安排已省略异常项", bad)
+                    if good := [d.get("label") for d in (sp.get("tasks") or []) if d.get("understood", True) and d.get("label")]:
+                        bits.append("理智用于 " + "，用完再 ".join(good))
+                else:
+                    _last_error.pop("maaend_sanity_plan", None)
+                    if label := sp.get("label"):
+                        bits.append(f"理智用于 {label}" if sp.get("enabled", True) else label)
+                bits += _maaend_extra_bits(automas_dir, s.get("path"), tomorrow)
             elif s.get("sanity_use"):
                 bits.append(f"理智用于 {s['sanity_use']}")
             if s.get("kind") == "OK-WW":
@@ -817,9 +754,8 @@ def next_plan(automas_dir: Path | None) -> str:
                     _say_once(f"maa_stage:{uid}", "missing",
                               "明日方舟关卡设置读不到（脚本 %s），明日安排已省略该项", s.get("name") or uid)
             # One thing per line: a phone wraps one long line into several.
-            label = s.get("name", "?")
             game = _GAME_OF.get(str(s.get("kind") or ""), "")
-            lines.append(f"▸ {game}" if game else f"▸ {label}")
+            lines.append(f"▸ {game or s.get('name', '?')}")
             lines += [f"　{b}" for b in bits]
         if (act := _AFTER_ZH.get(q["after"] or "")):
             lines.append(f"⏻ 跑完自动{act}")
@@ -842,33 +778,23 @@ def recent_due_queues(automas_dir: Path | None, now, window_minutes: int = 120) 
     The wait is not open-ended: a script that never runs (crashed, game would
     not start) is written off once the window has passed.
     """
-    if not (cfg_dir := _cfg_dir(automas_dir)):
+    cfg_dir = Path(automas_dir) / "config" if automas_dir else None
+    if not (cfg_dir and cfg_dir.is_dir()):
         return []
-    scripts = _scripts(cfg_dir)
-    out: list[dict] = []
+    scripts, out = _scripts(cfg_dir), []
     for q in _queues(cfg_dir):
         for hhmm in q.get("times", []):
             # Always "HH:MM": _queues keeps only times _hhmm could read.
             hh, mm = (int(x) for x in hhmm.split(":"))
-            # Yesterday's occurrence too: a 21:30 queue is still inside its
-            # window at 00:10.
-            due = None
-            for day_shift in (0, -1):
-                cand = (now + timedelta(days=day_shift)).replace(
-                    hour=hh, minute=mm, second=0, microsecond=0)
-                if cand <= now < cand + timedelta(minutes=window_minutes) and runs_at(q, hhmm, cand):
-                    due = cand
-                    break
+            # Yesterday's occurrence too: a 21:30 queue is still inside its window at 00:10.
+            due = next((cand for shift in (0, -1)
+                        if (cand := (now + timedelta(days=shift)).replace(hour=hh, minute=mm, second=0, microsecond=0))
+                        <= now < cand + timedelta(minutes=window_minutes) and runs_at(q, hhmm, cand)), None)
             if due is None:
                 continue
-            kinds = []
-            # Only what AUTO-MAS runs at this time on this weekday: a time whose
-            # weekdays exclude it does not fire, an item skipped that day
-            # (the relay's own one-day skip writes Schedule.Days) is not waited for.
-            for uid in runs_at(q, hhmm, due):
-                kind = (scripts.get(uid) or {}).get("kind")
-                if kind and kind not in kinds:
-                    kinds.append(kind)
+            # Only what AUTO-MAS runs at this time on this weekday: a time whose weekdays
+            # exclude it does not fire, an item skipped that day is not waited for.
+            kinds = list(dict.fromkeys(k for uid in runs_at(q, hhmm, due) if (k := (scripts.get(uid) or {}).get("kind"))))
             if kinds:
                 out.append({"name": q.get("name", "?"), "due": due, "kinds": kinds})
     return out
@@ -950,9 +876,7 @@ def script_dir(automas_dir: Path | None, kind: str) -> Path | None:
     AUTO-MAS already knows each script's install path, so it is not configured
     a second time.
     """
-    if not (cfg_dir := _cfg_dir(automas_dir)):
+    cfg_dir = Path(automas_dir) / "config" if automas_dir else None
+    if not (cfg_dir and cfg_dir.is_dir()):
         return None
-    for s in _scripts(cfg_dir).values():
-        if s.get("kind") == kind and s.get("path"):
-            return Path(s["path"])
-    return None
+    return next((Path(s["path"]) for s in _scripts(cfg_dir).values() if s.get("kind") == kind and s.get("path")), None)

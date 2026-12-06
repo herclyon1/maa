@@ -788,7 +788,7 @@ _RELAY_PARTS = {
     "ark.macpush": "报警直送", "ark.shiftcheck": "收工体检",
     "ark.stagegate": "关卡能不能去的检查", "ark.techlog": "技术日志", "ark.weekgate": "鸣潮周常开关",
     "ark.procwatch": "关机防护", "ark.winproc": "程序管理", "ark.ak_activity": "明日方舟活动提醒", "ark.friend_events": "好友微信提醒",
-    "ark.app": "中继主程序", "ark.app.stop": "中继停止命令", "ark.app.stop_push": "关机前状态推送",
+    "ark.app": "中继主程序", "ark.app.stop": "中继停止命令", "ark.app.stop_push": "关机前状态推送", "ark.watchdog_guard": "看门守护",
 }
 
 

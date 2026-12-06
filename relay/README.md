@@ -43,7 +43,6 @@ Shared parts live in `ark_relay/core/`, feature modules live flat in `ark_relay/
 | `wuwa_tables.py` | 鸣潮周本、凝素领域、无音区序号与名称掉落对照表 |
 | `handle.py` | 运行结果记账、自愈核销、漏跑核对、未决故障告警与紧急停止补记 |
 | `errwatch.py` | 中继自身 WARNING / ERROR 实时转群、已修故障复发标记、报警抄送落盘与上传 |
-| `macpush.py` | 群报警同步直送 Mac 收件端与离线补发队列 |
 | `banners.py` | 三游戏卡池抓取公共框架、连续性与官方兜底核对 |
 | `arknights.py` | 明日方舟卡池与官方通讯解析 |
 | `endfield.py` | 终末地特许寻访卡池与公告解析 |
@@ -53,7 +52,6 @@ Shared parts live in `ark_relay/core/`, feature modules live flat in `ark_relay/
 | `evidence.py` | 运行故障证据包打包与腾讯云 COS 直传（零第三方临时图床）及每日完整日志备份上传 |
 | `task_shots.py` | 终末地每个子任务结束时的桌面截图留档 |
 | `gameupdate.py` | 队列后游戏客户端更新调度与终末地母本开关核对 |
-| `gameupdate_games.py` | 三游戏客户端启动器更新动作实现 |
 | `efstart.py` | 终末地启动器辅助拉起与 AUTO-MAS 启动方式对齐 |
 | `maaend_launch.py` | 终末地 1280×720 窗口启动与收工恢复全屏设置核对 |
 | `trigger.py` | 识别脚本触发来源（排班队列、中继补跑、人工手动运行） |
@@ -75,10 +73,8 @@ Shared parts live in `ark_relay/core/`, feature modules live flat in `ark_relay/
 | `preupdate.py` | 开机窗口预更新总控、AUTO-MAS 自更新与鸣潮 OK-WW 脚本更新及依赖补齐 |
 | `report.py` | 每日战报汇总发送与各代码版本战绩计分板 |
 | `runwatch.py` | 在跑任务超时巡查与整条队列超时告警（含状态库故障防刷屏保护） |
-| `collect_watch.py` | 实时盯 MaaEnd 框架日志记录采集路线成败并驱动截图与看门狗 |
-| `display_wake.py` | 启动器拉起终末地期间定时唤醒显示器防止黑屏卡窗 |
 | `maa_start_watchdog.py` | 明日方舟开游戏卡死 5 分钟看门狗 |
-| `maaend_watchdog.py` | 终末地插件崩溃或框架日志停更 10 分钟看门狗 |
+| `maaend_watchdog.py` | 终末地双目录框架日志监听、截图驱动与插件崩溃/停更 10 分钟看门狗 |
 | `queues.py` | 队列开关改写与终末地失败重试次数固定守护 |
 | `stagegate.py` | 明日方舟关卡导航可达性预检门 |
 | `selfcheck.py` | 开机 12 项自检、早晚班收工体检、运行输入留档与发版前误报回放闸 |

@@ -542,7 +542,7 @@ def _part_handle_nothing_to_run_stub():
 
 def _part_maaend_watchdog_antilivelock():
     from ark_relay.core import texts
-    from ark_relay.features import collect_watch, maaend_watchdog
+    from ark_relay.features import maaend_watchdog, maaend_watchdog as collect_watch
 
     print("[4.1 collect_watch 双目录监听 + param_.expected 投毒 0 触发]")
     root = tmpdir("cw-dual-")

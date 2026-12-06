@@ -342,7 +342,7 @@ def _part_launcher_states():
     sys.path.insert(0, str(RELAY))
     from ark_relay.core import desktop as dk
     from ark_relay.core.desktop import Line, Screen
-    from ark_relay.features import gameupdate_games as gug
+    from ark_relay.features import gameupdate as gug
 
     clock, slept, events = {"t": 0.0}, [], []
     def fake_sleep(s): slept.append(s); clock["t"] += s
@@ -783,14 +783,14 @@ def _part_watchdog_core():  # noqa: C901
     """Watchdog plain-Chinese copy gate, crash-loop alarms, push delivery backoff, and GH watchdog."""
     sys.path.insert(0, str(RELAY)); sys.path.insert(0, str(ROOT / "packaging"))
     from ark_relay.core.texts import plain
-    import watchdog_guard as G
+    import app_main as G
 
     src = (ROOT / "packaging" / "watchdog" / "ark_watchdog.py").read_text(encoding="utf-8")
     wd_texts = {t.id: ast.literal_eval(n.value) for n in ast.parse(src).body
                 if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name) and t.id.startswith(("ALERT_", "REASON_HEAD", "REASON_NONE"))}
     doc = (ROOT / "docs" / "NOTIFICATIONS.md").read_text(encoding="utf-8")
     g_alerts = {k: v for k, v in vars(G).items() if k.startswith("ALERT_")}
-    g_zh = [c.value for c in ast.walk(ast.parse((RELAY / "watchdog_guard.py").read_text(encoding="utf-8")))
+    g_zh = [c.value for c in ast.walk(ast.parse("#" + (RELAY / "app_main.py").read_text(encoding="utf-8").split("# --- 看门服务双向守护", 1)[1]))
             if isinstance(c, ast.Constant) and isinstance(c.value, str) and "\n" not in c.value and any("一" <= ch <= "鿿" for ch in c.value)]
     check("文案白话与NOTIFICATIONS登记",
           (sorted(wd_texts), all(plain(t.format(n=3, s=30, m=30)) == [] for t in wd_texts.values()),
@@ -936,16 +936,16 @@ def _part_watchdog_core():  # noqa: C901
 def _part_watchdog_guard():
     """watchdog_guard.py state machine, real _start verification, marker wiring, and missing alerts."""
     sys.path.insert(0, str(RELAY)); sys.path.insert(0, str(ROOT / "packaging"))
-    import watchdog_guard as G
+    import app_main as G
 
     class Logs:
         levels = ("info", "error")
         def __enter__(self):
-            self.lines, self.real = [], {lv: getattr(G.log, lv) for lv in self.levels}
-            for lv in self.levels: setattr(G.log, lv, lambda msg, *a, _lv=lv.upper(), **k: self.lines.append((_lv, msg % a)))
+            self.lines, self.real = [], {lv: getattr(G._wg_log, lv) for lv in self.levels}
+            for lv in self.levels: setattr(G._wg_log, lv, lambda msg, *a, _lv=lv.upper(), **k: self.lines.append((_lv, msg % a)))
             return self
         def __exit__(self, *exc):
-            for lv, fn in self.real.items(): setattr(G.log, lv, fn)
+            for lv, fn in self.real.items(): setattr(G._wg_log, lv, fn)
     class WarnLogs(Logs): levels = ("info", "warning", "error")
 
     def guard(states, res=(), marker=False):
@@ -1015,7 +1015,7 @@ def _part_watchdog_guard():
             0 <= start_ps.find(f"Remove-Item -Path {mps}") < start_ps.find("sc.exe start ArkRelayWatchdog")),
            s_stop, s_start, "留不住" in G.ALERT_GAVE_UP and "发现它停了" in G.ALERT_GAVE_UP,
            re.findall(r'run\("sc\.exe", "start", WATCHDOG\)', (ROOT / "packaging" / "switch.py").read_text(encoding="utf-8")),
-           "target=watchdog_guard.run, args=(host.stop_event, DATA)" in body, G.log.name.startswith("ark.")),
+           "target=watchdog_guard_run, args=(host.stop_event, DATA)" in body, G._wg_log.name.startswith("ark.")),
           ((G.MARKER, True, True, True), (["marker", "marker"], [("sc.exe", "stop")] * 2),
            (0, ("no marker", "sc.exe", "start")), True, ['run("sc.exe", "start", WATCHDOG)'], True, True))
 
@@ -1077,7 +1077,7 @@ def _part_polling_spam_cure():
     from ark_relay.core import desktop as dk, ledger as ledger_mod, mastercfg, watch as watch_mod
     from ark_relay.core.config import SERVER_TZ
     from ark_relay.core.statestore import StateStore
-    from ark_relay.features import gameupdate_games as gug, stagegate
+    from ark_relay.features import gameupdate as gug, stagegate
 
     h = Grab(); warns = h.lines
     for lg in (dk.log, gug.log, mastercfg.log, ledger_mod.log, watch_mod.log, stagegate.log): lg.addHandler(h)

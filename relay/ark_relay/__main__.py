@@ -690,13 +690,13 @@ def cmd_local(cfg: Config) -> int:
     wake = threading.Event()
     watching = watch.start(cfg.history_dir, wake)
     try:
-        from ark_relay.features import collect_watch  # noqa: PLC0415
-        collect_watch.start(cfg, engine.notifier)
+        from ark_relay.features import maaend_watchdog  # noqa: PLC0415
+        maaend_watchdog.start(cfg, engine.notifier)
     except Exception:
         log.exception("挂 MaaEnd 日志监听出错，MaaEnd 卡死看门狗和任务截图不工作")
     try:
-        from ark_relay.features import display_wake  # noqa: PLC0415
-        display_wake.start(cfg)
+        from ark_relay.core import desktop  # noqa: PLC0415
+        desktop.start(cfg)
     except Exception:
         log.exception("挂调度程序日志监听出错，终末地开游戏时不会叫醒屏幕")
     try:

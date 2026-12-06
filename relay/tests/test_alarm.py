@@ -1466,7 +1466,8 @@ def _part_macpush():
     from ark_relay.core.config import Config
     from ark_relay.core.notify import Notifier
     from ark_relay.core.statestore import StateStore
-    from ark_relay.features import errwatch as alertlog, macpush
+    from ark_relay.core import notify as macpush
+    from ark_relay.features import errwatch as alertlog
     _macs: list = []
     class Mac:
         """A stand-in for the Mac's listener: keeps every body it was POSTed. hold: the handler
@@ -1657,7 +1658,7 @@ def _part_macpush():
     _bad_dir.mkdir()
     (_bad_dir / macpush.QUEUE_FILE).write_text("[{not json", encoding="utf-8")
     _h = _LogGrab()
-    macpush.log.addHandler(_h)
+    macpush._mac_log.addHandler(_h)
     _mp = macpush.MacPush(_bad_dir, "http://127.0.0.1:9/")
     check("the queue reads as empty", _mp.pending(), [])
     check("one WARNING", [r.levelno for r in _h.records].count(logging.WARNING), 1)

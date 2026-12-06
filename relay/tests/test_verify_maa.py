@@ -439,7 +439,7 @@ def _part_collector_and_episodes():
     """Collector scan/skip/transitional/db-order/oserror, episodes, and gathering route-node failures."""
     from ark_relay.core import collector, ledger as core, texts
     from ark_relay.core.config import SERVER_TZ
-    from ark_relay.features import collect_retry as cr, collect_watch, collector_maaend as cm, handle as pushes, maintenance as efstatus, makeup
+    from ark_relay.features import collect_retry as cr, maaend_watchdog as collect_watch, collector_maaend as cm, handle as pushes, maintenance as efstatus, makeup
 
     # 1. scan skips seen + transitional + DB tie-break/stat-error/corrupt-JSON/malformed-sanity
     db_row = lambda rid, iso, ts, u="arknights", sc="MAA", data="{}": (rid, iso, ts, iso[:10], u, sc, "ok", "Success!", data, f"{iso[:10]}/{rid}/0.log", "", "[]")

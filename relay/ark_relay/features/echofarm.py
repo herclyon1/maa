@@ -102,23 +102,19 @@ def deadline_of(rec: dict) -> datetime | None:
 
 
 def _stamp(text) -> datetime | None:
-    try:
-        return datetime.strptime(str(text), "%Y-%m-%d %H:%M").replace(tzinfo=SERVER_TZ)
-    except (TypeError, ValueError):
-        return None
-
-
-def _stamp_s(text) -> datetime | None:
-    try:
-        return datetime.strptime(str(text), "%Y-%m-%d %H:%M:%S").replace(tzinfo=SERVER_TZ)
-    except (TypeError, ValueError):
-        return _stamp(text)
+    s = str(text)
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            return datetime.strptime(s, fmt).replace(tzinfo=SERVER_TZ)
+        except ValueError:
+            pass
+    return None
 
 
 def _started_at(rec: dict) -> datetime | None:
     # "started_s" (to the second, 2026-11-20): drops are counted from it, and a farm stopped
     # and started again within one minute must not count the earlier one's last drops.
-    return _stamp_s(rec.get("started_s")) or _stamp(rec.get("started"))
+    return _stamp(rec.get("started_s")) or _stamp(rec.get("started"))
 
 
 def resolve_until(hhmm: str, now: datetime | None = None) -> datetime | None:
@@ -134,26 +130,7 @@ def resolve_until(hhmm: str, now: datetime | None = None) -> datetime | None:
     return when if when > now else when + timedelta(days=1)
 
 
-def _write_cfg(path: Path, values: dict) -> dict:
-    doc = json.loads(path.read_text(encoding="utf-8"))
-    doc.update(values)
-    atomic_write_text(path, json.dumps(doc, ensure_ascii=False, indent=1))
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
 SCHTASKS_TIMEOUT = 30
-
-
-def _decode_cli(raw: bytes | str | None) -> str:
-    """Decode Windows CLI output: UTF-8 when valid, otherwise Chinese Windows GBK/CP936."""
-    if not raw:
-        return ""
-    if isinstance(raw, str):
-        return raw.strip()
-    try:
-        return raw.decode("utf-8").strip()
-    except UnicodeDecodeError:
-        return raw.decode("gbk", "replace").strip()
 
 
 def _run_schtasks(args: list[str]) -> tuple[subprocess.CompletedProcess | None, str]:
@@ -181,7 +158,13 @@ def _run_once_task(task: str, bat: str, delete_failed: str) -> "tuple[str, str, 
         if res is None:
             return step, err, False
         if res.returncode != 0:
-            return step, _decode_cli(getattr(res, "stderr", None)) or _decode_cli(getattr(res, "stdout", None)), True
+            raw = getattr(res, "stderr", None) or getattr(res, "stdout", None) or ""
+            if isinstance(raw, bytes):
+                try:
+                    raw = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    raw = raw.decode("gbk", "replace")
+            return step, raw.strip(), True
     return "", "", False
 
 
@@ -262,12 +245,6 @@ def _line_time(line: str) -> "datetime | None":
 _LOG_READ_WARNED: set[str] = set()
 
 
-def _warn_log_read(key: str, msg: str, *args) -> None:
-    if key not in _LOG_READ_WARNED:
-        _LOG_READ_WARNED.add(key)
-        log.warning(msg, *args, exc_info=True)
-
-
 def quiet_minutes(now: datetime | None = None, since: "datetime | None" = None) -> "float | None":
     """Minutes since the farm last got anywhere. None when there is no log to read,
     or nothing to measure from.
@@ -289,8 +266,7 @@ def quiet_minutes(now: datetime | None = None, since: "datetime | None" = None) 
     if not f:
         return None
     now = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
-    last = None
-    first = None
+    last = first = None
     # OK-WW starts a new ok-script.log at midnight and renames the old one
     # (ok-script.2026-11-19.log). Reading the newest file alone, two seconds after the
     # 2026-11-20 00:00:00 switch the new file had no progress line yet, the floor fell
@@ -306,14 +282,12 @@ def quiet_minutes(now: datetime | None = None, since: "datetime | None" = None) 
     same = re.compile(re.escape(f.stem) + r"\.\d{4}-\d{2}-\d{2}" + re.escape(f.suffix) + "$")
     older = []
     for q in f.parent.iterdir() if f.parent.is_dir() else ():
-        if q == f or not same.match(q.name):
-            continue
-        try:
-            older.append((q.stat().st_mtime, q.name, q))
-        except OSError:
-            continue
-    older = [q for _m, _n, q in sorted(older, reverse=True)]
-    for q in [f, *older[:_OLDER_FILES]]:
+        if q != f and same.match(q.name):
+            try:
+                older.append((q.stat().st_mtime, q.name, q))
+            except OSError:
+                pass
+    for q in [f, *[q for _m, _n, q in sorted(older, reverse=True)][:_OLDER_FILES]]:
         if q is not f and since is not None:
             try:
                 if q.stat().st_mtime < since.timestamp():
@@ -329,14 +303,15 @@ def quiet_minutes(now: datetime | None = None, since: "datetime | None" = None) 
                 tail = fh.read().decode("utf-8", "replace")
         except OSError:
             log.debug("刷声骸：读取 OK-WW 日志失败（%s）", q, exc_info=True)
-            _warn_log_read(f"quiet:{q}", "刷声骸：读取 OK-WW 日志失败，停滞监控暂时失明")
+            if f"quiet:{q}" not in _LOG_READ_WARNED:
+                _LOG_READ_WARNED.add(f"quiet:{q}")
+                log.warning("刷声骸：读取 OK-WW 日志失败，停滞监控暂时失明", exc_info=True)
             if q is f:
                 return None
             continue
         _LOG_READ_WARNED.discard(f"quiet:{q}")
         for line in tail.splitlines():
-            at = _line_time(line)
-            if at is None:
+            if (at := _line_time(line)) is None:
                 continue
             first = at if first is None or at < first else first
             if _is_progress_line(line) and (last is None or at > last):
@@ -360,9 +335,7 @@ def progress_since(started: "datetime | None") -> "int | None":
     folder written since the start is read, so a night that crosses OK-WW's log
     rotation is counted whole."""
     lines = _lines_since(started)
-    if lines is None:
-        return None
-    return sum(1 for _at, line in lines if _is_progress_line(line))
+    return None if lines is None else sum(1 for _at, line in lines if _is_progress_line(line))
 
 
 def _lines_since(started: "datetime | None", only: str = "") -> "list[tuple[datetime, str]] | None":
@@ -378,20 +351,17 @@ def _lines_since(started: "datetime | None", only: str = "") -> "list[tuple[date
     try:
         files = {f} | {q for q in f.parent.glob("*.log*")
                        if same.match(q.name) and q.is_file() and q.stat().st_mtime >= started.timestamp()}
-        out = []
-        for q in files:
-            for line in q.read_text(encoding="utf-8", errors="replace").splitlines():
-                if only and only not in line:
-                    continue
-                at = _line_time(line)
-                if at is not None and at >= started:
-                    out.append((at, line))
+        out = [(at, line) for q in files
+               for line in q.read_text(encoding="utf-8", errors="replace").splitlines()
+               if (not only or only in line) and (at := _line_time(line)) is not None and at >= started]
         out.sort(key=lambda x: x[0])
         _LOG_READ_WARNED.discard(f"lines:{f}")
         return out
     except OSError:
         log.debug("刷声骸：读取 OK-WW 进展/掉落日志失败（%s）", f, exc_info=True)
-        _warn_log_read(f"lines:{f}", "刷声骸：读取 OK-WW 进展与掉落日志失败")
+        if f"lines:{f}" not in _LOG_READ_WARNED:
+            _LOG_READ_WARNED.add(f"lines:{f}")
+            log.warning("刷声骸：读取 OK-WW 进展与掉落日志失败", exc_info=True)
         return None
 
 
@@ -436,42 +406,9 @@ def drops_since(started: "datetime | None") -> "dict | None":
     return out
 
 
-def hits(drops: "dict | None", stat: str, sonata: str = "") -> int:
-    """How many of `drops` count toward the target: the stat, and the set when one is named."""
-    if not drops:
-        return 0
-    return drops["套装"].get((stat, sonata), 0) if sonata else drops.get(stat, 0)
-
-
 # The share of pickups expected to hit before any are seen: one stat in six, and one set in
 # two (the bosses drop two), as ETA_PRIOR pickups' worth of evidence.
 ETA_PRIOR = 12
-
-
-def eta_minutes(drops: "dict | None", stat: str, sonata: str, target: int,
-                minutes: float) -> "int | None":
-    """For the phone only - never a reason to stop (the owner, 2026-11-20: a time from a
-    probability is not 「完成」): about how many more minutes at this farm's pace.
-
-    Pickups per minute from this farm; the share of them that hit from this farm too, pulled
-    toward 1/6 (1/12 with a set) by ETA_PRIOR pickups, so one early hit or miss does not swing
-    it by hours. None before the first pickup."""
-    if not drops or minutes <= 0 or not drops.get("总捡"):
-        return None
-    total = drops["总捡"]
-    got = hits(drops, stat, sonata)
-    left = max(0, target - got)
-    prior = 1 / 6 / (2 if sonata else 1)
-    share = (got + prior * ETA_PRIOR) / (total + ETA_PRIOR)
-    return round(left / share * minutes / total)
-
-
-def unread(drops: "dict | None", sonata: str = "") -> int:
-    """Drops that might have been the target but could not be read: no stat, or (a set
-    named) no set."""
-    if not drops:
-        return 0
-    return drops["未读出"] + (drops["套装未读出"] if sonata else 0)
 
 
 _BOSS_STRING = re.compile(r"FarmEchoTask:boss_string is \[(.*)\]")
@@ -547,14 +484,10 @@ def stop_okww_script(sleep=time.sleep, clock=time.monotonic) -> str:
     step ends in about that long whatever pwsh does."""
     from ark_relay.features.preupdate import _stop_okww_python, okww_python_pids  # noqa: PLC0415
     end = clock() + STOP_SCRIPT_SECONDS
-
-    def left() -> float:
-        return max(1.0, end - clock())
-
-    _stop_okww_python(timeout=left())
+    _stop_okww_python(timeout=max(1.0, end - clock()))
     misses = 0
     while True:
-        pids = okww_python_pids(timeout=left())
+        pids = okww_python_pids(timeout=max(1.0, end - clock()))
         if pids == []:
             return ""
         if pids is None:
@@ -607,24 +540,19 @@ def stop_okww(sleep=time.sleep, clock=time.monotonic) -> str:
     / tasklist / schtasks calls keep their own guards and are not cut short.
     """
     end = clock() + STOP_OKWW_SECONDS
-
-    def left() -> float:
-        return max(1.0, end - clock())
-
+    left = lambda: max(1.0, end - clock())  # noqa: E731
     _, end_err = _run_schtasks(["/end", "/tn", TASK_NAME])
     if end_err:
         log.warning("收工：结束刷声骸计划任务失败（%s），继续停进程", end_err)
     from ark_relay.features.preupdate import _okww_quiesce, okww_python_pids  # noqa: PLC0415
     _okww_quiesce(sleep=sleep, left=left)
-    still = game_alive(left())
-    if not still:
+    if not (still := game_alive(left())):
         return ""
     _kill_on_desktop(pids=okww_python_pids(left()) or ())
     for _ in range(10):
         if clock() >= end:
             return "；**到时间还没确认关干净，最后一次看还开着的是：" + "、".join(still) + "，已交给我们这边去关**"
-        still = game_alive(left())
-        if not still:
+        if not (still := game_alive(left())):
             return ""
         sleep(1)
     return "；**游戏没关掉（" + "、".join(still) + "），已交给我们这边去关**"
@@ -736,8 +664,10 @@ def start(cfg, boss: int, until_hhmm: str, name: str = "",
     which = "Which Weekly Boss to Teleport" if weekly else "Which Boss Challenge to Teleport"
     wrote = {"Teleport to Boss": WEEKLY if weekly else "Boss Challenge", which: boss,
              "Boss Level": FARM_LEVEL, "Repeat Farm Count": BIG_COUNT}
-    back = _write_cfg(path, wrote)
-    if any(back.get(k) != v for k, v in wrote.items()):
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    doc.update(wrote)
+    atomic_write_text(path, json.dumps(doc, ensure_ascii=False, indent=1))
+    if any(json.loads(path.read_text(encoding="utf-8")).get(k) != v for k, v in wrote.items()):
         atomic_write_text(path, json.dumps(saved, ensure_ascii=False, indent=1))
         return False, "写进去之后读出来和写的不一样，设置已改回，没有开跑"
 
@@ -911,62 +841,54 @@ def tick(cfg, now: datetime | None = None) -> str:
     return tick_result(cfg, now)[0]
 
 
-def _retry_recover_closing(cfg, rec: dict, now: datetime) -> None:
-    """后台温和重试收尾未成功的收工（按 retry_at 每 5 分钟一次，满 MAX_CLOSE_RETRIES 次报警放手）。"""
-    retry_iso = rec.get("retry_at")
-    if retry_iso:
-        try:
-            due = datetime.fromisoformat(str(retry_iso))
-            if due.tzinfo is None:
-                due = due.replace(tzinfo=SERVER_TZ)
-            if now < due:
-                return
-        except ValueError:
-            pass
-    note, _saved = _stop_and_restore(cfg, rec.get("saved"), fresh_master=False)
-    st = _store(cfg.state_dir)
-    if not note:
-        st.pop("queues", "echo_farm_closing")
-        log.info("刷声骸：此前收工未彻底清理的状态现已全部恢复并还原配置")
-        return
-    retries = int(rec.get("retries") or 0) + 1
-    if retries >= MAX_CLOSE_RETRIES:
-        st.pop("queues", "echo_farm_closing")
-        log.debug("刷声骸：收工失败连续重试 %d 次仍未恢复，放弃继续重试（%s）", retries, note)
-        log.warning("刷声骸：收工失败后连续重试 %d 次仍未能清理恢复，已停止自动重试", retries)
-        return
-    rec["retries"] = retries
-    rec["close_error"] = note
-    rec["retry_at"] = (now + timedelta(seconds=CLOSE_RETRY_SECONDS)).isoformat()
-    st.set("queues", "echo_farm_closing", rec)
-
-
 def tick_result(cfg, now: datetime | None = None) -> "tuple[str, bool]":
     """tick(), and whether the wrap-up line says something went wrong (_finish): the
     engine pushes such a line to the group, a clean one to Server酱."""
     now = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
     if closing := closing_pending(cfg.state_dir):
-        _retry_recover_closing(cfg, closing, now)
-    rec = current(cfg.state_dir)
-    if not rec:
+        # 后台温和重试收尾未成功的收工（按 retry_at 每 5 分钟一次，满 MAX_CLOSE_RETRIES 次报警放手）。
+        due = None
+        if retry_iso := closing.get("retry_at"):
+            try:
+                due = datetime.fromisoformat(str(retry_iso))
+                if due.tzinfo is None:
+                    due = due.replace(tzinfo=SERVER_TZ)
+            except ValueError:
+                due = None
+        if due is None or now >= due:
+            note, _saved = _stop_and_restore(cfg, closing.get("saved"), fresh_master=False)
+            st = _store(cfg.state_dir)
+            if not note:
+                st.pop("queues", "echo_farm_closing")
+                log.info("刷声骸：此前收工未彻底清理的状态现已全部恢复并还原配置")
+            elif (retries := int(closing.get("retries") or 0) + 1) >= MAX_CLOSE_RETRIES:
+                st.pop("queues", "echo_farm_closing")
+                log.debug("刷声骸：收工失败连续重试 %d 次仍未恢复，放弃继续重试（%s）", retries, note)
+                log.warning("刷声骸：收工失败后连续重试 %d 次仍未能清理恢复，已停止自动重试", retries)
+            else:
+                closing.update(retries=retries, close_error=note,
+                               retry_at=(now + timedelta(seconds=CLOSE_RETRY_SECONDS)).isoformat())
+                st.set("queues", "echo_farm_closing", closing)
+    if not (rec := current(cfg.state_dir)):
         return "", False
-    until = deadline_of(rec)
-    if until is None:
+    if (until := deadline_of(rec)) is None:
         return _finish(cfg, "结束时刻读不出来，为安全起见停掉", failed=True)
     target = rec.get("target_count") if type(rec.get("target_count")) is int else 0
     if target > 0:
         # By main stat: done only when the count read off the toasts reaches the target.
         # Never by time or by an estimate (the owner, 2026-11-20: 「你拿一个概率的事件说任务
         # 已完成」); the deadline is a backstop and says the target was not met.
-        stat = rec.get("target_stat") or ""
-        sonata = rec.get("target_set") or ""
-        drops = drops_since(_started_at(rec))
-        got = hits(drops, stat, sonata)
+        stat, sonata = rec.get("target_stat") or "", rec.get("target_set") or ""
+        begun = _started_at(rec)
+        drops = drops_since(begun)
+        got = (drops["套装"].get((stat, sonata), 0) if sonata else drops.get(stat, 0)) if drops else 0
         if drops is not None:
-            begun = _started_at(rec)
-            spent = (now - begun).total_seconds() / 60.0 if begun else 0.0
-            seen = {"已出": got, "总捡": drops["总捡"], "未读出": unread(drops, sonata),
-                    "参考剩余分钟": eta_minutes(drops, stat, sonata, target, spent)}
+            total, spent = drops["总捡"], (now - begun).total_seconds() / 60.0 if begun else 0.0
+            prior = 1 / 6 / (2 if sonata else 1)
+            eta = (round(max(0, target - got) / ((got + prior * ETA_PRIOR) / (total + ETA_PRIOR)) * spent / total)
+                   if spent > 0 and total else None)
+            seen = {"已出": got, "总捡": total, "未读出": drops["未读出"] + (drops["套装未读出"] if sonata else 0),
+                    "参考剩余分钟": eta}
             if any(rec.get(k) != v for k, v in seen.items()):
                 rec.update(seen)
                 _store(cfg.state_dir).set("queues", "echo_farm", rec)
@@ -981,18 +903,11 @@ def tick_result(cfg, now: datetime | None = None) -> "tuple[str, bool]":
                            judge_progress=True, drops=drops)
     elif now >= until:
         return _finish(cfg, f"到点了（{user_clock(until, now)}）", judge_progress=True)
-    return _check_stall(cfg, rec, now)
-
-
-def _check_stall(cfg, rec: dict, now: datetime) -> "tuple[str, bool]":
-    """Restart a quiet farm after RESTART_QUIET_MINUTES; stop once STALL_MINUTES
-    pass without progress across restarts (or after MAX_RESTARTS)."""
     # Anchor silence at the current stall episode's start (stalled_since), not at
     # `restarted`: `restarted` moves forward on every 5-min relaunch, which clamped
     # quiet_minutes back to 0..5 min and made STALL_MINUTES (30 min) unreachable.
-    stalled = _stamp_s(rec.get("stalled_since"))
-    since = stalled or _stamp(rec.get("restarted")) or _started_at(rec)
-    quiet = quiet_minutes(now, since)
+    stalled = _stamp(rec.get("stalled_since"))
+    quiet = quiet_minutes(now, stalled or _stamp(rec.get("restarted")) or _started_at(rec))
     if quiet is None:
         return "", False
     if quiet < RESTART_QUIET_MINUTES:
@@ -1003,8 +918,7 @@ def _check_stall(cfg, rec: dict, now: datetime) -> "tuple[str, bool]":
     # Do not judge a run that only just started, and leave a relaunch time to write
     # its first line before deciding it is quiet again.
     for key in ("restarted", "started"):
-        when = _stamp(rec.get(key))
-        if when is not None:
+        if (when := _stamp(rec.get(key))) is not None:
             if (now - when).total_seconds() / 60.0 < RESTART_QUIET_MINUTES:
                 return "", False
             break
@@ -1023,20 +937,17 @@ def _check_stall(cfg, rec: dict, now: datetime) -> "tuple[str, bool]":
     if tries >= 1:
         log.warning("刷声骸：重开脚本没用，连游戏一起重启（第 %d 次）", tries + 1)
         stop_okww()
-    else:
+    elif why := stop_okww_script():
         # The game stays up on the first try, but the old OK-WW must not: a second
         # `pythonw main.py -t 2 -e` next to a live one has two scripts driving one game.
         # A script still listed at the end, or a list unreadable twice, gets the full
         # stop instead: a relaunch next to a script nobody can see is the case above.
-        why = stop_okww_script()
-        if why:
-            log.warning("刷声骸：旧的 OK-WW 脚本%s，连游戏一起关了再重开",
-                        "停不掉" if why == "running" else "停没停查了两次都查不到")
-            stop_okww()
+        log.warning("刷声骸：旧的 OK-WW 脚本%s，连游戏一起关了再重开",
+                    "停不掉" if why == "running" else "停没停查了两次都查不到")
+        stop_okww()
     ok, why = _launch()
-    rec["restarts"] = tries + 1
-    rec["restarted"] = now.strftime("%Y-%m-%d %H:%M")
-    rec["stalled_since"] = stalled.strftime("%Y-%m-%d %H:%M:%S")
+    rec.update(restarts=tries + 1, restarted=now.strftime("%Y-%m-%d %H:%M"),
+               stalled_since=stalled.strftime("%Y-%m-%d %H:%M:%S"))
     _store(cfg.state_dir).set("queues", "echo_farm", rec)
     if ok:
         log.warning("刷声骸：OK-WW 停了 %.0f 分钟，已经重开第 %d 次", quiet, tries + 1)

@@ -30,10 +30,9 @@ def _fmt_items(d: dict, limit: int | None = None) -> str:
         pairs = sorted(d.items(), key=lambda kv: -int(kv[1]))
     except (TypeError, ValueError):
         pairs = list(d.items())
-    if limit is None or len(pairs) <= limit:
-        return " ".join(f"{k}×{v}" for k, v in pairs)
     out = [f"{k}×{v}" for k, v in pairs[:limit]]
-    out.append(f"…另{len(pairs) - limit}项")
+    if limit is not None and len(pairs) > limit:
+        out.append(f"…另{len(pairs) - limit}项")
     return " ".join(out)
 
 
@@ -84,41 +83,6 @@ def _row(label: str, parts: list[str]) -> str:
     return f"· {label}　" + ("；".join(x for x in parts if x) or "—")
 
 
-def _block_maa(e: dict, raw: dict, finished: datetime) -> tuple[list[str], ...]:
-    """The five rows for one Arknights run: 做了 / 消耗 / 产出 / 剩余 / 备注.
-
-    Stage names, sanity, sanity potions and recruitment exist only for MAA.
-    The five returned lists are ordered per _LABELS; _block assembles them into
-    the five rows.
-    """
-    did: list[str] = []
-    cost: list[str] = []
-    out: list[str] = []
-    left: list[str] = []
-    notes: list[str] = []
-    if stages := raw.get("stages"):
-        did.append("刷 " + "、".join(stages) + (f" ×{t}" if (t := raw.get("run_times")) else ""))
-    elif not raw.get("sanity_spent"):
-        # Combat off: the run only does base, recruitment and rewards.
-        did.append("只做日常（未刷关卡）")
-    if raw.get("sanity_spent") or raw.get("medicine_used"):
-        cost.append(f"理智 {raw.get('sanity_spent') or 0}，吃药 {raw.get('medicine_used') or 0}")
-    if drops := _fmt_items(e.get("drops") or {}):
-        out.append(drops)
-    # MAA records sanity 0 also for a run that never read it (combat off), so a
-    # 0 is printed only when something was fought.
-    fought = bool(raw.get("stages") or raw.get("sanity_spent"))
-    if e.get("sanity") is not None and (fought or e.get("sanity")):
-        s = f"理智 {e['sanity']}"
-        if full := _sanity_full(e.get("sanity_full_at"), finished):
-            s += "，" + full
-        left.append(s)
-    if recruits := _fmt_items(e.get("recruits") or {}):
-        notes.append("公招 " + recruits)
-
-    return did, cost, out, left, notes
-
-
 def _block_okww(raw: dict, finished: datetime) -> tuple[list[str], ...]:
     """The five rows for one Wuthering Waves (OK-WW) run: 做了 / 消耗 / 产出 / 剩余 / 备注.
 
@@ -128,19 +92,13 @@ def _block_okww(raw: dict, finished: datetime) -> tuple[list[str], ...]:
     The five returned lists are ordered per _LABELS; _block assembles them into
     the five rows.
     """
-    did: list[str] = []
-    cost: list[str] = []
-    out: list[str] = []
-    left: list[str] = []
-    notes: list[str] = []
-    runs = raw.get("okww_runs") or 0
-    farm = raw.get("okww_farm") or "模拟领域"
+    did, cost, out, left, notes = [], [], [], [], []
+    runs, farm = raw.get("okww_runs") or 0, raw.get("okww_farm") or "模拟领域"
     if runs:
         dbl = raw.get("okww_runs_double") or 0
         did.append(f"刷 {farm} ×{runs}" + ("（双倍）" if dbl == runs else f"（双倍 {dbl}）" if dbl else ""))
     if raw.get("okww_stamina_spent") or raw.get("okww_backup_spent"):
-        cost.append(f"波片 {raw.get('okww_stamina_spent') or 0}，"
-                    f"备用体力 {raw.get('okww_backup_spent') or 0}")
+        cost.append(f"波片 {raw.get('okww_stamina_spent') or 0}，备用体力 {raw.get('okww_backup_spent') or 0}")
     if n := raw.get("okww_weekly_topup_unread"):
         # 周本使用备用体力属正常业务行为，日报仅呈现客观事实，不带「日志里没记」类异常措辞。
         cost.append(f"另有周本领奖 {n} 次用备用体力补足")
@@ -148,8 +106,7 @@ def _block_okww(raw: dict, finished: datetime) -> tuple[list[str], ...]:
         out.append(drops)
     elif runs:
         out.append(str(raw.get("okww_farm_reward") or "副本奖励"))
-    wl = raw.get("okww_stamina_left")
-    if wl is not None:
+    if (wl := raw.get("okww_stamina_left")) is not None:
         back = raw.get("okww_backup_stamina")
         s = f"波片 {wl}/240" + (f"，备用 {back}" if back is not None else "")
         if not (raw.get("okww_stamina_left_exact") or raw.get("okww_stopped")):
@@ -160,15 +117,12 @@ def _block_okww(raw: dict, finished: datetime) -> tuple[list[str], ...]:
     for step in raw.get("okww_steps") or []:
         # 已在「做了」列出的刷本步骤不重复；只收明确正常完成的步骤（正向白名单），
         # 其余一律不进日报（异常由群报警与技术日志汇报）。
-        if any(k in step for k in ("模拟领域", "凝素领域", "无音区")):
-            continue
-        if okww_step_fine(step):
+        if not any(k in step for k in ("模拟领域", "凝素领域", "无音区")) and _OKWW_STEP_FINE.fullmatch(str(step)):
             notes.append(step)
     if raw.get("okww_nest_full") and not any("残象聚落" in n or "残像聚落" in n for n in notes):
         notes.append("残象聚落（已刷满）")
     if raw.get("okww_daily_done_at_start"):
         notes.append("今日日常此前已完成，本轮仅领奖")
-
     return did, cost, out, left, notes
 
 
@@ -181,11 +135,6 @@ _OKWW_STEP_FINE = re.compile(
     r"|周常乐园（本周已完成）)")
 
 
-def okww_step_fine(step) -> bool:
-    """Whether an okww_steps line is one of the plainly-done shapes (the daily report's whitelist)."""
-    return bool(_OKWW_STEP_FINE.fullmatch(str(step)))
-
-
 def _block_maaend(e: dict, raw: dict, finished: datetime,
                   footnote: "list[str] | None" = None) -> tuple[list[str], ...]:
     """The five rows for one Endfield (MaaEnd) run: 做了 / 消耗 / 产出 / 剩余 / 备注.
@@ -196,11 +145,7 @@ def _block_maaend(e: dict, raw: dict, finished: datetime,
     The five returned lists are ordered per _LABELS; _block assembles them into
     the five rows.
     """
-    did: list[str] = []
-    cost: list[str] = []
-    out: list[str] = []
-    left: list[str] = []
-    notes: list[str] = []
+    did, cost, out, left, notes = [], [], [], [], []
     farm = raw.get("maaend_farm")
     runs = raw.get("maaend_farm_runs") or raw.get("protocol_runs") or 0
     if farm:
@@ -212,8 +157,7 @@ def _block_maaend(e: dict, raw: dict, finished: datetime,
         if raw.get("maaend_medicine"):
             cost.append(f"加强剂 {raw['maaend_medicine']}")
     elif raw.get("maaend_sanity_spent") or raw.get("maaend_medicine"):
-        cost.append(f"理智 {raw.get('maaend_sanity_spent') or 0}，"
-                    f"加强剂 {raw.get('maaend_medicine') or 0}")
+        cost.append(f"理智 {raw.get('maaend_sanity_spent') or 0}，加强剂 {raw.get('maaend_medicine') or 0}")
     elif farm and raw.get("sanity_exhausted") and not runs:
         cost.append("理智不足，一次没开成")
     if drops := _fmt_items(raw.get("maaend_farm_drops") or {}):
@@ -221,35 +165,26 @@ def _block_maaend(e: dict, raw: dict, finished: datetime,
     if e.get("sanity") is not None:
         s = f"理智 {e['sanity']}"
         if cap := raw.get("sanity_cap"):
-            s += f"/{cap}"
-            if e["sanity"] > cap:
-                s += "（已超上限，理智在溢出）"
+            s += f"/{cap}" + ("（已超上限，理智在溢出）" if e["sanity"] > cap else "")
         if full := _sanity_full(e.get("sanity_full_at"), finished):
             s += "，" + full
         left.append(s)
-    done = _maaend_listed(raw)
-    skipped = raw.get("maaend_tasks_skipped") or {}
     # 日报严格白名单：仅列有证据确认已完成的正常日常任务；
     # 失败、无证据、没读到、没走通、受阻路线全部由企微群告警负责，绝对 0 字节进日报。
-    unverified = maaend_unverified(raw)
-    done = [t for t in done if t not in unverified]
-    if done:
-        if len(done) <= 3 or (footnote is not None and footnote[:len(done)] != done):
-            n = "做了 " + "、".join(done)
-        else:
-            n = f"日常 1-{len(done)} 项完成"
-        notes.append(n)
+    unverified = set(maaend_unverified(raw))
+    if done := [t for t in _maaend_listed(raw) if t not in unverified]:
+        notes.append("做了 " + "、".join(done) if len(done) <= 3 or (footnote is not None and footnote[:len(done)] != done)
+                     else f"日常 1-{len(done)} 项完成")
     if total := raw.get("maaend_collect_total"):
         # 日报仅呈现正常完成的采集路线数，不拼接「没走通」「撞上战斗中无法使用」报错明细
-        done_cnt = int(raw.get("maaend_collect_done") or 0)
-        if done_cnt:
+        if done_cnt := int(raw.get("maaend_collect_done") or 0):
             notes.append(f"自动采集 {done_cnt}/{total} 条走通")
     elif routes := raw.get("maaend_collect_routes"):
         notes.append(f"自动采集 {routes} 条路线")
     elif wd := raw.get("maaend_collect_skipped"):
         notes.append(f"自动采集 今天{wd}不是采集日（排班只有周一、周四），按排班跳过，没走路线")
     # 自动采集 has its own sentence above; the rest are said here, by name.
-    if other := [(n, wd) for n, wd in skipped.items() if "自动采集" not in n]:
+    if other := [(n, wd) for n, wd in (raw.get("maaend_tasks_skipped") or {}).items() if "自动采集" not in n]:
         notes.append("按排班跳过、没有做：" + "、".join(f"{n}（今天{wd}）" for n, wd in other))
     if isinstance(sw := raw.get("maaend_essence_filler"), dict):
         # The relay then switched 基质刷取 to filler mode (features/essence/essence.step).
@@ -259,24 +194,37 @@ def _block_maaend(e: dict, raw: dict, finished: datetime,
         # either already owned before farming or finished after farming in this run.
         notes.append(texts.ESSENCE_TARGET_MET_AFTER_FARM if raw.get("maaend_farm_runs")
                      else texts.ESSENCE_TARGET_MET)
-
     return did, cost, out, left, notes
 
 
 def _rows_for(e: dict, finished: datetime, footnote: "list[str] | None" = None) -> tuple[list[str], ...]:
     """The five lists for one run, before they are turned into rows; `footnote`
     is the day's Endfield daily key (ledger_report.footnote_tasks)."""
-    raw = e.get("raw") or {}
-    script = e.get("script")
-    rows: tuple[list[str], ...] = ([], [], [], [], [])
-
-    if script == "MAA":
-        rows = _block_maa(e, raw, finished)
-    elif script == "OK-WW":
-        rows = _block_okww(raw, finished)
-    elif script == "MaaEnd":
-        rows = _block_maaend(e, raw, finished, footnote)
-    return rows
+    raw, script = e.get("raw") or {}, e.get("script")
+    if script == "OK-WW":
+        return _block_okww(raw, finished)
+    if script == "MaaEnd":
+        return _block_maaend(e, raw, finished, footnote)
+    if script != "MAA":
+        return ([], [], [], [], [])
+    did, cost, out, left, notes = [], [], [], [], []
+    if stages := raw.get("stages"):
+        did.append("刷 " + "、".join(stages) + (f" ×{t}" if (t := raw.get("run_times")) else ""))
+    elif not raw.get("sanity_spent"):
+        # Combat off: the run only does base, recruitment and rewards.
+        did.append("只做日常（未刷关卡）")
+    if raw.get("sanity_spent") or raw.get("medicine_used"):
+        cost.append(f"理智 {raw.get('sanity_spent') or 0}，吃药 {raw.get('medicine_used') or 0}")
+    if drops := _fmt_items(e.get("drops") or {}):
+        out.append(drops)
+    # MAA records sanity 0 also for a run that never read it (combat off), so a
+    # 0 is printed only when something was fought.
+    if e.get("sanity") is not None and (raw.get("stages") or raw.get("sanity_spent") or e.get("sanity")):
+        full = _sanity_full(e.get("sanity_full_at"), finished)
+        left.append(f"理智 {e['sanity']}" + (f"，{full}" if full else ""))
+    if recruits := _fmt_items(e.get("recruits") or {}):
+        notes.append("公招 " + recruits)
+    return did, cost, out, left, notes
 
 
 def _block(e: dict, finished: datetime) -> list[str]:
@@ -322,12 +270,8 @@ A record booked before raw['tasks_trail'] existed (no such key) is read by the r
         shot = set(raw.get("tasks_shot") or [])
         return [t for t in _maaend_listed(raw) if not ev.get(t) and t not in shot]
     trail = raw.get("tasks_trail") or {}
-
-    def backed(t: str) -> bool:
-        if isinstance(trail.get(t), dict):
-            return bool(trail[t].get("ok"))
-        return bool(ev.get(t))
-    return [t for t in _maaend_listed(raw) if not backed(t)]
+    return [t for t in _maaend_listed(raw)
+            if not (bool(trail[t].get("ok")) if isinstance(trail.get(t), dict) else bool(ev.get(t)))]
 
 
 def maaend_unbacked_why(raw: dict, task: str) -> str:
@@ -379,27 +323,16 @@ def format_failure(rec: RunRecord, diagnosis: str = "") -> tuple[str, str]:
         lines += ["", texts.SANITY_UNREAD]
     if diagnosis:
         lines += ["", "─" * 12, diagnosis]
-    if claim := (rec.raw or {}).get("maaend_claim_lines"):
-        lines += _claim_block(claim)
-    # The evidence bundle link is part of this alarm (no push of its own).
-    if page := (rec.raw or {}).get("evidence_page"):
-        lines += ["", f"证据包：{page}"]
-    return title, "\n".join(lines)
-
-
-def _claim_block(claim: dict) -> list[str]:
-    """The raw MaaEnd lines of an essence failure right after the claim click with no
-    storage-full notice (collector_maaend.claim_lines), under plain headings."""
-    out: list[str] = []
-    for task, part in (claim or {}).items():
+    for task, part in (raw.get("maaend_claim_lines") or {}).items():
         if not isinstance(part, dict):
             continue
-        out += ["", f"{task}：点了确认领取之后任务失败，没看到仓储已满的提示。", texts.CLAIM_LINES_RUN, *(part.get("run") or [])]
-        if part.get("fw"):
-            out += [texts.CLAIM_LINES_FW, *part["fw"]]
-        else:
-            out.append(f"同一段时间的终末地框架日志：没读到（{part.get('fw_why') or '没有'}）")
-    return out
+        lines += ["", f"{task}：点了确认领取之后任务失败，没看到仓储已满的提示。", texts.CLAIM_LINES_RUN, *(part.get("run") or [])]
+        lines += ([texts.CLAIM_LINES_FW, *part["fw"]] if part.get("fw")
+                  else [f"同一段时间的终末地框架日志：没读到（{part.get('fw_why') or '没有'}）"])
+    # The evidence bundle link is part of this alarm (no push of its own).
+    if page := raw.get("evidence_page"):
+        lines += ["", f"证据包：{page}"]
+    return title, "\n".join(lines)
 
 
 def _fmt_failed(names: list[str], limit: int = 3, causes: dict | None = None) -> str:
@@ -493,56 +426,25 @@ def episode_kinds(entries: list[dict]) -> dict[str, str]:
                 # it, and none is needed.
                 kinds[e["run_id"]] = "update"
             if e.get("ok"):
-                if any((x.get("raw") or {}).get("maaend_update_restart") for x in streak):
-                    # A MaaEnd update restart explains only its own attempt, not
-                    # the other failures in the streak.
-                    for x in streak:
-                        if (x.get("raw") or {}).get("maaend_update_restart"):
-                            kinds.setdefault(x["run_id"], "update")
-                else:
-                    # A transitional record (「游戏更新成功，即将重启任务」) explains only
-                    # itself; the real failures in the same streak stay failures.
-                    for x in streak:
-                        if x.get("transitional"):
-                            kinds.setdefault(x["run_id"], "update")
+                by_restart = any((x.get("raw") or {}).get("maaend_update_restart") for x in streak)
+                # A MaaEnd update restart explains only its own attempt, not the other failures in the streak;
+                # a transitional record (「游戏更新成功，即将重启任务」) explains only itself.
+                for x in streak:
+                    if ((x.get("raw") or {}).get("maaend_update_restart") if by_restart else x.get("transitional")):
+                        kinds.setdefault(x["run_id"], "update")
                 streak = []
             else:
                 streak.append(e)
     return kinds
 
 
-def _ran_later(e: dict, entries: list[dict]) -> bool:
-    """Whether the same script and user ran again after this run that day."""
-    return any(x is not e and x.get("script") == e.get("script") and x.get("user") == e.get("user")
-               and (x.get("started") or "") > (e.get("started") or "") for x in entries)
-
-
 _KIND_ICON = {"update": "↪️", "maintenance": "⏸", "nosanity": "🟡", "manual": "⏹"}
-
-
-_KIND_NOTE = {"update": "游戏更新后重跑",
-              "manual": "被停一切中途停掉，本轮已中止",
-              "maintenance": "官方维护或客户端待更新，本轮跳过",
-              "nosanity": "理智不够这关的费用，本轮未刷"}
-
-
-def _collapse_retries(entries: list[dict], kinds: dict) -> list[tuple[dict, list[dict]]]:
-    """Consecutive "nosanity" records of one script become one row.
-
-    AUTO-MAS retries a failed phase up to three times, which would list three
-    identical 🟡 rows. The row keeps the first record's data and spans to the
-    last attempt's finish.
-    """
-    out: list[tuple[dict, list[dict]]] = []
-    for e in entries:
-        kind = kinds.get(e["run_id"], "")
-        if out and kind == "nosanity":
-            prev, group = out[-1]
-            if prev["script"] == e["script"] and kinds.get(prev["run_id"], "") == kind:
-                group.append(e)
-                continue
-        out.append((e, [e]))
-    return out
+_KIND_NOTE = {
+    "update": "游戏更新后重跑",
+    "manual": "被停一切中途停掉，本轮已中止",
+    "maintenance": "官方维护或客户端待更新，本轮跳过",
+    "nosanity": "理智不够这关的费用，本轮未刷",
+}
 
 
 def _skipped_gathering_only(e: dict, raw: dict) -> bool:
@@ -570,17 +472,14 @@ def retried_notes(entries: list[dict]) -> dict[str, str]:
             continue
         want = set(e["failed_tasks"])
         for later in entries:
-            if later is e or not later.get("ok"):
+            lraw = later.get("raw") or {}
+            # stopped by the red button: it did not "get them later"; a Routine round is no retry of Annihilation (2026-10-26)
+            if (later is e or not later.get("ok") or lraw.get("manual_stop")
+                    or maa_mode(later) != maa_mode(e)
+                    or later.get("script") != e.get("script") or later.get("user") != e.get("user")
+                    or (later.get("started") or "") <= (e.get("started") or "")):
                 continue
-            if (later.get("raw") or {}).get("manual_stop"):
-                continue          # stopped by the red button: it did not "get them later"
-            if maa_mode(later) != maa_mode(e):
-                continue          # a Routine round is no retry of Annihilation (2026-10-26)
-            if later.get("script") != e.get("script") or later.get("user") != e.get("user"):
-                continue
-            if (later.get("started") or "") <= (e.get("started") or ""):
-                continue
-            done = set((later.get("raw") or {}).get("tasks_done") or [])
+            done = set(lraw.get("tasks_done") or [])
             # 「超时」 names no task: a later success of the same script covers it.
             # Every task the record does name still has to be in that success.
             named = {t for t in want if "超时" not in t}
@@ -592,9 +491,7 @@ def retried_notes(entries: list[dict]) -> dict[str, str]:
                 # (its own record not read included) is not 「做成了」 (the day's title
                 # counts it as unverified); the others the retry did are 做成了. A 「超时」
                 # item goes with the done ones: the later success is what covers it.
-                lraw = later.get("raw") or {}
-                end = later.get("script") == "MaaEnd"
-                bare = named & set(maaend_unverified(lraw)) if end else set()
+                bare = named & set(maaend_unverified(lraw)) if later.get("script") == "MaaEnd" else set()
                 out[e["run_id"]] = texts.retry_outcome(
                     sorted(want), when, [t for t in sorted(want) if t not in bare], sorted(bare))
                 break
@@ -611,9 +508,8 @@ def footnote_tasks(entries: list[dict]) -> list[str]:
         raw = e.get("raw") or {}
         unverified = set(maaend_unverified(raw))
         # The same list the run's row counts (ledger_rows._block_maaend).
-        done = [t for t in _maaend_listed(raw) if t not in unverified]
         # The longest list of the day, whether or not that run was marked failed.
-        if len(done) > len(best):
+        if len(done := [t for t in _maaend_listed(raw) if t not in unverified]) > len(best):
             best = done
     return best
 
@@ -682,13 +578,6 @@ def shift_of(started: "str | datetime", shifts: "list[tuple[str, str]] | None") 
     return best
 
 
-def _next_shift_minute(started: datetime, shifts: "list[tuple[str, str]] | None") -> "int | None":
-    at = started.astimezone(SERVER_TZ)
-    now_min = at.hour * 60 + at.minute
-    later = [m for _, hhmm in shifts or [] if (m := _minute_of(hhmm)) is not None and m > now_min]
-    return min(later) if later else None
-
-
 def later_success(entries: list[dict], failed: dict,
                   shifts: "list[tuple[str, str]] | None") -> "tuple[str, bool] | None":
     """(HH:MM, by hand) of the run that made `failed` up the same day, or None.
@@ -700,13 +589,14 @@ def later_success(entries: list[dict], failed: dict,
         after = datetime.fromisoformat(str(failed.get("started")))
     except (TypeError, ValueError):
         return None
-    nxt = _next_shift_minute(after, shifts) if shifts else None
+    after_local = after.astimezone(SERVER_TZ)
+    after_min = after_local.hour * 60 + after_local.minute
+    later_m = [m for _, hhmm in (shifts or []) if (m := _minute_of(hhmm)) is not None and m > after_min]
+    nxt = min(later_m) if later_m else None
     for e in entries:
-        if not e.get("ok") or manual_stop(e) or e.get("incomplete"):
-            continue
-        if e.get("script") != failed.get("script") or e.get("user") != failed.get("user"):
-            continue
-        if maa_mode(e) != maa_mode(failed):
+        if (not e.get("ok") or manual_stop(e) or e.get("incomplete")
+                or e.get("script") != failed.get("script") or e.get("user") != failed.get("user")
+                or maa_mode(e) != maa_mode(failed)):
             continue
         try:
             at = datetime.fromisoformat(str(e.get("started")))
@@ -723,12 +613,6 @@ def later_success(entries: list[dict], failed: dict,
             continue
         return _hm(at), hand
     return None
-
-
-def _no_exit_note(e: dict) -> str:
-    idle = (e.get("raw") or {}).get("maaend_no_self_exit")
-    tail = f"（空等 {idle} 分钟）" if idle else ""
-    return f"{_game(e.get('script'))}任务全完成，但跑完没自己退出{tail}"
 
 
 def day_unverified_items(entries: list[dict]) -> list[tuple[str, list[str]]]:
@@ -749,16 +633,14 @@ def day_unverified_items(entries: list[dict]) -> list[tuple[str, list[str]]]:
     for e in entries:
         if manual_stop(e):
             continue
-        raw = e.get("raw") or {}
-        script = e.get("script")
+        raw, script = e.get("raw") or {}, e.get("script")
         if script == "MaaEnd":
-            unv = maaend_unverified(raw)
+            unv = set(maaend_unverified(raw))
             for t in _maaend_listed(raw):
                 end_listed[t] = None
                 if t not in unv:
                     end_ok.add(t)
-        elif (script == "MAA" and raw.get("annihilation") and e.get("ok")
-              and not raw.get("maa_sanity_short")):
+        elif script == "MAA" and raw.get("annihilation") and e.get("ok") and not raw.get("maa_sanity_short"):
             # Only where the report would otherwise say it was fought or already
             # full; a run short of sanity or a failed one is said as such.
             anni = True
@@ -767,14 +649,11 @@ def day_unverified_items(entries: list[dict]) -> list[tuple[str, list[str]]]:
             anni_ok = anni_ok or bool(raw.get("annihilation_progress") or raw.get("annihilation_official"))
         elif script == "OK-WW":
             for step in raw.get("okww_steps") or []:
-                name = step.split("（", 1)[0]
-                if UNVERIFIED_STEP in step:
-                    ww_unv[name] = None
-                else:
-                    ww_ok.add(name)
+                (ww_unv.__setitem__(step.split("（", 1)[0], None) if UNVERIFIED_STEP in step
+                 else ww_ok.add(step.split("（", 1)[0]))
             for step in raw.get("okww_step_errors") or []:
                 s = str(step)
-                if UNVERIFIED_STEP in s or "没读到" in s or "不算完成" in s:
+                if UNVERIFIED_STEP in s or "没读到" in s:
                     ww_unv[s.split("（", 1)[0]] = None
     out = []
     if items := [t for t in end_listed if t not in end_ok]:
@@ -791,52 +670,11 @@ def day_unverified(entries: list[dict]) -> list[tuple[str, int]]:
     return [(s, len(items)) for s, items in day_unverified_items(entries)]
 
 
-def _daily_head(kinds: dict, all_green: bool = True) -> str:
-    """日报白名单标题：仅在当日无失败、无未干完、无缺证据项时展示全绿标题；
-    存在任何已省略异常时仅用中性标题「今日日报」，严禁误标全绿，也严禁把报错词塞进日报标题。
-    """
-    if not all_green:
-        return "今日日报"
-    if manual := sum(1 for k in kinds.values() if k == "manual"):
-        return "其余全绿 ✅（" + ("有一趟" if manual == 1 else f"有 {manual} 趟") + "被手动停止）"
-    if "nosanity" in kinds.values():
-        return "全绿 ✅（有一关理智不够没打）"
-    if "maintenance" in kinds.values():
-        return "维护日跳过，其余全绿 ✅"
-    return "全绿 ✅"
-
-
-def _maaend_restart(e: dict) -> bool:
-    """AUTO-MAS's record for a MaaEnd that exited before writing a line: it
-    restarted for its own update (「未捕获到日志」). Matched on the text, not the
-    `transitional` flag, because older ledger entries do not carry the flag."""
-    return "未捕获到日志" in str((e.get("raw") or {}).get("maaend_result") or "")
-
-
 def _launch_miss(e: dict) -> bool:
     """A record AUTO-MAS wrote for an attempt that never ran (emulator launch miss,
     or MaaEnd restarting for its own update - 「未捕获到日志」)."""
-    if _maaend_restart(e):
-        return True
-    return (not e.get("ok")
-            and any("模拟器启动失败" in str(t) for t in (e.get("failed_tasks") or [])))
-
-
-def fold_launch_misses(entries: list[dict], shifts: "list[tuple[str, str]] | None" = None) -> list[dict]:
-    """`entries` without the launch misses (_launch_miss) a later success of the same script and
-    account in the same shift (shift_of; the same day when the shifts are not known) made good.
-    A launch miss nothing made good stays: it is that script's failure for the shift."""
-    def key(e: dict) -> tuple:
-        return (e.get("script"), e.get("user"), shift_of(e.get("started") or "", shifts) if shifts else "")
-
-    out = []
-    for e in entries:
-        if _launch_miss(e) and any(
-                x.get("ok") and key(x) == key(e) and (x.get("started") or "") > (e.get("started") or "")
-                for x in entries):
-            continue
-        out.append(e)
-    return out
+    return ("未捕获到日志" in str((e.get("raw") or {}).get("maaend_result") or "")
+            or (not e.get("ok") and any("模拟器启动失败" in str(t) for t in (e.get("failed_tasks") or []))))
 
 
 def _warn_bad_ledger_lines(p: Path, bad_lines: list[tuple[str, str]]) -> None:
@@ -929,56 +767,6 @@ def _incomplete_note(text: str) -> str:
     return ("没按你的设置跑：" if reset else "没干完：") + why
 
 
-def _annihilation_note(raw: dict) -> str:
-    """剿灭轮次白名单备注：仅呈现已读到的正常进度或森空岛官方已满数据；读不到返回空串省略，绝不写「没读到」。"""
-    prog = raw.get("annihilation_progress")
-    off = raw.get("annihilation_official") or {}
-    if prog and prog[0] >= prog[1]:
-        return f"本周剿灭已打满（{prog[0]}/{prog[1]}）"
-    if prog:
-        return f"本周剿灭进度 {prog[0]}/{prog[1]}"
-    if off:
-        return (f"终端里没有剿灭入口，MAA 没打；森空岛官方数据本周剿灭已满"
-                f"（{off.get('current')}/{off.get('total')}，{str(off.get('read_at', ''))[11:16]} 读）")
-    return ""
-
-
-def _maaend_sanity_missing(raw: dict) -> bool:
-    """判断终末地这一趟是否存在理智消耗读数异常或缺失（有刷图但没读到理智消耗）。"""
-    if raw.get("maaend_sanity_unfit"):
-        return True
-    farm = raw.get("maaend_farm")
-    runs = raw.get("maaend_farm_runs") or raw.get("protocol_runs") or 0
-    return bool(
-        farm and runs
-        and not raw.get("maaend_sanity_spent")
-        and not raw.get("maaend_medicine")
-        and not raw.get("sanity_exhausted")
-    )
-
-
-def _maaend_collect_partial_fail(raw: dict) -> bool:
-    """判断终末地自动采集是否存在未走通路线或完成路线数少于总路线数。"""
-    if raw.get("maaend_collect_failed"):
-        return True
-    total = int(raw.get("maaend_collect_total") or 0)
-    if total > 0:
-        done_cnt = int(raw.get("maaend_collect_done") or 0)
-        if done_cnt < total:
-            return True
-    return False
-
-
-def _okww_step_unread(raw: dict) -> bool:
-    """判断鸣潮步骤列表或拆分后的报错步骤中是否包含未核实、没读到或异常项。"""
-    if raw.get("okww_step_errors"):
-        return True
-    return any(
-        UNVERIFIED_STEP in str(step) or "没读到" in str(step)
-        for step in (raw.get("okww_steps") or [])
-    )
-
-
 def format_daily(day: str, entries: list[dict], prose: str = "",
                  plan: str = "", tech: "list[str] | None" = None,
                  shifts: "list[tuple[str, str]] | None" = None,
@@ -991,28 +779,38 @@ def format_daily(day: str, entries: list[dict], prose: str = "",
       或外部当日异常（extra_anomalies：采集补跑失败、脚本补跑失败、关卡门拦截），标题必为中性「今日日报」，绝不误标全绿。
     """
     tech = tech if tech is not None else []
-    restarts = sum(1 for e in entries if _maaend_restart(e))
-    if restarts:
+    if restarts := sum(1 for e in entries if "未捕获到日志" in str((e.get("raw") or {}).get("maaend_result") or "")):
         tech.append(f"终末地装新版后自己重启 {restarts} 次")
-    entries = fold_launch_misses(entries, shifts)
+    skeys = {id(e): (e.get("script"), e.get("user"), shift_of(e.get("started") or "", shifts) if shifts else "") for e in entries}
+    entries = [
+        e for e in entries
+        if not (_launch_miss(e) and any(
+            x.get("ok") and skeys[id(x)] == skeys[id(e)] and (x.get("started") or "") > (e.get("started") or "")
+            for x in entries))
+    ]
     if not entries:
         return f"📋 {day} 日报", "今天没有任何运行记录。"
 
     kinds = episode_kinds(entries)
-    no_exit = [e for e in entries if e["ok"] and "maaend_no_self_exit" in (e.get("raw") or {})
-               and not e.get("incomplete")]
-    for e in no_exit:
-        tech.append(f"{e['run_id']} {_no_exit_note(e)}")
+    for e in entries:
+        if e["ok"] and "maaend_no_self_exit" in (eraw := e.get("raw") or {}) and not e.get("incomplete"):
+            idle = eraw.get("maaend_no_self_exit")
+            tech.append(f"{e['run_id']} {_game(e.get('script'))}任务全完成，但跑完没自己退出{f'（空等 {idle} 分钟）' if idle else ''}")
 
     foot = footnote_tasks(entries)
     lines: list[str] = []
     shown_kinds: dict[str, str] = {}
     has_anomalies = bool(extra_anomalies or day_unverified_items(entries))
-    for e, attempts in _collapse_retries(entries, kinds):
-        started = datetime.fromisoformat(e["started"])
-        finished = datetime.fromisoformat(attempts[-1]["finished"])
-        raw = e.get("raw") or {}
-        kind = kinds.get(e["run_id"], "")
+    grouped: list[tuple[dict, list[dict]]] = []
+    for e in entries:
+        k = kinds.get(e["run_id"], "")
+        if grouped and k == "nosanity" and grouped[-1][0]["script"] == e["script"] and kinds.get(grouped[-1][0]["run_id"], "") == k:
+            grouped[-1][1].append(e)
+        else:
+            grouped.append((e, [e]))
+    for e, attempts in grouped:
+        started, finished = datetime.fromisoformat(e["started"]), datetime.fromisoformat(attempts[-1]["finished"])
+        raw, kind = e.get("raw") or {}, kinds.get(e["run_id"], "")
         if _skipped_gathering_only(e, raw):
             continue
         # 证据包链接仅记入技术日志
@@ -1035,15 +833,17 @@ def format_daily(day: str, entries: list[dict], prose: str = "",
                 fail_line += f"；未走通：{'、'.join(cf)}"
             tech.append(f"{e['run_id']} {fail_line}")
             continue
+        span_s = _span(started, finished, e.get("duration_known", True))
         if kind:
             shown_kinds[e["run_id"]] = kind
-            icon = _KIND_ICON[kind]
             tag = "（剿灭检查）" if raw.get("annihilation") else ""
             tries = f"　连试 {len(attempts)} 次" if len(attempts) > 1 else ""
-            lines.append(icon + f" {_game(e['script'])}{tag}　"
-                         + _span(started, finished, e.get("duration_known", True)) + tries)
+            lines.append(f"{_KIND_ICON[kind]} {_game(e['script'])}{tag}　{span_s}{tries}")
             note = _KIND_NOTE[kind]
-            if kind == "manual" and not _ran_later(e, entries):
+            if kind == "manual" and not any(
+                x is not e and x.get("script") == e.get("script") and x.get("user") == e.get("user")
+                and (x.get("started") or "") > (e.get("started") or "") for x in entries
+            ):
                 note += "；已停，未补"
             if kind == "nosanity":
                 sh = raw.get("maa_sanity_short") or {}
@@ -1054,38 +854,54 @@ def format_daily(day: str, entries: list[dict], prose: str = "",
         if e.get("incomplete"):
             has_anomalies = True
             tech.append(f"{e['run_id']} {_incomplete_note(str(e['incomplete']))}")
-        if e.get("script") == "MaaEnd" and (_maaend_sanity_missing(raw) or _maaend_collect_partial_fail(raw)):
-            has_anomalies = True
-        if e.get("script") == "OK-WW" and _okww_step_unread(raw):
+        okww_unread = e.get("script") == "OK-WW" and (
+            bool(raw.get("okww_step_errors"))
+            or any(UNVERIFIED_STEP in str(s) or "没读到" in str(s) for s in (raw.get("okww_steps") or []))
+        )
+        if okww_unread or (e.get("script") == "MaaEnd" and (
+            raw.get("maaend_sanity_unfit")
+            or (raw.get("maaend_farm") and (raw.get("maaend_farm_runs") or raw.get("protocol_runs"))
+                and not raw.get("maaend_sanity_spent") and not raw.get("maaend_medicine") and not raw.get("sanity_exhausted"))
+            or raw.get("maaend_collect_failed")
+            or ((tot := int(raw.get("maaend_collect_total") or 0)) > 0 and int(raw.get("maaend_collect_done") or 0) < tot)
+        )):
             has_anomalies = True
         if raw.get("annihilation"):
-            anote = _annihilation_note(raw)
+            prog, off = raw.get("annihilation_progress"), raw.get("annihilation_official") or {}
+            anote = (f"本周剿灭已打满（{prog[0]}/{prog[1]}）" if prog and prog[0] >= prog[1]
+                     else f"本周剿灭进度 {prog[0]}/{prog[1]}" if prog
+                     else f"终端里没有剿灭入口，MAA 没打；森空岛官方数据本周剿灭已满（{off.get('current')}/{off.get('total')}，{str(off.get('read_at', ''))[11:16]} 读）" if off
+                     else "")
             if not anote:
                 has_anomalies = True
                 tech.append(f"{e['run_id']} 剿灭进度未读到")
                 continue
-            lines.append("✅" + f" {_game(e['script'])}（剿灭检查）　"
-                         + _span(started, finished, e.get("duration_known", True)))
-            lines += [_row("备注", [anote]), ""]
+            lines += [f"✅ {_game(e['script'])}（剿灭检查）　{span_s}", _row("备注", [anote]), ""]
             continue
         did, cost, out, left, notes = _rows_for(e, finished, foot)
         # 若整行正常产出为空且存在未核实/待核/未读到项（即全部内容被白名单过滤），不在日报中输出空壳
         if not (did or cost or out or left or notes) and (
-            (e.get("script") == "MaaEnd" and maaend_unverified(raw))
-            or (e.get("script") == "OK-WW" and _okww_step_unread(raw))
+            (e.get("script") == "MaaEnd" and maaend_unverified(raw)) or okww_unread
         ):
             continue
-        lines.append("✅" + f" {_game(e['script'])}　"
-                     + _span(started, finished, e.get("duration_known", True)))
+        lines.append(f"✅ {_game(e['script'])}　{span_s}")
         if notes and not (did or cost or out or left):
             lines += [_row("备注", notes), ""]
             continue
-        lines += [_row(label, v) for label, v in
-                  zip(_LABELS, (did, cost, out, left, notes), strict=True)]
-        lines.append("")
+        lines += [*[_row(label, v) for label, v in zip(_LABELS, (did, cost, out, left, notes), strict=True)], ""]
 
     has_rows = bool(lines)
-    title = f"📋 {day[5:]} · {_daily_head(shown_kinds, all_green=(has_rows and not has_anomalies))}"
+    if not (has_rows and not has_anomalies):
+        head = "今日日报"
+    elif manual := sum(1 for k in shown_kinds.values() if k == "manual"):
+        head = "其余全绿 ✅（" + ("有一趟" if manual == 1 else f"有 {manual} 趟") + "被手动停止）"
+    elif "nosanity" in shown_kinds.values():
+        head = "全绿 ✅（有一关理智不够没打）"
+    elif "maintenance" in shown_kinds.values():
+        head = "维护日跳过，其余全绿 ✅"
+    else:
+        head = "全绿 ✅"
+    title = f"📋 {day[5:]} · {head}"
     if not has_rows:
         lines = ["今天暂无已完成的正常产出记录。", ""]
     if prose:
@@ -1112,14 +928,7 @@ def format_missing(what: str, expected_at: datetime, detail: str = "") -> tuple[
 # (callers and tests say ledger.<name>); pyflakes and ruff count a listed name as used.
 
 log = logging.getLogger("ark.core")
-
-
-def _is_iso(v) -> bool:
-    try:
-        datetime.fromisoformat(str(v))
-    except (TypeError, ValueError):
-        return False
-    return True
+_UNSET = object()
 
 
 # The torn lines already said per ledger file (path -> torn lines): read_ledger
@@ -1232,22 +1041,14 @@ class State:
 
     def append_ledger(self, rec: RunRecord) -> None:
         entry = {
-            "run_id": rec.run_id,
-            "script": rec.script,
-            "user": rec.user,
-            "started": rec.started.isoformat(),
-            "finished": rec.finished.isoformat(),
-            "ok": rec.ok,
-            "failed_tasks": rec.failed_tasks,
-            "duration_known": rec.duration_known,
+            "run_id": rec.run_id, "script": rec.script, "user": rec.user,
+            "started": rec.started.isoformat(), "finished": rec.finished.isoformat(),
+            "ok": rec.ok, "failed_tasks": rec.failed_tasks, "duration_known": rec.duration_known,
             # A record superseded by the next attempt (collector._TRANSITIONAL).
             "transitional": rec.transitional,
             # AUTO-MAS's own output plus what the parsers added, verbatim.
-            "raw": rec.raw,
-            "sanity": rec.sanity,
-            "sanity_full_at": rec.sanity_full_at,
-            "drops": rec.drops,
-            "recruits": rec.recruits,
+            "raw": rec.raw, "sanity": rec.sanity, "sanity_full_at": rec.sanity_full_at,
+            "drops": rec.drops, "recruits": rec.recruits,
         }
         day = rec.started.astimezone(SERVER_TZ).strftime("%Y-%m-%d")
         with _LEDGER_LOCK:
@@ -1279,11 +1080,9 @@ class State:
         p = self.ledger_path(day)
         if not p.exists():
             return set()
-        ids = set()
         bad_lines: list[tuple[str, str]] = []
-        for _i, _ln, entry in _json_lines(p.read_text(encoding="utf-8").splitlines(), bad_lines):
-            if isinstance(entry, dict) and "run_id" in entry:
-                ids.add(entry["run_id"])
+        ids = {entry["run_id"] for _i, _ln, entry in _json_lines(p.read_text(encoding="utf-8").splitlines(), bad_lines)
+               if isinstance(entry, dict) and "run_id" in entry}
         if bad_lines:
             _warn_bad_ledger_lines(p, bad_lines)
         return ids
@@ -1296,24 +1095,17 @@ class State:
         fact about the same run: it finished, and it did not do the work. The
         daily report reads it.
         """
-        return self._rewrite_entry(day, run_id, lambda e: e.__setitem__("incomplete", why))
+        return self._rewrite_entry(day, run_id, incomplete=why)
 
     def clear_incomplete_items(self, day: str, run_id: str, keyword: str) -> bool:
         """Drop from the line's `incomplete` only the undone items naming `keyword`
         (strip_incomplete_items); the field empties only when no undone item is left.
         """
-        def put(e: dict) -> None:
-            if why := e.get("incomplete"):
-                e["incomplete"] = strip_incomplete_items(str(why), keyword)
-        return self._rewrite_entry(day, run_id, put)
+        return self._rewrite_entry(day, run_id, strip_kw=keyword)
 
     def mark_raw(self, day: str, run_id: str, key: str, value) -> bool:
         """Set one raw field on the day's ledger line (the line is written first)."""
-        def put(e: dict) -> None:
-            raw = e.get("raw") if isinstance(e.get("raw"), dict) else {}
-            raw[key] = value
-            e["raw"] = raw
-        return self._rewrite_entry(day, run_id, put)
+        return self._rewrite_entry(day, run_id, raw_kv=(key, value))
 
     def mark_evidence(self, day: str, run_id: str, page: str) -> bool:
         """Write the evidence link back onto the day's ledger line.
@@ -1324,17 +1116,24 @@ class State:
         """
         return self.mark_raw(day, run_id, "evidence_page", page)
 
-    def _rewrite_entry(self, day: str, run_id: str, edit) -> bool:
+    def _rewrite_entry(self, day: str, run_id: str, *, incomplete=_UNSET, strip_kw=None, raw_kv=None) -> bool:
         p = self.ledger_path(day)
         with _LEDGER_LOCK:
             if not p.exists():
                 return False
             lines = p.read_text(encoding="utf-8").splitlines()
-            hit = False
-            bad_lines: list[tuple[str, str]] = []
+            hit, bad_lines = False, []
             for i, _ln, entry in _json_lines(lines, bad_lines):
                 if isinstance(entry, dict) and entry.get("run_id") == run_id:
-                    edit(entry)
+                    if incomplete is not _UNSET:
+                        entry["incomplete"] = incomplete
+                    elif strip_kw is not None:
+                        if why := entry.get("incomplete"):
+                            entry["incomplete"] = strip_incomplete_items(str(why), strip_kw)
+                    elif raw_kv is not None:
+                        raw = entry.get("raw") if isinstance(entry.get("raw"), dict) else {}
+                        raw[raw_kv[0]] = raw_kv[1]
+                        entry["raw"] = raw
                     lines[i] = json.dumps(entry, ensure_ascii=False)
                     hit = True
             if bad_lines:
@@ -1354,8 +1153,7 @@ class State:
             if not p.exists():
                 return []
             text = p.read_text(encoding="utf-8")
-        out = []
-        bad_lines: list[tuple[str, str]] = []
+        out, bad_lines = [], []
         # A torn line is tolerated (_json_lines) rather than lose the day.
         for _i, ln, entry in _json_lines(text.splitlines(), bad_lines):
             if not isinstance(entry, dict):
@@ -1367,8 +1165,12 @@ class State:
                 continue
             # started/finished go through fromisoformat in the daily report and
             # the shutdown decision; an unparseable one is skipped like a missing key.
-            bad = [k for k in ("started", "finished")
-                   if not _is_iso(entry.get(k))]
+            bad = []
+            for k in ("started", "finished"):
+                try:
+                    datetime.fromisoformat(str(entry.get(k)))
+                except (TypeError, ValueError):
+                    bad.append(k)
             if bad:
                 bad_lines.append((ln, f"账目里有一条时间不合法的记录（{'、'.join(bad)}），已跳过: %.120s"))
                 continue
@@ -1444,4 +1246,4 @@ class State:
 
 from ark_relay.features import report as scoreboard  # noqa: E402
 
-__all__ = ['State', 'UNVERIFIED', 'UNVERIFIED_STEP', '_END_FARM_NOTE_SKIP', '_FULL_AT', '_KIND_ICON', '_KIND_NOTE', '_LABELS', '_block', '_block_maa', '_block_maaend', '_block_okww', '_claim_block', '_collapse_retries', '_daily_head', '_fmt_failed', '_fmt_items', '_game', '_hm', '_launch_miss', '_maaend_listed', '_maaend_restart', '_no_exit_note', '_ran_later', '_row', '_rows_for', '_sanity_full', '_skipped_gathering_only', '_span', '_with_causes', 'daily_footnote', 'day_unverified', 'day_unverified_items', 'episode_kinds', 'format_daily', 'format_failure', 'format_missing', 'log', 'maaend_unverified', 'maa_mode', 'manual_stop', 'retried_notes', 'split_test']
+__all__ = ['State', 'UNVERIFIED', 'UNVERIFIED_STEP', '_END_FARM_NOTE_SKIP', '_FULL_AT', '_KIND_ICON', '_KIND_NOTE', '_LABELS', '_block', '_block_maaend', '_block_okww', '_fmt_failed', '_fmt_items', '_game', '_hm', '_launch_miss', '_maaend_listed', '_row', '_rows_for', '_sanity_full', '_skipped_gathering_only', '_span', '_with_causes', 'daily_footnote', 'day_unverified', 'day_unverified_items', 'episode_kinds', 'format_daily', 'format_failure', 'format_missing', 'log', 'maaend_unverified', 'maa_mode', 'manual_stop', 'retried_notes', 'split_test']

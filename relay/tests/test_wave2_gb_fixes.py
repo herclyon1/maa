@@ -42,7 +42,7 @@ def _capture(logger: logging.Logger) -> _Capture:
 def _part_toplevel_and_handover():
     import boot_stages
     import pkg_layout
-    import watchdog_guard as G
+    import app_main as G
 
     # 1. pkg_layout: corrupt rolled-back-from.txt fails closed (blocks auto-update)
     d = tmpdir("pkg-layout-")
@@ -57,10 +57,10 @@ def _part_toplevel_and_handover():
 
     # 2. watchdog_guard: MISSING / DISABLED / query fail warn immediately, tick-1 start fail no double warn
     logs: list[tuple[str, str]] = []
-    real_i, real_w, real_e = G.log.info, G.log.warning, G.log.error
-    G.log.info = lambda m, *a, **k: logs.append(("INFO", m % a if a else m))
-    G.log.warning = lambda m, *a, **k: logs.append(("WARNING", m % a if a else m))
-    G.log.error = lambda m, *a, **k: logs.append(("ERROR", m % a if a else m))
+    real_i, real_w, real_e = G._wg_log.info, G._wg_log.warning, G._wg_log.error
+    G._wg_log.info = lambda m, *a, **k: logs.append(("INFO", m % a if a else m))
+    G._wg_log.warning = lambda m, *a, **k: logs.append(("WARNING", m % a if a else m))
+    G._wg_log.error = lambda m, *a, **k: logs.append(("ERROR", m % a if a else m))
     try:
         g_miss = G.Guard(lambda: ("MISSING", "OTHER"), lambda: "", lambda: False)
         g_miss.tick()
@@ -83,7 +83,7 @@ def _part_toplevel_and_handover():
         check("watchdog_guard 3 start fails: WARNING, WARNING, ERROR",
               [l for l, _ in logs if l != "INFO"], ["WARNING", "WARNING", "ERROR"])
     finally:
-        G.log.info, G.log.warning, G.log.error = real_i, real_w, real_e
+        G._wg_log.info, G._wg_log.warning, G._wg_log.error = real_i, real_w, real_e
 
     # 3. boot_stages never stops/starts the retired ark-relay Windows service (boot_stages.py's own rule)
     bs_src = (RELAY_ROOT / "boot_stages.py").read_text(encoding="utf-8")
@@ -347,7 +347,7 @@ def _part_collect_makeup_essence_efstart_echofarm():
 
 def _part_preupdate_modes_hardlock_gameupdate():
     from ark_relay.core.config import SERVER_TZ
-    from ark_relay.features import gameupdate, gameupdate_games, hardlock, maaend_launch, modes, preupdate
+    from ark_relay.features import gameupdate, hardlock, maaend_launch, modes, preupdate
 
     # 1. preupdate: cdk redaction, TUNA mirror, unreadable settings fail-closed
     redacted = preupdate._redact_secrets("https://api.example.com/dl?cdk=SECRET12345&v=1")
@@ -406,8 +406,8 @@ def _part_preupdate_modes_hardlock_gameupdate():
     (d_mxu / "config" / "MaaEnd" / "u1" / "mxu-MaaEnd.json").write_text(json.dumps({
         "instances": [{"gamePath": r"D:\Games\Endfield\Endfield.exe", "launcherPath": r"D:\Games\Launcher.exe"}]
     }), encoding="utf-8")
-    check("gameupdate_games.endfield_paths reads JSON cleanly",
-          gameupdate_games.endfield_paths(d_mxu) is not None, True)
+    check("gameupdate.endfield_paths reads JSON cleanly",
+          gameupdate.endfield_paths(d_mxu) is not None, True)
 
     # maaend_launch: logs WARNING on unreadable interface.json
     cap_ml = _capture(maaend_launch.log)
@@ -420,7 +420,8 @@ def _part_preupdate_modes_hardlock_gameupdate():
 
 def _part_banners_evidence_errwatch_push_maint():
     from ark_relay.core.config import SERVER_TZ
-    from ark_relay.features import errwatch, evidence, friend_events, macpush, maintenance
+    from ark_relay.core import notify as macpush
+    from ark_relay.features import errwatch, evidence, friend_events, maintenance
 
     # 1. evidence: overseas check_sources / PINS completely removed
     check("evidence overseas check_sources/PINS removed", (hasattr(evidence, "check_sources"), hasattr(evidence, "PINS")), (False, False))
@@ -481,7 +482,7 @@ def _part_banners_evidence_errwatch_push_maint():
     d_mp = tmpdir("mp-oserr-")
     q_dir = d_mp / macpush.QUEUE_FILE
     q_dir.mkdir(parents=True)  # directory at queue path causes IsADirectoryError on read_text
-    cap_mp = _capture(macpush.log)
+    cap_mp = _capture(macpush._mac_log)
     mp = macpush.MacPush(d_mp, "http://127.0.0.1:1/push", post=lambda row: ("drop", "HTTP 400"))
     check("macpush records _load_failed on OSError", mp._load_failed, True)
     mp.add({"title": "t1"})

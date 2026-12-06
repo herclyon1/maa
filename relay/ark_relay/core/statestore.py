@@ -29,6 +29,7 @@ never opens relay.log for writing.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import copy
 import fnmatch
 import json
@@ -85,31 +86,6 @@ class RelayLogHandler(logging.handlers.RotatingFileHandler):
             return False
         return bool(super().shouldRollover(record))
 
-    def _roll(self) -> None:
-        """RotatingFileHandler.doRollover with the steps reordered so a refused
-        rename of relay.log moves nothing.
-        """
-        if self.stream:
-            self.stream.close()
-            self.stream = None
-        if self.backupCount > 0:
-            base = self.baseFilename
-            hold = base + self.HOLD
-            if os.path.exists(hold):
-                # A rotation interrupted between its steps (the service killed):
-                # finish it before starting this one, so the held lines are kept.
-                self._shift_in(hold)
-            # self.rotate is the stdlib's hook for the rename (a test makes it refuse).
-            self.rotate(base, hold)
-            if os.path.exists(hold):
-                try:
-                    self._shift_in(hold)
-                except OSError:
-                    os.replace(hold, base)
-                    raise
-        if not self.delay:
-            self.stream = self._open()
-
     HOLD = ".rotating"
 
     def _shift_in(self, hold: str) -> None:
@@ -123,26 +99,40 @@ class RelayLogHandler(logging.handlers.RotatingFileHandler):
 
     def doRollover(self) -> None:  # noqa: N802 - logging's name
         try:
-            self._roll()
+            if self.stream:
+                self.stream.close()
+                self.stream = None
+            if self.backupCount > 0:
+                base, hold = self.baseFilename, self.baseFilename + self.HOLD
+                if os.path.exists(hold):
+                    # A rotation interrupted between its steps (the service killed):
+                    # finish it before starting this one, so the held lines are kept.
+                    self._shift_in(hold)
+                # self.rotate is the stdlib's hook for the rename (a test makes it refuse).
+                self.rotate(base, hold)
+                if os.path.exists(hold):
+                    try:
+                        self._shift_in(hold)
+                    except OSError:
+                        os.replace(hold, base)
+                        raise
+            if not self.delay:
+                self.stream = self._open()
         except OSError as exc:
             self._retry_at = time.monotonic() + RETRY_SECONDS
             if self.stream is None:
                 self.stream = open(self._path, "a", encoding="utf-8")
             # Logged by handle() once this record is written (see the module
             # docstring): the group hears it once per streak, not every retry.
-            if not self._failing:
-                self._failing = True
-                pending = (logging.WARNING,
-                           f"relay.log 轮转没成（{exc}），接着写在原文件里，"
-                           f"{RETRY_SECONDS / 60:.0f} 分钟后再试；一直不成的话它会一直变大")
-            else:
-                pending = (logging.INFO, f"relay.log 轮转还是没成（{exc}），"
-                                         f"{RETRY_SECONDS / 60:.0f} 分钟后再试")
+            first, self._failing = not self._failing, True
+            pending = (
+                (logging.WARNING, f"relay.log 轮转没成（{exc}），接着写在原文件里，{RETRY_SECONDS / 60:.0f} 分钟后再试；一直不成的话它会一直变大")
+                if first else (logging.INFO, f"relay.log 轮转还是没成（{exc}），{RETRY_SECONDS / 60:.0f} 分钟后再试")
+            )
             with self._pending_lock:
                 self._pending = pending
         else:
-            self._retry_at = 0.0
-            self._failing = False
+            self._retry_at, self._failing = 0.0, False
 
 
 def tail_bytes(path, nbytes: int) -> "tuple[bytes, bool]":
@@ -156,27 +146,27 @@ def tail_bytes(path, nbytes: int) -> "tuple[bytes, bool]":
     not a tail that silently lost the rotated half).
     """
     p = Path(path)
-    with p.open("rb") as fh:
-        fh.seek(0, 2)
-        size = fh.tell()
-        start = max(0, size - nbytes)
-        fh.seek(start)
-        data = fh.read()
-    if start > 0:
-        return data, True
-    need = nbytes - len(data)
-    try:
-        with Path(f"{p}.1").open("rb") as fh:
-            fh.seek(0, 2)
-            osize = fh.tell()
-            ostart = max(0, osize - need)
-            fh.seek(ostart)
-            older = fh.read()
-    except FileNotFoundError:
-        return data, False
-    if older and not older.endswith(b"\n"):
-        older += b"\n"
-    return older + data, ostart > 0
+    chunks: list[bytes] = []
+    cut, need = False, nbytes
+    for cand in (p, Path(f"{p}.1")):
+        try:
+            with cand.open("rb") as fh:
+                fh.seek(0, 2)
+                start = max(0, fh.tell() - need)
+                fh.seek(start)
+                part = fh.read()
+        except FileNotFoundError:
+            if cand == p:
+                raise
+            break
+        if chunks and part and not part.endswith(b"\n"):
+            part += b"\n"
+        chunks.append(part)
+        cut = start > 0
+        need -= len(part)
+        if cut:
+            break
+    return b"".join(reversed(chunks)), cut
 
 
 _log_techlog = logging.getLogger("ark.techlog")
@@ -187,26 +177,6 @@ RED_LINE = re.compile(r"^🔴 (R-\d{8}-\d{4}-\d+) (.*)$")
 DONE_LINE = re.compile(r"^✅ (R-\d{8}-\d{4}-\d+) 已处理（(.+?)）")
 
 
-def _tmp_roots() -> set[Path]:
-    """收集当前进程可能使用的临时目录根（解析符号链接），防止将临时根目录直接作 state_dir 时越界写 $TMPDIR/tech。"""
-    roots: set[Path] = set()
-    candidates = [
-        tempfile.gettempdir(),
-        os.environ.get("TMPDIR", ""),
-        os.environ.get("TEMP", ""),
-        os.environ.get("TMP", ""),
-        "/tmp",
-    ]
-    for raw in candidates:
-        if not raw:
-            continue
-        try:
-            roots.add(Path(raw).resolve())
-        except OSError:
-            pass
-    return roots
-
-
 def tech_dir(state_dir: "Path | str | None" = None) -> Path:
     """<state dir>/../tech - next to state/ and relay.log on the machine.
 
@@ -214,10 +184,14 @@ def tech_dir(state_dir: "Path | str | None" = None) -> Path:
     落到 <state dir>/tech，杜绝越界污染 $TMPDIR/tech。
     """
     base = Path(state_dir or os.environ.get("ARK_STATE_DIR", "./ark-state")).resolve()
-    roots = _tmp_roots()
-    if base in roots or base.parent in roots:
-        return base / "tech"
-    return base.parent / "tech"
+    roots: set[Path] = set()
+    for raw in (tempfile.gettempdir(), os.environ.get("TMPDIR", ""), os.environ.get("TEMP", ""), os.environ.get("TMP", ""), "/tmp"):
+        if raw:
+            try:
+                roots.add(Path(raw).resolve())
+            except OSError:
+                pass
+    return (base / "tech") if (base in roots or base.parent in roots) else (base.parent / "tech")
 
 
 def path_for(day: str, state_dir=None) -> Path:
@@ -389,10 +363,6 @@ FIELDS: dict[str, dict[str, str]] = {
     },
 }
 
-def _registered(section: str, key: str) -> bool:
-    return any(fnmatch.fnmatchcase(key, pat) for pat in FIELDS.get(section, {}))
-
-
 # Directories whose stray *.tmp files this process has already swept (once per
 # process per directory: StateStore is built fresh at most call sites).
 _SWEPT: set = set()
@@ -436,14 +406,10 @@ def _refused(path: Path, exc: OSError) -> None:
 def _read_back(path: Path) -> None:
     """状态文件/数据库重新可读：结束本轮拒读计时并记一条 INFO 日志。"""
     p = Path(path)
-    run = None
-    for cand in (p, p.with_name(DB_FILE)):
-        got = _UNREAD.pop(str(cand), None)
-        if got is not None and run is None:
-            run = got
-    if run is not None:
+    runs = [got for cand in (p, p.with_name(DB_FILE)) if (got := _UNREAD.pop(str(cand), None)) is not None]
+    if runs:
         log.info("%s 读回来了（读不出来持续了约 %d 分钟，之前已报过一条「读不出来」）", p.name,
-                 int((time.monotonic() - run[0]) // 60))
+                 int((time.monotonic() - runs[0][0]) // 60))
 
 
 def refused_since(path: Path) -> "float | None":
@@ -532,20 +498,16 @@ def in_store_write() -> bool:
 _DB_INITIALIZED: set[str] = set()
 
 
-def _is_sqlite_lock_error(exc: BaseException) -> bool:
-    """判断 SQLite OperationalError 是否属于并发锁忙或暂时打不开（区别于真正的库损坏）。"""
+def _sqlite_err_kind(exc: BaseException) -> str:
+    """判断 SQLite OperationalError 是否属于锁忙（'lock'）或只读权限（'readonly'），区别于真损坏（''）。"""
     if not isinstance(exc, sqlite3.OperationalError):
-        return False
+        return ""
     msg = str(exc).lower()
-    return any(tok in msg for tok in ("locked", "busy", "unable to open"))
-
-
-def _is_sqlite_readonly_error(exc: BaseException) -> bool:
-    """判断 SQLite OperationalError 是否属于只读目录/只读文件权限受限（绝非数据库损坏）。"""
-    if not isinstance(exc, sqlite3.OperationalError):
-        return False
-    msg = str(exc).lower()
-    return any(tok in msg for tok in ("readonly", "read-only"))
+    if any(tok in msg for tok in ("locked", "busy", "unable to open")):
+        return "lock"
+    if any(tok in msg for tok in ("readonly", "read-only")):
+        return "readonly"
+    return ""
 
 
 def _wal_has_data(db_path: Path) -> bool:
@@ -561,12 +523,7 @@ def _connect(target: str, **kw) -> sqlite3.Connection:
     """sqlite3.connect(target) with the store's settings: 5 秒忙等（busy_timeout 同时设上）、
     autocommit, any thread; the connection is closed again when setting it up fails."""
     conn = sqlite3.connect(
-        target,
-        timeout=WAL_BUSY_TIMEOUT_MS / 1000.0,
-        isolation_level=None,
-        check_same_thread=False,
-        **kw,
-    )
+        target, timeout=WAL_BUSY_TIMEOUT_MS / 1000.0, isolation_level=None, check_same_thread=False, **kw)
     try:
         conn.execute(f"PRAGMA busy_timeout={WAL_BUSY_TIMEOUT_MS}")
     except BaseException:
@@ -583,23 +540,13 @@ def _open_conn(db_path: Path, *, init: bool = False) -> sqlite3.Connection:
         key = str(db_path)
         if init:
             conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS kv ("
-                "  section TEXT NOT NULL,"
-                "  key TEXT NOT NULL,"
-                "  value TEXT NOT NULL,"
-                "  updated_at TEXT NOT NULL,"
-                "  PRIMARY KEY (section, key)"
-                ")"
-            )
+            conn.execute("CREATE TABLE IF NOT EXISTS kv (section TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (section, key))")
             _DB_INITIALIZED.add(key)
         elif key not in _DB_INITIALIZED:
             row = conn.execute("PRAGMA journal_mode").fetchone()
-            if row and str(row[0]).lower() == "wal":
-                _DB_INITIALIZED.add(key)
-            else:
+            if not (row and str(row[0]).lower() == "wal"):
                 conn.execute("PRAGMA journal_mode=WAL")
-                _DB_INITIALIZED.add(key)
+            _DB_INITIALIZED.add(key)
     except BaseException:
         conn.close()
         raise
@@ -608,9 +555,7 @@ def _open_conn(db_path: Path, *, init: bool = False) -> sqlite3.Connection:
 
 def _open_conn_readonly(db_path: Path, *, immutable: bool = False) -> sqlite3.Connection:
     """以 SQLite URI 纯只读打开 state.db（immutable=True 时绝不建 -shm/-wal，零写盘）。"""
-    resolved = db_path.resolve()
-    suffix = "?mode=ro&immutable=1" if immutable else "?mode=ro"
-    return _connect(resolved.as_uri() + suffix, uri=True)
+    return _connect(db_path.resolve().as_uri() + ("?mode=ro&immutable=1" if immutable else "?mode=ro"), uri=True)
 
 
 def _read_kv_via_temp_snapshot(db_path: Path) -> dict:
@@ -619,48 +564,13 @@ def _read_kv_via_temp_snapshot(db_path: Path) -> dict:
         td_path = Path(td)
         tmp_db = td_path / db_path.name
         shutil.copyfile(db_path, tmp_db)
-        wal_src = db_path.with_name(db_path.name + "-wal")
-        if wal_src.is_file():
+        if (wal_src := db_path.with_name(db_path.name + "-wal")).is_file():
             shutil.copyfile(wal_src, td_path / wal_src.name)
         tmp_conn = _connect(str(tmp_db))
         try:
             return _read_kv(tmp_conn)
         finally:
             tmp_conn.close()
-
-
-def _read_kv_readonly(db_path: Path) -> dict:
-    """对 state.db 执行真正零写盘的只读查询（覆盖可写目录与 chmod 555 只读目录）。
-
-    1. 若旁边没有非空 -wal 文件：直接用 `?mode=ro&immutable=1` 打开并执行 SELECT，
-       在可写目录也 100% 不生成 -shm/-wal 副文件，在 chmod 555 目录也绝不报 readonly 错。
-    2. 若存在非空 -wal 且已有 -shm（活跃写入者打开中）：先用 `?mode=ro` 挂载现有 -shm 读最新提交，
-       若遇只读目录权限受限再走临时目录快照合并读取（仍不碰原 state_dir）。
-    3. 若存在非空 -wal 但没有 -shm：直接走临时目录快照合并读取，避免 SQLite 在原目录顺手建出 -shm。
-       复制快照本身遇权限/IO 失败就把 OSError 抛给 _load（按读不出处理）：绝不退回
-       `?mode=ro&immutable=1` 只读主库——那会无视 -wal 里刚写入的报警记号/硬锁，静默返回旧状态。
-    """
-    if not _wal_has_data(db_path):
-        conn = _open_conn_readonly(db_path, immutable=True)
-        try:
-            return _read_kv(conn)
-        finally:
-            conn.close()
-
-    shm_path = db_path.with_name(db_path.name + "-shm")
-    if shm_path.exists():
-        conn = None
-        try:
-            conn = _open_conn_readonly(db_path, immutable=False)
-            return _read_kv(conn)
-        except sqlite3.OperationalError as exc:
-            if not (_is_sqlite_readonly_error(exc) or "unable to open" in str(exc).lower()):
-                raise
-        finally:
-            if conn is not None:
-                conn.close()
-
-    return _read_kv_via_temp_snapshot(db_path)
 
 
 # Sections found in state.db that SECTIONS does not know: said once per process each.
@@ -702,33 +612,23 @@ class StateStore:
 
     def __init__(self, state_dir: Path, *, read_only: bool = False):
         self.dir = Path(state_dir)
-        self.db_path = self.dir / DB_FILE
         # self.path 指向主库 state.db（engine 按它查 refused_since）
-        self.path = self.db_path
+        self.db_path = self.path = self.dir / DB_FILE
         self._read_only = bool(read_only)
         self._data: dict | None = None
         self._mtime = -1.0
         if not self._read_only and str(self.dir) not in _SWEPT:
             _SWEPT.add(str(self.dir))
-            self._sweep_stray_tmp()
-
-    def _sweep_stray_tmp(self) -> None:
-        """删掉状态目录里没写完的临时文件（*.tmp，超过 STRAY_TMP_AGE_S 没动过的）。
-
-        原子写（config.atomic_write_bytes）先在同目录写 <文件名>.<随机>.tmp 再改名；进程被杀、
-        断电时改名前的那份会留下（真机见过 errwatch-queue.json.*.tmp）。正在写的那份只活几毫秒，
-        超过 STRAY_TMP_AGE_S 的都是死的。每个进程对每个目录只清一次。"""
-        if not self.dir.is_dir():
-            return
-        cut = time.time() - STRAY_TMP_AGE_S
-        for f in self.dir.glob("*.tmp"):
-            try:
-                if f.is_file() and f.stat().st_mtime < cut:
-                    f.unlink()
-                    log.info("删掉了没写完的状态临时文件: %s", f.name)
-            except OSError:
-                log.debug("删不掉没写完的状态临时文件：%s", f.name)
-                log.info("删不掉没写完的状态临时文件，下次启动再试", exc_info=True)
+            if self.dir.is_dir():
+                cut = time.time() - STRAY_TMP_AGE_S
+                for f in self.dir.glob("*.tmp"):
+                    try:
+                        if f.is_file() and f.stat().st_mtime < cut:
+                            f.unlink()
+                            log.info("删掉了没写完的状态临时文件: %s", f.name)
+                    except OSError:
+                        log.debug("删不掉没写完的状态临时文件：%s", f.name)
+                        log.info("删不掉没写完的状态临时文件，下次启动再试", exc_info=True)
 
     # ---------- 底层文件状态与损坏保护 ----------
 
@@ -752,9 +652,7 @@ class StateStore:
         if self._read_only:
             log.error("只读检查发现状态文件 %s 已损坏（%s: %s），fail-closed 拒绝返回空表",
                       path.name, type(exc).__name__, exc)
-            raise StateCorruptError(f"状态文件 {path.name} 已损坏，拒绝静默按空覆写清盘: {exc}") from exc
-        where = set_aside(path, mtime)
-        if where:
+        elif where := set_aside(path, mtime):
             log.error("状态文件 %s 已损坏（%s: %s），fail-closed 拒绝按空覆写清盘；%s",
                       path.name, type(exc).__name__, exc, where)
         else:
@@ -784,9 +682,8 @@ class StateStore:
         if st is None:
             # 还没有 state.db（全新的状态目录）：空表，第一次写入时建库
             _read_back(self.db_path)
-            empty = {sec: {} for sec in SECTIONS}
-            self._data = empty
-            return empty
+            self._data = {sec: {} for sec in SECTIONS}
+            return self._data
 
         # 已落盘的 state.db 绝不可能是 0 字节；0 字节代表文件被截断损坏，必须 fail-closed
         if st.st_size == 0:
@@ -796,14 +693,30 @@ class StateStore:
             conn = None
             try:
                 if self._read_only:
-                    data = _read_kv_readonly(self.db_path)
+                    if not _wal_has_data(self.db_path):
+                        conn = _open_conn_readonly(self.db_path, immutable=True)
+                        data = _read_kv(conn)
+                    else:
+                        data = None
+                        if self.db_path.with_name(self.db_path.name + "-shm").exists():
+                            try:
+                                conn = _open_conn_readonly(self.db_path, immutable=False)
+                                data = _read_kv(conn)
+                            except sqlite3.OperationalError as exc:
+                                if _sqlite_err_kind(exc) != "readonly" and "unable to open" not in str(exc).lower():
+                                    raise
+                                if conn is not None:
+                                    conn.close()
+                                    conn = None
+                        if data is None:
+                            data = _read_kv_via_temp_snapshot(self.db_path)
                 else:
                     conn = _open_conn(self.db_path, init=False)
                     data = _read_kv(conn)
             except (sqlite3.DatabaseError, ValueError) as exc:
                 # A lock or a read-only folder is only ever an OperationalError; the rest is corruption.
-                if _is_sqlite_lock_error(exc) or _is_sqlite_readonly_error(exc):
-                    if wait is not None and _is_sqlite_lock_error(exc):
+                if kind := _sqlite_err_kind(exc):
+                    if wait is not None and kind == "lock":
                         time.sleep(wait)
                         continue
                     err = PermissionError(13, f"state.db 被占用或目录只读暂时读不出: {exc}")
@@ -823,9 +736,7 @@ class StateStore:
             else:
                 _CORRUPT_SAID.pop(key, None)
                 _read_back(self.db_path)
-                self._data = data
-                self._mtime = st.st_mtime
-                self._seq = _WRITE_SEQ.get(key, 0)
+                self._data, self._mtime, self._seq = data, st.st_mtime, _WRITE_SEQ.get(key, 0)
                 _LAST_GOOD[key] = data
                 return data
             finally:
@@ -853,82 +764,14 @@ class StateStore:
 
     # ---------- 写操作（统一走 SQLite WAL BEGIN IMMEDIATE 事务） ----------
 
-    def _prepare_write_conn(self) -> tuple[sqlite3.Connection, dict]:
-        """在 _WRITE_LOCK 内准备好可写 SQLite WAL 连接，并验证现有库完好（损坏绝不覆写）。"""
-        if self._read_only:
-            raise PermissionError("StateStore 以只读模式打开，禁止写入")
-        # 若 state.db 已存在，先检查 stat 和字节长度，防止对损坏/被锁库强行建表覆写
-        st, stat_err = self._stat_path(self.db_path, LOCK_WAITS)
-        if stat_err is not None:
-            _refused(self.db_path, stat_err)
-            raise stat_err
-        if st is not None and st.st_size == 0:
-            self._handle_corrupt(self.db_path, st.st_mtime, sqlite3.DatabaseError("state.db 长度为 0 字节（截断损坏）"))
-
-        self.dir.mkdir(parents=True, exist_ok=True)
-        existed = st is not None
-        for wait in (*LOCK_WAITS, None):
-            conn = None
-            try:
-                conn = _open_conn(self.db_path, init=not existed)
-                conn.execute("BEGIN IMMEDIATE")
-                if existed:
-                    # 确认现有库结构与数据完好（若库损坏这里立即抛 DatabaseError 并回滚，绝不覆写）
-                    data = _read_kv(conn)
-                else:
-                    data = {sec: {} for sec in SECTIONS}
-                return conn, data
-            except (sqlite3.DatabaseError, ValueError) as exc:
-                # A lock or a read-only folder (only ever an OperationalError) is waited out or
-                # refused; anything else wrong with the database is corruption.
-                self._discard(conn)
-                if _is_sqlite_lock_error(exc) or _is_sqlite_readonly_error(exc):
-                    if wait is not None and _is_sqlite_lock_error(exc):
-                        time.sleep(wait)
-                        continue
-                    err = PermissionError(13, f"state.db 写锁超时或目录只读: {exc}")
-                    _refused(self.db_path, err)
-                    raise err from exc
-                mtime = st.st_mtime if st is not None else time.time()
-                self._handle_corrupt(self.db_path, mtime, exc)
-            except OSError as exc:
-                self._discard(conn)
-                if wait is not None and locked(exc):
-                    time.sleep(wait)
-                    continue
-                if locked(exc):
-                    _refused(self.db_path, exc)
-                raise
-            except BaseException:
-                self._discard(conn)
-                raise
-        raise PermissionError(13, "state.db 写锁超时")
-
-    def _finish_write(self, data: dict) -> None:
-        """SQLite 主库提交并关闭连接后刷新本进程状态缓存与写入序号。"""
-        key = str(self.db_path)
-        _CORRUPT_SAID.pop(key, None)
-        _read_back(self.db_path)
-        try:
-            self._mtime = self.db_path.stat().st_mtime
-        except OSError:
-            self._mtime = -1.0
-        self._data = data
-        _WRITE_SEQ[key] = self._seq = _WRITE_SEQ.get(key, 0) + 1
-        _LAST_GOOD[key] = data
-
-    @staticmethod
-    def _rollback(conn: sqlite3.Connection) -> None:
-        try:
-            conn.execute("ROLLBACK")
-        except sqlite3.Error:
-            pass
-
     @staticmethod
     def _discard(conn: "sqlite3.Connection | None") -> None:
         """Roll back and close a connection that failed half-way (None: none was opened yet)."""
         if conn is not None:
-            StateStore._rollback(conn)
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
             conn.close()
 
     def _refuse(self, section: str, key: "str | None") -> None:
@@ -941,77 +784,119 @@ class StateStore:
         elif section not in SECTIONS:
             raise KeyError(f"没有 {section!r} 这一段")
 
-    def _transact(self, body):
-        """Run body(conn, data) in one SQLite BEGIN IMMEDIATE transaction under _WRITE_LOCK,
-        `data` being the whole store as read inside it (_prepare_write_conn). body COMMITs or
-        ROLLBACKs itself and returns (changed, result); anything it raises rolls back. The
-        process cache (_finish_write) is refreshed only after a change was committed."""
+    @contextmanager
+    def _tx(self):
+        """在 _WRITE_LOCK 内打开 SQLite WAL BEGIN IMMEDIATE 事务并校验库完好；提交后刷新进程缓存。"""
         with _WRITE_LOCK:
             _WRITE_DEPTH.n = getattr(_WRITE_DEPTH, "n", 0) + 1
             try:
-                conn, data = self._prepare_write_conn()
+                if self._read_only:
+                    raise PermissionError("StateStore 以只读模式打开，禁止写入")
+                # 若 state.db 已存在，先检查 stat 和字节长度，防止对损坏/被锁库强行建表覆写
+                st, stat_err = self._stat_path(self.db_path, LOCK_WAITS)
+                if stat_err is not None:
+                    _refused(self.db_path, stat_err)
+                    raise stat_err
+                if st is not None and st.st_size == 0:
+                    self._handle_corrupt(self.db_path, st.st_mtime, sqlite3.DatabaseError("state.db 长度为 0 字节（截断损坏）"))
+                self.dir.mkdir(parents=True, exist_ok=True)
+                existed, conn, data = st is not None, None, None
+                for wait in (*LOCK_WAITS, None):
+                    c = None
+                    try:
+                        c = _open_conn(self.db_path, init=not existed)
+                        c.execute("BEGIN IMMEDIATE")
+                        # 确认现有库结构与数据完好（若库损坏这里立即抛 DatabaseError 并回滚，绝不覆写）
+                        data = _read_kv(c) if existed else {sec: {} for sec in SECTIONS}
+                        conn = c
+                        break
+                    except (sqlite3.DatabaseError, ValueError) as exc:
+                        # A lock or a read-only folder (only ever an OperationalError) is waited out or
+                        # refused; anything else wrong with the database is corruption.
+                        self._discard(c)
+                        if kind := _sqlite_err_kind(exc):
+                            if wait is not None and kind == "lock":
+                                time.sleep(wait)
+                                continue
+                            err = PermissionError(13, f"state.db 写锁超时或目录只读: {exc}")
+                            _refused(self.db_path, err)
+                            raise err from exc
+                        self._handle_corrupt(self.db_path, st.st_mtime if st is not None else time.time(), exc)
+                    except OSError as exc:
+                        self._discard(c)
+                        if wait is not None and locked(exc):
+                            time.sleep(wait)
+                            continue
+                        if locked(exc):
+                            _refused(self.db_path, exc)
+                        raise
+                    except BaseException:
+                        self._discard(c)
+                        raise
+                if conn is None or data is None:
+                    raise PermissionError(13, "state.db 写锁超时")
+                done = [False]
                 try:
-                    changed, res = body(conn, data)
+                    yield conn, data, done
                 except BaseException:
-                    self._rollback(conn)
+                    self._discard(conn)
                     raise
-                finally:
-                    conn.close()
-                if changed:
-                    self._finish_write(data)
-                return res
+                conn.close()
+                if done[0]:
+                    key = str(self.db_path)
+                    _CORRUPT_SAID.pop(key, None)
+                    _read_back(self.db_path)
+                    try:
+                        self._mtime = self.db_path.stat().st_mtime
+                    except OSError:
+                        self._mtime = -1.0
+                    self._data = data
+                    _WRITE_SEQ[key] = self._seq = _WRITE_SEQ.get(key, 0) + 1
+                    _LAST_GOOD[key] = data
             finally:
                 _WRITE_DEPTH.n -= 1
 
     def set(self, section: str, key: str, value) -> None:
         self._refuse(section, key)
         encoded = json.dumps(value, ensure_ascii=False)
-
-        def body(conn, data):
+        with self._tx() as (conn, data, done):
             data[section][key] = json.loads(encoded)
             _put(conn, section, key, encoded, _now_iso())
             conn.execute("COMMIT")
-            return True, None
-        self._transact(body)
+            done[0] = True
 
     def update(self, section: str, key: str, change) -> None:
         """在单次 SQLite BEGIN IMMEDIATE 事务内完成读-改-写，消除多线程并发覆盖丢键。"""
         self._refuse(section, key)
-
-        def body(conn, data):
-            new_val = change(copy.deepcopy(data[section].get(key)))
-            encoded = json.dumps(new_val, ensure_ascii=False)
+        with self._tx() as (conn, data, done):
+            encoded = json.dumps(change(copy.deepcopy(data[section].get(key))), ensure_ascii=False)
             data[section][key] = json.loads(encoded)
             _put(conn, section, key, encoded, _now_iso())
             conn.execute("COMMIT")
-            return True, None
-        self._transact(body)
+            done[0] = True
 
     def pop(self, section: str, key: str) -> None:
         if self._read_only:
             raise PermissionError("StateStore 以只读模式打开，禁止写入")
-
-        def body(conn, data):
+        with self._tx() as (conn, data, done):
             if key not in data.get(section, {}):
                 conn.execute("ROLLBACK")
-                return False, None
+                return
             del data[section][key]
             conn.execute("DELETE FROM kv WHERE section=? AND key=?", (section, key))
             conn.execute("COMMIT")
-            return True, None
-        self._transact(body)
+            done[0] = True
 
     def atomic(self, section: str, fn):
         """在单次 SQLite BEGIN IMMEDIATE 事务内原子修改整个 `section` 字典，仅发生变更时提交。"""
         self._refuse(section, None)
-
-        def body(conn, data):
+        with self._tx() as (conn, data, done):
             sec = data[section]
             before = copy.deepcopy(sec)
             res = fn(sec)
             if sec == before:
                 conn.execute("ROLLBACK")
-                return False, res
+                return res
             now_s = _now_iso()
             changed = [k for k, v in sec.items() if k not in before or before[k] != v]
             for k in changed:
@@ -1022,22 +907,19 @@ class StateStore:
                 _put(conn, section, k, json.dumps(sec[k], ensure_ascii=False), now_s)
             data[section] = copy.deepcopy(sec)
             conn.execute("COMMIT")
-            return True, res
-        return self._transact(body)
+            done[0] = True
+            return res
 
 
 def _require_registered(section: str, key: str) -> None:
     """KeyError for a key the field table (FIELDS) does not register: never written."""
-    if not _registered(section, key):
+    if not any(fnmatch.fnmatchcase(key, pat) for pat in FIELDS.get(section, {})):
         raise KeyError(f"state.{section}.{key} 没在字段表里登记，拒绝写入（见 docs/STATE-MODEL.md）")
 
 
 def _put(conn: sqlite3.Connection, section: str, key: str, encoded: str, at: str) -> None:
     """Write one key's JSON text into kv inside the caller's transaction."""
-    conn.execute(
-        "INSERT OR REPLACE INTO kv(section, key, value, updated_at) VALUES (?, ?, ?, ?)",
-        (section, key, encoded, at),
-    )
+    conn.execute("INSERT OR REPLACE INTO kv(section, key, value, updated_at) VALUES (?, ?, ?, ?)", (section, key, encoded, at))
 
 
 # ---------------------------------------------------------------------------
@@ -1055,35 +937,18 @@ def _entry_size_and_mtime(path: Path) -> tuple[int, float]:
         return 0, st.st_mtime
     if not stat.S_ISDIR(st.st_mode):
         return st.st_size, st.st_mtime
-    total = 0
-    newest = st.st_mtime
+    total, newest = 0, st.st_mtime
     for top, _dirs, files in os.walk(path, followlinks=False):
         for fn in files:
-            fp = Path(top) / fn
             try:
-                fst = fp.lstat()
+                fst = (Path(top) / fn).lstat()
             except OSError:
                 continue
-            if stat.S_ISLNK(fst.st_mode):
-                continue
-            total += fst.st_size
-            if fst.st_mtime > newest:
-                newest = fst.st_mtime
+            if not stat.S_ISLNK(fst.st_mode):
+                total += fst.st_size
+                if fst.st_mtime > newest:
+                    newest = fst.st_mtime
     return total, newest
-
-
-def _delete_entry(path: Path) -> bool:
-    """安全删除单个证据文件或子目录，成功返 True，遇锁/权限报错仅记告警返 False。"""
-    try:
-        if path.is_dir() and not path.is_symlink():
-            shutil.rmtree(path)
-        else:
-            path.unlink(missing_ok=True)
-        return True
-    except OSError as exc:
-        log.info("证据目录轮转删除 %s 失败（%s: %s），跳过继续清理其余项",
-                 path.name, type(exc).__name__, exc)
-        return False
 
 
 def prune_evidence_dir(
@@ -1104,79 +969,59 @@ def prune_evidence_dir(
     返回统计字典：`{"removed", "freed_bytes", "remaining_bytes", "removed_paths"}`。
     """
     root = Path(evidence_dir)
+    empty = {"removed": 0, "freed_bytes": 0, "remaining_bytes": 0, "removed_paths": []}
     if not root.is_dir():
-        return {"removed": 0, "freed_bytes": 0, "remaining_bytes": 0, "removed_paths": []}
+        return empty
+    try:
+        children = sorted(root.iterdir(), key=lambda p: p.name)
+    except OSError as exc:
+        log.info("扫描证据目录 %s 失败（%s），本次跳过清理", root, exc)
+        return empty
 
     cur_ts = time.time() if now is None else float(now)
     protected_bytes = 0
     # 候选项：(mtime, rel_name, path, size_bytes)
     items: list[tuple[float, str, Path, int]] = []
-
-    try:
-        children = sorted(root.iterdir(), key=lambda p: p.name)
-    except OSError as exc:
-        log.info("扫描证据目录 %s 失败（%s），本次跳过清理", root, exc)
-        return {"removed": 0, "freed_bytes": 0, "remaining_bytes": 0, "removed_paths": []}
-
     for child in children:
         if not child.is_symlink() and child.is_file() and child.name in _EVIDENCE_PROTECTED_FILES:
-            sz, _ = _entry_size_and_mtime(child)
-            protected_bytes += sz
-            continue
-        if child.is_dir() and not child.is_symlink() and child.name == "daily":
+            protected_bytes += _entry_size_and_mtime(child)[0]
+        elif child.is_dir() and not child.is_symlink() and child.name == "daily":
             try:
-                daily_children = sorted(child.iterdir(), key=lambda p: p.name)
+                for sub in sorted(child.iterdir(), key=lambda p: p.name):
+                    sz, mt = _entry_size_and_mtime(sub)
+                    items.append((mt, f"daily/{sub.name}", sub, sz))
             except OSError:
-                continue
-            for sub in daily_children:
-                sz, mt = _entry_size_and_mtime(sub)
-                items.append((mt, f"daily/{sub.name}", sub, sz))
-            continue
-        sz, mt = _entry_size_and_mtime(child)
-        items.append((mt, child.name, child, sz))
+                pass
+        else:
+            sz, mt = _entry_size_and_mtime(child)
+            items.append((mt, child.name, child, sz))
 
+    # 第一轮：按保留天数清理过期证据；第二轮：按总容量上限（最旧优先）继续轮转清理
+    cutoff = (cur_ts - float(max_days) * 86400.0) if (max_days is not None and max_days >= 0) else None
+    total_bytes = protected_bytes + sum(it[3] for it in items)
     removed_paths: list[str] = []
     freed_bytes = 0
-    kept: list[tuple[float, str, Path, int]] = []
-
-    # 第一轮：按保留天数清理过期证据
-    cutoff = (cur_ts - float(max_days) * 86400.0) if (max_days is not None and max_days >= 0) else None
-    for item in items:
-        mt, rel, path, sz = item
-        if cutoff is not None and mt < cutoff:
-            if _delete_entry(path):
-                removed_paths.append(rel)
-                freed_bytes += sz
+    expired = [it for it in items if cutoff is not None and it[0] < cutoff]
+    fresh = sorted((it for it in items if cutoff is None or it[0] >= cutoff), key=lambda it: (it[0], it[1]))
+    for is_exp, (_mt, rel, path, sz) in [(True, it) for it in expired] + [(False, it) for it in fresh]:
+        if not is_exp and not (max_bytes is not None and max_bytes >= 0 and total_bytes > max_bytes):
+            break
+        try:
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
             else:
-                kept.append(item)
-        else:
-            kept.append(item)
+                path.unlink(missing_ok=True)
+        except OSError as exc:
+            log.info("证据目录轮转删除 %s 失败（%s: %s），跳过继续清理其余项",
+                     path.name, type(exc).__name__, exc)
+            continue
+        removed_paths.append(rel)
+        freed_bytes += sz
+        total_bytes -= sz
 
-    # 第二轮：按总容量上限（最旧优先）继续轮转清理
-    total_bytes = protected_bytes + sum(it[3] for it in kept)
-    if max_bytes is not None and max_bytes >= 0 and total_bytes > max_bytes:
-        kept.sort(key=lambda it: (it[0], it[1]))
-        survivors: list[tuple[float, str, Path, int]] = []
-        for item in kept:
-            mt, rel, path, sz = item
-            if total_bytes > max_bytes:
-                if _delete_entry(path):
-                    removed_paths.append(rel)
-                    freed_bytes += sz
-                    total_bytes -= sz
-                    continue
-            survivors.append(item)
-        kept = survivors
-
-    remaining_bytes = protected_bytes + sum(it[3] for it in kept)
     if removed_paths:
         log.info("证据目录轮转清理完成：删除 %d 项，释放 %.1f MB，剩余 %.1f MB（上限 %d 天 / %.1f MB）",
-                 len(removed_paths), freed_bytes / (1024 * 1024), remaining_bytes / (1024 * 1024),
+                 len(removed_paths), freed_bytes / (1024 * 1024), total_bytes / (1024 * 1024),
                  int(max_days) if max_days is not None else -1,
                  (max_bytes / (1024 * 1024)) if max_bytes is not None else -1.0)
-    return {
-        "removed": len(removed_paths),
-        "freed_bytes": freed_bytes,
-        "remaining_bytes": remaining_bytes,
-        "removed_paths": removed_paths,
-    }
+    return {"removed": len(removed_paths), "freed_bytes": freed_bytes, "remaining_bytes": total_bytes, "removed_paths": removed_paths}

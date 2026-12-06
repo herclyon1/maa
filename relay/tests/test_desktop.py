@@ -479,7 +479,7 @@ def _part_display_wake():
     from _fakes import Grab2
     from ark_relay.core import config, desktop, watch
     from ark_relay.core.config import SERVER_TZ
-    from ark_relay.features import display_wake as dw
+    from ark_relay.core import desktop as dw
 
     FIX = fx_dir(Path(__file__), "fixtures") / "display-wake-2026-10-16" / "app.log"
     LINES = FIX.read_text(encoding="utf-8").splitlines()
@@ -584,8 +584,8 @@ def _part_display_wake():
           replay([ln for ln in LINES if "MaaEnd 调度器 | 启动方式为" in ln], "13:21:00", "13:30:00"), [])
 
     lv = Grab2()
-    dw.log.addHandler(lv)
-    dw.log.setLevel(logging.DEBUG)
+    dw._dw_log.addHandler(lv)
+    dw._dw_log.setLevel(logging.DEBUG)
 
     def _boom(_now):
         raise OSError("no agent")
@@ -1211,7 +1211,8 @@ def _part_c2_wakepy_and_taskshots():
 
     from ark_relay.core import desktop as D
     from ark_relay.core.config import SERVER_TZ
-    from ark_relay.features import display_wake as dw, task_shots as ts
+    from ark_relay.core import desktop as dw
+    from ark_relay.features import task_shots as ts
 
     print("[1. display_wake.py wakepy 原生防息屏 + 激活失败退回周期兜底]")
     mode_log: list[str] = []

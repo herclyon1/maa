@@ -159,7 +159,7 @@ def _part_engine_steps_named():
     from ark_relay.core import engine
     src = (Path(__file__).resolve().parents[1] / "ark_relay" / "core" / "engine.py").read_text(encoding="utf-8")
     for name in sorted(engine.LOCKED_STEPS):
-        check(f"locked step 「{name}」 is a step of the tick", f'("{name}", self.' in src, True)
+        check(f"locked step 「{name}」 is a step of the tick", f'("{name}", ' in src, True)
 
 
 def _part_selfcheck_while_locked():

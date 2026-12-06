@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import asyncio
 import json
 import logging
@@ -14,9 +14,10 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from ark_relay.core import config as _config, winproc
-from ark_relay.core.config import atomic_write_text
+from ark_relay.core.config import SERVER_TZ, atomic_write_text
 
 _log_procs = logging.getLogger("ark.procs")
 
@@ -25,18 +26,6 @@ ATTEMPTS = 3
 PAUSE_SECONDS = 3.0
 _sleep = time.sleep
 _state = {"warned": False, "why": ""}   # 每次不可读故障最多推 1 条群告警
-
-
-def _query_python_once(hosts: "tuple[str, ...]") -> "tuple[list[tuple[int, str]] | None, str]":
-    """通过 winproc.find_by_name 查一次指定 Python 宿主进程：成功返回 ([(pid, cmdline)], '')，失败返回 (None, 原因)。"""
-    try:
-        state, infos = winproc.find_by_name(hosts)
-    except Exception as exc:  # noqa: BLE001 - 任何系统层异常转成纯文本原因，保证不抛崩溃
-        return None, f"{type(exc).__name__}: {exc}"
-    if state is winproc.ProcState.UNKNOWN:
-        return None, "进程表不可读（UNKNOWN）"
-    rows = [(p.pid, " ".join(p.cmdline) if p.cmdline else p.exe) for p in infos]
-    return rows, ""
 
 
 def last_failure() -> str:
@@ -52,10 +41,16 @@ def python_processes(*, warn: bool = True,
     - 底层直接走 Win32 原生 winproc（psutil），不再初始化 COM 或查询 winmgmts，彻底杜绝 COM 崩溃；
     - warn=False 留给开机自检等自行汇总报警的调用方，同样计入本次故障已报，避免后续重复刷群。
     """
-    host_tuple = tuple(hosts)
-    whys = []
+    host_tuple, whys = tuple(hosts), []
     for i in range(ATTEMPTS):
-        rows, why = _query_python_once(host_tuple)
+        try:
+            state, infos = winproc.find_by_name(host_tuple)
+            if state is winproc.ProcState.UNKNOWN:
+                rows, why = None, "进程表不可读（UNKNOWN）"
+            else:
+                rows, why = [(p.pid, " ".join(p.cmdline) if p.cmdline else p.exe) for p in infos], ""
+        except Exception as exc:  # noqa: BLE001 - 任何系统层异常转成纯文本原因，保证不抛崩溃
+            rows, why = None, f"{type(exc).__name__}: {exc}"
         if rows is not None:
             if whys:
                 # 瞬态查进程表重试成功：记 info（不进日报、不刷群）；全部尝试失败时在下方打 warning 直推企微群。
@@ -79,11 +74,8 @@ log = logging.getLogger("ark.desktop")
 PWSH = Path(r"C:\Program Files\PowerShell\7\pwsh.exe")
 # Windows 全局跨进程桌面排他锁名：统一串行化桌面读屏/点击/截图/启动器/亮屏，防止多进程互相抢前台焦点
 DESKTOP_LOCK_NAME = r"Global\ArkRelayDesktopLock"
-_WAIT_OBJECT_0 = 0x00000000
 _WAIT_ABANDONED = 0x00000080
-_WAIT_TIMEOUT = 0x00000102
 _ERROR_ACCESS_DENIED = 5
-_MUTEX_MODIFY_STATE = 0x00000001
 _SYNCHRONIZE = 0x00100000
 _RUN_LOCK = threading.Lock()
 _DESKTOP_LOCK_TL = threading.local()
@@ -95,68 +87,6 @@ _OCR_HUNG_WORKERS = 0
 _OCR_MAX_HUNG_WORKERS = 2
 
 
-def _win_kernel32():
-    """返回绑定好原型声明的 kernel32 句柄（支持单测注入桩后端）。"""
-    if _WIN_LOCK_BACKEND is not None:
-        return _WIN_LOCK_BACKEND
-    import ctypes  # noqa: PLC0415
-    from ctypes import wintypes  # noqa: PLC0415
-
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
-    k32.CreateMutexW.restype = wintypes.HANDLE
-    k32.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
-    k32.OpenMutexW.restype = wintypes.HANDLE
-    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-    k32.WaitForSingleObject.restype = wintypes.DWORD
-    k32.ReleaseMutex.argtypes = [wintypes.HANDLE]
-    k32.ReleaseMutex.restype = wintypes.BOOL
-    k32.CloseHandle.argtypes = [wintypes.HANDLE]
-    k32.CloseHandle.restype = wintypes.BOOL
-    return k32
-
-
-def _win_lock_acquire(name: str, timeout: float) -> int:
-    """在 Windows 上创建或打开跨进程桌面排他锁并等待持有，超时抛 TimeoutError。"""
-    import ctypes  # noqa: PLC0415
-
-    k32 = _win_kernel32()
-    handle = k32.CreateMutexW(None, False, name)
-    if not handle:
-        err = ctypes.get_last_error() if _WIN_LOCK_BACKEND is None else getattr(k32, "last_error", 0)
-        if err == _ERROR_ACCESS_DENIED:
-            handle = k32.OpenMutexW(_SYNCHRONIZE | _MUTEX_MODIFY_STATE, False, name)
-        if not handle:
-            log.debug("无法创建或打开桌面排他锁 %s（错误码 %s）", name, err)
-            raise OSError("无法打开桌面操作排他锁")
-    ms = int(max(0.0, float(timeout)) * 1000)
-    res = k32.WaitForSingleObject(handle, ms)
-    if res in (_WAIT_OBJECT_0, _WAIT_ABANDONED):
-        if res == _WAIT_ABANDONED:
-            log.info("桌面操作排他锁：上次持有方异常退出，已安全接管")
-        return handle
-    k32.CloseHandle(handle)
-    if res == _WAIT_TIMEOUT:
-        log.debug("等待桌面排他锁 %s 超时（%.1f 秒）", name, timeout)
-        raise TimeoutError("桌面操作排他锁等待超时")
-    log.debug("等待桌面排他锁 %s 失败（返回值 0x%X）", name, res)
-    raise OSError("等待桌面操作排他锁失败")
-
-
-def _win_lock_release(handle: int) -> None:
-    """释放并关闭 Windows 跨进程桌面排他锁句柄（即使 ReleaseMutex 失败也确保 CloseHandle）。"""
-    if not handle:
-        return
-    try:
-        k32 = _win_kernel32()
-        try:
-            k32.ReleaseMutex(handle)
-        finally:
-            k32.CloseHandle(handle)
-    except Exception:
-        log.debug("释放桌面操作排他锁句柄失败", exc_info=True)
-
-
 @contextmanager
 def acquire_desktop_lock(timeout: float = 90.0, *, name: str = DESKTOP_LOCK_NAME):
     """全局跨进程桌面排他锁（同线程可重入，跨线程与跨进程严格串行）。
@@ -164,8 +94,7 @@ def acquire_desktop_lock(timeout: float = 90.0, *, name: str = DESKTOP_LOCK_NAME
     - Windows 生产环境：先取进程内锁，再持 Win32 命名排他锁 Global\\ArkRelayDesktopLock；
     - 非 Windows（macOS/Linux 单测环境）：自动降级为进程内锁并严格支持 timeout 超时。
     """
-    depth = getattr(_DESKTOP_LOCK_TL, "depth", 0)
-    if depth > 0:
+    if (depth := getattr(_DESKTOP_LOCK_TL, "depth", 0)) > 0:
         _DESKTOP_LOCK_TL.depth = depth + 1
         try:
             yield
@@ -173,30 +102,65 @@ def acquire_desktop_lock(timeout: float = 90.0, *, name: str = DESKTOP_LOCK_NAME
             _DESKTOP_LOCK_TL.depth = depth
         return
 
-    deadline = time.monotonic() + max(0.0, float(timeout))
-    if not _RUN_LOCK.acquire(timeout=max(0.0, float(timeout))):
+    wait_s = max(0.0, float(timeout))
+    deadline = time.monotonic() + wait_s
+    if not _RUN_LOCK.acquire(timeout=wait_s):
         log.debug("进程内桌面排他锁等待超时（%.1f 秒）", timeout)
         raise TimeoutError("桌面操作排他锁等待超时")
-    win_handle = 0
+    win_handle, k32 = 0, None
     try:
         if (_config.IS_WINDOWS and sys.platform == "win32") or _WIN_LOCK_BACKEND is not None:
+            import ctypes  # noqa: PLC0415
+            if _WIN_LOCK_BACKEND is not None:
+                k32 = _WIN_LOCK_BACKEND
+            else:
+                from ctypes import wintypes as wt  # noqa: PLC0415
+                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                for fn_name, args, res_t in (
+                    ("CreateMutexW", [wt.LPVOID, wt.BOOL, wt.LPCWSTR], wt.HANDLE),
+                    ("OpenMutexW", [wt.DWORD, wt.BOOL, wt.LPCWSTR], wt.HANDLE),
+                    ("WaitForSingleObject", [wt.HANDLE, wt.DWORD], wt.DWORD),
+                    ("ReleaseMutex", [wt.HANDLE], wt.BOOL),
+                    ("CloseHandle", [wt.HANDLE], wt.BOOL),
+                ):
+                    fn = getattr(k32, fn_name)
+                    fn.argtypes, fn.restype = args, res_t
             left = max(0.0, deadline - time.monotonic())
-            win_handle = _win_lock_acquire(name, left)
+            handle = k32.CreateMutexW(None, False, name)
+            if not handle:
+                err = ctypes.get_last_error() if _WIN_LOCK_BACKEND is None else getattr(k32, "last_error", 0)
+                if err == _ERROR_ACCESS_DENIED:
+                    handle = k32.OpenMutexW(_SYNCHRONIZE | 0x00000001, False, name)
+                if not handle:
+                    log.debug("无法创建或打开桌面排他锁 %s（错误码 %s）", name, err)
+                    raise OSError("无法打开桌面操作排他锁")
+            res = k32.WaitForSingleObject(handle, int(left * 1000))
+            if res in (0x00000000, _WAIT_ABANDONED):
+                if res == _WAIT_ABANDONED:
+                    log.info("桌面操作排他锁：上次持有方异常退出，已安全接管")
+                win_handle = handle
+            else:
+                k32.CloseHandle(handle)
+                if res == 0x00000102:
+                    log.debug("等待桌面排他锁 %s 超时（%.1f 秒）", name, left)
+                    raise TimeoutError("桌面操作排他锁等待超时")
+                log.debug("等待桌面排他锁 %s 失败（返回值 0x%X）", name, res)
+                raise OSError("等待桌面操作排他锁失败")
         _DESKTOP_LOCK_TL.depth = 1
         try:
             yield
         finally:
             _DESKTOP_LOCK_TL.depth = 0
     finally:
-        if win_handle:
-            _win_lock_release(win_handle)
+        if win_handle and k32 is not None:
+            try:
+                try:
+                    k32.ReleaseMutex(win_handle)
+                finally:
+                    k32.CloseHandle(win_handle)
+            except Exception:
+                log.debug("释放桌面操作排他锁句柄失败", exc_info=True)
         _RUN_LOCK.release()
-
-
-def _semver_key(raw: str) -> tuple[int, ...]:
-    """把语义版本号字符串（如 '7.6.10'）拆成整数元组用于降序比对，不写死任何具体版本号。"""
-    nums = [int(x) for x in re.findall(r"\d+", str(raw or ""))]
-    return tuple(nums) if nums else (0,)
 
 
 def resolve_pwsh() -> Path:
@@ -212,8 +176,7 @@ def resolve_pwsh() -> Path:
             import winreg  # noqa: PLC0415 - 仅在 Windows 上存在
 
             best: tuple[tuple[int, ...], Path] | None = None
-            root = r"SOFTWARE\Microsoft\PowerShellCore\InstalledVersions"
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, root) as key:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\PowerShellCore\InstalledVersions") as key:
                 idx = 0
                 while True:
                     try:
@@ -224,12 +187,11 @@ def resolve_pwsh() -> Path:
                     try:
                         with winreg.OpenKey(key, sub) as sk:
                             ver_s, _ = winreg.QueryValueEx(sk, "SemanticVersion")
-                            inst, _ = winreg.QueryValueEx(sk, "InstallDir")
+                            cand = Path(str(winreg.QueryValueEx(sk, "InstallDir")[0])) / "pwsh.exe"
                     except OSError:
                         continue
-                    cand = Path(str(inst)) / "pwsh.exe"
                     if cand.is_file():
-                        ver_k = _semver_key(str(ver_s))
+                        ver_k = tuple(int(x) for x in re.findall(r"\d+", str(ver_s or ""))) or (0,)
                         if best is None or ver_k > best[0]:
                             best = (ver_k, cand)
             if best is not None:
@@ -239,11 +201,9 @@ def resolve_pwsh() -> Path:
         except OSError as exc:
             log.debug("读取注册表里的 PowerShell 7 安装路径失败：%s", exc)
             log.info("读取注册表里的脚本运行程序安装路径失败，改按默认位置查找", exc_info=True)
-    for candidate in (PWSH,):
-        if candidate.is_file():
-            return candidate
-    found = shutil.which("pwsh")
-    if found:
+    if PWSH.is_file():
+        return PWSH
+    if found := shutil.which("pwsh"):
         return Path(found)
     if _config.IS_WINDOWS:
         log.debug("未找到 pwsh.exe，退回默认路径 %s", PWSH)
@@ -278,10 +238,8 @@ async def _winrt_ocr_lines_async(path: Path) -> list[dict]:
     storage_file = await StorageFile.get_file_from_path_async(str(Path(path).resolve()))
     stream = await storage_file.open_async(FileAccessMode.READ)
     try:
-        dec = await BitmapDecoder.create_async(stream)
-        bmp = await dec.get_software_bitmap_async()
-        lang = Language("zh-Hans-CN")
-        engine = OcrEngine.try_create_from_language(lang)
+        bmp = await (await BitmapDecoder.create_async(stream)).get_software_bitmap_async()
+        engine = OcrEngine.try_create_from_language(Language("zh-Hans-CN"))
         if engine is None:
             raise RuntimeError("OCR 引擎建不起来（zh-Hans-CN）")
         res = await engine.recognize_async(bmp)
@@ -289,24 +247,15 @@ async def _winrt_ocr_lines_async(path: Path) -> list[dict]:
         w_px, h_px = int(bmp.pixel_width), int(bmp.pixel_height)
         lines: list[dict] = []
         for line in res.lines:
-            x1 = y1 = 1e9
-            x2 = y2 = 0.0
-            parts: list[str] = []
-            for word in line.words:
-                rc = word.bounding_rect
-                if rc.x < x1:
-                    x1 = rc.x
-                if rc.y < y1:
-                    y1 = rc.y
-                if rc.x + rc.width > x2:
-                    x2 = rc.x + rc.width
-                if rc.y + rc.height > y2:
-                    y2 = rc.y + rc.height
-                parts.append(word.text)
-            if not parts:
+            if not (words := list(line.words)):
                 continue
-            bx, by, bw, bh = _deskew_rect(x1, y1, x2, y2, ang, w_px, h_px)
-            lines.append({"text": "".join(parts), "x": bx, "y": by, "w": bw, "h": bh})
+            rects = [w.bounding_rect for w in words]
+            bx, by, bw, bh = _deskew_rect(
+                min(r.x for r in rects), min(r.y for r in rects),
+                max(r.x + r.width for r in rects), max(r.y + r.height for r in rects),
+                ang, w_px, h_px,
+            )
+            lines.append({"text": "".join(w.text for w in words), "x": bx, "y": by, "w": bw, "h": bh})
         return lines
     finally:
         stream.close()
@@ -320,65 +269,48 @@ def _winrt_ocr_lines(path: Path) -> list[dict]:
 _CONTRAST_LUT = [min(255, max(0, int(v * 3.0 - 255))) for v in range(256)]
 
 
-def _win32_user32():
-    """返回 ctypes user32 句柄（仅在 Windows Session 1 进程内桌面操作使用）。"""
-    import ctypes  # noqa: PLC0415
-    return ctypes.windll.user32
-
-
 def _focus_window(focus: str) -> "tuple[bool, tuple[int, int, int, int] | None, str]":
     """在当前交互桌面（Session 1）按进程名或 title:子串定位并置前台目标窗口。"""
     import win32gui  # noqa: PLC0415 - Windows only
     import win32process  # noqa: PLC0415
 
     hwnd, desc = 0, ""
-    if focus.startswith("title:"):
-        want = focus[6:]
-        pid_map = _uia_pid_map()
+    by_title = focus.startswith("title:")
+    want = focus[6:] if by_title else ""
+    pid_map = _uia_pid_map() if by_title else {}
+    pids: set[int] = set()
+    if not by_title:
+        exe_name = focus if focus.lower().endswith(".exe") else f"{focus}.exe"
+        state, infos = winproc.find_by_name((exe_name,))
+        pids = {int(p.pid) for p in infos if int(p.pid) > 0} if state is winproc.ProcState.ALIVE else set()
 
-        def _enum_title(h, _extra):
+    if by_title or pids:
+        def _enum(h, _extra):
             nonlocal hwnd, desc
             if hwnd or not win32gui.IsWindowVisible(h):
                 return True
             title = win32gui.GetWindowText(h) or ""
-            if want not in title:
+            if by_title and want not in title:
                 return True
             try:
-                _tid, pid = win32process.GetWindowThreadProcessId(h)
+                pid = int(win32process.GetWindowThreadProcessId(h)[1])
             except Exception:  # noqa: BLE001
                 pid = 0
-            info = pid_map.get(int(pid)) if pid else None
-            if info is not None and _is_browser_exe(info.name, info.exe):
-                return True
-            hwnd, desc = h, f"focus(enum): {focus}"
-            return False
+            if by_title:
+                info = pid_map.get(pid) if pid else None
+                if info is not None and _is_browser_exe(info.name, info.exe):
+                    return True
+                hwnd, desc = h, f"focus(enum): {focus}"
+                return False
+            if pid in pids:
+                hwnd, desc = h, f"focus: {focus} 「{title}」"
+                return False
+            return True
 
         try:
-            win32gui.EnumWindows(_enum_title, None)
+            win32gui.EnumWindows(_enum, None)
         except Exception:  # noqa: BLE001 - EnumWindows returns False -> pywintypes.error(0)
             pass
-    else:
-        exe_name = focus if focus.lower().endswith(".exe") else f"{focus}.exe"
-        state, infos = winproc.find_by_name((exe_name,))
-        pids = {int(p.pid) for p in infos if int(p.pid) > 0} if state is winproc.ProcState.ALIVE else set()
-        if pids:
-            def _enum_pid(h, _extra):
-                nonlocal hwnd, desc
-                if hwnd or not win32gui.IsWindowVisible(h):
-                    return True
-                try:
-                    _tid, pid = win32process.GetWindowThreadProcessId(h)
-                except Exception:  # noqa: BLE001
-                    return True
-                if int(pid) in pids:
-                    hwnd, desc = h, f"focus: {focus} 「{win32gui.GetWindowText(h) or ''}」"
-                    return False
-                return True
-
-            try:
-                win32gui.EnumWindows(_enum_pid, None)
-            except Exception:  # noqa: BLE001
-                pass
     if not hwnd:
         return False, None, f"focus: 没有 {focus} 的窗口"
     win32gui.ShowWindow(hwnd, 9)  # SW_RESTORE
@@ -429,55 +361,35 @@ def _ocr_window_2x(shot_path: Path, win: "tuple[int, int, int, int] | None",
     ]
 
 
+def _to_lines(items) -> list[Line]:
+    return [Line(str(o.get("text") or ""), int(o.get("x") or 0), int(o.get("y") or 0),
+                 int(o.get("w") or 0), int(o.get("h") or 0)) for o in (items or [])]
+
+
 def _run_local(actions: list[dict], focus: str | None, shot: Path, *,
                focus_fn=None, grab_fn=None, ocr_fn=None, click_fn=None, wake_fn=None) -> dict:
     """在当前 Session 1 交互桌面进程内直接执行置前台/亮屏/截屏/OCR/点击（零 pwsh、零 agent.ps1）。"""
     out: dict = {"ok": False, "log": [], "ocr": [], "clicked": [], "shot": str(shot)}
     logs: list[str] = out["log"]
-    woke = [False]
+    woke = False
 
-    def _wake() -> None:
-        if woke[0]:
-            return
-        woke[0] = True
-        if wake_fn is not None:
-            wake_fn()
-            return
-        # 零位移相对鼠标移动：无副作用唤醒熄屏显示器，防止截屏拿到熄屏前旧帧
-        _win32_user32().mouse_event(0x0001, 0, 0, 0, 0)
-        time.sleep(0.7)
-
-    def _shot() -> None:
-        _wake()
-        if grab_fn is not None:
-            grab_fn(shot)
-            return
-        from PIL import ImageGrab  # noqa: PLC0415
-        ImageGrab.grab().save(shot, "PNG")
-
-    def _click(x: int, y: int) -> None:
-        if click_fn is not None:
-            click_fn(x, y)
-        else:
-            u32 = _win32_user32()
-            u32.SetCursorPos(x, y)
-            time.sleep(0.25)
-            u32.mouse_event(0x0002, 0, 0, 0, 0)
-            time.sleep(0.06)
-            u32.mouse_event(0x0004, 0, 0, 0, 0)
-            time.sleep(1.2)
-        out["clicked"].append([x, y])
-        logs.append(f"click {x},{y}")
-
-    def _do_ocr(win_rect) -> list[dict]:
-        _shot()
-        ocr = ocr_fn or _winrt_ocr_lines
-        extra = _ocr_window_2x(shot, win_rect, ocr_fn=ocr)
-        full = [e for e in ocr(shot) if _in_win(e, win_rect)]
-        merged = extra + full
-        out["ocr"] = merged
-        logs.append(f"ocr {len(merged)} 行（窗口增强 {len(extra)} 行）")
-        return merged
+    def _capture(grab: bool = True) -> None:
+        nonlocal woke
+        if not woke:
+            woke = True
+            if wake_fn is not None:
+                wake_fn()
+            else:
+                import ctypes  # noqa: PLC0415
+                # 零位移相对鼠标移动：无副作用唤醒熄屏显示器，防止截屏拿到熄屏前旧帧
+                ctypes.windll.user32.mouse_event(0x0001, 0, 0, 0, 0)
+                time.sleep(0.7)
+        if grab:
+            if grab_fn is not None:
+                grab_fn(shot)
+            else:
+                from PIL import ImageGrab  # noqa: PLC0415
+                ImageGrab.grab().save(shot, "PNG")
 
     try:
         win_rect: tuple[int, int, int, int] | None = None
@@ -486,50 +398,61 @@ def _run_local(actions: list[dict], focus: str | None, shot: Path, *,
             found, win_rect, desc = (focus_fn or _focus_window)(focus)
             logs.append(desc)
             if not found:
-                focus_missing = True
-                out["focus_missing"] = True
+                focus_missing = out["focus_missing"] = True
         lines: list[dict] | None = None
+        ocr = ocr_fn or _winrt_ocr_lines
         for a in actions:
             act = str(a.get("act") or "")
+            if focus_missing and act in ("ocr", "click", "click_text"):
+                logs.append(f"skip {'ocr' if act == 'ocr' else 'click'}: focus missing")
+                continue
             if act == "wait":
                 ms = int(a.get("ms") or 0)
                 time.sleep(ms / 1000.0)
                 logs.append(f"wait {ms}")
             elif act == "shot":
-                _shot()
+                _capture(True)
                 logs.append(f"shot {shot}")
             elif act == "wake":
-                _wake()
+                _capture(False)
                 logs.append("wake")
-            elif act == "ocr":
-                if focus_missing:
-                    logs.append("skip ocr: focus missing")
-                else:
-                    lines = _do_ocr(win_rect)
             elif act == "ocrfile":
-                lines = list((ocr_fn or _winrt_ocr_lines)(Path(str(a.get("path") or ""))))
+                lines = list(ocr(Path(str(a.get("path") or ""))))
                 out["ocr"] = lines
                 logs.append(f"ocrfile {len(lines)} 行")
-            elif act == "click":
-                if focus_missing:
-                    logs.append("skip click: focus missing")
+            elif act in ("ocr", "click", "click_text"):
+                if act == "ocr" or (act == "click_text" and lines is None):
+                    _capture(True)
+                    extra = _ocr_window_2x(shot, win_rect, ocr_fn=ocr)
+                    lines = extra + [e for e in ocr(shot) if _in_win(e, win_rect)]
+                    out["ocr"] = lines
+                    logs.append(f"ocr {len(lines)} 行（窗口增强 {len(extra)} 行）")
+                    if act == "ocr":
+                        continue
+                pt: tuple[int, int] | None
+                if act == "click":
+                    pt = (int(a.get("x") or 0), int(a.get("y") or 0))
                 else:
-                    _click(int(a.get("x") or 0), int(a.get("y") or 0))
-            elif act == "click_text":
-                if focus_missing:
-                    logs.append("skip click: focus missing")
-                else:
-                    if lines is None:
-                        lines = _do_ocr(win_rect)
                     want = str(a.get("text") or "")
-                    scr = Screen([Line(str(o.get("text") or ""), int(o.get("x") or 0), int(o.get("y") or 0),
-                                       int(o.get("w") or 0), int(o.get("h") or 0)) for o in lines])
-                    hit = scr.find(want)
-                    if hit is None:
+                    if (hit := Screen(_to_lines(lines)).find(want)) is None:
                         logs.append(f"click_text: 屏幕上没有「{want.replace(' ', '')}」")
-                    else:
-                        logs.append(f"click_text: 点了「{hit.text}」")
-                        _click(*hit.center)
+                        continue
+                    logs.append(f"click_text: 点了「{hit.text}」")
+                    pt = hit.center
+                x, y = pt
+                if click_fn is not None:
+                    click_fn(x, y)
+                else:
+                    import ctypes  # noqa: PLC0415
+                    u32 = ctypes.windll.user32
+                    u32.SetCursorPos(x, y)
+                    time.sleep(0.25)
+                    u32.mouse_event(0x0002, 0, 0, 0, 0)
+                    time.sleep(0.06)
+                    u32.mouse_event(0x0004, 0, 0, 0, 0)
+                    time.sleep(1.2)
+                out["clicked"].append([x, y])
+                logs.append(f"click {x},{y}")
             else:
                 logs.append(f"不认识的动作 {act}")
                 raise ValueError(f"不认识的动作 {act}")
@@ -541,13 +464,10 @@ def _run_local(actions: list[dict], focus: str | None, shot: Path, *,
 
 def _fuzzy_in(want: str, hay: str, max_miss: int = 1) -> bool:
     n = len(want)
-    if n == 0 or len(hay) < n:
-        return False
-    for i in range(len(hay) - n + 1):
-        miss = sum(1 for a, b in zip(want, hay[i:i + n], strict=True) if a != b)
-        if miss <= max_miss:
-            return True
-    return False
+    return bool(n) and any(
+        sum(a != b for a, b in zip(want, hay[i:i + n], strict=True)) <= max_miss
+        for i in range(len(hay) - n + 1)
+    )
 
 
 def _subseq_miss(seq: str, full: str, max_miss: int) -> bool:
@@ -690,52 +610,40 @@ class Desktop:
     WORK_KEEP_SECONDS = 7 * 24 * 3600
     _WORK_GLOBS = ("req-*.json", "res-*.json", "shot-*.png")
 
-    def _prune_work(self) -> None:
+    def _run(self, actions: list[dict], focus: str | None, timeout: float | None, *,
+             warn_error: bool = True) -> dict:
+        self.dir.mkdir(parents=True, exist_ok=True)
         cutoff = time.time() - self.WORK_KEEP_SECONDS
         for pattern in self._WORK_GLOBS:
             for f in self.dir.glob(pattern):
                 try:
-                    old = f.stat().st_mtime < cutoff
+                    if f.stat().st_mtime < cutoff:
+                        _drop(f)
                 except OSError:
-                    continue
-                if old:
-                    _drop(f)
-
-    def _run_via_spawn(self, actions: list[dict], focus: str | None, shot: Path, *,
-                       warn_error: bool = True) -> dict:
-        """测试注入 spawn(exe, cwd, args) 兼容通道（供离线测试替身读写 req/res JSON）。"""
-        rid = uuid.uuid4().hex[:8]
-        req = self.dir / f"req-{rid}.json"
-        res = self.dir / f"res-{rid}.json"
-        atomic_write_text(req, json.dumps(
-            {"focus": focus, "actions": actions, "shot": str(shot)}, ensure_ascii=False))
-        ok = self._spawn(resolve_pwsh(), self.dir, ("-File", "agent.ps1", str(req), str(res)))
-        if not ok:
-            (log.warning if warn_error else log.info)("桌面助手没能在交互会话里起来")
-            _drop(req)
-            return {"ok": False, "log": ["没能起来"], "ocr": [], "shot": str(shot)}
-        try:
-            data = json.loads(res.read_text(encoding="utf-8-sig")) if res.exists() else None
-        except (OSError, ValueError):
-            data = None
-        _drop(req, res)
-        if not isinstance(data, dict):
-            (log.warning if warn_error else log.info)("桌面助手 %s 超时没有结果", rid)
-            return {"ok": False, "log": ["超时"], "ocr": [], "shot": str(shot)}
-        data["shot"] = str(shot)
-        return data
-
-    def _run(self, actions: list[dict], focus: str | None, timeout: float | None, *,
-             warn_error: bool = True) -> dict:
-        self.dir.mkdir(parents=True, exist_ok=True)
-        self._prune_work()
+                    pass
         shot = self.dir / f"shot-{uuid.uuid4().hex[:8]}.png"
         if self._runner is not None:
             data = self._runner(actions, focus, shot)
             data.setdefault("shot", str(shot))
             return data
         if self._spawn is not None:
-            return self._run_via_spawn(actions, focus, shot, warn_error=warn_error)
+            rid = uuid.uuid4().hex[:8]
+            req, res = self.dir / f"req-{rid}.json", self.dir / f"res-{rid}.json"
+            atomic_write_text(req, json.dumps({"focus": focus, "actions": actions, "shot": str(shot)}, ensure_ascii=False))
+            if not self._spawn(resolve_pwsh(), self.dir, ("-File", "agent.ps1", str(req), str(res))):
+                (log.warning if warn_error else log.info)("桌面助手没能在交互会话里起来")
+                _drop(req)
+                return {"ok": False, "log": ["没能起来"], "ocr": [], "shot": str(shot)}
+            try:
+                data = json.loads(res.read_text(encoding="utf-8-sig")) if res.exists() else None
+            except (OSError, ValueError):
+                data = None
+            _drop(req, res)
+            if not isinstance(data, dict):
+                (log.warning if warn_error else log.info)("桌面助手 %s 超时没有结果", rid)
+                return {"ok": False, "log": ["超时"], "ocr": [], "shot": str(shot)}
+            data["shot"] = str(shot)
+            return data
         return _run_local(actions, focus, shot)
 
     # -- common combinations --
@@ -743,9 +651,7 @@ class Desktop:
              warn_missing: bool = True, warn_error: bool = True) -> Screen:
         acts = ([{"act": "wait", "ms": settle_ms}] if settle_ms else []) + [{"act": "ocr"}]
         data = self.run(acts, focus=focus, warn_error=False)
-        lines = [Line(str(o.get("text") or ""), int(o.get("x") or 0), int(o.get("y") or 0),
-                      int(o.get("w") or 0), int(o.get("h") or 0))
-                 for o in (data.get("ocr") or [])]
+        shot = Path(data.get("shot") or "")
         if focus and _focus_missing(data):
             # What was read is whatever window happened to be in front - another
             # program's text must never pass for the launcher's. Polling loops waiting
@@ -753,14 +659,14 @@ class Desktop:
             # does not fire a separate group alarm before the loop retries or reports.
             (log.warning if warn_missing else log.info)(
                 "桌面读屏：没找到 %s 的窗口，读到的不算数（截图 %s）", focus, data.get("shot"))
-            return Screen([], Path(data.get("shot") or ""), focus_missing=True)
+            return Screen([], shot, focus_missing=True)
         if not data.get("ok"):
             # The agent failed part-way (did not start, timed out, threw): whatever
             # lines came back are not a full read of the screen, so none count.
             why = "；".join(map(str, data.get("log") or [])) or "桌面助手没给结果"
             (log.warning if warn_error else log.info)("桌面读屏失败：%s", why)
-            return Screen([], Path(data.get("shot") or ""), error=why)
-        return Screen(lines, Path(data.get("shot") or ""))
+            return Screen([], shot, error=why)
+        return Screen(_to_lines(data.get("ocr")), shot)
 
     def read_file(self, path: Path, timeout: float = 90) -> "list[Line] | None":
         """OCR one image file (not the screen); None when the agent failed."""
@@ -768,9 +674,7 @@ class Desktop:
         if not data.get("ok"):
             log.warning("桌面助手读图失败：%s", "；".join(map(str, data.get("log") or [])))
             return None
-        return [Line(str(o.get("text") or ""), int(o.get("x") or 0), int(o.get("y") or 0),
-                     int(o.get("w") or 0), int(o.get("h") or 0))
-                for o in (data.get("ocr") or [])]
+        return _to_lines(data.get("ocr"))
 
     def screenshot(self, timeout: float = 45) -> "Path | None":
         """One picture of the real desktop, no OCR; None when it could not be taken.
@@ -852,32 +756,22 @@ _BROWSER_CLASS_PREFIXES = (
 )
 _BROWSER_ENGINE_DLLS = ("chrome_elf.dll", "msedge_elf.dll", "xul.dll")
 _BROWSER_ENGINE_STEMS = frozenset({
-    "chrome", "chromium", "msedge", "firefox", "iexplore",
-    "brave", "opera", "vivaldi", "maxthon", "theworld", "quark", "liebao",
+    "chrome", "chromium", "msedge", "firefox", "iexplore", "brave", "opera", "vivaldi", "maxthon", "theworld", "quark", "liebao",
 })
 _BROWSER_DIR_NAMES = frozenset({
     "chrome", "chromium", "edge", "firefox", "brave-browser", "opera", "vivaldi",
     "maxthon", "theworld", "quark", "liebao", "sogouexplorer", "2345explorer", "360se6", "360chrome",
 })
 _BROWSER_TITLE_SUFFIX_RE = re.compile(
-    r"(?:"
-    r"浏览器"
-    r"|\bbrowser(?:\s+v?[\d.]+)?$"
-    r"|(?:[-—–|]\s*|^)(?:"
-    r"google\s+chrome|chrome|chromium"
-    r"|microsoft\s*\u200b?\s*edge(?:\s*[-—–|]\s*\S+)*|edge"
-    r"|mozilla\s+firefox|firefox"
-    r"|brave|opera|vivaldi|maxthon|cent(?:\s+browser)?|theworld"
-    r"|傲游|世界之窗|夸克"
-    r")(?:\s*(?:v?[\d.]+|[（(][^）)]*[）)]))?$"
-    r")",
+    r"(?:浏览器|\bbrowser(?:\s+v?[\d.]+)?$|(?:[-—–|]\s*|^)(?:google\s+chrome|chrome|chromium"
+    r"|microsoft\s*\u200b?\s*edge(?:\s*[-—–|]\s*\S+)*|edge|mozilla\s+firefox|firefox"
+    r"|brave|opera|vivaldi|maxthon|cent(?:\s+browser)?|theworld|傲游|世界之窗|夸克)"
+    r"(?:\s*(?:v?[\d.]+|[（(][^）)]*[）)]))?$)",
     re.I,
 )
 _UIA_PUNCT_RE = re.compile(r"[\s\u3000·•.,，。!！?？:：;；…()（）\[\]【】「」『』<>《》\"'`]+")
 _UIA_SAFE_PREFIXES = ("立即",)
-_UIA_REJECT_TOKENS = (
-    "取消", "不要", "关闭", "跳过", "拒绝", "说明", "详情", "帮助", "退出", "暂不", "以后", "稍后",
-)
+_UIA_REJECT_TOKENS = ("取消", "不要", "关闭", "跳过", "拒绝", "说明", "详情", "帮助", "退出", "暂不", "以后", "稍后")
 
 
 def _uia_pid_map() -> dict[int, winproc.ProcInfo]:
@@ -891,32 +785,13 @@ def _uia_pid_map() -> dict[int, winproc.ProcInfo]:
     return {}
 
 
-def _uia_win_pid(win) -> int:
-    """安全读取单个 UIA 顶层窗口的 ProcessId；COM 报错（如关闭中的窗口）隔离返回 0。"""
+def _uia_attr(win, attr: str, default=""):
+    """安全读取单个 UIA 顶层窗口属性（字符串或整型 ProcessId），隔离单窗口 COM 异常。"""
     try:
-        return int(getattr(win, "ProcessId", 0) or 0)
+        val = getattr(win, attr, default)
+        return int(val or 0) if type(default) is int else str(val or "").strip()
     except Exception:  # noqa: BLE001 - 单个即将关闭窗口的 COM 异常不得中断其他窗口遍历
-        return 0
-
-
-def _uia_win_str(win, attr: str) -> str:
-    """安全读取单个 UIA 窗口字符串属性，隔离单窗口 COM 异常。"""
-    try:
-        return str(getattr(win, attr, "") or "").strip()
-    except Exception:  # noqa: BLE001
-        return ""
-
-
-def _is_browser_stem(stem: str) -> bool:
-    """按内核可执行名与通用命名形态判定进程主干是否属于浏览器（覆盖任意 *browser / *explorer / 360*）。"""
-    if not stem or stem == "explorer":
-        return False
-    return (
-        stem in _BROWSER_ENGINE_STEMS
-        or "browser" in stem
-        or stem.endswith("explorer")
-        or stem.startswith(("360se", "360chrome"))
-    )
+        return default
 
 
 def _is_browser_exe(proc_name: str, exe_path: str = "") -> bool:
@@ -931,171 +806,13 @@ def _is_browser_exe(proc_name: str, exe_path: str = "") -> bool:
     stem = proc_name.strip().lower().removesuffix(".exe")
     if not stem and exe_path:
         stem = exe_path.replace("/", "\\").rsplit("\\", 1)[-1].lower().removesuffix(".exe")
-    return _is_browser_stem(stem) or any(
+    is_stem = bool(stem and stem != "explorer") and (
+        stem in _BROWSER_ENGINE_STEMS or "browser" in stem
+        or stem.endswith("explorer") or stem.startswith(("360se", "360chrome"))
+    )
+    return is_stem or any(
         "browser" in seg or seg in _BROWSER_DIR_NAMES
         for seg in (s.lower() for s in exe_path.replace("/", "\\").split("\\")[:-1] if s))
-
-
-def _is_browser_window(win, pid_map: dict[int, winproc.ProcInfo]) -> bool:
-    """[3STRIKE-REBUILD] 结构化浏览器窗口守卫：先查 OS 窗口类与实时进程身份，缺省窗口类时再查标题后缀。"""
-    cls_name = _uia_win_str(win, "ClassName").lower()
-    if cls_name and (
-        cls_name in _BROWSER_CLASS_EXACT
-        or any(cls_name.startswith(pref) for pref in _BROWSER_CLASS_PREFIXES)
-    ):
-        return True
-
-    pid = _uia_win_pid(win)
-    info = pid_map.get(pid) if pid > 0 else None
-    pname = _uia_win_str(win, "ProcessName")
-    exe_path = info.exe if info is not None else ""
-    if info is not None and not pname:
-        pname = info.name
-    if _is_browser_exe(pname, exe_path):
-        return True
-
-    if not cls_name:
-        wname = _uia_win_str(win, "Name")
-        return bool(wname and _BROWSER_TITLE_SUFFIX_RE.search(wname))
-    return False
-
-
-def _uia_find_window(uia, focus: str | None):
-    """在 UIA 顶层窗口里按 focus（'title:标题子串' 或进程名）定位目标窗口，找不到严格返回 None。
-
-    安全红线（fail-closed）：
-    1. 显式 `title:` 匹配经结构化浏览器守卫（OS 窗口类 + 实时进程 exe 身份 + 严格标题后缀）跳过浏览器，绝不点进网页标签页；
-    2. 按进程名定位时严格通过原生 winproc 查询真实在跑 PID：目标进程未运行或拿不到 PID 一律返回 None，
-       绝不退回宽泛窗口标题子串去误点标题恰好含进程名的浏览器窗口；
-    3. 单个损坏/关闭中窗口读取 COM 属性失败只跳过该窗口，绝不中断后续真窗口查找。
-    """
-    root = uia.GetRootControl()
-    if not focus:
-        get_fg = getattr(uia, "GetForegroundControl", None)
-        return get_fg() if callable(get_fg) else root
-    children = list(root.GetChildren() or [])
-    if focus.startswith("title:"):
-        want = focus[6:]
-        if not want:
-            return None
-        pid_map = _uia_pid_map()
-        return next((w for w in children
-                     if not _is_browser_window(w, pid_map) and want in _uia_win_str(w, "Name")), None)
-    # 按进程名定位：先用 Batch 3A 原生 winproc 拿真实在跑 PID 集合，拿不到一律 fail-closed 拒点
-    exe_name = focus if focus.lower().endswith(".exe") else f"{focus}.exe"
-    try:
-        state, infos = winproc.find_by_name((exe_name,))
-    except Exception:  # noqa: BLE001 - 进程枚举失败按保守策略返回 None
-        return None
-    if state is not winproc.ProcState.ALIVE:
-        return None
-    pids = {int(p.pid) for p in infos if int(p.pid) > 0}
-    if not pids:
-        return None
-    return next((w for w in children if _uia_win_pid(w) in pids), None)
-
-
-def _uia_match_rank(ctrl_name: str, ctrl_type: str, wants: list[str]) -> "tuple[int, int] | None":
-    """评估控件与目标按钮文案的匹配优先级（越小越优）；非 ButtonControl 或不匹配返回 None。
-
-    严格防误触规则：
-    1. 严格仅允许点击 ButtonControl（绝不点 HyperlinkControl / TextControl 等）；
-    2. 规范化去除空白与标点后要求整名相等，严禁任意子串匹配；
-    3. 仅对 >=3 字目标额外放行正向安全前缀（如「立即更新游戏」匹配「更新游戏」）；
-    4. 显式拒绝含「取消 / 不要 / 关闭 / 跳过 / 拒绝 / 说明 / 详情 / 帮助」等否定或说明词的按钮，
-       杜绝把「开始游戏说明」当「开始游戏」、把「取消更新游戏」当「更新游戏」。
-    """
-    if ctrl_type != "ButtonControl":
-        return None
-    got = _UIA_PUNCT_RE.sub("", ctrl_name)
-    if not got:
-        return None
-    for idx, raw_want in enumerate(wants):
-        want = _UIA_PUNCT_RE.sub("", raw_want)
-        if not want:
-            continue
-        if any(bad in got and bad not in want for bad in _UIA_REJECT_TOKENS):
-            continue
-        if got == want:
-            return (0, idx)
-        if len(want) >= 3 and any(got == prefix + want for prefix in _UIA_SAFE_PREFIXES):
-            return (1, idx)
-    return None
-
-
-def _uia_node_info(node) -> "tuple[bool, str, str] | None":
-    """安全读取单个 UIA 控件的 IsEnabled / Name / ControlTypeName，隔离 COM 属性异常。"""
-    try:
-        enabled = getattr(node, "IsEnabled", True)
-        if enabled is False:
-            return False, "", ""
-        cname = str(getattr(node, "Name", "") or "")
-        ctype = str(getattr(node, "ControlTypeName", "") or "")
-        return True, cname, ctype
-    except Exception:  # noqa: BLE001 - 单控件读属性抛错时不点击且不中止整棵树遍历
-        return None
-
-
-def _uia_node_children(node) -> list:
-    """安全展开单个 UIA 控件子节点，隔离 COM 枚举异常。"""
-    get_children = getattr(node, "GetChildren", None)
-    if not callable(get_children):
-        return []
-    try:
-        return list(get_children() or [])
-    except Exception:  # noqa: BLE001
-        return []
-
-
-def _uia_invoke_or_click(win, ctrl) -> str:
-    """触发 UIA 目标控件：优先无光标偏移的 InvokePattern，不可用时再调 Click(simulateMove=False)。"""
-    for fn_name in ("SetActive", "SetFocus"):
-        fn = getattr(win, fn_name, None)
-        if callable(fn):
-            try:
-                fn()
-                break
-            except Exception:  # noqa: BLE001
-                pass
-    inv_avail = getattr(ctrl, "IsInvokePatternAvailable", None)
-    get_inv = getattr(ctrl, "GetInvokePattern", None)
-    if callable(get_inv):
-        try:
-            can_invoke = bool(inv_avail()) if callable(inv_avail) else True
-            if can_invoke:
-                pat = get_inv()
-                if pat is not None and callable(getattr(pat, "Invoke", None)):
-                    pat.Invoke()
-                    return "InvokePattern"
-        except Exception:  # noqa: BLE001 - InvokePattern 失败时继续尝试 Click
-            pass
-    rect = getattr(ctrl, "BoundingRectangle", None)
-    if rect is not None:
-        w = getattr(rect, "width", None)
-        h = getattr(rect, "height", None)
-        rw = w() if callable(w) else (getattr(rect, "right", 0) - getattr(rect, "left", 0))
-        rh = h() if callable(h) else (getattr(rect, "bottom", 0) - getattr(rect, "top", 0))
-        if rw <= 0 or rh <= 0:
-            raise ValueError("控件无可见边界，拒绝点击")
-    click_fn = getattr(ctrl, "Click", None)
-    if not callable(click_fn):
-        raise RuntimeError("控件既不支持 InvokePattern 也无 Click 方法")
-    try:
-        click_fn(simulateMove=False)
-    except TypeError:
-        click_fn()
-    return "Click"
-
-
-@contextmanager
-def _uia_com_scope(uia):
-    """在 Windows 后台线程初始化 UIA COM 环境（兼容无 UIAutomationInitializerInThread 的离线替身）。"""
-    init_cls = getattr(uia, "UIAutomationInitializerInThread", None)
-    if callable(init_cls):
-        with init_cls():
-            yield
-        return
-    yield
 
 
 def uia_click_button(focus: str | None, texts: "str | tuple[str, ...] | list[str]", *,
@@ -1117,38 +834,116 @@ def uia_click_button(focus: str | None, texts: "str | tuple[str, ...] | list[str
             return False, "本机未安装 uiautomation"
 
     deadline = time.monotonic() + max(0.2, float(timeout))
+    init_cls = getattr(uia, "UIAutomationInitializerInThread", None)
     try:
-        with _uia_com_scope(uia):
+        with (init_cls() if callable(init_cls) else nullcontext()):
             try:
-                win = _uia_find_window(uia, focus)
+                root = uia.GetRootControl()
+                if not focus:
+                    get_fg = getattr(uia, "GetForegroundControl", None)
+                    win = get_fg() if callable(get_fg) else root
+                else:
+                    children = list(root.GetChildren() or [])
+                    win = None
+                    if focus.startswith("title:"):
+                        if want := focus[6:]:
+                            pid_map = _uia_pid_map()
+                            for w in children:
+                                cls_name = _uia_attr(w, "ClassName").lower()
+                                if cls_name and (cls_name in _BROWSER_CLASS_EXACT or any(cls_name.startswith(p) for p in _BROWSER_CLASS_PREFIXES)):
+                                    continue
+                                pid = _uia_attr(w, "ProcessId", 0)
+                                info = pid_map.get(pid) if pid > 0 else None
+                                pname = _uia_attr(w, "ProcessName") or (info.name if info is not None else "")
+                                if _is_browser_exe(pname, info.exe if info is not None else ""):
+                                    continue
+                                wname = _uia_attr(w, "Name")
+                                if not cls_name and wname and _BROWSER_TITLE_SUFFIX_RE.search(wname):
+                                    continue
+                                if want in wname:
+                                    win = w
+                                    break
+                    else:
+                        # 按进程名定位：先用 Batch 3A 原生 winproc 拿真实在跑 PID 集合，拿不到一律 fail-closed 拒点
+                        exe_name = focus if focus.lower().endswith(".exe") else f"{focus}.exe"
+                        try:
+                            state, infos = winproc.find_by_name((exe_name,))
+                        except Exception:  # noqa: BLE001 - 进程枚举失败按保守策略返回 None
+                            state, infos = None, ()
+                        pids = {int(p.pid) for p in infos if int(p.pid) > 0} if state is winproc.ProcState.ALIVE else set()
+                        if pids:
+                            win = next((w for w in children if _uia_attr(w, "ProcessId", 0) in pids), None)
             except Exception as exc:  # noqa: BLE001
                 return False, f"枚举 UIA 窗口失败：{type(exc).__name__}: {exc}"
             if win is None:
                 return False, f"UIA 没找到 {focus} 的窗口"
 
             # 广度优先遍历目标窗口内的控件树（上限 500 节点 + 超时截断），仅匹配可用 ButtonControl
+            norm_wants = [_UIA_PUNCT_RE.sub("", w) for w in wants]
             best: tuple[tuple[int, int], object, str, str] | None = None
-            queue: list = [win]
-            visited = 0
+            queue, visited = [win], 0
             while queue and visited < _UIA_MAX_NODES and time.monotonic() < deadline:
                 node = queue.pop(0)
                 visited += 1
-                info = _uia_node_info(node)
-                if info is None or not info[0]:
+                try:
+                    if getattr(node, "IsEnabled", True) is False:
+                        continue
+                    cname = str(getattr(node, "Name", "") or "")
+                    ctype = str(getattr(node, "ControlTypeName", "") or "")
+                except Exception:  # noqa: BLE001 - 单控件读属性抛错时不点击且不中止整棵树遍历
                     continue
-                _enabled, cname, ctype = info
-                rank = _uia_match_rank(cname, ctype, wants)
-                if rank is not None and (best is None or rank < best[0]):
-                    best = (rank, node, cname, ctype)
-                    if rank == (0, 0):  # 精确命中的首个目标 ButtonControl 直接锁定
+                if ctype == "ButtonControl" and (got := _UIA_PUNCT_RE.sub("", cname)):
+                    for idx, want in enumerate(norm_wants):
+                        if not want or any(bad in got and bad not in want for bad in _UIA_REJECT_TOKENS):
+                            continue
+                        rank = ((0, idx) if got == want else
+                                ((1, idx) if len(want) >= 3 and any(got == p + want for p in _UIA_SAFE_PREFIXES) else None))
+                        if rank is not None:
+                            if best is None or rank < best[0]:
+                                best = (rank, node, cname, ctype)
+                            break
+                    if best is not None and best[0] == (0, 0):  # 精确命中的首个目标 ButtonControl 直接锁定
                         break
-                queue.extend(_uia_node_children(node))
+                if callable(get_ch := getattr(node, "GetChildren", None)):
+                    try:
+                        queue.extend(get_ch() or [])
+                    except Exception:  # noqa: BLE001
+                        pass
 
             if best is None:
                 return False, f"窗口内扫描 {visited} 个控件未找到「{'/'.join(wants)}」"
             _rank, target, cname, ctype = best
             try:
-                how = _uia_invoke_or_click(win, target)
+                for fn_name in ("SetActive", "SetFocus"):
+                    if callable(fn := getattr(win, fn_name, None)):
+                        try:
+                            fn()
+                            break
+                        except Exception:  # noqa: BLE001
+                            pass
+                how = ""
+                if callable(get_inv := getattr(target, "GetInvokePattern", None)):
+                    try:
+                        inv_avail = getattr(target, "IsInvokePatternAvailable", None)
+                        if (bool(inv_avail()) if callable(inv_avail) else True) and (pat := get_inv()) is not None and callable(getattr(pat, "Invoke", None)):
+                            pat.Invoke()
+                            how = "InvokePattern"
+                    except Exception:  # noqa: BLE001 - InvokePattern 失败时继续尝试 Click
+                        pass
+                if not how:
+                    if (rect := getattr(target, "BoundingRectangle", None)) is not None:
+                        w, h = getattr(rect, "width", None), getattr(rect, "height", None)
+                        rw = w() if callable(w) else (getattr(rect, "right", 0) - getattr(rect, "left", 0))
+                        rh = h() if callable(h) else (getattr(rect, "bottom", 0) - getattr(rect, "top", 0))
+                        if rw <= 0 or rh <= 0:
+                            raise ValueError("控件无可见边界，拒绝点击")
+                    if not callable(click_fn := getattr(target, "Click", None)):
+                        raise RuntimeError("控件既不支持 InvokePattern 也无 Click 方法")
+                    try:
+                        click_fn(simulateMove=False)
+                    except TypeError:
+                        click_fn()
+                    how = "Click"
             except Exception as exc:  # noqa: BLE001
                 return False, f"命中「{cname}」({ctype}) 但触发失败：{type(exc).__name__}: {exc}"
             return True, f"命中「{cname}」({ctype}，方式 {how})"
@@ -1215,10 +1010,227 @@ def kill(*names: str) -> bool:
         try:
             done, why = winproc.terminate_by_name((name,), tree=False, timeout=30.0)
         except Exception as exc:  # noqa: BLE001 - 防测试替身或底层异常中断其余进程关闭
-            log.warning("结束 %s 没成功：%s", name, exc)
-            ok = False
-            continue
+            done, why = False, exc
         if not done:
             log.warning("结束 %s 没成功：%s", name, why)
             ok = False
     return ok
+
+
+# ---------------------------------------------------------------- display wake (Endfield launcher)
+
+_dw_log = logging.getLogger("ark.display_wake")
+REWAKE_SECONDS = 60
+WINDOW_SECONDS = 300
+# Measured: the launcher checks the display 3 s after the hand-off (games.log
+# 13:21:31.616 「display off」); a missed notification costs at most this much.
+POLL_SECONDS = 10.0
+COALESCE_SECONDS = 0.5
+_DW_STAMP = r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\.\d+ \|[^|]*\| MaaEnd 自动代理 \| "
+_DW_HANDOFF = re.compile(_DW_STAMP + r"启动方式为「(?:启动器启动|MaaEnd 启动)」")
+_DW_GAME_UP = re.compile(_DW_STAMP + r"运行脚本任务")
+_DW_LAUNCH_FAILED = re.compile(_DW_STAMP + r".*游戏启动失败")
+
+
+class Waker:
+    """Decides when to wake the display from app.log lines. File-free and clock-free for tests."""
+
+    def __init__(self):
+        self.until: datetime | None = None      # end of the current window; None when idle
+        self.last_wake: datetime | None = None
+        self.warned = False                     # a failed wake already went to the group this attempt
+
+    def feed(self, lines) -> None:
+        for line in lines:
+            if "MaaEnd 自动代理" not in line:
+                continue
+            if m := _DW_HANDOFF.match(line):
+                self.until = datetime.fromisoformat(m.group(1)).replace(tzinfo=SERVER_TZ) + timedelta(seconds=WINDOW_SECONDS)
+                self.last_wake, self.warned = None, False    # a new attempt: wake at once
+            elif self.until is not None and (_DW_GAME_UP.match(line) or _DW_LAUNCH_FAILED.match(line)):
+                self.until = None
+
+    def due(self, now: datetime) -> bool:
+        """True when a wake should be issued now; the caller then sets last_wake."""
+        if self.until is None or now >= self.until:
+            self.until = None
+            return False
+        return self.last_wake is None or (now - self.last_wake).total_seconds() >= REWAKE_SECONDS
+
+
+class Tail:
+    """What app.log gained since the last read; follows AUTO-MAS's rotation at its start."""
+
+    def __init__(self, path: Path, from_end: bool = True):
+        self.path, self._offset, self._tail, self._read_err_warned = path, 0, "", False
+        if from_end:
+            try:
+                self._offset = path.stat().st_size   # from now, not the lines of an earlier run
+            except FileNotFoundError:
+                pass
+            except OSError:
+                _dw_log.debug("初始化读取调度程序日志大小失败（%s）", path, exc_info=True)
+                _dw_log.info("初始化读取调度程序日志大小失败", exc_info=True)
+
+    def read(self) -> list[str]:
+        try:
+            if self.path.stat().st_size < self._offset:
+                self._offset, self._tail = 0, ""
+            with self.path.open("rb") as fh:
+                fh.seek(self._offset)
+                data = fh.read()
+        except FileNotFoundError:
+            return []
+        except OSError:
+            if not self._read_err_warned:
+                self._read_err_warned = True
+                _dw_log.debug("读取调度程序日志失败（%s）", self.path, exc_info=True)
+                _dw_log.info("读取调度程序日志失败，终末地亮屏监测暂时失明", exc_info=True)
+            return []
+        self._read_err_warned = False
+        if not data:
+            return []
+        self._offset += len(data)
+        text, _, self._tail = (self._tail + data.decode("utf-8", "replace")).rpartition("\n")
+        return text.splitlines()
+
+
+class KeepAwakeGuard:
+    """基于 wakepy 的原生防息屏守卫：窗口期内原生持锁防息屏，摆脱每 60 秒冷启 pwsh；
+    若本机无法激活 wakepy 则安全退回旧版周期叫醒兜底。"""
+
+    def __init__(self, mode_factory=None):
+        self._factory = mode_factory
+        self._mode = None
+
+    @property
+    def active(self) -> bool:
+        return self._mode is not None and bool(getattr(self._mode, "active", False))
+
+    def hold(self) -> bool:
+        """进入防息屏状态；激活成功返回 True，未激活或异常返回 False（由上层走周期兜底）。"""
+        if self.active:
+            return True
+        self.release()
+        try:
+            if self._factory is not None:
+                mode = self._factory()
+            else:
+                from wakepy import keep  # noqa: PLC0415 - 仅在启用防息屏时按需导入
+                mode = keep.presenting(on_fail="pass")
+            entered = mode.__enter__()
+            target = entered if entered is not None else mode
+            if getattr(target, "active", False):
+                self._mode = target
+                _dw_log.info("终末地开游戏：已开启 wakepy 原生防息屏（%s），窗口期内不再每 %d 秒冷启 pwsh",
+                             getattr(target, "active_method", "") or "native", REWAKE_SECONDS)
+                return True
+            try:
+                mode.__exit__(None, None, None)
+            except Exception:  # noqa: BLE001
+                pass
+            _dw_log.info("终末地开游戏：wakepy 防息屏未激活，退回每 %d 秒叫醒屏幕兜底", REWAKE_SECONDS)
+            return False
+        except Exception as exc:  # noqa: BLE001 - 任何环境缺失或后端异常都安全退回原唤醒逻辑
+            _dw_log.info("终末地开游戏：wakepy 防息屏不可用（%s: %s），退回原唤醒兜底", type(exc).__name__, exc)
+            return False
+
+    def release(self) -> None:
+        """离开启动窗口后立即释放 wakepy 锁，不长期占用电源计划。"""
+        mode, self._mode = self._mode, None
+        if mode is None:
+            return
+        try:
+            mode.__exit__(None, None, None)
+            _dw_log.info("终末地开游戏：已释放 wakepy 原生防息屏，恢复系统电源计划")
+        except Exception:
+            _dw_log.debug("释放 wakepy 防息屏失败", exc_info=True)
+
+
+def step(waker: Waker, tail: Tail, wake, now: datetime, *,
+         guard: "KeepAwakeGuard | None" = None) -> bool:
+    """读取 app.log 增量并按需保持屏幕点亮；返回本轮是否触发了叫醒动作。
+
+    接入 wakepy 守卫（guard）后：
+    - 刚进启动窗口（last_wake is None）：开启 wakepy 原生防息屏并执行 1 次物理亮屏；
+    - 窗口持续期内若 wakepy 已激活：不再每 60 秒冷启 pwsh；若未激活则照旧走周期兜底；
+    - 窗口关闭（游戏拉起/失败/超时）：立即释放 wakepy 锁。
+    """
+    waker.feed(tail.read())
+    if waker.until is None or now >= waker.until:
+        waker.until = None
+        if guard is not None:
+            guard.release()
+        return False
+    if guard is not None:
+        if waker.last_wake is None:
+            guard.hold()
+        elif guard.active:
+            return False
+    if not waker.due(now):
+        return False
+    waker.last_wake = now
+    # Every WARNING goes to the group (errwatch): once per attempt, the retries
+    # inside the same attempt only to the log.
+    level = logging.INFO if waker.warned else logging.WARNING
+    why = ("终末地经官方启动器开游戏：叫醒屏幕没成功，%d 秒后再试；屏幕关着时启动器不显示窗口，"
+           "调度程序等不到就会算开游戏失败")
+    try:
+        ok = bool(wake())
+    except Exception:
+        waker.warned = True
+        _dw_log.log(level, why, REWAKE_SECONDS, exc_info=True)
+        return True
+    if ok:
+        _dw_log.info("终末地经官方启动器开游戏：已叫醒屏幕（屏幕关着时启动器不显示窗口）")
+    else:
+        waker.warned = True
+        _dw_log.log(level, why, REWAKE_SECONDS)
+    return True
+
+
+def start(cfg) -> bool:
+    """Arm the thread. False (and a log line) off Windows or without an AUTO-MAS log to read."""
+    from ark_relay.core import watch  # noqa: PLC0415
+    if not _config.IS_WINDOWS:
+        return False
+    if not cfg.automas_dir:
+        _dw_log.info("没配调度程序目录，终末地开游戏时不叫醒屏幕")
+        return False
+    debug = Path(cfg.automas_dir) / "debug"
+    if not debug.is_dir():
+        _dw_log.info("调度程序的 debug 目录不存在（%s），终末地开游戏时不叫醒屏幕", debug)
+        return False
+    desk, waker, tail, guard = Desktop(Path(cfg.state_dir)), Waker(), Tail(debug / "app.log"), KeepAwakeGuard()
+    changed, coalesce = threading.Event(), threading.Event()
+    watching = watch.start(debug, changed)
+    if not watching:
+        _dw_log.debug("挂不上调度程序 debug 目录变更通知（%s），退回每 %.0f 秒检查一次", debug, POLL_SECONDS)
+        _dw_log.info("挂不上调度程序日志目录变更通知，终末地亮屏监测退回每 %.0f 秒检查一次", POLL_SECONDS)
+
+    def run() -> None:
+        try:
+            while True:
+                if watching and waker.until is None:
+                    wait_s = None
+                elif waker.until is not None:
+                    wait_s = min(POLL_SECONDS, max(0.5, (waker.until - datetime.now(tz=SERVER_TZ)).total_seconds()))
+                else:
+                    wait_s = POLL_SECONDS
+                if changed.wait(timeout=wait_s):
+                    changed.clear()
+                    coalesce.wait(COALESCE_SECONDS)
+                try:
+                    def _wake():
+                        with acquire_desktop_lock(timeout=30.0):
+                            return desk.wake()
+                    step(waker, tail, _wake, datetime.now(tz=SERVER_TZ), guard=guard)
+                except Exception:
+                    _dw_log.exception("盯调度程序日志（叫醒屏幕）出错，继续")
+        finally:
+            guard.release()
+
+    threading.Thread(target=run, name="display-wake", daemon=True).start()
+    _dw_log.info("已挂上调度程序日志监听：终末地经官方启动器开游戏时优先 wakepy 防息屏并叫醒屏幕%s",
+                 "" if watching else f"（没有目录变更通知，每 {POLL_SECONDS:.0f} 秒看一次）")
+    return True

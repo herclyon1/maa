@@ -450,7 +450,7 @@ def _settle(s: dict) -> None:
             wmod.stop_all(timeout=1.5)
         except Exception:  # noqa: BLE001
             pass
-    cwmod = sys.modules.get("ark_relay.features.collect_watch")
+    cwmod = sys.modules.get("ark_relay.features.maaend_watchdog")
     if cwmod is not None and callable(getattr(cwmod, "stop_all", None)):
         try:
             cwmod.stop_all(timeout=1.5)
