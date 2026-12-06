@@ -257,222 +257,104 @@ def _to_pos_int(index) -> "int | None":
     return val if val > 0 else None
 
 
-def _make_wuwa_boss():
-    # 1-based 序号 -> (名称, 所在地区)；现役已实测默认表，可由本地配置动态扩展/覆盖。
-    BOSSES: dict[int, tuple[str, str]] = {
-        1: ("天傀劫煞", "瑝珑·梦州"),
-        2: ("万囿牢·朽躯", "瑝珑·梦州"),
-        3: ("梦魇亚当·重锤", "索拉里斯之极·拉海洛"),
-        4: ("无铭探索者", "索拉里斯之极·拉海洛"),
-    }
-
-    def _merged(okww_dir=None) -> dict[int, tuple[str, str]]:
-        extra = _load_local_overrides(okww_dir).get("bosses")
-        if not isinstance(extra, dict):
-            return BOSSES
-        out = dict(BOSSES)
-        for k, v in extra.items():
-            idx = _to_pos_int(k)
-            if idx is None:
-                continue
-            if isinstance(v, (list, tuple)) and len(v) >= 1 and str(v[0]).strip():
-                out[idx] = (str(v[0]).strip(), str(v[1]).strip() if len(v) >= 2 else "")
-            elif isinstance(v, str) and v.strip():
-                out[idx] = (v.strip(), "")
-        return out
-
-    def label(index: int, okww_dir=None) -> str:
-        """返回人话名称；对照表未登记时直说「第 N 个」，绝不瞎编。"""
-        idx = _to_pos_int(index)
-        row = _merged(okww_dir).get(idx) if idx is not None else None
-        return row[0] if row else f"第 {index} 个"
-
-    def choices(okww_dir=None) -> list[tuple[int, str]]:
-        """返回手机页选项列表 [(序号, 名称), ...]。"""
-        tbl = _merged(okww_dir)
-        return [(i, tbl[i][0]) for i in sorted(tbl)]
-
-    def total_weekly_count(okww_dir=None, automas_dir=None) -> int:
-        """优先从 OK-WW `FarmEchoTask.py` 动态读取周本总数，读不到回退 9。"""
-        return read_okww_int("FarmEchoTask.py", "total_weekly_number", 9,
-                             okww_dir=okww_dir, automas_dir=automas_dir)
-
-    def total_boss_count(okww_dir=None, automas_dir=None) -> int:
-        """优先从 OK-WW `FarmEchoTask.py` 动态读取强敌总数，读不到回退 20。"""
-        return read_okww_int("FarmEchoTask.py", "total_boss_number", 20,
-                             okww_dir=okww_dir, automas_dir=automas_dir)
-
-    return types.SimpleNamespace(
-        BOSSES=BOSSES,
-        label=label,
-        choices=choices,
-        total_weekly_count=total_weekly_count,
-        total_boss_count=total_boss_count,
-    )
+def _merge_overrides(base: dict, section: str, parse_entry, okww_dir=None) -> dict:
+    """将本地 JSON 覆盖表按 `parse_entry` 规范化后合并到默认表。"""
+    extra = _load_local_overrides(okww_dir).get(section)
+    if not isinstance(extra, dict):
+        return base
+    out = dict(base)
+    for k, v in extra.items():
+        idx = _to_pos_int(k)
+        parsed = parse_entry(v) if idx is not None else None
+        if idx is not None and parsed is not None:
+            out[idx] = parsed
+    return out
 
 
-wuwa_boss = _make_wuwa_boss()
-BOSSES = wuwa_boss.BOSSES
+def _lookup(table: dict, index: int):
+    idx = _to_pos_int(index)
+    return table.get(idx) if idx is not None else None
 
 
-def _make_wuwa_forgery():
-    # 1-based 序号 -> (副本名, 武器材料类别, 地区)；可由本地配置动态扩展/覆盖。
-    FORGERY: dict[int, tuple[str, str, str]] = {
-        1: ("陨翼云渊", "迅刀", "瑝珑·梦州"),
-        2: ("静灭云渊", "音感仪", "瑝珑·梦州"),
-        3: ("裂斩云渊", "长刃", "瑝珑·梦州"),
-        4: ("碎蚀云渊", "臂铠", "瑝珑·梦州"),
-        5: ("沉熄云渊", "佩枪", "瑝珑·梦州"),
-        6: ("荒蓁旧殿", "迅刀", "索拉里斯之极·拉海洛"),
-        7: ("残照终课", "音感仪", "索拉里斯之极·拉海洛"),
-        8: ("灾逆旧殿", "长刃", "索拉里斯之极·拉海洛"),
-        9: ("虚诞终课", "臂铠", "索拉里斯之极·拉海洛"),
-        10: ("余烬终课", "佩枪", "索拉里斯之极·拉海洛"),
-        11: ("赦罪庭园", "迅刀", "黎那汐塔"),
-        12: ("浸礼海渊", "音感仪", "黎那汐塔"),
-        13: ("赞颂庭园", "长刃", "黎那汐塔"),
-        14: ("祝祭海渊", "臂铠", "黎那汐塔"),
-        15: ("告解海渊", "佩枪", "黎那汐塔"),
-        16: ("熔毁废都", "迅刀", "瑝珑·今州"),
-        17: ("旋雾之森", "音感仪", "瑝珑·今州"),
-        18: ("侵蚀废都", "长刃", "瑝珑·今州"),
-        19: ("流月之森", "臂铠", "瑝珑·今州"),
-        20: ("欲燃之森", "佩枪", "瑝珑·今州"),
-    }
-
-    def _merged(okww_dir=None) -> dict[int, tuple[str, str, str]]:
-        extra = _load_local_overrides(okww_dir).get("forgery")
-        if not isinstance(extra, dict):
-            return FORGERY
-        out = dict(FORGERY)
-        for k, v in extra.items():
-            idx = _to_pos_int(k)
-            if idx is None or not isinstance(v, (list, tuple)) or len(v) < 2:
-                continue
-            nm, mat = str(v[0]).strip(), str(v[1]).strip()
-            reg = str(v[2]).strip() if len(v) >= 3 else ""
-            if nm and mat:
-                out[idx] = (nm, mat, reg)
-        return out
-
-    def label(index: int, okww_dir=None) -> str:
-        """返回展示名（如「凝素领域·陨翼云渊（迅刀）」）；未登记则如实说明。"""
-        idx = _to_pos_int(index)
-        hit = _merged(okww_dir).get(idx) if idx is not None else None
-        if not hit:
-            return f"凝素领域（第 {index} 个，对照表没登记）"
-        return f"凝素领域·{hit[0]}（{hit[1]}）"
-
-    def reward(index: int, okww_dir=None) -> str:
-        """返回对应武器突破材料说明。"""
-        idx = _to_pos_int(index)
-        hit = _merged(okww_dir).get(idx) if idx is not None else None
-        return f"{hit[1]}突破材料" if hit else "武器突破材料"
-
-    def choices(okww_dir=None) -> list[tuple[int, str]]:
-        """返回手机页/快照选项列表，按 F2 列表顺序排列。"""
-        tbl = _merged(okww_dir)
-        return [(i, f"{i} · {tbl[i][1]}（{tbl[i][0]}）") for i in sorted(tbl)]
-
-    def total_count(okww_dir=None, automas_dir=None) -> int:
-        """优先从 OK-WW `ForgeryTask.py` 的 `structure` 动态计算总数，读不到回退 20。"""
-        return _read_structure_total("ForgeryTask.py", len(FORGERY),
-                                     okww_dir=okww_dir, automas_dir=automas_dir)
-
-    return types.SimpleNamespace(
-        FORGERY=FORGERY,
-        label=label,
-        reward=reward,
-        choices=choices,
-        total_count=total_count,
-    )
+def _parse_boss(v):
+    if isinstance(v, (list, tuple)) and len(v) >= 1 and str(v[0]).strip():
+        return (str(v[0]).strip(), str(v[1]).strip() if len(v) >= 2 else "")
+    return (v.strip(), "") if isinstance(v, str) and v.strip() else None
 
 
-wuwa_forgery = _make_wuwa_forgery()
-FORGERY = wuwa_forgery.FORGERY
+def _parse_forgery(v):
+    if isinstance(v, (list, tuple)) and len(v) >= 2:
+        nm, mat = str(v[0]).strip(), str(v[1]).strip()
+        if nm and mat:
+            return (nm, mat, str(v[2]).strip() if len(v) >= 3 else "")
+    return None
 
 
-def _make_wuwa_tacet():
-    TACET: dict[int, tuple[str, tuple[str, str]]] = {
-        1: ("沉心域", ("衔梦照世之心", "茜染怀想之花")),
-        2: ("烬心域", ("衔梦照世之心", "镜影流电之瞬")),
-        3: ("方擎西峰", ("羽落空尘之歌", "冥途夜行之灯")),
-        4: ("玄幽东岳", ("羽落空尘之歌", "清邪荡煞之心")),
-        5: ("落日堤屿", ("雪落无声之愿", "剪心辑梦之影")),
-        6: ("冰原运输港", ("听唤语义之愿", "长路启航之星")),
-        7: ("加拉尔冠阶", ("长路启航之星", "斑驳粉饰之沫")),
-    }
-
-    def _table(day: "str | None", okww_dir=None) -> dict:
-        """当前版本的无音区表，合并本地 JSON 覆写。`day` 不再用来选表（3.7 之前的旧表已退场），
-        留着只为调用方不用改签名。"""
-        _ = day
-        extra = _load_local_overrides(okww_dir).get("tacet")
-        if not isinstance(extra, dict):
-            return TACET
-        out = dict(TACET)
-        for k, v in extra.items():
-            idx = _to_pos_int(k)
-            if idx is None or not isinstance(v, (list, tuple)) or len(v) < 2:
-                continue
-            nm = str(v[0]).strip()
-            pair = v[1]
-            if nm and isinstance(pair, (list, tuple)) and len(pair) == 2:
-                s1, s2 = str(pair[0]).strip(), str(pair[1]).strip()
-                if s1 and s2:
-                    out[idx] = (nm, (s1, s2))
-        return out
-
-    def label(index: int, day: "str | None" = None, okww_dir=None) -> str:
-        """返回无音区名称（如「无音区·玄幽东岳」）；未登记则明确说明。"""
-        idx = _to_pos_int(index)
-        hit = _table(day, okww_dir).get(idx) if idx is not None else None
-        return f"无音区·{hit[0]}" if hit else f"第 {index} 个无音区（对照表没登记）"
-
-    def sets(index: int, day: "str | None" = None, okww_dir=None) -> "tuple[str, str] | None":
-        """返回该无音区固定掉落的两套声骸名；未登记返回 None。"""
-        idx = _to_pos_int(index)
-        if idx is None:
-            return None
-        hit = _table(day, okww_dir).get(idx)
-        return hit[1] if hit else None
-
-    def sets_label(index: int, day: "str | None" = None, okww_dir=None) -> str:
-        """供快照与遥控页展示的两套声骸拼接名。"""
-        pair = sets(index, day, okww_dir)
-        if not pair:
-            return f"第 {index} 个无音区（声骸套装没登记）"
-        return " ＋ ".join(pair)
-
-    def choices(day: "str | None" = None, okww_dir=None) -> list[tuple[int, str]]:
-        """返回手机页/快照无音区选项列表，按 F2 列表顺序排列。"""
-        tbl = _table(day, okww_dir)
-        return [(i, " ＋ ".join(tbl[i][1])) for i in sorted(tbl)]
-
-    def reward(index: int, day: "str | None" = None, okww_dir=None) -> str:
-        """返回该无音区固定掉落产出说明。"""
-        idx = _to_pos_int(index)
-        hit = _table(day, okww_dir).get(idx) if idx is not None else None
-        if not hit:
-            return f"声骸（第 {index} 个无音区，套装没登记）"
-        return "声骸套装 " + "、".join(hit[1]) + "（按无音区固定掉落）"
-
-    def total_count(okww_dir=None, automas_dir=None) -> int:
-        """优先从 OK-WW `TacetTask.py` 的 `structure` 动态计算总数，读不到回退 21。"""
-        return _read_structure_total("TacetTask.py", 21,
-                                     okww_dir=okww_dir, automas_dir=automas_dir)
-
-    return types.SimpleNamespace(
-        TACET=TACET,
-        _table=_table,
-        label=label,
-        sets=sets,
-        sets_label=sets_label,
-        choices=choices,
-        reward=reward,
-        total_count=total_count,
-    )
+def _parse_tacet(v):
+    if isinstance(v, (list, tuple)) and len(v) >= 2 and isinstance(v[1], (list, tuple)) and len(v[1]) == 2:
+        nm, s1, s2 = str(v[0]).strip(), str(v[1][0]).strip(), str(v[1][1]).strip()
+        if nm and s1 and s2:
+            return (nm, (s1, s2))
+    return None
 
 
-wuwa_tacet = _make_wuwa_tacet()
-TACET = wuwa_tacet.TACET
+BOSSES: dict[int, tuple[str, str]] = {
+    1: ("天傀劫煞", "瑝珑·梦州"),
+    2: ("万囿牢·朽躯", "瑝珑·梦州"),
+    3: ("梦魇亚当·重锤", "索拉里斯之极·拉海洛"),
+    4: ("无铭探索者", "索拉里斯之极·拉海洛"),
+}
+FORGERY: dict[int, tuple[str, str, str]] = {
+    1: ("陨翼云渊", "迅刀", "瑝珑·梦州"), 2: ("静灭云渊", "音感仪", "瑝珑·梦州"),
+    3: ("裂斩云渊", "长刃", "瑝珑·梦州"), 4: ("碎蚀云渊", "臂铠", "瑝珑·梦州"),
+    5: ("沉熄云渊", "佩枪", "瑝珑·梦州"),
+    6: ("荒蓁旧殿", "迅刀", "索拉里斯之极·拉海洛"), 7: ("残照终课", "音感仪", "索拉里斯之极·拉海洛"),
+    8: ("灾逆旧殿", "长刃", "索拉里斯之极·拉海洛"), 9: ("虚诞终课", "臂铠", "索拉里斯之极·拉海洛"),
+    10: ("余烬终课", "佩枪", "索拉里斯之极·拉海洛"),
+    11: ("赦罪庭园", "迅刀", "黎那汐塔"), 12: ("浸礼海渊", "音感仪", "黎那汐塔"),
+    13: ("赞颂庭园", "长刃", "黎那汐塔"), 14: ("祝祭海渊", "臂铠", "黎那汐塔"),
+    15: ("告解海渊", "佩枪", "黎那汐塔"),
+    16: ("熔毁废都", "迅刀", "瑝珑·今州"), 17: ("旋雾之森", "音感仪", "瑝珑·今州"),
+    18: ("侵蚀废都", "长刃", "瑝珑·今州"), 19: ("流月之森", "臂铠", "瑝珑·今州"),
+    20: ("欲燃之森", "佩枪", "瑝珑·今州"),
+}
+TACET: dict[int, tuple[str, tuple[str, str]]] = {
+    1: ("沉心域", ("衔梦照世之心", "茜染怀想之花")),
+    2: ("烬心域", ("衔梦照世之心", "镜影流电之瞬")),
+    3: ("方擎西峰", ("羽落空尘之歌", "冥途夜行之灯")),
+    4: ("玄幽东岳", ("羽落空尘之歌", "清邪荡煞之心")),
+    5: ("落日堤屿", ("雪落无声之愿", "剪心辑梦之影")),
+    6: ("冰原运输港", ("听唤语义之愿", "长路启航之星")),
+    7: ("加拉尔冠阶", ("长路启航之星", "斑驳粉饰之沫")),
+}
+
+
+def _tacet_table(day: "str | None", okww_dir=None) -> dict:
+    _ = day
+    return _merge_overrides(TACET, "tacet", _parse_tacet, okww_dir)
+
+
+wuwa_boss = types.SimpleNamespace(
+    BOSSES=BOSSES,
+    label=lambda index, okww_dir=None: (r[0] if (r := _lookup(_merge_overrides(BOSSES, "bosses", _parse_boss, okww_dir), index)) else f"第 {index} 个"),
+    choices=lambda okww_dir=None: [(i, t[i][0]) for t in (_merge_overrides(BOSSES, "bosses", _parse_boss, okww_dir),) for i in sorted(t)],
+    total_weekly_count=lambda okww_dir=None, automas_dir=None: read_okww_int("FarmEchoTask.py", "total_weekly_number", 9, okww_dir=okww_dir, automas_dir=automas_dir),
+    total_boss_count=lambda okww_dir=None, automas_dir=None: read_okww_int("FarmEchoTask.py", "total_boss_number", 20, okww_dir=okww_dir, automas_dir=automas_dir),
+)
+wuwa_forgery = types.SimpleNamespace(
+    FORGERY=FORGERY,
+    label=lambda index, okww_dir=None: (f"凝素领域·{h[0]}（{h[1]}）" if (h := _lookup(_merge_overrides(FORGERY, "forgery", _parse_forgery, okww_dir), index)) else f"凝素领域（第 {index} 个，对照表没登记）"),
+    reward=lambda index, okww_dir=None: (f"{h[1]}突破材料" if (h := _lookup(_merge_overrides(FORGERY, "forgery", _parse_forgery, okww_dir), index)) else "武器突破材料"),
+    choices=lambda okww_dir=None: [(i, f"{i} · {t[i][1]}（{t[i][0]}）") for t in (_merge_overrides(FORGERY, "forgery", _parse_forgery, okww_dir),) for i in sorted(t)],
+    total_count=lambda okww_dir=None, automas_dir=None: _read_structure_total("ForgeryTask.py", len(FORGERY), okww_dir=okww_dir, automas_dir=automas_dir),
+)
+wuwa_tacet = types.SimpleNamespace(
+    TACET=TACET,
+    _table=_tacet_table,
+    label=lambda index, day=None, okww_dir=None: (f"无音区·{h[0]}" if (h := _lookup(_tacet_table(day, okww_dir), index)) else f"第 {index} 个无音区（对照表没登记）"),
+    sets=lambda index, day=None, okww_dir=None: (h[1] if (h := _lookup(_tacet_table(day, okww_dir), index)) else None),
+    sets_label=lambda index, day=None, okww_dir=None: (" ＋ ".join(h[1]) if (h := _lookup(_tacet_table(day, okww_dir), index)) else f"第 {index} 个无音区（声骸套装没登记）"),
+    choices=lambda day=None, okww_dir=None: [(i, " ＋ ".join(t[i][1])) for t in (_tacet_table(day, okww_dir),) for i in sorted(t)],
+    reward=lambda index, day=None, okww_dir=None: ("声骸套装 " + "、".join(h[1]) + "（按无音区固定掉落）" if (h := _lookup(_tacet_table(day, okww_dir), index)) else f"声骸（第 {index} 个无音区，套装没登记）"),
+    total_count=lambda okww_dir=None, automas_dir=None: _read_structure_total("TacetTask.py", 21, okww_dir=okww_dir, automas_dir=automas_dir),
+)

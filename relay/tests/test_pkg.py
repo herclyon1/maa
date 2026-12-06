@@ -131,16 +131,16 @@ def _part_pkg_appfiles_update():
     dests = sorted(set(re.findall(r'^Source: "([^"]+)"', _iss(), re.M)))
     owner = {
         "switch.py": "appfiles", "{#Stage}\\launch.py": "appfiles",
-        "{#Stage}\\handover\\*": "appfiles", "{#Stage}\\watchdog\\*": "watchdog step (5.3)",
+        "{#Stage}\\watchdog\\*": "watchdog step (5.3)",
         "{#Stage}\\versions\\*": "version folder (3p/4p)", "{#Stage}\\current.txt": "commit (4p)",
         "{#Stage}\\runtime\\*": "runtime swap (3.0p/4.6p)",
     }
     check("no [Files] entry without an owner", [d for d in dests if d not in owner], [])
     check("the plain files are the ones appfiles carries",
-          sorted(FILES), ["handover/automas_handover.py", "launch.py", "switch.py"])
+          sorted(FILES), ["launch.py", "switch.py"])
     build = (ROOT / "packaging/build.py").read_text(encoding="utf-8")
-    check("build.py stages launch.py from packaging/ and handover from relay/handover",
-          ('HERE / "launch.py"' in build, 'RELAY / "handover"' in build), (True, True))
+    check("build.py stages launch.py from packaging/ (retired handover/ gone)",
+          ('HERE / "launch.py"' in build, 'RELAY / "handover"' in build), (True, False))
     check("sources: launch.py, switch.py from packaging/",
           [FILES[k].relative_to(ROOT).as_posix() for k in ("launch.py", "switch.py")],
           ["packaging/launch.py", "packaging/switch.py"])
@@ -198,16 +198,16 @@ def _part_pkg_appfiles_update():
                   (rc, out[-1].startswith("APPFILES_FAIL nothing changed"), text(app, rel)), (1, True, "OLD = 1\n"))
 
     print("[several at once, one of them new on the machine; appfiles-back undoes all]")
-    app = make_app({"launch.py": "OLD = 1\n", "switch.py": "OLD = 2\n"})
-    (app / "handover" / "automas_handover.py").unlink()
+    app = make_app({"launch.py": "OLD = 1\n"})
+    (app / "switch.py").unlink()
     want = pa.changed(info_of(app), FILES)
-    check("the three in the list", sorted(want), ["handover/automas_handover.py", "launch.py", "switch.py"])
+    check("both in the list", sorted(want), ["launch.py", "switch.py"])
     rc, out = _quiet(pd.appfiles, app, stage_send(app, want))
-    check("all swapped", (rc, out[-1]), (0, "APPFILES_OK 3"))
+    check("all swapped", (rc, out[-1]), (0, "APPFILES_OK 2"))
     _quiet(pd.appfiles_back, app)
     check("back: old contents, the new one gone",
-          (text(app, "launch.py"), text(app, "switch.py"), (app / "handover" / "automas_handover.py").exists()),
-          ("OLD = 1\n", "OLD = 2\n", False))
+          (text(app, "launch.py"), (app / "switch.py").exists()),
+          ("OLD = 1\n", False))
     rc, out = _quiet(pd.appfiles_back, app)
     check("back again: nothing left to put back", out, ["APPFILES_BACK 0"])
     app = make_app({"launch.py": "OLD = 1\n"})

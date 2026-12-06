@@ -201,75 +201,6 @@ def _part_evidence_main():  # noqa: C901
     with zipfile.ZipFile(ev.bundle_okww(ww, tmpdir() / "out4", (1_700_000_000, 4_000_000_000))[0]) as z:
         check("OK-WW 也按时间窗：窗外的截图不带", "screenshots/old.png" not in z.namelist())
 
-    print("\n[上游源码钉住了：一变就报]")
-    pinned = {p.path: p for p in ev.PINS}
-    changed, unreachable = ev.check_sources(fetch=lambda url: b"not the pinned bytes")
-    check("内容不一样＝三处都报变了", len(changed), 3)
-    changed, unreachable = ev.check_sources(fetch=lambda url: (_ for _ in ()).throw(OSError("down")))
-    check("拉不到只算「够不着」，不算变了", (changed, len(unreachable)), ([], 3))
-    check("三处钉的都有提交号和哈希", all(len(p.commit) == 40 and len(p.sha256) == 64 for p in ev.PINS))
-
-    print("\n[只钉打包那几个函数：别处改一行日志不报，函数体改一个字才报]")
-    FXP = fx_dir(Path(__file__), "fixtures") / "source-pins"
-    files = {"IssueReportUserControlModel.cs": "MAA 生成日志压缩包（IssueReportUserControlModel.cs）",
-             "file_ops.rs": "MaaEnd 导出（MXU file_ops.rs）",
-             "diagnostics.py": "OK-WW 导出日志（diagnostics.py）"}
-    def from_fixtures(url):
-        for fname in files:
-            if url.endswith("/" + fname):
-                return (FXP / fname).read_bytes()
-        raise OSError(url)
-    changed, unreachable = ev.check_sources(fetch=from_fixtures)
-    check("和库里存的副本一致＝一处都不报", (changed, unreachable), ([], []))
-    check("三处都钉了函数名", all(p.regions for p in ev.PINS))
-    check("每个函数名都在文件里找得到",
-          all("<missing" not in ev.region_text((FXP / f).read_text(encoding="utf-8"), f, pinned[next(p.path for p in ev.PINS if p.path.endswith(f))].regions)
-              for f in files))
-    cs = (FXP / "IssueReportUserControlModel.cs").read_text(encoding="utf-8")
-    CS_PIN = [files["IssueReportUserControlModel.cs"]]
-    for edited, old, new, reported in (
-            ("改了别处的日志调用", '_logger.Error(ex, "Failed to open debug folder");', 'Log.Error(ex, "Failed to open debug folder");',
-             ("打包函数没变就不报", [])),
-            ("分卷大小改了（在函数体里）", "const int PartSize = 20 * 1024 * 1024;", "const int PartSize = 10 * 1024 * 1024;",
-             ("函数体一变就报", CS_PIN)),
-            ("改名替换生效", "public async Task GenerateSupportPayload()", "public async Task GenerateSupportPayload2()",
-             ("函数被改名也报（缺失标记进哈希）", CS_PIN))):
-        text = cs.replace(old, new, 1)
-        check(edited, text != cs)
-        check(reported[0], ev.check_sources(fetch=lambda url: text.encode() if url.endswith(".cs") else from_fixtures(url))[0], reported[1])
-    check("async 签名也认得出（09-20 起是 public async Task）", "<missing" not in ev.region_text(cs, "x.cs", ("GenerateSupportPayload",)))
-    py = (FXP / "diagnostics.py").read_text(encoding="utf-8")
-    seg = ev.region_text(py, "diagnostics.py", ("export_logs",))
-    check("Python 按缩进截到函数结尾", seg.splitlines()[0].strip().startswith("def export_logs") and "export_logs exception" in seg and "def _ocr_log" not in seg)
-    rs = (FXP / "file_ops.rs").read_text(encoding="utf-8")
-    seg = ev.region_text(rs, "file_ops.rs", ("export_logs_blocking",))
-    check("Rust 按花括号截到函数结尾", seg.startswith("fn export_logs_blocking(") and seg.rstrip().endswith("}") and "pub async fn export_logs" not in seg)
-    # #180: MXU 04ad07ba moved the body into export_logs_from_dir and added the gzip-log and
-    # screencap helpers; every one of them is pinned and found whole in the stored copy.
-    mxu = ev.PINS[0]
-    check("MXU 钉在 04ad07ba", mxu.commit, "04ad07ba056b0198d38b9438c4cdee6a25d251f1")
-    check("MXU 钉的函数：新旧打包函数、压缩日志、截图收集都在",
-          mxu.regions,
-          ("export_logs_blocking", "export_logs_from_dir", "is_gzip_log", "write_redacted_text",
-           "prepare_gzip_logs", "collect_files_recursively", "collect_debug_subdir_files",
-           "collect_debug_images", "encode_image_archive_path", "add_file_to_zip",
-           "normalize_archive_path", "is_image_file", "has_extension",
-           "estimate_compressed_upper_bound", "pre_compress_measure"))
-    segs = {n: ev.region_text(rs, "file_ops.rs", (n,)) for n in mxu.regions}
-    check("每个钉的函数都从函数头截到收尾的花括号",
-          [n for n, s in segs.items() if not (__import__("re").match(rf"(?:pub )?fn {n}\b", s) and s.endswith("\n}"))], [])
-    check("截出来的是新版的内容：压缩日志、三组图片、图片名转义",
-          ('ends_with(".log.gz")' in segs["is_gzip_log"],
-           'collect_debug_images(&debug_dir.join("screencap"), "screencap", true)' in segs["export_logs_from_dir"],
-           "|| is_gzip_log(&export.source_path)" in segs["collect_debug_subdir_files"],
-           "recursive: bool" in segs["collect_debug_images"],
-           '.replace(\'%\', "%25")' in segs["encode_image_archive_path"]),
-          (True, True, True, True, True))
-    check("存的副本的哈希就是钉的哈希", __import__("hashlib").sha256(ev.pinned_text(mxu, rs.encode("utf-8"))).hexdigest(), mxu.sha256)
-    changed, _ = ev.check_sources(fetch=lambda url: rs.replace('"screencap", true', '"screencap", false').encode()
-                                  if url.endswith(".rs") else from_fixtures(url))
-    check("截图收集那一行一变就报", changed, [files["file_ops.rs"]])
-
     print("\n[一趟的时间窗：只带这一趟的日志，截图去重、封顶；不给窗就是 MXU 全量]")
     wt = tmpdir() / "win"
     (wt / "debug" / "on_error").mkdir(parents=True); (wt / "debug" / "cpp-algo").mkdir(); (wt / "config").mkdir()
@@ -827,30 +758,23 @@ def _part_evidence_notify_once():
         raise urllib.error.URLError(TimeoutError("timed out"))
 
     print("[boot never hits overseas jsDelivr: it only clears local evidence older than 30 days]")
-    saved = evidence.check_sources, urllib.request.urlopen
-    evidence.check_sources, urllib.request.urlopen = (lambda *a, **k: called.append(1) or ([], [])), down
+    saved = urllib.request.urlopen
+    urllib.request.urlopen = down
     try:
         n, log = Notes(), _Log()
         boot_stages._stage_evidence_sources(types.SimpleNamespace(state_dir=d), n, log)   # Config.state_dir is a Path
     finally:
-        evidence.check_sources, urllib.request.urlopen = saved
-    check("no push, no source check, no urlopen; the old folder went, the new one stays, one log line",
-          (n.sent, called, opened, old_ev.exists(), new_ev.exists(), log.lines),
-          ([], [], [], False, True, ["清掉 1 个超过 30 天的本地证据目录"]))
+        urllib.request.urlopen = saved
+    check("no push, no urlopen; the old folder went, the new one stays, one log line",
+          (n.sent, opened, old_ev.exists(), new_ev.exists(), log.lines),
+          ([], [], False, True, ["清掉 1 个超过 30 天的本地证据目录"]))
     stale = d / "evidence" / "2020-01-02_z"
     stale.mkdir()
     os.utime(stale, (long_ago, long_ago))
     check("传字符串路径同样清得掉（不再 TypeError 后被开机阶段吞成一条异常日志）",
           (evidence.prune(str(d)), stale.exists(), new_ev.exists()), (1, False, True))
-    check("默认未注入 fetch 时直接跳过海外校验", evidence.check_sources(), ([], []))
-    ch, un = evidence.check_sources(fetch=lambda u: b"changed-content")
-    check("注入自定义 fetch 时照常按内容哈希检测变更", (len(ch), un, set(evidence.LAST_SEEN)),
-          (len(evidence.PINS), [], {p.name for p in evidence.PINS}))
-    changed, unreachable = evidence.check_sources(fetch=down)
-    check("injected failing fetch marks all pins unreachable", (changed, len(unreachable)), ([], len(evidence.PINS)))
-    check("LAST_ERRORS names URLError and timed out for every pin",
-          all("URLError" in evidence.LAST_ERRORS.get(p.name, "") and "timed out" in evidence.LAST_ERRORS.get(p.name, "")
-              for p in evidence.PINS), True)
+    check("已彻底删除停用的海外源码钉死逻辑 check_sources / PINS",
+          (hasattr(evidence, "check_sources"), hasattr(evidence, "PINS")), (False, False))
 
 
 def _part_evidence_relay_after_run():
@@ -2923,13 +2847,7 @@ def _part_daily_upload_concurrency_and_midnight():
           (r_throt["skipped"], r_throt["url"], r_throt["truncated"], r_throt["errors"]),
           (True, "", False, r_fail["errors"]))
 
-    print("\n[check_sources 捕获 HTTPException，prune 清理崩溃残留临时目录]")
-    def cut_fetch(_url: str) -> bytes:
-        raise http.client.IncompleteRead(b"partial")
-
-    changed, unreach = ev.check_sources(fetch=cut_fetch)
-    check("IncompleteRead 记为不可达而不崩溃", (changed, len(unreach)), ([], len(ev.PINS)))
-
+    print("\n[prune 清理崩溃残留临时目录]")
     stale = daily_dir / ".upload-stale"
     stale.mkdir(parents=True, exist_ok=True)
     (stale / "relay-2026-08-01.log").write_text("x", encoding="utf-8")

@@ -48,19 +48,11 @@ REPO = Path(__file__).resolve().parents[3]
 
 def app_files(repo: Path = REPO) -> "dict[str, Path]":
     """{app}-relative path -> repo file, for every plain installer-written file (the
-    watchdog and the runtime have their own steps). handover is the tracked files, as
-    build.py stages them from a checkout."""
-    files = {"launch.py": repo / "packaging" / "launch.py",
-             "switch.py": repo / "packaging" / "switch.py"}
-    try:
-        tracked = subprocess.run(["git", "-C", str(repo), "ls-files", "relay/handover"],
-                                 capture_output=True, text=True, check=True).stdout.split()
-    except (OSError, subprocess.CalledProcessError):
-        tracked = [p.relative_to(repo).as_posix() for p in sorted((repo / "relay" / "handover").rglob("*"))
-                   if p.is_file() and "__pycache__" not in p.parts]
-    for rel in tracked:
-        files[rel[len("relay/"):]] = repo / rel
-    return files
+    watchdog and the runtime have their own steps)."""
+    return {
+        "launch.py": repo / "packaging" / "launch.py",
+        "switch.py": repo / "packaging" / "switch.py",
+    }
 
 
 def _sha1(p: Path) -> str:

@@ -263,12 +263,10 @@ def _part_texts_gate():
         "读取数据时缺少必要内容" in texts.relay_error_body("ark.service", "Traceback: KeyError 'x'", "09:00:01"),
         not hasattr(texts, "RELAY_ERROR_UNREAD"),
     ), (False, False, True, True, True))
-    check("PINS 上游导出名直出", [p.name for p in _ev.PINS],
-          ["MaaEnd 导出（MXU file_ops.rs）", "MAA 生成日志压缩包（IssueReportUserControlModel.cs）", "OK-WW 导出日志（diagnostics.py）"])
-    for pin in _ev.PINS:
-        said = f"上游导出代码变了：{pin.name}"
+    for pin_name in ("MaaEnd 导出（MXU file_ops.rs）", "MAA 生成日志压缩包（IssueReportUserControlModel.cs）", "OK-WW 导出日志（diagnostics.py）"):
+        said = f"上游导出代码变了：{pin_name}"
         b = texts.relay_error_body("ark.service", said, "09:09:46")
-        check(f"PIN 放行 {pin.name[:16]}", (texts.plain(said), f"它说：{said}" in b, texts.plain(b)), ([], True, []))
+        check(f"PIN 放行 {pin_name[:16]}", (texts.plain(said), f"它说：{said}" in b, texts.plain(b)), ([], True, []))
     jb = texts.relay_error_body("ark.service", "AUTO-MAS 拉起后 45 秒内接口仍不通", "21:21")
     check("中文术语规整 & 合并/复发原因", (
         "它说：AUTO-MAS 启动后 45 秒内数据入口仍不通" in jb and not texts.plain(jb),

@@ -233,10 +233,6 @@ def stage_code(stage: Path) -> str:
 
 def stage_rest(stage: Path) -> None:
     shutil.copy2(HERE / "launch.py", stage / "launch.py")
-    # The switch-over's AUTO-MAS step and the legacy list (relay/handover, standard
-    # library only, run by packaging/switch.py and legacy.py).
-    shutil.copytree(RELAY / "handover", stage / "handover",
-                    ignore=shutil.ignore_patterns("__pycache__"))
     (stage / "watchdog").mkdir()
     shutil.copy2(HERE / "watchdog" / "ark_watchdog.py", stage / "watchdog" / "ark_watchdog.py")
 

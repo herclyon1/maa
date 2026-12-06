@@ -315,67 +315,8 @@ def _pwsh() -> str:
     return str(_PWSH7)
 
 
-# TOKEN_INFORMATION_CLASS values. Looked up by name on win32security first
-# (pywin32 versions differ in where they expose them), else these documented numbers.
-_TOKEN_ELEVATION_TYPE = 18
-_TOKEN_LINKED_TOKEN = 19
-_ELEVATION_LIMITED = 3          # TokenElevationTypeLimited
-
-
-def _console_primary_token(session: int):
-    """The console user's primary token, unfiltered by UAC when possible.
-
-    WTSQueryUserToken returns the restricted half of an administrator's split
-    token; starting a requireAdministrator program (OK-WW) with it fails with
-    740. The full token is the restricted one's TokenLinkedToken, duplicated
-    here into a primary token. Any failure returns the restricted token.
-    """
-    import win32con  # noqa: PLC0415
-    import win32security  # noqa: PLC0415
-    import win32ts  # noqa: PLC0415
-
-    token = win32ts.WTSQueryUserToken(session)
-    linked = None
-    try:
-        cls_elev = getattr(win32security, "TokenElevationType", _TOKEN_ELEVATION_TYPE)
-        if win32security.GetTokenInformation(token, cls_elev) != _ELEVATION_LIMITED:
-            return token                     # not a split token: already the full one
-        cls_link = getattr(win32security, "TokenLinkedToken", _TOKEN_LINKED_TOKEN)
-        linked = win32security.GetTokenInformation(token, cls_link)
-        primary = win32security.DuplicateTokenEx(
-            linked, win32security.SecurityImpersonation,
-            win32con.MAXIMUM_ALLOWED,
-            getattr(win32security, "TokenPrimary", 1))
-    except Exception:
-        log.debug("预更新：取不到未过滤的控制台令牌，沿用受限令牌", exc_info=True)
-        return token
-    finally:
-        _close_handles((linked,))
-    _close_handles((token,))
-    return primary
-
-
-def _startup_info(minimized: bool):
-    """STARTUPINFO for CreateProcessAsUser: desktop winsta0\\default, and when
-    `minimized`, SW_SHOWMINNOACTIVE.
-
-    Without lpDesktop the process has no window station and dies.
-    """
-    import win32con  # noqa: PLC0415
-    import win32process  # noqa: PLC0415
-
-    startup = win32process.STARTUPINFO()
-    startup.lpDesktop = "winsta0\\default"
-    if minimized:
-        # A program may ignore this flag and show its window anyway.
-        startup.dwFlags |= win32con.STARTF_USESHOWWINDOW
-        startup.wShowWindow = win32con.SW_SHOWMINNOACTIVE
-    return startup
-
-
 def _close_handles(handles) -> None:
-    """Close the handles CreateProcessAsUser returned (or a token; None is skipped). A failed
-    Close is ignored: the process is already running."""
+    """Close Win32 token/process handles (None skipped); close errors are ignored."""
     for h in handles:
         try:
             h.Close()
@@ -385,10 +326,7 @@ def _close_handles(handles) -> None:
 
 def _spawn_fallback(exe: Path, cwd: Path, args: tuple[str, ...],
                     *, require_console: bool) -> bool:
-    """After the token route failed: try the scheduled task; if that fails too,
-    return False when `require_console`, else fall back to a plain launch
-    (which lands in session 0, where GUI programs do not run).
-    """
+    """当本进程不在控制台交互会话时，优先用一次性计划任务拉进交互会话；失败则按 require_console 决策。"""
     if _spawn_via_task(exe, cwd, args):
         return True
     if require_console:
@@ -399,52 +337,12 @@ def _spawn_fallback(exe: Path, cwd: Path, args: tuple[str, ...],
     return _spawn_detached(exe, cwd, args)
 
 
-def _tcb_enabled() -> bool:
-    """True when this process may call WTSQueryUserToken (SE_TCB_NAME enabled), enabling it if held.
-    """
-    tok = None
-    try:
-        import win32api  # noqa: PLC0415
-        import win32security  # noqa: PLC0415
-        tok = win32security.OpenProcessToken(
-            win32api.GetCurrentProcess(),
-            win32security.TOKEN_QUERY | win32security.TOKEN_ADJUST_PRIVILEGES)
-        luid = win32security.LookupPrivilegeValue(None, win32security.SE_TCB_NAME)
-        held = [a for lu, a in win32security.GetTokenInformation(tok, win32security.TokenPrivileges) if lu == luid]
-        if not held:
-            return False
-        if not held[0] & win32security.SE_PRIVILEGE_ENABLED:
-            win32security.AdjustTokenPrivileges(tok, False, [(luid, win32security.SE_PRIVILEGE_ENABLED)])
-            held = [a for lu, a in win32security.GetTokenInformation(tok, win32security.TokenPrivileges) if lu == luid]
-        return bool(held and held[0] & win32security.SE_PRIVILEGE_ENABLED)
-    except Exception:
-        log.debug("预更新：查不了 SE_TCB_NAME，当作没有", exc_info=True)
-        return False
-    finally:
-        _close_handles((tok,))
-
-
 def _spawn_interactive(exe: Path, cwd: Path,
                        args: tuple[str, ...] = (),
                        *, require_console: bool = False,
                        minimized: bool = False, hidden: bool = False) -> bool:
-    """Start a GUI program in the console session. True if it was launched.
+    """在交互桌面会话中启动目标程序（已安装中继运行在 Session 1，优先直接 _spawn_here，否则走一次性计划任务）。
 
-    The relay runs as a LocalSystem service in session 0, which has no desktop;
-    a GUI program started there dies (MaaEnd, MAA and OK-WW updaters do not run).
-    So the process is created with the console user's token
-    (CreateProcessAsUser), else through a one-shot scheduled task
-    (_spawn_fallback).
-
-    With no console session, no token or no pywin32, it falls back to a plain
-    launch - unless `require_console`, which returns False instead, because a
-    program started in session 0 leaves its version file unchanged and the
-    caller would read that as "no update".
-    `hidden` starts a console program with CREATE_NO_WINDOW; `minimized` see
-    _startup_info.
-
-    The installed relay already runs elevated on the desktop: it starts the program itself
-    (_spawn_here) and none of the above is needed.
     非隐藏的交互式 GUI 启动统一持全局桌面排他锁 Global\\ArkRelayDesktopLock，避免与启动器 OCR/截图抢焦点。
     """
     from contextlib import nullcontext  # noqa: PLC0415
@@ -460,53 +358,10 @@ def _spawn_interactive_unlocked(exe: Path, cwd: Path,
                                 args: tuple[str, ...] = (),
                                 *, require_console: bool = False,
                                 minimized: bool = False, hidden: bool = False) -> bool:
-    """在调用方已做好桌面互斥保护后，把目标程序拉到交互桌面会话（保留 Batch 3A 与计划任务安全兜底）。"""
+    """在调用方已持桌面锁后启动目标程序：本进程已在控制台桌面直接拉起，否则走一次性计划任务兜底。"""
     if _spawn_here(exe, cwd, args, minimized=minimized, hidden=hidden):
         return True
-    try:
-        import win32con  # noqa: PLC0415
-        import win32process  # noqa: PLC0415
-        import win32profile  # noqa: PLC0415
-        import win32ts  # noqa: PLC0415
-    except ImportError:
-        # The scheduled-task route needs only pwsh, not pywin32.
-        log.warning("预更新：导入 pywin32 失败，改用计划任务方式启动 %s",
-                    exe.name, exc_info=True)
-        return _spawn_fallback(exe, cwd, args, require_console=require_console)
-
-    token = None
-    try:
-        session = win32ts.WTSGetActiveConsoleSessionId()
-        if session in (0, 0xFFFFFFFF):
-            if require_console:
-                log.warning("预更新：没有交互会话，拒绝在 session 0 启动 %s", exe.name)
-                return False
-            log.info("预更新：没有交互会话，退回普通启动")
-            return _spawn_detached(exe, cwd, args)
-        if not _tcb_enabled():
-            log.info("预更新：中继服务没有拿控制台令牌的权限（这台机器上一直如此），直接用计划任务启动 %s", exe.name)
-            return _spawn_fallback(exe, cwd, args, require_console=require_console)
-        token = _console_primary_token(session)
-        env = win32profile.CreateEnvironmentBlock(token, False)
-        startup = _startup_info(minimized)
-        # CreateProcessAsUser wants the exe repeated as argv[0].
-        cmd = subprocess.list2cmdline([str(exe), *args])
-        # 0x08000000 = CREATE_NO_WINDOW.
-        flags = (0x08000000 if hidden else win32con.CREATE_NEW_CONSOLE) | win32process.CREATE_UNICODE_ENVIRONMENT
-        handles = win32process.CreateProcessAsUser(
-            token, str(exe), cmd, None, None, False, flags,
-            env, str(cwd), startup)
-        _close_handles(handles)
-        log.info("预更新：已在会话 %s 启动 %s", session, exe.name)
-        return True
-    except Exception as e:
-        if getattr(e, "winerror", None) == 1314:
-            log.info("预更新：中继服务没有拿控制台令牌的权限（平常如此），走计划任务方式启动 %s", exe.name)
-        else:
-            log.warning("预更新：拿控制台令牌失败，改用计划任务方式", exc_info=True)
-        return _spawn_fallback(exe, cwd, args, require_console=require_console)
-    finally:
-        _close_handles((token,))
+    return _spawn_fallback(exe, cwd, args, require_console=require_console)
 
 
 def _spawn_detached(exe: Path, cwd: Path,

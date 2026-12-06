@@ -301,7 +301,6 @@ COLLECT_RECURRENT = "🚩 自动采集：有路线连续两天补跑失败，是
 EVIDENCE_SAVED = "🗂️ 证据包已送出机器"
 # One line in a group alarm whose evidence bundle could not be uploaded.
 EVIDENCE_NOT_SHIPPED = "证据包这次没传上去，原因记在机器上的中继日志里，我们这边照着查。"
-EVIDENCE_SOURCE_CHANGED = "🧷 上游改了导出日志的代码，证据包的打法要重新核对"
 # Skland answered with more than one Endfield role; nothing was read (resources.py).
 SKLAND_MULTI_ROLE = "⚠️ 森空岛给了不止一个终末地角色，没有读"
 MAAEND_STUCK_KILLED = "⚠️ 终末地 MaaEnd 卡住，已结束它让 AUTO-MAS 接着走"
@@ -432,11 +431,6 @@ def evidence_saved_body(script: str, started: str, files: int, page: str) -> str
     return head + f"\n下载页：{page}"
 
 
-def evidence_source_changed_body(names: list[str]) -> str:
-    return ("变了的：" + "、".join(names)
-            + "。只盯打包那几个函数，别处改动不会触发这条；所以这是打包代码本身变了。"
-            "在重新核对之前，中继打的证据包不保证和官方按钮导出的一样。")
-ECHO_FARM = "🥚 开始刷声骸"
 ECHO_FARM_DONE = "🥚 刷声骸收工"
 ECHO_FARM_TROUBLE = "⚠️ 刷声骸收工出了问题"
 TACET_DROPS = "🖼️ 无音区产出"
@@ -1766,7 +1760,7 @@ def samples() -> list[str]:
         ESSENCE_TARGET_MET_AFTER_FARM, ESSENCE_FILLER_SWITCHED,
         essence_filler_on(["玉中身", "唤月"]), essence_filler_on([]),
         essence_filler_friend_body(["玉中身", "唤月"]), essence_filler_friend_body([]),
-        ECHO_FARM, ECHO_FARM_DONE, ECHO_FARM_TROUBLE,
+        ECHO_FARM_DONE, ECHO_FARM_TROUBLE,
         CONFIG_CHANGED, CONFIG_FAILED, INBOX_APPLIED, SELFUPDATE_FAILED, WATCH_LOST,
         AUTOMAS_DOWN, ROUND_INCOMPLETE, AK_ACTIVITY_OPEN,
         ak_activity_open_body("雪山降临1101", "支线活动", "11-22 04:00（北京时间）",
@@ -1848,14 +1842,13 @@ def samples() -> list[str]:
         COLLECT_RETRY_START, COLLECT_RETRY_OK, COLLECT_RETRY_FAILED, COLLECT_RECURRENT,
         collect_second_round(["采集协议纹石（路线2）"]),
         NO_WHOLE_MAKEUP, *(collect_retry_ahead(["采集血菌", "采集协议纹石（路线2）"], st) for st in ("ahead", "debug", "spent")),
-        EVIDENCE_SAVED, EVIDENCE_SOURCE_CHANGED, EVIDENCE_UPLOAD_FAILED, LOST_ALARM_QUEUE,
+        EVIDENCE_SAVED, EVIDENCE_UPLOAD_FAILED, LOST_ALARM_QUEUE,
         gamelog_unknown_errors("鸣潮"), gamelog_unknown_errors_body("鸣潮", "09:12", 2),
         gamelog_unknown_errors_body("终末地", "", 1),
         collect_retry_body(["路线16"], ["路线15"], [], ""),
         collect_blocked_check("路线10：重红柱状菌"), collect_blocked_row(["路线10：重红柱状菌"]),
         collect_blocked_row(["路线10：重红柱状菌"], again=True), collect_blocked_row(["路线10：重红柱状菌"], first=True),
         collect_recurrent_body(["路线15：红矛叶"]), evidence_saved_body("MaaEnd", "09-11 10:18", 3, "https://example.cos.ap-shanghai.myqcloud.com/x/index.html"),
-        evidence_source_changed_body(["MaaEnd 导出"]),
         patches(3), unconfirmed("预更新", 2), failed("MaaEnd"), self_healed("OK-WW"),
         cant_enter("MaaEnd"), missing(not_run("早班")), missing(not_run_in("OK-WW", "早班")),
         healed_after_update("OK-WW"),

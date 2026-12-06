@@ -63,7 +63,6 @@ Source: "{#Stage}\versions\*"; DestDir: "{app}\versions"; Flags: ignoreversion r
 Source: "{#Stage}\watchdog\*"; DestDir: "{app}\watchdog"; Flags: ignoreversion recursesubdirs
 Source: "{#Stage}\launch.py"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Stage}\current.txt"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#Stage}\handover\*"; DestDir: "{app}\handover"; Flags: ignoreversion recursesubdirs
 
 [Run]
 ; Nothing here: the switch-over runs from [Code] (CurStepChanged) so that its exit code

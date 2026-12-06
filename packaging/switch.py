@@ -75,7 +75,6 @@ PY = APP / "runtime" / "python" / "python.exe"
 PYW = APP / "runtime" / "python" / "pythonw.exe"
 TASK_PATH, TASK_NAME = "\\ArkRelay\\", "main"
 WATCHDOG = "ArkRelayWatchdog"
-HANDOVER = APP / "handover" / "automas_handover.py"
 STATE = DATA / "state"
 MUTEX = "Global\\ArkRelayMain"     # held by relay/app_main.py while it runs
 START_WAIT_S = 60
@@ -429,18 +428,36 @@ def resume(current: str) -> int:
     return 1 if (rc_current or rc_start) else 0
 
 
+def _ensure_automas_selfstart() -> int:
+    """新装时幂等确保 AUTO-MAS 的 Start.IfSelfStart 为 True；老中继已于 2026-10-11 退役，不再执行历史交接。"""
+    import json  # noqa: PLC0415
+    import urllib.error  # noqa: PLC0415
+    import urllib.request  # noqa: PLC0415
+
+    base = f"http://127.0.0.1:{os.environ.get('ARK_MAS_PORT', '36163')}"
+    try:
+        req = urllib.request.Request(base + "/api/setting/get", data=b"{}",
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            cur = json.loads(r.read().decode("utf-8"))
+        if ((cur.get("data") or {}).get("Start") or {}).get("IfSelfStart") is True:
+            return 0
+        upd = urllib.request.Request(
+            base + "/api/setting/update",
+            data=json.dumps({"data": {"Start": {"IfSelfStart": True}}}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(upd, timeout=15) as r:
+            ans = json.loads(r.read().decode("utf-8"))
+        return 0 if ans.get("code", 200) == 200 else 1
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        print(f"AUTO-MAS self-start check failed: {exc}")
+        return 1
+
+
 def _handover_rollback() -> int:
-    """Put back the AUTO-MAS settings the handover changed. 0 = done or nothing to do.
-    With the old relay retired, the jobs it did (handover steps 13, 10a, 10b) stay with
-    AUTO-MAS: nobody else would run annihilation or update the clients (uninstall is the
-    one caller that gets here then; revert and a failed install stop earlier)."""
-    if not (STATE / "automas-handover.json").exists():
-        return 0
-    rc = run(PY, HANDOVER, "rollback", "--state-dir", STATE, "--old-relay-gone")
-    if rc != 0:
-        print("AUTO-MAS settings NOT put back (exit %d): state/automas-handover.json still "
-              "holds the old values; run `switch.py uninstall` again once AUTO-MAS is idle" % rc)
-    return rc
+    """老中继已退役，AUTO-MAS 原有自启与任务均保留给 AUTO-MAS 自身，卸载无需回滚历史交接。"""
+    return 0
 
 
 def _switch_on_new() -> int:
@@ -476,9 +493,8 @@ def install(user: str, skip_handover: bool) -> int:
         print("AUTO-MAS handover already done (state/automas-handover.json): skipped")
         skip_handover = True
     if not skip_handover:
-        if run(PY, HANDOVER, "plan", "--state-dir", STATE) != 0 or \
-                run(PY, HANDOVER, "apply", "--state-dir", STATE) != 0:
-            print("AUTO-MAS handover failed: the new relay is switched on again as it is")
+        if _ensure_automas_selfstart() != 0:
+            print("AUTO-MAS self-start setup failed: the new relay is switched on again as it is")
             _switch_back_on_after_failed_install()
             return 1
     steps = [

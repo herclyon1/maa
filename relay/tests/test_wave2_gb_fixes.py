@@ -422,9 +422,8 @@ def _part_banners_evidence_errwatch_push_maint():
     from ark_relay.core.config import SERVER_TZ
     from ark_relay.features import errwatch, evidence, friend_events, macpush, maintenance
 
-    # 1. evidence: check_sources(fetch=None) skips overseas jsDelivr
-    changed, unreachable = evidence.check_sources(fetch=None)
-    check("evidence.check_sources default skips jsDelivr cleanly", (changed, unreachable), ([], []))
+    # 1. evidence: overseas check_sources / PINS completely removed
+    check("evidence overseas check_sources/PINS removed", (hasattr(evidence, "check_sources"), hasattr(evidence, "PINS")), (False, False))
 
     # evidence: Cos.probe raises HTTP 500 instead of pretending OK
     cos = evidence.Cos("id", "key", "bucket", "ap-shanghai")

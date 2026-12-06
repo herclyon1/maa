@@ -29,7 +29,6 @@ RUNTIME_PATHS = (
     "packaging/launch.py",
     "packaging/switch.py",
     "packaging/watchdog/ark_watchdog.py",
-    ":(glob)relay/handover/**",
 )
 
 _MULTILINE_RE = re.compile(r"(?i)\bStart-Process\b[\s\S]*?(?:shutdown|logoff)")
