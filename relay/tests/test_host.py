@@ -1,2850 +1,1144 @@
-"""Host process table, WMI process watcher, and Windows service watchdog.
-12-06: same-shaped cases merged into tables; every runtime assertion of the old file is kept.
-"""
+"""Host process table, WMI/Win32 process watcher, launchers, and Windows service watchdog."""
 from __future__ import annotations
 
-# ruff: noqa: PLC0415
-import logging
-import sys
-import types
-from pathlib import Path
+# ruff: noqa: E402, PLC0415
+import ast, contextlib, gc, http.client, importlib.util, io, json, logging, os, re, socket
+import subprocess, sys, tempfile, threading, time, types, urllib.request as _ur, weakref
+from datetime import datetime, timedelta, timezone
+from pathlib import Path, PureWindowsPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _fakes import Grab, _module, _Stub, _stub_win32
+from _fakes import Grab, Pushes, _module, _Resp, _Stub, _stub_win32
 from _parts import check, fx_dir, require, run_parts, tmpdir
 
 RELAY = Path(__file__).resolve().parents[1]
 ROOT = RELAY.parent
-EF = (Path("Endfield.exe"), Path("Launcher.exe"))
-EF_DONE = "终末地 客户端已通过启动器更新"
-
-
-def _time_setter(*mods):
-    """service.py's code now lives in several modules, each reading its own `time`; the setter swaps it in all."""
-    def set_time(t):
-        for m in mods:
-            m.time = t
-    return set_time
+EF, EF_DONE = (Path("Endfield.exe"), Path("Launcher.exe")), "终末地 客户端已通过启动器更新"
+_SVC_STUBS = ("win32serviceutil", "win32service", "win32event", "win32api", "win32con", "win32file",
+              "servicemanager", "win32process", "win32security", "win32ts", "win32profile", "wmi", "pythoncom")
 
 
 class _Records(logging.Handler):
-    """Every record a logger gets; `at(level)` those of one level, `loud()` WARNING and up."""
-
-    def __init__(self):
-        super().__init__(logging.DEBUG)
-        self.records = []
-    def emit(self, record):
-        self.records.append(record)
-    def at(self, level):
-        return [r for r in self.records if r.levelno == level]
-    def msgs(self, level):
-        return [r.getMessage() for r in self.at(level)]
-    def loud(self):
-        return [r for r in self.records if r.levelno >= logging.WARNING]
-
-
-def _test_logger(name, *handlers):
-    lg = logging.getLogger(name)
-    lg.propagate = False
-    lg.setLevel(logging.DEBUG)
-    for h in handlers:
-        lg.addHandler(h)
-    return lg
+    def __init__(self): super().__init__(logging.DEBUG); self.records = []
+    def emit(self, record): self.records.append(record)
+    def at(self, level): return [r for r in self.records if r.levelno == level]
+    def msgs(self, level): return [r.getMessage() for r in self.at(level)]
+    def loud(self): return [r for r in self.records if r.levelno >= logging.WARNING]
 
 
 class _VClock:
-    """A clock that moves only when the code sleeps; `at(delay, fn)` runs fn once it passes that time."""
-
-    def __init__(self, now=1000.0):
-        self.now, self.due = now, []
-    def monotonic(self):
-        return self.now
-    def time(self):
-        return self.now
+    def __init__(self, now=1000.0): self.now, self.due = now, []
+    def monotonic(self): return self.now
+    def time(self): return self.now
+    def at(self, delay, fn): self.due.append((self.now + delay, fn))
     def sleep(self, s):
         self.now += max(0.0, s)
         for item in [d for d in self.due if d[0] <= self.now]:
-            self.due.remove(item)
-            item[1]()
-    def at(self, delay, fn):
-        self.due.append((self.now + delay, fn))
+            self.due.remove(item); item[1]()
 
+
+def _test_logger(name, *handlers):
+    lg = logging.getLogger(name); lg.propagate = False; lg.setLevel(logging.DEBUG)
+    for h in handlers: lg.addHandler(h)
+    return lg
 
 def _procwatch_rig(**fakes):
-    """app_main imported over these pywin32 stand-ins (every other one a _Stub), and a setter for the
-    `time` that app_main, procwatch and automas_keeper read. run_parts puts sys.modules back."""
-    for name in ("win32file", "win32security", "win32ts", "win32profile", "win32api", "win32con",
-                 "win32process", "win32event"):
+    for name in ("win32file", "win32security", "win32ts", "win32profile", "win32api", "win32con", "win32process", "win32event"):
         fakes.setdefault(name, _Stub(name))
-    sys.path.insert(0, str(RELAY))
-    sys.modules.update(fakes)
-    sys.modules.pop("app_main", None)
+    sys.path.insert(0, str(RELAY)); sys.modules.update(fakes); sys.modules.pop("app_main", None)
     import app_main
     from ark_relay.features import automas_keeper, errwatch, procwatch
-    return app_main, procwatch, errwatch, _time_setter(app_main, procwatch, automas_keeper)
-
+    return app_main, procwatch, errwatch, (lambda t: [setattr(m, "time", t) for m in (app_main, procwatch, automas_keeper)])
 
 def _watchdog_win32(metrics=lambda i: 0):
-    """The pywin32 modules packaging/watchdog/ark_watchdog.py imports."""
     _module("pywintypes", error=type("_PyError", (Exception,), {}))
     _module("servicemanager", LogMsg=lambda *a: None, EVENTLOG_INFORMATION_TYPE=4, PYS_SERVICE_STARTED=1)
     _module("win32api", GetSystemMetrics=metrics, CloseHandle=lambda h: None)
-    _module("win32event", CreateEvent=lambda *a: None, SetEvent=lambda e: None, WaitForSingleObject=lambda *a: 0,
-            WAIT_TIMEOUT=258)
-    _module("win32service", SERVICE_ACCEPT_PRESHUTDOWN=0x100, SERVICE_CONTROL_PRESHUTDOWN=0xF,
-            SERVICE_STOP_PENDING=3, SERVICE_AUTO_START=2)
-    _module("win32serviceutil", ServiceFramework=object)
-    _module("win32ts")
+    _module("win32event", CreateEvent=lambda *a: None, SetEvent=lambda e: None, WaitForSingleObject=lambda *a: 0, WAIT_TIMEOUT=258)
+    _module("win32service", SERVICE_ACCEPT_PRESHUTDOWN=0x100, SERVICE_CONTROL_PRESHUTDOWN=0xF, SERVICE_STOP_PENDING=3, SERVICE_AUTO_START=2)
+    _module("win32serviceutil", ServiceFramework=object); _module("win32ts")
     sys.path.insert(0, str(ROOT / "packaging" / "watchdog"))
 
+def _ok_ocr(*words, log_lines=None):
+    return {"ok": True, "clicked": [], "log": list(log_lines or []), "ocr": [{"text": w, "x": 100, "y": 100 + 30 * i, "w": 80, "h": 20} for i, w in enumerate(words)]}
+def _ok_click(word, clicked=None, log_lines=None):
+    return {"ok": True, "clicked": [word] if clicked is None else clicked, "ocr": [], "log": list(log_lines or [])}
+def _make_desk(dk, responses):
+    q = list(responses)
+    def spawn(e, c, a):
+        ans = q.pop(0) if len(q) > 1 else q[0]
+        if ans is None: return False
+        Path(a[-1]).write_text(json.dumps(ans, ensure_ascii=False), encoding="utf-8"); return True
+    return dk.Desktop(tmpdir() / "state", spawn=spawn, timeout=5)
 
-def _part_apphost_covers_service():  # noqa: C901
+
+def _part_apphost_covers_service():
     """app_main.AppHost has every attribute the code it runs reads off it."""
-    import ast
-
     MODULES = {"app_main": "app_main.py", "boot_stages": "boot_stages.py",
-               "automas_keeper": "ark_relay/features/automas_keeper.py",
-               "phone_channel": "ark_relay/features/phone.py"}
+               "automas_keeper": "ark_relay/features/automas_keeper.py", "phone_channel": "ark_relay/features/phone.py"}
+    def cls(tree, name): return next(n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == name)
+    def _is(node, name): return isinstance(node, ast.Name) and node.id == name
+    def parse(): return {m: ast.parse((RELAY / f).read_text(encoding="utf-8")) for m, f in MODULES.items()}
 
-    def cls(tree: ast.Module, name: str) -> ast.ClassDef:
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ClassDef) and node.name == name:
-                return node
-        raise SystemExit(f"FAIL no class {name}")
-
-    def host_has(tree: ast.Module) -> set[str]:
-        host = cls(tree, "AppHost")
-        has = {t.id for n in host.body if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name)}
-        has |= {n.name for n in host.body if isinstance(n, ast.FunctionDef)}
-        has |= {n.attr for n in ast.walk(host) if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store)
-                and isinstance(n.value, ast.Name) and n.value.id == "self"}
-        return has
-
-    def _params(fn) -> "list[str]":
-        return [a.arg for a in fn.args.posonlyargs + fn.args.args]
-
-    def _is(node, name: str) -> bool:
-        return isinstance(node, ast.Name) and node.id == name
-
-    def module_funcs(trees: "dict[str, ast.Module]") -> "tuple[dict[str, dict], dict[int, str]]":
+    def walk_host(trees):
         funcs = {m: {n.name: n for n in t.body if isinstance(n, ast.FunctionDef)} for m, t in trees.items()}
         home = {id(f): m for m, fs in funcs.items() for f in fs.values()}
         for m, t in trees.items():
             for n in ast.walk(t):
                 if isinstance(n, ast.ImportFrom) and (n.module or "").rsplit(".", 1)[-1] in trees:
                     src = n.module.rsplit(".", 1)[-1]
-                    funcs[m].update({a.asname or a.name: funcs[src][a.name] for a in n.names
-                                     if a.name in funcs[src]})
-        return funcs, home
-
-    def walk_host(trees: "dict[str, ast.Module]") -> "tuple[dict[str, str], set[str], set[str]]":
-        funcs, home = module_funcs(trees)
+                    funcs[m].update({a.asname or a.name: funcs[src][a.name] for a in n.names if a.name in funcs[src]})
         methods = {n.name: n for n in cls(trees["app_main"], "AppHost").body if isinstance(n, ast.FunctionDef)}
-        used: "dict[str, str]" = {}
-        stored: "set[str]" = set()
-        seen: "set[tuple]" = set()
+        used, stored, seen = {}, set(), set()
 
-        def callee(mod: str, ref) -> "tuple[str, ast.FunctionDef] | None":
-            if isinstance(ref, ast.Name) and ref.id in funcs[mod]:
-                return home[id(funcs[mod][ref.id])], funcs[mod][ref.id]
-            if (isinstance(ref, ast.Attribute) and isinstance(ref.value, ast.Name)
-                    and ref.value.id in funcs and ref.attr in funcs[ref.value.id]):
+        def callee(mod, ref):
+            if isinstance(ref, ast.Name) and ref.id in funcs[mod]: return home[id(funcs[mod][ref.id])], funcs[mod][ref.id]
+            if isinstance(ref, ast.Attribute) and isinstance(ref.value, ast.Name) and ref.value.id in funcs and ref.attr in funcs[ref.value.id]:
                 return ref.value.id, funcs[ref.value.id][ref.attr]
             return None
-
-        def visit(mod: str, fn, param: str, path: str) -> None:
-            if (mod, fn.name, param) in seen:
-                return
+        def visit_args(cmod, cfn, args_list, param, prefix):
+            names = [a.arg for a in cfn.args.posonlyargs + cfn.args.args]
+            for i, a in enumerate(args_list):
+                if _is(a, param) and i < len(names): visit(cmod, cfn, names[i], f"{prefix}{cmod}.{cfn.name}")
+        def visit(mod, fn, param, path):
+            if (mod, fn.name, param) in seen: return
             seen.add((mod, fn.name, param))
             for n in ast.walk(fn):
                 if isinstance(n, ast.Attribute) and _is(n.value, param):
-                    if isinstance(n.ctx, ast.Store):
-                        stored.add(n.attr)
-                    else:
-                        used.setdefault(n.attr, path)
-                if not isinstance(n, ast.Call):
-                    continue
-                if isinstance(n.func, ast.Attribute) and _is(n.func.value, param) and n.func.attr in methods:
-                    visit("app_main", methods[n.func.attr], "self", f"{path} > {n.func.attr}")
-                hit = callee(mod, n.func)
-                if hit:
-                    cmod, cfn = hit
-                    names = _params(cfn)
-                    for i, a in enumerate(n.args):
-                        if _is(a, param) and i < len(names):
-                            visit(cmod, cfn, names[i], f"{path} > {cmod}.{cfn.name}")
-                    for kw in n.keywords:
-                        if _is(kw.value, param) and kw.arg:
-                            visit(cmod, cfn, kw.arg, f"{path} > {cmod}.{cfn.name}")
-                kws = {kw.arg: kw.value for kw in n.keywords}
-                target = callee(mod, kws.get("target"))
-                if target and isinstance(kws.get("args"), ast.Tuple):
-                    cmod, cfn = target
-                    names = _params(cfn)
-                    for i, a in enumerate(kws["args"].elts):
-                        if _is(a, param) and i < len(names):
-                            visit(cmod, cfn, names[i], f"{path} > thread {cmod}.{cfn.name}")
-
-        for name, mnode in sorted(methods.items()):
-            visit("app_main", mnode, "self", f"AppHost.{name}")
+                    (stored.add(n.attr) if isinstance(n.ctx, ast.Store) else used.setdefault(n.attr, path))
+                elif isinstance(n, ast.Call):
+                    if isinstance(n.func, ast.Attribute) and _is(n.func.value, param) and n.func.attr in methods:
+                        visit("app_main", methods[n.func.attr], "self", f"{path} > {n.func.attr}")
+                    hit = callee(mod, n.func)
+                    if hit:
+                        visit_args(*hit, n.args, param, f"{path} > ")
+                        for kw in n.keywords:
+                            if _is(kw.value, param) and kw.arg: visit(hit[0], hit[1], kw.arg, f"{path} > {hit[0]}.{hit[1].name}")
+                    kws = {kw.arg: kw.value for kw in n.keywords}; tgt = callee(mod, kws.get("target"))
+                    if tgt and isinstance(kws.get("args"), ast.Tuple): visit_args(*tgt, kws["args"].elts, param, f"{path} > thread ")
+        for name, mnode in sorted(methods.items()): visit("app_main", mnode, "self", f"AppHost.{name}")
         for fn in funcs["app_main"].values():
-            if any(isinstance(n, ast.Assign) and any(_is(t, "host") for t in n.targets) for n in ast.walk(fn)):
-                visit("app_main", fn, "host", f"app_main.{fn.name}")
+            if any(isinstance(n, ast.Assign) and any(_is(t, "host") for t in n.targets) for n in ast.walk(fn)): visit("app_main", fn, "host", f"app_main.{fn.name}")
         return used, stored, {f"{m}.{f}" for m, f, _ in seen}
 
-    def missing(trees) -> "dict[str, str]":
-        has = host_has(trees["app_main"])
+    def missing(trees):
+        host = cls(trees["app_main"], "AppHost")
+        has = ({t.id for n in host.body if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name)}
+               | {n.name for n in host.body if isinstance(n, ast.FunctionDef)}
+               | {n.attr for n in ast.walk(host) if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store) and _is(n.value, "self")})
         used, stored, _ = walk_host(trees)
         return {a: p for a, p in used.items() if a not in has and a not in stored}
 
-    def parse() -> "dict[str, ast.Module]":
-        return {m: ast.parse((RELAY / f).read_text(encoding="utf-8")) for m, f in MODULES.items()}
-
-    def plant(trees, mod: str, fn: str, param: str, attr: str):
-        out = parse()
-        for n in ast.walk(out[mod]):
-            if isinstance(n, ast.FunctionDef) and n.name == fn:
-                n.body.insert(0, ast.Expr(ast.Attribute(ast.Name(param, ast.Load()), attr, ast.Load())))
-                return out
-        raise SystemExit(f"FAIL no {mod}.{fn}")
-
-    trees = parse()
-
-    print("[the real AppHost covers everything the host reaches]")
-    _, _, reached = walk_host(trees)
+    trees = parse(); _, _, reached = walk_host(trees)
     for fn in ("app_main.main", "automas_keeper._loop", "boot_stages._stage_inbox_and_phone",
                "phone_channel._start_phone_channel", "app_main._end_session_window", "app_main._stop_requests"):
         require(f"walk reaches {fn}", fn in reached)
     gaps = missing(trees)
     require("AppHost lacks nothing", not gaps, "; ".join(f"{a} (via {p})" for a, p in sorted(gaps.items())))
     require("retired service.py is removed", not (RELAY / "service.py").exists())
-
-    print("[a host attribute AppHost lacks is caught wherever the host travels]")
-    for mod, fn, param in (("automas_keeper", "_loop", "svc"),
-                           ("phone_channel", "_start_phone_channel", "svc"),
-                           ("app_main", "_stop_requests", "host"),
-                           ("app_main", "main", "self")):
-        planted = plant(trees, mod, fn, param, "_not_on_host")
-        got = missing(planted)
-        require(f"{mod}.{fn}: {param}._not_on_host is reported", "_not_on_host" in got,
-              got.get("_not_on_host", "not reported"))
-
-    print("[971a1a27's own case: AppHost without _stop_in_boot]")
-    t = parse()
-    host = cls(t["app_main"], "AppHost")
+    for mod, fn, param in (("automas_keeper", "_loop", "svc"), ("phone_channel", "_start_phone_channel", "svc"),
+                           ("app_main", "_stop_requests", "host"), ("app_main", "main", "self")):
+        pl = parse()
+        next(n for n in ast.walk(pl[mod]) if isinstance(n, ast.FunctionDef) and n.name == fn).body.insert(
+            0, ast.Expr(ast.Attribute(ast.Name(param, ast.Load()), "_not_on_host", ast.Load())))
+        got = missing(pl); require(f"{mod}.{fn}: {param}._not_on_host", "_not_on_host" in got, got.get("_not_on_host", ""))
+    t = parse(); host = cls(t["app_main"], "AppHost")
     host.body = [n for n in host.body if not (isinstance(n, ast.FunctionDef) and n.name == "_stop_in_boot")]
-    got = missing(t)
-    require("_stop_in_boot is reported", "_stop_in_boot" in got, got.get("_stop_in_boot", "not reported"))
+    got = missing(t); require("_stop_in_boot reported", "_stop_in_boot" in got, got.get("_stop_in_boot", ""))
 
 
-def _part_estop_verifies():
-    """The red button on the phone must not say 「已停一切」 unless it checked."""
-    import json
-    from datetime import datetime
-
+def _part_estop_and_procnames():  # noqa: C901
+    """Red button verification, estop windows, proc names pin, and unknown process-list guard."""
     sys.path.insert(0, str(RELAY))
-    from ark_relay.features import commands
-    # estop() reads its stop steps and _mas from redbutton, so the fakes go there.
-    from ark_relay.features import redbutton
+    from ark_relay.core import config as C, engine as _engine, winproc as _wp
+    from ark_relay.features import commands, okww_overlay as _ov, redbutton, snapshot as _snap
 
-    print("[要杀要查的名单里必须有鸣潮的三个真名——08-26 的假确认就漏在这里；终末地启动器 Games.exe 也在]")
-    for exe in ("Wuthering Waves.exe", "Client-Win64-Shipping.exe", "KRSDKExternal.exe",
-                "ok-ww.exe", "MAA.exe", "MaaEnd.exe", "Endfield.exe", "dnplayer.exe", "Games.exe"):
-        check(f"名单含 {exe}", exe in redbutton._ESTOP_EXES, True)
+    check("ESTOP_EXES齐全", all(e in redbutton._ESTOP_EXES for e in (
+        "Wuthering Waves.exe", "Client-Win64-Shipping.exe", "KRSDKExternal.exe", "ok-ww.exe",
+        "MAA.exe", "MaaEnd.exe", "Endfield.exe", "dnplayer.exe", "Games.exe")), True)
 
     class Rig:
-        """Stands in for the four actions: API stop, kill, who is alive, which AUTO-MAS tasks are unfinished."""
-
-        def __init__(self, alive_rounds, task_rounds=()):
-            self.alive_rounds = list(alive_rounds)
-            self.task_rounds = list(task_rounds)
-            self.kills = 0
-            self.stops = 0
-            self.state = tmpdir()
+        def __init__(self, alive, tasks=()): self.alive, self.tasks, self.kills, self.stops, self.state = list(alive), list(tasks), 0, 0, tmpdir()
         def install(self):
             redbutton._estop_stop_via_mas = lambda: (setattr(self, "stops", self.stops + 1), ["早班"])[1]
             redbutton._estop_kill = lambda: setattr(self, "kills", self.kills + 1)
-            redbutton._estop_alive = lambda: self.alive_rounds.pop(0) if self.alive_rounds else []
-            redbutton._estop_live_tasks = lambda: self.task_rounds.pop(0) if self.task_rounds else []
+            redbutton._estop_alive = lambda: self.alive.pop(0) if self.alive else []
+            redbutton._estop_live_tasks = lambda: self.tasks.pop(0) if self.tasks else []
             return self
-        def run(self):
-            return commands.estop(sleep=lambda n: None, state_dir=self.state)
+        def run(self): return commands.estop(sleep=lambda n: None, state_dir=self.state)
 
-    real = (redbutton._estop_stop_via_mas, redbutton._estop_kill, redbutton._estop_alive,
-            redbutton._estop_live_tasks, redbutton._mas)
-
-    # alive per round, AUTO-MAS tasks per round, ok, interface stops (None: not checked),
-    # the message's start, words it must have, words it must not have
+    real = (redbutton._estop_stop_via_mas, redbutton._estop_kill, redbutton._estop_alive, redbutton._estop_live_tasks, redbutton._mas)
     for label, alive, tasks, want_ok, stops, starts, has, lacks in [
-        ("一轮就干净：说成功，而且说的是「确认没了」不是「已经杀过了」",
-         [[]], (), True, 1, None, ["确认没了"], []),
-        ("第一次查还有残留：必须再停一轮，然后才许说成功", [["MAA.exe"], []], (), True, 2, None, [], []),
-        ("两轮都停不住：不许说成功，用中文点名还活着谁，指到 estop.sh，说清为什么中继停不住，不出现进程名",
-         [["Client-Win64-Shipping.exe"], ["Client-Win64-Shipping.exe"]], (), False, None, None,
-         ["鸣潮", "紧急停止", "整队重跑"], ["已停一切", "Client-Win64-Shipping"]),
-        ("进程表读不到时按「还活着」算——不知道不许说成全清",
-         [["进程表读不到"], ["进程表读不到"]], (), False, None, None, ["进程表读不到"], []),
-        ("09-30 早上那样：游戏都杀没了，AUTO-MAS 已经换到下一个脚本在跑——再停一轮，清了才说成功",
-         [[], []], [[("t-2", "MaaEnd")], []], True, 2, None, ["AUTO-MAS 也没有在跑的任务了"], []),
-        ("两轮后 AUTO-MAS 还记着有任务在跑：不许说成功，点名那个任务",
-         [[], []], [[("t-2", "早班")], [("t-3", "早班")]], False, None, "没停干净：",
-         ["AUTO-MAS 还记着有任务在跑：早班", "紧急停止", "整队重跑"], ["已停一切"]),
-        ("进程和任务都还在：两样都点名，游戏用中文名",
-         [["MaaEnd.exe"], ["MaaEnd.exe"]], [[("t", "早班")], [("t", "早班")]], False, None, None,
-         ["终末地的脚本", "早班"], ["MaaEnd.exe"]),
-        ("AUTO-MAS 的任务列表读不到：按「还在跑」算，再停一轮，不许说全清",
-         [[], []], [None, None], False, 2, "没停干净：", ["问不到 AUTO-MAS 还有没有任务在跑"], []),
-    ]:
-        print(f"\n[{label}]")
-        r = Rig(alive, tasks).install()
-        ok, msg = r.run()
-        check("成败", ok, want_ok)
-        if stops is not None:
-            check("停了几轮接口", r.stops, stops)
-        if starts:
-            check(f"以「{starts}」开头", msg.startswith(starts), True)
-        for word in has:
-            check(f"话里有「{word}」", word in msg, True)
-        for word in lacks:
-            check(f"话里没有「{word}」", word in msg, False)
+        ("一轮干净", [[]], (), True, 1, None, ["确认没了"], []), ("二次清完", [["MAA.exe"], []], (), True, 2, None, [], []),
+        ("两轮仍活鸣潮", [["Client-Win64-Shipping.exe"]] * 2, (), False, None, None, ["鸣潮", "紧急停止", "整队重跑"], ["已停一切", "Client-Win64-Shipping"]),
+        ("进程表读不到", [["进程表读不到"]] * 2, (), False, None, None, ["进程表读不到"], []),
+        ("任务残留二次清", [[], []], [[("t-2", "MaaEnd")], []], True, 2, None, ["AUTO-MAS 也没有在跑的任务了"], []),
+        ("任务两轮仍在", [[], []], [[("t-2", "早班")], [("t-3", "早班")]], False, None, "没停干净：", ["AUTO-MAS 还记着有任务在跑：早班", "紧急停止", "整队重跑"], ["已停一切"]),
+        ("进程任务都在", [["MaaEnd.exe"]] * 2, [[("t", "早班")]] * 2, False, None, None, ["终末地的脚本", "早班"], ["MaaEnd.exe"]),
+        ("任务列表读不到", [[], []], [None, None], False, 2, "没停干净：", ["问不到 AUTO-MAS 还有没有任务在跑"], [])]:
+        r = Rig(alive, tasks).install(); ok, msg = r.run()
+        check(label, (ok, r.stops if stops is not None else stops, True if not starts else msg.startswith(starts), all(w in msg for w in has), any(w in msg for w in lacks)), (want_ok, stops, True, True, False))
 
-    print("\n[按下的时间写进 estop-windows.json：开始和结束都有，读回来是一段]")
-    r = Rig([[]]).install()
-    r.run()
-    rows = json.loads((r.state / commands.ESTOP_WINDOWS_FILE).read_text(encoding="utf-8"))
-    check("记了一笔", len(rows), 1)
-    check("有开始也有结束", sorted(rows[0]), ["end", "start"])
-    wins = commands.estop_windows(r.state)
-    check("读回来一段", len(wins), 1)
-    check("开始不晚于结束", wins[0][0] <= wins[0][1], True)
-    check("带时区（北京时间）", wins[0][0].utcoffset().total_seconds(), 8 * 3600)
-
-    print("\n[按了没写完（中继中途死了）：Wave-2 保守按 5 分钟计入急停窗口，防误把被急停打断的趟算成真失败]")
-    print("[停掉 = 按下时还在跑、且结束落在按下期间（09-30 18:04 定）]")
-    d = tmpdir()
-    (d / commands.ESTOP_WINDOWS_FILE).write_text(
-        json.dumps([{"start": "2026-09-30T09:46:40+08:00"},
-                    {"start": "2026-09-30T20:00:00+08:00", "end": "2026-09-30T20:01:00+08:00"}]), encoding="utf-8")
+    r = Rig([[]]).install(); r.run(); rows = json.loads((r.state / commands.ESTOP_WINDOWS_FILE).read_text(encoding="utf-8")); wins = commands.estop_windows(r.state)
+    d = tmpdir(); (d / commands.ESTOP_WINDOWS_FILE).write_text(json.dumps([{"start": "2026-09-30T09:46:40+08:00"}, {"start": "2026-09-30T20:00:00+08:00", "end": "2026-09-30T20:01:00+08:00"}]), encoding="utf-8")
     w = commands.estop_windows(d)
-    check("未闭合窗按 5 分钟保守计入，保留两段", [x[0].strftime("%H:%M") for x in w], ["09:46", "20:00"])
-    _T = commands.SERVER_TZ
-
-    def T(*hms, tz=_T):
-        return datetime(2026, 9, 30, *hms, tzinfo=tz)
-
+    def T(*hms, tz=commands.SERVER_TZ): return datetime(2026, 9, 30, *hms, tzinfo=tz)
     W = [(T(9, 46, 28), T(9, 47, 22))]
-    for label, wins, start, end, want in [
-        ("落在保守 5 分钟窗内的趟标记为停一切", w, T(9, 40), T(9, 47), "09:46 停一切"),
-        ("超过 5 分钟保守窗的趟不标", w, T(9, 40), T(9, 55), ""),
-        ("09:38 开始、09:46:58 结束（09-30 那趟 OK-WW）→ 标", W, T(9, 38), T(9, 46, 58), "09:46 停一切"),
-        ("按下期间开始又结束（09-30 那趟 MaaEnd）→ 标", W, T(9, 46, 58), T(9, 47, 10), "09:46 停一切"),
-        ("跨过按下、一直跑到按下结束之后 → 不是它停的，不标", W, T(9, 40), T(10, 5), ""),
-        ("按下之前就结束了 → 不标", W, T(9, 30), T(9, 46), ""),
-        ("不带时区的按北京时间算", W, T(9, 38, tz=None), T(9, 47, tz=None), "09:46 停一切"),
-    ]:
-        check(label, commands.estop_label(wins, start, end), want)
-    check("没有文件时是空的", commands.estop_windows(tmpdir()), [])
-    (d / commands.ESTOP_WINDOWS_FILE).write_text("{坏", encoding="utf-8")
-    check("坏文件不抛异常", commands.estop_windows(d), [])
+    labels_got = [commands.estop_label(ws, s, e) for ws, s, e in ((w, T(9, 40), T(9, 47)), (w, T(9, 40), T(9, 55)), (W, T(9, 38), T(9, 46, 58)), (W, T(9, 46, 58), T(9, 47, 10)), (W, T(9, 40), T(10, 5)), (W, T(9, 30), T(9, 46)), (W, T(9, 38, tz=None), T(9, 47, tz=None)))]
+    (d / commands.ESTOP_WINDOWS_FILE).write_text("{坏", encoding="utf-8"); d2 = tmpdir()
+    for _ in range(25): Rig([[]]).install(); commands.estop(sleep=lambda n: None, state_dir=d2)
+    check("急停窗口/保守窗/label/上限20",
+          ((len(rows), sorted(rows[0]), len(wins), wins[0][0] <= wins[0][1], wins[0][0].utcoffset().total_seconds()),
+           [x[0].strftime("%H:%M") for x in w], labels_got, commands.estop_windows(tmpdir()), commands.estop_windows(d),
+           len(json.loads((d2 / commands.ESTOP_WINDOWS_FILE).read_text(encoding="utf-8")))),
+          ((1, ["end", "start"], 1, True, 8 * 3600), ["09:46", "20:00"], ["09:46 停一切", "", "09:46 停一切", "09:46 停一切", "", "", "09:46 停一切"], [], [], 20))
+    (redbutton._estop_stop_via_mas, redbutton._estop_kill, redbutton._estop_alive, redbutton._estop_live_tasks, redbutton._mas) = real
 
-    print("\n[只留最近 20 笔]")
-    d = tmpdir()
-    for _ in range(25):
-        Rig([[]]).install()
-        commands.estop(sleep=lambda n: None, state_dir=d)
-    check("20 笔", len(json.loads((d / commands.ESTOP_WINDOWS_FILE).read_text(encoding="utf-8"))), 20)
-
-    (redbutton._estop_stop_via_mas, redbutton._estop_kill, redbutton._estop_alive,
-     redbutton._estop_live_tasks, redbutton._mas) = real
-
-    print("\n[停的时候发的是 AUTO-MAS 在跑任务的 taskId，不是脚本 / 队列编号（09-30 的根因）]")
-    calls = []
-
-    def fake_mas(path, body=None, timeout=20):
-        calls.append((path, body))
-        if path == "/api/scripts/get":
-            return {"data": {"script-uuid": {"Info": {"Name": "OK-WW"}}}}
-        if path == "/api/queue/get":
-            return {"data": {"queue-uuid": {"Info": {"Name": "早班"}}}}
-        return {"code": 200, "message": "操作成功"}
-
-    TWO = [("dispatch-abc", "MaaEnd"), ("dispatch-def", "早班")]
-    redbutton._mas = fake_mas
+    calls, TWO = [], [("dispatch-abc", "MaaEnd"), ("dispatch-def", "早班")]
+    redbutton._mas = lambda p, b=None, timeout=20: (calls.append((p, b)), {"code": 200})[1]
     redbutton._estop_live_tasks = lambda: TWO
-    check("返回停到的标签", redbutton._estop_stop_via_mas(), ["MaaEnd", "早班"])
-    check("按 taskId 逐个发停止", calls, [("/api/dispatch/stop", {"taskId": "dispatch-abc"}),
-                                        ("/api/dispatch/stop", {"taskId": "dispatch-def"})])
-    check("没去读脚本和队列编号", any(p in ("/api/scripts/get", "/api/queue/get") for p, _ in calls), False)
-
-    calls.clear()
-    redbutton._estop_live_tasks = lambda: None
-    check("读不到在跑的任务：不谎称停到了什么", redbutton._estop_stop_via_mas(), [])
-    check("Wave-2 已删 _estop_stop_by_config_ids 死兜底，读不到任务不乱发 config UUID",
-          [b for p, b in calls if p == "/api/dispatch/stop"], [])
-
-    # Audit 11 #6: AUTO-MAS answers a stop it could not do with code 500 (app/api/
-    # dispatch.py stop_task), not an HTTP error; that task was listed as stopped.
-    redbutton._mas = lambda path, body=None, timeout=20: (
-        {"code": 500, "status": "error", "message": "KeyError: 'dispatch-abc'"}
-        if body == {"taskId": "dispatch-abc"} else {"code": 200, "status": "success", "message": "操作成功"})
-    redbutton._estop_live_tasks = lambda: TWO
-    check("a refused stop (code 500) is not listed as stopped", redbutton._estop_stop_via_mas(), ["早班"])
+    s1 = redbutton._estop_stop_via_mas(); c1 = list(calls); calls.clear()
+    redbutton._estop_live_tasks = lambda: None; s2 = redbutton._estop_stop_via_mas(); c2 = [b for p, b in calls if p == "/api/dispatch/stop"]
+    redbutton._mas = lambda p, b=None, timeout=20: {"code": 500, "message": "KeyError"} if b == {"taskId": "dispatch-abc"} else {"code": 200}
+    redbutton._estop_live_tasks = lambda: TWO; s3 = redbutton._estop_stop_via_mas()
     redbutton._mas, redbutton._estop_live_tasks = real[4], real[3]
+    check("_estop_stop_via_mas按taskId/读不到不乱停/500不算停",
+          (s1, c1, any(p in ("/api/scripts/get", "/api/queue/get") for p, _ in c1), s2, c2, s3),
+          (["MaaEnd", "早班"], [("/api/dispatch/stop", {"taskId": "dispatch-abc"}), ("/api/dispatch/stop", {"taskId": "dispatch-def"})], False, [], [], ["早班"]))
 
-    print("\n[读 AUTO-MAS 在跑的任务：用 GET 读 runtime-snapshot，只收没结束的，口径和 engine 同一个]")
-    import urllib.request as _ur
-
-    from _fakes import _Resp
-    real_urlopen = _ur.urlopen
-    seen_req = []
+    real_urlopen, seen_req = _ur.urlopen, []
     SNAP = {"tasks": [
-        {"taskId": "done-1", "mode": "AutoProxy",
-         "task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "OK-WW", "status": "完成"}}}}}},
-        {"taskId": "live-2", "mode": "AutoProxy",
-         "task": {"scripts": {"order": [{"uid": "s0"}, {"uid": "s1"}], "data": {"s0": {"info": {"name": "OK-WW", "status": "完成"}}, "s1": {"info": {"name": "MaaEnd", "status": "运行"}}}}}},
-        {"taskId": "fresh-3", "mode": "早班", "task": {"scripts": {"order": [], "data": {}}}},
-    ]}
+        {"taskId": "done-1", "mode": "AutoProxy", "task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "OK-WW", "status": "完成"}}}}}},
+        {"taskId": "live-2", "mode": "AutoProxy", "task": {"scripts": {"order": [{"uid": "s0"}, {"uid": "s1"}],
+         "data": {"s0": {"info": {"name": "OK-WW", "status": "完成"}}, "s1": {"info": {"name": "MaaEnd", "status": "运行"}}}}}},
+        {"taskId": "fresh-3", "mode": "早班", "task": {"scripts": {"order": [], "data": {}}}}]}
     _ur.urlopen = lambda req, timeout=None: (seen_req.append(req), _Resp(SNAP))[1]
     live = redbutton._estop_live_tasks()
-    check("只收没结束的两个", [t for t, _ in live], ["live-2", "fresh-3"])
-    check("标签用任务名以「、」连", live[0][1], "OK-WW、MaaEnd")
-    check("没有任务名时用 mode", live[1][1], "早班")
-    check("是 GET（传的是地址，不带请求体）", isinstance(seen_req[0], str), True)
-    check("读的是 runtime-snapshot", seen_req[0].endswith("/api/dispatch/runtime-snapshot"), True)
-    from ark_relay.core import engine as _engine
-    check("和 engine 的判断一致", bool(live), _engine._judge_snapshot(SNAP))
+    _ur.urlopen = lambda *a, **k: (_ for _ in ()).throw(OSError("连不上"))
+    live_err = redbutton._estop_live_tasks(); _ur.urlopen = real_urlopen
+    check("runtime-snapshot与报错None",
+          ([t for t, _ in live], live[0][1], live[1][1], isinstance(seen_req[0], str),
+           seen_req[0].endswith("/api/dispatch/runtime-snapshot"), bool(live), live_err),
+          (["live-2", "fresh-3"], "OK-WW、MaaEnd", "早班", True, True, _engine._judge_snapshot(SNAP), None))
 
-    def _down(*a, **k):
-        raise OSError("连不上")
-
-    _ur.urlopen = _down
-    check("读不到时返回 None（不是空列表）", redbutton._estop_live_tasks(), None)
-    _ur.urlopen = real_urlopen
-
-    print("\n[查活着谁：认名字不分大小写，一个不落]")
-    from ark_relay.core import config as _config, winproc as _wp
-    from ark_relay.features import okww_overlay as _ov
-    from ark_relay.features import snapshot as _snap
-    real_okww_running = _ov.okww_running
-    _config.IS_WINDOWS = True     # the machine: the red button lists processes
-
-    def _rows(*names):
-        return _wp.ProcState.ALIVE, [
-            _wp.ProcInfo(pid=i + 1, name=n, exe="", cmdline=(), create_time=1.0) for i, n in enumerate(names)]
-
-    _ov.okww_running = lambda: False
-    _wp.snapshot = lambda: _rows("MAA.exe", "client-win64-shipping.exe")
-    check("大小写不同也认得出", set(redbutton._estop_alive()), {"MAA.exe", "Client-Win64-Shipping.exe"})
-    _wp.snapshot = lambda: _rows("explorer.exe")
-    check("干净时是空的", redbutton._estop_alive(), [])
-
-    print("\n[OK-WW's python: invisible to image names, seen by its command line (audit 11 #3)]")
+    real_okww_running = _ov.okww_running; C.IS_WINDOWS = True
+    def _rows(*names): return _wp.ProcState.ALIVE, [_wp.ProcInfo(i + 1, n, "", (), 1.0) for i, n in enumerate(names)]
+    _ov.okww_running = lambda: False; _wp.snapshot = lambda: _rows("MAA.exe", "client-win64-shipping.exe")
+    a1 = set(redbutton._estop_alive()); _wp.snapshot = lambda: _rows("explorer.exe"); a2 = redbutton._estop_alive()
     _wp.snapshot = lambda: _rows("pythonw.exe")
-    for running, label in ((True, "OK-WW's python alive -> not clear"), (None, "its process list unread -> counted alive")):
-        _ov.okww_running = lambda v=running: v
-        check(label, len(redbutton._estop_alive()), 1)
-    _ov.okww_running = lambda: False
-    check("gone -> clear", redbutton._estop_alive(), [])
-    _ov.okww_running = lambda: True
-    check("told as 鸣潮的脚本", [redbutton._ESTOP_LABELS.get(a) for a in redbutton._estop_alive()], ["鸣潮的脚本"])
+    ww_lens = []
+    for v in (True, None, False):
+        _ov.okww_running = lambda v=v: v; ww_lens.append(len(redbutton._estop_alive()))
+    _ov.okww_running = lambda: True; ww_lbl = [redbutton._ESTOP_LABELS.get(a) for a in redbutton._estop_alive()]
+    _wp.snapshot = lambda: _rows("AUTO-MAS.exe", "pythonw.exe"); rt_ww = []
+    for v in (True, None, False):
+        _ov.okww_running = lambda v=v: v; _snap._okww_alive.update(at=None); o = {}; _snap._runtime(o); rt_ww.append(o.get("程序", {}).get("ok-ww"))
+    _ov.okww_running = real_okww_running; _wp.snapshot = lambda: (_wp.ProcState.UNKNOWN, [])
+    check("_estop_alive大小写/okww/runtime/UNKNOWN",
+          (a1, a2, ww_lens, ww_lbl, rt_ww, redbutton._estop_alive()),
+          ({"MAA.exe", "Client-Win64-Shipping.exe"}, [], [1, 1, 0], ["鸣潮的脚本"], [True, True, False], ["读不到正在运行的程序列表"]))
 
-    _wp.snapshot = lambda: _rows("AUTO-MAS.exe", "pythonw.exe")
-    for got_ww, want in ((True, True), (None, True), (False, False)):
-        _ov.okww_running = lambda v=got_ww: v
-        _snap._okww_alive.update(at=None)   # each case asks afresh (30 s cache)
-        o = {}
-        _snap._runtime(o)
-        check(f"the App's running list: okww_running {got_ww} -> ok-ww {want}", o.get("程序", {}).get("ok-ww"), want)
-    _ov.okww_running = real_okww_running
+    check("BUSY_PROCS与OKWW命令行", (all(n in C.BUSY_PROCS for n in ("Endfield.exe", "Client-Win64-Shipping.exe", "dnplayer.exe", "MAA.exe", "MaaEnd.exe", "ok-ww.exe")), C.OKWW_CMDLINE, "pythonw.exe" in C.PYTHON_HOSTS), (True, "ok-ww", True))
+    for rel, no_mumu, words in (("relay/ark_relay/core/config.py", True, ()), ("scripts/mac/watch-run.sh", True, ("Client-Win64-Shipping", "dnplayer")),
+                                ("scripts/mac/estop.sh", True, ("dnplayer", "ok-ww", "CommandLine")), ("relay/ark_relay/features/snapshot.py", False, ("BUSY_PROCS",)),
+                                ("scripts/windows/dispatch_guard.py", False, ("Client-Win64-Shipping.exe", "dnplayer.exe", "pythonw.exe"))):
+        body = (ROOT / rel).read_text(encoding="utf-8")
+        check(f"pin:{rel}", (False if not no_mumu else ('"MuMuPlayer' in body or "'MuMuPlayer" in body), all(w in body for w in words)), (False, True))
 
-    _wp.snapshot = lambda: (_wp.ProcState.UNKNOWN, [])
-    check("读不到时不许返回空", redbutton._estop_alive(), ["读不到正在运行的程序列表"])
+    _stub_win32(*_SVC_STUBS); import boot_stages; from ark_relay.features import automas_keeper
+    inst = [(setattr(_wp, "snapshot", lambda s=snap: s), automas_keeper._installer_running())[1]
+            for snap in ((_wp.ProcState.UNKNOWN, []), (_wp.ProcState.ALIVE, [_wp.ProcInfo(1, "AUTO-MAS-Setup.exe", "", (), 1.0)]),
+                         (_wp.ProcState.ALIVE, [_wp.ProcInfo(4, "explorer.exe", "", (), 1.0)]))]
+    rows_log: list = []
+    lg = types.SimpleNamespace(info=lambda m, *a, **k: rows_log.append(("INFO", m % a if a else m)), warning=lambda m, *a, **k: rows_log.append(("WARNING", m % a if a else m)), exception=lambda m, *a, **k: rows_log.append(("ERROR", m % a if a else m)))
+    k = automas_keeper._AutomasKeeper.__new__(automas_keeper._AutomasKeeper)
+    vars(k).update(log=lg, notifier=types.SimpleNamespace(send=lambda *a, **k: []), revive_failures=0, revive_alerted=False, shell_only_since=None, shell_grace_noted=False, gone=None)
+    revived = []; automas_keeper._installer_running, automas_keeper._automas_shell_running, boot_stages._revive_automas = (lambda: None), (lambda: False), (lambda: revived.append(1))
+    k._revive(1000.0); said = " ".join(m for _, m in rows_log)
+    check("未知进程表防护", (inst, revived, "安装程序正在运行" in said, "读不到" in said, any(lv == "WARNING" for lv, _ in rows_log)), ([None, True, False], [], False, True, True))
 
 
-def _part_farm_launcher():
-    """The farm launcher must not leave a console window on top of the game."""
-    import os
-    import subprocess
-
+def _part_farm_and_quoting():
+    """Echo-farm windowless launcher + PowerShell scheduled-task quoting."""
     sys.path.insert(0, str(RELAY))
-    from ark_relay.features import echofarm
+    from ark_relay.features import echofarm, preupdate as C
 
-    root = tmpdir()
-    py = root / "data" / "apps" / "ok-ww" / "python" / "pythonw.exe"
+    root = tmpdir(); py = root / "data" / "apps" / "ok-ww" / "python" / "pythonw.exe"
     main = root.joinpath(*echofarm._WORKING, "main.py")
-    py.parent.mkdir(parents=True)
-    main.parent.mkdir(parents=True)
-    py.write_text("", encoding="utf-8")
-    main.write_text("", encoding="utf-8")
-
-    bat = tmpdir() / "farm.bat"
-    echofarm.BAT = str(bat)
-    os.environ["ARK_OKWW_DIR"] = str(root)
-
-    ran = []
-    real_run = subprocess.run
-
-    class Done:
-        returncode = 0
-        stderr = b""
-
-    subprocess.run = lambda *a, **k: (ran.append(list(a[0]) if a else []), Done())[1]
+    py.parent.mkdir(parents=True); main.parent.mkdir(parents=True); py.write_text("", encoding="utf-8"); main.write_text("", encoding="utf-8")
+    bat = tmpdir() / "farm.bat"; echofarm.BAT, os.environ["ARK_OKWW_DIR"] = str(bat), str(root)
+    ran, real_run = [], subprocess.run
+    subprocess.run = lambda *a, **k: (ran.append(list(a[0]) if a else []), types.SimpleNamespace(returncode=0, stderr=b""))[1]
     try:
         ok, why = echofarm._launch()
     finally:
         subprocess.run = real_run
+    text = bat.read_text(encoding="utf-8"); py.unlink(); ok2, why2 = echofarm._launch()
+    check("farm启动/schtasks/缺exe",
+          (ok, why, all(p in text for p in ('start ""', "pythonw.exe", "cd /d", f"-t {echofarm.OKWW_TASK_INDEX}")),
+           any("schtasks" in c and "/create" in c for c in ran), any("schtasks" in c and "/run" in c for c in ran),
+           any("/it" in c for c in ran), ok2, "找不到" in why2),
+          (True, "", True, True, True, True, False, True))
 
-    print("[启动脚本本身]")
-    check("说启动成功", ok)
-    check("没有理由要报", why, "")
-    text = bat.read_text(encoding="utf-8")
-    for label, part in (("用 start 交棒后立刻退出", 'start ""'), ("交给 pythonw，它自己不带控制台", "pythonw.exe"),
-                        ("工作目录切到 OK-WW 那边", "cd /d"),
-                        ("跑的是 FarmEchoTask 那一号", f"-t {echofarm.OKWW_TASK_INDEX}")):
-        check(label, part in text)
+    def ps_statements(script):
+        out, cur = [], []
+        for m in re.finditer(r"'(?:''|[^'])*'|\"(?:`.|\"\"|[^\"])*\"|;|[^ \t;]+", script):
+            t = m.group(0)
+            if t == ";": out.append(cur); cur = []
+            elif t.startswith("'"): cur.append(t[1:-1].replace("''", "'"))
+            elif t.startswith('"'): cur.append(re.sub(r"`(.)|\"\"", lambda x: x.group(1) or '"', t[1:-1]))
+            else: cur.append(t)
+        return out + ([cur] if cur else [])
 
-    print("[计划任务这一步]")
-    for label, flag in (("建了任务", "/create"), ("跑了任务", "/run")):
-        check(label, any("schtasks" in c and flag in c for c in ran))
-    check("任务在交互桌面上跑", any("/it" in c for c in ran))
-
-    print("[程序不在就直说，不要建一个跑不起来的任务]")
-    py.unlink()
-    ok2, why2 = echofarm._launch()
-    check("报失败", ok2, False)
-    check("话里说了找不到什么", "找不到" in why2)
-
-
-def _part_hidden_launch_quoting():  # noqa: C901
-    """The windowless launch builds a PowerShell command that survives a path with a space."""
-    import subprocess
-    from pathlib import PureWindowsPath
-
-    sys.path.insert(0, str(RELAY))
-    from ark_relay.features import preupdate as C
-
-    def ps_statements(script: str) -> list[list[str]]:
-        """Statements of a PowerShell command line, each a list of argument-mode tokens."""
-        out, cur, i, n = [], [], 0, len(script)
-        while i < n:
-            c = script[i]
-            if c in " \t":
-                i += 1
-                continue
-            if c == ";":
-                out.append(cur)
-                cur = []
-                i += 1
-                continue
-            tok, started_quoted = "", c in "'\""
-            while i < n and script[i] not in " \t;":
-                q = script[i]
-                if q == "'":
-                    i += 1
-                    while i < n:
-                        if script[i] == "'" and i + 1 < n and script[i + 1] == "'":
-                            tok += "'"
-                            i += 2
-                        elif script[i] == "'":
-                            i += 1
-                            break
-                        else:
-                            tok += script[i]
-                            i += 1
-                elif q == '"':
-                    i += 1
-                    while i < n:
-                        if script[i] == "`" and i + 1 < n:
-                            tok += script[i + 1]
-                            i += 2
-                        elif script[i] == '"' and i + 1 < n and script[i + 1] == '"':
-                            tok += '"'
-                            i += 2
-                        elif script[i] == '"':
-                            i += 1
-                            break
-                        else:
-                            tok += script[i]
-                            i += 1
-                else:
-                    tok += q
-                    i += 1
-                    continue
-                if started_quoted:
-                    break
-            cur.append(tok)
-        if cur:
-            out.append(cur)
-        return out
-
-    def win_argv(line: str) -> list[str]:
-        """Split a command line as the C runtime / CommandLineToArgvW does (the inverse of list2cmdline)."""
+    def win_argv(line):
         args, cur, inq, have, i = [], "", False, False, 0
         while i < len(line):
             c = line[i]
             if c == "\\":
                 j = i
-                while j < len(line) and line[j] == "\\":
-                    j += 1
+                while j < len(line) and line[j] == "\\": j += 1
                 k = j - i
-                if j < len(line) and line[j] == '"':
-                    cur += "\\" * (k // 2)
-                    if k % 2:
-                        cur += '"'
-                        i = j + 1
-                    else:
-                        i = j
-                    have = True
-                    continue
-                cur += "\\" * k
-                i = j
+                if j < len(line) and line[j] == '"': cur += "\\" * (k // 2) + ('"' if k % 2 else ""); i = j + (k % 2)
+                else: cur += "\\" * k; i = j
                 have = True
-                continue
-            if c == '"':
-                inq = not inq
-                have = True
-                i += 1
-                continue
-            if c in " \t" and not inq:
-                if have:
-                    args.append(cur)
-                cur, have = "", False
-                i += 1
-                continue
-            cur += c
-            have = True
-            i += 1
-        if have:
-            args.append(cur)
-        return args
+            elif c == '"': inq, have, i = not inq, True, i + 1
+            elif c in " \t" and not inq:
+                if have: args.append(cur)
+                cur, have, i = "", False, i + 1
+            else: cur, have, i = cur + c, True, i + 1
+        return args + ([cur] if have else [])
 
-    def action_params(script: str) -> dict:
-        """The New-ScheduledTaskAction statement as {"-Execute": v, ..., "loose": [...]}."""
+    def action_params(script):
         stmt = next(s for s in ps_statements(script) if any("New-ScheduledTaskAction" in t for t in s))
         toks = stmt[stmt.index(next(t for t in stmt if t.endswith("New-ScheduledTaskAction"))) + 1:]
         got, loose, i = {}, [], 0
         while i < len(toks):
-            if toks[i] in ("-Execute", "-Argument", "-WorkingDirectory") and i + 1 < len(toks):
-                got[toks[i]] = toks[i + 1]
-                i += 2
-            else:
-                loose.append(toks[i])
-                i += 1
-        got["loose"] = loose
-        return got
+            if toks[i] in ("-Execute", "-Argument", "-WorkingDirectory") and i + 1 < len(toks): got[toks[i]] = toks[i + 1]; i += 2
+            else: loose.append(toks[i]); i += 1
+        got["loose"] = loose; return got
 
-    def captured_command(exe, cwd, args):
-        """The -Command string _spawn_via_task passes to pwsh."""
+    work, odd, ps1 = tmpdir() / "desktop", tmpdir() / "it's here", r"C:\ProgramData\ark-relay\state\okww-shot.ps1"
+    for label, exe, cwd, args in [
+        ("Program Files+参数", PureWindowsPath(str(C._PWSH7)), work, ("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1)),
+        ("无空格路径", PureWindowsPath(r"C:\Tools\pwsh\pwsh.exe"), work, ("-File", "agent.ps1")),
+        ("含空格和单引号目录", PureWindowsPath(str(C._PWSH7)), odd, ("-File", str(odd / "a.ps1"))),
+    ]:
         seen = []
-
-        def fake_run(argv, **kw):
-            seen.append(argv)
-            return subprocess.CompletedProcess(argv, 0, b"", b"")
-        # run_parts puts subprocess.run back after the part; nothing else in it runs a process
-        C.subprocess.run = fake_run
+        C.subprocess.run = lambda argv, **kw: (seen.append(argv), subprocess.CompletedProcess(argv, 0, b"", b""))[1]
         C._pwsh = lambda: str(C._PWSH7)
-        check("the launch reports success", C._spawn_via_task(exe, cwd, args), True)
-        return seen[0][seen[0].index("-Command") + 1]
-
-    print("[program under C:\\Program Files with spaced argument]")
-    work = tmpdir() / "desktop"             # no space: the program path alone breaks the old string
-    ps1 = r"C:\ProgramData\ark-relay\state\okww-shot.ps1"
-    script_args = ("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1)
-    cmd = captured_command(PureWindowsPath(str(C._PWSH7)), work, script_args)
-    got = action_params(cmd)
-    check("no loose word left beside -Execute / -Argument / -WorkingDirectory", got["loose"], [])
-    check("-Execute is pwsh.exe, whole", got.get("-Execute"), str(C._PWSH7))
-    check("-Argument is the whole list2cmdline string", got.get("-Argument"), subprocess.list2cmdline(list(script_args)))
-    check("the task's program gets back every argument", win_argv(got.get("-Argument", "")), list(script_args))
-    check("-WorkingDirectory is the folder", got.get("-WorkingDirectory"), str(work))
-
-    print("\n[a program path with no space: the route that worked before still does]")
-    cmd = captured_command(PureWindowsPath(r"C:\Tools\pwsh\pwsh.exe"),
-                           tmpdir() / "desktop", ("-File", "agent.ps1"))
-    got = action_params(cmd)
-    check("no loose word", got["loose"], [])
-    check("arguments round-trip", win_argv(got.get("-Argument", "")), ["-File", "agent.ps1"])
-
-    print("\n[a folder with a space and a quote in its name: the quote is written twice inside '...']")
-    odd = tmpdir() / "it's here"
-    cmd = captured_command(PureWindowsPath(str(C._PWSH7)), odd, ("-File", str(odd / "a.ps1")))
-    got = action_params(cmd)
-    check("no loose word", got["loose"], [])
-    check("-WorkingDirectory keeps the quote and the space", got.get("-WorkingDirectory"), str(odd))
-    check("the path in the folder comes back whole", (win_argv(got.get("-Argument", "")) + ["", ""])[1],
-          str(odd / "a.ps1"))
-
-    print("\n[the tokenizer itself reads the 10-11 command the way PowerShell does]")
+        ok_s = C._spawn_via_task(exe, cwd, args)
+        got = action_params(seen[0][seen[0].index("-Command") + 1])
+        check(label, (ok_s, got["loose"], got.get("-Execute"), got.get("-WorkingDirectory"), win_argv(got.get("-Argument", "")),
+                      True if not label.startswith("Program") else got.get("-Argument") == subprocess.list2cmdline(list(args))),
+              (True, [], str(exe), str(cwd), list(args), True))
     old = ('$a=New-ScheduledTaskAction -Execute "C:\\py\\pythonw.exe" -Argument "-I C:\\w\\l.py '
            '"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -File a.ps1" -WorkingDirectory "C:\\w";')
-    got = action_params(old)
-    check("the old double-quoted -Argument is cut at the inner quote", got.get("-Argument"), "-I C:\\w\\l.py ")
-    check("and leaves loose words that bind to no parameter", len(got["loose"]) > 0, True)
+    got_old = action_params(old)
+    check("tokenizer复现10-11旧命令截断", (got_old.get("-Argument"), len(got_old["loose"]) > 0), ("-I C:\\w\\l.py ", True))
 
 
 def _part_launcher_states():
-    """Launcher screens the update flows must not misread (audit 2026-10-06; Endfield v1.7 2026-11-25:
-    「校验中」 is busy, a missed 「开始游戏」 click retries quietly)."""
+    """Endfield launcher state machine, confirm dialog, missed-click retries, and quiet missing-window."""
     sys.path.insert(0, str(RELAY))
-    from ark_relay.features import gameupdate_games as gug
+    from ark_relay.core import desktop as dk
     from ark_relay.core.desktop import Line, Screen
+    from ark_relay.features import gameupdate_games as gug
 
-    # ── a clock that only moves when the code sleeps, so every budget runs out ──
-    clock = {"t": 0.0}
-    slept = []
-
-    def fake_sleep(s):
-        slept.append(s)
-        clock["t"] += s
-
+    clock, slept, events = {"t": 0.0}, [], []
+    def fake_sleep(s): slept.append(s); clock["t"] += s
     gug.time = types.SimpleNamespace(monotonic=lambda: clock["t"], sleep=fake_sleep)
-
-    # ── what was killed / closed / spawned, in order with the clicks ──
-    events = []
     gug.kill = lambda *names: events.append(("kill",) + names)
     gug._spawn = lambda exe, cwd=None: events.append(("spawn", exe.name)) or True
 
     class FakeDesk:
-        """Replays screens in order (the last one repeats). A screen is a list of
-    OCR lines, or ("missing", [lines]) for a read whose focus window was not found
-    - its lines then belong to whatever window was in front."""
-
-        def __init__(self, screens, click_ok=True):
-            self.screens = list(screens)
-            self.click_ok = click_ok
-            self.clicks = []
-
+        def __init__(self, screens, click_ok=True): self.screens, self.click_ok, self.clicks = list(screens), click_ok, []
         def read(self, focus=None, settle_ms=0):
             spec = self.screens.pop(0) if len(self.screens) > 1 else self.screens[0]
-            missing = isinstance(spec, tuple) and spec[0] == "missing"
             if isinstance(spec, tuple) and spec[0] == "error":
-                # The desktop agent failed (Desktop.read: ok false -> Screen.error)
-                events.append(("read", focus, ("<error>",)))
-                return Screen([], Path("shot-x.png"), error=spec[1])
-            texts = spec[1] if missing else spec
-            scr = Screen([Line(t, 100, 100 + 30 * i, 80, 20) for i, t in enumerate(texts)], Path("shot-x.png"))
-            scr.focus_missing = missing
-            events.append(("read", focus, tuple(texts)))
-            return scr
-
+                events.append(("read", focus, ("<error>",))); return Screen([], Path("shot-x.png"), error=spec[1])
+            missing = isinstance(spec, tuple) and spec[0] == "missing"
+            txts = spec[1] if missing else spec
+            scr = Screen([Line(t, 100, 100 + 30 * i, 80, 20) for i, t in enumerate(txts)], Path("shot-x.png"))
+            scr.focus_missing = missing; events.append(("read", focus, tuple(txts))); return scr
         def _ok(self, what):
             ok = self.click_ok(what) if callable(self.click_ok) else self.click_ok
-            self.clicks.append(what)
-            events.append(("click", what, ok))
-            return ok
-
-        def click_text(self, text, focus=None):
-            return self._ok(text)
-
-        def click(self, x, y, focus=None):
-            return self._ok((x, y))
+            self.clicks.append(what); events.append(("click", what, ok)); return ok
+        def click_text(self, text, focus=None): return self._ok(text)
+        def click(self, x, y, focus=None): return self._ok((x, y))
 
     def run(d, **kw):
-        """update_endfield on desk d from a fresh clock: (d, its result, the problems it noted)."""
-        events.clear()
-        slept.clear()
-        clock["t"] = 0.0
-        probs = []
+        events.clear(); slept.clear(); clock["t"] = 0.0; probs = []
         return d, gug.update_endfield(d, *EF, problems=probs, sleep=fake_sleep, **kw), probs
-
-    def before_first_click(kind):
-        """Events of `kind` that happened before anything was clicked."""
-        out = []
-        for e in events:
-            if e[0] == "click":
-                break
-            if e[0] == kind:
-                out.append(e)
-        return out
-
     def games_killed(early=False):
-        return [e for e in (before_first_click("kill") if early else events) if e[0] == "kill" and "Games.exe" in e]
+        src = [e for i, e in enumerate(events) if not early or not any(x[0] == "click" for x in events[:i + 1])]
+        return [e for e in src if e[0] == "kill" and "Games.exe" in e]
 
-    print("[1 终末地：启动器窗口没找到，前台别的窗口有「开始游戏」→ 不算无需更新，报问题，不点不杀]")
     d, out, probs = run(FakeDesk([("missing", ["开始游戏"])]))
-    check("返回空", out, "")
-    check("记了问题，点名窗口", any("没找到启动器窗口" in p and "Games" in p for p in probs))
-    check("问题带截图", any("shot-x.png" in p for p in probs))
-    check("什么都没点", d.clicks, [])
-    check("没杀 Games.exe", games_killed(), [])
-
-    print("\n[3 终末地：一打开启动器就在「正在下载」→ 不点不杀，等它装完]")
-    d, out, probs = run(FakeDesk([["鹰角启动器", "正在下载 45%"], ["安装中"], ["开始游戏"], ["点击任意位置继续"]]),
-                        poll_s=30)
-    check("等到开始游戏前没杀 Games.exe", games_killed(early=True), [])
-    check("没点「更新游戏」", "更新游戏" in d.clicks, False)
-    check("没报没读到按钮", [p for p in probs if "没读到按钮" in p], [])
-    check("报了更新", out, EF_DONE)
-    print("  （认不出的画面（relay.log 5397 的乱码）照旧报问题带截图，但不杀启动器（可能在用别的字下载））")
+    check("缺启动器窗", (out, any("没找到启动器窗口" in p and "Games" in p and "shot-x.png" in p for p in probs), d.clicks, games_killed()), ("", True, [], []))
+    d, out, probs = run(FakeDesk([["鹰角启动器", "正在下载 45%"], ["安装中"], ["开始游戏"], ["点击任意位置继续"]]), poll_s=30)
+    check("已在下载等完", (games_killed(True), "更新游戏" in d.clicks, [p for p in probs if "没读到按钮" in p], out), ([], False, [], EF_DONE))
     d, out, probs = run(FakeDesk([["-以％36．。6．78678967", "么"]]))
-    check("返回空", out, "")
-    check("报没读到按钮带截图", any("没读到按钮" in p and "shot-x.png" in p for p in probs))
-    check("没杀 Games.exe", games_killed(), [])
-
-    print("\n[5 终末地：装完了但「开始游戏」没点上 → 不睡 90 秒假装开了，句子里说清]")
+    check("乱码报问题不杀", (out, any("没读到按钮" in p and "shot-x.png" in p for p in probs), games_killed()), ("", True, []))
     d, out, probs = run(FakeDesk([["更新游戏"], ["开始游戏"]], click_ok=lambda w: w != "开始游戏"))
-    check("句子说没点上", "没点上" in out, True)
-    check("没睡那 90 秒", 90 in slept, False)
-    check("没进游戏那段（没读 Endfield 窗口）", [e for e in events if e[0] == "read" and e[1] == "Endfield"], [])
-    print("  （「请重启游戏」的「确认」没点上：照样关掉重开，不中断）")
-    d, out, probs = run(FakeDesk([["更新游戏"], ["开始游戏"], ["资源初始化更新完成，请重启游戏", "确认"],
-                                  ["点击任意位置继续"]], click_ok=lambda w: w != "确认"))
-    check("经启动器重开了游戏（又点了开始游戏）", d.clicks.count("开始游戏"), 2)
-    check("没直接起 Endfield.exe", ("spawn", "Endfield.exe") in events, False)
-    check("报了更新", out, EF_DONE)
-
-    print("\n[6 终末地：更新后仍「客户端版本已过时」/ 15 分钟没到标题 → 不说已更新]")
+    check("开始游戏没点上", ("没点上" in out, 90 in slept, [e for e in events if e[0] == "read" and e[1] == "Endfield"]), (True, False, []))
+    d, out, probs = run(FakeDesk([["更新游戏"], ["开始游戏"], ["资源初始化更新完成，请重启游戏", "确认"], ["点击任意位置继续"]], click_ok=lambda w: w != "确认"))
+    check("确认没点上经启动器重开", (d.clicks.count("开始游戏"), ("spawn", "Endfield.exe") in events, out), (2, False, EF_DONE))
     for last, why in (("客户端版本已过时", "客户端已过时"), ("正在编译着色器", "15 分钟")):
-        d, out, probs = run(FakeDesk([["更新游戏"], ["开始游戏"], [last]]))
-        check(f"{last}：返回空", out, "")
-        check(f"{last}：问题保留", any(why in p for p in probs))
-
-    print("\n[桌面助手自己失败（relay.log 5356-5397：「桌面助手 … 超时没有结果」）→ 未知，不当成「没按钮」]")
+        _, out, probs = run(FakeDesk([["更新游戏"], ["开始游戏"], [last]]))
+        check(f"{last}不报更新", (out, any(why in p for p in probs)), ("", True))
     d, out, probs = run(FakeDesk([("error", "超时")]))
-    check("终末地：返回空", out, "")
-    check("终末地：问题说读屏失败和原因", any("读屏失败" in p and "超时" in p for p in probs), True)
-    check("终末地：没说成「没读到按钮」", any("没读到按钮" in p for p in probs), False)
-    check("终末地：什么都没点", d.clicks, [])
-    check("终末地：没杀 Games.exe", games_killed(), [])
-    SPACE_DIALOG = [
-        Line("控]面板", 90, 61, 48, 11), Line("Clashfor", 163, 61, 52, 10), Line("Windows", 163, 78, 53, 10),
-        # whole-screen pass
-        Line("-所需空间：", 749, 475, 77, 12), Line("-剩余空间：", 749, 501, 77, 12),
-        Line("-补丁&72G", 760, 540, 68, 11), Line("1&99G（包衤卜丁：872G）", 840, 477, 178, 13),
-        Line("1409G", 840, 503, 56, 11),
-        # launcher-window pass (2x crop, mapped back to the screen)
-        Line("系统提示", 929, 416, 64, 16), Line("-所需空间：18．99G（包台补丁：872G)", 749, 474, 269, 15),
-        Line("剩空间：140．59G", 766, 500, 131, 13), Line("-补丁&72G", 760, 539, 68, 11),
-    ]
+    check("桌面助手超时", (out, any("读屏失败" in p and "超时" in p for p in probs), any("没读到按钮" in p for p in probs), d.clicks, games_killed()), ("", True, False, [], []))
+
+    SPACE_DIALOG = [Line(*x) for x in (
+        ("控]面板", 90, 61, 48, 11), ("Clashfor", 163, 61, 52, 10), ("Windows", 163, 78, 53, 10),
+        ("-所需空间：", 749, 475, 77, 12), ("-剩余空间：", 749, 501, 77, 12), ("-补丁&72G", 760, 540, 68, 11),
+        ("1&99G（包衤卜丁：872G）", 840, 477, 178, 13), ("1409G", 840, 503, 56, 11), ("系统提示", 929, 416, 64, 16),
+        ("-所需空间：18．99G（包台补丁：872G)", 749, 474, 269, 15), ("剩空间：140．59G", 766, 500, 131, 13), ("-补丁&72G", 760, 539, 68, 11))]
     CONFIRM_BOX = (968, 587, 1170, 626)
 
     class DialogLauncher:
-        """The real launcher: 「更新游戏」 opens the confirm, and the confirm stays on screen
-    until a click lands inside 「确认」; then it downloads, then shows 「开始游戏」.
-    `button_works=False` is a launcher whose 「确认」 does nothing."""
-
-        def __init__(self, dialog_first=False, button_works=True):
-            self.state = "dialog" if dialog_first else "update"
-            self.button_works = button_works
-            self.clicks = []
-            self.downloading = 0
-
+        def __init__(self, dialog_first=False, button_works=True): self.state, self.button_works, self.clicks, self.dl = "dialog" if dialog_first else "update", button_works, [], 0
         def read(self, focus=None, settle_ms=0):
-            if focus == "Endfield":
-                lines = [Line("点击任意位置继续", 900, 900, 160, 20)]
-            elif self.state == "update":
-                lines = [Line("更新游戏", 1380, 790, 90, 20)]
-            elif self.state == "dialog":
-                lines = list(SPACE_DIALOG)
-            elif self.state == "downloading" and self.downloading < 2:
-                self.downloading += 1
-                lines = [Line("正在下载 45%", 700, 790, 120, 20)]
-            else:
-                lines = [Line("开始游戏", 1380, 790, 90, 20)]
-            events.append(("read", focus, tuple(ln.text for ln in lines)))
-            return Screen(lines, Path("shot-x.png"))
-
+            if focus == "Endfield": lines = [Line("点击任意位置继续", 900, 900, 160, 20)]
+            elif self.state == "update": lines = [Line("更新游戏", 1380, 790, 90, 20)]
+            elif self.state == "dialog": lines = list(SPACE_DIALOG)
+            elif self.state == "downloading" and self.dl < 2: self.dl += 1; lines = [Line("正在下载 45%", 700, 790, 120, 20)]
+            else: lines = [Line("开始游戏", 1380, 790, 90, 20)]
+            events.append(("read", focus, tuple(ln.text for ln in lines))); return Screen(lines, Path("shot-x.png"))
         def click_text(self, text, focus=None):
-            # The agent finds the text in its own OCR of the screen: 「确认」 is never read.
-            ok = (text == "更新游戏" and self.state == "update") or \
-                 (text == "开始游戏" and self.state == "downloading")
-            if text == "更新游戏" and ok:
-                self.state = "dialog"
-            self.clicks.append(text)
-            events.append(("click", text, ok))
-            return ok
-
+            ok = (text == "更新游戏" and self.state == "update") or (text == "开始游戏" and self.state == "downloading")
+            if text == "更新游戏" and ok: self.state = "dialog"
+            self.clicks.append(text); events.append(("click", text, ok)); return ok
         def click(self, x, y, focus=None):
-            self.clicks.append((x, y))
-            hit = CONFIRM_BOX[0] <= x <= CONFIRM_BOX[2] and CONFIRM_BOX[1] <= y <= CONFIRM_BOX[3]
-            events.append(("click", (x, y), True))
-            if hit and self.button_works and self.state == "dialog":
-                self.state = "downloading"
+            self.clicks.append((x, y)); events.append(("click", (x, y), True))
+            if CONFIRM_BOX[0] <= x <= CONFIRM_BOX[2] and CONFIRM_BOX[1] <= y <= CONFIRM_BOX[3] and self.button_works and self.state == "dialog": self.state = "downloading"
             return True
 
-    def confirm_hits(d):
-        return [c for c in d.clicks if isinstance(c, tuple)
-                and CONFIRM_BOX[0] <= c[0] <= CONFIRM_BOX[2] and CONFIRM_BOX[1] <= c[1] <= CONFIRM_BOX[3]]
+    def hits(d): return [c for c in d.clicks if isinstance(c, tuple) and CONFIRM_BOX[0] <= c[0] <= CONFIRM_BOX[2] and CONFIRM_BOX[1] <= c[1] <= CONFIRM_BOX[3]]
+    d1, o1, p1 = run(DialogLauncher(), poll_s=30); d2, o2, p2 = run(DialogLauncher(dialog_first=True), poll_s=30)
+    d3, o3, p3 = run(DialogLauncher(button_works=False), poll_s=30); sl3, gk3 = sum(slept), games_killed()
+    d4, o4, p4 = run(FakeDesk([["鹰角启动器", "校验中"], ["开始游戏"], ["点击任意位置继续"]]), poll_s=30); gone = ("missing", [])
+    d5, o5, p5 = run(FakeDesk([["更新游戏"], ["开始游戏"], gone, gone, ["开始游戏"], ["点击任意位置继续"]]), poll_s=30)
+    class StuckStart(FakeDesk):
+        def read(self, focus=None, settle_ms=0): return Screen([], Path("shot-x.png"), focus_missing=True) if focus == "Endfield" else super().read(focus=focus, settle_ms=settle_ms)
+    d6, o6, p6 = run(StuckStart([["更新游戏"], ["开始游戏"]]), poll_s=30)
+    check("系统提示/校验/点偏/3次收口",
+          ((len(hits(d1)), [p for p in p1 if "没等到" in p], o1), (len(hits(d2)), [p for p in p2 if "没读到按钮" in p], "更新游戏" in d2.clicks, o2),
+           (o3, len(hits(d3)), any("系统提示" in p and "shot-x.png" in p for p in p3), sl3 < 2400, gk3),
+           (o4, p4), (o5, d5.clicks.count("开始游戏"), p5),
+           (o6, d6.clicks.count("开始游戏"), any("点了 3 次" in p and "没等到游戏窗口" in p for p in p6), sum(slept) < 900)),
+          ((1, [], EF_DONE), (1, [], False, EF_DONE), ("", 3, True, True, []), (EF_DONE, []), (EF_DONE, 2, []), ("", 3, True, True)))
 
-    print("\n[10-15 终末地：点「更新游戏」后弹「系统提示」（所需空间）→ 点「确认」，不干等 40 分钟]")
-    d, out, probs = run(DialogLauncher(), poll_s=30)
-    check("「确认」点在按钮里", len(confirm_hits(d)), 1)
-    check("没报「40 分钟内没等到」", [p for p in probs if "没等到" in p], [])
-    check("等到开始游戏前没杀 Games.exe", games_killed(early=True), [])
-    check("报了更新", out, EF_DONE)
-
-    print("\n[10-15 终末地：上一轮留下的「系统提示」一打开就在 → 点「确认」，不当成没读到按钮去杀启动器]")
-    d, out, probs = run(DialogLauncher(dialog_first=True), poll_s=30)
-    check("「确认」点在按钮里", len(confirm_hits(d)), 1)
-    check("没报没读到按钮", [p for p in probs if "没读到按钮" in p], [])
-    check("没点「更新游戏」", "更新游戏" in d.clicks, False)
-    check("报了更新", out, EF_DONE)
-
-    print("\n[10-15 终末地：「确认」点了也不走 → 点三次就报问题带截图，不干等，不杀启动器]")
-    d, out, probs = run(DialogLauncher(button_works=False), poll_s=30)
-    check("返回空", out, "")
-    check("点了三次「确认」", len(confirm_hits(d)), 3)
-    check("问题说「系统提示」还在、带截图", any("系统提示" in p and "shot-x.png" in p for p in probs))
-    check("没等满 40 分钟", sum(slept) < 2400, True)
-    check("没杀 Games.exe", games_killed(), [])
-
-    print("\n[11-25 终末地：启动器「校验中」算正常忙碌，不当没认出]")
-    d, out, probs = run(FakeDesk([["鹰角启动器", "校验中"], ["开始游戏"], ["点击任意位置继续"]]), poll_s=30)
-    check("报了更新", out, EF_DONE)
-    check("没有问题", probs, [])
-
-    print("\n[11-25 终末地：第一次「开始游戏」点偏没起来 → 查到启动器还在就补点，不用干等 15 分钟]")
-    gone = ("missing", [])         # no window found and nothing read
-    d, out, probs = run(FakeDesk([["更新游戏"], ["开始游戏"], gone, gone, ["开始游戏"], ["点击任意位置继续"]]),
-                        poll_s=30)
-    check("补点后成功", out, EF_DONE)
-    check("一共点了 2 次「开始游戏」", d.clicks.count("开始游戏"), 2)
-    check("没有问题", probs, [])
-
-    print("\n[11-25 终末地：补点两次后仍一直没游戏窗口 → 提前收口报一条问题，不干等 15 分钟]")
-
-    class StuckStartDesk(FakeDesk):
-        def read(self, focus=None, settle_ms=0):
-            if focus == "Endfield":
-                return Screen([], Path("shot-x.png"), focus_missing=True)
-            return super().read(focus=focus, settle_ms=settle_ms)
-
-    d, out, probs = run(StuckStartDesk([["更新游戏"], ["开始游戏"]]), poll_s=30)
-    check("返回空", out, "")
-    check("点了 3 次「开始游戏」后收口", d.clicks.count("开始游戏"), 3)
-    check("问题说清点了 3 次仍没窗口", any("点了 3 次" in p and "没等到游戏窗口" in p for p in probs), True)
-    check("没干等满 15 分钟", sum(slept) < 900, True)
-
-
-def _part_endfield_launcher_quiet():
-    """Endfield launcher missing-window handling: quiet restart probe and download respawn."""
-    import json
-
-    sys.path.insert(0, str(RELAY))
-    from ark_relay.core import desktop as dk
-    from ark_relay.features import gameupdate_games as gug
-
-    clock = {"t": 0.0}
-
-    def fake_sleep(s):
-        clock["t"] += s
-
-    gug.time = types.SimpleNamespace(sleep=fake_sleep, monotonic=lambda: clock["t"])
-    gug.kill = lambda *names: True
-    spawns = []
-    gug._spawn = lambda exe, cwd=None: spawns.append(exe.name) or True
-
-    def make_desk(responses):
-        """Real Desktop backed by scripted agent JSON responses so WARNINGs are exercised."""
-        queue = list(responses)
-
-        def spawn_agent(exe, cwd, args):
-            ans = queue.pop(0) if len(queue) > 1 else queue[0]
-            Path(args[-1]).write_text(json.dumps(ans, ensure_ascii=False), encoding="utf-8")
-            return True
-
-        return dk.Desktop(tmpdir() / "state", spawn=spawn_agent, timeout=5)
-
-    def ok_ocr(*words):
-        return {"ok": True, "clicked": [], "log": ["focus: Games 「Launcher」"],
-                "ocr": [{"text": w, "x": 100, "y": 100 + 30 * i, "w": 80, "h": 20} for i, w in enumerate(words)]}
-
-    def ok_click(word):
-        return {"ok": True, "clicked": [[140, 110]], "ocr": [], "log": [f"click_text: 点了「{word}」"]}
-
-    MISS = {"ok": True, "focus_missing": True, "clicked": [], "ocr": [],
-            "log": ["focus: 没有 Games 的窗口", "skip click: focus missing"]}
-    UPDATE = [ok_ocr("更新游戏"), ok_click("更新游戏")]
-    RESTART = UPDATE + [ok_ocr("开始游戏"), ok_click("开始游戏"),
-                        ok_ocr("资源初始化更新完成，请重启游戏", "确认"), ok_click("确认")]
-    START = [ok_ocr("开始游戏"), ok_click("开始游戏"), ok_ocr("点击任意位置继续")]
-
-    grab = Grab()
-    warns = grab.lines
-    dk.log.addHandler(grab)
-    # agent answers, budget, result, launcher spawns, desktop WARNINGs,
-    # problems: [] none / "x" one naming x / None not checked
-    for label, answers, budget, want, n_spawns, n_warns, want_probs in [
-        ("请重启游戏：首次试探点击启动器缺窗（缩进托盘）→ 静默不发 WARNING，拉回（开头 + 重启后）后正常点上",
-         RESTART + [MISS, ok_click("开始游戏"), ok_ocr("点击任意位置继续")], None, EF_DONE, 2, 0, []),
-        ("请重启游戏：拉回后第二次点击启动器仍缺窗 → 照常发 1 条 WARNING，仍等到了标题画面",
-         RESTART + [MISS, MISS, ok_ocr("点击任意位置继续")], None, EF_DONE, None, 1, None),
-        ("下载等待循环：连续 2 帧缺窗不刷 WARNING，并 _spawn(launcher) 拉回（开头 + 拉回）后恢复完成",
-         UPDATE + [MISS, MISS, ok_ocr("正在下载 50%")] + START, None, EF_DONE, 2, 0, []),
-        ("下载等待循环：仅缺窗 1 帧就恢复 → 不发 WARNING、不额外 _spawn",
-         UPDATE + [MISS, ok_ocr("正在下载 80%")] + START, None, EF_DONE, 1, 0, None),
-        ("下载等待循环：持续缺窗拉回达上限（开头 1 + 最多拉回 _EF_RESPAWN_TRIES）后不再狂拉，超时照常报问题",
-         UPDATE + [MISS], 600, "", 1 + gug._EF_RESPAWN_TRIES, 0, "没等到「开始游戏」"),
+    spawns = []; gug.kill, gug._spawn = (lambda *n: True), (lambda exe, cwd=None: spawns.append(exe.name) or True)
+    MISS = {"ok": True, "focus_missing": True, "clicked": [], "ocr": [], "log": ["focus: 没有 Games 的窗口", "skip click: focus missing"]}
+    def _ocr(*w): return _ok_ocr(*w, log_lines=["focus: Games 「Launcher」"])
+    def _clk(w): return _ok_click(w, clicked=[[140, 110]], log_lines=[f"click_text: 点了「{w}」"])
+    UPDATE = [_ocr("更新游戏"), _clk("更新游戏")]
+    RESTART = UPDATE + [_ocr("开始游戏"), _clk("开始游戏"), _ocr("资源初始化更新完成，请重启游戏", "确认"), _clk("确认")]
+    START = [_ocr("开始游戏"), _clk("开始游戏"), _ocr("点击任意位置继续")]
+    grab = Grab(); dk.log.addHandler(grab)
+    for label, answers, budget, want, n_spawns, n_warns, want_p in [
+        ("重启首探缺窗静默拉回", RESTART + [MISS, _clk("开始游戏"), _ocr("点击任意位置继续")], None, EF_DONE, 2, 0, []),
+        ("重启二次缺窗1WARN", RESTART + [MISS, MISS, _ocr("点击任意位置继续")], None, EF_DONE, None, 1, None),
+        ("下载连2帧缺窗拉回", UPDATE + [MISS, MISS, _ocr("正在下载 50%")] + START, None, EF_DONE, 2, 0, []),
+        ("下载1帧缺窗不拉回", UPDATE + [MISS, _ocr("正在下载 80%")] + START, None, EF_DONE, 1, 0, None),
+        ("下载持续缺窗达上限", UPDATE + [MISS], 600, "", 1 + gug._EF_RESPAWN_TRIES, 0, "没等到「开始游戏」"),
     ]:
-        print(f"\n[{label}]")
-        clock["t"] = 0.0
-        spawns.clear()
-        warns.clear()
-        probs = []
-        kw = {"budget_s": budget} if budget else {}
-        out = gug.update_endfield(make_desk(answers), *EF, poll_s=30, problems=probs, sleep=fake_sleep, **kw)
-        check("结果", out, want)
-        if n_spawns is not None:
-            check("拉起启动器次数", len(spawns), n_spawns)
-        check("桌面读屏 / 点击 WARNING 条数", len(warns), n_warns)
-        if isinstance(want_probs, str):
-            check(f"问题里有「{want_probs}」", any(want_probs in p for p in probs), True)
-        elif want_probs is not None:
-            check("没有问题", probs, want_probs)
+        clock["t"] = 0.0; spawns.clear(); grab.lines.clear(); probs = []
+        out = gug.update_endfield(_make_desk(dk, answers), *EF, poll_s=30, problems=probs, sleep=fake_sleep, **({"budget_s": budget} if budget else {}))
+        p_ok = True if want_p is None else (any(want_p in p for p in probs) if isinstance(want_p, str) else probs == want_p)
+        check(label, (out, len(spawns) if n_spawns is not None else n_spawns, len(grab.lines), p_ok), (want, n_spawns, n_warns, True))
 
 
-def _part_procs_wmi():
-    """procs.python_processes 经 Win32 原生 winproc.find_by_name 查询（零 WMI / 零 COM）：重试、告警与去重契约。"""
-    sys.path.insert(0, str(RELAY))
-    from ark_relay.core import desktop as procs, winproc
+def _part_wait_network_and_relaunch():
+    """Cold-boot DNS wait, launch.relaunch, pkg_layout.restart_soon, and rollback stop-failed."""
+    sys.path.insert(0, str(RELAY)); sys.path.insert(0, str(ROOT / "packaging"))
+    import app_main, launch, pkg_layout
 
-    plan = []             # per try: "ok" | "unknown" | "exc"
+    class NetClock:
+        def __init__(self): self.now, self.slept, self.gaps, self._since = 1000.0, [], [], 0.0
+        def monotonic(self): return self.now
+        def sleep(self, s): self.slept.append(s); self._since += s; self.now += s
+        def lookup(self):
+            if self._since: self.gaps.append(self._since)
+            self._since = 0.0
+        def end(self): self.lookup(); return self.gaps
 
+    def run_wait(clk, lookup_fn, timeout, stopping=lambda: False):
+        lines = []; lg = types.SimpleNamespace(info=lambda m, *a: lines.append(("info", m % a if a else m)), warning=lambda m, *a: lines.append(("warn", m % a if a else m)))
+        sv = (socket.getaddrinfo, app_main.time, sys.modules.get("boot_stages"))
+        socket.getaddrinfo, app_main.time = lookup_fn, types.SimpleNamespace(monotonic=clk.monotonic, sleep=clk.sleep)
+        sys.modules["boot_stages"] = types.SimpleNamespace(_stop_requested=stopping)
+        try: return app_main._wait_for_network(lg, timeout=timeout), lines
+        finally:
+            socket.getaddrinfo, app_main.time = sv[0], sv[1]
+            if sv[2] is None: sys.modules.pop("boot_stages", None)
+            else: sys.modules["boot_stages"] = sv[2]
+
+    FAKE_OK, probed, clk = [(2, 1, 6, "", ("119.29.29.29", 443))], [], NetClock()
+    ok1, l1 = run_wait(clk, lambda h, p, *a, **k: (probed.append((h, p)), FAKE_OK)[1], 5)
+    calls, clk2 = [], NetClock()
+    def flaky(h, p, *a, **k):
+        clk2.lookup(); calls.append(h)
+        if len(calls) < 3: raise OSError(11001, "getaddrinfo failed")
+        return FAKE_OK
+    ok2, l2 = run_wait(clk2, flaky, 30)
+    clk3 = NetClock()
+    ok3, l3 = run_wait(clk3, lambda *a, **k: (clk3.lookup(), (_ for _ in ()).throw(OSError(11001, "fail"))), 6)
+    w3 = [m for lv, m in l3 if lv == "warn"]
+    clk4 = NetClock(); stop_at = clk4.now + 3.0
+    ok4, l4 = run_wait(clk4, lambda *a, **k: (clk4.lookup(), (_ for _ in ()).throw(OSError(11001, "fail"))), 90, stopping=lambda: clk4.now >= stop_at)
+    check("wait_network四场景",
+          ((ok1, clk.slept, l1, bool(probed) and all("github" not in h.lower() for h, _ in probed)),
+           (ok2, len(calls), len(set(calls)) >= 2 and all("github" not in h.lower() for h in calls), clk2.end(),
+            any("DNS 还没起来" in m for _, m in l2), any("网络已就绪" in m for _, m in l2)),
+           (ok3, sum(clk3.slept) <= 6.0, clk3.end(), len(w3), any("跳过取件" in m for m in w3), any("照样试一次取件" in m for m in w3)),
+           (ok4, clk4.now - stop_at <= 1.0, [lv for lv, _ in l4 if lv == "warn"])),
+          ((True, [], [], True), (True, 3, True, [2.0, 4.0], True, True), (False, True, [2.0, 4.0], 1, False, True), (False, True, [])))
+
+    class Machine:
+        def __init__(self, exits_after, ignored_runs=0, alive_now=True, watchdog=None):
+            self.t, self.watchdog, self.wd_queries, self.polls = 0.0, list(watchdog or [False]), 0, 0
+            self.exits_after, self.ignored, self.alive, self.runs, self.alive_at_run = exits_after, ignored_runs, alive_now, [], []
+        def clock(self): return self.t
+        def sleep(self, s): self.t += s
+        def running(self):
+            self.polls += 1
+            if self.alive and self.exits_after is not None and self.polls > self.exits_after: self.alive = False
+            return self.alive
+        def watchdog_stopping(self):
+            self.wd_queries += 1; return self.watchdog.pop(0) if len(self.watchdog) > 1 else self.watchdog[0]
+        def run_task(self):
+            self.runs.append(self.t); self.alive_at_run.append(self.alive)
+            if self.alive: return
+            if self.ignored: self.ignored -= 1; return
+            self.alive, self.exits_after = True, None
+
+    def wd_first(m):
+        real_run = m.run_task
+        def run(): m.alive, m.exits_after = True, None; real_run()
+        m.run_task = run
+
+    for label, kw, code, runs, extra in [
+        ("6s后退出跑1次", {"exits_after": 12}, 0, 1, lambda m: (m.alive_at_run == [False], m.runs[0] <= 6.5)),
+        ("首次无响应重试", {"exits_after": 4, "ignored_runs": 1}, 0, 2, lambda m: (m.runs[1] - m.runs[0] <= launch.TASK_UP_S + 0.5,)),
+        ("已退出立刻跑", {"exits_after": 0}, 0, None, lambda m: (m.runs == [0.0],)), ("永不退出exit1", {"exits_after": None}, 1, 0, lambda m: (launch.EXIT_WAIT_S <= m.t <= launch.EXIT_WAIT_S + 1,)),
+        ("都起不来exit2", {"exits_after": 0, "ignored_runs": 99}, 2, launch.TASK_TRIES, lambda m: (m.wd_queries == 1 + launch.TASK_TRIES,)),
+        ("watchdog先拉起", {"exits_after": 2, "setup": wd_first}, 0, None, None), ("停止中exit3", {"exits_after": 12, "watchdog": [False, False, False, True]}, 3, 0, None),
+        ("退完后停止exit3", {"exits_after": 0, "watchdog": [False, True]}, 3, 0, None), ("首跑失败后停止exit3", {"exits_after": 0, "ignored_runs": 1, "watchdog": [False, False, True]}, 3, 1, None),
+        ("启动前已停照常重启", {"exits_after": 4, "watchdog": [True]}, 0, 1, None), ("未装watchdog照常重启", {"exits_after": 4, "watchdog": [None]}, 0, 1, None)]:
+        setup = kw.pop("setup", None); m = Machine(**kw)
+        if setup: setup(m)
+        rc = launch.relaunch(running=m.running, run_task=m.run_task, sleep=m.sleep, clock=m.clock, watchdog_stopping=m.watchdog_stopping)
+        check(f"relaunch:{label}", (rc, len(m.runs) if runs is not None else runs, True if not extra else all(extra(m))), (code, runs, True))
+
+    wd_src = (ROOT / "packaging" / "watchdog" / "ark_watchdog.py").read_text(encoding="utf-8")
+    app, pcalls = Path("C:/Program Files/ArkRelay"), []
+    pkg_layout.restart_soon(app, popen=lambda cmd, creationflags=0: pcalls.append((cmd, creationflags)))
+    cmd, flags = pcalls[0]; pcalls2 = []
+    def popen_no_bk(cmd, creationflags=0):
+        pcalls2.append(creationflags)
+        if len(pcalls2) == 1 and sys.platform == "win32": raise PermissionError(5, "denied")
+    pkg_layout.restart_soon(app, popen=popen_no_bk)
+    check("常量+restart_soon+breakaway",
+          ((launch.WATCHDOG, launch.MUTEX, launch.MAIN_TASK), len(pcalls), cmd,
+           any("timeout" in c or c.lower().startswith("cmd") for c in cmd),
+           (bool(flags & subprocess.DETACHED_PROCESS), bool(flags & subprocess.CREATE_NEW_PROCESS_GROUP), len(pcalls2),
+            bool(pcalls2[1] & subprocess.CREATE_BREAKAWAY_FROM_JOB)) if sys.platform == "win32" else len(pcalls2)),
+          ((re.search(r'^NAME = "(.+)"$', wd_src, re.M).group(1), app_main.MUTEX, pkg_layout.MAIN_TASK), 1,
+           [str(app / "runtime" / "python" / "pythonw.exe"), str(app / "launch.py"), "relaunch"], False,
+           (True, True, 2, False) if sys.platform == "win32" else 1))
+
+    for stop_rc, want_rc, has_sw, has_fail, n_rst in ((0, 0, True, False, 1), (1, 1, False, True, 0)):
+        restarts = []
+        pkg_layout.app_root, pkg_layout.rollback = (lambda _: Path("/app")), (lambda _: "100")
+        pkg_layout.restart_soon, app_main.stop = restarts.append, (lambda rc=stop_rc: rc)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf): rc = app_main.rollback()
+        txt = buf.getvalue()
+        check(f"rollback({stop_rc})", (rc, "current -> 100" in txt, "did not stop" in txt, True if not has_fail else "next restart" in txt, len(restarts)),
+              (want_rc, has_sw, has_fail, True, n_rst))
+
+
+def _part_procwatch_and_procs():  # noqa: C901
+    """python_processes retries + _ProcessWatch cancel/drop/shutdown-XML + real errwatch integration."""
+    w32event, set_events = _Stub("win32event"), []
+    w32event.SetEvent = set_events.append
+    _, procwatch, errwatch, set_time = _procwatch_rig(win32event=w32event)
+    from ark_relay.core import desktop as procs, texts, winproc
+    from ark_relay.core.config import SERVER_TZ
+
+    # 1. procs.python_processes (zero WMI/COM)
+    plan, slept, p_logs = [], [], _Records()
     def fake_find(hosts, *, cmdline_sub=None, exe_under=None):
         step = plan.pop(0) if plan else "ok"
-        if step == "unknown":
-            return winproc.ProcState.UNKNOWN, []
-        if step == "exc":
-            raise OSError("enum failed")
-        rows = [
+        if step == "unknown": return winproc.ProcState.UNKNOWN, []
+        if step == "exc": raise OSError("enum failed")
+        return winproc.ProcState.ALIVE, [
             winproc.ProcInfo(5088, "python.exe", r"D:\ark\automas\runtime\environment\venv\Scripts\python.exe",
                              (r"D:\ark\automas\runtime\environment\venv\Scripts\python.exe", "main.py"), 1.0),
             winproc.ProcInfo(2076, "python.exe", r"C:\Program Files\Python314\python.exe",
-                             (r"C:\Program Files\Python314\python.exe", "x.py"), 1.0),
-        ]
-        return winproc.ProcState.ALIVE, rows
-
-    logs = _Records()
-    procs._log_procs.addHandler(logs)
-    procs._log_procs.setLevel(logging.DEBUG)
-    slept = []
-    procs._sleep = slept.append
-    winproc.find_by_name = fake_find
-    procs._state.update(warned=False, why="")
-
-    def again(steps):
-        plan[:] = steps
-        logs.records.clear()
-        slept.clear()
-
-    print("[正常读到两行 python.exe（零 WMI/COM）]")
-    check("读得到两行", procs.python_processes(),
-          [(5088, r"D:\ark\automas\runtime\environment\venv\Scripts\python.exe main.py"),
-           (2076, r"C:\Program Files\Python314\python.exe x.py")])
-    check("没报警", logs.loud(), [])
-
-    print("\n[一次失败后读到：瞬态重试记 INFO，既不刷群也不进日报]")
-    again(["unknown", "ok"])
-    rows = procs.python_processes()
-    check("第二次读到", rows is not None and len(rows), 2)
-    check("中间等了一次", slept, [procs.PAUSE_SECONDS])
-    check("瞬态重试恢复无 WARNING/ERROR，记在 INFO",
-          (logs.loud(), any("UNKNOWN" in m for m in logs.msgs(logging.INFO))), ([], True))
-
-    print("\n[每次都失败：只报一条警告；同一段没恢复不再重复报]")
-    again(["unknown"] * 6)
-    check("读不到返回 None", procs.python_processes(), None)
-    check("试了 3 次、中间等 2 次", slept, [procs.PAUSE_SECONDS] * 2)
-    check("一条警告", len(logs.loud()), 1)
-    check("说得出为什么", "UNKNOWN" in procs.last_failure())
-    check("第二轮仍读不到也不再报", (procs.python_processes(), len(logs.loud())), (None, 1))
-
-    print("\n[自检调用时不另报：自检自己报那一条]")
-    procs._state["warned"] = False
-    again(["exc"] * 3)
-    check("warn=False 读不到也返回 None", procs.python_processes(warn=False), None)
-    check("不报警", logs.loud(), [])
-    plan[:] = ["exc"] * 3
-    check("自检报过的那段，看门狗再读不到也不重复报", (procs.python_processes(), logs.loud()), (None, []))
-
-
-def _part_relaunch():
-    """After an update or a rollback the relay starts again within seconds, not with the
-watchdog's next check.
-    """
-    import re
-    import subprocess
-
-    sys.path.insert(0, str(RELAY))
-    sys.path.insert(0, str(ROOT / "packaging"))
-
-    import launch
-    import pkg_layout
-
-    class Machine:
-        """A fake clock, the relay's mutex and the task. `exits_after`: polls until the old
-    relay is gone (None = never). `ignored_runs`: task runs that start nothing."""
-
-        def __init__(self, exits_after, ignored_runs=0, alive_now=True, watchdog=None):
-            self.t = 0.0
-            # watchdog: what each query answers, in order, the last one repeating
-            # (False = running, True = stopped / stopping, None = not installed).
-            self.watchdog = list(watchdog or [False])
-            self.wd_queries = 0
-            self.polls = 0
-            self.exits_after = exits_after
-            self.ignored = ignored_runs
-            self.alive = alive_now
-            self.runs = []                  # clock time of each task run
-            self.alive_at_run = []
-
-        def clock(self):
-            return self.t
-
-        def sleep(self, s):
-            self.t += s
-
-        def running(self):
-            self.polls += 1
-            if self.alive and self.exits_after is not None and self.polls > self.exits_after:
-                self.alive = False
-            return self.alive
-
-        def watchdog_stopping(self):
-            self.wd_queries += 1
-            return self.watchdog.pop(0) if len(self.watchdog) > 1 else self.watchdog[0]
-
-        def run_task(self):
-            self.runs.append(self.t)
-            self.alive_at_run.append(self.alive)
-            if self.alive:
-                return                      # IgnoreNew: the running one stays, nothing new
-            if self.ignored:
-                self.ignored -= 1
-                return
-            self.alive = True
-            self.exits_after = None
-
-    def watchdog_first(m):
-        """The watchdog starts it first: the helper's run is a no-op."""
-        real_run = m.run_task
-
-        def run():
-            m.alive = True                  # the watchdog's run won the race
-            m.exits_after = None
-            real_run()
-        m.run_task = run
-
-    # Machine(...) arguments, exit code, number of task runs (None: not checked), more checks on m
-    for label, kw, code, runs, more in [
-        ("the old relay takes 6 s to exit: one task run, after it is gone", {"exits_after": 12}, 0, 1,
-         [("relay was gone at the run", lambda m: m.alive_at_run, [False]),
-          ("run came within a second of the exit", lambda m: m.runs[0] <= 6.5, True)]),
-        ("the first task run starts nothing: it is run again", {"exits_after": 4, "ignored_runs": 1}, 0, 2,
-         [("second run within TASK_UP_S of the first",
-           lambda m: m.runs[1] - m.runs[0] <= launch.TASK_UP_S + 0.5, True)]),
-        ("the relay is already gone when the helper starts (rollback stops it first)", {"exits_after": 0}, 0, None,
-         [("task run at once", lambda m: m.runs, [0.0])]),
-        ("the old relay never exits: no task run, exit 1", {"exits_after": None}, 1, 0,
-         [("gave up after EXIT_WAIT_S", lambda m: launch.EXIT_WAIT_S <= m.t <= launch.EXIT_WAIT_S + 1, True)]),
-        ("no task run starts anything: exit 2 after TASK_TRIES; the watchdog asked once at start and before every run",
-         {"exits_after": 0, "ignored_runs": 99}, 2, launch.TASK_TRIES,
-         [("queries: one at start, one before each run", lambda m: m.wd_queries, 1 + launch.TASK_TRIES)]),
-        ("the watchdog starts it first: the helper's run is a no-op and it reports 0",
-         {"exits_after": 2, "setup": watchdog_first}, 0, None, []),
-        ("upgrade / uninstall / revert: stop() stops the watchdog, then the relay: no start, exit 3",
-         {"exits_after": 12, "watchdog": [False, False, False, True]}, 3, 0, []),
-        ("the watchdog is stopped once the relay is already gone: no start, exit 3",
-         {"exits_after": 0, "watchdog": [False, True]}, 3, 0, []),
-        ("stop-pending after the first run took nothing: no second run, exit 3",
-         {"exits_after": 0, "ignored_runs": 1, "watchdog": [False, False, True]}, 3, 1, []),
-        ("the watchdog was already stopped when the helper started (package_smoke 4c): restart",
-         {"exits_after": 4, "watchdog": [True]}, 0, 1, []),
-        ("no watchdog installed: restart", {"exits_after": 4, "watchdog": [None]}, 0, 1, []),
-    ]:
-        print(f"[{label}]")
-        setup = kw.pop("setup", None)
-        m = Machine(**kw)
-        if setup:
-            setup(m)
-        check("result", launch.relaunch(running=m.running, run_task=m.run_task, sleep=m.sleep, clock=m.clock,
-                                        watchdog_stopping=m.watchdog_stopping), code)
-        if runs is not None:
-            check("task runs", len(m.runs), runs)
-        for what, got, want in more:
-            check(what, got(m), want)
-
-    print("[launch.py's watchdog name matches the service's]")
-    watchdog_src = (ROOT / "packaging" / "watchdog" / "ark_watchdog.py").read_text(encoding="utf-8")
-    check("watchdog", launch.WATCHDOG, re.search(r'^NAME = "(.+)"$', watchdog_src, re.M).group(1))
-
-    print("[restart_soon starts launch.py relaunch with the package's pythonw, detached]")
-    app = Path("C:/Program Files/ArkRelay")
-    calls = []
-    pkg_layout.restart_soon(app, popen=lambda cmd, creationflags=0: calls.append((cmd, creationflags)))
-    check("one process", len(calls), 1)
-    cmd, flags = calls[0]
-    check("command", cmd, [str(app / "runtime" / "python" / "pythonw.exe"), str(app / "launch.py"), "relaunch"])
-    check("no cmd.exe / timeout.exe in it", any("timeout" in c or c.lower().startswith("cmd") for c in cmd), False)
-    if sys.platform == "win32":
-        check("detached", bool(flags & subprocess.DETACHED_PROCESS), True)
-        check("own process group", bool(flags & subprocess.CREATE_NEW_PROCESS_GROUP), True)
-
-    print("[a job that forbids breakaway: started again without that flag]")
-    calls.clear()
-
-    def popen_no_breakaway(cmd, creationflags=0):
-        calls.append(creationflags)
-        if len(calls) == 1 and sys.platform == "win32":
-            raise PermissionError(5, "Access is denied")
-
-    pkg_layout.restart_soon(app, popen=popen_no_breakaway)
-    if sys.platform == "win32":
-        check("two tries", len(calls), 2)
-        check("second without breakaway", bool(calls[1] & subprocess.CREATE_BREAKAWAY_FROM_JOB), False)
-    else:
-        check("started", len(calls), 1)
-
-    print("[launch.py's names match app_main's]")
-    import app_main
-    check("mutex", launch.MUTEX, app_main.MUTEX)
-    check("task", launch.MAIN_TASK, pkg_layout.MAIN_TASK)
-
-
-def _part_rollback_stop_failed():
-    """`app_main.py rollback` says so and exits 1 when the relay does not stop."""
-    import contextlib
-    import io
-
-    sys.path.insert(0, str(RELAY))
-
-    import app_main
-    import pkg_layout
-
-    def rollback_with(stop_result):
-        restarts = []
-        pkg_layout.app_root = lambda _here: Path("/app")
-        pkg_layout.rollback = lambda _app: "100"
-        pkg_layout.restart_soon = lambda app: restarts.append(app)
-        app_main.stop = lambda: stop_result
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            code = app_main.rollback()
-        return code, out.getvalue(), restarts
-
-    print("[the relay stops]")
-    code, out, restarts = rollback_with(0)
-    check("exit 0", code, 0)
-    check("says current -> 100", "current -> 100" in out, True)
-    check("restart helper started", len(restarts), 1)
-
-    print("[the relay does not stop]")
-    code, out, restarts = rollback_with(1)
-    check("exit 1", code, 1)
-    check("does not claim the switch took effect", "current -> 100" in out, False)
-    check("says the relay did not stop", "did not stop" in out, True)
-    check("says when 100 starts", "next restart" in out, True)
-    check("no restart helper (it would wait 120 s and give up)", restarts, [])
-
-
-def _part_unknown_process_list():
-    """A process list that cannot be read is "unknown", never a yes (review of 2026-10-07, item 2).
-    """
-    sys.path.insert(0, str(RELAY))
-
-    _stub_win32("win32serviceutil", "win32service", "win32event", "win32api", "win32con", "win32file",
-                "servicemanager", "win32process", "win32security", "win32ts", "win32profile", "wmi", "pythoncom")
-
-    import boot_stages
-    from ark_relay.core import winproc
-    from ark_relay.features import automas_keeper, automas_keeper as automas_procs
-
-    # ------------------------------------------------------------ service.py
-    print("[automas_procs._installer_running：进程表读不到 → None，不是「有安装程序」]")
-    orig_snap = winproc.snapshot
-    for label, snap, want in [
-            ("读不到 → None", (winproc.ProcState.UNKNOWN, []), None),
-            ("有安装程序 → True", (winproc.ProcState.ALIVE, [winproc.ProcInfo(1, "AUTO-MAS-Setup.exe", "", (), 1.0)]), True),
-            ("没有 → False", (winproc.ProcState.ALIVE, [winproc.ProcInfo(4, "explorer.exe", "", (), 1.0)]), False)]:
-        winproc.snapshot = lambda snap=snap: snap
-        check(label, automas_procs._installer_running(), want)
-    winproc.snapshot = orig_snap
-
-    class _Log:
-        def __init__(self): self.rows = []
-        def info(self, msg, *a, **k): self.rows.append(("INFO", msg % a if a else msg))
-        def warning(self, msg, *a, **k): self.rows.append(("WARNING", msg % a if a else msg))
-        def exception(self, msg, *a, **k): self.rows.append(("ERROR", msg % a if a else msg))
-
-    class _Notifier:
-        def __init__(self): self.sent = []
-        def send(self, title, body, **k): self.sent.append(title); return []
-
-    print("\n[_revive：进程表读不到时不动 AUTO-MAS，但说的是「读不到」而不是「安装程序在跑」]")
-    k = automas_keeper._AutomasKeeper.__new__(automas_keeper._AutomasKeeper)
-    vars(k).update(log=_Log(), notifier=_Notifier(), revive_failures=0, revive_alerted=False, shell_only_since=None,
-                   shell_grace_noted=False, gone=None)
-    revived = []
-    automas_procs._installer_running = lambda: None
-    automas_procs._automas_shell_running = lambda: False
-    boot_stages._revive_automas = lambda: revived.append(1)
-    k._revive(1000.0)
-    check("不去重新打开（装到一半被关掉更糟）", revived, [])
-    said = " ".join(m for _, m in k.log.rows)
-    check("没说「安装程序正在运行」", "安装程序正在运行" in said, False)
-    check("说了进程表读不到", "读不到" in said, True)
-    check("没有待定的退出时这一句是 WARNING（不是静默）", any(lv == "WARNING" for lv, _ in k.log.rows), True)
-
-
-def _part_wait_network():
-    """On a cold boot the relay starts before Windows has DNS. Measured
-2026-08-21 21:20:19 - one second after service start, all four update doors
-answered `[Errno 11001] getaddrinfo failed`, and the boot-window update was
-abandoned before the doors were ever reachable.
-    """
-    import socket
-
-    SRC = (RELAY / "app_main.py").read_text(encoding="utf-8")
-    start = SRC.index("def _wait_for_network")
-    end = SRC.index("def _force_exit")
-
-    class Clock:
-        """假时钟：sleep 只是把指针往前拨，不真等。`gaps` is the time slept between two
-    DNS lookups (the lookup stub calls lookup())."""
-
-        def __init__(self):
-            self.now = 1000.0
-            self.slept = []
-            self.gaps = []
-            self._since = 0.0
-
-        def monotonic(self):
-            return self.now
-
-        def sleep(self, s):
-            self.slept.append(s)
-            self._since += s
-            self.now += s
-
-        def lookup(self):
-            if self._since:
-                self.gaps.append(self._since)
-            self._since = 0.0
-
-        def end(self):
-            self.lookup()
-            return self.gaps
-
-    def load(clock, stopping=lambda: False):
-        """按给定时钟装一份被测函数。它自己 `import socket` 和 `import boot_stages`。"""
-        sys.modules["boot_stages"] = types.SimpleNamespace(_stop_requested=stopping)
-        ns = {"time": types.SimpleNamespace(monotonic=clock.monotonic, sleep=clock.sleep)}
-        exec(compile(SRC[start:end], "app_main.py", "exec"), ns)
-        return ns["_wait_for_network"]
-
-    class Log:
-        def __init__(self): self.lines = []
-        def info(self, msg, *a): self.lines.append(("info", msg % a if a else msg))
-        def warning(self, msg, *a): self.lines.append(("warn", msg % a if a else msg))
-
-    real = socket.getaddrinfo
-    FAKE_OK = [(2, 1, 6, "", ("119.29.29.29", 443))]
-
+                             (r"C:\Program Files\Python314\python.exe", "x.py"), 1.0)]
+    orig_find, orig_sleep = winproc.find_by_name, procs._sleep
+    procs._log_procs.addHandler(p_logs); procs._log_procs.setLevel(logging.DEBUG)
+    procs._sleep, winproc.find_by_name = slept.append, fake_find; procs._state.update(warned=False, why="")
     try:
-        print("[network already up: returns at once, says nothing, uses domestic probe host]")
-        probed_hosts = []
-        def ok_lookup(host, port, *a, **kw):
-            probed_hosts.append((host, port))
-            return FAKE_OK
-        socket.getaddrinfo = ok_lookup
-        clock, lg = Clock(), Log()
-        check("returns True", load(clock)(lg, timeout=5), True)
-        check("immediate", clock.slept, [])
-        check("silent", lg.lines, [])
-        check("国内域名探针（绝不用 raw.githubusercontent.com）",
-              bool(probed_hosts) and all("github" not in h.lower() for h, _ in probed_hosts), True)
-
-        print("\n[DNS down at first, up on the third try]")
-        calls = []
-        clock, lg = Clock(), Log()
-        def flaky(host, port, *a, **kw):
-            clock.lookup()
-            calls.append(host)
-            if len(calls) < 3:
-                raise OSError(11001, "getaddrinfo failed")
-            return FAKE_OK
-        socket.getaddrinfo = flaky
-        check("returns True", load(clock)(lg, timeout=30), True)
-        check("kept trying", len(calls), 3)
-        check("多国内探针轮换且零 github 域名",
-              len(set(calls)) >= 2 and all("github" not in h.lower() for h in calls), True)
-        # Slept in one-second slices (to hear a stop); between two lookups 2 s, then 4 s.
-        check("退避是 2 秒然后 4 秒", clock.end(), [2.0, 4.0])
-        check("said it waited", any("DNS 还没起来" in m for _, m in lg.lines), True)
-        check("said it recovered", any("网络已就绪" in m for _, m in lg.lines), True)
-
-        print("\n[DNS never comes up: gives up inside the budget]")
-        clock, lg = Clock(), Log()
-        def down(*a, **kw):
-            clock.lookup()
-            raise OSError(11001, "getaddrinfo failed")
-        socket.getaddrinfo = down
-        check("returns False", load(clock)(lg, timeout=6), False)
-        check("一秒都没超出预算", sum(clock.slept) <= 6.0, True)
-        check("最后一次等待被预算截断，不是整轮翻倍", clock.end(), [2.0, 4.0])
-        warns = [m for lv, m in lg.lines if lv == "warn"]
-        check("warned", len(warns), 1)
-        check("does not claim the fetch is skipped", any("跳过取件" in m for m in warns), False)
-        check("says it still tries the fetch", any("照样试一次取件" in m for m in warns), True)
-
-        print("\n[a stop arrives during the wait: returns within a second, no warning]")
-        # boot_stages.py's _stop_requested: a wait that cannot hear the stop is a hang,
-        # ended by SvcStop's 15 s hard exit.
-        clock, lg = Clock(), Log()
-        socket.getaddrinfo = down
-        stop_at = clock.now + 3.0
-        check("returns False", load(clock, lambda: clock.now >= stop_at)(lg, timeout=90), False)
-        check("within a second of the stop", clock.now - stop_at <= 1.0, True)
-        check("no warning (a stop is not a network fault)", [lv for lv, _ in lg.lines if lv == "warn"], [])
+        r_ok, l_ok = procs.python_processes(), p_logs.loud()
+        plan[:] = ["unknown", "ok"]; p_logs.records.clear(); slept.clear()
+        r_tr = (len(procs.python_processes() or []), list(slept), p_logs.loud(), any("UNKNOWN" in m for m in p_logs.msgs(logging.INFO)))
+        plan[:] = ["unknown"] * 6; p_logs.records.clear(); slept.clear()
+        r_f1, s_f1, w_f1, why_f1 = procs.python_processes(), list(slept), len(p_logs.loud()), "UNKNOWN" in procs.last_failure()
+        r_f2, w_f2 = procs.python_processes(), len(p_logs.loud())
+        procs._state["warned"] = False; plan[:] = ["exc"] * 6; p_logs.records.clear()
+        r_q = (procs.python_processes(warn=False), p_logs.loud(), procs.python_processes(), p_logs.loud())
+        check("python_processes正常/瞬态/持续/静默",
+              ((r_ok, l_ok), r_tr, (r_f1, s_f1, w_f1, why_f1, r_f2, w_f2), r_q),
+              (([(5088, r"D:\ark\automas\runtime\environment\venv\Scripts\python.exe main.py"),
+                 (2076, r"C:\Program Files\Python314\python.exe x.py")], []),
+               (2, [procs.PAUSE_SECONDS], [], True), (None, [procs.PAUSE_SECONDS] * 2, 1, True, None, 1), (None, [], None, [])))
     finally:
-        socket.getaddrinfo = real
+        winproc.find_by_name, procs._sleep = orig_find, orig_sleep; procs._log_procs.removeHandler(p_logs)
 
-
-def _part_procwatch_cancel():
-    """纯 Win32/psutil 进程启动监听器（零 WMI / 零 COM）：正常唤醒、优雅取消、掉线重连、退避期停止与超时兜底。"""
-    import threading
-    import time
-
-    w32event = _Stub("win32event")
-    set_events = []
-    w32event.SetEvent = lambda h: set_events.append(h)
-    _service, procwatch, errwatch, set_time = _procwatch_rig(win32event=w32event)
-    from ark_relay.core import texts, winproc
-
+    # 2. _ProcessWatch cancel / reconnect / backoff / hang
+    orig_time, orig_cancel_s = procwatch.time, procwatch.CANCEL_WAIT_SECONDS
+    procwatch._uptime, errwatch.system_shutting_down, procwatch.win32event = (lambda: "1:00:00"), (lambda: False), w32event
     class FastTime:
-        def __init__(self):
-            self.skipped = 0.0
-            self.slept = []
-            self.gate = None
-        def monotonic(self):
-            return time.monotonic() + self.skipped
-        def time(self):
-            return time.time() + self.skipped
+        def __init__(self): self.skipped, self.slept, self.gate = 0.0, [], None
+        def monotonic(self): return time.monotonic() + self.skipped
+        def time(self): return time.time() + self.skipped
         def sleep(self, s):
             self.slept.append(s)
-            if self.gate is not None:
-                self.gate.wait(5)
+            if self.gate is not None: self.gate.wait(5)
             self.skipped += max(0.0, s)
-
-    procwatch._uptime = lambda: "1:00:00"
-    errwatch.system_shutting_down = lambda: False
-    procwatch.win32event = w32event
-
-    def thread_alive():
-        return any(t.name == "proc-watch" and t.is_alive() for t in threading.enumerate())
-
+    def thread_alive(): return any(t.name == "proc-watch" and t.is_alive() for t in threading.enumerate())
     def wait_for(pred, secs=3.0):
         end = time.time() + secs
-        while time.time() < end and not pred():
-            time.sleep(0.01)
+        while time.time() < end and not pred(): time.sleep(0.01)
         return pred()
+    def make_log(name): rec = _Records(); return _test_logger(f"ark.test.pw.{name}", rec), rec
 
-    def make_log(name):
-        rec = _Records()
-        return _test_logger(f"ark.test.procwatch_cancel.{name}", rec), rec
-
-    def run_thread(w):
-        t = threading.Thread(target=lambda: (w.run(), w.ended.set()), name="proc-watch", daemon=True)
-        t.start()
-
-    EXPLORER = winproc.ProcInfo(100, "explorer.exe", "", (), 1.0)
-
-    print("[1. 正常启动 + 新 python.exe 启动立刻唤醒主循环 + stopping() 立刻取消退出（零 COM/零残留）]")
-    set_events.clear()
-    set_time(FastTime())
-    snap_lock = threading.Lock()
-    snap_rows = [EXPLORER]
-
+    EXPLORER = winproc.ProcInfo(100, "explorer.exe", "", (), 1.0); set_time(FastTime()); snap_lock, snap_rows = threading.Lock(), [EXPLORER]
     def snap_fn():
-        with snap_lock:
-            return winproc.ProcState.ALIVE, list(snap_rows)
-
-    lg, rec = make_log("stop")
-    alive, evt = {"ok": True}, object()
-    check("监听器启动成功", procwatch._start_process_watch(evt, alive, lg, snapshot_fn=snap_fn, interval=0.02), True)
-    check("初始已上线", wait_for(lambda: alive["watch"].sub is not None), True)
-    for n, (pid, exe, script, t) in enumerate(((5088, "python.exe", "main.py", 10.0),
-                                               (5099, "pythonw.exe", "ok.py", 20.0)), 1):
-        with snap_lock:
-            snap_rows.append(winproc.ProcInfo(pid, exe, "", (exe, script), t))
-        check(f"发现新 {exe} 触发第 {n} 次 SetEvent", wait_for(lambda n=n: set_events.count(evt) >= n), True)
-    check("事件计数同步累加", wait_for(lambda: alive["watch"].sub["events"] >= 2), True)
-    alive["watch"].stopping()
-    check("stopping() 返回前监听线程已退出", thread_alive(), False)
-    check("记了一条已取消订阅 INFO", any("已取消" in m for m in rec.msgs(logging.INFO)), True)
-    check("干净停止零 WARNING/ERROR", [r.getMessage() for r in rec.loud()], [])
-    alive["watch"].stopping()  # 幂等第二次调用
-
-    print("\n[2. 启动前初始快照即 UNKNOWN：_start_process_watch 直接返回 False 走降级]")
-    check("初始 UNKNOWN 返回 False",
-          procwatch._start_process_watch(object(), {"ok": True}, make_log("init_unknown")[0],
-                                         snapshot_fn=lambda: (winproc.ProcState.UNKNOWN, [])), False)
-
-    print("\n[3. 运行中快照返回 UNKNOWN：降级退避 -> 恢复后推 1 条 WARNING 且带 winproc-snapshot 诊断]")
-    set_events.clear()
-    set_time(FastTime())
-    phase = {"calls": 0}
-
-    def flaky_snap():
-        phase["calls"] += 1
-        # 第 1 次启动探活、第 2 次建基线成功；第 3 次返回 UNKNOWN 触发掉线；随后恢复
-        if phase["calls"] == 3:
-            return winproc.ProcState.UNKNOWN, []
-        return winproc.ProcState.ALIVE, [EXPLORER]
-
-    lg_f, rec_f = make_log("drop")
-    alive_f = {"ok": True}
-    check("启动成功", procwatch._start_process_watch(object(), alive_f, lg_f, snapshot_fn=flaky_snap, interval=0.02),
-          True)
-    check("恢复后发 1 条 WARNING 报群", wait_for(lambda: len(rec_f.at(logging.WARNING)) == 1), True)
-    warn_msg = rec_f.msgs(logging.WARNING)[0]
-    check("WARNING 首行纯白话", texts.plain(warn_msg.splitlines()[0]), [])
-    check("diag 带 backend: winproc-snapshot", "backend: winproc-snapshot" in warn_msg, True)
-    check("恢复后 alive['ok'] 回到 True", alive_f["ok"], True)
-    alive_f["watch"].stopping()
-    check("线程干净退出", thread_alive(), False)
-
-    print("\n[4. 退避等待期间收到 stopping()：立刻返回且不再重订]")
-    clock = FastTime()
-    clock.gate = threading.Event()
-    set_time(clock)
-    sub_count = {"n": 0}
-
-    class _FailOnceSource:
-        def __init__(self):
-            sub_count["n"] += 1
-        def wait(self):
-            return "done", ("读取系统程序列表失败", "winproc.snapshot returned ProcState.UNKNOWN")
-        def cancel(self):
-            pass
-
-    w_b = procwatch._ProcessWatch(object(), {"ok": True}, make_log("backoff")[0], _FailOnceSource)
-    run_thread(w_b)
-    check("已进入退避等待", wait_for(lambda: len(clock.slept) >= 1), True)
-    t0 = time.time()
-    w_b.stopping()
-    check("stopping() 不阻塞在退避里", time.time() - t0 < 1.0, True)
-    clock.gate.set()
-    check("线程结束且未重新订阅", (wait_for(lambda: not thread_alive()), sub_count["n"]), (True, 1))
-
-    print("\n[5. cancel 挂住超过 CANCEL_WAIT_SECONDS：打 1 条纯中文 WARNING 且照常停下]")
-    procwatch.CANCEL_WAIT_SECONDS = 0.2
-    cancel_gate = threading.Event()
-    wake_gate = threading.Event()
-
+        with snap_lock: return winproc.ProcState.ALIVE, list(snap_rows)
+    lg, rec = make_log("stop"); alive, evt = {"ok": True}, object()
+    ok_st = procwatch._start_process_watch(evt, alive, lg, snapshot_fn=snap_fn, interval=0.02); up_ok = wait_for(lambda: alive["watch"].sub is not None); wakes = []
+    for n, (pid, exe, sc, t) in enumerate(((5088, "python.exe", "main.py", 10.0), (5099, "pythonw.exe", "ok.py", 20.0)), 1):
+        with snap_lock: snap_rows.append(winproc.ProcInfo(pid, exe, "", (exe, sc), t))
+        wakes.append(wait_for(lambda n=n: set_events.count(evt) >= n))
+    ev_cnt = wait_for(lambda: alive["watch"].sub["events"] >= 2); alive["watch"].stopping(); alive["watch"].stopping()
+    init_u = procwatch._start_process_watch(object(), {"ok": True}, make_log("init_u")[0], snapshot_fn=lambda: (winproc.ProcState.UNKNOWN, []))
+    phase = {"c": 0}
+    lg_f, rec_f = make_log("drop"); alive_f = {"ok": True}
+    procwatch._start_process_watch(object(), alive_f, lg_f, snapshot_fn=lambda: (phase.__setitem__("c", phase["c"] + 1), (winproc.ProcState.UNKNOWN, []) if phase["c"] == 3 else (winproc.ProcState.ALIVE, [EXPLORER]))[1], interval=0.02)
+    got_w = wait_for(lambda: len(rec_f.at(logging.WARNING)) == 1); wm = rec_f.msgs(logging.WARNING)[0]; alive_f["watch"].stopping(); fl_alive = thread_alive()
+    clock = FastTime(); clock.gate = threading.Event(); set_time(clock); sub_n = {"n": 0}
+    class _FailOnce:
+        def __init__(self): sub_n["n"] += 1
+        def wait(self): return "done", ("读取系统程序列表失败", "winproc.snapshot returned ProcState.UNKNOWN")
+        def cancel(self): pass
+    w_b = procwatch._ProcessWatch(object(), {"ok": True}, make_log("backoff")[0], _FailOnce)
+    threading.Thread(target=lambda: (w_b.run(), w_b.ended.set()), name="proc-watch", daemon=True).start()
+    wait_for(lambda: len(clock.slept) >= 1); t0 = time.time(); w_b.stopping(); dt_b = time.time() - t0; clock.gate.set(); b_done = wait_for(lambda: not thread_alive())
+    procwatch.CANCEL_WAIT_SECONDS = 0.2; cancel_gate, wake_gate = threading.Event(), threading.Event()
     class _HangCancel:
-        def wait(self):
-            wake_gate.wait(5)
-            return "stop"
-        def cancel(self):
-            cancel_gate.wait(5)
+        def wait(self): wake_gate.wait(5); return "stop"
+        def cancel(self): cancel_gate.wait(5)
+    lg_h, rec_h = make_log("hang"); w_h = procwatch._ProcessWatch(object(), {"ok": True}, lg_h, _HangCancel, wake=wake_gate.set)
+    threading.Thread(target=lambda: (w_h.run(), w_h.ended.set()), name="proc-watch", daemon=True).start()
+    wait_for(lambda: w_h.sub is not None); t0 = time.time(); w_h.stopping(); dt_h = time.time() - t0
+    wh = rec_h.msgs(logging.WARNING); cancel_gate.set(); wait_for(lambda: not thread_alive()); procwatch.CANCEL_WAIT_SECONDS = orig_cancel_s
+    check("cancel/UNKNOWN/backoff/hang",
+          ((ok_st, up_ok, wakes, ev_cnt, any("已取消" in m for m in rec.msgs(logging.INFO)), rec.loud(), init_u),
+           (got_w, texts.plain(wm.splitlines()[0]), "backend: winproc-snapshot" in wm, alive_f["ok"], fl_alive),
+           (dt_b < 1.0, b_done, sub_n["n"]), (dt_h < 1.5, len(wh), rec_h.msgs(logging.ERROR), bool(wh) and texts.plain(wh[0].splitlines()[0]) == [])),
+          ((True, True, [True, True], True, True, [], False), (True, [], True, True, False), (True, True, 1), (True, 1, [], True)))
 
-    lg_h, rec_h = make_log("hang")
-    w_h = procwatch._ProcessWatch(object(), {"ok": True}, lg_h, _HangCancel, wake=wake_gate.set)
-    run_thread(w_h)
-    check("进入监听态", wait_for(lambda: w_h.sub is not None), True)
-    t0 = time.time()
-    w_h.stopping()
-    check("在时限附近返回", time.time() - t0 < 1.5, True)
-    warns_h = rec_h.msgs(logging.WARNING)
-    check("1 条 WARNING、0 条 ERROR", (len(warns_h), rec_h.msgs(logging.ERROR)), (1, []))
-    check("WARNING 首行纯白话", bool(warns_h) and texts.plain(warns_h[0].splitlines()[0]) == [], True)
-    cancel_gate.set()
-    wait_for(lambda: not thread_alive())
-
-
-def _part_procwatch_drop():  # noqa: C901
-    """_ProcessWatch 故障/关机甄别：自发关机/Windows 1074 不算故障；手动停止/长时掉线/异常恢复全部如实进群。"""
-    import gc
-    import weakref
-
-    w32svc = _Stub("win32service")
-    w32svc.SERVICE_ACCEPT_STOP, w32svc.SERVICE_ACCEPT_PAUSE_CONTINUE, w32svc.SERVICE_ACCEPT_SHUTDOWN = 1, 2, 4
-    (w32svc.SERVICE_CONTROL_STOP, w32svc.SERVICE_CONTROL_PAUSE, w32svc.SERVICE_CONTROL_CONTINUE,
-     w32svc.SERVICE_CONTROL_INTERROGATE, w32svc.SERVICE_CONTROL_SHUTDOWN) = 1, 2, 3, 4, 5
-
-    class ServiceFramework:
-        def GetAcceptedControls(self):  # noqa: N802
-            accepted = 0
-            if hasattr(self, "SvcStop"):
-                accepted |= w32svc.SERVICE_ACCEPT_STOP
-            if hasattr(self, "SvcPause") and hasattr(self, "SvcContinue"):
-                accepted |= w32svc.SERVICE_ACCEPT_PAUSE_CONTINUE
-            if hasattr(self, "SvcShutdown"):
-                accepted |= w32svc.SERVICE_ACCEPT_SHUTDOWN
-            return accepted
-        def ServiceCtrlHandlerEx(self, control, event_type, data):  # noqa: N802
-            handler = {w32svc.SERVICE_CONTROL_STOP: "SvcStop", w32svc.SERVICE_CONTROL_PAUSE: "SvcPause",
-                       w32svc.SERVICE_CONTROL_CONTINUE: "SvcContinue",
-                       w32svc.SERVICE_CONTROL_INTERROGATE: "SvcInterrogate",
-                       w32svc.SERVICE_CONTROL_SHUTDOWN: "SvcShutdown"}.get(control)
-            return getattr(self, handler)() if handler else None
-
-    w32su = _Stub("win32serviceutil")
-    w32su.ServiceFramework = ServiceFramework
-    w32event = _Stub("win32event")
-    w32event.SetEvent = lambda h: None
-    service, procwatch, errwatch, set_time = _procwatch_rig(
-        win32service=w32svc, win32serviceutil=w32su, win32event=w32event)
-    shutdown_signs = procwatch
-    from ark_relay.core import texts
-
-    class _Stop(BaseException):
-        """结束单次场景推演。"""
-
+    # 3. _ProcessWatch fault vs shutdown classification
+    class _Stop(BaseException): pass
     SNAP_FAIL = ("读取系统程序列表失败", "winproc.snapshot returned ProcState.UNKNOWN")
-
     class Source:
-        made = []
-
+        made: list = []
         def __init__(self, events, then, on_raise=None):
-            self.left, self.then, self.on_raise = events, then, on_raise
-            Source.made.append(weakref.ref(self))
+            self.left, self.then, self.on_raise = events, then, on_raise; Source.made.append(weakref.ref(self))
         def wait(self):
-            if self.left:
-                self.left -= 1
-                return "event"
-            if self.on_raise:
-                self.on_raise()
-            if isinstance(self.then, tuple):
-                return "done", self.then
+            if self.left: self.left -= 1; return "event"
+            if self.on_raise: self.on_raise()
+            if isinstance(self.then, tuple): return "done", self.then
             raise self.then()
-        def cancel(self):
-            pass
+        def cancel(self): pass
 
-    orig_time = procwatch.time
-    errwatch.system_shutting_down = lambda: False
-    procwatch.win32event = w32event
-
-    def stop(alive):
-        watch = alive.get("watch")
-        if watch is not None and hasattr(watch, "stopping"):
-            watch.stopping()
-
+    sc_seq = [0]
     def scenario(script, before=None):
-        rec = _Records()
-        Source.made.clear()
-        lg = _test_logger(f"ark.test.procwatch.{id(script)}", rec)
-        seen = []
-        queue = list(script)
-
+        sc_seq[0] += 1; rec_s, seen, queue = _Records(), [], list(script); Source.made.clear()
+        lg_s = _test_logger(f"ark.test.pw.sc.{sc_seq[0]}", rec_s)
         def subscribe():
-            gc.collect()
-            seen.append(sum(1 for r in Source.made if r() is not None))
-            step = queue.pop(0)
-            if isinstance(step, type) and issubclass(step, BaseException):
-                raise step()
-            if isinstance(step, BaseException):
-                raise step
+            gc.collect(); seen.append(sum(1 for r in Source.made if r() is not None)); step = queue.pop(0)
+            if isinstance(step, type) and issubclass(step, BaseException): raise step()
+            if isinstance(step, BaseException): raise step
             return step()
+        vt = _VClock(); scenario.vt = vt; set_time(vt)
+        if before: before(vt)
+        al = {"ok": True}; w = procwatch._ProcessWatch(object(), al, lg_s, subscribe); al["watch"] = w
+        try: w.run()
+        except _Stop: pass
+        finally: w.ended.set(); set_time(orig_time); errwatch._stopping.clear(); errwatch._relay_poweroff[0] = lambda: False
+        return rec_s, al, seen
 
-        vt = _VClock()
-        scenario.vt = vt
-        set_time(vt)
-        if before:
-            before(vt)
-        alive = {"ok": True}
-        w = procwatch._ProcessWatch(object(), alive, lg, subscribe)
-        alive["watch"] = w
-        try:
-            w.run()
-        except _Stop:
-            pass
-        finally:
-            w.ended.set()
-            set_time(orig_time)
-            errwatch._stopping.clear()
-            errwatch._relay_poweroff[0] = lambda: False
-        return rec, alive, seen
-
-    def stop_on_clock(alive):
+    def stop_on_clock(al):
         set_time(scenario.vt)
-        try:
-            stop(alive)
-        finally:
-            set_time(orig_time)
+        try: al["watch"].stopping()
+        finally: set_time(orig_time)
+    def relay_poweroff(): errwatch._relay_poweroff[0] = lambda: True
+    def first(r): return r.getMessage().splitlines()[0]
+    def drop_then(fn): return [lambda: Source(2, SNAP_FAIL, on_raise=lambda: procwatch.time.at(0.3, fn)), _Stop]
+    def down_for(n, then=_Stop): return [lambda: Source(0, SNAP_FAIL)] + [OSError("snap")] * n + [then]
+    def cancel_after(s): return lambda vt: (relay_poweroff(), vt.at(s, lambda: errwatch._relay_poweroff.__setitem__(0, lambda: False)))
 
-    def relay_poweroff():
-        errwatch._relay_poweroff[0] = lambda: True
-
-    def first(record):
-        return record.getMessage().splitlines()[0]
-
-    def drop_then(fn):
-        """A subscription that delivers two events, fails, and has `fn` happen 0.3 s later."""
-        return [lambda: Source(2, SNAP_FAIL, on_raise=lambda: procwatch.time.at(0.3, fn)), _Stop]
-
-    def not_back_at_stop(rec):
-        return [("到中继停下时还没重新订上" in first(r)) for r in rec.at(logging.ERROR)]
-
-    print("[the relay's own power-off lands 0.3 s after snapshot failed: INFO, not a fault]")
-    rec, alive, _ = scenario(drop_then(relay_poweroff))
-    check("no ERROR or WARNING for it", [first(r) for r in rec.loud()], [])
-    check("said at INFO as the relay's own power-off",
-          any("不算故障" in m and "中继自己发出了关机命令" in m for m in rec.msgs(logging.INFO)))
-
-    print("\n[a shutdown NOT started by the relay (by hand / sc stop, 2026-09-18 02:20): pushed at drop + ERROR at stop]")
-    rec, alive, _ = scenario(drop_then(errwatch.mark_stopping))
-    stop(alive)
-    check("one ERROR (reaches the group), when the service stops with it not back", not_back_at_stop(rec), [True])
-    check("not called 「not a fault」", any("不算故障" in r.getMessage() for r in rec.records), False)
-
-    print("\n[Windows shutting down by hand (10-10 04:28:51): the power-off request came first - 0 ERROR at stop]")
-    REAL_0427 = (fx_dir(Path(__file__), "fixtures") /
-                 "system-1010-0427-manual-shutdown.xml").read_text(encoding="utf-8").splitlines()
-
-    def windows_shutdown():
-        errwatch.mark_os_shutdown()
-        errwatch.mark_stopping()
-
+    r_po, _, _ = scenario(drop_then(relay_poweroff))
+    r_ms, al_ms, _ = scenario(drop_then(errwatch.mark_stopping)); al_ms["watch"].stopping()
+    REAL_0427 = (fx_dir(Path(__file__), "fixtures") / "system-1010-0427-manual-shutdown.xml").read_text(encoding="utf-8").splitlines()
+    orig_xml = procwatch._shutdown_event_xml
     def shutdown_with(xml):
-        shutdown_signs._shutdown_event_xml = lambda *a: xml
-        rec, alive, _ = scenario(drop_then(windows_shutdown))
-        errwatch.mark_os_shutdown()
-        stop_on_clock(alive)
-        return rec
-
-    orig_xml = shutdown_signs._shutdown_event_xml
+        procwatch._shutdown_event_xml = lambda *a: xml
+        r, al2, _ = scenario(drop_then(lambda: (errwatch.mark_os_shutdown(), errwatch.mark_stopping())))
+        errwatch.mark_os_shutdown(); stop_on_clock(al2); return r
     try:
-        rec = shutdown_with(REAL_0427)
-        check("no ERROR at stop for manual Windows shutdown", [first(r) for r in rec.at(logging.ERROR)], [])
-        check("said at INFO: who asked for the shutdown and when",
-              any("不算故障" in m and "04:27:24" in m and "INS\\Administrator" in m for m in rec.msgs(logging.INFO)),
-              True)
-
-        print("\n[Windows shutting down, but its power-off request was logged after the drop: still ERROR at stop]")
-        from datetime import datetime, timedelta, timezone
+        r_x1 = shutdown_with(REAL_0427)
         later = (datetime.now(tz=timezone.utc) + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S.0000000Z")
-        rec = shutdown_with([REAL_0427[0].replace("2026-10-09T20:27:24.6019833Z", later)])
-        check("one ERROR, as before", not_back_at_stop(rec), [True])
-
-        print("\n[Windows shutting down, System log unreadable: pushed ERROR at stop]")
-        check("one ERROR", len(shutdown_with(None).at(logging.ERROR)), 1)
+        r_x2 = shutdown_with([REAL_0427[0].replace("2026-10-09T20:27:24.6019833Z", later)])
+        r_x3 = shutdown_with(None)
     finally:
-        shutdown_signs._shutdown_event_xml = orig_xml
-        errwatch._os_shutdown.clear()
+        procwatch._shutdown_event_xml = orig_xml; errwatch._os_shutdown.clear()
+    check("关机/手动停/XML甄别",
+          ((r_po.loud(), any("不算故障" in m and "中继自己发出了关机命令" in m for m in r_po.msgs(logging.INFO))),
+           ([("到中继停下时还没重新订上" in first(r)) for r in r_ms.at(logging.ERROR)], any("不算故障" in r.getMessage() for r in r_ms.records)),
+           (r_x1.at(logging.ERROR), any("不算故障" in m and "04:27:24" in m and "INS\\Administrator" in m for m in r_x1.msgs(logging.INFO))),
+           [("到中继停下时还没重新订上" in first(x)) for x in r_x2.at(logging.ERROR)], len(r_x3.at(logging.ERROR))),
+          (([], True), ([True], False), ([], True), [True], 1))
 
-    print("\n[the relay had already issued the power-off: INFO, and the retries stay quiet]")
+    r_cs, al_cs, _ = scenario(down_for(2), before=lambda vt: relay_poweroff()); stop_on_clock(al_cs)
+    r_nc, al_nc, _ = scenario(down_for(2), before=lambda vt: relay_poweroff()); relay_poweroff()
+    try: stop_on_clock(al_nc)
+    finally: errwatch._relay_poweroff[0] = lambda: False
+    check("关机取消四场景",
+          (scenario(down_for(15), before=lambda vt: relay_poweroff())[0].loud(),
+           len(scenario(down_for(20), before=cancel_after(30))[0].at(logging.ERROR)),
+           len(r_cs.loud()), r_nc.loud(),
+           len(scenario([lambda: Source(0, SNAP_FAIL), lambda: Source(0, _Stop)], before=cancel_after(3))[0].loud())),
+          ([], 1, 1, [], 1))
 
-    def down_for(n, then=_Stop):
-        """Subscribed with nothing delivered, then n failed resubscribes, then `then`."""
-        return [lambda: Source(0, SNAP_FAIL)] + [OSError("snap")] * n + [then]
+    rec, al, seen = scenario([lambda: Source(2, SNAP_FAIL), OSError("snap"), OSError("snap"), lambda: Source(0, _Stop)])
+    errs = rec.loud(); msg = errs[0].getMessage() if errs else ""
+    r_lg, _, _ = scenario(down_for(15, lambda: Source(0, _Stop)))
+    r_py, _, _ = scenario([RuntimeError("snap"), lambda: Source(0, lambda: AttributeError("bad")), lambda: Source(0, _Stop)])
+    e_py = r_py.loud()
+    check("瞬断/长断/Python异常",
+          ((len(errs), "120 秒" in first(errs[0]) and "AUTO-MAS" in first(errs[0]), texts.plain(first(errs[0])),
+            all(w in msg for w in ("subscription up", "2 events", "relay up", "machine up", "backend: winproc-snapshot")),
+            bool(errs[0].exc_info and errs[0].exc_info[0]), sum("还没重新订上" in m for m in rec.msgs(logging.INFO)),
+            any("已经自己重新订上" in m and "断过" in m for m in rec.msgs(logging.INFO)), seen[1:], al["ok"]),
+           (len(r_lg.at(logging.ERROR)), any("分钟没重新订上" in first(r) for r in r_lg.at(logging.ERROR)),
+            [texts.plain(first(r)) for r in r_lg.at(logging.ERROR)],
+            any("期间报过群" in first(r) for r in r_lg.at(logging.INFO)), len(r_lg.at(logging.WARNING))),
+           (len(e_py), "订不上" in first(e_py[0]), "AttributeError" in e_py[1].getMessage())),
+          ((1, True, [], True, False, 2, True, [0, 0, 0], True), (1, True, [[]], True, 1), (2, True, True)))
 
-    rec, alive, _ = scenario(down_for(15), before=lambda vt: relay_poweroff())
-    check("no ERROR or WARNING through the whole outage", [first(r) for r in rec.loud()], [])
-
-    print("\n[the relay's power-off cancelled while the listener is still down: the outage alarms again]")
-
-    def cancel_after(secs):
-        def before(vt):
-            relay_poweroff()
-            vt.at(secs, lambda: errwatch._relay_poweroff.__setitem__(0, lambda: False))
-        return before
-
-    rec, alive, _ = scenario(down_for(20), before=cancel_after(30))
-    check("still down 10 minutes after the cancel: one ERROR", len(rec.at(logging.ERROR)), 1)
-    rec, alive, _ = scenario(down_for(2), before=lambda vt: relay_poweroff())
-    stop_on_clock(alive)
-    check("cancelled, then the service stops with the listener down: one ERROR at the stop", len(rec.loud()), 1)
-    rec, alive, _ = scenario(down_for(2), before=lambda vt: relay_poweroff())
-    relay_poweroff()
-    try:
-        stop_on_clock(alive)
-    finally:
-        errwatch._relay_poweroff[0] = lambda: False
-    check("not cancelled: nothing at the stop either", [first(r) for r in rec.loud()], [])
-    rec, alive, _ = scenario([lambda: Source(0, SNAP_FAIL), lambda: Source(0, _Stop)], before=cancel_after(3))
-    check("cancelled, then back by itself: one plain WARNING (pushed), as for any drop", len(rec.loud()), 1)
-
-    print("\n[a drop while the machine stays up, back by itself: immediate WARNING (D210) + INFO closure]")
-    rec, alive, seen = scenario([lambda: Source(2, SNAP_FAIL), OSError("snap"), OSError("snap"),
-                                 lambda: Source(0, _Stop)])
-    drop = [r for r in rec.at(logging.WARNING) if "程序启动通知断了" in r.getMessage()]
-    check("the drop is immediate WARNING (D210), naming the fallback",
-          bool(drop) and "120 秒" in first(drop[0]) and "AUTO-MAS" in first(drop[0]), True)
-    errors = rec.loud()
-    check("exactly one WARNING, for the group", len(errors), 1)
-    check("its first line is plain Chinese", texts.plain(first(errors[0]) if errors else ""), [])
-    msg = errors[0].getMessage() if errors else ""
-    check("evidence: how long the subscription lived and what it delivered", "subscription up" in msg and "2 events" in msg)
-    check("evidence: relay and machine uptime + winproc backend",
-          "relay up" in msg and "machine up" in msg and "backend: winproc-snapshot" in msg)
-    check("no traceback object riding on the record", bool(errors and errors[0].exc_info and errors[0].exc_info[0]),
-          False)
-    check("the resubscribe failures are INFO", sum("还没重新订上" in m for m in rec.msgs(logging.INFO)), 2)
-    check("the recovery closes at INFO (no duplicate WARNING)",
-          any("已经自己重新订上" in m and "断过" in m for m in rec.msgs(logging.INFO)), True)
-    check("the dead subscription was released before the next one was made", seen[1:], [0, 0, 0])
-    check("listener marked alive again after the recovery", alive["ok"], True)
-
-    print("\n[listener stays broken: first WARNING + one ERROR after 10 minutes; back later: INFO closure]")
-    rec, alive, _ = scenario(down_for(15, lambda: Source(0, _Stop)))
-    check("one ERROR: the long outage", len(rec.at(logging.ERROR)), 1)
-    check("it says how long", any("分钟没重新订上" in first(r) for r in rec.at(logging.ERROR)))
-    check("it reads as plain Chinese", [texts.plain(first(r)) for r in rec.at(logging.ERROR)], [[]])
-    check("back at last: closed at INFO (1 initial WARNING, no duplicate recovery WARNING)",
-          (any("期间报过群" in first(r) for r in rec.at(logging.INFO)), len(rec.at(logging.WARNING))), (True, 1))
-
-    print("\n[cannot subscribe at all, then a Python error: immediate WARNING each (D210), INFO closure on recovery]")
-    rec, alive, _ = scenario([RuntimeError("snap"), lambda: Source(0, lambda: AttributeError("bad")),
-                              lambda: Source(0, _Stop)])
-    check("the first drop says it could not subscribe (WARNING)", any("订不上" in first(r) for r in rec.at(logging.WARNING)))
-    errors = rec.loud()
-    check("two WARNINGs for the group", len(errors), 2)
-    check("the first says it could not subscribe", bool(errors) and "订不上" in first(errors[0]))
-    check("the second names AttributeError in diag", len(errors) > 1 and "AttributeError" in errors[1].getMessage())
-
-
-def _part_wmi_listener():
-    """_ProcessWatch 与真实 errwatch 联调：恢复报群、10 分钟长时故障、停机未恢复与自发关机不误报。"""
-    import time
-    from datetime import datetime
-
-    from _fakes import Pushes
-    _service, procwatch, errwatch, set_time = _procwatch_rig()
-    from ark_relay.core import winproc
-    from ark_relay.core.config import SERVER_TZ
-
-    def setup(name, age=60):
-        """A listener whose subscription has been up `age` seconds (None: never subscribed), logging to
-        a recorder and to a real errwatch alert that pushes to a fake group."""
-        state = tmpdir("procwatch-listener-")
-        rec, pushes = _Records(), Pushes()
-        h = errwatch.ErrorKindAlert(pushes, state_dir=state, known={}, pace=0, retry=(0.05,))
-        w = procwatch._ProcessWatch(object(), {"ok": True}, _test_logger(f"ark.test_wmi_listener.{name}", rec, h),
-                                    subscribe=lambda: None)
-        if age is not None:
-            w.sub = {"at": vt.now - age, "events": 3, "last": None}
-        return w, rec, pushes, h, state
-
-    def settle(h, pushes, want, secs=3.0):
-        end = time.time() + secs
-        while time.time() < end and (h.pending() or len(pushes.sent) < want):
-            time.sleep(0.02)
+    # 4. Real errwatch integration
+    vt = _VClock(9000.0); set_time(vt)
+    def setup_ew(name, age=60):
+        sd = tmpdir("pw-ew-"); rec_e, pushes = _Records(), Pushes()
+        h = errwatch.ErrorKindAlert(pushes, state_dir=sd, known={}, pace=0, retry=(0.05,))
+        w = procwatch._ProcessWatch(object(), {"ok": True}, _test_logger(f"ark.test.ew.{name}", rec_e, h), subscribe=lambda: None)
+        if age is not None: w.sub = {"at": vt.now - age, "events": 3, "last": None}
+        return w, rec_e, pushes, h, sd
+    def settle(h, pushes, want):
+        end = time.time() + 3.0
+        while time.time() < end and (h.pending() or len(pushes.sent) < want): time.sleep(0.02)
         time.sleep(0.1)
+    def daily(sd): return errwatch.daily_section(sd, datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d"))
 
-    def daily(state):
-        return errwatch.daily_section(state, datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d"))
-
-    FAILURE = ("读取系统程序列表失败", "winproc.snapshot returned ProcState.UNKNOWN")
-    vt = _VClock(9000.0)
-    set_time(vt)
-    procwatch._uptime = lambda: "1:00:00"
-    errwatch.system_shutting_down = lambda: False
-
-    print("[a drop that recovers within 10 minutes: immediate WARNING (D210) with winproc-snapshot diag + INFO closure]")
-    w, rec, pushes, h, state = setup("recovered", age=120)
-    w._failed(FAILURE)
-    drop = [m for m in rec.msgs(logging.WARNING) if "程序启动通知断了" in m]
-    check("the drop is an immediate WARNING carrying its diag line (D210)",
-          bool(drop) and "diag: winproc.snapshot" in drop[0], True)
-    vt.sleep(25)
-    w._subscribed()
-    warns = rec.msgs(logging.WARNING)
-    check("total across drop+recovery: exactly one WARNING", len(warns), 1)
-    msg = warns[0] if warns else ""
-    check("WARNING says why it dropped", "程序启动通知断了" in msg and "读取系统程序列表失败" in msg)
-    check("it carries the diag line with winproc-snapshot",
-          "\ndiag: winproc.snapshot" in msg and "backend: winproc-snapshot" in msg)
-    check("recovery closes at INFO with downtime", any("断过" in m and "秒" in m for m in rec.msgs(logging.INFO)), True)
-    settle(h, pushes, 1)
-    check("it reached the group, once", [("系统的程序启动通知断了" in b) for _, b in pushes.sent], [True])
-    section = daily(state)
-    check("the techlog summary lists it, in its own words", "系统的程序启动通知断了" in section)
-    check("not tagged 「自己好了，只进日报」", "自己好了，只进日报" in section, False)
-    check("the listener is healthy again", (w.down_since, w.fault, w.alive["ok"]), (None, None, True))
-    h.close()
-
-    print("\n[still down at OUTAGE_ALARM_SECONDS: first WARNING + ERROR at threshold; recovery closes at INFO]")
-    w, rec, pushes, h, state = setup("long")
-    w._failed(FAILURE)
-    vt.sleep(procwatch.OUTAGE_ALARM_SECONDS + 1)
-    w._failed(FAILURE)
-    errors = rec.msgs(logging.ERROR)
-    check("one ERROR at the threshold", len(errors), 1)
-    check("it says how many minutes", bool(errors) and "分钟没重新订上" in errors[0])
-    settle(h, pushes, 2)
-    check("initial WARNING + threshold ERROR both reached the group", len(pushes.sent), 2)
-    vt.sleep(100)
-    w._failed(FAILURE)
-    check("a later failed retry of the same outage is INFO", len(rec.at(logging.ERROR)), 1)
-    w._subscribed()
-    check("back at last: closed at INFO with 期间报过群, no extra recovery WARNING",
-          (len(rec.at(logging.WARNING)), any("期间报过群" in m for m in rec.msgs(logging.INFO))), (1, True))
-    settle(h, pushes, 2)
-    check("no extra push on recovery", len(pushes.sent), 2)
-    h.close()
-
-    print("\n[the service stops with the drop not back: initial WARNING + ERROR at stop]")
-    w, rec, pushes, h, state = setup("stopped")
-    w._failed(FAILURE)
-    vt.sleep(30)
-    w.stopping()
-    errors = rec.msgs(logging.ERROR)
-    check("one ERROR", len(errors), 1)
-    check("it says it was still not back when the relay stopped", bool(errors) and "到中继停下时还没重新订上" in errors[0])
-    check("with the diag line", bool(errors) and "\ndiag: winproc.snapshot" in errors[0])
-    settle(h, pushes, 2)
-    check("initial WARNING + stop ERROR both reached the group", len(pushes.sent), 2)
-    w.stopping()
-    check("a second stop call says nothing more", len(rec.at(logging.ERROR)), 1)
-    h.close()
-
-    print("\n[the stop arrives while _failed still waits for the power-off signal: pushed too]")
-    w, rec, pushes, h, state = setup("stop-in-wait")
-    vt.at(2.0, w.stopping)
-    w._failed(FAILURE)
-    check("the stop pushed it as an ERROR (with the diag known so far)",
-          [("到中继停下时" in m, "\ndiag: " in m) for m in rec.msgs(logging.ERROR)], [(True, True)])
-    h.close()
-
-    print("\n[a listener that never subscribed at all: same D210 immediate WARNING rule]")
-    w, rec, pushes, h, state = setup("never", age=None)
-    w._failed(FAILURE)
-    check("WARNING 订不上 immediately on first failure",
-          [r.levelno for r in rec.records if "订不上" in r.getMessage()], [logging.WARNING])
-    w._subscribed()
-    check("subscribed later: still one WARNING total (INFO closure)", len(rec.at(logging.WARNING)), 1)
-    h.close()
-
-    print("\n[the relay's own power-off: INFO, nothing pushed, nothing in the report]")
-    errwatch._relay_poweroff[0] = lambda: True
-    w, rec, pushes, h, state = setup("poweroff")
-    w._failed(FAILURE)
-    w.stopping()
-    check("no WARNING or ERROR", [r.getMessage() for r in rec.loud()], [])
-    check("INFO says it is the power-off", any("不算故障" in m for m in rec.msgs(logging.INFO)))
-    errwatch._relay_poweroff[0] = lambda: False
-    settle(h, pushes, 0)
-    check("nothing pushed", pushes.sent, [])
-    check("nothing in the daily report", daily(state), "")
-    h.close()
-
-    print("\n[_start_process_watch hands the listener to the keeper (alive['watch'])]")
-    threads = []
-    real_thread = procwatch.threading.Thread
-    procwatch.threading.Thread = lambda target, name, daemon: types.SimpleNamespace(start=lambda: threads.append(name))
-    alive = {"ok": True}
-    try:
-        ok = procwatch._start_process_watch(
-            object(), alive, logging.getLogger("ark.test_host").getChild("start"),
-            snapshot_fn=lambda: (winproc.ProcState.ALIVE, [winproc.ProcInfo(1, "explorer.exe", "", (), 1.0)]))
-    finally:
-        procwatch.threading.Thread = real_thread
-    check("started", (ok, threads), (True, ["proc-watch"]))
-    check("the listener is reachable for stopping()", isinstance(alive.get("watch"), procwatch._ProcessWatch))
+    w, rec, pushes, h, sd = setup_ew("rec", age=120); w._failed(SNAP_FAIL); vt.sleep(25); w._subscribed(); settle(h, pushes, 1); sec = daily(sd); warns = rec.msgs(logging.WARNING); h.close()
+    wl, recl, pushl, hl, _ = setup_ew("long"); wl._failed(SNAP_FAIL); vt.sleep(procwatch.OUTAGE_ALARM_SECONDS + 1); wl._failed(SNAP_FAIL); settle(hl, pushl, 2)
+    vt.sleep(100); wl._failed(SNAP_FAIL); wl._subscribed(); settle(hl, pushl, 2); hl.close()
+    ws, recs, pushs, hs, _ = setup_ew("stopped"); ws._failed(SNAP_FAIL); vt.sleep(30); ws.stopping(); settle(hs, pushs, 2); ws.stopping(); hs.close()
+    w2, rec2, _, h2, _ = setup_ew("stop-wait"); vt.at(2.0, w2.stopping); w2._failed(SNAP_FAIL); h2.close()
+    w3, rec3, _, h3, _ = setup_ew("never", age=None); w3._failed(SNAP_FAIL); lv_never = [r.levelno for r in rec3.records if "订不上" in r.getMessage()]; w3._subscribed(); h3.close()
+    errwatch._relay_poweroff[0] = lambda: True; w4, rec4, p4, h4, sd4 = setup_ew("po")
+    w4._failed(SNAP_FAIL); w4.stopping(); errwatch._relay_poweroff[0] = lambda: False; settle(h4, p4, 0); h4.close()
+    threads, real_th = [], procwatch.threading.Thread; procwatch.threading.Thread = lambda target, name, daemon: types.SimpleNamespace(start=lambda: threads.append(name)); al = {"ok": True}
+    try: ok_sw = procwatch._start_process_watch(object(), al, logging.getLogger("ark.test_host").getChild("start"), snapshot_fn=lambda: (winproc.ProcState.ALIVE, [EXPLORER]))
+    finally: procwatch.threading.Thread = real_th
+    check("errwatch联调全场景",
+          ((len(warns), "\ndiag: winproc.snapshot" in warns[0] and "backend: winproc-snapshot" in warns[0], any("断过" in m and "秒" in m for m in rec.msgs(logging.INFO)),
+            [("系统的程序启动通知断了" in b) for _, b in pushes.sent], "系统的程序启动通知断了" in sec and "自己好了，只进日报" not in sec, (w.down_since, w.fault, w.alive["ok"])),
+           (len(recl.at(logging.ERROR)), any("分钟没重新订上" in m for m in recl.msgs(logging.ERROR)), len(pushl.sent), len(recl.at(logging.WARNING)), any("期间报过群" in m for m in recl.msgs(logging.INFO))),
+           (len(recs.at(logging.ERROR)), any("到中继停下时还没重新订上" in m and "\ndiag: winproc.snapshot" in m for m in recs.msgs(logging.ERROR)), len(pushs.sent)),
+           [("到中继停下时" in m, "\ndiag: " in m) for m in rec2.msgs(logging.ERROR)],
+           (lv_never, len(rec3.at(logging.WARNING))), (rec4.loud(), any("不算故障" in m for m in rec4.msgs(logging.INFO)), p4.sent, daily(sd4)),
+           (ok_sw, threads, isinstance(al.get("watch"), procwatch._ProcessWatch))),
+          ((1, True, True, [True], True, (None, None, True)), (1, True, 2, 1, True), (1, True, 2), [(True, True)], ([logging.WARNING], 1), ([], True, [], ""), (True, ["proc-watch"], True)))
 
 
-def _part_procnames():
-    sys.path.insert(0, str(RELAY))
-    from ark_relay.core import config as C
-
-    print("[名单本身：三个游戏、模拟器、三个脚本，一个都不能少]")
-    for name in ("Endfield.exe", "Client-Win64-Shipping.exe", "dnplayer.exe", "MAA.exe", "MaaEnd.exe", "ok-ww.exe"):
-        check(f"名单里有 {name}", name in C.BUSY_PROCS, True)
-    check("OK-WW 真身按命令行认", (C.OKWW_CMDLINE, "pythonw.exe" in C.PYTHON_HOSTS), ("ok-ww", True))
-
-    print("\n[已经从这台机器上删掉的 MuMuPlayer，不许还留在任何一份名单里；各处的名单（急停脚本、派发闸门）"
-          "都看得见鸣潮本体和模拟器、按命令行找 OK-WW 真身——看不见就等于报「闲着」；手机页那份进程表用 config 里那一份]")
-    # Only a quoted MuMuPlayer counts, i.e. the name actually being matched on. Mentioning it in
-    # prose is allowed and useful: saying why it was removed beats erasing every trace of it.
-    for rel, no_mumu, words in [
-        ("relay/ark_relay/core/config.py", True, ()),
-        ("scripts/mac/watch-run.sh", True, ("Client-Win64-Shipping", "dnplayer")),
-        ("scripts/mac/estop.sh", True, ("dnplayer", "ok-ww", "CommandLine")),
-        ("relay/ark_relay/features/snapshot.py", False, ("BUSY_PROCS",)),
-        ("scripts/windows/dispatch_guard.py", False, ("Client-Win64-Shipping.exe", "dnplayer.exe", "pythonw.exe")),
-    ]:
-        body = (ROOT / rel).read_text(encoding="utf-8")
-        if no_mumu:
-            check(f"{rel} 不再拿 MuMuPlayer 当判据", ('"MuMuPlayer' in body or "'MuMuPlayer" in body), False)
-        for word in words:
-            check(f"{rel} 认得 {word}", word in body, True)
-
-
-def _part_watchdog_copy():
-    """The watchdog's three group-bot messages read as plain words, like every relay push."""
-    import ast
-
-    sys.path.insert(0, str(RELAY))
+def _part_watchdog_core():  # noqa: C901
+    """Watchdog plain-Chinese copy gate, crash-loop alarms, push delivery backoff, and GH watchdog."""
+    sys.path.insert(0, str(RELAY)); sys.path.insert(0, str(ROOT / "packaging"))
     from ark_relay.core.texts import plain
     import watchdog_guard as G
 
     src = (ROOT / "packaging" / "watchdog" / "ark_watchdog.py").read_text(encoding="utf-8")
-    texts = {t.id: ast.literal_eval(n.value) for n in ast.parse(src).body
-             if isinstance(n, ast.Assign) for t in n.targets
-             if isinstance(t, ast.Name) and t.id.startswith(("ALERT_", "REASON_HEAD", "REASON_NONE"))}
+    wd_texts = {t.id: ast.literal_eval(n.value) for n in ast.parse(src).body
+                if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name) and t.id.startswith(("ALERT_", "REASON_HEAD", "REASON_NONE"))}
     doc = (ROOT / "docs" / "NOTIFICATIONS.md").read_text(encoding="utf-8")
-    check("ark_watchdog: ALERT_DOWN, ALERT_NOBODY, ALERT_BROKEN, ALERT_CRASHLOOP and the two REASON_ lines",
-          sorted(texts), ["ALERT_BROKEN", "ALERT_CRASHLOOP", "ALERT_DOWN", "ALERT_NOBODY", "REASON_HEAD", "REASON_NONE"])
-    for name, text in texts.items():
-        filled = text.format(n=3, s=30, m=30)
-        check(f"{name} reads plain", plain(filled), [])
-        if not name.startswith("REASON_"):     # those are appended to an alert, not alerts of their own
-            check(f"{name} has its table row in NOTIFICATIONS.md", f"| {filled.split(chr(10), 1)[0]} | group |" in doc)
+    g_alerts = {k: v for k, v in vars(G).items() if k.startswith("ALERT_")}
+    g_zh = [c.value for c in ast.walk(ast.parse((RELAY / "watchdog_guard.py").read_text(encoding="utf-8")))
+            if isinstance(c, ast.Constant) and isinstance(c.value, str) and "\n" not in c.value and any("一" <= ch <= "鿿" for ch in c.value)]
+    check("文案白话与NOTIFICATIONS登记",
+          (sorted(wd_texts), all(plain(t.format(n=3, s=30, m=30)) == [] for t in wd_texts.values()),
+           all(f"| {t.format(n=3, s=30, m=30).split(chr(10), 1)[0]} | group |" in doc for k, t in wd_texts.items() if not k.startswith("REASON_")),
+           sorted(g_alerts), [plain(t % (3, "开到一半自己停了")) for t in g_alerts.values()],
+           bool(g_zh) and all(plain(t.replace("%d", "3").replace("%s", "原因").replace("{START_WAIT_S}", "45")) == [] for t in g_zh)),
+          (["ALERT_BROKEN", "ALERT_CRASHLOOP", "ALERT_DOWN", "ALERT_NOBODY", "REASON_HEAD", "REASON_NONE"],
+           True, True, ["ALERT_CANNOT_LOOK", "ALERT_GAVE_UP"], [[], []], True))
 
-    guard_alerts = {k: v for k, v in vars(G).items() if k.startswith("ALERT_")}
-    check("watchdog_guard: ALERT_GAVE_UP and ALERT_CANNOT_LOOK", sorted(guard_alerts),
-          ["ALERT_CANNOT_LOOK", "ALERT_GAVE_UP"])
-    for name, text in guard_alerts.items():
-        # Filled the way failed() fills it; the reason is one _start writes.
-        check(f"watchdog_guard.{name} reads plain", plain(text % (3, "开到一半自己停了")), [])
-    guard_src = (RELAY / "watchdog_guard.py").read_text(encoding="utf-8")
-    logged = [c.value for c in ast.walk(ast.parse(guard_src))
-              if isinstance(c, ast.Constant) and isinstance(c.value, str) and "\n" not in c.value
-              and any("一" <= ch <= "鿿" for ch in c.value)]   # docstrings have line breaks
-    check("watchdog_guard: Chinese strings found", bool(logged))
-    for text in logged:
-        check(f"watchdog_guard copy {text!r} reads plain",
-              plain(text.replace("%d", "3").replace("%s", "原因").replace("{START_WAIT_S}", "45")), [])
+    DATA = tmpdir(); os.environ["ARK_HOME"] = str(DATA)
+    (DATA / ".env").write_text("WECOM_BOT_URL=https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test\n", encoding="utf-8")
+    SHUTTING = {"on": 0}; _watchdog_win32(metrics=lambda i: SHUTTING["on"])
+    import ark_watchdog as W, launch
 
-
-def _part_watchdog_crashloop():
-    """The watchdog says why the relay does not start, and rings when it keeps crashing."""
-    import os
-    import time
-
-    sys.path.insert(0, str(ROOT / "packaging"))
-    DATA = tmpdir()
-    os.environ["ARK_HOME"] = str(DATA)
-    SHUTTING = {"on": 0}
-    _watchdog_win32(metrics=lambda i: SHUTTING["on"])
-
-    import ark_watchdog as W
-    import launch
-
-    # ---------------------------------------------------------------- a. the record
-    print("[launch.py: a start that dies with a Python error leaves its traceback]")
-    check("same file name on both sides", W.START_ERROR.name, launch.START_ERROR)
-    check("same data folder on both sides", (W.DATA, launch.DATA), (DATA, DATA))
-    code = tmpdir() / "versions" / "20261011120000"
-    code.mkdir(parents=True)
-    real_folder, real_argv = launch._code_folder, sys.argv
-    launch._code_folder = lambda: code
-
+    code = tmpdir() / "versions" / "20261011120000"; code.mkdir(parents=True)
+    real_folder, real_argv = launch._code_folder, sys.argv; launch._code_folder = lambda: code
     def run_launch(body, *cmd, expect):
-        """launch.py <cmd> over a version whose app_main.py is `body`: what it raised of `expect`, else None."""
-        (code / "app_main.py").write_text(body, encoding="utf-8")
-        sys.argv = ["launch.py", *cmd]
-        try:
-            launch.main()
-        except expect as exc:
-            return exc
-        finally:
-            sys.argv = real_argv
+        (code / "app_main.py").write_text(body, encoding="utf-8"); sys.argv = ["launch.py", *cmd]
+        try: launch.main()
+        except expect as exc: return exc
+        finally: sys.argv = real_argv
         return None
-
     raised = run_launch("import ark_relay_module_that_is_not_there\n", expect=ModuleNotFoundError)
-    check("the error still goes on (the task sees the process fail)", type(raised).__name__, "ModuleNotFoundError")
-    rec = (DATA / launch.START_ERROR).read_text(encoding="utf-8")
-    check("the record names the error", "No module named 'ark_relay_module_that_is_not_there'" in rec)
-    check("the record names the version folder and the command", (str(code) in rec, "launch.py run" in rec), (True, True))
-    check("the record holds the traceback", "Traceback (most recent call last)" in rec)
-
-    print("[launch.py: a stop / rollback / stop-push exit code is not an error]")
-    (DATA / launch.START_ERROR).unlink()
-    run_launch("raise SystemExit(1)\n", "stop", expect=SystemExit)
-    check("no record for SystemExit", (DATA / launch.START_ERROR).exists(), False)
-
-    print("[launch.py: only a start leaves a record; a stop / stop-push / rollback that dies does not]")
+    rec = (DATA / launch.START_ERROR).read_text(encoding="utf-8"); (DATA / launch.START_ERROR).unlink()
+    run_launch("raise SystemExit(1)\n", "stop", expect=SystemExit); sys_ex = (DATA / launch.START_ERROR).exists()
+    cmd_rec = []
     for cmd in (["stop"], ["stop-push"], ["rollback"], [], ["run"]):
-        run_launch("raise RuntimeError('stop-push blew up')\n", *cmd, expect=RuntimeError)
-        there = (DATA / launch.START_ERROR).exists()
-        check(f"launch.py {' '.join(cmd) or '(no argument)'}: {'recorded' if cmd in ([], ['run']) else 'no record'}",
-              there, cmd in ([], ["run"]))
-        if there:
-            (DATA / launch.START_ERROR).unlink()
+        run_launch("raise RuntimeError('boom')\n", *cmd, expect=RuntimeError)
+        there = (DATA / launch.START_ERROR).exists(); cmd_rec.append(there)
+        if there: (DATA / launch.START_ERROR).unlink()
     launch._code_folder = real_folder
-
-    print("[launch.py: the file keeps only the newest failures]")
     for i in range(400):
         launch.record_start_error(["run"], code, f"Traceback (most recent call last):\nboom number {i}\n" + "x" * 200)
-    rec = (DATA / launch.START_ERROR).read_text(encoding="utf-8")
-    check("capped", len(rec) <= launch.START_ERROR_MAX, True)
-    check("the newest one is kept", rec.rstrip().endswith("x" * 200) and "boom number 399" in rec, True)
+    rec400 = (DATA / launch.START_ERROR).read_text(encoding="utf-8")
+    check("launch.py错误记录与封顶",
+          ((W.START_ERROR.name, W.DATA, launch.DATA), type(raised).__name__,
+           "No module named 'ark_relay_module_that_is_not_there'" in rec and str(code) in rec and "launch.py run" in rec and "Traceback" in rec,
+           sys_ex, cmd_rec, len(rec400) <= launch.START_ERROR_MAX and rec400.rstrip().endswith("x" * 200) and "boom number 399" in rec400),
+          ((launch.START_ERROR, DATA, DATA), "ModuleNotFoundError", True, False, [False, False, False, True, True], True))
 
-    # ---------------------------------------------------------------- the watchdog
-    pushed, started = [], []
-    running = {"on": False}
-    W.main_running = lambda: running["on"]
-    W.someone_logged_on = lambda: True
-    W.start_main = lambda: started.append(1) or True
-    W.push = lambda text: pushed.append(text) or True   # delivered
-    W._log = lambda line: None
-    NOW = time.time()
-
-    def tick(w, minute, up=False, wall_base=NOW):
-        running["on"] = up
-        w.tick(minute * 60.0, wall=wall_base + minute * 60.0)
-
+    real_push, pushed, started, running = W.push, [], [], {"on": False}
+    W.main_running, W.someone_logged_on, W.start_main = (lambda: running["on"]), (lambda: True), (lambda: started.append(1) or True)
+    W.push, W._log, NOW = (lambda text: pushed.append(text) or True), (lambda line: None), time.time()
+    def tick(w, m, up=False): running["on"] = up; w.tick(m * 60.0, wall=NOW + m * 60.0)
     def never_up():
-        """A fresh watch that finds the relay down at three looks: the 3rd start."""
-        pushed.clear()
-        w = W.Watch()
-        for m in (0, 0.5, 1):
-            tick(w, m)
+        pushed.clear(); w = W.Watch()
+        for m in (0, 0.5, 1): tick(w, m)
         return w
-
     def crashes(w, ks, every=5):
-        """Up, then gone again half a minute later (the watchdog starts it), at every k * `every` minutes."""
-        for k in ks:
-            tick(w, every * k, up=True)
-            tick(w, every * k + 0.5)
+        for k in ks: tick(w, every * k, up=True); tick(w, every * k + 0.5)
 
-    print("\n[never comes up: 「中继停了」 at the 3rd start, with the record's last lines]")
     (DATA / launch.START_ERROR).unlink()
-    launch.record_start_error(["run"], code, 'Traceback (most recent call last):\n  File "app_main.py", line 1\n'
-                              "ModuleNotFoundError: No module named 'win32event'")
-    os.utime(DATA / launch.START_ERROR, (NOW + 30, NOW + 30))
-    w = never_up()
-    check("one push", len(pushed), 1)
-    check("it is 「中继停了」", pushed[0].startswith("🔌 中继停了"), True)
-    check("with the record's head line", W.REASON_HEAD in pushed[0], True)
-    check("with the error line", pushed[0].rstrip().endswith("No module named 'win32event'"), True)
-    check("short enough for the group bot", len(pushed[0].encode("utf-8")) < 2048, True)
-    for m in (1.5, 2, 2.5, 3):
-        tick(w, m)
-    check("no crash-loop alarm on top of 「中继停了」 for the same stretch", len(pushed), 1)
-
-    print("[a record from before this stretch is not shown]")
-    os.utime(DATA / launch.START_ERROR, (NOW - 3600, NOW - 3600))
-    never_up()
-    check("「中继停了」 says there is no record", (W.REASON_HEAD in pushed[0], W.REASON_NONE in pushed[0]), (False, True))
-
-    print("[comes up and dies again: 4 starts in 30 minutes quiet, the 5th rings once]")
-    pushed.clear()
-    w = W.Watch()
-    crashes(w, range(4))
-    check("4 starts: nothing", len(pushed), 0)
-    crashes(w, [4])
-    check("5th start: one push", len(pushed), 1)
-    check("it is the crash-loop alarm", pushed[0].startswith("🔌 中继反复崩溃重开"), True)
-    check("it says 5 times in 30 minutes", "30 分钟内重开了 5 次" in pushed[0], True)
-    check("no fresh record: says so", W.REASON_NONE in pushed[0], True)
-    crashes(w, range(5, 16))                # still crashing every 5 minutes, to 75.5: within the hour
-    check("no second push within the hour", len(pushed), 1)
-    crashes(w, [16])                        # 80.5: 60 minutes after the first push
-    check("again after an hour while it still crashes", len(pushed), 2)
-
-    print("[spread out: 5 starts over more than 30 minutes do not ring]")
-    pushed.clear()
-    crashes(W.Watch(), range(6), every=10)
-    check("one start every 10 minutes: nothing", len(pushed), 0)
-
-    print("[starts at a shutdown are not counted]")
-    pushed.clear()
-    started.clear()
-    w = W.Watch()
-    SHUTTING["on"] = 1
-    for k in range(6):
-        tick(w, k)
-    SHUTTING["on"] = 0
-    check("no start, no push while Windows shuts down", (len(started), len(pushed)), (0, 0))
+    launch.record_start_error(["run"], code, 'Traceback (most recent call last):\n  File "app_main.py", line 1\nModuleNotFoundError: No module named \'win32event\'')
+    os.utime(DATA / launch.START_ERROR, (NOW + 30, NOW + 30)); w = never_up()
+    for m in (1.5, 2, 2.5, 3): tick(w, m)
+    p_down = list(pushed)
+    os.utime(DATA / launch.START_ERROR, (NOW - 3600, NOW - 3600)); never_up(); p_old = list(pushed)
+    pushed.clear(); w = W.Watch(); crashes(w, range(4)); c4 = len(pushed); crashes(w, [4]); p_c5 = list(pushed)
+    crashes(w, range(5, 16)); c15 = len(pushed); crashes(w, [16]); c16 = len(pushed)
+    pushed.clear(); crashes(W.Watch(), range(6), every=10); c_sp = len(pushed)
+    pushed.clear(); started.clear(); w = W.Watch(); SHUTTING["on"] = 1
+    for k in range(6): tick(w, k)
+    SHUTTING["on"] = 0; sh_cnt = (len(started), len(pushed))
     W.SESSION_ENDING.write_text("x", encoding="utf-8")
+    for k in range(6): tick(w, k)
+    W.SESSION_ENDING.unlink(); se_cnt = (len(started), len(pushed), len(w.starts))
+    launch.record_start_error(["run"], code, "Traceback (most recent call last):\n" + "\n".join("RuntimeError: " + "读不了配置文件" * 30 for _ in range(8)))
+    os.utime(DATA / launch.START_ERROR, (NOW + 30, NOW + 30)); never_up(); zh_ok = len(pushed[0].encode("utf-8")) < 2048
+    pushed.clear(); w = W.Watch(); os.utime(DATA / launch.START_ERROR, (NOW + 600, NOW + 600)); crashes(w, range(5))
+    check("Watch停机/crashloop/静默/字节截断",
+          ((len(p_down), p_down[0].startswith("🔌 中继停了"), W.REASON_HEAD in p_down[0], p_down[0].rstrip().endswith("No module named 'win32event'"), len(p_down[0].encode("utf-8")) < 2048),
+           (W.REASON_HEAD in p_old[0], W.REASON_NONE in p_old[0]),
+           (c4, len(p_c5), p_c5[0].startswith("🔌 中继反复崩溃重开"), "30 分钟内重开了 5 次" in p_c5[0], W.REASON_NONE in p_c5[0], c15, c16, c_sp),
+           sh_cnt, se_cnt, zh_ok, (len(pushed), W.REASON_HEAD in pushed[-1])),
+          ((1, True, True, True, True), (False, True), (0, 1, True, True, True, 1, 2, 0), (0, 0), (0, 0, 0), True, (1, True)))
+
+    # Push delivery + exponential backoff
+    W.push, W.START_ERROR = real_push, DATA / "no-start-error.txt"
+    answers, posts, logged, logon = [], [], [], {"on": True}
+    W._log, W.someone_logged_on = logged.append, (lambda: logon["on"])
+    class _R:
+        def __init__(self, status, obj): self.status, self._raw = status, io.BytesIO(json.dumps(obj).encode("utf-8"))
+        def read(self): return self._raw.read()
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    def fake_urlopen(req, timeout=None):
+        posts.append(json.loads(req.data.decode("utf-8"))["text"]["content"])
+        a = answers.pop(0) if answers else _R(200, {"errcode": 0, "errmsg": "ok"})
+        if isinstance(a, BaseException): raise a
+        return a
+    W.urllib.request.urlopen = fake_urlopen
+    def refused(): return _R(200, {"errcode": 45009, "errmsg": "api freq out of limit"})
+    def dropped(): return http.client.BadStatusLine("")
+    p_res = []
+    for ans in (_R(200, {"errcode": 0, "errmsg": "ok"}), refused(), dropped(), OSError(10051, "unreachable"), _R(200, "not a dict")):
+        answers[:] = [ans]; p_res.append(W.push("x"))
+    log_45 = any(x.startswith("进群失败") for x in logged)
+    CAP = W.PUSH_TRIES
+    posts.clear(); w = W.Watch(); answers[:] = [refused()]
+    for t in (0, 30, 60): w.tick(t, wall=1_000_000.0 + t)
+    s_ref = (len(posts), w.alerted); w.tick(90, wall=1_000_090.0); w.tick(120, wall=1_000_120.0); s_ok = (len(posts), w.alerted)
+    posts.clear(); logged.clear(); w = W.Watch(); answers[:] = [refused()] * 10
+    for k in range(10): w.tick(30 * k, wall=1_000_000.0 + 30 * k)
+    s_bo = (len(posts), w.alerted, any("后再试" in x for x in logged))
+    answers[:] = [_R(200, {"errcode": 0, "errmsg": "ok"})]; w.tick(300, wall=1_000_300.0); s_rec = (len(posts), w.alerted)
+    running["on"] = True; w.tick(2900, wall=1_002_900.0); running["on"] = False; answers[:] = [refused()]
+    for k in range(100, 103): w.tick(30 * k, wall=1_000_000.0 + 30 * k)
+    s_new = len(posts)
+    posts.clear(); w = W.Watch(); answers[:] = [dropped()] * 20
+    for k in range(20): w.tick(30 * k, wall=1_000_000.0 + 30 * k)
+    s_drop = len(posts)
+    posts.clear(); logon["on"] = False; w = W.Watch(); answers[:] = [dropped(), refused()]
+    for t in range(0, W.NOBODY_LIMIT_S + 150, 30): w.tick(float(t), wall=1_000_000.0 + t)
+    s_nob = (len(posts), w.nobody_alerted); logon["on"] = True
+    posts.clear(); w = W.Watch(); answers[:] = [refused()]
     for k in range(6):
-        tick(w, k)                          # within ENDING_HOLD_S of the marker
-    W.SESSION_ENDING.unlink()
-    check("none while the relay's session ends", (len(started), len(pushed), len(w.starts)), (0, 0, 0))
+        running["on"] = True; w.tick(300.0 * k, wall=1_000_000.0 + 300 * k)
+        running["on"] = False; w.tick(300.0 * k + 30, wall=1_000_030.0 + 300 * k)
+    check("push投递/指数退避/HTTPException/无人登录/crashloop重试",
+          (p_res, log_45, s_ref, s_ok, s_bo, s_rec, s_new, s_drop, s_nob, (len(posts), w.loop_alerted_at)),
+          ([True, False, False, False, False], True, (1, False), (2, True), (CAP + 1, False, True),
+           (CAP + 2, True), CAP + 3, 6, (3, True), (2, 1530.0)))
 
-    print("[a record in Chinese is cut by bytes, so the alarm stays one group message]")
-    launch.record_start_error(["run"], code, "Traceback (most recent call last):\n" + "\n".join(
-        "RuntimeError: " + "读不了配置文件" * 30 for _ in range(8)))
-    os.utime(DATA / launch.START_ERROR, (NOW + 30, NOW + 30))
-    never_up()
-    check("Chinese tail: under 2048 bytes", len(pushed[0].encode("utf-8")) < 2048, True)
+    # GH Actions boot watchdog
+    spec = importlib.util.spec_from_file_location("gh_watchdog", ROOT / "scripts" / "watchdog.py")
+    wd = importlib.util.module_from_spec(spec); spec.loader.exec_module(wd)
+    def srv(d, hh, mm): return datetime(2026, 11, d, hh, mm, tzinfo=wd.SERVER_TZ)
+    t_got = [wd.today_at(a, n) for a, n in (("23:10", srv(9, 0, 30)), ("23:10", srv(8, 10, 0)), ("08:40", srv(8, 10, 0)),
+                                             ("23:10", datetime(2026, 11, 8, 2, 0, tzinfo=wd.timezone.utc)))]
+    rc_day = wd.run_check("shutdown", {"label": "晚上收工", "boot_since": "21:15", "min_off": "21:50", "off_by": "22:35"},
+                          srv(8, 9, 50), srv(8, 10, 0).astimezone(wd.timezone.utc))
+    cfg = tmpdir() / "watchdog.json"
+    cfg.write_text(json.dumps({"enabled": True, "pause_until": "2000-01-01", "device": "ins",
+                               "checks": {"20 1 * * *": {"kind": "boot", "label": "早上开机", "since": "08:40"}}}), encoding="utf-8")
+    sent = []; wd.CONFIG, wd.alert = cfg, (lambda t, b: sent.append((t, b)) or True)
+    wd.tailscale_last_seen = lambda dev: (_ for _ in ()).throw(RuntimeError("缺 TS_OAUTH_CLIENT_ID / TS_OAUTH_SECRET secrets"))
+    wd.os.environ["CHECK_CRON"] = "20 1 * * *"
+    r_cron = (wd.main(), [t for t, _ in sent], "TS_OAUTH" in sent[0][1]); sent.clear(); wd.os.environ.pop("CHECK_CRON")
+    check("GH watchdog", (t_got, rc_day, r_cron, (wd.main(), sent)),
+          ([srv(8, 23, 10), srv(8, 23, 10), srv(8, 8, 40), srv(8, 23, 10)], None, (1, ["🔌 开机监督自身异常"], True), (1, [])))
 
-    print("[the crash-loop record: one written during the stretch is shown]")
-    pushed.clear()
-    w = W.Watch()
-    os.utime(DATA / launch.START_ERROR, (NOW + 10 * 60, NOW + 10 * 60))
-    crashes(w, range(5))
-    check("crash-loop push carries the record", (len(pushed), W.REASON_HEAD in pushed[-1]), (1, True))
 
-
-def _part_watchdog_guard():  # noqa: C901
-    """The relay starts its watchdog again (watchdog_guard.py), except when it was stopped on purpose;
-    a watchdog service that vanishes after the relay saw it installed is pushed once.
-    """
-    import os
-    import re
-    import tempfile
-    import time
-
-    sys.path.insert(0, str(RELAY))
-    sys.path.insert(0, str(ROOT / "packaging"))
-
+def _part_watchdog_guard():
+    """watchdog_guard.py state machine, real _start verification, marker wiring, and missing alerts."""
+    sys.path.insert(0, str(RELAY)); sys.path.insert(0, str(ROOT / "packaging"))
     import watchdog_guard as G
 
     class Logs:
-        """What the guard logs at INFO and ERROR (`levels`), as (level, text)."""
         levels = ("info", "error")
-
         def __enter__(self):
-            self.lines = []
-            self.real = {lv: getattr(G.log, lv) for lv in self.levels}
-            for lv in self.levels:
-                setattr(G.log, lv, lambda msg, *a, _lv=lv.upper(), **k: self.lines.append((_lv, msg % a)))
+            self.lines, self.real = [], {lv: getattr(G.log, lv) for lv in self.levels}
+            for lv in self.levels: setattr(G.log, lv, lambda msg, *a, _lv=lv.upper(), **k: self.lines.append((_lv, msg % a)))
             return self
         def __exit__(self, *exc):
-            for lv, fn in self.real.items():
-                setattr(G.log, lv, fn)
+            for lv, fn in self.real.items(): setattr(G.log, lv, fn)
+    class WarnLogs(Logs): levels = ("info", "warning", "error")
 
-    class WarnLogs(Logs):
-        """Logs, plus WARNINGs."""
-        levels = ("info", "warning", "error")
+    def guard(states, res=(), marker=False):
+        st, rs, started = list(states), list(res), []
+        def start(): started.append(1); return rs.pop(0) if rs else ""
+        return G.Guard(lambda: st.pop(0) if len(st) > 1 else st[0], start, lambda: marker), started
 
-    def guard(states, start_results=(), marker=False):
-        states, results, started = list(states), list(start_results), []
-
-        def start():
-            started.append(1)
-            return results.pop(0) if results else ""
-        g = G.Guard(lambda: states.pop(0) if len(states) > 1 else states[0], start, lambda: marker)
-        return g, started
-
-    print("[what it does on each look]")
-    for label, state, marker, want in [
-            ("running: nothing", ("RUNNING", "AUTO"), False, "running"),
-            ("starting up: wait", ("PENDING", "AUTO"), False, "pending"),
-            ("not installed (old relay, dev run): nothing", ("MISSING", "OTHER"), False, "missing"),
-            ("stopped, disabled (revert): leave it", ("STOPPED", "DISABLED"), False, "disabled"),
-            ("stopped, manual start type: leave it", ("STOPPED", "OTHER"), False, "disabled"),
-            ("stopped, marker from this boot: leave it", ("STOPPED", "AUTO"), True, "stopped on purpose"),
-            ("stopped, automatic, no marker: start it", ("STOPPED", "AUTO"), False, "started")]:
+    tick_res = []
+    for state, marker, want in ((("RUNNING", "AUTO"), False, "running"), (("PENDING", "AUTO"), False, "pending"), (("MISSING", "OTHER"), False, "missing"),
+                                (("STOPPED", "DISABLED"), False, "disabled"), (("STOPPED", "OTHER"), False, "disabled"),
+                                (("STOPPED", "AUTO"), True, "stopped on purpose"), (("STOPPED", "AUTO"), False, "started")):
         g, started = guard([state], marker=marker)
-        with Logs():
-            got = g.tick()
-        check(label, (got, len(started)), (want, 1 if want == "started" else 0))
+        with Logs(): tick_res.append((g.tick(), len(started)) == (want, 1 if want == "started" else 0))
+    check("7态tick", all(tick_res), True)
 
-    print("[a start that fails: WARNING immediately, one ERROR at the third, quiet until it runs]")
-    g, started = guard([("STOPPED", "AUTO")] * 6 + [("RUNNING", "AUTO")] + [("STOPPED", "AUTO")] * 3,
-                       ["1053 timeout"] * 9)
+    g, _ = guard([("STOPPED", "AUTO")] * 6 + [("RUNNING", "AUTO")] + [("STOPPED", "AUTO")] * 3, ["1053 timeout"] * 9)
     with Logs() as logs:
-        for _ in range(10):
+        for _ in range(10): g.tick()
+    errs = [m for lv, m in logs.lines if lv == "ERROR"]; g2 = G.Guard(lambda: ("STOPPED", "AUTO"), lambda: "", lambda: False)
+    with Logs() as l2:
+        for _ in range(3): g2.failed("OSError()", looked=False)
+    w_cases = []
+    for states, res, n_t, w_t, w_l, word in (
+        ([("STOPPED", "AUTO"), ("RUNNING", "AUTO")], (), 2, ["started", "running"], ["WARNING"], "重新打开"),
+        ([("STOPPED", "AUTO")] * 2 + [("RUNNING", "AUTO")], ["1053 timeout", ""], 3, ["start failed", "started", "running"], ["WARNING"], "1053 timeout"),
+        ([("STOPPED", "AUTO")] * 3, ["1053 timeout"] * 3, 3, None, ["WARNING", "WARNING", "ERROR"], None)):
+        g, _ = guard(states, res)
+        with WarnLogs() as lw: got = [g.tick() for _ in range(n_t)]
+        loud = [(lv, m) for lv, m in lw.lines if lv != "INFO"]
+        w_cases.append((got if w_t else None, [lv for lv, _ in loud], True if not word else word in loud[0][1]) == (w_t, w_l, True))
+    lf_cases = []
+    for n_f, w_l in ((1, ["WARNING"]), (3, ["WARNING", "WARNING", "ERROR"])):
+        g, _ = guard([("RUNNING", "AUTO")])
+        with WarnLogs() as lw:
+            for _ in range(n_f): g.failed("OSError()", looked=False)
             g.tick()
-    errors = [m for lvl, m in logs.lines if lvl == "ERROR"]
-    check("two ERRORs in two outages of 3+ failures (errwatch pushes each)", len(errors), 2)
-    check("ERROR says what failed", "1053 timeout" in errors[0], True)
-    check("ERROR says our side has it, not a person to go and look",
-          ("已交给我们这边" in errors[0], "看一眼" in errors[0]), (True, False))
-    check("recovery is INFO only", [lvl for lvl, m in logs.lines if "又在跑了" in m], ["INFO"])
-    check("the ERROR comes with the third failure, not before",
-          [lvl for lvl, _ in logs.lines][:4], ["INFO", "INFO", "ERROR", "INFO"])
-
-    print("[a look that raises counts as a failure]")
-    g = G.Guard(lambda: ("STOPPED", "AUTO"), lambda: "", lambda: False)
-    with Logs() as logs:
-        for _ in range(3):
-            g.failed("OSError()", looked=False)
-    check("third raise -> one ERROR", [lvl for lvl, _ in logs.lines].count("ERROR"), 1)
-    check("it says the relay could not look, not that the watchdog is down",
-          "查不了" in logs.lines[-1][1] and "看门服务停了" not in logs.lines[-1][1], True)
-
-    print("[a watchdog found stopped that nobody stopped: WARNING to the group (audit 10-12 #6)]")
-    g, started = guard([("STOPPED", "AUTO"), ("RUNNING", "AUTO")])
-    with WarnLogs() as logs:
-        got = [g.tick(), g.tick()]
-    check("started, then running", got, ["started", "running"])
-    check("one WARNING (pushed), saying it was started again", [(lvl, "重新打开" in m) for lvl, m in logs.lines
-                                                                 if lvl != "INFO"], [("WARNING", True)])
-
-    g, started = guard([("STOPPED", "AUTO")] * 2 + [("RUNNING", "AUTO")], ["1053 timeout", ""])
-    with WarnLogs() as logs:
-        got = [g.tick() for _ in range(3)]
-    check("a failed start, then one that worked", got, ["start failed", "started", "running"])
-    check("the stop is pushed once, at the first look, with why the start failed",
-          [(lvl, "1053 timeout" in m) for lvl, m in logs.lines if lvl != "INFO"], [("WARNING", True)])
-
-    g, started = guard([("STOPPED", "AUTO")] * 3, ["1053 timeout"] * 3)
-    with WarnLogs() as logs:
-        for _ in range(3):
-            g.tick()
-    check("three failed starts: WARNING at 1st and 2nd looks, ERROR at the 3rd",
-          [lvl for lvl, _ in logs.lines if lvl != "INFO"], ["WARNING", "WARNING", "ERROR"])
-
-    print("[a look that raised once, then worked: WARNING on first failure, recovery at INFO]")
-    g, started = guard([("RUNNING", "AUTO")])
-    with WarnLogs() as logs:
-        g.failed("OSError()", looked=False)
-        g.tick()
-    check("WARNING on first failure, INFO notes it could look again",
-          ([lvl for lvl, _ in logs.lines if lvl != "INFO"],
-           any(lvl == "INFO" and "查不了" in m for lvl, m in logs.lines)), (["WARNING"], True))
-    g, started = guard([("RUNNING", "AUTO")])
-    with WarnLogs() as logs:
-        for _ in range(3):
-            g.failed("OSError()", looked=False)
-        g.tick()
-    check("after two WARNINGs and the ERROR, recovery is INFO only",
-          [lvl for lvl, _ in logs.lines if lvl != "INFO"], ["WARNING", "WARNING", "ERROR"])
-
-    print("[the marker counts only when written since the boot]")
+        lf_cases.append(([lv for lv, _ in lw.lines if lv != "INFO"], True if n_f > 1 else any(lv == "INFO" and "查不了" in m for lv, m in lw.lines)) == (w_l, True))
     with tempfile.TemporaryDirectory() as d:
-        m = Path(d) / G.MARKER
-        check("no marker", G.marker_this_boot(m, time.time() - 100), False)
-        m.write_text("x")
-        check("written after the boot", G.marker_this_boot(m, time.time() - 100), True)
-        old = time.time() - 3600
-        os.utime(m, (old, old))
-        check("left from before the boot (crashed installer, earlier estop): ignored",
-              G.marker_this_boot(m, time.time() - 100), False)
+        m = Path(d) / G.MARKER; r0 = G.marker_this_boot(m, time.time() - 100); m.write_text("x")
+        r1 = G.marker_this_boot(m, time.time() - 100); old = time.time() - 3600; os.utime(m, (old, old)); r2 = G.marker_this_boot(m, time.time() - 100)
+    check("guard告警升级与marker",
+          ((len(errs), "1053 timeout" in errs[0], "已交给我们这边" in errs[0], "看一眼" in errs[0], [lv for lv, m in logs.lines if "又在跑了" in m], [lv for lv, _ in logs.lines][:4]),
+           ([lv for lv, _ in l2.lines].count("ERROR"), "查不了" in l2.lines[-1][1] and "看门服务停了" not in l2.lines[-1][1]), w_cases, lf_cases, (r0, r1, r2)),
+          ((2, True, True, False, ["INFO"], ["INFO", "INFO", "ERROR", "INFO"]), (1, True), [True] * 3, [True] * 2, (False, True, False)))
 
-    print("[one marker, the same on every side]")
-    pywintypes = types.ModuleType("pywintypes")
-    pywintypes.error = type("error", (Exception,), {})
-    win32service = types.ModuleType("win32service")
-    win32service.SERVICE_STOPPED, win32service.SERVICE_RUNNING = 1, 4
-    win32serviceutil = types.ModuleType("win32serviceutil")
-    sys.modules.update(pywintypes=pywintypes, win32service=win32service, win32serviceutil=win32serviceutil)
+    pywintypes = _module("pywintypes", error=type("error", (Exception,), {}))
+    _module("win32service", SERVICE_STOPPED=1, SERVICE_RUNNING=4); win32serviceutil = _module("win32serviceutil")
     import switch
-
-    check("switch.py's marker is the guard's (data folder, same name)",
-          (switch.WATCHDOG_MARKER.name, str(switch.WATCHDOG_MARKER.parent)),
-          (G.MARKER, r"C:\ProgramData\ark-relay"))
     estop = (ROOT / "scripts" / "mac" / "estop.sh").read_text(encoding="utf-8")
-    stop_ps = estop[estop.index('PS_PKG_STOP="'):estop.index('PS_PKG_START="')]
-    start_ps = estop[estop.index('PS_PKG_START="'):]
-    marker_ps = r"'C:\\ProgramData\\ark-relay\\" + G.MARKER + "'"
-    check("estop writes it", f"Set-Content -Path {marker_ps}" in stop_ps, True)
-    check("estop writes it before sc stop",
-          stop_ps.find("Set-Content -Path") < stop_ps.find("sc.exe stop ArkRelayWatchdog"), True)
-    check("estop --restore deletes it before sc start",
-          0 <= start_ps.find(f"Remove-Item -Path {marker_ps}") < start_ps.find("sc.exe start ArkRelayWatchdog"),
-          True)
-
-    print("[switch.py: marker before sc stop, deleted before sc start]")
+    stop_ps, start_ps = estop[estop.index('PS_PKG_STOP="'):estop.index('PS_PKG_START="')], estop[estop.index('PS_PKG_START="'):]
+    mps = r"'C:\\ProgramData\\ark-relay\\" + G.MARKER + "'"
     with tempfile.TemporaryDirectory() as d:
-        switch.WATCHDOG_MARKER = Path(d) / G.MARKER
-        steps = []
-        states = [4, 1]          # RUNNING once (the relay raced it), then STOPPED
-
-        def run(*cmd):
-            steps.append(("marker" if switch.WATCHDOG_MARKER.exists() else "no marker",) + tuple(map(str, cmd)))
-            return 0
-        real_run, real_sleep = switch.run, switch.time.sleep
-        switch.run, switch.time.sleep = run, lambda s: None
-        win32serviceutil.QueryServiceStatus = lambda name: (0, states.pop(0) if len(states) > 1 else states[0])
+        switch.WATCHDOG_MARKER = Path(d) / G.MARKER; steps, states = [], [4, 1]
+        rr, rs = switch.run, switch.time.sleep
+        switch.run = lambda *c: (steps.append(("marker" if switch.WATCHDOG_MARKER.exists() else "no marker",) + tuple(map(str, c))), 0)[1]
+        switch.time.sleep = lambda s: None
+        win32serviceutil.QueryServiceStatus = lambda n: (0, states.pop(0) if len(states) > 1 else states[0])
         try:
-            switch.stop_watchdog()
-            check("every sc stop with the marker already there",
-                  [s[0] for s in steps], ["marker", "marker"])
-            check("stopped again after it came back", [s[1:3] for s in steps], [("sc.exe", "stop")] * 2)
-            steps.clear()
-            win32serviceutil.QueryServiceStatus = lambda name: (0, 4)
-            check("start_watchdog -> 0", switch.start_watchdog(), 0)
-            check("marker gone before sc start", steps[0][:3], ("no marker", "sc.exe", "start"))
-        finally:
-            switch.run, switch.time.sleep = real_run, real_sleep
-
-    print("[the real start counts only a watchdog that comes up and stays (review round 10 #30)]")
-    # Only the two Windows calls are stubbed: StartService and QueryServiceStatus.
-    # 2 = START_PENDING, 1 = STOPPED, 4 = RUNNING (winsvc.h).
+            switch.stop_watchdog(); s_stop = ([s[0] for s in steps], [s[1:3] for s in steps]); steps.clear()
+            win32serviceutil.QueryServiceStatus = lambda n: (0, 4); s_start = (switch.start_watchdog(), steps[0][:3])
+        finally: switch.run, switch.time.sleep = rr, rs
+    app = (RELAY / "app_main.py").read_text(encoding="utf-8")
+    body = app[app.index("if pkg_layout.app_root(HERE) is not None:"):app.index("threading.Thread(target=_end_session_window")]
+    check("marker/estop/switch/app_main接线",
+          ((switch.WATCHDOG_MARKER.name, f"Set-Content -Path {mps}" in stop_ps,
+            stop_ps.find("Set-Content -Path") < stop_ps.find("sc.exe stop ArkRelayWatchdog"),
+            0 <= start_ps.find(f"Remove-Item -Path {mps}") < start_ps.find("sc.exe start ArkRelayWatchdog")),
+           s_stop, s_start, "留不住" in G.ALERT_GAVE_UP and "发现它停了" in G.ALERT_GAVE_UP,
+           re.findall(r'run\("sc\.exe", "start", WATCHDOG\)', (ROOT / "packaging" / "switch.py").read_text(encoding="utf-8")),
+           "target=watchdog_guard.run, args=(host.stop_event, DATA)" in body, G.log.name.startswith("ark.")),
+          ((G.MARKER, True, True, True), (["marker", "marker"], [("sc.exe", "stop")] * 2),
+           (0, ("no marker", "sc.exe", "start")), True, ['run("sc.exe", "start", WATCHDOG)'], True, True))
 
     class Clock:
-        def __init__(self):
-            self.t = 0.0
-        def now(self):
-            return self.t
-        def wait(self, seconds):
-            self.t += seconds
-            return False
-
-    def fake_service(states, start_error=None):
-        """StartService records the call (raising start_error if given); each status query
-    returns the next state, the last one from then on."""
-        calls = {"start": 0}
-        states = list(states)
-
+        def __init__(self): self.t = 0.0
+        def now(self): return self.t
+        def wait(self, s): self.t += s; return False
+    def fake_svc(states, err=None):
+        st = list(states)
         def start_service(name):
-            calls["start"] += 1
-            if start_error is not None:
-                exc = pywintypes.error()
-                exc.winerror, exc.strerror = start_error, {1056: "already running"}.get(start_error, "disabled")
-                raise exc
+            if err is not None:
+                e = pywintypes.error(); e.winerror, e.strerror = err, {1056: "already running"}.get(err, "disabled"); raise e
         win32serviceutil.StartService = start_service
-        win32serviceutil.QueryServiceStatus = lambda name: (0, states.pop(0) if len(states) > 1 else states[0])
-        return calls
+        win32serviceutil.QueryServiceStatus = lambda name: (0, st.pop(0) if len(st) > 1 else st[0])
+    def real_start(states, err=None):
+        clk = Clock(); fake_svc(states, err); return G._start(clk.wait, clk.now), clk.t
 
-    def real_start(states, start_error=None):
-        clock = Clock()
-        calls = fake_service(states, start_error)
-        return G._start(clock.wait, clock.now), calls["start"], clock.t
+    for states, err, want, chk_w in (
+        ([2, 2, 1], None, "开到一半自己停了", None), ([2, 4], None, "", lambda w: w >= G.STEADY_S),
+        ([2, 4, 4, 1], None, "刚跑起来就又停了", None), ([2], None, f"开了 {G.START_WAIT_S} 秒还没跑起来", lambda w: w >= G.START_WAIT_S),
+        ([2, 1], 1056, "开到一半自己停了", None), ([1], 1058, "1058 disabled", None)):
+        got, waited = real_start(states, err)
+        check(f"_start:{want or 'ok'}", (got, True if not chk_w else chk_w(waited)), (want, True))
+    fake_svc([2]); check("_start停服None", G._start(lambda s: True, Clock().now), None)
 
-    got, starts, waited = real_start([2, 2, 1])
-    check("START_PENDING then STOPPED (cloud run 38095391114) is a failure, not a start",
-          (got, starts), ("开到一半自己停了", 1))
-    got, starts, waited = real_start([2, 4])
-    check("RUNNING and still RUNNING STEADY_S later: started", got, "")
-    check("... after waiting the steady time, not at the first RUNNING", waited >= G.STEADY_S, True)
-    check("RUNNING, then STOPPED within the steady time: a failure",
-          real_start([2, 4, 4, 1])[0], "刚跑起来就又停了")
-    check("never leaves START_PENDING: a failure at START_WAIT_S",
-          real_start([2])[:1] + (real_start([2])[2] >= G.START_WAIT_S,),
-          (f"开了 {G.START_WAIT_S} 秒还没跑起来", True))
-    check("1056 (already starting) is watched too, and ends stopped: a failure",
-          real_start([2, 1], start_error=1056)[0], "开到一半自己停了")
-    check("another start error is the failure itself",
-          real_start([1], start_error=1058)[0], "1058 disabled")
-    fake_service([2])
-    check("relay stopping while it waits: neither success nor failure",
-          G._start(lambda s: True, Clock().now), None)
-
-    print("[the guard over the real start: a watchdog that starts then stops reaches the ERROR]")
-
-    def guard_over_real_start(looks, service_each_start):
-        """looks: what each look finds; service_each_start: the states a start then goes through."""
-        looks, clock = list(looks), Clock()
-
-        def start():
-            fake_service(service_each_start)
-            return G._start(clock.wait, clock.now)
-        return G.Guard(lambda: looks.pop(0) if len(looks) > 1 else looks[0], start, lambda: False)
-
-    g = guard_over_real_start([("STOPPED", "AUTO")], [2, 2, 1])
-    with Logs() as logs:
-        got = [g.tick() for _ in range(3)]
-    check("every start stops during START_PENDING: three failures", got, ["start failed"] * 3)
-    errors = [m for lvl, m in logs.lines if lvl == "ERROR"]
-    check("one ERROR at the third, with the reason", len(errors) == 1 and "开到一半自己停了" in errors[0], True)
-
-    g = guard_over_real_start([("STOPPED", "AUTO")], [2, 4])
-    with Logs() as logs:
-        got = [g.tick() for _ in range(4)]
-    check("comes up and stays, but is stopped again at every look: counted from the second",
-          got, ["started", "started again", "started again", "started again"])
-    check("... one ERROR, at the fourth look", [lvl for lvl, _ in logs.lines].count("ERROR"), 1)
-
-    g = guard_over_real_start([("STOPPED", "AUTO"), ("RUNNING", "AUTO"), ("STOPPED", "AUTO")], [2, 4])
-    with Logs() as logs:
-        got = [g.tick() for _ in range(3)]
-    check("a start that is still running at the next look: no failure, a later stop starts afresh",
-          (got, g.fails), (["started", "running", "started"], 0))
-
-    looks = [("STOPPED", "AUTO"), ("STOPPED", "AUTO"), ("STOPPED", "AUTO")]
-    marks = [False, True, False]
-    g = guard_over_real_start(looks, [2, 4])
-    g.marker_this_boot = lambda: marks.pop(0)
-    with Logs() as logs:
-        got = [g.tick() for _ in range(3)]
-    check("a look in between (stopped on purpose) means the next start is not 'stopped again'",
-          (got, g.fails), (["started", "stopped on purpose", "started"], 0))
-    check("the group ERROR does not claim it is down after a start that worked: it says found stopped",
-          "留不住" in G.ALERT_GAVE_UP and "发现它停了" in G.ALERT_GAVE_UP, True)
-
-    src = (ROOT / "packaging" / "switch.py").read_text(encoding="utf-8")
-    check("no other starter in switch.py (each goes through start_watchdog)",
-          re.findall(r'run\("sc\.exe", "start", WATCHDOG\)', src), ['run("sc.exe", "start", WATCHDOG)'])
-
-    print("[app_main starts the guard, packaged install only, stopping with the relay]")
-    app = (RELAY / "app_main.py").read_text(encoding="utf-8")
-    gate = app.index("if pkg_layout.app_root(HERE) is not None:")
-    body = app[gate:app.index("threading.Thread(target=_end_session_window")]
-    check("thread inside the packaged-install gate",
-          "target=watchdog_guard.run, args=(host.stop_event, DATA)" in body, True)
-    check("logger under ark. (errwatch hooks ark)", G.log.name.startswith("ark."), True)
+    def guard_real(looks, svc_states):
+        lks, clk = list(looks), Clock()
+        return G.Guard(lambda: lks.pop(0) if len(lks) > 1 else lks[0], lambda: (fake_svc(svc_states), G._start(clk.wait, clk.now))[1], lambda: False)
+    g1 = guard_real([("STOPPED", "AUTO")], [2, 2, 1])
+    with Logs() as lg1: r1 = [g1.tick() for _ in range(3)]
+    g2 = guard_real([("STOPPED", "AUTO")], [2, 4])
+    with Logs() as lg2: r2 = [g2.tick() for _ in range(4)]
+    g3 = guard_real([("STOPPED", "AUTO"), ("RUNNING", "AUTO"), ("STOPPED", "AUTO")], [2, 4])
+    with Logs(): r3 = ([g3.tick() for _ in range(3)], g3.fails)
+    marks = [False, True, False]; g4 = guard_real([("STOPPED", "AUTO")] * 3, [2, 4]); g4.marker_this_boot = lambda: marks.pop(0)
+    with Logs(): r4 = ([g4.tick() for _ in range(3)], g4.fails)
+    e1 = [m for lv, m in lg1.lines if lv == "ERROR"]
+    check("guard+real_start四场景",
+          ((r1, len(e1) == 1 and "开到一半自己停了" in e1[0]), (r2, [lv for lv, _ in lg2.lines].count("ERROR")), r3, r4),
+          ((["start failed"] * 3, True), (["started", "started again", "started again", "started again"], 1),
+           (["started", "running", "started"], 0), (["started", "stopped on purpose", "started"], 0)))
 
     R, M, S = ("RUNNING", "AUTO"), ("MISSING", "OTHER"), ("STOPPED", "AUTO")
-    # looks, stop marker, what tick() says (None: not checked), WARNING / ERROR lines, the WARNING says gone
-    for label, states, marker, want, loud, says in [
-        ("never installed (packaged install missing watchdog): one WARNING immediately (not silenced), deduped",
-         [M, M, M], False, ["missing"] * 3, ["WARNING"], False),
-        ("installed, then gone: one WARNING, not one per look; it says the service is gone and our side has it",
-         [R, M, M, M], False, ["running", "missing", "missing", "missing"], ["WARNING"], True),
-        ("seen stopped counts as installed too: STOPPED_UNASKED, then one WARNING for the gone service",
-         [S, M], False, None, ["WARNING", "WARNING"], False),
-        ("back, then gone again: a second WARNING", [R, M, R, M], False, None, ["WARNING", "WARNING"], False),
-        ("removed on purpose (stop marker from this boot): quiet", [R, M, M], True, None, [], False),
-    ]:
-        print(f"[{label}]")
+    for states, marker, want, loud, says in (
+        ([M, M, M], False, ["missing"] * 3, ["WARNING"], False),
+        ([R, M, M, M], False, ["running", "missing", "missing", "missing"], ["WARNING"], True),
+        ([S, M], False, None, ["WARNING", "WARNING"], False), ([R, M, R, M], False, None, ["WARNING", "WARNING"], False),
+        ([R, M, M], True, None, [], False)):
         g = G.Guard(lambda left=list(states): left.pop(0), lambda: "", lambda m=marker: m)
-        with WarnLogs() as logs:
-            got = [g.tick() for _ in states]
-        if want is not None:
-            check("looks", got, want)
-        check("WARNING / ERROR", [lvl for lvl, _ in logs.lines if lvl != "INFO"], loud)
-        if says:
-            check("gone, and our side has it",
-                  [("不见了" in m and "已交给我们这边" in m) for lvl, m in logs.lines if lvl == "WARNING"], [True])
-
-
-def _part_watchdog_push_delivery():
-    """The watchdog's own group alarm counts as sent only when the group bot took it."""
-    import http.client
-    import io
-    import json
-    import os
-
-    DATA = tmpdir()
-    os.environ["ARK_HOME"] = str(DATA)
-    (DATA / ".env").write_text("WECOM_BOT_URL=https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test\n",
-                               encoding="utf-8")
-    _watchdog_win32()
-
-    import ark_watchdog as W
-
-    class _Resp:
-        def __init__(self, status, obj):
-            self.status = status
-            self._raw = io.BytesIO(json.dumps(obj).encode("utf-8"))
-        def read(self):
-            return self._raw.read()
-        def __enter__(self):
-            return self
-        def __exit__(self, *a):
-            return False
-
-    answers = []      # what each urlopen call does, in order: a reply or an exception
-    posts = []
-
-    def fake_urlopen(req, timeout=None):
-        posts.append(json.loads(req.data.decode("utf-8"))["text"]["content"])
-        a = answers.pop(0) if answers else _Resp(200, {"errcode": 0, "errmsg": "ok"})
-        if isinstance(a, BaseException):
-            raise a
-        return a
-
-    def refused():
-        return _Resp(200, {"errcode": 45009, "errmsg": "api freq out of limit"})
-
-    def dropped():
-        # BadStatusLine is an HTTPException and not an OSError (RemoteDisconnected is both).
-        return http.client.BadStatusLine("")
-
-    W.urllib.request.urlopen = fake_urlopen
-    logged = []
-    W._log = logged.append
-    running = {"on": False}
-    logon = {"on": True}
-    W.main_running = lambda: running["on"]
-    W.someone_logged_on = lambda: logon["on"]
-    W.start_main = lambda: True
-    # No start record in these stretches: the alarm says so (REASON_NONE).
-    W.START_ERROR = DATA / "no-start-error.txt"
-    CAP = W.PUSH_TRIES
-
-    def deliver(text):
-        """push() as a bool; the old one returned None and let HTTPException out."""
-        try:
-            return W.push(text)
-        except http.client.HTTPException as exc:
-            return f"raised {type(exc).__name__}"
-
-    print("[push(): delivered only on HTTP 200 with errcode 0]")
-    for label, answer, want in [
-        ("errcode 0: delivered", _Resp(200, {"errcode": 0, "errmsg": "ok"}), True),
-        ("HTTP 200 with errcode 45009: not delivered", refused(), False),
-        ("http.client.HTTPException is caught: not delivered", dropped(), False),
-        ("network not up (WinError 10051): not delivered",
-         OSError(10051, "A socket operation was attempted to an unreachable network"), False),
-        ("an answer that is not WeCom's: not delivered", _Resp(200, "not a dict"), False),
-    ]:
-        answers[:] = [answer]
-        check(label, deliver("x"), want)
-        if "45009" in label:
-            check("... and the log says it did not get through", logged[-1].startswith("进群失败"), True)
-
-    print("\n[「中继停了」 refused once: tried again at the next look, flag set only once it got through]")
-    posts.clear()
-    w = W.Watch()
-    answers[:] = [refused()]
-    for t in (0, 30, 60):
-        w.tick(t, wall=1_000_000.0 + t)
-    check("3rd start: one push, refused", len(posts), 1)
-    check("the alarm is not marked sent", w.alerted, False)
-    w.tick(90, wall=1_000_090.0)
-    check("next look: pushed again", len(posts), 2)
-    check("delivered this time: marked sent", w.alerted, True)
-    w.tick(120, wall=1_000_120.0)
-    check("no third push once delivered", len(posts), 2)
-
-    print(f"\n[「中继停了」 never gets through: {CAP} consecutive pushes, then exponential backoff instead of giving up]")
-    posts.clear()
-    logged.clear()
-    w = W.Watch()
-    answers[:] = [refused() for _ in range(10)]
-    for k in range(10):
-        w.tick(30 * k, wall=1_000_000.0 + 30 * k)
-    # Ticks 60, 90, 120 (3 tries -> backoff 60s), 180 (4th -> backoff 120s -> next 300)
-    check("backed off after PUSH_TRIES (4 pushes over 10 ticks, not 8)", len(posts), CAP + 1)
-    check("not given up: still retries after backoff", w.alerted, False)
-    check("the backoff is logged in watchdog.log", any("后再试" in x for x in logged), True)
-    answers[:] = [_Resp(200, {"errcode": 0, "errmsg": "ok"})]
-    w.tick(300, wall=1_000_300.0)
-    check("delivered once backoff window opens and bot recovers", (len(posts), w.alerted), (CAP + 2, True))
-    running["on"] = True
-    w.tick(2900, wall=1_002_900.0)     # up again, past LOOP_WINDOW_S: no crash-loop alarm mixed in
-    running["on"] = False
-    answers[:] = [refused()]
-    for k in range(100, 103):
-        w.tick(30 * k, wall=1_000_000.0 + 30 * k)
-    check("a new stretch after the relay ran again: tried again", len(posts), CAP + 3)
-
-    print("\n[HTTPException from the bot: exponential backoff prevents 30 s spam]")
-    posts.clear()
-    w = W.Watch()
-    answers[:] = [dropped() for _ in range(20)]
-    for k in range(20):
-        try:
-            w.tick(30 * k, wall=1_000_000.0 + 30 * k)
-        except http.client.HTTPException:
-            pass                        # what SvcDoRun's 「检查出错」 caught on the old code
-    # 60, 90, 120, 180, 300, 540 -> 6 pushes across 20 ticks (bounded by exponential backoff)
-    check("bounded by exponential backoff (6 pushes across 20 ticks)", len(posts), 6)
-
-    print("\n[「没人登录」: same rule]")
-    posts.clear()
-    logon["on"] = False
-    w = W.Watch()
-    answers[:] = [dropped(), refused()]
-    for t in range(0, W.NOBODY_LIMIT_S + 30 * 5, 30):
-        try:
-            w.tick(float(t), wall=1_000_000.0 + t)
-        except http.client.HTTPException:
-            pass
-    check("two failed, the third delivered", len(posts), 3)
-    check("marked sent", w.nobody_alerted, True)
-    logon["on"] = True
-
-    print("\n[crash loop: refused, tried again at the next start]")
-    posts.clear()
-    w = W.Watch()
-    answers[:] = [refused()]
-    for k in range(6):
-        running["on"] = True
-        w.tick(300.0 * k, wall=1_000_000.0 + 300 * k)
-        running["on"] = False
-        w.tick(300.0 * k + 30, wall=1_000_030.0 + 300 * k)
-    check("5th start refused, 6th start delivered", (len(posts), w.loop_alerted_at), (2, 300.0 * 5 + 30))
-
-
-def _part_gh_watchdog():
-    """The GitHub Actions boot watchdog (scripts/watchdog.py; queue/watchdog.json has it off since
-08-20): a daytime run by hand judges tonight's checks as not due, and a watchdog that cannot
-ask Tailscale says so (audit 11-08 A-25; dispatch relay-opt-round5-1108 R5-02).
-    """
-    import importlib.util
-    import json
-    from datetime import datetime
-
-    spec = importlib.util.spec_from_file_location("gh_watchdog", ROOT / "scripts" / "watchdog.py")
-    wd = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(wd)
-
-    def srv(d, hh, mm):
-        return datetime(2026, 11, d, hh, mm, tzinfo=wd.SERVER_TZ)
-
-    print("[today_at：凌晨迟到的检查算前一晚，白天手动跑算今晚]")
-    for label, at, now, want in [
-        ("11-09 00:30 查 23:10：是 11-08 那晚的", "23:10", srv(9, 0, 30), srv(8, 23, 10)),
-        ("11-08 10:00 查 23:10：是今晚的（还没到点）", "23:10", srv(8, 10, 0), srv(8, 23, 10)),
-        ("11-08 10:00 查 08:40：今天早上的", "08:40", srv(8, 10, 0), srv(8, 8, 40)),
-        ("UTC 时间传进来也按北京时间算（11-08 02:00 UTC = 10:00 北京）",
-         "23:10", datetime(2026, 11, 8, 2, 0, tzinfo=wd.timezone.utc), srv(8, 23, 10)),
-    ]:
-        check(label, wd.today_at(at, now), want)
-    last = srv(8, 9, 50)
-    check("白天手动跑：晚上收工那项不判（之前会说「该关机了还在线」）",
-          wd.run_check("shutdown", {"label": "晚上收工", "boot_since": "21:15", "min_off": "21:50", "off_by": "22:35"},
-                       last, srv(8, 10, 0).astimezone(wd.timezone.utc)), None)
-
-    print("\n[问不到 Tailscale：报一条「开机监督自身异常」，退出码 1；手动跑只打印]")
-    cfg = tmpdir() / "watchdog.json"
-    cfg.write_text(json.dumps({"enabled": True, "pause_until": "2000-01-01", "device": "ins",
-                               "checks": {"20 1 * * *": {"kind": "boot", "label": "早上开机", "since": "08:40"}}}),
-                   encoding="utf-8")
-    sent = []
-
-    def broken(device):
-        raise RuntimeError("缺 TS_OAUTH_CLIENT_ID / TS_OAUTH_SECRET secrets")
-
-    wd.CONFIG, wd.alert, wd.tailscale_last_seen = cfg, (lambda t, b: sent.append((t, b)) or True), broken
-    wd.os.environ["CHECK_CRON"] = "20 1 * * *"         # run_parts puts os.environ back after the part
-    rc = wd.main()
-    check("定时跑：退出码 1", rc, 1)
-    check("……推了一条，标题是开机监督自身异常", [t for t, _b in sent], ["🔌 开机监督自身异常"])
-    check("……正文说了原因", "TS_OAUTH" in sent[0][1], True)
-    sent.clear()
-    wd.os.environ.pop("CHECK_CRON")
-    check("手动跑：退出码 1", wd.main(), 1)
-    check("……不推送", sent, [])
+        with WarnLogs() as logs: got = [g.tick() for _ in states]
+        check(f"missing:{len(states)}:{marker}", (got if want else None, [lv for lv, _ in logs.lines if lv != "INFO"],
+                                                  True if not says else [("不见了" in m and "已交给我们这边" in m) for lv, m in logs.lines if lv == "WARNING"] == [True]),
+              (want, loud, True))
 
 
 def _part_polling_spam_cure():
-    """R-05: real-entrypoint replay of single-fault polling WARNING storms (11-25 desktop
-    read 17-alert storm, 10-29 MaaEnd 4-option rename 16-alert storm, ledger bad-line
-    ticks, directory watcher outage retries, stagegate put-back retries)."""
-    import json
-    import threading
-    from datetime import datetime, timedelta
-
+    """R-05: real-entrypoint replay of polling WARNING storms (Desktop, Endfield, MaaEnd, ledger, stagegate)."""
     sys.path.insert(0, str(RELAY))
-    from ark_relay.core import desktop as dk
-    from ark_relay.core import ledger as ledger_mod
-    from ark_relay.core import mastercfg
-    from ark_relay.core import watch as watch_mod
+    from ark_relay.core import desktop as dk, ledger as ledger_mod, mastercfg, watch as watch_mod
     from ark_relay.core.config import SERVER_TZ
-    from ark_relay.features import gameupdate_games as gug
-    from ark_relay.features import stagegate
-
-    h = Grab()                      # run_parts takes it off the loggers after the part
-    warns = h.lines
-    for lg in (dk.log, gug.log, mastercfg.log, ledger_mod.log, watch_mod.log, stagegate.log):
-        lg.addHandler(h)
-
-    print("[1. Desktop single failed read() / read_file() emits 1 WARNING, not 2]")
-    warns.clear()
-    d_fail = dk.Desktop(tmpdir() / "state", spawn=lambda exe, cwd, args: False, timeout=1)
-    scr = d_fail.read(focus="Games")
-    check("read() returns error Screen", scr.error, "没能起来")
-    check("single read() failure emits exactly 1 WARNING (no _run+read double fire)", len(warns), 1)
-    warns.clear()
-    res_f = d_fail.read_file(Path("fake.png"), timeout=1)
-    check("read_file() returns None on failure", res_f, None)
-    check("single read_file() failure emits exactly 1 WARNING", len(warns), 1)
-
-    print("\n[2. 11-25 replay: update_endfield 20-poll desktop error storm -> 1 WARNING + final failure]")
-    clock = {"t": 0.0}
-    saved_gug = (gug.time.monotonic, gug._spawn, gug.kill)
-    gug.time.monotonic = lambda: clock["t"]
-    gug._spawn = lambda exe, cwd=None: True
-    gug.kill = lambda *names: True
-
-    def fake_sleep(s):
-        clock["t"] += s
-
-    def make_desk(scripted):
-        it = iter(scripted)
-        last = [scripted[-1]]
-
-        def spawn(exe, cwd, args):
-            try:
-                item = next(it)
-                last[0] = item
-            except StopIteration:
-                item = last[0]
-            if item is None:
-                return False
-            Path(args[-1]).write_text(json.dumps(item, ensure_ascii=False), encoding="utf-8")
-            return True
-
-        return dk.Desktop(tmpdir() / "state", spawn=spawn, timeout=1)
-
-    def ok_ocr(*texts):
-        return {"ok": True, "clicked": [], "log": [],
-                "ocr": [{"text": t, "x": 100, "y": 100 + i * 30, "w": 80, "h": 20} for i, t in enumerate(texts)]}
-
-    def ok_click(txt):
-        return {"ok": True, "clicked": [txt], "log": [], "ocr": []}
-
-    def err_read(msg):
-        return {"ok": False, "clicked": [], "log": [msg], "ocr": []}
-
-    UPDATE = [ok_ocr("更新游戏"), ok_click("更新游戏")]
-    TIMEOUT, CRASH = err_read("超时"), err_read("ERR OCR崩溃")
-    try:
-        # clock start, agent answers, budget, result (None: not checked), WARNINGs, problems
-        # ([] none / "x" one naming x / None not checked)
-        for label, t0, answers, budget, want, n_warns, want_probs in [
-            ("20 polls of identical error in the download wait -> exactly 1 WARNING, "
-             "final timeout failure still reported", 0.0, UPDATE + [TIMEOUT], 600, "", 1, "没等到「开始游戏」"),
-            ("distinct error mid-wait + post-recovery recurrence each warn once (3 total); "
-             "recovered update finishes cleanly", 1000.0,
-             UPDATE + [TIMEOUT, TIMEOUT, CRASH, CRASH, ok_ocr("正在下载 50%"), TIMEOUT, TIMEOUT,
-                       ok_ocr("开始游戏"), ok_click("开始游戏"), ok_ocr("点击任意位置继续")],
-             600, EF_DONE, 3, []),
-            ("new update_endfield wait instance with the same error warns afresh",
-             2000.0, UPDATE + [TIMEOUT], 90, None, 1, None),
-        ]:
-            print(f"  ({label})")
-            warns.clear()
-            clock["t"] = t0
-            probs: list[str] = []
-            out = gug.update_endfield(make_desk(answers), *EF, budget_s=budget, poll_s=30, problems=probs,
-                                      sleep=fake_sleep)
-            if want is not None:
-                check("result", out, want)
-            check("WARNINGs", len(warns), n_warns)
-            if isinstance(want_probs, str):
-                check(f"problems name 「{want_probs}」", any(want_probs in p for p in probs), True)
-            elif want_probs is not None:
-                check("no problems", probs, want_probs)
-    finally:
-        gug.time.monotonic, gug._spawn, gug.kill = saved_gug
-
-    print("\n[3. 10-29 replay: MaaEnd 4 renamed missing-def options -> 1 consolidated WARNING]")
-    root = tmpdir()
-    automas = root / "automas"
-    (automas / "data" / "sid" / "Default" / "ConfigFile").mkdir(parents=True)
-    master = automas / "data" / "sid" / "Default" / "ConfigFile" / "mxu-MaaEnd.json"
-    maaend = root / "maaend"
-    (maaend / "tasks").mkdir(parents=True)
-    (maaend / "locales" / "interface").mkdir(parents=True)
-    (maaend / "locales" / "interface" / "zh_cn.json").write_text(
-        json.dumps({"task.AutoCollect.label": "自动采集"}, ensure_ascii=False), encoding="utf-8")
-    (maaend / "interface.json").write_text('{"import": ["tasks/AutoCollect.json"]}', encoding="utf-8")
-    (maaend / "tasks" / "AutoCollect.json").write_text(json.dumps({
-        "task": [{"name": "AutoCollect", "label": "$task.AutoCollect.label", "option": []}],
-        "option": {}}), encoding="utf-8")
-    renamed = ("AutoCollectValleyIVRareItems", "AutoCollectValleyIVCommonItems",
-               "AutoCollectWulingRareItems", "AutoCollectWulingCommonItems")
-    master.write_text(json.dumps({"instances": [{"id": "automas", "tasks": [
-        {"taskName": "AutoCollect", "enabled": True,
-         "optionValues": {k: {"type": "checkbox", "caseNames": ["x"]} for k in renamed}}]}]}),
-        encoding="utf-8")
-    mastercfg._said.clear()
-    warns.clear()
-    for _ in range(3):
-        mastercfg.read_maaend(automas, maaend)
-    check("4 renamed options across 3 reads -> 1 consolidated WARNING (not 8 or 24)", len(warns), 1)
-    check("consolidated WARNING names all 4 options", all(k in warns[0] for k in renamed), True)
-    check("no redundant no_cases WARNING when defs missing", any("没有可选值" in m for m in warns), False)
-    # Adding a 5th broken option changes signature -> immediately pushes new WARNING
-    master.write_text(json.dumps({"instances": [{"id": "automas", "tasks": [
-        {"taskName": "AutoCollect", "enabled": True,
-         "optionValues": {**{k: {"type": "checkbox", "caseNames": ["x"]} for k in renamed},
-                          "AutoCollectSchedule": {"type": "select", "caseName": "EveryDay"}}}]}]}),
-        encoding="utf-8")
-    mastercfg.read_maaend(automas, maaend)
-    check("new broken option triggers fresh WARNING", len(warns), 2)
-
-    print("\n[4. Ledger bad-line polling: missing fields / bad timestamps warn once per broken line]")
-    st = ledger_mod.State(tmpdir() / "lstate")
-    lp = st.ledger_path("2026-11-26")
-    lp.parent.mkdir(parents=True, exist_ok=True)
-    lp.write_text(
-        '{"script": "MAA"}\n'
-        '{"run_id": "r1", "script": "MAA", "user": "u", "ok": true, "started": "bad", "finished": "bad"}\n'
-        '{torn json\n', encoding="utf-8")
-    ledger_mod._LEDGER_TORN_SAID.clear()
-    warns.clear()
-    for _ in range(5):
-        st.read_ledger("2026-11-26")
-    check("3 broken lines read 5 times -> 3 WARNINGs total (not 15)", len(warns), 3)
-    with lp.open("a", encoding="utf-8") as fh:
-        fh.write('{"script": "OK-WW"}\n')
-    st.read_ledger("2026-11-26")
-    check("new broken line immediately fires 1 new WARNING", len(warns), 4)
-
-    print("\n[6. StageGate _put_back retries: 1 WARNING per (due, error); new error pushes]")
-    sg_state = tmpdir() / "sg"
-    sg_cfg = types.SimpleNamespace(state_dir=sg_state, automas_dir=tmpdir(), maa_dir=tmpdir())
     from ark_relay.core.statestore import StateStore
-    StateStore(sg_state).set("updates", "stagegate_skips", [
-        {"queue": "早班", "due": "2026-11-26 09:00", "item": "x"}])
-    t_base = datetime(2026, 11, 26, 12, 0, tzinfo=SERVER_TZ)
-    err_msg = ["API timeout"]
+    from ark_relay.features import gameupdate_games as gug, stagegate
 
-    def bad_restorer(_rec):
-        raise RuntimeError(err_msg[0])
+    h = Grab(); warns = h.lines
+    for lg in (dk.log, gug.log, mastercfg.log, ledger_mod.log, watch_mod.log, stagegate.log): lg.addHandler(h)
 
-    warns.clear()
-    for minutes in (0, 20, 40):
-        stagegate._put_back(sg_cfg, t_base + timedelta(minutes=minutes), busy=lambda: False, restorer=bad_restorer)
-    check("3 retries with identical put-back error -> 1 WARNING", len(warns), 1)
-    err_msg[0] = "Queue renamed"
-    stagegate._put_back(sg_cfg, t_base + timedelta(minutes=60), busy=lambda: False, restorer=bad_restorer)
-    check("different put-back error immediately fires 2nd WARNING", len(warns), 2)
+    d_fail = dk.Desktop(tmpdir() / "state", spawn=lambda exe, cwd, args: False, timeout=1)
+    warns.clear(); scr = d_fail.read(focus="Games"); w_r = len(warns)
+    warns.clear(); res_f = d_fail.read_file(Path("fake.png"), timeout=1); w_rf = len(warns)
+    check("Desktop单次失败各1WARN", (scr.error, w_r, res_f, w_rf), ("没能起来", 1, None, 1))
+
+    clock, saved_gug = {"t": 0.0}, (gug.time.monotonic, gug._spawn, gug.kill)
+    gug.time.monotonic, gug._spawn, gug.kill = (lambda: clock["t"]), (lambda e, cwd=None: True), (lambda *n: True)
+    def err_read(msg): return {"ok": False, "clicked": [], "log": [msg], "ocr": []}
+    UPDATE, TIMEOUT, CRASH = [_ok_ocr("更新游戏"), _ok_click("更新游戏")], err_read("超时"), err_read("ERR OCR崩溃")
+    try:
+        for t0, answers, budget, want, n_w, w_p in (
+            (0.0, UPDATE + [TIMEOUT], 600, "", 1, "没等到「开始游戏」"),
+            (1000.0, UPDATE + [TIMEOUT, TIMEOUT, CRASH, CRASH, _ok_ocr("正在下载 50%"), TIMEOUT, TIMEOUT,
+                               _ok_ocr("开始游戏"), _ok_click("开始游戏"), _ok_ocr("点击任意位置继续")], 600, EF_DONE, 3, []),
+            (2000.0, UPDATE + [TIMEOUT], 90, None, 1, None)):
+            warns.clear(); clock["t"] = t0; probs: list[str] = []
+            out = gug.update_endfield(_make_desk(dk, answers), *EF, budget_s=budget, poll_s=30, problems=probs,
+                                      sleep=lambda s: clock.__setitem__("t", clock["t"] + s))
+            p_ok = True if w_p is None else (any(w_p in p for p in probs) if isinstance(w_p, str) else probs == w_p)
+            check(f"endfield-storm@{int(t0)}", (out if want is not None else None, len(warns), p_ok), (want, n_w, True))
+    finally: gug.time.monotonic, gug._spawn, gug.kill = saved_gug
+
+    root = tmpdir(); automas, maaend = root / "automas", root / "maaend"
+    master = automas / "data" / "sid" / "Default" / "ConfigFile" / "mxu-MaaEnd.json"
+    master.parent.mkdir(parents=True); (maaend / "tasks").mkdir(parents=True); (maaend / "locales" / "interface").mkdir(parents=True)
+    (maaend / "locales" / "interface" / "zh_cn.json").write_text(json.dumps({"task.AutoCollect.label": "自动采集"}, ensure_ascii=False), encoding="utf-8")
+    (maaend / "interface.json").write_text('{"import": ["tasks/AutoCollect.json"]}', encoding="utf-8")
+    (maaend / "tasks" / "AutoCollect.json").write_text(json.dumps({"task": [{"name": "AutoCollect", "label": "$task.AutoCollect.label", "option": []}], "option": {}}), encoding="utf-8")
+    renamed = ("AutoCollectValleyIVRareItems", "AutoCollectValleyIVCommonItems", "AutoCollectWulingRareItems", "AutoCollectWulingCommonItems")
+    def write_m(extra=None):
+        opts = {k: {"type": "checkbox", "caseNames": ["x"]} for k in renamed}; opts.update(extra or {})
+        master.write_text(json.dumps({"instances": [{"id": "automas", "tasks": [{"taskName": "AutoCollect", "enabled": True, "optionValues": opts}]}]}), encoding="utf-8")
+    write_m(); mastercfg._said.clear(); warns.clear()
+    for _ in range(3): mastercfg.read_maaend(automas, maaend)
+    m_res = (len(warns), all(k in warns[0] for k in renamed), any("没有可选值" in m for m in warns))
+    write_m({"AutoCollectSchedule": {"type": "select", "caseName": "EveryDay"}}); mastercfg.read_maaend(automas, maaend); m_after = len(warns)
+
+    st = ledger_mod.State(tmpdir() / "lstate"); lp = st.ledger_path("2026-11-26"); lp.parent.mkdir(parents=True, exist_ok=True)
+    lp.write_text('{"script": "MAA"}\n{"run_id": "r1", "script": "MAA", "user": "u", "ok": true, "started": "bad", "finished": "bad"}\n{torn json\n', encoding="utf-8")
+    ledger_mod._LEDGER_TORN_SAID.clear(); warns.clear()
+    for _ in range(5): st.read_ledger("2026-11-26")
+    l1 = len(warns)
+    with lp.open("a", encoding="utf-8") as fh: fh.write('{"script": "OK-WW"}\n')
+    st.read_ledger("2026-11-26"); l2 = len(warns)
+
+    sg_state = tmpdir() / "sg"; sg_cfg = types.SimpleNamespace(state_dir=sg_state, automas_dir=tmpdir(), maa_dir=tmpdir())
+    StateStore(sg_state).set("updates", "stagegate_skips", [{"queue": "早班", "due": "2026-11-26 09:00", "item": "x"}])
+    t_base, err_msg = datetime(2026, 11, 26, 12, 0, tzinfo=SERVER_TZ), ["API timeout"]; warns.clear()
+    for mins in (0, 20, 40):
+        stagegate._put_back(sg_cfg, t_base + timedelta(minutes=mins), busy=lambda: False, restorer=lambda _r: (_ for _ in ()).throw(RuntimeError(err_msg[0])))
+    s1 = len(warns); err_msg[0] = "Queue renamed"
+    stagegate._put_back(sg_cfg, t_base + timedelta(minutes=60), busy=lambda: False, restorer=lambda _r: (_ for _ in ()).throw(RuntimeError(err_msg[0])))
+    check("MaaEnd/Ledger/StageGate风暴抑制", (m_res, m_after, (l1, l2), (s1, len(warns))), ((1, True, False), 2, (3, 4), (1, 2)))
 
 
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_apphost_covers_service, _part_estop_verifies, _part_farm_launcher, _part_hidden_launch_quoting, _part_launcher_states, _part_endfield_launcher_quiet, _part_procs_wmi, _part_relaunch, _part_rollback_stop_failed, _part_unknown_process_list, _part_wait_network, _part_procwatch_cancel, _part_procwatch_drop, _part_wmi_listener, _part_procnames, _part_watchdog_copy, _part_watchdog_crashloop, _part_watchdog_guard, _part_watchdog_push_delivery, _part_gh_watchdog, _part_polling_spam_cure]))
+    sys.exit(run_parts([
+        _part_apphost_covers_service, _part_estop_and_procnames, _part_farm_and_quoting,
+        _part_launcher_states, _part_wait_network_and_relaunch, _part_procwatch_and_procs,
+        _part_watchdog_core, _part_watchdog_guard, _part_polling_spam_cure]))

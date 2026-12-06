@@ -1,4435 +1,1511 @@
 """Phone remote state, commands, heartbeat, resources, runtime snapshot, and inbox polling."""
 from __future__ import annotations
 
-# ruff: noqa: PLC0415
-import io
-import logging
-import sys
-import types
-import urllib.error
-import urllib.request
+# ruff: noqa: E402, PLC0415
+import argparse, base64, contextlib, gzip, hashlib, inspect, io, json, logging, os, random, re
+import shutil, sys, threading, time, types, urllib.error, urllib.request
+from datetime import date, datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _parts import check, fails, fx_dir, mas_queue, mas_script, require, run_parts, tmpdir, write_mas_yaml
+from _parts import check, fx_dir, mas_queue, mas_script, run_parts, tmpdir, write_mas_yaml
 
-_SHARED = (check, fails, fx_dir, require, tmpdir)
-# relay/ first for every part, as each part used to put it (run_parts restores sys.path after one)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _fakes import FakeHb, Log, Notes3, Notes6 as _Notes, Pushes, _FakeInboxCos, _Notifier, _Resp2 as _R2, _stub_win32
 
-
-from _fakes import FakeHb, Notes6 as _Notes, _FakeInboxCos, _stub_win32
-
-# The pywin32 / wmi modules service.py and boot_stages import at module scope (stand-ins on the Mac).
 _SVC = ("win32serviceutil", "win32service", "win32event", "win32api", "win32con", "win32file",
         "servicemanager", "win32process", "win32security", "win32ts", "win32profile", "wmi", "pythoncom")
-_COM = ("win32com", "win32com.client")
-PIN = "8964"
-TOPIC = "topic-abc"
+_COM, PIN, TOPIC = ("win32com", "win32com.client"), "8964", "topic-abc"
 
 
 class _Eng:
-    def __init__(self, busy):
-        self.busy = busy
-
-    def scripts_running(self):
-        return self.busy
+    def __init__(self, busy): self.busy = busy
+    def scripts_running(self): return self.busy
 
 
 class _Resp:
-    """A canned urlopen answer: a context manager to read(), iterate by line, or close()."""
-
-    def __init__(self, body: bytes = b"", status: int = 200):
-        self.status, self._body, self.closed = status, body, False
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *a):
-        return False
-
-    def __iter__(self):
-        return iter(io.BytesIO(self._body))
-
-    def read(self):
-        return self._body
-
-    def close(self):
-        self.closed = True
+    def __init__(self, body: bytes = b"", status: int = 200): self.status, self._body, self.closed = status, body, False
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def __iter__(self): return iter(io.BytesIO(self._body))
+    def read(self): return self._body
+    def close(self): self.closed = True
 
 
 class _Net:
-    """Records every request as (url, method, body, lower-case headers); hands back the canned
-    answers in order (an exception is raised), then a plain 200; `fail` makes every request raise."""
-
     def __init__(self, *answers):
-        self.sent: list[tuple[str, str, bytes, dict]] = []
-        self.queue = list(answers)
-        self.fail: BaseException | None = None
-
+        self.sent: list[tuple[str, str, bytes, dict]] = []; self.queue, self.fail = list(answers), None
     def urlopen(self, req, timeout=None):
-        self.sent.append((req.full_url, req.get_method(), req.data or b"",
-                          {k.lower(): v for k, v in req.header_items()}))
-        if self.fail is not None:
-            raise self.fail
+        self.sent.append((req.full_url, req.get_method(), req.data or b"", {k.lower(): v for k, v in req.header_items()}))
+        if self.fail is not None: raise self.fail
         nxt = self.queue.pop(0) if self.queue else _Resp()
-        if isinstance(nxt, BaseException):
-            raise nxt
+        if isinstance(nxt, BaseException): raise nxt
         return nxt
-
-    def methods(self):
-        return [m for _, m, _, _ in self.sent]
-
-    def posts(self):
-        return [(u, b) for u, m, b, _ in self.sent if m == "POST"]
-
-
-def _fake_urllib(urlopen):
-    return types.SimpleNamespace(request=types.SimpleNamespace(Request=urllib.request.Request, urlopen=urlopen),
-                                 error=urllib.error)
+    def methods(self): return [m for _, m, _, _ in self.sent]
+    def posts(self): return [(u, b) for u, m, b, _ in self.sent if m == "POST"]
 
 
 def _use_net(net):
-    """phone.py's network: the facade hands `urllib` on to every phone_parts module that reads it."""
     from ark_relay.features import phone
-    phone.urllib = _fake_urllib(net.urlopen)
+    phone.urllib = types.SimpleNamespace(request=types.SimpleNamespace(Request=urllib.request.Request, urlopen=net.urlopen), error=urllib.error)
     return phone.urllib
 
 
 def _with_net(net, fn):
     from ark_relay.features import phone
-    saved = phone.urllib
-    _use_net(net)
-    try:
-        return fn()
-    finally:
-        phone.urllib = saved
+    saved = phone.urllib; _use_net(net)
+    try: return fn()
+    finally: phone.urllib = saved
 
 
 class _Logs(logging.Handler):
-    """Every record as (level, message)."""
-
-    def __init__(self, level=logging.NOTSET):
-        super().__init__(level)
-        self.recs: list[tuple[int, str]] = []
-
-    def emit(self, record):
-        self.recs.append((record.levelno, record.getMessage()))
-
-    def lines(self, level=logging.NOTSET):
-        return [m for lv, m in self.recs if lv >= level]
-
-    def warnings(self):
-        return self.lines(logging.WARNING)
-
-    def infos(self, word=""):
-        return [m for lv, m in self.recs if lv == logging.INFO and word in m]
-
-    def clear(self):
-        self.recs.clear()
+    def __init__(self, level=logging.NOTSET): super().__init__(level); self.recs: list[tuple[int, str]] = []
+    def emit(self, record): self.recs.append((record.levelno, record.getMessage()))
+    def lines(self, level=logging.NOTSET): return [m for lv, m in self.recs if lv >= level]
+    def warnings(self): return self.lines(logging.WARNING)
+    def infos(self, word=""): return [m for lv, m in self.recs if lv == logging.INFO and word in m]
+    def clear(self): self.recs.clear()
 
 
 def _hook(logger, handler, level=logging.DEBUG, propagate=None):
-    logger.addHandler(handler)
-    logger.setLevel(level)
-    if propagate is not None:
-        logger.propagate = propagate
+    logger.addHandler(handler); logger.setLevel(level)
+    if propagate is not None: logger.propagate = propagate
     return handler
 
 
-def _task_create_in_problems(body) -> list:
-    """Why `body` would not pass AUTO-MAS's /api/dispatch/start model, [] when it would.
-
-    TaskCreateIn (app/api/dispatch.py) and TaskSelectionNode (app/models/schema.py), upstream dev
-    5daeb977 and the machine's 002d2cac, read 2026-11-17: no keys beyond mode / tasks; mode one of
-    TaskMode (AutoProxy, ScriptConfig, ScriptView); tasks exactly one node, at index 0; a node only
-    uid (a string, required), params (an object), children (indices 0..n-1 without gaps)."""
-    if not isinstance(body, dict):
-        return ["not an object"]
-    out = []
-    if set(body) != {"mode", "tasks"}:
-        out.append(f"keys {sorted(body)}")
-    if body.get("mode") not in ("AutoProxy", "ScriptConfig", "ScriptView"):
-        out.append(f"mode {body.get('mode')!r}")
-
-    def nodes(where, given):
-        if not isinstance(given, dict) or [str(k) for k in given] != [str(i) for i in range(len(given))]:
-            return [f"{where}: indices {given!r}"]
-        got = []
-        for k, n in given.items():
-            if not isinstance(n, dict) or not isinstance(n.get("uid"), str):
-                got.append(f"{where}[{k}]: no uid")
-                continue
-            if set(n) - {"uid", "params", "children"}:
-                got.append(f"{where}[{k}]: keys {sorted(n)}")
-            if not isinstance(n.get("params", {}), dict):
-                got.append(f"{where}[{k}]: params")
-            got += nodes(f"{where}[{k}].children", n.get("children", {}))
-        return got
-    tasks = body.get("tasks")
-    if not isinstance(tasks, dict) or len(tasks) != 1:
-        out.append("tasks must hold exactly one node")
-    else:
-        out += nodes("tasks", tasks)
-    return out
-
-
 def _raises(fn) -> bool:
-    """True when `fn()` raises."""
-    try:
-        fn()
-    except Exception:  # noqa: BLE001 - any refusal counts
+    try: fn()
+    except Exception:  # noqa: BLE001
         return True
     return False
 
 
-def _part_phone_main():
-    """手机通道：PIN 对不上、太老的指令、状态和指令别混。"""
-    import json
-    import time
-
-    from ark_relay.features.phone import MAX_AGE, pack, unpack
-
-    raw = pack(PIN, {"action": "skip_shutdown"})
-    msg = unpack(PIN, raw)
-    check("自己发自己收", msg and msg["body"], {"action": "skip_shutdown"})
-    check("带上类型", msg and msg["kind"], "cmd")
-
-    def stamped(age_s):
-        return json.dumps({**json.loads(raw), "ts": int(time.time()) - age_s}, ensure_ascii=False)
-
-    for label, pin, text in (("PIN 不对，丢弃", "1234", raw), ("没有 PIN 字段，丢弃", PIN, '{"kind":"cmd","body":{}}'),
-                             ("根本不是 JSON，丢弃", PIN, "hello"), ("是 JSON 但不是对象，丢弃", PIN, "[1,2,3]"),
-                             ("超过 24 小时的指令，丢弃", PIN, stamped(MAX_AGE + 60)),
-                             ("时间戳不是整数，丢弃", PIN, json.dumps({**json.loads(raw), "ts": "刚刚"}))):
-        check(label, unpack(pin, text), None)
-    check("等了 11 小时还算数（机器一天只开两趟）", bool(unpack(PIN, stamped(11 * 3600))), True)
-    st = unpack(PIN, pack(PIN, {"stage": "1-7"}, kind="state"))
-    check("状态消息的类型是 state，取指令时不会被当指令执行", st and st["kind"], "state")
-
-
-def _part_phone_channel_boot():
-    """phone_channel._start_phone_channel: the one state WARNING says why, a missed boot read is read again."""
-    import time
-    from datetime import datetime, timezone
-
-    _stub_win32(*_SVC, *_COM)
-    import boot_stages
-    from ark_relay.features import phone
-
-    WHY = "腾讯云 COS 没存上（回 403），ntfy 也没发出去（ntfy 回 502（试了 2 次））"
-    boxes: list = []
-
-    class FakeBox:
-        def __init__(self, topic, pin, state_dir, cos=None):
-            self.topic, self.cos, self.enabled = topic, cos, True
-            self.quota = phone.Quota(state_dir)
-            self.last_error, self.listened = WHY, {}
-            boxes.append(self)
-
-        def publish(self, body):
-            return False
-
-        def fetch(self):
-            return []
-
-        def listen(self, on_cmd, stop, **kw):
-            self.listened = {"on_cmd": on_cmd, **kw}
-
-    ran: list = []
-
-    def fake_make_phone_cmd(*a, **k):
-        def run(body):
-            ran.append(body)
-        run.drain = lambda: None
-        return run
-
-    saved = (phone.Mailbox, phone.Heartbeat, phone.state_payload, boot_stages.ensure_automas, phone._make_phone_cmd)
-    phone.Mailbox, phone.Heartbeat, phone._make_phone_cmd = FakeBox, FakeHb, fake_make_phone_cmd
-    phone.state_payload = lambda cfg, state_dir: {"at": 1}
-    boot_stages.ensure_automas = lambda *a, **k: True
-    logs = _Logs()
-    log = logging.getLogger("ark.test_phone")
-    _hook(log, logs, propagate=False)
-    try:
-        cfg = types.SimpleNamespace(phone_topic=TOPIC, phone_pin=PIN, state_dir=tmpdir(),
-                                    cos_secret_id="", cos_secret_key="", cos_bucket="", cos_region="")
-        started = datetime.now(timezone.utc)
-        engine = types.SimpleNamespace(scripts_running=lambda: False, _started_at=started)
-        phone._start_phone_channel(types.SimpleNamespace(stop_event=None), cfg, engine,
-                                   types.SimpleNamespace(send=lambda *a, **k: True), log)
-        for _ in range(100):           # the listener thread records its call at once
-            if boxes and boxes[0].listened:
-                break
-            time.sleep(0.01)
-
-        print("[开机那份状态没送到：一条 WARNING，带原因]")
-        warns = logs.warnings()
-        check("一条", len(warns), 1)
-        check("……写了是哪一份、为什么", ("（开机）" in (warns or [""])[0], WHY in (warns or [""])[0]), (True, True))
-
-        print("\n[开机读信箱没成：手机通道连上后补读，走开机积压那条路]")
-        on_backlog = boxes[0].listened.get("on_backlog")
-        check("监听线程拿到了 on_backlog", callable(on_backlog), True)
-        logs.clear()
-        if callable(on_backlog):
-            on_backlog([{"action": "estop", "_meta": {"via": "backlog"}}])
-        check("补读到的红按钮同样不执行（boot_backlog 的规矩）", any("开机不执行" in m for _, m in logs.recs), True)
-        check("……and is not run", ran, [])
-
-        print("\n[late backlog: a red button pressed after this process started runs (audit A2)]")
-        # The boot read timed out, the phone reached ntfy from another network while a
-        # queue ran; the press came back through the late backlog and was dropped.
-        logs.clear()
-        t0 = int(started.timestamp())
-        if callable(on_backlog):
-            on_backlog([{"action": "estop", "_meta": {"via": "backlog", "ntfy_time": t0 - 60}},
-                        {"action": "estop", "_meta": {"via": "backlog", "ntfy_time": t0 + 60}}])
-        check("the press made while on is run", [b["_meta"]["ntfy_time"] for b in ran], [t0 + 60])
-        check("the press made before the start is still dropped", sum("开机不执行" in m for _, m in logs.recs), 1)
-    except Exception as exc:  # noqa: BLE001
-        print(f"  ✗ {type(exc).__name__}: {exc}")
-        fails.append(type(exc).__name__)
-    finally:
-        (phone.Mailbox, phone.Heartbeat, phone.state_payload, boot_stages.ensure_automas,
-         phone._make_phone_cmd) = saved
-
-
-def _part_phone_cmd_gate():
-    """The one button that is only ever pressed while a run is going must not be gated."""
-    import os
-    import time
-
-    # service.py imports pywin32 at module scope; stub what is missing so the
-    # module-level helpers can be imported on any machine.
-    _stub_win32(*_SVC)
-    # cfg_state_dir is None below, so the queue falls back to ARK_STATE_DIR.
-    os.environ["ARK_STATE_DIR"] = str(tmpdir())
-    import ark_relay.features.commands as C
-    import boot_stages
-    from ark_relay.core import texts
-    from ark_relay.features import phone
-    from _fakes import Log
-
-    def run(action, busy):
-        applied, notes, real = [], _Notes(), C.apply_command
-        # _make_phone_cmd binds apply_command into its closure, so the module
-        # attribute has to be swapped before the closure is built.
-        C.apply_command = lambda body: (applied.append(body["action"]), (True, "改好了"))[1]
-        try:
-            phone._make_phone_cmd(_Eng(busy), notes, Log(), FakeHb(), lambda *_: None)(
-                {"action": action, "confirmed": True})
-        finally:
-            C.apply_command = real
-        return applied, notes
-
-    print("[跑着的时候：改 AUTO-MAS 的设置先排队，不当场改]")
-    applied, n = run("set_config", busy=True)
-    check("没有真去改", applied, [])
-    check("什么也没推（不再叫他「跑完再按一次」）", n.sent, [])
-    q = phone.CmdQueue(os.environ["ARK_STATE_DIR"])
-    check("排进了队列", [i["body"]["action"] for i in q._read()["items"]], ["set_config"])
-    q.path.unlink()
-    print("\n[跑着的时候：「下次跑完不关机」必须放行——它只有这时候按才有意义]")
-    check("真的执行了", run("skip_shutdown", busy=True)[0], ["skip_shutdown"])
-    check("没有排队", len(q), 0)
-    print("\n[调试模式同理：它写的也是中继自己的状态]")
-    check("真的执行了", run("debug_mode", busy=True)[0], ["debug_mode"])
-    print("\n[没在跑的时候，什么都照常]")
-    check("改设置执行了", run("set_config", busy=False)[0], ["set_config"])
-
-    print("\n[开机读信箱积压：关机期间按的红按钮/刷新/租约不执行，其余配置指令照常]")
-    recorded = []
-    blog = types.SimpleNamespace(warning=lambda fmt, *a, **k: recorded.append(fmt % a), info=lambda *a, **k: None)
-    backlog = [{"action": "estop"}, {"action": "skip_shutdown", "on": True}, {"action": "estop"},
-               {"action": "refresh"}, {"action": "watch"}]
-    check("仅实时动作（红按钮/刷新/租约）开机积压全部丢掉，配置指令按原顺序留下",
-          [b["action"] for b in phone.boot_backlog(backlog, blog)], ["skip_shutdown"])
-    check("红按钮每丢一条记一行 WARNING（refresh/watch 仅记 INFO 不刷群）", len(recorded), 2)
-    check("说清是关机期间按的、开机不执行", "关机期间" in recorded[0] and "开机不执行" in recorded[0], True)
-    check("空积压照样是空的", phone.boot_backlog([], blog), [])
-    check("live-only 动作包含 estop / refresh / watch（活着时照旧立刻执行）",
-          phone.LIVE_ONLY_ACTIONS, ("estop", "refresh", "watch"))
-
-    print("\n[刷新：一份状态已经答过就不再发（ntfy 每天 250 条，一份状态 4 条）]")
-    pushed, ensured = [], []
-    pusher = phone.StatePusher(lambda why: pushed.append(why) or True)
-    real_ensure = boot_stages.ensure_automas
-    boot_stages.ensure_automas = lambda *a, **k: ensured.append(1) or True
-    try:
-        fn = phone._make_phone_cmd(_Eng(False), _Notes(), Log(), FakeHb(), pusher)
-        for label, dt in (("第一次刷新照常答一份", 0), ("4 秒后补问的那次：刚发的那份答了，不再发", 4),
-                          ("关机时按的（开机才读到）：开机那份已经答了", -5 * 3600)):
-            fn({"action": "refresh", "_meta": {"ntfy_time": int(time.time()) + dt}})
-            check(label, pushed, ["手机请求"])
-            if dt == 4:
-                check("没再发也就不用去拉 AUTO-MAS", len(ensured), 1)
-        pusher._done -= phone.REFRESH_ANSWERED_SEC + 5
-        fn({"action": "refresh", "_meta": {"ntfy_time": int(time.time())}})
-        check("隔久了再按：照常答", pushed, ["手机请求", "手机请求"])
-        # A plain push_state (a lambda, no `answered`) still answers every time
-        plain = []
-        phone._make_phone_cmd(_Eng(False), _Notes(), Log(), FakeHb(), plain.append)({"action": "refresh"})
-        check("普通的 push_state 照旧能用", plain, ["手机请求"])
-
-        print("\n[开机积压：几条改配置合成一份状态]")
-        pushed.clear()
-        real = C.apply_command
-        C.apply_command = lambda body: (True, "改好了")
-        try:
-            fn = phone._make_phone_cmd(_Eng(False), _Notes(), Log(), FakeHb(), pusher)
-            with pusher.held():
-                for b in ({"action": "set_config"}, {"action": "skip_shutdown", "on": True},
-                          {"action": "refresh", "_meta": {"ntfy_time": 0}}):
-                    fn(b)
-        finally:
-            C.apply_command = real
-        check("两条改配置 + 一条旧刷新 = 一份状态", pushed, ["改完配置（2 次合成一次）"])
-    finally:
-        boot_stages.ensure_automas = real_ensure
-
-    print("\n[每一个能按的按钮都有中文名字]")
-    check("没有漏掉的", [a for a in ("set_stage", "set_medicine", "set_wait_time", "run_now", "skip_today", "debug_mode",
-                                     "set_config", "set_master", "weekly_boss", "skip_shutdown", "refresh", "watch",
-                                     "queue", "sanity_plan") if texts.action_name(a) == "这条设置"], [])
-
-
-def _part_phone_cmd_queue():
-    """A phone order pressed while a script runs waits for the run to end - it is not dropped."""
-    import os
-    import time
-    from datetime import datetime, timedelta
-
-    _stub_win32(*_SVC)
-    os.environ.update(ARK_STATE_DIR=str(tmpdir()), SERVERCHAN_KEY="",
-                      WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
-
-    import ark_relay.features.commands as C
-    from ark_relay.core.config import SERVER_TZ
-    from ark_relay.features import modes, phone
-
-    class Log:
-        def __init__(self):
-            self.lines = []
-
-        def _rec(self, fmt, *a, **k):
-            self.lines.append(fmt % a if a else fmt)
-
-        info = warning = debug = _rec
-
-        def exception(self, fmt, *a, **k):
-            self.lines.append("EXC " + (fmt % a if a else fmt))
-
-    APPLIED: list = []
-
-    def fake_apply(body):
-        APPLIED.append(body["action"] + (f":{body['value']}" if "value" in body else ""))
-        assert "_meta" not in body, "apply_command must never see _meta"
-        return True, f"改好了 {body.get('value', '')}".strip()
-
-    def order(action, mid, sent=None, **kw):
-        """An order as phone.stamp hands it over."""
-        return {"action": action, "confirmed": True, **kw,
-                "_meta": {"sent": int(time.time()) if sent is None else sent,
-                          "ntfy_time": int(time.time()), "ntfy_id": mid, "via": "live"}}
-
-    def make(engine, state_dir, notes=None, pushed=None, log=None):
-        """A fresh run_phone_cmd: building it again on the same dir is a relay restart."""
-        pusher = phone.StatePusher(lambda why: (pushed.append(why) if pushed is not None else None) or True)
-        return phone._make_phone_cmd(engine, notes or _Notes(), log or Log(), FakeHb(), pusher, state_dir)
-
-    def fresh(busy=True, **kw):
-        """A new state dir, an engine busy or not, and the run_phone_cmd on them."""
-        d, eng = tmpdir(), _Eng(busy)
-        return d, eng, make(eng, d, **kw)
-
-    def finals(d):
-        return [r for r in modes.receipts(d) if not r.get("queued")]
-
-    def ao(rows):
-        return [(r["action"], r["ok"]) for r in rows]
-
-    def hm(ts):
-        return datetime.fromtimestamp(ts, tz=SERVER_TZ).strftime("%m-%d %H:%M")
-
-    REAL_APPLY = C.apply_command
-    C.apply_command = fake_apply      # bound into the closure when _make_phone_cmd runs
-
-    print("[跑着的时候：改设置落盘排队，不当场改，什么都不推]")
-    notes, pushed, lg = _Notes(), [], Log()
-    d, eng, fn = fresh(notes=notes, pushed=pushed, log=lg)
-    APPLIED.clear()
-    fn(order("set_config", "m1", value="1-7"))
-    fn(order("skip_today", "m2", queue="晚班", day="2026-10-05"))
-    fn(order("weekly_boss", "m3", name="基建", on=True))
-    check("一条也没执行", APPLIED, [])
-    check("群 / Server酱 什么都没推", notes.sent, [])
-    rq = modes.receipts(d)
-    check("每条一张「排队中」回执（D207）", [(r["action"], r["ok"], r.get("queued")) for r in rq],
-          [("set_config", True, True), ("skip_today", True, True), ("weekly_boss", True, True)])
-    check("排队回执的话", {r["text"] for r in rq}, {"排队中，这一趟跑完执行"})
-    check("排队回执带发出时间（App 按它对上是哪一次按的）", all("sent" in r for r in rq), True)
-    check("每次排队推一次状态，App 马上看到", pushed, ["指令排队"] * 3)
-    q = phone.CmdQueue(d)
-    items = q._read()["items"]
-    check("三条按到达顺序落在盘上", [i["body"]["action"] for i in items], ["set_config", "skip_today", "weekly_boss"])
-    check("落盘的带着 _meta（回执要 sent，去重要 id）", items[0]["body"]["_meta"]["ntfy_id"], "m1")
-    check("日志说了排队", any("排队" in x for x in lg.lines), True)
-
-    print("\n[同一条消息 id 只排一次]")
-    fn(order("set_config", "m1", value="1-7"))
-    check("还是三条", len(q), 3)
-    check("同一条消息再到不再写排队回执", len(modes.receipts(d)), 3)
-
-    print("\n[还在跑时到了 tick：不动]")
-    check("drain 一条没跑", fn.drain(), 0)
-    check("还是三条", len(q), 3)
-
-    print("\n[中继重启：队列还在，跑完后按顺序执行]")
-    eng2, notes2, pushed2 = _Eng(busy=False), _Notes(), []
-    fn2 = make(eng2, d, notes2, pushed2)
-    APPLIED.clear()
-    check("跑了三条", fn2.drain(), 3)
-    check("按到达顺序走同一个 apply_command", APPLIED, ["set_config:1-7", "skip_today", "weekly_boss"])
-    rc = finals(d)
-    check("每条一张最终回执", ao(rc), [("set_config", True), ("skip_today", True), ("weekly_boss", True)])
-    check("最终回执不带 queued", any("queued" in r for r in rc), False)
-    check("最终回执排在排队回执后面", [r.get("queued", False) for r in modes.receipts(d)], [True] * 3 + [False] * 3)
-    check("回执带发出时间", all("sent" in r for r in rc), True)
-    check("三条合成一份状态", pushed2, ["改完配置（3 次合成一次）"])
-    check("群 / Server酱 什么都没推", notes2.sent, [])
-    check("队列空了", len(q), 0)
-
-    print("\n[执行过的 id 再来一次：不再排、不再跑]")
-    eng2.busy = True
-    APPLIED.clear()
-    fn2(order("set_config", "m1", value="1-7"))
-    check("没排进去", len(q), 0)
-    eng2.busy = False
-    fn2.drain()
-    check("没再执行", APPLIED, [])
-
-    print("\n[过期：发出超过 24 小时才轮到它——不执行，回执写明]")
-    d3, eng3, fn3 = fresh()
-    fn3(order("set_config", "x1", sent=int(time.time()) - phone.MAX_AGE - 60, value="TO-5"))
-    eng3.busy = False
-    APPLIED.clear()
-    fn3.drain()
-    check("没执行", APPLIED, [])
-    rc3 = finals(d3)   # after its 「排队中」 one
-    check("一张失败回执", ao(rc3), [("set_config", False)])
-    check("回执用人话说过期了", "过期没执行" in rc3[0]["text"] and "24 小时" in rc3[0]["text"], True)
-
-    print("\n[skip_today 指定的那天已过：走它自己原有的过期判断，失败回执]")
-    C.apply_command = REAL_APPLY            # the real one: its own `day` check decides
-    d4, eng4, fn4 = fresh()
-    os.environ["ARK_STATE_DIR"] = str(d4)
-    fn4(order("skip_today", "y1", queue="晚班", day=(datetime.now(tz=SERVER_TZ) - timedelta(days=1)).strftime("%Y-%m-%d")))
-    eng4.busy = False
-    fn4.drain()
-    rc4 = finals(d4)
-    check("一张失败回执", ao(rc4), [("skip_today", False)])
-    check("说的是那天已过", "过期" in rc4[0]["text"], True)
-    check("没跳过任何队列", list(modes.skipped_today_all(d4)), [])
-    C.apply_command = fake_apply
-
-    print("\n[跑着的时候：下次跑完不关机 / 调试模式照旧当场执行]")
-    d5, _, fn5 = fresh()
-    APPLIED.clear()
-    fn5(order("skip_shutdown", "s1", on=True))
-    fn5(order("debug_mode", "s2"))
-    check("两条都当场执行了", APPLIED, ["skip_shutdown", "debug_mode"])
-    check("没有排队", len(phone.CmdQueue(d5)), 0)
-
-    print("\n[没在跑但前面还有排着的：新来的排在后面，一起按顺序跑]")
-    d6, eng6, fn6 = fresh()
-    APPLIED.clear()
-    fn6(order("set_config", "a1", value="A"))
-    eng6.busy = False
-    # Scripts stopped but no tick has drained yet; a new order arrives first.
-    fn6(order("set_config", "a2", value="B"))
-    check("先 A 后 B", APPLIED, ["set_config:A", "set_config:B"])
-    check("队列空了", len(phone.CmdQueue(d6)), 0)
-
-    print("\n[跑到一半又开跑：剩下的继续等]")
-    d7, eng7, fn7 = fresh()
-    for i in range(3):
-        fn7(order("set_config", f"b{i}", value=str(i)))
-    APPLIED.clear()
-
-    def _apply_then_busy(body):
-        out = fake_apply(body)
-        eng7.busy = True          # a queue started right after the first order
-        return out
-
-    eng7.busy = False
-    C.apply_command = _apply_then_busy
-    make(eng7, d7).drain()
-    C.apply_command = fake_apply
-    check("只跑了第一条", APPLIED, ["set_config:0"])
-    check("剩两条还在盘上", len(phone.CmdQueue(d7)), 2)
-
-    print("\n[Engine.tick：先跑排队的手机指令，再做模式和关机判断]")
-    from ark_relay.core import engine as engmod
-    from ark_relay.core.config import Config
-    from ark_relay.core.ledger import State
-
-    cfg = Config()
-    cfg.state_dir = tmpdir()
-    E = engmod.Engine(cfg, source=types.SimpleNamespace(fetch=lambda seen: []),
-                      state=State(cfg.state_dir), notifier=_Notes())
-    E._scripts_running = lambda: False
-    calls = []
-    for name in ("_echo_farm_deadline", "_run_watch", "_flush_pending", "_weekly_gates", "_monthcard_notice",
-                 "_check_missed_runs", "_maybe_interim_report", "_maybe_deferred_update", "_maybe_daily_report"):
-        setattr(E, name, lambda *a, **k: None)
-    E._observe_modes = lambda: calls.append("modes")
-    # The real drain, wired the way boot_stages wires it.
-    _, eng8, fn8 = fresh()
-    fn8(order("set_config", "r1", value="1-7"))
-    eng8.busy = False
-    E._phone_drain = lambda: calls.append("drain:" + str(fn8.drain()))
-    seen_at_shutdown = []
-    E._maybe_shutdown = lambda *a, **k: (calls.append("shutdown"), seen_at_shutdown.append(list(APPLIED)))
-    APPLIED.clear()
-    E.tick()
-    check("顺序：排队指令 → 模式 → 关机判断", calls, ["drain:1", "modes", "shutdown"])
-    check("关机判断时那条设置已经改了", seen_at_shutdown, [["set_config:1-7"]])
-
-    print("\n[跑着的时候按「现在跑」/「开始刷声骸」：不排队，当场回「这时正在跑」，不推群]")
-    notes10, pushed10 = _Notes(), []
-    d10, eng10, fn10 = fresh(notes=notes10, pushed=pushed10)
-    APPLIED.clear()
-    fn10(order("run_now", "n1", queue="早班"))
-    fn10(order("echo_farm", "n2", boss=3, until="08:30"))
-    check("一条也没执行", APPLIED, [])
-    check("没排队", len(phone.CmdQueue(d10)), 0)
-    rc10 = modes.receipts(d10)
-    check("两张失败回执", ao(rc10), [("run_now", False), ("echo_farm", False)])
-    check("「现在跑」的回执：这时正在跑，这一趟就是", rc10[0]["text"], "「现在就跑一趟」没执行：这时正在跑，这一趟就是")
-    check("「开始刷声骸」的回执说跑完不会接着开", "跑完不会接着开" in rc10[1]["text"], True)
-    check("群 / Server酱 什么都没推", notes10.sent, [])
-    check("推了状态，页面看得到回执", len(pushed10) >= 1, True)
-    eng10.busy = False
-    check("跑完了也不会再补一趟", (fn10.drain(), APPLIED), (0, []))
-
-    print("\n[没在跑、前面还有排着的设置：先改设置，再当场跑「现在跑」]")
-    d11, eng11, fn11 = fresh()
-    APPLIED.clear()
-    fn11(order("set_config", "p1", value="1-7"))
-    eng11.busy = False
-    fn11(order("run_now", "p2", queue="早班"))
-    check("先设置后开跑", APPLIED, ["set_config:1-7", "run_now"])
-    check("队列空了", len(phone.CmdQueue(d11)), 0)
-
-    print("\n[盘上留着一条旧的「现在跑」（规则改之前排的）：跑完时不执行，回执说明]")
-    d12 = tmpdir()
-    phone.CmdQueue(d12).add(order("run_now", "q1", queue="早班"))
-    APPLIED.clear()
-    check("算处理了一条", make(_Eng(busy=False), d12).drain(), 1)
-    check("没开跑", APPLIED, [])
-    check("失败回执", ao(modes.receipts(d12)), [("run_now", False)])
-
-    print("\n[执行了指令就让「有没有在跑」的三秒缓存作废，同一轮的关机判断重新问]")
-    _, eng13, fn13 = fresh()
-    fn13(order("set_config", "c1", value="1-7"))
-    eng13.busy = False
-    for label, step in (("排队的执行后缓存作废", fn13.drain),
-                        ("当场执行的也一样", lambda: fn13(order("set_config", "c2", value="1-8")))):
-        engmod._SCRIPTS_CACHE.update(at=time.monotonic(), val=False)
-        step()
-        check(label, engmod._SCRIPTS_CACHE["at"] < 0, True)
-
-    print("\n[排队那段炸了，也不许带走整轮]")
-    calls.clear()
-    E._phone_drain = lambda: (_ for _ in ()).throw(RuntimeError("队列文件读坏了"))
-    try:
-        E.tick()
-        check("tick 没把异常抛出去", True, True)
-    except Exception as exc:  # noqa: BLE001
-        check(f"tick 没把异常抛出去（抛了 {exc}）", False, True)
-    check("后面照样到了关机判断", calls, ["modes", "shutdown"])
-
-    print("\n[没接手机通道（单测 / 没配 topic）：tick 照旧]")
-    calls.clear()
-    E._phone_drain = None
-    E.tick()
-    check("照旧", calls, ["modes", "shutdown"])
-
-    print("\n[坏掉的队列文件：查看当空的不抛；排队拒绝覆写（wave2 契约，test_wave2_d_phone_and_features）]")
-    d9 = tmpdir()
-    (d9 / phone.CMD_QUEUE_FILE).write_text("{坏的", encoding="utf-8")
-    check("读成空", len(phone.CmdQueue(d9)), 0)
-    check("排队时抛出去让上层报错，不拿空队列盖掉原文件",
-          _raises(lambda: phone.CmdQueue(d9).add(order("set_config", "z1", value="1"))), True)
-    check("原文一个字没动", (d9 / phone.CMD_QUEUE_FILE).read_text(encoding="utf-8"), "{坏的")
-    check("坏掉的原文另存在 .bad 里", (d9 / (phone.CMD_QUEUE_FILE + ".bad")).read_text(encoding="utf-8"), "{坏的")
-
-    print("\n[D207：排着的时候同一条（action + 内容一样）又按一次：不重复排，这次也有排队回执]")
-    pushed14 = []
-    d14, eng14, fn14 = fresh(pushed=pushed14)
-    t0 = int(time.time()) - 600
-    fn14(order("set_config", "e1", sent=t0, value="1-7"))
-    fn14(order("set_config", "e2", sent=t0 + 300, value="1-7"))
-    q14 = phone.CmdQueue(d14)
-    check("只排了一条", len(q14), 1)
-    check("两次按各有一张排队回执", [(r.get("queued"), r["sent"]) for r in modes.receipts(d14)],
-          [(True, hm(t0)), (True, hm(t0 + 300))])
-    check("两次都推了状态", pushed14, ["指令排队", "指令排队"])
-    fn14(order("set_config", "e3", value="TO-5"))
-    check("内容不同的另排一条", len(q14), 2)
-    eng14.busy = False
-    APPLIED.clear()
-    fn14.drain()
-    check("执行两条，同一条只执行一次", APPLIED, ["set_config:1-7", "set_config:TO-5"])
-    fin14 = finals(d14)
-    check("最终回执两张、都不带 queued", [(r["action"], r["ok"], "queued" in r) for r in fin14],
-          [("set_config", True, False), ("set_config", True, False)])
-    check("第一张最终回执带最后一次按的发出时间（两次按都对得上）", fin14[0]["sent"], hm(t0 + 300))
-    eng14.busy = True
-    APPLIED.clear()
-    fn14(order("set_config", "e2", sent=t0 + 300, value="1-7"))
-    eng14.busy = False
-    fn14.drain()
-    check("折进去的那次按，消息再到也不再执行", APPLIED, [])
-
-    print("\n[D207：只和同一动作最近排着的那条比：开 → 关 → 开 最后是开]")
-    d15, _, fn15 = fresh()
-    for mid, on in (("f1", True), ("f2", False), ("f3", True)):
-        fn15(order("weekly_boss", mid, name="基建", on=on))
-    check("三条都排上", [i["body"]["on"] for i in phone.CmdQueue(d15)._read()["items"]], [True, False, True])
-    fn15(order("weekly_boss", "f4", name="基建", on=True))
-    check("紧接着又按一次开：不再排", len(phone.CmdQueue(d15)), 3)
-
-    print("\n[D207：没在跑、前面有排着的：直接执行，不写排队回执]")
-    d16, eng16, fn16 = fresh()
-    fn16(order("set_config", "g1", value="A"))
-    eng16.busy = False
-    fn16(order("set_config", "g2", value="B"))
-    check("只有第一条有排队回执", [(r.get("queued", False), r["text"][:3]) for r in modes.receipts(d16)],
-          [(True, "排队中"), (False, "改好了"), (False, "改好了")])
-
-    print("\n[D207：排队回执原样进推给 App 的状态（relay.最近指令），queued 跟着出去]")
-    from ark_relay.core import plan as _plan
-    from ark_relay.features import snapshot as _snap
-    _saved = (_snap.read_runtime, _plan.next_plan)
-    _snap.read_runtime, _plan.next_plan = (lambda: {}), (lambda automas_dir: "")
-    try:
-        st = phone.state_payload(types.SimpleNamespace(automas_dir=str(tmpdir()), maaend_dir=str(tmpdir()),
-                                                       okww_dir=str(tmpdir())), d14)
-    finally:
-        _snap.read_runtime, _plan.next_plan = _saved
-    recent = st["relay"]["最近指令"]
-    check("状态里的回执和盘上一样", recent, modes.receipts(d14))
-    check("排队回执带 queued: true 出去", [r.get("queued") for r in recent if r.get("queued")], [True, True, True])
-
-
-def _part_phone_drained_failure_pushed():
-    """A phone order that waited for the run and then failed goes to the group too."""
-    import os
-    import time
-
-    _stub_win32(*_SVC)
-    os.environ.update(ARK_STATE_DIR=str(tmpdir()), SERVERCHAN_KEY="",
-                      WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
-    import ark_relay.features.commands as C
-    from ark_relay.core import texts
-    from ark_relay.core.notify import route_of
-    from ark_relay.features import modes, phone
-    from _fakes import Notes3 as Notes
-
-    quiet = types.SimpleNamespace(**dict.fromkeys(("info", "warning", "debug", "exception"), lambda *a, **k: None))
-
-    def order(action, mid, **kw):
-        return {"action": action, "confirmed": True, **kw,
-                "_meta": {"sent": int(time.time()), "ntfy_time": int(time.time()), "ntfy_id": mid, "via": "live"}}
-
-    real = C.apply_command
-    C.apply_command = lambda body: ((False, "刷取关卡：找不到 TO-9") if body.get("value") == "TO-9"
-                                    else (True, f"刷取关卡：{body.get('value')}"))
-    try:
-        d = tmpdir()
-        eng, notes = _Eng(True), Notes()
-        fn = phone._make_phone_cmd(eng, notes, quiet, FakeHb(), phone.StatePusher(lambda why: True), d)
-        fn(order("set_config", "m1", value="TO-9"))
-        fn(order("set_config", "m2", value="1-7"))
-        print("[跑着的时候：排队，什么都不推]")
-        check("没推", notes.sent, [])
-        eng.busy = False
-        fn.drain()
-        print("\n[跑完执行：没改成的那条进群，改成的那条不推]")
-        check("推了一条「配置没改成」", [t for t, _b, _a in notes.sent], [texts.CONFIG_FAILED])
-        check("带 alert=True，走群", [(a, route_of(t, alert=a)) for t, _b, a in notes.sent], [(True, "group")])
-        check("正文是那条指令自己的回答", [b for _t, b, _a in notes.sent], ["刷取关卡：找不到 TO-9"])
-        check("两张最终回执照旧", [(r["action"], r["ok"]) for r in modes.receipts(d) if not r.get("queued")],
-              [("set_config", False), ("set_config", True)])
-    finally:
-        C.apply_command = real
-
-
-def _part_phone_gzip():
-    """状态包超限时压缩，而不是砍字段。"""
-    import json
-    import time
-
-    from ark_relay.features import phone
-
-    BODY = {"options": {f"键{i}": ["候选甲", "候选乙", "候选丙"] for i in range(60)}, "plan": "明日安排" * 30, "at": 1}
-
-    print("\n[往返]")
-    # 断言只印真假——BODY 有六十个键，整份印出来把日志淹了
-    check("明文解得回来", phone.unpack(PIN, phone.pack(PIN, BODY, "state"))["body"] == BODY, True)
-    check("压缩解得回来", phone.unpack(PIN, phone.pack(PIN, BODY, "state", gz=True))["body"] == BODY, True)
-
-    print("\n[压缩确实更小]")
-    plain = len(phone.pack(PIN, BODY, "state").encode())
-    gz = len(phone.pack(PIN, BODY, "state", gz=True).encode())
-    check("压完不到明文一半", gz * 2 < plain, True)
-    print(f"       明文 {plain} 字节 → 压缩 {gz} 字节")
-
-    print("\n[坏包不许当好包]")
-    bad = json.dumps({"v": 1, "kind": "state", "pin": PIN, "ts": int(time.time()), "gz": "这不是 base64"})
-    check("解不开就丢弃", phone.unpack(PIN, bad), None)
-    check("PIN 不对照旧拒", phone.unpack("0000", phone.pack(PIN, BODY, "state", gz=True)), None)
-
-    print("\n[发的那头：不超限就别压]")
-    small = json.loads(phone.pack(PIN, {"at": 1}, "state").encode())
-    check("小包保持明文（body 在、gz 不在）", ("body" in small) and ("gz" not in small), True)
-
-
-def _part_phone_order_failed_pushed():
-    """A phone order that did not take is an error, so it goes to the group (2026-10-06)."""
-    import os
-
-    _stub_win32(*_SVC)
-    os.environ["ARK_STATE_DIR"] = str(tmpdir())
-    from ark_relay.core import texts
-    from ark_relay.core.notify import route_of
-    from ark_relay.features import phone
-    from _fakes import Notes3
-
-    def run(ok):
-        n = Notes3()
-        phone._phone_execute(lambda body: (ok, "刷取关卡：找不到 TO-9" if not ok else "刷取关卡：TO-5"),
-                             n, logging.getLogger("ark.test_phone"), lambda *a, **k: None, lambda *a, **k: None,
-                             {"action": "set_stage"}, "set_stage", None, True)
-        return n.sent
-
-    print("[手机指令没改成：进群]")
-    bad = run(False)
-    check("推了一条「配置没改成」", [t for t, _, _ in bad], [texts.CONFIG_FAILED])
-    check("带 alert=True", [a for _, _, a in bad], [True])
-    check("走群", route_of(texts.CONFIG_FAILED, alert=bad[0][2]) if bad else None, "group")
-    print("[改成了：只是回执，不进群]")
-    good = run(True)
-    check("推的是「配置已修改」", [t for t, _, _ in good], [texts.CONFIG_CHANGED])
-    check("不带 alert", [a for _, _, a in good], [False])
-
-
-def _part_phone_quiet():  # noqa: C901
-    """The phone channel says WARNING only when something is wrong (2026-10-06)."""
-    import json
-    import os
-    import time
-    from datetime import datetime
-
-    from ark_relay.core import notify as netretry
-    from ark_relay.core import texts
-    from ark_relay.core.config import SERVER_TZ
-    from ark_relay.features import errwatch, phone
-    from ark_relay.features.evidence import Cos
-    from _fakes import Pushes
-
-    netretry._sleep = lambda s: None
-    DOWN = netretry.ATTEMPTS
-    COS = Cos("AKIDtest", "secret", "ark-evidence-1", "ap-shanghai")
-
-    def section(title, fn):
-        """Run one block; an exception (old code without the new names) is a failure, not an abort."""
-        print(f"\n[{title}]")
-        try:
-            fn()
-        except Exception as exc:  # noqa: BLE001
-            print(f"  ✗ {title}: {type(exc).__name__}: {exc}")
-            fails.append(title)
-
-    STATE = tmpdir("phone-quiet-")
-    PUSHES = Pushes()
-    WATCH = errwatch.ErrorKindAlert(PUSHES, state_dir=STATE, known={}, pace=0, retry=(0.05,))
-
-    def pushed(want=0, secs=3.0):
-        """What errwatch pushed to the group from the phone logger's records so far."""
-        end = time.time() + secs
-        while time.time() < end and (WATCH.pending() or len(PUSHES.sent) < want):
-            time.sleep(0.02)
-        time.sleep(0.1)
-        return [b for _, b in PUSHES.sent]
-
-    def settled(secs=10.0):
-        """The group's push count once errwatch's queue is empty: the baseline a block
-    counts its own pushes from. errwatch pushes on its own thread, so the plain
-    WARNINGs an earlier block logged (the 42908 quota line, pushed as it should be)
-    can still be queued when the next block starts; under load (8 tests at once in
-    the deploy) they landed after a bare len(PUSHES.sent) and were counted as this
-    block's push (10-07: 「得到 (1, [], 1, True)」)."""
-        WATCH.drain(timeout=secs)
-        left = WATCH.pending()
-        if left:
-            raise AssertionError(f"errwatch still holds {len(left)} push(es) after {secs:.0f} s")
-        return len(PUSHES.sent)
-
-    def daily():
-        return errwatch.daily_section(STATE, datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d"))
-
-    def warned_ok(word):
-        """One plain WARNING containing `word`, plain first line, pushed straight to group (never daily-only)."""
-        rec = [m for m in logs.warnings() if word in m]
-        first = rec[0].splitlines()[0] if rec else ""
-        settled()
-        rows = errwatch.day_faults(STATE, datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d"))
-        row = next((r for r in rows if r.get("line") == first[:200]), {}) if rec else {}
-        return (len(rec), texts.plain(first), int(row.get("pushed") or 0) >= 1, bool(row.get("recovered")))
-
-    logs = _Logs()
-    for lg in (phone.log, netretry._log_netretry):    # the COS retry logs on its own logger (netretry.call)
-        _hook(lg, logs, propagate=False)
-        lg.addHandler(WATCH)
-
-    def ntfy_error(http: int, code: int = 0, text: str = "", headers=None):
-        body = json.dumps({"code": code, "http": http, "error": text}).encode() if code else b""
-        return urllib.error.HTTPError("https://ntfy.sh/x", http, "err", headers or {}, io.BytesIO(body))
-
-    def quota_full():
-        return ntfy_error(429, 42908, "limit reached: daily message quota reached")
-
-    def mailbox(cos=None, state_dir=None):
-        mb = phone.Mailbox(TOPIC, PIN, state_dir or tmpdir(), cos=cos)
-        mb.RETRY_AFTER = 1
-        mb.slept = []
-        mb._sleep = mb.slept.append
-        return mb
-
-    def box(*answers, cos=None, state_dir=None):
-        """A mailbox whose network gives `answers`, and an empty log."""
-        mb, net = mailbox(cos, state_dir), _Net(*answers)
-        _use_net(net)
-        logs.clear()
-        return mb, net
-
-    def timeouts(n=2):
-        return [TimeoutError("The read operation timed out") for _ in range(n)]
-
-    BIG = {"at": 1, "options": {"x": __import__("base64").b64encode(os.urandom(9600)).decode()}}
-
-    def a_quota_once():
-        d = tmpdir()
-        mb, net = box(quota_full(), state_dir=d)
-        check("ntfy 回 42908：这份状态没发出去", mb.publish({"at": 1}), False)
-        check("……记一条 WARNING，说额度用完了", [("额度用完" in m) for m in logs.warnings()], [True])
-        mb.publish({"at": 2})
-        mb.publish({"at": 3})
-        check("之后的状态不再去撞 ntfy（一个请求都不多发）", len(net.sent), 1)
-        check("……也不再多记 WARNING（10-02 晚 ×47 + ×14）", len(logs.warnings()), 1)
-        beats = []
-        hb = phone.Heartbeat(TOPIC, d, post=lambda p, t: beats.append(t))
-        hb.beat()
-        hb.bye()
-        check("同一天：心跳和 bye 都不发（10-02 23:29:36 重启时的 bye 又报了一次）", beats, [])
-        check("……还是只有那一条 WARNING", len(logs.warnings()), 1)
-        logs.clear()
-        d2 = tmpdir()
-        raw = phone.Heartbeat(TOPIC, d2, account=lambda: {})
-        raw.url = "https://ntfy.sh/x-hb"
-        _use_net(_Net(quota_full()))
-        raw.beat()
-        _use_net(_Net())
-        mailbox(state_dir=d2).publish({"at": 1})
-        check("心跳先撞到 42908、状态后到：一天一共一条 WARNING", len(logs.warnings()), 1)
-
-    def b_cos_is_delivered():
-        mb, _ = box(_Resp(), *timeouts(), cos=COS)
-        check("COS 存上了、ntfy 通知超时两次：手机读得到，算送到了", mb.publish(BIG), True)
-        check("……主通道异常直推群（绝不标只进日报）",
-              warned_ok("没发到手机信箱，状态已存到腾讯云"), (1, [], True, False))
-        check("……技术日志标已报群、绝不标自己好了只进日报",
-              "状态的通知没发到手机信箱" in daily() and "自己好了，只进日报" not in daily(), True)
-        mb, _ = box(*[urllib.error.HTTPError("https://cos", 503, "busy", {}, None)] * DOWN, _Resp(), cos=COS)
-        check("COS 一直回 503、ntfy 发到了：算送到了", mb.publish({"at": 1}), True)
-        check("……COS 拒收改走信箱属于真实故障，直推群",
-              warned_ok("状态没存上腾讯云，这一份改走手机信箱发到了"), (1, [], True, False))
-        mb, net = box(urllib.error.HTTPError("https://cos", 503, "busy", {}, None), _Resp(), _Resp(), cos=COS)
-        check("COS 回一次 503、再写一次存上了：算送到了", mb.publish({"at": 1}), True)
-        check("……两次 PUT，存上了就只发一条 ntfy 通知", net.methods(), ["PUT", "PUT", "POST"])
-        check("……瞬态重试记 INFO，无 WARNING", (logs.warnings(), bool(logs.infos("第一次没成，第 2 次成了"))), ([], True))
-        mb, net = box(cos=COS, state_dir=tmpdir())
-        mb.quota.mark_full("测试")
-        logs.clear()
-        check("额度已满时 COS 照存：算送到了（10-02 22:56 起这里被记成没上报）", mb.publish(BIG), True)
-        check("……只有 COS 的 PUT，ntfy 一个请求都没有", net.methods(), ["PUT"])
-        check("……不记 WARNING (the quota's own WARNING is once a day)", logs.warnings(), [])
-
-    def c_timeout_one_reason():
-        mb, _ = box(*timeouts())
-        check("没配 COS、ntfy 连超时两次：没送到", mb.publish({"at": 1}), False)
-        check("……phone 自己不记 WARNING（调用方记那一条）", logs.warnings(), [])
-        why = getattr(mb, "last_error", "")
-        check("……原因写进 last_error：超时、试了 2 次", ("timed out" in why, "试了 2 次" in why), (True, True))
-        check("……两次之间停了一下", mb.slept, [1])
-        mb, _ = box(*[urllib.error.URLError("timed out")] * DOWN, TimeoutError("t1"), TimeoutError("t2"), cos=COS)
-        check("COS 和 ntfy 都不通：没送到", mb.publish({"at": 1}), False)
-        check("……原因两边都说", ("腾讯云 COS" in mb.last_error, "ntfy" in mb.last_error), (True, True))
-
-    def d_retry_rules():
-        mb, net = box(ntfy_error(429, 42901, "limit reached: too many requests", {"Retry-After": "7"}), _Resp())
-        check("42901（请求太密）：等一会儿再试一次就送到", mb.publish({"at": 1}), True)
-        check("……一共两次请求", len(net.sent), 2)
-        check("……按 Retry-After 等了 7 秒", mb.slept, [7])
-        check("……瞬态重试记 INFO，无 WARNING", (logs.warnings(), bool(logs.infos("发到手机信箱第一次没成"))), ([], True))
-        mb, net = box(ntfy_error(502), _Resp())
-        check("502（ntfy 前面的网关，09-23 / 10-05 见过）：再试一次", (mb.publish({"at": 1}), len(net.sent)), (True, 2))
-        check("……先停 RETRY_AFTER 秒", mb.slept, [1])
-        for label, answer in (("400：同样的内容再发也是 400，不重试", ntfy_error(400, 40001, "bad")),
-                              ("42908：不重试", quota_full())):
-            mb, net = box(answer)
-            check(label, (mb.publish({"at": 1}), len(net.sent)), (False, 1))
-
-    def e_pieces():
-        mb, net = box(_Resp(), ntfy_error(502), _Resp(), _Resp(), _Resp())
-        check("第 2 片碰上一次 502：这一片重试，整份送到", mb.publish(BIG), True)
-        check("……切片瞬态重试记 INFO，无 WARNING", (logs.warnings(), bool(logs.infos("发到手机信箱第一次没成"))), ([], True))
-        pieces = [json.loads(b) for _, b in net.posts()]
-        check("……四片都到了 ntfy（同一个 sid，序号 0-3 各一次）",
-              (len({p["sid"] for p in pieces}), sorted({p["i"] for p in pieces})), (1, [0, 1, 2, 3]))
-        mb, net = box(_Resp(), TimeoutError("t1"), TimeoutError("t2"))
-        check("第 2 片两次都超时：这份没送到", mb.publish(BIG), False)
-        check("……剩下的片不发（拼不起来）", len(net.sent), 3)
-        check("……不记 WARNING（调用方记那一条）", logs.warnings(), [])
-        check("……last_error 说是第 2 片", "第 2 片" in getattr(mb, "last_error", ""), True)
-
-    def ntfy_lines(*events):
-        return ("\n".join(json.dumps(e, ensure_ascii=False) for e in events) + "\n").encode("utf-8")
-
-    def f_backlog_read_again():
-        mb, _ = box(*timeouts(1))
-        check("开机读信箱超时：先给空的", mb.fetch(), [])
-        check("……不记 WARNING（#41，08-31 到 10-02 共 11 次）", logs.warnings(), [])
-        check("……记下要补读", getattr(mb, "backlog_missed", False), True)
-        now = int(time.time())
-        skip = phone.pack(PIN, {"action": "skip_today", "queue": "早班"})
-        later = phone.pack(PIN, {"action": "debug_mode", "days": 1})
-        net = _Net(_Resp(ntfy_lines({"id": "b1", "time": now - 3600, "event": "message", "message": skip})),
-                   _Resp(ntfy_lines({"id": "o", "time": now, "event": "open"},
-                                    {"id": "s1", "time": now, "event": "message", "message": later})))
-        _use_net(net)
-        backlog, live = [], []
-        mb.listen(live.append, lambda: not net.queue and len(live) >= 1, on_backlog=backlog.extend)
-        check("手机通道连上后补读到关机期间按的那条",
-              [(b.get("action"), b["_meta"]["via"]) for b in backlog], [("skip_today", "backlog")])
-        check("……补读的那条走开机积压那条路（on_backlog），不当成在线按的", [b.get("action") for b in live], ["debug_mode"])
-        check("……先补读、再订阅", ("poll=1" in net.sent[0][0], "poll=1" in net.sent[1][0]), (True, False))
-        check("……补读完就不再补", mb.backlog_missed, False)
-        check("……开机读信箱超时补读：真实异常直推群（绝不压进日报）",
-              warned_ok("开机时没读到手机信箱"), (1, [], True, False))
-        check("……that line carries why the boot read failed",
-              any("timed out" in m for m in logs.warnings() if "开机时没读到" in m), True)
-
-    class Idle(_Resp):
-        """An open stream that times out reading after its lines (ntfy sent nothing more)."""
-
-        def __iter__(self):
-            yield from io.BytesIO(self._body)
-            raise TimeoutError("The read operation timed out")
-
-    def g_stream_drops():
-        t = int(time.time()) - 100
-        mb, net = box(_Resp(ntfy_lines({"id": "o", "time": t, "event": "open"},
-                                       {"id": "k", "time": t + 45, "event": "keepalive"})),
-                      *timeouts(1), ntfy_error(502),
-                      urllib.error.URLError(ConnectionResetError(10054, "远程主机强迫关闭了一个现有的连接。")),
-                      _Resp(ntfy_lines({"id": "o2", "time": t + 90, "event": "open"})), TimeoutError("again"))
-        mb.listen(lambda b: None, lambda: len(net.sent) >= 6)
-        # D210: the first real drop goes to the group at once; the rest of that outage is INFO.
-        check("……第一次真断记一条 WARNING 直推群", warned_ok("手机通道连不上手机信箱"), (1, [], True, False))
-        check("……同一次断线后面几次断开记 INFO（不刷群）", len(logs.infos("手机通道断了")), 2)
-        check("……重连从读到的最后一行接着要（不是固定的 10 分钟）",
-              [u.split("since=")[1] for u, *_ in net.sent[1:4]], [str(t + 45 - 30)] * 3)
-        check("……期间报过群，重连那行记 INFO 闭环、不再报第二条",
-              (bool(logs.infos("期间报过群")), [m for m in logs.warnings() if "手机通道断过" in m]), (True, []))
-        mb, net = box(Idle(ntfy_lines({"id": "o", "time": t, "event": "open"})),
-                      _Resp(ntfy_lines({"id": "o2", "time": t + 90, "event": "open"})), TimeoutError("again"))
-        mb.listen(lambda b: None, lambda: len(net.sent) >= 3)
-        check("an open stream that only timed out reading (idle) and came back: no WARNING at all",
-              logs.warnings(), [])
-        check("……INFO for the drop and the reconnect",
-              (len(logs.infos("手机通道断了")), bool(logs.infos("又连上了"))), (1, True))
-        mb, net = box(TimeoutError("t1"), ntfy_error(502), TimeoutError("t3"), _Resp(b""), TimeoutError("t5"))
-        mb.OUTAGE_SEC = 0                  # "ten minutes" without waiting ten minutes
-        before = settled()
-        mb.listen(lambda b: None, lambda: len(net.sent) >= 4)
-        check("一直连不上到时限：一次断线只记一条 WARNING for the group", len(logs.warnings()), 1)
-        first = (logs.warnings() or [""])[0]
-        check("……说清连不上、手机发的指令到不了", ("手机通道连不上手机信箱" in first, "手机发的指令到不了" in first), (True, True))
-        check("……it reached the group", len(pushed(before + 1)) - before, 1)
-        check("……期间已报过群，恢复行改记 INFO 闭环（不重复刷群、不进日报）", bool(logs.infos("期间报过群")), True)
-
-    def h_cos_beat_info():
-        logs.clear()
-        net = _Net(urllib.error.URLError("timed out"))
-        _use_net(net)
-        hb = phone.Heartbeat(TOPIC, tmpdir(), post=lambda p, t: None, cos=COS)
-        check("COS 心跳超时一次、ntfy 心跳照发", hb.beat(), True)
-        # Between beats a COS heartbeat is one try: the next beat is the retry (dispatch
-        # relay-opt-round3b-1108), so a flaky link writes no red item per beat.
-        check("……这一跳只写了一次（不在这一跳里重试）", net.methods().count("PUT"), 1)
-        # D210 (heartbeat.COS_OUTAGE_SEC = 0): the first failure goes to the group at once.
-        check("……第一次写不进就报一条 WARNING", len(logs.warnings()), 1)
-        _use_net(_Net())
-        check("the next COS beat works", hb.cos_beat(), True)
-        check("……恢复记 INFO 闭环（说期间报过群），不再报第二条",
-              (len(logs.warnings()), bool(logs.infos("心跳又写得进腾讯云了")), bool(logs.infos("期间报过群"))),
-              (1, True, True))
-        logs.clear()
-        hb2 = phone.Heartbeat(TOPIC, tmpdir(), post=lambda p, t: None, cos=COS)
-        _use_net(_Net(*[urllib.error.URLError("timed out")] * 3))
-        before = settled()
-        for _ in range(3):
-            hb2.cos_beat()
-        check("still failing beat after beat: one WARNING for the group, not one per beat", len(logs.warnings()), 1)
-        check("……it says since when and that the App reads an old beat",
-              [w in (logs.warnings() or [""])[0] for w in ("写进腾讯云存储", "从 ", "上一跳")], [True, True, True])
-        check("……it reached the group", len(pushed(before + 1)) - before, 1)
-        _use_net(_Net())
-        hb2.cos_beat()
-        check("……期间已报过群，恢复记 INFO 闭环（不重复刷群、不进日报）",
-              (len(logs.warnings()), bool(logs.infos("期间报过群"))), (1, True))
-
-    def i_ntfy_count():
-        logs.clear()
-        q = phone.Quota(tmpdir())
-        q.add("hb", 5)
-        check("ntfy 自己的计数读进来", q.sync({"stats": {"messages": 240, "messages_remaining": 10}}), 240)
-        check("……今天用了多少按 ntfy 的算（不是本机账本的 5）", q.total(), 240)
-        q.add("state")
-        check("……之后中继再发的照加", (q.total(), q.own()), (241, 6))
-        check("……过了停跳线，心跳只走 COS", q.stops_beats(), True)
-        check("没有 stats 的回答不算数，账本照旧", phone.Quota(tmpdir()).sync({"error": "x"}), None)
-        q2 = phone.Quota(tmpdir())
-        q2.sync({"stats": {"messages": 250, "messages_remaining": 0}})
-        check("ntfy 说剩 0 条：记成今天满了，一条 WARNING", (q2.full(), len(logs.warnings())), (True, 1))
-        hb = phone.Heartbeat(TOPIC, tmpdir(), post=lambda p, t: None,
-                             account=lambda: {"stats": {"messages": 150, "messages_remaining": 100}})
-        hb.sync_quota()
-        check("心跳的节奏跟着 ntfy 的计数走（150 条 → 5 分钟一跳）", hb.interval(), phone.HB_SLOW_SEC)
-        net = _Net(_Resp(json.dumps({"limits": {"messages": 250},
-                                     "stats": {"messages": 12, "messages_remaining": 238}}).encode()))
-        _use_net(net)
-        check("ntfy_account：GET /v1/account，解出 stats", phone.ntfy_account()["stats"]["messages"], 12)
-        check("……问的是 ntfy.sh/v1/account", net.sent[0][:2], ("https://ntfy.sh/v1/account", "GET"))
-        check("测试里给了假心跳就不去问 ntfy 的计数", phone.Heartbeat(TOPIC, tmpdir(), post=lambda p, t: None)._account, None)
-        check("线上（不给 post）才问", phone.Heartbeat(TOPIC, tmpdir())._account, phone.ntfy_account)
-
-    def j_budget():
-        mb, net = box(cos=COS, state_dir=tmpdir())
-        mb.quota.add("hb", phone.NOTICE_STOP_AT)
-        check("今天已用到 230：状态照存 COS、算送到", mb.publish(BIG), True)
-        check("……ntfy 的通知不发了（留给 bye 和手机的指令）", net.methods(), ["PUT"])
-        beats = []
-        hb = phone.Heartbeat(TOPIC, tmpdir(), post=lambda p, t: beats.append(t), cos=COS)
-        hb.quota.add("state", phone.HB_STOP_AT)
-        net = _Net()
-        _use_net(net)
-        check("今天已用到 200：ntfy 不再跳", (hb.beat(), beats), (False, []))
-        check("……COS 心跳照写，App 照样看得到开机", net.methods(), ["PUT"])
-        check("……COS 上告诉 App 节奏放宽了", json.loads(net.sent[0][2])["every"] >= phone.HB_SLOW_SEC, True)
-
-    for title, fn in (("#40 #52 #54：额度用完一天只说一次，之后不再去撞", a_quota_once),
-                      ("#42 #47 #48：存进 COS 就算送到", b_cos_is_delivered),
-                      ("#44：超时只给一个原因，不在每次尝试时报", c_timeout_one_reason),
-                      ("#39 #49：429/5xx 停一下再试，42908 和其他 4xx 不试", d_retry_rules),
-                      ("#51：切片先重试那一片，断了也只由调用方报一次", e_pieces),
-                      ("#41：开机读信箱超时，等通道连上补读", f_backlog_read_again),
-                      ("#45 #49 #57：断线重连是 INFO，连不上十分钟才 WARNING", g_stream_drops),
-                      ("#56：COS 心跳一次超时是 INFO", h_cos_beat_info),
-                      ("「今天 ntfy 已发 0 条」：用 ntfy 自己的计数", i_ntfy_count),
-                      ("中继自己停在 250 之前", j_budget)):
-        section(title, fn)
-
-
-def _part_phone_receipts():
-    """Phone-order receipts: the relay's answer to each order shows on the phone page."""
-    from ark_relay.features import modes
-
-    print("[回执：记下来、最新在后、只留最近几条]")
-    d = tmpdir()
-    check("一开始是空的", modes.receipts(d), [])
-    modes.add_receipt(d, "skip_shutdown", True, "已撤回还没用上的「下次跑完不关机」：下一趟早班/晚班跑完照常关机")
-    modes.add_receipt(d, "set_stage", False, "没有这个字段")
-    r = modes.receipts(d)
-    check("两条", [(x["action"], x["ok"]) for x in r], [("skip_shutdown", True), ("set_stage", False)])
-    check("带时间", all(len(x["at"]) == 11 for x in r), True)
-    for i in range(20):
-        modes.add_receipt(d, "x", True, str(i))
-    check(f"最多 {modes.RECEIPTS_KEEP} 条", len(modes.receipts(d)), modes.RECEIPTS_KEEP)
-    check("留的是最新的", modes.receipts(d)[-1]["text"], "19")
-
-
-def _part_phone_sent():
-    """A phone order keeps the time it was sent: in relay.log and on its receipt."""
-    import json
-    from datetime import datetime
-
-    _stub_win32(*_SVC)
-    import ark_relay.features.commands as C
-    from ark_relay.core.config import SERVER_TZ
-    from ark_relay.features import modes, phone
-    from _fakes import Log
-
-    grab = _hook(phone.log, _Logs(), logging.INFO)
-    T = int(datetime(2026, 9, 30, 8, 46, 23, tzinfo=SERVER_TZ).timestamp())
-    ENV = {"id": "rkCjnh9nJkyU", "time": T + 2, "event": "message"}
-    SKIP = {"action": "skip_today", "queue": "晚班"}
-    SAID = "今天（2026-09-30）将跳过队列「晚班」"
-
-    print("[收到指令：relay.log 记发出时刻、ntfy 收到时刻和 id]")
-    body = phone.stamp({"ts": T, "body": dict(SKIP)}, ENV, "live")
-    line = (grab.lines() or [""])[-1]
-    check("记了一行", line.startswith("📱 收到手机指令 skip_today："), True)
-    for label, part in (("行里有信封 ts 的北京时刻", "09-30 08:46:23 发出"), ("行里有 ntfy 收到时刻", "ntfy 09-30 08:46:25 收到"),
-                        ("行里有 ntfy id", "rkCjnh9nJkyU")):
-        check(label, part in line, True)
-    check("说明是在线收到", line.endswith("在线收到"), True)
-    check("_meta 带上 sent / id / via", (body["_meta"]["sent"], body["_meta"]["ntfy_id"], body["_meta"]["via"]),
-          (T, "rkCjnh9nJkyU", "live"))
-    check("原指令键不动", {k: v for k, v in body.items() if k != "_meta"}, SKIP)
-
-    print("\n[页面自己的刷新 / 看着 不记行（每次开页面都发，会淹掉指令）]")
-    n = len(grab.lines())
-    phone.stamp({"ts": T, "body": {"action": "refresh"}}, ENV, "live")
-    phone.stamp({"ts": T, "body": {"action": "watch"}}, ENV, "live")
-    check("没多出行", len(grab.lines()), n)
-
-    def run(stamped):
-        d, got, real = tmpdir(), [], C.apply_command
-        C.apply_command = lambda b: (got.append(dict(b)), (True, SAID))[1]
-        try:
-            phone._make_phone_cmd(_Eng(False), _Notes(), Log(), FakeHb(), lambda *_: None, d)(stamped)
-        finally:
-            C.apply_command = real
-        return got, modes.receipts(d)
-
-    print("\n[在线指令：回执多存 sent，文字不变，指令体里没有 _meta]")
-    got, rec = run(phone.stamp({"ts": T, "body": dict(SKIP)}, ENV, "live"))
-    check("apply_command 收到的就是原指令", got, [SKIP])
-    check("回执 sent = 发出的 月-日 时:分", rec[-1].get("sent"), "09-30 08:46")
-    check("回执文字照原样", rec[-1]["text"], SAID)
-
-    print("\n[开机读积压：回执存 sent，文字不加前缀（页面按 sent / at 自己显示两个时刻）]")
-    got, rec = run(phone.stamp({"ts": T, "body": dict(SKIP)}, ENV, "backlog"))
-    check("apply_command 收到的就是原指令", got, [SKIP])
-    check("回执文字照原样，不加「发出 / 执行」前缀", rec[-1]["text"], SAID)
-    check("sent 照样存", rec[-1].get("sent"), "09-30 08:46")
-    check("积压那一行说是开机读的", grab.lines()[-1].endswith("开机读信箱积压"), True)
-
-    print("\n[没有 _meta 的老调用：照旧，不带 sent]")
-    got, rec = run(dict(SKIP))
-    check("照旧执行", got, [SKIP])
-    check("没有 sent 键", "sent" in rec[-1], False)
-
-    print("\n[add_receipt 直接调用：sent 可选]")
-    d = tmpdir()
-    modes.add_receipt(d, "debug_mode", True, "开了", sent=T)
-    modes.add_receipt(d, "debug_mode", True, "开了")
-    r = modes.receipts(d)
-    check("给了就存", r[0].get("sent"), "09-30 08:46")
-    check("没给就没有", "sent" in r[1], False)
-
-    print("\n[太老丢弃时也记发出时刻]")
-    old = json.dumps({"v": 1, "kind": "cmd", "pin": "p", "ts": T, "body": {"action": "x"}})
-    check("丢掉", phone.unpack("p", old, now=T + 30 * 3600), None)
-    check("那一行有发出时刻", "09-30 08:46:23 发出" in grab.lines()[-1], True)
-
-
-def _part_phone_silent():
-    """phone.state_payload says when the relay block or tomorrow's plan could not be
-built (audit docs/SILENT-FAILURES-AUDIT.md, phone.py:1862 and :1884).
-    """
-    from unittest import mock
-
-    from ark_relay.core import plan
-    from ark_relay.features import modes, phone, snapshot
-
-    grab = _Logs(logging.DEBUG)
-    phone.log.addHandler(grab)
-    cfg = types.SimpleNamespace(automas_dir=str(tmpdir()), maaend_dir=str(tmpdir()), okww_dir=str(tmpdir()))
-    sd = tmpdir()
-
-    def said(words):
-        n = sum(words in m for m in grab.warnings())
-        grab.clear()
-        return n
-
-    def payload():
-        with mock.patch.object(snapshot, "read_runtime", lambda: {}):
-            return phone.state_payload(cfg, sd)
-
-    print("[relay block raising]")
-    getattr(phone, "_last_error", {}).clear()
-    with mock.patch.object(modes, "debug_active", side_effect=RuntimeError("state broke")):
-        st = payload()
-        check("relay carries only _错误 (audit A3; was {})", st.get("relay"), {"_错误": "RuntimeError: state broke"})
-        check("one WARNING", said("中继那一段"), 1)
-        payload()
-        check("same condition again -> no second WARNING", said("中继那一段"), 0)
-    st = payload()
-    check("works -> a dict with its keys", isinstance(st["relay"], dict) and "调试模式" in st["relay"], True)
-    check("works -> no WARNING", said("中继那一段"), 0)
-    with mock.patch.object(modes, "debug_active", side_effect=RuntimeError("state broke")):
-        payload()
-        check("broken again after it worked -> WARNING again", said("中继那一段"), 1)
-
-    print("[plan.next_plan raising]")
-    getattr(phone, "_last_error", {}).clear()
-    with mock.patch.object(plan, "next_plan", side_effect=ValueError("bad queue")):
-        st = payload()
-        check("plan stays \"\" (type unchanged)", st.get("plan"), "")
-        check("one WARNING", said("明日安排"), 1)
-        payload()
-        check("same condition again -> no second WARNING", said("明日安排"), 0)
-    with mock.patch.object(plan, "next_plan", return_value="📅 明日安排"):
-        check("works -> the plan text", payload().get("plan"), "📅 明日安排")
-        check("works -> no WARNING", said("明日安排"), 0)
-    with mock.patch.object(plan, "next_plan", side_effect=ValueError("bad queue")):
-        payload()
-        check("broken again after it worked -> WARNING again", said("明日安排"), 1)
-
-
-def _part_phone_stale_cmd():
-    """A phone command dropped as too old is marked handled (audit 9 A3, 2026-10-13)."""
-    import json
-    import time
-
-    from ark_relay.features import phone
-
-    def ntfy_lines(*msgs):
-        """ntfy's JSON stream: one `message` event per (id, raw message)."""
-        now = int(time.time())
-        return "\n".join(json.dumps({"id": mid, "time": now, "event": "message", "message": raw})
-                         for mid, raw in msgs).encode() + b"\n"
-
-    def cmd(body, ts, pin=PIN, kind="cmd"):
-        return json.dumps({"v": 1, "kind": kind, "pin": pin, "ts": ts, "body": body})
-
-    def use(body):
-        phone.urllib = _fake_urllib(lambda req, timeout=None: _Resp(body))
-
-    logs = _hook(phone.log, _Logs(), logging.INFO)
+def _bare(bodies): return [{k: v for k, v in b.items() if k != "_meta"} for b in bodies]
+def _ntfy_lines(*ev): return ("\n".join(json.dumps(e, ensure_ascii=False) for e in ev) + "\n").encode("utf-8")
+def _ntfy_err(http: int, code: int = 0, text: str = "", headers=None):
+    return urllib.error.HTTPError("https://ntfy.sh/x", http, "err", headers or {},
+                                  io.BytesIO(json.dumps({"code": code, "http": http, "error": text}).encode() if code else b""))
+def _order(action, mid, sent=None, **kw):
     now = int(time.time())
-    OLD = cmd({"action": "refresh"}, now - phone.MAX_AGE - 3600)
-    BACKLOG = ntfy_lines(("m-old", OLD), ("m-new", cmd({"action": "refresh"}, now - 60)),
-                         ("m-foreign", cmd({}, now - phone.MAX_AGE - 3600, pin="0000")),
-                         ("m-state", cmd({}, now - 60, kind="state")))
-
-    def too_old_lines():
-        return sum("太老了" in line for line in logs.lines())
-
-    print("[boot read: a too-old command is marked handled, and logged once]")
-    state = tmpdir()
-    use(BACKLOG)
-    mb = phone.Mailbox(TOPIC, PIN, state)
-    check("only the fresh command runs", [c["_meta"]["ntfy_id"] for c in mb._read_backlog()], ["m-new"])
-    check("the too-old command's id is marked handled (not a wrong PIN, not a state)",
-          sorted(mb._seen), ["m-new", "m-old"])
-    mb2 = phone.Mailbox(TOPIC, PIN, state)          # the next boot
-    check("the mark survives a restart", "m-old" in mb2._seen, True)
-    before = too_old_lines()
-    check("the next boot does not run anything again", mb2._read_backlog(), [])
-    check("and does not log the too-old command again", too_old_lines() - before, 0)
-
-    print("\n[held stream: a too-old command is marked handled]")
-    state = tmpdir()
-    use(ntfy_lines(("s-old", OLD)))
-    mb = phone.Mailbox(TOPIC, PIN, state)
-    calls = []
-
-    def stop():
-        """False for the loop check and the one line; True once the stream ends."""
-        calls.append(1)
-        return len(calls) > 2
-
-    mb.listen(lambda c: None, stop)
-    check("the stream marks it handled", mb._seen, ["s-old"])
-    check("on disk too", phone.Mailbox(TOPIC, PIN, state)._seen, ["s-old"])
-
-
-def _part_phone_state():  # noqa: C901
-    """手机页那一份状态包：形状、大小、去重、额度。全程注入假网络。"""
-    import base64
-    import contextlib
-    import gzip
-    import json
-    import os
-    import random
-    import threading
-    import time
-    from datetime import datetime, timezone
-    from unittest import mock
-
-    from ark_relay.core import plan
-    from ark_relay.core.statestore import StateStore
-    from ark_relay.features import echofarm, modes, phone, snapshot, weeklyboss
-
-    def bare(bodies):
-        """The command bodies without phone.stamp's "_meta" (when / how it arrived)."""
-        return [{k: v for k, v in b.items() if k != "_meta"} for b in bodies]
-
-    @contextlib.contextmanager
-    def patched(*patches):
-        """(module, name, value) swapped in for the block; phone.py's network is always the fake one."""
-        with contextlib.ExitStack() as stack:
-            for mod, name, value in patches:
-                stack.enter_context(mock.patch.object(mod, name, value))
-            yield
-
-    # ---------------------------------------------------------------- state_payload
-
-    print("[state_payload 的形状：手机页靠这几个键渲染，少一个就是一块空白]")
-
-    FULL = {
-        "MAA": {"关卡": "1-7", "理智药": 9},
-        "MaaEnd": {"Stage": "藏剑谷", "MedicineNumb": 2},
-        "OK-WW": {"WhichToFarm": "残象聚落"},
-        "ark-relay": "跑着",
-        "程序": {"MAA.exe": True, "Endfield.exe": False, "MaaEnd.exe": True},
-        "OK-WW配置": {"一大坨": "不该出现在手机包里"},
-    }
-    FULL_RT = (snapshot, "read_runtime", lambda: dict(FULL))
-    EMPTY_RT = (snapshot, "read_runtime", lambda: {})
-    NO_PLAN = (plan, "next_plan", lambda automas_dir: "")
-    # The real plan text, minus the maintenance notices it fetches from the web. Run
-    # 38363145659 (Windows) sat in those official-site fetches until the 180 s limit.
-    NO_MAINT = (plan, "maintenance_lines", lambda day: [])
-
-    STATE = tmpdir()
-    AUTOMAS = tmpdir()
-
-    # AUTO-MAS v5.8+'s Pydantic config models (mas_options reads their Field descriptions).
-    models = AUTOMAS / "app" / "models" / "config"
-    models.mkdir(parents=True)
-    (models / "user_config.py").write_text('''
-class MaaUserConfig(DomainEntry):
-    class InfoFields(ConfigGroup):
-        RunTimesLimit: int = Field(default=3, description="失败重试上限")
-
-    Info: InfoFields = Field(default_factory=InfoFields)
-
-    class StageFields(ConfigGroup):
-        Stage: str = Field(default_factory=lambda: "AT-4", description="刷取关卡")
-        StageMode: Literal["Fixed", "Auto"] = Field(default_factory=lambda: "Fixed", description="选关模式")
-
-    Stage: StageFields = Field(default_factory=StageFields)
-
-
-class OkwwUserConfig(DomainEntry):
-    class TaskFields(ConfigGroup):
-        WhichToFarm: Literal["残象聚落", "无音区"] = Field(default="", description="刷什么")
-
-    Task: TaskFields = Field(default_factory=TaskFields)
-''', encoding="utf-8")
-
-    # AUTO-MAS v5.10's scripts.yaml / queues.yaml: the MAA user under `users`, its Stage / Task
-    # as AUTO-MAS saves them (snapshot._mas reads the same groups from the backend).
-    QUEUES = {"早班": ("09:00", ["s1", "s2", "s3"]), "晚班": ("21:30", ["s1"])}
-    write_mas_yaml(
-        AUTOMAS,
-        scripts=[mas_script("s1", "MaaConfig", {"Info": {"Name": "MAA"}}, users=[
-                     ("u1", {"Info": {"Name": "arknights"},
-                             "Stage": {"Stage": "AT-4", "MedicineNumb": 0, "StageMode": "Fixed", "SeriesNumb": "6"},
-                             "Task": {"Annihilation": "Close", "IfFight": True, "IfActivityFirst": False,
-                                      "ActivityStageIndex": 2}})]),
-                 mas_script("s2", "MaaEndConfig", {"Info": {"Name": "MaaEnd"}}, users=None),
-                 mas_script("s3", "OkwwConfig", {"Info": {"Name": "OK-WW"}}, users=None)],
-        queues=[mas_queue(f"q{i}", {"Name": name, "TimeEnabled": True, "StartUpEnabled": False},
-                          times=[("t0", {"Enabled": True, "Time": at})],
-                          items=[(f"i{n}", {"ScriptId": sid}) for n, sid in enumerate(sids)])
-                for i, (name, (at, sids)) in enumerate(QUEUES.items())])
-
-    cfg = types.SimpleNamespace(automas_dir=str(AUTOMAS), maaend_dir=str(tmpdir()), okww_dir=str(tmpdir()))
-
-    with patched(FULL_RT, (plan, "next_plan", lambda automas_dir: "明天：早班 MAA/MaaEnd/OK-WW")):
-        out = phone.state_payload(cfg, STATE)
-
-    for key in ("at", "config", "run", "queues", "relay", "options", "master", "plan"):
-        check(f"有 {key} 这个键", key in out, True)
-    check("at 是秒级时间戳（页面靠它算「多久以前」和挑最新的一份）",
-          isinstance(out["at"], int) and abs(out["at"] - time.time()) < 5, True)
-
-    check("只发明日方舟那一段（另两个游戏走母本，发 MAS 的值会误导人）", sorted(out["config"]), ["MAA"])
-    check("手机上要显示的字段留下（从 ScriptConfig.json 读，不用快照里的旧值）", out["config"]["MAA"],
-          {"关卡": "AT-4", "理智药": 0, "剿灭": "Close", "作战开关": True, "活动关优先": False, "活动关序号": 2})
-    check("手机上不显示的字段不发（整包塞不下）",
-          [k for k in ("关卡链", "连战", "关卡模式") if k in out["config"]["MAA"]], [])
-    check("快照里的大块头没混进来（OK-WW配置/进程原文）", [k for k in out if k in ("OK-WW配置", "程序")], [])
-
-    check("run 里给出服务状态", out["run"]["服务"], "跑着")
-    check("run 里只列真在跑的进程", sorted(out["run"]["在跑的"]), ["MAA.exe", "MaaEnd.exe"])
-
-    check("queues 是列表，每项带「名」（页面用它做班次下拉）", [q["名"] for q in out["queues"]], ["早班", "晚班"])
-    check("queues 每项保留原有字段", out["queues"][0]["脚本"], ["MAA", "MaaEnd", "OK-WW"])
-    check("快照里没有队列那一段（关机前那一推）：名单照样从配置文件读出",
-          [(q["名"], q["定时"], q["脚本"]) for q in out["queues"]],
-          [("早班", True, ["MAA", "MaaEnd", "OK-WW"]), ("晚班", True, ["MAA"])])
-    with patched(EMPTY_RT, NO_MAINT):
-        both = phone.state_payload(cfg, STATE)
-    check("名单和排班文字说的是同一组班次（10-07 10:55 名单空、文字两班）",
-          ["09:00" in both["plan"], "21:30" in both["plan"], [q["名"] for q in both["queues"]]],
-          [True, True, ["早班", "晚班"]])
-
-    def relay(key):
-        return phone.state_payload(cfg, STATE)["relay"][key]
-
-    modes._store(STATE).set("modes", "debug_until", "2000-01-01 00:00")
-    with patched(FULL_RT, NO_PLAN):
-        check("调试模式过了结束时间就发空串（手机上不再显示「开着」）", relay("调试模式"), "")
-        print("\n[relay 刷声骸: the old three for a farm by time, the target and its counts when farming by main stat]")
-        BY_TIME = {"name": "千傀重楼", "until": "2026-11-20 08:15", "started": "2026-11-20 03:30"}
-        SHOWN = {"名字": "千傀重楼", "到": "2026-11-20 08:15", "从": "2026-11-20 03:30"}
-        echofarm._store(STATE).set("queues", "echo_farm", BY_TIME)
-        check("by time: exactly the old fields", relay("刷声骸"), SHOWN)
-        echofarm._store(STATE).set("queues", "echo_farm", {**BY_TIME, "target_stat": "治疗效果加成",
-                                                           "target_set": "茜染怀想之花", "target_count": 30,
-                                                           "已出": 4, "总捡": 61, "未读出": 2, "参考剩余分钟": 412})
-        check("by main stat: the target and its counts", relay("刷声骸"),
-              {**SHOWN, "目标词条": "治疗效果加成", "目标套装": "茜染怀想之花", "目标数": 30, "已出": 4, "总捡": 61,
-               "未读出": 2, "参考剩余分钟": 412})
-        echofarm._store(STATE).pop("queues", "echo_farm")
-        modes._store(STATE).set("modes", "debug_until", "2999-01-01 00:00")
-        check("调试模式还在期内照发结束时间", relay("调试模式"), "2999-01-01 00:00")
-    modes._store(STATE).pop("modes", "debug_until")
-
-    for key in ("调试模式", "下次别关机", "周本", "周常"):
-        check(f"relay 里有「{key}」", key in out["relay"], True)
-    check("relay.周常 三件套齐全（页面读的是这三个）", sorted(out["relay"]["周常"]), sorted(["剿灭", "周常乐园", "周本"]))
-    check("「下次别关机」是布尔，页面拿它决定按钮文案", isinstance(out["relay"]["下次别关机"], bool), True)
-
-    labels = out["options"]["_labels"]
-    check("中文标注按「脚本|路径」发过去，正是页面查表用的键（v5.10 关卡在 Stage 组）",
-          labels.get("MAA|Stage.Stage"), "刷取关卡")
-    check("另一个脚本的标注也读得到", labels.get("OK-WW|Task.WhichToFarm"), "刷什么")
-    check("不在 SHOWN 里的标注不发（154 条全发会撑爆单条消息）", "MAA|Info.RunTimesLimit" in labels, False)
-
-    check("plan 发出去了", out["plan"].startswith("明天："), True)
-    for game in ("MAA", "MaaEnd", "OK-WW"):
-        check(f"master 里有 {game} 这一段", game in out["master"], True)
-
-    print("\n[快照读不到时：明说读不到，其余照发——页面才能标「这是上次的」]")
-    with patched((snapshot, "read_runtime", lambda: (_ for _ in ()).throw(ConnectionError("AUTO-MAS 没开"))),
-                 (plan, "next_plan", lambda automas_dir: (_ for _ in ()).throw(OSError("读不了")))):
-        broken = phone.state_payload(cfg, STATE)
-    check("AUTO-MAS 没开（关机那一推）：config 照样从配置文件读出", broken["config"]["MAA"]["关卡"], "AT-4")
-    nofile = types.SimpleNamespace(automas_dir=str(tmpdir()), maaend_dir=cfg.maaend_dir, okww_dir=cfg.okww_dir)
-    with patched(EMPTY_RT):
-        blind = phone.state_payload(nofile, STATE)
-    check("配置文件读不到：config 里留一条 _错误，页面据此弹警告", list(blind["config"]), ["_错误"])
-    check("_错误 里带上异常类型，不是干巴巴一句「出错」", blind["config"]["_错误"].startswith("FileNotFoundError:"), True)
-    check("配置文件读不到：班次名单是空列表，不是缺键", blind["queues"], [])
-    check("plan 读不到时给空串，不是缺键", broken["plan"], "")
-
-    print("\n[queues / relay that cannot be built carry `_错误`, not [] / {} (status-channel audit A3)]")
-    # [] read on the App as "every game in the shift", {} as switches off, weekly not
-    # done, no month cards - as if real.
-    phone._last_error.pop("relay", None)
-    with patched((plan, "queue_rows", lambda automas_dir: (_ for _ in ()).throw(OSError("ScriptConfig 读不了"))),
-                 (weeklyboss.WeeklyBossGate, "settings", lambda self: (_ for _ in ()).throw(ValueError("坏了"))),
-                 NO_MAINT):
-        marked = phone.state_payload(cfg, STATE)
-    check("queues: one row holding only _错误", marked["queues"], [{"_错误": "OSError: ScriptConfig 读不了"}])
-    check("relay: _错误 with the exception", marked["relay"], {"_错误": "ValueError: 坏了"})
-    check("AUTO-MAS 没开：班次名单照样从配置文件读出", [q["名"] for q in broken["queues"]], ["早班", "晚班"])
-    # 快照那一段全靠 AUTO-MAS，它没开着就什么都读不到；页面对 run/queues 缺失是
-    # 容错的（`(snap && snap.queues) || []`），但下面这几个键页面直接取值，必须还在。
-    for key in ("at", "config", "relay", "options", "master", "plan"):
-        check(f"快照炸了，{key} 还在", key in broken, True)
-    check("relay 那一段和快照无关，照样有内容", "下次别关机" in broken["relay"], True)
-
-    # ---------------------------------------------------------------- publish
-
-    print("\n[publish：什么都不砍。通道不是 4096，那只是「转成附件」的分界]")
-
-    mb = phone.Mailbox(TOPIC, PIN, tmpdir())
-    check("有 topic 有 pin 才算启用", mb.enabled, True)
-    check("没配 topic 就是没启用", phone.Mailbox("", PIN, tmpdir()).enabled, False)
-    check("没配 pin 就是没启用", phone.Mailbox("t", "", tmpdir()).enabled, False)
-
-    net = _Net()
-    off = phone.Mailbox("", "", tmpdir())
-    check("没启用时 publish 直接返回 False", _with_net(net, lambda: off.publish({"at": 1})), False)
-    check("没启用时一个网络请求都没发", net.sent, [])
-
-    net = _Net(_Resp(b"ok"))
-    check("小状态包发得出去", _with_net(net, lambda: mb.publish({"at": 1, "x": "y"})), True)
-    url, _, body, headers = net.sent[0]
-    check("发到自己的 topic", url, f"{phone.NTFY}/{TOPIC}")
-    check("标题标明是 state（页面靠 kind 区分状态和指令）", headers.get("title"), "state")
-    check("小包保持明文", "body" in json.loads(body.decode()), True)
-    check("收回来解得开且内容一致", phone.unpack(PIN, body.decode())["body"], {"at": 1, "x": "y"})
-
-    big = {"at": 1, "options": {"_labels": {f"MAA|Info.键{i}": f"中文标注{i}" for i in range(150)}},
-           "plan": "明天早班要跑的东西" * 40}
-    check("这份状态明文确实超过内联分界", len(phone.pack(PIN, big, "state").encode()) > phone.Mailbox.INLINE_MAX, True)
-
-    net = _Net(_Resp(b"ok"))
-    check("超线的状态照样发得出去", _with_net(net, lambda: mb.publish(big)), True)
-    wire = net.sent[0][2]
-    check("能压进内联就压，省手机一次取附件", "gz" in json.loads(wire.decode()), True)
-    check("压缩没丢东西：options 和 plan 都还在", phone.unpack(PIN, wire.decode())["body"], big)
-
-    # Random text does not compress. This used to be the path where fields got dropped;
-    # now it simply goes out whole and ntfy turns it into an attachment.
-    random.seed(826)
-    noise = "".join(random.choice("0123456789abcdef") for _ in range(20000))
-    payload = {"at": 1, "plan": noise[:5000], "options": {"x": noise[5000:15000]}, "config": {"MAA": {"关卡": "AT-4"}}}
-    net = _Net(*[_Resp(b"ok") for _ in range(10)])
-    _with_net(net, lambda: mb.publish(payload))
-    wires = [s[2] for s in net.sent]
-    check("压不下去就切成多条，而不是走附件", len(wires) > 1, True)
-    # Attachments expire after three hours; the state pushed before the machine shuts
-    # down at night is exactly the one read the next morning. Ordinary messages last
-    # twelve hours, so oversized states are split into those.
-    check("每一条都在内联分界之内（不会被转成附件）", max(len(w) for w in wires) <= phone.Mailbox.INLINE_MAX, True)
-    parts = [json.loads(w.decode()) for w in wires]
-    check("每条都带同一个 sid", len({p["sid"] for p in parts}), 1)
-    check("序号从 0 连到 n-1", [p["i"] for p in parts], list(range(len(parts))))
-    check("每条都写明总共几条", {p["n"] for p in parts}, {len(parts)})
-    check("每条的 pin 都在（半路截获也认不出内容）", {p["pin"] for p in parts}, {PIN})
-
-    blob = "".join(p["gzp"] for p in sorted(parts, key=lambda x: x["i"]))
-    back = json.loads(gzip.decompress(base64.b64decode(blob)).decode("utf-8"))
-    check("拼起来一个字段都不少", back, payload)
-    check("明日安排还在", "plan" in back, True)
-    check("选项表还在", "options" in back, True)
-
-    print("\n[少一片就当没有：绝不把半份状态当完整的显示]")
-    short = parts[:-1]
-    blob2 = "".join(p["gzp"] for p in sorted(short, key=lambda x: x["i"]))
-    check("缺一片就解不开，不会解出半份",
-          _raises(lambda: gzip.decompress(base64.b64decode(blob2 + "=" * (-len(blob2) % 4)))), True)
-    check("总数写在每一片上，凑没凑齐一看便知", short[0]["n"] > len(short), True)
-
-    mb.RETRY_AFTER = 0
-    for label, n_label, answers, want, n_want in (
-            ("断一次、第二次通了：算发出去了", "确实发了两次", [urllib.error.URLError("网断了")], True, 2),
-            ("连断两次返回 False，不抛（调用方才能去别的渠道)", "只试两次，不无限重试",
-             [TimeoutError("读超时"), urllib.error.URLError("网断了")], False, 2),
-            ("服务器 500 也算没发出去", "服务器答了话就不重复发", [_Resp(b"", status=500)], False, 1)):
-        net = _Net(*answers)
-        check(label, _with_net(net, lambda: mb.publish({"at": 1})), want)
-        check(n_label, len(net.sent), n_want)
-
-    # ---------------------------------------------------------------- fetch
-
-    print("\n[fetch：PIN 不对的不执行、状态回音不当指令、执行过的不再执行一遍]")
-
-    def ntfy_lines(*items) -> bytes:
-        return ("\n".join(json.dumps({"id": mid, "event": "message", "message": msg}, ensure_ascii=False)
-                          for mid, msg in items) + "\n").encode()
-
-    def fetched(mailbox, data):
-        net = _Net(_Resp(data))
-        return _with_net(net, mailbox.fetch), net
-
-    MB_STATE = tmpdir()
-    mb2 = phone.Mailbox(TOPIC, PIN, MB_STATE)
-    lines = ntfy_lines(
-        ("m1", phone.pack(PIN, {"action": "run_now", "queue": "早班"})),
-        ("m2", phone.pack("0000", {"action": "run_now", "queue": "晚班"})),
-        ("m3", phone.pack(PIN, {"at": 1}, "state")),
-        ("m4", "这不是 JSON"),
-        ("m5", phone.pack(PIN, {"action": "skip_shutdown"})),
-    ) + json.dumps({"event": "keepalive"}).encode() + b"\n"
-    got, net = fetched(mb2, lines)
-    check("只把 PIN 对的、kind=cmd 的当指令", bare(got), [{"action": "run_now", "queue": "早班"}, {"action": "skip_shutdown"}])
-    check("每条带上从哪来（_meta：信封 ts、ntfy id、开机积压）",
-          [(b["_meta"]["ntfy_id"], b["_meta"]["via"], isinstance(b["_meta"]["sent"], int)) for b in got],
-          [("m1", "backlog", True), ("m5", "backlog", True)])
-    check("请求里带上 poll=1（一次取完，不是轮询）", "poll=1" in net.sent[0][0], True)
-
-    check("同一批消息第二次取：一条都不再执行（否则同一条指令跑两趟）", fetched(mb2, lines)[0], [])
-    check("记住的只有指令的 id，状态和坏消息不占名额（2026-09-15 名额被 watch 和状态挤满，旧指令重放）",
-          sorted(mb2._seen), ["m1", "m5"])
-    check("名额够一个早上的 watch 续租（8 分钟一条）用两周", phone.SEEN_KEEP >= 2000, True)
-    check("换个新实例（下次开机）照样记得已经执行过", fetched(phone.Mailbox(TOPIC, PIN, MB_STATE), lines)[0], [])
-    check("同一批里新来的那条要执行",
-          bare(fetched(mb2, lines + ntfy_lines(("m9", phone.pack(PIN, {"action": "debug_mode"}))))[0]),
-          [{"action": "debug_mode"}])
-    check("取不到就返回空表，不抛", _with_net(_Net(urllib.error.URLError("取不到")), mb2.fetch), [])
-    net = _Net()
-    check("没启用的信箱不取也不联网", (_with_net(net, off.fetch), net.sent), ([], []))
-
-    # ---------------------------------------------------------------- listen
-
-    print("\n[listen：长连接上收到的指令，同样要过 PIN 和去重]")
-
-    got: list[dict] = []
-    mb3 = phone.Mailbox(TOPIC, PIN, tmpdir())
-    net = _Net(_Resp(ntfy_lines(
-        ("s1", phone.pack("9999", {"action": "run_now"})),
-        ("s2", phone.pack(PIN, {"at": 1}, "state")),
-        ("s3", phone.pack(PIN, {"action": "run_now", "queue": "早班"})),
-        ("s3", phone.pack(PIN, {"action": "run_now", "queue": "早班"})),
-    )))
-    # False while the stream is being consumed, True once it is exhausted.
-    _with_net(net, lambda: mb3.listen(got.append, lambda: bool(got) and not net.queue))
-    check("PIN 不对的没被执行，状态回音没被执行，重复 id 只执行一次", bare(got), [{"action": "run_now", "queue": "早班"}])
-    check("长连接收到的标 live", [b["_meta"]["via"] for b in got], ["live"])
-    check("订阅带 since，重连时补得回漏掉的（不带就永远丢）", "since=" in net.sent[0][0], True)
-
-    print("\n[close：停服务时要能立刻掐断连接，不然 STOP_PENDING 卡满 30 秒]")
-    r = _Resp(b"")
-    mb3._resp = r
-    mb3.close()
-    check("连接被关掉", r.closed, True)
-    check("关完把引用清掉", mb3._resp, None)
-    mb3.close()
-    check("重复关不抛", True, True)
-
-    # ---------------------------------------------------------------- 心跳额度
-
-    print("\n[心跳额度：ntfy 每 IP 每天 250 条，超了要放慢而不是继续闷头跳]")
-
-    hb = phone.Heartbeat(TOPIC, tmpdir(), post=lambda p, t: None)
-    check("没人看的时候不算在线（租约没开）", hb.watched(), False)
-    hb.watch()
-    check("说了「我在看」就在租约内", hb.watched(), True)
-    hb._lease = time.time() - 1
-    check("租约过期就不再跳（没人看时一条都不发）", hb.watched(), False)
-
-    check("没跳过时今天是 0", hb.sent_today(), 0)
-    for _ in range(3):
-        hb.beat()
-    check("跳一次记一次", hb.sent_today(), 3)
-    check("没到快档线用 30 秒间隔", hb.interval(), phone.HEARTBEAT_SEC)
-    hb.quota.add("state", phone.HB_FAST_UNTIL - 3 - 1)
-    check("差一条到快档线，还是快的", hb.interval(), phone.HEARTBEAT_SEC)
-    hb.quota.add("state")
-    check("状态片也算进去：到快档线就放慢到 5 分钟", hb.interval(), phone.HB_SLOW_SEC)
-    hb.quota.add("state", phone.HB_SLOW_UNTIL - phone.HB_FAST_UNTIL)
-    check("到慢档线再放慢到 30 分钟", hb.interval(), phone.HB_CRAWL_SEC)
-    check("三档线都在 250 之内、从快到慢", 0 < phone.HB_FAST_UNTIL < phone.HB_SLOW_UNTIL < phone.NTFY_DAILY_LIMIT, True)
-    check("慢档之后至少给状态留 60 条（15 份 4 片的状态）", phone.NTFY_DAILY_LIMIT - phone.HB_SLOW_UNTIL >= 60, True)
-    check("放慢档确实慢一个量级", phone.HB_SLOW_SEC >= 10 * phone.HEARTBEAT_SEC, True)
-
-    qf = hb.quota._file()
-    qf.write_text("这不是 JSON", encoding="utf-8")
-    check("账本坏了当 0，不抛（抛了整个心跳线程就死了）", (hb.sent_today(), hb.quota.total()), (0, 0))
-    qf.unlink()
-    check("账本没了当 0", hb.quota.total(), 0)
-    # ntfy's day resets at midnight UTC (docs.ntfy.sh/config,
-    # visitor-message-daily-limit) = 08:00 Beijing; keyed by the local date, 00-08
-    # would land on the wrong day.
-    bj8 = datetime(2026, 10, 2, tzinfo=timezone.utc).timestamp()   # 2026-10-02 08:00 Beijing = 00:00 UTC
-    check("北京 07:59 还算前一个 ntfy 日", phone.Quota.day(bj8 - 60), "2026-10-01")
-    check("北京 08:00 起算新的一天", phone.Quota.day(bj8), "2026-10-02")
-    check("账本按 UTC 日期分文件", phone.Quota.day() in qf.name, True)
-    hb.quota.add("hb", 2)
-    hb.quota.mark_full()
-    check("full 标记不算进条数", hb.quota.total(), 2)
-
-    dead = phone.Heartbeat(TOPIC, tmpdir(), post=lambda *_: (_ for _ in ()).throw(OSError("网断了")))
-    check("发失败返回 False", dead.beat(), False)
-    check("发失败不许记数（否则网一断就自己把额度耗光）", dead.sent_today(), 0)
-
-    full_posts = []
-    fullhb = phone.Heartbeat("t", tmpdir(), post=lambda p, t: full_posts.append(p))
-    fullhb.quota.mark_full()
-    check("ntfy 说过今天额度用完（42908）：心跳不再去撞", (fullhb.beat(), full_posts), (False, []))
-
-    # ---- The beat has to carry the cadence it is beating at ----
-    # The page decides "no heartbeat for a while = powered off" from a fixed window.
-    # Once the relay drops to one beat every 5 minutes, that verdict is wrong for
-    # three and a half minutes out of every five - a red 「关机中」 while the queue
-    # is running. The page cannot guess the cadence; this message is the only
-    # place it can learn it.
-    sent = []
-    hb2 = phone.Heartbeat("t", tmpdir(), post=lambda payload, title: sent.append(payload))
-    for label, more, want in (("正常节奏报 30", None, b"hb 30"), ("过了快档线报 300", lambda: phone.HB_FAST_UNTIL, b"hb 300"),
-                              ("过了慢档线报 1800", lambda: phone.HB_SLOW_UNTIL - hb2.quota.total(), b"hb 1800")):
-        if more:
-            hb2.quota.add("state", more())
-        check(label, (hb2.beat(), sent[-1]), (True, want))
-    check("报的就是 interval() 说的那个", sent[-1].decode(), f"hb {hb2.interval()}")
-    hb2.quota.add("state", phone.HB_STOP_AT - hb2.quota.total())
-    n = len(sent)
-    check("到停跳线（200）：ntfy 一跳都不发了", (hb2.beat(), len(sent)), (False, n))
-    check("停跳线在慢档线之后、250 之前，给状态和手机留着",
-          phone.HB_SLOW_UNTIL < phone.HB_STOP_AT < phone.NOTICE_STOP_AT < phone.NTFY_DAILY_LIMIT, True)
-
-    # ---------------------------------------------------------------- state pieces in the ledger, no retry on 429
-
-    print("\n[状态每一片都记进今天的账；429 不重试，一片失败剩下的不发]")
-
-    def http_error(code: int, ntfy_code: int, text: str):
-        body = json.dumps({"code": ntfy_code, "http": code, "error": text}).encode()
-        return urllib.error.HTTPError("https://ntfy.sh/x", code, "Too Many Requests", {}, io.BytesIO(body))
-
-    QSTATE = tmpdir()
-    qmb = phone.Mailbox(TOPIC, PIN, QSTATE)
-    qmb.RETRY_AFTER = 0
-    net = _Net()
-    _with_net(net, lambda: qmb.publish(payload))      # the incompressible multi-piece state from above
-    n_pieces = len(net.sent)
-    check("每一片都记进今天的账", qmb.quota.count("state"), n_pieces)
-    check("心跳和状态共用一本账（同一个 state 目录）", phone.Heartbeat(TOPIC, QSTATE).quota.total(), n_pieces)
-
-    net = _Net(http_error(429, 42908, "limit reached: daily message quota reached"))
-    check("今天额度满：这份状态算没发出去", _with_net(net, lambda: qmb.publish(payload)), False)
-    check("第一片被拒，剩下的片不再发（缺一片手机也拼不起来）", len(net.sent), 1)
-    check("429 不重试（10-02 晚上 52 片每片都白试了两次）", len(net.sent), 1)
-    check("42908 记成「今天满了」，心跳就不去撞", qmb.quota.full(), True)
-    check("被拒的不记账", qmb.quota.count("state"), n_pieces)
-
-    rmb = phone.Mailbox(TOPIC, PIN, tmpdir())
-    rmb.RETRY_AFTER = 0          # 42901 is retried after a pause now; no real wait in tests
-    _with_net(_Net(http_error(429, 42901, "limit reached: too many requests")), lambda: rmb.publish({"at": 1}))
-    check("请求太密（42901，几秒就回来）不当成今天满了", rmb.quota.full(), False)
-
-    # ---------------------------------------------------------------- refreshes already answered
-
-    print("\n[刷新：已经有一份状态答过它，就不再发一份（一份 4 条）]")
-
-    pushed: list[str] = []
-    pusher = phone.StatePusher(lambda why: pushed.append(why) or True)
-    check("还没发过状态：刷新照常答", pusher.answered(time.time()), False)
-    pusher("开机")
-    t_done = pusher._done
-    check("开机那份发出去了", pushed, ["开机"])
-    for label, at, want in (("关机期间按的刷新（开机读积压时才到）：开机那份已经答了", t_done - 3 * 3600, True),
-                            ("App 4 秒后补的那次刷新：刚发完的那份答了", t_done + 4, True),
-                            ("窗口之内不重发", t_done + phone.REFRESH_ANSWERED_SEC, True),
-                            ("窗口之外照常答", t_done + phone.REFRESH_ANSWERED_SEC + 1, False),
-                            ("不知道什么时候问的：按现在算", None, True)):
-        check(label, pusher.answered(at), want)
-    check("窗口比页面和 App 订阅时回看的 30 秒短（since=30s），发过的那份一定回放得到",
-          phone.REFRESH_ANSWERED_SEC < 30, True)
-    pusher("改完配置")
-    check("改完配置从不省：它带着页面要看的改动", pushed, ["开机", "改完配置"])
-
-    failed = phone.StatePusher(lambda why: False)
-    failed("开机")
-    check("没发出去的那份不算答过", failed.answered(time.time()), False)
-
-    print("\n[开机读积压：每条指令不再各发一份状态，读完合成一份]")
-    pushed.clear()
-    with pusher.held():
-        for why in ("改完配置", "改完配置", "红按钮"):
-            pusher(why)
-        check("积压读着的时候一份都不发", pushed, [])
-    check("读完合成一份", len(pushed), 1)
-    check("合成的那份写清是哪几种、几次", pushed[0], "改完配置、红按钮（3 次合成一次）")
-    pushed.clear()
-    with pusher.held():
-        pass
-    check("积压里没有要发的：一份都不多发", pushed, [])
-
-    print("\n[停止前 / 关机前 never wait inside a held batch (status-channel audit A1)]")
-    # SvcStop runs on its own thread while the engine's drain or the late backlog holds;
-    # folded in, the stop push lost its exact label and went out after the kill timer.
-    pushed.clear()
-    inside, release = threading.Event(), threading.Event()
-
-    def _holder():
-        with pusher.held():
-            pusher("改完配置")
-            inside.set()
-            release.wait(5)
-
-    th = threading.Thread(target=_holder)
-    th.start()
-    inside.wait(5)
-    check("停止前 sent at once while another thread holds", pusher(phone.STOP_WHY), True)
-    check("关机前 sent at once while another thread holds", pusher("关机前"), True)
-    check("both went out under their own label", pushed, [phone.STOP_WHY, "关机前"])
-    release.set()
-    th.join(5)
-    check("the held batch keeps only its own push", pushed, [phone.STOP_WHY, "关机前", "改完配置"])
-
-    # ---------------------------------------------------------------- what the mailbox could not read
-
-    print("\n[关机超过 ntfy 的 12 小时：读不到的那一段要记下来、带进状态，不能悄悄丢]")
-
-    def mark_on_disk(d):
-        return StateStore(Path(d)).get("queues", "phone_mark")
-
-    def mailbox_marked(hours_ago):
-        d = tmpdir()
-        StateStore(d).set("queues", "phone_mark", now - hours_ago * 3600)
-        return d, phone.Mailbox(TOPIC, PIN, d)
-
-    check("ntfy 只留 12 小时（https://docs.ntfy.sh/config/ cache-duration 默认 12h）", phone.NTFY_CACHE_SEC, 12 * 3600)
-
-    B0 = tmpdir()
-    check("头一次开机（盘上没记过读到哪儿）：不报空窗", phone.Mailbox(TOPIC, PIN, B0).blind, None)
-    check("没有空窗时状态里是空表", phone.mailbox_status(B0), [])
-
-    now = int(time.time())
-    B1, mb_gap = mailbox_marked(13)
-    check("上次读到 13 小时前：记下一段读不到的", bool(mb_gap.blind) and mb_gap.blind["from"] == now - 13 * 3600, True)
-    check("空窗止于开机读的时刻往前 12 小时",
-          bool(mb_gap.blind) and abs(mb_gap.blind["to"] - (now - 12 * 3600)) <= 5, True)
-    st = phone.mailbox_status(B1)
-    check("状态里带着这一段（从 / 到 / 开机，unix 秒）",
-          [(g["从"], abs(g["到"] - (now - 12 * 3600)) <= 5, abs(g["开机"] - now) <= 5) for g in st],
-          [(now - 13 * 3600, True, True)])
-    check("机器核对也看得到（report 带 blind）", mb_gap.report()["blind"], mb_gap.blind)
-    with patched(FULL_RT, NO_PLAN):
-        check("state_payload 的 relay 里有「信箱空窗」", phone.state_payload(cfg, B1)["relay"].get("信箱空窗"), st)
-
-    mb_gap._note_blind(now + 3600)
-    check("开机读没成、补读时更晚：同一次开机的空窗变长，只留一段",
-          [(g["from"], abs(g["to"] - (now - 11 * 3600)) <= 5) for g in StateStore(B1).get("queues", "phone_blind")],
-          [(now - 13 * 3600, True)])
-    check("上次读到 11 小时前：ntfy 还留着，不报空窗", mailbox_marked(11)[1].blind, None)
-    check("没启用的信箱不判断空窗", phone.Mailbox("", "", B1).blind, None)
-
-    B3 = tmpdir()
-    StateStore(B3).set("queues", "phone_blind", [{"from": i, "to": i + 1, "boot": i + 2} for i in range(phone.BLIND_KEEP)])
-    StateStore(B3).set("queues", "phone_mark", now - 20 * 3600)
-    phone.Mailbox(TOPIC, PIN, B3)
-    kept = StateStore(B3).get("queues", "phone_blind")
-    check(f"最多留 {phone.BLIND_KEEP} 段，新的那段在最后", (len(kept), kept[-1]["from"]), (phone.BLIND_KEEP, now - 20 * 3600))
-
-    print("\n[读到哪儿要落盘：开机读完、长连接每 10 分钟、关通道时]")
-    B4 = tmpdir()
-    mb_mark = phone.Mailbox(TOPIC, PIN, B4)
-    fetched(mb_mark, json.dumps({"event": "message", "id": "x1", "time": now - 3 * 3600,
-                                 "message": phone.pack(PIN, {"at": 1}, "state")}).encode() + b"\n")
-    check("开机读完：落盘的是问的那一刻（最新一条更早也一样）", abs((mark_on_disk(B4) or 0) - (now - 300)) <= 5, True)
-    saved = mark_on_disk(B4)
-    for label, ahead, want in (("长连接上 10 分钟内的 keepalive 不写盘", 60, saved),
-                               ("满 10 分钟写一次", phone.MARK_SAVE_SEC, saved + phone.MARK_SAVE_SEC)):
-        mb_mark._mark = saved + ahead
-        mb_mark._save_mark()
-        check(label, mark_on_disk(B4), want)
-    mb_mark._mark = saved + phone.MARK_SAVE_SEC + 30
-    mb_mark.close()
-    check("关通道（停服务）时把最新读到的写下", mark_on_disk(B4), saved + phone.MARK_SAVE_SEC + 30)
-    check("下次开机读到的是上次写下的", phone.Mailbox(TOPIC, PIN, B4)._prev_mark, saved + phone.MARK_SAVE_SEC + 30)
-
-    B5 = tmpdir()
-    _with_net(_Net(urllib.error.URLError("取不到")), phone.Mailbox(TOPIC, PIN, B5).fetch)
-    check("开机读没成：不写读到哪儿（不然下次会把没读的当读过）", mark_on_disk(B5), None)
-
-    # ---------------------------------------------------------------- a whole day's count
-
-    print("\n[一天的账：照 10-02 那样开着 App 测一晚上，也落在 250 以内]")
-    big13 = {"at": 1, "options": {"x": base64.b64encode(os.urandom(9600)).decode()}}   # ~13 KB as gzip+base64
-    net = _Net()
-    _with_net(net, lambda: phone.Mailbox("t", PIN, tmpdir()).publish(big13))
-    PIECES = len(net.sent)
-    check("一份 13 KB 的状态是 4 片（和线上一样）", PIECES, 4)
-
-    day = phone.Heartbeat("t", tmpdir(), post=lambda p, t: None)
-    states = [0]
-
-    def push_state_sim():
-        states[0] += 1
-        day.quota.add("state", PIECES)
-
-    for _ in range(3):
-        push_state_sim()
-    OPEN_S = 4 * 3600
-    refresh_at = {int(i * OPEN_S / 21) for i in range(21)}
-    config_at = {int((i + 0.5) * OPEN_S / 5) for i in range(5)}
-    last_beat = -10 ** 9
-    for t in range(OPEN_S):
-        if t in refresh_at or t in config_at:
-            push_state_sim()
-        if t - last_beat >= day.interval():
-            day.quota.add("hb")
-            last_beat = t
-    push_state_sim()          # before shutdown
-    total = day.quota.total()
-    print(f"    （模拟：{states[0]} 份状态 × {PIECES} 片 + {day.quota.count('hb')} 跳 = {total} 条）")
-    check("整天落在 250 以内，还留着至少 20 条余量", total <= phone.NTFY_DAILY_LIMIT - 20, True)
-
-    print("\n[state folder not writable: the quota WARNING still goes once (status-channel audit A4)]")
-    # _write swallows OSError, so the day's `full` flag never reached the disk and every
-    # later 42908 sent another group WARNING.
-    qh = _Logs()
-    phone.log.addHandler(qh)
-    try:
-        nowrite = tmpdir() / "file-not-folder"
-        nowrite.write_text("x", encoding="utf-8")       # mkdir under a file fails
-        qa, qb = phone.Quota(nowrite / "state"), phone.Quota(nowrite / "state")
-        first, second, other = qa.mark_full("a"), qa.mark_full("b"), qb.mark_full("c")
-    finally:
-        phone.log.removeHandler(qh)
-    check("the first call notes it", first, True)
-    check("a second call does not", second, False)
-    check("nor the other Quota on the same folder (mailbox / heartbeat)", other, False)
-    check("one WARNING", sum("额度用完" in m for m in qh.warnings()), 1)
-    check("full() holds for the day", (qa.full(), qb.full(), qa.stops_beats()), (True, True, True))
-
-
-def _part_phone_state_cos():
-    """The whole state on Tencent COS, one notice on ntfy (the user, 2026-10-02 22:22)."""
-    import hashlib
-    import json
-    import random
-    import time
-
-    from ark_relay.core import notify as netretry
-    from ark_relay.features import phone
-    from ark_relay.features.evidence import Cos
-
-    COS = Cos("AKIDtest", "secret", "ark-evidence-1", "ap-shanghai")
-    random.seed(7)
-    BIG = {"at": 1790000000, "options": {f"k{i}": "".join(random.choice("abcdefghijk甲乙丙丁")
-                                                          for _ in range(40)) for i in range(400)}}
-
-    def publish(mb, body, *answers, **kw):
-        net = _Net(*answers)
-        return _with_net(net, lambda: mb.publish(body, **kw)), net
-
-    print("[对象名：由 topic 推出，App 算的是同一个]")
-    key = phone.state_key(TOPIC)
-    check("state/ 下、sha256(topic) 前 32 位、.json", key, "state/" + hashlib.sha256(TOPIC.encode()).hexdigest()[:32] + ".json")
-    check("大小写、首尾空格不影响（App 存 topic 时转小写、去空格）", phone.state_key("  TOPIC-ABC \n"), key)
-    check("名字里看不出 topic", TOPIC in key, False)
-
-    print("\n[state_cos：机器没配 COS 就是老路子]")
-    check("缺 COS_* 时返回 None",
-          phone.state_cos(types.SimpleNamespace(cos_secret_id="", cos_secret_key="", cos_bucket="", cos_region="")), None)
-    c = phone.state_cos(types.SimpleNamespace(cos_secret_id="a", cos_secret_key="b",
-                                              cos_bucket="ark-evidence-1", cos_region="ap-shanghai"))
-    check("配齐了给出这个桶的客户端", (c.host, c.prefix), ("ark-evidence-1.cos.ap-shanghai.myqcloud.com", ""))
-
-    print("\n[大状态：整份进 COS，ntfy 只发一条通知]")
-    mb = phone.Mailbox(TOPIC, PIN, tmpdir(), cos=COS)
-    t0 = int(time.time())
-    ok, net = publish(mb, BIG)
-    check("发出去了", ok, True)
-    check("一共两次请求：一次 PUT 到 COS，一次 POST 到 ntfy", [(m, u.split("/")[2]) for u, m, _, _ in net.sent],
-          [("PUT", COS.host), ("POST", "ntfy.sh")])
-    url, _, put_body, put_h = net.sent[0]
-    check("PUT 到 state_key", url, f"https://{COS.host}/{key}")
-    check("对象公开读（App 没有 COS 密钥）", put_h.get("x-cos-acl"), "public-read")
-    check("不许缓存（不然 App 读到旧状态）", put_h.get("cache-control"), "no-store")
-    check("带签名", put_h.get("authorization", "").startswith("q-sign-algorithm=sha1&q-ak=AKIDtest"), True)
-    back = phone.unpack(PIN, put_body.decode("utf-8"))
-    check("存上去的就是 ntfy 那份信封：PIN 对得上、kind=state、解出来一字不差", (back or {}).get("kind"), "state")
-    check("……body 原样", (back or {}).get("body"), BIG)
-
-    def no_ts(raw):
-        d = json.loads(raw)
-        d.pop("ts", None)
-        return d
-
-    check("……就是 pack(gz=True) 那一份（除了时间戳，一字节不差）", no_ts(put_body), no_ts(phone.pack(PIN, BIG, "state", gz=True)))
-    check("确实压了（gz 字段）", "gz" in json.loads(put_body), True)
-    _, _, note, note_h = net.sent[1]
-    parts = note.decode("ascii").split(" ")
-    check("通知格式 `state <ts> <字节数>`", (parts[0], len(parts)), ("state", 3))
-    check("通知里的时间是这次发的", abs(int(parts[1]) - t0) <= 2, True)
-    check("通知里的字节数就是对象的大小", int(parts[2]), len(put_body))
-    check("通知很短（远在 4096 之内）", len(note) < 64, True)
-    check("通知的 Title 还是 state", note_h.get("title"), "state")
-    check("通知不是 JSON：老页面、老中继 unpack 都当没看见", phone.unpack(PIN, note.decode()), None)
-    check("ntfy 额度只记了一条", mb.quota.count("state"), 1)
-
-    print("\n[小状态：也存 COS（开 App 时读得到最新的），ntfy 照旧发整条，老 App 不受影响]")
-    ok, net = publish(phone.Mailbox(TOPIC, PIN, tmpdir(), cos=COS), {"at": 1})
-    check("发出去了", ok, True)
-    check("PUT 一次 + 整条状态一次", net.methods(), ["PUT", "POST"])
-    check("ntfy 上那条就是对象本身", net.sent[1][2], net.sent[0][2])
-
-    print("\n[COS 存不上：照旧切片发，什么都不丢]")
-    # A connection that is down is tried again inside the 8 s (netretry, dispatch
-    # relay-opt-round3-1108 O-03); COS's own answers (403, 302) are not.
-    netretry._sleep = lambda s: None
-    for label, errs, puts in (("COS 拒绝（403）", [urllib.error.HTTPError(
-            f"https://{COS.host}/{key}", 403, "Forbidden", {}, io.BytesIO(b""))], 1),
-            ("连不上 COS", [urllib.error.URLError("网断了")] * netretry.ATTEMPTS, netretry.ATTEMPTS),
-            ("COS 回的不是 2xx（302）", [_Resp(status=302)], 1)):
-        ok, net = publish(phone.Mailbox(TOPIC, PIN, tmpdir(), cos=COS), BIG, *errs)
-        posts = [b for _, b in net.posts()]
-        check(f"{label}：还是发出去了", ok, True)
-        check(f"{label}：PUT 试了 {puts} 次", net.methods().count("PUT"), puts)
-        check(f"{label}：退回切片（多条，每条带 gzp）", len(posts) > 1 and all("gzp" in json.loads(p) for p in posts), True)
-
-    print("\n[没配 COS 的机器：完全是老路子，不碰 COS]")
-    _, net = publish(phone.Mailbox(TOPIC, PIN, tmpdir()), BIG)
-    check("一次 PUT 都没有", [m for m in net.methods() if m == "PUT"], [])
-    check("照旧切片", len(net.sent) > 1, True)
-
-    print("\n[只有状态进 COS：指令、bye 之类不碰]")
-    check("kind=cmd 不 PUT", publish(mb, {"action": "x"}, kind="cmd")[1].methods(), ["POST"])
-
-
-def _part_receipt_target():
-    """A receipt says when its order was sent to the second and which setting or queue it was about
-(audit 11-08 D-07, relay side; dispatch relay-opt-round6-1108 R6-04; modes.add_receipt,
-phone_channel.receipt_target).
-    """
-    import json
-
-    # phone_channel imports win32event at module level (Windows only); nothing here calls it.
-    sys.modules.setdefault("win32event", types.ModuleType("win32event"))
-
-    from ark_relay.features import modes, phone
-
-    T = 1762570800     # 2026-11-08 11:00:00 Beijing
-    MENU, MODE = "终末地:AutoEssence/AutoEssenceMenu", "终末地:AutoEssence/AutoEssenceObtainMode"
-
-    def stored(sd):
-        return json.loads((sd / modes._RECEIPTS).read_text(encoding="utf-8"))
-
-    print("[一次保存两项：同一分钟、同一个动作，靠 ts 和 target 分得开]")
-    sd = tmpdir()
-    modes.add_receipt(sd, "set_master", True, "刷取关卡：TO-5", sent=T, target=MENU)
-    modes.add_receipt(sd, "set_master", True, "领取方式：单倍领取", sent=T + 1, target=MODE)
-    got = stored(sd)
-    check("同一分钟", [r["sent"] for r in got], [got[0]["sent"]] * 2)
-    check("秒戳分得开", [r["ts"] for r in got], [T, T + 1])
-    check("目标分得开", [r["target"] for r in got], [MENU, MODE])
-    check("原来的键都还在（并增量附带 at_iso / sent_iso）", sorted(got[0]),
-          sorted(["at", "at_iso", "action", "ok", "text", "sent", "sent_iso", "ts", "target"]))
-
-    print("\n[没有发送时间、没有目标：不写这两项（形状和以前一样）]")
-    sd = tmpdir()
-    modes.add_receipt(sd, "refresh", True, "已刷新")
-    check("只有原来的键（外加 at_iso，不含 sent/sent_iso/ts/target）", sorted(stored(sd)[0]),
-          sorted(["at", "at_iso", "action", "ok", "text"]))
-
-    print("\n[哪种指令的目标是什么]")
-    for label, body, want in (
-            ("set_master", {"action": "set_master", "game": "终末地", "path": "AutoEssence/AutoEssenceMenu"}, MENU),
-            ("set_config", {"action": "set_config", "script": "MaaEnd", "path": "Task.IfProtocolSpace"},
-             "MaaEnd:Task.IfProtocolSpace"),
-            ("skip_today", {"action": "skip_today", "queue": "晚班"}, "晚班"),
-            ("unskip_today", {"action": "unskip_today", "queue": "早班"}, "早班"),
-            ("别的指令：没有", {"action": "run_now", "queue": "早班"}, "")):
-        check(label, phone.receipt_target(body), want)
-
-    print("\n[_phone_execute 把它跑的那条指令的目标交给回执]")
-    seen = []
-    phone._phone_execute(lambda body: (True, "改好了"), type("N", (), {"send": lambda *a, **k: []})(),
-                         logging.getLogger("ark.test_phone"), lambda *a, **k: None,
-                         lambda a, s, ok, msg, **k: seen.append((a, s, k.get("target"))),
-                         {"action": "set_config", "script": "MAA", "path": "Stage.Stage", "value": "1-7"},
-                         "set_config", T, True)
-    check("回执带上了目标", seen, [("set_config", T, "MAA:Stage.Stage")])
-
-
-def _part_channel_down():
-    """A channel that refuses a send is announced every time it refuses one."""
-    import os
-
-    from ark_relay.core.statestore import StateStore
-
-    TMP = tmpdir()
-    os.environ.update(ARK_STATE_DIR=str(TMP), ARK_HISTORY_DIR=str(TMP), SERVERCHAN_KEY="", WECOM_CORPID="")
-    from ark_relay.core import notify as _notify_mod
-    from ark_relay.core.config import Config
-    from ark_relay.core.notify import Notifier
-    from ark_relay.features import errwatch
-
-    ERR1, ERR2 = (f"企业微信发送失败: 60020 not allow to access from your ip, hint: [{hint}], from ip: 112.43.40.{ip}"
-                  for hint, ip in (("1787373915609110759172198", 209), ("9999999999999999999999999", 77)))
-    cfg = Config()
-    lines = []
-
-    class _Lines(logging.Handler):
-        def emit(self, record):
-            lines.append((record.getMessage(), getattr(record, errwatch.PUSHED, False)))
-    _notify_mod.log.addHandler(_Lines())
-
-    print("[every refused send is announced - the same fault again included]")
-    sent = []
-
-    class Cap(Notifier):
-        # Keyword names must match the real signature, or a routing change goes astray here silently.
-        def _fan_out(self, title, body, *, order=None, stop_on_first=False):
-            sent.append(title)
-            return list(self.took), {}
-
-    n = Cap(cfg)
-    n.took = ["Server酱"]
-    n._announce_outage({"企业微信": ERR1}, ["Server酱"])
-    check("first refusal announced", len(sent), 1)
-    n._announce_outage({"企业微信": ERR2}, ["Server酱"])
-    check("the same fault again: announced again", len(sent), 2)
-    n2 = Cap(cfg)
-    n2.took = ["Server酱"]
-    n2._announce_outage({"企业微信": ERR1}, ["Server酱"])
-    check("after a restart too", len(sent), 3)
-    check("nothing kept on disk to stay quiet with",
-          "channels_down" in StateStore(TMP, read_only=True).section("queues"), False)
-    check("the title names the channel", sent[-1], "🔌 推送通道故障：企业微信")
-
-    print("\n[the log line for each refusal]")
-    lines.clear()
-    n._announce_outage({"企业微信机器人": "boom"}, ["Server酱"])
-    check("one line per refusal", [m for m, _ in lines], ["企业微信机器人推送失败: boom"])
-    check("the notice went by Server酱 only: errwatch still pushes the line", lines[0][1], False)
-    lines.clear()
-    n.took = ["企业微信机器人"]
-    n._announce_outage({"Server酱": "boom"}, ["企业微信机器人"])
-    check("the group robot took the notice: the line is marked as already in the group", lines[0][1], True)
-
-
-def _part_cli_commands():
-    """The two new CLI commands exist, parse, and hand off to the right code."""
-    import argparse
-    import contextlib
-    from datetime import datetime, timedelta
-
-    from ark_relay import __main__ as cli
-    from ark_relay.features import banners as _bn
-    from ark_relay.features import collect_retry
-
-    print("[evidence 命令：没配置的脚本什么也传不了，退出码 1，但不炸]")
-
-    class Cfg:
-        state_dir = tmpdir() / "state"; maaend_dir = None; maa_dir = None; okww_dir = None; history_dir = None
-    Cfg.state_dir.mkdir(parents=True)
-    check("没东西可传就是 1", cli.cmd_evidence(Cfg, "MaaEnd", "", hours=2), 1)     # a window is mandatory: the last two hours
-    try:
-        cli.cmd_evidence(Cfg, "MaaEnd", "2026-09-11/endfield/MaaEnd-06-17-17"); no_run = "accepted"
-    except SystemExit as exc:
-        no_run = str(exc)
-    check("账本里没有那趟就拒绝，不悄悄全量", "--hours" in no_run)
-    check("索引仍然写了一行", (Cfg.state_dir / "evidence" / "index.jsonl").exists())
-
-    print("\n[collect-retry 命令：走的是 maybe_run，没有失败路线就说没有]")
-    calls = []
-    cli._build_local_engine = lambda cfg: types.SimpleNamespace()
-    orig = collect_retry.maybe_run
-    collect_retry.maybe_run = lambda eng, day=None: calls.append((eng, day)) or False
-    try:
-        rc = cli.cmd_collect_retry(Cfg, "2026-09-11")
-    finally:
-        collect_retry.maybe_run = orig
-    check("调用了一次 maybe_run，带指定的日期", calls and calls[0][1] == "2026-09-11" and len(calls) == 1)
-    check("退出码 0", rc, 0)
-
-    print("\n[banners 命令：打印那一段、来源和核对，扣下的行让退出码变 1]")
-
-    def fake_collect(now, *, skland_token="", failed=None, notes=None, trace=None, **_):
-        b = _bn.Banner("鸣潮", "身赴三途", ("景燃",), datetime(2026, 9, 10, 10, 0),
-                       datetime.now().replace(microsecond=0) + timedelta(days=10))
-        trace.ends |= _bn._stamps(b.end)
-        trace.src("鸣潮", "当期", "库街区", "身赴三途 景燃")
-        trace.checks.append("鸣潮：库街区=游戏公告 ✓")
-        trace.problems.append("鸣潮｜版本资讯｜B 站｜BiliFeedProblem: page 1 listed nothing")
-        notes["明日方舟"] = "09-18 03:59 之后开（还有 5 天）　下一池官方还没公告"
-        return [b], {}
-    orig_collect = _bn.collect
-    _bn.collect = fake_collect
-    Cfg.skland_token = ""
-    buf = io.StringIO()
-    try:
-        with contextlib.redirect_stdout(buf):
-            rc = cli.cmd_banners(Cfg)
-    finally:
-        _bn.collect = orig_collect
-    out = buf.getvalue()
-    check("打印了当期行", "身赴三途 · 景燃" in out)
-    check("打印了来源", "库街区｜身赴三途 景燃" in out)
-    check("编出来的预告被扣下并列出", "扣下的行" in out and "09-18 03:59 之后开" in out)
-    check("有扣下的行时退出码 1", rc, 1)
-    check("来源问题单列出来", "--- source problems" in out and "BiliFeedProblem: page 1 listed nothing" in out)
-
-    print("\n[参数表认得这几个命令]")
-    p = argparse.ArgumentParser()
-    p.add_argument("command", choices=["local", "check", "test", "report", "collect-retry", "evidence", "banners"])
-    check("choices 里有", set(p._actions[1].choices) >= {"collect-retry", "evidence", "banners"})
-
-
-def _part_cmd_test_channels():
-    """`python -m ark_relay test` must try every channel and name only the ones that took it."""
-    import contextlib
-    import os
-
-    os.environ.update(ARK_STATE_DIR=str(tmpdir()), ARK_HISTORY_DIR=str(tmpdir()))
-    from ark_relay import __main__ as relay_main
-    from ark_relay.core import notify
-    from ark_relay.core.config import Config
-
-    class Chan:
-        def __init__(self, ok):
-            self.enabled, self.ok, self.got = True, ok, []
-
-        def send_text(self, *a):
-            if not self.ok:
-                raise RuntimeError("refused")
-            self.got.append(a)
-
-    bot, sc = Chan(True), Chan(False)
-    copied: list = []
-    real_init = notify.Notifier.__init__
-
-    def fake_init(self, cfg):
-        real_init(self, cfg)
-        self.wecom_bot, self.serverchan = bot, sc
-        self.wecom = Chan(True)
-        self.wecom.enabled = False
-
-    notify.Notifier.__init__ = fake_init
-    notify.Notifier._copy_alarm = lambda self, t, b: copied.append(t)
-    out = io.StringIO()
-    with contextlib.redirect_stdout(out):
-        rc = relay_main.cmd_test(Config())
-    text = out.getvalue()
-    print(text)
-
-    print("[the robot takes it, Server酱 refuses]")
-    check("Server酱 was tried too", (len(bot.got), "Server酱: refused" in text), (1, True))
-    check("success names only the robot", "✅ 已通过 企业微信机器人 发出" in text, True)
-    check("Server酱 is not named as delivered", "企业微信机器人、Server酱" in text, False)
-    check("a refused channel fails the self-test", rc, 1)
-    check("not filed as a group alarm", copied, [])
-
-
-def _part_command_table():
-    """relay/README.md 的命令表必须和代码里的白名单一一对上。"""
-    import re
-
-    ROOT = Path(__file__).resolve().parents[1]
-    code = (ROOT / "ark_relay" / "features" / "commands.py").read_text(encoding="utf-8")
-    doc = (ROOT / "README.md").read_text(encoding="utf-8")
-
-    allowed = set()
-    for m in re.finditer(r"^(REVERSIBLE|MUTATING) = \{([^}]*)\}", code, re.M | re.S):
-        allowed |= {x.strip().strip('"') for x in m.group(2).split(",") if x.strip()}
-    listed = set(re.findall(r"^\| `(\w+)` \|", doc, re.M))
-    print(f"  代码白名单 {len(allowed)} 个，文档表 {len(listed)} 个")
-    for bad, why in ((not allowed, "没从 commands.py 里读出白名单——正则该跟着代码改"),
-                     (allowed - listed, f"命令表漏了：{sorted(allowed - listed)}（代码认，文档没写）"),
-                     (listed - allowed, f"命令表多了：{sorted(listed - allowed)}（文档写了，代码不认）")):
-        if bad:
-            print(f"  ✗ {why}")
-            fails.append(why)
-
-
-def _part_commands_gates():  # noqa: C901
-    """往生产配置里写东西的那条路——四道闸门一道都不许塌。"""
-    import json
-    import os
-    from datetime import datetime
-    from urllib.error import URLError
-
-    STATE = tmpdir()
-    AUTOMAS = tmpdir()
-    os.environ["ARK_STATE_DIR"] = str(STATE)
-    os.environ["ARK_AUTOMAS_DIR"] = str(AUTOMAS)
-
-    from ark_relay.core import mastercfg as masuser
-    from ark_relay.core import texts
-    from ark_relay.core.config import SERVER_TZ
-    from ark_relay.core.statestore import StateStore
-    from ark_relay.features import commands, modes
-
-    # AUTO-MAS v5.10's scripts.yaml, cut down to what these gates touch: an MAA script with
-    # one user under `users` (Stage/* and Task/* per user) and a MaaEnd script with
-    # Game/WaitTime (mastercfg.USERS_KEY_OF). JSON text is YAML, so json.dumps writes it.
-    SID = "59da8762-8fa7-4f2b-9c1e-000000000001"
-    UID = "b0c1d2e3-0000-0000-0000-000000000002"
-    EID = "6e7f8091-0000-0000-0000-000000000003"
-
-    def sample() -> dict:
-        return {"order": [{"uid": SID, "type": "MaaConfig"}, {"uid": EID, "type": "MaaEndConfig"}],
-                "data": {
-                    SID: {"Info": {"Name": "MAA"},
-                          "users": {"order": [{"uid": UID, "type": "MaaUserConfig"}],
-                                    "data": {UID: {
-                                        "Info": {"RunTimesLimit": 3},
-                                        "Stage": {"Stage": "AT-4", "StageMode": "Fixed", "MedicineNumb": 0},
-                                        "Task": {"Annihilation": "Close"}}}}},
-                    EID: {"Info": {"Name": "MaaEnd"}, "Game": {"WaitTime": 60}}}}
-
-    def maa_user(doc: dict, uid: str = UID) -> dict:
-        return doc["data"][SID]["users"]["data"][uid]
-
-    CFG = AUTOMAS / "config" / masuser.SCRIPTS
-    BAKS = STATE / "backups" / masuser.SCRIPTS     # config.backup_file
-
-    # Whether MAA can navigate to a stage is stagegate's (test_schedule _part_stagegate_main and
-    # friends); here every well-formed stage passes so the write path itself is what is tested.
-    saved_refusal, commands._stage_refusal = commands._stage_refusal, lambda stage: ""
-
-    def reset_cfg(data: "dict | None" = None) -> str:
-        CFG.parent.mkdir(parents=True, exist_ok=True)
-        for old in BAKS.glob(f"{masuser.SCRIPTS}.*.bak"):
-            old.unlink()
-        raw = json.dumps(data if data is not None else sample(), ensure_ascii=False, indent=2)
-        CFG.write_text(raw, encoding="utf-8")
-        return raw
-
-    def cfg_raw() -> str:
-        return CFG.read_text(encoding="utf-8")
-
-    def backups() -> list[Path]:
-        """The backups the phone's edits left: in the state dir, never next to the config."""
-        return sorted(BAKS.glob(f"{masuser.SCRIPTS}.*.bak")) + sorted(CFG.parent.glob(f"{masuser.SCRIPTS}.bak*"))
-
-    def untouched(before):
-        """The config file as it was, and no backup left."""
-        return (cfg_raw(), backups()) == (before, [])
-
-    # ---------------------------------------------------------------- 闸门 ①
-
-    print("[闸门① 白名单：不在表里的动作一律拒绝]")
-    for bad in ("format_disk", "poweroff_now", "", "SET_STAGE", "set stage", "run_now; rm -rf", "set_config2", None, 123):
-        ok, msg = commands.apply_command({"action": bad, "confirmed": True})
-        check(f"拒绝 {bad!r}", (ok, "不在允许的清单里" in msg), (False, True))
-        check(f"拒绝 {bad!r} 的话里不带原样的输入", bool(bad) and isinstance(bad, str) and bad in msg, False)
-    check("完全没有 action 字段也拒绝", commands.apply_command({"confirmed": True})[0], False)
-    # Trimmed, not rejected: a name with stray whitespace is still that action.
-    check("前后空格会被去掉，不当成陌生动作", "不在允许的清单里" in commands.apply_command({"action": " set_stage "})[1], False)
-    check("ALLOWED 就是两张表的并集", commands.ALLOWED, commands.REVERSIBLE | commands.MUTATING)
-    # An action in both tables would take the reversible path and skip gate ②.
-    check("两张表不许有交集（同名会绕过人工确认）", commands.REVERSIBLE & commands.MUTATING, set())
-
-    print("\n[白名单里有名字，apply_command 里就必须有分支]")
-    # Otherwise the button exists on the phone, does nothing, and reports nothing.
-
-    def offline_mas(path, body=None, timeout=20):
-        # What urlopen raises when nothing listens: the one shape that means "AUTO-MAS
-        # is down" (annihilation._backend_unreachable); any other error means it is up.
-        raise URLError(ConnectionRefusedError(61, "Connection refused"))
-
-    commands._mas = offline_mas
-    minimal = {
-        "set_stage": {"value": ""}, "set_medicine": {"value": None}, "set_wait_time": {"value": None},
-        "set_config": {}, "set_master": {}, "run_now": {}, "skip_today": {}, "unskip_today": {},
-        "debug_mode": {"off": True}, "alarm_hold": {"off": True}, "weekly_boss": {},
-        "echo_farm": {"boss": 1, "until": "08:30"}, "echo_farm_stop": {}, "echo_farm_until": {"until": "21:00"},
-        "skip_shutdown": {"off": True}, "tacet_shots": {"on": False}, "monthcard": {"game": "明日方舟", "left": 3},
-    }
-    check("每个白名单动作都准备了样例指令", sorted(minimal), sorted(commands.ALLOWED))
-    for action in sorted(commands.ALLOWED):
-        reset_cfg()
-        _, msg = commands.apply_command({"action": action, "confirmed": True, **minimal[action]})
-        check(f"{action} 有人接手（不是「未处理的动作」）", msg.startswith("未处理的动作"), False)
-    # Left installed on purpose: set_stage / set_medicine / set_wait_time now ask the
-    # backend first and edit the file only when it does not answer. The file-path
-    # checks below must test that branch deliberately, not because nothing happens
-    # to listen on 127.0.0.1:36163. Sections that want a backend use with_mas().
-
-    # ---------------------------------------------------------------- 闸门 ②
-
-    print("\n[闸门② 会写盘的动作，没有人工确认就不许动]")
-    for action in sorted(commands.MUTATING):
-        before = reset_cfg()
-        ok, msg = commands.apply_command({"action": action, "value": "1-7", "queue": "早班", "script": "MAA",
-                                          "path": "Info.Stage", "game": "MAA"})
-        check(f"{action} 未确认被拒", (ok, "人工确认" in msg), (False, True))
-        # alerts 20261010 04:16:13: 「📱 配置没改成」 reached the group as 「动作 set_master 需要人工确认…」.
-        check(f"{action} 拒绝的话里不带动作原名", action in msg, False)
-        check(f"{action} 未确认时配置文件一个字节没动", cfg_raw(), before)
-        check(f"{action} 未确认时不留备份", backups(), [])
-
-    reset_cfg()
-    check("可逆动作不需要确认，直接放行", commands.apply_command({"action": "skip_shutdown"})[0], True)
-
-    # ---------------------------------------------------------------- _STAGE_RE
-
-    print("\n[关卡号形状：不认识就拒，绝不「猜一个」]")
-    for good in ("TO-5", "CE-6", "1-7", "LS-6", "AT-4", "S4-1", "H8-4"):
-        check(f"{good} 是合法形状", bool(commands._STAGE_RE.match(good)), True)
-    for bad in ("", "TO5", "TO-", "-5", "1-7-3", "TO-5 ", " TO-5", "ANNIHILATION-1", "1-7; rm -rf /", "剿灭-1",
-                "TOOOO-5", 'AT-4","MedicineNumb":99'):
-        check(f"{bad!r} 不是合法形状", bool(commands._STAGE_RE.match(bad)), False)
-
-    before = reset_cfg()
-    ok, msg = commands._set_stage('AT-4","MedicineNumb":99')
-    check("注入形状的关卡号被拒", (ok, "不合法" in msg), (False, True))
-    check("被拒时配置没动", cfg_raw(), before)
-
-    ok, msg = commands._set_stage("to-5")
-    check("小写自动转大写后写入", ok, True)
-    check("写进去的是大写，写在 MAA 脚本那个账号的 Stage.Stage", maa_user(masuser.loads(cfg_raw()))["Stage"]["Stage"], "TO-5")
-    check("只动了那一个值的字符，别的一个字节没变",
-          cfg_raw() == before.replace('"Stage": "AT-4"', '"Stage": "TO-5"'), True)
-    check("回报是人话，不是路径", msg, "刷取关卡：AT-4 → TO-5")
-    check("写之前留了备份（在 state 目录，配置旁边没有）",
-          (len(backups()), sorted(p.name for p in CFG.parent.iterdir())), (1, [masuser.SCRIPTS]))
-    check("备份里是原来的内容", backups()[0].read_text(encoding="utf-8"), before)
-
-    reset_cfg()
-    check("写成和现在一样的值算成功，不算 diff 报警", commands._set_stage("AT-4"), (True, "已经是这个状态，无需改动"))
-    check("没改动就不留备份", backups(), [])
-
-    # Two users under the MAA script: the file path writes the same one the backend path
-    # and the snapshot use (mastercfg.pick: the first one AUTO-MAS runs), never both.
-    two = sample()
-    two["data"][SID]["users"]["order"].insert(0, {"uid": "off-uid", "type": "MaaUserConfig"})
-    two["data"][SID]["users"]["data"]["off-uid"] = {"Info": {"Status": False}, "Stage": {"Stage": "1-7"}}
-    reset_cfg(two)
-    ok, msg = commands._set_stage("CE-6")
-    doc = masuser.loads(cfg_raw())
-    check("两个账号：改的是调度程序会跑的那个", (ok, maa_user(doc)["Stage"]["Stage"]), (True, "CE-6"))
-    check("两个账号：停用的那个没动", maa_user(doc, "off-uid")["Stage"]["Stage"], "1-7")
-
-    # Two MAA scripts: which one did the operator mean? Refuse rather than pick one.
-    twin = sample()
-    twin["order"].append({"uid": "twin-sid", "type": "MaaConfig"})
-    twin["data"]["twin-sid"] = json.loads(json.dumps(twin["data"][SID]))
-    before = reset_cfg(twin)
-    ok, msg = commands._set_stage("CE-6")
-    check("文件里有两个 MAA 脚本时拒绝改，不挑一个下手", (ok, "预期恰好 1 个" in msg), (False, True))
-    check("拒绝时文件没动", (cfg_raw(), backups()), (before, []))
-
-    CFG.unlink()
-    check("配置文件不存在时拒绝", commands._set_stage("1-7")[0], False)
-
-    # ---------------------------------------------------------------- 数值范围
-
-    print("\n[理智药和等待秒数的范围：越界必须拒，不许写进去让别人改回来]")
-    for bad in (None, "很多", "3.5", [3]):
-        check(f"理智药 {bad!r} 不是整数",
-              (commands._set_medicine(bad)[0], "不是整数" in commands._set_medicine(bad)[1]), (False, True))
-    for bad in (-1, 1000, 99999):
-        check(f"理智药 {bad} 越界", commands._set_medicine(bad)[0], False)
-    reset_cfg()
-    check("理智药 0 合法（本来就是 0，报「无需改动」）", commands._set_medicine(0), (True, "已经是这个状态，无需改动"))
-    reset_cfg()
-    check("理智药 3 写得进去", commands._set_medicine(3), (True, "理智药上限：0 个 → 3 个"))
-
-    # AUTO-MAS's own schema declares ge=60 and silently clamps anything smaller.
-    for bad in (0, 30, 59, 601, "六十"):
-        check(f"等待秒数 {bad!r} 被拒", commands._set_wait_time(bad)[0], False)
-    check("拒 59 秒时说清楚是 AUTO-MAS 的下限", "60" in commands._set_wait_time(59)[1], True)
-    reset_cfg()
-    check("等待 60 秒合法", commands._set_wait_time(60)[0], True)
-    reset_cfg()
-    check("等待 600 秒合法且回报是人话", commands._set_wait_time(600), (True, "终末地启动后等待：60 秒 → 600 秒"))
-
-    # docs/SILENT-FAILURES-AUDIT.md commands.py:315 - a backend that times out or errors
-    # is up: editing the file then is undone from its memory while the phone hears success.
-    print("\n[backend slow or erroring: stage / medicine / wait-time are refused, file untouched]")
-    for label, exc in (("timeout", TimeoutError("timed out")),
-                       ("HTTP 500", urllib.error.HTTPError("http://x", 500, "err", {}, None))):
-        def broken(path, body=None, timeout=20, exc=exc):
-            raise exc
-        commands._mas = broken
-        for what, call in (("stage", lambda: commands._set_stage("CE-6")),
-                           ("medicine", lambda: commands._set_medicine(3)),
-                           ("wait time", lambda: commands._set_wait_time(120))):
-            before = reset_cfg()
-            ok, msg = call()
-            check(f"{label}: {what} not claimed", ok, False)
-            check(f"{label}: {what} says the scheduler did not answer", "调度程序没应答" in msg, True)
-            check(f"{label}: {what} file untouched, no backup", (cfg_raw() == before, backups()), (True, []))
-    commands._mas = offline_mas
-
-    print("\n[toggle_task 已删（wave2）：当不认识的指令拒绝，不猜任务名、不碰配置]")
-    before = reset_cfg()
-    check("toggle_task 一律拒绝",
-          commands.apply_command({"action": "toggle_task", "name": "自动战斗", "on": True, "confirmed": True}),
-          (False, texts.action_not_allowed("toggle_task")))
-    check("配置文件没动", cfg_raw() == before, True)
-
-    # ---------------------------------------------------------------- 闸门 ③
-
-    print("\n[闸门③ 结构化 diff：多改一个字段就整个放弃——826 唯一能被拦住的地方]")
-    before = reset_cfg()
-
-    def add_key(raw: str) -> str:
-        d = json.loads(raw)
-        d["data"][SID]["Info"]["凭空造的"] = 1
-        return json.dumps(d, ensure_ascii=False, indent=2)
-
-    def drop_key(raw: str) -> str:
-        d = json.loads(raw)
-        del d["data"][EID]["Game"]["WaitTime"]
-        return json.dumps(d, ensure_ascii=False, indent=2)
-
-    def boom(raw: str) -> str:
-        raise ValueError("正则没匹配上")
-
-    for label, kept, edit, expect, word in (
-            ("只改了 1 处但预期 2 处，放弃", "放弃时文件没动", lambda raw: raw.replace('"Fixed"', '"Auto"'), 2, "和预期不符"),
-            ("正则误伤了第二个字段，放弃", "误伤时理智药没被烧",
-             lambda raw: raw.replace('"AT-4"', '"1-7"').replace('"MedicineNumb": 0', '"MedicineNumb": 99'), 1, "改动 2"),
-            ("凭空多出一个字段，放弃", "多字段时文件没动", add_key, 1, "新增 1"),
-            ("少了一个字段，放弃", "少字段时文件没动", drop_key, 0, "删除 1"),
-            ("生成改动时抛异常，不碰盘", "抛异常时文件没动", boom, 1, "生成改动失败"),
-            ("改完不是合法 YAML，放弃", "非法 YAML 时文件没动", lambda raw: raw[:-3], 1, "YAML 非法")):
-        ok, msg = commands._safe_rewrite(CFG, edit, expect_changed=expect)
-        check(label, (ok, word in msg), (False, True))
-        check(kept, cfg_raw(), before)
-
-    CFG.write_text("{这不是 YAML", encoding="utf-8")
-    ok, msg = commands._safe_rewrite(CFG, lambda raw: raw, expect_changed=1)
-    check("原文件就不是 YAML 时拒绝改（不许在坏文件上叠改动）", (ok, "不是合法 YAML" in msg), (False, True))
-
-    before = reset_cfg()
-    saved_write = commands.atomic_write_text
-
-    def cannot_write(path, text, newline=None):
-        raise OSError("磁盘满了")
-
-    commands.atomic_write_text = cannot_write
-    ok, msg = commands._safe_rewrite(CFG, lambda raw: raw.replace('"Fixed"', '"Auto"'), expect_changed=1)
-    commands.atomic_write_text = saved_write
-    check("写盘失败要说出来：原文件没动", (ok, "原文件没动" in msg), (False, True))
-    check("内容和原来一模一样", cfg_raw(), before)
-
-    # ---------------------------------------------------------------- _flatten
-
-    print("\n[_flatten：diff 的地基，漏掉一层就等于那一层没有闸门]")
-    for label, given, want in (("嵌套字典摊平成路径", {"a": {"b": 1}}, {"/a/b": 1}),
-                               ("列表按下标摊平（两个下标互换必须被看见）", {"a": [10, 20]}, {"/a[0]": 10, "/a[1]": 20}),
-                               ("列表里的字典也摊得到底", {"a": [{"b": True}]}, {"/a[0]/b": True}),
-                               ("空字典摊出来是空", {}, {}), ("None 也是一个值，不许被吞", {"a": None}, {"/a": None})):
-        check(label, commands._flatten(given), want)
-    a, b = commands._flatten({"x": [1, 2]}), commands._flatten({"x": [2, 1]})
-    check("列表顺序变了会被 diff 看见", {k for k in a.keys() & b.keys() if a[k] != b[k]}, {"/x[0]", "/x[1]"})
-
-    # ---------------------------------------------------------------- 闸门 ④
-
-    print("\n[闸门④ 回报要说人话：路径里的 uuid 不许出现在推送里]")
-    for label, path, old, new, want in (
-            ("等待秒数带单位", f"/{SID}/Game/WaitTime", 60, 120, "终末地启动后等待：60 秒 → 120 秒"),
-            ("理智药带单位", f"/{SID}/Info/MedicineNumb", 0, 3, "理智药上限：0 个 → 3 个"),
-            ("关卡不带单位", f"/{SID}/Info/Stage", "AT-4", "TO-5", "刷取关卡：AT-4 → TO-5"),
-            ("布尔值说开关，不说 True/False", "/x/TimeEnabled", True, False, "队列定时：开 → 关"),
-            ("没登记的字段退回字段名，不吐整条路径", f"/{SID}/Info/SomethingNew", 1, 2, "SomethingNew：1 → 2")):
-        check(label, commands._humanize(path, old, new), want)
-    for field in ("Stage", "MedicineNumb", "WaitTime", "Annihilation", "TimeEnabled", "Enabled", "RunTimesLimit",
-                  "StageMode"):
-        check(f"{field} 的回报里没有 uuid", SID in commands._humanize(f"/{SID}/Info/{field}", 1, 2), False)
-
-    # ---------------------------------------------------------------- set_config
-
-    print("\n[set_config：读现值、路径必须已存在、写完回读——826 缺的就是这三条]")
-
-    class FakeMas:
-        """The AUTO-MAS backend, in memory. Records every call so «没写盘» is provable."""
-
-        def __init__(self, *, honour_writes=True):
-            self.calls: list[tuple[str, dict]] = []
-            self.honour_writes = honour_writes
-            self.scripts = {SID: {"Info": {"Name": "MAA"}}}
-            self.users = {SID: {UID: {"Info": {}, "Stage": {"Stage": "AT-4", "MedicineNumb": 0}}}}
-
-        def __call__(self, path, body=None, timeout=20):
-            body = body or {}
-            self.calls.append((path, body))
-            if path == "/api/scripts/get":
-                return {"data": self.scripts}
-            if path == "/api/scripts/user/get":
-                return {"data": self.users.get(body["scriptId"], {})}
-            if path == "/api/scripts/user/update":
-                if self.honour_writes:
-                    self._merge(self.users[body["scriptId"]][body["userId"]], body["data"])
-                return {"status": "success"}
-            if path == "/api/dispatch/start":
-                return {"status": "success"}
-            raise AssertionError(f"测试没准备这个端点: {path}")
-
-        def _merge(self, dst, src):
-            for k, v in src.items():
-                if isinstance(v, dict) and isinstance(dst.get(k), dict):
-                    self._merge(dst[k], v)
-                else:
-                    dst[k] = v
-
-        def wrote(self):
-            return [c for c in self.calls if c[0] == "/api/scripts/user/update"]
-
-        def starts(self):
-            return [c[1] for c in self.calls if c[0] == "/api/dispatch/start"]
-
-    def with_mas(fake, fn):
-        saved, commands._mas = commands._mas, fake
-        try:
-            return fn()
-        finally:
-            commands._mas = saved
-
-    def set_config(fake, **body):
-        return with_mas(fake, lambda: commands._set_config(body))
-
-    check("缺 script/path 就拒", set_config(FakeMas(), script="MAA")[0], False)
-    check("缺 value 就拒（不许把「没给」当成 None 写进去）", set_config(FakeMas(), script="MAA", path="Info.Stage")[1],
-          "set_config 需要 value")
-
-    f = FakeMas()
-    ok, msg = set_config(f, script="MAA", path="Info.凭空造的", value=1)
-    check("路径不存在就拒（说清中继不会自己新建）", (ok, "已拒绝" in msg and "不会自己新建" in msg), (False, True))
-    check("拒绝时一次写请求都没发出去", f.wrote(), [])
-
-    f = FakeMas()
-    ok, msg = set_config(f, script="没这个脚本", path="Info.Stage", value="1-7")
-    check("脚本不存在就拒", (ok, "找不到脚本" in msg), (False, True))
-    check("找不到脚本时不写", f.wrote(), [])
-
-    f = FakeMas()
-    ok, msg = set_config(f, script="MAA", path="Info.Stage", value="AT-4")
-    check("值本来就一样：算成功且不写", (ok, f.wrote()), (True, []))
-
-    f = FakeMas()
-    ok, msg = set_config(f, script="maa", path="Info.Stage", value="1-7")
-    check("脚本名大小写不敏感，改得动", ok, True)
-    check("回报带上「原值 → 新值」", msg, "maa 的 Info.Stage：'AT-4' → '1-7'")
-    check("确实只写了一次", len(f.wrote()), 1)
-    check("写的是嵌套结构，不是拍平的键；手机说的 Info.Stage 写到 Stage.Stage", f.wrote()[0][1]["data"],
-          {"Stage": {"Stage": "1-7"}})
-
-    ok, msg = set_config(FakeMas(honour_writes=False), script="MAA", path="Info.Stage", value="1-7")
-    check("写了但回读还是老值：必须报失败，不许报绿", (ok, "写了但没生效" in msg), (False, True))
-
-    print("\n[后端在：关卡 / 理智药 / 等待秒数走调度程序，不碰文件（2026-09-30 早班停用被内存写回盖掉的同一个坑）]")
-    MAAEND_SID = "3e5d0000-0000-0000-0000-0000000maaend"
-
-    class BackendMas(FakeMas):
-        """FakeMas plus the script-level endpoints and AUTO-MAS's failure shape."""
-
-        def __init__(self, *, honour_writes=True, refuse=None):
-            super().__init__(honour_writes=honour_writes)
-            self.refuse = refuse          # a message: updates answer HTTP 200 + code 500
-            self.scripts[MAAEND_SID] = {"Info": {"Name": "MaaEnd"}, "Game": {"WaitTime": 60, "Path": "D:/x"},
-                                        "Run": {"RunTimesLimit": 3}}
-
-        def __call__(self, path, body=None, timeout=20):
-            if self.refuse and path in ("/api/scripts/update", "/api/scripts/user/update"):
-                self.calls.append((path, body or {}))
-                return {"code": 500, "status": "error", "message": self.refuse}
-            if path == "/api/scripts/get":
-                self.calls.append((path, body or {}))
-                return {"code": 200, "data": json.loads(json.dumps(self.scripts))}
-            if path == "/api/scripts/update":
-                self.calls.append((path, body))
-                if self.honour_writes:
-                    self._merge(self.scripts[body["scriptId"]], body["data"])
-                return {"code": 200, "status": "success"}
-            return super().__call__(path, body, timeout)
-
-        def script_writes(self):
-            return [c for c in self.calls if c[0] == "/api/scripts/update"]
-
-    before = reset_cfg()
-    b = BackendMas()
-    ok, msg = with_mas(b, lambda: commands._set_stage("to-5"))
-    check("关卡：后端在时成功", ok, True)
-    check("关卡：写的是 MAA 用户的 Stage.Stage", [c[1] for c in b.wrote()],
-          [{"scriptId": SID, "userId": UID, "data": {"Stage": {"Stage": "TO-5"}}}])
-    check("关卡：调度程序里现在是 TO-5", b.users[SID][UID]["Stage"]["Stage"], "TO-5")
-    check("关卡：回报是人话并说调度程序已确认", msg, "刷取关卡：AT-4 → TO-5（调度程序已确认）")
-    check("关卡：配置文件一个字节没动", cfg_raw(), before)
-    check("关卡：没留 scripts.yaml 备份", backups(), [])
-
-    b = BackendMas()
-    ok, msg = with_mas(b, lambda: commands._set_stage("AT-4"))
-    check("关卡：和现在一样 → 成功且一次都不写", (ok, msg, b.wrote()), (True, "已经是这个状态，无需改动", []))
-
-    before = reset_cfg()
-    b = BackendMas()
-    check("理智药：后端在时成功", with_mas(b, lambda: commands._set_medicine(3)),
-          (True, "理智药上限：0 个 → 3 个（调度程序已确认）"))
-    check("理智药：写的是 Stage.MedicineNumb", [c[1]["data"] for c in b.wrote()], [{"Stage": {"MedicineNumb": 3}}])
-    check("理智药：配置文件没动、没备份", (cfg_raw(), backups()), (before, []))
-
-    before = reset_cfg()
-    b = BackendMas()
-    check("等待秒数：后端在时成功", with_mas(b, lambda: commands._set_wait_time(120)),
-          (True, "终末地启动后等待：60 秒 → 120 秒（调度程序已确认）"))
-    check("等待秒数：只发 MaaEnd 脚本的 Game.WaitTime 这一叶", [c[1] for c in b.script_writes()],
-          [{"scriptId": MAAEND_SID, "data": {"Game": {"WaitTime": 120}}}])
-    check("等待秒数：Game 其余的键还在（合并，不是整组替换）", b.scripts[MAAEND_SID]["Game"], {"WaitTime": 120, "Path": "D:/x"})
-    check("等待秒数：没碰用户那一层", b.wrote(), [])
-    check("等待秒数：配置文件没动、没备份", (cfg_raw(), backups()), (before, []))
-
-    b = BackendMas()
-    ok, msg = with_mas(b, lambda: commands._set_wait_time(60))
-    check("等待秒数：和现在一样 → 成功且不写", (ok, msg, b.script_writes()), (True, "已经是这个状态，无需改动", []))
-
-    b = BackendMas()
-    del b.scripts[MAAEND_SID]["Game"]["WaitTime"]
-    ok, msg = with_mas(b, lambda: commands._set_wait_time(120))
-    check("等待秒数：调度程序里没有这一项 → 拒绝，不新建",
-          (ok, "已拒绝" in msg and "不会自己新建" in msg, b.script_writes()), (False, True, []))
-
-    b = BackendMas()
-    del b.scripts[MAAEND_SID]
-    ok, msg = with_mas(b, lambda: commands._set_wait_time(120))
-    check("等待秒数：没有 MaaEnd 脚本 → 失败，不退回写文件",
-          (ok, "MaaEnd" in msg, cfg_raw() == before, backups()), (False, True, True, []))
-
-    print("\n[后端在但没生效 / 拒收：报失败，绝不退回去写文件]")
-    busy = "脚本 MaaEnd 正在运行, 无法更新配置项"
-    for label, fn in (("关卡", lambda: commands._set_stage("TO-5")), ("理智药", lambda: commands._set_medicine(5)),
-                      ("等待秒数", lambda: commands._set_wait_time(200))):
-        before = reset_cfg()
-        ok, msg = with_mas(BackendMas(honour_writes=False), fn)
-        check(f"{label}：写了读出来还是老值 → 失败", (ok, "写了但没生效" in msg), (False, True))
-        check(f"{label}：没生效时配置文件没动、没备份", (cfg_raw(), backups()), (before, []))
-        ok, msg = with_mas(BackendMas(refuse=busy), fn)
-        check(f"{label}：回复体 code=500 → 失败且原话带回", (ok, busy in msg), (False, True))
-        check(f"{label}：拒收时配置文件没动、没备份", (cfg_raw(), backups()), (before, []))
-
-    before = reset_cfg()
-    b = BackendMas()
-    b.scripts = {}
-    ok, msg = with_mas(b, lambda: commands._set_stage("TO-5"))
-    check("关卡：后端在但找不到 MAA → 失败，不退回写文件",
-          (ok, "找不到脚本" in msg, cfg_raw(), backups()), (False, True, before, []))
-
-    print("\n[后端不在（连不上）：走原来的文件路]")
-    reset_cfg()
-    ok, msg = with_mas(offline_mas, lambda: commands._set_stage("TO-5"))
-    check("关卡：连不上 → 改文件", (ok, msg, len(backups())), (True, "刷取关卡：AT-4 → TO-5", 1))
-    reset_cfg()
-    check("等待秒数：连不上 → 改文件", with_mas(offline_mas, lambda: commands._set_wait_time(90)),
-          (True, "终末地启动后等待：60 秒 → 90 秒"))
-    check("等待秒数：文件里 MaaEnd 脚本的 Game.WaitTime 真的是 90",
-          masuser.loads(cfg_raw())["data"][EID]["Game"]["WaitTime"], 90)
-
-    print("\n[set_config 同样认回复体里的 code]")
-    ok, msg = set_config(BackendMas(refuse="配置被锁"), script="MAA", path="Info.Stage", value="1-7")
-    check("set_config：code=500 → 失败且带原话", (ok, "配置被锁" in msg), (False, True))
-
-    print("\n[_dig / _nest：路径解析本身]")
-    check("_dig 取得到嵌套值", commands._dig({"Info": {"Stage": "AT-4"}}, "Info.Stage"), "AT-4")
-    for bad in ("Info.Nope", "Nope.Stage", "Info.Stage.More"):
-        try:
-            commands._dig({"Info": {"Stage": "AT-4"}}, bad)
-            check(f"_dig 对 {bad} 应该抛 KeyError", "没抛", "KeyError")
-        except KeyError:
-            check(f"_dig 对不存在的 {bad} 抛 KeyError", True, True)
-    check("_nest 造出嵌套写入体", commands._nest("Task.IfFight", True), {"Task": {"IfFight": True}})
-    check("_nest 单层也行", commands._nest("Stage", "1-7"), {"Stage": "1-7"})
-
-    # ---------------------------------------------------------------- skip_today
-
-    print("\n[skip_today：过期的指令不许生效，老队列名要认得]")
-    today = datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d")
-    KEY = f"skip_day:{today}"
-
-    def skipped():
-        return StateStore(STATE).get("queues", KEY)
-
-    # The dispatch sweep above already ran skip_today once; start from a clean slate.
-    StateStore(STATE).pop("queues", KEY)
-    ok, msg = commands._skip_today("早班", "2020-01-01")
-    check("指定日期已经过去：拒绝，别跳掉没人要跳的那天", (ok, "过期" in msg), (False, True))
-    check("过期指令没写进状态", skipped(), None)
-    ok, msg = commands._skip_today("新队列")
-    check("老队列名映射成现名", ok, True)
-    check("状态里存的是现名（统一存成列表，modes._set_day_queues）", skipped(), ["早班"])
-    ok, msg = commands._skip_today("晚班", today)
-    check("今天已跳过别的队列：两个都存下，原来的不许被换掉（2026-09-30）", (ok, skipped()), (True, ["早班", "晚班"]))
-    ok, msg = commands._skip_today("早班", today)
-    check("同一个队列再跳一次照样成功，不重复存", (ok, "已经" in msg, skipped()), (True, True, ["早班", "晚班"]))
-    ok, msg = modes.unskip(STATE, None, "早班")
-    check("取消其中一个：只删它，另一个还在", (ok, skipped()), (True, ["晚班"]))
-    StateStore(STATE).pop("queues", KEY)
-    commands._skip_today("晚班", today)
-    check("带上今天的日期照样生效", skipped(), ["晚班"])
-    ok, msg = modes.unskip(STATE, None, "早班")
-    check("取消没跳过的队列：说出今天跳过的是哪个", (ok, "晚班" in msg), (False, True))
-    StateStore(STATE).pop("queues", KEY)
-
-    # ---------------------------------------------------------------- 队列进出
-
-    print("\n[skip a script in a queue for today: only Schedule.Days changes, and it goes back verbatim]")
-    ALL_DAYS = list(commands.WEEKDAYS)
-    TODAY = commands.WEEKDAYS[datetime.now(tz=SERVER_TZ).weekday()]
-    NOT_TODAY = [d for d in ALL_DAYS if d != TODAY]
-
-    class FakeQueueMas(FakeMas):
-        def __init__(self):
-            super().__init__()
-            self.qid = "queue-0001"
-            # OK-WW exists as a script but is not in this queue - the "nothing to
-            # skip" case.
-            self.scripts["s-okww"] = {"Info": {"Name": "OK-WW"}}
-            self.queues = {self.qid: {"Info": {"Name": "早班"}}}
-            self.items = {"u1": {"Info": {"ScriptId": "s-endfield"}, "Schedule": {"Days": list(ALL_DAYS)}},
-                          "u2": {"Info": {"ScriptId": SID}, "Schedule": {"Days": list(ALL_DAYS)}},
-                          "u3": {"Info": {"ScriptId": "s-wuwa"}}}
-            self.order = ["u1", "u2", "u3"]
-            self.writes = []
-
-        def __call__(self, path, body=None, timeout=20):
-            body = body or {}
-            if path == "/api/queue/get":
-                self.calls.append((path, body))
-                return {"data": self.queues}
-            if path == "/api/queue/item/get":
-                self.calls.append((path, body))
-                return {"index": [{"uid": u} for u in self.order], "data": json.loads(json.dumps(self.items))}
-            if path in ("/api/queue/item/delete", "/api/queue/item/add", "/api/queue/item/order"):
-                raise AssertionError(f"a today-only skip must not call {path}")
-            if path == "/api/queue/item/update":
-                self.writes.append(body["data"])
-                item = self.items[body["queueItemId"]]
-                for sec, val in body["data"].items():
-                    item.setdefault(sec, {}).update(val)
-                return {"status": "success"}
-            return super().__call__(path, body, timeout)
-
-    def skip(fake, script="MAA"):
-        return with_mas(fake, lambda: commands.skip_script_in_queue("早班", script))
-
-    def restore(fake, record):
-        return with_mas(fake, lambda: commands.restore_script_in_queue(record))
-
-    q = FakeQueueMas()
-    rec = skip(q)
-    check("the record keeps the item, its position and its original days",
-          rec and (rec["queueItemId"], rec["position"], rec["days"]), ("u2", 1, ALL_DAYS))
-    check("the item is still in the queue", q.order, ["u1", "u2", "u3"])
-    check("only today left its days", q.items["u2"]["Schedule"]["Days"], NOT_TODAY)
-    check("only Schedule was sent (no Info, so AUTO-MAS's running-queue guard does not refuse it)",
-          [list(w) for w in q.writes], [["Schedule"]])
-    check("the other items are untouched", q.items["u1"]["Schedule"]["Days"], ALL_DAYS)
-    check("the record says which server day it was made on", rec and rec.get("day"), today)
-    check("a second skip the same day: None, so the trimmed list is never saved as the original", skip(q), None)
-    check("restore succeeds", restore(q, rec), True)
-    check("the original days are back verbatim", q.items["u2"]["Schedule"]["Days"], ALL_DAYS)
-    check("restoring again is a no-op success", restore(q, rec), True)
-    check("…and writes nothing more", len(q.writes), 2)
-
-    q4 = FakeQueueMas()
-    q4.items["u3"]["Info"]["ScriptId"] = "s-okww"      # an item that never set Schedule.Days runs every day
-    rec4 = skip(q4, "OK-WW")
-    check("no Schedule.Days means every day; today is dropped from all seven",
-          (rec4 and rec4["days"], q4.items["u3"]["Schedule"]["Days"]), (ALL_DAYS, NOT_TODAY))
-
-    q5 = FakeQueueMas()
-    q5.items["u2"]["Schedule"]["Days"] = list(NOT_TODAY)
-    check("the user's own days already leave out today: None, nothing written", (skip(q5), q5.writes), (None, []))
-
-    class StuckQueueMas(FakeQueueMas):
-        """AUTO-MAS accepts item/update but the days never change."""
-
-        def __call__(self, path, body=None, timeout=20):
-            if path == "/api/queue/item/update":
-                self.writes.append(body["data"])
-                return {"status": "success"}            # accepted, not applied
-            return super().__call__(path, body, timeout)
-
-    warned = _Logs()
-    commands.log.addHandler(warned)
-    q3 = StuckQueueMas()
-    try:
-        skip(q3)
-        raised = ""
-    except RuntimeError as exc:
-        raised = str(exc)
-    check("skip not applied on read-back: raises, so the caller reports it", TODAY in raised, True)
-    q3.items["u2"]["Schedule"]["Days"] = list(NOT_TODAY)
-    check("restore not applied on read-back: False (record kept, retried)", restore(q3, rec), False)
-    check("…and a WARNING (to the group) naming the queue and the script",
-          [lv for lv, m in warned.recs if "没能把 MAA 的运行日改回去" in m and "早班" in m], [logging.WARNING])
-    warned.clear()
-    legacy = {"queue": "早班", "queueId": "queue-0001", "script": "MAA", "scriptId": SID, "position": 1, "day": "2026-10-10"}
-    check("a record from the item/delete days: dropped (True) ...", restore(FakeQueueMas(), legacy), True)
-    check("... with a WARNING saying it has no run days to put back and is dropped",
-          [lv for lv, m in warned.recs if "没有原来的运行日" in m and "丢掉" in m], [logging.WARNING])
-    warned.clear()
-    q6 = FakeQueueMas()
-    q6.order.remove("u2")
-    check("the item is gone from the queue: False, with a WARNING",
-          (restore(q6, rec), [lv for lv, m in warned.recs if "找不到 MAA" in m]), (False, [logging.WARNING]))
-    commands.log.removeHandler(warned)
-
-    q2 = FakeQueueMas()
-    check("the script is not in the queue at all: None, no raise", skip(q2, "OK-WW"), None)
-    check("None leaves the queue untouched", q2.writes, [])
-
-    print("\n[单跑一个脚本：不许因为找不到就去派发整条队列]")
-    f = FakeMas()
-    ok, msg = with_mas(f, lambda: commands.run_script("MAA"))
-    check("找得到就单独派发", (ok, "单独开跑" in msg), (True, True))
-    check("派发的是脚本 id、模式 AutoProxy（调度程序 11-16 起的格式：不进队列的「-」下挂这一个脚本）",
-          f.starts(), [{"mode": "AutoProxy", "tasks": {"0": {"uid": "-", "children": {"0": {"uid": SID}}}}}])
-    check("……请求体严格合调度程序的 TaskCreateIn（多一个键、少一个键、编号断开都会被它 422）",
-          [_task_create_in_problems(s) for s in f.starts()], [[]])
-    check("……这条规矩认得出旧格式（{taskId, mode} 就是 11-17 10:05 被 422 的那份）",
-          bool(_task_create_in_problems({"taskId": SID, "mode": "AutoProxy"})), True)
-    f = FakeMas()
-    ok, msg = with_mas(f, lambda: commands.run_script("终末地"))
-    check("找不到脚本就明说，且什么也不派发", (ok, f.starts()), (False, []))
-
-    print("\n[run_now：接口挂了要说人话，不许静默]")
-    ok, msg = with_mas(offline_mas, lambda: commands._run_now("早班"))
-    check("拿不到队列列表时明确失败", (ok, "取不到队列列表" in msg), (False, True))
-
-    class NoSuchQueueMas(FakeMas):
-        def __call__(self, path, body=None, timeout=20):
-            if path == "/api/queue/get":
-                return {"data": {"q1": {"Info": {"Name": "早班"}}}}
-            return super().__call__(path, body, timeout)
-
-    ok, msg = with_mas(NoSuchQueueMas(), lambda: commands._run_now("不存在的班"))
-    check("队列名不存在时把现有的列出来（人才知道该按哪个）", (ok, "早班" in msg), (False, True))
-
-    print("\n[派队列：调度程序 11-16 起的格式，顶层 uid 就是队列、不挂子项（整条队列按序跑）]")
-    q = NoSuchQueueMas()
-    ok, msg = with_mas(q, lambda: commands._run_now("早班"))
-    check("派队列成功", (ok, "已开始跑" in msg), (True, True))
-    check("派的是这条队列", q.starts(), [{"mode": "AutoProxy", "tasks": {"0": {"uid": "q1"}}}])
-    check("……请求体严格合 TaskCreateIn", [_task_create_in_problems(s) for s in q.starts()], [[]])
-
-    print("\n[调度程序回 422（不认派发的写法）：说人话，不把 HTTP 原话甩给人（11-17 10:05 那次）]")
-
-    class Refuses422(NoSuchQueueMas):
-        def __call__(self, path, body=None, timeout=20):
-            if path == "/api/dispatch/start":
-                self.calls.append((path, body))
-                raise urllib.error.HTTPError(path, 422, "Unprocessable Entity", {}, None)
-            return super().__call__(path, body, timeout)
-
-    for what, fn in (("单派脚本", lambda: commands.run_script("MAA")), ("派队列", lambda: commands._run_now("早班"))):
-        ok, msg = with_mas(Refuses422(), fn)
-        check(f"{what}：422 判失败，说是调度程序不认这次派发的写法", (ok, commands.START_SHAPE_REFUSED in msg), (False, True))
-        check(f"{what}：不带英文原话", ("Unprocessable" in msg, "HTTP Error" in msg), (False, False))
-    check("这句白话本身合文案规矩", texts.plain(commands.START_SHAPE_REFUSED), [])
-    ok, msg = with_mas(offline_mas, lambda: commands.run_script("MAA"))
-    check("别的错（连不上）照旧带原因，不说成 422", (ok, commands.START_SHAPE_REFUSED in msg), (False, False))
-    check("dispatch_body 只认一个：脚本或队列", _raises(lambda: commands.dispatch_body()), True)
-    check("……两个都给也不行", _raises(lambda: commands.dispatch_body(script_id="a", queue_id="b")), True)
-
-    print("\n[apply_command 永远不抛：抛出去就没人回报了]")
-
-    def explode(*a, **k):
-        raise RuntimeError("底下炸了")
-
-    saved, commands._set_stage = commands._set_stage, explode
-    ok, msg = commands.apply_command({"action": "set_stage", "value": "1-7", "confirmed": True})
-    commands._set_stage = saved
-    check("底层抛异常也被兜住并回报", (ok, "执行出错" in msg), (False, True))
-    commands._stage_refusal = saved_refusal
-
-
-def _part_mailbox_close_windows():
-    """Mailbox.close() cuts the held stream at once, on macOS and on Windows."""
-    import json
-    import threading
-    import time
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-    from ark_relay.features import phone
-
-    KEEPALIVE = 5.0          # seconds between keepalive lines (ntfy.sh: 45 s)
-    LIMIT = 2.5              # close() and the listener's exit must each take well under KEEPALIVE
-
-    stopping = threading.Event()
-    held = threading.Event()           # the server has sent the headers and the open line
-
-    class Stream(BaseHTTPRequestHandler):
-        """GET /<topic>/json?...: what ntfy sends a subscriber - an open line, then a
-    keepalive every KEEPALIVE seconds - until the client goes away."""
-
-        def do_GET(self):
-            self.send_response(200)
-            self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
-            self.end_headers()
-            try:
-                self._line("open")
-                held.set()
-                while not stopping.wait(KEEPALIVE):
-                    self._line("keepalive")
-            except OSError:          # the client shut the socket down: done
-                return
-
-        def _line(self, event):
-            body = {"id": f"k{time.time_ns()}", "time": int(time.time()), "event": event,
-                    "topic": self.path.split("/")[1]}
-            self.wfile.write((json.dumps(body) + "\n").encode("utf-8"))
-            self.wfile.flush()
-
-        def log_message(self, *a):   # no per-request lines on stderr
-            pass
-
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), Stream)
-    srv.daemon_threads = True
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    # Mailbox reads NTFY from mailbox.py; phone keeps the re-exported name in step.
-    phone.NTFY = f"http://127.0.0.1:{srv.server_address[1]}"
-
-    t0 = time.time()
-    try:
-        print(f"[a local stream server on {phone.NTFY}, keepalive every {KEEPALIVE:.0f} s]")
-        box = phone.Mailbox("close-test", PIN, tmpdir())
-        stop = threading.Event()
-        listener = threading.Thread(target=box.listen, args=(lambda body: None, stop.is_set), daemon=True)
-        listener.start()
-        check("the server holds the stream", held.wait(5), True)
-        until = time.time() + 5
-        while not box.connected and time.time() < until:
-            time.sleep(0.01)
-        check("the mailbox says it is connected", box.connected, True)
-        time.sleep(0.3)              # the listener is now blocked reading the next line
-
-        # SvcStop: the stop flag first, then close().
-        stop.set()
-        t = time.time()
-        box.close()
-        took = time.time() - t
-        check(f"Mailbox.close() returned in under {LIMIT:.0f} s (keepalive every {KEEPALIVE:.0f} s)",
-              took < LIMIT or round(took, 2), True)
-        listener.join(LIMIT)
-        check(f"the listener thread ended within {LIMIT:.0f} s after it", listener.is_alive(), False)
-    except Exception as exc:  # noqa: BLE001
-        import traceback
-        traceback.print_exc()
-        fails.append(type(exc).__name__)
-    finally:
-        stopping.set()
-        srv.shutdown()
-        srv.server_close()
-        print(f"  ({time.time() - t0:.1f} s)")
-
-
-def _part_payload_roundtrip():
-    """A held failure survives a relay restart through pending.json. Everything the
-alert wording depends on has to survive with it - the relay now restarts itself
-for every selfupdate, so this path runs far more often than it used to.
-    """
-    from datetime import datetime
-
-    from ark_relay.core.collector import payload_to_record, record_to_payload
-    from ark_relay.core.config import SERVER_TZ, RunRecord
-
-    T0 = datetime(2026, 8, 21, 21, 30, tzinfo=SERVER_TZ)
-    T1 = datetime(2026, 8, 21, 22, 15, tzinfo=SERVER_TZ)
-
-    def rec(**kw):
-        return RunRecord(**{"run_id": "2026-08-21/arknights/21-30-00", "script": "MAA", "user": "arknights",
-                            "started": T0, "finished": T1, "ok": False, "failed_tasks": ["协议空间"],
-                            "raw": {"sanity": 6}, **kw})
-
-    print("[an untrustworthy duration must stay untrustworthy]")
-    # The filename is on a UTC+4 clock, so a run with no timestamped log has times
-    # that are hours off. duration_known=False is what stops the alert presenting
-    # that as fact - and it used to be dropped on the way to disk.
-    check("duration_known", payload_to_record(record_to_payload(rec(duration_known=False))).duration_known, False)
-
-    print("\n[a trustworthy one stays trustworthy]")
-    check("duration_known", payload_to_record(record_to_payload(rec())).duration_known, True)
-
-    print("\n[payloads written before this field existed]")
-    check("defaults to True", payload_to_record({"run_id": "z", "script": "MAA", "started": T0.isoformat(),
-                                                 "finished": T1.isoformat(), "ok": False}).duration_known, True)
-
-    print("\n[everything else the alert needs]")
-    back = payload_to_record(record_to_payload(rec()))
-    for field in ("run_id", "script", "user", "started", "finished", "ok", "failed_tasks", "raw"):
-        check(field, getattr(back, field), getattr(rec(), field))
-    check("duration_min", back.duration_min, 45)
-    check("sanity", back.sanity, 6)
-
-
-def _part_test_windows():
-    """Records inside a marked test window stay out of the daily report's rows."""
-    import json
-
-    from ark_relay.core import ledger as core
-
-    FIX = fx_dir(Path(__file__), "fixtures") / "ledger-2026-09-14" / "ledger.jsonl"
-    entries = [json.loads(x) for x in FIX.read_text(encoding="utf-8").splitlines() if x.strip()]
-    check("样本 16 条", len(entries), 16)
-
-    print("[真实账本 + 标记的测试窗口：窗口里的六条收起，其余全是正常行]")
-    queue, tests = core.split_test(entries, [{"since": "2026-09-14T12:50:00+08:00", "until": "2026-09-14T13:50:00+08:00",
-                                              "what": "MaaEnd"}])
-    check("正常 10 条", len(queue), 10)
-    check("测试 6 条", [m["run_id"].rsplit("/", 1)[-1] for m in tests],
-          ["MaaEnd-08-57-04", "MaaEnd-09-03-54", "MaaEnd-09-06-20", "MaaEnd-09-08-10", "MaaEnd-09-37-59", "MaaEnd-09-43-32"])
-    check("队列里的重试照旧是正常行", any(e["run_id"].endswith("MaaEnd-07-20-27") for e in queue), True)
-
-    print("\n[没有标记窗口：手动跑的也是正常行（版本更新后的手动重跑必须进日报）]")
-    for label, windows in (("全部是正常行", []), ("坏窗口当没有", [{"since": "bad"}])):
-        q2, t2 = core.split_test(entries, windows)
-        check(label, (len(q2), t2), (16, []))
-
-    print("\n[窗口没关（until 为空）：从 since 起全算测试——所以测完必须 test-off]")
-    check("12:50 以后的全收起",
-          len(core.split_test(entries, [{"since": "2026-09-14T12:50:00+08:00", "until": None}])[1]), 6)
-
-    print("\n[日报只列正常的，测试那几趟不成行；失败行按日报白名单也不进日报]")
-    title, body = core.format_daily("2026-09-14", queue)
-    check("没有测试窗口里的 13:44 那趟", "13:44→13:47" in body, False)
-    check("早班的终末地还在", "终末地" in body, True)
-    b_all = core.format_daily("2026-09-14", entries)[1]
-    check("不标记的话测试窗口里的成功趟（13:44）会出现", "13:44→13:47" in b_all, True)
-    check("失败趟（12:58）无论标不标窗口都不进日报", "12:58→13:03" in b_all, False)
-
-    print("\n[AUTO-MAS 自己没拉起模拟器的那一秒不成行（10:51 那条）]")
-    check("旧记录里 transitional 还是 False", next(e for e in entries if e["run_id"].endswith("06-51-56"))["transitional"], False)
-    check("日报里没有「模拟器启动失败」", "模拟器启动失败" in body, False)
-    check("也没有那条 10:51 时长未知", "10:51　时长未知" in body, False)
-    check("标题不因它算失败", "失败" in title, False)
-
-
-def _part_heartbeat_main():
-    """心跳：有人看才跳、看了立刻跳（刚跳过就不重跳）、停服务发 bye、今天发得多了就放慢。不碰网络。"""
-    import threading
-    import time
-
-    from ark_relay.features import phone
-
-    def wait_for(pred, limit=10.0):
-        """Poll until pred() holds or `limit` seconds pass. A fixed 0.2 s sleep went red on a
-    loaded Windows runner (relay-windows runs 38391031443 and 38409766185, 2026-10-13: the
-    beat thread had not woken yet); a beat that is due still lands at once here."""
-        end = time.monotonic() + limit
-        while not pred() and time.monotonic() < end:
-            time.sleep(0.01)
-
-    sent = []
-    STATE = tmpdir()
-    hb = phone.Heartbeat("t", STATE, post=lambda payload, title: sent.append(title))
-    hb._slice_s = 0.005
-    stop = {"v": False}
-    th = threading.Thread(target=hb.loop, args=(lambda: stop["v"],), daemon=True)
-    th.start()
-
-    wait_for(lambda: sent)
-    check("刚起来先报一次在线", sent, ["hb"])
-    sent.clear()
-    check("之后没人看就不跳了", sent, [])
-    hb.watch()
-    time.sleep(0.06)
-    check("刚跳过（不到 HB_KICK_GAP）：说「我在看」不再多跳", sent, [])
-    hb._last = time.time() - phone.HB_KICK_GAP - 1
-    hb.watch()
-    wait_for(lambda: sent)
-    check("上一跳已经旧了：说「我在看」立刻跳", sent, ["hb"])
-    check("计数落盘", hb.sent_today(), 2)
-    check("有人看时的间隔", hb.interval(), phone.HEARTBEAT_SEC)
-    hb.quota.add("state", phone.HB_FAST_UNTIL)
-    check("今天发的总数过了快档线就放慢", hb.interval(), phone.HB_SLOW_SEC)
-
-    stop["v"] = True
-    th.join(5)
-    check("线程 5 秒内退出", th.is_alive(), False)
-    check("退出发 bye", sent[-1], "bye")
-
-    # 发不出去不炸
-    bad = phone.Heartbeat("t", STATE, post=lambda *_: (_ for _ in ()).throw(OSError("net")))
-    check("post 失败返回 False 不抛", bad.beat(), False)
-
-    # loop() run on this thread as well: the coverage gate (changed_covered.py) does
-    # not trace the thread above, so without this it counts loop() as never run.
-    direct_sent = []
-    phone.Heartbeat("t", tmpdir(), post=lambda payload, title: direct_sent.append(title)).loop(lambda: True)
-    check("loop() on the caller's thread: one beat in, bye out", direct_sent, ["hb", "bye"])
-
-
-def _part_heartbeat_cos():
-    """The heartbeat on COS too (the user, 10-03 00:12: the online verdict must not
-rest on the mailbox's heartbeat alone).
-    """
-    import json
-    import threading
-    import time
-
-    from ark_relay.features import phone
-    from ark_relay.features.evidence import Cos
-
-    COS = Cos("AKIDtest", "secret", "ark-evidence-1", "ap-shanghai")
-    net = _Net()
-    fake_urllib = _use_net(net)
-
-    def bodies():
-        return [json.loads(b) for _, _, b, _ in net.sent]
-
-    def beater(post=None):
-        """A heartbeat on COS whose ntfy beats land in `post` (titles), or fail when it is None."""
-        return phone.Heartbeat(TOPIC, tmpdir(), cos=COS,
-                               post=(lambda payload, title: post.append(title)) if post is not None
-                               else (lambda *_: (_ for _ in ()).throw(OSError("net"))))
-
-    logs = _hook(phone.log, _Logs())
-
-    print("[对象名：和状态对象同一个哈希，后缀 .hb.json]")
-    key = phone.hb_key(TOPIC)
-    check("state_key 去掉 .json 换成 .hb.json", key, phone.state_key(TOPIC)[:-5] + ".hb.json")
-    check("大小写、首尾空格不影响（和 state_key 一样）", phone.hb_key("  TOPIC-ABC \n"), key)
-
-    print("\n[一跳：COS 和 ntfy 各一次]")
-    posted: list[str] = []
-    hb = beater(posted)
-    t0 = int(time.time())
-    check("ntfy 心跳照旧发出", hb.beat(), True)
-    check("ntfy 收到一条 hb", posted, ["hb"])
-    check("COS 一次 PUT", net.methods(), ["PUT"])
-    url, _, body, h = net.sent[0]
-    check("PUT 到 hb_key", url, f"https://{COS.host}/{key}")
-    check("公开读（App 没有 COS 密钥）", h.get("x-cos-acl"), "public-read")
-    check("不许缓存（不然 App 读到旧心跳）", h.get("cache-control"), "no-store")
-    check("带签名", h.get("authorization", "").startswith("q-sign-algorithm=sha1&q-ak=AKIDtest"), True)
-    b = json.loads(body)
-    check("at 是现在（秒）", t0 <= b["at"] <= int(time.time()), True)
-    check("every = 当前 ntfy 心跳间隔", b["every"], phone.HEARTBEAT_SEC)
-    check("cos_every = COS 心跳间隔 30 秒", b["cos_every"], phone.HB_COS_SEC)
-    check("平时不带 bye", "bye" in b, False)
-
-    print("\n[ntfy 发不出去：COS 照写]")
-    net.sent.clear()
-    check("ntfy 失败返回 False 不抛", beater().beat(), False)
-    check("COS 还是写了一次", len(net.sent), 1)
-
-    print("\n[ntfy 额度用完（42908）：ntfy 不再发，COS 照写，every 至少 5 分钟]")
-    net.sent.clear()
-    posted.clear()
-    full = beater(posted)
-    full.quota.mark_full()
-    check("ntfy 不发（发了也是 429）", full.beat(), False)
-    check("ntfy 一条没发", posted, [])
-    check("COS 写了", len(net.sent), 1)
-    check("every 至少 HB_SLOW_SEC（App 下次读在 8 分钟的续看）", bodies()[0]["every"], phone.HB_SLOW_SEC)
-    full.quota.add("hb", phone.HB_SLOW_UNTIL)
-    net.sent.clear()
-    full.beat()
-    check("额度用完且总数过了慢档线：every = HB_CRAWL_SEC", bodies()[0]["every"], phone.HB_CRAWL_SEC)
-
-    print("\n[COS 失败：一行日志，ntfy 照发，不抛]")
-    net.sent.clear()
-    posted.clear()
-    logs.clear()
-    net.fail = urllib.error.URLError("网断了")
-    flaky = beater(posted)
-    check("ntfy 心跳照旧发出", flaky.beat(), True)
-    check("ntfy 收到 hb", posted, ["hb"])
-    flaky.beat()
-    flaky.beat()
-    cos_lines = [m for m in logs.lines(logging.INFO) if "写进腾讯云存储" in m]
-    check("连失败三次只记一行", len(cos_lines), 1)
-    check("那一行说了原因", "网断了" in (cos_lines or [""])[0], True)
-    net.fail = urllib.error.HTTPError(f"https://{COS.host}/{key}", 403, "Forbidden", None, None)
-    check("COS 回 403 也不抛", flaky.cos_beat(), False)
-    net.fail = None
-    logs.clear()
-    check("恢复后写得进", flaky.cos_beat(), True)
-    infos = logs.lines(logging.INFO)
-    check("恢复记一行 INFO", [m.splitlines()[0].split("（")[0] for m in infos if "腾讯云" in m], ["心跳又写得进腾讯云了"])
-    check("……瞬态恢复无 WARNING", logs.warnings(), [])
-    check("……the first reason on its second line", "网断了" in (infos or [""])[-1], True)
-
-    print("\n[停服务：ntfy 发 bye 之后，COS 写一次带 bye 的]")
-    order: list[str] = []
-    net.sent.clear()
-    stopper = phone.Heartbeat(TOPIC, tmpdir(), post=lambda payload, title: order.append("ntfy:" + title), cos=COS)
-    orig = net.urlopen
-    fake_urllib.request.urlopen = lambda req, timeout=None: (order.append("cos"), orig(req, timeout))[1]
-    stopper.bye()
-    check("先 ntfy bye，再 COS", order, ["ntfy:bye", "cos"])
-    check("COS 的心跳带 bye", bodies()[-1].get("bye"), True)
-    fake_urllib.request.urlopen = orig
-    net.sent.clear()
-    beater().bye()
-    check("ntfy bye 失败也照写 COS bye", bodies()[-1].get("bye"), True)
-
-    print("\n[循环：有人看时每 30 秒写一次 COS；说「我在看」立刻写，哪怕 ntfy 不到点或额度停了]")
-    net.sent.clear()
-    posted.clear()
-    lp = beater(posted)
-    lp._slice_s = 0.005
-    stop = {"v": False}
-    th = threading.Thread(target=lp.loop, args=(lambda: stop["v"],), daemon=True)
-    th.start()
-
-    def _wait_until(pred, limit=5.0):
-        end = time.monotonic() + limit
-        while not pred() and time.monotonic() < end:
-            time.sleep(0.005)
-
-    _wait_until(lambda: posted and len(net.sent) >= 1)
-    check("起来先跳一次：ntfy 一条、COS 一次", (posted, len(net.sent)), (["hb"], 1))
-    lp.watch()
-    _wait_until(lambda: len(net.sent) >= 2)
-    check("刚跳过：ntfy 不重跳", posted, ["hb"])
-    check("但 COS 立刻再写一次（App 几秒后来读）", len(net.sent), 2)
-    # The loop sleeps up to HB_COS_SEC slices (0.15 s here) before it looks again.
-    lp._cos_last = time.time() - phone.HB_COS_SEC - 1
-    _wait_until(lambda: len(net.sent) >= 3)
-    check("COS 到 30 秒就再写，ntfy 不到点不发", (posted, len(net.sent) >= 3), (["hb"], True))
-    lp.quota.mark_full()
-    n = len(net.sent)
-    lp.watch()
-    _wait_until(lambda: len(net.sent) > n)
-    check("额度停了：说「我在看」COS 照写，ntfy 不发", (posted, len(net.sent) > n), (["hb"], True))
-    stop["v"] = True
-    th.join(5)
-    check("线程 5 秒内退出", th.is_alive(), False)
-    check("退出时 COS 写 bye", bodies()[-1].get("bye"), True)
-
-    print("\n[没配 COS：老样子，一个 COS 请求都没有]")
-    net.sent.clear()
-    posted.clear()
-    plain = phone.Heartbeat(TOPIC, tmpdir(), post=lambda payload, title: posted.append(title))
-    plain.beat()
-    plain.bye()
-    check("ntfy 照旧 hb、bye", posted, ["hb", "bye"])
-    check("不碰 COS", net.sent, [])
-    check("cos_beat 直接 False", plain.cos_beat(), False)
-
-
-def _part_resources():
-    import inspect
-    import json
-    import shutil
-    import threading
-    import time
-
-    from ark_relay.core import skland, texts
-    from ark_relay.core.ledger import State
-    from ark_relay.features import errwatch, resources
-    from _fakes import _Notifier
-
-    print("[森空岛会话：没配 token 就是一句说明]")
-    check("没配", resources.skland_session(types.SimpleNamespace(skland_token="")), {"错误": "没配森空岛 token"})
-
-    print("\n[有 token：登录一次、找出两个游戏的账号，第二次直接复用]")
-    calls = {"login": 0}
-
-    def fake_login(token, did=""):
-        calls["login"] += 1
-        return types.SimpleNamespace(cred="c1", token="t1")
-
-    def bindings(ef_uid, roles, **extra):
-        """skland.bindings: one endfield binding with these (roleId, serverId) roles and the arknights
-        uid 19237299, `extra` in both."""
-        return lambda c: [{"appCode": "endfield", "bindingList": [
-                              {"uid": ef_uid, **extra, "roles": [{"roleId": r, "serverId": s} for r, s in roles]}]},
-                          {"appCode": "arknights", "bindingList": [{"uid": "19237299", **extra}]}]
-
-    # Put the real functions back at the end: the coverage pass runs many test files in one
-    # process, and a later file (test_skland, its part skland_api) must reach the real skland functions.
-    _REAL = (skland.get_did, skland.login, skland.refresh, skland.bindings)
-    skland.get_did, skland.login, skland.refresh = (lambda: "Bdev"), fake_login, (lambda c: c)
-    skland.bindings = bindings("247481631", [("1234567890", "1")], channelMasterId="1")
-    Tok = types.SimpleNamespace(skland_token="sk-token")
-
-    resources._session["sk"] = None
-    check("会话齐全（终末地用 roles[] 的 roleId，不是 uid）", resources.skland_session(Tok),
-          {"cred": "c1", "token": "t1", "dId": "Bdev", "uid": "19237299", "efRole": "1234567890", "efServer": "1"})
-    resources.skland_session(Tok)
-    check("只登录一次", calls["login"], 1)
-
-    def boom(c):
-        raise RuntimeError("HTTP Error 401")
-
-    # A failed bindings read only leaves the uid out (skland.arknights_uid, caught); the
-    # session itself fails when the credential does - here its refresh answers 401.
-    resources._session["sk"] = None
-    _ok_refresh, skland.refresh = skland.refresh, boom
-    check("失败给原因", resources.skland_session(Tok).get("错误", "").startswith("RuntimeError: HTTP Error 401"), True)
-    check("失败后不留半个会话", resources._session["sk"], None)
-    skland.refresh = _ok_refresh
-
-    print("\n[终末地角色这次没读到：过一阵重做会话，不一直缺（11-08 [D-04]）]")
-    _saved_role, _saved_bind = skland.endfield_role, skland.bindings
-    skland.bindings = lambda c: []
-
-    def _ef_timeout(c):
-        raise TimeoutError("timed out")
-    skland.endfield_role = _ef_timeout
-    resources._session["sk"] = None; resources._session.pop("ef_retry_at", None)
-    check("先给缺角色的会话", "efRole" in resources.skland_session(Tok), False)
-    skland.endfield_role = lambda c: ("999", "1")
-    check("没到重试时间：还用旧的", "efRole" in resources.skland_session(Tok), False)
-    resources._session["ef_retry_at"] = 0
-    check("到点了重做：角色补上", resources.skland_session(Tok).get("efRole"), "999")
-    skland.endfield_role, skland.bindings = _saved_role, _saved_bind
-    resources._session["sk"] = None
-
-    print("\n[森空岛给了不止一个终末地角色：不读，报群]")
-    grp = _Notifier()
-    takes = inspect.signature(errwatch.ErrorKindAlert.__init__).parameters
-    hw = errwatch.ErrorKindAlert(grp, lambda: False, tmpdir(),
-                                 **{k: v for k, v in {"known": {}, "pace": 0}.items() if k in takes})
-    logging.getLogger(errwatch.ARK).addHandler(hw)
-    skland.bindings = bindings("1", [("1001", "1"), ("2002", "2")])
-    resources._session["sk"] = None
-    got = resources.skland_session(Tok)
-    t0 = time.monotonic()
-    while not grp.sent and time.monotonic() - t0 < 3:
-        time.sleep(0.02)
-    time.sleep(0.1)
-    logging.getLogger(errwatch.ARK).removeHandler(hw)
-    hw.close()
-    check("没猜：会话里没有终末地角色", ("efRole" in got, got.get("uid")), (False, "19237299"))
-    MULTI = getattr(texts, "SKLAND_MULTI_ROLE", "⚠️ 森空岛给了不止一个终末地角色，没有读")
-    check("报群一条，标题是它自己的", [(t, a) for t, _, a in grp.sent], [(MULTI, True)])
-    check("正文说几个、编号，没读",
-          bool(grp.sent) and "森空岛这次给了 2 个终末地角色（角色编号 1001、2002）" in grp.sent[0][1], True)
-    check("正文不说「服务器」", bool(grp.sent) and "服务器" in grp.sent[0][1], False)
-    check("正文是人话", [texts.plain(b) for _, b, _ in grp.sent], [[]])
-    check("拒绝是单独的一类（按类型认，不按字）",
-          issubclass(getattr(skland, "SklandMultiRole", RuntimeError), skland.SklandError), True)
-
-    print("\n[今天：从账目数]")
-
-    def ledger(*rows):
-        """A State whose ledger is these rows, whatever the day."""
-        return types.SimpleNamespace(read_ledger=lambda day: list(rows))
-
-    St = ledger({"run_id": "a", "script": "MAA", "ok": True}, {"run_id": "b", "script": "OK-WW", "ok": False},
-                {"run_id": "c", "script": "MaaEnd", "ok": True})
-    check("跑了 3 失败 1 最近 MaaEnd", resources.today(St, "2026-09-15"), {"跑了": 3, "失败": 1, "最近": "MaaEnd"})
-    # 2026-09-30: the 停一切 press stopped MaaEnd (ok=False) - not a failure.
-    check("停一切停掉的不算失败（跑了 3 失败 1）", resources.today(ledger(
-        {"run_id": "a", "script": "OK-WW", "ok": False, "raw": {"okww_error": "x"}},
-        {"run_id": "b", "script": "OK-WW", "ok": True, "raw": {"manual_stop": "09:46 停一切"}},
-        {"run_id": "c", "script": "MaaEnd", "ok": False, "raw": {"manual_stop": "09:46 停一切"}}), "2026-09-30"),
-          {"跑了": 3, "失败": 1, "最近": "MaaEnd"})
-
-    print("\n[today: failures by the daily headline's rule, on the machine's ledgers]")
-    LEDGERS = fx_dir(Path(__file__), "fixtures") / "phone-ledgers"
-    real_dir = tmpdir()
-    for f in LEDGERS.glob("ledger-*.jsonl"):
-        shutil.copy(f, real_dir / f.name)
-    for day in ("2026-10-06", "2026-10-07"):
-        check(f"{day[5:]}: 5 runs, the update restart is not a failure",
-              resources.today(State(real_dir), day), {"跑了": 5, "失败": 0, "最近": "MAA"})
-    # A real failure on the same day is still counted.
-    day06 = [json.loads(x) for x in (LEDGERS / "ledger-2026-10-06.jsonl").read_text(encoding="utf-8").splitlines()]
-    bad = dict(day06[1], run_id="2026-10-06/wuwa/OK-WW-12-00-00", started="2026-10-06T12:00:00+08:00",
-               ok=False, failed_tasks=["每日任务"])
-    (real_dir / "ledger-2026-10-06.jsonl").write_text(
-        "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in [*day06, bad]), encoding="utf-8")
-    check("a real failure still counts", resources.today(State(real_dir), "2026-10-06")["失败"], 1)
-    # The same failure inside a run-one.sh --test window is not the day's failure.
-    (real_dir / "test-windows.json").write_text(json.dumps(
-        [{"since": "2026-10-06T11:55:00+08:00", "until": "2026-10-06T12:30:00+08:00", "what": "OK-WW"}]),
-        encoding="utf-8")
-    check("a failure inside a test window does not count", resources.today(State(real_dir), "2026-10-06")["失败"], 0)
-
-    print("\n[开机推送和停止前推送同时要会话：#10 不会读到做了一半的体力]")
-    calls["login"] = 0
-    reads = {"n": 0}
-    skland.bindings = bindings("1", [("1001", "1")])
-    _REAL_CARD = getattr(skland, "endfield_card", None)
-
-    def slow_card(cred, role, server):
-        reads["n"] += 1
-        time.sleep(0.08)
-        return {"detail": {"dungeon": {"curStamina": 1, "maxStamina": 360, "maxTs": 2}}}
-
-    skland.endfield_card = slow_card
-    resources._session["sk"] = None
-    seen = []
-    done = threading.Event()
-
-    def watch():
-        t_end = time.monotonic() + 2.0
-        while not done.is_set() and time.monotonic() < t_end:
-            p = resources.probe()
-            if p.get("at") and "dungeon" not in p and "错误" not in p:
-                seen.append(p)
-            time.sleep(0.002)
-
-    watcher = threading.Thread(target=watch)
-    workers = [threading.Thread(target=resources.skland_session, args=(Tok,)) for _ in range(2)]
-    watcher.start()
-    for t in workers:
-        t.start()
-    for t in workers:
-        t.join()
-    done.set()
-    watcher.join()
-    check("没有哪一刻是「有时间、没体力也没原因」", seen[:1], [])
-    check("读完 probe 里有体力", "dungeon" in resources.probe(), True)
-    if _REAL_CARD is not None:
-        skland.endfield_card = _REAL_CARD
-    skland.get_did, skland.login, skland.refresh, skland.bindings = _REAL
-
-    print("[today: the ledger cannot be read]")
-
-    def broken(day):
-        raise OSError("ledger locked")
-
-    StBroken = types.SimpleNamespace(read_ledger=broken)
-    g = _Logs(logging.WARNING)
-    resources.log.addHandler(g)
-    getattr(resources, "_last_error", {}).clear()
-    got = resources.today(StBroken, "2026-10-10")
-    check("unreadable -> no counts (no fake 0 failures), an error key", (got.get("失败"), "错误" in got), (None, True))
-    check("unreadable -> one WARNING", len(g.recs), 1)
-    resources.today(StBroken, "2026-10-10")
-    check("same condition again -> no second WARNING", len(g.recs), 1)
-    resources.today(St, "2026-09-15")
-    resources.today(StBroken, "2026-10-10")
-    check("broken again after a good read -> WARNING again", len(g.recs), 2)
-    resources.log.removeHandler(g)
-
-
-def _part_snapshot():
-    import re
-    import urllib.error
-    from unittest import mock
-
-    from ark_relay.features import errwatch, phone, snapshot
-
-    grab = _Logs()
-    snapshot.log.addHandler(grab)
-    snapshot.log.propagate = False
-    calls: list[str] = []
-
-    def fake(label):
-        def f(out):
-            calls.append(label)
-            out[label] = "ok"
-        return f
-
-    def read():
-        calls.clear()
-        grab.clear()
-        return snapshot.read()
-
-    saved = (snapshot._mas, snapshot._queues, snapshot._okww, snapshot._runtime,
-             errwatch.relay_shutdown_issued, errwatch.os_shutdown)
-    errwatch.os_shutdown = lambda: False
-    snapshot._mas, snapshot._queues = fake("_mas"), fake("_queues")
-    snapshot._okww, snapshot._runtime = fake("_okww"), fake("_runtime")
-
-    errwatch.relay_shutdown_issued = lambda: False
-    read()
-    check("没关机：四个都读", calls, ["_mas", "_queues", "_okww", "_runtime"])
-    check("没关机：无 WARNING", grab.warnings(), [])
-
-    errwatch.relay_shutdown_issued = lambda: True
-    out = read()
-    check("关机令已发：只读 _okww/_runtime，不碰 _mas/_queues", calls, ["_okww", "_runtime"])
-    check("关机令已发：无 WARNING", grab.warnings(), [])
-    check("_mas/_queues 不再写进结果", all(k not in out for k in ("_mas", "_queues")), True)
-    check("_okww/_runtime 还在", ("_okww" in out, "_runtime" in out), (True, True))
-
-    print("[10-10 04:28:47: Windows shutdown by hand, not the relay's own (SvcShutdown ran)]")
-    errwatch.relay_shutdown_issued = lambda: False
-    errwatch.os_shutdown = lambda: True
-    read()
-    check("手动关机：不碰 _mas/_queues", calls, ["_okww", "_runtime"])
-    check("手动关机：无 WARNING", grab.warnings(), [])
-
-    print("[a plain service stop (sc stop, the self-update restart): the machine stays up, so it is read]")
-    errwatch.os_shutdown = lambda: False
-    errwatch.mark_stopping()
-    try:
-        read()
-        check("service stop only: all four read", calls, ["_mas", "_queues", "_okww", "_runtime"])
-        snapshot._mas = lambda out: (_ for _ in ()).throw(ConnectionRefusedError("x"))
-        read()
-        check("service stop only: a section that fails still warns (pushed)", len(grab.warnings()), 1)
-        snapshot._mas = fake("_mas")
-    finally:
-        errwatch.clear_stopping()
-
-    print("[the shutdown begins while a section is being read]")
-    state = {"down": False}
-    errwatch.os_shutdown = lambda: state["down"]
-
-    def gone(out):
-        state["down"] = True
-        raise ConnectionRefusedError("AUTO-MAS backend gone")
-
-    snapshot._mas = gone
-    out = read()
-    check("读到一半开始关机：无 WARNING", grab.warnings(), [])
-    check("读到一半开始关机：错误仍记进结果", "_MAS错误" in out, True)
-
-    print("[not shutting down: a failing section still warns]")
-    state["down"] = False
-
-    def refused(out):
-        raise ConnectionRefusedError("x")
-
-    snapshot._mas = refused
-    read()
-    check("没关机时读不到：照样 WARNING", len(grab.warnings()), 1)
-
-    print("[a phone publish reads only the runtime section (audit 11 #2)]")
-
-    def runtime(out):
-        calls.append("_runtime")
-        out["ark-relay"], out["程序"] = "RUNNING", {"MAA": True}
-
-    snapshot._runtime = runtime
-    calls.clear()
-    grab.clear()
-    pcfg = types.SimpleNamespace(automas_dir=str(tmpdir()), maaend_dir=str(tmpdir()), okww_dir=str(tmpdir()))
-    st = phone.state_payload(pcfg, tmpdir())
-    check("the publish calls only _runtime", calls, ["_runtime"])
-    check("an AUTO-MAS that does not answer is not a WARNING from the publish", grab.warnings(), [])
-    check("the phone still gets the runtime", st.get("run"), {"服务": "RUNNING", "在跑的": ["MAA"]})
-    calls.clear()
-    snapshot.read()
-    check("config-check's full read still reads every section", calls, ["_queues", "_okww", "_runtime"])
-
-    (snapshot._mas, snapshot._queues, snapshot._okww, snapshot._runtime,
-     errwatch.relay_shutdown_issued, errwatch.os_shutdown) = saved
-    snapshot.log.removeHandler(grab)
-
-    print("[_queues: one queue's item list unreadable]")
-    item_err = {"exc": None}
-    queue_info = {"q1": {"Info": {"Name": "早班", "TimeEnabled": True, "StartUpEnabled": False}}}
-
-    def fake_post(path, body=None, timeout=15):
-        if path == "/api/scripts/get":
-            return {"data": {"s1": {"Info": {"Name": "MAA"}}}}
-        if path == "/api/queue/get":
-            return {"data": queue_info}
-        if item_err["exc"] is not None:
-            raise item_err["exc"]
-        return {"data": {"i1": {"Info": {"ScriptId": "s1"}}}}
-
-    def queues(exc):
-        item_err["exc"] = exc
-        out = {}
-        snapshot._queues(out)
-        return out
-
-    g2 = _Logs(logging.DEBUG)
-    snapshot.log.addHandler(g2)
-    getattr(snapshot, "_last_error", {}).clear()
-    with mock.patch.object(snapshot, "_post", fake_post), \
-            mock.patch.object(errwatch, "relay_shutdown_issued", lambda: False), \
-            mock.patch.object(errwatch, "os_shutdown", lambda: False):
-        q = queues(urllib.error.HTTPError("u", 500, "boom", {}, None))["队列"]["早班"]
-        check("unreadable -> 脚本 stays [] (shape) and is marked", (q["脚本"], "脚本读不到" in q), ([], True))
-        check("unreadable -> one WARNING", len(g2.warnings()), 1)
-        queues(item_err["exc"])
-        check("same condition again -> no second WARNING", len(g2.warnings()), 1)
-        q = queues(None)["队列"]["早班"]
-        check("readable -> the list, no mark", (q["脚本"], "脚本读不到" in q), (["MAA"], False))
-        queues(urllib.error.HTTPError("u", 500, "boom", {}, None))
-        check("broken again after a good read -> WARNING again", len(g2.warnings()), 2)
-        check("backend gone (connection refused) -> the section fails as before",
-              _raises(lambda: queues(urllib.error.URLError(ConnectionRefusedError(61, "refused")))), True)
-        # AUTO-MAS v5.7 replaced the bool StartUpEnabled with StartUpMode (Never / Always /
-        # DailyFirst; app/models/config.py, tests/fixtures/automas-models/config.py.txt).
-        got = {}
-        for mode in ("Never", "Always", "DailyFirst"):
-            queue_info["q1"]["Info"] = {"Name": "早班", "TimeEnabled": True, "StartUpMode": mode}
-            got[mode] = queues(None)["队列"]["早班"]["开机跑"]
-        check("v5.7 StartUpMode -> 开机跑", got, {"Never": False, "Always": True, "DailyFirst": True})
-    snapshot.log.removeHandler(g2)
-
-    print("\n[_mas: one script's user unreadable is marked, not dropped (audit 11 #5)]")
-
-    def users_post(path, body=None, timeout=15):
-        if path == "/api/scripts/get":
-            return {"data": {"s1": {"Info": {"Name": "MAA"}}, "s2": {"Info": {"Name": "MaaEnd"}},
-                             "s3": {"Info": {"Name": "OK-WW"}}}}
-        if path == "/api/scripts/user/get" and body["scriptId"] == "s2":
-            raise TimeoutError("timed out")
-        if path == "/api/scripts/user/get" and body["scriptId"] == "s3":
-            raise urllib.error.URLError("refused")
-        return {"data": {"u1": {"Info": {}, "Stage": {"Stage": "1-7"}, "Task": {}}}}
-
-    o = {}
-    with mock.patch.object(snapshot, "_post", users_post):
-        snapshot._mas(o)
-    check("the readable script is there", (o.get("MAA") or {}).get("关卡"), "1-7")
-    check("MaaEnd's section says its user could not be read", o.get("MaaEnd"), {"用户读不到": "TimeoutError: timed out"})
-    check("OK-WW's too, under its usual key", sorted(o.get("OK-WW(MAS侧)") or {}), ["用户读不到"])
-
-    print("\n[the phone page's relay state looks for the mutex the packaged main program holds]")
-    relay_dir = Path(__file__).resolve().parents[1]
-
-    def mutex(path):
-        m = re.search(r'^MUTEX = "([^"]+)"', path.read_text(encoding="utf-8"), re.M)
-        return m and m.group(1).replace("\\\\", "\\")
-
-    check("snapshot, app_main and the watchdog name the same mutex",
-          (snapshot._MAIN_LOCK_NAME, mutex(relay_dir / "app_main.py"),
-           mutex(relay_dir.parent / "packaging" / "watchdog" / "ark_watchdog.py")),
-          (snapshot._MAIN_LOCK_NAME,) * 3)
-
-
-def _verify_inbox_cos_doors(inbox, _lines, _real_sleep, _real_cos_client):
-    """Inbox 只读腾讯云 COS：命中即返回、不碰任何海外门；GitHub/jsDelivr 那几扇门和开关已整套删掉。"""
-    _cos_answer: list = []
-    _order: list = []
-
-    def _fake_cos_once(cos, timeout=20, errors=None):
-        _order.append("cos")
-        got = _cos_answer[0] if _cos_answer else None
-        if got is None and errors is not None:
-            errors.append("cos: timed out")
-        return got
-
-    inbox._log_inbox.addHandler(_lines)
-    _real_cos_once = inbox._fetch_cos_once
-    inbox._fetch_cos_once = _fake_cos_once
-    inbox._cos_client = lambda: _FakeInboxCos()
-    inbox.time.sleep = lambda s: None
-    print("\n[COS door: 只读腾讯云，命中即止；海外门和备用开关都没了]")
-    try:
-        _cos_answer[:], _order[:] = [{"version": 12, "commands": []}], []
-        _lines.clear()
-        check("COS 命中有效 JSON 立即返回，只问了一次 COS",
-              ((inbox._fetch("https://raw.githubusercontent.com/x/y/main/inbox/todo.json") or {}).get("version"), _order),
-              (12, ["cos"]))
-        _cos_answer[:], _order[:] = [], []
-        _lines.clear()
-        check("COS 失败：None，不去别处找", inbox._fetch(), None)
-        check("……每一轮问的都只是 COS", (set(_order), len(_order)), ({"cos"}, 3))
-        check("……WARNING 说出是 COS 没答应", any("cos: timed out" in m for m in _lines.warnings()), True)
-        check("海外门的代码都不在了",
-              [n for n in ("DEFAULT_URL", "GITHUB_FALLBACK_ENV", "_alternates", "_fetch_once", "_netloc")
-               if hasattr(inbox, n)], [])
-        inbox._cos_client = lambda: None
-        _order[:] = []
-        _lines.clear()
-        check("机器上没配 COS：None、一次都不问", (inbox._fetch(), _order), (None, []))
-        check("……并说一句没配", any("没配腾讯云存储" in m for m in _lines.warnings()), True)
-    finally:
-        inbox._fetch_cos_once = _real_cos_once
-        inbox._cos_client, inbox.time.sleep = _real_cos_client, _real_sleep
-        inbox._log_inbox.removeHandler(_lines)
-
-
-def _part_inbox_poll():
-    import json
-    import os
-
-    from ark_relay.core.statestore import StateStore
-    from ark_relay.features import phone as inbox
-
-    class FakeInbox(inbox.Inbox):
-        """不联网：把「取回来的那份 JSON」直接塞进来。"""
-
-        payload = None
-
-        def _fetch_or_none(self):
-            return self.payload
-
-    def box(payload):
-        b = FakeInbox(tmpdir())
-        b.payload = payload
-        return b
-
-    def poll(b, **payload):
-        b.payload = payload
-        return b.poll()
-
-    print("[版本号严格变大才执行]")
-    b = box({"version": 5, "name": "第一批", "commands": []})
-    ver, msgs = b.poll()
-    check("第一次收到就执行", ver, 5)
-    check("推送里带了名字", "第一批" in msgs[0], True)
-    for version, name, l_msgs, l_ver in ((5, "同一版", "同一个版本号不重放", "版本号没退回去"),
-                                         (4, "更旧的（CDN 发的旧副本）", "更旧的版本不执行", "版本号还是 5")):
-        ver, msgs = poll(b, version=version, name=name, commands=[])
-        check(l_msgs, msgs, [])
-        check(l_ver, ver, 5)
-    check("更新的版本才执行", poll(b, version=6, name="第二批", commands=[])[0], 6)
-
-    print("\n[取不到 ≠ 没有新东西：调用方要能分辨]")
-    b = box({"version": 9, "commands": []})
-    b.poll()
-    check("取到了", b.last_fetch_ok, True)
-    b.payload = None
-    ver, msgs = b.poll()
-    check("取不到时说取不到", b.last_fetch_ok, False)
-    check("取不到时不动版本号", ver, 9)
-    check("取不到时不推送", msgs, [])
-
-    print("\n[文件本身不成形要拒绝，而且不能记账]")
-    b = box({"version": "不是整数", "commands": []})
-    check("版本号不是整数 → 忽略", b.poll(), (0, []))
-    check("commands 不是数组 → 忽略", poll(b, version=3, commands="不是数组"), (0, []))
-    check("忽略之后版本号仍是 0（没记账）", b.applied_version, 0)
-
-    print("\n[应用中途炸了：要说清楚，而且必须记账，不许下次开机整批重放]")
-    b = box({"version": 11, "name": "会炸的一批", "commands": [{"action": "queue"}]})
-    b._apply = lambda cmds: (_ for _ in ()).throw(OSError("盘满了"))
-    ver, msgs = b.poll()
-    check("版本号照样记下", b.applied_version, 11)
-    check("说了是中途出错", any("应用中途出错" in m for m in msgs), True)
-    check("说了这批指令不会再执行一遍", any("不会再执行一遍" in m for m in msgs), True)
-
-    print("\n[记账落在 state.db 里，换一个实例也读得到]")
-    d = tmpdir()
-    b1 = FakeInbox(d)
-    poll(b1, version=21, commands=[])
-    check("另一个实例读到同一个版本号", FakeInbox(d).applied_version, 21)
-    check("存在 queues/inbox_version 里（另开只读实例从 state.db 读）",
-          StateStore(d, read_only=True).get("queues", "inbox_version"), "21")
-
-    print("\n[用户写的 note 要原样出现在推送正文里]")
-    _, msgs = box({"version": 31, "name": "改基质地点", "note": "换成清波寨，VFTheHub 刷不出来", "commands": []}).poll()
-    check("note 在正文里", "换成清波寨" in "\n".join(msgs), True)
-    check("名字在标题里", "改基质地点" in msgs[0], True)
-
-    print("\n[没有 automas 路径时，明说跳过而不是假装做了]")
-    _, msgs = box({"version": 41, "commands": [{"action": "queue", "name": "早班", "enabled": True},
-                                               {"action": "sanity_plan", "tab": "x"}]}).poll()
-    body = "\n".join(msgs)
-    check("队列那条说了跳过", "✗ 队列：找不到 AUTO-MAS 目录" in body, True)
-    check("理智方案那条说了跳过", "✗ 理智方案：找不到 AUTO-MAS 目录" in body, True)
-
-    print("\n[maaend_option is gone (audit 11 #8): refused, nothing written]")
-    d = tmpdir()
-    mfile = d / "automas" / "data" / "sid1" / "Default" / "ConfigFile" / "mxu-MaaEnd.json"
-    mfile.parent.mkdir(parents=True)
-    mfile.write_text(json.dumps({"instances": [{"tasks": [{"taskName": "T", "optionValues": {
-        "O": {"type": "switch", "value": False}}}]}]}), encoding="utf-8")
-    before = mfile.read_text(encoding="utf-8")
-    _, msgs = poll(FakeInbox(d / "state", automas_dir=d / "automas"), version=43, commands=[
-        {"action": "maaend_option", "task": "T", "option": "O", "value": "false"}])
-    check("refused by the whitelist", any(m.startswith("✗ maaend_option") for m in msgs), True)
-    check("the master copy is untouched", mfile.read_text(encoding="utf-8"), before)
-    check("the writer module is gone", (Path(inbox.__file__).parent / "maaend.py").exists(), False)
-
-    _calls = []
-
-    def _fake_fetch(url, *a, **k):
-        _calls.append(url)
-        return None if "todo.json" in url else {"version": 5, "commands": [], "name": "x"}
-    _real_fetch = inbox._fetch
-    inbox._fetch = _fake_fetch
-    try:
-        # The inbox reads only Tencent COS now (inbox._fetch): no overseas built-in address to
-        # fall back to, and the configured url is never rewritten behind the operator's back.
-        _old_url = "https://raw.githubusercontent.com/herclyon1/maa/main/inbox/todo.json"
-        _ib = inbox.Inbox(tmpdir(), _old_url)
-        check("取不到就是取不到，不换别的地址再试", (_ib._fetch_or_none(), len(_calls)), (None, 1))
-        check("配置的地址原样留着", _ib.url, _old_url)
-        check("没有海外内置地址可退", hasattr(inbox, "DEFAULT_URL"), False)
-    finally:
-        inbox._fetch = _real_fetch
-
-    _lines = _Logs(logging.DEBUG)
-    inbox._log_inbox.addHandler(_lines)
-    old_inbox_lvl = inbox._log_inbox.level
-    inbox._log_inbox.setLevel(logging.DEBUG)
-    _real_sleep = inbox.time.sleep
-    inbox.time.sleep = lambda s: None
-    _answers: list = []
-    _cos_calls: list = []
-
-    def _fake_cos_once(cos, timeout=20, errors=None):
-        _cos_calls.append(1)
-        got = _answers.pop(0) if _answers else None
-        if got == 404:
-            inbox._cos_probe_state.not_found = True
-            got = None
-        if got is None and errors is not None:
-            errors.append("cos: timed out")
-        return got
-
-    print("\n[a COS round missed, a later round got it: transient retry at INFO]")
-    _real_cos_once, _real_cos_client = inbox._fetch_cos_once, inbox._cos_client
-    inbox._fetch_cos_once = _fake_cos_once
-    inbox._cos_client = lambda: _FakeInboxCos()
-    try:
-        _answers[:] = [None, {"version": 7, "commands": []}]
-        _lines.clear()
-        check("round 1 missed, round 2 got it", (inbox._fetch() or {}).get("version"), 7)
-        check("no WARNING for transient retry; recorded at INFO", _lines.warnings(), [])
-        check("it says which round got it, plain first line",
-              [m.splitlines()[0] for m in _lines.infos("待办文件前")], ["待办文件前 1 轮没取到，第 2 轮取到了"])
-        _answers[:] = []
-        _lines.clear()
-        check("every round fails: None", inbox._fetch(), None)
-        check("a plain WARNING (pushed)", [("待办文件连不上腾讯云存储（试了 3 轮）" in m) for m in _lines.warnings()], [True])
-        _answers[:] = [{"version": 8, "commands": []}]
-        _lines.clear()
-        inbox._fetch()
-        check("first round got it: nothing said", _lines.warnings(), [])
-        _answers[:], _cos_calls[:] = [404], []
-        _lines.clear()
-        check("COS 404 (no inbox object): None after one ask, no 9-second retries, no WARNING",
-              (inbox._fetch(), len(_cos_calls), _lines.warnings()), (None, 1, []))
-    finally:
-        inbox._fetch_cos_once, inbox._cos_client = _real_cos_once, _real_cos_client
-        inbox.time.sleep = _real_sleep
-        inbox._log_inbox.removeHandler(_lines)
-        inbox._log_inbox.setLevel(old_inbox_lvl)
-
-    _verify_inbox_cos_doors(inbox, _lines, _real_sleep, _real_cos_client)
-
-    print("\n[COS not configured (no COS_* in the environment): no COS door]")
-    _saved = {k: os.environ.pop(k) for k in ("COS_SECRET_ID", "COS_SECRET_KEY", "COS_BUCKET", "COS_REGION")
-              if k in os.environ}
-    try:
-        check("no client", inbox._cos_client(), None)
-    finally:
-        os.environ.update(_saved)
-
-    print("\n[the COS door's own request: signed GET of relay/queue/config.json]")
-    from _fakes import _Resp2 as _R
-    _seen: list = []
-
-    def _urlopen_ok(req, timeout=None):
-        _seen.append((req.full_url, req.get_header("Authorization")))
-        return _R(json.dumps({"version": 2026100701, "commands": []}).encode())
-
-    def _urlopen_404(req, timeout=None):
-        raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
-
-    _real_urlopen = inbox.urllib.request.urlopen
-    try:
-        inbox.urllib.request.urlopen = _urlopen_ok
-        check("reads the version", (inbox._fetch_cos_once(_FakeInboxCos()) or {}).get("version"), 2026100701)
-        check("object key under relay/ (kept by the lifecycle rule)",
-              _seen[0][0], "https://bucket.cos.ap-shanghai.myqcloud.com/relay/queue/config.json")
-        check("signed for that key", _seen[0][1], "sig GET relay/queue/config.json")
-        inbox.urllib.request.urlopen = _urlopen_404
-        errs: list = []
-        _lines.clear()
-        inbox._log_inbox.addHandler(_lines)
-        check("no object yet: None", inbox._fetch_cos_once(_FakeInboxCos(), errors=errs), None)
-        check("noted for the all-doors warning", len(errs) == 1 and errs[0].startswith("cos:"), True)
-        check("one door failing logs nothing above debug", _lines.warnings(), [])
-    finally:
-        inbox.urllib.request.urlopen = _real_urlopen
-        inbox._log_inbox.removeHandler(_lines)
-
-    print("\n[the receipt of an order.sh batch: all through -> log only; any ✗ -> the group, with the ✗ lines]")
-
-    class _Stub(types.ModuleType):
-        def __getattr__(self, name):
-            if name.startswith("__"):
-                raise AttributeError(name)
-            return lambda *a, **k: None
-
-    for _name in ("win32serviceutil", "win32service", "win32event", "win32api", "win32con", "win32file",
-                  "servicemanager", "win32process", "pythoncom"):
-        sys.modules.setdefault(_name, _Stub(_name))
-    import boot_stages
-    from ark_relay.core import texts
-    from ark_relay.core.notify import route_of
-    from _fakes import Notes3
-
-    def collected(payload, lines):
-        """One collect('boot') over a batch whose commands answer `lines` (None: _apply raises)."""
-        b = box(payload)
-        if lines is None:
-            b._apply = lambda cmds: (_ for _ in ()).throw(OSError("盘满了"))
-        else:
-            b._apply = lambda cmds: list(lines)
-        n = Notes3()
-        boot_stages._make_collect(b, types.SimpleNamespace(scripts_running=lambda: False), n,
-                                  logging.getLogger("ark.test_phone"), [False])("boot")
-        check("one send", len(n.sent), 1)
-        return n.sent[0] if n.sent else ("", "", False)
-
-    DEBUG_OK = ("✅ 🔧 调试模式已开启，至 10-12 21:10（下次预定开机 10-12 21:20 前 10 分钟）：不关机。"
-                "注意：要让机器什么都不刷，还需停用相应队列。")
-    title, body, alert = collected({"version": 2026101201, "name": "调试模式", "note": "从电脑发来的指令：调试模式",
-                                    "commands": [{"action": "debug_mode"}]}, [DEBUG_OK])
-    check("all through: the title is the receipt", title, "⚙️ 配置已更新：调试模式")
-    check("all through: log only, not his Server酱", route_of(title, alert=alert), "log")
-    title, body, alert = collected({"version": 2026101202, "name": "空（安全状态）", "commands": []}, [])
-    check("an empty batch: log only", route_of(title, alert=alert), "log")
-    FAILED = "✗ set_stage: 「YW-4」MAA 走不到，修改失败"
-    title, body, alert = collected({"version": 2026101203, "name": "改关卡", "commands": [{}, {}]}, [DEBUG_OK, FAILED])
-    check("a ✗ line: the phone's failure title, with the batch name", title, f"{texts.CONFIG_FAILED}：改关卡")
-    check("a ✗ line: the group", route_of(title, alert=alert), "group")
-    check("the push carries the failed line", FAILED in body, True)
-    title, body, alert = collected({"version": 2026101204, "name": "会炸的一批", "commands": [{}]}, None)
-    check("broken mid-batch: the group", route_of(title, alert=alert), "group")
-    check("broken mid-batch: says so", "应用中途出错" in body, True)
-    check("the receipt title is log only without alert ...", route_of("⚙️ 配置已更新：x"), "log")
-    check("... and alert=True still reaches the group (notify.route_of: a log-only prefix never swallows an alarm)",
-          route_of("⚙️ 配置已更新：x", alert=True), "group")
-
-
-def _part_monthcard_concurrency_and_io():
-    """monthcard.json: locked RMW, transient lock retries, persistent OSError never wipes entries."""
-    import json
-    import threading
-    from datetime import date
-    from unittest import mock
-
-    from ark_relay.core import statestore, texts
-    from ark_relay.features import phone
-
-    D = date(2026, 9, 26)
-    GAMES = ["明日方舟", "终末地", "鸣潮"]
-    sd = tmpdir()
-    for game, left in zip(GAMES, (3, 4, 2), strict=True):
-        check(f"初始登记 {game}", phone.apply(sd, {"game": game, "left": left}, today=D)[0], True)
-    before_bytes = (sd / phone.FILE).read_bytes()
-
-    print("[瞬时 PermissionError：重试后读到原文件，三家月卡一个不少]")
-    real_read_bytes = Path.read_bytes
-    attempts = {"n": 0}
-
-    def flaky_read(self):
-        if self.name == phone.FILE and attempts["n"] < 2:
-            attempts["n"] += 1
-            raise PermissionError(13, "locked")
-        return real_read_bytes(self)
-
-    with mock.patch.object(statestore, "LOCK_WAITS", (0.001, 0.001, 0.001)), \
-            mock.patch.object(Path, "read_bytes", flaky_read):
-        ok, msg = phone.apply(sd, {"game": "鸣潮", "left": 5}, today=D)
-    check("重试后登记成功", (ok, attempts["n"]), (True, 2))
-    st = phone.status(sd, today=D)
-    check("三家月卡都在", sorted(st), sorted(GAMES))
-    check("鸣潮已更新", st["鸣潮"]["还剩"], 5)
-
-    print("\n[持续 OSError：不写 .bad、不清空原文件，apply 失败、mark_sent 放弃写回]")
-    saved_bytes = (sd / phone.FILE).read_bytes()
-
-    def locked_read(self):
-        if self.name == phone.FILE:
-            raise PermissionError(13, "still locked")
-        return real_read_bytes(self)
-
-    with mock.patch.object(statestore, "LOCK_WAITS", (0.001,)), \
-            mock.patch.object(Path, "read_bytes", locked_read):
-        ok_a, msg_a = phone.apply(sd, {"game": "鸣潮", "left": 10}, today=D)
-        phone.mark_sent(sd, today=D)
-        st_ro = phone.status(sd, today=D)
-        dn_ro = phone.due_notice(sd, today=D)
-    check("apply 明确失败且文案通白话", (ok_a, texts.plain(msg_a)), (False, []))
-    check("读接口不抛", (st_ro, dn_ro), ({}, None))
-    check("没有生成 .bad", (sd / (phone.FILE + ".bad")).exists(), False)
-    check("原文件一字节没动（三家月卡未清空）", (sd / phone.FILE).read_bytes(), saved_bytes)
-    check("恢复可读后三家都在", sorted(phone.status(sd, today=D)), sorted(GAMES))
-
-    print("\n[坏 JSON 仍照旧另存 .bad 并恢复]")
-    bad_dir = tmpdir()
-    (bad_dir / phone.FILE).write_bytes(before_bytes[:5])
-    check("坏 JSON 读成空", phone.status(bad_dir, today=D), {})
-    check("生成 .bad 备份", (bad_dir / (phone.FILE + ".bad")).read_bytes(), before_bytes[:5])
-
-    print("\n[并发 apply / due_notice / mark_sent：三家月卡和已提醒标记不互相覆盖]")
-    cd = tmpdir()
-    for game, left in zip(GAMES, (2, 3, 4), strict=True):
-        phone.apply(cd, {"game": game, "left": left}, today=D)
-    errs: list[Exception] = []
-    barrier = threading.Barrier(4)
-
-    def worker(fn):
-        try:
-            barrier.wait(5)
-            for i in range(15):
-                fn(i)
-        except Exception as exc:  # noqa: BLE001
-            errs.append(exc)
-
-    jobs = [lambda i, g=g, base=base: phone.apply(cd, {"game": g, "left": base + (i % 3)}, today=D)
-            for g, base in zip(GAMES, (2, 3, 4), strict=True)]
-    jobs.append(lambda i: (phone.due_notice(cd, today=D), phone.mark_sent(cd, today=D)))
-    threads = [threading.Thread(target=worker, args=(job,)) for job in jobs]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(10)
-    check("并发无异常", errs, [])
-    final_raw = json.loads((cd / phone.FILE).read_text(encoding="utf-8"))
-    check("三家月卡和 _notified 全部保住",
-          (sorted(g for g in final_raw if g in phone.DAYS), final_raw.get("_notified")), (sorted(GAMES), D.isoformat()))
-
-    print("\n[CmdQueue 持续 OSError：add 抛错而不清空排队文件]")
-    q = phone.CmdQueue(tmpdir())
-    q.add({"action": "set_config", "value": "1-7", "_meta": {"ntfy_id": "keep-1"}})
-    q_before = q.path.read_bytes()
-    real_read_text = Path.read_text
-
-    def locked_q_read(self, *a, **k):
-        if self.name == phone.CMD_QUEUE_FILE:
-            raise PermissionError(13, "queue locked")
-        return real_read_text(self, *a, **k)
-
-    with mock.patch.object(statestore, "LOCK_WAITS", (0.001,)), \
-            mock.patch.object(Path, "read_text", locked_q_read):
-        check("持续锁死时 add 拒绝写回",
-              _raises(lambda: q.add({"action": "set_config", "value": "TO-5", "_meta": {"ntfy_id": "new-2"}})), True)
-    check("原排队文件未被清空", q.path.read_bytes(), q_before)
-
-
-def _part_state_pusher_concurrency():
-    """StatePusher, Mailbox.publish, send_state and publish_state stay serialized across threads."""
-    import threading
-    import time
-
-    _stub_win32(*_SVC, *_COM)
-    import boot_stages
-    from ark_relay.features import phone
-
-    print("[StatePusher 并发 __call__ 串行执行 _publish，且不阻塞 answered / 停止前]")
-    active = {"n": 0, "max": 0}
-    seen_whys: list[str] = []
-    started_first = threading.Event()
-    release_first = threading.Event()
-
-    def slow_publish(why: str) -> bool:
-        active["n"] += 1
-        active["max"] = max(active["max"], active["n"])
-        try:
-            seen_whys.append(why)
-            if why == "first":
-                started_first.set()
-                release_first.wait(5)
-            else:
-                time.sleep(0.02)
-            return True
-        finally:
-            active["n"] -= 1
-
-    pusher = phone.StatePusher(slow_publish)
-    t1 = threading.Thread(target=pusher, args=("first",))
-    t2 = threading.Thread(target=pusher, args=("second",))
-    t1.start()
-    check("first 已进入 _publish", started_first.wait(5), True)
-    t2.start()
-    time.sleep(0.05)
-    check("answered 在 _publish 期间不死锁", pusher.answered(time.time()), False)
-    check("second 在锁外等待，并发数为 1", active["max"], 1)
-    release_first.set()
-    t1.join(5)
-    t2.join(5)
-    check("两条都发完且从未重叠", (active["max"], seen_whys), (1, ["first", "second"]))
-
-    print("\n[send_state + Mailbox.publish 并发：不串写 last_error / last_route]")
-    sd = tmpdir()
-    mb = phone.Mailbox("topic-lock", PIN, sd)
-    mb.RETRY_AFTER = 0
-    post_entered = threading.Event()
-    post_release = threading.Event()
-    post_count = {"n": 0}
-
-    def fake_post(data: bytes, kind: str) -> bool:
-        post_count["n"] += 1
-        if post_count["n"] == 1:
-            mb.last_error = "第一路超时（试了 2 次）"
-            post_entered.set()
-            post_release.wait(5)
-            return False
-        mb.last_error = ""
-        return True
-
-    mb._post = fake_post
-    cfg = types.SimpleNamespace(state_dir=sd, automas_dir=str(tmpdir()), maaend_dir=str(tmpdir()), okww_dir=str(tmpdir()))
-    res_a: list = []
-    res_b: list = []
-    saved_payload = phone.state_payload
-    phone.state_payload = lambda c, d: {"at": 1}
-    try:
-        ta = threading.Thread(target=lambda: res_a.append(phone.send_state(mb, cfg, "第一路")))
-        tb = threading.Thread(target=lambda: res_b.append(phone.send_state(mb, cfg, "第二路")))
-        ta.start()
-        check("第一路已进入 publish", post_entered.wait(5), True)
-        tb.start()
-        time.sleep(0.05)
-        post_release.set()
-        ta.join(5)
-        tb.join(5)
-    finally:
-        phone.state_payload = saved_payload
-    check("第一路拿到自己的真实失败原因，没被第二路清成空", (res_a[0][0], res_a[0][2]), (False, "第一路超时（试了 2 次）"))
-    check("第二路成功", res_b[0][0], True)
-
-    print("\n[_start_phone_channel 并发 publish_state：tally 计数与 #39 始终一致]")
-    boxes: list = []
-
-    class SlowBox:
-        def __init__(self, topic, pin, state_dir, cos=None):
-            boxes.append(self)
-            self.topic, self.cos, self.enabled = topic, cos, True
-            self.quota = phone.Quota(state_dir)
-            self.last_error, self.last_route = "", ""
-            self._n = 0
-
-        def publish(self, body):
-            self._n += 1
-            if self._n == 2:
-                time.sleep(0.03)
-                self.last_route = ""
-                self.last_error = "ntfy 回 502（试了 2 次）"
-                return False
-            time.sleep(0.02)
-            self.last_error = ""
-            self.last_route = "腾讯云"
-            return True
-
-        def report(self):
-            return {"connected": True, "down_since": None, "drops": [], "backlog_missed": False,
-                    "backlog_why": "", "backlog_late": None}
-
-        def fetch(self):
-            return []
-
-        def listen(self, on_cmd, stop, **kw):
-            return None
-
-    class QuietHb(FakeHb):
-        def cos_report(self):
-            return {"cos": False}
-
-    saved = (phone.Mailbox, phone.Heartbeat, phone.state_payload, boot_stages.ensure_automas)
-    phone.Mailbox, phone.Heartbeat = SlowBox, QuietHb
-    phone.state_payload = lambda c, d: {"at": 1}
-    boot_stages.ensure_automas = lambda *a, **k: True
-    lg = logging.getLogger("ark.test_phone")
-    prev_prop = lg.propagate
-    null_h = logging.NullHandler()
-    lg.addHandler(null_h)
-    lg.propagate = False
-    try:
-        cfg2 = types.SimpleNamespace(phone_topic="t-conc", phone_pin=PIN, state_dir=tmpdir(),
-                                     cos_secret_id="", cos_secret_key="", cos_bucket="", cos_region="")
-        push = phone._start_phone_channel(types.SimpleNamespace(stop_event=None), cfg2,
-                                          types.SimpleNamespace(scripts_running=lambda: False),
-                                          types.SimpleNamespace(send=lambda *a, **k: []), lg)  # 开机 = 1st (ok)
-        # 3 concurrent publishes (2nd fails, 3rd/4th succeed), then 关机前 (5th ok)
-        workers = [threading.Thread(target=push, args=(f"并发{i}",)) for i in range(3)]
-        for t in workers:
-            t.start()
-        for t in workers:
-            t.join(5)
-        push("关机前")
-        check("开机 1 次 + 并发 3 次 + 关机前 1 次：5 次上报一次不丢", sum(b._n for b in boxes), 5)
-    finally:
-        lg.propagate = prev_prop
-        lg.removeHandler(null_h)
-        phone.Mailbox, phone.Heartbeat, phone.state_payload, boot_stages.ensure_automas = saved
-
-
+    return {"action": action, "confirmed": True, **kw,
+            "_meta": {"sent": now if sent is None else sent, "ntfy_time": now, "ntfy_id": mid, "via": "live"}}
 def _proc(pid, name):
     from ark_relay.core import winproc
     return winproc.ProcInfo(pid=pid, name=name, exe="", cmdline=(), create_time=1.0)
 
 
-def _part_stage_paths_v57_and_estop_kill():
-    """commands._STAGE_PATHS covers AUTO-MAS v5.7+ Stage.*; redbutton._estop_kill bounds taskkill."""
-    import os
-    from unittest import mock
+@contextlib.contextmanager
+def _patched(*patches):
+    with contextlib.ExitStack() as stack:
+        for mod, name, value in patches: stack.enter_context(mock.patch.object(mod, name, value))
+        yield
 
-    from ark_relay.core import config as _config
-    from ark_relay.core import winproc
-    from ark_relay.features import commands, okww_overlay, preupdate, redbutton
 
-    print("[commands._STAGE_PATHS 包含 v5.7+ 的 Stage.Stage / Stage.Stage_1..3]")
-    STAGE_V57 = ("Stage.Stage", "Stage.Stage_1", "Stage.Stage_2", "Stage.Stage_3")
-    for p in ("Info.Stage", "Info.Stage_1", "Info.Stage_2", "Info.Stage_3", *STAGE_V57):
-        check(f"{p} 在 _STAGE_PATHS 里", p in commands._STAGE_PATHS, True)
+def _task_create_in_problems(body) -> list:
+    if not isinstance(body, dict): return ["not an object"]
+    out = ([] if set(body) == {"mode", "tasks"} else [f"keys {sorted(body)}"]) + (
+        [] if body.get("mode") in ("AutoProxy", "ScriptConfig", "ScriptView") else [f"mode {body.get('mode')!r}"])
+    def nodes(where, given):
+        if not isinstance(given, dict) or [str(k) for k in given] != [str(i) for i in range(len(given))]:
+            return [f"{where}: indices {given!r}"]
+        got = []
+        for k, n in given.items():
+            if not isinstance(n, dict) or not isinstance(n.get("uid"), str): got.append(f"{where}[{k}]: no uid"); continue
+            if set(n) - {"uid", "params", "children"}: got.append(f"{where}[{k}]: keys {sorted(n)}")
+            if not isinstance(n.get("params", {}), dict): got.append(f"{where}[{k}]: params")
+            got += nodes(f"{where}[{k}].children", n.get("children", {}))
+        return got
+    tasks = body.get("tasks")
+    return out + (["tasks must hold exactly one node"] if not isinstance(tasks, dict) or len(tasks) != 1 else nodes("tasks", tasks))
 
-    api_calls: list = []
-    orig_refusal = commands._stage_refusal
-    orig_api = commands._user_item_via_api
-    orig_automas = os.environ.get("ARK_AUTOMAS_DIR")
-    os.environ["ARK_AUTOMAS_DIR"] = str(tmpdir())
-    commands._stage_refusal = lambda s: (f"「{s}」MAA 走不到，修改失败" if s == "YW-4" else "")
-    commands._user_item_via_api = lambda s, p, v: (api_calls.append((s, p, v)), ("", "1-7", v))[1]
 
-    def set_config(script, path, value):
-        api_calls.clear()
-        return commands._set_config({"script": script, "path": path, "value": value})
+def _part_pack_and_payload():
+    """pack/unpack, gzip, state_payload shape, and silent-failure error markers/dedup."""
+    from ark_relay.core import plan
+    from ark_relay.features import echofarm, modes, phone, snapshot, weeklyboss
 
+    raw = phone.pack(PIN, {"action": "skip_shutdown"}); msg = phone.unpack(PIN, raw)
+    def stamped(age): return json.dumps({**json.loads(raw), "ts": int(time.time()) - age}, ensure_ascii=False)
+    bad_unpacks = [phone.unpack(p, t) for p, t in (("1234", raw), (PIN, '{"kind":"cmd","body":{}}'), (PIN, "hello"),
+                                                   (PIN, "[1,2,3]"), (PIN, stamped(phone.MAX_AGE + 60)),
+                                                   (PIN, json.dumps({**json.loads(raw), "ts": "刚刚"})))]
+    BODY = {"options": {f"键{i}": ["候选甲", "候选乙", "候选丙"] for i in range(60)}, "plan": "明日安排" * 30, "at": 1}
+    pb, gb = phone.pack(PIN, BODY, "state").encode(), phone.pack(PIN, BODY, "state", gz=True).encode()
+    bad_gz = json.dumps({"v": 1, "kind": "state", "pin": PIN, "ts": int(time.time()), "gz": "非base64"})
+    sm = json.loads(phone.pack(PIN, {"at": 1}, "state").encode())
+    check("pack/unpack与gzip",
+          ((msg and msg["body"], msg and msg["kind"]), bad_unpacks, bool(phone.unpack(PIN, stamped(11 * 3600))),
+           (phone.unpack(PIN, phone.pack(PIN, {"stage": "1-7"}, kind="state")) or {}).get("kind"),
+           phone.unpack(PIN, pb.decode())["body"] == BODY, phone.unpack(PIN, gb.decode())["body"] == BODY,
+           len(gb) * 2 < len(pb), phone.unpack(PIN, bad_gz), phone.unpack("0000", gb.decode()), "body" in sm and "gz" not in sm),
+          (({"action": "skip_shutdown"}, "cmd"), [None] * 6, True, "state", True, True, True, None, None, True))
+
+    FULL = {"MAA": {"关卡": "1-7", "理智药": 9}, "MaaEnd": {"Stage": "藏剑谷", "MedicineNumb": 2}, "OK-WW": {"WhichToFarm": "残象聚落"},
+            "ark-relay": "跑着", "程序": {"MAA.exe": True, "Endfield.exe": False, "MaaEnd.exe": True}, "OK-WW配置": {"大": "不发"}}
+    FULL_RT, EMPTY_RT = (snapshot, "read_runtime", lambda: dict(FULL)), (snapshot, "read_runtime", lambda: {})
+    NO_PLAN, NO_MAINT = (plan, "next_plan", lambda d: ""), (plan, "maintenance_lines", lambda day: [])
+    STATE, AUTOMAS = tmpdir(), tmpdir(); models = AUTOMAS / "app" / "models" / "config"; models.mkdir(parents=True)
+    (models / "user_config.py").write_text(
+        'class MaaUserConfig(DomainEntry):\n    class InfoFields(ConfigGroup):\n        RunTimesLimit: int = Field(default=3, description="失败重试上限")\n'
+        '    Info: InfoFields = Field(default_factory=InfoFields)\n    class StageFields(ConfigGroup):\n'
+        '        Stage: str = Field(default_factory=lambda: "AT-4", description="刷取关卡")\n        StageMode: Literal["Fixed", "Auto"] = Field(default_factory=lambda: "Fixed", description="选关模式")\n'
+        '    Stage: StageFields = Field(default_factory=StageFields)\nclass OkwwUserConfig(DomainEntry):\n'
+        '    class TaskFields(ConfigGroup):\n        WhichToFarm: Literal["残象聚落", "无音区"] = Field(default="", description="刷什么")\n'
+        '    Task: TaskFields = Field(default_factory=TaskFields)\n', encoding="utf-8")
+    write_mas_yaml(AUTOMAS,
+        scripts=[mas_script("s1", "MaaConfig", {"Info": {"Name": "MAA"}}, users=[("u1", {"Info": {"Name": "arknights"},
+                  "Stage": {"Stage": "AT-4", "MedicineNumb": 0, "StageMode": "Fixed", "SeriesNumb": "6"},
+                  "Task": {"Annihilation": "Close", "IfFight": True, "IfActivityFirst": False, "ActivityStageIndex": 2}})]),
+                 mas_script("s2", "MaaEndConfig", {"Info": {"Name": "MaaEnd"}}, users=None),
+                 mas_script("s3", "OkwwConfig", {"Info": {"Name": "OK-WW"}}, users=None)],
+        queues=[mas_queue(f"q{i}", {"Name": nm, "TimeEnabled": True, "StartUpEnabled": False}, times=[("t0", {"Enabled": True, "Time": at})],
+                          items=[(f"i{n}", {"ScriptId": sid}) for n, sid in enumerate(sids)])
+                for i, (nm, (at, sids)) in enumerate({"早班": ("09:00", ["s1", "s2", "s3"]), "晚班": ("21:30", ["s1"])}.items())])
+    cfg = types.SimpleNamespace(automas_dir=str(AUTOMAS), maaend_dir=str(tmpdir()), okww_dir=str(tmpdir()))
+    with _patched(FULL_RT, (plan, "next_plan", lambda d: "明天：早班 MAA/MaaEnd/OK-WW")): out = phone.state_payload(cfg, STATE)
+    with _patched(EMPTY_RT, NO_MAINT): both = phone.state_payload(cfg, STATE)
+    labels = out["options"]["_labels"]
+    check("state_payload完整形状",
+          (all(k in out for k in ("at", "config", "run", "queues", "relay", "options", "master", "plan")),
+           isinstance(out["at"], int) and abs(out["at"] - time.time()) < 5, sorted(out["config"]), out["config"]["MAA"],
+           [k for k in ("关卡链", "连战", "关卡模式") if k in out["config"]["MAA"]], [k for k in out if k in ("OK-WW配置", "程序")],
+           out["run"]["服务"], sorted(out["run"]["在跑的"]), [(q["名"], q["定时"], q["脚本"]) for q in out["queues"]],
+           "09:00" in both["plan"] and "21:30" in both["plan"] and [q["名"] for q in both["queues"]] == ["早班", "晚班"],
+           (labels.get("MAA|Stage.Stage"), labels.get("OK-WW|Task.WhichToFarm"), "MAA|Info.RunTimesLimit" in labels),
+           out["plan"].startswith("明天："), all(g in out["master"] for g in ("MAA", "MaaEnd", "OK-WW")),
+           all(k in out["relay"] for k in ("调试模式", "下次别关机", "周本", "周常")), sorted(out["relay"]["周常"]),
+           isinstance(out["relay"]["下次别关机"], bool)),
+          (True, True, ["MAA"], {"关卡": "AT-4", "理智药": 0, "剿灭": "Close", "作战开关": True, "活动关优先": False, "活动关序号": 2},
+           [], [], "跑着", ["MAA.exe", "MaaEnd.exe"], [("早班", True, ["MAA", "MaaEnd", "OK-WW"]), ("晚班", True, ["MAA"])],
+           True, ("刷取关卡", "刷什么", False), True, True, True, sorted(["剿灭", "周常乐园", "周本"]), True))
+
+    def relay(k): return phone.state_payload(cfg, STATE)["relay"][k]
+    with _patched(FULL_RT, NO_PLAN):
+        BY_T = {"name": "千傀重楼", "until": "2026-11-20 08:15", "started": "2026-11-20 03:30"}
+        SHOWN = {"名字": "千傀重楼", "到": "2026-11-20 08:15", "从": "2026-11-20 03:30"}
+        modes._store(STATE).set("modes", "debug_until", "2000-01-01 00:00"); d_exp = relay("调试模式")
+        echofarm._store(STATE).set("queues", "echo_farm", BY_T); r_t = relay("刷声骸")
+        echofarm._store(STATE).set("queues", "echo_farm", {**BY_T, "target_stat": "治疗效果加成", "target_set": "茜染怀想之花", "target_count": 30, "已出": 4, "总捡": 61, "未读出": 2, "参考剩余分钟": 412})
+        r_s = relay("刷声骸"); echofarm._store(STATE).pop("queues", "echo_farm")
+        modes._store(STATE).set("modes", "debug_until", "2999-01-01 00:00"); d_act = relay("调试模式")
+    modes._store(STATE).pop("modes", "debug_until")
+    check("调试与刷声骸", (d_exp, d_act, r_t, r_s),
+          ("", "2999-01-01 00:00", SHOWN, {**SHOWN, "目标词条": "治疗效果加成", "目标套装": "茜染怀想之花", "目标数": 30, "已出": 4, "总捡": 61, "未读出": 2, "参考剩余分钟": 412}))
+
+    with _patched((snapshot, "read_runtime", lambda: (_ for _ in ()).throw(ConnectionError("没开"))),
+                  (plan, "next_plan", lambda d: (_ for _ in ()).throw(OSError("读不了")))): broken = phone.state_payload(cfg, STATE)
+    nofile = types.SimpleNamespace(automas_dir=str(tmpdir()), maaend_dir=cfg.maaend_dir, okww_dir=cfg.okww_dir)
+    with _patched(EMPTY_RT): blind = phone.state_payload(nofile, STATE)
+    phone._last_error.pop("relay", None)
+    with _patched((plan, "queue_rows", lambda d: (_ for _ in ()).throw(OSError("ScriptConfig 读不了"))),
+                  (weeklyboss.WeeklyBossGate, "settings", lambda self: (_ for _ in ()).throw(ValueError("坏了"))), NO_MAINT):
+        marked = phone.state_payload(cfg, STATE)
+    check("故障降级与A3标记",
+          ((broken["config"]["MAA"]["关卡"], [q["名"] for q in broken["queues"]], broken["plan"],
+            all(k in broken for k in ("at", "config", "relay", "options", "master", "plan")), "下次别关机" in broken["relay"]),
+           (list(blind["config"]), blind["config"]["_错误"].startswith("FileNotFoundError:"), blind["queues"]),
+           marked["queues"], marked["relay"]),
+          (("AT-4", ["早班", "晚班"], "", True, True), (["_错误"], True, []),
+           [{"_错误": "OSError: ScriptConfig 读不了"}], {"_错误": "ValueError: 坏了"}))
+
+    grab = _Logs(logging.DEBUG); phone.log.addHandler(grab)
+    def said(w): n = sum(w in m for m in grab.warnings()); grab.clear(); return n
+    def pl_empty():
+        with _patched(EMPTY_RT, NO_MAINT): return phone.state_payload(cfg, STATE)
+    getattr(phone, "_last_error", {}).clear()
+    with mock.patch.object(modes, "debug_active", side_effect=RuntimeError("state broke")):
+        st1 = pl_empty(); w1 = said("中继那一段"); pl_empty(); w2 = said("中继那一段")
+    st_ok = pl_empty(); w_ok = said("中继那一段")
+    with mock.patch.object(modes, "debug_active", side_effect=RuntimeError("state broke")): pl_empty(); w3 = said("中继那一段")
+    getattr(phone, "_last_error", {}).clear()
+    with mock.patch.object(plan, "next_plan", side_effect=ValueError("bad queue")):
+        p1 = pl_empty().get("plan"); pw1 = said("明日安排"); pl_empty(); pw2 = said("明日安排")
+    with mock.patch.object(plan, "next_plan", return_value="📅 明日安排"): p_ok = pl_empty().get("plan"); pw_ok = said("明日安排")
+    with mock.patch.object(plan, "next_plan", side_effect=ValueError("bad queue")): pl_empty(); pw3 = said("明日安排")
+    phone.log.removeHandler(grab)
+    check("silent-audit去重复报",
+          ((st1.get("relay"), w1, w2, "调试模式" in st_ok["relay"], w_ok, w3), (p1, pw1, pw2, p_ok, pw_ok, pw3)),
+          (({"_错误": "RuntimeError: state broke"}, 1, 0, True, 0, 1), ("", 1, 0, "📅 明日安排", 0, 1)))
+
+
+def _part_mailbox_cos_and_quota():  # noqa: C901
+    """Mailbox publish/pieces/COS/fetch/stale/listen/close, Quota, StatePusher, blind gaps, day sim."""
+    from ark_relay.core import notify as netretry, plan
+    from ark_relay.core.statestore import StateStore
+    from ark_relay.features import phone, snapshot
+    from ark_relay.features.evidence import Cos
+
+    mb, off, net = phone.Mailbox(TOPIC, PIN, tmpdir()), phone.Mailbox("", "", tmpdir()), _Net()
+    n_sm = _Net(_Resp(b"ok")); ok_sm = _with_net(n_sm, lambda: mb.publish({"at": 1, "x": "y"}))
+    u, _, b, h = n_sm.sent[0]
+    big = {"at": 1, "options": {"_labels": {f"MAA|Info.键{i}": f"中文标注{i}" for i in range(150)}}, "plan": "明天早班" * 40}
+    n_bg = _Net(_Resp(b"ok")); ok_bg = _with_net(n_bg, lambda: mb.publish(big))
+    random.seed(826); noise = "".join(random.choice("0123456789abcdef") for _ in range(20000))
+    payload = {"at": 1, "plan": noise[:5000], "options": {"x": noise[5000:15000]}, "config": {"MAA": {"关卡": "AT-4"}}}
+    n_pc = _Net(*[_Resp(b"ok")] * 10); _with_net(n_pc, lambda: mb.publish(payload))
+    wires = [s[2] for s in n_pc.sent]; parts = [json.loads(w.decode()) for w in wires]
+    blob = "".join(p["gzp"] for p in sorted(parts, key=lambda x: x["i"]))
+    short = parts[:-1]; blob2 = "".join(p["gzp"] for p in sorted(short, key=lambda x: x["i"]))
+    mb.RETRY_AFTER = 0; retries = []
+    for ans in ([urllib.error.URLError("断")], [TimeoutError("超"), urllib.error.URLError("断")], [_Resp(b"", status=500)]):
+        nr = _Net(*ans); retries.append((_with_net(nr, lambda: mb.publish({"at": 1})), len(nr.sent)))
+    check("publish/压缩/切片/重试",
+          ((mb.enabled, phone.Mailbox("", PIN, tmpdir()).enabled, phone.Mailbox("t", "", tmpdir()).enabled, _with_net(net, lambda: off.publish({"at": 1})), net.sent),
+           (ok_sm, u, h.get("title"), "body" in json.loads(b.decode()), phone.unpack(PIN, b.decode())["body"]),
+           (len(phone.pack(PIN, big, "state").encode()) > phone.Mailbox.INLINE_MAX, ok_bg, "gz" in json.loads(n_bg.sent[0][2].decode()), phone.unpack(PIN, n_bg.sent[0][2].decode())["body"] == big),
+           (len(wires) > 1, max(len(w) for w in wires) <= phone.Mailbox.INLINE_MAX, len({p["sid"] for p in parts}), [p["i"] for p in parts],
+            {p["n"] for p in parts}, {p["pin"] for p in parts}, json.loads(gzip.decompress(base64.b64decode(blob)).decode()) == payload,
+            _raises(lambda: gzip.decompress(base64.b64decode(blob2 + "=" * (-len(blob2) % 4)))), short[0]["n"] > len(short)), retries),
+          ((True, False, False, False, []), (True, f"{phone.NTFY}/{TOPIC}", "state", True, {"at": 1, "x": "y"}), (True, True, True, True),
+           (True, True, 1, list(range(len(parts))), {len(parts)}, {PIN}, True, True, True), [(True, 2), (False, 2), (False, 1)]))
+
+    # COS state
+    COS, key = Cos("AKIDtest", "secret", "ark-evidence-1", "ap-shanghai"), phone.state_key(TOPIC)
+    random.seed(7); BIG = {"at": 1790000000, "options": {f"k{i}": "".join(random.choice("abcdefghijk甲乙丙丁") for _ in range(40)) for i in range(400)}}
+    def pub(box, body, *ans, **kw): n = _Net(*ans); return _with_net(n, lambda: box.publish(body, **kw)), n
+    def no_ts(raw): d = json.loads(raw); d.pop("ts", None); return d
+    cmb = phone.Mailbox(TOPIC, PIN, tmpdir(), cos=COS); t0 = int(time.time()); ok_c, nc = pub(cmb, BIG)
+    url, _, put_b, put_h = nc.sent[0]; _, _, note, note_h = nc.sent[1]; np = note.decode("ascii").split(" "); back = phone.unpack(PIN, put_b.decode())
+    ok_cs, ncs = pub(phone.Mailbox(TOPIC, PIN, tmpdir(), cos=COS), {"at": 1})
+    sv_ns, netretry._sleep = netretry._sleep, (lambda s: None); cos_fb = []
     try:
-        for p in STAGE_V57:
-            ok, msg = set_config("MAA", p, "YW-4")
-            check(f"{p} 写不可达关卡被闸门拦下", (ok, "MAA 走不到" in msg, api_calls), (False, True, []))
-        for label, script, path, value in (("Stage.Stage 写可达关卡放行", "MAA", "Stage.Stage", "1-7"),
-                                           ("Stage.Stage_1 写 '-' 放行", "MAA", "Stage.Stage_1", "-"),
-                                           ("Stage.Stage 写 '*' 放行", "MAA", "Stage.Stage", "*"),
-                                           ("非 MAA 脚本不拦", "MaaEnd", "Stage.Stage", "YW-4")):
-            check(label, (set_config(script, path, value)[0], api_calls), (True, [(script, path, value)]))
+        for errs, puts in (([urllib.error.HTTPError(f"https://{COS.host}/{key}", 403, "F", {}, io.BytesIO(b""))], 1),
+                           ([urllib.error.URLError("断")] * netretry.ATTEMPTS, netretry.ATTEMPTS), ([_Resp(status=302)], 1)):
+            ok_x, nx = pub(phone.Mailbox(TOPIC, PIN, tmpdir(), cos=COS), BIG, *errs); ps = [b2 for _, b2 in nx.posts()]
+            cos_fb.append((ok_x, nx.methods().count("PUT") == puts, len(ps) > 1 and all("gzp" in json.loads(p) for p in ps)))
+    finally: netretry._sleep = sv_ns
+    c_cfg = phone.state_cos(types.SimpleNamespace(cos_secret_id="a", cos_secret_key="b", cos_bucket="ark-evidence-1", cos_region="ap-shanghai"))
+    check("COS大状态/小状态/退回切片",
+          ((key, phone.state_key("  TOPIC-ABC \n"), TOPIC in key,
+            phone.state_cos(types.SimpleNamespace(cos_secret_id="", cos_secret_key="", cos_bucket="", cos_region="")), (c_cfg.host, c_cfg.prefix)),
+           (ok_c, [(m, u2.split("/")[2]) for u2, m, _, _ in nc.sent], url, put_h.get("x-cos-acl"), put_h.get("cache-control"),
+            put_h.get("authorization", "").startswith("q-sign-algorithm=sha1&q-ak=AKIDtest"), (back or {}).get("kind"), (back or {}).get("body") == BIG,
+            no_ts(put_b) == no_ts(phone.pack(PIN, BIG, "state", gz=True)), "gz" in json.loads(put_b),
+            (np[0], len(np), abs(int(np[1]) - t0) <= 2, int(np[2]) == len(put_b), len(note) < 64), note_h.get("title"),
+            phone.unpack(PIN, note.decode()), cmb.quota.count("state")),
+           (ok_cs, ncs.methods(), ncs.sent[1][2] == ncs.sent[0][2]), cos_fb,
+           (pub(phone.Mailbox(TOPIC, PIN, tmpdir()), BIG)[1].methods().count("PUT"), pub(cmb, {"action": "x"}, kind="cmd")[1].methods())),
+          (("state/" + hashlib.sha256(TOPIC.encode()).hexdigest()[:32] + ".json", key, False, None, ("ark-evidence-1.cos.ap-shanghai.myqcloud.com", "")),
+           (True, [("PUT", COS.host), ("POST", "ntfy.sh")], f"https://{COS.host}/{key}", "public-read", "no-store", True,
+            "state", True, True, True, ("state", 3, True, True, True), "state", None, 1),
+           (True, ["PUT", "POST"], True), [(True, True, True)] * 3, (0, ["POST"])))
+
+    # fetch + stale cmd + listen + close
+    def msg_lines(*items):
+        nw = int(time.time()); return _ntfy_lines(*({"id": mid, "time": nw, "event": "message", "message": m} for mid, m in items))
+    def fetched(box, data): n = _Net(_Resp(data)); return _with_net(n, box.fetch), n
+    mb_sd = tmpdir(); mb2 = phone.Mailbox(TOPIC, PIN, mb_sd)
+    lines = msg_lines(("m1", phone.pack(PIN, {"action": "run_now", "queue": "早班"})), ("m2", phone.pack("0000", {"action": "run_now"})),
+                      ("m3", phone.pack(PIN, {"at": 1}, "state")), ("m4", "非JSON"), ("m5", phone.pack(PIN, {"action": "skip_shutdown"}))) + _ntfy_lines({"event": "keepalive"})
+    got, nf = fetched(mb2, lines)
+    logs = _hook(phone.log, _Logs(), logging.INFO); now = int(time.time())
+    def raw_cmd(body, ts, pin=PIN, kind="cmd"): return json.dumps({"v": 1, "kind": kind, "pin": pin, "ts": ts, "body": body})
+    OLD = raw_cmd({"action": "refresh"}, now - phone.MAX_AGE - 3600)
+    stale_sd = tmpdir(); smb = phone.Mailbox(TOPIC, PIN, stale_sd)
+    bl = msg_lines(("m-old", OLD), ("m-new", raw_cmd({"action": "refresh"}, now - 60)), ("m-foreign", raw_cmd({}, now - phone.MAX_AGE - 3600, pin="0000")), ("m-state", raw_cmd({}, now - 60, kind="state")))
+    gs1 = _with_net(_Net(_Resp(bl)), smb._read_backlog); smb2 = phone.Mailbox(TOPIC, PIN, stale_sd); b_old = sum("太老了" in x for x in logs.lines())
+    gs2 = _with_net(_Net(_Resp(bl)), smb2._read_backlog); d_old = sum("太老了" in x for x in logs.lines()) - b_old
+    live_sd = tmpdir(); lmb = phone.Mailbox(TOPIC, PIN, live_sd); cs = []
+    _with_net(_Net(_Resp(msg_lines(("s-old", OLD)))), lambda: lmb.listen(lambda c: None, lambda: (cs.append(1), len(cs) > 2)[1]))
+    phone.log.removeHandler(logs)
+    got_l: list = []; mb3 = phone.Mailbox(TOPIC, PIN, tmpdir())
+    nl = _Net(_Resp(msg_lines(("s1", phone.pack("9999", {"action": "run_now"})), ("s2", phone.pack(PIN, {"at": 1}, "state")),
+                              ("s3", phone.pack(PIN, {"action": "run_now", "queue": "早班"})), ("s3", phone.pack(PIN, {"action": "run_now", "queue": "早班"})))))
+    _with_net(nl, lambda: mb3.listen(got_l.append, lambda: bool(got_l) and not nl.queue))
+    r = _Resp(b""); mb3._resp = r; mb3.close(); mb3.close()
+    check("fetch/stale/listen/close",
+          ((_bare(got), [(x["_meta"]["ntfy_id"], x["_meta"]["via"], isinstance(x["_meta"]["sent"], int)) for x in got], "poll=1" in nf.sent[0][0],
+            fetched(mb2, lines)[0], sorted(mb2._seen), phone.SEEN_KEEP >= 2000, fetched(phone.Mailbox(TOPIC, PIN, mb_sd), lines)[0],
+            _bare(fetched(mb2, lines + msg_lines(("m9", phone.pack(PIN, {"action": "debug_mode"}))))[0]),
+            _with_net(_Net(urllib.error.URLError("err")), mb2.fetch), _with_net(_Net(), off.fetch)),
+           ([c["_meta"]["ntfy_id"] for c in gs1], sorted(smb._seen), "m-old" in smb2._seen, gs2, d_old, lmb._seen, phone.Mailbox(TOPIC, PIN, live_sd)._seen),
+           (_bare(got_l), [x["_meta"]["via"] for x in got_l], "since=" in nl.sent[0][0], r.closed, mb3._resp)),
+          (([{"action": "run_now", "queue": "早班"}, {"action": "skip_shutdown"}], [("m1", "backlog", True), ("m5", "backlog", True)],
+            True, [], ["m1", "m5"], True, [], [{"action": "debug_mode"}], [], []),
+           (["m-new"], ["m-new", "m-old"], True, [], 0, ["s-old"], ["s-old"]), ([{"action": "run_now", "queue": "早班"}], ["live"], True, True, None)))
+
+    # Quota + Heartbeat cadence + StatePusher + blind + mark + day sim + unwritable dir
+    hb = phone.Heartbeat(TOPIC, tmpdir(), post=lambda p, t: None)
+    w_seq = [hb.watched()]; hb.watch(); w_seq.append(hb.watched()); hb._lease = time.time() - 1; w_seq.append(hb.watched())
+    t_0 = hb.sent_today()
+    for _ in range(3): hb.beat()
+    ivs = [hb.interval()]; hb.quota.add("state", phone.HB_FAST_UNTIL - 4); ivs.append(hb.interval())
+    hb.quota.add("state"); ivs.append(hb.interval()); hb.quota.add("state", phone.HB_SLOW_UNTIL - phone.HB_FAST_UNTIL); ivs.append(hb.interval())
+    qf = hb.quota._file(); qf.write_text("bad", encoding="utf-8"); bad_q = (hb.sent_today(), hb.quota.total()); qf.unlink(); miss_q = hb.quota.total()
+    bj8 = datetime(2026, 10, 2, tzinfo=timezone.utc).timestamp(); hb.quota.add("hb", 2); hb.quota.mark_full()
+    dead = phone.Heartbeat(TOPIC, tmpdir(), post=lambda *_: (_ for _ in ()).throw(OSError("断")))
+    fp, fhb = [], phone.Heartbeat("t", tmpdir(), post=lambda p, t: fp.append(p)); fhb.quota.mark_full()
+    sent_b, hb2 = [], phone.Heartbeat("t", tmpdir(), post=lambda p, t: sent_b.append(p)); cad = []
+    for more in (None, lambda: phone.HB_FAST_UNTIL, lambda: phone.HB_SLOW_UNTIL - hb2.quota.total()):
+        if more: hb2.quota.add("state", more())
+        cad.append((hb2.beat(), sent_b[-1]))
+    hb2.quota.add("state", phone.HB_STOP_AT - hb2.quota.total())
+    qsd = tmpdir(); qmb = phone.Mailbox(TOPIC, PIN, qsd); qmb.RETRY_AFTER = 0; nq = _Net(); _with_net(nq, lambda: qmb.publish(payload)); npc = len(nq.sent)
+    n429 = _Net(_ntfy_err(429, 42908, "daily")); ok429 = _with_net(n429, lambda: qmb.publish(payload))
+    rmb = phone.Mailbox(TOPIC, PIN, tmpdir()); rmb.RETRY_AFTER = 0; _with_net(_Net(_ntfy_err(429, 42901, "many")), lambda: rmb.publish({"at": 1}))
+    check("心跳档位/账本/42908/42901",
+          ((w_seq, t_0, hb.sent_today(), ivs,
+            0 < phone.HB_FAST_UNTIL < phone.HB_SLOW_UNTIL < phone.HB_STOP_AT < phone.NOTICE_STOP_AT < phone.NTFY_DAILY_LIMIT,
+            phone.NTFY_DAILY_LIMIT - phone.HB_SLOW_UNTIL >= 60, phone.HB_SLOW_SEC >= 10 * phone.HEARTBEAT_SEC,
+            bad_q, miss_q, phone.Quota.day(bj8 - 60), phone.Quota.day(bj8), phone.Quota.day() in qf.name,
+            hb.quota.total(), (dead.beat(), dead.sent_today()), (fhb.beat(), fp)),
+           (cad, sent_b[-1].decode(), hb2.beat(), len(sent_b)),
+           (qmb.quota.count("state"), phone.Heartbeat(TOPIC, qsd).quota.total(), ok429, len(n429.sent), qmb.quota.full(), qmb.quota.count("state"), rmb.quota.full())),
+          (([False, True, False], 0, 2, [phone.HEARTBEAT_SEC, phone.HEARTBEAT_SEC, phone.HB_SLOW_SEC, phone.HB_CRAWL_SEC],
+            True, True, True, (0, 0), 0, "2026-10-01", "2026-10-02", True, 2, (False, 0), (False, [])),
+           ([(True, b"hb 30"), (True, b"hb 300"), (True, b"hb 1800")], f"hb {hb2.interval()}", False, 3),
+           (npc, npc, False, 1, True, npc, False)))
+
+    pushed: list[str] = []; pusher = phone.StatePusher(lambda w: pushed.append(w) or True)
+    a0 = pusher.answered(time.time()); pusher("开机"); td = pusher._done; pusher("改完配置")
+    fp_p = phone.StatePusher(lambda w: False); fp_p("开机"); p_ans = [pusher.answered(x) for x in (td - 10800, td + 4, td + phone.REFRESH_ANSWERED_SEC, td + phone.REFRESH_ANSWERED_SEC + 1, None)]
+    p_after = list(pushed); pushed.clear()
+    with pusher.held():
+        for w in ("改完配置", "改完配置", "红按钮"): pusher(w)
+        during = list(pushed)
+    merged = list(pushed); pushed.clear()
+    with pusher.held(): pass
+    empty_h = list(pushed); inside, rel = threading.Event(), threading.Event()
+    def _holder():
+        with pusher.held(): pusher("改完配置"); inside.set(); rel.wait(5)
+    th = threading.Thread(target=_holder); th.start(); inside.wait(5)
+    r_st, r_sh = pusher(phone.STOP_WHY), pusher("关机前"); mid_p = list(pushed); rel.set(); th.join(5)
+    check("StatePusher窗口/held/停止前旁路",
+          (a0, p_after, p_ans, phone.REFRESH_ANSWERED_SEC < 30, fp_p.answered(time.time()), during, merged, empty_h, r_st, r_sh, mid_p, pushed),
+          (False, ["开机", "改完配置"], [True, True, True, False, True], True, False, [], ["改完配置、红按钮（3 次合成一次）"], [],
+           True, True, [phone.STOP_WHY, "关机前"], [phone.STOP_WHY, "关机前", "改完配置"]))
+
+    def mark_disk(d): return StateStore(Path(d)).get("queues", "phone_mark")
+    def mb_marked(h): d = tmpdir(); StateStore(d).set("queues", "phone_mark", now - h * 3600); return d, phone.Mailbox(TOPIC, PIN, d)
+    b0 = tmpdir(); b1, mb_gap = mb_marked(13); st_g = phone.mailbox_status(b1)
+    pcfg = types.SimpleNamespace(automas_dir=str(tmpdir()), maaend_dir=str(tmpdir()), okww_dir=str(tmpdir()))
+    with _patched((snapshot, "read_runtime", lambda: {}), (plan, "next_plan", lambda d: "")): in_pl = phone.state_payload(pcfg, b1)["relay"].get("信箱空窗")
+    mb_gap._note_blind(now + 3600); b3 = tmpdir()
+    StateStore(b3).set("queues", "phone_blind", [{"from": i, "to": i + 1, "boot": i + 2} for i in range(phone.BLIND_KEEP)])
+    StateStore(b3).set("queues", "phone_mark", now - 20 * 3600); phone.Mailbox(TOPIC, PIN, b3); kept = StateStore(b3).get("queues", "phone_blind")
+    b4 = tmpdir(); mb_m = phone.Mailbox(TOPIC, PIN, b4)
+    fetched(mb_m, _ntfy_lines({"event": "message", "id": "x1", "time": now - 10800, "message": phone.pack(PIN, {"at": 1}, "state")}))
+    sv = mark_disk(b4); mb_m._mark = sv + 60; mb_m._save_mark(); m_sk = mark_disk(b4)
+    mb_m._mark = sv + phone.MARK_SAVE_SEC; mb_m._save_mark(); m_ht = mark_disk(b4); mb_m._mark = sv + phone.MARK_SAVE_SEC + 30; mb_m.close()
+    b5 = tmpdir(); _with_net(_Net(urllib.error.URLError("err")), phone.Mailbox(TOPIC, PIN, b5).fetch)
+    check("空窗与mark落盘",
+          ((phone.NTFY_CACHE_SEC, phone.Mailbox(TOPIC, PIN, b0).blind, phone.mailbox_status(b0), mb_gap.blind["from"], abs(mb_gap.blind["to"] - (now - 11 * 3600)) <= 5,
+            [(g["从"], abs(g["到"] - (now - 12 * 3600)) <= 5, abs(g["开机"] - now) <= 5) for g in st_g], mb_gap.report()["blind"] == mb_gap.blind,
+            in_pl == st_g, len(StateStore(b1).get("queues", "phone_blind")), mb_marked(11)[1].blind, phone.Mailbox("", "", b1).blind, (len(kept), kept[-1]["from"])),
+           (abs((sv or 0) - (now - 300)) <= 5, m_sk, m_ht, mark_disk(b4), phone.Mailbox(TOPIC, PIN, b4)._prev_mark, mark_disk(b5))),
+          ((12 * 3600, None, [], now - 13 * 3600, True, [(now - 13 * 3600, True, True)], True, True, 1, None, None, (phone.BLIND_KEEP, now - 20 * 3600)),
+           (True, sv, sv + phone.MARK_SAVE_SEC, sv + phone.MARK_SAVE_SEC + 30, sv + phone.MARK_SAVE_SEC + 30, None)))
+
+    big13 = {"at": 1, "options": {"x": base64.b64encode(os.urandom(9600)).decode()}}; nd = _Net()
+    _with_net(nd, lambda: phone.Mailbox("t", PIN, tmpdir()).publish(big13)); PIECES = len(nd.sent)
+    day = phone.Heartbeat("t", tmpdir(), post=lambda p, t: None); day.quota.add("state", PIECES * 3)
+    OPEN_S = 4 * 3600; ev_at = {int(i * OPEN_S / 21) for i in range(21)} | {int((i + 0.5) * OPEN_S / 5) for i in range(5)}; lb = -10 ** 9
+    for t in range(OPEN_S):
+        if t in ev_at: day.quota.add("state", PIECES)
+        if t - lb >= day.interval(): day.quota.add("hb"); lb = t
+    day.quota.add("state", PIECES)
+    qh = _Logs(); phone.log.addHandler(qh)
+    try:
+        nw = tmpdir() / "file"; nw.write_text("x", encoding="utf-8")
+        qa, qb = phone.Quota(nw / "state"), phone.Quota(nw / "state"); qres = (qa.mark_full("a"), qa.mark_full("b"), qb.mark_full("c"))
+    finally: phone.log.removeHandler(qh)
+    check("全日模拟+不可写目录去重",
+          (PIECES, day.quota.total() <= phone.NTFY_DAILY_LIMIT - 20, qres, sum("额度用完" in m for m in qh.warnings()), qa.full(), qb.full(), qa.stops_beats()),
+          (4, True, (True, False, False), 1, True, True, True))
+
+    # Real local HTTP stream close()
+    stopping, held = threading.Event(), threading.Event()
+    class Stream(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200); self.send_header("Content-Type", "application/x-ndjson; charset=utf-8"); self.end_headers()
+            try:
+                self._line("open"); held.set()
+                while not stopping.wait(5.0): self._line("keepalive")
+            except OSError: return
+        def _line(self, ev):
+            self.wfile.write((json.dumps({"id": f"k{time.time_ns()}", "time": int(time.time()), "event": ev, "topic": self.path.split("/")[1]}) + "\n").encode()); self.wfile.flush()
+        def log_message(self, *a): pass
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Stream); srv.daemon_threads = True; threading.Thread(target=srv.serve_forever, daemon=True).start()
+    orig_ntfy = phone.NTFY; phone.NTFY = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        box = phone.Mailbox("close-test", PIN, tmpdir()); stop = threading.Event()
+        lt = threading.Thread(target=box.listen, args=(lambda b: None, stop.is_set), daemon=True); lt.start()
+        h_ok = held.wait(5); end = time.time() + 5
+        while not box.connected and time.time() < end: time.sleep(0.01)
+        c_ok = box.connected; time.sleep(0.3); stop.set(); tc = time.time(); box.close(); took = time.time() - tc; lt.join(2.5)
+        check("真流close()<2.5s", (h_ok, c_ok, took < 2.5, lt.is_alive()), (True, True, True, False))
+    finally: phone.NTFY = orig_ntfy; stopping.set(); srv.shutdown(); srv.server_close()
+
+
+def _part_phone_quiet():  # noqa: C901
+    """Phone channel WARNING/INFO discipline, retries, COS fallback, outages, and real errwatch."""
+    from ark_relay.core import notify as netretry, texts
+    from ark_relay.core.config import SERVER_TZ
+    from ark_relay.features import errwatch, phone
+    from ark_relay.features.evidence import Cos
+
+    netretry._sleep = lambda s: None; DOWN = netretry.ATTEMPTS
+    COS = Cos("AKIDtest", "secret", "ark-evidence-1", "ap-shanghai")
+    STATE, PUSHES = tmpdir("phone-quiet-"), Pushes()
+    WATCH = errwatch.ErrorKindAlert(PUSHES, state_dir=STATE, known={}, pace=0, retry=(0.05,))
+    logs = _Logs()
+    for lg in (phone.log, netretry._log_netretry): _hook(lg, logs, propagate=False); lg.addHandler(WATCH)
+
+    def pushed(want=0):
+        end = time.time() + 3.0
+        while time.time() < end and (WATCH.pending() or len(PUSHES.sent) < want): time.sleep(0.02)
+        time.sleep(0.1); return [b for _, b in PUSHES.sent]
+    def settled():
+        WATCH.drain(timeout=10.0)
+        if WATCH.pending(): raise AssertionError("errwatch pending")
+        return len(PUSHES.sent)
+    def daily(): return errwatch.daily_section(STATE, datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d"))
+    def warned_ok(word):
+        rec = [m for m in logs.warnings() if word in m]; first = rec[0].splitlines()[0] if rec else ""; settled()
+        rows = errwatch.day_faults(STATE, datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d"))
+        row = next((r for r in rows if r.get("line") == first[:200]), {}) if rec else {}
+        return (len(rec), texts.plain(first), int(row.get("pushed") or 0) >= 1, bool(row.get("recovered")))
+    def quota_full(): return _ntfy_err(429, 42908, "limit reached: daily message quota reached")
+    def mailbox(cos=None, sd=None):
+        mb = phone.Mailbox(TOPIC, PIN, sd or tmpdir(), cos=cos); mb.RETRY_AFTER, mb.slept = 1, []; mb._sleep = mb.slept.append; return mb
+    def box(*ans, cos=None, sd=None): mb, net = mailbox(cos, sd), _Net(*ans); _use_net(net); logs.clear(); return mb, net
+    def timeouts(n=2): return [TimeoutError("The read operation timed out") for _ in range(n)]
+    BIG = {"at": 1, "options": {"x": base64.b64encode(os.urandom(9600)).decode()}}
+
+    # a: 42908 quota once + b: COS delivered
+    d = tmpdir(); mb, net = box(quota_full(), sd=d); r0 = mb.publish({"at": 1}); mb.publish({"at": 2}); mb.publish({"at": 3})
+    beats = []; hb = phone.Heartbeat(TOPIC, d, post=lambda p, t: beats.append(t)); hb.beat(); hb.bye()
+    w_a1 = [("额度用完" in m) for m in logs.warnings()]; logs.clear()
+    d2 = tmpdir(); raw = phone.Heartbeat(TOPIC, d2, account=lambda: {}); raw.url = "https://ntfy.sh/x-hb"
+    _use_net(_Net(quota_full())); raw.beat(); _use_net(_Net()); mailbox(sd=d2).publish({"at": 1})
+    check("a:42908一天1WARN", (r0, w_a1, len(net.sent), beats, len(logs.warnings())), (False, [True], 1, [], 1))
+
+    mb, _ = box(_Resp(), *timeouts(), cos=COS); b1 = (mb.publish(BIG), warned_ok("没发到手机信箱，状态已存到腾讯云"), "状态的通知没发到手机信箱" in daily() and "自己好了，只进日报" not in daily())
+    mb, _ = box(*[urllib.error.HTTPError("https://cos", 503, "busy", {}, None)] * DOWN, _Resp(), cos=COS); b2 = (mb.publish({"at": 1}), warned_ok("状态没存上腾讯云，这一份改走手机信箱发到了"))
+    mb, net = box(urllib.error.HTTPError("https://cos", 503, "busy", {}, None), _Resp(), _Resp(), cos=COS); b3 = (mb.publish({"at": 1}), net.methods(), logs.warnings(), bool(logs.infos("第一次没成，第 2 次成了")))
+    mb, net = box(cos=COS, sd=tmpdir()); mb.quota.mark_full("测试"); logs.clear(); b4 = (mb.publish(BIG), net.methods(), logs.warnings())
+    check("b:COS投递四态", (b1, b2, b3, b4), ((True, (1, [], True, False), True), (True, (1, [], True, False)), (True, ["PUT", "PUT", "POST"], [], True), (True, ["PUT"], [])))
+
+    # c: timeout last_error + d: retry rules + e: pieces
+    mb, _ = box(*timeouts()); c1 = (mb.publish({"at": 1}), logs.warnings(), "timed out" in mb.last_error and "试了 2 次" in mb.last_error, mb.slept)
+    mb, _ = box(*[urllib.error.URLError("timed out")] * DOWN, TimeoutError("t1"), TimeoutError("t2"), cos=COS); c2 = (mb.publish({"at": 1}), "腾讯云 COS" in mb.last_error and "ntfy" in mb.last_error)
+    mb, net = box(_ntfy_err(429, 42901, "many", {"Retry-After": "7"}), _Resp()); d1 = (mb.publish({"at": 1}), len(net.sent), mb.slept, logs.warnings(), bool(logs.infos("发到手机信箱第一次没成")))
+    mb, net = box(_ntfy_err(502), _Resp()); d2 = (mb.publish({"at": 1}), len(net.sent), mb.slept)
+    d3 = [(lambda mb_n: (mb_n[0].publish({"at": 1}), len(mb_n[1].sent)))(box(ans)) for ans in (_ntfy_err(400, 40001, "bad"), quota_full())]
+    mb, net = box(_Resp(), _ntfy_err(502), _Resp(), _Resp(), _Resp()); ok_e = mb.publish(BIG); pcs = [json.loads(b) for _, b in net.posts()]
+    e1 = (ok_e, logs.warnings(), bool(logs.infos("发到手机信箱第一次没成")), len({p["sid"] for p in pcs}), sorted({p["i"] for p in pcs}))
+    mb, net = box(_Resp(), TimeoutError("t1"), TimeoutError("t2")); e2 = (mb.publish(BIG), len(net.sent), logs.warnings(), "第 2 片" in mb.last_error)
+    check("c/d/e超时重试切片", (c1, c2, d1, d2, d3, e1, e2),
+          ((False, [], True, [1]), (False, True), (True, 2, [7], [], True), (True, 2, [1]), [(False, 1), (False, 1)], (True, [], True, 1, [0, 1, 2, 3]), (False, 3, [], True)))
+
+    # f: backlog read again + g: stream drops
+    mb, _ = box(*timeouts(1)); f0 = (mb.fetch(), logs.warnings(), mb.backlog_missed); now = int(time.time())
+    net = _Net(_Resp(_ntfy_lines({"id": "b1", "time": now - 3600, "event": "message", "message": phone.pack(PIN, {"action": "skip_today", "queue": "早班"})})),
+               _Resp(_ntfy_lines({"id": "o", "time": now, "event": "open"}, {"id": "s1", "time": now, "event": "message", "message": phone.pack(PIN, {"action": "debug_mode", "days": 1})})))
+    _use_net(net); backlog, live = [], []; mb.listen(live.append, lambda: not net.queue and len(live) >= 1, on_backlog=backlog.extend)
+    check("f:补读走backlog直推群",
+          (f0, [(b.get("action"), b["_meta"]["via"]) for b in backlog], [b.get("action") for b in live],
+           "poll=1" in net.sent[0][0], "poll=1" in net.sent[1][0], mb.backlog_missed,
+           warned_ok("开机时没读到手机信箱"), any("timed out" in m for m in logs.warnings() if "开机时没读到" in m)),
+          (([], [], True), [("skip_today", "backlog")], ["debug_mode"], True, False, False, (1, [], True, False), True))
+
+    class Idle(_Resp):
+        def __iter__(self): yield from io.BytesIO(self._body); raise TimeoutError("The read operation timed out")
+    t = int(time.time()) - 100
+    mb, net = box(_Resp(_ntfy_lines({"id": "o", "time": t, "event": "open"}, {"id": "k", "time": t + 45, "event": "keepalive"})),
+                  *timeouts(1), _ntfy_err(502), urllib.error.URLError(ConnectionResetError(10054, "reset")),
+                  _Resp(_ntfy_lines({"id": "o2", "time": t + 90, "event": "open"})), TimeoutError("again"))
+    mb.listen(lambda b: None, lambda: len(net.sent) >= 6)
+    g1 = (warned_ok("手机通道连不上手机信箱"), len(logs.infos("手机通道断了")), [u.split("since=")[1] for u, *_ in net.sent[1:4]], bool(logs.infos("期间报过群")), [m for m in logs.warnings() if "手机通道断过" in m])
+    mb, net = box(Idle(_ntfy_lines({"id": "o", "time": t, "event": "open"})), _Resp(_ntfy_lines({"id": "o2", "time": t + 90, "event": "open"})), TimeoutError("again"))
+    mb.listen(lambda b: None, lambda: len(net.sent) >= 3); g2 = (logs.warnings(), len(logs.infos("手机通道断了")), bool(logs.infos("又连上了")))
+    mb, net = box(TimeoutError("t1"), _ntfy_err(502), TimeoutError("t3"), _Resp(b""), TimeoutError("t5")); mb.OUTAGE_SEC = 0; bf = settled()
+    mb.listen(lambda b: None, lambda: len(net.sent) >= 4); w0 = (logs.warnings() or [""])[0]
+    g3 = (len(logs.warnings()), "手机通道连不上手机信箱" in w0 and "手机发的指令到不了" in w0, len(pushed(bf + 1)) - bf, bool(logs.infos("期间报过群")))
+    check("g:断线/Idle/持续断线", (g1, g2, g3), (((1, [], True, False), 2, [str(t + 15)] * 3, True, []), ([], 1, True), (1, True, 1, True)))
+
+    # h: COS beat + i: ntfy_account + j: budget
+    logs.clear(); net = _Net(urllib.error.URLError("timed out")); _use_net(net)
+    hb = phone.Heartbeat(TOPIC, tmpdir(), post=lambda p, t: None, cos=COS)
+    h1 = (hb.beat(), net.methods().count("PUT"), len(logs.warnings())); _use_net(_Net()); h1b = (hb.cos_beat(), len(logs.warnings()), bool(logs.infos("心跳又写得进腾讯云了")), bool(logs.infos("期间报过群")))
+    logs.clear(); hb2 = phone.Heartbeat(TOPIC, tmpdir(), post=lambda p, t: None, cos=COS); _use_net(_Net(*[urllib.error.URLError("timed out")] * 3)); bf = settled()
+    for _ in range(3): hb2.cos_beat()
+    w0 = (logs.warnings() or [""])[0]; np_h = len(pushed(bf + 1)) - bf; _use_net(_Net()); hb2.cos_beat()
+    h2 = (len(logs.warnings()), all(w in w0 for w in ("写进腾讯云存储", "从 ", "上一跳")), np_h, bool(logs.infos("期间报过群")))
+    logs.clear(); q = phone.Quota(tmpdir()); q.add("hb", 5); s1 = q.sync({"stats": {"messages": 240, "messages_remaining": 10}}); t1 = q.total(); q.add("state")
+    q2 = phone.Quota(tmpdir()); q2.sync({"stats": {"messages": 250, "messages_remaining": 0}}); q2_w = len(logs.warnings())
+    hb3 = phone.Heartbeat(TOPIC, tmpdir(), post=lambda p, t: None, account=lambda: {"stats": {"messages": 150, "messages_remaining": 100}}); hb3.sync_quota()
+    na = _Net(_Resp(json.dumps({"limits": {"messages": 250}, "stats": {"messages": 12, "messages_remaining": 238}}).encode())); _use_net(na)
+    acct_msg = phone.ntfy_account()["stats"]["messages"]
+    mb_j, nj = box(cos=COS, sd=tmpdir()); mb_j.quota.add("hb", phone.NOTICE_STOP_AT); j1 = (mb_j.publish(BIG), nj.methods())
+    beats = []; hb4 = phone.Heartbeat(TOPIC, tmpdir(), post=lambda p, t: beats.append(t), cos=COS); hb4.quota.add("state", phone.HB_STOP_AT)
+    nj2 = _Net(); _use_net(nj2); j2 = (hb4.beat(), beats, nj2.methods(), json.loads(nj2.sent[0][2])["every"] >= phone.HB_SLOW_SEC)
+    check("h/i/j:COS心跳+ntfy_account+预算线",
+          (h1, h1b, h2, (s1, t1, (q.total(), q.own()), q.stops_beats(), phone.Quota(tmpdir()).sync({"error": "x"}), (q2.full(), q2_w),
+                         hb3.interval(), acct_msg, na.sent[0][:2],
+                         phone.Heartbeat(TOPIC, tmpdir(), post=lambda p, t: None)._account, phone.Heartbeat(TOPIC, tmpdir())._account), j1, j2),
+          ((True, 1, 1), (True, 1, True, True), (1, True, 1, True),
+           (240, 240, (241, 6), True, None, (True, 1), phone.HB_SLOW_SEC, 12, ("https://ntfy.sh/v1/account", "GET"), None, phone.ntfy_account),
+           (True, ["PUT"]), (False, [], ["PUT"], True)))
+
+
+def _part_phone_channel_and_queue():  # noqa: C901
+    """Boot channel, cmd gate, CmdQueue/D207/Engine.tick, receipts, stamp/sent, receipt_target."""
+    _stub_win32(*_SVC, *_COM)
+    os.environ.update(ARK_STATE_DIR=str(tmpdir()), SERVERCHAN_KEY="", WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
+    import boot_stages
+    from ark_relay.core import engine as engmod, plan as _plan, texts
+    from ark_relay.core.config import Config, SERVER_TZ
+    from ark_relay.core.ledger import State
+    from ark_relay.core.notify import route_of
+    from ark_relay.features import commands as C, modes, phone, snapshot as _snap
+
+    # 1. _start_phone_channel boot warning + late backlog estop rule
+    WHY, boxes, ran = "腾讯云 COS 没存上（回 403），ntfy 也没发出去（ntfy 回 502（试了 2 次））", [], []
+    class FakeBox:
+        def __init__(self, topic, pin, sd, cos=None):
+            self.topic, self.cos, self.enabled, self.quota, self.last_error, self.listened = topic, cos, True, phone.Quota(sd), WHY, {}; boxes.append(self)
+        def publish(self, body): return False
+        def fetch(self): return []
+        def listen(self, on_cmd, stop, **kw): self.listened = {"on_cmd": on_cmd, **kw}
+    def fake_make_cmd(*a, **k):
+        def run(b): ran.append(b)
+        run.drain = lambda: None; return run
+    sv_ch = (phone.Mailbox, phone.Heartbeat, phone.state_payload, boot_stages.ensure_automas, phone._make_phone_cmd)
+    phone.Mailbox, phone.Heartbeat, phone._make_phone_cmd = FakeBox, FakeHb, fake_make_cmd
+    phone.state_payload, boot_stages.ensure_automas = (lambda c, d: {"at": 1}), (lambda *a, **k: True)
+    logs = _hook(logging.getLogger("ark.test_phone.boot"), _Logs(), propagate=False)
+    try:
+        cfg = types.SimpleNamespace(phone_topic=TOPIC, phone_pin=PIN, state_dir=tmpdir(), cos_secret_id="", cos_secret_key="", cos_bucket="", cos_region="")
+        started = datetime.now(timezone.utc); t0 = int(started.timestamp())
+        phone._start_phone_channel(types.SimpleNamespace(stop_event=None), cfg, types.SimpleNamespace(scripts_running=lambda: False, _started_at=started),
+                                   types.SimpleNamespace(send=lambda *a, **k: True), logging.getLogger("ark.test_phone.boot"))
+        for _ in range(100):
+            if boxes and boxes[0].listened: break
+            time.sleep(0.01)
+        warns, on_bl = logs.warnings(), boxes[0].listened.get("on_backlog"); logs.clear()
+        on_bl([{"action": "estop", "_meta": {"via": "backlog"}}]); b_drop = (any("开机不执行" in m for _, m in logs.recs), list(ran)); logs.clear()
+        on_bl([{"action": "estop", "_meta": {"via": "backlog", "ntfy_time": t0 - 60}}, {"action": "estop", "_meta": {"via": "backlog", "ntfy_time": t0 + 60}}])
+        check("boot_channel告警与迟到backlog红按钮",
+              (len(warns), "（开机）" in warns[0] and WHY in warns[0], b_drop, [b["_meta"]["ntfy_time"] for b in ran], sum("开机不执行" in m for _, m in logs.recs)),
+              (1, True, (True, []), [t0 + 60], 1))
     finally:
-        commands._stage_refusal = orig_refusal
-        commands._user_item_via_api = orig_api
-        if orig_automas is None:
-            os.environ.pop("ARK_AUTOMAS_DIR", None)
-        else:
-            os.environ["ARK_AUTOMAS_DIR"] = orig_automas
+        (phone.Mailbox, phone.Heartbeat, phone.state_payload, boot_stages.ensure_automas, phone._make_phone_cmd) = sv_ch
+        logging.getLogger("ark.test_phone.boot").removeHandler(logs)
 
-    check("理智药拒绝布尔和浮点", (commands._set_medicine(True)[0], commands._set_medicine(3.5)[0]), (False, False))
-    check("等待秒数拒绝布尔和浮点", (commands._set_wait_time(True)[0], commands._set_wait_time(60.5)[0]), (False, False))
+    # 2. Gate + CmdQueue + Engine.tick + D207 + drained failure + receipts/stamp/target
+    APPLIED: list[str] = []; REAL_APPLY = C.apply_command
+    def fake_apply(b):
+        APPLIED.append(b["action"] + (f":{b['value']}" if "value" in b else ""))
+        assert "_meta" not in b; return True, f"改好了 {b.get('value', '')}".strip()
+    def make(eng, sd, notes=None, pushed=None, log=None):
+        p = phone.StatePusher(lambda w: (pushed.append(w) if pushed is not None else None) or True)
+        return phone._make_phone_cmd(eng, notes or _Notes(), log or Log(), FakeHb(), p, sd)
+    def fresh(busy=True, **kw): d, eng = tmpdir(), _Eng(busy); return d, eng, make(eng, d, **kw)
+    def finals(d): return [r for r in modes.receipts(d) if not r.get("queued")]
+    def ao(rows): return [(r["action"], r["ok"]) for r in rows]
+    def hm(ts): return datetime.fromtimestamp(ts, tz=SERVER_TZ).strftime("%m-%d %H:%M")
 
-    print("\n[redbutton._estop_kill 走 winproc(tree=True, timeout>0) 且单进程失败/异常不阻断其余与 _okww_quiesce]")
-    seen_kills: list[tuple[str, bool, float]] = []
-    quiesced: list[int] = []
+    C.apply_command = fake_apply
+    try:
+        d0, _, fn0 = fresh(True); APPLIED.clear(); fn0({"action": "set_config", "confirmed": True}); q0 = phone.CmdQueue(d0)
+        g_res = [(APPLIED[:], [i["body"]["action"] for i in q0._read()["items"]])]; q0.path.unlink()
+        for act, busy in (("skip_shutdown", True), ("debug_mode", True), ("set_config", False)):
+            APPLIED.clear(); dt, _, fnt = fresh(busy); fnt({"action": act, "confirmed": True}); g_res.append((APPLIED[:], len(phone.CmdQueue(dt))))
+        rec_bl = []; blog = types.SimpleNamespace(warning=lambda f, *a, **k: rec_bl.append(f % a), info=lambda *a, **k: None)
+        bl_res = phone.boot_backlog([{"action": "estop"}, {"action": "skip_shutdown", "on": True}, {"action": "estop"}, {"action": "refresh"}, {"action": "watch"}], blog)
+        pushed_r, ensured = [], []; pusher_r = phone.StatePusher(lambda w: pushed_r.append(w) or True)
+        real_ens, boot_stages.ensure_automas = boot_stages.ensure_automas, (lambda *a, **k: ensured.append(1) or True)
+        try:
+            fn_r = phone._make_phone_cmd(_Eng(False), _Notes(), Log(), FakeHb(), pusher_r)
+            for dt in (0, 4, -5 * 3600): fn_r({"action": "refresh", "_meta": {"ntfy_time": int(time.time()) + dt}})
+            r_win = (list(pushed_r), len(ensured)); pusher_r._done -= phone.REFRESH_ANSWERED_SEC + 5
+            fn_r({"action": "refresh", "_meta": {"ntfy_time": int(time.time())}}); plain_p = []
+            phone._make_phone_cmd(_Eng(False), _Notes(), Log(), FakeHb(), plain_p.append)({"action": "refresh"})
+            r_exp = (list(pushed_r), plain_p); pushed_r.clear()
+            with pusher_r.held():
+                for b in ({"action": "set_config"}, {"action": "skip_shutdown", "on": True}, {"action": "refresh", "_meta": {"ntfy_time": 0}}): fn_r(b)
+        finally: boot_stages.ensure_automas = real_ens
+        check("gate/backlog/refresh/action_name",
+              (g_res, [b["action"] for b in bl_res], len(rec_bl), "关机期间" in rec_bl[0] and "开机不执行" in rec_bl[0],
+               phone.boot_backlog([], blog), phone.LIVE_ONLY_ACTIONS, r_win, r_exp, pushed_r,
+               [a for a in ("set_stage", "set_medicine", "set_wait_time", "run_now", "skip_today", "debug_mode", "set_config",
+                            "set_master", "weekly_boss", "skip_shutdown", "refresh", "watch", "queue", "sanity_plan") if texts.action_name(a) == "这条设置"]),
+              ([([], ["set_config"]), (["skip_shutdown"], 0), (["debug_mode"], 0), (["set_config"], 0)],
+               ["skip_shutdown"], 2, True, [], ("estop", "refresh", "watch"), (["手机请求"], 1), (["手机请求"] * 2, ["手机请求"]), ["改完配置（2 次合成一次）"], []))
 
+        lines_q: list[str] = []; lg_q = types.SimpleNamespace(**dict.fromkeys(("info", "warning", "debug", "exception"), lambda f, *a, **k: lines_q.append(f % a if a else f)))
+        notes, pushed = _Notes(), []; d, eng, fn = fresh(notes=notes, pushed=pushed, log=lg_q); APPLIED.clear()
+        fn(_order("set_config", "m1", value="1-7")); fn(_order("skip_today", "m2", queue="晚班", day="2026-10-05")); fn(_order("weekly_boss", "m3", name="基建", on=True))
+        rq, q = modes.receipts(d), phone.CmdQueue(d); fn(_order("set_config", "m1", value="1-7"))
+        dup_busy = (len(q), len(modes.receipts(d)), fn.drain(), len(q))
+        eng2, notes2, pushed2 = _Eng(False), _Notes(), []; fn2 = make(eng2, d, notes2, pushed2); APPLIED.clear()
+        dr = fn2.drain(); rc = finals(d); ap_dr = list(APPLIED)
+        eng2.busy = True; APPLIED.clear(); fn2(_order("set_config", "m1", value="1-7")); eng2.busy = False; fn2.drain()
+        check("CmdQueue排队/去重/重启drain",
+              ((notes.sent, [(r["action"], r["ok"], r.get("queued")) for r in rq], {r["text"] for r in rq}, all("sent" in r for r in rq), pushed,
+                [i["body"]["action"] for i in q._read()["items"]], any("排队" in x for x in lines_q)),
+               dup_busy, (dr, ap_dr, ao(rc), any("queued" in r for r in rc), [r.get("queued", False) for r in modes.receipts(d)],
+                          all("sent" in r for r in rc), pushed2, notes2.sent, len(q), APPLIED)),
+              (([], [("set_config", True, True), ("skip_today", True, True), ("weekly_boss", True, True)], {"排队中，这一趟跑完执行"}, True, ["指令排队"] * 3, [], True),
+               (3, 3, 0, 3), (3, ["set_config:1-7", "skip_today", "weekly_boss"], [("set_config", True), ("skip_today", True), ("weekly_boss", True)],
+                              False, [True] * 3 + [False] * 3, True, ["改完配置（3 次合成一次）"], [], 0, [])))
+
+        d3, eng3, fn3 = fresh(); APPLIED.clear(); fn3(_order("set_config", "x1", sent=int(time.time()) - phone.MAX_AGE - 60, value="TO-5"))
+        eng3.busy = False; fn3.drain(); rc3 = finals(d3)
+        C.apply_command = REAL_APPLY; d4, eng4, fn4 = fresh(); os.environ["ARK_STATE_DIR"] = str(d4)
+        fn4(_order("skip_today", "y1", queue="晚班", day=(datetime.now(tz=SERVER_TZ) - timedelta(days=1)).strftime("%Y-%m-%d")))
+        eng4.busy = False; fn4.drain(); rc4 = finals(d4); C.apply_command = fake_apply
+        d5, _, fn5 = fresh(); APPLIED.clear(); fn5(_order("skip_shutdown", "s1", on=True)); fn5(_order("debug_mode", "s2")); ap5 = list(APPLIED)
+        d6, eng6, fn6 = fresh(); APPLIED.clear(); fn6(_order("set_config", "a1", value="A")); eng6.busy = False; fn6(_order("set_config", "a2", value="B")); ap6 = list(APPLIED)
+        d7, eng7, fn7 = fresh()
+        for i in range(3): fn7(_order("set_config", f"b{i}", value=str(i)))
+        APPLIED.clear(); eng7.busy = False; C.apply_command = lambda b: (fake_apply(b), setattr(eng7, "busy", True))[0]; make(eng7, d7).drain(); C.apply_command = fake_apply
+        check("过期/skip_today/直行/顺跑/半途变忙",
+              ((ao(rc3), "过期没执行" in rc3[0]["text"] and "24 小时" in rc3[0]["text"]),
+               (ao(rc4), "过期" in rc4[0]["text"], list(modes.skipped_today_all(d4))),
+               (ap5, len(phone.CmdQueue(d5))), (ap6, len(phone.CmdQueue(d6)), [(r.get("queued", False), r["text"][:3]) for r in modes.receipts(d6)]),
+               (APPLIED, len(phone.CmdQueue(d7)))),
+              (([("set_config", False)], True), ([("skip_today", False)], True, []), (["skip_shutdown", "debug_mode"], 0),
+               (["set_config:A", "set_config:B"], 0, [(True, "排队中"), (False, "改好了"), (False, "改好了")]), (["set_config:0"], 2)))
+
+        cfg_e = Config(); cfg_e.state_dir = tmpdir()
+        E = engmod.Engine(cfg_e, source=types.SimpleNamespace(fetch=lambda s: []), state=State(cfg_e.state_dir), notifier=_Notes()); E._scripts_running = lambda: False
+        for nm in ("_echo_farm_deadline", "_run_watch", "_flush_pending", "_weekly_gates", "_monthcard_notice",
+                   "_check_missed_runs", "_maybe_interim_report", "_maybe_deferred_update", "_maybe_daily_report"): setattr(E, nm, lambda *a, **k: None)
+        calls_e, seen_sd = [], []; E._observe_modes = lambda: calls_e.append("modes")
+        _, eng8, fn8 = fresh(); fn8(_order("set_config", "r1", value="1-7")); eng8.busy = False
+        E._phone_drain = lambda: calls_e.append("drain:" + str(fn8.drain()))
+        E._maybe_shutdown = lambda *a, **k: (calls_e.append("shutdown"), seen_sd.append(list(APPLIED)))
+        APPLIED.clear(); E.tick(); t_ok = (list(calls_e), list(seen_sd))
+        calls_e.clear(); E._phone_drain = lambda: (_ for _ in ()).throw(RuntimeError("坏了")); E.tick(); t_err = list(calls_e)
+        calls_e.clear(); E._phone_drain = None; E.tick(); t_none = list(calls_e)
+        check("Engine.tick顺序/容错/None", (t_ok, t_err, t_none), ((["drain:1", "modes", "shutdown"], [["set_config:1-7"]]), ["modes", "shutdown"], ["modes", "shutdown"]))
+
+        notes10, pushed10 = _Notes(), []; d10, eng10, fn10 = fresh(notes=notes10, pushed=pushed10); APPLIED.clear()
+        fn10(_order("run_now", "n1", queue="早班")); fn10(_order("echo_farm", "n2", boss=3, until="08:30")); rc10 = modes.receipts(d10); eng10.busy = False; dr10 = fn10.drain()
+        d11, eng11, fn11 = fresh(); APPLIED.clear(); fn11(_order("set_config", "p1", value="1-7")); eng11.busy = False; fn11(_order("run_now", "p2", queue="早班")); ap11 = list(APPLIED)
+        d12 = tmpdir(); phone.CmdQueue(d12).add(_order("run_now", "q1", queue="早班")); APPLIED.clear(); dr12 = make(_Eng(False), d12).drain(); ap12 = list(APPLIED)
+        _, eng13, fn13 = fresh(); fn13(_order("set_config", "c1", value="1-7")); eng13.busy = False; inv = []
+        for step in (fn13.drain, lambda: fn13(_order("set_config", "c2", value="1-8"))):
+            engmod._SCRIPTS_CACHE.update(at=time.monotonic(), val=False); step(); inv.append(engmod._SCRIPTS_CACHE["at"] < 0)
+        d9 = tmpdir(); (d9 / phone.CMD_QUEUE_FILE).write_text("{坏的", encoding="utf-8")
+        check("run_now/echo_farm/缓存/坏队列",
+              ((len(phone.CmdQueue(d10)), ao(rc10), rc10[0]["text"], "跑完不会接着开" in rc10[1]["text"], notes10.sent, len(pushed10) >= 1, dr10),
+               (ap11, len(phone.CmdQueue(d11))), (dr12, ap12, ao(modes.receipts(d12))), inv,
+               (len(phone.CmdQueue(d9)), _raises(lambda: phone.CmdQueue(d9).add(_order("set_config", "z1", value="1"))),
+                (d9 / phone.CMD_QUEUE_FILE).read_text(encoding="utf-8"), (d9 / (phone.CMD_QUEUE_FILE + ".bad")).read_text(encoding="utf-8"))),
+              ((0, [("run_now", False), ("echo_farm", False)], "「现在就跑一趟」没执行：这时正在跑，这一趟就是", True, [], True, 0),
+               (["set_config:1-7", "run_now"], 0), (1, [], [("run_now", False)]), [True, True], (0, True, "{坏的", "{坏的")))
+
+        pushed14 = []; d14, eng14, fn14 = fresh(pushed=pushed14); t0 = int(time.time()) - 600
+        fn14(_order("set_config", "e1", sent=t0, value="1-7")); fn14(_order("set_config", "e2", sent=t0 + 300, value="1-7"))
+        d14_mid = (len(phone.CmdQueue(d14)), [(r.get("queued"), r["sent"]) for r in modes.receipts(d14)], list(pushed14))
+        fn14(_order("set_config", "e3", value="TO-5")); eng14.busy = False; APPLIED.clear(); fn14.drain(); fin14 = finals(d14)
+        eng14.busy = True; APPLIED.clear(); fn14(_order("set_config", "e2", sent=t0 + 300, value="1-7")); eng14.busy = False; fn14.drain()
+        d15, _, fn15 = fresh()
+        for mid, on in (("f1", True), ("f2", False), ("f3", True), ("f4", True)): fn15(_order("weekly_boss", mid, name="基建", on=on))
+        with _patched((_snap, "read_runtime", lambda: {}), (_plan, "next_plan", lambda d: "")):
+            st14 = phone.state_payload(types.SimpleNamespace(automas_dir=str(tmpdir()), maaend_dir=str(tmpdir()), okww_dir=str(tmpdir())), d14)
+        check("D207去重/开关序列/payload透传",
+              (d14_mid, APPLIED, [(r["action"], r["ok"], "queued" in r) for r in fin14], fin14[0]["sent"],
+               [i["body"]["on"] for i in phone.CmdQueue(d15)._read()["items"]],
+               st14["relay"]["最近指令"] == modes.receipts(d14), [r.get("queued") for r in st14["relay"]["最近指令"] if r.get("queued")]),
+              ((1, [(True, hm(t0)), (True, hm(t0 + 300))], ["指令排队", "指令排队"]), [], [("set_config", True, False)] * 2, hm(t0 + 300),
+               [True, False, True], True, [True, True, True]))
+
+        C.apply_command = lambda b: ((False, "刷取关卡：找不到 TO-9") if b.get("value") == "TO-9" else (True, f"刷取关卡：{b.get('value')}"))
+        df, engf, nf = tmpdir(), _Eng(True), Notes3(); fnf = phone._make_phone_cmd(engf, nf, Log(), FakeHb(), phone.StatePusher(lambda w: True), df)
+        fnf(_order("set_config", "m1", value="TO-9")); fnf(_order("set_config", "m2", value="1-7")); bs = list(nf.sent); engf.busy = False; fnf.drain()
+        ex_res = []
+        for ok_v in (False, True):
+            n3 = Notes3()
+            phone._phone_execute(lambda b, ok=ok_v: (ok, "msg"), n3, logging.getLogger("ark.test_phone"), lambda *a, **k: None, lambda *a, **k: None, {"action": "set_stage"}, "set_stage", None, True)
+            ex_res.append((n3.sent[0][0], n3.sent[0][2], route_of(n3.sent[0][0], alert=n3.sent[0][2]) if not ok_v else "ok"))
+        check("失败进群与_phone_execute路由", (bs, [(t, b, a, route_of(t, alert=a)) for t, b, a in nf.sent], ao(finals(df)), ex_res),
+              ([], [(texts.CONFIG_FAILED, "刷取关卡：找不到 TO-9", True, "group")], [("set_config", False), ("set_config", True)],
+               [(texts.CONFIG_FAILED, True, "group"), (texts.CONFIG_CHANGED, False, "ok")]))
+
+        # Receipts + stamp/sent + receipt_target
+        dr_dir = tmpdir(); r_emp = modes.receipts(dr_dir)
+        modes.add_receipt(dr_dir, "skip_shutdown", True, "ok"); modes.add_receipt(dr_dir, "set_stage", False, "bad"); r2 = modes.receipts(dr_dir)
+        for i in range(20): modes.add_receipt(dr_dir, "x", True, str(i))
+        grab = _hook(phone.log, _Logs(), logging.INFO)
+        T = int(datetime(2026, 9, 30, 8, 46, 23, tzinfo=SERVER_TZ).timestamp())
+        ENV, SKIP, SAID = {"id": "rkCjnh9nJkyU", "time": T + 2, "event": "message"}, {"action": "skip_today", "queue": "晚班"}, "跳过晚班"
+        body = phone.stamp({"ts": T, "body": dict(SKIP)}, ENV, "live"); ln = grab.lines()[-1]; nb = len(grab.lines())
+        phone.stamp({"ts": T, "body": {"action": "refresh"}}, ENV, "live"); phone.stamp({"ts": T, "body": {"action": "watch"}}, ENV, "live"); na = len(grab.lines())
+        def run_s(sb):
+            ds, got = tmpdir(), []; C.apply_command = lambda b: (got.append(dict(b)), (True, SAID))[1]
+            phone._make_phone_cmd(_Eng(False), _Notes(), Log(), FakeHb(), lambda *_: None, ds)(sb); return got, modes.receipts(ds)[-1]
+        g1, r_lv = run_s(phone.stamp({"ts": T, "body": dict(SKIP)}, ENV, "live"))
+        g2, r_bl = run_s(phone.stamp({"ts": T, "body": dict(SKIP)}, ENV, "backlog")); bl_ln = grab.lines()[-1]
+        g3, r_ol = run_s(dict(SKIP)); u_old = phone.unpack("p", json.dumps({"v": 1, "kind": "cmd", "pin": "p", "ts": T, "body": {"action": "x"}}), now=T + 30 * 3600)
+        old_ln = grab.lines()[-1]; phone.log.removeHandler(grab)
+        T2, MENU, MODE = 1762570800, "终末地:AutoEssence/AutoEssenceMenu", "终末地:AutoEssence/AutoEssenceObtainMode"
+        dt1, dt2 = tmpdir(), tmpdir(); modes.add_receipt(dt1, "set_master", True, "a", sent=T2, target=MENU); modes.add_receipt(dt1, "set_master", True, "b", sent=T2 + 1, target=MODE); modes.add_receipt(dt2, "refresh", True, "已刷新")
+        g_t1, g_t2 = json.loads((dt1 / modes._RECEIPTS).read_text(encoding="utf-8")), json.loads((dt2 / modes._RECEIPTS).read_text(encoding="utf-8"))
+        seen_t = []
+        phone._phone_execute(lambda b: (True, "改好了"), _Notes(), logging.getLogger("ark.test_phone"), lambda *a, **k: None,
+                             lambda a, s, ok, m, **k: seen_t.append((a, s, k.get("target"))), {"action": "set_config", "script": "MAA", "path": "Stage.Stage", "value": "1-7"}, "set_config", T2, True)
+        check("回执/stamp/receipt_target",
+              ((r_emp, [(x["action"], x["ok"]) for x in r2], all(len(x["at"]) == 11 for x in r2), len(modes.receipts(dr_dir)), modes.receipts(dr_dir)[-1]["text"]),
+               (ln.startswith("📱 收到手机指令 skip_today："), all(p in ln for p in ("09-30 08:46:23 发出", "ntfy 09-30 08:46:25 收到", "rkCjnh9nJkyU")),
+                ln.endswith("在线收到"), (body["_meta"]["sent"], body["_meta"]["ntfy_id"], body["_meta"]["via"]), {k: v for k, v in body.items() if k != "_meta"}, na == nb),
+               (g1, r_lv.get("sent"), r_lv["text"], g2, r_bl.get("sent"), r_bl["text"], bl_ln.endswith("开机读信箱积压"), g3, "sent" in r_ol, u_old, "09-30 08:46:23 发出" in old_ln),
+               ([r["sent"] for r in g_t1], [r["ts"] for r in g_t1], [r["target"] for r in g_t1], sorted(g_t1[0]), sorted(g_t2[0]),
+                [phone.receipt_target(b) for b in ({"action": "set_master", "game": "终末地", "path": "AutoEssence/AutoEssenceMenu"},
+                                                   {"action": "set_config", "script": "MaaEnd", "path": "Task.IfProtocolSpace"},
+                                                   {"action": "skip_today", "queue": "晚班"}, {"action": "unskip_today", "queue": "早班"}, {"action": "run_now", "queue": "早班"})], seen_t)),
+              (([], [("skip_shutdown", True), ("set_stage", False)], True, modes.RECEIPTS_KEEP, "19"),
+               (True, True, True, (T, "rkCjnh9nJkyU", "live"), SKIP, True),
+               ([SKIP], "09-30 08:46", SAID, [SKIP], "09-30 08:46", SAID, True, [SKIP], False, None, True),
+               ([g_t1[0]["sent"]] * 2, [T2, T2 + 1], [MENU, MODE], sorted(["at", "at_iso", "action", "ok", "text", "sent", "sent_iso", "ts", "target"]),
+                sorted(["at", "at_iso", "action", "ok", "text"]), [MENU, "MaaEnd:Task.IfProtocolSpace", "晚班", "早班", ""], [("set_config", T2, "MAA:Stage.Stage")])))
+    finally: C.apply_command = REAL_APPLY
+
+
+def _part_heartbeat_suite():
+    """Heartbeat thread loop + COS heartbeat (key, headers, quota, failure/recovery, bye, loop)."""
+    from ark_relay.features import phone
+    from ark_relay.features.evidence import Cos
+
+    def wait_for(pred, limit=5.0):
+        end = time.monotonic() + limit
+        while not pred() and time.monotonic() < end: time.sleep(0.005)
+
+    sent, stop = [], {"v": False}; hb = phone.Heartbeat("t", tmpdir(), post=lambda p, t: sent.append(t)); hb._slice_s = 0.005
+    th = threading.Thread(target=hb.loop, args=(lambda: stop["v"],), daemon=True); th.start(); wait_for(lambda: sent)
+    f_hb = list(sent); sent.clear(); hb.watch(); time.sleep(0.06); no_dup = list(sent)
+    hb._last = time.time() - phone.HB_KICK_GAP - 1; hb.watch(); wait_for(lambda: sent)
+    kicked, cnt, iv0 = list(sent), hb.sent_today(), hb.interval(); hb.quota.add("state", phone.HB_FAST_UNTIL); iv1 = hb.interval()
+    stop["v"] = True; th.join(5); direct = []; phone.Heartbeat("t", tmpdir(), post=lambda p, t: direct.append(t)).loop(lambda: True)
+    bad = phone.Heartbeat("t", tmpdir(), post=lambda *_: (_ for _ in ()).throw(OSError("net")))
+    check("纯ntfy心跳循环与bye", (f_hb, no_dup, kicked, cnt, iv0, iv1, th.is_alive(), sent[-1], bad.beat(), direct),
+          (["hb"], [], ["hb"], 2, phone.HEARTBEAT_SEC, phone.HB_SLOW_SEC, False, "bye", False, ["hb", "bye"]))
+
+    COS, net = Cos("AKIDtest", "secret", "ark-evidence-1", "ap-shanghai"), _Net(); fake_u = _use_net(net)
+    def bodies(): return [json.loads(b) for _, _, b, _ in net.sent]
+    def beater(post=None):
+        return phone.Heartbeat(TOPIC, tmpdir(), cos=COS, post=(lambda p, t: post.append(t)) if post is not None else (lambda *_: (_ for _ in ()).throw(OSError("net"))))
+    logs = _hook(phone.log, _Logs()); key = phone.hb_key(TOPIC)
+    posted: list[str] = []; hb_c = beater(posted); t0 = int(time.time()); ok = hb_c.beat()
+    url, _, body, h = net.sent[0]; b = json.loads(body)
+    net.sent.clear(); r_nb = (beater().beat(), len(net.sent))
+    net.sent.clear(); posted.clear(); full = beater(posted); full.quota.mark_full(); ok_f = full.beat(); ev1 = bodies()[0]["every"]
+    full.quota.add("hb", phone.HB_SLOW_UNTIL); net.sent.clear(); full.beat(); ev2 = bodies()[0]["every"]
+    net.sent.clear(); posted.clear(); logs.clear(); net.fail = urllib.error.URLError("网断了"); flaky = beater(posted)
+    ok_fl = flaky.beat(); flaky.beat(); flaky.beat(); cos_ls = [m for m in logs.lines(logging.INFO) if "写进腾讯云存储" in m]
+    net.fail = urllib.error.HTTPError(f"https://{COS.host}/{key}", 403, "F", None, None); r403 = flaky.cos_beat()
+    net.fail = None; logs.clear(); r_rec = flaky.cos_beat(); infos, w_fl = logs.lines(logging.INFO), logs.warnings()
+    order: list[str] = []; net.sent.clear(); stopper = phone.Heartbeat(TOPIC, tmpdir(), post=lambda p, t: order.append("ntfy:" + t), cos=COS)
+    orig_u = net.urlopen; fake_u.request.urlopen = lambda req, timeout=None: (order.append("cos"), orig_u(req, timeout))[1]
+    stopper.bye(); bye1 = bodies()[-1].get("bye"); fake_u.request.urlopen = orig_u; net.sent.clear(); beater().bye(); bye2 = bodies()[-1].get("bye")
+    net.sent.clear(); posted.clear(); lp = beater(posted); lp._slice_s = 0.005; stop2 = {"v": False}
+    th2 = threading.Thread(target=lp.loop, args=(lambda: stop2["v"],), daemon=True); th2.start(); wait_for(lambda: posted and len(net.sent) >= 1)
+    s_init = (list(posted), len(net.sent)); lp.watch(); wait_for(lambda: len(net.sent) >= 2); s_w = (list(posted), len(net.sent))
+    lp._cos_last = time.time() - phone.HB_COS_SEC - 1; wait_for(lambda: len(net.sent) >= 3); s_30 = (list(posted), len(net.sent) >= 3)
+    lp.quota.mark_full(); nb = len(net.sent); lp.watch(); wait_for(lambda: len(net.sent) > nb); s_f = (list(posted), len(net.sent) > nb)
+    stop2["v"] = True; th2.join(5); bye3 = bodies()[-1].get("bye")
+    net.sent.clear(); posted.clear(); plain_hb = phone.Heartbeat(TOPIC, tmpdir(), post=lambda p, t: posted.append(t)); plain_hb.beat(); plain_hb.bye()
+    check("COS心跳全路径",
+          ((key, phone.hb_key("  TOPIC-ABC \n")),
+           (ok, url, h.get("x-cos-acl"), h.get("cache-control"), h.get("authorization", "").startswith("q-sign-algorithm=sha1&q-ak=AKIDtest"),
+            t0 <= b["at"] <= int(time.time()), b["every"], b["cos_every"], "bye" in b),
+           r_nb, (ok_f, ev1, ev2), (ok_fl, len(cos_ls), "网断了" in cos_ls[0], r403, r_rec, [m.splitlines()[0].split("（")[0] for m in infos if "腾讯云" in m], w_fl, "网断了" in infos[-1]),
+           (order, bye1, bye2), (s_init, s_w, s_30, s_f, th2.is_alive(), bye3), (posted, net.sent, plain_hb.cos_beat())),
+          ((phone.state_key(TOPIC)[:-5] + ".hb.json", key),
+           (True, f"https://{COS.host}/{key}", "public-read", "no-store", True, True, phone.HEARTBEAT_SEC, phone.HB_COS_SEC, False),
+           (False, 1), (False, phone.HB_SLOW_SEC, phone.HB_CRAWL_SEC), (True, 1, True, False, True, ["心跳又写得进腾讯云了"], [], True),
+           (["ntfy:bye", "cos"], True, True), ((["hb"], 1), (["hb"], 2), (["hb"], True), (["hb"], True), False, True), (["hb", "bye"], [], False)))
+
+
+def _part_commands_gates():  # noqa: C901
+    """README table parity, 4 write gates, FakeMas/BackendMas, queue skip/restore, TaskCreateIn, v5.7 & estop_kill."""
+    ROOT = Path(__file__).resolve().parents[1]
+    code, doc = (ROOT / "ark_relay" / "features" / "commands.py").read_text(encoding="utf-8"), (ROOT / "README.md").read_text(encoding="utf-8")
+    allowed = {x.strip().strip('"') for m in re.finditer(r"^(REVERSIBLE|MUTATING) = \{([^}]*)\}", code, re.M | re.S) for x in m.group(2).split(",") if x.strip()}
+    listed = set(re.findall(r"^\| `(\w+)` \|", doc, re.M))
+    check("README命令表与白名单一致", (bool(allowed), allowed - listed, listed - allowed), (True, set(), set()))
+
+    STATE, AUTOMAS = tmpdir(), tmpdir(); os.environ["ARK_STATE_DIR"], os.environ["ARK_AUTOMAS_DIR"] = str(STATE), str(AUTOMAS)
+    from ark_relay.core import config as _config, mastercfg as masuser, texts, winproc
+    from ark_relay.core.config import SERVER_TZ
+    from ark_relay.core.statestore import StateStore
+    from ark_relay.features import commands, modes, okww_overlay, preupdate, redbutton
+
+    SID, UID, EID = "59da8762-8fa7-4f2b-9c1e-000000000001", "b0c1d2e3-0000-0000-0000-000000000002", "6e7f8091-0000-0000-0000-000000000003"
+    def sample():
+        return {"order": [{"uid": SID, "type": "MaaConfig"}, {"uid": EID, "type": "MaaEndConfig"}],
+                "data": {SID: {"Info": {"Name": "MAA"}, "users": {"order": [{"uid": UID, "type": "MaaUserConfig"}],
+                               "data": {UID: {"Info": {"RunTimesLimit": 3}, "Stage": {"Stage": "AT-4", "StageMode": "Fixed", "MedicineNumb": 0}, "Task": {"Annihilation": "Close"}}}}},
+                         EID: {"Info": {"Name": "MaaEnd"}, "Game": {"WaitTime": 60}}}}
+    CFG, BAKS = AUTOMAS / "config" / masuser.SCRIPTS, STATE / "backups" / masuser.SCRIPTS
+    saved_refusal, commands._stage_refusal = commands._stage_refusal, (lambda s: "")
+    def reset_cfg(data=None):
+        CFG.parent.mkdir(parents=True, exist_ok=True)
+        for old in BAKS.glob(f"{masuser.SCRIPTS}.*.bak"): old.unlink()
+        raw = json.dumps(sample() if data is None else data, ensure_ascii=False, indent=2); CFG.write_text(raw, encoding="utf-8"); return raw
+    def cfg_raw(): return CFG.read_text(encoding="utf-8")
+    def backups(): return sorted(BAKS.glob(f"{masuser.SCRIPTS}.*.bak")) + sorted(CFG.parent.glob(f"{masuser.SCRIPTS}.bak*"))
+    def offline_mas(path, body=None, timeout=20): raise urllib.error.URLError(ConnectionRefusedError(61, "refused"))
+    def with_mas(fake, fn):
+        sv, commands._mas = commands._mas, fake
+        try: return fn()
+        finally: commands._mas = sv
+
+    # Gate 1 & 2
+    bad_acts = [(ok, "不在允许的清单里" in msg, bool(b) and isinstance(b, str) and b in msg)
+                for b in ("format_disk", "poweroff_now", "", "SET_STAGE", "set stage", "run_now; rm -rf", "set_config2", None, 123)
+                for ok, msg in [commands.apply_command({"action": b, "confirmed": True})]]
+    commands._mas = offline_mas
+    minimal = {"set_stage": {"value": ""}, "set_medicine": {"value": None}, "set_wait_time": {"value": None}, "set_config": {}, "set_master": {},
+               "run_now": {}, "skip_today": {}, "unskip_today": {}, "debug_mode": {"off": True}, "alarm_hold": {"off": True}, "weekly_boss": {},
+               "echo_farm": {"boss": 1, "until": "08:30"}, "echo_farm_stop": {}, "echo_farm_until": {"until": "21:00"},
+               "skip_shutdown": {"off": True}, "tacet_shots": {"on": False}, "monthcard": {"game": "明日方舟", "left": 3}}
+    mut_ref = []
+    for act in sorted(commands.MUTATING):
+        bf = reset_cfg(); ok, msg = commands.apply_command({"action": act, "value": "1-7", "queue": "早班", "script": "MAA", "path": "Info.Stage", "game": "MAA"})
+        mut_ref.append((ok, "人工确认" in msg, act in msg, cfg_raw() == bf, backups()))
+    reset_cfg()
+    check("闸门1&2白名单/分支/确认",
+          (all(x == (False, True, False) for x in bad_acts), commands.apply_command({"confirmed": True})[0],
+           "不在允许的清单里" in commands.apply_command({"action": " set_stage "})[1],
+           commands.ALLOWED == (commands.REVERSIBLE | commands.MUTATING), commands.REVERSIBLE & commands.MUTATING,
+           sorted(minimal) == sorted(commands.ALLOWED),
+           [a for a in sorted(commands.ALLOWED) if (reset_cfg(), commands.apply_command({"action": a, "confirmed": True, **minimal[a]})[1].startswith("未处理的动作"))[1]],
+           all(x == (False, True, False, True, []) for x in mut_ref), commands.apply_command({"action": "skip_shutdown"})[0]),
+          (True, False, False, True, set(), True, [], True, True))
+
+    # Stage/medicine/wait + backend error + toggle_task + Gate 3 & 4
+    before = reset_cfg(); ok_i, msg_i = commands._set_stage('AT-4","MedicineNumb":99'); ok_s, msg_s = commands._set_stage("to-5")
+    st_ok = (ok_i, "不合法" in msg_i, ok_s, msg_s, cfg_raw() == before.replace('"Stage": "AT-4"', '"Stage": "TO-5"'),
+             len(backups()), sorted(p.name for p in CFG.parent.iterdir()), backups()[0].read_text(encoding="utf-8") == before)
+    reset_cfg(); noop_s = (commands._set_stage("AT-4"), backups())
+    two = sample(); two["data"][SID]["users"]["order"].insert(0, {"uid": "off-uid", "type": "MaaUserConfig"})
+    two["data"][SID]["users"]["data"]["off-uid"] = {"Info": {"Status": False}, "Stage": {"Stage": "1-7"}}
+    reset_cfg(two); ok2, _ = commands._set_stage("CE-6"); doc2 = masuser.loads(cfg_raw())
+    twin = sample(); twin["order"].append({"uid": "twin-sid", "type": "MaaConfig"}); twin["data"]["twin-sid"] = json.loads(json.dumps(twin["data"][SID]))
+    btw = reset_cfg(twin); oktw, msgtw = commands._set_stage("CE-6"); CFG.unlink(); nof = commands._set_stage("1-7")[0]
+    reset_cfg(); rng = (commands._set_medicine(0), commands._set_medicine(3), commands._set_wait_time(60)[0], commands._set_wait_time(600))
+    err_bk = []
+    for exc in (TimeoutError("timed out"), urllib.error.HTTPError("http://x", 500, "err", {}, None)):
+        for fn in (lambda: commands._set_stage("CE-6"), lambda: commands._set_medicine(3), lambda: commands._set_wait_time(120)):
+            b = reset_cfg(); ok, msg = with_mas(lambda p, body=None, timeout=20, e=exc: (_ for _ in ()).throw(e), fn)
+            err_bk.append((ok, "调度程序没应答" in msg, cfg_raw() == b, backups()))
+    bt = reset_cfg()
+    check("关卡/理智药/等待/后端慢/toggle_task",
+          ((all(bool(commands._STAGE_RE.match(g)) for g in ("TO-5", "CE-6", "1-7", "LS-6", "AT-4", "S4-1", "H8-4")),
+            any(bool(commands._STAGE_RE.match(b)) for b in ("", "TO5", "TO-", "-5", "1-7-3", "TO-5 ", " TO-5", "ANNIHILATION-1", "1-7; rm -rf /", "剿灭-1", "TOOOO-5", 'AT-4","MedicineNumb":99'))),
+           st_ok, noop_s, (ok2, doc2["data"][SID]["users"]["data"][UID]["Stage"]["Stage"], doc2["data"][SID]["users"]["data"]["off-uid"]["Stage"]["Stage"], oktw, "预期恰好 1 个" in msgtw, nof),
+           (all(not commands._set_medicine(x)[0] and "不是整数" in commands._set_medicine(x)[1] for x in (None, "很多", "3.5", [3])),
+            all(not commands._set_medicine(x)[0] for x in (-1, 1000, 99999, True, 3.5)),
+            all(not commands._set_wait_time(x)[0] for x in (0, 30, 59, 601, "六十", True, 60.5)), "60" in commands._set_wait_time(59)[1]),
+           rng, all(x == (False, True, True, []) for x in err_bk),
+           commands.apply_command({"action": "toggle_task", "name": "自动战斗", "on": True, "confirmed": True}), cfg_raw() == bt),
+          ((True, False), (False, True, True, "刷取关卡：AT-4 → TO-5", True, 1, [masuser.SCRIPTS], True),
+           ((True, "已经是这个状态，无需改动"), []), (True, "CE-6", "1-7", False, True, False), (True, True, True, True),
+           ((True, "已经是这个状态，无需改动"), (True, "理智药上限：0 个 → 3 个"), True, (True, "终末地启动后等待：60 秒 → 600 秒")),
+           True, (False, texts.action_not_allowed("toggle_task")), True))
+
+    before = reset_cfg()
+    def add_k(r): d = json.loads(r); d["data"][SID]["Info"]["凭空造的"] = 1; return json.dumps(d, ensure_ascii=False, indent=2)
+    def del_k(r): d = json.loads(r); del d["data"][EID]["Game"]["WaitTime"]; return json.dumps(d, ensure_ascii=False, indent=2)
+    sr_res = [(ok, w in msg, cfg_raw() == before) for edit, exp, w in (
+        (lambda r: r.replace('"Fixed"', '"Auto"'), 2, "和预期不符"),
+        (lambda r: r.replace('"AT-4"', '"1-7"').replace('"MedicineNumb": 0', '"MedicineNumb": 99'), 1, "改动 2"),
+        (add_k, 1, "新增 1"), (del_k, 0, "删除 1"), (lambda r: (_ for _ in ()).throw(ValueError("正则")), 1, "生成改动失败"), (lambda r: r[:-3], 1, "YAML 非法"))
+        for ok, msg in [commands._safe_rewrite(CFG, edit, expect_changed=exp)]]
+    CFG.write_text("{坏", encoding="utf-8"); oky, msgy = commands._safe_rewrite(CFG, lambda r: r, expect_changed=1)
+    before = reset_cfg(); svw = commands.atomic_write_text; commands.atomic_write_text = lambda *a, **k: (_ for _ in ()).throw(OSError("满"))
+    okw, msgw = commands._safe_rewrite(CFG, lambda r: r.replace('"Fixed"', '"Auto"'), expect_changed=1); commands.atomic_write_text = svw
+    af, bf = commands._flatten({"x": [1, 2]}), commands._flatten({"x": [2, 1]})
+    check("闸门3&4 diff/flatten/humanize",
+          (all(x == (False, True, True) for x in sr_res), (oky, "不是合法 YAML" in msgy, okw, "原文件没动" in msgw, cfg_raw() == before),
+           (commands._flatten({"a": {"b": 1}}), commands._flatten({"a": [10, 20]}), commands._flatten({"a": [{"b": True}]}), commands._flatten({}), commands._flatten({"a": None}),
+            {k for k in af.keys() & bf.keys() if af[k] != bf[k]}),
+           [commands._humanize(p, o, n) for p, o, n in ((f"/{SID}/Game/WaitTime", 60, 120), (f"/{SID}/Info/MedicineNumb", 0, 3), (f"/{SID}/Info/Stage", "AT-4", "TO-5"), ("/x/TimeEnabled", True, False), (f"/{SID}/Info/SomethingNew", 1, 2))],
+           any(SID in commands._humanize(f"/{SID}/Info/{f}", 1, 2) for f in ("Stage", "MedicineNumb", "WaitTime", "Annihilation", "TimeEnabled", "Enabled", "RunTimesLimit", "StageMode"))),
+          (True, (False, True, False, True, True), ({'/a/b': 1}, {'/a[0]': 10, '/a[1]': 20}, {'/a[0]/b': True}, {}, {'/a': None}, {'/x[0]', '/x[1]'}),
+           ["终末地启动后等待：60 秒 → 120 秒", "理智药上限：0 个 → 3 个", "刷取关卡：AT-4 → TO-5", "队列定时：开 → 关", "SomethingNew：1 → 2"], False))
+
+    # BackendMas + FakeQueueMas + dispatch/422
+    MAAEND_SID = "3e5d0000-0000-0000-0000-0000000maaend"
+    ALL_DAYS = list(commands.WEEKDAYS); TODAY = commands.WEEKDAYS[datetime.now(tz=SERVER_TZ).weekday()]
+    NOT_TODAY = [d for d in ALL_DAYS if d != TODAY]; today = datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d")
+    class FakeMas:
+        def __init__(self, *, honour=True, refuse=None, stuck=False, ref422=False):
+            self.calls, self.honour, self.refuse, self.stuck, self.ref422 = [], honour, refuse, stuck, ref422
+            self.scripts = {SID: {"Info": {"Name": "MAA"}}, "s-okww": {"Info": {"Name": "OK-WW"}},
+                            MAAEND_SID: {"Info": {"Name": "MaaEnd"}, "Game": {"WaitTime": 60, "Path": "D:/x"}, "Run": {"RunTimesLimit": 3}}}
+            self.users = {SID: {UID: {"Info": {}, "Stage": {"Stage": "AT-4", "MedicineNumb": 0}}}}
+            self.queues = {"queue-0001": {"Info": {"Name": "早班"}}}
+            self.items = {"u1": {"Info": {"ScriptId": "s-endfield"}, "Schedule": {"Days": list(ALL_DAYS)}},
+                          "u2": {"Info": {"ScriptId": SID}, "Schedule": {"Days": list(ALL_DAYS)}}, "u3": {"Info": {"ScriptId": "s-wuwa"}}}
+            self.order, self.writes = ["u1", "u2", "u3"], []
+        def _merge(self, dst, src):
+            for k, v in src.items():
+                if isinstance(v, dict) and isinstance(dst.get(k), dict): self._merge(dst[k], v)
+                else: dst[k] = v
+        def __call__(self, path, body=None, timeout=20):
+            body = body or {}; self.calls.append((path, body))
+            if self.refuse and path in ("/api/scripts/update", "/api/scripts/user/update"): return {"code": 500, "status": "error", "message": self.refuse}
+            if path == "/api/scripts/get": return {"code": 200, "data": json.loads(json.dumps(self.scripts))}
+            if path == "/api/scripts/user/get": return {"data": self.users.get(body["scriptId"], {})}
+            if path == "/api/scripts/user/update":
+                if self.honour: self._merge(self.users[body["scriptId"]][body["userId"]], body["data"])
+                return {"code": 200, "status": "success"}
+            if path == "/api/scripts/update":
+                if self.honour: self._merge(self.scripts[body["scriptId"]], body["data"])
+                return {"code": 200, "status": "success"}
+            if path == "/api/queue/get": return {"data": self.queues}
+            if path == "/api/queue/item/get": return {"index": [{"uid": u} for u in self.order], "data": json.loads(json.dumps(self.items))}
+            if path in ("/api/queue/item/delete", "/api/queue/item/add", "/api/queue/item/order"): raise AssertionError(path)
+            if path == "/api/queue/item/update":
+                self.writes.append(body["data"])
+                if not self.stuck:
+                    for sec, val in body["data"].items(): self.items[body["queueItemId"]].setdefault(sec, {}).update(val)
+                return {"status": "success"}
+            if path == "/api/dispatch/start":
+                if self.ref422: raise urllib.error.HTTPError(path, 422, "Unprocessable Entity", {}, None)
+                return {"status": "success"}
+            raise AssertionError(path)
+        def wrote(self): return [c for c in self.calls if c[0] == "/api/scripts/user/update"]
+        def script_writes(self): return [c for c in self.calls if c[0] == "/api/scripts/update"]
+        def starts(self): return [c[1] for c in self.calls if c[0] == "/api/dispatch/start"]
+
+    def sc(fk, **b): return with_mas(fk, lambda: commands._set_config(b))
+    f1, f2, f3, f4 = FakeMas(), FakeMas(), FakeMas(), FakeMas()
+    r_np, r_ns, r_eq, r_ok = sc(f1, script="MAA", path="Info.凭空", value=1), sc(f2, script="无", path="Info.Stage", value="1-7"), sc(f3, script="MAA", path="Info.Stage", value="AT-4"), sc(f4, script="maa", path="Info.Stage", value="1-7")
+    before = reset_cfg(); b = FakeMas()
+    b_leaf = FakeMas(); del b_leaf.scripts[MAAEND_SID]["Game"]["WaitTime"]
+    b_nom = FakeMas(); del b_nom.scripts[MAAEND_SID]
+    b_emp = FakeMas(); b_emp.scripts = {}
+    ref_chk = []
+    for fn in (lambda: commands._set_stage("TO-5"), lambda: commands._set_medicine(5), lambda: commands._set_wait_time(200)):
+        bc = reset_cfg(); o1, m1 = with_mas(FakeMas(honour=False), fn); o2, m2 = with_mas(FakeMas(refuse="忙"), fn)
+        ref_chk.append((o1, "写了但没生效" in m1, o2, "忙" in m2, cfg_raw() == bc, backups()))
+    reset_cfg()
+    check("BackendMas在线/离线/set_config/_dig/_nest",
+          ((sc(FakeMas(), script="MAA")[0], sc(FakeMas(), script="MAA", path="Info.Stage")[1],
+            (r_np[0], "已拒绝" in r_np[1] and "不会自己新建" in r_np[1], f1.wrote()), (r_ns[0], "找不到脚本" in r_ns[1], f2.wrote()),
+            (r_eq[0], f3.wrote()), (r_ok, len(f4.wrote()), f4.wrote()[0][1]["data"]),
+            (sc(FakeMas(honour=False), script="MAA", path="Info.Stage", value="1-7")[0], "配置被锁" in sc(FakeMas(refuse="配置被锁"), script="MAA", path="Info.Stage", value="1-7")[1])),
+           (with_mas(b, lambda: commands._set_stage("to-5")), b.users[SID][UID]["Stage"]["Stage"], with_mas(FakeMas(), lambda: commands._set_stage("AT-4")),
+            with_mas(b, lambda: commands._set_medicine(3)), with_mas(b, lambda: commands._set_wait_time(120)), b.scripts[MAAEND_SID]["Game"],
+            with_mas(FakeMas(), lambda: commands._set_wait_time(60)), with_mas(b_leaf, lambda: commands._set_wait_time(120))[0], b_leaf.script_writes(),
+            with_mas(b_nom, lambda: commands._set_wait_time(120))[0], with_mas(b_emp, lambda: commands._set_stage("TO-5"))[0]),
+           all(x == (False, True, False, True, True, []) for x in ref_chk),
+           (with_mas(offline_mas, lambda: commands._set_stage("TO-5")), len(backups()), with_mas(offline_mas, lambda: commands._set_wait_time(90)), masuser.loads(cfg_raw())["data"][EID]["Game"]["WaitTime"]),
+           (commands._dig({"Info": {"Stage": "AT-4"}}, "Info.Stage"), all(_raises(lambda p=p: commands._dig({"Info": {"Stage": "AT-4"}}, p)) for p in ("Info.Nope", "Nope.Stage", "Info.Stage.More")),
+            commands._nest("Task.IfFight", True), commands._nest("Stage", "1-7"))),
+          ((False, "set_config 需要 value", (False, True, []), (False, True, []), (True, []), ((True, "maa 的 Info.Stage：'AT-4' → '1-7'"), 1, {"Stage": {"Stage": "1-7"}}), (False, True)),
+           ((True, "刷取关卡：AT-4 → TO-5（调度程序已确认）"), "TO-5", (True, "已经是这个状态，无需改动"), (True, "理智药上限：0 个 → 3 个（调度程序已确认）"),
+            (True, "终末地启动后等待：60 秒 → 120 秒（调度程序已确认）"), {"WaitTime": 120, "Path": "D:/x"}, (True, "已经是这个状态，无需改动"), False, [], False, False),
+           True, ((True, "刷取关卡：AT-4 → TO-5"), 1, (True, "终末地启动后等待：60 秒 → 90 秒"), 90), ("AT-4", True, {"Task": {"IfFight": True}}, {"Stage": "1-7"})))
+
+    KEY = f"skip_day:{today}"; StateStore(STATE).pop("queues", KEY)
+    def skp(): return StateStore(STATE).get("queues", KEY)
+    check("skip_today",
+          (commands._skip_today("早班", "2020-01-01")[0], skp(), commands._skip_today("新队列")[0], skp(), commands._skip_today("晚班", today)[0], skp(),
+           commands._skip_today("早班", today)[0], skp(), modes.unskip(STATE, None, "早班")[0], skp(), modes.unskip(STATE, None, "早班")[0], "晚班" in modes.unskip(STATE, None, "早班")[1]),
+          (False, None, True, ["早班"], True, ["早班", "晚班"], True, ["早班", "晚班"], True, ["晚班"], False, True))
+    StateStore(STATE).pop("queues", KEY)
+
+    q = FakeMas(); rec = with_mas(q, lambda: commands.skip_script_in_queue("早班", "MAA"))
+    q_s1 = ((rec["queueItemId"], rec["position"], rec["days"], rec["day"]), q.order, q.items["u2"]["Schedule"]["Days"], [list(w) for w in q.writes], q.items["u1"]["Schedule"]["Days"],
+            with_mas(q, lambda: commands.skip_script_in_queue("早班", "MAA")), with_mas(q, lambda: commands.restore_script_in_queue(rec)), q.items["u2"]["Schedule"]["Days"],
+            with_mas(q, lambda: commands.restore_script_in_queue(rec)), len(q.writes))
+    q4 = FakeMas(); q4.items["u3"]["Info"]["ScriptId"] = "s-okww"; rec4 = with_mas(q4, lambda: commands.skip_script_in_queue("早班", "OK-WW"))
+    q5 = FakeMas(); q5.items["u2"]["Schedule"]["Days"] = list(NOT_TODAY); q2 = FakeMas()
+    warned = _Logs(); commands.log.addHandler(warned); q3 = FakeMas(stuck=True)
+    try: with_mas(q3, lambda: commands.skip_script_in_queue("早班", "MAA")); raised = ""
+    except RuntimeError as exc: raised = str(exc)
+    q3.items["u2"]["Schedule"]["Days"] = list(NOT_TODAY); r_st = with_mas(q3, lambda: commands.restore_script_in_queue(rec))
+    w_st = [lv for lv, m in warned.recs if "没能把 MAA 的运行日改回去" in m and "早班" in m]; warned.clear()
+    r_leg = with_mas(FakeMas(), lambda: commands.restore_script_in_queue({"queue": "早班", "queueId": "queue-0001", "script": "MAA", "scriptId": SID, "position": 1, "day": "2026-10-10"}))
+    w_leg = [lv for lv, m in warned.recs if "没有原来的运行日" in m and "丢掉" in m]; warned.clear()
+    q6 = FakeMas(); q6.order.remove("u2"); r_gn = with_mas(q6, lambda: commands.restore_script_in_queue(rec))
+    w_gn = [lv for lv, m in warned.recs if "找不到 MAA" in m]; commands.log.removeHandler(warned)
+    check("skip/restore_script_in_queue",
+          (q_s1, (rec4["days"], q4.items["u3"]["Schedule"]["Days"]),
+           (with_mas(q5, lambda: commands.skip_script_in_queue("早班", "MAA")), q5.writes),
+           (with_mas(q2, lambda: commands.skip_script_in_queue("早班", "OK-WW")), q2.writes),
+           (TODAY in raised, r_st, w_st, r_leg, w_leg, r_gn, w_gn)),
+          ((("u2", 1, ALL_DAYS, today), ["u1", "u2", "u3"], NOT_TODAY, [["Schedule"]], ALL_DAYS, None, True, ALL_DAYS, True, 2),
+           (ALL_DAYS, NOT_TODAY), (None, []), (None, []), (True, False, [logging.WARNING], True, [logging.WARNING], False, [logging.WARNING])))
+
+    f_run, f_no = FakeMas(), FakeMas()
+    ok_r, msg_r = with_mas(f_run, lambda: commands.run_script("MAA")); ok_n, _ = with_mas(f_no, lambda: commands.run_script("终末地"))
+    ok_q, msg_q = with_mas(f_run, lambda: commands._run_now("早班")); ok_nq, msg_nq = with_mas(f_run, lambda: commands._run_now("不存在"))
+    ok_off, msg_off = with_mas(offline_mas, lambda: commands._run_now("早班"))
+    r422 = [with_mas(FakeMas(ref422=True), fn) for fn in (lambda: commands.run_script("MAA"), lambda: commands._run_now("早班"))]
+    sv_st, commands._set_stage = commands._set_stage, (lambda *a, **k: (_ for _ in ()).throw(RuntimeError("炸")))
+    ok_ex, msg_ex = commands.apply_command({"action": "set_stage", "value": "1-7", "confirmed": True}); commands._set_stage = sv_st
+    commands._stage_refusal = saved_refusal
+
+    STAGE_V57 = ("Stage.Stage", "Stage.Stage_1", "Stage.Stage_2", "Stage.Stage_3"); api_calls: list = []
+    with _patched((commands, "_stage_refusal", lambda s: f"「{s}」MAA 走不到，修改失败" if s == "YW-4" else ""),
+                  (commands, "_user_item_via_api", lambda s, p, v: (api_calls.append((s, p, v)), ("", "1-7", v))[1])):
+        v57_blk = [(api_calls.clear(), commands._set_config({"script": "MAA", "path": p, "value": "YW-4"}), list(api_calls))[1:] for p in STAGE_V57]
+        v57_ok = [(api_calls.clear(), commands._set_config({"script": sn, "path": p, "value": v})[0], list(api_calls))[1:]
+                  for sn, p, v in (("MAA", "Stage.Stage", "1-7"), ("MAA", "Stage.Stage_1", "-"), ("MAA", "Stage.Stage", "*"), ("MaaEnd", "Stage.Stage", "YW-4"))]
+
+    seen_kills, quiesced = [], []
     def fake_term(names, *, tree=False, timeout=10.0):
-        target = list(names)[0]
-        seen_kills.append((target, tree, timeout))
-        if target == "MAA.exe":
-            return False, "等待超时"
-        if target == "Endfield.exe":
-            raise OSError("access denied")
+        t = list(names)[0]; seen_kills.append((t, tree, timeout))
+        if t == "MAA.exe": return False, "等待超时"
+        if t == "Endfield.exe": raise OSError("access denied")
         return True, ""
+    with _patched((winproc, "terminate_by_name", fake_term), (preupdate, "_okww_quiesce", lambda: quiesced.append(1))): redbutton._estop_kill()
+    with _patched((_config, "IS_WINDOWS", True), (okww_overlay, "okww_running", lambda: False)):
+        with mock.patch.object(winproc, "snapshot", lambda: (winproc.ProcState.UNKNOWN, [])): al_u = redbutton._estop_alive()
+        with mock.patch.object(winproc, "snapshot", lambda: (winproc.ProcState.ALIVE, [_proc(10, "EpicGames.exe"), _proc(20, "client-win64-shipping.exe")])): al_ok = redbutton._estop_alive()
+    check("dispatch/422/v5.7/estop_kill",
+          ((ok_r, "单独开跑" in msg_r, f_run.starts(), [_task_create_in_problems(s) for s in f_run.starts()], bool(_task_create_in_problems({"taskId": SID, "mode": "AutoProxy"})),
+            (ok_n, f_no.starts()), (ok_q, "已开始跑" in msg_q), (ok_nq, "早班" in msg_nq), (ok_off, "取不到队列列表" in msg_off),
+            all(not o and commands.START_SHAPE_REFUSED in m and "Unprocessable" not in m and "HTTP Error" not in m for o, m in r422),
+            texts.plain(commands.START_SHAPE_REFUSED), commands.START_SHAPE_REFUSED in with_mas(offline_mas, lambda: commands.run_script("MAA"))[1],
+            _raises(commands.dispatch_body), _raises(lambda: commands.dispatch_body(script_id="a", queue_id="b")), ok_ex, "执行出错" in msg_ex),
+           all(p in commands._STAGE_PATHS for p in ("Info.Stage", "Info.Stage_1", "Info.Stage_2", "Info.Stage_3", *STAGE_V57)),
+           all(not o and "MAA 走不到" in m and c == [] for (o, m), c in v57_blk),
+           [(o, len(c)) for o, c in v57_ok],
+           ([c[0] for c in seen_kills], all(tr is True and t > 0 for _, tr, t in seen_kills), quiesced, al_u, al_ok)),
+          ((True, True, [{"mode": "AutoProxy", "tasks": {"0": {"uid": "-", "children": {"0": {"uid": SID}}}}}, {"mode": "AutoProxy", "tasks": {"0": {"uid": "queue-0001"}}}], [[], []], True,
+            (False, []), (True, True), (False, True), (False, True), True, [], False, True, True, False, True),
+           True, True, [(True, 1)] * 4, (list(redbutton._ESTOP_EXES), True, [1], ["读不到正在运行的程序列表"], ["Client-Win64-Shipping.exe"])))
 
-    with mock.patch.object(winproc, "terminate_by_name", fake_term), \
-            mock.patch.object(preupdate, "_okww_quiesce", lambda: quiesced.append(1)):
-        redbutton._estop_kill()
-    check("每个目标程序都跑了 terminate_by_name", [c[0] for c in seen_kills], list(redbutton._ESTOP_EXES))
-    check("每次都带 tree=True 且正数 timeout",
-          all(tree is True and isinstance(t, (int, float)) and t > 0 for _, tree, t in seen_kills), True)
-    check("前面失败/OSError 后仍执行了 _okww_quiesce", quiesced, [1])
 
-    print("\n[redbutton._estop_alive UNKNOWN 不误报清空，完整名精确匹配防子串误判]")
-    with mock.patch.object(_config, "IS_WINDOWS", True), mock.patch.object(okww_overlay, "okww_running", lambda: False):
-        with mock.patch.object(winproc, "snapshot", lambda: (winproc.ProcState.UNKNOWN, [])):
-            check("进程表 UNKNOWN 按读不到处理", redbutton._estop_alive(), ["读不到正在运行的程序列表"])
-        rows = [_proc(10, "EpicGames.exe"), _proc(20, "client-win64-shipping.exe")]
-        with mock.patch.object(winproc, "snapshot", lambda: (winproc.ProcState.ALIVE, rows)):
-            check("EpicGames.exe 不误判为 Games.exe，大小写无关匹配鸣潮", redbutton._estop_alive(), ["Client-Win64-Shipping.exe"])
+def _part_resources_and_snapshot():  # noqa: C901
+    """Skland session/multi-role/concurrency, today() ledger rules, snapshot shutdown/degradation, winproc runtime."""
+    from ark_relay.core import skland, texts, winproc
+    from ark_relay.core.ledger import State
+    from ark_relay.features import errwatch, phone, redbutton, resources, snapshot
 
-
-def _part_snapshot_runtime_csv():
-    """snapshot._runtime 走 winproc.any_running，大小写不敏感、完整进程名不截断、UNKNOWN 不伪造全 False。"""
-    from unittest import mock
-
-    from ark_relay.core import winproc
-    from ark_relay.features import redbutton, snapshot
-
-    def with_procs(state, rows, fn):
-        """fn() on a process table of `rows` (winproc answering `state`), the OK-WW cache emptied."""
-        snapshot._okww_alive.update(at=None, alive=None)
-        with mock.patch.object(snapshot, "_relay_state", lambda: "RUNNING"), \
-                mock.patch.object(winproc, "snapshot", lambda: (state, rows)), \
-                mock.patch.object(redbutton, "_okww_python_alive", lambda: False):
-            return fn()
-
-    def runtime(*rows):
-        out: dict = {}
-        with_procs(winproc.ProcState.ALIVE, list(rows), lambda: snapshot._runtime(out))
-        return out
-
-    print("[snapshot._runtime 走 winproc，大小写不敏感、不截断长进程名、不误判子串]")
-    saved_cache = dict(snapshot._okww_alive)
+    calls = {"login": 0}
+    def bindings(ef_uid, roles, **extra):
+        return lambda c: [{"appCode": "endfield", "bindingList": [{"uid": ef_uid, **extra, "roles": [{"roleId": r, "serverId": s} for r, s in roles]}]},
+                          {"appCode": "arknights", "bindingList": [{"uid": "19237299", **extra}]}]
+    _REAL = (skland.get_did, skland.login, skland.refresh, skland.bindings); Tok = types.SimpleNamespace(skland_token="sk-token")
+    skland.get_did, skland.refresh = (lambda: "Bdev"), (lambda c: c)
+    skland.login = lambda token, did="": (calls.__setitem__("login", calls["login"] + 1), types.SimpleNamespace(cred="c1", token="t1"))[1]
+    skland.bindings = bindings("247481631", [("1234567890", "1")], channelMasterId="1")
     try:
-        progs = runtime(_proc(100, "auto-mas.exe"), _proc(200, "client-win64-shipping.exe"),
-                        _proc(201, "WUTHERING WAVES.EXE"), _proc(300, "FakeMAA.exe")).get("程序") or {}
-        check("小写 AUTO-MAS / 25 字符鸣潮 / 大写启动器全部命中",
-              (progs.get("AUTO-MAS"), progs.get("Client-Win64-Shipping"), progs.get("Wuthering Waves")), (True, True, True))
-        check("FakeMAA.exe 不误判成 MAA", progs.get("MAA"), False)
+        no_tok = resources.skland_session(types.SimpleNamespace(skland_token=""))
+        resources._session["sk"] = None; s1 = resources.skland_session(Tok); resources.skland_session(Tok); c1 = calls["login"]
+        resources._session["sk"] = None; skland.refresh = lambda c: (_ for _ in ()).throw(RuntimeError("HTTP Error 401"))
+        s_err, s_none = resources.skland_session(Tok), resources._session["sk"]; skland.refresh = lambda c: c
+        sv_r, sv_b = skland.endfield_role, skland.bindings
+        skland.bindings, skland.endfield_role = (lambda c: []), (lambda c: (_ for _ in ()).throw(TimeoutError("timed out")))
+        resources._session["sk"] = None; resources._session.pop("ef_retry_at", None); no1 = "efRole" in resources.skland_session(Tok)
+        skland.endfield_role = lambda c: ("999", "1"); no2 = "efRole" in resources.skland_session(Tok)
+        resources._session["ef_retry_at"] = 0; got_r = resources.skland_session(Tok).get("efRole")
+        skland.endfield_role, skland.bindings = sv_r, sv_b; resources._session["sk"] = None
 
-        print("\n[多进程与 UNKNOWN 失败场景]")
-        out2 = runtime(_proc(1, "auto-mas.exe"), _proc(2, "maa.exe"))
-        check("小写进程名照样识别", (out2["程序"]["AUTO-MAS"], out2["程序"]["MAA"]), (True, True))
-        check("Endfield.exe 识别正常", runtime(_proc(5, "Endfield.exe"))["程序"]["Endfield"], True)
+        grp = _Notifier(); takes = inspect.signature(errwatch.ErrorKindAlert.__init__).parameters
+        hw = errwatch.ErrorKindAlert(grp, lambda: False, tmpdir(), **{k: v for k, v in {"known": {}, "pace": 0}.items() if k in takes})
+        logging.getLogger(errwatch.ARK).addHandler(hw); skland.bindings = bindings("1", [("1001", "1"), ("2002", "2")])
+        resources._session["sk"] = None; got_m = resources.skland_session(Tok); t0 = time.monotonic()
+        while not grp.sent and time.monotonic() - t0 < 3: time.sleep(0.02)
+        time.sleep(0.1); logging.getLogger(errwatch.ARK).removeHandler(hw); hw.close()
+        MULTI = getattr(texts, "SKLAND_MULTI_ROLE", "⚠️ 森空岛给了不止一个终末地角色，没有读")
 
-        out4: dict = {}
-        raised4, got4 = with_procs(winproc.ProcState.UNKNOWN, [],
-                                   lambda: (_raises(lambda: snapshot._runtime(out4)), snapshot.read_runtime()))
-        check("winproc UNKNOWN：_runtime 抛出去，不伪造全 False 程序表", (raised4, "程序" in out4), (True, False))
-        check("……read_runtime 把这一段记成 _运行时错误（read 报群），也不带程序表",
-              ("_运行时错误" in got4, "程序" in got4), (True, False))
+        skland.bindings = bindings("1", [("1001", "1")]); sv_card = getattr(skland, "endfield_card", None)
+        skland.endfield_card = lambda c, r, s: (time.sleep(0.08), {"detail": {"dungeon": {"curStamina": 1, "maxStamina": 360, "maxTs": 2}}})[1]
+        resources._session["sk"] = None; seen_half, done = [], threading.Event()
+        def watch():
+            end = time.monotonic() + 2.0
+            while not done.is_set() and time.monotonic() < end:
+                p = resources.probe()
+                if p.get("at") and "dungeon" not in p and "错误" not in p: seen_half.append(p)
+                time.sleep(0.002)
+        wt = threading.Thread(target=watch); ws = [threading.Thread(target=resources.skland_session, args=(Tok,)) for _ in range(2)]
+        wt.start()
+        for t in ws: t.start()
+        for t in ws: t.join()
+        done.set(); wt.join()
+        if sv_card is not None: skland.endfield_card = sv_card
+        check("森空岛会话/重试/多角色/并发probe",
+              (no_tok, s1, c1, s_err.get("错误", "").startswith("RuntimeError: HTTP Error 401"), s_none, (no1, no2, got_r),
+               ("efRole" in got_m, got_m.get("uid"), [(t, a) for t, _, a in grp.sent],
+                "森空岛这次给了 2 个终末地角色（角色编号 1001、2002）" in grp.sent[0][1], "服务器" in grp.sent[0][1],
+                [texts.plain(b) for _, b, _ in grp.sent], issubclass(getattr(skland, "SklandMultiRole", RuntimeError), skland.SklandError)),
+               seen_half[:1], "dungeon" in resources.probe()),
+              ({"错误": "没配森空岛 token"}, {"cred": "c1", "token": "t1", "dId": "Bdev", "uid": "19237299", "efRole": "1234567890", "efServer": "1"},
+               1, True, None, (False, False, "999"), (False, "19237299", [(MULTI, True)], True, False, [[]], True), [], True))
+    finally: skland.get_did, skland.login, skland.refresh, skland.bindings = _REAL
 
-        with snapshot.no_process_query():
-            with snapshot.no_process_query():
-                check("嵌套 no_process_query 生效", getattr(snapshot._no_query, "on", False), True)
-            check("内层退出后外层仍生效", getattr(snapshot._no_query, "on", False), True)
-        check("外层退出后恢复", getattr(snapshot._no_query, "on", False), False)
+    def ledger(*rows): return types.SimpleNamespace(read_ledger=lambda day: list(rows))
+    St = ledger({"run_id": "a", "script": "MAA", "ok": True}, {"run_id": "b", "script": "OK-WW", "ok": False}, {"run_id": "c", "script": "MaaEnd", "ok": True})
+    LEDGERS, real_dir = fx_dir(Path(__file__), "fixtures") / "phone-ledgers", tmpdir()
+    for f in LEDGERS.glob("ledger-*.jsonl"): shutil.copy(f, real_dir / f.name)
+    day06 = [json.loads(x) for x in (LEDGERS / "ledger-2026-10-06.jsonl").read_text(encoding="utf-8").splitlines()]
+    r06, r07 = resources.today(State(real_dir), "2026-10-06"), resources.today(State(real_dir), "2026-10-07")
+    bad = dict(day06[1], run_id="2026-10-06/wuwa/OK-WW-12-00-00", started="2026-10-06T12:00:00+08:00", ok=False, failed_tasks=["每日任务"])
+    (real_dir / "ledger-2026-10-06.jsonl").write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in [*day06, bad]), encoding="utf-8")
+    f_real = resources.today(State(real_dir), "2026-10-06")["失败"]
+    (real_dir / "test-windows.json").write_text(json.dumps([{"since": "2026-10-06T11:55:00+08:00", "until": "2026-10-06T12:30:00+08:00", "what": "OK-WW"}]), encoding="utf-8")
+    g_r = _Logs(logging.WARNING); resources.log.addHandler(g_r); getattr(resources, "_last_error", {}).clear()
+    StB = types.SimpleNamespace(read_ledger=lambda d: (_ for _ in ()).throw(OSError("locked")))
+    g1 = resources.today(StB, "2026-10-10"); c_1 = len(g_r.recs); resources.today(StB, "2026-10-10"); c_2 = len(g_r.recs)
+    resources.today(St, "2026-09-15"); resources.today(StB, "2026-10-10"); c_3 = len(g_r.recs); resources.log.removeHandler(g_r)
+    check("today计数/真实账本/不可读去重",
+          (resources.today(St, "2026-09-15"),
+           resources.today(ledger({"run_id": "a", "script": "OK-WW", "ok": False, "raw": {"okww_error": "x"}},
+                                  {"run_id": "b", "script": "OK-WW", "ok": True, "raw": {"manual_stop": "09:46 停一切"}},
+                                  {"run_id": "c", "script": "MaaEnd", "ok": False, "raw": {"manual_stop": "09:46 停一切"}}), "2026-09-30"),
+           r06, r07, f_real, resources.today(State(real_dir), "2026-10-06")["失败"], (g1.get("失败"), "错误" in g1, c_1, c_2, c_3)),
+          ({"跑了": 3, "失败": 1, "最近": "MaaEnd"}, {"跑了": 3, "失败": 1, "最近": "MaaEnd"},
+           {"跑了": 5, "失败": 0, "最近": "MAA"}, {"跑了": 5, "失败": 0, "最近": "MAA"}, 1, 0, (None, True, 1, 1, 2)))
+
+    # snapshot shutdown gating + _queues + _mas + mutex + _runtime winproc
+    grab = _Logs(); snapshot.log.addHandler(grab); snapshot.log.propagate = False; scalls: list[str] = []
+    def fake_sec(lbl): return lambda out: (scalls.append(lbl), out.__setitem__(lbl, "ok"))[0]
+    def sread(): scalls.clear(); grab.clear(); return snapshot.read()
+    saved = (snapshot._mas, snapshot._queues, snapshot._okww, snapshot._runtime, errwatch.relay_shutdown_issued, errwatch.os_shutdown)
+    try:
+        errwatch.os_shutdown = errwatch.relay_shutdown_issued = lambda: False
+        snapshot._mas, snapshot._queues, snapshot._okww, snapshot._runtime = map(fake_sec, ("_mas", "_queues", "_okww", "_runtime"))
+        sread(); c_n, w_n = list(scalls), grab.warnings()
+        errwatch.relay_shutdown_issued = lambda: True; o_rs = sread(); c_rs, w_rs = list(scalls), grab.warnings()
+        errwatch.relay_shutdown_issued, errwatch.os_shutdown = (lambda: False), (lambda: True); sread(); c_os, w_os = list(scalls), grab.warnings()
+        errwatch.os_shutdown = lambda: False; errwatch.mark_stopping()
+        try:
+            sread(); c_st = list(scalls); snapshot._mas = lambda out: (_ for _ in ()).throw(ConnectionRefusedError("x")); sread(); w_st = len(grab.warnings())
+        finally: errwatch.clear_stopping()
+        sd_f = {"down": False}; errwatch.os_shutdown = lambda: sd_f["down"]
+        snapshot._mas = lambda out: (sd_f.__setitem__("down", True), (_ for _ in ()).throw(ConnectionRefusedError("gone")))
+        o_m = sread(); w_m = grab.warnings(); sd_f["down"] = False
+        snapshot._mas = lambda out: (_ for _ in ()).throw(ConnectionRefusedError("x")); sread(); w_u = len(grab.warnings())
+        snapshot._runtime = lambda out: (scalls.append("_runtime"), out.update({"ark-relay": "RUNNING", "程序": {"MAA": True}}))[0]
+        scalls.clear(); grab.clear()
+        st_p = phone.state_payload(types.SimpleNamespace(automas_dir=str(tmpdir()), maaend_dir=str(tmpdir()), okww_dir=str(tmpdir())), tmpdir())
+        c_p, w_p = list(scalls), grab.warnings(); scalls.clear(); snapshot.read(); c_fl = list(scalls)
+        check("snapshot关机/停服/发布",
+              ((c_n, w_n), (c_rs, w_rs, all(k not in o_rs for k in ("_mas", "_queues")), "_okww" in o_rs and "_runtime" in o_rs),
+               (c_os, w_os), (c_st, w_st), (w_m, "_MAS错误" in o_m), w_u, (c_p, w_p, st_p.get("run"), c_fl)),
+              ((["_mas", "_queues", "_okww", "_runtime"], []), (["_okww", "_runtime"], [], True, True), (["_okww", "_runtime"], []),
+               (["_mas", "_queues", "_okww", "_runtime"], 1), ([], True), 1, (["_runtime"], [], {"服务": "RUNNING", "在跑的": ["MAA"]}, ["_queues", "_okww", "_runtime"])))
     finally:
-        snapshot._okww_alive.clear()
-        snapshot._okww_alive.update(saved_cache)
+        (snapshot._mas, snapshot._queues, snapshot._okww, snapshot._runtime, errwatch.relay_shutdown_issued, errwatch.os_shutdown) = saved
+        snapshot.log.removeHandler(grab)
+
+    item_err = {"exc": None}; qinfo = {"q1": {"Info": {"Name": "早班", "TimeEnabled": True, "StartUpEnabled": False}}}
+    def qpost(path, body=None, timeout=15):
+        if path == "/api/scripts/get": return {"data": {"s1": {"Info": {"Name": "MAA"}}}}
+        if path == "/api/queue/get": return {"data": qinfo}
+        if item_err["exc"] is not None: raise item_err["exc"]
+        return {"data": {"i1": {"Info": {"ScriptId": "s1"}}}}
+    g2 = _Logs(logging.DEBUG); snapshot.log.addHandler(g2); getattr(snapshot, "_last_error", {}).clear()
+    with _patched((snapshot, "_post", qpost), (errwatch, "relay_shutdown_issued", lambda: False), (errwatch, "os_shutdown", lambda: False)):
+        def qrun(exc): item_err["exc"] = exc; o = {}; snapshot._queues(o); return o["队列"]["早班"]
+        e500 = urllib.error.HTTPError("u", 500, "boom", {}, None)
+        q1 = qrun(e500); wq1 = len(g2.warnings()); qrun(e500); wq2 = len(g2.warnings()); qok = qrun(None); qrun(e500); wq3 = len(g2.warnings())
+        r_ref = _raises(lambda: qrun(urllib.error.URLError(ConnectionRefusedError(61, "refused"))))
+        mv57 = {md: (qinfo["q1"].__setitem__("Info", {"Name": "早班", "TimeEnabled": True, "StartUpMode": md}), qrun(None)["开机跑"])[1] for md in ("Never", "Always", "DailyFirst")}
+    snapshot.log.removeHandler(g2)
+    def upost(path, body=None, timeout=15):
+        if path == "/api/scripts/get": return {"data": {"s1": {"Info": {"Name": "MAA"}}, "s2": {"Info": {"Name": "MaaEnd"}}, "s3": {"Info": {"Name": "OK-WW"}}}}
+        if path == "/api/scripts/user/get" and body["scriptId"] == "s2": raise TimeoutError("timed out")
+        if path == "/api/scripts/user/get" and body["scriptId"] == "s3": raise urllib.error.URLError("refused")
+        return {"data": {"u1": {"Info": {}, "Stage": {"Stage": "1-7"}, "Task": {}}}}
+    om = {}
+    with mock.patch.object(snapshot, "_post", upost): snapshot._mas(om)
+    rdir = Path(__file__).resolve().parents[1]
+    def mutex(p): m = re.search(r'^MUTEX = "([^"]+)"', p.read_text(encoding="utf-8"), re.M); return m and m.group(1).replace("\\\\", "\\")
+    sv_c = dict(snapshot._okww_alive)
+    try:
+        def wprocs(st, rows, fn):
+            snapshot._okww_alive.update(at=None, alive=None)
+            with _patched((snapshot, "_relay_state", lambda: "RUNNING"), (winproc, "snapshot", lambda: (st, rows)), (redbutton, "_okww_python_alive", lambda: False)): return fn()
+        def rt(*rows): o = {}; wprocs(winproc.ProcState.ALIVE, list(rows), lambda: snapshot._runtime(o)); return o["程序"]
+        p1 = rt(_proc(100, "auto-mas.exe"), _proc(200, "client-win64-shipping.exe"), _proc(201, "WUTHERING WAVES.EXE"), _proc(300, "FakeMAA.exe"))
+        p2, p3 = rt(_proc(1, "auto-mas.exe"), _proc(2, "maa.exe")), rt(_proc(5, "Endfield.exe"))
+        o4 = {}; r4, g4 = wprocs(winproc.ProcState.UNKNOWN, [], lambda: (_raises(lambda: snapshot._runtime(o4)), snapshot.read_runtime()))
+        with snapshot.no_process_query():
+            with snapshot.no_process_query(): n1 = getattr(snapshot._no_query, "on", False)
+            n2 = getattr(snapshot._no_query, "on", False)
+        n3 = getattr(snapshot._no_query, "on", False)
+    finally: snapshot._okww_alive.clear(); snapshot._okww_alive.update(sv_c)
+    check("_queues/_mas/mutex/_runtime",
+          ((q1["脚本"], "脚本读不到" in q1, wq1, wq2, qok["脚本"], "脚本读不到" in qok, wq3, r_ref, mv57),
+           ((om.get("MAA") or {}).get("关卡"), om.get("MaaEnd"), sorted(om.get("OK-WW(MAS侧)") or {}),
+            (snapshot._MAIN_LOCK_NAME, mutex(rdir / "app_main.py"), mutex(rdir.parent / "packaging" / "watchdog" / "ark_watchdog.py"))),
+           ((p1["AUTO-MAS"], p1["Client-Win64-Shipping"], p1["Wuthering Waves"], p1["MAA"]),
+            (p2["AUTO-MAS"], p2["MAA"], p3["Endfield"]), (r4, "程序" in o4, "_运行时错误" in g4, "程序" in g4), (n1, n2, n3))),
+          (([], True, 1, 1, ["MAA"], False, 2, True, {"Never": False, "Always": True, "DailyFirst": True}),
+           ("1-7", {"用户读不到": "TimeoutError: timed out"}, ["用户读不到"], (snapshot._MAIN_LOCK_NAME,) * 3),
+           ((True, True, True, False), (True, True, True), (True, False, True, False), (True, True, False))))
+
+
+def _part_inbox_and_cli():  # noqa: C901
+    """Inbox polling/COS-only/collect routing, channel_down, CLI commands, cmd_test, payload_roundtrip, test_windows."""
+    os.environ.update(ARK_STATE_DIR=str(tmpdir()), ARK_HISTORY_DIR=str(tmpdir()), SERVERCHAN_KEY="", WECOM_CORPID="")
+    from ark_relay import __main__ as cli
+    from ark_relay.core import collector, ledger as core_ledger, notify, texts
+    from ark_relay.core.config import Config, RunRecord, SERVER_TZ
+    from ark_relay.core.notify import Notifier, route_of
+    from ark_relay.core.statestore import StateStore
+    from ark_relay.features import banners as _bn, collect_retry, errwatch, phone as inbox
+
+    class FakeInbox(inbox.Inbox):
+        payload = None
+        def _fetch_or_none(self): return self.payload
+    def box(pl): b = FakeInbox(tmpdir()); b.payload = pl; return b
+    def poll(b, **pl): b.payload = pl; return b.poll()
+
+    b = box({"version": 5, "name": "第一批", "commands": []}); v1, m1 = b.poll()
+    v5, m5 = poll(b, version=5, name="同", commands=[]); v4, m4 = poll(b, version=4, name="旧", commands=[]); v6, _ = poll(b, version=6, name="二", commands=[])
+    bnf = box({"version": 9, "commands": []}); bnf.poll(); ok_f1 = bnf.last_fetch_ok; bnf.payload = None; vnf, mnf = bnf.poll()
+    bbad = box({"version": "坏", "commands": []}); bcr = box({"version": 11, "name": "炸", "commands": [{"action": "queue"}]})
+    bcr._apply = lambda c: (_ for _ in ()).throw(OSError("盘满了")); _, mcr = bcr.poll()
+    dst = tmpdir(); poll(FakeInbox(dst), version=21, commands=[])
+    _, mnote = box({"version": 31, "name": "改基质地点", "note": "换成清波寨", "commands": []}).poll()
+    _, mna = box({"version": 41, "commands": [{"action": "queue", "name": "早班", "enabled": True}, {"action": "sanity_plan", "tab": "x"}]}).poll()
+    dm = tmpdir(); mf = dm / "automas" / "data" / "sid1" / "Default" / "ConfigFile" / "mxu-MaaEnd.json"; mf.parent.mkdir(parents=True)
+    mf.write_text(json.dumps({"instances": [{"tasks": [{"taskName": "T", "optionValues": {"O": {"type": "switch", "value": False}}}]}]}), encoding="utf-8")
+    bfm = mf.read_text(encoding="utf-8"); _, mmo = poll(FakeInbox(dm / "state", automas_dir=dm / "automas"), version=43, commands=[{"action": "maaend_option", "task": "T", "option": "O", "value": "false"}])
+    fcalls: list = []; old_url = "https://raw.githubusercontent.com/herclyon1/maa/main/inbox/todo.json"
+    real_f = inbox._fetch; inbox._fetch = lambda u="", *a, **k: (fcalls.append(u), None if "todo.json" in u else {"version": 5})[1]
+    try:
+        ib = inbox.Inbox(tmpdir(), old_url); r_no_ov = (ib._fetch_or_none(), len(fcalls), ib.url, hasattr(inbox, "DEFAULT_URL"))
+    finally: inbox._fetch = real_f
+    check("Inbox核心行为与maaend_option移除",
+          ((v1, "第一批" in m1[0], (v5, m5), (v4, m4), v6), (ok_f1, bnf.last_fetch_ok, vnf, mnf),
+           (bbad.poll(), poll(bbad, version=3, commands="非"), bbad.applied_version),
+           (bcr.applied_version, any("应用中途出错" in m for m in mcr), any("不会再执行一遍" in m for m in mcr)),
+           (FakeInbox(dst).applied_version, StateStore(dst, read_only=True).get("queues", "inbox_version")),
+           "换成清波寨" in "\n".join(mnote) and "改基质地点" in mnote[0],
+           "✗ 队列：找不到 AUTO-MAS 目录" in "\n".join(mna) and "✗ 理智方案：找不到 AUTO-MAS 目录" in "\n".join(mna),
+           (any(m.startswith("✗ maaend_option") for m in mmo), mf.read_text(encoding="utf-8") == bfm, (Path(inbox.__file__).parent / "maaend.py").exists()),
+           r_no_ov),
+          ((5, True, (5, []), (5, []), 6), (True, False, 9, []), ((0, []), (0, []), 0), (11, True, True), (21, "21"),
+           True, True, (True, True, False), (None, 1, old_url, False)))
+
+    # COS retry/404/signed GET + _make_collect routing
+    il = _Logs(logging.DEBUG); inbox._log_inbox.addHandler(il); old_lvl = inbox._log_inbox.level; inbox._log_inbox.setLevel(logging.DEBUG)
+    ans: list = []; ccalls: list = []
+    def fake_cos_once(cos, timeout=20, errors=None):
+        ccalls.append("cos"); g = ans.pop(0) if ans else None
+        if g == 404: inbox._cos_probe_state.not_found = True; g = None
+        if g is None and errors is not None: errors.append("cos: timed out")
+        return g
+    sv_i = (inbox._fetch_cos_once, inbox._cos_client, inbox.time.sleep)
+    inbox._fetch_cos_once, inbox._cos_client, inbox.time.sleep = fake_cos_once, (lambda: _FakeInboxCos()), (lambda s: None)
+    try:
+        ans[:] = [None, {"version": 7, "commands": []}]; il.clear()
+        r_r2 = ((inbox._fetch() or {}).get("version"), il.warnings(), [m.splitlines()[0] for m in il.infos("待办文件前")])
+        ans[:] = []; ccalls.clear(); il.clear(); r_f = (inbox._fetch(), set(ccalls), len(ccalls), any("待办文件连不上腾讯云存储（试了 3 轮）" in m and "cos: timed out" in m for m in il.warnings()))
+        ans[:] = [{"version": 8, "commands": []}]; il.clear(); inbox._fetch(); w_ok = il.warnings()
+        ans[:] = [404]; ccalls.clear(); il.clear(); r_404 = (inbox._fetch(), len(ccalls), il.warnings())
+        ans[:] = [{"version": 12, "commands": []}]; ccalls.clear(); r_12 = ((inbox._fetch(old_url) or {}).get("version"), list(ccalls))
+        inbox._cos_client = lambda: None; il.clear(); r_nc = (inbox._fetch(), any("没配腾讯云存储" in m for m in il.warnings()))
+    finally: inbox._fetch_cos_once, inbox._cos_client, inbox.time.sleep = sv_i
+    sv_env = {k: os.environ.pop(k) for k in ("COS_SECRET_ID", "COS_SECRET_KEY", "COS_BUCKET", "COS_REGION") if k in os.environ}
+    try: r_env = inbox._cos_client()
+    finally: os.environ.update(sv_env)
+    seen_u: list = []; real_u = inbox.urllib.request.urlopen
+    try:
+        inbox.urllib.request.urlopen = lambda req, timeout=None: (seen_u.append((req.full_url, req.get_header("Authorization"))), _R2(json.dumps({"version": 2026100701, "commands": []}).encode()))[1]
+        v_cos = (inbox._fetch_cos_once(_FakeInboxCos()) or {}).get("version")
+        errs4: list = []; il.clear()
+        inbox.urllib.request.urlopen = lambda req, timeout=None: (_ for _ in ()).throw(urllib.error.HTTPError(req.full_url, 404, "NF", {}, None))
+        r404 = inbox._fetch_cos_once(_FakeInboxCos(), errors=errs4)
+    finally: inbox.urllib.request.urlopen = real_u
+    w_404 = il.warnings(); inbox._log_inbox.removeHandler(il); inbox._log_inbox.setLevel(old_lvl)
+
+    _stub_win32(*_SVC); import boot_stages
+    def collected(pl, lines):
+        bx = box(pl); bx._apply = (lambda c: (_ for _ in ()).throw(OSError("满"))) if lines is None else (lambda c: list(lines))
+        n3 = Notes3(); boot_stages._make_collect(bx, types.SimpleNamespace(scripts_running=lambda: False), n3, logging.getLogger("ark.test_phone"), [False])("boot")
+        return n3.sent[0]
+    OK_L, FAIL_L = "✅ 🔧 调试模式已开启", "✗ set_stage: 「YW-4」MAA 走不到，修改失败"
+    t1, _, a1 = collected({"version": 1, "name": "调试模式", "commands": [{}]}, [OK_L])
+    t2, _, a2 = collected({"version": 2, "name": "空", "commands": []}, [])
+    t3, b3, a3 = collected({"version": 3, "name": "改关卡", "commands": [{}, {}]}, [OK_L, FAIL_L])
+    _, b4, a4 = collected({"version": 4, "name": "炸", "commands": [{}]}, None)
+    check("COS门/签名GET/collect路由",
+          (r_r2, r_f, w_ok, r_404, r_12, r_nc, r_env,
+           [n for n in ("DEFAULT_URL", "GITHUB_FALLBACK_ENV", "_alternates", "_fetch_once", "_netloc") if hasattr(inbox, n)],
+           (v_cos, seen_u[0], r404, len(errs4) == 1 and errs4[0].startswith("cos:"), w_404),
+           ((t1, route_of(t1, alert=a1)), route_of(t2, alert=a2), (t3, route_of(t3, alert=a3), FAIL_L in b3),
+            (route_of("⚙️ 配置已更新：x", alert=a4), "应用中途出错" in b4), route_of("⚙️ 配置已更新：x"), route_of("⚙️ 配置已更新：x", alert=True))),
+          ((7, [], ["待办文件前 1 轮没取到，第 2 轮取到了"]), (None, {"cos"}, 3, True), [], (None, 1, []), (12, ["cos"]), (None, True), None, [],
+           (2026100701, ("https://bucket.cos.ap-shanghai.myqcloud.com/relay/queue/config.json", "sig GET relay/queue/config.json"), None, True, []),
+           (("⚙️ 配置已更新：调试模式", "log"), "log", (f"{texts.CONFIG_FAILED}：改关卡", "group", True), ("group", True), "log", "group")))
+
+    # channel_down + CLI + cmd_test + payload_roundtrip + test_windows
+    clines, csent = [], []
+    class _CL(logging.Handler):
+        def emit(self, r): clines.append((r.getMessage(), getattr(r, errwatch.PUSHED, False)))
+    ch_h = _CL(); notify.log.addHandler(ch_h)
+    class Cap(Notifier):
+        def _fan_out(self, title, body, *, order=None, stop_on_first=False): csent.append(title); return list(self.took), {}
+    n = Cap(Config()); n.took = ["Server酱"]; n._announce_outage({"企业微信": "60020 ip1"}, ["Server酱"]); n._announce_outage({"企业微信": "60020 ip2"}, ["Server酱"])
+    n2 = Cap(Config()); n2.took = ["Server酱"]; n2._announce_outage({"企业微信": "60020 ip1"}, ["Server酱"]); c_cnt, c_last = len(csent), csent[-1]
+    clines.clear(); n._announce_outage({"企业微信机器人": "boom"}, ["Server酱"]); l1 = list(clines)
+    clines.clear(); n.took = ["企业微信机器人"]; n._announce_outage({"Server酱": "boom"}, ["企业微信机器人"]); l2 = list(clines)
+    notify.log.removeHandler(ch_h)
+
+    cfg_c = types.SimpleNamespace(state_dir=tmpdir() / "state", maaend_dir=None, maa_dir=None, okww_dir=None, history_dir=None, skland_token=""); cfg_c.state_dir.mkdir(parents=True)
+    rc_ev = cli.cmd_evidence(cfg_c, "MaaEnd", "", hours=2)
+    try: cli.cmd_evidence(cfg_c, "MaaEnd", "2026-09-11/endfield/MaaEnd-06-17-17"); no_run = "accepted"
+    except SystemExit as exc: no_run = str(exc)
+    rcalls: list = []
+    with _patched((cli, "_build_local_engine", lambda c: types.SimpleNamespace()), (collect_retry, "maybe_run", lambda e, day=None: rcalls.append(day) or False)):
+        rc_cr = cli.cmd_collect_retry(cfg_c, "2026-09-11")
+    def fake_collect(now, *, skland_token="", failed=None, notes=None, trace=None, **_):
+        bn = _bn.Banner("鸣潮", "身赴三途", ("景燃",), datetime(2026, 9, 10, 10, 0), datetime.now().replace(microsecond=0) + timedelta(days=10))
+        trace.ends |= _bn._stamps(bn.end); trace.src("鸣潮", "当期", "库街区", "身赴三途 景燃"); trace.checks.append("鸣潮：库街区=游戏公告 ✓")
+        trace.problems.append("鸣潮｜版本资讯｜B 站｜BiliFeedProblem: page 1 listed nothing"); notes["明日方舟"] = "09-18 03:59 之后开（还有 5 天）　下一池官方还没公告"
+        return [bn], {}
+    buf = io.StringIO()
+    with mock.patch.object(_bn, "collect", fake_collect), contextlib.redirect_stdout(buf): rc_bn = cli.cmd_banners(cfg_c)
+    out_bn = buf.getvalue()
+    p = argparse.ArgumentParser(); p.add_argument("command", choices=["local", "check", "test", "report", "collect-retry", "evidence", "banners"])
+
+    class Chan:
+        def __init__(self, ok): self.enabled, self.ok, self.got = True, ok, []
+        def send_text(self, *a):
+            if not self.ok: raise RuntimeError("refused")
+            self.got.append(a)
+    bot, sc, copied, real_init = Chan(True), Chan(False), [], notify.Notifier.__init__
+    def fake_init(self, cfg): real_init(self, cfg); self.wecom_bot, self.serverchan = bot, sc; self.wecom = Chan(True); self.wecom.enabled = False
+    buf2 = io.StringIO()
+    with _patched((notify.Notifier, "__init__", fake_init), (notify.Notifier, "_copy_alarm", lambda s, t, b: copied.append(t))), contextlib.redirect_stdout(buf2):
+        rc_t = cli.cmd_test(Config())
+    txt_t = buf2.getvalue()
+
+    T0, T1 = datetime(2026, 8, 21, 21, 30, tzinfo=SERVER_TZ), datetime(2026, 8, 21, 22, 15, tzinfo=SERVER_TZ)
+    def rrec(**kw): return RunRecord(**{"run_id": "2026-08-21/arknights/21-30-00", "script": "MAA", "user": "arknights", "started": T0, "finished": T1, "ok": False, "failed_tasks": ["协议空间"], "raw": {"sanity": 6}, **kw})
+    back = collector.payload_to_record(collector.record_to_payload(rrec()))
+    entries = [json.loads(x) for x in (fx_dir(Path(__file__), "fixtures") / "ledger-2026-09-14" / "ledger.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+    queue, tests = core_ledger.split_test(entries, [{"since": "2026-09-14T12:50:00+08:00", "until": "2026-09-14T13:50:00+08:00", "what": "MaaEnd"}])
+    title, body = core_ledger.format_daily("2026-09-14", queue); b_all = core_ledger.format_daily("2026-09-14", entries)[1]
+    check("channel_down/CLI/cmd_test/roundtrip/test_windows",
+          ((c_cnt, c_last, "channels_down" in StateStore(os.environ["ARK_STATE_DIR"], read_only=True).section("queues"), l1, l2),
+           (rc_ev, "--hours" in no_run, (cfg_c.state_dir / "evidence" / "index.jsonl").exists(), (rcalls, rc_cr),
+            (rc_bn, all(w in out_bn for w in ("身赴三途 · 景燃", "库街区｜身赴三途 景燃", "扣下的行", "09-18 03:59 之后开", "--- source problems", "BiliFeedProblem"))),
+            set(p._actions[1].choices) >= {"collect-retry", "evidence", "banners"}),
+           (len(bot.got), "Server酱: refused" in txt_t, "✅ 已通过 企业微信机器人 发出" in txt_t, "企业微信机器人、Server酱" in txt_t, rc_t, copied),
+           (collector.payload_to_record(collector.record_to_payload(rrec(duration_known=False))).duration_known, back.duration_known,
+            collector.payload_to_record({"run_id": "z", "script": "MAA", "started": T0.isoformat(), "finished": T1.isoformat(), "ok": False}).duration_known,
+            all(getattr(back, f) == getattr(rrec(), f) for f in ("run_id", "script", "user", "started", "finished", "ok", "failed_tasks", "raw")), back.duration_min, back.sanity),
+           (len(entries), len(queue), [m["run_id"].rsplit("/", 1)[-1] for m in tests], any(e["run_id"].endswith("MaaEnd-07-20-27") for e in queue),
+            [len(core_ledger.split_test(entries, w)[0]) for w in ([], [{"since": "bad"}])],
+            len(core_ledger.split_test(entries, [{"since": "2026-09-14T12:50:00+08:00", "until": None}])[1]),
+            "13:44→13:47" in body, "终末地" in body, "13:44→13:47" in b_all, "12:58→13:03" in b_all,
+            next(e for e in entries if e["run_id"].endswith("06-51-56"))["transitional"], any(w in body for w in ("模拟器启动失败", "10:51　时长未知")), "失败" in title)),
+          ((3, "🔌 推送通道故障：企业微信", False, [("企业微信机器人推送失败: boom", False)], [("Server酱推送失败: boom", True)]),
+           (1, True, True, (["2026-09-11"], 0), (1, True), True), (1, True, True, False, 1, []), (False, True, True, True, 45, 6),
+           (16, 10, ["MaaEnd-08-57-04", "MaaEnd-09-03-54", "MaaEnd-09-06-20", "MaaEnd-09-08-10", "MaaEnd-09-37-59", "MaaEnd-09-43-32"],
+            True, [16, 16], 6, False, True, True, False, False, False, False)))
+
+
+def _part_concurrency():
+    """monthcard.json RMW/retries/concurrency, CmdQueue lock safety, StatePusher/Mailbox/channel serialization."""
+    _stub_win32(*_SVC, *_COM); import boot_stages
+    from ark_relay.core import statestore, texts
+    from ark_relay.features import phone
+
+    D, GAMES, sd = date(2026, 9, 26), ["明日方舟", "终末地", "鸣潮"], tmpdir()
+    init_ok = [phone.apply(sd, {"game": g, "left": l}, today=D)[0] for g, l in zip(GAMES, (3, 4, 2), strict=True)]
+    before_bytes, real_rb, att = (sd / phone.FILE).read_bytes(), Path.read_bytes, {"n": 0}
+    def flaky_rb(self):
+        if self.name == phone.FILE and att["n"] < 2: att["n"] += 1; raise PermissionError(13, "locked")
+        return real_rb(self)
+    with _patched((statestore, "LOCK_WAITS", (0.001, 0.001, 0.001)), (Path, "read_bytes", flaky_rb)):
+        ok_f, _ = phone.apply(sd, {"game": "鸣潮", "left": 5}, today=D)
+    st_f, saved_bytes = phone.status(sd, today=D), (sd / phone.FILE).read_bytes()
+    with _patched((statestore, "LOCK_WAITS", (0.001,)),
+                  (Path, "read_bytes", lambda self: (_ for _ in ()).throw(PermissionError(13, "locked")) if self.name == phone.FILE else real_rb(self))):
+        ok_a, msg_a = phone.apply(sd, {"game": "鸣潮", "left": 10}, today=D); phone.mark_sent(sd, today=D)
+        ro = (phone.status(sd, today=D), phone.due_notice(sd, today=D))
+    bad_dir = tmpdir(); (bad_dir / phone.FILE).write_bytes(before_bytes[:5])
+
+    cd = tmpdir()
+    for g, l in zip(GAMES, (2, 3, 4), strict=True): phone.apply(cd, {"game": g, "left": l}, today=D)
+    errs: list = []; bar = threading.Barrier(4)
+    def worker(fn):
+        try:
+            bar.wait(5)
+            for i in range(15): fn(i)
+        except Exception as exc: errs.append(exc)  # noqa: BLE001
+    jobs = [lambda i, g=g, b=b: phone.apply(cd, {"game": g, "left": b + (i % 3)}, today=D) for g, b in zip(GAMES, (2, 3, 4), strict=True)] + [lambda i: (phone.due_notice(cd, today=D), phone.mark_sent(cd, today=D))]
+    ths = [threading.Thread(target=worker, args=(j,)) for j in jobs]
+    for t in ths: t.start()
+    for t in ths: t.join(10)
+    raw_c = json.loads((cd / phone.FILE).read_text(encoding="utf-8"))
+
+    q = phone.CmdQueue(tmpdir()); q.add(_order("set_config", "keep-1", value="1-7")); qb = q.path.read_bytes(); real_rt = Path.read_text
+    with _patched((statestore, "LOCK_WAITS", (0.001,)),
+                  (Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(PermissionError(13, "locked")) if self.name == phone.CMD_QUEUE_FILE else real_rt(self, *a, **k))):
+        rq_err = _raises(lambda: q.add(_order("set_config", "new-2", value="TO-5")))
+
+    active, seen_w, ev1, rel1 = {"n": 0, "max": 0}, [], threading.Event(), threading.Event()
+    def slow_pub(why):
+        active["n"] += 1; active["max"] = max(active["max"], active["n"])
+        try:
+            seen_w.append(why)
+            if why == "first": ev1.set(); rel1.wait(5)
+            else: time.sleep(0.02)
+            return True
+        finally: active["n"] -= 1
+    pusher = phone.StatePusher(slow_pub)
+    t1, t2 = threading.Thread(target=pusher, args=("first",)), threading.Thread(target=pusher, args=("second",))
+    t1.start(); ev1.wait(5); t2.start(); time.sleep(0.05); ans_mid, max_mid = pusher.answered(time.time()), active["max"]
+    rel1.set(); t1.join(5); t2.join(5)
+
+    sd2 = tmpdir(); mb = phone.Mailbox("topic-lock", PIN, sd2); mb.RETRY_AFTER = 0; pe, pr, pc = threading.Event(), threading.Event(), {"n": 0}
+    def fake_post(data, kind):
+        pc["n"] += 1
+        if pc["n"] == 1: mb.last_error = "第一路超时（试了 2 次）"; pe.set(); pr.wait(5); return False
+        mb.last_error = ""; return True
+    mb._post = fake_post; cfg = types.SimpleNamespace(state_dir=sd2, automas_dir=str(tmpdir()), maaend_dir=str(tmpdir()), okww_dir=str(tmpdir())); ra, rb = [], []
+    sv_pl = phone.state_payload; phone.state_payload = lambda c, d: {"at": 1}
+    try:
+        ta, tb = threading.Thread(target=lambda: ra.append(phone.send_state(mb, cfg, "第一路"))), threading.Thread(target=lambda: rb.append(phone.send_state(mb, cfg, "第二路")))
+        ta.start(); pe.wait(5); tb.start(); time.sleep(0.05); pr.set(); ta.join(5); tb.join(5)
+    finally: phone.state_payload = sv_pl
+
+    boxes: list = []
+    class SlowBox:
+        def __init__(self, topic, pin, sd, cos=None):
+            boxes.append(self); self.topic, self.cos, self.enabled, self.quota, self.last_error, self.last_route, self._n = topic, cos, True, phone.Quota(sd), "", "", 0
+        def publish(self, body):
+            self._n += 1; time.sleep(0.02)
+            if self._n == 2: self.last_route, self.last_error = "", "ntfy 回 502（试了 2 次）"; return False
+            self.last_error, self.last_route = "", "腾讯云"; return True
+        def report(self): return {"connected": True, "down_since": None, "drops": [], "backlog_missed": False, "backlog_why": "", "backlog_late": None}
+        def fetch(self): return []
+        def listen(self, on_cmd, stop, **kw): return None
+    class QuietHb(FakeHb):
+        def cos_report(self): return {"cos": False}
+    lg = logging.getLogger("ark.test_phone.conc"); lg.propagate = False; lg.addHandler(logging.NullHandler())
+    sv_c = (phone.Mailbox, phone.Heartbeat, phone.state_payload, boot_stages.ensure_automas)
+    phone.Mailbox, phone.Heartbeat, phone.state_payload, boot_stages.ensure_automas = SlowBox, QuietHb, (lambda c, d: {"at": 1}), (lambda *a, **k: True)
+    try:
+        cfg2 = types.SimpleNamespace(phone_topic="t-conc", phone_pin=PIN, state_dir=tmpdir(), cos_secret_id="", cos_secret_key="", cos_bucket="", cos_region="")
+        push = phone._start_phone_channel(types.SimpleNamespace(stop_event=None), cfg2, types.SimpleNamespace(scripts_running=lambda: False), types.SimpleNamespace(send=lambda *a, **k: []), lg)
+        ws = [threading.Thread(target=push, args=(f"并发{i}",)) for i in range(3)]
+        for t in ws: t.start()
+        for t in ws: t.join(5)
+        push("关机前")
+    finally: phone.Mailbox, phone.Heartbeat, phone.state_payload, boot_stages.ensure_automas = sv_c
+    check("并发/锁安全/串行上报全通过",
+          (init_ok, (ok_f, att["n"], sorted(st_f), st_f["鸣潮"]["还剩"]),
+           (ok_a, texts.plain(msg_a), ro, (sd / (phone.FILE + ".bad")).exists(), (sd / phone.FILE).read_bytes() == saved_bytes, sorted(phone.status(sd, today=D))),
+           (phone.status(bad_dir, today=D), (bad_dir / (phone.FILE + ".bad")).read_bytes()),
+           (errs, sorted(g for g in raw_c if g in phone.DAYS), raw_c.get("_notified")), (rq_err, q.path.read_bytes() == qb),
+           (ans_mid, max_mid, active["max"], seen_w), ((ra[0][0], ra[0][2]), rb[0][0]), sum(b._n for b in boxes)),
+          ([True] * 3, (True, 2, sorted(GAMES), 5), (False, [], ({}, None), False, True, sorted(GAMES)), ({}, before_bytes[:5]),
+           ([], sorted(GAMES), D.isoformat()), (True, True), (False, 1, 1, ["first", "second"]), ((False, "第一路超时（试了 2 次）"), True), 5))
 
 
 if __name__ == "__main__":
     sys.exit(run_parts([
-        _part_phone_main, _part_phone_channel_boot, _part_phone_cmd_gate, _part_phone_cmd_queue,
-        _part_phone_drained_failure_pushed, _part_phone_gzip, _part_phone_order_failed_pushed, _part_phone_quiet,
-        _part_phone_receipts, _part_phone_sent, _part_phone_silent, _part_phone_stale_cmd, _part_phone_state,
-        _part_phone_state_cos, _part_receipt_target, _part_channel_down, _part_cli_commands, _part_cmd_test_channels,
-        _part_command_table, _part_commands_gates, _part_mailbox_close_windows, _part_payload_roundtrip,
-        _part_test_windows, _part_heartbeat_main, _part_heartbeat_cos, _part_resources, _part_snapshot,
-        _part_inbox_poll, _part_monthcard_concurrency_and_io, _part_state_pusher_concurrency,
-        _part_stage_paths_v57_and_estop_kill, _part_snapshot_runtime_csv]))
+        _part_pack_and_payload, _part_mailbox_cos_and_quota, _part_phone_quiet,
+        _part_phone_channel_and_queue, _part_heartbeat_suite, _part_commands_gates,
+        _part_resources_and_snapshot, _part_inbox_and_cli, _part_concurrency]))
