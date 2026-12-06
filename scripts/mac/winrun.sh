@@ -100,7 +100,7 @@ fi
 SSH_OPTS=(-o ConnectTimeout=30)
 STRIP='import sys;d=open(sys.argv[1],"rb").read();d=d[3:] if d.startswith(b"\xef\xbb\xbf") else d;sys.stdout.write(d.decode("utf-8","replace").replace("\r\n","\n"))'
 
-# 在游戏机上跑一段 PowerShell，不经过任何一层引号解析。
+# 一段 PowerShell 编成 -EncodedCommand 的 base64，送到游戏机上不经过任何一层引号解析。
 #
 # 为什么必须这样：一条内联命令要穿过 bash → ssh → cmd → PowerShell 四层，
 # 每层都要啃一遍引号。2026-08-26 光这一个原因就炸了五次，
@@ -108,6 +108,25 @@ STRIP='import sys;d=open(sys.argv[1],"rb").read();d=d[3:] if d.startswith(b"\xef
 # base64 之后管道里只有 A-Za-z0-9+/=，没有任何一层需要解析它。
 #
 # 一律用最新版 pwsh 7：PowerShell 5.1 默认不是 UTF-8 且已被禁用，找不到 pwsh 7 直接 fail-closed 报错退出（RC=127），严禁退回 5.1。
+ps_b64() { printf '%s' "$1" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n'; }
+
+# ark_sg_preflight（lib/shutdown-guard.sh）：0 不是关机，10 是放行的关机（ARK_SG_SNIPPET 是机器上的那道检查），
+# 其余一律拒绝：exit 5。调用方随后看 $_sg_rc 是不是 10。
+sg_gate() {
+  _sg_rc=0
+  ark_sg_preflight "$@" || _sg_rc=$?
+  { [ "$_sg_rc" = 0 ] || [ "$_sg_rc" = 10 ]; } || exit 5
+}
+
+# 机器上的关机检查拒绝了（输出里有 WINPS_REFUSED）：说出谁在忙，exit 5。$1 报错前缀，$2 取回的输出文件。
+refuse_if_busy() {
+  grep -q 'WINPS_REFUSED: ' "$2" || return 0
+  local busy
+  busy=$(sed -n 's/.*WINPS_REFUSED: //p' "$2" | tr -d '\r' | head -1)
+  echo "$1: 拒绝关机——${busy}。请先处理完当前任务或故障。" >&2
+  exit 5
+}
+
 # 送出去之前先看一眼脚本本身。全盘扫描是**在远端**烧时间，本地看不见进度，
 # 而且十有八九一无所获——CLAUDE.md 里「不许全盘 rglob」这条已经被违反两次。
 # 真要扫，在文件里写一行 `# winrun: allow-scan` 明示，别让它默默发生。
@@ -151,15 +170,6 @@ preflight_timefilter_check() {
   return 1
 }
 
-run_remote_ps() {
-  local b64
-  b64=$(printf '%s' "$1" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')
-  # 严格只用 PowerShell 7（pwsh.exe），找不到即 fail-closed 报错，零 5.1 回退
-  ssh "${SSH_OPTS[@]}" -o ConnectTimeout="${2:-30}" "$USER_AT" \
-    "if exist \"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" (\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -NoProfile -EncodedCommand $b64) else (echo WINRUN_NO_PWSH7 >&2 & exit /b 127)" \
-    2>/dev/null
-}
-
 if [ "${1:-}" = "--put" ]; then
   # 往机器上放一个文件。**存在的唯一理由是不让我再手拼 scp**：
   # 2026-08-27 我手写 `scp ... herclyon@<ip>:...`，远端用户其实是
@@ -174,8 +184,7 @@ if [ "${1:-}" = "--put" ]; then
   # 这件事，`--put` 却没有——同一个坑不该在两个地方各修一次。
   PARENT="${DEST%/*}"
   if [ "$PARENT" != "$DEST" ]; then
-    MK_B64=$(printf '%s' "New-Item -ItemType Directory -Force -Path '${PARENT}' | Out-Null" \
-             | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')
+    MK_B64=$(ps_b64 "New-Item -ItemType Directory -Force -Path '${PARENT}' | Out-Null")
     MK_ERR=$(ssh "${SSH_OPTS[@]}" -o ConnectTimeout=30 "$USER_AT" \
       "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -NoProfile -EncodedCommand ${MK_B64}" 2>&1 >/dev/null) || {
       echo "winrun --put: 远端父目录 ${PARENT} 建不起来：$(tr -d '\r' <<<"$MK_ERR" | tail -2)" >&2; exit 1; }
@@ -188,7 +197,7 @@ if [ "${1:-}" = "--put" ]; then
   # Absolute path, not PATH: on 2026-09-25 the machine's PATH gained an entry with a stray quote,
   # `C:\Program Files\PowerShell\7"`; cmd could not find pwsh, the size check read nothing and --put failed.
   SZ_PS="(Get-Item -LiteralPath '${DEST}').Length"
-  SZ_B64=$(printf '%s' "$SZ_PS" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')
+  SZ_B64=$(ps_b64 "$SZ_PS")
   GOT=$(ssh "${SSH_OPTS[@]}" -o ConnectTimeout=30 "$USER_AT" \
         "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -NoProfile -EncodedCommand ${SZ_B64}" 2>/dev/null | tr -d '\r ')
   if [ "$WANT" != "$GOT" ]; then
@@ -238,12 +247,8 @@ if [ "${1:-}" = "--py1" ]; then
   PY1_PS1_WIN="C:\\ProgramData\\winrun-${RUN_ID}.ps1"
   PY1_OUT_WIN="C:\\ProgramData\\winrun-${RUN_ID}.out"
   PY1_GUARD_PS=""
-  if [ -f "$ARK_SG_LIB" ]; then
-    _sg_rc=0
-    ark_sg_preflight py1 "winrun --py1" "$USER_AT" "$BUSY_NAMES" "$PY1_OUT_WIN" "$LOCAL_PY" "$*" || _sg_rc=$?
-    { [ "$_sg_rc" = 0 ] || [ "$_sg_rc" = 10 ]; } || exit 5
-    [ "$_sg_rc" = 10 ] && PY1_GUARD_PS="$ARK_SG_SNIPPET"
-  fi
+  sg_gate py1 "winrun --py1" "$USER_AT" "$BUSY_NAMES" "$PY1_OUT_WIN" "$LOCAL_PY" "$*"
+  [ "$_sg_rc" = 10 ] && PY1_GUARD_PS="$ARK_SG_SNIPPET"
   if [ -n "${WINRUN_DRY_RUN:-}" ]; then
     echo "winrun: 闸门放行（dry-run，未发送）"
     exit 0
@@ -316,11 +321,7 @@ PS1EOF
   fi
   ssh "${SSH_OPTS[@]}" -o ConnectTimeout=30 "$USER_AT" "del /Q ${PY1_PY_WIN} ${PY1_PS1_WIN} ${PY1_OUT_WIN}" >/dev/null 2>&1 \
     || echo "winrun1: 远端这次的 winrun-${RUN_ID}.* 没删掉（十分钟后 --py 会顺手清）" >&2
-  if [ -n "$PY1_GUARD_PS" ] && grep -q 'WINPS_REFUSED: ' "$TMP"; then
-    busy=$(sed -n 's/.*WINPS_REFUSED: //p' "$TMP" | tr -d '\r' | head -1)
-    echo "winrun1: 拒绝关机——${busy}。请先处理完当前任务或故障。" >&2
-    exit 5
-  fi
+  [ -n "$PY1_GUARD_PS" ] && refuse_if_busy winrun1 "$TMP"
   RC=$(sed -n 's/^\[winrun-rc\] //p' "$TMP" | tail -1 | tr -d '\r')
   { grep -v '^\[winrun-rc\] ' "$TMP" || true; } > "$TMP.clean"
   mv "$TMP.clean" "$TMP"
@@ -356,12 +357,8 @@ if [ "${1:-}" = "--py" ]; then
   preflight_scan_check "$LOCAL_PY" || exit 2
   preflight_timefilter_check "$LOCAL_PY" || exit 2
   PY_IS_SHUTDOWN=0
-  if [ -f "$ARK_SG_LIB" ]; then
-    _sg_rc=0
-    ark_sg_preflight py "winrun --py" "$USER_AT" "" "" "$LOCAL_PY" "$*" || _sg_rc=$?
-    { [ "$_sg_rc" = 0 ] || [ "$_sg_rc" = 10 ]; } || exit 5
-    [ "$_sg_rc" = 10 ] && PY_IS_SHUTDOWN=1
-  fi
+  sg_gate py "winrun --py" "$USER_AT" "" "" "$LOCAL_PY" "$*"
+  [ "$_sg_rc" = 10 ] && PY_IS_SHUTDOWN=1
 
   # 只验闸门、不真发。guardcheck.sh（2026-11-17 已删）里那条「正常深路径不许被误杀」原来会
   # 真的去 SSH 一个不存在的测试地址（203.0.113.1），一直卡到连接超时——
@@ -635,11 +632,7 @@ BOOTEOF
     echo "        也可能是远端 python 被杀/卡住。这不是成功，请当失败处理。" >&2
     exit 5
   fi
-  if [ "$PY_IS_SHUTDOWN" = 1 ] && grep -q 'WINPS_REFUSED: ' "$TMP"; then
-    busy=$(sed -n 's/.*WINPS_REFUSED: //p' "$TMP" | tr -d '\r' | head -1)
-    echo "winrun: 拒绝关机——${busy}。请先处理完当前任务或故障。" >&2
-    exit 5
-  fi
+  [ "$PY_IS_SHUTDOWN" = 1 ] && refuse_if_busy winrun "$TMP"
   "$MAC_PY" -c "$STRIP" "$TMP"
   # The remote's exit code has to come out as it is. This used to `exit 0`
   # unconditionally and only drop a line on stderr, so the 「拒绝派发必须非零退出」
@@ -669,12 +662,8 @@ REMOTE_PS="C:/ProgramData/winrun-${RUN_ID}.ps1"
 REMOTE_OUT="C:/ProgramData/winrun-${RUN_ID}.out"
 REMOTE_OUT_WIN="C:\ProgramData\winrun-${RUN_ID}.out"
 CMD_GUARD_PS=""
-if [ -f "$ARK_SG_LIB" ]; then
-  _sg_rc=0
-  ark_sg_preflight "$MODE" "winrun" "$USER_AT" "$BUSY_NAMES" "$REMOTE_OUT_WIN" "$CMD" || _sg_rc=$?
-  { [ "$_sg_rc" = 0 ] || [ "$_sg_rc" = 10 ]; } || exit 5
-  [ "$_sg_rc" = 10 ] && CMD_GUARD_PS="$ARK_SG_SNIPPET"
-fi
+sg_gate "$MODE" "winrun" "$USER_AT" "$BUSY_NAMES" "$REMOTE_OUT_WIN" "$CMD"
+[ "$_sg_rc" = 10 ] && CMD_GUARD_PS="$ARK_SG_SNIPPET"
 
 LOCAL_PS="$(mktemp)"
 {
@@ -745,11 +734,7 @@ mv "$TMP.clean" "$TMP"
 # 空输出在 cmd/ps 模式下可能是合法的（比如 Get-Process 没匹配到），
 # 所以不当失败，但要在 stderr 说一声，免得又被当成「成功且无事发生」。
 [ -s "$TMP" ] || echo "winrun: 命令执行了，但没有任何输出（可能正常，也可能是命令写错了）" >&2
-if [ -n "$CMD_GUARD_PS" ] && grep -q 'WINPS_REFUSED: ' "$TMP"; then
-  busy=$(sed -n 's/.*WINPS_REFUSED: //p' "$TMP" | tr -d '\r' | head -1)
-  echo "winrun: 拒绝关机——${busy}。请先处理完当前任务或故障。" >&2
-  exit 5
-fi
+[ -n "$CMD_GUARD_PS" ] && refuse_if_busy winrun "$TMP"
 "$MAC_PY" -c "$STRIP" "$TMP"
 case "$RC" in
   0) exit 0 ;;

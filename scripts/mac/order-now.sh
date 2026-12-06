@@ -32,8 +32,17 @@ if [ "${1:-}" = "--no-abort" ]; then
   shift
 fi
 BODY="${1:?用法: order-now.sh [--no-abort] '{\"action\":...}'}"
-"$MAC_PY" - "$BODY" <<'PY' || exit 1
-import json, math, sys
+# A changing order without "confirmed": true is refused by the relay (commands.py, gate 2),
+# and that refusal goes to the group as 「📱 配置没改成」: on 10-10 04:16:12 a set_master sent
+# from here without it did exactly that. Refuse it here, before anything is sent. The list
+# of changing actions is the relay's own (MUTATING), not a copy.
+RELAY_DIR="$(cd "$(dirname "$0")/../../relay" && pwd)"
+# MUTATING is read straight out of commands.py (a literal set), not imported: importing the relay
+# package drags in its own dependencies (ruamel.yaml since 12-05), which the Mac's plain python3 does
+# not have, and the gate then died on an ImportError before any order could go out. Not found = refuse.
+# One program checks the body first (a JSON object, every number finite), then MUTATING.
+"$MAC_PY" - "$BODY" "$RELAY_DIR/ark_relay/features/commands.py" <<'PY' || exit 1
+import ast, json, math, sys
 
 def _no_nan(tok):
     raise ValueError(f"非有限数字 {tok}")
@@ -56,23 +65,13 @@ def _assert_finite(obj):
             stack.extend(cur)
 
 try:
-    obj = json.loads(sys.argv[1], parse_constant=_no_nan, parse_float=_finite_float)
-    _assert_finite(obj)
+    b = json.loads(sys.argv[1], parse_constant=_no_nan, parse_float=_finite_float)
+    _assert_finite(b)
 except ValueError:
     sys.exit("✗ 指令内容不合法（格式错误或包含无效、超出范围的数字），已拒绝发送")
-if not isinstance(obj, dict):
+if not isinstance(b, dict):
     sys.exit("✗ 指令正文必须是键值对格式的对象")
-PY
-# A changing order without "confirmed": true is refused by the relay (commands.py, gate 2),
-# and that refusal goes to the group as 「📱 配置没改成」: on 10-10 04:16:12 a set_master sent
-# from here without it did exactly that. Refuse it here, before anything is sent. The list
-# of changing actions is the relay's own (MUTATING), not a copy.
-RELAY_DIR="$(cd "$(dirname "$0")/../../relay" && pwd)"
-# MUTATING is read straight out of commands.py (a literal set), not imported: importing the relay
-# package drags in its own dependencies (ruamel.yaml since 12-05), which the Mac's plain python3 does
-# not have, and the gate then died on an ImportError before any order could go out. Not found = refuse.
-"$MAC_PY" - "$BODY" "$RELAY_DIR/ark_relay/features/commands.py" <<'PY' || exit 1
-import ast, json, math, sys
+
 try:
     _tree = ast.parse(open(sys.argv[2], encoding="utf-8").read())
     MUTATING = next(ast.literal_eval(n.value) for n in _tree.body if isinstance(n, ast.Assign)
@@ -80,16 +79,6 @@ try:
 except (OSError, SyntaxError, ValueError, StopIteration) as exc:
     sys.exit(f"✗ 读不出中继 commands.py 里的 MUTATING（{type(exc).__name__}: {exc}），不知道哪些指令要 confirmed，不发")
 
-def _no_nan(tok):
-    raise ValueError(f"非有限数字 {tok}")
-
-def _finite_float(tok):
-    val = float(tok)
-    if not math.isfinite(val):
-        raise ValueError(f"超出范围的数字 {tok}")
-    return val
-
-b = json.loads(sys.argv[1], parse_constant=_no_nan, parse_float=_finite_float)
 if b.get("action") in MUTATING and not b.get("confirmed"):
     sys.exit(f'✗ {b["action"]} changes something and needs "confirmed": true; without it the relay '
              'refuses it and pushes 「📱 配置没改成」 to the group. Not sent.')

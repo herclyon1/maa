@@ -57,11 +57,12 @@ USER_AT="Administrator@${HOST}"
 # ControlPersist 都在那儿）。**这里不许再自带 ControlPath**：自带等于另开一条主连接，
 # 和别的脚本、和我在命令行随手敲的 ssh 各连各的。2026-09-08 实测：不共享每次握手
 # 2.3 秒，共享之后 0.37 秒——跨境每个远程操作都要先付这笔钱，一天付几百次。
-SSH_OPTS=(
-          -o ConnectTimeout=20)
+SSH_OPTS=(-o ConnectTimeout=20)
 ADB='D:\LD-MRFZ\LDPlayer9\adb.exe'
 DEV="127.0.0.1:7555"
 REMOTE_PNG='C:\ProgramData\ark-shot.png'
+# scp 认的写法：反斜杠换成正斜杠
+REMOTE_PNG_SCP="${USER_AT}:${REMOTE_PNG//\\//}"
 
 # 复用通道偶尔会死（对面重启网络、笔记本睡醒）。表现是 "read from master
 # failed: Broken pipe"，而且**这一条命令会挂到超时**。所以失败就把套接字扔掉
@@ -81,8 +82,6 @@ run() {
 # 一条命令里先 connect 再干活，省一趟往返。
 with_connect() { run "\"$ADB\" connect $DEV >nul 2>&1 & $*"; }
 
-# 下面几处 tr '\\' '/' 是把 Windows 反斜杠路径换成 scp 认的正斜杠，不是想转义单引号
-# shellcheck disable=SC1003
 # 一次截图：先把手机上和游戏机上的旧图都删掉，再截、再拉，截不成或拉不成整条就失败。
 # 原来是单 & 串起来：截图失败照样把上一张 /sdcard/ark.png 拉回来，当成新图交出去。
 SHOT_STEPS="(del /f /q $REMOTE_PNG >nul 2>&1 & \"$ADB\" -s $DEV shell rm -f /sdcard/ark.png) \
@@ -96,9 +95,8 @@ fetch_shot() {
     *SHOT_OK*) ;;
     *) echo "adbdo: 截图没做成（截不了或拉不回游戏机），不交旧图" >&2; return 1 ;;
   esac
-  scp -q "${SSH_OPTS[@]}" "${USER_AT}:$(printf '%s' "$REMOTE_PNG" | tr '\\' '/')" "$dest" \
-    || { ssh -O exit "$USER_AT" 2>/dev/null || true; scp -q "${SSH_OPTS[@]}" \
-         "${USER_AT}:$(printf '%s' "$REMOTE_PNG" | tr '\\' '/')" "$dest"; }
+  scp -q "${SSH_OPTS[@]}" "$REMOTE_PNG_SCP" "$dest" \
+    || { ssh -O exit "$USER_AT" 2>/dev/null || true; scp -q "${SSH_OPTS[@]}" "$REMOTE_PNG_SCP" "$dest"; }
   printf '%s  %s 字节\n' "$dest" "$(wc -c < "$dest" | tr -d ' ')"
 }
 
@@ -136,8 +134,7 @@ case "${1:-}" in
     esac
     # 没有 shot 的 seq 到这里就做完了（原来这行 [ -n "" ] && … 的 1 成了整个脚本的退出码）
     if [ -n "$want_shot" ]; then
-      # shellcheck disable=SC1003  # 同 fetch_shot：反斜杠换正斜杠
-      scp -q "${SSH_OPTS[@]}" "${USER_AT}:$(printf '%s' "$REMOTE_PNG" | tr '\\' '/')" "${ARK_SHOT:-shot.png}" \
+      scp -q "${SSH_OPTS[@]}" "$REMOTE_PNG_SCP" "${ARK_SHOT:-shot.png}" \
         || { echo "adbdo: seq 的截图取不回来" >&2; exit 1; }
       printf '%s  %s 字节\n' "${ARK_SHOT:-shot.png}" "$(wc -c < "${ARK_SHOT:-shot.png}" | tr -d ' ')"
     fi

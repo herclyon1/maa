@@ -332,7 +332,7 @@ PY
     "$RELAY_PY" "$tf" >"$GATED/one.out" 2>&1 || rc=$?
     if [ "$rc" != 0 ] || ! grep -qiE "passed|^PASS" <<<"$(tail -1 <"$GATED/one.out")"; then
       printf '  ✗ %s\n' "$(basename "$tf")"
-      cat "$GATED/one.out" | sed 's/^/      /'
+      sed 's/^/      /' "$GATED/one.out"
       echo "  ✋ 定向测试没过，部署已取消。"
       exit 1
     fi
@@ -600,7 +600,6 @@ cp "$NOTES" "$DEPLOYED_NOTES"
 if [ "$COS_OK" = 1 ]; then
   : > "$NOTES"
 fi
-E2_OK=1
 
 # The watchdog step failed: the relay is live and on COS, the manifest still goes to
 # GitHub below, but this is not a finished deploy (exit 14 at the very end).
@@ -704,7 +703,7 @@ fi
 "$HERE/../scripts/mac/lib/ff-toplevel.sh" "$HERE/.." || true
 
 VERIFY_PY="${ARK_VERIFY_PY:-$HOME/Money/styl-work/remote-ref/tools/verify.py}"
-if [ "$E2_OK" = 1 ] && [ "$COS_OK" = 1 ] && [ -z "$WATCHDOG_FAIL_WHY" ] && [ -f "$VERIFY_PY" ]; then
+if [ "$COS_OK" = 1 ] && [ -z "$WATCHDOG_FAIL_WHY" ] && [ -f "$VERIFY_PY" ]; then
   "$RELAY_PY" "$VERIFY_PY" release-if-clear || echo "⚠️ 自动释放留机锁未完成，请核查" >&2
 fi
 

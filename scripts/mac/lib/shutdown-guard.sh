@@ -6,16 +6,6 @@ ARK_SG_PY="$ARK_SG_DIR/shutdown_guard.py"
 ARK_SG_REPO="${ARK_SHUTDOWN_GUARD_REPO:-$(cd "$ARK_SG_DIR/../../.." && pwd)}"
 ARK_SG_PYTHON="${MAC_PY:-/opt/homebrew/bin/python3}"
 
-ark_sg_detect() {
-  local kind="$1"
-  shift
-  if [ "$kind" = "ps" ] || [ "$kind" = "cmd" ]; then
-    printf '%s' "$1" | "$ARK_SG_PYTHON" -B "$ARK_SG_PY" detect "$kind"
-  else
-    "$ARK_SG_PYTHON" -B "$ARK_SG_PY" detect "$kind" "$@"
-  fi
-}
-
 ark_sg_check_local() {
   local caller="$1"
   if [ -n "${ARK_SHUTDOWN_OVERRIDE:-}" ]; then
@@ -30,24 +20,6 @@ ark_sg_check_local() {
     return 5
   fi
   return 0
-}
-
-ark_sg_check_ssh1() {
-  local caller="$1" user_at="$2"
-  if [ -n "${ARK_SHUTDOWN_OVERRIDE:-}" ]; then
-    return 0
-  fi
-  local why
-  if ! why="$("$ARK_SG_PYTHON" -B "$ARK_SG_PY" check-ssh1 "$ARK_SG_REPO" "$user_at" 2>&1)"; then
-    echo "${caller}: 拒绝关机——${why}。禁止先关机再等下次开机自更新。" >&2
-    return 5
-  fi
-  return 0
-}
-
-ark_sg_ps_snippet() {
-  local busy_names="$1" out_file="${2:-}"
-  "$ARK_SG_PYTHON" -B "$ARK_SG_PY" ps-snippet "$busy_names" "$out_file"
 }
 
 # Single-process fast path for winps/winrun/wingui:
