@@ -46,17 +46,13 @@ class _Constructor(SafeConstructor):
 _Constructor.add_constructor("tag:yaml.org,2002:timestamp", SafeConstructor.construct_yaml_str)
 
 
-def _safe() -> YAML:
-    y = YAML(typ="safe", pure=True)
-    y.Constructor = _Constructor
-    return y
-
-
 def loads(text: str):
     """The YAML document in `text` as dicts, lists and scalars (None when it is empty).
     Raises ValueError when it is not YAML (a repeated key included)."""
+    y = YAML(typ="safe", pure=True)
+    y.Constructor = _Constructor
     try:
-        return _safe().load(text)
+        return y.load(text)
     except YAMLError as exc:
         raise ValueError(str(exc)) from exc
 
@@ -132,73 +128,53 @@ def local_time(v, key: str = ""):
     return v
 
 
-def _rt() -> YAML:
-    y = YAML(typ="rt")
-    y.width = 4096
-    return y
-
-
-def _format_scalar(value: Any, *, flow: bool, quote_style: "str | None") -> str:
-    """`value` as ruamel writes one scalar, in the old value's quoting."""
-    from ruamel.yaml.scalarstring import DoubleQuotedScalarString, SingleQuotedScalarString  # noqa: PLC0415
-
-    val = value
-    if isinstance(value, str) and "\n" not in value and "\r" not in value:
-        if quote_style == '"':
-            val = DoubleQuotedScalarString(value)
-        elif quote_style == "'":
-            val = SingleQuotedScalarString(value)
-    y = _rt()
-    buf = io.StringIO()
-    if flow:
-        y.default_flow_style = True
-        y.dump([val], buf)
-        return buf.getvalue().strip()[1:-1].strip()
-    y.dump({"_": val}, buf)
-    return buf.getvalue().rstrip("\n").split(":", 1)[1].lstrip(" ")
-
-
-def _value_node(root, path: tuple) -> tuple:
-    """(mapping node, key node, value node) of `path` in a composed document."""
-    from ruamel.yaml.nodes import MappingNode  # noqa: PLC0415
-
-    node, found = root, None
-    for key in path:
-        if not isinstance(node, MappingNode):
-            raise ValueError(f"{'.'.join(map(str, path))}：上一层不是映射")
-        found = None
-        for k_node, v_node in node.value:
-            if getattr(k_node, "value", None) == str(key):
-                if found is not None:
-                    raise ValueError(f"{'.'.join(map(str, path))}：键 {key} 出现了不止一次")
-                found = (node, k_node, v_node)
-        if found is None:
-            raise KeyError(".".join(map(str, path)))
-        node = found[2]
-    return found
-
-
 def set_scalar(raw: str, path: tuple, value: Any) -> str:
     """`raw` (a YAML file's text) with the scalar at `path` (keys from the top) replaced by
     `value`. Only that value's characters change: comments, quoting, indentation, CRLF and a
     BOM stay. Raises KeyError when `path` is not there and ValueError when its value is not a
     scalar or the edited text does not read back as exactly that one change."""
-    from ruamel.yaml.nodes import ScalarNode  # noqa: PLC0415
+    from ruamel.yaml.nodes import MappingNode, ScalarNode  # noqa: PLC0415
+    from ruamel.yaml.scalarstring import DoubleQuotedScalarString, SingleQuotedScalarString  # noqa: PLC0415
 
-    has_bom = raw.startswith("﻿")
+    path = tuple(path)
+    dotted = ".".join(map(str, path))
+    has_bom = raw.startswith("\ufeff")
     body = raw[1:] if has_bom else raw
     crlf = "\r\n" in body
     norm = body.replace("\r\n", "\n") if crlf else body
+    y = YAML(typ="rt")
+    y.width = 4096
     try:
-        root = _rt().compose(norm)
+        root = y.compose(norm)
     except YAMLError as exc:
         raise ValueError(str(exc)) from exc
-    map_node, key_node, val_node = _value_node(root, tuple(path))
+    node, found = root, None
+    for key in path:
+        if not isinstance(node, MappingNode):
+            raise ValueError(f"{dotted}：上一层不是映射")
+        matches = [(node, k_node, v_node) for k_node, v_node in node.value if getattr(k_node, "value", None) == str(key)]
+        if len(matches) > 1:
+            raise ValueError(f"{dotted}：键 {key} 出现了不止一次")
+        if not matches:
+            raise KeyError(dotted)
+        found = matches[0]
+        node = found[2]
+    map_node, key_node, val_node = found
     if not isinstance(val_node, ScalarNode):
-        raise ValueError(f"{'.'.join(map(str, path))} 不是单个值")
+        raise ValueError(f"{dotted} 不是单个值")
     style = getattr(val_node, "style", None)
-    rendered = _format_scalar(value, flow=bool(getattr(map_node, "flow_style", False)),
-                              quote_style=style if style in ('"', "'") else None)
+    val = (DoubleQuotedScalarString(value) if style == '"' else SingleQuotedScalarString(value) if style == "'" else value) if (
+        isinstance(value, str) and "\n" not in value and "\r" not in value) else value
+    y_dump = YAML(typ="rt")
+    y_dump.width = 4096
+    buf = io.StringIO()
+    if getattr(map_node, "flow_style", False):
+        y_dump.default_flow_style = True
+        y_dump.dump([val], buf)
+        rendered = buf.getvalue().strip()[1:-1].strip()
+    else:
+        y_dump.dump({"_": val}, buf)
+        rendered = buf.getvalue().rstrip("\n").split(":", 1)[1].lstrip(" ")
     start, end = val_node.start_mark.index, val_node.end_mark.index
     if start < end:
         old = norm[start:end]
@@ -208,26 +184,26 @@ def set_scalar(raw: str, path: tuple, value: Any) -> str:
         # An empty value (`key:`): it goes after the colon.
         colon = norm.find(":", key_node.end_mark.index)
         if colon < 0:
-            raise ValueError(f"{'.'.join(map(str, path))} 后面找不到冒号")
+            raise ValueError(f"{dotted} 后面找不到冒号")
         after = norm[colon + 1:]
         if after.startswith(" "):
             pad = "" if (len(after) == 1 or after[1] in " \t\n,}") else " "
             cand = norm[:colon + 2] + rendered + pad + norm[colon + 2:]
         else:
             cand = norm[:colon + 1] + " " + rendered + norm[colon + 1:]
-    want = loads(norm)
-    _dig(want, path[:-1])[path[-1]] = value
-    got = loads(cand)
-    if got != want or type(_dig(got, path)) is not type(value):
-        raise ValueError(f"{'.'.join(map(str, path))} 改写后读回来不对，已拒绝改写")
+    want, got = loads(norm), loads(cand)
+    w_cur = want
+    for k in path[:-1]:
+        w_cur = w_cur[k]
+    w_cur[path[-1]] = value
+    g_cur = got
+    if got == want:
+        for k in path:
+            g_cur = g_cur[k]
+    if got != want or type(g_cur) is not type(value):
+        raise ValueError(f"{dotted} 改写后读回来不对，已拒绝改写")
     out = cand.replace("\n", "\r\n") if crlf else cand
-    return ("﻿" + out) if has_bom else out
-
-
-def _dig(doc, path: tuple):
-    for key in path:
-        doc = doc[key]
-    return doc
+    return ("\ufeff" + out) if has_bom else out
 
 
 # key -> the group AUTO-MAS keeps it in for a user (scripts.yaml, AUTO-MAS v5.10 on the
@@ -240,22 +216,15 @@ MOVED = {
 }
 
 
-def group_of(user: dict, key: str) -> str:
-    """The group that holds `key` for a user (MOVED, else Info)."""
-    return MOVED.get(key, "Info")
-
-
 def get(user: dict, key: str, default=None):
     """The value of `key` in the group that holds it."""
-    return (user.get(group_of(user, key)) or {}).get(key, default)
+    return (user.get(MOVED.get(key, "Info")) or {}).get(key, default)
 
 
 def resolve(user: dict, old_path: str) -> str:
     """An "Info.<key>" path rewritten to the group that holds the key; other paths as is."""
     group, _, key = old_path.partition(".")
-    if group == "Info" and key in MOVED:
-        return f"{group_of(user, key)}.{key}"
-    return old_path
+    return f"{MOVED[key]}.{key}" if group == "Info" and key in MOVED else old_path
 
 
 def info_view(user: dict) -> dict:
@@ -266,17 +235,12 @@ def info_view(user: dict) -> dict:
     里没有的，不覆盖显式 Info。
     """
     out = {k: v for k, v in (user.get("Info") or {}).items() if k not in MOVED}
-    low = user.get("info")
-    if isinstance(low, dict):
-        if "Name" not in out and low.get("name"):
-            out["Name"] = low["name"]
-        if "Status" not in out and "enabled" in low:
-            out["Status"] = low["enabled"]
-        if "IfQuickConfig" not in out and "if_quick_config" in low:
-            out["IfQuickConfig"] = low["if_quick_config"]
+    if isinstance(low := user.get("info"), dict):
+        for dst, sk, truthy in (("Name", "name", True), ("Status", "enabled", False), ("IfQuickConfig", "if_quick_config", False)):
+            if dst not in out and (low.get(sk) if truthy else sk in low):
+                out[dst] = low[sk]
     for key, group in MOVED.items():
-        src = user.get(group)
-        if isinstance(src, dict) and key in src:
+        if isinstance(src := user.get(group), dict) and key in src:
             out[key] = src[key]
     return out
 
@@ -328,86 +292,52 @@ OWNER = {
 TYPE_KIND = {"MaaConfig": "MAA", "MaaEndConfig": "MaaEnd", "OkwwConfig": "OK-WW"}
 
 
-def _items(kind, level, group, keys, use, source, since=""):
-    return [Item(kind, level, group, k, use, source, since) for k in keys]
-
-
-CONTRACT: tuple[Item, ...] = tuple([
-    # ---- script level (scripts.yaml data.<script uid>.<group>)
-    *_items("MAA", "script", "Info", ("Path",), "script_path",
-            "plan.py:_scripts/_script_kind, stagegate.py:_maa_script, annihilation.py:_maa_users"),
-    *_items("MaaEnd", "script", "Info", ("Path",), "script_path",
-            "plan.py:_scripts/_script_kind, plan.py:script_dir, sanity_plan.py"),
-    *_items("OK-WW", "script", "Info", ("RootPath",), "script_path",
-            "plan.py:_scripts/_script_kind, plan.py:script_dir"),
-    *_items("MAA", "script", "Info", ("Name",), "script_name",
-            "snapshot.py:maa_from_files, commands.py:_find_user"),
-    *_items("MaaEnd", "script", "Info", ("Name",), "script_name", "commands.py:_find_user"),
-    *_items("OK-WW", "script", "Info", ("Name",), "script_name",
-            "plan.py:_okww_quick_overrides, commands.py:_find_user"),
-    *_items("MAA", "script", "Run", ("IfCheckGameUpdate", "IfAutoInstallGameApk"), "client_update",
-            "selfcheck.py:_handed_updates_gaps"),
-    *_items("OK-WW", "script", "Game", ("Enabled", "Path", "IfAutoUpdate"), "client_update",
-            "selfcheck.py:_handed_updates_gaps"),
-    *_items("MaaEnd", "script", "Game", ("WaitTime",), "maaend_wait",
-            "commands.py:_set_wait_time (write)"),
-    *_items("MaaEnd", "script", "Game", ("Path",), "maaend_launch",
-            "efstart_setup.py:install/launcher_for (write)"),
-    *_items("MaaEnd", "script", "Game", ("LaunchMode", "LauncherPath"), "maaend_launch",
-            "efstart_setup.py:install/launcher_for (write LaunchMode)", since="v5.7.0-beta.4"),
-    *_items("MaaEnd", "script", "Game", ("ControllerType",), "maaend_launch",
-            "efstart_setup.py:install (maaend_launch.check)"),
-    *_items("MaaEnd", "script", "Game", ("SetResolution", "CloseOnFinish", "RestoreDisplayType",
-                                         "RestoreResolution"), "maaend_window",
-            "efstart_setup.py:install/restore (write)"),
-    *_items("MaaEnd", "script", "Update", ("TakeoverEnabled", "Channel"), "maaend_update",
-            "mastercfg.py:check_maaend_preupdate, selfcheck.py:_handed_updates_gaps", since="v5.8.0"),
-    # ---- MAA user (script_users); Stage.* and Task.Annihilation (MOVED)
-    *_items("MAA", "user", "Stage", ("StageMode", "Stage", "Stage_1", "Stage_2", "Stage_3", "SeriesNumb"),
-            "stage", "plan.py:_scripts, stagegate.py:run_verdict, snapshot.py:maa_fields, "
-            "commands.py:_set_stage (write)"),
-    *_items("MAA", "user", "Stage", ("MedicineNumb",), "medicine",
-            "plan.py:_stage_bits, snapshot.py:maa_fields, commands.py:_set_medicine (write)"),
-    # Whether AUTO-MAS runs the user at all (app/task/manager_base.py is_user_selected): the
-    # stage gate leaves out a user it does not run, and the phone and the plan take the
-    # first one it does run (pick).
-    *_items("MAA", "user", "Info", ("Status", "RemainedDay"), "stage",
-            "mastercfg.py:runs/pick, stagegate.py:run_verdict, commands.py:_find_user, snapshot.py"),
-    *_items("MAA", "user", "Task", ("IfFight",), "fight",
-            "plan.py:_scripts, stagegate.py:run_verdict, snapshot.py:maa_fields"),
-    *_items("MAA", "user", "Task", ("Annihilation",), "annihilation",
-            "plan.py:_scripts, annihilation.py:WeeklyGate._status, snapshot.py:maa_fields"),
-    *_items("MAA", "user", "Data", ("AnnihilationCompletedWeek",), "annihilation",
-            "annihilation.py:WeeklyGate._status"),
-    *_items("MAA", "user", "Task", ("IfActivityFirst", "ActivityStageIndex"), "activity",
-            "snapshot.py:maa_fields, phone.py:state_payload"),
-    # ---- MaaEnd user: the items the phone shows and changes (mas_labels.SHOWN)
-    *_items("MaaEnd", "user", "Task", ("IfProtocolSpace", "IfAutoEssence",
-                                       "IfAutoUseSpMedication", "SanityTaskType",
-                                       "AutoEssenceSpecifiedLocation"), "maaend_phone",
-            "snapshot.py:_mas, mas_labels.py:SHOWN, commands.py:_set_config (write)"),
-    # ---- OK-WW user: the quick config the plan shows instead of OK-WW's own file
-    *_items("OK-WW", "user", "Info", ("IfQuickConfig",), "okww_quick", "plan.py:_okww_quick_overrides"),
-    *_items("OK-WW", "user", "Task", ("WhichToFarm", "WhichTacetSuppressionToFarm",
-                                      "WhichForgeryChallengeToFarm", "MaterialSelection",
-                                      "FarmNightmareNestForDailyEcho", "AdditionalTasks"), "okww_quick",
-            "plan.py:_okww_quick_overrides, mas_labels.py:SHOWN"),
-    # ---- queues.yaml
-    *_items("queue", "queue", "Info", ("Name", "TimeEnabled", "CycleEnabled"), "queue_timer",
-            "plan.py:_queues/queue_rows, queues.py:apply (write TimeEnabled), commands.py:skip_script_in_queue"),
-    *_items("queue", "queue", "Info", ("AfterAccomplish",), "queue_after", "plan.py:_queues/next_plan"),
-    *_items("queue", "queue", "Info", ("StartUpMode",), "queue_startup", "plan.py:_startup_runs"),
-    *_items("queue", "timeset", "Info", ("Enabled", "Time", "Days"), "queue_timer",
-            "plan.py:_queues/_queue_times"),
-    *_items("queue", "queueitem", "Info", ("ScriptId",), "queue_items",
-            "plan.py:_queues/queue_rows, commands.py:skip_script_in_queue, snapshot.py"),
-    *_items("queue", "queueitem", "Schedule", ("Days",), "queue_items",
-            "plan.py:_queues, commands.py:skip_script_in_queue (write)"),
-    # ---- plans.yaml (the MAA stage plan a user's StageMode may point at)
-    *_items("plan", "plan", "Info", ("Mode",), "plan_table", "plan.py:_stage_bits, stagegate.py"),
-    *_items("plan", "plan", "ALL", ("Stage", "Stage_1", "Stage_2", "Stage_3", "MedicineNumb"),
-            "plan_table", "plan.py:_stage_bits, stagegate.py"),
-])
+CONTRACT: tuple[Item, ...] = tuple(
+    Item(kind, level, group, k, use, src, *since)
+    for kind, level, group, keys, use, src, *since in (
+        # ---- script level (scripts.yaml data.<script uid>.<group>)
+        ("MAA", "script", "Info", ("Path",), "script_path", "plan.py:_scripts/_script_kind, stagegate.py:_maa_script, annihilation.py:_maa_users"),
+        ("MaaEnd", "script", "Info", ("Path",), "script_path", "plan.py:_scripts/_script_kind, plan.py:script_dir, sanity_plan.py"),
+        ("OK-WW", "script", "Info", ("RootPath",), "script_path", "plan.py:_scripts/_script_kind, plan.py:script_dir"),
+        ("MAA", "script", "Info", ("Name",), "script_name", "snapshot.py:maa_from_files, commands.py:_find_user"),
+        ("MaaEnd", "script", "Info", ("Name",), "script_name", "commands.py:_find_user"),
+        ("OK-WW", "script", "Info", ("Name",), "script_name", "plan.py:_okww_quick_overrides, commands.py:_find_user"),
+        ("MAA", "script", "Run", ("IfCheckGameUpdate", "IfAutoInstallGameApk"), "client_update", "selfcheck.py:_handed_updates_gaps"),
+        ("OK-WW", "script", "Game", ("Enabled", "Path", "IfAutoUpdate"), "client_update", "selfcheck.py:_handed_updates_gaps"),
+        ("MaaEnd", "script", "Game", ("WaitTime",), "maaend_wait", "commands.py:_set_wait_time (write)"),
+        ("MaaEnd", "script", "Game", ("Path",), "maaend_launch", "efstart_setup.py:install/launcher_for (write)"),
+        ("MaaEnd", "script", "Game", ("LaunchMode", "LauncherPath"), "maaend_launch", "efstart_setup.py:install/launcher_for (write LaunchMode)", "v5.7.0-beta.4"),
+        ("MaaEnd", "script", "Game", ("ControllerType",), "maaend_launch", "efstart_setup.py:install (maaend_launch.check)"),
+        ("MaaEnd", "script", "Game", ("SetResolution", "CloseOnFinish", "RestoreDisplayType", "RestoreResolution"), "maaend_window", "efstart_setup.py:install/restore (write)"),
+        ("MaaEnd", "script", "Update", ("TakeoverEnabled", "Channel"), "maaend_update", "mastercfg.py:check_maaend_preupdate, selfcheck.py:_handed_updates_gaps", "v5.8.0"),
+        # ---- MAA user (script_users); Stage.* and Task.Annihilation (MOVED)
+        ("MAA", "user", "Stage", ("StageMode", "Stage", "Stage_1", "Stage_2", "Stage_3", "SeriesNumb"), "stage", "plan.py:_scripts, stagegate.py:run_verdict, snapshot.py:maa_fields, commands.py:_set_stage (write)"),
+        ("MAA", "user", "Stage", ("MedicineNumb",), "medicine", "plan.py:_stage_bits, snapshot.py:maa_fields, commands.py:_set_medicine (write)"),
+        # Whether AUTO-MAS runs the user at all (app/task/manager_base.py is_user_selected): the
+        # stage gate leaves out a user it does not run, and the phone and the plan take the
+        # first one it does run (pick).
+        ("MAA", "user", "Info", ("Status", "RemainedDay"), "stage", "mastercfg.py:runs/pick, stagegate.py:run_verdict, commands.py:_find_user, snapshot.py"),
+        ("MAA", "user", "Task", ("IfFight",), "fight", "plan.py:_scripts, stagegate.py:run_verdict, snapshot.py:maa_fields"),
+        ("MAA", "user", "Task", ("Annihilation",), "annihilation", "plan.py:_scripts, annihilation.py:WeeklyGate._status, snapshot.py:maa_fields"),
+        ("MAA", "user", "Data", ("AnnihilationCompletedWeek",), "annihilation", "annihilation.py:WeeklyGate._status"),
+        ("MAA", "user", "Task", ("IfActivityFirst", "ActivityStageIndex"), "activity", "snapshot.py:maa_fields, phone.py:state_payload"),
+        # ---- MaaEnd user: the items the phone shows and changes (mas_labels.SHOWN)
+        ("MaaEnd", "user", "Task", ("IfProtocolSpace", "IfAutoEssence", "IfAutoUseSpMedication", "SanityTaskType", "AutoEssenceSpecifiedLocation"), "maaend_phone", "snapshot.py:_mas, mas_labels.py:SHOWN, commands.py:_set_config (write)"),
+        # ---- OK-WW user: the quick config the plan shows instead of OK-WW's own file
+        ("OK-WW", "user", "Info", ("IfQuickConfig",), "okww_quick", "plan.py:_okww_quick_overrides"),
+        ("OK-WW", "user", "Task", ("WhichToFarm", "WhichTacetSuppressionToFarm", "WhichForgeryChallengeToFarm", "MaterialSelection", "FarmNightmareNestForDailyEcho", "AdditionalTasks"), "okww_quick", "plan.py:_okww_quick_overrides, mas_labels.py:SHOWN"),
+        # ---- queues.yaml
+        ("queue", "queue", "Info", ("Name", "TimeEnabled", "CycleEnabled"), "queue_timer", "plan.py:_queues/queue_rows, queues.py:apply (write TimeEnabled), commands.py:skip_script_in_queue"),
+        ("queue", "queue", "Info", ("AfterAccomplish",), "queue_after", "plan.py:_queues/next_plan"),
+        ("queue", "queue", "Info", ("StartUpMode",), "queue_startup", "plan.py:_startup_runs"),
+        ("queue", "timeset", "Info", ("Enabled", "Time", "Days"), "queue_timer", "plan.py:_queues/_queue_times"),
+        ("queue", "queueitem", "Info", ("ScriptId",), "queue_items", "plan.py:_queues/queue_rows, commands.py:skip_script_in_queue, snapshot.py"),
+        ("queue", "queueitem", "Schedule", ("Days",), "queue_items", "plan.py:_queues, commands.py:skip_script_in_queue (write)"),
+        # ---- plans.yaml (the MAA stage plan a user's StageMode may point at)
+        ("plan", "plan", "Info", ("Mode",), "plan_table", "plan.py:_stage_bits, stagegate.py"),
+        ("plan", "plan", "ALL", ("Stage", "Stage_1", "Stage_2", "Stage_3", "MedicineNumb"), "plan_table", "plan.py:_stage_bits, stagegate.py"),
+    ) for k in keys
+)
 
 
 @dataclass
@@ -417,54 +347,12 @@ class Result:
     judged: int            # how many items had at least one node to be judged on
 
 
-def _load(path: Path):
-    """The settings file at `path`; None when it is not there; raises ValueError / OSError
-    otherwise."""
-    try:
-        return read(path)
-    except FileNotFoundError:
-        return None
-
-
-def _has(node: dict, group: str, key: str) -> bool:
-    g = node.get(group)
-    return isinstance(g, dict) and key in g
-
-
-def nodes_by_level(cfg_dir: Path, unreadable: list) -> dict[tuple[str, str], list[dict]]:
-    """{(kind, level): [node]} from the three files; a file that cannot be read goes to
-    `unreadable` and gives no nodes."""
-    def load(name):
-        try:
-            return _load(cfg_dir / name)
-        except (OSError, ValueError):
-            unreadable.append(name)
-            return None
-    out: dict = {k: [] for k in OWNER}
-    for entry, node in iter_nodes(load(SCRIPTS)):
-        kind = TYPE_KIND.get(str(entry.get("type") or ""))
-        if not kind:
-            continue
-        out[(kind, "script")].append(node)
-        out[(kind, "user")] += list(script_users(entry, node).values())
-    for _, node in iter_nodes(load(QUEUES)):
-        out[("queue", "queue")].append(node)
-        out[("queue", "timeset")] += [t for _, t in iter_nodes(node.get("TimeSet"))]
-        out[("queue", "queueitem")] += [q for _, q in iter_nodes(node.get("QueueItem"))]
-    for entry, node in iter_nodes(load(PLANS)):
-        # Only the MAA stage plans: the file may hold MaaEnd / BAAH / MSS plans as well.
-        if entry.get("type") == "MaaPlanConfig" and isinstance(node.get("ALL"), dict):
-            out[("plan", "plan")].append(node)
-    return out
-
-
 def version_key(version: str):
     """用 packaging.version.Version 解析 AUTO-MAS 版本号（原生支持 beta/rc/正式版排序）；
     无法识别或不足三段版本号返回 None。"""
     from packaging.version import InvalidVersion, Version  # noqa: PLC0415
 
-    raw = str(version or "").strip()
-    if not raw:
+    if not (raw := str(version or "").strip()):
         return None
     try:
         parsed = Version(raw)
@@ -483,18 +371,35 @@ def check(automas_dir, version: str = "") -> Result:
     cfg_dir = Path(automas_dir) / "config" if automas_dir else None
     if cfg_dir is None or not cfg_dir.is_dir():
         return Result([], ["config"], 0)
-    unreadable: list = []
-    by_level = nodes_by_level(cfg_dir, unreadable)
-    have = version_key(version)
-    missing, judged = [], 0
+    unreadable, docs = [], {}
+    for name in (SCRIPTS, QUEUES, PLANS):
+        try:
+            docs[name] = read(cfg_dir / name)
+        except FileNotFoundError:
+            docs[name] = None
+        except (OSError, ValueError):
+            unreadable.append(name)
+            docs[name] = None
+    by_level: dict = {k: [] for k in OWNER}
+    for entry, node in iter_nodes(docs[SCRIPTS]):
+        if (kind := TYPE_KIND.get(str(entry.get("type") or ""))):
+            by_level[(kind, "script")].append(node)
+            by_level[(kind, "user")] += list(script_users(entry, node).values())
+    for _, node in iter_nodes(docs[QUEUES]):
+        by_level[("queue", "queue")].append(node)
+        by_level[("queue", "timeset")] += [t for _, t in iter_nodes(node.get("TimeSet"))]
+        by_level[("queue", "queueitem")] += [q for _, q in iter_nodes(node.get("QueueItem"))]
+    for entry, node in iter_nodes(docs[PLANS]):
+        # Only the MAA stage plans: the file may hold MaaEnd / BAAH / MSS plans as well.
+        if entry.get("type") == "MaaPlanConfig" and isinstance(node.get("ALL"), dict):
+            by_level[("plan", "plan")].append(node)
+    have, missing, judged = version_key(version), [], 0
     for item in CONTRACT:
         nodes = by_level.get((item.kind, item.level)) or []
-        if not nodes:
-            continue
-        if item.since and (have is None or have < version_key(item.since)):
+        if not nodes or (item.since and (have is None or have < version_key(item.since))):
             continue
         judged += 1
-        if not all(_has(n, item.group, item.key) for n in nodes):
+        if not all(isinstance(g := n.get(item.group), dict) and item.key in g for n in nodes):
             missing.append(item)
     return Result(missing, unreadable, judged)
 
@@ -502,57 +407,42 @@ def check(automas_dir, version: str = "") -> Result:
 MAAEND_PREUPDATE_WANT_CHANNEL = "beta"
 
 
-def _find_maaend_script(automas_dir=None, scripts=None) -> "dict | None":
-    """The MaaEnd script node: from the backend's /api/scripts/get reply when given, else
-    from scripts.yaml."""
-    if isinstance(scripts, dict):
-        for sc in scripts.values():
-            if isinstance(sc, dict) and str((sc.get("Info") or {}).get("Name") or "").lower() == "maaend":
-                return sc
-    if automas_dir:
-        try:
-            data = _load(Path(automas_dir) / "config" / SCRIPTS)
-        except (OSError, ValueError):
-            data = None
-        for entry, node in iter_nodes(data):
-            if TYPE_KIND.get(str(entry.get("type") or "")) == "MaaEnd":
-                return node
-    return None
-
-
 def check_maaend_preupdate(automas_dir=None, scripts=None) -> list[str]:
     """What keeps AUTO-MAS from updating MaaEnd before a run (Update.TakeoverEnabled / Channel):
     [] when nothing. AUTO-MAS took over MaaEnd updating (relay preupdate_maaend removed
     21fa826f) and defaults to TakeoverEnabled=false and Channel=stable; left that way, MaaEnd
     runs stale and only updates after the shift."""
-    node = _find_maaend_script(automas_dir, scripts)
+    node = next((sc for sc in (scripts.values() if isinstance(scripts, dict) else ())
+                 if isinstance(sc, dict) and str((sc.get("Info") or {}).get("Name") or "").lower() == "maaend"), None)
+    if node is None and automas_dir:
+        try:
+            data = read(Path(automas_dir) / "config" / SCRIPTS)
+        except (OSError, ValueError):
+            data = None
+        node = next((n for e, n in iter_nodes(data) if TYPE_KIND.get(str(e.get("type") or "")) == "MaaEnd"), None)
     if node is None:
         return ["终末地开跑前由调度程序接管更新：调度程序里没有 MaaEnd 这个脚本"]
-    upd = node.get("Update")
-    if not isinstance(upd, dict):
+    if not isinstance(upd := node.get("Update"), dict):
         return ["终末地开跑前由调度程序接管更新：读不到更新设置"]
     gaps: list[str] = []
-    takeover = upd.get("TakeoverEnabled")
-    if takeover is not True:
-        now = "读不到这一项" if takeover is None else ("关着" if takeover is False else "不是开着")
-        gaps.append(f"终末地开跑前由调度程序接管更新：{now}")
-    chan_norm = str(upd.get("Channel") or "").strip().lower()
-    if chan_norm != MAAEND_PREUPDATE_WANT_CHANNEL:
-        now = ("读不到这一项" if not chan_norm else
-               "现在是稳定版而不是测试版" if chan_norm == "stable" else "现在不是测试版")
-        gaps.append(f"终末地更新通道：{now}")
+    if (takeover := upd.get("TakeoverEnabled")) is not True:
+        gaps.append(f"终末地开跑前由调度程序接管更新：{'读不到这一项' if takeover is None else '关着' if takeover is False else '不是开着'}")
+    if (chan_norm := str(upd.get("Channel") or "").strip().lower()) != MAAEND_PREUPDATE_WANT_CHANNEL:
+        gaps.append(f"终末地更新通道：{'读不到这一项' if not chan_norm else '现在是稳定版而不是测试版' if chan_norm == 'stable' else '现在不是测试版'}")
     return gaps
 
 
-# read_maa runs on every phone publish and a WARNING is a group message
-# (errwatch): each condition is said once and forgotten once it clears.
-_maa_said: dict[str, str] = {}
+# read_maa / read_okww / read_maaend run on every phone publish and a WARNING is a group message
+# (errwatch): each condition is said once (site -> what was said) and forgotten once it clears.
+_said: dict[str, str] = {}
+_last_error = _said
 
 
-def _maa_warn_once(site: str, why: str, msg: str, *args, exc_info: bool = False) -> None:
-    if _maa_said.get(site) != why:
+def _warn_once(site: str, why: str, msg: str, *args, exc_info: bool = False) -> None:
+    if _said.get(site) != why:
         log.warning(msg, *args, exc_info=exc_info)
-        _maa_said[site] = why
+        _said[site] = why
+
 
 MAA_DRONES: tuple[tuple[str, str], ...] = (
     ("_NotUse", "不使用"),
@@ -563,11 +453,7 @@ MAA_DRONES: tuple[tuple[str, str], ...] = (
     ("OriginStone", "制造站 · 源石碎片"),
     ("Chip", "制造站 · 芯片"),
 )
-
-
 MAA_DRONES_PATH = "Infrast/UsesOfDrones"
-
-
 MAA_AWARD: tuple[tuple[str, str], ...] = (
     ("Award", "领取每日/每周任务奖励"),
     ("Mail", "领取所有邮件奖励"),
@@ -577,7 +463,6 @@ MAA_AWARD: tuple[tuple[str, str], ...] = (
     ("SpecialAccess", "领取周年赠送月卡奖励"),
     ("SignInEvent", "限时签到活动领取"),
 )
-
 # MAA's one-of-a-kind tasks and the names AUTO-MAS gives them (MAA_TASKS /
 # MAA_TASKS_ZH in app/utils/constants.py, pinned by test_gl's guinew case).
 MAA_SINGLETON_TASKS: dict[str, str] = {
@@ -587,8 +472,6 @@ MAA_SINGLETON_TASKS: dict[str, str] = {
     "Mall": "信用收支",
     "Award": "领取奖励",
 }
-
-
 MAA_AWARD_PATHS = {f"Award/{k}": zh for k, zh in MAA_AWARD}
 
 
@@ -602,61 +485,33 @@ def maa_master(automas_dir) -> Path | None:
     try:
         doc = read(root / "config" / SCRIPTS)
     except (OSError, ValueError) as exc:
-        _maa_warn_once("master_uid", f"{type(exc).__name__}: {exc}",
-                       "读不到调度程序的 scripts.yaml（%s），找不到 MAA 的母本", type(exc).__name__)
+        _warn_once("maa:master_uid", f"{type(exc).__name__}: {exc}",
+                   "读不到调度程序的 scripts.yaml（%s），找不到 MAA 的母本", type(exc).__name__)
         return None
     uids = [str(e.get("uid")) for e, _ in iter_nodes(doc) if e.get("type") == "MaaConfig"]
     if len(uids) != 1:
-        _maa_warn_once("master_uid", f"{len(uids)}", "调度程序里有 %d 个 MAA 脚本，母本认不准，不读也不改", len(uids))
+        _warn_once("maa:master_uid", f"{len(uids)}", "调度程序里有 %d 个 MAA 脚本，母本认不准，不读也不改", len(uids))
         return None
-    _maa_said.pop("master_uid", None)
+    _said.pop("maa:master_uid", None)
     return root / "data" / uids[0] / "Default" / "ConfigFile" / "gui.new.json"
 
 
-def _maa_tasks(doc: dict, match, canonical_name: str = "") -> list[dict]:
-    """Every task in the current configuration's TaskQueue that `match` accepts,
-    the one named `canonical_name` first: the entry AUTO-MAS hands MAA
+def _maa_tasks(doc: dict, kind: str) -> list[dict]:
+    """Every task in the current configuration's TaskQueue for `kind` ("Infrast" / "Award"),
+    the one named `MAA_SINGLETON_TASKS[kind]` first: the entry AUTO-MAS hands MAA
     (_find_task_source returns an exact (TaskType, Name) match before anything else).
     """
     cfgs = doc.get("Configurations") or {}
     c = cfgs.get(doc.get("Current") or "Default") or cfgs.get("Default") or {}
-    found = [t for t in c.get("TaskQueue") or [] if isinstance(t, dict) and match(t)]
-    if canonical_name:
-        found.sort(key=lambda t: t.get("Name") != canonical_name)   # stable: queue order otherwise
+    found = [t for t in c.get("TaskQueue") or [] if isinstance(t, dict) and (
+        t.get("TaskType") == kind or t.get("Type") == kind
+        or ("UsesOfDrones" in t if kind == "Infrast" else ("Mail" in t and "FreeGacha" in t)))]
+    found.sort(key=lambda t: t.get("Name") != MAA_SINGLETON_TASKS[kind])   # stable: queue order otherwise
     return found
 
 
-def _maa_task(doc: dict, match, canonical_name: str = "") -> dict | None:
-    """The task AUTO-MAS would hand MAA: see _maa_tasks."""
-    return next(iter(_maa_tasks(doc, match, canonical_name)), None)
-
-
-def _is_type(t: dict, task_type: str) -> bool:
-    return t.get("TaskType") == task_type or t.get("Type") == task_type
-
-
-def _infrast_match(t: dict) -> bool:
-    return _is_type(t, "Infrast") or "UsesOfDrones" in t
-
-
-def _award_match(t: dict) -> bool:
-    return _is_type(t, "Award") or ("Mail" in t and "FreeGacha" in t)
-
-
 def _maa_infrast(doc: dict) -> dict | None:
-    return _maa_task(doc, _infrast_match, MAA_SINGLETON_TASKS["Infrast"])
-
-
-def _maa_award(doc: dict) -> dict | None:
-    return _maa_task(doc, _award_match, MAA_SINGLETON_TASKS["Award"])
-
-
-def _maa_infrasts(doc: dict) -> list[dict]:
-    return _maa_tasks(doc, _infrast_match, MAA_SINGLETON_TASKS["Infrast"])
-
-
-def _maa_awards(doc: dict) -> list[dict]:
-    return _maa_tasks(doc, _award_match, MAA_SINGLETON_TASKS["Award"])
+    return next(iter(_maa_tasks(doc, "Infrast")), None)
 
 
 def read_maa(automas_dir) -> dict:
@@ -664,22 +519,19 @@ def read_maa(automas_dir) -> dict:
     f = maa_master(automas_dir)
     if not f or not f.is_file():
         # Said, so the phone page's missing section has a cause in the log.
-        _maa_warn_once("master", f"missing: {f}", "母本配置文件不在：%s（手机页那一段会标成读不到）", f or "没找到路径")
+        _warn_once("maa:master", f"missing: {f}", "母本配置文件不在：%s（手机页那一段会标成读不到）", f or "没找到路径")
         return out
     try:
         doc = json.loads(f.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        _maa_warn_once("master", f"unreadable: {type(exc).__name__}: {exc}", "母本 gui.new.json 读不出来",
-                   exc_info=True)
+        _warn_once("maa:master", f"unreadable: {type(exc).__name__}: {exc}", "母本 gui.new.json 读不出来", exc_info=True)
         return out
-    _maa_said.pop("master", None)
-    task = _maa_infrast(doc)
-    if task is not None:
+    _said.pop("maa:master", None)
+    if (task := _maa_infrast(doc)) is not None:
         out["values"][MAA_DRONES_PATH] = str(task.get("UsesOfDrones") or "")
         out["options"][MAA_DRONES_PATH] = [[label, key] for key, label in MAA_DRONES]
         out["labels"][MAA_DRONES_PATH] = "基建无人机用在哪"
-    award = _maa_award(doc)
-    if award is not None:
+    if (award := next(iter(_maa_tasks(doc, "Award")), None)) is not None:
         for key, zh in MAA_AWARD:
             out["values"][f"Award/{key}"] = bool(award.get(key, False))
             out["labels"][f"Award/{key}"] = zh
@@ -691,39 +543,30 @@ def write_maa(automas_dir, path: str, value) -> tuple[bool, str]:
     领取奖励 task, in the master gui.new.json (_write_maa_copies); for the drones
     only the seven values MAA itself declares are accepted.
     """
-    if str(path) in MAA_AWARD_PATHS:
-        return _write_maa_award(automas_dir, str(path), value)
-    if str(path) != MAA_DRONES_PATH:
+    p = str(path)
+    if p in MAA_AWARD_PATHS:
+        if not isinstance(value, bool):
+            return False, f"{p} 只接受开/关，已拒绝 {value!r}"
+        key, zh = p.split("/", 1)[1], MAA_AWARD_PATHS[p]
+        err, before, _written = _write_maa_copies(
+            automas_dir, "Award", key, value, "里找不到领取奖励任务，已拒绝", lambda t: bool(t.get(key, False)))
+        if err:
+            return False, err
+        state = "开" if value else "关"
+        return (True, f"「{zh}」本来就是{state}的") if before is value else (True, f"「{zh}」：{'开' if before else '关'} → {state}")
+    if p != MAA_DRONES_PATH:
         return False, f"MAA 只开放 {MAA_DRONES_PATH} 和 {sorted(MAA_AWARD_PATHS)} 这几项，已拒绝 {path!r}"
-    keys = {k for k, _ in MAA_DRONES}
-    if str(value) not in keys:
-        return False, f"无人机用途不认识取值 {value!r}，它只接受 {sorted(keys)}"
+    zh = dict(MAA_DRONES)
+    if str(value) not in zh:
+        return False, f"无人机用途不认识取值 {value!r}，它只接受 {sorted(zh)}"
     err, before, _written = _write_maa_copies(
-        automas_dir, _maa_infrasts, "UsesOfDrones", str(value),
+        automas_dir, "Infrast", "UsesOfDrones", str(value),
         "里找不到带 UsesOfDrones 的基建任务，已拒绝", lambda t: t.get("UsesOfDrones"))
     if err:
         return False, err
-    zh = dict(MAA_DRONES)
     if before == str(value):
         return True, f"基建无人机本来就用在{zh[str(value)]}"
     return True, f"基建无人机用在哪：{zh.get(str(before), before)} → {zh[str(value)]}"
-
-
-def _write_maa_award(automas_dir, path: str, value) -> tuple[bool, str]:
-    """Flip one switch of the 领取奖励 task in the master gui.new.json."""
-    if not isinstance(value, bool):
-        return False, f"{path} 只接受开/关，已拒绝 {value!r}"
-    key = path.split("/", 1)[1]
-    zh = MAA_AWARD_PATHS[path]
-    err, before, _written = _write_maa_copies(
-        automas_dir, _maa_awards, key, value,
-        "里找不到领取奖励任务，已拒绝", lambda t: bool(t.get(key, False)))
-    if err:
-        return False, err
-    state = "开" if value else "关"
-    if before is value:
-        return True, f"「{zh}」本来就是{state}的"
-    return True, f"「{zh}」：{'开' if before else '关'} → {state}"
 
 
 def _write_maa_copies(automas_dir, find_all, key: str, value, no_task: str,
@@ -746,27 +589,21 @@ def _write_maa_copies(automas_dir, find_all, key: str, value, no_task: str,
         doc = json.loads(master.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         return f"{master} 读不出来（{type(exc).__name__}），没改", None, []
-    if not find_all(doc):
+    pick_all = find_all if callable(find_all) else (lambda d: _maa_tasks(d, find_all))
+    if not (tasks := pick_all(doc)):
         return f"{master.name} {no_task}", None, []
-    before = read_before(find_all(doc)[0])
-    for t in find_all(doc):
+    before = read_before(tasks[0])
+    for t in tasks:
         t[key] = value
     try:
         atomic_write_text(master, json.dumps(doc, ensure_ascii=False, indent=4))
-        back = find_all(json.loads(master.read_text(encoding="utf-8")))
+        back = pick_all(json.loads(master.read_text(encoding="utf-8")))
+        problem = "写进去之后读出来和写的不一样"
     except (OSError, ValueError) as exc:
         back, problem = [], f"写的时候出错（{type(exc).__name__}）"
-    else:
-        problem = "写进去之后读出来和写的不一样"
     if not back or any(t.get(key) != value for t in back):
         return f"{master} {problem}", before, []
     return "", before, [master.name]
-
-
-# read_okww runs on every phone-state publish and a WARNING is a group message:
-# a config file that exists but cannot be read is said once per condition (file
-# -> the error last said), forgotten once it reads again.
-_last_error: dict[str, str] = {}
 
 
 OKWW_SHOWN: dict[str, tuple[str, ...]] = {
@@ -777,11 +614,7 @@ OKWW_SHOWN: dict[str, tuple[str, ...]] = {
         "Which Tacet Suppression to Farm",
     ),
 }
-
-
-OKWW_READONLY: dict[str, tuple[str, ...]] = {
-    "NightmareNestTask.json": ("Only Farm These Nests",),
-}
+OKWW_READONLY: dict[str, tuple[str, ...]] = {"NightmareNestTask.json": ("Only Farm These Nests",)}
 # The nests that order names, in list order; the master's value is these joined by ",".
 ONLY_NESTS: tuple[str, ...] = ("梦枢天罗", "落渊南丘")
 
@@ -803,88 +636,42 @@ OKWW_SUBS = {
     "Forgery Challenge": ["DailyTask.json/Which Forgery Challenge to Farm"],
     "Simulation Challenge": ["DailyTask.json/Material Selection"],
 }
-
-
 _LIST = {
     "Which to Farm": r"support_tasks\s*=\s*\[([^\]]*)\]",
     "Material Selection": r"material_option_list\s*=\s*\[([^\]]*)\]",
 }
-
-
-def _okww_cases(okww_dir) -> dict[str, list[str]]:
-    """The dropdown candidates are read from OK-WW's **own source**, never invented here."""
-    out: dict[str, list[str]] = {}
-    if not okww_dir:
-        return out
-    f = (Path(okww_dir) / "data" / "apps" / "ok-ww" / "working" / "src"
-         / "task" / "DailyTask.py")
-    try:
-        text = f.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        _okww_src_warn(f, exc)
-        return out
-    _last_error.pop(f"src:{f}", None)
-    for key, pat in _LIST.items():
-        m = re.search(pat, text, re.S)
-        if m:
-            vals = re.findall(r"""['"]([^'"]+)['"]""", m.group(1))
-            if vals:
-                out[key] = vals
-    return out
-
-
-def _okww_src_warn(f: Path, exc: BaseException) -> None:
-    """OK-WW's own source cannot be read: said once per condition (the phone's candidates and
-    the write checks come from it)."""
-    why = f"{type(exc).__name__}: {exc}"
-    if _last_error.get(f"src:{f}") != why:
-        log.debug("读不到 OK-WW 自己的源码 %s（%s）", f.name, why)
-        log.warning("读不到鸣潮脚本的选项源码，手机上鸣潮的候选和改值核对用不了", exc_info=True)
-        _last_error[f"src:{f}"] = why
-
-
 # The serial keys and the task file whose `self.structure = [...]` sums to the list
 # length; upstream raises IndexError past it (v3.7.4: TacetTask.py:18 [4, 5, 5, 7]
 # and :69 / :111-112, index = serial - 1 must be < 21; ForgeryTask.py:23
 # [5, 5, 5, 5] and :39 / :63-64, serial must be <= 20).
-_SERIAL = {
-    "Which Tacet Suppression to Farm": "TacetTask.py",
-    "Which Forgery Challenge to Farm": "ForgeryTask.py",
-}
+_SERIAL = {"Which Tacet Suppression to Farm": "TacetTask.py", "Which Forgery Challenge to Farm": "ForgeryTask.py"}
 _STRUCTURE = re.compile(r"self\.structure\s*=\s*\[([\d,\s]+)\]")
 
 
-def _okww_serial_max(okww_dir, key: str) -> "int | None":
-    """How many entries OK-WW's list for the serial key `key` has, read from its own
-    source; None when that cannot be read (said)."""
+def _okww_src_text(okww_dir, fname: str) -> "tuple[Path | None, str | None]":
+    """Read an OK-WW task source file, warning once per condition when unreadable."""
     if not okww_dir:
-        return None
-    f = Path(okww_dir) / "data" / "apps" / "ok-ww" / "working" / "src" / "task" / _SERIAL[key]
+        return None, None
+    f = Path(okww_dir) / "data" / "apps" / "ok-ww" / "working" / "src" / "task" / fname
     try:
-        m = _STRUCTURE.search(f.read_text(encoding="utf-8", errors="replace"))
+        text = f.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
-        _okww_src_warn(f, exc)
-        return None
-    _last_error.pop(f"src:{f}", None)
-    if not m:
-        _okww_src_warn(f, ValueError("没有 self.structure 这一行"))
-        return None
-    return sum(int(x) for x in re.findall(r"\d+", m.group(1)))
-
-
-def _okww_doc(f: Path) -> "dict | None":
-    """One existing OK-WW config file, or None (said once) when it cannot be read:
-    its rows would otherwise just vanish from the phone page."""
-    try:
-        doc = json.loads(f.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
         why = f"{type(exc).__name__}: {exc}"
-        if _last_error.get(str(f)) != why:
-            log.warning("鸣潮母本 %s 读不到（%s），手机页上它那几项这次不显示", f.name, why)
-            _last_error[str(f)] = why
-        return None
-    _last_error.pop(str(f), None)
-    return doc
+        if _said.get(f"src:{f}") != why:
+            log.debug("读不到 OK-WW 自己的源码 %s（%s）", f.name, why)
+            _warn_once(f"src:{f}", why, "读不到鸣潮脚本的选项源码，手机上鸣潮的候选和改值核对用不了", exc_info=True)
+        return f, None
+    _said.pop(f"src:{f}", None)
+    return f, text
+
+
+def _okww_cases(okww_dir) -> dict[str, list[str]]:
+    """The dropdown candidates are read from OK-WW's **own source**, never invented here."""
+    _f, text = _okww_src_text(okww_dir, "DailyTask.py")
+    if text is None:
+        return {}
+    return {k: vals for k, pat in _LIST.items()
+            if (m := re.search(pat, text, re.S)) and (vals := re.findall(r"""['"]([^'"]+)['"]""", m.group(1)))}
 
 
 def _okww_index_display(key: str, value) -> "str | None":
@@ -894,18 +681,7 @@ def _okww_index_display(key: str, value) -> "str | None":
     from ark_relay.core.wuwa_tables import wuwa_forgery, wuwa_tacet  # noqa: PLC0415
     if key == "Which Tacet Suppression to Farm":
         return wuwa_tacet.sets_label(value)
-    if key == "Which Forgery Challenge to Farm":
-        return wuwa_forgery.label(value)
-    return None
-
-
-def _okww_index_options(key: str) -> "list[list] | None":
-    from ark_relay.core.wuwa_tables import wuwa_forgery, wuwa_tacet  # noqa: PLC0415
-    if key == "Which Tacet Suppression to Farm":
-        return [[lbl, idx] for idx, lbl in wuwa_tacet.choices()]
-    if key == "Which Forgery Challenge to Farm":
-        return [[lbl, idx] for idx, lbl in wuwa_forgery.choices()]
-    return None
+    return wuwa_forgery.label(value) if key == "Which Forgery Challenge to Farm" else None
 
 
 def read_okww(automas_dir, okww_dir) -> dict:
@@ -914,37 +690,40 @@ def read_okww(automas_dir, okww_dir) -> dict:
     `Tacet Suppression` 「无音区」). Tacet Suppression and Forgery Challenge indices
     carry echo-set / weapon-material options and display names from wuwa_tables.
     """
-    out: dict = {"values": {}, "options": {}, "labels": {}, "display": {}, "readonly": {},
-                 "subs": OKWW_SUBS}
+    out: dict = {"values": {}, "options": {}, "labels": {}, "display": {}, "readonly": {}, "subs": OKWW_SUBS}
     from ark_relay.core import plan  # noqa: PLC0415
+    from ark_relay.core.wuwa_tables import wuwa_forgery, wuwa_tacet  # noqa: PLC0415
     zh = plan._okww_zh(Path(okww_dir) if okww_dir else None)
     cases = _okww_cases(okww_dir)
-    for name, wanted in OKWW_SHOWN.items():
-        f = okww_file(automas_dir, name)
-        if not f or not f.is_file() or (doc := _okww_doc(f)) is None:
-            continue
-        for key in wanted:
-            if key not in doc:
+    idx_tables = {"Which Tacet Suppression to Farm": wuwa_tacet, "Which Forgery Challenge to Farm": wuwa_forgery}
+    for mapping, readonly in ((OKWW_SHOWN, False), (OKWW_READONLY, True)):
+        for name, wanted in mapping.items():
+            f = okww_file(automas_dir, name)
+            if not f or not f.is_file():
                 continue
-            path = f"{name}/{key}"
-            out["values"][path] = doc[key]
-            if zh.get(key):
-                out["labels"][path] = zh[key]
-            if key in cases:
-                out["options"][path] = [[zh.get(v, v), v] for v in cases[key]]
-            elif (idx_opts := _okww_index_options(key)) is not None:
-                out["options"][path] = idx_opts
-            if (disp := _okww_index_display(key, doc[key])) is not None:
-                out["display"][path] = disp
-    for name, wanted in OKWW_READONLY.items():
-        f = okww_file(automas_dir, name)
-        if not f or not f.is_file() or (doc := _okww_doc(f)) is None:
-            continue
-        for key in wanted:
-            if key in doc:
-                out["readonly"][f"{name}/{key}"] = doc[key]
+            try:
+                doc = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                _warn_once(str(f), f"{type(exc).__name__}: {exc}",
+                           "鸣潮母本 %s 读不到（%s），手机页上它那几项这次不显示", f.name, f"{type(exc).__name__}: {exc}")
+                continue
+            _said.pop(str(f), None)
+            for key in wanted:
+                if key not in doc:
+                    continue
+                path = f"{name}/{key}"
                 if zh.get(key):
-                    out["labels"][f"{name}/{key}"] = zh[key]
+                    out["labels"][path] = zh[key]
+                if readonly:
+                    out["readonly"][path] = doc[key]
+                    continue
+                out["values"][path] = doc[key]
+                if key in cases:
+                    out["options"][path] = [[zh.get(v, v), v] for v in cases[key]]
+                elif key in idx_tables:
+                    out["options"][path] = [[lbl, idx] for idx, lbl in idx_tables[key].choices()]
+                if (disp := _okww_index_display(key, doc[key])) is not None:
+                    out["display"][path] = disp
     return out
 
 
@@ -956,7 +735,7 @@ def write_okww(automas_dir, path: str, value, okww_dir=None) -> tuple[bool, str]
     without a word. When the source cannot be read nothing can be checked, and nothing
     is written."""
     name, _, key = str(path).partition("/")
-    if name in OKWW_READONLY and key in OKWW_READONLY[name]:
+    if key in OKWW_READONLY.get(name, ()):
         return False, f"{key} 在手机上是只读的（死命令：残象聚落只刷梦枢天罗、落渊南丘）"
     if key not in OKWW_SHOWN.get(name, ()):
         return False, f"{path} 不在手机可改的清单里，已拒绝"
@@ -972,34 +751,39 @@ def write_okww(automas_dir, path: str, value, okww_dir=None) -> tuple[bool, str]
     if not isinstance(doc, dict):
         return False, f"OK-WW 的母本 {name} 不是一张设置表，没改"
     if key not in doc:
-        return False, (f"{name} 里没有「{key}」这一项，已拒绝"
-                       "（设置里本来没有它，中继不会自己新建）")
+        return False, f"{name} 里没有「{key}」这一项，已拒绝（设置里本来没有它，中继不会自己新建）"
     before = doc[key]
     if isinstance(before, bool):
         new: object = bool(value)
-    elif isinstance(before, int) and not isinstance(before, bool):
+    elif isinstance(before, int):
         try:
             new = int(value)
         except (TypeError, ValueError):
             return False, f"「{key}」要一个整数，收到 {value!r}"
         if key in _SERIAL:
-            top = _okww_serial_max(okww_dir, key)
-            if top is None:
+            sf, text = _okww_src_text(okww_dir, _SERIAL[key])
+            m = _STRUCTURE.search(text) if text is not None else None
+            if text is not None and not m:
+                why = "ValueError: 没有 self.structure 这一行"
+                if _said.get(f"src:{sf}") != why:
+                    log.debug("读不到 OK-WW 自己的源码 %s（%s）", sf.name, why)
+                    _warn_once(f"src:{sf}", why, "读不到鸣潮脚本的选项源码，手机上鸣潮的候选和改值核对用不了", exc_info=True)
+            if not m:
                 return False, f"读不到 OK-WW 自己的列表，核对不了「{key}」能填几，没改"
+            top = sum(int(x) for x in re.findall(r"\d+", m.group(1)))
             if not 1 <= new <= top:
                 return False, f"「{key}」只能是 1 到 {top}（OK-WW 的列表就这么多个），收到 {new}，已拒绝"
     else:
         new = str(value)
         if key in _LIST:
-            allowed = _okww_cases(okww_dir).get(key)
-            if not allowed:
+            if not (allowed := _okww_cases(okww_dir).get(key)):
                 return False, f"读不到 OK-WW 自己的候选列表，核对不了「{key}」，没改"
             if new not in allowed:
                 return False, f"「{key}」只能是 {'、'.join(allowed)} 之一，收到 {new!r}，已拒绝"
+    b_disp = _okww_index_display(key, before)
+    b_s = f"{before}（{b_disp}）" if b_disp else repr(before)
     if before == new:
-        disp = _okww_index_display(key, before)
-        shown = f"{before}（{disp}）" if disp else repr(before)
-        return True, f"「{key}」本来就是 {shown}，没有改动"
+        return True, f"「{key}」本来就是 {b_s}，没有改动"
     doc[key] = new
     try:
         backup_file(f, "phone")
@@ -1011,26 +795,8 @@ def write_okww(automas_dir, path: str, value, okww_dir=None) -> tuple[bool, str]
         return False, f"OK-WW 的母本 {name} 写的时候出错（{type(exc).__name__}）"
     if now != new:
         return False, f"写了但没生效：「{key}」现在是 {now!r}"
-    b_disp, n_disp = _okww_index_display(key, before), _okww_index_display(key, now)
-    b_s = f"{before}（{b_disp}）" if b_disp else repr(before)
-    n_s = f"{now}（{n_disp}）" if n_disp else repr(now)
-    return True, f"「{key}」：{b_s} → {n_s}"
-
-
-# A WARNING is a group message (errwatch), and read_maaend runs on every phone
-# publish: each condition is said once (site -> what was said) and forgotten
-# once it clears, so it is said again if it comes back.
-_said: dict[str, str] = {}
-
-
-def _warn_once(site: str, why: str, msg: str, *args, exc_info: bool = False) -> None:
-    if _said.get(site) != why:
-        log.warning(msg, *args, exc_info=exc_info)
-        _said[site] = why
-
-
-def _cleared(site: str) -> None:
-    _said.pop(site, None)
+    n_disp = _okww_index_display(key, now)
+    return True, f"「{key}」：{b_s} → {f'{now}（{n_disp}）' if n_disp else repr(now)}"
 
 
 # The items that show up on the phone for tasks that list them by hand.
@@ -1073,25 +839,18 @@ _JSONC_CACHE_MAX = 256
 _JSONC_CACHE_LOCK = threading.Lock()
 
 
-def _fast_json_decode(raw: bytes | str):
-    """用 C 速 msgspec.json.decode 解析严格 JSON。"""
-    import msgspec  # noqa: PLC0415
-
-    return msgspec.json.decode(raw)
-
-
 def _strip_jsonc(text: str) -> str:
     """用 C 速严格 JSON 快路径 + 成熟开源 json5 回退解析带 // / /* */ 注释与尾逗号的 JSONC 文本，并输出标准 JSON 串。
 
     完整保留字符串内的 `https://`、`,}` 与正则量词 `\\d{6,}`，彻底淘汰手写字符状态机。
     """
+    import msgspec  # noqa: PLC0415
     try:
-        _fast_json_decode(text)
+        msgspec.json.decode(text)
         return text
     except ValueError:
         pass
     import json5  # noqa: PLC0415
-
     return json.dumps(json5.loads(text), ensure_ascii=False)
 
 
@@ -1103,6 +862,7 @@ def jsonc(path: Path) -> dict:
       并将规范化后的标准 JSON 字节按 (path_str, mtime_ns, size) 缓存（文件任意变更自动失效）；
     - 缓存只存标准 JSON 字节，每次命中再 C 速解码成独立 dict，零共享可变对象污染且 336KB 仅 ~1 ms。
     """
+    import msgspec  # noqa: PLC0415
     p = Path(path)
     st = p.stat()
     path_str = str(p)
@@ -1110,16 +870,14 @@ def jsonc(path: Path) -> dict:
     with _JSONC_CACHE_LOCK:
         cached = _JSONC_CACHE.get(cache_key)
     if cached is not None:
-        return _fast_json_decode(cached)
+        return msgspec.json.decode(cached)
 
     raw = p.read_bytes()
     try:
-        data = _fast_json_decode(raw)
-        norm_bytes = raw
+        data, norm_bytes = msgspec.json.decode(raw), raw
     except ValueError:
-        text = raw.decode("utf-8")
-        norm_bytes = _strip_jsonc(text).encode("utf-8")
-        data = _fast_json_decode(norm_bytes)
+        norm_bytes = _strip_jsonc(raw.decode("utf-8")).encode("utf-8")
+        data = msgspec.json.decode(norm_bytes)
 
     with _JSONC_CACHE_LOCK:
         for k in [k for k in _JSONC_CACHE if k[0] == path_str and k != cache_key]:
@@ -1143,7 +901,7 @@ class _Locale:
         except (OSError, ValueError) as exc:
             _warn_once("locale", f"{f}: {type(exc).__name__}", "读不到 MaaEnd 的中文语言包，手机上只能显示英文键名")
             return
-        _cleared("locale")
+        _said.pop("locale", None)
 
     def __call__(self, ref: object) -> str:
         s = str(ref or "")
@@ -1200,8 +958,7 @@ def _maaend_defs(maaend_dir) -> tuple[dict, dict]:
     across the install, so one flat index is enough. A file that fails to parse
     is skipped and logged.
     """
-    opts, tasks, _unread, _listed = _read_maaend_defs(maaend_dir)
-    return opts, tasks
+    return _read_maaend_defs(maaend_dir)[:2]
 
 
 def _read_maaend_defs(maaend_dir) -> "tuple[dict, dict, list[tuple[Path, str | None]], bool]":
@@ -1212,24 +969,18 @@ def _read_maaend_defs(maaend_dir) -> "tuple[dict, dict, list[tuple[Path, str | N
     exist defines nothing and is not in it); `listed` is False when the file list is
     the fallback glob because interface.json - MaaEnd's own list - was unreadable.
     """
-    opts: dict = {}
-    tasks: dict = {}
-    unread: list = []
+    opts, tasks, unread = {}, {}, []
     if not maaend_dir:
         return opts, tasks, unread, False
-    root = Path(maaend_dir)
-    files: list[Path] = []
+    root, files = Path(maaend_dir), []
     try:
-        iface = jsonc(root / "interface.json")
-        files = [root / rel for rel in (iface.get("import") or []) if isinstance(rel, str)]
+        files = [root / rel for rel in (jsonc(root / "interface.json").get("import") or []) if isinstance(rel, str)]
     except (OSError, ValueError, TypeError) as exc:
         _warn_once("interface", f"{root}: {type(exc).__name__}", "读不到 MaaEnd 的 interface.json，退回按文件名找定义")
     else:
-        _cleared("interface")
+        _said.pop("interface", None)
     listed = bool(files)
-    if not files:
-        files = sorted((root / "tasks").glob("**/*.json"))
-    for f in files:
+    for f in (files or sorted((root / "tasks").glob("**/*.json"))):
         try:
             d = jsonc(f)
         except (OSError, ValueError, TypeError) as exc:
@@ -1249,37 +1000,8 @@ def _read_maaend_defs(maaend_dir) -> "tuple[dict, dict, list[tuple[Path, str | N
     return opts, tasks, unread, listed
 
 
-def _switch_on(case_name) -> bool:
-    """MaaFramework ProjectInterface V2: a switch case named Yes/yes/Y/y is the
-    on case (docs/en_us/3.3-ProjectInterfaceV2.md, "switch" under cases)."""
-    return str(case_name) in ("Yes", "yes", "Y", "y")
-
-
+_SWITCH_ON = frozenset({"Yes", "yes", "Y", "y"})
 _MD_IMAGE = re.compile(r"!\[[^\]]*\]\([^)]*\)\s*")
-
-
-def _plain(label: str) -> str:
-    """Drop the Markdown item icons some MaaEnd labels start with, e.g.
-    SupplyPlanLimits: "![](resource/image/UI/Item/item_gold.png) <name>"."""
-    return _MD_IMAGE.sub("", str(label or "")).strip()
-
-
-def _maaend_tree(opts: dict, roots: list[str]) -> tuple[str, ...]:
-    """Every option reachable from `roots` through the cases' sub-options,
-    parents before children, each once."""
-    seen: list[str] = []
-
-    def walk(o: str) -> None:
-        if o in seen:
-            return
-        seen.append(o)
-        for c in (opts.get(o) or {}).get("cases") or []:
-            for sub in c.get("option") or []:
-                walk(str(sub))
-
-    for r in roots:
-        walk(r)
-    return tuple(seen)
 
 
 def _maaend_default(d: dict) -> dict | None:
@@ -1290,45 +1012,12 @@ def _maaend_default(d: dict) -> dict | None:
     if kind == "select":
         return {"type": "select", "caseName": d["default_case"]} if d.get("default_case") is not None else None
     if kind == "switch":
-        return {"type": "switch", "value": _switch_on(d.get("default_case"))}
+        return {"type": "switch", "value": str(d.get("default_case")) in _SWITCH_ON}
     if kind == "checkbox":
         return {"type": "checkbox", "caseNames": [str(x) for x in d.get("default_case") or []]}
-    if kind == "input":
-        boxes = [i for i in d.get("inputs") or [] if i.get("name")]
-        if not boxes:
-            return None
+    if kind == "input" and (boxes := [i for i in d.get("inputs") or [] if i.get("name")]):
         return {"type": "input", "values": {str(i["name"]): str(i.get("default", "")) for i in boxes}}
     return None
-
-
-def _maaend_value(kind: str, cur: dict, d: dict, zh) -> tuple:
-    """(value for the page, input boxes or None). Several input boxes give
-    {input name: text} and [[Chinese label, input name]]; one box gives its text."""
-    if kind == "switch":
-        return bool(cur.get("value")), None
-    if kind == "select":
-        return cur.get("caseName"), None
-    if kind == "checkbox":
-        return list(cur.get("caseNames") or []), None
-    vals = cur.get("values") or {}
-    boxes = [i for i in d.get("inputs") or [] if i.get("name")]
-    if len(boxes) > 1:
-        return ({str(i["name"]): str(vals.get(i["name"], i.get("default", ""))) for i in boxes},
-                [[_plain(zh(i.get("label"))) or str(i["name"]), str(i["name"])] for i in boxes])
-    return next(iter(vals.values()), ""), None
-
-
-def _maaend_children(task_name: str, kind: str, d: dict) -> dict:
-    """{case name: [task/option it opens]}; a switch is keyed "true"/"false"."""
-    kids = {}
-    for c in d.get("cases") or []:
-        sub = [f"{task_name}/{o}" for o in c.get("option") or []]
-        if sub and c.get("name") is not None:
-            name = str(c["name"])
-            if kind == "switch":
-                name = "true" if _switch_on(name) else "false"
-            kids[name] = sub
-    return kids
 
 
 def read_maaend(automas_dir, maaend_dir) -> dict:
@@ -1346,10 +1035,9 @@ def read_maaend(automas_dir, maaend_dir) -> dict:
     try:
         doc = json.loads(f.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        _warn_once("master", f"unreadable: {type(exc).__name__}: {exc}", "母本 mxu-MaaEnd.json 读不出来",
-                   exc_info=True)
+        _warn_once("master", f"unreadable: {type(exc).__name__}: {exc}", "母本 mxu-MaaEnd.json 读不出来", exc_info=True)
         return out
-    _cleared("master")
+    _said.pop("master", None)
     zh = _Locale(Path(maaend_dir) if maaend_dir else None)
     all_opts, all_tasks = _maaend_defs(maaend_dir)
     # A task the config still carries but no definition file declares any more.
@@ -1362,34 +1050,34 @@ def read_maaend(automas_dir, maaend_dir) -> dict:
                                  and t.get("taskName") not in all_tasks})
     # The page must never show a raw key. Anything that fails to translate is
     # listed here, logged, and shown on the page as untranslated, not as English.
-    out["untranslated"] = []
-    shown: dict[str, tuple[str, ...]] = dict(MAAEND_SHOWN)
-    tree_tasks = list(MAAEND_TREE_TASKS) + sorted(
-        n for n, t in all_tasks.items()
-        if MAAEND_TREE_GROUP in (t.get("group") or []) and n not in MAAEND_TREE_TASKS)
     # For the tree tasks the page also gets the shape of the tree: the task's
     # top-level options ("roots") and which choice opens which options
     # ("children", keyed by case name; a switch is keyed "true"/"false").
     # An option whose parent does not currently open it is still listed, with
     # the value MaaEnd would run if it were opened.
-    out["roots"] = {}
-    out["children"] = {}
     # Options with several input boxes: [[Chinese label, input name]] per box;
     # their value is then {input name: text} instead of one string.
-    out["inputs"] = {}
+    out.update(untranslated=[], roots={}, children={}, inputs={})
+    shown: dict[str, tuple[str, ...]] = dict(MAAEND_SHOWN)
+    tree_tasks = list(MAAEND_TREE_TASKS) + sorted(
+        n for n, t in all_tasks.items()
+        if MAAEND_TREE_GROUP in (t.get("group") or []) and n not in MAAEND_TREE_TASKS)
     for n in tree_tasks:
         roots = [str(o) for o in (all_tasks.get(n) or {}).get("option") or []]
-        shown[n] = ("@enabled",) + _maaend_tree(all_opts, roots)
+        seen, stack = [], list(reversed(roots))
+        while stack:
+            if (o := stack.pop()) not in seen:
+                seen.append(o)
+                stack.extend(reversed([str(sub) for c in (all_opts.get(o) or {}).get("cases") or [] for sub in c.get("option") or []]))
+        shown[n] = ("@enabled", *seen)
         out["roots"][n] = [f"{n}/{o}" for o in roots]
     untranslated_items: list[tuple[str, str]] = []
     no_cases_items: list[str] = []
     for task_name, wanted in shown.items():
-        task = _maaend_task(doc, task_name)
-        if task is None:
+        if (task := _maaend_task(doc, task_name)) is None:
             continue
         decl = all_tasks.get(task_name) or {}
-        out["labels"][f"{task_name}/@enabled"] = zh(
-            decl.get("label") or f"$task.{task_name}.label")
+        out["labels"][f"{task_name}/@enabled"] = zh(decl.get("label") or f"$task.{task_name}.label")
         for opt in wanted:
             key = f"{task_name}/{opt}"
             if opt == "@enabled":
@@ -1412,16 +1100,30 @@ def read_maaend(automas_dir, maaend_dir) -> dict:
             if not label or label == d.get("label", "").lstrip("$") or not _HAN.search(label):
                 out["untranslated"].append(key)
                 untranslated_items.append((key, "找到了" if d else "找不到"))
-            out["labels"][key] = _plain(label) or opt
+            out["labels"][key] = _MD_IMAGE.sub("", str(label or "")).strip() or opt
             kind = str(cur.get("type") or d.get("type") or "")
-            if kind in ("switch", "select", "checkbox", "input"):
-                out["values"][key], boxes = _maaend_value(kind, cur, d, zh)
-                if boxes:
-                    out["inputs"][key] = boxes
-            if task_name in tree_tasks and _maaend_children(task_name, kind, d):
-                out["children"][key] = _maaend_children(task_name, kind, d)
+            if kind == "switch":
+                out["values"][key] = bool(cur.get("value"))
+            elif kind == "select":
+                out["values"][key] = cur.get("caseName")
+            elif kind == "checkbox":
+                out["values"][key] = list(cur.get("caseNames") or [])
+            elif kind == "input":
+                vals = cur.get("values") or {}
+                boxes = [i for i in d.get("inputs") or [] if i.get("name")]
+                if len(boxes) > 1:
+                    out["values"][key] = {str(i["name"]): str(vals.get(i["name"], i.get("default", ""))) for i in boxes}
+                    out["inputs"][key] = [[_MD_IMAGE.sub("", str(zh(i.get("label")) or "")).strip() or str(i["name"]), str(i["name"])] for i in boxes]
+                else:
+                    out["values"][key] = next(iter(vals.values()), "")
+            if task_name in tree_tasks:
+                kids = {("true" if str(c["name"]) in _SWITCH_ON else "false") if kind == "switch" else str(c["name"]): sub
+                        for c in d.get("cases") or []
+                        if c.get("name") is not None and (sub := [f"{task_name}/{o}" for o in c.get("option") or []])}
+                if kids:
+                    out["children"][key] = kids
             if kind in ("select", "checkbox"):
-                cases = [[_plain(zh(c.get("label"))) or str(c.get("name")), str(c.get("name"))]
+                cases = [[_MD_IMAGE.sub("", str(zh(c.get("label")) or "")).strip() or str(c.get("name")), str(c.get("name"))]
                          for c in (d.get("cases") or []) if c.get("name")]
                 if cases:
                     out["options"][key] = cases
@@ -1435,23 +1137,17 @@ def read_maaend(automas_dir, maaend_dir) -> dict:
     if untranslated_items:
         sig = "|".join(f"{k}:{st}" for k, st in sorted(untranslated_items))
         if len(untranslated_items) == 1:
-            k0, st0 = untranslated_items[0]
-            _warn_once("maaend_untranslated", sig,
-                       "MaaEnd 选项 %s 没有中文名（定义%s），手机页会标成没翻译", k0, st0)
+            _warn_once("maaend_untranslated", sig, "MaaEnd 选项 %s 没有中文名（定义%s），手机页会标成没翻译", *untranslated_items[0])
         else:
             desc = "、".join(f"{k}（定义{st}）" for k, st in untranslated_items)
-            _warn_once("maaend_untranslated", sig,
-                       "MaaEnd 有 %d 个选项没有中文名（%s），手机页会标成没翻译",
-                       len(untranslated_items), desc)
+            _warn_once("maaend_untranslated", sig, "MaaEnd 有 %d 个选项没有中文名（%s），手机页会标成没翻译", len(untranslated_items), desc)
     else:
-        _cleared("maaend_untranslated")
+        _said.pop("maaend_untranslated", None)
     if no_cases_items:
-        sig_nc = "|".join(sorted(no_cases_items))
-        _warn_once("maaend_no_cases", sig_nc,
-                   "MaaEnd 选项 %s 是选择项但没有可选值，手机页只能给个文本框",
-                   "、".join(no_cases_items))
+        _warn_once("maaend_no_cases", "|".join(sorted(no_cases_items)),
+                   "MaaEnd 选项 %s 是选择项但没有可选值，手机页只能给个文本框", "、".join(no_cases_items))
     else:
-        _cleared("maaend_no_cases")
+        _said.pop("maaend_no_cases", None)
     return out
 
 
@@ -1469,16 +1165,13 @@ def write_maaend(automas_dir, maaend_dir, path: str, value) -> tuple[bool, str]:
         log.debug("MaaEnd 母本 %s 读不出来（%s: %s）", f.name, type(exc).__name__, exc)
         log.warning("终末地母本读不出来，手机上的改动没写", exc_info=True)
         return False, f"MaaEnd 的母本读不出来（{type(exc).__name__}），没改"
-    task = _maaend_task(doc, task_name)
-    if task is None:
+    if (task := _maaend_task(doc, task_name)) is None:
         return False, f"母本里没有任务 {task_name}，已拒绝"
-    label = task_name
+    label, kind, cur, box = task_name, "@enabled", None, None
     if opt == "@enabled":
         before = bool(task.get("enabled"))
-        ctrl = _maaend_instance(doc).get("controllerName")
-        ctl = task.get("enabledByController")
-        ctrl_mismatch = bool(ctrl and isinstance(ctl, dict) and str(ctrl) in ctl
-                             and bool(ctl[str(ctrl)]) != bool(value))
+        ctrl, ctl = _maaend_instance(doc).get("controllerName"), task.get("enabledByController")
+        ctrl_mismatch = bool(ctrl and isinstance(ctl, dict) and str(ctrl) in ctl and bool(ctl[str(ctrl)]) != bool(value))
         if before == bool(value) and not ctrl_mismatch:
             return True, f"{task_name} 本来就是{'开' if before else '关'}着的"
         set_maaend_enabled(task, bool(value), ctrl)
@@ -1489,26 +1182,23 @@ def write_maaend(automas_dir, maaend_dir, path: str, value) -> tuple[bool, str]:
             # without it nothing can be checked, and nothing is written.
             log.warning("读不到 MaaEnd 对 %s 的 %s 的定义，手机上的改动没写", task_name, opt)
             return False, f"读不到 MaaEnd 自己对 {opt} 的定义，核对不了，没改"
+        # The value must be one this item itself declares; no filling in whatever
+        allowed = {str(c.get("name")) for c in (d.get("cases") or [])}
         cur = (task.get("optionValues") or {}).get(opt)
         if cur is None:
             # Only a key MaaEnd's own definition declares for this task may be
             # created, in the shape the definition gives it; nothing else is
             # invented.
-            declared = {str(c.get("name")) for c in (d.get("cases") or [])}
             made = _maaend_default(d)
-            if made is None and d.get("type") == "select" and str(value) in declared:
+            if made is None and d.get("type") == "select" and str(value) in allowed:
                 # A select with no default_case (ProtocolSpaceTab, the three
                 # lines, the four A/B sets): created with the value being written.
                 made = {"type": "select", "caseName": None}
             if made is None:
-                return False, (f"{task_name} 里没有 {opt} 这一项，已拒绝"
-                               "（设置里本来没有它，中继不会自己新建）")
-            task.setdefault("optionValues", {})[opt] = made
-            cur = made
+                return False, f"{task_name} 里没有 {opt} 这一项，已拒绝（设置里本来没有它，中继不会自己新建）"
+            cur = task.setdefault("optionValues", {})[opt] = made
             log.info("母本里 %s 还没有 %s，按 MaaEnd 定义建了这一项：%r", task_name, opt, made)
         kind = str(cur.get("type") or "")
-        # The value must be one this item itself declares; no filling in whatever
-        allowed = {str(c.get("name")) for c in (d.get("cases") or [])}
         if kind == "switch":
             before = bool(cur.get("value"))
             if isinstance(value, bool):
@@ -1537,18 +1227,16 @@ def write_maaend(automas_dir, maaend_dir, path: str, value) -> tuple[bool, str]:
                 # Several boxes: change only the ones named.
                 want = {str(k): str(v) for k, v in value.items()}
             else:
-                name = next(iter(vals), "") or next(iter(boxes), "")
-                if not name:
+                if not (name := next(iter(vals), "") or next(iter(boxes), "")):
                     return False, f"{opt} 没有可填的输入框"
                 want = {name: str(value)}
-            unknown = sorted(set(want) - set(boxes or vals))
-            if unknown:
+            if (unknown := sorted(set(want) - set(boxes or vals))):
                 return False, f"{opt} 没有这些输入框：{unknown}"
             for name, text in want.items():
-                rule = (boxes.get(name) or {}).get("verify")
-                if rule and not re.fullmatch(rule, text):
+                if (rule := (boxes.get(name) or {}).get("verify")) and not re.fullmatch(rule, text):
                     return False, f"{opt} 的 {name} 填的 {text!r} 不合格式（{rule}）"
-            before = dict(vals) if len(want) > 1 or isinstance(value, dict) else vals.get(next(iter(want)))
+            box = next(iter(want))
+            before = dict(vals) if len(want) > 1 or isinstance(value, dict) else vals.get(box)
             vals.update(want)
         else:
             return False, f"{opt} 是没见过的类型 {kind!r}，不敢动"
@@ -1560,40 +1248,18 @@ def write_maaend(automas_dir, maaend_dir, path: str, value) -> tuple[bool, str]:
         log.debug("MaaEnd 母本 %s 写的时候出错（%s: %s）", f.name, type(exc).__name__, exc)
         log.warning("终末地母本写不进去", exc_info=True)
         return False, f"MaaEnd 的母本写的时候出错（{type(exc).__name__}），原文件没动"
-    if opt == "@enabled":
-        return _maaend_readback(f, task_name, opt, label, task["enabled"], "@enabled", before, None)
-    return _maaend_readback(f, task_name, opt, label, cur, kind, before,
-                            next(iter(want)) if kind == "input" else None)
-
-
-def _maaend_readback(f: Path, task_name: str, opt: str, label: str, wrote, kind: str,
-                     before, box: "str | None") -> tuple[bool, str]:
-    """Read back the item write_maaend just wrote, from the file, and compare it
-    with what was written (read_maaend covers only the items the phone shows).
-    `wrote` is the enabled flag or the option's whole value; `box` is the one
-    input box changed when a single box was written."""
     try:
         back_task = _maaend_task(json.loads(f.read_text(encoding="utf-8")), task_name) or {}
     except (OSError, ValueError) as exc:
         return False, f"{label} 写进去之后读不回来（{type(exc).__name__}），没确认改成"
     if kind == "@enabled":
-        now = back_task.get("enabled")
-        if now is not wrote:
+        if (now := back_task.get("enabled")) is not task["enabled"]:
             return False, f"{task_name} 的开关写进去之后读出来和写的不一样，没改成"
         return True, f"{label}：{before!r} → {now!r}"
-    back = (back_task.get("optionValues") or {}).get(opt)
-    if back != wrote:
+    if (back := (back_task.get("optionValues") or {}).get(opt)) != cur:
         return False, f"{label} 写进去之后读出来和写的不一样，没改成"
-    if kind == "switch":
-        now = back.get("value")
-    elif kind == "select":
-        now = back.get("caseName")
-    elif kind == "checkbox":
-        now = back.get("caseNames")
-    elif isinstance(before, dict):
-        now = back.get("values")
-    else:
-        now = (back.get("values") or {}).get(box)
+    now = (back.get({"switch": "value", "select": "caseName", "checkbox": "caseNames"}[kind]) if kind != "input"
+           else back.get("values") if isinstance(before, dict) else (back.get("values") or {}).get(box))
     return True, f"{label}：{before!r} → {now!r}"
 
 
@@ -1620,13 +1286,9 @@ def prune_maaend_orphans(automas_dir, maaend_dir) -> tuple[list[str], str]:
     f = maaend_master(automas_dir)
     if not f or not f.is_file():
         return _prune_refused("找不到 MaaEnd 的母本")
-    _, tasks, unread, listed = _read_maaend_defs(maaend_dir)
-    if not tasks:
-        return _prune_refused("读不到 MaaEnd 的任务定义，不动配置")
-    if not listed:
-        return _prune_refused("读不到 MaaEnd 的任务定义清单（interface.json），不知道定义全不全，不动配置")
-    if blind := [x.name for x, text in unread if text is None]:
-        return _prune_refused(f"MaaEnd 的任务定义文件打不开（{'、'.join(blind)}），不知道里面有哪些任务，不动配置")
+    opts, tasks, unread, listed = _read_maaend_defs(maaend_dir)
+    if why := _defs_blind(opts, tasks, unread, listed, for_prune=True):
+        return _prune_refused(why)
     zh = _Locale(Path(maaend_dir) if maaend_dir else None)
     if not zh.table:
         return _prune_refused("读不到 MaaEnd 的语言包，不动配置")
@@ -1634,17 +1296,14 @@ def prune_maaend_orphans(automas_dir, maaend_dir) -> tuple[list[str], str]:
         doc = json.loads(f.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         return _prune_refused(f"MaaEnd 的母本读不出来（{type(exc).__name__}），不动配置")
-    removed: list[str] = []
-    named: list[str] = []          # 「name（开着/关着）」 for the warning
+    removed, named = [], []        # 「name（开着/关着）」 for the warning
     for inst in doc.get("instances") or []:
         keep = []
         for t in inst.get("tasks") or []:
             name = str(t.get("taskName") or "")
-            dead = (name and not name.startswith("__") and name not in tasks
-                    and f"task.{name}.label" not in zh.table)
-            if dead and (seen := [x.name for x, text in unread if f'"{name}"' in (text or "")]):
-                return _prune_refused(f"MaaEnd 的「{name}」不在读得出的任务定义里，但读不了的定义文件"
-                                      f"（{'、'.join(seen)}）里提到它；定义看不全，就不动配置")
+            dead = bool(name and not name.startswith("__") and name not in tasks and f"task.{name}.label" not in zh.table)
+            if dead and (why := _named_in_unread((name,), unread, "任务")):
+                return _prune_refused(why)
             if dead:
                 removed.append(name)
                 named.append(f"{name}（{'开着' if t.get('enabled') else '关着'}）")
@@ -1700,10 +1359,6 @@ _COLLECT_SPLIT = {
 }
 
 
-def _cases(opts: dict, name: str) -> list[str]:
-    return [c.get("name") for c in (opts.get(name) or {}).get("cases") or [] if c.get("name")]
-
-
 def _checkbox_to_switch(task: str, key: str, ov: dict, opts: dict, zh) -> "str | None":
     """Carry a checkbox of items over to the switch + `<key>Items` that replaced it.
 
@@ -1718,22 +1373,19 @@ def _checkbox_to_switch(task: str, key: str, ov: dict, opts: dict, zh) -> "str |
     Returns the change line (named by MaaEnd's own Chinese labels: the option
     that opens it, then its own), or None when nothing was done.
     """
-    cur = ov.get(key) or {}
-    spec = opts.get(key) or {}
+    cur, spec = ov.get(key) or {}, opts.get(key) or {}
     if cur.get("type") != "checkbox" or spec.get("type") != "switch":
         return None
     items = key + "Items"
-    on = next((c for c in spec.get("cases") or [] if _switch_on(c.get("name"))), None)
-    if (not on or items not in (on.get("option") or [])
-            or (opts.get(items) or {}).get("type") != "checkbox"):
+    on = next((c for c in spec.get("cases") or [] if str(c.get("name")) in _SWITCH_ON), None)
+    if not on or items not in (on.get("option") or []) or (opts.get(items) or {}).get("type") != "checkbox":
         return None
     picked = [str(x) for x in cur.get("caseNames") or []]
-    if any(x not in _cases(opts, items) for x in picked):
+    valid = {c.get("name") for c in (opts.get(items) or {}).get("cases") or [] if c.get("name")}
+    if any(x not in valid for x in picked):
         return None
-    ov[key] = {"type": "switch", "value": bool(picked)}
-    ov[items] = {"type": "checkbox", "caseNames": picked}
-    parent = next((o for o in opts.values()
-                   if any(key in (c.get("option") or []) for c in o.get("cases") or [])), {})
+    ov[key], ov[items] = {"type": "switch", "value": bool(picked)}, {"type": "checkbox", "caseNames": picked}
+    parent = next((o for o in opts.values() if any(key in (c.get("option") or []) for c in o.get("cases") or [])), {})
     what = " · ".join(x for x in (zh(parent.get("label")), zh(spec.get("label"))) if x)
     return (f"{what or key}：改成了开关，设为{'开' if picked else '关'}"
             + (f"，原来勾的 {len(picked)} 样照旧勾上" if picked else "（原来一样都没勾）"))
@@ -1760,59 +1412,24 @@ def _prune_recently_closed(doc: dict, opts: dict, tasks: dict) -> int:
     return len(before) - len(kept)
 
 
-def _migrate_blind(opts, tasks, unread, listed) -> "str | None":
-    """migrate_maaend_options' refusal when it cannot see every definition."""
-    if not opts or not tasks:
-        return "读不到 MaaEnd 的选项定义，不动配置"
+def _defs_blind(opts, tasks, unread, listed, *, for_prune: bool = False) -> "str | None":
+    """prune_maaend_orphans / migrate_maaend_options' refusal when it cannot see every definition."""
+    noun, pfx = ("任务", "任务") if for_prune else ("选项", "")
+    if (not tasks) if for_prune else (not opts or not tasks):
+        return f"读不到 MaaEnd 的{noun}定义，不动配置"
     if not listed:
-        return "读不到 MaaEnd 的定义文件清单（interface.json），不知道定义全不全，不动配置"
+        return f"读不到 MaaEnd 的{pfx}定义{'清单' if for_prune else '文件清单'}（interface.json），不知道定义全不全，不动配置"
     if blind := [x.name for x, text in unread if text is None]:
-        return f"MaaEnd 的定义文件打不开（{'、'.join(blind)}），不知道里面有哪些选项，不动配置"
+        return f"MaaEnd 的{pfx}定义文件打不开（{'、'.join(blind)}），不知道里面有哪些{noun}，不动配置"
     return None
 
 
-def _named_in_unread(keys, unread) -> "str | None":
+def _named_in_unread(keys, unread, noun: str = "选项") -> "str | None":
     """The refusal when a key about to be dropped is named in a file that did not parse."""
     for k in keys:
         if seen := [x.name for x, text in unread if f'"{k}"' in (text or "")]:
-            return (f"MaaEnd 的「{k}」不在读得出的选项定义里，但读不了的定义文件"
-                    f"（{'、'.join(seen)}）里提到它；定义看不全，就不动配置")
+            return f"MaaEnd 的「{k}」不在读得出的{noun}定义里，但读不了的定义文件（{'、'.join(seen)}）里提到它；定义看不全，就不动配置"
     return None
-
-
-def _migrate_left_over(back: dict, opts, tasks, switched) -> "str | None":
-    """What the migration should have rewritten but the read-back still has."""
-    for inst in back.get("instances") or []:
-        for task in inst.get("tasks") or []:
-            ov = task.get("optionValues") or {}
-            if str(task.get("taskName") or "") in tasks and any(k not in opts for k in ov):
-                return "旧写法的项还在"
-            if any((ov.get(k) or {}).get("type") == "checkbox" for k in switched):
-                return "改成开关的项还是多选"
-    if any(_stale_entry(e, opts, tasks) for e in back.get("recentlyClosed") or []):
-        return "「最近关闭」里旧写法的项还在"
-    return None
-
-
-def _routes_to_items(name: str, ov: dict, opts: dict) -> list[str]:
-    """AutoCollect v2.36: route lists -> item lists (the same picks, by what each route gathered)."""
-    changes: list[str] = []
-    for old, (new_key, items) in _COLLECT_ITEMS.items():
-        if old not in ov or new_key in ov or new_key not in opts:
-            continue
-        picked = list((ov[old] or {}).get("caseNames") or [])
-        valid = set(_cases(opts, new_key))
-        mine, unknown = [], []
-        for route in picked:
-            got = [i for i in items.get(route, []) if i in valid]
-            if got:
-                mine.extend(i for i in got if i not in mine)
-            else:
-                unknown.append(route)
-        ov[new_key] = {"type": "checkbox", "caseNames": mine}
-        changes.append(f"{name}/{old} → {new_key}（原来勾的 {len(picked)} 条路线换成 {len(mine)} 样采集物"
-                       + (f"；对不上的：{'、'.join(unknown)}" if unknown else "") + "）")
-    return changes
 
 
 def migrate_maaend_options(automas_dir, maaend_dir) -> tuple[list[str], str]:
@@ -1833,7 +1450,7 @@ def migrate_maaend_options(automas_dir, maaend_dir) -> tuple[list[str], str]:
     if not f or not f.is_file():
         return [], "找不到 MaaEnd 的母本"
     opts, tasks, unread, listed = _read_maaend_defs(maaend_dir)
-    if why := _migrate_blind(opts, tasks, unread, listed):
+    if why := _defs_blind(opts, tasks, unread, listed):
         return [], why
 
     zh = _Locale(Path(maaend_dir))
@@ -1841,18 +1458,13 @@ def migrate_maaend_options(automas_dir, maaend_dir) -> tuple[list[str], str]:
         doc = json.loads(f.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         return [], f"MaaEnd 的母本读不出来（{type(exc).__name__}: {exc}）"
-    changes: list[str] = []
-    switched: list[str] = []
     # Items a new MaaEnd added that the master has no value for: what to pick is the
     # player's call (collecting on, the random menu, eating potions), not the relay's.
-    asks: list[str] = []
+    changes, switched, asks = [], [], []
     for inst in doc.get("instances") or []:
         for task in inst.get("tasks") or []:
             name = str(task.get("taskName") or "")
-            if not name or name.startswith("__") or name not in tasks:
-                continue
-            ov = task.get("optionValues")
-            if not isinstance(ov, dict):
+            if not name or name.startswith("__") or name not in tasks or not isinstance(ov := task.get("optionValues"), dict):
                 continue
             # 自动采集: one route list -> per-region switch + rare/common lists.
             for old, (valley, wuling) in _COLLECT_SPLIT.items():
@@ -1860,16 +1472,26 @@ def migrate_maaend_options(automas_dir, maaend_dir) -> tuple[list[str], str]:
                     continue
                 picked = set((ov[old] or {}).get("caseNames") or [])
                 for new in (valley, wuling):
-                    mine = [c for c in _cases(opts, new) if c in picked]
+                    mine = [c.get("name") for c in (opts.get(new) or {}).get("cases") or [] if c.get("name") in picked]
                     ov[new] = {"type": "checkbox", "caseNames": mine}
-                    region = "AutoCollectValleyIV" if "ValleyIV" in new else "AutoCollectWuling"
                     # On only where routes were picked: the old list ran exactly those.
-                    ov.setdefault(region, {"type": "switch", "value": bool(mine)})
-                changes.append(f"{name}/{old} → 按区域拆成 {valley}、{wuling}"
-                               f"（保留原来勾的 {len(picked)} 条）")
-            changes += _routes_to_items(name, ov, opts)
-            for task_of, key in (("AutoCollect", "AutoCollectMode"), ("AutoEssence", "AutoEssenceMenu"),
-                                 ("AutoEssence", "AutoUseSpMedication")):
+                    ov.setdefault("AutoCollectValleyIV" if "ValleyIV" in new else "AutoCollectWuling", {"type": "switch", "value": bool(mine)})
+                changes.append(f"{name}/{old} → 按区域拆成 {valley}、{wuling}（保留原来勾的 {len(picked)} 条）")
+            for old, (new_key, items) in _COLLECT_ITEMS.items():
+                if old not in ov or new_key in ov or new_key not in opts:
+                    continue
+                picked = list((ov[old] or {}).get("caseNames") or [])
+                valid = {c.get("name") for c in (opts.get(new_key) or {}).get("cases") or [] if c.get("name")}
+                mine, unknown = [], []
+                for route in picked:
+                    if (got := [i for i in items.get(route, []) if i in valid]):
+                        mine.extend(i for i in got if i not in mine)
+                    else:
+                        unknown.append(route)
+                ov[new_key] = {"type": "checkbox", "caseNames": mine}
+                changes.append(f"{name}/{old} → {new_key}（原来勾的 {len(picked)} 条路线换成 {len(mine)} 样采集物"
+                               + (f"；对不上的：{'、'.join(unknown)}" if unknown else "") + "）")
+            for task_of, key in (("AutoCollect", "AutoCollectMode"), ("AutoEssence", "AutoEssenceMenu"), ("AutoEssence", "AutoUseSpMedication")):
                 if name == task_of and key in opts and key not in ov:
                     asks.append(f"{name}/{key}")
             for k in list(ov):
@@ -1890,10 +1512,9 @@ def migrate_maaend_options(automas_dir, maaend_dir) -> tuple[list[str], str]:
         changes.append(f"清掉界面里 {dropped} 条「最近关闭」的旧记录（全是旧格式的设置）")
     if asks:
         _warn_once("migrate_ask", "、".join(asks),
-                   "MaaEnd 新版本多了这几项、母本里还没有值，中继不替你挑：%s（在 MaaEnd 界面里选一次就有了）",
-                   "、".join(asks))
+                   "MaaEnd 新版本多了这几项、母本里还没有值，中继不替你挑：%s（在 MaaEnd 界面里选一次就有了）", "、".join(asks))
     else:
-        _cleared("migrate_ask")
+        _said.pop("migrate_ask", None)
     if not changes:
         return [], ""
     try:
@@ -1902,7 +1523,11 @@ def migrate_maaend_options(automas_dir, maaend_dir) -> tuple[list[str], str]:
         back = json.loads(f.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         return [], f"MaaEnd 母本改写出错（{type(exc).__name__}: {exc}）"
-    if what := _migrate_left_over(back, opts, tasks, switched):
+    what = next((w for inst in back.get("instances") or [] for t in inst.get("tasks") or []
+                 for w in (("旧写法的项还在" if str(t.get("taskName") or "") in tasks and any(k not in opts for k in (t.get("optionValues") or {})) else ""),
+                           ("改成开关的项还是多选" if any(((t.get("optionValues") or {}).get(k) or {}).get("type") == "checkbox" for k in switched) else "")) if w),
+                "「最近关闭」里旧写法的项还在" if any(_stale_entry(e, opts, tasks) for e in back.get("recentlyClosed") or []) else None)
+    if what:
         return [], f"写进去之后再读，{what}，{bak.name} 是原样"
     return changes, ("MaaEnd 换了版本后旧设置的写法它不认了，母本已按原意改写：\n"
                      + "\n".join(f"· {c}" for c in changes)
@@ -1910,4 +1535,4 @@ def migrate_maaend_options(automas_dir, maaend_dir) -> tuple[list[str], str]:
 
 # This module's names that callers and tests say mastercfg.<name> for; pyflakes and ruff
 # count a listed name as used.
-__all__ = ['MAAEND_SHOWN', 'MAAEND_TREE_GROUP', 'MAAEND_TREE_TASKS', 'MAA_AWARD', 'MAA_AWARD_PATHS', 'MAA_DRONES', 'MAA_DRONES_PATH', 'MAA_SINGLETON_TASKS', 'OKWW_READONLY', 'OKWW_SHOWN', 'OKWW_SUBS', '_LIST', '_last_error', '_maa_award', '_maa_awards', '_maa_infrast', '_maa_infrasts', '_maa_task', '_maa_tasks', '_okww_cases', '_okww_doc', '_write_maa_award', '_write_maa_copies', 'log', 'maa_master', 'maaend_master', 'migrate_maaend_options', 'okww_file', 'prune_maaend_orphans', 'read_maa', 'read_maaend', 'read_okww', 'set_maaend_enabled', 'write_maa', 'write_maaend', 'write_okww']
+__all__ = ['MAAEND_SHOWN', 'MAAEND_TREE_GROUP', 'MAAEND_TREE_TASKS', 'MAA_AWARD', 'MAA_AWARD_PATHS', 'MAA_DRONES', 'MAA_DRONES_PATH', 'MAA_SINGLETON_TASKS', 'OKWW_READONLY', 'OKWW_SHOWN', 'OKWW_SUBS', '_LIST', '_last_error', '_maa_infrast', '_maa_tasks', '_okww_cases', '_write_maa_copies', 'log', 'maa_master', 'maaend_master', 'migrate_maaend_options', 'okww_file', 'prune_maaend_orphans', 'read_maa', 'read_maaend', 'read_okww', 'set_maaend_enabled', 'write_maa', 'write_maaend', 'write_okww']

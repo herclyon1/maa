@@ -165,18 +165,6 @@ BOX_RULE = ("用户 2026-09-23 09:05：按不足的资源用资源箱去折算�
             "折算时依旧按人数算多少倍")
 
 
-def section_of(name: str, kind: str) -> str | None:
-    if kind != "materials":
-        return None                      # exp cards: folded into 干员经验 / 武器经验
-    if name in HIGH_TIER:
-        return "高阶素材"
-    if name in GATHERED:
-        return "采集"
-    if name == "折金票":
-        return "经验与货币"
-    return "通用"
-
-
 # 本机回环测试地址（仅限本地测试桩与本机回环）
 _ALLOWED_DOMESTIC_LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1"})
 # 国产游戏数据与国内基础设施严格域名白名单（默认全拒，仅显式列入的官方/国内域名放行）
@@ -238,51 +226,21 @@ class ForbiddenOverseasError(ValueError):
     """运行期硬护栏异常：地址不在国内允许名单内或命中境外/代理域名（含重定向目标）时立即阻断，不做重试。"""
 
 
-def _matches_overseas_blocklist(host: str) -> bool:
-    """纵深防御：检查规范化后的主机名是否命中已知境外或 GitHub 代理黑名单。"""
-    if any(host == suf or host.endswith("." + suf) for suf in _FORBIDDEN_OVERSEAS_SUFFIXES):
-        return True
-    labels = host.split(".")
-    return any(tok in lbl for lbl in labels for tok in _FORBIDDEN_OVERSEAS_LABEL_TOKENS)
-
-
 _VALID_DOMESTIC_HOST_RE = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
 )
-
-
-def _extract_clean_authority(raw: str) -> str:
-    """在解析主机名前截取 URL 原始 authority 段；含反斜杠、%2f/%5c 或任意百分号编码、@ 与控制字符一律拒收。"""
-    sep = raw.find("://")
-    if sep <= 0:
-        return ""
-    rest = raw[sep + 3 :]
-    end = len(rest)
-    for mark in ("/", "?", "#"):
-        idx = rest.find(mark)
-        if 0 <= idx < end:
-            end = idx
-    auth = rest[:end]
-    if not auth or "\\" in auth or "%" in auth or "@" in auth:
-        return ""
-    if any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in auth):
-        return ""
-    return auth
-
-
-def _decode_utf8_body(raw: bytes) -> str:
-    """将远端响应字节按 UTF-8 解码；遇到坏字节抛出纯中文 ValueError（通过 texts.plain() 门禁）。"""
-    try:
-        return raw.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise ValueError("返回内容编码损坏，无法按文本解析") from exc
 
 
 def _clean_host(url: str, *, check_port: bool) -> str:
     """两道地址校验共用的前半段：authority 干净、http/https、无 userinfo、主机名为可打印 ASCII 且不在境外黑名单时
     返回规范化主机名，否则返回 ''（`check_port` 时端口非法也返回 ''）。"""
     raw = str(url or "").strip()
-    if not raw or not _extract_clean_authority(raw):
+    sep = raw.find("://")
+    if sep <= 0:
+        return ""
+    rest = raw[sep + 3:]
+    auth = rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    if not auth or any(c in auth for c in "\\@%") or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in auth):
         return ""
     try:
         parts = urllib.parse.urlsplit(raw)
@@ -290,12 +248,13 @@ def _clean_host(url: str, *, check_port: bool) -> str:
             _ = parts.port
     except ValueError:
         return ""
-    if (parts.scheme or "").lower() not in ("http", "https"):
-        return ""
-    if parts.username is not None or parts.password is not None or "@" in (parts.netloc or ""):
+    if ((parts.scheme or "").lower() not in ("http", "https")
+            or parts.username is not None or parts.password is not None or "@" in (parts.netloc or "")):
         return ""
     host = (parts.hostname or "").strip().lower().rstrip(".")
-    if not host or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in host) or _matches_overseas_blocklist(host):
+    if (not host or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in host)
+            or any(host == suf or host.endswith("." + suf) for suf in _FORBIDDEN_OVERSEAS_SUFFIXES)
+            or any(tok in lbl for lbl in host.split(".") for tok in _FORBIDDEN_OVERSEAS_LABEL_TOKENS)):
         return ""
     return host
 
@@ -313,32 +272,23 @@ def is_allowed_domestic_url(url: str) -> bool:
         return False
     if host in _ALLOWED_DOMESTIC_LOOPBACK:
         return True
-    if not _VALID_DOMESTIC_HOST_RE.fullmatch(host):
-        return False
-    return any(host == dom or host.endswith("." + dom) for dom in _ALLOWED_DOMESTIC_DOMAINS)
+    return bool(_VALID_DOMESTIC_HOST_RE.fullmatch(host)) and any(
+        host == dom or host.endswith("." + dom) for dom in _ALLOWED_DOMESTIC_DOMAINS
+    )
 
 
 def _is_forbidden_overseas(url: str) -> bool:
     """运行期硬护栏：凡非空地址不在国内白名单内一律视为禁连（含未知境外域与 GitHub 代理换皮站）。"""
     raw = str(url or "").strip()
-    if not raw:
-        return False
-    return not is_allowed_domestic_url(raw)
+    return bool(raw) and not is_allowed_domestic_url(raw)
 
 
-def _is_offline_mock_stub_url(url: str) -> bool:
-    """仅当单测已替换 urllib.request.urlopen 时，放行离线单测占位地址（如 *.invalid 或单标签桩名）。"""
-    host = _clean_host(url, check_port=False)
-    return bool(host) and (host == "invalid" or host.endswith(".invalid") or "." not in host)
-
-
-def _build_email_headers(httpx_headers, *, drop_content_encoding: bool = False) -> email.message.Message:
+def _build_email_headers(httpx_headers) -> email.message.Message:
     """把 httpx 响应头转为标准 email.message.Message（兼容 urllib / skland / selfcheck 读法）。"""
     msg = email.message.Message()
     for k, v in httpx_headers.multi_items():
-        if drop_content_encoding and k.lower() == "content-encoding":
-            continue
-        msg.add_header(k, v)
+        if k.lower() != "content-encoding":
+            msg.add_header(k, v)
     return msg
 
 
@@ -346,18 +296,13 @@ def _translate_httpx_error(exc: Exception) -> Exception:
     """把 httpx 底层网络异常转为标准库等价异常，保持上层瞬态重试与报错分类完全一致。"""
     import httpx  # noqa: PLC0415
 
+    cause = getattr(exc, "__cause__", None)
     if isinstance(exc, httpx.TimeoutException):
         return TimeoutError(str(exc))
     if isinstance(exc, httpx.RemoteProtocolError):
-        cause = getattr(exc, "__cause__", None)
-        if isinstance(cause, ConnectionError):
-            return cause
-        return http.client.IncompleteRead(b"")
-    if isinstance(exc, (httpx.NetworkError, httpx.ProxyError, httpx.ProtocolError)):
-        cause = getattr(exc, "__cause__", None)
-        if isinstance(cause, (TimeoutError, ConnectionError)):
-            return cause
-        return urllib.error.URLError(exc)
+        return cause if isinstance(cause, ConnectionError) else http.client.IncompleteRead(b"")
+    if isinstance(exc, (httpx.NetworkError, httpx.ProxyError, httpx.ProtocolError)) and isinstance(cause, (TimeoutError, ConnectionError)):
+        return cause
     return urllib.error.URLError(exc)
 
 
@@ -365,21 +310,18 @@ class _HttpxResponse:
     """兼容 urllib 响应接口的 httpx 流式响应包装器（支持 with / read / read1 / status / headers / peer_ip）。"""
 
     def __init__(self, client, stream_cm, resp):
-        self._client = client
-        self._stream_cm = stream_cm
-        self._resp = resp
-        self.status = int(resp.status_code)
-        self.code = self.status
+        import httpx  # noqa: PLC0415
+
+        self._client, self._stream_cm, self._resp, self._httpx_err = client, stream_cm, resp, httpx.HTTPError
+        self.status = self.code = int(resp.status_code)
         self.url = str(resp.url)
         # httpx 的 iter_bytes/read 已自动解压 gzip/deflate，去掉 Content-Encoding 防止上层重复解压
-        self.headers = _build_email_headers(resp.headers, drop_content_encoding=True)
+        self.headers = _build_email_headers(resp.headers)
         ns = resp.extensions.get("network_stream")
         self._sock = ns.get_extra_info("socket") if ns is not None else None
         self.peer_ip = netretry.response_peer_ip(self)   # reads self._sock's peer; '' when unknown
         # chunk_size=None 保证每个网络包到达立刻产出，供 maintenance 慢速滴流超时即时截断
-        self._iter = resp.iter_bytes()
-        self._buf = bytearray()
-        self._closed = False
+        self._iter, self._buf, self._closed = resp.iter_bytes(), bytearray(), False
 
     def isclosed(self) -> bool:
         return self._closed
@@ -391,47 +333,36 @@ class _HttpxResponse:
             out = bytes(self._buf)
             self._buf.clear()
             return out
-        import httpx  # noqa: PLC0415
-
         try:
             return next(self._iter, b"")
-        except httpx.HTTPError as exc:
+        except self._httpx_err as exc:
             raise _translate_httpx_error(exc) from exc
 
     def read(self, amt: int = -1) -> bytes:
         if self._closed:
             return b""
-        import httpx  # noqa: PLC0415
-
         try:
             if amt is None or amt < 0:
-                parts = [bytes(self._buf)] if self._buf else []
+                parts = [bytes(self._buf), *self._iter] if self._buf else list(self._iter)
                 self._buf.clear()
-                parts.extend(self._iter)
                 return b"".join(parts)
-            while len(self._buf) < amt:
-                chunk = next(self._iter, b"")
-                if not chunk:
-                    break
+            while len(self._buf) < amt and (chunk := next(self._iter, b"")):
                 self._buf.extend(chunk)
             out = bytes(self._buf[:amt])
             del self._buf[:amt]
             return out
-        except httpx.HTTPError as exc:
+        except self._httpx_err as exc:
             raise _translate_httpx_error(exc) from exc
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
-        try:
-            self._stream_cm.__exit__(None, None, None)
-        except Exception:  # noqa: BLE001 - 关闭清理阶段绝不掩盖业务异常
-            pass
-        try:
-            self._client.close()
-        except Exception:  # noqa: BLE001
-            pass
+        for fn in (lambda: self._stream_cm.__exit__(None, None, None), self._client.close):
+            try:
+                fn()
+            except Exception:  # noqa: BLE001 - 关闭清理阶段绝不掩盖业务异常
+                pass
 
     def __enter__(self):
         return self
@@ -439,44 +370,6 @@ class _HttpxResponse:
     def __exit__(self, exc_type, exc, tb):
         self.close()
         return False
-
-
-def _attach_pinned_backend(
-    client,
-    pin_host: str,
-    pin_ip: str = "",
-    peer_out: "list[str] | None" = None,
-) -> None:
-    """在 httpx 直连传输层挂接 IP 拨号/观测后端（保留原 Host 与 TLS SNI；失败前也记录实际尝试对端 IP）。"""
-    import httpcore  # noqa: PLC0415
-
-    class _TrackedSyncBackend(httpcore.SyncBackend):
-        def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
-            use_pin = bool(pin_ip) and bool(pin_host) and (host or "").lower() == pin_host
-            target = pin_ip if use_pin else host
-            if use_pin and peer_out is not None:
-                peer_out[0] = pin_ip
-            stream = super().connect_tcp(
-                target, port, timeout=timeout,
-                local_address=local_address, socket_options=socket_options,
-            )
-            if peer_out is not None and not peer_out[0]:
-                sock = stream.get_extra_info("socket")
-                if sock is not None:
-                    try:
-                        peer = sock.getpeername()
-                        if peer:
-                            peer_out[0] = str(peer[0])
-                    except OSError:
-                        pass
-            return stream
-
-    pool = getattr(getattr(client, "_transport", None), "_pool", None)
-    if pool is not None:
-        pool._network_backend = _TrackedSyncBackend()
-    elif pin_ip:
-        log.debug("国内请求无法绑定指定边缘 IP（%s -> %s）：当前传输层不含直连连接池", pin_host, pin_ip)
-        log.info("国内请求无法切到指定线路地址，改按默认线路请求")
 
 
 def open_domestic_url(
@@ -497,42 +390,58 @@ def open_domestic_url(
     - 若单测替换了 `urllib.request.urlopen`（或显式传入自定义 `opener`），仍走测试替身。
     """
     _ = handlers  # 保留参数签名兼容既有调用方；httpx 路径内置逐跳白名单校验
-    url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
+    is_req = isinstance(req, urllib.request.Request)
+    url = req.full_url if is_req else str(req)
     base = opener if opener is not None else urllib.request.urlopen
     if peer_out is not None and pin_ip:
         peer_out[0] = pin_ip
-    if not netretry.is_real_urlopen(base):
-        if not is_allowed_domestic_url(url) and not _is_offline_mock_stub_url(url):
+    is_mock = not netretry.is_real_urlopen(base)
+    if not is_allowed_domestic_url(url):
+        h = _clean_host(url, check_port=False) if is_mock else ""
+        if not (h and (h == "invalid" or h.endswith(".invalid") or "." not in h)):
             log.debug("请求地址不在国内允许名单内，已按规则拦截：%s", url)
             raise ForbiddenOverseasError("地址不在国内允许名单内，已按规则拦截")
+    if is_mock:
         resp = base(req, timeout=timeout)
-        if peer_out is not None and not peer_out[0]:
-            ip = netretry.response_peer_ip(resp)
-            if ip:
-                peer_out[0] = ip
+        if peer_out is not None and not peer_out[0] and (ip := netretry.response_peer_ip(resp)):
+            peer_out[0] = ip
         return resp
-
-    if not is_allowed_domestic_url(url):
-        log.debug("请求地址不在国内允许名单内，已按规则拦截：%s", url)
-        raise ForbiddenOverseasError("地址不在国内允许名单内，已按规则拦截")
 
     import httpx  # noqa: PLC0415
 
-    method = req.get_method() if isinstance(req, urllib.request.Request) else "GET"
-    headers = dict(req.header_items()) if isinstance(req, urllib.request.Request) else {}
-    if not any(k.lower() == "connection" for k in headers):
-        headers["Connection"] = "close"
-    content = req.data if isinstance(req, urllib.request.Request) else None
+    cur_url = url
+    cur_method = req.get_method() if is_req else "GET"
+    cur_headers = dict(req.header_items()) if is_req else {}
+    if not any(k.lower() == "connection" for k in cur_headers):
+        cur_headers["Connection"] = "close"
+    cur_content = req.data if is_req else None
     pin_host = (urllib.parse.urlsplit(url).hostname or "").lower().rstrip(".")
 
     client = httpx.Client(follow_redirects=False, trust_env=True, timeout=httpx.Timeout(timeout))
     if (pin_ip and pin_host) or peer_out is not None:
-        _attach_pinned_backend(client, pin_host, pin_ip, peer_out=peer_out)
+        import httpcore  # noqa: PLC0415
 
-    cur_url = url
-    cur_method = method
-    cur_headers = dict(headers)
-    cur_content = content
+        class _TrackedSyncBackend(httpcore.SyncBackend):
+            def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+                use_pin = bool(pin_ip and pin_host and (host or "").lower() == pin_host)
+                if use_pin and peer_out is not None:
+                    peer_out[0] = pin_ip
+                stream = super().connect_tcp(pin_ip if use_pin else host, port, timeout=timeout,
+                                             local_address=local_address, socket_options=socket_options)
+                if peer_out is not None and not peer_out[0] and (sock := stream.get_extra_info("socket")) is not None:
+                    try:
+                        if (peer := sock.getpeername()):
+                            peer_out[0] = str(peer[0])
+                    except OSError:
+                        pass
+                return stream
+
+        if (pool := getattr(getattr(client, "_transport", None), "_pool", None)) is not None:
+            pool._network_backend = _TrackedSyncBackend()
+        elif pin_ip:
+            log.debug("国内请求无法绑定指定边缘 IP（%s -> %s）：当前传输层不含直连连接池", pin_host, pin_ip)
+            log.info("国内请求无法切到指定线路地址，改按默认线路请求")
+
     try:
         for _hop in range(_MAX_DOMESTIC_REDIRECTS + 1):
             stream_cm = client.stream(cur_method, cur_url, headers=cur_headers, content=cur_content)
@@ -545,22 +454,12 @@ def open_domestic_url(
                 if not is_allowed_domestic_url(next_url):
                     log.debug("重定向目标不在国内允许名单内，已按规则拦截：%s", next_url)
                     raise ForbiddenOverseasError("重定向地址不在国内允许名单内，已按规则拦截")
-                old_origin = (urllib.parse.urlsplit(cur_url).scheme.lower(),
-                              (urllib.parse.urlsplit(cur_url).netloc or "").lower())
-                new_origin = (urllib.parse.urlsplit(next_url).scheme.lower(),
-                              (urllib.parse.urlsplit(next_url).netloc or "").lower())
-                if old_origin != new_origin:
-                    cur_headers = {
-                        k: v for k, v in cur_headers.items()
-                        if k.lower() not in ("authorization", "cookie", "host")
-                    }
+                ou, nu = urllib.parse.urlsplit(cur_url), urllib.parse.urlsplit(next_url)
+                if (ou.scheme.lower(), (ou.netloc or "").lower()) != (nu.scheme.lower(), (nu.netloc or "").lower()):
+                    cur_headers = {k: v for k, v in cur_headers.items() if k.lower() not in ("authorization", "cookie", "host")}
                 if status == 303 or (status in (301, 302) and cur_method.upper() == "POST"):
-                    cur_method = "GET"
-                    cur_content = None
-                    cur_headers = {
-                        k: v for k, v in cur_headers.items()
-                        if k.lower() not in ("content-length", "content-type")
-                    }
+                    cur_method, cur_content = "GET", None
+                    cur_headers = {k: v for k, v in cur_headers.items() if k.lower() not in ("content-length", "content-type")}
                 cur_url = next_url
                 continue
             if status >= 400:
@@ -568,16 +467,11 @@ def open_domestic_url(
                     err_body = resp.read()
                 finally:
                     stream_cm.__exit__(None, None, None)
-                hdrs = _build_email_headers(resp.headers, drop_content_encoding=True)
+                hdrs = _build_email_headers(resp.headers)
                 client.close()
-                raise urllib.error.HTTPError(
-                    cur_url, status, resp.reason_phrase or "", hdrs, io.BytesIO(err_body),
-                )
+                raise urllib.error.HTTPError(cur_url, status, resp.reason_phrase or "", hdrs, io.BytesIO(err_body))
             return _HttpxResponse(client, stream_cm, resp)
         raise urllib.error.URLError("重定向次数过多")
-    except ForbiddenOverseasError:
-        client.close()
-        raise
     except urllib.error.HTTPError:
         raise
     except httpx.HTTPError as exc:
@@ -594,24 +488,16 @@ def _is_retryable_needtable_error(exc: BaseException) -> bool:
         return False
     if isinstance(exc, urllib.error.HTTPError):
         return exc.code >= 500
-    return isinstance(
-        exc,
-        (urllib.error.URLError, TimeoutError, ConnectionError, OSError, http.client.HTTPException),
-    )
+    return isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError, OSError, http.client.HTTPException))
 
 
 def _retry(fn, tries=4, wait=2):
     """Tokyo -> Shanghai wobbles; a first TLS handshake timing out is routine. A 4xx or
     ForbiddenOverseasError is raised at once without retry (dispatch relay-opt-round3-1108 O-03)."""
-    attempts = max(1, int(tries))
     from tenacity import Retrying, retry_if_exception, stop_after_attempt, wait_fixed  # noqa: PLC0415
-    return Retrying(
-        stop=stop_after_attempt(attempts),
-        wait=wait_fixed(wait),
-        retry=retry_if_exception(_is_retryable_needtable_error),
-        sleep=lambda s: time.sleep(s),
-        reraise=True,
-    )(fn)
+    return Retrying(stop=stop_after_attempt(max(1, int(tries))), wait=wait_fixed(wait),
+                    retry=retry_if_exception(_is_retryable_needtable_error), sleep=lambda s: time.sleep(s),
+                    reraise=True)(fn)
 
 
 class RulesSource:
@@ -647,45 +533,70 @@ class RulesSource:
         if self.save is None:
             return
         self.save.mkdir(parents=True, exist_ok=True)
-        for prefix, fname in self.MERGED.items():
-            if name.startswith(prefix):
-                p = self.save / fname
-                allitems: dict = {}
-                if p.exists():
-                    try:
-                        loaded = json.loads(p.read_text(encoding="utf-8"))
-                        allitems = loaded if isinstance(loaded, dict) else {}
-                    except (OSError, ValueError):
-                        log.debug("需求表夹具文件 %s 读取失败", fname)
-                        log.warning("需求表本地记录读取失败，按空重建", exc_info=True)
-                allitems[name[len(prefix):]] = kept
-                atomic_write_text(p, json.dumps(allitems, ensure_ascii=False, separators=(",", ":")))
-                return
-        atomic_write_text(
-            self.save / f"{name}.json",
-            json.dumps(kept, ensure_ascii=False, separators=(",", ":")),
-        )
+        hit = next(((p, f) for p, f in self.MERGED.items() if name.startswith(p)), None)
+        if hit:
+            prefix, fname = hit
+            target, allitems = self.save / fname, {}
+            if target.exists():
+                try:
+                    loaded = json.loads(target.read_text(encoding="utf-8"))
+                    allitems = loaded if isinstance(loaded, dict) else {}
+                except (OSError, ValueError):
+                    log.debug("需求表夹具文件 %s 读取失败", fname)
+                    log.warning("需求表本地记录读取失败，按空重建", exc_info=True)
+            allitems[name[len(prefix):]] = kept
+            kept = allitems
+        else:
+            target = self.save / f"{name}.json"
+        atomic_write_text(target, json.dumps(kept, ensure_ascii=False, separators=(",", ":")))
 
     def _load(self, name: str):
-        for prefix, fname in self.MERGED.items():
-            if name.startswith(prefix):
-                p = self.offline / fname
-                if not p.exists():
-                    raise FileNotFoundError(f"fixture missing: {p}")
-                d = json.loads(p.read_text(encoding="utf-8"))
-                if name[len(prefix):] not in d:
-                    raise KeyError(f"fixture {fname} has no entry {name}")
-                return d[name[len(prefix):]]
-        p = self.offline / f"{name}.json"
+        hit = next(((p, f) for p, f in self.MERGED.items() if name.startswith(p)), None)
+        p = self.offline / (hit[1] if hit else f"{name}.json")
         if not p.exists():
             raise FileNotFoundError(f"fixture missing: {p}")
-        return json.loads(p.read_text(encoding="utf-8"))
+        d = json.loads(p.read_text(encoding="utf-8"))
+        if not hit:
+            return d
+        key = name[len(hit[0]):]
+        if key not in d:
+            raise KeyError(f"fixture {hit[1]} has no entry {name}")
+        return d[key]
 
     def _keep(self, name: str, data):
         """Save `data` as the fixture `name` (when saving) and keep it for the rest of the build."""
         self._store(name, data)
         self._memo[name] = data
         return data
+
+    def _fetch_text(self, url: str, make_headers, *, rotate_path: str = "", tries: int = 4, ungzip: bool = False) -> str:
+        tried_ips, pin = set(), [""]
+
+        def once():
+            req = urllib.request.Request(url, headers=make_headers())
+            peer_box = [""]
+            try:
+                kw = {"pin_ip": pin[0], "peer_out": peer_box} if rotate_path else {}
+                with open_domestic_url(req, timeout=30, opener=urllib.request.urlopen, **kw) as r:
+                    if rotate_path and not peer_box[0]:
+                        peer_box[0] = netretry.response_peer_ip(r)
+                    raw = r.read()
+            except Exception as exc:
+                if rotate_path and netretry.transient(exc):
+                    alt = netretry.next_cdn_ip(url, tried_ips, peer_box[0], pin[0], opener=urllib.request.urlopen)
+                    pin[0] = alt
+                    if alt:
+                        log.info("需求表读 %s 失败（%s: %s），下次重试换地址 %s",
+                                 rotate_path, type(exc).__name__, exc, alt)
+                raise
+            if ungzip and raw[:2] == b"\x1f\x8b":
+                raw = gzip.decompress(raw)
+            try:
+                return raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError("返回内容编码损坏，无法按文本解析") from exc
+
+        return _retry(once, tries=tries)
 
     def get(self, name: str, path: str, query: str = "", trim=None) -> dict:
         """One Skland response, by fixture name, in the trimmed shape `build()` reads
@@ -695,34 +606,8 @@ class RulesSource:
         if self.offline is not None:
             return self._memo.setdefault(name, self._load(name))
         url = f"{ZONAI}{path}" + (f"?{query}" if query else "")
-        tried_ips: set[str] = set()
-        pin = [""]
-
-        def once():
-            req = urllib.request.Request(url, headers=self.skland.sign_headers(self.cred, url))
-            peer_box = [""]
-            try:
-                with open_domestic_url(
-                    req, timeout=30, pin_ip=pin[0], opener=urllib.request.urlopen,
-                    peer_out=peer_box,
-                ) as r:
-                    if not peer_box[0]:
-                        peer_box[0] = netretry.response_peer_ip(r)
-                    raw = r.read()
-            except Exception as exc:
-                if netretry.transient(exc):
-                    alt = netretry.next_cdn_ip(url, tried_ips, peer_box[0], pin[0],
-                                               opener=urllib.request.urlopen)
-                    pin[0] = alt
-                    if alt:
-                        log.info("需求表读 %s 失败（%s: %s），下次重试换地址 %s",
-                                 path, type(exc).__name__, exc, alt)
-                raise
-            if raw[:2] == b"\x1f\x8b":
-                raw = gzip.decompress(raw)
-            return json.loads(_decode_utf8_body(raw))
-
-        d = _retry(once)
+        d = json.loads(self._fetch_text(url, lambda: self.skland.sign_headers(self.cred, url),
+                                        rotate_path=path, tries=4, ungzip=True))
         if not isinstance(d, dict):
             raise RuntimeError(f"{path} 返回的不是对象")
         if d.get("code") not in (0, None):
@@ -737,39 +622,10 @@ class RulesSource:
         base = getattr(self, "maaend_dir", None)
         if not base:
             return None
-        base = Path(base)
-        rel_clean = str(rel or "").lstrip("/")
-        cands = [base / "assets" / rel_clean, base / rel_clean]
-        if rel_clean.startswith("assets/"):
-            cands.insert(0, base / rel_clean)
-            cands.append(base / rel_clean[len("assets/"):])
-        for p in cands:
-            if p.is_file():
-                return p
-        return None
-
-    def _resolve_local_foresight(self) -> Path | None:
-        """查找本机客户端或本地状态目录缓存的超前预览表 ForesightCharGrowthTable.json（零外网）。"""
-        cands: list[Path] = []
-        sd = getattr(self, "state_dir", None)
-        if sd:
-            sd_p = Path(sd)
-            cands.extend([
-                sd_p / "needtable" / FORESIGHT_LOCAL_FILE,
-                sd_p / FORESIGHT_LOCAL_FILE,
-            ])
-        md = getattr(self, "maaend_dir", None)
-        if md:
-            md_p = Path(md)
-            cands.extend([
-                md_p / "assets" / "TableCfg" / FORESIGHT_LOCAL_FILE,
-                md_p / "TableCfg" / FORESIGHT_LOCAL_FILE,
-                md_p / "data" / FORESIGHT_LOCAL_FILE,
-            ])
-        for p in cands:
-            if p.is_file():
-                return p
-        return None
+        b, rc = Path(base), str(rel or "").lstrip("/")
+        cands = ([b / rc, b / "assets" / rc, b / rc[len("assets/"):]] if rc.startswith("assets/")
+                 else [b / "assets" / rc, b / rc])
+        return next((p for p in cands if p.is_file()), None)
 
     def get_url(self, name: str, url: str, trim=None, loads=json.loads) -> dict:
         """读取辅助 JSON 数据（本机文件、本地缓存或国内可达地址），严禁发出海外 GitHub/jsDelivr 请求。
@@ -787,23 +643,25 @@ class RulesSource:
             return self._memo.setdefault(name, self._load(name))
 
         raw_url = str(url or "").strip()
-        if raw_url.startswith("local://maaend/") or (name == "client-item-names" and not raw_url.startswith(("http://", "https://"))):
+        is_http = raw_url.startswith(("http://", "https://"))
+        if raw_url.startswith("local://maaend/") or (name == "client-item-names" and not is_http):
             rel = raw_url[len("local://maaend/"):] if raw_url.startswith("local://maaend/") else ITEM_NAMES_REL
-            f = self._resolve_maaend_file(rel)
-            if f is None:
-                md = getattr(self, "maaend_dir", None)
+            if (f := self._resolve_maaend_file(rel)) is None:
                 raise FileNotFoundError(
-                    f"本机 MaaEnd 目录未配置或缺少 {rel}（maaend_dir={md!r}），禁止绕海外拉取"
+                    f"本机 MaaEnd 目录未配置或缺少 {rel}（maaend_dir={getattr(self, 'maaend_dir', None)!r}），禁止绕海外拉取"
                 )
             data = loads(f.read_text(encoding="utf-8"))
-        elif raw_url.startswith("local://foresight/") or (name == "client-foresight" and not raw_url.startswith(("http://", "https://"))):
-            f = self._resolve_local_foresight()
-            if f is None:
+        elif raw_url.startswith("local://foresight/") or (name == "client-foresight" and not is_http):
+            sd, md = getattr(self, "state_dir", None), getattr(self, "maaend_dir", None)
+            cands = ([Path(sd) / "needtable" / FORESIGHT_LOCAL_FILE, Path(sd) / FORESIGHT_LOCAL_FILE] if sd else []) + (
+                [Path(md) / "assets" / "TableCfg" / FORESIGHT_LOCAL_FILE, Path(md) / "TableCfg" / FORESIGHT_LOCAL_FILE,
+                 Path(md) / "data" / FORESIGHT_LOCAL_FILE] if md else [])
+            if (f := next((p for p in cands if p.is_file()), None)) is None:
                 log.info("需求表：本机未找到 %s 本地预览缓存，按未收录优雅跳过（不连海外源）", FORESIGHT_LOCAL_FILE)
                 data = {}
             else:
                 data = loads(f.read_text(encoding="utf-8"))
-        elif not raw_url.startswith(("http://", "https://")):
+        elif not is_http:
             fp = Path(raw_url)
             if not fp.is_file():
                 raise FileNotFoundError(f"本地数据文件不存在：{fp}")
@@ -812,13 +670,7 @@ class RulesSource:
             if not is_allowed_domestic_url(raw_url):
                 log.debug("需求表请求地址不在国内允许名单内，已按规则拦截：%s", raw_url)
                 raise ForbiddenOverseasError("地址不在国内允许名单内，已按规则拦截")
-
-            def once():
-                req = urllib.request.Request(raw_url, headers={"User-Agent": "ark-need-table"})
-                with open_domestic_url(req, timeout=30, opener=urllib.request.urlopen) as r:
-                    return loads(_decode_utf8_body(r.read()))
-
-            data = _retry(once, tries=2)
+            data = loads(self._fetch_text(raw_url, lambda: {"User-Agent": "ark-need-table"}, tries=2))
 
         return self._keep(name, trim(data) if trim else data)
 
@@ -835,61 +687,44 @@ class RulesSource:
         if self.offline is not None:
             self.maaend_from[name] = "保存的应答"
             return self.get_url(name, "")
-        f = self._resolve_maaend_file(rel)
-        if f is None:
-            md = getattr(self, "maaend_dir", None)
+        if (f := self._resolve_maaend_file(rel)) is None:
             raise FileNotFoundError(
-                f"本机 MaaEnd 目录未配置或缺少文件 {rel}（maaend_dir={md!r}），不再绕 GitHub 拉取"
+                f"本机 MaaEnd 目录未配置或缺少文件 {rel}（maaend_dir={getattr(self, 'maaend_dir', None)!r}），不再绕 GitHub 拉取"
             )
-        data = jsonc(f)
-        data = self._keep(name, trim(data) if trim else data)
+        data = self._keep(name, trim(d) if trim else d) if (d := jsonc(f)) is not None else self._keep(name, None)
         self.maaend_from[name] = "游戏机上装着的 MaaEnd"
         return data
 
 
 # ── trims: what each response is cut down to when saved as a fixture ──────────
 
-def _weapon_tags(d: dict, subtype: str) -> dict[str, str]:
-    """tag id -> weapon type name of `subtype`'s 「武器」 tag group (absent in fixtures saved before 2026-10-14)."""
-    sub = next((s for s in d["catalog"][0]["typeSub"] if s["name"] == subtype), {})
-    return sub.get("weaponTags") or {}
-
-
-def _catalog_items(d: dict, subtype: str) -> list[dict]:
-    return next((s for s in d["catalog"][0]["typeSub"] if s["name"] == subtype), {"items": []})["items"]
-
-
 def trim_catalog(d: dict) -> dict:
     """干员 and 武器 with their tags; every other subtype only as id -> name (the
     material cards in wiki documents point at 物品 / 贵重品库 entries by id)."""
-    out = {"catalog": [{"typeSub": []}]}
+    subs = []
     for sub in d["catalog"][0]["typeSub"]:
         if sub["name"] in ("干员", "武器"):
             tags = next((g.get("children") or [] for g in sub.get("filterTagTree") or [] if g.get("id") == WEAPON_TAG_GROUP), [])
-            out["catalog"][0]["typeSub"].append({"name": sub["name"], "weaponTags": {t["id"]: t["name"] for t in tags}, "items": [
+            subs.append({"name": sub["name"], "weaponTags": {t["id"]: t["name"] for t in tags}, "items": [
                 {"itemId": it["itemId"], "name": it["name"], "publishedAtTs": it.get("publishedAtTs"),
                  "brief": {"dotType": it["brief"].get("dotType"), "subTypeList": it["brief"].get("subTypeList", [])}}
                 for it in sub["items"]]})
         else:
-            out["catalog"][0]["typeSub"].append({"name": sub["name"], "items": [
-                {"itemId": it["itemId"], "name": it["name"]} for it in sub["items"]]})
-    return out
+            subs.append({"name": sub["name"], "items": [{"itemId": it["itemId"], "name": it["name"]} for it in sub["items"]]})
+    return {"catalog": [{"typeSub": subs}]}
 
 
 def wiki_attrs(item: dict) -> dict:
     """The label/value attribute table of a wiki entry (上线时间, 类型, 主要获取方式, …)."""
-    out = {}
-
-    def walk(o):
+    out, stack = {}, [item.get("document")]
+    while stack:
+        o = stack.pop()
         if isinstance(o, dict):
             if isinstance(o.get("label"), str) and "value" in o:
                 out[o["label"]] = o["value"]
-            for v in o.values():
-                walk(v)
+            stack.extend(reversed(list(o.values())))
         elif isinstance(o, list):
-            for v in o:
-                walk(v)
-    walk(item.get("document"))
+            stack.extend(reversed(o))
     return out
 
 
@@ -904,23 +739,19 @@ def trim_wiki_doc(d: dict) -> dict:
     """A wiki entry's document cut down to what `material_cards()` reads: the chapter
     -> widget titles, each widget's tab -> document ids, and each document's
     `entry` cards (wiki item id + count)."""
-    doc = (d.get("item") or {}).get("document") or {}
-    widgets = {}
-    for wid, w in (doc.get("widgetCommonMap") or {}).items():
-        tabs = {tab: v.get("content") for tab, v in (w.get("tabDataMap") or {}).items() if isinstance(v, dict) and v.get("content")}
-        if tabs:
-            widgets[wid] = {"tabDataMap": {tab: {"content": c} for tab, c in tabs.items()}}
-    docs = {}
-    for docid, dd in (doc.get("documentMap") or {}).items():
-        cards = []
-        for b in (dd.get("blockMap") or {}).values():
-            if isinstance(b.get("text"), dict):
-                for el in b["text"].get("inlineElements") or []:
-                    if el.get("kind") == "entry" and (el.get("entry") or {}).get("showType") == "card-big":
-                        cards.append({"id": str(el["entry"]["id"]), "count": int(el["entry"].get("count") or 0)})
-        if cards:
-            docs[docid] = {"cards": cards}
-    return {"item": {"itemId": (d.get("item") or {}).get("itemId"), "name": (d.get("item") or {}).get("name"),
+    it = d.get("item") or {}
+    doc = it.get("document") or {}
+    widgets = {wid: {"tabDataMap": {tab: {"content": c} for tab, c in tabs.items()}}
+               for wid, w in (doc.get("widgetCommonMap") or {}).items()
+               if (tabs := {tab: v.get("content") for tab, v in (w.get("tabDataMap") or {}).items()
+                            if isinstance(v, dict) and v.get("content")})}
+    docs = {docid: {"cards": cards}
+            for docid, dd in (doc.get("documentMap") or {}).items()
+            if (cards := [{"id": str(el["entry"]["id"]), "count": int(el["entry"].get("count") or 0)}
+                          for b in (dd.get("blockMap") or {}).values() if isinstance(b.get("text"), dict)
+                          for el in b["text"].get("inlineElements") or []
+                          if el.get("kind") == "entry" and (el.get("entry") or {}).get("showType") == "card-big"])}
+    return {"item": {"itemId": it.get("itemId"), "name": it.get("name"),
                      "document": {"chapterGroup": [{"title": g.get("title"), "widgets": [
                          {"id": w.get("id"), "title": w.get("title")} for w in g.get("widgets") or []]}
                          for g in doc.get("chapterGroup") or []],
@@ -1015,46 +846,42 @@ def essence_terms(skills: list, pools: dict, names: dict) -> list[dict] | None:
     return out if len(out) == 3 else None
 
 
-def _essence(src: RulesSource, weapon: str, out: dict) -> None:
-    weapons = src.get_maaend(ESSENCE_WEAPONS, trim_essence_weapons)
-    out["dataVersion"] = src.get_maaend(ESSENCE_MATCHER, trim_essence_matcher).get("data_version", "")
-    hits = [(code, w) for code, w in weapons.items() if w.get("name") == weapon]
-    if len(hits) != 1:
-        out["reason"] = (f"MaaEnd 的基质数据（数据版本 {out['dataVersion'] or '未知'}）里"
-                         + (f"还没有{weapon}" if not hits else f"有 {len(hits)} 把叫{weapon}的武器，不猜是哪把"))
-        return
-    code, w = hits[0]
-    out["code"] = code
-    terms = essence_terms(w.get("skills") or [], src.get_maaend(ESSENCE_POOLS, trim_essence_pools),
-                          src.get_maaend(ESSENCE_NAMES, trim_essence_names))
-    if terms is None:
-        out["reason"] = f"MaaEnd 的基质数据里{weapon}的词条 {w.get('skills')} 对不上它的词条表"
-        return
-    s2, s3 = (int(t["id"].split("_")[1]) for t in terms[1:])
-    points = [{"name": e["name"].split("·")[-1], "full": e["name"]}
-              for e in src.get_maaend(ESSENCE_LOCATIONS, trim_essence_locations)
-              if s2 in e["slot2_ids"] and s3 in e["slot3_ids"]]
-    in_target = any(code in cases for cases in src.get_maaend(ESSENCE_TARGET, trim_essence_target).values())
-    t1, t2, t3 = (t["name"] for t in terms)
-    # The two option texts MaaEnd shows for a point's pre-engraving: 「选择 3 项基础属性」 and
-    # 「选择 1 项该地区可用的附加属性或技能属性」 (option.AutoEssenceLocationSlot1 / Secondary).
-    # Target mode (plan_action.go TargetPlanAction): only ticked weapons with no matching essence
-    # in the bag count; the plan that covers the most of them wins (plan.go SelectBestPlan), and
-    # with none left the task ends - so ticking only this weapon is what makes it farm for it.
-    out.update(terms=terms, points=points, inMaaEndTarget=in_target,
-               engrave=f"预刻写：基础属性选 3 项（含{t1}），附加 / 技能属性固定{t2}或{t3}" if points else "",
-               maaend=(f"MaaEnd「基质刷取」切到「目标选择」、只勾{weapon}：它自己挑地方、自己预刻写，背包里有了对得上的基质就停"
-                       if in_target else f"MaaEnd「目标选择」里还没有{weapon}，只能照上面的地方手动刷"),
-               reason="" if points else f"没有一处能量淤积点同时出{t2}和{t3}")
-
-
 def essence_advice(src: RulesSource, weapon: str) -> dict:
     """`standards[].weapon.essence` (the docstring's section). Never raises: whatever is
     missing leaves `terms` / `points` null and says why in `reason`."""
     out = {"weapon": weapon, "code": "", "terms": None, "points": None, "engrave": "", "inMaaEndTarget": False,
            "maaend": "", "dataVersion": "", "source": "", "reason": ""}
     try:
-        _essence(src, weapon, out)
+        weapons = src.get_maaend(ESSENCE_WEAPONS, trim_essence_weapons)
+        out["dataVersion"] = src.get_maaend(ESSENCE_MATCHER, trim_essence_matcher).get("data_version", "")
+        hits = [(code, w) for code, w in weapons.items() if w.get("name") == weapon]
+        if len(hits) != 1:
+            out["reason"] = (f"MaaEnd 的基质数据（数据版本 {out['dataVersion'] or '未知'}）里"
+                             + (f"还没有{weapon}" if not hits else f"有 {len(hits)} 把叫{weapon}的武器，不猜是哪把"))
+        else:
+            code, w = hits[0]
+            out["code"] = code
+            terms = essence_terms(w.get("skills") or [], src.get_maaend(ESSENCE_POOLS, trim_essence_pools),
+                                  src.get_maaend(ESSENCE_NAMES, trim_essence_names))
+            if terms is None:
+                out["reason"] = f"MaaEnd 的基质数据里{weapon}的词条 {w.get('skills')} 对不上它的词条表"
+            else:
+                s2, s3 = (int(t["id"].split("_")[1]) for t in terms[1:])
+                points = [{"name": e["name"].split("·")[-1], "full": e["name"]}
+                          for e in src.get_maaend(ESSENCE_LOCATIONS, trim_essence_locations)
+                          if s2 in e["slot2_ids"] and s3 in e["slot3_ids"]]
+                in_target = any(code in cases for cases in src.get_maaend(ESSENCE_TARGET, trim_essence_target).values())
+                t1, t2, t3 = (t["name"] for t in terms)
+                # The two option texts MaaEnd shows for a point's pre-engraving: 「选择 3 项基础属性」 and
+                # 「选择 1 项该地区可用的附加属性或技能属性」 (option.AutoEssenceLocationSlot1 / Secondary).
+                # Target mode (plan_action.go TargetPlanAction): only ticked weapons with no matching essence
+                # in the bag count; the plan that covers the most of them wins (plan.go SelectBestPlan), and
+                # with none left the task ends - so ticking only this weapon is what makes it farm for it.
+                out.update(terms=terms, points=points, inMaaEndTarget=in_target,
+                           engrave=f"预刻写：基础属性选 3 项（含{t1}），附加 / 技能属性固定{t2}或{t3}" if points else "",
+                           maaend=(f"MaaEnd「基质刷取」切到「目标选择」、只勾{weapon}：它自己挑地方、自己预刻写，背包里有了对得上的基质就停"
+                                   if in_target else f"MaaEnd「目标选择」里还没有{weapon}，只能照上面的地方手动刷"),
+                           reason="" if points else f"没有一处能量淤积点同时出{t2}和{t3}")
     except Exception as e:  # noqa: BLE001 - advice is optional; the need table must still ship
         log.debug("需求表：读取 %s 的 MaaEnd 基质数据失败（%s: %s）", weapon, type(e).__name__, e)
         log.warning("需求表：读取 %s 的终末地基质数据失败", weapon, exc_info=True)
@@ -1069,94 +896,38 @@ def essence_advice(src: RulesSource, weapon: str) -> dict:
 
 def material_table(mat: dict) -> dict[str, dict]:
     """id -> {name, rarity, icon, exp, kind} for all 40 materials, names stripped."""
-    out = {}
-    for kind in ("charExpMaterials", "weaponExpMaterials", "materials"):
-        for mid, m in mat[kind].items():
-            out[mid] = {"name": str(m.get("name", "")).strip(),
-                        "rarity": int(m["rarity"]["value"]) if m.get("rarity") else None,
-                        "icon": m.get("icon", ""), "exp": int(m.get("exp") or 0), "kind": kind}
-    return out
-
-
-def self_select_box(raw: dict, mat: dict[str, dict]) -> dict | None:
-    """games[].box: the first SELFSELECT item (the calculator takes the first too) and
-    the RARE materials it opens into; None when material-list names neither."""
-    sel = [s["id"] for s in raw.get("materialSpecials") or [] if str(s.get("type", "")).startswith("SELFSELECT")]
-    picks = next((p["ids"] for p in raw.get("priorities") or [] if p.get("type") == "RARE"), [])
-    if not sel or not picks or sel[0] not in mat:
-        return None
-    name = mat[sel[0]]["name"]
-    return {"id": sel[0], "name": name, "per": BOX_PER, "picks": list(picks),
-            "pickNames": [mat[i]["name"] for i in picks if i in mat],
-            "note": f"箱 N = {name}补进来的数：一箱换任选一种高阶素材 {BOX_PER} 个，只补不够一人份的，人份最低的先补",
-            "source": BOX_SOURCE, "rule": BOX_RULE}
+    return {mid: {"name": str(m.get("name", "")).strip(),
+                  "rarity": int(m["rarity"]["value"]) if m.get("rarity") else None,
+                  "icon": m.get("icon", ""), "exp": int(m.get("exp") or 0), "kind": kind}
+            for kind in ("charExpMaterials", "weaponExpMaterials", "materials") for mid, m in mat[kind].items()}
 
 
 def char_need(rule: dict) -> tuple[Counter, int]:
     """Materials and gold for every breakthrough plus every skill level up to 12."""
     c = rule["chars"][0]
-    need, gold = Counter(), 0
-    for b in c["breakthroughs"]:
-        gold += int(b["gold"])
-        for m in b["materials"]:
+    steps = list(c["breakthroughs"]) + [
+        lv for s in c["skills"] for lv in s["levels"] if int(lv["targetLevel"]) <= MAX_SKILL_LEVEL]
+    need = Counter()
+    for st in steps:
+        for m in st["materials"]:
             need[m["resourceId"]] += int(m["count"])
-    for s in c["skills"]:
-        for lv in s["levels"]:
-            if int(lv["targetLevel"]) <= MAX_SKILL_LEVEL:
-                gold += int(lv["gold"])
-                for m in lv["materials"]:
-                    need[m["resourceId"]] += int(m["count"])
-    return need, gold
+    return need, sum(int(st["gold"]) for st in steps)
 
 
 def weapon_need(rule: dict) -> tuple[Counter, int]:
-    w = rule["weapons"][0]
-    need, gold = Counter(), 0
-    for b in w["breakthroughs"]:
-        gold += int(b["gold"])
+    steps = rule["weapons"][0]["breakthroughs"]
+    need = Counter()
+    for b in steps:
         for m in b["materials"]:
             need[m["resourceId"]] += int(m["count"])
-    return need, gold
-
-
-def char_uses(rule: dict) -> dict[str, Counter]:
-    """material id -> {use: count} for the same breakthroughs and skills `char_need` sums."""
-    c = rule["chars"][0]
-    out: dict[str, Counter] = {}
-    for b in c["breakthroughs"]:
-        if not b["materials"]:
-            continue
-        if not str(b.get("nodeId", "")).startswith("charBreak"):
-            raise RuntimeError(f"breakthrough node {b.get('nodeId')!r} carries materials; no use name is known for it")
-        for m in b["materials"]:
-            out.setdefault(m["resourceId"], Counter())[USE_ELITE] += int(m["count"])
-    for s in c["skills"]:
-        for lv in s["levels"]:
-            t = int(lv["targetLevel"])
-            if t <= MAX_SKILL_LEVEL:
-                for m in lv["materials"]:
-                    out.setdefault(m["resourceId"], Counter())[USE_SKILL_UP if t <= SKILL_UP_MAX else USE_SKILL_MASTER] += int(m["count"])
-    return out
-
-
-def weapon_uses(wneed: Counter) -> dict[str, Counter]:
-    """Every weapon material (rules or the 武器信息 cards) is a breakthrough material."""
-    return {mid: Counter({USE_WEAPON_BREAK: n}) for mid, n in wneed.items()}
+    return need, sum(int(b["gold"]) for b in steps)
 
 
 def trim_wiki_origin(d: dict) -> dict:
     """A wiki entry cut down to its 物品来源 chapter: one string per block, in order."""
-    doc = (d.get("item") or {}).get("document") or {}
-    dm, wc = doc.get("documentMap") or {}, doc.get("widgetCommonMap") or {}
-
-    def text(o) -> str:
-        if isinstance(o, dict):
-            return (o["text"] if isinstance(o.get("text"), str) else "") + "".join(
-                text(v) for k, v in o.items() if not (k == "text" and isinstance(v, str)))
-        if isinstance(o, list):
-            return "".join(text(v) for v in o)
-        return ""
-    lines = []
+    it = d.get("item") or {}
+    doc = it.get("document") or {}
+    dm, wc, lines = doc.get("documentMap") or {}, doc.get("widgetCommonMap") or {}, []
     for ch in doc.get("chapterGroup") or []:
         if ch.get("title") != ORIGIN_CHAPTER:
             continue
@@ -1165,47 +936,18 @@ def trim_wiki_origin(d: dict) -> dict:
                 c = dm.get((tab or {}).get("content")) or {}
                 bm = c.get("blockMap") or {}
                 for bid in c.get("blockIds") or list(bm):
-                    t = text(bm.get(bid)).strip()
-                    if t:
+                    parts, stack = [], [bm.get(bid)]
+                    while stack:
+                        o = stack.pop()
+                        if isinstance(o, dict):
+                            if isinstance(o.get("text"), str):
+                                parts.append(o["text"])
+                            stack.extend(reversed([v for k, v in o.items() if not (k == "text" and isinstance(v, str))]))
+                        elif isinstance(o, list):
+                            stack.extend(reversed(o))
+                    if (t := "".join(parts).strip()):
                         lines.append(t)
-    return {"itemId": (d.get("item") or {}).get("itemId"), "name": (d.get("item") or {}).get("name"), "lines": lines}
-
-
-def material_origin(src: RulesSource, name: str, wiki_ids: dict[str, str]) -> dict | None:
-    """The material's 物品来源 lines sorted into 采集 / 理智关卡 / 其它; None when the wiki has
-    no entry or the entry has no 物品来源 lines (the caller lists those, nothing is guessed)."""
-    wid = wiki_ids.get(name)
-    if not wid:
-        return None
-    lines = src.get(f"wiki-origin-{wid}", "/web/v1/wiki/item/info", f"id={wid}", trim_wiki_origin)["lines"]
-    if not lines:
-        return None
-    by = {"采集": [l for l in lines if "采集" in l]}
-    by["理智关卡"] = [l for l in lines if "协议空间" in l and l not in by["采集"]]
-    by["其它"] = [l for l in lines if l not in by["采集"] and l not in by["理智关卡"]]
-    kind = ORIGIN_GATHER if by["采集"] else ORIGIN_STAGE if by["理智关卡"] else ORIGIN_OTHER
-    return {"kind": kind, **by, "wikiItemId": wid}
-
-
-def folded_origin(parts: list[dict]) -> dict | None:
-    """An exp row's origin: the union of the origins of the cards folded into it, each
-    line once, in the order of `parts`; kind by material_origin's rule (first present).
-    None when none of the cards has an origin."""
-    got = [r for r in parts if r.get("origin")]
-    if not got:
-        return None
-    by = {k: list(dict.fromkeys(l for r in got for l in r["origin"][k])) for k in ("采集", "理智关卡", "其它")}
-    kind = ORIGIN_GATHER if by["采集"] else ORIGIN_STAGE if by["理智关卡"] else ORIGIN_OTHER
-    return {"kind": kind, **by, "wikiItemId": None,
-            "from": [r["name"] for r in got], "wikiItemIds": [r["origin"]["wikiItemId"] for r in got]}
-
-
-def folded_cards(rows: list[dict], sid: str) -> tuple[list[dict], str, str]:
-    """The exp cards folded into `sid`, highest rarity first; the icon an exp row borrows
-    (the first of them that has one) and the note's words naming it ("" when none has)."""
-    parts = sorted((r for r in rows if r.get("sumInto") == sid), key=lambda r: (-(r["rarity"] or 0), r["name"]))
-    top = next((r for r in parts if r["icon"]), None)
-    return parts, top["icon"] if top else "", f"；图标借{top['name']}" if top else ""
+    return {"itemId": it.get("itemId"), "name": it.get("name"), "lines": lines}
 
 
 def level_totals(rows: list[dict]) -> tuple[int, int]:
@@ -1223,14 +965,14 @@ def wiki_entries(src: RulesSource, subtype: str, rarity: str) -> list[dict]:
     """Every catalog entry of `subtype` (干员 / 武器) at `rarity`, with its wiki
     attributes: name, wikiItemId, onlineDate, obtain, kind (类型), dotType."""
     cat = src.get("wiki-catalog", "/web/v1/wiki/item/catalog", "typeMainId=1&onlyOnline=true", trim_catalog)
-    items = [it for it in _catalog_items(cat, subtype)
+    sub = next((s for s in cat["catalog"][0]["typeSub"] if s["name"] == subtype), {})
+    wtags = sub.get("weaponTags") or {}
+    items = [it for it in sub.get("items") or []
              if any(x.get("subTypeId") == "10000" and x.get("value") == RARITY_TAG[rarity]
                     for x in it["brief"].get("subTypeList", []))]
-    wtags = _weapon_tags(cat, subtype)
     rows = []
     for it in items:
-        info = src.get(f"wiki-item-{it['itemId']}", "/web/v1/wiki/item/info", f"id={it['itemId']}", trim_wiki_item)
-        item = info.get("item") or {}
+        item = (src.get(f"wiki-item-{it['itemId']}", "/web/v1/wiki/item/info", f"id={it['itemId']}", trim_wiki_item).get("item") or {})
         attrs = item.get("attrs") or wiki_attrs(item)
         rows.append({"name": it["name"], "wikiItemId": str(it["itemId"]),
                      "onlineDate": parse_online_date(attrs.get("上线时间", "")), "onlineText": attrs.get("上线时间", ""),
@@ -1245,13 +987,6 @@ def wiki_item_names(src: RulesSource) -> dict[str, str]:
     """Every catalog entry's id -> name (the material cards point at 物品 ids)."""
     cat = src.get("wiki-catalog", "/web/v1/wiki/item/catalog", "typeMainId=1&onlyOnline=true", trim_catalog)
     return {str(it["itemId"]): it["name"] for sub in cat["catalog"][0]["typeSub"] for it in sub["items"]}
-
-
-def wiki_material_ids(src: RulesSource) -> dict[str, str]:
-    """name -> wiki item id for the 物品 and 贵重品库 listings (where every calculator material has its entry)."""
-    cat = src.get("wiki-catalog", "/web/v1/wiki/item/catalog", "typeMainId=1&onlyOnline=true", trim_catalog)
-    return {it["name"]: str(it["itemId"]) for sub in cat["catalog"][0]["typeSub"] if sub["name"] in ("物品", "贵重品库")
-            for it in sub["items"]}
 
 
 def newest(entries: list[dict]) -> tuple[dict, list[dict]]:
@@ -1275,19 +1010,15 @@ def material_cards(doc: dict, chapter: str, widgets: tuple[str, ...], names: dic
     """{material name: count} summed over the `entry` cards of the documents behind
     the named widgets of the named chapter; empty when the entry has no such cards."""
     d = (doc.get("item") or {}).get("document") or {}
-    wcm = d.get("widgetCommonMap") or {}
-    dm = d.get("documentMap") or {}
-    out: Counter = Counter()
+    wcm, dm, out = d.get("widgetCommonMap") or {}, d.get("documentMap") or {}, Counter()
     for grp in d.get("chapterGroup") or []:
         if grp.get("title") != chapter:
             continue
         for w in grp.get("widgets") or []:
-            if w.get("title") not in widgets:
-                continue
-            for tab in ((wcm.get(w["id"]) or {}).get("tabDataMap") or {}).values():
-                docid = tab.get("content") if isinstance(tab, dict) else None
-                for card in (dm.get(docid) or {}).get("cards") or []:
-                    out[names.get(card["id"], f"?{card['id']}")] += int(card["count"])
+            if w.get("title") in widgets:
+                for tab in ((wcm.get(w["id"]) or {}).get("tabDataMap") or {}).values():
+                    for card in (dm.get(tab.get("content") if isinstance(tab, dict) else None) or {}).get("cards") or []:
+                        out[names.get(card["id"], f"?{card['id']}")] += int(card["count"])
     return out
 
 
@@ -1321,39 +1052,19 @@ def foresight_names(entry: dict, maaend: dict[str, str], mat: dict[str, dict]) -
         for key, codes in st.items():
             if key.endswith("Ids"):
                 for code in codes:
-                    m = mat.get(hashlib.md5(str(code).encode("utf-8")).hexdigest())
-                    if m and m.get("name"):
+                    if (m := mat.get(hashlib.md5(str(code).encode("utf-8")).hexdigest())) and m.get("name"):
                         out[code] = m["name"]
     return out
-
-
-def foresight_need(entry: dict, item_names: dict[str, str]) -> tuple[Counter, int]:
-    """{material name: count} and gold from the preview table's highest stage."""
-    stages = entry["stageMaterials"]
-    st = stages[str(max(int(k) for k in stages))]
-    need, gold = Counter(), 0
-    for key in FORESIGHT_LISTS:
-        for iid, cnt in zip(st.get(key + "Ids", []), st.get(key + "Cnt", []), strict=True):
-            nm = item_names.get(iid)
-            if not nm:
-                raise RuntimeError(f"preview-table item id without a name: {iid}")
-            need[nm] += int(cnt)
-    for key in ("skGold", "upGold"):
-        for iid, cnt in zip(st.get(key + "Ids", []), st.get(key + "Cnt", []), strict=True):
-            if item_names.get(iid) == "折金票":
-                gold += int(cnt)
-    return need, gold
 
 
 def by_name_to_ids(counts: Counter, mat: dict[str, dict]) -> Counter:
     ids = {m["name"]: mid for mid, m in mat.items()}
     out: Counter = Counter()
     for nm, c in counts.items():
-        if nm == "折金票":
-            continue
-        if nm not in ids:
-            raise RuntimeError(f"material named in the source but not in material-list: {nm}")
-        out[ids[nm]] += c
+        if nm != "折金票":
+            if nm not in ids:
+                raise RuntimeError(f"material named in the source but not in material-list: {nm}")
+            out[ids[nm]] += c
     return out
 
 
@@ -1365,17 +1076,15 @@ def _is_released(entry: dict, today: str) -> bool:
     `dotType == "label_type_preview"` while holding back calculator / material-card
     data (#197, 2026-11-25 小刻)."""
     d = entry.get("onlineDate") or ""
-    if not d or d > today:
-        return False
-    return entry.get("dotType") != "label_type_preview"
+    return bool(d) and d <= today and entry.get("dotType") != "label_type_preview"
 
 
 def pick_standards(ranked: list[dict], today: str, rarity: str, char_name: str = "") -> list[tuple[str, str, str, str]]:
     """(who, role, label, chosenBy) of each standard, in order (the docstring's Standards
     section): the newest released entry, then the announced one with the nearest date."""
-    star = STAR[rarity]
     if char_name:
         return [(char_name, "named", "指定干员", "--char")]
+    star = STAR[rarity]
     released = [e for e in ranked if _is_released(e, today)]
     upcoming = [e for e in ranked if not _is_released(e, today)]
     picks = []
@@ -1386,27 +1095,16 @@ def pick_standards(ranked: list[dict], today: str, rarity: str, char_name: str =
     return picks
 
 
-def _fallback_current(src: RulesSource, ctx: dict, ops: list[dict], released: list[dict],
-                      role: str, label: str, chosen_by: str, weapon_name: str,
-                      first_who: str, first_exc: Exception) -> tuple[dict, str]:
-    """Walk older released operators when the newest one has no data yet (unpublished=True)."""
-    errs = [f"{first_who}：{type(first_exc).__name__}: {first_exc}"]
-    for cand in released[1:]:
-        fb = cand["name"]
-        try:
-            return build_standard(src, ctx, ops, fb, role, label, chosen_by, weapon_name), "；".join(errs)
-        except Exception as exc:
-            if not getattr(exc, "unpublished", False):
-                raise
-            errs.append(f"{fb}：{type(exc).__name__}: {exc}")
-    raise first_exc
-
-
 def build(src: RulesSource, pulled_at: str, today: str, char_name: str = "", weapon_name: str = "",
           rarity: str = "6") -> dict:
     raw_mat = src.get("material-list", "/web/v1/game/endfield/calculate/material-list")
     mat = material_table(raw_mat)
-    box = self_select_box(raw_mat, mat)
+    sel = [s["id"] for s in raw_mat.get("materialSpecials") or [] if str(s.get("type", "")).startswith("SELFSELECT")]
+    box_picks = next((p["ids"] for p in raw_mat.get("priorities") or [] if p.get("type") == "RARE"), [])
+    box = ({"id": sel[0], "name": mat[sel[0]]["name"], "per": BOX_PER, "picks": list(box_picks),
+            "pickNames": [mat[i]["name"] for i in box_picks if i in mat],
+            "note": f"箱 N = {mat[sel[0]]['name']}补进来的数：一箱换任选一种高阶素材 {BOX_PER} 个，只补不够一人份的，人份最低的先补",
+            "source": BOX_SOURCE, "rule": BOX_RULE} if sel and box_picks and sel[0] in mat else None)
     listed = src.get("search-chars", "/web/v1/game/endfield/search-chars", "", trim_search_chars)["chars"]
     weapons_listed = src.get("search-weapons", "/web/v1/game/endfield/search-weapons", "", trim_search_weapons)["weapons"]
     ctx = {"mat": mat, "calc_ids": {c["name"]: c["id"] for c in listed},
@@ -1428,9 +1126,18 @@ def build(src: RulesSource, pulled_at: str, today: str, char_name: str = "", wea
         except Exception as exc:  # the next one is optional; current falls back only when unpublished
             if i == 0:
                 if not char_name and role == "current" and getattr(exc, "unpublished", False) and len(released) >= 2:
-                    std, next_error = _fallback_current(src, ctx, ops, released, role, label, chosen_by,
-                                                        weapon_name, who, exc)
-                    standards.append(std)
+                    errs = [f"{who}：{type(exc).__name__}: {exc}"]
+                    for cand in released[1:]:
+                        try:
+                            standards.append(build_standard(src, ctx, ops, cand["name"], role, label, chosen_by, weapon_name))
+                            next_error = "；".join(errs)
+                            break
+                        except Exception as fb_exc:
+                            if not getattr(fb_exc, "unpublished", False):
+                                raise
+                            errs.append(f"{cand['name']}：{type(fb_exc).__name__}: {fb_exc}")
+                    else:
+                        raise
                     continue
                 raise
             if not next_error:
@@ -1464,71 +1171,76 @@ def build_standard(src: RulesSource, ctx: dict, ops: list[dict], who: str, role:
                    weapon_name: str = "") -> dict:
     """One entry of `standards[]`: her (and her signature weapon's) numbers, rows and essence advice."""
     mat, calc_ids, weapon_types = ctx["mat"], ctx["calc_ids"], ctx["weapon_types"]
-    weapons_listed, wid_of, wnames = ctx["weapons_listed"], ctx["wid_of"], ctx["wnames"]
-    today, rarity = ctx["today"], ctx["rarity"]
+    weapons_listed, wid_of, wnames, today, rarity = ctx["weapons_listed"], ctx["wid_of"], ctx["wnames"], ctx["today"], ctx["rarity"]
     op = next((e for e in ops if e["name"] == who), None) or {"name": who, "wikiItemId": "", "onlineDate": "", "obtain": "", "dotType": ""}
     status = "已实装" if _is_released(op, today) else "未实装"
     # The calculator's weaponType once she is listed, else her wiki entry's weapon tag.
     wtype = weapon_types.get(who, "") or op.get("weaponType", "")
-    weapon: dict | None
     if weapon_name:
         weapon, weapon_reason = {"name": weapon_name, "wikiItemId": "", "onlineDate": "", "obtain": "", "kind": ""}, "--weapon"
     else:
         weapon = signature_weapon(wiki_entries(src, "武器", rarity), op, wtype)
-        if weapon:
-            weapon_reason = f"百科：与 {who} 同日（{op['onlineDate']}）上线、同为{wtype}、主要获取方式「{SIGNATURE_OBTAIN}」的唯一一把"
-        elif not wtype:
-            weapon_reason = f"计算器还没收录 {who}，拿不到她的武器类型；百科词条也不写类型，专武等她收录后再定"
-        else:
-            weapon_reason = f"百科里没有与 {who} 同日上线、同为{wtype}、「{SIGNATURE_OBTAIN}」的六星武器"
+        weapon_reason = (f"百科：与 {who} 同日（{op['onlineDate']}）上线、同为{wtype}、主要获取方式「{SIGNATURE_OBTAIN}」的唯一一把" if weapon
+                         else f"计算器还没收录 {who}，拿不到她的武器类型；百科词条也不写类型，专武等她收录后再定" if not wtype
+                         else f"百科里没有与 {who} 同日上线、同为{wtype}、「{SIGNATURE_OBTAIN}」的六星武器")
 
     # 2. her numbers: calculator -> wiki cards -> client preview table
-    sources = {}
-    cuses: dict[str, Counter] | None = None
-    need_by_id: Counter
-    op_gold: int
-    need_note = {}
-    lv = None
+    sources, cuses, need_note, lv = {}, None, {}, None
     if who in calc_ids:
         rule = src.get(f"rules-char-{calc_ids[who]}", "/web/v1/game/endfield/calculate/rules", f"charIds={calc_ids[who]}", trim_rules)
         need_by_id, op_gold = char_need(rule)
-        cuses = char_uses(rule)
-        lv = rule
-        sources["need"] = SRC_CALC
+        cuses = {}
+        c0 = rule["chars"][0]
+        for b in c0["breakthroughs"]:
+            if b["materials"]:
+                if not str(b.get("nodeId", "")).startswith("charBreak"):
+                    raise RuntimeError(f"breakthrough node {b.get('nodeId')!r} carries materials; no use name is known for it")
+                for m in b["materials"]:
+                    cuses.setdefault(m["resourceId"], Counter())[USE_ELITE] += int(m["count"])
+        for s in c0["skills"]:
+            for lv_row in s["levels"]:
+                if (t := int(lv_row["targetLevel"])) <= MAX_SKILL_LEVEL:
+                    uk = USE_SKILL_UP if t <= SKILL_UP_MAX else USE_SKILL_MASTER
+                    for m in lv_row["materials"]:
+                        cuses.setdefault(m["resourceId"], Counter())[uk] += int(m["count"])
+        lv, sources["need"] = rule, SRC_CALC
     else:
-        cards = Counter()
-        if op.get("wikiItemId"):
-            doc = src.get(f"wiki-doc-{op['wikiItemId']}", "/web/v1/wiki/item/info", f"id={op['wikiItemId']}", trim_wiki_doc)
-            cards = material_cards(doc, OP_CHAPTER, OP_WIDGETS, wnames)
+        cards = (material_cards(src.get(f"wiki-doc-{op['wikiItemId']}", "/web/v1/wiki/item/info",
+                                        f"id={op['wikiItemId']}", trim_wiki_doc), OP_CHAPTER, OP_WIDGETS, wnames)
+                 if op.get("wikiItemId") else Counter())
         if cards:
-            need_by_id, op_gold = by_name_to_ids(cards, mat), cards.get("折金票", 0)
-            sources["need"] = SRC_WIKI
+            need_by_id, op_gold, sources["need"] = by_name_to_ids(cards, mat), cards.get("折金票", 0), SRC_WIKI
         else:
             fs = src.get_url("client-foresight", FORESIGHT_URL, trim_foresight)
             names = src.get_url("client-item-names", ITEM_NAMES_URL, trim_item_names)
             entry = foresight_entry(fs, rarity, set(calc_ids.values()), wtype, who)
-            by_name, op_gold = foresight_need(entry, foresight_names(entry, names, mat))
+            inames = foresight_names(entry, names, mat)
+            st = entry["stageMaterials"][str(max(int(k) for k in entry["stageMaterials"]))]
+            by_name, op_gold = Counter(), 0
+            for key in FORESIGHT_LISTS:
+                for iid, cnt in zip(st.get(key + "Ids", []), st.get(key + "Cnt", []), strict=True):
+                    if not (nm := inames.get(iid)):
+                        raise RuntimeError(f"preview-table item id without a name: {iid}")
+                    by_name[nm] += int(cnt)
+            for key in ("skGold", "upGold"):
+                for iid, cnt in zip(st.get(key + "Ids", []), st.get(key + "Cnt", []), strict=True):
+                    if inames.get(iid) == "折金票":
+                        op_gold += int(cnt)
             need_by_id = by_name_to_ids(by_name, mat)
-            sources["need"] = SRC_FORESIGHT
-            sources["foresightCharId"] = entry.get("charId", "")
+            sources.update(need=SRC_FORESIGHT, foresightCharId=entry.get("charId", ""))
             need_note = {nm: "预览表的数含天赋树" for nm in FORESIGHT_WITH_TALENTS}
 
     # 3. the weapon's numbers: calculator -> wiki cards -> 待定
-    wneed: Counter = Counter()
-    w_gold = 0
-    weapon_status = "待定"
+    wneed, w_gold, weapon_status = Counter(), 0, "待定"
     if weapon and weapon["name"] in wid_of:
         wrule = src.get(f"rules-weapon-{wid_of[weapon['name']]}", "/web/v1/game/endfield/calculate/rules",
                         f"weaponIds={wid_of[weapon['name']]}", trim_rules)
         wneed, w_gold = weapon_need(wrule)
-        lv = lv or wrule
-        sources["weapon"], weapon_status = SRC_CALC, "已收录"
+        lv, sources["weapon"], weapon_status = lv or wrule, SRC_CALC, "已收录"
     elif weapon and weapon.get("wikiItemId"):
         doc = src.get(f"wiki-doc-{weapon['wikiItemId']}", "/web/v1/wiki/item/info", f"id={weapon['wikiItemId']}", trim_wiki_doc)
-        cards = material_cards(doc, WP_CHAPTER, WP_WIDGETS, wnames)
-        if cards:
-            wneed, w_gold = by_name_to_ids(cards, mat), cards.get("折金票", 0)
-            sources["weapon"], weapon_status = SRC_WIKI, "百科卡片"
+        if (cards := material_cards(doc, WP_CHAPTER, WP_WIDGETS, wnames)):
+            wneed, w_gold, sources["weapon"], weapon_status = by_name_to_ids(cards, mat), cards.get("折金票", 0), SRC_WIKI, "百科卡片"
     if weapon_status == "待定":
         sources["weapon"] = "待定：" + (f"{weapon['name']} 既不在计算器里也没有百科材料卡片" if weapon else weapon_reason)
     if lv is None:
@@ -1542,46 +1254,48 @@ def build_standard(src: RulesSource, ctx: dict, ops: list[dict], who: str, role:
     char_gold, char_exp = level_totals(lv["charLevelRules"])
     weap_gold, weap_exp = level_totals(lv["weaponLevelRules"])
     gold_total = op_gold + char_gold + w_gold + weap_gold
-    who_group, weapon_group = OWNER_CHAR, OWNER_WEAPON
-    wuses = weapon_uses(wneed)
-    wiki_ids = wiki_material_ids(src)
-    origin_missing = []
-
-    def by_use(mid: str) -> tuple[list[dict], str | None]:
-        """`uses` and the use-section of one material; group None when the operator's
-        numbers did not come from the calculator (no per-step split to read)."""
-        if cuses is None and need_by_id.get(mid):
-            return [], None
-        u = cuses.get(mid, Counter()) + wuses.get(mid, Counter()) if cuses is not None else wuses.get(mid, Counter())
-        uses = [{"use": k, "need": u[k]} for k in USE_ORDER if u.get(k)]
-        return uses, (uses[0]["use"] if len(uses) == 1 else USE_SHARED if uses else None)
+    wuses = {mid: Counter({USE_WEAPON_BREAK: n}) for mid, n in wneed.items()}
+    cat = src.get("wiki-catalog", "/web/v1/wiki/item/catalog", "typeMainId=1&onlyOnline=true", trim_catalog)
+    wiki_ids = {it["name"]: str(it["itemId"]) for sub in cat["catalog"][0]["typeSub"]
+                if sub["name"] in ("物品", "贵重品库") for it in sub["items"]}
+    origin_missing, rows = [], []
 
     # 4. rows: every material, with this build's need (0 when the build does not use it)
-    rows = []
     for mid, m in mat.items():
         nm = m["name"]
-        row = {"id": mid, "name": nm, "rarity": m["rarity"], "icon": m["icon"], "need": 0, "group": None,
-               "section": section_of(nm, m["kind"]),
-               "stage": STAGE.get(nm) or (GATHER if nm in GATHERED else None), "note": need_note.get(nm)}
-        c, w = need_by_id.get(mid, 0), wneed.get(mid, 0)
-        row["origin"] = material_origin(src, nm, wiki_ids)
-        if row["origin"] is None:
+        # exp cards: folded into 干员经验 / 武器经验
+        sec = (("高阶素材" if nm in HIGH_TIER else "采集" if nm in GATHERED else "经验与货币" if nm == "折金票" else "通用")
+               if m["kind"] == "materials" else None)
+        origin = None
+        if (wid := wiki_ids.get(nm)) and (olines := src.get(f"wiki-origin-{wid}", "/web/v1/wiki/item/info", f"id={wid}", trim_wiki_origin)["lines"]):
+            by = {"采集": [l for l in olines if "采集" in l]}
+            by["理智关卡"] = [l for l in olines if "协议空间" in l and l not in by["采集"]]
+            by["其它"] = [l for l in olines if l not in by["采集"] and l not in by["理智关卡"]]
+            origin = {"kind": ORIGIN_GATHER if by["采集"] else ORIGIN_STAGE if by["理智关卡"] else ORIGIN_OTHER, **by, "wikiItemId": wid}
+        else:
             origin_missing.append(nm)
-        row["owner"] = "干员 + 专武" if c and w else "干员" if c else "专武" if w else None
-        uses, use_group = by_use(mid)
-        row["uses"] = uses
+        c, w = need_by_id.get(mid, 0), wneed.get(mid, 0)
+        if cuses is None and c:
+            uses, use_group = [], None
+        else:
+            u = cuses.get(mid, Counter()) + wuses.get(mid, Counter()) if cuses is not None else wuses.get(mid, Counter())
+            uses = [{"use": k, "need": u[k]} for k in USE_ORDER if u.get(k)]
+            use_group = uses[0]["use"] if len(uses) == 1 else USE_SHARED if uses else None
+        row = {"id": mid, "name": nm, "rarity": m["rarity"], "icon": m["icon"], "need": 0, "group": None,
+               "section": sec, "stage": STAGE.get(nm) or (GATHER if nm in GATHERED else None),
+               "note": need_note.get(nm), "origin": origin,
+               "owner": "干员 + 专武" if c and w else "干员" if c else "专武" if w else None, "uses": uses}
         if m["kind"] != "materials":
-            row.update(need=None, exp=m["exp"], sumInto=EXP_CHAR if m["kind"] == "charExpMaterials" else EXP_WEAPON,
-                       stage="干员经验" if m["kind"] == "charExpMaterials" else "武器经验")
+            is_ce = m["kind"] == "charExpMaterials"
+            row.update(need=None, exp=m["exp"], sumInto=EXP_CHAR if is_ce else EXP_WEAPON,
+                       stage="干员经验" if is_ce else "武器经验")
         elif nm == "折金票":
             row.update(need=gold_total, group=USE_SHARED, owner="干员 + 专武",
-                       note=("；".join(x for x in (row["note"], f"干员 {op_gold + char_gold:,} + 专武 {w_gold + weap_gold:,}") if x)))
+                       note="；".join(x for x in (row["note"], f"干员 {op_gold + char_gold:,} + 专武 {w_gold + weap_gold:,}") if x))
         elif c and w:
             row.update(need=c + w, group=use_group or USE_SHARED, note=f"干员 {c} + 专武 {w}")
-        elif c:
-            row.update(need=c, group=use_group or who_group)
-        elif w:
-            row.update(need=w, group=use_group or weapon_group)
+        elif c or w:
+            row.update(need=c or w, group=use_group or (OWNER_CHAR if c else OWNER_WEAPON))
         elif nm == "高阶培养自选箱Ⅰ":
             row.update(need=None, note=f"一箱换任选一种高阶素材 {BOX_PER} 个；页面拿它补不够一人份的高阶素材（games[].box）")
         else:
@@ -1589,19 +1303,26 @@ def build_standard(src: RulesSource, ctx: dict, ops: list[dict], who: str, role:
         rows.append(row)
     # The two exp rows have no wiki entry of their own: origin is the union of the folded
     # cards' origins, the icon is the highest-rarity card's (the note names it).
-    cparts, cicon, cnote = folded_cards(rows, EXP_CHAR)
-    wparts, wicon, wnote = folded_cards(rows, EXP_WEAPON)
-    rows.append({"id": EXP_CHAR, "name": "干员经验", "rarity": None, "icon": cicon, "need": char_exp,
-                 "group": USE_CHAR_LV if cuses is not None else who_group, "owner": "干员",
-                 "uses": [{"use": USE_CHAR_LV, "need": char_exp}], "origin": folded_origin(cparts),
-                 "section": "经验与货币", "stage": "干员经验", "virtual": True, "note": "五种作战记录 / 认知载体按经验值折算" + cnote})
-    rows.append({"id": EXP_WEAPON, "name": "武器经验", "rarity": None, "icon": wicon, "need": weap_exp,
-                 "group": USE_WEAPON_LV if cuses is not None else weapon_group, "owner": "专武",
-                 "uses": [{"use": USE_WEAPON_LV, "need": weap_exp}], "origin": folded_origin(wparts),
-                 "section": "经验与货币", "stage": "武器经验", "virtual": True, "note": "武器检查套组 / 装置 / 单元按经验值折算" + wnote})
+    for sid, rname, exp_val, use_k, fb_g, owner, note_base in (
+        (EXP_CHAR, "干员经验", char_exp, USE_CHAR_LV, OWNER_CHAR, "干员", "五种作战记录 / 认知载体按经验值折算"),
+        (EXP_WEAPON, "武器经验", weap_exp, USE_WEAPON_LV, OWNER_WEAPON, "专武", "武器检查套组 / 装置 / 单元按经验值折算"),
+    ):
+        parts = sorted((r for r in rows if r.get("sumInto") == sid), key=lambda r: (-(r["rarity"] or 0), r["name"]))
+        top = next((r for r in parts if r["icon"]), None)
+        if (got := [r for r in parts if r.get("origin")]):
+            by = {k: list(dict.fromkeys(l for r in got for l in r["origin"][k])) for k in ("采集", "理智关卡", "其它")}
+            forig = {"kind": ORIGIN_GATHER if by["采集"] else ORIGIN_STAGE if by["理智关卡"] else ORIGIN_OTHER,
+                     **by, "wikiItemId": None, "from": [r["name"] for r in got],
+                     "wikiItemIds": [r["origin"]["wikiItemId"] for r in got]}
+        else:
+            forig = None
+        rows.append({"id": sid, "name": rname, "rarity": None, "icon": top["icon"] if top else "", "need": exp_val,
+                     "group": use_k if cuses is not None else fb_g, "owner": owner,
+                     "uses": [{"use": use_k, "need": exp_val}], "origin": forig, "section": "经验与货币",
+                     "stage": rname, "virtual": True, "note": note_base + (f"；图标借{top['name']}" if top else "")})
     # Rows in section order (the page takes sections in first-seen order): the use
     # sections, then any per-owner fallback groups, then rows with no group.
-    order = {g: i for i, g in enumerate(USE_ORDER[:-1] + (who_group, weapon_group, USE_SHARED))}
+    order = {g: i for i, g in enumerate(USE_ORDER[:-1] + (OWNER_CHAR, OWNER_WEAPON, USE_SHARED))}
     rows.sort(key=lambda r: (order.get(r["group"], len(order)), 2 if r["need"] is None else 1 if r["need"] == 0 else 0,
                              -(r["need"] or 0), r["name"]))
     groups = list(dict.fromkeys(r["group"] for r in rows if r["group"]))
@@ -1610,15 +1331,12 @@ def build_standard(src: RulesSource, ctx: dict, ops: list[dict], who: str, role:
     wlabel = f"专武 {weapon['name']}" if weapon else "专武待定"
     caliber = f"{label} {who}{online}：1→90 全突破、四技能 12、{wlabel} 1→90；不含天赋"
     footnote = (f"人份 = 库存 ÷ {who}满练所需（1→90 全突破、四技能 12、{wlabel} 1→90，不含天赋"
-                + (f"；{op['onlineDate']} 上线的{label}" if op.get("onlineDate") and role != "named" else "") + "）")
-    if sources["need"] == SRC_FORESIGHT:
-        footnote += "（上线前按客户端预览表，棱柱和折金票含天赋树）"
+                + (f"；{op['onlineDate']} 上线的{label}" if op.get("onlineDate") and role != "named" else "") + "）"
+                + ("（上线前按客户端预览表，棱柱和折金票含天赋树）" if sources["need"] == SRC_FORESIGHT else ""))
     weapon_out = ({"id": wid_of.get(weapon["name"], ""), "name": weapon["name"], "releasedAt": weapon.get("onlineDate", ""),
                    "kind": weapon.get("kind", ""), "obtain": weapon.get("obtain", ""), "wikiItemId": weapon.get("wikiItemId", ""),
-                   "status": weapon_status, "reason": weapon_reason} if weapon else
+                   "status": weapon_status, "reason": weapon_reason, "essence": essence_advice(src, weapon["name"])} if weapon else
                   {"id": "", "name": "", "status": "待定", "reason": weapon_reason})
-    if weapon:
-        weapon_out["essence"] = essence_advice(src, weapon["name"])
     return {
         "charId": calc_ids.get(who, ""), "name": who, "rarity": int(rarity), "releasedAt": op.get("onlineDate", ""),
         "status": status, "wikiItemId": op.get("wikiItemId", ""), "obtain": op.get("obtain", ""), "dotType": op.get("dotType", ""),
@@ -1634,13 +1352,11 @@ def make(src: RulesSource, *, today: str = "", char_name: str = "", weapon_name:
     """One table from `src`: live, its `built` and server date are now; offline, the
     saved directory's pulled-at.txt gives both (so a rebuild from fixtures says when
     they were pulled), and saving fixtures writes it."""
-    stamp = datetime.now(SERVER_TZ).strftime(BUILT_FORMAT)
-    now_today = datetime.now(SERVER_TZ).strftime("%Y-%m-%d")
-    if src.offline is not None:
-        meta = src.offline / "pulled-at.txt"
-        if meta.exists():
-            stamp, _, saved_today = meta.read_text(encoding="utf-8").strip().partition("\t")
-            now_today = saved_today or now_today
+    now = datetime.now(SERVER_TZ)
+    stamp, now_today = now.strftime(BUILT_FORMAT), now.strftime("%Y-%m-%d")
+    if src.offline is not None and (meta := src.offline / "pulled-at.txt").exists():
+        stamp, _, saved_today = meta.read_text(encoding="utf-8").strip().partition("\t")
+        now_today = saved_today or now_today
     today = today or now_today
     if src.offline is None and src.save is not None:
         src.save.mkdir(parents=True, exist_ok=True)
@@ -1651,16 +1367,16 @@ def make(src: RulesSource, *, today: str = "", char_name: str = "", weapon_name:
 def summary(table: dict) -> str:
     """One line on what a table holds (the wrapper prints it, the relay logs it)."""
     g = table["games"][0]
-
-    def one(st: dict) -> str:
-        ess = st["weapon"].get("essence") or {}
-        essence = ("，基质 " + "/".join(t["name"] for t in ess["terms"]) + f" 在 {len(ess['points'] or [])} 处"
-                   if ess.get("terms") else f"，基质建议缺：{ess['reason']}" if ess else "")
-        return (f"{st['name']}（{st['releasedAt'] or '?'} 上线，{st['status']}）+ {st['weapon']['name'] or '专武待定'}"
-                f"（{st['weapon']['status']}），用量来自 {st['sources']['need']}{essence}")
-    nxt = "；下一位 " + one(g["standards"][1]) if len(g["standards"]) > 1 else ""
+    parts = [
+        f"{st['name']}（{st['releasedAt'] or '?'} 上线，{st['status']}）+ {st['weapon']['name'] or '专武待定'}"
+        f"（{st['weapon']['status']}），用量来自 {st['sources']['need']}"
+        + ("，基质 " + "/".join(t["name"] for t in ess["terms"]) + f" 在 {len(ess['points'] or [])} 处"
+           if (ess := st["weapon"].get("essence") or {}).get("terms") else f"，基质建议缺：{ess['reason']}" if ess else "")
+        for st in g["standards"][:2]
+    ]
+    nxt = f"；下一位 {parts[1]}" if len(parts) > 1 else ""
     err = f"；下一位没建成：{g['coverage']['nextError']}" if (g.get("coverage") or {}).get("nextError") else ""
-    return f"{one(g['standards'][0])}{nxt}{err}，{len(g['rows'])} rows，built {table['built']}"
+    return f"{parts[0]}{nxt}{err}，{len(g['rows'])} rows，built {table['built']}"
 
 
 log = logging.getLogger("ark.needtable")
@@ -1708,55 +1424,45 @@ def due(state_dir, today: str, now: "datetime | None" = None) -> bool:
         return True
 
 
-def _mark(state_dir, mark: dict) -> None:
-    try:
-        atomic_write_text(state_dir / MARK, json.dumps(mark, ensure_ascii=False))
-    except OSError:
-        log.info("需求表的当天记号写不进去；这台机器今天照样最多建 %d 次", BUILDS_A_DAY, exc_info=True)
-
-
 def _settle(cfg, today: str, at: datetime, ok: bool, what: str, *, skip=False, exc=None) -> None:
     """Record how today's build ended and route it (the module docstring's list)."""
     prev = _read_mark(cfg.state_dir)
     same = prev.get("day") == today
     tries = (_num(prev, "tries") if same else 0) + (0 if skip else 1)
     # Server days before today that ended without a table, since the last one with it.
-    missed = _num(prev, "missed_days")
-    if not same and prev.get("day") and not prev.get("ok") and not prev.get("skip") and _num(prev, "tries"):
-        missed += 1
+    missed = _num(prev, "missed_days") + (1 if (not same and prev.get("day") and not prev.get("ok") and not prev.get("skip") and _num(prev, "tries")) else 0)
     # Failed builds since the last table, and since the last group message about them.
-    in_row = _num(prev, "fails_in_row")
-    unpushed = _num(prev, "unpushed_fails")
+    in_row, unpushed = _num(prev, "fails_in_row"), _num(prev, "unpushed_fails")
     failed_today = prev.get("what", "") if same and not prev.get("ok") and not prev.get("skip") else ""
     last_ok = f"{prev['last_ok_day']} 那天" if prev.get("last_ok_day") else "上次"
     mark = {"day": today, "ok": ok, "skip": skip, "tries": tries, "last_at": at.isoformat(timespec="seconds"),
             "what": what, "missed_days": missed, "fails_in_row": in_row,
-            "unpushed_fails": unpushed,
-            "last_ok_day": prev.get("last_ok_day", "")}
+            "unpushed_fails": unpushed, "last_ok_day": prev.get("last_ok_day", "")}
     if skip:
         log.info("%s，需求表不重建", what)
     elif ok:
         log.info("需求表已重算并放上 COS：%s", what)
         if missed or failed_today:
-            before = [f"之前连着 {missed} 天没算成，App 库存页那几天用的是{last_ok}的表"] if missed else []
-            if failed_today:
-                before.append(f"今天第 1 次没算成（{failed_today}），过了半小时重试成了")
+            before = ([f"之前连着 {missed} 天没算成，App 库存页那几天用的是{last_ok}的表"] if missed else []) + (
+                [f"今天第 1 次没算成（{failed_today}），过了半小时重试成了"] if failed_today else [])
             # 重试/次日恢复成功属于事后闭环与瞬态重试成功：记 info（不进日报、不刷群）；
             # 连败达到上限时下方仍打 warning 直推企微群。
             log.info("终末地「最新六星满练要多少」表今天重算成了；%s", "；".join(before))
         mark.update(missed_days=0, fails_in_row=0, unpushed_fails=0, last_ok_day=today)
     else:
-        later = "过半小时再试一次" if tries < BUILDS_A_DAY else "明天再试"
         in_row += 1
         techlog.add_red(today, "需求表没重算成", [f"终末地需求表今天第 {tries} 次没重算成：{what}"],
                         state_dir=cfg.state_dir, now=at)
         # D210：首次失败即打 WARNING 直推群告警，绝不压低到第 2 次才报（早班机器可能当天就关机）。
         log.warning("终末地「最新六星满练要多少」表今天第 %d 次没重算成（连败 %d 次，这次：%s）。App 库存页还用%s的表，%s",
-                    tries, in_row, what, last_ok, later)
+                    tries, in_row, what, last_ok, "过半小时再试一次" if tries < BUILDS_A_DAY else "明天再试")
         if exc is not None:
             log.debug("需求表构建失败堆栈", exc_info=exc)
         mark.update(fails_in_row=in_row, unpushed_fails=0)
-    _mark(cfg.state_dir, mark)
+    try:
+        atomic_write_text(cfg.state_dir / MARK, json.dumps(mark, ensure_ascii=False))
+    except OSError:
+        log.info("需求表的当天记号写不进去；这台机器今天照样最多建 %d 次", BUILDS_A_DAY, exc_info=True)
 
 
 def next_moment(state_dir, now: datetime) -> "tuple[datetime, str] | None":
@@ -1767,10 +1473,7 @@ def next_moment(state_dir, now: datetime) -> "tuple[datetime, str] | None":
     moment has passed (the tick that comes first starts it)."""
     today = now.strftime("%Y-%m-%d")
     with _lock:
-        t = _running.get("thread")
-        running_day = _running.get("day")
-        running_count = _num(_running, "count")
-        ended = _running.get("ended")
+        t, running_day, running_count, ended = _running.get("thread"), _running.get("day"), _num(_running, "count"), _running.get("ended")
     if t is not None and t.is_alive():
         return (now + SECOND_TRY_AFTER, "看终末地需求表重算完没有")
     if running_day == today and running_count >= BUILDS_A_DAY:
@@ -1793,12 +1496,8 @@ def _live_table(cfg) -> dict:
     _self_build = _sys.modules[__name__]
     # 传入 maaend_dir 并在实例上挂载 state_dir：基质与译名直读游戏机本机 MaaEnd，
     # 预览表优先读本地缓存（零海外请求），同时兼容仅接收 maaend_dir 的测试桩构造函数。
-    src = _self_build.RulesSource(
-        None, None, getattr(cfg, "skland_token", "") or "",
-        maaend_dir=getattr(cfg, "maaend_dir", None),
-    )
-    sd = getattr(cfg, "state_dir", None)
-    if sd and hasattr(src, "state_dir"):
+    src = _self_build.RulesSource(None, None, getattr(cfg, "skland_token", "") or "", maaend_dir=getattr(cfg, "maaend_dir", None))
+    if (sd := getattr(cfg, "state_dir", None)) and hasattr(src, "state_dir"):
         src.state_dir = Path(sd)
     return _self_build.make(src)
 
@@ -1807,8 +1506,7 @@ def refresh(cfg, now: "datetime | None" = None, *, make=None, cos=None, put=cos_
     """Build today's table and put it on COS. True when it is there. Never raises.
     `make` / `cos` / `put` are the tests' doors (no network)."""
     _self_build = _sys.modules[__name__]
-    at = now or datetime.now(SERVER_TZ)
-    today = at.strftime("%Y-%m-%d")
+    today = (now or datetime.now(SERVER_TZ)).strftime("%Y-%m-%d")
     ended = (lambda: now or datetime.now(SERVER_TZ))   # noqa: E731 - when the attempt ended
     topic = (getattr(cfg, "phone_topic", "") or "").strip()
     cos = cos if cos is not None else state_cos(cfg)
@@ -1827,8 +1525,7 @@ def refresh(cfg, now: "datetime | None" = None, *, make=None, cos=None, put=cos_
     except Exception as exc:  # noqa: BLE001 - whatever broke, today's table is not there; _settle logs the traceback
         _settle(cfg, today, ended(), False, str(exc) or type(exc).__name__, exc=exc)
         return False
-    why = put(cos, need_key(topic), data, Mailbox.COS_TIMEOUT)
-    if why:
+    if (why := put(cos, need_key(topic), data, Mailbox.COS_TIMEOUT)):
         _settle(cfg, today, ended(), False, f"算好了，但放不上腾讯云（{why}）")
         return False
     _settle(cfg, today, ended(), True, summary)
@@ -1839,9 +1536,8 @@ def _run(cfg, now) -> None:
     try:
         refresh(cfg, now)
     finally:
-        ended = now or datetime.now(SERVER_TZ)
         with _lock:
-            _running["ended"] = ended
+            _running["ended"] = now or datetime.now(SERVER_TZ)
 
 
 def step(cfg, now: "datetime | None" = None, *, start=None) -> bool:
@@ -1858,8 +1554,7 @@ def step(cfg, now: "datetime | None" = None, *, start=None) -> bool:
             return False
         if _running.get("day") != today:
             _running.update(day=today, count=0, ended=None)
-        ended = _running.get("ended")
-        if _running["count"] >= BUILDS_A_DAY or (ended is not None and at - ended < SECOND_TRY_AFTER):
+        if _running["count"] >= BUILDS_A_DAY or (_running.get("ended") is not None and at - _running["ended"] < SECOND_TRY_AFTER):
             return False
         _running["count"] += 1
         _running["ended"] = None
