@@ -475,11 +475,23 @@ def _part_essence_followup_lifecycle():
     eng2.cfg.automas_dir = am2
     rep_wait = report._report_wait(eng2, t_base + timedelta(minutes=3), [])
     check("report holds while followup dispatched", bool(rep_wait), True)
-    fsm = shutdown.ShutdownFSM(eng2, t_base + timedelta(minutes=3))
-    v10 = fsm._gate10_activity_or_essence()
-    check("ShutdownFSM Gate 10 catches essence followup", v10 is not None, True)
+    eng2.cfg.shutdown_after_run = True
+    eng2.cfg.shutdown_min_uptime = 0
+    eng2.cfg.report_before_shutdown = False
+    eng2._shutdown_issued = False
+    eng2._started_at = t_base - timedelta(hours=1)
+    eng2._recent_entries = lambda _n: []
+    eng2._boot_time = lambda _n: t_base - timedelta(hours=1)
+    eng2._scripts_running = lambda: False
+    eng2._pending = {}
+    import unittest.mock as _um
+    with _um.patch.object(shutdown, "_not_shift", return_value=None), \
+         _um.patch.object(shutdown, "_boot_imminent", return_value=""), \
+         _um.patch.object(shutdown, "_shift_unfixed", return_value=[]):
+        v10 = shutdown.decide(eng2, t_base + timedelta(minutes=3))
+    check("ShutdownFSM Gate 10 catches essence followup", v10.go, False)
     check("Gate 10 verdict code is essence-filler, no shutdown_forfeit written",
-          (v10.code, fsm.eng.state.store.get("marks", "shutdown_forfeit")),
+          (v10.code, eng2.state.store.get("marks", "shutdown_forfeit")),
           ("essence-filler", None))
 
     # Landing record even with manual_stop closes followup and restores master!
