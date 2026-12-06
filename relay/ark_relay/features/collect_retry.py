@@ -102,11 +102,17 @@ def failed_labels_from_locale(zh_cn: dict) -> dict[str, str]:
     `<span ...>路线15：红矛叶采集失败</span>`; the log line is the same text
     without the tags. The route id is the key's middle segment.
     """
+    return _ids_by_text(zh_cn, "failed")
+
+
+def _ids_by_text(zh_cn: dict, field: str) -> dict[str, str]:
+    """{the text of `option.<id>.<field>` or `task.AutoCollect.route.<id>.<field>`, tags
+    stripped: route id} (failed_labels_from_locale, route_ids_by_label)."""
     out: dict[str, str] = {}
     for key, val in zh_cn.items():
-        m = re.fullmatch(r"option\.(AutoCollect(?:Common)?Route\d+)\.failed", key)
+        m = re.fullmatch(r"option\.(AutoCollect(?:Common)?Route\d+)\." + field, key)
         # v2.36: task.AutoCollect.route.ValleyIVChrysodendra1.failed = 「纯晶多齿叶采集失败」
-        n = re.fullmatch(r"task\.AutoCollect\.route\.([A-Za-z]+\d+)\.failed", key)
+        n = re.fullmatch(r"task\.AutoCollect\.route\.([A-Za-z]+\d+)\." + field, key)
         if (m or n) and isinstance(val, str):
             out[_TAG.sub("", val).strip()] = m.group(1) if m else f"AutoCollect{n.group(1)}"
     return out
@@ -122,13 +128,7 @@ def route_ids_by_label(zh_cn: dict) -> dict[str, str]:
     """{route label as the history log prints it: route id} from `option.<id>.label` or `task.AutoCollect.route.<id>.label`.
 
     By label, never by number: AutoCollectRoute1 and AutoCollectCommonRoute1 are both 线路1."""
-    out: dict[str, str] = {}
-    for key, val in zh_cn.items():
-        m = re.fullmatch(r"option\.(AutoCollect(?:Common)?Route\d+)\.label", key)
-        n = re.fullmatch(r"task\.AutoCollect\.route\.([A-Za-z]+\d+)\.label", key)
-        if (m or n) and isinstance(val, str):
-            out[_TAG.sub("", val).strip()] = m.group(1) if m else f"AutoCollect{n.group(1)}"
-    return out
+    return _ids_by_text(zh_cn, "label")
 
 
 def blocked_route_ids(automas_log: str, shot_names: list[str], zh_cn: dict,
@@ -291,25 +291,25 @@ def judge(maafw_log: str, routes: list[str], since: str) -> dict[str, bool | Non
     """{route: True passed / False failed / None no verdict} from MaaFW node events after `since`
     (YYYY-MM-DD HH:MM:SS, _after)."""
     verdict: dict[str, bool | None] = {r: None for r in routes}
-    for line in maafw_log.splitlines():
-        if not _after(line, since):
-            continue
-        m = _NODE.search(line) or _NODE_FAILED.search(line)
-        if not m or m.group(1) not in verdict:
-            continue
-        verdict[m.group(1)] = m.re is _NODE and m.group(2) == "End"
+    for m, _line in _route_nodes(maafw_log, since):
+        if m.group(1) in verdict:
+            verdict[m.group(1)] = m.re is _NODE and m.group(2) == "End"
     return verdict
+
+
+def _route_nodes(maafw_log: str, since: str):
+    """(match, line) of each route End/Failed node (_NODE, _NODE_FAILED) after `since` (_after)."""
+    for line in maafw_log.splitlines():
+        if _after(line, since) and (m := _NODE.search(line) or _NODE_FAILED.search(line)):
+            yield m, line
 
 
 def node_lines(maafw_log: str, routes: list[str], since: str) -> dict[str, str]:
     """{route: the maafw.log line `judge` took its verdict from} - the evidence the
     machine check of the retry (#32) quotes. Routes with no such line are left out."""
     out: dict[str, str] = {}
-    for line in maafw_log.splitlines():
-        if not _after(line, since):
-            continue
-        m = _NODE.search(line) or _NODE_FAILED.search(line)
-        if m and m.group(1) in routes:
+    for m, line in _route_nodes(maafw_log, since):
+        if m.group(1) in routes:
             out[m.group(1)] = line.strip()[:300]
     return out
 
@@ -486,17 +486,7 @@ def _latest_logged_override(debug: Path) -> list[dict] | None:
         log.debug("自动采集补跑：扫描 MXU 日志目录 %s 失败", debug, exc_info=True)
         log.info("自动采集补跑：扫描 MXU 日志目录失败", exc_info=True)
         return None
-    dated: list[tuple[float, Path]] = []
-    for p in candidates:
-        try:
-            dated.append((p.stat().st_mtime, p))
-        except FileNotFoundError:
-            continue
-        except OSError:
-            log.debug("自动采集补跑：读取 MXU 日志时间失败（%s）", p, exc_info=True)
-            log.info("自动采集补跑：读取 MXU 日志时间失败", exc_info=True)
-            continue
-    dated.sort()
+    dated = _dated(candidates, "自动采集补跑：读取 MXU 日志时间失败（%s）", "自动采集补跑：读取 MXU 日志时间失败")
     for _, p in reversed(dated):
         try:
             text = p.read_text(encoding="utf-8", errors="replace")
@@ -509,6 +499,22 @@ def _latest_logged_override(debug: Path) -> list[dict] | None:
         if parts := logged_override(text):
             return parts
     return None
+
+
+def _dated(paths, debug_msg: str, info_msg: str) -> list[tuple[float, Path]]:
+    """(mtime, file) of `paths`, oldest first. A file that is gone is left out; one whose
+    time cannot be read is too, said at DEBUG (`debug_msg`, one %s for the file) and INFO."""
+    dated: list[tuple[float, Path]] = []
+    for p in paths:
+        try:
+            dated.append((p.stat().st_mtime, p))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            log.debug(debug_msg, p, exc_info=True)
+            log.info(info_msg, exc_info=True)
+            continue
+    return sorted(dated)
 
 
 def run_retry(maaend_dir: Path, routes: list[str], weekday: str, *, spawn, timeout: int = 1200,
@@ -641,20 +647,12 @@ def _bring_up_and_run_inner(maaend_dir: Path, debug: Path, routes: list[str], ov
                 note = _not_restored(note, closed, evidence)
             return {r: None for r in routes}, note
     from ark_relay.features import collector_maaend  # noqa: PLC0415
-    start = lambda over: api(f"/maa/instances/{inst}/tasks/start", {  # noqa: E731 - one start, both rounds
-        "tasks": [{"entry": ENTRY, "pipeline_override": json.dumps(over, ensure_ascii=False)}],
-        "agent_configs": AGENTS,
-        "cwd": str(maaend_dir), "tcp_compat_mode": False, "pi_envs": None,
-        "reset_state": True, "controller_info": None}, timeout=120)
 
     def _run(over: dict) -> bool:
-        start(over)
+        _start_task(inst, ENTRY, over, maaend_dir, 120)    # one start, both rounds
         finished = _wait(lambda: not _state().get("is_running"), timeout, step=15)
         if not finished:
-            try:
-                api(f"/maa/instances/{inst}/tasks/stop", {})
-            except (urllib.error.URLError, OSError):
-                log.info("自动采集补跑：任务超时后请求 MXU 停止失败", exc_info=True)
+            _stop_task(inst, "自动采集补跑：任务超时后请求 MXU 停止失败")
         return finished
     since = time.strftime(STAMP_FMT)
     done = _run(override)
@@ -707,18 +705,9 @@ def _maafw_text(debug: Path) -> str:
         stem = p.name[:-3] if p.suffix == ".gz" else p.name
         if stem not in by_stem or p.suffix != ".gz":
             by_stem[stem] = p
-    cands = []
-    for p in by_stem.values():
-        try:
-            cands.append((p.stat().st_mtime, p))
-        except FileNotFoundError:
-            continue
-        except OSError:
-            log.debug("自动采集补跑：读取 maafw 日志时间失败（%s）", p, exc_info=True)
-            log.info("自动采集补跑：读取 MaaEnd 日志时间失败", exc_info=True)
-            continue
+    cands = _dated(by_stem.values(), "自动采集补跑：读取 maafw 日志时间失败（%s）", "自动采集补跑：读取 MaaEnd 日志时间失败")
     text = ""
-    for _, p in sorted(cands)[-2:]:
+    for _, p in cands[-2:]:
         try:
             if p.suffix == ".gz":
                 with gzip.open(p, "rt", encoding="utf-8", errors="replace") as fh:
@@ -755,20 +744,31 @@ def _close_game(inst: str, override: dict, state, maaend_dir: Path) -> str:
     try:
         # Same body as the gathering's start; MaaEnd's agents again, since CloseGameAction
         # lives in go-service.
-        api(f"/maa/instances/{inst}/tasks/start", {
-            "tasks": [{"entry": "CloseGamePC", "pipeline_override": json.dumps(override, ensure_ascii=False)}],
-            "agent_configs": AGENTS,
-            "cwd": str(maaend_dir), "tcp_compat_mode": False, "pi_envs": None,
-            "reset_state": True, "controller_info": None}, timeout=CLOSE_TIMEOUT_S)
+        _start_task(inst, "CloseGamePC", override, maaend_dir, CLOSE_TIMEOUT_S)
     except (urllib.error.URLError, OSError, ValueError) as exc:
         return f"MaaEnd 没接下关游戏这一步（{type(exc).__name__}）"
     if not _wait(lambda: not state().get("is_running"), CLOSE_TIMEOUT_S, step=3):
-        try:
-            api(f"/maa/instances/{inst}/tasks/stop", {})
-        except (urllib.error.URLError, OSError):
-            log.info("自动采集补跑：关游戏超时后请求停止任务失败", exc_info=True)
+        _stop_task(inst, "自动采集补跑：关游戏超时后请求停止任务失败")
         return f"MaaEnd 关游戏 {CLOSE_TIMEOUT_S} 秒没做完"
     return ""
+
+
+def _start_task(inst: str, entry: str, override: dict, maaend_dir: Path, timeout: int) -> None:
+    """Start MaaEnd's task `entry` on `inst` with `override` and MaaEnd's agents (AGENTS):
+    the gathering's rounds and CloseGamePC send the same body."""
+    api(f"/maa/instances/{inst}/tasks/start", {
+        "tasks": [{"entry": entry, "pipeline_override": json.dumps(override, ensure_ascii=False)}],
+        "agent_configs": AGENTS,
+        "cwd": str(maaend_dir), "tcp_compat_mode": False, "pi_envs": None,
+        "reset_state": True, "controller_info": None}, timeout=timeout)
+
+
+def _stop_task(inst: str, failed_msg: str) -> None:
+    """Ask MXU to stop `inst`'s task after a timeout; a request that fails is said at INFO."""
+    try:
+        api(f"/maa/instances/{inst}/tasks/stop", {})
+    except (urllib.error.URLError, OSError):
+        log.info(failed_msg, exc_info=True)
 
 
 def _closed_verdict(maafw_log: str, since: str) -> str:
@@ -797,10 +797,9 @@ def _not_restored(note: str, why: str, evidence: "dict | None") -> str:
 
 # ------------------------------------------------------------------ glue
 
-_VERDICT = re.compile(r"任务(完成|失败)[:：]\s*\S*自动采集")
-
-
-_GATHER_END_LINE = re.compile(r"任务(?:完成|失败)[:：]\s*\S*自动采集")
+# The gathering task's end line in a history log: its verdict (latest_gathering_run), and the
+# end of the route walked last (walked_routes).
+_VERDICT = re.compile(r"任务(?:完成|失败)[:：]\s*\S*自动采集")
 
 
 def walked_routes(automas_log: str, by_label: dict[str, str], failed_by_text: dict[str, str] | None = None) -> set[str]:
@@ -823,7 +822,7 @@ def walked_routes(automas_log: str, by_label: dict[str, str], failed_by_text: di
         elif m := _FAILED_LINE.match(s):
             if rid := (failed_by_text or {}).get(m.group(1).strip()) or cur:
                 failed.add(rid)
-        elif _GATHER_END_LINE.search(s):
+        elif _VERDICT.search(s):
             if cur:
                 closed.add(cur)
             cur = None
@@ -846,16 +845,7 @@ Known limit: when no run of the day walked a route (every attempt cut before its
     are booked as no verdict (没拿到结果), not as failed.
     """
     out: set[str] = set()
-    for e in ledger_entries:
-        if e.get("script") != "MaaEnd" or not e.get("run_id"):
-            continue
-        p = _history_log(history_dir, e)
-        if p is None:
-            continue
-        try:
-            text = p.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
+    for _e, p, text in _maaend_logs(ledger_entries, history_dir):
         walked = walked_routes(text, by_label, failed_labels_from_locale(zh_cn or {}))
         if walked and maaend_dir:
             walked -= set(_blocked_in(p, maaend_dir, zh_cn or {}))
@@ -866,19 +856,25 @@ Known limit: when no run of the day walked a route (every attempt cut before its
 def latest_gathering_run(ledger_entries: list[dict], history_dir: Path, labels: dict[str, str]) -> tuple[dict | None, list[str]]:
     """Walk the day's MaaEnd records from the last one back to the first whose log reached a gathering verdict.
     """
+    for rec, _p, text in _maaend_logs(ledger_entries, history_dir, newest_first=True):
+        if _VERDICT.search(text):
+            return rec, failed_routes(text, labels)
+    return None, []
+
+
+def _maaend_logs(ledger_entries: list[dict], history_dir, *, newest_first: bool = False):
+    """(entry, history log, its text) of each of the day's MaaEnd records (with a run_id)
+    whose history log is there and can be read, in ledger order or newest first."""
     runs = [e for e in ledger_entries if e.get("script") == "MaaEnd" and e.get("run_id")]
-    for rec in reversed(runs):
-        p = _history_log(history_dir, rec)
+    for e in (reversed(runs) if newest_first else runs):
+        p = _history_log(history_dir, e)
         if p is None:
             continue
         try:
             text = p.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        if not _VERDICT.search(text):
-            continue
-        return rec, failed_routes(text, labels)
-    return None, []
+        yield e, p, text
 
 
 def route_label(rid: str, zh_cn: dict) -> str:

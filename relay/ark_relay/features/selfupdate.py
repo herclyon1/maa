@@ -248,10 +248,6 @@ def _rollback_floor(root: Path) -> int:
         return _ROLLBACK_FLOOR_CORRUPT
 
 
-def _announced_version(root: Path) -> int:
-    return _stored_version(root, "announced")
-
-
 def _take_note(path: Path) -> dict | None:
     """Read a one-shot JSON note. Corrupt or non-dict files are quarantined to `.bad`
     with a WARNING instead of being silently deleted."""
@@ -318,7 +314,7 @@ def pending_announcement(root: Path) -> dict | None:
     """What to tell the user about a code update, or None if nothing new."""
     note = take_announcement(root)
     current = _applied_version(root)
-    announced = _announced_version(root)
+    announced = _stored_version(root, "announced")
     if note is None:
         if not current or current == announced:
             return None

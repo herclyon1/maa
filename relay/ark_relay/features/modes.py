@@ -75,20 +75,24 @@ DEBUG_LEAD_MIN = 10
 CURRENT_CYCLE_MIN = 150
 
 
-def next_boot(now: datetime, min_ahead_min: int = 0) -> datetime:
-    """The next scheduled power-on more than `min_ahead_min` away."""
-    now = now.astimezone(SERVER_TZ)
-    floor = now + timedelta(minutes=min_ahead_min)
-    cands = []
-    for day in (0, 1, 2):
+def _boots(now: datetime, days: tuple[int, ...]):
+    """Every scheduled power-on `days` (offsets, 0 = `now`'s own day) after `now`'s date;
+    an entry that is not "HH:MM" is skipped."""
+    for day in days:
         for hhmm in boot_times():
             try:
                 hh, mm = (int(x) for x in hhmm.split(":"))
             except ValueError:
                 continue
-            cands.append((now + timedelta(days=day)).replace(
-                hour=hh, minute=mm, second=0, microsecond=0))
-    future = sorted(c for c in cands if c > floor)
+            yield (now + timedelta(days=day)).replace(
+                hour=hh, minute=mm, second=0, microsecond=0)
+
+
+def next_boot(now: datetime, min_ahead_min: int = 0) -> datetime:
+    """The next scheduled power-on more than `min_ahead_min` away."""
+    now = now.astimezone(SERVER_TZ)
+    floor = now + timedelta(minutes=min_ahead_min)
+    future = sorted(c for c in _boots(now, (0, 1, 2)) if c > floor)
     # No parseable entry at all -> fall back to tomorrow, which keeps the mode
     # on rather than dropping it. Wrong in the safe direction.
     return future[0] if future else now + timedelta(days=1)
@@ -202,16 +206,7 @@ def in_preboot_blackout(now: datetime) -> bool:
     """Whether `now` is inside the pre-boot release blackout [boot-10m, boot)."""
     cur = now.astimezone(SERVER_TZ)
     hi = cur + timedelta(minutes=DEBUG_LEAD_MIN)
-    for day in (0, 1):
-        for hhmm in boot_times():
-            try:
-                hh, mm = (int(x) for x in hhmm.split(":"))
-            except ValueError:
-                continue
-            boot = (cur + timedelta(days=day)).replace(hour=hh, minute=mm, second=0, microsecond=0)
-            if cur < boot <= hi:
-                return True
-    return False
+    return any(cur < boot <= hi for boot in _boots(cur, (0, 1)))
 
 
 def _valid_alarm_hold(raw) -> tuple[datetime, datetime, datetime, datetime] | None:
@@ -242,21 +237,26 @@ def _mem_hold_key(state_dir: Path) -> str:
         return str(state_dir)
 
 
+def _new_hold(cur: datetime, reason: str, at: datetime, boot_at: str) -> dict:
+    """A fresh alarm_hold record made at `cur` for an event at `at`: it holds until
+    DEBUG_LEAD_MIN before the next scheduled power-on."""
+    boot_dt = next_boot(cur, DEBUG_LEAD_MIN)
+    end_dt = boot_dt - timedelta(minutes=DEBUG_LEAD_MIN)
+    return {
+        "until": end_dt.strftime("%Y-%m-%d %H:%M"),
+        "boot": boot_dt.strftime("%Y-%m-%d %H:%M"),
+        "reason": reason,
+        "created_at": at.isoformat(timespec="seconds"),
+        "at": at.isoformat(timespec="seconds"),
+        "boot_at": boot_at,
+    }
+
+
 def set_memory_alarm_hold(state_dir: Path, reason: str, now: datetime | None = None) -> dict:
     """故障留机写盘失败时挂起内存级 fail-closed 留机保护，阻止后续自动关机。"""
     cur = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
-    boot_dt = next_boot(cur, DEBUG_LEAD_MIN)
-    end_dt = boot_dt - timedelta(minutes=DEBUG_LEAD_MIN)
     clean_reason = str(reason or "").strip()[:200] or "故障留机保存失败"
-    rec = {
-        "until": end_dt.strftime("%Y-%m-%d %H:%M"),
-        "boot": boot_dt.strftime("%Y-%m-%d %H:%M"),
-        "reason": clean_reason,
-        "created_at": cur.isoformat(timespec="seconds"),
-        "at": cur.isoformat(timespec="seconds"),
-        "boot_at": "",
-        "memory_only": True,
-    }
+    rec = {**_new_hold(cur, clean_reason, cur, ""), "memory_only": True}
     with _MEM_ALARM_LOCK:
         _MEM_ALARM_HOLDS[_mem_hold_key(state_dir)] = rec
     return dict(rec)
@@ -365,16 +365,8 @@ def set_alarm_hold(state_dir: Path, reason: str, now: datetime | None = None,
                 updated["reason"] = clean_reason or str(updated.get("reason") or "")
             sec["alarm_hold"] = updated
             return True
-        boot_dt = next_boot(cur, DEBUG_LEAD_MIN)
-        end_dt = boot_dt - timedelta(minutes=DEBUG_LEAD_MIN)
-        sec["alarm_hold"] = {
-            "until": end_dt.strftime("%Y-%m-%d %H:%M"),
-            "boot": boot_dt.strftime("%Y-%m-%d %H:%M"),
-            "reason": clean_reason,
-            "created_at": evt_at.isoformat(timespec="seconds"),
-            "at": evt_at.isoformat(timespec="seconds"),
-            "boot_at": cur_boot.isoformat(timespec="seconds") if cur_boot else "",
-        }
+        sec["alarm_hold"] = _new_hold(cur, clean_reason, evt_at,
+                                      cur_boot.isoformat(timespec="seconds") if cur_boot else "")
         return True
 
     ok = bool(store.atomic("modes", _mutate))
@@ -838,13 +830,7 @@ def _skip_receipt(state_dir: Path, action: str, ok: bool, text: str) -> None:
         # Kept in memory under _RECEIPTS_LOCK, receipts() lists it for the rest of this process.
         now_fb = datetime.now(tz=SERVER_TZ)
         with _RECEIPTS_LOCK:
-            _UNWRITTEN.append((str(Path(state_dir)), {
-                "at": now_fb.strftime("%m-%d %H:%M"),
-                "at_iso": now_fb.strftime("%Y-%m-%d %H:%M:%S"),
-                "action": action,
-                "ok": bool(ok),
-                "text": str(text)[:200],
-            }))
+            _UNWRITTEN.append((str(Path(state_dir)), _receipt_item(now_fb, action, ok, text)))
             del _UNWRITTEN[:-RECEIPTS_KEEP]
 
 
@@ -1080,6 +1066,17 @@ def _read_receipts_file(path: Path) -> list[dict]:
     return data
 
 
+def _receipt_item(now: datetime, action: str, ok: bool, text: str) -> dict:
+    """One receipt as add_receipt stores it (and _skip_receipt keeps one it could not store)."""
+    return {
+        "at": now.strftime("%m-%d %H:%M"),
+        "at_iso": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "action": action,
+        "ok": bool(ok),
+        "text": str(text)[:200],
+    }
+
+
 def add_receipt(state_dir, action: str, ok: bool, text: str, sent: "int | None" = None,
                 queued: bool = False, target: str = "") -> None:
     """写入一条手机指令回执（at/sent 严格保持 %m-%d %H:%M 兼容 ark-remote，增量附加带年份 at_iso/sent_iso；读旧回执失败时 fail-closed）。"""
@@ -1089,14 +1086,7 @@ def add_receipt(state_dir, action: str, ok: bool, text: str, sent: "int | None" 
     with _RECEIPTS_LOCK:
         # 已有回执文件读失败或损坏时直接抛错退出，绝不静默当成 [] 把历史回执覆盖清盘
         items = _read_receipts_file(p)
-        now = datetime.now(tz=SERVER_TZ)
-        item = {
-            "at": now.strftime("%m-%d %H:%M"),
-            "at_iso": now.strftime("%Y-%m-%d %H:%M:%S"),
-            "action": action,
-            "ok": bool(ok),
-            "text": str(text)[:200],
-        }
+        item = _receipt_item(datetime.now(tz=SERVER_TZ), action, ok, text)
         if isinstance(sent, int):
             sent_dt = datetime.fromtimestamp(sent, tz=SERVER_TZ)
             item["sent"] = sent_dt.strftime("%m-%d %H:%M")

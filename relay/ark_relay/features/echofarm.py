@@ -98,10 +98,7 @@ def closing_pending(state_dir) -> dict:
 
 
 def deadline_of(rec: dict) -> datetime | None:
-    try:
-        return datetime.strptime(str(rec.get("until")), "%Y-%m-%d %H:%M").replace(tzinfo=SERVER_TZ)
-    except (TypeError, ValueError):
-        return None
+    return _stamp(rec.get("until"))
 
 
 def _stamp(text) -> datetime | None:
@@ -170,6 +167,24 @@ def _run_schtasks(args: list[str]) -> tuple[subprocess.CompletedProcess | None, 
         return None, "计划任务命令没能运行"
 
 
+def _run_once_task(task: str, bat: str, delete_failed: str) -> "tuple[str, str, bool]":
+    """Recreate the one-time task `task` running `bat` on the interactive desktop and run it.
+    ("", "", False) once started, else (failed step "create" / "run", why, from_cli): from_cli
+    when `why` is the command's own stderr/stdout (non-zero exit), not _run_schtasks' reason."""
+    _, del_err = _run_schtasks(["/delete", "/tn", task, "/f"])
+    if del_err:
+        log.warning(delete_failed, del_err)
+    for step, args in (("create", ["/create", "/tn", task, "/tr", bat, "/sc", "once",
+                                   "/st", "00:00", "/ru", "Administrator", "/it", "/f"]),
+                       ("run", ["/run", "/tn", task])):
+        res, err = _run_schtasks(args)
+        if res is None:
+            return step, err, False
+        if res.returncode != 0:
+            return step, _decode_cli(getattr(res, "stderr", None)) or _decode_cli(getattr(res, "stdout", None)), True
+    return "", "", False
+
+
 def _launch() -> tuple[bool, str]:
     """Start OK-WW's FarmEchoTask on the interactive desktop."""
     root = okww_root()
@@ -187,22 +202,9 @@ def _launch() -> tuple[bool, str]:
         f'@echo off\r\ncd /d "{main.parent}"\r\n'
         f'start "" "{py}" "{main}" -t {OKWW_TASK_INDEX} -e\r\n',
     )
-    _, del_err = _run_schtasks(["/delete", "/tn", TASK_NAME, "/f"])
-    if del_err:
-        log.warning("开刷声骸：删旧计划任务失败（%s），继续重建", del_err)
-    mk, mk_err = _run_schtasks(["/create", "/tn", TASK_NAME, "/tr", BAT, "/sc", "once",
-                                "/st", "00:00", "/ru", "Administrator", "/it", "/f"])
-    if mk is None:
-        return False, f"建计划任务失败：{mk_err}"
-    if mk.returncode != 0:
-        why = _decode_cli(getattr(mk, "stderr", None)) or _decode_cli(getattr(mk, "stdout", None))
-        return False, f"建计划任务失败：{why[:120]}"
-    run, run_err = _run_schtasks(["/run", "/tn", TASK_NAME])
-    if run is None:
-        return False, f"启动计划任务失败：{run_err}"
-    if run.returncode != 0:
-        why = _decode_cli(getattr(run, "stderr", None)) or _decode_cli(getattr(run, "stdout", None))
-        return False, f"启动计划任务失败：{why[:120]}"
+    step, why, from_cli = _run_once_task(TASK_NAME, BAT, "开刷声骸：删旧计划任务失败（%s），继续重建")
+    if step:
+        return False, f"{'建' if step == 'create' else '启动'}计划任务失败：{why[:120] if from_cli else why}"
     return True, ""
 
 
@@ -584,24 +586,12 @@ def _kill_on_desktop(pids=()) -> None:
     except OSError:
         log.warning("收工：写不出 %s，没法从桌面那边关游戏", STOP_BAT)
         return
-    _, del_err = _run_schtasks(["/delete", "/tn", STOP_TASK, "/f"])
-    if del_err:
-        log.warning("收工：删旧的关游戏计划任务失败（%s），继续重建", del_err)
-    mk, mk_err = _run_schtasks(["/create", "/tn", STOP_TASK, "/tr", STOP_BAT, "/sc", "once",
-                                "/st", "00:00", "/ru", "Administrator", "/it", "/f"])
-    if mk is None:
-        log.warning("收工：建不了关游戏的计划任务（%s）", mk_err)
-        return
-    if mk.returncode != 0:
-        why = _decode_cli(getattr(mk, "stderr", None)) or _decode_cli(getattr(mk, "stdout", None))
-        log.warning("收工：建不了关游戏的计划任务%s", f"：{why[:120]}" if why else "")
-        return
-    run, run_err = _run_schtasks(["/run", "/tn", STOP_TASK])
-    if run is None:
-        log.warning("收工：启动关游戏的计划任务失败（%s）", run_err)
-    elif run.returncode != 0:
-        why = _decode_cli(getattr(run, "stderr", None)) or _decode_cli(getattr(run, "stdout", None))
-        log.warning("收工：启动关游戏的计划任务失败%s", f"：{why[:120]}" if why else "")
+    step, why, from_cli = _run_once_task(STOP_TASK, STOP_BAT, "收工：删旧的关游戏计划任务失败（%s），继续重建")
+    if step and not from_cli:
+        log.warning("收工：建不了关游戏的计划任务（%s）" if step == "create" else "收工：启动关游戏的计划任务失败（%s）", why)
+    elif step:
+        log.warning("收工：建不了关游戏的计划任务%s" if step == "create" else "收工：启动关游戏的计划任务失败%s",
+                    f"：{why[:120]}" if why else "")
 
 
 STOP_OKWW_SECONDS = 60
@@ -744,12 +734,9 @@ def start(cfg, boss: int, until_hhmm: str, name: str = "",
     if saved is None:
         return False, "读不到 AUTO-MAS 母本的 FarmEchoTask 配置，拒绝拿工作目录顶包，没有开刷"
     which = "Which Weekly Boss to Teleport" if weekly else "Which Boss Challenge to Teleport"
-    back = _write_cfg(path, {"Teleport to Boss": WEEKLY if weekly else "Boss Challenge",
-                             which: boss,
-                             "Boss Level": FARM_LEVEL,
-                             "Repeat Farm Count": BIG_COUNT})
     wrote = {"Teleport to Boss": WEEKLY if weekly else "Boss Challenge", which: boss,
              "Boss Level": FARM_LEVEL, "Repeat Farm Count": BIG_COUNT}
+    back = _write_cfg(path, wrote)
     if any(back.get(k) != v for k, v in wrote.items()):
         atomic_write_text(path, json.dumps(saved, ensure_ascii=False, indent=1))
         return False, "写进去之后读出来和写的不一样，设置已改回，没有开跑"
@@ -843,27 +830,16 @@ def push_manual_trouble(notifier) -> None:
 _UNREAD = object()
 
 
-def _finish(cfg, why: str, failed: bool = False, judge_progress: bool = False,
-            drops=_UNREAD) -> "tuple[str, bool]":
-    """finish(), and whether its line says something went wrong: `failed` (the farm was
-    stopped by a fault: the caller says so), the game left open, the no-claim marker left,
-    the boss setting not put back, the config not found.
-
-    The line says how many progress lines OK-WW logged since the start.
-    `judge_progress` (the deadline): none, or a count that cannot be read, is a
-    failure too - a night that farmed nothing used to end as a clean 「到点了」.
-    A stop by hand is not judged on it: it may come minutes after the start."""
-    rec = current(cfg.state_dir)
-    if not rec:
-        return "", False
-    laps = progress_since(_started_at(rec))
-    level = level_since(_started_at(rec))
+def _stop_and_restore(cfg, saved, *, fresh_master: bool) -> "tuple[str, object]":
+    """Stop OK-WW and the game, drop the no-claim marker and put `saved` back (read back over
+    RESTORE_KEYS). (note, config put back); note '' when all went clean. `fresh_master`
+    (_finish): the AUTO-MAS master read now wins over `saved` unless it holds BIG_COUNT."""
     note = stop_okww() or ""
     _set_no_claim(False)
-    note += "" if not no_claim_on() else texts.echo_farm_no_claim_left(NO_CLAIM)
+    if no_claim_on():
+        note += texts.echo_farm_no_claim_left(NO_CLAIM)
     path = _cfg_path(getattr(cfg, "okww_dir", None) or os.environ.get("ARK_OKWW_DIR"))
-    saved = rec.get("saved")
-    if path and path.is_file():
+    if fresh_master and path and path.is_file():
         fresh = _truth(cfg, path)
         if isinstance(fresh, dict) and fresh.get("Repeat Farm Count") != BIG_COUNT:
             saved = fresh
@@ -879,6 +855,25 @@ def _finish(cfg, why: str, failed: bool = False, judge_progress: bool = False,
             note += texts.echo_farm_boss_not_back(False)
     else:
         note += "；**找不到配置文件，没能还原**"
+    return note, saved
+
+
+def _finish(cfg, why: str, failed: bool = False, judge_progress: bool = False,
+            drops=_UNREAD) -> "tuple[str, bool]":
+    """finish(), and whether its line says something went wrong: `failed` (the farm was
+    stopped by a fault: the caller says so), the game left open, the no-claim marker left,
+    the boss setting not put back, the config not found.
+
+    The line says how many progress lines OK-WW logged since the start.
+    `judge_progress` (the deadline): none, or a count that cannot be read, is a
+    failure too - a night that farmed nothing used to end as a clean 「到点了」.
+    A stop by hand is not judged on it: it may come minutes after the start."""
+    rec = current(cfg.state_dir)
+    if not rec:
+        return "", False
+    laps = progress_since(_started_at(rec))
+    level = level_since(_started_at(rec))
+    note, saved = _stop_and_restore(cfg, rec.get("saved"), fresh_master=True)
     end = datetime.now(tz=SERVER_TZ)
     st = _store(cfg.state_dir)
     st.pop("queues", "echo_farm")
@@ -928,22 +923,7 @@ def _retry_recover_closing(cfg, rec: dict, now: datetime) -> None:
                 return
         except ValueError:
             pass
-    note = stop_okww() or ""
-    _set_no_claim(False)
-    if no_claim_on():
-        note += texts.echo_farm_no_claim_left(NO_CLAIM)
-    path = _cfg_path(getattr(cfg, "okww_dir", None) or os.environ.get("ARK_OKWW_DIR"))
-    saved = rec.get("saved")
-    if path and path.is_file() and isinstance(saved, dict):
-        try:
-            atomic_write_text(path, json.dumps(saved, ensure_ascii=False, indent=1))
-            back = json.loads(path.read_text(encoding="utf-8"))
-            if any(back.get(k) != saved.get(k) for k in RESTORE_KEYS):
-                note += texts.echo_farm_boss_not_back(True)
-        except OSError:
-            note += texts.echo_farm_boss_not_back(False)
-    else:
-        note += "；**找不到配置文件，没能还原**"
+    note, _saved = _stop_and_restore(cfg, rec.get("saved"), fresh_master=False)
     st = _store(cfg.state_dir)
     if not note:
         st.pop("queues", "echo_farm_closing")

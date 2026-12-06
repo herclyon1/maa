@@ -383,11 +383,10 @@ def start_via_maaend(maaend_dir, p: Probes) -> Result:
     t0 = time.monotonic()
     code, out = p.run(argv, cwd=str(maaend_dir), timeout=PRETASK_TIMEOUT_S)
     took = time.monotonic() - t0
-    if code is None:
-        log.info("终末地：MaaEnd 开游戏的输出：%s", out[-OUTPUT_TAIL:])
-        return Result(TIMED_OUT, f"MaaEnd 开游戏 {PRETASK_TIMEOUT_S // 60} 分钟没结束，已停下")
     if code != 0:
         log.info("终末地：MaaEnd 开游戏的输出：%s", out[-OUTPUT_TAIL:])
+        if code is None:
+            return Result(TIMED_OUT, f"MaaEnd 开游戏 {PRETASK_TIMEOUT_S // 60} 分钟没结束，已停下")
         return Result(PRETASK, f"MaaEnd 开游戏没成功（退出码 {code}），它自己的日志在 MaaEnd 的 debug\\go-service.log")
     log.info("终末地：MaaEnd 开游戏用了 %.0f 秒", took)
     return Result(OK, "MaaEnd 已经经官方启动器把游戏开成 1280×720 的窗口")

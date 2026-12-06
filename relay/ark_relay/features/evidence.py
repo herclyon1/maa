@@ -71,8 +71,6 @@ def slice_log(src: Path, window: "tuple[float, float]", dst: Path, tail_bytes: "
     # A window across New Year: a yearless 01-01 stamp dated in the start's
     # year falls eleven months before the window; date it in the end's year.
     year_end = datetime.fromtimestamp(window[1]).year
-    keep = False
-    n = 0
     dst.parent.mkdir(parents=True, exist_ok=True)
     try:
         if tail_bytes is None:
@@ -81,24 +79,30 @@ def slice_log(src: Path, window: "tuple[float, float]", dst: Path, tail_bytes: "
             from ark_relay.core.statestore import tail_bytes as _tail  # noqa: PLC0415
             # Reaches into <src>.1 when a rotation moved part of the window there (logfile.py).
             lines = iter(_tail(src, tail_bytes)[0].decode("utf-8", errors="replace").splitlines())
-        picked: list[str] = []
-        for line in lines:
-            ts = _line_ts(line, year, more)
-            if ts is not None and ts < window[0] and year_end != year:
-                ts = _line_ts(line, year_end, more)
-            if ts is not None:
-                keep = window[0] <= ts <= window[1]
-            if keep:
-                picked.append(line + "\n")
-                n += 1
+        picked = [line + "\n" for line in _stamped(lines, window, year, year_end, more)]
         atomic_write_text(dst, "".join(picked))
     except OSError:
         dst.unlink(missing_ok=True)
         return None
-    if not n:
+    if not picked:
         dst.unlink(missing_ok=True)
         return None
     return dst
+
+
+def _stamped(lines, window: "tuple[float, float]", year: int, year_end: int, more: bool = False):
+    """The `lines` stamped inside `window`, each continuation line (a traceback) with the
+    stamped line before it. A yearless stamp is dated in `year`, or in `year_end` when that
+    puts it before the window (a window across New Year)."""
+    keep = False
+    for line in lines:
+        ts = _line_ts(line, year, more)
+        if ts is not None and ts < window[0] and year_end != year:
+            ts = _line_ts(line, year_end, more)
+        if ts is not None:
+            keep = window[0] <= ts <= window[1]
+        if keep:
+            yield line
 
 
 def _file_lines(src: Path):
@@ -133,16 +137,10 @@ def context_files(cfg, window: "tuple[float, float]", out_dir: Path, *,
     window. The handler passes the moment it cuts; a hand-run export leaves it
     out.
     """
-    import os  # noqa: PLC0415
     out: list[Path] = []
-    relay_log = os.environ.get("ARK_LOG_FILE", "")
-    if relay_log:
-        rwin = (window[0], max(window[1], relay_until)) if relay_until else window
-        if p := slice_log(Path(relay_log), rwin, out_dir / "relay.log"):
-            out.append(p)
-    automas = getattr(cfg, "automas_dir", None)
-    if automas:
-        if p := slice_log(Path(automas) / "debug" / "app.log", window, out_dir / "automas-app.log"):
+    for kind, src in _sources(cfg):
+        win = (window[0], max(window[1], relay_until)) if kind == "relay" and relay_until else window
+        if p := slice_log(src, win, out_dir / f"{kind}.log"):
             out.append(p)
     return out
 
@@ -875,14 +873,9 @@ class WeComFiles:
         return _wecom_post(url, data, ctype, timeout)
 
     def _upload_piece(self, name: str, data: bytes, timeout: int) -> str:
-        boundary = "----ark" + uuid.uuid4().hex
-        body = b"".join([
-            f"--{boundary}\r\n".encode(),
-            f'Content-Disposition: form-data; name="media"; filename="{name}"\r\n'.encode(),
-            b"Content-Type: application/octet-stream\r\n\r\n", data, f"\r\n--{boundary}--\r\n".encode()])
+        body, ctype = _multipart(name, data)
         d = self._post("https://qyapi.weixin.qq.com/cgi-bin/media/upload"
-                       f"?access_token={self.token()}&type=file", body,
-                       f"multipart/form-data; boundary={boundary}", timeout)
+                       f"?access_token={self.token()}&type=file", body, ctype, timeout)
         return d["media_id"]
 
     def _send_file(self, media_id: str) -> None:
@@ -892,16 +885,31 @@ class WeComFiles:
                    "application/json", 60)
 
     def upload(self, path: Path, timeout: int = 600) -> dict:
-        data = path.read_bytes()
-        # One file per run, never cut into pieces: over WeCom's cap the file goes
-        # to the next store instead.
-        if len(data) > self.LIMIT:
-            raise PermanentUploadError(f"企业微信文件上限 20 MB，这份 {len(data) // 1_000_000} MB")
+        data = _capped(path, self.LIMIT)
         mid = self._upload_piece(path.name, data, timeout)
         self._send_file(mid)
         return {"name": path.name, "size": len(data), "store": "wecom", "media_id": mid,
                 "expires": (datetime.now() + timedelta(days=3)).isoformat(timespec="seconds"),
                 "page": "企业微信"}
+
+
+def _capped(path: Path, limit: int) -> bytes:
+    """The file's bytes. One file per run, never cut into pieces: over WeCom's cap
+    the file goes to the next store instead."""
+    data = path.read_bytes()
+    if len(data) > limit:
+        raise PermanentUploadError(f"企业微信文件上限 20 MB，这份 {len(data) // 1_000_000} MB")
+    return data
+
+
+def _multipart(name: str, data: bytes) -> tuple[bytes, str]:
+    """(body, Content-Type) of a WeCom media upload of `data` named `name`."""
+    boundary = "----ark" + uuid.uuid4().hex
+    body = b"".join([
+        f"--{boundary}\r\n".encode(),
+        f'Content-Disposition: form-data; name="media"; filename="{name}"\r\n'.encode(),
+        b"Content-Type: application/octet-stream\r\n\r\n", data, f"\r\n--{boundary}--\r\n".encode()])
+    return body, f"multipart/form-data; boundary={boundary}"
 
 
 def _wecom_post(url: str, data: bytes, ctype: str, timeout: int) -> dict:
@@ -934,16 +942,10 @@ class WeComBotFiles:
         self.key = (q.get("key") or [""])[0]
 
     def upload(self, path: Path, timeout: int = 600) -> dict:
-        data = path.read_bytes()
-        if len(data) > self.LIMIT:
-            raise PermanentUploadError(f"企业微信文件上限 20 MB，这份 {len(data) // 1_000_000} MB")
-        boundary = "----ark" + uuid.uuid4().hex
-        body = b"".join([
-            f"--{boundary}\r\n".encode(),
-            f'Content-Disposition: form-data; name="media"; filename="{path.name}"\r\n'.encode(),
-            b"Content-Type: application/octet-stream\r\n\r\n", data, f"\r\n--{boundary}--\r\n".encode()])
+        data = _capped(path, self.LIMIT)
+        body, ctype = _multipart(path.name, data)
         d = _wecom_post(f"https://qyapi.weixin.qq.com/cgi-bin/webhook/upload_media?key={self.key}&type=file",
-                        body, f"multipart/form-data; boundary={boundary}", timeout)
+                        body, ctype, timeout)
         mid = d["media_id"]
         _wecom_post(self.webhook, json.dumps({"msgtype": "file", "file": {"media_id": mid}}).encode(),
                     "application/json", 60)
@@ -958,11 +960,15 @@ def pick_uploader(cfg, run_id: str = ""):
 
 def uploaders(cfg, run_id: str = "") -> list:
     """当前启用的上传通道：仅腾讯云 COS（WeComFiles / WeComBotFiles 不自动排队）。返回空列表表示未配 COS。"""
-    out: list = []
+    cos = _cos(cfg, run_id.replace("/", "_"))
+    return [cos] if cos is not None else []
+
+
+def _cos(cfg, prefix: str) -> "Cos | None":
+    """The COS store under `prefix`, or None when COS is not configured."""
     if all(getattr(cfg, k, "") for k in ("cos_secret_id", "cos_secret_key", "cos_bucket", "cos_region")):
-        out.append(Cos(cfg.cos_secret_id, cfg.cos_secret_key, cfg.cos_bucket, cfg.cos_region,
-                       prefix=run_id.replace("/", "_")))
-    return out
+        return Cos(cfg.cos_secret_id, cfg.cos_secret_key, cfg.cos_bucket, cfg.cos_region, prefix=prefix)
+    return None
 
 
 # ------------------------------------------------------------------ driver
@@ -1161,10 +1167,7 @@ UPLOAD_TIMEOUT_S = 60
 
 def _daily_uploader(cfg):
     """The COS store for the day objects, or None when COS is not configured."""
-    if all(getattr(cfg, k, "") for k in ("cos_secret_id", "cos_secret_key", "cos_bucket", "cos_region")):
-        return Cos(cfg.cos_secret_id, cfg.cos_secret_key, cfg.cos_bucket, cfg.cos_region,
-                   prefix=DAILY_PREFIX)
-    return None
+    return _cos(cfg, DAILY_PREFIX)
 
 
 def _day_tail(src: Path, day_start: datetime, day_end: datetime, max_bytes: int,
@@ -1188,14 +1191,7 @@ def _day_tail(src: Path, day_start: datetime, day_end: datetime, max_bytes: int,
             errors.append(f"读 {src.name} 失败: {type(exc).__name__}: {exc}")
         return b"", False
     year = day_start.year
-    keep = False
-    out: list[str] = []
-    for line in raw.splitlines(keepends=True):
-        ts = _line_ts(line, year)
-        if ts is not None:
-            keep = day_start.timestamp() <= ts <= day_end.timestamp()
-        if keep:
-            out.append(line)
+    out = _stamped(raw.splitlines(keepends=True), (day_start.timestamp(), day_end.timestamp()), year, year)
     data = "".join(out).encode("utf-8")
     truncated = len(data) > max_bytes
     if truncated:
@@ -1232,12 +1228,16 @@ def upload_daily_logs(cfg, *, force: bool = False, now: "datetime | None" = None
         up = uploader if uploader is not None else _daily_uploader(cfg)
         result = {"url": "", "at": at.strftime("%H:%M"), "truncated": False,
                   "errors": [], "skipped": False}
-        if up is None:
-            result["errors"].append("没有配置 COS（.env 里缺 COS_SECRET_ID / COS_SECRET_KEY / COS_BUCKET / COS_REGION）")
+
+        def _attempted() -> dict:
+            # The throttle and the errors a throttled call hands out.
             _last_attempt[0] = clock()
             _last_day[0] = day
             _last_errors[:] = result["errors"]
             return result
+        if up is None:
+            result["errors"].append("没有配置 COS（.env 里缺 COS_SECRET_ID / COS_SECRET_KEY / COS_BUCKET / COS_REGION）")
+            return _attempted()
         day_start = at.replace(hour=0, minute=0, second=0, microsecond=0)
         tmp_dir = Path(cfg.state_dir) / "evidence" / "daily"
         stage_dir = tmp_dir / f".upload-{uuid.uuid4().hex}"
@@ -1245,10 +1245,7 @@ def upload_daily_logs(cfg, *, force: bool = False, now: "datetime | None" = None
             stage_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             result["errors"].append(f"stage: {type(exc).__name__}: {exc}")
-            _last_attempt[0] = clock()
-            _last_day[0] = day
-            _last_errors[:] = result["errors"]
-            return result
+            return _attempted()
         try:
             for kind, src in _sources(cfg):
                 data, truncated = _day_tail(src, day_start, at, DAY_MAX_BYTES, errors=result["errors"])
@@ -1272,10 +1269,7 @@ def upload_daily_logs(cfg, *, force: bool = False, now: "datetime | None" = None
             _upload_ocr_samples(cfg, up, stage_dir, day)
         finally:
             shutil.rmtree(stage_dir, ignore_errors=True)
-        _last_attempt[0] = clock()
-        _last_day[0] = day
-        _last_errors[:] = result["errors"]
-        return result
+        return _attempted()
 
 
 # A week: a day missed while the machine stayed up, or while the line was down for

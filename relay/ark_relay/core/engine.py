@@ -99,16 +99,12 @@ def _task_items(task) -> list[dict]:
         return []
     out: list[dict] = []
     seen: set[str] = set()
-    for ref in scripts.get("order") or []:
-        uid = ref.get("uid") if isinstance(ref, dict) else None
-        if uid and uid in data and uid not in seen:
+    # The items in their queue order first, then any item the order leaves out.
+    order = [uid for ref in scripts.get("order") or [] if isinstance(ref, dict) and (uid := ref.get("uid"))]
+    for uid in (*order, *data):
+        if uid in data and uid not in seen:
             seen.add(uid)
             info = data[uid].get("info") if isinstance(data[uid], dict) else None
-            if isinstance(info, dict):
-                out.append(info)
-    for uid, entry in data.items():
-        if uid not in seen and isinstance(entry, dict):
-            info = entry.get("info")
             if isinstance(info, dict):
                 out.append(info)
     return out
@@ -270,7 +266,6 @@ def _automas_busy(automas_dir=None, now: "datetime | None" = None):
             return True
         return None
     busy = _judge_snapshot(snap)
-    app_open = []
     if not busy and amas:
         app_open = _open_other_mode_tasks(amas, snap, cur)
         if app_open:
@@ -1076,15 +1071,10 @@ class Engine:
         # that never produced a record is closed out after a while; both are
         # moments nothing else wakes the loop for.
         try:
-            from ark_relay.features import makeup  # noqa: PLC0415
-            if moment := makeup.next_moment(self.cfg.state_dir, now):
-                cands.append(moment)
-            from ark_relay.features import activity  # noqa: PLC0415
-            if moment := activity.next_moment(self.cfg.state_dir, now):
-                cands.append(moment)
-            from ark_relay.features import essence  # noqa: PLC0415
-            if moment := essence.next_moment(self.cfg.state_dir, now):
-                cands.append(moment)
+            from ark_relay.features import activity, essence, makeup  # noqa: PLC0415
+            for feature in (makeup, activity, essence):
+                if moment := feature.next_moment(self.cfg.state_dir, now):
+                    cands.append(moment)
         except Exception:
             log.exception("算补跑的时刻出错，跳过")
 

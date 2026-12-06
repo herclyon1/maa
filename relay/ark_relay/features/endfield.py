@@ -114,8 +114,7 @@ def endfield_pool_ends(html: str) -> "dict[tuple[str, str], datetime]":
             continue
         cl = _EF_CLOSE.search(seg[i:i + 70])
         if cl:
-            y, mo, d, hh, mm = (int(x) for x in cl.groups())
-            out[(up.group(1), pool)] = datetime(y, mo, d, hh, mm)
+            out[(up.group(1), pool)] = _ef_dt(cl.groups())
     return out
 
 
@@ -149,8 +148,7 @@ def endfield_pools_from_notice(html: str) -> "list[tuple[str, str, datetime | No
         # belongs to the 申领 or event that follows.
         i = body.find("开放时间")
         if i >= 0 and (t := _EF_OPEN.match(body, i)):
-            y, mo, d, hh, mm = (int(x) for x in t.groups())
-            when = datetime(y, mo, d, hh, mm)
+            when = _ef_dt(t.groups())
         out.append((name, pool, when, name in debut))
     return out
 _EF_BULLETIN = ("https://game-hub.hypergryph.com/bulletin/v2/aggregate"

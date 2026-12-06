@@ -321,11 +321,8 @@ def _maybe_interim_report(eng, now: datetime | None = None) -> None:
     if now >= eng._report_cutoff(now):
         return          # the real daily report is due; let it do the talking
     entries = eng.state.read_ledger(day)
-    if not entries or eng._scripts_running():
-        return
-    if eng._unfinished_queues(now, entries):
-        return
-    if _makeup_in_flight(eng, now) or _activity_holding(eng, now) or _essence_holding(eng, now):
+    # Whatever holds the daily report (_report_wait) holds the interim look too.
+    if not entries or _report_wait(eng, now, entries) is not None:
         return
     # Once per finished daytime round, not once per day: a later run adds
     # entries past the covered mark and gets its own interim.
@@ -810,19 +807,14 @@ def _retry_tech_line(state_dir, day: str, maaend_dir=None) -> str:
     from ark_relay.features import collect_retry  # noqa: PLC0415
     zh = collect_retry._locale(Path(maaend_dir)) if maaend_dir else {}
     name = lambda r: collect_retry.route_label(r, zh)  # noqa: E731
-    parts = []
-    if d.get("blocked"):
-        parts.append(texts.collect_blocked_row([name(r) for r in d["blocked"]], first=True))
-    if d.get("passed"):
-        parts.append("走通 " + "、".join(name(r) for r in d["passed"]))
-    if d.get("failed"):
-        parts.append("仍失败 " + "、".join(name(r) for r in d["failed"]))
-    if d.get("blocked_again"):
-        parts.append(texts.collect_blocked_row([name(r) for r in d["blocked_again"]], again=True))
-    if d.get("unknown"):
-        parts.append("没结论 " + "、".join(name(r) for r in d["unknown"]))
-    if d.get("recurrent"):
-        parts.append("连续两天没走通 " + "、".join(name(r) for r in d["recurrent"]))
+    # (key, its routes' names -> the part), in the order the parts are said.
+    says = (("blocked", lambda names: texts.collect_blocked_row(names, first=True)),
+            ("passed", lambda names: "走通 " + "、".join(names)),
+            ("failed", lambda names: "仍失败 " + "、".join(names)),
+            ("blocked_again", lambda names: texts.collect_blocked_row(names, again=True)),
+            ("unknown", lambda names: "没结论 " + "、".join(names)),
+            ("recurrent", lambda names: "连续两天没走通 " + "、".join(names)))
+    parts = [say([name(r) for r in d[key]]) for key, say in says if d.get(key)]
     if d.get("note"):
         parts.append(str(d["note"]))
     return "自动采集补跑：" + ("；".join(parts) if parts else "没有要补的")

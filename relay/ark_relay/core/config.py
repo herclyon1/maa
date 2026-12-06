@@ -278,57 +278,56 @@ def _env_path(name: str, default: str | None = None) -> Path | None:
     return Path(raw) if raw else None
 
 
+def _from_env(read, *args):
+    """A Config field filled by `read(*args)` (_env / _env_int / _env_path) when a Config is made."""
+    return field(default_factory=lambda: read(*args))
+
+
 @dataclass
 class Config:
     # Where AUTO-MAS writes one JSON + one .log per run.
-    history_dir: Path | None = field(
-        default_factory=lambda: _env_path("ARK_HISTORY_DIR")
-    )
+    history_dir: Path | None = _from_env(_env_path, "ARK_HISTORY_DIR")
     # AUTO-MAS install root; used to read tomorrow's plan out of its config.
-    automas_dir: Path | None = field(
-        default_factory=lambda: _env_path("ARK_AUTOMAS_DIR")
-    )
+    automas_dir: Path | None = _from_env(_env_path, "ARK_AUTOMAS_DIR")
     # Relay's own state: which runs have been handled, plus the daily ledger.
-    state_dir: Path = field(
-        default_factory=lambda: _env_path("ARK_STATE_DIR", "./ark-state")  # type: ignore[arg-type]
-    )
+    state_dir: Path = _from_env(_env_path, "ARK_STATE_DIR", "./ark-state")  # type: ignore[arg-type]
 
     # Fallback scan interval, used ONLY when no directory watcher could be
     # started (watch.py / pywin32 both unavailable). On every deployed path
     # records arrive as directory-change events and this number never ticks.
-    poll_seconds: int = field(default_factory=lambda: _env_int("ARK_POLL_SECONDS", 300))
+    poll_seconds: int = _from_env(_env_int, "ARK_POLL_SECONDS", 300)
 
     # The pipe to the phone. Both empty = the whole feature is off.
-    phone_topic: str = field(default_factory=lambda: _env("ARK_PHONE_TOPIC"))
-    phone_pin: str = field(default_factory=lambda: _env("ARK_PHONE_PIN"))
+    phone_topic: str = _from_env(_env, "ARK_PHONE_TOPIC")
+    phone_pin: str = _from_env(_env, "ARK_PHONE_PIN")
 
     # Skland pass token, needed for the Endfield banner line at the end of the
     # daily report. Empty = that line is omitted.
     # The Wuthering Waves and Arknights banners need no token at all, see
     # banners.py.
-    skland_token: str = field(default_factory=lambda: _env("SKLAND_TOKEN"))
+    skland_token: str = _from_env(_env, "SKLAND_TOKEN")
     # 库街区（鸣潮官方国内小组件）可选凭证：用于早班鸣潮活跃度与结晶波片只读交叉核验；
     # 未配置时保持空串，100% 优雅回落至 OK-WW 日志判定，零副作用。
-    kurobbs_did: str = field(default_factory=lambda: _env("KUROBBS_DID"))
-    kurobbs_token: str = field(default_factory=lambda: _env("KUROBBS_TOKEN"))
+    kurobbs_did: str = _from_env(_env, "KUROBBS_DID")
+    kurobbs_token: str = _from_env(_env, "KUROBBS_TOKEN")
 
     # Push channels. Empty string = channel disabled.
-    serverchan_key: str = field(default_factory=lambda: _env("SERVERCHAN_KEY"))
-    wecom_corpid: str = field(default_factory=lambda: _env("WECOM_CORPID"))
-    wecom_secret: str = field(default_factory=lambda: _env("WECOM_SECRET"))
-    wecom_agentid: str = field(default_factory=lambda: _env("WECOM_AGENTID"))
-    wecom_touser: str = field(default_factory=lambda: _env("WECOM_TOUSER", "@all"))
+    serverchan_key: str = _from_env(_env, "SERVERCHAN_KEY")
+    wecom_corpid: str = _from_env(_env, "WECOM_CORPID")
+    wecom_secret: str = _from_env(_env, "WECOM_SECRET")
+    wecom_agentid: str = _from_env(_env, "WECOM_AGENTID")
+    wecom_touser: str = _from_env(_env, "WECOM_TOUSER", "@all")
     # WeCom group bot: a webhook URL with no trusted-IP list, so it works from
     # any machine on rotating consumer broadband - unlike the self-built app
     # above, which answers errcode=60020 the day the IP changes.
     # The URL contains its own key: treat the whole thing as a secret.
-    wecom_bot_url: str = field(default_factory=lambda: _env("WECOM_BOT_URL"))
+    wecom_bot_url: str = _from_env(_env, "WECOM_BOT_URL")
     # 腾讯云 COS 证据与状态存储凭证：全部四项配齐才生效；
     # 桶名形如「名称-appid」（如 ark-evidence-1250000000），地域如 ap-shanghai。
-    cos_secret_id: str = field(default_factory=lambda: _env("COS_SECRET_ID"))
-    cos_secret_key: str = field(default_factory=lambda: _env("COS_SECRET_KEY"))
-    cos_bucket: str = field(default_factory=lambda: _env("COS_BUCKET"))
-    cos_region: str = field(default_factory=lambda: _env("COS_REGION"))
+    cos_secret_id: str = _from_env(_env, "COS_SECRET_ID")
+    cos_secret_key: str = _from_env(_env, "COS_SECRET_KEY")
+    cos_bucket: str = _from_env(_env, "COS_BUCKET")
+    cos_region: str = _from_env(_env, "COS_REGION")
     # 离线手机指令与诊断日志只写桶：App / order-now.sh 匿名写入 cmd/<ts>-<cmd_id>.json，
     # 中继用同一套 COS 密钥签名 LIST/GET/DELETE 补收 7 天内的离线指令。
     cos_diag_bucket: str = field(
@@ -341,8 +340,7 @@ class Config:
     # Where each group alarm is also POSTed, as JSON, so the Mac gets it without
     # polling (macpush.py): the Mac's Tailscale address and the acceptance
     # session's port 8931. Empty turns it off.
-    alert_push_url: str = field(
-        default_factory=lambda: _env("ARK_ALERT_PUSH_URL", "http://100.110.87.36:8931/alert"))
+    alert_push_url: str = _from_env(_env, "ARK_ALERT_PUSH_URL", "http://100.110.87.36:8931/alert")
 
     # Take over shutdown from AUTO-MAS: AUTO-MAS's own AfterAccomplish powers the
     # box off within seconds of a queue finishing, before the daily report is
@@ -364,36 +362,27 @@ class Config:
     # missing. The morning queue runs MAA first (~20 min) and only then MaaEnd
     # (~25 min), so a healthy MaaEnd record can legitimately be 45+ minutes
     # late; alerting at the same mark as "nothing ran" would fire every morning.
-    partial_grace: int = field(
-        default_factory=lambda: _env_int("ARK_PARTIAL_GRACE_MIN", 75))
+    partial_grace: int = _from_env(_env_int, "ARK_PARTIAL_GRACE_MIN", 75)
     # Stop looking this long after the queue's time. Past it the run is written
     # off - continuing to check would re-alert on yesterday's shape forever.
-    partial_window: int = field(
-        default_factory=lambda: _env_int("ARK_PARTIAL_WINDOW_MIN", 240))
+    partial_window: int = _from_env(_env_int, "ARK_PARTIAL_WINDOW_MIN", 240)
     # Never power off within this many seconds of the relay starting. Guards
     # against a boot -> immediate-shutdown loop if state is ever inconsistent.
-    shutdown_min_uptime: int = field(
-        default_factory=lambda: _env_int("ARK_SHUTDOWN_MIN_UPTIME", 600))
+    shutdown_min_uptime: int = _from_env(_env_int, "ARK_SHUTDOWN_MIN_UPTIME", 600)
 
     # Where queued config changes are fetched from, and the MaaEnd install they
     # may target. Empty URL falls back to the project's own repo path.
-    inbox_url: str = field(default_factory=lambda: _env("ARK_INBOX_URL"))
-    okww_dir: Path | None = field(
-        default_factory=lambda: _env_path("ARK_OKWW_DIR")
-    )
-    maaend_dir: Path | None = field(
-        default_factory=lambda: _env_path("ARK_MAAEND_DIR")
-    )
+    inbox_url: str = _from_env(_env, "ARK_INBOX_URL")
+    okww_dir: Path | None = _from_env(_env_path, "ARK_OKWW_DIR")
+    maaend_dir: Path | None = _from_env(_env_path, "ARK_MAAEND_DIR")
     # Where MAA is installed. Needed to read MAA's **own** asst.log - AUTO-MAS's
     # history log has no subtask-level failures, so the whole base-management
     # task can collapse without it showing up there.
-    maa_dir: Path | None = field(
-        default_factory=lambda: _env_path("ARK_MAA_DIR")
-    )
+    maa_dir: Path | None = _from_env(_env_path, "ARK_MAA_DIR")
 
     # The last scheduled run of the day; the daily report goes out after it.
     # Server (Beijing) time, "HH:MM".
-    last_run_after: str = field(default_factory=lambda: _env("ARK_LAST_RUN_AFTER", "21:30"))
+    last_run_after: str = _from_env(_env, "ARK_LAST_RUN_AFTER", "21:30")
 
     def __post_init__(self) -> None:
         """Fill `maaend_dir` from AUTO-MAS when the env var is unset.
@@ -594,5 +583,4 @@ def okww_root() -> Path:
 
 def no_stamina_farm() -> bool:
     """Is the hand-set "do not spend any stamina" flag in place?"""
-    from pathlib import Path as _P  # noqa: PLC0415
-    return _P(NO_STAMINA_FARM_FLAG).exists()
+    return Path(NO_STAMINA_FARM_FLAG).exists()

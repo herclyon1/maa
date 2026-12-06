@@ -162,13 +162,10 @@ def _extract_stages(node: dict[str, Any]) -> tuple[str, ...]:
     return tuple(out)
 
 
-def parse_stage_activity_v2(data: dict[str, Any]) -> list[AkActivity]:
-    """Parse MAA `StageActivityV2.json` `Official.sideStoryStage` entries."""
-    official = data.get("Official") if isinstance(data, dict) else None
-    side_story = official.get("sideStoryStage") if isinstance(official, dict) else None
-    if not isinstance(side_story, dict):
-        return []
-    out: list[AkActivity] = []
+def _side_story_entries(side_story: dict[str, Any]):
+    """Each `Official.sideStoryStage` entry that has an `Activity` block, as
+    (key, node, start, end, tip, name): start / end on the server clock (None when
+    unparsable), the name from StageName, else the first 「…」 in the tip, else the key."""
     for raw_key, node in side_story.items():
         if not isinstance(node, dict):
             continue
@@ -178,14 +175,33 @@ def parse_stage_activity_v2(data: dict[str, Any]) -> list[AkActivity]:
         tz_hours = _parse_tz_hours(act.get("TimeZone", 8))
         start = _parse_maa_time(str(act.get("UtcStartTime") or ""), tz_hours)
         end = _parse_maa_time(str(act.get("UtcExpireTime") or ""), tz_hours)
-        if start is None:
-            continue
         key = str(raw_key or "").strip()
         tip = str(act.get("Tip") or "").strip()
         name = str(act.get("StageName") or "").strip()
         if not name and (m := _QUOTE_NAME.search(tip)):
             name = m.group(1).strip()
-        name = name or key or "当期活动"
+        yield key, node, start, end, tip, name or key or "当期活动"
+
+
+def _activity_file(automas_dir: Path | None, maa_dir: Path | None, cache_path: Path | None) -> Path | None:
+    """`cache_path`, else MAA's `cache/gui/StageActivityV2.json` (MAA's folder from `maa_dir`
+    or AUTO-MAS's MAA script); None when MAA's folder is unknown."""
+    if cache_path is not None:
+        return cache_path
+    base = maa_dir or plan.script_dir(automas_dir, "MAA")
+    return Path(base) / "cache" / "gui" / "StageActivityV2.json" if base else None
+
+
+def parse_stage_activity_v2(data: dict[str, Any]) -> list[AkActivity]:
+    """Parse MAA `StageActivityV2.json` `Official.sideStoryStage` entries."""
+    official = data.get("Official") if isinstance(data, dict) else None
+    side_story = official.get("sideStoryStage") if isinstance(official, dict) else None
+    if not isinstance(side_story, dict):
+        return []
+    out: list[AkActivity] = []
+    for key, node, start, end, tip, name in _side_story_entries(side_story):
+        if start is None:
+            continue
         rerun = ("复刻" in tip) or ("复刻" in name) or (key.lower() in _REUSABLE_STAGE_KEYS)
         if "故事集" in tip:
             kind = "故事集"
@@ -216,12 +232,9 @@ def parse_stage_activity_v2(data: dict[str, Any]) -> list[AkActivity]:
 def read_local_activities(automas_dir: Path | None, *, maa_dir: Path | None = None,
                           cache_path: Path | None = None) -> list[AkActivity]:
     """Read activities from local `StageActivityV2.json`. Returns [] when absent/unreadable."""
-    path = cache_path
+    path = _activity_file(automas_dir, maa_dir, cache_path)
     if path is None:
-        base = maa_dir or plan.script_dir(automas_dir, "MAA")
-        if not base:
-            return []
-        path = Path(base) / "cache" / "gui" / "StageActivityV2.json"
+        return []
     key = str(path)
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -265,22 +278,27 @@ def is_activity_news_title(title: str) -> bool:
 
 
 def _infer_year(month: int, posted: datetime) -> int:
+    # A post gives no year (most of them); a banner opens within weeks of its
+    # post, so a month far behind the posting month is the next year's
+    # (posted 12-22, opens 01-01).
     return posted.year + (1 if month < posted.month - 6 else 0)
 
 
-def _parse_span_match(m: re.Match[str], posted: datetime) -> tuple[datetime, datetime]:
+def _span_parts(m: re.Match[str], posted: datetime) -> tuple[datetime, datetime, str]:
+    """(start, end, note) of one `_TIME_SPAN` match, naive on the server clock (also
+    arknights._ak_span): the year from the post when it gives none, 下午 adds 12 hours,
+    an end month before the start month is the next year. `note` is 「版本更新后」 when
+    that is all the post says of the opening clock (start 00:00 then), else ""."""
     y1, mo, d, ap1, hh, mm, note, y2, mo2, d2, ap2, hh2, mm2 = m.groups()
-    mo_i, d_i, mo2_i, d2_i = int(mo), int(d), int(mo2), int(d2)
-    year = int(y1) if y1 else _infer_year(mo_i, posted)
+    mo, d, mo2, d2 = int(mo), int(d), int(mo2), int(d2)
+    year = int(y1) if y1 else _infer_year(mo, posted)
     if note:
-        start = datetime(year, mo_i, d_i, 0, 0, tzinfo=SERVER_TZ)
+        start = datetime(year, mo, d)
     else:
-        h1 = int(hh) + (12 if ap1 == "下午" and int(hh) < 12 else 0)
-        start = datetime(year, mo_i, d_i, h1, int(mm), tzinfo=SERVER_TZ)
-    year2 = int(y2) if y2 else year + (1 if mo2_i < mo_i else 0)
-    h2 = int(hh2) + (12 if ap2 == "下午" and int(hh2) < 12 else 0)
-    end = datetime(year2, mo2_i, d2_i, h2, int(mm2), tzinfo=SERVER_TZ)
-    return start, end
+        start = datetime(year, mo, d, int(hh) + (12 if ap1 == "下午" and int(hh) < 12 else 0), int(mm))
+    year2 = int(y2) if y2 else year + (1 if mo2 < mo else 0)
+    end = datetime(year2, mo2, d2, int(hh2) + (12 if ap2 == "下午" and int(hh2) < 12 else 0), int(mm2))
+    return start, end, note or ""
 
 
 def _section_one(body: str) -> str:
@@ -330,7 +348,8 @@ def parse_activity_bulletin(cid: str, title: str, body_html_or_text: str,
         span_match = _TIME_SPAN.search(sec1) or _TIME_SPAN.search(text)
     if span_match is None:
         return None
-    start, end = _parse_span_match(span_match, posted_bj)
+    start, end, _note = _span_parts(span_match, posted_bj)
+    start, end = start.replace(tzinfo=SERVER_TZ), end.replace(tzinfo=SERVER_TZ)
     name = _extract_news_name(title, sec1)
     first_line = sec1.splitlines()[0] if sec1 else ""
     rerun = ("复刻" in title) or ("复刻" in first_line)
@@ -812,12 +831,9 @@ def _extract_entry_stages(node: dict[str, Any]) -> tuple[str, ...]:
 def read_stage_entries(automas_dir: Path | None, *, maa_dir: Path | None = None,
                        cache_path: Path | None = None) -> list[dict[str, Any]]:
     """Read local `StageActivityV2.json` entries with end times and normalized stage codes."""
-    path = cache_path
+    path = _activity_file(automas_dir, maa_dir, cache_path)
     if path is None:
-        base = maa_dir or plan.script_dir(automas_dir, "MAA")
-        if not base:
-            return []
-        path = Path(base) / "cache" / "gui" / "StageActivityV2.json"
+        return []
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -831,20 +847,7 @@ def read_stage_entries(automas_dir: Path | None, *, maa_dir: Path | None = None,
     if not isinstance(side_story, dict):
         return []
     entries: list[dict[str, Any]] = []
-    for raw_key, node in side_story.items():
-        if not isinstance(node, dict):
-            continue
-        act = node.get("Activity")
-        if not isinstance(act, dict):
-            continue
-        tz_hours = _parse_tz_hours(act.get("TimeZone", 8))
-        start = _parse_maa_time(str(act.get("UtcStartTime") or ""), tz_hours)
-        end = _parse_maa_time(str(act.get("UtcExpireTime") or ""), tz_hours)
-        tip = str(act.get("Tip") or "").strip()
-        name = str(act.get("StageName") or "").strip()
-        if not name and (m := _QUOTE_NAME.search(tip)):
-            name = m.group(1).strip()
-        name = name or str(raw_key or "").strip() or "当期活动"
+    for _key, node, start, end, _tip, name in _side_story_entries(side_story):
         stages = _extract_entry_stages(node)
         if stages:
             entries.append({"name": name, "start": start, "end": end, "stages": stages})
@@ -874,23 +877,22 @@ def _sync_stage_expiry_cache(state_dir, entries: list[dict[str, Any]], cur: date
             if dt is not None and dt >= cutoff:
                 cached[str(k).upper()] = {"name": str(v.get("name") or k), "end": dt.isoformat(timespec="seconds")}
     updated = dict(cached)
+
+    def keep_latest(key: str, name: str, end: datetime) -> None:
+        # `end` replaces the kept expiry of `key` unless that one is later.
+        prev = updated.get(key)
+        prev_dt = _parse_maa_time(prev.get("end", ""), 8) if isinstance(prev, dict) else None
+        if prev_dt is None or _as_bj(end) >= prev_dt:
+            updated[key] = {"name": name, "end": _as_bj(end).isoformat(timespec="seconds")}
     for ent in entries:
         end = ent.get("end")
         if end is None or end < cutoff:
             continue
-        end_iso = _as_bj(end).isoformat(timespec="seconds")
         for st in ent["stages"]:
-            prev = updated.get(st)
-            prev_dt = _parse_maa_time(prev.get("end", ""), 8) if isinstance(prev, dict) else None
-            if prev_dt is None or _as_bj(end) >= prev_dt:
-                updated[st] = {"name": ent["name"], "end": end_iso}
+            keep_latest(st, ent["name"], end)
             pref = st.split("-", 1)[1] if st.startswith("SSREOPEN-") else _stage_prefix(st)
             if pref:
-                pkey = f"{pref}:*"
-                pprev = updated.get(pkey)
-                pprev_dt = _parse_maa_time(pprev.get("end", ""), 8) if isinstance(pprev, dict) else None
-                if pprev_dt is None or _as_bj(end) >= pprev_dt:
-                    updated[pkey] = {"name": ent["name"], "end": end_iso}
+                keep_latest(f"{pref}:*", ent["name"], end)
     if updated != raw:
         store.set("updates", "ak_activity_stages", updated)
     return updated
@@ -992,6 +994,14 @@ def fallback_expired_stage(cfg, notifier=None, *, now: datetime | None = None,
     exec_cmd = apply_cmd or (lambda c: commands.apply_for_cfg(cfg, c))
     switched: list[str] = []
     errs: list[str] = []
+
+    def run(cmd: dict, done: str, failed: str) -> None:
+        # One command: `done` into switched when it went through, else 「<failed>（<why>）」 into errs.
+        ok, msg = exec_cmd(cmd)
+        if ok:
+            switched.append(done)
+        else:
+            errs.append(f"{failed}（{msg}）")
     first_exp: dict[str, Any] | None = None
     for info in users:
         exp_main = expired_stage_info(str(info.get("Stage") or ""), Path(automas_dir),
@@ -1007,24 +1017,14 @@ def fallback_expired_stage(cfg, notifier=None, *, now: datetime | None = None,
             continue
         if exp_main:
             first_exp = first_exp or exp_main
-            ok_s, msg_s = exec_cmd({"action": "set_stage", "value": "1-7", "confirmed": True})
-            ok_m, msg_m = exec_cmd({"action": "set_medicine", "value": 0, "confirmed": True})
-            if ok_s:
-                switched.append(f"{exp_main['stage']} → 1-7")
-            else:
-                errs.append(f"切主关卡失败（{msg_s}）")
-            if ok_m:
-                switched.append("理智药 → 0")
-            else:
-                errs.append(f"理智药清零失败（{msg_m}）")
+            run({"action": "set_stage", "value": "1-7", "confirmed": True},
+                f"{exp_main['stage']} → 1-7", "切主关卡失败")
+            run({"action": "set_medicine", "value": 0, "confirmed": True}, "理智药 → 0", "理智药清零失败")
         for alt, exp_alt in exp_alts:
             first_exp = first_exp or exp_alt
-            ok_a, msg_a = exec_cmd({"action": "set_config", "script": "MAA",
-                                    "path": f"Stage.{alt}", "value": "-", "confirmed": True})
-            if ok_a:
-                switched.append(f"备选关卡 {alt[-1]}（{exp_alt['stage']}）→ 清空")
-            else:
-                errs.append(f"清备选关卡 {alt[-1]} 失败（{msg_a}）")
+            run({"action": "set_config", "script": "MAA",
+                 "path": f"Stage.{alt}", "value": "-", "confirmed": True},
+                f"备选关卡 {alt[-1]}（{exp_alt['stage']}）→ 清空", f"清备选关卡 {alt[-1]} 失败")
     if first_exp is None:
         return False, ""
     end_txt = config.both_clocks(first_exp["end"])

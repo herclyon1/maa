@@ -282,18 +282,16 @@ def hardlock_reason(state_dir: Path | str) -> str:
     try:
         from ark_relay.features import hardlock as hl  # noqa: PLC0415
     except ImportError:
-        if why := _lock_file_active(sd / HARDLOCK_FILE):
-            return why
-        if why := _lock_file_active(sd / HARDLOCK_WECHAT_FILE):
-            return why
+        for name in (HARDLOCK_FILE, HARDLOCK_WECHAT_FILE):
+            if why := _lock_file_active(sd / name):
+                return why
         return ""
     except Exception as exc:  # noqa: BLE001 - fail-closed if hardlock module is broken
         return f"硬锁模块加载失败（{type(exc).__name__}），按锁定处理"
     try:
-        if hl.active(sd, "relay"):
-            return f"{HARDLOCK_FILE} 锁定中"
-        if hl.active(sd, "wechat"):
-            return f"{HARDLOCK_WECHAT_FILE} 锁定中"
+        for which, name in (("relay", HARDLOCK_FILE), ("wechat", HARDLOCK_WECHAT_FILE)):
+            if hl.active(sd, which):
+                return f"{name} 锁定中"
     except Exception as exc:  # noqa: BLE001 - fail-closed on any hardlock check error
         return f"硬锁检查异常（{type(exc).__name__}），按锁定处理"
     return ""
@@ -354,25 +352,35 @@ class FriendEventQueue:
         log.debug("%s 已损坏（%s: %s），原文件已挪到 %s 并重建", name, type(exc).__name__, exc, aside.name)
         log.warning("好友事件记录文件已损坏，原文件已移走并重建", exc_info=exc)
 
-    def _load_queue(self, *, strict: bool = False) -> list[dict[str, Any]]:
+    def _load(self, path: Path, name: str, kind: type, strict: bool, unreadable: tuple) -> Any:
+        """One of the two JSON files: a missing file is empty (`kind()`); one that cannot be
+        read is said with the `unreadable` (level, message, args) lines and is empty, or
+        raises when `strict`; a corrupt one, or one that is not a `kind`, is quarantined
+        and empty."""
         try:
-            raw = self._queue_path.read_text(encoding="utf-8")
+            raw = path.read_text(encoding="utf-8")
         except FileNotFoundError:
-            return []
+            return kind()
         except OSError:
-            log.debug("%s 读不出来，无法安全读写好友事件队列", QUEUE_FILE, exc_info=True)
-            log.warning("好友事件队列文件读不出来，无法安全读写好友事件队列", exc_info=True)
+            for level, msg, args in unreadable:
+                log.log(level, msg, *args, exc_info=True)
             if strict:
                 raise
-            return []
+            return kind()
         try:
             data = json.loads(raw)
         except ValueError as exc:
-            self._quarantine(self._queue_path, QUEUE_FILE, exc)
-            return []
-        if not isinstance(data, list):
-            self._quarantine(self._queue_path, QUEUE_FILE, ValueError("not a list"))
-            return []
+            self._quarantine(path, name, exc)
+            return kind()
+        if not isinstance(data, kind):
+            self._quarantine(path, name, ValueError(f"not a {kind.__name__}"))
+            return kind()
+        return data
+
+    def _load_queue(self, *, strict: bool = False) -> list[dict[str, Any]]:
+        data = self._load(self._queue_path, QUEUE_FILE, list, strict, (
+            (logging.DEBUG, "%s 读不出来，无法安全读写好友事件队列", (QUEUE_FILE,)),
+            (logging.WARNING, "好友事件队列文件读不出来，无法安全读写好友事件队列", ())))
         return [x for x in data if isinstance(x, dict)]
 
     def _save_queue(self, rows: list[dict[str, Any]]) -> None:
@@ -383,23 +391,8 @@ class FriendEventQueue:
         atomic_write_text(self._queue_path, json.dumps(rows[-MAX_QUEUE:], ensure_ascii=False, indent=1))
 
     def _load_seen(self, *, strict: bool = False) -> dict[str, str]:
-        try:
-            raw = self._seen_path.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            return {}
-        except OSError:
-            log.warning("%s 读不出来，无法安全读写好友事件去重记录", SEEN_FILE, exc_info=True)
-            if strict:
-                raise
-            return {}
-        try:
-            data = json.loads(raw)
-        except ValueError as exc:
-            self._quarantine(self._seen_path, SEEN_FILE, exc)
-            return {}
-        if not isinstance(data, dict):
-            self._quarantine(self._seen_path, SEEN_FILE, ValueError("not a dict"))
-            return {}
+        data = self._load(self._seen_path, SEEN_FILE, dict, strict, (
+            (logging.WARNING, "%s 读不出来，无法安全读写好友事件去重记录", (SEEN_FILE,)),))
         return {str(k): str(v) for k, v in data.items()}
 
     def _save_seen(self, seen: dict[str, str]) -> None:
@@ -480,11 +473,23 @@ class FriendEventQueue:
         except ValueError as exc:
             return None, str(exc)
 
+    def _drop_head(self, event_id: Any) -> bool:
+        """Take the queue's first event off when it is still `event_id`; False when the
+        queue file could not be read."""
+        with self._lock:
+            try:
+                queue = self._load_queue(strict=True)
+            except OSError:
+                return False
+            if queue and queue[0].get("event_id") == event_id:
+                queue.pop(0)
+                self._save_queue(queue)
+        return True
+
     def _drain(self) -> int:
         while True:
             if why := hardlock_reason(self.state_dir):
-                with self._lock:
-                    left = len(self._load_queue())
+                left = len(self.pending())
                 log.info("好友微信事件通道硬锁中（%s），零外发，%d 条留在本地队列", why, left)
                 return left
             with self._lock:
@@ -498,31 +503,18 @@ class FriendEventQueue:
             clean, bad_why = self._validate_queued(head)
             if clean is None:
                 log.warning("队列里发现不合规的好友事件并已拦截丢弃（%s）：%s", bad_why, head.get("event_id", ""))
-                with self._lock:
-                    try:
-                        queue = self._load_queue(strict=True)
-                    except OSError:
-                        return 0
-                    if queue and queue[0].get("event_id") == head.get("event_id"):
-                        queue.pop(0)
-                        self._save_queue(queue)
+                if not self._drop_head(head.get("event_id")):
+                    return 0
                 continue
             if not self._can_send():
                 return len(queue)
             verdict, why = self._deliver_one(clean)
             if verdict == "retry":
-                with self._lock:
-                    left = len(self._load_queue())
+                left = len(self.pending())
                 log.info("好友微信事件暂未送达 Mac（%s），%d 条留在本地队列", why, left)
                 return left
-            with self._lock:
-                try:
-                    queue = self._load_queue(strict=True)
-                except OSError:
-                    return 0
-                if queue and queue[0].get("event_id") == clean["event_id"]:
-                    queue.pop(0)
-                    self._save_queue(queue)
+            if not self._drop_head(clean["event_id"]):
+                return 0
             if verdict == "drop":
                 log.debug("Mac 端拒收好友事件（%s），已丢弃：%s", why, clean["event_id"])
                 log.warning("Mac 端拒收好友事件，已丢弃")
@@ -545,16 +537,18 @@ class FriendEventQueue:
         return _start_flush_thread(self)
 
 
+def _queue_of(cfg_or_dir: Any, sd: Path, url: str | None, post, outbox_path: Path | str | None,
+              timeout: float = TIMEOUT) -> FriendEventQueue:
+    """The queue of `sd`, sending where `cfg_or_dir` (or an explicit `url` / `outbox_path`) says."""
+    return FriendEventQueue(sd, url=_notify_url_of(cfg_or_dir, explicit=url), timeout=timeout,
+                            post=post, outbox_path=_outbox_path_of(outbox_path))
+
+
 def emit(cfg_or_dir: Any, event: dict[str, Any], *, url: str | None = None,
          post=None, outbox_path: Path | str | None = None, sync: bool = False) -> bool:
     """Validate, idempotently persist, and (only when unlocked) sync one friend event."""
     sd = _state_dir_of(cfg_or_dir)
-    q = FriendEventQueue(
-        sd,
-        url=_notify_url_of(cfg_or_dir, explicit=url),
-        post=post,
-        outbox_path=_outbox_path_of(outbox_path),
-    )
+    q = _queue_of(cfg_or_dir, sd, url, post, outbox_path)
     added = q.enqueue(event)
     if not added:
         return False
@@ -750,13 +744,7 @@ def flush_pending(cfg_or_dir: Any, *, url: str | None = None, post=None,
             return 0
     if hardlock_reason(sd):
         return len(FriendEventQueue(sd).pending())
-    q = FriendEventQueue(
-        sd,
-        url=_notify_url_of(cfg_or_dir, explicit=url),
-        timeout=timeout,
-        post=post,
-        outbox_path=_outbox_path_of(outbox_path),
-    )
+    q = _queue_of(cfg_or_dir, sd, url, post, outbox_path, timeout)
     if not q._can_send():
         return len(q.pending())
     if async_flush:

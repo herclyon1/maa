@@ -736,13 +736,11 @@ def run_deferred(cfg, *, now: datetime | None = None, desk: Desktop | None = Non
     problems: list[str] = []
     reran: list[str] = []
     todo = pending(cfg.state_dir)
-    if not todo or off(cfg.state_dir):
-        if done := restore_skips(cfg.state_dir, manual_too=False):
-            log.info("游戏更新：已把跳过的改回队列：%s", "、".join(done))
-        return notes, problems, reran
+    idle = not todo or off(cfg.state_dir)
     try:
-        _work_deferred(cfg, now, todo, desk, dispatch, sleep, clock, notes, problems, reran,
-                       stopping=stopping)
+        if not idle:
+            _work_deferred(cfg, now, todo, desk, dispatch, sleep, clock, notes, problems, reran,
+                           stopping=stopping)
     finally:
         if done := restore_skips(cfg.state_dir, manual_too=False):
             log.info("游戏更新：已把跳过的改回队列：%s", "、".join(done))
@@ -777,12 +775,10 @@ def _wait_for_open(end: datetime, clock, sleep, stopping) -> bool:
 
 
 def _work_deferred(cfg, now, todo, desk, dispatch, sleep, clock, notes, problems, reran,
-                   stopping=None) -> None:
+                   stopping) -> None:
     desk = desk or Desktop(cfg.state_dir)
     wins = windows(cfg.state_dir)
     from ark_relay.features import maintenance  # noqa: PLC0415
-    if stopping is None:
-        from ark_relay.features.preupdate import going_down as stopping  # noqa: PLC0415
     for game, why in list(todo.items()):
         if stopping():
             log.info("游戏更新：中继正在停止，不再处理 %s", game)

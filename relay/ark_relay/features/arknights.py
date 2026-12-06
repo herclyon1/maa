@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from ark_relay.features import banners as hub
+from ark_relay.features.ak_activity import AK_POST_API as _AK_POST, _TIME_SPAN as _AK_SPAN, _infer_year as _ak_year, _span_parts as _ak_span
 from ark_relay.core.config import SERVER_TZ
 from ark_relay.features.banners import Banner, crosscheck_fix, debut_only, _ef_cms_text, log, _NOT_DEBUT, record_history, _RERUN, _stamps, Trace, _UA_BROWSER, _UA_PLAIN, _yituliu_future
 
@@ -154,7 +155,6 @@ def six_star_only(b: Banner, fetch=None, failed: "list[str] | None" = None) -> B
 
 _AK_NEWS = "https://ak.hypergryph.com/news"
 _AK_NEWS_API = "https://ak.hypergryph.com/api/news?category={cat}&page={page}"
-_AK_POST = "https://web-news.hypergryph.com/api/bulletin/{cid}?lang=zh-cn&code=arknights"
 _AK_GAME_LIST = "https://ak-webview.hypergryph.com/api/game/bulletinList?target=Android"
 _AK_GAME_POST = "https://ak-webview.hypergryph.com/api/game/bulletin/{cid}"
 
@@ -223,9 +223,6 @@ _AK_SECTION = re.compile(r"(?:^|\s|活动)[一二三四五六七八九十]{1,3}�
 _AK_SIX_LINE = re.compile(r"★{6}\s*[：:]?\s*([^（(★\s\"][^（(★\"]*)")
 _AK_NAME_SPLIT = re.compile(r"[/、\\]")
 _AK_TAG = re.compile(r"\[[^\]]*\]")
-_AK_SPAN = re.compile(
-    r"(?:(\d{4})年)?(\d{1,2})月(\d{1,2})日\s*(?:(上午|下午)?(\d{1,2}):(\d{2})|(版本更新后))\s*[-~～]\s*"
-    r"(?:(\d{4})年)?(\d{1,2})月(\d{1,2})日\s*(上午|下午)?(\d{1,2}):(\d{2})")
 
 
 @dataclass(frozen=True)
@@ -238,26 +235,6 @@ class AkSection:
     end: datetime
     rerun: bool                 # 「复刻」 or 「返场」 in its heading
     start_note: str = ""        # 「版本更新后」 when that is all the post says of the clock
-
-
-def _ak_year(mo: int, posted: datetime) -> int:
-    # A post gives no year (most of them); a banner opens within weeks of its
-    # post, so a month far behind the posting month is the next year's
-    # (posted 12-22, opens 01-01).
-    return posted.year + (1 if mo < posted.month - 6 else 0)
-
-
-def _ak_span(m: "re.Match", posted: datetime) -> "tuple[datetime, datetime, str]":
-    y1, mo, d, ap1, hh, mm, note, y2, mo2, d2, ap2, hh2, mm2 = m.groups()
-    mo, d, mo2, d2 = int(mo), int(d), int(mo2), int(d2)
-    year = int(y1) if y1 else _ak_year(mo, posted)
-    if note:
-        start = datetime(year, mo, d)
-    else:
-        start = datetime(year, mo, d, int(hh) + (12 if ap1 == "下午" and int(hh) < 12 else 0), int(mm))
-    year2 = int(y2) if y2 else year + (1 if mo2 < mo else 0)
-    end = datetime(year2, mo2, d2, int(hh2) + (12 if ap2 == "下午" and int(hh2) < 12 else 0), int(mm2))
-    return start, end, note or ""
 
 
 def parse_ak_post(title: str, text: str, posted: datetime) -> "list[AkSection]":
@@ -612,25 +589,20 @@ def _ak_match_game_banner(game_posts: list, pool: str, st: datetime, names: "tup
 def _ak_fill_from_official(b: Banner, cid: str, now: datetime, g_other: "Banner | None",
                            tr: "Trace", debut: list, live: list) -> None:
     """PRTS 缺失在开卡池时，有游戏内公告则双官方源交叉核对，否则按单官方源告警补全。"""
+    if g_other is not None:
+        b, line = crosscheck_fix("明日方舟", "官网公告", b, "游戏公告", g_other, now, tr)
+        tr.checks.append(line)
+    debut.append(b)
+    live.append(b)
+    if g_other is not None and b.end is not None:
+        tr.ends |= _stamps(b.end)
+    end_s = f"{b.end:%Y-%m-%d %H:%M}" if b.end else "未知"
+    st_s = f"{b.start:%Y-%m-%d %H:%M}" if b.start else (b.start_note or "未知")
+    tr.src("明日方舟", "当期", f"{_AK_NEWS}/{cid}", f"{b.name} {'、'.join(b.chars)} {st_s}~{end_s}")
     if g_other is None:
-        debut.append(b)
-        live.append(b)
-        end_s = f"{b.end:%Y-%m-%d %H:%M}" if b.end else "未知"
-        st_s = f"{b.start:%Y-%m-%d %H:%M}" if b.start else (b.start_note or "未知")
-        tr.src("明日方舟", "当期", f"{_AK_NEWS}/{cid}", f"{b.name} {'、'.join(b.chars)} {st_s}~{end_s}")
         hub.official_fill("明日方舟", "资料站", b, "官网寻访公告", tr)
-        return
-    fixed, line = crosscheck_fix("明日方舟", "官网公告", b, "游戏公告", g_other, now, tr)
-    tr.checks.append(line)
-    debut.append(fixed)
-    live.append(fixed)
-    if fixed.end is not None:
-        tr.ends |= _stamps(fixed.end)
-    end_s = f"{fixed.end:%Y-%m-%d %H:%M}" if fixed.end else "未知"
-    tr.src("明日方舟", "当期", f"{_AK_NEWS}/{cid}",
-           f"{fixed.name} {'、'.join(fixed.chars)} {fixed.start:%Y-%m-%d %H:%M}~{end_s}")
-    if "✗" not in line:
-        log.info("明日方舟：资料站尚未收录「%s」，官网公告与游戏公告核对一致，按双官方源入当期", fixed.name)
+    elif "✗" not in line:
+        log.info("明日方舟：资料站尚未收录「%s」，官网公告与游戏公告核对一致，按双官方源入当期", b.name)
 
 
 def _ak_fill_missing_open_banners(posts: list, prts_running: list, seen_before,

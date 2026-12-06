@@ -425,6 +425,12 @@ def _install_nest():
 
     @override(NightmareNestTask, "run")
     def run(self):
+        if _DAILY_NEST["round"]:
+            if _DAILY_NEST["ran"]:
+                # 日常在刷体力前已经刷过（stamina_daily 的 nest_before_stamina），上游这次不再刷
+                self.log_info("nightmare nest: 这一趟日常在刷体力前已经刷过聚落，这次不再刷")
+                return None
+            _DAILY_NEST["ran"] = True
         return nest_entry(self, lambda: nest_run(self))
 
     @override(NightmareNestTask, "run_capture_mode")

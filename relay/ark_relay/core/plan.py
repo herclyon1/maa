@@ -11,7 +11,7 @@ import json
 import os
 import re
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from ark_relay.core import mastercfg
@@ -150,6 +150,15 @@ def _days(raw) -> tuple[str, ...]:
     return tuple(d for d in _WEEKDAYS if d in {str(x) for x in raw})
 
 
+def _enabled_times(node: dict):
+    """(TimeSet Info, its time as _hhmm reads it - None when unreadable) for each enabled
+    time of queue `node`."""
+    for _, t in mastercfg.iter_nodes(node.get("TimeSet")):
+        ti = t.get("Info") or {}
+        if ti.get("Enabled") and ti.get("Time"):
+            yield ti, _hhmm(ti["Time"])
+
+
 def _queues(cfg_dir: Path) -> list[dict]:
     """The timed queues, as AUTO-MAS v5.7 schedules them (app/core/timer.py
     _due_timed_slots, app/core/task_manager.py _queue_script_entries):
@@ -165,23 +174,21 @@ def _queues(cfg_dir: Path) -> list[dict]:
         info = node.get("Info") or {}
         times = []
         days: dict[str, tuple[str, ...]] = {}
-        for _, t in mastercfg.iter_nodes(node.get("TimeSet")):
-            ti = t.get("Info") or {}
-            if ti.get("Enabled") and ti.get("Time"):
-                # Every reader of these times (the overrun alarm, the
-                # don't-power-off-mid-queue guard, the plan) parses "HH:MM";
-                # a time that is not is skipped, and said once.
-                if (hhmm := _hhmm(ti["Time"])) is not None:
-                    if hhmm not in days:
-                        times.append(hhmm)
-                    days[hhmm] = _days([*days.get(hhmm, ()), *_days(ti.get("Days"))])
-                    continue
-                site = f"time:{info.get('Name') or inst.get('uid')}:{ti['Time']}"
-                bad_now.add(site)
-                if site not in _last_error:
-                    log.warning("队列 %s 的定时「%s」认不出是几点几分，这个时刻不看超时、不防关机",
-                                info.get("Name") or "?", ti["Time"])
-                    _last_error[site] = "unparsable"
+        for ti, hhmm in _enabled_times(node):
+            # Every reader of these times (the overrun alarm, the
+            # don't-power-off-mid-queue guard, the plan) parses "HH:MM";
+            # a time that is not is skipped, and said once.
+            if hhmm is not None:
+                if hhmm not in days:
+                    times.append(hhmm)
+                days[hhmm] = _days([*days.get(hhmm, ()), *_days(ti.get("Days"))])
+                continue
+            site = f"time:{info.get('Name') or inst.get('uid')}:{ti['Time']}"
+            bad_now.add(site)
+            if site not in _last_error:
+                log.warning("队列 %s 的定时「%s」认不出是几点几分，这个时刻不看超时、不防关机",
+                            info.get("Name") or "?", ti["Time"])
+                _last_error[site] = "unparsable"
         entries = []
         for _, q in mastercfg.iter_nodes(node.get("QueueItem")):
             sid = str((q.get("Info") or {}).get("ScriptId") or "").strip()
@@ -248,12 +255,13 @@ def _queue_times(node: dict) -> list[str]:
     not the queue's timer is on. A skip for today turns the timer off (modes.py) and the
     plan then leaves the shift out, so the phone takes the time from here to keep showing
     it (App review 10-14: the skipped shift's row lost its time)."""
-    out = set()
-    for _, t in mastercfg.iter_nodes(node.get("TimeSet")):
-        ti = t.get("Info") or {}
-        if ti.get("Enabled") and ti.get("Time") and (hhmm := _hhmm(ti["Time"])) is not None:
-            out.add(hhmm)
-    return sorted(out)
+    return sorted({hhmm for _ti, hhmm in _enabled_times(node) if hhmm is not None})
+
+
+def _cfg_dir(automas_dir: Path | None) -> Path | None:
+    """AUTO-MAS's config folder, or None when there is no AUTO-MAS dir or no such folder."""
+    cfg_dir = Path(automas_dir) / "config" if automas_dir else None
+    return cfg_dir if cfg_dir and cfg_dir.is_dir() else None
 
 
 def schedule(automas_dir: Path | None) -> list[dict]:
@@ -261,10 +269,8 @@ def schedule(automas_dir: Path | None) -> list[dict]:
     Read rather than hard-coded, so a queue time changed in AUTO-MAS is the time
     the relay watches.
     """
-    if not automas_dir:
-        return []
-    cfg_dir = Path(automas_dir) / "config"
-    return _queues(cfg_dir) if cfg_dir.is_dir() else []
+    cfg_dir = _cfg_dir(automas_dir)
+    return _queues(cfg_dir) if cfg_dir else []
 
 
 # ok.po path -> (mtime_ns, its table): a table read once is kept until the file changes.
@@ -317,12 +323,10 @@ def _okww_farm_bit(daily: dict, zh: dict[str, str]) -> str:
     # Forgery and tacet names come from the shared tables (wuwa_forgery /
     # wuwa_tacet), always 1-based like the in-game F2 list.
     from ark_relay.core.wuwa_tables import wuwa_forgery, wuwa_tacet  # noqa: PLC0415 - avoids an import cycle
-    if which == "Forgery Challenge":
-        idx = int(daily.get("Which Forgery Challenge to Farm") or 1)
-        return f"体力刷 {wuwa_forgery.label(idx)}，出 {wuwa_forgery.reward(idx)}"
-    if which == "Tacet Suppression":
-        idx = int(daily.get("Which Tacet Suppression to Farm") or 1)
-        return f"体力刷 {wuwa_tacet.label(idx)}，出 {wuwa_tacet.reward(idx)}"
+    # The index key is "Which <which> to Farm" for both.
+    if (table := {"Forgery Challenge": wuwa_forgery, "Tacet Suppression": wuwa_tacet}.get(which)):
+        idx = int(daily.get(f"Which {which} to Farm") or 1)
+        return f"体力刷 {table.label(idx)}，出 {table.reward(idx)}"
     if which == "Simulation Challenge":
         tgt = str(daily.get("Material Selection") or "")
         tgt_zh = collector_okww._SIM_ZH.get(tgt, zh.get(tgt, tgt))
@@ -348,9 +352,8 @@ def _okww_nest_bit(daily: dict, nest: dict, adds: list[str],
     scope = (nest.get("Only Farm These Nests") or "").strip()
     # 「Only Farm These Nests」仅由中继的 OK-WW 覆盖补丁读取：
     # 补丁未贴上时直推企微群报警，日报严格省略该项，绝不把「⚠️ 补丁没贴上」塞进日报。
-    import os as _os  # noqa: PLC0415
     from ark_relay.features.okww_overlay import nest_patch_present  # noqa: PLC0415
-    patched = nest_patch_present(_os.environ.get("ARK_OKWW_DIR"))
+    patched = nest_patch_present(os.environ.get("ARK_OKWW_DIR"))
     if scope and patched is False:
         _say_once("nest_patch", scope,
                   "鸣潮残像聚落本该只打%s，但巢穴补丁没贴上，这一轮不会刷巢穴", scope)
@@ -459,7 +462,6 @@ def _weekly_boss_state() -> "tuple[bool | None, str]":
     bookkeeping (the weeklyboss module). None: it could not be read, which is
     neither 「明天会打」 nor 「本周已打满」."""
     try:
-        import os  # noqa: PLC0415
         from ark_relay.features.weeklyboss import WeeklyBossGate  # noqa: PLC0415
         state = Path(os.environ.get("ARK_STATE_DIR", "./ark-state"))
         v = WeeklyBossGate(state).settings()
@@ -648,10 +650,8 @@ _GAME_OF = GAME_ZH                 # features/run/runwatch.py reads plan._GAME_O
 def maintenance_lines(day) -> list[str]:
     """Server-maintenance notices for `day`, for tomorrow's plan."""
     try:
-        from datetime import datetime as _dt  # noqa: PLC0415
         from ark_relay.features import maintenance  # noqa: PLC0415
-        from ark_relay.core.config import SERVER_TZ  # noqa: PLC0415
-        at = _dt(day.year, day.month, day.day, 8, 46, tzinfo=SERVER_TZ)
+        at = datetime(day.year, day.month, day.day, 8, 46, tzinfo=SERVER_TZ)
         unread: list[str] = []
         wins = maintenance.today(at, failed=unread)
     except Exception as exc:  # noqa: BLE001
@@ -763,9 +763,7 @@ def next_plan(automas_dir: Path | None) -> str:
         return ""
 
     lines = ["📅 明日安排"]
-    from datetime import datetime as _dt, timedelta as _td  # noqa: PLC0415
-    from ark_relay.core.config import SERVER_TZ as _TZ  # noqa: PLC0415
-    lines += maintenance_lines((_dt.now(tz=_TZ) + _td(days=1)).date())
+    lines += maintenance_lines((datetime.now(tz=SERVER_TZ) + timedelta(days=1)).date())
     tomorrow = _tomorrow()
     for q in queues:
         times = [t for t in q["times"] if runs_at(q, t, tomorrow)]
@@ -844,19 +842,14 @@ def recent_due_queues(automas_dir: Path | None, now, window_minutes: int = 120) 
     The wait is not open-ended: a script that never runs (crashed, game would
     not start) is written off once the window has passed.
     """
-    if not automas_dir:
-        return []
-    cfg_dir = Path(automas_dir) / "config"
-    if not cfg_dir.is_dir():
+    if not (cfg_dir := _cfg_dir(automas_dir)):
         return []
     scripts = _scripts(cfg_dir)
     out: list[dict] = []
     for q in _queues(cfg_dir):
         for hhmm in q.get("times", []):
-            try:
-                hh, mm = (int(x) for x in hhmm.split(":"))
-            except ValueError:
-                continue
+            # Always "HH:MM": _queues keeps only times _hhmm could read.
+            hh, mm = (int(x) for x in hhmm.split(":"))
             # Yesterday's occurrence too: a 21:30 queue is still inside its
             # window at 00:10.
             due = None
@@ -894,7 +887,6 @@ def activity_countdown(automas_dir: Path | None, now=None,
     the event shop, with how long the reminder keeps showing; older ones are
     dropped.
     """
-    from datetime import datetime, timedelta, timezone  # noqa: PLC0415
     try:
         if cache_path is None:
             maa = script_dir(automas_dir, "MAA")
@@ -958,10 +950,7 @@ def script_dir(automas_dir: Path | None, kind: str) -> Path | None:
     AUTO-MAS already knows each script's install path, so it is not configured
     a second time.
     """
-    if not automas_dir:
-        return None
-    cfg_dir = Path(automas_dir) / "config"
-    if not cfg_dir.is_dir():
+    if not (cfg_dir := _cfg_dir(automas_dir)):
         return None
     for s in _scripts(cfg_dir).values():
         if s.get("kind") == kind and s.get("path"):

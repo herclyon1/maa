@@ -85,6 +85,12 @@ def _write_marker(state_dir, day: str, data: dict) -> None:
     atomic_write_text(f, json.dumps(data, ensure_ascii=False, indent=1))
 
 
+def _put(state_dir, day: str, marker: dict, script: str, ent: dict) -> None:
+    """Set `script`'s entry in the day's marker and write the marker."""
+    marker[script] = ent
+    _write_marker(state_dir, day, marker)
+
+
 def _day(t: datetime) -> str:
     return t.astimezone(SERVER_TZ).strftime("%Y-%m-%d")
 
@@ -666,9 +672,13 @@ def maa_work_done(eng, rec) -> str:
     """Why a whole-MAA make-up would spend sanity a second time; '' when the failed
     round never got going (and the make-up may run). maa_round_work_done over
     the held record."""
-    return maa_round_work_done(eng.state.read_ledger, {
-        "script": rec.script, "user": rec.user, "run_id": rec.run_id, "started": rec.started,
-        "failed_tasks": list(rec.failed_tasks or []), "raw": dict(rec.raw or {})})
+    return maa_round_work_done(eng.state.read_ledger, _held_row(rec))
+
+
+def _held_row(rec) -> dict:
+    """The held record in the shape of a ledger row (maa_round_work_done, maaend_round_only_gathering)."""
+    return {"script": rec.script, "user": rec.user, "run_id": rec.run_id, "started": rec.started,
+            "failed_tasks": list(rec.failed_tasks or []), "raw": dict(rec.raw or {})}
 
 
 def maa_round_work_done(read_ledger, last: dict, *, downtime: bool = False) -> str:
@@ -696,18 +706,11 @@ def maa_round_work_done(read_ledger, last: dict, *, downtime: bool = False) -> s
         ledger = read_ledger(_day(started_at))
     except Exception:  # noqa: BLE001
         return "账本读不出来，拿不准前面几次有没有打过仗"
-    earlier = []
-    for e in ledger:
-        if (e.get("script") != last.get("script") or e.get("user") != last.get("user")
-                or e.get("run_id") == last.get("run_id")):
-            continue
-        started = _at(e.get("started"))
-        if started is None:
-            return "账本里有一条没有开始时间，拿不准前面几次有没有打过仗"
-        if started < started_at:
-            earlier.append((started, e))
+    earlier, undated = _round_before(ledger, last, started_at)
+    if undated:
+        return "账本里有一条没有开始时间，拿不准前面几次有没有打过仗"
     first_start = started_at
-    for started, e in sorted(earlier, key=lambda x: x[0], reverse=True):
+    for started, e in earlier:
         if e.get("ok"):
             break                      # the round before this one; its spending was its own
         rows.append(e)
@@ -748,16 +751,30 @@ def maa_round_work_done(read_ledger, last: dict, *, downtime: bool = False) -> s
     return ""
 
 
+def _round_before(ledger: list, last: dict, started_at: datetime) -> tuple[list[tuple[datetime, dict]], bool]:
+    """(started, row) of the ledger's other attempts of `last`'s script and user that started
+    before `started_at`, latest first, and whether any of those rows has no start time."""
+    earlier, undated = [], False
+    for e in ledger:
+        if (e.get("script") != last.get("script") or e.get("user") != last.get("user")
+                or e.get("run_id") == last.get("run_id")):
+            continue
+        started = _at(e.get("started"))
+        if started is None:
+            undated = True
+        elif started < started_at:
+            earlier.append((started, e))
+    return sorted(earlier, key=lambda x: x[0], reverse=True), undated
+
+
 GATHERING = "自动采集"     # MaaEnd's AutoCollect task as its failure sentence names it, emoji stripped
 
 
 def maaend_only_gathering_left(eng, rec) -> str:
     """Why a whole MaaEnd make-up would only redo finished work; '' when it may run.
     maaend_round_only_gathering over the held record."""
-    return maaend_round_only_gathering(eng.state.read_ledger, {
-        "script": rec.script, "user": rec.user, "run_id": rec.run_id, "started": rec.started,
-        "failed_tasks": list(rec.failed_tasks or []), "raw": dict(rec.raw or {})},
-        history_dir=getattr(eng.cfg, "history_dir", None) or None)
+    return maaend_round_only_gathering(eng.state.read_ledger, _held_row(rec),
+                                       history_dir=getattr(eng.cfg, "history_dir", None) or None)
 
 
 def maaend_round_only_gathering(read_ledger, last: dict, history_dir=None) -> str:
@@ -776,14 +793,7 @@ def maaend_round_only_gathering(read_ledger, last: dict, history_dir=None) -> st
         log.warning("补跑：读终末地账本失败，保守按无法确认跳过整轮补跑", exc_info=True)
         return "账本读不出来，拿不准前面几次是不是只差自动采集"
     rows = [last]
-    earlier = []
-    for e in ledger:
-        if (e.get("script") != last.get("script") or e.get("user") != last.get("user")
-                or e.get("run_id") == last.get("run_id")):
-            continue
-        if (t := _at(e.get("started"))) is not None and t < started_at:
-            earlier.append((t, e))
-    for _, e in sorted(earlier, key=lambda x: x[0], reverse=True):
+    for _, e in _round_before(ledger, last, started_at)[0]:
         if e.get("ok"):
             break                      # the round before this one
         rows.append(e)
@@ -835,8 +845,7 @@ def _give_up(state_dir, day: str, marker: dict, script: str, note: str, run_id: 
     ent.update(result=GAVE_UP, note=note)
     if run_id and not ent.get("run_id"):
         ent["run_id"] = run_id
-    marker[script] = ent
-    _write_marker(state_dir, day, marker)
+    _put(state_dir, day, marker, script, ent)
 
 
 def _restore_at_top(eng, now: datetime, day: str, marker: dict) -> None:
@@ -934,14 +943,12 @@ def maybe_run(eng, now: datetime | None = None) -> bool:
             ok = False
             ent.update(result=GAVE_UP, note=f"母本读写出错（{type(exc).__name__}: {exc}）")
         if not ok:
-            marker[rec.script] = ent
-            _write_marker(state_dir, day, marker)
+            _put(state_dir, day, marker, rec.script, ent)
             log.warning("补跑：终末地这次不补（%s）", ent.get("note"))
             return False
     else:
         ent["tasks"] = ["整个 MAA"]
-    marker[rec.script] = ent
-    _write_marker(state_dir, day, marker)        # before the dispatch: a crash after it must not dispatch twice
+    _put(state_dir, day, marker, rec.script, ent)        # before the dispatch: a crash after it must not dispatch twice
     if rec.script == "MaaEnd":
         _kill_game()
     try:
@@ -956,8 +963,7 @@ def maybe_run(eng, now: datetime | None = None) -> bool:
                 log.warning("补跑：终末地派跑失败后母本没能改回")
         ent["result"] = COULDNT_RUN if tries < MAX_TRIES else GAVE_UP
         ent["note"] = msg
-        marker[rec.script] = ent
-        _write_marker(state_dir, day, marker)
+        _put(state_dir, day, marker, rec.script, ent)
         log.warning("补跑：%s 没派下去（第 %d 次，%s）", rec.script, tries, msg)
         return ent["result"] == COULDNT_RUN
     # The run has just been started: drop the cached "nothing runs" read so this
@@ -977,19 +983,16 @@ def _prepare_maaend(eng, rec, ent: dict, now: datetime) -> tuple[bool, dict]:
     if _master_file(cfg) is None:
         ent.update(result=GAVE_UP, tasks=[WHOLE_MAAEND], note="找不到终末地的母本")
         return False, ent
-    _, err = try_restore(cfg, eng.notifier)     # a leftover change is not the user's own master
-    if err or restore_broken(cfg.state_dir) or _narrow_file(cfg.state_dir).exists():
-        from ark_relay.core import texts  # noqa: PLC0415
-        ent.update(result=GAVE_UP, tasks=[WHOLE_MAAEND],
-                   note=texts.makeup_restore_skipped(err))
-        return False, ent
     from ark_relay.features import essence  # noqa: PLC0415
-    _, es_err = essence.try_restore(cfg, eng.notifier)
-    if es_err or essence.restore_broken(cfg.state_dir) or essence._narrow_file(cfg.state_dir).exists():
-        from ark_relay.core import texts  # noqa: PLC0415
-        ent.update(result=GAVE_UP, tasks=[WHOLE_MAAEND],
-                   note=texts.makeup_restore_skipped(es_err))
-        return False, ent
+    # A leftover change (the make-up's own, then essence's) is not the user's own master.
+    for put_back, broken, narrow_file in ((try_restore, restore_broken, _narrow_file),
+                                          (essence.try_restore, essence.restore_broken, essence._narrow_file)):
+        _, err = put_back(cfg, eng.notifier)
+        if err or broken(cfg.state_dir) or narrow_file(cfg.state_dir).exists():
+            from ark_relay.core import texts  # noqa: PLC0415
+            ent.update(result=GAVE_UP, tasks=[WHOLE_MAAEND],
+                       note=texts.makeup_restore_skipped(err))
+            return False, ent
     tasks, note = [WHOLE_MAAEND], ""
     if bag_full((rec.raw or {}).get("maaend_fail_causes")):
         changed, why_not = stash_first(cfg, rec.run_id, now)
@@ -1060,19 +1063,18 @@ def on_record(eng, rec) -> None:
         return
     from ark_relay.core import texts  # noqa: PLC0415
     stopped = bool((rec.raw or {}).get("manual_stop")) or any(texts.AUTOMAS_MANUAL_STOP in str(t) for t in (rec.failed_tasks or []))
+    ent["record"] = rec.run_id
+    ent["record_user"] = rec.user
+    ent["record_finished"] = rec.finished.astimezone(SERVER_TZ).isoformat()
     if is_upd_restart and not rec.ok and not stopped:
         ver = str((rec.raw or {}).get("maaend_update_restart") or "").strip()
         prev_vers = list(ent.get("update_versions") or [])
         restarts = int(ent.get("update_restarts") or 0)
-        ent["record"] = rec.run_id
-        ent["record_user"] = rec.user
-        ent["record_finished"] = rec.finished.astimezone(SERVER_TZ).isoformat()
         if (ver and ver in prev_vers) or restarts >= MAX_UPDATE_RESTARTS:
             ent["result"] = FAILED
             ent["note"] = (f"MaaEnd 重复安装同一版本 {ver} 后重启" if (ver and ver in prev_vers)
                            else f"MaaEnd 连续装新版重启超过 {MAX_UPDATE_RESTARTS} 次（最新 {ver}）")
-            marker[rec.script] = ent
-            _write_marker(eng.cfg.state_dir, day, marker)
+            _put(eng.cfg.state_dir, day, marker, rec.script, ent)
             log.info("补跑：%s %s 没成（%s）", rec.script, rec.run_id, ent["note"])
             return
         if ver and ver not in prev_vers:
@@ -1080,15 +1082,11 @@ def on_record(eng, rec) -> None:
         ent["update_versions"] = prev_vers
         ent["result"] = UPDATE_RESTARTED
         ent["note"] = f"补跑中又装新版 {ver} 后重启，接着再派一趟"
-        marker[rec.script] = ent
-        _write_marker(eng.cfg.state_dir, day, marker)
+        _put(eng.cfg.state_dir, day, marker, rec.script, ent)
         log.info("🔁 补跑：MaaEnd %s 又装新版 %s 后重启（已重派 %d/%d 次），接着再派一趟",
                  rec.run_id, ver, restarts, MAX_UPDATE_RESTARTS)
         return
     ent["result"] = OK if rec.ok and not stopped else FAILED
-    ent["record"] = rec.run_id
-    ent["record_user"] = rec.user
-    ent["record_finished"] = rec.finished.astimezone(SERVER_TZ).isoformat()
     if stopped:
         ent["note"] = STOPPED_NOTE
     elif not rec.ok:
@@ -1097,8 +1095,7 @@ def on_record(eng, rec) -> None:
         # A retry that went through: the failed attempt's note no longer applies;
         # what the preparation said (a full bag it could not clear first) still does.
         ent["note"] = ent.get("prep_note", "")
-    marker[rec.script] = ent
-    _write_marker(eng.cfg.state_dir, day, marker)
+    _put(eng.cfg.state_dir, day, marker, rec.script, ent)
     if ent["result"] != OK:
         log.info("补跑：%s %s 没成（%s）", rec.script, rec.run_id, ent.get("note"))
         return
@@ -1129,8 +1126,7 @@ def on_record(eng, rec) -> None:
         "rows": [[d, e.get("run_id"), bool(e.get("ok")), bool(e.get("incomplete"))]
                  for d, e in rows if e.get("run_id")],
     }
-    marker[rec.script] = ent
-    _write_marker(eng.cfg.state_dir, day, marker)
+    _put(eng.cfg.state_dir, day, marker, rec.script, ent)
     log.info("✅ 补跑：%s %s AUTO-MAS 记成功，等结果核对过了再记到之前那几次上", rec.script, rec.run_id)
 
 
@@ -1143,10 +1139,7 @@ def _pop_persisted_tie_up(state_dir, script: str, started: datetime, run_id: str
     """重启恢复：从 marker 里取回持久化的 tie_up 账目（并清掉 marker 上的 tie_up 字段）。"""
     if not state_dir or script not in SCRIPTS or started is None:
         return None
-    for d, marker in _recent(state_dir, started):
-        ent = marker.get(script)
-        if not isinstance(ent, dict) or ent.get("record") != run_id or ent.get("result") != OK:
-            continue
+    for d, marker, ent in _booked_ok(state_dir, script, started, run_id):
         tu = ent.pop("tie_up", None)
         if isinstance(tu, dict):
             _write_marker(state_dir, d, marker)
@@ -1159,6 +1152,15 @@ def _pop_persisted_tie_up(state_dir, script: str, started: datetime, run_id: str
     return None
 
 
+def _booked_ok(state_dir, script: str, started: datetime, run_id: str):
+    """(day, marker, entry) of each make-up of `script` on_record booked OK with the record
+    `run_id`, on the markers of `started`'s day and the day before (_recent)."""
+    for d, marker in _recent(state_dir, started):
+        ent = marker.get(script)
+        if isinstance(ent, dict) and ent.get("record") == run_id and ent.get("result") == OK:
+            yield d, marker, ent
+
+
 def _clear_persisted_tie_up(state_dir, day: str, script: str, run_id: str) -> None:
     if not state_dir:
         return
@@ -1166,8 +1168,7 @@ def _clear_persisted_tie_up(state_dir, day: str, script: str, run_id: str) -> No
     ent = marker.get(script)
     if isinstance(ent, dict) and ent.get("record") == run_id and "tie_up" in ent:
         ent.pop("tie_up", None)
-        marker[script] = ent
-        _write_marker(state_dir, day, marker)
+        _put(state_dir, day, marker, script, ent)
 
 
 def is_pending_ok(state_dir, rec) -> bool:
@@ -1182,9 +1183,7 @@ def is_pending_ok(state_dir, rec) -> bool:
     started = getattr(rec, "started", None)
     if script not in SCRIPTS or started is None or not state_dir:
         return False
-    return any(isinstance(ent := marker.get(script), dict)
-               and ent.get("record") == run_id and ent.get("result") == OK
-               for _, marker in _recent(state_dir, started))
+    return any(True for _ in _booked_ok(state_dir, script, started, run_id))
 
 
 def _undone_note(undone: str) -> str:
@@ -1209,8 +1208,7 @@ def _mark_outcome_failed(eng, day: str, script: str, run_id: str, undone: str) -
     ent["result"] = FAILED
     ent["note"] = f"{why}；{prep}" if prep else why
     ent.pop("tie_up", None)
-    marker[script] = ent
-    _write_marker(eng.cfg.state_dir, day, marker)
+    _put(eng.cfg.state_dir, day, marker, script, ent)
     return True
 
 
@@ -1233,15 +1231,12 @@ def after_outcome(eng, rec, undone: "str | None") -> None:
     if got is None:
         # Replay after a crash between on_record and _verify_outcome: on_record skipped
         # re-booking the same run_id, so still revert the marker on disk when undone.
-        if undone and getattr(rec, "script", None) in SCRIPTS and getattr(rec, "started", None) is not None:
-            for d, marker in _recent(eng.cfg.state_dir, rec.started):
-                ent = marker.get(rec.script)
-                if isinstance(ent, dict) and ent.get("record") == run_id and ent.get("result") == OK:
-                    _mark_outcome_failed(eng, d, rec.script, run_id, undone)
-                    log.info("补跑：%s %s AUTO-MAS 记成功，但结果核对没过，改记为补跑没成、之前那几次不算补上",
-                             rec.script, rec.run_id)
-                    break
-        return
+        if not (undone and getattr(rec, "script", None) in SCRIPTS and getattr(rec, "started", None) is not None):
+            return
+        found = next(_booked_ok(eng.cfg.state_dir, rec.script, rec.started, run_id), None)
+        if found is None:
+            return
+        got = (found[0], rec.script, [], "")
     day, script, rows, when = got
     if undone:
         _mark_outcome_failed(eng, day, script, run_id, undone)
