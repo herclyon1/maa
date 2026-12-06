@@ -215,12 +215,8 @@ def is_wingui_launch_blocked(cmd_line: str) -> bool:
     if is_shutdown_cmd(s):
         return True
     exe = s.split(" -- ", 1)[0].strip().strip('"').strip("'")
-    if _WINGUI_BLOCKED_EXE.search(exe):
-        return True
     first = s.split(None, 1)[0].strip('"').strip("'")
-    if _WINGUI_BLOCKED_EXE.search(first):
-        return True
-    return False
+    return bool(_WINGUI_BLOCKED_EXE.search(exe) or _WINGUI_BLOCKED_EXE.search(first))
 
 
 def _ver_int(raw: str) -> int:
@@ -352,6 +348,12 @@ def _manifest_stale_non_notes(repo: Path, cur_ver: int) -> str | None:
     return None
 
 
+def _git_ok(repo: Path, *args: str, timeout: int = 10) -> bool:
+    """True when `git -C repo <args>` exits 0."""
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True,
+                          timeout=timeout).returncode == 0
+
+
 def check_ssh1(repo: Path, user_at: str) -> str | None:
     cur_ver, err = _probe_remote_version(user_at)
     if err or cur_ver <= 0:
@@ -361,30 +363,14 @@ def check_ssh1(repo: Path, user_at: str) -> str | None:
         vers = "、".join(f"v{x.get('version', '?')}" for x in rem[:4])
         return f"仍有待上机实装版本未核销：{vers}（机上当前 v{cur_ver}）"
     tag = f"relay-{cur_ver}"
-    has_tag = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "-q", "--verify", f"refs/tags/{tag}"],
-        capture_output=True, text=True, timeout=10,
-    ).returncode == 0
-    if not has_tag:
+    if not _git_ok(repo, "rev-parse", "-q", "--verify", f"refs/tags/{tag}"):
         return _manifest_stale_non_notes(repo, cur_ver)
     for ref in ("HEAD", "main", "origin/main"):
-        exists = subprocess.run(
-            ["git", "-C", str(repo), "rev-parse", "-q", "--verify", ref],
-            capture_output=True, text=True, timeout=10,
-        ).returncode == 0
-        if not exists:
+        if not _git_ok(repo, "rev-parse", "-q", "--verify", ref):
             continue
-        is_anc = subprocess.run(
-            ["git", "-C", str(repo), "merge-base", "--is-ancestor", ref, tag],
-            capture_output=True, text=True, timeout=10,
-        ).returncode == 0
-        if is_anc:
+        if _git_ok(repo, "merge-base", "--is-ancestor", ref, tag):
             continue
-        diff = subprocess.run(
-            ["git", "-C", str(repo), "diff", "--quiet", f"{tag}...{ref}", "--", *RUNTIME_PATHS],
-            capture_output=True, text=True, timeout=15,
-        )
-        if diff.returncode != 0:
+        if not _git_ok(repo, "diff", "--quiet", f"{tag}...{ref}", "--", *RUNTIME_PATHS, timeout=15):
             return f"分支 {ref} 领先于机上 {tag} 且包含未上机部署的中继运行改动"
     return None
 
@@ -473,16 +459,30 @@ def log_override(caller: str, reason: str) -> bool:
     return True
 
 
+def _arg(argv: list[str], i: int) -> str:
+    return argv[i] if len(argv) > i else ""
+
+
+def _py_file_is_shutdown(path: str, extra: str) -> bool:
+    return is_shutdown_py_source(Path(path).read_text(encoding="utf-8", errors="replace"), extra)
+
+
+def _refuse_rc(why: str | None) -> int:
+    """5 with the reason on stderr when a check refuses; 0 when it passes."""
+    if why:
+        print(why, file=sys.stderr)
+        return 5
+    return 0
+
+
 def _run_preflight(argv: list[str]) -> int:
     kind, caller, repo_s, user_at, busy, out_file = argv[1:7]
     if kind in ("ps", "cmd"):
         is_sd = is_shutdown_cmd(sys.stdin.read())
     elif kind in ("py", "py1"):
-        py_path = Path(argv[7])
-        extra = argv[8] if len(argv) > 8 else ""
-        is_sd = is_shutdown_py_source(py_path.read_text(encoding="utf-8", errors="replace"), extra)
+        is_sd = _py_file_is_shutdown(argv[7], _arg(argv, 8))
     elif kind == "launch":
-        is_sd = is_wingui_launch_blocked(argv[7] if len(argv) > 7 else "")
+        is_sd = is_wingui_launch_blocked(_arg(argv, 7))
     else:
         return 2
     if not is_sd:
@@ -494,7 +494,7 @@ def _run_preflight(argv: list[str]) -> int:
         print(f"{caller}: shutdown guard overridden: {override}", file=sys.stderr)
         return 0
     if kind == "launch":
-        print(f"{caller}: 拒绝通过 launch 启动高危或关机相关程序：{argv[7] if len(argv) > 7 else ''}。", file=sys.stderr)
+        print(f"{caller}: 拒绝通过 launch 启动高危或关机相关程序：{_arg(argv, 7)}。", file=sys.stderr)
         return 5
     repo = Path(repo_s)
     if why := check_local(repo):
@@ -522,35 +522,19 @@ def main(argv: list[str]) -> int:
             text = sys.stdin.read() if len(argv) < 3 else argv[2]
             return 0 if is_shutdown_cmd(text) else 1
         if kind in ("py", "py1"):
-            p = Path(argv[2])
-            extra = argv[3] if len(argv) > 3 else ""
-            return 0 if is_shutdown_py_source(p.read_text(encoding="utf-8", errors="replace"), extra) else 1
+            return 0 if _py_file_is_shutdown(argv[2], _arg(argv, 3)) else 1
         if kind == "launch":
-            text = argv[2] if len(argv) > 2 else ""
-            return 0 if is_wingui_launch_blocked(text) else 1
+            return 0 if is_wingui_launch_blocked(_arg(argv, 2)) else 1
         return 2
     if cmd == "check-local":
-        repo = Path(argv[1])
-        why = check_local(repo)
-        if why:
-            print(why, file=sys.stderr)
-            return 5
-        return 0
+        return _refuse_rc(check_local(Path(argv[1])))
     if cmd == "check-ssh1":
-        repo = Path(argv[1])
-        user_at = argv[2]
-        why = check_ssh1(repo, user_at)
-        if why:
-            print(why, file=sys.stderr)
-            return 5
-        return 0
+        return _refuse_rc(check_ssh1(Path(argv[1]), argv[2]))
     if cmd == "ps-snippet":
-        busy = argv[1]
-        out_file = argv[2] if len(argv) > 2 else ""
-        sys.stdout.write(ps_atomic_guard_snippet(busy, out_file))
+        sys.stdout.write(ps_atomic_guard_snippet(argv[1], _arg(argv, 2)))
         return 0
     if cmd == "log-override":
-        return 0 if log_override(argv[1], argv[2] if len(argv) > 2 else "") else 5
+        return 0 if log_override(argv[1], _arg(argv, 2)) else 5
     return 2
 
 

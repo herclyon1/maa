@@ -123,6 +123,27 @@ def wait_for_line(log: Path, line: str, after: int, seconds: int) -> bool:
     return False
 
 
+def size(p: Path) -> int:
+    return p.stat().st_size if p.exists() else 0
+
+
+def build(pkg: dict, setup: Path, out_tail: int = 4000) -> str:
+    """Stage 1, "" or why it failed. The installer compiles a staged folder (embedded Python,
+    packages, code), so it is built by the package's own build script, not by ISCC on the
+    .iss alone; the newest one built is copied to `setup`."""
+    if not ISCC.exists():
+        return f"{ISCC} not on this runner"
+    r = run([sys.executable if a == "python" else str(ROOT / a) if a.endswith(".py") else a
+             for a in pkg["build"]] + ["--iscc", str(ISCC)],
+            timeout=1800)
+    print(r.stdout[-out_tail:] + r.stderr[-2000:])
+    built = sorted(ROOT.glob(pkg["setup_exe_glob"]))
+    if r.returncode != 0 or not built:
+        return f"build exit {r.returncode}"
+    shutil.copy2(built[-1], setup)
+    return ""
+
+
 def main() -> int:
     pkg = json.loads((HANDOVER / "package-items.json").read_text(encoding="utf-8"))
     sys.path.insert(0, str(HANDOVER))
@@ -134,21 +155,10 @@ def main() -> int:
     for d in ("fake-automas/history", "fake-maa", "fake-maaend", "fake-okww"):
         (OUT / d).mkdir(parents=True, exist_ok=True)
 
-    # The installer compiles a staged folder (embedded Python, packages, code), so it is
-    # built by the package's own build script, not by ISCC on the .iss alone.
-    if not ISCC.exists():
-        say("1 build", False, f"{ISCC} not on this runner")
+    why = build(pkg, OUT / "setup.exe")
+    say("1 build", not why, why)
+    if why:
         return 1
-    r = run([sys.executable if a == "python" else str(ROOT / a) if a.endswith(".py") else a
-             for a in pkg["build"]] + ["--iscc", str(ISCC)],
-            timeout=1800)
-    print(r.stdout[-4000:] + r.stderr[-2000:])
-    built = sorted(ROOT.glob(pkg["setup_exe_glob"]))
-    if r.returncode != 0 or not built:
-        say("1 build", False, f"build exit {r.returncode}")
-        return 1
-    shutil.copy2(built[-1], OUT / "setup.exe")
-    say("1 build", True)
 
     # The test .env before the install, as on the game machine, where the data folder
     # and its .env are there before the package: the installer waits for the relay to
@@ -192,7 +202,7 @@ def main() -> int:
     print(r.stdout + r.stderr)
     say("4a task set to run without a logon session (test only)", r.returncode == 0)
     log = Path(pkg["log_file"])
-    start = log.stat().st_size if log.exists() else 0
+    start = size(log)
     main_proc = None
     r = run(["schtasks", "/run", "/tn", task])
     up = r.returncode == 0 and wait_for_line(log, pkg["startup_log_line"], start, 120)
@@ -235,7 +245,7 @@ def main() -> int:
         failed = True
     wd_log = Path(pkg["data_dir"]) / "watchdog.log"
     time.sleep(5)                      # its first check is 30 s after the start
-    wd_start = wd_log.stat().st_size if wd_log.exists() else 0
+    wd_start = size(wd_log)
     pids = main_pids(pkg["main_process_match"])
     for pid in pids:
         run(["taskkill", "/PID", str(pid), "/F"])
@@ -348,7 +358,7 @@ def restart_after_update(pkg: dict, inst: Path, inst_py: str, log: Path) -> bool
                              exclude=("relaunch", "launch.py stop", 'launch.py" stop')))
 
     old = relay()
-    start = log.stat().st_size if log.exists() else 0
+    start = size(log)
     # End the old relay the way an update ends it from the helper's side: the process is
     # gone and its mutex with it. Not `launch.py stop`: the relay here runs as SYSTEM (4a)
     # and the runner's admin may not open its stop event (SYSTEM's default DACL), so stop
@@ -398,13 +408,13 @@ def run_main_once(pkg: dict) -> None:
     print(out[-4000:])
 
 
-def keep_logs() -> None:
-    """The relay's, the watchdog's and switch.py's logs next to ours, for the artifact."""
+def keep_logs(out: Path = OUT) -> None:
+    """The relay's, the watchdog's and switch.py's logs next to ours (in `out`), for the artifact."""
     pkg = json.loads((HANDOVER / "package-items.json").read_text(encoding="utf-8"))
     for name in ("relay.log", "watchdog.log", "switch.log"):
         src = Path(pkg["data_dir"]) / name
         if src.exists():
-            shutil.copy2(src, OUT / f"data-{name}")
+            shutil.copy2(src, out / f"data-{name}")
 
 
 if __name__ == "__main__":

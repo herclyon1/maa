@@ -46,6 +46,8 @@ except ImportError as exc:  # 缺 lib/host_env.py 就大声报错退出，不猜
     print(f"publish-cos.py: 找不到 lib/host_env.py（游戏机地址的唯一出处），不知道该连哪台机器：{exc}", file=sys.stderr)
     raise SystemExit(1) from None
 import powercut_guard as _pcg  # noqa: E402  same lib/ as host_env: a missing file fails loudly (fail-closed)
+# The pending-deploy list's one location: the shutdown guard reconciles what this records.
+from shutdown_guard import pending_deploy_path as _pending_deploy_path  # noqa: E402
 
 try:
     from ark_relay.features.evidence import Cos
@@ -85,6 +87,17 @@ def _client() -> Cos:
 # went through both times (18.9 s and 57.4 s). One try was the whole budget,
 # so a passing failure left the boot-time door on the old version.
 _PUT_WAITS = (5, 15, 30)
+
+
+def _ready_client() -> "Cos | None":
+    cos = _client()
+    try:
+        reason = cos.probe()
+    except OSError as exc:      # URLError is an OSError; probe() raises a failed connection (11-08)
+        reason = f"连不上 COS（{getattr(exc, 'reason', exc)}）"
+    if reason:
+        print(f"✗ {reason}")
+    return None if reason else cos
 
 
 def _put(cos: Cos, key: str, data: bytes, ctype: str) -> None:
@@ -137,10 +150,6 @@ def stale_files(manifest: dict) -> list[str]:
 # 默认地址只在 lib/host_env.py 写一份，这里沿用原名字给旧引用用
 DEFAULT_GAME_HOST = _host_env.DEFAULT_GAME_HOST
 _LAST_PROBE = [""]
-
-
-def _pending_deploy_path() -> Path:
-    return Path(os.environ.get("ARK_PENDING_DEPLOY") or (Path.home() / ".cache/ark-relay/pending_deploy.json"))
 
 
 def _record_pending_deploy(ver: int) -> None:
@@ -225,13 +234,8 @@ def main(argv: list[str]) -> int:
         print(USAGE)
         return 0 if args in (["--help"], ["-h"]) else 2
     if "--check" in argv:
-        cos = _client()
-        try:
-            reason = cos.probe()
-        except OSError as exc:      # URLError is an OSError; probe() raises a failed connection (11-08)
-            reason = f"连不上 COS（{getattr(exc, 'reason', exc)}）"
-        if reason:
-            print(f"✗ {reason}")
+        cos = _ready_client()
+        if cos is None:
             return 1
         data = _get(cos, COS_LATEST)
         print("COS latest.json:", data.decode() if data else "（没有）")
@@ -242,13 +246,8 @@ def main(argv: list[str]) -> int:
         if block := _online_check(ver):
             print(f"✗ {block}")
             return 1
-    cos = _client()
-    try:
-        reason = cos.probe()
-    except OSError as exc:      # URLError is an OSError; probe() raises a failed connection (11-08)
-        reason = f"连不上 COS（{getattr(exc, 'reason', exc)}）"
-    if reason:
-        print(f"✗ {reason}")
+    cos = _ready_client()
+    if cos is None:
         return 1
     # The machine drops the whole bundle when one file it needs is off by a byte
     # (selfupdate._cos_bundle). Until 2026-09-29 deploy-relay.sh emptied

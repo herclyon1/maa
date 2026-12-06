@@ -310,8 +310,7 @@ if ($cmd -like 'launch*') {
     $p = Get-Process -Name $proc -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($null -eq $p) { $log += "ERR 进程 $proc 不在，按键跳过" }
   }
-  if ($null -eq $p) {
-  } else {
+  if ($null -ne $p) {
     $h = $p.MainWindowHandle
     $log += "hwnd=$h title=$($p.MainWindowTitle)"
     if ($h -ne 0) {
@@ -633,7 +632,6 @@ DEST="${ARG:-}"
 # 这些动作的第二个参数是动作内容，不是输出路径。漏一个就会拿动作串当文件名
 # （2026-08-29 加 seq 时就漏了，截图存成了「focus; wait 800; ...」这个文件）。
 case "$ACTION" in key|click|launch|scroll|look|hold|seq) DEST="" ;; esac
-[ "$ACTION" = "focus" ] && DEST="${2:-}"
 DEST="${DEST:-$TMPDIR/wingui-$(date +%H%M%S).png}"
 if ! scp -q -o ConnectTimeout=30 "${USER_AT}:C:/ProgramData/ark-gui.png" "$DEST"; then
   echo "✋ 截图取不回来。" >&2

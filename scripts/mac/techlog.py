@@ -330,12 +330,11 @@ def cmd_red(n_days: int) -> int:
 
 
 def cmd_show(day: str) -> int:
-    if not DAY_RE.match(day):
-        print("日期要写成 YYYY-MM-DD", file=sys.stderr)
-        return 1
     try:
-        d = date.fromisoformat(day)
+        d = date.fromisoformat(day) if DAY_RE.match(day) else None
     except ValueError:
+        d = None
+    if d is None:
         print("日期要写成 YYYY-MM-DD", file=sys.stderr)
         return 1
     try:

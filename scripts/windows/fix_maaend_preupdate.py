@@ -38,14 +38,13 @@ WANT_TAKEOVER = True
 WANT_CHANNEL = mastercfg.MAAEND_PREUPDATE_WANT_CHANNEL
 
 
-def check_hardlock(hardlock_file: Path = DEFAULT_HARDLOCK, *, explicit: bool | None = None) -> str:
+def check_hardlock(hardlock_file: Path = DEFAULT_HARDLOCK) -> str:
     """Return non-empty lock reason if writes are forbidden; '' when unlocked.
 
     Delegates directly to `ark_relay.features.hardlock.active(state_dir, "relay")`
     so sticky state.json locks, corrupt files, and forged `locked:false`/`unlocked:true`
     files are all refused fail-closed. Also enforces `LOCKED_UNAVAILABLE.flag`.
     """
-    _ = explicit
     state_dir = hardlock_file.parent
     flag = state_dir.parent / "LOCKED_UNAVAILABLE.flag"
     if flag.exists():

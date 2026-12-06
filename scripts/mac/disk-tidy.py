@@ -164,7 +164,6 @@ GEMINI_PROTECTED_PREFIXES = ("084474b4", "fe823e8f", "44e73229")
 GEMINI_BRAIN_REF = re.compile(rf"\.gemini/antigravity/brain/({UUID_RX})")
 
 
-
 # The os module has PRIO_DARWIN_PROCESS from Python 3.12 on; deploy-relay.sh runs some of these scripts with
 # the system python3 (3.9), where reading it raised AttributeError. 4 is its value in <sys/resource.h>.
 PRIO_DARWIN_PROCESS = getattr(os, "PRIO_DARWIN_PROCESS", 4)
@@ -265,6 +264,11 @@ def ago(path: str) -> str:
     return f"{h:.1f} h ago"
 
 
+def changed_why(env: Env, path: str, hours: float) -> str | None:
+    """"changed <age>" when anything under path changed within `hours`, else None."""
+    return f"changed {ago(path)}" if changed_since(path, env.cutoff(hours)) else None
+
+
 @dataclass
 class Env:
     """Where things live. Everything derives from HOME plus three overridable roots."""
@@ -335,7 +339,6 @@ class Worktree:
     repo: str
     path: str
     head: str = ""
-    branch: str = ""
     locked: bool = False
     prunable: bool = False
 
@@ -519,6 +522,14 @@ def tracked_files(repos: list[str]) -> dict[str, list[str]]:
     return out
 
 
+def tracked_ending(ctx: Ctx, repo: str, suffix: str) -> list[str]:
+    """Tracked files of repo whose path ends with suffix: from the snapshot, else `git ls-files`."""
+    if repo in ctx.repo_files:
+        return [f for f in ctx.repo_files[repo] if f.endswith(suffix)]
+    r = git(repo, "ls-files", "-z", "--", "*" + suffix)
+    return [f for f in r.stdout.split("\0") if f] if r is not None and r.returncode == 0 else []
+
+
 def ref_files(env: Env, repos: list[str], repo_files: dict[str, list[str]] | None = None) -> list[Path]:
     """Files that may reuse a path: hooks, active scripts under ~/Money (outside BOARD/),
     active Claude memory notes (~/.claude/projects/*/memory/*.md), and every repo's tracked code."""
@@ -587,8 +598,7 @@ def references(env: Env, repos: list[str],
         except OSError:
             continue
         text = read_text(f)
-        for gid in GEMINI_BRAIN_REF.findall(text):
-            gemini_ids.add(gid)
+        gemini_ids.update(GEMINI_BRAIN_REF.findall(text))
         for sid, entry in TMP_REF.findall(text):
             ids.add(sid)
             entry = entry.rstrip(".:")
@@ -639,8 +649,6 @@ def worktrees(repo: str) -> list[Worktree]:
                 wt.path = norm(val)
             elif key == "HEAD":
                 wt.head = val
-            elif key == "branch":
-                wt.branch = val.removeprefix("refs/heads/")
             elif key == "locked":
                 wt.locked = True
             elif key == "prunable":
@@ -933,8 +941,7 @@ def derived_data(env: Env, ctx: Ctx, rule: str, hours: float) -> list[Item]:
     except OSError:
         return []
     for d in dirs:
-        why = (f"changed {ago(str(d))}" if changed_since(str(d), env.cutoff(hours)) else None) \
-            or guard(env, ctx, str(d))
+        why = changed_why(env, str(d), hours) or guard(env, ctx, str(d))
         items.append(keep(rule, str(d), why) if why else Item(rule, str(d)))
     return items
 
@@ -962,7 +969,7 @@ def rule_shared_derived_caches(env: Env, ctx: Ctx) -> list[Item]:
         if not d.is_dir():
             continue
         why = (f"build running ({', '.join(sorted(running))})" if running else None) \
-            or (f"changed {ago(str(d))}" if changed_since(str(d), env.cutoff(ACTIVE_HOURS)) else None) \
+            or changed_why(env, str(d), ACTIVE_HOURS) \
             or guard(env, ctx, str(d))
         items.append(keep(rule, str(d), why) if why else Item(rule, str(d)))
     return items
@@ -978,12 +985,7 @@ def gradle_in_use(env: Env, ctx: Ctx) -> set[str]:
         if m:
             out.add(m.group(0))
     for repo in ctx.repos:
-        if repo in ctx.repo_files:
-            files = [f for f in ctx.repo_files[repo] if f.endswith("gradle-wrapper.properties")]
-        else:
-            r = git(repo, "ls-files", "-z", "--", "*gradle-wrapper.properties")
-            files = [f for f in r.stdout.split("\0") if f] if r is not None and r.returncode == 0 else []
-        for f in files:
+        for f in tracked_ending(ctx, repo, "gradle-wrapper.properties"):
             out.update(WRAPPER_URL.findall(read_text(Path(repo, f))))
     return out
 
@@ -1003,7 +1005,7 @@ def rule_old_gradle(env: Env, ctx: Ctx) -> list[Item]:
         for d in dirs:
             why = ("cannot tell which Gradle version is in use" if not current else None) \
                 or (f"version in use ({', '.join(sorted(current))})" if d.name in current else None) \
-                or (f"changed {ago(str(d))}" if changed_since(str(d), env.cutoff(STALE_HOURS)) else None) \
+                or changed_why(env, str(d), STALE_HOURS) \
                 or guard(env, ctx, str(d))
             items.append(keep(rule, str(d), why) if why else Item(rule, str(d)))
     return items
@@ -1018,7 +1020,7 @@ def gradle_transforms(env: Env, ctx: Ctx, rule: str, hours: float) -> list[Item]
         return []
     for d in dirs:
         why = ("a Gradle build or daemon is running" if ctx.gradle_running else None) \
-            or (f"changed {ago(str(d))}" if changed_since(str(d), env.cutoff(hours)) else None) \
+            or changed_why(env, str(d), hours) \
             or guard(env, ctx, str(d))
         items.append(keep(rule, str(d), why) if why else Item(rule, str(d)))
     return items
@@ -1067,12 +1069,7 @@ def rule_old_swift_toolchains(env: Env, ctx: Ctx) -> list[Item]:
     in_use = str(cfg.get("inUse") or "")
     pins = set()
     for repo in ctx.repos:
-        if repo in ctx.repo_files:
-            files = [f for f in ctx.repo_files[repo] if f.endswith(".swift-version")]
-        else:
-            r = git(repo, "ls-files", "-z", "--", "*.swift-version")
-            files = [f for f in r.stdout.split("\0") if f] if r is not None and r.returncode == 0 else []
-        for f in files:
+        for f in tracked_ending(ctx, repo, ".swift-version"):
             pins.add(read_text(Path(repo, f)).strip())
     for v in cfg.get("installedToolchains") or []:
         tc = env.toolchains / f"swift-{v}-RELEASE.xctoolchain"
@@ -1228,7 +1225,7 @@ def rule_known_build_outputs(env: Env, ctx: Ctx) -> list[Item]:
     for p in env.known_outputs():
         if not p.exists():
             continue
-        why = f"changed {ago(str(p))}" if changed_since(str(p), env.cutoff(STALE_HOURS)) else None
+        why = changed_why(env, str(p), STALE_HOURS)
         top = run(["git", "-C", str(p.parent), "rev-parse", "--show-toplevel"])
         if not why and top is not None and top.returncode == 0:
             ign = git(top.stdout.strip(), "check-ignore", "-q", str(p))
@@ -1242,7 +1239,7 @@ def rule_known_build_outputs(env: Env, ctx: Ctx) -> list[Item]:
 def money_dd(env: Env, ctx: Ctx, rule: str, hours: float) -> list[Item]:
     items = []
     for p in ctx.money_dd:
-        why = (f"changed {ago(p)}" if changed_since(p, env.cutoff(hours)) else None) \
+        why = changed_why(env, p, hours) \
             or ("a tool, hook or repo file names its path (reused)" if sorted_hit(ctx.ref_paths, p) else None) \
             or (f"a tool builds into a folder of this name (-derivedDataPath .../{os.path.basename(p)})"
                 if os.path.basename(p) in ctx.dd_names else None) \
@@ -1277,8 +1274,7 @@ def cache_item(env: Env, ctx: Ctx, rule: str, path: Path, tool: str, cmd: list[s
         return []
     if shutil.which(tool) is None:
         return [keep(rule, str(path), f"{tool} not found")]
-    why = (f"changed {ago(str(path))}" if changed_since(str(path), env.cutoff(idle_hours)) else None) \
-        or guard(env, ctx, str(path))
+    why = changed_why(env, str(path), idle_hours) or guard(env, ctx, str(path))
     if why:
         return [keep(rule, str(path), why)]
     return [Item(rule, str(path), action="cmd", cmd=[shutil.which(tool) or tool, *cmd[1:]],
@@ -1311,8 +1307,7 @@ def rule_pyright_cache(env: Env, ctx: Ctx) -> list[Item]:
     p = env.home / ".cache/pyright-python"
     if not p.is_dir():
         return []
-    why = (f"changed {ago(str(p))}" if changed_since(str(p), env.cutoff(STALE_HOURS)) else None) \
-        or guard(env, ctx, str(p))
+    why = changed_why(env, str(p), STALE_HOURS) or guard(env, ctx, str(p))
     return [keep("pyright-cache", str(p), why) if why else Item("pyright-cache", str(p))]
 
 
@@ -1563,15 +1558,14 @@ def apply_one(env: Env, ctx: Ctx, it: Item) -> str | None:
             return f"refused at removal time: {why}"
     if it.action == "trash":
         try:
-            trash_dir = env.home / ".Trash"
-            trash_dir.mkdir(parents=True, exist_ok=True)
+            env.trash.mkdir(parents=True, exist_ok=True)
             stamp = time.strftime("%Y%m%d_%H%M%S")
             base = os.path.basename(it.path.rstrip("/"))
-            dst = trash_dir / f"disk_tidy_{it.rule}_{stamp}_{base}"
+            dst = env.trash / f"disk_tidy_{it.rule}_{stamp}_{base}"
             n = 1
             while dst.exists():
                 n += 1
-                dst = trash_dir / f"disk_tidy_{it.rule}_{stamp}_{n}_{base}"
+                dst = env.trash / f"disk_tidy_{it.rule}_{stamp}_{n}_{base}"
             shutil.move(it.path, str(dst))
         except OSError as e:
             return f"trash move failed: {e}"
@@ -1616,10 +1610,9 @@ def rotate_out_log(path: Path, max_bytes: int = OUT_LOG_MAX_BYTES) -> bool:
         with path.open("rb") as src:
             src.seek(max(0, st.st_size - max_bytes))
             tail = src.read()
-        if st.st_size > max_bytes:
-            nl = tail.find(b"\n")
-            if nl >= 0:
-                tail = tail[nl + 1:]
+        nl = tail.find(b"\n")
+        if nl >= 0:
+            tail = tail[nl + 1:]
         with tmp.open("wb") as dst:
             dst.write(tail)
         tmp.replace(backup)
