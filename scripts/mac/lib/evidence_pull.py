@@ -19,8 +19,6 @@ Files land in <dest root>/<run_id with / as _>/.
 """
 from __future__ import annotations
 
-import hashlib
-import hmac
 import json
 import sys
 import time
@@ -42,22 +40,15 @@ def env(path: Path) -> dict:
 
 
 def cos_get(e: dict, u: dict, dest: Path) -> None:
-    sid, skey = e["COS_SECRET_ID"], e["COS_SECRET_KEY"]
-    bucket, region = e["COS_BUCKET"], e["COS_REGION"]
-    host = f"{bucket}.cos.{region}.myqcloud.com"
-    key = u["key"]
-    start = int(time.time()) - 60
-    kt = f"{start};{start + 3600}"
-    sign_key = hmac.new(skey.encode(), kt.encode(), hashlib.sha1).hexdigest()
-    path = "/" + urllib.parse.quote(key, safe="/")
-    http_string = f"get\n{path}\n\nhost={host}\n"
-    sts = f"sha1\n{kt}\n{hashlib.sha1(http_string.encode()).hexdigest()}\n"
-    sig = hmac.new(sign_key.encode(), sts.encode(), hashlib.sha1).hexdigest()
-    auth = (f"q-sign-algorithm=sha1&q-ak={sid}&q-sign-time={kt}&q-key-time={kt}"
-            f"&q-header-list=host&q-url-param-list=&q-signature={sig}")
-    req = urllib.request.Request(f"https://{host}{path}", headers={"Authorization": auth})
-    with urllib.request.urlopen(req, timeout=600) as r:
-        (dest / u["name"]).write_bytes(r.read())
+    relay_dir = str(Path(__file__).resolve().parents[3] / "relay")
+    if relay_dir not in sys.path:
+        sys.path.insert(0, relay_dir)
+    from ark_relay.features.evidence import Cos  # noqa: PLC0415
+    cos = Cos(e["COS_SECRET_ID"], e["COS_SECRET_KEY"], e["COS_BUCKET"], e["COS_REGION"])
+    data, err = cos.get(u["key"], timeout=600)
+    if data is None:
+        raise SystemExit(f"  ✗ {u['name']}（腾讯云拉取失败：{err}）")
+    (dest / u["name"]).write_bytes(data)
     print(f"  ✓ {u['name']}（腾讯云）")
 
 

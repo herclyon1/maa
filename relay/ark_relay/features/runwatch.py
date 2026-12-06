@@ -486,7 +486,7 @@ def check_config_skips(eng, refusals: list[ConfigSkip], now: datetime) -> list[C
                 continue
         game = plan._GAME_OF.get(kind, kind)
         title = texts.missing(texts.not_run_in(kind, queue or "手动开的一趟"))
-        body = texts.config_skip_body(game, texts.config_skip_why(ref.reason), both_clocks(ref.at), queue)
+        body = (f"AUTO-MAS 开跑前检查没过：{texts.config_skip_why(ref.reason)}。\n{game}这一项 {both_clocks(ref.at)} 没开跑就被跳过了，游戏没开，{f'{queue}这一班的' if queue else '这一趟的'}{game}没做。\n设置不改的话，下次排到它还会一样被跳过，要有人去改。")
         if hand:
             body = texts.HAND_STARTED_NOTE + "\n" + body
         if errs := eng.notifier.send(title, body, alert=True):

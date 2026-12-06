@@ -188,7 +188,7 @@ class Watchdog:
         """
         if self._crash:
             m = _CODE.search(self._crash)
-            return texts.maaend_crash_reason(m.group(1) if m else ""), False
+            return (f"判定原因：MaaEnd 的插件 agent\\go-service.exe 崩溃了{f'（错误码 {m.group(1)}）' if m else '（原文在 debug\\go-service.stderr.log）'}，之后 MaaEnd 不会再往下走。"), False
 
         quiet_s = now - max(self._progress_at, self._pid_seen_at)
         has_progress = self._saw_progress_for_pid()

@@ -385,7 +385,7 @@ def _gathering_retry_note(eng, rec: RunRecord, msg: str) -> str:
     except Exception:  # the alarm must go out; the usual words then
         log.info("没读出 %s 哪几条采集路线会单独补，报警照旧用原来那句", rec.run_id, exc_info=True)
         return ""
-    return texts.NO_WHOLE_MAKEUP + "，" + texts.collect_retry_ahead(names, state) if names else ""
+    return texts.NO_WHOLE_MAKEUP + "，" + ("没走通的路线（" + "、".join(names) + "）" + ({"debug": "要到中继关机前才单独补一次；现在调试模式开着、中继不关机，所以还没有补", "spent": "不再补：今天单独补路线的那一次已经用过"}.get(state, "中继会在关机前单独补一次，补的结果另报"))) if names else ""
 
 
 # Why an item does not count, by game (core.day_unverified_items says how each is found).
@@ -409,7 +409,7 @@ def _unverified_why(script: str, items: list, entries: list) -> str:
         return _UNVERIFIED_WHY.get(script, "没有游戏里的证据")
     judged = {t for e in entries if e.get("script") == "MaaEnd"
               for t, v in ((e.get("raw") or {}).get("tasks_trail") or {}).items() if isinstance(v, dict)}
-    return texts.maaend_unverified_why([t for t in items if t in judged], [t for t in items if t not in judged])
+    return (lambda _ti, _li: f"{'、'.join(_ti)} 在{texts._END_TRAIL_WHY}，{'、'.join(_li)} 的{texts._END_LINE_WHY}" if (_ti and _li) else (texts._END_TRAIL_WHY if _ti else texts._END_LINE_WHY))([t for t in items if t in judged], [t for t in items if t not in judged])
 
 
 def _trail_whys(rec: RunRecord, items: list, entries: list) -> list:
@@ -925,7 +925,7 @@ def _restart_note(rec: RunRecord) -> str:
     of the script came after it; '' for any other record."""
     if not rec.transitional or (rec.raw or {}).get("maaend_update_restart"):
         return ""
-    return texts.restart_was_last(_restart_result(rec), rec.started.astimezone(SERVER_TZ).strftime("%H:%M"))
+    return (f"{rec.started.astimezone(SERVER_TZ):%H:%M} 开始的这一次，AUTO-MAS 记的结果是{f'「{_r}」' if (_r := _restart_result(rec)) else '（没写结果）'}，这种记录平常紧跟着会重来一次；这次之后没有再跑出一次记录。\n")
 
 
 def _healed_title(eng, rec: RunRecord, day: str) -> str:
@@ -2543,8 +2543,7 @@ def _flush_pending(eng) -> None:
             note = _evidence_note(eng, rec)      # ships the bundle first when the record has none
             page = raw.get("evidence_page") or ""
             from ark_relay.features.collector_maaend import _UNREACHABLE_QUICK_SEC  # noqa: PLC0415
-            body = (texts.cant_enter_body(rec.script, attempts, bool(maint), str(hint or ""),
-                                          _UNREACHABLE_QUICK_SEC)
+            body = ((f"{rec.script} 连试 {attempts} 次都没进游戏（{'官方停服维护中' if maint else f'每个任务 {_UNREACHABLE_QUICK_SEC} 秒内失败、一个没完成'}）。\n" + (f"官方依据：{hint}\n" if hint else "官方依据：这次没读到官方公告\n") + "队列跑完后中继会等开服、更新客户端、再单独补跑它。")
                     + (f"\n证据包：{page}" if page else f"\n{note}" if note else ""))
             if errs := eng.notifier.send(texts.cant_enter(rec.script), body, alert=True):
                 log.error("进不了游戏的告警推送出错，保留待重发：%s", "；".join(errs))

@@ -201,11 +201,6 @@ def _incomplete_unfixed(e: dict) -> str:
 _LEADING_EMOJI = re.compile(r"^[^\u4e00-\u9fffA-Za-z0-9]+")
 
 
-def _strip_task_emoji(name: str) -> str:
-    """去掉任务名前缀 emoji/符号，避免跨模块导入 collector_maaend 私有 helper。"""
-    return _LEADING_EMOJI.sub("", str(name or "")).strip()
-
-
 def _shift_unfixed(shift: list[dict], entries: list[dict], off: "set[int] | frozenset" = frozenset()) -> list[str]:
     """「明日方舟（开始唤醒）」 for each (script, user, mode) of the current shift (_current_shift)
     whose latest record since the shift's time failed or ended incomplete, unless that failure is
@@ -261,25 +256,16 @@ def _shift_unfixed(shift: list[dict], entries: list[dict], off: "set[int] | froz
                 for (s2, _u2, m2), e2 in latest_final.items()):
             continue
         failed = [str(t) for t in e.get("failed_tasks") or []]
-        if failed and all(_strip_task_emoji(t) == GATHERING for t in failed):
+        if failed and all(_LEADING_EMOJI.sub("", str(t or "")).strip() == GATHERING for t in failed):
             continue
         what = "、".join(failed[:3]) + ("…" if len(failed) > 3 else "")
         out.append(f"{label}（{what or '没说是哪一项'}）")
     return out
 
 
-def _newest_shift(shift: list[dict]) -> "dict | None":
-    return max(shift, key=lambda q: q["due"]) if shift else None
-
-
-def _shift_tag(q: dict) -> str:
-    """One shift run: its queue and due time (a later shift on the same boot is another)."""
-    return f"{q.get('name')}|{q['due'].astimezone(SERVER_TZ).isoformat()}"
-
-
 def _forfeited(eng, shift: list[dict]) -> str:
     """读取本班是否已失去关机机会（_note_forfeit）；状态存储读失败时显式打 ERROR 并 fail-closed 禁误关。"""
-    q = _newest_shift(shift)
+    q = max(shift, key=lambda x: x["due"]) if shift else None
     try:
         got = eng.state.store.get("marks", "shutdown_forfeit")
     except Exception as exc:
@@ -287,33 +273,10 @@ def _forfeited(eng, shift: list[dict]) -> str:
         log.error("读取关机机会标记 shutdown_forfeit 失败（%s: %s），保守按已失去本次关机机会处理，禁止误关机",
                   type(exc).__name__, exc, exc_info=True)
         return "状态记录暂时读不出，保守不关机"
-    if q is None or not isinstance(got, dict) or got.get("shift") != _shift_tag(q):
+    tag = f"{q.get('name')}|{q['due'].astimezone(SERVER_TZ).isoformat()}" if q is not None else ""
+    if q is None or not isinstance(got, dict) or got.get("shift") != tag:
         return ""
     return str(got.get("why") or "")
-
-
-def _note_forfeit(eng, now: datetime, hold: str) -> None:
-    """本次开机最新那一班的关机被 1075 人工取消、或发出 10 分钟没关下去（只由 _give_up_poweroff 调用）：
-    记进 state.json marks.shutdown_forfeit，本进程或同一次开机里重启的中继都不再给这一班关机，
-    只进群报一句；下一趟早班/晚班跑完照常关机。补跑、游戏更新只暂缓关机，不写这个标记。"""
-    booted = eng._boot_time(now)
-    q = _newest_shift(_shift_queues(eng, now, booted)) if booted is not None else None
-    if q is None:
-        return
-    tag = _shift_tag(q)
-    try:
-        got = eng.state.store.get("marks", "shutdown_forfeit")
-        if isinstance(got, dict) and got.get("shift") == tag:
-            return
-        done = _shift_finished(eng, now, q)
-        why = (f"{q.get('name')} {q['due'].astimezone(SERVER_TZ):%H:%M} 那趟"
-               + (f" {done:%H:%M} 跑完" if done else "跑完")
-               + f"后，{now:%H:%M} 关机没成（{hold}），这一班不再自动关机；下一趟早班/晚班跑完照常关机")
-        eng.state.store.set("marks", "shutdown_forfeit", {"shift": tag, "why": why, "at": now.isoformat()})
-    except Exception:  # the process keeps judging; a restart would forget it
-        log.warning("「这一班不再自动关机」没记到磁盘，中继重启后可能再给这一班关一次机", exc_info=True)
-        return
-    log.info("这一班不再自动关机：%s", why)
 
 
 def _shift_finished(eng, now: datetime, q: dict) -> "datetime | None":
@@ -335,7 +298,8 @@ def _poweroff_why(eng, now: datetime) -> dict:
     """Why the relay powers off now, for state.json and the last heartbeat: which shift,
     when it finished. {"why", "shift", "due", "finished"}."""
     booted = eng._boot_time(now)
-    q = _newest_shift(_shift_queues(eng, now, booted)) if booted is not None else None
+    sq = _shift_queues(eng, now, booted) if booted is not None else []
+    q = max(sq, key=lambda x: x["due"]) if sq else None
     if q is None:
         return {"why": f"中继 {now:%H:%M} 判定本轮已处理完毕，发出关机"}
     due = q["due"].astimezone(SERVER_TZ)
@@ -797,12 +761,12 @@ class ShutdownFSM(StateMachine):
 
     # ---- 2. 硬锁支路 / 3. 正常支路（进入分支时严格按优先级顺序求值并写入 self.verdict） ----
     eval_hardlock = (
-        hardlock_branch.to(hardlock_hold, cond="is_hl_hold")
-        | hardlock_branch.to(hold, cond="is_hold")
-        | hardlock_branch.to(go_cut, cond="is_go_cut")
+        hardlock_branch.to(hardlock_hold, cond="_hl_hold")
+        | hardlock_branch.to(hold, cond="_hold")
+        | hardlock_branch.to(go_cut, cond="_go_cut")
         | hardlock_branch.to(go)
     )
-    eval_normal = normal_branch.to(hold, cond="is_hold") | normal_branch.to(go)
+    eval_normal = normal_branch.to(hold, cond="_hold") | normal_branch.to(go)
 
     def __init__(self, eng, now: datetime, *, force_hardlock: bool = False) -> None:
         self.eng = eng
@@ -811,6 +775,7 @@ class ShutdownFSM(StateMachine):
         self.verdict: Verdict | None = None
         self._stuck_probed = False
         self._stuck_verdict: Verdict | None = None
+        self._hl_hold = self._hold = self._go_cut = False
         super().__init__()
 
     # ---- 顶层守卫 ----
@@ -879,17 +844,6 @@ class ShutdownFSM(StateMachine):
         from ark_relay.features import hardlock  # noqa: PLC0415
         return bool(hardlock.active(self.eng.state.dir))
 
-    # ---- 分支终态守卫 ----
-
-    def is_hl_hold(self) -> bool:
-        return self.verdict is not None and self.verdict.code == "hardlock-hold"
-
-    def is_hold(self) -> bool:
-        return self.verdict is not None and not self.verdict.go
-
-    def is_go_cut(self) -> bool:
-        return self.verdict is not None and self.verdict.code == _CUT
-
     # ---- 硬锁支路求值（GO_CUT 08:25-08:40 必须排在 debug_active 与 alarm_hold_info 之前） ----
 
     def on_enter_hardlock_branch(self) -> None:
@@ -917,17 +871,11 @@ class ShutdownFSM(StateMachine):
                                    f"硬锁中；故障留机锁开着（留机至 {hold.get('until') or '?'}），到点就按设计关机")
         else:
             self.verdict = Verdict(True, "go", "硬锁中：定时开机这一轮不跑班，没东西在跑，按设计关机")
+        self._hl_hold = self.verdict.code == "hardlock-hold"
+        self._hold = not self.verdict.go
+        self._go_cut = self.verdict.code == _CUT
 
     # ---- 正常支路 1..16 门禁求值（严格锁定 BLOCKER-05 顺序） ----
-
-    def _gate10_activity_or_essence(self) -> Verdict | None:
-        from ark_relay.features import activity, essence  # noqa: PLC0415
-        if why := activity.holding(self.eng, self.now):
-            return Verdict(False, "makeup", why)
-        if why := essence.holding(self.eng, self.now):
-            # 基质切刷垫子后的单跑补刷紧接在早/晚班之后立即运行，只暂缓关机，跑完照常 D-1010 关机。
-            return Verdict(False, "essence-filler", why)
-        return None
 
     def _eval_normal(self) -> Verdict:  # noqa: C901
         from ark_relay.features import echofarm, makeup  # noqa: PLC0415
@@ -973,8 +921,11 @@ class ShutdownFSM(StateMachine):
         if waiting := makeup.waiting(eng, now):
             return Verdict(False, "makeup", f"{'、'.join(waiting)} 补跑还没完")
         # 10. 活动/基质垫子补刷暂缓
-        if v10 := self._gate10_activity_or_essence():
-            return v10
+        from ark_relay.features import activity, essence  # noqa: PLC0415
+        if why := activity.holding(eng, now):
+            return Verdict(False, "makeup", why)
+        if why := essence.holding(eng, now):
+            return Verdict(False, "essence-filler", why)
         # 11. 本班有未修好失败项
         if unfixed := _shift_unfixed(shift, entries, _off_shift(eng, entries)):
             return Verdict(False, "shift-failed", "这一班有游戏任务没跑完、还没修好：" + "；".join(unfixed))
@@ -1012,6 +963,7 @@ class ShutdownFSM(StateMachine):
 
     def on_enter_normal_branch(self) -> None:
         self.verdict = self._eval_normal()
+        self._hold = not self.verdict.go
 
     # ---- 统一运行入口 ----
 
@@ -1026,11 +978,6 @@ class ShutdownFSM(StateMachine):
             fsm.send("eval_normal")
         assert fsm.verdict is not None
         return fsm.verdict
-
-
-def _locked_verdict(eng, now: datetime) -> Verdict:
-    """硬锁状态下的关机判定入口（统一委托给 ShutdownFSM 硬锁支路执行，不私改 FSM 内部状态）。"""
-    return ShutdownFSM.evaluate(eng, now, force_hardlock=True)
 
 
 def decide(eng, now: datetime) -> Verdict:
@@ -1312,19 +1259,19 @@ class ShutdownExecutionFSM(StateMachine):
 
     advance = (
         standby.to(deciding)
-        | deciding.to(cancelled_1075, cond="is_aborted_poweroff")
-        | deciding.to(held, cond="is_held")
+        | deciding.to(cancelled_1075, cond="_aborted_po")
+        | deciding.to(held, cond="_held")
         | deciding.to(retrying)
-        | retrying.to(retry_deferred, cond="retry_ran")
-        | retrying.to(cutting, cond="is_go_cut")
+        | retrying.to(retry_deferred, cond="_retry_ran", on=lambda: log.info("补跑刚做完，这一轮关机判断从头再来"))
+        | retrying.to(cutting, cond="_go_cut")
         | retrying.to(pre_reporting)
-        | cutting.to(aborted, cond="hook_started_script", on="on_hook_script_abort")
+        | cutting.to(aborted, cond="_hook_script", on=lambda: log.info("关机前刚派了脚本：先不关机，等它跑完再判"))
         | cutting.to(staging)
-        | pre_reporting.to(aborted, cond="is_blocked")
+        | pre_reporting.to(aborted, cond="_blocked")
         | pre_reporting.to(checking_guards)
-        | checking_guards.to(aborted, cond="is_blocked")
+        | checking_guards.to(aborted, cond="_blocked")
         | checking_guards.to(staging)
-        | staging.to(aborted, cond="late_alarm_hold", on="on_late_alarm_abort")
+        | staging.to(aborted, cond="_late_alarm", on=lambda: log.info("🚨 关机前发现故障留机锁：取消本次关机"))
         | staging.to(done)
     )
 
@@ -1333,36 +1280,12 @@ class ShutdownExecutionFSM(StateMachine):
         self.live_clock = now is None
         self.now = (datetime.now(tz=SERVER_TZ) if self.live_clock else now).astimezone(SERVER_TZ)
         self.verdict: Verdict | None = None
-        self._retry_ran = False
-        self._hook_ran = False
-        self._blocked = False
+        self._aborted_po = self._held = self._retry_ran = self._go_cut = False
+        self._hook_ran = self._hook_script = self._blocked = self._late_alarm = False
         self._gen0 = 0
         self._why: dict = {}
         self.powered_off = False
         super().__init__()
-
-    # ---- 纯布尔守卫 ----
-
-    def is_aborted_poweroff(self) -> bool:
-        return self.verdict is not None and self.verdict.code in ("cancelled", "not-down")
-
-    def is_held(self) -> bool:
-        return self.verdict is not None and not self.verdict.go
-
-    def retry_ran(self) -> bool:
-        return self._retry_ran
-
-    def is_go_cut(self) -> bool:
-        return self.verdict is not None and self.verdict.code == _CUT
-
-    def is_blocked(self) -> bool:
-        return self._blocked
-
-    def hook_started_script(self) -> bool:
-        return self._hook_ran and bool(self.eng._scripts_running())
-
-    def late_alarm_hold(self) -> bool:
-        return (not self.is_go_cut()) and bool(modes.alarm_hold_info(self.eng.state.dir, self.now))
 
     # ---- 共享执行原语 ----
 
@@ -1438,17 +1361,7 @@ class ShutdownExecutionFSM(StateMachine):
                 self._blocked = True
         return True
 
-    def _capture_gen(self) -> None:
-        with _SHUTDOWN_COND:
-            self._gen0 = _ISSUE_STATE["gen"]
-
     # ---- 状态与转换回调 ----
-
-    def on_hook_script_abort(self) -> None:
-        log.info("关机前刚派了脚本：先不关机，等它跑完再判")
-
-    def on_late_alarm_abort(self) -> None:
-        log.info("🚨 关机前发现故障留机锁：取消本次关机")
 
     def on_enter_deciding(self) -> None:
         try:
@@ -1456,13 +1369,37 @@ class ShutdownExecutionFSM(StateMachine):
                 log.info("🔧 调试模式（至 %s）已到期，释放被吞的关机机会并重新判关机", expired_until)
         except StateCorruptError as exc:
             log.error("关机前检查调试模式到期失败（%s），保守按未到期处理", exc)
-        self.verdict = decide(self.eng, self.now)
+        v = decide(self.eng, self.now)
+        self.verdict = v
+        self._aborted_po = v.code in ("cancelled", "not-down")
+        self._held = not v.go
+        self._go_cut = v.code == _CUT
 
     def on_enter_cancelled_1075(self) -> None:
         assert self.verdict is not None
         self._log_wait_change(self.verdict)
         _say_if_moment_passed(self.eng, self.now, self.verdict)
-        _give_up_poweroff(self.eng, self.now, self.verdict)
+        # 本班失去关机机会：写 marks.shutdown_forfeit 并清进程内 issued 状态
+        try:
+            booted = self.eng._boot_time(self.now)
+            shifts = _shift_queues(self.eng, self.now, booted) if booted is not None else []
+            q = max(shifts, key=lambda x: x["due"]) if shifts else None
+            if q is not None:
+                tag = f"{q.get('name')}|{q['due'].astimezone(SERVER_TZ).isoformat()}"
+                got = self.eng.state.store.get("marks", "shutdown_forfeit")
+                if not (isinstance(got, dict) and got.get("shift") == tag):
+                    done = _shift_finished(self.eng, self.now, q)
+                    why = (f"{q.get('name')} {q['due'].astimezone(SERVER_TZ):%H:%M} 那趟"
+                           + (f" {done:%H:%M} 跑完" if done else "跑完")
+                           + f"后，{self.now:%H:%M} 关机没成（{self.verdict.reason}），这一班不再自动关机；下一趟早班/晚班跑完照常关机")
+                    self.eng.state.store.set("marks", "shutdown_forfeit", {"shift": tag, "why": why, "at": self.now.isoformat()})
+                    log.info("这一班不再自动关机：%s", why)
+        except Exception:
+            log.warning("「这一班不再关机」没记下来", exc_info=True)
+        with _SHUTDOWN_COND:
+            _clear_issued(self.eng)
+        _record_poweroff(self.eng, None)
+        log.info("关机没成：这一班不再关机，定时报警和下一班关机恢复正常")
 
     def on_enter_held(self) -> None:
         assert self.verdict is not None
@@ -1486,13 +1423,12 @@ class ShutdownExecutionFSM(StateMachine):
             log.exception("关机前采集补跑步骤异常，跳过本次补跑继续关机流程")
             self._retry_ran = False
 
-    def on_enter_retry_deferred(self) -> None:
-        log.info("补跑刚做完，这一轮关机判断从头再来")
-
     def on_enter_cutting(self) -> None:
         self._pre_report(fail_open=True)
         self._invoke_hook(fail_open=True)
-        self._capture_gen()
+        self._hook_script = self._hook_ran and bool(self.eng._scripts_running())
+        with _SHUTDOWN_COND:
+            self._gen0 = _ISSUE_STATE["gen"]
 
     def on_enter_pre_reporting(self) -> None:
         self._blocked = not self._pre_report(fail_open=False)
@@ -1516,7 +1452,8 @@ class ShutdownExecutionFSM(StateMachine):
                 log.info("关机前刚派了脚本：先不关机，等它跑完再判")
                 self._blocked = True
                 return
-        self._capture_gen()
+        with _SHUTDOWN_COND:
+            self._gen0 = _ISSUE_STATE["gen"]
         if modes.alarm_hold_info(sd, self.now):
             log.info("🚨 故障留机锁刚挂上：先不关机")
             self._blocked = True
@@ -1553,11 +1490,12 @@ class ShutdownExecutionFSM(StateMachine):
         except Exception:
             log.warning("关机原因没整理出来", exc_info=True)
             self._why = {"why": f"中继 {self.now:%H:%M} 判定本轮已处理完毕，发出关机"}
+        self._late_alarm = (not self._go_cut) and bool(modes.alarm_hold_info(self.eng.state.dir, self.now))
 
     def on_enter_done(self) -> None:
         self.powered_off = _issue_poweroff(
             self.eng, self.now, self.live_clock, self._gen0, self._why,
-            is_go_cut=self.is_go_cut(),
+            is_go_cut=self._go_cut,
         )
 
     @classmethod
@@ -1572,21 +1510,6 @@ class ShutdownExecutionFSM(StateMachine):
 def execute_tick(eng, now: datetime | None = None) -> bool:
     """以端到端有限状态机 ShutdownExecutionFSM 执行一轮完整关机判定与副作用。"""
     return ShutdownExecutionFSM.run_tick(eng, now).powered_off
-
-
-def _give_up_poweroff(eng, now: datetime, v: "Verdict") -> None:
-    """The power-off was aborted or never took: this shift has lost its power-off.
-    这是唯一写 marks.shutdown_forfeit 的地方（_note_forfeit）：本班不再重关，下一班照常。
-    Clear the "issued" state so engine.next_deadline, the alarms and the next
-    shift's power-off work again (before 11-08 they stayed dead until a restart)."""
-    try:
-        _note_forfeit(eng, now, v.reason)
-    except Exception:  # the reset below matters more than the mark
-        log.warning("「这一班不再关机」没记下来", exc_info=True)
-    with _SHUTDOWN_COND:
-        _clear_issued(eng)
-    _record_poweroff(eng, None)
-    log.info("关机没成：这一班不再关机，定时报警和下一班关机恢复正常")
 
 
 def _clear_issued(eng) -> None:

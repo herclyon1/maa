@@ -106,7 +106,7 @@ def skland_session(cfg) -> dict:
                     from ark_relay.core import texts  # noqa: PLC0415
                     log.warning("终末地角色不止一个，没有读：%s", exc,
                                 extra={**errwatch.alarm(texts.SKLAND_MULTI_ROLE,
-                                                        texts.skland_multi_role_body([r for r, _ in exc.roles])),
+                                                        (f"森空岛这次给了 {len(exc.roles)} 个终末地角色（角色编号 {'、'.join(str(r) for r, _ in exc.roles) or '（没给编号）'}），中继不知道该读哪一个，一个都没读。\n手机页上终末地的数字这次读不出来。已交给我们这边去查该读哪一个角色。")),
                                        **errwatch.no_hold()})
                 except Exception as exc:  # noqa: BLE001 - the tile says so, and the group hears it
                     from ark_relay.features import errwatch  # noqa: PLC0415

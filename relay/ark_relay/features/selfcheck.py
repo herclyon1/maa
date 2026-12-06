@@ -810,7 +810,7 @@ def report_contract(cfg, notifier, version: str, log_=None, contract=None) -> Ch
     c, lines = _contract(cfg, contract, version)
     if c.ok is False:
         lines = lines or [c.detail]
-        extra = _push(notifier, texts.AUTOMAS_CONTRACT, texts.automas_contract_body(version, lines))
+        extra = _push(notifier, texts.AUTOMAS_CONTRACT, (f"中继刚把调度程序（AUTO-MAS）升级到 {version}，升级后：\n" + "\n".join(f"· {x}" for x in lines) + "\n调度程序照常跑，读不到的这几处中继会当成没设。已交给我们这边去修。"))
         lg.warning("调度程序升级到 %s 后，%s：%s", version, c.name, c.detail, extra=extra)
     elif c.ok is None:
         # At boot the queue line covers unreadable files; after an update nothing else looks

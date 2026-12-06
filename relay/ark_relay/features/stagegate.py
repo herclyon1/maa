@@ -753,7 +753,7 @@ def tech_report_line(state_dir, day: str) -> str:
         if isinstance(row, dict) and row.get("verdict") == NO and (
                 row.get("pulled") in (True, False) or row.get("alarm_only") or row.get("absent")):
             rows.append((key.rpartition("/")[0], row.get("stage", ""), row.get("why", "")))
-    return texts.stage_gate_report(rows)
+    return ("" if not rows else "关卡走不到、没开跑的班次\n" + "\n".join(f"· 明日方舟{q}：关卡 {st} MAA 走不到（{w}）" for q, st, w in rows))
 
 
 def report_line(state_dir, day: str) -> str:
@@ -946,7 +946,7 @@ def _alarm(cfg, notifier, queue: str, due: datetime) -> None:
     else:
         pulled = None if row.get("absent") else row.get("pulled") is True
         title = texts.stage_gate(queue)
-        errs = notifier.send(title, texts.stage_gate_body(stage, why, pulled), alert=True)
+        errs = notifier.send(title, ({None: f"关卡 {stage} MAA 走不到（{why}）。这一班的队列里本来就没有 MAA，下一班还会是这一关。换一关，或等 MAA 更新关卡资料。", True: f"明日方舟这一班没开跑：关卡 {stage} MAA 走不到（{why}）。换一关，或等 MAA 更新关卡资料。这一班中继先把 MAA 从队列里拿掉，班次过后放回去。", False: f"关卡 {stage} MAA 走不到（{why}）。中继没能把 MAA 从这一班的队列里拿掉（原文已记日志），到点 MAA 会一开始就停下，这一班什么都不做。换一关，或等 MAA 更新关卡资料。"}[pulled]), alert=True)
         what = {True: "这一班先拿掉 MAA", False: "没能拿掉 MAA", None: "这一班队列里本来就没有 MAA"}[pulled]
     log.warning("关卡门：%s %s 的 MAA 关卡 %s 走不到（%s），%s", queue, f"{due:%H:%M}", stage, why, what,
                 extra=errwatch.group_pushed(title, errs, notifier))

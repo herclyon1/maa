@@ -249,25 +249,9 @@ def ak_activity_open_body(name: str, kind_zh: str, start_txt: str,
     return "\n".join(lines)
 
 
-def activity_topup_body(points, due) -> str:
-    got = f"{points} 分" if points is not None else "没满 100"
-    return (f"今天早班鸣潮每日活跃 {got}：波片（连备用）不够，「累计消耗 180 点结晶波片」那一项没做完。"
-            f"晚班（北京 {due:%H:%M}）跑完后中继再让鸣潮跑一次每日任务，把波片刷完补满；晚班还没满会再报。")
-
-
 ACTIVITY_TOPUP_NEVER_RAN = "晚班没补上（那晚没开机，或者开了没轮到它）"
 
 
-def activity_topup_failed(points, why: str) -> str:
-    """The alarm when the evening top-up did not get to run (activity._alarm)."""
-    got = f"{points} 分" if points is not None else "没满 100"
-    return f"鸣潮今天每日活跃 {got}，早班波片不够、说好晚班补，但{why}，所以今天没满 100。"
-
-
-def activity_topup_detail(points, due) -> str:
-    """The 「每日活跃满 100」 item of a morning booked for the top-up: passed, with why."""
-    got = f"早班 {points} 分" if points is not None else "早班没满"
-    return f"{got}，波片不够，晚班（北京 {due:%H:%M}）补"
 # The sanity booster stays on, and a MaaEnd change that stops it applying is an
 # alarm: a booster step in a shape the relay does not know rings the group at
 # every boot (gameupdate.spmed_check).
@@ -343,12 +327,6 @@ def collect_retry_body(passed: list[str], failed: list[str], unknown: list[str],
     if note:
         lines.append(note)
     return "\n".join(lines) or "没有要补跑的路线"
-
-
-def maaend_crash_reason(code: str) -> str:
-    """The plugin wrote a crash to its stderr; `code` is the 0x... exception code, or ""."""
-    what = f"（错误码 {code}）" if code else "（原文在 debug\\go-service.stderr.log）"
-    return f"判定原因：MaaEnd 的插件 agent\\go-service.exe 崩溃了{what}，之后 MaaEnd 不会再往下走。"
 
 
 def maaend_plugin_gone_reason(seconds: int) -> str:
@@ -525,17 +503,6 @@ def unresolved_head(game: str, shift: str, makeup: str, stuck: str, page: str) -
 NO_WHOLE_MAKEUP = "这一类不整轮补跑"
 
 
-def collect_retry_ahead(labels: list[str], state: str = "ahead") -> str:
-    """The clause after NO_WHOLE_MAKEUP: which routes, and whether the per-route retry is
-    still to come (collect_retry.retry_ahead's answer)."""
-    routes = "没走通的路线（" + "、".join(labels) + "）"
-    if state == "debug":
-        return routes + "要到中继关机前才单独补一次；现在调试模式开着、中继不关机，所以还没有补"
-    if state == "spent":
-        return routes + "不再补：今天单独补路线的那一次已经用过"
-    return routes + "中继会在关机前单独补一次，补的结果另报"
-
-
 def unresolved_undone_head(game: str, shift: str, items: str, page: str, retry: str = "") -> str:
     """The first line of a 「没干完」 alarm; no make-up is run for these. `retry` is what
     is said in place of 「这一类不补跑」 when the gathering routes get their per-route retry."""
@@ -553,16 +520,6 @@ def unverified_alarm(game: str, shift: str, n: int) -> str:
 # MaaEnd's own record (maaend_fwlog.TRAIL_TASKS), and the rest, judged by a log line.
 _END_TRAIL_WHY = "终末地自己的记录里看不到做成或没东西可做"
 _END_LINE_WHY = "日志里没有游戏回显"
-
-
-def maaend_unverified_why(trail_items: list, line_items: list) -> str:
-    """Why MaaEnd's 「没证据」 items do not count (pushes._push_unverified): the ones of
-    the four by MaaEnd's own record, the others by their log line; each part named
-    when both kinds are on the list."""
-    if trail_items and line_items:
-        return (f"{'、'.join(trail_items)} 在{_END_TRAIL_WHY}，"
-                f"{'、'.join(line_items)} 的{_END_LINE_WHY}")
-    return _END_TRAIL_WHY if trail_items else _END_LINE_WHY
 
 
 # How a later retry did each of a failed run's tasks (core.retried_notes).
@@ -630,13 +587,6 @@ def hand_fixed_note(hhmm: str) -> str:
 UPDATE_DAY_NOTE = "今天登记了明日方舟的版本更新。"
 
 
-def skland_multi_role_body(roles: list) -> str:
-    """resources.skland_session: Skland listed several Endfield roles for the account."""
-    ids = "、".join(str(r) for r in roles) or "（没给编号）"
-    return (f"森空岛这次给了 {len(roles)} 个终末地角色（角色编号 {ids}），中继不知道该读哪一个，一个都没读。\n"
-            "手机页上终末地的数字这次读不出来。已交给我们这边去查该读哪一个角色。")
-
-
 def missing(what: str) -> str:
     return f"🔌 {what}"
 
@@ -679,36 +629,7 @@ def stage_refused(stage: str, why: str) -> str:
     return f"MAA 走不到，修改失败：关卡 {stage}，{why}"
 
 
-def stage_gate_body(stage: str, why: str, pulled: "bool | None") -> str:
-    """pulled: True taken out of this shift, False could not be, None was not in it any more."""
-    if pulled is None:
-        return (f"关卡 {stage} MAA 走不到（{why}）。这一班的队列里本来就没有 MAA，下一班还会是这一关。"
-                "换一关，或等 MAA 更新关卡资料。")
-    if pulled:
-        return (f"明日方舟这一班没开跑：关卡 {stage} MAA 走不到（{why}）。换一关，或等 MAA 更新关卡资料。"
-                "这一班中继先把 MAA 从队列里拿掉，班次过后放回去。")
-    return (f"关卡 {stage} MAA 走不到（{why}）。中继没能把 MAA 从这一班的队列里拿掉（原文已记日志），"
-            "到点 MAA 会一开始就停下，这一班什么都不做。换一关，或等 MAA 更新关卡资料。")
-
-
-def stage_gate_report(rows: list) -> str:
-    """The daily report's lines for the shifts the stage gate stopped: rows of (queue, stage, why)."""
-    if not rows:
-        return ""
-    return "关卡走不到、没开跑的班次\n" + "\n".join(
-        f"· 明日方舟{q}：关卡 {stage} MAA 走不到（{why}）" for q, stage, why in rows)
-
-
 # ---------------- bodies ----------------
-def restart_was_last(result: str, at: str) -> str:
-    """Line in a final alarm whose held record is an attempt AUTO-MAS recorded as a
-    restart (collector._TRANSITIONAL) with no record of the script after it
-    (handle._restart_note): what AUTO-MAS wrote and when the attempt began."""
-    said = f"「{result}」" if result else "（没写结果）"
-    return (f"{at} 开始的这一次，AUTO-MAS 记的结果是{said}，这种记录平常紧跟着会重来一次；"
-            "这次之后没有再跑出一次记录。\n")
-
-
 def maa_sanity_short_body(have, cost, at: str, booked_ok: bool = False,
                           *, annihilation: bool = True) -> str:
     """Body of MAA_SANITY_SHORT (outcome.maa_sanity_short read both numbers off MAA's log).
@@ -842,13 +763,6 @@ def action_not_allowed(action: str) -> str:
 PHONE_QUEUED = "排队中，这一趟跑完执行"
 
 
-def phone_busy_reason(action: str) -> str:
-    """Why an order that starts a run was not carried out while a run was going."""
-    if action == "run_now":
-        return "这时正在跑，这一趟就是"
-    return "这时正在跑，跑完不会接着开；要的话等跑完再发一次"
-
-
 # Logger name -> what that part of the relay is called in a notification.
 _RELAY_PARTS = {
     "ark.service": "主程序", "ark.engine": "核心", "ark.handle": "记账与告警", "ark.report": "日报",
@@ -949,13 +863,6 @@ def mas_contract_detail(result) -> str:
     if result.unreadable:
         parts.append("读不到调度程序的" + "、".join(MAS_FILE_ZH.get(f, "设置") for f in result.unreadable))
     return "；".join(parts)
-
-
-def automas_contract_body(version: str, lines: list[str]) -> str:
-    """The alarm right after the pre-update installed a new AUTO-MAS (selfcheck.report_contract)."""
-    body = "\n".join(f"· {x}" for x in lines)
-    return (f"中继刚把调度程序（AUTO-MAS）升级到 {version}，升级后：\n{body}\n"
-            "调度程序照常跑，读不到的这几处中继会当成没设。已交给我们这边去修。")
 
 
 def selfcheck_failed_body(total: int, bad: list) -> str:
@@ -1368,15 +1275,6 @@ def preupdate_unconfirmed_tail() -> str:
     return "\n\n这次没确认到有没有更新。队列照常跑，明日方舟、终末地、鸣潮开跑时自己会查；AUTO-MAS 留到下次开机再查。"
 
 
-def cant_enter_body(script: str, attempts: int, maint: bool, hint: str, quick_sec: int) -> str:
-    """A run that never got into the game, with the official notice it was matched to (`hint`).
-    `quick_sec`: the shape's threshold (collector_maaend._UNREACHABLE_QUICK_SEC)."""
-    why = "官方停服维护中" if maint else f"每个任务 {quick_sec} 秒内失败、一个没完成"
-    return (f"{script} 连试 {attempts} 次都没进游戏（{why}）。\n"
-            + (f"官方依据：{hint}\n" if hint else "官方依据：这次没读到官方公告\n")
-            + "队列跑完后中继会等开服、更新客户端、再单独补跑它。")
-
-
 # AUTO-MAS's own config-check refusals (repo app/task/<type>/manager.py check(), v5.7.0-beta.4),
 # matched by the text before their first comma, said plainly (runwatch.check_config_skips).
 CONFIG_SKIP_WHY = {
@@ -1404,15 +1302,6 @@ def config_skip_why(reason: str) -> str:
         if key in head:
             return plain_why
     return head if head and not plain(head) else CONFIG_SKIP_UNREAD
-
-
-def config_skip_body(game: str, why: str, when: str, queue: str) -> str:
-    """AUTO-MAS refused to start one script of a running queue at its own config check
-    (runwatch.check_config_skips): the run did not happen and will not until the setting is fixed."""
-    shift = f"{queue}这一班的" if queue else "这一趟的"
-    return (f"AUTO-MAS 开跑前检查没过：{why}。\n"
-            f"{game}这一项 {when} 没开跑就被跳过了，游戏没开，{shift}{game}没做。\n"
-            "设置不改的话，下次排到它还会一样被跳过，要有人去改。")
 
 
 def attempt_timeout(game: str, script: str) -> str:

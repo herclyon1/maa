@@ -1381,7 +1381,7 @@ def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, w
                                  state_dir=state_dir, wake=wake)
 
     def _refuse_dispatch(action: str, sent) -> None:
-        msg = f"「{texts.action_name(action)}」没执行：{texts.phone_busy_reason(action)}"
+        msg = f"「{texts.action_name(action)}」没执行：{("这时正在跑，这一趟就是" if action == "run_now" else "这时正在跑，跑完不会接着开；要的话等跑完再发一次")}"
         log.info("📱 手机指令 %s 在跑的时候到，不排队：%s", action, msg)
         _phone_answer(_receipt, log, push_state, action, sent, False, msg)
 

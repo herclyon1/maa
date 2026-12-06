@@ -345,9 +345,9 @@ def morning(eng, rec, text: str, checks: list) -> None:
     points = int(m.group(1)) if m else (widget.get("activity") if widget else None)
     _write(state_dir, day, {"booked": datetime.now(tz=SERVER_TZ).isoformat(), "run_id": rec.run_id,
                             "points": points, "due": due.isoformat(), "tries": 0, "result": "booked"})
-    checks[i] = type(checks[i])(LABEL, True, texts.activity_topup_detail(points, due))
+    checks[i] = type(checks[i])(LABEL, True, (f"{'早班 {0} 分'.format(points) if points is not None else '早班没满'}，波片不够，晚班（北京 {due:%H:%M}）补"))
     send = getattr(eng.notifier, "send_group", None)
-    errs = send(texts.ACTIVITY_TOPUP, texts.activity_topup_body(points, due)) if send else ["没有群机器人通道"]
+    errs = send(texts.ACTIVITY_TOPUP, (f"今天早班鸣潮每日活跃 {'{0} 分'.format(points) if points is not None else '没满 100'}：波片（连备用）不够，「累计消耗 180 点结晶波片」那一项没做完。晚班（北京 {due:%H:%M}）跑完后中继再让鸣潮跑一次每日任务，把波片刷完补满；晚班还没满会再报。")) if send else ["没有群机器人通道"]
     if errs:
         log.warning("鸣潮活跃晚班补：群里那一声没发出去（%s）", "；".join(errs))
     log.info("鸣潮活跃 %s 分没满（波片用完），记下 %s 补", points, f"{due:%H:%M}")
@@ -410,7 +410,7 @@ def _alarm(eng, day: str, rec: dict, why: str) -> None:
     """The day stays short of 100 with no top-up round to judge: one alarm, then marked."""
     if rec.get("alarmed"):
         return
-    body = texts.activity_topup_failed(rec.get("points"), why)
+    body = (f"鸣潮今天每日活跃 {'{0} 分'.format(rec.get('points')) if rec.get('points') is not None else '没满 100'}，早班波片不够、说好晚班补，但{why}，所以今天没满 100。")
     errs = eng.notifier.send(texts.ROUND_INCOMPLETE, body, alert=True)
     if errs:
         # Not marked: the next look sends it again. INFO here: Notifier.send has already
