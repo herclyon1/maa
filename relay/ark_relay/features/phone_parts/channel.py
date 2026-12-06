@@ -6,11 +6,15 @@
 - 当 `ntfy` 断流或本机限流（429/42908 / quota.full()）时启用指数退避（30s -> 60s -> 120s）`LIST` COS `cmd/*` 补收；
 - 在线经 ntfy 执行后异步清理对应 COS 副本，防止 COS 堆积及 `SEEN_KEEP=2000` 溢出重放；
 - 跨通道按 `(动作, 目标键)` 维护单调时间戳守卫，杜绝旧指令乱序覆盖已执行的新设置。
+
+同层还有：月卡到期登记/提醒、脚本运行期间手机指令的落盘排队队列 `CmdQueue`，以及 AUTO-MAS 配置项中文标注与可选项提取。
 """
 from __future__ import annotations
 
+import ast
 import contextlib
 import functools
+import hashlib
 import json
 import logging
 import os
@@ -20,21 +24,11 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from ark_relay.core import config, texts
-from ark_relay.core.config import SERVER_TZ
-from ark_relay.features.phone_parts.mas_options import SHOWN, _options
-from ark_relay.features.phone_parts.monthcard import (
-    DISPATCHING_ACTIONS,
-    QUEUED,
-    RESENT,
-    CmdQueue,
-    cmd_expired,
-    item_sent,
-    status,
-)
+from ark_relay.core.config import SERVER_TZ, atomic_write_bytes, atomic_write_text
 from ark_relay.features.phone_parts.wire import (
     BLIND_KEEP,
     COS_FALLBACK_BACKOFF,
@@ -43,11 +37,13 @@ from ark_relay.features.phone_parts.wire import (
     COS_ONLINE_SWEEP_SEC,
     COS_TIMEOUT,
     MARK_SAVE_SEC,
+    MAX_AGE,
     NTFY,
     NTFY_CACHE_SEC,
     NOTICE_STOP_AT,
     SEEN_KEEP,
     SEEN_WAIT_WHY,
+    OrderLedger,
     Quota,
     SeenUnread,
     _bj,
@@ -57,12 +53,14 @@ from ark_relay.features.phone_parts.wire import (
     _UA,
     _why,
     cmd_dedup_id,
+    cos_action_max_age,
     cos_cmd_key,
     cos_delete,
     cos_put,
     fetch_cos_cmds,
     pack,
     pack_chunks,
+    sanitize_cmd_ts,
     stale_cmd,
     stamp,
     state_key,
@@ -70,6 +68,7 @@ from ark_relay.features.phone_parts.wire import (
 )
 
 log = logging.getLogger("ark.phone")
+_log_monthcard = logging.getLogger("ark.monthcard")
 _REAL_SLEEP = time.sleep
 
 
@@ -93,12 +92,6 @@ def _cmd_order_key(body: "dict | None") -> "tuple[str, str] | None":
         # skip_today 与 unskip_today 操作同一队列的跳过状态，共用主键防止旧跳过覆盖新恢复
         return ("skip_today_state", str(body.get("queue") or "").strip())
     return None
-
-
-def _cmd_order_ts(body: "dict | None") -> "int | None":
-    """提取指令发出时刻（毫秒级整数）：委派给 OrderLedger 核验 5 分钟远未来偏斜，防止偏快手机时钟毒化顺序账。"""
-    from ark_relay.features.phone_parts.order_ledger import sanitize_cmd_ts  # noqa: PLC0415
-    return sanitize_cmd_ts(body)
 
 
 class Mailbox:
@@ -131,7 +124,6 @@ class Mailbox:
         self._cmd_lock = threading.RLock()
         # 可重入 COS 巡检互斥锁：串行化开机补收与在线/退避巡检，绝不允许两路同时 LIST/GET 同一批 cmd/* 对象
         self._cos_sweep_lock = threading.RLock()
-        self._read_tls = threading.local()
         # 兼容默认 fetch()（已预登记 _seen）随后再逐条调用 claim_for_exec/dispatch_one 的一次性交接令牌
         self._fetched_unclaimed: dict[int, str] = {}
         # 每个 `(类别, 目标键)` 已执行的最新指令毫秒时间戳（同步落盘 queues/phone_order），防跨通道或重启后旧值回盖
@@ -235,7 +227,6 @@ class Mailbox:
     def _ensure_seen(self) -> None:
         if self._seen_loaded:
             return
-        from ark_relay.features.phone_parts.order_ledger import OrderLedger  # noqa: PLC0415
         store = self._store()
         try:
             data = store.get("queues", "phone_seen", fresh=True)
@@ -255,7 +246,6 @@ class Mailbox:
         """把配置/开关主键已执行的最新毫秒时刻合并写入 state.json（queues/phone_order），防重启后旧指令回盖。"""
         if not self._seen_loaded:
             return
-        from ark_relay.features.phone_parts.order_ledger import OrderLedger  # noqa: PLC0415
         ledger = OrderLedger(keep=self.ORDER_KEEP)
         snap = dict(self._applied_order)
         try:
@@ -294,56 +284,53 @@ class Mailbox:
     def publish(self, body: dict, kind: str = "state") -> bool:
         """把状态推到手机可读的地方（COS 存成功或 ntfy 整包/全分片发通均返回 True）。"""
         with self._publish_lock:
-            return self._publish_locked(body, kind)
-
-    def _publish_locked(self, body: dict, kind: str = "state") -> bool:
-        self.last_error = ""
-        self.last_route = ""
-        if not self.enabled:
-            self.last_error = "没配手机信箱"
-            return False
-        data = pack(self.pin, body, kind).encode("utf-8")
-        if len(data) > self.INLINE_MAX:
-            packed = pack(self.pin, body, kind, gz=True).encode("utf-8")
-            if len(packed) < len(data):
-                log.info("状态 %d 字节，压缩到 %d 字节", len(data), len(packed))
-                data = packed
-        cos_why = ""
-        if kind == "state" and self.cos is not None:
-            cos_why = self._cos_put(data)
-        stored = kind == "state" and self.cos is not None and not cos_why
-        if len(data) <= self.INLINE_MAX:
-            if self._post(data, kind):
-                self._carried_by_ntfy(cos_why)
-                self.last_route = "腾讯云" if stored else "手机信箱"
-                return True
+            self.last_error = ""
+            self.last_route = ""
+            if not self.enabled:
+                self.last_error = "没配手机信箱"
+                return False
+            data = pack(self.pin, body, kind).encode("utf-8")
+            if len(data) > self.INLINE_MAX:
+                packed = pack(self.pin, body, kind, gz=True).encode("utf-8")
+                if len(packed) < len(data):
+                    log.info("状态 %d 字节，压缩到 %d 字节", len(data), len(packed))
+                    data = packed
+            cos_why = ""
+            if kind == "state" and self.cos is not None:
+                cos_why = self._cos_put(data)
+            stored = kind == "state" and self.cos is not None and not cos_why
+            if len(data) <= self.INLINE_MAX:
+                if self._post(data, kind):
+                    self._carried_by_ntfy(cos_why)
+                    self.last_route = "腾讯云" if stored else "手机信箱"
+                    return True
+                if stored:
+                    self._carried_by_cos("state")
+                    self.last_error = ""
+                    self.last_route = "腾讯云"
+                    return True
+                self.last_error = self._both(cos_why, self.last_error)
+                return False
             if stored:
-                self._carried_by_cos("state")
-                self.last_error = ""
+                self._notice(data)
                 self.last_route = "腾讯云"
                 return True
-            self.last_error = self._both(cos_why, self.last_error)
-            return False
-        if stored:
-            self._notice(data)
-            self.last_route = "腾讯云"
+            parts = pack_chunks(self.pin, body, kind,
+                                self.INLINE_MAX - self.CHUNK_ROOM)
+            log.info("状态 %d 字节，切成 %d 条普通消息发（附件只活 3 小时，消息活 12 小时）",
+                     len(data), len(parts))
+            for n, piece in enumerate(parts):
+                if not self._post(piece.encode("utf-8"), kind):
+                    if n + 1 < len(parts):
+                        log.info("第 %d/%d 片没发出去（%s），这一份状态剩下的 %d 片不发了"
+                                 "（缺一片手机也拼不起来，手机上留着上一份完整的）",
+                                 n + 1, len(parts), self.last_error, len(parts) - n - 1)
+                    self.last_error = self._both(
+                        cos_why, f"切成 {len(parts)} 片发 ntfy，第 {n + 1} 片没发出去：{self.last_error}")
+                    return False
+            self._carried_by_ntfy(cos_why)
+            self.last_route = "手机信箱"
             return True
-        parts = pack_chunks(self.pin, body, kind,
-                            self.INLINE_MAX - self.CHUNK_ROOM)
-        log.info("状态 %d 字节，切成 %d 条普通消息发（附件只活 3 小时，消息活 12 小时）",
-                 len(data), len(parts))
-        for n, piece in enumerate(parts):
-            if not self._post(piece.encode("utf-8"), kind):
-                if n + 1 < len(parts):
-                    log.info("第 %d/%d 片没发出去（%s），这一份状态剩下的 %d 片不发了"
-                             "（缺一片手机也拼不起来，手机上留着上一份完整的）",
-                             n + 1, len(parts), self.last_error, len(parts) - n - 1)
-                self.last_error = self._both(
-                    cos_why, f"切成 {len(parts)} 片发 ntfy，第 {n + 1} 片没发出去：{self.last_error}")
-                return False
-        self._carried_by_ntfy(cos_why)
-        self.last_route = "手机信箱"
-        return True
 
     @staticmethod
     def _carried_by_ntfy(cos_why: str) -> None:
@@ -414,9 +401,8 @@ class Mailbox:
                 self.last_error = f"ntfy 回 {status_code}"
                 return False
             except urllib.error.HTTPError as exc:
-                code, text = _ntfy_code(exc)
-                why = f"ntfy 回 {exc.code}" + (f" {code}" if code else "") + (f" {text}" if text else "")
-                if code == 42908:
+                why = _why(exc)
+                if _ntfy_code(exc)[0] == 42908:
                     self.quota.mark_full(why)
                     self.last_error = f"{why}（今天的额度用完了，北京时间 8 点清零）"
                     return False
@@ -449,7 +435,7 @@ class Mailbox:
     def _order_of(self, body: dict) -> "tuple[tuple[str, str], int, int | None] | None":
         """取 `(主键, 发出时刻, 已执行的同主键时刻)`；不参与防乱序的指令返回 None。"""
         key = _cmd_order_key(body)
-        ts = _cmd_order_ts(body) if key is not None else None
+        ts = sanitize_cmd_ts(body) if key is not None else None
         return None if ts is None else (key, ts, self._applied_order.get(key))
 
     def _is_order_stale(self, body: dict) -> bool:
@@ -528,24 +514,30 @@ class Mailbox:
             self._ensure_seen()
             self._remember(dedup_id)
 
-    def dispatch_backlog(self, cmds: "list[dict]", on_cmd, *, started: "float | None" = None, log=log) -> int:
-        """逐条执行开机积压或迟到补读指令：每条确认认领/过滤后才删云端 COS 副本；遇 SeenUnread 绝不删未执行指令。"""
-        kept = boot_backlog(cmds, log, started)
-        kept_ids = {id(b) for b in kept}
+    def dispatch_backlog(self, cmds: "list[dict]", on_cmd, *, started: "float | None" = None, log=log,
+                         boot: bool = True) -> int:
+        """逐条执行开机积压或迟到补读指令：每条确认认领/过滤后才删云端 COS 副本；遇 SeenUnread 绝不删未执行指令。
+
+        `boot=False` 用于在线/退避 COS 补收：不做开机积压过滤，改在认领闸门里拦开机前遗留的仅实时指令。
+        """
+        kept_ids = {id(b) for b in (boot_backlog(cmds, log, started) if boot else cmds)}
+        where = "开机积压" if boot else "云端补收"
         ran = 0
         for body in cmds:
             done_safe = False
             try:
                 if id(body) in kept_ids:
-                    if self.dispatch_one(body, on_cmd, err_msg="开机积压的手机指令执行没成功，通道继续运行"):
+                    if self.dispatch_one(body, on_cmd, check_live_only=not boot,
+                                         err_msg=f"{where}的手机指令执行没成功，通道继续运行"):
                         ran += 1
                 else:
                     self.mark_seen(body)
                 done_safe = True
             except SeenUnread as exc:
                 from ark_relay.features import errwatch  # noqa: PLC0415
-                log.debug("处理开机积压手机指令时拿不到已处理名单：%s", exc)
-                log.warning("处理开机积压手机指令时拿不到已处理名单，保留云端指令留待下次补收",
+                what = "处理开机积压手机指令" if boot else "云端补收手机指令"
+                log.debug(what + "时拿不到已处理名单：%s", exc)
+                log.warning(what + "时拿不到已处理名单，保留云端指令留待下次补收",
                             exc_info=True, extra=errwatch.no_hold())
                 break
             finally:
@@ -648,19 +640,12 @@ class Mailbox:
             self._cos_cmd_down = None
         return cmds
 
-    def _read_cos_cmds(
-        self,
-        *,
-        now: "float | None" = None,
-        auto_delete: bool = True,
-        record_seen: "bool | None" = None,
-    ) -> "list[dict]":
+    def _read_cos_cmds(self, *, auto_delete: bool, record_seen: bool) -> "list[dict]":
         """执行 1 次 COS `cmd/*` 列表补收：串行化 COS 巡检锁，并在拉完后于 `_cmd_lock` 下复核实时去重表防并发重跑。"""
         if not self.enabled or self.cmd_cos is None:
             return []
-        should_record = getattr(self._read_tls, "claim", not self._defer_claim) if record_seen is None else bool(record_seen)
         with self._cos_sweep_lock:
-            cmds = self._fetch_cos(now=now, auto_delete=auto_delete)
+            cmds = self._fetch_cos(auto_delete=auto_delete)
             if cmds is None:
                 return []
             kept: list[dict] = []
@@ -677,7 +662,7 @@ class Mailbox:
                         continue
                     if dedup_id:
                         live_seen.add(dedup_id)
-                        if should_record:
+                        if record_seen:
                             to_mark.append(dedup_id)
                     kept.append(body)
                 self._remember(*to_mark)
@@ -703,28 +688,8 @@ class Mailbox:
                 return 0
             if cmds is None:
                 return 0
-            ran = 0
-            for body in cmds:
-                done_safe = False
-                try:
-                    if self.dispatch_one(
-                        body,
-                        on_cmd,
-                        check_live_only=True,
-                        err_msg="云端补收的手机指令执行没成功，通道继续运行",
-                    ):
-                        ran += 1
-                    done_safe = True
-                except SeenUnread as exc:
-                    from ark_relay.features import errwatch  # noqa: PLC0415
-                    log.debug("云端补收手机指令时拿不到已处理名单：%s", exc)
-                    log.warning("云端补收手机指令时拿不到已处理名单，保留云端指令留待下次补收",
-                                exc_info=True, extra=errwatch.no_hold())
-                    break
-                finally:
-                    if done_safe:
-                        self.ack_cos_cmd(body)
-            return ran
+            # COS 补收来的指令都带 cos_key：执行/认领后 ack 即删云端副本，不再另排异步清理
+            return self.dispatch_backlog(cmds, on_cmd, boot=False)
         finally:
             self._cos_sweep_lock.release()
 
@@ -746,32 +711,23 @@ class Mailbox:
         if not self.enabled:
             return []
         should_claim = (not self._defer_claim) if claim is None else bool(claim)
-        prev_tls = getattr(self._read_tls, "claim", None)
-        self._read_tls.claim = should_claim
         ntfy_cmds: list[dict] = []
         cos_cmds: list[dict] = []
         try:
+            ntfy_cmds = self._read_backlog(since, record=should_claim)
+            self.backlog_missed = False
+        except Exception as exc:  # noqa: BLE001 - ntfy 开机失败留待 listen() 补读，且不影响下方 COS 补收
+            self.backlog_missed = True
+            self.backlog_why = _why(exc)
+            log.info("开机读手机信箱没成（%s），手机通道连上后再补读，补读完成后经群告警通道上报", self.backlog_why)
+        if self.cmd_cos is not None:
+            delete_now = (not self._defer_cos_delete) if auto_delete is None else auto_delete
             try:
-                ntfy_cmds = self._read_backlog(since)
-                self.backlog_missed = False
-            except Exception as exc:  # noqa: BLE001 - ntfy 开机失败留待 listen() 补读，且不影响下方 COS 补收
-                self.backlog_missed = True
-                self.backlog_why = _why(exc)
-                log.info("开机读手机信箱没成（%s），手机通道连上后再补读，补读完成后经群告警通道上报", self.backlog_why)
-            if self.cmd_cos is not None:
-                delete_now = (not self._defer_cos_delete) if auto_delete is None else auto_delete
-                try:
-                    cos_cmds = self._read_cos_cmds(auto_delete=delete_now, record_seen=should_claim)
-                except SeenUnread as exc:
-                    log.info("开机拿不到去重名单（%s），暂不补收 COS 离线指令", exc)
-                except Exception:
-                    log.exception("开机补收云端离线指令没成功，稍后在通道重连时再试")
-        finally:
-            if prev_tls is None:
-                if hasattr(self._read_tls, "claim"):
-                    delattr(self._read_tls, "claim")
-            else:
-                self._read_tls.claim = prev_tls
+                cos_cmds = self._read_cos_cmds(auto_delete=delete_now, record_seen=should_claim)
+            except SeenUnread as exc:
+                log.info("开机拿不到去重名单（%s），暂不补收 COS 离线指令", exc)
+            except Exception:
+                log.exception("开机补收云端离线指令没成功，稍后在通道重连时再试")
 
         # 合并 ntfy 与 COS 两路积压：若延迟认领期间同一 cmd_id 同时出现在两路，只留 1 条并保留 cos_key 供执行后清理
         merged_by_id: dict[str, dict] = {}
@@ -789,7 +745,7 @@ class Mailbox:
             combined.append(body)
 
         if len(combined) > 1:
-            combined.sort(key=lambda b: _cmd_order_ts(b) or 0)
+            combined.sort(key=lambda b: sanitize_cmd_ts(b) or 0)
 
         accepted: list[dict] = []
         stale_to_ack: list[dict] = []
@@ -812,8 +768,11 @@ class Mailbox:
             self.ack_cos_cmd(body)
         return accepted
 
-    def _read_backlog(self, since: str = "24h") -> "list[dict]":
-        """从 ntfy 拉取开机积压指令；统一优先用 `cmd_id`（无 `cmd_id` 回退 ntfy `id`）跨通道去重。"""
+    def _read_backlog(self, since: str = "24h", *, record: "bool | None" = None) -> "list[dict]":
+        """从 ntfy 拉取开机积压指令；统一优先用 `cmd_id`（无 `cmd_id` 回退 ntfy `id`）跨通道去重。
+
+        `record`（`fetch` 传入是否当场认领）为 None 时按 `_defer_claim` 决定是否把新指令 id 记进去重名单。
+        """
         with self._cmd_lock:
             self._ensure_seen()
         url = f"{NTFY}/{self.topic}/json?poll=1&since={since}"
@@ -826,7 +785,7 @@ class Mailbox:
         out: list[dict] = []
         fresh: list[str] = []
         newest = None
-        should_record = getattr(self._read_tls, "claim", not self._defer_claim)
+        should_record = (not self._defer_claim) if record is None else record
         with self._cmd_lock:
             seen = set(self._seen)
             for line in raw.splitlines():
@@ -919,7 +878,7 @@ class Mailbox:
         """开机读手机信箱失败、连上长连接后补读：开机读失败属于真实通道异常，保持 warning 直推企微群。"""
         raw_cmds = self._read_backlog()
         if len(raw_cmds) > 1:
-            raw_cmds.sort(key=lambda b: _cmd_order_ts(b) or 0)
+            raw_cmds.sort(key=lambda b: sanitize_cmd_ts(b) or 0)
         cmds: list[dict] = []
         with self._cmd_lock:
             for body in raw_cmds:
@@ -1292,14 +1251,6 @@ def _phone_answer(receipt, log, push_state, action: str, sent, ok: bool, msg: st
     push_state("改完配置")
 
 
-def _phone_stamp_sent(body: dict, sent, meta: dict | None) -> None:
-    """刷声骸截止时刻按指令发出时间算（优先用服务端时间防止手机表快）。"""
-    ntime = (meta or {}).get("ntfy_time")
-    when = ntime if isinstance(ntime, int) else sent
-    if when is not None:
-        body["sent"] = when
-
-
 def _push_farm_trouble(notifier, log) -> None:
     """手动停刷声骸收尾出错时补发与到点同款的群告警。"""
     from ark_relay.features import echofarm  # noqa: PLC0415
@@ -1311,11 +1262,15 @@ def _push_farm_trouble(notifier, log) -> None:
 
 def _phone_execute(apply_command, notifier, log, push_state, receipt,
                    body: dict, action: str, sent, notify: bool, meta: dict | None = None,
-                   *, state_dir=None, via: str = "live", queued_at=None, wake=None) -> None:
+                   *, wake=None) -> None:
     """真正落地执行一条手机指令、写回执、清运行缓存、按需推告警并刷新手机状态。"""
     from ark_relay.core import engine as _engine_mod  # noqa: PLC0415
     if action == "echo_farm":
-        _phone_stamp_sent(body, sent, meta)
+        # 刷声骸截止时刻按指令发出时间算（优先用服务端时间防止手机表快）
+        ntime = (meta or {}).get("ntfy_time")
+        when = ntime if isinstance(ntime, int) else sent
+        if when is not None:
+            body["sent"] = when
     ok, msg = apply_command(body)
     if ok and action == "alarm_hold" and body.get("off") and wake is not None:
         wake()
@@ -1338,26 +1293,6 @@ def _phone_execute(apply_command, notifier, log, push_state, receipt,
     push_state("改完配置")
 
 
-def _phone_enqueue(queue, log, queued_receipt, raw: dict, action: str, mid: str, sent) -> None:
-    """把脚本运行期间收到的配置指令入队落盘，并立刻回一条「排队中」回执（D207）。"""
-    got = queue.add(raw)
-    if got == QUEUED:
-        log.info("📱 手机指令 %s 排队，等脚本跑完再执行（id %s）", action, mid)
-    elif got == RESENT:
-        log.info("📱 手机指令 %s 又按了一次，和排着的那条一样，不重复排（id %s）", action, mid)
-    else:
-        log.info("📱 手机指令 %s 已经排过队或执行过，不再重复（id %s）", action, mid)
-    if queued_receipt is not None and got in (QUEUED, RESENT):
-        queued_receipt(action, sent, receipt_target(raw))
-
-
-def _expired_span_label(action: str, meta: dict) -> str:
-    """按通道与动作返回排队过期提示里的有效时长中文口径（12 小时 / 7 天 / 24 小时）。"""
-    if meta.get("via") == "cos":
-        return "12 小时" if action in COS_IMMEDIATE_ACTIONS else "7 天"
-    return "24 小时"
-
-
 def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, wake=None):
     """组装手机指令处理回调 `run_phone_cmd` 与排空入口 `run_phone_cmd.drain`。"""
     from ark_relay.features.commands import apply_command  # noqa: PLC0415
@@ -1370,15 +1305,7 @@ def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, w
         from ark_relay.features import modes as _modes  # noqa: PLC0415
         _modes.add_receipt(cfg_state_dir, action, ok, msg, sent=sent, queued=queued, target=target)
 
-    def _queued_receipt(action: str, sent, target: str = "") -> None:
-        try:
-            _receipt(action, sent, True, texts.PHONE_QUEUED, queued=True, target=target)
-        except Exception:
-            log.exception("手机指令排队回执没记下")
-        push_state("指令排队")
-
-    _execute = functools.partial(_phone_execute, apply_command, notifier, log, push_state, _receipt,
-                                 state_dir=state_dir, wake=wake)
+    _execute = functools.partial(_phone_execute, apply_command, notifier, log, push_state, _receipt, wake=wake)
 
     def _refuse_dispatch(action: str, sent) -> None:
         msg = f"「{texts.action_name(action)}」没执行：{("这时正在跑，这一趟就是" if action == "run_now" else "这时正在跑，跑完不会接着开；要的话等跑完再发一次")}"
@@ -1411,7 +1338,8 @@ def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, w
                     n += 1
                     continue
                 if cmd_expired(item):
-                    span = _expired_span_label(action, meta)
+                    # 有效时长口径：COS 通道即时开跑 12 小时、配置 7 天；ntfy 通道 24 小时
+                    span = ("12 小时" if action in COS_IMMEDIATE_ACTIONS else "7 天") if meta.get("via") == "cos" else "24 小时"
                     msg = (f"「{texts.action_name(action)}」等这一趟跑完时已过了 {span}，"
                            "过期没执行；需要就重新发一次")
                     from ark_relay.features import errwatch  # noqa: PLC0415
@@ -1427,8 +1355,7 @@ def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, w
                     qts = "?"
                 log.info("📱 脚本已停，执行排队的手机指令 %s（id %s，%s 排进来）",
                          action, meta.get("cmd_id") or meta.get("ntfy_id") or "?", qts)
-                _execute(body, action, sent, notify=False, meta=meta, via="drained",
-                         queued_at=item.get("queued"))
+                _execute(body, action, sent, notify=False, meta=meta)
                 n += 1
         return n
 
@@ -1481,8 +1408,21 @@ def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, w
                     _refuse_dispatch(action, sent)
                     return
             elif running or len(queue):
-                _phone_enqueue(queue, log, _queued_receipt if running else None,
-                               raw, action, meta.get("cmd_id") or meta.get("ntfy_id") or "?", sent)
+                # 脚本运行期间收到的配置指令入队落盘；脚本在跑时立刻回一条「排队中」回执（D207）
+                mid = meta.get("cmd_id") or meta.get("ntfy_id") or "?"
+                got = queue.add(raw)
+                if got == QUEUED:
+                    log.info("📱 手机指令 %s 排队，等脚本跑完再执行（id %s）", action, mid)
+                elif got == RESENT:
+                    log.info("📱 手机指令 %s 又按了一次，和排着的那条一样，不重复排（id %s）", action, mid)
+                else:
+                    log.info("📱 手机指令 %s 已经排过队或执行过，不再重复（id %s）", action, mid)
+                if running and got in (QUEUED, RESENT):
+                    try:
+                        _receipt(action, sent, True, texts.PHONE_QUEUED, queued=True, target=receipt_target(raw))
+                    except Exception:
+                        log.exception("手机指令排队回执没记下")
+                    push_state("指令排队")
                 if not running:
                     drain()
                 return
@@ -1688,3 +1628,722 @@ def clear_stop_pushed(state_dir) -> None:
         (Path(state_dir) / STOP_PUSHED_FILE).unlink(missing_ok=True)
     except OSError:
         log.info("上次停止前那份的记号删不掉，这次关机时看门服务可能不补发", exc_info=True)
+
+
+# ---------- AUTO-MAS 配置项中文标签与可选项提取（解析 v5.8+/v5.10 Pydantic 配置模型） ----------
+
+# 三个脚本分别对应各自的配置类，避免同名 section.key 串台。
+_CLASS_OF = {"MaaUserConfig": "MAA", "MaaEndUserConfig": "MaaEnd",
+             "OkwwUserConfig": "OK-WW"}
+
+
+def _mas_model_files(automas_dir) -> tuple[list[Path], bool]:
+    """定位 AUTO-MAS 配置模型源码文件（兼容 v5.7 单文件、v5.8/v5.9 config 包及 v5.10 repo+plugins 结构）。"""
+    root = Path(automas_dir)
+    roots: list[Path] = []
+    # 优先匹配 v5.8+ config 包（避免 v5.10 升级后根目录残留的旧 app/models/config.py 盖掉新版）。
+    for cand in (root / "repo" / "app" / "models" / "config",
+                 root / "app" / "models" / "config"):
+        if cand.is_dir():
+            roots.append(cand)
+            break
+    else:
+        for cand in (root / "repo" / "app" / "models",
+                     root / "app" / "models"):
+            if cand.is_dir():
+                roots.append(cand)
+                break
+    if not roots:
+        return [], False
+    # v5.10+ 把各脚本适配器拆到 plugins/pypi/site-packages 下，一并纳入扫描。
+    sp_candidates = [root / "plugins" / "pypi" / "site-packages"]
+    if root.name == "repo":
+        sp_candidates.append(root.parent / "plugins" / "pypi" / "site-packages")
+    for sp in sp_candidates:
+        if sp.is_dir():
+            for pkg in sorted(sp.iterdir()):
+                if not pkg.is_dir() or pkg.name.startswith(".") or pkg.name.endswith((".dist-info", ".egg-info")):
+                    continue
+                cfg_dir = pkg / "config"
+                if cfg_dir.is_dir():
+                    roots.append(cfg_dir)
+            break
+    files: list[Path] = []
+    for base in roots:
+        for f in sorted(base.rglob("*.py")):
+            rel = f.relative_to(base).parts
+            if any(p.startswith(".") or p in ("__pycache__", "legacy_config") for p in rel):
+                continue
+            files.append(f)
+    return files, True
+
+
+def _ast_dotted(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        left = _ast_dotted(node.value)
+        return f"{left}.{node.attr}" if left else node.attr
+    return None
+
+
+def _ast_tail(node: ast.AST) -> str:
+    """The last segment of a dotted name (`typing.Annotated` -> `Annotated`); "" when not a name."""
+    name = _ast_dotted(node)
+    return name.rsplit(".", 1)[-1] if name else ""
+
+
+def _ast_str(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _ast_str(node.left), _ast_str(node.right)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
+def _ast_literal_options(expr: ast.AST, aliases: dict[str, list[str]]) -> list[str] | None:
+    if isinstance(expr, ast.Name):
+        return list(aliases[expr.id]) if expr.id in aliases else None
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
+        if isinstance(expr.right, ast.Constant) and expr.right.value is None:
+            return _ast_literal_options(expr.left, aliases)
+        if isinstance(expr.left, ast.Constant) and expr.left.value is None:
+            return _ast_literal_options(expr.right, aliases)
+        return None
+    if isinstance(expr, ast.Subscript):
+        tail = _ast_tail(expr.value)
+        if tail == "Literal":
+            elts = expr.slice.elts if isinstance(expr.slice, ast.Tuple) else [expr.slice]
+            vals = [e.value for e in elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+            return vals if vals and len(vals) == len(elts) else None
+        if tail == "Annotated":
+            if isinstance(expr.slice, ast.Tuple) and expr.slice.elts:
+                return _ast_literal_options(expr.slice.elts[0], aliases)
+        if tail in ("list", "List", "set", "Set", "tuple", "Tuple", "Optional"):
+            inner = expr.slice.elts[0] if isinstance(expr.slice, ast.Tuple) and expr.slice.elts else expr.slice
+            return _ast_literal_options(inner, aliases)
+    return None
+
+
+def _ast_group_type(expr: ast.AST) -> str | None:
+    if isinstance(expr, ast.Subscript):
+        if _ast_tail(expr.value) == "Annotated" and isinstance(expr.slice, ast.Tuple) and expr.slice.elts:
+            return _ast_group_type(expr.slice.elts[0])
+        return None
+    return _ast_dotted(expr)
+
+
+def _ast_field_desc(value: ast.AST | None) -> str | None:
+    if not isinstance(value, ast.Call):
+        return None
+    if _ast_tail(value.func) != "Field":
+        return None
+    for kw in value.keywords:
+        if kw.arg == "description":
+            text = _ast_str(kw.value)
+            if text is not None and text.strip():
+                return text.strip()
+    return None
+
+
+def _ann_fields(cls_node: ast.ClassDef):
+    """Yield `(name, annotation, value)` for every public annotated field on `cls_node` (ClassVar / ConfigCollection skipped)."""
+    for stmt in cls_node.body:
+        if not (isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)):
+            continue
+        name, ann = stmt.target.id, stmt.annotation
+        if name.startswith("_") or _ast_tail(ann.value if isinstance(ann, ast.Subscript) else ann) in ("ClassVar", "ConfigCollection"):
+            continue
+        yield name, stmt.annotation, stmt.value
+
+
+class _PydanticModelIndex:
+    """用 AST 索引 AUTO-MAS v5.8+/v5.10 的 Pydantic ConfigGroup / DomainEntry 定义（支持跨文件继承）。"""
+
+    def __init__(self, texts: list[str], names: list[str] | None = None, *, log_errors: bool = True) -> None:
+        self.file_classes: list[dict[str, ast.ClassDef]] = []
+        self.top_classes: dict[str, tuple[int, ast.ClassDef]] = {}
+        self.literal_aliases: dict[str, list[str]] = {}
+        self.tuple_aliases: dict[str, list[str]] = {}
+        self._log_errors = log_errors
+        for idx, text in enumerate(texts):
+            fname = names[idx] if names and idx < len(names) else f"#{idx}"
+            self._index_file(idx, text, fname)
+
+    def _index_file(self, idx: int, text: str, fname: str = "") -> None:
+        try:
+            tree = ast.parse(text)
+        except SyntaxError as exc:
+            if self._log_errors:
+                log.debug("解析 AUTO-MAS 配置模型文件 %s 语法失败：%s", fname or f"#{idx}", exc)
+                log.info("解析调度程序设置说明文件失败，已跳过该文件", exc_info=True)
+            self.file_classes.append({})
+            return
+        local_cls: dict[str, ast.ClassDef] = {}
+        for stmt in tree.body:
+            if isinstance(stmt, ast.ClassDef):
+                local_cls[stmt.name] = stmt
+                self.top_classes.setdefault(stmt.name, (idx, stmt))
+            elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                self._index_alias(stmt.targets[0].id, stmt.value)
+            elif hasattr(ast, "TypeAlias") and isinstance(stmt, ast.TypeAlias) and isinstance(stmt.name, ast.Name):
+                opts = _ast_literal_options(stmt.value, self.literal_aliases)
+                if opts:
+                    self.literal_aliases[stmt.name.id] = opts
+        self.file_classes.append(local_cls)
+
+    def _index_alias(self, name: str, value: ast.AST) -> None:
+        opts = _ast_literal_options(value, self.literal_aliases)
+        if opts:
+            self.literal_aliases[name] = opts
+        elif isinstance(value, (ast.Tuple, ast.List)):
+            names = [n for e in value.elts if (n := _ast_dotted(e))]
+            if names and len(names) == len(value.elts):
+                self.tuple_aliases[name] = names
+
+    def lookup(self, name: str, file_idx: int,
+               outer_nested: dict[str, ast.ClassDef]) -> tuple[int, ast.ClassDef] | None:
+        if name in outer_nested:
+            return file_idx, outer_nested[name]
+        if "." in name:
+            owner, sub = name.split(".", 1)
+            local = self.file_classes[file_idx]
+            hit = (file_idx, local[owner]) if owner in local else self.top_classes.get(owner)
+            if hit:
+                h_idx, o_cls = hit
+                for s in o_cls.body:
+                    if isinstance(s, ast.ClassDef) and s.name == sub:
+                        return h_idx, s
+            return None
+        if name in self.file_classes[file_idx]:
+            return file_idx, self.file_classes[file_idx][name]
+        return self.top_classes.get(name)
+
+    def expand_bases(self, cls_node: ast.ClassDef) -> list[str]:
+        names: list[str] = []
+        for b in cls_node.bases:
+            if isinstance(b, ast.Starred):
+                sn = _ast_dotted(b.value)
+                if sn and sn in self.tuple_aliases:
+                    names.extend(self.tuple_aliases[sn])
+            elif (bn := _ast_dotted(b)):
+                names.append(bn)
+        return names
+
+    def group_fields(self, file_idx: int, cls_node: ast.ClassDef,
+                     outer_nested: dict[str, ast.ClassDef], seen: set[int]) -> dict[str, dict]:
+        if id(cls_node) in seen:
+            return {}
+        seen = seen | {id(cls_node)}
+        fields: dict[str, dict] = {}
+        for key, ann, val in _ann_fields(cls_node):
+            desc = _ast_field_desc(val)
+            if desc:
+                fields[key] = {
+                    "label": desc,
+                    "options": _ast_literal_options(ann, self.literal_aliases),
+                }
+        for bn in self.expand_bases(cls_node):
+            hit = self.lookup(bn, file_idx, outer_nested)
+            if hit:
+                for k, v in self.group_fields(hit[0], hit[1], outer_nested, seen).items():
+                    fields.setdefault(k, v)
+        return fields
+
+    def entry_labels(self, file_idx: int, cls_node: ast.ClassDef, seen: set[int]) -> dict[str, dict]:
+        if id(cls_node) in seen:
+            return {}
+        seen = seen | {id(cls_node)}
+        nested = {s.name: s for s in cls_node.body if isinstance(s, ast.ClassDef)}
+        found: dict[str, dict] = {}
+        for grp, ann, _ in _ann_fields(cls_node):
+            gtype = _ast_group_type(ann)
+            hit = self.lookup(gtype, file_idx, nested) if gtype else None
+            if hit:
+                for key, info in self.group_fields(hit[0], hit[1], nested, set()).items():
+                    found[f"{grp}.{key}"] = info
+        for bn in self.expand_bases(cls_node):
+            hit = self.lookup(bn, file_idx, {})
+            if hit:
+                for path, info in self.entry_labels(hit[0], hit[1], seen).items():
+                    found.setdefault(path, info)
+        return found
+
+
+def _mas_labels(automas_dir) -> dict:
+    """读取三个游戏在 AUTO-MAS v5.8+/v5.10 Pydantic 模型里的字段中文标注与合法枚举值。"""
+    out: dict = {"MAA": {}, "MaaEnd": {}, "OK-WW": {}}
+    if not automas_dir:
+        return out
+    model_files, found_dir = _mas_model_files(automas_dir)
+    if not found_dir:
+        log.info("找不到调度程序的设置说明目录，手机上只能显示英文选项名")
+        return out
+    texts: list[str] = []
+    names: list[str] = []
+    for f in model_files:
+        try:
+            texts.append(f.read_text(encoding="utf-8", errors="replace"))
+            names.append(f.name)
+        except OSError:
+            log.debug("读取 AUTO-MAS 配置模型文件失败：%s", f)
+            log.info("读取调度程序设置说明文件失败，已跳过该文件", exc_info=True)
+            continue
+    # 从 Pydantic 模型文本提取 `{游戏: {"Group.Key": {"label": 中文名, "options": 可选项}}}`
+    index = _PydanticModelIndex(texts, names=names)
+    for file_idx, local_cls in enumerate(index.file_classes):
+        for name, cls_node in local_cls.items():
+            game = _CLASS_OF.get(name)
+            if game:
+                out[game].update(index.entry_labels(file_idx, cls_node, set()))
+    return out
+
+
+# 仅向手机下发页面实际展示的字段名，避免 150+ 字段撑爆单条状态包。
+SHOWN = (
+    "Info.Stage", "Info.StageMode", "Info.MedicineNumb", "Info.SeriesNumb",
+    "Info.Annihilation",
+    "Stage.Stage", "Stage.StageMode", "Stage.MedicineNumb", "Stage.SeriesNumb",
+    "Task.Annihilation", "Task.IfFight", "Task.IfActivityFirst",
+    "Task.ActivityStageIndex", "Task.ActivityMedicineNumb",
+    "Task.IfProtocolSpace", "Task.IfAutoEssence",
+    "Task.IfAutoUseSpMedication", "Task.SanityTaskType",
+    "Task.AutoEssenceSpecifiedLocation",
+    "Task.WhichToFarm", "Task.WhichTacetSuppressionToFarm",
+    "Task.WhichForgeryChallengeToFarm", "Task.MaterialSelection",
+    "Task.FarmNightmareNestForDailyEcho", "Task.TaskIndex",
+)
+
+
+def _options(cfg) -> dict:
+    """整理发往手机的状态字段中文名表（读不到时静默回退英文，不影响状态上报）。"""
+    out: dict = {"MAA": {}, "MaaEnd": {}, "OK-WW": {}}
+    try:
+        names: dict = {}
+        for game, items in _mas_labels(getattr(cfg, "automas_dir", None)).items():
+            for path, info in items.items():
+                if path not in SHOWN:
+                    continue
+                names[f"{game}|{path}"] = info["label"]
+        out["_labels"] = names
+    except Exception:
+        log.warning("AUTO-MAS 的中文标注读不到", exc_info=True)
+    return out
+
+
+# ---------- 月卡到期登记/提醒 ----------
+
+_MONTHCARD_LOCK = threading.RLock()
+
+# 三个游戏每次购买月卡增加的有效天数。
+DAYS = {
+    "明日方舟": 30,
+    "终末地": 30,
+    "鸣潮": 30,
+}
+
+WARN_DAYS = 5          # 临近到期前 5 天开始提醒
+MAX_ADD = 12
+MAX_LEFT = 400
+FILE = "monthcard.json"
+# 允许登记的最远最后领取日：现有最多 400 天 + 连买 12 次月卡。
+MAX_AHEAD = MAX_LEFT + 30 * MAX_ADD
+
+
+def _today() -> date:
+    return datetime.now(tz=SERVER_TZ).date()
+
+
+def _load(state_dir, *, strict: bool = False) -> dict:
+    from ark_relay.core import statestore  # noqa: PLC0415
+    path = Path(state_dir) / FILE
+    with _MONTHCARD_LOCK:
+        raw = b""
+        for wait in (*statestore.LOCK_WAITS, None):
+            try:
+                raw = path.read_bytes()
+                break
+            except FileNotFoundError:
+                return {}
+            except OSError as exc:
+                if wait is not None and statestore.locked(exc):
+                    time.sleep(wait)
+                    continue
+                if strict:
+                    raise
+                _log_monthcard.warning("月卡记录 monthcard.json 暂时读不到，本次按空的读、不改原文件", exc_info=True)
+                return {}
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("monthcard.json root is not a JSON object")
+            return data
+        except ValueError:
+            # 文件内容损坏时把坏文件另存为 .bad，strict 模式下绝不返回空字典以免覆写清库。
+            bad = Path(state_dir) / (FILE + ".bad")
+            saved_bad = False
+            bad_err = ""
+            try:
+                atomic_write_bytes(bad, raw)
+                saved_bad = True
+            except OSError as bexc:
+                bad_err = str(bexc) or type(bexc).__name__
+            if saved_bad:
+                _log_monthcard.debug("月卡记录文件已另存为 %s", bad)
+                _log_monthcard.error("月卡记录文件内容损坏，旧内容已另存备份%s",
+                                     "（本次拒绝覆写）" if strict else "，本次按空展示", exc_info=True)
+            else:
+                _log_monthcard.debug("月卡记录另存备份失败：%s", bad_err)
+                _log_monthcard.error("月卡记录文件内容损坏且另存备份失败%s",
+                                     "，本次拒绝覆写" if strict else "，本次按空展示", exc_info=True)
+            if strict:
+                raise
+            return {}
+
+
+def _save(state_dir, data: dict) -> None:
+    from ark_relay.core import statestore  # noqa: PLC0415
+    path = Path(state_dir) / FILE
+    with _MONTHCARD_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        statestore.write_waiting(path, json.dumps(data, ensure_ascii=False, indent=1), write=atomic_write_text)
+
+
+def _md(d: date) -> str:
+    return f"{d.month} 月 {d.day} 日"
+
+
+def _line(game: str, last: date, today: date) -> str:
+    left = (last - today).days
+    if left < 0:
+        return f"{game}月卡：已过期（最后一次领取是 {_md(last)}）"
+    return f"{game}月卡：最后一次领取 {_md(last)}（还剩 {left} 天）"
+
+
+def _int(v, lo: int, hi: int) -> "int | None":
+    if isinstance(v, bool):
+        return None
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        return None
+    return n if lo <= n <= hi and str(n) == str(v).strip() else None
+
+
+def _when(v) -> "datetime | None":
+    """解析手机端发来的 ISO 时间戳（含末尾 Z）或本地已存时间戳。"""
+    if not isinstance(v, str) or not v.strip():
+        return None
+    try:
+        t = datetime.fromisoformat(v.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=SERVER_TZ)
+
+
+def _iso_date(v) -> "date | None":
+    if not isinstance(v, str) or not v.strip():
+        return None
+    try:
+        return date.fromisoformat(v.strip())
+    except ValueError:
+        return None
+
+
+def _parse_monthcard_cmd(cmd: dict, today: date) -> "tuple[str, tuple | None]":
+    game = str(cmd.get("game") or "").strip()
+    if game not in DAYS:
+        return f"月卡：不认识的游戏 {game!r}，只认 明日方舟 / 终末地 / 鸣潮", None
+    has_add, has_left = cmd.get("add") is not None, cmd.get("left") is not None
+    if has_add == has_left:
+        return "月卡：add（充值次数）和 left（还剩几天）要填且只填一个", None
+    at = _when(cmd.get("at"))
+    if cmd.get("at") is not None and at is None:
+        return f"月卡：登记时间看不懂，收到 {cmd.get('at')!r}", None
+    phone_last = None
+    if cmd.get("last") is not None:
+        try:
+            phone_last = date.fromisoformat(str(cmd.get("last")).strip())
+        except ValueError:
+            return f"月卡：最后领取日要是 YYYY-MM-DD，收到 {cmd.get('last')!r}", None
+        if (phone_last - today).days > MAX_AHEAD:
+            return f"月卡：最后领取日 {phone_last.isoformat()} 离今天超过 {MAX_AHEAD} 天，没记", None
+    left, n = None, None
+    if has_left:
+        left = _int(cmd.get("left"), 0, MAX_LEFT)
+        if left is None:
+            return f"月卡：还剩天数要是 0 到 {MAX_LEFT} 的整数，收到 {cmd.get('left')!r}", None
+    else:
+        n = _int(cmd.get("add"), 1, MAX_ADD)
+        if n is None:
+            return f"月卡：充值次数要是 1 到 {MAX_ADD} 的整数，收到 {cmd.get('add')!r}", None
+    return "", (game, has_left, at, phone_last, left, n)
+
+
+def apply(state_dir, cmd: dict, today: "date | None" = None) -> tuple[bool, str]:
+    """处理手机发来的月卡登记指令：`{"game", "add": N}` 或 `{"game", "left": X}`。"""
+    today = today or _today()
+    err, parsed = _parse_monthcard_cmd(cmd, today)
+    if err or parsed is None:
+        return False, err
+    game, has_left, at, phone_last, left, n = parsed
+    with _MONTHCARD_LOCK:
+        try:
+            data = _load(state_dir, strict=True)
+        except OSError:
+            _log_monthcard.warning("月卡记录文件暂时读不到，本次登记没写进去", exc_info=True)
+            return False, "月卡：记录文件暂时读不到，这次没改动"
+        except ValueError:
+            return False, "月卡：记录文件内容损坏，已拒绝覆写以免清空旧登记"
+        raw_rec = data.get(game)
+        rec = dict(raw_rec) if isinstance(raw_rec, dict) else {}
+        stored = _when(rec.get("set"))
+        prev = _iso_date(rec.get("last"))
+        if at is not None and stored is not None and at < stored and prev is not None:
+            return True, _line(game, prev, today) + "（已有更晚的登记，这条没改）"
+        if phone_last is not None:
+            last = phone_last
+        elif has_left:
+            last = today + timedelta(days=left)
+        else:
+            base_day = at.astimezone(SERVER_TZ).date() if at is not None else today
+            if prev is not None and prev >= base_day:
+                last = prev + timedelta(days=DAYS[game] * n)
+            else:
+                # 首次登记或已过期重新购买：购买当天算第 1 天。
+                last = base_day + timedelta(days=DAYS[game] * n - 1)
+        rec.update(last=last.isoformat(),
+                   set=(at or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ).isoformat(timespec="milliseconds"))
+        data[game] = rec
+        try:
+            _save(state_dir, data)
+        except OSError:
+            _log_monthcard.warning("月卡记录 monthcard.json 暂时写不进去，本次登记没保存", exc_info=True)
+            return False, "月卡：记录文件 monthcard.json 暂时写不进去，这次没保存"
+        return True, _line(game, last, today)
+
+
+def _status_from(data: dict, today: date) -> dict:
+    out = {}
+    for game, rec in data.items():
+        if game not in DAYS or not isinstance(rec, dict) or not rec.get("last"):
+            continue
+        last = _iso_date(rec.get("last"))
+        if last is None:
+            continue
+        left = (last - today).days
+        out[game] = {"最后领取": last.isoformat(), "还剩": left, "已过期": left < 0}
+        if rec.get("set"):
+            out[game]["登记于"] = rec["set"]
+    return out
+
+
+def status(state_dir, today: "date | None" = None) -> dict:
+    """整理给手机端显示的 `relay.月卡` 字典（仅包含已登记的游戏）。"""
+    today = today or _today()
+    with _MONTHCARD_LOCK:
+        data = _load(state_dir)
+    return _status_from(data, today)
+
+
+def due_items(state_dir, today: "date | None" = None) -> list[dict]:
+    """返回今天临期需要提醒的月卡列表（0 <= 剩余天数 <= WARN_DAYS，且今天尚未提醒过）。"""
+    today = today or _today()
+    with _MONTHCARD_LOCK:
+        data = _load(state_dir)
+    if data.get("_notified") == today.isoformat():
+        return []
+    due = [(g, v) for g, v in _status_from(data, today).items() if 0 <= v["还剩"] <= WARN_DAYS]
+    due.sort(key=lambda gv: gv[1]["还剩"])
+    out = []
+    for g, v in due:
+        last_d = date.fromisoformat(v["最后领取"])
+        out.append({
+            "game": g,
+            "days_left": int(v["还剩"]),
+            "last": str(v["最后领取"]),
+            "line": f"{g}月卡还剩 {v['还剩']} 天，最后一次领取是 {last_d.month}月{last_d.day}日，记得续费。",
+        })
+    return out
+
+
+def due_notice(state_dir, today: "date | None" = None) -> "tuple[str, str] | None":
+    """生成今天的月卡临期推送（标题, 正文）；无临期或今日已推则返回 None。"""
+    items = due_items(state_dir, today=today)
+    if not items:
+        return None
+    return "💳 月卡快到期", "\n".join(it["line"] for it in items)
+
+
+def mark_sent(state_dir, today: "date | None" = None) -> None:
+    """记录今日月卡临期提醒已发，避免当天重复推送。"""
+    with _MONTHCARD_LOCK:
+        try:
+            data = _load(state_dir, strict=True)
+        except (OSError, ValueError):
+            _log_monthcard.warning("月卡记录文件暂时读不到或内容损坏，本次不记已提醒以免盖掉登记", exc_info=True)
+            return
+        data["_notified"] = (today or _today()).isoformat()
+        try:
+            _save(state_dir, data)
+        except OSError:
+            _log_monthcard.warning("月卡已提醒标记暂时写不进 monthcard.json", exc_info=True)
+
+
+# ---------- 脚本运行期间排队的手机指令队列（落盘防重启丢失） ----------
+
+CMD_QUEUE_FILE = "phone-queue.json"
+# 会直接发起一趟运行的指令（脚本在跑时当场拒绝不排队，避免跑完后再叠一趟）。
+DISPATCHING_ACTIONS = frozenset({"run_now", "echo_farm"})
+# 保留最近多少条已执行排队指令的去重键。
+CMD_QUEUE_DONE_KEEP = 200
+_CMD_QUEUE_LOCK = threading.Lock()
+
+
+def cmd_key(body: dict) -> str:
+    """单条排队指令的唯一去重键：优先用跨通道 `cmd_id`，其次 `ntfy_id`，都没有时按发送时间+正文算哈希。"""
+    meta = (body or {}).get("_meta") or {}
+    if meta.get("cmd_id"):
+        return str(meta["cmd_id"])
+    if meta.get("ntfy_id"):
+        return str(meta["ntfy_id"])
+    rest = {k: v for k, v in (body or {}).items() if k != "_meta"}
+    raw = json.dumps([meta.get("sent"), rest], ensure_ascii=False, sort_keys=True, default=str)
+    return "h:" + hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+QUEUED, RESENT, SAME = "queued", "resent", "same"
+
+
+def _content(body: dict) -> str:
+    """剥掉 `_meta` 后的纯指令正文，用于判断连续两次按键是不是完全一样的改法。"""
+    return json.dumps({k: v for k, v in (body or {}).items() if k != "_meta"},
+                      ensure_ascii=False, sort_keys=True, default=str)
+
+
+def _item_keys(item: dict) -> list[str]:
+    """一条排队项自身的去重键以及被合并进来的重复按键键。"""
+    return [cmd_key(item["body"])] + [str(k) for k in item.get("also") or []]
+
+
+def item_sent(item: dict) -> "int | None":
+    """排队项最新一次按键的发出时间戳，供最终回执一次应答所有重复按键（D207）。"""
+    meta = (item.get("body") or {}).get("_meta") or {}
+    times = [t for t in (meta.get("sent"), item.get("resent"))
+             if isinstance(t, int) and not isinstance(t, bool)]
+    return max(times) if times else None
+
+
+class CmdQueue:
+    """脚本运行期间到达的改配置指令队列（先进先出，原子落盘，防重启丢失与重复执行）。"""
+
+    def __init__(self, state_dir):
+        self.path = Path(state_dir) / CMD_QUEUE_FILE
+
+    def _read(self, *, strict: bool = False) -> dict:
+        from ark_relay.core import statestore  # noqa: PLC0415
+        text = ""
+        for wait in (*statestore.LOCK_WAITS, None):
+            try:
+                text = self.path.read_text(encoding="utf-8")
+                break
+            except FileNotFoundError:
+                return {"items": [], "done": []}
+            except OSError as exc:
+                if wait is not None and statestore.locked(exc):
+                    time.sleep(wait)
+                    continue
+                if strict:
+                    raise
+                log.warning("手机指令排队文件读不出来，按空的处理\n文件：%s", self.path, exc_info=True)
+                return {"items": [], "done": []}
+        try:
+            data = json.loads(text)
+            if not isinstance(data, dict):
+                raise ValueError("phone-queue root is not a JSON object")
+        except ValueError:
+            bad = self.path.with_name(self.path.name + ".bad")
+            saved_bad = False
+            try:
+                atomic_write_text(bad, text)
+                saved_bad = True
+            except OSError:
+                saved_bad = False
+            note = "旧内容已另存备份" if saved_bad else "旧内容另存备份也失败"
+            log.debug("手机指令排队文件 %s 内容损坏（备份：%s）", self.path, bad if saved_bad else "失败")
+            if strict:
+                log.error("手机指令排队文件内容损坏（%s），拒绝覆写清空队列", note, exc_info=True)
+                raise
+            log.warning("手机指令排队文件内容损坏（%s），本次按空查看", note, exc_info=True)
+            return {"items": [], "done": []}
+        items = [i for i in data.get("items") or [] if isinstance(i, dict) and isinstance(i.get("body"), dict)]
+        done = [str(d) for d in data.get("done") or []]
+        return {"items": items, "done": done}
+
+    def _write(self, data: dict) -> None:
+        from ark_relay.core import statestore  # noqa: PLC0415
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        data["done"] = data["done"][-CMD_QUEUE_DONE_KEEP:]
+        statestore.write_waiting(self.path, json.dumps(data, ensure_ascii=False), write=atomic_write_text)
+
+    def add(self, body: dict, now: "float | None" = None) -> str:
+        """入队一条指令：新入队返 QUEUED；已排/已跑返 SAME；与队尾同动作内容一致则折叠返 RESENT。"""
+        key = cmd_key(body)
+        with _CMD_QUEUE_LOCK:
+            data = self._read(strict=True)
+            if key in data["done"] or any(key in _item_keys(i) for i in data["items"]):
+                return SAME
+            action = (body or {}).get("action")
+            last = next((i for i in reversed(data["items"]) if i["body"].get("action") == action), None)
+            if last is not None and _content(last["body"]) == _content(body):
+                last["also"] = [str(k) for k in last.get("also") or []] + [key]
+                sent = ((body or {}).get("_meta") or {}).get("sent")
+                if isinstance(sent, int):
+                    last["resent"] = max(sent, last["resent"]) if isinstance(last.get("resent"), int) else sent
+                self._write(data)
+                return RESENT
+            data["items"].append({"body": body, "queued": int(now if now is not None else time.time())})
+            self._write(data)
+            return QUEUED
+
+    def __len__(self) -> int:
+        if not self.path.is_file():
+            return 0
+        with _CMD_QUEUE_LOCK:
+            return len(self._read()["items"])
+
+    def holds(self, body: dict) -> bool:
+        """检查指令是否已落盘在排队文件里（等待中、被合并或已取出执行，供上机自检 #23 使用）。"""
+        key = cmd_key(body)
+        with _CMD_QUEUE_LOCK:
+            data = self._read()
+        return key in data["done"] or any(key in _item_keys(i) for i in data["items"])
+
+    def pop(self) -> "dict | None":
+        """取出队头最老指令并同步记入 done（先记再跑，宁可崩掉少跑也不重复跑两次）。"""
+        with _CMD_QUEUE_LOCK:
+            data = self._read(strict=True)
+            if not data["items"]:
+                return None
+            item = data["items"].pop(0)
+            data["done"].extend(_item_keys(item))
+            self._write(data)
+            return item
+
+
+def cmd_expired(item: dict, now: "float | None" = None) -> bool:
+    """检查排队指令是否过期：ntfy 通道沿用 24 小时 MAX_AGE，COS 通道按动作区分 12 小时（即时开跑）与 7 天（配置）。"""
+    body = item.get("body") or {}
+    meta = body.get("_meta") or {}
+    if meta.get("via") == "cos":
+        limit = cos_action_max_age(str(body.get("action") or ""))
+    else:
+        limit = MAX_AGE
+    sent = item_sent(item)
+    if sent is None:
+        sent = item.get("queued")
+    if isinstance(sent, bool) or not isinstance(sent, (int, float)):
+        return False
+    return (now if now is not None else time.time()) - sent > limit

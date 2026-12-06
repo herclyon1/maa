@@ -65,7 +65,7 @@ Shared parts live in `ark_relay/core/`, feature modules live flat in `ark_relay/
 | `hardlock.py` | 硬锁（11-26 用户令）：锁着不派发、不补跑、不收信箱指令（调试模式除外）、不自更新；定时开机按设计关机；只有两步合格的解锁记录才解除 |
 | `needtable.py` | App 库存页最新六星满练需求表重算与上传 |
 | `okww_overlay.py` | 鸣潮 `ok_tasks/` 单文件原子组装补丁（源自 `okww_files/parts/`）与上游结构契约＋参数签名探针核对 |
-| `phone.py` | 手机遥控总入口，委托 `phone_parts/`（`wire` / `inbox` / `channel` / `order_ledger` / `heartbeat` / `mas_options` / `monthcard`）完成 COS 优先命中即止收件、COS `cmd/*` 离线补收与跨重启指令序防覆盖、ntfy 长连接与月卡提醒 |
+| `phone.py` | 手机遥控总入口，自带离线待办 `Inbox`，委托 `phone_parts/`（`wire`：信封、COS、额度、指令序账本与心跳 / `channel`：信箱、指令编排、月卡与 AUTO-MAS 中文标注）完成 COS 优先命中即止收件、COS `cmd/*` 离线补收与跨重启指令序防覆盖、ntfy 长连接与月卡提醒 |
 | `resources.py` | 手机页森空岛会话与当日运行次数统计 |
 | `commands.py` | 远端命令白名单、参数校验与结构化回滚保护 |
 | `redbutton.py` | 紧急停止按钮（estop）执行与 AUTO-MAS 接口调用封装 |

@@ -163,9 +163,9 @@ import ast  # noqa: E402
 from ark_relay.features.evidence import Cos  # noqa: E402
 from ark_relay.features.selfupdate import COS_PREFIX  # noqa: E402
 
-# The inbox key is a literal in phone_parts/inbox.py; importing that module drags in ruamel.yaml,
+# The inbox key is a literal in features/phone.py; importing that module drags in ruamel.yaml,
 # which the Mac's plain python3 does not have (12-05), so it is read, not imported.
-_inbox_src = box.parents[1] / "relay" / "ark_relay" / "features" / "phone_parts" / "inbox.py"
+_inbox_src = box.parents[1] / "relay" / "ark_relay" / "features" / "phone.py"
 COS_INBOX_KEY = next(ast.literal_eval(n.value) for n in ast.parse(_inbox_src.read_text(encoding="utf-8")).body
                      if isinstance(n, ast.Assign) and any(getattr(t, "id", "") == "COS_INBOX_KEY" for t in n.targets))
 

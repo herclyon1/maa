@@ -18,7 +18,7 @@ from _parts import check, run_parts, tmpdir
 def _part_phone_parts_hardening():
     """phone_parts: SeenUnread 不误删 COS、_cmd_lock 不包 on_cmd、坏 JSON 拒覆写、7 天清理、COS-only inbox、去 v5.7 ConfigItem。"""
     from ark_relay.features import phone
-    from ark_relay.features.phone_parts import channel, heartbeat, inbox, monthcard, order_ledger, wire
+    from ark_relay.features.phone_parts import channel, wire
 
     print("[1. channel: SeenUnread 不落入 finally 误删 COS 指令 + _cmd_lock 释放后再执行 on_cmd + 清 toggle_task]")
     check("channel._cmd_order_key 已清除废弃 toggle_task",
@@ -54,14 +54,14 @@ def _part_phone_parts_hardening():
     msd = tmpdir()
     mc_file = msd / "monthcard.json"
     mc_file.write_text("{corrupt", encoding="utf-8")
-    mc_res = monthcard.apply(msd, {"action": "monthcard", "game": "明日方舟", "days": 30})
+    mc_res = channel.apply(msd, {"action": "monthcard", "game": "明日方舟", "days": 30})
     check("monthcard.json 损坏时 apply 拒绝覆写并返回失败", mc_res[0], False)
     check("损坏的 monthcard.json 已保留隔离副本或原文件",
           any(msd.glob("monthcard.json*")), True)
 
     # CmdQueue 损坏拒覆写
     qsd = tmpdir()
-    cq = monthcard.CmdQueue(qsd)
+    cq = channel.CmdQueue(qsd)
     cq.path.write_text("not-json", encoding="utf-8")
     threw_cq = False
     try:
@@ -84,16 +84,16 @@ def _part_phone_parts_hardening():
     check("Quota 当日文件损坏时不拿空壳覆盖原文件", bad_qfile.read_text(encoding="utf-8"), "{broken")
 
     print("\n[3. inbox: COS-only 无海外回退、不覆写 self.url、捕 StateCorruptError、非字典指令回 ✗]")
-    ib = inbox.Inbox(tmpdir(), "https://example.invalid/fixed")
+    ib = phone.Inbox(tmpdir(), "https://example.invalid/fixed")
     check("inbox 保留初始 self.url", ib.url, "https://example.invalid/fixed")
 
     print("\n[5. heartbeat: COS_OUTAGE_SEC=0 首次失败即 WARNING + kick 立即唤醒]")
-    check("Heartbeat.COS_OUTAGE_SEC == 0（禁 600s 压告警）", heartbeat.Heartbeat.COS_OUTAGE_SEC, 0)
+    check("Heartbeat.COS_OUTAGE_SEC == 0（禁 600s 压告警）", wire.Heartbeat.COS_OUTAGE_SEC, 0)
 
     print("\n[6. order_ledger: 丢弃非法条目时记汇总 WARNING]")
     grab_ol = _LogGrab()
-    order_ledger.log.addHandler(grab_ol)
-    order_ledger.OrderLedger().load_dict({"good": 1700000000000, "bad_str": "oops", "bad_bool": True})
+    wire.log.addHandler(grab_ol)
+    wire.OrderLedger().load_dict({"good": 1700000000000, "bad_str": "oops", "bad_bool": True})
     check("order_ledger 丢弃坏条目发出 WARNING", len(grab_ol.at(logging.WARNING)) >= 1, True)
 
     print("\n[7. phone.py: win32event=None 判空守卫]")

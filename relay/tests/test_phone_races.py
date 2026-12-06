@@ -460,7 +460,6 @@ def _part_wire_audit_final_race_and_hazards():  # noqa: C901
             "ark_relay/features/phone.py",
             "ark_relay/features/phone_parts/channel.py",
             "ark_relay/features/phone_parts/wire.py",
-            "ark_relay/features/phone_parts/inbox.py",
         )
     )
     old_bad_gone = all(

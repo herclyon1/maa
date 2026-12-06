@@ -821,7 +821,7 @@ def _part_silent_skip_fail_loud():
     warnings_seen.extend(orphan_warns)
 
     # 手机时间偏快的告警原文也不许叫人动手
-    from ark_relay.features.phone_parts import order_ledger as _ol
+    from ark_relay.features.phone_parts import wire as _ol
     g = _grab(_ol.log)
     _ol._skew_warned_ids.clear()
     _ol._warn_skew_once("tok-skew-1")

@@ -1,4 +1,5 @@
-"""手机通道底层协议层：信封打包/解包（含 cmd_id 跨通道去重）、ntfy 每日配额账本、腾讯云 COS 读写与 cmd/* 离线补收。
+"""手机通道底层协议层：信封打包/解包（含 cmd_id 跨通道去重）、ntfy 每日配额账本、腾讯云 COS 读写与 cmd/* 离线补收，
+配置指令新旧顺序账本（OrderLedger），以及按需心跳（Heartbeat）。
 
 对外全部符号均由 `ark_relay.features.phone` 统一重导出，外部调用方无需改 import。
 """
@@ -14,7 +15,6 @@ import threading
 import time
 import urllib.error
 import urllib.request
-import uuid
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote as _url_quote
@@ -104,9 +104,14 @@ def _cos_cmd_key_priority(key: str, now: float) -> "tuple[int, int, str]":
     return (2, 0, key)
 
 
-def _assert_all_finite(obj) -> None:
-    """深度遍历解析后的任意层级对象，严拒 NaN / Infinity / -Infinity 等非有限浮点数。"""
+def _loads_strict(raw: str):
+    """按 RFC 8259 严格解析 JSON（基于 msgspec.json.decode + 全深度有限数守卫），杜绝 NaN / ±Infinity 及 1e400 溢出数值。"""
+    if not isinstance(raw, (str, bytes, bytearray)):
+        raise TypeError(f"文本类型不对：{type(raw).__name__}")
     import math  # noqa: PLC0415
+    import msgspec  # noqa: PLC0415
+    obj = msgspec.json.decode(raw)
+    # 深度遍历解析后的任意层级对象，严拒 NaN / Infinity / -Infinity 等非有限浮点数
     stack = [obj]
     while stack:
         cur = stack.pop()
@@ -117,16 +122,25 @@ def _assert_all_finite(obj) -> None:
             stack.extend(cur.values())
         elif isinstance(cur, list):
             stack.extend(cur)
-
-
-def _loads_strict(raw: str):
-    """按 RFC 8259 严格解析 JSON（基于 msgspec.json.decode + 全深度有限数守卫），杜绝 NaN / ±Infinity 及 1e400 溢出数值。"""
-    if not isinstance(raw, (str, bytes, bytearray)):
-        raise TypeError(f"文本类型不对：{type(raw).__name__}")
-    import msgspec  # noqa: PLC0415
-    obj = msgspec.json.decode(raw)
-    _assert_all_finite(obj)
     return obj
+
+
+def _envelope(pin: str, raw: str, *, cmd_only: bool = False) -> "tuple[dict | None, str]":
+    """严格解析一封信封并核验格式、PIN、（`cmd_only` 时）类型与整数 `ts`：合格返回 `(信封, "")`，否则 `(None, 拒绝原因码)`。"""
+    try:
+        msg = _loads_strict(raw)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return None, "malformed_json"
+    if not isinstance(msg, dict):
+        return None, "not_object"
+    if str(msg.get("pin") or "") != pin:
+        return None, "bad_pin"
+    if cmd_only and msg.get("kind") != "cmd":
+        return None, "not_cmd"
+    ts = msg.get("ts")
+    if not isinstance(ts, int) or isinstance(ts, bool):
+        return None, "bad_ts"
+    return msg, ""
 
 
 def cos_action_max_age(action: str) -> int:
@@ -167,17 +181,10 @@ def pack_chunks(pin: str, body: dict, kind: str, room: int) -> "list[str]":
 
 def unpack(pin: str, raw: str, *, now: "float | None" = None, max_age: int = MAX_AGE) -> "dict | None":
     """拆开信封并核验 PIN 与有效期（ntfy 通道默认 24 小时，COS cmd/* 通道传 7 天 COS_CMD_MAX_AGE）。"""
-    try:
-        msg = _loads_strict(raw)
-    except (json.JSONDecodeError, TypeError, ValueError):
+    msg = _envelope(pin, raw)[0]
+    if msg is None:
         return None
-    if not isinstance(msg, dict):
-        return None
-    if str(msg.get("pin") or "") != pin:
-        return None
-    ts = msg.get("ts")
-    if not isinstance(ts, int) or isinstance(ts, bool):
-        return None
+    ts = msg["ts"]
     age = (now if now is not None else time.time()) - ts
     if abs(age) > max_age:
         log.info("信箱里那条指令太老了（%s 发出，%.1f 小时前），丢弃", _bj(ts), age / 3600)
@@ -194,16 +201,8 @@ def unpack(pin: str, raw: str, *, now: "float | None" = None, max_age: int = MAX
 
 def stale_cmd(pin: str, raw: str, *, now: "float | None" = None, max_age: int = MAX_AGE) -> bool:
     """判断一条匹配本机 PIN 的指令是否已超过当前通道有效期（超期后标已处理或清理，防止反复重读刷屏）。"""
-    try:
-        msg = _loads_strict(raw)
-    except (json.JSONDecodeError, TypeError, ValueError):
-        return False
-    if not isinstance(msg, dict) or str(msg.get("pin") or "") != pin or msg.get("kind") != "cmd":
-        return False
-    ts = msg.get("ts")
-    if not isinstance(ts, int) or isinstance(ts, bool):
-        return False
-    return abs((now if now is not None else time.time()) - ts) > max_age
+    msg = _envelope(pin, raw, cmd_only=True)[0]
+    return msg is not None and abs((now if now is not None else time.time()) - msg["ts"]) > max_age
 
 
 def cmd_dedup_id(msg: "dict | None", env: "dict | None" = None, fallback: str = "") -> str:
@@ -373,19 +372,10 @@ def _inspect_cos_cmd(pin: str, raw: str, *, now: float) -> "tuple[dict | None, s
 
     返回 `(合法信封字典, "")` 或 `(None, 拒绝原因码)`；凡返回 None 的对象均永远不可能变合法，应立即清理出 COS。
     """
-    try:
-        msg = _loads_strict(raw)
-    except (json.JSONDecodeError, TypeError, ValueError):
-        return None, "malformed_json"
-    if not isinstance(msg, dict):
-        return None, "not_object"
-    if str(msg.get("pin") or "") != pin:
-        return None, "bad_pin"
-    if msg.get("kind") != "cmd":
-        return None, "not_cmd"
-    ts = msg.get("ts")
-    if not isinstance(ts, int) or isinstance(ts, bool):
-        return None, "bad_ts"
+    msg, why = _envelope(pin, raw, cmd_only=True)
+    if msg is None:
+        return None, why
+    ts = msg["ts"]
     age = now - ts
     if abs(age) > COS_CMD_MAX_AGE:
         log.info("COS 离线指令太老了（%s 发出，%.1f 小时前），丢弃并清理", _bj(ts), age / 3600)
@@ -407,21 +397,6 @@ def _inspect_cos_cmd(pin: str, raw: str, *, now: float) -> "tuple[dict | None, s
                  action or "?", limit / 3600, _bj(ts), age / 3600)
         return None, "expired"
     return msg, ""
-
-
-def _cos_sort_ts(body: "dict | None") -> int:
-    """按毫秒级发出时刻排列已补收指令（优先取与 sent 对齐的 13 位毫秒 cmd_id 前缀，否则用 sent * 1000）。"""
-    meta = (body or {}).get("_meta") or {}
-    sent = meta.get("sent")
-    if not isinstance(sent, int) or isinstance(sent, bool):
-        return 0
-    cid = str(meta.get("cmd_id") or "").strip()
-    head = cid.split("-", 1)[0] if "-" in cid else ""
-    if len(head) == 13 and head.isdigit():
-        ms = int(head)
-        if ms // 1000 == sent:
-            return ms
-    return sent * 1000
 
 
 def fetch_cos_cmds(
@@ -501,7 +476,8 @@ def fetch_cos_cmds(
         log.warning("云端补收发现 %d 条格式不对的离线指令，已忽略并清理", bad_fmt_count)
     if read_err_count:
         log.info("云端补收有 %d 条离线指令暂时没读出来，留待下次再试", read_err_count)
-    out.sort(key=_cos_sort_ts)
+    # 按毫秒级发出时刻升序（补收来的 sent 已核验为 7 天内的正整数秒，与顺序账同一取时口径）
+    out.sort(key=lambda b: OrderLedger.raw_ts_ms(b) or 0)
     return out, fresh, ""
 
 
@@ -747,3 +723,415 @@ def _retry_after(exc) -> float:
         return max(0.0, float((getattr(exc, "headers", None) or {}).get("Retry-After") or 0))
     except (TypeError, ValueError, AttributeError):
         return 0.0
+
+
+# ---------- 手机配置指令新旧顺序账本（OrderLedger）：防跨通道旧指令覆盖新设置，抵御远未来时钟偏斜 ----------
+
+# 手机相对本机允许的最大时钟偏快幅度（5 分钟 = 300,000 毫秒）；
+# 超过此上限即视为远未来异常时钟，既不写入顺序账，也在读盘和合并写盘时自动过滤。
+MAX_CLOCK_SKEW_MS = 300_000
+# 顺序账默认最多保留最近活跃的多少个配置主键。
+DEFAULT_ORDER_KEEP = 256
+# 远未来时钟告警的近期指令标识去重上限，防止同一条指令经排序、预检、认领重复刷告警。
+_SKEW_WARN_KEEP = 256
+
+_skew_warn_lock = threading.Lock()
+_skew_warned_ids: list[str] = []
+
+
+def _now_ms_default() -> int:
+    """返回当前本机时钟的整数毫秒时间戳。"""
+    return int(time.time() * 1000)
+
+
+def _warn_skew_once(token: str) -> None:
+    """对同一条远未来偏快指令最多发出 1 条纯中文群告警，避免在排序与认领步骤重复刷群。"""
+    with _skew_warn_lock:
+        if token and token in _skew_warned_ids:
+            return
+        if token:
+            _skew_warned_ids.append(token)
+            if len(_skew_warned_ids) > _SKEW_WARN_KEEP:
+                del _skew_warned_ids[:-_SKEW_WARN_KEEP]
+    log.warning("手机发来的指令时间比本机快了超过 5 分钟，已交由这边核对时钟；本次照常执行，但不按该偏快时间锁住后续正常指令")
+
+
+class OrderLedger:
+    """配置/开关类指令的单调时间戳账本（带 5 分钟远未来偏斜保护与异常值容错）。"""
+
+    MAX_CLOCK_SKEW_MS = MAX_CLOCK_SKEW_MS
+
+    def __init__(self, keep: int = DEFAULT_ORDER_KEEP, *, now_ms=None):
+        self.keep = max(1, int(keep))
+        self._now_ms = now_ms if now_ms is not None else _now_ms_default
+        self.entries: dict[tuple[str, str], int] = {}
+        self._skew_warned = False
+
+    def current_ms(self) -> int:
+        """获取当前本机毫秒时刻（测试可注入假时钟）。"""
+        return int(self._now_ms())
+
+    @staticmethod
+    def decode_key(raw: object) -> "tuple[str, str] | None":
+        """把状态文件里的顺序账键名还原回 `(类别, 目标键)`；格式损坏时返回 None。"""
+        if not isinstance(raw, str) or "|" not in raw:
+            return None
+        cat, target = raw.split("|", 1)
+        return (cat, target) if cat else None
+
+    @classmethod
+    def is_valid_ts(cls, ts_ms: object, now_ms: int) -> bool:
+        """判断毫秒时间戳是否为正整数且未超出本机时间 + 5 分钟上限（拒绝布尔、浮点、负数、0 与远未来值）。"""
+        return (
+            isinstance(ts_ms, int)
+            and not isinstance(ts_ms, bool)
+            and 0 < ts_ms <= int(now_ms) + cls.MAX_CLOCK_SKEW_MS
+        )
+
+    @staticmethod
+    def raw_ts_ms(body: "dict | None") -> "int | None":
+        """从指令 `_meta` 提取原始毫秒发出时刻（优先取与 `sent` 对齐的 13 位 `cmd_id` 毫秒前缀，否则 `sent * 1000`）。"""
+        meta = (body or {}).get("_meta") or {}
+        sent = meta.get("sent")
+        if not isinstance(sent, int) or isinstance(sent, bool):
+            nt = meta.get("ntfy_time")
+            sent = nt if isinstance(nt, int) and not isinstance(nt, bool) else None
+        if sent is None or sent <= 0:
+            return None
+        cid = str(meta.get("cmd_id") or "").strip()
+        head = cid.split("-", 1)[0] if "-" in cid else ""
+        if len(head) == 13 and head.isdigit():
+            ms = int(head)
+            if ms // 1000 == sent:
+                return ms
+        return sent * 1000
+
+    def load_dict(self, raw_order: object, *, now_ms: "int | None" = None) -> "dict[tuple[str, str], int]":
+        """从状态文件的 `queues.phone_order` 加载有效项，丢弃损坏或远未来异常项并汇总记告警。"""
+        cur_ms = self.current_ms() if now_ms is None else int(now_ms)
+        if raw_order is None:
+            return dict(self.entries)
+        if not isinstance(raw_order, dict):
+            log.debug("手机指令新旧顺序账本格式不是字典（%s）", type(raw_order).__name__)
+            log.info("手机指令新旧顺序账本格式不对，已忽略")
+            return dict(self.entries)
+        dropped = 0
+        for rk, rv in raw_order.items():
+            dk = self.decode_key(rk)
+            if dk is None or not self.is_valid_ts(rv, cur_ms):
+                dropped += 1
+                continue
+            prev = self.entries.get(dk)
+            if prev is None or rv > prev:
+                self.entries[dk] = rv
+        if dropped:
+            from ark_relay.features import errwatch  # noqa: PLC0415
+            log.warning("读取手机指令新旧顺序账本时丢弃了 %d 条损坏或异常时间记录", dropped, extra=errwatch.no_hold())
+        return dict(self.entries)
+
+    def merge_snapshot(
+        self,
+        cur: object,
+        current: "dict[tuple[str, str], int] | None" = None,
+        *,
+        keep: "int | None" = None,
+        now_ms: "int | None" = None,
+    ) -> "dict[str, int]":
+        """合并磁盘旧账与内存新账：两边先过滤非整数/布尔/`<= 0`/超 5 分钟远未来项（丢弃时汇总告警），再同键取大并保留最近 `keep` 条。"""
+        cur_ms = self.current_ms() if now_ms is None else int(now_ms)
+        limit = self.keep if keep is None else max(1, int(keep))
+        merged: dict[str, int] = {}
+        dropped = 0
+        if cur is not None and not isinstance(cur, dict):
+            log.debug("合并手机指令新旧顺序账本时磁盘旧账格式不是字典（%s）", type(cur).__name__)
+            log.info("合并手机指令新旧顺序账本时磁盘旧账格式不对，已忽略")
+        elif isinstance(cur, dict):
+            for rk, rv in cur.items():
+                if self.decode_key(rk) is not None and self.is_valid_ts(rv, cur_ms):
+                    merged[rk] = rv
+                else:
+                    dropped += 1
+        source = self.entries if current is None else current
+        for dk, dv in source.items():
+            if not self.is_valid_ts(dv, cur_ms):
+                dropped += 1
+                continue
+            ek = f"{dk[0]}|{dk[1]}"  # 编码成状态文件单串键名，与 decode_key 互逆
+            prev = merged.get(ek)
+            if prev is None or dv > prev:
+                merged[ek] = dv
+        if dropped:
+            from ark_relay.features import errwatch  # noqa: PLC0415
+            log.warning("合并手机指令新旧顺序账本时丢弃了 %d 条损坏或异常时间记录", dropped, extra=errwatch.no_hold())
+        if len(merged) > limit:
+            top = sorted(merged.items(), key=lambda kv: kv[1], reverse=True)[:limit]
+            merged = dict(top)
+        return merged
+
+    def sanitize_ts(self, ts_ms: "int | None", *, now_ms: "int | None" = None, warn: bool = True) -> "int | None":
+        """核验单条来件毫秒时刻：正常时间原样返回；若比本机快超 5 分钟，告警一次并返回 None，避免毒化顺序账。"""
+        if ts_ms is None or isinstance(ts_ms, bool) or not isinstance(ts_ms, int) or ts_ms <= 0:
+            return None
+        cur_ms = self.current_ms() if now_ms is None else int(now_ms)
+        if ts_ms > cur_ms + self.MAX_CLOCK_SKEW_MS:
+            if warn and not self._skew_warned:
+                self._skew_warned = True
+                log.warning("手机发来的指令时间比本机快了超过 5 分钟，已交由这边核对时钟；本次照常执行，但不按该偏快时间锁住后续正常指令")
+            return None
+        return ts_ms
+
+
+def sanitize_cmd_ts(body: "dict | None", *, now_ms: "int | None" = None) -> "int | None":
+    """信箱排序与单调守卫的统一取时入口：远未来超 5 分钟时钟只告警 1 次且返回 None，绝不锁死后续正常指令。"""
+    ts_ms = OrderLedger.raw_ts_ms(body)
+    if ts_ms is None:
+        return None
+    cur_ms = _now_ms_default() if now_ms is None else int(now_ms)
+    if ts_ms > cur_ms + MAX_CLOCK_SKEW_MS:
+        meta = (body or {}).get("_meta") or {}
+        token = str(meta.get("cmd_id") or meta.get("ntfy_id") or meta.get("cos_key") or ts_ms).strip()
+        _warn_skew_once(token)
+        return None
+    return ts_ms
+
+
+# ---------- 按需心跳（有人打开手机页才发，按 ntfy 用量降频，同步写 COS） ----------
+
+HB_COS_SEC = HEARTBEAT_SEC
+
+
+class Heartbeat:
+    """按需心跳器：有人盯着手机页才发心跳，同时把每跳同步写到 COS 供 App 直读；关机/停服务时发 bye。"""
+
+    def __init__(self, topic: str, state_dir: Path, post=None, cos=None, account=None):
+        self.topic = (topic or "").strip()
+        self.url = f"{NTFY}/{self.topic}-hb"
+        self.state_dir = Path(state_dir)
+        self.quota = Quota(self.state_dir)
+        self.cos = cos
+        self._lock = threading.Lock()
+        self._lease = 0.0
+        self._last = 0.0          # 上次发 ntfy 心跳的时刻
+        self._ntfy_ok = True      # 用于同一轮 ntfy 故障只报一次告警
+        self._cos_last = 0.0      # 上次写 COS 心跳的时刻
+        self._cos_ok = True       # 用于同一轮 COS 故障只报一次告警
+        self._cos_down = None     # 本轮 COS 连续写失败的起点时刻
+        self._cos_why = ""        # 首次失败原因
+        self._cos_told = False    # 是否已报群告警
+        # 上机自检 #56 读取的本进程 COS 心跳统计
+        self.cos_ok_n = 0
+        self.cos_fail_n = 0
+        self.cos_last_ok = 0.0
+        self._synced = 0.0        # 上次向 ntfy 校准真实用量的时刻
+        self._stop_told = ""      # 今日已记录停发 ntfy 心跳的 UTC 日期
+        self._kick = threading.Event()
+        self._post = post or self._http_post
+        self._account = account if account is not None else (None if post else ntfy_account)
+
+    def _http_post(self, payload: bytes, title: str) -> None:
+        req = urllib.request.Request(self.url, data=payload, method="POST",
+                                     headers={"User-Agent": _UA, "Title": title})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                r.read()
+        except urllib.error.HTTPError as exc:
+            code, text = _ntfy_code(exc)
+            if code == 42908:
+                self.quota.mark_full(f"心跳被 ntfy 拒：{text or '42908'}")
+            raise
+
+    def sync_quota(self) -> None:
+        """向 ntfy 查询同 IP 今日真实用量并校准账本；查不到不报错，沿用本地账本。"""
+        if self._account is None:
+            return
+        with self._lock:
+            self._synced = time.time()
+        try:
+            n = self.quota.sync(self._account())
+        except Exception:  # 查询可选，失败静默沿用本地账本
+            log.debug("ntfy 的计数没读到，按中继自己的账本算", exc_info=True)
+            return
+        if n is not None:
+            log.info("📱 ntfy 今天这个 IP 已用 %d 条（中继自己发的 %d 条）", n, self.quota.own())
+
+    def watch(self) -> None:
+        """收到手机端 watch：续约 10 分钟并唤醒心跳线程立即回一跳。"""
+        with self._lock:
+            self._lease = time.time() + WATCH_LEASE_SEC
+        self._kick.set()
+
+    def close(self) -> None:
+        """唤醒心跳等待事件以便尽快退出。"""
+        self._kick.set()
+
+    def watched(self) -> bool:
+        with self._lock:
+            return time.time() < self._lease
+
+    def sent_today(self) -> int:
+        """今天（UTC 日）发出的 ntfy 心跳数。"""
+        return self.quota.count("hb")
+
+    def interval(self) -> int:
+        total = self.quota.total()
+        if total < HB_FAST_UNTIL:
+            return HEARTBEAT_SEC
+        if total < HB_SLOW_UNTIL:
+            return HB_SLOW_SEC
+        return HB_CRAWL_SEC
+
+    def pace(self) -> int:
+        """写入 COS 心跳对象的预期节奏秒数。"""
+        every = self.interval()
+        return max(every, HB_SLOW_SEC) if self.quota.stops_beats() else every
+
+    # 不再压低 COS 心跳真实故障 10 分钟（D210 首次即报群，同一轮故障去重不刷屏）。
+    COS_OUTAGE_SEC = 0
+
+    def cos_beat(self, bye: bool = False) -> bool:
+        """把当前心跳（或下线 bye 信号）写入 COS 的 hb 对象；永不抛异常。"""
+        if self.cos is None or not self.topic:
+            return False
+        now = time.time()
+        with self._lock:
+            self._cos_last = now
+        body = {"at": int(now), "every": self.pace(), "cos_every": HB_COS_SEC}
+        if bye:
+            body["bye"] = True
+            try:
+                from ark_relay.features import shutdown  # noqa: PLC0415
+                body["off"] = shutdown.poweroff_note(self.state_dir)
+            except Exception:
+                log.info("下线心跳的关机原因没整理出来", exc_info=True)
+        try:
+            why = cos_put(self.cos, hb_key(self.topic), json.dumps(body).encode("utf-8"),
+                          COS_TIMEOUT, retry=bye)
+        except Exception as exc:  # noqa: BLE001 - 签名或序列化异常绝不打断 ntfy 心跳
+            why = str(exc) or type(exc).__name__
+        if why:
+            with self._lock:
+                self.cos_fail_n += 1
+                if self._cos_down is None:
+                    self._cos_down, self._cos_why = now, why
+                down_since = self._cos_down
+                was_ok = self._cos_ok
+                should_warn = bye or (not self._cos_told and (was_ok or now - down_since >= self.COS_OUTAGE_SEC))
+                if should_warn and not bye:
+                    self._cos_told = True
+                self._cos_ok = False
+            if bye:
+                log.info("关机前下线心跳没写到腾讯云存储，手机端要等下次打开才知道已下线\n原因：%s", why)
+            elif should_warn:
+                from ark_relay.features import errwatch  # noqa: PLC0415
+                log.warning("心跳没写进腾讯云存储（从 %s 起）：这段时间手机端打开时读到的是上一跳；手机信箱心跳照旧\n原因：%s",
+                            _bj(down_since, "%H:%M:%S"), why, extra=errwatch.no_hold())
+            return False
+        with self._lock:
+            prev_down = self._cos_down
+            prev_told = self._cos_told
+            prev_why = self._cos_why
+            self._cos_ok, self._cos_down, self._cos_why, self._cos_told = True, None, "", False
+            self.cos_ok_n += 1
+            self.cos_last_ok = now
+        if prev_down is not None:
+            log.info("心跳又写得进腾讯云了（断了 %.0f 秒%s）\n没写上的原因：%s",
+                     now - prev_down, "，期间报过群" if prev_told else "", prev_why)
+        return True
+
+    def cos_report(self) -> dict:
+        """给上机自检 #56 汇报本进程 COS 心跳的成败统计与当前故障状态。"""
+        with self._lock:
+            return {"ok": self.cos_ok_n, "failed": self.cos_fail_n, "last_ok": self.cos_last_ok,
+                    "down_since": self._cos_down, "why": self._cos_why, "told": self._cos_told,
+                    "cos": self.cos is not None}
+
+    def beat(self) -> bool:
+        """发一跳心跳：COS 始终写，ntfy 未到额度上限时发；返回 ntfy 是否发出。"""
+        self.cos_beat()
+        if self.quota.full():
+            return False
+        if self.quota.stops_beats():
+            today = Quota.day()
+            with self._lock:
+                already = self._stop_told == today
+                if not already:
+                    self._stop_told = today
+            if not already:
+                log.info("📱 ntfy 今天已用 %d 条（到 %d 条就停），心跳只写腾讯云 COS，"
+                         "留额度给状态通知和手机的指令", self.quota.total(), HB_STOP_AT)
+            return False
+        try:
+            self._post(f"hb {self.interval()}".encode(), "hb")
+        except Exception as exc:
+            with self._lock:
+                first_fail = self._ntfy_ok
+                self._ntfy_ok = False
+            if not self.quota.full() and first_fail:
+                log.debug("发心跳到手机信箱没成功：%s", exc)
+                log.info("发心跳到手机信箱没成功，稍后再试", exc_info=True)
+            else:
+                log.debug("心跳没发出去", exc_info=True)
+            return False
+        with self._lock:
+            self._last = time.time()
+            self._ntfy_ok = True
+        self.quota.add("hb")
+        return True
+
+    def bye(self) -> None:
+        """服务停止或关机前发下线信号，让手机页立刻知道机器已关机。"""
+        if not self.quota.full():
+            try:
+                self._post(b"bye", "bye")
+                self.quota.add("bye")
+                log.info("📱 已发下线心跳（bye）")
+            except Exception as exc:
+                if not self.quota.full():
+                    log.debug("关机前下线心跳没发到手机信箱：%s", exc)
+                    log.info("关机前下线心跳没发到手机信箱", exc_info=True)
+                else:
+                    log.debug("下线心跳没发出去", exc_info=True)
+        self.cos_beat(bye=True)
+
+    _slice_s = 1        # 测试可调短等待倍乘，避免真睡
+
+    def loop(self, stop) -> None:
+        """后台心跳主循环：启动先发一跳，有人看时按节奏发，通过事件等待而非 1 秒忙轮询，收到 stop 立刻发 bye 退出。"""
+        self.sync_quota()
+        self.beat()
+        while not stop():
+            kicked = self._kick.is_set()
+            self._kick.clear()
+            wait = 5.0
+            if self.watched():
+                now = time.time()
+                with self._lock:
+                    synced = self._synced
+                    last_ntfy = self._last
+                    last_cos = self._cos_last
+                if now - synced >= QUOTA_SYNC_SEC:
+                    self.sync_quota()
+                every = self.interval()
+                need = min(every, HB_KICK_GAP) if kicked else every
+                since = now - last_ntfy
+                stopped = self.quota.stops_beats()
+                beat = not stopped and since >= need
+                if beat:
+                    self.beat()
+                    left = float(every)
+                elif stopped:
+                    left = float(every)
+                else:
+                    left = float(every) - since
+                if self.cos is not None:
+                    with self._lock:
+                        last_cos = self._cos_last
+                    if not beat and (kicked or time.time() - last_cos >= HB_COS_SEC):
+                        self.cos_beat()
+                        with self._lock:
+                            last_cos = self._cos_last
+                    left = min(left, float(HB_COS_SEC) - (time.time() - last_cos))
+                wait = max(1.0, float(int(left + 0.999)))
+            timeout = max(0.01, wait * float(self._slice_s))
+            self._kick.wait(timeout=timeout)
+        self.bye()

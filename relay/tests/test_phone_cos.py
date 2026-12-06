@@ -691,7 +691,7 @@ def _part_wire_audit_h1_m1_m2_m3_low():  # noqa: C901
 def _part_d2_signoff_fixes():
     """终审 3 项整改实测：msgspec 拒 1e400 溢出全链路、OrderLedger 远未来防毒化与容错、order-now.sh ElementTree 顶层 409 与中文拒发。"""
     from ark_relay.core import statestore as ss, texts
-    from ark_relay.features.phone_parts import channel, order_ledger, wire
+    from ark_relay.features.phone_parts import channel, wire
 
     NOW = int(time.time())
 
@@ -763,7 +763,7 @@ def _part_d2_signoff_fixes():
     check("unpack / gz / stale_cmd / COS / 实时流全链路严拒 50 层 1e400/-1e400/1E999/NaN/±Inf", all_rejected, True)
 
     print("\n[2. Finding #2：OrderLedger 异常落盘容错 + +20h 偏快时钟不毒化 phone_order + 纯中文告警]")
-    ledger = order_ledger.OrderLedger(keep=256, now_ms=lambda: NOW * 1000)
+    ledger = wire.OrderLedger(keep=256, now_ms=lambda: NOW * 1000)
     loaded = ledger.load_dict({
         "set_master|MAA:好": NOW * 1000,
         "set_master|MAA:远未来": (NOW + 20 * 3600) * 1000,
@@ -804,7 +804,7 @@ def _part_d2_signoff_fixes():
     # V2b：+20h 偏快时钟指令告警 1 次纯中文，不毒化 phone_order，后续正常与重启后指令照常执行，旧指令仍被拦
     sd_b = tmpdir("signoff-v2b-")
     wh_b = Grab()
-    order_ledger.log.addHandler(wh_b)
+    wire.log.addHandler(wh_b)
     warns_b = wh_b.lines
     got_b: list[str] = []
     fut = NOW + 20 * 3600
@@ -820,7 +820,7 @@ def _part_d2_signoff_fixes():
     b_re._handle_stream_line(_line("nOld", NOW - 60, _env(NOW - 60, f"{(NOW - 60) * 1000}-o0o09999", _master("更旧值"))),
                              lambda x: got_b.append(x["value"]))
     b_re.close()
-    order_ledger.log.removeHandler(wh_b)
+    wire.log.removeHandler(wh_b)
     saved_b = ss.StateStore(sd_b).get("queues", "phone_order")
     check("V2b：+20h 偏快不锁死后续/重启后正常指令且旧指令仍被拦",
           (got_b, saved_b, len(warns_b), texts.plain(warns_b[0]) if warns_b else ["missing"]),

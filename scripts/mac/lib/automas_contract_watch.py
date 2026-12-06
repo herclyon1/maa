@@ -68,7 +68,7 @@ def _ensure_relay_path() -> None:
 
 
 _ensure_relay_path()
-from ark_relay.features.phone_parts.mas_options import (  # noqa: E402
+from ark_relay.features.phone_parts.channel import (  # noqa: E402
     _PydanticModelIndex as _BasePydanticModelIndex,
     _ann_fields,
     _ast_dotted,
