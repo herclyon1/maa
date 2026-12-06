@@ -61,44 +61,23 @@ _RELAY = Path(__file__).resolve().parents[3] / "relay"
 _TIMEOUT = 30
 
 
+def _ensure_relay_path() -> None:
+    s = str(_RELAY)
+    if s not in sys.path:
+        sys.path.insert(0, s)
+
+
+_ensure_relay_path()
+from ark_relay.features.phone_parts.mas_options import (  # noqa: E402
+    _PydanticModelIndex as _BasePydanticModelIndex,
+    _ann_fields,
+    _ast_dotted,
+    _ast_group_type,
+    _ast_tail,
+)
+
+
 # ------------------------------------------------------------------ upstream source (v5.8+ Pydantic AST)
-
-def _ast_dotted(node: ast.AST) -> "str | None":
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        left = _ast_dotted(node.value)
-        return f"{left}.{node.attr}" if left else node.attr
-    return None
-
-
-def _ast_tail(node: ast.AST) -> str:
-    """The last segment of a dotted name (`typing.Annotated` -> `Annotated`); "" when not a name."""
-    name = _ast_dotted(node)
-    return name.rsplit(".", 1)[-1] if name else ""
-
-
-def _ast_group_type(expr: ast.AST) -> "str | None":
-    if isinstance(expr, ast.Subscript):
-        if _ast_tail(expr.value) == "Annotated" and isinstance(expr.slice, ast.Tuple) and expr.slice.elts:
-            return _ast_group_type(expr.slice.elts[0])
-        return None
-    return _ast_dotted(expr)
-
-
-def _is_skipped_ann(expr: ast.AST) -> bool:
-    return _ast_tail(expr.value if isinstance(expr, ast.Subscript) else expr) in ("ClassVar", "ConfigCollection")
-
-
-def _ann_fields(cls_node: ast.ClassDef):
-    """(name, annotation) of every public annotated field of the class body, ClassVar /
-    ConfigCollection ones left out."""
-    for stmt in cls_node.body:
-        if not (isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)):
-            continue
-        if stmt.target.id.startswith("_") or _is_skipped_ann(stmt.annotation):
-            continue
-        yield stmt.target.id, stmt.annotation
 
 
 def _ast_legacy(expr: ast.AST, group: str, key: str) -> "tuple[str, str] | None":
@@ -125,63 +104,11 @@ def _ast_legacy(expr: ast.AST, group: str, key: str) -> "tuple[str, str] | None"
     return None
 
 
-class _PydanticModelIndex:
+class _PydanticModelIndex(_BasePydanticModelIndex):
     """AST index over AUTO-MAS v5.8+/v5.10 Pydantic ConfigGroup / DomainEntry files."""
 
     def __init__(self, texts: list[str]) -> None:
-        self.file_classes: list[dict[str, ast.ClassDef]] = []
-        self.top_classes: dict[str, tuple[int, ast.ClassDef]] = {}
-        self.tuple_aliases: dict[str, list[str]] = {}
-        for idx, text in enumerate(texts):
-            self._index_file(idx, text)
-
-    def _index_file(self, idx: int, text: str) -> None:
-        try:
-            tree = ast.parse(text)
-        except SyntaxError:
-            self.file_classes.append({})
-            return
-        local_cls: dict[str, ast.ClassDef] = {}
-        for stmt in tree.body:
-            if isinstance(stmt, ast.ClassDef):
-                local_cls[stmt.name] = stmt
-                self.top_classes.setdefault(stmt.name, (idx, stmt))
-            elif (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
-                  and isinstance(stmt.targets[0], ast.Name)
-                  and isinstance(stmt.value, (ast.Tuple, ast.List))):
-                names = [n for e in stmt.value.elts if (n := _ast_dotted(e))]
-                if names and len(names) == len(stmt.value.elts):
-                    self.tuple_aliases[stmt.targets[0].id] = names
-        self.file_classes.append(local_cls)
-
-    def lookup(self, name: str, file_idx: int,
-               outer_nested: dict[str, ast.ClassDef]) -> "tuple[int, ast.ClassDef] | None":
-        if name in outer_nested:
-            return file_idx, outer_nested[name]
-        if "." in name:
-            owner, sub = name.split(".", 1)
-            local = self.file_classes[file_idx]
-            hit = (file_idx, local[owner]) if owner in local else self.top_classes.get(owner)
-            if hit:
-                h_idx, o_cls = hit
-                for s in o_cls.body:
-                    if isinstance(s, ast.ClassDef) and s.name == sub:
-                        return h_idx, s
-            return None
-        if name in self.file_classes[file_idx]:
-            return file_idx, self.file_classes[file_idx][name]
-        return self.top_classes.get(name)
-
-    def expand_bases(self, cls_node: ast.ClassDef) -> list[str]:
-        names: list[str] = []
-        for b in cls_node.bases:
-            if isinstance(b, ast.Starred):
-                sn = _ast_dotted(b.value)
-                if sn and sn in self.tuple_aliases:
-                    names.extend(self.tuple_aliases[sn])
-            elif (bn := _ast_dotted(b)):
-                names.append(bn)
-        return names
+        super().__init__(texts, log_errors=False)
 
     def group_fields(self, file_idx: int, cls_node: ast.ClassDef, group: str,
                      outer_nested: dict[str, ast.ClassDef], seen: set[int]) -> dict[tuple[str, str], "tuple[str, str] | None"]:
@@ -189,7 +116,7 @@ class _PydanticModelIndex:
             return {}
         seen = seen | {id(cls_node)}
         fields: dict[tuple[str, str], "tuple[str, str] | None"] = {
-            (group, key): _ast_legacy(ann, group, key) for key, ann in _ann_fields(cls_node)}
+            (group, key): _ast_legacy(ann, group, key) for key, ann, _ in _ann_fields(cls_node)}
         for bn in self.expand_bases(cls_node):
             hit = self.lookup(bn, file_idx, outer_nested)
             if hit:
@@ -203,7 +130,7 @@ class _PydanticModelIndex:
         seen = seen | {id(cls_node)}
         nested = {s.name: s for s in cls_node.body if isinstance(s, ast.ClassDef)}
         found: dict[tuple[str, str], "tuple[str, str] | None"] = {}
-        for grp, ann in _ann_fields(cls_node):
+        for grp, ann, _ in _ann_fields(cls_node):
             gtype = _ast_group_type(ann)
             hit = self.lookup(gtype, file_idx, nested) if gtype else None
             if hit:
@@ -630,13 +557,13 @@ def _read_py_trees(roots: "list[Path]", skip_dirs: "tuple[str, ...]") -> dict[st
 
 
 def _relay_contract():
-    sys.path.insert(0, str(_RELAY))
+    _ensure_relay_path()
     from ark_relay.core import mastercfg as mascontract  # noqa: PLC0415
     return mascontract.CONTRACT
 
 
 def _relay_endpoints():
-    sys.path.insert(0, str(_RELAY))
+    _ensure_relay_path()
     from ark_relay.features import preupdate  # noqa: PLC0415
     return preupdate._MAS_CORE_PATHS, preupdate._MAS_V510_UPDATE_PATHS
 

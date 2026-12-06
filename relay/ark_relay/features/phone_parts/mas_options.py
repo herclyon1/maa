@@ -65,6 +65,12 @@ def _ast_dotted(node: ast.AST) -> str | None:
     return None
 
 
+def _ast_tail(node: ast.AST) -> str:
+    """The last segment of a dotted name (`typing.Annotated` -> `Annotated`); "" when not a name."""
+    name = _ast_dotted(node)
+    return name.rsplit(".", 1)[-1] if name else ""
+
+
 def _ast_str(node: ast.AST) -> str | None:
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
@@ -85,8 +91,7 @@ def _ast_literal_options(expr: ast.AST, aliases: dict[str, list[str]]) -> list[s
             return _ast_literal_options(expr.right, aliases)
         return None
     if isinstance(expr, ast.Subscript):
-        name = _ast_dotted(expr.value)
-        tail = name.rsplit(".", 1)[-1] if name else ""
+        tail = _ast_tail(expr.value)
         if tail == "Literal":
             elts = expr.slice.elts if isinstance(expr.slice, ast.Tuple) else [expr.slice]
             vals = [e.value for e in elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
@@ -102,9 +107,7 @@ def _ast_literal_options(expr: ast.AST, aliases: dict[str, list[str]]) -> list[s
 
 def _ast_group_type(expr: ast.AST) -> str | None:
     if isinstance(expr, ast.Subscript):
-        name = _ast_dotted(expr.value)
-        tail = name.rsplit(".", 1)[-1] if name else ""
-        if tail == "Annotated" and isinstance(expr.slice, ast.Tuple) and expr.slice.elts:
+        if _ast_tail(expr.value) == "Annotated" and isinstance(expr.slice, ast.Tuple) and expr.slice.elts:
             return _ast_group_type(expr.slice.elts[0])
         return None
     return _ast_dotted(expr)
@@ -113,8 +116,7 @@ def _ast_group_type(expr: ast.AST) -> str | None:
 def _ast_field_desc(value: ast.AST | None) -> str | None:
     if not isinstance(value, ast.Call):
         return None
-    fn = _ast_dotted(value.func)
-    if not fn or fn.rsplit(".", 1)[-1] != "Field":
+    if _ast_tail(value.func) != "Field":
         return None
     for kw in value.keywords:
         if kw.arg == "description":
@@ -125,19 +127,29 @@ def _ast_field_desc(value: ast.AST | None) -> str | None:
 
 
 def _is_skipped_annotation(expr: ast.AST) -> bool:
-    name = _ast_dotted(expr.value) if isinstance(expr, ast.Subscript) else _ast_dotted(expr)
-    tail = name.rsplit(".", 1)[-1] if name else ""
-    return tail in ("ClassVar", "ConfigCollection")
+    return _ast_tail(expr.value if isinstance(expr, ast.Subscript) else expr) in ("ClassVar", "ConfigCollection")
+
+
+def _ann_fields(cls_node: ast.ClassDef):
+    """Yield `(name, annotation, value)` for every public non-skipped annotated field on `cls_node`."""
+    for stmt in cls_node.body:
+        if not (isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)):
+            continue
+        name = stmt.target.id
+        if name.startswith("_") or _is_skipped_annotation(stmt.annotation):
+            continue
+        yield name, stmt.annotation, stmt.value
 
 
 class _PydanticModelIndex:
     """用 AST 索引 AUTO-MAS v5.8+/v5.10 的 Pydantic ConfigGroup / DomainEntry 定义（支持跨文件继承）。"""
 
-    def __init__(self, texts: list[str], names: list[str] | None = None) -> None:
+    def __init__(self, texts: list[str], names: list[str] | None = None, *, log_errors: bool = True) -> None:
         self.file_classes: list[dict[str, ast.ClassDef]] = []
         self.top_classes: dict[str, tuple[int, ast.ClassDef]] = {}
         self.literal_aliases: dict[str, list[str]] = {}
         self.tuple_aliases: dict[str, list[str]] = {}
+        self._log_errors = log_errors
         for idx, text in enumerate(texts):
             fname = names[idx] if names and idx < len(names) else f"#{idx}"
             self._index_file(idx, text, fname)
@@ -146,8 +158,9 @@ class _PydanticModelIndex:
         try:
             tree = ast.parse(text)
         except SyntaxError as exc:
-            log.debug("解析 AUTO-MAS 配置模型文件 %s 语法失败：%s", fname or f"#{idx}", exc)
-            log.info("解析调度程序设置说明文件失败，已跳过该文件", exc_info=True)
+            if self._log_errors:
+                log.debug("解析 AUTO-MAS 配置模型文件 %s 语法失败：%s", fname or f"#{idx}", exc)
+                log.info("解析调度程序设置说明文件失败，已跳过该文件", exc_info=True)
             self.file_classes.append({})
             return
         local_cls: dict[str, ast.ClassDef] = {}
@@ -207,17 +220,12 @@ class _PydanticModelIndex:
             return {}
         seen = seen | {id(cls_node)}
         fields: dict[str, dict] = {}
-        for stmt in cls_node.body:
-            if not (isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)):
-                continue
-            key = stmt.target.id
-            if key.startswith("_") or _is_skipped_annotation(stmt.annotation):
-                continue
-            desc = _ast_field_desc(stmt.value)
+        for key, ann, val in _ann_fields(cls_node):
+            desc = _ast_field_desc(val)
             if desc:
                 fields[key] = {
                     "label": desc,
-                    "options": _ast_literal_options(stmt.annotation, self.literal_aliases),
+                    "options": _ast_literal_options(ann, self.literal_aliases),
                 }
         for bn in self.expand_bases(cls_node):
             hit = self.lookup(bn, file_idx, outer_nested)
@@ -232,13 +240,8 @@ class _PydanticModelIndex:
         seen = seen | {id(cls_node)}
         nested = {s.name: s for s in cls_node.body if isinstance(s, ast.ClassDef)}
         found: dict[str, dict] = {}
-        for stmt in cls_node.body:
-            if not (isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)):
-                continue
-            grp = stmt.target.id
-            if grp.startswith("_") or _is_skipped_annotation(stmt.annotation):
-                continue
-            gtype = _ast_group_type(stmt.annotation)
+        for grp, ann, _ in _ann_fields(cls_node):
+            gtype = _ast_group_type(ann)
             hit = self.lookup(gtype, file_idx, nested) if gtype else None
             if hit:
                 for key, info in self.group_fields(hit[0], hit[1], nested, set()).items():

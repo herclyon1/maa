@@ -651,54 +651,26 @@ def _mas_norm_version(raw: str) -> str:
     return "v" + (s[1:] if s[0] in ("v", "V") else s)
 
 
-def _mas_parse_version(raw: str) -> tuple[list[int], list[int | str] | None]:
-    """Match AUTO-MAS updateVersion.js parseVersion."""
-    text = str(raw or "").strip().lstrip("vV")
-    head, sep, tail = text.partition("-")
-    release = [int(p) if p.isdigit() else 0 for p in head.split(".")] if head else [0]
-    if not sep:
-        return release, None
-    pre: list[int | str] = [int(part) if part.isdigit() else part.lower() for part in re.split(r"[.-]", tail) if part]
-    return release, pre
-
-
 def _mas_compare_versions(a: str, b: str) -> int:
-    """Semver compare matching updateVersion.js: <0 if a<b, 0 if equal, >0 if a>b."""
-    ra, pa = _mas_parse_version(a)
-    rb, pb = _mas_parse_version(b)
-    n = max(len(ra), len(rb))
-    for i in range(n):
-        va = ra[i] if i < len(ra) else 0
-        vb = rb[i] if i < len(rb) else 0
-        if va != vb:
-            return -1 if va < vb else 1
-    if pa is None and pb is None:
-        return 0
-    if pa is None:
-        return 1
-    if pb is None:
-        return -1
-    m = max(len(pa), len(pb))
-    for i in range(m):
-        if i >= len(pa):
-            return -1
-        if i >= len(pb):
-            return 1
-        ia, ib = pa[i], pb[i]
-        if isinstance(ia, int) != isinstance(ib, int):
-            return -1 if isinstance(ia, int) else 1     # a numeric identifier sorts first
-        if ia != ib:
-            return -1 if ia < ib else 1
-    return 0
+    """Compare AUTO-MAS release tags via packaging.version.Version (<0 if a<b, 0 if equal, >0 if a>b)."""
+    from packaging.version import InvalidVersion, Version  # noqa: PLC0415
+    sa, sb = str(a or "").strip(), str(b or "").strip()
+    try:
+        va, vb = Version(sa), Version(sb)
+        return -1 if va < vb else (1 if va > vb else 0)
+    except InvalidVersion:
+        na, nb = sa.lstrip("vV").lower(), sb.lstrip("vV").lower()
+        return -1 if na < nb else (1 if na > nb else 0)
 
 
 def _mas_expected_core_version(version: str) -> str:
     """PEP 440 version string expected inside pyproject.toml."""
-    core = _mas_norm_version(version).lstrip("v")
-    core = re.sub(r"-beta\.(\d+)$", r"b\1", core)
-    core = re.sub(r"-alpha\.(\d+)$", r"a\1", core)
-    core = re.sub(r"-rc\.(\d+)$", r"rc\1", core)
-    return core
+    from packaging.version import InvalidVersion, Version  # noqa: PLC0415
+    raw = str(version or "").strip()
+    try:
+        return str(Version(raw))
+    except InvalidVersion:
+        return _mas_norm_version(raw).lstrip("v")
 
 
 def _mas_http_open(url: str, *, proxy: str = "", timeout: float = _MAS_HTTP_TIMEOUT):
