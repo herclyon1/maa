@@ -1604,9 +1604,21 @@ def _part_skland_reuse_and_live_progress():
     }}]}
     p0 = snapshot.live_run_progress(None, sd2, runtime_procs=["MAA", "dnplayer"], automas_snap=snap_maa, now=t0)
     p1 = snapshot.live_run_progress(None, sd2, runtime_procs=["MAA", "dnplayer"], automas_snap=snap_maa, now=t0 + timedelta(seconds=180))
-    step_ef = snapshot._parse_live_step("MaaEnd", "[2026-12-06 09:34:20.133] 任务开始: 💝赠送干员礼物\n[2026-12-06 09:36:44.959] 任务完成: 💝赠送干员礼物\n[2026-12-06 09:36:45.042] 任务开始: 🔧装备制造\n")
+    # 模拟 MAA 实际跑了 720 秒（12 分钟）后切到鸣潮 OK-WW，再跑 300 秒：确认 MAA 永久保真 actual_sec=720 且保持队列真顺序 MAA→OK-WW→MaaEnd
+    snap_ww = {"tasks": [{"task": {
+        "info": {"name": "早班", "status": "running"},
+        "current": {"log": "2026-12-06 09:19:27,390 INFO TaskExecutor ForgeryTask:info_set current_stamina 239\n"},
+        "scripts": {"order": [{"uid": "u1"}, {"uid": "u2"}, {"uid": "u3"}], "data": {
+            "u1": {"info": {"name": "MAA", "status": "完成"}},
+            "u2": {"info": {"name": "OK-WW", "status": "运行"}},
+            "u3": {"info": {"name": "MaaEnd", "status": "等待"}},
+        }},
+    }}]}
+    _ = snapshot.live_run_progress(None, sd2, runtime_procs=["ok-ww"], automas_snap=snap_ww, now=t0 + timedelta(seconds=720))
+    p_ww = snapshot.live_run_progress(None, sd2, runtime_procs=["ok-ww"], automas_snap=snap_ww, now=t0 + timedelta(seconds=1020))
+    step_ef = snapshot._parse_live_step("MaaEnd", "[2026-12-06 09:34:20.133] 任务开始: 🎱基质刷取\n📌目标地点：源石研究园\n[2026-12-06 09:36:44.959] 任务完成: 🎱基质刷取\n[2026-12-06 09:36:45.042] 任务开始: 🔧装备制造\n")
     step_ww = snapshot._parse_live_step("OK-WW", "2026-12-06 09:19:27,390 INFO TaskExecutor ForgeryTask:info_set current_stamina 239\n2026-12-06 09:19:30,210 INFO TaskExecutor ForgeryTask:info_set Teleport to Forgery Challenge 1\n")
-    p_idle = snapshot.live_run_progress(None, sd2, runtime_procs=[], automas_snap={"tasks": []}, now=t0 + timedelta(seconds=400))
+    p_idle = snapshot.live_run_progress(None, sd2, runtime_procs=[], automas_snap={"tasks": []}, now=t0 + timedelta(seconds=1400))
 
     cos_bodies = []
     hb = phone.Heartbeat(TOPIC, sd2, post=lambda p, t: None, cos=types.SimpleNamespace(), live_fn=lambda: p1)
@@ -1625,8 +1637,12 @@ def _part_skland_reuse_and_live_progress():
         cleared_okww = snapshot._okww_alive["at"] is None
     finally:
         phone._wire.cos_put = sv_put
-        snapshot._ACTIVE_RUN.update(script="", started=0)
+        snapshot._ACTIVE_RUN.update(script="", started=0, queue="")
+        snapshot._SHIFT_ACTUAL.clear()
 
+    seg_summary = [(s["script"], s["status"], s["actual_sec"], s["elapsed_sec"]) for s in p_ww["segments"]]
+    step_summary = [(s["title"], s["status"], s["detail"]) for s in p0["steps"]]
+    ef_steps = [(s["title"], s["status"], s["detail"]) for s in step_ef["steps"]]
     check("森空岛持久复用防401与极速进度心跳",
           ((first["cred"], second["cred"], second["token"], calls["login"], third["cred"],
             bool(saved_row and saved_row.get("tok_sha")), "tok_sha" in first),
@@ -1634,12 +1650,16 @@ def _part_skland_reuse_and_live_progress():
            (p0.get("queue"), p0.get("q_idx"), p0.get("q_total"), p0.get("q_next"),
             p0.get("step"), p0.get("step_idx"), p0.get("step_total"),
             step_ef.get("step"), step_ef.get("step_idx"), step_ww.get("step")),
+           (seg_summary, step_summary, ef_steps),
            (cos_bodies[0].get("run", {}).get("script"), cos_bodies[0].get("run", {}).get("pct"),
             "run" in cos_bodies[1], cos_bodies[1].get("bye"), len(beat_calls), cleared_okww)),
           (("cred-1", "cred-1", "tok-R2", 2, "cred-2", True, False),
            ("MAA", "明日方舟", 360, 0, 50, 180, 360, None),
-           ("早班", 1, 3, ["鸣潮", "终末地"], "理智任务 · 正在打 DS-2（1~10 次）", 2, 3,
-            "正在执行 装备制造", 2, "正在刷凝素领域（体力 239）"),
+           ("早班", 1, 3, ["鸣潮", "终末地"], "刷体力 · 活动关 DS-2（1~10 次）", 2, 3,
+            "基建 · 装备制造", 2, "刷体力 · 凝素领域（体力 239）"),
+           ([("MAA", "done", 720, 720), ("OK-WW", "running", 0, 300), ("MaaEnd", "pending", 0, 0)],
+            [("启动登录", "done", ""), ("刷体力", "running", "活动关 DS-2（1~10 次）"), ("基建", "pending", "换班")],
+            [("刷体力", "done", "基质（源石研究园）"), ("基建", "running", "装备制造")]),
            ("MAA", 50, False, True, 1, True)))
 
 
