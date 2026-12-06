@@ -633,7 +633,7 @@ def stage_refused(stage: str, why: str) -> str:
 def maa_sanity_short_body(have, cost, at: str, booked_ok: bool = False,
                           *, annihilation: bool = True) -> str:
     """Body of MAA_SANITY_SHORT (outcome.maa_sanity_short read both numbers off MAA's log).
-    booked_ok: a pass AUTO-MAS booked 「Success!」 all the same (handle._say_annihilation_short / _say_maa_fight_short)."""
+    booked_ok: a pass AUTO-MAS booked 「Success!」 all the same (handle._push_sanity_short for a 剿灭 / 理智作战 pass)."""
     if booked_ok:
         what = "剿灭" if annihilation else ""
         need = "剿灭" if annihilation else "要打的关"

@@ -4,6 +4,7 @@ window registered today, and which alarm keys were already marked sent today
 """
 from __future__ import annotations
 
+import importlib
 import json
 import logging
 import re
@@ -343,11 +344,6 @@ def _drop_alarms_for_manual(eng, patched: list[dict], entries: list[dict]) -> No
             log.info("⏹ 补记：%s %s 的失败已报群（后面那趟是停一切停掉的）", key[0], held.run_id)
     if changed:
         eng._persist_pending()
-
-
-def _errwatch():
-    from ark_relay.features import errwatch  # noqa: PLC0415
-    return errwatch
 
 
 def _push_undone(eng, rec: RunRecord, msg: str, page: str) -> tuple[str, list]:
@@ -754,28 +750,20 @@ def _restore_after_maaend(eng) -> None:
     # The make-up's narrowing (makeup.py): AUTO-MAS writes a script's records
     # once all its attempts are over, so the make-up run and its own retries
     # are done by now.
-    try:
-        from ark_relay.features import makeup  # noqa: PLC0415
-        back, err = makeup.try_restore(eng.cfg, eng.notifier)
-        if back:
-            log.info("🔁 %s", back)
-        elif err:
-            # A failure, so it reaches the group (errwatch pushes every
-            # WARNING). makeup's own alarm (both files unreadable) may say
-            # the same; try_restore does not tell whether it sent one, so this
-            # line is not held back on a guess.
-            log.warning("补跑的母本没能改回（%s）", err)
-    except Exception:
-        log.exception("补跑的母本改回出错")
-    try:
-        from ark_relay.features import essence  # noqa: PLC0415
-        back, err = essence.try_restore(eng.cfg, eng.notifier)
-        if back:
-            log.info("🔁 %s", back)
-        elif err:
-            log.warning("基质刷垫子补跑的母本没能改回（%s）", err)
-    except Exception:
-        log.exception("基质刷垫子补跑的母本改回出错")
+    # The essence filler make-up (essence.py) narrows its own copy the same way.
+    for name, what in (("makeup", "补跑的母本"), ("essence", "基质刷垫子补跑的母本")):
+        try:
+            back, err = importlib.import_module(f"ark_relay.features.{name}").try_restore(eng.cfg, eng.notifier)
+            if back:
+                log.info("🔁 %s", back)
+            elif err:
+                # A failure, so it reaches the group (errwatch pushes every
+                # WARNING). makeup's own alarm (both files unreadable) may say
+                # the same; try_restore does not tell whether it sent one, so this
+                # line is not held back on a guess.
+                log.warning("%s没能改回（%s）", what, err)
+        except Exception:
+            log.exception("%s改回出错", what)
 
 
 def _confirm_unreachable(eng, rec: RunRecord) -> None:
@@ -1014,7 +1002,7 @@ def _verify_outcome(eng, rec: RunRecord) -> str | None:
                         expect_fight is None and '"taskchain":"Fight"' in maa_log and "fight_count" in rec.raw))
                     and not any(rec.raw.get(k) for k in ("sanity_spent", "fight_count", "stages", "run_times"))):
                 if (short := outcome.maa_sanity_short(maa_log)) and not rec.raw.get("maa_sanity_short"):
-                    _say_maa_fight_short(eng, rec, short)
+                    _push_sanity_short(eng, rec, short, "理智作战", "没刷", booked_ok=True, annihilation=False)
             return _judged(rec, outcome.maa_checks(
                 maa_log, raw=rec.raw, expect_fight=expect_fight, stage=cfg_stage), "MAA")
         if rec.script == "MaaEnd":
@@ -1853,7 +1841,7 @@ def _annihilation_verdicts(eng, rec: RunRecord) -> None:
     skipped pass, and a pass that fought nothing for lack of sanity."""
     _annihilation_checked_day(eng, rec)
     if short := _annihilation_sanity_short(eng, rec):
-        _say_annihilation_short(eng, rec, short)
+        _push_sanity_short(eng, rec, short, "剿灭", booked_ok=True)
 
 
 def _say_annihilation_checked(eng, rec: RunRecord, got: dict) -> None:
@@ -1870,7 +1858,7 @@ def _say_annihilation_checked(eng, rec: RunRecord, got: dict) -> None:
 
 def _annihilation_sanity_short(eng, rec: RunRecord) -> "dict | None":
     """{'have', 'cost'} when an Annihilation pass AUTO-MAS booked as done fought nothing for
-    lack of sanity; None otherwise. Reads only; _say_annihilation_short marks and pushes.
+    lack of sanity; None otherwise. Reads only; _push_sanity_short marks and pushes.
     """
     raw = rec.raw
     if (rec.script == "MAA" and raw.get("annihilation") and not raw.get("annihilation_progress")
@@ -1913,31 +1901,21 @@ def _maa_fight_context(eng) -> tuple[bool | None, str]:
         return None, ""
 
 
-def _push_sanity_short(eng, rec: RunRecord, short: dict, **body) -> list:
+def _push_sanity_short(eng, rec: RunRecord, short: dict, what: str = "", didnt: str = "没打", **body) -> None:
     """Mark `rec` short of sanity (raw maa_sanity_short, its ledger line too) and push the
-    sanity-short alarm (texts.maa_sanity_short_body with `body`) now. -> errors."""
+    sanity-short alarm (texts.maa_sanity_short_body with `body`) now, every such run, with
+    the two numbers; relay.log says MAA's `what` (理智作战 / 剿灭; '' for a run AUTO-MAS booked
+    failed) `didnt` (没刷 / 没打), and when `booked_ok` that AUTO-MAS booked it done.
+
+    The same marks for a failed run and for a pass AUTO-MAS booked done: the day's
+    unverified items leave it out (core.day_unverified_items) and the daily report says why."""
     rec.raw["maa_sanity_short"] = short
     _mark_raw_on_ledger(eng, rec, "maa_sanity_short", short)
-    return _push_now(eng, run_day(rec), "理智", rec.run_id, texts.MAA_SANITY_SHORT,
+    errs = _push_now(eng, run_day(rec), "理智", rec.run_id, texts.MAA_SANITY_SHORT,
                      texts.maa_sanity_short_body(short["have"], short["cost"],
                                                  rec.started.astimezone(SERVER_TZ).strftime("%H:%M"), **body))
-
-
-def _say_maa_fight_short(eng, rec: RunRecord, short: dict) -> None:
-    """Mark a normal MAA Fight round short of sanity and push the sanity-short alarm to the group."""
-    errs = _push_sanity_short(eng, rec, short, booked_ok=True, annihilation=False)
-    log.info("🟡 MAA 理智作战理智不够（%s/%s），没刷，AUTO-MAS 记成成功，%s", short["have"], short["cost"],
-             "没推出去，下一轮再推" if errs else "已报群")
-
-
-def _say_annihilation_short(eng, rec: RunRecord, short: dict) -> None:
-    """Mark the pass the way the failure path marks a run short of sanity (raw maa_sanity_short,
-    the ledger line too), so the day's unverified items leave it out (core.day_unverified_items)
-    and the daily report says why; and say it in the group the way the failure path does, every
-    such run, with the two numbers and that AUTO-MAS booked it done."""
-    errs = _push_sanity_short(eng, rec, short, booked_ok=True)
-    log.info("🟡 MAA 剿灭理智不够（%s/%s），没打，AUTO-MAS 记成成功，%s", short["have"], short["cost"],
-             "没推出去，下一轮再推" if errs else "已报群")
+    log.info("🟡 MAA %s理智不够（%s/%s），%s，%s%s", what, short["have"], short["cost"], didnt,
+             "AUTO-MAS 记成成功，" if body.get("booked_ok") else "", "没推出去，下一轮再推" if errs else "已报群")
 
 
 def _heal_held(eng, rec: RunRecord, key: tuple, held: "RunRecord | None") -> None:
@@ -2004,7 +1982,7 @@ def _handle_success(eng, rec: RunRecord, key: tuple) -> None:
         else:
             title = texts.ROUND_INCOMPLETE
             errs = eng.notifier.send(title, full, alert=True)
-        ew = _errwatch()
+        from ark_relay.features import errwatch as ew  # noqa: PLC0415
         log.warning("⚠️ %s %s 有项目没干成：\n%s", rec.script, rec.run_id, msg,
                     extra=ew.alarm(title, full) if errs else ew.group_pushed(title, errs, eng.notifier))
         return
@@ -2049,15 +2027,22 @@ def _retry_healed(eng, rec: RunRecord, key: tuple) -> None:
     title = _healed_title(eng, bad, day)
     why = "、".join(bad.failed_tasks or []) or "未写明具体失败项"
     tries = _attempts(eng, bad, day)
-    page = (bad.raw or {}).get("evidence_page") or ""
-    body = (f"{bad.script} 这一轮中途失败过（失败项：{why}；共跑 {tries} 次），后续重试/补跑已通过。"
-            + (f"\n证据包：{page}" if page else "")
-            + "\n原故障仍需排查，已交给我们这边查原因。")
-    ew = _errwatch()
+    _push_healed(eng, bad, title, why,
+                 f"{bad.script} 这一轮中途失败过（失败项：{why}；共跑 {tries} 次），后续重试/补跑已通过。",
+                 f"（{why}，跑了 {tries} 次）：重试后通过，已报群排查")
+
+
+def _push_healed(eng, rec: RunRecord, title: str, why: str, head: str, said: str) -> None:
+    """A held failure that a retry or the make-up got past: to the group (never the daily
+    report) with `head`, its evidence link and that the original fault still needs a look;
+    relay.log says `title` + `said`; one red item in the technical log (_self_heal_red)."""
+    from ark_relay.features import errwatch  # noqa: PLC0415
+    page = (rec.raw or {}).get("evidence_page") or ""
+    body = head + (f"\n证据包：{page}" if page else "") + "\n原故障仍需排查，已交给我们这边查原因。"
     errs = eng.notifier.send(title, body, alert=True)
-    log.warning("%s（%s，跑了 %d 次）：重试后通过，已报群排查", title, why, tries,
-                extra=ew.alarm(title, body) if errs else ew.group_pushed(title, errs, eng.notifier))
-    _self_heal_red(eng, f"{bad.script} {bad.run_id} {title}", why)
+    log.warning("%s%s", title, said,
+                extra=errwatch.alarm(title, body) if errs else errwatch.group_pushed(title, errs, eng.notifier))
+    _self_heal_red(eng, f"{rec.script} {rec.run_id} {title}", why)
 
 
 def _drop_update_after_done(eng, rec: RunRecord, done: str) -> None:
@@ -2445,9 +2430,7 @@ def _book(eng, rec: RunRecord) -> None:
             # AUTO-MAS booked it as failed: the group hears of it, every such run, with
             # the two numbers. Not held and no make-up: a second run would meet the
             # same sanity.
-            errs = _push_sanity_short(eng, rec, short)
-            log.info("🟡 MAA 理智不够（%s/%s），没打，%s", short["have"], short["cost"],
-                     "没推出去，下一轮再推" if errs else "已报群")
+            _push_sanity_short(eng, rec, short)
             return
         if outcome.maa_annihilation_no_proxy(app_log):
             # The annihilation map's auto-deploy is locked: no retry or make-up can run
@@ -2568,17 +2551,10 @@ def _flush_pending(eng) -> None:
                 if _is_restart_transition(eng, rec, day):
                     log.info("↪️ %s 更新/中途重启后补跑走通（%s）", rec.script, rec.run_id)
                     continue
-                passed = texts.makeup_passed(GAME[rec.script], where(eng, rec)[1])
                 why = "、".join(rec.failed_tasks or []) or "未写明具体失败项"
-                page = (rec.raw or {}).get("evidence_page") or ""
-                body = (f"{GAME[rec.script]} 这一轮原失败于：{why}（共跑 {attempts} 次），后续自动补跑已走通。"
-                        + (f"\n证据包：{page}" if page else "")
-                        + "\n原故障仍需排查，已交给我们这边查原因。")
-                ew = _errwatch()
-                errs = eng.notifier.send(passed, body, alert=True)
-                log.warning("%s（尝试 %d 次）：补跑走通，已报群排查原故障", passed, attempts,
-                            extra=ew.alarm(passed, body) if errs else ew.group_pushed(passed, errs, eng.notifier))
-                _self_heal_red(eng, f"{rec.script} {rec.run_id} {passed}", why)
+                _push_healed(eng, rec, texts.makeup_passed(GAME[rec.script], where(eng, rec)[1]), why,
+                             f"{GAME[rec.script]} 这一轮原失败于：{why}（共跑 {attempts} 次），后续自动补跑已走通。",
+                             f"（尝试 {attempts} 次）：补跑走通，已报群排查原故障")
                 continue
             if not _push_unresolved(eng, rec, phrase, attempts):
                 continue  # still on disk, retry next tick
