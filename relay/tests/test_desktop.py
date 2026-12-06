@@ -11,9 +11,8 @@ import zipfile
 from pathlib import Path, PureWindowsPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _parts import check, fails, fx_dir, require, run_parts, tmpdir
+from _parts import check, fx_dir, run_parts, tmpdir
 
-_SHARED = (check, fails, fx_dir, require, tmpdir)
 RELAY = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(RELAY))      # every part imports ark_relay from here (run_parts keeps it)
 _OK = {"ok": True, "log": [], "ocr": [], "clicked": []}
@@ -627,15 +626,12 @@ def _part_display_wake():
 
     lv = Grab2()
     dw.log.addHandler(lv)
-    _old_level = dw.log.level
     dw.log.setLevel(logging.DEBUG)
 
     def _boom(_now):
         raise OSError("no agent")
 
     step_at(("13:21:29", "13:22:29", "13:23:29"), _boom)
-    dw.log.removeHandler(lv)
-    dw.log.setLevel(_old_level)
     check("a failing wake goes to the group (WARNING) once per attempt, then only to the log",
           [lvl for lvl, _m in lv.recs], [logging.WARNING, logging.INFO, logging.INFO])
 
@@ -662,32 +658,31 @@ def _part_display_wake():
     check("the agent's wake act calls WakeDisplay", "'wake' { WakeDisplay;" in desktop.AGENT_PS)
 
     print("\n[start(): the thread reads a live app.log and wakes (Windows switched on, the agent faked)]")
-    woken = threading.Event()
-    real_windows, real_wake, real_poll = config.IS_WINDOWS, desktop.Desktop.wake, dw.POLL_SECONDS
-    real_watch = watch.start
+    woken, changed = threading.Event(), []
+    config.IS_WINDOWS = True
+    watch.start = lambda path, ev: changed.append(ev) or False      # no change notification: the backstop alone
+    desktop.Desktop.wake = lambda self: woken.set() or True
+    dw.POLL_SECONDS = 0.3
+    root = tmpdir()
+    (root / "debug").mkdir()
+    applog = root / "debug" / "app.log"
+    applog.write_text(LINES[0] + "\n", encoding="utf-8")
     try:
-        config.IS_WINDOWS = True
-        watch.start = lambda path, ev: False      # no change notification: the backstop alone
-        desktop.Desktop.wake = lambda self: woken.set() or True
-        dw.POLL_SECONDS = 0.3
-        root = tmpdir()
-        (root / "debug").mkdir()
-        applog = root / "debug" / "app.log"
-        applog.write_text(LINES[0] + "\n", encoding="utf-8")
         check("start() arms the thread", dw.start(SimpleNamespace(automas_dir=str(root), state_dir=str(tmpdir()))), True)
         now = datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d %H:%M:%S")
         with applog.open("a", encoding="utf-8") as fh:
             fh.write(f"{now}.423 | INFO     | MaaEnd 自动代理 | 启动方式为「启动器启动」，将由 MAS 经终末地官方启动器拉起游戏\n")
         check("woken within 3 s of the hand-off line landing", woken.wait(3.0))
     finally:
-        config.IS_WINDOWS, desktop.Desktop.wake, watch.start = real_windows, real_wake, real_watch
-        time.sleep(dw.POLL_SECONDS)
-        dw.POLL_SECONDS = real_poll
+        # The thread has no stop of its own: its next wait on the event start() handed to
+        # watch.start ends it (SystemExit ends a thread quietly), within one 0.3 s look.
+        for ev in changed:
+            ev.wait = lambda timeout=None: sys.exit()
+        for t in [t for t in threading.enumerate() if t.name == "display-wake"]:
+            t.join(2.0)
 
-    config.IS_WINDOWS = True
     check("no AUTO-MAS folder: start() returns False",
           dw.start(SimpleNamespace(automas_dir=None, state_dir=str(tmpdir()))), False)
-    config.IS_WINDOWS = real_windows
 
 
 def _part_selfupdate_atomic_sha256():
@@ -739,7 +734,7 @@ def _part_selfupdate_atomic_sha256():
              fail_nth(os.replace, 2, PermissionError(32, "being used by another process")))):
         print(f"\n[{title}]")
         root = machine()
-        real = getattr(su, name, None)
+        real = getattr(su, name)
         setattr(su, name, fake)
         try:
             check(f"{label}：返回空", su.check(root), [])
@@ -749,10 +744,7 @@ def _part_selfupdate_atomic_sha256():
             check(f"{label}：失败记下了（下次开机重来、会报出来）", bool(su.take_failure(root)), True)
             check(f"{label}：没留下暂存文件", leftovers(root), [])
         finally:
-            if real is None:
-                delattr(su, name)
-            else:
-                setattr(su, name, real)
+            setattr(su, name, real)
 
     for title, man in (("一切正常：两个都换上，版本号前进，没有暂存残留", NEW),
                        ("旧格式清单（只有 SHA-1）：照旧能更新——兼容这一版之前做的清单",

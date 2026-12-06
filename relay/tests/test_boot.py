@@ -16,22 +16,16 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _fakes import Lines, Notes, Notes2, Notes4, _Notifier, _Stub
+from _fakes import Lines, Notes, Notes2, Notes4, _Notifier, _Stub, _stub_win32
 from _fakes import Pushes as _Pushes
 from _fakes import Rows as _Keep
-from _parts import check, fails, fx_dir, run_parts, tmpdir
+from _parts import check, fx_dir, run_parts, tmpdir
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 _WIN32 = ("win32serviceutil", "win32service", "win32event", "win32api",
           "win32con", "win32file", "servicemanager", "win32process",
           "win32security", "win32ts", "win32profile", "wmi", "pythoncom")
-
-
-def _stub_win32(*more: str) -> None:
-    """Stand-ins for the pywin32 modules the Mac does not have; one already there is left alone."""
-    for name in (*_WIN32, *more):
-        sys.modules.setdefault(name, _Stub(name))
 
 
 class _Records(logging.Handler):
@@ -74,7 +68,7 @@ def _logger(name, *handlers, level=None):
 def _keeper_rig(watch=True):
     """The AUTO-MAS keeper on a fake monotonic clock: no backend process, the API silent, the
     WMI listener up (`watch`), every revival recorded. Returns (clock, revivals, log rows)."""
-    _stub_win32("win32evtlog", "win32gui")
+    _stub_win32(*_WIN32, "win32evtlog", "win32gui")
     import boot_stages
     from ark_relay.features import automas_keeper, commands, procwatch
     clock, revives, rows = [1000.0], [], _Keep()
@@ -313,7 +307,7 @@ def _part_boot_restore_recovered():
     """boot_stages._stage_reenable_maaend: a narrowed MaaEnd master left over from the
 last session and put back at boot is a fault the relay got over by itself.
     """
-    _stub_win32()
+    _stub_win32(*_WIN32)
     import boot_stages
     from ark_relay.core import mastercfg
     from ark_relay.core.config import SERVER_TZ
@@ -329,10 +323,7 @@ last session and put back at boot is a fault the relay got over by itself.
         makeup.try_restore = lambda cfg, notifier=None: makeup_restore
         cfg = types.SimpleNamespace(state_dir=state, automas_dir=state, maaend_dir=state)
         boot_stages._stage_reenable_maaend(cfg, types.SimpleNamespace(send=lambda *a, **k: []), lg)
-        end = time.time() + 3
-        while time.time() < end and h.pending():
-            time.sleep(0.02)
-        time.sleep(0.1)
+        h.drain(3.0)                 # every queued record delivered (a delivered one leaves the queue)
         h.close()
         return rec.at(logging.WARNING), pushes, state
 
@@ -529,12 +520,10 @@ def _part_keeper_exit():  # noqa: C901
                 rows.append(winproc.ProcInfo(pid=idx, name=parts[0], exe="", cmdline=(), create_time=1.0))
         return (winproc.ProcState.ALIVE if rows else winproc.ProcState.GONE), rows
 
-    def pushed(rec, want=0, secs=3.0):
-        """The group pushes errwatch made from the keeper's records (waits for its push thread)."""
-        end = time.time() + secs
-        while time.time() < end and (rec.errwatch.pending() or len(rec.pushes.sent) < want):
-            time.sleep(0.02)
-        time.sleep(0.1)
+    def pushed(rec):
+        """The group pushes errwatch made from the keeper's records (waits for its push thread: a
+        record is queued as it is logged and leaves the queue only once delivered)."""
+        rec.errwatch.drain(3.0)
         return [b for _, b in rec.pushes.sent]
 
     def stop(k):
@@ -677,7 +666,7 @@ def _part_keeper_exit():  # noqa: C901
     warns = rec.at(logging.WARNING)
     check("the stop: WARNING on exit + WARNING on stop not back",
           len(warns) == 2 and "意外退出" in warns[0] and "中继停下时还没重新起来" in warns[1])
-    check("both reached the group", len(pushed(rec, 2)), 2)
+    check("both reached the group", len(pushed(rec)), 2)
     stop(k)
     check("stop said once", len(rec.at(logging.WARNING)), 2)
 
@@ -688,7 +677,7 @@ def _part_keeper_exit():  # noqa: C901
     check("exit WARNING + shutdown stop WARNING", len(warns), 2)
     check("the stop line says Windows shut down, not 「意外退出…没在关机」",
           bool(warns) and "Windows 关机" in warns[-1] and "没在关机" not in warns[-1] and "意外" not in warns[-1])
-    check("both reached the group", len(pushed(rec, 2)), 2)
+    check("both reached the group", len(pushed(rec)), 2)
 
     print("\n[10-10 04:28 sample: a 1074 80 s before the exit - no revival, the stop says who shut down]")
     with shutdown_events(ev1074("2026-10-09T20:27:24.5512345Z")):
@@ -706,7 +695,7 @@ def _part_keeper_exit():  # noqa: C901
         check("it says Windows shut down, by whom and when",
               bool(warns) and "Windows 关机" in warns[0] and "shutdown.exe" in warns[0]
               and "INS\\Administrator" in warns[0] and "04:27:24" in warns[0])
-        check("it reached the group", len(pushed(rec, 1)), 1)
+        check("it reached the group", len(pushed(rec)), 1)
 
     print("\n[a 1074 followed by a 1075 (shutdown /a): not a shutdown - revived at once, said as unexpected]")
     with shutdown_events(ev1075("2026-10-09T20:27:40Z"), ev1074("2026-10-09T20:27:24Z")):
@@ -750,7 +739,7 @@ def _part_keeper_exit():  # noqa: C901
     check("not called 「not a fault」", not_a_fault(rec), False)
     stop(k)
     check("the stop: exit WARNING + stop WARNING", len(rec.at(logging.WARNING)), 2)
-    check("both reached the group", len(pushed(rec, 2)), 2)
+    check("both reached the group", len(pushed(rec)), 2)
 
     print("\n[an exit nothing explains: immediate WARNING with the evidence, immediate revival INFO (no double push)]")
     rec, rv, k = run_exit(0xC0000005)
@@ -765,7 +754,7 @@ def _part_keeper_exit():  # noqa: C901
     check("revived once", len(rv), 1)
     check("the immediate revival action line is INFO (no duplicate push)",
           any("正在重新打开" in m for m in rec.at(logging.INFO)))
-    check("exit WARNING reached the group immediately", len(pushed(rec, 1)), 1)
+    check("exit WARNING reached the group immediately", len(pushed(rec)), 1)
 
     print("\n[... and the relay's revival brings it back: recovery WARNING, pushed]")
     with virtual():
@@ -778,7 +767,7 @@ def _part_keeper_exit():  # noqa: C901
     check("「AUTO-MAS 后台意外退出过（…退出码…），中继已重新打开」",
           line.startswith("AUTO-MAS 后台意外退出过（") and "退出码 0xC0000005" in line and "中继已重新打开" in line)
     check("it is plain Chinese (the daily report quotes it)", texts.plain(line), [])
-    check("recovery pushed once", [x for x in pushed(rec, 2) if "中继已重新打开" in x] != [], True)
+    check("recovery pushed once", [x for x in pushed(rec) if "中继已重新打开" in x] != [], True)
     section = errwatch.daily_section(rec.state, datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d"))
     check("techlog lists it as pushed, never 「只进日报」",
           "中继已重新打开" in section and "只进日报" not in section)
@@ -816,7 +805,7 @@ def _part_keeper_exit():  # noqa: C901
     line = first(warns[0]) if warns else ""
     check("it says it has not come back, with the exit and the installer",
           "还没回来" in line and "退出码 0x0" in line and "安装或卸载程序还开着" in line)
-    check("it reached the group", len(pushed(rec, 1)), 1)
+    check("it reached the group", len(pushed(rec)), 1)
     check("still no revival while the installer is up", rv + revived, [])
     stop(k)
     check("the stop does not push it a second time", len(rec.at(logging.WARNING)), 1)
@@ -945,7 +934,6 @@ def _part_keeper_exit():  # noqa: C901
           killed_names, [(("AUTO-MAS.exe",), True), (("auto-mas-runtime.exe",), True)])
     check("the leftover backend by its pid, nothing else", killed_pids, [(31000, "python.exe", True)])
     check("schtasks /run's refusal is said with its code at WARNING", any("0x41301" in m for m in grab.at(logging.WARNING)), True)
-    errwatch._stopping.clear()
 
 
 def _part_keeper_hold_once():
@@ -996,7 +984,7 @@ def _part_keeper_hold_once():
 
 
 def _part_stop_during_boot():
-    _stub_win32()
+    _stub_win32(*_WIN32)
     import boot_stages
     import service
     from ark_relay.features import commands, errwatch, okww_overlay, preupdate
@@ -1078,7 +1066,6 @@ def _part_stop_during_boot():
     check("push thread gone after close()", sender.is_alive(), False)
     check("close() woke it in under 2 s", time.monotonic() - t0 < 2, True)
     check("record still queued for the next start", len(h.pending()), 1)
-    lg.removeHandler(h)
 
     print("[stop during the boot pre-update (10-16 02:35): no OK-WW launch, no mark_run, no alarm]")
     preupdate.wanted_today = preupdate.should_run = lambda *a, **k: True

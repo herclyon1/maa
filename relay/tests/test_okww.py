@@ -20,16 +20,7 @@ def _fake_module(name):
 # relay/ first for every part, as each part used to put it (run_parts restores sys.path after one)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from _fakes import _stub_win32
-
-class _AnyMeta(type):
-    """A stand-in upstream class: any method _install_hooks reads exists and does nothing."""
-    def __getattr__(cls, name):
-        if name.startswith("__"):
-            raise AttributeError(name)
-        def anything(self, *a, **kw):
-            return None
-        return anything
+from _fakes import _Any2 as _AnyMeta, _stub_win32
 
 class _Cfg:
     def __init__(self, root):
@@ -5666,12 +5657,7 @@ def _part_echo_farm_main():  # noqa: C901
     from ark_relay.core import texts
     from ark_relay.core.engine import Engine
     from ark_relay.core.notify import route_of
-    class _Sent:
-        def __init__(self):
-            self.sent = []
-        def send(self, title, body="", **kw):
-            self.sent.append((title, body, kw.get("alert", False)))
-            return []
+    from _fakes import Notes2 as _Sent
     def _wrapup(c):
         """The engine's tick step on the real clock; (route, is a wrap-up title) of each push."""
         eng = types.SimpleNamespace(cfg=c, notifier=_Sent())

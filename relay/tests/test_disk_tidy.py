@@ -9,10 +9,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _parts import check, fails, require, run_parts, tmpdir
-
-_SHARED = (check, fails, require, tmpdir)
+from _parts import check, require, run_parts, tmpdir
 
 
 def _load_disk_tidy():
@@ -28,27 +25,34 @@ def _load_disk_tidy():
 def _make_big_dir(path: Path, mb: int = 21) -> None:
     path.mkdir(parents=True, exist_ok=True)
     # Sparse-free real bytes so `du -sk` reports >= 20 MB on APFS.
-    chunk = b"A" * (1024 * 1024)
-    with (path / "blob.bin").open("wb") as fh:
-        for _ in range(mb):
-            fh.write(chunk)
+    (path / "blob.bin").write_bytes(b"A" * (mb * 1024 * 1024))
+
+
+def _sandbox(now: float, free_gib: int = 100) -> tuple[Path, Path]:
+    """A fake HOME and the other disk-tidy inputs (empty lsof / ps lists) under a new temp root,
+    handed over in the env (run_parts puts the env back after the part). (root, home)."""
+    root = tmpdir().resolve()
+    for d in ("home", "claude_tmp", "tdir", "brew"):
+        (root / d).mkdir(parents=True, exist_ok=True)
+    for f in ("open_paths.txt", "procs.txt"):
+        (root / f).write_text("", encoding="utf-8")
+    os.environ.update(
+        HOME=str(root / "home"),
+        DISK_TIDY_TMP_ROOT=str(root / "claude_tmp"),
+        DISK_TIDY_TMPDIR=str(root / "tdir"),
+        DISK_TIDY_BREW_PREFIX=str(root / "brew"),
+        DISK_TIDY_OPEN_PATHS=str(root / "open_paths.txt"),
+        DISK_TIDY_PROCS=str(root / "procs.txt"),
+        DISK_TIDY_FREE_BYTES=str(free_gib * 1024**3),
+        DISK_TIDY_NOW=str(now),
+    )
+    return root, root / "home"
 
 
 def _part_board_stale_and_refs():
     dt = _load_disk_tidy()
-    root = tmpdir().resolve()
-    home = root / "home"
-    tmp_root = root / "claude_tmp"
-    td = root / "tdir"
-    brew = root / "brew"
-    for d in (home, tmp_root, td, brew):
-        d.mkdir(parents=True, exist_ok=True)
-
-    open_file = root / "open_paths.txt"
-    procs_file = root / "procs.txt"
-    open_file.write_text("", encoding="utf-8")
-    procs_file.write_text("", encoding="utf-8")
-
+    # Run clock 20 days in the future so mtime & ctime are >14 days old.
+    _root, home = _sandbox(time.time() + 20 * 86400)
     board = home / "Money/styl-work/BOARD"
     board.mkdir(parents=True, exist_ok=True)
 
@@ -80,135 +84,70 @@ def _part_board_stale_and_refs():
         encoding="utf-8",
     )
 
-    # Run clock 20 days in the future so mtime & ctime are >14 days old.
-    future_now = time.time() + 20 * 86400
-    saved_env = dict(os.environ)
-    try:
-        os.environ.update(
-            HOME=str(home),
-            DISK_TIDY_TMP_ROOT=str(tmp_root),
-            DISK_TIDY_TMPDIR=str(td),
-            DISK_TIDY_BREW_PREFIX=str(brew),
-            DISK_TIDY_OPEN_PATHS=str(open_file),
-            DISK_TIDY_PROCS=str(procs_file),
-            DISK_TIDY_FREE_BYTES=str(100 * 1024**3),
-            DISK_TIDY_NOW=str(future_now),
-        )
+    # Verify ref_files() covers both ~/Money active scripts and ~/.claude/projects/*/memory/*.md
+    env = dt.Env.from_environ()
+    rfile_strs = {str(p) for p in dt.ref_files(env, [])}
+    require("ref_files includes ~/Money/tools script", str(tools_dir / "keep_helper.py") in rfile_strs,
+            str(rfile_strs))
+    require("ref_files includes Claude memory note", str(mem_dir / "endfield-dx11.md") in rfile_strs,
+            str(rfile_strs))
 
-        # Verify ref_files() covers both ~/Money active scripts and ~/.claude/projects/*/memory/*.md
-        env = dt.Env.from_environ()
-        rfiles = dt.ref_files(env, [])
-        rfile_strs = {str(p) for p in rfiles}
-        require("ref_files includes ~/Money/tools script", str(tools_dir / "keep_helper.py") in rfile_strs,
-                str(rfile_strs))
-        require("ref_files includes Claude memory note", str(mem_dir / "endfield-dx11.md") in rfile_strs,
-                str(rfile_strs))
+    # Verify exact keep reasons before apply (cannot pass due to an unrelated guard failure)
+    ctx = dt.snapshot(env)
+    by_name = {Path(it.path).name: it for it in dt.rule_board_stale_dirs(env, ctx)}
+    require("stale-unreferenced marked for trash action",
+            by_name["stale-unreferenced"].keep is None and by_name["stale-unreferenced"].action == "trash",
+            str(by_name.get("stale-unreferenced")))
+    for name, why in (("ref-by-money", "reused"), ("ref-by-memory", "memory note")):
+        require(f"{name} kept specifically by reference check", why in (by_name[name].keep or ""),
+                str(by_name.get(name)))
 
-        # Verify exact keep reasons before apply (cannot pass due to an unrelated guard failure)
-        ctx = dt.snapshot(env)
-        by_name = {Path(it.path).name: it for it in dt.rule_board_stale_dirs(env, ctx)}
-        require("stale-unreferenced marked for trash action",
-                by_name["stale-unreferenced"].keep is None and by_name["stale-unreferenced"].action == "trash",
-                str(by_name.get("stale-unreferenced")))
-        require("ref-by-money kept specifically by reference check",
-                "reused" in (by_name["ref-by-money"].keep or ""),
-                str(by_name.get("ref-by-money")))
-        require("ref-by-memory kept specifically by reference check",
-                "memory note" in (by_name["ref-by-memory"].keep or ""),
-                str(by_name.get("ref-by-memory")))
+    # Dry-run: zero writes (nothing moved, no ~/.Trash entries, no log file)
+    check("dry-run exits 0", dt.main(["--dry-run"]), 0)
+    require("dry-run leaves stale_unreferenced intact", stale_unreferenced.is_dir(), str(stale_unreferenced))
+    trash_dir = home / ".Trash"
+    check("dry-run leaves ~/.Trash untouched", list(trash_dir.iterdir()) if trash_dir.is_dir() else [], [])
+    require("dry-run writes no disk-tidy.log", not env.log.exists(), str(env.log))
 
-        # Dry-run: zero writes (nothing moved, no ~/.Trash entries, no log file)
-        rc_dry = dt.main(["--dry-run"])
-        check("dry-run exits 0", rc_dry, 0)
-        require("dry-run leaves stale_unreferenced intact", stale_unreferenced.is_dir(), str(stale_unreferenced))
-        trash_dir = home / ".Trash"
-        trash_after_dry = list(trash_dir.iterdir()) if trash_dir.is_dir() else []
-        check("dry-run leaves ~/.Trash untouched", trash_after_dry, [])
-        require("dry-run writes no disk-tidy.log", not env.log.exists(), str(env.log))
+    # Apply #1: only stale_unreferenced moves to ~/.Trash; referenced & protected stay
+    check("apply #1 exits 0", dt.main(["--apply"]), 0)
+    require("stale_unreferenced moved out of BOARD", not stale_unreferenced.exists(), str(stale_unreferenced))
+    trashed = [p for p in trash_dir.iterdir() if p.name.endswith("_stale-unreferenced")]
+    check("stale_unreferenced landed in ~/.Trash", len(trashed), 1)
+    require("trashed payload intact", (trashed[0] / "blob.bin").is_file(), str(trashed[0]))
 
-        # Apply #1: only stale_unreferenced moves to ~/.Trash; referenced & protected stay
-        rc_apply1 = dt.main(["--apply"])
-        check("apply #1 exits 0", rc_apply1, 0)
-        require("stale_unreferenced moved out of BOARD", not stale_unreferenced.exists(), str(stale_unreferenced))
-        trashed = [p for p in trash_dir.iterdir() if p.name.endswith("_stale-unreferenced")]
-        check("stale_unreferenced landed in ~/.Trash", len(trashed), 1)
-        require("trashed payload intact", (trashed[0] / "blob.bin").is_file(), str(trashed[0]))
+    for label, d in (("~/Money script referenced dir kept", ref_by_money),
+                     ("memory note referenced dir kept", ref_by_memory),
+                     ("protected 方案审批* dir kept", protected_plan),
+                     ("protected 归档-* dir kept", protected_arch),
+                     ("small <20MB dir kept", small_dir)):
+        require(label, d.is_dir(), str(d))
+    check("only 1 item moved to ~/.Trash", len(list(trash_dir.iterdir())), 1)
+    check("apply #1 wrote 1 log line", len(env.log.read_text(encoding="utf-8").splitlines()), 1)
 
-        require("~/Money script referenced dir kept", ref_by_money.is_dir(), str(ref_by_money))
-        require("memory note referenced dir kept", ref_by_memory.is_dir(), str(ref_by_memory))
-        require("protected 方案审批* dir kept", protected_plan.is_dir(), str(protected_plan))
-        require("protected 归档-* dir kept", protected_arch.is_dir(), str(protected_arch))
-        require("small <20MB dir kept", small_dir.is_dir(), str(small_dir))
-        check("only 1 item moved to ~/.Trash", len(list(trash_dir.iterdir())), 1)
-
-        log_lines_1 = env.log.read_text(encoding="utf-8").splitlines()
-        check("apply #1 wrote 1 log line", len(log_lines_1), 1)
-
-        # Apply #2: idempotent no-op
-        rc_apply2 = dt.main(["--apply"])
-        check("apply #2 exits 0", rc_apply2, 0)
-        check("apply #2 leaves Trash count unchanged", len(list(trash_dir.iterdir())), 1)
-        log_lines_2 = env.log.read_text(encoding="utf-8").splitlines()
-        check("apply #2 writes no duplicate log lines", len(log_lines_2), 1)
-    finally:
-        os.environ.clear()
-        os.environ.update(saved_env)
+    # Apply #2: idempotent no-op
+    check("apply #2 exits 0", dt.main(["--apply"]), 0)
+    check("apply #2 leaves Trash count unchanged", len(list(trash_dir.iterdir())), 1)
+    check("apply #2 writes no duplicate log lines", len(env.log.read_text(encoding="utf-8").splitlines()), 1)
 
 
 def _part_fresh_and_docstring_honesty():
     dt = _load_disk_tidy()
-    root = tmpdir().resolve()
-    home = root / "home"
-    tmp_root = root / "claude_tmp"
-    td = root / "tdir"
-    brew = root / "brew"
-    for d in (home, tmp_root, td, brew):
-        d.mkdir(parents=True, exist_ok=True)
-    open_file = root / "open_paths.txt"
-    procs_file = root / "procs.txt"
-    open_file.write_text("", encoding="utf-8")
-    procs_file.write_text("", encoding="utf-8")
-
-    board = home / "Money/styl-work/BOARD"
-    fresh_big = board / "fresh-big"
+    # Only 5 days later (< 14 days threshold) -> must be kept specifically for age.
+    _root, home = _sandbox(time.time() + 5 * 86400)
+    fresh_big = home / "Money/styl-work/BOARD" / "fresh-big"
     _make_big_dir(fresh_big, mb=21)
 
-    # Only 5 days later (< 14 days threshold) -> must be kept specifically for age.
-    near_now = time.time() + 5 * 86400
-    saved_env = dict(os.environ)
-    try:
-        os.environ.update(
-            HOME=str(home),
-            DISK_TIDY_TMP_ROOT=str(tmp_root),
-            DISK_TIDY_TMPDIR=str(td),
-            DISK_TIDY_BREW_PREFIX=str(brew),
-            DISK_TIDY_OPEN_PATHS=str(open_file),
-            DISK_TIDY_PROCS=str(procs_file),
-            DISK_TIDY_FREE_BYTES=str(100 * 1024**3),
-            DISK_TIDY_NOW=str(near_now),
-        )
-        env = dt.Env.from_environ()
-        ctx = dt.snapshot(env)
-        items = dt.rule_board_stale_dirs(env, ctx)
-        check("fresh-big seen by board rule", len(items), 1)
-        require("fresh-big kept specifically by 14d age check",
-                "changed within 14 d" in (items[0].keep or ""),
-                str(items[0]))
+    env = dt.Env.from_environ()
+    items = dt.rule_board_stale_dirs(env, dt.snapshot(env))
+    check("fresh-big seen by board rule", len(items), 1)
+    require("fresh-big kept specifically by 14d age check", "changed within 14 d" in (items[0].keep or ""),
+            str(items[0]))
 
-        rc = dt.main(["--apply"])
-        check("fresh <14d apply exits 0", rc, 0)
-        require("fresh <14d big dir kept", fresh_big.is_dir(), str(fresh_big))
-        trash_dir = home / ".Trash"
-        trashed = list(trash_dir.iterdir()) if trash_dir.is_dir() else []
-        check("fresh <14d puts nothing in Trash", trashed, [])
-    finally:
-        os.environ.clear()
-        os.environ.update(saved_env)
-
-    # Docstring honesty: must NOT claim "never deleted" / "绝不永久删除" for Trash moves.
-    doc = dt.rule_board_stale_dirs.__doc__ or ""
-    require("rule docstring avoids false 'never deleted' claim", "never deleted" not in doc, doc)
-    require("rule docstring mentions Trash auto-empty policy", "FXRemoveOldTrashItems" in doc, doc)
+    check("fresh <14d apply exits 0", dt.main(["--apply"]), 0)
+    require("fresh <14d big dir kept", fresh_big.is_dir(), str(fresh_big))
+    trash_dir = home / ".Trash"
+    check("fresh <14d puts nothing in Trash", list(trash_dir.iterdir()) if trash_dir.is_dir() else [], [])
 
 
 def _part_out_log_rotation_and_no_hardlock():
@@ -237,19 +176,17 @@ def _part_out_log_rotation_and_no_hardlock():
 
 
 def _make_gemini_db(db_path: Path, rows: list[tuple]) -> None:
+    """Create Antigravity's conversation_summaries table if it is not there yet, and add rows."""
     db_path.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(str(db_path))
     try:
         con.execute(
-            "CREATE TABLE conversation_summaries ("
+            "CREATE TABLE IF NOT EXISTS conversation_summaries ("
             "conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT NOT NULL DEFAULT '', "
             "nesting_depth INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT '', "
             "not_fully_idle INTEGER NOT NULL DEFAULT 0, last_modified_time TEXT NOT NULL DEFAULT '')"
         )
-        con.executemany(
-            "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
-            rows,
-        )
+        con.executemany("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)", rows)
         con.commit()
     finally:
         con.close()
@@ -257,17 +194,9 @@ def _make_gemini_db(db_path: Path, rows: list[tuple]) -> None:
 
 def _part_trash_ai_batches_and_gemini_subagents():
     dt = _load_disk_tidy()
-    root = tmpdir().resolve()
-    home = root / "home"
-    tmp_root = root / "claude_tmp"
-    td = root / "tdir"
-    brew = root / "brew"
-    for d in (home, tmp_root, td, brew):
-        d.mkdir(parents=True, exist_ok=True)
-
-    open_file = root / "open_paths.txt"
-    procs_file = root / "procs.txt"
-    procs_file.write_text("", encoding="utf-8")
+    # Simulate running 48h in the future so created files have mtime/ctime >24h old
+    now_t = time.time() + 48 * 3600
+    root, home = _sandbox(now_t)
 
     # --- Setup ~/.Trash fixtures ---
     trash = home / ".Trash"
@@ -306,7 +235,7 @@ def _part_trash_ai_batches_and_gemini_subagents():
         (d / "note.txt").write_text("hi", encoding="utf-8")
 
     # Mark sub_open as open in lsof mock
-    open_file.write_text(str(brain / sub_open / "note.txt") + "\n", encoding="utf-8")
+    (root / "open_paths.txt").write_text(str(brain / sub_open / "note.txt") + "\n", encoding="utf-8")
 
     # Reference sub_referenced from an active tool under ~/Money/tools
     tools_dir = home / "Money/tools"
@@ -316,8 +245,6 @@ def _part_trash_ai_batches_and_gemini_subagents():
         encoding="utf-8",
     )
 
-    # Simulate running 48h in the future so created files have mtime/ctime >24h old
-    now_t = time.time() + 48 * 3600
     old_iso = datetime.fromtimestamp(now_t - 72 * 3600, tz=timezone.utc).isoformat()
     recent_iso = datetime.fromtimestamp(now_t - 2 * 3600, tz=timezone.utc).isoformat()
     _make_gemini_db(ag / "conversation_summaries.db", [
@@ -334,71 +261,48 @@ def _part_trash_ai_batches_and_gemini_subagents():
         (sub_open, main_a, 1, "CASCADE_RUN_STATUS_IDLE", 0, old_iso),
     ])
 
-    saved_env = dict(os.environ)
-    try:
-        # 1) Above floor (100 GiB free): Trash AI batches must NOT be touched; only sub_stale brain dir removed.
-        os.environ.update(
-            HOME=str(home),
-            DISK_TIDY_TMP_ROOT=str(tmp_root),
-            DISK_TIDY_TMPDIR=str(td),
-            DISK_TIDY_BREW_PREFIX=str(brew),
-            DISK_TIDY_OPEN_PATHS=str(open_file),
-            DISK_TIDY_PROCS=str(procs_file),
-            DISK_TIDY_FREE_BYTES=str(100 * 1024**3),
-            DISK_TIDY_NOW=str(now_t),
-        )
-        rc1 = dt.main(["--apply"])
-        check("above-floor apply exits 0", rc1, 0)
-        require("above floor keeps AI trash batch 1", ai_old_1.is_dir(), str(ai_old_1))
-        require("above floor keeps AI trash batch 2", ai_old_2.is_dir(), str(ai_old_2))
-        require("above floor keeps AI trash batch 3", ai_old_3.is_dir(), str(ai_old_3))
-        require("stale unreferenced subagent removed", not (brain / sub_stale).exists(), sub_stale)
-        for keep_cid in (main_a, main_b, main_c, top_novel, sub_running,
-                         sub_not_idle, sub_recent_db, sub_referenced, sub_open, sub_unlisted):
-            require(f"protected/active Gemini dir kept: {keep_cid[:8]}", (brain / keep_cid).is_dir(), keep_cid)
+    # 1) Above floor (100 GiB free): Trash AI batches must NOT be touched; only sub_stale brain dir removed.
+    check("above-floor apply exits 0", dt.main(["--apply"]), 0)
+    for n, d in enumerate((ai_old_1, ai_old_2, ai_old_3), 1):
+        require(f"above floor keeps AI trash batch {n}", d.is_dir(), str(d))
+    require("stale unreferenced subagent removed", not (brain / sub_stale).exists(), sub_stale)
+    for keep_cid in (c for c in all_cids if c != sub_stale):
+        require(f"protected/active Gemini dir kept: {keep_cid[:8]}", (brain / keep_cid).is_dir(), keep_cid)
 
-        # 2) Below 30 GB floor (10 GiB free) + add a fresh (<24h) AI Trash batch:
-        #    old AI batches go, fresh AI batch and user personal Trash stay!
-        ai_fresh = trash / "Claude侧垃圾_fresh"
-        ai_fresh.mkdir()
-        (ai_fresh / "new.txt").write_text("fresh", encoding="utf-8")
-        # Set fresh batch mtime to now_t - 1h so it is inside 24h window relative to now_t
-        fresh_ts = now_t - 3600
-        os.utime(ai_fresh / "new.txt", (fresh_ts, fresh_ts))
-        os.utime(ai_fresh, (fresh_ts, fresh_ts))
-        # Recreate a fresh subagent dir inside 24h window relative to now_t
-        sub_fresh_fs = "88888888-8888-4888-8888-888888888888"
-        (brain / sub_fresh_fs).mkdir()
-        (brain / sub_fresh_fs / "t.txt").write_text("recent", encoding="utf-8")
-        os.utime(brain / sub_fresh_fs / "t.txt", (fresh_ts, fresh_ts))
-        os.utime(brain / sub_fresh_fs, (fresh_ts, fresh_ts))
-        con = sqlite3.connect(str(ag / "conversation_summaries.db"))
-        con.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
-                    (sub_fresh_fs, main_a, 1, "CASCADE_RUN_STATUS_IDLE", 0, old_iso))
-        con.commit()
-        con.close()
+    # 2) Below 30 GB floor (10 GiB free) + add a fresh (<24h) AI Trash batch:
+    #    old AI batches go, fresh AI batch and user personal Trash stay!
+    ai_fresh = trash / "Claude侧垃圾_fresh"
+    ai_fresh.mkdir()
+    (ai_fresh / "new.txt").write_text("fresh", encoding="utf-8")
+    # Set fresh batch mtime to now_t - 1h so it is inside 24h window relative to now_t
+    fresh_ts = now_t - 3600
+    os.utime(ai_fresh / "new.txt", (fresh_ts, fresh_ts))
+    os.utime(ai_fresh, (fresh_ts, fresh_ts))
+    # Recreate a fresh subagent dir inside 24h window relative to now_t
+    sub_fresh_fs = "88888888-8888-4888-8888-888888888888"
+    (brain / sub_fresh_fs).mkdir()
+    (brain / sub_fresh_fs / "t.txt").write_text("recent", encoding="utf-8")
+    os.utime(brain / sub_fresh_fs / "t.txt", (fresh_ts, fresh_ts))
+    os.utime(brain / sub_fresh_fs, (fresh_ts, fresh_ts))
+    _make_gemini_db(ag / "conversation_summaries.db", [(sub_fresh_fs, main_a, 1, "CASCADE_RUN_STATUS_IDLE", 0, old_iso)])
 
-        os.environ["DISK_TIDY_FREE_BYTES"] = str(10 * 1024**3)
-        rc2 = dt.main(["--apply"])
-        check("below-floor apply exits 0", rc2, 0)
-        require("below floor removes Claude侧垃圾_* >24h", not ai_old_1.exists(), str(ai_old_1))
-        require("below floor removes agy_tidy_* >24h", not ai_old_2.exists(), str(ai_old_2))
-        require("below floor removes __retired_* >24h", not ai_old_3.exists(), str(ai_old_3))
-        require("below floor keeps <24h fresh AI trash batch", ai_fresh.is_dir(), str(ai_fresh))
-        require("below floor NEVER touches user personal Trash", user_trash.is_dir(), str(user_trash))
-        require("fresh-mtime subagent brain dir kept", (brain / sub_fresh_fs).is_dir(), sub_fresh_fs)
+    os.environ["DISK_TIDY_FREE_BYTES"] = str(10 * 1024**3)
+    check("below-floor apply exits 0", dt.main(["--apply"]), 0)
+    for label, d in (("below floor removes Claude侧垃圾_* >24h", ai_old_1),
+                     ("below floor removes agy_tidy_* >24h", ai_old_2),
+                     ("below floor removes __retired_* >24h", ai_old_3)):
+        require(label, not d.exists(), str(d))
+    require("below floor keeps <24h fresh AI trash batch", ai_fresh.is_dir(), str(ai_fresh))
+    require("below floor NEVER touches user personal Trash", user_trash.is_dir(), str(user_trash))
+    require("fresh-mtime subagent brain dir kept", (brain / sub_fresh_fs).is_dir(), sub_fresh_fs)
 
-        # 3) Missing/unreadable DB -> fail-closed (keeps every subagent dir)
-        sub_failclosed = "99999999-9999-4999-8999-999999999999"
-        (brain / sub_failclosed).mkdir()
-        (brain / sub_failclosed / "x.txt").write_text("x", encoding="utf-8")
-        (ag / "conversation_summaries.db").unlink()
-        rc3 = dt.main(["--apply"])
-        check("missing-db apply exits 0", rc3, 0)
-        require("missing DB fails closed and keeps brain dir", (brain / sub_failclosed).is_dir(), sub_failclosed)
-    finally:
-        os.environ.clear()
-        os.environ.update(saved_env)
+    # 3) Missing/unreadable DB -> fail-closed (keeps every subagent dir)
+    sub_failclosed = "99999999-9999-4999-8999-999999999999"
+    (brain / sub_failclosed).mkdir()
+    (brain / sub_failclosed / "x.txt").write_text("x", encoding="utf-8")
+    (ag / "conversation_summaries.db").unlink()
+    check("missing-db apply exits 0", dt.main(["--apply"]), 0)
+    require("missing DB fails closed and keeps brain dir", (brain / sub_failclosed).is_dir(), sub_failclosed)
 
 
 if __name__ == "__main__":

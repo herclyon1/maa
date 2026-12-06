@@ -14,7 +14,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from _fakes import Grab, Grab2, Log, Notes3 as _Notes, Rows, _LogGrab, _NoSource, _Stub
+from _fakes import Grab, Grab2, Log, Notes3 as _Notes, Rows, _LogGrab, _NoSource, _stub_win32
 from _parts import check, fx_dir, require, run_parts, tmpdir
 
 sys.path.insert(0, str(HERE.parent))       # relay/: every part imports ark_relay
@@ -746,7 +746,6 @@ def _part_maaend_dir_resolve():
     H.log.addHandler(seen)
     E.Engine._archive_maaend_evidence(types.SimpleNamespace(cfg=Config(automas_dir=None, maaend_dir=None)),
                                       types.SimpleNamespace(run_id="r/1", script="MaaEnd"))
-    H.log.removeHandler(seen)
     check("maaend_dir 缺失时打了 ERROR", any(lv >= logging.ERROR for lv, _ in seen.recs), True)
     check("ERROR 里点名 maaend_dir", any("maaend_dir" in m for _, m in seen.recs), True)
 
@@ -1083,9 +1082,8 @@ def _part_maaend_reenable():  # noqa: C901
     """Boot: the booster step is read and rings the group when unknown; no task is switched off or on."""
     import shutil
 
-    for _n in ("win32serviceutil", "win32service", "win32event", "win32api", "win32con", "win32file",
-               "servicemanager", "win32process", "win32security", "win32ts", "win32profile", "wmi", "pythoncom"):
-        sys.modules.setdefault(_n, _Stub(_n))
+    _stub_win32("win32serviceutil", "win32service", "win32event", "win32api", "win32con", "win32file",
+                "servicemanager", "win32process", "win32security", "win32ts", "win32profile", "wmi", "pythoncom")
 
     import boot_stages
     from ark_relay.features import errwatch, gameupdate
@@ -1209,16 +1207,15 @@ def _part_maaend_reenable():  # noqa: C901
           [n for n in ("maaend_enable", "maaend_reenable_records", "maaend_set_enabled") if hasattr(gameupdate, n)], [])
 
     print("\n[the booster step's shape, read from nodes.json]")
-    shape = getattr(gameupdate, "spmed_shape", None)
+    shape = gameupdate.spmed_shape
     check("spmed_shape exists", callable(shape), True)
-    if callable(shape):
-        for label, nodes, want in (("fixed", FIXED, "fixed"), ("broken", BROKEN, "broken"),
-                                   ("no recognition block", NO_RECOGNITION, "unknown"),
-                                   ("v2.30: the step under its new name, fixed shape", NODES_230, "fixed"),
-                                   ("the step under neither name", NODES_GONE, "missing")):
-            check(label, shape(machine(nodes=nodes)[0].maaend_dir), want)
-        check("nodes.json missing", shape(machine()[0].maaend_dir), "unreadable")
-        check("no MaaEnd directory", shape(None), "")
+    for label, nodes, want in (("fixed", FIXED, "fixed"), ("broken", BROKEN, "broken"),
+                               ("no recognition block", NO_RECOGNITION, "unknown"),
+                               ("v2.30: the step under its new name, fixed shape", NODES_230, "fixed"),
+                               ("the step under neither name", NODES_GONE, "missing")):
+        check(label, shape(machine(nodes=nodes)[0].maaend_dir), want)
+    check("nodes.json missing", shape(machine()[0].maaend_dir), "unreadable")
+    check("no MaaEnd directory", shape(None), "")
 
 
 def _part_maaend_stopped_between_tasks():
@@ -1812,7 +1809,6 @@ def _part_unreachable_evidence():  # noqa: C901
     loud = Grab()
     handle.log.addHandler(loud)
     e, r = handled(no_notice)
-    handle.log.removeHandler(loud)
     check("held failure: no 「像没进游戏」 WARNING (errwatch would push it now)", [m for m in loud.lines if "像没进游戏" in m], [])
     check("压着等补跑", ("MaaEnd", "endfield") in e._pending)
     check("不记成进不了游戏", r.raw.get("maaend_unreachable"), None)
@@ -1951,67 +1947,63 @@ def _part_combat_shot_cache_lock():
         with cm._COMBAT_SHOT_CACHE_LOCK:
             cm._COMBAT_SHOT_CACHE.clear()
 
-    orig_ocr = desktop.ocr_image_file
     clear()
-    try:
-        print("[concurrent read/write + >256 clear under _COMBAT_SHOT_CACHE_LOCK]")
+    print("[concurrent read/write + >256 clear under _COMBAT_SHOT_CACHE_LOCK]")
 
-        def _fake_ocr(path: Path) -> str:
-            idx = int(path.read_bytes().decode().split("-")[1])
-            return "战斗中无法使用，请脱离战斗后尝试" if idx % 2 == 0 else "协议纹石 | 灼壳虫"
+    def _fake_ocr(path: Path) -> str:
+        idx = int(path.read_bytes().decode().split("-")[1])
+        return "战斗中无法使用，请脱离战斗后尝试" if idx % 2 == 0 else "协议纹石 | 灼壳虫"
 
-        desktop.ocr_image_file = _fake_ocr
-        workers = 8
-        barrier = threading.Barrier(workers)
-        errors = []
+    desktop.ocr_image_file = _fake_ocr
+    workers = 8
+    barrier = threading.Barrier(workers)
+    errors = []
 
-        def _worker(tid: int):
-            barrier.wait()
-            for r in range(2):
-                for n in (names if (tid + r) % 2 == 0 else list(reversed(names))):
-                    got = cm.is_combat_block_shot(md, n)
-                    if got != expected[n]:
-                        errors.append(f"{n}: got {got!r}, want {expected[n]!r}")
+    def _worker(tid: int):
+        barrier.wait()
+        for r in range(2):
+            for n in (names if (tid + r) % 2 == 0 else list(reversed(names))):
+                got = cm.is_combat_block_shot(md, n)
+                if got != expected[n]:
+                    errors.append(f"{n}: got {got!r}, want {expected[n]!r}")
 
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            for f in [pool.submit(_worker, tid) for tid in range(workers)]:
-                f.result()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for f in [pool.submit(_worker, tid) for tid in range(workers)]:
+            f.result()
 
-        check("concurrent reads/writes across >256 eviction raised nothing and matched verdicts", errors, [])
-        with cm._COMBAT_SHOT_CACHE_LOCK:
-            cache_len = len(cm._COMBAT_SHOT_CACHE)
-        check("cache stays bounded to <= 256 entries after concurrent eviction", cache_len <= 256, True)
+    check("concurrent reads/writes across >256 eviction raised nothing and matched verdicts", errors, [])
+    with cm._COMBAT_SHOT_CACHE_LOCK:
+        cache_len = len(cm._COMBAT_SHOT_CACHE)
+    check("cache stays bounded to <= 256 entries after concurrent eviction", cache_len <= 256, True)
 
-        print("\n[cache lock is not held across desktop.ocr_image_file]")
-        clear()
-        cached_name, slow_name = names[0], names[1]
-        check("prime cached entry", cm.is_combat_block_shot(md, cached_name), expected[cached_name])
-        entered, release = threading.Event(), threading.Event()
-        ocr_calls = []
+    print("\n[cache lock is not held across desktop.ocr_image_file]")
+    clear()
+    cached_name, slow_name = names[0], names[1]
+    check("prime cached entry", cm.is_combat_block_shot(md, cached_name), expected[cached_name])
+    entered, release = threading.Event(), threading.Event()
+    ocr_calls = []
 
-        def _blocking_ocr(path: Path) -> str:
-            ocr_calls.append(path.name)
-            if path.name == slow_name:
-                entered.set()
-                release.wait(timeout=5)
-            return _fake_ocr(path)
+    def _blocking_ocr(path: Path) -> str:
+        ocr_calls.append(path.name)
+        if path.name == slow_name:
+            entered.set()
+            release.wait(timeout=5)
+        return _fake_ocr(path)
 
-        desktop.ocr_image_file = _blocking_ocr
-        holder_res, got_cached = [], []
-        t = threading.Thread(target=lambda: holder_res.append(cm.is_combat_block_shot(md, slow_name)))
-        t.start()
-        check("slow OCR call started", entered.wait(timeout=5), True)
-        t2 = threading.Thread(target=lambda: got_cached.append(cm.is_combat_block_shot(md, cached_name)))
-        t2.start()
-        t2.join(timeout=2)
-        check("cached lookup returns while another thread is inside OCR", (not t2.is_alive(), got_cached), (True, [expected[cached_name]]))
-        release.set()
-        t.join(timeout=5)
-        check("slow OCR thread finished with right verdict", holder_res, [expected[slow_name]])
-        check("cached lookup did not re-invoke OCR", ocr_calls, [slow_name])
-    finally:
-        desktop.ocr_image_file = orig_ocr
-        clear()
+    desktop.ocr_image_file = _blocking_ocr
+    holder_res, got_cached = [], []
+    t = threading.Thread(target=lambda: holder_res.append(cm.is_combat_block_shot(md, slow_name)))
+    t.start()
+    check("slow OCR call started", entered.wait(timeout=5), True)
+    t2 = threading.Thread(target=lambda: got_cached.append(cm.is_combat_block_shot(md, cached_name)))
+    t2.start()
+    t2.join(timeout=2)
+    check("cached lookup returns while another thread is inside OCR", (not t2.is_alive(), got_cached),
+          (True, [expected[cached_name]]))
+    release.set()
+    t.join(timeout=5)
+    check("slow OCR thread finished with right verdict", holder_res, [expected[slow_name]])
+    check("cached lookup did not re-invoke OCR", ocr_calls, [slow_name])
 
 
 def _part_slice_l_maaend_no_exit_stop_and_spaces():

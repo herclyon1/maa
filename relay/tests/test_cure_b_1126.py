@@ -32,14 +32,11 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
-HERE = Path(__file__).resolve().parent
-RELAY = HERE.parent
+RELAY = Path(__file__).resolve().parents[1]
 REPO = RELAY.parent
-if str(HERE) not in sys.path:
-    sys.path.insert(0, str(HERE))
-if str(RELAY) not in sys.path:
-    sys.path.insert(0, str(RELAY))
+sys.path.insert(0, str(RELAY))
 
+from _fakes import Notes3, _R  # noqa: E402
 from _parts import check, run_parts, stagegate_fx, tmpdir  # noqa: E402
 
 
@@ -182,9 +179,10 @@ def _part_r02_maaend_preupdate():
         "s-okww": {"Info": {"Name": "OK-WW"},
                    "Game": {"Enabled": True, "Path": str(fake_launcher), "IfAutoUpdate": True}},
     }
-    orig_mas = commands._mas
     commands._mas = lambda path, body=None, timeout=15: {"data": live_scripts}
-    try:
+
+    def updates_check():
+        """selfcheck.run with everything else healthy -> its UPDATES_NAME check."""
         checks = selfcheck.run(
             cfg,
             procs=lambda: [(1, "python.exe app/main.py")],
@@ -196,43 +194,36 @@ def _part_r02_maaend_preupdate():
             contract=lambda _d: mastercfg.Result([], [], 1),
             virt=lambda: "VBS=0 HV=False",
         )
-        upd_c = next(c for c in checks if c.name == selfcheck.UPDATES_NAME)
-        check("selfcheck.run marks UPDATES_NAME as FAIL", upd_c.ok, False)
-        check("selfcheck failure detail names both broken settings",
-              "接管更新" in upd_c.detail and "更新通道" in upd_c.detail, True)
-        check("selfcheck failure detail passes texts.plain()", texts.plain(upd_c.detail), [])
+        return next(c for c in checks if c.name == selfcheck.UPDATES_NAME)
 
-        # Fix live scripts + disk yaml -> selfcheck PASS
-        live_scripts["s-end"]["Update"] = {"TakeoverEnabled": True, "Channel": "beta"}
-        yaml_fixed = _V58_SCRIPTS_BROKEN.replace("TakeoverEnabled: false", "TakeoverEnabled: true").replace(
-            "Channel: stable", "Channel: beta"
-        )
-        yaml_path.write_text(yaml_fixed, encoding="utf-8")
-        checks_ok = selfcheck.run(
-            cfg,
-            procs=lambda: [(1, "python.exe app/main.py")],
-            mas_up=lambda: True,
-            schedule=lambda: [{"name": "早班", "times": ["09:00"]}],
-            channels=lambda: ["wecom_bot"],
-            run_ok=lambda cmd: (True, ""),
-            has_module=lambda m: True,
-            contract=lambda _d: mastercfg.Result([], [], 1),
-            virt=lambda: "VBS=0 HV=False",
-        )
-        upd_ok = next(c for c in checks_ok if c.name == selfcheck.UPDATES_NAME)
-        check("selfcheck.run marks UPDATES_NAME as PASS once fixed", upd_ok.ok, True)
-    finally:
-        commands._mas = orig_mas
+    upd_c = updates_check()
+    check("selfcheck.run marks UPDATES_NAME as FAIL", upd_c.ok, False)
+    check("selfcheck failure detail names both broken settings",
+          "接管更新" in upd_c.detail and "更新通道" in upd_c.detail, True)
+    check("selfcheck failure detail passes texts.plain()", texts.plain(upd_c.detail), [])
+
+    # Fix live scripts + disk yaml -> selfcheck PASS
+    live_scripts["s-end"]["Update"] = {"TakeoverEnabled": True, "Channel": "beta"}
+    yaml_fixed = _V58_SCRIPTS_BROKEN.replace("TakeoverEnabled: false", "TakeoverEnabled: true").replace(
+        "Channel: stable", "Channel: beta"
+    )
+    yaml_path.write_text(yaml_fixed, encoding="utf-8")
+    check("selfcheck.run marks UPDATES_NAME as PASS once fixed", updates_check().ok, True)
 
     print("\n[4. fix_maaend_preupdate.py: read-only check, HARDLOCK refusal, safe apply + diff verify]")
     fx = _load_fix_script()
     yaml_path.write_text(_V58_SCRIPTS_BROKEN, encoding="utf-8")
     orig_bytes = yaml_path.read_bytes()
 
-    buf = io.StringIO()
-    with redirect_stdout(buf):
-        rc = fx.main(["--file", str(yaml_path), "--json"])
-    info = json.loads(buf.getvalue())
+    def fix(*argv):
+        """fix_maaend_preupdate.main(argv) -> (exit code, what it printed)."""
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = fx.main(list(argv))
+        return rc, buf.getvalue()
+
+    rc, out = fix("--file", str(yaml_path), "--json")
+    info = json.loads(out)
     check("read-only check returns exit 2", rc, 2)
     check("read-only JSON reports broken state", (info["ok"], info["takeover"], info["channel"]),
           (False, False, "stable"))
@@ -261,35 +252,25 @@ def _part_r02_maaend_preupdate():
     hl_state.mkdir()
     hardlock = hl_state / "HARDLOCK.json"
     hardlock.write_text('{"locked": true}', encoding="utf-8")
-    buf2 = io.StringIO()
-    with redirect_stdout(buf2):
-        rc_lock = fx.main(["--apply", "--file", str(yaml_path), "--hardlock-file", str(hardlock), "--json"])
-    check("--apply refused with exit 4 while HARDLOCK.json exists", rc_lock, 4)
+    apply_argv = ("--apply", "--file", str(yaml_path), "--hardlock-file", str(hardlock), "--json")
+    check("--apply refused with exit 4 while HARDLOCK.json exists", fix(*apply_argv)[0], 4)
     check("file still byte-identical after hardlock refusal", yaml_path.read_bytes(), orig_bytes)
 
     # Adversarial 1: deleting HARDLOCK.json while state.json holds sticky lock MUST still refuse RC=4.
     hardlock.unlink()
-    buf2b = io.StringIO()
-    with redirect_stdout(buf2b):
-        rc_sticky = fx.main(["--apply", "--file", str(yaml_path), "--hardlock-file", str(hardlock), "--json"])
-    check("--apply refused with exit 4 after deleting HARDLOCK.json (sticky state.json lock)", rc_sticky, 4)
+    check("--apply refused with exit 4 after deleting HARDLOCK.json (sticky state.json lock)", fix(*apply_argv)[0], 4)
     check("file still byte-identical after sticky lock refusal", yaml_path.read_bytes(), orig_bytes)
 
     # Adversarial 2: forged {"locked": false} and {"unlocked": true} MUST still refuse RC=4.
     for fake_lbl, fake_obj in (("locked=false", {"locked": False}), ("unlocked=true", {"unlocked": True})):
         hardlock.write_text(json.dumps(fake_obj), encoding="utf-8")
-        buf_fk = io.StringIO()
-        with redirect_stdout(buf_fk):
-            rc_fk = fx.main(["--apply", "--file", str(yaml_path), "--hardlock-file", str(hardlock), "--json"])
-        check(f"--apply refused with exit 4 on forged {fake_lbl}", rc_fk, 4)
+        check(f"--apply refused with exit 4 on forged {fake_lbl}", fix(*apply_argv)[0], 4)
         check(f"file byte-identical after forged {fake_lbl}", yaml_path.read_bytes(), orig_bytes)
 
     # Valid release unlocks sticky lock and allows --apply.
     hardlock.write_text(json.dumps(valid_rel, ensure_ascii=False), encoding="utf-8")
-    buf3 = io.StringIO()
-    with redirect_stdout(buf3):
-        rc_apply = fx.main(["--apply", "--file", str(yaml_path), "--hardlock-file", str(hardlock), "--json"])
-    res_apply = json.loads(buf3.getvalue())
+    rc_apply, out = fix(*apply_argv)
+    res_apply = json.loads(out)
     check("--apply succeeds after unlock (exit 0)", (rc_apply, res_apply["ok"]), (0, True))
     bak_p = Path(res_apply["backup"])
     check("created backup under state backups/scripts.yaml (not next to scripts.yaml)",
@@ -304,16 +285,12 @@ def _part_r02_maaend_preupdate():
           (parsed["s-end"]["Run"]["RunTimesLimit"], parsed["s-maa"]["Run"]["HardTimeLimit"],
            parsed["s-end"]["Update"]["PackageMode"]),
           (1, 120, "full"))
-    buf4 = io.StringIO()
-    with redirect_stdout(buf4):
-        rc_recheck = fx.main(["--file", str(yaml_path), "--json"])
-    check("re-check after apply exits 0", rc_recheck, 0)
+    check("re-check after apply exits 0", fix("--file", str(yaml_path), "--json")[0], 0)
 
     # Live API mode check + apply with mocked HTTP
     api_state = {
         "s-end": {"Info": {"Name": "MaaEnd"}, "Update": {"TakeoverEnabled": False, "Channel": "stable"}},
     }
-    orig_api = fx._mas_post
 
     def fake_api(path, body=None, timeout=15):
         if path == "/api/scripts/get":
@@ -325,19 +302,11 @@ def _part_r02_maaend_preupdate():
         raise AssertionError(path)
 
     fx._mas_post = fake_api
-    try:
-        buf5 = io.StringIO()
-        with redirect_stdout(buf5):
-            rc_api_chk = fx.main(["--api", "--json"])
-        check("API read-only check returns exit 2", rc_api_chk, 2)
-        buf6 = io.StringIO()
-        with redirect_stdout(buf6):
-            rc_api_fix = fx.main(["--apply", "--api", "--hardlock-file", str(hardlock), "--json"])
-        check("API --apply updates + reads back exit 0", rc_api_fix, 0)
-        check("API state updated cleanly", api_state["s-end"]["Update"],
-              {"TakeoverEnabled": True, "Channel": "beta"})
-    finally:
-        fx._mas_post = orig_api
+    check("API read-only check returns exit 2", fix("--api", "--json")[0], 2)
+    check("API --apply updates + reads back exit 0",
+          fix("--apply", "--api", "--hardlock-file", str(hardlock), "--json")[0], 0)
+    check("API state updated cleanly", api_state["s-end"]["Update"],
+          {"TakeoverEnabled": True, "Channel": "beta"})
 
 
 # ==============================================================================
@@ -426,27 +395,16 @@ def _part_r07_wuwa_tacet_sets():
     cfg.okww_dir = okww_root
     cfg.state_dir = root / "state"
     cfg.state_dir.mkdir()
-    orig_rt = snapshot.read_runtime
     snapshot.read_runtime = lambda: {}
-    try:
-        payload = phone.state_payload(cfg, cfg.state_dir)
-    finally:
-        snapshot.read_runtime = orig_rt
+    payload = phone.state_payload(cfg, cfg.state_dir)
     ok_master = (payload.get("master") or {}).get("OK-WW") or {}
     check("phone.state_payload exposes Tacet echo-set display & options",
           want_set3 in (ok_master.get("display") or {}).get(t_key, "")
           and len((ok_master.get("options") or {}).get(t_key) or []) == 7, True)
 
-    old_ad = os.environ.get("ARK_AUTOMAS_DIR")
     os.environ["ARK_AUTOMAS_DIR"] = str(mas_dir)
-    try:
-        snap_out = {}
-        snapshot._okww(snap_out)
-    finally:
-        if old_ad is None:
-            os.environ.pop("ARK_AUTOMAS_DIR", None)
-        else:
-            os.environ["ARK_AUTOMAS_DIR"] = old_ad
+    snap_out = {}
+    snapshot._okww(snap_out)
     snap_daily = snap_out["OK-WW(母本·生效的)"]["DailyTask"]
     check("snapshot._okww includes 无音区声骸套装 + 无音区名称 + 凝素领域名称",
           (want_set3 in snap_daily.get("无音区声骸套装", ""),
@@ -454,18 +412,14 @@ def _part_r07_wuwa_tacet_sets():
            bool(snap_daily.get("凝素领域名称"))),
           (True, True, True))
 
-    orig_post = snapshot._post
     snapshot._post = lambda path, body=None: (
         {"data": {"u-ok": {"Info": {"Name": "OK-WW"}}}} if path == "/api/scripts/get"
         else {"data": {"usr": {"Info": {"IfQuickConfig": False},
                                "Task": {"WhichTacetSuppressionToFarm": 3,
                                         "WhichForgeryChallengeToFarm": 1}}}}
     )
-    try:
-        mas_out = {}
-        snapshot._mas(mas_out)
-    finally:
-        snapshot._post = orig_post
+    mas_out = {}
+    snapshot._mas(mas_out)
     check("snapshot._mas includes 无音区声骸套装 + 凝素领域名称",
           want_set3 in mas_out["OK-WW(MAS侧)"].get("无音区声骸套装", "")
           and bool(mas_out["OK-WW(MAS侧)"].get("凝素领域名称")), True)
@@ -482,13 +436,25 @@ def _part_r10_bili_risk_control():
 
     now = datetime(2026, 11, 26, 12, 0)
     pub_ts = int(datetime(2026, 11, 10, 11, 0).timestamp())
+    SPI = {"code": 0, "data": {"b_3": "B3", "b_4": "B4"}}
+
+    def poster(get, opus_get):
+        return hub._bili_poster("3.8", now, get=get, sleep=lambda _s: None, opus_get=opus_get)
+
+    def feed_problem(get, opus_get):
+        """str(BiliFeedProblem) that _bili_poster raised, else None."""
+        try:
+            poster(get, opus_get)
+        except wuwa.BiliFeedProblem as exc:
+            return str(exc)
+        return None
 
     print("[1. feed/space code=0 items=[] risk control -> opus/feed/space + detail recovers poster]")
     calls = {"space": 0, "opus": 0, "detail": 0}
 
     def get_risk_controlled(url, cookie):
         if "finger/spi" in url:
-            return {"code": 0, "data": {"b_3": "B3", "b_4": "B4"}}
+            return SPI
         if "web-interface/nav" in url:
             return {"code": 0, "data": {"wbi_img": {"img_url": "https://x/a" + "1" * 31 + ".png",
                                                     "sub_url": "https://x/b" + "2" * 31 + ".png"}}}
@@ -498,7 +464,7 @@ def _part_r10_bili_risk_control():
 
     def opus_ok(url, cookie):
         if "finger/spi" in url:
-            return {"code": 0, "data": {"b_3": "B3", "b_4": "B4"}}
+            return SPI
         if "opus/feed/space" in url:
             calls["opus"] += 1
             return {
@@ -541,7 +507,7 @@ def _part_r10_bili_risk_control():
             }
         raise AssertionError(f"unexpected url: {url}")
 
-    got = hub._bili_poster("3.8", now, get=get_risk_controlled, sleep=lambda _s: None, opus_get=opus_ok)
+    got = poster(get_risk_controlled, opus_ok)
     check("recovered poster URL via opus primary path",
           got[0] if got else None, "https://www.bilibili.com/opus/1268655173042962432")
     check("recovered title and pic URLs",
@@ -554,14 +520,10 @@ def _part_r10_bili_risk_control():
     print("\n[2. BOTH opus/feed/space and feed/space return code=0 empty -> raises BiliFeedProblem]")
     def opus_also_empty(url, cookie):
         if "finger/spi" in url:
-            return {"code": 0, "data": {"b_3": "B3", "b_4": "B4"}}
+            return SPI
         return {"code": 0, "data": {"items": [], "has_more": False, "offset": ""}}
 
-    err_double = None
-    try:
-        hub._bili_poster("3.8", now, get=get_risk_controlled, sleep=lambda _s: None, opus_get=opus_also_empty)
-    except wuwa.BiliFeedProblem as exc:
-        err_double = str(exc)
+    err_double = feed_problem(get_risk_controlled, opus_also_empty)
     check("double empty hits WBI space fallback and raises BiliFeedProblem (never misclassified as no-post)",
           calls["space"] >= 1 and err_double is not None and "risk control" in err_double
           and "space fallback failed" in err_double, True)
@@ -569,30 +531,21 @@ def _part_r10_bili_risk_control():
     print("\n[3. risk-control code=-352 and malformed spi raise BiliFeedProblem]")
     def opus_352(url, cookie):
         if "finger/spi" in url:
-            return {"code": 0, "data": {"b_3": "B3", "b_4": "B4"}}
+            return SPI
         return {"code": -352, "message": "风控校验失败"}
 
-    err_352 = None
-    try:
-        hub._bili_poster("3.8", now, get=get_risk_controlled, sleep=lambda _s: None, opus_get=opus_352)
-    except wuwa.BiliFeedProblem as exc:
-        err_352 = str(exc)
+    err_352 = feed_problem(get_risk_controlled, opus_352)
     check("opus code=-352 raises BiliFeedProblem", err_352 is not None and "-352" in err_352, True)
 
     def bad_spi(url, cookie):
         return {"code": 0, "data": {"b_3": "", "b_4": ""}}
 
-    err_spi = None
-    try:
-        hub._bili_poster("3.8", now, get=bad_spi, sleep=lambda _s: None, opus_get=bad_spi)
-    except wuwa.BiliFeedProblem as exc:
-        err_spi = str(exc)
-    check("empty spi visitor cookie raises BiliFeedProblem", err_spi is not None, True)
+    check("empty spi visitor cookie raises BiliFeedProblem", feed_problem(bad_spi, bad_spi) is not None, True)
 
     print("\n[4. opus feed has real non-matching items -> stops cleanly with None (0 false error)]")
     def opus_no_post_yet(url, cookie):
         if "finger/spi" in url:
-            return {"code": 0, "data": {"b_3": "B3", "b_4": "B4"}}
+            return SPI
         return {
             "code": 0,
             "data": {
@@ -603,43 +556,32 @@ def _part_r10_bili_risk_control():
         }
 
     check("opus has real items without 3.8 版本资讯 -> returns None cleanly",
-          hub._bili_poster("3.8", now, get=get_risk_controlled, sleep=lambda _s: None, opus_get=opus_no_post_yet),
-          None)
+          poster(get_risk_controlled, opus_no_post_yet), None)
 
     print("\n[5. end-to-end _wuwa_poster_span production path: Kuro empty + Bili space blocked -> auto opus fallback]")
     from ark_relay.features.banners import Trace
     from ark_relay.core.desktop import Line
-    orig_kuro = hub._kuro_poster
-    orig_site = hub._site_poster
-    orig_json = hub._json
-    orig_pause = hub._pause
-    try:
-        hub._kuro_poster = lambda ver, now, get=None: None
-        hub._site_poster = lambda ver, now, site=None: None
-        hub._pause = lambda _s: None
+    hub._kuro_poster = lambda ver, now, get=None: None
+    hub._site_poster = lambda ver, now, site=None: None
+    hub._pause = lambda _s: None
 
-        def prod_json(url, ua="", data=None, headers=None, timeout=25):
-            if "feed/space" in url and "opus/feed/space" not in url:
-                return get_risk_controlled(url, "")
-            if "web-interface/nav" in url:
-                return get_risk_controlled(url, "")
-            return opus_ok(url, "")
+    def prod_json(url, ua="", data=None, headers=None, timeout=25):
+        if "feed/space" in url and "opus/feed/space" not in url:
+            return get_risk_controlled(url, "")
+        if "web-interface/nav" in url:
+            return get_risk_controlled(url, "")
+        return opus_ok(url, "")
 
-        hub._json = prod_json
-        tr = Trace([], set(), set(), [], [])
+    hub._json = prod_json
+    tr = Trace([], set(), set(), [], [])
 
-        def read_img(url):
-            return [
-                Line("2026年12月3日10:00~2026年12月24日11:59（服务器时间）", 10, 100, 400, 20),
-                Line("「星辉漫落之时」角色活动唤取", 10, 140, 260, 20),
-            ]
+    def read_img(url):
+        return [
+            Line("2026年12月3日10:00~2026年12月24日11:59（服务器时间）", 10, 100, 400, 20),
+            Line("「星辉漫落之时」角色活动唤取", 10, 140, 260, 20),
+        ]
 
-        span = wuwa._wuwa_poster_span("3.8", "星辉漫落之时", "千咲", now, read_img, tr)
-    finally:
-        hub._kuro_poster = orig_kuro
-        hub._site_poster = orig_site
-        hub._json = orig_json
-        hub._pause = orig_pause
+    span = wuwa._wuwa_poster_span("3.8", "星辉漫落之时", "千咲", now, read_img, tr)
     check("end-to-end production _wuwa_poster_span extracts exact dates via auto opus fallback",
           span, (datetime(2026, 12, 3, 10, 0), datetime(2026, 12, 24, 11, 59)))
 
@@ -703,7 +645,6 @@ def _part_r11_ledger_15_and_boot_lock():
     statestore._LAST_GOOD.pop(str(db_file), None)
     statestore._UNREAD.pop(str(db_file), None)
     orig_open = statestore._open_conn
-    orig_waits = statestore.LOCK_WAITS
     locked = {"on": True}
 
     def guarded_open(db_path, *a, **kw):
@@ -713,100 +654,73 @@ def _part_r11_ledger_15_and_boot_lock():
 
     statestore._open_conn = guarded_open
     statestore.LOCK_WAITS = (0.0,)
+    cfg = config.Config()
+    cfg.state_dir = sd
+    fetched = {"n": 0}
+    e = eng_mod.Engine(
+        cfg,
+        source=SimpleNamespace(fetch=lambda seen: (fetched.__setitem__("n", fetched["n"] + 1), [])[1]),
+        state=ledger.State(sd),
+        notifier=Notes3(),
+    )
+    e._scripts_running = lambda: False
+    check("Engine boots with _pending_restored=False under read lock", e._pending_restored, False)
+
+    refused_persist = False
     try:
-        cfg = config.Config()
-        cfg.state_dir = sd
-        fetched = {"n": 0}
-        sent_r11 = []
+        e._persist_pending()
+    except PermissionError:
+        refused_persist = True
+    check("_persist_pending refuses to wipe held alarms while unread", refused_persist, True)
+    check("state.db on disk untouched during boot lock", db_file.read_bytes(), seeded_bytes)
 
-        class StubNotifier:
-            def send(self, title, body, *, alert=False, daily=False):
-                sent_r11.append((title, body, alert, daily))
-                return []
+    e.tick()
+    check("tick skips source.fetch while state.db unread", (fetched["n"], e._fetch_owed), (0, True))
+    now_dl = now_r11
+    nxt = e.next_deadline(now_dl)
+    check("next_deadline schedules 重读 state.json in UNREAD_RETRY_S",
+          nxt is not None and "重读 state.json" in nxt[1]
+          and nxt[0] == now_dl + timedelta(seconds=statestore.UNREAD_RETRY_S), True)
 
-        e = eng_mod.Engine(
-            cfg,
-            source=SimpleNamespace(fetch=lambda seen: (fetched.__setitem__("n", fetched["n"] + 1), [])[1]),
-            state=ledger.State(sd),
-            notifier=StubNotifier(),
-        )
-        e._scripts_running = lambda: False
-        check("Engine boots with _pending_restored=False under read lock", e._pending_restored, False)
+    # Mailbox under boot lock: refuses fetch without hitting ntfy or wiping phone_seen
+    mb = phone.Mailbox("topic-r11", "pin-r11", sd)
+    check("Mailbox boots with _seen_loaded=False under read lock", mb._seen_loaded, False)
+    ntfy_hits = {"n": 0}
 
-        refused_persist = False
-        try:
-            e._persist_pending()
-        except PermissionError:
-            refused_persist = True
-        check("_persist_pending refuses to wipe held alarms while unread", refused_persist, True)
-        check("state.db on disk untouched during boot lock", db_file.read_bytes(), seeded_bytes)
+    def fake_urlopen(req, timeout=25):
+        ntfy_hits["n"] += 1
+        msg_old = phone.pack("pin-r11", {"action": "refresh"}, "cmd")
+        msg_new = phone.pack("pin-r11", {"action": "status"}, "cmd")
+        return _R("\n".join([
+            json.dumps({"event": "message", "id": "msg-old-1", "time": int(time.time()), "message": msg_old}),
+            json.dumps({"event": "message", "id": "msg-new-3", "time": int(time.time()), "message": msg_new}),
+        ]).encode("utf-8"))
 
-        e.tick()
-        check("tick skips source.fetch while state.db unread", (fetched["n"], e._fetch_owed), (0, True))
-        now_dl = now_r11
-        nxt = e.next_deadline(now_dl)
-        check("next_deadline schedules 重读 state.json in UNREAD_RETRY_S",
-              nxt is not None and "重读 state.json" in nxt[1]
-              and nxt[0] == now_dl + timedelta(seconds=statestore.UNREAD_RETRY_S), True)
+    orig_urlopen = urllib.request.urlopen
+    urllib.request.urlopen = fake_urlopen
+    cmds_locked = mb.fetch()
+    check("Mailbox.fetch returns [] with backlog_missed=True without touching ntfy",
+          (cmds_locked, mb.backlog_missed, ntfy_hits["n"], phone.SEEN_WAIT_WHY in mb.backlog_why),
+          ([], True, 0, True))
+    mb._save_seen()
+    check("_save_seen refused to overwrite phone_seen on disk", db_file.read_bytes(), seeded_bytes)
 
-        # Mailbox under boot lock: refuses fetch without hitting ntfy or wiping phone_seen
-        mb = phone.Mailbox("topic-r11", "pin-r11", sd)
-        check("Mailbox boots with _seen_loaded=False under read lock", mb._seen_loaded, False)
-        ntfy_hits = {"n": 0}
-        orig_urlopen = urllib.request.urlopen
+    # Unlock state.db -> both Engine & Mailbox recover cleanly
+    locked["on"] = False
+    e.tick()
+    check("after unlock, Engine restores pending, delivers unsent alarm, and fetches records",
+          (e._pending_restored, e._fetch_owed, len(e._pending),
+           any(t == "⚠️ 没干完" for t, _b, _a in e.notifier.sent), fetched["n"]),
+          (True, False, 1, True, 1))
 
-        def fake_urlopen(req, timeout=25):
-            ntfy_hits["n"] += 1
-            msg_old = phone.pack("pin-r11", {"action": "refresh"}, "cmd")
-            msg_new = phone.pack("pin-r11", {"action": "status"}, "cmd")
-            lines = "\n".join([
-                json.dumps({"event": "message", "id": "msg-old-1", "time": int(time.time()), "message": msg_old}),
-                json.dumps({"event": "message", "id": "msg-new-3", "time": int(time.time()), "message": msg_new}),
-            ]).encode("utf-8")
-
-            class Resp:
-                def __enter__(self):
-                    return self
-
-                def __exit__(self, *a):
-                    return False
-
-                def read(self):
-                    return lines
-
-            return Resp()
-
-        urllib.request.urlopen = fake_urlopen
-        try:
-            cmds_locked = mb.fetch()
-            check("Mailbox.fetch returns [] with backlog_missed=True without touching ntfy",
-                  (cmds_locked, mb.backlog_missed, ntfy_hits["n"], phone.SEEN_WAIT_WHY in mb.backlog_why),
-                  ([], True, 0, True))
-            mb._save_seen()
-            check("_save_seen refused to overwrite phone_seen on disk", db_file.read_bytes(), seeded_bytes)
-
-            # Unlock state.db -> both Engine & Mailbox recover cleanly
-            locked["on"] = False
-            e.tick()
-            check("after unlock, Engine restores pending, delivers unsent alarm, and fetches records",
-                  (e._pending_restored, e._fetch_owed, len(e._pending),
-                   any(t == "⚠️ 没干完" for t, _b, _a, _d in sent_r11), fetched["n"]),
-                  (True, False, 1, True, 1))
-
-            cmds_after = mb.fetch()
-            check("after unlock, Mailbox skips msg-old-1 (0 replay) and delivers only msg-new-3",
-                  (mb._seen_loaded, [c.get("action") for c in cmds_after]),
-                  (True, ["status"]))
-            disk_seen = statestore.StateStore(sd).get("queues", "phone_seen")
-            check("phone_seen atomically merged preserving old IDs + new ID",
-                  set(disk_seen) >= {"msg-old-1", "msg-old-2", "msg-new-3"}, True)
-        finally:
-            urllib.request.urlopen = orig_urlopen
-    finally:
-        statestore._open_conn = orig_open
-        statestore.LOCK_WAITS = orig_waits
-        statestore._LAST_GOOD.pop(str(db_file), None)
-        statestore._UNREAD.pop(str(db_file), None)
+    cmds_after = mb.fetch()
+    check("after unlock, Mailbox skips msg-old-1 (0 replay) and delivers only msg-new-3",
+          (mb._seen_loaded, [c.get("action") for c in cmds_after]),
+          (True, ["status"]))
+    disk_seen = statestore.StateStore(sd).get("queues", "phone_seen")
+    check("phone_seen atomically merged preserving old IDs + new ID",
+          set(disk_seen) >= {"msg-old-1", "msg-old-2", "msg-new-3"}, True)
+    urllib.request.urlopen = orig_urlopen     # the stdlib's own: sections B and C get the real one
 
     print("\n[B. #179: stagegate reads live AUTO-MAS backend right after boot set_stage]")
     fx = stagegate_fx()
@@ -849,7 +763,6 @@ def _part_r11_ledger_15_and_boot_lock():
 
     print("\n[C. Offline verification of all 14 watching ledger items]")
     # #15: commands confirmation wording
-    orig_c_mas = commands._mas
     store15 = {"s-end": {"Info": {"Name": "MaaEnd"}, "Run": {"RunTimesLimit": 3}}}
 
     def fake_mas15(path, body=None, timeout=15):
@@ -861,11 +774,8 @@ def _part_r11_ledger_15_and_boot_lock():
         raise AssertionError(path)
 
     commands._mas = fake_mas15
-    try:
-        ok15, msg15 = commands._script_item_via_api({"data": json.loads(json.dumps(store15))},
-                                                    "MaaEnd", "Run.RunTimesLimit", 1)
-    finally:
-        commands._mas = orig_c_mas
+    ok15, msg15 = commands._script_item_via_api({"data": json.loads(json.dumps(store15))},
+                                                "MaaEnd", "Run.RunTimesLimit", 1)
     check("#15 commands._script_item_via_api confirms with 调度程序已确认",
           (ok15, "调度程序已确认" in msg15), (True, True))
 
@@ -987,16 +897,12 @@ def _part_r11_ledger_15_and_boot_lock():
         ok=True,
         raw={"annihilation": True, "annihilation_no_entry": True},
     )
-    orig_read_sk = handle._read_skland_annihilation
     handle._read_skland_annihilation = lambda _e: {
         "current": 1800, "total": 1800,
         "store_ts": int(datetime(2026, 11, 16, 9, 4, tzinfo=SERVER_TZ).timestamp()),
         "read_at": "09:05",
     }
-    try:
-        got178 = handle._annihilation_checked_full(eng178, rec178)
-    finally:
-        handle._read_skland_annihilation = orig_read_sk
+    got178 = handle._annihilation_checked_full(eng178, rec178)
     check("#178 Monday skipped Annihilation verified full via Skland official data",
           got178 is not None and got178["current"] == 1800, True)
 
@@ -1008,15 +914,11 @@ def _part_r11_ledger_15_and_boot_lock():
     new_log.write_text("2026-11-20 00:00:01,050 INFO MainThread log rotated\n", encoding="utf-8")
     t_old = datetime(2026, 11, 19, 23, 58, 54, tzinfo=SERVER_TZ).timestamp()
     os.utime(old_log, (t_old, t_old))
-    orig_oklog = weeklyboss._okww_log
     weeklyboss._okww_log = lambda: new_log
-    try:
-        qm = echofarm.quiet_minutes(
-            now=datetime(2026, 11, 20, 0, 0, 2, tzinfo=SERVER_TZ),
-            since=datetime(2026, 11, 19, 22, 57, 0, tzinfo=SERVER_TZ),
-        )
-    finally:
-        weeklyboss._okww_log = orig_oklog
+    qm = echofarm.quiet_minutes(
+        now=datetime(2026, 11, 20, 0, 0, 2, tzinfo=SERVER_TZ),
+        since=datetime(2026, 11, 19, 22, 57, 0, tzinfo=SERVER_TZ),
+    )
     check("#185 midnight rotation quiet_minutes reads previous day's progress (~1.1 min, NOT 63 min)",
           qm is not None and qm < 3.0, True)
 

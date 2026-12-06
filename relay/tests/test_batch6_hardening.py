@@ -14,13 +14,14 @@ import stat
 import subprocess
 import sys
 import time
+import types
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _parts import check, fails, require, run_parts, tmpdir
+from _parts import check, require, run_parts, tmpdir
 
-_SHARED = (check, fails, require, tmpdir)
 ROOT = Path(__file__).resolve().parents[1]
 REPO = ROOT.parent
 MAC = REPO / "scripts" / "mac"
@@ -38,28 +39,47 @@ def _load(name: str, path: Path):
     return mod
 
 
-class _Env:
-    """Set / drop environment variables for one block, put back afterwards."""
+def _put_env(values: dict) -> None:
+    for k, v in values.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
 
-    def __init__(self, **values):
-        self.values = values
-        self.saved: dict[str, str | None] = {}
 
-    def __enter__(self):
-        for k, v in self.values.items():
-            self.saved[k] = os.environ.get(k)
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-        return self
+@contextmanager
+def _env(**values):
+    """Set (None: drop) environment variables for one block, put back afterwards."""
+    saved = {k: os.environ.get(k) for k in values}
+    _put_env(values)
+    try:
+        yield
+    finally:
+        _put_env(saved)
 
-    def __exit__(self, *exc):
-        for k, v in self.saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
+
+def _run(cmd: list[str], env: dict, timeout: float = 30) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout)
+
+
+_QUEUES_YAML = (
+    "order:\n"
+    "  - uid: q1\n"
+    "    type: QueueConfig\n"
+    "data:\n"
+    "  q1:\n"
+    "    Info:\n"
+    "      Name: 早班\n"
+    "      TimeEnabled: true\n"
+)
+
+
+def _automas(prefix: str) -> Path:
+    """An AUTO-MAS folder whose config/queues.yaml holds the one queue 早班 (q1), its timer on."""
+    d = tmpdir(prefix)
+    (d / "config").mkdir()
+    (d / "config" / "queues.yaml").write_text(_QUEUES_YAML, encoding="utf-8")
+    return d
 
 
 # ── D-47 ───────────────────────────────────────────────────────────
@@ -113,24 +133,8 @@ def _part_d48_queue_timeouts():
     import logging
     import urllib.error
 
-    from ark_relay.core import texts
+    from ark_relay.core import mastercfg, texts
     from ark_relay.features import commands, queues
-
-    def automas_dir():
-        d = tmpdir("b6-q-")
-        (d / "config").mkdir()
-        (d / "config" / "queues.yaml").write_text(
-            "order:\n"
-            "  - uid: q1\n"
-            "    type: QueueConfig\n"
-            "data:\n"
-            "  q1:\n"
-            "    Info:\n"
-            "      Name: 早班\n"
-            "      TimeEnabled: true\n",
-            encoding="utf-8",
-        )
-        return d
 
     class Backend:
         def __init__(self, slow="", exc=None):
@@ -160,92 +164,85 @@ def _part_d48_queue_timeouts():
         def emit(self, record):
             captured_logs.append(record.getMessage())
 
-    cap = _CapHandler()
-    queues.log.addHandler(cap)
-    real = commands._mas
-    try:
-        be = Backend()
-        commands._mas = be
-        ok, msg = queues.apply(automas_dir(), "早班", enabled=False)
-        check("正常：成功且读回确认", (ok, "调度程序已确认" in msg), (True, True))
-        check("正常回执过人话门禁", texts.plain(msg), [])
-        check("三步各用自己的等待上限", be.calls,
-              [("/api/queue/get", queues.QUEUE_READ_TIMEOUT_S),
-               ("/api/queue/update", queues.QUEUE_UPDATE_TIMEOUT_S),
-               ("/api/queue/get", queues.QUEUE_READBACK_TIMEOUT_S)])
+    queues.log.addHandler(_CapHandler())
+    be = Backend()
+    commands._mas = be
+    ok, msg = queues.apply(_automas("b6-q-"), "早班", enabled=False)
+    check("正常：成功且读回确认", (ok, "调度程序已确认" in msg), (True, True))
+    check("正常回执过人话门禁", texts.plain(msg), [])
+    check("三步各用自己的等待上限", be.calls,
+          [("/api/queue/get", queues.QUEUE_READ_TIMEOUT_S),
+           ("/api/queue/update", queues.QUEUE_UPDATE_TIMEOUT_S),
+           ("/api/queue/get", queues.QUEUE_READBACK_TIMEOUT_S)])
 
-        timeout_variants = (
-            ("TimeoutError", TimeoutError("timed out")),
-            ("URLError(TimeoutError)", urllib.error.URLError(TimeoutError("read operation timed out"))),
-        )
-        for step, words in (("read", ("调度程序没应答", "慢响应超时", f"{queues.QUEUE_READ_TIMEOUT_S} 秒")),
-                            ("update", ("没确认", "慢响应超时", f"{queues.QUEUE_UPDATE_TIMEOUT_S} 秒", "下一次读回")),
-                            ("readback", ("没确认", "读回", "慢响应超时", f"{queues.QUEUE_READBACK_TIMEOUT_S} 秒"))):
-            for vname, exc in timeout_variants:
-                captured_logs.clear()
-                d = automas_dir()
-                commands._mas = Backend(slow=step, exc=exc)
-                ok, msg = queues.apply(d, "早班", enabled=False)
-                check(f"{step} 慢({vname})：报失败", ok, False)
-                check(f"{step} 慢({vname})：回执说清是哪一步、是超时", [w for w in words if w not in msg], [])
-                check(f"{step} 慢({vname})：回执过 texts.plain() 人话门禁", texts.plain(msg), [])
-                check(f"{step} 慢({vname})：原始异常写进内部日志",
-                      any(type(exc).__name__ in ln for ln in captured_logs), True)
-                from ark_relay.core import mastercfg
-                on_disk = mastercfg.read(d / "config" / "queues.yaml")
-                check(f"{step} 慢({vname})：文件不动（后端开着时改文件会被盖回去）",
-                      on_disk["data"]["q1"]["Info"]["TimeEnabled"], True)
+    timeout_variants = (
+        ("TimeoutError", TimeoutError("timed out")),
+        ("URLError(TimeoutError)", urllib.error.URLError(TimeoutError("read operation timed out"))),
+    )
+    for step, words in (("read", ("调度程序没应答", "慢响应超时", f"{queues.QUEUE_READ_TIMEOUT_S} 秒")),
+                        ("update", ("没确认", "慢响应超时", f"{queues.QUEUE_UPDATE_TIMEOUT_S} 秒", "下一次读回")),
+                        ("readback", ("没确认", "读回", "慢响应超时", f"{queues.QUEUE_READBACK_TIMEOUT_S} 秒"))):
+        for vname, exc in timeout_variants:
+            captured_logs.clear()
+            d = _automas("b6-q-")
+            commands._mas = Backend(slow=step, exc=exc)
+            ok, msg = queues.apply(d, "早班", enabled=False)
+            check(f"{step} 慢({vname})：报失败", ok, False)
+            check(f"{step} 慢({vname})：回执说清是哪一步、是超时", [w for w in words if w not in msg], [])
+            check(f"{step} 慢({vname})：回执过 texts.plain() 人话门禁", texts.plain(msg), [])
+            check(f"{step} 慢({vname})：原始异常写进内部日志",
+                  any(type(exc).__name__ in ln for ln in captured_logs), True)
+            on_disk = mastercfg.read(d / "config" / "queues.yaml")
+            check(f"{step} 慢({vname})：文件不动（后端开着时改文件会被盖回去）",
+                  on_disk["data"]["q1"]["Info"]["TimeEnabled"], True)
 
-        print("\n[非超时错误（连接被拒 / URLError / OSError / HTTP 500）全部过 texts.plain()]")
-        non_timeout_errs = (
-            ("URLError(reset)", urllib.error.URLError(OSError("connection reset by peer"))),
-            ("OSError", OSError("broken pipe")),
-            ("HTTPError 500", urllib.error.HTTPError("http://x", 500, "Internal Server Error", {}, None)),
-            ("ConnectionRefused", ConnectionRefusedError(61, "Connection refused")),
-        )
-        for step in ("read", "update", "readback"):
-            for ename, exc in non_timeout_errs:
-                commands._mas = Backend(slow=step, exc=exc)
-                ok, msg = queues.apply(automas_dir(), "早班", enabled=False)
-                if step == "read" and isinstance(exc, ConnectionRefusedError):
-                    # 读列表遇连接被拒走既有改文件回退（成功，不是报错回执）
-                    check(f"{step} {ename} 改文件回退成功", (ok, "备份 " in msg), (True, True))
-                else:
-                    check(f"{step} {ename}：报失败且过 texts.plain()", (ok, texts.plain(msg)), (False, []))
+    print("\n[非超时错误（连接被拒 / URLError / OSError / HTTP 500）全部过 texts.plain()]")
+    non_timeout_errs = (
+        ("URLError(reset)", urllib.error.URLError(OSError("connection reset by peer"))),
+        ("OSError", OSError("broken pipe")),
+        ("HTTPError 500", urllib.error.HTTPError("http://x", 500, "Internal Server Error", {}, None)),
+        ("ConnectionRefused", ConnectionRefusedError(61, "Connection refused")),
+    )
+    for step in ("read", "update", "readback"):
+        for ename, exc in non_timeout_errs:
+            commands._mas = Backend(slow=step, exc=exc)
+            ok, msg = queues.apply(_automas("b6-q-"), "早班", enabled=False)
+            if step == "read" and isinstance(exc, ConnectionRefusedError):
+                # 读列表遇连接被拒走既有改文件回退（成功，不是报错回执）
+                check(f"{step} {ename} 改文件回退成功", (ok, "备份 " in msg), (True, True))
+            else:
+                check(f"{step} {ename}：报失败且过 texts.plain()", (ok, texts.plain(msg)), (False, []))
 
-        print("\n[超时判断与 _no_answer 均纯中文]")
-        check("TimeoutError 是超时", queues._timed_out(TimeoutError()), True)
-        check("URLError(超时) 是超时", queues._timed_out(urllib.error.URLError(TimeoutError("x"))), True)
-        check("连接被拒不是超时", queues._timed_out(urllib.error.URLError(ConnectionRefusedError(61, "r"))), False)
-        check("HTTP 500 不是超时", queues._timed_out(urllib.error.HTTPError("http://x", 500, "e", {}, None)), False)
-        for exc in (TimeoutError("timed out"), urllib.error.URLError(TimeoutError("read timed out")),
-                    urllib.error.URLError(ConnectionRefusedError(61, "refused")),
-                    urllib.error.URLError(OSError("reset")), OSError("broken pipe"),
-                    urllib.error.HTTPError("http://x", 500, "err", {}, None), ValueError("bad")):
-            got = "调度程序" + queues._no_answer(exc, 5)
-            check(f"_no_answer({type(exc).__name__}) 过人话门禁", texts.plain(got), [])
+    print("\n[超时判断与 _no_answer 均纯中文]")
+    check("TimeoutError 是超时", queues._timed_out(TimeoutError()), True)
+    check("URLError(超时) 是超时", queues._timed_out(urllib.error.URLError(TimeoutError("x"))), True)
+    check("连接被拒不是超时", queues._timed_out(urllib.error.URLError(ConnectionRefusedError(61, "r"))), False)
+    check("HTTP 500 不是超时", queues._timed_out(urllib.error.HTTPError("http://x", 500, "e", {}, None)), False)
+    for exc in (TimeoutError("timed out"), urllib.error.URLError(TimeoutError("read timed out")),
+                urllib.error.URLError(ConnectionRefusedError(61, "refused")),
+                urllib.error.URLError(OSError("reset")), OSError("broken pipe"),
+                urllib.error.HTTPError("http://x", 500, "err", {}, None), ValueError("bad")):
+        got = "调度程序" + queues._no_answer(exc, 5)
+        check(f"_no_answer({type(exc).__name__}) 过人话门禁", texts.plain(got), [])
 
-        print("\n[改今天跑哪些脚本：超时与非超时错误均明说且过 texts.plain()]")
-        state = tmpdir("b6-q-state-")
-        for label, exc in (("TimeoutError", TimeoutError("timed out")),
-                           ("URLError(timeout)", urllib.error.URLError(TimeoutError("timed out"))),
-                           ("ConnectionRefused", ConnectionRefusedError(61, "Connection refused")),
-                           ("URLError", urllib.error.URLError(OSError("connection reset"))),
-                           ("OSError", OSError("broken pipe"))):
-            def _fail(path, body=None, timeout=20, exc=exc):
-                raise exc
-            commands._mas = _fail
-            ok, msg = queues.apply(automas_dir(), "早班", scripts=["MAA"], state_dir=state)
-            check(f"脚本清单({label})：报失败、含调度程序没应答且过人话门禁",
-                  (ok, "调度程序没应答" in msg, texts.plain(msg)), (False, True, []))
-            if queues._timed_out(exc):
-                check(f"脚本清单({label})：说慢响应超时", "慢响应超时" in msg, True)
+    print("\n[改今天跑哪些脚本：超时与非超时错误均明说且过 texts.plain()]")
+    state = tmpdir("b6-q-state-")
+    for label, exc in (("TimeoutError", TimeoutError("timed out")),
+                       ("URLError(timeout)", urllib.error.URLError(TimeoutError("timed out"))),
+                       ("ConnectionRefused", ConnectionRefusedError(61, "Connection refused")),
+                       ("URLError", urllib.error.URLError(OSError("connection reset"))),
+                       ("OSError", OSError("broken pipe"))):
+        def _fail(path, body=None, timeout=20, exc=exc):
+            raise exc
+        commands._mas = _fail
+        ok, msg = queues.apply(_automas("b6-q-"), "早班", scripts=["MAA"], state_dir=state)
+        check(f"脚本清单({label})：报失败、含调度程序没应答且过人话门禁",
+              (ok, "调度程序没应答" in msg, texts.plain(msg)), (False, True, []))
+        if queues._timed_out(exc):
+            check(f"脚本清单({label})：说慢响应超时", "慢响应超时" in msg, True)
 
-        ok, msg = queues.apply(automas_dir(), "早班", enabled="false")
-        check("非布尔开关回执过人话门禁", (ok, texts.plain(msg)), (False, []))
-    finally:
-        commands._mas = real
-        queues.log.removeHandler(cap)
+    ok, msg = queues.apply(_automas("b6-q-"), "早班", enabled="false")
+    check("非布尔开关回执过人话门禁", (ok, texts.plain(msg)), (False, []))
 
 
 def _part_d48_backup_cap():
@@ -258,59 +255,35 @@ def _part_d48_backup_cap():
     def down(path, body=None, timeout=20):
         raise ConnectionRefusedError("backend down")
 
-    d = tmpdir("b6-bak-")
+    d = _automas("b6-bak-")
     cfg = d / "config"
-    cfg.mkdir()
     qc = cfg / "queues.yaml"
-    qc.write_text(
-        "order:\n"
-        "  - uid: q1\n"
-        "    type: QueueConfig\n"
-        "data:\n"
-        "  q1:\n"
-        "    Info:\n"
-        "      Name: 早班\n"
-        "      TimeEnabled: true\n",
-        encoding="utf-8",
-    )
     others = ["QueueConfig.bak-20261101-120000.json", "notes.txt"]     # not ours to touch
     for n in others:
         (cfg / n).write_text("x", encoding="utf-8")
     bdir = d / "state" / "backups" / "queues.yaml"
 
-    real, old_env = commands._mas, os.environ.get("ARK_STATE_DIR")
     os.environ["ARK_STATE_DIR"] = str(d / "state")
-    try:
-        commands._mas = down
-        for i in range(config.BACKUP_KEEP + 3):
-            ok, msg = queues.apply(d, "早班", enabled=bool(i % 2))
-            require(f"后端不在：第 {i + 1} 次改文件成功", ok, msg)
-        kept = sorted(p.name for p in bdir.iterdir())
-        check("AUTO-MAS 的 config 文件夹里一份备份都没多", sorted(p.name for p in cfg.iterdir()),
-              sorted(["queues.yaml", *others]))
-        check(f"状态目录里只留 {config.BACKUP_KEEP} 份", len(kept), config.BACKUP_KEEP)
-        new = re.search(r"备份 (\S+?)）", msg)
-        check("刚留的这份是保留的最新一份", bool(new) and new.group(1) == kept[-1], True)
+    commands._mas = down
+    for i in range(config.BACKUP_KEEP + 3):
+        ok, msg = queues.apply(d, "早班", enabled=bool(i % 2))
+        require(f"后端不在：第 {i + 1} 次改文件成功", ok, msg)
+    kept = sorted(p.name for p in bdir.iterdir())
+    check("AUTO-MAS 的 config 文件夹里一份备份都没多", sorted(p.name for p in cfg.iterdir()),
+          sorted(["queues.yaml", *others]))
+    check(f"状态目录里只留 {config.BACKUP_KEEP} 份", len(kept), config.BACKUP_KEEP)
+    new = re.search(r"备份 (\S+?)）", msg)
+    check("刚留的这份是保留的最新一份", bool(new) and new.group(1) == kept[-1], True)
 
-        print("\n[写失败：原文件没动，说清楚]")
-        before = qc.read_bytes()
-        real_write = queues.atomic_write_text
+    print("\n[写失败：原文件没动，说清楚]")
+    before = qc.read_bytes()
 
-        def broken(path, text):
-            raise OSError("disk full")
-        queues.atomic_write_text = broken
-        try:
-            ok, msg = queues.apply(d, "早班", enabled=False)
-        finally:
-            queues.atomic_write_text = real_write
-        check("写失败：报原文件没动且过人话门禁", (ok, "原文件没动" in msg, texts.plain(msg)), (False, True, []))
-        check("写失败：文件一个字节没变", qc.read_bytes(), before)
-    finally:
-        commands._mas = real
-        if old_env is None:
-            os.environ.pop("ARK_STATE_DIR", None)
-        else:
-            os.environ["ARK_STATE_DIR"] = old_env
+    def broken(path, text):
+        raise OSError("disk full")
+    queues.atomic_write_text = broken
+    ok, msg = queues.apply(d, "早班", enabled=False)
+    check("写失败：报原文件没动且过人话门禁", (ok, "原文件没动" in msg, texts.plain(msg)), (False, True, []))
+    check("写失败：文件一个字节没变", qc.read_bytes(), before)
 
 
 # ── D-49 ───────────────────────────────────────────────────────────
@@ -322,49 +295,38 @@ def _part_d49_poll_throttle():
     from ark_relay.features import ak_activity as ak
 
     store = StateStore(tmpdir("b6-ak-"))
-    with _Env(ARK_AK_ACTIVITY_NO_NET=None):
-        ak._last_news_poll.clear()
-        w0 = 1_800_000_000.0
-        check("第一次：拉", ak._should_poll_news("k", get=None, force_news=False, store=store, wall=w0), True)
+    w0 = 1_800_000_000.0
+
+    def poll(key="k", wall=w0, *, force=False, st=store, restart=True):
+        """ak._should_poll_news for `key` at `wall`; restart=True first forgets the in-process throttle."""
+        if restart:
+            ak._last_news_poll.clear()
+        return ak._should_poll_news(key, get=None, force_news=force, store=st, wall=wall)
+
+    with _env(ARK_AK_ACTIVITY_NO_NET=None):
+        check("第一次：拉", poll(), True)
         mark = store.get("marks", ak.NEWS_POLL_MARK)
         check("拉的时刻写进 state.json", (mark or {}).get("at"), w0)
-        check("同一进程 10 分钟后：不拉", ak._should_poll_news("k", get=None, force_news=False, store=store,
-                                                       wall=w0 + 600), False)
-        ak._last_news_poll.clear()          # the relay restarts
-        check("重启后 10 分钟：仍不拉（读回 state.json）",
-              ak._should_poll_news("k", get=None, force_news=False, store=store, wall=w0 + 600), False)
+        check("同一进程 10 分钟后：不拉", poll(wall=w0 + 600, restart=False), False)
+        check("重启后 10 分钟：仍不拉（读回 state.json）", poll(wall=w0 + 600), False)
         check("……重启后内存节流接上了", "k" in ak._last_news_poll, True)
-        ak._last_news_poll.clear()
-        check("重启后过了 30 分钟：拉",
-              ak._should_poll_news("k", get=None, force_news=False, store=store, wall=w0 + 1801), True)
-        ak._last_news_poll.clear()
-        check("force_news：照拉", ak._should_poll_news("k", get=None, force_news=True, store=store, wall=w0 + 1802), True)
+        check("重启后过了 30 分钟：拉", poll(wall=w0 + 1801), True)
+        check("force_news：照拉", poll(wall=w0 + 1802, force=True), True)
 
         print("\n[记坏了、时钟拨乱了]")
-        ak._last_news_poll.clear()
         store.set("marks", ak.NEWS_POLL_MARK, {"at": w0 + 99999})
-        check("记的时刻在将来很远：作废，照拉",
-              ak._should_poll_news("k", get=None, force_news=False, store=store, wall=w0), True)
+        check("记的时刻在将来很远：作废，照拉", poll(), True)
         for bad in ("abc", {"at": "x"}, {"no": 1}, None):
-            ak._last_news_poll.clear()
             store.set("marks", ak.NEWS_POLL_MARK, bad)
-            check(f"记坏了（{bad!r}）：照拉",
-                  ak._should_poll_news("k", get=None, force_news=False, store=store, wall=w0), True)
-        ak._last_news_poll.clear()
+            check(f"记坏了（{bad!r}）：照拉", poll(), True)
         check("没有 store（老调用法）：照旧只按内存节流",
-              (ak._should_poll_news("k2", get=None, force_news=False, store=None),
-               ak._should_poll_news("k2", get=None, force_news=False, store=None)), (True, False))
+              (poll("k2", None, st=None), poll("k2", None, st=None, restart=False)), (True, False))
 
         print("\n[拉失败：5 分钟后再试，不等满 30 分钟]")
         ak._last_news_poll.clear()
         ak._note_news_failed("k3", store, wall=w0)
-        ak._last_news_poll.clear()
-        check("失败后 1 分钟（重启过）：不拉",
-              ak._should_poll_news("k3", get=None, force_news=False, store=store, wall=w0 + 60), False)
-        ak._last_news_poll.clear()
-        check("失败后过了重试间隔：拉",
-              ak._should_poll_news("k3", get=None, force_news=False, store=store,
-                                   wall=w0 + ak.NEWS_RETRY_AFTER_FAIL_S + 1), True)
+        check("失败后 1 分钟（重启过）：不拉", poll("k3", w0 + 60), False)
+        check("失败后过了重试间隔：拉", poll("k3", w0 + ak.NEWS_RETRY_AFTER_FAIL_S + 1), True)
 
         print("\n[节流那条记录不算活动]")
         check("节流记录不进已提醒的标识", ak.NEWS_POLL_MARK.removeprefix("ak_activity:") in ak._recorded_ids(store),
@@ -376,51 +338,34 @@ def _part_d49_poll_throttle():
 
             def set(self, *a, **k):
                 raise OSError("locked")
-        ak._last_news_poll.clear()
-        check("状态文件读写都坏：不抛错、照拉",
-              ak._should_poll_news("k4", get=None, force_news=False, store=_Broken(), wall=w0), True)
+        check("状态文件读写都坏：不抛错、照拉", poll("k4", st=_Broken()), True)
 
-    with _Env(ARK_AK_ACTIVITY_NO_NET="1"):
-        ak._last_news_poll.clear()
-        check("ARK_AK_ACTIVITY_NO_NET=1：一律不拉",
-              ak._should_poll_news("k5", get=None, force_news=True, store=store, wall=w0), False)
-    ak._last_news_poll.clear()
+    with _env(ARK_AK_ACTIVITY_NO_NET="1"):
+        check("ARK_AK_ACTIVITY_NO_NET=1：一律不拉", poll("k5", force=True), False)
 
     print("\n[step：官网拉失败时挪节流时刻；用 get 注入时不写]")
-    from ark_relay.features import ak_activity
-
-    class _Notifier:
-        def send_group(self, title, body):
-            return []
-
-    class _Eng:
-        pass
     sd = tmpdir("b6-ak-eng-")
-    eng = _Eng()
-    eng.cfg = type("C", (), {"state_dir": sd, "automas_dir": None, "maa_dir": None})()
-    eng.state = type("S", (), {"store": StateStore(sd), "dir": sd})()
-    eng.notifier = _Notifier()
-    real_fetch = ak_activity.fetch_official_activities
+    eng = types.SimpleNamespace(
+        cfg=types.SimpleNamespace(state_dir=sd, automas_dir=None, maa_dir=None),
+        state=types.SimpleNamespace(store=StateStore(sd), dir=sd),
+        notifier=types.SimpleNamespace(send_group=lambda title, body: []),
+    )
 
     def boom(**_kw):
         raise OSError("network down")
-    ak_activity.fetch_official_activities = boom
-    try:
-        with _Env(ARK_AK_ACTIVITY_NO_NET=None):
-            ak._last_news_poll.clear()
-            got = ak_activity.step(eng, now=datetime.now(tz=ak.SERVER_TZ), cache_path=sd / "none.json")
-            at = (eng.state.store.get("marks", ak.NEWS_POLL_MARK) or {}).get("at", 0)
-            check("拉失败：本轮照常走完（0 条）", got, [])
-            check("拉失败：节流时刻往前挪到「重试间隔后可再拉」",
-                  abs((time.time() - at) - (ak.NEWS_CHECK_INTERVAL_S - ak.NEWS_RETRY_AFTER_FAIL_S)) < 30, True)
-        sd2 = tmpdir("b6-ak-eng2-")
-        eng.state.store = StateStore(sd2)
-        ak_activity.step(eng, now=datetime.now(tz=ak.SERVER_TZ), cache_path=sd2 / "none.json",
-                         get=lambda url: (_ for _ in ()).throw(OSError("x")))
-        check("用 get 注入（测试/手动）：不写节流记录", eng.state.store.get("marks", ak.NEWS_POLL_MARK), None)
-    finally:
-        ak_activity.fetch_official_activities = real_fetch
+    ak.fetch_official_activities = boom
+    with _env(ARK_AK_ACTIVITY_NO_NET=None):
         ak._last_news_poll.clear()
+        got = ak.step(eng, now=datetime.now(tz=ak.SERVER_TZ), cache_path=sd / "none.json")
+        at = (eng.state.store.get("marks", ak.NEWS_POLL_MARK) or {}).get("at", 0)
+        check("拉失败：本轮照常走完（0 条）", got, [])
+        check("拉失败：节流时刻往前挪到「重试间隔后可再拉」",
+              abs((time.time() - at) - (ak.NEWS_CHECK_INTERVAL_S - ak.NEWS_RETRY_AFTER_FAIL_S)) < 30, True)
+    sd2 = tmpdir("b6-ak-eng2-")
+    eng.state.store = StateStore(sd2)
+    ak.step(eng, now=datetime.now(tz=ak.SERVER_TZ), cache_path=sd2 / "none.json",
+            get=lambda url: (_ for _ in ()).throw(OSError("x")))
+    check("用 get 注入（测试/手动）：不写节流记录", eng.state.store.get("marks", ak.NEWS_POLL_MARK), None)
 
 
 def _part_d49_fetch_retry_and_edges():
@@ -429,23 +374,10 @@ def _part_d49_fetch_retry_and_edges():
     import urllib.error
     import urllib.request
 
+    from _fakes import _Resp2
     from ark_relay.features import ak_activity as ak
 
-    class _Resp:
-        def __init__(self, body):
-            self.body = body
-
-        def read(self):
-            return self.body.encode("utf-8")
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-    real_open = urllib.request.urlopen
-    try:
+    with mock.patch.object(urllib.request, "urlopen", urllib.request.urlopen):
         for label, errs, want_calls, want_ok in (
             ("两次断网后第三次成功", [urllib.error.URLError(OSError("reset")), TimeoutError("t")], 3, True),
             ("503 一直失败：试满 3 次后抛出", [urllib.error.HTTPError("u", 503, "x", {}, None)] * 3, 3, False),
@@ -460,7 +392,7 @@ def _part_d49_fetch_retry_and_edges():
                 calls.append(req.full_url)
                 if queue:
                     raise queue.pop(0)
-                return _Resp("ok")
+                return _Resp2(b"ok")
             urllib.request.urlopen = fake
             try:
                 got = ak._http_text("https://example.invalid/x", sleep=slept.append)
@@ -471,8 +403,6 @@ def _part_d49_fetch_retry_and_edges():
             check(f"{label}：结果", ok, want_ok)
             check(f"{label}：两次之间的等待", slept, list(ak.NEWS_HTTP_BACKOFF_S[:max(0, want_calls - 1)])
                   if (want_ok or want_calls > 1) else [])
-    finally:
-        urllib.request.urlopen = real_open
 
     print("\n[displayTime 各种怪值]")
     now = datetime.now(tz=ak.SERVER_TZ)
@@ -678,9 +608,11 @@ def _part_d50_binding():
 
 # ── host_env ───────────────────────────────────────────────────────
 
-_PORT_CASES = (None, "", "  ", "\t\n\r ", "39999", " 39999 ", "36164\n", "\t 36164 \r\n", "abc", "0",
-               "65535", "65536", "123456", "+80", "1_0", "０８", "08080", " 08080\n", "-1",
-               "36164\n99", "\u300036164\u3000", "36163;rm", "$(id)")
+# ARK_MAS_PORT edge case -> the port both host_env.py and host_env.sh must give
+_PORT_CASES = {None: 36163, "": 36163, "  ": 36163, "\t\n\r ": 36163, "39999": 39999, " 39999 ": 39999,
+               "36164\n": 36164, "\t 36164 \r\n": 36164, "abc": 36163, "0": 36163, "65535": 65535, "65536": 36163,
+               "123456": 36163, "+80": 36163, "1_0": 36163, "０８": 36163, "08080": 8080, " 08080\n": 8080,
+               "-1": 36163, "36164\n99": 36163, "\u300036164\u3000": 36163, "36163;rm": 36163, "$(id)": 36163}
 _HOST_CASES = (None, "", "   ", "\t\n\r ", "127.0.0.9", " 127.0.0.9 ", "\t127.0.0.9\n")
 
 
@@ -691,8 +623,8 @@ def _sh_values(host, port) -> tuple[str, str]:
     if port is not None:
         env["ARK_MAS_PORT"] = port
     lib = MAC / "lib" / "host_env.sh"
-    r = subprocess.run(["bash", "-c", f'set -euo pipefail; . "{lib}"; printf "%s|%s" "$ARK_GAME_HOST" "$ARK_GAME_MAS_PORT"'],
-                       capture_output=True, text=True, env=env, timeout=10)
+    r = _run(["bash", "-c", f'set -euo pipefail; . "{lib}"; printf "%s|%s" "$ARK_GAME_HOST" "$ARK_GAME_MAS_PORT"'],
+             env, timeout=10)
     out = r.stdout.split("|")
     return (out[0], out[1]) if r.returncode == 0 and len(out) == 2 else (f"rc={r.returncode}", r.stderr)
 
@@ -704,28 +636,24 @@ def _part_host_env_values():
     check("两边默认地址一模一样", re.search(r'^ARK_HOST_DEFAULT="([^"]+)"', sh, re.M).group(1), he.DEFAULT_GAME_HOST)
     check("两边默认端口一模一样", int(re.search(r'^ARK_MAS_PORT_DEFAULT="([^"]+)"', sh, re.M).group(1)),
           he.DEFAULT_MAS_PORT)
-    want_port = {None: 36163, "": 36163, "  ": 36163, "\t\n\r ": 36163, "39999": 39999, " 39999 ": 39999,
-                 "36164\n": 36164, "\t 36164 \r\n": 36164, "abc": 36163, "0": 36163, "65535": 65535, "65536": 36163,
-                 "123456": 36163, "+80": 36163, "1_0": 36163, "０８": 36163, "08080": 8080, " 08080\n": 8080,
-                 "-1": 36163, "36164\n99": 36163, "\u300036164\u3000": 36163, "36163;rm": 36163, "$(id)": 36163}
-    for port in _PORT_CASES:
-        with _Env(ARK_MAS_PORT=port):
-            check(f"py 端口 {port!r}", he.mas_port(), want_port[port])
+    for port, want_port in _PORT_CASES.items():
+        with _env(ARK_MAS_PORT=port):
+            check(f"py 端口 {port!r}", he.mas_port(), want_port)
     for host in _HOST_CASES:
         want_host = "127.0.0.9" if host and host.strip() == "127.0.0.9" else he.DEFAULT_GAME_HOST
-        with _Env(ARK_HOST=host):
+        with _env(ARK_HOST=host):
             check(f"py 地址 {host!r}", he.game_host(), want_host)
-    with _Env(ARK_HOST="10.0.0.5", ARK_MAS_PORT="4000"):
+    with _env(ARK_HOST="10.0.0.5", ARK_MAS_PORT="4000"):
         check("mas_base 默认用游戏机地址", he.mas_base(), "http://10.0.0.5:4000")
         check("mas_base 给本机地址", he.mas_base("127.0.0.1"), "http://127.0.0.1:4000")
 
     print("\n[bash 与 Python 100% 逐个对拍（含首尾空格/换行/纯空白，零分歧）]")
     for port in _PORT_CASES:
-        with _Env(ARK_MAS_PORT=port, ARK_HOST=None):
+        with _env(ARK_MAS_PORT=port, ARK_HOST=None):
             py_port = he.mas_port()
         check(f"sh 端口 {port!r} 与 py 100% 一致", _sh_values(None, port), (he.DEFAULT_GAME_HOST, str(py_port)))
     for host in _HOST_CASES:
-        with _Env(ARK_HOST=host, ARK_MAS_PORT=None):
+        with _env(ARK_HOST=host, ARK_MAS_PORT=None):
             py_host = he.game_host()
         check(f"sh 地址 {host!r} 与 py 100% 一致", _sh_values(host, None), (py_host, str(he.DEFAULT_MAS_PORT)))
     check("sh 载入后不改调用方的 ARK_HOST/ARK_MAS_PORT", "export" in re.sub(r"#.*", "", sh), False)
@@ -785,12 +713,12 @@ def _part_host_env_wiring():
     check("……winrun 的那段送模块逻辑还在", "lib/${_m}.py" in (MAC / "winrun.sh").read_text(encoding="utf-8"), True)
 
     print("\n[Python 脚本真的按 host_env 取值]")
-    with _Env(ARK_HOST="10.1.2.3", ARK_MAS_PORT="4567", TECHLOG_PROBE=None):
+    with _env(ARK_HOST="10.1.2.3", ARK_MAS_PORT="4567", TECHLOG_PROBE=None):
         mas = _load("mas_api_b6", MAC / "mas-api.py")
         check("mas-api.py BASE", (mas.HOST, mas.PORT, mas.BASE), ("10.1.2.3", "4567", "http://10.1.2.3:4567"))
         tl = _load("techlog_b6", MAC / "techlog.py")
         check("techlog.py 探活地址", tl.PROBE, "10.1.2.3:22")
-    with _Env(ARK_HOST="", ARK_MAS_PORT="oops", TECHLOG_PROBE=None):
+    with _env(ARK_HOST="", ARK_MAS_PORT="oops", TECHLOG_PROBE=None):
         mas = _load("mas_api_b6b", MAC / "mas-api.py")
         check("mas-api.py：空地址、坏端口回落默认", mas.BASE, f"http://{he.DEFAULT_GAME_HOST}:{he.DEFAULT_MAS_PORT}")
     pub = _load("publish_cos_b6", MAC / "publish-cos.py")
@@ -811,12 +739,11 @@ def _part_host_env_wiring():
         if host is not None:
             env["ARK_HOST"] = host
         log.write_text("", encoding="utf-8")
-        r = subprocess.run(["bash", str(MAC / "adbdo.sh"), "focus"], capture_output=True, text=True,
-                           env=env, timeout=30)
+        r = _run(["bash", str(MAC / "adbdo.sh"), "focus"], env)
         check(f"adbdo.sh（ARK_HOST={host!r}）连 {want}", (r.returncode, f"Administrator@{want}" in log.read_text()),
               (0, True))
         log.write_text("", encoding="utf-8")
-        r = subprocess.run(["bash", str(MAC / "stream-ins.sh")], capture_output=True, text=True, env=env, timeout=30)
+        r = _run(["bash", str(MAC / "stream-ins.sh")], env)
         check(f"stream-ins.sh（ARK_HOST={host!r}）串流到 {want}",
               (r.returncode, f"moonlight stream {want} Desktop" in log.read_text()), (0, True))
 
@@ -829,16 +756,11 @@ def _part_host_env_wiring():
     env = {k: v for k, v in base_env.items() if k not in ("ARK_HOST", "ARK_GAME_HOST", "ARK_MAS_PORT", "TECHLOG_PROBE")}
     for script, args in (("adbdo.sh", ["focus"]), ("estop.sh", ["--list"]), ("stream-ins.sh", [])):
         log.write_text("", encoding="utf-8")
-        r = subprocess.run(["bash", str(alone / script), *args], capture_output=True, text=True, env=env, timeout=30)
+        r = _run(["bash", str(alone / script), *args], env)
         check(f"无 lib/ 的 {script} 退出码 1、说清缺 host_env.sh、没连任何地址",
               (r.returncode, "host_env.sh" in r.stderr and "唯一出处" in r.stderr, log.read_text()), (1, True, ""))
     est = (MAC / "estop.sh").read_text(encoding="utf-8")
     check("estop.sh 的 AUTO-MAS 端口只认 host_env", 'API="http://${HOST}:${ARK_GAME_MAS_PORT}"' in est, True)
-    for py_name in ("mas-api.py", "techlog.py", "publish-cos.py"):
-        r = subprocess.run([sys.executable, "-B", str(alone / py_name), "--help"],
-                           capture_output=True, text=True, env=env, timeout=15)
-        check(f"无 lib/ 的 {py_name} --help 退出码 1、说清缺 host_env.py",
-              (r.returncode, "lib/host_env.py" in r.stderr and "唯一出处" in r.stderr), (1, True))
     # 独立进程（彻底隔离 sys.path，不含仓库 lib/）导入：同样报错，不给出任何地址
     probe_code = (
         "import importlib.util, sys; p = sys.argv[1]; "
@@ -847,19 +769,18 @@ def _part_host_env_wiring():
         "print(getattr(m, 'BASE', getattr(m, 'PROBE', getattr(m, 'DEFAULT_GAME_HOST', ''))))"
     )
     for py_name in ("mas-api.py", "techlog.py", "publish-cos.py"):
-        r = subprocess.run([sys.executable, "-B", "-I", "-c", probe_code, str(alone / py_name)],
-                           capture_output=True, text=True, env=env, timeout=15)
+        r = _run([sys.executable, "-B", str(alone / py_name), "--help"], env, timeout=15)
+        check(f"无 lib/ 的 {py_name} --help 退出码 1、说清缺 host_env.py",
+              (r.returncode, "lib/host_env.py" in r.stderr and "唯一出处" in r.stderr), (1, True))
+        r = _run([sys.executable, "-B", "-I", "-c", probe_code, str(alone / py_name)], env, timeout=15)
         check(f"无 lib/ 独立导入 {py_name}：退出码 1、不打印任何地址",
               (r.returncode, r.stdout.strip(), "lib/host_env.py" in r.stderr), (1, "", True))
     pc_env = {**env, "ARK_CLOCK_OVERRIDE": "2026-11-28T08:40:00+08:00"}
     for py_name, args in (("mas-api.py", ["paths"]), ("techlog.py", ["red"])):
-        r = subprocess.run([sys.executable, "-B", "-I", str(alone / py_name), *args],
-                           capture_output=True, text=True, env=pc_env, timeout=15)
+        r = _run([sys.executable, "-B", "-I", str(alone / py_name), *args], pc_env, timeout=15)
         check(f"无 lib/ 的 {py_name} 在 08:40 照样先停在缺 host_env.py（什么都不发）",
               (r.returncode, "lib/host_env.py" in r.stderr), (1, True))
-    for py_name, args in (("mas-api.py", ["paths"]), ("techlog.py", ["red"])):
-        r = subprocess.run([sys.executable, "-B", "-I", str(MAC / py_name), *args],
-                           capture_output=True, text=True, env=pc_env, timeout=15)
+        r = _run([sys.executable, "-B", "-I", str(MAC / py_name), *args], pc_env, timeout=15)
         check(f"仓库里的 {py_name} 在 08:40 被断电硬锁拦截 (RC=78)", r.returncode, 78)
 
 

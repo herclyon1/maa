@@ -25,16 +25,21 @@ import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
-HERE = Path(__file__).resolve().parent
-RELAY = HERE.parent
-REPO = RELAY.parent
-if str(HERE) not in sys.path:
-    sys.path.insert(0, str(HERE))
+from _parts import check, run_parts, stagegate_fx, tmpdir
+
+RELAY = Path(__file__).resolve().parent.parent
 if str(RELAY) not in sys.path:
     sys.path.insert(0, str(RELAY))
 
-from _parts import check, run_parts, stagegate_fx, tmpdir  # noqa: E402
+
+def _raises(exc_type, fn, *args, **kwargs) -> bool:
+    try:
+        fn(*args, **kwargs)
+    except exc_type:
+        return True
+    return False
 
 
 # ==============================================================================
@@ -81,34 +86,14 @@ data:
           mastercfg.check_maaend_preupdate(mas_dir), [])
 
     print("[F1.3 #190: v5.9 nested runtime-snapshot task.scripts & event-loop timeout cap]")
-    snap_v59_running = {
-        "tasks": [{
-            "status": "running",
-            "task": {
-                "scripts": {
-                    "order": ["s-end"],
-                    "data": {"s-end": {"info": {"name": "MaaEnd", "status": "运行"}}},
-                }
-            },
-        }]
-    }
-    snap_v59_done = {
-        "tasks": [{
-            "status": "success",
-            "task": {
-                "scripts": {
-                    "order": ["s-end"],
-                    "data": {"s-end": {"info": {"name": "MaaEnd", "status": "完成"}}},
-                }
-            },
-        }]
-    }
-    check("v5.9 nested running MaaEnd detected as busy (prevents false missed-run/shutdown)",
-          (eng_mod._judge_snapshot(snap_v59_running), eng_mod._script_unfinished(snap_v59_running, "MaaEnd")),
-          (True, True))
-    check("v5.9 nested completed MaaEnd detected as idle (0 false busy)",
-          (eng_mod._judge_snapshot(snap_v59_done), eng_mod._script_unfinished(snap_v59_done, "MaaEnd")),
-          (False, False))
+    for label, status, zh, want in (
+        ("v5.9 nested running MaaEnd detected as busy (prevents false missed-run/shutdown)", "running", "运行",
+         (True, True)),
+        ("v5.9 nested completed MaaEnd detected as idle (0 false busy)", "success", "完成", (False, False)),
+    ):
+        snap = {"tasks": [{"status": status, "task": {"scripts": {
+            "order": ["s-end"], "data": {"s-end": {"info": {"name": "MaaEnd", "status": zh}}}}}}]}
+        check(label, (eng_mod._judge_snapshot(snap), eng_mod._script_unfinished(snap, "MaaEnd")), want)
     check("timeout cap bounds permanent deadlock (10s block < cap <= 300s)",
           10.0 < eng_mod._SNAP_TIMEOUT_CAP_S <= 300.0, True)
 
@@ -152,14 +137,9 @@ def _part_f2_external_api_cdn_risk():
     check("FALSE ALARM cured: space risk control recovers via opus/feed/space",
           got[0] if got else None, "https://www.bilibili.com/opus/9001")
 
-    both_blocked = False
-    try:
-        hub._bili_poster("3.8", now, get=space_blocked, sleep=lambda _s: None,
-                         opus_get=lambda u, c: {"code": 0, "data": {"items": []}})
-    except wuwa.BiliFeedProblem:
-        both_blocked = True
     check("REAL FAULT detected: double risk-control raises BiliFeedProblem (not silent None)",
-          both_blocked, True)
+          _raises(wuwa.BiliFeedProblem, hub._bili_poster, "3.8", now, get=space_blocked, sleep=lambda _s: None,
+                  opus_get=lambda u, c: {"code": 0, "data": {"items": []}}), True)
 
     print("[F2.2 #196: CDN single-edge TCP RST rotates away from bad IP]")
     from ark_relay.core import notify as netretry
@@ -167,27 +147,19 @@ def _part_f2_external_api_cdn_risk():
           callable(netretry.open_pinned) and callable(netretry.response_peer_ip)
           and callable(netretry.next_cdn_ip), True)
     seen_ips: list[str] = []
-    orig_try = maintenance._try
-    orig_next = netretry.next_cdn_ip
-    orig_pause = maintenance.GET_PAUSE
-    try:
-        maintenance.GET_PAUSE = 0.0
-        netretry.next_cdn_ip = lambda url, tried, peer, pin, **kw: "2.2.2.2" if "2.2.2.2" not in tried else ""
+    maintenance.GET_PAUSE = 0.0
+    netretry.next_cdn_ip = lambda url, tried, peer, pin, **kw: "2.2.2.2" if "2.2.2.2" not in tried else ""
 
-        def fake_try(req, limit, *, pin_ip="", peer_box=None):
-            seen_ips.append(pin_ip)
-            if not pin_ip:
-                if peer_box is not None:
-                    peer_box[0] = "1.1.1.1"
-                raise ConnectionResetError(10054, "CDN edge RST")
-            return '{"ok": true}'
+    def fake_try(req, limit, *, pin_ip="", peer_box=None):
+        seen_ips.append(pin_ip)
+        if not pin_ip:
+            if peer_box is not None:
+                peer_box[0] = "1.1.1.1"
+            raise ConnectionResetError(10054, "CDN edge RST")
+        return '{"ok": true}'
 
-        maintenance._try = fake_try
-        page = maintenance._get("https://cdn.example.invalid/notice.json", timeout=5)
-    finally:
-        maintenance._try = orig_try
-        netretry.next_cdn_ip = orig_next
-        maintenance.GET_PAUSE = orig_pause
+    maintenance._try = fake_try
+    page = maintenance._get("https://cdn.example.invalid/notice.json", timeout=5)
     check("FALSE ALARM cured: single-edge TCP RST rotates to alternate IP and succeeds",
           (page, seen_ips), ('{"ok": true}', ["", "2.2.2.2"]))
 
@@ -199,13 +171,9 @@ def _part_f2_external_api_cdn_risk():
            needtable._is_released(released_normal, "2026-11-25")),
           (False, True))
 
-    kuro_raised = False
-    try:
-        wuwa.kuro_checked({"code": 500, "msg": "server error", "data": None}, "资讯")
-    except wuwa.KuroAnswerProblem:
-        kuro_raised = True
     check("REAL FAULT detected: Kuro code=500 raises KuroAnswerProblem (never empty list)",
-          kuro_raised, True)
+          _raises(wuwa.KuroAnswerProblem, wuwa.kuro_checked,
+                  {"code": 500, "msg": "server error", "data": None}, "资讯"), True)
 
 
 # ==============================================================================
@@ -228,19 +196,19 @@ def _part_f3_desktop_ocr_launcher():
           abs(ry - 860.0) > 40.0, True)
 
     print("[F3.2 #198: winproc PID-vanished NoSuchProcess race vs genuine AccessDenied]")
-    from unittest import mock as _mock
     import psutil as _psutil
     from ark_relay.core import winproc as _wp
 
     fake_gone = _wp.ProcInfo(pid=5224, name="Endfield.exe", exe="", cmdline=(), create_time=1.0)
-    with _mock.patch.object(_wp, "find_by_name", return_value=(_wp.ProcState.ALIVE, [fake_gone])), \
-         _mock.patch.object(_psutil, "Process", side_effect=_psutil.NoSuchProcess(5224)):
-        ok_gone, why_gone = _wp.terminate_by_name(("Endfield.exe",))
+
+    def _terminate(exc):
+        with mock.patch.object(_wp, "find_by_name", return_value=(_wp.ProcState.ALIVE, [fake_gone])), \
+             mock.patch.object(_psutil, "Process", side_effect=exc):
+            return _wp.terminate_by_name(("Endfield.exe",))
+
     check("FALSE ALARM cured: PID-already-gone (NoSuchProcess) treated as benign",
-          (ok_gone, why_gone), (True, ""))
-    with _mock.patch.object(_wp, "find_by_name", return_value=(_wp.ProcState.ALIVE, [fake_gone])), \
-         _mock.patch.object(_psutil, "Process", side_effect=_psutil.AccessDenied(5224)):
-        ok_denied, why_denied = _wp.terminate_by_name(("Endfield.exe",))
+          _terminate(_psutil.NoSuchProcess(5224)), (True, ""))
+    ok_denied, why_denied = _terminate(_psutil.AccessDenied(5224))
     check("REAL FAULT detected: AccessDenied NOT swallowed",
           (ok_denied, "拒绝访问" in why_denied), (False, True))
 
@@ -346,15 +314,11 @@ def _part_f4_script_logs_overlay_weekly():
     new_f.write_text("2026-11-20 00:00:01,000 INFO MainThread rotated\n", encoding="utf-8")
     ts_old = datetime(2026, 11, 19, 23, 59, 10, tzinfo=SERVER_TZ).timestamp()
     os.utime(old_f, (ts_old, ts_old))
-    orig_log = weeklyboss._okww_log
     weeklyboss._okww_log = lambda: new_f
-    try:
-        qm = echofarm.quiet_minutes(
-            now=datetime(2026, 11, 20, 0, 0, 2, tzinfo=SERVER_TZ),
-            since=datetime(2026, 11, 19, 22, 57, 0, tzinfo=SERVER_TZ),
-        )
-    finally:
-        weeklyboss._okww_log = orig_log
+    qm = echofarm.quiet_minutes(
+        now=datetime(2026, 11, 20, 0, 0, 2, tzinfo=SERVER_TZ),
+        since=datetime(2026, 11, 19, 22, 57, 0, tzinfo=SERVER_TZ),
+    )
     check("FALSE ALARM cured (#185): midnight rotation reports < 2 min quiet instead of 63 min",
           qm is not None and qm < 2.0, True)
 
@@ -388,43 +352,39 @@ def _part_f5_state_locks_shutdown():
     statestore._LAST_GOOD.pop(str(db_file), None)
     statestore._UNREAD.pop(str(db_file), None)
     orig_open = statestore._open_conn
-    orig_waits = statestore.LOCK_WAITS
-    statestore._open_conn = lambda p, *a, **kw: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")) if Path(p) == db_file else orig_open(p, *a, **kw)
-    statestore.LOCK_WAITS = (0.0,)
-    try:
+
+    def locked_open(p, *a, **kw):
+        if Path(p) == db_file:
+            raise sqlite3.OperationalError("database is locked")
+        return orig_open(p, *a, **kw)
+
+    with mock.patch.object(statestore, "_open_conn", locked_open), mock.patch.object(statestore, "LOCK_WAITS", (0.0,)):
         cfg = config.Config()
         cfg.state_dir = sd
         e = eng_mod.Engine(cfg, source=SimpleNamespace(fetch=lambda s: []), state=ledger.State(sd),
                            notifier=SimpleNamespace(send=lambda *a, **k: []))
-        refused = False
-        try:
-            e._persist_pending()
-        except PermissionError:
-            refused = True
         check("boot read-lock refuses empty overwrite and keeps disk state intact",
-              (refused, db_file.read_bytes() == before_bytes), (True, True))
-    finally:
-        statestore._open_conn = orig_open
-        statestore.LOCK_WAITS = orig_waits
-        statestore._LAST_GOOD.pop(str(db_file), None)
-        statestore._UNREAD.pop(str(db_file), None)
+              (_raises(PermissionError, e._persist_pending), db_file.read_bytes() == before_bytes), (True, True))
+    statestore._LAST_GOOD.pop(str(db_file), None)
+    statestore._UNREAD.pop(str(db_file), None)
     check("after unlock, state.db still holds the seeded pending alarm",
           len((statestore.StateStore(sd).get("queues", "pending") or {}).get("pending", [])), 1)
 
     print("[F5.2 #173: planned farm poweroff vs unexpected shutdown]")
     pdir = tmpdir("f5-173-")
     t_ask = datetime(2026, 11, 14, 8, 20, 10, tzinfo=SERVER_TZ)
-    (pdir / procwatch.FARM_POWEROFF_MARK).write_text(
-        json.dumps({"by": "spa_run.py", "at": (t_ask - timedelta(seconds=10)).timestamp(), "outcome": "done"}),
-        encoding="utf-8",
-    )
+
+    def mark(outcome):
+        (pdir / procwatch.FARM_POWEROFF_MARK).write_text(
+            json.dumps({"by": "spa_run.py", "at": (t_ask - timedelta(seconds=10)).timestamp(), "outcome": outcome}),
+            encoding="utf-8",
+        )
+
+    mark("done")
     asked = {"process": r"C:\Windows\System32\shutdown.exe", "at": t_ask}
     check("FALSE ALARM cured (#173): planned spa_run.py poweroff recognized",
           procwatch.farm_poweroff_planned(asked, base=pdir) is not None, True)
-    (pdir / procwatch.FARM_POWEROFF_MARK).write_text(
-        json.dumps({"by": "spa_run.py", "at": (t_ask - timedelta(seconds=10)).timestamp(), "outcome": "failed"}),
-        encoding="utf-8",
-    )
+    mark("failed")
     check("REAL FAULT detected (#173): failed-outcome marker NOT excused",
           procwatch.farm_poweroff_planned(asked, base=pdir), None)
 
@@ -437,24 +397,17 @@ def _part_f5_state_locks_shutdown():
         finished=datetime(2026, 11, 16, 9, 5, tzinfo=SERVER_TZ),
         ok=True, raw={"annihilation": True, "annihilation_no_entry": True},
     )
-    orig_sk = handle._read_skland_annihilation
-    try:
-        handle._read_skland_annihilation = lambda _e: {
-            "current": 1800, "total": 1800,
-            "store_ts": int(datetime(2026, 11, 16, 9, 3, tzinfo=SERVER_TZ).timestamp()),
-            "read_at": "09:05",
-        }
-        check("FALSE ALARM cured (#178): Monday skip backed by Skland 1800/1800",
-              handle._annihilation_checked_full(eng178, rec_skip) is not None, True)
-        handle._read_skland_annihilation = lambda _e: {
-            "current": 1200, "total": 1800,
-            "store_ts": int(datetime(2026, 11, 16, 9, 3, tzinfo=SERVER_TZ).timestamp()),
-            "read_at": "09:05",
-        }
-        check("REAL FAULT detected (#178): Monday skip with Skland 1200/1800 stays unbacked",
-              handle._annihilation_checked_full(eng178, rec_skip), None)
-    finally:
-        handle._read_skland_annihilation = orig_sk
+    store_ts = int(datetime(2026, 11, 16, 9, 3, tzinfo=SERVER_TZ).timestamp())
+
+    def skland(current):
+        return lambda _e: {"current": current, "total": 1800, "store_ts": store_ts, "read_at": "09:05"}
+
+    handle._read_skland_annihilation = skland(1800)
+    check("FALSE ALARM cured (#178): Monday skip backed by Skland 1800/1800",
+          handle._annihilation_checked_full(eng178, rec_skip) is not None, True)
+    handle._read_skland_annihilation = skland(1200)
+    check("REAL FAULT detected (#178): Monday skip with Skland 1200/1800 stays unbacked",
+          handle._annihilation_checked_full(eng178, rec_skip), None)
 
     print("[F5.4 #179: live stagegate after boot set_stage vs unreachable stage]")
     fx = stagegate_fx()
@@ -516,16 +469,9 @@ def _part_f6_alert_routing_and_zero_weakening():
             pushed.append((title, body, alert, daily))
             return []
 
-    sd = tmpdir("f6-ew-")
-    h = errwatch.install(CapNotifier(), state_dir=sd)
-    lg = logging.getLogger("ark.test_replay_history_6families")
-    try:
-        lg.warning("模拟真实中继未处理异常：状态文件损坏")
-        errwatch.drain(timeout=3.0)
-    finally:
-        if lg.parent is not None:
-            lg.parent.removeHandler(h)
-        h.close()
+    errwatch.install(CapNotifier(), state_dir=tmpdir("f6-ew-"))
+    logging.getLogger("ark.test_replay_history_6families").warning("模拟真实中继未处理异常：状态文件损坏")
+    errwatch.drain(timeout=3.0)
     check("unhandled WARNING reaches group push with alert=True",
           any(a and "状态文件损坏" in b for _t, b, a, _d in pushed), True)
 

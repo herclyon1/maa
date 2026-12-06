@@ -15,6 +15,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _parts import check, fails, require, run_parts, tmpdir
+from _fakes import FakeCos
 
 _SHARED = (check, fails, require, tmpdir)
 RELAY = Path(__file__).resolve().parents[1]
@@ -1502,6 +1503,7 @@ def _part_stop_push_errwatch_budget():
     import logging
     import threading
     import time
+    import types
     from datetime import datetime, timedelta
     sys.path.insert(0, str(RELAY))
 
@@ -1519,18 +1521,12 @@ def _part_stop_push_errwatch_budget():
     from ark_relay.features import phone
     from ark_relay.features import shutdown
     STOP_PUSH_LOG = "ark.app.stop_push"   # app_main's logger for the watchdog's stop push
-
-    class Eng:
-        def __init__(self, state_dir):
-            self.state = State(state_dir)
-
     STATE = app_main._relay_env()      # what stop_push and its Config() use
-    record = getattr(shutdown, "_record_poweroff", lambda eng, at: None)
-    recorded = getattr(shutdown, "relay_poweroff_recorded", lambda sd, now=None: False)
+    record, recorded = shutdown._record_poweroff, shutdown.relay_poweroff_recorded
     now = datetime.now(tz=SERVER_TZ)
 
     print("[1. the relay's own power-off, seen from stop-push's process]")
-    eng = Eng(STATE)
+    eng = types.SimpleNamespace(state=State(STATE))
     record(eng, now - timedelta(minutes=1))
     check("recorded a minute ago: the relay's own power-off", recorded(STATE, now), True)
     check(f"recorded {shutdown.ISSUED_STUCK_MIN} min ago: stale, not ours any more",
@@ -1562,6 +1558,19 @@ def _part_stop_push_errwatch_budget():
     logging.getLogger(STOP_PUSH_LOG).warning("a WARNING the group does not acknowledge")
     phone.state_cos = lambda cfg: object()
     phone.send_state = lambda box, cfg, why, log: release.wait(120) or (False, "")   # the send hangs
+    started = []
+
+    def fresh_start():
+        """A fresh interpreter importing what stop_push imports (this process has them already), timed
+        on this thread while stop_push below waits out the send and the drain."""
+        t1 = time.monotonic()
+        subprocess.run([sys.executable, "-c", "import app_main, ark_relay.__main__, ark_relay.core.notify, "
+                        "ark_relay.core.statestore, ark_relay.features.errwatch, ark_relay.features.phone, "
+                        "ark_relay.features.shutdown"], cwd=RELAY, check=True, capture_output=True)
+        started.append(time.monotonic() - t1)
+
+    starter = threading.Thread(target=fresh_start)
+    starter.start()
     WAIT = 0.5
     t0 = time.monotonic()
     code = app_main.stop_push(wait_s=WAIT)
@@ -1569,12 +1578,8 @@ def _part_stop_push_errwatch_budget():
     around = took - WAIT
     check("the send ran out its time: exit code 1", code, 1)
     check(f"the drain is in it ({around:.2f} s around the send, drain default 3 s)", around >= 2.5, True)
-    t1 = time.monotonic()
-    # A fresh interpreter importing what stop_push imports (this process has them loaded already).
-    subprocess.run([sys.executable, "-c", "import app_main, ark_relay.__main__, ark_relay.core.notify, "
-                    "ark_relay.core.statestore, ark_relay.features.errwatch, ark_relay.features.phone, "
-                    "ark_relay.features.shutdown"], cwd=RELAY, check=True, capture_output=True)
-    start = time.monotonic() - t1
+    starter.join()
+    start = started[0]
     total = app_main.STOP_PUSH_WAIT_S + around + start
     check(f"{app_main.STOP_PUSH_WAIT_S} s send + {around:.2f} s drain and the rest + {start:.2f} s start"
           f" = {total:.1f} s < the watchdog's {PUSH_TIMEOUT_S} s", total < PUSH_TIMEOUT_S, True)
@@ -1886,8 +1891,7 @@ def _part_switch():
     check("exit 7 shows what is left (uninstall-left.txt) and does not abort",
           ("UninstallLeft()" in seven, "RaiseException" in seven), (True, False))
     check("the left list is read from the file switch.py writes",
-          "uninstall-left.txt" in iss and switch.UNINSTALL_LEFT.name == "uninstall-left.txt"
-          if hasattr(switch, "UNINSTALL_LEFT") else False, True)
+          "uninstall-left.txt" in iss and switch.UNINSTALL_LEFT.name == "uninstall-left.txt", True)
     other = next((b for b in branches if b.startswith("<> 0 then")), "")
     check("any other code starts the relay again before aborting",
           0 <= other.find("RunSwitch('start')") < other.find("RaiseException"), True)
@@ -1897,7 +1901,6 @@ def _part_manifest_covers_tree():
     """Every relay .py is in manifest.json, every entry exists, and make-manifest.py picks up a new file."""
     import json
     import shutil
-    sys.path.insert(0, str(RELAY))
 
     original = (RELAY / "manifest.json").read_bytes()
     man = json.loads(original.decode("utf-8"))
@@ -1958,13 +1961,6 @@ def _part_selfupdate_pyc_locked():
     on_cos = {su.COS_LATEST: json.dumps({"version": ver}).encode(), f"{ver}/{su.MANIFEST}": json.dumps(manifest).encode(),
               f"{ver}/{su.COS_BUNDLE}": buf.getvalue()}
 
-    class _FakeCos:
-        prefix = "relay"
-        host = "cos.local"
-
-        def authorization(self, _m, _k):
-            return "auth"
-
     real_unlink = Path.unlink
 
     def unlink_locked(self, missing_ok=False):
@@ -1972,7 +1968,7 @@ def _part_selfupdate_pyc_locked():
             raise PermissionError(32, "being used by another process")
         return real_unlink(self, missing_ok=missing_ok)
 
-    with mock.patch.multiple(su, _cos=lambda: _FakeCos(), _cos_get=lambda _cos, key, timeout=20: on_cos.get(key)):
+    with mock.patch.multiple(su, _cos=lambda: FakeCos({}), _cos_get=lambda _cos, key, timeout=20: on_cos.get(key)):
         print("[就地模式：某个 .pyc 被占用抛 PermissionError，不影响版本落盘、清失败记录与通知]")
         root = tmpdir()
         (root / "state").mkdir()

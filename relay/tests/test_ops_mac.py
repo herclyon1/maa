@@ -2,33 +2,26 @@
 from __future__ import annotations
 
 # ruff: noqa: PLC0415
-import os as _os
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _parts import check, fails, require, run_parts, stage_mac_script, tmpdir
-
-# Prefer the active latest Python (4x faster startup than macOS /usr/bin/python3 stub) for bash sub-scripts.
-_PY_BIN = Path(sys.executable).parent
-if (_PY_BIN / "python3").exists():
-    _os.environ["PATH"] = f"{_PY_BIN}:{_os.environ.get('PATH', '')}"
-
-_SHARED = (check, fails, require, tmpdir)
+from _parts import check, run_parts, stage_mac_script, tmpdir
 
 
 def _part_disk_tidy():  # noqa: C901
+    import contextlib
     import importlib.util
+    import io
     import json
     import os
     import re
     import shutil
     import subprocess
     import time
+    import types
+    from unittest import mock
 
     ROOT = Path(__file__).resolve().parents[2]
-    sys.path.insert(0, str(ROOT / "relay" / "tests"))
-
     TOOL = ROOT / "scripts" / "mac" / "disk-tidy.py"
     spec = importlib.util.spec_from_file_location("disk_tidy", TOOL)
     dt = importlib.util.module_from_spec(spec)
@@ -51,6 +44,7 @@ def _part_disk_tidy():  # noqa: C901
                    GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_0="core.logAllRefUpdates", GIT_CONFIG_VALUE_0="false",
                    GIT_CONFIG_KEY_1="gc.auto", GIT_CONFIG_VALUE_1="0")
     SHIFT = 48 * 3600
+    STUB_NAMES = ("uv", "brew", "go", "swiftly", "xcrun")
     U = {k: f"{n}0000000-0000-4000-8000-00000000000{n}" for n, k in enumerate(
         ["dead", "live", "pred", "fresh", "reused", "journal", "transcript", "cwd"], start=1)}
 
@@ -273,42 +267,23 @@ def _part_disk_tidy():  # noqa: C901
         write(proj / U["live"] / "tasks/a1.output", "o")                   # outside scratchpad/
         age(proj / U["live"] / "tasks", 72)
 
+        # Only found on PATH (disk-tidy looks tools up with shutil.which); tool() answers every call to them.
         STUBS.mkdir()
-        for tool in ("uv", "brew", "go", "swiftly", "xcrun"):
-            write(STUBS / tool, f"""#!/bin/sh
-echo "{tool} $*" >> "{CALLS}"
-if [ "{tool}" = swiftly ] && [ "$1" = uninstall ]; then
-  rm -rf "$HOME/Library/Developer/Toolchains/swift-$2-RELEASE.xctoolchain"
-fi
-if [ "{tool}" = xcrun ] && [ "$3" = "-j" ]; then
-  echo '{{"devices": {{"rt": [{{"name": "old", "udid": "U1"}}]}}}}'
-fi
-""")
+        for tool in STUB_NAMES:
+            write(STUBS / tool, "#!/bin/sh\n")
             os.chmod(STUBS / tool, 0o755)
         write(OPEN, f"{WT / 'wt-cwd' / 'sub'}\n{proj / U['live'] / 'scratchpad/sp-open/deep/f.txt'}\n"
                     f"{CLONES / 'code_sign_clone.Open1/Google Chrome.app.bundle/Contents/MacOS/Google Chrome'}\n")
         write(PROCS, "launchd\nzsh\n")
 
 
-    def tool(*args, free=10 ** 15, cli=False):
+    def tool(*args, free=10 ** 15):
         env_patch = dict(HOME=str(HOME), PATH=f"{STUBS}:{os.environ['PATH']}",
                          DISK_TIDY_TMP_ROOT=str(TMP_ROOT), DISK_TIDY_TMPDIR=str(TDIR),
                          DISK_TIDY_BREW_PREFIX=str(BREW), DISK_TIDY_OPEN_PATHS=str(OPEN),
                          DISK_TIDY_PROCS=str(PROCS), DISK_TIDY_FREE_BYTES=str(free),
                          DISK_TIDY_NOW=str(NOW), GIT_CONFIG_NOSYSTEM="1")
-        if cli:
-            env = dict(GIT_ENV, **env_patch)
-            r = subprocess.run([sys.executable, str(TOOL), *args], env=env, capture_output=True, text=True,
-                               timeout=300)
-            if r.returncode not in (0, 1):
-                print(r.stdout, r.stderr)
-            return r
-        import contextlib
-        import io
-        import types
-        saved_env = {k: os.environ.get(k) for k in env_patch}
         saved_run = dt.run
-        stub_names = {"uv", "brew", "go", "swiftly", "xcrun"}
 
         def fast_run(cmd_args, cwd=None, timeout=dt.GIT_TIMEOUT_S, env=None):
             if cmd_args:
@@ -331,7 +306,7 @@ fi
                         return subprocess.CompletedProcess(cmd_args, 1, "", "")
                     kb = max(1, (blocks + 1) // 2) if blocks else 0
                     return subprocess.CompletedProcess(cmd_args, 0, f"{kb}\t{cmd_args[2]}\n", "")
-                if base_cmd in stub_names:
+                if base_cmd in STUB_NAMES:
                     with open(CALLS, "a", encoding="utf-8") as fh:
                         fh.write(" ".join([base_cmd, *[str(x) for x in cmd_args[1:]]]) + "\n")
                     out_s = ""
@@ -343,21 +318,13 @@ fi
                     return subprocess.CompletedProcess(cmd_args, 0, out_s, "")
             return saved_run(cmd_args, cwd=cwd, timeout=timeout, env=env)
 
-        os.environ.update(env_patch)
-        dt.run = fast_run
         out_buf, err_buf = io.StringIO(), io.StringIO()
         try:
-            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            with mock.patch.dict(os.environ, env_patch), mock.patch.object(dt, "run", fast_run), \
+                    contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
                 rc = dt.main(list(args))
         except SystemExit as exc:
             rc = exc.code if isinstance(exc.code, int) else 1
-        finally:
-            dt.run = saved_run
-            for k, v in saved_env.items():
-                if v is None:
-                    os.environ.pop(k, None)
-                else:
-                    os.environ[k] = v
         return types.SimpleNamespace(returncode=rc, stdout=out_buf.getvalue(), stderr=err_buf.getvalue())
 
 
@@ -640,16 +607,12 @@ fi
     got = {i.path: i.keep for i in rule_tf(env, ctx)}.get(str(tf), "-")
     check("gradle transforms changed 1 h ago are kept", "changed" in (got or ""), True)
 
-    print("\n" + ("FAILED: " + ", ".join(fails) if fails else "all checks passed"))
-    sys.exit(1 if fails else 0)
-
 
 def _part_order_now_confirmed():
     """scripts/mac/order-now.sh refuses a changing order without "confirmed": true."""
     import json
     import os
     import subprocess
-    import tempfile
 
     ROOT = Path(__file__).resolve().parents[2]
     SCRIPT = stage_mac_script(ROOT, "order-now.sh")
@@ -657,47 +620,43 @@ def _part_order_now_confirmed():
     from ark_relay.features.commands import MUTATING
 
 
-    py_dir = str(Path(sys.executable).parent)
+    # A home with the push config and a curl that only notes it was called.
+    home = tmpdir()
+    (home / ".config" / "ark").mkdir(parents=True)
+    (home / ".config" / "ark" / "push.env").write_text("ARK_PHONE_TOPIC=test-topic-not-real\nARK_PHONE_PIN=0000\n",
+                                                      encoding="utf-8")
+    curl = home / "bin" / "curl"
+    curl.parent.mkdir()
+    curl.write_text(f"#!/bin/sh\ntouch '{home}/curl-called'\nprintf 200\n", encoding="utf-8")
+    curl.chmod(0o755)
+    env = {**os.environ, "HOME": str(home), "PATH": f"{home}/bin:{Path(sys.executable).parent}:{os.environ['PATH']}"}
 
-    def run(body: dict, home: str) -> tuple[int, str, bool]:
+    def run(body: dict) -> tuple[int, str, bool]:
         """(exit code, output, whether the fake curl was called)."""
-        sent = Path(home) / "curl-called"
+        sent = home / "curl-called"
         sent.unlink(missing_ok=True)
-        env = {**os.environ, "HOME": home, "PATH": f"{home}/bin:{py_dir}:{os.environ['PATH']}"}
         r = subprocess.run(["bash", str(SCRIPT), json.dumps(body, ensure_ascii=False)],
                            capture_output=True, env=env, timeout=30)
         return r.returncode, (r.stderr + r.stdout).decode("utf-8", "replace"), sent.exists()
 
 
-    def fake_home(home: str) -> None:
-        cfg = Path(home) / ".config" / "ark"
-        cfg.mkdir(parents=True)
-        (cfg / "push.env").write_text("ARK_PHONE_TOPIC=test-topic-not-real\nARK_PHONE_PIN=0000\n", encoding="utf-8")
-        curl = Path(home) / "bin" / "curl"
-        curl.parent.mkdir()
-        curl.write_text(f"#!/bin/sh\ntouch '{home}/curl-called'\nprintf 200\n", encoding="utf-8")
-        curl.chmod(0o755)
+    print("[a changing order without confirmed: stopped here, not sent]")
+    code, out, sent = run({"action": "set_master", "game": "鸣潮", "path": "x", "value": 2})
+    check("exit code non-zero", code != 0, True)
+    check("says confirmed is needed", '"confirmed": true' in out, True)
+    check("not sent", sent, False)
 
+    code, out, sent = run({"action": "set_stage", "value": "1-7", "confirmed": False})
+    check("confirmed false is stopped too", (code != 0, sent), (True, False))
 
-    with tempfile.TemporaryDirectory() as home:
-        fake_home(home)
-        print("[a changing order without confirmed: stopped here, not sent]")
-        code, out, sent = run({"action": "set_master", "game": "鸣潮", "path": "x", "value": 2}, home)
-        check("exit code non-zero", code != 0, True)
-        check("says confirmed is needed", '"confirmed": true' in out, True)
-        check("not sent", sent, False)
+    print("\n[confirmed, or not a changing order: sent as before]")
+    code, out, sent = run({"action": "set_master", "confirmed": True, "game": "鸣潮", "path": "x", "value": 2})
+    check("confirmed set_master is sent", (code, sent), (0, True))
+    code, out, sent = run({"action": "tacet_shots", "on": False})
+    check("a non-changing order needs no confirmed", (code, sent), (0, True))
 
-        code, out, sent = run({"action": "set_stage", "value": "1-7", "confirmed": False}, home)
-        check("confirmed false is stopped too", (code != 0, sent), (True, False))
-
-        print("\n[confirmed, or not a changing order: sent as before]")
-        code, out, sent = run({"action": "set_master", "confirmed": True, "game": "鸣潮", "path": "x", "value": 2}, home)
-        check("confirmed set_master is sent", (code, sent), (0, True))
-        code, out, sent = run({"action": "tacet_shots", "on": False}, home)
-        check("a non-changing order needs no confirmed", (code, sent), (0, True))
-
-        print("\n[the list is the relay's own]")
-        check("set_master, set_config and run_now are changing orders", {"set_master", "set_config", "run_now"} <= MUTATING, True)
+    print("\n[the list is the relay's own]")
+    check("set_master, set_config and run_now are changing orders", {"set_master", "set_config", "run_now"} <= MUTATING, True)
 
 
 def _part_order_push_main():
@@ -706,7 +665,6 @@ def _part_order_push_main():
     import os
     import shutil
     import subprocess
-    import tempfile
 
     SCRIPT = stage_mac_script(Path(__file__).resolve().parents[2], "order.sh")
 
@@ -736,7 +694,19 @@ def _part_order_push_main():
         git(work, "add", "-A")
         git(work, "commit", "-q", "-m", "init")
         git(work, "push", "-q", "origin", "main")
-        return origin, work
+
+
+    TEMPLATE = tmpdir()
+    setup(TEMPLATE)
+
+    def fresh():
+        """A copy of the set-up origin and clone, the clone's origin pointed at the copy: each case gets
+        the same pair setup() makes, without running its git commands again."""
+        tmp = tmpdir()
+        for name in ("origin.git", "work"):
+            shutil.copytree(TEMPLATE / name, tmp / name, symlinks=True)
+        git(tmp / "work", "remote", "set-url", "origin", str(tmp / "origin.git"))
+        return tmp, tmp / "origin.git", tmp / "work"
 
 
     py_dir = str(Path(sys.executable).parent)
@@ -753,53 +723,42 @@ def _part_order_push_main():
 
 
     print("[a branch with commits of its own: the 10-10 03:0x case]")
-    with tempfile.TemporaryDirectory() as d:
-        tmp = Path(d)
-        origin, work = setup(tmp)
-        main_before = git(origin, "rev-parse", "main")
-        git(work, "checkout", "-q", "-b", "acc-yw-manual-1009")
-        (work / "notes.txt").write_text("side work\n")
-        git(work, "add", "notes.txt")
-        git(work, "commit", "-q", "-m", "side work")
-        box_before = (work / "queue" / "config.json").read_text()
-        r = run(work, tmp, "--clear")
-        check("exits non-zero", r.returncode != 0, True)
-        check("says why", "not at origin/main" in r.stderr, True)
-        check("inbox file untouched", (work / "queue" / "config.json").read_text() == box_before, True)
-        check("origin main unchanged", git(origin, "rev-parse", "main"), main_before)
-        check("no branch pushed to origin", origin_branches(origin), ["main"])
+    tmp, origin, work = fresh()
+    main_before = git(origin, "rev-parse", "main")
+    git(work, "checkout", "-q", "-b", "acc-yw-manual-1009")
+    (work / "notes.txt").write_text("side work\n")
+    git(work, "add", "notes.txt")
+    git(work, "commit", "-q", "-m", "side work")
+    box_before = (work / "queue" / "config.json").read_text()
+    r = run(work, tmp, "--clear")
+    check("exits non-zero", r.returncode != 0, True)
+    check("says why", "not at origin/main" in r.stderr, True)
+    check("inbox file untouched", (work / "queue" / "config.json").read_text() == box_before, True)
+    check("origin main unchanged", git(origin, "rev-parse", "main"), main_before)
+    check("no branch pushed to origin", origin_branches(origin), ["main"])
 
     print("[a branch sitting on origin/main, with another file staged]")
-    with tempfile.TemporaryDirectory() as d:
-        tmp = Path(d)
-        origin, work = setup(tmp)
-        git(work, "checkout", "-q", "-b", "acc-other")
-        (work / "staged-by-someone.txt").write_text("not mine\n")
-        git(work, "add", "staged-by-someone.txt")
-        r = run(work, tmp, "--clear")
-        check("got past the guard", "not at origin/main" in r.stderr, False)
-        check("pushed", "已推上 GitHub" in r.stdout, True)
-        check("only main on origin", origin_branches(origin), ["main"])
-        files = git(origin, "show", "--name-only", "--format=", "main").split()
-        check("the commit holds the inbox only", files, ["queue/config.json"])
-        check("origin main has the new version", json.loads(git(origin, "show", "main:queue/config.json"))["version"] > 1, True)
-        check("the staged file stays staged, not committed", git(work, "diff", "--cached", "--name-only"), "staged-by-someone.txt")
+    tmp, origin, work = fresh()
+    git(work, "checkout", "-q", "-b", "acc-other")
+    (work / "staged-by-someone.txt").write_text("not mine\n")
+    git(work, "add", "staged-by-someone.txt")
+    r = run(work, tmp, "--clear")
+    check("got past the guard", "not at origin/main" in r.stderr, False)
+    check("pushed", "已推上 GitHub" in r.stdout, True)
+    check("only main on origin", origin_branches(origin), ["main"])
+    files = git(origin, "show", "--name-only", "--format=", "main").split()
+    check("the commit holds the inbox only", files, ["queue/config.json"])
+    check("origin main has the new version", json.loads(git(origin, "show", "main:queue/config.json"))["version"] > 1, True)
+    check("the staged file stays staged, not committed", git(work, "diff", "--cached", "--name-only"), "staged-by-someone.txt")
 
     print("[--show reads without a fetch or a check]")
-    with tempfile.TemporaryDirectory() as d:
-        tmp = Path(d)
-        origin, work = setup(tmp)
-        git(work, "checkout", "-q", "-b", "elsewhere")
-        (work / "x.txt").write_text("x\n")
-        git(work, "add", "x.txt")
-        git(work, "commit", "-q", "-m", "x")
-        r = run(work, tmp, "--show")
-        check("--show still works off main", r.returncode, 0)
-
-    if fails:
-        print(f"✗ {len(fails)} failed: {fails}")
-        sys.exit(1)
-    print("✓ all passed")
+    tmp, origin, work = fresh()
+    git(work, "checkout", "-q", "-b", "elsewhere")
+    (work / "x.txt").write_text("x\n")
+    git(work, "add", "x.txt")
+    git(work, "commit", "-q", "-m", "x")
+    r = run(work, tmp, "--show")
+    check("--show still works off main", r.returncode, 0)
 
 
 def _part_deploy_pkg_bash32():
@@ -823,10 +782,6 @@ def _part_deploy_pkg_bash32():
     if not Path(BASH).exists():
         print("  - no /bin/bash here, nothing to check")
         sys.exit(0)
-
-    print("[this bash is the one that trips]")
-    rc, out = bash('set -u; PREV=41; echo "a $PREV（b"')
-    print(f"    {Path(BASH)} on $PREV（: exit {rc}")
 
     print("[no $NAME right before a non-ASCII character]")
     bare = [ln.strip() for ln in SH.splitlines() if re.search(r"\$[A-Za-z_][A-Za-z_0-9]*[^\x00-\x7F]", ln)]
@@ -865,14 +820,11 @@ pkg_restart() { STATE=Running; CURRENT=$PREV; }
         rc, out = bash(STUBS + ln + "\n")
         check(f"exit 0: {ln[:60]}", rc, 0)
 
-    print("FAIL" if fails else "all checks passed")
-
 
 def _part_deploy_smoke_gate():
     """deploy-relay.sh: the smoke runs before COS, and a failed smoke takes the way back."""
     import os
     import subprocess
-    import tempfile
 
     ROOT = Path(__file__).resolve().parents[2]
     SH = (ROOT / "scripts" / "mac" / "deploy-relay.sh").read_text(encoding="utf-8")
@@ -896,9 +848,8 @@ def _part_deploy_smoke_gate():
 
     def run(smoke_out: str, *, back_holds: bool = True, appfiles: int = 0, smoke_rc: int = 0):
         """(exit code, stdout, calls) of the smoke gate block for one case."""
-        with tempfile.TemporaryDirectory() as td:
-            calls = Path(td) / "calls"
-            script = f"""
+        calls = tmpdir() / "calls"
+        script = f"""
 set -euo pipefail
 LOG={str(calls)!r}
 HERE={str(ROOT / "relay")!r}
@@ -928,13 +879,13 @@ pkg_restart() {{ echo "pkg_restart" >>"$LOG"; STATE=$BACK_STATE; CURRENT=$PREV; 
 {block}
 echo "GATE_PASSED"
 """
-            r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, encoding="utf-8", errors="replace",
-                               env={**os.environ, "SMOKE_OUT": smoke_out, "FAKE_SMOKE_RC": str(smoke_rc), "LC_ALL": "en_US.UTF-8",
-                                    "BACK_STATE": "Running" if back_holds else "Stopped"})
-            if r.stderr.strip():
-                print("    bash stderr:", r.stderr.strip()[-300:])
-            got = calls.read_text().splitlines() if calls.exists() else []
-            return r.returncode, r.stdout, got
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           env={**os.environ, "SMOKE_OUT": smoke_out, "FAKE_SMOKE_RC": str(smoke_rc), "LC_ALL": "en_US.UTF-8",
+                                "BACK_STATE": "Running" if back_holds else "Stopped"})
+        if r.stderr.strip():
+            print("    bash stderr:", r.stderr.strip()[-300:])
+        got = calls.read_text().splitlines() if calls.exists() else []
+        return r.returncode, r.stdout, got
 
 
     def kinds(calls):
@@ -975,8 +926,6 @@ echo "GATE_PASSED"
     check("no appfiles-back when this deploy swapped none", "pkg_py appfiles-back" in kinds(calls), False)
 
     print("\n[the smoke gate has no old-service way back any more (ark-relay retired 10-11)]")
-    check("no snapshot restore / restart_service / layout branch in the gate",
-          [w for w in ("restore ${REMOTE_DIR", "restart_service", "LAYOUT", "SMOKE_PY=\"\\\"$PY") if w in block], [])
     rc, out, calls = run(BAD, back_holds=True)
     check("a failed smoke always takes the installed relay's way back", (rc, "pkg_py back" in kinds(calls)), (7, True))
 
@@ -1043,12 +992,15 @@ def _part_wingui_guards():
                                      "until": "2099-11-19 21:15", "started": "2099-11-19 16:13"}}}
     PY_DIR = str(Path(sys.executable).parent)
 
-    def seed_db(state: "dict | None") -> None:
-        """FAKE/state.db holding `state` ({section: {key: value}}); None: no state.db at all."""
+    def seed_db(state: "dict | bytes | None") -> None:
+        """FAKE/state.db holding `state` ({section: {key: value}}); bytes: exactly those bytes;
+        None: no state.db at all."""
         for name in ("state.db", "state.db-wal", "state.db-shm"):
             (FAKE / name).unlink(missing_ok=True)
         statestore._LAST_GOOD.pop(str(FAKE / "state.db"), None)
-        if state is None:
+        if isinstance(state, bytes):
+            (FAKE / "state.db").write_bytes(state)
+        if not isinstance(state, dict):
             return
         statestore._open_conn(FAKE / "state.db", init=True).close()
         store = statestore.StateStore(FAKE)
@@ -1056,7 +1008,16 @@ def _part_wingui_guards():
             for k, v in kv.items():
                 store.set(sec, k, v)
 
-    def run(*args: str, state: "dict | None", gui: "str | None", **extra: str):
+    def env_for(log: str = os.devnull, **extra: str) -> dict:
+        """The fake machine first on PATH; an ARK_GUI_* switch from outside never leaks into a case."""
+        env = {**os.environ, "PATH": f"{FAKE / 'bin'}:{PY_DIR}:{os.environ['PATH']}", "ARK_HOST": "test-host",
+               "ARK_ACTION_LOG": log, "TMPDIR": str(FAKE / "tmp"), **extra}
+        for k in ("ARK_GUI_WAIT", "ARK_GUI_POLL", "ARK_GUI_DURING_FARM"):
+            if k not in extra:
+                env.pop(k, None)
+        return env
+
+    def run(*args: str, state: "dict | bytes | None", gui: "str | None", **extra: str):
         for name in ("calls", "gui.txt"):
             (FAKE / name).unlink(missing_ok=True)
         for old in FAKE.glob("pushed-*"):
@@ -1068,13 +1029,7 @@ def _part_wingui_guards():
             (FAKE / "gui.txt").write_text(gui, encoding="utf-8")
         # The action log only where a check reads it (log=True): writing it starts python3 for the redaction, and
         # thirty-odd calls of that kept this file over the deploy's 10 s a file (2026-11-20).
-        env = {**os.environ, "PATH": f"{FAKE / 'bin'}:{PY_DIR}:{os.environ['PATH']}", "ARK_HOST": "test-host",
-               "ARK_ACTION_LOG": str(LOG) if extra.pop("log", None) else os.devnull, "TMPDIR": str(FAKE / "tmp"), **extra}
-        env.pop("ARK_GUI_WAIT", None)
-        if "ARK_GUI_POLL" not in extra:
-            env.pop("ARK_GUI_POLL", None)
-        if "ARK_GUI_DURING_FARM" not in extra:
-            env.pop("ARK_GUI_DURING_FARM", None)
+        env = env_for(str(LOG) if extra.pop("log", None) else os.devnull, **extra)
         r = subprocess.run(["bash", str(WINGUI), *args], capture_output=True, env=env, timeout=60)
         calls = (FAKE / "calls").read_text(encoding="utf-8") if (FAKE / "calls").exists() else ""
         return r.returncode, (r.stderr + r.stdout).decode("utf-8", "replace"), calls
@@ -1112,7 +1067,8 @@ def _part_wingui_guards():
     check("says it could not read it", "读不到" in out, True)
 
     print("\n[no farm: input goes through as before]")
-    code, out, calls = run("key", "esc", state={"queues": {}}, gui="cmd=esc\nsent esc")
+    # Logged: this call is also the first of the three action-log lines read further down.
+    code, out, calls = run("key", "esc", state={"queues": {}}, gui="cmd=esc\nsent esc", log="1")
     check("no farm: exit 0", code, 0)
     check("no farm: the task ran", "schtasks" in calls, True)
 
@@ -1125,7 +1081,8 @@ def _part_wingui_guards():
     print("\n[launch: the wait covers the machine's own wait for the game window]")
     code, out, calls = run("launch", state={"queues": {}}, gui=None, ARK_GUI_POLL="999")
     waited = re.search(r"等了 (\d+) 秒", out)
-    ps1 = pushed_ps1()
+    ps1 = pushed_ps1()     # what a bare launch pushes; also read below, after the launch with arguments
+    bare_cmd = (FAKE / "pushed-ark-gui-cmd.txt").read_text(encoding="utf-8")
     check("no result: exit 3", code, 3)
     m = re.search(r"\.TotalSeconds -lt (\d+)\)", ps1)   # the launch wuwa wait loop
     check("the machine waits a stated number of seconds", m is not None, True)
@@ -1144,8 +1101,6 @@ def _part_wingui_guards():
     check("ERR: the picture was fetched", len(list((FAKE / "tmp").glob("wingui-*.png"))), 1)
 
     print("\n[every call leaves one line in the action log]")
-    LOG.unlink(missing_ok=True)
-    run("key", "esc", state={"queues": {}}, gui="cmd=esc\nsent esc", log="1")
     run("seq", "focus\nwait 100", state={"queues": {}}, gui="cmd=focus\nfocus only", log="1")
     run("shot", state=FARM, gui="cmd=shot\nshot", log="1")
     lines = LOG.read_text(encoding="utf-8").splitlines()
@@ -1164,23 +1119,13 @@ def _part_wingui_guards():
         check(f"{label}: input goes through", run("key", "esc", state=st, gui="cmd=esc\nsent esc")[0], 0)
     code, out, calls = run("key", "esc", state=None, gui="cmd=esc\nsent esc")
     check("no state.db: refused", code, 7)
-    for name in ("calls", "gui.txt"):
-        (FAKE / name).unlink(missing_ok=True)
-    seed_db(None)
-    (FAKE / "state.db").write_bytes(b"{not a database")
-    env = {**os.environ, "PATH": f"{FAKE / 'bin'}:{PY_DIR}:{os.environ['PATH']}", "ARK_HOST": "test-host",
-           "ARK_ACTION_LOG": os.devnull, "TMPDIR": str(FAKE / "tmp")}
-    env.pop("ARK_GUI_DURING_FARM", None)
-    r = subprocess.run(["bash", str(WINGUI), "key", "esc"], capture_output=True, env=env, timeout=60)
-    check("broken state.db: refused", r.returncode, 7)
+    check("broken state.db: refused", run("key", "esc", state=b"{not a database", gui=None)[0], 7)
 
     print("\n[launch keeps every argument after the action, quoted or not]")
     run("launch", "wuwa", "--", "-krqlv=sd", state={"queues": {}}, gui="cmd=launch\nERR x")
     check("unquoted arguments all reach the machine", (FAKE / "pushed-ark-gui-cmd.txt").read_text(encoding="utf-8"),
           "launch wuwa -- -krqlv=sd")
-    run("launch", state={"queues": {}}, gui="cmd=launch\nERR x")
-    check("no argument is wuwa", (FAKE / "pushed-ark-gui-cmd.txt").read_text(encoding="utf-8"), "launch wuwa")
-    ps1 = pushed_ps1()
+    check("no argument is wuwa", bare_cmd, "launch wuwa")
     check("a crash box that will not close stops the launch", "ERR 残留的崩溃弹窗关不掉" in ps1, True)
     after_close = ps1[ps1.index("Start-Sleep -Seconds 3"):ps1.index("$left = @(Find-CrashBoxes)")]
     check("after WM_CLOSE the game is ended by the list taken before (its box is gone by then)",
@@ -1229,10 +1174,9 @@ def _part_wingui_guards():
     check("masked, not dropped", text.count("<已隐藏>") >= 5, True)
     check("the log is 0600 (it was 0644)", oct(ALOG.stat().st_mode & 0o777), "0o600")
     check("one line per call so far", len(text.splitlines()), 3)
-    rc, so, _ = drive("seq", "tap 1 2", "text 559013", "shot")
-    rc, so, _ = drive("raw", "shell", "input", "text", "771942")
-    rc, so, _ = drive("seq", "tap 5 6; text 330187; key 4")
-    rc, so, _ = drive("ARK_PHONE_PIN=246813", "pin: 135792")
+    for args in (("seq", "tap 1 2", "text 559013", "shot"), ("raw", "shell", "input", "text", "771942"),
+                 ("seq", "tap 5 6; text 330187; key 4"), ("ARK_PHONE_PIN=246813", "pin: 135792")):
+        drive(*args)
     text = ALOG.read_text(encoding="utf-8")
     for secret in ("559013", "771942", "330187", "246813", "135792"):
         check(f"seq / raw text step and PIN {secret} not in the log", secret in text, False)
@@ -1284,7 +1228,7 @@ def _part_wingui_guards():
     for name in ("calls", "gui.txt"):
         (FAKE / name).unlink(missing_ok=True)
     (FAKE / "gui.txt").write_text("cmd=shot\nshot", encoding="utf-8")
-    r = subprocess.run(["bash", str(ALONE / "wingui.sh"), "shot"], capture_output=True, env=env, timeout=60)
+    r = subprocess.run(["bash", str(ALONE / "wingui.sh"), "shot"], capture_output=True, env=env_for(), timeout=60)
     check("no lib next to it: exit 1, nothing sent, says where the address lives",
           (r.returncode, (FAKE / "calls").exists(), "唯一出处" in r.stderr.decode("utf-8", "replace")), (1, False, True))
 
@@ -1318,7 +1262,7 @@ def _part_wingui_guards():
               ('. "$ARK_HOST_ENV_LIB"' in text, 'HOST="$ARK_GAME_HOST"' in text, "ARK_HOST:?" in text), (True, True, False))
     okww = (MAC / "okww-task.sh").read_text(encoding="utf-8")
     check("okww-task.sh: STARTED only after schtasks /create && /run both succeed, and it is checked",
-          (bool(__import__("re").search(r"/it /f >nul 2>&1\s*\\\s*&& schtasks /run /tn ark-okww >nul 2>&1 && echo STARTED", okww)),
+          (bool(re.search(r"/it /f >nul 2>&1\s*\\\s*&& schtasks /run /tn ark-okww >nul 2>&1 && echo STARTED", okww)),
            "*STARTED*) ;;" in okww), (True, True))
 
 

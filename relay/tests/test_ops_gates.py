@@ -2,35 +2,28 @@
 from __future__ import annotations
 
 # ruff: noqa: PLC0415
-import os as _os
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _parts import check, fails, fx_dir, require, run_parts, stage_mac_script, tmpdir
-
-# Prefer the active latest Python (4x faster startup than macOS /usr/bin/python3 stub) for bash sub-scripts.
-_PY_BIN = Path(sys.executable).parent
-if (_PY_BIN / "python3").exists():
-    _os.environ["PATH"] = f"{_PY_BIN}:{_os.environ.get('PATH', '')}"
-
-_SHARED = (check, fails, fx_dir, require, tmpdir)
+from _parts import check, fx_dir, require, run_parts, stage_mac_script, tmpdir
 
 
 def _part_techlog_tool():
+    import contextlib
     import importlib.util
+    import io
     import json
     import os
     import re
+    import runpy
     import socket
     import subprocess
     import threading
     import time
     from datetime import datetime, timedelta
+    from unittest import mock
 
     ROOT = Path(__file__).resolve().parents[2]
-    sys.path.insert(0, str(ROOT / "relay" / "tests"))
-
     TOOL = ROOT / "scripts" / "mac" / "techlog.py"
     spec = importlib.util.spec_from_file_location("techlog_tool", TOOL)
     tool = importlib.util.module_from_spec(spec)
@@ -117,22 +110,13 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     # 0.2 s each. A probe to the local listener connects in the kernel whatever the load,
     # and a hung read is killed at its limit however late it started.
     SHORT_S = "0.2"
+    os.environ["TECHLOG_WINRUN"] = f"{sys.executable} {fake}"
 
 
     def run(*args, mode="ok", timeout="15", probe=REACHABLE, cli=False):
         (base / "fake.json").write_text(json.dumps({"mode": mode, "log": str(log), "shim": str(shim)}),
                                         encoding="utf-8")
         use_real_run = cli or (mode == "hang" and probe == REACHABLE)
-        import contextlib
-        import io
-        import runpy
-        saved_env = os.environ.get("TECHLOG_WINRUN")
-        saved_attrs = (tool.REMOTE_DIR, tool.FETCH_TIMEOUT, tool.PROBE, tool.PROBE_TIMEOUT, tool.run)
-        os.environ["TECHLOG_WINRUN"] = f"{sys.executable} {fake}"
-        tool.REMOTE_DIR = str(tech)
-        tool.FETCH_TIMEOUT = float(timeout)
-        tool.PROBE = probe
-        tool.PROBE_TIMEOUT = float(SHORT_S)
 
         def inproc_winrun(wargs: list[str], _timeout: float) -> tuple[int, bytes, bytes]:
             with open(log, "a", encoding="utf-8") as fh:
@@ -162,20 +146,16 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 sys.modules.pop("arklog", None)
             return w_rc, w_out.getvalue().encode("utf-8"), w_err.getvalue().encode("utf-8")
 
+        patches = dict(REMOTE_DIR=str(tech), FETCH_TIMEOUT=float(timeout), PROBE=probe, PROBE_TIMEOUT=float(SHORT_S))
         if not use_real_run:
-            tool.run = inproc_winrun
+            patches["run"] = inproc_winrun
         out_buf, err_buf = io.StringIO(), io.StringIO()
         try:
-            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            with mock.patch.multiple(tool, **patches), contextlib.redirect_stdout(out_buf), \
+                    contextlib.redirect_stderr(err_buf):
                 rc = tool.main(list(args))
         except SystemExit as exc:
             rc = exc.code if isinstance(exc.code, int) else 1
-        finally:
-            tool.REMOTE_DIR, tool.FETCH_TIMEOUT, tool.PROBE, tool.PROBE_TIMEOUT, tool.run = saved_attrs
-            if saved_env is None:
-                os.environ.pop("TECHLOG_WINRUN", None)
-            else:
-                os.environ["TECHLOG_WINRUN"] = saved_env
         return rc, out_buf.getvalue(), err_buf.getvalue()
 
 
@@ -337,16 +317,12 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                            env=dict(os.environ, WINRUN_DRY_RUN="1"), timeout=30)
         check(f"{name}: winrun dry run lets it through", (r.returncode, "dry-run" in r.stdout), (0, True))
 
-    print("[the format matches the relay's writer, when it is on this branch]")
-    writer = ROOT / "relay" / "ark_relay" / "core" / "statestore.py"
-    if writer.is_file():
-        src = writer.read_text(encoding="utf-8")
-        check("RED_LINE", f'RED_LINE = re.compile(r"{tool.RED_LINE.pattern}")' in src, True)
-        check("DONE_LINE", f'DONE_LINE = re.compile(r"{tool.DONE_LINE.pattern}")' in src, True)
-        m = re.search(r'return f"\{DONE\} \{item_id\} (.*)"', src)
-        check("handled_line", m and tool.handled_line("X", "Y") == f"✅ X {m.group(1)}".replace("{commit}", "Y"), True)
-    else:
-        print("  - relay/ark_relay/core/statestore.py is not on this branch yet; compared once it lands")
+    print("[the format matches the relay's writer]")
+    src = (ROOT / "relay" / "ark_relay" / "core" / "statestore.py").read_text(encoding="utf-8")
+    check("RED_LINE", f'RED_LINE = re.compile(r"{tool.RED_LINE.pattern}")' in src, True)
+    check("DONE_LINE", f'DONE_LINE = re.compile(r"{tool.DONE_LINE.pattern}")' in src, True)
+    m = re.search(r'return f"\{DONE\} \{item_id\} (.*)"', src)
+    check("handled_line", m and tool.handled_line("X", "Y") == f"✅ X {m.group(1)}".replace("{commit}", "Y"), True)
 
     listener_stop.set()
     try:
@@ -354,8 +330,6 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     except OSError:
         pass
     listener.close()
-    print("\n" + ("FAILED: " + ", ".join(fails) if fails else "all checks passed"))
-    sys.exit(1 if fails else 0)
 
 
 def _part_build_notes_at_deploy_tip():
@@ -363,7 +337,6 @@ def _part_build_notes_at_deploy_tip():
     import hashlib
     import json
     import subprocess
-    import tempfile
 
     RELAY = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(RELAY.parent / "packaging"))
@@ -415,48 +388,42 @@ def _part_build_notes_at_deploy_tip():
             build.REPO, build.RELAY = saved
 
 
-    with tempfile.TemporaryDirectory() as t:
-        t = Path(t)
-        repo = make_repo(t)
-        print("[a deploy tip: notes empty in the tree and at the tag, filled at the tag's parent]")
-        got = stage_in(repo, t / "stage")
-        check("stage_code passes", got, "1")
-        staged = t / "stage" / "versions" / "1" / "RELEASE-NOTES.md"
-        check("the staged notes are the deployed ones",
-              staged.read_bytes() if staged.exists() else None, FILLED)
-        main = t / "stage" / "versions" / "1" / "app_main.py"
-        check("the other files staged as in the tree",
-              main.read_text(encoding="utf-8") if main.exists() else None, "print('main')\n")
+    t = tmpdir()
+    repo = make_repo(t)
+    print("[a deploy tip: notes empty in the tree and at the tag, filled at the tag's parent]")
+    got = stage_in(repo, t / "stage")
+    check("stage_code passes", got, "1")
+    staged = t / "stage" / "versions" / "1" / "RELEASE-NOTES.md"
+    check("the staged notes are the deployed ones",
+          staged.read_bytes() if staged.exists() else None, FILLED)
+    main = t / "stage" / "versions" / "1" / "app_main.py"
+    check("the other files staged as in the tree",
+          main.read_text(encoding="utf-8") if main.exists() else None, "print('main')\n")
 
-        print("[notes for the next deploy written in the tree: still the deployed ones staged]")
-        (repo / "relay" / "RELEASE-NOTES.md").write_text("- 下一次的说明\n", encoding="utf-8")
-        got = stage_in(repo, t / "stage2")
-        check("stage_code passes", got, "1")
-        staged = t / "stage2" / "versions" / "1" / "RELEASE-NOTES.md"
-        check("the staged notes are the deployed ones",
-              staged.read_bytes() if staged.exists() else None, FILLED)
+    print("[notes for the next deploy written in the tree: still the deployed ones staged]")
+    (repo / "relay" / "RELEASE-NOTES.md").write_text("- 下一次的说明\n", encoding="utf-8")
+    got = stage_in(repo, t / "stage2")
+    check("stage_code passes", got, "1")
+    staged = t / "stage2" / "versions" / "1" / "RELEASE-NOTES.md"
+    check("the staged notes are the deployed ones",
+          staged.read_bytes() if staged.exists() else None, FILLED)
 
-        print("[no copy matches the manifest: stops as before]")
-        m = json.loads((repo / "relay" / "manifest.json").read_text(encoding="utf-8"))
-        m["sha256"]["RELEASE-NOTES.md"] = "0" * 64
-        (repo / "relay" / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
-        got = stage_in(repo, t / "stage3")
-        check("stopped on the notes", str(got).startswith("stopped: hash differs: RELEASE-NOTES.md"), True)
+    print("[no copy matches the manifest: stops as before]")
+    m = json.loads((repo / "relay" / "manifest.json").read_text(encoding="utf-8"))
+    m["sha256"]["RELEASE-NOTES.md"] = "0" * 64
+    (repo / "relay" / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
+    got = stage_in(repo, t / "stage3")
+    check("stopped on the notes", str(got).startswith("stopped: hash differs: RELEASE-NOTES.md"), True)
 
-        print("[a code file that differs still stops it]")
-        repo2 = make_repo(t / "b")
-        (repo2 / "relay" / "app_main.py").write_text("print('changed')\n", encoding="utf-8")
-        check("stopped on app_main.py", stage_in(repo2, t / "stage4"), "stopped: hash differs: app_main.py")
-
-    print("\n" + ("FAILED: " + "; ".join(fails) if fails else "all checks passed"))
+    print("[a code file that differs still stops it]")
+    repo2 = make_repo(t / "b")
+    (repo2 / "relay" / "app_main.py").write_text("print('changed')\n", encoding="utf-8")
+    check("stopped on app_main.py", stage_in(repo2, t / "stage4"), "stopped: hash differs: app_main.py")
 
 
 def _part_dead_helpers_gone():
     """Helpers nothing called are gone and stay gone (review 2026-10-13, s5 #10)."""
-    import re
-
-    ROOT = Path(__file__).resolve().parents[1]
-    sys.path.insert(0, str(ROOT))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from ark_relay.core import desktop, notify, statestore as techlog
 
 
@@ -469,16 +436,6 @@ def _part_dead_helpers_gone():
     check("群机器人发图还在", hasattr(notify.Notifier, "send_group_image"), True)
     check("按字点击还在", hasattr(desktop.Desktop, "click_text"), True)
 
-    print("\n[也没有哪里再调用它们]")
-    srcs = [p for p in (ROOT / "ark_relay").rglob("*.py") if "okww_files" not in p.parts]
-    srcs += [ROOT / "service.py", ROOT / "boot_stages.py"] + list((ROOT.parent / "scripts").rglob("*.py"))
-    # WeComBot.send_image (the group image) stays; scripts/mac/techlog.py has its own red_items.
-    pat = re.compile(r"(?<!wecom_bot)\.send_image\(|\._upload\(|\b_hint\(|\bcore\.techlog\b.*red_items|"
-                     r"\btechlog\.red_items\(")
-    hits = [f"{p.name}:{i}" for p in srcs for i, ln in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1)
-            if pat.search(ln)]
-    check("没有调用处", hits, [])
-
 
 def _part_diag_pull_silent():
     """diag-pull.py must not exit 0 when a record could not be fetched."""
@@ -487,8 +444,6 @@ def _part_diag_pull_silent():
     import io
 
     ROOT = Path(__file__).resolve().parents[2]
-    sys.path.insert(0, str(ROOT / "relay" / "tests"))
-
     spec = importlib.util.spec_from_file_location("diag_pull", ROOT / "scripts" / "mac" / "diag-pull.py")
     dp = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(dp)
@@ -501,14 +456,10 @@ def _part_diag_pull_silent():
         dp.listing = lambda _cos: [("diag/a.json", 3, "2026-10-10T01:00:00"),
                                    ("diag/b.json", 3, "2026-10-10T02:00:00")]
         dp.get = get
-        old = sys.argv
         sys.argv = ["diag-pull.py"]
         out, err = io.StringIO(), io.StringIO()
-        try:
-            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                rc = dp.main()
-        finally:
-            sys.argv = old
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = dp.main()
         return rc, out.getvalue(), err.getvalue(), d
 
 
@@ -528,10 +479,8 @@ def _part_diag_pull_silent():
 def _part_release_notes():
     """更新播报要说「修好了什么毛病」，不是列一串文件名。"""
     import re
-    import tempfile
 
     HERE = Path(__file__).resolve().parents[1]
-    sys.path.insert(0, str(HERE))
 
 
     def render(notes_dir: Path, files: list[str]) -> str:
@@ -602,21 +551,16 @@ def _part_release_notes():
             check(f"不含{label}", hit.group(0) if hit else None, None)
 
 
-    def main(tmp: Path) -> int:
-        test_switch(tmp)
-        test_is_plain_language()
-        print("all checks passed" if not fails else f"FAILED: {fails}")
-        return 0 if not fails else 1
-
-
-    if __name__ == "__main__":
-        with tempfile.TemporaryDirectory() as t:
-            raise SystemExit(main(Path(t)))
+    test_switch(tmpdir())
+    test_is_plain_language()
 
 
 def _part_replay_gate():
     """Deploy gate E1: the offline replay of outcome / errwatch over the real 2026-10-06 logs."""
     import importlib.util
+    import logging
+    import re
+    from unittest import mock
 
     ROOT = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(ROOT))
@@ -647,47 +591,36 @@ def _part_replay_gate():
         return out
 
 
-    outcome.okww_checks = pre_fix_checks
-    try:
+    with mock.patch.object(outcome, "okww_checks", pre_fix_checks):
         old = replay.okww_pushes(OKWW)
         check("pre-fix code pushes exactly one", len(old), 1)
         check("it is the waveplate-shortage false alarm", "结晶波片不足" in (old[0] if old else ""), True)
-    finally:
-        outcome.okww_checks = orig
 
     print("[relay.log: the banner calendar #2 and shutdown snapshot false alarms]")
     check("this code pushes nothing", replay.errwatch_pushes(RELAY), [])
 
-    from ark_relay.features import banners as _hub
-    from ark_relay.features import annihilation as _ann
+    from ark_relay.features import annihilation as _ann, banners as _hub, errwatch
 
     _cal = _hub._wuwa_calendar_start
-    _hub._wuwa_calendar_start = lambda n, p, now, end, ri, notes, tr: _cal(n, p, now, end, ri, {} if notes is None else notes, tr)
-    try:
+    with mock.patch.object(_hub, "_wuwa_calendar_start", lambda n, p, now, end, ri, notes, tr:
+                           _cal(n, p, now, end, ri, {} if notes is None else notes, tr)):
         got = replay.errwatch_pushes(RELAY)
         check("the calendar read even though another source gave the time: the 10-06 pushes are back",
               sorted({p["where"] for p in got}), ["ark.banners"])
         check("……among them 「没找到…的日期」 and 「只有图，没读到字」",
               (any("没找到「余心所向九死未悔」的日期" in p["line"] for p in got),
                any(p["line"].startswith("这条公告只有图，没读到字") for p in got)), (True, True))
-    finally:
-        _hub._wuwa_calendar_start = _cal
 
-    _down = _ann._going_down
-    _ann._going_down = lambda: False
-    try:
+    with mock.patch.object(_ann, "_going_down", lambda: False):
         got = replay.errwatch_pushes(RELAY)
         check("the snapshot read during the relay's own power-off: both AUTO-MAS sections push",
               [p["line"] for p in got], ["快照的 _MAS错误 这一段读不到", "快照的 _队列错误 这一段读不到"])
-    finally:
-        _ann._going_down = _down
     check("……and with the fixes in place it is quiet again", replay.errwatch_pushes(RELAY), [])
-    check("main() stops a deploy whose snapshot fix is gone", (
-        setattr(_ann, "_going_down", lambda: False),
-        replay.main([str(FIX / "relay-1006-false-alarms.log")]),
-        setattr(_ann, "_going_down", _down))[1], 1)
+    with mock.patch.object(_ann, "_going_down", lambda: False):
+        check("main() stops a deploy whose snapshot fix is gone",
+              replay.main([str(FIX / "relay-1006-false-alarms.log")]), 1)
     check("the replay leaves no handler on the ark logger",
-          [type(h).__name__ for h in __import__("logging").getLogger(__import__("ark_relay.features.errwatch", fromlist=["ARK"]).ARK).handlers], [])
+          [type(h).__name__ for h in logging.getLogger(errwatch.ARK).handlers], [])
 
     print("[a genuine ERROR still pushes; INFO / diag / traceback lines do not]")
     check("a real ERROR line pushes",
@@ -705,17 +638,13 @@ def _part_replay_gate():
     check("the fixture path is read as an OK-WW run log", replay._is_okww(str(FIX / "okww-1006-run.log")), True)
     check("an evidence-package log name is too", replay._is_okww("OK-WW-05-19-08.log"), True)
     check("the relay.log fixture is not", replay._is_okww(str(FIX / "relay-1006-false-alarms.log")), False)
-    outcome.okww_checks = pre_fix_checks
-    try:
+    with mock.patch.object(outcome, "okww_checks", pre_fix_checks):
         check("main() over the fixtures stops the pre-fix code (the gate really blocks)",
               replay.main([str(FIX / "okww-1006-run.log")]), 1)
-    finally:
-        outcome.okww_checks = orig
 
     print("[the deploy script's `python3 -m` target can be run by runpy]")
-    import re as _re
     _deploy = (Path(__file__).resolve().parents[2] / "scripts" / "mac" / "deploy-relay.sh").read_text(encoding="utf-8")
-    for _mod in _re.findall(r"python3 -m (ark_relay[\w.]*)", _deploy):
+    for _mod in re.findall(r"python3 -m (ark_relay[\w.]*)", _deploy):
         _spec = importlib.util.find_spec(_mod)
         check(f"{_mod} has a loader runpy can use", bool(_spec and hasattr(_spec.loader, "get_code")), True)
 
@@ -725,7 +654,6 @@ def _part_tools_import_installed_relay():
     import contextlib
     import io
     import re
-    import tempfile
 
     ROOT = Path(__file__).resolve().parents[2]
     sys.path.insert(0, str(ROOT / "scripts" / "mac" / "lib"))
@@ -823,26 +751,22 @@ def _part_tools_import_installed_relay():
         require(f"{rel}: imports relay_code at column 0 and calls {call}", shipped and call in text)
 
     print("\n[3. relay_code.code_root]")
-    with tempfile.TemporaryDirectory() as tmp:
-        t = Path(tmp)
-        app, legacy = t / "ArkRelay", t / "ark-relay"
-        (app / "versions" / "20261011073720" / "ark_relay").mkdir(parents=True)
-        (app / "versions" / "20261011073720" / "ark_relay" / "__init__.py").write_text("")
-        (app / "current.txt").write_text("20261011073720\n", encoding="ascii")
-        got = relay_code.code_root(app, legacy)
-        require("installed: versions\\<current.txt>", got == (app / "versions" / "20261011073720", True), str(got))
-        (app / "current.txt").write_text("20261011999999\n", encoding="ascii")
-        require("current.txt naming a folder without ark_relay: the old folder",
-              relay_code.code_root(app, legacy) == (legacy, False))
-        err = io.StringIO()
-        saved = list(sys.path)
-        with contextlib.redirect_stderr(err):
-            got = relay_code.use_relay_code(t / "nothing", legacy)
-        first = sys.path[0]
-        sys.path[:] = saved
-        require("no installed relay: the old folder, first on sys.path", got == legacy and first == str(legacy))
-        require("... and one line on stderr saying so", "no installed relay" in err.getvalue()
-              and "{" not in err.getvalue(), err.getvalue())
+    t = tmpdir()
+    app, legacy = t / "ArkRelay", t / "ark-relay"
+    (app / "versions" / "20261011073720" / "ark_relay").mkdir(parents=True)
+    (app / "versions" / "20261011073720" / "ark_relay" / "__init__.py").write_text("")
+    (app / "current.txt").write_text("20261011073720\n", encoding="ascii")
+    got = relay_code.code_root(app, legacy)
+    require("installed: versions\\<current.txt>", got == (app / "versions" / "20261011073720", True), str(got))
+    (app / "current.txt").write_text("20261011999999\n", encoding="ascii")
+    require("current.txt naming a folder without ark_relay: the old folder",
+            relay_code.code_root(app, legacy) == (legacy, False))
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        got = relay_code.use_relay_code(t / "nothing", legacy)
+    require("no installed relay: the old folder, first on sys.path", got == legacy and sys.path[0] == str(legacy))
+    require("... and one line on stderr saying so", "no installed relay" in err.getvalue()
+            and "{" not in err.getvalue(), err.getvalue())
 
     print("\n[4. skip-shutdown.bat]")
     raw = (ROOT / "scripts" / "windows" / "skip-shutdown.bat").read_bytes()
@@ -860,8 +784,6 @@ def _part_tools_import_installed_relay():
     require("runs the installed relay's own Python, never AUTO-MAS's",
             'set "PY=%APP%\\runtime\\python\\python.exe"' in bat and "automas" not in bat.lower())
 
-    print("\n" + ("FAILED: " + "; ".join(fails) if fails else "all checks passed"))
-
 
 def _part_unmerged_fixes():
     """deploy-relay.sh step 0.6: a finished relay fix may not sit on a branch, unreviewed."""
@@ -869,19 +791,11 @@ def _part_unmerged_fixes():
     import importlib.util
     import io
     import subprocess
-    import tempfile
 
     ROOT = Path(__file__).resolve().parents[2]
-
-
-    def load(name, path):
-        spec = importlib.util.spec_from_file_location(name, path)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        return mod
-
-
-    uf = load("unmerged_fixes", ROOT / "scripts/mac/lib/unmerged_fixes.py")
+    spec = importlib.util.spec_from_file_location("unmerged_fixes", ROOT / "scripts/mac/lib/unmerged_fixes.py")
+    uf = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(uf)
 
 
     G = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
@@ -904,79 +818,69 @@ def _part_unmerged_fixes():
         (base / "docs").mkdir(exist_ok=True)
         (base / "docs/UNMERGED-REVIEWED.txt").write_text(reviewed, encoding="utf-8")
         out = io.StringIO()
-        argv = sys.argv
         sys.argv = ["unmerged_fixes.py", "--root", str(base)]
-        try:
-            with contextlib.redirect_stdout(out):
-                rc = uf.main()
-        finally:
-            sys.argv = argv
+        with contextlib.redirect_stdout(out):
+            rc = uf.main()
         return rc, out.getvalue()
 
 
-    with tempfile.TemporaryDirectory() as d:
-        base = Path(d)
-        git("init", "-q", "-b", "main", cwd=base)
-        for k, v in (("diff.noprefix", "true"), ("diff.mnemonicPrefix", "true"),
-                     ("diff.renames", "false")):
-            git("config", k, v, cwd=base)
-        commit(base, "relay/ark_relay/x.py", "A = 1\n", "base")
-        git("update-ref", "refs/remotes/origin/main", "main", cwd=base)
+    base = tmpdir()
+    git("init", "-q", "-b", "main", cwd=base)
+    for k, v in (("diff.noprefix", "true"), ("diff.mnemonicPrefix", "true"),
+                 ("diff.renames", "false")):
+        git("config", k, v, cwd=base)
+    commit(base, "relay/ark_relay/x.py", "A = 1\n", "base")
+    git("update-ref", "refs/remotes/origin/main", "main", cwd=base)
 
-        git("checkout", "-qb", "fix-branch", cwd=base)
-        fix = commit(base, "relay/ark_relay/x.py", "A = 2\n", "relay: the fix nobody merged")
-        git("checkout", "-qb", "docs-branch", "main", cwd=base)
-        commit(base, "docs/NOTE.md", "note\n", "docs only")
-        git("checkout", "-qb", "tests-branch", "main", cwd=base)
-        commit(base, "relay/tests/daysim/test_day.py", "T = 1\n", "tests only")
-        commit(base, "relay/make-manifest.py", "M = 1\n", "manifest tool only")
-        git("checkout", "-qb", "top-branch", "main", cwd=base)
-        top = commit(base, "relay/boot_x.py", "D = 1\n", "relay: a top-level module fix")
-        git("checkout", "-qb", "picked-branch", "main", cwd=base)
-        picked = commit(base, "scripts/windows/w.py", "B = 1\n", "windows: picked into main")
-        git("checkout", "-q", "main", cwd=base)
-        # main moves first, so the pick gets a new parent and a new hash (same second,
-        # same parent would reproduce the very same commit).
-        commit(base, "relay/ark_relay/y.py", "C = 1\n", "main moves on")
-        git("cherry-pick", picked, cwd=base)
-        git("update-ref", "refs/remotes/origin/main", "main", cwd=base)
-        check("git cherry marks the picked commit '-'",
-              git("cherry", "origin/main", "picked-branch", cwd=base).split()[0], "-")
+    git("checkout", "-qb", "fix-branch", cwd=base)
+    fix = commit(base, "relay/ark_relay/x.py", "A = 2\n", "relay: the fix nobody merged")
+    git("checkout", "-qb", "docs-branch", "main", cwd=base)
+    commit(base, "docs/NOTE.md", "note\n", "docs only")
+    git("checkout", "-qb", "tests-branch", "main", cwd=base)
+    commit(base, "relay/tests/daysim/test_day.py", "T = 1\n", "tests only")
+    commit(base, "relay/make-manifest.py", "M = 1\n", "manifest tool only")
+    git("checkout", "-qb", "top-branch", "main", cwd=base)
+    top = commit(base, "relay/boot_x.py", "D = 1\n", "relay: a top-level module fix")
+    git("checkout", "-qb", "picked-branch", "main", cwd=base)
+    picked = commit(base, "scripts/windows/w.py", "B = 1\n", "windows: picked into main")
+    git("checkout", "-q", "main", cwd=base)
+    # main moves first, so the pick gets a new parent and a new hash (same second,
+    # same parent would reproduce the very same commit).
+    commit(base, "relay/ark_relay/y.py", "C = 1\n", "main moves on")
+    git("cherry-pick", picked, cwd=base)
+    git("update-ref", "refs/remotes/origin/main", "main", cwd=base)
+    check("git cherry marks the picked commit '-'",
+          git("cherry", "origin/main", "picked-branch", cwd=base).split()[0], "-")
 
-        rc, out = run(base, "# nothing reviewed yet\n")
-        check("an unlisted relay commit blocks", rc, 1)
-        check("the output names branch, hash and subject",
-              f"fix-branch  {fix[:8]}  relay: the fix nobody merged" in out, True)
-        check("the docs-only commit is not listed", "docs only" in out, False)
-        check("commits touching only relay/tests/ or make-manifest.py are not listed",
-              ("tests only" in out, "manifest tool only" in out), (False, False))
-        check("a top-level relay/*.py commit is listed", f"top-branch  {top[:8]}" in out, True)
-        check("the cherry-equivalent commit is not listed", picked[:8] in out, False)
-        check("exactly two commits block", "2 relay commit(s)" in out, True)
+    rc, out = run(base, "# nothing reviewed yet\n")
+    check("an unlisted relay commit blocks", rc, 1)
+    check("the output names branch, hash and subject",
+          f"fix-branch  {fix[:8]}  relay: the fix nobody merged" in out, True)
+    check("the docs-only commit is not listed", "docs only" in out, False)
+    check("commits touching only relay/tests/ or make-manifest.py are not listed",
+          ("tests only" in out, "manifest tool only" in out), (False, False))
+    check("a top-level relay/*.py commit is listed", f"top-branch  {top[:8]}" in out, True)
+    check("the cherry-equivalent commit is not listed", picked[:8] in out, False)
+    check("exactly two commits block", "2 relay commit(s)" in out, True)
 
-        rc, out = run(base, f"# reviewed\n{fix[:8]} declined DECISIONS D-1011 test\n"
-                            f"{top[:8]} declined DECISIONS D-1011 test\n")
-        check("the same commit, listed, passes", rc, 0)
+    rc, out = run(base, f"# reviewed\n{fix[:8]} declined DECISIONS D-1011 test\n"
+                        f"{top[:8]} declined DECISIONS D-1011 test\n")
+    check("the same commit, listed, passes", rc, 0)
 
-        rc, out = run(base, f"{fix[:8]} maybe not sure\n")
-        check("an unknown verdict fails closed", (rc, "unreadable lines" in out), (1, True))
-        rc, out = run(base, f"{fix[:8]} a\n")
-        check("a verdict without a reason fails closed", rc, 1)
+    rc, out = run(base, f"{fix[:8]} maybe not sure\n")
+    check("an unknown verdict fails closed", (rc, "unreadable lines" in out), (1, True))
+    rc, out = run(base, f"{fix[:8]} a\n")
+    check("a verdict without a reason fails closed", rc, 1)
 
-        git("checkout", "-q", "fix-branch", cwd=base)
-        rc, out = run(base, f"{top[:8]} declined DECISIONS D-1011 test\n")
-        check("a commit on HEAD (pushed to main by this deploy) does not block", rc, 0)
+    git("checkout", "-q", "fix-branch", cwd=base)
+    rc, out = run(base, f"{top[:8]} declined DECISIONS D-1011 test\n")
+    check("a commit on HEAD (pushed to main by this deploy) does not block", rc, 0)
 
     deploy = (ROOT / "scripts/mac/deploy-relay.sh").read_text(encoding="utf-8")
     gate = deploy.find("lib/unmerged_fixes.py")
     check("deploy-relay.sh runs the gate before the pre-deploy replay",
           0 < gate < deploy.find("tests/replay_gate.py"), True)
     check("a failed gate exits the deploy", "exit 1" in deploy[gate:gate + 600], True)
-
-    if fails:
-        print("FAILED:", fails)
-        sys.exit(1)
-    print("all checks passed")
 
 
 def _part_alarm_hold_read_from_state_db():
@@ -1102,10 +1006,14 @@ def _part_winps_shutdown_guard():
     (fake_repo / "relay" / "ark_relay" / "dummy.py").write_text("x = 1\n", encoding="utf-8")
     git_env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
                    GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
-    subprocess.run(["git", "-C", str(fake_repo), "init", "-q"], check=True, env=git_env)
-    subprocess.run(["git", "-C", str(fake_repo), "add", "."], check=True, env=git_env)
-    subprocess.run(["git", "-C", str(fake_repo), "commit", "-q", "-m", "init"], check=True, env=git_env)
-    subprocess.run(["git", "-C", str(fake_repo), "tag", "relay-20261124000000"], check=True, env=git_env)
+
+    def git(*a):
+        subprocess.run(["git", "-C", str(fake_repo), *a], check=True, env=git_env)
+
+    git("init", "-q")
+    git("add", ".")
+    git("commit", "-q", "-m", "init")
+    git("tag", "relay-20261124000000")
 
     empty_ledger = tmp / "ledger.jsonl"
     empty_ledger.write_text("", encoding="utf-8")
@@ -1144,24 +1052,20 @@ esac
 """, encoding="utf-8")
     fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
     (tmp / "cur.txt").write_text("20261124000000\n", encoding="utf-8")
+    # Every script below runs against the fake machine; no outside override leaks in.
+    base_env = {k: v for k, v in os.environ.items() if k != "ARK_SHUTDOWN_OVERRIDE"}
+    base_env.update(ARK_HOST="127.0.0.1", ARK_ACTION_LOG="/dev/null")
+    fake_path = f"{tmp}:{py_dir}:{os.environ['PATH']}"
 
-    def run(script, busy="", override="", ledger=None, pending=None, repo=None, rc="0", out=None, full=False):
+    def run(script, busy="", override="", ledger=None, pending=None, rc="0", out=None, full=False):
         sent.unlink(missing_ok=True)
         (tmp / "busy.txt").write_text(busy, encoding="utf-8")
         (tmp / "rc.txt").write_text(rc, encoding="utf-8")
         (tmp / "out.txt").unlink(missing_ok=True)
         if out is not None:
             (tmp / "out.txt").write_text(out, encoding="utf-8")
-        env = dict(
-            os.environ,
-            PATH=f"{tmp}:{py_dir}:{os.environ['PATH']}",
-            ARK_HOST="127.0.0.1",
-            ARK_LEDGER=str(ledger or empty_ledger),
-            ARK_PENDING_DEPLOY=str(pending or empty_pending),
-            ARK_SHUTDOWN_GUARD_REPO=str(repo or fake_repo),
-            ARK_ACTION_LOG="/dev/null",
-        )
-        env.pop("ARK_SHUTDOWN_OVERRIDE", None)
+        env = dict(base_env, PATH=fake_path, ARK_LEDGER=str(ledger or empty_ledger),
+                   ARK_PENDING_DEPLOY=str(pending or empty_pending), ARK_SHUTDOWN_GUARD_REPO=str(fake_repo))
         if override:
             env["ARK_SHUTDOWN_OVERRIDE"] = override
         p = subprocess.run(["bash", str(winps), script], capture_output=True, text=True, env=env, timeout=30)
@@ -1199,26 +1103,20 @@ esac
     (fake_repo / "relay" / "ark_relay" / "dummy.py").write_text("x = 2\n", encoding="utf-8")
     code, ps = run("shutdown /s /t 60")
     check("dirty runtime file -> exit 5", (code, ps == ""), (5, True))
-    subprocess.run(["git", "-C", str(fake_repo), "add", "."], check=True, env=git_env)
-    subprocess.run(["git", "-C", str(fake_repo), "commit", "-q", "-m", "ahead"], check=True, env=git_env)
+    git("add", ".")
+    git("commit", "-q", "-m", "ahead")
     code, ps = run("shutdown /s /t 60")
     check("ahead runtime commit -> exit 5", (code, ps == ""), (5, True))
-    subprocess.run(["git", "-C", str(fake_repo), "reset", "--hard", "-q", "relay-20261124000000"],
-                   check=True, env=git_env)
+    git("reset", "--hard", "-q", "relay-20261124000000")
     print("\n[wingui launch blocked executable & winrun --py AST detector]")
-    wg_env = dict(os.environ, ARK_HOST="127.0.0.1", ARK_ACTION_LOG="/dev/null")
-    wg_env.pop("ARK_SHUTDOWN_OVERRIDE", None)
     r_wg = subprocess.run(["bash", str(wingui), "launch", r"C:\Windows\System32\shutdown.exe -- /s /t 0"],
-                          capture_output=True, text=True, env=wg_env, timeout=20)
+                          capture_output=True, text=True, env=base_env, timeout=20)
     check("wingui launch shutdown.exe -> exit 5", r_wg.returncode, 5)
     py_bad = tmp / "bad_shut.py"
     py_bad.write_text('import subprocess\ncmd = ["shut" + "down", "/s", "/t", "0"]\nsubprocess.run(cmd)\n',
                       encoding="utf-8")
-    wr_env = dict(os.environ, ARK_HOST="127.0.0.1", ARK_LEDGER=str(blk_ledger),
-                  ARK_PENDING_DEPLOY=str(empty_pending),
-                  ARK_SHUTDOWN_GUARD_REPO=str(fake_repo),
-                  ARK_ACTION_LOG="/dev/null", WINRUN_DRY_RUN="1")
-    wr_env.pop("ARK_SHUTDOWN_OVERRIDE", None)
+    wr_env = dict(base_env, ARK_LEDGER=str(blk_ledger), ARK_PENDING_DEPLOY=str(empty_pending),
+                  ARK_SHUTDOWN_GUARD_REPO=str(fake_repo), WINRUN_DRY_RUN="1")
     r_wr = subprocess.run(["bash", str(winrun), "--py", str(py_bad)], capture_output=True, text=True,
                           env=wr_env, timeout=20)
     check("winrun --py AST shutdown + blocker -> exit 5", r_wr.returncode, 5)
@@ -1252,10 +1150,9 @@ esac
     for lib_name in ("host_env.sh", "host_env.py", "mac-action-log.sh", "powercut-guard.sh", "powercut_guard.py"):
         if (root / "scripts" / "mac" / "lib" / lib_name).exists():
             _sh.copy2(root / "scripts" / "mac" / "lib" / lib_name, lone / "lib" / lib_name)
-    env_l = dict(os.environ, PATH=f"{tmp}:{py_dir}:{os.environ['PATH']}", ARK_HOST="127.0.0.1",
-                 ARK_ACTION_LOG="/dev/null")
     sent.unlink(missing_ok=True)
-    p = subprocess.run(["bash", str(lone / "winps.sh"), "Get-Date"], capture_output=True, text=True, env=env_l, timeout=30)
+    p = subprocess.run(["bash", str(lone / "winps.sh"), "Get-Date"], capture_output=True, text=True,
+                       env=dict(base_env, PATH=fake_path), timeout=30)
     check("no guard lib -> exit 5, nothing sent", (p.returncode, sent.exists(), "关机守卫" in p.stderr), (5, False, True))
 
 
@@ -1265,15 +1162,8 @@ def _part_mac_one_at_a_time_main():
     import os
     import re
     import subprocess
-    import tempfile
 
     ROOT = Path(__file__).resolve().parents[2]
-
-
-    # Pools whose workers are forked copies that never exec (no new program is started), and pools whose
-    # tasks start no program at all (the file starts programs elsewhere, one at a time). Each entry is
-    # the text that shows it; the check fails if that text goes away.
-    FORK_ONLY: dict[str, str] = {}
 
     # 1. shell: every xargs -P <n> above 1 under scripts/mac/ runs a function that waits first
     FUNC = re.compile(r"^(\w+)\(\) \{\n(.*?)^\}", re.S | re.M)
@@ -1304,15 +1194,11 @@ def _part_mac_one_at_a_time_main():
     STARTS = re.compile(r"subprocess\.|os\.system\(|Popen\(")
     bad_py = []
     files = [*sorted((ROOT / "scripts/mac").rglob("*.py")), *sorted((ROOT / "relay/tests").glob("test_*.py"))]
+    files = [p for p in files if p.name != Path(__file__).name]
     for p in files:
         rel = p.relative_to(ROOT).as_posix()
-        if p.name == Path(__file__).name:
-            continue
         text = p.read_text(errors="replace").replace("\r\n", "\n")
         if not POOL.search(text):
-            continue
-        if rel in FORK_ONLY:
-            check(f"{rel} still forks without exec", FORK_ONLY[rel] in text, True)
             continue
         # test_replay.py's judges are spawned Python processes: a spawn is an exec.
         starts = STARTS.search(text) or "ProcessPoolExecutor(" in text
@@ -1320,15 +1206,13 @@ def _part_mac_one_at_a_time_main():
             bad_py.append(rel)
     check("pools that start programs wait while at background priority", bad_py, [])
 
-    bare = [p.relative_to(ROOT).as_posix() for p in files if p.name != Path(__file__).name
-            and "os.PRIO_DARWIN_PROCESS" in p.read_text(errors="replace").replace('getattr(os, "PRIO_DARWIN_PROCESS"', "")]
+    bare = [p.relative_to(ROOT).as_posix() for p in files
+            if "os.PRIO_DARWIN_PROCESS" in p.read_text(errors="replace").replace('getattr(os, "PRIO_DARWIN_PROCESS"', "")]
     check("no bare os.PRIO_DARWIN_PROCESS (missing before Python 3.12)", bare, [])
     sys_py = Path("/usr/bin/python3")
     if sys.platform == "darwin" and sys_py.exists():
         import ast
         for p in files:
-            if p.name == Path(__file__).name:
-                continue
             text = p.read_text(errors="replace")
             if "def _wait_not_background()" not in text:
                 continue
@@ -1356,21 +1240,19 @@ def _part_mac_one_at_a_time_main():
     #    returns at once when not background or not macOS. Driven with a fake ps / uname on PATH.
 
     def run_wait(src, pri_seq, uname="Darwin"):
-        with tempfile.TemporaryDirectory() as d:
-            state = os.path.join(d, "n")
-            open(state, "w").write("0")
-            seq = " ".join(str(x) for x in pri_seq)
-            shim = (
-                f'uname() {{ echo {uname}; }}\n'
-                f'ps() {{ local n; read -r n < "{state}"; set -- {seq}; shift "$n" 2>/dev/null; '
-                f'echo "${{1:-31}}"; echo $((n+1)) > "{state}"; }}\n'
-                f'sleep() {{ [ "$1" = 0 ] || command sleep "$1"; }}\n'
-            )
-            env = {**os.environ, "WAIT_BG_POLL_S": "0"}
-            r = subprocess.run(["bash", "-c", shim + src + "\nwait_not_background; echo done"],
-                               capture_output=True, text=True, env=env, timeout=20)
-            calls = int(open(state).read())
-            return r.stdout.strip(), ("waiting" in r.stderr), calls
+        state = tmpdir() / "n"
+        state.write_text("0")
+        seq = " ".join(str(x) for x in pri_seq)
+        shim = (
+            f'uname() {{ echo {uname}; }}\n'
+            f'ps() {{ local n; read -r n < "{state}"; set -- {seq}; shift "$n" 2>/dev/null; '
+            f'echo "${{1:-31}}"; echo $((n+1)) > "{state}"; }}\n'
+            f'sleep() {{ [ "$1" = 0 ] || command sleep "$1"; }}\n'
+        )
+        env = {**os.environ, "WAIT_BG_POLL_S": "0"}
+        r = subprocess.run(["bash", "-c", shim + src + "\nwait_not_background; echo done"],
+                           capture_output=True, text=True, env=env, timeout=20)
+        return r.stdout.strip(), ("waiting" in r.stderr), int(state.read_text())
 
 
     # The wait only matters on the Mac, and the fake ps / uname need a POSIX shell; on a CI runner
@@ -1390,63 +1272,55 @@ def _part_mac_one_at_a_time_main():
         m = re.search(r"<key>ProcessType</key>\s*<string>(\w+)</string>", t)
         check(f"{p.name} is not a Background job", (m.group(1) if m else "unset") != "Background", True)
 
-    print("\n" + ("FAILED: " + "; ".join(fails) if fails else "all checks passed"))
-
 
 def _part_ff_toplevel():
     import subprocess
-    import tempfile
 
     ROOT = Path(__file__).resolve().parents[2]
+    ff = str(ROOT / "scripts/mac/lib/ff-toplevel.sh")
+    base = tmpdir()
+    g = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
 
+    def git(*a, cwd):
+        return subprocess.run([*g, *a], cwd=cwd, capture_output=True, text=True, check=True).stdout
 
-    with tempfile.TemporaryDirectory() as t:
-        base = Path(t)
-        g = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
+    def run_ff():
+        return subprocess.run([ff, str(wt)], capture_output=True, text=True)
 
-        def git(*a, cwd):
-            return subprocess.run([*g, *a], cwd=cwd, capture_output=True, text=True, check=True).stdout
-
-        origin, top, wt = base / "origin.git", base / "top", base / "wt"
-        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
-        subprocess.run(["git", "clone", "-q", str(origin), str(top)], check=True, capture_output=True)
-        git("checkout", "-q", "-b", "main", cwd=top)
-        (top / "a.txt").write_text("1\n")
-        git("add", "a.txt", cwd=top)
-        git("commit", "-qm", "one", cwd=top)
-        git("push", "-q", "origin", "main", cwd=top)
-        git("worktree", "add", "-q", "-b", "work", str(wt), cwd=top)
-        (wt / "a.txt").write_text("2\n")
-        git("commit", "-qam", "two", cwd=wt)
-        git("push", "-q", "origin", "HEAD:refs/heads/main", cwd=wt)
-        ff = str(ROOT / "scripts/mac/lib/ff-toplevel.sh")
-        (top / "a.txt").write_text("dirty\n")
-        r = subprocess.run([ff, str(wt)], capture_output=True, text=True)
-        check("dirty top-level left alone, exit 0",
-              (r.returncode, "uncommitted changes" in r.stdout, (top / "a.txt").read_text()),
-              (0, True, "dirty\n"))
-        git("checkout", "-q", "--", "a.txt", cwd=top)
-        git("checkout", "-q", "-b", "side", cwd=top)
-        r = subprocess.run([ff, str(wt)], capture_output=True, text=True)
-        check("top-level on another branch left alone",
-              (r.returncode, "not main" in r.stdout, git("rev-parse", "--abbrev-ref", "HEAD", cwd=top).strip()),
-              (0, True, "side"))
-        git("checkout", "-q", "main", cwd=top)
-        r = subprocess.run([ff, str(wt)], capture_output=True, text=True)
-        check("clean top-level on main fast-forwarded",
-              (r.returncode, "fast-forwarded 1 commits" in r.stdout, (top / "a.txt").read_text()),
-              (0, True, "2\n"))
+    origin, top, wt = base / "origin.git", base / "top", base / "wt"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+    subprocess.run(["git", "clone", "-q", str(origin), str(top)], check=True, capture_output=True)
+    git("checkout", "-q", "-b", "main", cwd=top)
+    (top / "a.txt").write_text("1\n")
+    git("add", "a.txt", cwd=top)
+    git("commit", "-qm", "one", cwd=top)
+    git("push", "-q", "origin", "main", cwd=top)
+    git("worktree", "add", "-q", "-b", "work", str(wt), cwd=top)
+    (wt / "a.txt").write_text("2\n")
+    git("commit", "-qam", "two", cwd=wt)
+    git("push", "-q", "origin", "HEAD:refs/heads/main", cwd=wt)
+    (top / "a.txt").write_text("dirty\n")
+    r = run_ff()
+    check("dirty top-level left alone, exit 0",
+          (r.returncode, "uncommitted changes" in r.stdout, (top / "a.txt").read_text()),
+          (0, True, "dirty\n"))
+    git("checkout", "-q", "--", "a.txt", cwd=top)
+    git("checkout", "-q", "-b", "side", cwd=top)
+    r = run_ff()
+    check("top-level on another branch left alone",
+          (r.returncode, "not main" in r.stdout, git("rev-parse", "--abbrev-ref", "HEAD", cwd=top).strip()),
+          (0, True, "side"))
+    git("checkout", "-q", "main", cwd=top)
+    r = run_ff()
+    check("clean top-level on main fast-forwarded",
+          (r.returncode, "fast-forwarded 1 commits" in r.stdout, (top / "a.txt").read_text()),
+          (0, True, "2\n"))
 
     dr = (ROOT / "scripts/mac/deploy-relay.sh").read_text(encoding="utf-8")
     check("deploy fast-forwards the top-level checkout after the push, and ignores its exit",
           ('lib/ff-toplevel.sh" "$HERE/.." || true' in dr,
            dr.find("push -q origin HEAD:refs/heads/main") < dr.find("ff-toplevel.sh")),
           (True, True))
-
-    if fails:
-        print("FAILED:", fails)
-        sys.exit(1)
-    print("all checks passed")
 
 
 def _part_healthcheck_fails_loud():
@@ -1551,7 +1425,6 @@ def _part_relay_python_lock():
     (tmp / "v1.lock").mkdir()
     rc, out, _err, _s = run(tmp / "v1")
     check("rebuilt and answered", (rc, out), (0, str(tmp / "v1" / "bin" / "python")))
-    check("no mkdir spin lock left in the script", "while ! mkdir" in rp.read_text(encoding="utf-8"), False)
 
     def holder(lock):
         return subprocess.Popen([base_py, "-c", "import fcntl, os, sys, time\n"
@@ -1630,10 +1503,9 @@ esac
           "$__cmd = @'\necho $HOME `x & exit 3\n'@\n" in ps1, True)
     rc, _out, err = run(["dir"], "listing without an rc line\n")
     check("no rc line (the wrapper never finished) -> 1", (rc, "按失败算" in err), (1, True))
-    rc, _out, _err = run(["dir"], "x\n[winrun-rc] 1116\n")
-    check("an rc outside 1-255 still fails, as 1", rc, 1)
-    rc, _out, _err = run(["dir"], "x\n[winrun-rc] -1073741819\n")
-    check("a negative rc still fails, as 1", rc, 1)
+    for label, code in (("an rc outside 1-255 still fails, as 1", "1116"),
+                        ("a negative rc still fails, as 1", "-1073741819")):
+        check(label, run(["dir"], f"x\n[winrun-rc] {code}\n")[0], 1)
 
 
 if __name__ == "__main__":

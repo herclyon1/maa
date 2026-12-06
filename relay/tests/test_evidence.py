@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 # ruff: noqa: PLC0415
+import ast
 import logging
 import sys
 from pathlib import Path
@@ -37,6 +38,17 @@ def _relay_sources(*top):
     return sorted(p for p in (RELAY / "ark_relay").rglob("*.py") if "okww_files" not in p.parts) + [RELAY / f for f in top]
 
 
+_TREES: dict = {}     # path -> (its module, its nodes), kept across parts: three scans read the same sources
+
+
+def _tree(path: Path) -> "tuple[ast.Module, list[ast.AST]]":
+    """`path` parsed, and every node in it in ast.walk order: once per run (the static scans only read them)."""
+    if path not in _TREES:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        _TREES[path] = tree, list(ast.walk(tree))
+    return _TREES[path]
+
+
 def _threads(*threads):
     """Start these threads and join each (5 s at most)."""
     for th in threads:
@@ -64,6 +76,7 @@ class _Log:
 
 def _part_evidence_main():  # noqa: C901
     """Evidence bundles must match what the projects' own export buttons produce."""
+    import functools
     import json
     import os
     import random
@@ -104,6 +117,9 @@ def _part_evidence_main():  # noqa: C901
     vd.mkdir()
     rnd = random.Random(7)
     big = []
+    # The three splits re-read the same blobs and _volumes deflates a file again when it opens the next
+    # volume: each file is deflated once here (the same sizes; 41 of 162 MB of zlib work were repeats).
+    real_measure, ev._measure_compressed = ev._measure_compressed, functools.cache(ev._measure_compressed)
     for k in range(4):
         p = vd / f"blob{k}.dmp"                      # .dmp: estimated as-is, incompressible content
         p.write_bytes(rnd.randbytes(10_000_000))
@@ -120,6 +136,7 @@ def _part_evidence_main():  # noqa: C901
     small.write_bytes(rnd.randbytes(1_000_000))
     vols = ev._volumes(big[:1] + [(rndlog, rndlog.name), (small, small.name)], ev.MAAEND_MAX_VOLUME)
     check("估算太乐观的那个文件仍进本卷（MXU 也是），但之后按真实字节切卷", [len(v) for v in vols], [2, 1])
+    ev._measure_compressed = real_measure
 
     print("\n[bundle_maaend 真的打包：名字、编号宽度、文件都进去]")
     small = tmpdir() / "mx"
@@ -186,11 +203,6 @@ def _part_evidence_main():  # noqa: C901
 
     print("\n[上游源码钉住了：一变就报]")
     pinned = {p.path: p for p in ev.PINS}
-    def same(url):
-        for p in ev.PINS:
-            if p.path in url:
-                return b"same-as-pinned"
-        raise OSError
     changed, unreachable = ev.check_sources(fetch=lambda url: b"not the pinned bytes")
     check("内容不一样＝三处都报变了", len(changed), 3)
     changed, unreachable = ev.check_sources(fetch=lambda url: (_ for _ in ()).throw(OSError("down")))
@@ -348,8 +360,7 @@ def _part_evidence_main():  # noqa: C901
     res = ev.save_and_upload(Cfg, "MAA", "2026-09-11/arknights/MAA-17-30-00", window=ALL, uploader=FakeUp())
     check("两个分卷进一个压缩包，传的只有这一个文件", (len(res["files"]), len(res["uploaded"]), res["archive"]),
           (2, 1, "MAA-2026-09-11_arknights_MAA-17-30-00.zip"))
-    import zipfile as _zf
-    inner = _zf.ZipFile(Cfg.state_dir / "evidence" / "2026-09-11_arknights_MAA-17-30-00" / res["archive"]).namelist()
+    inner = zipfile.ZipFile(Cfg.state_dir / "evidence" / "2026-09-11_arknights_MAA-17-30-00" / res["archive"]).namelist()
     check("压缩包里就是上游格式的那几个文件，原样不动", sorted(inner), sorted(res["files"]))
     check("有下载页", res.get("page"), "https://gofile.io/d/x")
     idx = (Cfg.state_dir / "evidence" / "index.jsonl").read_text(encoding="utf-8").strip().splitlines()
@@ -690,14 +701,10 @@ def _part_evidence_daily_silent():
         ed.env = lambda _p: {"COS_SECRET_ID": "i", "COS_SECRET_KEY": "k",
                                            "COS_BUCKET": "b-1", "COS_REGION": "ap-shanghai"}
         ed.cos_get = cos_get
-        old = sys.argv
         sys.argv = ["evidence_pull.py", "--daily", "2026-10-10"]
         out = io.StringIO()
-        try:
-            with contextlib.redirect_stdout(out):
-                rc = ed.main()
-        finally:
-            sys.argv = old
+        with contextlib.redirect_stdout(out):
+            rc = ed.main()
         return rc, out.getvalue()
 
     print("[both logs fetched]")
@@ -1060,8 +1067,6 @@ def _part_evidence_saved_count():
     check("one 🗂️ line", len(saved), 1)
     check("it counts the 14 files in the bundle", bool(saved) and "里面 14 个文件" in saved[0], True)
     check("not the one upload", bool(saved) and "里面 1 个文件" in saved[0], False)
-
-    print("\n" + (f"✗ {len(fails)} failed" if fails else "all checks passed"))
 
 
 def _part_error_evidence():
@@ -1430,23 +1435,17 @@ def _part_error_evidence():
     check("two passes were handed to the thread", len(started), 2)
 
     seen = Rows()
-    undo = _grabbing(error_evidence._log_error_evidence, seen, logging.INFO)
-    real_uploader = error_evidence._daily_uploader
-    try:
-        ok_cos = FakeCos()
-        error_evidence._daily_uploader = lambda cfg: ok_cos
-        error_evidence._run_backfill(cfg_bf, NOW)
-        check("each object sent is one INFO line saying what COS lacked", [(lv, "没有" in m and "补传上去" in m) for lv, m in seen.rows],
-              [("INFO", True)] * 4)       # D1..D4: every day bf_log holds, inside the default week
-        del seen.rows[:]
-        error_evidence._daily_uploader = lambda cfg: FakeCos(size_fail=OSError("getaddrinfo failed"))
-        error_evidence._run_backfill(cfg_bf, NOW)
-        check("a pass that could not finish is one WARNING (the group hears it)", [lv for lv, _m in seen.rows], ["WARNING"])
-        check("……and its push names the cause in plain words", "域名解析失败" in texts.relay_error_body("ark.error_evidence", seen.rows[0][1], "09:52"), True)
-    finally:
-        error_evidence._daily_uploader = real_uploader
-        undo()
-        error_evidence._backfill.update(day=None, thread=None)
+    _grabbing(error_evidence._log_error_evidence, seen, logging.INFO)
+    ok_cos = FakeCos()
+    error_evidence._daily_uploader = lambda cfg: ok_cos
+    error_evidence._run_backfill(cfg_bf, NOW)
+    check("each object sent is one INFO line saying what COS lacked", [(lv, "没有" in m and "补传上去" in m) for lv, m in seen.rows],
+          [("INFO", True)] * 4)       # D1..D4: every day bf_log holds, inside the default week
+    del seen.rows[:]
+    error_evidence._daily_uploader = lambda cfg: FakeCos(size_fail=OSError("getaddrinfo failed"))
+    error_evidence._run_backfill(cfg_bf, NOW)
+    check("a pass that could not finish is one WARNING (the group hears it)", [lv for lv, _m in seen.rows], ["WARNING"])
+    check("……and its push names the cause in plain words", "域名解析失败" in texts.relay_error_body("ark.error_evidence", seen.rows[0][1], "09:52"), True)
 
 
 def _part_game_evidence():
@@ -1948,7 +1947,7 @@ def _part_task_shots():
     check("no second upload at alarm time", len(up.files), 1)
 
     print("\n[final alarm with no link: _ship_evidence once before the send; still nothing -> one line in the body]")
-    calls, real_ship = [], handle._ship_evidence
+    calls = []
 
     def ship(page):
         """_ship_evidence that records the call and lands `page` ("" = the upload failed again)."""
@@ -1995,7 +1994,6 @@ def _part_task_shots():
     got = flush(e)
     check("tried once", len(calls), 1)
     check("line in the body", bool(got) and texts.EVIDENCE_NOT_SHIPPED in got[0][1], True)
-    handle._ship_evidence = real_ship
 
 
 def _part_tacet_shots():
@@ -2114,8 +2112,6 @@ def _part_tacet_shots():
 
 def _part_self_attrs_main():  # noqa: C901
     """Every `self.x` used in the relay must actually exist."""
-    import ast
-
     ROOT = RELAY
     # Names that genuinely come from somewhere this file cannot see.
     INHERITED = {
@@ -2163,13 +2159,13 @@ def _part_self_attrs_main():  # noqa: C901
     class Index:
         """Top-level classes and `from ... import` bindings of every scanned module."""
 
-        def __init__(self, trees: dict[str, tuple[ast.Module, bool]]):
+        def __init__(self, trees: dict[str, tuple[ast.Module, list[ast.AST], bool]]):
             self.classes: dict[str, dict[str, ast.ClassDef]] = {}
             self.imports: dict[str, dict[str, tuple[str, str]]] = {}
-            for mod, (tree, is_pkg) in trees.items():
+            for mod, (tree, nodes, is_pkg) in trees.items():
                 self.classes[mod] = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
                 imps: dict[str, tuple[str, str]] = {}
-                for node in ast.walk(tree):
+                for node in nodes:
                     if isinstance(node, ast.ImportFrom):
                         src = node.module or ""
                         if node.level:
@@ -2210,12 +2206,11 @@ def _part_self_attrs_main():  # noqa: C901
     files = sorted(_relay_sources("service.py", "boot_stages.py"))
     if not require(f"至少扫到 20 个文件（扫到 {len(files)} 个；少了就是路径不对或目录改名了）", len(files) >= 20):
         return
-    trees = {module_name(f): (ast.parse(f.read_text(encoding="utf-8"), filename=str(f)), f.name == "__init__.py")
-             for f in files}
+    trees = {module_name(f): (*_tree(f), f.name == "__init__.py") for f in files}
     index, problems, checked = Index(trees), [], 0
     for f in files:
         mod = module_name(f)
-        for cls in [n for n in ast.walk(trees[mod][0]) if isinstance(n, ast.ClassDef)]:
+        for cls in [n for n in trees[mod][1] if isinstance(n, ast.ClassDef)]:
             checked += 1
             known = defined_names(cls) | INHERITED.get(cls.name, set()) | index.inherited(mod, cls)
             problems += [f"{f.relative_to(ROOT)}:{line} {cls.name}.{attr} 用了但没定义"
@@ -2226,7 +2221,6 @@ def _part_self_attrs_main():  # noqa: C901
 def _part_self_heal_red():
     """Every fault that fixed itself, and so stays out of the group, leaves a red item in the technical log.
     """
-    import ast
     import importlib.util
     import os
     import types
@@ -2313,8 +2307,7 @@ def _part_self_heal_red():
     for path in sorted(RELAY.rglob("*.py")):
         if "tests" in path.relative_to(RELAY).parts:
             continue
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
+        for node in _tree(path)[1]:
             if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                     and node.func.attr == "recovered" and not node.args and not node.keywords):
                 hits.append(f"{path.relative_to(RELAY)}:{node.lineno}")
@@ -2325,7 +2318,6 @@ def _part_self_heal_red():
 
 
 def _part_undefined_names():  # noqa: C901
-    import ast
     import builtins
 
     ROOT = RELAY
@@ -2376,6 +2368,10 @@ def _part_undefined_names():  # noqa: C901
             targets(node.target)
         return out
 
+    BINDERS = (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.NamedExpr, ast.For, ast.AsyncFor, ast.With, ast.AsyncWith,
+               ast.ExceptHandler, ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
+               ast.Global, ast.Nonlocal, ast.comprehension)
+
     def _scope_binds(scope: ast.AST) -> set[str]:
         """一个作用域里绑定的全部名字。子作用域的函数体不算，但它们的**名字**算。"""
         out: set[str] = set()
@@ -2391,7 +2387,8 @@ def _part_undefined_names():  # noqa: C901
             ast.iter_child_nodes(scope))
 
         def walk(n, top=False):
-            out.update(_bound_by(n))
+            if isinstance(n, BINDERS):          # every other node binds nothing (_bound_by gives set())
+                out.update(_bound_by(n))
             # 不下钻进子作用域的函数体——那是它自己的事
             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef,
                               ast.Lambda, ast.ClassDef)) and not top:
@@ -2431,16 +2428,15 @@ def _part_undefined_names():  # noqa: C901
         return
     files = [f for f in files if f.exists()]
     for f in files:
-        _check_scope(ast.parse(f.read_text(encoding="utf-8"), filename=str(f)), BUILTINS, f)
+        _check_scope(_tree(f)[0], BUILTINS, f)
     check(f"[裸名字检查] {len(files)} 个文件：没有未定义的裸名字", FAILED, [])
 
 
 def _part_module_table():
     import re
 
-    ROOT = Path(__file__).resolve().parents[1]
-    doc = (ROOT / "README.md").read_text(encoding="utf-8")
-    mods = {p.stem for p in [p for p in (ROOT / "ark_relay").rglob("*.py")
+    doc = (RELAY / "README.md").read_text(encoding="utf-8")
+    mods = {p.stem for p in [p for p in (RELAY / "ark_relay").rglob("*.py")
                             if not {"okww_files", "phone_parts"} & set(p.parts)]
             if not p.stem.startswith("_")} | {"service"}
 
@@ -2533,10 +2529,8 @@ def _part_parts():
 
 def _part_scripts_relay_attrs():
     """Every name the helper scripts read off an ark_relay module still exists there."""
-    import ast
     import importlib
     import inspect
-
 
     ROOT = Path(__file__).resolve().parents[2]
     DIRS = [ROOT / "scripts" / "windows", ROOT / "scripts" / "mac" / "lib"]
@@ -2650,64 +2644,58 @@ def _part_scripts_running_asks_automas():
     check("v5.9 全部终态 → MaaEnd 不在跑", engine._script_unfinished(V59_DONE, "MaaEnd"), False)
 
     # Redbutton reads v5.9 task labels too
-    real_open = urllib.request.urlopen
+    urllib.request.urlopen = lambda *a, **k: _Resp(V59)
+    check("v5.9 红按钮读出任务名称", redbutton._estop_live_tasks(),
+          [("41453325-c293-4d0d-a6a2-779b58d52477", "MAA、OK-WW、MaaEnd")])
+
+    # Timeout talking to AUTO-MAS -> alive & busy within 3 min cap, falls back after cap
+    calls = []
+
+    def _timeout(*a, **k):
+        calls.append(1)
+        raise TimeoutError("timed out")
+
+    engine._SNAP_TIMEOUT.update(since=None, capped_logged=False)
+    urllib.request.urlopen = _timeout
+    check("超时（直抛 TimeoutError）→ 判在跑", engine._automas_busy(), True)
+
+    def _url_timeout(*a, **k):
+        calls.append(1)
+        raise urllib.error.URLError(TimeoutError("timed out"))
+
+    urllib.request.urlopen = _url_timeout
+    check("超时（URLError 包 TimeoutError）→ 判在跑", engine._automas_busy(), True)
+
+    # _script_running returns True on timeout in ONE call without paying a second timeout
+    real_win = engine.config.IS_WINDOWS
     try:
+        engine.config.IS_WINDOWS = True
+        calls.clear()
+        dummy = object.__new__(engine.Engine)
+        dummy._scripts_running = lambda: (_ for _ in ()).throw(AssertionError("should not fall back on timeout"))
+        check("单脚本超时直接判在跑且不重问", (dummy._script_running("MaaEnd"), len(calls)), (True, 1))
+
+        # Consecutive timeouts past 3 min (e.g. 4 min) -> stop claiming busy and fall back
+        engine._SNAP_TIMEOUT["since"] = time.monotonic() - 240.0
+        check("连续超时 4 分钟 → _automas_busy 返回 None 退回进程表", engine._automas_busy(), None)
+        fallback_hit = []
+        dummy._scripts_running = lambda: (fallback_hit.append(1) or False)
+        check("连续超时 4 分钟 → _script_running 退回查进程表",
+              (dummy._script_running("MaaEnd"), len(fallback_hit)), (False, 1))
+
+        # Once AUTO-MAS answers 200 OK again, timeout streak resets cleanly
         urllib.request.urlopen = lambda *a, **k: _Resp(V59)
-        check("v5.9 红按钮读出任务名称", redbutton._estop_live_tasks(),
-              [("41453325-c293-4d0d-a6a2-779b58d52477", "MAA、OK-WW、MaaEnd")])
-
-        # Timeout talking to AUTO-MAS -> alive & busy within 3 min cap, falls back after cap
-        calls = []
-
-        def _timeout(*a, **k):
-            calls.append(1)
-            raise TimeoutError("timed out")
-
-        engine._SNAP_TIMEOUT.update(since=None, capped_logged=False)
+        check("接口恢复正常 → 重置连续超时计时", engine._automas_busy(), True)
+        check("连续超时起点已清空", engine._SNAP_TIMEOUT["since"], None)
         urllib.request.urlopen = _timeout
-        check("超时（直抛 TimeoutError）→ 判在跑", engine._automas_busy(), True)
-
-        def _url_timeout(*a, **k):
-            calls.append(1)
-            raise urllib.error.URLError(TimeoutError("timed out"))
-
-        urllib.request.urlopen = _url_timeout
-        check("超时（URLError 包 TimeoutError）→ 判在跑", engine._automas_busy(), True)
-
-        # _script_running returns True on timeout in ONE call without paying a second timeout
-        real_win = engine.config.IS_WINDOWS
-        try:
-            engine.config.IS_WINDOWS = True
-            calls.clear()
-            dummy = object.__new__(engine.Engine)
-            dummy._scripts_running = lambda: (_ for _ in ()).throw(AssertionError("should not fall back on timeout"))
-            check("单脚本超时直接判在跑且不重问", (dummy._script_running("MaaEnd"), len(calls)), (True, 1))
-
-            # Consecutive timeouts past 3 min (e.g. 4 min) -> stop claiming busy and fall back
-            engine._SNAP_TIMEOUT["since"] = time.monotonic() - 240.0
-            check("连续超时 4 分钟 → _automas_busy 返回 None 退回进程表", engine._automas_busy(), None)
-            fallback_hit = []
-            dummy._scripts_running = lambda: (fallback_hit.append(1) or False)
-            check("连续超时 4 分钟 → _script_running 退回查进程表",
-                  (dummy._script_running("MaaEnd"), len(fallback_hit)), (False, 1))
-
-            # Once AUTO-MAS answers 200 OK again, timeout streak resets cleanly
-            urllib.request.urlopen = lambda *a, **k: _Resp(V59)
-            check("接口恢复正常 → 重置连续超时计时", engine._automas_busy(), True)
-            check("连续超时起点已清空", engine._SNAP_TIMEOUT["since"], None)
-            urllib.request.urlopen = _timeout
-            check("恢复后再次短暂超时 → 重新判在跑", engine._automas_busy(), True)
-        finally:
-            engine.config.IS_WINDOWS = real_win
-
-        # Connection refused (AUTO-MAS down) -> None (falls back to tasklist)
-        urllib.request.urlopen = lambda *a, **k: (_ for _ in ()).throw(
-            urllib.error.URLError(ConnectionRefusedError("refused")))
-        check("连接被拒（后端没起）→ 返回 None 退回进程表", engine._automas_busy(), None)
+        check("恢复后再次短暂超时 → 重新判在跑", engine._automas_busy(), True)
     finally:
-        urllib.request.urlopen = real_open
-        engine._SCRIPTS_CACHE.update(at=-1e9, val=False)
-        engine._SNAP_TIMEOUT.update(since=None, capped_logged=False)
+        engine.config.IS_WINDOWS = real_win
+
+    # Connection refused (AUTO-MAS down) -> None (falls back to tasklist)
+    urllib.request.urlopen = lambda *a, **k: (_ for _ in ()).throw(
+        urllib.error.URLError(ConnectionRefusedError("refused")))
+    check("连接被拒（后端没起）→ 返回 None 退回进程表", engine._automas_busy(), None)
 
 
 def _part_scripts_cache_toctou():
@@ -2768,23 +2756,16 @@ def _part_scripts_cache_toctou():
         engine.forget_scripts_cache()
 
     print("\n[_script_running 超时期间被 forget_scripts_cache 打断：不把旧超时写进缓存]")
-    real_open = urllib.request.urlopen
     gate, go = race(lambda: object.__new__(engine.Engine)._script_running("MaaEnd"), engine.forget_scripts_cache)
-    try:
-        engine.config.IS_WINDOWS = True
-        urllib.request.urlopen = lambda *a, **k: (gate(), (_ for _ in ()).throw(TimeoutError("timed out")))
-        engine._SNAP_TIMEOUT.update(since=None, capped_logged=False)
-        engine.forget_scripts_cache()
-        reached, sr_result, sr_errors = go()
-        check("单脚本查快照已挂起", reached, True)
-        check("单脚本超时线程无异常", sr_errors, [])
-        check("单脚本超时仍保守返回 True", sr_result, [True])
-        check("代际已变，不把旧超时回写进缓存", engine._SCRIPTS_CACHE["at"] < 0, True)
-    finally:
-        engine.config.IS_WINDOWS = saved[0]
-        urllib.request.urlopen = real_open
-        engine._SNAP_TIMEOUT.update(since=None, capped_logged=False)
-        engine.forget_scripts_cache()
+    engine.config.IS_WINDOWS = True
+    urllib.request.urlopen = lambda *a, **k: (gate(), (_ for _ in ()).throw(TimeoutError("timed out")))
+    engine._SNAP_TIMEOUT.update(since=None, capped_logged=False)
+    engine.forget_scripts_cache()
+    reached, sr_result, sr_errors = go()
+    check("单脚本查快照已挂起", reached, True)
+    check("单脚本超时线程无异常", sr_errors, [])
+    check("单脚本超时仍保守返回 True", sr_result, [True])
+    check("代际已变，不把旧超时回写进缓存", engine._SCRIPTS_CACHE["at"] < 0, True)
 
 
 def _part_snap_timeout_thread_safety():
@@ -2797,7 +2778,6 @@ def _part_snap_timeout_thread_safety():
     from ark_relay.core import engine
 
     print("[_SNAP_TIMEOUT 跨线程并发超时/恢复：无 TypeError，封顶日志只记一次]")
-    real_open = urllib.request.urlopen
     race_errors: list[BaseException] = []
     barrier = threading.Barrier(6)
 
@@ -2818,39 +2798,33 @@ def _part_snap_timeout_thread_safety():
             race_errors.append(exc)
 
     grab = Lines()
-    undo = _grabbing(engine.log, grab, logging.INFO)
-    try:
-        urllib.request.urlopen = _race_open
-        engine._SNAP_TIMEOUT.update(since=None, capped_logged=False)
-        _threads(*[threading.Thread(target=_race_worker, name=f"snap-race-{i}") for i in range(6)])
-        check("并发读写 _SNAP_TIMEOUT 零异常（无 float - None TypeError）", race_errors, [])
+    _grabbing(engine.log, grab, logging.INFO)
+    urllib.request.urlopen = _race_open
+    engine._SNAP_TIMEOUT.update(since=None, capped_logged=False)
+    _threads(*[threading.Thread(target=_race_worker, name=f"snap-race-{i}") for i in range(6)])
+    check("并发读写 _SNAP_TIMEOUT 零异常（无 float - None TypeError）", race_errors, [])
 
-        # Capped log fires exactly once under concurrent timeouts past _SNAP_TIMEOUT_CAP_S
-        grab.lines.clear()
-        cap_barrier = threading.Barrier(6)
-        cap_errors: list[BaseException] = []
+    # Capped log fires exactly once under concurrent timeouts past _SNAP_TIMEOUT_CAP_S
+    grab.lines.clear()
+    cap_barrier = threading.Barrier(6)
+    cap_errors: list[BaseException] = []
 
-        def _always_timeout(*a, **k):
-            cap_barrier.wait(timeout=5.0)
-            raise TimeoutError("still stuck")
+    def _always_timeout(*a, **k):
+        cap_barrier.wait(timeout=5.0)
+        raise TimeoutError("still stuck")
 
-        def _cap_worker():
-            try:
-                engine._automas_snapshot()
-            except BaseException as exc:  # noqa: BLE001
-                cap_errors.append(exc)
+    def _cap_worker():
+        try:
+            engine._automas_snapshot()
+        except BaseException as exc:  # noqa: BLE001
+            cap_errors.append(exc)
 
-        urllib.request.urlopen = _always_timeout
-        engine._SNAP_TIMEOUT.update(since=time.monotonic() - 240.0, capped_logged=False)
-        _threads(*[threading.Thread(target=_cap_worker) for _ in range(6)])
-        capped_lines = [ln for ln in grab.lines if "连续超时超过" in ln]
-        check("并发封顶无异常", cap_errors, [])
-        check("6 线程同时触发连续超时封顶，只记 1 条日志", len(capped_lines), 1)
-    finally:
-        undo()
-        urllib.request.urlopen = real_open
-        engine._SNAP_TIMEOUT.update(since=None, capped_logged=False)
-        engine.forget_scripts_cache()
+    urllib.request.urlopen = _always_timeout
+    engine._SNAP_TIMEOUT.update(since=time.monotonic() - 240.0, capped_logged=False)
+    _threads(*[threading.Thread(target=_cap_worker) for _ in range(6)])
+    capped_lines = [ln for ln in grab.lines if "连续超时超过" in ln]
+    check("并发封顶无异常", cap_errors, [])
+    check("6 线程同时触发连续超时封顶，只记 1 条日志", len(capped_lines), 1)
 
 
 def _part_daily_upload_concurrency_and_midnight():
@@ -2880,141 +2854,129 @@ def _part_daily_upload_concurrency_and_midnight():
         ev._last_ok.clear()
         ev._last_errors.clear()
 
-    saved_state = (ev._last_attempt[0], ev._last_day[0], dict(ev._last_ok), list(ev._last_errors), ev._ocr_sent[0],
-                   os.environ.get("ARK_LOG_FILE"))
-    try:
-        d1 = datetime(2026, 11, 26, 23, 59, 30, tzinfo=SERVER_TZ)
-        d2 = datetime(2026, 11, 27, 0, 0, 10, tzinfo=SERVER_TZ)
-        d2_later = datetime(2026, 11, 27, 0, 0, 20, tzinfo=SERVER_TZ)
+    d1 = datetime(2026, 11, 26, 23, 59, 30, tzinfo=SERVER_TZ)
+    d2 = datetime(2026, 11, 27, 0, 0, 10, tzinfo=SERVER_TZ)
+    d2_later = datetime(2026, 11, 27, 0, 0, 20, tzinfo=SERVER_TZ)
 
-        st = tmpdir()
-        relay = tmpdir() / "relay.log"
-        relay.write_text(f"{stamp(d1)} INFO    ark.test  day1-line\n{stamp(d2)} INFO    ark.test  day2-line\n", encoding="utf-8")
-        cfg = make_cfg(relay, st)
+    st = tmpdir()
+    relay = tmpdir() / "relay.log"
+    relay.write_text(f"{stamp(d1)} INFO    ark.test  day1-line\n{stamp(d2)} INFO    ark.test  day2-line\n", encoding="utf-8")
+    cfg = make_cfg(relay, st)
 
-        print("[并发上传：加锁串行化 + 独立临时目录，不共享固定路径，事后清理]")
-        active, max_active, seen_paths = [0], [0], []
-        guard, entered, release = threading.Lock(), threading.Event(), threading.Event()
+    print("[并发上传：加锁串行化 + 独立临时目录，不共享固定路径，事后清理]")
+    active, max_active, seen_paths = [0], [0], []
+    guard, entered, release = threading.Lock(), threading.Event(), threading.Event()
 
-        class SlowUp:
-            def __init__(self, gate: bool = False):
-                self.gate = gate
+    class SlowUp:
+        def __init__(self, gate: bool = False):
+            self.gate = gate
 
-            def upload(self, path: Path, timeout: int = 60) -> dict:
+        def upload(self, path: Path, timeout: int = 60) -> dict:
+            with guard:
+                active[0] += 1
+                max_active[0] = max(max_active[0], active[0])
+                seen_paths.append(path)
+                first_in = len(seen_paths) == 1
+            try:
+                if self.gate and first_in:
+                    entered.set()
+                    release.wait(5)
+                else:
+                    time.sleep(0.02)
+                data = path.read_bytes()
+                assert data, "staged file must be readable"
+                key = f"daily/{path.name}"
+                return {"name": path.name, "url": f"https://host/{key}", "page": f"https://host/{key}?sig=1"}
+            finally:
                 with guard:
-                    active[0] += 1
-                    max_active[0] = max(max_active[0], active[0])
-                    seen_paths.append(path)
-                    first_in = len(seen_paths) == 1
-                try:
-                    if self.gate and first_in:
-                        entered.set()
-                        release.wait(5)
-                    else:
-                        time.sleep(0.02)
-                    data = path.read_bytes()
-                    assert data, "staged file must be readable"
-                    key = f"daily/{path.name}"
-                    return {"name": path.name, "url": f"https://host/{key}", "page": f"https://host/{key}?sig=1"}
-                finally:
-                    with guard:
-                        active[0] -= 1
+                    active[0] -= 1
 
-        def pair(first, second):
-            """Two upload_daily_logs threads, (force, clock) each, through one gated SlowUp; the second starts once the
-            first is inside the upload: (the first got in, peak concurrency before it was let go, results, exceptions)."""
-            up, outs, errs = SlowUp(gate=True), [], []
+    def pair(first, second):
+        """Two upload_daily_logs threads, (force, clock) each, through one gated SlowUp; the second starts once the
+        first is inside the upload: (the first got in, peak concurrency before it was let go, results, exceptions)."""
+        up, outs, errs = SlowUp(gate=True), [], []
 
-            def worker(force: bool, t_val: float):
-                try:
-                    outs.append(ev.upload_daily_logs(cfg, force=force, now=d1, clock=lambda: t_val, uploader=up))
-                except Exception as exc:  # noqa: BLE001
-                    errs.append(exc)
+        def worker(force: bool, t_val: float):
+            try:
+                outs.append(ev.upload_daily_logs(cfg, force=force, now=d1, clock=lambda: t_val, uploader=up))
+            except Exception as exc:  # noqa: BLE001
+                errs.append(exc)
 
-            ta, tb = (threading.Thread(target=worker, args=a, name=n) for a, n in ((first, "errwatch-push"), (second, "engine-shutdown")))
-            ta.start()
-            got_in = entered.wait(5)
-            tb.start()
-            time.sleep(0.05)
-            peak = max_active[0]
-            release.set()
-            ta.join(5)
-            tb.join(5)
-            return got_in, peak, outs, errs
+        ta, tb = (threading.Thread(target=worker, args=a, name=n) for a, n in ((first, "errwatch-push"), (second, "engine-shutdown")))
+        ta.start()
+        got_in = entered.wait(5)
+        tb.start()
+        time.sleep(0.05)
+        peak = max_active[0]
+        release.set()
+        ta.join(5)
+        tb.join(5)
+        return got_in, peak, outs, errs
 
-        fresh()
-        got_in, peak, outs, errs = pair((False, 1000.0), (True, 1001.0))
-        check("首线程进入上传", got_in, True)
-        check("第二线程等待锁，未并发进入上传", peak, 1)
-        check("双线程并发无异常", errs, [])
-        check("双线程均完成且全程串行（并发峰值=1）", (len(outs), max_active[0]), (2, 1))
-        daily_dir = st / "evidence" / "daily"
-        check("上传文件基名保持 relay-YYYY-MM-DD.log",
-              [p.name for p in seen_paths], ["relay-2026-11-26.log", "relay-2026-11-26.log"])
-        check("每次上传使用独立临时目录（非共享 daily/ 固定路径）",
-              (all(p.parent != daily_dir for p in seen_paths), len({p.parent for p in seen_paths}) == 2),
-              (True, True))
-        check("上传后临时目录已清理", list(daily_dir.iterdir()), [])
+    fresh()
+    got_in, peak, outs, errs = pair((False, 1000.0), (True, 1001.0))
+    check("首线程进入上传", got_in, True)
+    check("第二线程等待锁，未并发进入上传", peak, 1)
+    check("双线程并发无异常", errs, [])
+    check("双线程均完成且全程串行（并发峰值=1）", (len(outs), max_active[0]), (2, 1))
+    daily_dir = st / "evidence" / "daily"
+    check("上传文件基名保持 relay-YYYY-MM-DD.log",
+          [p.name for p in seen_paths], ["relay-2026-11-26.log", "relay-2026-11-26.log"])
+    check("每次上传使用独立临时目录（非共享 daily/ 固定路径）",
+          (all(p.parent != daily_dir for p in seen_paths), len({p.parent for p in seen_paths}) == 2),
+          (True, True))
+    check("上传后临时目录已清理", list(daily_dir.iterdir()), [])
 
-        print("\n[双线程同时 force=False：前者完成、后者命调节流并拿到链接]")
-        ev._last_attempt[0], ev._last_day[0] = 0.0, ""
-        ev._last_ok.clear()
-        seen_paths.clear()
-        entered.clear()
-        release.clear()
-        got_in, _, outs, _ = pair((False, 2000.0), (False, 2002.0))
-        check("线程 1 进入上传", got_in, True)
-        check("仅真正上传 1 次", len(seen_paths), 1)
-        check("一次上传、一次节流跳过，两者都带当天链接",
-              (sorted(o["skipped"] for o in outs), all("relay-2026-11-26.log" in o["url"] for o in outs)),
-              ([False, True], True))
+    print("\n[双线程同时 force=False：前者完成、后者命调节流并拿到链接]")
+    ev._last_attempt[0], ev._last_day[0] = 0.0, ""
+    ev._last_ok.clear()
+    seen_paths.clear()
+    entered.clear()
+    release.clear()
+    got_in, _, outs, _ = pair((False, 2000.0), (False, 2002.0))
+    check("线程 1 进入上传", got_in, True)
+    check("仅真正上传 1 次", len(seen_paths), 1)
+    check("一次上传、一次节流跳过，两者都带当天链接",
+          (sorted(o["skipped"] for o in outs), all("relay-2026-11-26.log" in o["url"] for o in outs)),
+          ([False, True], True))
 
-        print("\n[跨零点隔离：23:59:30 上传后 00:00:10 不返回前一天链接]")
-        fresh()
-        up3 = SlowUp(gate=False)
-        r_d1 = ev.upload_daily_logs(cfg, force=False, now=d1, clock=lambda: 3000.0, uploader=up3)
-        check("23:59:30 返回前一天链接", "relay-2026-11-26.log" in r_d1["url"], True)
-        r_d2 = ev.upload_daily_logs(cfg, force=False, now=d2, clock=lambda: 3040.0, uploader=up3)
-        check("00:00:10 跨日不被前一天节流，直接上传新一天日志",
-              (r_d2["skipped"], "relay-2026-11-27.log" in r_d2["url"]), (False, True))
+    print("\n[跨零点隔离：23:59:30 上传后 00:00:10 不返回前一天链接]")
+    fresh()
+    up3 = SlowUp(gate=False)
+    r_d1 = ev.upload_daily_logs(cfg, force=False, now=d1, clock=lambda: 3000.0, uploader=up3)
+    check("23:59:30 返回前一天链接", "relay-2026-11-26.log" in r_d1["url"], True)
+    r_d2 = ev.upload_daily_logs(cfg, force=False, now=d2, clock=lambda: 3040.0, uploader=up3)
+    check("00:00:10 跨日不被前一天节流，直接上传新一天日志",
+          (r_d2["skipped"], "relay-2026-11-27.log" in r_d2["url"]), (False, True))
 
-        class FailUp:
-            def upload(self, path: Path, timeout: int = 60) -> dict:
-                raise OSError("cos down")
+    class FailUp:
+        def upload(self, path: Path, timeout: int = 60) -> dict:
+            raise OSError("cos down")
 
-        fresh()
-        r_prev = ev.upload_daily_logs(cfg, force=False, now=d1, clock=lambda: 4000.0, uploader=up3)
-        check("前一天上传成功", "relay-2026-11-26.log" in r_prev["url"], True)
-        r_fail = ev.upload_daily_logs(cfg, force=False, now=d2, clock=lambda: 4040.0, uploader=FailUp())
-        check("新一天首次上传失败", (r_fail["skipped"], bool(r_fail["errors"]), r_fail["url"]), (False, True, ""))
-        r_throt = ev.upload_daily_logs(cfg, force=False, now=d2_later, clock=lambda: 4050.0, uploader=FailUp())
-        check("新一天失败后 10s 命调节流：不泄露前一天链接，保留当天错误",
-              (r_throt["skipped"], r_throt["url"], r_throt["truncated"], r_throt["errors"]),
-              (True, "", False, r_fail["errors"]))
+    fresh()
+    r_prev = ev.upload_daily_logs(cfg, force=False, now=d1, clock=lambda: 4000.0, uploader=up3)
+    check("前一天上传成功", "relay-2026-11-26.log" in r_prev["url"], True)
+    r_fail = ev.upload_daily_logs(cfg, force=False, now=d2, clock=lambda: 4040.0, uploader=FailUp())
+    check("新一天首次上传失败", (r_fail["skipped"], bool(r_fail["errors"]), r_fail["url"]), (False, True, ""))
+    r_throt = ev.upload_daily_logs(cfg, force=False, now=d2_later, clock=lambda: 4050.0, uploader=FailUp())
+    check("新一天失败后 10s 命调节流：不泄露前一天链接，保留当天错误",
+          (r_throt["skipped"], r_throt["url"], r_throt["truncated"], r_throt["errors"]),
+          (True, "", False, r_fail["errors"]))
 
-        print("\n[check_sources 捕获 HTTPException，prune 清理崩溃残留临时目录]")
-        def cut_fetch(_url: str) -> bytes:
-            raise http.client.IncompleteRead(b"partial")
+    print("\n[check_sources 捕获 HTTPException，prune 清理崩溃残留临时目录]")
+    def cut_fetch(_url: str) -> bytes:
+        raise http.client.IncompleteRead(b"partial")
 
-        changed, unreach = ev.check_sources(fetch=cut_fetch)
-        check("IncompleteRead 记为不可达而不崩溃", (changed, len(unreach)), ([], len(ev.PINS)))
+    changed, unreach = ev.check_sources(fetch=cut_fetch)
+    check("IncompleteRead 记为不可达而不崩溃", (changed, len(unreach)), ([], len(ev.PINS)))
 
-        stale = daily_dir / ".upload-stale"
-        stale.mkdir(parents=True, exist_ok=True)
-        (stale / "relay-2026-08-01.log").write_text("x", encoding="utf-8")
-        old_ts = (datetime.now() - timedelta(days=40)).timestamp()
-        os.utime(stale, (old_ts, old_ts))
-        ev.prune(st, 30)
-        check("prune 清掉超期临时目录", stale.exists(), False)
-    finally:
-        ev._last_attempt[0], ev._last_day[0], ev._ocr_sent[0] = saved_state[0], saved_state[1], saved_state[4]
-        ev._last_ok.clear()
-        ev._last_ok.update(saved_state[2])
-        ev._last_errors[:] = saved_state[3]
-        if saved_state[5] is None:
-            os.environ.pop("ARK_LOG_FILE", None)
-        else:
-            os.environ["ARK_LOG_FILE"] = saved_state[5]
+    stale = daily_dir / ".upload-stale"
+    stale.mkdir(parents=True, exist_ok=True)
+    (stale / "relay-2026-08-01.log").write_text("x", encoding="utf-8")
+    old_ts = (datetime.now() - timedelta(days=40)).timestamp()
+    os.utime(stale, (old_ts, old_ts))
+    ev.prune(st, 30)
+    check("prune 清掉超期临时目录", stale.exists(), False)
 
 
 def _part_cos_list_delete_and_config_cleanup():
@@ -3075,51 +3037,40 @@ def _part_cos_list_delete_and_config_cleanup():
             return _Resp2(b"")
         raise AssertionError(f"unexpected method: {req.get_method()}")
 
-    orig_open = ev.urllib.request.urlopen
     ev.urllib.request.urlopen = _fake_open
-    try:
-        keys = cos.list_objects("cmd/", max_keys=2, timeout=10)
-        check("两页 XML 合并解析出全部 3 个对象键", keys, [
-            "cmd/1700000001-1700000001000-aaaa1111.json",
-            "cmd/1700000002-1700000002000-bbbb2222.json",
-            "cmd/1700000003-1700000003000-cccc3333.json",
-        ])
-        check("第 1 页带 prefix 和 max-keys 签名",
-              ("prefix=cmd%2F" in seen_reqs[0][1] and "q-url-param-list=max-keys;prefix" in seen_reqs[0][2]),
-              True)
-        check("第 2 页带 marker 续翻页且签名包含 marker",
-              ("marker=" in seen_reqs[1][1] and "q-url-param-list=marker;max-keys;prefix" in seen_reqs[1][2]),
-              True)
+    keys = cos.list_objects("cmd/", max_keys=2, timeout=10)
+    check("两页 XML 合并解析出全部 3 个对象键", keys, [
+        "cmd/1700000001-1700000001000-aaaa1111.json",
+        "cmd/1700000002-1700000002000-bbbb2222.json",
+        "cmd/1700000003-1700000003000-cccc3333.json",
+    ])
+    check("第 1 页带 prefix 和 max-keys 签名",
+          ("prefix=cmd%2F" in seen_reqs[0][1] and "q-url-param-list=max-keys;prefix" in seen_reqs[0][2]),
+          True)
+    check("第 2 页带 marker 续翻页且签名包含 marker",
+          ("marker=" in seen_reqs[1][1] and "q-url-param-list=marker;max-keys;prefix" in seen_reqs[1][2]),
+          True)
 
-        print("\n[Cos.delete_object 204/404 视为已清理，403 抛出异常]")
-        seen_reqs.clear()
-        check("删除存在对象返回 True", cos.delete_object("cmd/1700000001-1700000001000-aaaa1111.json"), True)
-        check("DELETE 签名走 host 且路径正确",
-              (seen_reqs[0][0], seen_reqs[0][1].endswith("/cmd/1700000001-1700000001000-aaaa1111.json"),
-               "q-header-list=host" in seen_reqs[0][2]),
-              ("DELETE", True, True))
-        check("删除 404 不存在对象也返回 True（幂等清理）", cos.delete_object("cmd/missing.json"), True)
-        check("删除 403 无权限抛出 HTTPError",
-              getattr(_raised(lambda: cos.delete_object("cmd/denied.json"), urllib.error.HTTPError), "code", None) == 403, True)
-    finally:
-        ev.urllib.request.urlopen = orig_open
+    print("\n[Cos.delete_object 204/404 视为已清理，403 抛出异常]")
+    seen_reqs.clear()
+    check("删除存在对象返回 True", cos.delete_object("cmd/1700000001-1700000001000-aaaa1111.json"), True)
+    check("DELETE 签名走 host 且路径正确",
+          (seen_reqs[0][0], seen_reqs[0][1].endswith("/cmd/1700000001-1700000001000-aaaa1111.json"),
+           "q-header-list=host" in seen_reqs[0][2]),
+          ("DELETE", True, True))
+    check("删除 404 不存在对象也返回 True（幂等清理）", cos.delete_object("cmd/missing.json"), True)
+    check("删除 403 无权限抛出 HTTPError",
+          getattr(_raised(lambda: cos.delete_object("cmd/denied.json"), urllib.error.HTTPError), "code", None) == 403, True)
 
     print("\n[Config.cos_diag_bucket 默认值]")
-    saved_env = {k: os.environ.pop(k, None) for k in (
-        "ARK_COS_DIAG_BUCKET", "COS_DIAG_BUCKET")}
-    try:
-        c_def = cfg_mod.Config()
-        check("cos_diag_bucket 默认值对齐 ark-diag-1315873325", c_def.cos_diag_bucket, "ark-diag-1315873325")
-        os.environ["COS_DIAG_BUCKET"] = "custom-diag-2"
-        check("COS_DIAG_BUCKET 生效", cfg_mod.Config().cos_diag_bucket, "custom-diag-2")
-        os.environ["ARK_COS_DIAG_BUCKET"] = "custom-diag-1"
-        check("ARK_COS_DIAG_BUCKET 优先于 COS_DIAG_BUCKET", cfg_mod.Config().cos_diag_bucket, "custom-diag-1")
-    finally:
-        for k, v in saved_env.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
+    for k in ("ARK_COS_DIAG_BUCKET", "COS_DIAG_BUCKET"):
+        os.environ.pop(k, None)
+    c_def = cfg_mod.Config()
+    check("cos_diag_bucket 默认值对齐 ark-diag-1315873325", c_def.cos_diag_bucket, "ark-diag-1315873325")
+    os.environ["COS_DIAG_BUCKET"] = "custom-diag-2"
+    check("COS_DIAG_BUCKET 生效", cfg_mod.Config().cos_diag_bucket, "custom-diag-2")
+    os.environ["ARK_COS_DIAG_BUCKET"] = "custom-diag-1"
+    check("ARK_COS_DIAG_BUCKET 优先于 COS_DIAG_BUCKET", cfg_mod.Config().cos_diag_bucket, "custom-diag-1")
 
 
 if __name__ == "__main__":

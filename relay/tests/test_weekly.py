@@ -557,11 +557,8 @@ def _part_annihilation_unreadable_none():
         plan._last_error.clear()
         g_plan = _LogGrab(logging.WARNING)
         plan.log.addHandler(g_plan)
-        try:
-            check("_annihilation_done_tomorrow -> None", plan._annihilation_done_tomorrow(automas), None)
-            lines = [ln.strip() for ln in plan.next_plan(automas).splitlines() if "剿灭" in ln]
-        finally:
-            plan.log.removeHandler(g_plan)
+        check("_annihilation_done_tomorrow -> None", plan._annihilation_done_tomorrow(automas), None)
+        lines = [ln.strip() for ln in plan.next_plan(automas).splitlines() if "剿灭" in ln]
     check("the plan line is omitted when unreadable (never writes 读不到)", lines, [])
     check("unreadable emits WARNING to group", any("剿灭本周进度读不到" in r.getMessage() for r in g_plan.records), True)
     with user_is(not_done):
@@ -578,7 +575,6 @@ def _part_annihilation_unreadable_none():
     with mock.patch.object(A, "_going_down", lambda: True):      # read the file, skip the backend
         check("settings() returns unknown on bad shape", A.WeeklyGate(None, bad).settings(MON), UNKNOWN)
         check("plan answers None", plan._annihilation_done_tomorrow(bad), None)
-    logging.getLogger().removeHandler(grab)
     check("one WARNING per layer (annihilation read + plan)",
           tuple(len([r for r in grab.records if r.name == name and "剿灭" in r.getMessage()])
                 for name in ("ark.annihilation", "ark.plan")), (1, 1))
@@ -1279,8 +1275,6 @@ def _part_weeklyboss_cycle():
     check("target write failed: the task is not listed", listed(), False)
     g.enforce(MON)
     check("next round with a writable target: listed", listed(), True)
-    _wjson(FARM, {})
-    g.enforce(MON)
 
 
 def _part_weeklyboss_reopen():
@@ -1562,15 +1556,11 @@ def _part_nest_patch_visible():
     nw = _LogGrab(logging.WARNING)
     plan.log.addHandler(nw)
     plan._last_error.clear()
-    try:
-        with report_is({"applied": [], "overlay_sha": _FAKE_SHA, "skipped": [{"what": FIND, "why": "结构变了"}]}):
-            bad = plan._okww_nest_bit({}, nest, [], zh)
-    finally:
-        plan.log.removeHandler(nw)
+    with report_is({"applied": [], "overlay_sha": _FAKE_SHA, "skipped": [{"what": FIND, "why": "结构变了"}]}):
+        bad = plan._okww_nest_bit({}, nest, [], zh)
     check("没贴上时日报省略该项（绝不塞警告文案）", bad, "")
     check("没贴上时改走 WARNING 推企微群并点名本该只打哪",
           any("本该只打落渊南丘" in r.getMessage() and "这一轮不会刷巢穴" in r.getMessage() for r in nw.records), True)
-    os.environ.pop("ARK_OKWW_DIR", None)
 
     print("\n[通知标题要分得出「贴上了」和「贴不上」]")
     check("全都贴上了", texts.patches(3, ["a 已贴上", "b 已贴上", "c 已贴上"]), "🩹 OK-WW 补丁（3 条）")
@@ -1667,11 +1657,8 @@ def _part_wuwa_banners():
         _b.log.addHandler(g)
         notes: dict = {}
         tr = _b.Trace.new()
-        try:
-            with mock.patch.multiple(_b, _json=fake, _text=_offline):
-                got, _nxt = _b._wuwa(now, notes=notes, trace=tr)
-        finally:
-            _b.log.removeHandler(g)
+        with mock.patch.multiple(_b, _json=fake, _text=_offline):
+            got, _nxt = _b._wuwa(now, notes=notes, trace=tr)
         return got, notes, [m for lv, m in g.recs if lv == logging.WARNING], tr
 
     print("[no debut read from a fetched bulletin: warn, and report the running pools]")

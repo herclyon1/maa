@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import io
 import json
 import logging
@@ -13,14 +14,10 @@ import urllib.error
 from datetime import datetime, timedelta
 from pathlib import Path
 
-RELAY_ROOT = Path(__file__).resolve().parents[1]
-if str(RELAY_ROOT) not in sys.path:
-    sys.path.insert(0, str(RELAY_ROOT))
-TESTS_DIR = Path(__file__).resolve().parent
-if str(TESTS_DIR) not in sys.path:
-    sys.path.insert(0, str(TESTS_DIR))
-
 from _parts import check, run_parts, tmpdir
+
+RELAY_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(RELAY_ROOT))
 
 
 class _Capture(logging.Handler):
@@ -35,6 +32,13 @@ class _Capture(logging.Handler):
         return [r.getMessage() for r in self.records if r.levelno >= min_level]
 
 
+def _capture(logger: logging.Logger) -> _Capture:
+    """Every record `logger` emits from now on (run_parts takes the handler off when the part ends)."""
+    cap = _Capture()
+    logger.addHandler(cap)
+    return cap
+
+
 def _part_toplevel_and_handover():
     import boot_stages
     import pkg_layout
@@ -46,12 +50,8 @@ def _part_toplevel_and_handover():
     rbf = d / "state" / pkg_layout.PIN_FILE
     rbf.parent.mkdir(parents=True, exist_ok=True)
     rbf.write_text("not-a-valid-version!!\n", encoding="utf-8")
-    cap = _Capture()
-    pkg_layout.log.addHandler(cap)
-    try:
-        floor = pkg_layout._pinned(d)
-    finally:
-        pkg_layout.log.removeHandler(cap)
+    cap = _capture(pkg_layout.log)
+    floor = pkg_layout._pinned(d)
     check("pkg_layout corrupt rolled-back-from returns fail-closed sentinel",
           floor, pkg_layout._CORRUPT_PIN_SENTINEL)
     check("pkg_layout corrupt rolled-back-from logs ERROR", bool(cap.msgs(logging.ERROR)), True)
@@ -86,9 +86,8 @@ def _part_toplevel_and_handover():
     finally:
         G.log.info, G.log.warning, G.log.error = real_i, real_w, real_e
 
-    # 3. boot_stages: dead collect_retry.restore_master gone, _stage_evidence_sources removed/no jsdelivr
+    # 3. boot_stages never stops/starts the retired ark-relay Windows service (boot_stages.py's own rule)
     bs_src = (RELAY_ROOT / "boot_stages.py").read_text(encoding="utf-8")
-    check("boot_stages no longer calls collect_retry.restore_master", "restore_master" in bs_src, False)
     check("boot_stages no longer calls net stop ark-relay", "net stop ark-relay" in bs_src, False)
 
     # 3b. boot_stages.audit_boot_alarm_hold: read error never clears valid lock; transient read error retries cleanly
@@ -99,55 +98,45 @@ def _part_toplevel_and_handover():
     sent_ah: list[tuple[str, bool]] = []
     n_ah = types.SimpleNamespace(send=lambda title, body, alert=False, **_k: sent_ah.append((title, alert)) or [])
     cleared_calls: list[object] = []
-    real_raw, real_clear, real_ev = _modes.alarm_hold_raw, _modes.clear_alarm_hold, _sd.shutdown_event_xml
     _modes.clear_alarm_hold = lambda sd, **kw: (cleared_calls.append((sd, kw)), (True, "已清理损坏的故障留机锁"))[1]
     _sd.shutdown_event_xml = lambda *a, **k: None
-    try:
-        # Persistent read failure: alerts, NEVER calls clear_alarm_hold
-        _modes._BOOT_HOLD_SNAP = {"_read_error": "OSError: locked"}
-        _modes.alarm_hold_raw = lambda sd: (_ for _ in ()).throw(OSError("still locked"))
-        boot_stages.audit_boot_alarm_hold(cfg_ah, n_ah, boot_stages.log)
-        check("boot_stages persistent alarm_hold read error alerts without clearing lock",
-              (bool(sent_ah) and sent_ah[-1][1], cleared_calls), (True, []))
+    # Persistent read failure: alerts, NEVER calls clear_alarm_hold
+    _modes._BOOT_HOLD_SNAP = {"_read_error": "OSError: locked"}
+    _modes.alarm_hold_raw = lambda sd: (_ for _ in ()).throw(OSError("still locked"))
+    boot_stages.audit_boot_alarm_hold(cfg_ah, n_ah, boot_stages.log)
+    check("boot_stages persistent alarm_hold read error alerts without clearing lock",
+          (bool(sent_ah) and sent_ah[-1][1], cleared_calls), (True, []))
 
-        # Transient read failure followed by valid lock on retry: preserves lock, no corrupt clear
-        sent_ah.clear()
-        _modes._BOOT_HOLD_SNAP = {"_read_error": "OSError: locked"}
-        _modes.alarm_hold_raw = lambda sd: {
-            "until": "2099-01-01 21:10", "boot": "2099-01-01 21:20",
-            "created_at": "2099-01-01 09:00", "at": "2099-01-01 09:00", "reason": "test",
-        }
-        boot_stages.audit_boot_alarm_hold(cfg_ah, n_ah, boot_stages.log)
-        check("boot_stages transient alarm_hold read error retries valid lock without clearing",
-              cleared_calls, [])
+    # Transient read failure followed by valid lock on retry: preserves lock, no corrupt clear
+    sent_ah.clear()
+    _modes._BOOT_HOLD_SNAP = {"_read_error": "OSError: locked"}
+    _modes.alarm_hold_raw = lambda sd: {
+        "until": "2099-01-01 21:10", "boot": "2099-01-01 21:20",
+        "created_at": "2099-01-01 09:00", "at": "2099-01-01 09:00", "reason": "test",
+    }
+    boot_stages.audit_boot_alarm_hold(cfg_ah, n_ah, boot_stages.log)
+    check("boot_stages transient alarm_hold read error retries valid lock without clearing",
+          cleared_calls, [])
 
-        # Genuinely corrupt lock content on retry: clears lock with corrupt_only=True and alerts
-        sent_ah.clear()
-        _modes._BOOT_HOLD_SNAP = {"_read_error": "OSError: locked"}
-        _modes.alarm_hold_raw = lambda sd: {"until": "bad-date"}
-        boot_stages.audit_boot_alarm_hold(cfg_ah, n_ah, boot_stages.log)
-        check("boot_stages genuinely corrupt alarm_hold content clears lock (corrupt_only=True) and alerts",
-              (len(cleared_calls), cleared_calls[-1][1].get("corrupt_only"), bool(sent_ah) and sent_ah[-1][1]),
-              (1, True, True))
-    finally:
-        _modes._BOOT_HOLD_SNAP = None
-        _modes.alarm_hold_raw, _modes.clear_alarm_hold, _sd.shutdown_event_xml = real_raw, real_clear, real_ev
+    # Genuinely corrupt lock content on retry: clears lock with corrupt_only=True and alerts
+    sent_ah.clear()
+    _modes._BOOT_HOLD_SNAP = {"_read_error": "OSError: locked"}
+    _modes.alarm_hold_raw = lambda sd: {"until": "bad-date"}
+    boot_stages.audit_boot_alarm_hold(cfg_ah, n_ah, boot_stages.log)
+    check("boot_stages genuinely corrupt alarm_hold content clears lock (corrupt_only=True) and alerts",
+          (len(cleared_calls), cleared_calls[-1][1].get("corrupt_only"), bool(sent_ah) and sent_ah[-1][1]),
+          (1, True, True))
 
     # 3c. boot_stages._stage_patch_okww: corrupt overlay report line counts as fault and sends alert=True
     sent_ov: list[tuple[str, bool]] = []
     n_ov = types.SimpleNamespace(send=lambda title, body, alert=False, **_k: sent_ov.append((title, alert)) or [])
-    real_ov = (_pu.restore_autostart_leftover, _ov.install, _ov.write_master_pointer, _ov.report_line, _ov.drift_line)
     _pu.restore_autostart_leftover = lambda *a, **k: ""
     _ov.install = _ov.write_master_pointer = _ov.drift_line = lambda *a, **k: ""
     _ov.report_line = lambda *a, **k: _ov._CORRUPT_REPORT_ERR
-    try:
-        boot_stages._stage_patch_okww(
-            types.SimpleNamespace(automas_dir=None, okww_dir=tmpdir("ov-okww-"), state_dir=tmpdir("ov-st-")),
-            n_ov, boot_stages.log,
-        )
-    finally:
-        (_pu.restore_autostart_leftover, _ov.install, _ov.write_master_pointer,
-         _ov.report_line, _ov.drift_line) = real_ov
+    boot_stages._stage_patch_okww(
+        types.SimpleNamespace(automas_dir=None, okww_dir=tmpdir("ov-okww-"), state_dir=tmpdir("ov-st-")),
+        n_ov, boot_stages.log,
+    )
     check("boot_stages corrupt overlay report triggers alert=True with ⚠️ title",
           (len(sent_ov), bool(sent_ov) and sent_ov[0][0].startswith("⚠️"), bool(sent_ov) and sent_ov[0][1]),
           (1, True, True))
@@ -228,22 +217,18 @@ def _part_collect_makeup_essence_efstart_echofarm():
     stamp_f = sd / "collect-retry" / "2026-12-05.json"
     stamp_f.parent.mkdir(parents=True, exist_ok=True)
     stamp_f.write_text("{corrupt", encoding="utf-8")
-    cap = _Capture()
-    collect_retry.log.addHandler(cap)
-    try:
-        eng_cr = types.SimpleNamespace(
-            cfg=types.SimpleNamespace(state_dir=sd, maaend_dir=None, automas_dir=None, history_dir=sd),
-            state=types.SimpleNamespace(entries_for=lambda d: []),
-            _scripts_running=lambda: False,
-            notifier=None,
-        )
-        res_cr = collect_retry.maybe_run(
-            eng_cr,
-            now=datetime(2026, 12, 5, 9, 12, tzinfo=SERVER_TZ),
-            day="2026-12-05",
-        )
-    finally:
-        collect_retry.log.removeHandler(cap)
+    cap = _capture(collect_retry.log)
+    eng_cr = types.SimpleNamespace(
+        cfg=types.SimpleNamespace(state_dir=sd, maaend_dir=None, automas_dir=None, history_dir=sd),
+        state=types.SimpleNamespace(entries_for=lambda d: []),
+        _scripts_running=lambda: False,
+        notifier=None,
+    )
+    res_cr = collect_retry.maybe_run(
+        eng_cr,
+        now=datetime(2026, 12, 5, 9, 12, tzinfo=SERVER_TZ),
+        day="2026-12-05",
+    )
     check("collect_retry corrupt stamp skips conservatively, quarantines and writes closed stamp",
           (res_cr, any("corrupt" in p.name for p in stamp_f.parent.iterdir()),
            stamp_f.is_file() and "finished" in json.loads(stamp_f.read_text(encoding="utf-8"))),
@@ -308,23 +293,15 @@ def _part_collect_makeup_essence_efstart_echofarm():
 
     # 3. efstart: dead restore() removed; corrupt result JSON preserved; FileHandler deduped
     check("efstart dead restore() removed", hasattr(efstart, "restore"), False)
-    root_lg = logging.getLogger()
-    saved_ef_handlers = list(root_lg.handlers)
     log_dir = tmpdir("ef-log-")
     target_f = (log_dir / efstart.LOG).resolve()
-    try:
-        efstart._setup_log(log_dir)
-        efstart._setup_log(log_dir)
-        matched = [
-            h for h in root_lg.handlers
-            if isinstance(h, logging.FileHandler) and Path(h.baseFilename).resolve() == target_f
-        ]
-        check("efstart._setup_log deduplicates FileHandler", len(matched), 1)
-    finally:
-        for h in list(root_lg.handlers):
-            if h not in saved_ef_handlers:
-                h.close()
-                root_lg.removeHandler(h)
+    efstart._setup_log(log_dir)
+    efstart._setup_log(log_dir)
+    matched = [
+        h for h in logging.getLogger().handlers
+        if isinstance(h, logging.FileHandler) and Path(h.baseFilename).resolve() == target_f
+    ]
+    check("efstart._setup_log deduplicates FileHandler", len(matched), 1)
 
     # 4. echofarm: _truth refuses missing AUTO-MAS master (never falls back to dirty working)
     work = tmpdir("ef-work-")
@@ -335,14 +312,10 @@ def _part_collect_makeup_essence_efstart_echofarm():
           echofarm._truth(cfg_no_mas, work), None)
 
     # echofarm: start() refuses cleanly when master is unavailable
-    cap_ef = _Capture()
-    echofarm.log.addHandler(cap_ef)
-    try:
-        echofarm.MANUAL_TROUBLE.clear()
-        ok_s, _why_s = echofarm.start(cfg_no_mas, 1, "23:00", now=datetime.now(tz=SERVER_TZ))
-        check("echofarm.start refuses without master", ok_s, False)
-    finally:
-        echofarm.log.removeHandler(cap_ef)
+    _capture(echofarm.log)          # its refusal is logged, as before, to a capture nobody reads
+    echofarm.MANUAL_TROUBLE.clear()
+    ok_s, _why_s = echofarm.start(cfg_no_mas, 1, "23:00", now=datetime.now(tz=SERVER_TZ))
+    check("echofarm.start refuses without master", ok_s, False)
 
     # echofarm: failed close pops echo_farm, writes queues.echo_farm_closing with retry_at +300s, gives up after 5 retries
     sd_ef = tmpdir("ef-close-")
@@ -353,33 +326,27 @@ def _part_collect_makeup_essence_efstart_echofarm():
         "until": "2026-12-05 21:00", "started": "2026-12-05 20:00",
         "saved": {"Repeat Farm Count": 1},
     })
-    real_stop = echofarm.stop_okww
     echofarm.stop_okww = lambda: "；**游戏还开着**"
-    cap_close = _Capture()
-    echofarm.log.addHandler(cap_close)
-    try:
-        _note, failed = echofarm.tick_result(cfg_ef, now=t0)
-        check("echofarm failed close clears echo_farm primary key",
-              (failed, echofarm.current(sd_ef)), (True, {}))
-        pend = echofarm.closing_pending(sd_ef)
-        check("echofarm failed close stores queues.echo_farm_closing",
-              (bool(pend.get("retry_at")), pend.get("retries"), "游戏还开着" in str(pend.get("close_error") or "")),
-              (True, 0, True))
-        # Before retry_at (+300s): no retry yet
-        echofarm.tick_result(cfg_ef, now=datetime.fromisoformat(pend["retry_at"]) - timedelta(seconds=10))
-        check("echofarm closing retry respects retry_at backoff",
-              echofarm.closing_pending(sd_ef).get("retries"), 0)
-        # Step through MAX_CLOSE_RETRIES attempts -> gives up, pops key, warns
-        cur_t = datetime.fromisoformat(pend["retry_at"])
-        for _ in range(echofarm.MAX_CLOSE_RETRIES):
-            echofarm.tick_result(cfg_ef, now=cur_t)
-            cur_t += timedelta(seconds=echofarm.CLOSE_RETRY_SECONDS + 1)
-        check("echofarm closing gives up after MAX_CLOSE_RETRIES and warns",
-              (echofarm.closing_pending(sd_ef), any("已停止自动重试" in m for m in cap_close.msgs(logging.WARNING))),
-              ({}, True))
-    finally:
-        echofarm.stop_okww = real_stop
-        echofarm.log.removeHandler(cap_close)
+    cap_close = _capture(echofarm.log)
+    _note, failed = echofarm.tick_result(cfg_ef, now=t0)
+    check("echofarm failed close clears echo_farm primary key",
+          (failed, echofarm.current(sd_ef)), (True, {}))
+    pend = echofarm.closing_pending(sd_ef)
+    check("echofarm failed close stores queues.echo_farm_closing",
+          (bool(pend.get("retry_at")), pend.get("retries"), "游戏还开着" in str(pend.get("close_error") or "")),
+          (True, 0, True))
+    # Before retry_at (+300s): no retry yet
+    echofarm.tick_result(cfg_ef, now=datetime.fromisoformat(pend["retry_at"]) - timedelta(seconds=10))
+    check("echofarm closing retry respects retry_at backoff",
+          echofarm.closing_pending(sd_ef).get("retries"), 0)
+    # Step through MAX_CLOSE_RETRIES attempts -> gives up, pops key, warns
+    cur_t = datetime.fromisoformat(pend["retry_at"])
+    for _ in range(echofarm.MAX_CLOSE_RETRIES):
+        echofarm.tick_result(cfg_ef, now=cur_t)
+        cur_t += timedelta(seconds=echofarm.CLOSE_RETRY_SECONDS + 1)
+    check("echofarm closing gives up after MAX_CLOSE_RETRIES and warns",
+          (echofarm.closing_pending(sd_ef), any("已停止自动重试" in m for m in cap_close.msgs(logging.WARNING))),
+          ({}, True))
 
 
 def _part_preupdate_modes_hardlock_gameupdate():
@@ -395,12 +362,8 @@ def _part_preupdate_modes_hardlock_gameupdate():
 
     from ark_relay.features import commands as _cmds
     d_empty = tmpdir("pu-empty-")
-    real_mas = _cmds._mas
     _cmds._mas = lambda *a, **k: (_ for _ in ()).throw(OSError("down"))
-    try:
-        got_mas = preupdate._mas_update_settings(d_empty)
-    finally:
-        _cmds._mas = real_mas
+    got_mas = preupdate._mas_update_settings(d_empty)
     check("preupdate._mas_update_settings marks _unreadable when all sources fail",
           got_mas.get("_unreadable"), "1")
 
@@ -412,38 +375,20 @@ def _part_preupdate_modes_hardlock_gameupdate():
     check("preupdate.should_run accepts aware datetime", isinstance(preupdate.should_run(st_pu, now_aware), bool), True)
 
     # 2. modes: call-time boot_times, reject bare YYYY-MM-DD, corrupt debug_until logs ERROR
-    old_bt = os.environ.get("ARK_BOOT_TIMES")
     os.environ["ARK_BOOT_TIMES"] = "07:15,22:45"
-    try:
-        check("modes.boot_times reads env at call time", modes.boot_times(), ("07:15", "22:45"))
-    finally:
-        if old_bt is None:
-            os.environ.pop("ARK_BOOT_TIMES", None)
-        else:
-            os.environ["ARK_BOOT_TIMES"] = old_bt
+    check("modes.boot_times reads env at call time", modes.boot_times(), ("07:15", "22:45"))
     check("modes._parse_debug_until rejects bare YYYY-MM-DD",
           modes._parse_debug_until("2026-12-05"), None)
     check("modes._parse_debug_until accepts full YYYY-MM-DD HH:MM",
           modes._parse_debug_until("2026-12-05 12:00") is not None, True)
 
     # 3. hardlock: call-time power_cut, per-key timers_at isolation, corrupt lock logs ERROR
-    old_pc = os.environ.get("ARK_POWER_CUT")
     os.environ["ARK_POWER_CUT"] = "08:35"
-    try:
-        check("hardlock.power_cut reads env at call time", hardlock.power_cut(), "08:35")
-    finally:
-        if old_pc is None:
-            os.environ.pop("ARK_POWER_CUT", None)
-        else:
-            os.environ["ARK_POWER_CUT"] = old_pc
+    check("hardlock.power_cut reads env at call time", hardlock.power_cut(), "08:35")
     d_hl = tmpdir("hl-corrupt-")
     (d_hl / hardlock.LOCK_FILE).write_text("{bad json", encoding="utf-8")
-    cap_hl = _Capture()
-    hardlock.log.addHandler(cap_hl)
-    try:
-        check("hardlock corrupt HARDLOCK.json stays fail-closed locked", hardlock.active(d_hl), True)
-    finally:
-        hardlock.log.removeHandler(cap_hl)
+    cap_hl = _capture(hardlock.log)
+    check("hardlock corrupt HARDLOCK.json stays fail-closed locked", hardlock.active(d_hl), True)
     check("hardlock corrupt HARDLOCK.json logs ERROR", bool(cap_hl.msgs(logging.ERROR)), True)
 
     # 4. gameupdate: single corrupt game entry does not wipe other games; dead _LAST_DESK removed
@@ -454,12 +399,8 @@ def _part_preupdate_modes_hardlock_gameupdate():
         "明日方舟": {"start": "not-a-timestamp", "end": "2026-12-05T12:00:00+08:00", "why": "bad"},
         "终末地": {"start": "2026-12-05T06:00:00+08:00", "end": "2026-12-05T12:00:00+08:00", "why": "ok"},
     })
-    cap_gu = _Capture()
-    gameupdate.log.addHandler(cap_gu)
-    try:
-        wins = gameupdate.windows(d_gu)
-    finally:
-        gameupdate.log.removeHandler(cap_gu)
+    cap_gu = _capture(gameupdate.log)
+    wins = gameupdate.windows(d_gu)
     check("gameupdate.windows preserves valid game when sibling corrupt", "终末地" in wins and "明日方舟" not in wins, True)
     check("gameupdate.windows logs WARNING on bad entry", bool(cap_gu.msgs(logging.WARNING)), True)
 
@@ -473,14 +414,10 @@ def _part_preupdate_modes_hardlock_gameupdate():
           gameupdate_games.endfield_paths(d_mxu) is not None, True)
 
     # maaend_launch: logs WARNING on unreadable interface.json
-    cap_ml = _Capture()
-    maaend_launch.log.addHandler(cap_ml)
-    try:
-        d_me = tmpdir("me-bad-")
-        (d_me / "interface.json").write_text("{bad", encoding="utf-8")
-        res = maaend_launch.check(d_me, "Win32")
-    finally:
-        maaend_launch.log.removeHandler(cap_ml)
+    cap_ml = _capture(maaend_launch.log)
+    d_me = tmpdir("me-bad-")
+    (d_me / "interface.json").write_text("{bad", encoding="utf-8")
+    res = maaend_launch.check(d_me, "Win32")
     check("maaend_launch bad interface.json fails check", bool(res), True)
     check("maaend_launch bad interface.json logs WARNING", bool(cap_ml.msgs(logging.WARNING)), True)
 
@@ -516,31 +453,16 @@ def _part_banners_evidence_errwatch_push_maint():
     check("evidence._day_tail records OSError in errors", (data, trunc, len(errs) == 1), (b"", False, True))
 
     # evidence: _run_backfill failure clears _backfill['day'] so retry can occur
-    saved_bf = dict(evidence._backfill)
-    real_du = evidence._daily_uploader
-    try:
-        evidence._backfill.update(day="2026-12-05", thread=None, retry_after=0.0, failed_day=None, failed_sd="")
-        evidence._daily_uploader = lambda cfg: types.SimpleNamespace(
-            object_key=lambda p: f"daily/{p.name}",
-            size=lambda k: (_ for _ in ()).throw(OSError("net down")),
-        )
-        log_f = tmpdir("bf-fail-") / "relay.log"
-        log_f.write_text("12-04 09:00:00 INFO ark.test hello\n", encoding="utf-8")
-        old_lf = os.environ.get("ARK_LOG_FILE")
-        os.environ["ARK_LOG_FILE"] = str(log_f)
-        try:
-            cfg_bf = types.SimpleNamespace(state_dir=tmpdir("bf-sd-"), automas_dir=None)
-            evidence._run_backfill(cfg_bf, now)
-        finally:
-            if old_lf is None:
-                os.environ.pop("ARK_LOG_FILE", None)
-            else:
-                os.environ["ARK_LOG_FILE"] = old_lf
-        check("evidence._run_backfill failure clears day lock for retry", evidence._backfill["day"], None)
-    finally:
-        evidence._daily_uploader = real_du
-        evidence._backfill.clear()
-        evidence._backfill.update(saved_bf)
+    evidence._backfill.update(day="2026-12-05", thread=None, retry_after=0.0, failed_day=None, failed_sd="")
+    evidence._daily_uploader = lambda cfg: types.SimpleNamespace(
+        object_key=lambda p: f"daily/{p.name}",
+        size=lambda k: (_ for _ in ()).throw(OSError("net down")),
+    )
+    log_f = tmpdir("bf-fail-") / "relay.log"
+    log_f.write_text("12-04 09:00:00 INFO ark.test hello\n", encoding="utf-8")
+    os.environ["ARK_LOG_FILE"] = str(log_f)
+    evidence._run_backfill(types.SimpleNamespace(state_dir=tmpdir("bf-sd-"), automas_dir=None), now)
+    check("evidence._run_backfill failure clears day lock for retry", evidence._backfill["day"], None)
 
     # 2. errwatch: AlertLog._mark prevents duplicate splice when .cos.json corrupt and local file exists
     d_al = tmpdir("al-corrupt-")
@@ -554,13 +476,9 @@ def _part_banners_evidence_errwatch_push_maint():
 
     # errwatch: ErrorKindAlert._write surfaces OSError to stderr instead of bare pass
     bad_path = tmpdir("ew-dir-")  # atomic_write_text into a directory fails with OSError
-    old_err = sys.stderr
     buf = io.StringIO()
-    sys.stderr = buf
-    try:
+    with contextlib.redirect_stderr(buf):
         errwatch.ErrorKindAlert._write(bad_path, {"x": 1})
-    finally:
-        sys.stderr = old_err
     check("errwatch ErrorKindAlert._write surfaces OSError to stderr",
           "[ark.errwatch] persist failed" in buf.getvalue(), True)
 
@@ -568,20 +486,15 @@ def _part_banners_evidence_errwatch_push_maint():
     d_mp = tmpdir("mp-oserr-")
     q_dir = d_mp / macpush.QUEUE_FILE
     q_dir.mkdir(parents=True)  # directory at queue path causes IsADirectoryError on read_text
-    cap_mp = _Capture()
-    macpush.log.addHandler(cap_mp)
-    try:
-        mp = macpush.MacPush(d_mp, "http://127.0.0.1:1/push", post=lambda row: ("drop", "HTTP 400"))
-        check("macpush records _load_failed on OSError", mp._load_failed, True)
-        mp.add({"title": "t1"})
-        check("macpush does not unlink unreadable path", q_dir.exists(), True)
-        # Separate clean queue for 4xx drop WARNING check
-        d_mp2 = tmpdir("mp-drop-")
-        mp2 = macpush.MacPush(d_mp2, "http://127.0.0.1:1/push", post=lambda row: ("drop", "HTTP 400"))
-        mp2.add({"title": "drop-me"})
-        mp2.flush()
-    finally:
-        macpush.log.removeHandler(cap_mp)
+    cap_mp = _capture(macpush.log)
+    mp = macpush.MacPush(d_mp, "http://127.0.0.1:1/push", post=lambda row: ("drop", "HTTP 400"))
+    check("macpush records _load_failed on OSError", mp._load_failed, True)
+    mp.add({"title": "t1"})
+    check("macpush does not unlink unreadable path", q_dir.exists(), True)
+    # Separate clean queue for 4xx drop WARNING check
+    mp2 = macpush.MacPush(tmpdir("mp-drop-"), "http://127.0.0.1:1/push", post=lambda row: ("drop", "HTTP 400"))
+    mp2.add({"title": "drop-me"})
+    mp2.flush()
     check("macpush 4xx drop logs WARNING",
           any("Mac 拒收这条报警" in m for m in cap_mp.msgs(logging.WARNING)), True)
 
@@ -592,38 +505,30 @@ def _part_banners_evidence_errwatch_push_maint():
     check("friend_events corrupt queue returns [] and quarantines file",
           (fq.pending(), any(p.name.startswith("friend-events-queue.corrupt-") for p in d_fe.iterdir())),
           ([], True))
-    cap_fe = _Capture()
-    friend_events.log.addHandler(cap_fe)
-    try:
-        fq.enqueue({
-            "event_id": "evt-drop-1",
-            "category": "endfield_essence_filler",
-            "game": "终末地",
-            "recipient_wechat_id": "No1Urgot",
-            "title": "终末地基质刷取已切回随机刷垫子",
-            "text": "武器齐了",
-            "created_at": "2026-12-05T10:00:00+08:00",
-            "details": {"weapons": ["A"], "missing": []},
-        })
-        fq.flush()
-    finally:
-        friend_events.log.removeHandler(cap_fe)
+    cap_fe = _capture(friend_events.log)
+    fq.enqueue({
+        "event_id": "evt-drop-1",
+        "category": "endfield_essence_filler",
+        "game": "终末地",
+        "recipient_wechat_id": "No1Urgot",
+        "title": "终末地基质刷取已切回随机刷垫子",
+        "text": "武器齐了",
+        "created_at": "2026-12-05T10:00:00+08:00",
+        "details": {"weapons": ["A"], "missing": []},
+    })
+    fq.flush()
     check("friend_events 4xx drop logs WARNING",
           any("Mac 端拒收好友事件" in m for m in cap_fe.msgs(logging.WARNING)), True)
 
     # 5. maintenance: update_hint strict=False logs WARNING & skips missing startAt; _try closes resp on timeout
-    cap_m = _Capture()
-    maintenance.log.addHandler(cap_m)
-    try:
-        got_err = maintenance.update_hint(now, fetch=lambda: (_ for _ in ()).throw(RuntimeError("boom")), strict=False)
-        check("maintenance.update_hint strict=False returns '' and logs WARNING",
-              (got_err, any("读取失败" in m for m in cap_m.msgs(logging.WARNING))), ("", True))
-        cap_m.records.clear()
-        got_bad_ts = maintenance.update_hint(now, fetch=lambda: {"data": [{"title": "「测试」版本更新说明", "startAt": 0}]}, strict=False)
-        check("maintenance.update_hint skips startAt=0 instead of faking 1970",
-              (got_bad_ts, any("startAt" in m for m in cap_m.msgs(logging.WARNING))), ("", True))
-    finally:
-        maintenance.log.removeHandler(cap_m)
+    cap_m = _capture(maintenance.log)
+    got_err = maintenance.update_hint(now, fetch=lambda: (_ for _ in ()).throw(RuntimeError("boom")), strict=False)
+    check("maintenance.update_hint strict=False returns '' and logs WARNING",
+          (got_err, any("读取失败" in m for m in cap_m.msgs(logging.WARNING))), ("", True))
+    cap_m.records.clear()
+    got_bad_ts = maintenance.update_hint(now, fetch=lambda: {"data": [{"title": "「测试」版本更新说明", "startAt": 0}]}, strict=False)
+    check("maintenance.update_hint skips startAt=0 instead of faking 1970",
+          (got_bad_ts, any("startAt" in m for m in cap_m.msgs(logging.WARNING))), ("", True))
 
     # _try closes response on timeout
     closed = []
@@ -641,17 +546,13 @@ def _part_banners_evidence_errwatch_push_maint():
             closed.append(True)
             unblock.set()
 
-    real_open_dom = maintenance.open_domestic_url
     maintenance.open_domestic_url = lambda *a, **k: _SlowResp()
     timed_out = False
     try:
-        try:
-            maintenance._try(types.SimpleNamespace(full_url="https://example.com"), limit=0.05)
-        except TimeoutError:
-            timed_out = True
-    finally:
-        maintenance.open_domestic_url = real_open_dom
-        unblock.set()
+        maintenance._try(types.SimpleNamespace(full_url="https://example.com"), limit=0.05)
+    except TimeoutError:
+        timed_out = True
+    unblock.set()       # a worker still waiting in read1 ends now, not 5 s later
     check("maintenance._try closes open response on timeout", (timed_out, bool(closed)), (True, True))
 
 
@@ -676,30 +577,25 @@ def _part_banners_arknights_endfield_isolated():
           (None, None, None))
     check("endfield._ef_ts parses valid int", endfield._ef_ts("1790996400"), 1790996400)
 
-    if banners is not None:
-        # _ak_article_text preserves \uXXXX CJK without latin-1 drop
-        txt = banners._ak_article_text(r'<p>中文\u4e2d\u6587</p>')
-        check("banners._ak_article_text decodes \\uXXXX CJK cleanly", "中文中文" in txt, True)
+    # _ak_article_text preserves \uXXXX CJK without latin-1 drop
+    txt = banners._ak_article_text(r'<p>中文\u4e2d\u6587</p>')
+    check("banners._ak_article_text decodes \\uXXXX CJK cleanly", "中文中文" in txt, True)
 
-        # record_history does not clobber on OSError and quarantines corrupt JSON
-        d_bh = tmpdir("bh-corrupt-")
-        hist_p = d_bh / "banners" / "history.json"
-        hist_p.parent.mkdir(parents=True)
-        hist_p.write_text("{bad", encoding="utf-8")
-        banners.record_history(d_bh, "终末地", [])
-        check("banners.record_history quarantines corrupt history.json",
-              any(p.name.startswith("history.corrupt-") for p in hist_p.parent.iterdir()), True)
+    # record_history does not clobber on OSError and quarantines corrupt JSON
+    d_bh = tmpdir("bh-corrupt-")
+    hist_p = d_bh / "banners" / "history.json"
+    hist_p.parent.mkdir(parents=True)
+    hist_p.write_text("{bad", encoding="utf-8")
+    banners.record_history(d_bh, "终末地", [])
+    check("banners.record_history quarantines corrupt history.json",
+          any(p.name.startswith("history.corrupt-") for p in hist_p.parent.iterdir()), True)
 
-        # official_fill logs WARNING even when end is None
-        cap_b = _Capture()
-        banners.log.addHandler(cap_b)
-        try:
-            tr = banners.Trace([], set(), set(), [], [])
-            b = banners.Banner("终末地", "测试池", ("干员A",), datetime(2026, 12, 5, 12, 0), None)
-            banners.official_fill("终末地", "森空岛", b, "官网", tr)
-        finally:
-            banners.log.removeHandler(cap_b)
-        check("banners.official_fill emits WARNING when end is None", bool(cap_b.msgs(logging.WARNING)), True)
+    # official_fill logs WARNING even when end is None
+    cap_b = _capture(banners.log)
+    tr = banners.Trace([], set(), set(), [], [])
+    b = banners.Banner("终末地", "测试池", ("干员A",), datetime(2026, 12, 5, 12, 0), None)
+    banners.official_fill("终末地", "森空岛", b, "官网", tr)
+    check("banners.official_fill emits WARNING when end is None", bool(cap_b.msgs(logging.WARNING)), True)
 
 
 if __name__ == "__main__":

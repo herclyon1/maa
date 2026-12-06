@@ -6,9 +6,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _parts import check, fails, require, run_parts, tmpdir
-
-_SHARED = (check, fails, require, tmpdir)
+from _parts import check, run_parts, tmpdir
 
 
 def _part_stop_push_slow_network():
@@ -16,11 +14,9 @@ def _part_stop_push_slow_network():
     import socket
     import threading
     import time
+    import urllib.request
 
-    RELAY = Path(__file__).resolve().parents[1]
-    sys.path.insert(0, str(RELAY))
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     DATA = tmpdir()
     (DATA / "state").mkdir()
     os.environ.update(ARK_HOME=str(DATA), ARK_PHONE_TOPIC="arktest-topic", ARK_PHONE_PIN="1234",
@@ -30,14 +26,9 @@ def _part_stop_push_slow_network():
     LOG = DATA / "relay.log"
     SCALE = 0.05
 
-    import urllib.request
-
     import app_main
-    from ark_relay.features import phone
     from ark_relay.core import skland
-    from ark_relay.features import maintenance
-    from ark_relay.features import commands, phone as mailbox, redbutton as mas_client
-
+    from ark_relay.features import commands, errwatch, maintenance, phone, phone as mailbox, redbutton as mas_client
 
     print("[4. defaults before stop-push touches anything]")
     check("Mailbox notice: 20 s an operation", mailbox.Mailbox.POST_TIMEOUT, 20)
@@ -114,16 +105,17 @@ def _part_stop_push_slow_network():
         phone.clear_stop_pushed(DATA / "state")
 
 
-    def run(wait_s, limits=True):
+    # The send's own time only: the errwatch drain after it is a bounded step of its
+    # own (errwatch.drain, inside the watchdog's margin).
+    errwatch.drain = lambda timeout=0: None
+
+    def run(wait_s, limits=True, settled=True):
+        """settled=False: read the outcome while a send still hangs (the caller settles)."""
         for k in calls:
             calls[k] = 0
         waited.clear()
         before = LOG.read_text(encoding="utf-8") if LOG.exists() else ""
         real_limits = app_main._stop_push_limits
-        # The send's own time only: the errwatch drain after it is a bounded step of its
-        # own (errwatch.drain, inside the watchdog's margin).
-        from ark_relay.features import errwatch
-        errwatch.drain = lambda timeout=0: None
         if not limits:
             app_main._stop_push_limits = lambda box: None
         t0 = time.monotonic()
@@ -133,7 +125,8 @@ def _part_stop_push_slow_network():
             app_main._stop_push_limits = real_limits
         took = time.monotonic() - t0
         marker = phone.stop_pushed(DATA / "state")
-        settle()
+        if settled:
+            settle()
         return code, took, LOG.read_text(encoding="utf-8")[len(before):], marker
 
 
@@ -165,9 +158,7 @@ def _part_stop_push_slow_network():
 
     print("[3. COS hangs as well (DNS): gives up at its time with the failure line]")
     cos_hangs[0] = True
-    real_settle, settle = settle, lambda: None      # read the outcome while it still hangs
-    code, took, new, marker = run(1.0)
-    settle = real_settle
+    code, took, new, marker = run(1.0, settled=False)
     cos_hangs[0] = False
     cos_release.set()
     settle()
@@ -185,16 +176,12 @@ def _part_stop_push_slow_network():
     worst = app_main.STOP_PUSH_SKLAND_S + app_main.STOP_PUSH_SITE_S * 3 + mailbox.Mailbox.COS_TIMEOUT + app_main.STOP_PUSH_NOTICE_S
     check(f"one hung op per step still fits: {worst} s < {app_main.STOP_PUSH_WAIT_S} s", worst < app_main.STOP_PUSH_WAIT_S, True)
 
-    print("\n" + ("FAILED: " + "; ".join(fails) if fails else "all checks passed"))
-    sys.exit(1 if fails else 0)
-
 
 def _part_netretry_budget_overshoot():
     """netretry.call() must never pass timeout <= 0 after a timer overshoot in sleep()."""
     import socket
 
-    RELAY = Path(__file__).resolve().parents[1]
-    sys.path.insert(0, str(RELAY))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from ark_relay.core import notify as netretry
 
     class _FixedRng:
@@ -204,59 +191,55 @@ def _part_netretry_budget_overshoot():
         def uniform(self, lo: float, hi: float) -> float:
             return min(hi, max(lo, self.val))
 
-    real_rng = netretry._rng
     netretry._rng = _FixedRng(0.5)
-    try:
-        print("[sleep 定时器过冲：预算耗尽时直接重抛原异常，绝不把 <= 0 传给 socket.settimeout]")
-        for label, overshoot in (("负剩余（过冲 0.2s）", 0.2), ("零剩余（恰好卡死边界）", 0.0)):
-            t = [0.0]
-            seen: list[float] = []
+    print("[sleep 定时器过冲：预算耗尽时直接重抛原异常，绝不把 <= 0 传给 socket.settimeout]")
+    for label, overshoot in (("负剩余（过冲 0.2s）", 0.2), ("零剩余（恰好卡死边界）", 0.0)):
+        t = [0.0]
+        seen: list[float] = []
 
-            def clock():
-                return t[0]
+        def clock():
+            return t[0]
 
-            def sleep_overshoot(s):
-                # Remaining budget before sleep was 0.1 s (limit=2.0, attempt0=1.4, pause=0.5).
-                t[0] += s + 0.1 + overshoot
+        def sleep_overshoot(s):
+            # Remaining budget before sleep was 0.1 s (limit=2.0, attempt0=1.4, pause=0.5).
+            t[0] += s + 0.1 + overshoot
 
-            def fn(timeout_s: float):
-                seen.append(timeout_s)
-                with socket.socket() as sock:
-                    sock.settimeout(timeout_s)
-                t[0] += 1.4
-                raise ConnectionResetError(10054, "peer reset")
-
-            try:
-                netretry.call(fn, "写测试", 2.0, detail="https://x.invalid", clock=clock, sleep=sleep_overshoot)
-                caught = None
-            except Exception as exc:  # noqa: BLE001
-                caught = exc
-            check(f"{label}：抛出原 ConnectionResetError 而非 ValueError",
-                  type(caught).__name__, "ConnectionResetError")
-            check(f"{label}：只调用了第 1 次，未把 <= 0 传给 fn", seen, [2.0])
-
-        print("\n[sleep 略微过冲但仍有正剩余：第 2 次收到正超时并成功]")
-        t2 = [0.0]
-        seen2: list[float] = []
-
-        def fn2(timeout_s: float):
-            seen2.append(timeout_s)
+        def fn(timeout_s: float):
+            seen.append(timeout_s)
             with socket.socket() as sock:
                 sock.settimeout(timeout_s)
-            if len(seen2) == 1:
-                t2[0] += 1.0
-                raise TimeoutError("first try timed out")
-            return "ok"
+            t[0] += 1.4
+            raise ConnectionResetError(10054, "peer reset")
 
-        def sleep_slight(s):
-            t2[0] += s + 0.25   # leaves 2.0 - 1.0 - 0.5 - 0.25 = 0.25 s
+        try:
+            netretry.call(fn, "写测试", 2.0, detail="https://x.invalid", clock=clock, sleep=sleep_overshoot)
+            caught = None
+        except Exception as exc:  # noqa: BLE001
+            caught = exc
+        check(f"{label}：抛出原 ConnectionResetError 而非 ValueError",
+              type(caught).__name__, "ConnectionResetError")
+        check(f"{label}：只调用了第 1 次，未把 <= 0 传给 fn", seen, [2.0])
 
-        out = netretry.call(fn2, "读测试", 2.0, detail="https://x.invalid",
-                            clock=lambda: t2[0], sleep=sleep_slight)
-        check("第 2 次成功返回", out, "ok")
-        check("第 2 次拿到的仍是严格正数超时", (len(seen2), seen2[0], round(seen2[1], 4)), (2, 2.0, 0.25))
-    finally:
-        netretry._rng = real_rng
+    print("\n[sleep 略微过冲但仍有正剩余：第 2 次收到正超时并成功]")
+    t2 = [0.0]
+    seen2: list[float] = []
+
+    def fn2(timeout_s: float):
+        seen2.append(timeout_s)
+        with socket.socket() as sock:
+            sock.settimeout(timeout_s)
+        if len(seen2) == 1:
+            t2[0] += 1.0
+            raise TimeoutError("first try timed out")
+        return "ok"
+
+    def sleep_slight(s):
+        t2[0] += s + 0.25   # leaves 2.0 - 1.0 - 0.5 - 0.25 = 0.25 s
+
+    out = netretry.call(fn2, "读测试", 2.0, detail="https://x.invalid",
+                        clock=lambda: t2[0], sleep=sleep_slight)
+    check("第 2 次成功返回", out, "ok")
+    check("第 2 次拿到的仍是严格正数超时", (len(seen2), seen2[0], round(seen2[1], 4)), (2, 2.0, 0.25))
 
 
 if __name__ == "__main__":

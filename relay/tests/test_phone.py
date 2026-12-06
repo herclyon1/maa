@@ -18,7 +18,7 @@ _SHARED = (check, fails, fx_dir, require, tmpdir)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
-from _fakes import FakeHb, _FakeInboxCos, _stub_win32
+from _fakes import FakeHb, Notes6 as _Notes, _FakeInboxCos, _stub_win32
 
 # The pywin32 / wmi modules service.py and boot_stages import at module scope (stand-ins on the Mac).
 _SVC = ("win32serviceutil", "win32service", "win32event", "win32api", "win32con", "win32file",
@@ -34,15 +34,6 @@ class _Eng:
 
     def scripts_running(self):
         return self.busy
-
-
-class _Notes:
-    def __init__(self):
-        self.sent = []
-
-    def send(self, title, body="", **kw):
-        self.sent.append((title, body))
-        return False
 
 
 class _Resp:

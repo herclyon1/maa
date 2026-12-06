@@ -6,16 +6,13 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _parts import check, fails, require, run_parts, tmpdir
-
-_SHARED = (check, fails, require, tmpdir)
+from _parts import check, fails, run_parts, tmpdir
 
 
 def _part_phone_mailbox_e2e():  # noqa: C901
     import json
     import logging
     import os
-    import shutil
     import socket
     import subprocess
     import threading
@@ -25,31 +22,20 @@ def _part_phone_mailbox_e2e():  # noqa: C901
     import urllib.request
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from _fakes import Lines, _stub_win32
 
     # boot_stages imports the Windows service modules at top level (same stubs as
     # test_phone.py).
-
-
-
-
-    from _fakes import _Stub
-
-
-    for _name in ("win32serviceutil", "win32service", "win32event", "win32api",
-                  "win32con", "win32file", "servicemanager", "win32process",
-                  "win32security", "win32ts", "win32profile", "wmi", "pythoncom",
-                  "win32com", "win32com.client"):
-        sys.modules.setdefault(_name, _Stub(_name))
+    _stub_win32("win32serviceutil", "win32service", "win32event", "win32api",
+                "win32con", "win32file", "servicemanager", "win32process",
+                "win32security", "win32ts", "win32profile", "wmi", "pythoncom",
+                "win32com", "win32com.client")
 
     STATE_ROOT = tmpdir()
     os.environ["ARK_STATE_DIR"] = str(STATE_ROOT / "unused")
     os.environ["ARK_AUTOMAS_DIR"] = str(STATE_ROOT / "unused-mas")
 
-    from ark_relay.features import phone as phone_channel
-    from ark_relay.features import commands, phone
-    from ark_relay.features import modes
-    from ark_relay.features import phone as phone_cmdqueue, phone as phone_heartbeat, phone as phone_mailbox, phone as phone_quota, phone as phone_wire
+    from ark_relay.features import commands, modes, phone
     from ark_relay.core.statestore import StateStore
 
     PIN = "8964"
@@ -187,9 +173,8 @@ log-level: "warn"
 
     _real_time = time
     clock = Clock()
-    # phone.py and the sibling modules it re-exports each read their own `time`.
-    for _m in (phone, phone_wire, phone_quota, phone_mailbox, phone_heartbeat, phone_cmdqueue):
-        _m.time = clock
+    # phone's facade hands `time` on to each sibling module that reads its own.
+    phone.time = clock
 
     blocked: list[str] = []
     srv = Ntfy()
@@ -206,31 +191,20 @@ log-level: "warn"
 
     urllib.request.urlopen = guarded_urlopen
     # NTFY is read by Mailbox and Heartbeat from their own modules, NTFY_ACCOUNT by
-    # quota.ntfy_account; phone keeps the re-exported names in step.
-    for _m in (phone, phone_wire, phone_mailbox, phone_heartbeat):
-        _m.NTFY = srv.base
-    for _m in (phone, phone_quota):
-        _m.NTFY_ACCOUNT = f"{srv.base}/v1/account"
+    # quota.ntfy_account; phone's facade keeps the re-exported names in step.
+    phone.NTFY = srv.base
+    phone.NTFY_ACCOUNT = f"{srv.base}/v1/account"
 
 
     def offline_mas(path, body=None, timeout=20):
         # What urlopen raises when nothing listens: only this shape means "down".
-        raise __import__("urllib.error").error.URLError(ConnectionRefusedError(61, "Connection refused"))
+        raise urllib.error.URLError(ConnectionRefusedError(61, "Connection refused"))
 
 
     commands._mas = offline_mas       # set_wait_time takes its file path (scripts.yaml)
 
 
-    class Logs(logging.Handler):
-        def __init__(self):
-            super().__init__()
-            self.msgs: list[str] = []
-
-        def emit(self, record):
-            self.msgs.append(record.getMessage())
-
-
-    plog = Logs()
+    plog = Lines()
     # The state reader's warnings about the absent AUTO-MAS (refused by the guard)
     # would otherwise go to stderr through logging's last-resort handler.
     logging.getLogger().addHandler(logging.NullHandler())
@@ -290,11 +264,11 @@ log-level: "warn"
             engine = types.SimpleNamespace(scripts_running=lambda: False)
             notifier = types.SimpleNamespace(send=lambda *a, **k: self.sent.append(a) or [])
             hb = types.SimpleNamespace(watch=lambda: None)
-            run = phone_channel._make_phone_cmd(engine, notifier, log, hb, push_state, self.sd)
+            run = phone._make_phone_cmd(engine, notifier, log, hb, push_state, self.sd)
             self.stop.clear()
             push_state("开机")
             with push_state.held():
-                for body in phone_channel.boot_backlog(box.fetch(), log):
+                for body in phone.boot_backlog(box.fetch(), log):
                     run(body)
             if listen:
                 self.thread = threading.Thread(target=box.listen, args=(run, self.stop.is_set),
@@ -340,7 +314,15 @@ log-level: "warn"
         return {"action": "set_wait_time", "value": value, "confirmed": True}
 
 
-    t0 = time.time()
+    def relay_of(st) -> dict:
+        return (st or {}).get("relay") or {}
+
+
+    def receipts_on(st) -> list:
+        """(action, ok) of each receipt in the state's relay.最近指令."""
+        return [(r.get("action"), r.get("ok")) for r in relay_of(st).get("最近指令", [])]
+
+
     try:
         srv.start()
         print(f"[local ntfy up: {srv.base}, pid {srv.proc.pid}, cache 5 s]")
@@ -370,9 +352,8 @@ log-level: "warn"
         st = None
         if wait_for(lambda: (srv.last_state(A.topic, clock.time()) or {}).get("relay", {}).get("最近指令"), 5):
             st = srv.last_state(A.topic, clock.time())
-        got = [(r.get("action"), r.get("ok")) for r in ((st or {}).get("relay") or {}).get("最近指令", [])]
-        check("a: the state on the topic carries the receipt", ("set_wait_time", True) in got, True)
-        check("a: and no blind window", ((st or {}).get("relay") or {}).get("信箱空窗"), [])
+        check("a: the state on the topic carries the receipt", ("set_wait_time", True) in receipts_on(st), True)
+        check("a: and no blind window", relay_of(st).get("信箱空窗"), [])
         A.shutdown()
         check("a: the read mark is on disk after shutdown", isinstance(A.mark(), int), True)
 
@@ -383,19 +364,17 @@ log-level: "warn"
         B.mark()
         b_msg = srv.send(B.topic, order(180))
         clock.offset = 6 * HOUR
-        plog.msgs.clear()
+        plog.lines.clear()
         B.boot(listen=False)
         check("b: the server still held the order at boot", any(e["id"] == b_msg["id"] for e in srv.held(B.topic)), True)
         check("b: WaitTime changed to 180 by the boot read", B.wait_time(), 180)
         check("b: an ok receipt for it", any(r.get("ok") for r in B.receipts()), True)
         check("b: Mailbox.blind is None", B.box.blind, None)
         check("b: mailbox_status() is empty", phone.mailbox_status(B.sd), [])
-        check("b: no window line in the log", any("信箱空窗" in m for m in plog.msgs), False)
+        check("b: no window line in the log", any("信箱空窗" in m for m in plog.lines), False)
         st = srv.last_state(B.topic, clock.time())
-        check("b: the state on the topic carries the receipt",
-              ("set_wait_time", True) in [(r.get("action"), r.get("ok"))
-                                          for r in ((st or {}).get("relay") or {}).get("最近指令", [])], True)
-        check("b: and relay.信箱空窗 == []", ((st or {}).get("relay") or {}).get("信箱空窗"), [])
+        check("b: the state on the topic carries the receipt", ("set_wait_time", True) in receipts_on(st), True)
+        check("b: and relay.信箱空窗 == []", relay_of(st).get("信箱空窗"), [])
         B.shutdown()
         clock.offset = 0
 
@@ -405,7 +384,7 @@ log-level: "warn"
         check("c: the server dropped the order before the boot", gone, True)
         c_off = _real_time.time()
         clock.offset = 13 * HOUR
-        plog.msgs.clear()
+        plog.lines.clear()
         C.boot(listen=False)
         boot = C.box._booted
         check("c: the boot is 13 h after the shutdown (relay clock)",
@@ -420,10 +399,9 @@ log-level: "warn"
               blind, [{"从": c_mark, "到": boot - 12 * HOUR, "开机": boot}])
         check("c: the dropped order was sent inside the window (从 <= its ntfy time <= 到)",
               bool(blind) and blind[0]["从"] <= c_msg["time"] <= blind[0]["到"], True)
-        check("c: one window line in the log", sum("信箱空窗" in m for m in plog.msgs), 1)
+        check("c: one window line in the log", sum("信箱空窗" in m for m in plog.lines), 1)
         st = srv.last_state(C.topic, clock.time())
-        check("c: the state on the topic carries relay.信箱空窗",
-              ((st or {}).get("relay") or {}).get("信箱空窗"), blind)
+        check("c: the state on the topic carries relay.信箱空窗", relay_of(st).get("信箱空窗"), blind)
         C.shutdown()
         clock.offset = 0
 
@@ -439,11 +417,6 @@ log-level: "warn"
         p = srv.stop()
         if p is not None:
             check("the ntfy this test started has exited", p.poll() is not None, True)
-        shutil.rmtree(srv.dir, ignore_errors=True)
-        print(f"  ({time.time() - t0:.1f} s)")
-
-    print("\n" + ("FAILED: " + "; ".join(fails) if fails else "all checks passed"))
-    sys.exit(1 if fails else 0)
 
 
 if __name__ == "__main__":

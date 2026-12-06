@@ -9,27 +9,11 @@ import sys
 import types
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from _parts import check, fails, require, run_parts, tmpdir
-
-_SHARED = (check, fails, require, tmpdir)
-
-
-class _LogGrab(logging.Handler):
-    def __init__(self, level: int = logging.DEBUG):
-        super().__init__(level)
-        self.records: list[logging.LogRecord] = []
-
-    def emit(self, record: logging.LogRecord) -> None:
-        self.records.append(record)
-
-    def at(self, level: int) -> list[str]:
-        return [r.getMessage() for r in self.records if r.levelno == level]
-
-    def gte(self, level: int) -> list[str]:
-        return [r.getMessage() for r in self.records if r.levelno >= level]
+from _fakes import _LogGrab
+from _parts import check, run_parts, tmpdir
 
 
 def _part_shutdown_233_and_go_cut():
@@ -117,17 +101,13 @@ def _part_shutdown_233_and_go_cut():
             return 0
 
     eng = _FakeEng()
-    orig_recent = plan.recent_due_queues
-    plan.recent_due_queues = lambda _d, at, window_minutes=120: (
-        [{"name": "晚班", "due": due, "kinds": ["MAA"]}]
-        if due <= at and (at - due).total_seconds() <= window_minutes * 60
-        else []
-    )
     grab = _LogGrab()
     shutdown.log.addHandler(grab)
-    old_lvl = shutdown.log.level
     shutdown.log.setLevel(logging.DEBUG)
-    try:
+    with mock.patch.object(plan, "recent_due_queues", lambda _d, at, window_minutes=120: (
+            [{"name": "晚班", "due": due, "kinds": ["MAA"]}]
+            if due <= at and (at - due).total_seconds() <= window_minutes * 60
+            else [])):
         qs = shutdown._shift_queues(eng, now, booted)
         check("#233 _shift_queues 过滤掉今日已跳过晚班", qs, [])
         v = shutdown.decide(eng, now)
@@ -135,12 +115,9 @@ def _part_shutdown_233_and_go_cut():
         check("#233 不命中 LANDING_UNSEEN", shutdown.LANDING_UNSEEN not in v.reason, True)
         did = shutdown.execute_tick(eng, now)
         check("#233 execute_tick 严格不关机（D-1010）", (did, powered), (False, []))
-        check("#233 零 WARNING/ERROR（不炸假「中继自己报错了」）", grab.gte(logging.WARNING), [])
+        check("#233 零 WARNING/ERROR（不炸假「中继自己报错了」）",
+              [r.getMessage() for r in grab.records if r.levelno >= logging.WARNING], [])
         check("#233 零 alarm_hold", modes.alarm_hold_info(state_dir, now), None)
-    finally:
-        plan.recent_due_queues = orig_recent
-        shutdown.log.removeHandler(grab)
-        shutdown.log.setLevel(old_lvl)
 
     print("\n[2. GO_CUT（08:25–08:40）免疫 on_alarm_hold 与 gen 递增，普通关机照常撤回]")
     aborted_calls = []
@@ -151,9 +128,8 @@ def _part_shutdown_233_and_go_cut():
             return 0
 
     ceng = _CutEng()
-    saved_issued = shutdown._ISSUED[0]
-    saved_state = dict(shutdown._ISSUE_STATE)
-    try:
+    # Sections 3-4 read _ISSUE_STATE / _ISSUED again: put both back after this one.
+    with mock.patch.dict(shutdown._ISSUE_STATE), mock.patch.object(shutdown, "_ISSUED", [shutdown._ISSUED[0]]):
         # 2a. issuing=True & go_cut=True -> on_alarm_hold 不置 abort
         with shutdown._SHUTDOWN_COND:
             shutdown._ISSUE_STATE.update(issuing=True, go_cut=True, abort=False, gen=10)
@@ -187,11 +163,6 @@ def _part_shutdown_233_and_go_cut():
             shutdown._ISSUE_STATE["gen"] = gen0 + 3
         ok_cut = shutdown._issue_poweroff(ceng, now, False, gen0, {"why": "go-cut"}, is_go_cut=True)
         check("GO_CUT _issue_poweroff 忽略 gen 变更照常关机", (ok_cut, len(powered), ceng._shutdown_is_go_cut), (True, 1, True))
-    finally:
-        with shutdown._SHUTDOWN_COND:
-            shutdown._ISSUED[0] = saved_issued
-            shutdown._ISSUE_STATE.clear()
-            shutdown._ISSUE_STATE.update(saved_state)
 
     print("\n[3. _cancel_noted 推群失败不锁死，重试推成功后锁定]")
     fail_once = [True]
@@ -219,16 +190,11 @@ def _part_shutdown_233_and_go_cut():
     bad_entries = [{"script": "MAA", "started": "not-an-iso", "ok": True}]
     grab2 = _LogGrab()
     shutdown.log.addHandler(grab2)
-    orig_sched_times = shutdown._schedule_times
-    shutdown._schedule_times = lambda _e: ["21:30"]
-    try:
+    with mock.patch.object(shutdown, "_schedule_times", lambda _e: ["21:30"]):
         unfixed = shutdown._shift_unfixed([{"name": "晚班", "due": due, "kinds": ["MAA"]}], bad_entries)
         check("_shift_unfixed 坏时间戳保守留机", len(unfixed) >= 1 and "损坏" in unfixed[0], True)
         check("_round_is_manual 坏时间戳保守判手动", shutdown._round_is_manual(ceng2, bad_entries), True)
         check("坏时间戳发出 WARNING", len(grab2.at(logging.WARNING)) >= 2, True)
-    finally:
-        shutdown._schedule_times = orig_sched_times
-        shutdown.log.removeHandler(grab2)
 
     fsm_hl = shutdown.ShutdownFSM(ceng2, now, force_hardlock=True)
     check("ShutdownFSM(force_hardlock=True) 直接进入硬锁支路", fsm_hl.g_hardlock_active(), True)
@@ -271,34 +237,23 @@ def _part_report_whitelist_and_tacet():
     (root / "hist").mkdir()
     (root / "automas").mkdir()
 
-    saved = (
-        collector.refresh_raw,
-        plan.next_plan,
-        plan.activity_countdown,
-        plan.schedule,
-        banners.collect,
-        banners.render,
-        banners.save_trace,
-        banners.update_history,
-        banners.image_reader,
-    )
     grab = _LogGrab()
     grab_b = _LogGrab()
     report.log.addHandler(grab)
     banners.log.addHandler(grab_b)
-    try:
-        collector.refresh_raw = lambda e, *_a, **_k: e
-        plan.next_plan = lambda _d: ""
-        plan.activity_countdown = lambda _d: ""
-        plan.schedule = lambda _d: []
-        banners.image_reader = lambda _sd: None
-        banners.save_trace = lambda *a, **k: None
-        banners.update_history = lambda *a, **k: []
+    collector.refresh_raw = lambda e, *_a, **_k: e
+    plan.next_plan = lambda _d: ""
+    plan.activity_countdown = lambda _d: ""
+    plan.schedule = lambda _d: []
+    banners.image_reader = lambda _sd: None
+    banners.save_trace = lambda *a, **k: None
+    banners.update_history = lambda *a, **k: []
 
-        # 1a. 部分来源失败（真实 banners.render 单换行拼块：鸣潮失败，方舟/终末地正常）
-        def _partial_collect(bnow, *, failed=None, **_k):
+    def _partial_collect(why):
+        """鸣潮失败（原因 why），方舟/终末地正常。"""
+        def collect(bnow, *, failed=None, **_k):
             if failed is not None:
-                failed.append("鸣潮（官网超时）")
+                failed.append(why)
             rows = [
                 banners.Banner("明日方舟", "限定寻访", ("干员甲",),
                                bnow - timedelta(days=1), bnow + timedelta(days=3)),
@@ -306,63 +261,39 @@ def _part_report_whitelist_and_tacet():
                                bnow - timedelta(days=1), bnow + timedelta(days=5)),
             ]
             return rows, {}
+        return collect
 
-        banners.collect = _partial_collect
-        title, body = report._compose_daily(eng, "2026-12-05", [])
-        check("部分失败：真实 banners.render 保留其余两家卡池块不被误清空",
-              ("明日方舟" in body and "限定寻访" in body and "终末地" in body and "常驻寻访" in body), True)
-        check("部分失败：失败游戏按 12-01 拍板保留中性占位行",
-              (f"鸣潮\n{texts.BANNER_NOT_READ}" in body and "原因已推群" in body), True)
-        check("部分失败：banners.render 发出 WARNING 推群",
-              any("鸣潮" in m for m in grab_b.at(logging.WARNING)), True)
+    # 1a. 部分来源失败（真实 banners.render 单换行拼块：鸣潮失败，方舟/终末地正常）
+    banners.collect = _partial_collect("鸣潮（官网超时）")
+    _title, body = report._compose_daily(eng, "2026-12-05", [])
+    check("部分失败：真实 banners.render 保留其余两家卡池块不被误清空",
+          ("明日方舟" in body and "限定寻访" in body and "终末地" in body and "常驻寻访" in body), True)
+    check("部分失败：失败游戏按 12-01 拍板保留中性占位行",
+          (f"鸣潮\n{texts.BANNER_NOT_READ}" in body and "原因已推群" in body), True)
+    check("部分失败：banners.render 发出 WARNING 推群",
+          any("鸣潮" in m for m in grab_b.at(logging.WARNING)), True)
 
-        # 1a-2. 失败原因夹带英文异常名时，日报中性占位绝不吐英文异常，其余两家仍完整保留
-        grab_b.records.clear()
+    # 1a-2. 失败原因夹带英文异常名时，日报中性占位绝不吐英文异常，其余两家仍完整保留
+    grab_b.records.clear()
+    banners.collect = _partial_collect("鸣潮（TimeoutError: read timed out）")
+    _t_en, body_en = report._compose_daily(eng, "2026-12-05", [])
+    check("部分失败(夹英文异常)：其余两家完整保留且鸣潮留纯中文占位",
+          ("限定寻访" in body_en and "常驻寻访" in body_en and f"鸣潮\n{texts.BANNER_NOT_READ}" in body_en), True)
+    check("部分失败(夹英文异常)：绝不吐原始英文异常名",
+          ("TimeoutError" not in body_en and "timed out" not in body_en), True)
 
-        def _partial_collect_raw_en(bnow, *, failed=None, **_k):
-            if failed is not None:
-                failed.append("鸣潮（TimeoutError: read timed out）")
-            rows = [
-                banners.Banner("明日方舟", "限定寻访", ("干员甲",),
-                               bnow - timedelta(days=1), bnow + timedelta(days=3)),
-                banners.Banner("终末地", "常驻寻访", ("管理员",),
-                               bnow - timedelta(days=1), bnow + timedelta(days=5)),
-            ]
-            return rows, {}
+    # 1b. 卡池整体抛异常
+    grab.records.clear()
 
-        banners.collect = _partial_collect_raw_en
-        _t_en, body_en = report._compose_daily(eng, "2026-12-05", [])
-        check("部分失败(夹英文异常)：其余两家完整保留且鸣潮留纯中文占位",
-              ("限定寻访" in body_en and "常驻寻访" in body_en and f"鸣潮\n{texts.BANNER_NOT_READ}" in body_en), True)
-        check("部分失败(夹英文异常)：绝不吐原始英文异常名",
-              ("TimeoutError" not in body_en and "timed out" not in body_en), True)
+    def _boom_collect(*_a, **_k):
+        raise RuntimeError("network exploded")
 
-        # 1b. 卡池整体抛异常
-        grab.records.clear()
-
-        def _boom_collect(*_a, **_k):
-            raise RuntimeError("network exploded")
-
-        banners.collect = _boom_collect
-        title2, body2 = report._compose_daily(eng, "2026-12-05", [])
-        check("整体异常：日报零报错字样",
-              any(w in (title2 + body2) for w in ("失败", "异常", "没读到", "exploded", "RuntimeError")), False)
-        check("整体异常：发出 WARNING 推群",
-              any("整体失败" in m for m in grab.at(logging.WARNING)), True)
-    finally:
-        (
-            collector.refresh_raw,
-            plan.next_plan,
-            plan.activity_countdown,
-            plan.schedule,
-            banners.collect,
-            banners.render,
-            banners.save_trace,
-            banners.update_history,
-            banners.image_reader,
-        ) = saved
-        report.log.removeHandler(grab)
-        banners.log.removeHandler(grab_b)
+    banners.collect = _boom_collect
+    title2, body2 = report._compose_daily(eng, "2026-12-05", [])
+    check("整体异常：日报零报错字样",
+          any(w in (title2 + body2) for w in ("失败", "异常", "没读到", "exploded", "RuntimeError")), False)
+    check("整体异常：发出 WARNING 推群",
+          any("整体失败" in m for m in grab.at(logging.WARNING)), True)
 
     print("\n[2. _tacet_caption 滤除测试/失败/手停，图注绝不混入不匹配警告]")
     from ark_relay.features import weeklyboss as wb_mod
@@ -384,19 +315,14 @@ def _part_report_whitelist_and_tacet():
         cfg=types.SimpleNamespace(state_dir=sd2, automas_dir=sd2),
         state=types.SimpleNamespace(dir=sd2, read_ledger=lambda _d: entries),
     )
-    orig_wb_read, orig_wb_file = wb_mod._read, wb_mod._file
     grab_t = _LogGrab()
     report.log.addHandler(grab_t)
-    try:
-        wb_mod._file = lambda _d, _name: sd2 / "DailyTask.json"
-        wb_mod._read = lambda _p: {"Which Tacet Suppression to Farm": 1}  # 故意与实际第 3 个不同
-        cap = report._tacet_caption(eng2, "2026-12-05")
-        check("图注取正常那趟第 3 个（忽略失败与测试窗口记录）", "实际刷了第 3 个：" in cap, True)
-        check("图注绝不混入「注意：设置里写的是」", "注意：" not in cap, True)
-        check("不一致改走 log.warning 推群", any("与设置第 1 个不一致" in m for m in grab_t.at(logging.WARNING)), True)
-    finally:
-        wb_mod._read, wb_mod._file = orig_wb_read, orig_wb_file
-        report.log.removeHandler(grab_t)
+    wb_mod._file = lambda _d, _name: sd2 / "DailyTask.json"
+    wb_mod._read = lambda _p: {"Which Tacet Suppression to Farm": 1}  # 故意与实际第 3 个不同
+    cap = report._tacet_caption(eng2, "2026-12-05")
+    check("图注取正常那趟第 3 个（忽略失败与测试窗口记录）", "实际刷了第 3 个：" in cap, True)
+    check("图注绝不混入「注意：设置里写的是」", "注意：" not in cap, True)
+    check("不一致改走 log.warning 推群", any("与设置第 1 个不一致" in m for m in grab_t.at(logging.WARNING)), True)
 
     print("\n[3. StateCorruptError 捕获 + scoreboard.record 按 since 时间淘汰]")
     s3 = StateStore(tmpdir())
@@ -423,16 +349,9 @@ def _part_report_whitelist_and_tacet():
     )
     grab_c = _LogGrab()
     report.log.addHandler(grab_c)
-    try:
-        report._announce_banners(
-            eng_bad,
-            datetime(2026, 12, 5, 21, 0),
-            {"明日方舟": (datetime(2026, 12, 6, 16, 0), "测试池")},
-        )
-        check("_announce_banners 捕获 StateCorruptError 并记 ERROR",
-              any("读取明日新卡池已播报记录失败" in m for m in grab_c.at(logging.ERROR)), True)
-    finally:
-        report.log.removeHandler(grab_c)
+    report._announce_banners(eng_bad, datetime(2026, 12, 5, 21, 0), {"明日方舟": (datetime(2026, 12, 6, 16, 0), "测试池")})
+    check("_announce_banners 捕获 StateCorruptError 并记 ERROR",
+          any("读取明日新卡池已播报记录失败" in m for m in grab_c.at(logging.ERROR)), True)
 
 
 def _part_outcome_split_and_safety():
@@ -491,19 +410,14 @@ def _part_outcome_split_and_safety():
     saved_f = groot / "Client" / "Saved" / "Logs" / "game.log"
     saved_f.write_text("x", encoding="utf-8")
     os.utime(saved_f, (t_mid, t_mid))
-    orig_root = outcome.wuwa_game_root
     outcome.wuwa_game_root = lambda _p: groot
-    try:
-        txt = "2026-12-05 09:00:00 INFO a\n2026-12-05 09:10:00 INFO b\n"
-        kind0, files0 = outcome._client_change(fake_log, txt)
-        check("仅 Saved/Logs 变动时返回 none", (kind0, files0), ("none", []))
-        pak = groot / "Client" / "Content" / "Paks" / "patch_01.pak"
-        pak.write_bytes(b"pak")
-        os.utime(pak, (t_mid, t_mid))
-        kind1, files1 = outcome._client_change(fake_log, txt)
-        check("Content/Paks 变动检出 patch", (kind1, any("patch_01.pak" in f for f in files1)), ("patch", True))
-    finally:
-        outcome.wuwa_game_root = orig_root
+    txt = "2026-12-05 09:00:00 INFO a\n2026-12-05 09:10:00 INFO b\n"
+    check("仅 Saved/Logs 变动时返回 none", tuple(outcome._client_change(fake_log, txt)), ("none", []))
+    pak = groot / "Client" / "Content" / "Paks" / "patch_01.pak"
+    pak.write_bytes(b"pak")
+    os.utime(pak, (t_mid, t_mid))
+    kind1, files1 = outcome._client_change(fake_log, txt)
+    check("Content/Paks 变动检出 patch", (kind1, any("patch_01.pak" in f for f in files1)), ("patch", True))
 
 
 def _part_weeklyboss_safety():
@@ -520,19 +434,14 @@ def _part_weeklyboss_safety():
     (okww_cfg / "DailyTask.json").write_text(json.dumps({"Additional Tasks": []}), encoding="utf-8")
     (okww_cfg / "FarmEchoTask.json").write_text(json.dumps({"Boss": 1}), encoding="utf-8")
 
-    orig_master = weeklyboss._file
     weeklyboss._file = lambda _d, name: okww_cfg / name
-    try:
-        gate = weeklyboss.WeeklyBossGate(state_dir, mas_dir)
-        check("初始 current_index 为 None", gate.current_index(), None)
-        ok_cfg, _ = gate.configure(index=3)
-        check("configure(index=3) 成功且 current_index=3", (ok_cfg, gate.current_index()), (True, 3))
-        gate.restore_index(None)
-        check("restore_index(None) 清空 index", gate.current_index(), None)
-        gate.restore_index(2)
-        check("restore_index(2) 恢复为 2", gate.current_index(), 2)
-    finally:
-        weeklyboss._file = orig_master
+    gate = weeklyboss.WeeklyBossGate(state_dir, mas_dir)
+    check("初始 current_index 为 None", gate.current_index(), None)
+    ok_cfg, _ = gate.configure(index=3)
+    check("configure(index=3) 成功且 current_index=3", (ok_cfg, gate.current_index()), (True, 3))
+    for idx, label in ((None, "restore_index(None) 清空 index"), (2, "restore_index(2) 恢复为 2")):
+        gate.restore_index(idx)
+        check(label, gate.current_index(), idx)
 
     print("\n[2. naive since 正常化与单次读盘按 since 过滤周本名称]")
     sample = "\n".join([
@@ -545,10 +454,9 @@ def _part_weeklyboss_safety():
     check("name_from_log(scoped) 只读新周本名", weeklyboss.name_from_log(scoped), "新周本")
 
     print("\n[3. _OKWW_LOG_NAME 只匹配 .log / .log.N，忽略 .json/.txt]")
-    check(".log 命中", bool(weeklyboss._OKWW_LOG_NAME.match("ok-ww.log")), True)
-    check(".log.1 命中", bool(weeklyboss._OKWW_LOG_NAME.match("ok-ww.log.1")), True)
-    check(".json 拒绝", bool(weeklyboss._OKWW_LOG_NAME.match("ok-ww.json")), False)
-    check(".txt 拒绝", bool(weeklyboss._OKWW_LOG_NAME.match("notes.txt")), False)
+    for label, name, want in ((".log 命中", "ok-ww.log", True), (".log.1 命中", "ok-ww.log.1", True),
+                              (".json 拒绝", "ok-ww.json", False), (".txt 拒绝", "notes.txt", False)):
+        check(label, bool(weeklyboss._OKWW_LOG_NAME.match(name)), want)
 
 
 if __name__ == "__main__":

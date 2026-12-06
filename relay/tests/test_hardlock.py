@@ -7,13 +7,18 @@ The user, 2026-11-26 ~10:50 (Tokyo): 「所有目前东西必须标记为不可�
 from __future__ import annotations
 
 # ruff: noqa: PLC0415
+import json
+import logging
+import os
 import sys
+import threading
+import types
+from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _parts import check, fails, fx_dir, require, run_parts, tmpdir
-
-_SHARED = (check, fails, fx_dir, require, tmpdir)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))      # every part imports ark_relay from relay/
+from _parts import check, run_parts, tmpdir
 
 
 def _good_release(H):
@@ -24,22 +29,12 @@ def _good_release(H):
 
 
 def _part_lock_state():
-    import json
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from ark_relay.features import hardlock as H
 
-    import os
     d0 = tmpdir()
     (d0 / H.LOCK_FILE).write_text(json.dumps({"locked_at": "x"}), encoding="utf-8")
-    old_env = os.environ.get("ARK_STATE_DIR")
     os.environ["ARK_STATE_DIR"] = str(d0)
-    try:
-        check("caller passes no state dir: still finds the relay's own (locked)", (H.active(""), H.active(None)), (True, True))
-    finally:
-        if old_env is None:
-            os.environ.pop("ARK_STATE_DIR", None)
-        else:
-            os.environ["ARK_STATE_DIR"] = old_env
+    check("caller passes no state dir: still finds the relay's own (locked)", (H.active(""), H.active(None)), (True, True))
     d = tmpdir()
     check("no file, never locked: unlocked", H.active(d), False)
     (d / H.LOCK_FILE).write_text(json.dumps({"locked_at": "x"}), encoding="utf-8")
@@ -83,8 +78,6 @@ def _part_lock_state():
 
 
 def _part_scheduled_boot():
-    from datetime import datetime
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from ark_relay.core.config import SERVER_TZ
     from ark_relay.features import hardlock as H
 
@@ -97,10 +90,6 @@ def _part_scheduled_boot():
 
 
 def _part_locked_power_off():
-    import json
-    import types
-    from datetime import datetime, timedelta
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from ark_relay.core.config import SERVER_TZ
     from ark_relay.features import hardlock as H, modes, shutdown
 
@@ -115,24 +104,22 @@ def _part_locked_power_off():
             _boot_time=lambda _now: booted, _started_at=now - timedelta(seconds=up_s),
             _scripts_running=lambda: running)
 
+    def judged(label, e, want, t=now):
+        v = shutdown.decide(e, t)
+        check(label, (v.go, v.code), want)
+
     morning = datetime(2026, 11, 26, 8, 45, 12, tzinfo=SERVER_TZ)
-    v = shutdown.decide(eng(morning), now)
-    check("locked, scheduled boot, idle: powers off", (v.go, v.code), (True, "go"))
-    v = shutdown.decide(eng(morning, running=True), now)
-    check("locked, a game still running: stays on", (v.go, v.code), (False, "running"))
-    v = shutdown.decide(eng(datetime(2026, 11, 26, 14, 0, tzinfo=SERVER_TZ)), now)
-    check("locked, boot by hand: stays on", (v.go, v.code), (False, "hardlock-hold"))
-    v = shutdown.decide(eng(morning, up_s=60), now)
-    check("locked, relay up a minute: waits the uptime floor", (v.go, v.code), (False, "uptime"))
-    v = shutdown.decide(eng(None), now)
-    check("locked, boot time unreadable: stays on", (v.go, v.code), (False, "hardlock-hold"))
+    judged("locked, scheduled boot, idle: powers off", eng(morning), (True, "go"))
+    judged("locked, a game still running: stays on", eng(morning, running=True), (False, "running"))
+    judged("locked, boot by hand: stays on", eng(datetime(2026, 11, 26, 14, 0, tzinfo=SERVER_TZ)),
+           (False, "hardlock-hold"))
+    judged("locked, relay up a minute: waits the uptime floor", eng(morning, up_s=60), (False, "uptime"))
+    judged("locked, boot time unreadable: stays on", eng(None), (False, "hardlock-hold"))
     store = modes._store(d)
     store.set("modes", "debug_until", "2026-11-26 21:30")
-    v = shutdown.decide(eng(morning), now)
-    check("locked, debug mode holding: stays on until it ends", (v.go, v.code), (False, "hardlock-hold"))
+    judged("locked, debug mode holding: stays on until it ends", eng(morning), (False, "hardlock-hold"))
     store.set("modes", "debug_until", "2026-11-26 21:10")
-    v = shutdown.decide(eng(morning), now)
-    check("locked, debug mode ended 21:10: powers off at 21:12", (v.go, v.code), (True, "go"))
+    judged("locked, debug mode ended 21:10: powers off at 21:12", eng(morning), (True, "go"))
     # A debug mode ordered within 150 minutes of a power-on runs over the next cycle (modes.set_debug):
     # one ordered at 06:30 holds to 21:10, past the 08:40 mains cut. Locked, it does not hold then.
     store.set("modes", "debug_until", "2026-11-27 21:10")
@@ -142,47 +129,33 @@ def _part_locked_power_off():
         t = datetime(2026, 11, 27, int(hm[:2]), int(hm[3:]), tzinfo=SERVER_TZ)
         e = eng(m27)
         e._started_at = t - timedelta(hours=2)
-        v = shutdown.decide(e, t)
-        check(f"locked, debug held over 08:40, at {hm}", (v.go, v.code), want)
+        judged(f"locked, debug held over 08:40, at {hm}", e, want, t)
 
 
 def _part_orders_refused():
-    import json
-    import os
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from ark_relay.features import commands, hardlock as H, queues
 
     d = tmpdir()
     (d / H.LOCK_FILE).write_text(json.dumps({"locked_at": "x"}), encoding="utf-8")
-    old = os.environ.get("ARK_STATE_DIR")
     os.environ["ARK_STATE_DIR"] = str(d)
     called = []
-    real_mas = commands._mas
     commands._mas = lambda *a, **k: called.append(a) or {"status": "success", "data": {}}
-    try:
-        for cmd in ({"action": "run_now", "queue": "早班", "confirmed": True},
-                    {"action": "set_stage", "value": "1-7", "confirmed": True},
-                    {"action": "skip_shutdown", "confirmed": True}):
-            ok, msg = commands.apply_command(cmd)
-            check(f"locked: {cmd['action']} refused", (ok, "硬锁中" in msg), (False, True))
-        ok, msg = commands.run_script("MaaEnd")
-        check("locked: run_script refused", (ok, "硬锁中" in msg), (False, True))
-        ok, msg = commands._run_now("晚班")
-        check("locked: _run_now refused", (ok, "硬锁中" in msg), (False, True))
-        check("locked: AUTO-MAS dispatch never called", called, [])
-        ok, msg = queues.apply(d, "晚班", enabled=True, state_dir=d)
-        check("locked: turning a queue timer back on refused", (ok, "硬锁中" in msg), (False, True))
-        check("debug mode is still taken while locked", "debug_mode" in H.ORDERS_WHILE_LOCKED, True)
-    finally:
-        commands._mas = real_mas
-        if old is None:
-            os.environ.pop("ARK_STATE_DIR", None)
-        else:
-            os.environ["ARK_STATE_DIR"] = old
+    for cmd in ({"action": "run_now", "queue": "早班", "confirmed": True},
+                {"action": "set_stage", "value": "1-7", "confirmed": True},
+                {"action": "skip_shutdown", "confirmed": True}):
+        ok, msg = commands.apply_command(cmd)
+        check(f"locked: {cmd['action']} refused", (ok, "硬锁中" in msg), (False, True))
+    ok, msg = commands.run_script("MaaEnd")
+    check("locked: run_script refused", (ok, "硬锁中" in msg), (False, True))
+    ok, msg = commands._run_now("晚班")
+    check("locked: _run_now refused", (ok, "硬锁中" in msg), (False, True))
+    check("locked: AUTO-MAS dispatch never called", called, [])
+    ok, msg = queues.apply(d, "晚班", enabled=True, state_dir=d)
+    check("locked: turning a queue timer back on refused", (ok, "硬锁中" in msg), (False, True))
+    check("debug mode is still taken while locked", "debug_mode" in H.ORDERS_WHILE_LOCKED, True)
 
 
 def _part_engine_steps_named():
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from ark_relay.core import engine
     src = (Path(__file__).resolve().parents[1] / "ark_relay" / "core" / "engine.py").read_text(encoding="utf-8")
     for name in sorted(engine.LOCKED_STEPS):
@@ -190,11 +163,6 @@ def _part_engine_steps_named():
 
 
 def _part_selfcheck_while_locked():
-    import json
-    import logging
-    import os
-    import types
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from ark_relay.core import texts
     from ark_relay.features import commands, hardlock as H, selfcheck as SC
 
@@ -211,7 +179,6 @@ def _part_selfcheck_while_locked():
         SC.Check("状态目录能写", True, ""),
     ]
     real_run = SC.run
-    SC.run = lambda cfg, **k: list(fake_ok_contract)
     sent = []
     notifier = types.SimpleNamespace(send=lambda *a, **k: sent.append(a) or [], channels=[])
     lines = []
@@ -222,10 +189,15 @@ def _part_selfcheck_while_locked():
     lg = logging.getLogger("ark.test_hardlock")
     lg.addHandler(H2())
     lg.setLevel(logging.INFO)
-    try:
-        got = SC.report(types.SimpleNamespace(state_dir=d), notifier, log_=lg)
-    finally:
-        SC.run = real_run
+
+    def report(run, cfg=None):
+        """SC.report with SC.run swapped for `run`, nothing yet sent or logged."""
+        sent.clear()
+        lines.clear()
+        SC.run = run
+        return SC.report(cfg or types.SimpleNamespace(state_dir=d), notifier, log_=lg)
+
+    got = report(lambda cfg, **k: list(fake_ok_contract))
     check("locked: only the queue-timer line is not judged (ok=None) when contract passes",
           [c.ok for c in got], [None, True, True])
     check("locked: what the queue-timer check found stays on the line",
@@ -241,13 +213,7 @@ def _part_selfcheck_while_locked():
         SC.Check(texts.MAS_CONTRACT_CHECK, False, "终末地的理智用途和基质设置少字段"),
         SC.Check("状态目录能写", True, ""),
     ]
-    sent.clear()
-    lines.clear()
-    SC.run = lambda cfg, **k: list(fake_bad_contract)
-    try:
-        got = SC.report(types.SimpleNamespace(state_dir=d), notifier, log_=lg)
-    finally:
-        SC.run = real_run
+    got = report(lambda cfg, **k: list(fake_bad_contract))
     check("locked: MAS_CONTRACT_CHECK failure is still judged False (no fake green)",
           [c.ok for c in got], [None, False, True])
     check("locked: MAS_CONTRACT_CHECK failure logs ✗",
@@ -277,17 +243,11 @@ def _part_selfcheck_while_locked():
     )
     (am / "config" / "queues.yaml").write_text("order: []\ndata: {}\n", encoding="utf-8")
     (am / "config" / "plans.yaml").write_text("order: []\ndata: {}\n", encoding="utf-8")
-    saved_log = os.environ.get("ARK_LOG_FILE")
     os.environ["ARK_LOG_FILE"] = str(am / "log" / "relay.log")
-    orig_mas = commands._mas
-    orig_live_ver = SC._live_automas_version
-    orig_run = SC.run
-    sent.clear()
-    lines.clear()
-    try:
-        commands._mas = lambda *a, **k: {"data": {}}
-        SC._live_automas_version = lambda: "v5.8.0"
-        SC.run = lambda cfg, **k: orig_run(
+    commands._mas = lambda *a, **k: {"data": {}}
+    SC._live_automas_version = lambda: "v5.8.0"
+    got_e2e = report(
+        lambda cfg, **k: real_run(
             cfg,
             procs=lambda: [(1, r"D:\ark\automas\repo\main.py")],
             mas_up=lambda: True,
@@ -296,20 +256,9 @@ def _part_selfcheck_while_locked():
             run_ok=lambda cmd: (True, ""),
             has_module=lambda m: True,
             virt=lambda: "VBS=0 HV=False",
-        )
-        got_e2e = SC.report(
-            types.SimpleNamespace(automas_dir=str(am), state_dir=d, history_dir=str(am),
-                                  phone_topic="t", phone_pin="1234"),
-            notifier, log_=lg,
-        )
-    finally:
-        SC.run = orig_run
-        commands._mas = orig_mas
-        SC._live_automas_version = orig_live_ver
-        if saved_log is None:
-            os.environ.pop("ARK_LOG_FILE", None)
-        else:
-            os.environ["ARK_LOG_FILE"] = saved_log
+        ),
+        types.SimpleNamespace(automas_dir=str(am), state_dir=d, history_dir=str(am), phone_topic="t", phone_pin="1234"),
+    )
     c_map = {c.name: c for c in got_e2e}
     check("locked e2e: missing IfAutoEssence reports MAS_CONTRACT_CHECK as False (✗)",
           (c_map[texts.MAS_CONTRACT_CHECK].ok, "终末地的理智用途和基质设置" in c_map[texts.MAS_CONTRACT_CHECK].detail),
@@ -320,16 +269,11 @@ def _part_selfcheck_while_locked():
           (len(sent), sent[0][0] if sent else ""), (1, texts.SELFCHECK_FAILED))
 
     other = [SC.Check("调度程序有应答", False, "没应答")]
-    SC.run = lambda cfg, **k: list(other)
-    try:
-        got = SC.report(types.SimpleNamespace(state_dir=d), notifier, log_=lg)
-    finally:
-        SC.run = real_run
+    got = report(lambda cfg, **k: list(other))
     check("locked: any other failure is still a failure", [c.ok for c in got], [False])
 
 
 def _part_timers_off():
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from ark_relay.features import hardlock as H
 
     q = {"a": {"Info": {"Name": "早班", "TimeEnabled": True, "StartUpMode": "Never"}},
@@ -350,33 +294,28 @@ def _part_timers_off():
 
 
 def _part_wakes_every_minute():
-    import json
-    import types
-    from datetime import datetime, timedelta
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from ark_relay.core import engine as E
     from ark_relay.core.config import SERVER_TZ
     from ark_relay.features import hardlock as H
 
     d = tmpdir()
     (d / H.LOCK_FILE).write_text(json.dumps({"locked_at": "x"}), encoding="utf-8")
-    fake = types.SimpleNamespace(_shutdown_issued=False, cfg=types.SimpleNamespace(state_dir=d, automas_dir=None))
+    nothing = lambda *_a: []  # noqa: E731
+    # Every other wake source is idle, so the wake next_deadline gives is the lock's own.
+    fake = types.SimpleNamespace(
+        _shutdown_issued=False, _boot_time=lambda _n=None: None, _scripts_running=lambda: False,
+        cfg=types.SimpleNamespace(state_dir=d, automas_dir=None, partial_window=0, shutdown_after_run=False),
+        state=types.SimpleNamespace(report_sent=lambda _day: True), _reread_moments=nothing,
+        _missed_moments=nothing, _recent_entries=nothing, _debug_deadline=nothing, _alarm_hold_deadline=nothing)
     now = datetime(2026, 11, 26, 12, 0, tzinfo=SERVER_TZ)
-    try:
-        got = E.Engine.next_deadline(fake, now)
-    except AttributeError:
-        got = None      # the fake lacks what later candidates need; the lock's own wake is asserted below
-    src = (Path(__file__).resolve().parents[1] / "ark_relay" / "core" / "engine.py").read_text(encoding="utf-8")
+    got = E.Engine.next_deadline(fake, now)
     check("locked: next_deadline adds a wake a minute out",
-          "now + timedelta(seconds=hardlock.TIMERS_EVERY_S)" in src and H.TIMERS_EVERY_S == 60, True)
-    if got is not None:
-        check("locked: the earliest wake is within a minute", got[0] - now <= timedelta(seconds=60), True)
+          (got[0] == now + timedelta(seconds=H.TIMERS_EVERY_S), got[1].startswith("硬锁"), H.TIMERS_EVERY_S),
+          (True, True, 60))
+    check("locked: the earliest wake is within a minute", got[0] - now <= timedelta(seconds=60), True)
 
 
 def _part_wechat_push_locked():
-    import json
-    import types
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from ark_relay.core import notify as N
     from ark_relay.features import hardlock as H
 
@@ -384,7 +323,7 @@ def _part_wechat_push_locked():
     cfg = types.SimpleNamespace(state_dir=d)
     n = N.Notifier.__new__(N.Notifier)
     n._state_dir = d
-    n._last = __import__("threading").local()
+    n._last = threading.local()
     sent = []
     fake = types.SimpleNamespace(enabled=True, send_text=lambda *a: sent.append(a), send_image=lambda *a: sent.append(a))
     n.wecom = n.wecom_bot = n.serverchan = fake

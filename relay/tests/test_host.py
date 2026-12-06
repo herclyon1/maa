@@ -10,7 +10,7 @@ import types
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _fakes import _module, _Stub
+from _fakes import Grab, _module, _Stub, _stub_win32
 from _parts import check, fx_dir, require, run_parts, tmpdir
 
 RELAY = Path(__file__).resolve().parents[1]
@@ -479,13 +479,12 @@ def _part_estop_verifies():
     _ov.okww_running = lambda: False
     check("gone -> clear", redbutton._estop_alive(), [])
     _ov.okww_running = lambda: True
-    check("told as 鸣潮的脚本", [getattr(redbutton, "_ESTOP_LABELS", {}).get(a) for a in redbutton._estop_alive()],
-          ["鸣潮的脚本"])
+    check("told as 鸣潮的脚本", [redbutton._ESTOP_LABELS.get(a) for a in redbutton._estop_alive()], ["鸣潮的脚本"])
 
     _wp.snapshot = lambda: _rows("AUTO-MAS.exe", "pythonw.exe")
     for got_ww, want in ((True, True), (None, True), (False, False)):
         _ov.okww_running = lambda v=got_ww: v
-        getattr(_snap, "_okww_alive", {}).update(at=None)   # each case asks afresh (30 s cache)
+        _snap._okww_alive.update(at=None)   # each case asks afresh (30 s cache)
         o = {}
         _snap._runtime(o)
         check(f"the App's running list: okww_running {got_ww} -> ok-ww {want}", o.get("程序", {}).get("ok-ww"), want)
@@ -552,7 +551,7 @@ def _part_farm_launcher():
 def _part_hidden_launch_quoting():  # noqa: C901
     """The windowless launch builds a PowerShell command that survives a path with a space."""
     import subprocess
-    from pathlib import Path, PureWindowsPath
+    from pathlib import PureWindowsPath
 
     sys.path.insert(0, str(RELAY))
     from ark_relay.features import preupdate as C
@@ -674,15 +673,11 @@ def _part_hidden_launch_quoting():  # noqa: C901
         def fake_run(argv, **kw):
             seen.append(argv)
             return subprocess.CompletedProcess(argv, 0, b"", b"")
-        saved = C.subprocess.run, C._pythonw, C._pwsh
+        # run_parts puts subprocess.run back after the part; nothing else in it runs a process
         C.subprocess.run = fake_run
         C._pythonw = lambda: PureWindowsPath(r"C:\Program Files\ArkRelay\runtime\python\pythonw.exe")
         C._pwsh = lambda: str(C._PWSH7)
-        try:
-            ok = C._spawn_hidden_via_task(exe, cwd, args)
-        finally:
-            C.subprocess.run, C._pythonw, C._pwsh = saved
-        check("the launch reports success", ok, True)
+        check("the launch reports success", C._spawn_hidden_via_task(exe, cwd, args), True)
         return seen[0][seen[0].index("-Command") + 1]
 
     print("[the OK-WW failure screenshot: pwsh.exe under C:\\Program Files, windowless]")
@@ -1003,14 +998,9 @@ def _part_endfield_launcher_quiet():
                         ok_ocr("资源初始化更新完成，请重启游戏", "确认"), ok_click("确认")]
     START = [ok_ocr("开始游戏"), ok_click("开始游戏"), ok_ocr("点击任意位置继续")]
 
-    warns = []
-
-    class _W(logging.Handler):
-        def emit(self, rec):
-            if rec.levelno >= logging.WARNING:
-                warns.append(rec.getMessage())
-
-    dk.log.addHandler(_W())
+    grab = Grab()
+    warns = grab.lines
+    dk.log.addHandler(grab)
     # agent answers, budget, result, launcher spawns, desktop WARNINGs,
     # problems: [] none / "x" one naming x / None not checked
     for label, answers, budget, want, n_spawns, n_warns, want_probs in [
@@ -1262,17 +1252,13 @@ def _part_rollback_stop_failed():
 
     def rollback_with(stop_result):
         restarts = []
-        real = pkg_layout.app_root, pkg_layout.rollback, pkg_layout.restart_soon, app_main.stop
         pkg_layout.app_root = lambda _here: Path("/app")
         pkg_layout.rollback = lambda _app: "100"
         pkg_layout.restart_soon = lambda app: restarts.append(app)
         app_main.stop = lambda: stop_result
         out = io.StringIO()
-        try:
-            with contextlib.redirect_stdout(out):
-                code = app_main.rollback()
-        finally:
-            pkg_layout.app_root, pkg_layout.rollback, pkg_layout.restart_soon, app_main.stop = real
+        with contextlib.redirect_stdout(out):
+            code = app_main.rollback()
         return code, out.getvalue(), restarts
 
     print("[the relay stops]")
@@ -1295,10 +1281,8 @@ def _part_unknown_process_list():
     """
     sys.path.insert(0, str(RELAY))
 
-    for _name in ("win32serviceutil", "win32service", "win32event", "win32api",
-                  "win32con", "win32file", "servicemanager", "win32process",
-                  "win32security", "win32ts", "win32profile", "wmi", "pythoncom"):
-        sys.modules.setdefault(_name, _Stub(_name))
+    _stub_win32("win32serviceutil", "win32service", "win32event", "win32api", "win32con", "win32file",
+                "servicemanager", "win32process", "win32security", "win32ts", "win32profile", "wmi", "pythoncom")
 
     import boot_stages
     from ark_relay.core import winproc
@@ -1330,7 +1314,6 @@ def _part_unknown_process_list():
     vars(k).update(log=_Log(), notifier=_Notifier(), revive_failures=0, revive_alerted=False, shell_only_since=None,
                    shell_grace_noted=False, gone=None)
     revived = []
-    saved = (automas_procs._installer_running, automas_procs._automas_shell_running, boot_stages._revive_automas)
     automas_procs._installer_running = lambda: None
     automas_procs._automas_shell_running = lambda: False
     boot_stages._revive_automas = lambda: revived.append(1)
@@ -1340,7 +1323,6 @@ def _part_unknown_process_list():
     check("没说「安装程序正在运行」", "安装程序正在运行" in said, False)
     check("说了进程表读不到", "读不到" in said, True)
     check("没有待定的退出时这一句是 WARNING（不是静默）", any(lv == "WARNING" for lv, _ in k.log.rows), True)
-    automas_procs._installer_running, automas_procs._automas_shell_running, boot_stages._revive_automas = saved
 
 
 def _part_wait_network():
@@ -1349,7 +1331,7 @@ def _part_wait_network():
 answered `[Errno 11001] getaddrinfo failed`, and the boot-window update was
 abandoned before the doors were ever reachable.
     """
-    import socket, types
+    import socket
 
     # service.py imports pywin32, which does not exist on this machine. Load just
     # the function under test by exec'ing its source in a namespace of its own.
@@ -1464,7 +1446,6 @@ def _part_watch_handle_close():
     """watch._windows must close a dropped change handle before opening a new one."""
     import ctypes
     import threading
-    import types
 
     sys.path.insert(0, str(RELAY))
     from ark_relay.core import watch
@@ -1480,7 +1461,7 @@ def _part_watch_handle_close():
     opened: list = []
     closed: list = []
     second_open = threading.Event()
-    park = threading.Event()        # never set: the rebuilt handle just waits
+    park = threading.Event()        # the rebuilt handle waits on it until the watcher is told to stop
 
     def first(path, sub, flags):
         h = len(opened) + 100
@@ -1508,6 +1489,8 @@ def _part_watch_handle_close():
     check("watcher started", watch._windows("C:/x", threading.Event()), True)
     check("a second handle was opened", second_open.wait(5), True)
     check("the dropped handle was closed", closed, [100])
+    watch.stop_all(timeout=0)
+    park.set()
 
 
 def _part_procwatch_cancel():
@@ -1661,7 +1644,6 @@ def _part_procwatch_cancel():
     check("WARNING 首行纯白话", bool(warns_h) and texts.plain(warns_h[0].splitlines()[0]) == [], True)
     cancel_gate.set()
     wait_for(lambda: not thread_alive())
-    errwatch._stopping.clear()
 
 
 def _part_procwatch_drop():  # noqa: C901
@@ -1734,7 +1716,6 @@ def _part_procwatch_drop():  # noqa: C901
 
     def scenario(script, before=None):
         rec = _Records()
-        gc.collect()
         Source.made.clear()
         lg = _test_logger(f"ark.test.procwatch.{id(script)}", rec)
         seen = []
@@ -1917,7 +1898,6 @@ def _part_procwatch_drop():  # noqa: C901
     except AttributeError as exc:
         print(f"    ({exc})")
     check("and stops the way `sc stop` does (SvcStop marks stopping)", stops, ["stop"])
-    errwatch._stopping.clear()
 
 
 def _part_wmi_listener():
@@ -2058,7 +2038,6 @@ def _part_wmi_listener():
         procwatch.threading.Thread = real_thread
     check("started", (ok, threads), (True, ["proc-watch"]))
     check("the listener is reachable for stopping()", isinstance(alive.get("watch"), procwatch._ProcessWatch))
-    errwatch._relay_poweroff[0] = lambda: False
 
 
 def _part_procnames():
@@ -2646,7 +2625,7 @@ def _part_watchdog_push_delivery():
     W.start_main = lambda: True
     # No start record in these stretches: the alarm says so (REASON_NONE).
     W.START_ERROR = DATA / "no-start-error.txt"
-    CAP = getattr(W, "PUSH_TRIES", 3)
+    CAP = W.PUSH_TRIES
 
     def deliver(text):
         """push() as a bool; the old one returned None and let HTTPException out."""
@@ -2779,26 +2758,20 @@ ask Tailscale says so (audit 11-08 A-25; dispatch relay-opt-round5-1108 R5-02).
                                "checks": {"20 1 * * *": {"kind": "boot", "label": "早上开机", "since": "08:40"}}}),
                    encoding="utf-8")
     sent = []
-    saved = (wd.CONFIG, wd.alert, wd.tailscale_last_seen, dict(wd.os.environ))
 
     def broken(device):
         raise RuntimeError("缺 TS_OAUTH_CLIENT_ID / TS_OAUTH_SECRET secrets")
 
     wd.CONFIG, wd.alert, wd.tailscale_last_seen = cfg, (lambda t, b: sent.append((t, b)) or True), broken
-    try:
-        wd.os.environ["CHECK_CRON"] = "20 1 * * *"
-        rc = wd.main()
-        check("定时跑：退出码 1", rc, 1)
-        check("……推了一条，标题是开机监督自身异常", [t for t, _b in sent], ["🔌 开机监督自身异常"])
-        check("……正文说了原因", "TS_OAUTH" in sent[0][1], True)
-        sent.clear()
-        wd.os.environ.pop("CHECK_CRON")
-        check("手动跑：退出码 1", wd.main(), 1)
-        check("……不推送", sent, [])
-    finally:
-        wd.CONFIG, wd.alert, wd.tailscale_last_seen = saved[:3]
-        wd.os.environ.clear()
-        wd.os.environ.update(saved[3])
+    wd.os.environ["CHECK_CRON"] = "20 1 * * *"         # run_parts puts os.environ back after the part
+    rc = wd.main()
+    check("定时跑：退出码 1", rc, 1)
+    check("……推了一条，标题是开机监督自身异常", [t for t, _b in sent], ["🔌 开机监督自身异常"])
+    check("……正文说了原因", "TS_OAUTH" in sent[0][1], True)
+    sent.clear()
+    wd.os.environ.pop("CHECK_CRON")
+    check("手动跑：退出码 1", wd.main(), 1)
+    check("……不推送", sent, [])
 
 
 def _part_polling_spam_cure():
@@ -2806,9 +2779,7 @@ def _part_polling_spam_cure():
     read 17-alert storm, 10-29 MaaEnd 4-option rename 16-alert storm, ledger bad-line
     ticks, directory watcher outage retries, stagegate put-back retries)."""
     import json
-    import logging
     import threading
-    import types
     from datetime import datetime, timedelta
 
     sys.path.insert(0, str(RELAY))
@@ -2820,235 +2791,224 @@ def _part_polling_spam_cure():
     from ark_relay.features import gameupdate_games as gug
     from ark_relay.features import stagegate
 
-    warns: list[tuple[str, str]] = []
-
-    class _Catch(logging.Handler):
-        def emit(self, rec):
-            if rec.levelno >= logging.WARNING:
-                warns.append((rec.name, rec.getMessage()))
-
-    h = _Catch()
-    loggers = (dk.log, gug.log, mastercfg.log, ledger_mod.log, watch_mod.log, stagegate.log)
-    for lg in loggers:
+    h = Grab()                      # run_parts takes it off the loggers after the part
+    warns = h.lines
+    for lg in (dk.log, gug.log, mastercfg.log, ledger_mod.log, watch_mod.log, stagegate.log):
         lg.addHandler(h)
 
+    print("[1. Desktop single failed read() / read_file() emits 1 WARNING, not 2]")
+    warns.clear()
+    d_fail = dk.Desktop(tmpdir() / "state", spawn=lambda exe, cwd, args: False, timeout=1)
+    scr = d_fail.read(focus="Games")
+    check("read() returns error Screen", scr.error, "没能起来")
+    check("single read() failure emits exactly 1 WARNING (no _run+read double fire)", len(warns), 1)
+    warns.clear()
+    res_f = d_fail.read_file(Path("fake.png"), timeout=1)
+    check("read_file() returns None on failure", res_f, None)
+    check("single read_file() failure emits exactly 1 WARNING", len(warns), 1)
+
+    print("\n[2. 11-25 replay: update_endfield 20-poll desktop error storm -> 1 WARNING + final failure]")
+    clock = {"t": 0.0}
+    saved_gug = (gug.time.monotonic, gug._spawn, gug.kill)
+    gug.time.monotonic = lambda: clock["t"]
+    gug._spawn = lambda exe, cwd=None: True
+    gug.kill = lambda *names: True
+
+    def fake_sleep(s):
+        clock["t"] += s
+
+    def make_desk(scripted):
+        it = iter(scripted)
+        last = [scripted[-1]]
+
+        def spawn(exe, cwd, args):
+            try:
+                item = next(it)
+                last[0] = item
+            except StopIteration:
+                item = last[0]
+            if item is None:
+                return False
+            Path(args[-1]).write_text(json.dumps(item, ensure_ascii=False), encoding="utf-8")
+            return True
+
+        return dk.Desktop(tmpdir() / "state", spawn=spawn, timeout=1)
+
+    def ok_ocr(*texts):
+        return {"ok": True, "clicked": [], "log": [],
+                "ocr": [{"text": t, "x": 100, "y": 100 + i * 30, "w": 80, "h": 20} for i, t in enumerate(texts)]}
+
+    def ok_click(txt):
+        return {"ok": True, "clicked": [txt], "log": [], "ocr": []}
+
+    def err_read(msg):
+        return {"ok": False, "clicked": [], "log": [msg], "ocr": []}
+
+    UPDATE = [ok_ocr("更新游戏"), ok_click("更新游戏")]
+    TIMEOUT, CRASH = err_read("超时"), err_read("ERR OCR崩溃")
     try:
-        print("[1. Desktop single failed read() / read_file() emits 1 WARNING, not 2]")
-        warns.clear()
-        d_fail = dk.Desktop(tmpdir() / "state", spawn=lambda exe, cwd, args: False, timeout=1)
-        scr = d_fail.read(focus="Games")
-        check("read() returns error Screen", scr.error, "没能起来")
-        check("single read() failure emits exactly 1 WARNING (no _run+read double fire)", len(warns), 1)
-        warns.clear()
-        res_f = d_fail.read_file(Path("fake.png"), timeout=1)
-        check("read_file() returns None on failure", res_f, None)
-        check("single read_file() failure emits exactly 1 WARNING", len(warns), 1)
+        # clock start, agent answers, budget, result (None: not checked), WARNINGs, problems
+        # ([] none / "x" one naming x / None not checked)
+        for label, t0, answers, budget, want, n_warns, want_probs in [
+            ("20 polls of identical error in the download wait -> exactly 1 WARNING, "
+             "final timeout failure still reported", 0.0, UPDATE + [TIMEOUT], 600, "", 1, "没等到「开始游戏」"),
+            ("distinct error mid-wait + post-recovery recurrence each warn once (3 total); "
+             "recovered update finishes cleanly", 1000.0,
+             UPDATE + [TIMEOUT, TIMEOUT, CRASH, CRASH, ok_ocr("正在下载 50%"), TIMEOUT, TIMEOUT,
+                       ok_ocr("开始游戏"), ok_click("开始游戏"), ok_ocr("点击任意位置继续")],
+             600, EF_DONE, 3, []),
+            ("new update_endfield wait instance with the same error warns afresh",
+             2000.0, UPDATE + [TIMEOUT], 90, None, 1, None),
+        ]:
+            print(f"  ({label})")
+            warns.clear()
+            clock["t"] = t0
+            probs: list[str] = []
+            out = gug.update_endfield(make_desk(answers), *EF, budget_s=budget, poll_s=30, problems=probs,
+                                      sleep=fake_sleep)
+            if want is not None:
+                check("result", out, want)
+            check("WARNINGs", len(warns), n_warns)
+            if isinstance(want_probs, str):
+                check(f"problems name 「{want_probs}」", any(want_probs in p for p in probs), True)
+            elif want_probs is not None:
+                check("no problems", probs, want_probs)
+    finally:
+        gug.time.monotonic, gug._spawn, gug.kill = saved_gug
 
-        print("\n[2. 11-25 replay: update_endfield 20-poll desktop error storm -> 1 WARNING + final failure]")
-        clock = {"t": 0.0}
-        saved_gug = (gug.time.monotonic, gug._spawn, gug.kill)
-        gug.time.monotonic = lambda: clock["t"]
-        gug._spawn = lambda exe, cwd=None: True
-        gug.kill = lambda *names: True
+    print("\n[3. 10-29 replay: MaaEnd 4 renamed missing-def options -> 1 consolidated WARNING]")
+    root = tmpdir()
+    automas = root / "automas"
+    (automas / "data" / "sid" / "Default" / "ConfigFile").mkdir(parents=True)
+    master = automas / "data" / "sid" / "Default" / "ConfigFile" / "mxu-MaaEnd.json"
+    maaend = root / "maaend"
+    (maaend / "tasks").mkdir(parents=True)
+    (maaend / "locales" / "interface").mkdir(parents=True)
+    (maaend / "locales" / "interface" / "zh_cn.json").write_text(
+        json.dumps({"task.AutoCollect.label": "自动采集"}, ensure_ascii=False), encoding="utf-8")
+    (maaend / "interface.json").write_text('{"import": ["tasks/AutoCollect.json"]}', encoding="utf-8")
+    (maaend / "tasks" / "AutoCollect.json").write_text(json.dumps({
+        "task": [{"name": "AutoCollect", "label": "$task.AutoCollect.label", "option": []}],
+        "option": {}}), encoding="utf-8")
+    renamed = ("AutoCollectValleyIVRareItems", "AutoCollectValleyIVCommonItems",
+               "AutoCollectWulingRareItems", "AutoCollectWulingCommonItems")
+    master.write_text(json.dumps({"instances": [{"id": "automas", "tasks": [
+        {"taskName": "AutoCollect", "enabled": True,
+         "optionValues": {k: {"type": "checkbox", "caseNames": ["x"]} for k in renamed}}]}]}),
+        encoding="utf-8")
+    mastercfg._said.clear()
+    warns.clear()
+    for _ in range(3):
+        mastercfg.read_maaend(automas, maaend)
+    check("4 renamed options across 3 reads -> 1 consolidated WARNING (not 8 or 24)", len(warns), 1)
+    check("consolidated WARNING names all 4 options", all(k in warns[0] for k in renamed), True)
+    check("no redundant no_cases WARNING when defs missing", any("没有可选值" in m for m in warns), False)
+    # Adding a 5th broken option changes signature -> immediately pushes new WARNING
+    master.write_text(json.dumps({"instances": [{"id": "automas", "tasks": [
+        {"taskName": "AutoCollect", "enabled": True,
+         "optionValues": {**{k: {"type": "checkbox", "caseNames": ["x"]} for k in renamed},
+                          "AutoCollectSchedule": {"type": "select", "caseName": "EveryDay"}}}]}]}),
+        encoding="utf-8")
+    mastercfg.read_maaend(automas, maaend)
+    check("new broken option triggers fresh WARNING", len(warns), 2)
 
-        def fake_sleep(s):
-            clock["t"] += s
+    print("\n[4. Ledger bad-line polling: missing fields / bad timestamps warn once per broken line]")
+    st = ledger_mod.State(tmpdir() / "lstate")
+    lp = st.ledger_path("2026-11-26")
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    lp.write_text(
+        '{"script": "MAA"}\n'
+        '{"run_id": "r1", "script": "MAA", "user": "u", "ok": true, "started": "bad", "finished": "bad"}\n'
+        '{torn json\n', encoding="utf-8")
+    ledger_mod._LEDGER_TORN_SAID.clear()
+    warns.clear()
+    for _ in range(5):
+        st.read_ledger("2026-11-26")
+    check("3 broken lines read 5 times -> 3 WARNINGs total (not 15)", len(warns), 3)
+    with lp.open("a", encoding="utf-8") as fh:
+        fh.write('{"script": "OK-WW"}\n')
+    st.read_ledger("2026-11-26")
+    check("new broken line immediately fires 1 new WARNING", len(warns), 4)
 
-        def make_desk(scripted):
-            it = iter(scripted)
-            last = [scripted[-1]]
+    print("\n[5. Directory watcher drop retries: 1 WARNING per outage, re-warns after rebuild]")
+    wake = threading.Event()
+    done_w = threading.Event()
+    # Outage 1: open ok -> wait drops -> 2 failed rebuilds -> rebuild ok -> Outage 2: wait drops -> stop
+    opens = iter([101, None, None, 102, None])
+    waits = iter([1, 1])
+    sleeps = [0]
 
-            def spawn(exe, cwd, args):
+    class _FakeK:
+        class FindFirstChangeNotificationW:
+            argtypes = restype = None
+
+            def __new__(cls, *a):
                 try:
-                    item = next(it)
-                    last[0] = item
+                    return next(opens)
                 except StopIteration:
-                    item = last[0]
-                if item is None:
-                    return False
-                Path(args[-1]).write_text(json.dumps(item, ensure_ascii=False), encoding="utf-8")
+                    return None
+
+        class FindNextChangeNotification:
+            argtypes = restype = None
+
+            def __new__(cls, *a):
+                return False
+
+        class FindCloseChangeNotification:
+            argtypes = None
+
+            def __new__(cls, *a):
                 return True
 
-            return dk.Desktop(tmpdir() / "state", spawn=spawn, timeout=1)
+        class WaitForSingleObject:
+            argtypes = restype = None
 
-        def ok_ocr(*texts):
-            return {"ok": True, "clicked": [], "log": [],
-                    "ocr": [{"text": t, "x": 100, "y": 100 + i * 30, "w": 80, "h": 20} for i, t in enumerate(texts)]}
+            def __new__(cls, *a):
+                return next(waits, 1)
 
-        def ok_click(txt):
-            return {"ok": True, "clicked": [txt], "log": [], "ocr": []}
+    def fake_watch_sleep(_s):
+        sleeps[0] += 1
+        if sleeps[0] >= 4:
+            done_w.set()
+            raise SystemExit
 
-        def err_read(msg):
-            return {"ok": False, "clicked": [], "log": [msg], "ocr": []}
-
-        UPDATE = [ok_ocr("更新游戏"), ok_click("更新游戏")]
-        TIMEOUT, CRASH = err_read("超时"), err_read("ERR OCR崩溃")
-        try:
-            # clock start, agent answers, budget, result (None: not checked), WARNINGs, problems
-            # ([] none / "x" one naming x / None not checked)
-            for label, t0, answers, budget, want, n_warns, want_probs in [
-                ("20 polls of identical error in the download wait -> exactly 1 WARNING, "
-                 "final timeout failure still reported", 0.0, UPDATE + [TIMEOUT], 600, "", 1, "没等到「开始游戏」"),
-                ("distinct error mid-wait + post-recovery recurrence each warn once (3 total); "
-                 "recovered update finishes cleanly", 1000.0,
-                 UPDATE + [TIMEOUT, TIMEOUT, CRASH, CRASH, ok_ocr("正在下载 50%"), TIMEOUT, TIMEOUT,
-                           ok_ocr("开始游戏"), ok_click("开始游戏"), ok_ocr("点击任意位置继续")],
-                 600, EF_DONE, 3, []),
-                ("new update_endfield wait instance with the same error warns afresh",
-                 2000.0, UPDATE + [TIMEOUT], 90, None, 1, None),
-            ]:
-                print(f"  ({label})")
-                warns.clear()
-                clock["t"] = t0
-                probs: list[str] = []
-                out = gug.update_endfield(make_desk(answers), *EF, budget_s=budget, poll_s=30, problems=probs,
-                                          sleep=fake_sleep)
-                if want is not None:
-                    check("result", out, want)
-                check("WARNINGs", len(warns), n_warns)
-                if isinstance(want_probs, str):
-                    check(f"problems name 「{want_probs}」", any(want_probs in p for p in probs), True)
-                elif want_probs is not None:
-                    check("no problems", probs, want_probs)
-        finally:
-            gug.time.monotonic, gug._spawn, gug.kill = saved_gug
-
-        print("\n[3. 10-29 replay: MaaEnd 4 renamed missing-def options -> 1 consolidated WARNING]")
-        root = tmpdir()
-        automas = root / "automas"
-        (automas / "data" / "sid" / "Default" / "ConfigFile").mkdir(parents=True)
-        master = automas / "data" / "sid" / "Default" / "ConfigFile" / "mxu-MaaEnd.json"
-        maaend = root / "maaend"
-        (maaend / "tasks").mkdir(parents=True)
-        (maaend / "locales" / "interface").mkdir(parents=True)
-        (maaend / "locales" / "interface" / "zh_cn.json").write_text(
-            json.dumps({"task.AutoCollect.label": "自动采集"}, ensure_ascii=False), encoding="utf-8")
-        (maaend / "interface.json").write_text('{"import": ["tasks/AutoCollect.json"]}', encoding="utf-8")
-        (maaend / "tasks" / "AutoCollect.json").write_text(json.dumps({
-            "task": [{"name": "AutoCollect", "label": "$task.AutoCollect.label", "option": []}],
-            "option": {}}), encoding="utf-8")
-        renamed = ("AutoCollectValleyIVRareItems", "AutoCollectValleyIVCommonItems",
-                   "AutoCollectWulingRareItems", "AutoCollectWulingCommonItems")
-        master.write_text(json.dumps({"instances": [{"id": "automas", "tasks": [
-            {"taskName": "AutoCollect", "enabled": True,
-             "optionValues": {k: {"type": "checkbox", "caseNames": ["x"]} for k in renamed}}]}]}),
-            encoding="utf-8")
-        mastercfg._said.clear()
-        warns.clear()
-        for _ in range(3):
-            mastercfg.read_maaend(automas, maaend)
-        check("4 renamed options across 3 reads -> 1 consolidated WARNING (not 8 or 24)", len(warns), 1)
-        check("consolidated WARNING names all 4 options", all(k in warns[0][1] for k in renamed), True)
-        check("no redundant no_cases WARNING when defs missing", any("没有可选值" in m for _, m in warns), False)
-        # Adding a 5th broken option changes signature -> immediately pushes new WARNING
-        master.write_text(json.dumps({"instances": [{"id": "automas", "tasks": [
-            {"taskName": "AutoCollect", "enabled": True,
-             "optionValues": {**{k: {"type": "checkbox", "caseNames": ["x"]} for k in renamed},
-                              "AutoCollectSchedule": {"type": "select", "caseName": "EveryDay"}}}]}]}),
-            encoding="utf-8")
-        mastercfg.read_maaend(automas, maaend)
-        check("new broken option triggers fresh WARNING", len(warns), 2)
-
-        print("\n[4. Ledger bad-line polling: missing fields / bad timestamps warn once per broken line]")
-        st = ledger_mod.State(tmpdir() / "lstate")
-        lp = st.ledger_path("2026-11-26")
-        lp.parent.mkdir(parents=True, exist_ok=True)
-        lp.write_text(
-            '{"script": "MAA"}\n'
-            '{"run_id": "r1", "script": "MAA", "user": "u", "ok": true, "started": "bad", "finished": "bad"}\n'
-            '{torn json\n', encoding="utf-8")
-        ledger_mod._LEDGER_TORN_SAID.clear()
-        warns.clear()
-        for _ in range(5):
-            st.read_ledger("2026-11-26")
-        check("3 broken lines read 5 times -> 3 WARNINGs total (not 15)", len(warns), 3)
-        with lp.open("a", encoding="utf-8") as fh:
-            fh.write('{"script": "OK-WW"}\n')
-        st.read_ledger("2026-11-26")
-        check("new broken line immediately fires 1 new WARNING", len(warns), 4)
-
-        print("\n[5. Directory watcher drop retries: 1 WARNING per outage, re-warns after rebuild]")
-        wake = threading.Event()
-        done_w = threading.Event()
-        # Outage 1: open ok -> wait drops -> 2 failed rebuilds -> rebuild ok -> Outage 2: wait drops -> stop
-        opens = iter([101, None, None, 102, None])
-        waits = iter([1, 1])
-        sleeps = [0]
-
-        class _FakeK:
-            class FindFirstChangeNotificationW:
-                argtypes = restype = None
-
-                def __new__(cls, *a):
-                    try:
-                        return next(opens)
-                    except StopIteration:
-                        return None
-
-            class FindNextChangeNotification:
-                argtypes = restype = None
-
-                def __new__(cls, *a):
-                    return False
-
-            class FindCloseChangeNotification:
-                argtypes = None
-
-                def __new__(cls, *a):
-                    return True
-
-            class WaitForSingleObject:
-                argtypes = restype = None
-
-                def __new__(cls, *a):
-                    return next(waits, 1)
-
-        def fake_watch_sleep(_s):
-            sleeps[0] += 1
-            if sleeps[0] >= 4:
-                done_w.set()
-                raise SystemExit
-
-        saved_w = (watch_mod.ctypes, watch_mod.time)
-        fake_ctypes = types.SimpleNamespace(
-            windll=types.SimpleNamespace(kernel32=_FakeK()),
-            c_wchar_p=object, c_int=object, c_uint32=object,
-            c_void_p=lambda x: types.SimpleNamespace(value=x),
-        )
-        watch_mod.ctypes = fake_ctypes
-        watch_mod.time = types.SimpleNamespace(sleep=fake_watch_sleep)
-        warns.clear()
-        try:
-            ok_w = watch_mod._windows("D:\\fake", wake)
-            check("watcher started", ok_w, True)
-            done_w.wait(5)
-        finally:
-            watch_mod.ctypes, watch_mod.time = saved_w
-        # Outage 1 had 3 attempts (initial drop + 2 failed rebuilds) -> 1 WARNING; Outage 2 after rebuild -> 2nd WARNING
-        check("2 outages across 4 sleep retries -> exactly 2 WARNINGs", len(warns), 2)
-
-        print("\n[6. StageGate _put_back retries: 1 WARNING per (due, error); new error pushes]")
-        sg_state = tmpdir() / "sg"
-        sg_cfg = types.SimpleNamespace(state_dir=sg_state, automas_dir=tmpdir(), maa_dir=tmpdir())
-        from ark_relay.core.statestore import StateStore
-        StateStore(sg_state).set("updates", "stagegate_skips", [
-            {"queue": "早班", "due": "2026-11-26 09:00", "item": "x"}])
-        t_base = datetime(2026, 11, 26, 12, 0, tzinfo=SERVER_TZ)
-        err_msg = ["API timeout"]
-
-        def bad_restorer(_rec):
-            raise RuntimeError(err_msg[0])
-
-        warns.clear()
-        for minutes in (0, 20, 40):
-            stagegate._put_back(sg_cfg, t_base + timedelta(minutes=minutes), busy=lambda: False, restorer=bad_restorer)
-        check("3 retries with identical put-back error -> 1 WARNING", len(warns), 1)
-        err_msg[0] = "Queue renamed"
-        stagegate._put_back(sg_cfg, t_base + timedelta(minutes=60), busy=lambda: False, restorer=bad_restorer)
-        check("different put-back error immediately fires 2nd WARNING", len(warns), 2)
+    saved_w = (watch_mod.ctypes, watch_mod.time)
+    fake_ctypes = types.SimpleNamespace(
+        windll=types.SimpleNamespace(kernel32=_FakeK()),
+        c_wchar_p=object, c_int=object, c_uint32=object,
+        c_void_p=lambda x: types.SimpleNamespace(value=x),
+    )
+    watch_mod.ctypes = fake_ctypes
+    watch_mod.time = types.SimpleNamespace(sleep=fake_watch_sleep)
+    warns.clear()
+    try:
+        ok_w = watch_mod._windows("D:\\fake", wake)
+        check("watcher started", ok_w, True)
+        done_w.wait(5)
     finally:
-        for lg in loggers:
-            lg.removeHandler(h)
+        watch_mod.ctypes, watch_mod.time = saved_w
+    # Outage 1 had 3 attempts (initial drop + 2 failed rebuilds) -> 1 WARNING; Outage 2 after rebuild -> 2nd WARNING
+    check("2 outages across 4 sleep retries -> exactly 2 WARNINGs", len(warns), 2)
+
+    print("\n[6. StageGate _put_back retries: 1 WARNING per (due, error); new error pushes]")
+    sg_state = tmpdir() / "sg"
+    sg_cfg = types.SimpleNamespace(state_dir=sg_state, automas_dir=tmpdir(), maa_dir=tmpdir())
+    from ark_relay.core.statestore import StateStore
+    StateStore(sg_state).set("updates", "stagegate_skips", [
+        {"queue": "早班", "due": "2026-11-26 09:00", "item": "x"}])
+    t_base = datetime(2026, 11, 26, 12, 0, tzinfo=SERVER_TZ)
+    err_msg = ["API timeout"]
+
+    def bad_restorer(_rec):
+        raise RuntimeError(err_msg[0])
+
+    warns.clear()
+    for minutes in (0, 20, 40):
+        stagegate._put_back(sg_cfg, t_base + timedelta(minutes=minutes), busy=lambda: False, restorer=bad_restorer)
+    check("3 retries with identical put-back error -> 1 WARNING", len(warns), 1)
+    err_msg[0] = "Queue renamed"
+    stagegate._put_back(sg_cfg, t_base + timedelta(minutes=60), busy=lambda: False, restorer=bad_restorer)
+    check("different put-back error immediately fires 2nd WARNING", len(warns), 2)
 
 
 if __name__ == "__main__":

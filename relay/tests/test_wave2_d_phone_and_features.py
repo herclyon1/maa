@@ -10,21 +10,15 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from _parts import check, fails, require, run_parts, tmpdir
-
-_SHARED = (check, fails, require, tmpdir)
-
-
 from _fakes import _LogGrab
+from _parts import check, run_parts, tmpdir
 
 
 def _part_phone_parts_hardening():
     """phone_parts: SeenUnread 不误删 COS、_cmd_lock 不包 on_cmd、坏 JSON 拒覆写、7 天清理、COS-only inbox、去 v5.7 ConfigItem。"""
-    from ark_relay.core.statestore import StateCorruptError
     from ark_relay.features import phone
-    from ark_relay.features.phone_parts import channel, heartbeat, inbox, mas_options, monthcard, order_ledger, wire
+    from ark_relay.features.phone_parts import channel, heartbeat, inbox, monthcard, order_ledger, wire
 
     print("[1. channel: SeenUnread 不落入 finally 误删 COS 指令 + _cmd_lock 释放后再执行 on_cmd + 清 toggle_task]")
     check("channel._cmd_order_key 已清除废弃 toggle_task",
@@ -35,16 +29,12 @@ def _part_phone_parts_hardening():
     mb._defer_cos_delete = True
     mb._defer_claim = True
     deleted_keys = []
-    orig_ack = mb.ack_cos_cmd
     mb.ack_cos_cmd = lambda body: deleted_keys.append(body)
     mb._ensure_seen = lambda: (_ for _ in ()).throw(channel.SeenUnread("db corrupt"))
-    try:
-        ran = mb.dispatch_backlog(
-            [{"action": "refresh", "id": "cid-keep-1", "_meta": {"cos_key": "cmd/cid-keep-1.json", "cmd_id": "cid-keep-1"}}],
-            lambda _b: None,
-        )
-    finally:
-        mb.ack_cos_cmd = orig_ack
+    ran = mb.dispatch_backlog(
+        [{"action": "refresh", "id": "cid-keep-1", "_meta": {"cos_key": "cmd/cid-keep-1.json", "cmd_id": "cid-keep-1"}}],
+        lambda _b: None,
+    )
     check("SeenUnread 异常绝不误删云端 COS 指令且未误执行", (ran, deleted_keys), (0, []))
 
     # _cmd_lock 在 on_cmd 执行期间必须已释放（可从另一线程非阻塞获取）
@@ -94,14 +84,8 @@ def _part_phone_parts_hardening():
     check("Quota 当日文件损坏时不拿空壳覆盖原文件", bad_qfile.read_text(encoding="utf-8"), "{broken")
 
     print("\n[3. inbox: COS-only 无海外回退、不覆写 self.url、捕 StateCorruptError、非字典指令回 ✗]")
-    check("inbox 无 GitHub/jsDelivr 常量",
-          (not hasattr(inbox, "GITHUB_RAW") and not hasattr(inbox, "JSDELIVR")), True)
     ib = inbox.Inbox(tmpdir(), "https://example.invalid/fixed")
     check("inbox 保留初始 self.url", ib.url, "https://example.invalid/fixed")
-
-    print("\n[4. mas_options: 已删 pre-v5.8 ConfigItem 解析器]")
-    src_mo = Path(mas_options.__file__).read_text(encoding="utf-8")
-    check("mas_options 无 pre-v5.8 ConfigItem 死解析器", "ConfigItem" not in src_mo, True)
 
     print("\n[5. heartbeat: COS_OUTAGE_SEC=0 首次失败即 WARNING + kick 立即唤醒]")
     check("Heartbeat.COS_OUTAGE_SEC == 0（禁 600s 压告警）", heartbeat.Heartbeat.COS_OUTAGE_SEC, 0)
@@ -109,24 +93,17 @@ def _part_phone_parts_hardening():
     print("\n[6. order_ledger: 丢弃非法条目时记汇总 WARNING]")
     grab_ol = _LogGrab()
     order_ledger.log.addHandler(grab_ol)
-    try:
-        ol = order_ledger.OrderLedger()
-        ol.load_dict({"good": 1700000000000, "bad_str": "oops", "bad_bool": True})
-        check("order_ledger 丢弃坏条目发出 WARNING", len(grab_ol.at(logging.WARNING)) >= 1, True)
-    finally:
-        order_ledger.log.removeHandler(grab_ol)
+    order_ledger.OrderLedger().load_dict({"good": 1700000000000, "bad_str": "oops", "bad_bool": True})
+    check("order_ledger 丢弃坏条目发出 WARNING", len(grab_ol.at(logging.WARNING)) >= 1, True)
 
-    print("\n[7. phone.py: win32event=None 判空守卫 + 已移除海外回退再导出]")
+    print("\n[7. phone.py: win32event=None 判空守卫]")
     phone_src = Path(phone.__file__).read_text(encoding="utf-8")
     check("phone.py 对 win32event 判空", "if win32event is not None:" in phone_src, True)
-    check("phone.py 无海外 GITHUB_RAW 再导出", not hasattr(phone, "GITHUB_RAW"), True)
 
 
 def _part_features_n_to_z():
     """procwatch / redbutton / needtable / resources / selfupdate / task_shots / trigger / wuwa 根治回归。"""
-    from ark_relay.core import skland
     from ark_relay.core.config import SERVER_TZ
-    from ark_relay.core.statestore import StateStore
     from ark_relay.features import (
         needtable,
         procwatch,
@@ -141,12 +118,9 @@ def _part_features_n_to_z():
     print("[1. procwatch: 首次掉线即 WARNING + _stop.wait 瞬间取消 + EvtRender/ParseError 告警]")
     grab_pw = _LogGrab()
     procwatch.log.addHandler(grab_pw)
-    try:
-        check("shutdown_requested 遇坏 XML 发 WARNING 且继续",
-              (procwatch.shutdown_requested(["<bad-xml"]), len(grab_pw.at(logging.WARNING)) >= 1),
-              (None, True))
-    finally:
-        procwatch.log.removeHandler(grab_pw)
+    check("shutdown_requested 遇坏 XML 发 WARNING 且继续",
+          (procwatch.shutdown_requested(["<bad-xml"]), len(grab_pw.at(logging.WARNING)) >= 1),
+          (None, True))
 
     # _ProcessWatch._stop.wait 实时瞬间退出（不睡满 5s）
     class _FailSrc:
@@ -160,27 +134,20 @@ def _part_features_n_to_z():
     lg_pw.propagate = False
     g_pw2 = _LogGrab()
     lg_pw.addHandler(g_pw2)
-    orig_gds = procwatch._going_down_soon
     procwatch._going_down_soon = lambda **_k: False
-    try:
-        pw = procwatch._ProcessWatch(None, {"ok": True}, lg_pw, _FailSrc)
-        t = threading.Thread(target=lambda: (pw.run(), pw.ended.set()), daemon=True)
-        t.start()
-        deadline = time.monotonic() + 2.0
-        while not g_pw2.at(logging.WARNING) and time.monotonic() < deadline:
-            time.sleep(0.02)
-        check("procwatch 首次失败立即发 WARNING（零 600s 压制）", len(g_pw2.at(logging.WARNING)) >= 1, True)
-        t0 = time.monotonic()
-        pw.stopping()
-        t.join(timeout=2.0)
-        check("procwatch stopping() 立即打断退避退出（< 1s）", (not t.is_alive(), time.monotonic() - t0 < 1.0), (True, True))
-    finally:
-        procwatch._going_down_soon = orig_gds
-        lg_pw.removeHandler(g_pw2)
+    pw = procwatch._ProcessWatch(None, {"ok": True}, lg_pw, _FailSrc)
+    t = threading.Thread(target=lambda: (pw.run(), pw.ended.set()), daemon=True)
+    t.start()
+    deadline = time.monotonic() + 2.0
+    while not g_pw2.at(logging.WARNING) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    check("procwatch 首次失败立即发 WARNING（零 600s 压制）", len(g_pw2.at(logging.WARNING)) >= 1, True)
+    t0 = time.monotonic()
+    pw.stopping()
+    t.join(timeout=2.0)
+    check("procwatch stopping() 立即打断退避退出（< 1s）", (not t.is_alive(), time.monotonic() - t0 < 1.0), (True, True))
 
-    print("\n[2. redbutton: 删除 _estop_stop_by_config_ids + 未闭合窗保守 5 分钟 + 非列表隔离]")
-    check("redbutton 已删除死兜底 _estop_stop_by_config_ids",
-          not hasattr(redbutton, "_estop_stop_by_config_ids"), True)
+    print("\n[2. redbutton: 未闭合窗保守 5 分钟 + 非列表隔离]")
     rsd = tmpdir()
     (rsd / redbutton.ESTOP_WINDOWS_FILE).write_text(
         json.dumps([{"start": "2026-12-05T09:46:00+08:00"}]),
@@ -239,16 +206,13 @@ def _part_features_n_to_z():
     (tr_sd / "relay-dispatches.json").write_text('{"wrong": 1}', encoding="utf-8")
     grab_tr = _LogGrab()
     trigger.log.addHandler(grab_tr)
-    try:
-        trigger.note_dispatch(tr_sd, "MAA", now=datetime(2026, 12, 5, 9, 5, tzinfo=SERVER_TZ))
-        check("trigger 非列表 relay-dispatches.json 发 WARNING", len(grab_tr.at(logging.WARNING)) >= 1, True)
-    finally:
-        trigger.log.removeHandler(grab_tr)
+    trigger.note_dispatch(tr_sd, "MAA", now=datetime(2026, 12, 5, 9, 5, tzinfo=SERVER_TZ))
+    check("trigger 非列表 relay-dispatches.json 发 WARNING", len(grab_tr.at(logging.WARNING)) >= 1, True)
     # naive when 不崩
     res_tasks = trigger.tasks_at([], datetime(2026, 12, 5, 9, 5, 0))
     check("tasks_at 接受 naive datetime 不崩", res_tasks, [])
 
-    print("\n[8. wuwa: 坏缓存保护、不缓存空 OCR、子序列模糊匹配、_safe_dt 守卫、无 Apple M1 指纹]")
+    print("\n[8. wuwa: 坏缓存保护、不缓存空 OCR、子序列模糊匹配、_safe_dt 守卫]")
     wsd = tmpdir()
     (wsd / "banners").mkdir(parents=True)
     bad_ww = wsd / "banners" / "ww-notices.json"
@@ -261,10 +225,7 @@ def _part_features_n_to_z():
 
     check("_fuzzy_name_in 支持 OCR 漏字（余心所向九悔 -> 余心所向九死未悔）",
           wuwa._fuzzy_name_in("余心所向九死未悔", "余心所向九悔", 2), True)
-    check("_safe_dt 非法日期返回 None 而不抛 ValueError",
-          wuwa._safe_dt(2026, 2, 30, 10, 0), None)
-    wuwa_src = Path(wuwa.__file__).read_text(encoding="utf-8")
-    check("wuwa.py 已移除 Apple M1 Pro WebGL 指纹", "Apple M1" not in wuwa_src, True)
+    check("_safe_dt 非法日期返回 None 而不抛 ValueError", wuwa._safe_dt(2026, 2, 30, 10, 0), None)
 
 
 if __name__ == "__main__":

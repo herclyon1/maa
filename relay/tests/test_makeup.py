@@ -12,27 +12,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from _parts import check, fails, fx_dir, require, run_parts, tmpdir, write_mas_yaml
-
-_SHARED = (check, fails, fx_dir, require, tmpdir)
-
-
-class _Messages(logging.Handler):
-    """Keeps the message of every WARNING-and-above record."""
-
-    def __init__(self):
-        super().__init__(logging.WARNING)
-        self.lines = []
-
-    def emit(self, record):
-        self.lines.append(record.getMessage())
-
-
-class _NoSrc:
-    """An order source with nothing in it."""
-
-    def fetch(self, seen):
-        return []
+from _fakes import _NoSource as _NoSrc
+from _fakes import Grab as _Messages        # keeps the message of every WARNING-and-above record
+from _parts import check, fx_dir, run_parts, tmpdir, write_mas_yaml
 
 
 def _env(tmp, **extra):
@@ -237,7 +219,6 @@ def _part_collect_history_db():
     check("unreadable 5 times in a row: one WARNING (at the 1st)", len(warns), 1)
     collector._db_rows(history)
     check("read again: the streak is reset", collector._db_fail_streak[0], 0)
-    logging.getLogger(collector.log.name).removeHandler(cap)
 
     # no history.db (AUTO-MAS before v5.8.0-beta.2): the JSON layout alone, no error
     (root / "data" / "history.db").unlink()
@@ -383,7 +364,7 @@ def _part_collect_main():
             self.send_response(200); self.end_headers(); self.wfile.write(json.dumps({"echo": body}).encode())
         def log_message(self, *a): pass
     srv = http.server.HTTPServer(("127.0.0.1", 0), H)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     cr.MXU = f"http://127.0.0.1:{srv.server_port}/api"
     check("GET 解析 JSON", cr.api("/maa/state")["instances"]["automas"]["connected"], True)
     check("POST 带 JSON 体", cr.api("/x", {"a": 1})["echo"], {"a": 1})
@@ -588,7 +569,6 @@ MaaEnd's debug/on_error; the 10-05 one is recorded to the second only
         got = cr.blocked_route_ids(log("MaaEnd-06-34-21.log"), [P1008], no_label)
     check("认不出就不补，也不瞎猜", got, {})
     check("两次判断只警告一次", sum("路线名里找不到" in m for m in warns.lines), 1)
-    cr.log.removeHandler(warns)
     print("\n[补跑时又撞上：路线10 走到了 End，但截图在 Start 和 End 之间 → 判没走通]")
     fw = log("maafw-2026-10-12-routes9-11.log")
     check("只看 End 会判走通（maafw 10:45:39 AutoCollectRoute10End）", cr.judge(fw, ["AutoCollectRoute10"], "2026-10-12 10:40:00"),
@@ -1097,7 +1077,6 @@ lists an older relay version narrowed go back at the next attempt's start.
     check("新一趟开始就清空", w.failed, [])
     print("\n[11-20 (#187)：给看门狗数读到「协议更新」/「登录认证已失效」窗口的次数，含转义与 .log.gz 轮转]")
     import gzip
-    import json as _json
     from ark_relay.features import collect_retry as _cr, makeup as _mk
     from ark_relay.core.config import RunRecord as _RR
     from datetime import datetime as _dt
@@ -1107,9 +1086,9 @@ lists an older relay version narrowed go back at the next attempt's start.
     check("开始是 0", (w.agreement_seen, w.logout_seen), (0, 0))
     w.feed(agree)
     check("读到窗口那一行（OCR 行，不是事件行）：记一次", w.agreement_seen, 1)
-    w.feed(_json.dumps({"text": "请您仔细阅读并同意以下协议"}))
+    w.feed(json.dumps({"text": "请您仔细阅读并同意以下协议"}))
     check("JSON \\uXXXX 转义也认", w.agreement_seen, 2)
-    w.feed(_json.dumps({"text": "登录认证已失效"}))
+    w.feed(json.dumps({"text": "登录认证已失效"}))
     check("登录认证已失效也计次", w.logout_seen, 1)
     # 2026-11-28 (#209/#212): MaaEnd v3.3.0 logs param_.expected=["...","登录认证已失效",...]
     # on healthy screens with filtered_results_=[]; must NOT increment logout_seen / agreement_seen.
@@ -1134,12 +1113,11 @@ lists an older relay version narrowed go back at the next attempt's start.
     w_gz.poll()
     check("轮转成 .log.gz 后仍补读旧文件尾巴里的弹窗", w_gz.agreement_seen, 1)
     # R2-M1: clean MaaEnd restart truncating maafw.log must NOT replay an older run's leftover .log.gz
-    import os as _os
     _, _, _, w_old = _setup()
     log_old = w_old.log_path()
     stale_gz = log_old.parent / "maafw.bak.2026.11.19-09.40.02.867.log.gz"
     stale_gz.write_bytes(gzip.compress((head_txt * 20 + agree).encode("utf-8")))
-    _os.utime(stale_gz, (1700000000, 1700000000))
+    os.utime(stale_gz, (1700000000, 1700000000))
     log_old.write_text(head_txt * 10, encoding="utf-8")
     w_old.poll()
     log_old.write_text("[2026-11-20 09:00:00.000][INF] clean restart\n", encoding="utf-8")
@@ -1212,25 +1190,23 @@ lists an older relay version narrowed go back at the next attempt's start.
     lp.write_text("\n".join(before_failed) + "\n", encoding="utf-8")
     _ic = Lines()
     _info_seen = _ic.lines
-    collect_watch.log.addHandler(_ic)
-    saved_lvl = collect_watch.log.level
+    collect_watch.log.addHandler(_ic)          # run_parts takes it off and puts the level back
     collect_watch.log.setLevel(logging.INFO)
-    try:
-        check("挂上了", collect_watch.start(cfg, n), True)
-        fail_end = start_line.replace("Tasker.Task.Starting", "Tasker.Task.Failed").replace("10:53:13", "11:21:43")
-        with lp.open("a", encoding="utf-8") as fh:
-            fh.write("\n".join(failed_lines) + "\n" + fail_end + "\n")
-        # On Windows FILE_NOTIFY_CHANGE_LAST_WRITE fires for the append itself; the Mac
-        # kqueue in watch.py only sees the directory entry, so poke it with a new file.
-        (lp.parent / "mxu-agent-0-1.log").write_text("x", encoding="utf-8")
-        deadline = time.monotonic() + 8
-        while time.monotonic() < deadline and not any("Route10" in m for m in _info_seen):
-            time.sleep(0.2)
-        check("几秒内目录监听读到新增失败行", any("Route10" in m for m in _info_seen), True)
-    finally:
-        collect_watch.stop_all(timeout=2.0)
-        collect_watch.log.removeHandler(_ic)
-        collect_watch.log.setLevel(saved_lvl)
+    # The wake-up on the directory event is what is checked here, not MaaFW's 2 s batching
+    # (no timer either way: TICK_SECONDS is 60 s, the wait below 8 s).
+    collect_watch.COALESCE_SECONDS = 0.05
+    check("挂上了", collect_watch.start(cfg, n), True)
+    fail_end = start_line.replace("Tasker.Task.Starting", "Tasker.Task.Failed").replace("10:53:13", "11:21:43")
+    with lp.open("a", encoding="utf-8") as fh:
+        fh.write("\n".join(failed_lines) + "\n" + fail_end + "\n")
+    # On Windows FILE_NOTIFY_CHANGE_LAST_WRITE fires for the append itself; the Mac
+    # kqueue in watch.py only sees the directory entry, so poke it with a new file.
+    (lp.parent / "mxu-agent-0-1.log").write_text("x", encoding="utf-8")
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline and not any("Route10" in m for m in _info_seen):
+        time.sleep(0.02)
+    check("几秒内目录监听读到新增失败行", any("Route10" in m for m in _info_seen), True)
+    collect_watch.stop_all(timeout=2.0)
     print("\n[没有 MaaEnd 目录就不挂监听，并说明]")
     class _NoDir:
         maaend_dir = None
@@ -1342,7 +1318,7 @@ def _part_makeup_main():  # noqa: C901
     # The user's own setting, whatever it does: the relay does not switch it off either.
     tasks.insert(len(tasks) - 1, {"id": "decomp1", "taskName": "DecomposeWeaponEssence", "enabled": True,
                                   "enabledByController": {"Win32-Front": True}})
-    WHOLE = getattr(makeup, "WHOLE_MAAEND", "<none>")
+    WHOLE = makeup.WHOLE_MAAEND
     for label, failed, causes in (("三项失败", THREE, {}),
                                   ("只有自动采集失败（以前不补）", ["自动采集"], {}),
                                   ("只有应急理智加强剂失败（以前不补）", ["应急理智加强剂"], {}),
@@ -1754,10 +1730,9 @@ def _part_makeup_main():  # noqa: C901
     makeup.maybe_run(e, mid + timedelta(minutes=20))
     check("过了零点一直没跑出记录：照样收尾", mk_of(e, "MaaEnd", yday).get("result"), makeup.NO_RECORD)
     print("\n[开机改回：补跑还在跑（中继重启、机器没关）就不改回；AUTO-MAS 问不到或已跑完就照旧改回]")
-    from _fakes import _Stub
-    for _n in ("win32serviceutil", "win32service", "win32event", "win32api", "win32con", "win32file",
-               "servicemanager", "win32process", "win32security", "win32ts", "win32profile", "wmi", "pythoncom"):
-        sys.modules.setdefault(_n, _Stub(_n))
+    from _fakes import _stub_win32
+    _stub_win32("win32serviceutil", "win32service", "win32event", "win32api", "win32con", "win32file",
+                "servicemanager", "win32process", "win32security", "win32ts", "win32profile", "wmi", "pythoncom")
     import boot_stages
     from ark_relay.features import gameupdate
     from ark_relay.core import mastercfg
@@ -1889,7 +1864,6 @@ def _part_makeup_main():  # noqa: C901
     check("the corrupt file is left as it was", bad.read_text(encoding="utf-8"), '{"MaaEnd": {"dispatched_at": "20')
     check("one WARNING over all those reads", len([ln for ln in _w.lines if bad.name in ln]), 1)
     check("a missing marker is still not spent", makeup.attempted(e.cfg.state_dir, "2000-01-01", "MaaEnd"), False)
-
 
 
 def _part_hand_started_retry():
@@ -2131,7 +2105,6 @@ def _part_hand_started_retry():
     check("sent once the robot is back", len(hand_alarms(e)), 1)
 
 
-
 def _part_makeup_midnight():
     """A MAA round that crossed midnight sits on two ledger files; the make-up reads both."""
     import shutil
@@ -2271,7 +2244,7 @@ its failures are pushed like any other's, saying whose run it was.
     check("没进待推队列", ("MAA", "arknights") in e._pending, False)
     check("报群一条", e.notifier.sent, [(texts.failed("MAA"), True)])
     check("头一行写明是手动开的", e.notifier.bodies[-1].splitlines()[:1] if e.notifier.bodies else [],
-          [getattr(texts, "HAND_STARTED_NOTE", "-")])
+          [texts.HAND_STARTED_NOTE])
     check("账上记了是手动开的", [x.get("raw", {}).get("hand_started", "")[:8]
                                for x in e.state.read_ledger("2026-10-03")], ["68b6e221"])
     print("\n[定时的失败：和以前一样压着]")
@@ -2288,8 +2261,7 @@ its failures are pushed like any other's, saying whose run it was.
     e._verify_outcome = lambda r: "MAA 这一轮有 1 项没干成"
     e._handle(rec("m2", at(3, 0, 25), ok=True))
     check("报群一条", e.notifier.sent, [(texts.ROUND_INCOMPLETE, True)])
-    check("写明是手动开的", bool(e.notifier.bodies) and e.notifier.bodies[-1].startswith(
-        getattr(texts, "HAND_STARTED_NOTE", "-")))
+    check("写明是手动开的", bool(e.notifier.bodies) and e.notifier.bodies[-1].startswith(texts.HAND_STARTED_NOTE))
     print("\n[之前压着定时的失败、后来有人手动跑成：不发「重试后成功」，那次失败照报（审计 10-13 s7 #2）]")
     e = build()
     e._handle(rec("s2", at(3, 0, 10, 0).replace(day=2, hour=21, minute=31)))
@@ -2301,20 +2273,19 @@ its failures are pushed like any other's, saying whose run it was.
     check("无 _recovered 旁路", hasattr(e, "_recovered"), False)
     check("压着的那次失败照报进群，写明是有人手动跑成的",
           (e.notifier.sent[-1:], e.notifier.bodies[-1].splitlines()[:1] if e.notifier.bodies else []),
-          ([(texts.failed("MAA"), True)], [texts.hand_fixed_note("00:30") if hasattr(texts, "hand_fixed_note") else "-"]))
+          ([(texts.failed("MAA"), True)], [texts.hand_fixed_note("00:30")]))
     print("\n[超时：手动那趟也报（写明是手动开的），定时那趟照报]")
     e = build()
     now = at(3, 0, 30)
     ev = runwatch.Timeout(at(3, 0, 29), "MAA", "运行超时", 1, 3, at(3, 0, 20))
     check("手动那趟：发出去了", runwatch.check_timeouts(e, [ev], now), [])
     check("手动那趟也报", [a for _, a in e.notifier.sent], [True])
-    check("…写明是手动开的", bool(e.notifier.bodies) and e.notifier.bodies[-1].startswith(
-        getattr(texts, "HAND_STARTED_NOTE", "-")))
+    check("…写明是手动开的", bool(e.notifier.bodies) and e.notifier.bodies[-1].startswith(texts.HAND_STARTED_NOTE))
     (AUTOMAS / "debug" / "app.log").write_text(
         APP_LOG.replace("触发来源: manual_task", "触发来源: scheduled_task", 1), encoding="utf-8")
     runwatch.check_timeouts(e, [runwatch.Timeout(at(3, 0, 29, 30), "MAA", "运行超时", 2, 3, at(3, 0, 20))], now)
     check("定时那趟照报", [a for _, a in e.notifier.sent], [True, True])
-    check("…不写手动", e.notifier.bodies[-1].startswith(getattr(texts, "HAND_STARTED_NOTE", "-")), False)
+    check("…不写手动", e.notifier.bodies[-1].startswith(texts.HAND_STARTED_NOTE), False)
     (AUTOMAS / "debug" / "app.log").write_text(APP_LOG, encoding="utf-8")
     print("\n[班次超时：只算定时器开的那个任务（手动开的不是这一班，说它「这一班还没跑完」不对）]")
     e = build()
@@ -2331,22 +2302,18 @@ its failures are pushed like any other's, saying whose run it was.
 
     _w = _Messages()
     trigger.log.addHandler(_w)
-    try:
-        sd = tmpdir()
-        check("no file: [] and nothing said", (trigger._read_dispatches(sd), _w.lines), ([], []))
-        (sd / trigger.DISPATCH_FILE).write_text('[{"at": "2026-10-0', encoding="utf-8")
-        got = [trigger._read_dispatches(sd) for _ in range(3)]
-        check("corrupt: still []", got, [[], [], []])
-        check("corrupt: one WARNING naming the consequence",
-              len([ln for ln in _w.lines if "当成有人手动开的" in ln]), 1)
-        (sd / trigger.DISPATCH_FILE).write_text("[]", encoding="utf-8")
-        trigger._read_dispatches(sd)
-        (sd / trigger.DISPATCH_FILE).write_text("{bad", encoding="utf-8")
-        trigger._read_dispatches(sd)
-        check("readable in between: said again when it breaks again", len(_w.lines), 2)
-    finally:
-        trigger.log.removeHandler(_w)
-
+    sd = tmpdir()
+    check("no file: [] and nothing said", (trigger._read_dispatches(sd), _w.lines), ([], []))
+    (sd / trigger.DISPATCH_FILE).write_text('[{"at": "2026-10-0', encoding="utf-8")
+    got = [trigger._read_dispatches(sd) for _ in range(3)]
+    check("corrupt: still []", got, [[], [], []])
+    check("corrupt: one WARNING naming the consequence",
+          len([ln for ln in _w.lines if "当成有人手动开的" in ln]), 1)
+    (sd / trigger.DISPATCH_FILE).write_text("[]", encoding="utf-8")
+    trigger._read_dispatches(sd)
+    (sd / trigger.DISPATCH_FILE).write_text("{bad", encoding="utf-8")
+    trigger._read_dispatches(sd)
+    check("readable in between: said again when it breaks again", len(_w.lines), 2)
 
 
 def _part_collect_retry_robustness():
@@ -2400,7 +2367,6 @@ def _part_collect_retry_robustness():
               (len(warns.lines), [texts.plain(m) for m in warns.lines]), (1, [[]]))
     finally:
         winproc.any_running, winproc.terminate_by_name = saved
-        cr.log.removeHandler(warns)
     print("\n[run_retry: unreadable / vanishing MXU app logs are skipped without crashing]")
     md = tmpdir() / "maaend_logs"
     dbg = md / "debug"
@@ -2605,19 +2571,14 @@ def _part_oss_kuro_polib_structlog_tenacity():
     cap = _LogGrab()
     ark_lg = activity.log
     ark_lg.addHandler(cap)
-    saved_level = ark_lg.level
     ark_lg.setLevel(logging.INFO)
+    relay_main._configure_structlog()
+    slog = relay_main.get_struct_logger("ark.activity")
+    slog.info("同步配置 %s", "完成", token="sec999", url="https://qyapi.weixin.qq.com/send?key=abc123")
     try:
-        relay_main._configure_structlog()
-        slog = relay_main.get_struct_logger("ark.activity")
-        slog.info("同步配置 %s", "完成", token="sec999", url="https://qyapi.weixin.qq.com/send?key=abc123")
-        try:
-            raise ValueError("boom")
-        except ValueError:
-            slog.error("执行异常", step="sync", exc_info=True, extra={"ark_title": "告警标题"})
-    finally:
-        ark_lg.removeHandler(cap)
-        ark_lg.setLevel(saved_level)
+        raise ValueError("boom")
+    except ValueError:
+        slog.error("执行异常", step="sync", exc_info=True, extra={"ark_title": "告警标题"})
     captured = [(r.name, r.levelname, r.getMessage(), bool(r.exc_info), getattr(r, "ark_title", "")) for r in cap.records]
     check("structlog 脱敏 token 与 url key 参数",
           len(captured) == 2 and "sec999" not in captured[0][2] and "abc123" not in captured[0][2]
@@ -2690,29 +2651,22 @@ def _part_preaudit_p0_p1_fixes():
     rec_h = _LogGrab()
     cap_recs = rec_h.records
     lg = logging.getLogger("ark.test_makeup")
-    saved_lvl, saved_prop = lg.level, lg.propagate
     lg.setLevel(logging.INFO)
     lg.propagate = False
     lg.addHandler(stream_h)
     lg.addHandler(rec_h)
+    relay_main._configure_structlog()
+    slog = relay_main.get_struct_logger("ark.test_makeup")
+    slog.info("GET %s", "https://x.cn/a?pin=PIN_U4&foo=1")
+    slog.info("Header Authorization: Bearer BEARER_S5 与普通中文")
+    slog.info('{"token":"JSON_TOK_6","secret":"JSON_SEC_7","pin":"JSON_PIN_8","Authorization":"Bearer JSON_B9"}')
+    slog.info("请求失败 token=ABC123，准备重试 pin=998877后续正文 monkey=keep spin=ok")
+    slog.info("嵌套容器", payload={"nested": [{"secret": "NEST_SEC_1", "note": "Bearer NEST_B2，不吞"}]},
+              items=("pin=TUP_PIN_3", "正常"))
     try:
-        relay_main._configure_structlog()
-        slog = relay_main.get_struct_logger("ark.test_makeup")
-        slog.info("GET %s", "https://x.cn/a?pin=PIN_U4&foo=1")
-        slog.info("Header Authorization: Bearer BEARER_S5 与普通中文")
-        slog.info('{"token":"JSON_TOK_6","secret":"JSON_SEC_7","pin":"JSON_PIN_8","Authorization":"Bearer JSON_B9"}')
-        slog.info("请求失败 token=ABC123，准备重试 pin=998877后续正文 monkey=keep spin=ok")
-        slog.info("嵌套容器", payload={"nested": [{"secret": "NEST_SEC_1", "note": "Bearer NEST_B2，不吞"}]},
-                  items=("pin=TUP_PIN_3", "正常"))
-        try:
-            raise RuntimeError("boom token=EXC_TOK_99 secret=EXC_SEC_99 Authorization: Bearer EXC_BEARER_99 pin=EXC_PIN_99")
-        except RuntimeError:
-            slog.exception("调用异常", extra={"ark_title": "告警标题", "token": "EXTRA_TOK_7"})
-    finally:
-        lg.removeHandler(stream_h)
-        lg.removeHandler(rec_h)
-        lg.setLevel(saved_lvl)
-        lg.propagate = saved_prop
+        raise RuntimeError("boom token=EXC_TOK_99 secret=EXC_SEC_99 Authorization: Bearer EXC_BEARER_99 pin=EXC_PIN_99")
+    except RuntimeError:
+        slog.exception("调用异常", extra={"ark_title": "告警标题", "token": "EXTRA_TOK_7"})
 
     rendered = buf.getvalue()
     leaked = [s for s in (
@@ -2799,27 +2753,24 @@ def _part_preaudit_p0_p1_fixes():
     wdir.mkdir()
     wake = threading.Event()
     stop_ev = threading.Event()
-    try:
-        watch._WATCHDOG_CHECK_S, watch._WATCHDOG_REBUILD_DELAY_S = 0.04, 0.05   # run_parts puts both back
-        check("watch.start 启动成功", watch.start(wdir, wake, stop_event=stop_ev), True)
-        check("活跃监听器计数为 1", watch.active_count(), 1)
-        sub = wdir / "nested"
-        sub.mkdir()
-        wake.clear()
-        (sub / "a.txt").write_text("1", encoding="utf-8")
-        check("嵌套子目录写入触发 wake", wake.wait(2.0), True)
-        # 删除并重建目录：监控线程自动销毁旧 Observer 并在新目录重挂
-        shutil.rmtree(wdir)
-        time.sleep(0.08)
-        wdir.mkdir()
-        time.sleep(0.18)
-        wake.clear()
-        (wdir / "after_rebuild.txt").write_text("2", encoding="utf-8")
-        check("目录删除重建后重挂生效，写入触发 wake", wake.wait(2.0), True)
-        stopped_n = watch.stop(wdir, timeout=2.0)
-        check("watch.stop 彻底回收，活跃计数归零", (stopped_n, watch.active_count()), (1, 0))
-    finally:
-        watch.stop_all(timeout=2.0)
+    watch._WATCHDOG_CHECK_S, watch._WATCHDOG_REBUILD_DELAY_S = 0.04, 0.05   # run_parts puts both back
+    check("watch.start 启动成功", watch.start(wdir, wake, stop_event=stop_ev), True)
+    check("活跃监听器计数为 1", watch.active_count(), 1)
+    sub = wdir / "nested"
+    sub.mkdir()
+    wake.clear()
+    (sub / "a.txt").write_text("1", encoding="utf-8")
+    check("嵌套子目录写入触发 wake", wake.wait(2.0), True)
+    # 删除并重建目录：监控线程自动销毁旧 Observer 并在新目录重挂
+    shutil.rmtree(wdir)
+    time.sleep(0.08)
+    wdir.mkdir()
+    time.sleep(0.18)
+    wake.clear()
+    (wdir / "after_rebuild.txt").write_text("2", encoding="utf-8")
+    check("目录删除重建后重挂生效，写入触发 wake", wake.wait(2.0), True)
+    stopped_n = watch.stop(wdir, timeout=2.0)
+    check("watch.stop 彻底回收，活跃计数归零", (stopped_n, watch.active_count()), (1, 0))
     print("[5. P1-B6: queues.apply 文件回退对损坏 JSON 结构返回中文错误，0 AttributeError]")
     from ark_relay.features import commands as _cmds
     _cmds._mas = lambda *a, **k: (_ for _ in ()).throw(ConnectionRefusedError("backend down"))   # last step of the part
@@ -2985,32 +2936,28 @@ def _part_preaudit_p2_p3_fixes():
     check("healthcheck.read_modes 坏 state.db 照实报损坏（不拿旁边的 state.json 顶替）", hc_bad_got, "StateCorruptError")
 
     # shutdown._handle_alarm_hold_side_effects 捕 collect_retry 异常并继续补发进度
-    orig_cr = collect_retry.maybe_run
-    try:
-        def _cr_boom(*a, **k):
-            raise RuntimeError("collect retry exploded")
+    def _cr_boom(*a, **k):
+        raise RuntimeError("collect retry exploded")
 
-        collect_retry.maybe_run = _cr_boom
-        sd_sh = tmpdir("p2-5-sh-") / "state"
-        sd_sh.mkdir()
-        sent_interim = []
-        eng_sh = types.SimpleNamespace(
-            _shutdown_key=lambda now: "2026-11-29:morning",
-            cfg=types.SimpleNamespace(report_before_shutdown=True),
-            state=types.SimpleNamespace(
-                dir=sd_sh,
-                report_sent=lambda d: False,
-                interim_sent=lambda d: False,
-                read_ledger=lambda d: [{"run_id": "x"}],
-                mark_interim_sent=lambda d, n: sent_interim.append((d, n)),
-            ),
-            send_daily_now=lambda mark=False: True,
-        )
-        res_sh = shutdown._handle_alarm_hold_side_effects(eng_sh, datetime(2026, 11, 29, 9, 30, tzinfo=SERVER_TZ))
-        check("collect_retry 抛错时不阻断故障留机补发当前进度",
-              (res_sh, sent_interim), (False, [("2026-11-29", 1)]))
-    finally:
-        collect_retry.maybe_run = orig_cr
+    collect_retry.maybe_run = _cr_boom
+    sd_sh = tmpdir("p2-5-sh-") / "state"
+    sd_sh.mkdir()
+    sent_interim = []
+    eng_sh = types.SimpleNamespace(
+        _shutdown_key=lambda now: "2026-11-29:morning",
+        cfg=types.SimpleNamespace(report_before_shutdown=True),
+        state=types.SimpleNamespace(
+            dir=sd_sh,
+            report_sent=lambda d: False,
+            interim_sent=lambda d: False,
+            read_ledger=lambda d: [{"run_id": "x"}],
+            mark_interim_sent=lambda d, n: sent_interim.append((d, n)),
+        ),
+        send_daily_now=lambda mark=False: True,
+    )
+    res_sh = shutdown._handle_alarm_hold_side_effects(eng_sh, datetime(2026, 11, 29, 9, 30, tzinfo=SERVER_TZ))
+    check("collect_retry 抛错时不阻断故障留机补发当前进度",
+          (res_sh, sent_interim), (False, [("2026-11-29", 1)]))
 
     # winproc.terminate_pid(True) 不漏英文
     for bad_pid in (True, False, "abc", None):

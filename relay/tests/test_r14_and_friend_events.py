@@ -4,17 +4,21 @@ strict 3-category friend WeChat event channel + dual hardlock, and sidestory sta
 from __future__ import annotations
 
 # ruff: noqa: PLC0415
+import contextlib
 import http.server
 import json
+import logging
+import os
 import sys
+import textwrap
 import threading
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _parts import check, fails, require, run_parts, tmpdir
+from _parts import check, run_parts, tmpdir
 
-_SHARED = (check, fails, require, tmpdir)
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
@@ -97,6 +101,27 @@ def _make_engine(tmp: Path, notifier: _FakeNotifier):
     return eng
 
 
+def _write_live_side_story(eng, key: str, name: str, start: datetime, end: datetime) -> None:
+    """MAA's cache/gui/StageActivityV2.json listing one SideStory `name` open from `start` to `end`."""
+    cache_path = eng.cfg.maa_dir / "cache" / "gui" / "StageActivityV2.json"
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    cache_path.write_text(json.dumps({
+        "Official": {
+            "sideStoryStage": {
+                key: {
+                    "Activity": {
+                        "Tip": f"SideStory「{name}」",
+                        "StageName": name,
+                        "UtcStartTime": start.strftime("%Y/%m/%d %H:%M:%S"),
+                        "UtcExpireTime": end.strftime("%Y/%m/%d %H:%M:%S"),
+                        "TimeZone": 8,
+                    }
+                }
+            }
+        }
+    }, ensure_ascii=False), encoding="utf-8")
+
+
 def _fake_news_get(url: str) -> str:
     if "category=ACTIVITY" in url:
         return json.dumps(_NEWS_PAGE_1, ensure_ascii=False)
@@ -104,6 +129,65 @@ def _fake_news_get(url: str) -> str:
         return json.dumps({"code": 0, "data": {"title": "雪山降临1101", "data": _SNOW_BULLETIN_HTML}},
                           ensure_ascii=False)
     raise AssertionError(f"unexpected url: {url}")
+
+
+def _raises(exc_type, fn, *args, **kwargs) -> bool:
+    try:
+        fn(*args, **kwargs)
+    except exc_type:
+        return True
+    return False
+
+
+def _valid_release(hl, kind: str) -> dict:
+    """A hardlock release file that cures every ledger item of `kind` (hl = features.hardlock)."""
+    return {
+        "release": {
+            "problems": [
+                {"ledger_id": x, "problem": "p", "fix": "f", "test": "t", "evidence": "/e", "rc": 0}
+                for x in hl.LEDGERS[kind]
+            ],
+            "unresolved": 0,
+            "confirmed_root_cured": True,
+            "fixed_by": ["fixer-1"],
+            "main_sessions": ["main-1"],
+            "verifier": {
+                "agent_id": "verifier-9",
+                "question": hl.QUESTION,
+                "verdict": hl.VERDICT,
+                "transcript": "/t",
+            },
+        }
+    }
+
+
+@contextlib.contextmanager
+def _friend_receiver(paths_hit: list[str] | None = None):
+    """A local stand-in for the Mac friend-notify endpoint: yields (port, received JSON bodies)."""
+    received: list[dict] = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            if paths_hit is not None:
+                paths_hit.append(self.path)
+            n = int(self.headers.get("Content-Length", "0"))
+            received.append(json.loads(self.rfile.read(n).decode("utf-8")))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+
+        def log_message(self, _fmt, *_args):
+            return
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    # A short poll interval only makes shutdown() at the end return sooner (the default waits up to 0.5 s).
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    try:
+        yield srv.server_address[1], received
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 def _part_r14_replay_snow_mountain():
@@ -234,23 +318,7 @@ def _part_r14_engine_tick_integration():
     notifier = _FakeNotifier()
     eng = _make_engine(tmp, notifier)
     now = datetime.now(tz=SERVER_TZ)
-    cache_path = eng.cfg.maa_dir / "cache" / "gui" / "StageActivityV2.json"
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    cache_path.write_text(json.dumps({
-        "Official": {
-            "sideStoryStage": {
-                "act_live_test": {
-                    "Activity": {
-                        "Tip": "SideStory「测试活动」",
-                        "StageName": "测试活动",
-                        "UtcStartTime": (now - timedelta(hours=2)).strftime("%Y/%m/%d %H:%M:%S"),
-                        "UtcExpireTime": (now + timedelta(days=5)).strftime("%Y/%m/%d %H:%M:%S"),
-                        "TimeZone": 8,
-                    }
-                }
-            }
-        }
-    }, ensure_ascii=False), encoding="utf-8")
+    _write_live_side_story(eng, "act_live_test", "测试活动", now - timedelta(hours=2), now + timedelta(days=5))
 
     eng.tick()
     check("Engine.tick 首次触发群提醒", len(notifier.group_msgs), 1)
@@ -274,50 +342,18 @@ def _part_friend_events_allowlist_and_integrations():
     now = datetime(2026, 11, 26, 21, 30, tzinfo=SERVER_TZ)
 
     # 1. All 3 positive categories pass validation and enqueue idempotently.
-    e1 = friend_events.build_event(
-        event_id="b-1",
-        category="next_day_new_banner",
-        game="终末地",
-        days_left=1,
-        title="🎴 明天开新卡池：终末地",
-        text="· 终末地 11-27 12:00 开 新干员",
-        now=now,
-    )
-    e2 = friend_events.build_event(
-        event_id="mc-1",
-        category="monthcard_expiring_5d",
-        game="鸣潮",
-        days_left=5,
-        title="💳 月卡快到期",
-        text="鸣潮月卡还剩 5 天",
-        now=now,
-    )
-    e2_zero = friend_events.build_event(
-        event_id="mc-0",
-        category="monthcard_expiring_5d",
-        game="明日方舟",
-        days_left=0,
-        title="💳 月卡快到期",
-        text="明日方舟月卡还剩 0 天",
-        now=now,
-    )
-    e3 = friend_events.build_event(
-        event_id="ak-1",
-        category="arknights_activity_open",
-        game="明日方舟",
-        days_left=None,
-        title="🎉 明日方舟活动开启",
-        text="明日方舟支线活动（复刻）「雪山降临1101」已开启。",
-        now=now,
-    )
-    e4 = friend_events.build_event(
-        event_id="ef-filler-1",
-        category="endfield_essence_filler",
-        game="终末地",
-        days_left=None,
-        title="🎯 终末地基质刷取已切刷垫子",
-        text="终末地目标武器「甜美交易」基质已刷齐，已切回随机地区刷垫子，刻写券已关闭。\n可按需勾选下一把要刷的目标武器。",
-        now=now,
+    e1, e2, e2_zero, e3, e4 = (
+        friend_events.build_event(event_id=eid, category=cat, game=game, days_left=days, title=title, text=text,
+                                  now=now)
+        for eid, cat, game, days, title, text in (
+            ("b-1", "next_day_new_banner", "终末地", 1, "🎴 明天开新卡池：终末地", "· 终末地 11-27 12:00 开 新干员"),
+            ("mc-1", "monthcard_expiring_5d", "鸣潮", 5, "💳 月卡快到期", "鸣潮月卡还剩 5 天"),
+            ("mc-0", "monthcard_expiring_5d", "明日方舟", 0, "💳 月卡快到期", "明日方舟月卡还剩 0 天"),
+            ("ak-1", "arknights_activity_open", "明日方舟", None, "🎉 明日方舟活动开启",
+             "明日方舟支线活动（复刻）「雪山降临1101」已开启。"),
+            ("ef-filler-1", "endfield_essence_filler", "终末地", None, "🎯 终末地基质刷取已切刷垫子",
+             "终末地目标武器「甜美交易」基质已刷齐，已切回随机地区刷垫子，刻写券已关闭。\n可按需勾选下一把要刷的目标武器。"),
+        )
     )
     q = friend_events.FriendEventQueue(state_dir)
     for ev in (e1, e2, e2_zero, e3, e4):
@@ -352,12 +388,7 @@ def _part_friend_events_allowlist_and_integrations():
         ("空正文", dict(event_id="x17", category="arknights_activity_open", game="明日方舟", title="🎉 明日方舟活动开启", text="   ")),
     ]
     for label, kw in bad_cases:
-        raised = False
-        try:
-            friend_events.build_event(now=now, **kw)
-        except ValueError:
-            raised = True
-        check(f"硬拒 {label}", raised, True)
+        check(f"硬拒 {label}", _raises(ValueError, friend_events.build_event, now=now, **kw), True)
 
     # 3. End-to-end integration with report._announce_banners (category 1).
     tmp_b = tmpdir("friend-banner-")
@@ -420,53 +451,12 @@ def _part_friend_events_dual_hardlock_and_http():
     from ark_relay.core.config import SERVER_TZ
     from ark_relay.features import friend_events
 
-    received: list[dict] = []
     paths_hit: list[str] = []
-
-    class _Handler(http.server.BaseHTTPRequestHandler):
-        def do_POST(self):
-            paths_hit.append(self.path)
-            n = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(n).decode("utf-8"))
-            received.append(body)
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(b'{"ok":true}')
-
-        def log_message(self, _fmt, *_args):
-            return
-
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    port = srv.server_address[1]
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
-    t.start()
-    url = f"http://127.0.0.1:{port}/friend-notify"
-
-    try:
+    with _friend_receiver(paths_hit) as (port, received):
+        url = f"http://127.0.0.1:{port}/friend-notify"
         from ark_relay.core import engine as engine_mod
         from ark_relay.features import ak_activity, hardlock as hl
         check("engine.LOCKED_STEPS 包含 明日方舟活动提醒", "明日方舟活动提醒" in engine_mod.LOCKED_STEPS, True)
-
-        def _valid_release(kind: str) -> dict:
-            return {
-                "release": {
-                    "problems": [
-                        {"ledger_id": x, "problem": "p", "fix": "f", "test": "t", "evidence": "/e", "rc": 0}
-                        for x in hl.LEDGERS[kind]
-                    ],
-                    "unresolved": 0,
-                    "confirmed_root_cured": True,
-                    "fixed_by": ["fixer-1"],
-                    "main_sessions": ["main-1"],
-                    "verifier": {
-                        "agent_id": "verifier-9",
-                        "question": hl.QUESTION,
-                        "verdict": hl.VERDICT,
-                        "transcript": "/t",
-                    },
-                }
-            }
 
         tmp = tmpdir("friend-lock-")
         sd = tmp / "state"
@@ -491,7 +481,7 @@ def _part_friend_events_dual_hardlock_and_http():
         check("伪造 locked=False 不能解 HARDLOCK", friend_events.is_hardlocked(sd), True)
 
         # Release HARDLOCK.json via valid release, while HARDLOCK_WECHAT.json active -> still 0 outbound.
-        (sd / "HARDLOCK.json").write_text(json.dumps(_valid_release("relay"), ensure_ascii=False), encoding="utf-8")
+        (sd / "HARDLOCK.json").write_text(json.dumps(_valid_release(hl, "relay"), ensure_ascii=False), encoding="utf-8")
         (sd / "HARDLOCK_WECHAT.json").write_text(json.dumps({"locked": True, "reason": "微信硬锁"}), encoding="utf-8")
         check("HARDLOCK_WECHAT.json 单独生效也判定为硬锁", friend_events.is_hardlocked(sd), True)
         friend_events.flush_pending(sd, url=url)
@@ -504,7 +494,8 @@ def _part_friend_events_dual_hardlock_and_http():
         check("损坏锁文件零触发外发", len(received), 0)
 
         # Unlock HARDLOCK_WECHAT.json with valid W-01..W-03 release, then inject a tampered row.
-        (sd / "HARDLOCK_WECHAT.json").write_text(json.dumps(_valid_release("wechat"), ensure_ascii=False), encoding="utf-8")
+        (sd / "HARDLOCK_WECHAT.json").write_text(json.dumps(_valid_release(hl, "wechat"), ensure_ascii=False),
+                                                 encoding="utf-8")
         check("双锁均经合规 release 解除后判定为未锁", friend_events.is_hardlocked(sd), False)
         qpath = sd / friend_events.QUEUE_FILE
         rows = json.loads(qpath.read_text(encoding="utf-8"))
@@ -530,12 +521,7 @@ def _part_friend_events_dual_hardlock_and_http():
             f"http://127.0.0.1:{port}/",
             f"http://127.0.0.1:{port}",
         ):
-            rejected = False
-            try:
-                friend_events.validate_notify_url(bad_url)
-            except ValueError:
-                rejected = True
-            check(f"拒绝不合规好友投递地址 {bad_url}", rejected, True)
+            check(f"拒绝不合规好友投递地址 {bad_url}", _raises(ValueError, friend_events.validate_notify_url, bad_url), True)
         check("允许专用 /friend-notify 地址",
               friend_events.validate_notify_url("http://100.110.87.36:8931/friend-notify"),
               "http://100.110.87.36:8931/friend-notify")
@@ -552,60 +538,16 @@ def _part_friend_events_dual_hardlock_and_http():
         check("仅投递到专用 /friend-notify 路径", paths_hit, ["/friend-notify"])
         check("送达事件收件人为 No1Urgot", received[0]["recipient_wechat_id"], "No1Urgot")
         check("送达事件 event_id 准确", received[0]["event_id"], "arknights_activity_open:act46side")
-    finally:
-        srv.shutdown()
-        srv.server_close()
 
 
 def _part_engine_tick_flush_and_dual_lock_transition():
     """Real entry points: Engine.tick() drains friend-events-queue.json on unlock/recovery,
     and relay-unlocked + wechat-locked NEVER marks unsent notices as permanently deduplicated."""
-    import os
-    import time
     from ark_relay.core.config import SERVER_TZ
     from ark_relay.features import ak_activity, friend_events, hardlock as hl, phone, report
 
-    def _valid_release(kind: str) -> dict:
-        return {
-            "release": {
-                "problems": [
-                    {"ledger_id": x, "problem": "p", "fix": "f", "test": "t", "evidence": "/e", "rc": 0}
-                    for x in hl.LEDGERS[kind]
-                ],
-                "unresolved": 0,
-                "confirmed_root_cured": True,
-                "fixed_by": ["fixer-1"],
-                "main_sessions": ["main-1"],
-                "verifier": {
-                    "agent_id": "verifier-9",
-                    "question": hl.QUESTION,
-                    "verdict": hl.VERDICT,
-                    "transcript": "/t",
-                },
-            }
-        }
-
-    received: list[dict] = []
-
-    class _Receiver(http.server.BaseHTTPRequestHandler):
-        def do_POST(self):
-            n = int(self.headers.get("Content-Length", "0"))
-            received.append(json.loads(self.rfile.read(n).decode("utf-8")))
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(b'{"ok": true}')
-
-        def log_message(self, _fmt, *_args):
-            return
-
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Receiver)
-    port = srv.server_address[1]
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    url = f"http://127.0.0.1:{port}/friend-notify"
-
-    old_url = os.environ.get("ARK_FRIEND_NOTIFY_URL")
-    try:
+    with _friend_receiver() as (port, received):
+        url = f"http://127.0.0.1:{port}/friend-notify"
         # 1. Dual-lock transition: relay UNLOCKED + wechat LOCKED -> 0 sent & 0 dedup-marked;
         #    once wechat unlocks -> all 3 paths reliably deliver + enqueue + Engine.tick() drains!
         tmp = tmpdir("dual-lock-trans-")
@@ -617,23 +559,7 @@ def _part_engine_tick_flush_and_dual_lock_transition():
         today = now.date()
 
         # Seed all 3 triggers: Arknights open activity, <=5d monthcard, tomorrow banner.
-        cache_path = eng.cfg.maa_dir / "cache" / "gui" / "StageActivityV2.json"
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        cache_path.write_text(json.dumps({
-            "Official": {
-                "sideStoryStage": {
-                    "act_dual_lock": {
-                        "Activity": {
-                            "Tip": "SideStory「双锁过渡测试活动」",
-                            "StageName": "双锁过渡测试活动",
-                            "UtcStartTime": (now - timedelta(hours=1)).strftime("%Y/%m/%d %H:%M:%S"),
-                            "UtcExpireTime": (now + timedelta(days=5)).strftime("%Y/%m/%d %H:%M:%S"),
-                            "TimeZone": 8,
-                        }
-                    }
-                }
-            }
-        }, ensure_ascii=False), encoding="utf-8")
+        _write_live_side_story(eng, "act_dual_lock", "双锁过渡测试活动", now - timedelta(hours=1), now + timedelta(days=5))
         phone.apply(sd, {"game": "明日方舟", "left": 2}, today=today)
         tomorrow_noon = (now + timedelta(days=1)).replace(hour=12, minute=0, second=0, microsecond=0)
         nxt = {"明日方舟": (tomorrow_noon, "测试新干员")}
@@ -669,7 +595,7 @@ def _part_engine_tick_flush_and_dual_lock_transition():
 
         # Unlock HARDLOCK_WECHAT.json with valid W-01..W-03 release!
         (sd / "HARDLOCK_WECHAT.json").write_text(
-            json.dumps(_valid_release("wechat"), ensure_ascii=False), encoding="utf-8"
+            json.dumps(_valid_release(hl, "wechat"), ensure_ascii=False), encoding="utf-8"
         )
         check("wechat 合规解锁后状态为未锁", hl.active(sd, "wechat"), False)
 
@@ -695,19 +621,11 @@ def _part_engine_tick_flush_and_dual_lock_transition():
               and any(i.startswith("next_day_new_banner:明日方舟:") for i in got_ids),
               True)
         check("送达事件全部发给 No1Urgot", all(r["recipient_wechat_id"] == "No1Urgot" for r in received), True)
-    finally:
-        if old_url is None:
-            os.environ.pop("ARK_FRIEND_NOTIFY_URL", None)
-        else:
-            os.environ["ARK_FRIEND_NOTIFY_URL"] = old_url
-        srv.shutdown()
-        srv.server_close()
 
 
 def _part_friend_events_concurrent_stress():
     """Concurrent emit(sync=False/True) + flush_pending(async_flush=True) share per-state_dir
     locks & single-flight drainer: 0 lost events, 0 duplicate deliveries, max 1 active drainer."""
-    import time
     from ark_relay.core.config import SERVER_TZ
     from ark_relay.features import friend_events
 
@@ -827,17 +745,14 @@ def _part_full_fields_1201():
           "卡池：（卡池名未取到）\nUP：示例丁\n开始：12-02 12:00（北京时间）\n结束：（结束时间未取到）")
 
     # 3. 方舟官网同一天发两个池：下一期取最早那个，另一个记进 trace.also
-    real = (banners._ak_prts_rows, arknights.arknights_banner_posts)
-    try:
-        banners._ak_prts_rows = lambda tr: []
-        arknights.arknights_banner_posts = lambda now: [
-            (datetime(2026, 12, 2, 12, 0), "莫菲丝「惊奇幻想夜」", datetime(2026, 11, 28), datetime(2026, 12, 16, 3, 59), "1"),
-            (datetime(2026, 12, 2, 12, 0), "示例甲「常驻示例池」", datetime(2026, 11, 28), datetime(2026, 12, 16, 3, 59), "2"),
-            (datetime(2026, 12, 20, 12, 0), "示例戊「后面的池」", datetime(2026, 11, 28), datetime(2027, 1, 3, 3, 59), "3")]
-        tr = banners.Trace.new()
+    posts = [
+        (datetime(2026, 12, 2, 12, 0), "莫菲丝「惊奇幻想夜」", datetime(2026, 11, 28), datetime(2026, 12, 16, 3, 59), "1"),
+        (datetime(2026, 12, 2, 12, 0), "示例甲「常驻示例池」", datetime(2026, 11, 28), datetime(2026, 12, 16, 3, 59), "2"),
+        (datetime(2026, 12, 20, 12, 0), "示例戊「后面的池」", datetime(2026, 11, 28), datetime(2027, 1, 3, 3, 59), "3")]
+    tr = banners.Trace.new()
+    with mock.patch.object(banners, "_ak_prts_rows", lambda tr: []), \
+            mock.patch.object(arknights, "arknights_banner_posts", lambda now: posts):
         _debut, nx = arknights._arknights(datetime(2026, 12, 1, 10, 0), tr)
-    finally:
-        banners._ak_prts_rows, arknights.arknights_banner_posts = real
     check("下一期是 12-02 那个", nx, (datetime(2026, 12, 2, 12, 0), "示例甲「常驻示例池」"))
     check("同日另一个池记进 also，别的日子的不算",
           tr.also.get("明日方舟"),
@@ -877,13 +792,9 @@ def _part_full_fields_1201():
     friend_events.emit_endfield_essence_filler(sd, "r2", [], now=now, post=post, sync=True)
     check("基质武器没读到写进 missing", sent[-1]["details"], {"weapons": [], "missing": ["目标武器"]})
     check("日报那行也明说武器名没读到", "武器名没读到" in texts.essence_filler_on([]), True)
-    try:
-        friend_events.build_event(event_id="x", category="monthcard_expiring_5d", game="鸣潮", days_left=1,
-                                  title="💳 月卡快到期", text="t", details={"x": object()})
-        refused = False
-    except ValueError:
-        refused = True
-    check("details 不是纯数据就拒", refused, True)
+    check("details 不是纯数据就拒",
+          _raises(ValueError, friend_events.build_event, event_id="x", category="monthcard_expiring_5d", game="鸣潮",
+                  days_left=1, title="💳 月卡快到期", text="t", details={"x": object()}), True)
 
     # 6. 自动采集补跑告警开头点明游戏、首趟记录、补跑起止
     head = texts.collect_retry_head("2026-11-23/endfield/MaaEnd-05-18-15", "11-23 11:40（东京 12:40）",
@@ -898,7 +809,7 @@ def _part_multipool_ef_ww_1201():
     """12-01 BACKLOG：终末地、鸣潮同一天开几个新池只播一个。方舟上午已用 Trace.also 补好；
     这里两家照同一个结构：同日另开的池子进 trace.also，群播报、日报、好友事件 details.banners[]
     一个不丢。两家近期官方数据里没有同日两池，用照官方原文格式写的夹具。"""
-    from ark_relay.features import banners, report
+    from ark_relay.features import banners, friend_events, report
     from ark_relay.features import endfield, wuwa  # after banners: they import from banners
 
     def pipeline(game, now, rows, nxt, tr):
@@ -913,7 +824,6 @@ def _part_multipool_ef_ww_1201():
         return text, notifier.group_msgs, evs
 
     # ── 终末地：版本更新说明写了同一时刻开的两个新干员池（另一个复刻池同日开，不算新池）
-    from ark_relay.features import friend_events
     t0 = datetime(2026, 12, 16, 12, 0)
     pools_n = [("示例甲", "甲之池", t0, True), ("示例乙", "乙之池", t0, True),
                ("洛茜", "绯红瑰宝", t0, False), ("示例丁", "丁之池", datetime(2026, 12, 30, 12, 0), True)]
@@ -926,18 +836,13 @@ def _part_multipool_ef_ww_1201():
         brief_err = None
 
     def run_ef(now, pools, ends, off):
-        real = (endfield._ef_bulletin, endfield.endfield_pools_from_notice, banners.endfield_pool_ends,
-                endfield._EfOfficial.read)
-        endfield._ef_bulletin = lambda: ("<p>版本更新说明</p>", [(n, p) for n, p, _w, d in pools if d], True)
-        endfield.endfield_pools_from_notice = lambda html: pools
-        banners.endfield_pool_ends = lambda html: ends
-        endfield._EfOfficial.read = classmethod(lambda cls, tr: off)
         tr = banners.Trace.new()
-        try:
+        with mock.patch.object(endfield, "_ef_bulletin",
+                               lambda: ("<p>版本更新说明</p>", [(n, p) for n, p, _w, d in pools if d], True)), \
+                mock.patch.object(endfield, "endfield_pools_from_notice", lambda html: pools), \
+                mock.patch.object(banners, "endfield_pool_ends", lambda html: ends), \
+                mock.patch.object(endfield._EfOfficial, "read", classmethod(lambda cls, tr: off)):
             got, nx = endfield._endfield(None, lambda path: {"data": {"list": []}}, now, trace=tr)
-        finally:
-            (endfield._ef_bulletin, endfield.endfield_pools_from_notice, banners.endfield_pool_ends,
-             endfield._EfOfficial.read) = real
         return got, nx, tr
 
     now = datetime(2026, 12, 15, 10, 2)
@@ -1003,13 +908,10 @@ def _part_multipool_ef_ww_1201():
             if url == wuwa._WW_SITE_ARTICLES:
                 return "[]"         # no maintenance post: none is due
             raise OSError(f"offline: {url}")
-        real = (banners._json, banners._text, banners.parse_wuwa)
-        banners._json, banners._text, banners.parse_wuwa = js, text, (lambda home, name_of: running)
         tr = banners.Trace.new()
-        try:
+        with mock.patch.object(banners, "_json", js), mock.patch.object(banners, "_text", text), \
+                mock.patch.object(banners, "parse_wuwa", lambda home, name_of: running):
             got, nx = wuwa._wuwa(now, {}, tr, None, lambda *a: {"data": {"list": []}}, lambda *a: {})
-        finally:
-            banners._json, banners._text, banners.parse_wuwa = real
         return got, nx, tr
 
     now = datetime(2026, 12, 19, 10, 2)
@@ -1048,13 +950,83 @@ def _part_multipool_ef_ww_1201():
     check("别的日子开的不进 also", (nx, tr.also.get("鸣潮")), ((t1, "示例乙「乙之歌」"), None))
 
 
+def _maa_user_on_disk(automas_dir: Path, maa_dir: Path, stage: str, stage_1: str) -> dict:
+    """Write AUTO-MAS scripts.yaml with one MAA script and its arknights user; return that user
+    as the live backend reports it (the dict the fake backend below serves and updates)."""
+    def scalar(v: str) -> str:
+        return "'-'" if v == "-" else v
+
+    (automas_dir / "config" / "scripts.yaml").write_text(textwrap.dedent(f"""\
+        order:
+          - uid: sid-maa
+            type: MaaConfig
+        data:
+          sid-maa:
+            Info:
+              Name: MAA
+              Path: {json.dumps(str(maa_dir))}
+            Data:
+              LastProxyDate: '2026-12-03T01:00:00Z'
+            users:
+              order:
+                - uid: uid-1
+                  type: MaaUserConfig
+              data:
+                uid-1:
+                  Info:
+                    Name: arknights
+                    Status: true
+                    RemainedDay: 10
+                  Stage:
+                    StageMode: Fixed
+                    Stage: {scalar(stage)}
+                    Stage_1: {scalar(stage_1)}
+                    Stage_2: '-'
+                    Stage_3: '-'
+                    MedicineNumb: 999
+                  Task:
+                    IfFight: true
+                    IfActivityFirst: false
+        """), encoding="utf-8")
+    return {
+        "Info": {"Name": "arknights", "Status": True, "RemainedDay": 10},
+        "Stage": {"StageMode": "Fixed", "Stage": stage, "Stage_1": stage_1, "Stage_2": "-", "Stage_3": "-",
+                  "MedicineNumb": 999},
+        "Task": {"IfFight": True, "IfActivityFirst": False},
+    }
+
+
+def _deep_merge(dst: dict, src: dict) -> None:
+    for k, v in src.items():
+        if isinstance(v, dict) and isinstance(dst.get(k), dict):
+            _deep_merge(dst[k], v)
+        else:
+            dst[k] = v
+
+
+def _fake_automas_backend(commands, stagegate, maa_dir: Path, user_state: dict, api_fails=(False,)) -> None:
+    """Point commands._mas and stagegate._live_maa_users at a stateful stand-in AUTO-MAS backend API
+    holding `user_state`; while api_fails[0] is true every update is refused as 「正在运行」."""
+    def fake_mas(path: str, body=None, timeout=10):
+        if api_fails[0] and "/update" in path:
+            return {"status": "error", "code": 500, "message": "模拟正在运行, 无法更新配置项"}
+        if path == "/api/scripts/get":
+            return {"data": {"sid-maa": {"Info": {"Name": "MAA", "Path": str(maa_dir)}}}}
+        if path == "/api/scripts/user/get":
+            return {"data": {"uid-1": user_state}}
+        if path == "/api/scripts/user/update":
+            _deep_merge(user_state, (body or {}).get("data") or {})
+            return {"status": "success", "code": 200}
+        raise AssertionError(f"unexpected _mas path: {path}")
+
+    commands._mas = fake_mas
+    stagegate._live_maa_users = lambda mas_get=None: [user_state]
+
+
 def _part_expired_stage_fallback_and_restore_1203():
     """Expired Arknights event stage auto-reverts to 1-7 + MedicineNumb=0, stagegate rejects it,
     and dated MAA Task.IfFight=False auto-restores to True the following Beijing day."""
-    import logging
-    from ark_relay.core import plan
     from ark_relay.core.config import SERVER_TZ
-    from ark_relay.core.statestore import StateStore
     from ark_relay.features import ak_activity, commands, modes, stagegate
 
     tmp = tmpdir("expired-stage-1203-")
@@ -1103,167 +1075,87 @@ def _part_expired_stage_fallback_and_restore_1203():
         json.dumps(stage_act, ensure_ascii=False), encoding="utf-8",
     )
 
-    user_state = {
-        "Info": {"Name": "arknights", "Status": True, "RemainedDay": 10},
-        "Stage": {
-            "StageMode": "Fixed",
-            "Stage": "OS-4",
-            "Stage_1": "OS-5",
-            "Stage_2": "-",
-            "Stage_3": "-",
-            "MedicineNumb": 999,
-        },
-        "Task": {"IfFight": True, "IfActivityFirst": False},
-    }
-    (automas_dir / "config" / "scripts.yaml").write_text(
-        "order:\n"
-        "  - uid: sid-maa\n"
-        "    type: MaaConfig\n"
-        "data:\n"
-        "  sid-maa:\n"
-        "    Info:\n"
-        "      Name: MAA\n"
-        f"      Path: {json.dumps(str(maa_dir))}\n"
-        "    Data:\n"
-        "      LastProxyDate: '2026-12-03T01:00:00Z'\n"
-        "    users:\n"
-        "      order:\n"
-        "        - uid: uid-1\n"
-        "          type: MaaUserConfig\n"
-        "      data:\n"
-        "        uid-1:\n"
-        "          Info:\n"
-        "            Name: arknights\n"
-        "            Status: true\n"
-        "            RemainedDay: 10\n"
-        "          Stage:\n"
-        "            StageMode: Fixed\n"
-        "            Stage: OS-4\n"
-        "            Stage_1: OS-5\n"
-        "            Stage_2: '-'\n"
-        "            Stage_3: '-'\n"
-        "            MedicineNumb: 999\n"
-        "          Task:\n"
-        "            IfFight: true\n"
-        "            IfActivityFirst: false\n",
-        encoding="utf-8",
-    )
-
-    # Stateful fake AUTO-MAS backend API for real commands.apply_for_cfg execution
-    def _deep_merge(dst: dict, src: dict) -> None:
-        for k, v in src.items():
-            if isinstance(v, dict) and isinstance(dst.get(k), dict):
-                _deep_merge(dst[k], v)
-            else:
-                dst[k] = v
-
+    user_state = _maa_user_on_disk(automas_dir, maa_dir, "OS-4", "OS-5")
     api_fails = [False]
-    orig_mas = commands._mas
-    orig_live = stagegate._live_maa_users
+    _fake_automas_backend(commands, stagegate, maa_dir, user_state, api_fails)
 
-    def fake_mas(path: str, body=None, timeout=10):
-        if api_fails[0] and "/update" in path:
-            return {"status": "error", "code": 500, "message": "模拟正在运行, 无法更新配置项"}
-        if path == "/api/scripts/get":
-            return {"data": {"sid-maa": {"Info": {"Name": "MAA", "Path": str(maa_dir)}}}}
-        if path == "/api/scripts/user/get":
-            return {"data": {"uid-1": user_state}}
-        if path == "/api/scripts/user/update":
-            _deep_merge(user_state, (body or {}).get("data") or {})
-            return {"status": "success", "code": 200}
-        raise AssertionError(f"unexpected _mas path: {path}")
+    t_after = datetime(2026, 12, 2, 8, 46, tzinfo=SERVER_TZ)
+    # 1. Stagegate rejects expired OS-4 even though OS-4 exists in MAA resource/tasks
+    v, st, why = stagegate.run_verdict(automas_dir, maa_dir, t_after, [], state_dir=eng.cfg.state_dir)
+    check("stagegate rejects expired OS-4 despite task key present",
+          (v, st, "已于 12-02 03:59 结束" in why), (stagegate.NO, "OS-4", True))
 
-    commands._mas = fake_mas
-    stagegate._live_maa_users = lambda mas_get=None: [user_state]
-    try:
-        t_after = datetime(2026, 12, 2, 8, 46, tzinfo=SERVER_TZ)
-        # 1. Stagegate rejects expired OS-4 even though OS-4 exists in MAA resource/tasks
-        v, st, why = stagegate.run_verdict(automas_dir, maa_dir, t_after, [], state_dir=eng.cfg.state_dir)
-        check("stagegate rejects expired OS-4 despite task key present",
-              (v, st, "已于 12-02 03:59 结束" in why), (stagegate.NO, "OS-4", True))
+    # 2. Permanent / active / unknown stages are never touched
+    check("is_candidate_event_stage excludes permanent/mainline",
+          [ak_activity.is_candidate_event_stage(x) for x in ("1-7", "CE-6", "LS-6", "14-21-Hard", "PR-A-2", "OS-4", "XX-8")],
+          [False, False, False, False, False, True, True])
+    for label, code in (("active FT-6 is not expired", "FT-6"), ("unknown XX-8 is not expired", "XX-8")):
+        check(label, ak_activity.expired_stage_info(code, automas_dir, maa_dir=maa_dir, state_dir=eng.cfg.state_dir,
+                                                    now=t_after), None)
 
-        # 2. Permanent / active / unknown stages are never touched
-        check("is_candidate_event_stage excludes permanent/mainline",
-              [ak_activity.is_candidate_event_stage(x) for x in ("1-7", "CE-6", "LS-6", "14-21-Hard", "PR-A-2", "OS-4", "XX-8")],
-              [False, False, False, False, False, True, True])
-        check("active FT-6 is not expired",
-              ak_activity.expired_stage_info("FT-6", automas_dir, maa_dir=maa_dir, state_dir=eng.cfg.state_dir, now=t_after),
-              None)
-        check("unknown XX-8 is not expired",
-              ak_activity.expired_stage_info("XX-8", automas_dir, maa_dir=maa_dir, state_dir=eng.cfg.state_dir, now=t_after),
-              None)
+    # 3. fallback_expired_stage reverts OS-4 -> 1-7, MedicineNumb -> 0, OS-5 -> "-", sends info notice
+    ok, detail = ak_activity.fallback_expired_stage(eng.cfg, notifier, now=t_after)
+    check("fallback_expired_stage succeeds and updates all fields",
+          (ok, user_state["Stage"]["Stage"], user_state["Stage"]["MedicineNumb"], user_state["Stage"]["Stage_1"]),
+          (True, "1-7", 0, "-"))
+    check("info notification sent once (alert=False)",
+          ([(t, a) for (t, _b), a in zip(notifier.sent_msgs, notifier.sent_alerts)]),
+          [("🔁 活动结束已切回 1-7", False)])
+    check("subsequent call is no-op once reverted to 1-7",
+          ak_activity.fallback_expired_stage(eng.cfg, notifier, now=t_after), (False, ""))
 
-        # 3. fallback_expired_stage reverts OS-4 -> 1-7, MedicineNumb -> 0, OS-5 -> "-", sends info notice
-        ok, detail = ak_activity.fallback_expired_stage(eng.cfg, notifier, now=t_after)
-        check("fallback_expired_stage succeeds and updates all fields",
-              (ok, user_state["Stage"]["Stage"], user_state["Stage"]["MedicineNumb"], user_state["Stage"]["Stage_1"]),
-              (True, "1-7", 0, "-"))
-        check("info notification sent once (alert=False)",
-              ([(t, a) for (t, _b), a in zip(notifier.sent_msgs, notifier.sent_alerts)]),
-              [("🔁 活动结束已切回 1-7", False)])
-        check("subsequent call is no-op once reverted to 1-7",
-              ak_activity.fallback_expired_stage(eng.cfg, notifier, now=t_after), (False, ""))
+    # 4. Persisted ak_activity_stages cache detects expired OS-4 even after StageActivityV2.json rotates
+    (maa_dir / "cache" / "gui" / "StageActivityV2.json").write_text(
+        json.dumps({"Official": {"sideStoryStage": {}}}, ensure_ascii=False), encoding="utf-8",
+    )
+    exp_cached = ak_activity.expired_stage_info("OS-4", automas_dir, maa_dir=maa_dir, state_dir=eng.cfg.state_dir, now=t_after)
+    check("cache retains OS-4 expiry after StageActivityV2.json rotates",
+          (exp_cached or {}).get("name"), "雪山降临1101")
 
-        # 4. Persisted ak_activity_stages cache detects expired OS-4 even after StageActivityV2.json rotates
-        (maa_dir / "cache" / "gui" / "StageActivityV2.json").write_text(
-            json.dumps({"Official": {"sideStoryStage": {}}}, ensure_ascii=False), encoding="utf-8",
-        )
-        exp_cached = ak_activity.expired_stage_info("OS-4", automas_dir, maa_dir=maa_dir, state_dir=eng.cfg.state_dir, now=t_after)
-        check("cache retains OS-4 expiry after StageActivityV2.json rotates",
-              (exp_cached or {}).get("name"), "雪山降临1101")
+    # 5. Failure to write logs WARNING (never silenced)
+    user_state["Stage"]["Stage"] = "OS-4"
+    user_state["Stage"]["MedicineNumb"] = 999
+    api_fails[0] = True
+    warn_recs = []
 
-        # 5. Failure to write logs WARNING (never silenced)
-        user_state["Stage"]["Stage"] = "OS-4"
-        user_state["Stage"]["MedicineNumb"] = 999
-        api_fails[0] = True
-        warn_recs = []
+    class _W(logging.Handler):
+        def __init__(self):
+            super().__init__(logging.WARNING)
+        def emit(self, r):
+            warn_recs.append(r.getMessage())
 
-        class _W(logging.Handler):
-            def __init__(self):
-                super().__init__(logging.WARNING)
-            def emit(self, r):
-                warn_recs.append(r.getMessage())
+    ak_activity.log.addHandler(_W())
+    ok_fail, _ = ak_activity.fallback_expired_stage(eng.cfg, notifier, now=t_after)
+    check("failed fallback logs WARNING and returns False", (ok_fail, len(warn_recs) >= 1), (False, True))
+    api_fails[0] = False
 
-        wh = _W()
-        ak_activity.log.addHandler(wh)
-        try:
-            ok_fail, _ = ak_activity.fallback_expired_stage(eng.cfg, notifier, now=t_after)
-        finally:
-            ak_activity.log.removeHandler(wh)
-        check("failed fallback logs WARNING and returns False", (ok_fail, len(warn_recs) >= 1), (False, True))
-        api_fails[0] = False
+    # 6. Temporary Task.IfFight=False with restore_after_day="2026-12-03"
+    bad_ok, _ = commands.apply_for_cfg(eng.cfg, {
+        "action": "set_config", "script": "MAA", "path": "Task.IfFight",
+        "value": False, "restore_after_day": "not-a-date", "confirmed": True,
+    })
+    check("bad restore_after_day refused without touching IfFight",
+          (bad_ok, user_state["Task"]["IfFight"]), (False, True))
 
-        # 6. Temporary Task.IfFight=False with restore_after_day="2026-12-03"
-        bad_ok, _ = commands.apply_for_cfg(eng.cfg, {
-            "action": "set_config", "script": "MAA", "path": "Task.IfFight",
-            "value": False, "restore_after_day": "not-a-date", "confirmed": True,
-        })
-        check("bad restore_after_day refused without touching IfFight",
-              (bad_ok, user_state["Task"]["IfFight"]), (False, True))
+    ok_off, msg_off = commands.apply_for_cfg(eng.cfg, {
+        "action": "set_config", "script": "MAA", "path": "Task.IfFight",
+        "value": False, "restore_after_day": "2026-12-03", "confirmed": True,
+    })
+    check("dated Task.IfFight=False persists restore_after_day and turns fight off",
+          (ok_off, user_state["Task"]["IfFight"], modes.maa_fight_restore_after(eng.cfg.state_dir), "2026-12-03" in msg_off),
+          (True, False, "2026-12-03", True))
 
-        ok_off, msg_off = commands.apply_for_cfg(eng.cfg, {
-            "action": "set_config", "script": "MAA", "path": "Task.IfFight",
-            "value": False, "restore_after_day": "2026-12-03", "confirmed": True,
-        })
-        check("dated Task.IfFight=False persists restore_after_day and turns fight off",
-              (ok_off, user_state["Task"]["IfFight"], modes.maa_fight_restore_after(eng.cfg.state_dir), "2026-12-03" in msg_off),
-              (True, False, "2026-12-03", True))
+    # Still same day (2026-12-03 21:00): stays OFF
+    r_same, _ = modes.maybe_restore_maa_fight(eng.cfg, now=datetime(2026, 12, 3, 21, 0, tzinfo=SERVER_TZ))
+    check("does not restore on restore_after_day itself",
+          (r_same, user_state["Task"]["IfFight"], modes.maa_fight_restore_after(eng.cfg.state_dir)),
+          (False, False, "2026-12-03"))
 
-        # Still same day (2026-12-03 21:00): stays OFF
-        r_same, _ = modes.maybe_restore_maa_fight(eng.cfg, now=datetime(2026, 12, 3, 21, 0, tzinfo=SERVER_TZ))
-        check("does not restore on restore_after_day itself",
-              (r_same, user_state["Task"]["IfFight"], modes.maa_fight_restore_after(eng.cfg.state_dir)),
-              (False, False, "2026-12-03"))
-
-        # Next day (2026-12-04 08:45): auto-restores to True and clears marker
-        r_next, _ = modes.maybe_restore_maa_fight(eng.cfg, now=datetime(2026, 12, 4, 8, 45, tzinfo=SERVER_TZ))
-        check("auto-restores Task.IfFight=True the next Beijing day and clears marker",
-              (r_next, user_state["Task"]["IfFight"], modes.maa_fight_restore_after(eng.cfg.state_dir)),
-              (True, True, ""))
-        _ = plan, StateStore
-    finally:
-        commands._mas = orig_mas
-        stagegate._live_maa_users = orig_live
+    # Next day (2026-12-04 08:45): auto-restores to True and clears marker
+    r_next, _ = modes.maybe_restore_maa_fight(eng.cfg, now=datetime(2026, 12, 4, 8, 45, tzinfo=SERVER_TZ))
+    check("auto-restores Task.IfFight=True the next Beijing day and clears marker",
+          (r_next, user_state["Task"]["IfFight"], modes.maa_fight_restore_after(eng.cfg.state_dir)),
+          (True, True, ""))
 
 
 def _part_sidestory_early_stage_autonav_and_expiry_1203():
@@ -1271,7 +1163,7 @@ def _part_sidestory_early_stage_autonav_and_expiry_1203():
     overwriting official keys, rejects absent/unlisted stages, and still triggers
     expiry fallback back to 1-7 + MedicineNumb=0 via prefix matching & cache.
     """
-    from ark_relay.core.config import Config, SERVER_TZ
+    from ark_relay.core.config import SERVER_TZ
     from ark_relay.features import ak_activity, commands, stagegate
 
     tmp = tmpdir("sidestory-early-1203-")
@@ -1379,44 +1271,7 @@ def _part_sidestory_early_stage_autonav_and_expiry_1203():
           (False, False))
 
     # 3. commands.apply_for_cfg set_stage DS-1 (new) auto-generates and writes AUTO-MAS, and stagegate.step self-heals
-    user_state = {
-        "Info": {"Name": "arknights", "Status": True, "RemainedDay": 10},
-        "Stage": {"StageMode": "Fixed", "Stage": "1-7", "Stage_1": "-", "Stage_2": "-", "Stage_3": "-", "MedicineNumb": 999},
-        "Task": {"IfFight": True, "IfActivityFirst": False},
-    }
-    (automas_dir / "config" / "scripts.yaml").write_text(
-        "order:\n"
-        "  - uid: sid-maa\n"
-        "    type: MaaConfig\n"
-        "data:\n"
-        "  sid-maa:\n"
-        "    Info:\n"
-        "      Name: MAA\n"
-        f"      Path: {json.dumps(str(maa_dir))}\n"
-        "    Data:\n"
-        "      LastProxyDate: '2026-12-03T01:00:00Z'\n"
-        "    users:\n"
-        "      order:\n"
-        "        - uid: uid-1\n"
-        "          type: MaaUserConfig\n"
-        "      data:\n"
-        "        uid-1:\n"
-        "          Info:\n"
-        "            Name: arknights\n"
-        "            Status: true\n"
-        "            RemainedDay: 10\n"
-        "          Stage:\n"
-        "            StageMode: Fixed\n"
-        "            Stage: 1-7\n"
-        "            Stage_1: '-'\n"
-        "            Stage_2: '-'\n"
-        "            Stage_3: '-'\n"
-        "            MedicineNumb: 999\n"
-        "          Task:\n"
-        "            IfFight: true\n"
-        "            IfActivityFirst: false\n",
-        encoding="utf-8",
-    )
+    user_state = _maa_user_on_disk(automas_dir, maa_dir, "1-7", "-")
     (automas_dir / "config" / "queues.yaml").write_text(
         "order:\n"
         "  - uid: q-night\n"
@@ -1447,10 +1302,6 @@ def _part_sidestory_early_stage_autonav_and_expiry_1203():
         encoding="utf-8",
     )
 
-    orig_mas = commands._mas
-    orig_live = stagegate._live_maa_users
-    orig_config = Config
-
     class _CfgStub:
         def __init__(self, *a, **kw):
             self.maa_dir = maa_dir
@@ -1459,61 +1310,41 @@ def _part_sidestory_early_stage_autonav_and_expiry_1203():
 
     import ark_relay.core.config as cfg_mod
     cfg_mod.Config = _CfgStub
+    _fake_automas_backend(commands, stagegate, maa_dir, user_state)
 
-    def fake_mas(path: str, body=None, timeout=10):
-        if path == "/api/scripts/get":
-            return {"data": {"sid-maa": {"Info": {"Name": "MAA", "Path": str(maa_dir)}}}}
-        if path == "/api/scripts/user/get":
-            return {"data": {"uid-1": user_state}}
-        if path == "/api/scripts/user/update":
-            for k, v in ((body or {}).get("data") or {}).items():
-                if isinstance(v, dict) and isinstance(user_state.get(k), dict):
-                    user_state[k].update(v)
-                else:
-                    user_state[k] = v
-            return {"status": "success", "code": 200}
-        raise AssertionError(f"unexpected _mas path: {path}")
+    Path(target_str).unlink()
+    stagegate._cache.update(sig=None, keys=None)
+    ok_ds1, msg_ds1 = commands.apply_for_cfg(eng.cfg, {"action": "set_stage", "value": "DS-1", "confirmed": True})
+    check("commands set_stage DS-1 auto-generates task and updates stage",
+          (ok_ds1, user_state["Stage"]["Stage"], Path(target_str).exists(), "DS-1" in msg_ds1),
+          (True, "DS-1", True, True))
 
-    commands._mas = fake_mas
-    stagegate._live_maa_users = lambda mas_get=None: [user_state]
-    try:
-        Path(target_str).unlink()
-        stagegate._cache.update(sig=None, keys=None)
-        ok_ds1, msg_ds1 = commands.apply_for_cfg(eng.cfg, {"action": "set_stage", "value": "DS-1", "confirmed": True})
-        check("commands set_stage DS-1 auto-generates task and updates stage",
-              (ok_ds1, user_state["Stage"]["Stage"], Path(target_str).exists(), "DS-1" in msg_ds1),
-              (True, "DS-1", True, True))
+    # Remove generated file and verify stagegate.step self-heals DS-2 before due verdict
+    user_state["Stage"]["Stage"] = "DS-2"
+    Path(target_str).unlink()
+    stagegate._cache.update(sig=None, keys=None)
+    t_during = datetime(2026, 12, 3, 21, 25, tzinfo=SERVER_TZ)
+    stagegate.step(eng.cfg, notifier, t_during, lead_min=stagegate.LEAD_MIN)
+    check("stagegate.step self-heals DS-2 when _ark_relay_stages.json was wiped",
+          (Path(target_str).exists(), stagegate.check("DS-2", maa_dir)[0]),
+          (True, stagegate.YES))
 
-        # Remove generated file and verify stagegate.step self-heals DS-2 before due verdict
-        user_state["Stage"]["Stage"] = "DS-2"
-        Path(target_str).unlink()
-        stagegate._cache.update(sig=None, keys=None)
-        t_during = datetime(2026, 12, 3, 21, 25, tzinfo=SERVER_TZ)
-        stagegate.step(eng.cfg, notifier, t_during, lead_min=stagegate.LEAD_MIN)
-        check("stagegate.step self-heals DS-2 when _ark_relay_stages.json was wiped",
-              (Path(target_str).exists(), stagegate.check("DS-2", maa_dir)[0]),
-              (True, stagegate.YES))
+    # 4. Expiry handling: DS-2 is NOT expired on 2026-12-03, IS expired on 2026-12-16 04:05 even after StageActivityV2 rotation
+    check("DS-2 active on 12-03",
+          ak_activity.expired_stage_info("DS-2", automas_dir, maa_dir=maa_dir, state_dir=eng.cfg.state_dir, now=t_during),
+          None)
+    t_after = datetime(2026, 12, 16, 4, 5, tzinfo=SERVER_TZ)
+    exp_live = ak_activity.expired_stage_info("DS-2", automas_dir, maa_dir=maa_dir, state_dir=eng.cfg.state_dir, now=t_after)
+    check("DS-2 expired on 12-16 04:05 with only DS-6..8 listed",
+          (exp_live or {}).get("name"), "星星不愿入睡")
 
-        # 4. Expiry handling: DS-2 is NOT expired on 2026-12-03, IS expired on 2026-12-16 04:05 even after StageActivityV2 rotation
-        check("DS-2 active on 12-03",
-              ak_activity.expired_stage_info("DS-2", automas_dir, maa_dir=maa_dir, state_dir=eng.cfg.state_dir, now=t_during),
-              None)
-        t_after = datetime(2026, 12, 16, 4, 5, tzinfo=SERVER_TZ)
-        exp_live = ak_activity.expired_stage_info("DS-2", automas_dir, maa_dir=maa_dir, state_dir=eng.cfg.state_dir, now=t_after)
-        check("DS-2 expired on 12-16 04:05 with only DS-6..8 listed",
-              (exp_live or {}).get("name"), "星星不愿入睡")
-
-        (maa_dir / "cache" / "gui" / "StageActivityV2.json").write_text(
-            json.dumps({"Official": {"sideStoryStage": {}}}, ensure_ascii=False), encoding="utf-8",
-        )
-        ok_fb, _ = ak_activity.fallback_expired_stage(eng.cfg, notifier, now=t_after)
-        check("DS-2 expired fallback reverts to 1-7 + MedicineNumb=0 after rotation",
-              (ok_fb, user_state["Stage"]["Stage"], user_state["Stage"]["MedicineNumb"]),
-              (True, "1-7", 0))
-    finally:
-        cfg_mod.Config = orig_config
-        commands._mas = orig_mas
-        stagegate._live_maa_users = orig_live
+    (maa_dir / "cache" / "gui" / "StageActivityV2.json").write_text(
+        json.dumps({"Official": {"sideStoryStage": {}}}, ensure_ascii=False), encoding="utf-8",
+    )
+    ok_fb, _ = ak_activity.fallback_expired_stage(eng.cfg, notifier, now=t_after)
+    check("DS-2 expired fallback reverts to 1-7 + MedicineNumb=0 after rotation",
+          (ok_fb, user_state["Stage"]["Stage"], user_state["Stage"]["MedicineNumb"]),
+          (True, "1-7", 0))
 
 
 if __name__ == "__main__":

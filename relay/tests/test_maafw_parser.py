@@ -18,13 +18,12 @@ import io
 import json
 import os
 from pathlib import Path
-import shutil
 import sqlite3
 import sys
 import types
+from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _parts import check, fx_dir, run_parts, tmpdir
+from _parts import check, run_parts, tmpdir
 
 ROOT = Path(__file__).resolve().parents[2]
 RELAY = ROOT / "relay"
@@ -37,6 +36,12 @@ def _load_script(name: str, path: Path):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def _ev(ts: str, px: int, tx: int, msg: str, details: str) -> str:
+    """One maafw.log OnEventNotify line as MaaFramework writes it."""
+    return (f"[{ts}][INF][Px{px}][Tx{tx}][Utils/EventDispatcher.hpp][L77][MaaNS::EventDispatcher::notify] "
+            f"!!!OnEventNotify!!! [handle=true] [msg={msg}] [details={details}]")
 
 
 # ---------------------------------------------------------------------------
@@ -98,13 +103,9 @@ def _part_maafw_parser_and_poison_immunity():
           (mp.ocr_hit_texts(mixed_u_line), mp.ocr_hit_contains(mixed_u_line, "仓储空间已满")),
           (["仓储空间已满"], True))
 
-    ev_with_param_token = (
-        '[2026-11-28 09:35:05.100][INF][Px6464][Tx200][Utils/EventDispatcher.hpp][L77]'
-        '[MaaNS::EventDispatcher::notify] !!!OnEventNotify!!! [handle=true] '
-        '[msg=Node.Recognition.Succeeded] '
-        '[details={"name":"check[param_.x]","param":{"expected":["仓储空间已满"]},'
-        '"reco_detail":{"best":{"text":"登录认证已失效"}}}]'
-    )
+    ev_with_param_token = _ev("2026-11-28 09:35:05.100", 6464, 200, "Node.Recognition.Succeeded",
+                              '{"name":"check[param_.x]","param":{"expected":["仓储空间已满"]},'
+                              '"reco_detail":{"best":{"text":"登录认证已失效"}}}')
     check("结构化事件行含 [param_.x] 节点名：优先 parse_event_line 不截坏 JSON，命中真实 text 且跳过 param.expected",
           (mp.ocr_hit_texts(ev_with_param_token),
            mp.ocr_hit_contains(ev_with_param_token, "登录认证已失效"),
@@ -134,13 +135,9 @@ def _part_maafw_parser_and_poison_immunity():
           len(mp.find_ocr_hits(edge_dir, "登录认证已失效", dedup=False)), 1)
 
     # 结构化事件行 parse_event_line（同时跳过事件内的 param/expected 规则配置区）
-    ev_poison = (
-        '[2026-11-28 09:35:00.250][INF][Px6464][Tx200][Utils/EventDispatcher.hpp][L77]'
-        '[MaaNS::EventDispatcher::notify] !!!OnEventNotify!!! [handle=true] '
-        '[msg=Node.Recognition.Succeeded] '
-        '[details={"name":"CheckDialog","param":{"expected":["仓储空间已满","登录认证已失效"]},'
-        '"reco_detail":{"all":[{"text":"常规界面"}]}}]'
-    )
+    ev_poison = _ev("2026-11-28 09:35:00.250", 6464, 200, "Node.Recognition.Succeeded",
+                    '{"name":"CheckDialog","param":{"expected":["仓储空间已满","登录认证已失效"]},'
+                    '"reco_detail":{"all":[{"text":"常规界面"}]}}')
     ev = mp.parse_event_line(ev_poison)
     check("parse_event_line 正确解出 msg/handle/pid/notify",
           (ev is not None and ev.msg, ev is not None and ev.handle,
@@ -170,16 +167,9 @@ def _part_maafw_parser_and_poison_immunity():
     (dbg / "maafw.bak.2026.11.28-09.32.00.93.log.gz").write_bytes(gzip.compress(rot_line.encode("utf-8")))
     (dbg / "maafw.bak.2026.11.28-09.32.00.93.log.gz.tmp").write_bytes(b"corrupt half-written")
     # 活跃主日志：含投毒行 + 双进程回显事件行（Px1001）
-    ev_main = (
-        '[2026-11-28 09:33:05.100][INF][Px1001][Tx1][Utils/EventDispatcher.hpp][L77]'
-        '[MaaNS::EventDispatcher::notify] !!!OnEventNotify!!! [handle=true] '
-        '[msg=Tasker.Task.Starting] [details={"entry":"AutoCollectSchedule","task_id":1}]\n'
-    )
-    ev_echo = (
-        '[2026-11-28 09:33:05.900][INF][Px2002][Tx9][Utils/EventDispatcher.hpp][L77]'
-        '[MaaNS::EventDispatcher::notify] !!!OnEventNotify!!! [handle=true] '
-        '[msg=Tasker.Task.Starting] [details={"entry":"AutoCollectSchedule","task_id":1}]\n'
-    )
+    schedule = '{"entry":"AutoCollectSchedule","task_id":1}'
+    ev_main = _ev("2026-11-28 09:33:05.100", 1001, 1, "Tasker.Task.Starting", schedule) + "\n"
+    ev_echo = _ev("2026-11-28 09:33:05.900", 2002, 9, "Tasker.Task.Starting", schedule) + "\n"
     (dbg / "maafw.log").write_text(poison_ocr + "\n" + ev_main, encoding="utf-8")
     # cpp-algo/debug/：独立 .log.gz（含协议更新 OCR）+ 活跃 maafw.log（含双进程回显与更新的事件时间戳）
     cpp_gz_line = (
@@ -187,11 +177,8 @@ def _part_maafw_parser_and_poison_immunity():
         '[all_results_=[{"text":"请您仔细阅读并同意以下协议。"}]] [param_.expected=[]]\n'
     )
     (cpp_dbg / "maafw.bak.2026.11.28-09.32.10.50.log.gz").write_bytes(gzip.compress(cpp_gz_line.encode("utf-8")))
-    ev_cpp_new = (
-        '[2026-11-28 09:36:12.400][INF][Px2002][Tx9][Utils/EventDispatcher.hpp][L77]'
-        '[MaaNS::EventDispatcher::notify] !!!OnEventNotify!!! [handle=true] '
-        '[msg=Node.PipelineNode.Succeeded] [details={"name":"AutoCollectRoute1","task_id":1}]\n'
-    )
+    ev_cpp_new = _ev("2026-11-28 09:36:12.400", 2002, 9, "Node.PipelineNode.Succeeded",
+                     '{"name":"AutoCollectRoute1","task_id":1}') + "\n"
     (cpp_dbg / "maafw.log").write_text(ev_echo + ev_cpp_new, encoding="utf-8")
 
     files = mp.fw_files(end_dir, datetime(2026, 11, 28, 9, 30), datetime(2026, 11, 28, 9, 37))
@@ -263,10 +250,10 @@ def _part_outcome_echofarm_activity_zh():
     print("[2.1 outcome.py ERROR/CRITICAL/Traceback/OCR 堆栈内嵌状态词 → 0 洗绿]")
     real_cat = tmpdir("okww-cat-")
     (real_cat / outcome.PO_REL).parent.mkdir(parents=True)
-    shutil.copy(fx_dir(Path(__file__), "fixtures") / "okww-i18n" / "ok-v3.7.19.po", real_cat / outcome.PO_REL)
-    old_env = os.environ.get("ARK_OKWW_DIR")
-    os.environ["ARK_OKWW_DIR"] = str(real_cat)
-    try:
+    # The real OK-WW ok.po, read from the sample catalog itself: fx_dir would unpack all 300+ samples for it.
+    samples = json.loads((RELAY / "tests" / "fx_samples.json").read_text(encoding="utf-8"))
+    (real_cat / outcome.PO_REL).write_bytes(samples["fixtures"]["okww-i18n/ok-v3.7.19.po"].encode("utf-8"))
+    with mock.patch.dict(os.environ, {"ARK_OKWW_DIR": str(real_cat)}):
         err_stack = (
             "2026-11-28 09:20:00,000 ERROR TaskExecutor DailyTask:每日任务已完成\n"
             "2026-11-28 09:20:01,000 CRITICAL TaskExecutor TacetTask:体力已用尽\n"
@@ -302,11 +289,6 @@ def _part_outcome_echofarm_activity_zh():
         )
         check("#213 拆壳与走位超时翻译完好保留",
               outcome._okww_error(tb_213), "凝素领域：进场走位时等不到进入战斗（超时）")
-    finally:
-        if old_env is None:
-            os.environ.pop("ARK_OKWW_DIR", None)
-        else:
-            os.environ["ARK_OKWW_DIR"] = old_env
 
     print("[2.2 echofarm 纯中文 zh_CN 日志正常识别进度，免疫 ERROR 假进度]")
     ef_dir = tmpdir("ef-zh-")
@@ -319,15 +301,10 @@ def _part_outcome_echofarm_activity_zh():
         "2026-11-28 23:10:00,000 ERROR TaskExecutor FarmEchoTask:崩溃：进入战斗，控物状态：True 行走搜索声骸成功\n",
         encoding="utf-8",
     )
-    orig_log = weeklyboss._okww_log
-    weeklyboss._okww_log = lambda: ef_log
-    try:
-        t_start = datetime(2026, 11, 28, 22, 55, 0, tzinfo=SERVER_TZ)
-        t_now = datetime(2026, 11, 28, 23, 11, 0, tzinfo=SERVER_TZ)
+    t_start = datetime(2026, 11, 28, 22, 55, 0, tzinfo=SERVER_TZ)
+    with mock.patch.object(weeklyboss, "_okww_log", lambda: ef_log):
         cnt = echofarm.progress_since(t_start)
-        qm = echofarm.quiet_minutes(now=t_now, since=t_start)
-    finally:
-        weeklyboss._okww_log = orig_log
+        qm = echofarm.quiet_minutes(now=datetime(2026, 11, 28, 23, 11, 0, tzinfo=SERVER_TZ), since=t_start)
     check("zh_CN 4 条真实进度行全部计入，第 5 条 ERROR 假进度不计入", cnt, 4)
     check("quiet_minutes 从 23:03（最后真实进展）算起为 8 分钟，而非 23:10 ERROR 行",
           qm is not None and 7.9 <= qm <= 8.1, True)
@@ -381,20 +358,15 @@ def _part_outcome_echofarm_activity_zh():
         activity.morning(eng, rec, log_text, checks)
         return checks[0].ok, bool(activity.read(sd, "2026-11-28")), len(group)
 
-    ok_used, booked_used, pushed_used = _run_morning(
-        "2026-11-28 09:28:00,000 INFO TaskExecutor TacetTask:体力已用尽\n"
-    )
-    check("zh_CN 体力已用尽 -> 正常记晚班补", (ok_used, booked_used, pushed_used), (True, True, 1))
-    ok_short, booked_short, pushed_short = _run_morning(
-        "2026-11-28 09:28:00,000 INFO TaskExecutor DomainTask:体力不足\n"
-    )
-    check("zh_CN 体力不足 -> 正常记晚班补", (ok_short, booked_short, pushed_short), (True, True, 1))
-    ok_err, booked_err, pushed_err = _run_morning(
-        "2026-11-28 09:28:00,000 ERROR TaskExecutor TacetTask:体力已用尽\n"
-        "RuntimeError: 体力不足\n"
-    )
-    check("ERROR / Traceback 中夹带体力已用尽 -> 绝不误记晚班补",
-          (ok_err, booked_err, pushed_err), (False, False, 0))
+    for label, log_text, want in (
+        ("zh_CN 体力已用尽 -> 正常记晚班补", "2026-11-28 09:28:00,000 INFO TaskExecutor TacetTask:体力已用尽\n",
+         (True, True, 1)),
+        ("zh_CN 体力不足 -> 正常记晚班补", "2026-11-28 09:28:00,000 INFO TaskExecutor DomainTask:体力不足\n",
+         (True, True, 1)),
+        ("ERROR / Traceback 中夹带体力已用尽 -> 绝不误记晚班补",
+         "2026-11-28 09:28:00,000 ERROR TaskExecutor TacetTask:体力已用尽\nRuntimeError: 体力不足\n", (False, False, 0)),
+    ):
+        check(label, _run_morning(log_text), want)
 
     # 回归 Defect 1：自定义 ok.po 含未枚举词条（not enough to continue / nightmare nest unreachable），
     # 严禁 normalize() 在任何非 INFO/DEBUG 行上调用词表洗绿
@@ -407,117 +379,99 @@ def _part_outcome_echofarm_activity_zh():
         'msgstr "梦魇巢穴无法到达"\n',
         encoding="utf-8",
     )
-    old_env2 = os.environ.get("ARK_OKWW_DIR")
     os.environ["ARK_OKWW_DIR"] = str(custom_cat)
-    try:
-        err_cont = "2026-11-28 09:35:00,100 ERROR TaskExecutor TacetTask:体力不足以继续\n"
-        warn_nest = "2026-11-28 09:35:01,100 WARNING TaskExecutor NightmareNestTask:梦魇巢穴无法到达\n"
-        crit_cont = "2026-11-28 09:35:02,100 CRITICAL TaskExecutor TacetTask:体力不足以继续\n"
-        err_known = "2026-11-28 09:35:03,100 ERROR ok.core.start_controller start_controller:当前游戏或模拟器不支持选择的截图方式!\n"
-        info_cont = "2026-11-28 09:35:04,100 INFO TaskExecutor TacetTask:体力不足以继续\n"
+    err_cont = "2026-11-28 09:35:00,100 ERROR TaskExecutor TacetTask:体力不足以继续\n"
+    warn_nest = "2026-11-28 09:35:01,100 WARNING TaskExecutor NightmareNestTask:梦魇巢穴无法到达\n"
+    crit_cont = "2026-11-28 09:35:02,100 CRITICAL TaskExecutor TacetTask:体力不足以继续\n"
+    err_known = "2026-11-28 09:35:03,100 ERROR ok.core.start_controller start_controller:当前游戏或模拟器不支持选择的截图方式!\n"
+    info_cont = "2026-11-28 09:35:04,100 INFO TaskExecutor TacetTask:体力不足以继续\n"
 
-        check("ERROR 行严禁被 ok.po 洗绿成 not enough to continue",
-              "not enough to continue" in outcome.normalize_okww_log(err_cont), False)
-        check("WARNING 行严禁被 ok.po 洗绿成 nightmare nest unreachable",
-              "nightmare nest unreachable" in outcome.normalize_okww_log(warn_nest), False)
-        check("CRITICAL 行严禁被 ok.po 洗绿成 not enough to continue",
-              "not enough to continue" in outcome.normalize_okww_log(crit_cont), False)
-        check("ERROR 行仍正常走 _normalize_error_msg 规范化已知报错文案",
-              "Selected capture method is not supported by the game or your system!" in outcome.normalize(err_known, custom_cat),
-              True)
-        check("ERROR 体力不足以继续 喂给 activity.morning -> 0 洗绿、0 晚班补、0 群通知",
-              _run_morning(err_cont), (False, False, 0))
-        check("INFO 体力不足以继续 仍正常通过 ok.po 还原并触发晚班补",
-              _run_morning(info_cont), (True, True, 1))
+    for level, raw, needle in (("ERROR", err_cont, "not enough to continue"),
+                               ("WARNING", warn_nest, "nightmare nest unreachable"),
+                               ("CRITICAL", crit_cont, "not enough to continue")):
+        check(f"{level} 行严禁被 ok.po 洗绿成 {needle}", needle in outcome.normalize_okww_log(raw), False)
+    check("ERROR 行仍正常走 _normalize_error_msg 规范化已知报错文案",
+          "Selected capture method is not supported by the game or your system!" in outcome.normalize(err_known, custom_cat),
+          True)
+    check("ERROR 体力不足以继续 喂给 activity.morning -> 0 洗绿、0 晚班补、0 群通知",
+          _run_morning(err_cont), (False, False, 0))
+    check("INFO 体力不足以继续 仍正常通过 ok.po 还原并触发晚班补",
+          _run_morning(info_cont), (True, True, 1))
 
-        # 回归 N1/N2/N3/N4：有状态记录级别过滤（英文原版 ERROR、Traceback 异常行、ERROR/WARNING/小写级别续行）
-        check("N1: 英文原版 ERROR 行含 not enough to continue -> 0 晚班补",
-              _run_morning("2026-11-28 09:35:00,100 ERROR TaskExecutor TacetTask:current stamina: 19 not enough to continue\n"),
-              (False, False, 0))
-        check("N1 扩展: WARNING/WARN/CRITICAL 英文体力词 -> 全部 0 晚班补",
-              [_run_morning(f"2026-11-28 09:35:00,100 {lv} TaskExecutor TacetTask:used all stamina\n")
-               for lv in ("WARNING", "WARN", "CRITICAL")],
-              [(False, False, 0)] * 3)
-        check("N2: Traceback 末行 RuntimeError 含 used all stamina -> 0 晚班补",
-              _run_morning(
-                  "2026-11-28 09:35:00,100 ERROR TaskExecutor TacetTask:任务异常\n"
-                  "Traceback (most recent call last):\n"
-                  '  File "x.py", line 1\n'
-                  "RuntimeError: used all stamina guard tripped\n"
-              ),
-              (False, False, 0))
-        check("N2 扩展: 无行头裸 RuntimeError / StopIteration -> 0 晚班补",
-              (_run_morning("RuntimeError: used all stamina\n"),
-               _run_morning("StopIteration: not enough stamina\n")),
-              ((False, False, 0), (False, False, 0)))
+    # 回归 N1/N2/N3/N4：有状态记录级别过滤（英文原版 ERROR、Traceback 异常行、ERROR/WARNING/小写级别续行）
+    check("N1: 英文原版 ERROR 行含 not enough to continue -> 0 晚班补",
+          _run_morning("2026-11-28 09:35:00,100 ERROR TaskExecutor TacetTask:current stamina: 19 not enough to continue\n"),
+          (False, False, 0))
+    check("N1 扩展: WARNING/WARN/CRITICAL 英文体力词 -> 全部 0 晚班补",
+          [_run_morning(f"2026-11-28 09:35:00,100 {lv} TaskExecutor TacetTask:used all stamina\n")
+           for lv in ("WARNING", "WARN", "CRITICAL")],
+          [(False, False, 0)] * 3)
+    check("N2: Traceback 末行 RuntimeError 含 used all stamina -> 0 晚班补",
+          _run_morning(
+              "2026-11-28 09:35:00,100 ERROR TaskExecutor TacetTask:任务异常\n"
+              "Traceback (most recent call last):\n"
+              '  File "x.py", line 1\n'
+              "RuntimeError: used all stamina guard tripped\n"
+          ),
+          (False, False, 0))
+    check("N2 扩展: 无行头裸 RuntimeError / StopIteration -> 0 晚班补",
+          (_run_morning("RuntimeError: used all stamina\n"),
+           _run_morning("StopIteration: not enough stamina\n")),
+          ((False, False, 0), (False, False, 0)))
 
-        n3_raw = "2026-11-28 09:35:00,100 ERROR TaskExecutor TacetTask:异常如下\nTacetTask:体力已用尽\n"
-        check("N3: ERROR 续行裸任务行 TacetTask:体力已用尽 原样保留不译且 0 晚班补",
-              ("used all stamina" in outcome.normalize_okww_log(n3_raw), _run_morning(n3_raw)),
-              (False, (False, False, 0)))
-        n3_en_hdr = "2026-11-28 09:35:00,100 ERROR TaskExecutor TacetTask:something failed\n\nTacetTask:体力已用尽\n"
-        check("N3 扩展: 纯英文 ERROR 行 + 空行后的中文裸任务续行同样原样保留且 0 晚班补",
-              ("used all stamina" in outcome.normalize_okww_log(n3_en_hdr), _run_morning(n3_en_hdr)),
-              (False, (False, False, 0)))
-        n3_lower = "2026-11-28 09:35:00,100 error TaskExecutor TacetTask:oops\nTacetTask:体力已用尽\n"
-        n3_lower_info = "2026-11-28 09:35:00,100 info TaskExecutor TacetTask:oops\nTacetTask:体力已用尽\n"
-        check("N4 扩展: 小写 error / info 行头及其裸续行一律不译且 0 晚班补",
-              ("used all stamina" in outcome.normalize_okww_log(n3_lower),
-               "used all stamina" in outcome.normalize_okww_log(n3_lower_info),
-               _run_morning(n3_lower),
-               _run_morning(n3_lower_info)),
-              (False, False, (False, False, 0), (False, False, 0)))
-        n3_tb_bare = "Traceback (most recent call last):\n  File \"a.py\", line 1\nTacetTask:体力已用尽\n"
-        check("N3 扩展: 裸 Traceback 后的裸任务续行同样不译且 0 晚班补",
-              ("used all stamina" in outcome.normalize_okww_log(n3_tb_bare), _run_morning(n3_tb_bare)),
-              (False, (False, False, 0)))
-        v7_slice = '  File "x.py", line 3, in run\n    self.check()\nTacetTask:体力已用尽\n'
-        check("V7: 无行头/无 Traceback 标题的中间堆栈帧切片后紧跟裸体力词 -> 不译且 0 晚班补",
-              ("used all stamina" in outcome.normalize_okww_log(v7_slice), _run_morning(v7_slice)),
-              (False, (False, False, 0)))
-        v7_recover = (
-            '  File "x.py", line 3, in run\n'
-            "    self.check()\n"
-            "TacetTask:体力已用尽\n"
-            "2026-11-28 09:36:00,100 INFO TaskExecutor TacetTask:体力已用尽\n"
-        )
-        check("V7 恢复: 堆栈帧切片之后的新时间戳 INFO 行仍正常触发晚班补",
-              ("TacetTask:体力已用尽" in outcome.normalize_okww_log(v7_recover).splitlines()[2],
-               _run_morning(v7_recover)),
-              (True, (True, True, 1)))
+    bare = "TacetTask:体力已用尽\n"
+    for label, raw in (
+        ("N3: ERROR 续行裸任务行 TacetTask:体力已用尽 原样保留不译且 0 晚班补",
+         "2026-11-28 09:35:00,100 ERROR TaskExecutor TacetTask:异常如下\n" + bare),
+        ("N3 扩展: 纯英文 ERROR 行 + 空行后的中文裸任务续行同样原样保留且 0 晚班补",
+         "2026-11-28 09:35:00,100 ERROR TaskExecutor TacetTask:something failed\n\n" + bare),
+        ("N3 扩展: 裸 Traceback 后的裸任务续行同样不译且 0 晚班补",
+         "Traceback (most recent call last):\n  File \"a.py\", line 1\n" + bare),
+        ("V7: 无行头/无 Traceback 标题的中间堆栈帧切片后紧跟裸体力词 -> 不译且 0 晚班补",
+         '  File "x.py", line 3, in run\n    self.check()\n' + bare),
         # 回归 B2：切片从缩进代码行 / Python 3.11+ 插入符行 / [Previous line repeated ...] 开头均进入 ERROR 上下文
-        for label, head in (
-            ("缩进代码行", "    self.check()\n"),
-            ("3.11 插入符行", "    ^^^^^^^^^^^^\n"),
-            ("缩进重复帧提示", "  [Previous line repeated 996 more times]\n"),
-            ("顶格重复帧提示", "[Previous line repeated 12 more times]\n"),
-        ):
-            b2_slice = head + "TacetTask:体力已用尽\n"
-            check(f"B2 ({label}): 堆栈续行切片后裸体力词 -> 不译且 0 晚班补",
-                  ("used all stamina" in outcome.normalize_okww_log(b2_slice), _run_morning(b2_slice)),
-                  (False, (False, False, 0)))
-        check("B2 正向对照: 无前置缩进的纯裸体力行仍正常触发晚班补",
-              ("used all stamina" in outcome.normalize_okww_log("TacetTask:体力已用尽\n"),
-               _run_morning("TacetTask:体力已用尽\n")),
-              (True, (True, True, 1)))
-        n3_recover = (
-            "2026-11-28 09:35:00,100 ERROR TaskExecutor TacetTask:异常如下\n"
-            "TacetTask:体力已用尽\n"
-            "2026-11-28 09:36:00,100 INFO TaskExecutor DailyTask:每日任务已完成\n"
-            "2026-11-28 09:36:01,100 INFO TaskExecutor TacetTask:体力已用尽\n"
-        )
-        n3_rec_norm = outcome.normalize_okww_log(n3_recover)
-        check("ERROR 续行之后出现新的真实 INFO 行：前段续行保持中文、后段新 INFO 行正常翻译并触发晚班补",
-              ("TacetTask:体力已用尽" in n3_rec_norm,
-               "Daily Task Completed" in n3_rec_norm,
-               "INFO TaskExecutor TacetTask:used all stamina" in n3_rec_norm,
-               _run_morning(n3_recover)),
-              (True, True, True, (True, True, 1)))
-    finally:
-        if old_env2 is None:
-            os.environ.pop("ARK_OKWW_DIR", None)
-        else:
-            os.environ["ARK_OKWW_DIR"] = old_env2
+        ("B2 (缩进代码行): 堆栈续行切片后裸体力词 -> 不译且 0 晚班补", "    self.check()\n" + bare),
+        ("B2 (3.11 插入符行): 堆栈续行切片后裸体力词 -> 不译且 0 晚班补", "    ^^^^^^^^^^^^\n" + bare),
+        ("B2 (缩进重复帧提示): 堆栈续行切片后裸体力词 -> 不译且 0 晚班补",
+         "  [Previous line repeated 996 more times]\n" + bare),
+        ("B2 (顶格重复帧提示): 堆栈续行切片后裸体力词 -> 不译且 0 晚班补",
+         "[Previous line repeated 12 more times]\n" + bare),
+    ):
+        check(label, ("used all stamina" in outcome.normalize_okww_log(raw), _run_morning(raw)),
+              (False, (False, False, 0)))
+    n3_lower = "2026-11-28 09:35:00,100 error TaskExecutor TacetTask:oops\nTacetTask:体力已用尽\n"
+    n3_lower_info = "2026-11-28 09:35:00,100 info TaskExecutor TacetTask:oops\nTacetTask:体力已用尽\n"
+    check("N4 扩展: 小写 error / info 行头及其裸续行一律不译且 0 晚班补",
+          ("used all stamina" in outcome.normalize_okww_log(n3_lower),
+           "used all stamina" in outcome.normalize_okww_log(n3_lower_info),
+           _run_morning(n3_lower),
+           _run_morning(n3_lower_info)),
+          (False, False, (False, False, 0), (False, False, 0)))
+    v7_recover = (
+        '  File "x.py", line 3, in run\n'
+        "    self.check()\n"
+        "TacetTask:体力已用尽\n"
+        "2026-11-28 09:36:00,100 INFO TaskExecutor TacetTask:体力已用尽\n"
+    )
+    check("V7 恢复: 堆栈帧切片之后的新时间戳 INFO 行仍正常触发晚班补",
+          ("TacetTask:体力已用尽" in outcome.normalize_okww_log(v7_recover).splitlines()[2],
+           _run_morning(v7_recover)),
+          (True, (True, True, 1)))
+    check("B2 正向对照: 无前置缩进的纯裸体力行仍正常触发晚班补",
+          ("used all stamina" in outcome.normalize_okww_log(bare), _run_morning(bare)), (True, (True, True, 1)))
+    n3_recover = (
+        "2026-11-28 09:35:00,100 ERROR TaskExecutor TacetTask:异常如下\n"
+        "TacetTask:体力已用尽\n"
+        "2026-11-28 09:36:00,100 INFO TaskExecutor DailyTask:每日任务已完成\n"
+        "2026-11-28 09:36:01,100 INFO TaskExecutor TacetTask:体力已用尽\n"
+    )
+    n3_rec_norm = outcome.normalize_okww_log(n3_recover)
+    check("ERROR 续行之后出现新的真实 INFO 行：前段续行保持中文、后段新 INFO 行正常翻译并触发晚班补",
+          ("TacetTask:体力已用尽" in n3_rec_norm,
+           "Daily Task Completed" in n3_rec_norm,
+           "INFO TaskExecutor TacetTask:used all stamina" in n3_rec_norm,
+           _run_morning(n3_recover)),
+          (True, True, True, (True, True, 1)))
 
 
 # ---------------------------------------------------------------------------
@@ -560,28 +514,25 @@ def _part_handle_nothing_to_run_stub():
     check("真实跑了一半夹带「没有可执行任务」-> 绝不跳过核对，照常报出没干成",
           res_half is not None and "没干成" in res_half, True)
 
-    err_one_line = "[2026-11-28 09:30:21.000] ERROR: 没有可执行任务导致流程异常中断\n"
-    check("单行带时间戳报错夹带该词 -> 绝不跳过核对",
-          handle._is_maaend_nothing_to_run_stub(err_one_line), False)
-
-    # 回归 Defect 4：严禁带真实时间戳或日志级别前缀的行被误判为无任务存根
-    check("带真实时间戳 [2026-11-28 09:05:12] 行 -> 拒绝判存根 (False)",
-          handle._is_maaend_nothing_to_run_stub("[2026-11-28 09:05:12] MaaEnd 没有可执行任务，请检查任务配置"), False)
-    check("带毫秒时间戳行 -> 拒绝判存根 (False)",
-          handle._is_maaend_nothing_to_run_stub("[2026-11-28 09:05:12.000] MaaEnd 没有可执行任务，请检查任务配置, 无日志记录"), False)
-    check("带日志级别 [INF] 行 -> 拒绝判存根 (False)",
-          handle._is_maaend_nothing_to_run_stub("[INF] MaaEnd 没有可执行任务，请检查任务配置"), False)
+    stub = handle._is_maaend_nothing_to_run_stub
+    for label, text in (
+        ("单行带时间戳报错夹带该词 -> 绝不跳过核对", "[2026-11-28 09:30:21.000] ERROR: 没有可执行任务导致流程异常中断\n"),
+        # 回归 Defect 4：严禁带真实时间戳或日志级别前缀的行被误判为无任务存根
+        ("带真实时间戳 [2026-11-28 09:05:12] 行 -> 拒绝判存根 (False)",
+         "[2026-11-28 09:05:12] MaaEnd 没有可执行任务，请检查任务配置"),
+        ("带毫秒时间戳行 -> 拒绝判存根 (False)", "[2026-11-28 09:05:12.000] MaaEnd 没有可执行任务，请检查任务配置, 无日志记录"),
+        ("带日志级别 [INF] 行 -> 拒绝判存根 (False)", "[INF] MaaEnd 没有可执行任务，请检查任务配置"),
+    ):
+        check(label, stub(text), False)
     check("已知阶段前缀 [日常]/[送货]/[更新] 存根仍正常识别",
-          (handle._is_maaend_nothing_to_run_stub("[日常] MaaEnd 没有可执行任务，请检查任务配置"),
-           handle._is_maaend_nothing_to_run_stub("[送货] MaaEnd 没有可执行任务，请检查任务配置, 无日志记录"),
-           handle._is_maaend_nothing_to_run_stub("[更新] 没有可执行任务")),
+          tuple(map(stub, ("[日常] MaaEnd 没有可执行任务，请检查任务配置",
+                           "[送货] MaaEnd 没有可执行任务，请检查任务配置, 无日志记录",
+                           "[更新] 没有可执行任务"))),
           (True, True, True))
     # 回归 N8：带 UTF-8 BOM + CRLF + 空行的合法存根照常识别，BOM 后跟时间戳或纯 BOM 空文件仍拒绝
     check("N8: 带前导 UTF-8 BOM 与 CRLF 的合法存根照常识别；BOM+时间戳/纯 BOM 仍拒绝",
-          (handle._is_maaend_nothing_to_run_stub("\ufeff没有可执行任务\r\n"),
-           handle._is_maaend_nothing_to_run_stub("\ufeff\r\n[日常] 没有可执行任务\r\n"),
-           handle._is_maaend_nothing_to_run_stub("\ufeff[2026-11-28 09:05:12] MaaEnd 没有可执行任务，请检查任务配置\r\n"),
-           handle._is_maaend_nothing_to_run_stub("\ufeff")),
+          tuple(map(stub, ("\ufeff没有可执行任务\r\n", "\ufeff\r\n[日常] 没有可执行任务\r\n",
+                           "\ufeff[2026-11-28 09:05:12] MaaEnd 没有可执行任务，请检查任务配置\r\n", "\ufeff"))),
           (True, True, False, False))
 
 
@@ -666,63 +617,44 @@ def _part_maaend_watchdog_antilivelock():
     from ark_relay.core import winproc as _wp
     from ark_relay.features import errwatch as _errwatch
 
-    orig_term = _wp.terminate_pid
     wlog = maaend_watchdog.log
-    orig_level, orig_prop = wlog.level, wlog.propagate
     alert = _errwatch.ErrorKindAlert(types.SimpleNamespace(), state_dir=None)
-    try:
-        wlog.setLevel(logging.INFO)
-        wlog.propagate = False
-        for exc_obj, expect_code in (
-            (PermissionError(13, "Access is denied"), "permission_denied"),
-            (RuntimeError("kill boom"), "runtime_error"),
-        ):
-            recs: list[logging.LogRecord] = []
-            handler = logging.Handler()
-            handler.emit = recs.append  # type: ignore[method-assign]
-            wlog.addHandler(handler)
-            try:
-                def _boom(*_a, _exc=exc_obj, **_kw):
-                    raise _exc
-                _wp.terminate_pid = _boom
-                ok_b3, why_b3 = maaend_watchdog._taskkill(21260, "MAA.exe")
-            finally:
-                wlog.removeHandler(handler)
-            rec = recs[0] if recs else None
-            item = (
-                alert._item(rec, _errwatch.record_signature(rec), "2026-11-29 09:06:30")
-                if rec is not None else {}
-            )
-            err_title, err_body = _errwatch.render(item) if item else ("", "")
-            check(f"B3/H3({type(exc_obj).__name__}): 返回纯白话过 plain()，且 INFO 级别记 ERROR+exc_info、errwatch 结构化推群也过 plain()",
-                  (ok_b3,
-                   why_b3,
-                   type(exc_obj).__name__ in why_b3,
-                   texts.plain(why_b3),
-                   texts.plain(texts.maa_start_stuck_body("09:00", 25, 0, ok_b3, why_b3, 20)),
-                   texts.plain(texts.maaend_stuck_body(texts.maaend_stall_reason(10, "15:30:03"), ok_b3, why_b3)),
-                   len(recs),
-                   rec.levelno if rec is not None else 0,
-                   rec is not None and rec.exc_info is not None and rec.exc_info[0] is type(exc_obj),
-                   (item.get("fault") or {}).get("code"),
-                   texts.plain(err_title),
-                   texts.plain(err_body)),
-                  (False,
-                   "结束命令执行失败",
-                   False,
-                   [],
-                   [],
-                   [],
-                   1,
-                   logging.ERROR,
-                   True,
-                   expect_code,
-                   [],
-                   []))
-    finally:
-        _wp.terminate_pid = orig_term
-        wlog.setLevel(orig_level)
-        wlog.propagate = orig_prop
+    wlog.setLevel(logging.INFO)
+    wlog.propagate = False
+    recs: list[logging.LogRecord] = []
+    handler = logging.Handler()
+    handler.emit = recs.append  # type: ignore[method-assign]
+    wlog.addHandler(handler)
+    for exc_obj, expect_code in (
+        (PermissionError(13, "Access is denied"), "permission_denied"),
+        (RuntimeError("kill boom"), "runtime_error"),
+    ):
+        recs.clear()
+
+        def _boom(*_a, _exc=exc_obj, **_kw):
+            raise _exc
+        _wp.terminate_pid = _boom
+        ok_b3, why_b3 = maaend_watchdog._taskkill(21260, "MAA.exe")
+        rec = recs[0] if recs else None
+        item = (
+            alert._item(rec, _errwatch.record_signature(rec), "2026-11-29 09:06:30")
+            if rec is not None else {}
+        )
+        err_title, err_body = _errwatch.render(item) if item else ("", "")
+        check(f"B3/H3({type(exc_obj).__name__}): 返回纯白话过 plain()，且 INFO 级别记 ERROR+exc_info、errwatch 结构化推群也过 plain()",
+              (ok_b3,
+               why_b3,
+               type(exc_obj).__name__ in why_b3,
+               texts.plain(why_b3),
+               texts.plain(texts.maa_start_stuck_body("09:00", 25, 0, ok_b3, why_b3, 20)),
+               texts.plain(texts.maaend_stuck_body(texts.maaend_stall_reason(10, "15:30:03"), ok_b3, why_b3)),
+               len(recs),
+               rec.levelno if rec is not None else 0,
+               rec is not None and rec.exc_info is not None and rec.exc_info[0] is type(exc_obj),
+               (item.get("fault") or {}).get("code"),
+               texts.plain(err_title),
+               texts.plain(err_body)),
+              (False, "结束命令执行失败", False, [], [], [], 1, logging.ERROR, True, expect_code, [], []))
 
 
 # ---------------------------------------------------------------------------
@@ -747,23 +679,28 @@ def _part_maa_start_watchdog_3signals():
     def _sub(task: str) -> str:
         return f'Assistant::append_callback | SubTaskStart {{"details":{{"task":"{task}"}},"taskchain":"StartUp"}}'
 
+    def _dog(prefix: str, start: datetime, emu_io, **kw):
+        """A Watchdog over a fresh MAA dir whose asst.log holds the StartUp TaskChainStart line."""
+        d = tmpdir(prefix)
+        (d / "debug").mkdir()
+        (d / "debug" / "asst.log").write_bytes(_ln(T0, _chain("TaskChainStart")))
+        now_box = [start]
+        kills: list[tuple[int, str]] = []
+        dog = msw.Watchdog(
+            types.SimpleNamespace(send=lambda *a, **k: []),
+            d,
+            now=lambda: now_box[0],
+            snapshot=lambda: SNAP,
+            processes=lambda: PROCS,
+            kill=lambda pid, img: (kills.append((pid, img)), (True, ""))[1],
+            active=True,
+            emu_io=emu_io,
+            **kw,
+        )
+        return dog, now_box, kills, d / "debug" / "asst.log"
+
     print("[5.1 陌生节点名热更新（非硬编码两节点）-> 15 分钟 0 误杀]")
-    d1 = tmpdir("msw-node-")
-    (d1 / "debug").mkdir()
-    asst1 = d1 / "debug" / "asst.log"
-    asst1.write_bytes(_ln(T0, _chain("TaskChainStart")))
-    now1 = [T0]
-    kills1 = []
-    dog1 = msw.Watchdog(
-        types.SimpleNamespace(send=lambda *a, **k: []),
-        d1,
-        now=lambda: now1[0],
-        snapshot=lambda: SNAP,
-        processes=lambda: PROCS,
-        kill=lambda pid, img: (kills1.append((pid, img)), (True, ""))[1],
-        active=True,
-        emu_io=lambda: (winproc.ProcState.GONE, 0),
-    )
+    dog1, now1, kills1, asst1 = _dog("msw-node-", T0, lambda: (winproc.ProcState.GONE, 0))
     for m in range(1, 16):
         cur = T0 + timedelta(minutes=m)
         with asst1.open("ab") as fh:
@@ -773,22 +710,8 @@ def _part_maa_start_watchdog_3signals():
     check("陌生节点名持续推进 15 分钟 -> 0 误杀", kills1, [])
 
     print("[5.2 无节点推进但模拟器 I/O 持续增长（下载热更新）-> 12 分钟 0 误杀；停滞后 5 分钟真冻屏精准介入]")
-    d2 = tmpdir("msw-io-")
-    (d2 / "debug").mkdir()
-    (d2 / "debug" / "asst.log").write_bytes(_ln(T0, _chain("TaskChainStart")))
-    now2 = [T0]
     io_bytes = [10_000_000]
-    kills2 = []
-    dog2 = msw.Watchdog(
-        types.SimpleNamespace(send=lambda *a, **k: []),
-        d2,
-        now=lambda: now2[0],
-        snapshot=lambda: SNAP,
-        processes=lambda: PROCS,
-        kill=lambda pid, img: (kills2.append((pid, img)), (True, ""))[1],
-        active=True,
-        emu_io=lambda: (winproc.ProcState.ALIVE, io_bytes[0]),
-    )
+    dog2, now2, kills2, _ = _dog("msw-io-", T0, lambda: (winproc.ProcState.ALIVE, io_bytes[0]))
     dog2.tick()  # t=0 建立基线
     for m in range(1, 13):
         now2[0] = T0 + timedelta(minutes=m)
@@ -808,50 +731,23 @@ def _part_maa_start_watchdog_3signals():
           (res2, kills2), (texts.MAA_START_STUCK_KILLED, [(PID, "MAA.exe")]))
 
     print("[5.3 AUTO-MAS app.log 热更新信号 -> 容忍期拉长至 15 分钟]")
-    d3 = tmpdir("msw-mas-")
-    (d3 / "debug").mkdir()
-    (d3 / "debug" / "asst.log").write_bytes(_ln(T0, _chain("TaskChainStart")))
     mas3 = tmpdir("mas-hot-")
     (mas3 / "debug").mkdir()
     (mas3 / "debug" / "app.log").write_text(
         "2026-11-28 08:59:50.100 | INFO | MAA 自动代理 | 检测到待下载的游戏资源热更新，等待下载完成\n",
         encoding="utf-8",
     )
-    now3 = [T0 + timedelta(minutes=8)]
-    kills3 = []
-    dog3 = msw.Watchdog(
-        types.SimpleNamespace(send=lambda *a, **k: []),
-        d3,
-        now=lambda: now3[0],
-        snapshot=lambda: SNAP,
-        processes=lambda: PROCS,
-        kill=lambda pid, img: (kills3.append((pid, img)), (True, ""))[1],
-        active=True,
-        automas_dir=mas3,
-        emu_io=lambda: (winproc.ProcState.ALIVE, 5_000_000),
-    )
+    dog3, now3, kills3, _ = _dog("msw-mas-", T0 + timedelta(minutes=8),
+                                 lambda: (winproc.ProcState.ALIVE, 5_000_000), automas_dir=mas3)
     check("检测到 AUTO-MAS 热更新信号：静默 8 分钟不误杀", (dog3.tick(), kills3), (None, []))
     now3[0] = T0 + timedelta(minutes=16)
     check("超过 15 分钟且全程零进展零 I/O：仍能兜底介入",
           (dog3.tick(), kills3), (texts.MAA_START_STUCK_KILLED, [(PID, "MAA.exe")]))
 
     print("[5.4 回归 Defect 2：中继重启冷接管正在下载热更新的 MAA 时首拍暂缓出手，次拍凭真实 I/O 增量裁决]")
-    d4 = tmpdir("msw-cold-hot-")
-    (d4 / "debug").mkdir()
-    (d4 / "debug" / "asst.log").write_bytes(_ln(T0, _chain("TaskChainStart")))
-    now4 = [T0 + timedelta(minutes=6)]  # 中继在 StartUp 第 6 分钟冷接管
     io4 = [50_000_000]
-    kills4 = []
-    dog4 = msw.Watchdog(
-        types.SimpleNamespace(send=lambda *a, **k: []),
-        d4,
-        now=lambda: now4[0],
-        snapshot=lambda: SNAP,
-        processes=lambda: PROCS,
-        kill=lambda pid, img: (kills4.append((pid, img)), (True, ""))[1],
-        active=True,
-        emu_io=lambda: (winproc.ProcState.ALIVE, io4[0]),
-    )
+    # 中继在 StartUp 第 6 分钟冷接管
+    dog4, now4, kills4, _ = _dog("msw-cold-hot-", T0 + timedelta(minutes=6), lambda: (winproc.ProcState.ALIVE, io4[0]))
     check("冷接管首拍刚建 I/O 基线 -> 暂缓出手 0 误杀", (dog4.tick(), kills4), (None, []))
     now4[0] = T0 + timedelta(minutes=6, seconds=30)
     io4[0] += 10 * 1024 * 1024  # 下一拍真实 I/O 暴涨 10 MB（正在下载热更新）
@@ -867,21 +763,8 @@ def _part_maa_start_watchdog_3signals():
           (dog4.tick(), kills4), (texts.MAA_START_STUCK_KILLED, [(PID, "MAA.exe")]))
 
     # 冷接管遇到真冻屏（I/O 全程不涨）：首拍建基线暂缓，次拍零增量立刻介入
-    d5 = tmpdir("msw-cold-frozen-")
-    (d5 / "debug").mkdir()
-    (d5 / "debug" / "asst.log").write_bytes(_ln(T0, _chain("TaskChainStart")))
-    now5 = [T0 + timedelta(minutes=6)]
-    kills5 = []
-    dog5 = msw.Watchdog(
-        types.SimpleNamespace(send=lambda *a, **k: []),
-        d5,
-        now=lambda: now5[0],
-        snapshot=lambda: SNAP,
-        processes=lambda: PROCS,
-        kill=lambda pid, img: (kills5.append((pid, img)), (True, ""))[1],
-        active=True,
-        emu_io=lambda: (winproc.ProcState.ALIVE, 20_000_000),
-    )
+    dog5, now5, kills5, _ = _dog("msw-cold-frozen-", T0 + timedelta(minutes=6),
+                                 lambda: (winproc.ProcState.ALIVE, 20_000_000))
     check("真冻屏冷接管首拍先建基线暂缓出手", (dog5.tick(), kills5), (None, []))
     now5[0] = T0 + timedelta(minutes=6, seconds=30)
     check("真冻屏冷接管次拍确认零 I/O 增量 -> 立即精准介入",
@@ -889,22 +772,9 @@ def _part_maa_start_watchdog_3signals():
 
     print("[5.5 回归 N5/N5b & D-41：回落宽限封顶 1 次、抗震荡、过滤 500 KB/30s 噪音与 20 分钟纯 I/O 上限]")
     def _run_seq(io_seq, *, start_offset_min=6, step_sec=30):
-        d = tmpdir("msw-seq-")
-        (d / "debug").mkdir()
-        (d / "debug" / "asst.log").write_bytes(_ln(T0, _chain("TaskChainStart")))
-        now_box = [T0 + timedelta(minutes=start_offset_min)]
         it = iter(io_seq)
-        kills = []
-        dog = msw.Watchdog(
-            types.SimpleNamespace(send=lambda *a, **k: []),
-            d,
-            now=lambda: now_box[0],
-            snapshot=lambda: SNAP,
-            processes=lambda: PROCS,
-            kill=lambda pid, img: (kills.append((pid, img)), (True, ""))[1],
-            active=True,
-            emu_io=lambda: (winproc.ProcState.ALIVE, next(it)),
-        )
+        dog, now_box, kills, _ = _dog("msw-seq-", T0 + timedelta(minutes=start_offset_min),
+                                      lambda: (winproc.ProcState.ALIVE, next(it)))
         counts = []
         for _ in range(len(io_seq)):
             dog.tick()
@@ -970,12 +840,7 @@ def _part_maa_start_watchdog_3signals():
     # 回归 B1：冻屏背景写盘 1.5 MiB/30s 且每隔一拍采样失败（UNKNOWN / OSError / GONE），
     # 跨 60 秒时速率阈值等比放大至 4 MiB（3 MiB < 4 MiB），必须和读数全程正常一样第 10 拍（满 5 分钟）即杀
     def _run_raw_io(samples):
-        d = tmpdir("msw-b1-")
-        (d / "debug").mkdir()
-        (d / "debug" / "asst.log").write_bytes(_ln(T0, _chain("TaskChainStart")))
-        now_box = [T0]
         it = iter(samples)
-        kills = []
 
         def _emu():
             val = next(it)
@@ -983,16 +848,7 @@ def _part_maa_start_watchdog_3signals():
                 raise val
             return val
 
-        dog = msw.Watchdog(
-            types.SimpleNamespace(send=lambda *a, **k: []),
-            d,
-            now=lambda: now_box[0],
-            snapshot=lambda: SNAP,
-            processes=lambda: PROCS,
-            kill=lambda pid, img: (kills.append((pid, img)), (True, ""))[1],
-            active=True,
-            emu_io=_emu,
-        )
+        dog, now_box, kills, _ = _dog("msw-b1-", T0, _emu)
         for idx in range(len(samples)):
             dog.tick()
             if kills:
@@ -1001,42 +857,23 @@ def _part_maa_start_watchdog_3signals():
         return None
 
     b1_step = int(1.5 * MiB)
-    b1_ctrl = _run_raw_io([(winproc.ProcState.ALIVE, 100 * MiB + i * b1_step) for i in range(25)])
-    b1_unk = _run_raw_io(
-        [(winproc.ProcState.ALIVE, 100 * MiB + i * b1_step) if i % 2 == 0 else (winproc.ProcState.UNKNOWN, 0)
-         for i in range(25)]
-    )
-    b1_exc = _run_raw_io(
-        [(winproc.ProcState.ALIVE, 100 * MiB + i * b1_step) if i % 2 == 0 else OSError("io read failed")
-         for i in range(25)]
-    )
-    b1_gone = _run_raw_io(
-        [(winproc.ProcState.ALIVE, 100 * MiB + i * b1_step) if i % 2 == 0 else (winproc.ProcState.GONE, 0)
-         for i in range(25)]
-    )
+
+    def _b1(odd=None):
+        """25 samples of 1.5 MiB/30s background writes; every odd sample replaced by `odd()` when given."""
+        return _run_raw_io([(winproc.ProcState.ALIVE, 100 * MiB + i * b1_step) if odd is None or i % 2 == 0
+                            else odd() for i in range(25)])
+
     check("B1: 1.5 MiB/30s 冻屏背景噪音遇隔拍读失败（UNKNOWN/OSError/GONE）仍按拍距阈值第 10 拍精准介入",
-          (b1_ctrl, b1_unk, b1_exc, b1_gone),
+          (_b1(), _b1(lambda: (winproc.ProcState.UNKNOWN, 0)), _b1(lambda: OSError("io read failed")),
+           _b1(lambda: (winproc.ProcState.GONE, 0))),
           (10, 10, 10, 10))
 
     # 回归 B4：真下载 10 MiB/30s 途中第 12 拍系统墙钟 NTP 往前跳 +6/+10 分钟（实际仅过 1 拍），
     # 拍距计数器 io_gap_ticks == 1 不放大阈值，绝不误杀真下载；同时隔 2 拍漏读仍按 3*2 MiB=6 MiB 精准拦截
     def _run_wall_jump(jump_sec: int, *, step_bytes: int = 10 * MiB, ticks: int = 30):
-        d = tmpdir("msw-b4-")
-        (d / "debug").mkdir()
-        (d / "debug" / "asst.log").write_bytes(_ln(T0, _chain("TaskChainStart")))
-        now_box = [T0]
         idx_box = [0]
-        kills = []
-        dog = msw.Watchdog(
-            types.SimpleNamespace(send=lambda *a, **k: []),
-            d,
-            now=lambda: now_box[0],
-            snapshot=lambda: SNAP,
-            processes=lambda: PROCS,
-            kill=lambda pid, img: (kills.append((pid, img)), (True, ""))[1],
-            active=True,
-            emu_io=lambda: (winproc.ProcState.ALIVE, 100 * MiB + step_bytes * idx_box[0]),
-        )
+        dog, now_box, kills, _ = _dog("msw-b4-", T0,
+                                      lambda: (winproc.ProcState.ALIVE, 100 * MiB + step_bytes * idx_box[0]))
         for idx in range(ticks):
             idx_box[0] = idx
             if idx == 12:
@@ -1062,25 +899,20 @@ def _part_smoke_ast_and_runprobe_db():
     tree = tmpdir("smoke-tree-")
     (tree / "ark_relay" / "core").mkdir(parents=True)
     (tree / "ark_relay" / "features").mkdir(parents=True)
-    (tree / "ark_relay" / "__init__.py").write_text("", encoding="utf-8")
-    (tree / "ark_relay" / "core" / "__init__.py").write_text("", encoding="utf-8")
-    (tree / "ark_relay" / "features" / "__init__.py").write_text("", encoding="utf-8")
-    (tree / "ark_relay" / "core" / "alpha.py").write_text("X = 1\n", encoding="utf-8")
-    # 各种导入写法：同包相对、跨子包相对、绝对子包、多行括号、间接传递
-    (tree / "ark_relay" / "core" / "rel_sib.py").write_text("from . import alpha\n", encoding="utf-8")
-    (tree / "ark_relay" / "features" / "rel_up.py").write_text(
-        "from ..core import (\n    alpha,\n)\n", encoding="utf-8"
-    )
-    (tree / "ark_relay" / "features" / "abs_sub.py").write_text(
-        "import ark_relay.core.alpha as a\n", encoding="utf-8"
-    )
-    (tree / "ark_relay" / "features" / "from_sym.py").write_text(
-        "from ark_relay.core.alpha import X\n", encoding="utf-8"
-    )
-    (tree / "ark_relay" / "features" / "transitive.py").write_text(
-        "from . import abs_sub\n", encoding="utf-8"
-    )
-    (tree / "ark_relay" / "features" / "unrelated.py").write_text("Y = 2\n", encoding="utf-8")
+    for rel, src in (
+        ("__init__.py", ""),
+        ("core/__init__.py", ""),
+        ("features/__init__.py", ""),
+        ("core/alpha.py", "X = 1\n"),
+        # 各种导入写法：同包相对、跨子包相对、绝对子包、多行括号、间接传递
+        ("core/rel_sib.py", "from . import alpha\n"),
+        ("features/rel_up.py", "from ..core import (\n    alpha,\n)\n"),
+        ("features/abs_sub.py", "import ark_relay.core.alpha as a\n"),
+        ("features/from_sym.py", "from ark_relay.core.alpha import X\n"),
+        ("features/transitive.py", "from . import abs_sub\n"),
+        ("features/unrelated.py", "Y = 2\n"),
+    ):
+        (tree / "ark_relay" / rel).write_text(src, encoding="utf-8")
 
     mods = sorted(
         p.relative_to(tree).with_suffix("").as_posix().replace("/", ".")
@@ -1149,150 +981,141 @@ def _part_smoke_ast_and_runprobe_db():
     from ark_relay.features import selfupdate as _selfupdate
 
     cos_keys = ("COS_SECRET_ID", "COS_SECRET_KEY", "COS_BUCKET", "COS_REGION", "COS_F", "COS_G")
-    saved_env = {
-        k: v for k, v in os.environ.items()
-        if k.upper().startswith("COS_") or k.lower().startswith("export ") or k == "ARK_OTHER"
-    }
 
     def _clear_cos_env() -> None:
         for k in list(os.environ):
             if k.upper().startswith("COS_") or k.lower().startswith("export ") or k == "ARK_OTHER":
                 os.environ.pop(k, None)
 
-    try:
-        _clear_cos_env()
-        os.environ["COS_SECRET_ID"] = "already-set"
-        mixed_env = (
-            "# COS_SECRET_KEY=ignored\n"
-            'COS_SECRET_ID="should-not-override"\n'
-            "COS_SECRET_KEY='k-secret'\n"
-            "COS_BUCKET=my-bucket # trailing comment\n"
-            "COS_REGION=ap-shanghai\n"
-            "export COS_F=导出写法\n"
-            '  export   COS_G = "带空格与引号"  \n'
-            "ARK_OTHER=skip-me\n"
-        )
-        smoke._load_missing_cos_env(mixed_env)
-        smk_mixed = {k: os.environ.get(k) for k in cos_keys}
-        smk_other = "ARK_OTHER" in os.environ
-        # 用同一份 .env 跑常驻服务 _load_dotenv 核对 COS_* 键 100% 一致
-        env_dir = tmpdir("smoke-env-parity-")
-        env_mixed = env_dir / "mixed.env"
-        env_mixed.write_text(mixed_env, encoding="utf-8")
-        _clear_cos_env()
-        os.environ["COS_SECRET_ID"] = "already-set"
-        relay_main._load_dotenv(env_mixed)
-        svc_mixed = {k: os.environ.get(k) for k in cos_keys}
-        check("L12/H1: _load_missing_cos_env 与 __main__._load_dotenv 读出 COS_* 完全一致，不覆盖已有变量也不导入非 COS 键",
-              (smk_mixed, smk_other, smk_mixed == svc_mixed),
-              ({"COS_SECRET_ID": "already-set",
-                "COS_SECRET_KEY": "k-secret",
-                "COS_BUCKET": "my-bucket",
-                "COS_REGION": "ap-shanghai",
-                "COS_F": None,
-                "COS_G": None},
-               False,
-               True))
+    _clear_cos_env()
+    os.environ["COS_SECRET_ID"] = "already-set"
+    mixed_env = (
+        "# COS_SECRET_KEY=ignored\n"
+        'COS_SECRET_ID="should-not-override"\n'
+        "COS_SECRET_KEY='k-secret'\n"
+        "COS_BUCKET=my-bucket # trailing comment\n"
+        "COS_REGION=ap-shanghai\n"
+        "export COS_F=导出写法\n"
+        '  export   COS_G = "带空格与引号"  \n'
+        "ARK_OTHER=skip-me\n"
+    )
+    smoke._load_missing_cos_env(mixed_env)
+    smk_mixed = {k: os.environ.get(k) for k in cos_keys}
+    smk_other = "ARK_OTHER" in os.environ
+    # 用同一份 .env 跑常驻服务 _load_dotenv 核对 COS_* 键 100% 一致
+    env_dir = tmpdir("smoke-env-parity-")
+    env_mixed = env_dir / "mixed.env"
+    env_mixed.write_text(mixed_env, encoding="utf-8")
+    _clear_cos_env()
+    os.environ["COS_SECRET_ID"] = "already-set"
+    relay_main._load_dotenv(env_mixed)
+    svc_mixed = {k: os.environ.get(k) for k in cos_keys}
+    check("L12/H1: _load_missing_cos_env 与 __main__._load_dotenv 读出 COS_* 完全一致，不覆盖已有变量也不导入非 COS 键",
+          (smk_mixed, smk_other, smk_mixed == svc_mixed),
+          ({"COS_SECRET_ID": "already-set",
+            "COS_SECRET_KEY": "k-secret",
+            "COS_BUCKET": "my-bucket",
+            "COS_REGION": "ap-shanghai",
+            "COS_F": None,
+            "COS_G": None},
+           False,
+           True))
 
-        # H1 关键对抗：全用 export 写 4 个 COS 键时，服务与冒烟均无 COS 门（绝不假绿）
-        env_export = env_dir / "export.env"
-        env_export.write_text(
-            "export COS_SECRET_ID=AKIDxxxx\n"
-            "export COS_SECRET_KEY=yyyy\n"
-            "export COS_BUCKET=bkt-1250000000\n"
-            "export COS_REGION=ap-shanghai\n",
-            encoding="utf-8",
-        )
-        _clear_cos_env()
-        relay_main._load_dotenv(env_export)
-        service_has_cos = _selfupdate._cos() is not None
-        _clear_cos_env()
-        smoke._load_missing_cos_env(env_export.read_text(encoding="utf-8"))
-        smoke_has_cos = _selfupdate._cos() is not None
-        check("H1: export 前缀 .env 在常驻服务与冒烟两侧均不可用（service_has_cos == smoke_has_cos == False），杜绝假绿",
-              (service_has_cos, smoke_has_cos),
-              (False, False))
+    # H1 关键对抗：全用 export 写 4 个 COS 键时，服务与冒烟均无 COS 门（绝不假绿）
+    env_export = env_dir / "export.env"
+    env_export.write_text(
+        "export COS_SECRET_ID=AKIDxxxx\n"
+        "export COS_SECRET_KEY=yyyy\n"
+        "export COS_BUCKET=bkt-1250000000\n"
+        "export COS_REGION=ap-shanghai\n",
+        encoding="utf-8",
+    )
+    _clear_cos_env()
+    relay_main._load_dotenv(env_export)
+    service_has_cos = _selfupdate._cos() is not None
+    _clear_cos_env()
+    smoke._load_missing_cos_env(env_export.read_text(encoding="utf-8"))
+    smoke_has_cos = _selfupdate._cos() is not None
+    check("H1: export 前缀 .env 在常驻服务与冒烟两侧均不可用（service_has_cos == smoke_has_cos == False），杜绝假绿",
+          (service_has_cos, smoke_has_cos),
+          (False, False))
 
-        # 回归 B5：小写 cos_* 键名在 Windows（大小写不敏感 env）与 POSIX 两种口径下均与 __main__._load_dotenv 100% 一致，
-        # 且绝不覆盖已有环境变量、仍严格拒绝 export 前缀
-        from collections.abc import MutableMapping
+    # 回归 B5：小写 cos_* 键名在 Windows（大小写不敏感 env）与 POSIX 两种口径下均与 __main__._load_dotenv 100% 一致，
+    # 且绝不覆盖已有环境变量、仍严格拒绝 export 前缀
+    from collections.abc import MutableMapping
 
-        class _WinEnv(MutableMapping):
-            def __init__(self, initial: dict[str, str] | None = None):
-                self._d: dict[str, str] = {}
-                for ek, ev in (initial or {}).items():
-                    self._d[ek.upper()] = ev
+    class _WinEnv(MutableMapping):
+        def __init__(self, initial: dict[str, str] | None = None):
+            self._d: dict[str, str] = {}
+            for ek, ev in (initial or {}).items():
+                self._d[ek.upper()] = ev
 
-            def __getitem__(self, k: str) -> str:
-                return self._d[k.upper()]
+        def __getitem__(self, k: str) -> str:
+            return self._d[k.upper()]
 
-            def __setitem__(self, k: str, v: str) -> None:
-                self._d[k.upper()] = v
+        def __setitem__(self, k: str, v: str) -> None:
+            self._d[k.upper()] = v
 
-            def __delitem__(self, k: str) -> None:
-                del self._d[k.upper()]
+        def __delitem__(self, k: str) -> None:
+            del self._d[k.upper()]
 
-            def __iter__(self):
-                return iter(list(self._d))
+        def __iter__(self):
+            return iter(list(self._d))
 
-            def __len__(self) -> int:
-                return len(self._d)
+        def __len__(self) -> int:
+            return len(self._d)
 
-        env_lower = env_dir / "lower.env"
-        lower_text = (
-            "cos_secret_id=ak-lower\n"
-            "cos_secret_key=sk-lower\n"
-            "cos_bucket=bkt-1250000000\n"
-            "cos_region=ap-shanghai\n"
-            "export cos_extra=nope\n"
-        )
-        env_lower.write_text(lower_text, encoding="utf-8")
+    env_lower = env_dir / "lower.env"
+    lower_text = (
+        "cos_secret_id=ak-lower\n"
+        "cos_secret_key=sk-lower\n"
+        "cos_bucket=bkt-1250000000\n"
+        "cos_region=ap-shanghai\n"
+        "export cos_extra=nope\n"
+    )
+    env_lower.write_text(lower_text, encoding="utf-8")
 
-        # POSIX 口径：与 __main__._load_dotenv 保持 100% 相同（按 key not in os.environ 判定，大小写敏感，
-        # 两边均不认小写键作为 COS_SECRET_ID，且已有精确键不被覆写）
-        _clear_cos_env()
+    # POSIX 口径：与 __main__._load_dotenv 保持 100% 相同（按 key not in os.environ 判定，大小写敏感，
+    # 两边均不认小写键作为 COS_SECRET_ID，且已有精确键不被覆写）
+    _clear_cos_env()
+    relay_main._load_dotenv(env_lower)
+    posix_svc_cos = _selfupdate._cos() is not None
+    _clear_cos_env()
+    smoke._load_missing_cos_env(lower_text)
+    posix_smk_cos = _selfupdate._cos() is not None
+    _clear_cos_env()
+    os.environ["COS_SECRET_ID"] = "pre-set"
+    env_case = env_dir / "case.env"
+    env_case.write_text("cos_secret_id=overwrite-me\n", encoding="utf-8")
+    relay_main._load_dotenv(env_case)
+    svc_posix_keep = (os.environ.get("COS_SECRET_ID"), os.environ.get("cos_secret_id"))
+    _clear_cos_env()
+    os.environ["COS_SECRET_ID"] = "pre-set"
+    smoke._load_missing_cos_env("cos_secret_id=overwrite-me\n")
+    posix_keep = (os.environ.get("COS_SECRET_ID"), os.environ.get("cos_secret_id"))
+
+    # Windows 大小写不敏感口径：两边均有 COS 门（同 True），且已有变量不被小写键覆写、export 仍被拒
+    from unittest import mock
+
+    with mock.patch.object(os, "environ", _WinEnv()):
         relay_main._load_dotenv(env_lower)
-        posix_svc_cos = _selfupdate._cos() is not None
-        _clear_cos_env()
+        win_svc_cos = _selfupdate._cos() is not None
+        win_svc_export = "COS_EXTRA" in os.environ
+
+    with mock.patch.object(os, "environ", _WinEnv()):
         smoke._load_missing_cos_env(lower_text)
-        posix_smk_cos = _selfupdate._cos() is not None
-        _clear_cos_env()
-        os.environ["COS_SECRET_ID"] = "pre-set"
-        env_case = env_dir / "case.env"
-        env_case.write_text("cos_secret_id=overwrite-me\n", encoding="utf-8")
-        relay_main._load_dotenv(env_case)
-        svc_posix_keep = (os.environ.get("COS_SECRET_ID"), os.environ.get("cos_secret_id"))
-        _clear_cos_env()
-        os.environ["COS_SECRET_ID"] = "pre-set"
+        win_smk_cos = _selfupdate._cos() is not None
+        win_smk_export = "COS_EXTRA" in os.environ
+
+    with mock.patch.object(os, "environ", _WinEnv({"COS_SECRET_ID": "pre-set"})):
         smoke._load_missing_cos_env("cos_secret_id=overwrite-me\n")
-        posix_keep = (os.environ.get("COS_SECRET_ID"), os.environ.get("cos_secret_id"))
+        win_keep = os.environ.get("COS_SECRET_ID")
 
-        # Windows 大小写不敏感口径：两边均有 COS 门（同 True），且已有变量不被小写键覆写、export 仍被拒
-        from unittest import mock
-
-        with mock.patch.object(os, "environ", _WinEnv()):
-            relay_main._load_dotenv(env_lower)
-            win_svc_cos = _selfupdate._cos() is not None
-            win_svc_export = "COS_EXTRA" in os.environ
-
-        with mock.patch.object(os, "environ", _WinEnv()):
-            smoke._load_missing_cos_env(lower_text)
-            win_smk_cos = _selfupdate._cos() is not None
-            win_smk_export = "COS_EXTRA" in os.environ
-
-        with mock.patch.object(os, "environ", _WinEnv({"COS_SECRET_ID": "pre-set"})):
-            smoke._load_missing_cos_env("cos_secret_id=overwrite-me\n")
-            win_keep = os.environ.get("COS_SECRET_ID")
-
-        check("B5/B8: 小写 cos_* 在 Windows/POSIX 口径下与 __main__._load_dotenv 100% 一致，不覆写已有键且仍拒 export",
-              (posix_svc_cos, posix_smk_cos, posix_keep, posix_keep == svc_posix_keep,
-               win_svc_cos, win_smk_cos, win_svc_export, win_smk_export, win_keep),
-              (False, False, ("pre-set", "overwrite-me"), True,
-               True, True, False, False, "pre-set"))
-    finally:
-        _clear_cos_env()
-        for k, v in saved_env.items():
-            os.environ[k] = v
+    check("B5/B8: 小写 cos_* 在 Windows/POSIX 口径下与 __main__._load_dotenv 100% 一致，不覆写已有键且仍拒 export",
+          (posix_svc_cos, posix_smk_cos, posix_keep, posix_keep == svc_posix_keep,
+           win_svc_cos, win_smk_cos, win_svc_export, win_smk_export, win_keep),
+          (False, False, ("pre-set", "overwrite-me"), True,
+           True, True, False, False, "pre-set"))
 
     print("[6.2 scripts/windows/run-probe.py 优先读 SQLite data/history.db（UTC+4 对齐），缺表/无库回退 JSON]")
     probe = _load_script("run_probe_db_test", ROOT / "scripts" / "windows" / "run-probe.py")
@@ -1324,13 +1147,9 @@ def _part_smoke_ast_and_runprobe_db():
     def _run_probe(day: str) -> dict[str, tuple[str, str, str, str]]:
         probe.HISTORY = str(hist)
         buf = io.StringIO()
-        saved_argv = list(sys.argv)
         sys.argv = ["run-probe.py", day]
-        try:
-            with contextlib.redirect_stdout(buf):
-                probe.main()
-        finally:
-            sys.argv = saved_argv
+        with contextlib.redirect_stdout(buf):
+            probe.main()
         out = {}
         for ln in buf.getvalue().splitlines():
             tag, stem, kind, ok, res = ln.split("|", 4)

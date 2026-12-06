@@ -2919,12 +2919,7 @@ def _part_needtable_publish():
     FIX15 = fx_dir(HERE, "fixtures") / "skland-endfield-1015"
     D1 = datetime(2026, 10, 14, 9, 0, tzinfo=SERVER_TZ)
     D2, D3, D4, D5, D6, D7, D8, D9 = (datetime(2026, 10, d, 9, 0, tzinfo=SERVER_TZ) for d in range(15, 23))
-    class Records(logging.Handler):
-        def __init__(self):
-            super().__init__(level=logging.DEBUG)
-            self.rows = []
-        def emit(self, record):
-            self.rows.append((record.levelname, record.getMessage()))
+    from _fakes import Rows as Records
     rec = Records()
     needtable.log.addHandler(rec)
     needtable.log.setLevel(logging.DEBUG)

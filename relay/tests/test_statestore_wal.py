@@ -9,7 +9,9 @@ import json
 import logging
 import os
 import shutil
+import signal
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -19,9 +21,8 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _parts import check, fails, fx_dir, require, run_parts, tmpdir
+from _parts import check, require, run_parts, tmpdir
 
-_SHARED = (check, fails, fx_dir, require, tmpdir)
 _RELAY = Path(__file__).resolve().parents[1]
 _REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_RELAY))
@@ -33,7 +34,6 @@ def _load_script(name: str, rel_path: str):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
-
 
 
 def _mas_config(mas: Path, queues, scripts) -> None:
@@ -54,6 +54,98 @@ def _mas_config(mas: Path, queues, scripts) -> None:
     }) for uid, name, path in scripts])
     (mas / "config" / "queues.yaml").write_text(json.dumps(qdoc, ensure_ascii=False), encoding="utf-8")
     (mas / "config" / "scripts.yaml").write_text(json.dumps(sdoc, ensure_ascii=False), encoding="utf-8")
+
+
+def _shift_env(prefix: str, queues, **cfg_kw):
+    """A temp AUTO-MAS whose queues all run s1 (MAA at D:\\MAA) and an empty state dir: (state dir, State, Config)."""
+    from ark_relay.core.config import Config
+    from ark_relay.core.ledger import State
+    base = tmpdir(prefix)
+    mas = base / "AUTO-MAS"
+    (mas / "config").mkdir(parents=True)
+    sd = base / "state"
+    sd.mkdir()
+    _mas_config(mas, queues, (("s1", "MAA", r"D:\MAA"),))
+    return sd, State(sd), Config(history_dir=base / "hist", state_dir=sd, automas_dir=mas, **cfg_kw)
+
+
+def _ledger_ok(st, start: datetime, end: datetime) -> None:
+    """The day's ledger holds one finished, OK MAA run of user ark."""
+    day = f"{start:%Y-%m-%d}"
+    st.ledger_path(day).write_text(json.dumps({
+        "script": "MAA", "user": "ark", "run_id": f"{day}/ark/MAA-{start:%H-%M}-00",
+        "started": start.isoformat(), "finished": end.isoformat(), "ok": True,
+    }) + "\n", encoding="utf-8")
+
+
+def _engine(st, cfg, boot_at: datetime, notifier, *, pending_restored: bool = True):
+    """A real Engine booted at `boot_at` with nothing running, its power-offs counted: (engine, power-offs)."""
+    from ark_relay.core import engine as engine_mod
+    offs: list[int] = []
+    eng = engine_mod.Engine(cfg, source=types.SimpleNamespace(fetch=lambda _s: []), state=st, notifier=notifier)
+    eng._pending_restored = pending_restored
+    eng._handled_any = True
+    eng._started_at = boot_at
+    eng._boot_time = lambda _n=None: boot_at
+    eng._scripts_running = lambda: False
+    eng._power_off = lambda: (offs.append(1), True)[1]
+    eng._abort_power_off = lambda: 0
+    return eng, offs
+
+
+class _Cap(logging.Handler):
+    """What reaches the named loggers at `level` and up, as rows with name, level, msg and tb (has a traceback)."""
+
+    def __init__(self, *names: str, level: int = logging.ERROR):
+        super().__init__(level)
+        self.rows: list[types.SimpleNamespace] = []
+        for name in names:
+            logging.getLogger(name).addHandler(self)
+
+    def emit(self, record):
+        self.rows.append(types.SimpleNamespace(name=record.name, level=record.levelname,
+                                               msg=record.getMessage(), tb=record.exc_info is not None))
+
+    def has(self, name: str) -> bool:
+        return any(r.name == name for r in self.rows)
+
+
+def _no_upload():
+    """The evidence upload before a power-off, answered at once with no errors."""
+    return mock.patch("ark_relay.features.evidence.upload_daily_logs", lambda *a, **k: {"errors": []})
+
+
+def _raised(fn, exc=Exception) -> str:
+    """The name of the `exc` fn() raises; '' when it returns."""
+    try:
+        fn()
+    except exc as e:
+        return type(e).__name__
+    return ""
+
+
+def _all_at_once(fn, n: int, timeout: float | None = None) -> None:
+    """fn(0) .. fn(n - 1), each on its own thread; waits for them all."""
+    ts = [threading.Thread(target=fn, args=(i,)) for i in range(n)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(timeout)
+
+
+@contextlib.contextmanager
+def _read_only_dir(d: Path):
+    """Every file in `d` 444 and `d` itself 555 for the block, then 644 / 755 again."""
+    for p in d.iterdir():
+        p.chmod(0o444)
+    d.chmod(0o555)
+    try:
+        yield
+    finally:
+        d.chmod(0o755)
+        for p in d.iterdir():
+            p.chmod(0o644)
+
 
 def _part_wal_single_source():
     """① state.db 是唯一状态真源：WAL PRAGMA 实证 ＋ 12 线程高并发读写零丢失 ＋ 不再写/读/迁任何 state.json 与备份 ＋ 清死 .tmp。"""
@@ -76,20 +168,14 @@ def _part_wal_single_source():
                  "_save_mirror_baseline", "_load_readonly_json", "_sweep_legacy", "_flush", "_writable"):
         check(f"StateStore.{gone} 已删", hasattr(StateStore, gone), False)
 
-    conn = sqlite3.connect(str(d_new / statestore.DB_FILE))
-    try:
+    with contextlib.closing(sqlite3.connect(str(d_new / statestore.DB_FILE))) as conn:
         jmode = conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
         tables = sorted(r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'"))
-    finally:
-        conn.close()
     check("state.db 持久化 journal_mode 为 wal，新库只有 kv 一张表", (jmode, tables), ("wal", ["kv"]))
-    c2 = statestore._open_conn(d_new / statestore.DB_FILE, init=False)
-    try:
+    with contextlib.closing(statestore._open_conn(d_new / statestore.DB_FILE, init=False)) as c2:
         jm = c2.execute("PRAGMA journal_mode").fetchone()[0].lower()
         bt = c2.execute("PRAGMA busy_timeout").fetchone()[0]
         sy = c2.execute("PRAGMA synchronous").fetchone()[0]
-    finally:
-        c2.close()
     check("运行时 PRAGMA 锁定 journal_mode=wal / busy_timeout=5000 / synchronous=FULL(2)",
           (jm, bt, sy), ("wal", 5000, 2))
     statestore._LAST_GOOD.pop(str(d_new / statestore.DB_FILE), None)
@@ -121,11 +207,7 @@ def _part_wal_single_source():
         except Exception as exc:  # noqa: BLE001
             errors.append(f"T{tid}: {type(exc).__name__}: {exc}")
 
-    threads = [threading.Thread(target=worker, args=(tid,)) for tid in range(n_threads)]
-    for th in threads:
-        th.start()
-    for th in threads:
-        th.join(timeout=30)
+    _all_at_once(worker, n_threads, 30)
     check("12 线程并发零异常", errors, [])
     final_store = StateStore(d_conc)
     marks_got = final_store.get("marks", "alerted:2026-11-28") or []
@@ -196,12 +278,8 @@ def _part_wal_single_source():
     check("没有 state.db 时只读打开得到空的 6 段且不建库",
           ({sec: s_ro_empty.section(sec) for sec in statestore.SECTIONS}, sorted(d_ro_empty.iterdir())),
           ({sec: {} for sec in statestore.SECTIONS}, []))
-    ro_refused = False
-    try:
-        s_ro_empty.set("versions", "code", "999")
-    except PermissionError:
-        ro_refused = True
-    check("read_only=True 拒绝写操作", ro_refused, True)
+    check("read_only=True 拒绝写操作",
+          bool(_raised(lambda: s_ro_empty.set("versions", "code", "999"), PermissionError)), True)
     check("read_only=True 读出已有 state.db 的全部段",
           StateStore(d_conc, read_only=True).get("queues", "phone_seen"), seen_list)
 
@@ -216,220 +294,165 @@ def _part_fail_closed_corruption():
     import app_main
     import pkg_layout
 
-    err_logs: list[tuple[str, str]] = []
+    cap = _Cap("ark.statestore", "ark.modes", "ark.shutdown", "ark.engine")
 
-    class _ErrCap(logging.Handler):
-        def emit(self, record):
-            if record.levelno >= logging.ERROR:
-                err_logs.append((record.name, record.getMessage()))
+    print("[1. 损坏 state.db（乱码 / 0 字节截断 / 坏 JSON 行）：读写均抛 StateCorruptError，绝不覆写清盘]")
+    d1 = tmpdir("corrupt-db-garbage-")
+    s1 = StateStore(d1)
+    s1.set("modes", "debug_until", "2026-11-30 08:30")
+    garbage = b"NOT-A-SQLITE-FILE-\x00\xff\xfe-CORRUPTED"
+    (d1 / statestore.DB_FILE).write_bytes(garbage)
+    statestore._DB_INITIALIZED.discard(str(d1 / statestore.DB_FILE))
+    cap.rows.clear()
+    check("乱码 state.db 读写均 fail-closed 抛 StateCorruptError",
+          (_raised(lambda: StateStore(d1).get("modes", "debug_until"), StateCorruptError),
+           _raised(lambda: StateStore(d1).set("versions", "okww", "v9.9"), StateCorruptError)),
+          ("StateCorruptError", "StateCorruptError"))
+    check("乱码 state.db 字节原样留存（绝不覆写清盘）", (d1 / statestore.DB_FILE).read_bytes(), garbage)
+    check("乱码 state.db 已另存 .corrupt-* 备份", len(list(d1.glob("state.db.corrupt-*"))), 1)
+    check("明确记录了 ark.statestore ERROR 日志", cap.has("ark.statestore"), True)
 
-    cap = _ErrCap()
-    for lg_name in ("ark.statestore", "ark.modes", "ark.shutdown", "ark.engine"):
-        logging.getLogger(lg_name).addHandler(cap)
+    # 0 字节截断 state.db
+    d_zero = tmpdir("corrupt-db-zero-")
+    (d_zero / statestore.DB_FILE).write_bytes(b"")
+    check("0 字节截断 state.db 写操作 fail-closed 拒绝清盘",
+          (_raised(lambda: StateStore(d_zero).set("versions", "okww", "v1"), StateCorruptError),
+           (d_zero / statestore.DB_FILE).stat().st_size), ("StateCorruptError", 0))
 
+    # kv 表内单行 value JSON 损坏
+    d_badrow = tmpdir("corrupt-db-row-")
+    StateStore(d_badrow).set("versions", "code", "20261128")
+    conn = sqlite3.connect(str(d_badrow / statestore.DB_FILE))
+    conn.execute("UPDATE kv SET value = '{broken-json' WHERE section='versions' AND key='code'")
+    conn.commit()
+    conn.close()
+    check("kv 行 JSON 损坏同样 fail-closed 抛 StateCorruptError",
+          _raised(lambda: StateStore(d_badrow).get("versions", "code"), StateCorruptError), "StateCorruptError")
+
+    print("\n[2. modes.add_receipt / receipts 读失败绝不静默返 [] 覆写丢旧回执；set_tacet_shots 原子写]")
+    d_rcpt = tmpdir("corrupt-rcpt-")
+    rcpt_file = d_rcpt / modes._RECEIPTS
+    broken_rcpt = '[{"action":"old","ok":true'
+    rcpt_file.write_text(broken_rcpt, encoding="utf-8")
+    cap.rows.clear()
+    check("损坏 phone-receipts.json：receipts 与 add_receipt 均显式报错",
+          (bool(_raised(lambda: modes.receipts(d_rcpt), ValueError)),
+           bool(_raised(lambda: modes.add_receipt(d_rcpt, "new_act", True, "新回执"), ValueError))), (True, True))
+    check("损坏 phone-receipts.json 未被覆写清空", rcpt_file.read_text(encoding="utf-8"), broken_rcpt)
+    check("记录了 ark.modes ERROR 日志", cap.has("ark.modes"), True)
+
+    # tacet-shots.on 原子写验证
+    d_tacet = tmpdir("tacet-atomic-")
+    check("set_tacet_shots(True) 写入生效", (modes.set_tacet_shots(d_tacet, True).startswith("无音区"), modes.tacet_shots_on(d_tacet)),
+          (True, True))
+    modes.set_tacet_shots(d_tacet, False)
+    check("set_tacet_shots(False) 清除生效", modes.tacet_shots_on(d_tacet), False)
+
+    print("\n[3. shutdown._forfeited / relay_poweroff_recorded 读失败 fail-closed]")
+    now = datetime(2026, 11, 28, 22, 0, tzinfo=SERVER_TZ)
+    # shutdown._forfeited & relay_poweroff_recorded 读失败均打 ERROR 且 fail-closed
+    cap.rows.clear()
+    broken_eng = types.SimpleNamespace(
+        state=types.SimpleNamespace(store=types.SimpleNamespace(get=lambda *a, **k: (_ for _ in ()).throw(StateCorruptError("boom")))),
+    )
+    forfeit_why = shutdown._forfeited(broken_eng, [{"name": "晚班", "due": now}])
+    check("_forfeited 读失败 fail-closed 返回非空阻断原因（禁止误关机）", bool(forfeit_why), True)
+    check("relay_poweroff_recorded 在损坏 state.db 上返回 False 且记录 ERROR",
+          (shutdown.relay_poweroff_recorded(d1, now), cap.has("ark.shutdown")),
+          (False, True))
+    check("modes.debug_active 在损坏 state.db 上 fail-closed 返回 True", modes.debug_active(d1, now), True)
+    check("modes.alarm_hold_info 在损坏 state.db 上 fail-closed 返回 corrupt 锁",
+          bool((modes.alarm_hold_info(d1, now) or {}).get("corrupt")), True)
+
+    print("\n[4. pkg_layout._write_whole 并发不撞 .tmp 名 ＋ app_main / __main__ 原子写]")
+    d_pkg = tmpdir("pkg-atomic-")
+    target = d_pkg / "current.txt"
+    pkg_errs: list[str] = []
+
+    def pkg_worker(idx: int) -> None:
+        try:
+            for j in range(30):
+                pkg_layout._write_whole(target, f"20261128-{idx}-{j}\n")
+        except Exception as exc:  # noqa: BLE001
+            pkg_errs.append(f"{type(exc).__name__}: {exc}")
+
+    _all_at_once(pkg_worker, 6, 15)
+    check("pkg_layout._write_whole 6 线程并发无 .tmp 撞名报错", pkg_errs, [])
+    check("pkg_layout._write_whole 写完无残留 .tmp 文件", list(d_pkg.glob("*.tmp")), [])
+
+    d_app = tmpdir("app-atomic-")
+    with mock.patch.object(app_main, "DATA", d_app):
+        app_main._mark_session_ending()
+        app_main._record_crash("RuntimeError: test-crash", data=d_app)
+    check("session-ending.txt 原子落盘且含完整年份时间戳",
+          (d_app / app_main.SESSION_ENDING).read_text(encoding="utf-8").startswith("20"), True)
+    check("start-error.txt 原子落盘且含崩溃信息",
+          "RuntimeError: test-crash" in (d_app / app_main.START_ERROR).read_text(encoding="utf-8"), True)
+
+    # 4b. preupdate.should_run 遇损坏 state.db：记录 ERROR、保留 .corrupt-* 且不覆写清盘，同时返回 True 不静默禁用预更新
+    from ark_relay.features import preupdate
+    d_pu = tmpdir("corrupt-preupdate-")
+    t_pu = datetime(2026, 11, 29, 8, 45, tzinfo=SERVER_TZ)
+    preupdate.mark_run(d_pu, t_pu, clean=True)
+    bad_pu = b"corrupt-preupdate-db-bytes"
+    (d_pu / statestore.DB_FILE).write_bytes(bad_pu)
+    statestore._DB_INITIALIZED.discard(str(d_pu / statestore.DB_FILE))
+    cap.rows.clear()
+    preupdate.log.addHandler(cap)
+    run_on_corrupt = preupdate.should_run(d_pu, t_pu)
+    preupdate.mark_run(d_pu, t_pu, clean=True)
+    check("preupdate.should_run 遇损坏 state.db 返回 True 且 statestore/preupdate 均打 ERROR",
+          (run_on_corrupt, cap.has("ark.statestore"), cap.has(preupdate.log.name)), (True, True, True))
+    check("preupdate 遇损坏 state.db 留存 .corrupt-* 且原损坏文件未被 mark_run 覆写清盘",
+          (bool(list(d_pu.glob("state.db.corrupt-*"))), (d_pu / statestore.DB_FILE).read_bytes()),
+          (True, bad_pu))
+
+    d_lock = tmpdir("singleton-atomic-")
+    cfg_lock = Config(state_dir=d_lock)
+    got_lock = cli_main._acquire_singleton(cfg_lock)
     try:
-        print("[1. 损坏 state.db（乱码 / 0 字节截断 / 坏 JSON 行）：读写均抛 StateCorruptError，绝不覆写清盘]")
-        d1 = tmpdir("corrupt-db-garbage-")
-        s1 = StateStore(d1)
-        s1.set("modes", "debug_until", "2026-11-30 08:30")
-        garbage = b"NOT-A-SQLITE-FILE-\x00\xff\xfe-CORRUPTED"
-        (d1 / statestore.DB_FILE).write_bytes(garbage)
-        statestore._DB_INITIALIZED.discard(str(d1 / statestore.DB_FILE))
-        err_logs.clear()
-
-        read_err = write_err = ""
-        try:
-            StateStore(d1).get("modes", "debug_until")
-        except StateCorruptError as exc:
-            read_err = type(exc).__name__
-        try:
-            StateStore(d1).set("versions", "okww", "v9.9")
-        except StateCorruptError as exc:
-            write_err = type(exc).__name__
-        check("乱码 state.db 读写均 fail-closed 抛 StateCorruptError", (read_err, write_err),
-              ("StateCorruptError", "StateCorruptError"))
-        check("乱码 state.db 字节原样留存（绝不覆写清盘）", (d1 / statestore.DB_FILE).read_bytes(), garbage)
-        check("乱码 state.db 已另存 .corrupt-* 备份", len(list(d1.glob("state.db.corrupt-*"))), 1)
-        check("明确记录了 ark.statestore ERROR 日志", any(n == "ark.statestore" for n, _ in err_logs), True)
-
-        # 0 字节截断 state.db
-        d_zero = tmpdir("corrupt-db-zero-")
-        (d_zero / statestore.DB_FILE).write_bytes(b"")
-        zero_err = ""
-        try:
-            StateStore(d_zero).set("versions", "okww", "v1")
-        except StateCorruptError as exc:
-            zero_err = type(exc).__name__
-        check("0 字节截断 state.db 写操作 fail-closed 拒绝清盘",
-              (zero_err, (d_zero / statestore.DB_FILE).stat().st_size), ("StateCorruptError", 0))
-
-        # kv 表内单行 value JSON 损坏
-        d_badrow = tmpdir("corrupt-db-row-")
-        StateStore(d_badrow).set("versions", "code", "20261128")
-        conn = sqlite3.connect(str(d_badrow / statestore.DB_FILE))
-        conn.execute("UPDATE kv SET value = '{broken-json' WHERE section='versions' AND key='code'")
-        conn.commit()
-        conn.close()
-        row_err = ""
-        try:
-            StateStore(d_badrow).get("versions", "code")
-        except StateCorruptError as exc:
-            row_err = type(exc).__name__
-        check("kv 行 JSON 损坏同样 fail-closed 抛 StateCorruptError", row_err, "StateCorruptError")
-
-        print("\n[2. modes.add_receipt / receipts 读失败绝不静默返 [] 覆写丢旧回执；set_tacet_shots 原子写]")
-        d_rcpt = tmpdir("corrupt-rcpt-")
-        rcpt_file = d_rcpt / modes._RECEIPTS
-        broken_rcpt = '[{"action":"old","ok":true'
-        rcpt_file.write_text(broken_rcpt, encoding="utf-8")
-        err_logs.clear()
-        r_raised = a_raised = False
-        try:
-            modes.receipts(d_rcpt)
-        except ValueError:
-            r_raised = True
-        try:
-            modes.add_receipt(d_rcpt, "new_act", True, "新回执")
-        except ValueError:
-            a_raised = True
-        check("损坏 phone-receipts.json：receipts 与 add_receipt 均显式报错", (r_raised, a_raised), (True, True))
-        check("损坏 phone-receipts.json 未被覆写清空", rcpt_file.read_text(encoding="utf-8"), broken_rcpt)
-        check("记录了 ark.modes ERROR 日志", any(n == "ark.modes" for n, _ in err_logs), True)
-
-        # tacet-shots.on 原子写验证
-        d_tacet = tmpdir("tacet-atomic-")
-        check("set_tacet_shots(True) 写入生效", (modes.set_tacet_shots(d_tacet, True).startswith("无音区"), modes.tacet_shots_on(d_tacet)),
-              (True, True))
-        modes.set_tacet_shots(d_tacet, False)
-        check("set_tacet_shots(False) 清除生效", modes.tacet_shots_on(d_tacet), False)
-
-        print("\n[3. shutdown._forfeited / relay_poweroff_recorded 读失败 fail-closed]")
-        now = datetime(2026, 11, 28, 22, 0, tzinfo=SERVER_TZ)
-        # shutdown._forfeited & relay_poweroff_recorded 读失败均打 ERROR 且 fail-closed
-        err_logs.clear()
-        broken_eng = types.SimpleNamespace(
-            state=types.SimpleNamespace(store=types.SimpleNamespace(get=lambda *a, **k: (_ for _ in ()).throw(StateCorruptError("boom")))),
-        )
-        forfeit_why = shutdown._forfeited(broken_eng, [{"name": "晚班", "due": now}])
-        check("_forfeited 读失败 fail-closed 返回非空阻断原因（禁止误关机）", bool(forfeit_why), True)
-        check("relay_poweroff_recorded 在损坏 state.db 上返回 False 且记录 ERROR",
-              (shutdown.relay_poweroff_recorded(d1, now), any(n == "ark.shutdown" for n, _ in err_logs)),
-              (False, True))
-        check("modes.debug_active 在损坏 state.db 上 fail-closed 返回 True", modes.debug_active(d1, now), True)
-        check("modes.alarm_hold_info 在损坏 state.db 上 fail-closed 返回 corrupt 锁",
-              bool((modes.alarm_hold_info(d1, now) or {}).get("corrupt")), True)
-
-        print("\n[4. pkg_layout._write_whole 并发不撞 .tmp 名 ＋ app_main / __main__ 原子写]")
-        d_pkg = tmpdir("pkg-atomic-")
-        target = d_pkg / "current.txt"
-        pkg_errs: list[str] = []
-
-        def pkg_worker(idx: int) -> None:
-            try:
-                for j in range(30):
-                    pkg_layout._write_whole(target, f"20261128-{idx}-{j}\n")
-            except Exception as exc:  # noqa: BLE001
-                pkg_errs.append(f"{type(exc).__name__}: {exc}")
-
-        pths = [threading.Thread(target=pkg_worker, args=(i,)) for i in range(6)]
-        for th in pths:
-            th.start()
-        for th in pths:
-            th.join(timeout=15)
-        check("pkg_layout._write_whole 6 线程并发无 .tmp 撞名报错", pkg_errs, [])
-        check("pkg_layout._write_whole 写完无残留 .tmp 文件", list(d_pkg.glob("*.tmp")), [])
-
-        d_app = tmpdir("app-atomic-")
-        orig_data = app_main.DATA
-        try:
-            app_main.DATA = d_app
-            app_main._mark_session_ending()
-            app_main._record_crash("RuntimeError: test-crash", data=d_app)
-        finally:
-            app_main.DATA = orig_data
-        check("session-ending.txt 原子落盘且含完整年份时间戳",
-              (d_app / app_main.SESSION_ENDING).read_text(encoding="utf-8").startswith("20"), True)
-        check("start-error.txt 原子落盘且含崩溃信息",
-              "RuntimeError: test-crash" in (d_app / app_main.START_ERROR).read_text(encoding="utf-8"), True)
-
-        # 4b. preupdate.should_run 遇损坏 state.db：记录 ERROR、保留 .corrupt-* 且不覆写清盘，同时返回 True 不静默禁用预更新
-        from ark_relay.features import preupdate
-        d_pu = tmpdir("corrupt-preupdate-")
-        t_pu = datetime(2026, 11, 29, 8, 45, tzinfo=SERVER_TZ)
-        preupdate.mark_run(d_pu, t_pu, clean=True)
-        bad_pu = b"corrupt-preupdate-db-bytes"
-        (d_pu / statestore.DB_FILE).write_bytes(bad_pu)
-        statestore._DB_INITIALIZED.discard(str(d_pu / statestore.DB_FILE))
-        err_logs.clear()
-        preupdate.log.addHandler(cap)
-        try:
-            run_on_corrupt = preupdate.should_run(d_pu, t_pu)
-            preupdate.mark_run(d_pu, t_pu, clean=True)
-        finally:
-            preupdate.log.removeHandler(cap)
-        check("preupdate.should_run 遇损坏 state.db 返回 True 且 statestore/preupdate 均打 ERROR",
-              (run_on_corrupt,
-               any(n == "ark.statestore" for n, _ in err_logs),
-               any(n == preupdate.log.name for n, _ in err_logs)),
-              (True, True, True))
-        check("preupdate 遇损坏 state.db 留存 .corrupt-* 且原损坏文件未被 mark_run 覆写清盘",
-              (bool(list(d_pu.glob("state.db.corrupt-*"))), (d_pu / statestore.DB_FILE).read_bytes()),
-              (True, bad_pu))
-
-        d_lock = tmpdir("singleton-atomic-")
-        cfg_lock = Config(state_dir=d_lock)
-        got_lock = cli_main._acquire_singleton(cfg_lock)
-        try:
-            check("_acquire_singleton 原子独占建锁并写入当前 PID",
-                  (got_lock is not None, (d_lock / "relay.lock").read_text(encoding="utf-8").strip()),
-                  (True, str(os.getpid())))
-            check("_acquire_singleton 检测到活 PID 拒绝双开", cli_main._acquire_singleton(cfg_lock), None)
-        finally:
-            if hasattr(got_lock, "close"):
-                got_lock.close()
-        # 并发启动竞态验证：8 线程同时抢同一空目录锁，只允许恰好 1 个成功（彻底消除 TOCTOU）
-        d_race = tmpdir("singleton-race-")
-        cfg_race = Config(state_dir=d_race)
-        barrier = threading.Barrier(8)
-        race_results: list[object | None] = [None] * 8
-
-        def _race_worker(idx: int) -> None:
-            barrier.wait()
-            race_results[idx] = cli_main._acquire_singleton(cfg_race)
-
-        ts_race = [threading.Thread(target=_race_worker, args=(i,)) for i in range(8)]
-        for th in ts_race:
-            th.start()
-        for th in ts_race:
-            th.join()
-        winners = [r for r in race_results if r is not None]
-        for w in winners:
-            if hasattr(w, "close"):
-                w.close()
-        check("_acquire_singleton 8 线程并发抢锁仅 1 个胜出（零 TOCTOU）", len(winners), 1)
-        # 陈旧死 PID 锁无需 unlink，OS 内核锁直接原子接管并覆盖为当前 PID
-        d_stale = tmpdir("singleton-stale-")
-        stale_lock = d_stale / "relay.lock"
-        stale_lock.write_text("99999999\n", encoding="utf-8")
-        stale_ino = stale_lock.stat().st_ino
-        got_stale = cli_main._acquire_singleton(Config(state_dir=d_stale))
-        try:
-            check("_acquire_singleton 内核锁接管陈旧死 PID 锁且不 unlink（inode 不变）",
-                  (got_stale is not None, stale_lock.read_text(encoding="utf-8").strip(), stale_lock.stat().st_ino == stale_ino),
-                  (True, str(os.getpid()), True))
-        finally:
-            if hasattr(got_stale, "release"):
-                got_stale.release()
+        check("_acquire_singleton 原子独占建锁并写入当前 PID",
+              (got_lock is not None, (d_lock / "relay.lock").read_text(encoding="utf-8").strip()),
+              (True, str(os.getpid())))
+        check("_acquire_singleton 检测到活 PID 拒绝双开", cli_main._acquire_singleton(cfg_lock), None)
     finally:
-        for lg_name in ("ark.statestore", "ark.modes", "ark.shutdown", "ark.engine"):
-            logging.getLogger(lg_name).removeHandler(cap)
+        if hasattr(got_lock, "close"):
+            got_lock.close()
+    # 并发启动竞态验证：8 线程同时抢同一空目录锁，只允许恰好 1 个成功（彻底消除 TOCTOU）
+    d_race = tmpdir("singleton-race-")
+    cfg_race = Config(state_dir=d_race)
+    barrier = threading.Barrier(8)
+    race_results: list[object | None] = [None] * 8
+
+    def _race_worker(idx: int) -> None:
+        barrier.wait()
+        race_results[idx] = cli_main._acquire_singleton(cfg_race)
+
+    _all_at_once(_race_worker, 8)
+    winners = [r for r in race_results if r is not None]
+    for w in winners:
+        if hasattr(w, "close"):
+            w.close()
+    check("_acquire_singleton 8 线程并发抢锁仅 1 个胜出（零 TOCTOU）", len(winners), 1)
+    # 陈旧死 PID 锁无需 unlink，OS 内核锁直接原子接管并覆盖为当前 PID
+    d_stale = tmpdir("singleton-stale-")
+    stale_lock = d_stale / "relay.lock"
+    stale_lock.write_text("99999999\n", encoding="utf-8")
+    stale_ino = stale_lock.stat().st_ino
+    got_stale = cli_main._acquire_singleton(Config(state_dir=d_stale))
+    try:
+        check("_acquire_singleton 内核锁接管陈旧死 PID 锁且不 unlink（inode 不变）",
+              (got_stale is not None, stale_lock.read_text(encoding="utf-8").strip(), stale_lock.stat().st_ino == stale_ino),
+              (True, str(os.getpid()), True))
+    finally:
+        if hasattr(got_stale, "release"):
+            got_stale.release()
 
 
 def _part_shutdown_fsm_16_priority_truth_table():
     """③ ShutdownFSM 全 16 级优先级真值撞击 ＋ 硬锁 GO_CUT 压过 debug/alarm_hold ＋ D-1010 ＋ 1075 永不再关。"""
     from statemachine import StateMachine
-    from ark_relay.core.config import SERVER_TZ, Config
-    from ark_relay.core.ledger import State
+    from ark_relay.core.config import SERVER_TZ
     from ark_relay.features import activity, echofarm, hardlock, makeup, modes, shutdown
 
     check("ShutdownFSM 基于 python-statemachine.StateMachine 实现", issubclass(shutdown.ShutdownFSM, StateMachine), True)
@@ -439,24 +462,12 @@ def _part_shutdown_fsm_16_priority_truth_table():
     def at(hh: int, mm: int, ss: int = 0) -> datetime:
         return day.replace(hour=hh, minute=mm, second=ss)
 
-    def build_env(*, evening_done: bool = True, boot_at: datetime | None = None):
-        base = tmpdir("fsm-16-")
-        mas = base / "AUTO-MAS"
-        (mas / "config").mkdir(parents=True)
-        sd = base / "state"
-        sd.mkdir()
-        _mas_config(mas, [("q_am", "早班", "09:00", "s1", {"AfterAccomplish": "NoAction"}),
-                          ("q_pm", "晚班", "21:30", "s1", {"AfterAccomplish": "NoAction"})],
-                    (("s1", "MAA", r"D:\MAA"),))
-        st = State(sd)
-        if evening_done:
-            lp = st.ledger_path("2026-11-28")
-            lp.write_text(json.dumps({
-                "script": "MAA", "user": "ark", "run_id": "2026-11-28/ark/MAA-21-31-00",
-                "started": at(21, 31).isoformat(), "finished": at(22, 5).isoformat(), "ok": True,
-            }) + "\n", encoding="utf-8")
-        cfg = Config(history_dir=base / "hist", state_dir=sd, automas_dir=mas,
-                     shutdown_after_run=True, shutdown_min_uptime=600)
+    def build_env(*, boot_at: datetime | None = None):
+        """The evening shift ran OK 21:31-22:05 and its report went out; booted at 21:20 unless `boot_at`."""
+        sd, st, cfg = _shift_env("fsm-16-", [("q_am", "早班", "09:00", "s1", {"AfterAccomplish": "NoAction"}),
+                                             ("q_pm", "晚班", "21:30", "s1", {"AfterAccomplish": "NoAction"})],
+                                 shutdown_after_run=True, shutdown_min_uptime=600)
+        _ledger_ok(st, at(21, 31), at(22, 5))
         b_at = boot_at if boot_at is not None else at(21, 20)
         eng = types.SimpleNamespace(
             cfg=cfg,
@@ -570,7 +581,7 @@ def _part_shutdown_fsm_16_priority_truth_table():
 
     print("\n[3. 正常支路 1..16 严格优先级逐级剥离撞击（每一级同时叠加全部低优先级门禁）]")
     # 构造一棵所有 16 个门禁同时拉响的场景，逐级释放第 1 -> 16 级，验证命中码严格符合 BLOCKER-05 顺序！
-    eng16, sd16 = build_env()
+    eng16, _ = build_env()
     t16 = at(22, 15)
     key16 = shutdown._shutdown_key(eng16, t16)
 
@@ -597,6 +608,12 @@ def _part_shutdown_fsm_16_priority_truth_table():
         "shift_unfixed": ["明日方舟（基建）"],
     }
 
+    def gate(label: str, code: str, why: str = "") -> None:
+        """The verdict at t16 hits `code` (and its reason says `why`); the caller then lifts that gate."""
+        v = shutdown.decide(eng16, t16)
+        check(label, (v.code, why in v.reason) if why else v.code, (code, True) if why else code)
+
+    store16 = eng16.state.store
     with mock.patch.object(shutdown, "_not_shift", lambda *_a, **_k: gates["not_shift"]), \
             mock.patch.object(shutdown, "_boot_imminent", lambda *_a, **_k: gates["boot_imminent"]), \
             mock.patch.object(makeup, "in_flight", lambda *_a, **_k: gates["makeup_in_flight"]), \
@@ -604,69 +621,46 @@ def _part_shutdown_fsm_16_priority_truth_table():
             mock.patch.object(makeup, "waiting", lambda *_a, **_k: gates["makeup_waiting"]), \
             mock.patch.object(activity, "holding", lambda *_a, **_k: gates["activity_holding"]), \
             mock.patch.object(shutdown, "_shift_unfixed", lambda *_a, **_k: gates["shift_unfixed"]):
-        # 1. _not_shift 先于 _boot_imminent / uptime / _scripts_running 等全部门禁
-        check("Gate 01: _not_shift 压过全部 2..16（含 _scripts_running）", shutdown.decide(eng16, t16).code, "not-shift")
+        gate("Gate 01: _not_shift 压过全部 2..16（含 _scripts_running）", "not-shift")
         gates["not_shift"] = None
-        # 2. _boot_imminent
-        check("Gate 02: _boot_imminent 压过 3..16", shutdown.decide(eng16, t16).code, "boot-imminent")
+        gate("Gate 02: _boot_imminent 压过 3..16", "boot-imminent")
         gates["boot_imminent"] = ""
-        # 3. uptime
-        check("Gate 03: uptime 压过 4..16", shutdown.decide(eng16, t16).code, "uptime")
+        gate("Gate 03: uptime 压过 4..16", "uptime")
         eng16._started_at = at(21, 20)
-        # 4. makeup.in_flight
-        v4 = shutdown.decide(eng16, t16)
-        check("Gate 04: makeup.in_flight 压过 5._scripts_running..16", (v4.code, "正在补跑" in v4.reason), ("makeup", True))
+        gate("Gate 04: makeup.in_flight 压过 5._scripts_running..16", "makeup", "正在补跑")
         gates["makeup_in_flight"] = []
-        # 5. _scripts_running
-        check("Gate 05: _scripts_running 压过 6..16", shutdown.decide(eng16, t16).code, "running")
+        gate("Gate 05: _scripts_running 压过 6..16", "running")
         eng16._scripts_running = lambda: False
-        # 6. echofarm.current
-        check("Gate 06: echofarm.current 压过 7..16", shutdown.decide(eng16, t16).code, "farming")
+        gate("Gate 06: echofarm.current 压过 7..16", "farming")
         gates["echofarm"] = None
-        # 7. pending / _unsent_skips
-        check("Gate 07: pending/_unsent_skips 压过 8..16", shutdown.decide(eng16, t16).code, "pending")
+        gate("Gate 07: pending/_unsent_skips 压过 8..16", "pending")
         eng16._unsent_skips = []
-        # 8. updating
-        check("Gate 08: updating 压过 9..16", shutdown.decide(eng16, t16).code, "updating")
+        gate("Gate 08: updating 压过 9..16", "updating")
         eng16._deferred_update_busy = lambda: False
-        # 9. makeup.waiting
-        v9 = shutdown.decide(eng16, t16)
-        check("Gate 09: makeup.waiting 压过 10..16", (v9.code, "补跑还没完" in v9.reason), ("makeup", True))
+        gate("Gate 09: makeup.waiting 压过 10..16", "makeup", "补跑还没完")
         gates["makeup_waiting"] = []
-        # 10. activity.holding
-        v10 = shutdown.decide(eng16, t16)
-        check("Gate 10: activity.holding 压过 11..16", (v10.code, "补活跃等待中" in v10.reason), ("makeup", True))
+        gate("Gate 10: activity.holding 压过 11..16", "makeup", "补活跃等待中")
         gates["activity_holding"] = ""
-        # 11. _shift_unfixed
-        check("Gate 11: _shift_unfixed 压过 12..16", shutdown.decide(eng16, t16).code, "shift-failed")
+        gate("Gate 11: _shift_unfixed 压过 12..16", "shift-failed")
         gates["shift_unfixed"] = []
-        # 12. report_sent
-        check("Gate 12: report_sent 压过 13..16", shutdown.decide(eng16, t16).code, "report")
+        gate("Gate 12: report_sent 压过 13..16", "report")
         eng16.state.mark_report_sent("2026-11-28")
-        # 13. debug_active
-        check("Gate 13: debug_active 压过 14..16", shutdown.decide(eng16, t16).code, "debug")
-        eng16.state.store.pop("modes", "debug_until")
-        # 14. skip_next_shutdown (raw_skip == key) 必须排在 15.alarm_hold_info 之前！
-        eng16.state.store.set("modes", "shutdown_skipped", key16)
-        v14 = shutdown.decide(eng16, t16)
-        check("Gate 14: 人工 skip (raw_skip == key) 压过 15.alarm_hold_info", (v14.code, "下次跑完不关机" in v14.reason), ("skipped", True))
-        # 恢复为 |alarm 标签，进入 15.alarm_hold_info
-        eng16.state.store.set("modes", "shutdown_skipped", key16 + modes.ALARM_SKIP_TAG)
-        # 15. alarm_hold_info 压过 16.|alarm
-        check("Gate 15: alarm_hold_info 压过 16.|alarm", shutdown.decide(eng16, t16).code, "alarm-hold")
-        eng16.state.store.pop("modes", "alarm_hold")
-        # 16. raw_skip == key + "|alarm"
-        v16 = shutdown.decide(eng16, t16)
-        check("Gate 16: |alarm 跳过标记拦住 go", (v16.code, "故障留机锁到期" in v16.reason), ("skipped", True))
-        eng16.state.store.pop("modes", "shutdown_skipped")
-        # 全部 16 关清零 -> go!
-        check("All 16 clear -> go", shutdown.decide(eng16, t16).code, "go")
+        gate("Gate 13: debug_active 压过 14..16", "debug")
+        store16.pop("modes", "debug_until")
+        # 14. skip_next_shutdown (raw_skip == key) 必须排在 15.alarm_hold_info 之前；之后恢复为 |alarm 标签
+        store16.set("modes", "shutdown_skipped", key16)
+        gate("Gate 14: 人工 skip (raw_skip == key) 压过 15.alarm_hold_info", "skipped", "下次跑完不关机")
+        store16.set("modes", "shutdown_skipped", key16 + modes.ALARM_SKIP_TAG)
+        gate("Gate 15: alarm_hold_info 压过 16.|alarm", "alarm-hold")
+        store16.pop("modes", "alarm_hold")
+        gate("Gate 16: |alarm 跳过标记拦住 go", "skipped", "故障留机锁到期")
+        store16.pop("modes", "shutdown_skipped")
+        gate("All 16 clear -> go", "go")
 
         # 回归验证：ShutdownFSM.n13_debug_active 统一传入 self.now，彻底脱离真实墙钟
-        eng16.state.store.set("modes", "debug_until", "2026-11-28 22:30")
+        store16.set("modes", "debug_until", "2026-11-28 22:30")
         check("n13_debug_active(now)：22:25 在截止前判 debug", shutdown.decide(eng16, at(22, 25)).code, "debug")
         check("n13_debug_active(now)：22:35 过截止点判 go（不受墙钟干扰）", shutdown.decide(eng16, at(22, 35)).code, "go")
-        eng16.state.store.pop("modes", "debug_until")
 
 
 def _part_runwatch_liveness_and_hardcap():
@@ -700,60 +694,48 @@ def _part_runwatch_liveness_and_hardcap():
     def at(hh: int, mm: int) -> datetime:
         return datetime(2026, 11, 28, hh, mm, tzinfo=SERVER_TZ)
 
+    def snap(task_id: str, log: str, *scripts: tuple[str, str]) -> dict:
+        """AUTO-MAS's snapshot of one q_am task running: its last log line and each script's (name, status)."""
+        uids = [f"s{i}" for i in range(len(scripts))]
+        return {"tasks": [{
+            "taskId": task_id, "mode": "AutoProxy", "queueId": "q_am", "log": log,
+            "task": {"scripts": {"order": [{"uid": u} for u in uids],
+                                 "data": {u: {"info": {"name": n, "status": s}} for u, (n, s) in zip(uids, scripts)}}},
+        }]}
+
+    def overrun(planned: int, when: datetime, snapshot: dict) -> list:
+        """What a fresh engine pushes for `snapshot` at `when`, the plan being `planned` minutes."""
+        e, sent = mk_eng()
+        with mock.patch.object(runwatch, "planned_minutes", lambda *a: (planned, 7)):
+            runwatch.check_overrun(e, when, snapshot)
+        return sent
+
     print("[1. 健康慢跑超过旧 7 天基线（60+30=90m），日志仍在推进且未达硬上限 -> 0 误报]")
-    e1, sent1 = mk_eng()
-    live_snap = {"tasks": [{
-        "taskId": "live-1", "mode": "AutoProxy", "queueId": "q_am",
-        "log": "2026-11-28 10:43:10 正在打周本第 2 轮...",
-        "task": {"scripts": {"order": [{"uid": "s0"}, {"uid": "s1"}], "data": {"s0": {"info": {"name": "MAA", "status": "完成"}}, "s1": {"info": {"name": "OK-WW", "status": "运行"}}}}},
-    }]}
-    with mock.patch.object(runwatch, "planned_minutes", lambda *a: (60, 7)):
-        runwatch.check_overrun(e1, at(10, 45), live_snap)
+    sent1 = overrun(60, at(10, 45), snap("live-1", "2026-11-28 10:43:10 正在打周本第 2 轮...",
+                                         ("MAA", "完成"), ("OK-WW", "运行")))
     check("健康慢跑（105m > 旧基线 90m，但日志 2 分钟前仍在推进且 < 150m 硬上限）：不误报", sent1, [])
 
     print("\n[2. 上周一异常长跑把旧基线拉高到 220m，今天脚本 09:20 卡死 25 分钟 -> 立刻报停滞不干等 13:10]")
-    e2, sent2 = mk_eng()
-    stalled_snap = {"tasks": [{
-        "taskId": "stall-1", "mode": "AutoProxy", "queueId": "q_am",
-        "log": "2026-11-28 09:20:00 卡在加载界面...",
-        "task": {"scripts": {"order": [{"uid": "s0"}, {"uid": "s1"}], "data": {"s0": {"info": {"name": "MAA", "status": "完成"}}, "s1": {"info": {"name": "OK-WW", "status": "运行"}}}}},
-    }]}
-    with mock.patch.object(runwatch, "planned_minutes", lambda *a: (220, 7)):
-        runwatch.check_overrun(e2, at(9, 45), stalled_snap)
+    sent2 = overrun(220, at(9, 45), snap("stall-1", "2026-11-28 09:20:00 卡在加载界面...",
+                                         ("MAA", "完成"), ("OK-WW", "运行")))
     check("被上周一 220m 污染基线时，09:45 停滞 25 分钟仍立刻告警", len(sent2), 1)
     check("告警正文说明停滞且过人话闸门（无术语「进程」）",
           ("活跃度停滞检测" in sent2[0][1], texts.plain(sent2[0][1])), (True, []))
 
     print("\n[3. 死循环刷屏日志超过单任务客观硬上限（OK-WW 150m）-> 即使日志每秒在更新仍强制告警]")
-    e3, sent3 = mk_eng()
-    loop_snap = {"tasks": [{
-        "taskId": "loop-1", "mode": "AutoProxy", "queueId": "q_am",
-        "log": "2026-11-28 11:34:55 重试点击按钮中...",
-        "task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "OK-WW", "status": "运行"}}}}},
-    }]}
-    with mock.patch.object(runwatch, "planned_minutes", lambda *a: (220, 7)):
-        runwatch.check_overrun(e3, at(11, 35), loop_snap)
+    sent3 = overrun(220, at(11, 35), snap("loop-1", "2026-11-28 11:34:55 重试点击按钮中...", ("OK-WW", "运行")))
     check("日志刷屏但超过 OK-WW 150m 客观硬上限 -> 强制告警", len(sent3), 1)
     check("告警正文写明客观硬上限且过人话闸门",
           ("客观硬上限触发" in sent3[0][1], texts.plain(sent3[0][1])), (True, []))
 
     print("\n[4. D-07 死循环刷屏短任务（计划 20m，deadline=50m）：超过活跃延展上限（+30m=80m）即告警，不干等到 90m 硬上限]")
     e4, sent4 = mk_eng()
-    spam_snap = {"tasks": [{
-        "taskId": "spam-1", "mode": "AutoProxy", "queueId": "q_am",
-        "log": "2026-11-28 10:24:55 正在重试点击...",
-        "task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "MAA", "status": "运行"}}}}},
-    }]}
     with mock.patch.object(runwatch, "planned_minutes", lambda *a: (20, 7)):
         # 10:10 = 70m（deadline 50m + 20m < +30m 延展上限）：健康慢跑仍不误报
-        runwatch.check_overrun(e4, at(10, 10), {"tasks": [{
-            "taskId": "spam-1", "mode": "AutoProxy", "queueId": "q_am",
-            "log": "2026-11-28 10:09:50 仍在正常打关...",
-            "task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "MAA", "status": "运行"}}}}},
-        }]})
+        runwatch.check_overrun(e4, at(10, 10), snap("spam-1", "2026-11-28 10:09:50 仍在正常打关...", ("MAA", "运行")))
         check("D-07 延展宽限内（70m < 80m）健康慢跑不误报", sent4, [])
         # 10:25 = 85m（超过 deadline 50m + 30m = 80m，仍低于 MAA 90m 硬上限）：立即告警
-        runwatch.check_overrun(e4, at(10, 25), spam_snap)
+        runwatch.check_overrun(e4, at(10, 25), snap("spam-1", "2026-11-28 10:24:55 正在重试点击...", ("MAA", "运行")))
     check("D-07 超过活跃延展上限（85m >= 80m）即使日志刷屏也立即告警", len(sent4), 1)
     check("D-07 告警正文说明活跃延展封顶且过人话闸门",
           ("活跃延展封顶" in sent4[0][1], texts.plain(sent4[0][1])), (True, []))
@@ -925,20 +907,11 @@ def _part_prune_evidence_dir():
     #    - run_d5:  5 天前，4000 B（未过期，也会被容量上限第二轮清掉）
     #    - run_d1:  1 天前，3000 B（最新，保留！）
     #    - run_nested_fresh: 目录自身 mtime 设为 25 天前，但内部最新文件是 1 天前 -> 不得被第一轮误删！
-    mk_file("run_expired/bundle/a.bin", 5000, age_days=18)
-    os.utime(ev / "run_expired", (now - 18 * day_s, now - 18 * day_s))
-
-    mk_file("run_d10/bundle/a.bin", 4000, age_days=10)
-    os.utime(ev / "run_d10", (now - 10 * day_s, now - 10 * day_s))
-
-    mk_file("run_d5/bundle/a.bin", 4000, age_days=5)
-    os.utime(ev / "run_d5", (now - 5 * day_s, now - 5 * day_s))
-
-    mk_file("run_d1/bundle/a.bin", 3000, age_days=1)
-    os.utime(ev / "run_d1", (now - 1 * day_s, now - 1 * day_s))
-
-    mk_file("run_nested_fresh/bundle/fresh.bin", 1000, age_days=1)
-    os.utime(ev / "run_nested_fresh", (now - 25 * day_s, now - 25 * day_s))
+    for run, name, size, file_age, dir_age in (
+            ("run_expired", "a.bin", 5000, 18, 18), ("run_d10", "a.bin", 4000, 10, 10), ("run_d5", "a.bin", 4000, 5, 5),
+            ("run_d1", "a.bin", 3000, 1, 1), ("run_nested_fresh", "fresh.bin", 1000, 1, 25)):
+        mk_file(f"{run}/bundle/{name}", size, age_days=file_age)
+        os.utime(ev / run, (now - dir_age * day_s, now - dir_age * day_s))
 
     # 设定 max_days=14, max_bytes=6000：
     # 第一轮删除 daily/relay-old.log (1000) + run_expired (5000) -> 剩余 300 + 1000 + 4000 + 4000 + 3000 + 1000 = 13300 B
@@ -988,26 +961,20 @@ def _part_d1_signoff_regressions():
 
     # V4.3: chmod 444 文件 + chmod 555 目录（清缓存后再只读打开，绝不误报 StateCorruptError）
     if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() != 0:
-        for p in d_ro.iterdir():
-            p.chmod(0o444)
-        d_ro.chmod(0o555)
-        try:
+        with _read_only_dir(d_ro):
             statestore._LAST_GOOD.pop(str(d_ro / statestore.DB_FILE), None)
             statestore._SWEPT.discard(str(d_ro))
             statestore._DB_INITIALIZED.discard(str(d_ro / statestore.DB_FILE))
             val_555 = StateStore(d_ro, read_only=True).get("versions", "code")
             check("V4.3 chmod 555 目录 read_only=True 干净读出且不误报损坏", val_555, "wal-ro-clean")
-        finally:
-            d_ro.chmod(0o755)
-            for p in d_ro.iterdir():
-                p.chmod(0o644)
 
         # V4.3b: chmod 555 目录且存在非空 -wal（有未合并提交帧）时，read_only=True 通过临时快照读出最新 WAL 提交且不碰原目录
         d_live = tmpdir("ro-wal-live-src-")
         StateStore(d_live).set("versions", "code", "base-v1")
-        live_conn = sqlite3.connect(str(d_live / statestore.DB_FILE), isolation_level=None)
-        d_snap = tmpdir("ro-wal-555-active-")
-        try:
+        db, wal, shm = (statestore.DB_FILE + sfx for sfx in ("", "-wal", "-shm"))
+        d_snap, d_snap_shm = tmpdir("ro-wal-555-active-"), tmpdir("ro-wal-555-shm-")
+        # copied while the connection is still open: closing the last one checkpoints and removes the -wal
+        with contextlib.closing(sqlite3.connect(str(d_live / db), isolation_level=None)) as live_conn:
             live_conn.execute("PRAGMA journal_mode=WAL")
             live_conn.execute("PRAGMA wal_autocheckpoint=0")
             live_conn.execute("BEGIN IMMEDIATE")
@@ -1015,64 +982,28 @@ def _part_d1_signoff_regressions():
                 "INSERT OR REPLACE INTO kv(section, key, value, updated_at) VALUES ('versions', 'code', '\"wal-uncheckpointed\"', '2026-11-29T00:00:00+08:00')"
             )
             live_conn.execute("COMMIT")
-            shutil.copyfile(d_live / statestore.DB_FILE, d_snap / statestore.DB_FILE)
-            shutil.copyfile(d_live / (statestore.DB_FILE + "-wal"), d_snap / (statestore.DB_FILE + "-wal"))
-            d_snap_shm = tmpdir("ro-wal-555-shm-")
-            shutil.copyfile(d_live / statestore.DB_FILE, d_snap_shm / statestore.DB_FILE)
-            shutil.copyfile(d_live / (statestore.DB_FILE + "-wal"), d_snap_shm / (statestore.DB_FILE + "-wal"))
-            if (d_live / (statestore.DB_FILE + "-shm")).is_file():
-                shutil.copyfile(d_live / (statestore.DB_FILE + "-shm"), d_snap_shm / (statestore.DB_FILE + "-shm"))
-        finally:
-            live_conn.close()
-        snap_before = sorted(p.name for p in d_snap.iterdir())
-        for p in d_snap.iterdir():
-            p.chmod(0o444)
-        d_snap.chmod(0o555)
-        try:
-            statestore._LAST_GOOD.pop(str(d_snap / statestore.DB_FILE), None)
-            statestore._SWEPT.discard(str(d_snap))
-            val_wal_555 = StateStore(d_snap, read_only=True).get("versions", "code")
-            check("chmod 555 + 非空 -wal（无 -shm）：read_only=True 读到最新 WAL 提交且原目录零写盘",
-                  (val_wal_555, sorted(p.name for p in d_snap.iterdir())),
-                  ("wal-uncheckpointed", snap_before))
-        finally:
-            d_snap.chmod(0o755)
-            for p in d_snap.iterdir():
-                p.chmod(0o644)
-
-        snap_shm_before = sorted(p.name for p in d_snap_shm.iterdir())
-        for p in d_snap_shm.iterdir():
-            p.chmod(0o444)
-        d_snap_shm.chmod(0o555)
-        try:
-            statestore._LAST_GOOD.pop(str(d_snap_shm / statestore.DB_FILE), None)
-            statestore._SWEPT.discard(str(d_snap_shm))
-            val_shm_555 = StateStore(d_snap_shm, read_only=True).get("versions", "code")
-            check("chmod 555 + 非空 -wal + 只读 -shm：read_only=True 读到最新 WAL 提交且原目录零写盘",
-                  (val_shm_555, sorted(p.name for p in d_snap_shm.iterdir())),
-                  ("wal-uncheckpointed", snap_shm_before))
-        finally:
-            d_snap_shm.chmod(0o755)
-            for p in d_snap_shm.iterdir():
-                p.chmod(0o644)
+            for d_s in (d_snap, d_snap_shm):
+                shutil.copyfile(d_live / db, d_s / db)
+                shutil.copyfile(d_live / wal, d_s / wal)
+            if (d_live / shm).is_file():
+                shutil.copyfile(d_live / shm, d_snap_shm / shm)
+        for d_s, label in ((d_snap, "chmod 555 + 非空 -wal（无 -shm）：read_only=True 读到最新 WAL 提交且原目录零写盘"),
+                           (d_snap_shm, "chmod 555 + 非空 -wal + 只读 -shm：read_only=True 读到最新 WAL 提交且原目录零写盘")):
+            names_before = sorted(p.name for p in d_s.iterdir())
+            with _read_only_dir(d_s):
+                statestore._LAST_GOOD.pop(str(d_s / db), None)
+                statestore._SWEPT.discard(str(d_s))
+                check(label, (StateStore(d_s, read_only=True).get("versions", "code"),
+                              sorted(p.name for p in d_s.iterdir())), ("wal-uncheckpointed", names_before))
 
         # V4.3c: chmod 555 目录里真正损坏的 state.db 仍必须 fail-closed 抛 StateCorruptError 且不写 .corrupt-*
         d_bad555 = tmpdir("ro-wal-bad-555-")
-        (d_bad555 / statestore.DB_FILE).write_bytes(b"NOT-A-VALID-SQLITE-HEADER")
-        (d_bad555 / statestore.DB_FILE).chmod(0o444)
-        d_bad555.chmod(0o555)
-        try:
-            bad555_err = ""
-            try:
-                StateStore(d_bad555, read_only=True).get("versions", "code")
-            except StateCorruptError as exc:
-                bad555_err = type(exc).__name__
+        (d_bad555 / db).write_bytes(b"NOT-A-VALID-SQLITE-HEADER")
+        with _read_only_dir(d_bad555):
             check("chmod 555 真损坏 state.db 仍 fail-closed 抛 StateCorruptError 且不落盘副本",
-                  (bad555_err, sorted(p.name for p in d_bad555.iterdir())),
+                  (_raised(lambda: StateStore(d_bad555, read_only=True).get("versions", "code"), StateCorruptError),
+                   sorted(p.name for p in d_bad555.iterdir())),
                   ("StateCorruptError", [statestore.DB_FILE]))
-        finally:
-            d_bad555.chmod(0o755)
-            (d_bad555 / statestore.DB_FILE).chmod(0o644)
 
     print("\n[2. BLOCKER-2 (V9.6/V12.2): 全部新增/修改对外文案过 texts.plain() == [] 人话闸门]")
     d_bad_msg = tmpdir("plain-corrupt-")
@@ -1169,12 +1100,8 @@ def _part_d1_signoff_regressions():
     d_v13 = tmpdir("corrupt-rcpt-unwritten-")
     rcpt_v13 = d_v13 / modes._RECEIPTS
     rcpt_v13.write_text("{corrupt-json", encoding="utf-8")
-    strict_raised = False
-    try:
-        modes.receipts(d_v13)
-    except ValueError:
-        strict_raised = True
-    check("V13.1 modes.receipts 仍对损坏文件保持 fail-closed 抛错", strict_raised, True)
+    check("V13.1 modes.receipts 仍对损坏文件保持 fail-closed 抛错",
+          bool(_raised(lambda: modes.receipts(d_v13), ValueError)), True)
     modes._skip_receipt(d_v13, "skip_today", False, "跳过失败测试")
     modes._skip_receipt(d_v13, "skip_today", True, "跳过已生效测试")
     check("V13.1 engine.skip_failed 读到 _UNWRITTEN 里的失败回执返 True，成功回执返 False",
@@ -1187,191 +1114,131 @@ def _part_d1_signoff_regressions():
 def _part_corrupt_db_engine_shutdown_lifecycle():
     """⑦ 损坏 state.db 全链路主循环＋关机门禁：0 崩溃、08:30 GO_CUT 必软关机、常规班次 fail-closed、1075/超时照推、全中文人话。"""
     from ark_relay.core import engine as engine_mod, statestore, texts
-    from ark_relay.core.config import SERVER_TZ, Config
-    from ark_relay.core.ledger import State
+    from ark_relay.core.config import SERVER_TZ
     from ark_relay.features import hardlock, modes, preupdate, shutdown
 
-    err_records: list[tuple[str, str]] = []
-
-    class _Cap(logging.Handler):
-        def emit(self, record):
-            if record.levelno >= logging.ERROR:
-                err_records.append((record.name, record.getMessage()))
-
-    cap = _Cap()
-    loggers = (
-        "ark.statestore", "ark.modes", "ark.shutdown", "ark.engine",
-        "ark.handle", "ark.stagegate", "ark.preupdate",
-    )
-    for name in loggers:
-        logging.getLogger(name).addHandler(cap)
+    cap = _Cap("ark.statestore", "ark.modes", "ark.shutdown", "ark.engine",
+               "ark.handle", "ark.stagegate", "ark.preupdate")
 
     def _mk_corrupt_env(*, boot_at: datetime, shutdown_on: bool = True, report_before: bool = True,
                         morning_done: bool = True, pending_restored: bool = True):
-        base = tmpdir("corrupt-life-")
-        mas = base / "AUTO-MAS"
-        (mas / "config").mkdir(parents=True)
-        sd = base / "state"
-        sd.mkdir()
-        _mas_config(mas, [("q_am", "早班", "09:00", "s1", {"AfterAccomplish": "NoAction"})],
-                    (("s1", "MAA", r"D:\MAA"),))
-        st = State(sd)
+        sd, st, cfg = _shift_env("corrupt-life-", [("q_am", "早班", "09:00", "s1", {"AfterAccomplish": "NoAction"})],
+                                 shutdown_after_run=shutdown_on, shutdown_min_uptime=600,
+                                 report_before_shutdown=report_before)
         if morning_done:
-            day_s = boot_at.strftime("%Y-%m-%d")
-            st.ledger_path(day_s).write_text(json.dumps({
-                "script": "MAA", "user": "ark", "run_id": f"{day_s}/ark/MAA-09-01-00",
-                "started": boot_at.replace(hour=9, minute=1).isoformat(),
-                "finished": boot_at.replace(hour=9, minute=35).isoformat(),
-                "ok": True,
-            }) + "\n", encoding="utf-8")
+            _ledger_ok(st, boot_at.replace(hour=9, minute=1), boot_at.replace(hour=9, minute=35))
         # 写入真实损坏的 state.db，并清掉缓存模拟刚读到坏盘
         db_p = sd / statestore.DB_FILE
         db_p.write_bytes(b"CORRUPT-STATE-DB")
         statestore._DB_INITIALIZED.discard(str(db_p))
         statestore._LAST_GOOD.pop(str(db_p), None)
-        cfg = Config(
-            history_dir=base / "hist",
-            state_dir=sd,
-            automas_dir=mas,
-            shutdown_after_run=shutdown_on,
-            shutdown_min_uptime=600,
-            report_before_shutdown=report_before,
-        )
         sent: list[tuple[str, str, bool]] = []
-        poweroffs: list[int] = []
-        eng = engine_mod.Engine(
-            cfg,
-            source=types.SimpleNamespace(fetch=lambda _seen: []),
-            state=st,
-            notifier=types.SimpleNamespace(
-                sent=sent,
-                send=lambda title, body="", alert=False, **k: sent.append((title, body, alert)) or [],
-            ),
-        )
-        eng._pending_restored = pending_restored
-        eng._handled_any = True
-        eng._started_at = boot_at
-        eng._boot_time = lambda _n=None: boot_at
-        eng._scripts_running = lambda: False
-        eng._power_off = lambda: (poweroffs.append(1), True)[1]
-        eng._abort_power_off = lambda: 0
+        eng, poweroffs = _engine(st, cfg, boot_at, types.SimpleNamespace(
+            sent=sent, send=lambda title, body="", alert=False, **k: sent.append((title, body, alert)) or []),
+            pending_restored=pending_restored)
         return eng, sd, sent, poweroffs
 
-    try:
-        print("[1. 损坏 state.db：Engine._observe_modes / Engine.next_deadline / Engine.tick 全部 0 崩溃]")
-        t_boot_prev = datetime(2026, 11, 28, 21, 20, tzinfo=SERVER_TZ)
-        t_cut = datetime(2026, 11, 29, 8, 30, tzinfo=SERVER_TZ)
-        eng1, sd1, _sent1, poweroffs1 = _mk_corrupt_env(
-            boot_at=t_boot_prev, shutdown_on=True, report_before=True, morning_done=True,
-        )
-        eng1._observe_modes()
-        check("_observe_modes 损坏 state.db 0 崩溃且保守记为调试生效", eng1._debug_last, True)
-        # 再次调用 _observe_modes 与 next_deadline 均 0 崩溃
-        eng1._observe_modes()
-        _ = eng1.next_deadline(t_cut)
-        check("Engine.next_deadline 损坏 state.db 0 崩溃", True, True)
+    print("[1. 损坏 state.db：Engine._observe_modes / Engine.next_deadline / Engine.tick 全部 0 崩溃]")
+    t_boot_prev = datetime(2026, 11, 28, 21, 20, tzinfo=SERVER_TZ)
+    t_cut = datetime(2026, 11, 29, 8, 30, tzinfo=SERVER_TZ)
+    eng1, _sd1, _sent1, poweroffs1 = _mk_corrupt_env(boot_at=t_boot_prev)
+    eng1._observe_modes()
+    check("_observe_modes 损坏 state.db 0 崩溃且保守记为调试生效", eng1._debug_last, True)
+    # 再次调用 _observe_modes 与 next_deadline 均 0 崩溃
+    eng1._observe_modes()
+    _ = eng1.next_deadline(t_cut)
+    check("Engine.next_deadline 损坏 state.db 0 崩溃", True, True)
 
-        print("\n[2. 损坏 state.db + report_before_shutdown=True：08:30 GO_CUT 必须成功软关机]")
-        with mock.patch("ark_relay.features.evidence.upload_daily_logs", lambda *a, **k: {"errors": []}):
-            v_cut = shutdown.decide(eng1, t_cut)
-            did_cut = shutdown.execute_tick(eng1, t_cut)
-        check("08:30 GO_CUT 判定通过并真正执行 _power_off（0 崩溃）",
-              (v_cut.go, v_cut.code, did_cut, len(poweroffs1), eng1._shutdown_issued),
-              (True, hardlock.GO_CUT, True, 1, True))
-        check("GO_CUT Verdict.reason 过 texts.plain()", texts.plain(v_cut.reason), [])
+    print("\n[2. 损坏 state.db + report_before_shutdown=True：08:30 GO_CUT 必须成功软关机]")
+    with _no_upload():
+        v_cut = shutdown.decide(eng1, t_cut)
+        did_cut = shutdown.execute_tick(eng1, t_cut)
+    check("08:30 GO_CUT 判定通过并真正执行 _power_off（0 崩溃）",
+          (v_cut.go, v_cut.code, did_cut, len(poweroffs1), eng1._shutdown_issued),
+          (True, hardlock.GO_CUT, True, 1, True))
+    check("GO_CUT Verdict.reason 过 texts.plain()", texts.plain(v_cut.reason), [])
 
-        # 即使开机时 _pending_restored=False（state.db 一开机就是坏的），08:30 Engine.tick() 也必须放行 GO_CUT！
-        eng_boot_bad, _sd_bb, _sent_bb, poweroffs_bb = _mk_corrupt_env(
-            boot_at=t_boot_prev, shutdown_on=True, report_before=True,
-            morning_done=False, pending_restored=False,
-        )
-        check("开机损坏 state.db 启动后 _pending_restored 为 False", eng_boot_bad._pending_restored, False)
-        orig_maybe = eng_boot_bad._maybe_shutdown
-        eng_boot_bad._maybe_shutdown = lambda _n=None: orig_maybe(t_cut)
-        with mock.patch.object(hardlock, "before_power_cut", lambda _n=None: True), \
-                mock.patch("ark_relay.features.evidence.upload_daily_logs", lambda *a, **k: {"errors": []}):
-            eng_boot_bad.tick()
-        check("开机坏库 + skip_unread=True：08:30 Engine.tick() 仍放行 GO_CUT 软关机",
-              len(poweroffs_bb), 1)
+    # 即使开机时 _pending_restored=False（state.db 一开机就是坏的），08:30 Engine.tick() 也必须放行 GO_CUT！
+    eng_boot_bad, _sd_bb, _sent_bb, poweroffs_bb = _mk_corrupt_env(
+        boot_at=t_boot_prev, morning_done=False, pending_restored=False)
+    check("开机损坏 state.db 启动后 _pending_restored 为 False", eng_boot_bad._pending_restored, False)
+    orig_maybe = eng_boot_bad._maybe_shutdown
+    eng_boot_bad._maybe_shutdown = lambda _n=None: orig_maybe(t_cut)
+    with mock.patch.object(hardlock, "before_power_cut", lambda _n=None: True), _no_upload():
+        eng_boot_bad.tick()
+    check("开机坏库 + skip_unread=True：08:30 Engine.tick() 仍放行 GO_CUT 软关机",
+          len(poweroffs_bb), 1)
 
-        print("\n[3. 损坏 state.db：10:00 正常早班结束必须 fail-closed 拒关机（0 崩溃）]")
-        t_boot_am = datetime(2026, 11, 29, 8, 45, tzinfo=SERVER_TZ)
-        t_1000 = datetime(2026, 11, 29, 10, 0, tzinfo=SERVER_TZ)
-        eng2, sd2, _sent2, poweroffs2 = _mk_corrupt_env(
-            boot_at=t_boot_am, shutdown_on=True, report_before=True, morning_done=True,
-        )
-        v_1000 = shutdown.decide(eng2, t_1000)
-        did_1000 = shutdown.execute_tick(eng2, t_1000)
-        check("10:00 损坏 state.db fail-closed 拒关机且 0 崩溃",
-              (v_1000.go, did_1000, len(poweroffs2)), (False, False, 0))
-        check("10:00 fail-closed Verdict.reason 过 texts.plain()", texts.plain(v_1000.reason), [])
+    print("\n[3. 损坏 state.db：10:00 正常早班结束必须 fail-closed 拒关机（0 崩溃）]")
+    t_boot_am = datetime(2026, 11, 29, 8, 45, tzinfo=SERVER_TZ)
+    t_1000 = datetime(2026, 11, 29, 10, 0, tzinfo=SERVER_TZ)
+    eng2, sd2, _sent2, poweroffs2 = _mk_corrupt_env(boot_at=t_boot_am)
+    v_1000 = shutdown.decide(eng2, t_1000)
+    did_1000 = shutdown.execute_tick(eng2, t_1000)
+    check("10:00 损坏 state.db fail-closed 拒关机且 0 崩溃",
+          (v_1000.go, did_1000, len(poweroffs2)), (False, False, 0))
+    check("10:00 fail-closed Verdict.reason 过 texts.plain()", texts.plain(v_1000.reason), [])
 
-        # 额外撞击：就算强行绕过 hardlock，正常支路 + debug/alarm-hold/take_skip/report_before_shutdown 全部 fail-closed 0 崩溃
-        with mock.patch.object(hardlock, "active", lambda *_a, **_k: False):
-            v_norm = shutdown.decide(eng2, t_1000)
-            did_norm = shutdown.execute_tick(eng2, t_1000)
-        check("绕过 hardlock 后正常支路仍 fail-closed 拒关机且 0 崩溃",
-              (v_norm.go, did_norm, len(poweroffs2), texts.plain(v_norm.reason)),
-              (False, False, 0, []))
-        # 直接验证 alarm-hold / debug / report_before_shutdown 副作用在坏库上全部 0 崩溃
-        check("_handle_alarm_hold_side_effects 坏库 0 崩溃",
-              shutdown._handle_alarm_hold_side_effects(eng2, t_1000), False)
-        with mock.patch.object(shutdown, "decide", lambda *_a, **_k: shutdown.Verdict(False, "debug", "调试模式开着，这一次关机跳过")):
-            check("shutdown.execute_tick(debug) 坏库 0 崩溃", shutdown.execute_tick(eng2, t_1000), False)
-        with mock.patch.object(shutdown, "decide", lambda *_a, **_k: shutdown.Verdict(True, "go", "本轮已处理完毕")):
-            check("shutdown.execute_tick(普通 go + report_before_shutdown) 坏库 fail-closed 拒关机且 0 崩溃",
-                  (shutdown.execute_tick(eng2, t_1000), len(poweroffs2)), (False, 0))
+    # 额外撞击：就算强行绕过 hardlock，正常支路 + debug/alarm-hold/take_skip/report_before_shutdown 全部 fail-closed 0 崩溃
+    with mock.patch.object(hardlock, "active", lambda *_a, **_k: False):
+        v_norm = shutdown.decide(eng2, t_1000)
+        did_norm = shutdown.execute_tick(eng2, t_1000)
+    check("绕过 hardlock 后正常支路仍 fail-closed 拒关机且 0 崩溃",
+          (v_norm.go, did_norm, len(poweroffs2), texts.plain(v_norm.reason)),
+          (False, False, 0, []))
+    # 直接验证 alarm-hold / debug / report_before_shutdown 副作用在坏库上全部 0 崩溃
+    check("_handle_alarm_hold_side_effects 坏库 0 崩溃",
+          shutdown._handle_alarm_hold_side_effects(eng2, t_1000), False)
+    with mock.patch.object(shutdown, "decide", lambda *_a, **_k: shutdown.Verdict(False, "debug", "调试模式开着，这一次关机跳过")):
+        check("shutdown.execute_tick(debug) 坏库 0 崩溃", shutdown.execute_tick(eng2, t_1000), False)
+    with mock.patch.object(shutdown, "decide", lambda *_a, **_k: shutdown.Verdict(True, "go", "本轮已处理完毕")):
+        check("shutdown.execute_tick(普通 go + report_before_shutdown) 坏库 fail-closed 拒关机且 0 崩溃",
+              (shutdown.execute_tick(eng2, t_1000), len(poweroffs2)), (False, 0))
 
-        print("\n[4. 损坏 state.db：挂起事件 1075 取消关机时仍能干净进群推 1 句通知（0 崩溃）]")
-        eng3, _sd3, sent3, _poweroffs3 = _mk_corrupt_env(
-            boot_at=t_boot_am, shutdown_on=True, report_before=True, morning_done=True,
-        )
-        eng3._shutdown_issued = True
-        eng3._shutdown_issued_at = datetime(2026, 11, 29, 9, 45, tzinfo=SERVER_TZ)
-        xml_1075 = (
-            '<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">'
-            '<System><EventID>1075</EventID><TimeCreated SystemTime="2026-11-29T01:46:00.000Z"/></System>'
-            '<EventData><Data Name="param1">PC</Data><Data Name="param2">PC\\User</Data></EventData></Event>'
-        )
-        with mock.patch.object(shutdown, "shutdown_event_xml", lambda *_a, **_k: [xml_1075]):
-            did_1075 = shutdown.execute_tick(eng3, t_1000)
-        check("损坏 state.db 下 1075 取消关机照常进群推 1 句且重置 _shutdown_issued（0 崩溃）",
-              (did_1075, eng3._shutdown_issued, len(sent3), sent3[0][0] if sent3 else ""),
-              (False, False, 1, texts.SHUTDOWN_CANCELLED))
-        check("1075 推群标题与正文全部过 texts.plain()",
-              (texts.plain(sent3[0][0]), texts.plain(sent3[0][1])), ([], []))
+    print("\n[4. 损坏 state.db：挂起事件 1075 取消关机时仍能干净进群推 1 句通知（0 崩溃）]")
+    eng3, _sd3, sent3, _poweroffs3 = _mk_corrupt_env(boot_at=t_boot_am)
+    eng3._shutdown_issued = True
+    eng3._shutdown_issued_at = datetime(2026, 11, 29, 9, 45, tzinfo=SERVER_TZ)
+    xml_1075 = (
+        '<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">'
+        '<System><EventID>1075</EventID><TimeCreated SystemTime="2026-11-29T01:46:00.000Z"/></System>'
+        '<EventData><Data Name="param1">PC</Data><Data Name="param2">PC\\User</Data></EventData></Event>'
+    )
+    with mock.patch.object(shutdown, "shutdown_event_xml", lambda *_a, **_k: [xml_1075]):
+        did_1075 = shutdown.execute_tick(eng3, t_1000)
+    check("损坏 state.db 下 1075 取消关机照常进群推 1 句且重置 _shutdown_issued（0 崩溃）",
+          (did_1075, eng3._shutdown_issued, len(sent3), sent3[0][0] if sent3 else ""),
+          (False, False, 1, texts.SHUTDOWN_CANCELLED))
+    check("1075 推群标题与正文全部过 texts.plain()",
+          (texts.plain(sent3[0][0]), texts.plain(sent3[0][1])), ([], []))
 
-        print("\n[5. 损坏 state.db：班次无结果超时告警照常推 1 次（内存去重不刷屏、0 崩溃、过人话）]")
-        eng4, _sd4, sent4, _poweroffs4 = _mk_corrupt_env(
-            boot_at=t_boot_am, shutdown_on=False, report_before=False, morning_done=False,
-        )
-        t_overdue = datetime(2026, 11, 29, 13, 30, tzinfo=SERVER_TZ)
-        shutdown.execute_tick(eng4, t_overdue)
-        shutdown.execute_tick(eng4, t_overdue + timedelta(minutes=1))
-        check("损坏 state.db 下班次超时告警准确推送 1 次且二轮内存去重不刷屏", len(sent4), 1)
-        check("班次超时告警标题与正文全部过 texts.plain()",
-              (texts.plain(sent4[0][0]), texts.plain(sent4[0][1])), ([], []))
+    print("\n[5. 损坏 state.db：班次无结果超时告警照常推 1 次（内存去重不刷屏、0 崩溃、过人话）]")
+    eng4, _sd4, sent4, _poweroffs4 = _mk_corrupt_env(
+        boot_at=t_boot_am, shutdown_on=False, report_before=False, morning_done=False)
+    t_overdue = datetime(2026, 11, 29, 13, 30, tzinfo=SERVER_TZ)
+    shutdown.execute_tick(eng4, t_overdue)
+    shutdown.execute_tick(eng4, t_overdue + timedelta(minutes=1))
+    check("损坏 state.db 下班次超时告警准确推送 1 次且二轮内存去重不刷屏", len(sent4), 1)
+    check("班次超时告警标题与正文全部过 texts.plain()",
+          (texts.plain(sent4[0][0]), texts.plain(sent4[0][1])), ([], []))
 
-        print("\n[6. 损坏 state.db：preupdate.should_run / engine.skip_failed 0 崩溃 ＋ 全部 ERROR 渲染过人话]")
-        check("preupdate.should_run 坏库返回 True（0 崩溃）", preupdate.should_run(sd2, t_1000), True)
-        rcpt_p = sd2 / modes._RECEIPTS
-        rcpt_p.write_text("{corrupt-receipts", encoding="utf-8")
-        modes._skip_receipt(sd2, "skip_today", False, "坏库跳过失败自检")
-        check("engine.skip_failed 坏回执+坏库 0 崩溃且识别失败回执",
-              engine_mod.skip_failed(sd2, "坏库跳过失败自检"), True)
-        bad_plain = []
-        for lg_name, msg in err_records:
-            rendered = texts.format_fault_reason(msg)
-            viol = texts.plain(rendered)
-            if viol:
-                bad_plain.append((lg_name, rendered, viol))
-        check("全部损坏路径 ERROR 经 texts.format_fault_reason 渲染后 100% 过 texts.plain() == []",
-              bad_plain, [])
-        check("原损坏 state.db 字节纹丝未动（绝不按空覆写清盘）",
-              (sd2 / statestore.DB_FILE).read_bytes(), b"CORRUPT-STATE-DB")
-    finally:
-        for name in loggers:
-            logging.getLogger(name).removeHandler(cap)
+    print("\n[6. 损坏 state.db：preupdate.should_run / engine.skip_failed 0 崩溃 ＋ 全部 ERROR 渲染过人话]")
+    check("preupdate.should_run 坏库返回 True（0 崩溃）", preupdate.should_run(sd2, t_1000), True)
+    rcpt_p = sd2 / modes._RECEIPTS
+    rcpt_p.write_text("{corrupt-receipts", encoding="utf-8")
+    modes._skip_receipt(sd2, "skip_today", False, "坏库跳过失败自检")
+    check("engine.skip_failed 坏回执+坏库 0 崩溃且识别失败回执",
+          engine_mod.skip_failed(sd2, "坏库跳过失败自检"), True)
+    bad_plain = []
+    for r in cap.rows:
+        rendered = texts.format_fault_reason(r.msg)
+        viol = texts.plain(rendered)
+        if viol:
+            bad_plain.append((r.name, rendered, viol))
+    check("全部损坏路径 ERROR 经 texts.format_fault_reason 渲染后 100% 过 texts.plain() == []",
+          bad_plain, [])
+    check("原损坏 state.db 字节纹丝未动（绝不按空覆写清盘）",
+          (sd2 / statestore.DB_FILE).read_bytes(), b"CORRUPT-STATE-DB")
 
 
 def _part_kernel_lock_singleton_stress():
@@ -1400,17 +1267,13 @@ def _part_kernel_lock_singleton_stress():
         barrier = threading.Barrier(8)
         results: list[object | None] = [None] * 8
         buf_all = io.StringIO()
+
+        def _w(idx: int, b=barrier, res=results) -> None:
+            b.wait(timeout=5)
+            res[idx] = cli_main._acquire_singleton(cfg)
+
         with contextlib.redirect_stderr(buf_all):
-            threads = []
-            for tid in range(8):
-                def _w(idx: int = tid, b=barrier, res=results) -> None:
-                    b.wait(timeout=5)
-                    res[idx] = cli_main._acquire_singleton(cfg)
-                threads.append(threading.Thread(target=_w))
-            for th in threads:
-                th.start()
-            for th in threads:
-                th.join(timeout=10)
+            _all_at_once(_w, 8, 10)
         stderr_lines.extend(ln.strip() for ln in buf_all.getvalue().splitlines() if ln.strip())
 
         winners = [x for x in results if x is not None]
@@ -1459,8 +1322,6 @@ def _part_kernel_lock_singleton_stress():
     check("10 轮并发全部拒启 stderr 输出 100% 过 texts.plain()", bad_stderr, [])
 
     # 开源 filelock.FileLock 跨进程 SIGKILL 秒级接管验证（零 hand-rolled fcntl/msvcrt，且 preserve_lock_file=True 不 unlink）
-    import signal
-    import subprocess
     d_sigkill = tmpdir("singleton-sigkill-")
     cfg_sk = Config(state_dir=d_sigkill)
     lock_sk = d_sigkill / "relay.lock"
@@ -1505,10 +1366,10 @@ def _part_kernel_lock_singleton_stress():
            "from filelock import FileLock" in main_src, "def _parse_dotenv_text" in main_src),
           (False, False, False, True, True))
 
+
 def _check_dotenv() -> None:
     """python-dotenv 回归：Windows 安全 .env 解析与四端同源一致。"""
     # Finding #5: Windows 安全 .env 解析（BOM、CRLF、原样反斜杠、首条生效、零 ${VAR} 展开、拒绝 export、未闭合引号不吞下行）
-    import importlib.util
     import pkg_layout
     from ark_relay import __main__ as cli_main_mod
     d_env = tmpdir("dotenv-win-parity-")
@@ -1537,25 +1398,13 @@ def _check_dotenv() -> None:
         "ARK_TEST_UNCLOSED", "ARK_TEST_AFTER_UNCLOSED", "ARK_TEST_MIX",
         "ARK_STATE_DIR",
     )
-    saved_env = {k: os.environ.get(k) for k in env_keys}
-    for _k in env_keys:
-        os.environ.pop(_k, None)
-    os.environ["ARK_DOTENV_PRE"] = "from_env"
-    try:
+    with mock.patch.dict(os.environ):      # the whole env as it was, once this check is over
+        for _k in env_keys:
+            os.environ.pop(_k, None)
+        os.environ["ARK_DOTENV_PRE"] = "from_env"
         cli_main_mod._load_dotenv(env_p)
         check("Windows 安全 .env 解析：BOM/CRLF/引号内#/空值跳过/既有环境优先/原样反斜杠/首条生效/零变量展开/拒绝 export/未闭合不吞下行",
-              (os.environ.get("ARK_DOTENV_BOM"),
-               os.environ.get("ARK_DOTENV_EMPTY"),
-               os.environ.get("ARK_DOTENV_PRE"),
-               os.environ.get("ARK_TEST_AUTOMAS"),
-               os.environ.get("ARK_TEST_STATE"),
-               os.environ.get("ARK_TEST_DUP"),
-               os.environ.get("ARK_TEST_VAR"),
-               os.environ.get("ARK_TEST_EXP"),
-               os.environ.get("export ARK_TEST_EXP"),
-               os.environ.get("ARK_TEST_UNCLOSED"),
-               os.environ.get("ARK_TEST_AFTER_UNCLOSED"),
-               os.environ.get("ARK_TEST_MIX")),
+              tuple(os.environ.get(k) for k in env_keys[:-1]),      # every key but ARK_STATE_DIR
               ("ok#1", None, "from_env",
                r"D:\tools\AUTO-MAS",
                r"C:\ProgramData\ark-relay\new_state",
@@ -1566,12 +1415,9 @@ def _check_dotenv() -> None:
         # 与 pkg_layout / pkg_deploy / ark_watchdog 同源一致性校验
         import ast as _ast
         import re as _re_env
-        repo_root = _RELAY.parent
-        sp_pd = importlib.util.spec_from_file_location("pkg_deploy_envchk", repo_root / "scripts/windows/pkg_deploy.py")
-        pd_mod = importlib.util.module_from_spec(sp_pd)
-        sp_pd.loader.exec_module(pd_mod)
+        pd_mod = _load_script("pkg_deploy_envchk", "scripts/windows/pkg_deploy.py")
         pd_mod.DATA = d_env
-        wd_tree = _ast.parse((repo_root / "packaging/watchdog/ark_watchdog.py").read_text(encoding="utf-8"))
+        wd_tree = _ast.parse((_REPO / "packaging/watchdog/ark_watchdog.py").read_text(encoding="utf-8"))
         wd_fn = next(n for n in wd_tree.body if isinstance(n, _ast.FunctionDef) and n.name == "_env")
         wd_ns = {"DATA": d_env, "os": os, "re": _re_env}
         exec(compile(_ast.Module(body=[wd_fn], type_ignores=[]), "ark_watchdog.py", "exec"), wd_ns)
@@ -1589,73 +1435,42 @@ def _check_dotenv() -> None:
                "第一条",
                r"C:\ProgramData\ark-relay\new_state",
                ""))
-    finally:
-        for _k, _v in saved_env.items():
-            if _v is None:
-                os.environ.pop(_k, None)
-            else:
-                os.environ[_k] = _v
 
 
 def _part_claude_audit_regressions():
     """⑨ Claude 独立审校回归：健康/坏库 08:30 GO_CUT 补发对照、旧对账符号已删、原文人话零术语。"""
     from ark_relay.core import engine as engine_mod, statestore, texts
-    from ark_relay.core.config import SERVER_TZ, Config
-    from ark_relay.core.ledger import State
+    from ark_relay.core.config import SERVER_TZ
     from ark_relay.core.statestore import StateCorruptError, StateStore
     from ark_relay.features import handle, hardlock, shutdown
 
     print("[1. Finding #2 (R-NO-FEATURE-CUT): 健康库 08:30 GO_CUT 照常补发 1 次进度 ＋ 坏库 08:30 GO_CUT 0 崩溃软关机]")
 
     def _build_cut_env(*, corrupt_db: bool, has_ledger: bool):
-        base = tmpdir("go-cut-report-")
-        mas = base / "AUTO-MAS"
-        (mas / "config").mkdir(parents=True)
-        sd = base / "state"
-        sd.mkdir()
-        _mas_config(mas, [("qa", "早班", "09:00", "s1", {"AfterAccomplish": "NoAction"})],
-                    (("s1", "MAA", r"D:\MAA"),))
-        st = State(sd)
+        """Booted 11-28 21:20 for the 08:30 cut; its daily sends are counted: (engine, power-offs, sends)."""
+        sd, st, cfg = _shift_env("go-cut-report-", [("qa", "早班", "09:00", "s1", {"AfterAccomplish": "NoAction"})],
+                                 shutdown_after_run=True, shutdown_min_uptime=600, report_before_shutdown=True)
         if has_ledger:
-            st.ledger_path("2026-11-29").write_text(json.dumps({
-                "script": "MAA", "user": "ark", "run_id": "2026-11-29/ark/MAA-03-00-00",
-                "started": datetime(2026, 11, 29, 3, 0, tzinfo=SERVER_TZ).isoformat(),
-                "finished": datetime(2026, 11, 29, 3, 40, tzinfo=SERVER_TZ).isoformat(),
-                "ok": True,
-            }) + "\n", encoding="utf-8")
+            _ledger_ok(st, datetime(2026, 11, 29, 3, 0, tzinfo=SERVER_TZ),
+                       datetime(2026, 11, 29, 3, 40, tzinfo=SERVER_TZ))
         if corrupt_db:
             db_p = sd / statestore.DB_FILE
             db_p.write_bytes(b"CORRUPT-STATE-DB-FOR-CUT")
             statestore._DB_INITIALIZED.discard(str(db_p))
             statestore._LAST_GOOD.pop(str(db_p), None)
-        cfg = Config(
-            history_dir=base / "hist", state_dir=sd, automas_dir=mas,
-            shutdown_after_run=True, shutdown_min_uptime=600, report_before_shutdown=True,
-        )
-        offs: list[int] = []
         daily: list[bool] = []
-        eng = engine_mod.Engine(
-            cfg,
-            source=types.SimpleNamespace(fetch=lambda _s: []),
-            state=st,
-            notifier=types.SimpleNamespace(send=lambda *a, **k: []),
-        )
-        t_boot = datetime(2026, 11, 28, 21, 20, tzinfo=SERVER_TZ)
-        eng._pending_restored = True
-        eng._handled_any = True
-        eng._started_at = t_boot
-        eng._boot_time = lambda _n=None: t_boot
-        eng._scripts_running = lambda: False
-        eng._power_off = lambda: (offs.append(1), True)[1]
-        eng._abort_power_off = lambda: 0
+        eng, offs = _engine(st, cfg, datetime(2026, 11, 28, 21, 20, tzinfo=SERVER_TZ),
+                            types.SimpleNamespace(send=lambda *a, **k: []))
         eng.send_daily_now = lambda mark=True, label="": (daily.append(mark), True)[1]
         return eng, offs, daily
+
+    def locked():
+        return mock.patch.object(hardlock, "active", lambda *a, **k: True)
 
     t_cut = datetime(2026, 11, 29, 8, 30, tzinfo=SERVER_TZ)
     # 1a. 健康库 + 硬锁 + 当日 03:00 有记录 -> 补发 1 次当前进度并软关机（与基线 7e2766c7 100% 一致）
     eng_ok, offs_ok, daily_ok = _build_cut_env(corrupt_db=False, has_ledger=True)
-    with mock.patch.object(hardlock, "active", lambda *a, **k: True), \
-            mock.patch("ark_relay.features.evidence.upload_daily_logs", lambda *a, **k: {"errors": []}):
+    with locked(), _no_upload():
         v_ok = shutdown.decide(eng_ok, t_cut)
         did_ok = shutdown.execute_tick(eng_ok, t_cut)
     check("健康库 08:30 GO_CUT：补发进度 1 次（mark=False）且软关机 1 次且记录 interim",
@@ -1664,16 +1479,14 @@ def _part_claude_audit_regressions():
 
     # 1b. 对照组：健康库 + 当日无记录 -> 0 次补发 + 软关机 1 次
     eng_empty, offs_empty, daily_empty = _build_cut_env(corrupt_db=False, has_ledger=False)
-    with mock.patch.object(hardlock, "active", lambda *a, **k: True), \
-            mock.patch("ark_relay.features.evidence.upload_daily_logs", lambda *a, **k: {"errors": []}):
+    with locked(), _no_upload():
         did_empty = shutdown.execute_tick(eng_empty, t_cut)
     check("健康库 08:30 GO_CUT（当日无记录）：0 次补发且软关机 1 次",
           (did_empty, len(offs_empty), daily_empty), (True, 1, []))
 
     # 1c. 损坏库 + 08:30 GO_CUT -> 捕获 StateCorruptError 记错、0 崩溃且直接软关机 1 次
     eng_bad, offs_bad, daily_bad = _build_cut_env(corrupt_db=True, has_ledger=True)
-    with mock.patch.object(hardlock, "active", lambda *a, **k: True), \
-            mock.patch("ark_relay.features.evidence.upload_daily_logs", lambda *a, **k: {"errors": []}):
+    with locked(), _no_upload():
         v_bad = shutdown.decide(eng_bad, t_cut)
         did_bad = shutdown.execute_tick(eng_bad, t_cut)
     check("损坏库 08:30 GO_CUT：0 崩溃、跳过补发并直接软关机 1 次",
@@ -1697,34 +1510,22 @@ def _part_claude_audit_regressions():
           shutdown.ShutdownExecutionFSM(eng_throw, t_cut)._pre_report(fail_open=False), False)
     check("send_daily_now 抛 StateCorruptError：GO_CUT _pre_report(fail_open=True) 记错后仍放行返 True",
           shutdown.ShutdownExecutionFSM(eng_throw, t_cut)._pre_report(fail_open=True), True)
-    with mock.patch.object(hardlock, "active", lambda *a, **k: True), \
-            mock.patch("ark_relay.features.evidence.upload_daily_logs", lambda *a, **k: {"errors": []}):
+    with locked(), _no_upload():
         fsm_throw = shutdown.ShutdownExecutionFSM.run_tick(eng_throw, t_cut)
     check("send_daily_now 抛 StateCorruptError：GO_CUT 经 cutting -> staging -> done 仍执行 _power_off",
           (fsm_throw.powered_off, fsm_throw.done.is_active, len(offs_throw)), (True, True, 1))
 
     # 1e. G3' 修复：GO_CUT 补发阶段抛 RuntimeError / OSError / TimeoutError / StateCorruptError 均打异常日志且首轮软关机
+    g3_cap = _Cap("ark.shutdown")
     for exc_cls in (RuntimeError, OSError, TimeoutError, StateCorruptError):
         eng_g3, offs_g3, _ = _build_cut_env(corrupt_db=False, has_ledger=True)
         eng_g3.send_daily_now = lambda _c=exc_cls, **_k: (_ for _ in ()).throw(_c("simulated send error"))
-        g3_errs: list[tuple[str, bool]] = []
-
-        class _ErrCap(logging.Handler):
-            def emit(self, record):
-                if record.levelno >= logging.ERROR:
-                    g3_errs.append((record.getMessage(), record.exc_info is not None))
-
-        ecap = _ErrCap()
-        shutdown.log.addHandler(ecap)
-        try:
-            with mock.patch.object(hardlock, "active", lambda *a, **k: True), \
-                    mock.patch("ark_relay.features.evidence.upload_daily_logs", lambda *a, **k: {"errors": []}):
-                did_g3 = shutdown.execute_tick(eng_g3, t_cut)
-        finally:
-            shutdown.log.removeHandler(ecap)
+        g3_cap.rows.clear()
+        with locked(), _no_upload():
+            did_g3 = shutdown.execute_tick(eng_g3, t_cut)
+        g3_errs = list(g3_cap.rows)
         check(f"GO_CUT 补发抛 {exc_cls.__name__}：首轮软关机成功、记完整堆栈 ERROR 且文案过 texts.plain()",
-              (did_g3, len(offs_g3), bool(g3_errs), all(has_tb for _, has_tb in g3_errs),
-               [texts.plain(m) for m, _ in g3_errs]),
+              (did_g3, len(offs_g3), bool(g3_errs), all(r.tb for r in g3_errs), [texts.plain(r.msg) for r in g3_errs]),
               (True, 1, True, True, [[] for _ in g3_errs]))
 
     print("\n[3. state.db 唯一真源：旧启发式、三方代次对账、回退重迁的符号全部删除 ＋ python-dotenv 回归]")
@@ -1735,27 +1536,15 @@ def _part_claude_audit_regressions():
     _check_dotenv()
 
     print("\n[4. 原文纯白话零术语（不经 format_fault_reason 过滤，原串直接过 texts.plain() == []）]")
-    raw_logs: list[tuple[str, str]] = []
-
-    class _RawCap(logging.Handler):
-        def emit(self, record):
-            if record.levelno >= logging.WARNING:
-                raw_logs.append((record.name, record.getMessage()))
-
-    rcap = _RawCap()
-    for lg_name in ("ark.handle", "ark.statestore", "ark.shutdown"):
-        logging.getLogger(lg_name).addHandler(rcap)
-    try:
-        d_raw = tmpdir("raw-plain-")
-        (d_raw / statestore.DB_FILE).write_bytes(b"BAD-DB")
-        fake_eng = types.SimpleNamespace(state=types.SimpleNamespace(store=StateStore(d_raw)))
-        handle._already_alerted(fake_eng, "2026-11-29", "k1")
-        handle._mark_alerted(fake_eng, "2026-11-29", "k1")
-        shutdown.ShutdownExecutionFSM(eng_bad, t_cut)._pre_report(fail_open=True)
-        shutdown.ShutdownExecutionFSM(eng_bad, t_cut)._pre_report(fail_open=False)
-    finally:
-        for lg_name in ("ark.handle", "ark.statestore", "ark.shutdown"):
-            logging.getLogger(lg_name).removeHandler(rcap)
+    rcap = _Cap("ark.handle", "ark.statestore", "ark.shutdown", level=logging.WARNING)
+    d_raw = tmpdir("raw-plain-")
+    (d_raw / statestore.DB_FILE).write_bytes(b"BAD-DB")
+    fake_eng = types.SimpleNamespace(state=types.SimpleNamespace(store=StateStore(d_raw)))
+    handle._already_alerted(fake_eng, "2026-11-29", "k1")
+    handle._mark_alerted(fake_eng, "2026-11-29", "k1")
+    shutdown.ShutdownExecutionFSM(eng_bad, t_cut)._pre_report(fail_open=True)
+    shutdown.ShutdownExecutionFSM(eng_bad, t_cut)._pre_report(fail_open=False)
+    raw_logs = [(r.name, r.msg) for r in rcap.rows]
 
     # 去掉异常细节括号内容后检查本轮新增/修正日志模板原文（不含 WAL / 进程 等术语）
     import re as _re
@@ -1779,62 +1568,31 @@ def _part_claude_audit_regressions():
 def _part_evidence_import_error_shutdown():
     """⑩ evidence 模块导入失败（ImportError）绝不阻塞 08:30 GO_CUT 或正常关机（on_enter_staging import 在 try 内）。"""
     import ark_relay.features as feats_pkg
-    from ark_relay.core import engine as engine_mod
-    from ark_relay.core.config import SERVER_TZ, Config
-    from ark_relay.core.ledger import State
+    from ark_relay.core.config import SERVER_TZ
     from ark_relay.features import hardlock, shutdown
 
-    def _build_env(*, boot_at: datetime, ledger_entry: dict, mark_report: bool = False):
-        base = tmpdir("evidence-import-err-")
-        mas = base / "AUTO-MAS"
-        (mas / "config").mkdir(parents=True)
-        sd = base / "state"
-        sd.mkdir()
-        _mas_config(mas, [("qa", "早班", "09:00", "s1", {"AfterAccomplish": "NoAction"})],
-                    (("s1", "MAA", r"D:\MAA"),))
-        st = State(sd)
-        st.ledger_path("2026-11-29").write_text(json.dumps(ledger_entry) + "\n", encoding="utf-8")
+    def _build_env(*, boot_at: datetime, ran: tuple[datetime, datetime], mark_report: bool = False):
+        """MAA ran OK over `ran` on 11-29: (engine, power-offs)."""
+        _, st, cfg = _shift_env("evidence-import-err-", [("qa", "早班", "09:00", "s1", {"AfterAccomplish": "NoAction"})],
+                                shutdown_after_run=True, shutdown_min_uptime=600, report_before_shutdown=True)
+        _ledger_ok(st, *ran)
         if mark_report:
             st.mark_report_sent("2026-11-29")
-        cfg = Config(
-            history_dir=base / "hist", state_dir=sd, automas_dir=mas,
-            shutdown_after_run=True, shutdown_min_uptime=600, report_before_shutdown=True,
-        )
-        offs: list[int] = []
-        eng = engine_mod.Engine(
-            cfg,
-            source=types.SimpleNamespace(fetch=lambda _s: []),
-            state=st,
-            notifier=types.SimpleNamespace(send=lambda *a, **k: []),
-        )
-        eng._pending_restored = True
-        eng._handled_any = True
-        eng._started_at = boot_at
-        eng._boot_time = lambda _n=None: boot_at
-        eng._scripts_running = lambda: False
-        eng._power_off = lambda: (offs.append(1), True)[1]
-        eng._abort_power_off = lambda: 0
+        eng, offs = _engine(st, cfg, boot_at, types.SimpleNamespace(send=lambda *a, **k: []))
         eng.send_daily_now = lambda mark=True, label="": True
         return eng, offs
 
     def _run_with_broken_evidence(fn):
-        warns: list[str] = []
-
-        class _WarnCap(logging.Handler):
-            def emit(self, record):
-                if record.levelno == logging.WARNING:
-                    warns.append(record.getMessage())
-
-        wcap = _WarnCap()
+        """fn() with `import ark_relay.features.evidence` failing: (its result, the WARNINGs shutdown logged)."""
+        wcap = _Cap("ark.shutdown", level=logging.WARNING)
         had_attr = hasattr(feats_pkg, "evidence")
         saved_attr = getattr(feats_pkg, "evidence", None)
         if had_attr:
             delattr(feats_pkg, "evidence")
-        shutdown.log.addHandler(wcap)
         try:
             with mock.patch.dict(sys.modules, {"ark_relay.features.evidence": None}), \
                     mock.patch("ark_relay.features.collect_retry.maybe_run", lambda *a, **k: False):
-                return fn(), warns
+                return fn(), [r.msg for r in wcap.rows if r.level == "WARNING"]
         finally:
             shutdown.log.removeHandler(wcap)
             if had_attr:
@@ -1844,12 +1602,7 @@ def _part_evidence_import_error_shutdown():
     t_cut = datetime(2026, 11, 29, 8, 30, tzinfo=SERVER_TZ)
     eng_cut, offs_cut = _build_env(
         boot_at=datetime(2026, 11, 28, 21, 20, tzinfo=SERVER_TZ),
-        ledger_entry={
-            "script": "MAA", "user": "ark", "run_id": "2026-11-29/ark/MAA-03-00-00",
-            "started": datetime(2026, 11, 29, 3, 0, tzinfo=SERVER_TZ).isoformat(),
-            "finished": datetime(2026, 11, 29, 3, 40, tzinfo=SERVER_TZ).isoformat(),
-            "ok": True,
-        },
+        ran=(datetime(2026, 11, 29, 3, 0, tzinfo=SERVER_TZ), datetime(2026, 11, 29, 3, 40, tzinfo=SERVER_TZ)),
     )
     with mock.patch.object(hardlock, "active", lambda *a, **k: True):
         v_cut = shutdown.decide(eng_cut, t_cut)
@@ -1863,12 +1616,7 @@ def _part_evidence_import_error_shutdown():
     t_norm = datetime(2026, 11, 29, 9, 35, tzinfo=SERVER_TZ)
     eng_norm, offs_norm = _build_env(
         boot_at=datetime(2026, 11, 29, 8, 45, tzinfo=SERVER_TZ),
-        ledger_entry={
-            "script": "MAA", "user": "ark", "run_id": "2026-11-29/ark/MAA-09-00-00",
-            "started": datetime(2026, 11, 29, 9, 0, tzinfo=SERVER_TZ).isoformat(),
-            "finished": datetime(2026, 11, 29, 9, 20, tzinfo=SERVER_TZ).isoformat(),
-            "ok": True,
-        },
+        ran=(datetime(2026, 11, 29, 9, 0, tzinfo=SERVER_TZ), datetime(2026, 11, 29, 9, 20, tzinfo=SERVER_TZ)),
         mark_report=True,
     )
     with mock.patch.object(hardlock, "active", lambda *a, **k: False):
@@ -1886,108 +1634,95 @@ def _part_wave2_no_stale_no_silence():
     relay.log.1 在却读不了不吞；轮转提示多线程同时收尾只报一次。"""
     from ark_relay.core import statestore
 
-    class _Cap(logging.Handler):
-        def __init__(self):
-            super().__init__(logging.DEBUG)
-            self.rows: list = []
-
-        def emit(self, record):
-            self.rows.append((record.levelname, record.getMessage()))
-
-    cap = _Cap()
-    statestore.log.addHandler(cap)
-    old_level = statestore.log.level
+    cap = _Cap("ark.statestore", level=logging.DEBUG)
     statestore.log.setLevel(logging.DEBUG)
-    try:
-        print("[1. 只读巡检（另一进程）：-wal 有数据、快照拷不出来 -> 抛 StateCorruptError，绝不 immutable=1 读主库旧状态]")
-        d = tmpdir("w2-ro-snap-")
-        statestore.StateStore(d).set("modes", "alarm_hold", {"until": "x"})
-        db = d / statestore.DB_FILE
-        statestore._LAST_GOOD.pop(str(db), None)          # 巡检是另一个进程：没读到过
-        immut: list = []
-        real_open_ro = statestore._open_conn_readonly
 
-        def spy_open_ro(path, *, immutable=False):
-            immut.append(immutable)
-            return real_open_ro(path, immutable=immutable)
+    print("[1. 只读巡检（另一进程）：-wal 有数据、快照拷不出来 -> 抛 StateCorruptError，绝不 immutable=1 读主库旧状态]")
+    d = tmpdir("w2-ro-snap-")
+    statestore.StateStore(d).set("modes", "alarm_hold", {"until": "x"})
+    db = d / statestore.DB_FILE
+    statestore._LAST_GOOD.pop(str(db), None)          # 巡检是另一个进程：没读到过
+    immut: list = []
+    real_open_ro = statestore._open_conn_readonly
 
-        def snap_fails(path):
-            raise OSError(5, "快照拷不出来")
+    def spy_open_ro(path, *, immutable=False):
+        immut.append(immutable)
+        return real_open_ro(path, immutable=immutable)
 
-        cap.rows.clear()
-        with mock.patch.object(statestore, "_wal_has_data", lambda p: True), \
-                mock.patch.object(statestore, "_read_kv_via_temp_snapshot", snap_fails), \
-                mock.patch.object(statestore, "_open_conn_readonly", spy_open_ro):
-            got = []
-            for _ in range(2):
-                try:
-                    got.append(statestore.StateStore(d, read_only=True).get("modes", "alarm_hold"))
-                except statestore.StateCorruptError as exc:
-                    got.append(type(exc).__name__)
-        check("两次读都抛 StateCorruptError（不给空表、不给旧状态）", got, ["StateCorruptError", "StateCorruptError"])
-        check("一次都没用 immutable=1 去读主库", True in immut, False)
-        check("第一次就一条 ERROR，第二次不重复", [lv for lv, _ in cap.rows if lv in ("WARNING", "ERROR")], ["ERROR"])
-        check("ERROR 说了读不出、不当空表", any("读不出来" in m and "不当空的" in m for _, m in cap.rows), True)
-        cap.rows.clear()
-        check("能读了照常读到", statestore.StateStore(d, read_only=True).get("modes", "alarm_hold"), {"until": "x"})
-        check("读回来记一条 INFO", [lv for lv, m in cap.rows if "读回来了" in m], ["INFO"])
+    def snap_fails(path):
+        raise OSError(5, "快照拷不出来")
 
-        print("\n[2. 本进程读过：读不出时给上次读到的真内容，同样首次就 ERROR]")
-        st = statestore.StateStore(d)
-        st.get("modes", "alarm_hold")
-        cap.rows.clear()
-        locked_err = sqlite3.OperationalError("database is locked")
-        with mock.patch.object(statestore, "_open_conn", side_effect=locked_err), \
-                mock.patch.object(statestore, "LOCK_WAITS", (0.0, 0.0, 0.0)):
-            check("读不出：拿到的是上次读到的那份", statestore.StateStore(d).get("modes", "alarm_hold"), {"until": "x"})
-        check("一条 ERROR（不压 10 分钟）", [lv for lv, _ in cap.rows if lv in ("WARNING", "ERROR")], ["ERROR"])
-        check("UNREAD_WARN_S 已删", hasattr(statestore, "UNREAD_WARN_S"), False)
-        statestore.StateStore(d).get("modes", "alarm_hold")
+    cap.rows.clear()
+    with mock.patch.object(statestore, "_wal_has_data", lambda p: True), \
+            mock.patch.object(statestore, "_read_kv_via_temp_snapshot", snap_fails), \
+            mock.patch.object(statestore, "_open_conn_readonly", spy_open_ro):
+        got = []
+        for _ in range(2):
+            try:
+                got.append(statestore.StateStore(d, read_only=True).get("modes", "alarm_hold"))
+            except statestore.StateCorruptError as exc:
+                got.append(type(exc).__name__)
+    check("两次读都抛 StateCorruptError（不给空表、不给旧状态）", got, ["StateCorruptError", "StateCorruptError"])
+    check("一次都没用 immutable=1 去读主库", True in immut, False)
+    check("第一次就一条 ERROR，第二次不重复", [r.level for r in cap.rows if r.level in ("WARNING", "ERROR")], ["ERROR"])
+    check("ERROR 说了读不出、不当空表", any("读不出来" in r.msg and "不当空的" in r.msg for r in cap.rows), True)
+    cap.rows.clear()
+    check("能读了照常读到", statestore.StateStore(d, read_only=True).get("modes", "alarm_hold"), {"until": "x"})
+    check("读回来记一条 INFO", [r.level for r in cap.rows if "读回来了" in r.msg], ["INFO"])
 
-        print("\n[3. 一下下的锁（杀毒扫描）先等过去：不报 ERROR，读到最新]")
-        real_open = statestore._open_conn
-        tries = {"n": 0}
+    print("\n[2. 本进程读过：读不出时给上次读到的真内容，同样首次就 ERROR]")
+    st = statestore.StateStore(d)
+    st.get("modes", "alarm_hold")
+    cap.rows.clear()
+    locked_err = sqlite3.OperationalError("database is locked")
+    with mock.patch.object(statestore, "_open_conn", side_effect=locked_err), \
+            mock.patch.object(statestore, "LOCK_WAITS", (0.0, 0.0, 0.0)):
+        check("读不出：拿到的是上次读到的那份", statestore.StateStore(d).get("modes", "alarm_hold"), {"until": "x"})
+    check("一条 ERROR（不压 10 分钟）", [r.level for r in cap.rows if r.level in ("WARNING", "ERROR")], ["ERROR"])
+    check("UNREAD_WARN_S 已删", hasattr(statestore, "UNREAD_WARN_S"), False)
+    statestore.StateStore(d).get("modes", "alarm_hold")
 
-        def flaky_open(path, *, init=False):
-            tries["n"] += 1
-            if tries["n"] == 1:
-                raise sqlite3.OperationalError("database is locked")
-            return real_open(path, init=init)
+    print("\n[3. 一下下的锁（杀毒扫描）先等过去：不报 ERROR，读到最新]")
+    real_open = statestore._open_conn
+    tries = {"n": 0}
 
-        cap.rows.clear()
-        with mock.patch.object(statestore, "_open_conn", flaky_open), \
-                mock.patch.object(statestore, "LOCK_WAITS", (0.0, 0.0, 0.0)):
-            check("锁一下就放：读到的是库里的", statestore.StateStore(d).get("modes", "alarm_hold"), {"until": "x"})
-        check("等过去的锁不报 ERROR/WARNING", [lv for lv, _ in cap.rows if lv in ("WARNING", "ERROR")], [])
-        check("确实重试了", tries["n"], 2)
+    def flaky_open(path, *, init=False):
+        tries["n"] += 1
+        if tries["n"] == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return real_open(path, init=init)
 
-        print("\n[4. 坏库另存：state.db 连同 -wal/-shm 一起另存]")
-        d4 = tmpdir("w2-aside-")
-        bad = d4 / statestore.DB_FILE
-        bad.write_bytes(b"not sqlite")
-        (d4 / (statestore.DB_FILE + "-wal")).write_bytes(b"wal-bytes")
-        (d4 / (statestore.DB_FILE + "-shm")).write_bytes(b"shm-bytes")
-        said = statestore.set_aside(bad, bad.stat().st_mtime, said={})
-        copies = sorted(f.name.split(".corrupt-")[1][15:] for f in d4.glob("state.db.corrupt-*"))
-        check("主库、-wal、-shm 三份都另存了", copies, ["", "-shm", "-wal"])
-        check("-wal 另存的是原字节", [f.read_bytes() for f in d4.glob("state.db.corrupt-*-wal")], [b"wal-bytes"])
-        check("回执说另存到哪", "旧内容已另存为" in (said or ""), True)
+    cap.rows.clear()
+    with mock.patch.object(statestore, "_open_conn", flaky_open), \
+            mock.patch.object(statestore, "LOCK_WAITS", (0.0, 0.0, 0.0)):
+        check("锁一下就放：读到的是库里的", statestore.StateStore(d).get("modes", "alarm_hold"), {"until": "x"})
+    check("等过去的锁不报 ERROR/WARNING", [r.level for r in cap.rows if r.level in ("WARNING", "ERROR")], [])
+    check("确实重试了", tries["n"], 2)
 
-        print("\n[5. state.db 里有不认识的分区：不读，但记一条 WARNING，不静默丢]")
-        d5 = tmpdir("w2-stray-")
-        statestore.StateStore(d5).set("modes", "alarm_hold", None)
-        with sqlite3.connect(d5 / statestore.DB_FILE) as c:
-            c.execute("INSERT INTO kv VALUES ('w2_future_section', 'k', '1', 'now')")
-        c.close()
-        cap.rows.clear()
-        statestore._LAST_GOOD.pop(str(d5 / statestore.DB_FILE), None)
-        statestore.StateStore(d5).section("modes")
-        statestore.StateStore(d5).section("modes")
-        check("一条 WARNING 点名那个分区", [(lv, "w2_future_section" in m) for lv, m in cap.rows if lv == "WARNING"],
-              [("WARNING", True)])
-    finally:
-        statestore.log.removeHandler(cap)
-        statestore.log.setLevel(old_level)
+    print("\n[4. 坏库另存：state.db 连同 -wal/-shm 一起另存]")
+    d4 = tmpdir("w2-aside-")
+    bad = d4 / statestore.DB_FILE
+    bad.write_bytes(b"not sqlite")
+    (d4 / (statestore.DB_FILE + "-wal")).write_bytes(b"wal-bytes")
+    (d4 / (statestore.DB_FILE + "-shm")).write_bytes(b"shm-bytes")
+    said = statestore.set_aside(bad, bad.stat().st_mtime, said={})
+    copies = sorted(f.name.split(".corrupt-")[1][15:] for f in d4.glob("state.db.corrupt-*"))
+    check("主库、-wal、-shm 三份都另存了", copies, ["", "-shm", "-wal"])
+    check("-wal 另存的是原字节", [f.read_bytes() for f in d4.glob("state.db.corrupt-*-wal")], [b"wal-bytes"])
+    check("回执说另存到哪", "旧内容已另存为" in (said or ""), True)
+
+    print("\n[5. state.db 里有不认识的分区：不读，但记一条 WARNING，不静默丢]")
+    d5 = tmpdir("w2-stray-")
+    statestore.StateStore(d5).set("modes", "alarm_hold", None)
+    with sqlite3.connect(d5 / statestore.DB_FILE) as c:
+        c.execute("INSERT INTO kv VALUES ('w2_future_section', 'k', '1', 'now')")
+    c.close()
+    cap.rows.clear()
+    statestore._LAST_GOOD.pop(str(d5 / statestore.DB_FILE), None)
+    statestore.StateStore(d5).section("modes")
+    statestore.StateStore(d5).section("modes")
+    check("一条 WARNING 点名那个分区", [(r.level, "w2_future_section" in r.msg) for r in cap.rows if r.level == "WARNING"],
+          [("WARNING", True)])
 
     print("\n[6. tail_bytes：relay.log.1 不在是没有更早的；在却读不了就抛，不吞]")
     d6 = tmpdir("w2-tail-")
@@ -1995,46 +1730,26 @@ def _part_wave2_no_stale_no_silence():
     lf.write_bytes(b"new\n")
     check("没有 .1：只回当前文件", statestore.tail_bytes(lf, 100), (b"new\n", False))
     (d6 / "relay.log.1").mkdir()
-    try:
-        statestore.tail_bytes(lf, 100)
-        raised = ""
-    except OSError as exc:
-        raised = type(exc).__name__
-    check(".1 在却读不了：抛 OSError", bool(raised), True)
+    check(".1 在却读不了：抛 OSError", bool(_raised(lambda: statestore.tail_bytes(lf, 100), OSError)), True)
 
     print("\n[7. RelayLogHandler：8 个线程同时收尾，待报的轮转提示只报一次]")
     d7 = tmpdir("w2-rlh-")
     h = statestore.RelayLogHandler(d7 / "relay.log")
-    seen: list = []
-
-    class _Pend(logging.Handler):
-        def emit(self, record):
-            if "W2-PENDING-ONCE" in record.getMessage():
-                seen.append(record.thread)
-
-    ph = _Pend()
-    statestore._log_logfile.addHandler(ph)
-    lf_level = statestore._log_logfile.level
+    pend = _Cap("ark.logfile", level=logging.DEBUG)
     statestore._log_logfile.setLevel(logging.DEBUG)
     try:
         h._pending = (logging.INFO, "W2-PENDING-ONCE")
         gate = threading.Barrier(8)
         rec = logging.LogRecord("ark.x", logging.INFO, __file__, 1, "line", None, None)
 
-        def go():
+        def go(_i: int) -> None:
             gate.wait()
             h.handle(rec)
 
-        ts = [threading.Thread(target=go) for _ in range(8)]
-        for t in ts:
-            t.start()
-        for t in ts:
-            t.join()
-        check("只报了一次", len(seen), 1)
+        _all_at_once(go, 8)
+        check("只报了一次", len([r for r in pend.rows if "W2-PENDING-ONCE" in r.msg]), 1)
         check("报完清空、没卡在报告中", (h._pending, h._reporting), (None, False))
     finally:
-        statestore._log_logfile.removeHandler(ph)
-        statestore._log_logfile.setLevel(lf_level)
         h.close()
 
 

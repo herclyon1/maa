@@ -4,18 +4,11 @@ from __future__ import annotations
 # ruff: noqa: PLC0415
 import sys
 from pathlib import Path
+from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _parts import check, fails, fx_dir, require, run_parts, tmpdir
-
-_SHARED = (check, fails, fx_dir, require, tmpdir)
-
-
-
-
-from _fakes import _Stub
-
-
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _fakes import Grab2 as Lines, _LogGrab, _Notifier, _Stub
+from _parts import check, fx_dir, run_parts, tmpdir
 
 
 def _part_mc_system_fixes():
@@ -26,8 +19,6 @@ def _part_mc_system_fixes():
     import threading
     import time
     import types
-
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
     class ServiceFramework:
         def __init__(self, args):
@@ -43,18 +34,8 @@ def _part_mc_system_fixes():
                  "win32process", "pythoncom"):
         sys.modules.setdefault(name, _Stub(name))
 
-    cwd = os.getcwd()
-    import service  # it changes the working directory to relay/
+    import service  # it changes the working directory to relay/ (run_parts puts it back)
     from ark_relay.features import procwatch
-    os.chdir(cwd)
-
-    class Lines(logging.Handler):
-        def __init__(self):
-            super().__init__(logging.DEBUG)
-            self.got = []
-
-        def emit(self, r):
-            self.got.append((r.levelno, r.getMessage()))
 
     print("[1. Windows 关机：SvcShutdown → SvcStop 说是关机；主线程等停止前那份状态推完再结束进程]")
     svc = service.ArkRelayService(["ark-relay"])
@@ -67,44 +48,36 @@ def _part_mc_system_fixes():
 
     svc._push_state = slow_push
     svc.main = lambda: None
-    real_exit = os._exit
     os._exit = lambda code: events.append(("exit", code))
     h = Lines()
     service.log.addHandler(h)
     service.log.setLevel(logging.INFO)
-    try:
-        t = threading.Thread(target=svc.SvcShutdown)
-        t.start()
-        time.sleep(0.1)          # SvcStop is inside its push, as on the machine
-        svc.SvcDoRun()
-        t.join(2)
-    finally:
-        os._exit = real_exit
-        service.log.removeHandler(h)
+    t = threading.Thread(target=svc.SvcShutdown)
+    t.start()
+    time.sleep(0.1)          # SvcStop is inside its push, as on the machine
+    svc.SvcDoRun()
+    t.join(2)
+    # Disarm the real 15 s hard exit SvcStop armed: run_parts would wait for it, and once os._exit is
+    # put back it would end the whole test file if the file ran on that long.
+    for timer in threading.enumerate():
+        if isinstance(timer, threading.Timer) and timer.function is service._force_exit:
+            timer.cancel()
     check("停止前那份推完了才结束进程", [e[0] for e in events], ["pushed", "exit"])
-    check("SvcStop 说了是 Windows 关机", [m for _, m in h.got if m.startswith("收到停止通知")], ["收到停止通知（Windows 关机）"])
+    check("SvcStop 说了是 Windows 关机", [m for _, m in h.recs if m.startswith("收到停止通知")], ["收到停止通知（Windows 关机）"])
 
     print("[1b. 清单-1108 A-07：第二次停止（关机消息和停止请求两个线程都来了）不再推一遍、不再挂第二个强退]")
     h2 = Lines()
     service.log.addHandler(h2)
     timers = []
-    real_timer = service.threading.Timer
-    service.threading.Timer = lambda *a, **k: timers.append(a) or types.SimpleNamespace(daemon=True, start=lambda: None)
-    try:
+    with mock.patch.object(service.threading, "Timer",
+                           lambda *a, **k: timers.append(a) or types.SimpleNamespace(daemon=True, start=lambda: None)):
         svc.SvcStop()
-    finally:
-        service.threading.Timer = real_timer
-        service.log.removeHandler(h2)
-    check("第二次：没再推、没再挂强退，只记一行",
-          ([e for e in events if e[0] == "pushed"], timers, [m for _, m in h2.got if m.startswith("又收到一次停止")]),
-          ([("pushed", "停止前")], [], ["又收到一次停止（Windows 关机），第一次的停止还在做"]))
-    fresh = service.ArkRelayService(["ark-relay"])
-    fresh._push_state = lambda why: (_ for _ in ()).throw(AssertionError("the hard exit must be armed before this"))
-    service.threading.Timer = lambda *a, **k: timers.append(a) or types.SimpleNamespace(daemon=True, start=lambda: None)
-    try:
+        check("第二次：没再推、没再挂强退，只记一行",
+              ([e for e in events if e[0] == "pushed"], timers, [m for _, m in h2.recs if m.startswith("又收到一次停止")]),
+              ([("pushed", "停止前")], [], ["又收到一次停止（Windows 关机），第一次的停止还在做"]))
+        fresh = service.ArkRelayService(["ark-relay"])
+        fresh._push_state = lambda why: (_ for _ in ()).throw(AssertionError("the hard exit must be armed before this"))
         fresh.SvcStop()
-    finally:
-        service.threading.Timer = real_timer
     check("强退在停止前那份推送之前就挂上了", [t[0] for t in timers], [15])
 
     print("\n[2. 纯 Win32 进程监听异常：diag 行标明 winproc-snapshot 后端且零 WMI/tasklist/wevtutil]")
@@ -130,17 +103,14 @@ def _part_mc_system_fixes():
                       plugin_paths=lambda: {}, active=True)
     h = Lines()
     wd.log.addHandler(h)
-    try:
-        dog.tick(1, "")
-        (debug / "go-service.stderr.log").write_text("Exception 0xc0000005 0x0 0x0 0x0\n", encoding="utf-8")
-        clock[0] += 31
-        dog.tick(2, "")
-        clock[0] += 31
-        dog.tick(3, "")
-    finally:
-        wd.log.removeHandler(h)
+    dog.tick(1, "")
+    (debug / "go-service.stderr.log").write_text("Exception 0xc0000005 0x0 0x0 0x0\n", encoding="utf-8")
+    clock[0] += 31
+    dog.tick(2, "")
+    clock[0] += 31
+    dog.tick(3, "")
     check("结束过一次", len(sent) >= 1, True)
-    check("说了它还在", [lvl for lvl, m in h.got if "命令说成功了" in m and "还在" in m], [logging.WARNING])
+    check("说了它还在", [lvl for lvl, m in h.recs if "命令说成功了" in m and "还在" in m], [logging.WARNING])
 
     print("\n[5. 桌面助手：click_text 点之前说点的是哪一整行]")
     from ark_relay.core import desktop as dk
@@ -152,14 +122,15 @@ def _part_selfcheck_main():
 once; the daily report gets the two relay lines a person used to run by hand.
     """
     import copy
+    import logging
+    import os
     import tempfile
     import types
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from ark_relay.features import selfcheck
     from ark_relay.core import mastercfg as mascontract, texts
     from ark_relay.core.notify import route_of
-    from ark_relay.features import commands
+    from ark_relay.features import commands, errwatch
 
     MACHINE_SCRIPTS = {
         "754d129e-d587-435b-b75f-a0b91aac7020": {
@@ -189,10 +160,7 @@ once; the daily report gets the two relay lines a person used to run by hand.
     launchers = {"D:\\Wuthering Waves\\launcher.exe"}      # the files that exist on the fake machine
     selfcheck._is_file = lambda p: p in launchers
 
-    from _fakes import _Notifier
-
     with tempfile.TemporaryDirectory() as td:
-        import os
         os.environ["ARK_LOG_FILE"] = str(Path(td) / "log" / "relay.log")
         cfg = types.SimpleNamespace(automas_dir=td, state_dir=Path(td) / "state", history_dir=td,
                                     phone_topic="ark-x", phone_pin="1234")
@@ -202,6 +170,10 @@ once; the daily report gets the two relay lines a person used to run by hand.
                     # The AUTO-MAS settings check reads config files; test_mas.py covers it.
                     contract=lambda automas_dir: mascontract.Result([], [], 1),
                     virt=lambda: "VBS=0 HV=False")
+
+        def bad_names(**over) -> list[str]:
+            """The checks that do not hold (ok is False) on the good machine with `over` in place."""
+            return [c.name for c in selfcheck.run(cfg, **dict(good, **over)) if c.ok is False]
 
         print("[一切正常：全部成立、不报警]")
         cs = selfcheck.run(cfg, **good)
@@ -221,18 +193,16 @@ once; the daily report gets the two relay lines a person used to run by hand.
         dep = [c for c in cs if c.name == "调度程序的后台程序在跑"][0]
         check("后台程序那项判不了，不算不成立", dep.ok, None)
         check("进程表那项说明后台程序判不了", any("判不了" in c.detail for c in cs if c.ok is False))
-        rows_ok = [(1, "python.exe other.py")]
-        cs = selfcheck.run(cfg, **dict(good, procs=lambda: rows_ok))
-        check("读得到进程表、后台不在才算不成立", [c.name for c in cs if c.ok is False], ["调度程序的后台程序在跑"])
-        # OK-WW's script is a main.py too (preupdate_okww.py); it is not the AUTO-MAS backend.
-        okww = [(7, r"D:\ark\okww\data\apps\ok-ww\python\python.exe D:\ark\okww\data\apps\ok-ww\working\main.py -t 2 -e")]
-        cs = selfcheck.run(cfg, **dict(good, procs=lambda: okww))
-        check("OK-WW's main.py is not taken for the backend", [c.name for c in cs if c.ok is False], ["调度程序的后台程序在跑"])
-        machine = [(5088, r"D:\ark\automas\runtime\environment\venv\Scripts\python.exe main.py")]  # test_procs.py
-        cs = selfcheck.run(cfg, **dict(good, procs=lambda: machine))
-        check("the machine's backend line (10-10) still counts", [c.name for c in cs if c.ok is False], [])
-        cs = selfcheck.run(cfg, **dict(good, procs=lambda: [(9, "d:/ARK/AutoMAS/repo/MAIN.PY")]))
-        check("/ and case do not matter", [c.name for c in cs if c.ok is False], [])
+        for label, rows, want in (
+                ("读得到进程表、后台不在才算不成立", [(1, "python.exe other.py")], ["调度程序的后台程序在跑"]),
+                # OK-WW's script is a main.py too (preupdate_okww.py); it is not the AUTO-MAS backend.
+                ("OK-WW's main.py is not taken for the backend",
+                 [(7, r"D:\ark\okww\data\apps\ok-ww\python\python.exe D:\ark\okww\data\apps\ok-ww\working\main.py -t 2 -e")],
+                 ["调度程序的后台程序在跑"]),
+                ("the machine's backend line (10-10) still counts",       # test_procs.py
+                 [(5088, r"D:\ark\automas\runtime\environment\venv\Scripts\python.exe main.py")], []),
+                ("/ and case do not matter", [(9, "d:/ARK/AutoMAS/repo/MAIN.PY")], [])):
+            check(label, bad_names(procs=lambda rows=rows: rows), want)
 
         print("\n[10-01..10-05 那种机器：没装 Pillow，读长图每次都 ModuleNotFoundError]")
         cs = selfcheck.run(cfg, **dict(good, has_module=lambda m: m != "PIL"))
@@ -252,8 +222,8 @@ once; the daily report gets the two relay lines a person used to run by hand.
         miss = [c for c in cs if not c.ok]
         check("another hypervisor holds VT-x: fails too", [(c.name, c.ok) for c in miss], [(selfcheck.VIRT_NAME, False)])
         check("that detail is plain words too", [texts.plain(c.detail) for c in miss if texts.plain(c.detail)], [])
-        cs = selfcheck.run(cfg, **dict(good, virt=lambda: "VBS=1 HV=False"))
-        check("configured but not running (needs a reboot): holds", [c.name for c in cs if not c.ok], [])
+        check("configured but not running (needs a reboot): holds",
+              [c.name for c in selfcheck.run(cfg, **dict(good, virt=lambda: "VBS=1 HV=False")) if not c.ok], [])
 
         def _no_pwsh():
             raise FileNotFoundError(2, "pwsh")
@@ -287,32 +257,19 @@ once; the daily report gets the two relay lines a person used to run by hand.
         changed = copy.deepcopy(MACHINE_SCRIPTS)
         del next(v for v in changed.values() if v["Info"]["Name"] == "OK-WW")["Game"]["IfAutoUpdate"]
         mas_scripts = {"data": changed}
-        cs = selfcheck.run(cfg, **good)
-        check("a setting missing from the answer fails too", [c.name for c in cs if c.ok is False], [UPD])
+        check("a setting missing from the answer fails too", bad_names(), [UPD])
         mas_scripts = {"data": {k: v for k, v in MACHINE_SCRIPTS.items() if v["Info"]["Name"] != "OK-WW"}}
-        cs = selfcheck.run(cfg, **good)
-        check("no OK-WW script: fails", [c.name for c in cs if c.ok is False], [UPD])
+        check("no OK-WW script: fails", bad_names(), [UPD])
         mas_scripts = ConnectionRefusedError(61, "Connection refused")
         cs = selfcheck.run(cfg, **dict(good, mas_up=lambda: False))
         check("AUTO-MAS not answering: one failure (its own line), this one cannot be judged",
               ([c.name for c in cs if c.ok is False], [c.ok for c in cs if c.name == UPD]), (["调度程序有应答"], [None]))
         mas_scripts = TimeoutError("timed out")
-        cs = selfcheck.run(cfg, **good)
-        check("answers the probe but not this read: fails", [c.name for c in cs if c.ok is False], [UPD])
+        check("answers the probe but not this read: fails", bad_names(), [UPD])
         mas_scripts = {"data": MACHINE_SCRIPTS}
 
         print("\n[report：不成立就群报一条，全成立不报]")
-        import logging
-        from ark_relay.features import errwatch
-
-        class _Rec(logging.Handler):
-            def __init__(self):
-                super().__init__()
-                self.records = []
-
-            def emit(self, record):
-                self.records.append(record)
-        rec = _Rec()
+        rec = _LogGrab()
         selfcheck.log.addHandler(rec)
         selfcheck.log.setLevel(logging.INFO)
         n = _Notifier()
@@ -340,13 +297,9 @@ once; the daily report gets the two relay lines a person used to run by hand.
 
     print("\n[进程表读取：winproc 返回 UNKNOWN 时返回「读不到」(None)，不假装活着]")
     from ark_relay.core import desktop as procs, winproc as _wp
-    _real_find, _real_sleep = _wp.find_by_name, procs._sleep
     _wp.find_by_name = lambda names, *, cmdline_sub=None, exe_under=None: (_wp.ProcState.UNKNOWN, [])
     procs._sleep = lambda _s: None
-    try:
-        check("进程表不可读返回 None", procs.python_processes(warn=False), None)
-    finally:
-        _wp.find_by_name, procs._sleep = _real_find, _real_sleep
+    check("进程表不可读返回 None", procs.python_processes(warn=False), None)
 
     print("\n[日报两行：从当天 relay.log 来]")
     log = """09-17 08:45:28 WARNING ark.service  AUTO-MAS 接口不在，拉起它
@@ -371,8 +324,7 @@ once; the daily report gets the two relay lines a person used to run by hand.
     # relay.log unreadable: the section says so instead of vanishing (audit row selfcheck.py:207).
     missing = selfcheck.daily_section("2026-09-18", "/nonexistent/relay.log")
     check("missing log -> the section says it is missing", missing, "中继体检\n· 中继日志读不到（文件不在）")
-    import unittest.mock as _mock
-    with _mock.patch("ark_relay.core.statestore.tail_bytes", side_effect=PermissionError(13, "locked")):
+    with mock.patch("ark_relay.core.statestore.tail_bytes", side_effect=PermissionError(13, "locked")):
         check("locked log -> the section says it cannot be opened",
               selfcheck.daily_section("2026-09-18", "/locked/relay.log"),
               "中继体检\n· 中继日志读不到（被占用或没有权限）")
@@ -412,8 +364,6 @@ def _part_selfcheck_one_push():
     import logging
     import tempfile
 
-    ROOT = Path(__file__).resolve().parents[1]
-    sys.path.insert(0, str(ROOT))
     from ark_relay.core import texts
     from ark_relay.features import errwatch
     from ark_relay.features import selfcheck
@@ -469,63 +419,28 @@ def _part_replay():
     import shutil
     import tempfile
 
-    ROOT = Path(__file__).resolve().parents[1]
-    sys.path.insert(0, str(ROOT))
-    if str(Path(__file__).resolve().parent) not in sys.path:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from _parts import fx_dir
     from ark_relay.core import collector
 
-    REPLAY = fx_dir(ROOT, "replay")
-    FLOOR = 40          # minimum corpus size, see main()
+    REPLAY = fx_dir(Path(__file__), "replay")
+    FLOOR = 40          # minimum corpus size
     FIELDS = ("okww_steps", "okww_unreachable", "okww_error", "okww_farm", "okww_runs",
               "okww_stamina_spent", "okww_stamina_left", "maaend_name_mismatch", "tasks_failed",
               "tasks_done", "okww_exit_race", "maaend_unreachable", "maaend_unreachable_shape")
 
-    # The os module has PRIO_DARWIN_PROCESS from Python 3.12 on; deploy-relay.sh runs some of these scripts with
-    # the system python3 (3.9), where reading it raised AttributeError. 4 is its value in <sys/resource.h>.
-
-    def snapshot(rec) -> dict:
-        out = {"script": rec.script, "ok": rec.ok, "failed_tasks": rec.failed_tasks,
-               "duration_known": rec.duration_known}
-        for k in FIELDS:
-            if k in rec.raw:
-                out[k] = rec.raw[k]
-        return out
-
-    def cases() -> list[tuple[str, Path, Path, object]]:
-        """(label, record json, day root, expected) for every record, in the order they are checked."""
-        out = []
-        for exp_file in sorted(REPLAY.glob("*/*/expected.json")):
-            expected = json.loads(exp_file.read_text(encoding="utf-8"))
-            day_root = exp_file.parents[2]
-            for stem, want in expected.items():
-                out.append((f"{exp_file.parent.relative_to(REPLAY)}/{stem}", exp_file.parent / f"{stem}.json",
-                            day_root, want))
-        return out
-
     def judge(js: Path, day_root: Path):
         """What the collector makes of one record, as compared with expected.json."""
         rec = collector.parse_record(js, day_root)
-        return snapshot(rec) if rec else None
-
-    def judge_all(todo: list[tuple[str, Path, Path, object]]) -> list:
-        return [judge(js, day_root) for _, js, day_root, _ in todo]
-
-    def verdict_cases() -> list[tuple[str, Path, Path, dict, dict]]:
-        """(label, record json, day root, sidecar, expected) for every record a verdict.json names.
-        """
-        out = []
-        for vf in sorted(REPLAY.glob("*/*/verdict.json")):
-            for stem, spec in json.loads(vf.read_text(encoding="utf-8")).items():
-                out.append((f"{vf.parent.relative_to(REPLAY)}/{stem} (verdict)", vf.parent / f"{stem}.json",
-                            vf.parents[2], spec, spec.get("want") or {}))
+        if not rec:
+            return None
+        out = {"script": rec.script, "ok": rec.ok, "failed_tasks": rec.failed_tasks,
+               "duration_known": rec.duration_known}
+        out.update((k, rec.raw[k]) for k in FIELDS if k in rec.raw)
         return out
 
     def verdict_judge(js: Path, day_root: Path, spec: dict) -> dict:
         """What the outcome check makes of one record, with its sidecar files where the relay reads them."""
         from ark_relay.core.ledger import State
-        from ark_relay.features import handle, handle as verdict
+        from ark_relay.features import handle
         rec = collector.parse_record(js, day_root)
         with tempfile.TemporaryDirectory() as tmp:
             maaend = Path(tmp) / "maaend"
@@ -533,7 +448,7 @@ def _part_replay():
             for name in spec.get("maaend_debug") or []:
                 if not fnmatch.fnmatch(name, "20??-??-??-*.log"):
                     raise ValueError(f"{js.parent / 'verdict.json'}: {name!r} is not named the way MaaEnd "
-                                 "names its app log (2026-10-10-3.log), the relay would not read it")
+                                     "names its app log (2026-10-10-3.log), the relay would not read it")
                 dst = maaend / "debug" / name
                 shutil.copy(js.parent / name, dst)
                 # MaaEnd writes its log during the run: dated at the run's end, not at the copy
@@ -543,20 +458,19 @@ def _part_replay():
                                        "maa_dir": None, "state_dir": None})()
             eng.state = State(Path(tmp) / "state")
             eng.state.append_ledger(rec)
-            real_ship = handle._ship_evidence
             handle._ship_evidence = lambda eng, rec: None      # never upload from a test
-            try:
-                says = verdict._verify_outcome(eng, rec)
-            finally:
-                handle._ship_evidence = real_ship
+            says = handle._verify_outcome(eng, rec)
         return {"says": says.splitlines()[0] if says else None,
                 "maaend_no_self_exit": "maaend_no_self_exit" in rec.raw}
 
-    def main() -> int:
-        fails = []
-        todo = cases()
-        n = len(todo)
-        for (label, _, _, want), got in zip(todo, judge_all(todo), strict=True):
+    fails = []
+    n = 0
+    # (label, record json, day root, expected) for every record expected.json names
+    for exp_file in sorted(REPLAY.glob("*/*/expected.json")):
+        for stem, want in json.loads(exp_file.read_text(encoding="utf-8")).items():
+            n += 1
+            label = f"{exp_file.parent.relative_to(REPLAY)}/{stem}"
+            got = judge(exp_file.parent / f"{stem}.json", exp_file.parents[2])
             if got != want:
                 fails.append(label)
                 print(f"  ✗ {label}")
@@ -565,22 +479,22 @@ def _part_replay():
                         print(f"      {k}: 期望 {(want or {}).get(k)!r} 实际 {(got or {}).get(k)!r}")
             else:
                 print(f"  ✓ {label}")
-        for label, js, day_root, spec, want in verdict_cases():
-            got = verdict_judge(js, day_root, spec)
+    # (label, record json, day root, sidecar, expected) for every record a verdict.json names
+    for vf in sorted(REPLAY.glob("*/*/verdict.json")):
+        for stem, spec in json.loads(vf.read_text(encoding="utf-8")).items():
+            label, want = f"{vf.parent.relative_to(REPLAY)}/{stem} (verdict)", spec.get("want") or {}
+            got = verdict_judge(vf.parent / f"{stem}.json", vf.parents[2], spec)
             if got != want:
                 fails.append(label)
                 print(f"  ✗ {label}: 期望 {want!r} 实际 {got!r}")
             else:
                 print(f"  ✓ {label}")
-        if n < FLOOR:
-            fails.append(f"回放样本只找到 {n} 条（至少要有 {FLOOR} 条）"
+    if n < FLOOR:
+        fails.append(f"回放样本只找到 {n} 条（至少要有 {FLOOR} 条）"
                      "——语料库丢了、被 .gitignore 挡了，或者目录层级变了")
-            print(f"  ✗ 语料库只找到 {n} 条，期望至少 {FLOOR} 条")
-        print(f"\n回放 {n} 条，" + (f"FAILED: {len(fails)}" if fails else "all checks passed"))
-        return 1 if fails else 0
-
-    if __name__ == "__main__":
-        sys.exit(main())
+        print(f"  ✗ 语料库只找到 {n} 条，期望至少 {FLOOR} 条")
+    print(f"\n回放 {n} 条，" + (f"FAILED: {len(fails)}" if fails else "all checks passed"))
+    sys.exit(1 if fails else 0)
 
 
 if __name__ == "__main__":

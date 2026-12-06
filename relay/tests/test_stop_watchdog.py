@@ -5,10 +5,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _parts import check, fails, require, run_parts, tmpdir
-
-_SHARED = (check, fails, require, tmpdir)
+from _parts import check, run_parts, tmpdir
 
 
 def _part_stop_push_watchdog():
@@ -20,7 +17,6 @@ def _part_stop_push_watchdog():
     RELAY = Path(__file__).resolve().parents[1]
     ROOT = RELAY.parent
     sys.path.insert(0, str(RELAY))
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
     sys.path.insert(0, str(ROOT / "packaging" / "watchdog"))
 
     DATA = tmpdir()
@@ -30,26 +26,21 @@ def _part_stop_push_watchdog():
         os.environ.pop(_k, None)
     LOG = DATA / "relay.log"
 
-
     # ---------------------------------------------------------------- pywin32, faked
 
-    from _fakes import _module
-
+    from _fakes import Clock, _module
 
     class _Event:
         def __init__(self):
             self.set = False
 
-
     def _wait(evt, ms):
         return 0 if evt.set else 258
-
 
     win32service = _module(
         "win32service", SERVICE_ACCEPT_STOP=0x1, SERVICE_ACCEPT_PAUSE_CONTINUE=0x2, SERVICE_ACCEPT_SHUTDOWN=0x4,
         SERVICE_ACCEPT_PRESHUTDOWN=0x100, SERVICE_CONTROL_SHUTDOWN=0x5, SERVICE_CONTROL_PRESHUTDOWN=0xF,
         SERVICE_STOP_PENDING=3, SERVICE_AUTO_START=2)
-
 
     class ServiceFramework:
         """pywin32 311's win32serviceutil.ServiceFramework, the parts the watchdog relies on."""
@@ -76,10 +67,8 @@ def _part_stop_push_watchdog():
         def ReportServiceStatus(self, status, waitHint=5000, win32ExitCode=0, svcExitCode=0):  # noqa: N802
             self.statuses.append((status, waitHint))
 
-
     class _PyError(Exception):
         pass
-
 
     _module("pywintypes", error=_PyError)
     _module("servicemanager", LogMsg=lambda *a: None, EVENTLOG_INFORMATION_TYPE=4, PYS_SERVICE_STARTED=1)
@@ -91,14 +80,18 @@ def _part_stop_push_watchdog():
 
     import ark_watchdog as W
     import app_main
-    from ark_relay.features import phone
-    from ark_relay.features import errwatch
+    from ark_relay.core.config import SERVER_TZ
+    from ark_relay.core.notify import Notifier
+    from ark_relay.features import errwatch, phone
+
+    # stop_push 装上的 errwatch 把 WARNING 推群：测试里一个通道都没配，推不出去就一直留在队列里，
+    # stop_push 收尾的 errwatch.drain() 每次干等满 3 秒。换成「群收下了」的替身，推完 drain 即返回。
+    Notifier.send = lambda self, *a, **k: []
 
     # ---------------------------------------------------------------- relay.log
 
     def logline(stamp, msg, level="INFO", name="ark.service"):
         return f"{stamp} {level:<7} {name}  {msg}"
-
 
     START = "服务模式启动，监视 D:\\ark\\automas\\history（变更即处理，兜底 30 秒）"
     MARK = "中继代码版本 v20261011042937"
@@ -108,12 +101,9 @@ def _part_stop_push_watchdog():
         logline("10-11 14:25:10", "收到停止通知（Windows 关机）"),
     ]
 
-
-
     print("[a+b. the real stop_push writes its line into relay.log]")
     LOG.write_text("\n".join(BEFORE) + "\n", encoding="utf-8")
     published = []
-
 
     class FakeBox:
         """phone.Mailbox as stop_push builds it; publish succeeds unless told otherwise."""
@@ -128,7 +118,6 @@ def _part_stop_push_watchdog():
             if not FakeBox.ok:
                 self.last_error = "COS 403"
             return FakeBox.ok
-
 
     phone.Mailbox = FakeBox
     phone.state_payload = lambda cfg, state_dir: {"at": 1}
@@ -155,18 +144,16 @@ def _part_stop_push_watchdog():
     check("no marker after a failed push", phone.stop_pushed(DATA / "state"), False)
     check("the failure line is in relay.log",
           "状态没能上报到手机（停止前）：COS 403" in LOG.read_text(encoding="utf-8"), True)
-    _today = datetime.now(tz=__import__("ark_relay.core.config", fromlist=["SERVER_TZ"]).SERVER_TZ).strftime("%Y-%m-%d")
+    _today = datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d")
     check("errwatch took the failure line (it goes to the group)",
           any("状态没能上报到手机" in str(r.get("line")) for r in errwatch.day_faults(DATA / "state", _today)), True)
     FakeBox.ok = True
 
     print("[b. a send that hangs: stop_push gives up after its time and says so]")
     gate = threading.Event()
-    real_send = phone.send_state
     phone.send_state = lambda *a, **k: (gate.wait(5), (True, None, ""))[1]
     check("not sent: exit code 1", app_main.stop_push(wait_s=0.2), 1)
     gate.set()
-    phone.send_state = real_send
     check("the failure line names the wait",
           "状态没能上报到手机（停止前）：看门服务等了 0 秒还没发完" in LOG.read_text(encoding="utf-8"), True)
 
@@ -177,11 +164,6 @@ def _part_stop_push_watchdog():
     check("publish_state goes through phone.send_state", "send_state(box, cfg, why, log)" in src, True)
 
     print("[b. the watchdog runs stop-push once per shutdown, after a running relay had its seconds]")
-
-
-    from _fakes import Clock
-
-
     for label, alive, want_waited in [("relay gone already", [False], 0.0),
                                       ("relay exits after 1 s", [True, True, False], 1.0),
                                       ("relay never exits: waits ALIVE_WAIT_S, then still once", [True], W.ALIVE_WAIT_S)]:
@@ -197,8 +179,8 @@ def _part_stop_push_watchdog():
     print("[b. the command the watchdog runs is one app_main knows, through launch.py]")
     dog_src = (ROOT / "packaging" / "watchdog" / "ark_watchdog.py").read_text(encoding="utf-8")
     check("launch.py stop-push", '"launch.py"), "stop-push"]' in dog_src, True)
-    check("app_main dispatches stop-push", '"stop-push": _stop_push_exit' in (RELAY / "app_main.py").read_text(encoding="utf-8"),
-          True)
+    app_src = (RELAY / "app_main.py").read_text(encoding="utf-8")
+    check("app_main dispatches stop-push", '"stop-push": _stop_push_exit' in app_src, True)
     check("the same session-ending file name", W.SESSION_ENDING.name, app_main.SESSION_ENDING)
     check("the send fits in the command's time", app_main.STOP_PUSH_WAIT_S < W.PUSH_TIMEOUT_S, True)
     check("wait + command fit in the preshutdown time", W.ALIVE_WAIT_S + W.PUSH_TIMEOUT_S < W.PRESHUTDOWN_MS / 1000, True)
@@ -252,11 +234,7 @@ def _part_stop_push_watchdog():
     w.tick(60.0)
     check("a marker older than ENDING_HOLD_S no longer holds it", len(started), 2)
     check("app_main deletes the marker at start and writes it on WM_ENDSESSION",
-          ("(DATA / SESSION_ENDING).unlink" in (RELAY / "app_main.py").read_text(encoding="utf-8"),
-           "_mark_session_ending()" in (RELAY / "app_main.py").read_text(encoding="utf-8")), (True, True))
-
-    print("\n" + ("FAILED: " + "; ".join(fails) if fails else "all checks passed"))
-    sys.exit(1 if fails else 0)
+          ("(DATA / SESSION_ENDING).unlink" in app_src, "_mark_session_ending()" in app_src), (True, True))
 
 
 def _part_deploy_watch():
@@ -268,7 +246,6 @@ def _part_deploy_watch():
     spec = importlib.util.spec_from_file_location("deploy_watch", ROOT / "scripts/windows/deploy_watch.py")
     dw = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(dw)
-
 
     CRASH_LOOP = """10-10 16:27:59 INFO    ark.service  系统的程序启动通知已取消订阅（用了 0.0 秒），中继停下时不留订阅
 10-10 16:28:03 INFO    ark.service  服务模式启动，监视 D:\\ark\\automas\\history（变更即处理，兜底 30 秒）
@@ -294,14 +271,12 @@ def _part_deploy_watch():
 10-10 16:05:46 INFO    ark.service  已挂上 AUTO-MAS 进程句柄，它一退出立即拉起
 """
 
-
     def j(text, since, *, elapsed=120, total=120, pids=(4242,), states=("RUNNING",), events=(), mode="deploy", version="",
           cap=None):
         lines = dw.lines_since(text, datetime.strptime(since, "%Y-%m-%d %H:%M:%S"))
         kw = {} if cap is None else {"preupdate_cap": cap}
         return dw.judge(lines, pids=list(pids), states=list(states), events=list(events),
                         elapsed=elapsed, total=total, mode=mode, version=version, **kw)
-
 
     print("[16:28 那一版：启动几秒就崩、又起来]")
     v, why = j(CRASH_LOOP, "2026-10-10 16:28:02", elapsed=20)
@@ -409,9 +384,9 @@ def _part_deploy_watch():
     check("--root 传到 watch，其余参数位置不变", got, [("relay.log", S1016, 120.0, "deploy", "", "C:\\A B\\versions\\9")])
     pkg_sh = (ROOT / "scripts/mac/lib/deploy-pkg.sh").read_text(encoding="utf-8")
     check("安装版部署把刚起来的版本文件夹交给盯梢", '"$WATCH_S" deploy --pkg \\\n      --root "$APP_WIN\\\\versions\\\\$NEW"' in pkg_sh, True)
-    dep_sh = (ROOT / "scripts/mac/deploy-relay.sh").read_text(encoding="utf-8")
+    sh = (ROOT / "scripts/mac/deploy-relay.sh").read_text(encoding="utf-8")
     check("老服务（ark-relay，10-11 退役）的直推分支已删：不存档、不直推、不重启老服务、不按老服务退回",
-          [w for w in ("REMOTE_DIR", "restart_service", "snapshot ${", "restore ${", "LAYOUT=legacy") if w in dep_sh], [])
+          [w for w in ("REMOTE_DIR", "restart_service", "snapshot ${", "restore ${", "LAYOUT=legacy") if w in sh], [])
 
     print("\n[退回之后：一次启动、版本是上一版]")
     check("版本对：通过", j(GOOD, "2026-10-10 16:05:29", total=60, mode="rollback", version="v20261010080447")[0], "ok")
@@ -447,7 +422,6 @@ def _part_deploy_watch():
         check("再存一次是新的一份，不叠旧的", sorted(p.name for p in (backup / "files").rglob("*") if p.is_file()), ["service.py"])
 
     print("\n[部署脚本的顺序（安装版）：新文件夹先建好再推、核对过才切；盯完才发 COS、才说部署完成；失败退回]")
-    sh = (ROOT / "scripts/mac/deploy-relay.sh").read_text(encoding="utf-8")
     src_line = 'source "$HERE/../scripts/mac/lib/deploy-pkg.sh"'
     check("部署脚本在这一处载入安装版的 3–5.2 步", sh.count(src_line), 1)
     full = sh.replace(src_line, pkg_sh)
@@ -468,22 +442,18 @@ def _part_deploy_watch():
 
     print()
     print("[deploy-relay.sh sets WATCH_S before the installed-relay steps read it]")
-    _sh = (ROOT / "scripts/mac/deploy-relay.sh").read_text(encoding="utf-8")
     check("WATCH_S default comes before lib/deploy-pkg.sh is sourced",
-          0 <= _sh.find('WATCH_S="${WATCH_S:-') < _sh.find('lib/deploy-pkg.sh"'), True)
-
-    if fails:
-        print("FAILED:", fails)
-        sys.exit(1)
-    print("all checks passed")
+          0 <= sh.find('WATCH_S="${WATCH_S:-') < sh.find('lib/deploy-pkg.sh"'), True)
 
 
 def _part_publish_cos_args():
     """publish-cos.py: only a bare call publishes, and standalone runs refuse while the game PC is online on an older version."""
     import importlib.util
+    import json as _json
     import os
     import subprocess as _sp
     import types as _types
+    from unittest import mock
 
     ROOT = Path(__file__).resolve().parents[2]
     spec = importlib.util.spec_from_file_location("publish_cos", ROOT / "scripts/mac/publish-cos.py")
@@ -500,155 +470,114 @@ def _part_publish_cos_args():
         reached.append(True)
         raise _Stop
 
-    orig_client = pc._client
+    def run(args):
+        """pc.main(args) with a fresh record of what it reached; -> its exit code (None once it got to COS)."""
+        reached.clear()
+        probed.clear()
+        try:
+            return pc.main(list(args))
+        except _Stop:
+            return None
+
     orig_online = pc._online_check
-    orig_relay = pc.RELAY
-    orig_env = os.environ.get("ARK_FROM_DEPLOY_RELAY")
     d = tmpdir()
     (d / "manifest.json").write_text('{"version": 20261124015958, "files": {}}', encoding="utf-8")
-    try:
-        os.environ.pop("ARK_FROM_DEPLOY_RELAY", None)
-        pc._client = _client
-        pc.RELAY = d
-        pc._online_check = lambda ver: probed.append(ver) or None
+    os.environ.pop("ARK_FROM_DEPLOY_RELAY", None)
+    pc._client = _client
+    pc.RELAY = d
+    pc._online_check = lambda ver: probed.append(ver) or None
 
-        for args, rc in ((["--help"], 0), (["-h"], 0), (["--dry-run"], 2), (["--check", "x"], 2)):
-            reached.clear()
-            probed.clear()
-            check(f"{' '.join(args)}：不连 COS、不探测、退出码 {rc}",
-                  (pc.main(list(args)), reached, probed), (rc, [], []))
+    for args, rc in ((["--help"], 0), (["-h"], 0), (["--dry-run"], 2), (["--check", "x"], 2)):
+        check(f"{' '.join(args)}：不连 COS、不探测、退出码 {rc}", (run(args), reached, probed), (rc, [], []))
 
-        reached.clear()
-        probed.clear()
-        try:
-            pc.main(["--check"])
-        except _Stop:
-            pass
-        check("--check：跳过在线探测、照常连 COS", (reached, probed), ([True], []))
+    run(["--check"])
+    check("--check：跳过在线探测、照常连 COS", (reached, probed), ([True], []))
 
-        reached.clear()
-        probed.clear()
-        try:
-            pc.main([])
-        except _Stop:
-            pass
-        check("不带参数（离线放行）：先查在线状态、再连 COS", (reached, probed), ([True], [20261124015958]))
+    run([])
+    check("不带参数（离线放行）：先查在线状态、再连 COS", (reached, probed), ([True], [20261124015958]))
 
-        reached.clear()
-        probed.clear()
-        pc._online_check = lambda ver: probed.append(ver) or "游戏机当前在线且尚未装上"
-        check("不带参数（在线旧版）：拒发、不连 COS、退出码 1",
-              (pc.main([]), reached, probed), (1, [], [20261124015958]))
+    pc._online_check = lambda ver: probed.append(ver) or "游戏机当前在线且尚未装上"
+    check("不带参数（在线旧版）：拒发、不连 COS、退出码 1", (run([]), reached, probed), (1, [], [20261124015958]))
 
-        reached.clear()
-        probed.clear()
+    os.environ["ARK_FROM_DEPLOY_RELAY"] = "1"
+    run([])
+    check("ARK_FROM_DEPLOY_RELAY=1：跳过在线探测直接连 COS", (reached, probed), ([True], []))
+    os.environ.pop("ARK_FROM_DEPLOY_RELAY", None)
+
+    # Test _online_check itself (cross-platform: mock socket + subprocess, zero network).
+    pc._online_check = orig_online
+
+    class _DummySock:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def _offline(*a, **kw):
+        raise OSError("timed out")
+
+    def ssh_says(returncode, stdout):
+        return lambda *a, **kw: _types.SimpleNamespace(returncode=returncode, stdout=stdout)
+
+    def _ssh_timeout(*a, **kw):
+        raise _sp.TimeoutExpired("ssh", 10)
+
+    with mock.patch.object(pc.socket, "create_connection", _offline), \
+         mock.patch.object(pc.subprocess, "run", pc.subprocess.run):
+        check("_online_check：机器离线放行", pc._online_check(20261124015958), None)
+
+        pc.socket.create_connection = lambda *a, **kw: _DummySock()
+        pc.subprocess.run = ssh_says(0, "20261123025410\n")
+        msg = pc._online_check(20261124015958)
+        check("_online_check：在线且旧版拒发并指明 deploy-relay.sh",
+              bool(msg) and "deploy-relay.sh" in msg and "20261123025410" in msg, True)
+
+        pc.subprocess.run = ssh_says(0, "20261124015958\n")
+        check("_online_check：在线且同版放行（COS 抖动补推）", pc._online_check(20261124015958), None)
+
+        pc.subprocess.run = ssh_says(0, "20261124015958-1\n")
+        check("_online_check：在线且重部署同版后缀 -1 放行", pc._online_check(20261124015958), None)
+
+        pc.subprocess.run = ssh_says(255, "")
+        check("_online_check：在线但 SSH 非零 fail-closed 拒发", bool(pc._online_check(20261124015958)), True)
+
+        pc.subprocess.run = ssh_says(0, "   \n")
+        check("_online_check：在线但读空 fail-closed 拒发", bool(pc._online_check(20261124015958)), True)
+
+        pc.subprocess.run = _ssh_timeout
+        check("_online_check：在线但 SSH 超时 fail-closed 拒发", bool(pc._online_check(20261124015958)), True)
+
+        # Offline publish records pending_deploy.json after ok readback; ARK_FROM_DEPLOY_RELAY does not.
+        pend_file = d / "pending_deploy.json"
+        os.environ["ARK_PENDING_DEPLOY"] = str(pend_file)
+        pc._client = lambda: _types.SimpleNamespace(probe=lambda: None)
+        pc.socket.create_connection = _offline
+        pc._put = lambda *a, **kw: None
+        pc._get = lambda *a, **kw: _json.dumps({"version": 20261124015958}).encode("utf-8")
+        pc.subprocess.run = ssh_says(0, "deadbeef\n")
+        check("离线单发 COS 成功返回 0", pc.main([]), 0)
+        items = _json.loads(pend_file.read_text(encoding="utf-8"))
+        check("离线单发 COS 写 pending_deploy.json", [x["version"] for x in items], ["20261124015958"])
+        pend_file.unlink()
         os.environ["ARK_FROM_DEPLOY_RELAY"] = "1"
-        try:
-            pc.main([])
-        except _Stop:
-            pass
-        check("ARK_FROM_DEPLOY_RELAY=1：跳过在线探测直接连 COS", (reached, probed), ([True], []))
-        os.environ.pop("ARK_FROM_DEPLOY_RELAY", None)
-
-        # Test _online_check itself (cross-platform: mock socket + subprocess, zero network).
-        pc._online_check = orig_online
-        orig_conn = pc.socket.create_connection
-        orig_run = pc.subprocess.run
-
-        class _DummySock:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-
-        try:
-            def _offline(*a, **kw):
-                raise OSError("timed out")
-
-            pc.socket.create_connection = _offline
-            check("_online_check：机器离线放行", pc._online_check(20261124015958), None)
-
-            pc.socket.create_connection = lambda *a, **kw: _DummySock()
-            pc.subprocess.run = lambda *a, **kw: _types.SimpleNamespace(returncode=0, stdout="20261123025410\n")
-            msg = pc._online_check(20261124015958)
-            check("_online_check：在线且旧版拒发并指明 deploy-relay.sh",
-                  bool(msg) and "deploy-relay.sh" in msg and "20261123025410" in msg, True)
-
-            pc.subprocess.run = lambda *a, **kw: _types.SimpleNamespace(returncode=0, stdout="20261124015958\n")
-            check("_online_check：在线且同版放行（COS 抖动补推）", pc._online_check(20261124015958), None)
-
-            pc.subprocess.run = lambda *a, **kw: _types.SimpleNamespace(returncode=0, stdout="20261124015958-1\n")
-            check("_online_check：在线且重部署同版后缀 -1 放行", pc._online_check(20261124015958), None)
-
-            pc.subprocess.run = lambda *a, **kw: _types.SimpleNamespace(returncode=255, stdout="")
-            check("_online_check：在线但 SSH 非零 fail-closed 拒发", bool(pc._online_check(20261124015958)), True)
-
-            pc.subprocess.run = lambda *a, **kw: _types.SimpleNamespace(returncode=0, stdout="   \n")
-            check("_online_check：在线但读空 fail-closed 拒发", bool(pc._online_check(20261124015958)), True)
-
-            def _ssh_timeout(*a, **kw):
-                raise _sp.TimeoutExpired("ssh", 10)
-
-            pc.subprocess.run = _ssh_timeout
-            check("_online_check：在线但 SSH 超时 fail-closed 拒发", bool(pc._online_check(20261124015958)), True)
-
-            # Offline publish records pending_deploy.json after ok readback; ARK_FROM_DEPLOY_RELAY does not.
-            import json as _json
-            pend_file = d / "pending_deploy.json"
-            orig_pend = os.environ.get("ARK_PENDING_DEPLOY")
-            orig_put, orig_get = pc._put, pc._get
-            try:
-                os.environ["ARK_PENDING_DEPLOY"] = str(pend_file)
-                os.environ.pop("ARK_FROM_DEPLOY_RELAY", None)
-                pc._online_check = orig_online
-                pc._client = lambda: _types.SimpleNamespace(probe=lambda: None)
-                pc.socket.create_connection = _offline
-                pc._put = lambda *a, **kw: None
-                pc._get = lambda *a, **kw: _json.dumps({"version": 20261124015958}).encode("utf-8")
-                pc.subprocess.run = lambda *a, **kw: _types.SimpleNamespace(returncode=0, stdout="deadbeef\n")
-                check("离线单发 COS 成功返回 0", pc.main([]), 0)
-                items = _json.loads(pend_file.read_text(encoding="utf-8"))
-                check("离线单发 COS 写 pending_deploy.json", [x["version"] for x in items], ["20261124015958"])
-                pend_file.unlink()
-                os.environ["ARK_FROM_DEPLOY_RELAY"] = "1"
-                check("deploy-relay.sh 内调用返回 0", pc.main([]), 0)
-                check("deploy-relay.sh 内调用不写 pending_deploy.json", pend_file.exists(), False)
-            finally:
-                pc._put, pc._get = orig_put, orig_get
-                if orig_pend is None:
-                    os.environ.pop("ARK_PENDING_DEPLOY", None)
-                else:
-                    os.environ["ARK_PENDING_DEPLOY"] = orig_pend
-        finally:
-            pc.socket.create_connection = orig_conn
-            pc.subprocess.run = orig_run
-    finally:
-        pc._client = orig_client
-        pc._online_check = orig_online
-        pc.RELAY = orig_relay
-        if orig_env is None:
-            os.environ.pop("ARK_FROM_DEPLOY_RELAY", None)
-        else:
-            os.environ["ARK_FROM_DEPLOY_RELAY"] = orig_env
-
-    print()
-    if fails:
-        print("FAILED:", fails)
-        sys.exit(1)
-    print("all checks passed")
+        check("deploy-relay.sh 内调用返回 0", pc.main([]), 0)
+        check("deploy-relay.sh 内调用不写 pending_deploy.json", pend_file.exists(), False)
 
 
 def _part_publish_cos_notes():
     """The COS bundle must hold the bytes the manifest names."""
     import hashlib
     import importlib.util
+    import io as _io
     import re
+    import ssl
+    import urllib.error
+    from unittest import mock
+
+    from _fakes import _Resp2
 
     ROOT = Path(__file__).resolve().parents[2]
-    sys.path.insert(0, str(ROOT / "relay"))
-
-
     spec = importlib.util.spec_from_file_location("publish_cos", ROOT / "scripts" / "mac" / "publish-cos.py")
     pc = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(pc)
@@ -692,10 +621,6 @@ def _part_publish_cos_notes():
           'if [ "$DRY_RUN" = 0 ]; then\n  "$MAC_PY" make-manifest.py > /dev/null\nfi' in sh, True)
 
     print("\n[上传失败重试：10-05 两次部署都被链路打断（SSL EOF、HTTP 400），手动重发都成]")
-    import io as _io
-    import ssl
-    import urllib.error
-
 
     class FakeCos:
         prefix, host = "relay", "bucket.cos.example"
@@ -707,61 +632,42 @@ def _part_publish_cos_notes():
             self.signed += 1
             return f"sig{self.signed}"
 
-
     tries, slept = [], []
-    real_urlopen, real_sleep = pc.urllib.request.urlopen, pc.time.sleep
-
-
-    class Ok:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-        def read(self):
-            return b""
-
 
     def flaky(outcomes):
         def urlopen(req, timeout=0):
             tries.append(req.get_header("Authorization"))
             o = outcomes.pop(0)
             if o == "ok":
-                return Ok()
+                return _Resp2(b"")
             raise o
         return urlopen
 
+    def put_error(outcomes) -> str:
+        """_put over a link that fails as `outcomes` says; -> the RuntimeError's text ('' when none)."""
+        pc.urllib.request.urlopen = flaky(outcomes)
+        try:
+            pc._put(FakeCos(), "1/bundle.zip", b"x", "application/zip")
+        except RuntimeError as exc:
+            return str(exc)
+        return ""
 
-    pc.time.sleep = slept.append
-    try:
+    with mock.patch.object(pc.urllib.request, "urlopen", pc.urllib.request.urlopen), \
+         mock.patch.object(pc.time, "sleep", slept.append):
         eof = urllib.error.URLError(ssl.SSLEOFError(8, "EOF occurred in violation of protocol (_ssl.c:1129)"))
         bad = urllib.error.HTTPError("u", 400, "Bad Request", {}, _io.BytesIO(b"<Code>RequestTimeout</Code>"))
         pc.urllib.request.urlopen = flaky([eof, bad, "ok"])
-        cos = FakeCos()
-        pc._put(cos, "1/bundle.zip", b"x", "application/zip")
+        pc._put(FakeCos(), "1/bundle.zip", b"x", "application/zip")
         check("SSL EOF、400 之后第三次成了", len(tries), 3)
         check("每次重新签名", tries, ["sig1", "sig2", "sig3"])
         check("中间等了 5、15 秒", slept, [5, 15])
         tries[:], slept[:] = [], []
-        pc.urllib.request.urlopen = flaky([eof, eof, eof, eof])
-        try:
-            pc._put(FakeCos(), "1/bundle.zip", b"x", "application/zip")
-            raised = ""
-        except RuntimeError as exc:
-            raised = str(exc)
+        raised = put_error([eof, eof, eof, eof])
         check("四次都不成：报错带原因", ("上传失败" in raised and "EOF" in raised, len(tries)), (True, 4))
         tries[:] = []
         denied = urllib.error.HTTPError("u", 403, "Forbidden", {}, _io.BytesIO(b"<Code>AccessDenied</Code>"))
-        pc.urllib.request.urlopen = flaky([denied])
-        try:
-            pc._put(FakeCos(), "1/bundle.zip", b"x", "application/zip")
-            raised = ""
-        except RuntimeError as exc:
-            raised = str(exc)
+        raised = put_error([denied])
         check("403 不重试、原样报出", ("AccessDenied" in raised, len(tries)), (True, 1))
-    finally:
-        pc.urllib.request.urlopen, pc.time.sleep = real_urlopen, real_sleep
 
 
 def _part_maaend_watchdog_startup_lines():
@@ -770,6 +676,7 @@ def _part_maaend_watchdog_startup_lines():
     import os
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from _fakes import Notes2 as _Notes
     from ark_relay.core import texts
     from ark_relay.features import maaend_watchdog
 
@@ -780,14 +687,6 @@ def _part_maaend_watchdog_startup_lines():
     def procs_for(pid):
         base = [("System", 4), ("Endfield.exe", 18800), ("go-service.exe", 21932), ("cpp-algo.exe", 21940)]
         return base if pid is None else [*base, ("MaaEnd.exe", pid)]
-
-    class _Notes:
-        def __init__(self):
-            self.sent = []
-
-        def send(self, title, body="", **kw):
-            self.sent.append((title, body, kw.get("alert", False)))
-            return []
 
     class _Rig:
         def __init__(self, *, snap=WAITING, pid=None):

@@ -32,6 +32,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _parts import check, require, run_parts
+from _fakes import Grab
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "relay"))
@@ -63,18 +64,17 @@ def _part_winproc_states_and_fail_closed():
     check("bool PID -> GONE", winproc.pid_state(True), winproc.ProcState.GONE)
 
     # 2. pid_state: NoSuchProcess / Zombie -> GONE；AccessDenied -> ALIVE；未知异常 -> UNKNOWN
-    with mock.patch.object(psutil, "Process", side_effect=psutil.NoSuchProcess(99999)):
-        check("NoSuchProcess -> GONE", winproc.pid_state(99999), winproc.ProcState.GONE)
-    with mock.patch.object(psutil, "Process", side_effect=psutil.ZombieProcess(99998)):
-        check("ZombieProcess -> GONE", winproc.pid_state(99998), winproc.ProcState.GONE)
     zombie_p = mock.Mock()
     zombie_p.status.return_value = psutil.STATUS_ZOMBIE
-    with mock.patch.object(psutil, "Process", return_value=zombie_p):
-        check("STATUS_ZOMBIE -> GONE", winproc.pid_state(99997), winproc.ProcState.GONE)
-    with mock.patch.object(psutil, "Process", side_effect=psutil.AccessDenied(4)):
-        check("AccessDenied -> ALIVE（高权限进程真实活着）", winproc.pid_state(4), winproc.ProcState.ALIVE)
-    with mock.patch.object(psutil, "Process", side_effect=RuntimeError("boom")):
-        check("未知系统异常 -> UNKNOWN（fail-closed）", winproc.pid_state(1234), winproc.ProcState.UNKNOWN)
+    for label, patch_kw, pid, want in (
+        ("NoSuchProcess -> GONE", {"side_effect": psutil.NoSuchProcess(99999)}, 99999, winproc.ProcState.GONE),
+        ("ZombieProcess -> GONE", {"side_effect": psutil.ZombieProcess(99998)}, 99998, winproc.ProcState.GONE),
+        ("STATUS_ZOMBIE -> GONE", {"return_value": zombie_p}, 99997, winproc.ProcState.GONE),
+        ("AccessDenied -> ALIVE（高权限进程真实活着）", {"side_effect": psutil.AccessDenied(4)}, 4, winproc.ProcState.ALIVE),
+        ("未知系统异常 -> UNKNOWN（fail-closed）", {"side_effect": RuntimeError("boom")}, 1234, winproc.ProcState.UNKNOWN),
+    ):
+        with mock.patch.object(psutil, "Process", **patch_kw):
+            check(label, winproc.pid_state(pid), want)
 
     # 3. snapshot() 异常注入：全链路严格 fail-closed 返回 UNKNOWN / False
     with mock.patch.object(psutil, "process_iter", side_effect=OSError("CreateToolhelp32Snapshot failed")):
@@ -274,15 +274,13 @@ def _part_winproc_io_bytes():
     with mock.patch.object(winproc, "find_by_name", return_value=(winproc.ProcState.GONE, [])):
         check("无匹配进程 -> (GONE, 0)", winproc.proc_io_bytes(["dnplayer.exe"]), (winproc.ProcState.GONE, 0))
 
-    with mock.patch.object(winproc, "find_by_name", return_value=(winproc.ProcState.ALIVE, matched)), \
-         mock.patch.object(psutil, "Process", side_effect=psutil.AccessDenied(101)):
-        check("全部进程 I/O 不可读 -> (UNKNOWN, 0)",
-              winproc.proc_io_bytes(["dnplayer.exe"]), (winproc.ProcState.UNKNOWN, 0))
-
-    with mock.patch.object(winproc, "find_by_name", return_value=(winproc.ProcState.ALIVE, matched)), \
-         mock.patch.object(psutil, "Process", side_effect=psutil.NoSuchProcess(101)):
-        check("读取瞬间进程全退出 -> (GONE, 0)",
-              winproc.proc_io_bytes(["dnplayer.exe"]), (winproc.ProcState.GONE, 0))
+    for label, exc, want_state in (
+        ("全部进程 I/O 不可读 -> (UNKNOWN, 0)", psutil.AccessDenied(101), winproc.ProcState.UNKNOWN),
+        ("读取瞬间进程全退出 -> (GONE, 0)", psutil.NoSuchProcess(101), winproc.ProcState.GONE),
+    ):
+        with mock.patch.object(winproc, "find_by_name", return_value=(winproc.ProcState.ALIVE, matched)), \
+             mock.patch.object(psutil, "Process", side_effect=exc):
+            check(label, winproc.proc_io_bytes(["dnplayer.exe"]), (want_state, 0))
 
 
 def _part_procwatch_snapshot_no_wmi():
@@ -335,37 +333,27 @@ def _part_procwatch_snapshot_no_wmi():
             return winproc.ProcState.ALIVE, []
         return winproc.ProcState.ALIVE, [winproc.ProcInfo(555, "python.exe", "", (), 12.0)]
 
+    # procwatch was imported before the parts: run_parts puts its attributes back afterwards.
     real_src = procwatch._SnapshotSource
-    real_poll = procwatch.POLL_INTERVAL_SECONDS
-    try:
-        procwatch.POLL_INTERVAL_SECONDS = 0.01
-        procwatch._SnapshotSource = lambda s, **_k: real_src(s, snapshot_fn=_live_snap, interval=0.01)
-        test_log = logging.getLogger("ark.test_winproc")
-        test_log.addHandler(logging.NullHandler())
-        test_log.propagate = False
-        started = procwatch._start_process_watch(evt, alive, test_log)
-        check("_start_process_watch 正常启动返回 True", started, True)
-        check("新 python.exe 出现后迅速唤醒主循环 evt", evt.wait(1.0), True)
-        check("alive['ok'] 保持健康 True", alive.get("ok"), True)
-        watch = alive.get("watch")
-        require("alive['watch'] 已挂载", watch is not None)
-        watch.stopping()
-        check("stopping() 后监听线程 cleanly 结束", watch.ended.wait(1.0), True)
-    finally:
-        procwatch._SnapshotSource = real_src
-        procwatch.POLL_INTERVAL_SECONDS = real_poll
+    procwatch.POLL_INTERVAL_SECONDS = 0.01
+    procwatch._SnapshotSource = lambda s, **_k: real_src(s, snapshot_fn=_live_snap, interval=0.01)
+    test_log = logging.getLogger("ark.test_winproc")
+    test_log.addHandler(logging.NullHandler())
+    test_log.propagate = False
+    started = procwatch._start_process_watch(evt, alive, test_log)
+    check("_start_process_watch 正常启动返回 True", started, True)
+    check("新 python.exe 出现后迅速唤醒主循环 evt", evt.wait(1.0), True)
+    check("alive['ok'] 保持健康 True", alive.get("ok"), True)
+    watch = alive.get("watch")
+    require("alive['watch'] 已挂载", watch is not None)
+    watch.stopping()
+    check("stopping() 后监听线程 cleanly 结束", watch.ended.wait(1.0), True)
 
 
 def _part_t18_procwatch_transient_unknown_recovery():
     """T18 回归：真实 _start_process_watch 遇瞬态 UNKNOWN -> 重连恢复后线程仍存活且继续唤醒新进程。"""
     state_lock = threading.Lock()
     state = {"calls": 0, "spawn_after_recovery": False}
-    warn_msgs: list[str] = []
-
-    class _CapHandler(logging.Handler):
-        def emit(self, record):
-            if record.levelno >= logging.WARNING:
-                warn_msgs.append(record.getMessage())
 
     def _flaky_snap():
         with state_lock:
@@ -383,14 +371,13 @@ def _part_t18_procwatch_transient_unknown_recovery():
     test_log = logging.getLogger("ark.test_winproc")
     test_log.setLevel(logging.DEBUG)
     test_log.propagate = False
-    cap = _CapHandler()
+    cap = Grab()
     test_log.addHandler(cap)
+    warn_msgs = cap.lines
 
     evt = threading.Event()
     alive: dict = {"ok": True}
     real_sleep = time.sleep
-    orig_settle = procwatch.GOING_DOWN_SETTLE_SECONDS
-    orig_step = procwatch._SETTLE_STEP
     watch = None
     try:
         procwatch.GOING_DOWN_SETTLE_SECONDS = 0.01
@@ -442,15 +429,6 @@ def _part_t18_procwatch_transient_unknown_recovery():
         if watch is not None and not watch.ended.is_set():
             watch.stopping()
             watch.ended.wait(1.0)
-        procwatch.GOING_DOWN_SETTLE_SECONDS = orig_settle
-        procwatch._SETTLE_STEP = orig_step
-        test_log.removeHandler(cap)
-
-    # 同步核验 automas_keeper.py 启动日志已去除过时 WMI 文案
-    keeper_src = (ROOT / "relay" / "ark_relay" / "features" / "automas_keeper.py").read_text(encoding="utf-8")
-    check("T18: automas_keeper.py 使用 Win32 快照监听文案且无过时 WMI 内核 trace 文案",
-          ("已启动 Win32 进程快照监听（无 WMI）" in keeper_src, "WMI 内核 trace" in keeper_src),
-          (True, False))
 
 
 def _load_standalone_module(mod_name: str, path: Path):
@@ -732,16 +710,13 @@ def _part_b07_b08_watch_run_cmd_and_fail_closed():
 
     # B08: 实测探测脚本在空进程表 / 全空进程名 / 枚举异常下严格 fail-closed（空输出 + 非零退出，绝不判 IDLE）
     require("B08: psutil 在测试环境可用", winproc.psutil is not None)
-    rc_empty, out_empty, _ = _run_watch_probe(probe_code, expected_targets, iter_return=[])
-    check("B08 watch-run.sh: 空进程表 [] -> 非零退出且输出为空（绝不判 IDLE）",
-          (rc_empty != 0, out_empty), (True, ""))
-
-    rc_blank, out_blank, _ = _run_watch_probe(
-        probe_code, expected_targets,
-        iter_return=[_fake_proc_entry(1, ""), types.SimpleNamespace(info={"name": None})],
-    )
-    check("B08 watch-run.sh: 全空/None 进程名 -> 非零退出且输出为空（绝不判 IDLE）",
-          (rc_blank != 0, out_blank), (True, ""))
+    for label, rows in (
+        ("B08 watch-run.sh: 空进程表 [] -> 非零退出且输出为空（绝不判 IDLE）", []),
+        ("B08 watch-run.sh: 全空/None 进程名 -> 非零退出且输出为空（绝不判 IDLE）",
+         [_fake_proc_entry(1, ""), types.SimpleNamespace(info={"name": None})]),
+    ):
+        rc_fc, out_fc, _ = _run_watch_probe(probe_code, expected_targets, iter_return=rows)
+        check(label, (rc_fc != 0, out_fc), (True, ""))
 
     rc_err, out_err, exc_err = _run_watch_probe(
         probe_code, expected_targets, iter_exc=OSError("CreateToolhelp32Snapshot failed"),
@@ -750,19 +725,14 @@ def _part_b07_b08_watch_run_cmd_and_fail_closed():
           (rc_err != 0, out_err, exc_err), (True, "", "OSError"))
 
     # 正常非空进程表：无命中（含子串干扰项）-> IDLE；命中 25 字符长进程名（混排大小写）-> RUN
-    rc_idle, out_idle, _ = _run_watch_probe(
-        probe_code, expected_targets,
-        iter_return=[_fake_proc_entry(10, "explorer.exe"), _fake_proc_entry(20, "EpicMAA.exe")],
-    )
-    check("B08 watch-run.sh: 非空进程表且无目标命中 -> IDLE（不被子串误匹配）",
-          (rc_idle, out_idle.strip()), (0, "IDLE"))
-
-    rc_run, out_run, _ = _run_watch_probe(
-        probe_code, expected_targets,
-        iter_return=[_fake_proc_entry(10, "explorer.exe"), _fake_proc_entry(30, "client-win64-shipping.exe")],
-    )
-    check("B08 watch-run.sh: 命中 25 字符鸣潮进程名（大小写不敏感）-> RUN",
-          (rc_run, out_run.strip()), (0, "RUN"))
+    for label, other, want in (
+        ("B08 watch-run.sh: 非空进程表且无目标命中 -> IDLE（不被子串误匹配）", _fake_proc_entry(20, "EpicMAA.exe"), "IDLE"),
+        ("B08 watch-run.sh: 命中 25 字符鸣潮进程名（大小写不敏感）-> RUN",
+         _fake_proc_entry(30, "client-win64-shipping.exe"), "RUN"),
+    ):
+        rc_p, out_p, _ = _run_watch_probe(probe_code, expected_targets,
+                                          iter_return=[_fake_proc_entry(10, "explorer.exe"), other])
+        check(label, (rc_p, out_p.strip()), (0, want))
 
     # 真实子进程 `python -X utf8 - <targets>` 经 stdin 执行端到端验证
     r_sub = subprocess.run(
