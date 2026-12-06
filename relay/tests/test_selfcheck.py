@@ -166,7 +166,7 @@ once; the daily report gets the two relay lines a person used to run by hand.
                                     phone_topic="ark-x", phone_pin="1234")
         good = dict(procs=lambda: [(1, r"D:\ark\automas\repo\main.py")], mas_up=lambda: True,
                     schedule=lambda: [{"name": "早班", "times": ["09:00"]}], channels=lambda: ["群"],
-                    run_ok=lambda cmd: (True, ""), has_module=lambda m: True,
+                    run_ok=lambda cmd: (True, ""), proc_probe=lambda: (True, ""), has_module=lambda m: True,
                     # The AUTO-MAS settings check reads config files; test_mas.py covers it.
                     contract=lambda automas_dir: mascontract.Result([], [], 1),
                     virt=lambda: "VBS=0 HV=False")
