@@ -22,7 +22,6 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import os
 import sys
 import time
 import urllib.parse
@@ -83,8 +82,7 @@ def wecom_get(e: dict, u: dict, dest: Path, token: str) -> None:
     print(f"  ✓ {u['name']}（企业微信）")
 
 
-
-
+PUSH_ENV = Path.home() / ".config" / "ark" / "push.env"
 DAILY_DEST_ROOT = Path.home() / "Claude" / "ark-evidence" / "daily"
 # 优先匹配带年份的完整 ISO-8601（支持可选方括号与 T/空格分隔），向后兼容旧无年份 MM-DD 行
 _DAILY_TS = __import__("re").compile(r"^\[?(?:(\d{4})-)?(\d\d)-(\d\d)[ T](\d\d):(\d\d):(\d\d)")
@@ -171,14 +169,14 @@ def daily_main(argv: list[str] | None = None) -> int:
         raise SystemExit("usage: evidence_pull.py --daily <YYYY-MM-DD> [HH:MM HH:MM]")
     date = args[0]
     window = parse_window(date, args[1:])
-    e = env(Path.home() / ".config" / "ark" / "push.env")
+    e = env(PUSH_ENV)
     if not all(e.get(k) for k in ("COS_SECRET_ID", "COS_SECRET_KEY", "COS_BUCKET", "COS_REGION")):
         raise SystemExit("push.env 里缺 COS_SECRET_ID / COS_SECRET_KEY / COS_BUCKET / COS_REGION")
     dest = DAILY_DEST_ROOT / date
     dest.mkdir(parents=True, exist_ok=True)
     failed = 0
-    for key, name in (("relay", "relay"), ("automas-app", "automas-app")):
-        u = {"key": f"daily/{key}-{date}.log", "name": f"{name}-{date}.log"}
+    for name in ("relay", "automas-app"):
+        u = {"key": f"daily/{name}-{date}.log", "name": f"{name}-{date}.log"}
         try:
             cos_get(e, u, dest)
         except Exception as exc:  # noqa: BLE001 - one missing object must not lose the other
@@ -207,7 +205,7 @@ def main() -> int:
     e = hit[-1]
     dest = root / str(e["run_id"]).replace("/", "_")
     dest.mkdir(parents=True, exist_ok=True)
-    creds = env(Path(os.path.expanduser("~/.config/ark/push.env")))
+    creds = env(PUSH_ENV)
     store = e.get("store") or "gofile"
     print(f"{e['run_id']}  {store}  → {dest}")
     if store == "gofile":

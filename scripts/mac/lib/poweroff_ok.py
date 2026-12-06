@@ -56,10 +56,9 @@ def reasons(now: datetime, state_dir, scripts_running, log_lines) -> list[str]:
         hold = alarm_hold_info(state_dir, now)
         if hold:
             why.append(f"故障留机锁开着（留机至 {hold.get('until') or '未知'}，{hold.get('reason') or '有未修完的故障'}）")
-    if any("调试模式已关闭" in line for line in log_lines):
-        why.append(f"调试模式 {DEBUG_OFF_GRACE_MINUTES} 分钟内刚关，先等中继判一次关机（它会先做该补的再自己关）")
-    if any("故障留机锁已关闭" in line for line in log_lines):
-        why.append(f"故障留机锁 {DEBUG_OFF_GRACE_MINUTES} 分钟内刚关，先等中继判一次关机（它会先做该补的再自己关）")
+    for what in ("调试模式", "故障留机锁"):
+        if any(f"{what}已关闭" in line for line in log_lines):
+            why.append(f"{what} {DEBUG_OFF_GRACE_MINUTES} 分钟内刚关，先等中继判一次关机（它会先做该补的再自己关）")
     return why
 
 

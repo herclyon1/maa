@@ -88,10 +88,8 @@ check("上次启动时全部绑定成功（没有跳过、没有报错）",
       bool(_rep) and not _rep.get("skipped") and not _rep.get("error") and _need <= _applied,
       f"绑定 {len(_applied)} 条，跳过 {_rep.get('skipped')}，报错 {_rep.get('error') or '无'}，"
       f"缺 {sorted(_need - _applied) or '无'}")
-daily = (work / "DailyTask.py").read_text(encoding="utf-8", errors="replace")
-nest = (work / "NightmareNestTask.py").read_text(encoding="utf-8", errors="replace")
-domain = (work / "DomainTask.py").read_text(encoding="utf-8", errors="replace")
-combat = (work / "BaseCombatTask.py").read_text(encoding="utf-8", errors="replace")
+daily, nest, domain, combat = ((work / f"{n}.py").read_text(encoding="utf-8", errors="replace")
+                               for n in ("DailyTask", "NightmareNestTask", "DomainTask", "BaseCombatTask"))
 # The old in-source patches must not have crept back: a marker here means an
 # upstream file was edited again, and the next OK-WW update would half-apply.
 check("源文件里没有残留的旧补丁（巢穴 / 领奖 / 副本 / 主C）",

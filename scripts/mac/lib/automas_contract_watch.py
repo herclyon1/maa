@@ -39,7 +39,6 @@ CNB_BASE = "https://cnb.cool"
 PYPI_SIMPLE_BASE = "https://pypi.tuna.tsinghua.edu.cn/simple"
 MIRRORCHYAN_LATEST_URL = "https://mirrorchyan.com/api/resources/AUTO_MAS/latest?channel=beta&os=win&arch=x64"
 CONFIG_DIR = "app/models/config"
-API_DIR = "app/api"
 API_ROUTE_FILES = (
     "app/api/core.py",
     "app/api/dispatch.py",
@@ -73,34 +72,43 @@ def _ast_dotted(node: ast.AST) -> "str | None":
     return None
 
 
+def _ast_tail(node: ast.AST) -> str:
+    """The last segment of a dotted name (`typing.Annotated` -> `Annotated`); "" when not a name."""
+    name = _ast_dotted(node)
+    return name.rsplit(".", 1)[-1] if name else ""
+
+
 def _ast_group_type(expr: ast.AST) -> "str | None":
     if isinstance(expr, ast.Subscript):
-        name = _ast_dotted(expr.value)
-        tail = name.rsplit(".", 1)[-1] if name else ""
-        if tail == "Annotated" and isinstance(expr.slice, ast.Tuple) and expr.slice.elts:
+        if _ast_tail(expr.value) == "Annotated" and isinstance(expr.slice, ast.Tuple) and expr.slice.elts:
             return _ast_group_type(expr.slice.elts[0])
         return None
     return _ast_dotted(expr)
 
 
 def _is_skipped_ann(expr: ast.AST) -> bool:
-    name = _ast_dotted(expr.value) if isinstance(expr, ast.Subscript) else _ast_dotted(expr)
-    tail = name.rsplit(".", 1)[-1] if name else ""
-    return tail in ("ClassVar", "ConfigCollection")
+    return _ast_tail(expr.value if isinstance(expr, ast.Subscript) else expr) in ("ClassVar", "ConfigCollection")
+
+
+def _ann_fields(cls_node: ast.ClassDef):
+    """(name, annotation) of every public annotated field of the class body, ClassVar /
+    ConfigCollection ones left out."""
+    for stmt in cls_node.body:
+        if not (isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)):
+            continue
+        if stmt.target.id.startswith("_") or _is_skipped_ann(stmt.annotation):
+            continue
+        yield stmt.target.id, stmt.annotation
 
 
 def _ast_legacy(expr: ast.AST, group: str, key: str) -> "tuple[str, str] | None":
     """Extract (legacy_group, legacy_name) from Annotated[T, ..., legacy(group=..., name=...)]."""
     if not (isinstance(expr, ast.Subscript) and isinstance(expr.slice, ast.Tuple)):
         return None
-    name = _ast_dotted(expr.value)
-    if not name or name.rsplit(".", 1)[-1] != "Annotated":
+    if _ast_tail(expr.value) != "Annotated":
         return None
     for meta in expr.slice.elts[1:]:
-        if not isinstance(meta, ast.Call):
-            continue
-        fn = _ast_dotted(meta.func)
-        if not fn or fn.rsplit(".", 1)[-1] != "legacy":
+        if not isinstance(meta, ast.Call) or _ast_tail(meta.func) != "legacy":
             continue
         lg, ln = group, key
         if len(meta.args) >= 1 and isinstance(meta.args[0], ast.Constant) and isinstance(meta.args[0].value, str):
@@ -180,14 +188,8 @@ class _PydanticModelIndex:
         if id(cls_node) in seen:
             return {}
         seen = seen | {id(cls_node)}
-        fields: dict[tuple[str, str], "tuple[str, str] | None"] = {}
-        for stmt in cls_node.body:
-            if not (isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)):
-                continue
-            key = stmt.target.id
-            if key.startswith("_") or _is_skipped_ann(stmt.annotation):
-                continue
-            fields[(group, key)] = _ast_legacy(stmt.annotation, group, key)
+        fields: dict[tuple[str, str], "tuple[str, str] | None"] = {
+            (group, key): _ast_legacy(ann, group, key) for key, ann in _ann_fields(cls_node)}
         for bn in self.expand_bases(cls_node):
             hit = self.lookup(bn, file_idx, outer_nested)
             if hit:
@@ -201,17 +203,11 @@ class _PydanticModelIndex:
         seen = seen | {id(cls_node)}
         nested = {s.name: s for s in cls_node.body if isinstance(s, ast.ClassDef)}
         found: dict[tuple[str, str], "tuple[str, str] | None"] = {}
-        for stmt in cls_node.body:
-            if not (isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)):
-                continue
-            grp = stmt.target.id
-            if grp.startswith("_") or _is_skipped_ann(stmt.annotation):
-                continue
-            gtype = _ast_group_type(stmt.annotation)
+        for grp, ann in _ann_fields(cls_node):
+            gtype = _ast_group_type(ann)
             hit = self.lookup(gtype, file_idx, nested) if gtype else None
             if hit:
-                for k, v in self.group_fields(hit[0], hit[1], grp, nested, set()).items():
-                    found[k] = v
+                found.update(self.group_fields(hit[0], hit[1], grp, nested, set()))
         for bn in self.expand_bases(cls_node):
             hit = self.lookup(bn, file_idx, {})
             if hit:
@@ -265,8 +261,7 @@ def _str_const(node: ast.AST | None) -> "str | None":
 
 
 def _router_prefix_from_call(call: ast.Call) -> "str | None":
-    fn = _ast_dotted(call.func)
-    if not fn or fn.rsplit(".", 1)[-1] != "APIRouter":
+    if _ast_tail(call.func) != "APIRouter":
         return None
     for kw in call.keywords:
         if kw.arg == "prefix":
@@ -365,12 +360,8 @@ def parse_api_routes(source: "str | dict[str, str]") -> set[str]:
 def compare_endpoints(routes: set[str], core_paths, *, v510_update=()) -> list[str]:
     """Flag every AUTO-MAS HTTP path the relay depends on that is absent from `routes`."""
     gaps: list[str] = []
-    for p in core_paths:
-        if p not in routes:
-            gaps.append(f"API {p}: endpoint missing (required by relay)")
-    for p in v510_update:
-        if p not in routes:
-            gaps.append(f"API {p}: endpoint missing (required by relay preupdate)")
+    for paths, who in ((core_paths, "relay"), (v510_update, "relay preupdate")):
+        gaps += [f"API {p}: endpoint missing (required by {who})" for p in paths if p not in routes]
     return gaps
 
 
@@ -420,16 +411,14 @@ def compare(classes: dict[str, dict], contract, version: str = "") -> list[str]:
 # ------------------------------------------------------------------ 国内 CNB 镜像与清华 TUNA 上游预检
 
 def _http(url: str, accept: str = "application/json") -> str:
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "ark-relay-contract-watch", "Accept": accept},
-    )
-    with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
-        return resp.read().decode("utf-8", "replace")
+    return _http_bytes(url, accept).decode("utf-8", "replace")
 
 
-def _http_bytes(url: str) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": "ark-relay-contract-watch"})
+def _http_bytes(url: str, accept: "str | None" = None) -> bytes:
+    headers = {"User-Agent": "ark-relay-contract-watch"}
+    if accept:
+        headers["Accept"] = accept
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
         return resp.read()
 
@@ -522,13 +511,7 @@ def fetch_config(tag: str) -> dict[str, str]:
 def fetch_api(tag: str) -> dict[str, str]:
     """从 CNB 拉取中继依赖的 AUTO-MAS FastAPI 路由模块源码；不在的文件跳过，缺的接口由 compare_endpoints 报出。"""
     out: dict[str, str] = {}
-    for p in API_ROUTE_FILES:
-        try:
-            out[f"{REPO}:{p}"] = _http(_cnb_raw_url(REPO, tag, p), accept="text/plain")
-        except urllib.error.HTTPError as exc:
-            if exc.code != 404:
-                raise
-    for p in API_SCRIPTS_FILES:
+    for p in (*API_ROUTE_FILES, *API_SCRIPTS_FILES):
         try:
             out[f"{REPO}:{p}"] = _http(_cnb_raw_url(REPO, tag, p), accept="text/plain")
         except urllib.error.HTTPError as exc:
@@ -615,47 +598,34 @@ def _read_local(path: Path) -> dict[str, str]:
         return {path.name: path.read_text(encoding="utf-8", errors="replace")}
     if not path.is_dir():
         raise FileNotFoundError(str(path))
-    roots: list[Path] = []
-    for cand in (path / "repo" / "app" / "models" / "config",
-                 path / "app" / "models" / "config"):
-        if cand.is_dir():
-            roots.append(cand)
-            break
-    else:
-        roots.append(path)
+    roots = [next((c for c in (path / "repo" / "app" / "models" / "config", path / "app" / "models" / "config")
+                   if c.is_dir()), path)]
     sp = path / "plugins" / "pypi" / "site-packages"
     if sp.is_dir():
         for pkg in sorted(sp.iterdir()):
             if pkg.is_dir() and not pkg.name.startswith(".") and not pkg.name.endswith((".dist-info", ".egg-info")):
                 if (pkg / "config").is_dir():
                     roots.append(pkg / "config")
-    out: dict[str, str] = {}
-    for base in roots:
-        for f in sorted(base.rglob("*.py")):
-            rel = f.relative_to(base).parts
-            if any(p.startswith(".") or p in ("__pycache__", "legacy_config") for p in rel):
-                continue
-            out[str(f)] = f.read_text(encoding="utf-8", errors="replace")
-    return out
+    return _read_py_trees(roots, ("__pycache__", "legacy_config"))
 
 
 def _read_local_api(path: Path) -> dict[str, str]:
     """读取本机 AUTO-MAS 目录下的 app/api/*.py 路由源码，用于核对中继依赖的 HTTP 接口。"""
     if not path.is_dir():
         return {}
-    api_root = None
-    for cand in (path / "repo" / "app" / "api", path / "app" / "api"):
-        if cand.is_dir():
-            api_root = cand
-            break
-    if api_root is None:
-        return {}
+    api_root = next((c for c in (path / "repo" / "app" / "api", path / "app" / "api") if c.is_dir()), None)
+    return _read_py_trees([api_root], ("__pycache__",)) if api_root else {}
+
+
+def _read_py_trees(roots: "list[Path]", skip_dirs: "tuple[str, ...]") -> dict[str, str]:
+    """{path: text} of every .py under `roots`, hidden parts and `skip_dirs` left out."""
     out: dict[str, str] = {}
-    for f in sorted(api_root.rglob("*.py")):
-        rel = f.relative_to(api_root).parts
-        if any(p.startswith(".") or p == "__pycache__" for p in rel):
-            continue
-        out[str(f)] = f.read_text(encoding="utf-8", errors="replace")
+    for base in roots:
+        for f in sorted(base.rglob("*.py")):
+            rel = f.relative_to(base).parts
+            if any(p.startswith(".") or p in skip_dirs for p in rel):
+                continue
+            out[str(f)] = f.read_text(encoding="utf-8", errors="replace")
     return out
 
 
