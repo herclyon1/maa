@@ -921,8 +921,9 @@ def _part_maaend_logged_out_and_agreement():  # noqa: C901
         if key is not None:
             got = ((key in out) if want[0] is False else out.get(key), got)
         check(label, got, want)
-    # R2-N2: _bak_time parses unpadded milliseconds like shot_time (.93 = 93 ms, not 930 ms)
-    check("_bak_time 不补零毫秒（.93 = 93 ms）", C._bak_time("maafw.bak.2026.11.20-09.40.02.93.log.gz"),
+    # R2-N2: maafw_parser.bak_time parses unpadded milliseconds like shot_time (.93 = 93 ms, not 930 ms)
+    from ark_relay.core import maafw_parser  # noqa: PLC0415
+    check("_bak_time 不补零毫秒（.93 = 93 ms）", maafw_parser.bak_time("maafw.bak.2026.11.20-09.40.02.93.log.gz"),
           datetime(2026, 11, 20, 9, 40, 2, 93000))
 
 

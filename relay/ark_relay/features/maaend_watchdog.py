@@ -26,6 +26,7 @@ import time
 import zlib
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 from ark_relay.core import config, maafw_parser, texts, winproc
 from ark_relay.core.config import SERVER_TZ
@@ -387,13 +388,19 @@ class Watcher:
     def __init__(self, cfg, notifier, shots=None):
         self.cfg, self.notifier, self.shots = cfg, notifier, shots
         self.failed: list[str] = []      # 本趟没走通的路线代号，例如 Route10
-        # 主目录 <maaend>/debug/maafw.log 与子代理目录的独立游标状态（保持原属性名兼容既有测试）
-        self._offset, self._tail, self._last_mtime, self._read_baks = 0, "", 0.0, set()
-        self._cpp_offset, self._cpp_tail, self._cpp_last_mtime, self._cpp_read_baks = 0, "", 0.0, set()
+        # 两个日志流各自的游标状态（主目录 <maaend>/debug/maafw.log 与子代理目录），互不干扰
+        self._main = SimpleNamespace(offset=0, tail="", last_mtime=0.0, read_baks=set())
+        self._cpp = SimpleNamespace(offset=0, tail="", last_mtime=0.0, read_baks=set())
         # 供看门狗读取：累计完整行数、最新时间戳与 #187 阻塞弹窗真实 OCR 命中次数（物理免疫 param_.expected）
         self.lines_seen, self.last_stamp, self.agreement_seen, self.logout_seen = 0, "", 0, 0
         self._shots_broken = False       # 本趟任务截图排队异常仅告警一次
         self._read_err_warned: set[str] = set()  # 读日志异常按路径去重告警，恢复后清除
+
+    def _warn_once(self, p: Path, dbg: str, warn: str) -> None:
+        if (key := str(p)) not in self._read_err_warned:
+            self._read_err_warned.add(key)
+            cw_log.debug(dbg, p, exc_info=True)
+            cw_log.warning(warn, exc_info=True)
 
     def feed(self, text: str) -> list[str]:
         """消费增量日志文本（任意行数），返回本批记录下来的说明。"""
@@ -443,91 +450,76 @@ class Watcher:
         """主框架日志 `<maaend>/debug/maafw.log`。"""
         return Path(self.cfg.maaend_dir) / "debug" / "maafw.log" if self.cfg.maaend_dir else None
 
-    def _arm_stream(self, p: Path | None, *, cpp: bool = False) -> None:
+    def _arm_stream(self, p: Path | None, st: SimpleNamespace) -> None:
         """启动时把游标定位到现有文件末尾，避免把开机前旧日志的弹窗当成本趟事件。"""
         if p is None:
             return
-        pre = "_cpp_" if cpp else "_"
         try:
-            st = p.stat()
-            baks = {q.name for q in [*p.parent.glob("maafw.bak.*.log"), *p.parent.glob("maafw.bak.*.log.gz")]
-                    if not q.name.endswith(".tmp")}
-            setattr(self, pre + "offset", st.st_size)
-            setattr(self, pre + "last_mtime", st.st_mtime)
-            setattr(self, pre + "read_baks", baks)
+            fs = p.stat()
+            st.offset, st.last_mtime = fs.st_size, fs.st_mtime
+            st.read_baks = {q.name for q in [*p.parent.glob("maafw.bak.*.log"), *p.parent.glob("maafw.bak.*.log.gz")]
+                            if not q.name.endswith(".tmp")}
             self._read_err_warned.discard(str(p))
         except FileNotFoundError:
             pass
         except OSError:
-            if (key := str(p)) not in self._read_err_warned:
-                self._read_err_warned.add(key)
-                cw_log.debug("初始化定位 MaaEnd 日志末尾失败（%s）", p, exc_info=True)
-                cw_log.warning("初始化定位 MaaEnd 日志末尾失败", exc_info=True)
+            self._warn_once(p, "初始化定位 MaaEnd 日志末尾失败（%s）", "初始化定位 MaaEnd 日志末尾失败")
 
-    def _poll_one(self, p: Path | None, *, cpp: bool = False) -> list[str]:
+    def _poll_one(self, p: Path | None, st: SimpleNamespace) -> None:
         """按单个日志流增量读取最新字节，并跟进该目录独立的 `.bak.*.log[.gz]` 轮转。"""
         if p is None:
-            return []
+            return
         try:
-            st = p.stat()
-            size, mtime = st.st_size, st.st_mtime
+            fs = p.stat()
+            size, mtime = fs.st_size, fs.st_mtime
         except FileNotFoundError:
-            return []
+            return
         except OSError:
-            if (key := str(p)) not in self._read_err_warned:
-                self._read_err_warned.add(key)
-                cw_log.debug("读取 MaaEnd 日志状态失败（%s）", p, exc_info=True)
-                cw_log.warning("读取 MaaEnd 日志状态失败，日志跟踪暂时失明", exc_info=True)
-            return []
-        pre = "_cpp_" if cpp else "_"
-        offset, last_mtime, read_baks = getattr(self, pre + "offset"), getattr(self, pre + "last_mtime"), getattr(self, pre + "read_baks")
-        notes: list[str] = []
+            self._warn_once(p, "读取 MaaEnd 日志状态失败（%s）", "读取 MaaEnd 日志状态失败，日志跟踪暂时失明")
+            return
+        offset = st.offset
         if size < offset:
             # 发现文件变短（MaaFW 已把旧文件轮转成 maafw.bak.<stamp>.log[.gz]）：补读旧文件尾巴，忽略未写完的 .tmp。
             baks = []
             for q in [*p.parent.glob("maafw.bak.*.log"), *p.parent.glob("maafw.bak.*.log.gz")]:
-                if q.name.endswith(".tmp") or q.name in read_baks:
+                if q.name.endswith(".tmp") or q.name in st.read_baks:
                     continue
                 try:
                     qm = q.stat().st_mtime
                 except OSError:
                     continue
-                if not last_mtime or qm >= last_mtime - 2.0:
+                if not st.last_mtime or qm >= st.last_mtime - 2.0:
                     baks.append((qm, q))
             if baks:
                 chosen = max(baks)[1]
-                read_baks.add(chosen.name)
-                notes.extend(self._read_from(chosen, offset, final=True, cpp=cpp))
-            offset = 0
-            setattr(self, pre + "offset", 0)
-            setattr(self, pre + "tail", "")
-        setattr(self, pre + "last_mtime", mtime)
-        notes.extend(self._read_from(p, offset, track=True, cpp=cpp))
-        return notes
+                st.read_baks.add(chosen.name)
+                self._read_from(chosen, offset, st, final=True)
+            offset = st.offset = 0
+            st.tail = ""
+        st.last_mtime = mtime
+        self._read_from(p, offset, st, track=True)
 
     def poll(self) -> list[str]:
         """同步拉取主目录 `debug/` 与子代理目录 `debug/cpp-algo/debug/` 的增量日志。"""
         cpp_p = Path(self.cfg.maaend_dir) / "debug" / "cpp-algo" / "debug" / "maafw.log" if self.cfg.maaend_dir else None
-        return self._poll_one(self.log_path(), cpp=False) + self._poll_one(cpp_p, cpp=True)
+        self._poll_one(self.log_path(), self._main)
+        self._poll_one(cpp_p, self._cpp)
+        return []
 
-    def _read_from(self, p: Path, offset: int, *, track: bool = False, final: bool = False, cpp: bool = False) -> list[str]:
+    def _read_from(self, p: Path, offset: int, st: SimpleNamespace, *, track: bool = False, final: bool = False) -> None:
         try:
             with (gzip.open(p, "rb") if p.suffix == ".gz" else p.open("rb")) as fh:
                 fh.seek(offset)
                 data = fh.read()
         except FileNotFoundError:
-            return []
+            return
         except (OSError, EOFError, zlib.error):
-            if (key := str(p)) not in self._read_err_warned:
-                self._read_err_warned.add(key)
-                cw_log.debug("读取 MaaEnd 日志内容失败（%s）", p, exc_info=True)
-                cw_log.warning("读取 MaaEnd 日志内容失败，采集与看门狗已漏读本段日志", exc_info=True)
-            return []
+            self._warn_once(p, "读取 MaaEnd 日志内容失败（%s）", "读取 MaaEnd 日志内容失败，采集与看门狗已漏读本段日志")
+            return
         self._read_err_warned.discard(str(p))
         if not data:
-            return []
-        pre = "_cpp_" if cpp else "_"
-        raw = getattr(self, pre + "tail") + data.decode("utf-8", "replace")
+            return
+        raw = st.tail + data.decode("utf-8", "replace")
         text, rest = (raw.rstrip("\r\n"), "") if final else raw.rpartition("\n")[::2]
         if text:
             self.lines_seen += text.count("\n") + 1
@@ -538,9 +530,8 @@ class Watcher:
                         self.last_stamp = m.group(1)
                     break
         if track:
-            setattr(self, pre + "offset", offset + len(data))
-            setattr(self, pre + "tail", rest)
-        return self.feed(text)
+            st.offset, st.tail = offset + len(data), rest
+        self.feed(text)
 
 
 _ACTIVE_LOCK = threading.Lock()
@@ -580,8 +571,8 @@ def start(cfg, notifier) -> bool:
     except Exception:
         cw_log.warning("任务截图线程起不来，不截图", exc_info=True)
     w = Watcher(cfg, notifier, shots)
-    w._arm_stream(w.log_path(), cpp=False)
-    w._arm_stream(debug / "cpp-algo" / "debug" / "maafw.log", cpp=True)
+    w._arm_stream(w.log_path(), w._main)
+    w._arm_stream(debug / "cpp-algo" / "debug" / "maafw.log", w._cpp)
     dog = Watchdog(notifier, debug, state_dir=cfg.state_dir)
     wake = threading.Event()
     if not watch.start(debug, wake):

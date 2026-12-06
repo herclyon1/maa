@@ -462,7 +462,7 @@ def _part_collect_watch():
         lo.write_text(ht * 10, encoding="utf-8"); wold.poll(); lo.write_text("[2026-11-20 09:00:00.000][INF] clean\n", encoding="utf-8"); wold.poll()
         nt_ = datetime(2026, 11, 20, 10, 0, tzinfo=SERVER_TZ)
         _, _, ne, we = setup(); echo = [ln for ln in LINES if "Route10Failed" in ln]; we.feed("\n".join(echo))
-        _, fp, _, wp = setup(); lp = wp.log_path(); lp.write_text("\n".join(bf) + "\n", encoding="utf-8"); p0, off0 = wp.poll(), wp._offset
+        _, fp, _, wp = setup(); lp = wp.log_path(); lp.write_text("\n".join(bf) + "\n", encoding="utf-8"); p0, off0 = wp.poll(), wp._main.offset
         lp.open("a", encoding="utf-8").write(fl[0][:100]); wp.poll(); hf = list(wp.failed)
         lp.open("a", encoding="utf-8").write(fl[0][100:] + "\n"); wp.poll(); ff_ = list(wp.failed)
         lp.rename(lp.parent / "maafw.bak.2026.09.14-11.20.24.685.log"); lp.write_text(sl.replace("10:53:13", "11:21:43") + "\n", encoding="utf-8"); wp.poll()
@@ -482,7 +482,7 @@ def _part_collect_watch():
                (ftwo, lists(f2), w2.failed, w2.feed(sl)),
                ((wa.agreement_seen, wa.logout_seen, wa.failed), wgz.agreement_seen, wold.agreement_seen, "请您仔细阅读并同意以下协议" in _cr._maafw_text(lgz.parent),
                 [_mk.eligible(RunRecord("r1", "MaaEnd", "u", nt_, nt_, False, ["赠送干员礼物"], raw=rw), nt_) for rw in ({"maaend_agreement_at": "09:34:28"}, {"maaend_logged_out_at": "09:34:28"}, {"maaend_agreement_at": "09:34:28", "maaend_logged_out_at": "10:30:00"})]),
-               (len(echo) >= 2, we.failed, ne.sent, p0, hf, ff_, wp.failed, lists(fp), wp._offset == lp.stat().st_size, baks),
+               (len(echo) >= 2, we.failed, ne.sent, p0, hf, ff_, wp.failed, lists(fp), wp._main.offset == lp.stat().st_size, baks),
                (st_ok, det, collect_watch.start(types.SimpleNamespace(maaend_dir=None, state_dir=str(tmpdir())), _N()), drops.lines)),
               (([], [], FULL, False, ["Route10"], [], False, False), (["Route10", "Route15"], FULL, [], []),
                ((2, 1, ["Route10"]), 1, 0, True, [False, True, False]),

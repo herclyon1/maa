@@ -19,9 +19,9 @@ from pathlib import Path
 from collections import Counter
 from ark_relay.core import maafw_parser
 from ark_relay.core.config import SERVER_TZ
+from ark_relay.features.collector_maa import read_run_log
 
 log = logging.getLogger("ark.collector_maaend")
-_LOG_READ_ERRS: set[str] = set()
 
 # 游戏内「仓储空间已满」提示词（只认真实 OCR 识别结果，绝不从 [param_.expected=...] 裸搜）
 _END_STORAGE_FULL = "仓储空间已满"
@@ -35,11 +35,6 @@ _MXU_INSTALLED = "更新安装完成"
 # the installed line within UPDATE_INSTALL_S after the pending line.
 UPDATE_AT_START_S = (-2, 30)
 UPDATE_INSTALL_S = 30
-
-
-def _bak_time(name: str) -> "datetime | None":
-    """解析轮转文件名 `maafw.bak.<stamp>.log[.gz]` 的轮转时刻（委派给 maafw_parser）。"""
-    return maafw_parser.bak_time(name)
 
 
 def _fw_files(maaend_dir, t0: "datetime | None" = None, t1: "datetime | None" = None,
@@ -271,19 +266,6 @@ def task_verdict(task: str, trail: dict) -> "tuple[bool, str]":
     return False, f"终末地自己的记录里只走了 {sum(nodes.values())} 步，没有做成的一步，也没有「没东西可做」的结果"
 
 
-def _trails_read(maaend_dir, times: dict) -> "tuple[dict, dict]":
-    """({task: task_trail or None}, {task: log_reaches its start}) for each of
-    TRAIL_TASKS in `times` ({task: (start, finish)}, naive machine-local, as
-    collector_maaend.task_times gives them); MaaFW's log is read once for all of them.
-    ({}, {}) when none of the four is in `times`."""
-    tasks = [t for t in TRAIL_TASKS if t in times]
-    if not tasks:
-        return {}, {}
-    events = task_events(maaend_dir, min(times[t][0] for t in tasks), max(times[t][1] for t in tasks))
-    return ({t: task_trail(events, TRAIL_RULES[t]["entry"], *times[t]) for t in tasks},
-            {t: log_reaches(events, times[t][0]) for t in tasks})
-
-
 def log_reaches(events: list, t0: datetime) -> bool:
     """MaaFW's log (`events` from task_events) holds an event in the TRAIL_SLACK_S before
     t0, AUTO-MAS's 「任务开始」 of a task: the log reaches back to the moment MaaEnd
@@ -317,25 +299,19 @@ _ABORT_WORDS = (
 )
 
 
-def abort_said(text: str, t0: datetime, t1: datetime) -> "tuple[str, datetime | None]":
-    """MaaEnd's last own line in AUTO-MAS's run log `text` inside the task's window
-    t0..t1 (whole seconds, as collector_maaend.task_times gives them) that is not a
-    task start / end, and its time: why it stopped itself (2026-10-08 10:34:16.230
-    「UID显示不完整，…影响识别」); ("", None) when there is none."""
-    said, when = "", None
-    for m in _RUN_LINE.finditer(text or ""):
-        at = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")
-        line = m.group(2).strip()
-        if t0 <= at <= t1 and line and not _NOT_REASON.search(line):
-            said, when = line, at
-    return said, when
-
-
 def abort_why(text: str, t0: datetime, t1: datetime) -> str:
     """\"，它记的原因：…\" for MaaEnd's abort of one task: its own line, verbatim when it
     is plain Chinese, else its _ABORT_WORDS meaning, else where to read it."""
     from ark_relay.core import texts  # noqa: PLC0415
-    line, at = abort_said(text, t0, t1)
+    # MaaEnd's last own line in AUTO-MAS's run log `text` inside the task's window
+    # t0..t1 (whole seconds, as task_times gives them) that is not a task start / end:
+    # why it stopped itself (2026-10-08 10:34:16.230 「UID显示不完整，…影响识别」).
+    line, at = "", None
+    for m in _RUN_LINE.finditer(text or ""):
+        when = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")
+        said = m.group(2).strip()
+        if t0 <= when <= t1 and said and not _NOT_REASON.search(said):
+            line, at = said, when
     if not line:
         return ""
     for part, meant in _ABORT_WORDS:
@@ -387,7 +363,14 @@ def trail_table(maaend_dir, times: dict, text: str = "") -> "tuple[dict, str]":
     asked = {t: times[t] for t in TRAIL_TASKS if t in times}
     if not asked:
         return {}, ""
-    found, reach = _trails_read(maaend_dir, asked) if maaend_dir else ({}, {})
+    found: dict = {}
+    reach: dict = {}
+    if maaend_dir:
+        # MaaFW's log is read once for all of them ({task: (start, finish)}, naive
+        # machine-local, as task_times gives them).
+        events = task_events(maaend_dir, min(w[0] for w in asked.values()), max(w[1] for w in asked.values()))
+        found = {t: task_trail(events, TRAIL_RULES[t]["entry"], *w) for t, w in asked.items()}
+        reach = {t: log_reaches(events, w[0]) for t, w in asked.items()}
     none = not any(found.get(t) for t in asked)
     table = {t: trail_entry(t, found.get(t), t0, t1, text, unread=none or not reach.get(t))
              for t, (t0, t1) in asked.items()}
@@ -539,16 +522,6 @@ def _collector_failed_items(text: str, items: dict[str, str]) -> list[str]:
             if it and it not in out:
                 out.append(it)
     return out
-
-
-def _add_collector_failed(text: str, maaend_dir, failed_items: list[str], out: dict) -> None:
-    """Routes the failure collector named (no 「采集失败」 line of their own) join `failed_items`:
-    by item through the locale, else the route whose 「采集…」 line came last before the failure line."""
-    if cf_ids := collector_failed_routes(text):
-        out["maaend_collect_failed_ids"] = cf_ids
-        for it in _collector_failed_items(text, route_items(maaend_dir) if maaend_dir else {}):
-            if it not in failed_items:
-                failed_items.append(it)
 
 
 def route_items(maaend_dir) -> dict[str, str]:
@@ -764,16 +737,19 @@ def is_combat_block_shot(maaend_dir, name: str, *, ocr_fn=None) -> bool:
     return hit
 
 
-def blocked_routes(text: str, shot_names: list[str], maaend_dir=None, *, ocr_fn=None) -> dict[str, list[str]]:
+def blocked_routes(text: str, shot_names: list[str], maaend_dir=None, *, ocr_fn=None,
+                   windows=None) -> dict[str, list[str]]:
     """{route label: its relay-device pictures} for the routes of `text` that hit
     「战斗中无法使用」, in route order. A picture outside every route window is left out;
     when `maaend_dir` holds the PNG on disk and OCR reads it, pictures without the
-    combat-block toast (e.g. ground loot pickups) are left out too."""
+    combat-block toast (e.g. ground loot pickups) are left out too. `windows` ((route,
+    start, end), as spans gives them) stands for route_windows(text): collect_retry.retry_blocked
+    passes maafw.log's."""
     shots = [(t, n) for n in shot_names if is_obstacle_shot(n) and (t := shot_time(n)) is not None]
     out: dict[str, list[str]] = {}
     if not shots:
         return out
-    for label, start, end in route_windows(text):
+    for label, start, end in (route_windows(text) if windows is None else windows):
         for t, n in shots:
             if in_window(t, start, end) and is_combat_block_shot(maaend_dir, n, ocr_fn=ocr_fn):
                 out.setdefault(label, []).append(n)
@@ -804,35 +780,24 @@ def _stamp(line: str) -> "datetime | None":
     return t.replace(microsecond=0) if (t := line_time(line)) else None
 
 
-def _is_fw_log_line(line: str) -> bool:
-    """判断一行是否属于 MaaFW 框架日志（含规则配置区/OCR JSON/事件行），用于隔离裸子串投毒。"""
-    return bool(
-        _END_FW_LINE.match(line)
-        or "[param_." in line
-        or "[all_results_=" in line
-        or "[filtered_results_=" in line
-        or "[best_result_=" in line
-        or "[msg=" in line
-    )
-
-
-def _line_has_storage_full(line: str, *, from_fw: bool = False) -> bool:
-    """判断单行日志是否真实命中「仓储空间已满」（唯一口径）。
-
-    - 框架日志行（`from_fw=True` 或 `_is_fw_log_line(line)`）：严格走 `maafw_parser.ocr_hit_contains`，
-      物理排除 `[param_.expected=["仓储空间已满"]]` 规则投毒，同时保留真实框架 OCR 命中；
-    - AUTO-MAS 运行日志中的普通中文提示行：保留直接匹配。
-    """
-    if from_fw or _is_fw_log_line(line):
-        return maafw_parser.ocr_hit_contains(line, (_END_STORAGE_FULL,))
-    return _END_STORAGE_FULL in line
+# 属于 MaaFW 框架日志的行（含规则配置区/OCR JSON/事件行）的标记，用于隔离裸子串投毒。
+_FW_LINE_MARKS = ("[param_.", "[all_results_=", "[filtered_results_=", "[best_result_=", "[msg=")
 
 
 def _storage_full_times(text: str, *, from_fw: bool = False) -> list[datetime]:
-    """提取日志中「仓储空间已满」真实出现的时间戳列表（复用 `_line_has_storage_full` 唯一口径）。"""
+    """提取日志中「仓储空间已满」真实出现的时间戳列表（唯一口径）。
+
+    - 框架日志行（`from_fw=True`、_END_FW_LINE 或 _FW_LINE_MARKS）：严格走 `maafw_parser.ocr_hit_contains`，
+      物理排除 `[param_.expected=["仓储空间已满"]]` 规则投毒，同时保留真实框架 OCR 命中；
+    - AUTO-MAS 运行日志中的普通中文提示行：保留直接匹配。
+    """
     out: list[datetime] = []
     for line in (text or "").splitlines():
-        if _line_has_storage_full(line, from_fw=from_fw) and (t := _stamp(line)) is not None:
+        if from_fw or _END_FW_LINE.match(line) or any(x in line for x in _FW_LINE_MARKS):
+            hit = maafw_parser.ocr_hit_contains(line, (_END_STORAGE_FULL,))
+        else:
+            hit = _END_STORAGE_FULL in line
+        if hit and (t := _stamp(line)) is not None:
             out.append(t)
     return out
 
@@ -1085,58 +1050,22 @@ False means the per-claim rule does not describe this run, so the spent and
     return True
 
 
-def _farm_segment(lines: list[str]) -> tuple[str, int, "int | None"]:
-    """(task name, first line, last line or None) of the farming task, or
-    ("", -1, None) when there is none.
-    """
-    start = end = None
-    farm = ""
-    for i, line in enumerate(lines):
-        if m := _END_TASK_START.search(line):
-            name = _strip_emoji(m.group(1))
-            if any(k in name for k in _END_FARM_TASKS):
-                start, farm = i, name
-        elif start is not None and (m := _END_TASK_DONE.search(line) or _END_TASK_FAIL.search(line)):
-            if _strip_emoji(m.group(1)) == farm:
-                end = i
-                break
-    if start is not None:
-        return farm, start, end
-    # Fallback: a task's lines run to its own 「任务完成/失败」, or to the next
-    # 「任务开始」 when it never reports one.
-    cur = ""
-    begin = -1
-    for i, line in enumerate(lines + ["任务开始: <eof>"]):
-        if m := _END_TASK_START.search(line):
-            if cur and any(_END_SANITY.search(x) for x in lines[begin:i]):
-                return cur, begin, None if i >= len(lines) else i - 1
-            cur, begin = _strip_emoji(m.group(1)), i
-        elif cur and (m := _END_TASK_DONE.search(line) or _END_TASK_FAIL.search(line)):
-            if _strip_emoji(m.group(1)) == cur:
-                if any(_END_SANITY.search(x) for x in lines[begin:i + 1]):
-                    return cur, begin, i
-                cur = ""
-    return "", -1, None
-
-
 def _schedule_skipped(text: str) -> dict[str, str]:
     """{task name: weekday} for every task MaaEnd skipped by its 执行周期."""
     return {_strip_emoji(m.group(1)): m.group(2) for m in _END_SCHEDULE_SKIP.finditer(text)}
 
 
-def _named_farm_segments(lines: list[str]) -> list[tuple[str, int, "int | None"]]:
-    """Every farming task found by name, each to its own 「任务完成/失败」 (or to
-    the next 「任务开始」). One round can run both ProtocolSpace and AutoEssence."""
+def _task_segments(lines: list[str]) -> list[tuple[str, int, "int | None"]]:
+    """(task name, first line, last line or None) of every task, in log order: a task's
+    lines run to its own 「任务完成/失败」, or to the line before the next 「任务开始」
+    when it never reports one (None: to the end of the log)."""
     segs: list[tuple[str, int, "int | None"]] = []
     cur, begin = "", -1
     for i, line in enumerate(lines):
         if m := _END_TASK_START.search(line):
             if cur:
                 segs.append((cur, begin, i - 1))
-                cur = ""
-            name = _strip_emoji(m.group(1))
-            if any(k in name for k in _END_FARM_TASKS):
-                cur, begin = name, i
+            cur, begin = _strip_emoji(m.group(1)), i
         elif cur and (m := _END_TASK_DONE.search(line) or _END_TASK_FAIL.search(line)):
             if _strip_emoji(m.group(1)) == cur:
                 segs.append((cur, begin, i))
@@ -1153,9 +1082,20 @@ def _maaend_farm(text: str) -> dict:
     """
     lines = text.splitlines()
     skipped = _schedule_skipped(text)
-    segs = [x for x in _named_farm_segments(lines) if x[0] not in skipped]
+    every = _task_segments(lines)
+    # Farming tasks are found by name; one round can run both ProtocolSpace and AutoEssence.
+    named = [x for x in every if any(k in x[0] for k in _END_FARM_TASKS)]
+    segs = [x for x in named if x[0] not in skipped]
     if len(segs) <= 1:
-        return _farm_one(text, lines, *(segs[0] if segs else _farm_segment(lines)), skipped)
+        if segs or named:
+            # Every farming task skipped by its weekday schedule farmed nothing.
+            one = segs[0] if segs else ("", -1, None)
+        else:
+            # No farming task by name: the first task with a sanity reading.
+            one = next((x for x in every if any(_END_SANITY.search(y) for y in
+                                                lines[x[1]:x[2] + 1 if x[2] is not None else None])),
+                       ("", -1, None))
+        return _farm_one(text, lines, *one, skipped)
     parts = [_farm_one(text, lines, *x, skipped) for x in segs]
     met = any(x.get("maaend_essence_met") for x in parts)
     parts = [x for x in parts if x.get("maaend_farm")]
@@ -1453,24 +1393,6 @@ def _sanity_fields(text: str, hits: list, out: dict) -> None:
         out["maaend_sanity_unfit"] = True
 
 
-def _read_maaend_log(log_path: Path) -> "str | None":
-    """读取 MaaEnd 运行日志；文件不存在返回 None，读盘异常去重打 WARNING 并返回 None。"""
-    p_str = str(log_path)
-    try:
-        text = log_path.read_text(encoding="utf-8", errors="replace")
-    except FileNotFoundError:
-        _LOG_READ_ERRS.discard(p_str)
-        return None
-    except OSError as exc:
-        log.debug("读取 MaaEnd 运行日志 %s 失败：%s: %s", p_str, type(exc).__name__, exc)
-        if p_str not in _LOG_READ_ERRS:
-            _LOG_READ_ERRS.add(p_str)
-            log.warning("终末地运行记录读不出来，这一趟收获和理智详情无法补全")
-        return None
-    _LOG_READ_ERRS.discard(p_str)
-    return text
-
-
 def parse_maaend_log(log_path: Path, maaend_dir=None) -> dict:
     """Recover items gained and tasks finished from a MaaEnd log. {} if unreadable.
 
@@ -1478,7 +1400,8 @@ def parse_maaend_log(log_path: Path, maaend_dir=None) -> dict:
     log (_maaend_fail_causes); without it a full bag cannot be proven and the
     essence failure is an ordinary one, with its raw lines (claim_lines).
     """
-    text = _read_maaend_log(log_path)
+    text = read_run_log(log_path, log, "读取 MaaEnd 运行日志 %s 失败：%s: %s",
+                        "终末地运行记录读不出来，这一趟收获和理智详情无法补全")
     if text is None:
         return {}
     out_flags: dict = {}
@@ -1552,7 +1475,13 @@ def parse_maaend_log(log_path: Path, maaend_dir=None) -> dict:
         v236_started = list(dict.fromkeys(_V236_ROUTE_START.findall(text)))
         started = set(v236_started)
         v236_failed = list(dict.fromkeys(re.findall(r"(?m)^\[[^\]]+\]\s*(?!(?:路线|线路)\d+[：:])([^\s：:]+?)采集失败\s*$", text)))
-        _add_collector_failed(text, maaend_dir, v236_failed, out)
+        # Routes the failure collector named (no 「采集失败」 line of their own) join them: by item
+        # through the locale, else the route whose 「采集…」 line came last before the failure line.
+        if cf_ids := collector_failed_routes(text):
+            out["maaend_collect_failed_ids"] = cf_ids
+            for it in _collector_failed_items(text, route_items(maaend_dir) if maaend_dir else {}):
+                if it not in v236_failed:
+                    v236_failed.append(it)
         failed_r = set(v236_failed) & started
         blocked = blocked_routes(text, obstacle_shots(maaend_dir), maaend_dir=maaend_dir) if started and maaend_dir else {}
         blocked_r = {lbl.removeprefix("采集") for lbl in blocked} & started

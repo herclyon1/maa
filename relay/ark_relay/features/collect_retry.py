@@ -102,12 +102,14 @@ def failed_labels_from_locale(zh_cn: dict) -> dict[str, str]:
     `<span ...>路线15：红矛叶采集失败</span>`; the log line is the same text
     without the tags. The route id is the key's middle segment.
     """
-    return _ids_by_text(zh_cn, "failed")
+    return route_ids_by_label(zh_cn, "failed")
 
 
-def _ids_by_text(zh_cn: dict, field: str) -> dict[str, str]:
-    """{the text of `option.<id>.<field>` or `task.AutoCollect.route.<id>.<field>`, tags
-    stripped: route id} (failed_labels_from_locale, route_ids_by_label)."""
+def route_ids_by_label(zh_cn: dict, field: str = "label") -> dict[str, str]:
+    """{route label as the history log prints it: route id} from `option.<id>.label` or `task.AutoCollect.route.<id>.label`.
+
+    By label, never by number: AutoCollectRoute1 and AutoCollectCommonRoute1 are both 线路1.
+    Any other `field` of the same keys, tags stripped, the same way (failed_labels_from_locale)."""
     out: dict[str, str] = {}
     for key, val in zh_cn.items():
         m = re.fullmatch(r"option\.(AutoCollect(?:Common)?Route\d+)\." + field, key)
@@ -122,13 +124,6 @@ def _item_of(rid: str) -> str | None:
     """v2.36 route id → its item's name in the dispatch nodes (AutoCollectValleyIVChrysodendra1 → ValleyIVChrysodendra)."""
     m = _NEW_START.match(rid + "Start")
     return re.sub(r"\d+$", "", m.group(1)[len("AutoCollect"):]) if m else None
-
-
-def route_ids_by_label(zh_cn: dict) -> dict[str, str]:
-    """{route label as the history log prints it: route id} from `option.<id>.label` or `task.AutoCollect.route.<id>.label`.
-
-    By label, never by number: AutoCollectRoute1 and AutoCollectCommonRoute1 are both 线路1."""
-    return _ids_by_text(zh_cn, "label")
 
 
 def blocked_route_ids(automas_log: str, shot_names: list[str], zh_cn: dict,
@@ -188,14 +183,8 @@ def retry_blocked(maafw_log: str, routes: list[str], since: str, shot_names: lis
             events.append((at, "open", rid) if rid in routes else (at, "close", None))
         else:
             events.append((at, "tail" if node == "End" else "close", rid))
-    shots = [(t, n) for n in shot_names
-             if cm.is_obstacle_shot(n) and (t := cm.shot_time(n)) is not None]
-    out: dict[str, list[str]] = {}
-    for rid, start, end in cm.spans(events, cm.line_time(last) if last else None):
-        for t, n in shots:
-            if cm.in_window(t, start, end) and cm.is_combat_block_shot(maaend_dir, n, ocr_fn=ocr_fn):
-                out.setdefault(rid, []).append(n)
-    return out
+    return cm.blocked_routes("", shot_names, maaend_dir, ocr_fn=ocr_fn,
+                             windows=cm.spans(events, cm.line_time(last) if last else None))
 
 
 def failed_routes(automas_log: str, labels: dict[str, str]) -> list[str]:
@@ -570,127 +559,118 @@ def _bring_up_and_run(maaend_dir: Path, routes: list[str], override: dict, *, sp
     debug = maaend_dir / "debug"
     token = _MXU_BASE.set(f"http://127.0.0.1:{mxu_port(maaend_dir)}/api")
     try:
-        return _bring_up_and_run_inner(
-            maaend_dir, debug, routes, override,
-            spawn=spawn, timeout=timeout, evidence=evidence, state_dir=state_dir, again=again,
-        )
+        procs = _running(("MaaEnd.exe",))
+        if procs is None:
+            return {r: None for r in routes}, "读不到正在运行的程序列表，不敢启动 MaaEnd，这次不补跑"
+        running = "MaaEnd.exe" in procs
+        if running:
+            _MXU_BASE.set(f"http://127.0.0.1:{mxu_port(maaend_dir)}/api")
+            if not _wait(lambda: api("/maa/state", timeout=5) is not None, 10, step=2):
+                # Running but deaf: a leftover instance whose port is gone. Start over.
+                _kill("MaaEnd.exe")
+                time.sleep(3)
+                procs_after = _running(("MaaEnd.exe",))
+                if procs_after is None:
+                    return {r: None for r in routes}, "杀掉无响应的 MaaEnd 后读不到程序列表，不敢重开，这次不补跑"
+                running = "MaaEnd.exe" in procs_after
+        if not running:
+            spawn(maaend_dir / "MaaEnd.exe", maaend_dir, ())
+            time.sleep(8)
+        _MXU_BASE.set(f"http://127.0.0.1:{mxu_port(maaend_dir)}/api")
+        if not _wait(lambda: api("/maa/state", timeout=5) is not None, 60):
+            return {r: None for r in routes}, "MaaEnd 起来 60 秒了还不响应"
+        if state_dir is None:
+            return {r: None for r in routes}, "不知道开游戏助手在哪，游戏没开"
+        from ark_relay.features import efstart, maaend_launch  # noqa: PLC0415 - pulls the desktop code
+        restore, why = maaend_launch.restore_override(maaend_dir)
+        if restore is None:
+            # Not started at all: a window the relay could not put back to fullscreen afterwards
+            # would be the owner's next own play.
+            return {r: None for r in routes}, f"游戏没开：{why}，开成窗口后没法改回全屏"
+        started = efstart.run_on_desktop(state_dir, spawn, maaend_dir)
+        if started.code != efstart.OK:
+            note = f"游戏没经官方启动器开起来：{started.reason}"
+            if started.code in efstart.RAN:
+                # The pretask writes the window settings before it starts the launcher, so a
+                # failed start leaves them too; with no game window there is no controller
+                # for CloseGamePC.
+                note = _not_restored(note, "游戏没开起来", evidence)
+            return {r: None for r in routes}, note
+        hwnd = {}
+
+        def _window():
+            wins = api("/maa/windows?class_regex=UnityWndClass&window_regex=Endfield")
+            wins = wins if isinstance(wins, list) else (wins or {}).get("windows") or []
+            if wins:
+                hwnd["h"] = wins[0].get("handle") or wins[0].get("hwnd")
+            return bool(hwnd)
+        if not _wait(_window, 180):
+            return {r: None for r in routes}, _not_restored("游戏窗口 3 分钟没出现", "没有游戏窗口", evidence)
+        time.sleep(10)
+        inst = next(iter((api("/maa/state").get("instances") or {}).keys()), "automas")
+
+        def _state() -> dict:
+            return (api("/maa/state").get("instances") or {}).get(inst, {})
+        api(f"/maa/instances/{inst}/connect", {"type": "Win32", "handle": int(hwnd["h"]),
+                                             "screencap_method": 32, "mouse_method": 1, "keyboard_method": 1}, timeout=60)
+        if not _wait(lambda: _state().get("connected"), 60):
+            return {r: None for r in routes}, _not_restored("控制器没连上游戏窗口", "控制器没连上", evidence)
+        if not _state().get("resource_loaded"):
+            api(f"/maa/instances/{inst}/resource/load", {"paths": [str(maaend_dir / "resource")]}, timeout=120)
+            if not _wait(lambda: _state().get("resource_loaded"), 120):
+                closed = _close_game(inst, restore, _state, maaend_dir)
+                _stop_agents(inst)
+                note = "MaaEnd 资源 2 分钟没加载完成，中止补跑"
+                if closed:
+                    note = _not_restored(note, closed, evidence)
+                return {r: None for r in routes}, note
+        from ark_relay.features import collector_maaend  # noqa: PLC0415
+
+        def _run(over: dict) -> bool:
+            _start_task(inst, ENTRY, over, maaend_dir, 120)    # one start, both rounds
+            finished = _wait(lambda: not _state().get("is_running"), timeout, step=15)
+            if not finished:
+                _stop_task(inst, "自动采集补跑：任务超时后请求 MXU 停止失败")
+            return finished
+        since = time.strftime(STAMP_FMT)
+        done = _run(override)
+        second: list[str] = []
+        since2 = ""
+        if done and again is not None:
+            first = retry_blocked(_maafw_text(debug), routes, since, collector_maaend.obstacle_shots(maaend_dir),
+                                  maaend_dir=maaend_dir)
+            if first:
+                log.info("自动采集补跑：%s 这一轮撞上「战斗中无法使用」没采到，单独再补一轮", "、".join(first))
+                _stop_agents(inst)
+                # STAMP_FMT counts whole seconds and _after compares with >=: started in the same
+                # second as the first round's last line, the second round would take that line for
+                # its own. One second is that resolution (not a wait that was tuned).
+                time.sleep(1)
+                started2 = time.strftime(STAMP_FMT)
+                try:
+                    done = _run(again(list(first)))
+                    second, since2 = list(first), started2
+                except (urllib.error.URLError, OSError, ValueError):
+                    log.warning("自动采集补跑：单独再补的那一轮没起来，照第一轮的结果报", exc_info=True)
+        closing = time.strftime(STAMP_FMT)
+        closed = _close_game(inst, restore, _state, maaend_dir)
+        _stop_agents(inst)
+        text = _maafw_text(debug)
+        closed = closed or _closed_verdict(text, closing)
+        verdict, blocked = final_verdict(text, routes, since, second, since2,
+                                         collector_maaend.obstacle_shots(maaend_dir), maaend_dir=maaend_dir)
+        if evidence is not None:
+            evidence["nodes"] = node_lines(text, routes, since)
+            if blocked:
+                evidence["blocked"] = blocked
+            if second:
+                evidence["second_round"] = second
+        note = "补跑超时，已停掉" if not done else ""
+        if closed:
+            note = _not_restored(note, closed, evidence)
+        return verdict, note
     finally:
         _MXU_BASE.reset(token)
-
-
-def _bring_up_and_run_inner(maaend_dir: Path, debug: Path, routes: list[str], override: dict, *, spawn,
-                            timeout: int, evidence: "dict | None", state_dir=None,
-                            again=None) -> tuple[dict[str, bool | None], str]:
-    procs = _running(("MaaEnd.exe",))
-    if procs is None:
-        return {r: None for r in routes}, "读不到正在运行的程序列表，不敢启动 MaaEnd，这次不补跑"
-    running = "MaaEnd.exe" in procs
-    if running:
-        _MXU_BASE.set(f"http://127.0.0.1:{mxu_port(maaend_dir)}/api")
-        if not _wait(lambda: api("/maa/state", timeout=5) is not None, 10, step=2):
-            # Running but deaf: a leftover instance whose port is gone. Start over.
-            _kill("MaaEnd.exe")
-            time.sleep(3)
-            procs_after = _running(("MaaEnd.exe",))
-            if procs_after is None:
-                return {r: None for r in routes}, "杀掉无响应的 MaaEnd 后读不到程序列表，不敢重开，这次不补跑"
-            running = "MaaEnd.exe" in procs_after
-    if not running:
-        spawn(maaend_dir / "MaaEnd.exe", maaend_dir, ())
-        time.sleep(8)
-    _MXU_BASE.set(f"http://127.0.0.1:{mxu_port(maaend_dir)}/api")
-    if not _wait(lambda: api("/maa/state", timeout=5) is not None, 60):
-        return {r: None for r in routes}, "MaaEnd 起来 60 秒了还不响应"
-    if state_dir is None:
-        return {r: None for r in routes}, "不知道开游戏助手在哪，游戏没开"
-    from ark_relay.features import efstart, maaend_launch  # noqa: PLC0415 - pulls the desktop code
-    restore, why = maaend_launch.restore_override(maaend_dir)
-    if restore is None:
-        # Not started at all: a window the relay could not put back to fullscreen afterwards
-        # would be the owner's next own play.
-        return {r: None for r in routes}, f"游戏没开：{why}，开成窗口后没法改回全屏"
-    started = efstart.run_on_desktop(state_dir, spawn, maaend_dir)
-    if started.code != efstart.OK:
-        note = f"游戏没经官方启动器开起来：{started.reason}"
-        if started.code in efstart.RAN:
-            # The pretask writes the window settings before it starts the launcher, so a
-            # failed start leaves them too; with no game window there is no controller
-            # for CloseGamePC.
-            note = _not_restored(note, "游戏没开起来", evidence)
-        return {r: None for r in routes}, note
-    hwnd = {}
-
-    def _window():
-        wins = api("/maa/windows?class_regex=UnityWndClass&window_regex=Endfield")
-        wins = wins if isinstance(wins, list) else (wins or {}).get("windows") or []
-        if wins:
-            hwnd["h"] = wins[0].get("handle") or wins[0].get("hwnd")
-        return bool(hwnd)
-    if not _wait(_window, 180):
-        return {r: None for r in routes}, _not_restored("游戏窗口 3 分钟没出现", "没有游戏窗口", evidence)
-    time.sleep(10)
-    inst = next(iter((api("/maa/state").get("instances") or {}).keys()), "automas")
-
-    def _state() -> dict:
-        return (api("/maa/state").get("instances") or {}).get(inst, {})
-    api(f"/maa/instances/{inst}/connect", {"type": "Win32", "handle": int(hwnd["h"]),
-                                         "screencap_method": 32, "mouse_method": 1, "keyboard_method": 1}, timeout=60)
-    if not _wait(lambda: _state().get("connected"), 60):
-        return {r: None for r in routes}, _not_restored("控制器没连上游戏窗口", "控制器没连上", evidence)
-    if not _state().get("resource_loaded"):
-        api(f"/maa/instances/{inst}/resource/load", {"paths": [str(maaend_dir / "resource")]}, timeout=120)
-        if not _wait(lambda: _state().get("resource_loaded"), 120):
-            closed = _close_game(inst, restore, _state, maaend_dir)
-            _stop_agents(inst)
-            note = "MaaEnd 资源 2 分钟没加载完成，中止补跑"
-            if closed:
-                note = _not_restored(note, closed, evidence)
-            return {r: None for r in routes}, note
-    from ark_relay.features import collector_maaend  # noqa: PLC0415
-
-    def _run(over: dict) -> bool:
-        _start_task(inst, ENTRY, over, maaend_dir, 120)    # one start, both rounds
-        finished = _wait(lambda: not _state().get("is_running"), timeout, step=15)
-        if not finished:
-            _stop_task(inst, "自动采集补跑：任务超时后请求 MXU 停止失败")
-        return finished
-    since = time.strftime(STAMP_FMT)
-    done = _run(override)
-    second: list[str] = []
-    since2 = ""
-    if done and again is not None:
-        first = retry_blocked(_maafw_text(debug), routes, since, collector_maaend.obstacle_shots(maaend_dir),
-                              maaend_dir=maaend_dir)
-        if first:
-            log.info("自动采集补跑：%s 这一轮撞上「战斗中无法使用」没采到，单独再补一轮", "、".join(first))
-            _stop_agents(inst)
-            # STAMP_FMT counts whole seconds and _after compares with >=: started in the same
-            # second as the first round's last line, the second round would take that line for
-            # its own. One second is that resolution (not a wait that was tuned).
-            time.sleep(1)
-            started2 = time.strftime(STAMP_FMT)
-            try:
-                done = _run(again(list(first)))
-                second, since2 = list(first), started2
-            except (urllib.error.URLError, OSError, ValueError):
-                log.warning("自动采集补跑：单独再补的那一轮没起来，照第一轮的结果报", exc_info=True)
-    closing = time.strftime(STAMP_FMT)
-    closed = _close_game(inst, restore, _state, maaend_dir)
-    _stop_agents(inst)
-    text = _maafw_text(debug)
-    closed = closed or _closed_verdict(text, closing)
-    verdict, blocked = final_verdict(text, routes, since, second, since2,
-                                     collector_maaend.obstacle_shots(maaend_dir), maaend_dir=maaend_dir)
-    if evidence is not None:
-        evidence["nodes"] = node_lines(text, routes, since)
-        if blocked:
-            evidence["blocked"] = blocked
-        if second:
-            evidence["second_round"] = second
-    note = "补跑超时，已停掉" if not done else ""
-    if closed:
-        note = _not_restored(note, closed, evidence)
-    return verdict, note
 
 
 def _maafw_text(debug: Path) -> str:
