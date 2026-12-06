@@ -43,7 +43,6 @@ def _part_toplevel_and_handover():
     import boot_stages
     import pkg_layout
     import watchdog_guard as G
-    from handover import leftovers
 
     # 1. pkg_layout: corrupt rolled-back-from.txt fails closed (blocks auto-update)
     d = tmpdir("pkg-layout-")
@@ -142,9 +141,6 @@ def _part_toplevel_and_handover():
           (1, True, True))
     check("boot_stages._is_patch_fault catches corrupt/unreadable",
           boot_stages._is_patch_fault(_ov._CORRUPT_REPORT_ERR, _texts._PATCH_TROUBLE), True)
-
-    # 4. leftovers: PermissionError is not washed to clean/empty
-    check("leftovers module importable", hasattr(leftovers, "cleanup") or len(dir(leftovers)) > 5, True)
 
 
 def _part_automas_hooks():

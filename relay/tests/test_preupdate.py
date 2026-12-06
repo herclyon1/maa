@@ -2,33 +2,53 @@
 from __future__ import annotations
 
 # ruff: noqa: PLC0415
+import ast
+import contextlib
+import copy
+import dataclasses
+import hashlib
+import importlib
+import importlib.util
+import inspect
+import io
+import json
 import logging
+import os
+import re
+import shutil
+import subprocess
 import sys
+import tempfile
+import time
+import types
+import urllib.error
+import urllib.request
+import zipfile
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _parts import (
-    check, dump_yaml, fails, fx_dir, mas_queue, mas_script, require, run_parts, tmpdir, write_mas_yaml,
-)
+from _parts import check, dump_yaml, fx_dir, mas_queue, mas_script, run_parts, stagegate_fx, tmpdir, write_mas_yaml
+from _fakes import FakeHb, Grab, Grab2, Notes5, Rows, _LogGrab, _Notifier, _Resp, _stub_win32
 
-_SHARED = (check, dump_yaml, fails, fx_dir, mas_queue, mas_script, require, tmpdir, write_mas_yaml)
-# relay/ first for every part, as each part used to put it (run_parts restores sys.path after one;
-# it also puts back every module attribute, env var and log handler a part changed)
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
-
-from _fakes import Grab, Grab2, Rows, _LogGrab, _stub_win32
+HERE = Path(__file__).resolve().parent
+RELAY_ROOT = HERE.parent
+REPO_ROOT = HERE.parents[1]
+sys.path.insert(0, str(RELAY_ROOT))
 
 WIN32 = ("win32serviceutil", "win32service", "win32event", "win32api", "win32con", "win32file",
          "servicemanager", "win32process", "win32security", "win32ts", "win32profile", "wmi", "pythoncom")
 WIN32_COM = (*WIN32, "win32com", "win32com.client")
 _MISSING = object()
+_ALL_DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
+
+# ------------------------------------------------------------ shared helpers
 
 @contextmanager
 def patched(obj, **attrs):
-    """Set obj's attributes for the block; the old ones go back after it, raised or not."""
     saved = {k: getattr(obj, k, _MISSING) for k in attrs}
     for k, v in attrs.items():
         setattr(obj, k, v)
@@ -42,2534 +62,1600 @@ def patched(obj, **attrs):
                 setattr(obj, k, v)
 
 
+def _raised(fn, *a, **k) -> str:
+    try:
+        fn(*a, **k)
+    except Exception as exc:  # noqa: BLE001
+        return f"{type(exc).__name__}: {exc}"
+    return ""
+
+
+def _write_files(root: Path, files: dict[str, str | bytes]) -> Path:
+    for rel, content in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(content, bytes):
+            p.write_bytes(content)
+        else:
+            p.write_text(content, encoding="utf-8")
+    return root
+
+
 def _v510_stubs(P, **over):
-    """run_automas's v5.10 steps all faked (preupdate as P): v5.10.0 running, v5.10.1 on MirrorChyan,
-    every step fine and the install never seen to land; `over` replaces any of them."""
-    stubs = dict(
-        _live_version=lambda: "v5.10.0",
-        _wait_for_version=lambda want, deadline, *a, **k: "v5.10.0",
-        _mas_openapi_paths=lambda: set(P._MAS_CORE_PATHS) | set(P._MAS_V510_UPDATE_PATHS),
-        _mas_update_settings=lambda root: {"proxy": ""},
-        _mas_query_mirrorchyan=lambda version, settings, purpose="check": {"version_name": "v5.10.1"},
-        _mas_precheck_v510=lambda latest, settings, stopping: ("ok", ""),
-        _mas_cleanup_old_stages=lambda root, keep_name: None,
-        _mas_download_urls_v510=lambda version, latest, settings: ["https://example.invalid/a.zip"],
-        _mas_download_file=lambda url, dest, **kw: "ok",
-        _mas_extract_setup_v510=lambda zip_path: Path("AUTO-MAS-Setup.exe"),
-        _mas_close_backend=lambda stopping: None,
-        _mas_spawn_installer_v510=lambda installer, root: True)
-    return patched(P, **{**stubs, **over})
+    return patched(P, **{
+        "_live_version": lambda: "v5.10.0",
+        "_wait_for_version": lambda w, dl, *a, **k: "v5.10.0",
+        "_mas_openapi_paths": lambda: set(P._MAS_CORE_PATHS) | set(P._MAS_V510_UPDATE_PATHS),
+        "_mas_update_settings": lambda r: {"proxy": ""},
+        "_mas_query_mirrorchyan": lambda v, s, purpose="check": {"version_name": "v5.10.1"},
+        "_mas_precheck_v510": lambda l, s, st: ("ok", ""),
+        "_mas_cleanup_old_stages": lambda r, k: None,
+        "_mas_download_urls_v510": lambda v, l, s: ["https://example.invalid/a.zip"],
+        "_mas_download_file": lambda u, d, **kw: "ok",
+        "_mas_extract_setup_v510": lambda z: Path("AUTO-MAS-Setup.exe"),
+        "_mas_close_backend": lambda st: None,
+        "_mas_spawn_installer_v510": lambda ins, r: True,
+        **over,
+    })
 
 
 class _WarnLog:
-    """A boot-stage logger stand-in keeping its WARNING (and exception) lines."""
-
     def __init__(self):
-        self.warned = []
+        self.warned: list[str] = []
+        self.infos: list[str] = []
 
-    def info(self, *a, **k):
-        pass
+    def info(self, msg, *a, **k):
+        self.infos.append(msg % a if a else msg)
 
     def warning(self, msg, *a, **k):
-        self.warned.append(msg % a)
+        self.warned.append(msg % a if a else msg)
 
     def exception(self, msg, *a, **k):
-        self.warned.append("EXC " + msg % a)
-
-
-def _launcher_tree(setup):
-    """An Endfield install (Hypergryph Launcher with a 1.6.0 version folder) in a temp folder, and
-    efstart's file probes pointed at it: (root, launcher root, game folder, Endfield.exe path)."""
-    root = tmpdir()
-    lroot = root / "endfield" / "Hypergryph Launcher"
-    game_dir = lroot / "games" / "Endfield Game"
-    game_dir.mkdir(parents=True)
-    (game_dir / "Endfield.exe").write_text("", encoding="utf-8")
-    (lroot / "Launcher.exe").write_text("", encoding="utf-8")
-    (lroot / "1.6.0").mkdir()
-    (lroot / "1.6.0" / "Games.exe").write_text("", encoding="utf-8")
-    setup._is_file = lambda p: Path(str(p).replace("\\", "/")).is_file()
-    setup._subdirs = lambda p: [str(x) for x in Path(str(p).replace("\\", "/")).iterdir() if x.is_dir()] \
-        if Path(str(p).replace("\\", "/")).is_dir() else []
-    return root, lroot, game_dir, str(game_dir / "Endfield.exe")
+        self.warned.append("EXC " + (msg % a if a else msg))
 
 
 def _capture(logger, handler, level=logging.DEBUG):
-    """Hang `handler` on `logger` at `level` (run_parts takes it off after the part)."""
     logger.addHandler(handler)
     logger.setLevel(level)
     return handler
 
 
-def _part_preupdate_main():
-    """When the boot-window pre-update is wanted: only before a queue still to come
-today that runs OK-WW, the one program it still launches (its update overwrites
-the local patches, re-applied right after). MaaEnd's own update is AUTO-MAS's
-job since the 2026-10-11 switch-over. The launching itself is Windows-only.
-    """
-    import os
-    from datetime import datetime
+def _launcher_tree(setup):
+    root = tmpdir()
+    lroot = root / "endfield" / "Hypergryph Launcher"
+    gdir = lroot / "games" / "Endfield Game"
+    _write_files(lroot, {"games/Endfield Game/Endfield.exe": "", "Launcher.exe": "", "1.6.0/Games.exe": ""})
+    setup._is_file = lambda p: Path(str(p).replace("\\", "/")).is_file()
+    setup._subdirs = lambda p: ([str(x) for x in Path(str(p).replace("\\", "/")).iterdir() if x.is_dir()]
+                                if Path(str(p).replace("\\", "/")).is_dir() else [])
+    return root, lroot, gdir, str(gdir / "Endfield.exe")
 
-    TMP = tmpdir()
-    AUTOMAS = TMP / "AUTO-MAS"; (AUTOMAS / "config").mkdir(parents=True)
 
-    def write_schedule(*queues):
-        """queues: (name, time, [script kinds])"""
-        type_of = {"MAA": "MaaConfig", "MaaEnd": "MaaEndConfig", "OK-WW": "OkwwConfig"}
-        q_list, s_list = [], []
+def _edit_json(path: Path, fn) -> None:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    fn(data)
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+
+def _maaend_copy(src: Path, edit=None) -> Path:
+    d = tmpdir() / "maaend"
+    shutil.copytree(src, d)
+    _write_files(d, {"agent/go-service.exe": b""})
+    if edit:
+        edit(d)
+    return d
+
+
+def _endfield_cfg(st: Path | None = None):
+    st = st or tmpdir()
+    game = st / "hg" / "games" / "Endfield Game" / "Endfield.exe"
+    _write_files(st, {
+        "hg/games/Endfield Game/Endfield.exe": b"",
+        "hg/Launcher.exe": b"",
+        "maaend/config/mxu-MaaEnd.json": json.dumps({"savedDevice": {"connectedProgramPath": str(game)}}),
+    })
+    cfg = types.SimpleNamespace(state_dir=st, automas_dir=None, maa_dir=None, maaend_dir=st / "maaend", okww_dir=None)
+    return st, cfg, game
+
+
+def _ledger(st: Path, day: int, *rows: dict) -> None:
+    (st / f"ledger-2026-09-{day:02d}.jsonl").write_text(
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8"
+    )
+
+
+def _row(script: str, ok: bool, raw: dict | None = None, *, day: int = 30, hms: str = "09:00:00",
+         failed: list[str] | None = None) -> dict:
+    tag = {"MAA": "maa", "OK-WW": "wuwa", "MaaEnd": "endfield"}.get(script, "x")
+    out = {
+        "script": script,
+        "run_id": f"2026-09-{day:02d}/{tag}/{script}-{hms.replace(':', '-')}",
+        "started": f"2026-09-{day:02d}T{hms}+08:00",
+        "finished": f"2026-09-{day:02d}T{hms[:5]}:59+08:00",
+        "ok": ok,
+        "raw": raw or {},
+    }
+    if failed is not None:
+        out["failed_tasks"] = failed
+    return out
+
+
+def _skip_rec(script: str = "MAA", queue: str = "早班", **extra) -> dict:
+    return {"queue": queue, "queueId": "Q", "script": script, "scriptId": "S",
+            "position": 0, "queueItemId": "I", "days": ["Friday"], **extra}
+
+
+def _make_fake_desk(Line, Screen):
+    class FakeDesk:
+        def __init__(self, screens, *, uia_ok=None, ocr_fail=(), forbid=False):
+            self.screens, self.uia_ok, self.ocr_fail, self.forbid = list(screens), uia_ok, set(ocr_fail), forbid
+            self.clicks, self.uia_clicks, self.ocr_clicks = [], [], []
+
+        def _guard(self):
+            if self.forbid:
+                raise AssertionError("forbidden desk call")
+
+        def read(self, focus=None, settle_ms=0):
+            self._guard()
+            raw = self.screens.pop(0) if len(self.screens) > 1 else (self.screens[0] if self.screens else [])
+            if isinstance(raw, Screen):
+                return raw
+            return Screen([Line(t, 100, 100 + 30 * i, 80, 20) for i, t in enumerate(raw)], Path("x.png"))
+
+        def click_uia(self, text, focus=None):
+            self._guard()
+            if self.uia_ok is None:
+                return False
+            self.uia_clicks.append((focus, text))
+            return bool(self.uia_ok)
+
+        def click_text(self, text, focus=None, **_k):
+            self._guard()
+            self.clicks.append(text)
+            self.ocr_clicks.append((focus, text))
+            return text not in self.ocr_fail
+
+        def click(self, x, y, focus=None):
+            self._guard()
+            self.clicks.append((x, y))
+            self.ocr_clicks.append((focus, f"pt:{x},{y}"))
+            return True
+
+    return FakeDesk
+
+
+_V58_TASK = (
+    ("IfProtocolSpace", False), ("IfAutoEssence", True), ("IfAutoUseSpMedication", True),
+    ("SanityTaskType", "OperatorProgression"), ("AutoEssenceSpecifiedLocation", "VFTheHub"),
+)
+
+
+def _make_v58_dir(*drop: str, if_sanity: bool = False) -> Path:
+    root = tmpdir("v58-sanity-")
+    task = {**({"IfSanity": True} if if_sanity else {}), **{k: v for k, v in _V58_TASK if k not in drop}}
+    write_mas_yaml(
+        root,
+        scripts=[
+            mas_script("s-maa", "MaaConfig", {
+                "Info": {"Name": "MAA", "Path": r"D:\ark\maa"},
+                "Run": {"IfCheckGameUpdate": True, "IfAutoInstallGameApk": True},
+            }, users=[("u-maa", {
+                "Info": {"Name": "arknights", "Status": True, "RemainedDay": -1},
+                "Stage": {"Stage": "1-7", "Stage_1": "-", "Stage_2": "-", "Stage_3": "-",
+                          "StageMode": "Fixed", "MedicineNumb": 0, "SeriesNumb": "0"},
+                "Task": {"IfFight": True, "Annihilation": "Annihilation", "IfActivityFirst": True, "ActivityStageIndex": 1},
+                "Data": {"AnnihilationCompletedWeek": "2026-W48"},
+            })]),
+            mas_script("s-end", "MaaEndConfig", {
+                "Info": {"Name": "MaaEnd", "Path": r"D:\ark\maaend"},
+                "Update": {"TakeoverEnabled": True, "Channel": "beta"},
+                "Game": {"WaitTime": 60, "Path": r"D:\endfield\Endfield.exe", "LaunchMode": "Launcher",
+                         "LauncherPath": r"D:\endfield\Launcher.exe", "ControllerType": "Win32-Front",
+                         "SetResolution": False, "CloseOnFinish": True,
+                         "RestoreDisplayType": "Window", "RestoreResolution": "Off"},
+            }, users=[("u-end", {"Info": {"Name": "endfield", "IfQuickConfig": False}, "Task": task})]),
+        ],
+        queues=[mas_queue("q-am", {"Name": "早班", "TimeEnabled": True, "CycleEnabled": False,
+                                   "AfterAccomplish": "NoAction", "StartUpMode": "Never"},
+                          times=[("t1", {"Enabled": True, "Time": "2000-01-01T01:00:00Z", "Days": _ALL_DAYS})],
+                          items=[("i1", {"Info": {"ScriptId": "s-end"}, "Schedule": {"Days": _ALL_DAYS}})])],
+    )
+    return root
+
+
+_PYD_SHARED = '''\
+from typing import Annotated, Literal
+from pydantic import Field
+ProxyStatus = Literal["未知", "成功", "失败", "维护中", "运行中"]
+AnnihMode = Literal["Close", "Annihilation", "Chernobog@Annihilation", "LungmenOutskirts@Annihilation", "LungmenDowntown@Annihilation"]
+class AccountNameFields(ConfigGroup):
+    Name: str = Field(default="新账号", description="账号名称")
+    Status: bool = Field(default=True, description="是否启用")
+class AccountRunStatusFields(ConfigGroup):
+    LastProxyStatus: ProxyStatus = Field(default="未知", description="上次代理状态")
+class OkwwTaskFields(ConfigGroup):
+    AdditionalTasks: list[Literal["Check Weekly Garden", "Auto Farm all Nightmare Nest"]] = Field(default_factory=list, description="附加任务")
+    FarmNightmareNestForDailyEcho: bool = Field(default=True, description="使用梦魇巢穴完成日常声骸")
+    MaterialSelection: Literal["Resonator EXP", "Weapon EXP", "Shell Credit"] = Field(default="Shell Credit", description="模拟领域材料")
+    WhichTacetSuppressionToFarm: Annotated[int, Field(ge=1, le=99)] = Field(default=1, description="无音区序号")
+    WhichToFarm: Literal["Tacet Suppression", "Forgery Challenge", "Simulation Challenge"] = Field(
+        default="Tacet Suppression", description="每日任务体力用途（日常任务按账号覆写或绑定计划生效）")
+'''
+_PYD_MAA = '''\
+from typing import Annotated, Literal
+from pydantic import Field
+from .shared import AccountNameFields, AnnihMode
+class MaaUserConfig(DomainEntry):
+    class InfoFields(AccountNameFields): pass
+    Info: InfoFields = Field(default_factory=InfoFields)
+    class StageFields(ConfigGroup):
+        MedicineNumb: Annotated[int, Field(ge=0, le=9999), legacy(group="Info", name="MedicineNumb")] = Field(default=0, description="理智药数量")
+        SeriesNumb: Annotated[Literal["0", "6", "5", "4", "3", "2", "1", "-1"], legacy(group="Info", name="SeriesNumb")] = Field(default="0", description="连战次数")
+        Stage: Annotated[str, legacy(group="Info", name="Stage")] = Field(default="-", description="主关卡")
+    Stage: StageFields = Field(default_factory=StageFields)
+    class TaskFields(ConfigGroup):
+        Annihilation: Annotated[AnnihMode, legacy(group="Info", name="Annihilation")] = Field(default="Annihilation", description="剿灭模式")
+        IfFight: bool = Field(default=True, description="是否理智作战")
+    Task: TaskFields = Field(default_factory=TaskFields)
+'''
+_PYD_REST = '''\
+class MaaEndUserConfig(DomainEntry):
+    class DataFields(AccountRunStatusFields): pass
+    Data: DataFields = Field(default_factory=DataFields)
+    class InfoFields(AccountNameFields): pass
+    Info: InfoFields = Field(default_factory=InfoFields)
+    class TaskFields(ConfigGroup):
+        AutoEssenceSpecifiedLocation: str = Field(description="基质刷取指定地点", default="")
+        IfAutoEssence: bool = Field(default=False, description="基质刷取")
+        IfAutoUseSpMedication: bool = Field(description="应急理智加强剂", default=True)
+        IfProtocolSpace: Annotated[bool, legacy(group="Task", name="IfSanity")] = Field(default=True, description="协议空间（库存保持）")
+        SanityTaskType: Literal["OperatorProgression", "WeaponProgression", "CrisisDrills", "Essence"] = Field(
+            description="理智任务类型", default="OperatorProgression")
+    Task: TaskFields = Field(default_factory=TaskFields)
+class OkwwUserConfig(DomainEntry):
+    class InfoFields(AccountNameFields): pass
+    Info: InfoFields = Field(default_factory=InfoFields)
+    class TaskFields(OkwwTaskFields): pass
+    Task: TaskFields = Field(default_factory=TaskFields)
+'''
+
+
+# ------------------------------------------------------------ 1. schedule, once, span, problems, session & token
+
+def _part_preupdate_schedule_and_session():
+    """Schedule window, daily dedup/corrupt-db, span, problems, mas_base, mas-api, session/token & installer guards."""
+    tmp = tmpdir()
+    automas = tmp / "AUTO-MAS"
+    (automas / "config").mkdir(parents=True)
+    os.environ.update(ARK_HISTORY_DIR=str(tmp), ARK_AUTOMAS_DIR=str(automas),
+                      ARK_STATE_DIR=str(tmp / "state"), SERVERCHAN_KEY="")
+    from ark_relay.core.config import SERVER_TZ, mas_base
+    from ark_relay.core.statestore import StateStore
+    from ark_relay.features import automas_keeper as keeper, preupdate as P
+
+    def write_sched(*queues):
+        tmap = {"MAA": "MaaConfig", "MaaEnd": "MaaEndConfig", "OK-WW": "OkwwConfig"}
+        pmap = {"MaaEnd": r"D:\ark\MaaEnd", "OK-WW": r"D:\ark\okww"}
+        ql, sl = [], []
         for i, (name, t, kinds) in enumerate(queues):
-            quid = f"q{i}"
             items = []
             for j, kind in enumerate(kinds):
                 suid = f"s{i}{j}"
-                path = {"MaaEnd": "D:\\ark\\MaaEnd", "OK-WW": "D:\\ark\\okww"}.get(
-                    kind, "D:\\MAA-v5.1.0-win-x64")
-                s_list.append(mas_script(suid, type_of.get(kind, "MaaConfig"),
-                                         {"Info": {"Name": kind, "Path": path}}))
+                sl.append(mas_script(suid, tmap.get(kind, "MaaConfig"),
+                                     {"Info": {"Name": kind, "Path": pmap.get(kind, r"D:\MAA")}}))
                 items.append((f"i{j}", {"ScriptId": suid}))
-            q_list.append(mas_queue(quid, {"Name": name, "TimeEnabled": True},
-                                    times=[("t", {"Enabled": True, "Time": t})],
-                                    items=items))
-        write_mas_yaml(AUTOMAS, queues=q_list, scripts=s_list)
+            ql.append(mas_queue(f"q{i}", {"Name": name, "TimeEnabled": True},
+                                times=[("t", {"Enabled": True, "Time": t})], items=items))
+        write_mas_yaml(automas, queues=ql, scripts=sl)
 
-    os.environ.update(ARK_HISTORY_DIR=str(TMP), ARK_AUTOMAS_DIR=str(AUTOMAS),
-                      ARK_STATE_DIR=str(TMP / "state"), SERVERCHAN_KEY="")
-    from ark_relay.features import preupdate
-    from ark_relay.core.config import SERVER_TZ
+    at = lambda hh, mm: datetime(2026, 8, 22, hh, mm, tzinfo=SERVER_TZ)  # noqa: E731
+    write_sched(("新队列", "09:00", ["MAA", "OK-WW", "MaaEnd"]), ("Evening-MAA", "21:30", ["MAA"]))
+    check("wanted_today morning/evening/passed/None",
+          [P.wanted_today(d_, at(h, m)) for d_, h, m in ((automas, 8, 47), (automas, 21, 22), (automas, 11, 0), (None, 8, 47))],
+          [True, False, False, False])
+    write_sched(("Evening-Both", "21:30", ["MAA", "OK-WW"]))
+    ev_ok = P.wanted_today(automas, at(21, 22))
+    write_sched(("新队列", "09:00", ["MAA", "MaaEnd"]))
+    check("wanted_today evening OK-WW & explicit MaaEnd",
+          (ev_ok, P.wanted_today(automas, at(8, 47)), P.wanted_today(automas, at(8, 47), kind="MaaEnd")), (True, False, True))
 
-    def at(hh, mm):
-        return datetime(2026, 8, 22, hh, mm, tzinfo=SERVER_TZ)
+    # Daily dedup + retry backoff + corrupt state.db fail-closed + stale state.json ignored
+    d, now = tmpdir(), datetime(2026, 8, 31, 8, 45, tzinfo=SERVER_TZ)
+    check("fresh & None state_dir run", (P.should_run(d, now), P.should_run(None, now)), (True, True))
+    P.mark_run(d, now, clean=True)
+    check("clean same-day skips, next day runs",
+          (P.should_run(d, now + timedelta(minutes=1)), P.should_run(d, now + timedelta(days=1))), (False, True))
+    P.mark_run(d, now, clean=False)
+    check("unclean waits RETRY_MIN",
+          (P.should_run(d, now + timedelta(minutes=1)), P.should_run(d, now + timedelta(minutes=P.RETRY_MIN))),
+          (False, True))
+    d_db, bad_b = tmpdir(), b"not-a-valid-sqlite-database-file"
+    P.mark_run(d_db, now, clean=True)
+    (d_db / "state.db").write_bytes(bad_b)
+    d_js = _write_files(tmpdir(), {"state.json": "{坏的"})
+    StateStore(d).set("updates", "preupdate", {"day": "2026-08-31"})
+    check("corrupt state.db fail-closed, stale state.json ignored, missing at runs", (
+        P.should_run(d_db, now), bool(list(d_db.glob("state.db.corrupt-*"))), (d_db / "state.db").read_bytes() == bad_b,
+        P.should_run(d_js, now), list(d_js.glob("state.json.corrupt-*")), (d_js / "state.json").read_text(encoding="utf-8"),
+        P.should_run(d, now),
+    ), (True, True, True, True, [], "{坏的", True))
 
-    print("[when to pre-update]")
-    write_schedule(("新队列", "09:00", ["MAA", "OK-WW", "MaaEnd"]),
-                   ("Evening-MAA", "21:30", ["MAA"]))
-    check("08:47, morning queue still ahead", preupdate.wanted_today(AUTOMAS, at(8, 47)), True)
-    check("21:22, only MAA left tonight",     preupdate.wanted_today(AUTOMAS, at(21, 22)), False)
-    check("11:00, morning queue已过",          preupdate.wanted_today(AUTOMAS, at(11, 0)), False)
+    # _span, problems parameter, missing exe/version, mas_base & mas-api.py
+    shape = re.compile(r"^(AUTO-MAS|OK-WW) (已|有)更新：\S+ → \S+")
+    empty = tmp / "empty"
+    empty.mkdir()
+    p_ok, p_mas = [], []
+    P.run_okww(empty, budget_s=1, problems=p_ok)
+    with patched(P, MAS_WAIT_SECONDS=0, _live_version=lambda: ""):
+        P.run_automas(empty, budget_s=1, problems=p_mas)
+        P.run_okww(empty, budget_s=1)
+        P.run_automas(empty, budget_s=1)
+    os.environ["ARK_MAS_PORT"] = "39999"
+    p39 = mas_base()
+    os.environ.pop("ARK_MAS_PORT", None)
+    check("_span, problems & mas_base", (
+        P._span("v1", "v2"), P._span("v2", "v2"), P._span("", "v2"),
+        all(shape.match(s) for s in (f"AUTO-MAS 有更新：{P._span('v5.5.0-beta.1', 'v5.5.0')}（安装中）",
+                                     f"OK-WW 已更新：{P._span('v3.6.6-beta.1', 'v3.6.6')}")),
+        all("problems" in inspect.signature(getattr(P, n)).parameters for n in ("run_automas", "run_okww")),
+        len(p_ok) == 1 and "OK-WW" in p_ok[0], len(p_mas) == 1 and "没有检查更新" in p_mas[0], p39, mas_base(),
+    ), ("v1 → v2", "（旧版本没读到）→ v2", "（旧版本没读到）→ v2", True, True, True, True,
+        "http://127.0.0.1:39999", "http://127.0.0.1:36163"))
 
-    write_schedule(("Evening-Both", "21:30", ["MAA", "OK-WW"]))
-    check("evening queue does run OK-WW",     preupdate.wanted_today(AUTOMAS, at(21, 22)), True)
+    spec = importlib.util.spec_from_file_location("mas_api", REPO_ROOT / "scripts" / "mac" / "mas-api.py")
+    mas_api = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mas_api)
+    for ans, want_rc, needle in (
+        ({"__status": 422, "__detail": {"detail": "field required"}}, 1, "field required"),
+        ({"__status": 500, "__body": "Internal Server Error"}, 1, "Internal Server Error"),
+        ({"code": 200, "data": {}}, 0, ""),
+        ([{"a": 1}], 0, ""),
+    ):
+        mas_api.call = lambda p, b=None, method="POST", _a=ans: _a
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = mas_api.main(["post", "/api/scripts/get"])
+        check(f"mas-api rc={want_rc}", (rc, needle in buf.getvalue()), (want_rc, True))
 
-    write_schedule(("新队列", "09:00", ["MAA", "MaaEnd"]))
-    check("no OK-WW anywhere",                preupdate.wanted_today(AUTOMAS, at(8, 47)), False)
-    check("…but asked for MaaEnd it is there", preupdate.wanted_today(AUTOMAS, at(8, 47), kind="MaaEnd"), True)
-    check("no AUTO-MAS dir",                  preupdate.wanted_today(None, at(8, 47)), False)
+    # _spawn_here console guard, token 1314 vs 5, pywin32 ImportError & _installer_running
+    popens: list = []
+    with patched(P, _here_in_console=lambda: False), patched(subprocess, Popen=lambda *a, **k: popens.append(a)):
+        check("_spawn_here refuses outside console", (P._spawn_here(Path("x.exe"), tmp), popens), (False, []))
 
+    class _WinErr(Exception):
+        def __init__(self, code):
+            super().__init__(code, "WTSQueryUserToken", "err")
+            self.winerror = code
 
-def _part_preupdate_automas_carry():
-    """An AUTO-MAS install the first try could not see land, found landed by the second try
-(audit 11-08 A-20; dispatch relay-opt-round4-1108 R4-04; preupdate.run_automas `carry`), on the
-v5.10 flow (MirrorChyan, precheck, silent installer).
-    """
-    import types
+    wmods = ("win32con", "win32process", "win32profile", "win32ts")
+    for code, tcb, want_w in ((1314, False, []), (1314, True, []), (5, True, [logging.WARNING])):
+        fake = {n: types.ModuleType(n) for n in wmods}
+        fake["win32ts"].WTSGetActiveConsoleSessionId = lambda: 1
+        sys.modules.update(fake)
+        took, rec = [], _LogGrab()
+        P.log.addHandler(rec)
+        try:
+            with patched(P, _console_primary_token=lambda s, _c=code: (_ for _ in ()).throw(_WinErr(_c)),
+                         _tcb_enabled=lambda _t=tcb: _t, _spawn_fallback=lambda *a, **k: took.append(True) or True):
+                ok = P._spawn_interactive(Path("C:/ok-ww/ok-ww.exe"), Path("C:/ok-ww"), ())
+        finally:
+            P.log.removeHandler(rec)
+        check(f"token code={code} tcb={tcb}", (ok, took, [r.levelno for r in rec.records if r.levelno >= logging.WARNING]),
+              (True, [True], want_w))
 
-    import boot_stages
-    from ark_relay.features import preupdate as P
+    for m in wmods:
+        sys.modules[m] = None
+    calls, exe = [], tmp / "ok-ww.exe"
+    exe.write_bytes(b"")
+    with patched(P, _spawn_detached=lambda *a, **k: calls.append("detached") or True):
+        for tok, rcon, wok, wcalls in ((False, True, False, ["task"]), (True, True, True, ["task"]),
+                                       (False, False, True, ["task", "detached"])):
+            calls.clear()
+            with patched(P, _spawn_via_task=lambda *a, _o=tok, **k: calls.append("task") or _o):
+                check(f"no pywin32 req_con={rcon} tok={tok}",
+                      (P._spawn_interactive(exe, tmp, require_console=rcon, minimized=rcon), list(calls)), (wok, wcalls))
+        calls.clear()
+        pr_ow: list[str] = []
+        with patched(P, _spawn_via_task=lambda *a, **k: calls.append("task") or False,
+                     _okww_state=lambda r: ("v3.6.4", "", "", ()), _okww_stamp=lambda r: 0.0,
+                     _okww_quiesce=lambda *a, **k: None, _okww_autostart=lambda r, v: True,
+                     _okww_await_update=lambda *a, **k: ("", False, "", "", ()),
+                     _okww_report=lambda *a, **k: None, _close=lambda *a, **k: None):
+            note = P.run_okww(tmp, budget_s=1, problems=pr_ow)
+        check("run_okww pywin32 missing never spawns session 0",
+              (note, "detached" in calls, any("没有检查更新" in p and "拿不到控制台会话" in p for p in pr_ow)),
+              ("", False, True))
 
-    class Machine:
-        """AUTO-MAS v5.10.0 with v5.10.1 on MirrorChyan. The install's own wait never sees
-    v5.10.1; when `lands`, the backend reports it from the end of that wait on (the 155 s
-    case), else stays on v5.10.0."""
-
-        def __init__(self, lands):
-            self.lands, self.installed, self.waited = lands, False, False
-
-        def live(self):
-            return "v5.10.1" if self.lands and self.installed and self.waited else "v5.10.0"
-
-        def wait(self, want, deadline, stopping=None):
-            self.waited = self.installed
-            return "v5.10.0"
-
-        def spawn(self, installer, root):
-            self.installed = True
-            return True
-
-    rows = Rows()
-    lg = logging.getLogger("ark.test_preupdate")
-    lg.handlers[:] = [rows]
-    lg.setLevel(logging.DEBUG)
-    lg.propagate = False
-    boot_stages._seconds_to_next_queue = lambda d, now: 3600.0
-    boot_stages._stop_requested = lambda: False
-
-    def run(lands, carry=True):
-        m = Machine(lands)
-        rows.rows.clear()
-        problems, after, box = [], [], {}
-        with _v510_stubs(P, _live_version=m.live, _wait_for_version=m.wait, _mas_spawn_installer_v510=m.spawn):
-            out = boot_stages._once_more(types.SimpleNamespace(automas_dir="x"), lg, "AUTO-MAS", 1.0, problems,
-                                         lambda problems: P.run_automas(Path("x"), budget_s=1.0, problems=problems,
-                                                                        after_update=after.append,
-                                                                        stopping=lambda: False,
-                                                                        **({"carry": box} if carry else {})))
-        return out, problems, after, [lv for lv, _ in rows.rows if lv != "INFO"]
-
-    print("[第一次装了、没等到新版；第二次看到已经是新版：说已更新，补做更新后的核对]")
-    out, problems, after, logged = run(lands=True)
-    check("说已更新（旧 → 新）", out, "AUTO-MAS 已更新：v5.10.0 → v5.10.1")
-    check("更新后的核对补做了一次，用的是新版本号", after, ["v5.10.1"])
-    check("没有留下「没确认装成」的问题", problems, [])
-    check("瞬态重试记 INFO，无 WARNING/ERROR",
-          (logged, any(lv == "INFO" and "再试一次给出了结论" in m for lv, m in rows.rows)), ([], True))
-
-    print("\n[第二次还是旧版：第一次的话照旧，不做核对]")
-    out, problems, after, _ = run(lands=False)
-    check("照旧说「还没确认装成」", out.endswith("（安装已启动，还没确认装成）"), True)
-    check("没做核对", after, [])
-    check("留着没确认的问题", len(problems), 1)
-
-    print("\n[不带 carry 的调用：第二次没东西可说，第一次的话留着]")
-    out, problems, after, _ = run(lands=True, carry=False)
-    check("第一次的话留着", out.endswith("（安装已启动，还没确认装成）"), True)
-    check("不补核对", after, [])
+    inst_res = []
+    for tl in (b"auto-mas-setup.exe 1234", b"notepad.exe 99", None):
+        with patched(keeper, _tasklist=lambda _t=tl: _t):
+            inst_res.append(keeper._installer_running())
+    check("installer_running bytes/None guard", inst_res, [True, False, None])
 
 
-def _part_preupdate_not_alarm():
-    """A pre-update item that gave no verdict is tried once more, then pushed to the group."""
-    import types
+# ------------------------------------------------------------ 2. AUTO-MAS v5.10 preupdate, carry & boot alarms
 
-    _stub_win32(*WIN32_COM)
-
-    import boot_stages
-    from ark_relay.features import commands, errwatch, gameupdate, okww_overlay, preupdate
+def _part_preupdate_automas_v510():
+    """AUTO-MAS v5.10 flow: semver/PEP440, domestic sources, MirrorChyan+precheck+install, errors, carry & boot alarms."""
     from ark_relay.core import texts
     from ark_relay.core.notify import route_of
+    from ark_relay.features import commands, errwatch, gameupdate, okww_overlay, preupdate as P, selfcheck
 
-    from _fakes import Notes5 as Notes
+    check("semver, PEP440 & domestic-only sources", (
+        P._mas_compare_versions("v5.10.0-beta.10", "v5.10.0-beta.2") > 0,
+        P._mas_compare_versions("v5.10.0", "v5.10.0-beta.10") > 0,
+        P._mas_compare_versions("5.10.0-beta.1", "v5.10.0-beta.1"),
+        P._mas_expected_core_version("v5.10.0-beta.2"),
+        len(P._MAS_PRECHECK_SOURCES) == 1 and all("cnb.cool" in u and "github" not in u.lower() for u in P._MAS_PRECHECK_SOURCES),
+        hasattr(P, "_MAS_RELEASE_GITHUB"),
+        all(len(u) >= 2 and all("github.com" not in x.lower() for x in u)
+            and any("cnb.cool" in x for x in u) and any("data.auto-mas.top" in x for x in u)
+            for s in ("CNB", "GitHub", "AutoSite")
+            for u in [P._mas_download_urls_v510("v5.10.0-beta.1", "v5.10.0-beta.2", {"source": s})]),
+    ), (True, True, 0, "5.10.0b2", True, False, True))
 
-    ARK_LOG = logging.getLogger(errwatch.ARK)          # every module logs under it; errwatch listens here
-    REC = _capture(ARK_LOG, _LogGrab())
-    LOG = ARK_LOG.getChild("service")         # what service.py hands the boot stages
+    rows = _capture(P.log, Rows())
+    ALL_V510 = set(P._MAS_CORE_PATHS) | set(P._MAS_V510_UPDATE_PATHS)
+    slept, now_t = [], [1000.0]
+    P.time = types.SimpleNamespace(sleep=lambda s: (slept.append(s), now_t.__setitem__(0, now_t[0] + s)),
+                                   monotonic=lambda: now_t[0])
+    tmp = _write_files(tmpdir("mas-v510-"), {"config/frontend_config.json": json.dumps({
+        "Update": {"Channel": "beta", "Source": "MirrorChyan", "ProxyAddress": "", "MirrorChyanCDK": "test-cdk"}
+    })})
 
-    NO_VERDICT = "OK-WW 预更新：拿不到控制台会话，**没有检查更新**"
-    marks = []
+    # Already latest
+    post_p, http_u, probs = [], [], []
+    with patched(P, _live_version=lambda: "v5.10.0-beta.1", _mas_openapi_paths=lambda: set(ALL_V510),
+                 _mas_post=lambda p, b=None: post_p.append(p) or (
+                     {"code": 200, "data": {"Update": {"Channel": "beta", "Source": "MirrorChyan", "ProxyAddress": ""}}}
+                     if p == "/api/setting/get" else {"code": 200}),
+                 _mas_http_get=lambda u, *, proxy="", timeout=20: http_u.append(u) or json.dumps(
+                     {"code": 0, "data": {"version_name": "v5.10.0-beta.1", "channel": "beta"}}).encode()):
+        note_lat = P.run_automas(tmp, budget_s=10, problems=probs, stopping=lambda: False)
+    check("v5.10 already latest", (
+        slept, post_p.count("/api/update/check"),
+        bool(http_u) and "channel=beta" in http_u[0] and "cdk=" not in http_u[0],
+        note_lat, probs, [r for r in rows.rows if r[0] == "WARNING"],
+    ), ([], 0, True, "", [], []))
+
+    # Full v5.10 upgrade flow + ordering
+    events, spawned, after_v, live, pre_body = [], [], [], ["v5.10.0-beta.1"], []
+
+    def post_up(path, body=None):
+        events.append(f"post:{path}")
+        if path == "/api/setting/get":
+            return {"code": 200, "data": {"Update": {"Channel": "beta", "Source": "MirrorChyan",
+                                                     "ProxyAddress": "", "MirrorChyanCDK": "k123"}}}
+        if path == "/api/update/precheck":
+            pre_body.append((body.get("version"), body.get("python_version")))
+            return {"code": 200, "status": "success", "compatible": True, "conflicts": []}
+        if path == "/api/core/close":
+            live[0] = ""
+        return {"code": 200, "status": "success"}
+
+    def get_up(url, *, proxy="", timeout=20):
+        events.append(f"get:{url.split('?')[0]}")
+        if "mirrorchyan.com" in url:
+            extra = {"url": "https://dl.example/AUTO-MAS-Setup-v5.10.0-beta.2-x64.zip"} if "cdk=k123" in url else {}
+            return json.dumps({"code": 0, "data": {"version_name": "v5.10.0-beta.2", "channel": "beta", **extra}}).encode()
+        return {
+            "pyproject.toml": b'[project]\nname = "auto-mas"\nversion = "5.10.0b2"\nrequires-python = ">=3.12"\ndependencies = ["fastapi"]\n',
+            "uv.lock": b"version = 1\n",
+            ".python-version": b"3.12.13\n",
+        }[url.rsplit("/", 1)[-1]]
+
+    def fake_dl(url, dest, *, proxy="", deadline, stopping=None):
+        events.append(f"dl:{url}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(dest, "w") as zf:
+            zf.writestr("AUTO-MAS-Setup.exe", b"MZ-fake-installer")
+        return "ok"
+
+    probs = []
+    with patched(P, _mas_post=post_up, _live_version=lambda: live[0], _mas_http_get=get_up, _mas_download_file=fake_dl,
+                 _mas_spawn_installer_v510=lambda ins, r: events.append("spawn") or spawned.append((ins, r)) or True,
+                 _wait_for_version=lambda w, dl, *_a: w, _mas_openapi_paths=lambda: set(ALL_V510)):
+        note_up = P.run_automas(tmp, budget_s=60, problems=probs, after_update=after_v.append, stopping=lambda: False)
+    check("v5.10 full upgrade ordering, payload, bytes & URL", (
+        pre_body, note_up, probs, after_v,
+        bool(spawned) and spawned[0][0].read_bytes() == b"MZ-fake-installer",
+        events.index("post:/api/update/precheck") < events.index("post:/api/core/close") < events.index("spawn"),
+        "dl:https://dl.example/AUTO-MAS-Setup-v5.10.0-beta.2-x64.zip" in events,
+    ), ([("v5.10.0-beta.2", "3.12.13")], "AUTO-MAS 已更新：v5.10.0-beta.1 → v5.10.0-beta.2", [], ["v5.10.0-beta.2"], True, True, True))
+
+    # Precheck conflict, network error, error matrix, after_update gating & OpenAPI missing endpoints
+    live[0] = "v5.10.0-beta.1"
+    dl_hit, sp_hit, pr_c, pr_n, ep_p = [False], [False], [], [], []
+    rows.rows.clear()
+    with patched(P, _live_version=lambda: live[0], _mas_http_get=get_up, _mas_openapi_paths=lambda: set(ALL_V510),
+                 _mas_post=lambda p, b=None: ({"code": 200, "compatible": False, "conflicts": [{"message": "插件不兼容"}]}
+                                              if p == "/api/update/precheck" else {"code": 200}),
+                 _mas_download_file=lambda *a, **k: dl_hit.__setitem__(0, True) or "ok",
+                 _mas_spawn_installer_v510=lambda *a, **k: sp_hit.__setitem__(0, True) or True):
+        nc = P.run_automas(tmp, budget_s=60, problems=pr_c, stopping=lambda: False)
+    wc = [m for lv, m in rows.rows if lv == "WARNING"]
+    rows.rows.clear()
+    with patched(P, _live_version=lambda: "v5.10.0-beta.1", _mas_openapi_paths=lambda: set(ALL_V510),
+                 _mas_post=lambda p, b=None: {"code": 200},
+                 _mas_http_get=lambda *a, **k: (_ for _ in ()).throw(urllib.error.URLError("net down"))):
+        nn = P.run_automas(tmp, budget_s=10, problems=pr_n, stopping=lambda: False)
+    wn = [m for lv, m in rows.rows if lv == "WARNING"]
+    rows.rows.clear()
+    with patched(P, _mas_openapi_paths=lambda: ALL_V510 - {"/api/core/close", "/api/update/precheck"}):
+        miss = P._check_mas_endpoints("v5.10.0-beta.1", problems=ep_p)
+    wep = [m for lv, m in rows.rows if lv == "WARNING"]
+    check("precheck conflict, net error & OpenAPI missing paths", (
+        (nc, dl_hit[0], sp_hit[0], len(pr_c) == 1 and "插件兼容预检没通过" in pr_c[0], bool(wc) and not texts.plain(wc[0])),
+        (nn, len(pr_n) == 1 and "没有检查更新" in pr_n[0], bool(wn) and not texts.plain(wn[0])),
+        sorted(miss or []), len(ep_p) == 1 and "/api/core/close" in ep_p[0] and "/api/update/precheck" in ep_p[0],
+        bool(wep) and not texts.plain(wep[0]),
+    ), (("", False, False, True, True), ("", True, True), ["/api/core/close", "/api/update/precheck"], True, True))
+
+    for lbl, rel, dl, sp, sub in (
+        ("empty version", {"version_name": ""}, "ok", True, "没有检查更新"),
+        ("already current", {"version_name": "v5.10.0"}, "ok", True, None),
+        ("download error", {"version_name": "v5.10.1"}, "error", True, "下载失败"),
+        ("download timeout", {"version_name": "v5.10.1"}, "timeout", True, "没下完"),
+        ("spawn fail", {"version_name": "v5.10.1"}, "ok", False, "安装程序没能启动"),
+    ):
+        waits, pr_e, au = [], [], []
+        with _v510_stubs(P, _wait_for_version=lambda w, dl_, *_a: waits.append(w) or "v5.10.0",
+                         _mas_query_mirrorchyan=lambda v, s, purpose="check", _r=rel: _r,
+                         _mas_download_file=lambda u, d, _dl=dl, **kw: _dl,
+                         _mas_spawn_installer_v510=lambda ins, r, _sp=sp: _sp):
+            ne = P.run_automas(tmp, budget_s=1, problems=pr_e, after_update=au.append, stopping=lambda: False)
+        check(f"v5.10 {lbl}", (ne, waits, au, (len(pr_e) == 1 and sub in pr_e[0]) if sub else pr_e == []),
+              ("", [], [], True))
+
+    # carry across _once_more + boot_stages._stage_preupdate & _stage_gameupdate
+    _stub_win32(*WIN32_COM)
+    import boot_stages
+    lg_rows = Rows()
+    lg = logging.getLogger("ark.test_preupdate")
+    lg.handlers[:] = [lg_rows]
+    lg.setLevel(logging.DEBUG)
+    lg.propagate = False
+    boot_stages._seconds_to_next_queue = lambda d, n: 3600.0
     boot_stages._stop_requested = lambda: False
-    boot_stages.ensure_automas = lambda *a, **k: True
-    commands.mas_up = lambda: True
+
+    def run_carry(lands, carry=True):
+        st, pr, after, box = {"ins": False, "w": False}, [], [], {}
+        lg_rows.rows.clear()
+        with _v510_stubs(P, _live_version=lambda: "v5.10.1" if lands and st["ins"] and st["w"] else "v5.10.0",
+                         _wait_for_version=lambda w, dl, stopping=None: (st.__setitem__("w", st["ins"]), "v5.10.0")[1],
+                         _mas_spawn_installer_v510=lambda ins, r: st.__setitem__("ins", True) or True):
+            out = boot_stages._once_more(
+                types.SimpleNamespace(automas_dir="x"), lg, "AUTO-MAS", 1.0, pr,
+                lambda p: P.run_automas(Path("x"), budget_s=1.0, problems=p, after_update=after.append,
+                                        stopping=lambda: False, **({"carry": box} if carry else {})),
+            )
+        return out, pr, after, [lv for lv, _ in lg_rows.rows if lv != "INFO"]
+
+    o1, p1, a1, ni1 = run_carry(True, True)
+    o2, p2, a2, _ = run_carry(False, True)
+    o3, _, a3, _ = run_carry(True, False)
+    check("carry across _once_more",
+          (o1, a1, p1, ni1, o2.endswith("（安装已启动，还没确认装成）"), a2, len(p2),
+           o3.endswith("（安装已启动，还没确认装成）"), a3),
+          ("AUTO-MAS 已更新：v5.10.0 → v5.10.1", ["v5.10.1"], [], [], True, [], 1, True, []))
+
+    ark_log = logging.getLogger(errwatch.ARK)
+    rec, svc_log, marks = _capture(ark_log, _LogGrab()), ark_log.getChild("service"), []
+    no_v = "OK-WW 预更新：拿不到控制台会话，**没有检查更新**"
+    cfg = types.SimpleNamespace(automas_dir=None, maaend_dir=Path("maaend"), okww_dir=Path("okww"), state_dir=None)
+    boot_stages.ensure_automas = commands.mas_up = P.wanted_today = P.should_run = lambda *a, **k: True
     boot_stages._revive_automas = lambda: None
-    preupdate.wanted_today = lambda *a, **k: True
-    preupdate.should_run = lambda *a, **k: True
-    preupdate.mark_run = lambda state_dir, now, clean: marks.append(clean)
-    gameupdate.maaend_reenable_if_updated = lambda cfg: ""
-    okww_overlay.drift_line = lambda okww, state_dir: ""
-    CFG = types.SimpleNamespace(automas_dir=None, maaend_dir=Path("maaend"), okww_dir=Path("okww"), state_dir=None)
+    P.mark_run = lambda sd, n, clean: marks.append(clean)
+    gameupdate.maaend_reenable_if_updated = okww_overlay.drift_line = lambda *a, **k: ""
 
-    def scripted(answers, calls, verdict=""):
-        """A run_* that leaves the next note in `answers` (None = it gave a verdict)."""
-        def run(*a, problems=None, **k):
+    def scripted(ans, calls, hook_ver=None):
+        def fn(*a, problems=None, after_update=None, **k):
             calls.append(1)
-            note = answers.pop(0) if answers else None
-            if note:
-                problems.append(note)
+            n_ = ans.pop(0) if ans else None
+            if n_:
+                problems.append(n_)
                 return ""
-            return verdict
-        return run
+            if hook_ver and after_update:
+                after_update(hook_ver)
+            return ""
+        return fn
 
-    def stage(okww_answers, automas_answers=(), left=3600.0):
-        REC.records.clear()
+    def run_stage(oa, ma=(), left=3600.0, hook_ver=None):
+        rec.records.clear()
         marks.clear()
         calls = {"automas": [], "okww": []}
-        preupdate.run_automas = scripted(list(automas_answers), calls["automas"])
-        preupdate.run_okww = scripted(list(okww_answers), calls["okww"])
-        boot_stages._seconds_to_next_queue = lambda automas_dir, now: left
-        notes = Notes()
-        boot_stages._stage_preupdate(CFG, notes, LOG)
+        with patched(P, run_automas=scripted(list(ma), calls["automas"], hook_ver),
+                     run_okww=scripted(list(oa), calls["okww"])), \
+             patched(boot_stages, _seconds_to_next_queue=lambda d, n: left):
+            notes = Notes5()
+            boot_stages._stage_preupdate(cfg, notes, svc_log)
         return notes, {k: len(v) for k, v in calls.items()}
 
-    def errors():
-        return [r.getMessage() for r in REC.records if r.levelno >= logging.ERROR]
+    for lbl, oa, ma, left, wc, wm, wa, wh, wl in (
+        ("OK-WW healed", [no_v, None], (), 3600.0, {"automas": 1, "okww": 2}, [True], 0, 1, 0),
+        ("OK-WW fail x2", [no_v, no_v], (), 3600.0, {"automas": 1, "okww": 2}, [False], 1, 0, 1),
+        ("too close 120s", [no_v, None], (), 120.0, {"automas": 1, "okww": 1}, [False], 1, 0, 1),
+        ("AUTO-MAS healed", [None], ["AUTO-MAS 预更新：后端 180 秒内没起来，**没有检查更新**"], 3600.0,
+         {"automas": 2, "okww": 1}, [True], 0, 1, 0),
+    ):
+        notes, calls = run_stage(oa, ma, left)
+        got = [(t, b, a) for t, b, a in notes.sent if "没能确认" in t]
+        healed = [r for r in rec.records if r.levelno == logging.INFO and "再试一次给出了结论" in r.getMessage()]
+        warns = [r for r in rec.records if r.levelno == logging.WARNING]
+        alert_ok = (bool(got) and got[0][0] == "⚠️ 预更新没能确认（1 项）" and got[0][2]
+                    and route_of(got[0][0], alert=True) == "group"
+                    and "队列照常跑，明日方舟、终末地、鸣潮开跑时自己会查" in got[0][1]
+                    and getattr(warns[0], errwatch.PUSHED, False)) if wa else True
+        check(f"_stage_preupdate {lbl}", (
+            calls, marks, len(got), len(healed), len(warns), [r for r in rec.records if r.levelno >= logging.ERROR],
+            all(not texts.plain(errwatch.first_line(r)) for r in healed), alert_ok,
+        ), (wc, wm, wa, wh, wl, [], True, True))
 
-    def loud():
-        return [r for r in REC.records if r.levelno >= logging.WARNING]
-
-    def said(fragment):
-        return any(fragment in r.getMessage() for r in REC.records)
-
-    def healed(*names):
-        return [r for r in REC.records if r.levelno == logging.INFO and "再试一次给出了结论" in r.getMessage()
-                and all(n in r.getMessage() for n in names)]
-
-    print("[OK-WW gave no verdict, the second try did: nothing to report]")
-    notes, calls = stage([NO_VERDICT, None])
-    check("OK-WW ran twice", calls["okww"], 2)
-    check("the log says it tried again", said("预更新：OK-WW 没给出结论"))
-    check("no 「没能确认」 notice", [t for t, _, _ in notes.sent if "没能确认" in t], [])
-    check("the day's pre-update is clean", marks, [True])
-    check("nothing at ERROR", errors(), [])
-    check("one INFO note for the first try's problem (no WARNING/ERROR)",
-          ([("OK-WW" in r.getMessage(), NO_VERDICT in r.getMessage()) for r in healed()], loud()),
-          ([(True, True)], []))
-    check("…its first line reads as plain words", [texts.plain(errwatch.first_line(r)) for r in healed()], [[]])
-
-    print("\n[no verdict twice (09-29 08:50:34): a group alarm (2026-10-06)]")
-    notes, calls = stage([NO_VERDICT, NO_VERDICT])
-    check("OK-WW ran twice", calls["okww"], 2)
-    got = [(t, b, a) for t, b, a in notes.sent if "没能确认" in t]
-    check("one notice", len(got), 1)
-    title, body, alert = got[0] if got else ("", "", None)
-    check("title", title, "⚠️ 预更新没能确认（1 项）")
-    check("sent as an alert", alert, True)
-    check("it goes to the group", route_of(title, alert=alert), "group")
-    check("the item is listed once (the second try's note)", body.count("OK-WW 预更新"), 1)
-    check("it says nobody has to act", "队列照常跑，明日方舟、终末地、鸣潮开跑时自己会查" in body)
-    warn = [r for r in REC.records if r.levelno == logging.WARNING and "预更新有 1 项没能确认" in r.getMessage()]
-    check("a WARNING line in the log", len(warn), 1)
-    check("…marked as already in the group (errwatch does not push it twice)",
-          bool(warn) and getattr(warn[0], errwatch.PUSHED, False), True)
-    check("nothing at ERROR (errwatch stays quiet)", errors(), [])
-    check("not clean, so a later start may try again", marks, [False])
-
-    print("\n[the next queue is too close: no second try]")
-    notes, calls = stage([NO_VERDICT, None], left=120.0)
-    check("OK-WW ran once", calls["okww"], 1)
-    check("the log says why", said("离下一个队列只有 120 秒，不再试"))
-    check("the alarm still goes out",
-          [(t, a) for t, _, a in notes.sent if "没能确认" in t], [("⚠️ 预更新没能确认（1 项）", True)])
-
-    print("\n[the AUTO-MAS slot retries the same way]")
-    notes, calls = stage([None], automas_answers=["AUTO-MAS 预更新：后端 180 秒内没起来，**没有检查更新**"])
-    check("AUTO-MAS asked twice", calls["automas"], 2)
-    check("it answered the second time: clean", marks, [True])
-    check("…and the first try's problem is one INFO line (no WARNING/ERROR)",
-          (len(healed("AUTO-MAS")), loud()), (1, []))
-    check("nothing at ERROR", errors(), [])
-
-    print("\n[an item that answers at once runs once]")
-    notes, calls = stage([None])
-    check("AUTO-MAS, OK-WW once each", calls, {"automas": 1, "okww": 1})
-    check("no retry INFO or WARNING when nothing failed",
-          [r for r in REC.records if r.levelno >= logging.WARNING or "再试一次给出了结论" in r.getMessage()], [])
-    check("clean", marks, [True])
-
-    print("\n[game update that could not confirm: a group alarm, the WARNING after it]")
-    REC.records.clear()
-    gameupdate.should_run = lambda *a, **k: True
-    gameupdate.boot_check = lambda cfg, budget_s, now: ([], ["终末地：启动器没响应，没能确认有没有新版本"])
-    gameupdate.mark_run = lambda *a, **k: None
-    boot_stages._boot_stamp = lambda now: "x"
-    notes = Notes()
-    boot_stages._stage_gameupdate(CFG, notes, LOG)
-    got = [(t, a) for t, _, a in notes.sent]
-    check("one alarm", got, [("⚠️ 游戏更新没能确认（1 项）", True)])
-    check("it goes to the group", route_of(got[0][0], alert=got[0][1]) if got else "", "group")
-    warn = [r for r in REC.records if r.levelno == logging.WARNING and "游戏更新有 1 项没能确认" in r.getMessage()]
-    check("one WARNING, marked as already in the group", [getattr(r, errwatch.PUSHED, False) for r in warn], [True])
-    check("nothing at ERROR", errors(), [])
-
-    print("\n[the old tails are gone]")
-    check("no 「机器跑的还是原来的版本」", "机器跑的还是原来的版本" in texts.preupdate_unconfirmed_tail(), False)
-    check("no 「不用管」 in an alarm", "不用管" in texts.preupdate_unconfirmed_tail(), False)
+    hooked: list[str] = []
+    with patched(selfcheck, report_contract=lambda c, n, v, lg_=None: hooked.append(v)), \
+         patched(boot_stages, _endfield_launch=lambda *a, **k: None, _stage_automas_jobfix=lambda *a, **k: None):
+        _, calls_ok = run_stage([None], hook_ver="v5.10.1")
+    rec.records.clear()
+    with patched(gameupdate, should_run=lambda *a, **k: True,
+                 boot_check=lambda cfg, budget_s, now: ([], ["终末地：启动器没响应，没能确认有没有新版本"]),
+                 mark_run=lambda *a, **k: None), patched(boot_stages, _boot_stamp=lambda n: "x"):
+        notes_g = Notes5()
+        boot_stages._stage_gameupdate(cfg, notes_g, svc_log)
+    wg = [r for r in rec.records if r.levelno == logging.WARNING and "游戏更新有 1 项没能确认" in r.getMessage()]
+    check("after_update hook & _stage_gameupdate alarm", (
+        calls_ok, hooked, [(t, a) for t, _, a in notes_g.sent], route_of(notes_g.sent[0][0], alert=True),
+        [getattr(r, errwatch.PUSHED, False) for r in wg], [r for r in rec.records if r.levelno >= logging.ERROR],
+        any(b in texts.preupdate_unconfirmed_tail() for b in ("机器跑的还是原来的版本", "不用管")),
+    ), ({"automas": 1, "okww": 1}, ["v5.10.1"], [("⚠️ 游戏更新没能确认（1 项）", True)], "group", [True], [], False))
 
 
-def _part_main_2():
-    """OK-WW's pre-update must not start 鸣潮, and must put the switch back."""
-    import ast
-    import json
-    import os
+# ------------------------------------------------------------ 3. OK-WW preupdate, deps & overlay contract
 
-    from ark_relay.features import preupdate as m
+def _part_preupdate_okww_and_deps():
+    """OK-WW autostart guard, wait/stop/memo recovery, Python dep healing & okww_overlay contract probe."""
+    from ark_relay.core import texts
+    from ark_relay.features import okww_overlay as ov, preupdate as m
 
     AUTO = "Auto Start Game When App Starts"
+    cfg_f = lambda d: d / "data" / "apps" / "ok-ww" / "working" / "configs" / "Basic Options.json"  # noqa: E731
+    basic = lambda d: json.loads(cfg_f(d).read_text(encoding="utf-8"))  # noqa: E731
+    set_sw = lambda d, v: cfg_f(d).write_text(json.dumps({**basic(d), AUTO: v}), encoding="utf-8")  # noqa: E731
 
-    def cfg_file(d: Path) -> Path:
-        return d / "data" / "apps" / "ok-ww" / "working" / "configs" / "Basic Options.json"
+    def app(d: Path, ver: str, state: str = "idle", avail=None):
+        extra = {"available_versions": avail} if avail is not None else {}
+        (d / "data" / "apps" / "ok-ww" / "app.json").write_text(
+            json.dumps({"current_version": ver, "update_state": state, "update_error": None, **extra}), encoding="utf-8"
+        )
 
-    def app(d: Path, version: str, state: str = "idle", avail=None) -> None:
-        data = {"current_version": version, "update_state": state, "update_error": None}
-        if avail is not None:
-            data["available_versions"] = avail
-        (d / "data" / "apps" / "ok-ww" / "app.json").write_text(json.dumps(data), encoding="utf-8")
-
-    def make(root: Path, autostart: bool, exe: bool = False) -> Path:
+    def make(root: Path, autostart=True, exe=False):
         d = root / "okww"
-        cfg_file(d).parent.mkdir(parents=True, exist_ok=True)
-        cfg_file(d).write_text(json.dumps({AUTO: autostart, "Mute Game while in Background": True,
-                                           "Use DirectML": "Yes"}, ensure_ascii=False), encoding="utf-8")
+        _write_files(d, {
+            "data/apps/ok-ww/working/configs/Basic Options.json": json.dumps(
+                {AUTO: autostart, "Mute Game while in Background": True, "Use DirectML": "Yes"}
+            ),
+            **({"ok-ww.exe": ""} if exe else {}),
+        })
         app(d, "v3.6.4")
-        if exe:
-            (d / "ok-ww.exe").write_text("", encoding="utf-8")
         return d
 
-    def basic(d: Path) -> dict:
-        return json.loads(cfg_file(d).read_text(encoding="utf-8"))
-
-    def set_switch(d: Path, value: bool) -> None:
-        cfg_file(d).write_text(json.dumps({**basic(d), AUTO: value}), encoding="utf-8")
-
     def fast(now, sleep=None, before=None):
-        """_okww_await_update on a fake clock starting at 0 (sleep advances it unless given)."""
         real = m._okww_await_update
-
-        def await_(*a, **kw):
+        def _await(*a, **kw):
             if before:
                 before()
             now[0] = 0.0
             return real(*a, sleep=sleep or (lambda s: now.__setitem__(0, now[0] + s)), clock=lambda: now[0], **kw)
-        return await_
+        return _await
 
     def quiet(**over):
-        """The machine-touching steps of run_okww, doing nothing."""
         return patched(m, **{"_okww_quiesce": lambda *a, **kw: None, "_okww_close": lambda *a, **kw: [],
-                             "_close": lambda exe: None, "_spawn_interactive": lambda *a, **kw: True, **over})
+                             "_close": lambda e: None, "_spawn_interactive": lambda *a, **kw: True, **over})
 
-    def recording(order, **over):
-        """The machine-touching steps of run_okww, each noted in `order`."""
+    def recording(order, sp_kw=None, **over):
+        def _sp(*a, **kw):
+            order.append("spawn")
+            if sp_kw is not None:
+                sp_kw.append(kw)
+            return True
         return quiet(_okww_quiesce=lambda *a, **kw: order.append("quiesce"),
                      _okww_close=lambda *a, **kw: order.append("closed") or [],
-                     _close=lambda exe: order.append("close"),
+                     _close=lambda e: order.append("close"),
                      _okww_timeout_shot=lambda: order.append("shot") or Path("t.png"),
-                     _spawn_interactive=lambda *a, **kw: order.append("spawn") or True, **over)
+                     _spawn_interactive=_sp, **over)
 
+    # 1. Switch toggle, await/report, timeout shot
     root = tmpdir()
-    d = make(root, autostart=True)
-    check("读到原值 True", m._okww_autostart(d, False), True)
-    check("已关掉自动开游戏", basic(d)[AUTO], False)
-    check("其他设置没被动到", basic(d)["Mute Game while in Background"], True)
-    check("非布尔项也完好", basic(d)["Use DirectML"], "Yes")
-    m._okww_autostart(d, True)
-    check("能原样放回去", basic(d)[AUTO], True)
-    check("读得到 app.json 状态", m._okww_state(d)[:3], ("v3.6.4", "idle", ""))
-    check("状态里带得出可用版本列表", isinstance(m._okww_state(d)[3], tuple), True)
-    bad = root / "bad"
+    d, bad = make(root), root / "bad"
     (bad / "data" / "apps" / "ok-ww" / "working" / "configs").mkdir(parents=True)
-    check("配置读不懂时返回 None", m._okww_autostart(bad, False), None)
-    # No ok-ww.exe -> do nothing, and never leave the switch flipped.
-    check("找不到 ok-ww.exe 时什么都不做", m.run_okww(d, budget_s=1), "")
-    check("跳过后开关仍是原值", basic(d)[AUTO], True)
-    check("目录为 None 时也安全", m.run_okww(None), "")
+    check("autostart switch, _okww_state & missing exe safe", (
+        m._okww_autostart(d, False), basic(d)[AUTO], basic(d)["Mute Game while in Background"], basic(d)["Use DirectML"],
+        (m._okww_autostart(d, True), basic(d)[AUTO])[1], m._okww_state(d)[:3], isinstance(m._okww_state(d)[3], tuple),
+        m._okww_autostart(bad, False), m.run_okww(d, budget_s=1), basic(d)[AUTO], m.run_okww(None),
+        m.OKWW_MIN_WAIT_SECONDS >= 40,
+    ), (True, False, True, "Yes", True, ("v3.6.4", "idle", ""), True, None, "", True, "", True))
 
-    src = "".join(q.read_text(encoding="utf-8") for q in sorted((Path(__file__).resolve().parents[1] / "ark_relay" / "features").glob("preupdate*.py")))  # 预更新拆成了五个文件，一起看
-    check("拒绝在 session 0 启动", "_spawn_interactive(exe, root, require_console=True, minimized=True)" in src, True)
-    check("拿不到控制台会话要上报", "拿不到控制台会话" in src, True)
-    check("安静不等于没有更新", "无法确认是否检查过更新" in src, True)
-    # The shape the user-switches guard accepts: the setter's old value goes back
-    # through the same setter inside a `finally` of run_okww.
-    fn = next(n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.FunctionDef) and n.name == "run_okww")
-    restores = [c for t in ast.walk(fn) if isinstance(t, ast.Try) for st in t.finalbody for c in ast.walk(st)
-                if isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id == "_okww_autostart"
-                and any(isinstance(a, ast.Name) and a.id == "was" for a in c.args)]
-    check("在 finally 里还原开关", len({id(c) for c in restores}), 1)
-    check("the minimum wait covers OK-WW's 30 s update check", m.OKWW_MIN_WAIT_SECONDS >= 40, True)
-
-    # ── Out of time while app.json still says downloading: a failure, never 「无需更新」. ──
-    d = make(root / "dl", autostart=True)
-    app(d, "v3.7.3", "downloading", ["v3.7.4", "v3.7.3"])
+    d_dl = make(root / "dl", exe=True)
+    app(d_dl, "v3.7.3", "downloading", ["v3.7.4", "v3.7.3"])
     now = [0.0]
-    out = fast(now)(d, 240, "v3.7.3", ("v3.7.3",), m._okww_stamp(d))
-    check("超时仍在下载：带回卡住的状态和最后读到的版本列表", out, ("", True, "", "downloading", ("v3.7.4", "v3.7.3")))
-    check("等满了预算才算超时", now[0] >= 240, True)
-    app(d, "v3.7.3")
-    out = fast(now)(d, 240, "v3.7.3", (), m._okww_stamp(d) - 10)
-    check("空闲且检查过：照旧算查完，不算卡住", out, ("", True, "", "", ()))
-    check("至少等过上游那 30 秒检查", now[0] >= m.OKWW_MIN_WAIT_SECONDS, True)
-
-    probs = []
-    m._okww_report(probs, 240, "v3.7.3", ("v3.7.4",), "", True, "", "downloading", Path("shot.png"))
-    check("超时下载中：记成问题", len(probs), 1)
-    check("问题里写了还在下载、没更新完", "还在「downloading」" in probs[0] and "没更新完" in probs[0], True)
-    check("问题里明说不是无需更新", "不是「无需更新」" in probs[0], True)
-    check("问题里带截图", "shot.png" in probs[0], True)
-    probs = []
-    m._okww_report(probs, 240, "v3.7.3", ("v3.7.3",), "", True, "", "", None)
-    check("真没有新版：不记问题", probs, [])
-
+    out_dl = fast(now)(d_dl, 240, "v3.7.3", ("v3.7.3",), m._okww_stamp(d_dl))
+    t_dl = now[0]
+    app(d_dl, "v3.7.3")
+    out_id = fast(now)(d_dl, 240, "v3.7.3", (), m._okww_stamp(d_dl) - 10)
+    pr_dl, pr_ok, pr_un, taken = [], [], [], []
+    m._okww_report(pr_dl, 240, "v3.7.3", ("v3.7.4",), "", True, "", "downloading", Path("shot.png"))
+    m._okww_report(pr_ok, 240, "v3.7.3", ("v3.7.3",), "", True, "", "", None)
+    m._okww_report(pr_un, 240, "v3.7.3", (), "", False, "", "", None)
     os.environ["ARK_STATE_DIR"] = str(root / "state")
-    taken = []
-    shot = m._okww_timeout_shot(lambda out: taken.append(out) or True)
-    check("截图存进状态目录的 preupdate/", shot is not None and shot.parent == root / "state" / "preupdate", True)
-    check("截图就是截下来的那张", taken, [shot])
-    check("截不到时返回 None", m._okww_timeout_shot(lambda out: False), None)
-    check("截图出错也不抛", m._okww_timeout_shot(lambda out: 1 / 0), None)
+    shot = m._okww_timeout_shot(lambda o: taken.append(o) or True)
     os.environ.pop("ARK_STATE_DIR", None)
+    check("await/report downloading, idle, unchecked & timeout shot", (
+        out_dl, t_dl >= 240, out_id, now[0] >= m.OKWW_MIN_WAIT_SECONDS,
+        len(pr_dl) == 1 and all(s in pr_dl[0] for s in ("还在「downloading」", "没更新完", "不是「无需更新」", "shot.png")),
+        pr_ok, len(pr_un) == 1 and "无法确认是否检查过更新" in pr_un[0],
+        shot is not None and shot.parent == root / "state" / "preupdate" and taken == [shot],
+        m._okww_timeout_shot(lambda o: False), m._okww_timeout_shot(lambda o: 1 / 0),
+    ), (("", True, "", "downloading", ("v3.7.4", "v3.7.3")), True, ("", True, "", "", ()), True,
+        True, [], True, True, None, None))
 
-    # run_okww end to end, with the machine-touching steps recorded instead of run.
-    (d / "ok-ww.exe").write_text("", encoding="utf-8")
-    order = []
-    stuck = lambda *a, **kw: ("", True, "", "downloading", ())  # noqa: E731
-    with recording(order, _okww_await_update=stuck, ensure_okww_deps=lambda *a, **kw: ""):
-        probs = []
-        check("超时下载中：不报已更新", m.run_okww(d, budget_s=240, problems=probs), "")
-        check("超时下载中：问题里是没更新完", ["没更新完" in p for p in probs], [True])
-        check("先停掉所有实例再启动我们自己的，截图在关之前，关的是我们启动的",
-              order, ["quiesce", "spawn", "shot", "close", "closed"])
-        check("开关放回原值", basic(d)[AUTO], True)
-        for label, step, over in (
-                ("没启动成功就不去关 OK-WW", "close", {"_spawn_interactive": lambda *a, **kw: order.append("spawn") or False}),
-                ("没卡住就不截图", "shot", {"_okww_await_update": lambda *a, **kw: ("", True, "", "", ())})):
+    # 2. run_okww ordering, exception cleanup, restore-fail WARNING, baseline unknown & newer listed
+    order, sp_kw = [], []
+    with recording(order, sp_kw, _okww_await_update=lambda *a, **kw: ("", True, "", "downloading", ()),
+                   ensure_okww_deps=lambda *a, **kw: order.append("deps") or ""):
+        pr_s: list[str] = []
+        o_main = (m.run_okww(d_dl, budget_s=240, problems=pr_s), ["没更新完" in p for p in pr_s], list(order),
+                  basic(d_dl)[AUTO], sp_kw[0].get("require_console") is True and sp_kw[0].get("minimized") is True)
+        skips = []
+        for step, over in (("close", {"_spawn_interactive": lambda *a, **kw: order.append("spawn") or False}),
+                           ("shot", {"_okww_await_update": lambda *a, **kw: ("", True, "", "", ())})):
             order.clear()
             with patched(m, **over):
-                m.run_okww(d, budget_s=240, problems=[])
-            check(label, step in order, False)
-
-        # Something raises after the launch: OK-WW is still closed, then the switch goes back.
+                m.run_okww(d_dl, budget_s=240, problems=[])
+            skips.append(step in order)
         order.clear()
         real_set = m._okww_autostart
-        with patched(m, _okww_autostart=lambda root_, value: order.append(f"set {value}") or real_set(root_, value),
+        with patched(m, _okww_autostart=lambda r_, v: order.append(f"set {v}") or real_set(r_, v),
                      _okww_await_update=lambda *a, **kw: 1 / 0):
-            try:
-                m.run_okww(d, budget_s=240, problems=[])
-                check("中途出错照样往外抛", False, True)
-            except ZeroDivisionError:
-                check("中途出错照样往外抛", True, True)
-        check("中途出错：先关 OK-WW，再把开关放回原值",
-              order, ["quiesce", "set False", "spawn", "close", "closed", "set True"])
-        check("中途出错：开关是原值", basic(d)[AUTO], True)
-
-        # The switch cannot be put back: a WARNING (pushed to the group), naming it.
-        grabbed = Grab2()
+            err_exc = _raised(m.run_okww, d_dl, budget_s=240, problems=[])
+        o_exc, sw_exc = list(order), basic(d_dl)[AUTO]
+        grabbed, calls = Grab2(), []
         m.log.addHandler(grabbed)
-        calls = []
-        # First call turns it off (it was on); the one putting it back fails.
-        with patched(m, _okww_autostart=lambda root_, value: (calls.append(value), True if len(calls) == 1 else None)[1],
+        with patched(m, _okww_autostart=lambda r_, v: (calls.append(v), True if len(calls) == 1 else None)[1],
                      _okww_await_update=lambda *a, **kw: ("", True, "", "", ())):
-            m.run_okww(d, budget_s=240, problems=[])
+            m.run_okww(d_dl, budget_s=240, problems=[])
         m.log.removeHandler(grabbed)
-        check("改不回去：WARNING，说清是哪个开关",
-              [lv for lv, msg in grabbed.recs if "自动开游戏" in msg and "没能改回" in msg], [logging.WARNING])
-
-    # ── app.json unreadable at the pre-launch read: the first version read later is
-    #    not an update (audit row preupdate_okww.py:243 via :392). ──
-    print("[baseline version unknown]")
-    d = make(root / "nobase", autostart=True, exe=True)
-    app(d, "v3.7.4")
-    check("baseline unknown: a version read later is not settled as an update",
-          fast(now)(d, 240, "", (), m._okww_stamp(d) - 10)[0], "")
-    reads = []
-    real_state = m._okww_state
-    # The pre-launch read fails (OK-WW was rewriting app.json); later reads work.
+    d_nb, d_nw = make(root / "nobase", exe=True), make(root / "newer", exe=True)
+    app(d_nb, "v3.7.4")
+    app(d_nw, "v3.7.3", avail=["v3.7.3"])
+    reads, real_st, pr_nb, pr_nw = [], m._okww_state, [], []
     with quiet(_okww_await_update=fast(now),
-               _okww_state=lambda r: (reads.append(1), ("", "", "", ()) if len(reads) == 1 else real_state(r))[1]):
-        probs = []
-        got = m.run_okww(d, budget_s=240, problems=probs)
-    check("baseline unknown: not reported as 「OK-WW 已更新」", got, "")
-    check("baseline unknown: a problem says the version could not be compared",
-          sum(1 for p_ in probs if "版本号" in p_ and "没法比对" in p_ and "v3.7.4" in p_), 1)
-
-    # ── OK-WW lists a newer version during the wait but does not install it: a problem,
-    #    not 「无需更新」. The verdict used to read the list from before the launch, so
-    #    the newer entry seen inside the wait never reached it (audit #10). ──
-    print("[newer version listed during the wait, not installed]")
-    d = make(root / "newer", autostart=True, exe=True)
-    app(d, "v3.7.3", avail=["v3.7.3"])
-
-    def tick(s):
-        # OK-WW's check: the list gains v3.7.4, the installed version stays v3.7.3.
+               _okww_state=lambda r: (reads.append(1), ("", "", "", ()) if len(reads) == 1 else real_st(r))[1]):
+        g_nb = m.run_okww(d_nb, budget_s=240, problems=pr_nb)
+    def _tick_nw(s):
         if now[0] == 0.0:
-            app(d, "v3.7.3", avail=["v3.7.4", "v3.7.3"])
+            app(d_nw, "v3.7.3", avail=["v3.7.4", "v3.7.3"])
         now[0] += s
+    with quiet(_okww_await_update=fast(now, sleep=_tick_nw)):
+        g_nw = m.run_okww(d_nw, budget_s=240, problems=pr_nw)
+    check("run_okww ordering, exception cleanup, restore-fail, nobase & newer", (
+        o_main, skips, err_exc.startswith("ZeroDivisionError"), o_exc, sw_exc,
+        [lv for lv, msg in grabbed.recs if "自动开游戏" in msg and "没能改回" in msg],
+        fast(now)(d_nb, 240, "", (), m._okww_stamp(d_nb) - 10)[0], g_nb,
+        any("版本号" in p and "没法比对" in p and "v3.7.4" in p for p in pr_nb),
+        g_nw, any("查到有 v3.7.4" in p and "没装上" in p and "v3.7.3" in p for p in pr_nw),
+    ), (("", [True], ["quiesce", "spawn", "shot", "close", "closed", "deps"], True, True), [False, False], True,
+        ["quiesce", "set False", "spawn", "close", "closed", "deps", "set True"], True, [logging.WARNING],
+        "", "", True, "", True))
 
-    with quiet(_okww_await_update=fast(now, sleep=tick)):
-        probs = []
-        got = m.run_okww(d, budget_s=240, problems=probs)
-    check("newer listed, not installed: not reported as updated", got, "")
-    check("newer listed, not installed: a problem naming v3.7.4",
-          [p_ for p_ in probs if "查到有 v3.7.4" in p_ and "没装上" in p_ and "v3.7.3" in p_] != [], True)
-    probs = []
-    m._okww_report(probs, 240, "v3.7.3", ("v3.7.4", "v3.7.3"), "", True, "", "", None)
-    check("the verdict reads the list it is given (the latest one)", len(probs), 1)
-
-    # ── 2026-10-16 02:35: a deploy rollback stopped the relay during the OK-WW wait, which
-    #    could not hear the stop; the 15 s hard exit killed the process before the `finally`
-    #    put the auto-start switch back, and the next run "restored" it to off. The wait now
-    #    ends at the poll after a stop, a stopping relay launches nothing, and the switch's
-    #    value is kept in state until it is back (restored on the next run or boot). ──
-    print("[stop during the OK-WW pre-update; the switch survives a hard exit]")
-
-    def stop_after(n):
-        asked = [0]
-
-        def stopping():
-            asked[0] += 1
-            return asked[0] > n
-        return stopping
-
-    # (a) the wait itself: a stop at poll 2 ends it there, before the 45 s minimum.
-    d = make(root / "stop", autostart=True)
-    out = fast(now)(d, 240, "v3.6.4", (), m._okww_stamp(d), stopping=stop_after(1))
-    check("(a) stop at poll 2: ends after 6 s, no error, not stuck", (now[0], out[2], out[3]), (6.0, "", ""))
-
-    (d / "ok-ww.exe").write_text("", encoding="utf-8")
-    state = root / "stop-state"
-    memo = state / m.AUTOSTART_MEMO
-    seen = {}
-
-    def snap():
-        # What a hard exit right now would leave behind: switch off, record says on.
-        seen["switch"] = basic(d)[AUTO]
-        seen["memo"] = json.loads(memo.read_text(encoding="utf-8"))["was"] if memo.exists() else None
-
-    order = []
-    with recording(order, _okww_await_update=fast(now, before=snap)):
-        # (b) stop mid-wait: closed, switch back on, no note, no screenshot, record gone.
-        probs = []
-        # stopping() is asked on entry, after the quiesce, then at each poll: the 4th call is poll 2.
-        got = m.run_okww(d, budget_s=240, problems=probs, state_dir=state, stopping=stop_after(3))
-        check("(b) stop mid-wait: no verdict, no note", (got, probs), ("", []))
-        check("(b) stop mid-wait: ends at the 2nd poll (6 s), then closes OK-WW",
-              (now[0], order), (6.0, ["quiesce", "spawn", "close", "quiesce"]))
-        check("(b) the switch is back on", basic(d)[AUTO], True)
-        check("(b) during the wait the record held the original value", (seen["switch"], seen["memo"]), (False, True))
-        check("(b) record removed once the switch is back", memo.exists(), False)
-
-        # Stop before anything: nothing launched, nothing touched.
+    # 3. Stop mid-wait & AUTOSTART_MEMO recovery
+    stop_after = lambda n: (lambda a=[0]: (a.__setitem__(0, a[0] + 1), a[0] > n)[1])  # noqa: E731
+    d_st, state = make(root / "stop", exe=True), root / "stop-state"
+    memo, seen = state / m.AUTOSTART_MEMO, {}
+    out_sp = fast(now)(d_st, 240, "v3.6.4", (), m._okww_stamp(d_st), stopping=stop_after(1))
+    t_sp = now[0]
+    order.clear()
+    with recording(order, _okww_await_update=fast(now, before=lambda: seen.update(
+            sw=basic(d_st)[AUTO], memo=json.loads(memo.read_text(encoding="utf-8"))["was"] if memo.exists() else None))):
+        pr_st: list[str] = []
+        g_st = m.run_okww(d_st, budget_s=240, problems=pr_st, state_dir=state, stopping=stop_after(3))
+        o_st, t_st = list(order), now[0]
         order.clear()
-        got = m.run_okww(d, budget_s=240, problems=probs, state_dir=state, stopping=lambda: True)
-        check("stopping already: no quiesce, no launch", (got, order, probs), ("", [], []))
-
-        # Stop during the quiesce (between the AUTO-MAS item and OK-WW): no switch flip, no launch.
+        g_alr = m.run_okww(d_st, budget_s=240, problems=pr_st, state_dir=state, stopping=lambda: True)
+        o_alr, flag = list(order), []
         order.clear()
-        flag = []
         with patched(m, _okww_quiesce=lambda *a, **kw: order.append("quiesce") or flag.append(1)):
-            got = m.run_okww(d, budget_s=240, problems=probs, state_dir=state, stopping=lambda: bool(flag))
-        check("stop during the quiesce: OK-WW not launched", (got, order, probs), ("", ["quiesce"], []))
-        check("stop during the quiesce: switch untouched, no record", (basic(d)[AUTO], memo.exists()), (True, False))
-
-        # (c) a hard exit left the switch off and the record on: the next run puts back "on".
-        set_switch(d, False)
-        state.mkdir(parents=True, exist_ok=True)
-        memo.write_text(json.dumps({"was": True}), encoding="utf-8")
-        m._okww_await_update = lambda *a, **kw: ("", True, "", "", ())
-        order.clear()
-        m.run_okww(d, budget_s=240, problems=[], state_dir=state, stopping=lambda: False)
-        check("(c) next run: the switch goes back to the recorded on, not the off it found",
-              (basic(d)[AUTO], memo.exists()), (True, False))
-
-        order.clear()
-        with patched(m, _okww_close=lambda *a, **kw: order.append("closed") or ["ok-ww.exe"]):
-            m.run_okww(d, budget_s=240, problems=[], state_dir=state, stopping=lambda: False)
-        check("(d) not closed for real: the switch goes back anyway, the record stays",
-              (order[-1], basic(d)[AUTO], memo.exists()), ("closed", True, True))
-        check("(d) the next boot finds the switch as recorded: record dropped, nothing said",
-              (m.restore_autostart_leftover(d, state, pids=lambda: []), memo.exists()), ("", False))
-        set_switch(d, False)          # ok-ww.exe wrote it off on its way out
-        memo.write_text(json.dumps({"was": True}), encoding="utf-8")
-        line = m.restore_autostart_leftover(d, state, pids=lambda: [])
-        check("(d) ……or finds it written off again: put back on, said",
-              (basic(d)[AUTO], memo.exists(), "放回" in line), (True, False, True))
-
-    # (c) at boot, pre-update or not: restored only while no OK-WW python runs.
-    set_switch(d, False)
+            g_q = m.run_okww(d_st, budget_s=240, problems=pr_st, state_dir=state, stopping=lambda: bool(flag))
+        o_q = list(order)
+        set_sw(d_st, False)
+        _write_files(state, {m.AUTOSTART_MEMO: json.dumps({"was": True})})
+        with patched(m, _okww_await_update=lambda *a, **kw: ("", True, "", "", ())):
+            m.run_okww(d_st, budget_s=240, problems=[], state_dir=state, stopping=lambda: False)
+            c_rec = (basic(d_st)[AUTO], memo.exists())
+            with patched(m, _okww_close=lambda *a, **kw: ["ok-ww.exe"]):
+                m.run_okww(d_st, budget_s=240, problems=[], state_dir=state, stopping=lambda: False)
+            c_alive = (basic(d_st)[AUTO], memo.exists())
+    c_on = (m.restore_autostart_leftover(d_st, state, pids=lambda: []), memo.exists())
+    set_sw(d_st, False)
     memo.write_text(json.dumps({"was": True}), encoding="utf-8")
-    check("boot, OK-WW running: left alone", (m.restore_autostart_leftover(d, state, pids=lambda: [4242]),
-                                              basic(d)[AUTO], memo.exists()), ("", False, True))
-    check("boot, process list unreadable: left alone",
-          (m.restore_autostart_leftover(d, state, pids=lambda: None), memo.exists()), ("", True))
-    line = m.restore_autostart_leftover(d, state, pids=lambda: [])
-    check("boot, nothing running: put back on, record removed",
-          (basic(d)[AUTO], memo.exists(), "放回" in line), (True, False, True))
-    check("boot, no record: nothing to do, no process query", m.restore_autostart_leftover(d, state, pids=lambda: 1 / 0), "")
-    from ark_relay.core import texts
-    check("the boot line is plain words", texts.plain(line), [])
+    c_held = (m.restore_autostart_leftover(d_st, state, pids=lambda: [4242]), basic(d_st)[AUTO],
+              m.restore_autostart_leftover(d_st, state, pids=lambda: None), memo.exists())
+    ln_b = m.restore_autostart_leftover(d_st, state, pids=lambda: [])
+    check("stop mid-wait & AUTOSTART_MEMO recovery", (
+        (t_sp, out_sp[2], out_sp[3]), (g_st, pr_st, t_st, o_st, seen, basic(d_st)[AUTO]), (g_alr, o_alr, g_q, o_q),
+        c_rec, c_alive, c_on, c_held,
+        (basic(d_st)[AUTO], memo.exists(), "放回" in ln_b, texts.plain(ln_b),
+         m.restore_autostart_leftover(d_st, state, pids=lambda: 1 / 0)),
+    ), ((6.0, "", ""), ("", [], 6.0, ["quiesce", "spawn", "close", "quiesce"], {"sw": False, "memo": True}, True),
+        ("", [], "", ["quiesce"]), (True, False), (True, True), ("", False), ("", False, "", True),
+        (True, False, True, [], "")))
 
+    # 4. ensure_okww_deps, live _DEPS_PROBE, worst_case_seconds & okww_overlay contracts
+    rows = _capture(m.log, Rows())
+    m.log.propagate = False
+    py_rel, wk_rel = "/".join(m._OKWW_PYTHON), "/".join(m._OKWW_WORKING)
+    mk_deps = lambda reqs=None: _write_files(
+        tmpdir(), {py_rel: "", **({f"{wk_rel}/requirements.txt": reqs} if reqs is not None else {})}
+    )  # noqa: E731
 
-def _part_okww_deps():
-    """OK-WW's own Python packages are checked after the pre-update (ledger #115; dispatch
-relay-opt-round3-1108 O-01; preupdate_okww.ensure_okww_deps).
-    """
-    import inspect
-    import subprocess
-    from types import SimpleNamespace
-
-    from ark_relay.features import preupdate as po
-    from ark_relay.features.preupdate import PWSH_GUARD_S
-
-    rows = _capture(po.log, Rows())
-    po.log.propagate = False
-
-    def okww(requirements=None):
-        root = tmpdir()
-        py = root.joinpath(*po._OKWW_PYTHON)
-        py.parent.mkdir(parents=True)
-        py.write_text("", encoding="utf-8")
-        working = root.joinpath(*po._OKWW_WORKING)
-        working.mkdir(parents=True)
-        if requirements is not None:
-            (working / "requirements.txt").write_text(requirements, encoding="utf-8")
-        return root
-
-    class Fake:
-        """subprocess.run: each probe prints the next of `probes`; pip answers `pip_rc`."""
-
-        def __init__(self, *probes, pip_rc=0, raise_probe=None):
-            self.probes, self.pip_rc, self.raise_probe = list(probes), pip_rc, raise_probe
-            self.calls = []
+    class _Sub:
+        def __init__(self, *p, rc=0, err=None):
+            self.p, self.rc, self.err, self.calls = list(p), rc, err, []
 
         def __call__(self, args, **kw):
             self.calls.append(list(args))
             if args[1:3] == ["-m", "pip"]:
-                return SimpleNamespace(returncode=self.pip_rc, stdout=b"", stderr=b"")
-            if self.raise_probe is not None:
-                raise self.raise_probe
-            out = self.probes.pop(0) if self.probes else ""
-            return SimpleNamespace(returncode=0, stdout=out.encode("utf-8"), stderr=b"")
+                return types.SimpleNamespace(returncode=self.rc, stdout=b"", stderr=b"")
+            if self.err:
+                raise self.err
+            return types.SimpleNamespace(returncode=0, stdout=(self.p.pop(0) if self.p else "").encode(), stderr=b"")
 
         def pips(self):
             return [c[c.index("install") + 1:] for c in self.calls if c[1:3] == ["-m", "pip"]]
 
-    def run(root, fake):
-        rows.rows.clear()
-        problems = []
-        out = po.ensure_okww_deps(root, problems, run=fake)
-        return out, problems, [lv for lv, _ in rows.rows if lv != "INFO"]
-
-    REQ = ("# autogenerated\nok-script[ocr,qt]==3.0.3\n    # via -r\nopencv-python==4.12.0.88\npywin32==311\n"
-           "onnxocr-ppocrv5>=0.0.20\n")
-    FLAGS = ["-i", "https://pypi.tuna.tsinghua.edu.cn/simple", "--disable-pip-version-check", "--no-input"]
-    REAL_REQ = (fx_dir(Path(__file__), "gamesim") / "upstream" / "okww-v3.7.14-beta.2"
-                / "requirements.txt.txt").read_text(encoding="utf-8")
-
-    print("[读 OK-WW 自己的依赖清单：名字到版本号、额外项、环境标记为止]")
-    pins = po._okww_pins(okww(REAL_REQ).joinpath(*po._OKWW_WORKING))
-    check("装着的 v3.7.14-beta.2 清单：onnxocr-ppocrv5>=0.0.20 的名字不带版本号",
-          pins.get("onnxocr-ppocrv5"), "onnxocr-ppocrv5>=0.0.20")
-    check("……ok-script[ocr,qt]==2.0.22 去掉额外项当名字", pins.get("ok-script"), "ok-script[ocr,qt]==2.0.22")
-    check("……每个 key 都是纯名字", [k for k in pins if any(c in k for c in "=<>!~[ ;")], [])
-    marked = po._okww_pins(okww("pywin32==311 ; sys_platform == \"win32\"\n").joinpath(*po._OKWW_WORKING))
-    check("带环境标记的：名字对、装的时候不带标记", marked, {"pywin32": "pywin32==311"})
-
-    print("\n[没有 OK-WW 自带的 Python：什么都不做]")
-    check("空目录", po.ensure_okww_deps(tmpdir(), [], run=Fake()), "")
-
-    print("\n[都装着、都导入得了：不装、不报]")
-    fake = Fake("")
-    out, problems, logged = run(okww(REQ), fake)
-    check("没补装、没问题、没 WARNING", (out, problems, logged, fake.pips()), ("", [], [], []))
-    check("试导入用的是 OK-WW 自己的 python", fake.calls[0][1], "-c")
-
-    print("\n[缺 packaging（#115，OK-WW 清单里没有）：照样补装，核对过，直推群告警]")
-    fake = Fake("MODULE packaging\n", "")
-    out, problems, logged = run(okww(REQ), fake)
-    check("装的是 packaging", fake.pips(), [FLAGS + ["packaging"]])
-    check("返回补装了什么", out, "OK-WW 缺的 Python 包已补装：packaging")
-    check("没有未解决阻断问题", problems, [])
-    check("一条直推群的 WARNING（不压进日报）", logged, ["WARNING"])
-
-    print("\n[清单里的包没装（按包名查，不靠模块名）：按清单写的装回]")
-    fake = Fake("DIST opencv-python\nDIST pywin32\nDIST onnxocr-ppocrv5\nMODULE cv2\n", "")
-    out, problems, _ = run(okww(REQ), fake)
-    check("按清单装 opencv-python、pywin32、onnxocr-ppocrv5（cv2 由 opencv-python 带回）",
-          fake.pips(), [FLAGS + ["opencv-python==4.12.0.88", "pywin32==311", "onnxocr-ppocrv5>=0.0.20"]])
-    check("装完 cv2 也导入得了：不报「清单里没有」", problems, [])
-    check("返回里有它们", "opencv-python" in out and "cv2" in out, True)
-
-    print("\n[缺的模块哪个包都对不上：不装，报出来]")
-    fake = Fake("MODULE yaml\n")
-    out, problems, logged = run(okww(REQ), fake)
-    check("一个包都没装（yaml 不是包名，猜了可能装错）", fake.pips(), [])
-    check("一条问题，说了缺什么、为什么没装", [("yaml" in p and "依赖清单里没有" in p) for p in problems], [True])
-    check("没有 WARNING", logged, [])
-
-    print("\n[装完还缺：报出来]")
-    fake = Fake("MODULE packaging\n", "MODULE packaging\n", pip_rc=1)
-    out, problems, logged = run(okww(REQ), fake)
-    check("说补装没成、带 pip 结果", [("自动补装没成" in p and "pip 结果 1" in p) for p in problems], [True])
-    check("不算补好了", (out, logged), ("", []))
-
-    print("\n[试导入跑不起来：说没能核对]")
-    fake = Fake(raise_probe=subprocess.TimeoutExpired("python", PWSH_GUARD_S))
-    out, problems, _ = run(okww(REQ), fake)
-    check("一条问题：没能核对", [("没能核对" in p) for p in problems], [True])
-
-    print("\n[真跑一次探针（这台 Mac 的 Python）：按包名、按导入都查得出来]")
-    w = tmpdir()
-    (w / "requirements.txt").write_text("ark-fake-dist>=1\nno-such-dist-for-ark-test==1.0\n", encoding="utf-8")
-    # An installed dist without depending on what this python has: its metadata next to the
-    # probe (the probe puts '.' first on sys.path, where importlib.metadata looks too).
-    (w / "ark_fake_dist-1.0.dist-info").mkdir()
-    (w / "ark_fake_dist-1.0.dist-info" / "METADATA").write_text("Metadata-Version: 2.1\nName: ark-fake-dist\nVersion: 1.0\n",
-                                                               encoding="utf-8")
-    (w / "config.py").write_text("", encoding="utf-8")
-    (w / "ok" / "core").mkdir(parents=True)
-    (w / "ok" / "__init__.py").write_text("", encoding="utf-8")
-    (w / "ok" / "core" / "__init__.py").write_text("", encoding="utf-8")
-    (w / "ok" / "core" / "plugins.py").write_text("import no_such_module_for_ark_test\n", encoding="utf-8")
-    got = subprocess.run([sys.executable, "-c", po._DEPS_PROBE], cwd=str(w), capture_output=True, timeout=60)
-    lines = set(got.stdout.decode("utf-8", "replace").splitlines()) - {""}
-    check("清单里没装的包：DIST 按包名报", "DIST no-such-dist-for-ark-test" in lines, True)
-    check("装着的（ark-fake-dist）不报", any(x.startswith("DIST ark-fake-dist") for x in lines), False)
-    check("ok.core.plugins 里缺的模块：MODULE 报出来（只导入 ok 碰不到它）",
-          "MODULE no_such_module_for_ark_test" in lines, True)
-    check("config、ok 本身都在：不报", {"MODULE config", "MODULE ok"} & lines, set())
-    (w / "ok" / "core" / "plugins.py").unlink()
-    got = subprocess.run([sys.executable, "-c", po._DEPS_PROBE], cwd=str(w), capture_output=True, timeout=60)
-    check("这一版 ok-script 没有 ok.core.plugins：不算缺包",
-          any(x.startswith("MODULE ok") for x in got.stdout.decode("utf-8", "replace").splitlines()), False)
-
-    print("\n[接在预更新里、算进最长时长]")
-    src = inspect.getsource(po.run_okww)
-    check("run_okww 关掉 OK-WW（核实关干净）之后核对", src.index("still = _okww_close()") < src.index("ensure_okww_deps(root, problems)"), True)
-    check("worst_case_seconds 里有它的三次（试导入、pip、再试导入）",
-          "+ 3 * PWSH_GUARD_S" in inspect.getsource(po.worst_case_seconds), True)
-
-
-def _part_preupdate_once():
-    """预更新一天只跑一遍。"""
-    from datetime import datetime, timedelta
-
-    from ark_relay.core.config import SERVER_TZ
-    from ark_relay.core.statestore import StateStore
-    from ark_relay.features.preupdate import RETRY_MIN, mark_run, should_run
-
-    d = tmpdir()
-    now = datetime(2026, 8, 31, 8, 45, tzinfo=SERVER_TZ)
-    check("没记账过 → 跑", should_run(d, now), True)
-    check("没有 state 目录 → 跑（不因为记不住就不干活）", should_run(None, now), True)
-    mark_run(d, now, clean=True)
-    check("今天干净地跑过 → 服务重启不重跑", should_run(d, now + timedelta(minutes=1)), False)
-    check("过一整天 → 再跑", should_run(d, now + timedelta(days=1)), True)
-    mark_run(d, now, clean=False)
-    check("这轮有没确认的项，刚过一分钟 → 先别急着重试", should_run(d, now + timedelta(minutes=1)), False)
-    check(f"隔了 {RETRY_MIN} 分钟 → 允许重试一次", should_run(d, now + timedelta(minutes=RETRY_MIN)), True)
-
-    # 记账文件坏掉不能变成「从此不跑」——同时保留 .corrupt-* 备份且不静默清盘覆写
-    d_bad_db = tmpdir()
-    mark_run(d_bad_db, now, clean=True)
-    bad_db_bytes = b"not-a-valid-sqlite-database-file"
-    (d_bad_db / "state.db").write_bytes(bad_db_bytes)
-    check("记账文件损坏（state.db）→ 照跑", should_run(d_bad_db, now), True)
-    check("损坏 state.db 留存 .corrupt-* 备份且原件未被覆写清盘",
-          (bool(list(d_bad_db.glob("state.db.corrupt-*"))), (d_bad_db / "state.db").read_bytes()),
-          (True, bad_db_bytes))
-    d_bad_json = tmpdir()
-    (d_bad_json / "state.json").write_text("{坏的", encoding="utf-8")     # 旧状态文件损坏
-    check("目录里残留坏的旧 state.json（不再读它）→ 照跑", should_run(d_bad_json, now), True)
-    check("旧 state.json 不读不动：不另存 .corrupt-*、原件原样",
-          (list(d_bad_json.glob("state.json.corrupt-*")), (d_bad_json / "state.json").read_text(encoding="utf-8")),
-          ([], "{坏的"))
-    StateStore(d).set("updates", "preupdate", {"day": "2026-08-31"})   # 缺 at
-    check("记账缺时间戳 → 照跑", should_run(d, now), True)
-
-
-def _part_preupdate_problems():
-    """预更新查不出结果时，必须报错，而不是静静地当成「无需更新」。"""
-    import inspect
-    import os
-    import re
-
-    TMP = tmpdir()
-    os.environ.update(ARK_STATE_DIR=str(TMP), ARK_HISTORY_DIR=str(TMP))
-    from ark_relay.features import preupdate
-
-    print("[每个 run_* 都收得下 problems]")
-    for name in ("run_automas", "run_okww"):
-        check(f"{name} 有 problems 参数", "problems" in inspect.signature(getattr(preupdate, name)).parameters)
-
-    print("\n[找不到程序 = 一个问题，不是沉默]")
-    empty = TMP / "empty"
-    empty.mkdir(exist_ok=True)
-    problems = []
-    preupdate.run_okww(empty, budget_s=1, problems=problems)
-    check("OK-WW 找不到 exe 会报一条", len(problems), 1)
-    check("OK-WW 的问题里点名了程序", any("OK-WW" in p for p in problems))
-
-    print("\n[AUTO-MAS 读不到版本号也要报]")
-    with patched(preupdate, MAS_WAIT_SECONDS=0, _live_version=lambda: ""):
-        problems = []
-        preupdate.run_automas(empty, budget_s=1, problems=problems)
-        check("报了一条", len(problems), 1)
-        check("说的是没有检查更新", any("没有检查更新" in p for p in problems))
-
-        print("\n[problems 为 None 时不能炸]")
-        try:
-            preupdate.run_okww(empty, budget_s=1)
-            preupdate.run_automas(empty, budget_s=1)
-            check("默认不传也安全", True)
-        except Exception as e:  # noqa: BLE001
-            check(f"默认不传也安全（炸了：{e}）", False)
-
-    print("\n[开机流程照样说出来，当报警进群（2026-10-06 起）]")
-    src = (Path(__file__).resolve().parents[1] / "boot_stages.py").read_text(encoding="utf-8")
-    for fname in ("run_automas", "run_okww"):
-        calls = re.findall(rf"preupdate\.{fname}\((?:[^()]|\([^()]*\))*\)", src, re.S)
-        check(f"boot_stages.py 里调了 preupdate.{fname}", len(calls) >= 1, True)
-        check(f"preupdate.{fname} 每次调用都传了 problems", all("problems=problems" in c for c in calls), True)
-
-
-def _part_preupdate_session():
-    """The pre-update must not launch a GUI program from session 0."""
-    import ast
-
-    SRC_FILES = sorted((Path(__file__).resolve().parents[1] / "ark_relay" / "features").glob("preupdate*.py"))  # 拆成了五个文件
-    # The functions that actually start a program.
-    LAUNCHERS = {"run_okww"}
-    ALLOWED = {"_spawn_detached"}   # the fallback is the one place Popen belongs
-    ON_CONSOLE = {"_spawn_here"}
-
-    def popen_calls(fn):
-        return [n.lineno for n in ast.walk(fn)
-                if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "Popen"]
-
-    def calls_named(fn, name):
-        return any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == name for n in ast.walk(fn))
-
-    tree = ast.parse("")
-    for f in SRC_FILES:
-        tree.body += ast.parse(f.read_text(encoding="utf-8")).body
-    fns = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
-
-    require("_spawn_interactive 存在", "_spawn_interactive" in fns)
-    for name in sorted(LAUNCHERS):
-        fn = fns.get(name)
-        if fn is None:
-            require(f"{name} 存在", False, "函数不见了")
-            continue
-        lines = popen_calls(fn)
-        require(f"{name} 不直接 Popen", not lines, f"第 {lines} 行仍在直接启动")
-        require(f"{name} 走 _spawn_interactive", calls_named(fn, "_spawn_interactive"))
-    for name in sorted(ON_CONSOLE):
-        fn = fns.get(name)
-        asked = [n.lineno for n in ast.walk(fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
-                 and n.func.id == "_here_in_console"] if fn else []
-        lines = popen_calls(fn) if fn else []
-        require(f"{name} 先问是不是在桌面会话里，才 Popen", bool(asked and lines) and max(asked) < min(lines),
-                f"_here_in_console 在第 {asked} 行，Popen 在第 {lines} 行")
-    for name, fn in fns.items():
-        if name not in ALLOWED | LAUNCHERS | ON_CONSOLE and (lines := popen_calls(fn)):
-            require(f"{name} 不应直接 Popen", False, f"第 {lines} 行")
-
-    # The desktop is the whole point; losing this string re-breaks it silently.
-    src = "".join(f.read_text(encoding="utf-8") for f in SRC_FILES)
-    require("指定了 winsta0\\default 桌面", "winsta0" in src)
-    require("拿的是控制台会话令牌", "WTSQueryUserToken" in src)
-    # AUTO-MAS is the one of the three that must never be launched by the
-    # pre-update: it is already running, and its update is an HTTP question.
-    require("有 run_automas", "run_automas" in fns)
-    if "run_automas" in fns:
-        require("run_automas 不启动任何进程",
-                not popen_calls(fns["run_automas"]) and not calls_named(fns["run_automas"], "_spawn_interactive"))
-        # AUTO-MAS v5.10 (the machine's, checked 12-05) updates the way its Electron
-        # appUpdateService.js does: MirrorChyan, the plugin precheck, download, extract
-        # AUTO-MAS-Setup.exe, close the backend, then start the silent installer. The order
-        # matters; v5.8's /api/update/check flow is gone.
-        require("run_automas 走 v5.10 流程", calls_named(fns["run_automas"], "_run_automas_v510"))
-        require("等 AUTO-MAS 后端起来（不是问一次就放弃）",
-                any(isinstance(n, (ast.While, ast.For)) for n in ast.walk(fns["run_automas"])))
-        require("等待时长有上限", "MAS_WAIT_SECONDS" in src)
-    if "_run_automas_v510" in fns:
-        first = {}
-        for n in ast.walk(fns["_run_automas_v510"]):
-            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
-                first[n.func.id] = min(first.get(n.func.id, n.lineno), n.lineno)
-        order = ["_mas_query_mirrorchyan", "_mas_precheck_v510", "_mas_download_file",
-                 "_mas_extract_setup_v510", "_mas_close_backend", "_mas_spawn_installer_v510"]
-        got = [first.get(name) for name in order]
-        require("查新版 → 兼容预检 → 下载 → 解出安装程序 → 关后端 → 静默安装，按这个顺序",
-                None not in got and got == sorted(got), f"行号 {dict(zip(order, got))}")
-    require("v5.8 的 /api/update/check 流程不在了", "/api/update/check" not in src and "def _wait_for_package" not in src)
-    # The gate that makes this safe lives in the relay's AUTO-MAS process probes, not here.
-    svc = (Path(__file__).resolve().parents[1] / "ark_relay" / "features" / "automas_keeper.py").read_text(encoding="utf-8")
-    require("中继在安装器运行时不抢着拉起 AUTO-MAS", "auto-mas-setup" in svc and "_installer_running" in svc)
-
-
-def _part_preupdate_span():
-    """预更新通知统一成「程序 已更新：旧 → 新」。"""
-    import re
-
-    from ark_relay.features import preupdate as preupdate_common
-
-    print("[_span：旧 → 新，缺旧版明说]")
-    check("正常", preupdate_common._span("v1", "v2"), "v1 → v2")
-    check("同版=旧版没读到（不许吞成一个版本号）", preupdate_common._span("v2", "v2"), "（旧版本没读到）→ v2")
-    check("旧版没读到要明说", preupdate_common._span("", "v2"), "（旧版本没读到）→ v2")
-
-    print("[每段文案同一种形状]")
-    shape = re.compile(r"^(AUTO-MAS|OK-WW) (已|有)更新：\S+ → \S+")
-    for msg in [f"AUTO-MAS 有更新：{preupdate_common._span('v5.5.0-beta.1', 'v5.5.0')}（安装中，装完自动重启）",
-                f"OK-WW 已更新：{preupdate_common._span('v3.6.6-beta.1', 'v3.6.6')}"]:
-        check(msg, bool(shape.match(msg)), True)
-
-
-def _part_preupdate_token():
-    """The service host's expected token failure (winerror 1314) is not a WARNING."""
-    import types
-
-    class WinErr(Exception):
-        def __init__(self, code):
-            super().__init__(code, "WTSQueryUserToken", "客户端没有所需的特权。")
-            self.winerror = code
-
-    def run(code, tcb=True):
-        fake = {n: types.ModuleType(n) for n in ("win32con", "win32process", "win32profile", "win32ts")}
-        fake["win32ts"].WTSGetActiveConsoleSessionId = lambda: 1
-        saved = {n: sys.modules.get(n) for n in fake}
-        sys.modules.update(fake)
-        from ark_relay.features import preupdate as pc
-
-        def boom(session):
-            raise WinErr(code)
-
-        took, records = [], []
-        h = logging.Handler()
-        h.emit = records.append
-        pc.log.addHandler(h)
-        try:
-            with patched(pc, _console_primary_token=boom, _tcb_enabled=lambda: tcb,
-                         _spawn_fallback=lambda *a, **k: took.append(True) or True):
-                ok = pc._spawn_interactive(Path("C:/ok-ww/ok-ww.exe"), Path("C:/ok-ww"), ())
-        finally:
-            pc.log.removeHandler(h)
-            for n, m in saved.items():
-                if m is None:
-                    sys.modules.pop(n, None)
-                else:
-                    sys.modules[n] = m
-        return ok, took, [r for r in records if r.levelno >= logging.WARNING]
-
-    # The machine's real case: the service host holds no SE_TCB_NAME - the token route is not tried at all.
-    for label, code, tcb in (("没有权限", 1314, False), ("1314", 1314, True)):
-        ok, took, loud = run(code, tcb)
-        require(f"{label}：{'直接' if not tcb else ''}走计划任务", ok and took == [True])
-        require(f"{label}：没有 WARNING", not loud, str([(r.levelname, r.getMessage()) for r in loud]))
-    ok, took, loud = run(5)
-    require("别的错：照样走计划任务", ok and took == [True])
-    require("别的错：仍是 WARNING", any(r.levelno == logging.WARNING for r in loud))
-
-
-def _part_preupdate_unknown_not_fine():
-    """Pre-update: "could not tell" must reach the problem list, never read as fine."""
-    import os
-
-    TMP = tmpdir()
-    os.environ.update(ARK_STATE_DIR=str(TMP), ARK_HISTORY_DIR=str(TMP))
-
-    from ark_relay.features import preupdate as C
-
-    # ── 1. pywin32 import failure must not bypass require_console ──────────────
-    # Force the ImportError even if this ever runs on Windows with pywin32 present.
-    NO_PYWIN32 = ("win32con", "win32process", "win32profile", "win32ts")
-    saved_mods = {m: sys.modules.get(m) for m in NO_PYWIN32}
-    for m in NO_PYWIN32:
-        sys.modules[m] = None   # `import m` now raises ImportError
-
-    calls = []
-    exe = TMP / "ok-ww.exe"
-    exe.write_bytes(b"")
-
-    def task(ok):
-        return lambda exe, cwd, args=(): calls.append("task") or ok
-
-    try:
-        with patched(C, _spawn_detached=lambda exe, cwd, args=(): calls.append("detached") or True):
-            print("[pywin32 missing, scheduled task also fails, require_console=True]")
-            C._spawn_via_task = task(False)
-            got = C._spawn_interactive(exe, TMP, require_console=True, minimized=True)
-            check("refuses instead of launching into session 0", got, False)
-            check("tried the scheduled task, never the plain launch", calls, ["task"])
-
-            print("\n[pywin32 missing, scheduled task works]")
-            calls.clear()
-            C._spawn_via_task = task(True)
-            check("launched through the scheduled task",
-                  (C._spawn_interactive(exe, TMP, require_console=True), calls), (True, ["task"]))
-
-            print("\n[pywin32 missing, require_console=False (MaaEnd) keeps its fallback]")
-            calls.clear()
-            C._spawn_via_task = task(False)
-            check("task first, then plain launch", (C._spawn_interactive(exe, TMP), calls), (True, ["task", "detached"]))
-
-            print("\n[OK-WW pre-update with pywin32 missing: the 08-25 morning]")
-            calls.clear()
-            problems = []
-            with patched(C, _okww_state=lambda root: ("v3.6.4", "", "", ()), _okww_stamp=lambda root: 0.0,
-                         _okww_quiesce=lambda *a, **k: None, _okww_autostart=lambda root, value: True,
-                         # (new version, checked, error, stuck, latest list) - preupdate_okww._okww_await_update
-                         _okww_await_update=lambda *a, **k: ("", False, "", "", ()),
-                         _okww_report=lambda *a, **k: None, _close=lambda *a, **k: None):
-                note = C.run_okww(TMP, budget_s=1, problems=problems)
-            check("nothing reported as updated", note, "")
-            check("never launched into session 0", "detached" in calls, False)
-            check("problem list says the check did not happen", any("没有检查更新" in p for p in problems), True)
-    finally:
-        for m, v in saved_mods.items():
-            if v is None:
-                sys.modules.pop(m, None)
-            else:
-                sys.modules[m] = v
-
-    # ── 2. AUTO-MAS v5.10 answers that are not a verdict ───────────────────────
-    def run_mas(*, rel, dl="ok", spawn=True):
-        """run_automas (v5.10) with v5.10.0 running and MirrorChyan answering `rel` (raised when
-        an exception); returns (note, problems, steps taken, restart waits)."""
-        steps, waits = [], []
-
-        def query(version, settings, purpose="check"):
-            if isinstance(rel, Exception):
-                raise rel
-            return rel
-
-        problems = []
-        with _v510_stubs(C, _wait_for_version=lambda want, deadline, *_a: waits.append("version") or "v5.10.0",
-                         _mas_query_mirrorchyan=query,
-                         _mas_precheck_v510=lambda latest, settings, stopping: steps.append("precheck") or ("ok", ""),
-                         _mas_download_file=lambda url, dest, **kw: steps.append("download") or dl,
-                         _mas_extract_setup_v510=lambda zip_path: steps.append("extract") or Path("AUTO-MAS-Setup.exe"),
-                         _mas_close_backend=lambda stopping: steps.append("close"),
-                         _mas_spawn_installer_v510=lambda installer, root: steps.append("spawn") or spawn):
-            note = C.run_automas(TMP, budget_s=1, problems=problems, stopping=lambda: False)
-        return note, problems, steps, waits
-
-    print("\n[MirrorChyan answer without version_name]")
-    note, problems, steps, _ = run_mas(rel={"version_name": ""})
-    check("a problem saying the check did not happen, not 无需更新, nothing downloaded",
-          (note, len(problems), bool(problems) and "没有检查更新" in problems[0], steps), ("", 1, True, []))
-
-    print("\n[AUTO-MAS genuinely current]")
-    check("no problem, no note, nothing downloaded", run_mas(rel={"version_name": "v5.10.0"})[:3], ("", [], []))
-
-    print("\n[the update package does not download]")
-    note, problems, steps, waits = run_mas(rel={"version_name": "v5.10.1"}, dl="error")
-    check("recorded as 下载失败, no installer started, no restart waited for",
-          (note, len(problems), bool(problems) and "下载失败" in problems[0], "spawn" in steps, waits),
-          ("", 1, True, False, []))
-    _, problems, _, _ = run_mas(rel={"version_name": "v5.10.1"}, dl="timeout")
-    check("out of time is 没下完, not a failure of AUTO-MAS", len(problems) == 1 and "没下完" in problems[0], True)
-
-    print("\n[the installer does not start]")
-    note, problems, steps, waits = run_mas(rel={"version_name": "v5.10.1"}, spawn=False)
-    check("install failure is in the problem list", len(problems) == 1 and "安装程序没能启动" in problems[0], True)
-    check("nothing reported as updated", note, "")
-    check("did not wait for a restart that was never started", waits, [])
-
-
-def _part_okww_shape():
-    """OK-WW 上游契约探针（C1）：注释/文案改动 0 误报，识字区微调自动适配且仅报一次，破坏签名或缺失支撑方法每次开机均纯中文告警。"""
-    import re
-
-    HERE = Path(__file__).resolve().parent
-
-    from ark_relay.core import texts
-    from ark_relay.features import okww_overlay as ov
-
-    INST = fx_dir(HERE, "gamesim") / "upstream" / "okww-v3.7.14-beta.2" / "src" / "task"
-    DAILY = (fx_dir(HERE, "gamesim") / "upstream" / "okww-v3.8.18" / "src" / "task"
-             / "DailyTask.py.txt").read_text(encoding="utf-8")
-    NEST = (INST / "NightmareNestTask.py.txt").read_text(encoding="utf-8")
-
-    def okww(daily_text=None, nest_text=None):
-        root = tmpdir()
-        d = root.joinpath(*ov._SRC)
-        d.mkdir(parents=True)
-        for f in INST.glob("*.py.txt"):
-            (d / f.name[:-4]).write_text(f.read_text(encoding="utf-8"), encoding="utf-8")
-        if daily_text is not None:
-            (d / "DailyTask.py").write_text(daily_text, encoding="utf-8")
-        if nest_text is not None:
-            (d / "NightmareNestTask.py").write_text(nest_text, encoding="utf-8")
-        return root
-
-    print("[6 处静态结构契约全量存在且对上游夹具逐项通过]")
-    specs = ov.contracts()
-    check("覆盖层注册了 6 处契约", sorted(specs), sorted([
-        "BaseWWTask.get_stamina",
-        "DailyTask.claim_battle_pass",
-        "DailyTask.claim_daily",
-        "DailyTask.get_total_daily_points",
-        "FarmEchoTask.click_team_challenge",
-        "NightmareNestTask.find_nest",
-    ]))
-    base_root = okww(DAILY)
-    classes = ov._classes(base_root.joinpath(*ov._SRC))
-    for label, spec in specs.items():
-        check(f"{label} 单条契约校验通过", ov._check_one_contract(classes, label, spec), None)
-    check("上游夹具整体 drift 为空", ov.drift(base_root), [])
-    check("上游夹具 drift_line 为空", ov.drift_line(base_root, tmpdir()), "")
-
-    print("\n[只改了注释/日志文字（v3.7.13 那样）：结构契约完全满足 —— 0 漂移、0 告警]")
-    WORDS = re.sub(r"self\.tr\(('[^']*')\)", r"\1", DAILY)
-    WORDS = WORDS.replace("    def claim_daily(self):\n", "    def claim_daily(self):\n        # a comment upstream added\n", 1)
-    WORDS = WORDS.replace("self.log_info('claim daily reward via  coordinate')",
-                          "self.log_info(f'claim daily reward via coordinate {1}')")
-    check("真的改了 claim_daily 和 claim_battle_pass 的文字", WORDS != DAILY, True)
-    check("只改文字/注释不触发契约漂移", ov.drift(okww(WORDS)), [])
-    check("只改文字/注释不产生开机提示", ov.drift_line(okww(WORDS), tmpdir()), "")
-
-    print("\n[梦魇巢穴识字区上沿调整（0.25 -> 0.28）：可自动适配，只说一次、纯中文、标题 🩹]")
-    NEST_SHIFT = NEST.replace("0.35, 0.25, 1, 0.96", "0.35, 0.28, 1, 0.96")
-    check("确实改了梦魇巢穴识字区上沿", NEST_SHIFT != NEST, True)
-    shift_root = okww(DAILY, NEST_SHIFT)
-    found_shift = ov.drift(shift_root)
-    check("识别出单条可适配漂移",
-          [(d["what"], d["adapt"], d["got"]) for d in found_shift],
-          [("NightmareNestTask.find_nest", True, "top=0.28")])
-    state_shift = tmpdir()
-    line_shift = ov.drift_line(shift_root, state_shift)
-    check("适配提示纯中文过门禁", texts.plain(line_shift), [])
-    check("适配提示说明会按新版适配、不带「对不上」",
-          ("按新版适配" in line_shift, "对不上" in line_shift), (True, False))
-    check("适配提示标题是 🩹（不是 ⚠️）", texts.patches(1, [line_shift]).startswith("🩹"), True)
-    check("第二次开机不再重复说同一适配", ov.drift_line(shift_root, state_shift), "")
-
-    print("\n[破坏契约（参数变了 / 删了必调支撑方法）：不适配、纯中文、每次开机都说]")
-    for label, changed in (
-        ("参数多出必填项", DAILY.replace("def claim_daily(self):", "def claim_daily(self, extra):", 1)),
-        ("缺少支撑方法", DAILY.replace("def claim_daily(self):", "def claim_daily_renamed(self):", 1)),
+    REQ = "# a\nok-script[ocr,qt]==3.0.3\nopencv-python==4.12.0.88\npywin32==311\nonnxocr-ppocrv5>=0.0.20\n"
+    FLG = ["-i", "https://pypi.tuna.tsinghua.edu.cn/simple", "--disable-pip-version-check", "--no-input"]
+    REAL_REQ = (fx_dir(HERE, "gamesim") / "upstream" / "okww-v3.7.14-beta.2" / "requirements.txt.txt").read_text(encoding="utf-8")
+    pins = m._okww_pins(mk_deps(REAL_REQ).joinpath(*m._OKWW_WORKING))
+    for lbl, sub, w_out, w_pips, w_pr, w_lv in (
+        ("all ok", _Sub(""), "", [], None, []),
+        ("packaging", _Sub("MODULE packaging\n", ""), "OK-WW 缺的 Python 包已补装：packaging", [FLG + ["packaging"]], None, ["WARNING"]),
+        ("req dists", _Sub("DIST opencv-python\nDIST pywin32\nDIST onnxocr-ppocrv5\nMODULE cv2\n", ""), "opencv-python",
+         [FLG + ["opencv-python==4.12.0.88", "pywin32==311", "onnxocr-ppocrv5>=0.0.20"]], None, ["WARNING"]),
+        ("unmapped yaml", _Sub("MODULE yaml\n"), "", [], "依赖清单里没有", []),
+        ("pip fail", _Sub("MODULE packaging\n", "MODULE packaging\n", rc=1), "", [FLG + ["packaging"]], "自动补装没成", []),
+        ("timeout", _Sub(err=subprocess.TimeoutExpired("python", m.PWSH_GUARD_S)), "", [], "没能核对", []),
     ):
-        check(f"{label}：确实改了正文", changed != DAILY, True)
-        bad_root = okww(changed)
-        d = [x for x in ov.drift(bad_root) if not x["adapt"]]
-        check(f"{label}：判为不可适配漂移", bool(d), True)
-        check(f"{label}：每条漂移原因纯中文", [texts.plain(x["why"]) for x in d], [[] for _ in d])
-        state_bad = tmpdir()
-        first = ov.drift_line(bad_root, state_bad)
-        check(f"{label}：drift_line 纯中文过门禁", texts.plain(first), [])
-        check(f"{label}：说契约对不上且等适配", "对不上" in first and "等我们适配" in first, True)
-        check(f"{label}：第二次开机照样说", ov.drift_line(bad_root, state_bad), first)
+        rows.rows.clear()
+        pr_d: list[str] = []
+        od = m.ensure_okww_deps(mk_deps(REQ), pr_d, run=sub)
+        check(f"deps {lbl}", (w_out in od if w_out else od == "", sub.pips(),
+                              any(w_pr in x for x in pr_d) if w_pr else pr_d == [],
+                              [lv for lv, _ in rows.rows if lv != "INFO"]), (True, w_pips, True, w_lv))
+
+    w = _write_files(tmpdir(), {
+        "requirements.txt": "ark-fake-dist>=1\nno-such-dist-for-ark-test==1.0\n",
+        "ark_fake_dist-1.0.dist-info/METADATA": "Metadata-Version: 2.1\nName: ark-fake-dist\nVersion: 1.0\n",
+        "config.py": "", "ok/__init__.py": "", "ok/core/__init__.py": "",
+        "ok/core/plugins.py": "import no_such_module_for_ark_test\n",
+    })
+    l1 = set(subprocess.run([sys.executable, "-c", m._DEPS_PROBE], cwd=str(w),
+                            capture_output=True, timeout=60).stdout.decode("utf-8", "replace").splitlines()) - {""}
+    (w / "ok" / "core" / "plugins.py").unlink()
+    l2 = subprocess.run([sys.executable, "-c", m._DEPS_PROBE], cwd=str(w),
+                        capture_output=True, timeout=60).stdout.decode("utf-8", "replace").splitlines()
+    with patched(m, okww_close_max_seconds=lambda: 0.0):
+        wc0 = m.worst_case_seconds()
+        with patched(m, PWSH_GUARD_S=m.PWSH_GUARD_S + 10):
+            wc_d = m.worst_case_seconds() - wc0
+    check("_okww_pins, live _DEPS_PROBE & worst_case_seconds", (
+        pins.get("onnxocr-ppocrv5"), pins.get("ok-script"), [k for k in pins if any(c in k for c in "=<>!~[ ;")],
+        m._okww_pins(mk_deps('pywin32==311 ; sys_platform == "win32"\n').joinpath(*m._OKWW_WORKING)),
+        m.ensure_okww_deps(tmpdir(), [], run=_Sub()),
+        "DIST no-such-dist-for-ark-test" in l1 and not any(x.startswith("DIST ark-fake-dist") for x in l1),
+        "MODULE no_such_module_for_ark_test" in l1 and not ({"MODULE config", "MODULE ok"} & l1),
+        any(x.startswith("MODULE ok") for x in l2), wc_d,
+    ), ("onnxocr-ppocrv5>=0.0.20", "ok-script[ocr,qt]==2.0.22", [], {"pywin32": "pywin32==311"}, "", True, True, False, 80.0))
+
+    inst = fx_dir(HERE, "gamesim") / "upstream" / "okww-v3.7.14-beta.2" / "src" / "task"
+    daily = (fx_dir(HERE, "gamesim") / "upstream" / "okww-v3.8.18" / "src" / "task" / "DailyTask.py.txt").read_text(encoding="utf-8")
+    nest = (inst / "NightmareNestTask.py.txt").read_text(encoding="utf-8")
+    src_pfx = "/".join(ov._SRC)
+    base_files = {f"{src_pfx}/{f.name[:-4]}": f.read_text(encoding="utf-8") for f in inst.glob("*.py.txt")}
+    def okww_src(dt=None, nt=None):
+        extra = {}
+        if dt is not None:
+            extra[f"{src_pfx}/DailyTask.py"] = dt
+        if nt is not None:
+            extra[f"{src_pfx}/NightmareNestTask.py"] = nt
+        return _write_files(tmpdir(), {**base_files, **extra})
+    specs, b_ov = ov.contracts(), okww_src(daily)
+    cls_ov = ov._classes(b_ov.joinpath(*ov._SRC))
+    words = re.sub(r"self\.tr\(('[^']*')\)", r"\1", daily).replace("    def claim_daily(self):\n", "    def claim_daily(self):\n        # c\n", 1)
+    sh_r, sh_s = okww_src(daily, nest.replace("0.35, 0.25, 1, 0.96", "0.35, 0.28, 1, 0.96")), tmpdir()
+    ln_sh = ov.drift_line(sh_r, sh_s)
+    check("okww_overlay 6 contracts, wording & adaptable OCR shift", (
+        sorted(specs), all(ov._check_one_contract(cls_ov, k, v) is None for k, v in specs.items()),
+        ov.drift(b_ov), ov.drift_line(b_ov, tmpdir()), ov.drift(okww_src(words)), ov.drift_line(okww_src(words), tmpdir()),
+        [(x["what"], x["adapt"], x["got"]) for x in ov.drift(sh_r)], texts.plain(ln_sh),
+        "按新版适配" in ln_sh and "对不上" not in ln_sh and texts.patches(1, [ln_sh]).startswith("🩹"),
+        ov.drift_line(sh_r, sh_s),
+    ), (sorted(["BaseWWTask.get_stamina", "DailyTask.claim_battle_pass", "DailyTask.claim_daily",
+                "DailyTask.get_total_daily_points", "FarmEchoTask.click_team_challenge", "NightmareNestTask.find_nest"]),
+        True, [], "", [], "", [("NightmareNestTask.find_nest", True, "top=0.28")], [], True, ""))
+    for lbl, chg in (("extra arg", daily.replace("def claim_daily(self):", "def claim_daily(self, extra):", 1)),
+                     ("renamed", daily.replace("def claim_daily(self):", "def claim_daily_renamed(self):", 1))):
+        br, bs = okww_src(chg), tmpdir()
+        dr, first = [x for x in ov.drift(br) if not x["adapt"]], ov.drift_line(br, bs)
+        check(f"overlay break {lbl}", (bool(dr), [texts.plain(x["why"]) for x in dr], texts.plain(first),
+                                       "对不上" in first and "等我们适配" in first, ov.drift_line(br, bs) == first),
+              (True, [[] for _ in dr], [], True, True))
 
 
-def _part_gameupdate_main():  # noqa: C901
-    """大版本更新自动化：决策逻辑用假桌面/假命令跑一遍，不碰网络不碰机器。"""
-    import json
-    import types
-    from datetime import datetime as _dt, timedelta as _td
+# ------------------------------------------------------------ 4. gameupdate: Endfield, C2 precheck, boot & maintenance
 
-    from ark_relay.features import gameupdate as gu
-    from ark_relay.features import gameupdate_games as gug
+def _part_gameupdate_endfield_and_boot():
+    """Endfield launcher + C2 precheck/UIA, evidence cleanup, reruns, maintenance, stop, spmed & retry budget."""
+    import boot_stages
+    from ark_relay.core import plan as _plan, texts
     from ark_relay.core.desktop import Line, Screen
+    from ark_relay.features import errwatch, evidence, gameupdate as gu, gameupdate_games as gug, maintenance as _mt
 
-    class FakeDesk:
-        """按顺序回放屏幕；记录点了什么。"""
-        def __init__(self, screens):
-            self.screens = list(screens); self.clicks = []
-        def _scr(self):
-            texts = self.screens.pop(0) if len(self.screens) > 1 else self.screens[0]
-            return Screen([Line(t, 100, 100 + 30 * i, 80, 20) for i, t in enumerate(texts)], Path("x.png"))
-        def read(self, focus=None, settle_ms=0):
-            return self._scr()
-        def click_text(self, text, focus=None):
-            self.clicks.append(text); return True
-        def click(self, x, y, focus=None):
-            self.clicks.append((x, y)); return True
-
-    spawned = []
-    gug._spawn = lambda exe, cwd=None: spawned.append(exe.name) or True
-    gug.kill = lambda *names: None
-    gu.kill = lambda *names: None
+    FakeDesk = _make_fake_desk(Line, Screen)
+    spawned: list[str] = []
+    gug._spawn = lambda e, cwd=None: spawned.append(Path(e).name) or True
+    gug.kill = gu.kill = lambda *n: None
     nosleep = lambda s: None  # noqa: E731
+    T = lambda d, hh, mm=0, ss=0: datetime(2026, 9, d, hh, mm, ss, tzinfo=gu.SERVER_TZ)  # noqa: E731
+    ticking = lambda s, m: (lambda t=[s]: (t.append(t[-1] + timedelta(minutes=m)), t[-1])[1])  # noqa: E731
 
-    def T(day, hh, mm=0, ss=0):
-        return _dt(2026, 9, day, hh, mm, ss, tzinfo=gu.SERVER_TZ)
+    # 1. Endfield launcher + C2 version precheck / UIA / OCR fallback + evidence cleanup
+    d0 = FakeDesk([["登录", "开始游戏"]])
+    d1 = FakeDesk([["登录", "更新游戏"], ["正在下载"], ["安装中"], ["开始游戏"],
+                   ["资源初始化更新完成，请重启游戏", "确认"], ["正在编译着色器"], ["点击任意位置继续"]])
+    p1, p2 = [], []
+    check("Endfield launcher ready / full update / unreadable", (
+        gu.update_endfield(d0, Path("Endfield.exe"), Path("Launcher.exe"), sleep=nosleep), d0.clicks,
+        gu.update_endfield(d1, Path("Endfield.exe"), Path("Launcher.exe"), poll_s=0, problems=p1, sleep=nosleep),
+        d1.clicks, "Endfield.exe" in spawned, p1,
+        gu.update_endfield(FakeDesk([["登录", "公告"]]), Path("Endfield.exe"), Path("Launcher.exe"), problems=p2, sleep=nosleep),
+        any("没读到按钮" in x for x in p2),
+    ), ("", [], "终末地 客户端已通过启动器更新", ["更新游戏", "开始游戏", "确认", "开始游戏"], False, [], "", True))
 
-    def ticking(start, minutes):
-        """A clock that reads `minutes` later each time it is asked."""
-        ticks = [start]
+    ef_dir = _write_files(tmpdir("c2-ef-"), {
+        "games/Endfield Game/Endfield.exe": b"", "Launcher.exe": b"",
+        "games/Endfield Game/config.ini": "[General]\ngame_version=1.7.2\n",
+    })
+    gexe, lexe = ef_dir / "games" / "Endfield Game" / "Endfield.exe", ef_dir / "Launcher.exe"
+    k_c2, s_c2 = [], []
+    with patched(gug, kill=lambda *n: k_c2.extend(n) or True, _spawn=lambda e, cwd=None: s_c2.append(e) or True):
+        pr_s, pr_u = [], []
+        o_same = gug.update_endfield(FakeDesk([], forbid=True), gexe, lexe, problems=pr_s, sleep=nosleep, fetch_latest=lambda: "1.7.2")
+        ks_same, ss_same = list(k_c2), list(s_c2)
+        d_uia = FakeDesk([
+            Screen([Line("更新游戏", 800, 600, 120, 40)]),
+            Screen([Line("系统提示", 929, 416, 80, 24), Line("所需空间：5 GB", 749, 475, 160, 24)]),
+            Screen([Line("开始游戏", 800, 600, 120, 40)]),
+            Screen([Line("点击任意位置继续", 500, 800, 200, 30)]),
+        ], uia_ok=True)
+        o_upd = gug.update_endfield(d_uia, gexe, lexe, problems=pr_u, sleep=nosleep, fetch_latest=lambda: "1.8.0")
+    fb = FakeDesk([], uia_ok=False, ocr_fail=("确认",))
+    how = gug._confirm_space(fb, Screen([Line("系统提示", 929, 416, 80, 24), Line("所需空间：2 GB", 749, 475, 160, 24)]))
+    sd_ev = _write_files(tmpdir("c2-ev-"), {"evidence/2020-01-01/stale.txt": "old"})
+    os.utime(sd_ev / "evidence" / "2020-01-01", (time.time() - 40 * 86400,) * 2)
+    ev_c, ev_lg = [0], _WarnLog()
+    with patched(evidence, check_sources=lambda: ev_c.__setitem__(0, ev_c[0] + 1) or ([], [])):
+        boot_stages._stage_evidence_sources(types.SimpleNamespace(state_dir=sd_ev), None, ev_lg)
+    check("C2 precheck, UIA->OCR->anchor fallback, fail-open & evidence cleanup", (
+        gug.read_endfield_local_version(gexe, lexe),
+        gug.fetch_endfield_latest_version(get=lambda _u: '{"version":"1.7.2","client_version":"1.7.2"}'),
+        (o_same, ks_same, ss_same, pr_s), (o_upd, len(s_c2), pr_u, d_uia.uia_clicks, d_uia.ocr_clicks),
+        (how, fb.uia_clicks, fb.ocr_clicks),
+        gug.endfield_needs_update(gexe, lexe, fetch_latest=lambda: (_ for _ in ()).throw(OSError("timeout"))),
+        (ev_c[0], (sd_ev / "evidence" / "2020-01-01").exists(), any("清掉 1 个超过 30 天的本地证据目录" in ln for ln in ev_lg.infos)),
+    ), ("1.7.2", "1.7.2", ("", [], [], []),
+        ("终末地 客户端已通过启动器更新", 1, [], [("Games", "更新游戏"), ("Games", "确认"), ("Games", "开始游戏")], []),
+        ("按「系统提示」的位置", [("Games", "确认")], [("Games", "确认"), ("Games", "pt:1069,606")]),
+        (None, "1.7.2", ""), (0, False, True)))
 
-        def clk():
-            ticks.append(ticks[-1] + _td(minutes=minutes))
-            return ticks[-1]
-        return clk
+    # 2. Pending CRUD, boot_check, run_deferred policy (Endfield, gameupdate_off, WuWa)
+    st, cfg, _ = _endfield_cfg()
+    now, dispatched = datetime(2026, 9, 2, 8, 46), []
+    log_d = lambda s: dispatched.append(s) or (True, "ok")  # noqa: E731
 
-    def ledger(st, day, *rows):
-        (st / f"ledger-2026-09-{day:02d}.jsonl").write_text(
-            "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
-
-    def clear_all(st):
-        for g in list(gu.pending(st)):
-            gu.clear_pending(st, g)
-        gu._store(st).set("updates", "queue_skips", [])
-
-    dispatched = []
-    log_dispatch = lambda s: dispatched.append(s) or (True, "ok")  # noqa: E731
-
-    print("[终末地：已是「开始游戏」就什么都不做]")
-    d = FakeDesk([["登录", "开始游戏"]])
-    out = gu.update_endfield(d, Path("Endfield.exe"), Path("Launcher.exe"), sleep=nosleep)
-    check("不更新", out, ""); check("没点任何东西", d.clicks, [])
-
-    print("[终末地：更新→装完→拉游戏→重启→标题画面]")
-    d = FakeDesk([["登录", "更新游戏"], ["正在下载"], ["安装中"], ["开始游戏"],
-                  ["资源初始化更新完成，请重启游戏", "确认"], ["正在编译着色器"], ["点击任意位置继续"]])
-    probs = []
-    out = gu.update_endfield(d, Path("Endfield.exe"), Path("Launcher.exe"), poll_s=0, problems=probs, sleep=nosleep)
-    check("报了更新", out, "终末地 客户端已通过启动器更新")
-    check("点击顺序", d.clicks, ["更新游戏", "开始游戏", "确认", "开始游戏"])
-    check("重启经启动器，没直接拉 Endfield.exe", "Endfield.exe" in spawned, False)
-    check("没有问题", probs, [])
-
-    print("[终末地：读不到按钮要报问题]")
-    d = FakeDesk([["登录", "公告"]]); probs = []
-    out = gu.update_endfield(d, Path("Endfield.exe"), Path("Launcher.exe"), problems=probs, sleep=nosleep)
-    check("空", out, ""); check("问题里说没读到", any("没读到按钮" in x for x in probs), True)
-
-    ST = tmpdir()
-
-    print("[登记：哪个游戏要更新]")
-    check("空", gu.pending(ST), {})
-    check("登记", gu.mark_pending(ST, "终末地", "公告说今天版本更新"), True)
-    check("重复登记不算", gu.mark_pending(ST, "终末地", "又来"), False)
-    check("读回", gu.pending(ST), {"终末地": "公告说今天版本更新"})
-    gu.clear_pending(ST, "终末地"); check("清掉", gu.pending(ST), {})
-
-    print("[开机只做便宜判断：不开启动器，只登记]")
-    cfg = types.SimpleNamespace(state_dir=ST, maa_dir=None, maaend_dir=None, okww_dir=None)
-    now = _dt(2026, 9, 2, 8, 46)
-    notes, probs = gu.boot_check(cfg, budget_s=600, now=now, maint_sources={}, hint=lambda n: "官方公告：今天 09:00 版本更新")
-    check("公告有版本更新 → 登记终末地", gu.pending(ST), {"终末地": "官方公告：今天 09:00 版本更新"})
-    check("开机不发更新通知", notes, [])
-    gu.clear_pending(ST, "终末地")
-    notes, probs = gu.boot_check(cfg, budget_s=600, now=now, maint_sources={}, hint=lambda n: "")
-    check("公告没说 → 不登记", gu.pending(ST), {})
-
-    print("[队列跑完后：更新 + 只在当天没跑成时重跑]")
-    cfg.maaend_dir = ST / "maaend"; (cfg.maaend_dir / "config").mkdir(parents=True, exist_ok=True)
-    game = ST / "hg" / "games" / "Endfield Game" / "Endfield.exe"; game.parent.mkdir(parents=True, exist_ok=True); game.write_bytes(b"")
-    (ST / "hg" / "Launcher.exe").write_bytes(b"")
-    (cfg.maaend_dir / "config" / "mxu-MaaEnd.json").write_text(
-        json.dumps({"savedDevice": {"connectedProgramPath": str(game)}}), encoding="utf-8")
-
-    def deferred(rows, game_name, why, screens=(("开始游戏",),), dispatch=log_dispatch, **kw):
-        """Today's (09-02) ledger is `rows`, `game_name` pending for `why`: run the deferred update."""
-        ledger(ST, 2, *rows)
-        gu.mark_pending(ST, game_name, why)
+    def deferred(rows, gname, why, screens=(("开始游戏",),)):
+        _ledger(st, 2, *rows)
+        gu.mark_pending(st, gname, why)
         dispatched.clear()
-        return gu.run_deferred(cfg, now=now, desk=kw.pop("desk", None) or FakeDesk([list(s) for s in screens]),
-                               dispatch=dispatch, sleep=nosleep)
+        return gu.run_deferred(cfg, now=now, desk=FakeDesk([list(s) for s in screens]), dispatch=log_d, sleep=nosleep)
 
-    notes, probs, reran = deferred([{"script": "MaaEnd", "ok": False, "raw": {"maaend_unreachable": True}}],
-                                   "终末地", "今天 MaaEnd 进不了游戏",
-                                   desk=FakeDesk([["登录", "更新游戏"], ["正在下载"], ["开始游戏"], ["请重启游戏", "确认"],
-                                                  ["点击任意位置继续"]]))
-    check("更新通知带依据", notes, ["终末地 客户端已通过启动器更新（依据：今天 MaaEnd 进不了游戏）"])
-    check("当天因客户端过时没跑成 → 重跑 MaaEnd", reran, ["MaaEnd"])
-    check("登记已清", gu.pending(ST), {})
-    # 当天已经成功过：启动器说已是最新，不重跑
-    notes, probs, reran = deferred([{"script": "MaaEnd", "ok": True, "raw": {}}], "终末地", "公告说今天版本更新")
-    check("已是最新 → 不发更新通知", notes, [])
-    check("当天成功过 → 不重跑", reran, [])
-    check("登记也清了", gu.pending(ST), {})
+    check("pending CRUD + boot_check hint", (
+        gu.pending(st), gu.mark_pending(st, "终末地", "公告"), gu.mark_pending(st, "终末地", "又来"), gu.pending(st),
+        (gu.clear_pending(st, "终末地"), gu.pending(st))[1],
+        gu.boot_check(cfg, budget_s=600, now=now, maint_sources={}, hint=lambda n: "官方公告：今天 09:00 版本更新")[0],
+        gu.pending(st),
+        (gu.clear_pending(st, "终末地"), gu.boot_check(cfg, budget_s=600, now=now, maint_sources={}, hint=lambda n: ""), gu.pending(st))[2],
+    ), ({}, True, False, {"终末地": "公告"}, {}, [], {"终末地": "官方公告：今天 09:00 版本更新"}, {}))
 
-    print("[普通任务失败不重跑（09-02 晚上把用户挤下线的教训）]")
-    notes, probs, reran = deferred([{"script": "MaaEnd", "ok": False, "failed_tasks": ["赠送干员礼物"], "raw": {}}],
-                                   "终末地", "公告说今天版本更新")
-    check("普通失败 → 不重跑", reran, [])
-    check("登记清掉", gu.pending(ST), {})
-    notes, probs = gu.boot_check(cfg, budget_s=600, now=now, maint_sources={}, hint=lambda n: "官方公告：今天 09:00 版本更新")
-    check("普通失败的日子开机仍会登记（由 needs_rerun 拦）", gu.pending(ST), {"终末地": "官方公告：今天 09:00 版本更新"})
-    gu.clear_pending(ST, "终末地")
-    (ST / "gameupdate-off.flag").write_text("", encoding="utf-8")
-    gu.mark_pending(ST, "终末地", "x")
-    check("总开关关着 → 什么都不做", gu.run_deferred(cfg, now=now, desk=FakeDesk([["开始游戏"]]), dispatch=lambda s: (True, "ok"), sleep=nosleep), ([], [], []))
-    (ST / "gameupdate-off.flag").unlink(); gu.clear_pending(ST, "终末地")
-
-    print("[鸣潮：客户端交给 AUTO-MAS 更新（10b），中继不开启动器，只在等不到窗口时重跑]")
+    n_ef, _, r_ef = deferred([{"script": "MaaEnd", "ok": False, "raw": {"maaend_unreachable": True}}], "终末地", "进不了游戏",
+                             [["登录", "更新游戏"], ["正在下载"], ["开始游戏"], ["请重启游戏", "确认"], ["点击任意位置继续"]])
+    r_ok = deferred([{"script": "MaaEnd", "ok": True, "raw": {}}], "终末地", "公告")
+    r_ord = deferred([{"script": "MaaEnd", "ok": False, "failed_tasks": ["赠礼"], "raw": {}}], "终末地", "公告")[2]
+    gu._store(st).set("updates", "gameupdate_off", True)
+    gu.mark_pending(st, "终末地", "x")
+    off_res = gu.run_deferred(cfg, now=now, desk=FakeDesk([], forbid=True), dispatch=log_d, sleep=nosleep)
+    gu._store(st).set("updates", "gameupdate_off", False)
+    gu.clear_pending(st, "终末地")
     spawned.clear()
-    d = FakeDesk([["公告", "立即更新"]])
-    notes, probs, reran = deferred([{"script": "OK-WW", "ok": False, "raw": {"okww_unreachable": True}}],
-                                   "鸣潮", "官方公告：今天更新维护", desk=d)
-    check("没开启动器", spawned, [])
-    check("没点任何东西", d.clicks, [])
-    check("没有更新通知、没有问题", (notes, probs), ([], []))
-    check("等不到窗口那种失败 → 重跑 OK-WW（AUTO-MAS 在这趟里更新）", reran, ["OK-WW"])
-    check("登记已清", gu.pending(ST), {})
-    notes, probs, reran = deferred([{"script": "OK-WW", "ok": False, "raw": {}}], "鸣潮", "x", dispatch=lambda s: (True, "ok"))
-    check("普通失败 → 不重跑 OK-WW", reran, [])
-    check("鸣潮的旧更新流程已删", any(hasattr(m, n) for m in (gu, gug)
-                                       for n in ("update_wuwa", "wuwa_launcher", "wuwa_update_day")), False)
+    d_ww = FakeDesk([["公告", "立即更新"]])
+    _ledger(st, 2, {"script": "OK-WW", "ok": False, "raw": {"okww_unreachable": True}})
+    gu.mark_pending(st, "鸣潮", "维护")
+    n_ww, p_ww, r_ww = gu.run_deferred(cfg, now=now, desk=d_ww, dispatch=log_d, sleep=nosleep)
+    ww_sp, ww_cl, ww_pend = list(spawned), list(d_ww.clicks), gu.pending(st)
+    ww_ord = deferred([{"script": "OK-WW", "ok": False, "raw": {}}], "鸣潮", "x")[2]
+    check("deferred Endfield / off-switch / WuWa handover", (
+        n_ef, r_ef, r_ok, r_ord, off_res, (ww_sp, ww_cl, n_ww, p_ww, r_ww, ww_pend, ww_ord),
+        any(hasattr(mod, n) for mod in (gu, gug) for n in ("update_wuwa", "wuwa_launcher", "wuwa_update_day")),
+    ), (["终末地 客户端已通过启动器更新（依据：进不了游戏）"], ["MaaEnd"], ([], [], []), [], ([], [], []),
+        ([], [], [], [], ["OK-WW"], {}, []), False))
 
-    print("[维护日：窗口落盘、撞上算维护、队列后等开服再补跑]")
-    gu.save_windows(ST, {"明日方舟": (T(4, 6), T(4, 12), "官方公告：09-04 06:00–12:00 停机维护")})
-    check("09:00 的 MAA 撞上维护", bool(gu.in_maintenance(ST, "MAA", T(4, 9))), True)
-    check("开服 45 分钟内仍算（客户端还没更新）", bool(gu.in_maintenance(ST, "MAA", T(4, 12, 30))), True)
-    check("下午就不算", gu.in_maintenance(ST, "MAA", T(4, 15)), "")
-    check("别的游戏不受影响", gu.in_maintenance(ST, "MaaEnd", T(4, 9)), "")
-    # The row as the collector books it: the round rule (makeup.maa_round_work_done)
-    # reads run_id / started / finished, and a maintenance attempt clears only when its
-    # log shows no fight (fight_count 0).
-    ledger(ST, 4, {"script": "MAA", "run_id": "2026-09-04/maa/MAA-09-00-01", "started": "2026-09-04T09:00:01+08:00",
-                   "finished": "2026-09-04T09:03:10+08:00", "ok": False, "failed_tasks": ["MAA 在完成任务前中止"],
-                   "raw": {"maintenance": "官方公告", "fight_count": 0}})
-    check("撞上维护的失败 → 该补跑", gu.needs_rerun(ST, _dt(2026, 9, 4, 13, 0), "MAA"), True)
-    cfg.maa_dir = None
-    gu.mark_pending(ST, "明日方舟", "官方公告")
-    slept = []
-    notes, probs, reran = gu.run_deferred(cfg, now=T(4, 13), desk=FakeDesk([["开始游戏"]]), dispatch=lambda s: (True, "ok"),
-                                          sleep=slept.append, clock=ticking(T(4, 13), 10))
-    check("明日方舟不用准备客户端：开服后直接补跑 MAA", (reran, 600 in slept, probs), (["MAA"], False, []))
-    # 终末地：客户端准备好了、离开服还远 → 关游戏、一分钟一分钟等到开服、缓 2 分钟、再补跑
-    gu.save_windows(ST, {"终末地": (T(4, 6), T(4, 12), "官方公告")})
-    ledger(ST, 4, {"script": "MaaEnd", "ok": False, "raw": {"maintenance": "官方公告"}})
-    gu.mark_pending(ST, "终末地", "官方公告")
-    slept.clear(); dispatched.clear()
-    killed = []
-    gu.kill = lambda *names: killed.append(names)
-    notes, probs, reran = gu.run_deferred(cfg, now=T(4, 10, 30), desk=FakeDesk([["开始游戏"]]), dispatch=log_dispatch,
-                                          sleep=slept.append, clock=ticking(T(4, 10, 30), 1))
-    check("先准备好再等开服：一分钟一分钟等，开服后缓 2 分钟，然后补跑", (slept.count(60) >= 1, 120 in slept, reran), (True, True, ["MaaEnd"]))
-    check("离开服还远：只关终末地，不碰鸣潮（s18 F2）", killed, [("Endfield.exe",)])
-    gu.save_windows(ST, {})
-    gu.clear_pending(ST, "明日方舟")
+    # 3. Maintenance windows, daytime early-done & queue skips
+    gu.save_windows(st, {"明日方舟": (T(4, 6), T(4, 12), "官方公告：09-04 06:00–12:00")})
+    _ledger(st, 4, _row("MAA", False, {"maintenance": "官方公告", "fight_count": 0}, day=4, failed=["中止"]))
+    gu.mark_pending(st, "明日方舟", "官方公告")
+    sl_ak: list[float] = []
+    _, p_ak, r_ak = gu.run_deferred(cfg, now=T(4, 13), desk=FakeDesk([["开始游戏"]]), dispatch=log_d,
+                                    sleep=sl_ak.append, clock=ticking(T(4, 13), 10))
+    gu.save_windows(st, {"终末地": (T(4, 6), T(4, 12), "官方公告")})
+    _ledger(st, 4, {"script": "MaaEnd", "ok": False, "raw": {"maintenance": "官方公告"}})
+    gu.mark_pending(st, "终末地", "官方公告")
+    sl_ef, k_ef = [], []
+    with patched(gu, kill=lambda *n: k_ef.append(n)):
+        _, _, r_efm = gu.run_deferred(cfg, now=T(4, 10, 30), desk=FakeDesk([["开始游戏"]]), dispatch=log_d,
+                                      sleep=sl_ef.append, clock=ticking(T(4, 10, 30), 1))
+    st_d, cfg_d, _ = _endfield_cfg()
+    _ledger(st_d, 4, _row("MAA", True, day=4))
+    gu.save_windows(st_d, {"明日方舟": (T(4, 10), T(4, 16), "官方公告：09-04 10:00–16:00")})
+    gu.mark_pending(st_d, "明日方舟", "官方公告")
+    sl_d: list[float] = []
+    _, p_d, r_d = gu.run_deferred(cfg_d, now=T(4, 9, 45), desk=FakeDesk([["x"]]), dispatch=log_d,
+                                  sleep=sl_d.append, clock=ticking(T(4, 9, 45), 1))
+    st_sk, cfg_sk, _ = _endfield_cfg()
+    cfg_sk.automas_dir = st_sk
+    two_q = lambda d: [{"name": "早班", "times": ["09:00"], "items": ["s1"]}, {"name": "晚班", "times": ["21:30"], "items": ["s1"]}]  # noqa: E731
+    skipped, restored, k_sk = [], [], []
+    skipper = lambda rec=True: (lambda q, sc: skipped.append((q, sc)) or (_skip_rec(sc, q) if rec else None))  # noqa: E731
+    with patched(_plan, schedule=two_q), patched(gu, kill=lambda *n: k_sk.append(n)):
+        gu.boot_check(cfg_sk, budget_s=600, now=T(4, 8, 46),
+                      maint_sources={"明日方舟": lambda n: (T(4, 6), T(4, 12), "官方公告")}, hint=lambda n: "", skipper=skipper())
+        sk_m = (list(skipped), "明日方舟" in gu.pending(st_sk), [r["script"] for r in gu.skips(st_sk)],
+                gu.needs_rerun(st_sk, datetime(2026, 9, 4, 13, 0), "MAA"))
+        dispatched.clear()
+        _, p_sk, r_sk = gu.run_deferred(cfg_sk, now=T(4, 10, 30), desk=FakeDesk([["x"]]), dispatch=log_d,
+                                        sleep=nosleep, clock=ticking(T(4, 10, 30), 1))
+    done_sk = gu.restore_skips(st_sk, restorer=lambda rec: restored.append(rec["script"]) or True)
+    check("maintenance windows, early-done & queue skips", (
+        bool(gu.in_maintenance(st_d, "MAA", T(4, 10))), bool(gu.in_maintenance(st_d, "MAA", T(4, 16, 30))),
+        gu.in_maintenance(st_d, "MAA", T(4, 19)), gu.in_maintenance(st_d, "MaaEnd", T(4, 10)),
+        (r_ak, 600 in sl_ak, p_ak), (sl_ef.count(60) >= 1, 120 in sl_ef, r_efm, k_ef),
+        (sl_d, r_d, p_d, "明日方舟" in gu.pending(st_d), gu.relay_updates_client("终末地"), gu.relay_updates_client("明日方舟")),
+        sk_m, (r_sk, dispatched, p_sk, k_sk, done_sk, restored, gu.skips(st_sk)),
+    ), (True, True, "", "", (["MAA"], False, []), (True, True, ["MaaEnd"], [("Endfield.exe",)]),
+        ([], [], [], False, True, False), ([("早班", "MAA")], True, ["MAA"], True),
+        (["MAA"], ["MAA"], [], [], ["MAA→「早班」"], ["MAA"], [])))
 
-    print("[白天维护 10:00–16:00，早班 09:00 在开服前就跑完了：不等到 16:02，早班照常关机（清单-1108 A-03）]")
-    _ledger_0904 = (ST / "ledger-2026-09-04.jsonl").read_text(encoding="utf-8")
-    ledger(ST, 4, {"script": "MAA", "run_id": "2026-09-04/maa/MAA-09-00-01", "started": "2026-09-04T09:00:01+08:00",
-                   "finished": "2026-09-04T09:40:10+08:00", "ok": True, "raw": {}})
-    gu.save_windows(ST, {"明日方舟": (T(4, 10), T(4, 16), "官方公告：09-04 10:00–16:00")})
-    gu.mark_pending(ST, "明日方舟", "官方公告")
-    slept.clear(); dispatched.clear()
-    notes, probs, reran = gu.run_deferred(cfg, now=T(4, 9, 45), desk=FakeDesk([["x"]]), dispatch=log_dispatch,
-                                          sleep=slept.append, clock=ticking(T(4, 9, 45), 1))
-    check("早班已跑完、不用补跑 → 一分钟都不等", (slept, dispatched, reran, probs), ([], [], [], []))
-    check("……登记清掉，线程马上结束，早班的关机不被扣住", "明日方舟" in gu.pending(ST), False)
-    check("终末地照旧由中继更新客户端（这条不放过它）", (gu.relay_updates_client("终末地"), gu.relay_updates_client("明日方舟")), (True, False))
-    gu.save_windows(ST, {})
-    (ST / "ledger-2026-09-04.jsonl").write_text(_ledger_0904, encoding="utf-8")
-
-    print("[维护日：队列时刻落在窗口里 → 摘掉；补跑完加回]")
-    gu.save_windows(ST, {})
-    (ST / "queue-skips.json").unlink(missing_ok=True)
-    import ark_relay.core.plan as _plan
-    _plan_backup = _plan.schedule
-    two_queues = _plan.schedule = lambda d: [{"name": "早班", "times": ["09:00"], "items": ["s1"]}, {"name": "晚班", "times": ["21:30"], "items": ["s1"]}]
-    cfg.automas_dir = ST
-
-    def skipper(skipped, rec=True):
-        return lambda q, sc: skipped.append((q, sc)) or ({"queue": q, "queueId": "Q", "script": sc, "scriptId": "S", "position": 0,
-                                                         "queueItemId": "I", "days": ["Friday"]} if rec else None)
-    skipped, restored = [], []
-    W_AK = (T(4, 6), T(4, 12), "官方公告：09-04 06:00–12:00")
-    notes, probs = gu.boot_check(cfg, budget_s=600, now=T(4, 8, 46), maint_sources={"明日方舟": lambda n: W_AK}, hint=lambda n: "",
-                                 skipper=skipper(skipped))
-    check("早班 09:00 在窗口里 → 从早班摘掉 MAA", skipped, [("早班", "MAA")])
-    check("晚班 21:30 不在窗口里 → 不摘", len(skipped), 1)
-    check("登记了明日方舟", "明日方舟" in gu.pending(ST), True)
-    check("摘掉的记在案", [r["script"] for r in gu.skips(ST)], ["MAA"])
-    check("被摘掉的即使没失败记录也要补跑", gu.needs_rerun(ST, _dt(2026, 9, 4, 13, 0), "MAA"), True)
-    dispatched.clear()
-    gu.save_windows(ST, {"明日方舟": W_AK})
-    notes, probs, reran = gu.run_deferred(cfg, now=T(4, 10, 30), desk=FakeDesk([["x"]]), dispatch=log_dispatch, sleep=nosleep,
-                                          clock=ticking(T(4, 10, 30), 1))
-    check("明日方舟：等到开服再补跑被摘掉的 MAA（客户端交给 AUTO-MAS）", (reran, dispatched, probs), (["MAA"], ["MAA"], []))
-    check("明日方舟等开服：什么游戏都不关（终末地、鸣潮可能是他自己开的，s18 F2）", killed, [("Endfield.exe",)])
-    gu.kill = lambda *names: None
-    gu.save_windows(ST, {})
-    gu.clear_pending(ST, "明日方舟")
-    done = gu.restore_skips(ST, restorer=lambda rec: restored.append(rec["script"]) or True)
-    check("加回", (done, restored, gu.skips(ST)), (["MAA→「早班」"], ["MAA"], []))
-    _plan.schedule = _plan_backup
-
-    print("[停一切停掉的那趟既不算成功也不算失败（2026-09-30 鸣潮 3.7 维护日漏接）]")
+    # 4. Manual stop (停一切), torn ledger, boot_check announcement errors & cached windows
     keep = _capture(gu.log, _LogGrab(logging.INFO), logging.INFO)
-
-    def msgs():
-        return [r.getMessage() for r in keep.records]
-
-    def warned(fragment):
-        return sum(1 for r in keep.records if r.levelno == logging.WARNING and fragment in r.getMessage())
-
-    L930 = [
-        {"script": "MAA", "run_id": "2026-09-30/maa/MAA-05-01-02", "started": "2026-09-30T05:01:02+08:00",
-         "finished": "2026-09-30T05:39:10+08:00", "ok": True, "raw": {}},
-        {"script": "OK-WW", "run_id": "2026-09-30/wuwa/OK-WW-09-19-00", "started": "2026-09-30T09:19:00+08:00",
-         "finished": "2026-09-30T09:20:00+08:00", "ok": False,
-         "raw": {"evidence_page": "x", "general_result": "失败", "okww_error": "进不了游戏"}},
-        {"script": "OK-WW", "run_id": "2026-09-30/wuwa/OK-WW-09-30-00", "started": "2026-09-30T09:30:00+08:00",
-         "finished": "2026-09-30T09:31:00+08:00", "ok": False,
-         "raw": {"evidence_page": "x", "general_result": "失败", "okww_error": "进不了游戏"}},
-        {"script": "OK-WW", "run_id": "2026-09-30/wuwa/OK-WW-05-40-56", "started": "2026-09-30T09:40:56+08:00",
-         "finished": "2026-09-30T09:47:00+08:00", "ok": True,
-         "raw": {"evidence_page": "x", "general_result": "Success!", "manual_stop": "09:46 停一切"}},
-        {"script": "MaaEnd", "run_id": "2026-09-30/endfield/MaaEnd-05-46-45", "started": "2026-09-30T09:46:45+08:00",
-         "finished": "2026-09-30T09:47:10+08:00", "ok": False,
-         "raw": {"maaend_result": "中止", "manual_stop": "09:46 停一切"}},
+    msgs = lambda: [r.getMessage() for r in keep.records]  # noqa: E731
+    l930 = [
+        _row("MAA", True, hms="05:01:02"),
+        _row("OK-WW", False, {"okww_error": "进不了游戏"}, hms="09:19:00"),
+        _row("OK-WW", False, {"okww_error": "进不了游戏"}, hms="09:30:00"),
+        _row("OK-WW", True, {"manual_stop": "09:46 停一切"}, hms="09:40:56"),
+        _row("MaaEnd", False, {"manual_stop": "09:46 停一切"}, hms="09:46:45"),
     ]
-
-    def _ledger930(rows):
-        ledger(ST, 30, *rows)
-
-    _ledger930(L930)
     n930 = T(30, 8, 49, 50)
-    check("last_run_ok(OK-WW)：跳过停一切那趟，看前一趟 → False", gu.last_run_ok(ST, n930, "OK-WW"), False)
-    check("last_run_ok(MaaEnd)：唯一一趟是停一切 → 等于今天没跑过", gu.last_run_ok(ST, n930, "MaaEnd"), None)
-    check("last_run_ok(MAA) 不受影响", gu.last_run_ok(ST, n930, "MAA"), True)
-    check("needs_rerun(OK-WW)：前一趟是普通失败 → 不补跑", gu.needs_rerun(ST, n930, "OK-WW"), False)
-    check("needs_rerun(MaaEnd)：只有停一切那趟 → 不补跑", gu.needs_rerun(ST, n930, "MaaEnd"), False)
-    for label, raw in (("needs_rerun(OK-WW)：停一切之前那趟是进不了游戏，但今天被停一切停过 → 不补跑", {"okww_unreachable": True}),
-                       ("needs_rerun(OK-WW)：前一趟带维护标记 + 最后一趟停一切 → 不补跑", {"maintenance": "官方公告：维护"})):
-        _ledger930(L930[:3] + [dict(L930[2], raw=raw)] + L930[3:])
-        check(label, gu.needs_rerun(ST, n930, "OK-WW"), False)
-    check("stopped_today 给出按下的时刻", gu.stopped_today(ST, n930, "OK-WW"), "09:46 停一切")
-    check("stopped_today：没被停过的脚本 → 空", gu.stopped_today(ST, n930, "MAA"), "")
-    with (ST / "ledger-2026-09-30.jsonl").open("a", encoding="utf-8") as _f:
-        _f.write('{"script": "MAA", "ok": tr\n[1, 2]\n')
-    check("账目最后一行撕裂：stopped_today 仍记得停一切", gu.stopped_today(ST, n930, "OK-WW"), "09:46 停一切")
-    check("账目最后一行撕裂：last_run_ok 仍看得到前面的趟", gu.last_run_ok(ST, n930, "OK-WW"), False)
-    _ledger930([r for r in L930 if r["script"] != "MaaEnd"][:3]
-               + [dict(L930[2], run_id="2026-09-30/wuwa/OK-WW-09-35-00", raw={"okww_unreachable": True})])
-    check("needs_rerun(OK-WW)：没被停过、最后一趟进不了游戏 → 照旧补跑", gu.needs_rerun(ST, n930, "OK-WW"), True)
-    _ledger930(L930)
-    print("[被停一切停过的脚本：run_deferred 不补跑，通知里写「已停，未补」]")
-    _calls, _reran, _probs, _notes = [], [], [], []
-    gu._rerun_script(types.SimpleNamespace(state_dir=ST), n930, lambda sc: _calls.append(sc) or (True, "ok"),
-                     "OK-WW", _reran, _probs, _notes)
-    check("没派", (_calls, _reran, _probs), ([], [], []))
-    check("通知写已停未补", _notes, ["OK-WW：今天 09:46 停一切停过，已停，未补"])
+    _ledger(st, 30, *l930)
+    c_ms = (gu.last_run_ok(st, n930, "OK-WW"), gu.last_run_ok(st, n930, "MaaEnd"), gu.last_run_ok(st, n930, "MAA"),
+            gu.needs_rerun(st, n930, "OK-WW"), gu.needs_rerun(st, n930, "MaaEnd"),
+            gu.stopped_today(st, n930, "OK-WW"), gu.stopped_today(st, n930, "MAA"))
+    blk = []
+    for raw in ({"okww_unreachable": True}, {"maintenance": "维护"}):
+        _ledger(st, 30, *(l930[:3] + [dict(l930[2], raw=raw)] + l930[3:]))
+        blk.append(gu.needs_rerun(st, n930, "OK-WW"))
+    with (st / "ledger-2026-09-30.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write('{"script": "MAA", "ok": tr\n[1, 2]\n')
+    torn = (gu.stopped_today(st, n930, "OK-WW"), gu.last_run_ok(st, n930, "OK-WW"))
+    _ledger(st, 30, *([r for r in l930 if r["script"] != "MaaEnd"][:3] + [_row("OK-WW", False, {"okww_unreachable": True}, hms="09:35:00")]))
+    un_ok = gu.needs_rerun(st, n930, "OK-WW")
+    _ledger(st, 30, *l930)
+    _c, _r, _p, _n = [], [], [], []
+    gu._rerun_script(types.SimpleNamespace(state_dir=st), n930, lambda s: _c.append(s) or (True, "ok"), "OK-WW", _r, _p, _n)
+    check("manual_stop, torn ledger & _rerun_script", (c_ms, blk, torn, un_ok, (_c, _r, _p, _n)),
+          ((False, None, True, False, False, "09:46 停一切", ""), [False, False], ("09:46 停一切", False), True,
+           ([], [], [], ["OK-WW：今天 09:46 停一切停过，已停，未补"])))
 
-    _plan.schedule = two_queues
-    src_ww = {"鸣潮": lambda n: (T(30, 4), T(30, 11), "官方公告：「甲」3.7版本内容说明（09-30 04:00–11:00）")}
-    (ST / "queue-skips.json").unlink(missing_ok=True)
-    clear_all(ST)
-    skipped = []; keep.records.clear()
-    notes, probs = gu.boot_check(cfg, budget_s=600, now=n930, maint_sources=src_ww, hint=lambda n: "", skipper=skipper(skipped))
-    check("今天的 5 条账本 + 鸣潮维护 → 登记鸣潮", "鸣潮" in gu.pending(ST), True)
-    check("早班 09:00 在维护窗口里 → 从早班摘掉 OK-WW", skipped, [("早班", "OK-WW")])
-    check("日志：终末地公告说了今天没有版本更新", any("终末地公告——今天没有版本更新" in m for m in msgs()), True)
-    check("日志：维护公告列出鸣潮窗口", any("维护公告——鸣潮 04:00–11:00" in m for m in msgs()), True)
-    check("日志：维护公告登记了鸣潮", any(m.startswith("游戏更新：已登记 鸣潮 待更新（官方公告：「甲」3.7版本内容说明") for m in msgs()), True)
+    cfg.automas_dir = st
+    src_ww = {"鸣潮": lambda n: (T(30, 4), T(30, 11), "官方公告：「甲」3.7（09-30 04:00–11:00）")}
+    w_ww, w_old = (T(30, 4), T(30, 11), "官方公告：鸣潮 3.7"), (T(28, 4), T(28, 11), "官方公告：前天")
+    with patched(_plan, schedule=two_q):
+        skipped.clear()
+        keep.records.clear()
+        gu.boot_check(cfg, budget_s=600, now=n930, maint_sources=src_ww, hint=lambda n: "", skipper=skipper())
+        c_reg = ("鸣潮" in gu.pending(st), list(skipped), any("终末地公告——今天没有版本更新" in m for m in msgs()))
+        gu.clear_pending(st, "鸣潮")
+        _ledger(st, 30, *(l930[:3] + [dict(l930[3], raw={"general_result": "Success!"})] + l930[4:]))
+        skipped.clear()
+        keep.records.clear()
+        gu.boot_check(cfg, budget_s=600, now=n930, maint_sources=src_ww, hint=lambda n: "", skipper=skipper(False))
+        c_done = ("鸣潮" in gu.pending(st), list(skipped), any("OK-WW 今天已成功过，不登记" in m for m in msgs()))
+        keep.records.clear()
+        _, pr_h = gu.boot_check(cfg, budget_s=600, now=n930, maint_sources={},
+                                hint=lambda n: (_ for _ in ()).throw(OSError("down")))
+        c_herr = (pr_h, sum(1 for r in keep.records if r.levelno == logging.WARNING and "终末地公告读不到" in r.getMessage()),
+                  [m for m in msgs() if "今天没有版本更新" in m or "当作今天" in m])
+        gu.save_windows(st, {"鸣潮": w_ww, "终末地": w_old})
+        keep.records.clear()
+        gu.boot_check(cfg, budget_s=600, now=n930, hint=lambda n: "",
+                      maint_sources={"鸣潮": lambda n: (_ for _ in ()).throw(OSError("err")), "明日方舟": lambda n: None})
+        c_part = (gu.windows(st).get("鸣潮") == w_ww, "终末地" in gu.windows(st),
+                  any("沿用已存窗口" in m for m in msgs()), any("今天没有游戏停服维护" in m for m in msgs()))
+        keep.records.clear()
+        with patched(_mt, today=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))):
+            gu.boot_check(cfg, budget_s=600, now=n930, maint_sources={}, hint=lambda n: "")
+        c_tot = (gu.windows(st).get("鸣潮") == w_ww, any("维护公告读不到（全部）" in m for m in msgs()))
+        gu.boot_check(cfg, budget_s=600, now=n930, maint_sources={"鸣潮": lambda n: None}, hint=lambda n: "")
+    check("boot_check maint registration, errors & cached windows",
+          (c_reg, c_done, c_herr, c_part, c_tot, gu.windows(st)),
+          ((True, [("早班", "OK-WW")], True), (False, [], True),
+           (["终末地：官方公告读不到，今天有没有版本更新不知道"], 1, []), (True, False, True, False), (True, True), {}))
 
-    print("[对照：最后一趟 OK-WW 是真成功 → 不登记，日志写明原因]")
-    clear_all(ST)
-    _ledger930(L930[:3] + [dict(L930[3], raw={"evidence_page": "x", "general_result": "Success!"})] + L930[4:])
-    skipped = []; keep.records.clear()
-    notes, probs = gu.boot_check(cfg, budget_s=600, now=n930, maint_sources=src_ww, hint=lambda n: "",
-                                 skipper=skipper(skipped, rec=False))
-    check("今天真成功过 → 不登记鸣潮", "鸣潮" in gu.pending(ST), False)
-    check("也不从队列摘", skipped, [])
-    check("日志：维护那条写「已成功过，不登记」", any("鸣潮维护——" in m and "OK-WW 今天已成功过，不登记" in m for m in msgs()), True)
+    # 5. boot_id, Screen fuzzy, default bulletin, MAA unreachable, spmed_check & _prepare_until_ready
+    gu.mark_run(st, datetime.now(), boot_id="b1")
+    a_dir = _write_files(tmpdir(), {"maaend/interface.json": json.dumps({"version": "v2.28.0-beta.4"})})
+    acfg = types.SimpleNamespace(state_dir=a_dir, maa_dir=a_dir / "maa", maaend_dir=a_dir / "maaend", okww_dir=None, automas_dir=a_dir)
+    no_net = lambda *a, **k: (_ for _ in ()).throw(OSError("unreachable"))  # noqa: E731
+    with patched(urllib.request, urlopen=no_net):
+        _, pr_bn = gu.boot_check(acfg, budget_s=600, now=n930, maint_sources={})
+    _ledger(a_dir, 30, _row("MAA", False, {"maa_unreachable": True}, hms="05:01:02", failed=["MAA 未能正确登录 PRTS"]))
+    r_unr = gu.needs_rerun(a_dir, n930, "MAA")
+    _ledger(a_dir, 30, _row("MAA", False, {"maa_error": "关卡失败"}, hms="05:01:02", failed=["MAA 未能正确登录 PRTS"]))
+    sp_res = []
+    for node in ({"next": ["X"], "action": "Click"},
+                 {"recognition": {"param": {"all_of": ["Y", {"param": {}, "type": "OCR"}]}}},
+                 {"recognition": {"param": {"all_of": ["Y", {"recognition": {"param": {}, "type": "OCR"}}]}}}):
+        _write_files(a_dir, {
+            "maaend/resource/pipeline/nodes.json": json.dumps({"AutoUseSpMedicationQuickUse": node}),
+            "data/u1/Default/ConfigFile/mxu-MaaEnd.json": json.dumps({"instances": [{"tasks": [{"taskName": "AutoUseSpMedication", "enabled": True}]}]}),
+        })
+        sp_res.append((gu.spmed_check(acfg), gu.spmed_check(acfg),
+                       json.loads((a_dir / "data/u1/Default/ConfigFile/mxu-MaaEnd.json").read_text(encoding="utf-8"))["instances"][0]["tasks"][0]["enabled"]))
 
-    print("[开机检查：公告读不到要说出来]")
-    keep.records.clear()
-    gu.boot_check(cfg, budget_s=600, now=n930, maint_sources={}, hint=lambda n: "")
-    check("开机检查：没有维护也写一行", any("维护公告——今天没有游戏停服维护" in m for m in msgs()), True)
-    keep.records.clear()
-    def _hint_boom(n):
-        raise OSError("终末地公告连不上")
-    _n, _p = gu.boot_check(cfg, budget_s=600, now=n930, maint_sources={}, hint=_hint_boom)
-    check("终末地公告读挂 → warning", warned("终末地公告读不到"), 1)
-    check("终末地公告读挂 → 进 problems", _p, ["终末地：官方公告读不到，今天有没有版本更新不知道"])
-    # The log must not contradict the problem: unreadable is not "no update today"
-    check("终末地公告读挂 → 不再写「今天没有版本更新」", [m for m in msgs() if "终末地公告——今天没有版本更新" in m], [])
-    check("公告读挂的警告不说「当作」", [m for m in msgs() if "当作今天" in m], [])
-    import ark_relay.features.maintenance as _mt
-
-    def _mt_boom(*a, **k):
-        raise RuntimeError("维护模块坏了")
-    keep.records.clear()
-    with patched(_mt, today=_mt_boom):
-        gu.boot_check(cfg, budget_s=600, now=n930, maint_sources={}, hint=lambda n: "")
-    check("维护公告整体读挂 → warning", warned("维护公告整体读不到"), 1)
-
-    print("[维护公告读不到：保留今天早先存的窗口，不写「今天没有维护」]")
-    W_WW = (T(30, 4), T(30, 11), "官方公告：鸣潮 3.7")
-    W_OLD = (T(28, 4), T(28, 11), "官方公告：前天的")
-    gu.save_windows(ST, {"鸣潮": W_WW, "终末地": W_OLD})
-    keep.records.clear()
-    gu.boot_check(cfg, budget_s=600, now=n930, hint=lambda n: "",
-                  maint_sources={"鸣潮": lambda n: (_ for _ in ()).throw(OSError("连不上")),
-                                 "明日方舟": lambda n: None})
-    check("鸣潮读挂 → 今天的窗口还在", gu.windows(ST).get("鸣潮"), W_WW)
-    check("前天的窗口不沿用", "终末地" in gu.windows(ST), False)
-    check("日志说读不到、沿用", any("维护公告读不到（鸣潮），沿用已存窗口：鸣潮 04:00–11:00" in m for m in msgs()), True)
-    check("日志不说今天没有维护", any("今天没有游戏停服维护" in m for m in msgs()), False)
-    check("沿用的窗口不再走登记（早先登记过）", "鸣潮" in gu.pending(ST), False)
-    gu.save_windows(ST, {"鸣潮": W_WW})
-    keep.records.clear()
-    with patched(_mt, today=_mt_boom):
-        gu.boot_check(cfg, budget_s=600, now=n930, maint_sources={}, hint=lambda n: "")
-    check("整体读挂 → 窗口也还在", gu.windows(ST).get("鸣潮"), W_WW)
-    check("整体读挂 → 日志说全部读不到", any("维护公告读不到（全部），沿用已存窗口：鸣潮" in m for m in msgs()), True)
-    gu.boot_check(cfg, budget_s=600, now=n930, maint_sources={"鸣潮": lambda n: None}, hint=lambda n: "")
-    check("读到了、确实没有 → 窗口清掉", gu.windows(ST), {})
-    clear_all(ST)
-    gu.save_windows(ST, {})
-    _plan.schedule = _plan_backup
-    gu.log.removeHandler(keep)
-
-    print("[每次开机只跑一遍]")
-    check("没记录→跑", gu.should_run(ST, _dt.now(), boot_id="b1"), True)
-    gu.mark_run(ST, _dt.now(), boot_id="b1")
-    check("同一次开机→不跑", gu.should_run(ST, _dt.now(), boot_id="b1"), False)
-    check("下一次开机→跑", gu.should_run(ST, _dt.now(), boot_id="b2"), True)
-
-    print("[桌面 Screen 匹配忽略空格]")
-    s = Screen([Line("更 新 游 戏", 10, 10, 50, 20)])
-    check("有", s.has("更新游戏"), True); check("中心", s.find("更新游戏").center, (35, 20))
-    s3 = Screen([Line("@丹始游戏", 1324, 782, 200, 40)])
-    check("错一个字仍命中（OCR 把开认成丹）", s3.find("开始游戏") is not None, True)
-    check("错一个字不会串到别的按钮", s3.find("更新游戏") is None, True)
-    check("两字以下不容错", Screen([Line("确人", 0, 0, 10, 10)]).find("确认") is None, True)
-
-    print("[2026-10-06 审计：读不到 ≠ 没事]")
-    from ark_relay.features import maintenance as _efs
-    gu.log.addHandler(keep)
-    A = tmpdir()
-    acfg = types.SimpleNamespace(state_dir=A, maa_dir=A / "maa", maaend_dir=None, okww_dir=None, automas_dir=A)
-    # 2. Endfield, default hint: efstatus.update_hint swallowed every error and returned "",
-    #    so boot_check's own except never ran and an unreachable bulletin read as "no update".
-    import urllib.request as _ur
-
-    def _no_net(*a, **k):
-        raise OSError("bulletin unreachable")
-    keep.records.clear()
-    with patched(_ur, urlopen=_no_net):
-        _n, _p = gu.boot_check(acfg, budget_s=600, now=n930, maint_sources={})
-    check("终末地默认公告接口连不上 → problems", [x for x in _p if x.startswith("终末地")],
-          ["终末地：官方公告读不到，今天有没有版本更新不知道"])
-    check("efstatus 非 strict 仍返回空（handle.py 只拿它当旁证）", _efs.update_hint(fetch=_no_net), "")
-    # 3. MAA's unreachable flag: needs_rerun("MAA") could only be true via skips / maintenance.
-    row = {"script": "MAA", "run_id": "2026-09-30/maa/MAA-05-01-02", "started": "2026-09-30T05:01:02+08:00",
-           "finished": "2026-09-30T05:09:10+08:00", "ok": False, "failed_tasks": ["MAA 未能正确登录 PRTS"]}
-    ledger(A, 30, dict(row, raw={"maa_unreachable": True}))
-    check("MAA 失败且 raw 带 maa_unreachable → needs_rerun", gu.needs_rerun(A, n930, "MAA"), True)
-    ledger(A, 30, dict(row, raw={"maa_error": "关卡失败"}))
-    check("MAA 普通失败 → 不重跑", gu.needs_rerun(A, n930, "MAA"), False)
-    E = A / "maaend"; (E / "resource" / "pipeline").mkdir(parents=True)
-    (E / "interface.json").write_text(json.dumps({"version": "v2.28.0-beta.4"}), encoding="utf-8")
-    master = A / "data" / "u1" / "Default" / "ConfigFile" / "mxu-MaaEnd.json"; master.parent.mkdir(parents=True)
-    acfg.maaend_dir = E
-    for _label, _node, _shape in (
-            ("认不出的写法（没有 recognition）", {"next": ["AutoUseSpMedicationRewardsConfirm"], "action": "Click"}, "unknown"),
-            ("坏的写法（beta.5，原样摘自 gameupdate.py 的注释）",
-             {"recognition": {"param": {"all_of": ["YellowConfirmButtonType2", {"param": {}, "type": "OCR"}]}}}, "broken"),
-            ("修好的写法（PR #5453）",
-             {"recognition": {"param": {"all_of": ["YellowConfirmButtonType2", {"recognition": {"param": {}, "type": "OCR"}}]}}},
-             "")):
-        (E / "resource" / "pipeline" / "nodes.json").write_text(json.dumps({"AutoUseSpMedicationQuickUse": _node}),
-                                                                encoding="utf-8")
-        master.write_text(json.dumps({"instances": [{"tasks": [{"taskName": "AutoUseSpMedication", "enabled": True}]}]}),
-                          encoding="utf-8")
-        check(f"{_label} → 每次开机都查，要报的就报", (gu.spmed_check(acfg), gu.spmed_check(acfg)), (_shape, _shape))
-        check(f"{_label} → 任务开着就不动",
-              json.loads(master.read_text(encoding="utf-8"))["instances"][0]["tasks"][0]["enabled"], True)
-    gu.log.removeHandler(keep)
-
-    print("[终末地：更新后说客户端过时，下一轮启动器「开始游戏」不能算就绪]")
-    # The problem string is the one update_endfield notes after the install
-    # (gameupdate_games.py 「终末地：更新后游戏仍说客户端已过时」); round two is what the
-    # launcher then shows, 「开始游戏」 -> prepare returns (True, "") = "no update needed".
-    _rounds = iter([
-        lambda pr: (pr.append("终末地：更新后游戏仍说客户端已过时"), (False, ""))[1],
-        lambda pr: (True, ""),
-        lambda pr: (True, ""),
-    ])
-    _ticks = iter(range(100))
-    _t0 = _dt(2026, 10, 6, 9, 0)
-    _pr: list = []
-    with patched(gu, _prepare_client=lambda cfg, desk, game, problems, sleep, **k: next(_rounds)(problems)):
-        _ready, _note = gu._prepare_until_ready(None, None, "终末地", deadline=_t0 + _td(minutes=25),
-                                                clock=lambda: _t0 + _td(minutes=10 * next(_ticks)),
-                                                sleep=lambda s: None, problems=_pr)
-    check("过时之后的「无需更新」不算就绪", _ready, False)
-    check("留一条问题说清楚", any("客户端已过时" in x and "没准备好" in x for x in _pr), True)
-
-    print("[a round that was not ready for another reason, then a ready one: one recovered red item (2026-10-12)]")
-    from ark_relay.features import errwatch
-    from ark_relay.core import texts
-
-    def _retry(rounds, minutes=60):
-        it = iter(rounds)
-        t = [_t0]                # each round takes 10 minutes; the clock reads, never advances
-
-        def _round(problems):
-            t[0] += _td(minutes=10)
-            return next(it, lambda pr: (False, ""))(problems)
-        rec = _LogGrab()
-        gu.log.addHandler(rec)
-        pr: list = []
+    t0 = datetime(2026, 10, 6, 9, 0)
+    def run_prep(rounds, mins=60):
+        it, t, rp, pp = iter(rounds), [t0], _LogGrab(), []
+        gu.log.addHandler(rp)
         try:
-            with patched(gu, _prepare_client=lambda cfg, desk, game, problems, sleep, **k: _round(problems)):
-                ready, _ = gu._prepare_until_ready(None, None, "终末地", deadline=_t0 + _td(minutes=minutes),
-                                                   clock=lambda: t[0], sleep=lambda s: None, problems=pr)
+            with patched(gu, _prepare_client=lambda c, d_, g, p, sl, **k: (
+                    t.__setitem__(0, t[0] + timedelta(minutes=10)), next(it, lambda _p: (False, ""))(p))[1]):
+                rd, _ = gu._prepare_until_ready(None, None, "终末地", deadline=t0 + timedelta(minutes=mins),
+                                                clock=lambda: t[0], sleep=nosleep, problems=pp)
         finally:
-            gu.log.removeHandler(rec)
-        warns = [r for r in rec.records if r.levelno == logging.WARNING]
-        for r in warns:
-            check("the warning's first line reads as plain words", texts.plain(errwatch.first_line(r)), [])
-        return ready, pr, [r.getMessage() for r in warns]
+            gu.log.removeHandler(rp)
+        ws = [r for r in rp.records if r.levelno == logging.WARNING]
+        return rd, pp, [r.getMessage() for r in ws], [texts.plain(errwatch.first_line(r)) for r in ws]
 
-    _CLICK = "终末地：点「更新游戏」没点上"
-    _ready, _pr, _healed = _retry([lambda pr: (pr.append(_CLICK), (False, ""))[1],
-                                   lambda pr: (True, "终末地 客户端已通过启动器更新")])
-    check("click missed, next round ready: ready, nothing left in problems", (_ready, _pr), (True, []))
-    check("…one plain WARNING pushed straight to group naming the first round's problem",
-          [(_CLICK in m) for m in _healed], [True])
-    _ready, _pr, _healed = _retry([lambda pr: (pr.append("终末地：更新后游戏仍说客户端已过时"), (False, ""))[1],
-                                   lambda pr: (True, "终末地 客户端已通过启动器更新")])
-    check("package not out yet, then updated: no red item (the expected wait)", (_ready, _pr, _healed), (True, [], []))
-    _SHOT = "终末地：启动器画面没读到按钮（截图 x）：…"
-    _ready, _pr, _healed = _retry([lambda pr: (pr.append(_CLICK), (False, ""))[1],
-                                   lambda pr: (pr.append(_SHOT), (False, ""))[1]], minutes=25)
-    check("not ready by the deadline: the earlier round's problem is reported too",
-          (_ready, any(_CLICK in x for x in _pr), any(_SHOT in x for x in _pr), _healed), (False, True, True, []))
-
-    print("[终末地：一轮更新等下载的时间不超过离截止还剩的时间（s18 F6）]")
-    _budgets = []
-    _t0 = T(4, 13)
-    with patched(gu, endfield_paths=lambda d: (Path("Endfield.exe"), Path("Launcher.exe")),
-                 update_endfield=lambda desk, g, l, budget_s=2400, problems=None, sleep=None: _budgets.append(budget_s) or ""):
-        for minutes, label, want in ((25, "离截止还剩 25 分钟：这一轮最多等 25 分钟", [1500.0]),
-                                     (180, "还剩 3 小时：照旧最多 40 分钟", [2400.0])):
-            _budgets.clear()
-            gu._prepare_until_ready(cfg, FakeDesk([["x"]]), "终末地", deadline=_t0 + _td(minutes=minutes),
-                                    clock=lambda: _t0, sleep=nosleep, problems=[])
-            check(label, _budgets, want)
-
-    print("[终末地：等 10 分钟后已过截止，就不再跑一轮 0 预算的更新]")
-    # Review of 838eb436: round 1 ends 10 minutes in with a 15-minute deadline; the old loop
-    # slept 600 s and ran round 2 with budget 0, which wrote a bogus 「0 分钟内没等到」.
-    _rb = []
-    _t = [_t0]
-
-    def _round_f6(cfg, desk, game, problems, sleep, budget_s=2400.0):
-        _rb.append(budget_s)
-        _t[0] += _td(minutes=10)
-        problems.append(f"终末地：{budget_s / 60:.0f} 分钟内没等到下载完")
+    ce, se, oe = "终末地：点「更新游戏」没点上", "终末地：启动器画面没读到按钮（截图 x）：…", "终末地：更新后游戏仍说客户端已过时"
+    r_o, pr_o, _, _ = run_prep([lambda p: (p.append(oe), (False, ""))[1], lambda p: (True, ""), lambda p: (True, "")], 25)
+    r_h, pr_h, ws_h, pl_h = run_prep([lambda p: (p.append(ce), (False, ""))[1], lambda p: (True, "终末地 客户端已通过启动器更新")])
+    r_u = run_prep([lambda p: (p.append(oe), (False, ""))[1], lambda p: (True, "终末地 客户端已通过启动器更新")])[:3]
+    r_dl, pr_dl, ws_dl, _ = run_prep([lambda p: (p.append(ce), (False, ""))[1], lambda p: (p.append(se), (False, ""))[1]], 25)
+    budgets, rb, tf6, pr_f6 = [], [], [T(4, 13)], []
+    with patched(gu, endfield_paths=lambda d_: (Path("Endfield.exe"), Path("Launcher.exe")),
+                 update_endfield=lambda d_, g, l, budget_s=2400, problems=None, sleep=None: budgets.append(budget_s) or ""):
+        for mins in (25, 180):
+            gu._prepare_until_ready(cfg, FakeDesk([["x"]]), "终末地", deadline=T(4, 13) + timedelta(minutes=mins),
+                                    clock=lambda: T(4, 13), sleep=nosleep, problems=[])
+    def _rf6(c, d_, g, p, sl, budget_s=2400.0):
+        rb.append(budget_s)
+        tf6[0] += timedelta(minutes=10)
+        p.append(f"终末地：{budget_s / 60:.0f} 分钟内没等到下载完")
         return False, ""
+    with patched(gu, _prepare_client=_rf6):
+        gu._prepare_until_ready(None, None, "终末地", deadline=T(4, 13) + timedelta(minutes=15),
+                                clock=lambda: tf6[0], sleep=nosleep, problems=pr_f6)
+    check("boot_id, Screen fuzzy, bulletin, MAA unreachable, spmed & _prepare_until_ready", (
+        gu.should_run(st, datetime.now(), boot_id="b1"), gu.should_run(st, datetime.now(), boot_id="b2"),
+        Screen([Line("更 新 游 戏", 10, 10, 50, 20)]).find("更新游戏").center,
+        Screen([Line("@丹始游戏", 1324, 782, 200, 40)]).find("开始游戏") is not None,
+        Screen([Line("@丹始游戏", 1324, 782, 200, 40)]).find("更新游戏") is None,
+        Screen([Line("确人", 0, 0, 10, 10)]).find("确认") is None,
+        [x for x in pr_bn if x.startswith("终末地")], _mt.update_hint(fetch=no_net), r_unr, gu.needs_rerun(a_dir, n930, "MAA"),
+        sp_res, (r_o, any("客户端已过时" in x and "没准备好" in x for x in pr_o)),
+        (r_h, pr_h, [ce in w for w in ws_h], pl_h), r_u,
+        (r_dl, any(ce in x for x in pr_dl), any(se in x for x in pr_dl), ws_dl), budgets, rb, pr_f6,
+    ), (False, True, (35, 20), True, True, True, ["终末地：官方公告读不到，今天有没有版本更新不知道"], "", True, False,
+        [("unknown", "unknown", True), ("broken", "broken", True), ("", "", True)], (False, True),
+        (True, [], [True], [[]]), (True, [], []), (False, True, True, []), [1500.0, 2400.0], [900.0], ["终末地：15 分钟内没等到下载完"]))
 
-    _pr = []
-    with patched(gu, _prepare_client=_round_f6):
-        gu._prepare_until_ready(None, None, "终末地", deadline=_t0 + _td(minutes=15),
-                                clock=lambda: _t[0], sleep=lambda s: None, problems=_pr)
-    check("只跑一轮（15 分钟预算），没有 0 预算的第二轮", _rb, [900.0])
-    check("报的是那一轮的问题，不是「0 分钟内没等到」", _pr, ["终末地：15 分钟内没等到下载完"])
 
+# ------------------------------------------------------------ 5. gameupdate: open wait, midnight & skip restoration
 
-def _part_gameupdate_wait_open():
-    """Endfield ready but no rerun needed skips open wait; open wait stops on going_down."""
-    import json
-    import types
-    from datetime import datetime as _dt, timedelta as _td
-
+def _part_gameupdate_wait_and_restore():
+    """Open wait skip/stop/abandon, midnight-crossing maintenance windows & queue-skip restoration on every path."""
     from ark_relay.core.desktop import Line, Screen
     from ark_relay.features import errwatch, gameupdate as gu, gameupdate_games as gug
 
-    class FakeDesk:
-        def __init__(self, screens):
-            self.screens = list(screens)
-            self.clicks = []
-
-        def read(self, focus=None, settle_ms=0):
-            texts = self.screens.pop(0) if len(self.screens) > 1 else self.screens[0]
-            return Screen([Line(t, 100, 100 + 30 * i, 80, 20) for i, t in enumerate(texts)], Path("x.png"))
-
-        def click_text(self, text, focus=None):
-            self.clicks.append(text)
-            return True
-
-    ST = tmpdir()
-    cfg = types.SimpleNamespace(state_dir=ST, automas_dir=None, maa_dir=None,
-                                maaend_dir=ST / "maaend", okww_dir=None)
-    (cfg.maaend_dir / "config").mkdir(parents=True, exist_ok=True)
-    game = ST / "hg" / "games" / "Endfield Game" / "Endfield.exe"
-    game.parent.mkdir(parents=True, exist_ok=True)
-    game.write_bytes(b"")
-    (ST / "hg" / "Launcher.exe").write_bytes(b"")
-    (cfg.maaend_dir / "config" / "mxu-MaaEnd.json").write_text(
-        json.dumps({"savedDevice": {"connectedProgramPath": str(game)}}), encoding="utf-8")
-
-    gug._spawn = lambda exe, cwd=None: True
-    gug.kill = lambda *names: None
-    gu.kill = lambda *names: None
-    restored = []
-    real_restore = gu.restore_skips
+    FakeDesk = _make_fake_desk(Line, Screen)
+    st, cfg, _ = _endfield_cfg()
+    gug._spawn = lambda e, cwd=None: True
+    gug.kill = gu.kill = lambda *n: None
+    restored, real_restore = [], gu.restore_skips
     gu.restore_skips = lambda sd, restorer=None, **kw: real_restore(
-        sd, restorer=lambda rec: restored.append(rec["script"]) or True, **kw)
+        sd, restorer=lambda r: restored.append((r["script"], r.get("day"))) or True, **kw
+    )
+    T = lambda d, hh, mm=0: datetime(2026, 9, d, hh, mm, tzinfo=gu.SERVER_TZ)  # noqa: E731
+    win, now = (T(4, 6), T(4, 16), "官方公告：09-04 06:00–16:00"), T(4, 10, 30)
+    slept, disp, t_cur = [], [], [now]
+    clk = lambda: (t_cur.__setitem__(0, t_cur[0] + timedelta(minutes=1)), t_cur[0])[1]  # noqa: E731
 
-    def T(day, hh, mm=0):
-        return _dt(2026, 9, day, hh, mm, tzinfo=gu.SERVER_TZ)
-
-    win = (T(4, 6), T(4, 16), "官方公告：09-04 06:00–16:00")
-    now = T(4, 10, 30)
-    slept, dispatched = [], []
-    t_cur = [now]
-
-    def clk():
-        t_cur[0] += _td(minutes=1)
-        return t_cur[0]
-
-    def pending(*rows, window=win, game_name="终末地"):
-        """Today's ledger is `rows`, the maintenance window saved, `game_name` waiting for its update."""
-        (ST / "ledger-2026-09-04.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
-        gu.save_windows(ST, {game_name: window})
-        gu.mark_pending(ST, game_name, "官方公告")
-        slept.clear(); dispatched.clear(); restored.clear(); t_cur[0] = now
+    def setup_p(*rows, window=win, gname="终末地"):
+        _ledger(st, 4, *rows)
+        gu.save_windows(st, {gname: window})
+        gu.mark_pending(st, gname, "官方公告")
+        slept.clear()
+        disp.clear()
+        restored.clear()
+        t_cur[0] = now
 
     def deferred(desk, *, at=now, sleep=slept.append, clock=clk, **kw):
-        return gu.run_deferred(cfg, now=at, desk=desk, dispatch=lambda s: dispatched.append(s) or (True, "ok"),
+        return gu.run_deferred(cfg, now=at, desk=desk, dispatch=lambda s: disp.append(s) or (True, "ok"),
                                sleep=sleep, clock=clock, **kw)
 
-    print("[终末地客户端更新就绪但今天已跑成（needs_rerun=False）：不等 5.5 小时开服]")
-    pending({"script": "MaaEnd", "ok": True, "raw": {}})
-    notes, probs, reran = deferred(FakeDesk([["更新游戏"], ["正在下载"], ["开始游戏"], ["点击任意位置继续"]]),
-                                   stopping=lambda: False)
-    check("客户端照常更新并出通知", any("已通过启动器更新" in n for n in notes), True)
-    check("不等开服（没有 60 秒轮询，也没有 120 秒开服缓冲）", (60 in slept, 120 in slept), (False, False))
-    check("不补跑、没问题", (dispatched, reran, probs), ([], [], []))
-    check("登记已清", gu.pending(ST), {})
+    setup_p({"script": "MaaEnd", "ok": True, "raw": {}})
+    n1, p1, r1 = deferred(FakeDesk([["更新游戏"], ["正在下载"], ["开始游戏"], ["点击任意位置继续"]]), stopping=lambda: False)
+    check("ready & already OK skips 5.5h open wait",
+          (any("已通过启动器更新" in n for n in n1), 60 in slept, 120 in slept, disp, r1, p1, gu.pending(st)),
+          (True, False, False, [], [], [], {}))
 
-    print("\n[终末地客户端更新就绪但今天被停一切停过：不等开服，仍写「已停，未补」]")
-    pending({"script": "MaaEnd", "ok": False, "raw": {"maintenance": "官方公告", "manual_stop": "09:46 停一切"}})
-    notes, probs, reran = deferred(FakeDesk([["开始游戏"]]), stopping=lambda: False)
-    check("不等开服", (60 in slept, 120 in slept), (False, False))
-    check("通知写已停未补、不补跑", (any("已停，未补" in n for n in notes), dispatched, reran), (True, [], []))
-    check("登记已清", gu.pending(ST), {})
+    setup_p({"script": "MaaEnd", "ok": False, "raw": {"maintenance": "官方公告", "manual_stop": "09:46 停一切"}})
+    n2, _, r2 = deferred(FakeDesk([["开始游戏"]]), stopping=lambda: False)
+    check("ready & stopped skips open wait, writes 已停，未补",
+          (60 in slept, 120 in slept, any("已停，未补" in n for n in n2), disp, r2, gu.pending(st)),
+          (False, False, True, [], [], {}))
 
-    print("\n[等开服循环期间 stopping() 变真：立刻退出、不补跑、保留登记、改回队列跳过]")
-    pending({"script": "MaaEnd", "ok": False, "raw": {"maintenance": "官方公告"}})
-    gu._add_skip(ST, {"queue": "早班", "queueId": "Q", "script": "MaaEnd", "scriptId": "S",
-                      "position": 0, "queueItemId": "I", "days": ["Friday"], "day": "2026-09-04"})
-    stop_after = [0]
+    setup_p({"script": "MaaEnd", "ok": False, "raw": {"maintenance": "官方公告"}})
+    gu._add_skip(st, _skip_rec("MaaEnd", day="2026-09-04"))
+    cnt = [0]
+    _, p3, r3 = deferred(FakeDesk([["开始游戏"]]),
+                         sleep=lambda s: (slept.append(s), cnt.__setitem__(0, cnt[0] + (s == 60))),
+                         stopping=lambda: cnt[0] >= 2)
+    check("stopping() exits open wait, keeps pending, restores skips",
+          (slept.count(60), 120 in slept, disp, r3, p3, "终末地" in gu.pending(st), [r[0] for r in restored]),
+          (2, False, [], [], [], True, ["MaaEnd"]))
 
-    def fake_sleep_stop(s):
-        slept.append(s)
-        if s == 60:
-            stop_after[0] += 1
-
-    notes, probs, reran = deferred(FakeDesk([["开始游戏"]]), sleep=fake_sleep_stop, stopping=lambda: stop_after[0] >= 2)
-    check("睡两次 60 秒后感应到停机即停，不睡 120 秒", (slept.count(60), 120 in slept), (2, False))
-    check("不补跑、不记故障", (dispatched, reran, probs), ([], [], []))
-    check("未完成补跑故保留待更新登记", "终末地" in gu.pending(ST), True)
-    check("队列跳过仍安全改回", restored, ["MaaEnd"])
-
-    print("\n[默认不传 stopping：感应 errwatch.going_down() 立即退出等开服]")
-    gu.save_windows(ST, {"终末地": win})
-    gu.mark_pending(ST, "终末地", "官方公告")
-    slept.clear(); dispatched.clear(); t_cur[0] = now
+    gu.save_windows(st, {"终末地": win})
+    gu.mark_pending(st, "终末地", "官方公告")
+    slept.clear()
+    disp.clear()
+    t_cur[0] = now
     errwatch.clear_stopping()
     try:
-        def sleep_sets_stopping(s):
-            slept.append(s)
-            if s == 60:
-                errwatch.mark_stopping()
-
-        notes, probs, reran = deferred(FakeDesk([["开始游戏"]]), sleep=sleep_sets_stopping)
-        check("默认 stopping 绑定 going_down：睡 1 次 60 秒即停、不睡 120 秒",
-              (slept.count(60), 120 in slept, dispatched), (1, False, []))
+        deferred(FakeDesk([["开始游戏"]]), sleep=lambda s: (slept.append(s), errwatch.mark_stopping() if s == 60 else None))
+        check("default stopping tracks errwatch.going_down()", (slept.count(60), 120 in slept, disp), (1, False, []))
     finally:
         errwatch.clear_stopping()
 
-    print("\n[客户端超截止未就绪放弃（今天不补跑）：清掉待更新登记，重启和次日不再重复拉起刷告警]")
-    pending({"script": "MaaEnd", "ok": False, "raw": {"maintenance": "官方公告"}},
-            window=(T(4, 6), T(4, 12), "官方公告：09-04 06:00–12:00"))
-    late = T(4, 13, 55)
-    t_late = [late]
+    setup_p({"script": "MaaEnd", "ok": False, "raw": {"maintenance": "官方公告"}}, window=(T(4, 6), T(4, 12), "官方公告"))
+    tl = [T(4, 13, 55)]
+    _, p4, r4 = deferred(FakeDesk([["登录", "公告"]]), at=T(4, 13, 55),
+                         clock=lambda: (tl.__setitem__(0, tl[0] + timedelta(minutes=1)), tl[0])[1], stopping=lambda: False)
+    check("abandon past deadline clears pending & restart is silent", (
+        any("仍没准备好客户端，今天不补跑" in p for p in p4), disp, r4, gu.pending(st),
+        deferred(FakeDesk([], forbid=True), at=T(4, 14, 5), clock=lambda: T(4, 14, 5), stopping=lambda: False),
+    ), (True, [], [], {}, ([], [], [])))
 
-    def clk_late():
-        t_late[0] += _td(minutes=1)
-        return t_late[0]
+    # Midnight-crossing maintenance window
+    day1_n, day2_s, day2_e = T(4, 23, 40), T(5, 0, 5), T(5, 2)
+    win_m = (T(4, 23), day2_e, "官方公告：09-04 23:00–09-05 02:00")
+    (st / "ledger-2026-09-05.jsonl").unlink(missing_ok=True)
+    _ledger(st, 4, *({"script": s, "ok": False, "raw": {"maintenance": "官方公告"}} for s in ("MaaEnd", "OK-WW")))
+    for gn, sn in (("终末地", "MaaEnd"), ("鸣潮", "OK-WW")):
+        gu.save_windows(st, {gn: win_m})
+        gu.mark_pending(st, gn, "官方公告")
+        tm, slm, dam, klm = [day2_s], [], [], []
+        with patched(gu, kill=lambda *n, _k=klm: _k.extend(n)):
+            _, pm, rm = gu.run_deferred(
+                cfg, now=day1_n, desk=FakeDesk([["开始游戏"]]),
+                dispatch=lambda s, _t=tm, _d=dam: _d.append((s, _t[0])) or (True, "ok"),
+                sleep=lambda s, _t=tm, _sl=slm: (_sl.append(s), _t.__setitem__(0, _t[0] + timedelta(seconds=s))),
+                clock=lambda _t=tm: _t[0], stopping=lambda: False,
+            )
+        check(f"midnight-crossing {gn}", (
+            slm.count(60) >= 115, 120 in slm, rm, pm,
+            len(dam) == 1 and dam[0][0] == sn and dam[0][1] >= day2_e + timedelta(seconds=120),
+            ("Endfield.exe" in klm) if gn == "终末地" else True, gu.pending(st),
+        ), (True, True, [sn], [], True, True, {}))
 
-    notes, probs, reran = deferred(FakeDesk([["登录", "公告"]]), at=late, clock=clk_late, stopping=lambda: False)
-    check("超截止放弃记入问题", any("仍没准备好客户端，今天不补跑" in p for p in probs), True)
-    check("不补跑", (dispatched, reran), ([], []))
-    check("放弃后已清掉待更新登记", gu.pending(ST), {})
-    # 当天重启（已过 14:00 截止）及次日再调 run_deferred：不再拉起、不再刷告警
-    again_reads = []
-
-    class _NoReadDesk:
-        def read(self, *a, **k):
-            again_reads.append(1)
-            return Screen([], Path("x.png"))
-
-    after_restart = T(4, 14, 5)
-    check("重启后再调 run_deferred 直接空返",
-          deferred(_NoReadDesk(), at=after_restart, clock=lambda: after_restart, stopping=lambda: False), ([], [], []))
-    check("重启后没有再去读启动器", again_reads, [])
-
-    print("\n[跨零点维护窗（now=Day1 23:40、clock=Day2 00:05、end=Day2 02:00）：统一按 now 查账本，等开服再补跑]")
-    day1_now = T(4, 23, 40)
-    day2_start = T(5, 0, 5)
-    day2_end = T(5, 2)
-    win_mid = (T(4, 23), day2_end, "官方公告：09-04 23:00–09-05 02:00")
-    (ST / "ledger-2026-09-05.jsonl").unlink(missing_ok=True)
-    (ST / "ledger-2026-09-04.jsonl").write_text(
-        json.dumps({"script": "MaaEnd", "ok": False, "raw": {"maintenance": "官方公告"}}) + "\n"
-        + json.dumps({"script": "OK-WW", "ok": False, "raw": {"maintenance": "官方公告"}}) + "\n",
-        encoding="utf-8",
-    )
-    for game_name, script_name in (("终末地", "MaaEnd"), ("鸣潮", "OK-WW")):
-        gu.save_windows(ST, {game_name: win_mid})
-        gu.mark_pending(ST, game_name, "官方公告")
-        t_mid = [day2_start]
-        slept_mid, disp_at, killed_mid = [], [], []
-        gu.kill = lambda *names, _k=killed_mid: _k.extend(names)
-
-        def _mid_sleep(s, _t=t_mid, _sl=slept_mid):
-            _sl.append(s)
-            _t[0] += _td(seconds=s)
-
-        notes, probs, reran = gu.run_deferred(
-            cfg, now=day1_now, desk=FakeDesk([["开始游戏"]]),
-            dispatch=lambda s, _t=t_mid, _da=disp_at: _da.append((s, _t[0])) or (True, "ok"),
-            sleep=_mid_sleep, clock=lambda _t=t_mid: _t[0], stopping=lambda: False)
-        check(f"{game_name} 跨零点正常等开服（睡满 60 秒轮询 + 120 秒开服缓冲）",
-              (slept_mid.count(60) >= 115, 120 in slept_mid), (True, True))
-        check(f"{game_name} 仅在 02:00 开服且缓冲后才派发，不提前派发",
-              (reran, probs, len(disp_at) == 1 and disp_at[0][0] == script_name
-               and disp_at[0][1] >= day2_end + _td(seconds=120)),
-              ([script_name], [], True))
-        if game_name == "终末地":
-            check("终末地等开服期间先关掉客户端进程", "Endfield.exe" in killed_mid, True)
-        check(f"{game_name} 补跑后清掉登记", gu.pending(ST), {})
+    # Skip restoration on exception, empty pending & boot_check
+    mk_c = lambda: types.SimpleNamespace(state_dir=tmpdir(), automas_dir=None, maa_dir=None, maaend_dir=None, okww_dir=None)  # noqa: E731
+    c1, c2, c3 = mk_c(), mk_c(), mk_c()
+    gu._add_skip(c1.state_dir, _skip_rec(day="2026-09-04"))
+    gu.mark_pending(c1.state_dir, "明日方舟", "维护")
+    restored.clear()
+    with patched(gu, _prepare_until_ready=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))):
+        exc_m = _raised(gu.run_deferred, c1, now=T(4, 10, 30), desk=object(), dispatch=lambda s: (True, "ok"), sleep=lambda s: None)
+    r_exc = (exc_m.startswith("RuntimeError"), list(restored), gu.skips(c1.state_dir))
+    gu._add_skip(c2.state_dir, _skip_rec(day="2026-09-04"))
+    restored.clear()
+    gu.run_deferred(c2, now=T(4, 10, 30), desk=object())
+    r_emp = (list(restored), gu.skips(c2.state_dir))
+    restored.clear()
+    for ex in ({"day": "2026-09-04"}, {"queueId": "Q2", "queue": "晚班", "day": "2026-09-05"}, {"queueId": "Q3", "queue": "午班"}):
+        gu._add_skip(c3.state_dir, _skip_rec(**ex))
+    gu.boot_check(c3, budget_s=0, now=T(5, 8, 40), hint=lambda n: "", maint_sources={})
+    check("skip restoration on exception / empty / boot_check",
+          (r_exc, r_emp, sorted(restored, key=str), [r["queue"] for r in gu.skips(c3.state_dir)]),
+          ((True, [("MAA", "2026-09-04")], []), ([("MAA", "2026-09-04")], []),
+           sorted([("MAA", "2026-09-04"), ("MAA", None)], key=str), ["晚班"]))
 
 
-def _part_gameupdate_restore_paths():
-    """A script pulled from a queue for a game update goes back on every path."""
-    import types
-    from datetime import datetime
+# ------------------------------------------------------------ 6. efstart, MaaEnd windowed launch & collect_retry
 
-    from ark_relay.features import gameupdate as gu
-
-    def _cfg():
-        st = tmpdir()
-        return types.SimpleNamespace(state_dir=st, automas_dir=None, maa_dir=None, maaend_dir=None, okww_dir=None)
-
-    REC = {"queue": "早班", "queueId": "Q", "script": "MAA", "scriptId": "S", "position": 1}
-    restored = []
-    saved = gu.restore_skips
-
-    def _fake_restorer(rec):
-        restored.append((rec["script"], rec.get("day")))
-        return True
-
-    def _restore(state_dir, restorer=None, **kw):
-        return saved(state_dir, restorer=_fake_restorer, **kw)
-
-    gu.restore_skips = _restore
-    try:
-        print("[队列后那一步中途出错：摘掉的照样加回]")
-        cfg = _cfg()
-        gu._add_skip(cfg.state_dir, dict(REC, day="2026-09-04"))
-        gu.mark_pending(cfg.state_dir, "明日方舟", "维护")
-        real_prep = gu._prepare_until_ready
-        gu._prepare_until_ready = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))
-        try:
-            gu.run_deferred(cfg, now=datetime(2026, 9, 4, 10, 30, tzinfo=gu.SERVER_TZ), desk=object(),
-                            dispatch=lambda s: (True, "ok"), sleep=lambda s: None)
-            check("异常照样往外抛（由调用方报）", False, True)
-        except RuntimeError:
-            check("异常照样往外抛（由调用方报）", True, True)
-        finally:
-            gu._prepare_until_ready = real_prep
-        check("出错也加回了", (restored, gu.skips(cfg.state_dir)), ([("MAA", "2026-09-04")], []))
-
-        print("\n[总开关关着 / 没登记了：摘掉的也加回]")
-        restored.clear()
-        cfg = _cfg()
-        gu._add_skip(cfg.state_dir, dict(REC, day="2026-09-04"))
-        gu.run_deferred(cfg, now=datetime(2026, 9, 4, 10, 30, tzinfo=gu.SERVER_TZ), desk=object())
-        check("没登记：加回", [r[0] for r in restored], ["MAA"])
-
-        print("\n[开机：之前哪天摘掉没加回的先加回；今天摘的不动]")
-        restored.clear()
-        cfg = _cfg()
-        gu._add_skip(cfg.state_dir, dict(REC, day="2026-09-04"))
-        gu._add_skip(cfg.state_dir, dict(REC, queueId="Q2", queue="晚班", day="2026-09-05"))
-        gu._add_skip(cfg.state_dir, dict(REC, queueId="Q3", queue="午班"))          # written before records had a day
-        gu.boot_check(cfg, budget_s=0, now=datetime(2026, 9, 5, 8, 40, tzinfo=gu.SERVER_TZ),
-                      hint=lambda n: "", maint_sources={})
-        check("前一天的和没写日期的加回了", sorted(restored, key=str), sorted([("MAA", "2026-09-04"), ("MAA", None)], key=str))
-        check("今天摘的留着", [r["queue"] for r in gu.skips(cfg.state_dir)], ["晚班"])
-    finally:
-        gu.restore_skips = saved
-
-
-def _part_efstart_main():
-    """Endfield is started through the official launcher, never as Endfield.exe (2026-10-15)."""
-    import json
-
-    from ark_relay.features import efstart as ef
-    from ark_relay.features import efstart as setup
-
-    FX = fx_dir(Path(__file__), "fixtures") / "maaend-v2.33.0-launch"
-    BETA2 = fx_dir(Path(__file__), "gamesim") / "upstream" / "maaend-v2.33.0-beta.2"
-
-    class Probe:
-        """A start with nothing to do: the game is not running and the pretask exits 0."""
-
-        def __init__(self):
-            self.ran = []
-
-        def probes(self):
-            return ef.Probes(running=lambda names: set(), kill=lambda *n: True,
-                             run=lambda argv, cwd, timeout: (self.ran.append(argv), (0, ""))[1],
-                             wake=lambda: True, sleep=lambda s: None)
-
-    print("\n[一次开游戏：running.json 只在开的时候有；没说 MaaEnd 在哪 → 2]")
-    home = tmpdir() / "efstart"
-    home.mkdir()
-    md = tmpdir() / "maaend"
-    import shutil
-    shutil.copytree(FX, md)
-    (md / "agent").mkdir()
-    (md / "agent" / "go-service.exe").write_bytes(b"")
-    w = Probe()
-    seen = []
-
-    class _Lock:
-        def __init__(self, got):
-            self.got = got
-
-        def __call__(self, wait_s):
-            return self
-
-        def __enter__(self):
-            seen.append((home / ef.RUNNING).exists())
-            return self.got
-
-        def __exit__(self, *a):
-            return False
-
-    r = ef.run_once(home, "test", "", probes=w.probes(), single=_Lock(True))
-    check("没说 MaaEnd 在哪就是 2", r.code, ef.SETUP)
-    r = ef.run_once(home, "test", md, probes=w.probes(), single=_Lock(True))
-    check("说了就开（预任务退出 0 → 0）", (r.code, len(w.ran)), (ef.OK, 1))
-    check("结束后 running.json 没了", (home / ef.RUNNING).exists(), False)
-    r = ef.run_once(home, "test", md, probes=w.probes(), single=_Lock(False))
-    check("锁一直被别人占着 → 9", (r.code, len(w.ran)), (ef.BUSY, 1))
-
-    print("\n[看门狗：开游戏助手在等（running.json 的 PID 是 pythonw）→ 认得出]")
-    sd = tmpdir()
-    (sd / "efstart").mkdir()
-    (sd / "efstart" / ef.RUNNING).write_text(json.dumps({"pid": 4242}), encoding="utf-8")
-    check("PID 在、是 pythonw", ef.helper_alive(sd, [("pythonw.exe", 4242), ("MaaEnd.exe", 1)]), True)
-    check("PID 不在", ef.helper_alive(sd, [("MaaEnd.exe", 1)]), False)
-    check("PID 被别的程序用了", ef.helper_alive(sd, [("notepad.exe", 4242)]), False)
-
-    from ark_relay.features import maaend_watchdog
-
-    RUNNING = {"tasks": [{"task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "MaaEnd", "status": "运行"}}}}}}]}
-    procs = [("MaaEnd.exe", 100), ("pythonw.exe", 4242)]          # no go-service yet: tasks not started
-    clock = {"t": 1000.0}
-    killed = []
-    dbg = sd / "debug"
-    dbg.mkdir()
-    (dbg / "go-service.stderr.log").write_text("", encoding="utf-8")
-
-    class _N:
-        def send(self, *a, **k):
-            return []
-
-    dog = maaend_watchdog.Watchdog(_N(), dbg, clock=lambda: clock["t"], snapshot=lambda: RUNNING,
-                                   processes=lambda: procs, kill=lambda pid, img: killed.append(pid) or (True, ""),
-                                   plugin_paths=lambda: {}, active=True, state_dir=sd)
-    for _ in range(20):                       # 20 minutes waiting on the helper, no plugin, no log line
-        clock["t"] += 60
-        dog.tick(0, "")
-    check("助手在等的 20 分钟里不杀 MaaEnd", killed, [])
-    (sd / "efstart" / ef.RUNNING).unlink()
-    for _ in range(20):
-        clock["t"] += 60
-        dog.tick(0, "")
-    check("助手结束后照旧判（插件一直没起来 → 杀）", killed, [100])
-
-    print("\n[收集补跑：游戏由开游戏助手开，不再直接起 Endfield.exe]")
-    from ark_relay.features import collect_retry as cr
-    import types
-
-    md = tmpdir() / "maaend"
-    (md / "debug").mkdir(parents=True)
-    started, spawned = [], []
-    with patched(cr, _running=lambda names: {"MaaEnd.exe"}, _wait=lambda pred, seconds, step=3.0: pred() if seconds != 60 else True,
-                 api=lambda path, body=None, timeout=30: {"instances": {}} if "state" in path else [],
-                 mxu_port=lambda d: 12701,
-                 time=types.SimpleNamespace(sleep=lambda s: None, strftime=lambda f: "00:00:00", time=lambda: 0)), \
-            patched(ef, run_on_desktop=lambda state_dir, spawn, *a, **k: started.append(state_dir)
-                    or ef.Result(ef.SETUP, "开游戏的助手没装好")):
-        verdict, note = cr._bring_up_and_run(FX, ["AutoCollectRoute15"], {}, spawn=lambda exe, cwd, args: spawned.append(exe),
-                                             timeout=10, evidence=None, state_dir=sd)
-    check("经开游戏助手开", started, [sd])
-    check("没直接起任何程序", spawned, [])
-    check("助手没开起来就不补，说原因", note, "游戏没经官方启动器开起来：开游戏的助手没装好")
-
-    print("\n[run_on_desktop：用中继的 pythonw 起助手入口，等它的结果文件]")
-    sd2 = tmpdir()
-    (sd2 / "efstart").mkdir()
-    (sd2 / "efstart" / ef.TRAMPOLINE).write_text("# trampoline\n", encoding="utf-8")
-    calls = []
-
-    def fake_spawn(exe, cwd, args):
-        calls.append((Path(exe).name, args[0], args[1:3]))
-        res = Path(args[args.index("--result") + 1])
-        res.write_text(json.dumps({"code": 0, "reason": "终末地已经开着，没再开"}), encoding="utf-8")
-        return True
-
-    r = ef.run_on_desktop(sd2, fake_spawn, md, pythonw=Path("pythonw.exe"), sleep=lambda s: None)
-    check("起的是 pythonw 跑入口", calls, [("pythonw.exe", str(sd2 / "efstart" / ef.TRAMPOLINE), ("--caller", "relay"))])
-    check("拿到助手的结果", (r.code, r.reason), (ef.OK, "终末地已经开着，没再开"))
-    check("结果文件用完删掉", list((sd2 / "efstart").glob("result-*.json")), [])
-
-    print("\n[run_on_desktop：中继要停了就不再等助手（审计 11-08 A-23：这一等在主循环里，停机会被拖到强退）]")
-    polls = []
-    r = ef.run_on_desktop(sd2, lambda exe, cwd, args: True, md, pythonw=Path("pythonw.exe"),
-                          sleep=lambda s_: polls.append(s_), stopping=lambda: len(polls) >= 2)
-    check("停了：不判结论，回 STOPPED", (r.code, r.code in ef.RAN, len(polls)), (ef.STOPPED, False, 2))
-    check("STOPPED 不和助手的退出码撞号", ef.STOPPED not in (ef.OK, ef.SETUP, ef.PRETASK, ef.LAUNCHER, ef.TIMED_OUT,
-                                                          ef.UNREADABLE, ef.BUSY), True)
-
-    print("\n[_single：互斥锁用完，句柄关掉（PyHANDLE 自己的 Close）]")
-
-    class _H:
-        closed = False
-
-        def Close(self):  # noqa: N802
-            self.closed = True
-
-    h = _H()
-    fake_ev = types.SimpleNamespace(CreateMutex=lambda *a: h, WaitForSingleObject=lambda hh, ms: 0, WAIT_OBJECT_0=0,
-                                    WAIT_ABANDONED=0x80, ReleaseMutex=lambda hh: released.append(hh))
-    released = []
-    sys.modules["win32event"] = fake_ev
-    with ef._single(1) as got:
-        pass
-    check("拿到锁、放了锁、关了句柄", (got, released == [h], h.closed), (True, True, True))
-    h2 = _H()
-    fake_ev.CreateMutex = lambda *a: h2
-    fake_ev.WaitForSingleObject = lambda hh, ms: 0x102          # WAIT_TIMEOUT
-    with ef._single(1) as got:
-        pass
-    check("没等到锁：不放锁，照样关句柄", (got, h2.closed), (False, True))
-
-    print("\n[10-16：开游戏交还给调度程序自己的官方启动器方式（AUTO-MAS v5.7.0-beta.4 / #1394）]")
-    from ark_relay.core import texts
-    from ark_relay.features import commands
-
-    pyw = "C:\\Program Files\\ArkRelay\\runtime\\python\\pythonw.exe"
-    orig = {"id": "jw75pty", "customName": "▶️ 启动 Endfield.exe", "enabled": True,
-            "program": "D:\\endfield\\Hypergryph Launcher\\games\\Endfield Game\\Endfield.exe", "args": "",
-            "waitForExit": False, "skipIfRunning": True, "useCmd": False}
-    mas_entry = {"id": "automas-endfield", "program": "D:\\endfield\\Endfield.exe", "waitForExit": False}
-    ours = {"id": "jw75pty", "customName": "▶️ 经官方启动器启动终末地（中继）", "enabled": True, "program": pyw,
-            "args": '"C:\\ProgramData\\ark-relay\\state\\efstart\\efstart.py" --caller maaend',
-            "waitForExit": True, "skipIfRunning": False, "useCmd": False}
-    doc = {"instances": [{"name": "automas", "preActions": [dict(mas_entry), dict(ours)]}]}
-    changed, removed = setup.remove_preactions(doc)
-    check("母本里中继那条（id 是 jw75pty，不是 ark-efstart）删掉了", (changed, [a["id"] for a in removed]), (True, ["jw75pty"]))
-    check("调度程序自己那条原样留着", doc["instances"][0]["preActions"], [mas_entry])
-    check("再删一次不变", setup.remove_preactions(doc), (False, []))
-    check("没有往母本里加任何东西的入口了", hasattr(setup, "rewrite_preactions"), False)
-
-    root, lroot, game_dir, game_exe = _launcher_tree(setup)
-
-    print("\n[调度程序找启动器的规矩，照它 endfield_launcher.py 的写法]")
-    check("游戏本体：往上找到 Launcher.exe 加带 Games.exe 的版本文件夹",
-          Path(str(setup.launcher_for(game_exe)).replace("\\", "/")), lroot / "Launcher.exe")
-    home = root / "state" / "efstart"
-    home.mkdir(parents=True)
-    cmd = home / "start-endfield.cmd"
-    cmd.write_text("@echo off\r\n", encoding="utf-8")
-    check("10-16 那样指着批处理：找不到（调度程序就是这样拒绝的）", setup.launcher_for(str(cmd)), None)
-    check("指定 Games.exe：换成上两层的 Launcher.exe",
-          Path(str(setup.launcher_for(str(cmd), str(lroot / "1.6.0" / "Games.exe"))).replace("\\", "/")),
-          lroot / "Launcher.exe")
-    check("指定别的程序：不算", setup.launcher_for(game_exe, str(game_dir / "Endfield.exe")), None)
-    (lroot / "1.6.0" / "Games.exe").unlink()
-    check("没有版本文件夹：不认（Launcher.exe 这个名字太常见）", setup.launcher_for(game_exe), None)
-    (lroot / "1.6.0" / "Games.exe").write_text("", encoding="utf-8")
-
-    print("\n[install：路径改回游戏本体、由 MaaEnd 开窗口（10-17）、等待改回、母本里的助手删掉；再跑不写；restore 不放回直接开]")
-    automas = root / "automas"
-    cfgdir = automas / "data" / "59da8762" / "Default" / "ConfigFile"
-    cfgdir.mkdir(parents=True)
-    master = cfgdir / "mxu-MaaEnd.json"
-    master.write_text(json.dumps({"instances": [{"name": "automas", "tasks": [],
-                                                  "preActions": [dict(mas_entry), dict(ours)]}]},
-                                 ensure_ascii=False, indent=2), encoding="utf-8")
-    (home / ef.TARGET).write_text(json.dumps({
-        "game": game_exe, "launcher": str(lroot / "Launcher.exe"), "cmd": str(cmd),
-        "trampoline": str(home / ef.TRAMPOLINE),
-        "original": {"preactions": [dict(orig, program=game_exe)], "game_path": game_exe, "wait_time": 60}}),
-        encoding="utf-8")
-    mas = {"data": {"s1": {"Info": {"Name": "MaaEnd", "Path": str(FX)},
-                           "Game": {"Path": str(cmd), "LaunchMode": "Launcher", "LauncherPath": "",
-                                    "Arguments": "", "WaitTime": 180, "ControllerType": "Win32-Front",
-                                    "SetResolution": True, "CloseOnFinish": True, "RestoreDisplayType": "Fullscreen",
-                                    "RestoreResolution": "1920x1080"}}}}
-    writes = []
-
-    def fake_mas(path, body=None, timeout=20):
-        if path == "/api/scripts/get":
-            return json.loads(json.dumps(mas))
-        if path == "/api/scripts/update":
-            writes.append(body)
-            for k, v in body["data"].items():
-                mas["data"][body["scriptId"]][k].update(v)
-            return {"code": 200}
-        raise AssertionError(path)
-
-    cfg = types.SimpleNamespace(state_dir=root / "state", automas_dir=automas, maaend_dir=None)
-    with patched(commands, _mas=fake_mas):
-        ok, notes = setup.install(cfg, code_root=Path("C:/relay/versions/7"))
-        g = mas["data"]["s1"]["Game"]
-        check("全部对上", ok, True)
-        check("调度程序的终末地路径改回游戏本体（不再是批处理）", g["Path"], game_exe)
-        check("启动方式是由 MaaEnd 开（窗口设置本来就对）", g["LaunchMode"], "MaaEnd")
-        check("启动器路径留空，让调度程序自己找", g["LauncherPath"], "")
-        check("等待改回原来的 60 秒（不再提到 180）", g["WaitTime"], 60)
-        check("写的只有路径、启动方式和等待（窗口设置本来就对，没写）",
-              sorted(k for w in writes for k in w["data"]["Game"]), ["LaunchMode", "Path", "WaitTime"])
-        back = json.loads(master.read_text(encoding="utf-8"))["instances"][0]["preActions"]
-        check("母本读回来：只剩调度程序自己那条，没有助手，也没放回直接开 Endfield.exe", back, [mas_entry])
-        check("开游戏助手的入口还在（中继自己的补采集要用）",
-              repr(str(Path("C:/relay/versions/7"))) in (home / ef.TRAMPOLINE).read_text(encoding="utf-8"), True)
-        tgt = json.loads((home / ef.TARGET).read_text(encoding="utf-8"))
-        check("记录里不再有批处理", "cmd" in tgt, False)
-        check("原来的值一个没丢", tgt["original"]["game_path"], game_exe)
-        n_writes, master_text = len(writes), master.read_text(encoding="utf-8")
-        ok2, notes2 = setup.install(cfg, code_root=Path("C:/relay/versions/7"))
-        check("再跑一次：照样全好、什么都不说", (ok2, notes2), (True, []))
-        check("再跑一次：调度程序没再写", len(writes), n_writes)
-        check("再跑一次：母本没再写", master.read_text(encoding="utf-8"), master_text)
-
-        g["LaunchMode"] = "Client"
-        ok3, _ = setup.install(cfg, code_root=Path("C:/relay/versions/7"))
-        check("启动方式被改成直接开：改回由 MaaEnd 开", (ok3, g["LaunchMode"]), (True, "MaaEnd"))
-
-        # 「启动器启动」 (MaaEnd without its launcher pretask: the fallback) needs AUTO-MAS's own rule to find it.
-        mas["data"]["s1"]["Info"]["Path"] = str(BETA2)
-        (lroot / "1.6.0" / "Games.exe").unlink()
-        ok4, notes4 = setup.install(cfg, code_root=Path("C:/relay/versions/7"))
-        check("经官方启动器开、调度程序找不到启动器：不算好，说清楚它会拒绝开终末地",
-              (ok4, g["LaunchMode"], any(texts.ENDFIELD_NO_LAUNCHER in n for n in notes4)), (False, "Launcher", True))
-        check("这句是人话", texts.plain(texts.ENDFIELD_NO_LAUNCHER), [])
-        (lroot / "1.6.0" / "Games.exe").write_text("", encoding="utf-8")
-        mas["data"]["s1"]["Info"]["Path"] = str(FX)
-        check("Wave-2 已移除不再使用的 efstart.restore 死代码", hasattr(setup, "restore"), False)
-
-    print("\n[开机和调度程序升级后都核对一遍]")
+def _part_efstart_and_windowed_launch():
+    """Endfield launcher helper, watchdog grace, maaend_launch, efstart.install, start_via_maaend & collect_retry."""
     import boot_stages
-    from ark_relay.features import selfcheck
-    seen = []
-    setup.install = lambda c, **k: (seen.append(c) or (True, []))
-    selfcheck.report_contract = lambda *a, **k: None
-    # The backend answers here (boot_stages.await_backend asks it before install()).
-    commands.mas_up = lambda: True
-    boot_stages._contract_after_update("CFG", None, _WarnLog(), "v5.7.0-beta.4")
-    check("调度程序升级后（开机那次核对是对着旧版的）再核对一遍", seen, ["CFG"])
-    setup.install = lambda c, **k: (False, ["一句"])
-    lg = _WarnLog()
-    boot_stages._contract_after_update("CFG", None, lg, "v5.7.0-beta.4")
-    check("没对上：一条 WARNING（进群）", len(lg.warned), 1)
-
-
-def _part_maaend_windowed_start():  # noqa: C901
-    """Endfield starts windowed through MaaEnd's own launcher pretask, and goes back to fullscreen (10-17).
-    """
-    import json
-    import shutil
-    import types
-
-    HERE = Path(__file__).resolve().parent
-
     from ark_relay.core import texts
-    from ark_relay.features import efstart as ef
-    from ark_relay.features import efstart as setup
-    from ark_relay.features import collect_retry as cr
-    from ark_relay.features import commands
-    try:
-        from ark_relay.features import maaend_launch as ml
-    except ImportError:                 # the code before this change
-        ml = None
-
-    # Names this change brings in, looked up so the file runs (and fails check by check) on the code before it.
-    NO_MAAEND_START = getattr(texts, "ENDFIELD_NO_MAAEND_START", "\0 not defined")
-    PRETASK = getattr(ef, "PRETASK", -5)
+    from ark_relay.features import collect_retry as cr, commands, efstart as ef, maaend_launch as ml, maaend_watchdog, selfcheck
 
     FX = fx_dir(HERE, "fixtures") / "maaend-v2.33.0-launch"
-    BETA2 = fx_dir(HERE, "gamesim") / "upstream" / "maaend-v2.33.0-beta.2"     # still the old GameSetting pretask
-    MACHINE_ARGS = ('{"LaunchGamePCRegion":"CN","LaunchGamePCLauncherPath":"Auto","LaunchGamePCGameSetting":"Yes",'
-                    '"LaunchGamePCLanguage":"Unchanged","LaunchGamePCDisplayType":"Window","LaunchGamePCResolution":"1280x720",'
-                    '"LaunchGamePCGraphicsQuality":"Unchanged","LaunchGamePCFrameRate":"Unchanged","LaunchGamePCAutoHDR":"Unchanged"}')
-    RESTORE = {"CloseGamePC": {"attach": {"ApplyGameSetting": True, "GameSettingRegion": "CN",
-                                          "GameSettingLanguage": "Unchanged", "GameSettingDisplayType": "Fullscreen",
-                                          "ResolutionWidth": 1920, "ResolutionHeight": 1080}}}
+    BETA2 = fx_dir(HERE, "gamesim") / "upstream" / "maaend-v2.33.0-beta.2"
+    MACHINE_ARGS = (
+        '{"LaunchGamePCRegion":"CN","LaunchGamePCLauncherPath":"Auto","LaunchGamePCGameSetting":"Yes",'
+        '"LaunchGamePCLanguage":"Unchanged","LaunchGamePCDisplayType":"Window","LaunchGamePCResolution":"1280x720",'
+        '"LaunchGamePCGraphicsQuality":"Unchanged","LaunchGamePCFrameRate":"Unchanged","LaunchGamePCAutoHDR":"Unchanged"}'
+    )
+    RESTORE = {"CloseGamePC": {"attach": {
+        "ApplyGameSetting": True, "GameSettingRegion": "CN", "GameSettingLanguage": "Unchanged",
+        "GameSettingDisplayType": "Fullscreen", "ResolutionWidth": 1920, "ResolutionHeight": 1080,
+    }}}
 
-    def maaend_copy(edit=None) -> Path:
-        """The fixture MaaEnd in a temp folder, with go-service.exe where AUTO-MAS finds it."""
-        d = tmpdir() / "maaend"
-        shutil.copytree(FX, d)
-        (d / "agent").mkdir()
-        (d / "agent" / "go-service.exe").write_bytes(b"")
-        if edit:
-            edit(d)
-        return d
+    class _Desk:
+        def __init__(self, *, game=False, code=0):
+            self.game, self.code, self.events = game, code, []
 
-    def edit_json(path: Path, fn) -> None:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        fn(data)
-        path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        def probes(self):
+            def _run(argv, cwd, timeout):
+                self.events.append(("run", argv, cwd, timeout))
+                if self.code == 0:
+                    self.game = True
+                return self.code, "failed" if self.code else ""
+            return ef.Probes(
+                running=lambda n: {x for x in n if x == "Endfield.exe" and self.game},
+                kill=lambda *n: (self.events.append(("kill",) + n),
+                                 setattr(self, "game", self.game and "Endfield.exe" not in n), True)[2],
+                run=_run, wake=lambda: self.events.append(("wake",)) or True, sleep=lambda s: None,
+            )
 
-    def pretask_copy(fn) -> Path:
-        """A fixture MaaEnd copy with fn applied to its LaunchGamePC pretask."""
-        return maaend_copy(lambda d: edit_json(d / "tasks" / "pretasks" / "LaunchGamePC.json", fn))
+    # 1. run_once, helper_alive + Watchdog, run_on_desktop + STOPPED & _single mutex
+    home, md = tmpdir() / "efstart", _maaend_copy(FX)
+    home.mkdir()
+    lock = lambda got: (lambda w: contextlib.nullcontext(got))  # noqa: E731
+    sd = _write_files(tmpdir(), {"efstart/running.json": json.dumps({"pid": 4242}),
+                                 "efstart/efstart.py": "# t\n", "debug/go-service.stderr.log": ""})
+    snap = {"tasks": [{"task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "MaaEnd", "status": "运行"}}}}}}]}
+    clk, killed = [1000.0], []
+    dog = maaend_watchdog.Watchdog(
+        types.SimpleNamespace(send=lambda *a, **k: []), sd / "debug", clock=lambda: clk[0], snapshot=lambda: snap,
+        processes=lambda: [("MaaEnd.exe", 100), ("pythonw.exe", 4242)],
+        kill=lambda pid, img: killed.append(pid) or (True, ""), plugin_paths=lambda: {}, active=True, state_dir=sd,
+    )
+    for _ in range(20):
+        clk[0] += 60
+        dog.tick(0, "")
+    k_alive = list(killed)
+    (sd / "efstart" / ef.RUNNING).unlink()
+    for _ in range(20):
+        clk[0] += 60
+        dog.tick(0, "")
+    (sd / "efstart" / ef.RUNNING).write_text(json.dumps({"pid": 4242}), encoding="utf-8")
+    sp_c, polls = [], []
+    def fake_sp(exe, cwd, args):
+        sp_c.append((Path(exe).name, args))
+        Path(args[args.index("--result") + 1]).write_text(json.dumps({"code": 0, "reason": "ok"}), encoding="utf-8")
+        return True
+    r_d = ef.run_on_desktop(sd, fake_sp, md, pythonw=Path("pythonw.exe"), sleep=lambda s: None)
+    r_st = ef.run_on_desktop(sd, lambda *a: True, md, pythonw=Path("pythonw.exe"),
+                             sleep=polls.append, stopping=lambda: len(polls) >= 2)
+    class _H:
+        closed = False
+        def Close(self):  # noqa: N802
+            self.closed = True
+    h1, h2, rel = _H(), _H(), []
+    sys.modules["win32event"] = types.SimpleNamespace(
+        CreateMutex=lambda *a: h1, WaitForSingleObject=lambda h, ms: 0,
+        WAIT_OBJECT_0=0, WAIT_ABANDONED=0x80, ReleaseMutex=rel.append,
+    )
+    with ef._single(1) as g1:
+        pass
+    sys.modules["win32event"].CreateMutex = lambda *a: h2
+    sys.modules["win32event"].WaitForSingleObject = lambda h, ms: 0x102
+    with ef._single(1) as g2:
+        pass
+    check("run_once, Watchdog grace, run_on_desktop & _single mutex", (
+        ef.run_once(home, "t", "", probes=_Desk().probes(), single=lock(True)).code,
+        ef.run_once(home, "t", md, probes=_Desk().probes(), single=lock(True)).code, (home / ef.RUNNING).exists(),
+        ef.run_once(home, "t", md, probes=_Desk().probes(), single=lock(False)).code,
+        ef.helper_alive(sd, [("pythonw.exe", 4242)]), ef.helper_alive(sd, [("notepad.exe", 4242)]), k_alive, killed,
+        sp_c[0][0], sp_c[0][1][0], sp_c[0][1][1:3], sp_c[0][1][sp_c[0][1].index("--maaend") + 1], r_d.code,
+        list((sd / "efstart").glob("result-*.json")), r_st.code, r_st.code in ef.RAN, len(polls),
+        ef.STOPPED not in (ef.OK, ef.SETUP, ef.PRETASK, ef.LAUNCHER, ef.TIMED_OUT, ef.UNREADABLE, ef.BUSY),
+        (g1, rel == [h1], h1.closed, g2, h2.closed),
+    ), (ef.SETUP, ef.OK, False, ef.BUSY, True, False, [], [100], "pythonw.exe", str(sd / "efstart" / ef.TRAMPOLINE),
+        ("--caller", "relay"), str(md), ef.OK, [], ef.STOPPED, False, 2, True, (True, True, True, False, True)))
 
-    print("[maaend_launch: MaaEnd v2.33.0's own files give exactly what AUTO-MAS sent on 10-17]")
-    check("maaend_launch exists", ml is not None)
-    if ml is not None:
-        plan, why = ml.launch_plan(FX, "Win32-Front")
-        check("the pretask's program as declared", (plan or {}).get("exec"), "agent/go-service")
-        check("arguments: --pretask LaunchGamePC + the machine's 11:31:05 options, byte for byte",
-              (plan or {}).get("args"), ["--pretask", "LaunchGamePC", MACHINE_ARGS])
-        d = maaend_copy()
-        check("its program: agent/go-service.exe in the MaaEnd folder (.exe added as AUTO-MAS adds it)",
-              ml.executable(d, "agent/go-service"), d / "agent" / "go-service.exe")
-        check("no program there: None", ml.executable(tmpdir(), "agent/go-service"), None)
-        check("CloseGamePC override: fullscreen 1920x1080, both sizes, region/language as its defaults",
-              ml.restore_override(FX), (RESTORE, ""))
-        check("the machine's controller Win32-Front: everything there", ml.check(FX, "Win32-Front"), "")
+    # 2. remove_preactions, launcher_for, maaend_launch & stored_override
+    mas_e = {"id": "automas-endfield", "program": r"D:\endfield\Endfield.exe", "waitForExit": False}
+    ours = {"id": "jw75pty", "customName": "▶️ 经官方启动器启动终末地（中继）", "enabled": True,
+            "program": r"C:\py\pythonw.exe", "args": '"C:\\state\\efstart\\efstart.py" --caller maaend', "waitForExit": True}
+    doc = {"instances": [{"name": "automas", "preActions": [dict(mas_e), dict(ours)]}]}
+    ch, rem = ef.remove_preactions(doc)
+    root, lroot, gdir, gexe = _launcher_tree(ef)
+    h_dir = _write_files(root / "state" / "efstart", {"start-endfield.cmd": "@echo off\r\n"})
+    cmd = h_dir / "start-endfield.cmd"
+    (lroot / "1.6.0" / "Games.exe").unlink()
+    no_ver = ef.launcher_for(gexe)
+    (lroot / "1.6.0" / "Games.exe").write_text("")
+    pre_cp = lambda fn: _maaend_copy(FX, lambda d_: _edit_json(d_ / "tasks" / "pretasks" / "LaunchGamePC.json", fn))  # noqa: E731
+    plan, _ = ml.launch_plan(FX, "Win32-Front")
+    refs = [
+        ml.check(FX, "ADB"), ml.check(FX, ""), ml.check(BETA2, "Win32-Front"), ml.check(tmpdir() / "no", "Win32-Front"),
+        ml.check(pre_cp(lambda j: j["option"]["LaunchGamePCResolution"]["cases"][0].update(name="1280*720")), "Win32-Front"),
+        ml.check(pre_cp(lambda j: j["option"]["LaunchGamePCDisplayType"]["cases"].pop(0)), "Win32-Front"),
+        ml.check(_maaend_copy(FX, lambda d_: _edit_json(
+            d_ / "tasks" / "CloseGamePC.json",
+            lambda j: j["option"]["CloseGamePCGameSettingResolution"]["pipeline_override"]["CloseGamePC"]["attach"].pop("ResolutionHeight"),
+        )), "Win32-Front"),
+        ml.check(_maaend_copy(FX, lambda d_: _edit_json(d_ / "interface.json", lambda j: j["import"].pop())), "Win32-Front"),
+        *[ml.check(pre_cp(lambda j, _o=o, _v=v: j["option"][_o].update(default_case=_v)), "Win32-Front")
+          for o, v in (("LaunchGamePCDisplayType", "Fullscreen"), ("LaunchGamePCResolution", "1920x1080"),
+                       ("LaunchGamePCRegion", "Global"), ("LaunchGamePCLauncherPath", "Manual"))],
+    ]
+    mk_ov = lambda *ovs: {"instances": [{"id": f"i{n}", "tasks": [{"taskName": "__MXU_PRETASK__LaunchGamePC", "optionValues": ov}]} for n, ov in enumerate(ovs)]}  # noqa: E731
+    ov_bad = [ml.stored_override(x) for x in (
+        mk_ov({"LaunchGamePCDisplayType": {"type": "select", "caseName": "Fullscreen"}}),
+        mk_ov({"LaunchGamePCResolution": {"type": "select", "value": "1920x1080"}}),
+        mk_ov({}, {"LaunchGamePCRegion": {"type": "select", "caseName": "Global"}}),
+        mk_ov({"LaunchGamePCLauncherPath": {"type": "select", "caseName": "Manual"}}),
+        mk_ov({"LaunchGamePCDisplayType": "Window"}), None,
+    )]
+    check("remove_preactions, launcher_for, maaend_launch & stored_override", (
+        ch, [a["id"] for a in rem], doc["instances"][0]["preActions"], ef.remove_preactions(doc),
+        [n for n in ("rewrite_preactions", "restore", "_ensure_d3d11", "_toggle_d3d11", "D3D11_BOX_FROM_START", "box_brightness") if hasattr(ef, n)],
+        Path(str(ef.launcher_for(gexe)).replace("\\", "/")), ef.launcher_for(str(cmd)),
+        Path(str(ef.launcher_for(str(cmd), str(lroot / "1.6.0" / "Games.exe"))).replace("\\", "/")),
+        ef.launcher_for(gexe, str(gdir / "Endfield.exe")), no_ver,
+        (plan or {}).get("exec"), (plan or {}).get("args"), ml.executable(md, "agent/go-service"), ml.executable(tmpdir(), "agent/go-service"),
+        ml.restore_override(FX), ml.check(FX, "Win32-Front"),
+        bool(ml.launch_plan(pre_cp(lambda j: j["option"]["LaunchGamePCDisplayType"].update(default_case="Fullscreen")))[0]),
+        all(refs), [texts.plain(v) for v in refs if texts.plain(v)],
+        ml.stored_override({"instances": [{"tasks": []}]}),
+        ml.stored_override(mk_ov({"LaunchGamePCGameSetting": {"type": "switch", "value": False}})),
+        ml.stored_override(mk_ov({"LaunchGamePCDisplayType": {"type": "select", "caseName": "Window"},
+                                  "LaunchGamePCResolution": {"type": "select", "caseName": "1280x720"},
+                                  "LaunchGamePCRegion": {"type": "select", "caseName": "CN"},
+                                  "LaunchGamePCLauncherPath": {"type": "select", "caseName": "Auto"}})),
+        all(ov_bad), [texts.plain(v) for v in ov_bad if texts.plain(v)],
+    ), (True, ["jw75pty"], [mas_e], (False, []), [], lroot / "Launcher.exe", None, lroot / "Launcher.exe", None, None,
+        "agent/go-service", ["--pretask", "LaunchGamePC", MACHINE_ARGS], md / "agent" / "go-service.exe", None,
+        (RESTORE, ""), "", True, True, [], "", "", "", True, []))
 
-        print("\n[a MaaEnd that cannot do it: refused with a plain reason, nothing guessed]")
-        reasons = {
-            "controller ADB": ml.check(FX, "ADB"),
-            "no controller set": ml.check(FX, ""),
-            "v2.33.0-beta.2 (GameSetting, no LaunchGamePC)": ml.check(BETA2, "Win32-Front"),
-            "no MaaEnd folder": ml.check(tmpdir() / "nothing", "Win32-Front"),
-            "1280x720 renamed": ml.check(pretask_copy(
-                lambda j: j["option"]["LaunchGamePCResolution"]["cases"][0].update(name="1280*720")), "Win32-Front"),
-            "Window case gone": ml.check(pretask_copy(
-                lambda j: j["option"]["LaunchGamePCDisplayType"]["cases"].pop(0)), "Win32-Front"),
-            "CloseGamePC without the height attach": ml.check(maaend_copy(lambda d: edit_json(
-                d / "tasks" / "CloseGamePC.json",
-                lambda j: j["option"]["CloseGamePCGameSettingResolution"]["pipeline_override"]["CloseGamePC"]["attach"]
-                .pop("ResolutionHeight"))), "Win32-Front"),
-            "CloseGamePC gone": ml.check(maaend_copy(lambda d: edit_json(
-                d / "interface.json", lambda j: j["import"].pop())), "Win32-Front"),
-        }
-        # AUTO-MAS sends only LaunchGamePCGameSetting (AutoProxy.py:2199-2207 @fdfb0fd); every other
-        # option is LaunchGamePC.json's default case, so a default that is not the window case starts
-        # the game that way even though the case still exists.
-        for opt, other in (("LaunchGamePCDisplayType", "Fullscreen"), ("LaunchGamePCResolution", "1920x1080"),
-                           ("LaunchGamePCRegion", "Global"), ("LaunchGamePCLauncherPath", "Manual")):
-            reasons[f"{opt} default {other}"] = ml.check(pretask_copy(
-                lambda j, o=opt, v=other: j["option"][o].update(default_case=v)), "Win32-Front")
-        planned = "" if ml.launch_plan(pretask_copy(
-            lambda j: j["option"]["LaunchGamePCDisplayType"].update(default_case="Fullscreen")))[0] else "refused"
-        check("the relay's own start sends every value itself: a changed default does not stop it", planned, "")
-        for what, why in reasons.items():
-            check(f"{what}: refused", bool(why), True)
-        check("every reason is plain Chinese", {w: texts.plain(r) for w, r in reasons.items() if texts.plain(r)}, {})
+    # 3. efstart.install migration, ordering, idempotency, fallback alerts & _contract_after_update
+    automas = _write_files(root / "automas", {
+        "data/59da8762/Default/ConfigFile/mxu-MaaEnd.json": json.dumps(
+            {"instances": [{"name": "automas", "tasks": [], "preActions": [dict(mas_e), dict(ours)]}]}
+        ),
+    })
+    master = automas / "data" / "59da8762" / "Default" / "ConfigFile" / "mxu-MaaEnd.json"
+    (h_dir / ef.TARGET).write_text(json.dumps({
+        "game": gexe, "launcher": str(lroot / "Launcher.exe"), "cmd": str(cmd),
+        "trampoline": str(h_dir / ef.TRAMPOLINE), "original": {"game_path": gexe, "wait_time": 60},
+    }), encoding="utf-8")
+    BEFORE = {"ControllerType": "Win32-Front", "LaunchMode": "Launcher", "Path": str(cmd), "LauncherPath": "", "WaitTime": 180,
+              "SetResolution": False, "CloseOnFinish": True, "RestoreDisplayType": "Window", "RestoreResolution": "Off",
+              "RestoreResolutionWidth": 1920, "RestoreResolutionHeight": 1080, "IfAutoUpdate": False}
+    mas, writes, refuse = {"data": {"59da8762": {"Info": {"Name": "MaaEnd", "Path": str(FX)}, "Game": dict(BEFORE)}}}, [], set()
 
-        print("\n[a stored __MXU_PRETASK__LaunchGamePC entry in AUTO-MAS's MaaEnd config overrides the defaults]")
-        stored = getattr(ml, "stored_override", None)
-        check("maaend_launch.stored_override exists", callable(stored))
-        if callable(stored):
-            def doc(*ovs):
-                return {"instances": [{"id": f"i{n}", "tasks": [{"taskName": "__MXU_PRETASK__LaunchGamePC",
-                                                                "optionValues": ov}]} for n, ov in enumerate(ovs)]}
-            check("no entry (AUTO-MAS adds an empty one): fine", stored({"instances": [{"tasks": []}]}), "")
-            check("only the switch AUTO-MAS writes itself: fine",
-                  stored(doc({"LaunchGamePCGameSetting": {"type": "switch", "value": False}})), "")
-            check("the same window values stored: fine", stored(doc({
-                "LaunchGamePCDisplayType": {"type": "select", "caseName": "Window"},
-                "LaunchGamePCResolution": {"type": "select", "caseName": "1280x720"},
-                "LaunchGamePCRegion": {"type": "select", "caseName": "CN"},
-                "LaunchGamePCLauncherPath": {"type": "select", "caseName": "Auto"}})), "")
-            overrides = {
-                "DisplayType Fullscreen stored": stored(doc({"LaunchGamePCDisplayType": {"type": "select", "caseName": "Fullscreen"}})),
-                "Resolution 1920x1080 stored as value": stored(doc({"LaunchGamePCResolution": {"type": "select", "value": "1920x1080"}})),
-                "Region Global in a second instance": stored(doc({}, {"LaunchGamePCRegion": {"type": "select", "caseName": "Global"}})),
-                "LauncherPath Manual stored": stored(doc({"LaunchGamePCLauncherPath": {"type": "select", "caseName": "Manual"}})),
-                "an entry AUTO-MAS cannot read": stored(doc({"LaunchGamePCDisplayType": "Window"})),
-                "no config to read": stored(None),
-            }
-            for what, why in overrides.items():
-                check(f"{what}: refused", bool(why), True)
-            check("every reason is plain Chinese", {w: texts.plain(r) for w, r in overrides.items() if texts.plain(r)}, {})
-
-    # ─────────────────────────── efstart_setup.install ───────────────────────────
-
-    print("\n[efstart_setup: AUTO-MAS on 「MaaEnd 启动」 with the four window settings, written before the mode]")
-    root, lroot, _, game_exe = _launcher_tree(setup)
-    automas = root / "automas"
-    cfgdir = automas / "data" / "59da8762" / "Default" / "ConfigFile"
-    cfgdir.mkdir(parents=True)
-    (cfgdir / "mxu-MaaEnd.json").write_text(json.dumps({"instances": [{"name": "automas", "preActions": []}]}),
-                                            encoding="utf-8")
-    home = root / "state" / "efstart"
-    home.mkdir(parents=True)
-    (home / ef.TARGET).write_text(json.dumps({"game": game_exe, "original": {"game_path": game_exe, "wait_time": 60}}),
-                                  encoding="utf-8")
-    BEFORE = {"ControllerType": "Win32-Front", "LaunchMode": "Launcher", "Path": game_exe, "LauncherPath": "",
-              "WaitTime": 60, "SetResolution": False, "CloseOnFinish": True, "RestoreDisplayType": "Window",
-              "RestoreResolution": "Off", "RestoreResolutionWidth": 1920, "RestoreResolutionHeight": 1080,
-              "IfAutoUpdate": False}
-    mas = {"data": {"59da8762": {"Info": {"Name": "MaaEnd", "Path": str(FX)}, "Game": dict(BEFORE)}}}
-    writes, refuse = [], set()
-
-    def fake_mas(path, body=None, timeout=20):
-        if path == "/api/queue/get":    # commands.mas_up: the backend answers (boot_stages.await_backend)
+    def fmas(path, body=None, timeout=20):
+        if path == "/api/queue/get":
             return {"code": 200, "data": {}}
         if path == "/api/scripts/get":
             return json.loads(json.dumps(mas))
-        if path == "/api/scripts/update":
-            (k, v), = body["data"]["Game"].items()
+        for k, v in body["data"]["Game"].items():
             if k in refuse:
                 return {"code": 500, "message": "正在运行, 无法更新配置项"}
             writes.append((k, v))
             mas["data"][body["scriptId"]]["Game"][k] = v
-            return {"code": 200}
-        raise AssertionError(path)
+        return {"code": 200}
 
-    cfg = types.SimpleNamespace(state_dir=root / "state", automas_dir=automas, maaend_dir=None)
-    game = mas["data"]["59da8762"]["Game"]
-    with patched(commands, _mas=fake_mas):
-        ok, notes = setup.install(cfg, code_root=Path("C:/relay/versions/7"))
-        check("all done", ok, True)
-        check("LaunchMode MaaEnd and the four settings as run on 10-17",
-              {k: game[k] for k in ("LaunchMode", "SetResolution", "CloseOnFinish", "RestoreDisplayType", "RestoreResolution")},
-              {"LaunchMode": "MaaEnd", "SetResolution": True, "CloseOnFinish": True,
-               "RestoreDisplayType": "Fullscreen", "RestoreResolution": "1920x1080"})
-        check("written: the three that differed, then the mode last",
-              writes, [("SetResolution", True), ("RestoreDisplayType", "Fullscreen"), ("RestoreResolution", "1920x1080"),
-                       ("LaunchMode", "MaaEnd")])
-        check("nothing else touched (path, launcher path, wait, the custom size)",
-              {k: game[k] for k in BEFORE if k not in ("LaunchMode", "SetResolution", "RestoreDisplayType", "RestoreResolution")},
-              {k: v for k, v in BEFORE.items() if k not in ("LaunchMode", "SetResolution", "RestoreDisplayType",
-                                                             "RestoreResolution")})
-        n = len(writes)
-        check("run again: all done, nothing said", setup.install(cfg, code_root=Path("C:/relay/versions/7")), (True, []))
-        check("run again: nothing written", len(writes), n)
-
+    cfg, g = types.SimpleNamespace(state_dir=root / "state", automas_dir=automas, maaend_dir=None), mas["data"]["59da8762"]["Game"]
+    with patched(commands, _mas=fmas):
+        ok1, _ = ef.install(cfg, code_root=Path("C:/relay/versions/7"))
+        tgt = json.loads((h_dir / ef.TARGET).read_text(encoding="utf-8"))
+        nw1, mt1 = len(writes), master.read_text(encoding="utf-8")
+        tramp_ok = repr(str(Path("C:/relay/versions/7"))) in (h_dir / ef.TRAMPOLINE).read_text(encoding="utf-8")
+        ok2, n2 = ef.install(cfg, code_root=Path("C:/relay/versions/7"))
+        nw2, mt2 = len(writes), master.read_text(encoding="utf-8")
+        g["LaunchMode"] = "Client"
+        ok_cl, mode_cl = ef.install(cfg, code_root=Path("C:/relay/versions/7"))[0], g["LaunchMode"]
         (lroot / "1.6.0" / "Games.exe").unlink()
-        ok, notes = setup.install(cfg, code_root=Path("C:/relay/versions/7"))
-        check("「MaaEnd 启动」 and AUTO-MAS's own launcher rule finds nothing: fine (MaaEnd finds it itself)",
-              (ok, [x for x in notes if texts.ENDFIELD_NO_LAUNCHER in x]), (True, []))
-        (lroot / "1.6.0" / "Games.exe").write_text("", encoding="utf-8")
-
-        print("\n[MaaEnd cannot start it windowed: back to 「启动器启动」, and the group hears it]")
+        ok_ng = ef.install(cfg, code_root=Path("C:/relay/versions/7"))[0]
         mas["data"]["59da8762"]["Info"]["Path"] = str(BETA2)
-        ok, notes = setup.install(cfg, code_root=Path("C:/relay/versions/7"))
-        check("not done", ok, False)
-        check("LaunchMode back to Launcher", game["LaunchMode"], "Launcher")
-        check("said why, naming what an unticked box then does", any(NO_MAAEND_START in x for x in notes))
-        check("that sentence is plain", texts.plain(NO_MAAEND_START), [])
-        import boot_stages
-        lg = _WarnLog()
-        boot_stages._endfield_launch(cfg, lg, "开机")
-        check("at boot: one WARNING (errwatch pushes it to the group) naming it",
-              (len(lg.warned), NO_MAAEND_START in (lg.warned or [""])[0]), (1, True))
-        check("…said again at the next boot while it lasts (not an INFO note)",
-              (boot_stages._endfield_launch(cfg, lg, "开机"), len(lg.warned)), (None, 2))
+        ok_b, nb = ef.install(cfg, code_root=Path("C:/relay/versions/7"))
+        (lroot / "1.6.0" / "Games.exe").write_text("")
+        lg_w = _WarnLog()
+        boot_stages._endfield_launch(cfg, lg_w, "开机")
+        boot_stages._endfield_launch(cfg, lg_w, "开机")
+        check("efstart.install migration, idempotency, Client repair & BETA2 fallback", (
+            ok1, g["Path"], g["WaitTime"], g["SetResolution"], g["RestoreDisplayType"], g["RestoreResolution"],
+            writes.index(("RestoreResolution", "1920x1080")) < writes.index(("LaunchMode", "MaaEnd")),
+            json.loads(mt1)["instances"][0]["preActions"], "cmd" in tgt, tgt["original"]["game_path"], tramp_ok,
+            ok2, n2, nw2 == nw1, mt2 == mt1, (ok_cl, mode_cl), ok_ng,
+            (ok_b, g["LaunchMode"], any(texts.ENDFIELD_NO_MAAEND_START in x for x in nb), any(texts.ENDFIELD_NO_LAUNCHER in x for x in nb)),
+            texts.plain(texts.ENDFIELD_NO_MAAEND_START) + texts.plain(texts.ENDFIELD_NO_LAUNCHER),
+            len(lg_w.warned), texts.ENDFIELD_NO_MAAEND_START in lg_w.warned[0],
+        ), (True, gexe, 60, True, "Fullscreen", "1920x1080", True, [mas_e], False, gexe, True, True, [], True, True,
+            (True, "MaaEnd"), True, (False, "Launcher", True, True), [], 2, True))
 
-        print("\n[MaaEnd's default is not the window: AUTO-MAS would start it fullscreen, so 「启动器启动」 stays]")
-        game.update(BEFORE)
-        lg.warned.clear()
-        mas["data"]["59da8762"]["Info"]["Path"] = str(pretask_copy(
-            lambda j: j["option"]["LaunchGamePCDisplayType"].update(default_case="Fullscreen")))
-        ok, notes = setup.install(cfg, code_root=Path("C:/relay/versions/7"))
-        check("DisplayType default Fullscreen: not done, still 「启动器启动」", (ok, game["LaunchMode"]), (False, "Launcher"))
-        check("…and said", any(NO_MAAEND_START in x for x in notes))
-        boot_stages._endfield_launch(cfg, lg, "开机")
-        check("…as a WARNING at boot", (len(lg.warned), NO_MAAEND_START in (lg.warned or [""])[0]), (1, True))
+        for lbl, prep in (
+            ("default Fullscreen", lambda: mas["data"]["59da8762"]["Info"].update(
+                Path=str(pre_cp(lambda j: j["option"]["LaunchGamePCDisplayType"].update(default_case="Fullscreen"))))),
+            ("stored Fullscreen", lambda: (
+                mas["data"]["59da8762"]["Info"].update(Path=str(FX)),
+                master.write_text(json.dumps(mk_ov({"LaunchGamePCDisplayType": {"type": "select", "caseName": "Fullscreen"}})), encoding="utf-8"),
+            )),
+            ("refused RestoreResolution", lambda: (
+                mas["data"]["59da8762"]["Info"].update(Path=str(FX)), master.write_text(mt1, encoding="utf-8"), refuse.add("RestoreResolution"),
+            )),
+        ):
+            g.update({**BEFORE, "Path": gexe, "WaitTime": 60})
+            prep()
+            of, nf = ef.install(cfg, code_root=Path("C:/relay/versions/7"))
+            refuse.clear()
+            check(f"fallback {lbl}", (of, g["LaunchMode"], any(texts.ENDFIELD_NO_MAAEND_START in x for x in nf)), (False, "Launcher", True))
+        master.write_text(json.dumps(mk_ov({
+            "LaunchGamePCDisplayType": {"type": "select", "caseName": "Window"},
+            "LaunchGamePCGameSetting": {"type": "switch", "value": False},
+        })), encoding="utf-8")
+        check("stored Window allows MaaEnd", (ef.install(cfg, code_root=Path("C:/relay/versions/7"))[0], g["LaunchMode"]), (True, "MaaEnd"))
 
-        print("\n[AUTO-MAS's MaaEnd config stores a fullscreen pretask value: 「启动器启动」 stays]")
-        mas["data"]["59da8762"]["Info"]["Path"] = str(FX)
-        mfile = cfgdir / "mxu-MaaEnd.json"
-        plain_master = mfile.read_text(encoding="utf-8")
+    seen_i, lg_c = [], _WarnLog()
+    with patched(selfcheck, report_contract=lambda *a, **k: None), patched(commands, mas_up=lambda: True):
+        with patched(ef, install=lambda c, **k: seen_i.append(c) or (True, [])):
+            boot_stages._contract_after_update("CFG", None, _WarnLog(), "v5.7.0-beta.4")
+        with patched(ef, install=lambda c, **k: (False, ["一句"])):
+            boot_stages._contract_after_update("CFG", None, lg_c, "v5.7.0-beta.4")
+    check("_contract_after_update install hook", (seen_i, len(lg_c.warned)), (["CFG"], 1))
 
-        def stored_master(ov):
-            mfile.write_text(json.dumps({"instances": [{"name": "automas", "preActions": [], "tasks": [
-                {"taskName": "__MXU_PRETASK__LaunchGamePC", "enabled": False, "optionValues": ov}]}]}), encoding="utf-8")
-        stored_master({"LaunchGamePCDisplayType": {"type": "select", "caseName": "Fullscreen"}})
-        ok, notes = setup.install(cfg, code_root=Path("C:/relay/versions/7"))
-        check("stored DisplayType Fullscreen: not done, still 「启动器启动」", (ok, game["LaunchMode"]), (False, "Launcher"))
-        check("…and said", any(NO_MAAEND_START in x for x in notes))
-        stored_master({"LaunchGamePCDisplayType": {"type": "select", "caseName": "Window"},
-                       "LaunchGamePCGameSetting": {"type": "switch", "value": False}})
-        ok, notes = setup.install(cfg, code_root=Path("C:/relay/versions/7"))
-        check("stored Window (the same as the default): 「MaaEnd 启动」", (ok, game["LaunchMode"]), (True, "MaaEnd"))
-        mfile.write_text(plain_master, encoding="utf-8")
+    # 4. start_via_maaend & collect_retry._bring_up_and_run / maybe_run
+    w0, w_op, w_nx = _Desk(), _Desk(game=True), _Desk()
+    r0, r_op = ef.start_via_maaend(md, w0.probes()), ef.start_via_maaend(md, w_op.probes())
+    r_fl, r_to = ef.start_via_maaend(md, _Desk(code=1).probes()), ef.start_via_maaend(md, _Desk(code=None).probes())
+    r_nx = ef.start_via_maaend(_maaend_copy(FX, lambda d_: (d_ / "agent" / "go-service.exe").unlink()), w_nx.probes())
+    r_b2 = ef.start_via_maaend(BETA2, _Desk().probes())
+    check("start_via_maaend wake/kill/exit/timeout/setup", (
+        r0.code, w0.events, [e[0] for e in w_op.events], r_op.code,
+        (r_fl.code, r_fl.code in ef.RAN), (r_to.code, r_to.code in ef.RAN),
+        (r_nx.code, r_nx.code in ef.RAN, w_nx.events), r_b2.code, texts.plain(r_b2.reason),
+    ), (ef.OK, [("wake",), ("run", [str(md / "agent" / "go-service.exe"), "--pretask", "LaunchGamePC", MACHINE_ARGS], str(md), 240)],
+        ["kill", "wake", "run"], ef.OK, (ef.PRETASK, True), (ef.TIMED_OUT, True), (ef.SETUP, False, []), ef.SETUP, []))
 
-        print("\n[a window setting AUTO-MAS refuses: the mode is not switched]")
-        mas["data"]["59da8762"]["Info"]["Path"] = str(FX)
-        game.update(BEFORE)
-        refuse.add("RestoreResolution")
-        ok, notes = setup.install(cfg, code_root=Path("C:/relay/versions/7"))
-        check("not done, still 「启动器启动」", (ok, game["LaunchMode"]), (False, "Launcher"))
-        check("…and said", any(NO_MAAEND_START in x for x in notes))
-        refuse.clear()
+    CLOSE_LN = ('[2026-10-17 11:33:31.200][INF][Px1][Tx2][Utils/EventDispatcher.hpp][L65][MaaNS::EventDispatcher::notify] '
+                '!!!OnEventNotify!!! [handle=true] [msg=Tasker.Task.{}] '
+                '[details={{"entry":"CloseGamePC","hash":"","task_id":200000002,"uuid":""}}]')
 
-        print("\n[restore 已按 Wave-2 清理移除]")
-        setup.install(cfg, code_root=Path("C:/relay/versions/7"))
-        check("restore 已移除", hasattr(setup, "restore"), False)
-
-    # ─────────────────────────── efstart: the relay's own start ───────────────────────────
-
-    print("\n[efstart: the relay's own start runs MaaEnd's pretask on the desktop and checks its exit code]")
-    has_flow = hasattr(ef, "start_via_maaend")
-    check("efstart starts the game through MaaEnd's pretask", has_flow)
-    check("nothing in efstart ticks the DirectX 11 box any more",
-          [n for n in ("_ensure_d3d11", "_toggle_d3d11", "D3D11_BOX_FROM_START", "box_brightness") if hasattr(ef, n)], [])
-
-    class Desk:
-        """The machine as the helper sees it: processes, the pretask's exit code, the display."""
-
-        def __init__(self, *, game=False, code=0):
-            self.game, self.code, self.events = game, code, []
-
-        def running(self, names):
-            return {n for n in names if n == "Endfield.exe" and self.game}
-
-        def kill(self, *names):
-            self.events.append(("kill",) + names)
-            self.game = self.game and "Endfield.exe" not in names
-            return True
-
-        def run(self, argv, cwd, timeout):
-            self.events.append(("run", argv, cwd, timeout))
-            if self.code == 0:
-                self.game = True
-            return self.code, "launcher pipeline failed" if self.code else ""
-
-        def wake(self):
-            self.events.append(("wake",))
-            return True
-
-        def probes(self):
-            return ef.Probes(running=self.running, kill=self.kill, run=self.run, wake=self.wake, sleep=lambda s: None)
-
-    if has_flow:
-        md = maaend_copy()
-        w = Desk()
-        r = ef.start_via_maaend(md, w.probes())
-        check("exit 0: OK", r.code, ef.OK)
-        check("woke the display, then ran go-service.exe --pretask LaunchGamePC <the 10-17 options> "
-              "from the MaaEnd folder with AUTO-MAS's 240 s",
-              w.events, [("wake",), ("run", [str(md / "agent" / "go-service.exe"), "--pretask", "LaunchGamePC", MACHINE_ARGS],
-                                    str(md), 240)])
-        w = Desk(game=True)
-        r = ef.start_via_maaend(md, w.probes())
-        check("game already open: closed first (the pretask would skip the window), then started",
-              ([e[0] for e in w.events], r.code), (["kill", "wake", "run"], ef.OK))
-        w = Desk(code=1)
-        r = ef.start_via_maaend(md, w.probes())
-        check("exit 1: failed, and counted as a start that ran (window settings written)",
-              (r.code, r.code in ef.RAN), (ef.PRETASK, True))
-        w = Desk(code=None)
-        check("past 240 s: timed out, also counted as ran", (lambda x: (x.code, x.code in ef.RAN))(
-            ef.start_via_maaend(md, w.probes())), (ef.TIMED_OUT, True))
-        w = Desk()
-        r = ef.start_via_maaend(maaend_copy(lambda d: (d / "agent" / "go-service.exe").unlink()), w.probes())
-        check("no go-service.exe: refused before anything runs", (r.code, r.code in ef.RAN, w.events), (ef.SETUP, False, []))
-        r = ef.start_via_maaend(BETA2, Desk().probes())
-        check("a MaaEnd without the pretask: refused", r.code, ef.SETUP)
-        check("every reason is plain", [texts.plain(x) for x in (r.reason,) if texts.plain(x)], [])
-        check("no MaaEnd folder given: refused", ef.run_once(tmpdir(), "relay", "", probes=Desk().probes()).code, ef.SETUP)
-
-        sd = tmpdir()
-        (sd / "efstart").mkdir()
-        (sd / "efstart" / ef.TRAMPOLINE).write_text("# trampoline\n", encoding="utf-8")
-        calls = []
-
-        def fake_spawn(exe, cwd, args):
-            calls.append(args)
-            Path(args[args.index("--result") + 1]).write_text(json.dumps({"code": 0, "reason": "ok"}), encoding="utf-8")
-            return True
-        r = ef.run_on_desktop(sd, fake_spawn, md, pythonw=Path("pythonw.exe"), sleep=lambda s: None)
-        check("run_on_desktop hands the helper the MaaEnd folder",
-              (r.code, calls[0][calls[0].index("--maaend") + 1] if calls and "--maaend" in calls[0] else None),
-              (ef.OK, str(md)))
-
-    # ─────────────────────────── collect_retry ───────────────────────────
-
-    print("\n[collect_retry: the game starts the same way, and fullscreen is written back before MaaEnd closes]")
-    CLOSE_LINE = ('[2026-10-17 11:33:31.200][INF][Px1][Tx2][Utils/EventDispatcher.hpp][L65][MaaNS::EventDispatcher::notify] '
-                  '!!!OnEventNotify!!! [handle=true] [msg=Tasker.Task.{}] '
-                  '[details={{"entry":"CloseGamePC","hash":"","task_id":200000002,"uuid":""}}]')
-
-    class MXU:
-        def __init__(self, md, close="Succeeded"):
-            self.md, self.close, self.calls = md, close, []
-            (md / "debug").mkdir(exist_ok=True)
-            (md / "debug" / "maafw.log").write_text("", encoding="utf-8")
+    class _MXU:
+        def __init__(self, d_, close="Succeeded"):
+            self.d, self.close, self.calls = d_, close, []
+            _write_files(d_, {"debug/maafw.log": ""})
 
         def __call__(self, path, body=None, timeout=30):
             self.calls.append((path, body))
@@ -2578,854 +1664,853 @@ def _part_maaend_windowed_start():  # noqa: C901
             if path.startswith("/maa/windows"):
                 return [{"handle": 4242}]
             if path.endswith("/tasks/start") and body["tasks"][0]["entry"] == "CloseGamePC" and self.close:
-                with (self.md / "debug" / "maafw.log").open("a", encoding="utf-8") as fh:
-                    fh.write(CLOSE_LINE.format(self.close) + "\n")
+                with (self.d / "debug" / "maafw.log").open("a", encoding="utf-8") as fh:
+                    fh.write(CLOSE_LN.format(self.close) + "\n")
             return {}
 
         def entries(self):
             return [(p.rsplit("/", 1)[-1], b["tasks"][0]["entry"] if p.endswith("/tasks/start") else None)
                     for p, b in self.calls if p.endswith(("/tasks/start", "/agent/stop"))]
 
-    def retry(md, mxu, started=None):
-        seen, got = [], {}
-        with patched(cr, _running=lambda names: {"MaaEnd.exe"}, _wait=lambda pred, seconds, step=3.0: bool(pred()),
-                     api=mxu, mxu_port=lambda d: 12701,
+    def run_retry(d_, mxu, started=None):
+        sr_, spr_, gr_ = [], [], {}
+        with patched(cr, _running=lambda n: {"MaaEnd.exe"}, _wait=lambda p, s, step=3.0: bool(p()),
+                     api=mxu, mxu_port=lambda _: 12701,
                      time=types.SimpleNamespace(sleep=lambda s: None, strftime=lambda f: "00:00:00", time=lambda: 0)), \
-                patched(ef, run_on_desktop=lambda state_dir, spawn, *a, **k: (seen.append((state_dir,) + a) or
-                                                                              (started or ef.Result(ef.OK, "开了")))):
-            verdict, note = cr._bring_up_and_run(md, ["AutoCollectRoute15"], {}, spawn=lambda *a: None, timeout=10,
-                                                 evidence=got, state_dir="SD")
-        return seen, note, got
+             patched(ef, run_on_desktop=lambda sd_, sp_, *a, **k: sr_.append((sd_,) + a) or (started or ef.Result(ef.OK, "ok"))):
+            _, nr_ = cr._bring_up_and_run(d_, ["AutoCollectRoute15"], {}, spawn=lambda e, c, a: spr_.append(e),
+                                          timeout=10, evidence=gr_, state_dir="SD")
+        return sr_, spr_, nr_, gr_
 
-    md = maaend_copy()
-    mxu = MXU(md)
-    seen, note, got = retry(md, mxu)
-    check("the helper is given the MaaEnd folder", seen, [("SD", md)])
-    check("gathering, the gathering's agents stop, CloseGamePC, then its agents stop",
-          mxu.entries(), [("start", "AutoCollectSchedule"), ("stop", None), ("start", "CloseGamePC"), ("stop", None)])
-    close_body = next((b for p, b in mxu.calls if p.endswith("/tasks/start") and b["tasks"][0]["entry"] == "CloseGamePC"), None)
-    check("CloseGamePC carries the fullscreen 1920x1080 override",
-          json.loads(close_body["tasks"][0]["pipeline_override"]) if close_body else None, RESTORE)
-    check("…with MaaEnd's agents (CloseGameAction lives in go-service)",
-          [a["child_exec"] for a in (close_body or {}).get("agent_configs", [])], ["agent/go-service", "agent/cpp-algo"])
-    check("succeeded: nothing to add", (note, got.get("not_restored")), ("", None))
-
-    md = maaend_copy()
-    seen, note, got = retry(md, MXU(md, close="Failed"))
-    check("CloseGamePC failed: the note says fullscreen was not written back", "没改回全屏" in note)
-    check("…and maybe_run hears of it", bool(got.get("not_restored")))
-    check("…in plain words", texts.plain(note), [])
-
-    md = maaend_copy()
-    seen, note, got = retry(md, MXU(md), ef.Result(PRETASK, "MaaEnd 开游戏没成功（退出码 1）"))
-    check("the pretask ran and failed: no window, nothing to close it with; said", ("没改回全屏" in note, bool(got)),
-          (True, True))
-    md = maaend_copy()
-    seen, note, got = retry(md, MXU(md), ef.Result(ef.SETUP, "开游戏的助手没装好"))
-    check("the pretask never ran: nothing about fullscreen", ("没改回全屏" in note, got), (False, {}))
-    md = maaend_copy(lambda d: edit_json(d / "interface.json", lambda j: j["import"].pop()))
-    seen, note, got = retry(md, MXU(md))
-    check("a MaaEnd that cannot write fullscreen back: the game is not started at all", (seen, bool(note)), ([], True))
-
-    print("\n[maybe_run: every route walked but fullscreen not back → a WARNING (the group); otherwise none]")
-
-    def outcome(not_restored):
-        from datetime import datetime as _dt
-        sd = tmpdir()
-        zh = json.loads((fx_dir(HERE, "fixtures") / "collect-retry-2026-09-11" / "zh_cn.json").read_text(encoding="utf-8"))
-        sent = []
+    mxu = _MXU(md)
+    sr, spr, nr, gr = run_retry(md, mxu)
+    cb = next((b for p, b in mxu.calls if p.endswith("/tasks/start") and b["tasks"][0]["entry"] == "CloseGamePC"), None)
+    _, _, n_cf, g_cf = run_retry(_maaend_copy(FX), _MXU(_maaend_copy(FX), close="Failed"))
+    _, _, n_pf, g_pf = run_retry(_maaend_copy(FX), _MXU(_maaend_copy(FX)), ef.Result(ef.PRETASK, "退出码 1"))
+    _, _, n_sf, g_sf = run_retry(_maaend_copy(FX), _MXU(_maaend_copy(FX)), ef.Result(ef.SETUP, "没装好"))
+    s_nr, _, n_nr, _ = run_retry(_maaend_copy(FX, lambda d_: _edit_json(d_ / "interface.json", lambda j: j["import"].pop())),
+                                 _MXU(_maaend_copy(FX)))
+    zh, mr_res = json.loads((fx_dir(HERE, "fixtures") / "collect-retry-2026-09-11" / "zh_cn.json").read_text(encoding="utf-8")), []
+    for not_r in (True, False):
+        sd_m, sent_m, h_m = tmpdir(), [], Grab()
         eng = types.SimpleNamespace(
-            cfg=types.SimpleNamespace(state_dir=sd, maaend_dir=str(sd), history_dir=str(sd), automas_dir=None),
-            state=types.SimpleNamespace(read_ledger=lambda d: [], mark_incomplete=lambda *a: True,
-                                        clear_incomplete_items=lambda *a: True),
-            notifier=types.SimpleNamespace(send=lambda t, b, **kw: sent.append((t, kw.get("alert", False))) or []),
-            _scripts_running=lambda: False)
-
-        def fake_retry(*a, evidence=None, **k):
-            if not_restored and evidence is not None:
-                evidence["not_restored"] = "MaaEnd 关游戏时没能把显示设置写回"
-            return {"AutoCollectRoute15": True}, ""
-        h = Grab()
-        cr.log.addHandler(h)
+            cfg=types.SimpleNamespace(state_dir=sd_m, maaend_dir=str(sd_m), history_dir=str(sd_m), automas_dir=None),
+            state=types.SimpleNamespace(read_ledger=lambda d_: [], mark_incomplete=lambda *a: True, clear_incomplete_items=lambda *a: True),
+            notifier=types.SimpleNamespace(send=lambda t, b, **kw: sent_m.append((t, kw.get("alert", False))) or []),
+            _scripts_running=lambda: False,
+        )
+        cr.log.addHandler(h_m)
         try:
-            with patched(cr, latest_gathering_run=lambda entries, hist, labels: ({"run_id": "r1"}, ["AutoCollectRoute15"]),
-                         run_retry=fake_retry, _locale=lambda d: zh):
-                cr.maybe_run(eng, now=_dt(2026, 10, 17, 21, 0).astimezone(), day="2026-10-17")
+            with patched(cr, latest_gathering_run=lambda *a: ({"run_id": "r1"}, ["AutoCollectRoute15"]), _locale=lambda _: zh,
+                         run_retry=lambda *a, evidence=None, _nr=not_r, **k: (
+                             evidence.__setitem__("not_restored", "没写回") if (_nr and evidence is not None) else None,
+                             ({"AutoCollectRoute15": True}, ""))[1]):
+                cr.maybe_run(eng, now=datetime(2026, 10, 17, 21, 0).astimezone(), day="2026-10-17")
         finally:
-            cr.log.removeHandler(h)
-        return [x for x in h.lines if "全屏" in x], sent
-
-    warned, sent = outcome(True)
-    check("not back: one WARNING", len(warned), 1)
-    check("补跑走通直推企微群（排查首趟失败）", sent, [(texts.COLLECT_RETRY_OK, True)])
-    check("back: no WARNING", outcome(False)[0], [])
-
-
-
-def _part_automas_backend_match():
-    """Only AUTO-MAS's own main.py is the backend; a failed OpenProcess tries the next match (audit s15 #3).
-    """
-    import ast
-    import re
-
-    _stub_win32(*WIN32)
-
-    from ark_relay.features import automas_keeper as automas_procs
-    from ark_relay.features import commands
-
-    line = (fx_dir(Path(__file__), "fixtures") / "okww_argv_20261012.log").read_text(encoding="utf-8")
-    okww_script = ast.literal_eval(re.search(r"(\[.*?\])", line).group(1))[0]
-    OKWW = rf"D:\ark\okww\data\apps\ok-ww\python\python.exe {okww_script}"
-    BACKEND = r"D:\ark\automas\runtime\environment\venv\Scripts\python.exe main.py"
-    check("record: OK-WW runs a main.py", okww_script.endswith("main.py"), True)
-
-    commands.mas_up = lambda: (_ for _ in ()).throw(AssertionError("the list was readable"))
-
-    print("[后台没在跑、只有鸣潮脚本在跑：不算后台在跑]")
-    automas_procs._python_processes = lambda: [(25244, OKWW)]
-    check("_automas_running", automas_procs._automas_running(), False)
-    opened = []
-
-    def _open(access, inherit, pid):
-        opened.append(pid)
-        return f"handle:{pid}"
-
-    automas_procs.win32api.OpenProcess = _open
-    check("_automas_handle does not adopt OK-WW", automas_procs._automas_handle(), None)
-    check("OK-WW's pid never opened", opened, [])
-
-    print("[后台在跑：认得出]")
-    automas_procs._python_processes = lambda: [(25244, OKWW), (5088, BACKEND)]
-    check("_automas_running", automas_procs._automas_running(), True)
-    check("_automas_handle takes the backend", automas_procs._automas_handle(), "handle:5088")
-    automas_procs._python_processes = lambda: [(6000, "d:/ARK/AutoMAS/repo/Main.py")]
-    check("forward slashes and case do not matter", automas_procs._automas_running(), True)
-
-    print("[第一个匹配打不开：接着试下一个]")
-    opened.clear()
-
-    def _open_second(access, inherit, pid):
-        opened.append(pid)
-        if pid == 4100:
-            raise OSError("access denied / gone")
-        return f"handle:{pid}"
-
-    automas_procs.win32api.OpenProcess = _open_second
-    automas_procs._python_processes = lambda: [(4100, BACKEND), (5088, BACKEND)]
-    check("the second match is attached", automas_procs._automas_handle(), "handle:5088")
+            cr.log.removeHandler(h_m)
+        mr_res.append((len([x for x in h_m.lines if "全屏" in x]), sent_m))
+    check("collect_retry fullscreen restore & maybe_run", (
+        sr, spr, mxu.entries(), json.loads(cb["tasks"][0]["pipeline_override"]),
+        [a["child_exec"] for a in cb["agent_configs"]], nr, gr.get("not_restored"),
+        "没改回全屏" in n_cf and bool(g_cf.get("not_restored")) and not texts.plain(n_cf),
+        "没改回全屏" in n_pf and bool(g_pf),
+        "没改回全屏" not in n_sf and g_sf == {} and n_sf == "游戏没经官方启动器开起来：没装好",
+        s_nr == [] and bool(n_nr), mr_res,
+    ), ([("SD", md)], [], [("start", "AutoCollectSchedule"), ("stop", None), ("start", "CloseGamePC"), ("stop", None)],
+        RESTORE, ["agent/go-service", "agent/cpp-algo"], "", None, True, True, True, True,
+        [(1, [(texts.COLLECT_RETRY_OK, True)]), (0, [(texts.COLLECT_RETRY_OK, True)])]))
 
 
-def _part_automas_boot_one_alarm():
-    """One AUTO-MAS start failure at boot is one group message (audit s23 F2, 10-13)."""
-    import time
-    import types
-    from datetime import datetime, timezone
+# ------------------------------------------------------------ 7. AUTO-MAS keeper, boot revival & single alarm
 
+def _part_automas_keeper_and_boot():
+    """AUTO-MAS backend match (vs OK-WW & no-wmic), ensure_automas grace/kill/stop, single boot alarm & wrap-up."""
     _stub_win32(*WIN32_COM)
-
-    import boot_stages
-    from ark_relay.core import texts
-    from ark_relay.features import errwatch
-    from ark_relay.features import okww_overlay
-    from ark_relay.features import commands, phone, phone as phone_channel
-    from ark_relay.features import preupdate
-
-    from _fakes import Notes5
-
-    class Notes(Notes5):
-        def alarms(self) -> list[str]:
-            return [t for t, _, alert in self.sent if alert]
-
-    REC = _capture(logging.getLogger(errwatch.ARK), _LogGrab())
-
-    def pushed_by_errwatch() -> list[str]:
-        """WARNING / ERROR lines errwatch would push: not marked as already in the group."""
-        return [r.getMessage() for r in REC.records if r.levelno >= logging.WARNING
-                and not getattr(r, errwatch.PUSHED, False) and not getattr(r, errwatch.RECOVERED, False)]
-
-    # AUTO-MAS never answers; a fake clock so the 120 s wait costs nothing.
-    clock = {"t": 0.0}
-
-    def advance(s):
-        clock["t"] += s
-
-    class FakeBox:
-        def __init__(self, topic, pin, state_dir, cos=None):
-            self.topic, self.cos, self.enabled = topic, cos, True
-            self.quota = phone.Quota(state_dir)
-            self.last_error = ""
-
-        def publish(self, body):
-            return True
-
-        def fetch(self):
-            return []
-
-        def listen(self, on_cmd, stop, **kw):
-            pass
-
-    from _fakes import FakeHb
-
-    def fake_make_phone_cmd(*a, **k):
-        def run(body):
-            pass
-        run.drain = lambda: None
-        return run
-
-    with patched(boot_stages.time, sleep=advance, monotonic=lambda: clock["t"]):
-        commands.mas_up = lambda: False
-        boot_stages.shell_running = lambda: False
-        boot_stages._revive_automas = lambda: None
-        boot_stages._stop_requested = lambda: False
-        phone.Mailbox, phone.Heartbeat = FakeBox, FakeHb
-        phone.state_payload = lambda cfg, state_dir: {"at": 1}
-        phone_channel._make_phone_cmd = fake_make_phone_cmd
-
-        print("[boot: AUTO-MAS does not come up after the revival]")
-        sd = tmpdir()
-        cfg = types.SimpleNamespace(phone_topic="topic-abc", phone_pin="8964", state_dir=sd,
-                                    cos_secret_id="", cos_secret_key="", cos_bucket="", cos_region="")
-        engine = types.SimpleNamespace(scripts_running=lambda: False, _started_at=datetime.now(timezone.utc))
-        notes = Notes()
-        log = logging.getLogger("ark.test_preupdate")
-        phone_channel._start_phone_channel(types.SimpleNamespace(stop_event=None), cfg, engine, notes, log)
-        time.sleep(0.05)               # the listener thread
-        # Only the AUTO-MAS ones: the fake state payload fails a machine check of its own.
-        down = [t for t in notes.alarms() if "AUTO-MAS" in t]
-        loud = [m for m in pushed_by_errwatch() if "AUTO-MAS" in m]
-        check("the 🔌 alarm went out once", down, [texts.AUTOMAS_DOWN])
-        check("errwatch has nothing more to push for it", loud, [])
-        check("so the group gets one message", len(down) + len(loud), 1)
-        check("the ERROR line is still in relay.log (selfcheck reads 「秒内…仍不通」)",
-              any("秒内接口仍不通" in r.getMessage() for r in REC.records), True)
-
-        print("[the morning pre-update right after: no second wait, one problem line]")
-        REC.records.clear()
-        ensured: list[int] = []
-        real_ensure = boot_stages.ensure_automas
-        boot_stages.ensure_automas = lambda *a, **k: ensured.append(1) or real_ensure(*a, **k)
-        asked = {"automas": 0, "okww": 0}
-
-        def run_automas(*a, problems=None, **k):
-            asked["automas"] += 1
-            problems.append("AUTO-MAS 预更新：接口不通，没查到版本")
-            return ""
-
-        def run_okww(*a, problems=None, **k):
-            asked["okww"] += 1
-            return ""
-
-        preupdate.wanted_today = lambda *a, **k: True
-        preupdate.should_run = lambda *a, **k: True
-        marks: list[bool] = []
-        preupdate.mark_run = lambda state_dir, now, clean: marks.append(clean)
-        preupdate.run_automas, preupdate.run_okww = run_automas, run_okww
-        okww_overlay.retry_pending = lambda *a, **k: None
-        okww_overlay.drift_line = lambda *a, **k: ""
-        boot_stages._seconds_to_next_queue = lambda automas_dir, now: 3600.0
-        t0 = clock["t"]
-        notes = Notes()
-        pcfg = types.SimpleNamespace(automas_dir=None, okww_dir=Path("okww"), state_dir=None)
-        boot_stages._stage_preupdate(pcfg, notes, log)
-        check("no second ensure_automas", ensured, [])
-        check("no second 150 + 120 s wait", clock["t"] - t0, 0.0)
-        check("the AUTO-MAS item is skipped, OK-WW still runs", asked, {"automas": 0, "okww": 1})
-        check("no second 「仍不通」 ERROR", any("仍不通" in r.getMessage() for r in REC.records), False)
-        unconfirmed = [t for t in notes.alarms() if t.startswith(texts.unconfirmed("预更新", 1)[:6])]
-        check("one 「没能确认」 alarm with one line", unconfirmed, [texts.unconfirmed("预更新", 1)])
-        check("the day's pre-update is not clean (tried again next boot)", marks, [False])
-
-
-
-def _part_automas_boot_revival():
-    """The boot-time revival must wait for a shell that is already starting, kill the
-runtime as well when it does restart, and the keeper must not go blind without wmic.
-    """
-    import types
-
-    _stub_win32(*WIN32_COM)
-
-
     import boot_stages
     import service
-    from ark_relay.features import automas_keeper as automas_procs
-    from ark_relay.features import commands
-    from ark_relay.features import errwatch
-    from ark_relay.core import texts
-
-    _real_sleep, _real_monotonic = boot_stages.time.sleep, boot_stages.time.monotonic
-    boot_stages.time.sleep = lambda s: None
-    clock = {"t": 0.0}
-    boot_stages.time.monotonic = lambda: clock["t"]
-
-    def _tick(seconds):
-        """Every sleep(3) inside _wait_for_api advances the fake clock."""
-        def sleep(s):
-            clock["t"] += s
-        boot_stages.time.sleep = sleep
-
-    _tick(3)
-    # The win32 stubs above answer every call with a truthy object, which would make
-    # errwatch.system_shutting_down() read "going down"; the stop signal is driven
-    # explicitly by the cases below.
-    boot_stages._stop_requested = lambda: False
-    revived = []
-    boot_stages._revive_automas = lambda: revived.append(clock["t"])
-
-    _levels = _capture(service.log, Rows())     # ensure_automas's lines (logger ark.service)
-
-    def loud():
-        """The first lines of the WARNING / ERROR lines errwatch pushes to the group."""
-        return [m.splitlines()[0] for lv, m in _levels.rows if lv in ("WARNING", "ERROR")]
-
-    def _api(up_after):
-        """mas_up() answers True once the fake clock passes `up_after` seconds."""
-        return lambda: clock["t"] >= up_after
-
-    print("[窗口已在、接口还没开：等它，不杀]")
-    clock["t"] = 0; revived.clear()
-    boot_stages.shell_running = lambda: True
-    commands.mas_up = _api(30)
-    check("等到接口开了就返回 True", boot_stages.ensure_automas(timeout=120, grace=150), True)
-    check("没有杀过一次", revived, [])
-    check("等了约 30 秒", 27 <= clock["t"] <= 33)
-
-    print("\n[窗口在但宽限期内接口一直不开：宽限期满才杀、再等 timeout]")
-    clock["t"] = 0; revived.clear(); _levels.rows.clear()
-    commands.mas_up = _api(10**9)
-    check("最终返回 False", boot_stages.ensure_automas(timeout=120, grace=150), False)
-    check("杀了一次", len(revived), 1)
-    check("是在宽限期（150 秒）之后才杀的", revived[0] >= 150)
-    check("杀完又等了 timeout", clock["t"] >= 150 + 120)
-    # Not back: the ERROR (pushed), and only that - the steps before it are INFO.
-    check("not recovered: one line for the group, the ERROR", loud(),
-          ["AUTO-MAS 拉起后 120 秒内接口仍不通"])
-
-    print("\n[窗口在、宽限期满才杀、杀后起来了：进群（没应答的原因不明，2026-10-10 前只进日报）]")
-    clock["t"] = 0; revived.clear(); _levels.rows.clear()
-    commands.mas_up = _api(170)
-    check("returns True", boot_stages.ensure_automas(timeout=120, grace=150), True)
-    check("one line for the group, naming the wait that failed",
-          [("窗口开着、等了 150 秒还没应答" in m) for m in loud()], [True])
-
-    print("\n[窗口根本不在：立刻拉起]")
-    clock["t"] = 0; revived.clear(); _levels.rows.clear()
-    boot_stages.shell_running = lambda: False
-    commands.mas_up = _api(20)
-    check("拉起后接口开了返回 True", boot_stages.ensure_automas(timeout=120, grace=150), True)
-    check("立刻杀/拉起，没有先等宽限期", revived == [0.0])
-    rec_lines = loud()
-    check("one WARNING for the group", len(rec_lines), 1)
-    check("plain words, and selfcheck still reads it (「AUTO-MAS 已…秒）」)",
-          bool(rec_lines) and not texts.plain(rec_lines[0]) and rec_lines[0].startswith("AUTO-MAS 已")
-          and rec_lines[0].endswith("秒）"), True)
-    from ark_relay.features import selfcheck
-    day_line = "09-30 08:40:10 WARNING  ark.service  " + (rec_lines[0] if rec_lines else "")
-    check("selfcheck's daily lines still count it as 「重开后起来了」",
-          any("重开后起来了" in x for x in selfcheck.daily_lines("2026-09-30", day_line)), True)
-
-    print("\n[拉起后、等它起来时服务停了（不是中继自己关机）：没确认起来，报群]")
-    clock["t"] = 0; revived.clear(); _levels.rows.clear()
-    commands.mas_up = _api(10**9)
-    boot_stages._stop_requested = lambda: clock["t"] >= 9
-    check("returns False", boot_stages.ensure_automas(timeout=120, grace=150), False)
-    check("one WARNING for the group", [("服务就停了" in m) for m in loud()], [True])
-    clock["t"] = 0; revived.clear(); _levels.rows.clear()
-    errwatch._relay_poweroff[0] = lambda: True
-    check("the relay's own power-off: returns False", boot_stages.ensure_automas(timeout=120, grace=150), False)
-    errwatch._relay_poweroff[0] = lambda: False
-    check("... and nothing for the group", loud(), [])
-    boot_stages._stop_requested = lambda: False
-
-    print("\n[等待中收到停止信号：立刻返回，不杀不拉，不发「AUTO-MAS 没起来」]")
-    clock["t"] = 0; revived.clear()
-    boot_stages.shell_running = lambda: True
-    commands.mas_up = _api(10**9)
-    boot_stages._stop_requested = lambda: clock["t"] >= 9
-    check("停止一到就返回 False", boot_stages.ensure_automas(timeout=120, grace=150), False)
-    check("在停止后一次轮询内退出（不到 15 秒）", clock["t"] < 15, True)
-    check("没有杀过 AUTO-MAS", revived, [])
-    clock["t"] = 0; revived.clear()
-    boot_stages.shell_running = lambda: False
-    boot_stages._stop_requested = lambda: True
-    check("窗口不在但正在停止：也不拉", boot_stages.ensure_automas(timeout=120, grace=150), False)
-    check("确实没拉", revived, [])
-    boot_stages._stop_requested = lambda: False
-
-    print("\n[接口本来就通：什么都不做]")
-    clock["t"] = 0; revived.clear()
-    commands.mas_up = lambda: True
-    check("直接 True", boot_stages.ensure_automas(), True)
-    check("没动手", revived, [])
-
-    print("\n[_revive_automas 连 auto-mas-runtime.exe 一起杀]")
-    ran = []
-    import importlib
-    from ark_relay.core import winproc as _wp
-    importlib.reload(boot_stages)
-    boot_stages._stop_requested = lambda: False
-    real_tbn, real_tpid = _wp.terminate_by_name, _wp.terminate_pid
-    real_any, real_pidst = _wp.any_running, _wp.pid_state
-    boot_stages.time.sleep = lambda s: None
-    _wp.terminate_by_name = lambda names, *, tree=False, timeout=10.0: (
-        ran.append(f"kill_name:{','.join(names)}:tree={tree}"), (True, ""))[1]
-    _wp.terminate_pid = lambda pid, *, expected_name=None, tree=False, timeout=10.0: (
-        ran.append(f"kill_pid:{pid}:tree={tree}"), (True, ""))[1]
-    _wp.any_running = lambda names: (_wp.ProcState.GONE, set())
-    _wp.pid_state = lambda pid: _wp.ProcState.GONE
-    boot_stages.subprocess.run = lambda cmd, **kw: (ran.append(" ".join(cmd)),
-                                                    types.SimpleNamespace(returncode=0, stdout=b""))[1]
-    try:
-        boot_stages._revive_automas()
-    finally:
-        _wp.terminate_by_name, _wp.terminate_pid = real_tbn, real_tpid
-        _wp.any_running, _wp.pid_state = real_any, real_pidst
-    check("先杀窗口", any("kill_name:AUTO-MAS.exe:tree=True" == c for c in ran))
-    check("再杀 runtime（不杀它，新窗口会卡在 MUTATION_IN_PROGRESS）",
-          any("kill_name:auto-mas-runtime.exe:tree=True" == c for c in ran))
-    check("然后 /end 再 /run", ran[-2].startswith("schtasks /end") and ran[-1].startswith("schtasks /run"))
-    check("杀窗口在杀 runtime 之前",
-          [i for i, c in enumerate(ran) if "AUTO-MAS.exe" in c][0]
-          < [i for i, c in enumerate(ran) if "auto-mas-runtime.exe" in c][0])
-
-    print("\n[开机拉不起来要立刻报警（群）]")
-    check("文案在 texts 里且是人话", texts.plain(texts.automas_boot_down_body()), [])
-    from ark_relay.core.notify import route_of
-    check("走群机器人", route_of(texts.AUTOMAS_DOWN, alert=True), "group")
-
-    print("\n[没有 wmic 的机器上 keeper 不许装瞎]")
-    automas_procs._python_processes = lambda: None          # the query itself failed
-    commands.mas_up = lambda: False
-    check("进程表读不到、接口不通 → 不在（以前是「假定活着」）", automas_procs._automas_running(), False)
-    commands.mas_up = lambda: True
-    check("进程表读不到、接口通 → 在", automas_procs._automas_running(), True)
-    automas_procs._python_processes = lambda: [(4132, r'"C:\Program Files\Python314\python.exe" C:\ProgramData\x.py')]
-    commands.mas_up = lambda: True
-    check("有 python 但不是 main.py → 不在（接口不算，句柄要挂在进程上）",
-          automas_procs._automas_running(), False)
-    automas_procs._python_processes = lambda: [(21932, r'"D:\ark\automas\runtime\environment\python\python.exe" D:\ark\automas\repo\main.py')]
-    check("有 main.py → 在", automas_procs._automas_running(), True)
-
-    print("\n[AUTO-MAS 的收尾记录不当成一趟运行核对]")
-    from ark_relay.features import handle
-    check("识别文本来自真实记录", handle.MAAEND_NOTHING_TO_RUN in handle.MAAEND_NOTHING_TO_RUN_LOG)
-    import tempfile
-    from datetime import datetime
+    from ark_relay.core import texts, winproc as _wp
     from ark_relay.core.config import RunRecord, SERVER_TZ
-    with tempfile.TemporaryDirectory() as td:
-        lp = Path(td) / "MaaEnd-06-32-49.log"
-        lp.write_text("MaaEnd 没有可执行任务，请检查任务配置, 无日志记录", encoding="utf-8")
-        rec = RunRecord(run_id="2026-09-17/endfield/MaaEnd-06-32-49", script="MaaEnd", user="endfield",
-                        started=datetime(2026, 9, 17, 10, 32, 49, tzinfo=SERVER_TZ),
-                        finished=datetime(2026, 9, 17, 10, 32, 49, tzinfo=SERVER_TZ), ok=True,
-                        raw={"maaend_result": "[自动采集] MaaEnd 没有可执行任务，请检查任务配置"}, log_path=lp)
-        eng = types.SimpleNamespace(cfg=types.SimpleNamespace(maaend_dir=td, automas_dir=td, maa_dir=td))
-        check("收尾记录 → 不报「没干完」", handle._verify_outcome(eng, rec), None)
+    from ark_relay.core.notify import route_of
+    from ark_relay.features import automas_keeper as keeper, commands, errwatch, handle, okww_overlay, phone, preupdate, selfcheck
 
-    boot_stages.time.sleep, boot_stages.time.monotonic = _real_sleep, _real_monotonic
+    line = (fx_dir(HERE, "fixtures") / "okww_argv_20261012.log").read_text(encoding="utf-8")
+    okww_sc = ast.literal_eval(re.search(r"(\[.*?\])", line).group(1))[0]
+    okww_cmd = rf"D:\ark\okww\data\apps\ok-ww\python\python.exe {okww_sc}"
+    be_cmd = r"D:\ark\automas\runtime\environment\venv\Scripts\python.exe main.py"
+    opened: list[int] = []
+    keeper.win32api.OpenProcess = lambda a, i, pid: (
+        opened.append(pid), (_ for _ in ()).throw(OSError("denied")) if pid == 4100 else f"handle:{pid}")[1]
+    with patched(commands, mas_up=lambda: (_ for _ in ()).throw(AssertionError("readable"))):
+        keeper._python_processes = lambda: [(25244, okww_cmd)]
+        c1 = (okww_sc.endswith("main.py"), keeper._automas_running(), keeper._automas_handle(), list(opened))
+        keeper._python_processes = lambda: [(25244, okww_cmd), (5088, be_cmd)]
+        c2 = (keeper._automas_running(), keeper._automas_handle())
+        keeper._python_processes = lambda: [(6000, "d:/ARK/AutoMAS/repo/Main.py")]
+        c3 = keeper._automas_running()
+        keeper._python_processes = lambda: [(4100, be_cmd), (5088, be_cmd)]
+        c4 = keeper._automas_handle()
+    no_wmic = []
+    for procs, up in (
+        (None, False), (None, True), ([(4132, r'"C:\Py\python.exe" C:\x.py')], True),
+        ([(21932, r'"D:\ark\automas\runtime\python.exe" D:\ark\automas\repo\main.py')], False),
+    ):
+        with patched(keeper, _python_processes=lambda _p=procs: _p), patched(commands, mas_up=lambda _u=up: _u):
+            no_wmic.append(keeper._automas_running())
+    check("backend match vs OK-WW, OpenProcess fallback & no-wmic", (c1, c2, c3, c4, no_wmic),
+          ((True, False, None, []), (True, "handle:5088"), True, "handle:5088", [False, True, False, True]))
 
+    clk, revived, levels = [0.0], [], _capture(service.log, Rows())
+    loud = lambda: [m.splitlines()[0] for lv, m in levels.rows if lv in ("WARNING", "ERROR")]  # noqa: E731
+    with patched(boot_stages.time, sleep=lambda s: clk.__setitem__(0, clk[0] + s), monotonic=lambda: clk[0]), \
+         patched(boot_stages, _revive_automas=lambda: revived.append(clk[0])):
+        for lbl, sh, api_at, stop_at, pwr, w_ok, w_rev, w_sub in (
+            ("shell up, api 30s", True, 30, None, False, True, [], None),
+            ("shell up, api never", True, 10**9, None, False, False, [150.0], "AUTO-MAS 拉起后 120 秒内接口仍不通"),
+            ("shell up, api 170s", True, 170, None, False, True, [150.0], "窗口开着、等了 150 秒还没应答"),
+            ("shell absent, api 20s", False, 20, None, False, True, [0.0], "AUTO-MAS 已"),
+            ("stop after revive", False, 10**9, 9, False, False, [0.0], "服务就停了"),
+            ("poweroff after revive", False, 10**9, 9, True, False, [0.0], ""),
+            ("stop during grace", True, 10**9, 9, False, False, [], None),
+            ("stop shell absent", False, 10**9, 0, False, False, [], None),
+            ("api already up", True, 0, None, False, True, [], None),
+        ):
+            clk[0] = 0.0
+            revived.clear()
+            levels.rows.clear()
+            errwatch._relay_poweroff[0] = lambda _p=pwr: _p
+            with patched(boot_stages, shell_running=lambda _s=sh: _s,
+                         _stop_requested=(lambda _st=stop_at: clk[0] >= _st) if stop_at is not None else (lambda: False)), \
+                 patched(commands, mas_up=lambda _a=api_at: clk[0] >= _a):
+                ok = boot_stages.ensure_automas(timeout=120, grace=150)
+            errwatch._relay_poweroff[0] = lambda: False
+            ld = loud()
+            check(f"ensure_automas {lbl}", (
+                ok, (revived == w_rev) if not w_rev else (len(revived) == 1 and revived[0] >= w_rev[0]),
+                (ld == [] if w_sub == "" else (len(ld) == 1 and w_sub in ld[0]) if w_sub else True),
+            ), (w_ok, True, True))
+            if lbl == "shell absent, api 20s":
+                check("revival WARNING plain & selfcheck", (
+                    texts.plain(ld[0]), ld[0].endswith("秒）"),
+                    any("重开后起来了" in x for x in selfcheck.daily_lines("2026-09-30", "09-30 08:40:10 WARNING  ark.service  " + ld[0])),
+                ), ([], True, True))
+
+    ran: list[str] = []
+    with patched(boot_stages, _stop_requested=lambda: False), patched(boot_stages.time, sleep=lambda s: None), \
+         patched(_wp, terminate_by_name=lambda n, *, tree=False, timeout=10.0: (ran.append(f"kill:{','.join(n)}:tree={tree}"), (True, ""))[1],
+                 terminate_pid=lambda p, *, expected_name=None, tree=False, timeout=10.0: (ran.append(f"pid:{p}"), (True, ""))[1],
+                 any_running=lambda n: (_wp.ProcState.GONE, set()), pid_state=lambda p: _wp.ProcState.GONE), \
+         patched(boot_stages.subprocess, run=lambda cmd, **kw: (ran.append(" ".join(cmd)), types.SimpleNamespace(returncode=0, stdout=b""))[1]):
+        boot_stages._revive_automas()
+
+    rec, clk[0] = _capture(logging.getLogger(errwatch.ARK), _LogGrab()), 0.0
+
+    class _FakeBox:
+        def __init__(self, t, pin, sd, cos=None):
+            self.topic, self.cos, self.enabled, self.quota, self.last_error = t, cos, True, phone.Quota(sd), ""
+        def publish(self, b): return True
+        def fetch(self): return []
+        def listen(self, on_cmd, stop, **kw): pass
+
+    def _mk_cmd(*a, **k):
+        fn = lambda b: None  # noqa: E731
+        fn.drain = lambda: None
+        return fn
+
+    with patched(boot_stages.time, sleep=lambda s: clk.__setitem__(0, clk[0] + s), monotonic=lambda: clk[0]), \
+         patched(commands, mas_up=lambda: False), \
+         patched(boot_stages, shell_running=lambda: False, _revive_automas=lambda: None, _stop_requested=lambda: False), \
+         patched(phone, Mailbox=_FakeBox, Heartbeat=FakeHb, state_payload=lambda c, s: {"at": 1}, _make_phone_cmd=_mk_cmd):
+        notes, lg = Notes5(), logging.getLogger("ark.test_preupdate")
+        phone._start_phone_channel(
+            types.SimpleNamespace(stop_event=None),
+            types.SimpleNamespace(phone_topic="t", phone_pin="8964", state_dir=tmpdir(),
+                                  cos_secret_id="", cos_secret_key="", cos_bucket="", cos_region=""),
+            types.SimpleNamespace(scripts_running=lambda: False, _started_at=datetime.now(timezone.utc)), notes, lg,
+        )
+        time.sleep(0.05)
+        down = [t for t, _, a in notes.sent if a and "AUTO-MAS" in t]
+        ew_l = [r.getMessage() for r in rec.records if r.levelno >= logging.WARNING
+                and not getattr(r, errwatch.PUSHED, False) and not getattr(r, errwatch.RECOVERED, False)
+                and "AUTO-MAS" in r.getMessage()]
+        has_err = any("秒内接口仍不通" in r.getMessage() for r in rec.records)
+        rec.records.clear()
+        ensured, marks, asked, real_ens, t0 = [], [], {"automas": 0, "okww": 0}, boot_stages.ensure_automas, clk[0]
+        with patched(boot_stages, ensure_automas=lambda *a, **k: ensured.append(1) or real_ens(*a, **k),
+                     _seconds_to_next_queue=lambda d, n: 3600.0), \
+             patched(preupdate, wanted_today=lambda *a, **k: True, should_run=lambda *a, **k: True,
+                     mark_run=lambda sd, n, clean: marks.append(clean),
+                     run_automas=lambda *a, problems=None, **k: asked.__setitem__("automas", asked["automas"] + 1) or "",
+                     run_okww=lambda *a, problems=None, **k: asked.__setitem__("okww", asked["okww"] + 1) or ""), \
+             patched(okww_overlay, retry_pending=lambda *a, **k: None, drift_line=lambda *a, **k: ""):
+            notes2 = Notes5()
+            boot_stages._stage_preupdate(types.SimpleNamespace(automas_dir=None, okww_dir=Path("okww"), state_dir=None), notes2, lg)
+
+    td = _write_files(tmpdir(), {"MaaEnd-06-32-49.log": "MaaEnd 没有可执行任务，请检查任务配置, 无日志记录"})
+    rec_run = RunRecord(
+        run_id="2026-09-17/endfield/MaaEnd-06-32-49", script="MaaEnd", user="endfield",
+        started=datetime(2026, 9, 17, 10, 32, 49, tzinfo=SERVER_TZ),
+        finished=datetime(2026, 9, 17, 10, 32, 49, tzinfo=SERVER_TZ),
+        ok=True, raw={"maaend_result": "[自动采集] MaaEnd 没有可执行任务，请检查任务配置"}, log_path=td / "MaaEnd-06-32-49.log",
+    )
+    check("_revive_automas, single boot alarm & wrap-up outcome", (
+        ran.index("kill:AUTO-MAS.exe:tree=True") < ran.index("kill:auto-mas-runtime.exe:tree=True"),
+        ran[-2].startswith("schtasks /end") and ran[-1].startswith("schtasks /run"),
+        texts.plain(texts.automas_boot_down_body()), route_of(texts.AUTOMAS_DOWN, alert=True),
+        down, ew_l, has_err, ensured, clk[0] - t0, asked, any("仍不通" in r.getMessage() for r in rec.records),
+        [t for t, _, a in notes2.sent if a and t.startswith(texts.unconfirmed("预更新", 1)[:6])], marks,
+        handle.MAAEND_NOTHING_TO_RUN in handle.MAAEND_NOTHING_TO_RUN_LOG,
+        handle._verify_outcome(types.SimpleNamespace(cfg=types.SimpleNamespace(maaend_dir=td, automas_dir=td, maa_dir=td)), rec_run),
+    ), (True, True, [], "group", [texts.AUTOMAS_DOWN], [], True, [], 0.0, {"automas": 0, "okww": 1}, False,
+        [texts.unconfirmed("预更新", 1)], [False], True, None))
+
+
+# ------------------------------------------------------------ 8. AUTO-MAS venv hooks: jobfix, ld_adb & training_first
+
+def _part_automas_venv_hooks():
+    """automas_keeper.heal (3 .pth payloads), zz_automas_ld_adb ADB port rewrite & zz_automas_training_first hook."""
+    import boot_stages
+    from ark_relay.features import automas_keeper as jf, selfcheck
+
+    # 1. Payload integrity & heal lifecycle
+    bare, root = tmpdir(), tmpdir()
+    site = root.joinpath(*jf.SITE_PACKAGES)
+    site.mkdir(parents=True)
+    w_all = jf.heal(root)
+    os.utime(site / "zz_automas_job_fix.py", (1_000_000, 1_000_000))
+    w_id = jf.heal(root)
+    mt_ok = (site / "zz_automas_job_fix.py").stat().st_mtime == 1_000_000
+    (site / "zz_automas_job_fix.pth").write_bytes(b"import other\n")
+    w_one = jf.heal(root)
+    (site / "zz_automas_job_fix.py").unlink()
+    with mock.patch.object(jf, "atomic_write_bytes", lambda path, data: path.write_bytes(data[:-1])):
+        err_rb = _raised(jf.heal, root)
+
+    lg = logging.getLogger("ark.test_preupdate")
+    lg.propagate = False
+    lines = _capture(lg, Grab2(), logging.INFO).recs
+    boot_stages._stage_automas_jobfix(types.SimpleNamespace(automas_dir=root), lg)
+    r_heal = list(lines)
+    lines.clear()
+    for c_ in (types.SimpleNamespace(automas_dir=root), types.SimpleNamespace(automas_dir=None), types.SimpleNamespace()):
+        boot_stages._stage_automas_jobfix(c_, lg)
+    r_sil = list(lines)
+    boot_stages._stage_automas_jobfix(types.SimpleNamespace(automas_dir=bare), lg)
+    r_nv = list(lines)
+    lines.clear()
+    (site / "zz_automas_job_fix.py").unlink()
+    with mock.patch.object(jf, "atomic_write_bytes", mock.Mock(side_effect=PermissionError(13, "denied"))):
+        boot_stages._stage_automas_jobfix(types.SimpleNamespace(automas_dir=root), lg)
+    r_pm = list(lines)
+    lines.clear()
+    with mock.patch.object(selfcheck, "report_contract", lambda *a: None), \
+         mock.patch.object(boot_stages, "_endfield_launch", lambda *a: None):
+        boot_stages._contract_after_update(types.SimpleNamespace(automas_dir=root), None, lg, "v5.2.0")
+    check("payload hashes/imports, heal lifecycle & _stage_automas_jobfix", (
+        hashlib.sha256(jf.payload("zz_automas_job_fix.py")).hexdigest(),
+        [jf.payload(f"zz_automas_{n}.pth") for n in ("job_fix", "ld_adb", "training_first")],
+        all(sorted(["_virtualenv.pth", "pywin32.pth", f"zz_automas_{n}.pth"])[-1] == f"zz_automas_{n}.pth"
+            for n in ("job_fix", "ld_adb", "training_first")),
+        [sorted([n.names[0].name for n in ast.parse(jf.payload(fn).decode()).body if isinstance(n, ast.Import)]
+                + [n.module for n in ast.parse(jf.payload(fn).decode()).body if isinstance(n, ast.ImportFrom)])
+         for fn in ("zz_automas_job_fix.py", "zz_automas_ld_adb.py", "zz_automas_training_first.py")],
+        (jf.site_dir(None), jf.heal(None), jf.site_dir(bare), jf.heal(bare)), w_all,
+        [(site / n).read_bytes() == jf.payload(n) for n in jf.FILES], w_id, mt_ok, w_one, "读回来不一样" in err_rb,
+        [(lv, "补回去了" in m and "zz_automas_job_fix.py" in m) for lv, m in r_heal], r_sil,
+        [(lv, "没地方放" in m) for lv, m in r_nv], [(lv, "没能放好" in m and "拒绝访问" in m) for lv, m in r_pm],
+        (site / "zz_automas_job_fix.py").read_bytes() == jf.payload("zz_automas_job_fix.py"),
+        any("调度程序升级到 v5.2.0 后" in m for _, m in lines),
+    ), ("ae909e99f639eb6d69622010ffe5be0e9b2b29c627852c18a4e6f8666a907a58",
+        [b"import zz_automas_job_fix\n", b"import zz_automas_ld_adb\n", b"import zz_automas_training_first\n"], True,
+        [["datetime", "os", "sys"], ["datetime", "os", "sys"], ["copy", "datetime", "os", "sys"]],
+        (None, [], None, []), list(jf.FILES), [True] * 6, [], True, ["zz_automas_job_fix.pth"], True,
+        [(logging.INFO, True)], [], [(logging.WARNING, True)], [(logging.WARNING, True)], True, True))
+
+    # 2. zz_automas_ld_adb: fix(), _with_address & isolated -I .pth import test
+    ns_ld: dict = {}
+    exec(compile(jf.payload("zz_automas_ld_adb.py").decode().split("\nclass _Hook")[0], "zz_automas_ld_adb.py", "exec"), ns_ld)
+
+    @dataclasses.dataclass
+    class _DevInfo:
+        title: str
+        status: int
+        adb_address: str
+        app_launch: str = ""
+
+    old_i = _DevInfo("t", 0, "127.0.0.1:12508", "launched")
+    new_i = ns_ld["_with_address"](old_i, "emulator-7554")
+    r_ld = _write_files(tmpdir(), {
+        "site/zz_automas_ld_adb.py": jf.payload("zz_automas_ld_adb.py"),
+        "site/zz_automas_ld_adb.pth": jf.payload("zz_automas_ld_adb.pth"),
+        "proj/app/__init__.py": "", "proj/app/utils/common/__init__.py": "", "proj/app/utils/common/emulator/__init__.py": "",
+        "proj/app/utils/__init__.py": "import logging\ndef get_logger(n): return logging.getLogger(n)\n",
+        "proj/app/utils/common/emulator/ldplayer.py": (
+            "import dataclasses\n@dataclasses.dataclass\nclass DeviceInfo:\n    title: str\n    status: int\n    adb_address: str\n"
+            "class LDManager:\n    def __init__(self, port): self.port = port\n"
+            "    async def getInfo(self, idx):\n        ids = [idx] if idx is not None else ['1000', '0']\n"
+            "        return {i: DeviceInfo('t', 1, f'127.0.0.1:{self.port}' if self.port else f'emulator-{5554 + int(i) * 2}') for i in ids}\n"
+            "class LDPlayer14Manager(LDManager):\n    async def getInfo(self, idx): return await super().getInfo(idx)\n"),
+    })
+    drive = (
+        "import asyncio, site, sys\nsite.addsitedir(sys.argv[1]); sys.path.insert(0, sys.argv[2])\n"
+        "from app.utils.common.emulator import ldplayer as m\nasync def go():\n"
+        "    out = [m.LDManager._automas_ld_adb_fix, *[(await m.LDManager(p).getInfo('1000'))['1000'].adb_address for p in (12508, 7555, 0)],\n"
+        "           {k: v.adb_address for k, v in (await m.LDManager(5555).getInfo(None)).items()},\n"
+        "           (await m.LDPlayer14Manager(14245).getInfo('1000'))['1000'].adb_address]\n    print(repr(out))\nasyncio.run(go())\n"
+    )
+    res_ld = subprocess.run([sys.executable, "-I", "-c", drive, str(r_ld / "site"), str(r_ld / "proj")],
+                            capture_output=True, text=True, timeout=60)
+    check("zz_automas_ld_adb fix, dataclass & isolated .pth import", (
+        [ns_ld["fix"](i, a) for i, a in (("1000", "127.0.0.1:12508"), ("1000", "127.0.0.1:11159"), ("1000", "127.0.0.1:7555"),
+                                         ("1000", "emulator-7554"), ("0", "127.0.0.1:5555"), ("0", "127.0.0.1:16384"), ("1000", ""))],
+        (new_i.adb_address, new_i.app_launch, old_i.adb_address), res_ld.stdout.strip(), res_ld.stderr,
+    ), (["emulator-7554", "emulator-7554", "127.0.0.1:7555", "emulator-7554", "127.0.0.1:5555", "emulator-5554", ""],
+        ("emulator-7554", "launched", "127.0.0.1:12508"),
+        repr([True, "emulator-7554", "127.0.0.1:7555", "emulator-7554", {"1000": "emulator-7554", "0": "127.0.0.1:5555"}, "emulator-7554"]), ""))
+
+    # 3. zz_automas_training_first: add_training_first, _install(io) & meta_path finder
+    tf_src, BOOT, notes = jf.payload("zz_automas_training_first.py").decode(), "\ntry:\n    for _m in IO_MODULES:", []
+    fake_app, fake_utils = types.ModuleType("app"), types.ModuleType("app.utils")
+    fake_utils.get_logger = lambda n: types.SimpleNamespace(info=lambda t: notes.append((n, t)), warning=lambda t: notes.append((n, t)))
+    fake_app.utils = fake_utils
+    sys.modules["app"], sys.modules["app.utils"] = fake_app, fake_utils
+    ns_tf: dict = {}
+    exec(compile(tf_src.split(BOOT)[0], "zz_automas_training_first.py", "exec"), ns_tf)
+
+    rooms = [{"Room": r} for r in ("Mfg", "Trade", "Control", "Power", "Reception", "Office", "Dorm", "Processing", "Training")]
+    infrast = {"$type": "InfrastTask", "Mode": "Normal", "UsesOfDrones": "Money", "ContinueTraining": True,
+               "FiammettaTarget2": "可露希尔", "RoomList": rooms, "Name": "基建换班", "IsEnable": True, "TaskType": "Infrast"}
+    start = {"$type": "StartUpTask", "Name": "开始唤醒", "IsEnable": True, "TaskType": "StartUp"}
+    recruit = {"$type": "RecruitTask", "Name": "自动公招", "IsEnable": True, "TaskType": "Recruit"}
+    mk_q = lambda *ts: {"Configurations": {"Default": {"TaskQueue": [copy.deepcopy(t) for t in ts]}}}  # noqa: E731
+
+    d_tf = mk_q(start, infrast, recruit)
+    ok_ins = ns_tf["add_training_first"](d_tf)
+    q_tf = d_tf["Configurations"]["Default"]["TaskQueue"]
+    skips = [ns_tf["add_training_first"](mk_q(start, {**infrast, **ch})) for ch in (
+        {"IsEnable": False}, {"Mode": "Custom"}, {"ContinueTraining": False},
+        {"RoomList": [r for r in rooms if r["Room"] != "Training"]},
+        {"RoomList": [{**r, "IsEnabled": r["Room"] != "Training"} for r in rooms]},
+    )]
+    d_on = mk_q(start, {**infrast, "RoomList": [{**r, "IsEnabled": r["Room"] in ("Trade", "Training")} for r in rooms]})
+    whys = []
+    for pl in (mk_q(start, {**infrast, "ContinueTraining": False}), mk_q(start, recruit),
+               mk_q(start, {**infrast, "IsEnable": False}, {**infrast, "Name": "基建二", "Mode": "Custom"})):
+        w_: list[str] = []
+        ns_tf["add_training_first"](pl, w_)
+        whys.append(w_)
+    check("training_first insert, skip matrix & why reasons", (
+        ns_tf["NAME"], ok_ins, [t["Name"] for t in q_tf], q_tf[1]["RoomList"],
+        (q_tf[1]["ContinueTraining"], q_tf[1]["Mode"], q_tf[1]["$type"], q_tf[1]["IsEnable"]),
+        q_tf[2] == infrast, ns_tf["add_training_first"](d_tf), skips,
+        ns_tf["add_training_first"](d_on), d_on["Configurations"]["Default"]["TaskQueue"][1]["RoomList"],
+        ns_tf["add_training_first"]({"Configurations": {}}), ns_tf["add_training_first"]("x"), whys,
+    ), ("训练室先续练", True, ["开始唤醒", "训练室先续练", "基建换班", "自动公招"], [{"Room": "Training"}],
+        (True, "Normal", "InfrastTask", True), True, False, [False] * 5, True, [{"Room": "Training", "IsEnabled": True}],
+        False, False, [["基建任务「基建换班」没开继续专精"], ["任务队列里没有基建任务"],
+                       ["基建任务「基建换班」没开；基建任务「基建二」不是常规模式（Custom）"]]))
+
+    written, io_m = [], types.ModuleType("app.utils.common.io")
+    io_m.write_file = lambda p, d, *a, **kw: written.append((str(p), json.loads(json.dumps(d))))
+    def mk_c(mod, bound=None):
+        g_ = {"__name__": mod, "io": io_m, "write_file": bound}
+        exec("def run(p, d):\n    " + ("write_file(p, d)\n" if bound else "io.write_file(p, d)\n"), g_)
+        return g_["run"]
+    maa_cfg = Path("ark/maa/config/gui.new.json")
+    last_n = lambda: [t["Name"] for t in written[-1][1]["Configurations"]["Default"]["TaskQueue"]]  # noqa: E731
+    ns_tf["_install"](io_m)
+    pre_n, hook_r = list(notes), []
+    for fn, pa in (
+        (mk_c("maa_adapter.tasks.auto_proxy"), maa_cfg), (mk_c("app.task.MAA.AutoProxy"), maa_cfg),
+        (mk_c("app.task.MAA.AutoProxy", io_m.write_file), maa_cfg), (mk_c("maa_adapter.tasks.auto_proxy"), str(maa_cfg)),
+        (mk_c("maa_adapter.tasks.session"), maa_cfg),
+        (mk_c("maa_adapter.tasks.auto_proxy"), Path("data/s/u/ConfigFile/gui.new.json")),
+        (mk_c("maa_adapter.tasks.auto_proxy"), maa_cfg.parent / "gui.json"),
+    ):
+        fn(pa, mk_q(start, infrast))
+        hook_r.append(last_n())
+    mk_c("maa_adapter.tasks.auto_proxy")(maa_cfg, mk_q(start, {**infrast, "RoomList": [{"Room": "Trade"}]}))
+    ns_tf["_install"](io_m)
+    mk_c("maa_adapter.tasks.auto_proxy")(maa_cfg, mk_q(start, infrast))
+    sk_n, dup_n = notes[-2][1], last_n()
+    ns_tf["add_training_first"] = lambda p, why=None: 1 / 0
+    mk_c("maa_adapter.tasks.auto_proxy")(maa_cfg, {"a": 1})
+    ns_tf["_install"](types.ModuleType("app.utils.io"))
+    ns_tf["_flush"]()
+
+    YES, NO = ["开始唤醒", "训练室先续练", "基建换班"], ["开始唤醒", "基建换班"]
+    for k in ("app", "app.utils"):
+        sys.modules.pop(k, None)
+    with tempfile.TemporaryDirectory() as tmp:
+        _write_files(Path(tmp), {
+            "app/__init__.py": "", "app/utils/common/__init__.py": "",
+            "app/utils/__init__.py": "import types\nOUT = []\ndef get_logger(n): return types.SimpleNamespace(info=lambda t: OUT.append((n, t)))\n",
+            "app/utils/common/io.py": "GOT = []\ndef write_file(p, d): GOT.append(d)\n",
+        })
+        sys.path.insert(0, tmp)
+        before_mp = list(sys.meta_path)
+        try:
+            ns4: dict = {"__name__": "zz_automas_training_first"}
+            exec(compile(tf_src, "zz_automas_training_first.py", "exec"), ns4)
+            f1, rio = sys.meta_path[0] is ns4["_finder"], importlib.import_module("app.utils.common.io")
+            g4 = {"__name__": "maa_adapter.tasks.auto_proxy", "io": rio}
+            exec("def run(p, d):\n    io.write_file(p, d)\n", g4)
+            g4["run"](maa_cfg, mk_q(start, infrast))
+            mp_res = (f1, getattr(rio.write_file, "_training_first", False), ns4["_finder"] in sys.meta_path,
+                      [t["Name"] for t in rio.GOT[-1]["Configurations"]["Default"]["TaskQueue"]],
+                      [t[:4] for _, t in importlib.import_module("app.utils").OUT])
+        finally:
+            sys.path.remove(tmp)
+            sys.meta_path[:] = before_mp
+            for k in [k for k in sys.modules if k == "app" or k.startswith("app.")]:
+                sys.modules.pop(k, None)
+    check("training_first io hook, error passthrough & meta_path finder", (
+        pre_n, hook_r, [t[:4] for _, t in notes[:2]], {n for n, _ in notes}, sk_n, dup_n, written[-1],
+        notes[-2][1].startswith("处理「训练室先续练」时出错 ZeroDivisionError"), notes[-1][1], mp_res,
+    ), ([], [YES, YES, YES, YES, NO, NO, NO], ["已挂上：", "基建换班"], {"训练室先续练"},
+        "没插「训练室先续练」：基建任务「基建换班」的房间里没勾训练室", YES, (str(maa_cfg), {"a": 1}), True,
+        "没挂上：app.utils.io 里找不到 write_file，这一趟不会插「训练室先续练」", (True, True, False, YES, ["已挂上：", "基建换班"])))
+
+
+# ------------------------------------------------------------ 9. mastercfg YAML, masuser pick & beta.3 layout
+
+def _part_masconfig_and_users():
+    """mastercfg YAML parser/local_time/offline edits, masuser.pick consistency across 4 readers & beta.3 layout."""
+    fx = stagegate_fx()
+    os.environ.update(SERVERCHAN_KEY="")
+    from ark_relay.core import mastercfg as mc, plan
+    from ark_relay.core.config import SERVER_TZ
+    from ark_relay.features import commands, queues, snapshot, stagegate as sg
+
+    doc = mc.loads(r"""order:
+- uid: aaa
+  type: QueueConfig
+- uid: bbb
+  type: QueueConfig
+data:
+  aaa:
+    Info: {Name: 早班, TimeEnabled: true, Delay: 0, Ratio: 1.5, ScriptAfterTask: null, Note: ~}
+    Pipeline: '{"Data": {"Week": "2026-W42",
+      "Notes": "it''s", "Tag": "[{\"text\": \"日常\"}]"},
+      "Run": 2}'
+    Quoted: "a\tb \u4e2d
+      c"
+    Long: a plain line
+      that folds
+    Empty: {}
+    None: []
+    '2026-10-22': date key
+""")
+    info, yroot = doc["data"]["aaa"]["Info"], tmpdir()
+    write_mas_yaml(
+        yroot,
+        queues=[mas_queue("q1", {"Name": "早班", "TimeEnabled": True},
+                          times=[("t1", {"Enabled": True, "Time": "2000-01-01T01:00:00Z", "Days": _ALL_DAYS})],
+                          items=[("i1", {"Info": {"ScriptId": "s1"}, "Schedule": {
+                              "Days": _ALL_DAYS, "Enabled": True, "Mode": "fixed_time", "Time": "1999-12-31T16:00:00Z"}})])],
+        scripts=[mas_script("s1", "MaaConfig", {"Info": {"Name": "MAA"}},
+                            users=[("u1", {"Info": {"Name": "默认用户"}, "Stage": {"Stage": "CE-6", "MedicineNumb": 0}})]),
+                 mas_script("s2", "MaaEndConfig", {"Info": {"Name": "MaaEnd"}, "Game": {"WaitTime": 60}})],
+    )
+    os.environ["ARK_AUTOMAS_DIR"] = str(yroot)
+    with patched(commands, _backend_scripts=lambda: (None, ""), _stage_refusal=lambda s: ""), \
+         patched(queues, _enabled_via_backend=lambda n, e: None):
+        ed = (commands._set_stage("1-7")[0], commands._set_medicine(5)[0],
+              commands._set_wait_time(120)[0], queues.apply(yroot, "早班", enabled=False)[0])
+    sb, qb = mc.read(yroot / "config" / "scripts.yaml")["data"], mc.read(yroot / "config" / "queues.yaml")["data"]
+    check("YAML loads, iter_nodes, local_time, plan.schedule & offline edits", (
+        [x["uid"] for x in doc["order"]], (info["TimeEnabled"], info["Delay"], info["Ratio"], info["ScriptAfterTask"], info["Note"]),
+        json.loads(doc["data"]["aaa"]["Pipeline"]), doc["data"]["aaa"]["Quoted"], doc["data"]["aaa"]["Long"],
+        doc["data"]["aaa"]["Empty"], doc["data"]["aaa"]["None"], doc["data"]["aaa"]["2026-10-22"],
+        mc.loads("a: [1, 2]\n"), mc.loads("a: |\n  text\n"),
+        [_raised(mc.loads, b).startswith("ValueError") for b in (":\n  - [broken\n", "a: [1, 2\n")],
+        [e["uid"] for e, _ in mc.iter_nodes(mc.read(yroot / "config" / "queues.yaml"))],
+        mc.local_time("2000-01-01T01:00:00Z", "Time"), mc.local_time("2026-10-22T01:00:00Z", "LastTimedStart"),
+        mc.local_time("1999-12-31T16:00:00Z", "Time"), _raised(mc.read, tmpdir() / "scripts.yaml").startswith("FileNotFoundError"),
+        ed, (sb["s1"]["users"]["data"]["u1"]["Stage"]["Stage"], sb["s1"]["users"]["data"]["u1"]["Stage"]["MedicineNumb"],
+             sb["s2"]["Game"]["WaitTime"], qb["q1"]["Info"]["TimeEnabled"]),
+        (yroot / "config" / "QueueConfig.json").exists() or (yroot / "config" / "ScriptConfig.json").exists(),
+    ), (["aaa", "bbb"], (True, 0, 1.5, None, None), {"Data": {"Week": "2026-W42", "Notes": "it's", "Tag": '[{"text": "日常"}]'}, "Run": 2},
+        "a\tb 中 c", "a plain line that folds", {}, [], "date key", {"a": [1, 2]}, {"a": "text\n"}, [True, True],
+        ["q1"], "09:00", "2026-10-22 09:00", "00:00", True, (True, True, True, True), ("1-7", 5, 120, False), False))
+
+    mk_u = lambda stg, **kw: {"Info": {"Name": stg, **kw}, "Stage": {
+        "Stage": stg, "Stage_1": "-", "Stage_2": "-", "Stage_3": "-", "StageMode": "Fixed", "MedicineNumb": 0}, "Task": {"IfFight": True}}  # noqa: E731
+    pick_res = []
+    for i1, i2 in (({}, {}), ({"Status": False}, {}), ({"RemainedDay": 0}, {}), ({"Status": False}, {"Status": False})):
+        u1, u2 = mk_u("1-7", **i1), mk_u("CE-6", **i2)
+        users, dp = {"instances": [{"uid": "U1"}, {"uid": "U2"}], "U1": u1, "U2": u2}, tmpdir()
+        write_mas_yaml(dp, scripts=[mas_script("S", "MaaConfig", {"Info": {"Name": "MAA", "Path": r"D:\ark\maa"}},
+                                               users=[("U1", u1), ("U2", u2)])])
+        mfn = lambda p, b=None, timeout=15, _u=users: ({"data": {"S": {"Info": {"Name": "MAA"}}}} if p == "/api/scripts/get" else {"data": _u})  # noqa: E731
+        out: dict = {}
+        with patched(commands, _mas=mfn), patched(snapshot, _post=mfn):
+            uid = commands._find_user("MAA")[1]
+            snapshot._mas(out)
+        pick_res.append((users[uid]["Stage"]["Stage"], (out.get("MAA") or {}).get("关卡"),
+                         snapshot.maa_from_files(dp)["关卡"],
+                         next(iter(plan._scripts(dp / "config").values())).get("stage_info", {}).get("Stage")))
+
+    old_u = {"Info": {"Stage": "YW-4", "MedicineNumb": 3, "Annihilation": "Close"}, "Task": {}}
+    new_u = {"Info": {"Name": "x"}, "Stage": {"Stage": "YW-4", "MedicineNumb": 3}, "Task": {"Annihilation": "Close"}}
+    sat9, morning, d_b3 = datetime(2026, 10, 10, 9, 0, tzinfo=SERVER_TZ), fx.maa_dir(tmpdir()), fx.automas_dir(tmpdir(), beta3=True)
+    maa_p = next(s for s in plan._scripts(d_b3 / "config").values() if s.get("kind") == "MAA")
+    snap_b3 = snapshot.maa_from_files(d_b3)
+    sent_w, live_u = [], json.loads(json.dumps(new_u))
+    def fake_w(r, pl):
+        if r.endswith("/update"):
+            sent_w.append(pl["data"])
+            for g_, kv in pl["data"].items():
+                live_u.setdefault(g_, {}).update(kv)
+            return {"code": 200}
+        return {"data": {"U": live_u}}
+    with patched(commands, _find_user=lambda s: ("S", "U", live_u), _mas=fake_w):
+        w_res = commands._user_item_via_api("MAA", "Info.MedicineNumb", 5)
+    check("masuser.pick consistency & beta.3 moved keys", (
+        pick_res, mc.pick({}), mc.pick({"instances": [{"uid": "U1"}]}), mc.pick({"instances": [], "U9": {"Info": {}}})[0],
+        (mc.get(new_u, "Stage"), mc.get(new_u, "MedicineNumb"), mc.get(new_u, "Annihilation"), mc.info_view(new_u).get("Stage")),
+        (mc.get(old_u, "Stage"), mc.get(old_u, "MedicineNumb"), mc.get(old_u, "Annihilation"), mc.info_view(old_u).get("Stage")),
+        (mc.resolve(old_u, "Info.MedicineNumb"), mc.resolve(new_u, "Info.Annihilation"), mc.resolve(new_u, "Task.IfFight")),
+        sg.run_verdict(d_b3, morning, sat9)[:2], sg.run_verdict(fx.automas_dir(tmpdir()), morning, sat9)[:2],
+        (maa_p.get("stage_mode"), (maa_p.get("stage_info") or {}).get("Stage"), maa_p.get("annihilation")),
+        (snap_b3.get("关卡"), snap_b3.get("理智药"), snap_b3.get("剿灭")), w_res, sent_w,
+    ), ([("1-7",) * 4, ("CE-6",) * 4, ("CE-6",) * 4, ("1-7",) * 4], None, None, "U9",
+        ("YW-4", 3, "Close", "YW-4"), (None, None, None, None), ("Stage.MedicineNumb", "Task.Annihilation", "Task.IfFight"),
+        (sg.NO, "YW-4"), (sg.NO, "YW-4"), ("Fixed", "YW-4", "Annihilation"), ("YW-4", 0, "Annihilation"), ("", 3, 5), [{"Stage": {"MedicineNumb": 5}}]))
+
+
+# ------------------------------------------------------------ 10. mastercfg contract, v5.8 sanity split & phone labels
+
+def _part_mascontract_and_v58():
+    """mastercfg CONTRACT, version-gated & v5.8 sanity-split checks, selfcheck/report_contract, phone labels & snapshot."""
+    fx = stagegate_fx()
+    os.environ.update(SERVERCHAN_KEY="")
+    from ark_relay.core import mastercfg as mc, texts
+    from ark_relay.features import commands, phone, selfcheck, snapshot
+
+    def edit_s(root: Path, fn) -> Path:
+        f = root / "config" / "scripts.yaml"
+        data = mc.read(f)
+        fn(data["data"])
+        f.write_text(dump_yaml(data), encoding="utf-8")
+        return root
+
+    drop_st = lambda d: (d["S-MAA"]["users"]["data"]["U1"]["Stage"].pop("Stage"), d["S-MAA"]["users"]["data"]["U1"]["Info"].pop("Stage", None))  # noqa: E731
+    WKEYS, items = ("SetResolution", "CloseOnFinish", "RestoreDisplayType", "RestoreResolution"), mc.CONTRACT
+    b3, v58_dir = fx.automas_dir(tmpdir(), beta3=True), _make_v58_dir()
+    cases = [
+        (b3, "", []),
+        (edit_s(fx.automas_dir(tmpdir(), beta3=True), lambda d: [
+            d["S-MAA"]["users"]["data"]["U1"]["Info"].__setitem__(k, d["S-MAA"]["users"]["data"]["U1"][g].pop(k))
+            for k, g in mc.MOVED.items() if k in (d["S-MAA"]["users"]["data"]["U1"].get(g) or {})]), "",
+         [("MAA", p) for p in ("Stage.MedicineNumb", "Stage.SeriesNumb", "Stage.Stage", "Stage.StageMode",
+                               "Stage.Stage_1", "Stage.Stage_2", "Stage.Stage_3", "Task.Annihilation")]),
+        (edit_s(fx.automas_dir(tmpdir(), beta3=True), drop_st), "", [("MAA", "Stage.Stage")]),
+        (b3, "v5.7.0-beta.4", [("MaaEnd", "Game.LaunchMode"), ("MaaEnd", "Game.LauncherPath")]),
+        (b3, "v5.7.0-beta.3", []),
+        (edit_s(fx.automas_dir(tmpdir(), beta3=True), lambda d: d["S-END"]["Game"].update(LaunchMode="Launcher", LauncherPath="")), "v5.7.0-beta.4", []),
+        (edit_s(fx.automas_dir(tmpdir(), beta3=True), lambda d: d["S-END"]["Game"].pop("Path")), "", [("MaaEnd", "Game.Path")]),
+        (edit_s(fx.automas_dir(tmpdir(), beta3=True), lambda d: [d["S-END"]["Game"].pop(k) for k in (*WKEYS, "ControllerType")]), "",
+         sorted([("MaaEnd", f"Game.{k}") for k in (*WKEYS, "ControllerType")])),
+        (v58_dir, "v5.8.0", []), (v58_dir, "", []),
+        (_make_v58_dir("IfProtocolSpace"), "v5.8.0", [("MaaEnd", "Task.IfProtocolSpace")]),
+        (_make_v58_dir("IfAutoEssence"), "v5.8.0", [("MaaEnd", "Task.IfAutoEssence")]),
+        (_make_v58_dir("IfProtocolSpace", "IfAutoEssence"), "v5.8.0", [("MaaEnd", "Task.IfAutoEssence"), ("MaaEnd", "Task.IfProtocolSpace")]),
+        (_make_v58_dir("IfAutoEssence", if_sanity=True), "v5.8.0", [("MaaEnd", "Task.IfAutoEssence")]),
+        (_make_v58_dir("IfProtocolSpace", "IfAutoEssence", if_sanity=True), "v5.7.0-beta.4",
+         [("MaaEnd", "Task.IfAutoEssence"), ("MaaEnd", "Task.IfProtocolSpace")]),
+    ]
+    st_lns = texts.mas_contract_lines(mc.check(edit_s(fx.automas_dir(tmpdir(), beta3=True), drop_st)).missing)
+    ps_lns = texts.mas_contract_lines(mc.check(_make_v58_dir("IfProtocolSpace"), "v5.8.0").missing)
+    check("CONTRACT metadata, version_key & all 15 mastercfg.check variants", (
+        {("Stage", k) for k in ("Stage", "StageMode", "MedicineNumb")} <= {(i.group, i.key) for i in items},
+        [i.path for i in items if not i.source or i.use not in texts.MAS_SETTING_WHAT or i.use not in texts.MAS_SETTING_BREAKS],
+        {i.kind for i in items}, {(i.kind, i.path) for i in items if i.use == "maaend_launch"},
+        [(i.kind, i.path, i.since) for i in items if i.use == "maaend_window"],
+        mc.version_key("v5.7.0-beta.3") < mc.version_key("v5.7.0-beta.4") < mc.version_key("v5.7.0") < mc.version_key("v5.7.1-beta.1"),
+        mc.version_key("nonsense"),
+        [(sorted((i.kind, i.path) for i in mc.check(r_, v).missing), mc.check(r_, v).unreadable) for r_, v, _ in cases],
+        st_lns, [p for x in st_lns + ps_lns for p in texts.plain(x)], any("终末地的理智用途和基质设置" in ln for ln in ps_lns),
+    ), (True, [], {"MAA", "MaaEnd", "OK-WW", "queue", "plan"},
+        {("MaaEnd", f"Game.{k}") for k in ("Path", "LaunchMode", "LauncherPath", "ControllerType")},
+        [("MaaEnd", f"Game.{k}", "") for k in WKEYS], True, None, [(sorted(w), []) for _, _, w in cases],
+        ["中继读不到方舟的关卡设置（关卡一栏里找不到），开跑前查关卡、明日安排、手机上显示和修改关卡都不对了"], [], True))
+
+    SELF_G = dict(procs=lambda: [(1, r"D:\ark\automas\repo\main.py")], mas_up=lambda: True,
+                  schedule=lambda: [{"name": "早班", "times": ["09:00"]}], channels=lambda: ["群"],
+                  run_ok=lambda c: (True, ""), has_module=lambda m: True, virt=lambda: "VBS=0 HV=False")
+    os.environ["ARK_LOG_FILE"] = str(tmpdir() / "log" / "relay.log")
+
+    def sc_chk(rd, lv=None):
+        (Path(rd) / "state").mkdir(exist_ok=True)
+        cfg_ = types.SimpleNamespace(automas_dir=str(rd), state_dir=Path(rd) / "state", history_dir=str(rd), phone_topic="t", phone_pin="1")
+        extra = {"_live_automas_version": lambda: lv} if lv else {}
+        with patched(commands, _mas=lambda *a, **k: {"data": {}}), patched(selfcheck, _handed_updates_gaps=lambda s: [], **extra):
+            return [c for c in selfcheck.run(cfg_, **SELF_G) if c.name == texts.MAS_CONTRACT_CHECK]
+
+    b_b3 = sc_chk(edit_s(fx.automas_dir(tmpdir(), beta3=True), drop_st))
+    b_v58 = selfcheck.contract_check(types.SimpleNamespace(automas_dir=str(_make_v58_dir("IfAutoEssence"))))
+    n1, n2, n3, n4, lg_r = _Notifier(), _Notifier(), _Notifier(), _Notifier(), _WarnLog()
+    c1 = selfcheck.report_contract(types.SimpleNamespace(automas_dir=str(edit_s(fx.automas_dir(tmpdir(), beta3=True), drop_st))), n1, "v5.7.0-beta.3")
+    selfcheck.report_contract(types.SimpleNamespace(automas_dir=str(b3)), n2, "v5.7.0-beta.3")
+    selfcheck.report_contract(types.SimpleNamespace(automas_dir=str(b3)), n3, "v5.7.0-beta.4")
+    c4 = selfcheck.report_contract(types.SimpleNamespace(automas_dir=str(v58_dir)), n4, "v5.8.0")
+    c5 = selfcheck.report_contract(types.SimpleNamespace(automas_dir=str(tmpdir())), _Notifier(), "v5.7.0-beta.3", lg_r)
+    check("selfcheck & report_contract", (
+        [c.ok for c in sc_chk(b3)], [c.ok for c in b_b3], "方舟的关卡设置" in b_b3[0].detail, [c.ok for c in sc_chk(tmpdir())],
+        [(c.ok, c.detail) for c in sc_chk(v58_dir, "v5.8.0")], (b_v58.ok, "终末地的理智用途和基质设置" in b_v58.detail),
+        (c1.ok, [(t, a) for t, _, a in n1.sent], "v5.7.0-beta.3" in n1.sent[0][1] and "方舟的关卡设置" in n1.sent[0][1]
+         and not texts.plain(texts.AUTOMAS_CONTRACT + n1.sent[0][1])),
+        n2.sent, bool(n3.sent) and "终末地的游戏位置和开游戏方式" in n3.sent[0][1] and not texts.plain(n3.sent[0][1]),
+        (c4.ok, n4.sent), (c5.ok, len(lg_r.warned)),
+    ), ([True], [False], True, [None], [(True, "")], (False, True),
+        (False, [(texts.AUTOMAS_CONTRACT, True)], True), [], True, (True, []), (None, 1)))
+
+    pkg_r = _write_files(tmpdir("v58-pyd-"), {
+        "app/models/config/shared.py": _PYD_SHARED,
+        "app/models/config/script.py": _PYD_MAA + "\nfrom .shared import AccountRunStatusFields, OkwwTaskFields\n" + _PYD_REST,
+    })
+    v510_r = _write_files(tmpdir("v510-pyd-"), {
+        "app/models/config.py": 'class MaaEndUserConfig:\n    def __init__(self):\n        ## 过期\n        self.Task_SanityTaskType = ConfigItem("Task", "SanityTaskType", "x")\n',
+        "repo/app/models/config/shared.py": _PYD_SHARED,
+        "repo/app/models/config/script.py": "from typing import Annotated, Literal\nfrom pydantic import Field\nfrom .shared import AccountNameFields, AccountRunStatusFields, OkwwTaskFields\n" + _PYD_REST,
+        "plugins/pypi/site-packages/maa_adapter/config/user.py": _PYD_MAA,
+    })
+    rl = phone._mas_labels(pkg_r)
+    ol = phone._options(types.SimpleNamespace(automas_dir=pkg_r)).get("_labels") or {}
+    vl = phone._mas_labels(v510_r)
+    live_u = {"Info": {"Name": "endfield", "IfQuickConfig": True}, "Task": {
+        "IfProtocolSpace": False, "IfAutoEssence": True, "IfAutoUseSpMedication": True,
+        "SanityTaskType": "OperatorProgression", "AutoEssenceSpecifiedLocation": "VFTheHub",
+    }}
+
+    def fmas(p, b=None, timeout=15):
+        if p == "/api/scripts/get":
+            return {"data": {"s-end": {"Info": {"Name": "MaaEnd", "Path": r"D:\ark\maaend"}}}}
+        if p == "/api/scripts/user/get":
+            return {"data": {"u-end": live_u}}
+        for g_, kv in (b.get("data") or {}).items():
+            live_u.setdefault(g_, {}).update(kv)
+        return {"code": 200, "status": "success"}
+
+    with patched(commands, _mas=fmas), patched(snapshot, _post=fmas):
+        s_on, s_off, s_v57 = {}, {}, {}
+        snapshot._mas(s_on)
+        sc_ok = tuple(commands._set_config({"script": "MaaEnd", "path": p, "value": v})[0]
+                      for p, v in (("Task.IfProtocolSpace", True), ("Task.IfAutoEssence", False),
+                                   ("Task.AutoEssenceSpecifiedLocation", "WLQingboStockade")))
+        ok_old, msg_old = commands._set_config({"script": "MaaEnd", "path": "Task.IfSanity", "value": False})
+        live_u["Task"].update(IfProtocolSpace=False, IfAutoEssence=False)
+        snapshot._mas(s_off)
+        live_u["Task"] = {"IfSanity": True, "IfAutoUseSpMedication": False, "SanityTaskType": "ProtocolSpace", "AutoEssenceSpecifiedLocation": ""}
+        snapshot._mas(s_v57)
+
+    _write_files(v58_dir, {"data/s-end/Default/ConfigFile/mxu-MaaEnd.json": json.dumps({
+        "instances": [{"id": "automas", "name": "AUTO-MAS", "controllerName": "Win32",
+                       "tasks": [{"taskName": n, "enabled": on, "enabledByController": {"Win32": on}, "optionValues": {}}
+                                 for n, on in (("ProtocolSpace", True), ("AutoEssence", False))]}]
+    })})
+    os.environ["ARK_STATE_DIR"] = str(v58_dir / "state")
+    w1, w2 = mc.write_maaend(v58_dir, None, "AutoEssence/@enabled", True)[0], mc.write_maaend(v58_dir, None, "ProtocolSpace/@enabled", False)[0]
+    df = json.loads((v58_dir / "data/s-end/Default/ConfigFile/mxu-MaaEnd.json").read_text(encoding="utf-8"))
+    check("phone labels/SHOWN, v5.10 shadowing, snapshot/set_config & write_maaend", (
+        all(k in phone.SHOWN for k in ("Task.IfProtocolSpace", "Task.IfAutoEssence")), "Task.IfSanity" in phone.SHOWN,
+        phone.receipt_target({"action": "set_config", "script": "MaaEnd", "path": "Task.IfProtocolSpace"}),
+        phone.receipt_target({"action": "set_config", "script": "MaaEnd", "path": "Task.IfAutoEssence"}),
+        rl["MaaEnd"]["Task.IfProtocolSpace"]["label"], rl["MaaEnd"]["Task.IfAutoEssence"]["label"], rl["MaaEnd"]["Task.SanityTaskType"],
+        rl["MaaEnd"]["Data.LastProxyStatus"]["options"][:2], rl["MAA"]["Stage.Stage"]["label"], rl["MAA"]["Task.Annihilation"]["options"][:2],
+        rl["OK-WW"]["Task.WhichToFarm"]["options"], rl["OK-WW"]["Task.AdditionalTasks"]["options"],
+        ol.get("MaaEnd|Task.IfProtocolSpace"), ol.get("MAA|Stage.SeriesNumb"), ol.get("OK-WW|Task.MaterialSelection"),
+        (vl["MAA"]["Stage.Stage"]["label"], vl["MaaEnd"]["Task.SanityTaskType"]["label"], vl["OK-WW"]["Task.WhichToFarm"]["label"]),
+        tuple(s_on["MaaEnd"][k] for k in ("开理智", "协议空间", "自动刷基质", "自动吃药", "理智任务", "基质地点")),
+        sc_ok, (ok_old, "没有 Task.IfSanity" in msg_old),
+        tuple(s_off["MaaEnd"][k] for k in ("开理智", "协议空间", "自动刷基质")),
+        tuple(s_v57["MaaEnd"][k] for k in ("开理智", "协议空间", "自动刷基质")),
+        hasattr(mc, "guard_maaend_protocol_space"), w1, w2,
+        mc._maaend_task(df, "ProtocolSpace")["enabled"], mc._maaend_task(df, "AutoEssence")["enabled"],
+    ), (True, False, "MaaEnd:Task.IfProtocolSpace", "MaaEnd:Task.IfAutoEssence", "协议空间（库存保持）", "基质刷取",
+        {"label": "理智任务类型", "options": ["OperatorProgression", "WeaponProgression", "CrisisDrills", "Essence"]},
+        ["未知", "成功"], "主关卡", ["Close", "Annihilation"], ["Tacet Suppression", "Forgery Challenge", "Simulation Challenge"],
+        ["Check Weekly Garden", "Auto Farm all Nightmare Nest"], "协议空间（库存保持）", "连战次数", "模拟领域材料",
+        ("主关卡", "理智任务类型", "每日任务体力用途（日常任务按账号覆写或绑定计划生效）"),
+        (True, False, True, True, "OperatorProgression", "VFTheHub"), (True, True, True), (False, True),
+        (False, False, False), (None, None, None), False, True, True, False, True))
+
+
+# ------------------------------------------------------------ 11. automas_contract_watch CLI & upstream pre-check
 
 def _part_automas_contract_watch():
-    """scripts/mac/lib/automas_contract_watch.py: a new AUTO-MAS release (v5.8+ Pydantic models; on
-v5.10 the MAA classes come from the adapter wheel) is compared with the settings and HTTP endpoints
-the relay reads before the game machine installs it. The pre-v5.8 ConfigItem config.py is not read.
-    """
-    import io
-    import json as _json
-    import os as _os
-    import urllib.error as _ue
-    import zipfile as _zf
-    from contextlib import redirect_stdout
+    """scripts/mac/lib/automas_contract_watch.py: Pydantic/legacy parsing, CNB+TUNA pre-check, local dir & API routes."""
+    sys.path.insert(0, str(REPO_ROOT / "scripts" / "mac" / "lib"))
+    import automas_contract_watch as w
+    from ark_relay.core import mastercfg as mc
 
-    HERE = Path(__file__).resolve().parent
-    sys.path.insert(0, str(HERE.parents[1] / "scripts" / "mac" / "lib"))
-    try:
-        import automas_contract_watch as w
-        from ark_relay.core import mastercfg as mascontract
-    except ImportError:          # the code before this change
-        w = mascontract = None
-
-    OLD_CONFIGITEM = fx_dir(HERE, "fixtures") / "automas-models" / "config-v5.7.0-beta.4-excerpt.py.txt"
-    NEW_IN_BETA4 = ["MaaEndConfig Game.LaunchMode", "MaaEndConfig Game.LauncherPath"]
-    NEW_IN_V58 = ["MaaEndConfig Update.Channel", "MaaEndConfig Update.TakeoverEnabled"]
+    OLD_CI = fx_dir(HERE, "fixtures") / "automas-models" / "config-v5.7.0-beta.4-excerpt.py.txt"
+    NEW_B4 = ["MaaEndConfig Game.LaunchMode", "MaaEndConfig Game.LauncherPath"]
+    NEW_V58 = ["MaaEndConfig Update.Channel", "MaaEndConfig Update.TakeoverEnabled"]
+    named = lambda gaps: sorted(g.split(":")[0] for g in gaps)  # noqa: E731
 
     def run_main(*argv):
-        saved = _os.environ.pop("ARK_AUTOMAS_DIR", None)
-        buf = io.StringIO()
+        saved, buf = os.environ.pop("ARK_AUTOMAS_DIR", None), io.StringIO()
         try:
-            with redirect_stdout(buf):
+            with contextlib.redirect_stdout(buf):
                 code = w.main(list(argv))
         finally:
             if saved is not None:
-                _os.environ["ARK_AUTOMAS_DIR"] = saved
+                os.environ["ARK_AUTOMAS_DIR"] = saved
         return code, buf.getvalue()
 
-    def named(gaps):
-        return sorted(g.split(":")[0] for g in gaps)
-
-    def model(items, legacy=None):
-        """A v5.8+ Pydantic model source defining exactly `items`: one DomainEntry per owner, one
-        ConfigGroup per group; `legacy` maps (owner, group, key) to its legacy(group, name)."""
+    def gen_model(items, legacy=None):
         by: dict = {}
         for it in items:
             by.setdefault(it.owner, {}).setdefault(it.group, {})[it.key] = None
-        lines = ["from typing import Annotated", "from pydantic import Field", ""]
-        for owner, groups in by.items():
-            lines.append(f"class {owner}(DomainEntry):")
-            for grp, keys in groups.items():
-                lines.append(f"    class {grp}Fields(ConfigGroup):")
-                for key in keys:
-                    lg = (legacy or {}).get((owner, grp, key))
-                    ann = f'Annotated[str, legacy(group="{lg[0]}", name="{lg[1]}")]' if lg else "str"
-                    lines.append(f'        {key}: {ann} = Field(default="")')
-                lines.append(f"    {grp}: {grp}Fields = Field(default_factory={grp}Fields)")
-            lines.append("")
-        return "\n".join(lines)
+        out = ["from typing import Annotated", "from pydantic import Field"]
+        for ow, grps in by.items():
+            out.append(f"class {ow}(DomainEntry):")
+            for grp, keys in grps.items():
+                out.append(f"    class {grp}Fields(ConfigGroup):")
+                for k in keys:
+                    lg = (legacy or {}).get((ow, grp, k))
+                    ann = f"Annotated[str, legacy(group={lg[0]!r}, name={lg[1]!r})]" if lg else "str"
+                    out.append(f'        {k}: {ann} = Field(default="")')
+                out.append(f"    {grp}: {grp}Fields = Field(default_factory={grp}Fields)")
+        return "\n".join(out) + "\n"
 
-    def put(path, text):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+    def mk_r(pf, rts, inc=()):
+        lines = [f"router = APIRouter(prefix={pf!r})" if pf else "router = APIRouter()"]
+        lines += [f"router.include_router({i}.router)" for i in inc]
+        lines += [f"@router.{m}({p!r})\ndef f{i}(): pass" for i, (m, p) in enumerate(rts)]
+        return "\n".join(lines) + "\n"
 
     api_tree = {
-        "app/api/core.py": (
-            "from fastapi import APIRouter\n"
-            "router = APIRouter(prefix='/api/core')\n"
-            "@router.get('/health')\nasync def h(): pass\n"
-            "@router.post('/close')\nasync def c(): pass\n"
-        ),
-        "app/api/dispatch.py": (
-            "router = APIRouter(prefix='/api/dispatch')\n"
-            "@router.get('/runtime-snapshot')\ndef rs(): pass\n"
-            "@router.post('/start')\ndef st(): pass\n"
-            "@router.post('/stop')\ndef sp(): pass\n"
-        ),
-        "app/api/queue.py": (
-            "router = APIRouter(prefix='/api/queue')\n"
-            "@router.post('/get')\ndef g(): pass\n"
-            "@router.post('/update')\ndef u(): pass\n"
-        ),
-        "app/api/setting.py": (
-            "router = APIRouter(prefix='/api/setting')\n"
-            "@router.post('/get')\ndef g(): pass\n"
-        ),
-        "app/api/update.py": (
-            "router = APIRouter(prefix='/api/update')\n"
-            "@router.post('/precheck')\ndef pc(): pass\n"
-        ),
-        "app/api/scripts/__init__.py": (
-            "router = APIRouter(prefix='/api/scripts')\n"
-            "router.include_router(management.router)\n"
-            "router.include_router(users.router)\n"
-        ),
-        "app/api/scripts/management.py": (
-            "router = APIRouter()\n"
-            "@router.post('/get')\ndef g(): pass\n"
-            "@router.post('/update')\ndef u(): pass\n"
-        ),
-        "app/api/scripts/users.py": (
-            "router = APIRouter()\n"
-            "@router.post('/user/get')\ndef ug(): pass\n"
-            "@router.post('/user/update')\ndef uu(): pass\n"
-        ),
+        "app/api/core.py": mk_r("/api/core", [("get", "/health"), ("post", "/close")]),
+        "app/api/dispatch.py": mk_r("/api/dispatch", [("get", "/runtime-snapshot"), ("post", "/start"), ("post", "/stop")]),
+        "app/api/queue.py": mk_r("/api/queue", [("post", "/get"), ("post", "/update")]),
+        "app/api/setting.py": mk_r("/api/setting", [("post", "/get")]),
+        "app/api/update.py": mk_r("/api/update", [("post", "/precheck")]),
+        "app/api/scripts/__init__.py": mk_r("/api/scripts", [], ("management", "users")),
+        "app/api/scripts/management.py": mk_r("", [("post", "/get"), ("post", "/update")]),
+        "app/api/scripts/users.py": mk_r("", [("post", "/user/get"), ("post", "/user/update")]),
     }
-    broken_tree = dict(api_tree)
-    broken_tree["app/api/update.py"] = "router = APIRouter(prefix='/api/update')\n"
-    broken_tree["app/api/core.py"] = (
-        "router = APIRouter(prefix='/api/core')\n"
-        "@router.get('/health')\ndef h(): pass\n"
-    )
+    broken_tree = {**api_tree, "app/api/update.py": mk_r("/api/update", []), "app/api/core.py": mk_r("/api/core", [("get", "/health")])}
 
-    check("the tool and the relay's list exist", w is not None and mascontract is not None)
-    if w is not None and mascontract is not None:
-        CONTRACT = mascontract.CONTRACT
-        MOVED = mascontract.MOVED
-        # AUTO-MAS marks the MAA user items it moved out of Info with legacy(group="Info", ...).
-        moved_from = {(i.owner, i.group, i.key): ("Info", i.key) for i in CONTRACT
-                      if i.owner == "MaaUserConfig" and i.key in MOVED}
-        full = w.parse(model(CONTRACT, moved_from))
-        since = [i for i in CONTRACT if i.since]
-        no_since = w.parse(model([i for i in CONTRACT if not i.since], moved_from))
+    CONTRACT, MOVED = mc.CONTRACT, mc.MOVED
+    mv_from = {(i.owner, i.group, i.key): ("Info", i.key) for i in CONTRACT if i.owner == "MaaUserConfig" and i.key in MOVED}
+    full, no_since = w.parse(gen_model(CONTRACT, mv_from)), w.parse(gen_model([i for i in CONTRACT if not i.since], mv_from))
+    before = tuple(mc.Item(i.kind, i.level, "Info", i.key, i.use, i.source, i.since)
+                   if i.owner == "MaaUserConfig" and i.key in MOVED else i for i in CONTRACT)
+    g_mv = w.compare(full, before, version="v5.10.0")
+    mv_str = sorted(g.split(":")[0] + " -> " + g.split("moved to ")[1].split(" (")[0] for g in g_mv if "moved to" in g)
+    drop_o = w.compare({k: v for k, v in full.items() if k != "MaaPlanConfig"},
+                       [mc.Item("MAA", "user", "Stage", "NoSuchKey", "stage", "x:f"), mc.Item("plan", "plan", "Info", "Mode", "plan_table", "x:f")])
+    pyd = w.parse({"shared.py": _PYD_SHARED, "script.py": _PYD_MAA + "\n" + _PYD_REST})
+    end_it = [i for i in CONTRACT if i.owner == "MaaEndUserConfig"]
+    b_end = {("Task", "IfAutoUseSpMedication"): None, ("Task", "SanityTaskType"): None, ("Task", "AutoEssenceSpecifiedLocation"): None}
+    c_old, t_old = run_main("--file", str(OLD_CI))
 
-        print("[a release that keeps every item the relay reads]")
-        check("v5.10.0: nothing changed", w.compare(full, CONTRACT, version="v5.10.0"), [])
-        check("unversioned: nothing changed", w.compare(full, CONTRACT), [])
+    core_src = gen_model([i for i in CONTRACT if i.owner not in w.ADAPTER_REPOS])
+    adp_src = gen_model([i for i in CONTRACT if i.owner in w.ADAPTER_REPOS], mv_from)
+    TAG, seen_u, whl_u, raw = "v5.10.1", [], [], "/-/git/raw/v5.10.1/"
 
-        print("\n[items a release brought in are judged only from that release on]")
-        check("the list's dated items are the two from beta.4 and the two from v5.8.0",
-              sorted(f"{i.owner} {i.path}" for i in since), sorted(NEW_IN_BETA4 + NEW_IN_V58))
-        check("v5.7.0-beta.3 without them: nothing changed",
-              w.compare(no_since, CONTRACT, version="v5.7.0-beta.3"), [])
-        check("v5.7.0-beta.4 without them: the two beta.4 settings",
-              named(w.compare(no_since, CONTRACT, version="v5.7.0-beta.4")), NEW_IN_BETA4)
-        check("v5.8.0 without them: all four",
-              named(w.compare(no_since, CONTRACT, version="v5.8.0")), sorted(NEW_IN_BETA4 + NEW_IN_V58))
-        check("unversioned without them: all four",
-              named(w.compare(no_since, CONTRACT)), sorted(NEW_IN_BETA4 + NEW_IN_V58))
+    def fhttp(url: str, accept: str = "application/json") -> str:
+        seen_u.append(url)
+        if url.endswith("/-/releases"):
+            return json.dumps([{"tag_name": "v5.10.0", "published_at": "2026-11-20T00:00:00Z", "is_draft": False},
+                               {"tag_name": TAG, "published_at": "2026-12-01T00:00:00Z", "is_draft": False}])
+        if url.endswith(f"/-/tree/{TAG}/app/models/config"):
+            return f'<a href="/x/-/blob/{TAG}/app/models/config/core.py">c</a><a href="/x/-/blob/{TAG}/app/models/config/plugin.py">p</a>'
+        if url.endswith(raw + "app/models/config/core.py"):
+            return core_src
+        if url.endswith(raw + "app/models/config/plugin.py"):
+            return "class PluginConfig:\n    pass\n"
+        if url.endswith("/simple/auto-mas-maa-adapter/"):
+            return '<a href="../../packages/auto_mas_maa_adapter-0.1.6-py3-none-any.whl">o</a><a href="../../packages/auto_mas_maa_adapter-0.1.7-py3-none-any.whl">n</a>'
+        for rel, txt in api_tree.items():
+            if url.endswith(raw + rel):
+                return txt
+        raise urllib.error.HTTPError(url, 404, "not found", {}, None)
 
-        print("\n[the 10-14 move: a list that still read the moved MAA user items from Info]")
-        before = tuple(mascontract.Item(i.kind, i.level, "Info", i.key, i.use, i.source, i.since)
-                       if i.owner == "MaaUserConfig" and i.key in MOVED else i for i in CONTRACT)
-        gaps = w.compare(full, before, version="v5.10.0")
-        moved = sorted(g.split(":")[0] + " -> " + g.split("moved to ")[1].split(" (")[0]
-                       for g in gaps if "moved to" in g)
-        check("every MAA user item read from Info is reported moved to its group", moved, [
-            "MaaUserConfig Info.Annihilation -> Task.Annihilation",
-            "MaaUserConfig Info.MedicineNumb -> Stage.MedicineNumb",
-            "MaaUserConfig Info.SeriesNumb -> Stage.SeriesNumb",
-            "MaaUserConfig Info.Stage -> Stage.Stage",
-            "MaaUserConfig Info.StageMode -> Stage.StageMode",
-            "MaaUserConfig Info.Stage_1 -> Stage.Stage_1",
-            "MaaUserConfig Info.Stage_2 -> Stage.Stage_2",
-            "MaaUserConfig Info.Stage_3 -> Stage.Stage_3",
-        ])
-        check("nothing else is reported", len(gaps), len(moved))
-
-        print("\n[a key a release drops is reported, a whole class too]")
-        fake = [mascontract.Item("MAA", "user", "Stage", "NoSuchKey", "stage", "x.py:f"),
-                mascontract.Item("plan", "plan", "Info", "Mode", "plan_table", "x.py:f")]
-        no_plan = {k: v for k, v in full.items() if k != "MaaPlanConfig"}
-        out = w.compare(no_plan, fake)
-        check("a dropped key", any(g.startswith("MaaUserConfig Stage.NoSuchKey: no longer defined") for g in out))
-        check("a dropped class", any(g.startswith("MaaPlanConfig Info.Mode: class MaaPlanConfig is gone") for g in out))
-
-        print("\n[Pydantic parsing: several files, inheritance across files, Annotated legacy()]")
-        pyd_shared = '''\
-from typing import Annotated, Literal
-from pydantic import Field
-
-class AccountNameFields(ConfigGroup):
-    Name: str = Field(default="新账号", description="账号名称")
-    Status: bool = Field(default=True, description="是否启用")
-    RemainedDay: int = Field(default=-1, description="剩余天数")
-
-class OkwwTaskFields(ConfigGroup):
-    WhichToFarm: Literal["Tacet Suppression", "Forgery Challenge"] = Field(default="Tacet Suppression")
-    WhichTacetSuppressionToFarm: int = Field(default=1)
-    WhichForgeryChallengeToFarm: int = Field(default=1)
-    MaterialSelection: str = Field(default="Shell Credit")
-    FarmNightmareNestForDailyEcho: bool = Field(default=True)
-    AdditionalTasks: list[str] = Field(default_factory=list)
-'''
-        pyd_script = '''\
-from typing import Annotated
-from pydantic import Field
-
-class MaaUserConfig(DomainEntry):
-    class InfoFields(AccountNameFields):
-        pass
-    Info: InfoFields = Field(default_factory=InfoFields)
-    class StageFields(ConfigGroup):
-        Stage: Annotated[str, legacy(group="Info", name="Stage")] = Field(default="-")
-    Stage: StageFields = Field(default_factory=StageFields)
-    class TaskFields(ConfigGroup):
-        IfFight: bool = Field(default=True)
-    Task: TaskFields = Field(default_factory=TaskFields)
-
-class MaaEndUserConfig(DomainEntry):
-    class TaskFields(ConfigGroup):
-        IfProtocolSpace: Annotated[bool, legacy(group="Task", name="IfSanity")] = Field(default=True)
-        IfAutoEssence: bool = Field(default=False)
-        IfAutoUseSpMedication: bool = Field(default=True)
-        SanityTaskType: str = Field(default="OperatorProgression")
-        AutoEssenceSpecifiedLocation: str = Field(default="")
-    Task: TaskFields = Field(default_factory=TaskFields)
-
-class OkwwUserConfig(DomainEntry):
-    class InfoFields(AccountNameFields):
-        IfQuickConfig: bool = Field(default=True)
-    Info: InfoFields = Field(default_factory=InfoFields)
-    class TaskFields(OkwwTaskFields):
-        IfCustomArguments: bool = Field(default=False)
-    Task: TaskFields = Field(default_factory=TaskFields)
-'''
-        pyd = w.parse({"shared.py": pyd_shared, "script.py": pyd_script})
-        check("inheritance across files resolves OkwwUserConfig Task.WhichToFarm, Task.AdditionalTasks, Info.Status",
-              (("Task", "WhichToFarm") in pyd["OkwwUserConfig"],
-               ("Task", "AdditionalTasks") in pyd["OkwwUserConfig"],
-               ("Info", "Status") in pyd["OkwwUserConfig"]),
-              (True, True, True))
-        check("Annotated legacy() records where MaaUserConfig Stage.Stage came from",
-              pyd["MaaUserConfig"][("Stage", "Stage")], ("Info", "Stage"))
-        check("MaaEndUserConfig defines IfProtocolSpace and IfAutoEssence",
-              (("Task", "IfProtocolSpace") in pyd["MaaEndUserConfig"],
-               ("Task", "IfAutoEssence") in pyd["MaaEndUserConfig"]),
-              (True, True))
-        check("a release with this model keeps every MaaEnd user item",
-              w.compare(pyd, [i for i in CONTRACT if i.owner == "MaaEndUserConfig"], version="v5.10.0"), [])
-
-        print("\n[the old Task.IfSanity does not stand in for the v5.8 keys]")
-        end_items = [i for i in CONTRACT if i.owner == "MaaEndUserConfig"]
-        only_ifsanity = {"MaaEndUserConfig": {
-            ("Task", "IfSanity"): None, ("Task", "IfAutoUseSpMedication"): None,
-            ("Task", "SanityTaskType"): None, ("Task", "AutoEssenceSpecifiedLocation"): None,
-        }}
-        no_essence = {"MaaEndUserConfig": {
-            ("Task", "IfProtocolSpace"): ("Task", "IfSanity"), ("Task", "IfAutoUseSpMedication"): None,
-            ("Task", "SanityTaskType"): None, ("Task", "AutoEssenceSpecifiedLocation"): None,
-        }}
-        check("only Task.IfSanity: both IfProtocolSpace and IfAutoEssence are named missing",
-              named(w.compare(only_ifsanity, end_items, version="v5.10.0")),
-              ["MaaEndUserConfig Task.IfAutoEssence", "MaaEndUserConfig Task.IfProtocolSpace"])
-        check("IfProtocolSpace without IfAutoEssence: IfAutoEssence is named missing",
-              named(w.compare(no_essence, end_items, version="v5.10.0")),
-              ["MaaEndUserConfig Task.IfAutoEssence"])
-
-        print("\n[the pre-v5.8 ConfigItem config.py is not read any more]")
-        check("parse() finds no class in it", w.parse(OLD_CONFIGITEM.read_text(encoding="utf-8")), {})
-        code_old, text_old = run_main("--file", str(OLD_CONFIGITEM))
-        check("--file on it exits 3 and says no model class was found",
-              (code_old, "未解析到配置模型类" in text_old), (3, True))
-
-        print("\n[upstream pre-check from the CNB mirror + TUNA PyPI, offline stubs]")
-        check("pre-check pieces are there and point at CNB + TUNA (no GitHub)",
-              (hasattr(w, "newest_tag"), hasattr(w, "fetch_config"), hasattr(w, "fetch_api"),
-               hasattr(w, "_fetch_plugin_adapters"), hasattr(w, "ADAPTER_REPOS"),
-               "cnb.cool" in w.CNB_BASE, "tuna.tsinghua.edu.cn" in w.PYPI_SIMPLE_BASE,
-               hasattr(w, "_gh")),
-              (True, True, True, True, True, True, True, False))
-        core_src = model([i for i in CONTRACT if i.owner not in w.ADAPTER_REPOS])
-        adapter_src = model([i for i in CONTRACT if i.owner in w.ADAPTER_REPOS], moved_from)
-        TAG = "v5.10.1"
-        raw = f"/-/git/raw/{TAG}/"
-        seen: list[str] = []
-        whl_urls: list[str] = []
-
-        def fake_http(url: str, accept: str = "application/json") -> str:
-            seen.append(url)
-            if url.endswith("/-/releases"):
-                return _json.dumps([
-                    {"tag_name": "v5.10.0", "published_at": "2026-11-20T00:00:00Z", "is_draft": False},
-                    {"tag_name": TAG, "published_at": "2026-12-01T00:00:00Z", "is_draft": False},
-                ])
-            if url.endswith(f"/-/tree/{TAG}/app/models/config"):
-                return ('<a href="/x/-/blob/v5.10.1/app/models/config/core.py">core.py</a>'
-                        '<a href="/x/-/blob/v5.10.1/app/models/config/plugin.py">plugin.py</a>')
-            if url.endswith(raw + "app/models/config/core.py"):
-                return core_src
-            if url.endswith(raw + "app/models/config/plugin.py"):
-                return "class PluginConfig:\n    pass\n"
-            for rel, text in api_tree.items():
-                if url.endswith(raw + rel):
-                    return text
-            if url.endswith("/simple/auto-mas-maa-adapter/"):
-                return ('<a href="../../packages/auto_mas_maa_adapter-0.1.6-py3-none-any.whl">old</a>'
-                        '<a href="../../packages/auto_mas_maa_adapter-0.1.7-py3-none-any.whl">new</a>')
-            raise _ue.HTTPError(url, 404, "not found", {}, None)
-
-        whl_buf = io.BytesIO()
-        with _zf.ZipFile(whl_buf, "w") as zf:
-            zf.writestr("maa_adapter/config/__init__.py", "")
-            zf.writestr("maa_adapter/config/user.py", adapter_src)
-
-        def fake_bytes(url: str) -> bytes:
-            whl_urls.append(url.rsplit("/", 1)[-1])
-            return whl_buf.getvalue()
-
-        with patched(w, _http=fake_http, _http_bytes=fake_bytes):
-            check("newest_tag takes the newest CNB release", w.newest_tag(), TAG)
-            cfg = w.fetch_config(TAG)
-            check("fetch_config reads app/models/config/*.py from the CNB tree",
-                  sorted(k.rsplit("/", 1)[-1] for k in cfg), ["core.py", "plugin.py"])
-            check("on v5.10 the MAA classes are not in AUTO-MAS itself", "MaaUserConfig" in w.parse(cfg), False)
-            merged = w._fetch_plugin_adapters(cfg, w.parse(cfg), CONTRACT)
-            check("_fetch_plugin_adapters fills them in from the newest TUNA adapter wheel",
-                  ("MaaUserConfig" in w.parse(merged), whl_urls),
-                  (True, ["auto_mas_maa_adapter-0.1.7-py3-none-any.whl"]))
-            seen.clear()
-            code_up, text_up = run_main()
-            check("no --dir/--file: CNB pre-check of the newest release, settings and endpoints all there, exit 0",
-                  (code_up, TAG in text_up, "API endpoints" in text_up), (0, True, True))
-            check("and nothing was asked of GitHub", [u for u in seen if "github" in u], [])
-
-        with patched(w, _http=lambda _u, accept="application/json": (_ for _ in ()).throw(_ue.URLError("offline"))):
-            code, text = run_main()
-        check("CNB unreachable: says so and exits 3", (code, "CNB 上游源读取失败" in text), (3, True))
-
-        print("\n[a local AUTO-MAS install: version from res/version.json, MAA adapter from plugins]")
-        loc = tmpdir("cw-local-")
-        put(loc / "res" / "version.json", '{"version": "5.10.0"}')
-        put(loc / "app" / "models" / "config" / "core.py", core_src)
-        put(loc / "plugins" / "pypi" / "site-packages" / "maa_adapter" / "config" / "user.py", adapter_src)
-        for rel, text in api_tree.items():
-            put(loc / rel, text)
-        check("detect_local_version reads res/version.json", w.detect_local_version(loc), "v5.10.0")
-        code_l, text_l = run_main("--dir", str(loc))
-        check("a complete install passes offline: exit 0, settings and endpoints",
-              (code_l, "v5.10.0" in text_l, "API endpoints" in text_l), (0, True, True))
-
-        print("\n[exit codes]")
-        with patched(mascontract, CONTRACT=before):
-            code, text = run_main("--dir", str(loc))
-        check("a moved setting: exit 2, and it is printed", (code, "Info.Stage: moved to Stage.Stage" in text), (2, True))
-
-        print("\n[HTTP endpoints: parse_api_routes + compare_endpoints]")
-        core_eps, v510_eps = w._relay_endpoints()
-        routes_ok = w.parse_api_routes(api_tree)
-        check("parse_api_routes resolves subpackage /api/scripts/user/update and /api/update/precheck",
-              ("/api/scripts/user/update" in routes_ok, "/api/update/precheck" in routes_ok),
-              (True, True))
-        check("complete v5.10 routes: no gap", w.compare_endpoints(routes_ok, core_eps, v510_update=v510_eps), [])
-        ep_gaps = w.compare_endpoints(w.parse_api_routes(broken_tree), core_eps, v510_update=v510_eps)
-        check("missing /api/core/close and /api/update/precheck are flagged",
-              (any("/api/core/close" in g for g in ep_gaps),
-               any("/api/update/precheck" in g for g in ep_gaps)),
-              (True, True))
-        loc2 = tmpdir("cw-api-dir-")
-        put(loc2 / "app" / "models" / "config" / "core.py", core_src)
-        put(loc2 / "plugins" / "pypi" / "site-packages" / "maa_adapter" / "config" / "user.py", adapter_src)
-        for rel, text in broken_tree.items():
-            put(loc2 / rel, text)
-        code_ep, text_ep = run_main("--file", str(loc2), "--tag", "v5.10.0")
-        check("a local dir missing API routes exits 2 and names them",
-              (code_ep, "/api/update/precheck" in text_ep, "/api/core/close" in text_ep),
-              (2, True, True))
+    wbuf = io.BytesIO()
+    with zipfile.ZipFile(wbuf, "w") as zf:
+        zf.writestr("maa_adapter/config/__init__.py", "")
+        zf.writestr("maa_adapter/config/user.py", adp_src)
+    with patched(w, _http=fhttp, _http_bytes=lambda u: whl_u.append(u.rsplit("/", 1)[-1]) or wbuf.getvalue()):
+        cfg_f = w.fetch_config(TAG)
+        merged = w._fetch_plugin_adapters(cfg_f, w.parse(cfg_f), CONTRACT)
+        w1_whl = list(whl_u)
+        seen_u.clear()
+        c_up, t_up = run_main()
+        c_tag = w.newest_tag()
+    with patched(w, _http=lambda _u, accept="application/json": (_ for _ in ()).throw(urllib.error.URLError("offline"))):
+        c_off, t_off = run_main()
+    loc = _write_files(tmpdir("cw-loc-"), {"res/version.json": '{"version": "5.10.0"}', "app/models/config/core.py": core_src,
+                                           "plugins/pypi/site-packages/maa_adapter/config/user.py": adp_src, **api_tree})
+    loc2 = _write_files(tmpdir("cw-api-"), {"app/models/config/core.py": core_src,
+                                            "plugins/pypi/site-packages/maa_adapter/config/user.py": adp_src, **broken_tree})
+    c_l, t_l = run_main("--dir", str(loc))
+    with patched(mc, CONTRACT=before):
+        c_mv, t_mv = run_main("--dir", str(loc))
+    ceps, veps = w._relay_endpoints()
+    r_ok = w.parse_api_routes(api_tree)
+    ep_g = w.compare_endpoints(w.parse_api_routes(broken_tree), ceps, v510_update=veps)
+    c_ep, t_ep = run_main("--file", str(loc2), "--tag", "v5.10.0")
+    check("contract_watch parse/compare, CNB+TUNA pre-check, local dir & API routes", (
+        w.compare(full, CONTRACT, version="v5.10.0"), w.compare(full, CONTRACT), sorted(f"{i.owner} {i.path}" for i in CONTRACT if i.since),
+        w.compare(no_since, CONTRACT, version="v5.7.0-beta.3"), named(w.compare(no_since, CONTRACT, version="v5.7.0-beta.4")),
+        named(w.compare(no_since, CONTRACT, version="v5.8.0")), named(w.compare(no_since, CONTRACT)), len(g_mv) == len(mv_str) and mv_str,
+        any(g.startswith("MaaUserConfig Stage.NoSuchKey: no longer defined") for g in drop_o),
+        any(g.startswith("MaaPlanConfig Info.Mode: class MaaPlanConfig is gone") for g in drop_o),
+        ("Task", "WhichToFarm") in pyd["OkwwUserConfig"] and ("Info", "Status") in pyd["OkwwUserConfig"],
+        pyd["MaaUserConfig"][("Stage", "Stage")], w.compare(pyd, end_it, version="v5.10.0"),
+        named(w.compare({"MaaEndUserConfig": {("Task", "IfSanity"): None, **b_end}}, end_it, version="v5.10.0")),
+        named(w.compare({"MaaEndUserConfig": {("Task", "IfProtocolSpace"): ("Task", "IfSanity"), **b_end}}, end_it, version="v5.10.0")),
+        w.parse(OLD_CI.read_text(encoding="utf-8")), c_old, "未解析到配置模型类" in t_old,
+        "cnb.cool" in w.CNB_BASE and "tuna.tsinghua.edu.cn" in w.PYPI_SIMPLE_BASE and not hasattr(w, "_gh"),
+        c_tag, sorted(k.rsplit("/", 1)[-1] for k in cfg_f), "MaaUserConfig" in w.parse(cfg_f), "MaaUserConfig" in w.parse(merged),
+        w1_whl, c_up, TAG in t_up and "API endpoints" in t_up, [u for u in seen_u if "github" in u],
+        c_off, "CNB 上游源读取失败" in t_off, w.detect_local_version(loc), c_l, "v5.10.0" in t_l and "API endpoints" in t_l,
+        c_mv, "Info.Stage: moved to Stage.Stage" in t_mv,
+        "/api/scripts/user/update" in r_ok and "/api/update/precheck" in r_ok, w.compare_endpoints(r_ok, ceps, v510_update=veps),
+        any("/api/core/close" in g for g in ep_g) and any("/api/update/precheck" in g for g in ep_g),
+        c_ep, "/api/update/precheck" in t_ep and "/api/core/close" in t_ep,
+    ), ([], [], sorted(NEW_B4 + NEW_V58), [], NEW_B4, sorted(NEW_B4 + NEW_V58), sorted(NEW_B4 + NEW_V58),
+        [f"MaaUserConfig Info.{k} -> {g}.{k}" for k, g in sorted(MOVED.items())
+         if k in {"Annihilation", "MedicineNumb", "SeriesNumb", "Stage", "StageMode", "Stage_1", "Stage_2", "Stage_3"}],
+        True, True, True, ("Info", "Stage"), [],
+        ["MaaEndUserConfig Task.IfAutoEssence", "MaaEndUserConfig Task.IfProtocolSpace"],
+        ["MaaEndUserConfig Task.IfAutoEssence"], {}, 3, True, True, TAG, ["core.py", "plugin.py"], False, True,
+        ["auto_mas_maa_adapter-0.1.7-py3-none-any.whl"], 0, True, [], 3, True, "v5.10.0", 0, True, 2, True, True, [], True, 2, True))
 
 
+# ------------------------------------------------------------ 12. automas_handover plan/apply/rollback
 
 def _part_automas_handover():
-    """relay/handover/automas_handover.py against a fake AUTO-MAS at the HTTP layer."""
-
-    import io
-    import json
-    import os
-    import urllib.error
-    import urllib.request
-    from contextlib import nullcontext
-
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "handover"))
+    """relay/handover/automas_handover.py: plan/apply/rollback, beta.3 Task, annihilation, --with-wuwa-update & --only."""
+    sys.path.insert(0, str(RELAY_ROOT / "handover"))
     os.environ["ARK_MAS_PORT"] = "36163"
     import automas_handover as H
     from ark_relay.core import mastercfg as masuser
 
-    H.this_week = lambda: "2026-W41"   # the game week every case below is run in
-
+    H.this_week = lambda: "2026-W41"
     MAA, END, OKWW, UID = "s-maa", "s-end", "s-okww", "u-1"
 
-    def merge(dst: dict, src: dict) -> None:
+    def merge(dst: dict, src: dict):
         for k, v in src.items():
             if isinstance(v, dict) and isinstance(dst.get(k), dict):
                 merge(dst[k], v)
             else:
                 dst[k] = v
 
-    class Backend:
-        """mode: "up" | "down" (connection refused) | "running" (updates answer
-    code 500 「正在运行, 无法更新配置项」, the message commands._refused cites)."""
-
-        def __init__(self, mode="up", annihilation="Close", quick=True, server="Official", selfstart=True,
-                     beta3=False):
-            self.mode = mode
-            self.beta3 = beta3
-            self.calls = []
+    class _Be:
+        def __init__(self, mode="up", annih="Close", quick=True, server="Official", selfstart=True, beta3=False):
+            self.mode, self.beta3, self.calls = mode, beta3, []
             self.scripts = {
-                MAA: {"Info": {"Name": "MAA"}, "Run": {"IfCheckGameUpdate": False, "IfAutoInstallGameApk": False,
-                                                      "HardTimeLimit": 120}},
+                MAA: {"Info": {"Name": "MAA"}, "Run": {"IfCheckGameUpdate": False, "IfAutoInstallGameApk": False, "HardTimeLimit": 120}},
                 END: {"Info": {"Name": "MaaEnd"}, "Run": {"HardTimeLimit": 120}},
                 OKWW: {"Info": {"Name": "OK-WW"}, "Run": {"HardTimeLimit": 120, "RunTimeLimit": 120},
                        "Game": {"Enabled": False, "Path": "", "IfAutoUpdate": True}},
             }
             self.users = {
-                MAA: {UID: {"Info": {"Annihilation": annihilation, "IfQuickConfig": quick, "Server": server,
+                MAA: {UID: {"Info": {"Annihilation": annih, "IfQuickConfig": quick, "Server": server,
                                      "AnnihilationStartWeekday": "Monday"},
                             "Data": {"AnnihilationCompletedWeek": "2026-W41"}}},
                 END: {UID: {"Info": {}}},
@@ -3433,9 +2518,6 @@ def _part_automas_handover():
             }
             self.setting = {"Start": {"IfSelfStart": selfstart}}
             if beta3:
-                # AUTO-MAS v5.7.0-beta.3 after its first start: the two annihilation items live
-                # in Task only (app/models/config.py of that tag, Task_Annihilation and
-                # Task_AnnihilationStartWeekday with legacy_group="Info").
                 info = self.users[MAA][UID]["Info"]
                 self.users[MAA][UID]["Task"] = {k: info.pop(k) for k in ("Annihilation", "AnnihilationStartWeekday")}
 
@@ -3444,7 +2526,7 @@ def _part_automas_handover():
             body = json.loads((req.data or b"{}").decode())
             self.calls.append((path, body))
             if self.mode == "down":
-                raise urllib.error.URLError(ConnectionRefusedError(61, "Connection refused"))
+                raise urllib.error.URLError(ConnectionRefusedError(61, "refused"))
             if path.endswith("/update") and self.mode == "running":
                 return _Resp({"code": 500, "status": "error", "message": "正在运行, 无法更新配置项"})
             if path == "/api/scripts/get":
@@ -3457,2167 +2539,166 @@ def _part_automas_handover():
                 merge(self.scripts[body["scriptId"]], body["data"])
                 return _Resp({"code": 200})
             if path == "/api/scripts/user/update":
-                moved = set((body["data"].get("Info") or {})) & set(masuser.MOVED)
-                if self.beta3 and moved:
-                    # beta.3's backend has no Info.Annihilation item any more and refuses it.
-                    return _Resp({"code": 500, "status": "error", "message": f"未知配置项 Info.{sorted(moved)[0]}"})
+                mv = set(body["data"].get("Info") or {}) & set(masuser.MOVED)
+                if self.beta3 and mv:
+                    return _Resp({"code": 500, "status": "error", "message": f"未知配置项 Info.{sorted(mv)[0]}"})
                 merge(self.users[body["scriptId"]][body["userId"]], body["data"])
                 return _Resp({"code": 200})
             if path == "/api/setting/update":
                 merge(self.setting, body["data"])
                 return _Resp({"code": 200})
-            raise AssertionError(f"endpoint not prepared by this test: {path}")
+            raise AssertionError(path)
 
         def updates(self):
             return [p for p, _ in self.calls if p.endswith("/update")]
 
-    from _fakes import _Resp
-
-    def annihilation(state, done_week, restore_to=None):
-        """The old relay's state.json: annihilation closed in done_week, to reopen as restore_to."""
-        rec = {"done_week": done_week, **({"restore_to": restore_to} if restore_to else {})}
-        (state / "state.json").write_text(json.dumps({"weekly": {"annihilation": rec}}), encoding="utf-8")
-
-    def args(d):
-        return ["--state-dir", str(d), "--okww-dir", str(Path(d) / "okww")]
+    def env(done_week=None, restore_to=None):
+        d = tmpdir()
+        if done_week:
+            rec = {"done_week": done_week, **({"restore_to": restore_to} if restore_to else {})}
+            (d / "state.json").write_text(json.dumps({"weekly": {"annihilation": rec}}), encoding="utf-8")
+        return d, ["--state-dir", str(d), "--okww-dir", str(d / "okww")]
 
     def run(be, *argv):
-        urllib.request.urlopen = be.urlopen
-        out = io.StringIO()
-        old, sys.stdout = sys.stdout, out
-        try:
+        buf = io.StringIO()
+        with patched(urllib.request, urlopen=be.urlopen), contextlib.redirect_stdout(buf):
             code = H.main(list(argv))
-        finally:
-            sys.stdout = old
-        return code, out.getvalue()
+        return code, buf.getvalue()
 
-    with nullcontext(tmpdir()) as d:   # tmpdir() is a plain Path, removed at exit
-        state = Path(d) / "state"
-        state.mkdir()
-        annihilation(state, "2026-W40", "Chernobog@Annihilation")
-        sd = ["--state-dir", str(state), "--okww-dir", str(Path(d) / "okww")]
+    # 1. Core plan / apply / idempotent / rollback + beta.3 Task + annihilation edge cases
+    d1, sd1 = env("2026-W40", "Chernobog@Annihilation")
+    be1 = _Be()
+    cp, op = run(be1, "plan", *sd1)
+    u_plan = be1.updates()
+    ca, _ = run(be1, "apply", *sd1)
+    sv1, nu1 = json.loads((d1 / H.BACKUP_FILE).read_text(encoding="utf-8"))["old"], len(be1.updates())
+    ca2, _ = run(be1, "apply", *sd1)
+    sv2, nu2 = json.loads((d1 / H.BACKUP_FILE).read_text(encoding="utf-8"))["old"], len(be1.updates())
+    cr, _ = run(be1, "rollback", "--state-dir", str(d1))
 
-        print("plan reads only (the relay closed it last week; the week has rolled)")
-        be = Backend()
-        code, out = run(be, "plan", *sd)
-        check("plan exit 0", code, 0)
-        check("plan sends no update", be.updates(), [])
-        check("plan shows the annihilation map it would restore",
-              "'Close' -> 'Chernobog@Annihilation'" in out, True)
-        check("plan prints the hard limit fact", "Run.HardTimeLimit = 120" in out, True)
+    d2, sd2 = env("2026-W40", "Chernobog@Annihilation")
+    be_b3 = _Be(beta3=True)
+    cp3, op3 = run(be_b3, "plan", *sd2)
+    ca3, _ = run(be_b3, "apply", *sd2)
+    b3_mid = (be_b3.users[MAA][UID]["Task"]["Annihilation"], "Annihilation" not in be_b3.users[MAA][UID]["Info"],
+              json.loads((d2 / H.BACKUP_FILE).read_text(encoding="utf-8"))["old"].get("user:MAA:Info.Annihilation"))
+    cr3, _ = run(be_b3, "rollback", "--state-dir", str(d2))
 
-        print("apply changes, reads back, saves the old values")
-        code, out = run(be, "apply", *sd)
-        check("apply exit 0", code, 0)
-        check("annihilation restored to the saved map",
-              be.users[MAA][UID]["Info"]["Annihilation"], "Chernobog@Annihilation")
-        check("arknights client update on", be.scripts[MAA]["Run"]["IfCheckGameUpdate"], True)
-        check("arknights apk install on", be.scripts[MAA]["Run"]["IfAutoInstallGameApk"], True)
-        check("wuwa untouched without --with-wuwa-update", be.scripts[OKWW]["Game"]["Enabled"], False)
-        saved = json.loads((state / H.BACKUP_FILE).read_text(encoding="utf-8"))["old"]
-        check("old annihilation value saved", saved.get("user:MAA:Info.Annihilation"), "Close")
-        check("old update switch saved", saved.get("script:MAA:Run.IfCheckGameUpdate"), False)
+    _, sd_no = env()
+    be_no = _Be()
+    c_no, o_no = run(be_no, "apply", *sd_no)
+    _, sd_df = env("2026-W40")
+    be_df = _Be()
+    run(be_df, "apply", *sd_df)
+    d_tw, sd_tw = env("2026-W41", "Chernobog@Annihilation")
+    be_tw = _Be()
+    be_tw.users[MAA][UID]["Data"]["AnnihilationCompletedWeek"] = "2026-W40"
+    cp_tw, op_tw = run(be_tw, "plan", *sd_tw)
+    ca_tw, _ = run(be_tw, "apply", *sd_tw)
+    uw_tw = [b["data"] for p, b in be_tw.calls if p == "/api/scripts/user/update"]
+    cr_tw, _ = run(be_tw, "rollback", "--state-dir", str(d_tw))
+    be_rf = _Be(mode="running")
+    be_rf.users[MAA][UID]["Data"]["AnnihilationCompletedWeek"] = "2026-W40"
+    c_rf, o_rf = run(be_rf, "apply", *sd_tw)
+    check("plan/apply/rollback, beta.3 Task & annihilation edge cases", (
+        cp, u_plan, "'Close' -> 'Chernobog@Annihilation'" in op and "Run.HardTimeLimit = 120" in op,
+        ca, sv1.get("user:MAA:Info.Annihilation"), sv1.get("script:MAA:Run.IfCheckGameUpdate"), ca2, nu2 == nu1, sv2 == sv1,
+        cr, be1.users[MAA][UID]["Info"]["Annihilation"], be1.scripts[MAA]["Run"]["IfCheckGameUpdate"], (d1 / H.BACKUP_FILE).exists(),
+        getattr(H, "MOVED", None) == masuser.MOVED,
+        cp3, "'Close' -> 'Chernobog@Annihilation'" in op3 and "Info.AnnihilationStartWeekday = 'Monday'" in op3,
+        ca3, b3_mid, cr3, be_b3.users[MAA][UID]["Task"]["Annihilation"],
+        (c_no, be_no.users[MAA][UID]["Info"]["Annihilation"], [b for p, b in be_no.calls if p == "/api/scripts/user/update"], "no done_week" in o_no),
+        be_df.users[MAA][UID]["Info"]["Annihilation"],
+        (cp_tw, "'2026-W40' -> '2026-W41'" in op_tw, ca_tw, uw_tw[:2], cr_tw,
+         be_tw.users[MAA][UID]["Data"]["AnnihilationCompletedWeek"], be_tw.users[MAA][UID]["Info"]["Annihilation"]),
+        (c_rf, be_rf.users[MAA][UID]["Info"]["Annihilation"], "Data.AnnihilationCompletedWeek='2026-W41'" in o_rf),
+    ), (0, [], True, 0, "Close", False, 0, True, True, 0, "Close", False, False, True, 0, True, 0,
+        ("Chernobog@Annihilation", True, "Close"), 0, "Close", (0, "Close", [], True), "Annihilation",
+        (0, True, 0, [{"Data": {"AnnihilationCompletedWeek": "2026-W41"}}, {"Info": {"Annihilation": "Chernobog@Annihilation"}}], 0, "2026-W40", "Close"),
+        (1, "Close", True)))
 
-        print("apply again is a no-op and keeps the first old values")
-        n = len(be.updates())
-        code, _ = run(be, "apply", *sd)
-        check("second apply exit 0", code, 0)
-        check("second apply sends no update", len(be.updates()), n)
-        saved2 = json.loads((state / H.BACKUP_FILE).read_text(encoding="utf-8"))["old"]
-        check("backup still holds the pre-handover values", saved2, saved)
+    # 2. Error/refusal modes, --with-wuwa-update, --only & rollback --old-relay-gone
+    for lbl, kw, wc, needle, chk in (
+        ("quick=False", dict(quick=False), 1, "Info.IfQuickConfig", lambda b: b.users[MAA][UID]["Info"]["Annihilation"] == "Close"),
+        ("Bilibili", dict(server="Bilibili"), 1, "", lambda b: not b.scripts[MAA]["Run"]["IfCheckGameUpdate"]),
+        ("running", dict(mode="running"), 1, "正在运行", lambda b: not b.scripts[MAA]["Run"]["IfCheckGameUpdate"]),
+        ("down", dict(mode="down"), 2, "", lambda b: not b.scripts[MAA]["Run"]["IfCheckGameUpdate"]),
+        ("selfstart=False", dict(selfstart=False), 0, "", lambda b: b.setting["Start"]["IfSelfStart"]),
+    ):
+        _, sd_e = env()
+        be_e = _Be(**kw)
+        ce, oe = run(be_e, "apply", *sd_e)
+        check(f"handover {lbl}", (ce, needle in oe, chk(be_e)), (wc, True, True))
 
-        print("rollback puts exactly the old values back")
-        code, out = run(be, "rollback", "--state-dir", str(state))
-        check("rollback exit 0", code, 0)
-        check("annihilation back to Close", be.users[MAA][UID]["Info"]["Annihilation"], "Close")
-        check("update switch back off", be.scripts[MAA]["Run"]["IfCheckGameUpdate"], False)
-        check("backup removed after a full rollback", (state / H.BACKUP_FILE).exists(), False)
+    d_w, sd_w = env()
+    be_nw = _Be()
+    c_nw, o_nw = run(be_nw, "apply", "--with-wuwa-update", *sd_w)
+    game, launcher = d_w / "Wuthering Waves Game" / "Wuthering Waves.exe", d_w / "Wuthering Waves" / "launcher.exe"
+    _write_files(d_w, {"Wuthering Waves Game/Wuthering Waves.exe": "", "Wuthering Waves/launcher.exe": "",
+                       "okww/data/apps/ok-ww/working/configs/Game.json": json.dumps({"path": str(game)})})
+    be_w = _Be()
+    cp_w, op_w = run(be_w, "plan", "--with-wuwa-update", *sd_w)
+    ca_w, _ = run(be_w, "apply", "--with-wuwa-update", *sd_w)
 
-    print("the moved keys are the same here as in the relay (this file cannot import it)")
-    check("MOVED equals ark_relay.core.masuser.MOVED", getattr(H, "MOVED", None), masuser.MOVED)
-
-    with nullcontext(tmpdir()) as d:   # tmpdir() is a plain Path, removed at exit
-        state, sd = Path(d), args(d)
-        annihilation(state, "2026-W40", "Chernobog@Annihilation")
-
-        print("AUTO-MAS v5.7.0-beta.3 (annihilation under Task): apply and rollback use Task")
-        be = Backend(beta3=True)
-        code, out = run(be, "plan", *sd)
-        check("plan reads the Close from Task", "'Close' -> 'Chernobog@Annihilation'" in out, True)
-        check("plan reads the start weekday from Task", "Info.AnnihilationStartWeekday = 'Monday'" in out, True)
-        code, out = run(be, "apply", *sd)
-        check("apply exit 0", code, 0)
-        check("annihilation restored in Task", be.users[MAA][UID]["Task"]["Annihilation"], "Chernobog@Annihilation")
-        check("no Info.Annihilation written back", "Annihilation" in be.users[MAA][UID]["Info"], False)
-        saved = json.loads((state / H.BACKUP_FILE).read_text(encoding="utf-8"))["old"]
-        check("backup keeps the old key", saved.get("user:MAA:Info.Annihilation"), "Close")
-        code, out = run(be, "rollback", "--state-dir", str(state))
-        check("rollback exit 0", code, 0)
-        check("rollback puts Close back in Task", be.users[MAA][UID]["Task"]["Annihilation"], "Close")
-
-    with nullcontext(tmpdir()) as d:   # tmpdir() is a plain Path, removed at exit
-        state, sd = Path(d), args(d)
-
-        print("a Close the relay never set (no done_week) stays Close")
-        be = Backend()
-        code, out = run(be, "apply", *sd)
-        check("exit 0", code, 0)
-        check("annihilation left Close", be.users[MAA][UID]["Info"]["Annihilation"], "Close")
-        check("no write to annihilation", [b for p, b in be.calls if p == "/api/scripts/user/update"], [])
-        check("says why", "no done_week" in out, True)
-
-        print("done_week without a saved map: AUTO-MAS's own default, as the old relay did")
-        annihilation(state, "2026-W40")
-        be = Backend()
-        code, _ = run(be, "apply", *sd)
-        check("restored to the default map", be.users[MAA][UID]["Info"]["Annihilation"], "Annihilation")
-
-        print("done this week, AUTO-MAS has no record of it: hand the record over, then open")
-        annihilation(state, "2026-W41", "Chernobog@Annihilation")
-        be = Backend()
-        be.users[MAA][UID]["Data"]["AnnihilationCompletedWeek"] = "2026-W40"
-        code, out = run(be, "plan", *sd)
-        check("plan exit 0", code, 0)
-        check("plan sends no update", be.updates(), [])
-        check("plan shows the record it would write", "'2026-W40' -> '2026-W41'" in out, True)
-        check("plan shows the map it would then restore", "'Close' -> 'Chernobog@Annihilation'" in out, True)
-        code, out = run(be, "apply", *sd)
-        check("apply exit 0", code, 0)
-        check("AUTO-MAS now knows this week is done",
-              be.users[MAA][UID]["Data"]["AnnihilationCompletedWeek"], "2026-W41")
-        check("annihilation restored", be.users[MAA][UID]["Info"]["Annihilation"], "Chernobog@Annihilation")
-        writes = [b["data"] for p, b in be.calls if p == "/api/scripts/user/update"]
-        check("the record is written before the switch opens",
-              writes[:2], [{"Data": {"AnnihilationCompletedWeek": "2026-W41"}},
-                           {"Info": {"Annihilation": "Chernobog@Annihilation"}}])
-        code, _ = run(be, "rollback", "--state-dir", str(state))
-        check("rollback puts the old record back", be.users[MAA][UID]["Data"]["AnnihilationCompletedWeek"], "2026-W40")
-        check("rollback closes it again", be.users[MAA][UID]["Info"]["Annihilation"], "Close")
-
-        print("done this week but the record write is refused: the switch stays Close")
-        be = Backend(mode="running")
-        be.users[MAA][UID]["Data"]["AnnihilationCompletedWeek"] = "2026-W40"
-        code, out = run(be, "apply", *sd)
-        check("exit 1", code, 1)
-        check("annihilation left Close", be.users[MAA][UID]["Info"]["Annihilation"], "Close")
-        check("says it needs the record", "Data.AnnihilationCompletedWeek='2026-W41'" in out, True)
-        (state / "state.json").unlink()
-
-        print("quick config off: annihilation is not handed over")
-        be = Backend(quick=False)
-        code, out = run(be, "apply", *sd)
-        check("exit 1", code, 1)
-        check("annihilation left Close", be.users[MAA][UID]["Info"]["Annihilation"], "Close")
-        check("says why", "Info.IfQuickConfig" in out, True)
-
-        print("not the official server: client update not handed over")
-        be = Backend(server="Bilibili")
-        code, out = run(be, "apply", *sd)
-        check("exit 1", code, 1)
-        check("update switch left off", be.scripts[MAA]["Run"]["IfCheckGameUpdate"], False)
-
-        print("a task running: the backend refuses, nothing reported as done")
-        be = Backend(mode="running")
-        code, out = run(be, "apply", *sd)
-        check("exit 1", code, 1)
-        check("refusal reported", "正在运行" in out, True)
-
-        print("backend down")
-        be = Backend(mode="down")
-        code, out = run(be, "apply", *sd)
-        check("exit 2", code, 2)
-
-        print("self start off is switched on")
-        be = Backend(selfstart=False)
-        code, _ = run(be, "apply", *sd)
-        check("IfSelfStart true", be.setting["Start"]["IfSelfStart"], True)
-
-        print("--with-wuwa-update without a launcher: refuses, does not enable")
-        be = Backend()
-        code, out = run(be, "apply", "--with-wuwa-update", *sd)
-        check("exit 1", code, 1)
-        check("Game.Enabled still off", be.scripts[OKWW]["Game"]["Enabled"], False)
-        check("says the launcher was not found", "launcher.exe not found" in out, True)
-
-        print("--with-wuwa-update with the launcher next to the game folder")
-        game = Path(d) / "Wuthering Waves Game" / "Wuthering Waves.exe"
-        game.parent.mkdir()
-        game.write_text("")
-        launcher = Path(d) / "Wuthering Waves" / "launcher.exe"
-        launcher.parent.mkdir()
-        launcher.write_text("")
-        cfg = Path(d) / "okww" / "data" / "apps" / "ok-ww" / "working" / "configs"
-        cfg.mkdir(parents=True)
-        (cfg / "Game.json").write_text(json.dumps({"path": str(game)}), encoding="utf-8")
-        be = Backend()
-        code, out = run(be, "plan", "--with-wuwa-update", *sd)
-        check("plan with wuwa exit 0", code, 0)
-        check("plan with wuwa sends no update", be.updates(), [])
-        check("plan shows the three wuwa lines", out.count("[10b]"), 3)
-        code, out = run(be, "apply", "--with-wuwa-update", *sd)
-        check("exit 0", code, 0)
-        check("launcher path set", be.scripts[OKWW]["Game"]["Path"], str(launcher))
-        check("game start handed over", be.scripts[OKWW]["Game"]["Enabled"], True)
-
-    with nullcontext(tmpdir()) as d:
-        state, sd = Path(d), args(d)
-        annihilation(state, "2026-W40", "Chernobog@Annihilation")
-
-        print("the relay closed it once but the switch is open now: left as it is")
-        be = Backend(annihilation="Annihilation")
-        code, _ = run(be, "apply", *sd)
-        check("exit 0", code, 0)
-        check("annihilation untouched", be.users[MAA][UID]["Info"]["Annihilation"], "Annihilation")
-        (state / H.BACKUP_FILE).unlink(missing_ok=True)
-
-        print("--only 13: annihilation only, the other AUTO-MAS settings neither read nor changed")
-        be = Backend(selfstart=False)
-        code, out = run(be, "plan", "--only", "13", *sd)
-        check("plan exit 0", code, 0)
-        check("plan prints only step 13", sorted({l.split("]")[0] for l in out.splitlines() if l.startswith("[")}),
-              ["[13"])
-        code, out = run(be, "apply", "--only", "13", *sd)
-        check("apply exit 0", code, 0)
-        check("annihilation restored", be.users[MAA][UID]["Info"]["Annihilation"], "Chernobog@Annihilation")
-        check("arknights update switch untouched", be.scripts[MAA]["Run"]["IfCheckGameUpdate"], False)
-        check("self start untouched", be.setting["Start"]["IfSelfStart"], False)
-        check("setting never read", [p for p, _ in be.calls if p.startswith("/api/setting/")], [])
-        (state / H.BACKUP_FILE).unlink(missing_ok=True)
-
-        print("--only 10a --only 20: those two, annihilation left Close")
-        be = Backend(selfstart=False)
-        code, _ = run(be, "apply", "--only", "10a", "--only", "20", *sd)
-        check("exit 0", code, 0)
-        check("annihilation left Close", be.users[MAA][UID]["Info"]["Annihilation"], "Close")
-        check("arknights update switch on", be.scripts[MAA]["Run"]["IfCheckGameUpdate"], True)
-        check("self start on", be.setting["Start"]["IfSelfStart"], True)
-
-        print("--only with an unknown step is refused, nothing done")
-        be = Backend()
-        err, sys.stderr = sys.stderr, io.StringIO()
+    d_o, sd_o = env("2026-W40", "Chernobog@Annihilation")
+    be_op = _Be(annih="Annihilation")
+    run(be_op, "apply", *sd_o)
+    (d_o / H.BACKUP_FILE).unlink(missing_ok=True)
+    be_13 = _Be(selfstart=False)
+    cp13, op13 = run(be_13, "plan", "--only", "13", *sd_o)
+    ca13, _ = run(be_13, "apply", "--only", "13", *sd_o)
+    (d_o / H.BACKUP_FILE).unlink(missing_ok=True)
+    be_10 = _Be(selfstart=False)
+    run(be_10, "apply", "--only", "10a", "--only", "20", *sd_o)
+    be_99, rc99 = _Be(), 0
+    with contextlib.redirect_stderr(io.StringIO()):
         try:
-            run(be, "apply", "--only", "99", *sd)
-            code = 0
+            run(be_99, "apply", "--only", "99", *sd_o)
         except SystemExit as exc:
-            code = exc.code
-        finally:
-            sys.stderr = err
-        check("argparse exit 2", code, 2)
-        check("no call made", be.calls, [])
-    with nullcontext(tmpdir()) as d:   # tmpdir() is a plain Path, removed at exit
-        state, sd = Path(d), args(d)
-        print("uninstall with the old relay gone: 13, 10a, 10b stay with AUTO-MAS, the rest goes back")
-        annihilation(state, "2026-W41", "Chernobog@Annihilation")
-        launcher = Path(d) / "Wuthering Waves" / "launcher.exe"
-        real_launcher, H.wuwa_launcher = H.wuwa_launcher, lambda okww_dir: launcher
-        try:
-            be = Backend(selfstart=False)
-            be.users[MAA][UID]["Data"]["AnnihilationCompletedWeek"] = "2026-W40"
-            be.scripts[OKWW]["Game"]["IfAutoUpdate"] = False
-            code, _ = run(be, "apply", "--with-wuwa-update", *sd)
-            check("apply exit 0", code, 0)
-            saved = json.loads((state / H.BACKUP_FILE).read_text(encoding="utf-8"))["old"]
-            handed = {st["target"].key for st in H.steps(state, Path(d), True) if st["id"] in ("13", "10a", "10b")}
-            check("every 13 / 10a / 10b setting the handover changes is kept with AUTO-MAS",
-                  sorted(handed - set(getattr(H, "KEPT_WITHOUT_OLD_RELAY", ()))), [])
-            check("the backup holds all of them and 20", sorted(saved), sorted(handed | {"setting::Start.IfSelfStart"}))
-            try:
-                code, out = run(be, "rollback", "--old-relay-gone", "--state-dir", str(state))
-            except SystemExit as exc:      # the old argparse: no such option
-                code, out = exc.code, ""
-            check("rollback exit 0", code, 0)
-            check("annihilation stays open", be.users[MAA][UID]["Info"]["Annihilation"], "Chernobog@Annihilation")
-            check("this week's record stays", be.users[MAA][UID]["Data"]["AnnihilationCompletedWeek"], "2026-W41")
-            check("arknights client update stays on",
-                  (be.scripts[MAA]["Run"]["IfCheckGameUpdate"], be.scripts[MAA]["Run"]["IfAutoInstallGameApk"]),
-                  (True, True))
-            check("wuwa update stays on", be.scripts[OKWW]["Game"],
-                  {"Enabled": True, "Path": str(launcher), "IfAutoUpdate": True})
-            check("20 (not the old relay's job) is put back", be.setting["Start"]["IfSelfStart"], False)
-            check("says what it left", out.count("left with AUTO-MAS"), 7)
-            check("backup removed", (state / H.BACKUP_FILE).exists(), False)
-        finally:
-            H.wuwa_launcher = real_launcher
-def _part_automas_jobfix():
-    """AUTO-MAS's job-object fallback is put back in its venv at boot and after an AUTO-MAS update (11-09).
-    """
-    import ast
-    import hashlib
-    import os
-    import types
-    from unittest import mock
+            rc99 = exc.code
+
+    d5, sd5 = env("2026-W41", "Chernobog@Annihilation")
+    l5 = d5 / "Wuthering Waves" / "launcher.exe"
+    with patched(H, wuwa_launcher=lambda _: l5):
+        be_rg = _Be(selfstart=False)
+        be_rg.users[MAA][UID]["Data"]["AnnihilationCompletedWeek"] = "2026-W40"
+        be_rg.scripts[OKWW]["Game"]["IfAutoUpdate"] = False
+        ca_rg, _ = run(be_rg, "apply", "--with-wuwa-update", *sd5)
+        sv_rg = json.loads((d5 / H.BACKUP_FILE).read_text(encoding="utf-8"))["old"]
+        handed = {st["target"].key for st in H.steps(d5, d5, True) if st["id"] in ("13", "10a", "10b")}
+        cr_rg, or_rg = run(be_rg, "rollback", "--old-relay-gone", "--state-dir", str(d5))
+    check("--with-wuwa-update, --only & rollback --old-relay-gone", (
+        (c_nw, be_nw.scripts[OKWW]["Game"]["Enabled"], "launcher.exe not found" in o_nw),
+        (cp_w, op_w.count("[10b]"), ca_w, be_w.scripts[OKWW]["Game"]["Path"], be_w.scripts[OKWW]["Game"]["Enabled"]),
+        be_op.users[MAA][UID]["Info"]["Annihilation"],
+        (cp13, sorted({ln.split("]")[0] for ln in op13.splitlines() if ln.startswith("[")}), ca13,
+         be_13.users[MAA][UID]["Info"]["Annihilation"], be_13.scripts[MAA]["Run"]["IfCheckGameUpdate"],
+         be_13.setting["Start"]["IfSelfStart"], [p for p, _ in be_13.calls if p.startswith("/api/setting/")]),
+        (be_10.users[MAA][UID]["Info"]["Annihilation"], be_10.scripts[MAA]["Run"]["IfCheckGameUpdate"], be_10.setting["Start"]["IfSelfStart"]),
+        (rc99, be_99.calls),
+        (ca_rg, sorted(handed - set(getattr(H, "KEPT_WITHOUT_OLD_RELAY", ()))),
+         sorted(sv_rg) == sorted(handed | {"setting::Start.IfSelfStart"}), cr_rg,
+         be_rg.users[MAA][UID]["Info"]["Annihilation"], be_rg.users[MAA][UID]["Data"]["AnnihilationCompletedWeek"],
+         (be_rg.scripts[MAA]["Run"]["IfCheckGameUpdate"], be_rg.scripts[MAA]["Run"]["IfAutoInstallGameApk"]),
+         be_rg.scripts[OKWW]["Game"], be_rg.setting["Start"]["IfSelfStart"], or_rg.count("left with AUTO-MAS"), (d5 / H.BACKUP_FILE).exists()),
+    ), ((1, False, True), (0, 3, 0, str(launcher), True), "Annihilation",
+        (0, ["[13"], 0, "Chernobog@Annihilation", False, False, []), ("Close", True, True), (2, []),
+        (0, [], True, 0, "Chernobog@Annihilation", "2026-W41", (True, True),
+         {"Enabled": True, "Path": str(l5), "IfAutoUpdate": True}, False, 7, False)))
 
-    import boot_stages
-    from ark_relay.features import automas_keeper as jf
 
-    print("[the payload: Wave-2 hardened job_fix module & .pth]")
-    check("module unchanged", hashlib.sha256(jf.payload("zz_automas_job_fix.py")).hexdigest(),
-          "ae909e99f639eb6d69622010ffe5be0e9b2b29c627852c18a4e6f8666a907a58")
-    check(".pth imports the module", jf.payload("zz_automas_job_fix.pth"), b"import zz_automas_job_fix\n")
-    tree = ast.parse(jf.payload("zz_automas_job_fix.py").decode("utf-8"))
-    check("the module is Python and imports only stdlib os/sys at its top",
-          sorted(n.names[0].name for n in tree.body if isinstance(n, ast.Import)), ["os", "sys"])
-    # site.addsitedir reads .pth files in sorted order: after pywin32.pth, so win32job imports.
-    check(".pth sorts after pywin32.pth and _virtualenv.pth",
-          sorted(["_virtualenv.pth", "pywin32.pth", "zz_automas_job_fix.pth"])[-1], "zz_automas_job_fix.pth")
-
-    print("\n[heal: no AUTO-MAS, or no venv in it -> nothing written]")
-    check("no AUTO-MAS folder", (jf.site_dir(None), jf.heal(None)), (None, []))
-    bare = tmpdir()
-    check("AUTO-MAS without the venv", (jf.site_dir(bare), jf.heal(bare)), (None, []))
-
-    print("\n[heal: missing -> all put back; right -> untouched; one changed -> that one]")
-    root = tmpdir()
-    site = root.joinpath(*jf.SITE_PACKAGES)
-    site.mkdir(parents=True)
-    check("all missing: all written", jf.heal(root),
-          ["zz_automas_job_fix.py", "zz_automas_job_fix.pth", "zz_automas_ld_adb.py", "zz_automas_ld_adb.pth",
-           "zz_automas_training_first.py", "zz_automas_training_first.pth"])
-    check("……byte for byte", [(site / n).read_bytes() == jf.payload(n) for n in jf.FILES], [True] * 6)
-    os.utime(site / "zz_automas_job_fix.py", (1_000_000, 1_000_000))
-    check("already right: nothing written", jf.heal(root), [])
-    check("……mtime not touched", (site / "zz_automas_job_fix.py").stat().st_mtime, 1_000_000)
-    (site / "zz_automas_job_fix.pth").write_bytes(b"import something_else\n")
-    check("the .pth changed: only it is put back", jf.heal(root), ["zz_automas_job_fix.pth"])
-    check("……and reads right", (site / "zz_automas_job_fix.pth").read_bytes(), jf.payload("zz_automas_job_fix.pth"))
-    (site / "zz_automas_job_fix.py").unlink()
-    with mock.patch.object(jf, "atomic_write_bytes", lambda path, data: path.write_bytes(data[:-1])):
-        try:
-            jf.heal(root)
-            raised = None
-        except OSError as exc:
-            raised = str(exc)
-    check("a read-back that differs raises", bool(raised) and "读回来不一样" in raised, True)
-
-    print("\n[the boot stage says it: put back is INFO, not placed is a WARNING (the group)]")
-    lg = logging.getLogger("ark.test_preupdate")
-    lg.propagate = False
-    lines = _capture(lg, Grab2(), logging.INFO).recs
-    (site / "zz_automas_job_fix.py").unlink(missing_ok=True)
-    boot_stages._stage_automas_jobfix(types.SimpleNamespace(automas_dir=root), lg)
-    check("put back: one INFO naming it", [(lv, "补回去了" in m and "zz_automas_job_fix.py" in m) for lv, m in lines],
-          [(logging.INFO, True)])
-    lines.clear()
-    boot_stages._stage_automas_jobfix(types.SimpleNamespace(automas_dir=root), lg)
-    check("already right: silent", lines, [])
-    boot_stages._stage_automas_jobfix(types.SimpleNamespace(automas_dir=None), lg)
-    boot_stages._stage_automas_jobfix(types.SimpleNamespace(), lg)
-    check("no AUTO-MAS in the config: silent", lines, [])
-    boot_stages._stage_automas_jobfix(types.SimpleNamespace(automas_dir=bare), lg)
-    check("no venv: one WARNING", [(lv, "没地方放" in m) for lv, m in lines], [(logging.WARNING, True)])
-    lines.clear()
-    (site / "zz_automas_job_fix.py").unlink()
-    with mock.patch.object(jf, "atomic_write_bytes", mock.Mock(side_effect=PermissionError(13, "denied"))):
-        boot_stages._stage_automas_jobfix(types.SimpleNamespace(automas_dir=root), lg)
-    check("a write refused: one WARNING saying what it risks",
-          [(lv, "没能放好" in m and "拒绝访问" in m) for lv, m in lines], [(logging.WARNING, True)])
-    lines.clear()
-
-    print("\n[after the pre-update installs a new AUTO-MAS: put back too]")
-    from ark_relay.features import selfcheck
-    cfg = types.SimpleNamespace(automas_dir=root)
-    with mock.patch.object(selfcheck, "report_contract", lambda *a: None), \
-            mock.patch.object(boot_stages, "_endfield_launch", lambda *a: None):
-        boot_stages._contract_after_update(cfg, None, lg, "v5.2.0")
-    check("the file is back", (site / "zz_automas_job_fix.py").read_bytes() == jf.payload("zz_automas_job_fix.py"), True)
-    check("……said with the version", [("调度程序升级到 v5.2.0 后" in m) for _, m in lines], [True])
-
-
-def _part_automas_ld_adb():
-    """AUTO-MAS hands MAA the LDPlayer instance's own ADB address, not another port its VM listens on (11-09).
-    """
-    import ast
-    import dataclasses
-    import subprocess
-
-    from ark_relay.features import automas_keeper as jf
-
-    print("[the payload: a module, and a .pth that imports it after pywin32.pth]")
-    src = jf.payload("zz_automas_ld_adb.py").decode("utf-8")
-    check(".pth imports the module", jf.payload("zz_automas_ld_adb.pth"), b"import zz_automas_ld_adb\n")
-    tree = ast.parse(src)
-    check("the module imports only stdlib datetime/os/sys at its top",
-          sorted(n.names[0].name for n in tree.body if isinstance(n, ast.Import | ast.ImportFrom)),
-          ["datetime", "os", "sys"])
-    check(".pth sorts after pywin32.pth",
-          sorted(["_virtualenv.pth", "pywin32.pth", "zz_automas_ld_adb.pth"])[-1], "zz_automas_ld_adb.pth")
-
-    print("\n[fix: only a 127.0.0.1 port that is not the instance's own changes]")
-    ns: dict = {}
-    exec(compile(src.split("\nclass _Hook")[0], "zz_automas_ld_adb.py", "exec"), ns)
-    fix = ns["fix"]
-    check("11-09 09:04 port for instance 1000", fix("1000", "127.0.0.1:12508"), "emulator-7554")
-    check("11-09 09:01 port", fix("1000", "127.0.0.1:11159"), "emulator-7554")
-    check("its own port 7555 stays (11-08 21:54 connected on it)", fix("1000", "127.0.0.1:7555"), "127.0.0.1:7555")
-    check("emulator-7554 stays (11-09 09:03 connected on it)", fix("1000", "emulator-7554"), "emulator-7554")
-    check("instance 0's own 5555 stays", fix("0", "127.0.0.1:5555"), "127.0.0.1:5555")
-    check("instance 0 on another port", fix("0", "127.0.0.1:16384"), "emulator-5554")
-    check("an empty address stays", fix("1000", ""), "")
-
-    @dataclasses.dataclass
-    class Info:          # the shape of AUTO-MAS's app/models/emulator.py DeviceInfo (a dataclass, 11-09)
-        title: str
-        status: int
-        adb_address: str
-        app_launch: str = ""
-    old = Info("t", 0, "127.0.0.1:12508", "launched")
-    new = ns["_with_address"](old, "emulator-7554")
-    check("a dataclass is copied with the new address, the rest kept",
-          (new.adb_address, new.app_launch, old.adb_address), ("emulator-7554", "launched", "127.0.0.1:12508"))
-
-    print("\n[loaded the way AUTO-MAS loads it: the .pth patches LDManager.getInfo when ldplayer is imported]")
-    root = tmpdir()
-    site = root / "site"
-    site.mkdir()
-    for name in ("zz_automas_ld_adb.py", "zz_automas_ld_adb.pth"):
-        (site / name).write_bytes(jf.payload(name))
-    pkg = root / "proj" / "app" / "utils" / "common" / "emulator"
-    pkg.mkdir(parents=True)
-    for d in (root / "proj" / "app", root / "proj" / "app" / "utils" / "common", pkg):
-        (d / "__init__.py").write_text("")
-    (root / "proj" / "app" / "utils" / "__init__.py").write_text(
-        "import logging\ndef get_logger(n):\n    return logging.getLogger(n)\n")
-    (pkg / "ldplayer.py").write_text(
-        "import dataclasses\n"
-        "@dataclasses.dataclass\n"
-        "class DeviceInfo:\n    title: str\n    status: int\n    adb_address: str\n"
-        "class LDManager:\n"
-        "    def __init__(self, port):\n        self.port = port\n"
-        "    async def getInfo(self, idx):\n"
-        "        ids = [idx] if idx is not None else ['1000', '0']\n"
-        "        return {i: DeviceInfo('t', 1, f'127.0.0.1:{self.port}' if self.port else f'emulator-{5554 + int(i) * 2}')"
-        " for i in ids}\n"
-        "class LDPlayer14Manager(LDManager):\n"
-        "    async def getInfo(self, idx):\n        return await super().getInfo(idx)\n")
-    drive = (
-        "import asyncio, site, sys\n"
-        "site.addsitedir(sys.argv[1]); sys.path.insert(0, sys.argv[2])\n"
-        "from app.utils.common.emulator import ldplayer as m\n"
-        "async def go():\n"
-        "    out = [m.LDManager._automas_ld_adb_fix]\n"
-        "    for port in (12508, 7555, 0):\n"
-        "        out.append((await m.LDManager(port).getInfo('1000'))['1000'].adb_address)\n"
-        "    out.append({k: v.adb_address for k, v in (await m.LDManager(5555).getInfo(None)).items()})\n"
-        "    out.append((await m.LDPlayer14Manager(14245).getInfo('1000'))['1000'].adb_address)\n"
-        "    print(repr(out))\n"
-        "asyncio.run(go())\n")
-    r = subprocess.run([sys.executable, "-I", "-c", drive, str(site), str(root / "proj")],
-                       capture_output=True, text=True, timeout=60)
-    check("patched, the stray ports rewritten, the right ones kept, the LDPlayer 14 subclass too",
-          r.stdout.strip(), repr([True, "emulator-7554", "127.0.0.1:7555", "emulator-7554",
-                                  {"1000": "emulator-7554", "0": "127.0.0.1:5555"}, "emulator-7554"]))
-    check("……nothing on stderr", r.stderr, "")
-
-
-def _part_mas_address():
-    """AUTO-MAS 的地址只有一处出处，而且 ARK_MAS_PORT 真的管得住全部。"""
-    import ast
-    import os
-    import re
-
-    ROOT = Path(__file__).resolve().parents[1]
-
-    print("[地址只有一处出处]")
-    hard = []
-    for p in sorted([p for p in (ROOT / "ark_relay").rglob("*.py") if not {"okww_files"} & set(p.parts)]):
-        if p.name == "config.py":
-            continue
-        for i, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
-            if line.lstrip().startswith("#"):
-                continue
-            if re.search(r"127\.0\.0\.1:\s*\{?36163|:36163", line):
-                hard.append(f"{p.name}:{i}")
-    check("别处不许再写死", hard, [])
-
-    print("[出处是函数，不是模块级常量]")
-    cfg = ast.parse((ROOT / "ark_relay" / "core" / "config.py").read_text(encoding="utf-8"))
-    names = {n.name for n in cfg.body if isinstance(n, ast.FunctionDef)}
-    check("config.mas_base 存在且是函数", "mas_base" in names, True)
-    consts = [t.id for n in cfg.body if isinstance(n, ast.Assign)
-              for t in n.targets if isinstance(t, ast.Name)]
-    check("没有模块级的地址常量", [c for c in consts if "MAS" in c.upper()], [])
-
-    print("[ARK_MAS_PORT 真的管用]")
-    from ark_relay.core.config import mas_base
-    os.environ["ARK_MAS_PORT"] = "39999"
-    check("改端口立刻生效", mas_base(), "http://127.0.0.1:39999")
-    del os.environ["ARK_MAS_PORT"]
-    check("不设时回落到 36163", mas_base(), "http://127.0.0.1:36163")
-
-
-def _part_mas_api_silent():
-    """mas-api.py must exit non-zero when AUTO-MAS answered with an HTTP error."""
-    import contextlib
-    import importlib.util
-    import io
-
-    ROOT = Path(__file__).resolve().parents[2]
-    spec = importlib.util.spec_from_file_location("mas_api", ROOT / "scripts" / "mac" / "mas-api.py")
-    mas = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mas)
-
-    def run(answer):
-        mas.call = lambda path, body=None, method="POST": answer
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            rc = mas.main(["post", "/api/scripts/get"])
-        return rc, out.getvalue()
-
-    print("[HTTP error with a JSON body]")
-    rc, out = run({"__status": 422, "__detail": {"detail": "field required"}})
-    check("the detail is printed", "field required" in out, True)
-    check("exit 1", rc, 1)
-
-    print("[HTTP error with a non-JSON body]")
-    rc, out = run({"__status": 500, "__body": "Internal Server Error"})
-    check("the body is printed", "Internal Server Error" in out, True)
-    check("exit 1 (non-JSON body)", rc, 1)
-
-    print("[normal answers stay 0]")
-    check("a dict answer exits 0", run({"code": 200, "data": {}})[0], 0)
-    check("a list answer exits 0", run([{"a": 1}])[0], 0)
-
-
-def _part_mas_labels():
-    """AUTO-MAS v5.8+/v5.10 Pydantic field labels & Literal options (ConfigItem pre-v5.8 removed in Wave-2)."""
-
-    from ark_relay.features import phone as mas_labels
-
-    d = tmpdir()
-    cfg_dir = d / "app" / "models" / "config"
-    cfg_dir.mkdir(parents=True)
-    (cfg_dir / "models.py").write_text('''
-from typing import Literal
-from pydantic import BaseModel, Field
-
-AnnihMode = Literal["Close", "Annihilation"]
-
-class MaaStageGroup(BaseModel):
-    MedicineNumb: int = Field(0, description="理智药数量")
-    Stage: str = Field("-", description="主关卡")
-
-class MaaTaskGroup(BaseModel):
-    IfFight: bool = Field(True, description="是否理智作战")
-    Annihilation: AnnihMode = Field("Close", description="剿灭模式")
-
-class MaaUserConfig(BaseModel):
-    Stage: MaaStageGroup
-    Task: MaaTaskGroup
-
-class MaaEndTaskGroup(BaseModel):
-    SanityTaskType: Literal["OperatorProgression", "AutoEssence"] = Field("AutoEssence", description="理智任务类型")
-    AutoEssenceSpecifiedLocation: Literal["VFTheHub", "WLSwordVaultDale"] = Field("VFTheHub", description="基质刷取地点")
-
-class MaaEndUserConfig(BaseModel):
-    Task: MaaEndTaskGroup
-
-class OkwwTaskGroup(BaseModel):
-    WhichToFarm: Literal["Tacet Suppression", "Simulation Challenge"] = Field("Simulation Challenge", description="每日任务体力用途")
-
-class OkwwUserConfig(BaseModel):
-    Task: OkwwTaskGroup
-''', encoding="utf-8")
-    out = mas_labels._mas_labels(d)
-
-    def label(game, path):
-        return (out[game].get(path) or {}).get("label")
-
-    print("[Pydantic v5.8+/v5.10 model labels & Literal options]")
-    check("MAA Stage.MedicineNumb", label("MAA", "Stage.MedicineNumb"), "理智药数量")
-    check("MAA Task.IfFight", label("MAA", "Task.IfFight"), "是否理智作战")
-    check("MAA Task.Annihilation label + alias Literal options",
-          (label("MAA", "Task.Annihilation"), (out["MAA"].get("Task.Annihilation") or {}).get("options")),
-          ("剿灭模式", ["Close", "Annihilation"]))
-    check("MaaEnd Task.SanityTaskType", label("MaaEnd", "Task.SanityTaskType"), "理智任务类型")
-    check("MaaEnd Task.AutoEssenceSpecifiedLocation",
-          label("MaaEnd", "Task.AutoEssenceSpecifiedLocation"), "基质刷取地点")
-    check("OK-WW Task.WhichToFarm", label("OK-WW", "Task.WhichToFarm"), "每日任务体力用途")
-    check("OK-WW Task.WhichToFarm options",
-          (out["OK-WW"].get("Task.WhichToFarm") or {}).get("options"),
-          ["Tacet Suppression", "Simulation Challenge"])
-
-
-def _part_mas_user_pick():
-    """The phone's changes, its snapshot and the plan look at one and the same AUTO-MAS user
-(audit 11-08 D-11; dispatch relay-opt-round6-1108 R6-01; masuser.pick).
-    """
-
-    from ark_relay.core import mastercfg as masuser, plan
-    from ark_relay.features import commands, snapshot
-
-    def user(stage, **info):
-        return {"Info": {"Name": stage, **info},
-                "Stage": {"Stage": stage, "Stage_1": "-", "Stage_2": "-", "Stage_3": "-",
-                          "StageMode": "Fixed", "MedicineNumb": 0}, "Task": {"IfFight": True}}
-
-    def world(first_info=None, second_info=None):
-        u1, u2 = user("1-7", **(first_info or {})), user("CE-6", **(second_info or {}))
-        users = {"instances": [{"uid": "U1"}, {"uid": "U2"}], "U1": u1, "U2": u2}
-        d = tmpdir()
-        write_mas_yaml(
-            d,
-            scripts=[mas_script("S", "MaaConfig", {"Info": {"Name": "MAA", "Path": "D:\\ark\\maa"}},
-                                users=[("U1", u1), ("U2", u2)])],
-        )
-        return d, users
-
-    def answers(d, users):
-        """(phone change goes to, phone shows from the backend, phone shows from the file, plan shows)."""
-        def mas(path, body=None, timeout=15):
-            if path == "/api/scripts/get":
-                return {"data": {"S": {"Info": {"Name": "MAA"}}}}
-            if path == "/api/scripts/user/get":
-                return {"data": users}
-            raise AssertionError(path)
-        out = {}
-        with patched(commands, _mas=mas), patched(snapshot, _post=lambda path, body=None, timeout=15: mas(path, body)):
-            uid = commands._find_user("MAA")[1]
-            snapshot._mas(out)
-        shown = (out.get("MAA") or {}).get("关卡")
-        files = snapshot.maa_from_files(d)["关卡"]
-        planned = next(iter(plan._scripts(d / "config").values())).get("stage_info", {}).get("Stage")
-        return users[uid]["Stage"]["Stage"], shown, files, planned
-
-    print("[两个账号都会跑：都看第一个]")
-    check("改的、显示的（后台）、显示的（文件）、安排里的", answers(*world()), ("1-7",) * 4)
-
-    print("\n[第一个停用（Status 关）：都看第二个]")
-    check("同一个账号", answers(*world(first_info={"Status": False})), ("CE-6",) * 4)
-
-    print("\n[第一个剩余天数 0：都看第二个]")
-    check("同一个账号", answers(*world(first_info={"RemainedDay": 0})), ("CE-6",) * 4)
-
-    print("\n[两个都不跑：退回第一个]")
-    check("同一个账号", answers(*world(first_info={"Status": False}, second_info={"Status": False})), ("1-7",) * 4)
-
-    print("\n[pick 本身]")
-    check("没有用户", masuser.pick({}), None)
-    check("只有 instances 列表", masuser.pick({"instances": [{"uid": "U1"}]}), None)
-    check("后台的回答里先列 instances 也跳过", masuser.pick({"instances": [], "U9": {"Info": {}}})[0], "U9")
-
-
-def _part_masconfig_yaml():
-    """AUTO-MAS v5.8's YAML settings read like v5.7's JSON (core/masconfig.py, core/miniyaml.py).
-    """
-    import json
-
-    from ark_relay.core import mastercfg as masconfig, mastercfg as miniyaml, plan
-
-    print("[miniyaml: the constructs AUTO-MAS's files use]")
-    doc = miniyaml.loads("""\
-order:
-- uid: aaa
-  type: QueueConfig
-- uid: bbb
-  type: QueueConfig
-data:
-  aaa:
-    Info:
-      Name: 早班
-      TimeEnabled: true
-      Delay: 0
-      Ratio: 1.5
-      ScriptAfterTask: null
-      Note: ~
-    Pipeline: '{"Data": {"Week": "2026-W42",
-      "Notes": "it''s", "Tag": "[{\\"text\\": \\"日常\\"}]"},
-      "Run": 2}'
-    Quoted: "a\\tb \\u4e2d
-      c"
-    Long: a plain line
-      that folds
-    Empty: {}
-    None: []
-    '2026-10-22': date key
-""")
-    check("an indentless sequence under its key", [x["uid"] for x in doc["order"]], ["aaa", "bbb"])
-    info = doc["data"]["aaa"]["Info"]
-    check("true / int / float / null / ~", (info["TimeEnabled"], info["Delay"], info["Ratio"],
-                                            info["ScriptAfterTask"], info["Note"]), (True, 0, 1.5, None, None))
-    check("a single-quoted string folded over three lines, '' kept as one quote",
-          json.loads(doc["data"]["aaa"]["Pipeline"]), {"Data": {"Week": "2026-W42", "Notes": "it's",
-                                                                "Tag": '[{"text": "日常"}]'}, "Run": 2})
-    check("a double-quoted string: escapes and folding", doc["data"]["aaa"]["Quoted"], "a\tb 中 c")
-    check("a plain scalar folded over lines", doc["data"]["aaa"]["Long"], "a plain line that folds")
-    check("{} and []", (doc["data"]["aaa"]["Empty"], doc["data"]["aaa"]["None"]), ({}, []))
-    check("a quoted key stays a string", doc["data"]["aaa"]["2026-10-22"], "date key")
-    check("ruamel.yaml parses standard YAML constructs",
-          (miniyaml.loads("a: [1, 2]\n"), miniyaml.loads("a: |\n  text\n")),
-          ({"a": [1, 2]}, {"a": "text\n"}))
-    for bad in (":\n  - [broken\n", "a: [1, 2\n"):
-        try:
-            miniyaml.loads(bad)
-            check(f"refuses invalid YAML {bad.strip()!r}", "parsed", "ValueError")
-        except ValueError:
-            check(f"refuses invalid YAML {bad.strip()!r}", True)
-
-    print("\n[mastercfg: native v5.10 YAML collection & UTC ISO local_time]")
-    QUEUES = """\
-order:
-- uid: q1
-  type: QueueConfig
-data:
-  q1:
-    Data:
-      LastTimedStart: '2026-10-22T01:00:00Z'
-    Info:
-      Name: 早班
-      TimeEnabled: true
-      StartUpMode: Never
-      AfterAccomplish: NoAction
-    TimeSet:
-      order:
-      - uid: t1
-        type: TimeSet
-      data:
-        t1:
-          Info:
-            Days:
-            - Monday
-            - Tuesday
-            - Wednesday
-            - Thursday
-            - Friday
-            - Saturday
-            - Sunday
-            Enabled: true
-            Time: '2000-01-01T01:00:00Z'
-    QueueItem:
-      order:
-      - uid: i1
-        type: QueueItem
-      data:
-        i1:
-          Info:
-            ScriptId: s1
-          Schedule:
-            Days:
-            - Monday
-            - Tuesday
-            - Wednesday
-            - Thursday
-            - Friday
-            - Saturday
-            - Sunday
-            Enabled: true
-            Mode: fixed_time
-            Time: '1999-12-31T16:00:00Z'
-"""
-    parsed = miniyaml.loads(QUEUES)
-    q_nodes = masconfig.iter_nodes(parsed)
-    check("iter_nodes preserves order", [e["uid"] for e, _ in q_nodes], ["q1"])
-    q1 = q_nodes[0][1]
-    t1 = masconfig.iter_nodes(q1["TimeSet"])[0][1]["Info"]
-    i1 = masconfig.iter_nodes(q1["QueueItem"])[0][1]["Schedule"]
-    check("09:00 Beijing written as 2000-01-01T01:00:00Z reads back as 09:00",
-          masconfig.local_time(t1["Time"], "Time"), "09:00")
-    check("LastTimedStart formatted to local time",
-          masconfig.local_time(q1["Data"]["LastTimedStart"], "LastTimedStart"), "2026-10-22 09:00")
-    check("a queue item's time too",
-          masconfig.local_time(i1["Time"], "Time"), "00:00")
-
-    print("\n[the reader reads queues.yaml natively]")
-    root = tmpdir()
-    cfg = root / "config"
-    cfg.mkdir()
-    (cfg / "queues.yaml").write_text(QUEUES, encoding="utf-8")
-    sched = plan.schedule(root)
-    check("plan.schedule sees the 09:00 morning queue (10-23 it saw none)",
-          [(q["name"], q["times"], q["items"]) for q in sched], [("早班", ["09:00"], ["s1"])])
-    try:
-        masconfig.read(cfg / "scripts.yaml")
-        check("missing scripts.yaml raises FileNotFoundError", "read", "FileNotFoundError")
-    except FileNotFoundError:
-        check("missing scripts.yaml raises FileNotFoundError", True)
-
-    print("\n[offline file-edit fallback on v5.10 YAML (11-08 [D-05])]")
-    import os
-    from ark_relay.features import commands
-    from ark_relay.features import queues
-
-    yroot = tmpdir()
-    ycfg = yroot / "config"
-    ycfg.mkdir()
-    (ycfg / "queues.yaml").write_text(QUEUES, encoding="utf-8")
-    SCRIPTS_YAML = """\
-order:
-- uid: s1
-  type: MaaConfig
-- uid: s2
-  type: MaaEndConfig
-data:
-  s1:
-    Info:
-      Name: MAA
-    users:
-      order:
-      - uid: u1
-        type: MaaUserConfig
-      data:
-        u1:
-          Info:
-            Name: 默认用户
-          Stage:
-            Stage: CE-6
-            MedicineNumb: 0
-  s2:
-    Info:
-      Name: MaaEnd
-    Game:
-      WaitTime: 60
-"""
-    (ycfg / "scripts.yaml").write_text(SCRIPTS_YAML, encoding="utf-8")
-    os.environ["ARK_AUTOMAS_DIR"] = str(yroot)
-    with patched(commands, _backend_scripts=lambda: (None, ""), _stage_refusal=lambda s: ""), \
-            patched(queues, _enabled_via_backend=lambda name, enabled: None):
-        ok_s, msg_s = commands._set_stage("1-7")
-        check("YAML _set_stage ok", ok_s, True)
-        check("YAML _set_stage read back",
-              masconfig.read(ycfg / "scripts.yaml")["data"]["s1"]["users"]["data"]["u1"]["Stage"]["Stage"], "1-7")
-        ok_m, msg_m = commands._set_medicine(5)
-        check("YAML _set_medicine ok", ok_m, True)
-        check("YAML _set_medicine read back",
-              masconfig.read(ycfg / "scripts.yaml")["data"]["s1"]["users"]["data"]["u1"]["Stage"]["MedicineNumb"], 5)
-        ok_w, msg_w = commands._set_wait_time(120)
-        check("YAML _set_wait_time ok", ok_w, True)
-        check("YAML _set_wait_time read back",
-              masconfig.read(ycfg / "scripts.yaml")["data"]["s2"]["Game"]["WaitTime"], 120)
-        ok_q, msg_q = queues.apply(yroot, "早班", enabled=False)
-        check("YAML queues.apply ok", ok_q, True)
-        check("YAML queues.apply read back",
-              masconfig.read(ycfg / "queues.yaml")["data"]["q1"]["Info"]["TimeEnabled"], False)
-        check("no stray JSON written next to YAML", (ycfg / "QueueConfig.json").exists() or (ycfg / "ScriptConfig.json").exists(), False)
-
-
-def _part_mascontract():
-    """The relay notices at once when an AUTO-MAS update moves a setting it reads."""
-    import inspect
-    import os
-    import types
-
-    from _parts import stagegate_fx; fx = stagegate_fx()
-
-    os.environ.update(SERVERCHAN_KEY="")
-    from ark_relay.core import texts
-    from ark_relay.features import commands
-    from ark_relay.features import preupdate as P
-    from ark_relay.features import selfcheck
-    try:
-        from ark_relay.core import mastercfg as mascontract
-    except ImportError:          # the code before this change
-        mascontract = None
-
-    def edit_user(root: Path, fn) -> Path:
-        """Apply fn to the MAA user of the fixture's scripts.yaml."""
-        f = root / "config" / "scripts.yaml"
-        data = mascontract.read(f)
-        fn(data["data"]["S-MAA"]["users"]["data"]["U1"])
-        f.write_text(dump_yaml(data), encoding="utf-8")
-        return root
-
-    def drop_stage(user):
-        """A later AUTO-MAS that keeps the main stage neither in Stage nor in Info."""
-        user["Stage"].pop("Stage")
-        user["Info"].pop("Stage", None)
-
-    print("[the list of AUTO-MAS settings the relay reads]")
-    check("ark_relay/core/mastercfg.py exists", mascontract is not None)
-    if mascontract is not None:
-        items = mascontract.CONTRACT
-        check("it lists the moved stage items at their new group",
-              {("Stage", k) for k in ("Stage", "StageMode", "MedicineNumb")} <= {(i.group, i.key) for i in items})
-        check("each item names its reader and a feature with plain words",
-              [i.path for i in items if not i.source or i.use not in texts.MAS_SETTING_WHAT
-               or i.use not in texts.MAS_SETTING_BREAKS], [])
-        check("every script kind, the queue and the plan table are covered",
-              {i.kind for i in items}, {"MAA", "MaaEnd", "OK-WW", "queue", "plan"})
-
-    print("\n[the check on AUTO-MAS v5.7.0-beta.3's layout]")
-    if mascontract is not None:
-        beta3 = fx.automas_dir(tmpdir(), beta3=True)
-        res = mascontract.check(beta3)
-        check("beta.3 layout: nothing missing", [i.path for i in res.missing], [])
-        check("beta.3 layout: the items were judged, not skipped", res.judged >= 30)
-        check("beta.3 layout: no file unreadable", res.unreadable, [])
-
-        def to_info(user):
-            """The same user as an AUTO-MAS before beta.3 kept it: the moved items in Info."""
-            for k, g in mascontract.MOVED.items():
-                if k in (user.get(g) or {}):
-                    user["Info"][k] = user[g].pop(k)
-        old = edit_user(fx.automas_dir(tmpdir(), beta3=True), to_info)
-        check("the same items kept only in Info (before beta.3) are named missing: Info is not read for them",
-              sorted(i.path for i in mascontract.check(old).missing),
-              ["Stage.MedicineNumb", "Stage.SeriesNumb", "Stage.Stage", "Stage.StageMode",
-               "Stage.Stage_1", "Stage.Stage_2", "Stage.Stage_3", "Task.Annihilation"])
-
-        gone = edit_user(fx.automas_dir(tmpdir(), beta3=True), drop_stage)
-        res = mascontract.check(gone)
-        check("a stage kept in neither Stage nor Info fails and names it",
-              [(i.kind, i.path) for i in res.missing], [("MAA", "Stage.Stage")])
-        lines = texts.mas_contract_lines(res.missing)
-        check("the plain line says which setting and which column",
-              lines, ["中继读不到方舟的关卡设置（关卡一栏里找不到），开跑前查关卡、明日安排、手机上显示和修改关卡都不对了"])
-        check("that line is plain words", [p for x in lines for p in texts.plain(x)], [])
-
-    print("\n[settings new in AUTO-MAS v5.7.0-beta.4: MaaEnd's launcher start (10-16)]")
-    if mascontract is not None:
-        launch = {(i.kind, i.path) for i in mascontract.CONTRACT if i.use == "maaend_launch"}
-        check("MaaEnd Game.Path, Game.LaunchMode, Game.LauncherPath, Game.ControllerType are listed",
-              launch, {("MaaEnd", "Game.Path"), ("MaaEnd", "Game.LaunchMode"), ("MaaEnd", "Game.LauncherPath"),
-                       ("MaaEnd", "Game.ControllerType")})
-        check("version order: beta.4 after beta.3, the release after its betas",
-              (mascontract.version_key("v5.7.0-beta.3") < mascontract.version_key("v5.7.0-beta.4")
-               < mascontract.version_key("v5.7.0") < mascontract.version_key("v5.7.1-beta.1"),
-               mascontract.version_key("nonsense")), (True, None))
-        b3 = fx.automas_dir(tmpdir(), beta3=True)
-        new_keys = [("MaaEnd", "Game.LaunchMode"), ("MaaEnd", "Game.LauncherPath")]
-        check("beta.4 installed, the two new keys absent: both named",
-              [(i.kind, i.path) for i in mascontract.check(b3, "v5.7.0-beta.4").missing], new_keys)
-        check("beta.3 installed: they are not judged", mascontract.check(b3, "v5.7.0-beta.3").missing, [])
-        check("version unknown: not judged either", mascontract.check(b3, "").missing, [])
-
-        def add_launch(root):
-            f = root / "config" / "scripts.yaml"
-            data = mascontract.read(f)
-            data["data"]["S-END"]["Game"].update(LaunchMode="Launcher", LauncherPath="")
-            f.write_text(dump_yaml(data), encoding="utf-8")
-            return root
-        check("beta.4 with them in place: nothing missing",
-              mascontract.check(add_launch(fx.automas_dir(tmpdir(), beta3=True)), "v5.7.0-beta.4").missing, [])
-
-        def drop_path(root):
-            f = root / "config" / "scripts.yaml"
-            data = mascontract.read(f)
-            data["data"]["S-END"]["Game"].pop("Path")
-            f.write_text(dump_yaml(data), encoding="utf-8")
-            return root
-        check("Game.Path is judged on every version",
-              [(i.kind, i.path) for i in mascontract.check(drop_path(fx.automas_dir(tmpdir(), beta3=True))).missing],
-              [("MaaEnd", "Game.Path")])
-
-    print("\n[「MaaEnd 启动」's window settings, written by the relay since 10-17]")
-    # efstart_setup sets Game.SetResolution / CloseOnFinish / RestoreDisplayType / RestoreResolution
-    # and reads Game.ControllerType (maaend_launch.check). An AUTO-MAS that drops one must be
-    # reported: listed, judged on every version (MaaEndConfig has them since v5.7.0-beta.2 at
-    # least), and a missing one named in one plain line.
-    if mascontract is not None:
-        WINDOW_KEYS = ("SetResolution", "CloseOnFinish", "RestoreDisplayType", "RestoreResolution")
-        window = [(i.kind, i.path, i.since) for i in mascontract.CONTRACT if i.use == "maaend_window"]
-        check("the four window settings are listed, judged on every version",
-              window, [("MaaEnd", f"Game.{k}", "") for k in WINDOW_KEYS])
-
-        def drop_window(root):
-            f = root / "config" / "scripts.yaml"
-            data = mascontract.read(f)
-            for k in (*WINDOW_KEYS, "ControllerType"):
-                data["data"]["S-END"]["Game"].pop(k)
-            f.write_text(dump_yaml(data), encoding="utf-8")
-            return root
-        gone = mascontract.check(drop_window(fx.automas_dir(tmpdir(), beta3=True)))
-        check("an AUTO-MAS that drops them: all five named",
-              sorted((i.kind, i.path) for i in gone.missing),
-              sorted([("MaaEnd", f"Game.{k}") for k in (*WINDOW_KEYS, "ControllerType")]))
-        lines = texts.mas_contract_lines(gone.missing)
-        check("plain lines for them, one per feature", (len(lines), [p for x in lines for p in texts.plain(x)]), (2, []))
-        check("the fixture as on the machine: nothing missing",
-              mascontract.check(fx.automas_dir(tmpdir(), beta3=True)).missing, [])
-
-    print("\n[the boot self-check has it as one item, routed like the others]")
-    SELF_GOOD = dict(procs=lambda: [(1, r"D:\ark\automas\repo\main.py")], mas_up=lambda: True,
-                     schedule=lambda: [{"name": "早班", "times": ["09:00"]}], channels=lambda: ["群"],
-                     run_ok=lambda cmd: (True, ""), has_module=lambda m: True)
-
-    from _fakes import _Notifier
-
-    def self_items(root):
-        cfg = types.SimpleNamespace(automas_dir=str(root), state_dir=Path(root) / "state", history_dir=str(root),
-                                    phone_topic="ark-x", phone_pin="1234")
-        # The update settings are read from the backend; it is not asked in this test.
-        with patched(commands, _mas=lambda *a, **k: {"data": {}}), \
-                patched(selfcheck, _handed_updates_gaps=lambda scripts: []):
-            return selfcheck.run(cfg, **SELF_GOOD)
-
-    name = getattr(texts, "MAS_CONTRACT_CHECK", "中继要读的调度程序设置都在原处")
-    os.environ["ARK_LOG_FILE"] = str(tmpdir() / "log" / "relay.log")
-    good = [c for c in self_items(fx.automas_dir(tmpdir(), beta3=True)) if c.name == name]
-    check("the self-check has the item", len(good), 1)
-    check("it holds on the beta.3 layout", [c.ok for c in good], [True])
-    bad = [c for c in self_items(edit_user(fx.automas_dir(tmpdir(), beta3=True), drop_stage)) if c.name == name]
-    check("it fails when the stage cannot be found", [c.ok for c in bad], [False])
-    check("its detail names the setting", bool(bad) and "方舟的关卡设置" in bad[0].detail)
-    empty = [c for c in self_items(tmpdir()) if c.name == name]
-    check("no settings folder: not judged (the queue line says it), not a second failure",
-          [c.ok for c in empty], [None])
-
-    print("\n[right after the pre-update installed a new AUTO-MAS, and only then]")
-    has_hook = "after_update" in inspect.signature(P.run_automas).parameters
-    check("run_automas takes an after_update hook", has_hook)
-
-    def update_run(*, need: bool, confirmed: bool) -> list:
-        """run_automas (v5.10) against a fake machine; the versions after_update was called with."""
-        seen: list = []
-        with _v510_stubs(P, _wait_for_version=(lambda want, _d, *_a: want) if confirmed else (lambda want, _d, *_a: "v5.10.0"),
-                         _mas_query_mirrorchyan=lambda version, settings, purpose="check": {
-                             "version_name": "v5.10.1" if need else "v5.10.0"}):
-            P.run_automas(Path("."), budget_s=1, problems=[], stopping=lambda: False,
-                          **({"after_update": seen.append} if has_hook else {}))
-        return seen
-
-    check("a new version came up: the check runs once, with it", update_run(need=True, confirmed=True), ["v5.10.1"])
-    check("no update: no check", update_run(need=False, confirmed=False), [])
-    check("install not confirmed (version unchanged): no check", update_run(need=True, confirmed=False), [])
-    boot = (Path(__file__).resolve().parents[1] / "boot_stages.py").read_text(encoding="utf-8")
-    check("the boot's pre-update passes the hook", "after_update=" in boot and "report_contract" in boot)
-
-    print("\n[the post-update check pushes a miss to the group, under its own title]")
-    report = getattr(selfcheck, "report_contract", None)
-    check("selfcheck.report_contract exists", report is not None)
-    if report is not None:
-        n = _Notifier()
-        cfg = types.SimpleNamespace(automas_dir=str(edit_user(fx.automas_dir(tmpdir(), beta3=True), drop_stage)))
-        c = report(cfg, n, "v5.7.0-beta.3")
-        check("a miss: one alarm", [(t, a) for t, _, a in n.sent], [(texts.AUTOMAS_CONTRACT, True)])
-        body = n.sent[0][1] if n.sent else ""
-        check("it says the version and what stops working",
-              "v5.7.0-beta.3" in body and "方舟的关卡设置" in body and "开跑前查关卡" in body)
-        check("the alarm is plain words", texts.plain(texts.AUTOMAS_CONTRACT + body), [])
-        check("returns the failed check", c.ok, False)
-        n = _Notifier()
-        report(types.SimpleNamespace(automas_dir=str(fx.automas_dir(tmpdir(), beta3=True))), n, "v5.7.0-beta.3")
-        check("nothing missing: nothing pushed", n.sent, [])
-        n = _Notifier()
-        report(types.SimpleNamespace(automas_dir=str(fx.automas_dir(tmpdir(), beta3=True))), n, "v5.7.0-beta.4")
-        check("just updated to beta.4 and its launcher settings are not there: the alarm names them",
-              bool(n.sent) and "终末地的游戏位置和开游戏方式" in n.sent[0][1])
-        check("that alarm is plain words", texts.plain(n.sent[0][1] if n.sent else ""), [])
-        lg = _WarnLog()
-        c = report(types.SimpleNamespace(automas_dir=str(tmpdir())), _Notifier(), "v5.7.0-beta.3", lg)
-        check("files unreadable after an update: not judged, and said as a WARNING (errwatch pushes it)",
-              (c.ok, len(lg.warned)), (None, 1))
-
-
-
-def _part_masuser_beta3():
-    """The relay reads and writes the MAA user's settings where AUTO-MAS keeps them."""
-    import json
-    import os
-    from datetime import datetime
-
-    from _parts import stagegate_fx; fx = stagegate_fx()
-
-    os.environ.update(SERVERCHAN_KEY="")
-    from ark_relay.core import mastercfg as masuser, plan
-    from ark_relay.core.config import SERVER_TZ
-    from ark_relay.features import stagegate as sg
-    from ark_relay.features import snapshot, commands
-
-    OLD = {"Info": {"Stage": "YW-4", "MedicineNumb": 3, "Annihilation": "Close"}, "Task": {}}
-    NEW = {"Info": {"Name": "x"}, "Stage": {"Stage": "YW-4", "MedicineNumb": 3},
-           "Task": {"Annihilation": "Close"}}
-
-    print("[masuser: a moved item is read from its group only]")
-    check("Stage", masuser.get(NEW, "Stage"), "YW-4")
-    check("MedicineNumb", masuser.get(NEW, "MedicineNumb"), 3)
-    check("Annihilation", masuser.get(NEW, "Annihilation"), "Close")
-    check("info_view has the stage", masuser.info_view(NEW).get("Stage"), "YW-4")
-    check("a copy left in Info (before beta.3) is not read",
-          (masuser.get(OLD, "Stage"), masuser.get(OLD, "MedicineNumb"), masuser.get(OLD, "Annihilation"),
-           masuser.info_view(OLD).get("Stage")), (None, None, None, None))
-    check("Info.MedicineNumb goes to Stage.MedicineNumb even then",
-          masuser.resolve(OLD, "Info.MedicineNumb"), "Stage.MedicineNumb")
-    check("beta.3: Info.MedicineNumb -> Stage.MedicineNumb", masuser.resolve(NEW, "Info.MedicineNumb"), "Stage.MedicineNumb")
-    check("beta.3: Info.Annihilation -> Task.Annihilation", masuser.resolve(NEW, "Info.Annihilation"), "Task.Annihilation")
-    check("an item that did not move keeps its path", masuser.resolve(NEW, "Task.IfFight"), "Task.IfFight")
-
-    SAT9 = datetime(2026, 10, 10, 9, 0, tzinfo=SERVER_TZ)
-    MORNING = fx.maa_dir(tmpdir())
-    print("[stage gate on a beta.3 config]")
-    check("beta.3: the gate reads Stage.Stage (YW-4 is a definite no on the 10-10 files)",
-          sg.run_verdict(fx.automas_dir(tmpdir(), beta3=True), MORNING, SAT9)[:2], (sg.NO, "YW-4"))
-    check("the default fixture (MaaEnd before v5.8) reads the same stage",
-          sg.run_verdict(fx.automas_dir(tmpdir()), MORNING, SAT9)[:2], (sg.NO, "YW-4"))
-
-    print("[plan and snapshot on a beta.3 config]")
-    d = fx.automas_dir(tmpdir(), beta3=True)
-    maa = next(s for s in plan._scripts(d / "config").values() if s.get("kind") == "MAA")
-    check("plan: stage mode", maa.get("stage_mode"), "Fixed")
-    check("plan: stage", (maa.get("stage_info") or {}).get("Stage"), "YW-4")
-    check("plan: annihilation from Task", maa.get("annihilation"), "Annihilation")
-    snap = snapshot.maa_from_files(d)
-    check("snapshot: 关卡", snap.get("关卡"), "YW-4")
-    check("snapshot: 理智药", snap.get("理智药"), 0)
-    check("snapshot: 剿灭", snap.get("剿灭"), "Annihilation")
-
-    print("[phone writes go where the user keeps the item]")
-    sent = []
-    user = json.loads(json.dumps(NEW))
-    commands._find_user = lambda script: ("S", "U", user)
-
-    def fake_mas(route, payload):
-        if route.endswith("/update"):
-            sent.append(payload["data"])
-            for g, items in payload["data"].items():
-                user.setdefault(g, {}).update(items)
-            return {"code": 200}
-        return {"data": {"U": user}}
-    commands._mas = fake_mas
-    failed, before, now = commands._user_item_via_api("MAA", "Info.MedicineNumb", 5)
-    check("beta.3: the write goes to Stage.MedicineNumb and reads back 5", (failed, before, now, sent), ("", 3, 5, [{"Stage": {"MedicineNumb": 5}}]))
-
-
-
-def _part_maaend_v58_sanity_split():
-    """AUTO-MAS v5.8 split MaaEndUserConfig Task.IfSanity into Task.IfProtocolSpace + Task.IfAutoEssence
-    (the machine's scripts.yaml has no IfSanity, checked 12-05): mastercfg contract, selfcheck boot check,
-    phone labels/SHOWN/set_config, snapshot; the old key is read nowhere."""
-    import json
-    import os
-    import types
-
-    from ark_relay.core import mastercfg, texts
-    from ark_relay.features import commands, phone, selfcheck, snapshot
-
-    def _v58_scripts_yaml(task_yaml: str) -> str:
-        return f"""\
-order:
-- uid: s-maa
-  type: MaaConfig
-- uid: s-end
-  type: MaaEndConfig
-data:
-  s-maa:
-    Info:
-      Name: MAA
-      Path: D:\\ark\\maa
-    Run:
-      IfCheckGameUpdate: true
-      IfAutoInstallGameApk: true
-    users:
-      order:
-      - uid: u-maa
-        type: MaaUserConfig
-      data:
-        u-maa:
-          Info:
-            Name: arknights
-            Status: true
-            RemainedDay: -1
-          Stage:
-            Stage: 1-7
-            Stage_1: '-'
-            Stage_2: '-'
-            Stage_3: '-'
-            StageMode: Fixed
-            MedicineNumb: 0
-            SeriesNumb: '0'
-          Task:
-            IfFight: true
-            Annihilation: Annihilation
-            IfActivityFirst: true
-            ActivityStageIndex: 1
-          Data:
-            AnnihilationCompletedWeek: 2026-W48
-  s-end:
-    Info:
-      Name: MaaEnd
-      Path: D:\\ark\\maaend
-    Game:
-      WaitTime: 60
-      Path: D:\\endfield\\Endfield.exe
-      LaunchMode: Launcher
-      LauncherPath: D:\\endfield\\Launcher.exe
-      ControllerType: Win32-Front
-      SetResolution: false
-      CloseOnFinish: true
-      RestoreDisplayType: Window
-      RestoreResolution: Off
-    Update:
-      TakeoverEnabled: true
-      Channel: beta
-    UserData:
-      order:
-      - uid: u-end
-        type: MaaEndUserConfig
-      data:
-        u-end:
-          Info:
-            Name: endfield
-            IfQuickConfig: false
-          Task:
-{task_yaml}
-"""
-
-    V58_QUEUES_YAML = """\
-order:
-- uid: q-am
-  type: QueueConfig
-data:
-  q-am:
-    Info:
-      Name: 早班
-      TimeEnabled: true
-      CycleEnabled: false
-      AfterAccomplish: NoAction
-      StartUpMode: Never
-    TimeSet:
-      order:
-      - uid: t1
-        type: TimeSet
-      data:
-        t1:
-          Info:
-            Enabled: true
-            Time: '2000-01-01T01:00:00Z'
-            Days:
-            - Monday
-            - Tuesday
-            - Wednesday
-            - Thursday
-            - Friday
-            - Saturday
-            - Sunday
-    QueueItem:
-      order:
-      - uid: i1
-        type: QueueItem
-      data:
-        i1:
-          Info:
-            ScriptId: s-end
-          Schedule:
-            Days:
-            - Monday
-            - Tuesday
-            - Wednesday
-            - Thursday
-            - Friday
-            - Saturday
-            - Sunday
-"""
-
-    TASK = (("IfProtocolSpace", "false"), ("IfAutoEssence", "true"), ("IfAutoUseSpMedication", "true"),
-            ("SanityTaskType", "OperatorProgression"), ("AutoEssenceSpecifiedLocation", "VFTheHub"))
-
-    def task_yaml(*drop, if_sanity=False):
-        """The machine's v5.8 MaaEnd Task block without `drop`, a stale IfSanity first if asked."""
-        rows = [("IfSanity", "true")] * if_sanity + [kv for kv in TASK if kv[0] not in drop]
-        return "\n".join(f"            {k}: {v}" for k, v in rows)
-
-    def _make_v58_dir(task_yaml: str) -> Path:
-        root = tmpdir("v58-sanity-")
-        cfg_dir = root / "config"
-        cfg_dir.mkdir(parents=True)
-        (cfg_dir / "scripts.yaml").write_text(_v58_scripts_yaml(task_yaml), encoding="utf-8")
-        (cfg_dir / "queues.yaml").write_text(V58_QUEUES_YAML, encoding="utf-8")
-        return root
-
-    print("[1. mastercfg.check contract on real AUTO-MAS v5.8 MaaEnd Task (no IfSanity)]")
-    v58_dir = _make_v58_dir(task_yaml())
-    res_v58 = mastercfg.check(v58_dir, version="v5.8.0")
-    check("v5.8.0 real Task (IfProtocolSpace=false, IfAutoEssence=true, no IfSanity) passes",
-          (res_v58.missing, res_v58.unreadable, res_v58.judged >= 20), ([], [], True))
-    res_nov = mastercfg.check(v58_dir)
-    check("v5.8 real Task with empty version also passes", res_nov.missing, [])
-
-    miss_ps = mastercfg.check(_make_v58_dir(task_yaml("IfProtocolSpace")), version="v5.8.0")
-    check("v5.8 missing IfProtocolSpace is flagged",
-          [(i.kind, i.path) for i in miss_ps.missing], [("MaaEnd", "Task.IfProtocolSpace")])
-    check("plain contract line names MaaEnd sanity/essence",
-          any("终末地的理智用途和基质设置" in ln for ln in texts.mas_contract_lines(miss_ps.missing)), True)
-
-    for label, yaml, version, missing in (
-            ("v5.8 missing IfAutoEssence is flagged", task_yaml("IfAutoEssence"), "v5.8.0", ["Task.IfAutoEssence"]),
-            ("v5.8 missing both split switches flags both", task_yaml("IfProtocolSpace", "IfAutoEssence"), "v5.8.0",
-             ["Task.IfProtocolSpace", "Task.IfAutoEssence"]),
-            ("half-migrated config (IfProtocolSpace + stale IfSanity, missing IfAutoEssence) still flags IfAutoEssence",
-             task_yaml("IfAutoEssence", if_sanity=True), "v5.8.0", ["Task.IfAutoEssence"]),
-            ("a pre-v5.8 config keeping only IfSanity names both v5.8 switches missing",
-             task_yaml("IfProtocolSpace", "IfAutoEssence", if_sanity=True), "v5.7.0-beta.4",
-             ["Task.IfProtocolSpace", "Task.IfAutoEssence"])):
-        check(label, [(i.kind, i.path) for i in mastercfg.check(_make_v58_dir(yaml), version=version).missing],
-              [("MaaEnd", p) for p in missing])
-
-    print("\n[2. selfcheck boot contract check & report_contract on real v5.8 layout]")
-    state_dir = v58_dir / "state"
-    state_dir.mkdir()
-    cfg = types.SimpleNamespace(automas_dir=str(v58_dir), state_dir=state_dir, history_dir=str(v58_dir),
-                                phone_topic="t-v58", phone_pin="1234")
-    saved_env = {k: os.environ.get(k) for k in ("ARK_LOG_FILE", "ARK_STATE_DIR")}
-    os.environ["ARK_LOG_FILE"] = str(v58_dir / "log" / "relay.log")
-    with patched(commands, _mas=lambda *a, **k: {"data": {}}), \
-            patched(selfcheck, _handed_updates_gaps=lambda scripts: [], _live_automas_version=lambda: "v5.8.0"):
-        checks = selfcheck.run(
-            cfg,
-            procs=lambda: [(1, r"D:\ark\automas\repo\main.py")],
-            mas_up=lambda: True,
-            schedule=lambda: [{"name": "早班", "times": ["09:00"]}],
-            channels=lambda: ["群"],
-            run_ok=lambda cmd: (True, ""),
-            has_module=lambda m: True,
-            virt=lambda: "VBS=0 HV=False",
-        )
-        c_contract = [c for c in checks if c.name == texts.MAS_CONTRACT_CHECK]
-        check("selfcheck.run MAS_CONTRACT_CHECK passes on v5.8",
-              [(c.ok, c.detail) for c in c_contract], [(True, "")])
-
-        sent = []
-        notifier = types.SimpleNamespace(channels=["群"], send=lambda t, b, alert=False: (sent.append((t, b, alert)), [])[1])
-        rc = selfcheck.report_contract(cfg, notifier, "v5.8.0")
-        check("selfcheck.report_contract passes with 0 alarms on v5.8", (rc.ok, sent), (True, []))
-
-        bad_cfg = types.SimpleNamespace(automas_dir=str(_make_v58_dir(task_yaml("IfAutoEssence"))))
-        bad_chk = selfcheck.contract_check(bad_cfg)
-        check("selfcheck.contract_check fails when IfAutoEssence missing",
-              (bad_chk.ok, "终末地的理智用途和基质设置" in bad_chk.detail), (False, True))
-    for k, v in saved_env.items():
-        if v is None:
-            os.environ.pop(k, None)
-        else:
-            os.environ[k] = v
-
-    print("\n[3. phone SHOWN, v5.8 package labels (config/script.py + shared.py), receipt_target, and set_config]")
-    check("SHOWN contains IfProtocolSpace and IfAutoEssence, not the old IfSanity",
-          (all(k in phone.SHOWN for k in ("Task.IfProtocolSpace", "Task.IfAutoEssence")), "Task.IfSanity" in phone.SHOWN),
-          (True, False))
-    check("receipt_target for Task.IfProtocolSpace & Task.IfAutoEssence",
-          (phone.receipt_target({"action": "set_config", "script": "MaaEnd", "path": "Task.IfProtocolSpace"}),
-           phone.receipt_target({"action": "set_config", "script": "MaaEnd", "path": "Task.IfAutoEssence"})),
-          ("MaaEnd:Task.IfProtocolSpace", "MaaEnd:Task.IfAutoEssence"))
-
-    pkg_root = tmpdir("v58-pydantic-models-")
-    mod_cfg = pkg_root / "app" / "models" / "config"
-    mod_cfg.mkdir(parents=True)
-    # Real AUTO-MAS v5.8+/v5.10 Pydantic multi-file structure (shared.py + script.py),
-    # covering cross-file inheritance (OkwwTaskFields, AccountNameFields, AccountRunStatusFields),
-    # type aliases (ProxyStatus), Annotated[..., legacy(...)], Field(description=...), and Literal[...].
-    (mod_cfg / "shared.py").write_text('''\
-from typing import Annotated, Literal
-from pydantic import Field
-
-ProxyStatus = Literal["未知", "成功", "失败", "维护中", "运行中"]
-
-
-class AccountNameFields(ConfigGroup):
-    Name: str = Field(default_factory=lambda: "新账号", description="账号名称")
-    Notes: str = Field(default_factory=lambda: "无", description="备注")
-    Status: bool = Field(default_factory=lambda: True, description="是否启用")
-
-
-class AccountRunStatusFields(ConfigGroup):
-    LastProxyStatus: ProxyStatus = Field(default_factory=lambda: "未知", description="上次代理状态")
-
-
-class OkwwTaskFields(ConfigGroup):
-    AdditionalTasks: list[
-        Literal[
-            "Check Weekly Garden",
-            "Auto Farm all Nightmare Nest",
-            "Merge Echo If discarded > 1000",
-            "Teleport and Farm 4C Echo",
-        ]
-    ] = Field(
-        default_factory=lambda: ["Check Weekly Garden"],
-        description="每日任务后运行的附加任务",
-    )
-    FarmNightmareNestForDailyEcho: bool = Field(
-        default_factory=lambda: True, description="使用梦魇巢穴完成日常声骸"
-    )
-    MaterialSelection: Literal["Resonator EXP", "Weapon EXP", "Shell Credit"] = Field(
-        default_factory=lambda: "Shell Credit", description="模拟领域材料"
-    )
-    WhichForgeryChallengeToFarm: Annotated[int, Field(ge=1, le=99)] = Field(
-        default_factory=lambda: 1, description="凝素领域序号"
-    )
-    WhichTacetSuppressionToFarm: Annotated[int, Field(ge=1, le=99)] = Field(
-        default_factory=lambda: 1, description="无音区序号"
-    )
-    WhichToFarm: Literal[
-        "Tacet Suppression", "Forgery Challenge", "Simulation Challenge"
-    ] = Field(
-        default_factory=lambda: "Tacet Suppression",
-        description="每日任务体力用途（日常任务按账号覆写或绑定计划生效）",
-    )
-''', encoding="utf-8")
-    (mod_cfg / "script.py").write_text('''\
-from typing import Annotated, Literal
-from pydantic import Field
-from .shared import AccountNameFields, AccountRunStatusFields, OkwwTaskFields
-
-
-class MaaUserConfig(DomainEntry):
-    class InfoFields(AccountNameFields):
-        Server: Literal["Official", "Bilibili"] = Field(default="Official", description="游戏服务器")
-
-    Info: InfoFields = Field(default_factory=InfoFields)
-
-    class StageFields(ConfigGroup):
-        MedicineNumb: Annotated[int, Field(ge=0, le=9999), legacy(group="Info", name="MedicineNumb")] = Field(
-            default_factory=lambda: 0, description="理智药数量"
-        )
-        SeriesNumb: Annotated[
-            Literal["0", "6", "5", "4", "3", "2", "1", "-1"],
-            legacy(group="Info", name="SeriesNumb"),
-        ] = Field(default_factory=lambda: "0", description="连战次数")
-        Stage: Annotated[str, legacy(group="Info", name="Stage")] = Field(
-            default_factory=lambda: "-", description="主关卡"
-        )
-        StageMode: Annotated[str, legacy(group="Info", name="StageMode")] = Field(
-            default_factory=lambda: "Fixed", description="关卡模式（Fixed 或关卡计划表 UUID）"
-        )
-
-    Stage: StageFields = Field(default_factory=StageFields)
-
-    class TaskFields(ConfigGroup):
-        ActivityMedicineNumb: Annotated[int, Field(ge=0, le=9999)] = Field(
-            default_factory=lambda: 0, description="活动关优先任务吃理智药数量"
-        )
-        ActivityStageIndex: Annotated[int, Field(ge=1, le=9999)] = Field(
-            default_factory=lambda: 1, description="优先刷取的活动关卡序号"
-        )
-        Annihilation: Annotated[
-            Literal[
-                "Close",
-                "Annihilation",
-                "Chernobog@Annihilation",
-                "LungmenOutskirts@Annihilation",
-                "LungmenDowntown@Annihilation",
-            ],
-            legacy(group="Info", name="Annihilation"),
-        ] = Field(default_factory=lambda: "Annihilation", description="剿灭模式")
-        IfActivityFirst: bool = Field(default_factory=lambda: False, description="活动期间是否优先刷活动关")
-        IfFight: bool = Field(default_factory=lambda: True, description="是否理智作战")
-
-    Task: TaskFields = Field(default_factory=TaskFields)
-
-
-class MaaEndUserConfig(DomainEntry):
-    class DataFields(AccountRunStatusFields):
-        PeriodTaskRecords: str = Field(default="{}", description="MaaEnd 每日任务完成记录")
-
-    Data: DataFields = Field(default_factory=DataFields)
-
-    class InfoFields(AccountNameFields):
-        IfQuickConfig: bool = Field(default=True, description="是否启用覆写常规配置")
-
-    Info: InfoFields = Field(default_factory=InfoFields)
-
-    class TaskFields(ConfigGroup):
-        AutoEssenceSpecifiedLocation: str = Field(
-            description="基质刷取指定地点", default_factory=lambda: ""
-        )
-        IfAutoEssence: bool = Field(default=False, description="基质刷取")
-        IfAutoUseSpMedication: bool = Field(
-            description="应急理智加强剂", default_factory=lambda: True
-        )
-        IfProtocolSpace: Annotated[bool, legacy(group="Task", name="IfSanity")] = Field(
-            default=True, description="协议空间（库存保持）"
-        )
-        SanityTaskType: Literal[
-            "OperatorProgression", "WeaponProgression", "CrisisDrills", "Essence"
-        ] = Field(description="理智任务类型", default_factory=lambda: "OperatorProgression")
-
-    Task: TaskFields = Field(default_factory=TaskFields)
-
-
-class OkwwUserConfig(DomainEntry):
-    class InfoFields(AccountNameFields):
-        IfQuickConfig: bool = Field(default=True, description="是否启用 MAS 覆写常规配置覆盖高频任务字段")
-
-    Info: InfoFields = Field(default_factory=InfoFields)
-
-    class TaskFields(OkwwTaskFields):
-        IfCustomArguments: bool = Field(default=False, description="启用自定义启动参数")
-
-    Task: TaskFields = Field(default_factory=TaskFields)
-''', encoding="utf-8")
-    raw_lbls = phone._mas_labels(pkg_root)
-    check("phone._mas_labels extracts MaaEnd Pydantic labels & Literal options",
-          (raw_lbls["MaaEnd"]["Task.IfProtocolSpace"]["label"],
-           raw_lbls["MaaEnd"]["Task.IfAutoEssence"]["label"],
-           raw_lbls["MaaEnd"]["Task.IfAutoUseSpMedication"]["label"],
-           raw_lbls["MaaEnd"]["Task.SanityTaskType"],
-           raw_lbls["MaaEnd"]["Task.AutoEssenceSpecifiedLocation"]["label"],
-           raw_lbls["MaaEnd"]["Info.Name"]["label"],
-           raw_lbls["MaaEnd"]["Data.LastProxyStatus"]),
-          ("协议空间（库存保持）",
-           "基质刷取",
-           "应急理智加强剂",
-           {"label": "理智任务类型", "options": ["OperatorProgression", "WeaponProgression", "CrisisDrills", "Essence"]},
-           "基质刷取指定地点",
-           "账号名称",
-           {"label": "上次代理状态", "options": ["未知", "成功", "失败", "维护中", "运行中"]}))
-    check("phone._mas_labels extracts MAA Pydantic labels & Annotated Literal options",
-          (raw_lbls["MAA"]["Stage.Stage"]["label"],
-           raw_lbls["MAA"]["Stage.MedicineNumb"]["label"],
-           raw_lbls["MAA"]["Stage.SeriesNumb"],
-           raw_lbls["MAA"]["Task.Annihilation"],
-           raw_lbls["MAA"]["Task.IfFight"]["label"],
-           raw_lbls["MAA"]["Info.Name"]["label"]),
-          ("主关卡",
-           "理智药数量",
-           {"label": "连战次数", "options": ["0", "6", "5", "4", "3", "2", "1", "-1"]},
-           {"label": "剿灭模式", "options": ["Close", "Annihilation", "Chernobog@Annihilation", "LungmenOutskirts@Annihilation", "LungmenDowntown@Annihilation"]},
-           "是否理智作战",
-           "账号名称"))
-    check("phone._mas_labels extracts OK-WW cross-file inherited OkwwTaskFields labels & options",
-          (raw_lbls["OK-WW"]["Task.WhichToFarm"],
-           raw_lbls["OK-WW"]["Task.WhichTacetSuppressionToFarm"]["label"],
-           raw_lbls["OK-WW"]["Task.WhichForgeryChallengeToFarm"]["label"],
-           raw_lbls["OK-WW"]["Task.MaterialSelection"],
-           raw_lbls["OK-WW"]["Task.FarmNightmareNestForDailyEcho"]["label"],
-           raw_lbls["OK-WW"]["Task.AdditionalTasks"]["options"][:2],
-           raw_lbls["OK-WW"]["Task.IfCustomArguments"]["label"],
-           raw_lbls["OK-WW"]["Info.Name"]["label"]),
-          ({"label": "每日任务体力用途（日常任务按账号覆写或绑定计划生效）",
-            "options": ["Tacet Suppression", "Forgery Challenge", "Simulation Challenge"]},
-           "无音区序号",
-           "凝素领域序号",
-           {"label": "模拟领域材料", "options": ["Resonator EXP", "Weapon EXP", "Shell Credit"]},
-           "使用梦魇巢穴完成日常声骸",
-           ["Check Weekly Garden", "Auto Farm all Nightmare Nest"],
-           "启用自定义启动参数",
-           "账号名称"))
-    opts = phone._options(types.SimpleNamespace(automas_dir=pkg_root))
-    lbls = opts.get("_labels") or {}
-    check("phone._options exposes SHOWN labels for MAA, MaaEnd, and OK-WW from Pydantic models",
-          {k: lbls.get(k) for k in (
-              "MaaEnd|Task.IfProtocolSpace", "MaaEnd|Task.IfAutoEssence",
-              "MaaEnd|Task.IfAutoUseSpMedication", "MaaEnd|Task.SanityTaskType",
-              "MaaEnd|Task.AutoEssenceSpecifiedLocation",
-              "MAA|Stage.Stage", "MAA|Stage.SeriesNumb", "MAA|Task.Annihilation", "MAA|Task.IfFight",
-              "OK-WW|Task.WhichToFarm", "OK-WW|Task.MaterialSelection",
-              "OK-WW|Task.FarmNightmareNestForDailyEcho",
-          )},
-          {
-              "MaaEnd|Task.IfProtocolSpace": "协议空间（库存保持）",
-              "MaaEnd|Task.IfAutoEssence": "基质刷取",
-              "MaaEnd|Task.IfAutoUseSpMedication": "应急理智加强剂",
-              "MaaEnd|Task.SanityTaskType": "理智任务类型",
-              "MaaEnd|Task.AutoEssenceSpecifiedLocation": "基质刷取指定地点",
-              "MAA|Stage.Stage": "主关卡",
-              "MAA|Stage.SeriesNumb": "连战次数",
-              "MAA|Task.Annihilation": "剿灭模式",
-              "MAA|Task.IfFight": "是否理智作战",
-              "OK-WW|Task.WhichToFarm": "每日任务体力用途（日常任务按账号覆写或绑定计划生效）",
-              "OK-WW|Task.MaterialSelection": "模拟领域材料",
-              "OK-WW|Task.FarmNightmareNestForDailyEcho": "使用梦魇巢穴完成日常声骸",
-          })
-
-    # v5.10 layout: repo/app/models/config + plugins/pypi/site-packages/maa_adapter/config
-    # with a stale pre-v5.8 root app/models/config.py that must NOT shadow repo/.
-    v510_root = tmpdir("v510-plugin-models-")
-    (v510_root / "app" / "models").mkdir(parents=True)
-    (v510_root / "app" / "models" / "config.py").write_text(
-        'class MaaEndUserConfig:\n    def __init__(self):\n        ## 过期旧标签\n        self.Task_SanityTaskType = ConfigItem("Task", "SanityTaskType", "x")\n',
-        encoding="utf-8",
-    )
-    (v510_root / "repo" / "app" / "models" / "config").mkdir(parents=True)
-    (v510_root / "repo" / "app" / "models" / "config" / "shared.py").write_text(
-        (mod_cfg / "shared.py").read_text(encoding="utf-8"), encoding="utf-8"
-    )
-    (v510_root / "repo" / "app" / "models" / "config" / "script.py").write_text(
-        (mod_cfg / "script.py").read_text(encoding="utf-8").split("class MaaEndUserConfig")[1].replace("", "class MaaEndUserConfig", 1),
-        encoding="utf-8",
-    )
-    (v510_root / "plugins" / "pypi" / "site-packages" / "maa_adapter" / "config").mkdir(parents=True)
-    (v510_root / "plugins" / "pypi" / "site-packages" / "maa_adapter" / "config" / "user.py").write_text(
-        (mod_cfg / "script.py").read_text(encoding="utf-8").split("class MaaEndUserConfig")[0],
-        encoding="utf-8",
-    )
-    v510_lbls = phone._mas_labels(v510_root)
-    check("phone._mas_labels reads v5.10 repo/ + maa_adapter plugin and ignores stale root app/models/config.py",
-          (v510_lbls["MAA"]["Stage.Stage"]["label"],
-           v510_lbls["MaaEnd"]["Task.IfProtocolSpace"]["label"],
-           v510_lbls["MaaEnd"]["Task.SanityTaskType"]["label"],
-           v510_lbls["OK-WW"]["Task.WhichToFarm"]["label"]),
-          ("主关卡", "协议空间（库存保持）", "理智任务类型", "每日任务体力用途（日常任务按账号覆写或绑定计划生效）"))
-
-    live_user = {
-        "Info": {"Name": "endfield", "IfQuickConfig": True},
-        "Task": {
-            "IfProtocolSpace": False,
-            "IfAutoEssence": True,
-            "IfAutoUseSpMedication": True,
-            "SanityTaskType": "OperatorProgression",
-            "AutoEssenceSpecifiedLocation": "VFTheHub",
-        },
-    }
-
-    def fake_mas(path, body=None, timeout=15):
-        if path == "/api/scripts/get":
-            return {"data": {"s-end": {"Info": {"Name": "MaaEnd", "Path": r"D:\ark\maaend"}}}}
-        if path == "/api/scripts/user/get":
-            return {"data": {"u-end": live_user}}
-        if path == "/api/scripts/user/update":
-            for grp, kv in (body.get("data") or {}).items():
-                live_user.setdefault(grp, {}).update(kv)
-            return {"code": 200, "status": "success"}
-        raise AssertionError(path)
-
-    with patched(commands, _mas=fake_mas), patched(snapshot, _post=fake_mas):
-        print("\n[4. snapshot._mas on real v5.8 MaaEnd Task + legacy v5.7 Task]")
-        snap_out: dict = {}
-        snapshot._mas(snap_out)
-        ef_snap = snap_out.get("MaaEnd") or {}
-        check("snapshot._mas on v5.8 exposes 开理智=True, 协议空间=False, 自动刷基质=True and essence/meds",
-              (ef_snap.get("开理智"), ef_snap.get("协议空间"), ef_snap.get("自动刷基质"),
-               ef_snap.get("自动吃药"), ef_snap.get("理智任务"), ef_snap.get("基质地点")),
-              (True, False, True, True, "OperatorProgression", "VFTheHub"))
-
-        # Phone modification through commands._set_config on v5.8
-        ok_ps, _ = commands._set_config({"script": "MaaEnd", "path": "Task.IfProtocolSpace", "value": True})
-        ok_ae, _ = commands._set_config({"script": "MaaEnd", "path": "Task.IfAutoEssence", "value": False})
-        ok_loc, _ = commands._set_config({"script": "MaaEnd", "path": "Task.AutoEssenceSpecifiedLocation", "value": "WLQingboStockade"})
-        ok_old, msg_old = commands._set_config({"script": "MaaEnd", "path": "Task.IfSanity", "value": False})
-        check("set_config updates Task.IfProtocolSpace / Task.IfAutoEssence / Location and rejects absent IfSanity",
-              (ok_ps, ok_ae, ok_loc, ok_old, "没有 Task.IfSanity" in msg_old,
-               live_user["Task"]["IfProtocolSpace"], live_user["Task"]["IfAutoEssence"],
-               live_user["Task"]["AutoEssenceSpecifiedLocation"]),
-              (True, True, True, False, True, True, False, "WLQingboStockade"))
-
-        # Both split switches off -> snapshot 开理智 is False
-        live_user["Task"]["IfProtocolSpace"] = False
-        live_user["Task"]["IfAutoEssence"] = False
-        snap_off: dict = {}
-        snapshot._mas(snap_off)
-        check("snapshot._mas when both v5.8 switches False -> 开理智=False",
-              (snap_off["MaaEnd"]["开理智"], snap_off["MaaEnd"]["协议空间"], snap_off["MaaEnd"]["自动刷基质"]),
-              (False, False, False))
-
-        # A v5.7 Task (IfSanity only): the old key is not read, 开理智 is unknown, not on
-        live_user["Task"] = {
-            "IfSanity": True, "IfAutoUseSpMedication": False,
-            "SanityTaskType": "ProtocolSpace", "AutoEssenceSpecifiedLocation": "",
-        }
-        snap_v57: dict = {}
-        snapshot._mas(snap_v57)
-        check("a v5.7 Task with only IfSanity: snapshot 开理智/协议空间/自动刷基质 all unknown",
-              (snap_v57["MaaEnd"]["开理智"], snap_v57["MaaEnd"]["协议空间"], snap_v57["MaaEnd"]["自动刷基质"]),
-              (None, None, None))
-
-    print("\n[5. no protocol-space guard: the relay leaves MaaEnd's master as it is written]")
-    check("guard_maaend_protocol_space is gone", hasattr(mastercfg, "guard_maaend_protocol_space"), False)
-    cfg_dir_m = v58_dir / "data" / "s-end" / "Default" / "ConfigFile"
-    cfg_dir_m.mkdir(parents=True)
-    master = cfg_dir_m / "mxu-MaaEnd.json"
-    master.write_text(json.dumps({"instances": [{
-        "id": "automas", "name": "AUTO-MAS", "controllerName": "Win32",
-        "tasks": [{"taskName": name, "enabled": on, "enabledByController": {"Win32": on}, "optionValues": {}}
-                  for name, on in (("ProtocolSpace", True), ("AutoEssence", False))],
-    }]}, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.environ["ARK_STATE_DIR"] = str(state_dir)
-    ok_w1, _ = mastercfg.write_maaend(v58_dir, None, "AutoEssence/@enabled", True)
-    ok_w2, _ = mastercfg.write_maaend(v58_dir, None, "ProtocolSpace/@enabled", False)
-    doc_final = json.loads(master.read_text(encoding="utf-8"))
-    check("a phone switch from ProtocolSpace to AutoEssence is written as asked",
-          (ok_w1, ok_w2, mastercfg._maaend_task(doc_final, "ProtocolSpace")["enabled"],
-           mastercfg._maaend_task(doc_final, "AutoEssence")["enabled"]),
-          (True, True, False, True))
-
-
-def _part_preupdate_automas_v510():
-    """AUTO-MAS v5.10+ pre-update (the only flow; the machine runs v5.10, checked 12-05):
-    MirrorChyan check, precheck + silent installer, conflict/network errors, OpenAPI path
-    verification (ledger #204/#205). The v5.8 /api/update/check flow is gone.
-    """
-    import json
-    import types
-    import urllib.error
-    import zipfile
-
-    from ark_relay.core import texts
-    from ark_relay.features import preupdate as P
-
-    rows = _capture(P.log, Rows())
-    ALL_V510_ROUTES = set(P._MAS_CORE_PATHS) | set(P._MAS_V510_UPDATE_PATHS)
-    slept: list[float] = []
-    now_t = [1000.0]
-
-    def _sleep(sec: float) -> None:
-        slept.append(sec)
-        now_t[0] += sec
-
-    fake_time = types.SimpleNamespace(sleep=_sleep, monotonic=lambda: now_t[0])
-
-    P.time = fake_time
-
-    print("[0. Semver compare & PEP440 core version helpers]")
-    check("beta.10 > beta.2", P._mas_compare_versions("v5.10.0-beta.10", "v5.10.0-beta.2") > 0, True)
-    check("release > prerelease", P._mas_compare_versions("v5.10.0", "v5.10.0-beta.10") > 0, True)
-    check("missing v prefix equals with v", P._mas_compare_versions("5.10.0-beta.1", "v5.10.0-beta.1"), 0)
-    check("PEP440 beta core version", P._mas_expected_core_version("v5.10.0-beta.2"), "5.10.0b2")
-
-    print("\n[1. MirrorChyan says already latest -> no sleep, /api/update/check never asked]")
-    tmp = tmpdir("mas-v510-")
-    (tmp / "config").mkdir()
-    (tmp / "config" / "frontend_config.json").write_text(json.dumps({
-        "Update": {"Channel": "beta", "Source": "MirrorChyan", "ProxyAddress": "", "MirrorChyanCDK": "test-cdk"}
-    }), encoding="utf-8")
-    check_calls: list[str] = []
-    http_urls: list[str] = []
-
-    def post_404(path, body=None):
-        check_calls.append(path)
-        if path == "/api/setting/get":
-            return {"code": 200, "data": {"Update": {"Channel": "beta", "Source": "MirrorChyan", "ProxyAddress": ""}}}
-        return {"code": 200}
-
-    def get_latest(url, *, proxy="", timeout=20):
-        http_urls.append(url)
-        return json.dumps({
-            "code": 0,
-            "data": {"version_name": "v5.10.0-beta.1", "channel": "beta"},
-        }).encode("utf-8")
-
-    P._mas_post = post_404
-    P._live_version = lambda: "v5.10.0-beta.1"
-    P._mas_openapi_paths = lambda: set(ALL_V510_ROUTES)
-    P._mas_http_get = get_latest
-    slept.clear()
-    rows.rows.clear()
-    problems: list[str] = []
-    note = P.run_automas(tmp, budget_s=10, problems=problems)
-    check("no sleep (no 180s stall)", slept, [])
-    check("the v5.8 /api/update/check is never asked", check_calls.count("/api/update/check"), 0)
-    check("MirrorChyan queried with beta channel & v5.10.0-beta.1 without cdk on check",
-          bool(http_urls) and "channel=beta" in http_urls[0] and "cdk=" not in http_urls[0], True)
-    check("already latest -> empty note, no problems, zero WARNING",
-          (note, problems, [r for r in rows.rows if r[0] == "WARNING"]), ("", [], []))
-
-    print("\n[3. v5.10 upgrade available -> precheck pass -> download -> extract -> /api/core/close -> silent install -> after_update]")
-    events: list[str] = []
-    spawned: list[tuple[Path, Path]] = []
-    after_vers: list[str] = []
-    live_state = ["v5.10.0-beta.1"]
-
-    def post_upgrade(path, body=None):
-        events.append(f"post:{path}")
-        if path == "/api/setting/get":
-            return {"code": 200, "data": {"Update": {"Channel": "beta", "Source": "MirrorChyan", "ProxyAddress": "", "MirrorChyanCDK": "k123"}}}
-        if path == "/api/update/precheck":
-            check("precheck body carries version + python_version",
-                  (body.get("version"), body.get("python_version")), ("v5.10.0-beta.2", "3.12.13"))
-            return {"code": 200, "status": "success", "compatible": True, "conflicts": []}
-        if path == "/api/core/close":
-            live_state[0] = ""
-            return {"code": 200, "status": "success"}
-        return {"code": 200}
-
-    def get_upgrade(url, *, proxy="", timeout=20):
-        events.append(f"get:{url.split('?')[0]}")
-        if "mirrorchyan.com" in url:
-            data = {"version_name": "v5.10.0-beta.2", "channel": "beta"}
-            if "cdk=k123" in url:
-                data["url"] = "https://dl.example/AUTO-MAS-Setup-v5.10.0-beta.2-x64.zip"
-            return json.dumps({"code": 0, "data": data}).encode("utf-8")
-        if url.endswith("pyproject.toml"):
-            return b'[project]\nname = "auto-mas"\nversion = "5.10.0b2"\nrequires-python = ">=3.12"\ndependencies = ["fastapi"]\n'
-        if url.endswith("uv.lock"):
-            return b'version = 1\n'
-        if url.endswith(".python-version"):
-            return b'3.12.13\n'
-        raise AssertionError(f"unexpected url: {url}")
-
-    def fake_dl(url, dest, *, proxy="", deadline, stopping=None):
-        events.append(f"dl:{url}")
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(dest, "w") as zf:
-            zf.writestr("AUTO-MAS-Setup.exe", b"MZ-fake-installer")
-        return "ok"
-
-    def fake_spawn(installer, root):
-        events.append("spawn")
-        spawned.append((installer, root))
-        return True
-
-    P._mas_post = post_upgrade
-    P._live_version = lambda: live_state[0]
-    P._mas_http_get = get_upgrade
-    P._mas_download_file = fake_dl
-    P._mas_spawn_installer_v510 = fake_spawn
-    P._wait_for_version = lambda want, dl, *_a: want
-    P._mas_openapi_paths = lambda: set(ALL_V510_ROUTES)
-    rows.rows.clear()
-    problems = []
-    note = P.run_automas(tmp, budget_s=60, problems=problems, after_update=after_vers.append)
-    check("upgrade succeeds cleanly", (note, problems, after_vers),
-          ("AUTO-MAS 已更新：v5.10.0-beta.1 → v5.10.0-beta.2", [], ["v5.10.0-beta.2"]))
-    check("extracted installer exists with expected bytes",
-          bool(spawned) and spawned[0][0].read_bytes() == b"MZ-fake-installer", True)
-    check("/api/core/close runs before installer spawn",
-          events.index("post:/api/core/close") < events.index("spawn"), True)
-    check("MirrorChyan download URL preferred first",
-          any(e == "dl:https://dl.example/AUTO-MAS-Setup-v5.10.0-beta.2-x64.zip" for e in events), True)
-
-    print("\n[4. v5.10 precheck conflict -> aborts cleanly before download/install]")
-    dl_called = [False]
-    spawn_called = [False]
-    live_state[0] = "v5.10.0-beta.1"
-
-    def post_conflict(path, body=None):
-        if path == "/api/update/precheck":
-            return {"code": 200, "status": "success", "compatible": False,
-                    "conflicts": [{"message": "插件不兼容"}]}
-        return {"code": 200}
-
-    P._mas_post = post_conflict
-    P._mas_download_file = lambda *a, **k: (dl_called.__setitem__(0, True) or "ok")
-    P._mas_spawn_installer_v510 = lambda *a, **k: (spawn_called.__setitem__(0, True) or True)
-    rows.rows.clear()
-    problems = []
-    note = P.run_automas(tmp, budget_s=60, problems=problems)
-    warns = [m for lv, m in rows.rows if lv == "WARNING"]
-    check("conflict aborts with 0 download & 0 spawn",
-          (note, dl_called[0], spawn_called[0], len(problems), "插件兼容预检没通过" in problems[0]),
-          ("", False, False, 1, True))
-    check("conflict WARNING is plain Chinese", bool(warns) and texts.plain(warns[0]) == [], True)
-
-    print("\n[5. v5.10 MirrorChyan network error -> problem recorded, NOT treated as up-to-date]")
-    P._mas_http_get = lambda *a, **k: (_ for _ in ()).throw(urllib.error.URLError("net down"))
-    rows.rows.clear()
-    problems = []
-    note = P.run_automas(tmp, budget_s=10, problems=problems)
-    warns = [m for lv, m in rows.rows if lv == "WARNING"]
-    check("network error records problem", (note, len(problems), "没有检查更新" in problems[0]), ("", 1, True))
-    check("network error WARNING is plain Chinese", bool(warns) and texts.plain(warns[0]) == [], True)
-
-    print("\n[6. OpenAPI endpoint check flags missing paths immediately (live & post-upgrade)]")
-    P._mas_openapi_paths = lambda: ALL_V510_ROUTES - {"/api/core/close", "/api/update/precheck"}
-    rows.rows.clear()
-    ep_probs: list[str] = []
-    missing = P._check_mas_endpoints("v5.10.0-beta.1", problems=ep_probs)
-    warns = [m for lv, m in rows.rows if lv == "WARNING"]
-    check("missing paths returned accurately", sorted(missing or []), ["/api/core/close", "/api/update/precheck"])
-    check("missing paths recorded in problems",
-          len(ep_probs) == 1 and "/api/core/close" in ep_probs[0] and "/api/update/precheck" in ep_probs[0],
-          True)
-    check("missing endpoint WARNING is plain Chinese", bool(warns) and texts.plain(warns[0]) == [], True)
-def _part_c2_preupdate_domestic_and_gameupdate():
-    """C2 专项验收：
-    1) gameupdate_games.py 鹰角 0.17s 官方版本预检命中同版本直接跳过启动器 + UIA 优先点击（失败回退 OCR）；
-    2) preupdate.py 锁定 CNB + MirrorChyan + data.auto-mas.top 国内源、0 GitHub；
-    3) boot_stages.py 开机路径移除 evidence.check_sources() 外网拉取，保留本地过期证据清理。
-    """
-    import types
-    import boot_stages
-    from ark_relay.core.desktop import Line, Screen
-    from ark_relay.features import evidence, gameupdate_games as gg, preupdate as P
-
-    print("[1. 鹰角 0.17s 官方版本预检：同版本直接跳过启动器，旧版本/失败正常拉启动器]")
-    ef_dir = tmpdir("c2-ef-ver-")
-    game_dir = ef_dir / "games" / "Endfield Game"
-    game_dir.mkdir(parents=True)
-    game_exe = game_dir / "Endfield.exe"
-    launcher_exe = ef_dir / "Launcher.exe"
-    game_exe.write_bytes(b"")
-    launcher_exe.write_bytes(b"")
-    (game_dir / "config.ini").write_text("[General]\ngame_version=1.7.2\n", encoding="utf-8")
-
-    check("read_endfield_local_version 读取 config.ini 版本",
-          gg.read_endfield_local_version(game_exe, launcher_exe), "1.7.2")
-    check("fetch_endfield_latest_version 解析官方 get_latest JSON",
-          gg.fetch_endfield_latest_version(get=lambda _u: '{"version":"1.7.2","client_version":"1.7.2"}'), "1.7.2")
-
-    # 1a. 同版本：0 次 kill、0 次 _spawn、0 次 desk.read
-    class _ForbiddenDesk:
-        def read(self, *a, **k):
-            raise AssertionError("同版本跳过启动器时绝不该读屏")
-
-        def click_uia(self, *a, **k):
-            raise AssertionError("同版本跳过启动器时绝不该点击")
-
-        def click_text(self, *a, **k):
-            raise AssertionError("同版本跳过启动器时绝不该点击")
-
-    killed: list = []
-    spawned: list = []
-    gg.kill = lambda *names: killed.extend(names) or True
-    gg._spawn = lambda exe, cwd=None: spawned.append(exe) or True
-    probs: list[str] = []
-    out_same = gg.update_endfield(
-        _ForbiddenDesk(), game_exe, launcher_exe,
-        problems=probs, sleep=lambda _s: None, fetch_latest=lambda: "1.7.2",
-    )
-    check("本机 1.7.2 == 官方 1.7.2：直接跳过启动器（0 kill / 0 spawn / 0 problems）",
-          (out_same, killed, spawned, probs), ("", [], [], []))
-
-    # 1b. 有新版本（1.7.2 -> 1.8.0）+ UIA 控件树优先点击（「更新游戏」/「确认」/「开始游戏」）
-    uia_clicks: list[tuple[str, str]] = []
-    ocr_clicks: list[tuple[str, str]] = []
-
-    class _UiaDesk:
-        def __init__(self, screens):
-            self._screens = list(screens)
-
-        def read(self, focus=None, **_k):
-            return self._screens.pop(0) if self._screens else Screen([])
-
-        def click_uia(self, text, focus=None):
-            uia_clicks.append((focus, text))
-            return True
-
-        def click_text(self, text, focus=None, **_k):
-            ocr_clicks.append((focus, text))
-            return True
-
-        def click(self, x, y, focus=None):
-            ocr_clicks.append((focus, f"{x},{y}"))
-            return True
-
-    desk_uia = _UiaDesk([
-        Screen([Line("更新游戏", 800, 600, 120, 40)]),
-        Screen([Line("系统提示", 929, 416, 80, 24), Line("所需空间：5 GB", 749, 475, 160, 24)]),
-        Screen([Line("开始游戏", 800, 600, 120, 40)]),
-        Screen([Line("点击任意位置继续", 500, 800, 200, 30)]),
-    ])
-    probs2: list[str] = []
-    out_upd = gg.update_endfield(
-        desk_uia, game_exe, launcher_exe,
-        problems=probs2, sleep=lambda _s: None, fetch_latest=lambda: "1.8.0",
-    )
-    check("有新版本 1.8.0 时正常拉起启动器并完成更新",
-          (out_upd, len(spawned), probs2), ("终末地 客户端已通过启动器更新", 1, []))
-    check("全部按钮优先走 UIA 控件树命中，0 次回退 OCR 点击",
-          (uia_clicks, ocr_clicks),
-          ([("Games", "更新游戏"), ("Games", "确认"), ("Games", "开始游戏")], []))
-
-    # 1c. UIA 返回 False 时平滑回退 WinRT OCR 点击（及锚点偏移）
-    fb_uia: list[tuple[str, str]] = []
-    fb_ocr: list[tuple[str, str]] = []
-
-    class _FallbackDesk:
-        def click_uia(self, text, focus=None):
-            fb_uia.append((focus, text))
-            return False
-
-        def click_text(self, text, focus=None, **_k):
-            fb_ocr.append((focus, text))
-            return text != "确认"
-
-        def click(self, x, y, focus=None):
-            fb_ocr.append((focus, f"pt:{x},{y}"))
-            return True
-
-    scr_dlg = Screen([Line("系统提示", 929, 416, 80, 24), Line("所需空间：2 GB", 749, 475, 160, 24)])
-    how_fb = gg._confirm_space(_FallbackDesk(), scr_dlg)
-    check("UIA 失败时 _confirm_space 依次回退 OCR 与锚点坐标",
-          (how_fb, fb_uia, fb_ocr),
-          ("按「系统提示」的位置", [("Games", "确认")], [("Games", "确认"), ("Games", "pt:1069,606")]))
-
-    # 1d. 官方接口网络异常时 fail-open 退回启动器判断（不漏更）
-    needs_err, lv_err, rv_err = gg.endfield_needs_update(
-        game_exe, launcher_exe, fetch_latest=lambda: (_ for _ in ()).throw(OSError("timeout")))
-    check("官方版本预检网络异常时返回 None 退回启动器（不漏更）",
-          (needs_err, lv_err, rv_err), (None, "1.7.2", ""))
-
-    print("\n[2. preupdate.py 源锁定国内：CNB + MirrorChyan + data.auto-mas.top，零 GitHub]")
-    check("_MAS_PRECHECK_SOURCES 仅保留国内 CNB（零 raw.githubusercontent.com）",
-          (len(P._MAS_PRECHECK_SOURCES), all("cnb.cool" in u and "github" not in u.lower() for u in P._MAS_PRECHECK_SOURCES)),
-          (1, True))
-    check("_MAS_RELEASE_GITHUB 已删除", hasattr(P, "_MAS_RELEASE_GITHUB"), False)
-    for src_name in ("CNB", "GitHub", "AutoSite"):
-        urls = P._mas_download_urls_v510("v5.10.0-beta.1", "v5.10.0-beta.2", {"source": src_name})
-        check(f"source={src_name} 候选下载源全为国内源（零 github.com）",
-              (len(urls) >= 2, all("github.com" not in u.lower() for u in urls),
-               any("cnb.cool" in u for u in urls), any("data.auto-mas.top" in u for u in urls)),
-              (True, True, True, True))
-
-    print("\n[3. boot_stages._stage_evidence_sources 完整保留上游核对与本地过期证据清理（零砍功能）]")
-    import os as _os, time as _time
-    sd = tmpdir("c2-boot-ev-")
-    old_ev = sd / "evidence" / "2020-01-01"
-    old_ev.mkdir(parents=True)
-    (old_ev / "stale.txt").write_text("old", encoding="utf-8")
-    old_ts = _time.time() - 40 * 86400
-    _os.utime(old_ev, (old_ts, old_ts))
-    checked_calls = [0]
-    evidence.check_sources = lambda: (checked_calls.__setitem__(0, checked_calls[0] + 1) or ([], []))
-    logs: list[str] = []
-
-    class _CapLog:
-        def info(self, msg, *args):
-            logs.append(msg % args if args else msg)
-
-        def warning(self, msg, *args):
-            logs.append("WARN:" + (msg % args if args else msg))
-
-        def exception(self, msg, *args):
-            logs.append("EXC:" + (msg % args if args else msg))
-
-    boot_stages._stage_evidence_sources(types.SimpleNamespace(state_dir=sd), None, _CapLog())
-    check("开机路径已停用海外 evidence.check_sources 且正常清理 >30 天过期证据目录",
-          (checked_calls[0], old_ev.exists(), any("清掉 1 个超过 30 天的本地证据目录" in ln for ln in logs)),
-          (0, False, True))
-
-
-def _part_automas_training_first():
-    """明日方舟：AUTO-MAS 写 MAA 任务队列时，在「基建换班」前插「训练室先续练」（Gemini A 11-30 选甲）。"""
-    import ast
-    import copy
-    import json
-    from ark_relay.features import automas_keeper as jf
-
-    src = jf.payload("zz_automas_training_first.py").decode("utf-8")
-    check(".pth imports the module", jf.payload("zz_automas_training_first.pth"), b"import zz_automas_training_first\n")
-    tree = ast.parse(src)
-    check("top-level imports are only stdlib copy/datetime/os/sys",
-          sorted([n.names[0].name for n in tree.body if isinstance(n, ast.Import)]
-                 + [n.module for n in tree.body if isinstance(n, ast.ImportFrom)]),
-          ["copy", "datetime", "os", "sys"])
-    ns: dict = {}
-    BOOT = "\ntry:\n    for _m in IO_MODULES:"
-    check("bootstrap marker present", BOOT in src, True)
-    exec(compile(src.split(BOOT)[0], "zz_automas_training_first.py", "exec"), ns)
-    check("the task it inserts is named 训练室先续练", ns["NAME"], "训练室先续练")
-
-    # The 11-29 AUTO-MAS master's Infrast entry, as it reached MAA (D:\ark\maa\config\gui.new.json).
-    rooms = [{"Room": r} for r in ("Mfg", "Trade", "Control", "Power", "Reception", "Office", "Dorm", "Processing", "Training")]
-    infrast = {"$type": "InfrastTask", "Mode": "Normal", "UsesOfDrones": "Money", "ContinueTraining": True,
-               "FiammettaTarget2": "可露希尔", "RoomList": rooms, "Name": "基建换班", "IsEnable": True, "TaskType": "Infrast"}
-
-    def doc(*tasks):
-        return {"Configurations": {"Default": {"TaskQueue": [copy.deepcopy(t) for t in tasks]}}}
-
-    start = {"$type": "StartUpTask", "Name": "开始唤醒", "IsEnable": True, "TaskType": "StartUp"}
-    recruit = {"$type": "RecruitTask", "Name": "自动公招", "IsEnable": True, "TaskType": "Recruit"}
-    print("[常规基建开着训练室、开着继续专精：前面插一个只开训练室的]")
-    d = doc(start, infrast, recruit)
-    check("插了", ns["add_training_first"](d), True)
-    q = d["Configurations"]["Default"]["TaskQueue"]
-    check("顺序：开始唤醒、训练室先续练、基建换班、自动公招", [t["Name"] for t in q], ["开始唤醒", "训练室先续练", "基建换班", "自动公招"])
-    check("前置那个只开训练室", q[1]["RoomList"], [{"Room": "Training"}])
-    check("前置那个开着继续专精、是常规模式", (q[1]["ContinueTraining"], q[1]["Mode"], q[1]["$type"], q[1]["IsEnable"]),
-          (True, "Normal", "InfrastTask", True))
-    check("常规基建原样没动", q[2], infrast)
-    check("再插一次：不重复", (ns["add_training_first"](d), len(d["Configurations"]["Default"]["TaskQueue"])), (False, 4))
-
-    print("\n[不该插的：基建关着 / 自定义模式 / 没开继续专精 / 房间里没训练室 / 读不懂的文件]")
-    for label, change in (("基建关着", {"IsEnable": False}), ("自定义模式", {"Mode": "Custom"}),
-                          ("继续专精关着", {"ContinueTraining": False}),
-                          ("没训练室", {"RoomList": [r for r in rooms if r["Room"] != "Training"]})):
-        d = doc(start, {**infrast, **change})
-        check(f"{label}：不插", (ns["add_training_first"](d), len(d["Configurations"]["Default"]["TaskQueue"])), (False, 2))
-    # MAA 把 9 个房间都补进清单，没勾选的只是 IsEnabled=false（审查 74a8b83d 必改 1）。
-    off = [{**r, "IsEnabled": r["Room"] != "Training"} for r in rooms]
-    d = doc(start, {**infrast, "RoomList": off})
-    check("训练室在清单里但没勾选：不插", (ns["add_training_first"](d), len(d["Configurations"]["Default"]["TaskQueue"])), (False, 2))
-    on = [{**r, "IsEnabled": r["Room"] in ("Trade", "Training")} for r in rooms]
-    d = doc(start, {**infrast, "RoomList": on})
-    check("勾选着的训练室：插，前置任务只带勾选着的那一个",
-          (ns["add_training_first"](d), d["Configurations"]["Default"]["TaskQueue"][1]["RoomList"]),
-          (True, [{"Room": "Training", "IsEnabled": True}]))
-    check("没有 Default 方案：不插不报错", ns["add_training_first"]({"Configurations": {}}), False)
-    check("不是字典：不插不报错", ns["add_training_first"]("x"), False)
-
-    print("\n[包在 AUTO-MAS 写文件的 io 模块上（v5.7–v5.10 都经它）：只改例行运行写给 MAA config 的 gui.new.json；先攒话、第一次写文件时写进 app.log]")
-    import types
-    import tempfile
-    notes = []
-    fake_app, fake_utils = types.ModuleType("app"), types.ModuleType("app.utils")
-    fake_utils.get_logger = lambda name: types.SimpleNamespace(
-        info=lambda text: notes.append((name, text)),
-        warning=lambda text: notes.append((name, text)),
-    )
-    fake_app.utils = fake_utils
-    sys.modules["app"], sys.modules["app.utils"] = fake_app, fake_utils
-    ns3: dict = {}
-    exec(compile(src.split(BOOT)[0], "zz_automas_training_first.py", "exec"), ns3)
-    why = []
-    check("没开继续专精：不插，原因写明",
-          (ns3["add_training_first"](doc(start, {**infrast, "ContinueTraining": False}), why), why),
-          (False, ["基建任务「基建换班」没开继续专精"]))
-    why = []
-    ns3["add_training_first"](doc(start, recruit), why)
-    check("没有基建任务：原因写明", why, ["任务队列里没有基建任务"])
-    why = []
-    ns3["add_training_first"](doc(start, {**infrast, "IsEnable": False}, {**infrast, "Name": "基建二", "Mode": "Custom"}), why)
-    check("两个基建都不行：两条原因都写", why, ["基建任务「基建换班」没开；基建任务「基建二」不是常规模式（Custom）"])
-    check("不传 why 照旧只回真假", ns3["add_training_first"](doc(start, infrast)), True)
-    written = []
-    io = types.ModuleType("app.utils.common.io")
-    io.write_file = lambda path, payload, *a, **kw: written.append((str(path), json.loads(json.dumps(payload))))
-
-    def caller(modname):
-        g = {"__name__": modname, "io": io}
-        exec("def run(path, payload):\n    io.write_file(path, payload)\n", g)
-        return g["run"]
-
-    maa_cfg = Path("ark") / "maa" / "config" / "gui.new.json"
-    def names():
-        return [t["Name"] for t in written[-1][1]["Configurations"]["Default"]["TaskQueue"]]
-    ns3["_install"](io)
-    check("装上时先不写日志（宿主日志可能还没就绪）", notes, [])
-    caller("maa_adapter.tasks.auto_proxy")(maa_cfg, doc(start, infrast))
-    check("v5.10 插件例行运行：插了", names(), ["开始唤醒", "训练室先续练", "基建换班"])
-    check("第一次写文件时把攒的话一起写出去：先已挂上、再插了",
-          [t[:4] for _, t in notes], ["已挂上：", "基建换班"])
-    check("日志名", {n for n, _ in notes}, {"训练室先续练"})
-    caller("app.task.MAA.AutoProxy")(maa_cfg, doc(start, infrast))
-    check("v5.8/v5.9 AutoProxy（_utils_io.write_file）：插了", names(), ["开始唤醒", "训练室先续练", "基建换班"])
-    bound = io.write_file
-    g = {"__name__": "app.task.MAA.AutoProxy", "write_file": bound}
-    exec("def run(path, payload):\n    write_file(path, payload)\n", g)
-    g["run"](maa_cfg, doc(start, infrast))
-    check("v5.7 AutoProxy（导入时绑了 write_file 这个名字）：插了", names(), ["开始唤醒", "训练室先续练", "基建换班"])
-    caller("maa_adapter.tasks.auto_proxy")(str(maa_cfg), doc(start, infrast))
-    check("路径是字符串也认", names(), ["开始唤醒", "训练室先续练", "基建换班"])
-    n = len(notes)
-    caller("maa_adapter.tasks.session")(maa_cfg, doc(start, infrast))
-    check("配置会话（session.py）不插", names(), ["开始唤醒", "基建换班"])
-    caller("maa_adapter.tasks.auto_proxy")(Path("data") / "s" / "u" / "ConfigFile" / "gui.new.json", doc(start, infrast))
-    check("存档和母本（ConfigFile 下）不插", names(), ["开始唤醒", "基建换班"])
-    caller("maa_adapter.tasks.auto_proxy")(maa_cfg.parent / "gui.json", doc(start, infrast))
-    check("gui.json 不动", names(), ["开始唤醒", "基建换班"])
-    check("不插的这几处也不留话", len(notes), n)
-    caller("maa_adapter.tasks.auto_proxy")(maa_cfg, doc(start, {**infrast, "RoomList": [{"Room": "Trade"}]}))
-    check("没插时说原因", notes[-1][1], "没插「训练室先续练」：基建任务「基建换班」的房间里没勾训练室")
-    ns3["_install"](io)
-    caller("maa_adapter.tasks.auto_proxy")(maa_cfg, doc(start, infrast))
-    check("装两次也只包一层", names(), ["开始唤醒", "训练室先续练", "基建换班"])
-    ns3["add_training_first"] = lambda payload, why=None: 1 / 0
-    caller("maa_adapter.tasks.auto_proxy")(maa_cfg, {"a": 1})
-    check("检查时出错：照原样写，说出错了",
-          (written[-1], notes[-1][1].startswith("处理「训练室先续练」时出错 ZeroDivisionError")),
-          ((str(maa_cfg), {"a": 1}), True))
-    ns3["_install"](types.ModuleType("app.utils.io"))
-    ns3["_flush"]()
-    check("io 模块里找不到 write_file：说没挂上", notes[-1][1],
-          "没挂上：app.utils.io 里找不到 write_file，这一趟不会插「训练室先续练」")
-
-    print("\n[真走 .pth 那条路：解释器起来先跑模块，等 app.utils.common.io 第一次被导入再包上，包上就撤掉查找器]")
-    for k in ("app", "app.utils"):
-        sys.modules.pop(k, None)
-    with tempfile.TemporaryDirectory() as tmp:
-        pkg = Path(tmp) / "app" / "utils" / "common"
-        pkg.mkdir(parents=True)
-        for d in (Path(tmp) / "app", Path(tmp) / "app" / "utils", pkg):
-            (d / "__init__.py").write_text("", encoding="utf-8")
-        (Path(tmp) / "app" / "utils" / "__init__.py").write_text(
-            "OUT = []\ndef get_logger(name):\n    import types\n"
-            "    return types.SimpleNamespace(info=lambda text: OUT.append((name, text)))\n", encoding="utf-8")
-        (pkg / "io.py").write_text("GOT = []\ndef write_file(path, payload):\n    GOT.append(payload)\n", encoding="utf-8")
-        sys.path.insert(0, tmp)
-        before = list(sys.meta_path)
-        try:
-            ns4: dict = {"__name__": "zz_automas_training_first"}
-            exec(compile(src, "zz_automas_training_first.py", "exec"), ns4)
-            check("模块跑完：查找器排在最前面等着", sys.meta_path[0] is ns4["_finder"], True)
-            import importlib
-            real_io = importlib.import_module("app.utils.common.io")
-            check("io 一导入就包上了", getattr(real_io.write_file, "_training_first", False), True)
-            check("包上后查找器撤掉了", ns4["_finder"] in sys.meta_path, False)
-            g = {"__name__": "maa_adapter.tasks.auto_proxy", "io": real_io}
-            exec("def run(path, payload):\n    io.write_file(path, payload)\n", g)
-            g["run"](maa_cfg, doc(start, infrast))
-            check("写出去的那份插了", [t["Name"] for t in real_io.GOT[-1]["Configurations"]["Default"]["TaskQueue"]],
-                  ["开始唤醒", "训练室先续练", "基建换班"])
-            out = importlib.import_module("app.utils").OUT
-            check("app.log 里先已挂上、再插了", [t[:4] for _, t in out], ["已挂上：", "基建换班"])
-        finally:
-            sys.path.remove(tmp)
-            sys.meta_path[:] = before
-            for k in [k for k in sys.modules if k == "app" or k.startswith("app.")]:
-                sys.modules.pop(k, None)
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_preupdate_main, _part_preupdate_automas_carry, _part_preupdate_not_alarm, _part_main_2, _part_okww_deps, _part_preupdate_once, _part_preupdate_problems, _part_preupdate_session, _part_preupdate_span, _part_preupdate_token, _part_preupdate_unknown_not_fine, _part_okww_shape, _part_gameupdate_main, _part_gameupdate_wait_open, _part_gameupdate_restore_paths, _part_efstart_main, _part_maaend_windowed_start, _part_automas_backend_match, _part_automas_boot_one_alarm, _part_automas_boot_revival, _part_automas_contract_watch, _part_automas_handover, _part_automas_jobfix, _part_automas_ld_adb, _part_mas_address, _part_mas_api_silent, _part_mas_labels, _part_mas_user_pick, _part_masconfig_yaml, _part_mascontract, _part_masuser_beta3, _part_maaend_v58_sanity_split, _part_preupdate_automas_v510, _part_c2_preupdate_domestic_and_gameupdate, _part_automas_training_first]))
+    sys.exit(run_parts([
+        _part_preupdate_schedule_and_session,
+        _part_preupdate_automas_v510,
+        _part_preupdate_okww_and_deps,
+        _part_gameupdate_endfield_and_boot,
+        _part_gameupdate_wait_and_restore,
+        _part_efstart_and_windowed_launch,
+        _part_automas_keeper_and_boot,
+        _part_automas_venv_hooks,
+        _part_masconfig_and_users,
+        _part_mascontract_and_v58,
+        _part_automas_contract_watch,
+        _part_automas_handover,
+    ]))
