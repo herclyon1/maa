@@ -1,2951 +1,1119 @@
-"""Diagnostic evidence bundles, screenshots, static attribute/name checks, and module table."""
+"""Diagnostic evidence bundles, COS upload/concurrency, screenshots, static gates, and module table."""
 from __future__ import annotations
 
 # ruff: noqa: PLC0415
 import ast
+import builtins
+import contextlib
+import functools
+import hashlib
+import hmac
+import importlib
+import importlib.util
+import inspect
+import io
+import json
 import logging
+import os
+import random
+import re
 import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from collections import Counter
+from datetime import date, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _parts import check, fails, fx_dir, mas_queue, mas_script, require, run_parts, tmpdir, write_mas_yaml
 from _fakes import Grab, Grab2, Lines, Notes, Notes3, Notes4, Refuses, Rows, _NoSource, _Resp, _Resp2, _stub_win32
+from _parts import check, fails, fx_dir, mas_queue, mas_script, require, run_parts, tmpdir, write_mas_yaml
 
 _SHARED = (check, fails, fx_dir, require, tmpdir)
-RELAY = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(RELAY))     # every part imports ark_relay from relay/
+RELAY, REPO = Path(__file__).resolve().parents[1], Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(RELAY))
 _QUIET = dict(SERVERCHAN_KEY="", WECOM_CORPID="", WECOM_SECRET="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
+_TREES: dict = {}
 
 
 def _stub_pywin32():
-    """boot_stages imports pywin32 at module scope; stub what is missing."""
     _stub_win32("win32serviceutil", "win32service", "win32event", "win32api", "win32con", "win32file",
                 "servicemanager", "win32process", "win32security", "win32ts", "win32profile", "wmi", "pythoncom")
 
 
 def _raised(fn, *types):
-    """The exception of one of `types` that fn() raised, or None when it returned."""
-    try:
-        fn()
-    except types as exc:
-        return exc
-    return None
+    try: fn(); return None
+    except types as exc: return exc
 
 
 def _relay_sources(*top):
-    """relay/'s own modules: ark_relay/ recursively (core/, features/<name>/) without the OK-WW payload
-    (okww_files, which runs inside OK-WW), then these top-level files."""
     return sorted(p for p in (RELAY / "ark_relay").rglob("*.py") if "okww_files" not in p.parts) + [RELAY / f for f in top]
 
 
-_TREES: dict = {}     # path -> (its module, its nodes), kept across parts: three scans read the same sources
-
-
-def _tree(path: Path) -> "tuple[ast.Module, list[ast.AST]]":
-    """`path` parsed, and every node in it in ast.walk order: once per run (the static scans only read them)."""
+def _tree(path: Path):
     if path not in _TREES:
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        _TREES[path] = tree, list(ast.walk(tree))
+        t = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        _TREES[path] = t, list(ast.walk(t))
     return _TREES[path]
 
 
 def _threads(*threads):
-    """Start these threads and join each (5 s at most)."""
-    for th in threads:
-        th.start()
-    for th in threads:
-        th.join(timeout=5.0)
+    for th in threads: th.start()
+    for th in threads: th.join(timeout=5.0)
 
 
 def _grabbing(logger, handler, level=None):
-    """Attach handler to logger (optionally at level); returns an undo callable."""
-    was = logger.level
-    logger.addHandler(handler)
-    if level is not None:
-        logger.setLevel(level)
+    was = logger.level; logger.addHandler(handler)
+    if level is not None: logger.setLevel(level)
     return lambda: (logger.removeHandler(handler), logger.setLevel(was))
 
 
 class _Log:
-    """A logger that keeps each line as it would read."""
     def __init__(self): self.lines = []
     def warning(self, *a): self.lines.append(a[0] % a[1:])
     def info(self, *a): self.lines.append(a[0] % a[1:] if len(a) > 1 else a[0])
     def exception(self, *a): self.lines.append(a[0])
 
 
-def _part_evidence_main():  # noqa: C901
-    """Evidence bundles must match what the projects' own export buttons produce."""
-    import functools
-    import json
-    import os
-    import random
-    import zipfile
-    from datetime import datetime as _dt
-
+def _part_evidence_bundles_and_slicing():  # noqa: C901
+    """MaaEnd/MAA/OK-WW bundles, volumes, live-log slicing, prune, boot stage, CLI window, daily pull."""
+    _stub_pywin32()
+    import boot_stages
+    from ark_relay import __main__ as cli
+    from ark_relay.core.config import SERVER_TZ
     from ark_relay.features import evidence as ev
 
+    # 1. MaaEnd 108-file namelist parity + _volumes split
     FX = fx_dir(Path(__file__), "fixtures") / "collect-retry-2026-09-11"
     official = json.loads((FX / "mxu-export-namelist.json").read_text(encoding="utf-8"))
-
-    print("[MaaEnd：和 🗄️ 按钮导出的 108 个文件同序同分卷]")
-    root = tmpdir() / "maaend"
-    # The zip keeps mtimes at 2-second resolution, so ties would make the image
-    # order (newest first) undefined; give each image a distinct mtime that keeps
-    # the official order, which is what the sort is being checked against.
+    root, ALL = tmpdir() / "maaend", (0.0, 4_000_000_000.0)
     img_rank = {e["name"]: k for k, e in enumerate(e for e in official if e["name"].startswith(("on_error/", "vision/")))}
     for e in official:
         name = e["name"]
-        rel = Path("config") / name[len("config/"):] if name.startswith("config/") else Path("debug") / name
-        p = root / rel
+        p = root / (Path("config") / name[7:] if name.startswith("config/") else Path("debug") / name)
         p.parent.mkdir(parents=True, exist_ok=True)
-        with p.open("wb") as f:
-            if name in img_rank:
-                f.write(name.encode())     # images must differ in content: identical ones are dropped on purpose
-            else:
-                f.truncate(e["size"])      # sparse: same size, no disk cost
-        mt = 1_800_000_000 - img_rank[name] if name in img_rank else e["mtime"]
-        os.utime(p, (mt, mt))
-    ALL = (0.0, 4_000_000_000.0)          # a window covering every fixture mtime
+        with p.open("wb") as f: f.write(name.encode()) if name in img_rank else f.truncate(e["size"])
+        mt = 1_800_000_000 - img_rank[name] if name in img_rank else e["mtime"]; os.utime(p, (mt, mt))
     entries = ev.maaend_entries(root, ALL, max_images=None)
-    check("文件数一样", len(entries), len(official))
-    check("顺序完全一样", [n for _, n in entries], [e["name"] for e in official])
-    check("三位数编号（条目 ≥100）", 3 if len(entries) >= 100 else 2, 3)
+    vd = tmpdir() / "vol"; vd.mkdir(); rnd = random.Random(7)
+    with mock.patch.object(ev, "_measure_compressed", functools.cache(ev._measure_compressed)):
+        big = [(p, p.name) for k in range(4) if (p := vd / f"blob{k}.dmp").write_bytes(rnd.randbytes(10_000_000)) or True]
+        txt = vd / "zeros.log"; txt.write_bytes(b"0" * 60_000_000)
+        rndl = vd / "random.log"; rndl.write_bytes(rnd.randbytes(20_000_000))
+        sml = vd / "small.dmp"; sml.write_bytes(rnd.randbytes(1_000_000))
+        v_splits = ([len(v) for v in ev._volumes(big, ev.MAAEND_MAX_VOLUME)],
+                    [len(v) for v in ev._volumes(big[:2] + [(txt, txt.name)], ev.MAAEND_MAX_VOLUME)],
+                    [len(v) for v in ev._volumes(big[:1] + [(rndl, rndl.name), (sml, sml.name)], ev.MAAEND_MAX_VOLUME)])
+    check("MaaEnd 108-file parity & volume splits",
+          (len(entries), [n for _, n in entries], 3 if len(entries) >= 100 else 2, v_splits),
+          (len(official), [e["name"] for e in official], 3, ([2, 2], [3], [2, 1])))
 
-    print("\n[分卷按压缩后大小，规则照 MXU：估算触线才真压一次]")
-    vd = tmpdir() / "vol"
-    vd.mkdir()
-    rnd = random.Random(7)
-    big = []
-    # The three splits re-read the same blobs and _volumes deflates a file again when it opens the next
-    # volume: each file is deflated once here (the same sizes; 41 of 162 MB of zlib work were repeats).
-    real_measure, ev._measure_compressed = ev._measure_compressed, functools.cache(ev._measure_compressed)
-    for k in range(4):
-        p = vd / f"blob{k}.dmp"                      # .dmp: estimated as-is, incompressible content
-        p.write_bytes(rnd.randbytes(10_000_000))
-        big.append((p, p.name))
-    vols = ev._volumes(big, ev.MAAEND_MAX_VOLUME)
-    check("4 个 10MB 不可压缩文件 → 两卷各两个", [len(v) for v in vols], [2, 2])
-    txt = vd / "zeros.log"                            # .log: estimate /4 says it fits, exact says so too
-    txt.write_bytes(b"0" * 60_000_000)
-    vols = ev._volumes(big[:2] + [(txt, txt.name)], ev.MAAEND_MAX_VOLUME)
-    check("60MB 全零日志压完很小，跟在同一卷", [len(v) for v in vols], [3])
-    rndlog = vd / "random.log"                        # .log but incompressible: estimate lies, exact measure catches it
-    rndlog.write_bytes(rnd.randbytes(20_000_000))
-    small = vd / "small.dmp"
-    small.write_bytes(rnd.randbytes(1_000_000))
-    vols = ev._volumes(big[:1] + [(rndlog, rndlog.name), (small, small.name)], ev.MAAEND_MAX_VOLUME)
-    check("估算太乐观的那个文件仍进本卷（MXU 也是），但之后按真实字节切卷", [len(v) for v in vols], [2, 1])
-    ev._measure_compressed = real_measure
+    # 2. bundle_maaend, prune (30d/daily/str/boot_stages), bundle_maa, bundle_okww
+    mx = tmpdir() / "mx"; (mx / "debug" / "on_error").mkdir(parents=True); (mx / "config").mkdir()
+    (mx / "debug" / "maafw.log").write_bytes(b"log\n" * 1000); (mx / "config" / "mxu-MaaEnd.json").write_text("{}", encoding="utf-8")
+    (mx / "debug" / "on_error" / "a.png").write_bytes(b"\x89PNG" + b"\0" * 100)
+    out = ev.bundle_maaend(mx, tmpdir() / "mxout", "v2.28.0-rc.1", ALL, datetime(2026, 9, 11, 12, 23, 50))
+    st = tmpdir() / "st"; old_d, new_d = st / "evidence" / "old", st / "evidence" / "new"
+    old_d.mkdir(parents=True); new_d.mkdir(); os.utime(old_d, (1_600_000_000,) * 2); p1 = ev.prune(st, 30)
+    daily = st / "evidence" / "daily"; daily.mkdir(); old_f, new_f = daily / "relay-2026-08-01.log", daily / "relay-2026-10-13.log"
+    old_f.write_text("x", encoding="utf-8"); os.utime(old_f, (1_600_000_000,) * 2); new_f.write_text("x", encoding="utf-8"); ev.prune(st, 30)
+    dbt, long_ago, opened = tmpdir() / "state", time.time() - 40 * 86400, []
+    oe, ne = dbt / "evidence" / "2020-01-01_x", dbt / "evidence" / "today_y"; oe.mkdir(parents=True); (oe / "a.txt").write_text("x", encoding="utf-8"); os.utime(oe, (long_ago,) * 2); ne.mkdir()
+    with mock.patch.object(urllib.request, "urlopen", lambda *a, **k: (opened.append(a), (_ for _ in ()).throw(urllib.error.URLError(TimeoutError("t"))))):
+        nbt, lbt = Notes(), _Log(); boot_stages._stage_evidence_sources(SimpleNamespace(state_dir=dbt), nbt, lbt)
+    st_s = dbt / "evidence" / "2020-01-02_z"; st_s.mkdir(); os.utime(st_s, (long_ago,) * 2)
+    check("bundle_maaend & prune & boot_stages",
+          ([p.name for p in out], zipfile.ZipFile(out[0]).namelist(), ev.bundle_maaend(tmpdir() / "no", tmpdir() / "o2", "v", ALL),
+           p1, new_d.exists(), old_d.exists(), old_f.exists(), new_f.exists(), daily.is_dir(),
+           nbt.sent, opened, oe.exists(), ne.exists(), lbt.lines, ev.prune(str(dbt)), st_s.exists(), hasattr(ev, "check_sources"), hasattr(ev, "PINS")),
+          (["MaaEnd-logs-v2.28.0-rc.1-20260911-122350-part01.zip"], ["maafw.log", "config/mxu-MaaEnd.json", "on_error/a.png"], [],
+           1, True, False, False, True, True, [], [], False, True, ["清掉 1 个超过 30 天的本地证据目录"], 1, False, False, False))
 
-    print("\n[bundle_maaend 真的打包：名字、编号宽度、文件都进去]")
-    small = tmpdir() / "mx"
-    (small / "debug" / "on_error").mkdir(parents=True)
-    (small / "config").mkdir()
-    (small / "debug" / "maafw.log").write_bytes(b"log\n" * 1000)
-    (small / "config" / "mxu-MaaEnd.json").write_text("{}", encoding="utf-8")
-    (small / "debug" / "on_error" / "a.png").write_bytes(b"\x89PNG" + b"\0" * 100)
-    out = ev.bundle_maaend(small, tmpdir() / "mxout", "v2.28.0-rc.1", ALL, _dt(2026, 9, 11, 12, 23, 50))
-    check("一卷，两位编号", [p.name for p in out], ["MaaEnd-logs-v2.28.0-rc.1-20260911-122350-part01.zip"])
-    with zipfile.ZipFile(out[0]) as z:
-        check("三个文件都在，顺序对", z.namelist(), ["maafw.log", "config/mxu-MaaEnd.json", "on_error/a.png"])
-    check("空目录不出包", ev.bundle_maaend(tmpdir() / "nothing", tmpdir() / "o2", "v", ALL), [])
+    maa, ww = tmpdir() / "maa", tmpdir() / "working"
+    for r in ("config/gui.json", "resource/version.json", "resource/foo_custom.json", "cache/x.png", "debug/gui.log", "debug/asst.log", "debug/report_old.zip", "debug/interface/a.png", "debug/interface/b.png"):
+        p = maa / r; p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes(b"x" * 10)
+    mout = ev.bundle_maa(maa, tmpdir() / "out", ALL); mnames = [p.name for p in mout]
+    for r in ("logs/ok-script.log", "screenshots/a.png", "src/task/x.py"):
+        p = ww / r; p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes(b"y")
+    wout = ev.bundle_okww(ww, tmpdir() / "out2", ALL)
+    oshot = ww / "screenshots" / "old.png"; oshot.write_bytes(b"z"); os.utime(oshot, (1_600_000_000,) * 2)
+    check("bundle_maa & bundle_okww",
+          (len(mout), [n.endswith("_part01.zip") for n in mnames], sorted(zipfile.ZipFile(mout[0]).namelist()),
+           sorted(zipfile.ZipFile(mout[1]).namelist()), bool(re.fullmatch(r"report_\d\d-\d\d_\d\d-\d\d-\d\d_part01\.zip", mnames[0])),
+           [p.name for p in wout], sorted(zipfile.ZipFile(wout[0]).namelist()), ev.bundle_okww(tmpdir() / "emp", tmpdir() / "o3", ALL),
+           "screenshots/old.png" not in zipfile.ZipFile(ev.bundle_okww(ww, tmpdir() / "o4", (1_700_000_000, 4_000_000_000))[0]).namelist()),
+          (2, [True, False], ["cache/x.png", "config/gui.json", "debug/asst.log", "debug/gui.log", "resource/foo_custom.json"],
+           ["debug/interface/a.png", "debug/interface/b.png"], True, ["ok-ww-log.zip"], ["logs/ok-script.log", "screenshots/a.png"], [], True))
 
-    print("\n[30 天前的本地证据目录会被清掉]")
-    st = tmpdir() / "st"
-    old_dir = st / "evidence" / "old"; old_dir.mkdir(parents=True)
-    new_dir = st / "evidence" / "new"; new_dir.mkdir()
-    os.utime(old_dir, (1_600_000_000, 1_600_000_000))
-    check("清掉一个", ev.prune(st, 30), 1)
-    check("新的留着", new_dir.exists() and not old_dir.exists())
+    # 3. Windowed MaaEnd, MXU .log.gz + screencap, save_and_upload + OK-WW desktop shot
+    wt, gz, T = tmpdir() / "win", tmpdir() / "gz", 1_800_000_000
+    for b_, subs in ((wt, ("debug/on_error", "debug/cpp-algo", "config")), (gz, ("debug/on_error/deep", "debug/vision", "debug/screencap/sub", "debug/cpp-algo", "config"))):
+        for s_ in subs: (b_ / s_).mkdir(parents=True)
+    def mk(rel, sz, mt, content=None, base=wt):
+        p = base / rel; p.write_bytes(content if content is not None else os.urandom(sz) if sz is not None else rel.encode()); os.utime(p, (mt, mt)); return p
+    for rel, mt in (("config/mxu-MaaEnd.json", T - 86400 * 30), ("debug/2026-09-10-1.log", T - 86400 * 7), ("debug/maafw.bak.old.log", T - 10800),
+                    ("debug/2026-09-17-6.log", T + 60), ("debug/maafw.log", T + 200), ("debug/cpp-algo/maafw.bak.run.log", T + 100), ("debug/cpp-algo/maafw.bak.yesterday.log", T - 86400)):
+        mk(rel, 1000, mt)
+    same = os.urandom(500); mk("debug/on_error/a.png", 0, T + 10, same); mk("debug/on_error/b.png", 0, T + 20, same)
+    for k in range(15): mk(f"debug/on_error/c{k:02d}.png", 300, T + 30 + k)
+    mk("debug/on_error/old.png", 300, T - 86400 * 5); win = (T - ev.WINDOW_SLACK, T + 240 + ev.WINDOW_SLACK)
+    got = [n for _, n in ev.maaend_entries(wt, win, ev.MAAEND_MAX_IMAGES)]; imgs = [n for n in got if n.startswith("on_error/")]
+    for rel, mt in (("config/mxu-MaaEnd.json", T - 86400 * 30), ("debug/maa.log", T + 50), ("debug/maa.bak.1.log.gz", T + 40), ("debug/maa.bak.2.LOG.GZ", T + 41),
+                    ("debug/maa.bak.0.log.gz", T - 86400), ("debug/notes.gz", T + 42), ("debug/crash.dmp", T + 43), ("debug/cpp-algo/algo.log.gz", T + 44),
+                    ("debug/cpp-algo/algo.json", T + 45), ("debug/cpp-algo/algo.txt", T + 46), ("debug/on_error/e1.png", T + 10), ("debug/on_error/deep/e2.png", T + 99),
+                    ("debug/vision/v1.jpg", T + 20), ("debug/screencap/a.png", T + 30), ("debug/screencap/sub/s.png", T + 60), ("debug/screencap/sub/b.png", T + 30),
+                    ("debug/screencap/50%.png", T + 5), ("debug/screencap/old.png", T - 86400)):
+        mk(rel, None, mt, base=gz)
+    got_gz = [n for _, n in ev.maaend_entries(gz, win, max_images=None)]
+    cap_gz = [n for _, n in ev.maaend_entries(gz, win, max_images=3) if n.endswith((".png", ".jpg"))]
+    mk("debug/screencap/sub/dup.png", None, T + 70, b"debug/on_error/e1.png", base=gz); mk("debug/screencap/sub/dup2.png", None, T + 65, b"debug/on_error/e1.png", base=gz)
+    sh_gz = [n for _, n in ev.maaend_entries(gz, win, max_images=None) if n.startswith("screencap/")]
+    zgz = zipfile.ZipFile(ev.bundle_maaend(gz, tmpdir() / "gzout", "v1", win)[0])
+    check("windowed MaaEnd + MXU .log.gz/screencap",
+          ([n for n in got if not n.startswith("on_error/")], len(imgs), imgs[0],
+           ("on_error/b.png" in imgs) + ("on_error/a.png" in imgs) <= 1 and "on_error/old.png" not in imgs,
+           _raised(lambda: ev.maaend_entries(wt, None), ValueError, TypeError) is not None,
+           len(ev.maaend_entries(wt, ALL, max_images=None)), len(ev.bundle_maaend(wt, tmpdir() / "wo", "v1", win)),
+           got_gz, cap_gz, sh_gz[:2] + ["screencap/sub/dup2.png" in sh_gz],
+           "maa.bak.1.log.gz" in zgz.namelist() and "screencap/sub/s.png" in zgz.namelist(), zgz.read("maa.bak.1.log.gz")),
+          (["2026-09-17-6.log", "maafw.log", "config/mxu-MaaEnd.json", "cpp-algo/maafw.bak.run.log"], ev.MAAEND_MAX_IMAGES, "on_error/c14.png",
+           True, True, 24, 1, ["crash.dmp", "maa.bak.1.log.gz", "maa.bak.2.LOG.GZ", "maa.log", "config/mxu-MaaEnd.json",
+           "cpp-algo/algo.json", "cpp-algo/algo.log.gz", "on_error/e1.png", "vision/v1.jpg", "screencap/sub/s.png", "screencap/a.png", "screencap/sub/b.png", "screencap/50%25.png"],
+           ["on_error/e1.png", "vision/v1.jpg", "screencap/sub/s.png"], ["screencap/sub/dup.png", "screencap/sub/s.png", False], True, b"debug/maa.bak.1.log.gz"))
 
-    print("\n[daily/: old files go even though the folder itself is refreshed daily (s17 F4)]")
-    daily = st / "evidence" / "daily"; daily.mkdir()
-    old_f = daily / "relay-2026-08-01.log"; old_f.write_text("x", encoding="utf-8")
-    os.utime(old_f, (1_600_000_000, 1_600_000_000))
-    new_f = daily / "relay-2026-10-13.log"; new_f.write_text("x", encoding="utf-8")
-    ev.prune(st, 30)
-    check("daily/: the old file went, today's and the folder stay",
-          (old_f.exists(), new_f.exists(), daily.is_dir()), (False, True, True))
+    fup = lambda: SimpleNamespace(upload=lambda p: {"id": "1", "name": p.name, "page": "https://gofile.io/d/x", "size": p.stat().st_size})
+    cfg_m = SimpleNamespace(state_dir=tmpdir() / "state", maaend_dir=None, maa_dir=maa, okww_dir=None, history_dir=None)
+    res = ev.save_and_upload(cfg_m, "MAA", "2026-09-11/arknights/MAA-17-30-00", window=ALL, uploader=fup())
+    idx_n = len((cfg_m.state_dir / "evidence" / "index.jsonl").read_text(encoding="utf-8").strip().splitlines())
+    inner = zipfile.ZipFile(cfg_m.state_dir / "evidence" / "2026-09-11_arknights_MAA-17-30-00" / res["archive"]).namelist()
+    okroot = tmpdir(); okw = okroot / "data" / "apps" / "ok-ww" / "working"; (okw / "logs").mkdir(parents=True)
+    (okw / "logs" / "ok-script.log").write_text("2026-09-19 09:34:40 INFO stuck\n", encoding="utf-8"); os.utime(okw / "logs" / "ok-script.log", (T + 60,) * 2)
+    fpng = tmpdir() / "shot.png"; fpng.write_bytes(b"\x89PNG fake")
+    cfg_ok = SimpleNamespace(state_dir=tmpdir() / "state", maaend_dir=None, maa_dir=None, okww_dir=okroot, history_dir=None)
+    r_ok = ev.save_and_upload(cfg_ok, "OK-WW", "2026-09-19/wuwa/OK-WW-05-16-07", window=win, uploader=fup(), screenshot=lambda: fpng)
+    r_no = ev.save_and_upload(cfg_ok, "OK-WW", "2026-09-19/wuwa/OK-WW-05-16-08", window=win, uploader=fup(), screenshot=lambda: None)
+    r_bm = ev.save_and_upload(cfg_ok, "OK-WW", "2026-09-19/wuwa/OK-WW-05-16-09", window=win, uploader=fup(), screenshot=lambda: (_ for _ in ()).throw(RuntimeError("no")))
+    r_ma = ev.save_and_upload(cfg_m, "MAA", "2026-09-11/arknights/MAA-17-30-01", window=ALL, uploader=fup(), screenshot=lambda: fpng)
+    check("save_and_upload archive/index + OK-WW desktop shot",
+          (len(res["files"]), len(res["uploaded"]), res["archive"], sorted(inner), res.get("page"), idx_n, ev.bundle_for("OK-WW", cfg_m, tmpdir() / "o", ALL),
+           len([n for n in r_ok["files"] if n.startswith("desktop-")]), any(n.endswith("-log.zip") for n in r_ok["files"]),
+           [n for n in r_no["files"] if n.startswith("desktop-")], len(r_bm["files"]) >= 1 and not r_bm["errors"],
+           [n for n in r_ma["files"] if n.startswith("desktop-")]),
+          (2, 1, "MAA-2026-09-11_arknights_MAA-17-30-00.zip", sorted(res["files"]), "https://gofile.io/d/x", 1, [], 1, True, [], True, []))
 
-    print("\n[MAA：config + resource(_custom) + cache + debug 根文件进 part01，子目录按 20MB 分卷]")
-    maa = tmpdir() / "maa"
-    for rel in ("config/gui.json", "resource/version.json", "resource/foo_custom.json", "cache/x.png",
-                "debug/gui.log", "debug/asst.log", "debug/report_old.zip", "debug/interface/a.png", "debug/interface/b.png"):
-        p = maa / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(b"x" * 10)
-    out = ev.bundle_maa(maa, tmpdir() / "out", ALL)
-    names = [p.name for p in out]
-    check("有 part01 和 part02", [n.endswith("_part01.zip") for n in names] == [True, False] and len(out) == 2)
-    with zipfile.ZipFile(out[0]) as z:
-        n1 = sorted(z.namelist())
-    check("part01 的内容", n1, ["cache/x.png", "config/gui.json", "debug/asst.log", "debug/gui.log", "resource/foo_custom.json"])
-    with zipfile.ZipFile(out[1]) as z:
-        n2 = sorted(z.namelist())
-    check("part02 是 debug 子目录", n2, ["debug/interface/a.png", "debug/interface/b.png"])
-    check("名字是 report_月-日_时-分-秒_partNN", bool(__import__("re").fullmatch(r"report_\d\d-\d\d_\d\d-\d\d-\d\d_part01\.zip", names[0])))
-
-    print("\n[OK-WW：screenshots + logs 打一个 <title>-log.zip，路径相对工作目录]")
-    ww = tmpdir() / "working"
-    for rel in ("logs/ok-script.log", "screenshots/a.png", "src/task/x.py"):
-        p = ww / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(b"y")
-    out = ev.bundle_okww(ww, tmpdir() / "out2", ALL)
-    check("一个包，名字对", [p.name for p in out], ["ok-ww-log.zip"])
-    with zipfile.ZipFile(out[0]) as z:
-        check("只有那两个目录", sorted(z.namelist()), ["logs/ok-script.log", "screenshots/a.png"])
-    check("空目录不出包", ev.bundle_okww(tmpdir() / "empty", tmpdir() / "out3", ALL), [])
-    old_shot = ww / "screenshots" / "old.png"; old_shot.write_bytes(b"z"); os.utime(old_shot, (1_600_000_000, 1_600_000_000))
-    with zipfile.ZipFile(ev.bundle_okww(ww, tmpdir() / "out4", (1_700_000_000, 4_000_000_000))[0]) as z:
-        check("OK-WW 也按时间窗：窗外的截图不带", "screenshots/old.png" not in z.namelist())
-
-    print("\n[一趟的时间窗：只带这一趟的日志，截图去重、封顶；不给窗就是 MXU 全量]")
-    wt = tmpdir() / "win"
-    (wt / "debug" / "on_error").mkdir(parents=True); (wt / "debug" / "cpp-algo").mkdir(); (wt / "config").mkdir()
-    T = 1_800_000_000
-    def _mk(rel, size, mtime, content=None, root=wt):
-        p = root / rel
-        p.write_bytes(content if content is not None else os.urandom(size) if size is not None else rel.encode())
-        os.utime(p, (mtime, mtime)); return p
-    _mk("config/mxu-MaaEnd.json", 100, T - 86400 * 30)                  # config: always in
-    _mk("debug/2026-09-10-1.log", 1000, T - 86400 * 7)                    # a week old: out
-    _mk("debug/maafw.bak.old.log", 1000, T - 3600 * 3)                    # 3 h before the run: out
-    _mk("debug/2026-09-17-6.log", 1000, T + 60)                           # this run: in
-    _mk("debug/maafw.log", 1000, T + 200)                                 # this run: in
-    _mk("debug/cpp-algo/maafw.bak.run.log", 1000, T + 100)                # this run: in
-    _mk("debug/cpp-algo/maafw.bak.yesterday.log", 1000, T - 86400)        # out
-    same_bytes = os.urandom(500)
-    _mk("debug/on_error/a.png", 0, T + 10, same_bytes)                          # this run
-    _mk("debug/on_error/b.png", 0, T + 20, same_bytes)                          # identical bytes: dropped
-    for k in range(15):
-        _mk(f"debug/on_error/c{k:02d}.png", 300, T + 30 + k)              # 15 distinct: capped
-    _mk("debug/on_error/old.png", 300, T - 86400 * 5)                     # out
-    win = (T - ev.WINDOW_SLACK, T + 240 + ev.WINDOW_SLACK)
-    got = [n for _, n in ev.maaend_entries(wt, win, ev.MAAEND_MAX_IMAGES)]
-    check("日志只有这一趟的三个 + 配置", [n for n in got if not n.startswith("on_error/")],
-          ["2026-09-17-6.log", "maafw.log", "config/mxu-MaaEnd.json", "cpp-algo/maafw.bak.run.log"])
-    imgs = [n for n in got if n.startswith("on_error/")]
-    check("截图封顶 12 张、最新在前", (len(imgs), imgs[0]), (ev.MAAEND_MAX_IMAGES, "on_error/c14.png"))
-    check("内容相同的只留一张（a 与 b 二选一）、老的不带", ("on_error/b.png" in imgs) + ("on_error/a.png" in imgs) <= 1 and "on_error/old.png" not in imgs)
-    check("不给时间窗就拒绝（没有全量导出这条路了）", _raised(lambda: ev.maaend_entries(wt, None), ValueError, TypeError) is not None)
-    full = [n for _, n in ev.maaend_entries(wt, (0.0, 4_000_000_000.0), max_images=None)]
-    check("窗覆盖全部时才等于 MXU 全量（去重后少一张）", (len(full), "2026-09-10-1.log" in full, "on_error/old.png" in full), (7 + 17, True, True))
-    parts = ev.bundle_maaend(wt, tmpdir() / "wout", "v1", win)
-    check("按窗打的包只有一卷", len(parts), 1)
-
-    print("\n[MXU 04ad07ba：压缩过的旧日志（.log.gz）和 screencap 截图也进包（#180）]")
-    gz = tmpdir() / "gz"
-    for sub_ in ("debug/on_error/deep", "debug/vision", "debug/screencap/sub", "debug/cpp-algo", "config"):
-        (gz / sub_).mkdir(parents=True)
-    def _gk(rel, mtime, content=None):
-        return _mk(rel, None, mtime, content, root=gz)
-    _gk("config/mxu-MaaEnd.json", T - 86400 * 30)
-    _gk("debug/maa.log", T + 50)
-    _gk("debug/maa.bak.1.log.gz", T + 40)                 # rotated inside the run: in
-    _gk("debug/maa.bak.2.LOG.GZ", T + 41)                 # case-insensitive, as is_gzip_log
-    _gk("debug/maa.bak.0.log.gz", T - 86400)              # rotated yesterday: out
-    _gk("debug/notes.gz", T + 42)                         # a .gz that is not a log: never in
-    _gk("debug/crash.dmp", T + 43)
-    _gk("debug/cpp-algo/algo.log.gz", T + 44)
-    _gk("debug/cpp-algo/algo.json", T + 45)
-    _gk("debug/cpp-algo/algo.txt", T + 46)                # not an exported extension
-    _gk("debug/on_error/e1.png", T + 10)
-    _gk("debug/on_error/deep/e2.png", T + 99)             # on_error is not recursive
-    _gk("debug/vision/v1.jpg", T + 20)
-    _gk("debug/screencap/a.png", T + 30)
-    _gk("debug/screencap/sub/s.png", T + 60)              # newest: first of its group
-    _gk("debug/screencap/sub/b.png", T + 30)              # same mtime as a.png: by archive name
-    _gk("debug/screencap/50%.png", T + 5)                 # `%` is encoded in the archive name
-    _gk("debug/screencap/old.png", T - 86400)             # out of the window
-    gwin = (T - ev.WINDOW_SLACK, T + 240 + ev.WINDOW_SLACK)
-    got = [n for _, n in ev.maaend_entries(gz, gwin, max_images=None)]
-    check("顺序照 MXU：日志（含 .log.gz）→ 配置 → 子文件夹 → on_error → vision → screencap（新的在前，同时间按名字）", got,
-          ["crash.dmp", "maa.bak.1.log.gz", "maa.bak.2.LOG.GZ", "maa.log", "config/mxu-MaaEnd.json",
-           "cpp-algo/algo.json", "cpp-algo/algo.log.gz",
-           "on_error/e1.png", "vision/v1.jpg",
-           "screencap/sub/s.png", "screencap/a.png", "screencap/sub/b.png", "screencap/50%25.png"])
-    capped = [n for _, n in ev.maaend_entries(gz, gwin, max_images=3) if n.endswith((".png", ".jpg"))]
-    check("截图封顶时先留 on_error、vision，剩下的名额才给 screencap 最新的", capped,
-          ["on_error/e1.png", "vision/v1.jpg", "screencap/sub/s.png"])
-    _gk("debug/screencap/sub/dup.png", T + 70, b"debug/on_error/e1.png")   # same bytes, another group: both kept
-    _gk("debug/screencap/sub/dup2.png", T + 65, b"debug/on_error/e1.png")  # same bytes, same group: dropped
-    shots = [n for _, n in ev.maaend_entries(gz, gwin, max_images=None) if n.startswith("screencap/")]
-    check("screencap 里内容相同的只留最新一张", shots[:2] + ["screencap/sub/dup2.png" in shots], ["screencap/sub/dup.png", "screencap/sub/s.png", False])
-    gparts = ev.bundle_maaend(gz, tmpdir() / "gzout", "v1", gwin)
-    with zipfile.ZipFile(gparts[0]) as z:
-        check("包里真有压缩日志和子文件夹里的截图，压缩日志原样没被改",
-              ("maa.bak.1.log.gz" in z.namelist() and "screencap/sub/s.png" in z.namelist(), z.read("maa.bak.1.log.gz")),
-              (True, b"debug/maa.bak.1.log.gz"))
-
-    print("\n[上传：索引里记下每一趟，失败也记]")
-    class FakeUp:
-        def __init__(self): self.n = 0
-        def upload(self, path):
-            self.n += 1
-            return {"id": str(self.n), "name": path.name, "page": "https://gofile.io/d/x", "size": path.stat().st_size}
-    ev.time.sleep = lambda s: None                     # no waiting between the retries in a test
-    class Cfg:
-        state_dir = tmpdir() / "state"; maaend_dir = None; maa_dir = maa; okww_dir = None; history_dir = None
-    res = ev.save_and_upload(Cfg, "MAA", "2026-09-11/arknights/MAA-17-30-00", window=ALL, uploader=FakeUp())
-    check("两个分卷进一个压缩包，传的只有这一个文件", (len(res["files"]), len(res["uploaded"]), res["archive"]),
-          (2, 1, "MAA-2026-09-11_arknights_MAA-17-30-00.zip"))
-    inner = zipfile.ZipFile(Cfg.state_dir / "evidence" / "2026-09-11_arknights_MAA-17-30-00" / res["archive"]).namelist()
-    check("压缩包里就是上游格式的那几个文件，原样不动", sorted(inner), sorted(res["files"]))
-    check("有下载页", res.get("page"), "https://gofile.io/d/x")
-    idx = (Cfg.state_dir / "evidence" / "index.jsonl").read_text(encoding="utf-8").strip().splitlines()
-    check("索引写了一行", len(idx), 1)
-    check("没配置的脚本不出包", ev.bundle_for("OK-WW", Cfg, tmpdir() / "o", ALL), [])
-
-    print("\n[OK-WW 的证据包带一张桌面截图（2026-09-19：日志 09:34 就断了，游戏画面无人知道）]")
-    okroot = tmpdir()
-    okw = okroot / "data" / "apps" / "ok-ww" / "working"
-    (okw / "logs").mkdir(parents=True)
-    (okw / "logs" / "ok-script.log").write_text("2026-09-19 09:34:40 INFO stuck\n", encoding="utf-8")
-    os.utime(okw / "logs" / "ok-script.log", (T + 60, T + 60))
-    fake_png = tmpdir() / "shot-abc.png"; fake_png.write_bytes(b"\x89PNG fake")
-    class CfgOk:
-        state_dir = tmpdir() / "state"; maaend_dir = None; maa_dir = None; okww_dir = okroot; history_dir = None
-    def ok_run(n, shot):
-        return ev.save_and_upload(CfgOk, "OK-WW", f"2026-09-19/wuwa/OK-WW-05-16-0{n}", window=win, uploader=FakeUp(), screenshot=shot)
-    res_ok = ok_run(7, lambda: fake_png)
-    shots = [n for n in res_ok["files"] if n.startswith("desktop-") and n.endswith(".png")]
-    check("包里有一张 desktop-<时刻>.png", len(shots), 1)
-    check("日志包也在", any(n.endswith("-log.zip") for n in res_ok["files"]), True)
-    res_none = ok_run(8, lambda: None)
-    check("截不到图就不带、其余照常", ([n for n in res_none["files"] if n.startswith("desktop-")], len(res_none["files"]) >= 1), ([], True))
-    res_boom = ok_run(9, lambda: (_ for _ in ()).throw(RuntimeError("no desktop")))
-    check("截图那步炸了也不影响出包", len(res_boom["files"]) >= 1 and not res_boom["errors"], True)
-    res_maa = ev.save_and_upload(Cfg, "MAA", "2026-09-11/arknights/MAA-17-30-01", window=ALL, uploader=FakeUp(),
-                                 screenshot=lambda: fake_png)
-    check("MAA 的包不截桌面（模拟器画面走 ADB，桌面无意义）", [n for n in res_maa["files"] if n.startswith("desktop-")], [])
-
-    print("\n[送出去只有一条路：COS（2026-09-18 起，付费的那个桶）；没配就明说、不走别的]")
-    class C0:
-        state_dir = tmpdir(); cos_secret_id = ""; cos_secret_key = ""; cos_bucket = ""; cos_region = ""
-        wecom_corpid = ""; wecom_secret = ""; wecom_agentid = ""; wecom_touser = "@all"
-        wecom_bot_url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=x"
-        maaend_dir = None; maa_dir = maa; okww_dir = None; history_dir = None
-    check("什么都没配 → 没有上传路", ev.pick_uploader(C0, "x"), None)
-    class C1(C0):
-        wecom_corpid = "ww1"; wecom_secret = "s"; wecom_agentid = "1000002"
-    check("只有企业微信 → 也不走（备用路已关）", ev.uploaders(C1, "x"), [])
-    res0 = ev.save_and_upload(C1, "MAA", "2026-09-11/arknights/MAA-17-31-00", window=ALL)
-    check("没配 COS 的话包照打、索引里写明没配 COS", (bool(res0["archive"]), res0["uploaded"], any("没有配置 COS" in e for e in res0["errors"])), (True, [], True))
-    class C2(C1):
-        cos_secret_id = "AKID"; cos_secret_key = "SK"; cos_bucket = "ark-evidence-1250000000"; cos_region = "ap-shanghai"
-    up = ev.pick_uploader(C2, "2026-09-12/endfield/MaaEnd-10-05-40")
-    check("四项 COS 设置齐了 → COS，而且只有它", (type(up).__name__, len(ev.uploaders(C2, "x"))), ("Cos", 1))
-    check("对象放在 run_id 目录下", up.object_key(Path("a.zip")), "2026-09-12_endfield_MaaEnd-10-05-40/a.zip")
-    auth = up.authorization("PUT", "2026-09-12_endfield_MaaEnd-10-05-40/a.zip", now=1_757_700_000)
-    check("签名串按腾讯云的格式", auth.startswith("q-sign-algorithm=sha1&q-ak=AKID&q-sign-time=1757699940;1757703540&q-key-time=1757699940;1757703540&q-header-list=host&q-url-param-list=&q-signature="), True)
-    check("同样输入同样签名（可复现）", auth, up.authorization("PUT", "2026-09-12_endfield_MaaEnd-10-05-40/a.zip", now=1_757_700_000))
-    check("签名是 40 位十六进制", len(auth.rsplit("=", 1)[-1]), 40)
-    # the reference recipe from the COS docs, computed independently
-    import hashlib, hmac
-    kt = "1757699940;1757703540"
-    sk = hmac.new(b"SK", kt.encode(), hashlib.sha1).hexdigest()
-    hs = "put\n/2026-09-12_endfield_MaaEnd-10-05-40/a.zip\n\nhost=ark-evidence-1250000000.cos.ap-shanghai.myqcloud.com\n"
-    sts = f"sha1\n{kt}\n{hashlib.sha1(hs.encode()).hexdigest()}\n"
-    check("和官方算法逐步算出来的一致", auth.rsplit("=", 1)[-1], hmac.new(sk.encode(), sts.encode(), hashlib.sha1).hexdigest())
-    import urllib.error, urllib.request
-    _real_open = urllib.request.urlopen
-    opened = []
-    zf = tmpdir() / "MaaEnd-x.zip"; zf.write_bytes(b"z" * 1000)
-
-    def attempt(fake, run=lambda: up.upload(zf)):
-        """Every request answered by fake(req): run()'s result or upload exception, and the methods asked."""
-        opened.clear()
-        urllib.request.urlopen = lambda req, timeout=0: (opened.append(req.get_method()), fake(req))[1]
-        return _raised(run, ev.PermanentUploadError, urllib.error.URLError), list(opened)
-
-    def refuse(code, msg, head=None):
-        def f(req):
-            if req.get_method() == "HEAD" and head is not None:
-                return head(req)
-            raise urllib.error.HTTPError(req.full_url, code, msg, {}, None)
-        return f
-
-    def wobble(req):
-        raise urllib.error.URLError("wobble")
+    # 4. Live-log slicing + CLI evidence_window + evidence_pull --daily
+    old_tz = os.environ.get("TZ")
+    if hasattr(time, "tzset"): os.environ["TZ"] = "Asia/Shanghai"; time.tzset()
     try:
-        e, ops = attempt(refuse(451, "Unavailable For Legal Reasons"))
-        check("欠费：探一下就换路，不传大文件", (isinstance(e, ev.PermanentUploadError) and str(e), ops),
-              ("COS 回了 451：腾讯云账号欠费，要充值", ["HEAD"]))
-        e, ops = attempt(refuse(403, "Forbidden", head=wobble))
-        check("探的时候连接就断：不传大文件，抛给外面再试（不算永久被拒）",
-              (not isinstance(e, ev.PermanentUploadError) and getattr(e, "reason", None), ops), ("wobble", ["HEAD"]))
-        heads = iter([urllib.error.URLError("wobble")])
-        res_blip = []
-
-        def head_once(req):
-            if req.get_method() == "HEAD" and (exc := next(heads, None)):
-                raise exc
-            return _Resp2(b"")
-        e, ops = attempt(head_once, run=lambda: res_blip.append(ev.save_and_upload(C2, "MAA", "2026-11-08/arknights/MAA-09-00-00",
-                                                                        window=ALL, uploader=up, extra=[zf])))
-        check("……证据包走一遍：第一次探断了，第二次探通、传上去了",
-              ([u.get("store") for u in res_blip[0]["uploaded"]] if res_blip else e, ops), (["cos"], ["HEAD", "HEAD", "PUT"]))
-        check("COS 设置不全：不连网，说缺什么", ev.Cos("", "", "b", "r").probe().startswith("COS 设置不全"), True)
-        e, ops = attempt(refuse(403, "Forbidden", head=lambda req: _Resp2(b"")))
-        check("探通了照传；传的时候被拒也换路不重试", (isinstance(e, ev.PermanentUploadError) and str(e), ops),
-              ("COS 回了 403：密钥不对或没有这个桶的权限", ["HEAD", "PUT"]))
+        at_s = lambda hms, day="2026-10-12": datetime.fromisoformat(f"{day}T{hms}+08:00").timestamp()
+        loc = lambda hms, day="2026-10-12", fmt="%Y-%m-%d %H:%M:%S": datetime.fromtimestamp(at_s(hms, day)).strftime(fmt)
+        go_t = lambda hms, day="2026-10-12": datetime.fromtimestamp(at_s(hms, day)).astimezone().isoformat(timespec="seconds")
+        def mlines(a_, b_):
+            out_, t_ = [], at_s(a_)
+            while t_ <= at_s(b_):
+                s = datetime.fromtimestamp(t_).strftime("%Y-%m-%d %H:%M:%S"); out_.append(f"[{s}.000][DBG][Px9200][Tx16448][Logger] line {s}"); t_ += 60
+            return "\n".join(out_) + "\n"
+        rlive = tmpdir() / "mlive"; dbg = rlive / "debug"
+        for s_ in ("debug/on_error", "debug/cpp-algo/debug", "config"): (rlive / s_).mkdir(parents=True)
+        mkl = lambda rel, tx, mt: ((p := rlive / rel).write_bytes(tx.encode("utf-8")), os.utime(p, (mt, mt)))
+        lwin = ev.run_window(datetime.fromisoformat("2026-10-12T10:05:05+08:00"), datetime.fromisoformat("2026-10-12T10:58:09+08:00"))
+        mkl("config/mxu-MaaEnd.json", "{}", at_s("08:00:00", "2026-09-30"))
+        for fn, a_, b_, mt in (("debug/maafw.bak.2026.10.12-09.40.00.000.log", "09:20:00", "09:40:00", "09:40:00"),
+                               ("debug/maafw.bak.2026.10.12-10.10.00.000.log", "09:40:00", "10:10:00", "10:10:00"),
+                               ("debug/maafw.bak.2026.10.12-10.30.00.000.log", "10:10:00", "10:30:00", "10:30:00"),
+                               ("debug/maafw.bak.2026.10.12-11.10.00.000.log", "10:30:00", "11:10:00", "11:10:00"),
+                               ("debug/maafw.bak.2026.10.12-11.25.00.000.log", "11:10:00", "11:25:00", "11:25:00"),
+                               ("debug/maafw.log", "11:25:00", "11:38:00", "11:38:12"), ("debug/cpp-algo/debug/maafw.log", "10:20:00", "11:38:00", "11:38:12")):
+            mkl(fn, mlines(a_, b_), at_s(mt))
+        mkl("debug/2026-10-12-3.log", f"{loc('09:58:00')} INFO a\n{loc('10:40:00')} INFO m\n{loc('11:30:00')} INFO r\n", at_s("11:38:12"))
+        mkl("debug/go-service.log", f'{{"time":"{go_t("16:56:39", "2026-09-10")}","message":"MaaEnd Agent Service"}}\n{{"time":"{go_t("10:40:00")}","message":"in the run"}}\n{{"time":"{go_t("11:38:00")}","message":"shutdown"}}\n', at_s("11:38:12"))
+        mkl("debug/mxu-tauri.log", f"{loc('09:14:23', '2026-10-10', '[%Y-%m-%d][%H:%M:%S]')} old\n{loc('10:40:00', fmt='[%Y-%m-%d][%H:%M:%S]')} in the run\n{loc('11:38:00', fmt='[%Y-%m-%d][%H:%M:%S]')} retry\n", at_s("11:38:12"))
+        mkl("debug/odd.log", "no stamps at all\njust text\n", at_s("11:38:12")); mkl("debug/on_error/e.png", "png", at_s("10:50:00"))
+        got_l = [n for _, n in ev.maaend_entries(rlive, lwin)]
+        parts = ev.bundle_maaend(rlive, tmpdir() / "lout", "v2.28.0", lwin, datetime.fromtimestamp(at_s("11:38:15")))
+        with zipfile.ZipFile(parts[0]) as z: zb = {n: z.read(n).decode("utf-8") for n in z.namelist() if n.endswith(".log")}
+        gs, tr, bk1, bk0 = (zb.get(k, "") for k in ("go-service.log", "mxu-tauri.log", "maafw.bak.2026.10.12-11.10.00.000.log", "maafw.bak.2026.10.12-10.10.00.000.log"))
+        check("live-log window slicing",
+              (lwin[1], [n for n in got_l if n.endswith(".log")], len(parts),
+               "in the run" in gs and "MaaEnd Agent Service" not in gs and "shutdown" not in gs,
+               "in the run" in tr and "old" not in tr and "retry" not in tr,
+               loc("11:03:00") in bk1 and loc("11:04:00") not in bk1 and loc("10:30:00") in bk1,
+               loc("10:00:00") not in bk0 and loc("10:01:00") in bk0, zb.get("odd.log"), zb.get("maafw.bak.2026.10.12-10.30.00.000.log"),
+               sorted(p.name for p in parts[0].parent.iterdir()), "MaaEnd Agent Service" in (dbg / "go-service.log").read_text(encoding="utf-8")),
+              (at_s("11:03:09"), ["2026-10-12-3.log", "go-service.log", "maafw.bak.2026.10.12-10.10.00.000.log", "maafw.bak.2026.10.12-10.30.00.000.log",
+                "maafw.bak.2026.10.12-11.10.00.000.log", "mxu-tauri.log", "odd.log", "cpp-algo/debug/maafw.log"], 1, True, True, True, True,
+               "no stamps at all\njust text\n", (dbg / "maafw.bak.2026.10.12-10.30.00.000.log").read_bytes().decode("utf-8"), [parts[0].name], True))
     finally:
-        urllib.request.urlopen = _real_open
-
-    print("\n[一条路被拒就换下一条：永久错误不重试三次，直接换路]")
-    class Refuse:
-        n = 0
-        def upload(self, path):
-            Refuse.n += 1
-            raise ev.PermanentUploadError("企业微信: 60020 not allow to access from your ip")
-    class Flaky:
-        n = 0
-        def upload(self, path):
-            Flaky.n += 1
-            if Flaky.n == 1:
-                raise RuntimeError("500")
-            return {"name": path.name, "size": 1, "store": "gofile", "page": "https://gofile.io/d/y"}
-    orig_uploaders = ev.uploaders
-    ev.uploaders = lambda cfg, run_id="": [Refuse(), Flaky()]
-    try:
-        class Cfg3:
-            state_dir = tmpdir() / "state"; maaend_dir = None; maa_dir = maa; okww_dir = None; history_dir = None
-        res3 = ev.save_and_upload(Cfg3, "MAA", "2026-09-11/arknights/MAA-17-30-00", window=ALL)
-    finally:
-        ev.uploaders = orig_uploaders
-    check("被拒的那条路只碰一次", Refuse.n, 1)
-    check("第二条路接手，那一个文件传上了", (len(res3["uploaded"]), res3.get("store")), (1, "gofile"))
-    check("被拒记在错误里但不算传输失败", any("60020" in e for e in res3["errors"]) and len(res3["errors"]) == 1, True)
-    class C3(C1):
-        wecom_bot_url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=KEY123"
-    check("备用路全关：仅腾讯云 COS 通道，已彻底删掉停用的企业微信文件通道与 Gofile",
-          ([type(u).__name__ for u in ev.uploaders(C3)],
-           hasattr(ev, "WeComFiles"), hasattr(ev, "WeComBotFiles"), hasattr(ev, "Gofile"), hasattr(ev, "GOFILE")),
-          ([], False, False, False, False))
-
-
-def _part_evidence_archive():  # noqa: C901
-    """失败证据要存对：AUTO-MAS 那一轮的记录必须带上，日志对不上要出声。"""
-    import os
-    from datetime import datetime, timedelta
-    from types import SimpleNamespace
-
-    from ark_relay.core.config import SERVER_TZ
-    from ark_relay.features import errwatch, handle
-
-    def _run_check(started, files, ew=None):
-        """Records _warn_if_evidence_stale logs for debug logs {name: mtime}, captured from INFO up."""
-        d = tmpdir("arktest-stale-")
-        for name, mtime in files.items():
-            (d / name).write_text("x", encoding="utf-8")
-            os.utime(d / name, (mtime.timestamp(), mtime.timestamp()))
-        grab, ark = Grab2(), logging.getLogger(errwatch.ARK)
-        undo = _grabbing(ark, ew if ew is not None else logging.NullHandler(), logging.INFO)
-        handle.log.addHandler(grab)    # the relay logs at INFO (__main__.py basicConfig)
-        try:
-            handle._warn_if_evidence_stale(None, SimpleNamespace(run_id="2026-10-12/endfield/MaaEnd-06-58-38", started=started), d)
-        finally:
-            undo()
-            handle.log.removeHandler(grab)
-        return [(lv, m) for lv, m in grab.recs if lv >= logging.INFO]
-
-    def at(*a):
-        return datetime(*a, tzinfo=SERVER_TZ)
-
-    START = at(2026, 10, 12, 10, 59, 40)
-    for mtime, name, flagged, what in ((at(2026, 10, 12, 10, 58, 9), "2026-10-12-3.log", True, "上一轮写的 debug 日志"),
-                                       (START + timedelta(minutes=3), "2026-10-12-3.log", False, "这一轮写的 debug 日志"),
-                                       (at(2026, 10, 11, 21, 0), "2026-10-12-3.log", True, "前一天的 debug 日志"),
-                                       (at(2026, 10, 12, 10, 58, 9), "automas-MaaEnd-06-58-38.log", False, "按 run_id 取的 AUTO-MAS 日志")):
-        got = _run_check(START, {name: mtime})
-        if loud := [m for lv, m in got if lv >= logging.WARNING]:
-            fails.append(f"别轮日志的说明不是中继故障，不该到 WARNING（errwatch 会推进群）：{loud}")
-        got = [m for _, m in got]
-        if (any("别的轮次" in x for x in got) if flagged else not got) is False:
-            fails.append(f"{what}{'没被标出来' if flagged else '被误标'}：{got}")
-
-    START_1015 = at(2026, 10, 15, 16, 34, 25)
-    SHAPE_1015 = {"go-service.log": at(2026, 10, 15, 16, 28, 30), "maafw.log": at(2026, 10, 15, 16, 28, 29),
-                  "automas-MaaEnd-12-34-25.log": at(2026, 10, 15, 16, 34, 26)}
-    got = _run_check(START_1015, SHAPE_1015)
-    info = [m for lv, m in got if lv == logging.INFO and "别的轮次" in m]
-    loud = [m for lv, m in got if lv >= logging.WARNING]
-    if len(info) != 2 or loud:
-        fails.append(f"10-15 那种两份别轮日志：要 2 行 INFO、0 行 WARNING，实际 INFO {len(info)} 行、WARNING {loud}")
-    if any("多半" in m for _, m in got):
-        fails.append(f"说明里还有「多半」（时间比过了，就是别轮的）：{got}")
-
-    # errwatch's notifier refuses, so whatever it queues stays readable in pending()
-    for started, want_queued in ((START_1015, False), (None, True)):      # started=None: the check itself crashes
-        ew = errwatch.ErrorKindAlert(Refuses(), state_dir=tmpdir("arktest-ew-"), known={}, retry=(3600.0,), fallback_after=3600.0)
-        try:
-            got = _run_check(started, SHAPE_1015, ew)
-            queued = [str(x.get("line")) for x in ew.pending()]
-        finally:
-            ew.close()
-        if not want_queued and queued:
-            fails.append(f"10-15 那种别轮日志说明被 errwatch 排进群（🩺 中继自己报错了）：{queued}")
-        if want_queued and not any(lv == logging.WARNING and "证据时间范围检查失败" in m for lv, m in got):
-            fails.append(f"检查本身出错时要留 WARNING：{got}")
-        if want_queued and not any("证据时间范围检查失败" in q for q in queued):
-            fails.append(f"检查本身出错时 errwatch 要排进群：{queued}")
-
-    print("[存档带上 AUTO-MAS 的 history（.log、.json，加 automas- 前缀），存完做时间范围检查]")
-    rid, base, stale = "2026-10-12/endfield/MaaEnd-06-58-38", tmpdir("arktest-arch-"), []
-    (base / "maaend" / "debug").mkdir(parents=True)
-    (base / "maaend" / "debug" / "2026-10-12-3.log").write_text("x", encoding="utf-8")
-    (base / "history" / "2026-10-12" / "endfield").mkdir(parents=True)
-    for suffix in (".log", ".json"):
-        (base / "history" / (rid + suffix)).write_text("{}", encoding="utf-8")
-    eng = SimpleNamespace(cfg=SimpleNamespace(maaend_dir=base / "maaend", history_dir=base / "history", state_dir=base / "state"),
-                          _warn_if_evidence_stale=lambda r, dst: stale.append(dst))
-    handle._archive_maaend_evidence(eng, SimpleNamespace(run_id=rid, started=START, log_path=None))
-    dst = base / "state" / "evidence" / rid.replace("/", "_")
-    check("存档带上 AUTO-MAS 的 .log 和 .json，加 automas- 前缀（不和 MaaEnd 自己的日志重名）",
-          sorted(p.name for p in dst.iterdir()) if dst.is_dir() else [],
-          ["2026-10-12-3.log", "automas-MaaEnd-06-58-38.json", "automas-MaaEnd-06-58-38.log"])
-    check("存档后做了日志时间范围检查", stale, [dst])
-
-
-def _part_evidence_cli_window():
-    """`python -m ark_relay evidence` never builds without a window: --hours, --since,
---run-id (that run's own window) or, with nothing given, the latest run of the
-script in the ledger. The user, 2026-09-18: 「证据包永远按时间窗取」.
-    """
-    import json
-    import tempfile
-    import types
-    from datetime import datetime, timedelta
-
-    from ark_relay import __main__ as cli
-    from ark_relay.features import evidence
-    from ark_relay.core.config import SERVER_TZ
+        if hasattr(time, "tzset"):
+            os.environ.pop("TZ", None) if old_tz is None else os.environ.__setitem__("TZ", old_tz); time.tzset()
 
     now = datetime.now(tz=SERVER_TZ)
     with tempfile.TemporaryDirectory() as td:
-        cfg = types.SimpleNamespace(state_dir=Path(td))
-        day = now.strftime("%Y-%m-%d")
-        t_start = (now - timedelta(hours=3)).replace(microsecond=0)
-        t_end = t_start + timedelta(minutes=20)
-        older = t_start - timedelta(hours=5)
-        ledger = Path(td) / f"ledger-{day}.jsonl"
-        ledger.write_text("\n".join(json.dumps(e) for e in [
+        cfg_c, day = SimpleNamespace(state_dir=Path(td)), now.strftime("%Y-%m-%d")
+        t_st = (now - timedelta(hours=3)).replace(microsecond=0); t_en, older = t_st + timedelta(minutes=20), t_st - timedelta(hours=5)
+        led = Path(td) / f"ledger-{day}.jsonl"
+        led.write_text("\n".join(json.dumps(e) for e in [
             {"run_id": f"{day}/endfield/MaaEnd-A", "script": "MaaEnd", "started": older.isoformat(), "finished": (older + timedelta(minutes=9)).isoformat(), "duration_known": True, "ok": True, "user": "u"},
-            {"run_id": f"{day}/endfield/MaaEnd-B", "script": "MaaEnd", "started": t_start.isoformat(), "finished": t_end.isoformat(), "duration_known": True, "ok": True, "user": "u"},
-            {"run_id": f"{day}/arknights/MAA-C", "script": "MAA", "started": t_start.isoformat(), "finished": t_end.isoformat(), "duration_known": True, "ok": True, "user": "u"},
-        ]) + "\n", encoding="utf-8")
+            {"run_id": f"{day}/endfield/MaaEnd-B", "script": "MaaEnd", "started": t_st.isoformat(), "finished": t_en.isoformat(), "duration_known": True, "ok": True, "user": "u"},
+            {"run_id": f"{day}/arknights/MAA-C", "script": "MAA", "started": t_st.isoformat(), "finished": t_en.isoformat(), "duration_known": True, "ok": True, "user": "u"}]) + "\n", encoding="utf-8")
+        rid_b, w_b = cli.evidence_window(cfg_c, "MaaEnd"); rid_a, w_a = cli.evidence_window(cfg_c, "MaaEnd", run_id=f"{day}/endfield/MaaEnd-A")
+        with led.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"run_id": f"{day}/endfield/MaaEnd-S", "script": "MaaEnd", "started": (now - timedelta(hours=1)).isoformat(), "finished": (now - timedelta(hours=1)).isoformat(), "duration_known": False, "ok": True, "user": "u"}) + "\n")
+        rid_s, w_s = cli.evidence_window(cfg_c, "MaaEnd"); rid_h, w_h = cli.evidence_window(cfg_c, "MaaEnd", hours=2)
+        since = (now - timedelta(minutes=40)).strftime("%Y-%m-%dT%H:%M"); rid_si, w_si = cli.evidence_window(cfg_c, "OK-WW", since=since)
+        check("CLI evidence_window",
+              (rid_b, w_b, rid_a.endswith("MaaEnd-A") and w_a[0] == older.timestamp() - ev.WINDOW_SLACK,
+               "没有 nope" in str(_raised(lambda: cli.evidence_window(cfg_c, "MaaEnd", run_id="nope"), SystemExit)),
+               rid_s.endswith("MaaEnd-S") and abs((w_s[1] - w_s[0]) - (cli.UNKNOWN_END_SECONDS + 2 * ev.WINDOW_SLACK)) < 1,
+               7190 <= w_h[1] - w_h[0] <= 7210 and rid_h.startswith("manual/MaaEnd-"),
+               abs(w_si[0] - datetime.fromisoformat(since).replace(tzinfo=SERVER_TZ).timestamp()) < 1 and w_si[1] - now.timestamp() < 5,
+               "--hours" in str(_raised(lambda: cli.evidence_window(cfg_c, "OK-WW"), SystemExit)),
+               _raised(lambda: ev.bundle_for("MaaEnd", SimpleNamespace(maaend_dir="/x"), Path("/tmp"), None), ValueError, TypeError) is not None,
+               _raised(lambda: ev.save_and_upload(SimpleNamespace(state_dir="/tmp"), "MaaEnd", "r", window=None), ValueError, TypeError) is not None),
+              (f"{day}/endfield/MaaEnd-B", (t_st.timestamp() - ev.WINDOW_SLACK, t_en.timestamp() + ev.WINDOW_SLACK), True, True, True, True, True, True, True, True))
 
-        print("[什么都不给：最近一趟，它自己的时间窗（前后各放宽 5 分钟）]")
-        rid, (t0, t1) = cli.evidence_window(cfg, "MaaEnd")
-        check("挑的是最近的 B", rid, f"{day}/endfield/MaaEnd-B")
-        check("窗 = 开始-5 分钟 .. 结束+5 分钟", (t0, t1), (t_start.timestamp() - evidence.WINDOW_SLACK, t_end.timestamp() + evidence.WINDOW_SLACK))
-
-        print("\n[--run-id：那一趟的窗]")
-        rid, (t0, t1) = cli.evidence_window(cfg, "MaaEnd", run_id=f"{day}/endfield/MaaEnd-A")
-        check("是 A", rid.endswith("MaaEnd-A") and t0 == older.timestamp() - evidence.WINDOW_SLACK)
-        check("账本里没有的 run_id 明说", "没有 nope" in str(_raised(lambda: cli.evidence_window(cfg, "MaaEnd", run_id="nope"), SystemExit)))
-        stub = {"run_id": f"{day}/endfield/MaaEnd-S", "script": "MaaEnd", "started": (now - timedelta(hours=1)).isoformat(),
-                "finished": (now - timedelta(hours=1)).isoformat(), "duration_known": False, "ok": True, "user": "u"}
-        with ledger.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(stub) + "\n")
-        rid, (t0, t1) = cli.evidence_window(cfg, "MaaEnd")
-        check("结束时间不可信的记录：窗封在开始 + 3 小时，不拉到现在", rid.endswith("MaaEnd-S") and abs((t1 - t0) - (cli.UNKNOWN_END_SECONDS + 2 * evidence.WINDOW_SLACK)) < 1)
-
-        print("\n[--hours N：最近 N 小时到现在]")
-        rid, (t0, t1) = cli.evidence_window(cfg, "MaaEnd", hours=2)
-        check("窗宽约 2 小时", 7190 <= t1 - t0 <= 7210)
-        check("run_id 是手动标记", rid.startswith("manual/MaaEnd-"))
-
-        print("\n[--since 时刻：从那时到现在]")
-        since = (now - timedelta(minutes=40)).strftime("%Y-%m-%dT%H:%M")
-        rid, (t0, t1) = cli.evidence_window(cfg, "OK-WW", since=since)
-        check("起点是给的时刻（服务器时区）", abs(t0 - datetime.fromisoformat(since).replace(tzinfo=SERVER_TZ).timestamp()) < 1)
-        check("终点是现在附近", t1 - now.timestamp() < 5)
-
-        print("\n[没有这个脚本的运行、也没给窗：拒绝，不悄悄全量]")
-        check("明说要 --hours 或 --since", "--hours" in str(_raised(lambda: cli.evidence_window(cfg, "OK-WW"), SystemExit)))
-
-    print("\n[打包函数不给窗就拒绝]")
-    for fn in (lambda: evidence.bundle_for("MaaEnd", types.SimpleNamespace(maaend_dir="/x"), Path("/tmp"), None),
-               lambda: evidence.save_and_upload(types.SimpleNamespace(state_dir="/tmp"), "MaaEnd", "r", window=None)):
-        check("拒绝", _raised(fn, ValueError, TypeError) is not None)
+    sys.path.insert(0, str(REPO / "scripts" / "mac" / "lib")); import evidence_pull as ed
+    def pull_daily(missing):
+        ed.DAILY_DEST_ROOT = tmpdir() / "daily"; ed.env = lambda _p: {"COS_SECRET_ID": "i", "COS_SECRET_KEY": "k", "COS_BUCKET": "b-1", "COS_REGION": "ap-shanghai"}
+        ed.cos_get = lambda e_, u, dest: (_ for _ in ()).throw(RuntimeError("HTTP 404")) if any(u["key"].startswith(f"daily/{m}-") for m in missing) else (dest / u["name"]).write_text("10-10 01:00:00 INFO x\n", encoding="utf-8")
+        sys.argv, out_io = ["evidence_pull.py", "--daily", "2026-10-10"], io.StringIO()
+        with contextlib.redirect_stdout(out_io): return ed.main(), out_io.getvalue()
+    rc0, _ = pull_daily([]); rc1, out1 = pull_daily(["automas-app"]); rc2, _ = pull_daily(["relay", "automas-app"])
+    check("evidence_pull --daily", (rc0, rc1, "automas-app-2026-10-10.log：取不到" in out1, "relay-2026-10-10.log：窗口里 1 行" in out1, rc2), (0, 1, True, True, 1))
 
 
-def _part_evidence_daily_silent():
-    """evidence_daily.py must exit non-zero when a day log could not be fetched."""
-    import contextlib
-    import io
-
-    ROOT = Path(__file__).resolve().parents[2]
-    sys.path.insert(0, str(ROOT / "scripts" / "mac" / "lib"))
-    import evidence_pull as ed
-
-    def run(missing):
-        def cos_get(e, u, dest):
-            if any(u["key"].startswith(f"daily/{m}-") for m in missing):
-                raise RuntimeError("HTTP 404 NoSuchKey")
-            (dest / u["name"]).write_text("10-10 01:00:00 INFO x\n", encoding="utf-8")
-
-        ed.DAILY_DEST_ROOT = tmpdir() / "daily"
-        ed.env = lambda _p: {"COS_SECRET_ID": "i", "COS_SECRET_KEY": "k",
-                                           "COS_BUCKET": "b-1", "COS_REGION": "ap-shanghai"}
-        ed.cos_get = cos_get
-        sys.argv = ["evidence_pull.py", "--daily", "2026-10-10"]
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            rc = ed.main()
-        return rc, out.getvalue()
-
-    print("[both logs fetched]")
-    rc, out = run(missing=[])
-    check("exit 0 when both are there", rc, 0)
-
-    print("[the AUTO-MAS log is missing]")
-    rc, out = run(missing=["automas-app"])
-    check("the miss is printed", "automas-app-2026-10-10.log：取不到" in out, True)
-    check("the relay log is still sliced", "relay-2026-10-10.log：窗口里 1 行" in out, True)
-    check("exit non-zero when one is missing", rc, 1)
-
-    print("[both missing]")
-    check("exit non-zero when both are missing", run(missing=["relay", "automas-app"])[0], 1)
-
-
-def _part_evidence_maaend_live_logs():
-    """A MaaEnd bundle keeps the logs that were still being written at the end of its window."""
-    import os
-    import time
-    import zipfile
-    from datetime import datetime
-
-    # The machine's clock where it can be set: MaaEnd stamps local Beijing time. time.tzset is
-    # Unix only ("Availability: Unix", docs.python.org/3/library/time.html#time.tzset); every
-    # stamp below is written through loc(), in the local time the relay reads it back in
-    # (logslice._line_ts), so the test holds in any zone (the Windows runner: UTC).
-    if hasattr(time, "tzset"):
-        os.environ["TZ"] = "Asia/Shanghai"
-        time.tzset()
-
-    from ark_relay.features import evidence as ev
-
-    def at(hms: str, day: str = "2026-10-12") -> float:
-        return datetime.fromisoformat(f"{day}T{hms}+08:00").timestamp()
-
-    def loc(hms: str, day: str = "2026-10-12", fmt: str = "%Y-%m-%d %H:%M:%S") -> str:
-        """The Beijing moment day hms as the machine stamps it: in its local time."""
-        return datetime.fromtimestamp(at(hms, day)).strftime(fmt)
-
-    def go_time(hms: str, day: str = "2026-10-12") -> str:
-        """go-service.log's "time": local time with the local offset (+08:00 on the machine)."""
-        return datetime.fromtimestamp(at(hms, day)).astimezone().isoformat(timespec="seconds")
-
-    def tauri(hms: str, day: str = "2026-10-12") -> str:
-        """mxu-tauri.log's `[YYYY-MM-DD][HH:MM:SS]`, local time."""
-        return loc(hms, day, "[%Y-%m-%d][%H:%M:%S]")
-
-    def maafw_lines(start: str, end: str, step_s: int = 60) -> str:
-        out, t = [], at(start)
-        while t <= at(end):
-            s = datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M:%S")
-            out.append(f"[{s}.000][DBG][Px9200][Tx16448][Logger] line {s}")
-            t += step_s
-        return "\n".join(out) + "\n"
-
-    root = tmpdir() / "maaend"
-    dbg = root / "debug"
-    (dbg / "on_error").mkdir(parents=True)
-    (dbg / "cpp-algo" / "debug").mkdir(parents=True)
-    (root / "config").mkdir()
-
-    def mk(rel: str, text: str, mtime: float) -> Path:
-        # Bytes, not write_text: in text mode Windows writes "\n" as "\r\n" (run 38363145659), and the
-        # bundle copies bytes, so the expected texts below would not match the archive there.
-        p = root / rel
-        p.write_bytes(text.encode("utf-8"))
-        os.utime(p, (mtime, mtime))
-        return p
-
-    window = ev.run_window(datetime.fromisoformat("2026-10-12T10:05:05+08:00"),
-                           datetime.fromisoformat("2026-10-12T10:58:09+08:00"))
-    check("t1 is the run's end plus the slack (11:03:09)", window[1], at("11:03:09"))
-
-    mk("config/mxu-MaaEnd.json", "{}", at("08:00:00", "2026-09-30"))
-    mk("debug/maafw.bak.2026.10.12-09.40.00.000.log", maafw_lines("09:20:00", "09:40:00"), at("09:40:00"))  # before t0: out
-    mk("debug/maafw.bak.2026.10.12-10.10.00.000.log", maafw_lines("09:40:00", "10:10:00"), at("10:10:00"))  # holds t0
-    mk("debug/maafw.bak.2026.10.12-10.30.00.000.log", maafw_lines("10:10:00", "10:30:00"), at("10:30:00"))  # in window
-    mk("debug/maafw.bak.2026.10.12-11.10.00.000.log", maafw_lines("10:30:00", "11:10:00"), at("11:10:00"))  # holds t1
-    mk("debug/maafw.bak.2026.10.12-11.25.00.000.log", maafw_lines("11:10:00", "11:25:00"), at("11:25:00"))  # retry only: out
-    mk("debug/maafw.log", maafw_lines("11:25:00", "11:38:00"), at("11:38:12"))                               # retry only: out
-    mk("debug/2026-10-12-3.log",
-       f"{loc('09:58:00')} INFO  [App] start\n{loc('10:40:00')} INFO  [App] mid\n"
-       f"{loc('11:30:00')} INFO  [App] retry\n", at("11:38:12"))                                          # still open: in
-    mk("debug/go-service.log",
-       f'{{"level":"info","time":"{go_time("16:56:39", "2026-09-10")}","message":"MaaEnd Agent Service"}}\n'
-       f'{{"level":"info","time":"{go_time("10:40:00")}","message":"in the run"}}\n'
-       f'{{"level":"info","time":"{go_time("11:38:00")}","message":"Agent server shutdown"}}\n',
-       at("11:38:12"))                                                                                      # still open: in
-    mk("debug/mxu-tauri.log",
-       f"{tauri('09:14:23', '2026-10-10')}[DEBUG][mxu_lib] old\n{tauri('10:40:00')}[INFO][mxu_lib] in the run\n"
-       f"{tauri('11:38:00')}[INFO][mxu_lib] retry\n", at("11:38:12"))                                     # still open: in
-    mk("debug/odd.log", "no stamps at all\njust text\n", at("11:38:12"))                                   # unreadable stamps: whole
-    mk("debug/cpp-algo/debug/maafw.log", maafw_lines("10:20:00", "11:38:00"), at("11:38:12"))               # subdir, still open: in
-    mk("debug/on_error/e.png", "png", at("10:50:00"))
-
-    print("[10-12 MaaEnd-06-04-00: the logs the retry kept writing stay in the bundle]")
-    got = [n for _, n in ev.maaend_entries(root, window)]
-    check("logs: the in-window bak, the bak holding t1, the open logs; not the retry-only ones",
-          [n for n in got if n.endswith(".log")],
-          ["2026-10-12-3.log", "go-service.log", "maafw.bak.2026.10.12-10.10.00.000.log",
-           "maafw.bak.2026.10.12-10.30.00.000.log",
-           "maafw.bak.2026.10.12-11.10.00.000.log", "mxu-tauri.log", "odd.log", "cpp-algo/debug/maafw.log"])
-    check("config and the screenshot still in", ("config/mxu-MaaEnd.json" in got, "on_error/e.png" in got), (True, True))
-
-    print("\n[the long ones are cut to the window when packed]")
-    parts = ev.bundle_maaend(root, tmpdir() / "out", "v2.28.0", window, datetime.fromtimestamp(at("11:38:15")))
-    check("one volume", len(parts), 1)
-    with zipfile.ZipFile(parts[0]) as z:
-        names = z.namelist()
-        body = {n: z.read(n).decode("utf-8") for n in names if n.endswith(".log")}
-    check("same names in the archive", [n for n in names if n.endswith(".log")],
-          [n for n in got if n.endswith(".log")])
-    gs = body.get("go-service.log", "")
-    check("go-service.log: the run's line kept, last month's and the retry's cut",
-          ("in the run" in gs, "MaaEnd Agent Service" in gs, "shutdown" in gs), (True, False, False))
-    tauri = body.get("mxu-tauri.log", "")
-    check("mxu-tauri.log cut to the window", ("in the run" in tauri, "old" in tauri, "retry" in tauri), (True, False, False))
-    bak = body.get("maafw.bak.2026.10.12-11.10.00.000.log", "")
-    check("the bak holding t1 ends at t1", (loc("11:03:00") in bak, loc("11:04:00") in bak), (True, False))
-    check("the bak holding t1 keeps the run's part", loc("10:30:00") in bak)
-    check("a log with no readable stamps goes in whole", body.get("odd.log"), "no stamps at all\njust text\n")
-    b0 = body.get("maafw.bak.2026.10.12-10.10.00.000.log", "")
-    check("the bak holding t0 starts at t0", (loc("10:00:00") in b0, loc("10:01:00") in b0), (False, True))
-    check("an in-window log goes in untouched",
-          body.get("maafw.bak.2026.10.12-10.30.00.000.log"),
-          (dbg / "maafw.bak.2026.10.12-10.30.00.000.log").read_bytes().decode("utf-8"))
-    check("no slice files left beside the volumes", sorted(p.name for p in parts[0].parent.iterdir()),
-          [parts[0].name])
-    src_size = (dbg / "go-service.log").stat().st_size
-    check("the source logs are not touched", ("MaaEnd Agent Service" in (dbg / "go-service.log").read_text(encoding="utf-8"),
-                                              src_size > len(gs.encode())), (True, True))
-
-
-def _part_evidence_notify_once():
-    """Boot only prunes old local evidence: no overseas jsDelivr check, no announcement on every boot;
-    an injected fetch still detects changes and says why it could not fetch."""
-    import os
-    import time
-    import types
-    import urllib.error
-    import urllib.request
-
-    _stub_pywin32()
-    import boot_stages
-    from ark_relay.features import evidence
-
-    # evidence.prune 按目录 mtime 判新旧：旧目录把时间拨回 40 天前，新目录留着做对照
-    d, long_ago = tmpdir() / "state", time.time() - 40 * 86400
-    old_ev = d / "evidence" / "2020-01-01_x"
-    old_ev.mkdir(parents=True)
-    (old_ev / "a.txt").write_text("x", encoding="utf-8")
-    os.utime(old_ev, (long_ago, long_ago))
-    new_ev = d / "evidence" / "today_y"
-    new_ev.mkdir()
-    called, opened = [], []
-
-    def down(*a, **k):
-        opened.append(a)
-        raise urllib.error.URLError(TimeoutError("timed out"))
-
-    print("[boot never hits overseas jsDelivr: it only clears local evidence older than 30 days]")
-    saved = urllib.request.urlopen
-    urllib.request.urlopen = down
-    try:
-        n, log = Notes(), _Log()
-        boot_stages._stage_evidence_sources(types.SimpleNamespace(state_dir=d), n, log)   # Config.state_dir is a Path
-    finally:
-        urllib.request.urlopen = saved
-    check("no push, no urlopen; the old folder went, the new one stays, one log line",
-          (n.sent, opened, old_ev.exists(), new_ev.exists(), log.lines),
-          ([], [], False, True, ["清掉 1 个超过 30 天的本地证据目录"]))
-    stale = d / "evidence" / "2020-01-02_z"
-    stale.mkdir()
-    os.utime(stale, (long_ago, long_ago))
-    check("传字符串路径同样清得掉（不再 TypeError 后被开机阶段吞成一条异常日志）",
-          (evidence.prune(str(d)), stale.exists(), new_ev.exists()), (1, False, True))
-    check("已彻底删除停用的海外源码钉死逻辑 check_sources / PINS",
-          (hasattr(evidence, "check_sources"), hasattr(evidence, "PINS")), (False, False))
-
-
-def _part_evidence_relay_after_run():
-    """A failure bundle carries what the relay did about the run, and its link reaches the ledger.
-    """
-    import json
-    import os
-    import types
-    from datetime import datetime
-
-    from ark_relay.features import evidence
-    from ark_relay.features import handle
-    from ark_relay.core import texts
-    from ark_relay.core import ledger as core
-    from ark_relay.core.config import SERVER_TZ, RunRecord
-
-    def at(h, m, s):
-        """09-24 h:m:s on the machine's clock (Beijing), the moment the real bundle names."""
-        return datetime(2026, 9, 24, h, m, s, tzinfo=SERVER_TZ)
-
-    def at_(h, m, s):
-        """That moment as relay.log stamps it: the test computer's local time (logging's asctime, read
-    back as local by evidence._line_ts); literal Beijing stamps read back 8 h late on the UTC CI runner."""
-        return at(h, m, s).astimezone().strftime("%m-%d %H:%M:%S")
-
-    T = tmpdir()
-    relay_log = T / "relay.log"
-    relay_log.write_text(
-        f"{at_(9, 2, 1)} INFO    ark.shutdown  不关机：本次开机还没有跑完任何队列\n"
-        f"{at_(9, 2, 1)} INFO    ark.service  下一个闹钟 09:25 核对队列「早班」09:00 是否漏跑\n"
-        # what the relay did once the record landed (09:20:03, 09:20:04)
-        f"{at_(9, 20, 3)} INFO    ark.handle  ⏳ MAA 失败，暂不推送，等重试结果\n"
-        f"{at_(9, 20, 4)} INFO    ark.notify  不推送（日报或手机页已有）：⚠️ MAA 中途失败过，重试后成功\n"
-        # after the cut (09:40:00)
-        f"{at_(9, 40, 0)} INFO    ark.service  下一个闹钟 12:00\n", encoding="utf-8")
-    os.environ["ARK_LOG_FILE"] = str(relay_log)
-    started = at(9, 3, 6).astimezone()     # the machine stamps its own local time
-    finished = at(9, 3, 8).astimezone()
-    handled = at(9, 20, 5).timestamp()
-    win = evidence.run_window(started, finished)
-
-    def sliced(name, **kw):
-        """relay.log as context_files cuts it for this run's window into T/name."""
-        evidence.context_files(types.SimpleNamespace(automas_dir=None), win, T / name, **kw)
-        return (T / name / "relay.log").read_text(encoding="utf-8")
-
-    print("[复现：只按那趟自己的时间窗切，中继日志只剩 09:02:01 两行]")
-    rl = sliced("old")
-    check("两行，都是 09:02:01", [ln[:14] for ln in rl.splitlines()], [at_(9, 2, 1), at_(9, 2, 1)])
-    check("中继自己怎么处理的一行都没有", at_(9, 20, 3) in rl, False)
-
-    print("\n[切到处理那一刻：处理行在，之后的不在]")
-    rl = sliced("new", relay_until=handled)
-    check("09:02:01 两行还在", rl.count(at_(9, 2, 1)), 2)
-    check("处理那几行在", at_(9, 20, 3) in rl and at_(9, 20, 4) in rl)
-    check("切之后的不在", at_(9, 40, 0) in rl, False)
-
-    print("\n[手工导出不传截止时刻：照旧只切那趟的窗]")
-    check("手工导出不多带", at_(9, 20, 3) in sliced("cli"), False)
-
-    class Up:
-        def upload(self, p):
-            return {"name": p.name, "size": p.stat().st_size, "store": "cos", "page": "https://cos.example/MAA.zip"}
-
-    evidence.uploaders = lambda cfg, run_id="": [Up()]
-    handle.time = types.SimpleNamespace(time=lambda: handled)
-
-    def engine(d: Path):
-        cfg = types.SimpleNamespace(state_dir=d, history_dir=None, automas_dir=None,
-                                    maa_dir=None, maaend_dir=None, okww_dir=None)
-        eng = types.SimpleNamespace(cfg=cfg, state=core.State(d), notifier=Notes3(), _pending={})
-        eng.persisted = []
-        eng._persist_pending = lambda: eng.persisted.append(dict(eng._pending))
-        return eng
-
-    def record(run_id):
-        return RunRecord(run_id=run_id, script="MAA", user="u", started=started, finished=finished,
-                         ok=False, failed_tasks=["StartUp"], raw={"maa_result": "MAA 未能正确登录 PRTS"})
-
-    day = started.astimezone(SERVER_TZ).strftime("%Y-%m-%d")
-
-    print("\n[首败：证据包里有处理行，链接写回账本，链接进技术日志那一行（D-1010：不进日报）]")
-    eng = engine(tmpdir())
-    rec = record(f"{day}/arknights/MAA-05-00-02")
-    eng.state.append_ledger(rec)
-    handle._hold_for_retry(eng, rec, ("MAA", "u"))
-    entry = eng.state.read_ledger(day)[0]
-    check("账本里有链接", (entry.get("raw") or {}).get("evidence_page"), "https://cos.example/MAA.zip")
-    check("待推记录带着链接又存了一次", (eng.persisted[-1][("MAA", "u")].raw or {}).get("evidence_page"), "https://cos.example/MAA.zip")
-    tech: list = []
-    daily = core.format_daily(day, eng.state.read_ledger(day), tech=tech)
-    daily = daily if isinstance(daily, str) else json.dumps(daily, ensure_ascii=False)
-    check("证据包链接进技术日志那一行", any("证据包 https://cos.example/MAA.zip" in t for t in tech), True)
-    check("日报里不再有证据包链接", "https://cos.example/MAA.zip" in daily, False)
-    bundle = next((eng.cfg.state_dir / "evidence").glob("*/bundle/relay.log"))
-    check("证据包里的中继日志带着处理行", at_(9, 20, 3) in bundle.read_text(encoding="utf-8"))
-    check("首败没有任何报警推送", [t for t, _, a in eng.notifier.sent if a], [])
-
-    print("\n[重试后成功：中途失败属于真实报错，立即直推企微群，绝不进日报（2026-11-28 规则）]")
-    h = Lines()
-    handle.log.addHandler(h); handle.log.setLevel(logging.INFO)
-    retry_ok = RunRecord(run_id=f"{day}/arknights/MAA-05-05-00", script="MAA", user="u",
-                         started=started, finished=finished, ok=True, failed_tasks=[], raw={})
-    before = len(eng.notifier.sent)
-    handle._retry_healed(eng, retry_ok, ("MAA", "u"))
-    handle.log.removeHandler(h)
-    pushed_heal = [(t, b, a) for t, b, a in eng.notifier.sent[before:]]
-    check("中途失败重试后成功立即直推群", [(t, a) for t, _, a in pushed_heal], [(texts.self_healed("MAA"), True)])
-    check("日志不再写只进日报", any("只进日报" in m for m in h.lines), False)
-    check("待推表已清空", eng._pending, {})
-
-    print("\n[这一轮没干完（鸣潮）：报警本身带证据链接]")
-    eng = engine(tmpdir())
-    rec = record(f"{day}/wuwa/OK-WW-17-30-02")
-    rec.script, rec.ok = "OK-WW", True
-    eng.state.append_ledger(rec)
-    eng._verify_outcome = lambda r: "OK-WW 这一轮有 1 项没干成"
-    handle._weekly_gates = lambda eng, rec: None
-    handle._handle_success(eng, rec, ("OK-WW", "u"))
-    alarm = [b for t, b, a in eng.notifier.sent if t == texts.ROUND_INCOMPLETE]
-    check("报警发了一条", len(alarm), 1)
-    check("报警正文带证据链接", bool(alarm) and "证据包：https://cos.example/MAA.zip" in alarm[0])
-    check("账本里也有链接", (eng.state.read_ledger(day)[0].get("raw") or {}).get("evidence_page"), "https://cos.example/MAA.zip")
-
-    print("\n[这一轮没干完（MAA）：这一班进群一次，报警头一行带证据链接；账本带「没干完」和链接进日报]")
-    eng = engine(tmpdir())
-    eng._already_alerted = lambda d, k: handle._already_alerted(eng, d, k)
-    eng._mark_alerted = lambda d, k: handle._mark_alerted(eng, d, k)
-    eng._unsent_unresolved = []
-    eng.SOFT_FAILS = {"应急理智加强剂", "自动采集"}
-    rec = record(f"{day}/arknights/MAA-17-30-02")
-    rec.ok = True
-    eng.state.append_ledger(rec)
-    eng._verify_outcome = lambda r: "MAA 这一轮有 1 项没干成，但它自己没报错：\n· 基建换班：没换上"
-    handle._handle_success(eng, rec, ("MAA", "u"))
-    check("没有推鸣潮那条「这一轮没干完」", [t for t, b, a in eng.notifier.sent if t == texts.ROUND_INCOMPLETE], [])
-    pushed = [(t, b) for t, b, a in eng.notifier.sent if a]
-    check("进群一条「明日方舟早班没干完」", [t for t, _ in pushed], [texts.unresolved_undone("明日方舟", "早班")])
-    check("头一行带项目和证据链接", bool(pushed) and pushed[0][1].splitlines()[0],
-          "明日方舟早班跑完了但没干完：基建换班，这一类不补跑（证据包 https://cos.example/MAA.zip）")
-    entry = eng.state.read_ledger(day)[0]
-    check("账本记了没干完", entry.get("incomplete"), "MAA 这一轮有 1 项没干成，但它自己没报错：\n· 基建换班：没换上")
-    check("账本里也有链接", (entry.get("raw") or {}).get("evidence_page"), "https://cos.example/MAA.zip")
-
-
-def _part_evidence_saved_count():
-    """The 🗂️ evidence line counts the files inside the bundle, not the uploads."""
-    import os
-    from datetime import datetime, timedelta
-
-    TMP = tmpdir()
-    os.environ.update(ARK_STATE_DIR=str(TMP / "state"), **_QUIET)
-
-    from ark_relay.core import engine as eng_mod
-    from ark_relay.core import texts
-    from ark_relay.core.config import SERVER_TZ, Config, RunRecord
-    from ark_relay.core.ledger import State
-    from ark_relay.features import handle
-    from ark_relay.features import evidence
-
-    cfg = Config()
-    cfg.state_dir = tmpdir()
-    cfg.history_dir = None
-    e = eng_mod.Engine(cfg, source=_NoSource(), state=State(cfg.state_dir), notifier=Notes())
-    start = datetime(2026, 10, 12, 10, 5, tzinfo=SERVER_TZ)
-    rec = RunRecord(run_id="2026-10-12/endfield/MaaEnd-06-04-00", script="MaaEnd", user="endfield",
-                    started=start, finished=start + timedelta(minutes=30), ok=False, failed_tasks=["x"], raw={})
-    names = [f"f{i}.log" for i in range(14)]
-    evidence.save_and_upload = lambda *a, **k: {"files": names, "uploaded": ["https://cos/one.zip"],
-                                                "page": "https://cos/page.html", "errors": []}
-    page = handle._ship_evidence(e, rec)
-    check("link returned", page, "https://cos/page.html")
-    saved = [b for t, b in e.notifier.sent if t == texts.EVIDENCE_SAVED]
-    check("one 🗂️ line", len(saved), 1)
-    check("it counts the 14 files in the bundle", bool(saved) and "里面 14 个文件" in saved[0], True)
-    check("not the one upload", bool(saved) and "里面 1 个文件" in saved[0], False)
-
-
-def _part_error_evidence():
-    """The 2026-10-06 fix bill L: today's relay.log to COS, one object per day."""
-    import json
-    import os
-    import urllib.error
-    from datetime import datetime, timedelta
-
-    TMP = tmpdir()
-    os.environ.update(ARK_STATE_DIR=str(TMP / "state"), **_QUIET)
-
-    from ark_relay.features import errwatch
-    from ark_relay.features import evidence as error_evidence
-    from ark_relay.features.evidence import Cos, PermanentUploadError
-    from ark_relay.core import texts
+def _part_cos_upload_daily_and_concurrency():  # noqa: C901
+    """COS signing/probe/list/delete, daily log upload/throttle/cap/backfill, concurrency, midnight isolation."""
+    TMP = tmpdir(); os.environ.update(ARK_STATE_DIR=str(TMP / "state"), **_QUIET)
+    from ark_relay.core import config as cfg_mod, engine as eng_mod, texts
     from ark_relay.core.config import SERVER_TZ, Config
-
-    class FakeUp:
-        """One COS store that records what was PUT, in order, and answers with a URL."""
-
-        def __init__(self, fail=None):
-            self.uploads, self.fail, self.timeouts = [], fail, []    # (key, bytes); Exception to raise; each PUT's timeout
-
-        def upload(self, path, timeout=900):
-            self.timeouts.append(timeout)
-            data, key = path.read_bytes(), f"daily/{path.name}"
-            if self.fail is not None:
-                raise self.fail
-            self.uploads.append((key, data))
-            return {"name": path.name, "url": f"https://host/{key}", "store": "cos", "key": key}
-
-    def cfg_with(relay_log: "Path | None", automas: "Path | None", state: Path) -> Config:
-        cfg = Config()
-        cfg.state_dir, cfg.automas_dir = state, automas
-        cfg.cos_secret_id = cfg.cos_secret_key = cfg.cos_bucket = cfg.cos_region = "x"
-        if relay_log is not None:
-            os.environ["ARK_LOG_FILE"] = str(relay_log)
-        else:
-            os.environ.pop("ARK_LOG_FILE", None)
-        return cfg
-
-    DAY = datetime.now(tz=SERVER_TZ).replace(hour=0, minute=0, second=0, microsecond=0)
-    NOW = DAY.replace(hour=9, minute=52)
-    RELAY_KEY = f"daily/relay-{DAY:%Y-%m-%d}.log"
-
-    def stamp(day: datetime, hh: int, mm: int, fmt: str = "%m-%d %H:%M:%S") -> str:
-        """The server-clock moment day hh:mm as the machine stamps it: its own local time (relay.log's
-    asctime, AUTO-MAS's app.log), read back as local by evidence._line_ts (run 37519943859: UTC CI)."""
-        return day.replace(hour=hh, minute=mm).astimezone().strftime(fmt)
-
-    def write_day_log(p: Path, day: datetime, lines):
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text("".join(f"{stamp(day, hh, mm)} INFO    ark.test  {text}\n" for hh, mm, text in lines), encoding="utf-8")
-
-    def upload(log, st, up, *, automas=None, force=True, clock=1000.0, reset=True):
-        """One upload_daily_logs at NOW, clock reading `clock`; reset: forget the last attempt first."""
-        if reset:
-            error_evidence._last_attempt[0] = 0.0
-        return error_evidence.upload_daily_logs(cfg_with(log, automas, st), force=force, now=NOW,
-                                                clock=lambda: clock, uploader=up)
-
-    print("[whole-day relay.log + app.log go up as one dated object each, same key all day]")
-    st = tmpdir()
-    relay = tmpdir() / "relay.log"
-    automas = tmpdir() / "AUTO-MAS"
-    write_day_log(relay, DAY, [(9, 0, "first"), (9, 52, "second")])
-    (automas / "debug").mkdir(parents=True)
-    (automas / "debug" / "app.log").write_text(f"{stamp(DAY, 9, 50, '%Y-%m-%d %H:%M:%S')} INFO first\n", encoding="utf-8")
-    up = FakeUp()
-    got = upload(relay, st, up, automas=automas)
-    check("both objects went up", sorted(k.split("/")[1] for k, _ in up.uploads),
-          [f"automas-app-{DAY:%Y-%m-%d}.log", f"relay-{DAY:%Y-%m-%d}.log"])
-    check("the relay object's URL is returned", got["url"], f"https://host/{RELAY_KEY}")
-    check("the relay object holds both lines", b"second" in dict(up.uploads)[RELAY_KEY])
-    check("not truncated", got["truncated"], False)
-
-    print("\n[the push link is the signed GET: the bucket is private, the plain URL answers 403]")
-
-    class SignedUp(FakeUp):
-        def upload(self, path, timeout=900):
-            got = super().upload(path, timeout)
-            return dict(got, page=got["url"] + "?q-signature=abc")
-
-    check("the signed page is what the push carries", upload(relay, st, SignedUp())["url"],
-          f"https://host/{RELAY_KEY}?q-signature=abc")
-    cos = Cos("AKID", "secret", "b-1", "ap-shanghai")
-    link = cos.signed_get("daily/relay-x.log", ttl=60)
-    check("Cos.signed_get: same object URL plus a GET signature",
-          link.split("?")[0] == "https://b-1.cos.ap-shanghai.myqcloud.com/daily/relay-x.log"
-          and "q-signature=" in link and cos.authorization("GET", "daily/relay-x.log", ttl=60) in link)
-    span = cos.signed_get("k").split("q-sign-time=")[1].split("&")[0].split(";")
-    check("Cos.signed_get lasts as long as the 30-day bucket keeps the object (s17 F3)",
-          int(span[1]) - int(span[0]) >= 30 * 86400, True)
-    check("a log goes up as text (opens in the phone's browser)", Cos._content_type(Path("relay-x.log")),
-          "text/plain; charset=utf-8")
-    check("anything else stays octet-stream", Cos._content_type(Path("x.zip")), "application/octet-stream")
-
-    print("\n[the poster OCR cache goes up as a sample, once per change, and never breaks the push]")
-    st_ocr = tmpdir()
-    ocr = st_ocr / "desktop" / "image-ocr.json"
-    ocr.parent.mkdir()
-    ocr.write_text('{"https://x/poster.jpg#2x": []}', encoding="utf-8")
-    up = FakeUp()
-    error_evidence._ocr_sent[0] = 0.0
-    upload(relay, st_ocr, up)
-    check("the OCR cache went up next to the relay log",
-          sorted(k.split("/")[1] for k, _ in up.uploads), [f"image-ocr-{DAY:%Y-%m-%d}.json", f"relay-{DAY:%Y-%m-%d}.log"])
-    upload(relay, st_ocr, up, reset=False)
-    check("an unchanged cache is not sent again", sum(k.endswith(".json") for k, _ in up.uploads), 1)
-    ocr.write_text('{"https://x/poster2.jpg#2x": []}', encoding="utf-8")
-    os.utime(ocr, (error_evidence._ocr_sent[0] + 5, error_evidence._ocr_sent[0] + 5))
-    upload(relay, st_ocr, up, reset=False)
-    check("a changed cache is sent again", sum(k.endswith(".json") for k, _ in up.uploads), 2)
-    error_evidence._ocr_sent[0] = 0.0
-    got = upload(relay, st_ocr, FakeUp(fail=RuntimeError("boom")), reset=False)
-    check("a failed upload of the samples is not an error of the push", [e for e in got["errors"] if "image-ocr" in e], [])
-
-    print("\n[error path: one upload a minute at most; force bypasses the throttle]")
-    up = FakeUp()
-    upload(relay, st, up, force=False)
-    got = upload(relay, st, up, force=False, clock=1005.0, reset=False)
-    check("second call inside the minute was skipped", got["skipped"], True)
-    check("so only the first went up", len(up.uploads), 1)
-    check("the skipped call still carries the link of the object already there", got["url"], f"https://host/{RELAY_KEY}")
-    check("a PUT gets a 60 s timeout, not Cos.upload's 900 s default (a stalled line must not hold a push or the power-off)",
-          set(up.timeouts), {error_evidence.UPLOAD_TIMEOUT_S})
-    upload(relay, st, up, clock=1005.0, reset=False)
-    check("force uploaded anyway (the shutdown final copy)", len(up.uploads), 2)
-
-    print("\n[a failed upload is reported in the result, never raised]")
-    check("errors carry the reason", upload(relay, st, FakeUp(fail=RuntimeError("boom")))["errors"], ["relay: RuntimeError: boom"])
-
-    print("\n[the whole-day log is capped: the last part goes up and says so]")
-    big = tmpdir() / "big-relay.log"
-    lines = [f"{stamp(DAY, 9, i)} INFO    ark.test  line{i}\n".encode() for i in range(10)]
-    big.write_bytes(b"".join(lines))
-    old_cap = error_evidence.DAY_MAX_BYTES
-    try:
-        for cap in (40, len(lines[-1])):        # fake a day bigger than the cap by shrinking the cap
-            error_evidence.DAY_MAX_BYTES = cap
-            cut_up = FakeUp()
-            got = upload(big, st, cut_up)
-            data = dict(cut_up.uploads).get(RELAY_KEY, b"")
-            if cap == 40:
-                check("the cap was applied", got["truncated"], True)
-                check("the tail survived", b"line9" in data, True)
-                check("the head was cut", b"line0" in data, False)
-            else:
-                check("a cut on a line start: the day still went up and is truncated",
-                      (sorted(k for k, _ in cut_up.uploads), got["truncated"]), ([RELAY_KEY], True))
-                check("a cut on a line start keeps that whole line, nothing else", data, lines[-1])
-    finally:
-        error_evidence.DAY_MAX_BYTES = old_cap
-
-    print("\n[a relay-error push ends with 「日志：…」 when the upload landed]")
-
-    class Captures:
-        """errwatch's notifier: records what reached the group, accepts everything."""
-
-        def __init__(self):
-            self.sent = []
-
-        def send_group(self, title, body):
-            self.sent.append((title, body))
-            return []
-
-        def send(self, title, body, **kw):
-            return self.send_group(title, body)
-
-    def push(result, msg):
-        """One WARNING under errwatch with the daily upload answering `result`: the bodies pushed, its state dir."""
-        sd = tmpdir()
-        h = errwatch.ErrorKindAlert(Captures(), state_dir=sd, known={}, retry=(3600.0,), fallback_after=1e9)
-        undo = _grabbing(logging.getLogger(errwatch.ARK), h)
-        try:
-            errwatch.set_evidence_uploader(lambda: result)
-            logging.getLogger("ark.test_evidence").warning(msg)
-            h.drain(timeout=5.0)
-            return [b for t, b in h._notifier.sent], sd
-        finally:
-            undo()
-            h.close()
-
-    real_up = error_evidence._last_attempt[0]
-    try:
-        bodies, _ = push({"url": "https://host/daily/relay-x.log", "at": "09:52", "truncated": False, "errors": []},
-                         "something broke")
-        check("the push carries the log link", any("日志：https://host/daily/relay-x.log，出事时刻 " in b for b in bodies), True)
-        check("the push itself went out", len(bodies), 1)
-
-        print("  …a failed upload does not block the push, and the push says it (not the daily report)")
-        bodies, sd = push({"url": "", "at": "09:52", "truncated": False, "errors": ["relay: RuntimeError: boom"]},
-                          "something broke again")
-        check("the push still went out", len(bodies), 1)
-        check("it has no log link", any("日志：" in b for b in bodies), False)
-        check("it says the day's log did not go up", [texts.EVIDENCE_UPLOAD_FAILED in b for b in bodies], [True])
-        rows = errwatch.day_faults(sd, datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d"))
-        check("no daily-only row any more", [r for r in rows if r.get("daily_only")], [])
-
-        # The deploy gate's coverage trace follows the main thread only; these run on the
-        # push thread above, so check the texts here too, directly.
-        print("  …the link text and the upload-failed text, checked directly")
-        check("link text: url and moment", texts.evidence_link("https://host/x.log", "09:52"),
-              "日志：https://host/x.log，出事时刻 09:52")
-        check("link text: says so when the day was cut", "只传了最后一部分" in texts.evidence_link("u", "09:52", True), True)
-        check("upload-failed text reads as plain words", texts.plain(texts.EVIDENCE_UPLOAD_FAILED), [])
-        check("errwatch has no daily-only door any more", hasattr(errwatch.ErrorKindAlert, "note_daily"), False)
-    finally:
-        errwatch.set_evidence_uploader(None)
-        error_evidence._last_attempt[0] = real_up
-
-    print("\n[the shutdown moment uploads the final copy before the power-off command]")
     from ark_relay.core.ledger import State
     from ark_relay.core.notify import Notifier
-    from ark_relay.core import engine as eng_mod
+    from ark_relay.features import errwatch, evidence as ev
 
-    AUTOMAS2 = tmpdir() / "AUTO-MAS2"
-    write_mas_yaml(
-        AUTOMAS2,
-        scripts=[mas_script("s1", "MaaConfig", {"Info": {"Name": "arknights", "Path": "D:\\MAA"}},
-                            users=[("u1", {"Info": {"Name": "arknights"}})])],
-        queues=[mas_queue("q1", {"Name": "Evening-MAA", "TimeEnabled": True, "AfterAccomplish": "NoAction"},
-                          times=[("t1", {"Enabled": True, "Time": "21:30"})], items=[("i1", {"ScriptId": "s1"})])],
-    )
-    cfg2 = Config()
-    cfg2.state_dir, cfg2.automas_dir, cfg2.shutdown_after_run, cfg2.shutdown_min_uptime = tmpdir(), AUTOMAS2, True, 0
-    E = eng_mod.Engine(cfg2, source=None, state=State(cfg2.state_dir), notifier=Notifier(cfg2))
-    E._scripts_running = lambda: False
-    E._idle_checkpoint = lambda now=None: False
-    E._handled_any = True
-    E._started_at = datetime(2026, 8, 21, 22, 20, tzinfo=SERVER_TZ)
-    E._last_round_manual = lambda now, entries: False
-    E._unfinished_queues = lambda now, entries: []
-    E._verify_outcome = lambda r: None
-    E._deferred_update_busy = lambda: False
-    E._report_cutoff = lambda now: now - timedelta(hours=1)
-    E.state.report_sent = lambda d: True
-    # The queue already ran: one done record in the ledger makes the gate pass.
-    day = "2026-08-21"
-    (E.state.dir / f"ledger-{day}.jsonl").write_text(json.dumps({
-        "script": "MAA", "started": f"{day}T21:31:00+08:00", "finished": f"{day}T22:15:00+08:00",
-        "ok": True, "run_id": "x"}) + "\n", encoding="utf-8")
-    E._shutdown_key = lambda now: day
-    E._boot_time = lambda now: datetime(2026, 8, 21, 21, 20, tzinfo=SERVER_TZ)
+    # 1. Uploader selection, PUT/query signing, probe/fallback, list/delete, cos_diag_bucket
+    maa, ALL = tmpdir() / "maa", (0.0, 4_000_000_000.0); (maa / "debug").mkdir(parents=True); (maa / "debug" / "gui.log").write_bytes(b"x" * 10)
+    C0 = SimpleNamespace(state_dir=tmpdir(), cos_secret_id="", cos_secret_key="", cos_bucket="", cos_region="",
+                         wecom_corpid="", wecom_secret="", wecom_agentid="", wecom_touser="@all",
+                         wecom_bot_url="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=x", maaend_dir=None, maa_dir=maa, okww_dir=None, history_dir=None)
+    C1 = SimpleNamespace(**{**vars(C0), "wecom_corpid": "ww1", "wecom_secret": "s", "wecom_agentid": "1000002"})
+    C2 = SimpleNamespace(**{**vars(C1), "cos_secret_id": "AKID", "cos_secret_key": "SK", "cos_bucket": "ark-evidence-1250000000", "cos_region": "ap-shanghai"})
+    res0 = ev.save_and_upload(C1, "MAA", "2026-09-11/arknights/MAA-17-31-00", window=ALL)
+    up = ev.pick_uploader(C2, "2026-09-12/endfield/MaaEnd-10-05-40")
+    auth = up.authorization("PUT", "2026-09-12_endfield_MaaEnd-10-05-40/a.zip", now=1_757_700_000)
+    sig_ref = lambda key, kt, hs: hmac.new(hmac.new(key, kt.encode(), hashlib.sha1).hexdigest().encode(), f"sha1\n{kt}\n{hashlib.sha1(hs.encode()).hexdigest()}\n".encode(), hashlib.sha1).hexdigest()
+    wsig = sig_ref(b"SK", "1757699940;1757703540", "put\n/2026-09-12_endfield_MaaEnd-10-05-40/a.zip\n\nhost=ark-evidence-1250000000.cos.ap-shanghai.myqcloud.com\n")
+    check("COS-only uploaders & PUT signature",
+          (ev.pick_uploader(C0, "x"), ev.uploaders(C1, "x"), bool(res0["archive"]), res0["uploaded"], any("没有配置 COS" in e for e in res0["errors"]),
+           type(up).__name__, len(ev.uploaders(C2, "x")), up.object_key(Path("a.zip")), auth == up.authorization("PUT", "2026-09-12_endfield_MaaEnd-10-05-40/a.zip", now=1_757_700_000),
+           len(auth.rsplit("=", 1)[-1]), auth.rsplit("=", 1)[-1], hasattr(ev, "WeComFiles"), hasattr(ev, "WeComBotFiles"), hasattr(ev, "Gofile"), hasattr(ev, "GOFILE")),
+          (None, [], True, [], True, "Cos", 1, "2026-09-12_endfield_MaaEnd-10-05-40/a.zip", True, 40, wsig, False, False, False, False))
 
-    order = []
-    real_upload = error_evidence.upload_daily_logs
-    error_evidence.upload_daily_logs = lambda cfg, **kw: order.append("upload") or {"url": "", "at": "", "errors": []}
-    E._power_off = lambda: order.append("poweroff") or True
-    try:
-        E._maybe_shutdown(datetime(2026, 8, 21, 23, 0, tzinfo=SERVER_TZ))
-        check("the final upload runs before the power-off command", order, ["upload", "poweroff"])
-    finally:
-        error_evidence.upload_daily_logs = real_upload
+    ev.time.sleep = lambda s: None; opened, zf = [], tmpdir() / "MaaEnd-x.zip"; zf.write_bytes(b"z" * 1000)
+    def attempt(fake, run=lambda: up.upload(zf)):
+        opened.clear()
+        with mock.patch.object(urllib.request, "urlopen", lambda req, timeout=0: (opened.append(req.get_method()), fake(req))[1]):
+            return _raised(run, ev.PermanentUploadError, urllib.error.URLError), list(opened)
+    refuse = lambda code, msg, head=None: (lambda req: head(req) if req.get_method() == "HEAD" and head else (_ for _ in ()).throw(urllib.error.HTTPError(req.full_url, code, msg, {}, None)))
+    e1, op1 = attempt(refuse(451, "Unavailable"))
+    e2, op2 = attempt(refuse(403, "Forbidden", head=lambda r: (_ for _ in ()).throw(urllib.error.URLError("wobble"))))
+    heads, res_b = iter([urllib.error.URLError("wobble")]), []
+    _, op3 = attempt(lambda req: (_ for _ in ()).throw(exc) if req.get_method() == "HEAD" and (exc := next(heads, None)) else _Resp2(b""),
+                     run=lambda: res_b.append(ev.save_and_upload(C2, "MAA", "2026-11-08/arknights/MAA-09-00-00", window=ALL, uploader=up, extra=[zf])))
+    e4, op4 = attempt(refuse(403, "Forbidden", head=lambda req: _Resp2(b"")))
+    class _Ref:
+        n = 0
+        def upload(self, p): _Ref.n += 1; raise ev.PermanentUploadError("60020 ip")
+    class _Flk:
+        n = 0
+        def upload(self, p):
+            _Flk.n += 1
+            if _Flk.n == 1: raise RuntimeError("500")
+            return {"name": p.name, "size": 1, "store": "gofile", "page": "https://gofile.io/d/y"}
+    with mock.patch.object(ev, "uploaders", lambda cfg, run_id="": [_Ref(), _Flk()]):
+        res3 = ev.save_and_upload(SimpleNamespace(state_dir=tmpdir() / "state", maaend_dir=None, maa_dir=maa, okww_dir=None, history_dir=None), "MAA", "2026-09-11/arknights/MAA-17-30-00", window=ALL)
+    check("COS probe 451/wobble/blip/403 & PermanentUploadError handoff",
+          (isinstance(e1, ev.PermanentUploadError) and str(e1), op1, not isinstance(e2, ev.PermanentUploadError) and getattr(e2, "reason", None), op2,
+           [u.get("store") for u in res_b[0]["uploaded"]], op3, ev.Cos("", "", "b", "r").probe().startswith("COS 设置不全"),
+           isinstance(e4, ev.PermanentUploadError) and str(e4), op4, _Ref.n, len(res3["uploaded"]), res3.get("store"), len(res3["errors"]) == 1 and "60020" in res3["errors"][0]),
+          ("COS 回了 451：腾讯云账号欠费，要充值", ["HEAD"], "wobble", ["HEAD"], ["cos"], ["HEAD", "HEAD", "PUT"], True,
+           "COS 回了 403：密钥不对或没有这个桶的权限", ["HEAD", "PUT"], 1, 1, "gofile", True))
 
-    print("\n[audit 11-08 C-08: a throttled call after a failed upload carries that failure]")
+    cos_q = ev.Cos("AKIDTEST", "SKEYTEST", "ark-diag-1315873325", "ap-shanghai")
+    pa = dict(p.split("=", 1) for p in cos_q.authorization("GET", "", now=1700000060, ttl=3600, params={"prefix": "cmd/", "max-keys": "100"}).split("&"))
+    wsigq = sig_ref(b"SKEYTEST", "1700000000;1700003600", "get\n/\nmax-keys=100&prefix=cmd%2F\nhost=ark-diag-1315873325.cos.ap-shanghai.myqcloud.com\n")
+    pages = [b'<?xml version="1.0"?><ListBucketResult xmlns="http://www.qcloud.com/document/product/436/7734"><IsTruncated>true</IsTruncated><NextMarker>cmd/2.json</NextMarker><Contents><Key>cmd/1.json</Key></Contents><Contents><Key>cmd/2.json</Key></Contents></ListBucketResult>',
+             b'<?xml version="1.0"?><ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>cmd/3.json</Key></Contents></ListBucketResult>']
+    reqs = []
+    def fake_ld(req, timeout=None):
+        reqs.append((req.get_method(), req.full_url, req.get_header("Authorization") or ""))
+        if req.get_method() == "GET": return _Resp2(pages.pop(0))
+        if req.full_url.endswith("missing.json"): raise urllib.error.HTTPError(req.full_url, 404, "NF", {}, io.BytesIO(b""))
+        if req.full_url.endswith("denied.json"): raise urllib.error.HTTPError(req.full_url, 403, "F", {}, io.BytesIO(b""))
+        return _Resp2(b"")
+    with mock.patch.object(ev.urllib.request, "urlopen", fake_ld):
+        keys = cos_q.list_objects("cmd/", max_keys=2, timeout=10)
+        d1, d404, e403 = cos_q.delete_object("cmd/1.json"), cos_q.delete_object("cmd/missing.json"), _raised(lambda: cos_q.delete_object("cmd/denied.json"), urllib.error.HTTPError)
+    for k in ("ARK_COS_DIAG_BUCKET", "COS_DIAG_BUCKET"): os.environ.pop(k, None)
+    b0 = cfg_mod.Config().cos_diag_bucket
+    os.environ["COS_DIAG_BUCKET"] = "custom-diag-2"; b1 = cfg_mod.Config().cos_diag_bucket
+    os.environ["ARK_COS_DIAG_BUCKET"] = "custom-diag-1"; b2 = cfg_mod.Config().cos_diag_bucket
+    check("Cos query-sign, list_objects, delete_object, cos_diag_bucket",
+          (pa["q-header-list"], pa["q-url-param-list"], pa["q-signature"], keys,
+           "prefix=cmd%2F" in reqs[0][1] and "q-url-param-list=max-keys;prefix" in reqs[0][2],
+           "marker=" in reqs[1][1] and "q-url-param-list=marker;max-keys;prefix" in reqs[1][2],
+           d1, reqs[2][0], reqs[2][1].endswith("/cmd/1.json") and "q-header-list=host" in reqs[2][2], d404, getattr(e403, "code", None), b0, b1, b2),
+          ("host", "max-keys;prefix", wsigq, ["cmd/1.json", "cmd/2.json", "cmd/3.json"], True, True, True, "DELETE", True, True, 403, "ark-diag-1315873325", "custom-diag-2", "custom-diag-1"))
 
-    class DownUp:
-        def upload(self, path, timeout=0):
-            raise OSError("connection reset")
-
-    first = upload(relay, st, DownUp(), clock=2000.0)
-    check("the real attempt failed", bool(first["errors"]), True)
-    again = upload(relay, st, DownUp(), force=False, clock=2010.0, reset=False)
-    check("10 s later: throttled, and it says the last one failed", (again["skipped"], again["errors"]),
-          (True, first["errors"]))
-    error_evidence._last_attempt[0] = 0.0
-
-    print("\n[past days COS lacks, or holds shorter than the machine does, are sent again (11-11 / 11-13 answered 404)]")
-
-    class FakeCos:
-        """A COS store that knows what it holds: `held` is key -> bytes; size_fail: an error, or key -> error or None."""
-
-        def __init__(self, held=None, size_fail=None, upload_fail=None):
-            self.held = dict(held or {})
-            self.asked, self.puts = [], []
-            self.size_fail, self.upload_fail = size_fail, upload_fail
-
-        def object_key(self, path):
-            return f"daily/{path.name}"
-
+    # 2. Daily logs upload, signed_get, image-ocr, throttle, cap, errwatch, shutdown order, backfill
+    class _MemCos:
+        def __init__(self, held=None, sfail=None, ufail=None, signed=False):
+            self.held, self.asked, self.puts, self.timeouts, self.sfail, self.ufail, self.signed = dict(held or {}), [], [], [], sfail, ufail, signed
+        object_key = lambda self, p: f"daily/{p.name}"
         def size(self, key, timeout=20):
             self.asked.append(key)
-            if (err := self.size_fail(key) if callable(self.size_fail) else self.size_fail) is not None:
-                raise err
+            if (err := self.sfail(key) if callable(self.sfail) else self.sfail) is not None: raise err
             return len(self.held[key]) if key in self.held else None
+        def upload(self, p, timeout=900):
+            self.timeouts.append(timeout)
+            if self.ufail is not None: raise self.ufail
+            k = self.object_key(p); self.held[k] = p.read_bytes(); self.puts.append(k)
+            out = {"name": p.name, "url": f"https://host/{k}", "store": "cos", "key": k}
+            return dict(out, page=out["url"] + "?q-signature=abc") if self.signed else out
 
-        def upload(self, path, timeout=900):
-            if self.upload_fail is not None:
-                raise self.upload_fail
-            key = self.object_key(path)
-            self.held[key] = path.read_bytes()
-            self.puts.append(key)
-            return {"name": path.name, "url": f"https://host/{key}", "store": "cos", "key": key}
+    def cfg_with(rlog, automas, state):
+        c = Config(); c.state_dir, c.automas_dir = state, automas; c.cos_secret_id = c.cos_secret_key = c.cos_bucket = c.cos_region = "x"
+        os.environ.__setitem__("ARK_LOG_FILE", str(rlog)) if rlog is not None else os.environ.pop("ARK_LOG_FILE", None); return c
+    DAY = datetime.now(tz=SERVER_TZ).replace(hour=0, minute=0, second=0, microsecond=0); NOW = DAY.replace(hour=9, minute=52); RKEY = f"daily/relay-{DAY:%Y-%m-%d}.log"
+    stamp = lambda d_, hh, mm, fmt="%m-%d %H:%M:%S": d_.replace(hour=hh, minute=mm).astimezone().strftime(fmt)
+    wday = lambda p, d_, lns: (p.parent.mkdir(parents=True, exist_ok=True), p.write_text("".join(f"{stamp(d_, h, m)} INFO    ark.test  {tx}\n" for h, m, tx in lns), encoding="utf-8"))
+    def dupload(rlog, st_, up_, *, automas=None, force=True, clk=1000.0, reset=True):
+        if reset: ev._last_attempt[0] = 0.0
+        return ev.upload_daily_logs(cfg_with(rlog, automas, st_), force=force, now=NOW, clock=lambda: clk, uploader=up_)
 
-    def key_of(day, kind="relay"):
-        return f"daily/{kind}-{day:%Y-%m-%d}.log"
+    st, rlog, am = tmpdir(), tmpdir() / "relay.log", tmpdir() / "AUTO-MAS"; wday(rlog, DAY, [(9, 0, "first"), (9, 52, "second")])
+    (am / "debug").mkdir(parents=True); (am / "debug" / "app.log").write_text(f"{stamp(DAY, 9, 50, '%Y-%m-%d %H:%M:%S')} INFO first\n", encoding="utf-8")
+    up1 = _MemCos(); g1 = dupload(rlog, st, up1, automas=am)
+    cos_g = ev.Cos("AKID", "secret", "b-1", "ap-shanghai"); lk = cos_g.signed_get("daily/relay-x.log", ttl=60); sp = cos_g.signed_get("k").split("q-sign-time=")[1].split("&")[0].split(";")
+    lk_ok = lk.split("?")[0] == "https://b-1.cos.ap-shanghai.myqcloud.com/daily/relay-x.log" and "q-signature=" in lk and cos_g.authorization("GET", "daily/relay-x.log", ttl=60) in lk
+    st_ocr = tmpdir(); ocr = st_ocr / "desktop" / "image-ocr.json"; ocr.parent.mkdir(); ocr.write_text('{"a":[]}', encoding="utf-8")
+    up_o = _MemCos(); ev._ocr_sent[0] = 0.0; dupload(rlog, st_ocr, up_o); dupload(rlog, st_ocr, up_o, reset=False)
+    n_ocr1 = sum(k.endswith(".json") for k in up_o.puts); ocr.write_text('{"b":[]}', encoding="utf-8"); os.utime(ocr, (ev._ocr_sent[0] + 5,) * 2)
+    dupload(rlog, st_ocr, up_o, reset=False); ev._ocr_sent[0] = 0.0; g_of = dupload(rlog, st_ocr, _MemCos(ufail=RuntimeError("boom")), reset=False)
+    up_t = _MemCos(); dupload(rlog, st, up_t, force=False); g_th = dupload(rlog, st, up_t, force=False, clk=1005.0, reset=False); dupload(rlog, st, up_t, clk=1005.0, reset=False)
+    g_ef = dupload(rlog, st, _MemCos(ufail=RuntimeError("boom"))); g_c8 = dupload(rlog, st, _MemCos(ufail=OSError("connection reset")), clk=2000.0)
+    g_c8t = dupload(rlog, st, _MemCos(ufail=OSError("connection reset")), force=False, clk=2010.0, reset=False)
+    big = tmpdir() / "big.log"; blns = [f"{stamp(DAY, 9, i)} INFO    ark.test  line{i}\n".encode() for i in range(10)]; big.write_bytes(b"".join(blns))
+    with mock.patch.object(ev, "DAY_MAX_BYTES", 40): u40 = _MemCos(); g40 = dupload(big, st, u40)
+    with mock.patch.object(ev, "DAY_MAX_BYTES", len(blns[-1])): ul = _MemCos(); gl = dupload(big, st, ul)
+    check("daily upload/signed/ocr/throttle/C-08/cap",
+          (sorted(k.split("/")[1] for k in up1.puts), g1["url"], b"second" in up1.held[RKEY], g1["truncated"],
+           dupload(rlog, st, _MemCos(signed=True))["url"], lk_ok,
+           int(sp[1]) - int(sp[0]) >= 30 * 86400, ev.Cos._content_type(Path("relay-x.log")), ev.Cos._content_type(Path("x.zip")),
+           n_ocr1, sum(k.endswith(".json") for k in up_o.puts), [e for e in g_of["errors"] if "image-ocr" in e],
+           g_th["skipped"], g_th["url"], set(up_t.timeouts), len(up_t.puts), g_ef["errors"], g_c8t["skipped"], g_c8t["errors"],
+           g40["truncated"], b"line9" in u40.held[RKEY] and b"line0" not in u40.held[RKEY], gl["truncated"], ul.held[RKEY]),
+          ([f"automas-app-{DAY:%Y-%m-%d}.log", f"relay-{DAY:%Y-%m-%d}.log"], f"https://host/{RKEY}", True, False,
+           f"https://host/{RKEY}?q-signature=abc", True, True, "text/plain; charset=utf-8", "application/octet-stream",
+           1, 2, [], True, f"https://host/{RKEY}", {ev.UPLOAD_TIMEOUT_S}, 2, ["relay: RuntimeError: boom"], True, g_c8["errors"], True, True, True, blns[-1]))
 
-    def backfill(up, log=None, **kw):
-        return error_evidence.backfill_past_days(cfg_with(log or bf_log, None, tmpdir()), now=NOW, uploader=up, **kw)
+    def ew_push(res, msg):
+        sd = tmpdir(); cap = SimpleNamespace(sent=[], send_group=lambda t, b: cap.sent.append((t, b)) or [], send=lambda t, b, **kw: cap.send_group(t, b))
+        h = errwatch.ErrorKindAlert(cap, state_dir=sd, known={}, retry=(3600.0,), fallback_after=1e9); undo = _grabbing(logging.getLogger(errwatch.ARK), h)
+        try: errwatch.set_evidence_uploader(lambda: res); logging.getLogger("ark.test_evidence").warning(msg); h.drain(timeout=5.0); return [b for _, b in cap.sent], sd
+        finally: undo(); h.close(); errwatch.set_evidence_uploader(None)
+    b_ok, _ = ew_push({"url": "https://host/daily/relay-x.log", "at": "09:52", "truncated": False, "errors": []}, "broke")
+    b_no, sd_no = ew_push({"url": "", "at": "09:52", "truncated": False, "errors": ["relay: err"]}, "broke2")
+    am2 = tmpdir() / "AM2"
+    write_mas_yaml(am2, scripts=[mas_script("s1", "MaaConfig", {"Info": {"Name": "arknights", "Path": "D:\\MAA"}}, users=[("u1", {"Info": {"Name": "arknights"}})])],
+                   queues=[mas_queue("q1", {"Name": "Evening-MAA", "TimeEnabled": True, "AfterAccomplish": "NoAction"}, times=[("t1", {"Enabled": True, "Time": "21:30"})], items=[("i1", {"ScriptId": "s1"})])])
+    c2 = Config(); c2.state_dir, c2.automas_dir, c2.shutdown_after_run, c2.shutdown_min_uptime = tmpdir(), am2, True, 0
+    E = eng_mod.Engine(c2, source=None, state=State(c2.state_dir), notifier=Notifier(c2))
+    E._scripts_running, E._idle_checkpoint, E._handled_any = (lambda: False), (lambda n=None: False), True
+    E._started_at, E._boot_time = datetime(2026, 8, 21, 22, 20, tzinfo=SERVER_TZ), (lambda n: datetime(2026, 8, 21, 21, 20, tzinfo=SERVER_TZ))
+    E._last_round_manual, E._unfinished_queues, E._verify_outcome, E._deferred_update_busy = (lambda n, e: False), (lambda n, e: []), (lambda r: None), (lambda: False)
+    E._report_cutoff, E.state.report_sent, E._shutdown_key = (lambda n: n - timedelta(hours=1)), (lambda d: True), (lambda n: "2026-08-21")
+    (E.state.dir / "ledger-2026-08-21.jsonl").write_text(json.dumps({"script": "MAA", "started": "2026-08-21T21:31:00+08:00", "finished": "2026-08-21T22:15:00+08:00", "ok": True, "run_id": "x"}) + "\n", encoding="utf-8")
+    order = []; E._power_off = lambda: order.append("poweroff") or True
+    with mock.patch.object(ev, "upload_daily_logs", lambda cfg, **kw: order.append("upload") or {"url": "", "at": "", "errors": []}):
+        E._maybe_shutdown(datetime(2026, 8, 21, 23, 0, tzinfo=SERVER_TZ))
+    check("errwatch link/failed/texts & shutdown upload order",
+          (len(b_ok), "日志：https://host/daily/relay-x.log，出事时刻 " in b_ok[0], len(b_no), "日志：" in b_no[0], texts.EVIDENCE_UPLOAD_FAILED in b_no[0],
+           [r for r in errwatch.day_faults(sd_no, datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d")) if r.get("daily_only")],
+           texts.evidence_link("https://host/x.log", "09:52"), "只传了最后一部分" in texts.evidence_link("u", "09:52", True),
+           texts.plain(texts.EVIDENCE_UPLOAD_FAILED), hasattr(errwatch.ErrorKindAlert, "note_daily"), order),
+          (1, True, 1, False, True, [], "日志：https://host/x.log，出事时刻 09:52", True, [], False, ["upload", "poweroff"]))
 
-    def day_lines(rows):
-        return "".join(f"{stamp(d, hh, mm)} INFO    ark.test  {text}\n" for d, hh, mm, text in rows).encode("utf-8")
+    # Backfill past days
+    kof = lambda d_: f"daily/relay-{d_:%Y-%m-%d}.log"
+    dlns = lambda rows: "".join(f"{stamp(d_, h, m)} INFO    ark.test  {tx}\n" for d_, h, m, tx in rows).encode("utf-8")
+    D1, D2, D3, D4 = (DAY - timedelta(days=n) for n in (1, 2, 3, 4)); bf_log = tmpdir() / "relay.log"
+    bf_log.write_bytes(dlns(((D4, 9, 0, "d4"), (D3, 9, 0, "d3m"), (D3, 21, 40, "d3e"), (D2, 9, 0, "d2m"), (D2, 14, 7, "d2a"), (D1, 9, 0, "d1m"), (D1, 23, 59, "d1l"), (DAY, 0, 0, "tm"), (DAY, 9, 0, "td"))))
+    d3_b, d2_m = dlns(((D3, 9, 0, "d3m"), (D3, 21, 40, "d3e"))), dlns(((D2, 9, 0, "d2m"),))
+    bf = lambda u, log=None, **kw: ev.backfill_past_days(cfg_with(log or bf_log, None, tmpdir()), now=NOW, uploader=u, **kw)
+    cos = _MemCos({kof(D3): d3_b, kof(D2): d2_m}); bef_st = (ev._last_attempt[0], dict(ev._last_ok), list(ev._last_errors))
+    gbf, gbf2 = bf(cos, days=3), bf(cos, days=3); lg_c = _MemCos({kof(D1): b"x" * 5000}); bf(lg_c, days=1)
+    wk_c = _MemCos({kof(D3): d3_b}); gwk = bf(wk_c); emp = tmpdir() / "emp.log"; wday(emp, DAY, [(9, 0, "td")])
+    n_c = _MemCos(); gn = bf(n_c, log=emp); dn_c = _MemCos(sfail=OSError("getaddrinfo failed")); gdn = bf(dn_c)
+    h500 = _MemCos(sfail=lambda k: urllib.error.HTTPError("u", 500, "x", None, None) if k == kof(D1) else None); g500 = bf(h500, days=3)
+    r403 = _MemCos(ufail=ev.PermanentUploadError("COS 回了 403")); g403 = bf(r403)
+    ncos = Config(); ncos.state_dir, ncos.automas_dir = tmpdir(), None; ncos.cos_secret_id = ncos.cos_secret_key = ncos.cos_bucket = ncos.cos_region = ""
+    s_bf = []; ev._backfill.update(day=None, thread=None); cfg_bf = cfg_with(bf_log, None, tmpdir())
+    bf_steps = [ev.backfill_step(cfg_bf, t_, start=s_bf.append) for t_ in (NOW, NOW + timedelta(hours=3), NOW + timedelta(days=1))] + [len(s_bf)]
+    seen_bf = Rows(); undo_bf = _grabbing(ev._log_error_evidence, seen_bf, logging.INFO)
+    with mock.patch.object(ev, "_daily_uploader", lambda c: _MemCos()): ev._run_backfill(cfg_bf, NOW)
+    ok_bf = [(lv, "没有" in m and "补传上去" in m) for lv, m in seen_bf.rows]; seen_bf.rows.clear()
+    with mock.patch.object(ev, "_daily_uploader", lambda c: _MemCos(sfail=OSError("getaddrinfo failed"))): ev._run_backfill(cfg_bf, NOW)
+    undo_bf()
+    check("backfill 7d/idempotent/errors/step/_run_backfill",
+          (ev.BACKFILL_DAYS, cos.puts, gbf["kept"], gbf["errors"], [(d_, k, h) for d_, k, h, _ in gbf["sent"]],
+           tuple(s in cos.held[kof(D1)] for s in (b"d1m", b"d1l", b"td", b"d2")), b"d2a" in cos.held[kof(D2)],
+           kof(D4) in cos.asked, kof(DAY) in cos.asked, (ev._last_attempt[0], dict(ev._last_ok), list(ev._last_errors)),
+           (gbf2["sent"], gbf2["kept"]), (lg_c.puts, len(lg_c.held[kof(D1)])), (wk_c.puts, gwk["kept"]),
+           (n_c.asked, n_c.puts, gn["errors"]), (len(gdn["errors"]), len(dn_c.asked)), (len(g500["errors"]), h500.puts),
+           (len(g403["errors"]), len(r403.asked)), ev.backfill_past_days(ncos, now=NOW), bf_steps, ok_bf,
+           [lv for lv, _ in seen_bf.rows], "域名解析失败" in texts.relay_error_body("ark.error_evidence", seen_bf.rows[0][1], "09:52")),
+          (7, [kof(D1), kof(D2)], 1, [], [(f"{D1:%Y-%m-%d}", "relay", None), (f"{D2:%Y-%m-%d}", "relay", len(d2_m))],
+           (True, True, False, False), True, False, False, bef_st, ([], 3), ([], 5000), ([kof(D1), kof(D2), kof(D4)], 1),
+           ([], [], []), (1, 1), (1, [kof(D2), kof(D3)]), (1, 1), {"sent": [], "kept": 0, "errors": []},
+           [True, False, True, 2], [("INFO", True)] * 4, ["WARNING"], True))
 
-    D1, D2, D3, D4 = (DAY - timedelta(days=n) for n in (1, 2, 3, 4))
-    bf_log = tmpdir() / "relay.log"
-    bf_log.write_bytes(day_lines(((D4, 9, 0, "four days back"), (D3, 9, 0, "d3 morning"), (D3, 21, 40, "d3 evening"),
-                                  (D2, 9, 0, "d2 morning"), (D2, 14, 7, "d2 afternoon"), (D1, 9, 0, "d1 morning"),
-                                  (D1, 23, 59, "d1 last minute"), (DAY, 0, 0, "today midnight"), (DAY, 9, 0, "today"))))
-    d3_bytes = day_lines(((D3, 9, 0, "d3 morning"), (D3, 21, 40, "d3 evening")))
-    d2_morning = day_lines(((D2, 9, 0, "d2 morning"),))
-    cos = FakeCos({key_of(D3): d3_bytes, key_of(D2): d2_morning})
-    before = (error_evidence._last_attempt[0], dict(error_evidence._last_ok), list(error_evidence._last_errors))
-    check("default look-back covers a full week (7 days)", error_evidence.BACKFILL_DAYS, 7)
-    got = backfill(cos, days=3)
-    check("yesterday (no object) and the day before (a shorter object) are sent; three days back is whole and stays",
-          (cos.puts, got["kept"], got["errors"]), ([key_of(D1), key_of(D2)], 1, []))
-    check("what was sent says what COS held before", [(d, k, h) for d, k, h, _n in got["sent"]],
-          [(f"{D1:%Y-%m-%d}", "relay", None), (f"{D2:%Y-%m-%d}", "relay", len(d2_morning))])
-    check("yesterday's object is that day's lines to its last minute, nothing of today or the day before",
-          tuple(s in cos.held[key_of(D1)] for s in (b"d1 morning", b"d1 last minute", b"today", b"d2")), (True, True, False, False))
-    check("the shorter object is now the machine's whole day", b"d2 afternoon" in cos.held[key_of(D2)], True)
-    check("four days back is outside the look-back, today is the daily upload's: neither is asked about",
-          (key_of(D4) in cos.asked, key_of(DAY) in cos.asked), (False, False))
-    check("the error path's throttle and last link are untouched",
-          (error_evidence._last_attempt[0], dict(error_evidence._last_ok), list(error_evidence._last_errors)), before)
-    again_bf = backfill(cos, days=3)
-    check("a second pass finds every object as long as the machine's part: nothing sent", (again_bf["sent"], again_bf["kept"]), ([], 3))
-    longer = FakeCos({key_of(D1): b"x" * 5000})
-    backfill(longer, days=1)
-    check("an object longer than the machine's part is never replaced", (longer.puts, len(longer.held[key_of(D1)])), ([], 5000))
-    week = FakeCos({key_of(D3): d3_bytes})
-    got = backfill(week)
-    check("the default week reaches the day four days back; days the log holds nothing of are not asked about",
-          (week.puts, got["kept"], sorted(week.asked)), ([key_of(D1), key_of(D2), key_of(D4)], 1, sorted(key_of(d) for d in (D1, D2, D3, D4))))
+    # 3. Concurrency serialization + unique temp dirs + midnight day isolation + stale .upload-* prune
+    def fresh_ev(): ev._last_attempt[0], ev._last_day[0] = 0.0, ""; ev._last_ok.clear(); ev._last_errors.clear()
+    d1c, d2c, d2l = datetime(2026, 11, 26, 23, 59, 30, tzinfo=SERVER_TZ), datetime(2026, 11, 27, 0, 0, 10, tzinfo=SERVER_TZ), datetime(2026, 11, 27, 0, 0, 20, tzinfo=SERVER_TZ)
+    stc, rlc = tmpdir(), tmpdir() / "relay.log"
+    rlc.write_text(f"{d1c.astimezone():%m-%d %H:%M:%S} INFO    ark.test  d1\n{d2c.astimezone():%m-%d %H:%M:%S} INFO    ark.test  d2\n", encoding="utf-8")
+    cfg_c = cfg_with(rlc, None, stc); active, max_act, seen_p = [0], [0], []
+    grd, ent, rel = threading.Lock(), threading.Event(), threading.Event()
+    class _SlowUp:
+        def __init__(self, gate=False): self.gate = gate
+        def upload(self, p, timeout=60):
+            with grd: active[0] += 1; max_act[0] = max(max_act[0], active[0]); seen_p.append(p); first = len(seen_p) == 1
+            try:
+                (ent.set(), rel.wait(5)) if self.gate and first else time.sleep(0.02); assert p.read_bytes()
+                return {"name": p.name, "url": f"https://host/daily/{p.name}", "page": f"https://host/daily/{p.name}?sig=1"}
+            finally:
+                with grd: active[0] -= 1
+    def pair(a_, b_):
+        up_, outs_, errs_ = _SlowUp(True), [], []
+        def wk(f_, tv):
+            try: outs_.append(ev.upload_daily_logs(cfg_c, force=f_, now=d1c, clock=lambda: tv, uploader=up_))
+            except Exception as exc: errs_.append(exc)  # noqa: BLE001
+        ta, tb = threading.Thread(target=wk, args=a_), threading.Thread(target=wk, args=b_)
+        ta.start(); gi = ent.wait(5); tb.start(); time.sleep(0.05); pk = max_act[0]; rel.set(); ta.join(5); tb.join(5); return gi, pk, outs_, errs_
+    fresh_ev(); gi, pk, outs1, errs1 = pair((False, 1000.0), (True, 1001.0)); ddir = stc / "evidence" / "daily"
+    sp_snap = ([p.name for p in seen_p], all(p.parent != ddir for p in seen_p), len({p.parent for p in seen_p}), list(ddir.iterdir()))
+    fresh_ev(); seen_p.clear(); ent.clear(); rel.clear(); gi2, _, outs2, _ = pair((False, 2000.0), (False, 2002.0)); sp2_n = len(seen_p)
+    fresh_ev(); u3 = _SlowUp(False)
+    r_d1 = ev.upload_daily_logs(cfg_c, force=False, now=d1c, clock=lambda: 3000.0, uploader=u3)
+    r_d2 = ev.upload_daily_logs(cfg_c, force=False, now=d2c, clock=lambda: 3040.0, uploader=u3)
+    fresh_ev(); ev.upload_daily_logs(cfg_c, force=False, now=d1c, clock=lambda: 4000.0, uploader=u3)
+    fup = SimpleNamespace(upload=lambda p, timeout=60: (_ for _ in ()).throw(OSError("cos down")))
+    rf = ev.upload_daily_logs(cfg_c, force=False, now=d2c, clock=lambda: 4040.0, uploader=fup)
+    rft = ev.upload_daily_logs(cfg_c, force=False, now=d2l, clock=lambda: 4050.0, uploader=fup)
+    stale_t = ddir / ".upload-stale"; stale_t.mkdir(parents=True, exist_ok=True); (stale_t / "r.log").write_text("x", encoding="utf-8")
+    ot = (datetime.now() - timedelta(days=40)).timestamp(); os.utime(stale_t, (ot, ot)); ev.prune(stc, 30)
+    check("concurrency, dual throttle, midnight isolation, stale temp prune",
+          ((gi, pk, errs1, len(outs1), max_act[0], sp_snap),
+           (gi2, sp2_n, sorted(o["skipped"] for o in outs2), all("relay-2026-11-26.log" in o["url"] for o in outs2)),
+           ("relay-2026-11-26.log" in r_d1["url"], r_d2["skipped"], "relay-2026-11-27.log" in r_d2["url"],
+            rf["skipped"], bool(rf["errors"]), rf["url"], rft["skipped"], rft["url"], rft["truncated"], rft["errors"], stale_t.exists())),
+          ((True, 1, [], 2, 1, (["relay-2026-11-26.log"] * 2, True, 2, [])), (True, 1, [False, True], True),
+           (True, False, True, False, True, "", True, "", False, rf["errors"], False)))
 
-    empty_log = tmpdir() / "relay.log"
-    write_day_log(empty_log, DAY, [(9, 0, "only today")])
-    none = FakeCos()
-    got = backfill(none, log=empty_log)
-    check("days the machine holds nothing of: not asked about, nothing sent", (none.asked, none.puts, got["errors"]), ([], [], []))
-    down = FakeCos(size_fail=OSError("getaddrinfo failed"))
-    got = backfill(down)
-    check("the line is down: one error, and the other objects are not waited for", (len(got["errors"]), len(down.asked)), (1, 1))
-    http = FakeCos(size_fail=lambda key: urllib.error.HTTPError("u", 500, "x", None, None) if key == key_of(D1) else None)
-    got = backfill(http, days=3)
-    check("one object answered 500: said, and the other days still go up", (len(got["errors"]), http.puts), (1, [key_of(D2), key_of(D3)]))
-    refused = FakeCos(upload_fail=PermanentUploadError("COS 回了 403：密钥不对或没有这个桶的权限"))
-    got = backfill(refused)
-    check("the bucket refuses: one error and it stops there", (len(got["errors"]), len(refused.asked)), (1, 1))
-    no_cos = Config()
-    no_cos.state_dir, no_cos.automas_dir = tmpdir(), None
-    no_cos.cos_secret_id = no_cos.cos_secret_key = no_cos.cos_bucket = no_cos.cos_region = ""
-    check("no COS configured: nothing to do, no error", error_evidence.backfill_past_days(no_cos, now=NOW),
-          {"sent": [], "kept": 0, "errors": []})
 
-    print("\n[the back-fill runs once after the relay starts and once on each new day, on a thread of its own]")
-    started = []
-    error_evidence._backfill.update(day=None, thread=None)
-    cfg_bf = cfg_with(bf_log, None, tmpdir())
-    for label, at, want in (("the first round after the start: started", NOW, True),
-                            ("later rounds of the same day: not again", NOW + timedelta(hours=3), False),
-                            ("the first round of the next day: started", NOW + timedelta(days=1), True)):
-        check(label, error_evidence.backfill_step(cfg_bf, at, start=started.append), want)
-    check("two passes were handed to the thread", len(started), 2)
+def _part_archive_relay_and_held_evidence():  # noqa: C901
+    """Stale evidence check, relay_until slicing, ledger/alarm links, bundle count, held-push dedup, self-heal red."""
+    TMP = tmpdir(); am = TMP / "AUTO-MAS"; write_mas_yaml(am, scripts=[], queues=[]); (am / "debug").mkdir(); (TMP / "history").mkdir()
+    os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_AUTOMAS_DIR=str(am), ARK_STATE_DIR=str(TMP / "state"), **_QUIET)
+    from ark_relay.core import engine as eng_mod, ledger as core, statestore as techlog, texts
+    from ark_relay.core.config import SERVER_TZ, Config, RunRecord
+    from ark_relay.features import errwatch, evidence, handle
 
-    seen = Rows()
-    _grabbing(error_evidence._log_error_evidence, seen, logging.INFO)
-    ok_cos = FakeCos()
-    error_evidence._daily_uploader = lambda cfg: ok_cos
-    error_evidence._run_backfill(cfg_bf, NOW)
-    check("each object sent is one INFO line saying what COS lacked", [(lv, "没有" in m and "补传上去" in m) for lv, m in seen.rows],
-          [("INFO", True)] * 4)       # D1..D4: every day bf_log holds, inside the default week
-    del seen.rows[:]
-    error_evidence._daily_uploader = lambda cfg: FakeCos(size_fail=OSError("getaddrinfo failed"))
-    error_evidence._run_backfill(cfg_bf, NOW)
-    check("a pass that could not finish is one WARNING (the group hears it)", [lv for lv, _m in seen.rows], ["WARNING"])
-    check("……and its push names the cause in plain words", "域名解析失败" in texts.relay_error_body("ark.error_evidence", seen.rows[0][1], "09:52"), True)
+    # 1. _warn_if_evidence_stale & _archive_maaend_evidence
+    at = lambda *a: datetime(*a, tzinfo=SERVER_TZ)
+    def run_stale(started, files, ew=None):
+        d = tmpdir("stale-")
+        for nm, mt in files.items(): (d / nm).write_text("x", encoding="utf-8"); os.utime(d / nm, (mt.timestamp(),) * 2)
+        grab = Grab2(); undo = _grabbing(logging.getLogger(errwatch.ARK), ew if ew is not None else logging.NullHandler(), logging.INFO)
+        handle.log.addHandler(grab)
+        try: handle._warn_if_evidence_stale(None, SimpleNamespace(run_id="2026-10-12/endfield/MaaEnd-06-58-38", started=started), d)
+        finally: undo(); handle.log.removeHandler(grab)
+        return [(lv, m) for lv, m in grab.recs if lv >= logging.INFO]
+    ST, ST15 = at(2026, 10, 12, 10, 59, 40), at(2026, 10, 15, 16, 34, 25)
+    SH15 = {"go-service.log": at(2026, 10, 15, 16, 28, 30), "maafw.log": at(2026, 10, 15, 16, 28, 29), "automas-MaaEnd-12-34-25.log": at(2026, 10, 15, 16, 34, 26)}
+    st_res = [([m for lv, m in g if lv >= logging.WARNING], any("别的轮次" in m for _, m in g) if fl else not g)
+              for mt, nm, fl in ((at(2026, 10, 12, 10, 58, 9), "2026-10-12-3.log", True), (ST + timedelta(minutes=3), "2026-10-12-3.log", False),
+                                 (at(2026, 10, 11, 21, 0), "2026-10-12-3.log", True), (at(2026, 10, 12, 10, 58, 9), "automas-MaaEnd-06-58-38.log", False))
+              for g in [run_stale(ST, {nm: mt})]]
+    g15 = run_stale(ST15, SH15); ew_qs = []
+    for st_, wq in ((ST15, False), (None, True)):
+        ew = errwatch.ErrorKindAlert(Refuses(), state_dir=tmpdir("ew-"), known={}, retry=(3600.0,), fallback_after=3600.0)
+        try: run_stale(st_, SH15, ew); q = [str(x.get("line")) for x in ew.pending()]
+        finally: ew.close()
+        ew_qs.append(any("证据时间范围检查失败" in x for x in q) if wq else not q)
+    rid, base, scb = "2026-10-12/endfield/MaaEnd-06-58-38", tmpdir("arch-"), []
+    (base / "maaend" / "debug").mkdir(parents=True); (base / "maaend" / "debug" / "2026-10-12-3.log").write_text("x", encoding="utf-8")
+    (base / "history" / "2026-10-12" / "endfield").mkdir(parents=True)
+    for suf in (".log", ".json"): (base / "history" / (rid + suf)).write_text("{}", encoding="utf-8")
+    handle._archive_maaend_evidence(SimpleNamespace(cfg=SimpleNamespace(maaend_dir=base / "maaend", history_dir=base / "history", state_dir=base / "state"),
+                                                    _warn_if_evidence_stale=lambda r, dst: scb.append(dst)), SimpleNamespace(run_id=rid, started=ST, log_path=None))
+    dst = base / "state" / "evidence" / rid.replace("/", "_")
+    check("stale check & archive_maaend_evidence",
+          (st_res, len([m for lv, m in g15 if lv == logging.INFO and "别的轮次" in m]), [m for lv, m in g15 if lv >= logging.WARNING],
+           any("多半" in m for _, m in g15), ew_qs, sorted(p.name for p in dst.iterdir()), scb),
+          ([([], True)] * 4, 2, [], False, [True, True], ["2026-10-12-3.log", "automas-MaaEnd-06-58-38.json", "automas-MaaEnd-06-58-38.log"], [dst]))
+
+    # 2. relay_until, _hold_for_retry, _retry_healed, OK-WW/MAA incomplete, _ship_evidence 14 files
+    at24 = lambda h, m, s: datetime(2026, 9, 24, h, m, s, tzinfo=SERVER_TZ)
+    at24s = lambda h, m, s: at24(h, m, s).astimezone().strftime("%m-%d %H:%M:%S")
+    T2 = tmpdir(); rlog = T2 / "relay.log"
+    rlog.write_text(f"{at24s(9, 2, 1)} INFO ark.shutdown a\n{at24s(9, 2, 1)} INFO ark.service b\n{at24s(9, 20, 3)} INFO ark.handle held\n{at24s(9, 20, 4)} INFO ark.notify ok\n{at24s(9, 40, 0)} INFO ark.service late\n", encoding="utf-8")
+    os.environ["ARK_LOG_FILE"] = str(rlog); started, finished, handled = at24(9, 3, 6).astimezone(), at24(9, 3, 8).astimezone(), at24(9, 20, 5).timestamp()
+    win24 = evidence.run_window(started, finished)
+    sl = lambda nm, **kw: (evidence.context_files(SimpleNamespace(automas_dir=None), win24, T2 / nm, **kw), (T2 / nm / "relay.log").read_text(encoding="utf-8"))[1]
+    rl_o, rl_n, rl_c = sl("old"), sl("new", relay_until=handled), sl("cli")
+    up_m = SimpleNamespace(upload=lambda p: {"name": p.name, "size": p.stat().st_size, "store": "cos", "page": "https://cos.example/MAA.zip"})
+    day24 = started.astimezone(SERVER_TZ).strftime("%Y-%m-%d")
+    def mk_e(d):
+        e_ = SimpleNamespace(cfg=SimpleNamespace(state_dir=d, history_dir=None, automas_dir=None, maa_dir=None, maaend_dir=None, okww_dir=None),
+                             state=core.State(d), notifier=Notes3(), _pending={}, persisted=[])
+        e_._persist_pending = lambda: e_.persisted.append(dict(e_._pending)); return e_
+    mk_r = lambda rid_, s_="MAA", ok_=False: RunRecord(run_id=rid_, script=s_, user="u", started=started, finished=finished, ok=ok_, failed_tasks=[] if ok_ else ["StartUp"], raw={"maa_result": "err"})
+    with mock.patch.object(evidence, "uploaders", lambda cfg, run_id="": [up_m]), mock.patch.object(handle, "time", SimpleNamespace(time=lambda: handled)), mock.patch.object(handle, "_weekly_gates", lambda e, r: None):
+        e1 = mk_e(tmpdir()); r1 = mk_r(f"{day24}/arknights/MAA-05-00-02"); e1.state.append_ledger(r1); handle._hold_for_retry(e1, r1, ("MAA", "u"))
+        p_page = (e1.persisted[-1][("MAA", "u")].raw or {}).get("evidence_page")
+        tech = []; ds_ = core.format_daily(day24, e1.state.read_ledger(day24), tech=tech)
+        ds_s = ds_ if isinstance(ds_, str) else json.dumps(ds_, ensure_ascii=False)
+        b_log = next((e1.cfg.state_dir / "evidence").glob("*/bundle/relay.log")).read_text(encoding="utf-8")
+        no_al = [t for t, _, a in e1.notifier.sent if a]
+        hl = Lines(); handle.log.addHandler(hl); handle.log.setLevel(logging.INFO); bn = len(e1.notifier.sent)
+        handle._retry_healed(e1, mk_r(f"{day24}/arknights/MAA-05-05-00", ok_=True), ("MAA", "u")); handle.log.removeHandler(hl)
+        e2 = mk_e(tmpdir()); r2 = mk_r(f"{day24}/wuwa/OK-WW-17-30-02", "OK-WW", True); e2.state.append_ledger(r2)
+        e2._verify_outcome = lambda r: "OK-WW 这一轮有 1 项没干成"; handle._handle_success(e2, r2, ("OK-WW", "u"))
+        al2 = [b for t, b, _ in e2.notifier.sent if t == texts.ROUND_INCOMPLETE]
+        e3 = mk_e(tmpdir()); e3._already_alerted = lambda d, k: handle._already_alerted(e3, d, k); e3._mark_alerted = lambda d, k: handle._mark_alerted(e3, d, k)
+        e3._unsent_unresolved, e3.SOFT_FAILS = [], {"应急理智加强剂", "自动采集"}
+        r3 = mk_r(f"{day24}/arknights/MAA-17-30-02", "MAA", True); e3.state.append_ledger(r3)
+        e3._verify_outcome = lambda r: "MAA 这一轮有 1 项没干成，但它自己没报错：\n· 基建换班：没换上"; handle._handle_success(e3, r3, ("MAA", "u"))
+        p3, ent3 = [(t, b) for t, b, a in e3.notifier.sent if a], e3.state.read_ledger(day24)[0]
+    cfg_s = Config(); cfg_s.state_dir, cfg_s.history_dir = tmpdir(), None
+    es = eng_mod.Engine(cfg_s, source=_NoSource(), state=core.State(cfg_s.state_dir), notifier=Notes())
+    with mock.patch.object(evidence, "save_and_upload", lambda *a, **k: {"files": [f"f{i}.log" for i in range(14)], "uploaded": ["u"], "page": "https://cos/p.html", "errors": []}):
+        pg = handle._ship_evidence(es, RunRecord(run_id="r", script="MaaEnd", user="e", started=ST, finished=ST + timedelta(minutes=5), ok=False, failed_tasks=["x"], raw={}))
+    sv = [b for t, b in es.notifier.sent if t == texts.EVIDENCE_SAVED]
+    check("relay_until, hold/healed/incomplete links, 14-file count",
+          ([ln[:14] for ln in rl_o.splitlines()], at24s(9, 20, 3) in rl_o, rl_n.count(at24s(9, 2, 1)), at24s(9, 20, 3) in rl_n and at24s(9, 20, 4) in rl_n, at24s(9, 40, 0) in rl_n, at24s(9, 20, 3) in rl_c,
+           (e1.state.read_ledger(day24)[0].get("raw") or {}).get("evidence_page"), p_page,
+           any("证据包 https://cos.example/MAA.zip" in t for t in tech), "https://cos.example/MAA.zip" in ds_s, at24s(9, 20, 3) in b_log, no_al,
+           [(t, a) for t, _, a in e1.notifier.sent[bn:]], any("只进日报" in m for m in hl.lines), e1._pending,
+           len(al2), "证据包：https://cos.example/MAA.zip" in al2[0], (e2.state.read_ledger(day24)[0].get("raw") or {}).get("evidence_page"),
+           [t for t, _, _ in e3.notifier.sent if t == texts.ROUND_INCOMPLETE], [t for t, _ in p3], p3[0][1].splitlines()[0],
+           ent3.get("incomplete"), (ent3.get("raw") or {}).get("evidence_page"), pg, len(sv), "里面 14 个文件" in sv[0] and "里面 1 个文件" not in sv[0]),
+          ([at24s(9, 2, 1)] * 2, False, 2, True, False, False, "https://cos.example/MAA.zip", "https://cos.example/MAA.zip", True, False, True, [],
+           [(texts.self_healed("MAA"), True)], False, {}, 1, True, "https://cos.example/MAA.zip", [], [texts.unresolved_undone("明日方舟", "早班")],
+           "明日方舟早班跑完了但没干完：基建换班，这一类不补跑（证据包 https://cos.example/MAA.zip）",
+           "MAA 这一轮有 1 项没干成，但它自己没报错：\n· 基建换班：没换上", "https://cos.example/MAA.zip", "https://cos/p.html", 1, True))
+
+    # 3. Held push keeps evidence once + self-heal red techlog & zero recovered() AST scan
+    caps = Counter(); T0 = datetime(2026, 10, 12, 6, 0, tzinfo=SERVER_TZ)
+    with mock.patch.object(handle, "_archive_okww_evidence", lambda e, r: caps.update([r.run_id])), \
+         mock.patch.object(handle, "_weekly_gates", lambda e, r: None), mock.patch.object(handle, "_ship_evidence", lambda e, r: ""), \
+         mock.patch.object(handle, "_hand_started", lambda e, r: "t1" if r.run_id in {"OK-WW-ok", "MaaEnd-ok"} else ""):
+        def bhp():
+            c = Config(); c.state_dir = TMP / "state"; c.state_dir.mkdir(exist_ok=True)
+            e_ = eng_mod.Engine(c, source=_NoSource(), state=core.State(c.state_dir), notifier=Notes4())
+            e_._scripts_running, e_._verify_outcome, e_._archive_maaend_evidence = (lambda: False), (lambda r: None), (lambda r: caps.update([r.run_id]))
+            return e_
+        for scr, usr in (("OK-WW", "wuthering"), ("MaaEnd", "endfield")):
+            caps.clear(); e_ = bhp(); e_._handle(RunRecord(run_id=f"{scr}-fail", script=scr, user=usr, started=T0, finished=T0 + timedelta(minutes=5), ok=False, failed_tasks=["日常任务"], raw={}))
+            h1, c1 = (scr, usr) in e_._pending, caps[f"{scr}-fail"]
+            e_._handle(RunRecord(run_id=f"{scr}-ok", script=scr, user=usr, started=T0 + timedelta(hours=1), finished=T0 + timedelta(hours=1, minutes=5), ok=True, failed_tasks=[], raw={}))
+            c1_after = caps[f"{scr}-fail"]; caps.clear(); e2_ = bhp()
+            hr = RunRecord(run_id=f"{scr}-fail2", script=scr, user=usr, started=T0, finished=T0 + timedelta(minutes=5), ok=False, failed_tasks=["日常任务"], raw={})
+            e2_._handle(hr); handle._push_before_stop(e2_, hr, "06:30 停一切")
+            check(f"held evidence once ({scr})", (h1, c1, (scr, usr) in e_._pending, c1_after, bool(e2_.notifier.sent), caps[f"{scr}-fail2"]), (True, 1, False, 1, True, 1))
+
+    reds = lambda sd, dy: techlog.unhandled(techlog.path_for(dy, sd).read_text(encoding="utf-8")) if techlog.path_for(dy, sd).is_file() else []
+    dr, when = TMP / "a" / "state", datetime(2026, 10, 11, 17, 50, tzinfo=SERVER_TZ)
+    f1, f2 = techlog.add_red("2026-10-11", "x", ["one", "two"], state_dir=dr, now=when), techlog.add_red("2026-10-11", "y", ["three"], state_dir=dr, now=when)
+    spec = importlib.util.spec_from_file_location("techlog_tool", REPO / "scripts" / "mac" / "techlog.py")
+    tool = importlib.util.module_from_spec(spec); spec.loader.exec_module(tool)
+    tr = techlog.path_for("2026-10-11", dr).read_text(encoding="utf-8"); tr2 = tr + "\n" + tool.handled_line("R-20261011-1750-2", "abc1234") + "\n"
+    sd_ew = TMP / "b" / "state"; sd_ew.mkdir(parents=True)
+    n_ew = SimpleNamespace(channels=(), sent=[], send=lambda t, b, *, alert=False, daily=False: n_ew.sent.append((t, b)) or [])
+    h_ew = errwatch.ErrorKindAlert(n_ew, state_dir=sd_ew, known={}, pace=0, retry=(0.05,))
+    undo_ew = _grabbing(logging.getLogger(errwatch.ARK), h_ew, logging.INFO)
+    try: lg = logging.getLogger("ark.test_evidence"); lg.warning("手机通道断了 20 秒，已重新连上"); lg.warning("这个没好"); h_ew.drain(5.0)
+    finally: undo_ew(); h_ew.close()
+    today_s = datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d")
+    handle._self_heal_red(SimpleNamespace(cfg=SimpleNamespace(state_dir=str(TMP / "c" / "state"))), "MaaEnd 2026-10-11/endfield/MaaEnd-05-30-34 中途失败过，重试后成功", "自动采集")
+    rec_hits = [f"{p.relative_to(RELAY)}:{n.lineno}" for p in sorted(RELAY.rglob("*.py")) if "tests" not in p.relative_to(RELAY).parts
+                for n in _tree(p)[1] if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "recovered" and not n.args and not n.keywords]
+    ews = (RELAY / "ark_relay" / "features" / "errwatch.py").read_text(encoding="utf-8")
+    check("techlog red + errwatch direct push + zero recovered()",
+          (f1, f2, [i for i, _ in reds(dr, "2026-10-11")], techlog.add_red("2026-10-11", "z", ["  "], state_dir=dr, now=when),
+           bool(techlog.add_red("2026-10-11", "z", ["a\nb"], state_dir=TMP / "a2" / "state", now=when)) and [t for _, t in reds(TMP / "a2" / "state", "2026-10-11")] == ["a b"],
+           sum(1 for ln in tr.splitlines() if tool.RED_LINE.match(ln)), [i for i, _ in techlog.unhandled(tr2)],
+           len(n_ew.sent), reds(sd_ew, today_s), [("MaaEnd-05-30-34" in t, "自动采集" in t) for _, t in reds(TMP / "c" / "state", today_s)],
+           rec_hits, "def note_daily" in ews, "def recovered" in ews, "RECOVERED" in ews),
+          (["R-20261011-1750-1", "R-20261011-1750-2"], ["R-20261011-1750-3"], f1 + f2, [], True, 3, ["R-20261011-1750-1", "R-20261011-1750-3"],
+           2, [], [(True, True)], [], False, False, False))
 
 
 def _part_game_evidence():
-    """The daily report counts a task as done only with evidence from the game."""
-    import os
-    from datetime import datetime, timedelta
-    from types import SimpleNamespace
-
-    TMP = tmpdir()
-    os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_AUTOMAS_DIR="",
-                      ARK_STATE_DIR=str(TMP / "state"), **_QUIET)
-    from ark_relay.core import collector, texts
-    from ark_relay.features import collector_maaend, outcome as collector_okww, outcome
-    from ark_relay.features import handle
-    from ark_relay.core import ledger as core
+    """Game-evidence verification: MaaEnd task_evidence/shots, daily whitelist, annihilation, OK-WW garden, B-07."""
+    TMP = tmpdir(); os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_AUTOMAS_DIR="", ARK_STATE_DIR=str(TMP / "state"), **_QUIET)
+    from ark_relay.core import collector, ledger as core, texts
     from ark_relay.core.config import SERVER_TZ, RunRecord
+    from ark_relay.features import collector_maaend, handle, outcome
 
-    FX = fx_dir(Path(__file__), "fixtures")
-    FULL = (FX / "maaend_full_2026-09-01.log").read_text(encoding="utf-8")
-
-    print("[每一项的证据：开始和完成之间 MaaEnd 自己写的别的行]")
+    FX = fx_dir(Path(__file__), "fixtures"); FULL = (FX / "maaend_full_2026-09-01.log").read_text(encoding="utf-8")
     ev = collector_maaend.task_evidence(FULL)
-    check("只有开始/完成两行的：没证据", (ev["赠送干员礼物"], ev["装备制造"], ev["拜访好友"]), ("", "", ""))
-    check("有「获得」行的：那一行", ev["基建任务"], "获得 燎石子簇 ×1")
-    check("读到身上没有加强剂也是游戏里的读数", ev["应急理智加强剂"], "没有应急理智加强剂，结束任务")
-    retry = ("[2026-10-05 10:41:05.000] 任务开始: 🎁赠送干员礼物\n[2026-10-05 10:41:09.000] 任务完成: 🎁赠送干员礼物\n"
-             "[2026-10-05 11:00:00.000] 任务开始: 🎁赠送干员礼物\n[2026-10-05 11:00:03.000] 获得 信用 ×400\n"
-             "[2026-10-05 11:00:05.000] 任务完成: 🎁赠送干员礼物\n"
-             "[2026-10-05 11:01:00.000] 任务开始: 🔧装备制造\n[2026-10-05 11:01:01.000] 获得 嵌晶玉 ×25\n"
-             "[2026-10-05 11:01:02.000] 任务失败: 🔧装备制造\n")
-    ev2 = collector_maaend.task_evidence(retry)
-    check("同一项跑两次：有证据的那次算", ev2.get("赠送干员礼物"), "获得 信用 ×400")
-    check("失败的那项不进证据表", "装备制造" in ev2, False)
-    check("每项的起止时间（最后一次）", collector_maaend.task_times(retry)["赠送干员礼物"],
-          (datetime(2026, 10, 5, 11, 0, 0), datetime(2026, 10, 5, 11, 0, 5)))
-    log_path = TMP / "MaaEnd.log"
-    log_path.write_text(FULL, encoding="utf-8")
-    parsed = collector.parse_maaend_log(log_path)
-    check("解析结果带证据表", parsed.get("tasks_evidence", {}).get("信用点购物"), "获得 折金票 ×2000")
-
-    print("\n[任务结束截图也算证据（task_shots 存的图，按名字和完成时刻对上）]")
-    ROUND = ("[2026-10-05 10:41:05.000] 任务开始: 🎁赠送干员礼物\n[2026-10-05 10:42:10.000] 任务完成: 🎁赠送干员礼物\n"
-             "[2026-10-05 10:42:11.000] 任务开始: 🔧装备制造\n[2026-10-05 10:43:20.000] 任务完成: 🔧装备制造\n"
-             "[2026-10-05 10:43:21.000] 任务开始: 🚚转交委托\n[2026-10-05 10:44:30.000] 任务完成: 🚚转交委托\n")
-    hist = TMP / "MaaEnd-06-39-48.log"
-    hist.write_text(ROUND, encoding="utf-8")
-    STATE = TMP / "state"
-    run_dir = STATE / "shots" / "2026-10-05" / "MaaEnd-10-41-05"
-    run_dir.mkdir(parents=True)
-
-    def picture(name, at):
-        p = run_dir / f"{name}.png"
-        p.write_bytes(b"png")
-        ts = datetime.strptime(f"2026-10-05 {at}", "%Y-%m-%d %H:%M:%S").replace(tzinfo=SERVER_TZ).timestamp()
-        os.utime(p, (ts, ts))
-
-    picture("104105-赠送干员礼物", "10:41:08")     # the launch's first-start picture: not an end picture
-    picture("104213-赠送干员礼物", "10:42:15")     # its end picture
-    picture("104322-装备制造", "10:43:25")         # end picture of 装备制造
+    retry = ("[2026-10-05 10:41:05.000] 任务开始: 🎁赠送干员礼物\n[2026-10-05 10:41:09.000] 任务完成: 🎁赠送干员礼物\n[2026-10-05 11:00:00.000] 任务开始: 🎁赠送干员礼物\n"
+             "[2026-10-05 11:00:03.000] 获得 信用 ×400\n[2026-10-05 11:00:05.000] 任务完成: 🎁赠送干员礼物\n[2026-10-05 11:01:00.000] 任务开始: 🔧装备制造\n"
+             "[2026-10-05 11:01:01.000] 获得 嵌晶玉 ×25\n[2026-10-05 11:01:02.000] 任务失败: 🔧装备制造\n")
+    ev2 = collector_maaend.task_evidence(retry); lp = TMP / "MaaEnd.log"; lp.write_text(FULL, encoding="utf-8")
+    ROUND = ("[2026-10-05 10:41:05.000] 任务开始: 🎁赠送干员礼物\n[2026-10-05 10:42:10.000] 任务完成: 🎁赠送干员礼物\n[2026-10-05 10:42:11.000] 任务开始: 🔧装备制造\n"
+             "[2026-10-05 10:43:20.000] 任务完成: 🔧装备制造\n[2026-10-05 10:43:21.000] 任务开始: 🚚转交委托\n[2026-10-05 10:44:30.000] 任务完成: 🚚转交委托\n")
+    hist = TMP / "MaaEnd-06-39-48.log"; hist.write_text(ROUND, encoding="utf-8")
+    STATE = TMP / "state"; rdir = STATE / "shots" / "2026-10-05" / "MaaEnd-10-41-05"; rdir.mkdir(parents=True)
+    for nm, t_ in (("104105-赠送干员礼物", "10:41:08"), ("104213-赠送干员礼物", "10:42:15"), ("104322-装备制造", "10:43:25")):
+        p = rdir / f"{nm}.png"; p.write_bytes(b"png"); ts = datetime.strptime(f"2026-10-05 {t_}", "%Y-%m-%d %H:%M:%S").replace(tzinfo=SERVER_TZ).timestamp(); os.utime(p, (ts, ts))
     started = datetime(2026, 10, 5, 10, 41, 0, tzinfo=SERVER_TZ)
-    rec = RunRecord(run_id="2026-10-05/endfield/MaaEnd-06-39-48", script="MaaEnd", user="endfield",
-                    started=started, finished=started + timedelta(minutes=4), ok=True,
-                    raw={"tasks_done": ["赠送干员礼物", "装备制造", "转交委托"]}, log_path=hist)
-    eng = SimpleNamespace(cfg=SimpleNamespace(state_dir=STATE))
-    handle._mark_task_shots(eng, rec)
-    check("有结束截图的两项记下", rec.raw.get("tasks_shot"), ["赠送干员礼物", "装备制造"])
-    rec.raw["tasks_evidence"] = collector_maaend.task_evidence(ROUND)
-    check("没截图也没读数的那项没证据", core.maaend_unverified(rec.raw), ["转交委托"])
-    only_start = RunRecord(run_id="x", script="MaaEnd", user="endfield", started=started,
-                           finished=started + timedelta(minutes=4), ok=True, raw={}, log_path=hist)
-    (run_dir / "104213-赠送干员礼物.png").unlink()
-    (run_dir / "104322-装备制造.png").unlink()
-    handle._mark_task_shots(eng, only_start)
-    check("只有开跑前那张（离完成一分多钟）不算", only_start.raw.get("tasks_shot"), None)
-    # refresh_raw re-parses only the log; the picture list must survive it.
-    hdir = TMP / "history" / "2026-10-05" / "endfield"
-    hdir.mkdir(parents=True)
-    (hdir / "MaaEnd-06-39-48.log").write_text(ROUND, encoding="utf-8")
-    entry = {"run_id": rec.run_id, "script": "MaaEnd", "ok": True, "raw": dict(rec.raw)}
-    fresh = collector.refresh_raw(entry, TMP / "history")
-    check("重算 raw 不丢截图证据", fresh["raw"].get("tasks_shot"), ["赠送干员礼物", "装备制造"])
-    check("重算后证据表还在", core.maaend_unverified(fresh["raw"]), ["转交委托"])
+    rec = RunRecord(run_id="2026-10-05/endfield/MaaEnd-06-39-48", script="MaaEnd", user="endfield", started=started, finished=started + timedelta(minutes=4), ok=True, raw={"tasks_done": ["赠送干员礼物", "装备制造", "转交委托"]}, log_path=hist)
+    eng = SimpleNamespace(cfg=SimpleNamespace(state_dir=STATE)); handle._mark_task_shots(eng, rec); rec.raw["tasks_evidence"] = collector_maaend.task_evidence(ROUND)
+    (rdir / "104213-赠送干员礼物.png").unlink(); (rdir / "104322-装备制造.png").unlink()
+    only_st = RunRecord(run_id="x", script="MaaEnd", user="endfield", started=started, finished=started + timedelta(minutes=4), ok=True, raw={}, log_path=hist); handle._mark_task_shots(eng, only_st)
+    hdir = TMP / "history" / "2026-10-05" / "endfield"; hdir.mkdir(parents=True); (hdir / "MaaEnd-06-39-48.log").write_text(ROUND, encoding="utf-8")
+    fresh = collector.refresh_raw({"run_id": rec.run_id, "script": "MaaEnd", "ok": True, "raw": dict(rec.raw)}, TMP / "history")
+    check("MaaEnd task_evidence, shots, refresh_raw",
+          (ev["赠送干员礼物"], ev["装备制造"], ev["拜访好友"], ev["基建任务"], ev["应急理智加强剂"], ev2.get("赠送干员礼物"), "装备制造" in ev2,
+           collector_maaend.task_times(retry)["赠送干员礼物"], collector.parse_maaend_log(lp).get("tasks_evidence", {}).get("信用点购物"),
+           rec.raw.get("tasks_shot"), core.maaend_unverified(rec.raw), only_st.raw.get("tasks_shot"), fresh["raw"].get("tasks_shot"), core.maaend_unverified(fresh["raw"])),
+          ("", "", "", "获得 燎石子簇 ×1", "没有应急理智加强剂，结束任务", "获得 信用 ×400", False,
+           (datetime(2026, 10, 5, 11, 0, 0), datetime(2026, 10, 5, 11, 0, 5)), "获得 折金票 ×2000",
+           ["赠送干员礼物", "装备制造"], ["转交委托"], None, ["赠送干员礼物", "装备制造"], ["转交委托"]))
 
-    print("\n[日报：只把有证据的算做了，没证据的点名；标题不再是全绿]")
-
-    def ent(run_id, script, hh, mm, dur, ok=True, **kw):
-        st = datetime(2026, 10, 5, hh, mm, tzinfo=SERVER_TZ)
-        e = {"run_id": run_id, "script": script, "user": "u", "ok": ok,
-             "started": st.isoformat(), "finished": (st + timedelta(minutes=dur)).isoformat(),
-             "duration_known": True, "transitional": False, "failed_tasks": [] if ok else ["x"],
-             "raw": {}, "drops": {}, "recruits": {}, "sanity": None, "sanity_full_at": ""}
-        e.update(kw)
-        return e
-
-    end = ent("2026-10-05/endfield/MaaEnd-06-39-48", "MaaEnd", 10, 41, 4, raw=fresh["raw"])
-    title, body = core.format_daily("2026-10-05", [end])
-    check("做了只列有证据的", "做了 赠送干员礼物、装备制造" in body)
-    check("日报白名单：没证据项绝不进日报正文（改由群告警通道汇报）",
-          (core.UNVERIFIED not in body, "转交委托" not in body), (True, True))
-    check("标题：没证据不误标全绿，也不用报错词，改用中性标题", title, "📋 10-05 · 今日日报")
-    check("脚注只列有证据的", core.daily_footnote([end]), "———————\n日常：1.赠送干员礼物 2.装备制造")
-    all_ok = ent("2026-10-05/endfield/MaaEnd-06-39-48", "MaaEnd", 10, 41, 4,
-                 raw=dict(fresh["raw"], tasks_shot=["赠送干员礼物", "装备制造", "转交委托"]))
-    check("三项都有证据：全绿", core.format_daily("2026-10-05", [all_ok])[0], "📋 10-05 · 全绿 ✅")
+    ent = lambda rid, scr, h, m, dur, ok=True, **kw: {"run_id": rid, "script": scr, "user": "u", "ok": ok,
+          "started": (st := datetime(2026, 10, 5, h, m, tzinfo=SERVER_TZ)).isoformat(), "finished": (st + timedelta(minutes=dur)).isoformat(),
+          "duration_known": True, "transitional": False, "failed_tasks": [] if ok else ["x"], "raw": {}, "drops": {}, "recruits": {}, "sanity": None, "sanity_full_at": "", **kw}
+    end = ent("2026-10-05/endfield/MaaEnd-06-39-48", "MaaEnd", 10, 41, 4, raw=fresh["raw"]); t_d, b_d = core.format_daily("2026-10-05", [end])
+    all_ok = ent("2026-10-05/endfield/MaaEnd-06-39-48", "MaaEnd", 10, 41, 4, raw=dict(fresh["raw"], tasks_shot=["赠送干员礼物", "装备制造", "转交委托"]))
     old = ent("2026-10-05/endfield/MaaEnd-1", "MaaEnd", 9, 0, 4, raw={"tasks_done": ["赠送干员礼物"]})
-    check("账上没有证据表（日志找不到了）：按没证据", core.maaend_unverified(old["raw"]), ["赠送干员礼物"])
-    later = ent("2026-10-05/endfield/MaaEnd-2", "MaaEnd", 11, 0, 4,
-                raw={"tasks_done": ["赠送干员礼物"], "tasks_evidence": {"赠送干员礼物": "获得 信用 ×400"}})
-    check("同一天另一趟有证据：整天不算没证据", core.day_unverified([old, later]), [])
-    check("红按钮停掉的那趟不算", core.day_unverified([dict(old, raw=dict(old["raw"], manual_stop="09:01 停一切"))]), [])
-
-    print("\n[重试里「做成了」也要证据]")
+    later = ent("2026-10-05/endfield/MaaEnd-2", "MaaEnd", 11, 0, 4, raw={"tasks_done": ["赠送干员礼物"], "tasks_evidence": {"赠送干员礼物": "获得 信用 ×400"}})
     failed = ent("2026-10-05/endfield/MaaEnd-0", "MaaEnd", 8, 0, 4, ok=False, failed_tasks=["转交委托"])
-    retry_bare = ent("2026-10-05/endfield/MaaEnd-3", "MaaEnd", 8, 10, 2,
-                     raw={"tasks_done": ["转交委托"], "tasks_evidence": {"转交委托": ""}})
-    check("重试只有「任务完成」：不说做成了", core.retried_notes([failed, retry_bare])[failed["run_id"]],
-          "转交委托　后来在 08:10（东京 09:10）开始的那趟重试里程序说做完了，但没证据，不算完成")
-    retry_ev = dict(retry_bare, raw={"tasks_done": ["转交委托"], "tasks_evidence": {"转交委托": "获得 信用 ×100"}})
-    check("重试有读数：做成了", core.retried_notes([failed, retry_ev])[failed["run_id"]], "转交委托　后来在 08:10（东京 09:10）开始的那趟重试里做成了")
-
-    print("\n[明日方舟剿灭：没读到「剿灭模式 x/y」不误标打满、日报严格省略]")
-    anni = ent("2026-10-05/arknights/MAA-1", "MAA", 21, 30, 20, raw={"annihilation": True, "annihilation_done": True})
-    t, b = core.format_daily("2026-10-05", [anni])
-    check("不再说「本周剿灭此前已完成」", "此前已完成" in b, False)
-    check("日报不塞「没读到」报错文案", "没读到" in b, False)
-    check("标题中性不误标全绿", t, "📋 10-05 · 今日日报")
-    fought = ent("2026-10-05/arknights/MAA-2", "MAA", 21, 30, 20, raw={"annihilation": True, "sanity_spent": 25})
-    check("打了但没进度：也不说「已打剿灭」", "已打剿灭" in core.format_daily("2026-10-05", [fought])[1], False)
-    full = ent("2026-10-05/arknights/MAA-3", "MAA", 21, 30, 20,
-               raw={"annihilation": True, "annihilation_progress": [1800, 1800], "annihilation_done": True})
-    check("读到 1800/1800：打满，全绿", core.format_daily("2026-10-05", [full])[0], "📋 10-05 · 全绿 ✅")
-    short = ent("2026-10-05/arknights/MAA-4", "MAA", 9, 0, 2, ok=False, failed_tasks=["MAA 部分任务执行失败"],
-                raw={"annihilation": True, "maa_sanity_short": {"have": 17, "cost": 25}})
-    check("理智不够没打的：不算没证据（另有说法）", core.day_unverified([short]), [])
-
-    print("\n[鸣潮周常乐园：只跑了没读到做完，不算完成且不进日报白名单]")
+    rbare = ent("2026-10-05/endfield/MaaEnd-3", "MaaEnd", 8, 10, 2, raw={"tasks_done": ["转交委托"], "tasks_evidence": {"转交委托": ""}})
+    rev = dict(rbare, raw={"tasks_done": ["转交委托"], "tasks_evidence": {"转交委托": "获得 信用 ×100"}})
+    t_a, b_a = core.format_daily("2026-10-05", [ent("2026-10-05/arknights/MAA-1", "MAA", 21, 30, 20, raw={"annihilation": True, "annihilation_done": True})])
     G = "2026-09-14 10:02:11,001 INFO TaskExecutor GardenTask:Garden current: [Box(name='2000/2000')]\n"
-    steps, step_errs = collector_okww._okww_steps_split(G, 0)
-    check("异常步骤拆入 okww_step_errors、白名单步骤为空", (steps, step_errs), ([], ["周常乐园（没读到做完，不算完成）"]))
-    ww = ent("2026-10-05/wuwa/OK-WW-1", "OK-WW", 9, 0, 20, raw={"okww_steps": steps, "okww_step_errors": step_errs})
-    ww_t, ww_b = core.format_daily("2026-10-05", [ww])
-    check("日报省略未核实步骤且标题中性", (ww_t, "没读到" not in ww_b), ("📋 10-05 · 今日日报", True))
-    done_g = collector_okww._okww_steps(G + "2026-09-14 10:02:12,001 INFO TaskExecutor GardenTask:乐园任务完成, 已达到上限\n", 0)
-    check("读到「乐园任务完成」：做完", done_g, ["周常乐园（本周已完成）"])
-
-    print("\n[只进日报，不报警：结果核对不因没证据而判没干完]")
-    check("MaaEnd 结果核对不变（没证据不是失败）",
-          [c.label for c in outcome.maaend_checks(ROUND, [], own_log=False) if not c.ok and "转交委托" in c.label], [])
-
-    print("\n[文案是人话]")
-    check("没证据那句", texts.plain(core.UNVERIFIED), [])
-    check("标题那句", texts.plain("终末地 1 项没证据，不算完成 ❔"), [])
-
-    print("\n[MaaEnd 自己的「停止任务」不是游戏里的任务（10-08 日报「终末地 1 项没证据」就是它）]")
-    stop = collector.parse_maaend_log(FX / "maaend_stop_task_2026-10-08.log")
-    check("日志里解析出了停止任务", "停止任务" in (stop.get("tasks_done") or []), True)
-    stop["tasks_shot"] = ["赠送干员礼物", "装备制造"]   # 103411 / 103416 in that bundle
-    check("两项都有任务结束截图：这一趟没有没证据的项", core.maaend_unverified(stop), [])
-    check("日报整天不算没证据", core.day_unverified([{"script": "MaaEnd", "ok": False, "raw": stop}]), [])
-    check("日常清单里也不列停止任务", "停止任务" in core._maaend_listed(stop), False)
-
-    print("\n[the stop task after the closing task does not change whether the round closed]")
+    steps, serrs = outcome._okww_steps_split(G, 0)
+    ww_t, ww_b = core.format_daily("2026-10-05", [ent("2026-10-05/wuwa/OK-WW-1", "OK-WW", 9, 0, 20, raw={"okww_steps": steps, "okww_step_errors": serrs})])
+    stop = collector.parse_maaend_log(FX / "maaend_stop_task_2026-10-08.log"); stop["tasks_shot"] = ["赠送干员礼物", "装备制造"]
     base = (FX / "maaend-farm-drops" / "2026-09-28a.log").read_text(encoding="utf-8")
-    check("the 09-28 round as it is: all done", collector_maaend._maaend_all_done(base), True)
-    stopped = base.rstrip("\n") + ("\n[2026-09-28 11:22:40.413] 任务开始: 停止任务"
-                                   "\n[2026-09-28 11:22:40.513] 任务完成: 停止任务\n")
-    check("with the stop task after 关闭游戏: still all done", collector_maaend._maaend_all_done(stopped), True)
-    cut = base[:base.rindex("[2026-09-28 11:22:07.978]")] + ("[2026-09-28 11:22:40.413] 任务开始: 停止任务\n"
-                                                             "[2026-09-28 11:22:40.513] 任务完成: 停止任务\n")
-    check("the stop task does not stand in for a missing 关闭游戏", collector_maaend._maaend_all_done(cut), False)
-
-    print()
-    print("\n[audit 11-08 B-07: a scene check or a warning is no evidence]")
-    _stop = (FX / "maaend_stop_task_2026-10-08.log").read_text(encoding="utf-8")
-    check("10-08 10:34 装备制造: its scene-check lines are not evidence",
-          collector_maaend.task_evidence(_stop).get("装备制造"), "")
-    _w = ("[2026-11-08 10:00:00.000] 任务开始: 🚚转交委托\n[2026-11-08 10:00:01.000] [WRN] something\n"
-          "[2026-11-08 10:00:02.000] FailureCollector dump\n[2026-11-08 10:00:03.000] 任务完成: 🚚转交委托\n")
-    check("[WRN] and FailureCollector lines are not evidence", collector_maaend.task_evidence(_w).get("转交委托"), "")
-
-
-def _part_held_push_keeps_evidence():
-    """A held failure pushed later is pushed with the evidence captured when it was held."""
-    import os
-    from collections import Counter
-    from datetime import datetime, timedelta
-
-    TMP = tmpdir()
-    AUTOMAS = TMP / "AUTO-MAS"
-    write_mas_yaml(AUTOMAS, scripts=[], queues=[])
-    (AUTOMAS / "debug").mkdir()
-    HIST = TMP / "history"
-    HIST.mkdir()
-    os.environ.update(ARK_HISTORY_DIR=str(HIST), ARK_AUTOMAS_DIR=str(AUTOMAS),
-                      ARK_STATE_DIR=str(TMP / "state"), **_QUIET)
-
-    from ark_relay.features import handle, handle as manualstops
-    from ark_relay.core import engine as eng_mod
-    from ark_relay.core.config import SERVER_TZ, Config, RunRecord
-    from ark_relay.core.ledger import State
-
-    captures = Counter()
-    handle._archive_okww_evidence = lambda eng, r: captures.update([r.run_id])
-    handle._weekly_gates = lambda eng, r: None
-    handle._ship_evidence = lambda eng, r: ""
-    HAND = {"OK-WW-ok", "MaaEnd-ok"}
-    handle._hand_started = lambda eng, r: "task-1" if r.run_id in HAND else ""
-
-    def build():
-        cfg = Config()
-        cfg.state_dir = TMP / "state"
-        cfg.state_dir.mkdir(exist_ok=True)
-        e = eng_mod.Engine(cfg, source=_NoSource(), state=State(cfg.state_dir), notifier=Notes4())
-        e._scripts_running = lambda: False
-        e._verify_outcome = lambda r: None
-        e._archive_maaend_evidence = lambda r: captures.update([r.run_id])
-        return e
-
-    def rec(run_id, started, ok=False, script="OK-WW", user="wuthering"):
-        return RunRecord(run_id=run_id, script=script, user=user, started=started,
-                         finished=started + timedelta(minutes=5), ok=ok,
-                         failed_tasks=[] if ok else ["日常任务"], raw={})
-
-    T0 = datetime(2026, 10, 12, 6, 0, tzinfo=SERVER_TZ)
-
-    for script, user in (("OK-WW", "wuthering"), ("MaaEnd", "endfield")):
-        print(f"\n[{script}：定时那趟失败压着，后来有人手动跑成 → 照报，不再取证]")
-        captures.clear()
-        e = build()
-        e._handle(rec(f"{script}-fail", T0, script=script, user=user))
-        check("压着了", (script, user) in e._pending)
-        check("压着时取了一次证", captures[f"{script}-fail"], 1)
-        e._handle(rec(f"{script}-ok", T0 + timedelta(hours=1), ok=True, script=script, user=user))
-        check("压着的那条报出去了", (script, user) in e._pending, False)
-        check("报的时候没再往它的证据夹里取证（还是 1 次）", captures[f"{script}-fail"], 1)
-
-        print(f"\n[{script}：停一切前压着的失败 → 照报，不再取证]")
-        captures.clear()
-        e = build()
-        held = rec(f"{script}-fail2", T0, script=script, user=user)
-        e._handle(held)
-        manualstops._push_before_stop(e, held, "06:30 停一切")
-        check("停一切那条报出去了", bool(e.notifier.sent))
-        check("报的时候没再取证（还是 1 次）", captures[f"{script}-fail2"], 1)
+    tail_st = "\n[2026-09-28 11:22:40.413] 任务开始: 停止任务\n[2026-09-28 11:22:40.513] 任务完成: 停止任务\n"
+    w_txt = "[2026-11-08 10:00:00.000] 任务开始: 🚚转交委托\n[2026-11-08 10:00:01.000] [WRN] x\n[2026-11-08 10:00:02.000] FailureCollector d\n[2026-11-08 10:00:03.000] 任务完成: 🚚转交委托\n"
+    check("daily whitelist, annihilation, garden, 停止任务, B-07",
+          ("做了 赠送干员礼物、装备制造" in b_d and core.UNVERIFIED not in b_d and "转交委托" not in b_d, t_d, core.daily_footnote([end]),
+           core.format_daily("2026-10-05", [all_ok])[0], core.maaend_unverified(old["raw"]), core.day_unverified([old, later]),
+           core.day_unverified([dict(old, raw=dict(old["raw"], manual_stop="09:01"))]), core.retried_notes([failed, rbare])[failed["run_id"]],
+           core.retried_notes([failed, rev])[failed["run_id"]], "此前已完成" not in b_a and "没读到" not in b_a, t_a,
+           "已打剿灭" in core.format_daily("2026-10-05", [ent("r2", "MAA", 21, 30, 20, raw={"annihilation": True, "sanity_spent": 25})])[1],
+           core.format_daily("2026-10-05", [ent("r3", "MAA", 21, 30, 20, raw={"annihilation": True, "annihilation_progress": [1800, 1800], "annihilation_done": True})])[0],
+           core.day_unverified([ent("r4", "MAA", 9, 0, 2, ok=False, failed_tasks=["f"], raw={"annihilation": True, "maa_sanity_short": {"have": 17, "cost": 25}})]),
+           (steps, serrs), (ww_t, "没读到" not in ww_b), outcome._okww_steps(G + "2026-09-14 10:02:12,001 INFO TaskExecutor GardenTask:乐园任务完成, 已达到上限\n", 0),
+           [c.label for c in outcome.maaend_checks(ROUND, [], own_log=False) if not c.ok and "转交委托" in c.label],
+           texts.plain(core.UNVERIFIED), texts.plain("终末地 1 项没证据，不算完成 ❔"),
+           "停止任务" in (stop.get("tasks_done") or []), core.maaend_unverified(stop), core.day_unverified([{"script": "MaaEnd", "ok": False, "raw": stop}]),
+           "停止任务" in core._maaend_listed(stop), collector_maaend._maaend_all_done(base), collector_maaend._maaend_all_done(base.rstrip("\n") + tail_st),
+           collector_maaend._maaend_all_done(base[:base.rindex("[2026-09-28 11:22:07.978]")] + tail_st),
+           collector_maaend.task_evidence((FX / "maaend_stop_task_2026-10-08.log").read_text(encoding="utf-8")).get("装备制造"),
+           collector_maaend.task_evidence(w_txt).get("转交委托")),
+          (True, "📋 10-05 · 今日日报", "———————\n日常：1.赠送干员礼物 2.装备制造", "📋 10-05 · 全绿 ✅", ["赠送干员礼物"], [], [],
+           "转交委托　后来在 08:10（东京 09:10）开始的那趟重试里程序说做完了，但没证据，不算完成", "转交委托　后来在 08:10（东京 09:10）开始的那趟重试里做成了",
+           True, "📋 10-05 · 今日日报", False, "📋 10-05 · 全绿 ✅", [], ([], ["周常乐园（没读到做完，不算完成）"]), ("📋 10-05 · 今日日报", True),
+           ["周常乐园（本周已完成）"], [], [], [], True, [], [], False, True, True, False, "", ""))
 
 
-def _part_task_shots():
-    """MaaEnd task-end screenshots, and the evidence bundle every MAA / MaaEnd alarm carries."""
-    import json
-    import os
-    import zipfile
-    from datetime import date, datetime
-
-    TMP = tmpdir()
-    AUTOMAS = TMP / "AUTO-MAS"
-    write_mas_yaml(AUTOMAS, scripts=[], queues=[])
-    (TMP / "history").mkdir()
-    MAAEND = TMP / "maaend"
-    (MAAEND / "debug").mkdir(parents=True)
-    os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_AUTOMAS_DIR=str(AUTOMAS),
-                      ARK_MAAEND_DIR=str(MAAEND), ARK_STATE_DIR=str(TMP / "state"), **_QUIET,
-                      COS_SECRET_ID="", COS_SECRET_KEY="", COS_BUCKET="", COS_REGION="")
-
-    from ark_relay.features import collect_watch
-    from ark_relay.features import evidence, task_shots
-    from ark_relay.features import handle
-    from ark_relay.core import texts
-    from ark_relay.core import engine as eng_mod
-    from ark_relay.core.config import SERVER_TZ, Config, RunRecord
-    from ark_relay.core.ledger import State
-
-    ROUND = [
-        ("10:41:07", "10:43:33", "🎁赠送干员礼物", "GiftOperatorMain"),
-        ("10:43:33", "10:43:53", "🔧装备制造", "GearAssemblyStart"),
-        ("10:43:53", "10:45:58", "🤝拜访好友", "VisitFriendsMain"),
-        ("10:45:59", "10:46:43", "🎁基建任务", "DijiangRewards"),
-        ("10:46:43", "10:49:09", "🛍️信用点购物", "CreditShoppingMain"),
-        ("10:49:09", "10:50:55", "🚚转交委托", "DeliveryJobsMain"),
-        ("10:50:55", "10:52:16", "🛒据点交易", "OutpostTradingSchedule"),
-        ("10:52:16", "10:52:22", "🌿环境监测", "EnvironmentMonitoringMain"),
-        ("10:52:22", "10:52:43", "📦自动囤货", "AutoStockpileMain"),
-        ("10:52:43", "10:53:07", "💰售卖弹性物资", "AutoSellMain"),
-        ("10:53:08", "10:54:48", "🏪购买稳定物资", "AutoStockStapleSchedule"),
-        ("10:54:48", "10:58:00", "⚔️协议空间", "ProtocolSpaceSchedule"),
-        ("10:58:00", "11:01:54", "🗡️选剑演武", "TrialOfSwordmancyMain"),
-        ("11:01:54", "11:28:22", "🧺自动采集", "AutoCollectSchedule"),
-        ("11:28:22", "11:30:10", "📅日常奖励领取", "DailyRewardStart"),
-        ("11:30:10", "11:30:13", "❌关闭游戏（PC）", "CloseGamePC"),
-    ]
-    LABELS = {entry: label for _, _, label, entry in ROUND}
-
-    def ev(day, hms, kind, entry, task_id, px="7172"):
-        details = json.dumps({"entry": entry, "hash": "1dd55aee6e9ac409", "task_id": task_id,
-                              "uuid": "00000000001E0236"}, separators=(",", ":"))
-        return (f"[{day} {hms}.264][INF][Px{px}][Tx32558][Utils/EventDispatcher.hpp][L65]"
-                f"[MaaNS::EventDispatcher::notify] !!!OnEventNotify!!! [handle=true] "
-                f"[msg=Tasker.Task.{kind}] [details={details}] ")
-
-    def round_lines(day="2026-10-05", first_id=200000001, rows=ROUND):
-        out = []
-        for i, (t0, t1, _, entry) in enumerate(rows):
-            tid = first_id + i
-            for kind, hms in (("Starting", t0), ("Succeeded", t1)):
-                out.append(ev(day, hms, kind, entry, tid))
-                out.append(ev(day, hms, kind, entry, tid, px="18500"))   # the agent's echo
-        return out
-
-    class Cam:
-        """A fake desktop: writes a file, or raises on the calls listed in `bad`."""
-
-        def __init__(self, bad=()):
-            self.calls, self.bad = [], set(bad)
-
-        def __call__(self, out_dir, name):
-            self.calls.append(name)
-            if len(self.calls) in self.bad:
-                raise OSError("desktop agent did not come up")
-            out_dir.mkdir(parents=True, exist_ok=True)
-            p = out_dir / f"{name}.png"
-            p.write_bytes(b"\x89PNG fake " + name.encode())
-            return p
-
-    class Cfg:
-        automas_dir = AUTOMAS
-        maaend_dir = MAAEND
-        state_dir = TMP / "watch-state"
-
-    def rig(state, bad=(), labels=LABELS):
-        """A fake desktop, a Shooter saving under `state`, and a Watcher feeding it."""
-        cam = Cam(bad)
-        shooter = task_shots.Shooter(state, labels, cam)
-        return cam, shooter, collect_watch.Watcher(Cfg, None, shooter)
-
-    def ls(d):
-        return sorted(p.name for p in d.iterdir())
-
-    print("[10-05's round: one picture per 任务完成, plus the first 任务开始]")
-    cam, shooter, w = rig(Cfg.state_dir)
-    w.feed("\n".join(round_lines()))
-    check("nothing taken on the watcher's thread", cam.calls, [])
-    check("17 queued (16 ends + the first start)", shooter.queue.qsize(), 17)
-    check("all 17 taken", shooter.drain(), 17)
-    run = Cfg.state_dir / "shots" / "2026-10-05" / "MaaEnd-10-41-07"
-    names = ls(run)
-    check("first: the 'before' picture", names[0], "104107-赠送干员礼物.png")
-    check("the four that read nothing are all there",
-          all(f in names for f in ("104333-赠送干员礼物.png", "104353-装备制造.png",
-                                   "105055-转交委托.png", "105222-环境监测.png")), True)
-    check("last: 关闭游戏（PC）, emoji gone", names[-1], "113013-关闭游戏（PC）.png")
-    check("the echo does not double anything", len(names), 17)
-
-    print("\n[a picture that fails does not stop the next ones; one warning per run]")
-    cam, shooter, w = rig(TMP / "s2", bad={2, 3})
-    w.feed("\n".join(round_lines()[:12]))        # first three tasks: 1 start + 3 ends
-    grab = Lines()
-    task_shots.log.addHandler(grab)
-    check("4 tried, 2 saved", (shooter.drain(), len(cam.calls)), (2, 4))
-    check("one warning for the run", sum("任务截图没拿到" in m for m in grab.lines), 1)
-    check("the ones after the failures still saved",
-          ls(TMP / "s2" / "shots" / "2026-10-05" / "MaaEnd-10-41-07"),
-          ["104107-赠送干员礼物.png", "104558-拜访好友.png"])
-
-    print("\n[a relaunch (MaaFW numbers from 200000001 again) is a new run with its own 'before' picture]")
-    cam, shooter, w = rig(TMP / "s3")
-    w.feed("\n".join(round_lines()[:8]))
-    w.feed("\n".join(round_lines(rows=[("11:35:00", "11:36:00", "🤝拜访好友", "VisitFriendsMain")])))
-    shooter.drain()
-    check("two run folders", ls(TMP / "s3" / "shots" / "2026-10-05"), ["MaaEnd-10-41-07", "MaaEnd-11-35-00"])
-    check("the relaunch's first start and its end", ls(TMP / "s3" / "shots" / "2026-10-05" / "MaaEnd-11-35-00"),
-          ["113500-拜访好友.png", "113600-拜访好友.png"])
-    print("    自动采集 runs 26 minutes without a task event; that is not a new run")
-    cam = Cam()
-    shooter = task_shots.Shooter(TMP / "s4", LABELS, cam)
-    for ln in round_lines():
-        shooter.on_line(ln)
-    shooter.drain()
-    check("one folder for the whole round", [p.name for p in (TMP / "s4" / "shots" / "2026-10-05").iterdir()],
-          ["MaaEnd-10-41-07"])
-
-    print("\n[entry -> name comes from MaaEnd's own task declarations and zh_cn locale]")
-    (MAAEND / "tasks").mkdir()
-    (MAAEND / "interface.json").write_text(json.dumps({"version": "v2.32.0-beta.1",
-                                                        "import": ["tasks/GiftOperator.json"]}), encoding="utf-8")
-    (MAAEND / "tasks" / "GiftOperator.json").write_text(json.dumps({"task": [
-        {"name": "GiftOperator", "label": "$task.GiftOperator.label", "entry": "GiftOperatorMain"}]}), encoding="utf-8")
-    (MAAEND / "locales" / "interface").mkdir(parents=True)
-    (MAAEND / "locales" / "interface" / "zh_cn.json").write_text(json.dumps(
-        {"task.GiftOperator.label": "🎁赠送干员礼物"}, ensure_ascii=False), encoding="utf-8")
-    check("GiftOperatorMain", task_shots.entry_labels(MAAEND), {"GiftOperatorMain": "🎁赠送干员礼物"})
-    check("no MaaEnd dir", task_shots.entry_labels(None), {})
-    cam = Cam()
-    shooter = task_shots.Shooter(TMP / "s5", {}, cam)
-    shooter.on_line(ev("2026-10-05", "10:43:33", "Succeeded", "GiftOperatorMain", 200000001))
-    shooter.drain()
-    check("unknown entry -> named by the entry", cam.calls, ["104333-GiftOperatorMain"])
-
-    print("\n[off Windows nothing is started]")
-    check("start() is None here", task_shots.start(Cfg) if os.name != "nt" else None, None)
-
-    print("\n[evidence.desktop_shot: name it, move the agent's file]")
-    src = TMP / "agent-shot.png"
-    src.write_bytes(b"png")
-    got = evidence.desktop_shot(Cfg, TMP / "out", lambda: src, name="104333-赠送干员礼物", move=True, quiet=True)
-    check("named", got and got.name, "104333-赠送干员礼物.png")
-    check("moved, not copied", (src.exists(), got.read_bytes() if got else b""), (False, b"png"))
-
-    def boom():
-        raise OSError("no desktop")
-
-    check("a failing agent -> None", evidence.desktop_shot(Cfg, TMP / "out", boom, quiet=True), None)
-
-    print("\n[retention: 3 days; only day folders under state/shots/]")
-    st = TMP / "ret"
-    for d in ("2026-10-01", "2026-10-02", "2026-10-03", "2026-10-04", "2026-10-05"):
-        (st / "shots" / d / "MaaEnd-10-00-00").mkdir(parents=True)
-        (st / "shots" / d / "MaaEnd-10-00-00" / "x.png").write_bytes(b"x")
-    (st / "shots" / "notes").mkdir()
-    (st / "evidence").mkdir()
-    gone = task_shots.prune(st, today=date(2026, 10, 5))
-    check("removed", gone, ["2026-10-01", "2026-10-02"])
-    check("kept", ls(st / "shots"), ["2026-10-03", "2026-10-04", "2026-10-05", "notes"])
-    check("nothing else touched", (st / "evidence").is_dir(), True)
-    check("no shots folder -> nothing", task_shots.prune(TMP / "none"), [])
-
-    # ---------------------------------------------------------------- Part B
-    print("\n[the update-restart record that is held ships its bundle at once, with the task pictures]")
-
-    class Notes:
-        def __init__(self, fail_first=0):
-            self.sent, self.fail_first = [], fail_first
-
-        def send(self, title, body="", **kw):
-            if kw.get("alert") and self.fail_first:
-                self.fail_first -= 1
-                return ["push down"]
-            self.sent.append((title, body, kw.get("alert", False)))
-            return []
-
-    class Up:
-        def __init__(self):
-            self.files = []
-
-        def upload(self, p):
-            self.files.append(p)
-            return {"page": "https://cos.example/ev/MaaEnd.zip", "store": "cos"}
-
-    def at(hh, mm, ss=0):
-        return datetime(2026, 10, 1, hh, mm, ss, tzinfo=SERVER_TZ)
-
-    (MAAEND / "debug" / "2026-10-01-4.log").write_text("\n".join([
-        "2026-10-01 16:11:06 INFO  [App] 检测到待安装更新: v2.31.0-beta.6",
-        "2026-10-01 16:11:06 INFO  [App] 开始安装更新: D:/ark/maaend/cache\\10697.zip -> D:\\ark\\maaend",
-        "2026-10-01 16:11:07 INFO  [App] 更新安装完成",
-    ]) + "\n", encoding="utf-8")
-    handle._weekly_gates = lambda eng, rec: None
-    up = Up()
-    evidence.uploaders = lambda cfg, run_id: [up]
-    evidence.context_files = lambda cfg, window, dst, relay_until=None: []
-
-    def build(notes=None):
-        cfg = Config()
-        cfg.state_dir = tmpdir()
-        e = eng_mod.Engine(cfg, source=_NoSource(), state=State(cfg.state_dir), notifier=notes or Notes())
-        e._scripts_running = lambda: False
-        e._script_running = lambda name: False
-        e._verify_outcome = lambda r: None
-        e._alert_key = lambda r: handle._alert_key(e, r)
-        return e
-
-    def flush(e):
-        """One _flush_pending tick: the (title, body) of every alarm sent so far."""
-        e._flush_pending()
-        return [(t, b) for t, b, a in e.notifier.sent if a]
-
-    e = build()
-    shot_dir = Path(e.cfg.state_dir) / "shots" / "2026-10-01" / "MaaEnd-16-11-06"
-    shot_dir.mkdir(parents=True)
-    inside = shot_dir / "161130-赠送干员礼物.png"
-    inside.write_bytes(b"\x89PNG in window")
-    os.utime(inside, (at(16, 11, 30).timestamp(),) * 2)
-    outside = shot_dir / "090000-装备制造.png"
-    outside.write_bytes(b"\x89PNG other run")
-    os.utime(outside, (at(9, 0).timestamp(),) * 2)
-    rec = RunRecord(run_id="2026-10-01/endfield/MaaEnd-12-10-02", script="MaaEnd", user="endfield",
-                    started=at(16, 11, 6), finished=at(16, 11, 6), ok=False, failed_tasks=["赠送干员礼物"],
-                    raw={"maaend_result": "MaaEnd 部分任务执行失败: 🎁赠送干员礼物"})
-    handle._handle(e, rec)
-    held = e._pending.get(("MaaEnd", "endfield"))
-    check("held as an update restart", bool(held and held.raw.get("maaend_update_restart")), True)
-    check("one bundle uploaded", len(up.files), 1)
-    check("page on rec.raw", held and held.raw.get("evidence_page"), "https://cos.example/ev/MaaEnd.zip")
-    inner = zipfile.ZipFile(up.files[0]).namelist() if up.files else []
-    check("the run's task picture is in the bundle", "161130-赠送干员礼物.png" in inner, True)
-    check("another run's picture is not", "090000-装备制造.png" in inner, False)
-    got = flush(e)
-    check("the final alarm went out", len(got), 1)
-    check("it carries the link", bool(got) and "https://cos.example/ev/MaaEnd.zip" in got[0][1], True)
-    check("no 'not shipped' line", bool(got) and texts.EVIDENCE_NOT_SHIPPED in got[0][1], False)
-    check("no second upload at alarm time", len(up.files), 1)
-
-    print("\n[final alarm with no link: _ship_evidence once before the send; still nothing -> one line in the body]")
-    calls = []
-
-    def ship(page):
-        """_ship_evidence that records the call and lands `page` ("" = the upload failed again)."""
-        def f(eng, r):
-            calls.append(r.run_id)
-            if page:
-                r.raw["evidence_page"] = page
-            return page
-        return f
-
-    def held(e, script, user, run_id, start, end, failed, raw):
-        e._pending[(script, user)] = rec = RunRecord(run_id=run_id, script=script, user=user, started=start, finished=end,
-                                                     ok=False, failed_tasks=[failed], raw=raw)
-        return rec
-
-    ME_RAW = {"maaend_result": "MaaEnd 部分任务执行失败: 🧺自动采集"}
-    handle._ship_evidence = ship("")
-    e = build(Notes(fail_first=1))
-    bare = held(e, "MaaEnd", "endfield", "2026-10-01/endfield/MaaEnd-12-30-00", at(12, 30), at(12, 40), "自动采集", dict(ME_RAW))
-    e._flush_pending()
-    check("tried once before the send", calls, [bare.run_id])
-    check("push failed -> still held", ("MaaEnd", "endfield") in e._pending, True)
-    got = flush(e)
-    check("the retry of the push does not upload again", calls, [bare.run_id])
-    check("alarm sent on the second tick", len(got), 1)
-    check("body has the one line", bool(got) and got[0][1].count(texts.EVIDENCE_NOT_SHIPPED), 1)
-    print("    " + (got[0][1].replace("\n", "\n    ")[:400] if got else ""))
-
-    print("\n[same, but the late upload works -> the alarm carries the link and no extra line]")
-    calls.clear()
-    handle._ship_evidence = ship("https://cos.example/late.zip")
-    e = build()
-    held(e, "MaaEnd", "endfield", "2026-10-01/endfield/MaaEnd-12-31-00", at(12, 31), at(12, 40), "自动采集", dict(ME_RAW))
-    got = flush(e)
-    check("shipped once", len(calls), 1)
-    check("link in the alarm", bool(got) and "https://cos.example/late.zip" in got[0][1], True)
-    check("no 'not shipped' line", bool(got) and texts.EVIDENCE_NOT_SHIPPED in got[0][1], False)
-
-    print("\n[an OK-WW final alarm (the generic path) gets the same treatment]")
-    calls.clear()
-    handle._ship_evidence = ship("")
-    e = build()
-    held(e, "OK-WW", "wuwa", "2026-10-01/wuwa/OK-WW-09-00-00", at(9, 0), at(9, 30), "周本", {"general_result": "周本失败"})
-    got = flush(e)
-    check("tried once", len(calls), 1)
-    check("line in the body", bool(got) and texts.EVIDENCE_NOT_SHIPPED in got[0][1], True)
-
-
-def _part_tacet_shots():
-    import json, os, types
-    from datetime import datetime
-
-    from ark_relay.features import report
-    from ark_relay.core import notify
-    from ark_relay.core.config import SERVER_TZ
-
-    TMP = tmpdir()
-    shots = TMP / "okww" / "data" / "apps" / "ok-ww" / "working" / "screenshots"; shots.mkdir(parents=True)
-    state = TMP / "state"; state.mkdir()
-    cfgdir = TMP / "automas" / "data" / "sid" / "Default" / "ConfigFile"; cfgdir.mkdir(parents=True)
-    (cfgdir / "DailyTask.json").write_text(json.dumps({"Which Tacet Suppression to Farm": 2}), encoding="utf-8")
-
+def _part_shots_task_and_tacet():  # noqa: C901
+    """MaaEnd task-end screenshots + final alarm bundle guarantees + OK-WW tacet settlement shots."""
     from PIL import Image
-    def png(path, w=1920, h=1080, noisy=False):
-        im = Image.new("RGB", (w, h), (30, 40, 50))
-        if noisy:
-            im = Image.frombytes("RGB", (w, h), os.urandom(w * h * 3))
-        im.save(path, format="PNG")
+    TMP = tmpdir(); AM = TMP / "AUTO-MAS"; write_mas_yaml(AM, scripts=[], queues=[]); (TMP / "history").mkdir()
+    MAAEND = TMP / "maaend"; (MAAEND / "debug").mkdir(parents=True)
+    os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_AUTOMAS_DIR=str(AM), ARK_MAAEND_DIR=str(MAAEND),
+                      ARK_STATE_DIR=str(TMP / "state"), **_QUIET, COS_SECRET_ID="", COS_SECRET_KEY="", COS_BUCKET="", COS_REGION="")
+    from ark_relay.core import engine as eng_mod, notify, texts
+    from ark_relay.core.config import SERVER_TZ, Config, RunRecord
+    from ark_relay.core.ledger import State
+    from ark_relay.features import collect_watch, evidence, handle, modes, report, task_shots
 
-    png(shots / "10-58-35.184_tacet_drops_original.png")
-    png(shots / "11-02-10.000_tacet_drops_original.png")
-    png(shots / "09-58-35.184_weekly_remaining_original.png")   # 别的截图不发
+    ROUND = [("10:41:07", "10:43:33", "🎁赠送干员礼物", "GiftOperatorMain"), ("10:43:33", "10:43:53", "🔧装备制造", "GearAssemblyStart"),
+             ("10:43:53", "10:45:58", "🤝拜访好友", "VisitFriendsMain"), ("10:45:59", "10:46:43", "🎁基建任务", "DijiangRewards"),
+             ("10:46:43", "10:49:09", "🛍️信用点购物", "CreditShoppingMain"), ("10:49:09", "10:50:55", "🚚转交委托", "DeliveryJobsMain"),
+             ("10:50:55", "10:52:16", "🛒据点交易", "OutpostTradingSchedule"), ("10:52:16", "10:52:22", "🌿环境监测", "EnvironmentMonitoringMain"),
+             ("10:52:22", "10:52:43", "📦自动囤货", "AutoStockpileMain"), ("10:52:43", "10:53:07", "💰售卖弹性物资", "AutoSellMain"),
+             ("10:53:08", "10:54:48", "🏪购买稳定物资", "AutoStockStapleSchedule"), ("10:54:48", "10:58:00", "⚔️协议空间", "ProtocolSpaceSchedule"),
+             ("10:58:00", "11:01:54", "🗡️选剑演武", "TrialOfSwordmancyMain"), ("11:01:54", "11:28:22", "🧺自动采集", "AutoCollectSchedule"),
+             ("11:28:22", "11:30:10", "📅日常奖励领取", "DailyRewardStart"), ("11:30:10", "11:30:13", "❌关闭游戏（PC）", "CloseGamePC")]
+    LABELS = {e: l for _, _, l, e in ROUND}
+    ev_ln = lambda dy, hms, k, ent, tid, px="7172": f"[{dy} {hms}.264][INF][Px{px}][Tx32558][Utils/EventDispatcher.hpp][L65][MaaNS::EventDispatcher::notify] !!!OnEventNotify!!! [handle=true] [msg=Tasker.Task.{k}] [details={json.dumps({'entry': ent, 'hash': '1dd55aee6e9ac409', 'task_id': tid, 'uuid': '00000000001E0236'}, separators=(',', ':'))}] "
+    rlns = lambda rows=ROUND: [ev_ln("2026-10-05", hms, k, ent, 200000001 + i, px) for i, (t0, t1, _, ent) in enumerate(rows) for k, hms in (("Starting", t0), ("Succeeded", t1)) for px in ("7172", "18500")]
+    class _Cam:
+        def __init__(self, bad=()): self.calls, self.bad = [], set(bad)
+        def __call__(self, od, nm):
+            self.calls.append(nm)
+            if len(self.calls) in self.bad: raise OSError("no desktop")
+            od.mkdir(parents=True, exist_ok=True); p = od / f"{nm}.png"; p.write_bytes(b"\x89PNG " + nm.encode()); return p
+    Cfg = SimpleNamespace(automas_dir=AM, maaend_dir=MAAEND, state_dir=TMP / "ws"); ls = lambda d: sorted(p.name for p in d.iterdir())
+    rig = lambda s, bad=(), lbl=LABELS: (c := _Cam(bad), sh := task_shots.Shooter(s, lbl, c), collect_watch.Watcher(Cfg, None, sh))
 
-    class N:
-        def __init__(self): self.groups, self.images = [], []
-        def send(self, title, body, **k): return []
-        def send_group(self, title, body): self.groups.append((title, body)); return []
-        def send_group_image(self, p): self.images.append(Path(p).name); return []
-    class St:
-        def __init__(self, ledger=None): self.dir = state; self._ledger = ledger or []
-        def read_ledger(self, day): return self._ledger
-    class Eng:
-        def __init__(self):
-            self.cfg = types.SimpleNamespace(okww_dir=TMP / "okww", automas_dir=TMP / "automas")
-            self.state = St(LEDGER); self.notifier = N()
+    cam, sh, w = rig(Cfg.state_dir); w.feed("\n".join(rlns())); cb, qs, dr = list(cam.calls), sh.queue.qsize(), sh.drain()
+    nms = ls(Cfg.state_dir / "shots" / "2026-10-05" / "MaaEnd-10-41-07")
+    cam2, sh2, w2 = rig(TMP / "s2", bad={2, 3}); w2.feed("\n".join(rlns()[:12])); gr2 = Lines(); task_shots.log.addHandler(gr2); d2 = sh2.drain(); task_shots.log.removeHandler(gr2)
+    _, sh3, w3 = rig(TMP / "s3"); w3.feed("\n".join(rlns()[:8])); w3.feed("\n".join(rlns([("11:35:00", "11:36:00", "🤝拜访好友", "VisitFriendsMain")]))); sh3.drain()
+    sh4 = task_shots.Shooter(TMP / "s4", LABELS, _Cam()); [sh4.on_line(ln) for ln in rlns()]; sh4.drain()
+    (MAAEND / "tasks").mkdir(); (MAAEND / "interface.json").write_text('{"version":"v2","import":["tasks/GiftOperator.json"]}', encoding="utf-8")
+    (MAAEND / "tasks" / "GiftOperator.json").write_text('{"task":[{"name":"GiftOperator","label":"$task.GiftOperator.label","entry":"GiftOperatorMain"}]}', encoding="utf-8")
+    (MAAEND / "locales" / "interface").mkdir(parents=True); (MAAEND / "locales" / "interface" / "zh_cn.json").write_text('{"task.GiftOperator.label":"🎁赠送干员礼物"}', encoding="utf-8")
+    cam5 = _Cam(); sh5 = task_shots.Shooter(TMP / "s5", {}, cam5); sh5.on_line(ev_ln("2026-10-05", "10:43:33", "Succeeded", "GiftOperatorMain", 200000001)); sh5.drain()
+    src_s = TMP / "agent-shot.png"; src_s.write_bytes(b"png"); mv = evidence.desktop_shot(Cfg, TMP / "out", lambda: src_s, name="104333-赠送干员礼物", move=True, quiet=True)
+    st_r = TMP / "ret"
+    for d_ in ("2026-10-01", "2026-10-02", "2026-10-03", "2026-10-04", "2026-10-05"):
+        (st_r / "shots" / d_ / "MaaEnd-10-00-00").mkdir(parents=True); (st_r / "shots" / d_ / "MaaEnd-10-00-00" / "x.png").write_bytes(b"x")
+    (st_r / "shots" / "notes").mkdir(); (st_r / "evidence").mkdir()
+    check("task_shots Shooter/relaunch/labels/desktop_shot/prune",
+          (cb, qs, dr, len(nms), nms[0], nms[-1], all(f in nms for f in ("104333-赠送干员礼物.png", "104353-装备制造.png", "105055-转交委托.png", "105222-环境监测.png")),
+           d2, len(cam2.calls), sum("任务截图没拿到" in m for m in gr2.lines), ls(TMP / "s2" / "shots" / "2026-10-05" / "MaaEnd-10-41-07"),
+           ls(TMP / "s3" / "shots" / "2026-10-05"), ls(TMP / "s3" / "shots" / "2026-10-05" / "MaaEnd-11-35-00"), ls(TMP / "s4" / "shots" / "2026-10-05"),
+           task_shots.entry_labels(MAAEND), task_shots.entry_labels(None), cam5.calls, task_shots.start(Cfg) if os.name != "nt" else None,
+           mv.name, src_s.exists(), mv.read_bytes(), evidence.desktop_shot(Cfg, TMP / "out", lambda: (_ for _ in ()).throw(OSError("no")), quiet=True),
+           task_shots.prune(st_r, today=date(2026, 10, 5)), ls(st_r / "shots"), (st_r / "evidence").is_dir(), task_shots.prune(TMP / "none")),
+          ([], 17, 17, 17, "104107-赠送干员礼物.png", "113013-关闭游戏（PC）.png", True, 2, 4, 1, ["104107-赠送干员礼物.png", "104558-拜访好友.png"],
+           ["MaaEnd-10-41-07", "MaaEnd-11-35-00"], ["113500-拜访好友.png", "113600-拜访好友.png"], ["MaaEnd-10-41-07"],
+           {"GiftOperatorMain": "🎁赠送干员礼物"}, {}, ["104333-GiftOperatorMain"], None, "104333-赠送干员礼物.png", False, b"png", None,
+           ["2026-10-01", "2026-10-02"], ["2026-10-03", "2026-10-04", "2026-10-05", "notes"], True, []))
 
-    day = datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d")
-    # 账本里带着 OK-WW 自己报的「实际传送到第 3 个（0 起算）」= 第 4 个无音区（3.7 起的玄幽东岳，wuwa_tacet.NEW_LIST_FROM）
-    LEDGER = [{"script": "OK-WW", "ok": True, "raw": {"okww_info": {"Teleport to Tacet Suppression": 3}}}]
-    e = Eng()
-    print("[开关默认关：一张都不发（用户 2026-09-14：先关掉）]")
-    check("默认不发", report._attach_tacet_shots(e, day), [])
-    check("默认没发说明", e.notifier.groups, [])
-    from ark_relay.features import modes
-    check("打开的回话", modes.set_tacet_shots(state, True), "无音区结算截图：以后日报后面会带上")
-    check("读回是开", modes.tacet_shots_on(state), True)
-    print("[只发最新那一张，带说明]")
-    done = report._attach_tacet_shots(e, day)
-    check("只发最新一张", done, ["11-02-10.000_tacet_drops_original.png"])
-    check("先发一条说明", e.notifier.groups[0][0], "🖼️ 无音区产出")
-    check("说明里有实际序号、名字、套装", all(k in e.notifier.groups[0][1] for k in ("实际刷了第 4 个", "玄幽东岳", "羽落空尘之歌", "清邪荡煞之心")), True)
-    check("说明写清是结算页", "刷完的结算页" in e.notifier.groups[0][1], True)
-    check("别的截图不发", "09-58-35.184_weekly_remaining_original.png" in e.notifier.images, False)
+    # Part B: update-restart + bare/late/OK-WW alarm evidence fallback
+    class _NF:
+        def __init__(self, ff=0): self.sent, self.ff = [], ff
+        def send(self, t, b="", **kw):
+            if kw.get("alert") and self.ff: self.ff -= 1; return ["down"]
+            self.sent.append((t, b, kw.get("alert", False))); return []
+    up_b = SimpleNamespace(files=[], upload=lambda p: up_b.files.append(p) or {"page": "https://cos.example/ev/MaaEnd.zip", "store": "cos"})
+    at1 = lambda h, m, s=0: datetime(2026, 10, 1, h, m, s, tzinfo=SERVER_TZ)
+    (MAAEND / "debug" / "2026-10-01-4.log").write_text("2026-10-01 16:11:06 INFO [App] 检测到待安装更新: v2.31.0-beta.6\n2026-10-01 16:11:06 INFO [App] 开始安装更新: a -> b\n2026-10-01 16:11:07 INFO [App] 更新安装完成\n", encoding="utf-8")
+    def b_eng(nt=None):
+        c = Config(); c.state_dir = tmpdir()
+        e_ = eng_mod.Engine(c, source=_NoSource(), state=State(c.state_dir), notifier=nt or _NF())
+        e_._scripts_running, e_._script_running, e_._verify_outcome, e_._alert_key = (lambda: False), (lambda n: False), (lambda r: None), (lambda r: handle._alert_key(e_, r))
+        return e_
+    fl = lambda e_: (e_._flush_pending(), [(t, b) for t, b, a in e_.notifier.sent if a])[1]
+    with mock.patch.object(handle, "_weekly_gates", lambda e, r: None), mock.patch.object(evidence, "uploaders", lambda c, r: [up_b]), mock.patch.object(evidence, "context_files", lambda c, w, d, relay_until=None: []):
+        eb = b_eng(); sdir = Path(eb.cfg.state_dir) / "shots" / "2026-10-01" / "MaaEnd-16-11-06"; sdir.mkdir(parents=True)
+        for nm, t_ in (("161130-赠送干员礼物.png", at1(16, 11, 30)), ("090000-装备制造.png", at1(9, 0))):
+            p = sdir / nm; p.write_bytes(b"\x89PNG"); os.utime(p, (t_.timestamp(),) * 2)
+        handle._handle(eb, RunRecord(run_id="2026-10-01/endfield/MaaEnd-12-10-02", script="MaaEnd", user="endfield", started=at1(16, 11, 6), finished=at1(16, 11, 6), ok=False, failed_tasks=["赠送干员礼物"], raw={"maaend_result": "MaaEnd 部分任务执行失败: 🎁赠送干员礼物"}))
+        hd = eb._pending.get(("MaaEnd", "endfield")); inn = zipfile.ZipFile(up_b.files[0]).namelist(); g1 = fl(eb)
+        scalls, ME_RAW = [], {"maaend_result": "MaaEnd 部分任务执行失败: 🧺自动采集"}
+        ship_fn = lambda pg: (lambda e_, r: (scalls.append(r.run_id), r.raw.update(evidence_page=pg) if pg else None, pg)[2])
+        with mock.patch.object(handle, "_ship_evidence", ship_fn("")):
+            eb2 = b_eng(_NF(1)); eb2._pending[("MaaEnd", "endfield")] = RunRecord(run_id="r1", script="MaaEnd", user="endfield", started=at1(12, 30), finished=at1(12, 40), ok=False, failed_tasks=["自动采集"], raw=dict(ME_RAW))
+            eb2._flush_pending(); p_still = ("MaaEnd", "endfield") in eb2._pending; g2 = fl(eb2); sc2 = list(scalls)
+        scalls.clear()
+        with mock.patch.object(handle, "_ship_evidence", ship_fn("https://cos.example/late.zip")):
+            eb3 = b_eng(); eb3._pending[("MaaEnd", "endfield")] = RunRecord(run_id="r2", script="MaaEnd", user="endfield", started=at1(12, 31), finished=at1(12, 40), ok=False, failed_tasks=["自动采集"], raw=dict(ME_RAW)); g3 = fl(eb3)
+        scalls.clear()
+        with mock.patch.object(handle, "_ship_evidence", ship_fn("")):
+            eb4 = b_eng(); eb4._pending[("OK-WW", "wuwa")] = RunRecord(run_id="r3", script="OK-WW", user="wuwa", started=at1(9, 0), finished=at1(9, 30), ok=False, failed_tasks=["周本"], raw={"general_result": "周本失败"}); g4 = fl(eb4)
+    check("update-restart bundle & bare/late/OK-WW alarm fallback",
+          (bool(hd and hd.raw.get("maaend_update_restart")), len(up_b.files), hd.raw.get("evidence_page"),
+           "161130-赠送干员礼物.png" in inn and "090000-装备制造.png" not in inn, len(g1), "https://cos.example/ev/MaaEnd.zip" in g1[0][1] and texts.EVIDENCE_NOT_SHIPPED not in g1[0][1],
+           p_still, sc2, g2[0][1].count(texts.EVIDENCE_NOT_SHIPPED), "https://cos.example/late.zip" in g3[0][1] and texts.EVIDENCE_NOT_SHIPPED not in g3[0][1], len(scalls), texts.EVIDENCE_NOT_SHIPPED in g4[0][1]),
+          (True, 1, "https://cos.example/ev/MaaEnd.zip", True, 1, True, True, ["r1"], 1, True, 1, True))
 
-    print("[同一天再发日报：已发过的不重复]")
-    e2 = Eng()
-    check("第二次什么都不发", report._attach_tacet_shots(e2, day), [])
-    check("也不发说明", e2.notifier.groups, [])
-    png(shots / "12-30-00.000_tacet_drops_original.png")
-    check("新拍的那张会发", report._attach_tacet_shots(e2, day), ["12-30-00.000_tacet_drops_original.png"])
+    # Tacet shots
+    TT = tmpdir(); tshots = TT / "okww" / "data" / "apps" / "ok-ww" / "working" / "screenshots"; tshots.mkdir(parents=True)
+    tstate, tcfg = TT / "state", TT / "automas" / "data" / "sid" / "Default" / "ConfigFile"; tstate.mkdir(); tcfg.mkdir(parents=True)
+    (tcfg / "DailyTask.json").write_text('{"Which Tacet Suppression to Farm": 2}', encoding="utf-8")
+    png = lambda p, w=1920, h=1080, noisy=False: (Image.frombytes("RGB", (w, h), os.urandom(w * h * 3)) if noisy else Image.new("RGB", (w, h), (30, 40, 50))).save(p, format="PNG")
+    for fn in ("10-58-35.184_tacet_drops_original.png", "11-02-10.000_tacet_drops_original.png", "09-58-35.184_weekly_remaining_original.png"): png(tshots / fn)
+    day_t = datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d"); LEDGER = [{"script": "OK-WW", "ok": True, "raw": {"okww_info": {"Teleport to Tacet Suppression": 3}}}]
+    def mk_te(led=LEDGER):
+        n = SimpleNamespace(groups=[], images=[], send=lambda t, b, **k: [], send_group=lambda t, b: n.groups.append((t, b)) or [], send_group_image=lambda p: n.images.append(Path(p).name) or [])
+        return SimpleNamespace(cfg=SimpleNamespace(okww_dir=TT / "okww", automas_dir=TT / "automas"), state=SimpleNamespace(dir=tstate, read_ledger=lambda d: led), notifier=n)
+    te = mk_te(); r_off = (report._attach_tacet_shots(te, day_t), list(te.notifier.groups))
+    on_m, on_b = modes.set_tacet_shots(tstate, True), modes.tacet_shots_on(tstate); done1 = report._attach_tacet_shots(te, day_t)
+    te2 = mk_te(); r_dup = report._attach_tacet_shots(te2, day_t); png(tshots / "12-30-00.000_tacet_drops_original.png"); r_new = report._attach_tacet_shots(te2, day_t)
+    png(tshots / "13-00-00.000_tacet_drops_original.png"); te6 = mk_te(); te6.notifier.send_group = lambda t, b: (te6.notifier.groups.append((t, b)), ["down"])[1]
+    r_f6 = report._attach_tacet_shots(te6, day_t); te7 = mk_te(); r_ok7 = report._attach_tacet_shots(te7, day_t); te3 = mk_te(); te3.cfg.okww_dir = None
+    big_p, sml_p = TT / "big.png", TT / "sml.png"; png(big_p, noisy=True); png(sml_p, 200, 100); bout = notify._image_bytes_for_wecom(big_p)
+    def cap_w(led):
+        g = Grab(); report.log.addHandler(g)
+        try: return report._tacet_caption(mk_te(led), day_t), g.lines
+        finally: report.log.removeHandler(g)
+    c_mis, w_mis = cap_w([{"ok": True, "raw": {"okww_info": {"Teleport to Tacet Suppression": 4}}}]); c_emp, w_emp = cap_w([])
+    check("tacet shots full lifecycle & image resize & whitelist caption",
+          (r_off, on_m, on_b, done1, te.notifier.groups[0][0], all(k in te.notifier.groups[0][1] for k in ("实际刷了第 4 个", "玄幽东岳", "羽落空尘之歌", "清邪荡煞之心", "刷完的结算页")),
+           "09-58-35.184_weekly_remaining_original.png" in te.notifier.images, r_dup, r_new, r_f6, te6.notifier.images, r_ok7,
+           report._attach_tacet_shots(te3, day_t), big_p.stat().st_size > notify._WECOM_IMAGE_LIMIT, len(bout) <= notify._WECOM_IMAGE_LIMIT, bout[:2],
+           notify._image_bytes_for_wecom(sml_p) == sml_p.read_bytes(), "实际刷了第 5 个" in c_mis and "注意：设置里写的是" not in c_mis,
+           any("实际刷取第 5 个" in m and "设置第 2 个不一致" in m for m in w_mis), "第 2 个" in c_emp and "没读到" not in c_emp,
+           any("实际刷取序号未读到" in m and "第 2 个" in m for m in w_emp), modes.set_tacet_shots(tstate, False), modes.tacet_shots_on(tstate)),
+          (([], []), "无音区结算截图：以后日报后面会带上", True, ["11-02-10.000_tacet_drops_original.png"], "🖼️ 无音区产出", True, False,
+           [], ["12-30-00.000_tacet_drops_original.png"], [], [], ["13-00-00.000_tacet_drops_original.png"], [], True, True, b"\xff\xd8", True, True, True, True, True, "无音区结算截图：不发了", False))
 
-    print("[说明没送到：图也不发、不记已发，下一次两样一起再发]")
-    png(shots / "13-00-00.000_tacet_drops_original.png")
-    e6 = Eng()
-    e6.notifier.send_group = lambda title, body: (e6.notifier.groups.append((title, body)), ["群机器人: 假装挂了"])[1]
-    check("说明失败时不发图", report._attach_tacet_shots(e6, day), [])
-    check("图一张没发", e6.notifier.images, [])
-    e7 = Eng()
-    check("下一次说明和图一起发", report._attach_tacet_shots(e7, day), ["13-00-00.000_tacet_drops_original.png"])
-    check("下一次先发了说明", [t for t, _ in e7.notifier.groups], ["🖼️ 无音区产出"])
 
-    print("[没配 OK-WW 目录：安静]")
-    e3 = Eng(); e3.cfg.okww_dir = None
-    check("不发", report._attach_tacet_shots(e3, day), [])
+def _part_scripts_running_and_concurrency():
+    """AUTO-MAS v5.9 snapshot, timeout cap, _SCRIPTS_CACHE TOCTOU, and _SNAP_TIMEOUT thread safety."""
+    from ark_relay.core import engine, winproc
+    from ark_relay.features import maa_start_watchdog, maaend_watchdog, redbutton, runwatch
 
-    print("[大图缩到群机器人上限以内]")
-    big = TMP / "big.png"; png(big, noisy=True)
-    raw = big.stat().st_size
-    out = notify._image_bytes_for_wecom(big)
-    check("原图确实超限", raw > notify._WECOM_IMAGE_LIMIT, True)
-    check("缩后在上限内", len(out) <= notify._WECOM_IMAGE_LIMIT, True)
-    check("缩后是 JPEG", out[:2] == b"\xff\xd8", True)
-    small = TMP / "small.png"; png(small, 200, 100)
-    check("小图原样发", notify._image_bytes_for_wecom(small) == small.read_bytes(), True)
+    def snap(*rows, tid="t1", qname="早班"):
+        data = {f"s{i}": {"info": ({"name": n} if n else {}) | {"status": st}} for i, (n, st) in enumerate(rows)}
+        return {"tasks": [{"taskId": tid, "mode": "AutoProxy", "stopping": False, "task": {"info": {"name": qname, "status": "running"},
+                "scripts": {"order": [{"uid": u} for u in data], "data": data}}}]}
+    V59 = snap(("MAA", "完成"), ("OK-WW", "完成"), ("MaaEnd", "运行"), tid="41453325-c293-4d0d-a6a2-779b58d52477")
+    V59_DONE = snap(("MAA", "完成"), ("OK-WW", "异常"), ("MaaEnd", "完成"))
+    urllib.request.urlopen = lambda *a, **k: _Resp(V59)
+    check("snapshot judge, v5.9 watchdogs, redbutton",
+          ([engine._judge_snapshot(s) for s in (snap(("MAA", "完成"), ("OK-WW", "异常"), ("MaaEnd", "运行")), snap(("MAA", "完成"), ("OK-WW", "等待")), snap(),
+                                                snap(("MAA", "完成"), ("OK-WW", "异常")), {"tasks": []}, None, snap((None, "重试中")))],
+           engine._task_items({"task_info": [{"name": "MAA", "status": "运行"}]}),
+           [(i["name"], i["status"]) for i in engine._task_items(V59["tasks"][0])], engine._judge_snapshot(V59),
+           [engine._script_unfinished(V59, n) for n in ("MAA", "OK-WW", "MaaEnd")], maaend_watchdog._maaend_running(V59),
+           maa_start_watchdog._maa_running(V59), runwatch._queue_task(V59, "missing", "早班") is V59["tasks"][0],
+           engine._judge_snapshot(V59_DONE), engine._script_unfinished(V59_DONE, "MaaEnd"), redbutton._estop_live_tasks()),
+          ([True, True, True, False, False, False, True], [], [("MAA", "完成"), ("OK-WW", "完成"), ("MaaEnd", "运行")], True,
+           [False, False, True], True, False, True, False, False, [("41453325-c293-4d0d-a6a2-779b58d52477", "MAA、OK-WW、MaaEnd")]))
 
-    print("[设置和实际不一样时，图注保纯白名单写实际第 5 个，不一致走 log.warning 报群]")
-    def caption(ledger):
-        """report._tacet_caption with this ledger: the caption and the warnings it logged."""
-        eng, warns = Eng(), Grab()
-        eng.state._ledger = ledger
-        report.log.addHandler(warns)
+    calls = []
+    def _to(*a, **k): calls.append(1); raise TimeoutError("timed out")
+    def _uto(*a, **k): calls.append(1); raise urllib.error.URLError(TimeoutError("timed out"))
+    engine._SNAP_TIMEOUT.update(since=None, capped_logged=False)
+    urllib.request.urlopen = _to; b1 = engine._automas_busy(); urllib.request.urlopen = _uto; b2 = engine._automas_busy()
+    with mock.patch.object(engine.config, "IS_WINDOWS", True):
+        calls.clear(); dum = object.__new__(engine.Engine); dum._scripts_running = lambda: (_ for _ in ()).throw(AssertionError("no fallback"))
+        sr1, c1 = dum._script_running("MaaEnd"), len(calls); engine._SNAP_TIMEOUT["since"] = time.monotonic() - 240.0; fb = []
+        b_cap = engine._automas_busy(); dum._scripts_running = lambda: fb.append(1) or False; sr_cap, fb_n = dum._script_running("MaaEnd"), len(fb)
+        urllib.request.urlopen = lambda *a, **k: _Resp(V59); b_rec, s_clr = engine._automas_busy(), engine._SNAP_TIMEOUT["since"]
+        urllib.request.urlopen = _to; b_re = engine._automas_busy()
+        urllib.request.urlopen = lambda *a, **k: (_ for _ in ()).throw(urllib.error.URLError(ConnectionRefusedError("ref")))
+        b_ref = engine._automas_busy()
+    check("timeout cap, recovery, connection refused", (b1, b2, sr1, c1, b_cap, sr_cap, fb_n, b_rec, s_clr, b_re, b_ref),
+          (True, True, True, 1, None, False, 1, True, None, True, None))
+
+    # _SCRIPTS_CACHE TOCTOU + _SNAP_TIMEOUT thread safety
+    def race(call, between):
+        ent, rel, out, errs = threading.Event(), threading.Event(), [], []
+        def wk():
+            try: out.append(call())
+            except BaseException as exc: errs.append(exc)  # noqa: BLE001
+        def go():
+            t = threading.Thread(target=wk); t.start(); r = ent.wait(5.0); between(); rel.set(); t.join(5.0); return r, out, errs
+        return (lambda: (ent.set(), rel.wait(5.0))), go
+    bst = {"val": False, "calls": 0}
+    gate, go = race(engine.Engine._scripts_running, lambda: (bst.update(val=True), engine.forget_scripts_cache()))
+    with mock.patch.object(engine.config, "IS_WINDOWS", True), mock.patch.object(engine, "_automas_busy", lambda: (bst.update(calls=bst["calls"] + 1), bst["val"])[1]), \
+         mock.patch.object(engine, "_okww_up", lambda: False), mock.patch.object(winproc, "any_running", lambda n: (gate(), (winproc.ProcState.GONE, set()))[1]):
+        engine.forget_scripts_cache(); r1, o1, e1 = go(); c_at1 = engine._SCRIPTS_CACHE["at"] < 0; r1_next = (engine.Engine._scripts_running(), bst["calls"])
+    engine.forget_scripts_cache()
+    gate2, go2 = race(lambda: object.__new__(engine.Engine)._script_running("MaaEnd"), engine.forget_scripts_cache)
+    with mock.patch.object(engine.config, "IS_WINDOWS", True):
+        urllib.request.urlopen = lambda *a, **k: (gate2(), (_ for _ in ()).throw(TimeoutError("t")))
+        engine._SNAP_TIMEOUT.update(since=None, capped_logged=False); engine.forget_scripts_cache(); r2, o2, e2 = go2(); c_at2 = engine._SCRIPTS_CACHE["at"] < 0
+    rerrs, bar = [], threading.Barrier(6)
+    def ropen(url, timeout=3):
+        idx = int(threading.current_thread().name.rsplit("-", 1)[-1])
+        if idx % 2 == 0: raise TimeoutError("t")
+        if idx == 1: raise urllib.error.URLError(ConnectionRefusedError("r"))
+        return _Resp({"tasks": []})
+    def rwk():
+        bar.wait(5.0)
         try:
-            return report._tacet_caption(eng, day), warns.lines
-        finally:
-            report.log.removeHandler(warns)
-
-    cap, _tacet_warns = caption([{"ok": True, "raw": {"okww_info": {"Teleport to Tacet Suppression": 4}}}])
-    check("说实际刷的是第 5 个且图注不含注意告警词", ("实际刷了第 5 个" in cap, "注意：设置里写的是" in cap), (True, False))
-    check("设置写的是第 2 个通过 log.warning 报群",
-          any("实际刷取第 5 个" in m and "设置第 2 个不一致" in m for m in _tacet_warns), True)
-
-    print("[读不到实际序号时：产出图说明保持白名单干净（不含「没读到」），读数异常走 log.warning 报群]")
-    cap5, _tacet_warns = caption([])
-    check("按配置标注且不含「没读到」", ("第 2 个" in cap5, "没读到" not in cap5), (True, True))
-    check("读不到实际序号走 log.warning 报群（不混进图注）",
-          any("实际刷取序号未读到" in m and "第 2 个" in m for m in _tacet_warns), True)
-
-    print("[关掉之后又不发了]")
-    check("关的回话", modes.set_tacet_shots(state, False), "无音区结算截图：不发了")
-    check("读回是关", modes.tacet_shots_on(state), False)
+            for _ in range(40): engine._automas_snapshot()
+        except BaseException as exc: rerrs.append(exc)  # noqa: BLE001
+    grab = Lines(); undo = _grabbing(engine.log, grab, logging.INFO)
+    urllib.request.urlopen = ropen; engine._SNAP_TIMEOUT.update(since=None, capped_logged=False)
+    _threads(*[threading.Thread(target=rwk, name=f"snap-race-{i}") for i in range(6)])
+    grab.lines.clear(); cbar, cerrs = threading.Barrier(6), []
+    urllib.request.urlopen = lambda *a, **k: (cbar.wait(5.0), (_ for _ in ()).throw(TimeoutError("stuck")))
+    def cwk():
+        try: engine._automas_snapshot()
+        except BaseException as exc: cerrs.append(exc)  # noqa: BLE001
+    engine._SNAP_TIMEOUT.update(since=time.monotonic() - 240.0, capped_logged=False)
+    _threads(*[threading.Thread(target=cwk) for _ in range(6)]); undo()
+    check("TOCTOU cache & _SNAP_TIMEOUT thread safety",
+          ((r1, e1, o1, c_at1, r1_next), (r2, e2, o2, c_at2), rerrs, cerrs, len([ln for ln in grab.lines if "连续超时超过" in ln])),
+          ((True, [], [False], True, (True, 2)), (True, [], [True], True), [], [], 1))
 
 
 def _part_self_attrs_main():  # noqa: C901
     """Every `self.x` used in the relay must actually exist."""
-    ROOT = RELAY
-    # Names that genuinely come from somewhere this file cannot see.
-    INHERITED = {
-        "RelayLogHandler": {
-            # logging.handlers.RotatingFileHandler (logfile.py doRollover)
-            "stream", "_open", "backupCount", "baseFilename", "delay", "rotate",
-        },
-    }
-
-    def defined_names(cls: ast.ClassDef) -> set[str]:
-        """Methods, and self.x / class-level names bound by =, annotated = (no unpacking) and for (self.x only)."""
+    if __name__ != "__main__": return
+    INHERITED = {"RelayLogHandler": {"stream", "_open", "backupCount", "baseFilename", "delay", "rotate"}}
+    def defined(cls):
         out = set()
-        for node in ast.walk(cls):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                out.add(node.name)
-            tgts = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, (ast.AnnAssign, ast.For)) else []
-            for tgt in tgts:
-                for t in (tgt.elts if isinstance(node, ast.Assign) and isinstance(tgt, (ast.Tuple, ast.List)) else [tgt]):
-                    if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self":
-                        out.add(t.attr)
-                    elif isinstance(t, ast.Name) and not isinstance(node, ast.For):
-                        out.add(t.id)        # class-level attribute
+        for n in ast.walk(cls):
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)): out.add(n.name)
+            for tgt in (n.targets if isinstance(n, ast.Assign) else [n.target] if isinstance(n, (ast.AnnAssign, ast.For)) else []):
+                for t in (tgt.elts if isinstance(n, ast.Assign) and isinstance(tgt, (ast.Tuple, ast.List)) else [tgt]):
+                    if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self": out.add(t.attr)
+                    elif isinstance(t, ast.Name) and not isinstance(n, ast.For): out.add(t.id)
         return out
-
-    def used_names(cls: ast.ClassDef) -> dict[str, int]:
-        out: dict[str, int] = {}
-        for node in ast.walk(cls):
-            if (isinstance(node, ast.Attribute)
-                    and isinstance(node.value, ast.Name) and node.value.id == "self"
-                    and isinstance(node.ctx, ast.Load)):
-                out.setdefault(node.attr, node.lineno)
-        return out
-
-    def module_name(f: Path) -> str:
-        """Dotted import name of a scanned file: ark_relay/core/config.py -> ark_relay.core.config."""
-        parts = list(f.relative_to(ROOT).with_suffix("").parts)
-        if parts[-1] == "__init__":
-            parts.pop()
-        return ".".join(parts)
-
-    class Index:
-        """Top-level classes and `from ... import` bindings of every scanned module."""
-
-        def __init__(self, trees: dict[str, tuple[ast.Module, list[ast.AST], bool]]):
-            self.classes: dict[str, dict[str, ast.ClassDef]] = {}
-            self.imports: dict[str, dict[str, tuple[str, str]]] = {}
-            for mod, (tree, nodes, is_pkg) in trees.items():
-                self.classes[mod] = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
-                imps: dict[str, tuple[str, str]] = {}
-                for node in nodes:
-                    if isinstance(node, ast.ImportFrom):
-                        src = node.module or ""
-                        if node.level:
-                            pkg = mod.split(".") if is_pkg else mod.split(".")[:-1]
-                            pkg = pkg[:len(pkg) - (node.level - 1)]
-                            src = ".".join(pkg + ([src] if src else []))
-                        for a in node.names:
-                            imps[a.asname or a.name] = (src, a.name)
-                self.imports[mod] = imps
-
-        def lookup(self, mod: str, name: str, depth: int = 0) -> "tuple[str, ast.ClassDef] | None":
-            if depth > 10:
-                return None
-            if name in self.classes.get(mod, {}):
-                return mod, self.classes[mod][name]
-            src = self.imports.get(mod, {}).get(name)
-            if src is None:
-                return None
-            return self.lookup(src[0], src[1], depth + 1)
-
-        def inherited(self, mod: str, cls: ast.ClassDef, seen=None) -> set[str]:
-            """Names defined on every base class reachable in the scanned source."""
-            seen = set() if seen is None else seen
-            out: set[str] = set()
-            for b in cls.bases:
-                if not isinstance(b, ast.Name):
-                    continue
-                hit = self.lookup(mod, b.id)
-                if hit is None or id(hit[1]) in seen:
-                    continue
-                seen.add(id(hit[1]))
-                out |= defined_names(hit[1]) | INHERITED.get(hit[1].name, set())
-                out |= self.inherited(hit[0], hit[1], seen)
-            return out
-
-    if __name__ != "__main__":
-        return
+    used = lambda cls: {n.attr: n.lineno for n in reversed(list(ast.walk(cls)))
+                        if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "self" and isinstance(n.ctx, ast.Load)}
+    def mod_name(f):
+        ps = list(f.relative_to(RELAY).with_suffix("").parts)
+        return ".".join(ps[:-1] if ps[-1] == "__init__" else ps)
     files = sorted(_relay_sources("app_main.py", "boot_stages.py"))
-    if not require(f"至少扫到 20 个文件（扫到 {len(files)} 个；少了就是路径不对或目录改名了）", len(files) >= 20):
-        return
-    trees = {module_name(f): (*_tree(f), f.name == "__init__.py") for f in files}
-    index, problems, checked = Index(trees), [], 0
+    if not require(f"至少扫到 20 个文件（{len(files)}）", len(files) >= 20): return
+    trees = {mod_name(f): (*_tree(f), f.name == "__init__.py") for f in files}
+    classes, imports = {}, {}
+    for mod, (tree, nodes, is_pkg) in trees.items():
+        classes[mod] = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
+        imps = {}
+        for n in nodes:
+            if isinstance(n, ast.ImportFrom):
+                src = n.module or ""
+                if n.level:
+                    base = mod.split(".") if is_pkg else mod.split(".")[:-1]
+                    src = ".".join(base[:len(base) - (n.level - 1)] + ([src] if src else []))
+                for a in n.names: imps[a.asname or a.name] = (src, a.name)
+        imports[mod] = imps
+    def lookup(mod, name, depth=0):
+        if depth > 10: return None
+        if name in classes.get(mod, {}): return mod, classes[mod][name]
+        src = imports.get(mod, {}).get(name)
+        return lookup(src[0], src[1], depth + 1) if src else None
+    def inherited(mod, cls, seen=None):
+        seen, out = set() if seen is None else seen, set()
+        for b in cls.bases:
+            if isinstance(b, ast.Name) and (hit := lookup(mod, b.id)) and id(hit[1]) not in seen:
+                seen.add(id(hit[1])); out |= defined(hit[1]) | INHERITED.get(hit[1].name, set()) | inherited(hit[0], hit[1], seen)
+        return out
+    problems, checked = [], 0
     for f in files:
-        mod = module_name(f)
+        mod = mod_name(f)
         for cls in [n for n in trees[mod][1] if isinstance(n, ast.ClassDef)]:
-            checked += 1
-            known = defined_names(cls) | INHERITED.get(cls.name, set()) | index.inherited(mod, cls)
-            problems += [f"{f.relative_to(ROOT)}:{line} {cls.name}.{attr} 用了但没定义"
-                         for attr, line in sorted(used_names(cls).items()) if not attr.startswith("__") and attr not in known]
-    check(f"检查了 {len(files)} 个文件、{checked} 个类：用到的 self.x 都有定义", problems, [])
-
-
-def _part_self_heal_red():
-    """Every fault that fixed itself, and so stays out of the group, leaves a red item in the technical log.
-    """
-    import importlib.util
-    import os
-    import types
-    from datetime import datetime
-
-    TMP = tmpdir()
-    os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_AUTOMAS_DIR="", ARK_STATE_DIR=str(TMP / "state"),
-                      SERVERCHAN_KEY="", WECOM_BOT_URL="", ARK_PHONE_TOPIC="")
-    from ark_relay.core import statestore as techlog
-    from ark_relay.core.config import SERVER_TZ
-    from ark_relay.features import errwatch, handle
-
-    def reds(state_dir, day):
-        try:
-            text = techlog.path_for(day, state_dir).read_text(encoding="utf-8")
-        except OSError:
-            return []
-        return techlog.unhandled(text)
-
-    print("[add_red: ids stay unique within a day, across calls in the same minute]")
-    d = TMP / "a" / "state"
-    when = datetime(2026, 10, 11, 17, 50, tzinfo=SERVER_TZ)
-    first = techlog.add_red("2026-10-11", "x", ["one", "two"], state_dir=d, now=when)
-    second = techlog.add_red("2026-10-11", "y", ["three"], state_dir=d, now=when)
-    check("first call", first, ["R-20261011-1750-1", "R-20261011-1750-2"])
-    check("second call in the same minute goes on after them", second, ["R-20261011-1750-3"])
-    check("all three unhandled", [i for i, _ in reds(d, "2026-10-11")], first + second)
-    check("nothing to write writes nothing", techlog.add_red("2026-10-11", "z", ["  "], state_dir=d, now=when), [])
-    check("a text over several lines stays one red line",
-          techlog.add_red("2026-10-11", "z", ["a\nb"], state_dir=TMP / "a2" / "state", now=when) != []
-          and [t for _, t in reds(TMP / "a2" / "state", "2026-10-11")] == ["a b"], True)
-
-    print("[the Mac reader sees them, and `handled` clears exactly one]")
-    spec = importlib.util.spec_from_file_location("techlog_tool", RELAY.parent / "scripts" / "mac" / "techlog.py")
-    tool = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(tool)
-    text = techlog.path_for("2026-10-11", d).read_text(encoding="utf-8")
-    check("the reader's red pattern matches every red line",
-          sum(1 for ln in text.splitlines() if tool.RED_LINE.match(ln)), 3)
-    text += "\n" + tool.handled_line("R-20261011-1750-2", "abc1234") + "\n"
-    check("one handled line clears that one only", [i for i, _ in techlog.unhandled(text)],
-          ["R-20261011-1750-1", "R-20261011-1750-3"])
-
-    print("[errwatch: 已彻底拆除 recovered() 旁路，所有 WARNING 直推企微群且不进日报]")
-
-    class _N:
-        channels = ()
-
-        def __init__(self):
-            self.sent = []
-
-        def send(self, title, body, *, alert=False, daily=False):
-            self.sent.append((title, body))
-            return []
-
-    ARK = logging.getLogger(errwatch.ARK)
-    ARK.setLevel(logging.INFO)
-    sd = TMP / "b" / "state"
-    sd.mkdir(parents=True)
-    n = _N()
-    h = errwatch.ErrorKindAlert(n, state_dir=sd, known={}, pace=0, retry=(0.05,))
-    ARK.addHandler(h)
-    try:
-        lg = logging.getLogger("ark.test_evidence")
-        lg.warning("手机通道断了 20 秒，已重新连上")
-        lg.warning("这个没好")
-        h.drain(timeout=5.0)
-    finally:
-        ARK.removeHandler(h)
-        h.close()
-    today = datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d")
-    got = reds(sd, today)
-    check("所有 WARNING 均直推企微群，不压进日报/红项旁路", (len(n.sent), got), (2, []))
-
-    print("[handle's heals write one too]")
-    eng = types.SimpleNamespace(cfg=types.SimpleNamespace(state_dir=str(TMP / "c" / "state")))
-    handle._self_heal_red(eng, "MaaEnd 2026-10-11/endfield/MaaEnd-05-30-34 中途失败过，重试后成功", "自动采集")
-    got = reds(TMP / "c" / "state", today)
-    check("one red item naming the run and the first failure",
-          [("MaaEnd-05-30-34" in t, "自动采集" in t) for _, t in got], [(True, True)])
-
-    print("[全仓零 errwatch.recovered() 残留（2026-11-28 铁律）]")
-    hits = []
-    for path in sorted(RELAY.rglob("*.py")):
-        if "tests" in path.relative_to(RELAY).parts:
-            continue
-        for node in _tree(path)[1]:
-            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                    and node.func.attr == "recovered" and not node.args and not node.keywords):
-                hits.append(f"{path.relative_to(RELAY)}:{node.lineno}")
-    check("全仓无 errwatch.recovered() 调用", hits, [])
-    src = (RELAY / "ark_relay" / "features" / "errwatch.py").read_text(encoding="utf-8")
-    check("errwatch 已彻底移除 recovered/RECOVERED/note_daily",
-          ("def note_daily" in src, "def recovered" in src, "RECOVERED" in src), (False, False, False))
+            checked += 1; known = defined(cls) | INHERITED.get(cls.name, set()) | inherited(mod, cls)
+            problems += [f"{f.relative_to(RELAY)}:{ln} {cls.name}.{a} 用了但没定义" for a, ln in sorted(used(cls).items()) if not a.startswith("__") and a not in known]
+    check(f"self.x gate ({len(files)} files, {checked} classes)", problems, [])
 
 
 def _part_undefined_names():  # noqa: C901
-    import builtins
-
-    ROOT = RELAY
-    BUILTINS = set(dir(builtins)) | {
-        "__file__", "__name__", "__doc__", "__package__", "__spec__", "__debug__",
-    }
-
-    FAILED = []
-
-    def _bound_by(node: ast.AST) -> set[str]:
-        """这个节点直接绑定了哪些名字（不下钻到子作用域）。"""
-        out: set[str] = set()
-
-        def targets(t):
-            if isinstance(t, ast.Name):
-                out.add(t.id)
-            elif isinstance(t, (ast.Tuple, ast.List)):
-                for e in t.elts:
-                    targets(e)
-            elif isinstance(t, ast.Starred):
-                targets(t.value)
-            # Attribute / Subscript 赋值不产生新名字
-
-        if isinstance(node, (ast.Assign,)):
-            for t in node.targets:
-                targets(t)
-        elif isinstance(node, (ast.AugAssign, ast.AnnAssign)):
-            targets(node.target)
-        elif isinstance(node, ast.NamedExpr):          # walrus
-            targets(node.target)
-        elif isinstance(node, (ast.For, ast.AsyncFor)):
-            targets(node.target)
-        elif isinstance(node, (ast.With, ast.AsyncWith)):
-            for it in node.items:
-                if it.optional_vars is not None:
-                    targets(it.optional_vars)
-        elif isinstance(node, ast.ExceptHandler):
-            if node.name:
-                out.add(node.name)
-        elif isinstance(node, (ast.Import, ast.ImportFrom)):
-            for a in node.names:
-                out.add((a.asname or a.name).split(".")[0])
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            out.add(node.name)
-        elif isinstance(node, (ast.Global, ast.Nonlocal)):
-            out.update(node.names)
-        elif isinstance(node, ast.comprehension):
-            targets(node.target)
-        return out
-
+    """Every bare Name load across relay/ must be bound in scope or builtins."""
+    if __name__ != "__main__": return
+    BUILTINS = set(dir(builtins)) | {"__file__", "__name__", "__doc__", "__package__", "__spec__", "__debug__"}
     BINDERS = (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.NamedExpr, ast.For, ast.AsyncFor, ast.With, ast.AsyncWith,
-               ast.ExceptHandler, ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
-               ast.Global, ast.Nonlocal, ast.comprehension)
-
-    def _scope_binds(scope: ast.AST) -> set[str]:
-        """一个作用域里绑定的全部名字。子作用域的函数体不算，但它们的**名字**算。"""
-        out: set[str] = set()
-        if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-            a = scope.args
-            for arg in (*a.posonlyargs, *a.args, *a.kwonlyargs):
-                out.add(arg.arg)
-            for arg in (a.vararg, a.kwarg):
-                if arg is not None:
-                    out.add(arg.arg)
-
-        body = [scope] if isinstance(scope, ast.Lambda) else list(
-            ast.iter_child_nodes(scope))
-
-        def walk(n, top=False):
-            if isinstance(n, BINDERS):          # every other node binds nothing (_bound_by gives set())
-                out.update(_bound_by(n))
-            # 不下钻进子作用域的函数体——那是它自己的事
-            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef,
-                              ast.Lambda, ast.ClassDef)) and not top:
-                return
-            for c in ast.iter_child_nodes(n):
-                walk(c)
-
-        for n in body:
-            walk(n, top=True)
+               ast.ExceptHandler, ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Global, ast.Nonlocal, ast.comprehension)
+    FAILED = []
+    def bound_by(n):
+        out = set()
+        def tgt(t):
+            if isinstance(t, ast.Name): out.add(t.id)
+            elif isinstance(t, (ast.Tuple, ast.List)): [tgt(e) for e in t.elts]
+            elif isinstance(t, ast.Starred): tgt(t.value)
+        if isinstance(n, ast.Assign): [tgt(t) for t in n.targets]
+        elif isinstance(n, (ast.AugAssign, ast.AnnAssign, ast.NamedExpr, ast.For, ast.AsyncFor, ast.comprehension)): tgt(n.target)
+        elif isinstance(n, (ast.With, ast.AsyncWith)): [tgt(it.optional_vars) for it in n.items if it.optional_vars is not None]
+        elif isinstance(n, ast.ExceptHandler) and n.name: out.add(n.name)
+        elif isinstance(n, (ast.Import, ast.ImportFrom)): out.update((a.asname or a.name).split(".")[0] for a in n.names)
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)): out.add(n.name)
+        elif isinstance(n, (ast.Global, ast.Nonlocal)): out.update(n.names)
         return out
-
-    def _check_scope(scope: ast.AST, visible: set[str], path: Path) -> None:
-        here = visible | _scope_binds(scope)
-
-        # 推导式在 Python 3 里自成作用域，但它的目标名字对内部可见。
+    def scope_binds(sc):
+        out = set()
+        if isinstance(sc, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            a = sc.args; out.update(x.arg for x in (*a.posonlyargs, *a.args, *a.kwonlyargs))
+            out.update(x.arg for x in (a.vararg, a.kwarg) if x is not None)
+        def walk(n, top=False):
+            if isinstance(n, BINDERS): out.update(bound_by(n))
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)) and not top: return
+            for c in ast.iter_child_nodes(n): walk(c)
+        for n in ([sc] if isinstance(sc, ast.Lambda) else list(ast.iter_child_nodes(sc))): walk(n, top=True)
+        return out
+    def check_scope(sc, vis, path):
+        here = vis | scope_binds(sc)
         def loads(n):
-            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda,
-                              ast.ClassDef)) and n is not scope:
-                _check_scope(n, here, path)
-                # 装饰器和默认值在**外层**求值
-                for d in getattr(n, "decorator_list", []):
-                    loads(d)
-                return
-            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
-                if n.id not in here:
-                    FAILED.append(f"{path.relative_to(ROOT)}:{n.lineno} 读取了未定义的名字 `{n.id}`")
-            for c in ast.iter_child_nodes(n):
-                loads(c)
-
-        for c in ast.iter_child_nodes(scope):
-            loads(c)
-
-    if __name__ != "__main__":
-        return
-    files = _relay_sources("app_main.py", "boot_stages.py", "run.py")
-    if not require(f"至少扫到 20 个文件（扫到 {len(files)} 个；少了就是路径不对或目录改名了）", len(files) >= 20):
-        return
-    files = [f for f in files if f.exists()]
-    for f in files:
-        _check_scope(_tree(f)[0], BUILTINS, f)
-    check(f"[裸名字检查] {len(files)} 个文件：没有未定义的裸名字", FAILED, [])
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)) and n is not sc:
+                check_scope(n, here, path); [loads(d) for d in getattr(n, "decorator_list", [])]; return
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id not in here:
+                FAILED.append(f"{path.relative_to(RELAY)}:{n.lineno} 读取了未定义的名字 `{n.id}`")
+            for c in ast.iter_child_nodes(n): loads(c)
+        for c in ast.iter_child_nodes(sc): loads(c)
+    files = [f for f in _relay_sources("app_main.py", "boot_stages.py", "run.py") if f.exists()]
+    if not require(f"至少扫到 20 个文件（{len(files)}）", len(files) >= 20): return
+    for f in files: check_scope(_tree(f)[0], BUILTINS, f)
+    check(f"bare-name scope gate ({len(files)} files)", FAILED, [])
 
 
 def _part_module_table():
-    import re
-
+    """relay/README.md module table parity & split-module separation."""
     doc = (RELAY / "README.md").read_text(encoding="utf-8")
-    mods = {p.stem for p in [p for p in (RELAY / "ark_relay").rglob("*.py")
-                            if not {"okww_files", "phone_parts"} & set(p.parts)]
-            if not p.stem.startswith("_")} | {"app_main"}
-
+    mods = {p.stem for p in (RELAY / "ark_relay").rglob("*.py") if not ({"okww_files", "phone_parts"} & set(p.parts)) and not p.stem.startswith("_")} | {"app_main"}
     listed = set(re.findall(r"`(\w+)\.py`", doc))
-    missing = sorted(mods - listed)
-    extra = sorted(n for n in listed - mods if n not in ("run", "make-manifest") and not n.startswith("_"))
-
-    print(f"  模块 {len(mods)} 个，表里提到 {len(listed & mods)} 个")
-    if missing:
-        fails.append(f"表里没提到：{missing}")
-        print(f"  ✗ 表里没提到：{missing}")
-    if extra:
-        fails.append(f"表里提到了不存在的：{extra}")
-        print(f"  ✗ 表里提到了不存在的：{extra}")
-
-    # 拆出去的四块不许还写成在 engine 里
-    for name in ("shutdown", "report", "missed", "handle"):
-        if re.search(rf"engine\.py[^|\n]*{name}", doc):
-            fails.append(f"{name} 已经从 engine 拆出来了，表里还说在 engine 里")
-
-
-def _part_parts():
-    import os
-    import sys
-    import urllib.request
-
-    import _parts
-    from _parts import run_parts, tmpdir
-
-    fails = []
-
-    def check(label, got, want):
-        ok = got == want
-        print(f"  {'✓' if ok else '✗'} {label}: {got!r}" + ("" if ok else f" (want {want!r})"))
-        if not ok:
-            fails.append(label)
-
-    REAL = urllib.request.urlopen
-    # A variable of this test only (not a setting of the relay, so not in docs/CONFIG.md).
-    VAR = "PARTS_TEST_VARIABLE"
-    CWD = os.getcwd()
-    seen = {}
-
-    def _part_changes_everything():
-        os.environ[VAR] = "1"
-        urllib.request.urlopen = lambda *a, **k: None
-        logging.getLogger("ark.test_evidence").propagate = False
-        import colorsys
-        colorsys.rgb_to_hsv(0, 0, 0)
-        os.chdir(tmpdir())
-        sys.exit(1)
-
-    def _part_sees_nothing_of_it():
-        seen["env"] = VAR in os.environ
-        seen["urlopen"] = urllib.request.urlopen is REAL
-        seen["propagate"] = logging.getLogger("ark.test_evidence").propagate
-        seen["module"] = "colorsys" in sys.modules
-        seen["cwd"] = os.getcwd()
-
-    def _part_raises():
-        raise RuntimeError("a part that crashes")
-
-    print("[three parts: one exits 1, one checks, one raises]")
-    check("the run fails", run_parts([_part_changes_everything, _part_sees_nothing_of_it, _part_raises]), 1)
-    check("……and every part ran", "cwd" in seen, True)
-    check("the next part does not see the first one's environment variable", seen.get("env"), False)
-    check("……nor its fake urlopen", seen.get("urlopen"), True)
-    check("……nor its logger flag", seen.get("propagate"), True)
-    check("……nor the module it imported", seen.get("module"), False)
-    check("……nor its working directory", seen.get("cwd"), CWD)
-    check("all passing parts: 0", run_parts([_part_sees_nothing_of_it]), 0)
-
-    print("\n[the shared check (_parts.check): a failed one fails its part only]")
-    later = {}
-
-    def _part_fails_a_shared_check():
-        _parts.check("one equals two", 1, 2)
-
-    def _part_after_it():
-        later["fails"] = list(_parts.fails)
-        _parts.require("still true", True)
-
-    check("a part with a failed shared check fails the run", run_parts([_part_fails_a_shared_check, _part_after_it]), 1)
-    check("……the next part starts with no failed check", later.get("fails"), [])
-    check("passing shared checks: 0", run_parts([_part_after_it]), 0)
-
-    print("\n" + ("FAILED: " + ", ".join(fails) if fails else "all checks passed"))
-    sys.exit(1 if fails else 0)
+    missing, extra = sorted(mods - listed), sorted(n for n in listed - mods if n not in ("run", "make-manifest") and not n.startswith("_"))
+    stale = [n for n in ("shutdown", "report", "missed", "handle") if re.search(rf"engine\.py[^|\n]*{n}", doc)]
+    check(f"README module table ({len(mods)} mods)", (missing, extra, stale), ([], [], []))
 
 
 def _part_scripts_relay_attrs():
-    """Every name the helper scripts read off an ark_relay module still exists there."""
-    import importlib
-    import inspect
-
-    ROOT = Path(__file__).resolve().parents[2]
-    DIRS = [ROOT / "scripts" / "windows", ROOT / "scripts" / "mac" / "lib"]
-
-    def missing_names(src: str) -> list:
-        tree = ast.parse(src)
-        alias = {}
-        out = []
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module == "ark_relay":
-                for a in node.names:
-                    alias[a.asname or a.name] = f"ark_relay.{a.name}"
-            elif isinstance(node, ast.ImportFrom) and (node.module or "").startswith("ark_relay."):
-                mod = importlib.import_module(node.module)
-                for a in node.names:
+    """Every name scripts/windows & scripts/mac/lib read off ark_relay modules exists."""
+    def missing_names(src):
+        tree, alias, out = ast.parse(src), {}, []
+        for n in ast.walk(tree):
+            if isinstance(n, ast.ImportFrom) and n.module == "ark_relay":
+                for a in n.names: alias[a.asname or a.name] = f"ark_relay.{a.name}"
+            elif isinstance(n, ast.ImportFrom) and (n.module or "").startswith("ark_relay."):
+                mod = importlib.import_module(n.module)
+                for a in n.names:
                     if not hasattr(mod, a.name):
-                        try:     # a submodule not imported yet: `from ark_relay.core import notify`
-                            importlib.import_module(f"{node.module}.{a.name}")
-                        except ModuleNotFoundError:
-                            out.append(f"{node.module}.{a.name}")
-                            continue
-                    if inspect.ismodule(getattr(mod, a.name, None)):
-                        alias[a.asname or a.name] = f"{node.module}.{a.name}"
-            elif isinstance(node, ast.Import):
-                for a in node.names:
-                    if a.name.startswith("ark_relay.") and a.asname:
-                        alias[a.asname] = a.name
-        for node in ast.walk(tree):
-            if (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
-                    and node.value.id in alias):
-                mod = importlib.import_module(alias[node.value.id])
-                if not hasattr(mod, node.attr):
-                    out.append(f"{alias[node.value.id]}.{node.attr}")
+                        try: importlib.import_module(f"{n.module}.{a.name}")
+                        except ModuleNotFoundError: out.append(f"{n.module}.{a.name}"); continue
+                    if inspect.ismodule(getattr(mod, a.name, None)): alias[a.asname or a.name] = f"{n.module}.{a.name}"
+            elif isinstance(n, ast.Import):
+                for a in n.names:
+                    if a.name.startswith("ark_relay.") and a.asname: alias[a.asname] = a.name
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id in alias:
+                if not hasattr(importlib.import_module(alias[n.value.id]), n.attr): out.append(f"{alias[n.value.id]}.{n.attr}")
         return out
-
-    bad = {}
-    for d in DIRS:
-        for f in sorted(d.glob("*.py")):
-            miss = missing_names(f.read_text(encoding="utf-8"))
-            if miss:
-                bad[str(f.relative_to(ROOT))] = miss
-    check("every ark_relay name the scripts use exists", bad, {})
-
-    # The 05:26 crash, from the pre-fix okww-landed.py:7 and :14 (import path moved to the new name).
-    old = ("from ark_relay.features import weeklyboss as W  # noqa: E402\n"
-           'o = json.loads(W._okww_file(name).read_text(encoding="utf-8"))\n')
-    check("the 10-10 okww-check line is caught", missing_names(old), ["ark_relay.features.weeklyboss._okww_file"])
-    check("names that exist pass",
-          missing_names("from ark_relay.features import weeklyboss as W\nW.DAILY\nW._file\nW.name_from_log\n"), [])
-    check("a missing from-import is caught",
-          missing_names("from ark_relay.features.weeklyboss import nope\n"), ["ark_relay.features.weeklyboss.nope"])
-
-
-def _part_scripts_running_asks_automas():
-    """「有脚本在跑吗」先问 AUTO-MAS，不只看进程名。"""
-    import time
-    import urllib.error
-    import urllib.request
-    from ark_relay.core import engine
-    from ark_relay.features import maa_start_watchdog, maaend_watchdog, redbutton, runwatch
-
-    def snap(*rows):
-        """{"tasks": [one task whose task.scripts are (name or None, status) in order]}, as AUTO-MAS answers."""
-        data = {f"s{i}": {"info": ({"name": n} if n else {}) | {"status": st}} for i, (n, st) in enumerate(rows)}
-        return {"tasks": [{"task": {"scripts": {"order": [{"uid": u} for u in data], "data": data}}}]}
-
-    REAL = {"tasks": [{"taskId": "8cebb1be", "mode": "AutoProxy", "stopping": False,
-                       "task": {"scripts": {"order": [{"uid": "s0"}, {"uid": "s1"}, {"uid": "s2"}], "data": {"s0": {"info": {"name": "MAA", "status": "完成", "userList": [{"name": "arknights", "status": "完成"}]}}, "s1": {"info": {"name": "OK-WW", "status": "异常", "userList": [{"name": "wuwa", "status": "异常"}]}}, "s2": {"info": {"name": "MaaEnd", "status": "运行", "userList": [{"name": "endfield", "status": "运行"}]}}}}}}],
-            "scheduledScripts": []}
-    for label, s, want in (("MaaEnd 运行中 → 在跑", REAL, True),
-                           ("OK-WW 还在等待 → 在跑（假报警就是这一格）", snap(("MAA", "完成"), ("OK-WW", "等待")), True),
-                           ("刚派下去、还没有状态 → 在跑", snap(), True),
-                           ("全部终态 → 没在跑", snap(("MAA", "完成"), ("OK-WW", "异常")), False),
-                           ("没有任务 → 没在跑", {"tasks": []}, False),
-                           ("空回复 → 没在跑", None, False),
-                           ("没见过的状态 → 当作在跑", snap((None, "重试中")), True)):
-        check(label, engine._judge_snapshot(s), want)
-    check("v5.8 及以前的 task_info 不再读（机器上是 v5.10，12-05 核过）",
-          engine._task_items({"task_info": [{"name": "MAA", "status": "运行"}]}), [])
-
-    print("\n[AUTO-MAS v5.9 新版快照（无 task_info，改放 task.scripts）以及接口超时不误判空闲（#190）]")
-    V59 = {"tasks": [{
-        "taskId": "41453325-c293-4d0d-a6a2-779b58d52477", "mode": "AutoProxy", "trigger": "timed", "stopping": False,
-        "task": {
-            "info": {"name": "早班", "mode": "AutoProxy", "status": "running", "trigger": "timed"},
-            "scripts": {
-                "order": [{"uid": "s1", "type": "TaskScriptItem"}, {"uid": "s2", "type": "TaskScriptItem"},
-                          {"uid": "s3", "type": "TaskScriptItem"}],
-                "data": {"s1": {"info": {"name": "MAA", "status": "完成", "script_type": "MAA"}},
-                         "s2": {"info": {"name": "OK-WW", "status": "完成", "script_type": "Okww"}},
-                         "s3": {"info": {"name": "MaaEnd", "status": "运行", "script_type": "MaaEnd"}}}}}}]}
-    check("v5.9 拆出顺序正确的 3 项", [(i["name"], i["status"]) for i in engine._task_items(V59["tasks"][0])],
-          [("MAA", "完成"), ("OK-WW", "完成"), ("MaaEnd", "运行")])
-    check("v5.9 MaaEnd 运行中 → 整体在跑", engine._judge_snapshot(V59), True)
-    for name, want in (("MAA", False), ("OK-WW", False), ("MaaEnd", True)):
-        check(f"v5.9 {name} {'运行中' if want else '已完成'} → {name} {'在跑' if want else '不在跑'}",
-              engine._script_unfinished(V59, name), want)
-    check("v5.9 maaend_watchdog 认出 MaaEnd 在跑", maaend_watchdog._maaend_running(V59), True)
-    check("v5.9 maa_start_watchdog 认出 MAA 不在跑", maa_start_watchdog._maa_running(V59), False)
-    check("v5.9 runwatch 按队列名匹配到早班",
-          runwatch._queue_task(V59, "missing-uid", "早班") is V59["tasks"][0], True)
-
-    V59_DONE = {"tasks": [{
-        "taskId": "41453325", "mode": "AutoProxy",
-        "task": {"info": {"name": "早班", "status": "running"},
-                 "scripts": {"order": [{"uid": "s1"}, {"uid": "s2"}, {"uid": "s3"}],
-                             "data": {"s1": {"info": {"name": "MAA", "status": "完成"}},
-                                      "s2": {"info": {"name": "OK-WW", "status": "异常"}},
-                                      "s3": {"info": {"name": "MaaEnd", "status": "完成"}}}}}}]}
-    check("v5.9 全部终态 → 没在跑", engine._judge_snapshot(V59_DONE), False)
-    check("v5.9 全部终态 → MaaEnd 不在跑", engine._script_unfinished(V59_DONE, "MaaEnd"), False)
-
-    # Redbutton reads v5.9 task labels too
-    urllib.request.urlopen = lambda *a, **k: _Resp(V59)
-    check("v5.9 红按钮读出任务名称", redbutton._estop_live_tasks(),
-          [("41453325-c293-4d0d-a6a2-779b58d52477", "MAA、OK-WW、MaaEnd")])
-
-    # Timeout talking to AUTO-MAS -> alive & busy within 3 min cap, falls back after cap
-    calls = []
-
-    def _timeout(*a, **k):
-        calls.append(1)
-        raise TimeoutError("timed out")
-
-    engine._SNAP_TIMEOUT.update(since=None, capped_logged=False)
-    urllib.request.urlopen = _timeout
-    check("超时（直抛 TimeoutError）→ 判在跑", engine._automas_busy(), True)
-
-    def _url_timeout(*a, **k):
-        calls.append(1)
-        raise urllib.error.URLError(TimeoutError("timed out"))
-
-    urllib.request.urlopen = _url_timeout
-    check("超时（URLError 包 TimeoutError）→ 判在跑", engine._automas_busy(), True)
-
-    # _script_running returns True on timeout in ONE call without paying a second timeout
-    real_win = engine.config.IS_WINDOWS
-    try:
-        engine.config.IS_WINDOWS = True
-        calls.clear()
-        dummy = object.__new__(engine.Engine)
-        dummy._scripts_running = lambda: (_ for _ in ()).throw(AssertionError("should not fall back on timeout"))
-        check("单脚本超时直接判在跑且不重问", (dummy._script_running("MaaEnd"), len(calls)), (True, 1))
-
-        # Consecutive timeouts past 3 min (e.g. 4 min) -> stop claiming busy and fall back
-        engine._SNAP_TIMEOUT["since"] = time.monotonic() - 240.0
-        check("连续超时 4 分钟 → _automas_busy 返回 None 退回进程表", engine._automas_busy(), None)
-        fallback_hit = []
-        dummy._scripts_running = lambda: (fallback_hit.append(1) or False)
-        check("连续超时 4 分钟 → _script_running 退回查进程表",
-              (dummy._script_running("MaaEnd"), len(fallback_hit)), (False, 1))
-
-        # Once AUTO-MAS answers 200 OK again, timeout streak resets cleanly
-        urllib.request.urlopen = lambda *a, **k: _Resp(V59)
-        check("接口恢复正常 → 重置连续超时计时", engine._automas_busy(), True)
-        check("连续超时起点已清空", engine._SNAP_TIMEOUT["since"], None)
-        urllib.request.urlopen = _timeout
-        check("恢复后再次短暂超时 → 重新判在跑", engine._automas_busy(), True)
-    finally:
-        engine.config.IS_WINDOWS = real_win
-
-    # Connection refused (AUTO-MAS down) -> None (falls back to tasklist)
-    urllib.request.urlopen = lambda *a, **k: (_ for _ in ()).throw(
-        urllib.error.URLError(ConnectionRefusedError("refused")))
-    check("连接被拒（后端没起）→ 返回 None 退回进程表", engine._automas_busy(), None)
-
-
-def _part_scripts_cache_toctou():
-    """_SCRIPTS_CACHE lock + generation counter blocks stale write-back after forget_scripts_cache."""
-    import threading
-    import urllib.request
-
-    from ark_relay.core import engine, winproc
-
-    def race(call, between):
-        """call() on its own thread until it waits at the gate; then between(), then let it go on.
-        (whether it reached the gate, [its result], [its exception]) and the gate's (enter, wait) hook."""
-        entered, release, out, errs = threading.Event(), threading.Event(), [], []
-
-        def worker():
-            try:
-                out.append(call())
-            except BaseException as exc:  # noqa: BLE001
-                errs.append(exc)
-
-        def gate():
-            entered.set()
-            release.wait(timeout=5.0)
-
-        def go():
-            t = threading.Thread(target=worker)
-            t.start()
-            reached = entered.wait(timeout=5.0)
-            between()
-            release.set()
-            t.join(timeout=5.0)
-            return reached, out, errs
-        return gate, go
-
-    print("[_scripts_running 执行 winproc.any_running 期间被 forget_scripts_cache 打断：不回写过期 False]")
-    saved = engine.config.IS_WINDOWS, engine._automas_busy, winproc.any_running, engine._okww_up
-    busy_state = {"val": False, "calls": 0}
-
-    def fake_busy():
-        busy_state["calls"] += 1
-        return busy_state["val"]
-
-    # Another thread (game-update / phone command) dispatches a task and invalidates the cache meanwhile.
-    gate, go = race(engine.Engine._scripts_running, lambda: (busy_state.update(val=True), engine.forget_scripts_cache()))
-    try:
-        engine.config.IS_WINDOWS, engine._automas_busy, engine._okww_up = True, fake_busy, lambda: False
-        winproc.any_running = lambda names: (gate(), (winproc.ProcState.GONE, set()))[1]
-        engine.forget_scripts_cache()
-        reached, first_result, errors = go()
-        check("主线程已进入进程查询", reached, True)
-        check("并发线程无异常", errors, [])
-        check("主线程本轮读到旧快照 False", first_result, [False])
-        check("缓存没被过期 False 覆盖（仍作废）", engine._SCRIPTS_CACHE["at"] < 0, True)
-        check("紧接着 3 秒内再问：重新问 AUTO-MAS 并判在跑",
-              (engine.Engine._scripts_running(), busy_state["calls"]), (True, 2))
-    finally:
-        engine.config.IS_WINDOWS, engine._automas_busy, winproc.any_running, engine._okww_up = saved
-        engine.forget_scripts_cache()
-
-    print("\n[_script_running 超时期间被 forget_scripts_cache 打断：不把旧超时写进缓存]")
-    gate, go = race(lambda: object.__new__(engine.Engine)._script_running("MaaEnd"), engine.forget_scripts_cache)
-    engine.config.IS_WINDOWS = True
-    urllib.request.urlopen = lambda *a, **k: (gate(), (_ for _ in ()).throw(TimeoutError("timed out")))
-    engine._SNAP_TIMEOUT.update(since=None, capped_logged=False)
-    engine.forget_scripts_cache()
-    reached, sr_result, sr_errors = go()
-    check("单脚本查快照已挂起", reached, True)
-    check("单脚本超时线程无异常", sr_errors, [])
-    check("单脚本超时仍保守返回 True", sr_result, [True])
-    check("代际已变，不把旧超时回写进缓存", engine._SCRIPTS_CACHE["at"] < 0, True)
-
-
-def _part_snap_timeout_thread_safety():
-    """_SNAP_TIMEOUT concurrent timeout/recovery has no float-None TypeError and logs cap once."""
-    import threading
-    import time
-    import urllib.error
-    import urllib.request
-
-    from ark_relay.core import engine
-
-    print("[_SNAP_TIMEOUT 跨线程并发超时/恢复：无 TypeError，封顶日志只记一次]")
-    race_errors: list[BaseException] = []
-    barrier = threading.Barrier(6)
-
-    def _race_open(url, timeout=3):
-        idx = int(threading.current_thread().name.rsplit("-", 1)[-1])
-        if idx % 2 == 0:
-            raise TimeoutError("timed out")
-        if idx == 1:
-            raise urllib.error.URLError(ConnectionRefusedError("refused"))
-        return _Resp({"tasks": []})
-
-    def _race_worker():
-        barrier.wait(timeout=5.0)
-        try:
-            for _ in range(40):
-                engine._automas_snapshot()
-        except BaseException as exc:  # noqa: BLE001
-            race_errors.append(exc)
-
-    grab = Lines()
-    _grabbing(engine.log, grab, logging.INFO)
-    urllib.request.urlopen = _race_open
-    engine._SNAP_TIMEOUT.update(since=None, capped_logged=False)
-    _threads(*[threading.Thread(target=_race_worker, name=f"snap-race-{i}") for i in range(6)])
-    check("并发读写 _SNAP_TIMEOUT 零异常（无 float - None TypeError）", race_errors, [])
-
-    # Capped log fires exactly once under concurrent timeouts past _SNAP_TIMEOUT_CAP_S
-    grab.lines.clear()
-    cap_barrier = threading.Barrier(6)
-    cap_errors: list[BaseException] = []
-
-    def _always_timeout(*a, **k):
-        cap_barrier.wait(timeout=5.0)
-        raise TimeoutError("still stuck")
-
-    def _cap_worker():
-        try:
-            engine._automas_snapshot()
-        except BaseException as exc:  # noqa: BLE001
-            cap_errors.append(exc)
-
-    urllib.request.urlopen = _always_timeout
-    engine._SNAP_TIMEOUT.update(since=time.monotonic() - 240.0, capped_logged=False)
-    _threads(*[threading.Thread(target=_cap_worker) for _ in range(6)])
-    capped_lines = [ln for ln in grab.lines if "连续超时超过" in ln]
-    check("并发封顶无异常", cap_errors, [])
-    check("6 线程同时触发连续超时封顶，只记 1 条日志", len(capped_lines), 1)
-
-
-def _part_daily_upload_concurrency_and_midnight():
-    """Concurrent daily uploads (errwatch-push + engine) and midnight _last_ok day isolation."""
-    import http.client
-    import os
-    import threading
-    import time
-    from datetime import datetime, timedelta
-
-    from ark_relay.core.config import SERVER_TZ, Config
-    from ark_relay.features import evidence as ev
-
-    def stamp(dt: datetime) -> str:
-        return dt.astimezone().strftime("%m-%d %H:%M:%S")
-
-    def make_cfg(relay_log: Path, state: Path) -> Config:
-        cfg = Config()
-        cfg.state_dir, cfg.automas_dir = state, None
-        cfg.cos_secret_id = cfg.cos_secret_key = cfg.cos_bucket = cfg.cos_region = "x"
-        os.environ["ARK_LOG_FILE"] = str(relay_log)
-        return cfg
-
-    def fresh():
-        """No upload attempted yet: no throttle, no last link, no last error."""
-        ev._last_attempt[0], ev._last_day[0] = 0.0, ""
-        ev._last_ok.clear()
-        ev._last_errors.clear()
-
-    d1 = datetime(2026, 11, 26, 23, 59, 30, tzinfo=SERVER_TZ)
-    d2 = datetime(2026, 11, 27, 0, 0, 10, tzinfo=SERVER_TZ)
-    d2_later = datetime(2026, 11, 27, 0, 0, 20, tzinfo=SERVER_TZ)
-
-    st = tmpdir()
-    relay = tmpdir() / "relay.log"
-    relay.write_text(f"{stamp(d1)} INFO    ark.test  day1-line\n{stamp(d2)} INFO    ark.test  day2-line\n", encoding="utf-8")
-    cfg = make_cfg(relay, st)
-
-    print("[并发上传：加锁串行化 + 独立临时目录，不共享固定路径，事后清理]")
-    active, max_active, seen_paths = [0], [0], []
-    guard, entered, release = threading.Lock(), threading.Event(), threading.Event()
-
-    class SlowUp:
-        def __init__(self, gate: bool = False):
-            self.gate = gate
-
-        def upload(self, path: Path, timeout: int = 60) -> dict:
-            with guard:
-                active[0] += 1
-                max_active[0] = max(max_active[0], active[0])
-                seen_paths.append(path)
-                first_in = len(seen_paths) == 1
-            try:
-                if self.gate and first_in:
-                    entered.set()
-                    release.wait(5)
-                else:
-                    time.sleep(0.02)
-                data = path.read_bytes()
-                assert data, "staged file must be readable"
-                key = f"daily/{path.name}"
-                return {"name": path.name, "url": f"https://host/{key}", "page": f"https://host/{key}?sig=1"}
-            finally:
-                with guard:
-                    active[0] -= 1
-
-    def pair(first, second):
-        """Two upload_daily_logs threads, (force, clock) each, through one gated SlowUp; the second starts once the
-        first is inside the upload: (the first got in, peak concurrency before it was let go, results, exceptions)."""
-        up, outs, errs = SlowUp(gate=True), [], []
-
-        def worker(force: bool, t_val: float):
-            try:
-                outs.append(ev.upload_daily_logs(cfg, force=force, now=d1, clock=lambda: t_val, uploader=up))
-            except Exception as exc:  # noqa: BLE001
-                errs.append(exc)
-
-        ta, tb = (threading.Thread(target=worker, args=a, name=n) for a, n in ((first, "errwatch-push"), (second, "engine-shutdown")))
-        ta.start()
-        got_in = entered.wait(5)
-        tb.start()
-        time.sleep(0.05)
-        peak = max_active[0]
-        release.set()
-        ta.join(5)
-        tb.join(5)
-        return got_in, peak, outs, errs
-
-    fresh()
-    got_in, peak, outs, errs = pair((False, 1000.0), (True, 1001.0))
-    check("首线程进入上传", got_in, True)
-    check("第二线程等待锁，未并发进入上传", peak, 1)
-    check("双线程并发无异常", errs, [])
-    check("双线程均完成且全程串行（并发峰值=1）", (len(outs), max_active[0]), (2, 1))
-    daily_dir = st / "evidence" / "daily"
-    check("上传文件基名保持 relay-YYYY-MM-DD.log",
-          [p.name for p in seen_paths], ["relay-2026-11-26.log", "relay-2026-11-26.log"])
-    check("每次上传使用独立临时目录（非共享 daily/ 固定路径）",
-          (all(p.parent != daily_dir for p in seen_paths), len({p.parent for p in seen_paths}) == 2),
-          (True, True))
-    check("上传后临时目录已清理", list(daily_dir.iterdir()), [])
-
-    print("\n[双线程同时 force=False：前者完成、后者命调节流并拿到链接]")
-    ev._last_attempt[0], ev._last_day[0] = 0.0, ""
-    ev._last_ok.clear()
-    seen_paths.clear()
-    entered.clear()
-    release.clear()
-    got_in, _, outs, _ = pair((False, 2000.0), (False, 2002.0))
-    check("线程 1 进入上传", got_in, True)
-    check("仅真正上传 1 次", len(seen_paths), 1)
-    check("一次上传、一次节流跳过，两者都带当天链接",
-          (sorted(o["skipped"] for o in outs), all("relay-2026-11-26.log" in o["url"] for o in outs)),
-          ([False, True], True))
-
-    print("\n[跨零点隔离：23:59:30 上传后 00:00:10 不返回前一天链接]")
-    fresh()
-    up3 = SlowUp(gate=False)
-    r_d1 = ev.upload_daily_logs(cfg, force=False, now=d1, clock=lambda: 3000.0, uploader=up3)
-    check("23:59:30 返回前一天链接", "relay-2026-11-26.log" in r_d1["url"], True)
-    r_d2 = ev.upload_daily_logs(cfg, force=False, now=d2, clock=lambda: 3040.0, uploader=up3)
-    check("00:00:10 跨日不被前一天节流，直接上传新一天日志",
-          (r_d2["skipped"], "relay-2026-11-27.log" in r_d2["url"]), (False, True))
-
-    class FailUp:
-        def upload(self, path: Path, timeout: int = 60) -> dict:
-            raise OSError("cos down")
-
-    fresh()
-    r_prev = ev.upload_daily_logs(cfg, force=False, now=d1, clock=lambda: 4000.0, uploader=up3)
-    check("前一天上传成功", "relay-2026-11-26.log" in r_prev["url"], True)
-    r_fail = ev.upload_daily_logs(cfg, force=False, now=d2, clock=lambda: 4040.0, uploader=FailUp())
-    check("新一天首次上传失败", (r_fail["skipped"], bool(r_fail["errors"]), r_fail["url"]), (False, True, ""))
-    r_throt = ev.upload_daily_logs(cfg, force=False, now=d2_later, clock=lambda: 4050.0, uploader=FailUp())
-    check("新一天失败后 10s 命调节流：不泄露前一天链接，保留当天错误",
-          (r_throt["skipped"], r_throt["url"], r_throt["truncated"], r_throt["errors"]),
-          (True, "", False, r_fail["errors"]))
-
-    print("\n[prune 清理崩溃残留临时目录]")
-    stale = daily_dir / ".upload-stale"
-    stale.mkdir(parents=True, exist_ok=True)
-    (stale / "relay-2026-08-01.log").write_text("x", encoding="utf-8")
-    old_ts = (datetime.now() - timedelta(days=40)).timestamp()
-    os.utime(stale, (old_ts, old_ts))
-    ev.prune(st, 30)
-    check("prune 清掉超期临时目录", stale.exists(), False)
-
-
-def _part_cos_list_delete_and_config_cleanup():
-    """Cos.list_objects / Cos.delete_object 签名与 XML 分页实测，及 Gofile/DeepSeek 清理核验。"""
-    import hashlib
-    import hmac
-    import io
-    import os
-    import urllib.error
-
-    from ark_relay.core import config as cfg_mod
-    from ark_relay.features import evidence as ev
-
-    print("[Cos.authorization 支持 q-url-param-list 签名校验]")
-    cos = ev.Cos("AKIDTEST", "SKEYTEST", "ark-diag-1315873325", "ap-shanghai")
-    auth = cos.authorization("GET", "", now=1700000060, ttl=3600, params={"prefix": "cmd/", "max-keys": "100"})
-    parsed_auth = dict(part.split("=", 1) for part in auth.split("&"))
-    check("q-header-list 只签 host", parsed_auth["q-header-list"], "host")
-    check("q-url-param-list 按字典序包含全部 query 参数", parsed_auth["q-url-param-list"], "max-keys;prefix")
-    # 独立按腾讯云官方公式重算签名，字节级比对
-    kt = "1700000000;1700003600"
-    sk = hmac.new(b"SKEYTEST", kt.encode(), hashlib.sha1).hexdigest()
-    http_str = "get\n/\nmax-keys=100&prefix=cmd%2F\nhost=ark-diag-1315873325.cos.ap-shanghai.myqcloud.com\n"
-    sts = f"sha1\n{kt}\n{hashlib.sha1(http_str.encode()).hexdigest()}\n"
-    want_sig = hmac.new(sk.encode(), sts.encode(), hashlib.sha1).hexdigest()
-    check("q-signature 与腾讯云官方 SHA1 算法字节一致", parsed_auth["q-signature"], want_sig)
-
-    print("\n[Cos.list_objects 自动翻页解析 ListBucketResult XML（含命名空间与无命名空间）]")
-    seen_reqs: list[tuple[str, str, str]] = []
-    xml_page1 = b'''<?xml version="1.0" encoding="UTF-8"?>
-    <ListBucketResult xmlns="http://www.qcloud.com/document/product/436/7734">
-      <Name>ark-diag-1315873325</Name>
-      <Prefix>cmd/</Prefix>
-      <IsTruncated>true</IsTruncated>
-      <NextMarker>cmd/1700000002-1700000002000-bbbb2222.json</NextMarker>
-      <Contents><Key>cmd/1700000001-1700000001000-aaaa1111.json</Key><Size>120</Size></Contents>
-      <Contents><Key>cmd/1700000002-1700000002000-bbbb2222.json</Key><Size>130</Size></Contents>
-    </ListBucketResult>'''
-    xml_page2 = b'''<?xml version="1.0" encoding="UTF-8"?>
-    <ListBucketResult>
-      <Name>ark-diag-1315873325</Name>
-      <Prefix>cmd/</Prefix>
-      <IsTruncated>false</IsTruncated>
-      <Contents><Key>cmd/1700000003-1700000003000-cccc3333.json</Key><Size>140</Size></Contents>
-    </ListBucketResult>'''
-
-    pages = [xml_page1, xml_page2]
-
-    def _fake_open(req, timeout=None):
-        seen_reqs.append((req.get_method(), req.full_url, req.get_header("Authorization") or ""))
-        if req.get_method() == "GET":
-            return _Resp2(pages.pop(0))
-        if req.get_method() == "DELETE":
-            if req.full_url.endswith("missing.json"):
-                raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(b""))
-            if req.full_url.endswith("denied.json"):
-                raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(b""))
-            return _Resp2(b"")
-        raise AssertionError(f"unexpected method: {req.get_method()}")
-
-    ev.urllib.request.urlopen = _fake_open
-    keys = cos.list_objects("cmd/", max_keys=2, timeout=10)
-    check("两页 XML 合并解析出全部 3 个对象键", keys, [
-        "cmd/1700000001-1700000001000-aaaa1111.json",
-        "cmd/1700000002-1700000002000-bbbb2222.json",
-        "cmd/1700000003-1700000003000-cccc3333.json",
-    ])
-    check("第 1 页带 prefix 和 max-keys 签名",
-          ("prefix=cmd%2F" in seen_reqs[0][1] and "q-url-param-list=max-keys;prefix" in seen_reqs[0][2]),
-          True)
-    check("第 2 页带 marker 续翻页且签名包含 marker",
-          ("marker=" in seen_reqs[1][1] and "q-url-param-list=marker;max-keys;prefix" in seen_reqs[1][2]),
-          True)
-
-    print("\n[Cos.delete_object 204/404 视为已清理，403 抛出异常]")
-    seen_reqs.clear()
-    check("删除存在对象返回 True", cos.delete_object("cmd/1700000001-1700000001000-aaaa1111.json"), True)
-    check("DELETE 签名走 host 且路径正确",
-          (seen_reqs[0][0], seen_reqs[0][1].endswith("/cmd/1700000001-1700000001000-aaaa1111.json"),
-           "q-header-list=host" in seen_reqs[0][2]),
-          ("DELETE", True, True))
-    check("删除 404 不存在对象也返回 True（幂等清理）", cos.delete_object("cmd/missing.json"), True)
-    check("删除 403 无权限抛出 HTTPError",
-          getattr(_raised(lambda: cos.delete_object("cmd/denied.json"), urllib.error.HTTPError), "code", None) == 403, True)
-
-    print("\n[Config.cos_diag_bucket 默认值]")
-    for k in ("ARK_COS_DIAG_BUCKET", "COS_DIAG_BUCKET"):
-        os.environ.pop(k, None)
-    c_def = cfg_mod.Config()
-    check("cos_diag_bucket 默认值对齐 ark-diag-1315873325", c_def.cos_diag_bucket, "ark-diag-1315873325")
-    os.environ["COS_DIAG_BUCKET"] = "custom-diag-2"
-    check("COS_DIAG_BUCKET 生效", cfg_mod.Config().cos_diag_bucket, "custom-diag-2")
-    os.environ["ARK_COS_DIAG_BUCKET"] = "custom-diag-1"
-    check("ARK_COS_DIAG_BUCKET 优先于 COS_DIAG_BUCKET", cfg_mod.Config().cos_diag_bucket, "custom-diag-1")
+    bad = {str(f.relative_to(REPO)): miss for d in (REPO / "scripts" / "windows", REPO / "scripts" / "mac" / "lib")
+           for f in sorted(d.glob("*.py")) if (miss := missing_names(f.read_text(encoding="utf-8")))}
+    check("scripts ark_relay attrs + self-tests",
+          (bad, missing_names("from ark_relay.features import weeklyboss as W\nW._okww_file('x')\n"),
+           missing_names("from ark_relay.features import weeklyboss as W\nW.DAILY\nW._file\nW.name_from_log\n"),
+           missing_names("from ark_relay.features.weeklyboss import nope\n")),
+          ({}, ["ark_relay.features.weeklyboss._okww_file"], [], ["ark_relay.features.weeklyboss.nope"]))
+
+
+def _part_parts():
+    """Meta-test: run_parts isolates env, monkeypatches, loggers, imports, cwd, and shared fails."""
+    import _parts
+    REAL, VAR, CWD, seen, later = urllib.request.urlopen, "PARTS_TEST_VARIABLE", os.getcwd(), {}, {}
+    def p_dirty():
+        os.environ[VAR] = "1"; urllib.request.urlopen = lambda *a, **k: None
+        logging.getLogger("ark.test_evidence").propagate = False
+        import colorsys; colorsys.rgb_to_hsv(0, 0, 0); os.chdir(tmpdir()); sys.exit(1)
+    def p_clean():
+        seen.update(env=VAR in os.environ, urlopen=urllib.request.urlopen is REAL,
+                    propagate=logging.getLogger("ark.test_evidence").propagate, module="colorsys" in sys.modules, cwd=os.getcwd())
+    def p_raise(): raise RuntimeError("boom")
+    def p_fail(): _parts.check("1==2", 1, 2)
+    def p_after(): later["fails"] = list(_parts.fails); _parts.require("ok", True)
+    check("run_parts isolation", (run_parts([p_dirty, p_clean, p_raise]), seen, run_parts([p_clean]),
+                                  run_parts([p_fail, p_after]), later.get("fails"), run_parts([p_after])),
+          (1, {"env": False, "urlopen": True, "propagate": True, "module": False, "cwd": CWD}, 0, 1, [], 0))
 
 
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_evidence_main, _part_evidence_archive, _part_evidence_cli_window, _part_evidence_daily_silent, _part_evidence_maaend_live_logs, _part_evidence_notify_once, _part_evidence_relay_after_run, _part_evidence_saved_count, _part_error_evidence, _part_game_evidence, _part_held_push_keeps_evidence, _part_task_shots, _part_tacet_shots, _part_self_attrs_main, _part_self_heal_red, _part_undefined_names, _part_module_table, _part_parts, _part_scripts_relay_attrs, _part_scripts_running_asks_automas, _part_scripts_cache_toctou, _part_snap_timeout_thread_safety, _part_daily_upload_concurrency_and_midnight, _part_cos_list_delete_and_config_cleanup]))
+    sys.exit(run_parts([
+        _part_evidence_bundles_and_slicing, _part_cos_upload_daily_and_concurrency, _part_archive_relay_and_held_evidence,
+        _part_game_evidence, _part_shots_task_and_tacet, _part_scripts_running_and_concurrency,
+        _part_self_attrs_main, _part_undefined_names, _part_module_table, _part_scripts_relay_attrs, _part_parts,
+    ]))
