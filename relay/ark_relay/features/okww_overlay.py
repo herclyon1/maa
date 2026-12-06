@@ -84,36 +84,34 @@ def _reason_cn(why: str) -> str:
     if not texts.plain(text):
         return text
     log.debug("覆盖层原始跳过原因含非白话内容，已折算为中文：%s", text)
-    if "参数" in text:
-        return "上游参数变了"
-    if "支撑方法" in text:
-        return "上游缺少必调支撑方法"
-    if "上沿" in text:
-        return "上游识字区上沿读不出"
-    if "没有这个方法" in text:
-        return "上游没有这个方法了"
-    if "没有这个类" in text:
-        return "上游没有这个类了"
-    if "编码" in text:
-        return "上游脚本文件编码读不出"
-    if "语法" in text:
-        return "上游脚本文件语法有错读不出"
-    return "上游写法和预期不一致"
+    return next((cn for key, cn in _REASON_CN if key in text), "上游写法和预期不一致")
+
+
+# _reason_cn 的折算表：原因里含左边的特征词就折算成右边的封闭中文短语，按顺序取第一个。
+_REASON_CN = (
+    ("参数", "上游参数变了"),
+    ("支撑方法", "上游缺少必调支撑方法"),
+    ("上沿", "上游识字区上沿读不出"),
+    ("没有这个方法", "上游没有这个方法了"),
+    ("没有这个类", "上游没有这个类了"),
+    ("编码", "上游脚本文件编码读不出"),
+    ("语法", "上游脚本文件语法有错读不出"),
+)
 
 
 def _overlay_exc_cn(exc: BaseException) -> str:
     """把拼装/校验/写盘异常折算为封闭纯中文短语，原始异常仅记入 debug 日志。"""
-    if isinstance(exc, FileNotFoundError):
-        return "少了必需的组件文件"
-    if isinstance(exc, UnicodeDecodeError):
-        return "组件文件编码坏了"
-    if isinstance(exc, SyntaxError):
-        return "拼出来的改动文件有语法错"
-    if isinstance(exc, PermissionError):
-        return "目标文件被占用或没权限写"
-    if isinstance(exc, IsADirectoryError):
-        return "目标位置被文件夹占着"
-    return "读写文件失败"
+    return next((cn for kind, cn in _EXC_CN if isinstance(exc, kind)), "读写文件失败")
+
+
+# _overlay_exc_cn 的折算表，按顺序取第一个匹配的异常类型（子类排在 OSError 兜底之前）。
+_EXC_CN = (
+    (FileNotFoundError, "少了必需的组件文件"),
+    (UnicodeDecodeError, "组件文件编码坏了"),
+    (SyntaxError, "拼出来的改动文件有语法错"),
+    (PermissionError, "目标文件被占用或没权限写"),
+    (IsADirectoryError, "目标位置被文件夹占着"),
+)
 
 # ok-script 按工作目录查找 ok_tasks/，OK-WW 始终从该目录启动。
 _WORKING = ("data", "apps", "ok-ww", "working")
@@ -139,7 +137,7 @@ PART_FILES = (
 )
 
 # 上游源码根目录（用于开跑前静态契约探针检查）。
-_SRC = ("data", "apps", "ok-ww", "working", "src")
+_SRC = (*_WORKING, "src")
 _NEST_TOP_RE = re.compile(r"self\.ocr\(\s*0\.35\s*,\s*(0?\.\d+)\s*,\s*1\s*,\s*0\.96")
 _NEST_TOP_BASELINE = 0.25
 
@@ -336,10 +334,7 @@ def report_snapshot() -> dict:
     from datetime import datetime  # noqa: PLC0415
     from ark_relay.core.config import SERVER_TZ  # noqa: PLC0415
     out = {k: got.get(k) for k in ("applied", "skipped", "adapted", "error")}
-    if "overlay_sha" in got:
-        out["overlay_sha"] = got.get("overlay_sha")
-    if "written_ts" in got:
-        out["written_ts"] = got.get("written_ts")
+    out.update({k: got.get(k) for k in ("overlay_sha", "written_ts") if k in got})
     out["written"] = datetime.fromtimestamp(mtime, tz=SERVER_TZ).isoformat(timespec="seconds")
     return out
 
@@ -483,42 +478,31 @@ def _classes(src_dir: Path, *, errors: "list[dict] | None" = None) -> dict:
     out = {}
     for f in sorted(src_dir.rglob("*.py")):
         rel = f.relative_to(src_dir).as_posix()
+
+        def bad(got: str, why: str) -> None:
+            if errors is not None:
+                errors.append({
+                    "file": rel,
+                    "stem": f.stem,
+                    "got": got,
+                    "why": why,
+                    "detail": f"src/{rel}",
+                })
         try:
             text = f.read_text(encoding="utf-8")
         except UnicodeDecodeError as exc:
             log.debug("上游文件 src/%s 编码读不出：%s", rel, exc)
-            if errors is not None:
-                errors.append({
-                    "file": rel,
-                    "stem": f.stem,
-                    "got": "decode-error",
-                    "why": "上游脚本文件编码读不出",
-                    "detail": f"src/{rel}",
-                })
+            bad("decode-error", "上游脚本文件编码读不出")
             continue
         except OSError as exc:
             log.debug("上游文件 src/%s 读不了：%s", rel, exc)
-            if errors is not None:
-                errors.append({
-                    "file": rel,
-                    "stem": f.stem,
-                    "got": "read-error",
-                    "why": "上游脚本文件读不了",
-                    "detail": f"src/{rel}",
-                })
+            bad("read-error", "上游脚本文件读不了")
             continue
         try:
             tree = ast.parse(text)
         except (SyntaxError, ValueError) as exc:
             log.debug("上游文件 src/%s 语法有错：%s", rel, exc)
-            if errors is not None:
-                errors.append({
-                    "file": rel,
-                    "stem": f.stem,
-                    "got": "syntax-error",
-                    "why": "上游脚本文件语法有错读不出",
-                    "detail": f"src/{rel}",
-                })
+            bad("syntax-error", "上游脚本文件语法有错读不出")
             continue
         lines = text.splitlines(keepends=True)
         for node in tree.body:
@@ -721,6 +705,11 @@ def _extract_nest_top(method_src: str) -> "float | None":
     return top if 0.0 < top < 0.6 else None
 
 
+def _hit(what: str, why: str, got: str, adapt: bool = False, **more) -> dict:
+    """One drift finding: {what, why, got, adapt} and any further fields (`detail`), in that order."""
+    return {"what": what, "why": why, "got": got, "adapt": adapt, **more}
+
+
 def _check_one_contract(
     classes: dict,
     label: str,
@@ -735,26 +724,14 @@ def _check_one_contract(
             err = err_by_stem[cls]
             if used_errors is not None:
                 used_errors.add(err["file"])
-            return {
-                "what": label,
-                "why": err["why"],
-                "got": err["got"],
-                "adapt": False,
-                "detail": err.get("detail", ""),
-            }
-        return {"what": label, "why": "上游没有这个类了（文件缺失或类已改名）", "got": "class-missing", "adapt": False}
+            return _hit(label, err["why"], err["got"], detail=err.get("detail", ""))
+        return _hit(label, "上游没有这个类了（文件缺失或类已改名）", "class-missing")
     method_src, fn_node = _find_method(classes, cls, name)
     if fn_node is None:
-        return {"what": label, "why": "上游没有这个方法了（改名或删了）", "got": "missing", "adapt": False}
+        return _hit(label, "上游没有这个方法了（改名或删了）", "missing")
     expected_params = tuple(spec.get("params", ("self",)))
     if why := _ast_sig_mismatch(fn_node, expected_params):
-        return {
-            "what": label,
-            "why": why,
-            "got": "sig",
-            "adapt": False,
-            "detail": f"up={_ast_func_to_signature(fn_node)} expect={expected_params}",
-        }
+        return _hit(label, why, "sig", detail=f"up={_ast_func_to_signature(fn_node)} expect={expected_params}")
     # 校验位于 OK-WW 自有 src/ 内的必调支撑方法。
     missing_hooks = []
     for req in spec.get("src_methods", ()):
@@ -762,20 +739,14 @@ def _check_one_contract(
         if req_node is None:
             missing_hooks.append(req)
     if missing_hooks:
-        return {
-            "what": label,
-            "why": f"上游缺少必调支撑方法（共 {len(missing_hooks)} 个）",
-            "got": "missing-hook:" + ",".join(missing_hooks),
-            "adapt": False,
-            "detail": ",".join(missing_hooks),
-        }
+        return _hit(label, f"上游缺少必调支撑方法（共 {len(missing_hooks)} 个）",
+                    "missing-hook:" + ",".join(missing_hooks), detail=",".join(missing_hooks))
     if label == "NightmareNestTask.find_nest":
         top = _extract_nest_top(method_src)
         if top is None:
-            return {"what": label, "why": "上游梦魇巢穴定位里读不到点位列表识字区的上沿",
-                    "got": "top=unread", "adapt": False}
+            return _hit(label, "上游梦魇巢穴定位里读不到点位列表识字区的上沿", "top=unread")
         if abs(top - _NEST_TOP_BASELINE) > 1e-6:
-            return {"what": label, "why": f"上游识字区上沿调整为 {top}", "got": f"top={top}", "adapt": True}
+            return _hit(label, f"上游识字区上沿调整为 {top}", f"top={top}", adapt=True)
     return None
 
 
@@ -786,12 +757,7 @@ def drift(okww_dir) -> list[dict]:
         return []
     spec_map = contracts()
     if not spec_map:
-        return [{
-            "what": "overlay-contracts",
-            "why": "中继覆盖层契约表读不出来",
-            "got": "contracts-empty",
-            "adapt": False,
-        }]
+        return [_hit("overlay-contracts", "中继覆盖层契约表读不出来", "contracts-empty")]
     root = Path(okww_dir)
     src = root.joinpath(*_SRC)
     if not src.is_dir():
@@ -803,22 +769,12 @@ def drift(okww_dir) -> list[dict]:
             or (okww_app / "python").exists()
         )
         if has_okww_layout:
-            return [{
-                "what": "src",
-                "why": "找不到上游源码目录，契约核对无法确认",
-                "got": "src-missing",
-                "adapt": False,
-            }]
+            return [_hit("src", "找不到上游源码目录，契约核对无法确认", "src-missing")]
         return []
     scan_errors: list[dict] = []
     classes = _classes(src, errors=scan_errors)
     if not classes and not scan_errors:
-        return [{
-            "what": "src",
-            "why": "上游源码目录里没扫到任何类，契约核对无法确认",
-            "got": "src-empty",
-            "adapt": False,
-        }]
+        return [_hit("src", "上游源码目录里没扫到任何类，契约核对无法确认", "src-empty")]
     err_by_stem: dict[str, dict] = {}
     for err in scan_errors:
         err_by_stem.setdefault(err["stem"], err)
@@ -830,13 +786,7 @@ def drift(okww_dir) -> list[dict]:
     # 未对应到具体契约类名的坏文件（如改名或非契约文件名但读不出/语法错）同样显式报出。
     for err in scan_errors:
         if err["file"] not in used_error_files:
-            out.append({
-                "what": f"src/{err['file']}",
-                "why": err["why"],
-                "got": err["got"],
-                "adapt": False,
-                "detail": err.get("detail", ""),
-            })
+            out.append(_hit(f"src/{err['file']}", err["why"], err["got"], detail=err.get("detail", "")))
     return out
 
 

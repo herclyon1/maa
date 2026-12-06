@@ -106,9 +106,10 @@ import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from ark_relay.core import texts
+from ark_relay.core import config, texts
 from ark_relay.core.config import SERVER_TZ
 from ark_relay.core import mastercfg
+from ark_relay.features import ak_activity
 
 log = logging.getLogger("ark.stagegate")
 
@@ -130,7 +131,6 @@ KEEP_DAYS = 3            # verdicts kept for the report / missed checks
 # StageNavigationTask.cpp stage_regex; boost \w, \d on std::string are ASCII.
 _STAGE_RE = re.compile(r"^([A-Za-z]{0,3})(\d{1,2})-(\d{1,2})(?:-?(\w+))*$", re.ASCII)
 _SIDESTORY_STAGE_RE = re.compile(r"^([A-Z]{2,4})-(\d{1,2})$")
-_PERMANENT_STAGE_PREFIXES = frozenset({"LS", "CE", "AP", "CA", "SK", "PR", "TR", "JT"})
 _CUSTOM_STAGE_FILE = "_ark_relay_stages.json"
 _STAGE_KEYS = ("Stage", "Stage_1", "Stage_2", "Stage_3")
 _WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
@@ -239,8 +239,6 @@ def _ensure_stage_activity_entry(code: str, prefix: str, maa_dir, *, now: dateti
     MAA's WPF StageManager skips any `XX-N` absent from `StageActivityV2.json` as an expired
     event stage (e.g. skipping `DS-2` when upstream only lists `DS-6..8`), even with `IsStageManually`.
     """
-    from ark_relay.features import ak_activity  # noqa: PLC0415
-
     cur = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
     first_written = ""
     gui_dir = Path(maa_dir) / "cache" / "gui"
@@ -270,12 +268,9 @@ def _ensure_stage_activity_entry(code: str, prefix: str, maa_dir, *, now: dateti
                 str(s.get("Value") or s.get("Display") or "").strip().upper()
                 for s in stages if isinstance(s, dict)
             }
-            matches_group = (
-                str(grp_key).strip().upper() == prefix
-                or f"SSREOPEN-{prefix}" in existing
-                or any(s.startswith(f"{prefix}-") for s in existing)
-            )
-            if not matches_group or code in existing:
+            # The group is the event's: keyed by its prefix, or holding its SSReopen / another <prefix>-N.
+            if code in existing or not (str(grp_key).strip().upper() == prefix
+                                        or ak_activity._entry_matches_stage(code, existing)):
                 continue
             act = grp.get("Activity")
             if isinstance(act, dict) and (raw_exp := str(act.get("UtcExpireTime") or "").strip()):
@@ -288,7 +283,6 @@ def _ensure_stage_activity_entry(code: str, prefix: str, maa_dir, *, now: dateti
         if not file_changed:
             continue
         try:
-            from ark_relay.core import config  # noqa: PLC0415
             config.atomic_write_text(p, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
         except OSError as exc:
             log.debug("关卡门：更新活动表失败（%s -> %s）：%s", code, p, exc)
@@ -312,7 +306,7 @@ def ensure_sidestory_stage_task(stage: str, maa_dir, *, now: datetime | None = N
     if not m or not maa_dir:
         return False, ""
     prefix = m.group(1)
-    if prefix in _PERMANENT_STAGE_PREFIXES:
+    if prefix in ak_activity._PERMANENT_STAGE_PREFIXES:
         return False, ""
 
     keys, _err = load_keys(maa_dir)
@@ -363,7 +357,6 @@ def ensure_sidestory_stage_task(stage: str, maa_dir, *, now: datetime | None = N
             merged[f"{code}@SideStoryStage"] = {"text": [code]}
 
             try:
-                from ark_relay.core import config  # noqa: PLC0415
                 target.parent.mkdir(parents=True, exist_ok=True)
                 config.atomic_write_text(target, json.dumps(merged, ensure_ascii=False, indent=4) + "\n")
                 _cache.update(sig=None, keys=None)
@@ -517,7 +510,6 @@ def _live_maa_users(mas_get=None) -> "list[dict] | None":
     after confirming 1-7). Only queries the live backend on Windows (or when
     `mas_get` is injected); falling back to the disk files is said (INFO)."""
     if mas_get is None:
-        from ark_relay.core import config  # noqa: PLC0415
         if not config.IS_WINDOWS:
             return None
         from ark_relay.features import commands  # noqa: PLC0415
@@ -633,7 +625,6 @@ def run_verdict(automas_dir, maa_dir, at: datetime, problems: list | None = None
         for s in stages:
             v, w = check(s, maa_dir, problems)
             if v == YES:
-                from ark_relay.features import ak_activity  # noqa: PLC0415
                 if exp := ak_activity.expired_stage_info(s, automas_dir, maa_dir=maa_dir,
                                                          state_dir=state_dir, now=at):
                     v = NO
@@ -707,44 +698,39 @@ def note_pull(state_dir, rec: dict, *, due: datetime, stage: str, why: str, othe
                                              "others": list(others)})
 
 
+def _read_or(state_dir, read, default, said: str):
+    """`read()`, or `default` when there is no state_dir or the store is corrupt (fail-closed:
+    logged at ERROR with `said`, never interrupting the shutdown / overrun checks)."""
+    if not state_dir:
+        return default
+    from ark_relay.core.statestore import StateCorruptError  # noqa: PLC0415
+    try:
+        return read()
+    except StateCorruptError as exc:
+        log.error(said, exc)
+        return default
+
+
 def excused(state_dir, queue: str, due: datetime) -> bool:
     """Did the gate take MAA out of this queue run (`due` = that run's time)?
 
     状态库损坏时 fail-closed 返回 False：不把缺失脚本误当成已豁免，也不中断关机/超时巡查。
     """
-    if not state_dir:
-        return False
-    from ark_relay.core.statestore import StateCorruptError  # noqa: PLC0415
-    try:
-        return _row(state_dir, queue, due).get("pulled") is True
-    except StateCorruptError as exc:
-        log.error("关卡门查询豁免标记时状态库损坏（%s），保守按未豁免处理", exc)
-        return False
+    return _read_or(state_dir, lambda: _row(state_dir, queue, due).get("pulled") is True, False,
+                    "关卡门查询豁免标记时状态库损坏（%s），保守按未豁免处理")
 
 
 def settled_alone(state_dir, queue: str, due: datetime) -> bool:
     """... and was MAA all that run had (an MAA-only shift: nothing was left to run)?"""
-    if not state_dir:
-        return False
-    from ark_relay.core.statestore import StateCorruptError  # noqa: PLC0415
-    try:
-        row = _row(state_dir, queue, due)
-    except StateCorruptError as exc:
-        log.error("关卡门查询单脚本班次标记时状态库损坏（%s），保守按未撤出处理", exc)
-        return False
+    row = _read_or(state_dir, lambda: _row(state_dir, queue, due), {},
+                   "关卡门查询单脚本班次标记时状态库损坏（%s），保守按未撤出处理")
     return row.get("pulled") is True and not row.get("others")
 
 
 def recent_pulled(state_dir, now: datetime, window_min: int = 120) -> list[dict]:
     """Shifts the gate emptied within the last `window_min`, shaped like plan.recent_due_queues."""
-    if not state_dir:
-        return []
-    from ark_relay.core.statestore import StateCorruptError  # noqa: PLC0415
-    try:
-        dues = _dues(state_dir)
-    except StateCorruptError as exc:
-        log.error("关卡门查询已撤出班次时状态库损坏（%s），保守按无撤出处理", exc)
-        return []
+    dues = _read_or(state_dir, lambda: _dues(state_dir), {},
+                    "关卡门查询已撤出班次时状态库损坏（%s），保守按无撤出处理")
     out = []
     for day, rows in dues.items():
         for key, row in (rows or {}).items():

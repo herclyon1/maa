@@ -379,26 +379,33 @@ def _script_of(automas_dir, uid: str) -> tuple[str, str]:
     return "", ""
 
 
+def _queue_times(automas_dir):
+    """(queue, "HH:MM", hh, mm) for every time of every timed queue; a time that does not
+    parse is skipped (plan._queues already said so: it normalises to HH:MM)."""
+    for q in plan.schedule(automas_dir):
+        for hhmm in q.get("times", []):
+            try:
+                hh, mm = (int(x) for x in hhmm.split(":")[:2])
+            except ValueError:
+                continue
+            yield q, hhmm, hh, mm
+
+
 def _shift_of_skip(eng, uid: str, kind: str, at: datetime):
     """(queue, "HH:MM", due) of the scheduled run a skip at `at` belongs to: the latest due
     time whose items include the script (by uid; by kind when no uid was seen) and that came
     up at most cfg.partial_window minutes before. None for a run nobody scheduled."""
     scripts = plan._scripts(Path(eng.cfg.automas_dir) / "config") if not uid and eng.cfg.automas_dir else {}
     best = None
-    for q in plan.schedule(eng.cfg.automas_dir):
-        for hhmm in q.get("times", []):
-            try:
-                hh, mm = (int(x) for x in hhmm.split(":")[:2])
-            except ValueError:
+    for q, hhmm, hh, mm in _queue_times(eng.cfg.automas_dir):
+        for back in (0, 1):
+            due = (at - timedelta(days=back)).replace(hour=hh, minute=mm, second=0, microsecond=0)
+            if not due - timedelta(minutes=5) <= at < due + timedelta(minutes=eng.cfg.partial_window):
                 continue
-            for back in (0, 1):
-                due = (at - timedelta(days=back)).replace(hour=hh, minute=mm, second=0, microsecond=0)
-                if not due - timedelta(minutes=5) <= at < due + timedelta(minutes=eng.cfg.partial_window):
-                    continue
-                items = [str(i).lower() for i in plan.runs_at(q, hhmm, due)]
-                hit = uid in items if uid else any((scripts.get(i) or {}).get("kind") == kind for i in items)
-                if hit and (best is None or due > best[2]):
-                    best = (q, hhmm, due)
+            items = [str(i).lower() for i in plan.runs_at(q, hhmm, due)]
+            hit = uid in items if uid else any((scripts.get(i) or {}).get("kind") == kind for i in items)
+            if hit and (best is None or due > best[2]):
+                best = (q, hhmm, due)
     return best
 
 
@@ -564,10 +571,15 @@ def run_minutes(entries: list[dict], due: datetime) -> int | None:
 
 
 def _past_run(eng, today: datetime, back: int, hh: int, mm: int, names: list[str], *,
-              alarmed_counts: bool = False) -> "tuple[int, bool] | None":
+              alarmed_counts: bool = False, script: "str | None" = None) -> "tuple[int, bool] | None":
     """(minutes, clean) of the queue run at hh:mm `back` days before `today` (_chain); None when
     there was none, it timed out, or it raised an overrun alarm. With `alarmed_counts` a run
-    that raised the alarm is given all the same (planned_minutes: the same weekday)."""
+    that raised the alarm is given all the same (planned_minutes: the same weekday).
+
+    With `script`: what `script` took by itself in that run, from its first record's start to its
+    last record's end in that run (_chain_rows), clean when its last record is ok. None when it has
+    no record there, one of its records was a timeout, or - unless `alarmed_counts` - the run
+    raised the overrun alarm."""
     from ark_relay.features import handle  # noqa: PLC0415
     hhmm = f"{hh:02d}:{mm:02d}"
     day = today - timedelta(days=back)
@@ -575,13 +587,17 @@ def _past_run(eng, today: datetime, back: int, hh: int, mm: int, names: list[str
     # An evening run can finish after midnight, in the next day's ledger.
     entries = (eng.state.read_ledger(day.strftime("%Y-%m-%d"))
                + eng.state.read_ledger((day + timedelta(days=1)).strftime("%Y-%m-%d")))
-    m, ok, timed_out = _chain(entries, due)
-    if m is None or timed_out:
+    rows = [r for r in _chain_rows(entries, due) if script is None or r[4] == script]
+    if not rows or any(r[3] for r in rows):
         return None
     if not alarmed_counts and any(handle._already_alerted(eng, day.strftime("%Y-%m-%d"), f"队列超时|{n}|{hhmm}")
                                   for n in names):
         return None
-    return m, ok
+    if script is None:
+        m, ok, _to = _chain(entries, due)
+        return m, ok
+    took = max(r[1] for r in rows) - min(r[0] for r in rows)
+    return max(0, int(took.total_seconds() // 60)), rows[-1][2]
 
 
 def planned_minutes(eng, hh: int, mm: int, today: datetime) -> tuple[int, int]:
@@ -621,28 +637,6 @@ def planned_minutes(eng, hh: int, mm: int, today: datetime) -> tuple[int, int]:
 SHIFT_CAP_MIN = FALLBACK_LIMIT_MIN
 
 
-def _own_past(eng, today: datetime, back: int, hh: int, mm: int, script: str, names: list[str], *,
-              alarmed_counts: bool = False) -> "tuple[int, bool] | None":
-    """(minutes, clean) `script` took by itself in the queue run at hh:mm `back` days before
-    `today`: from its first record's start to its last record's end in that run (_chain_rows),
-    clean when its last record is ok. None when it has no record there, one of its records
-    was a timeout, or - unless `alarmed_counts` - the run raised the overrun alarm (as _past_run)."""
-    from ark_relay.features import handle  # noqa: PLC0415
-    hhmm = f"{hh:02d}:{mm:02d}"
-    day = today - timedelta(days=back)
-    due = day.replace(hour=hh, minute=mm, second=0, microsecond=0)
-    entries = (eng.state.read_ledger(day.strftime("%Y-%m-%d"))
-               + eng.state.read_ledger((day + timedelta(days=1)).strftime("%Y-%m-%d")))
-    rows = [r for r in _chain_rows(entries, due) if r[4] == script]
-    if not rows or any(r[3] for r in rows):
-        return None
-    if not alarmed_counts and any(handle._already_alerted(eng, day.strftime("%Y-%m-%d"), f"队列超时|{n}|{hhmm}")
-                                  for n in names):
-        return None
-    took = max(r[1] for r in rows) - min(r[0] for r in rows)
-    return max(0, int(took.total_seconds() // 60)), rows[-1][2]
-
-
 def script_minutes(eng, script: str, hh: int, mm: int, today: datetime) -> "int | None":
     """The longest `script` took by itself in the queue run at hh:mm on a clean day: among the
     last HISTORY_DAYS days, and the same weekday SAME_WEEKDAY_BACK days back (MaaEnd gathers on
@@ -650,10 +644,30 @@ def script_minutes(eng, script: str, hh: int, mm: int, today: datetime) -> "int 
     days are planned_minutes'. None when no such day has a clean record of it."""
     names = [q["name"] for q in plan.schedule(eng.cfg.automas_dir)]
     took = [r[0] for back in range(1, HISTORY_DAYS + 1)
-            if (r := _own_past(eng, today, back, hh, mm, script, names)) and r[1]]
+            if (r := _past_run(eng, today, back, hh, mm, names, script=script)) and r[1]]
     took += [r[0] for back in SAME_WEEKDAY_BACK
-             if (r := _own_past(eng, today, back, hh, mm, script, names, alarmed_counts=True)) and r[1]]
+             if (r := _past_run(eng, today, back, hh, mm, names, alarmed_counts=True, script=script)) and r[1]]
     return max(took) if took else None
+
+
+def _shift_progress(entries: list[dict], due: datetime, start: datetime,
+                    skip: "str | None" = None) -> "tuple[datetime, set[str]]":
+    """(the moment the shift's last record ended, the scripts with a record) of the queue run that
+    started at `due`: its records since `due` (5 minutes early allowed) that nobody started by hand,
+    leaving out `skip`'s. The moment is the shift's `start` when no record ended later. With `skip`
+    the script running now, it estimates when that script began: the end of the latest record of
+    another script in this shift, else the shift's start (估算当前正在跑的单脚本起点)."""
+    since, ran = start, set()
+    for e in entries:
+        s = _parse(e.get("started"))
+        if s is None or s < due - timedelta(minutes=5) or (e.get("raw") or {}).get("hand_started"):
+            continue
+        script = str(e.get("script") or "")
+        if script == skip:
+            continue
+        ran.add(script)
+        since = max(since, _parse(e.get("finished")) or s)
+    return since, ran
 
 
 def own_turn(eng, due: datetime, start: datetime, kinds: list[str], entries: list[dict]) -> "tuple | None":
@@ -662,13 +676,7 @@ def own_turn(eng, due: datetime, start: datetime, kinds: list[str], entries: lis
     run's last record ended (the shift's `start` when there is none yet, or when that is
     later), and script_minutes of it. None when every script has its record or the script
     has no clean day to go by."""
-    since, ran = start, set()
-    for e in entries:
-        s = _parse(e.get("started"))
-        if s is None or s < due - timedelta(minutes=5) or (e.get("raw") or {}).get("hand_started"):
-            continue
-        ran.add(str(e.get("script") or ""))
-        since = max(since, _parse(e.get("finished")) or s)
+    since, ran = _shift_progress(entries, due, start)
     script = next((k for k in kinds if k not in ran), None)
     if script is None:
         return None
@@ -766,21 +774,16 @@ def overrun_moments(eng, now: datetime):
     """(queue, hhmm, uid, due, limit, deadline, days) for the latest due of every timed
     queue; `days` is planned_minutes' day count (0: the fallback, no history). The
     deadline runs from retry_clock when a script of that run timed out and was retried."""
-    for q in plan.schedule(eng.cfg.automas_dir):
-        for hhmm in q.get("times", []):
-            try:
-                hh, mm = (int(x) for x in hhmm.split(":")[:2])
-            except ValueError:
-                continue        # plan._queues already said so (it normalises to HH:MM)
-            due = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
-            if due > now:
-                due -= timedelta(days=1)
-            if not plan.runs_at(q, hhmm, due):
-                continue        # off that weekday, or every item skipped: no run to overrun
-            limit, days = planned_minutes(eng, hh, mm, due)
-            start = retry_clock(eng, due, limit) or due
-            yield (q, hhmm, q.get("uid"), due, limit,
-                   start + timedelta(minutes=limit + OVERRUN_SLACK_MIN), days)
+    for q, hhmm, hh, mm in _queue_times(eng.cfg.automas_dir):
+        due = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if due > now:
+            due -= timedelta(days=1)
+        if not plan.runs_at(q, hhmm, due):
+            continue        # off that weekday, or every item skipped: no run to overrun
+        limit, days = planned_minutes(eng, hh, mm, due)
+        start = retry_clock(eng, due, limit) or due
+        yield (q, hhmm, q.get("uid"), due, limit,
+               start + timedelta(minutes=limit + OVERRUN_SLACK_MIN), days)
 
 
 def last_log_line(log_text, limit: int = 200) -> str:
@@ -853,19 +856,6 @@ def _late_start(app, due: datetime) -> datetime | None:
     return app.created
 
 
-def _active_script_since(entries: list[dict], due: datetime, start: datetime, active_script: str) -> datetime:
-    """估算当前正在跑的单脚本起点：取本班此前最近一条其它脚本结束时刻，若尚无则取班次起点。"""
-    since = start
-    for e in entries:
-        s = _parse(e.get("started"))
-        if s is None or s < due - timedelta(minutes=5) or (e.get("raw") or {}).get("hand_started"):
-            continue
-        if str(e.get("script") or "") == active_script:
-            continue
-        since = max(since, _parse(e.get("finished")) or s)
-    return since
-
-
 def _hard_cap_reason(entries: list[dict], due: datetime, eff_start: datetime,
                      active_script: str, liveness: LivenessStatus, now: datetime) -> str:
     """计算整班次及当前运行单脚本的客观硬上限触发原因；未超限返空串。"""
@@ -873,7 +863,7 @@ def _hard_cap_reason(entries: list[dict], due: datetime, eff_start: datetime,
     if shift_elapsed_min >= SHIFT_HARD_CAP_MIN:
         return f"整班次已运行 {shift_elapsed_min:.0f} 分钟，超过客观硬上限 {SHIFT_HARD_CAP_MIN} 分钟"
     if active_script and (liveness.active or liveness.stalled):
-        script_start = _active_script_since(entries, due, eff_start, active_script)
+        script_start = _shift_progress(entries, due, eff_start, active_script)[0]
         cap_hit, cap_msg = judge_task_timeout(
             script=active_script, started_at=script_start, now=now, liveness=liveness,
         )

@@ -181,23 +181,29 @@ class WeCom:
     _LIMIT = 1800  # leave room for the "(1/3)" marker
 
     @staticmethod
-    def _hard_wrap(line: str, limit: int) -> list[str]:
+    def _pack(pieces, limit: int, sep: str) -> list[str]:
+        """Greedy: `pieces` joined by `sep` into runs of at most `limit` UTF-8 bytes, each
+        piece counted with one separator; a piece itself is never cut here."""
+        out, cur, size = [], [], 0
+        for piece in pieces:
+            n = len(piece.encode("utf-8")) + len(sep)
+            if cur and size + n > limit:
+                out.append(sep.join(cur))
+                cur, size = [], 0
+            cur.append(piece)
+            size += n
+        if cur:
+            out.append(sep.join(cur))
+        return out
+
+    @classmethod
+    def _hard_wrap(cls, line: str, limit: int) -> list[str]:
         """Break one over-limit line at character boundaries, by UTF-8 bytes.
 
         The app API truncates silently past its byte cap and the bot API rejects
         the whole message, so a line over the cap is cut.
         """
-        out, cur, size = [], [], 0
-        for ch in line:
-            n = len(ch.encode("utf-8"))
-            if cur and size + n > limit:
-                out.append("".join(cur))
-                cur, size = [], 0
-            cur.append(ch)
-            size += n
-        if cur:
-            out.append("".join(cur))
-        return out or [""]
+        return cls._pack(line, limit, "") or [""]
 
     @classmethod
     def _split(cls, text: str, limit: int = _LIMIT) -> list[str]:
@@ -209,16 +215,7 @@ class WeCom:
                 lines.extend(cls._hard_wrap(line, limit))
             else:
                 lines.append(line)
-        parts, cur, size = [], [], 0
-        for line in lines:
-            n = len(line.encode("utf-8")) + 1
-            if cur and size + n > limit:
-                parts.append("\n".join(cur))
-                cur, size = [], 0
-            cur.append(line)
-            size += n
-        if cur:
-            parts.append("\n".join(cur))
+        parts = cls._pack(lines, limit, "\n")
         total = len(parts)
         return [f"（{i}/{total}）\n{p}" for i, p in enumerate(parts, 1)]
 
@@ -344,28 +341,28 @@ class WeComBot:
         return "\n".join(kept) + "\n（中间还有很长一段没发，免得刷屏）" + "".join("\n" + ln for ln in tail) \
             if tail else "\n".join(kept) + "\n（后面还有很长一段没发，免得刷屏）"
 
+    def _send(self, payload: dict, failed: str) -> None:
+        """POST one robot message; raise RuntimeError("<failed>: errcode errmsg") on refusal."""
+        data = _post_json(self.url, payload)
+        if data.get("errcode") != 0:
+            raise RuntimeError(_redact(f"{failed}: {data.get('errcode')} {data.get('errmsg')}"))
+
     def send_text(self, text: str) -> None:
         for part in WeCom._split(self._cap(text), self._LIMIT):
-            data = _post_json(self.url, {
+            self._send({
                 "msgtype": "text", "text": {"content": part},
-            })
-            if data.get("errcode") != 0:
-                raise RuntimeError(_redact(
-                    f"群机器人发送失败: {data.get('errcode')} {data.get('errmsg')}"))
+            }, "群机器人发送失败")
 
     def send_image(self, path: Path) -> None:
         """A group robot image message: base64 + md5; official cap 2MB, jpg/png."""
         import base64  # noqa: PLC0415
         import hashlib  # noqa: PLC0415
         raw = _image_bytes_for_wecom(Path(path))
-        data = _post_json(self.url, {
+        self._send({
             "msgtype": "image",
             "image": {"base64": base64.b64encode(raw).decode("ascii"),
                       "md5": hashlib.md5(raw).hexdigest()},
-        })
-        if data.get("errcode") != 0:
-            raise RuntimeError(_redact(
-                f"群机器人发图失败: {data.get('errcode')} {data.get('errmsg')}"))
+        }, "群机器人发图失败")
 
 
 class ServerChan:
@@ -878,35 +875,33 @@ def _pinned_create(pin_host: str, pin_ip: str):
     return create
 
 
-class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+class _Pinned:
+    """Shared by the two pinned handlers: each connection (http.client.<_CONN>, looked up
+    at connect time) opens its TCP to pin_ip whenever the host is pin_host."""
+    _CONN = "HTTPConnection"
+
     def __init__(self, pin_host: str, pin_ip: str):
         super().__init__()
         self._pin_host = pin_host
         self._pin_ip = pin_ip
 
-    def http_open(self, req):
-        return urllib.request.AbstractHTTPHandler.do_open(self, self._conn, req)
-
     def _conn(self, host, **kw):
-        conn = http.client.HTTPConnection(host, **kw)
+        conn = getattr(http.client, self._CONN)(host, **kw)
         conn._create_connection = _pinned_create(self._pin_host, self._pin_ip)
         return conn
 
 
-class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
-    def __init__(self, pin_host: str, pin_ip: str):
-        super().__init__()
-        self._pin_host = pin_host
-        self._pin_ip = pin_ip
+class _PinnedHTTPHandler(_Pinned, urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return urllib.request.AbstractHTTPHandler.do_open(self, self._conn, req)
+
+
+class _PinnedHTTPSHandler(_Pinned, urllib.request.HTTPSHandler):
+    _CONN = "HTTPSConnection"
 
     def https_open(self, req):
         return urllib.request.AbstractHTTPHandler.do_open(
             self, self._conn, req, context=getattr(self, "_context", None))
-
-    def _conn(self, host, **kw):
-        conn = http.client.HTTPSConnection(host, **kw)
-        conn._create_connection = _pinned_create(self._pin_host, self._pin_ip)
-        return conn
 
 
 def response_peer_ip(resp) -> str:
@@ -985,11 +980,7 @@ def open_pinned(req: urllib.request.Request, timeout: float,
     base = opener or urllib.request.urlopen
     if not is_real_urlopen(base):
         return base(req, timeout=timeout)
-    if not pin_ip:
-        if handlers:
-            return urllib.request.build_opener(*handlers).open(req, timeout=timeout)
-        return base(req, timeout=timeout)
-    host = (urllib.parse.urlsplit(req.full_url).hostname or "").lower()
+    host = (urllib.parse.urlsplit(req.full_url).hostname or "").lower() if pin_ip else ""
     if not host:
         if handlers:
             return urllib.request.build_opener(*handlers).open(req, timeout=timeout)

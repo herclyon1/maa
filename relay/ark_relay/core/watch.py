@@ -106,6 +106,16 @@ class _WatchHandle:
                 _ACTIVE_WATCHERS.remove(self)
 
 
+def _launch(handle: _WatchHandle, run, name: str) -> None:
+    """Start `run` as the daemon thread that keeps `handle`'s watcher alive, registered in
+    _ACTIVE_WATCHERS (stop / stop_all / atexit find it there)."""
+    t = threading.Thread(target=run, name=name, daemon=True)
+    handle.monitor = t
+    with _ACTIVE_LOCK:
+        _ACTIVE_WATCHERS.append(handle)
+    t.start()
+
+
 def active_count() -> int:
     """当前存活的 watchdog 目录监听器数量（供诊断与单测核验零泄漏）。"""
     with _ACTIVE_LOCK:
@@ -136,6 +146,11 @@ def stop_all(timeout: float = 2.0) -> None:
 atexit.register(stop_all)
 
 
+def _norm(p) -> str:
+    """An event's path (None or missing taken as ""), absolute and case-folded as the OS compares it."""
+    return os.path.normcase(os.path.abspath(str(p or "")))
+
+
 def _watchdog(path: str, wake: threading.Event, *, stop_event: "threading.Event | None" = None) -> bool:
     """使用 watchdog.observers.Observer 跨平台递归监听目录变更（Windows ReadDirectoryChangesW / macOS FSEvents）。
 
@@ -161,34 +176,24 @@ def _watchdog(path: str, wake: threading.Event, *, stop_event: "threading.Event 
             self._wake.set()
 
         def on_deleted(self, event) -> None:
-            src = os.path.normcase(os.path.abspath(str(getattr(event, "src_path", "") or "")))
-            if src == norm_target or not os.path.isdir(abs_target):
+            if _norm(getattr(event, "src_path", "")) == norm_target or not os.path.isdir(abs_target):
                 recheck.set()
 
-        def on_moved(self, event) -> None:
-            src = os.path.normcase(os.path.abspath(str(getattr(event, "src_path", "") or "")))
-            if src == norm_target or not os.path.isdir(abs_target):
-                recheck.set()
+        on_moved = on_deleted
 
     class _ParentHandler(FileSystemEventHandler):
         """监听父目录（非递归）：仅在目标目录自身被删除、移走或新建时唤醒重建，零定时轮询。"""
 
         def _hit(self, event) -> bool:
-            src = os.path.normcase(os.path.abspath(str(getattr(event, "src_path", "") or "")))
-            dst = os.path.normcase(os.path.abspath(str(getattr(event, "dest_path", "") or ""))) if getattr(event, "dest_path", None) else ""
+            src = _norm(getattr(event, "src_path", ""))
+            dst = _norm(getattr(event, "dest_path", "")) if getattr(event, "dest_path", None) else ""
             return src == norm_target or dst == norm_target
 
         def on_deleted(self, event) -> None:
             if self._hit(event):
                 recheck.set()
 
-        def on_moved(self, event) -> None:
-            if self._hit(event):
-                recheck.set()
-
-        def on_created(self, event) -> None:
-            if self._hit(event):
-                recheck.set()
+        on_moved = on_created = on_deleted
 
     def _open_observer():
         if not os.path.isdir(abs_target):
@@ -240,6 +245,28 @@ def _watchdog(path: str, wake: threading.Event, *, stop_event: "threading.Event 
         delay = float(_WATCHDOG_REBUILD_DELAY_S)
         drop_at: float | None = None
         warned_drop_at: float | None = None
+
+        def _rebuild(retry: bool) -> bool:
+            """Put a new Observer in place of the dropped one and wake the caller; True when it is
+            up, False (logged as the immediate try or, `retry`, the backed-off one) when it could
+            not be opened."""
+            nonlocal ident, delay, drop_at, warned_drop_at
+            try:
+                rebuilt = _open_observer()
+            except Exception:
+                log.debug("目录监听重试重建失败：%s" if retry else "目录监听即时重建失败：%s", abs_target)
+                log.info("目录变动通知重试重建失败" if retry else "目录变动通知即时重建失败", exc_info=True)
+                return False
+            handle.swap_observer(rebuilt, timeout=1.0)
+            _watch_obs_exit(rebuilt)
+            ident = _dir_identity(abs_target)
+            log.info("目录监听已重建")
+            delay = float(_WATCHDOG_REBUILD_DELAY_S)
+            drop_at = None
+            warned_drop_at = None
+            wake.set()
+            return True
+
         try:
             while not ev_stop.is_set():
                 cur_obs = handle.observer
@@ -263,23 +290,8 @@ def _watchdog(path: str, wake: threading.Event, *, stop_event: "threading.Event 
                     break
 
                 # 若目录此刻已重建（如删后立刻重建、新 inode），先立即尝试重挂一次
-                if os.path.isdir(abs_target):
-                    try:
-                        rebuilt = _open_observer()
-                    except Exception:
-                        log.debug("目录监听即时重建失败：%s", abs_target)
-                        log.info("目录变动通知即时重建失败", exc_info=True)
-                        rebuilt = None
-                    if rebuilt is not None:
-                        handle.swap_observer(rebuilt, timeout=1.0)
-                        _watch_obs_exit(rebuilt)
-                        ident = _dir_identity(abs_target)
-                        log.info("目录监听已重建")
-                        delay = float(_WATCHDOG_REBUILD_DELAY_S)
-                        drop_at = None
-                        warned_drop_at = None
-                        wake.set()
-                        continue
+                if os.path.isdir(abs_target) and _rebuild(retry=False):
+                    continue
 
                 if drop_at is None:
                     drop_at = _monotonic()
@@ -294,22 +306,7 @@ def _watchdog(path: str, wake: threading.Event, *, stop_event: "threading.Event 
                 recheck.clear()
                 if ev_stop.is_set():
                     break
-                try:
-                    rebuilt = _open_observer()
-                except Exception:
-                    log.debug("目录监听重试重建失败：%s", abs_target)
-                    log.info("目录变动通知重试重建失败", exc_info=True)
-                    rebuilt = None
-                if rebuilt is not None:
-                    handle.swap_observer(rebuilt, timeout=1.0)
-                    _watch_obs_exit(rebuilt)
-                    ident = _dir_identity(abs_target)
-                    log.info("目录监听已重建")
-                    delay = float(_WATCHDOG_REBUILD_DELAY_S)
-                    drop_at = None
-                    warned_drop_at = None
-                    wake.set()
-                else:
+                if not _rebuild(retry=True):
                     delay = min(delay * 2, 60.0)
         finally:
             handle.swap_observer(None, timeout=2.0)
@@ -320,11 +317,7 @@ def _watchdog(path: str, wake: threading.Event, *, stop_event: "threading.Event 
                 if handle in _ACTIVE_WATCHERS:
                     _ACTIVE_WATCHERS.remove(handle)
 
-    mon = threading.Thread(target=_monitor, name="dir-watch-wd", daemon=True)
-    handle.monitor = mon
-    with _ACTIVE_LOCK:
-        _ACTIVE_WATCHERS.append(handle)
-    mon.start()
+    _launch(handle, _monitor, "dir-watch-wd")
     return True
 
 
@@ -475,11 +468,7 @@ def _windows(path: str, wake: threading.Event, *, stop_event: "threading.Event |
                 if watch_handle in _ACTIVE_WATCHERS:
                     _ACTIVE_WATCHERS.remove(watch_handle)
 
-    t = threading.Thread(target=run, name="dir-watch", daemon=True)
-    watch_handle.monitor = t
-    with _ACTIVE_LOCK:
-        _ACTIVE_WATCHERS.append(watch_handle)
-    t.start()
+    _launch(watch_handle, run, "dir-watch")
     return True
 
 
@@ -630,9 +619,5 @@ def _kqueue(path: str, wake: threading.Event, *, stop_event: "threading.Event | 
                 if watch_handle in _ACTIVE_WATCHERS:
                     _ACTIVE_WATCHERS.remove(watch_handle)
 
-    t = threading.Thread(target=run, name="dir-watch", daemon=True)
-    watch_handle.monitor = t
-    with _ACTIVE_LOCK:
-        _ACTIVE_WATCHERS.append(watch_handle)
-    t.start()
+    _launch(watch_handle, run, "dir-watch")
     return True

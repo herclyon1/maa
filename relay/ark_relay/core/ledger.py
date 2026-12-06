@@ -631,14 +631,6 @@ def _game(script: str) -> str:
     return GAME_ZH.get(str(script), str(script))
 
 
-def _count_by_script(entries: list) -> list[tuple[str, int]]:
-    """[(script, count)] in the order each script first appears."""
-    counts: dict[str, int] = {}
-    for e in entries:
-        counts[str(e.get("script"))] = counts.get(str(e.get("script")), 0) + 1
-    return list(counts.items())
-
-
 _PLAIN_PHRASES = {
     "MAA 在完成任务前中止": "明日方舟这一趟没跑完就停了",
     "MaaEnd 部分任务执行失败": "终末地有任务没做成",
@@ -1150,6 +1142,22 @@ _INTERIM_SAID: dict[str, str] = {}
 _LEDGER_LOCK = threading.RLock()
 
 
+def _json_lines(lines: "list[str]", bad_lines: "list[tuple[str, str]]"):
+    """(index, stripped line, parsed JSON) for every non-blank line of a ledger file; a torn
+    line (not complete JSON) is put on `bad_lines` with its warning (_warn_bad_ledger_lines)
+    and skipped instead."""
+    for i, ln in enumerate(lines):
+        stripped = ln.strip()
+        if not stripped:
+            continue
+        try:
+            entry = json.loads(stripped)
+        except json.JSONDecodeError:
+            bad_lines.append((stripped, "账目里有一行不是完整的 JSON，已跳过: %.120s"))
+            continue
+        yield i, stripped, entry
+
+
 _UNDONE_HEAD = re.compile(r"这一轮有 (\d+) 项没干成")
 
 
@@ -1281,15 +1289,7 @@ class State:
             return set()
         ids = set()
         bad_lines: list[tuple[str, str]] = []
-        for ln in p.read_text(encoding="utf-8").splitlines():
-            stripped = ln.strip()
-            if not stripped:
-                continue
-            try:
-                entry = json.loads(stripped)
-            except json.JSONDecodeError:
-                bad_lines.append((stripped, "账目里有一行不是完整的 JSON，已跳过: %.120s"))
-                continue
+        for _i, _ln, entry in _json_lines(p.read_text(encoding="utf-8").splitlines(), bad_lines):
             if isinstance(entry, dict) and "run_id" in entry:
                 ids.add(entry["run_id"])
         if bad_lines:
@@ -1330,11 +1330,7 @@ class State:
         cannot lose it); this puts the link into the line already on disk, where
         the daily report's 证据包 row reads it.
         """
-        def put(e: dict) -> None:
-            raw = e.get("raw") if isinstance(e.get("raw"), dict) else {}
-            raw["evidence_page"] = page
-            e["raw"] = raw
-        return self._rewrite_entry(day, run_id, put)
+        return self.mark_raw(day, run_id, "evidence_page", page)
 
     def _rewrite_entry(self, day: str, run_id: str, edit) -> bool:
         p = self.ledger_path(day)
@@ -1344,15 +1340,7 @@ class State:
             lines = p.read_text(encoding="utf-8").splitlines()
             hit = False
             bad_lines: list[tuple[str, str]] = []
-            for i, ln in enumerate(lines):
-                stripped = ln.strip()
-                if not stripped:
-                    continue
-                try:
-                    entry = json.loads(stripped)
-                except json.JSONDecodeError:
-                    bad_lines.append((stripped, "账目里有一行不是完整的 JSON，已跳过: %.120s"))
-                    continue
+            for i, _ln, entry in _json_lines(lines, bad_lines):
                 if isinstance(entry, dict) and entry.get("run_id") == run_id:
                     edit(entry)
                     lines[i] = json.dumps(entry, ensure_ascii=False)
@@ -1376,15 +1364,8 @@ class State:
             text = p.read_text(encoding="utf-8")
         out = []
         bad_lines: list[tuple[str, str]] = []
-        for ln in text.splitlines():
-            ln = ln.strip()
-            if not ln:
-                continue
-            try:
-                entry = json.loads(ln)
-            except json.JSONDecodeError:
-                bad_lines.append((ln, "账目里有一行不是完整的 JSON，已跳过: %.120s"))
-                continue  # tolerate one torn line rather than lose the day
+        # A torn line is tolerated (_json_lines) rather than lose the day.
+        for _i, ln, entry in _json_lines(text.splitlines(), bad_lines):
             if not isinstance(entry, dict):
                 bad_lines.append((ln, "账目里有一行不是一条记录，已跳过: %.120s"))
                 continue
@@ -1471,4 +1452,4 @@ class State:
 
 from ark_relay.features import report as scoreboard  # noqa: E402
 
-__all__ = ['State', 'UNVERIFIED', 'UNVERIFIED_STEP', '_END_FARM_NOTE_SKIP', '_FULL_AT', '_KIND_ICON', '_KIND_NOTE', '_LABELS', '_block', '_block_maa', '_block_maaend', '_block_okww', '_claim_block', '_collapse_retries', '_count_by_script', '_daily_head', '_fmt_failed', '_fmt_items', '_game', '_hm', '_launch_miss', '_maaend_listed', '_maaend_restart', '_no_exit_note', '_ran_later', '_row', '_rows_for', '_sanity_full', '_skipped_gathering_only', '_span', '_with_causes', 'daily_footnote', 'day_unverified', 'day_unverified_items', 'episode_kinds', 'format_daily', 'format_failure', 'format_missing', 'log', 'maaend_unverified', 'maa_mode', 'manual_stop', 'retried_notes', 'split_test']
+__all__ = ['State', 'UNVERIFIED', 'UNVERIFIED_STEP', '_END_FARM_NOTE_SKIP', '_FULL_AT', '_KIND_ICON', '_KIND_NOTE', '_LABELS', '_block', '_block_maa', '_block_maaend', '_block_okww', '_claim_block', '_collapse_retries', '_daily_head', '_fmt_failed', '_fmt_items', '_game', '_hm', '_launch_miss', '_maaend_listed', '_maaend_restart', '_no_exit_note', '_ran_later', '_row', '_rows_for', '_sanity_full', '_skipped_gathering_only', '_span', '_with_causes', 'daily_footnote', 'day_unverified', 'day_unverified_items', 'episode_kinds', 'format_daily', 'format_failure', 'format_missing', 'log', 'maaend_unverified', 'maa_mode', 'manual_stop', 'retried_notes', 'split_test']

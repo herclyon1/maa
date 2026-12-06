@@ -210,33 +210,43 @@ def _refresh_maaend_sanity(raw: dict, parsed: dict, out: dict) -> None:
     if parsed.get("sanity") is None:
         return
     out["sanity"] = parsed["sanity"]
+    finished = None
+    if out.get("finished"):
+        try:
+            finished = datetime.fromisoformat(str(out["finished"])).astimezone(SERVER_TZ)
+        except (TypeError, ValueError):
+            finished = None
+    full_s = _maaend_full_at(raw, parsed["sanity"], finished, floored_as="")
+    if full_s is not None:
+        raw["sanity_full_at"] = full_s
+        out["sanity_full_at"] = full_s
+
+
+def _maaend_full_at(raw: dict, sanity, finished, floored_as: "str | None" = None) -> "str | None":
+    """MaaEnd's full-again sentence for `sanity` (_full_at_sentence), counted from the log
+    time of its last 「当前理智」 reading (raw's sanity_read_at), else `finished`. A 0 the
+    parser floored from a negative result (sanity_floored; without the flag, a 0 after
+    「理智不足，结束任务」) is a lower bound, not a reading: `floored_as` for it. None when
+    the numbers do not read or there is no moment to count from."""
     try:
-        sanity_val = int(parsed["sanity"])
+        sanity_val = int(sanity)
         cap_val = int(raw.get("sanity_cap") or 360)
     except (TypeError, ValueError):
-        return
+        return None
     floored = raw.get("sanity_floored")
     if floored is None:
         floored = bool(raw.get("sanity_exhausted")) and sanity_val == 0
     if floored:
-        raw["sanity_full_at"] = ""
-        out["sanity_full_at"] = ""
-        return
-    ref = None
+        return floored_as
+    ref = finished
     if at := raw.get("sanity_read_at"):
         try:
             ref = datetime.strptime(str(at), "%Y-%m-%d %H:%M:%S").replace(tzinfo=SERVER_TZ)
         except ValueError:
-            ref = None
-    if ref is None and out.get("finished"):
-        try:
-            ref = datetime.fromisoformat(str(out["finished"])).astimezone(SERVER_TZ)
-        except (TypeError, ValueError):
-            ref = None
-    if ref is not None:
-        full_s = _full_at_sentence(sanity_val, cap_val, _END_SANITY_SEC_PER_POINT, ref)
-        raw["sanity_full_at"] = full_s
-        out["sanity_full_at"] = full_s
+            pass
+    if ref is None:
+        return None
+    return _full_at_sentence(sanity_val, cap_val, _END_SANITY_SEC_PER_POINT, ref)
 
 
 def refresh_raw(entry: dict, history_root: Path | None, maaend_dir: Path | None = None) -> dict:
@@ -402,24 +412,28 @@ def _automas_result_time(history_root: Path, script: str, started) -> "datetime 
     file is unreadable or holds no such line - AUTO-MAS rotates app.log at each
     start, so older days are simply not there and keep their log-based end.
     """
+    for m, at in _app_log_lines(history_root, _RESULT_LINE):
+        if m.group(2) == script and at >= started:
+            return at
+    return None
+
+
+def _app_log_lines(history_root: Path, pattern: re.Pattern):
+    """(match, its stamp) of each line of <automas>/debug/app.log (history_root's sibling)
+    that `pattern` matches with a stamp that reads; nothing when the file is unreadable."""
     app_log = Path(history_root).parent / "debug" / "app.log"
     try:
         text = app_log.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return None
+        return
     for line in text.splitlines():
-        if "任务结果" not in line:
-            continue
-        m = _RESULT_LINE.match(line)
-        if not m or m.group(2) != script:
+        if not (m := pattern.match(line)):
             continue
         try:
             at = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=SERVER_TZ)
         except ValueError:
             continue
-        if at >= started:
-            return at
-    return None
+        yield m, at
 
 
 # AUTO-MAS v5.7.0-beta.2 ending a MaaEnd that finished its queue but did not exit
@@ -439,19 +453,7 @@ def _automas_ended_maaend(history_root: Path, result_at) -> "datetime | None":
 
     Read from the same <automas>/debug/app.log as _automas_result_time.
     """
-    app_log = Path(history_root).parent / "debug" / "app.log"
-    try:
-        text = app_log.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    for line in text.splitlines():
-        m = _MAAEND_ENDED_LINE.match(line)
-        if not m:
-            continue
-        try:
-            at = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=SERVER_TZ)
-        except ValueError:
-            continue
+    for _m, at in _app_log_lines(history_root, _MAAEND_ENDED_LINE):
         if result_at <= at <= result_at + MAAEND_ENDED_WITHIN:
             return at
     return None
@@ -534,12 +536,7 @@ def parse_db_record(row: tuple, history_root: Path,
     if got is None:
         return None
     raw, json_path, date_str, user, stem, started = got
-    try:
-        finished = datetime.fromtimestamp(json_path.with_suffix(".log").stat().st_mtime, tz=SERVER_TZ)
-    except (OSError, OverflowError, ValueError):
-        finished = started
-    if finished < started:
-        finished = started
+    finished = _written_at(json_path.with_suffix(".log"), started)
     rec = _build_record(raw, json_path, history_root, maaend_dir, date_str, user, stem, started, finished)
     if rec is not None and suffix:
         rec.run_id += suffix
@@ -591,13 +588,17 @@ def _record_identity(json_path: Path, history_root: Path):
             _unparsed_new.append(rel.as_posix())
         return None
     started = started.replace(tzinfo=AUTOMAS_NAME_TZ).astimezone(SERVER_TZ)
+    return raw, date_str, user, stem, started, _written_at(json_path, started)
+
+
+def _written_at(path: Path, started: datetime) -> datetime:
+    """When `path` was last written, as a record's end; `started` when that cannot be read
+    or lies before it (clock skew or a copied file; don't produce negatives)."""
     try:
-        finished = datetime.fromtimestamp(json_path.stat().st_mtime, tz=SERVER_TZ)
+        finished = datetime.fromtimestamp(path.stat().st_mtime, tz=SERVER_TZ)
     except (OSError, OverflowError, ValueError):
         finished = started
-    if finished < started:  # clock skew or a copied file; don't produce negatives
-        finished = started
-    return raw, date_str, user, stem, started, finished
+    return max(finished, started)
 
 
 def _judge_result(raw: dict, json_path: Path, stem: str):
@@ -637,11 +638,7 @@ def _judge_result(raw: dict, json_path: Path, stem: str):
         # A listed display name that never started is a MaaEnd that stopped
         # between tasks, not a finished round.
         if not ok and failed and "未捕获" not in result:
-            try:
-                text = json_path.with_suffix(".log").read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                text = ""
-            if text and _maaend_all_done(text, failed):
+            if (text := _log_text(json_path)) and _maaend_all_done(text, failed):
                 ok, failed = True, []
                 raw["maaend_name_mismatch"] = _split_failed(result)
         # Timed out after the work was done: MaaEnd logged every task complete
@@ -649,11 +646,7 @@ def _judge_result(raw: dict, json_path: Path, stem: str):
         # done only when the log reaches the closing task (_maaend_all_done): a
         # MaaEnd killed between two tasks also has every started task complete.
         if not ok and "超时" in result:
-            try:
-                text = json_path.with_suffix(".log").read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                text = ""
-            if text and _maaend_all_done(text):
+            if (text := _log_text(json_path)) and _maaend_all_done(text):
                 ok, failed = True, []
                 # A ledger trace of which branch booked it (tests tell the two
                 # timeout paths apart by it); no report reads it.
@@ -674,17 +667,22 @@ def _judge_result(raw: dict, json_path: Path, stem: str):
         # _OKWW_DONE (not the start-of-round "每日任务已完成，开始传送并刷取4C声骸")
         # and had no inner task error, the round is done.
         if not ok and any(s in result for s in _OKWW_EXITED):
-            try:
-                log_text = normalize_okww_log(json_path.with_suffix(".log").read_text(encoding="utf-8", errors="replace"))
-                if _OKWW_DONE in log_text and not _okww_error(log_text):
-                    ok = True
-                    raw["okww_exit_race"] = True
-            except OSError:
-                pass
+            log_text = normalize_okww_log(_log_text(json_path))
+            if _OKWW_DONE in log_text and not _okww_error(log_text):
+                ok = True
+                raw["okww_exit_race"] = True
         failed = [] if ok else ([result] if result else ["未知错误"])
     else:
         return None
     return script, result, ok, failed
+
+
+def _log_text(json_path: Path) -> str:
+    """The run log beside the record (`json_path` with a .log suffix); "" when unreadable."""
+    try:
+        return json_path.with_suffix(".log").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
 
 
 def _mark_sanity_unread(raw: dict, script: str) -> bool:
@@ -737,24 +735,8 @@ def _enrich_record(raw: dict, script: str, log_path: Path, ok: bool, failed: lis
     # one. A record without the flag falls back to 0 after 「理智不足，结束任务」.
     if not raw.get("sanity_full_at"):
         if script == "MaaEnd" and raw.get("sanity") is not None:
-            try:
-                sanity_val = int(raw["sanity"])
-                cap_val = int(raw.get("sanity_cap") or 360)
-            except (TypeError, ValueError):
-                sanity_val = cap_val = None
-            if sanity_val is not None and cap_val is not None:
-                floored = raw.get("sanity_floored")
-                if floored is None:
-                    floored = bool(raw.get("sanity_exhausted")) and sanity_val == 0
-                if not floored:
-                    ref = finished
-                    try:
-                        if at := raw.get("sanity_read_at"):
-                            ref = datetime.strptime(str(at), "%Y-%m-%d %H:%M:%S").replace(tzinfo=SERVER_TZ)
-                    except ValueError:
-                        pass
-                    raw["sanity_full_at"] = _full_at_sentence(
-                        sanity_val, cap_val, _END_SANITY_SEC_PER_POINT, ref)
+            if (full_s := _maaend_full_at(raw, raw["sanity"], finished)) is not None:
+                raw["sanity_full_at"] = full_s
         elif raw.get("okww_stamina_left") is not None:
             try:
                 stamina_val = int(raw["okww_stamina_left"])

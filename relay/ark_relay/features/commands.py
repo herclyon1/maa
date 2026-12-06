@@ -280,15 +280,22 @@ def _set_stage(value: str) -> tuple[bool, str]:
     if why := _stage_refusal(stage):
         return False, why
 
-    # Why the backend comes first: while AUTO-MAS runs it never re-reads
-    # ScriptConfig.json and writes its in-memory copy back over any edit.
-    # The file is edited only when it is down.
+    return _backend_or_file("MAA", "Stage.Stage", stage, user=True)
+
+
+def _backend_or_file(kind: str, path: str, value: Any, *, user: bool) -> tuple[bool, str]:
+    """`path` of the `kind` script (its user when `user`) set to `value`, through the backend
+    while it answers. Why the backend comes first: while AUTO-MAS runs it never re-reads
+    ScriptConfig.json and writes its in-memory copy back over any edit. The file is
+    edited only when it is down."""
     scripts, why = _backend_scripts()
     if why:
         return False, why
     if scripts is not None:
-        return _user_item_report("MAA", "Stage.Stage", stage)
-    return _file_write("MAA", "Stage.Stage", stage, user=True)
+        if user:
+            return _user_item_report(kind, path, value)
+        return _script_item_via_api(scripts, kind, path, value)
+    return _file_write(kind, path, value, user=user)
 
 
 def _set_medicine(value: Any) -> tuple[bool, str]:
@@ -301,14 +308,7 @@ def _set_medicine(value: Any) -> tuple[bool, str]:
     if not 0 <= n <= 999:
         return False, f"理智药数量超出范围 0–999: {n}"
 
-    # Same as _set_stage (AUTO-MAS writes its in-memory copy back over file
-    # edits): through the backend while it answers.
-    scripts, why = _backend_scripts()
-    if why:
-        return False, why
-    if scripts is not None:
-        return _user_item_report("MAA", "Stage.MedicineNumb", n)
-    return _file_write("MAA", "Stage.MedicineNumb", n, user=True)
+    return _backend_or_file("MAA", "Stage.MedicineNumb", n, user=True)
 
 
 def _set_wait_time(value: Any) -> tuple[bool, str]:
@@ -329,31 +329,26 @@ def _set_wait_time(value: Any) -> tuple[bool, str]:
     if not 60 <= n <= 600:
         return False, f"等待秒数超出范围 60–600: {n}（AUTO-MAS 最小值就是 60，写小了会被它改回去）"
 
-    # Same as _set_stage (AUTO-MAS writes its in-memory copy back over file
-    # edits). WaitTime is a script-level key (MaaEnd's top-level
-    # keys are Game/Info/Run), so it goes through /api/scripts/update rather
-    # than the per-user endpoint _set_config uses.
-    scripts, why = _backend_scripts()
-    if why:
-        return False, why
-    if scripts is not None:
-        return _script_item_via_api(scripts, "MaaEnd", "Game.WaitTime", n)
-    return _file_write("MaaEnd", "Game.WaitTime", n, user=False)
+    # WaitTime is a script-level key (MaaEnd's top-level keys are Game/Info/Run),
+    # so it goes through /api/scripts/update rather than the per-user endpoint
+    # _set_config uses.
+    return _backend_or_file("MaaEnd", "Game.WaitTime", n, user=False)
+
+
+def _script_named(scripts: dict, script: str) -> "str | None":
+    """The id of the script named `script` (case ignored) in `/api/scripts/get` data, else None."""
+    return next((sid for sid, sc in scripts.items()
+                 if str((sc.get("Info") or {}).get("Name") or "").lower() == script.lower()), None)
 
 
 def _find_user(script: str) -> "tuple[str, str, dict]":
     """Find (scriptId, userId, current user config) by script name."""
-    scripts = _mas("/api/scripts/get")["data"]
-    for sid, sc in scripts.items():
-        name = str((sc.get("Info") or {}).get("Name") or "")
-        if name.lower() != script.lower():
-            continue
-        users = _mas("/api/scripts/user/get", {"scriptId": sid}).get("data") or {}
-        if (got := masuser.pick(users)) is None:
-            raise KeyError(f"脚本「{script}」下面没有用户")
-        uid, user = got
-        return sid, uid, user
-    raise KeyError(f"没有叫「{script}」的脚本")
+    sid = _script_id(script)
+    users = _mas("/api/scripts/user/get", {"scriptId": sid}).get("data") or {}
+    if (got := masuser.pick(users)) is None:
+        raise KeyError(f"脚本「{script}」下面没有用户")
+    uid, user = got
+    return sid, uid, user
 
 
 def _backend_scripts() -> "tuple[dict | None, str]":
@@ -577,10 +572,9 @@ def _queue_id(queue: str) -> str:
 
 
 def _script_id(script: str) -> str:
-    for sid, sc in _mas("/api/scripts/get")["data"].items():
-        if str((sc.get("Info") or {}).get("Name") or "").lower() == script.lower():
-            return sid
-    raise KeyError(f"没有叫「{script}」的脚本")
+    if (sid := _script_named(_mas("/api/scripts/get")["data"], script)) is None:
+        raise KeyError(f"没有叫「{script}」的脚本")
+    return sid
 
 
 # The weekday words a queue item's Schedule.Days takes: AUTO-MAS
@@ -781,22 +775,28 @@ def run_script(script: str) -> tuple[bool, str]:
         scripts = _mas("/api/scripts/get")["data"]
     except Exception as exc:  # noqa: BLE001
         return False, f"取不到脚本列表: {exc}"
-    for sid, sc in scripts.items():
-        if str((sc.get("Info") or {}).get("Name") or "").lower() != script.lower():
-            continue
-        _overlay_before_start(f"单独开跑「{script}」前")
-        # Noted after the overlay step, which has no time limit: noted before it, a
-        # slow one put the dispatch outside trigger.MATCH_AFTER_S and the relay's
-        # own run was booked as hand-started.
-        _note_dispatch(f"脚本 {script}")
-        try:
-            r = _mas("/api/dispatch/start", dispatch_body(script_id=sid))
-        except Exception as exc:  # noqa: BLE001
-            return False, f"脚本「{script}」没能启动: {_start_failed(exc)}"
-        if str(r.get("status")) != "success":
-            return False, f"脚本「{script}」没能启动: {r.get('message')}"
-        return True, f"脚本「{script}」已单独开跑"
-    return False, f"没有叫「{script}」的脚本"
+    if (sid := _script_named(scripts, script)) is None:
+        return False, f"没有叫「{script}」的脚本"
+    return _start_dispatch(f"脚本「{script}」", f"单独开跑「{script}」前", f"脚本 {script}",
+                           f"脚本「{script}」已单独开跑", script_id=sid)
+
+
+def _start_dispatch(label: str, where: str, what: str, started: str, **ids: str) -> tuple[bool, str]:
+    """Start one script or queue (dispatch_body's `ids`) through the AUTO-MAS dispatch API."""
+    _overlay_before_start(where)
+    # Noted after the overlay step, which has no time limit: noted before it, a
+    # slow one put the dispatch outside trigger.MATCH_AFTER_S and the relay's
+    # own run was booked as hand-started.
+    _note_dispatch(what)
+    try:
+        # mode is one of AutoProxy / ScriptConfig / ScriptView (TaskMode in
+        # app/models/task.py); a wrong mode or body shape gets a 422.
+        r = _mas("/api/dispatch/start", dispatch_body(**ids))
+    except Exception as exc:  # noqa: BLE001
+        return False, f"{label}没能启动: {_start_failed(exc)}"
+    if str(r.get("status")) != "success":
+        return False, f"{label}没能启动: {r.get('message')}"
+    return True, started
 
 
 def _run_now(queue: str) -> tuple[bool, str]:
@@ -813,17 +813,8 @@ def _run_now(queue: str) -> tuple[bool, str]:
         name = str((q.get("Info") or {}).get("Name") or "")
         have.append(name)
         if name == queue:
-            _overlay_before_start(f"开跑队列「{queue}」前")
-            _note_dispatch(f"队列 {queue}")     # after the overlay step, as in run_script
-            try:
-                # mode is one of AutoProxy / ScriptConfig / ScriptView (TaskMode in
-                # app/models/task.py); a wrong mode or body shape gets a 422.
-                r = _mas("/api/dispatch/start", dispatch_body(queue_id=qid))
-            except Exception as exc:  # noqa: BLE001
-                return False, f"队列「{queue}」没能启动: {_start_failed(exc)}"
-            if str(r.get("status")) != "success":
-                return False, f"队列「{queue}」没能启动: {r.get('message')}"
-            return True, f"队列「{queue}」已开始跑"
+            return _start_dispatch(f"队列「{queue}」", f"开跑队列「{queue}」前", f"队列 {queue}",
+                                   f"队列「{queue}」已开始跑", queue_id=qid)
     return False, f"没有叫「{queue}」的队列（有的是：{'、'.join(have)}）"
 
 

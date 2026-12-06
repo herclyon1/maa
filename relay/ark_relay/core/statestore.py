@@ -557,16 +557,28 @@ def _wal_has_data(db_path: Path) -> bool:
         return False
 
 
-def _open_conn(db_path: Path, *, init: bool = False) -> sqlite3.Connection:
-    """打开单文件 SQLite WAL 连接，强制配置 WAL 模式、5 秒忙等和 FULL 落盘同步。"""
+def _connect(target: str, **kw) -> sqlite3.Connection:
+    """sqlite3.connect(target) with the store's settings: 5 秒忙等（busy_timeout 同时设上）、
+    autocommit, any thread; the connection is closed again when setting it up fails."""
     conn = sqlite3.connect(
-        str(db_path),
+        target,
         timeout=WAL_BUSY_TIMEOUT_MS / 1000.0,
         isolation_level=None,
         check_same_thread=False,
+        **kw,
     )
     try:
         conn.execute(f"PRAGMA busy_timeout={WAL_BUSY_TIMEOUT_MS}")
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def _open_conn(db_path: Path, *, init: bool = False) -> sqlite3.Connection:
+    """打开单文件 SQLite WAL 连接，强制配置 WAL 模式、5 秒忙等和 FULL 落盘同步。"""
+    conn = _connect(str(db_path))
+    try:
         conn.execute("PRAGMA synchronous=FULL")
         key = str(db_path)
         if init:
@@ -598,19 +610,7 @@ def _open_conn_readonly(db_path: Path, *, immutable: bool = False) -> sqlite3.Co
     """以 SQLite URI 纯只读打开 state.db（immutable=True 时绝不建 -shm/-wal，零写盘）。"""
     resolved = db_path.resolve()
     suffix = "?mode=ro&immutable=1" if immutable else "?mode=ro"
-    conn = sqlite3.connect(
-        resolved.as_uri() + suffix,
-        uri=True,
-        timeout=WAL_BUSY_TIMEOUT_MS / 1000.0,
-        isolation_level=None,
-        check_same_thread=False,
-    )
-    try:
-        conn.execute(f"PRAGMA busy_timeout={WAL_BUSY_TIMEOUT_MS}")
-    except BaseException:
-        conn.close()
-        raise
-    return conn
+    return _connect(resolved.as_uri() + suffix, uri=True)
 
 
 def _read_kv_via_temp_snapshot(db_path: Path) -> dict:
@@ -622,14 +622,8 @@ def _read_kv_via_temp_snapshot(db_path: Path) -> dict:
         wal_src = db_path.with_name(db_path.name + "-wal")
         if wal_src.is_file():
             shutil.copyfile(wal_src, td_path / wal_src.name)
-        tmp_conn = sqlite3.connect(
-            str(tmp_db),
-            timeout=WAL_BUSY_TIMEOUT_MS / 1000.0,
-            isolation_level=None,
-            check_same_thread=False,
-        )
+        tmp_conn = _connect(str(tmp_db))
         try:
-            tmp_conn.execute(f"PRAGMA busy_timeout={WAL_BUSY_TIMEOUT_MS}")
             return _read_kv(tmp_conn)
         finally:
             tmp_conn.close()
@@ -806,7 +800,8 @@ class StateStore:
                 else:
                     conn = _open_conn(self.db_path, init=False)
                     data = _read_kv(conn)
-            except sqlite3.OperationalError as exc:
+            except (sqlite3.DatabaseError, ValueError) as exc:
+                # A lock or a read-only folder is only ever an OperationalError; the rest is corruption.
                 if _is_sqlite_lock_error(exc) or _is_sqlite_readonly_error(exc):
                     if wait is not None and _is_sqlite_lock_error(exc):
                         time.sleep(wait)
@@ -816,8 +811,6 @@ class StateStore:
                     if fresh:
                         raise err from exc
                     return self._unread(last, err)
-                self._handle_corrupt(self.db_path, st.st_mtime, exc)
-            except (sqlite3.DatabaseError, ValueError) as exc:
                 self._handle_corrupt(self.db_path, st.st_mtime, exc)
             except OSError as exc:
                 if wait is not None and locked(exc):
@@ -885,13 +878,10 @@ class StateStore:
                 else:
                     data = {sec: {} for sec in SECTIONS}
                 return conn, data
-            except sqlite3.OperationalError as exc:
-                if conn is not None:
-                    try:
-                        conn.execute("ROLLBACK")
-                    except sqlite3.Error:
-                        pass
-                    conn.close()
+            except (sqlite3.DatabaseError, ValueError) as exc:
+                # A lock or a read-only folder (only ever an OperationalError) is waited out or
+                # refused; anything else wrong with the database is corruption.
+                self._discard(conn)
                 if _is_sqlite_lock_error(exc) or _is_sqlite_readonly_error(exc):
                     if wait is not None and _is_sqlite_lock_error(exc):
                         time.sleep(wait)
@@ -901,22 +891,8 @@ class StateStore:
                     raise err from exc
                 mtime = st.st_mtime if st is not None else time.time()
                 self._handle_corrupt(self.db_path, mtime, exc)
-            except (sqlite3.DatabaseError, ValueError) as exc:
-                if conn is not None:
-                    try:
-                        conn.execute("ROLLBACK")
-                    except sqlite3.Error:
-                        pass
-                    conn.close()
-                mtime = st.st_mtime if st is not None else time.time()
-                self._handle_corrupt(self.db_path, mtime, exc)
             except OSError as exc:
-                if conn is not None:
-                    try:
-                        conn.execute("ROLLBACK")
-                    except sqlite3.Error:
-                        pass
-                    conn.close()
+                self._discard(conn)
                 if wait is not None and locked(exc):
                     time.sleep(wait)
                     continue
@@ -924,12 +900,7 @@ class StateStore:
                     _refused(self.db_path, exc)
                 raise
             except BaseException:
-                if conn is not None:
-                    try:
-                        conn.execute("ROLLBACK")
-                    except sqlite3.Error:
-                        pass
-                    conn.close()
+                self._discard(conn)
                 raise
         raise PermissionError(13, "state.db 写锁超时")
 
@@ -953,122 +924,34 @@ class StateStore:
         except sqlite3.Error:
             pass
 
-    def set(self, section: str, key: str, value) -> None:
-        if self._read_only:
-            raise PermissionError("StateStore 以只读模式打开，禁止写入")
-        if not _registered(section, key):
-            raise KeyError(f"state.{section}.{key} 没在字段表里登记，拒绝写入（见 docs/STATE-MODEL.md）")
-        encoded = json.dumps(value, ensure_ascii=False)
-        with _WRITE_LOCK:
-            _WRITE_DEPTH.n = getattr(_WRITE_DEPTH, "n", 0) + 1
-            try:
-                conn, data = self._prepare_write_conn()
-                try:
-                    data[section][key] = json.loads(encoded)
-                    conn.execute(
-                        "INSERT OR REPLACE INTO kv(section, key, value, updated_at) VALUES (?, ?, ?, ?)",
-                        (section, key, encoded, _now_iso()),
-                    )
-                    conn.execute("COMMIT")
-                except BaseException:
-                    self._rollback(conn)
-                    raise
-                finally:
-                    conn.close()
-                self._finish_write(data)
-            finally:
-                _WRITE_DEPTH.n -= 1
+    @staticmethod
+    def _discard(conn: "sqlite3.Connection | None") -> None:
+        """Roll back and close a connection that failed half-way (None: none was opened yet)."""
+        if conn is not None:
+            StateStore._rollback(conn)
+            conn.close()
 
-    def update(self, section: str, key: str, change) -> None:
-        """在单次 SQLite BEGIN IMMEDIATE 事务内完成读-改-写，消除多线程并发覆盖丢键。"""
+    def _refuse(self, section: str, key: "str | None") -> None:
+        """Raise before a write: PermissionError on a read-only store, then KeyError for a `key`
+        the field table does not register (key None: for a `section` that is not one of SECTIONS)."""
         if self._read_only:
             raise PermissionError("StateStore 以只读模式打开，禁止写入")
-        if not _registered(section, key):
-            raise KeyError(f"state.{section}.{key} 没在字段表里登记，拒绝写入（见 docs/STATE-MODEL.md）")
-        with _WRITE_LOCK:
-            _WRITE_DEPTH.n = getattr(_WRITE_DEPTH, "n", 0) + 1
-            try:
-                conn, data = self._prepare_write_conn()
-                try:
-                    new_val = change(copy.deepcopy(data[section].get(key)))
-                    encoded = json.dumps(new_val, ensure_ascii=False)
-                    data[section][key] = json.loads(encoded)
-                    conn.execute(
-                        "INSERT OR REPLACE INTO kv(section, key, value, updated_at) VALUES (?, ?, ?, ?)",
-                        (section, key, encoded, _now_iso()),
-                    )
-                    conn.execute("COMMIT")
-                except BaseException:
-                    self._rollback(conn)
-                    raise
-                finally:
-                    conn.close()
-                self._finish_write(data)
-            finally:
-                _WRITE_DEPTH.n -= 1
-
-    def pop(self, section: str, key: str) -> None:
-        if self._read_only:
-            raise PermissionError("StateStore 以只读模式打开，禁止写入")
-        with _WRITE_LOCK:
-            _WRITE_DEPTH.n = getattr(_WRITE_DEPTH, "n", 0) + 1
-            try:
-                conn, data = self._prepare_write_conn()
-                changed = False
-                try:
-                    if key in data.get(section, {}):
-                        del data[section][key]
-                        conn.execute("DELETE FROM kv WHERE section=? AND key=?", (section, key))
-                        conn.execute("COMMIT")
-                        changed = True
-                    else:
-                        conn.execute("ROLLBACK")
-                except BaseException:
-                    self._rollback(conn)
-                    raise
-                finally:
-                    conn.close()
-                if changed:
-                    self._finish_write(data)
-            finally:
-                _WRITE_DEPTH.n -= 1
-
-    def atomic(self, section: str, fn):
-        """在单次 SQLite BEGIN IMMEDIATE 事务内原子修改整个 `section` 字典，仅发生变更时提交。"""
-        if self._read_only:
-            raise PermissionError("StateStore 以只读模式打开，禁止写入")
-        if section not in SECTIONS:
+        if key is not None:
+            _require_registered(section, key)
+        elif section not in SECTIONS:
             raise KeyError(f"没有 {section!r} 这一段")
+
+    def _transact(self, body):
+        """Run body(conn, data) in one SQLite BEGIN IMMEDIATE transaction under _WRITE_LOCK,
+        `data` being the whole store as read inside it (_prepare_write_conn). body COMMITs or
+        ROLLBACKs itself and returns (changed, result); anything it raises rolls back. The
+        process cache (_finish_write) is refreshed only after a change was committed."""
         with _WRITE_LOCK:
             _WRITE_DEPTH.n = getattr(_WRITE_DEPTH, "n", 0) + 1
             try:
                 conn, data = self._prepare_write_conn()
-                changed = False
                 try:
-                    sec = data[section]
-                    before = copy.deepcopy(sec)
-                    res = fn(sec)
-                    if sec != before:
-                        now_s = _now_iso()
-                        for k, v in sec.items():
-                            if k not in before or before[k] != v:
-                                if not _registered(section, k):
-                                    raise KeyError(
-                                        f"state.{section}.{k} 没在字段表里登记，拒绝写入（见 docs/STATE-MODEL.md）"
-                                    )
-                        for gone in set(before) - set(sec):
-                            conn.execute("DELETE FROM kv WHERE section=? AND key=?", (section, gone))
-                        for k, v in sec.items():
-                            if k not in before or before[k] != v:
-                                conn.execute(
-                                    "INSERT OR REPLACE INTO kv(section, key, value, updated_at) VALUES (?, ?, ?, ?)",
-                                    (section, k, json.dumps(v, ensure_ascii=False), now_s),
-                                )
-                        data[section] = copy.deepcopy(sec)
-                        conn.execute("COMMIT")
-                        changed = True
-                    else:
-                        conn.execute("ROLLBACK")
+                    changed, res = body(conn, data)
                 except BaseException:
                     self._rollback(conn)
                     raise
@@ -1079,6 +962,82 @@ class StateStore:
                 return res
             finally:
                 _WRITE_DEPTH.n -= 1
+
+    def set(self, section: str, key: str, value) -> None:
+        self._refuse(section, key)
+        encoded = json.dumps(value, ensure_ascii=False)
+
+        def body(conn, data):
+            data[section][key] = json.loads(encoded)
+            _put(conn, section, key, encoded, _now_iso())
+            conn.execute("COMMIT")
+            return True, None
+        self._transact(body)
+
+    def update(self, section: str, key: str, change) -> None:
+        """在单次 SQLite BEGIN IMMEDIATE 事务内完成读-改-写，消除多线程并发覆盖丢键。"""
+        self._refuse(section, key)
+
+        def body(conn, data):
+            new_val = change(copy.deepcopy(data[section].get(key)))
+            encoded = json.dumps(new_val, ensure_ascii=False)
+            data[section][key] = json.loads(encoded)
+            _put(conn, section, key, encoded, _now_iso())
+            conn.execute("COMMIT")
+            return True, None
+        self._transact(body)
+
+    def pop(self, section: str, key: str) -> None:
+        if self._read_only:
+            raise PermissionError("StateStore 以只读模式打开，禁止写入")
+
+        def body(conn, data):
+            if key not in data.get(section, {}):
+                conn.execute("ROLLBACK")
+                return False, None
+            del data[section][key]
+            conn.execute("DELETE FROM kv WHERE section=? AND key=?", (section, key))
+            conn.execute("COMMIT")
+            return True, None
+        self._transact(body)
+
+    def atomic(self, section: str, fn):
+        """在单次 SQLite BEGIN IMMEDIATE 事务内原子修改整个 `section` 字典，仅发生变更时提交。"""
+        self._refuse(section, None)
+
+        def body(conn, data):
+            sec = data[section]
+            before = copy.deepcopy(sec)
+            res = fn(sec)
+            if sec == before:
+                conn.execute("ROLLBACK")
+                return False, res
+            now_s = _now_iso()
+            changed = [k for k, v in sec.items() if k not in before or before[k] != v]
+            for k in changed:
+                _require_registered(section, k)
+            for gone in set(before) - set(sec):
+                conn.execute("DELETE FROM kv WHERE section=? AND key=?", (section, gone))
+            for k in changed:
+                _put(conn, section, k, json.dumps(sec[k], ensure_ascii=False), now_s)
+            data[section] = copy.deepcopy(sec)
+            conn.execute("COMMIT")
+            return True, res
+        return self._transact(body)
+
+
+def _require_registered(section: str, key: str) -> None:
+    """KeyError for a key the field table (FIELDS) does not register: never written."""
+    if not _registered(section, key):
+        raise KeyError(f"state.{section}.{key} 没在字段表里登记，拒绝写入（见 docs/STATE-MODEL.md）")
+
+
+def _put(conn: sqlite3.Connection, section: str, key: str, encoded: str, at: str) -> None:
+    """Write one key's JSON text into kv inside the caller's transaction."""
+    conn.execute(
+        "INSERT OR REPLACE INTO kv(section, key, value, updated_at) VALUES (?, ?, ?, ?)",
+        (section, key, encoded, at),
+    )
 
 
 # ---------------------------------------------------------------------------

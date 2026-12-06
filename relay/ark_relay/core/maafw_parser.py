@@ -301,6 +301,18 @@ def _collect_event_ocr_texts(obj, out: list[str], seen: set[str]) -> None:
             _collect_event_ocr_texts(item, out, seen)
 
 
+def _debug_line_texts(cleaned: str) -> list[str]:
+    """非事件调试行（已剥离 `[param_. ... ]` 配置块）里真实 `"text":"..."` 字段解码 `\\uXXXX` 后的文本，按出现顺序去重。"""
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in _OCR_TEXT_VAL.finditer(cleaned):
+        decoded = _decode_json_str(m.group(1))
+        if decoded and decoded not in seen:
+            seen.add(decoded)
+            out.append(decoded)
+    return out
+
+
 def ocr_hit_texts(line: str) -> list[str]:
     """提取单条日志中真实 OCR 识别出的所有文本片段（物理隔离 `[param_. ... ]` 规则配置块）。
 
@@ -314,22 +326,16 @@ def ocr_hit_texts(line: str) -> list[str]:
     raw = line.rstrip("\r\n")
     if '"text"' not in raw:
         return []
-    out: list[str] = []
-    seen: set[str] = set()
     ev = parse_event_line(raw)
     if ev is not None:
-        _collect_event_ocr_texts(ev.details, out, seen)
+        out: list[str] = []
+        _collect_event_ocr_texts(ev.details, out, set())
         return out
     # 仅剥离 [param_. ... ] 规则配置块，保留其前后的 [all_results_= 等真实识别区
     cleaned = _strip_param_blocks(raw)
     if '"text"' not in cleaned:
         return []
-    for m in _OCR_TEXT_VAL.finditer(cleaned):
-        decoded = _decode_json_str(m.group(1))
-        if decoded and decoded not in seen:
-            seen.add(decoded)
-            out.append(decoded)
-    return out
+    return _debug_line_texts(cleaned)
 
 
 def _match_ocr_line(
@@ -361,14 +367,7 @@ def _match_ocr_line(
     cleaned = _strip_param_blocks(raw)
     if '"text"' not in cleaned or not _scope_may_contain(cleaned, wire, char_pairs):
         return ()
-    texts = []
-    seen: set[str] = set()
-    for m in _OCR_TEXT_VAL.finditer(cleaned):
-        decoded = _decode_json_str(m.group(1))
-        if decoded and decoded not in seen:
-            seen.add(decoded)
-            texts.append(decoded)
-    return tuple(t for t in texts if any(n in t for n in wanted))
+    return tuple(t for t in _debug_line_texts(cleaned) if any(n in t for n in wanted))
 
 
 def ocr_hit_contains(line: str, needles: Sequence[str] | str) -> bool:
@@ -635,6 +634,13 @@ def _tail_lines(path: Path, max_bytes: int = _TAIL_READ_BYTES) -> list[str]:
         return []
 
 
+def _later(best_ts: datetime | None, best: str, ts: datetime | None, stamp: str) -> tuple[datetime | None, str]:
+    """把 `(ts, stamp)` 与当前最新 `(best_ts, best)` 比较取较新者：能解析出时间按时间比，否则按时间戳文本比（不动 best_ts）。"""
+    if ts is not None:
+        return (ts, stamp) if best_ts is None or ts > best_ts else (best_ts, best)
+    return (best_ts, stamp) if not best or stamp > best else (best_ts, best)
+
+
 def _rotated_sort_key(path: Path) -> tuple[datetime, float, str]:
     """跨双目录按真实轮转时刻（及 mtime）排序，避免按路径名排序漏掉更新的轮转日志。"""
     bt = bak_time(path.name) or datetime.min
@@ -674,17 +680,9 @@ def latest_progress_stamp(maaend_dir: Path | str | None, *, include_gz: bool = F
                 if not stamp:
                     continue
                 ts = parse_line_time(line)
-                if ts is not None:
-                    if best_any_ts is None or ts > best_any_ts:
-                        best_any_ts, best_any = ts, stamp
-                elif not best_any or stamp > best_any:
-                    best_any = stamp
+                best_any_ts, best_any = _later(best_any_ts, best_any, ts, stamp)
                 if parse_event_line(line) is not None:
-                    if ts is not None:
-                        if best_event_ts is None or ts > best_event_ts:
-                            best_event_ts, best_event = ts, stamp
-                    elif not best_event or stamp > best_event:
-                        best_event = stamp
+                    best_event_ts, best_event = _later(best_event_ts, best_event, ts, stamp)
                     break
 
     _scan(active_files)
