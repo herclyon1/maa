@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import re
 import statistics
 import threading
 import time
@@ -343,29 +344,204 @@ def _norm_script_name(raw: str) -> str:
     return ""
 
 
-def _script_from_snapshot(snap) -> "tuple[str, int]":
-    """从 AUTO-MAS runtime-snapshot 里提取当前正在执行的脚本名与可选起始时间戳（秒）。"""
+_RE_MAA_PLAN = re.compile(r'Index\s+\d+,\s+Type\s+"[^"]+",\s+Name\s+([^,\r\n]+),\s+IsEnable\s+true')
+_RE_MAA_STAGE = re.compile(r'GetFightStage:[^\r\n]*selected\s+([A-Za-z0-9_-]+)')
+_RE_MAA_START = re.compile(r'开始任务:\s*([^\r\n]+)')
+_RE_MAA_DONE = re.compile(r'完成任务:\s*([^\r\n]+)')
+_RE_MAA_ACTION = re.compile(r'开始行动\s*([^\r\n,，]+)')
+_RE_MAA_FACILITY = re.compile(r'当前设施:\s*([^\r\n]+)')
+_RE_MAA_TS = re.compile(r'^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)')
+_RE_EF_START = re.compile(r'任务开始:\s*([^\r\n]+)')
+_RE_EF_DONE = re.compile(r'任务完成:\s*([^\r\n]+)')
+_RE_OKWW_LINE = re.compile(r'^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+\s+\w+\s+TaskExecutor\s+(\w+):(.*)')
+_RE_LEAD_EMOJI = re.compile(r'^[^\u4e00-\u9fffA-Za-z0-9]+')
+_OKWW_TASK_ZH = {
+    "ForgeryTask": "刷凝素领域",
+    "TacetTask": "刷无音区",
+    "NightmareNestTask": "刷残象聚落",
+    "FarmEchoTask": "刷声骸/周本",
+    "GardenTask": "刷周常乐园",
+    "CultivationTask": "刷养成副本",
+    "SimulationTask": "刷模拟领域",
+}
+
+
+def _parse_log_ts(raw_ts: str) -> int:
+    try:
+        dt = datetime.strptime(raw_ts.strip(), "%Y-%m-%d %H:%M:%S").replace(tzinfo=SERVER_TZ)
+        return int(dt.timestamp())
+    except ValueError:
+        return 0
+
+
+def _read_okww_tail(max_bytes: int = 16384) -> str:
+    """兜底读取 OK-WW 实时日志末尾（支持独立刷声骸或 AUTO-MAS 未回传 current.log 时）。"""
+    try:
+        from ark_relay.core import config as _cfg  # noqa: PLC0415
+        logs_dir = _cfg.okww_root() / "data" / "apps" / "ok-ww" / "working" / "logs"
+        files = sorted(logs_dir.glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if not files:
+            return ""
+        p = files[0]
+        with p.open("rb") as fh:
+            size = p.stat().st_size
+            fh.seek(max(0, size - max_bytes))
+            return fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _parse_live_step(script: str, log_text: str) -> dict:
+    """从当前运行脚本的实时日志里提取「此刻在干什么」+ 子步骤进度 + 最新日志时间戳。"""
+    text = str(log_text or "")
+    if not text and script == "OK-WW":
+        text = _read_okww_tail()
+    if not text.strip():
+        return {}
+    lines = text.splitlines()
+    last_ts = 0
+    for line in reversed(lines[-80:]):
+        if m := _RE_MAA_TS.match(line):
+            last_ts = _parse_log_ts(m.group(1))
+            if last_ts:
+                break
+        if m := _RE_OKWW_LINE.match(line):
+            last_ts = _parse_log_ts(m.group(1))
+            if last_ts:
+                break
+
+    if script == "MAA":
+        planned = [m.group(1).strip() for m in _RE_MAA_PLAN.finditer(text)]
+        stage_m = list(_RE_MAA_STAGE.finditer(text))
+        stage = stage_m[-1].group(1) if stage_m else ""
+        starts = list(_RE_MAA_START.finditer(text))
+        dones = list(_RE_MAA_DONE.finditer(text))
+        step_total = len(planned)
+        if not starts:
+            step = "正在启动 MAA / 加载资源"
+            if "模拟器" in text[-1200:]:
+                step = "正在连接雷电模拟器"
+            return {"step": step, "step_idx": 0, "step_total": step_total, "step_at": last_ts}
+        cur_m = starts[-1]
+        cur_name = cur_m.group(1).strip()
+        tail_after = text[cur_m.end():]
+        step_idx = (planned.index(cur_name) + 1) if cur_name in planned else min(len(dones) + 1, max(1, step_total or len(dones) + 1))
+        if dones and dones[-1].start() > cur_m.start():
+            step = f"已完成 {dones[-1].group(1).strip()}，准备下一步"
+        else:
+            step = cur_name
+            if "理智" in cur_name or "作战" in cur_name or "Fight" in cur_name:
+                acts = list(_RE_MAA_ACTION.finditer(tail_after))
+                if stage and acts:
+                    step = f"{cur_name} · 正在打 {stage}（{acts[-1].group(1).strip()}）"
+                elif stage:
+                    step = f"{cur_name} · 正在打 {stage}"
+                elif acts:
+                    step = f"{cur_name}（{acts[-1].group(1).strip()}）"
+            elif facs := list(_RE_MAA_FACILITY.finditer(tail_after)):
+                step = f"{cur_name} · {facs[-1].group(1).strip()}"
+        return {"step": step, "step_idx": step_idx, "step_total": step_total, "step_at": last_ts}
+
+    if script == "MaaEnd":
+        starts = list(_RE_EF_START.finditer(text))
+        dones = list(_RE_EF_DONE.finditer(text))
+        if not starts:
+            tail = text[-1200:]
+            if "更新" in tail:
+                step = "正在检查/安装 MaaEnd 更新"
+            elif "加载资源" in tail:
+                step = "正在加载资源"
+            else:
+                step = "正在启动终末地 / 连接窗口"
+            return {"step": step, "step_idx": 0, "step_total": 0, "step_at": last_ts}
+        cur_m = starts[-1]
+        cur_name = _RE_LEAD_EMOJI.sub("", cur_m.group(1).strip()).strip() or cur_m.group(1).strip()
+        if dones and dones[-1].start() > cur_m.start():
+            done_name = _RE_LEAD_EMOJI.sub("", dones[-1].group(1).strip()).strip() or cur_name
+            step = f"已完成 {done_name}，切换下一步"
+            idx = len(dones)
+        else:
+            step = f"正在执行 {cur_name}"
+            idx = len(dones) + 1
+        return {"step": step, "step_idx": idx, "step_total": 0, "step_at": last_ts}
+
+    if script == "OK-WW":
+        stamina = ""
+        for line in reversed(lines[-120:]):
+            if "current_stamina" in line:
+                parts = line.strip().split()
+                if parts and parts[-1].isdigit():
+                    stamina = parts[-1]
+                    break
+        for line in reversed(lines[-120:]):
+            m = _RE_OKWW_LINE.match(line)
+            if not m:
+                continue
+            cls_name, msg = m.group(2), m.group(3).strip()
+            low = msg.lower()
+            if "successfully executed task" in low:
+                return {"step": "任务完成，正在收尾退出", "step_idx": 0, "step_total": 0, "step_at": last_ts}
+            if cls_name == "DailyTask":
+                if "wait_login" in low or "monthly_card" in low:
+                    step = "正在登录游戏 / 领月卡"
+                elif "open_daily" in low or "daily progress" in low or "daily points" in low:
+                    step = "正在核对今日活跃度"
+                elif "claim" in low or "mail" in low or "podcast" in low or "battle_pass" in low:
+                    step = "正在领取日常/邮件/战令"
+                else:
+                    step = "正在执行鸣潮日常"
+                return {"step": step, "step_idx": 0, "step_total": 0, "step_at": last_ts}
+            if cls_name == "NightmareNestTask":
+                nest = next((n for n in ("梦枢天罗", "落渊南丘") if n in msg), "")
+                step = f"正在刷残象聚落（{nest}）" if nest else "正在刷残象聚落"
+                return {"step": step, "step_idx": 0, "step_total": 0, "step_at": last_ts}
+            if cls_name in _OKWW_TASK_ZH:
+                base = _OKWW_TASK_ZH[cls_name]
+                step = f"正在{base}（体力 {stamina}）" if stamina else f"正在{base}"
+                return {"step": step, "step_idx": 0, "step_total": 0, "step_at": last_ts}
+        return {"step": "正在启动鸣潮 / 初始化识图", "step_idx": 0, "step_total": 0, "step_at": last_ts}
+
+    return {}
+
+
+def _snapshot_live_detail(snap) -> dict:
+    """从 AUTO-MAS runtime-snapshot 提取当前脚本、起始时间、队列总进度（第几个/接下来）与实时日志正文。"""
     if not isinstance(snap, dict):
-        return "", 0
+        return {}
     from ark_relay.core import engine as _eng  # noqa: PLC0415
-    first_unfinished = ""
-    first_ts = 0
+    fallback: dict = {}
     for task in snap.get("tasks") or []:
         if not _eng._task_unfinished(task):
             continue
-        for item in _eng._task_items(task):
-            sc = _norm_script_name(item.get("name") or "")
-            if not sc:
-                continue
+        t_obj = task.get("task") if isinstance(task, dict) else None
+        t_info = t_obj.get("info") if isinstance(t_obj, dict) else None
+        t_cur = t_obj.get("current") if isinstance(t_obj, dict) else None
+        q_name = str((t_info or {}).get("name") or "").strip() if isinstance(t_info, dict) else ""
+        log_text = str((t_cur or {}).get("log") or "") if isinstance(t_cur, dict) else ""
+        items = _eng._task_items(task)
+        norm_items = [(item, sc) for item in items if (sc := _norm_script_name(item.get("name") or ""))]
+        q_total = len(norm_items)
+        for idx, (item, sc) in enumerate(norm_items, start=1):
             st = str(item.get("status") or "").strip().lower()
             if st in _LIVE_DONE:
                 continue
             ts = _parse_live_ts(item.get("startTime") or item.get("startedAt") or task.get("createdAt"))
+            q_next = [GAME_ZH.get(nsc, nsc) for _, nsc in norm_items[idx:]]
+            detail = {
+                "script": sc, "started": ts, "queue": q_name,
+                "q_idx": idx, "q_total": q_total, "q_next": q_next, "log": log_text,
+            }
             if st not in _LIVE_WAIT:
-                return sc, ts
-            if not first_unfinished:
-                first_unfinished, first_ts = sc, ts
-    return first_unfinished, first_ts
+                return detail
+            if not fallback:
+                fallback = detail
+    return fallback
+
+
+def _script_from_snapshot(snap) -> "tuple[str, int]":
+    """从 AUTO-MAS runtime-snapshot 里提取当前正在执行的脚本名与可选起始时间戳（秒）。"""
+    d = _snapshot_live_detail(snap)
+    return str(d.get("script") or ""), int(d.get("started") or 0)
 
 
 def _parse_live_ts(raw) -> int:
@@ -465,7 +641,8 @@ def live_run_progress(cfg=None, state_dir=None, *, runtime_procs: "list[str] | N
     sd = state_dir if state_dir is not None else getattr(cfg, "state_dir", None)
     procs = list(runtime_procs) if runtime_procs is not None else _active_procs_fast()
     snap = automas_snap if automas_snap is not None else _quick_automas_snapshot()
-    script, snap_started = _script_from_snapshot(snap)
+    detail = _snapshot_live_detail(snap)
+    script, snap_started = str(detail.get("script") or ""), int(detail.get("started") or 0)
     if not script:
         script = _script_from_procs(procs)
     with _LIVE_LOCK:
@@ -482,7 +659,7 @@ def live_run_progress(cfg=None, state_dir=None, *, runtime_procs: "list[str] | N
     elapsed = max(0, now_i - started)
     pct = min(99, max(0, int(round(elapsed * 100.0 / est_sec))))
     left_sec = max(0, est_sec - elapsed)
-    return {
+    out = {
         "script": script,
         "name": GAME_ZH.get(script, script),
         "started": started,
@@ -494,6 +671,23 @@ def live_run_progress(cfg=None, state_dir=None, *, runtime_procs: "list[str] | N
         "at": now_i,
         "procs": procs,
     }
+    if detail.get("queue"):
+        out["queue"] = detail["queue"]
+    if detail.get("q_total"):
+        out["q_idx"] = int(detail.get("q_idx") or 0)
+        out["q_total"] = int(detail["q_total"])
+        if detail.get("q_next"):
+            out["q_next"] = list(detail["q_next"])
+    step_info = _parse_live_step(script, detail.get("log") or "")
+    if step_info.get("step"):
+        out["step"] = step_info["step"]
+        if step_info.get("step_idx"):
+            out["step_idx"] = int(step_info["step_idx"])
+        if step_info.get("step_total"):
+            out["step_total"] = int(step_info["step_total"])
+        if step_info.get("step_at"):
+            out["step_at"] = int(step_info["step_at"])
+    return out
 
 
 def read(only: "tuple[str, ...] | None" = None) -> dict:

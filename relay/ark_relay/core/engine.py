@@ -1144,7 +1144,7 @@ class Engine:
         sc = str((live or {}).get("script") or "")
         now_m = time.monotonic()
         changed = sc != getattr(self, "_last_live_script", "")
-        if changed or (sc and now_m - getattr(self, "_last_live_hb_at", 0.0) >= 45.0):
+        if changed or (sc and now_m - getattr(self, "_last_live_hb_at", 0.0) >= 15.0):
             self._last_live_script = sc
             self._last_live_hb_at = now_m
             hb.cos_beat()

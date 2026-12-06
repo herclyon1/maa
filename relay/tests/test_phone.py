@@ -1584,9 +1584,28 @@ def _part_skland_reuse_and_live_progress():
         (sd2 / f"ledger-{s_dt:%Y-%m-%d}.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
     snapshot._ACTIVE_RUN.update(script="", started=0)
     snapshot._EST_CACHE.clear()
-    snap_maa = {"tasks": [{"task": {"scripts": {"order": [{"uid": "u1"}], "data": {"u1": {"info": {"name": "MAA", "status": "运行"}}}}}}]}
+    snap_maa = {"tasks": [{"task": {
+        "info": {"name": "早班", "status": "running"},
+        "current": {"log": (
+            '[2026-12-06 09:00:10.000][INF][TaskQueueViewModel] <2> Index 0, Type "StartUp", Name 开始唤醒, IsEnable true\n'
+            '[2026-12-06 09:00:10.010][INF][TaskQueueViewModel] <2> Index 1, Type "Fight", Name 理智任务, IsEnable true\n'
+            '[2026-12-06 09:00:10.011][INF][FightTaskUserControlModel] <2> GetFightStage: from ["DS-2"], selected DS-2\n'
+            '[2026-12-06 09:00:10.012][INF][TaskQueueViewModel] <2> Index 2, Type "Infrast", Name 基建换班, IsEnable true\n'
+            '[2026-12-06 09:00:15.000][INF][TaskQueueViewModel] <2> 开始任务: 开始唤醒\n'
+            '[2026-12-06 09:00:55.000][INF][TaskQueueViewModel] <2> 完成任务: 开始唤醒\n'
+            '[2026-12-06 09:00:56.000][INF][TaskQueueViewModel] <2> 开始任务: 理智任务\n'
+            '[2026-12-06 09:01:10.000][INF][TaskQueueViewModel] <2> 开始行动 1~10 次, -90理智\n'
+        )},
+        "scripts": {"order": [{"uid": "u1"}, {"uid": "u2"}, {"uid": "u3"}], "data": {
+            "u1": {"info": {"name": "MAA", "status": "运行"}},
+            "u2": {"info": {"name": "OK-WW", "status": "等待"}},
+            "u3": {"info": {"name": "MaaEnd", "status": "等待"}},
+        }},
+    }}]}
     p0 = snapshot.live_run_progress(None, sd2, runtime_procs=["MAA", "dnplayer"], automas_snap=snap_maa, now=t0)
     p1 = snapshot.live_run_progress(None, sd2, runtime_procs=["MAA", "dnplayer"], automas_snap=snap_maa, now=t0 + timedelta(seconds=180))
+    step_ef = snapshot._parse_live_step("MaaEnd", "[2026-12-06 09:34:20.133] 任务开始: 💝赠送干员礼物\n[2026-12-06 09:36:44.959] 任务完成: 💝赠送干员礼物\n[2026-12-06 09:36:45.042] 任务开始: 🔧装备制造\n")
+    step_ww = snapshot._parse_live_step("OK-WW", "2026-12-06 09:19:27,390 INFO TaskExecutor ForgeryTask:info_set current_stamina 239\n2026-12-06 09:19:30,210 INFO TaskExecutor ForgeryTask:info_set Teleport to Forgery Challenge 1\n")
     p_idle = snapshot.live_run_progress(None, sd2, runtime_procs=[], automas_snap={"tasks": []}, now=t0 + timedelta(seconds=400))
 
     cos_bodies = []
@@ -1612,10 +1631,15 @@ def _part_skland_reuse_and_live_progress():
           ((first["cred"], second["cred"], second["token"], calls["login"], third["cred"],
             bool(saved_row and saved_row.get("tok_sha")), "tok_sha" in first),
            (p0["script"], p0["name"], p0["est_sec"], p0["pct"], p1["pct"], p1["left_sec"], p1["eta"] - p1["started"], p_idle),
+           (p0.get("queue"), p0.get("q_idx"), p0.get("q_total"), p0.get("q_next"),
+            p0.get("step"), p0.get("step_idx"), p0.get("step_total"),
+            step_ef.get("step"), step_ef.get("step_idx"), step_ww.get("step")),
            (cos_bodies[0].get("run", {}).get("script"), cos_bodies[0].get("run", {}).get("pct"),
             "run" in cos_bodies[1], cos_bodies[1].get("bye"), len(beat_calls), cleared_okww)),
           (("cred-1", "cred-1", "tok-R2", 2, "cred-2", True, False),
            ("MAA", "明日方舟", 360, 0, 50, 180, 360, None),
+           ("早班", 1, 3, ["鸣潮", "终末地"], "理智任务 · 正在打 DS-2（1~10 次）", 2, 3,
+            "正在执行 装备制造", 2, "正在刷凝素领域（体力 239）"),
            ("MAA", 50, False, True, 1, True)))
 
 
