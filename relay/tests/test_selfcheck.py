@@ -112,9 +112,13 @@ def _part_mc_system_fixes():
     check("结束过一次", len(sent) >= 1, True)
     check("说了它还在", [lvl for lvl, m in h.recs if "命令说成功了" in m and "还在" in m], [logging.WARNING])
 
-    print("\n[5. 桌面助手：click_text 点之前说点的是哪一整行]")
+    print("\n[5. 桌面操作：click_text 点之前记下点的是哪一整行]")
     from ark_relay.core import desktop as dk
-    check("脚本里有那一行", "[void]$log.Add(\"click_text: 点了「$($hit.text)」\")" in dk.AGENT_PS, True)
+    res_ct = dk._run_local([{"act": "click_text", "text": "开始游戏"}], None, tmpdir() / "s.png",
+                           grab_fn=lambda p: p.write_bytes(b""), wake_fn=lambda: None,
+                           ocr_fn=lambda _p: [{"text": "开始游戏", "x": 10, "y": 20, "w": 40, "h": 10}],
+                           click_fn=lambda _x, _y: None)
+    check("日志记下了命中的整行文字", "click_text: 点了「开始游戏」" in res_ct["log"], True)
 
 
 def _part_selfcheck_main():

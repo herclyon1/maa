@@ -249,52 +249,12 @@ def _spawn_via_task(exe: Path, cwd: Path, args: tuple[str, ...] = (),
     return True
 
 
-HIDDEN_LAUNCHER_NAME = "ark-hidden-launch.py"
-HIDDEN_LAUNCHER = (
-    "import subprocess, sys\n"
-    "# 0x08000000 = CREATE_NO_WINDOW: the console program gets no window at all.\n"
-    "sys.exit(subprocess.call(sys.argv[1:], creationflags=0x08000000))\n"
-)
-
-
 def _pythonw() -> "Path | None":
     """The relay's own pythonw.exe (runtime\\python\\ in the package); None when absent."""
     for p in (Path(sys.executable).with_name("pythonw.exe"), Path(sys.base_prefix) / "pythonw.exe"):
         if p.is_file():
             return p
     return None
-
-
-def hidden_plan(exe: Path, cwd: Path, args: tuple[str, ...],
-                pythonw: Path) -> "tuple[Path, tuple[str, ...], str]":
-    """(program, arguments, task name) the scheduled task runs to start exe with no window."""
-    launcher = Path(cwd) / HIDDEN_LAUNCHER_NAME
-    return (pythonw, ("-I", str(launcher), str(exe), *args),
-            _task_name(exe.stem) + "-hidden")
-
-
-def _spawn_hidden_via_task(exe: Path, cwd: Path, args: tuple[str, ...] = ()) -> bool:
-    """_spawn_via_task for a console program that must not show or activate any window.
-
-    Started directly with CREATE_NO_WINDOW when this process already runs on the desktop
-    (_spawn_here). Without pythonw.exe it falls back to the plain task route, with a warning.
-    """
-    if _spawn_here(exe, cwd, args, hidden=True, label=f"{exe.name}（无窗口）"):
-        return True
-    pyw = _pythonw()
-    if pyw is None:
-        log.warning("预更新：找不到 pythonw.exe，%s 只能带窗口启动", exe.name)
-        return _spawn_via_task(exe, cwd, args)
-    launcher = Path(cwd) / HIDDEN_LAUNCHER_NAME
-    try:
-        if not (launcher.is_file() and launcher.read_text(encoding="utf-8") == HIDDEN_LAUNCHER):
-            Path(cwd).mkdir(parents=True, exist_ok=True)
-            atomic_write_text(launcher, HIDDEN_LAUNCHER)
-    except OSError:
-        log.warning("预更新：写不了无窗口启动器 %s，%s 只能带窗口启动", launcher, exe.name, exc_info=True)
-        return _spawn_via_task(exe, cwd, args)
-    prog, full_args, task = hidden_plan(exe, cwd, args, pyw)
-    return _spawn_via_task(prog, cwd, full_args, task=task, label=f"{exe.name}（无窗口）")
 
 
 _PWSH7 = Path(r"C:\Program Files\PowerShell\7\pwsh.exe")

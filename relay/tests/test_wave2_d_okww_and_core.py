@@ -159,12 +159,13 @@ def _part_core_modules():
     watch.stop(stop_ev, timeout=2.0)
     check("watch.stop 响应 stop_event 快速退出（< 2s）", time.monotonic() - t0 < 2.0, True)
 
-    print("\n[5. desktop: 未知 action 写 ok=$false、$focusMissing 跳过 OCR、原子 Move-Item 落盘]")
-    check("AGENT_PS 使用临时文件 + Move-Item 原子落盘",
-          "Move-Item" in desktop.AGENT_PS and ".tmp" in desktop.AGENT_PS, True)
-    # (A and B) or A is A: only the throw line ever decided this check.
-    check("AGENT_PS 未知 action 抛错走 catch 将 $out.ok 置 $false", 'throw "不认识的动作' in desktop.AGENT_PS, True)
-    check("AGENT_PS $focusMissing 跳过 OCR", "$focusMissing" in desktop.AGENT_PS, True)
+    print("\n[5. desktop: 进程内执行器未知 action 置 ok=False、focus_missing 跳过 OCR]")
+    bad_act = desktop._run_local([{"act": "unknown_op"}], None, tmpdir() / "u.png")
+    check("未知 action 将 ok 置 False 并记入日志", (bad_act["ok"], any("不认识的动作" in s for s in bad_act["log"])), (False, True))
+    miss_act = desktop._run_local([{"act": "ocr"}], "Games", tmpdir() / "m.png",
+                                  focus_fn=lambda f: (False, None, f"focus: 没有 {f} 的窗口"))
+    check("focus_missing 跳过 OCR 且返回 focus_missing=True",
+          (miss_act["ok"], miss_act.get("focus_missing"), "skip ocr: focus missing" in miss_act["log"]), (True, True, True))
 
 
 if __name__ == "__main__":

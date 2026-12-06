@@ -432,26 +432,6 @@ def _run(argv: list, cwd: str, timeout: float) -> "tuple[int | None, str]":
     return r.returncode, (r.stdout or "") + (r.stderr or "")
 
 
-def _spawn_desktop(task: str):
-    """Start a program on the interactive desktop: the relay's scheduled-task route
-    (elevated, measured to reach the launcher in c47dfca6), under a task name of its own
-    so the relay's agents and this helper never unregister each other's task; else a
-    plain start from this process, which already runs on that desktop."""
-    from ark_relay.features.preupdate import _spawn_via_task  # noqa: PLC0415
-
-    def spawn(exe: Path, cwd: "Path | None" = None, args: tuple = ()) -> bool:
-        if _spawn_via_task(Path(exe), Path(cwd or Path(exe).parent), tuple(args), task=task):
-            return True
-        try:
-            subprocess.Popen([str(exe), *args], cwd=str(cwd or Path(exe).parent),
-                             creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
-            return True
-        except OSError:
-            log.warning("终末地：%s 没能启动", exe, exc_info=True)
-            return False
-    return spawn
-
-
 @contextlib.contextmanager
 def _single(wait_s: float):
     """Hold the one-start-at-a-time mutex; yields False when another start kept it past wait_s."""
@@ -562,7 +542,7 @@ def main(argv: "list[str] | None" = None) -> int:
     _setup_log(home)
     log.info("终末地：开始（调用方 %s）", args.caller or "?")
     from ark_relay.core.desktop import Desktop, kill  # noqa: PLC0415
-    desk = Desktop(home, spawn=_spawn_desktop("ark-efstart-agent"))
+    desk = Desktop(home)
     probes = Probes(running=_tasklist, kill=kill, run=_run, wake=desk.wake)
     res = run_once(home, args.caller, args.maaend, probes=probes)
     out = {"at": datetime.now().isoformat(timespec="seconds"), "caller": args.caller,

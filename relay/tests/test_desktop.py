@@ -156,28 +156,39 @@ write the result JSON the way agent.ps1 does.
     check("按钮「更 新」整行命中（空格不算）", (hit.text, hit.y) if hit else None, ("更 新", 300))
     check("「请重启游戏」在长句里命中", one("资源初始化更新完成，请重启游戏").has("请重启游戏"), True)
 
-    print("\n[agent.ps1（AGENT_PS）与 ocr_helper.py（OCR_HELPER_PY）脚本文本与旋转纠偏核验]")
-    ps = dk.AGENT_PS
-    ocr_py = dk.OCR_HELPER_PY
-    check("focus 没找到时写 focus_missing", "$out.focus_missing = $true" in ps, True)
-    check("focus 没找到时跳过点击", ps.count('[void]$log.Add("skip click: focus missing")'), 2)
-    check("click_text 两字以下要整行相等", "if ($want.Length -le 2) { $t -eq $want }" in ps, True)
-    check("旧的纯子串匹配没了", "Where-Object { ($_.text -replace '\\s', '') -like \"*$want*\" }" in ps, False)
-    check("AGENT_PS 已移除 PowerShell 5.1 ContentType=WindowsRuntime", "ContentType=WindowsRuntime" not in ps, True)
-    check("AGENT_PS 委派 OCR 到 Python WinRT helper", "ocr_helper.py" in ps and "ConvertFrom-Json" in ps, True)
-    ocr_fn_blk = ps.split("function Ocr([string]$path)", 1)[1].split("function OcrWindow", 1)[0]
-    check("AGENT_PS Ocr() 分离 stderr 不合并 2>&1 污染 JSON", "2>&1" not in ocr_fn_blk and "2>$errFile" in ocr_fn_blk, True)
-    check("OCR_HELPER_PY 使用 Python WinRT 并按 text_angle 旋回原图",
-          "winrt.windows.media.ocr" in ocr_py and "text_angle" in ocr_py and "math.cos" in ocr_py, True)
-    # 实测 _deskew_rect 旋转纠偏：0 度保持不变，非零倾角把坐标旋回原图
+    print("\n[进程内桌面执行器（_run_local / _ocr_window_2x / _in_win / _deskew_rect）实测]")
     check("_deskew_rect 0 度保持原坐标", dk._deskew_rect(100, 200, 260, 240, 0.0, 1920, 1080), (100, 200, 160, 40))
     rx, ry, rw, rh = dk._deskew_rect(1400, 800, 1600, 850, -5.6, 1920, 1080)
     check("_deskew_rect -5.6 度纠偏后 y 坐标向上回调（避免点偏到下方按钮）", ry < 775 and rw > 0 and rh > 0, True)
-    check("AGENT_PS 定义 InWin 过滤聚焦窗口外文字", "function InWin($e)" in ps and "$mx -ge $win.L" in ps, True)
-    for branch, blk in (("ocr", ps.split("'ocr' {", 1)[1].split("'ocrfile' {", 1)[0]),
-                        ("click_text", ps.split("'click_text' {", 1)[1].split("default {", 1)[0])):
-        check(f"{branch} 分支窗口增强排在整屏前面", blk.index("OcrWindow") < blk.index("Ocr $shot"), True)
-        check(f"{branch} 分支整屏行按 InWin 过滤", "if (InWin $e)" in blk, True)
+    check("_in_win 过滤聚焦窗口外文字", (dk._in_win({"x": 110, "y": 110, "w": 20, "h": 10}, (100, 100, 300, 300)),
+                                         dk._in_win({"x": 10, "y": 10, "w": 20, "h": 10}, (100, 100, 300, 300))), (True, False))
+    shot_p = tmpdir() / "local-shot.png"
+    clicked_pts = []
+    # focus 找不到时标 focus_missing 并跳过 ocr / click / click_text
+    miss_res = dk._run_local([{"act": "ocr"}, {"act": "click", "x": 1, "y": 2}, {"act": "click_text", "text": "确认"}],
+                             "Games", shot_p, focus_fn=lambda f: (False, None, f"focus: 没有 {f} 的窗口"),
+                             click_fn=lambda x, y: clicked_pts.append((x, y)))
+    check("进程内 focus 缺失：标 focus_missing 且跳过全部点击",
+          (miss_res["ok"], miss_res.get("focus_missing"), clicked_pts, "skip ocr: focus missing" in miss_res["log"]),
+          (True, True, [], True))
+    # click_text 两字以下严格整行相等 + _ocr_window_2x 2x 放大坐标回映 + 窗口外过滤
+    from PIL import Image
+    def fake_grab(p: Path):
+        Image.new("RGB", (400, 300), (255, 255, 0)).save(p, "PNG")
+    def fake_ocr(p: Path):
+        if p.stem.endswith("-x2"):
+            return [{"text": "确认", "x": 40, "y": 20, "w": 20, "h": 10}]
+        return [{"text": "版本更新公告", "x": 10, "y": 10, "w": 80, "h": 20},
+                {"text": "开始游戏", "x": 150, "y": 150, "w": 40, "h": 20}]
+    ok_res = dk._run_local([{"act": "click_text", "text": "更新"}, {"act": "click_text", "text": "确认"}],
+                           "Games", shot_p, focus_fn=lambda f: (True, (100, 100, 300, 260), "focus: Games 「L」"),
+                           grab_fn=fake_grab, ocr_fn=fake_ocr, click_fn=lambda x, y: clicked_pts.append((x, y)),
+                           wake_fn=lambda: None)
+    check("进程内 click_text：两字「更新」不误点长标题，窗口增强「确认」坐标正确映回并点击",
+          (ok_res["ok"], clicked_pts, any("屏幕上没有「更新」" in x for x in ok_res["log"]),
+           any("点了「确认」" in x for x in ok_res["log"])),
+          (True, [(125, 112)], True, True))
+    check("已彻底移除内嵌 AGENT_PS 与 OCR_HELPER_PY", (hasattr(dk, "AGENT_PS"), hasattr(dk, "OCR_HELPER_PY")), (False, False))
 
     print("\n[等待窗口时 warn_missing=False：照样返回 focus_missing 和 trace，但不刷 WARNING]")
     warns = Grab()
@@ -235,79 +246,28 @@ def _part_desktop_kill():
 
 
 def _part_desktop_no_window():
-    """A desktop picture never puts a window on the screen."""
-    import ast
+    """默认桌面执行在当前 Session 1 进程内直接完成（零 pwsh、零控制台窗、零计划任务）。"""
+    from ark_relay.core import desktop as dk
+    from ark_relay.core.desktop import Desktop
+    from ark_relay.features import handle, preupdate as C
 
-    from ark_relay.core.desktop import PWSH, Desktop
-    from ark_relay.features import handle
-    from ark_relay.features import preupdate as C
-
-    print("[the task-end picture and a plain read take the windowless route]")
-    calls = []
-    d = Desktop(tmpdir() / "state", spawn=_agent(png=PNG, calls=calls, tag="window"),
-                spawn_hidden=_agent(png=PNG, calls=calls, tag="hidden"), timeout=5)
-    check("screenshot() got a file", d.screenshot() is not None, True)
-    d.read()
-    d.read_file(tmpdir() / "x.png")
-    check("screenshot, read and read_file all went windowless", [c[0] for c in calls], ["hidden"] * 3)
-    check("由 pwsh 7 运行桌面助手（彻底脱离 PowerShell 5.1）", {c[1].lower() for c in calls}, {"pwsh.exe"})
-
-    print("\n[a run that brings a window to the front keeps the measured route]")
-    calls.clear()
-    d.read(focus="Games")
-    check("focus -> the console-window route", [c[0] for c in calls], ["window"])
-
-    print("\n[a test that passes only spawn gets it for both]")
-    calls.clear()
-    Desktop(tmpdir() / "state", spawn=_agent(png=PNG, calls=calls, tag="only"), timeout=5).screenshot()
-    check("spawn used", [c[0] for c in calls], ["only"])
-
-    print("\n[the real default: no injected spawn uses the windowless launcher]")
     d0 = Desktop(tmpdir() / "state")
-    check("hidden default is _spawn_hidden_default", d0._spawn_hidden, Desktop._spawn_hidden_default)
-    check("focus default is _spawn_default", d0._spawn, Desktop._spawn_default)
+    check("默认不走外部 spawn，直连进程内执行器", (d0._spawn, d0._runner), (None, None))
+    check("已退役 Session-0 无窗口启动器代码", (hasattr(C, "HIDDEN_LAUNCHER"), hasattr(C, "_spawn_hidden_via_task")), (False, False))
 
-    print("\n[the plan the scheduled task runs]")
-    cwd = tmpdir() / "desktop"
-    pyw = PureWindowsPath(r"C:\Program Files\ArkRelay\runtime\python\pythonw.exe")
-    PS = PureWindowsPath(PWSH)   # Windows path semantics for .stem / .name on any host
-    prog, args, task = C.hidden_plan(PS, cwd, ("-File", "agent.ps1"), pyw)
-    check("the task starts pythonw.exe (a GUI program, no console)", prog.name, "pythonw.exe")
-    check("isolated mode, then the launcher, then pwsh 7 and its arguments",
-          args, ("-I", str(cwd / C.HIDDEN_LAUNCHER_NAME), str(PWSH), "-File", "agent.ps1"))
-    check("its own task name, apart from the focus route's",
-          (task, task != C._task_name(PS.stem)), ("ark-preupdate-launch-pwsh-hidden", True))
+    calls = []
+    def fake_local(actions, focus, shot):
+        calls.append((actions, focus))
+        shot.write_bytes(b"\x89PNG" + b"0" * 20_000)
+        return {"ok": True, "log": ["shot"], "ocr": [], "clicked": [], "shot": str(shot)}
 
-    print("\n[the launcher starts its child with CREATE_NO_WINDOW and waits for it]")
-    calls_ast = [n for n in ast.walk(ast.parse(C.HIDDEN_LAUNCHER)) if isinstance(n, ast.Call)
-                 and isinstance(n.func, ast.Attribute) and n.func.attr == "call"]
-    flags = [kw.value.value for c in calls_ast for kw in c.keywords
-             if kw.arg == "creationflags" and isinstance(kw.value, ast.Constant)]
-    check("subprocess.call (waits), creationflags 0x08000000", flags, [0x08000000])
-
-    print("\n[_spawn_hidden_via_task writes the launcher and hands the plan to the task route]")
-    seen = []
-    C._spawn_via_task = lambda exe, cwd, args=(), **kw: seen.append((PureWindowsPath(exe).name, args, kw)) or True
-    C._pythonw = lambda: pyw
-    work = tmpdir() / "work"
-    check("launched", C._spawn_hidden_via_task(PS, work, ("-File", "a.ps1")), True)
-    check("launcher written next to the script", (work / C.HIDDEN_LAUNCHER_NAME).read_text(encoding="utf-8"),
-          C.HIDDEN_LAUNCHER)
-    check("task route got pythonw.exe and the hidden task name",
-          (seen[0][0], seen[0][2]["task"].endswith("-hidden")), ("pythonw.exe", True))
-
-    print("\n[no pythonw.exe: falls back to the plain route instead of not taking the picture]")
-    seen.clear()
-    C._pythonw = lambda: None
-    C._spawn_hidden_via_task(PS, work, ("-File", "a.ps1"))
-    check("plain route with pwsh 7 itself", (seen[0][0], seen[0][2]), ("pwsh.exe", {}))
-
-    print("\n[the OK-WW failure screenshot goes windowless too]")
-    used = []
-    C._spawn_hidden_via_task = _agent(png=b"\x89PNG" + b"0" * 20_000, calls=used, tag="hidden")
-    C._spawn_via_task = lambda *a, **k: used.append(("plain",)) or True
-    check("screenshot saved", handle._screenshot_to(tmpdir() / "screen.png", state_dir=tmpdir() / "state"), True)
-    check("only the windowless route was used", [c[:2] for c in used], [("hidden", "pwsh.exe")])
+    saved_local = dk._run_local
+    dk._run_local = fake_local
+    try:
+        check("OK-WW 失败截图进程内直出", handle._screenshot_to(tmpdir() / "screen.png", state_dir=tmpdir() / "state"), True)
+        check("仅发 1 次 shot 且不抢前台", calls, [([{"act": "shot"}], None)])
+    finally:
+        dk._run_local = saved_local
 
 
 def _part_desktop_screenshot():
@@ -443,13 +403,12 @@ def _part_spawn_direct():
         check("工作目录", kw["cwd"], str(work))
         check("没建计划任务", tasks, [])
 
-        print("\n[无窗口那条路：CREATE_NO_WINDOW，不写 pythonw 启动器]")
-        check("启动成功", C._spawn_hidden_via_task(PS, work, ("-File", "a.ps1")), True)
+        print("\n[无窗口那条路：CREATE_NO_WINDOW，不另开控制台]")
+        check("启动成功", C._spawn_interactive(PS, work, ("-File", "a.ps1"), hidden=True), True)
         argv, kw = popens[-1]
         check("没有窗口", bool(kw["creationflags"] & C._CREATE_NO_WINDOW), True)
         check("……也不另开控制台", bool(kw["creationflags"] & C._CREATE_NEW_CONSOLE), False)
         check("……照样脱离作业", bool(kw["creationflags"] & C._CREATE_BREAKAWAY_FROM_JOB), True)
-        check("没写无窗口启动器", (work / C.HIDDEN_LAUNCHER_NAME).exists(), False)
         check("没建计划任务", tasks, [])
 
         print("\n[启动失败（不是不许脱离）：这一次走计划任务，下次照旧先直接启动]")
@@ -475,7 +434,7 @@ def _part_spawn_direct():
         print("\n[不在桌面会话 / 不是管理员 / 取不到环境：照旧走计划任务]")
         here[0] = False
         n_pop = len(popens)
-        C._spawn_hidden_via_task(PS, work, ())
+        C._spawn_interactive(EXE, work, require_console=True)
         check("不在桌面会话：没直接启动", len(popens), n_pop)
         here[0] = True
         C._logon_env = lambda: None
@@ -646,16 +605,11 @@ def _part_display_wake():
     f.write_text(LINES[58] + "\n", encoding="utf-8")
     check("after rotation the new file is read from its start", t.read(), [LINES[58]])
 
-    print("\n[Desktop.wake: one windowless agent run with the wake act; the agent wakes the display]")
-    calls = []
-    dk = desktop.Desktop(tmpdir() / "state", spawn=_agent({"ok": True, "log": ["wake"], "ocr": [], "clicked": []},
-                                                          calls=calls, tag="window"),
-                         spawn_hidden=_agent({"ok": True, "log": ["wake"], "ocr": [], "clicked": []},
-                                             calls=calls, tag="hidden"), timeout=5)
-    check("wake() reports success", dk.wake(), True)
-    check("windowless route, the single wake act", [(c[0], c[2]["actions"]) for c in calls],
-          [("hidden", [{"act": "wake"}])])
-    check("the agent's wake act calls WakeDisplay", "'wake' { WakeDisplay;" in desktop.AGENT_PS)
+    print("\n[Desktop.wake: in-process wake act without spawning any external window]")
+    woke_n = []
+    dk = desktop.Desktop(tmpdir() / "state",
+                         runner=lambda acts, focus, shot: desktop._run_local(acts, focus, shot, wake_fn=lambda: woke_n.append(1)))
+    check("wake() reports success and triggers wake_fn once", (dk.wake(), woke_n), (True, [1]))
 
     print("\n[start(): the thread reads a live app.log and wakes (Windows switched on, the agent faked)]")
     woken, changed = threading.Event(), []

@@ -4,7 +4,6 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from contextlib import contextmanager
 import asyncio
-import hashlib
 import json
 import logging
 import math
@@ -17,7 +16,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from ark_relay.core import config as _config, winproc
-from ark_relay.core.config import atomic_write_text, atomic_write_bytes
+from ark_relay.core.config import atomic_write_text
 
 _log_procs = logging.getLogger("ark.procs")
 
@@ -252,14 +251,6 @@ def resolve_pwsh() -> Path:
     return PWSH
 
 
-def _console_python() -> str:
-    """返回与当前运行环境对应的控制台 python.exe（避免 pythonw.exe 无 stdout 管道导致读不到 OCR JSON）。"""
-    exe = Path(sys.executable)
-    if exe.name.lower() == "pythonw.exe":
-        return str(exe.with_name("python.exe"))
-    return str(exe)
-
-
 def _deskew_rect(x1: float, y1: float, x2: float, y2: float,
                  angle_deg: float, width: int, height: int) -> tuple[int, int, int, int]:
     """当 Windows.Media.Ocr 返回非零 TextAngle 时，把纠偏坐标系下的文字框旋回原图像素坐标。
@@ -326,389 +317,226 @@ def _winrt_ocr_lines(path: Path) -> list[dict]:
     return asyncio.run(_winrt_ocr_lines_async(path))
 
 
-# 嵌入在 desktop.py 里的独立 OCR 子脚本：由交互桌面中的 pwsh 7 agent.ps1 调用中继 Python 执行，
-# 彻底摆脱 PowerShell 5.1 的 ContentType=WindowsRuntime 依赖，并与调用方保持永久同版本。
-OCR_HELPER_PY = r'''"""由桌面助手（pwsh 7）调用的 Python 原生 WinRT OCR 辅助脚本。"""
-import asyncio
-import json
-import math
-import sys
-from pathlib import Path
-
-from winrt.windows.globalization import Language
-from winrt.windows.graphics.imaging import BitmapDecoder
-from winrt.windows.media.ocr import OcrEngine
-from winrt.windows.storage import FileAccessMode, StorageFile
+_CONTRAST_LUT = [min(255, max(0, int(v * 3.0 - 255))) for v in range(256)]
 
 
-def deskew_rect(x1, y1, x2, y2, angle_deg, width, height):
-    if abs(angle_deg) > 0.01 and x2 > x1:
-        rad = math.radians(angle_deg)
-        cos_a, sin_a = math.cos(rad), math.sin(rad)
-        cx, cy = width / 2.0, height / 2.0
-        rx1 = ry1 = 1e9
-        rx2 = ry2 = -1e9
-        for px, py in ((x1, y1), (x2, y1), (x1, y2), (x2, y2)):
-            dx, dy = px - cx, py - cy
-            nx = cx + dx * cos_a - dy * sin_a
-            ny = cy + dx * sin_a + dy * cos_a
-            if nx < rx1:
-                rx1 = nx
-            if ny < ry1:
-                ry1 = ny
-            if nx > rx2:
-                rx2 = nx
-            if ny > ry2:
-                ry2 = ny
-        x1, y1, x2, y2 = rx1, ry1, rx2, ry2
-    return int(x1), int(y1), int(x2 - x1), int(y2 - y1)
+def _win32_user32():
+    """返回 ctypes user32 句柄（仅在 Windows Session 1 进程内桌面操作使用）。"""
+    import ctypes  # noqa: PLC0415
+    return ctypes.windll.user32
 
 
-async def run(img_path: str):
-    f = await StorageFile.get_file_from_path_async(str(Path(img_path).resolve()))
-    stream = await f.open_async(FileAccessMode.READ)
+def _focus_window(focus: str) -> "tuple[bool, tuple[int, int, int, int] | None, str]":
+    """在当前交互桌面（Session 1）按进程名或 title:子串定位并置前台目标窗口。"""
+    import win32gui  # noqa: PLC0415 - Windows only
+    import win32process  # noqa: PLC0415
+
+    hwnd, desc = 0, ""
+    if focus.startswith("title:"):
+        want = focus[6:]
+        pid_map = _uia_pid_map()
+
+        def _enum_title(h, _extra):
+            nonlocal hwnd, desc
+            if hwnd or not win32gui.IsWindowVisible(h):
+                return True
+            title = win32gui.GetWindowText(h) or ""
+            if want not in title:
+                return True
+            try:
+                _tid, pid = win32process.GetWindowThreadProcessId(h)
+            except Exception:  # noqa: BLE001
+                pid = 0
+            info = pid_map.get(int(pid)) if pid else None
+            if info is not None and _is_browser_exe(info.name, info.exe):
+                return True
+            hwnd, desc = h, f"focus(enum): {focus}"
+            return False
+
+        try:
+            win32gui.EnumWindows(_enum_title, None)
+        except Exception:  # noqa: BLE001 - EnumWindows returns False -> pywintypes.error(0)
+            pass
+    else:
+        exe_name = focus if focus.lower().endswith(".exe") else f"{focus}.exe"
+        state, infos = winproc.find_by_name((exe_name,))
+        pids = {int(p.pid) for p in infos if int(p.pid) > 0} if state is winproc.ProcState.ALIVE else set()
+        if pids:
+            def _enum_pid(h, _extra):
+                nonlocal hwnd, desc
+                if hwnd or not win32gui.IsWindowVisible(h):
+                    return True
+                try:
+                    _tid, pid = win32process.GetWindowThreadProcessId(h)
+                except Exception:  # noqa: BLE001
+                    return True
+                if int(pid) in pids:
+                    hwnd, desc = h, f"focus: {focus} 「{win32gui.GetWindowText(h) or ''}」"
+                    return False
+                return True
+
+            try:
+                win32gui.EnumWindows(_enum_pid, None)
+            except Exception:  # noqa: BLE001
+                pass
+    if not hwnd:
+        return False, None, f"focus: 没有 {focus} 的窗口"
+    win32gui.ShowWindow(hwnd, 9)  # SW_RESTORE
     try:
-        dec = await BitmapDecoder.create_async(stream)
-        bmp = await dec.get_software_bitmap_async()
-        engine = OcrEngine.try_create_from_language(Language("zh-Hans-CN"))
-        if engine is None:
-            raise RuntimeError("OCR 引擎建不起来（zh-Hans-CN）")
-        res = await engine.recognize_async(bmp)
-        ang = float(res.text_angle) if res.text_angle is not None else 0.0
-        w_px, h_px = int(bmp.pixel_width), int(bmp.pixel_height)
-        lines = []
-        for line in res.lines:
-            x1 = y1 = 1e9
-            x2 = y2 = 0.0
-            parts = []
-            for word in line.words:
-                rc = word.bounding_rect
-                if rc.x < x1:
-                    x1 = rc.x
-                if rc.y < y1:
-                    y1 = rc.y
-                if rc.x + rc.width > x2:
-                    x2 = rc.x + rc.width
-                if rc.y + rc.height > y2:
-                    y2 = rc.y + rc.height
-                parts.append(word.text)
-            if not parts:
-                continue
-            bx, by, bw, bh = deskew_rect(x1, y1, x2, y2, ang, w_px, h_px)
-            lines.append({"text": "".join(parts), "x": bx, "y": by, "w": bw, "h": bh})
-        return lines
-    finally:
-        stream.close()
+        win32gui.SetForegroundWindow(hwnd)
+    except Exception:  # noqa: BLE001
+        log.debug("SetForegroundWindow 失败（%s）", focus, exc_info=True)
+    time.sleep(0.8)
+    try:
+        l_px, t_px, r_px, b_px = win32gui.GetWindowRect(hwnd)
+        if r_px > l_px and b_px > t_px:
+            return True, (int(l_px), int(t_px), int(r_px), int(b_px)), desc
+    except Exception:  # noqa: BLE001
+        pass
+    return True, None, desc
 
 
-if __name__ == "__main__":
-    out = asyncio.run(run(sys.argv[1]))
-    sys.stdout.write(json.dumps(out, ensure_ascii=False))
-'''
+def _in_win(entry: dict, win: "tuple[int, int, int, int] | None") -> bool:
+    """判断一条 OCR 结果的中心点是否落在聚焦窗口边界内（避免桌面或后台窗口文字混入）。"""
+    if not isinstance(entry, dict):
+        return False
+    if not win or win[2] <= win[0] or win[3] <= win[1]:
+        return True
+    mx = float(entry.get("x") or 0) + float(entry.get("w") or 0) / 2.0
+    my = float(entry.get("y") or 0) + float(entry.get("h") or 0) / 2.0
+    return win[0] <= mx <= win[2] and win[1] <= my <= win[3]
 
-# 交互桌面助手脚本（由 pwsh 7 在 Session 1 执行，负责置前台、唤醒屏幕、截屏、点击；
-# 文字识别委派给同目录下的 ocr_helper.py 走 Python 原生 WinRT OCR）。
-# 整段内嵌在 desktop.py 里而不是单独放 .ps1，确保部署清单（仅扫 ark_relay/*.py）永远同版本下发。
-AGENT_PS = r'''
-param([string]$req, [string]$res)
-$ErrorActionPreference = 'Stop'
-$log = New-Object System.Collections.ArrayList
-$out = @{ ok = $false; log = $log; ocr = @(); clicked = @() }
-function Save {
-  $json = $out | ConvertTo-Json -Depth 6
-  $tmp = "$res.tmp"
-  [IO.File]::WriteAllText($tmp, $json, [Text.Encoding]::UTF8)
-  Move-Item -LiteralPath $tmp -Destination $res -Force
-}
-try {
-  Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-  Add-Type @"
-using System; using System.Runtime.InteropServices;
-public class ArkD {
-  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
-  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
-  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
-  [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, UIntPtr e);
-  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
-  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
-  public delegate bool EnumProc(IntPtr h, IntPtr l);
-  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr l);
-  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
-  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
-  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, System.Text.StringBuilder s, int n);
-  public static bool IsBrowserName(string procName) {
-    if (string.IsNullOrEmpty(procName)) return false;
-    var s = procName.Trim().ToLowerInvariant();
-    if (s.EndsWith(".exe")) s = s.Substring(0, s.Length - 4);
-    if (s == "explorer") return false;
-    if (s == "chrome" || s == "chromium" || s == "msedge" || s == "firefox" || s == "iexplore" ||
-        s == "brave" || s == "opera" || s == "vivaldi" || s == "maxthon" || s == "theworld" ||
-        s == "quark" || s == "liebao") return true;
-    return s.Contains("browser") || s.EndsWith("explorer") || s.StartsWith("360se") || s.StartsWith("360chrome");
-  }
-  public static IntPtr FindByTitle(string part) {
-    IntPtr found = IntPtr.Zero;
-    EnumWindows((h, l) => {
-      if (!IsWindowVisible(h)) return true;
-      var sb = new System.Text.StringBuilder(512); GetWindowText(h, sb, 512);
-      if (sb.ToString().Contains(part)) {
-        uint pid = 0; GetWindowThreadProcessId(h, out pid);
-        if (pid != 0) {
-          try {
-            var pr = System.Diagnostics.Process.GetProcessById((int)pid);
-            if (IsBrowserName(pr.ProcessName)) return true;
-          } catch {}
-        }
-        found = h; return false;
-      }
-      return true;
-    }, IntPtr.Zero);
-    return found;
-  }
-}
-"@
-  $win = $null
-  $r = [IO.File]::ReadAllText($req, [Text.Encoding]::UTF8) | ConvertFrom-Json
 
-  # 置前台：按进程名，或 title:窗口标题。同名多进程时按标题定位更稳。
-  # 找不到目标窗口时标 focus_missing 并拒绝点击，避免把别的窗口文字误认成启动器。
-  $focusMissing = $false
-  if ($r.focus) {
-    $f = [string]$r.focus
-    if ($f -like 'title:*') {
-      $want = $f.Substring(6)
-      $p = Get-Process -ErrorAction SilentlyContinue |
-           Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -like "*$want*" -and -not [ArkD]::IsBrowserName($_.ProcessName) } |
-           Select-Object -First 1
-    } else {
-      $p = Get-Process -Name $f -ErrorAction SilentlyContinue |
-           Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
-    }
-    if ($null -eq $p -and $f -like 'title:*') {
-      # Get-Process 的 MainWindowTitle 看不到雷电这类窗口（09-03 实测），
-      # 退回枚举所有可见顶层窗口按标题子串找。
-      $h2 = [ArkD]::FindByTitle($f.Substring(6))
-      if ($h2 -ne [IntPtr]::Zero) {
-        [ArkD]::ShowWindow($h2, 9) | Out-Null
-        [ArkD]::SetForegroundWindow($h2) | Out-Null
-        [void]$log.Add("focus(enum): $f")
-        Start-Sleep -Milliseconds 800
-        $rc = New-Object ArkD+RECT
-        if ([ArkD]::GetWindowRect($h2, [ref]$rc)) { $win = $rc }
-        $p = 'enum'
-      }
-    }
-    if ($null -eq $p) {
-      [void]$log.Add("focus: 没有 $f 的窗口")
-      $focusMissing = $true
-      $out.focus_missing = $true
-    }
-    elseif ($p -eq 'enum') { }
-    else {
-      [ArkD]::ShowWindow($p.MainWindowHandle, 9) | Out-Null
-      [ArkD]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
-      [void]$log.Add("focus: $($p.ProcessName) 「$($p.MainWindowTitle)」")
-      Start-Sleep -Milliseconds 800
-      $rc = New-Object ArkD+RECT
-      if ([ArkD]::GetWindowRect($p.MainWindowHandle, [ref]$rc)) { $win = $rc }
-    }
-  }
+def _ocr_window_2x(shot_path: Path, win: "tuple[int, int, int, int] | None",
+                   ocr_fn=None) -> list[dict]:
+    """第二遍识别：裁出聚焦窗口做灰度高对比（黄底变白、黑字清晰）+ 2 倍放大后再 OCR，坐标映回屏幕。"""
+    if not win or win[2] <= win[0] or win[3] <= win[1]:
+        return []
+    from PIL import Image  # noqa: PLC0415
+    ocr = ocr_fn or _winrt_ocr_lines
+    out_path = shot_path.with_name(shot_path.stem + "-x2.png")
+    with Image.open(shot_path) as src:
+        box = (max(0, win[0]), max(0, win[1]), min(src.width, win[2]), min(src.height, win[3]))
+        if box[2] <= box[0] or box[3] <= box[1]:
+            return []
+        crop = src.crop(box).convert("L").point(_CONTRAST_LUT)
+        crop.resize((crop.width * 2, crop.height * 2), Image.Resampling.BICUBIC).save(out_path, "PNG")
+    return [
+        {"text": str(ln.get("text") or ""),
+         "x": int(box[0] + int(ln.get("x") or 0) / 2), "y": int(box[1] + int(ln.get("y") or 0) / 2),
+         "w": int(int(ln.get("w") or 0) / 2), "h": int(int(ln.get("h") or 0) / 2)}
+        for ln in ocr(out_path)
+    ]
 
-  # 屏幕熄灭 5 分钟后 CopyFromScreen 会吐出熄屏前的旧帧，零位移相对鼠标移动可无副作用唤醒屏幕。
-  $script:ArkWoke = $false
-  function WakeDisplay() {
-    if ($script:ArkWoke) { return }
-    $script:ArkWoke = $true
-    [ArkD]::mouse_event(0x0001, 0, 0, 0, [UIntPtr]::Zero)
-    Start-Sleep -Milliseconds 700
-  }
 
-  function Shot([string]$path) {
-    WakeDisplay
-    $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds
-    $bmp = New-Object Drawing.Bitmap $b.Width, $b.Height
-    $g = [Drawing.Graphics]::FromImage($bmp)
-    $g.CopyFromScreen($b.Location, [Drawing.Point]::Empty, $b.Size)
-    $g.Dispose()
-    $bmp.Save($path, [Drawing.Imaging.ImageFormat]::Png)
-    $bmp.Dispose()
-  }
+def _run_local(actions: list[dict], focus: str | None, shot: Path, *,
+               focus_fn=None, grab_fn=None, ocr_fn=None, click_fn=None, wake_fn=None) -> dict:
+    """在当前 Session 1 交互桌面进程内直接执行置前台/亮屏/截屏/OCR/点击（零 pwsh、零 agent.ps1）。"""
+    out: dict = {"ok": False, "log": [], "ocr": [], "clicked": [], "shot": str(shot)}
+    logs: list[str] = out["log"]
+    woke = [False]
 
-  # 文字识别统一委派给中继自带 Python 原生 WinRT OCR（ocr_helper.py），
-  # 彻底不再依赖 PowerShell 5.1 的 WindowsRuntime 类型加速器。
-  function Ocr([string]$path) {
-    $pyExe = if ($r.python) { [string]$r.python } else { 'C:\Program Files\ArkRelay\runtime\python\python.exe' }
-    if ($pyExe -match 'pythonw\.exe$') { $pyExe = $pyExe -replace 'pythonw\.exe$', 'python.exe' }
-    $helper = if ($r.ocr_helper) { [string]$r.ocr_helper } else { Join-Path $PSScriptRoot 'ocr_helper.py' }
-    $errFile = [IO.Path]::GetTempFileName()
-    $oldEnc = [Console]::OutputEncoding
-    $oldEap = $ErrorActionPreference
-    [Console]::OutputEncoding = [Text.Encoding]::UTF8
-    $ErrorActionPreference = 'Continue'
-    try {
-      # 拆分 stderr 到临时文件，防止外部 Warning 污染 stdout JSON；仅非零退出时带出错误详情
-      $raw = (& $pyExe -X utf8 $helper $path 2>$errFile)
-      $code = $LASTEXITCODE
-      $errText = if (Test-Path -LiteralPath $errFile) { ([IO.File]::ReadAllText($errFile, [Text.Encoding]::UTF8)).Trim() } else { '' }
-    } finally {
-      $ErrorActionPreference = $oldEap
-      [Console]::OutputEncoding = $oldEnc
-      Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue
-    }
-    if ($code -ne 0) {
-      $detail = (@($errText, ($raw | Out-String).Trim()) | Where-Object { $_ }) -join ' | '
-      throw ("Python WinRT OCR 失败（退出码 $code）：" + $detail)
-    }
-    $text = ($raw | Out-String).Trim()
-    $lines = New-Object System.Collections.ArrayList
-    if (-not $text) { return $lines }
-    $parsed = $text | ConvertFrom-Json
-    foreach ($item in @($parsed)) {
-      if ($null -ne $item) {
-        [void]$lines.Add(@{ text = [string]$item.text; x = [int]$item.x; y = [int]$item.y; w = [int]$item.w; h = [int]$item.h })
-      }
-    }
-    return $lines
-  }
-  # 第二遍识别：黑字配亮黄底的按钮（鹰角启动器「开始游戏」）整屏 OCR 会漏掉。
-  # 把聚焦窗口裁出来，灰度 + 高对比（黄底变白、字仍黑），放大两倍再认，
-  # 坐标映射回屏幕。2026-09-02 实测整屏那遍读到 15 行就是没有按钮。
-  function OcrWindow([string]$shotPath, [string]$outPath) {
-    if ($null -eq $win -or $win.R -le $win.L -or $win.B -le $win.T) { return @() }
-    $src = $null; $dst = $null; $g = $null; $ia = $null
-    try {
-      $src = [Drawing.Image]::FromFile($shotPath)
-      $w = [Math]::Max(1, $win.R - $win.L); $h = [Math]::Max(1, $win.B - $win.T)
-      $dst = New-Object Drawing.Bitmap ($w * 2), ($h * 2)
-      $g = [Drawing.Graphics]::FromImage($dst)
-      $g.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-      $cm = New-Object Drawing.Imaging.ColorMatrix
-      # 灰度（Rec.601 权重）再乘 3 拉对比，偏移 -1.0 把中灰以上推成白
-      $k = 3.0
-      $cm.Matrix00 = 0.299*$k; $cm.Matrix01 = 0.299*$k; $cm.Matrix02 = 0.299*$k
-      $cm.Matrix10 = 0.587*$k; $cm.Matrix11 = 0.587*$k; $cm.Matrix12 = 0.587*$k
-      $cm.Matrix20 = 0.114*$k; $cm.Matrix21 = 0.114*$k; $cm.Matrix22 = 0.114*$k
-      $cm.Matrix40 = -1.0; $cm.Matrix41 = -1.0; $cm.Matrix42 = -1.0
-      $cm.Matrix33 = 1.0; $cm.Matrix44 = 1.0
-      $ia = New-Object Drawing.Imaging.ImageAttributes
-      $ia.SetColorMatrix($cm)
-      $rect = New-Object Drawing.Rectangle 0, 0, ($w * 2), ($h * 2)
-      $g.DrawImage($src, $rect, $win.L, $win.T, $w, $h, [Drawing.GraphicsUnit]::Pixel, $ia)
-      $dst.Save($outPath, [Drawing.Imaging.ImageFormat]::Png)
-    } finally {
-      if ($null -ne $ia) { $ia.Dispose() }
-      if ($null -ne $g) { $g.Dispose() }
-      if ($null -ne $src) { $src.Dispose() }
-      if ($null -ne $dst) { $dst.Dispose() }
-    }
-    $found = Ocr $outPath
-    $mapped = New-Object System.Collections.ArrayList
-    foreach ($ln in $found) {
-      [void]$mapped.Add(@{ text = $ln.text; x = [int]($win.L + $ln.x / 2); y = [int]($win.T + $ln.y / 2);
-                           w = [int]($ln.w / 2); h = [int]($ln.h / 2) })
-    }
-    return $mapped
-  }
-  function InWin($e) {
-    if ($null -eq $e) { return $false }
-    if ($null -eq $win -or $win.R -le $win.L -or $win.B -le $win.T) { return $true }
-    $mx = $e.x + $e.w / 2.0; $my = $e.y + $e.h / 2.0
-    return ($mx -ge $win.L -and $mx -le $win.R -and $my -ge $win.T -and $my -le $win.B)
-  }
-  function Click([int]$x, [int]$y) {
-    [ArkD]::SetCursorPos($x, $y) | Out-Null
-    Start-Sleep -Milliseconds 250
-    [ArkD]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
-    Start-Sleep -Milliseconds 60
-    [ArkD]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
-    $out.clicked += ,@($x, $y)
-    [void]$log.Add("click $x,$y")
-    Start-Sleep -Milliseconds 1200
-  }
+    def _wake() -> None:
+        if woke[0]:
+            return
+        woke[0] = True
+        if wake_fn is not None:
+            wake_fn()
+            return
+        # 零位移相对鼠标移动：无副作用唤醒熄屏显示器，防止截屏拿到熄屏前旧帧
+        _win32_user32().mouse_event(0x0001, 0, 0, 0, 0)
+        time.sleep(0.7)
 
-  $shot = [string]$r.shot
-  $lines = $null
-  foreach ($a in @($r.actions)) {
-    switch ([string]$a.act) {
-      'wait' { Start-Sleep -Milliseconds ([int]$a.ms); [void]$log.Add("wait $($a.ms)") }
-      'shot' { Shot $shot; [void]$log.Add("shot $shot") }
-      # 仅唤醒屏幕不截屏：供 display_wake.py 在 AUTO-MAS 拉起终末地启动器时使用
-      'wake' { WakeDisplay; [void]$log.Add("wake") }
-      'ocr' {
-        if ($focusMissing) {
-          [void]$log.Add("skip ocr: focus missing")
-        } else {
-          Shot $shot
-          # 函数返回的 ArrayList 会被 PowerShell 展开成定长数组，重新装一遍才能 Add
-          # 聚焦窗口拿到边界时：窗口增强排在前面，整屏结果只保留中心点落在 $win 内的行，
-          # 避免桌面图标或后台其他窗口的同名文字混入或抢先命中。
-          $lines = New-Object System.Collections.ArrayList
-          $extra = @(OcrWindow $shot ($shot -replace '\.png$', '-x2.png'))
-          foreach ($e in $extra) { [void]$lines.Add($e) }
-          foreach ($e in @(Ocr $shot)) { if (InWin $e) { [void]$lines.Add($e) } }
-          $out.ocr = @($lines)
-          [void]$log.Add("ocr $($lines.Count) 行（窗口增强 $($extra.Count) 行）")
-        }
-      }
-      'ocrfile' {
-        # 识别已下载的本地图片文件（如鸣潮版本活动日历长图），不截屏
-        $lines = New-Object System.Collections.ArrayList
-        foreach ($e in @(Ocr ([string]$a.path))) { [void]$lines.Add($e) }
-        $out.ocr = @($lines)
-        [void]$log.Add("ocrfile $($lines.Count) 行")
-      }
-      'click' {
-        if ($focusMissing) { [void]$log.Add("skip click: focus missing") }
-        else { Click ([int]$a.x) ([int]$a.y) }
-      }
-      'click_text' {
-        if ($focusMissing) { [void]$log.Add("skip click: focus missing") }
-        else {
-          if ($null -eq $lines) {
-            Shot $shot
-            $lines = New-Object System.Collections.ArrayList
-            foreach ($e in @(OcrWindow $shot ($shot -replace '\.png$', '-x2.png'))) { [void]$lines.Add($e) }
-            foreach ($e in @(Ocr $shot)) { if (InWin $e) { [void]$lines.Add($e) } }
-            $out.ocr = @($lines)
-          }
-          $want = ([string]$a.text) -replace '\s', ''
-          # 两字及以内的按钮词（如「确认」「更新」）必须整行完全相等，防止误点新闻标题「版本更新公告」。
-          $hit = $lines | Where-Object {
-            $t = ($_.text -replace '\s', '')
-            if ($want.Length -le 2) { $t -eq $want } else { $t -like "*$want*" }
-          } | Select-Object -First 1
-          if ($null -eq $hit -and $want.Length -ge 4) {
-            # 四字及以上容忍 1 个字的 OCR 误差（如「开始游戏」被认成「丹始游戏」）
-            $hit = $lines | Where-Object {
-              $t = ($_.text -replace '\s', ''); $ok = $false
-              for ($i = 0; $i -le $t.Length - $want.Length; $i++) {
-                $miss = 0
-                for ($j = 0; $j -lt $want.Length; $j++) { if ($t[$i + $j] -ne $want[$j]) { $miss++ } }
-                if ($miss -le 1) { $ok = $true; break }
-              }
-              $ok
-            } | Select-Object -First 1
-          }
-          if ($null -eq $hit) { [void]$log.Add("click_text: 屏幕上没有「$want」") }
-          else {
-            # 记录命中的完整 OCR 行，供上线核对确认两字短词不会误点长标题。
-            [void]$log.Add("click_text: 点了「$($hit.text)」")
-            Click ([int]($hit.x + $hit.w / 2)) ([int]($hit.y + $hit.h / 2))
-          }
-        }
-      }
-      default {
-        [void]$log.Add("不认识的动作 $($a.act)")
-        throw "不认识的动作 $($a.act)"
-      }
-    }
-  }
-  $out.ok = $true
-} catch {
-  [void]$log.Add("ERR " + $_.Exception.Message)
-}
-Save
-'''
+    def _shot() -> None:
+        _wake()
+        if grab_fn is not None:
+            grab_fn(shot)
+            return
+        from PIL import ImageGrab  # noqa: PLC0415
+        ImageGrab.grab().save(shot, "PNG")
+
+    def _click(x: int, y: int) -> None:
+        if click_fn is not None:
+            click_fn(x, y)
+        else:
+            u32 = _win32_user32()
+            u32.SetCursorPos(x, y)
+            time.sleep(0.25)
+            u32.mouse_event(0x0002, 0, 0, 0, 0)
+            time.sleep(0.06)
+            u32.mouse_event(0x0004, 0, 0, 0, 0)
+            time.sleep(1.2)
+        out["clicked"].append([x, y])
+        logs.append(f"click {x},{y}")
+
+    def _do_ocr(win_rect) -> list[dict]:
+        _shot()
+        ocr = ocr_fn or _winrt_ocr_lines
+        extra = _ocr_window_2x(shot, win_rect, ocr_fn=ocr)
+        full = [e for e in ocr(shot) if _in_win(e, win_rect)]
+        merged = extra + full
+        out["ocr"] = merged
+        logs.append(f"ocr {len(merged)} 行（窗口增强 {len(extra)} 行）")
+        return merged
+
+    try:
+        win_rect: tuple[int, int, int, int] | None = None
+        focus_missing = False
+        if focus:
+            found, win_rect, desc = (focus_fn or _focus_window)(focus)
+            logs.append(desc)
+            if not found:
+                focus_missing = True
+                out["focus_missing"] = True
+        lines: list[dict] | None = None
+        for a in actions:
+            act = str(a.get("act") or "")
+            if act == "wait":
+                ms = int(a.get("ms") or 0)
+                time.sleep(ms / 1000.0)
+                logs.append(f"wait {ms}")
+            elif act == "shot":
+                _shot()
+                logs.append(f"shot {shot}")
+            elif act == "wake":
+                _wake()
+                logs.append("wake")
+            elif act == "ocr":
+                if focus_missing:
+                    logs.append("skip ocr: focus missing")
+                else:
+                    lines = _do_ocr(win_rect)
+            elif act == "ocrfile":
+                lines = list((ocr_fn or _winrt_ocr_lines)(Path(str(a.get("path") or ""))))
+                out["ocr"] = lines
+                logs.append(f"ocrfile {len(lines)} 行")
+            elif act == "click":
+                if focus_missing:
+                    logs.append("skip click: focus missing")
+                else:
+                    _click(int(a.get("x") or 0), int(a.get("y") or 0))
+            elif act == "click_text":
+                if focus_missing:
+                    logs.append("skip click: focus missing")
+                else:
+                    if lines is None:
+                        lines = _do_ocr(win_rect)
+                    want = str(a.get("text") or "")
+                    scr = Screen([Line(str(o.get("text") or ""), int(o.get("x") or 0), int(o.get("y") or 0),
+                                       int(o.get("w") or 0), int(o.get("h") or 0)) for o in lines])
+                    hit = scr.find(want)
+                    if hit is None:
+                        logs.append(f"click_text: 屏幕上没有「{want.replace(' ', '')}」")
+                    else:
+                        logs.append(f"click_text: 点了「{hit.text}」")
+                        _click(*hit.center)
+            else:
+                logs.append(f"不认识的动作 {act}")
+                raise ValueError(f"不认识的动作 {act}")
+        out["ok"] = True
+    except Exception as exc:  # noqa: BLE001
+        logs.append(f"ERR {exc}")
+    return out
 
 
 def _fuzzy_in(want: str, hay: str, max_miss: int = 1) -> bool:
@@ -816,19 +644,14 @@ def _focus_missing(data: dict) -> bool:
 
 
 class Desktop:
-    """Dispatch actions into the desktop session. Every method returns an empty
-    result on failure and never raises."""
+    """Session 1 进程内桌面操作（置前台/亮屏/截屏/OCR/点击），失败返回空结果不抛错。"""
 
-    def __init__(self, state_dir: Path, spawn=None, timeout: float = 90, spawn_hidden=None):
+    def __init__(self, state_dir: Path, spawn=None, timeout: float = 90, runner=None):
         self.dir = Path(state_dir) / "desktop"
-        self.agent = self.dir / "agent.ps1"
-        self.ocr_helper = self.dir / "ocr_helper.py"
         self.timeout = timeout
-        # `spawn` 用于需要置前台的交互任务（Session 1 保留 SetForegroundWindow 权限）；
-        # `spawn_hidden` 用于截屏/纯读屏等无窗口后台任务，绝不抢前台焦点。
-        self._spawn = spawn or self._spawn_default
-        self._spawn_hidden = spawn_hidden or spawn or self._spawn_hidden_default
-        # 记录每次桌面助手调用的问答明细。
+        self._spawn = spawn
+        self._runner = runner
+        # 记录每次桌面操作的问答明细。
         self.trace: list[dict] = []
 
     TRACE_KEEP = 300
@@ -847,31 +670,6 @@ class Desktop:
                   log=[str(x) for x in (data.get("log") or [])][:30],
                   clicked=list(data.get("clicked") or []), shot=str(data.get("shot") or ""),
                   lines=[str(o.get("text") or "") for o in (data.get("ocr") or []) if isinstance(o, dict)][:40])
-
-    # -- 派发与落盘 --
-    def _ensure_agent(self) -> None:
-        """把内嵌的 agent.ps1（pwsh 7）与 ocr_helper.py（Python WinRT）按 SHA-256 原子同步落盘。"""
-        self.dir.mkdir(parents=True, exist_ok=True)
-        want = hashlib.sha256(AGENT_PS.encode("utf-8")).hexdigest()
-        stamp = self.dir / "agent.sha256"
-        if not (self.agent.exists() and stamp.exists() and stamp.read_text().strip() == want):
-            atomic_write_bytes(self.agent, b"\xef\xbb\xbf" + AGENT_PS.encode("utf-8"))
-            atomic_write_text(stamp, want)
-        want_ocr = hashlib.sha256(OCR_HELPER_PY.encode("utf-8")).hexdigest()
-        stamp_ocr = self.dir / "ocr_helper.sha256"
-        if not (self.ocr_helper.exists() and stamp_ocr.exists() and stamp_ocr.read_text().strip() == want_ocr):
-            atomic_write_text(self.ocr_helper, OCR_HELPER_PY)
-            atomic_write_text(stamp_ocr, want_ocr)
-
-    @staticmethod
-    def _spawn_default(exe: Path, cwd: Path, args: tuple[str, ...]) -> bool:
-        from ark_relay.features.preupdate import _spawn_via_task  # noqa: PLC0415 - avoids a circular import
-        return _spawn_via_task(exe, cwd, args)
-
-    @staticmethod
-    def _spawn_hidden_default(exe: Path, cwd: Path, args: tuple[str, ...]) -> bool:
-        from ark_relay.features.preupdate import _spawn_hidden_via_task  # noqa: PLC0415 - avoids a circular import
-        return _spawn_hidden_via_task(exe, cwd, args)
 
     def run(self, actions: list[dict], focus: str | None = None,
             timeout: float | None = None, *, warn_error: bool = True) -> dict:
@@ -903,84 +701,42 @@ class Desktop:
                 if old:
                     _drop(f)
 
-    def _run(self, actions: list[dict], focus: str | None, timeout: float | None, *,
-             warn_error: bool = True) -> dict:
-        self._ensure_agent()
-        self._prune_work()
+    def _run_via_spawn(self, actions: list[dict], focus: str | None, shot: Path, *,
+                       warn_error: bool = True) -> dict:
+        """测试注入 spawn(exe, cwd, args) 兼容通道（供离线测试替身读写 req/res JSON）。"""
         rid = uuid.uuid4().hex[:8]
         req = self.dir / f"req-{rid}.json"
         res = self.dir / f"res-{rid}.json"
-        shot = self.dir / f"shot-{rid}.png"
         atomic_write_text(req, json.dumps(
-            {"focus": focus, "actions": actions, "shot": str(shot),
-             "python": _console_python(), "ocr_helper": str(self.ocr_helper)},
-            ensure_ascii=False))
-        # 需要置前台（focus）时保留交互会话路由以确保 SetForegroundWindow 权限；
-        # 纯截屏/读图/唤醒走无窗口路由。外壳统一使用动态解析的最新版 pwsh 7，零 5.1 回退。
-        spawn = self._spawn if focus else self._spawn_hidden
-        ok = spawn(resolve_pwsh(), self.dir,
-                   ("-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File",
-                    str(self.agent), str(req), str(res)))
+            {"focus": focus, "actions": actions, "shot": str(shot)}, ensure_ascii=False))
+        ok = self._spawn(resolve_pwsh(), self.dir, ("-File", "agent.ps1", str(req), str(res)))
         if not ok:
             (log.warning if warn_error else log.info)("桌面助手没能在交互会话里起来")
             _drop(req)
             return {"ok": False, "log": ["没能起来"], "ocr": [], "shot": str(shot)}
-        def _try_read_res() -> "dict | None":
-            if not res.exists():
-                return None
-            try:
-                data = json.loads(res.read_text(encoding="utf-8-sig"))
-                if not isinstance(data, dict):
-                    return None
-                data["shot"] = str(shot)
-                return data
-            except (OSError, ValueError):
-                return None
+        try:
+            data = json.loads(res.read_text(encoding="utf-8-sig")) if res.exists() else None
+        except (OSError, ValueError):
+            data = None
+        _drop(req, res)
+        if not isinstance(data, dict):
+            (log.warning if warn_error else log.info)("桌面助手 %s 超时没有结果", rid)
+            return {"ok": False, "log": ["超时"], "ocr": [], "shot": str(shot)}
+        data["shot"] = str(shot)
+        return data
 
-        # 先检查同步返回的结果（如测试替身或极快完成），无需额外建目录监听
-        if (data := _try_read_res()) is not None:
-            _drop(req, res)
+    def _run(self, actions: list[dict], focus: str | None, timeout: float | None, *,
+             warn_error: bool = True) -> dict:
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self._prune_work()
+        shot = self.dir / f"shot-{uuid.uuid4().hex[:8]}.png"
+        if self._runner is not None:
+            data = self._runner(actions, focus, shot)
+            data.setdefault("shot", str(shot))
             return data
-
-        from ark_relay.core import watch as _dir_watch  # noqa: PLC0415
-
-        wake = threading.Event()
-        stop_watch = threading.Event()
-        watching = False
-        try:
-            watching = _dir_watch.start(self.dir, wake, stop_event=stop_watch)
-        except Exception:  # noqa: BLE001 - 监听建不起时仍靠有限超时退避兜底
-            watching = False
-        deadline = time.monotonic() + (timeout or self.timeout)
-        try:
-            while (data := _try_read_res()) is None and (left := deadline - time.monotonic()) > 0:
-                wake.clear()
-                # 再查一次防止结果在 wake.clear() 前瞬间落盘
-                if (data := _try_read_res()) is not None:
-                    break
-                # 有原生目录监听时事件驱动唤醒（上限 5s 兜底）；无监听时退避等待
-                wake.wait(timeout=min(left, 5.0 if watching else 0.5))
-            if data is not None:
-                # The answer is in `data` now; the request and the result file are
-                # not read again. The screenshot stays (WORK_KEEP_SECONDS).
-                _drop(req, res)
-                return data
-        finally:
-            if watching:
-                stop_watch.set()
-                _dir_watch.stop(stop_watch, timeout=1.0)
-        (log.warning if warn_error else log.info)("桌面助手 %s 超时没有结果", rid)
-        # 超时后主动清理遗留请求文件并回收对应孤儿 pwsh 进程
-        _drop(req, self.dir / f"res-{rid}.json.tmp")
-        if _config.IS_WINDOWS:
-            try:
-                st, orphan = winproc.find_by_name(("pwsh.exe",), cmdline_sub=req.name)
-                if st is winproc.ProcState.ALIVE:
-                    for proc in orphan:
-                        winproc.terminate_pid(proc.pid, expected_name="pwsh.exe", tree=True, timeout=3.0)
-            except Exception:  # noqa: BLE001
-                log.debug("桌面助手 %s 超时回收孤儿进程失败", rid, exc_info=True)
-        return {"ok": False, "log": ["超时"], "ocr": [], "shot": str(shot)}
+        if self._spawn is not None:
+            return self._run_via_spawn(actions, focus, shot, warn_error=warn_error)
+        return _run_local(actions, focus, shot)
 
     # -- common combinations --
     def read(self, focus: str | None = None, settle_ms: int = 0, *,

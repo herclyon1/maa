@@ -667,7 +667,7 @@ def _part_hidden_launch_quoting():  # noqa: C901
         return got
 
     def captured_command(exe, cwd, args):
-        """The -Command string _spawn_hidden_via_task passes to pwsh, with pythonw.exe present."""
+        """The -Command string _spawn_via_task passes to pwsh."""
         seen = []
 
         def fake_run(argv, **kw):
@@ -675,25 +675,20 @@ def _part_hidden_launch_quoting():  # noqa: C901
             return subprocess.CompletedProcess(argv, 0, b"", b"")
         # run_parts puts subprocess.run back after the part; nothing else in it runs a process
         C.subprocess.run = fake_run
-        C._pythonw = lambda: PureWindowsPath(r"C:\Program Files\ArkRelay\runtime\python\pythonw.exe")
         C._pwsh = lambda: str(C._PWSH7)
-        check("the launch reports success", C._spawn_hidden_via_task(exe, cwd, args), True)
+        check("the launch reports success", C._spawn_via_task(exe, cwd, args), True)
         return seen[0][seen[0].index("-Command") + 1]
 
-    print("[the OK-WW failure screenshot: pwsh.exe under C:\\Program Files, windowless]")
+    print("[program under C:\\Program Files with spaced argument]")
     work = tmpdir() / "desktop"             # no space: the program path alone breaks the old string
     ps1 = r"C:\ProgramData\ark-relay\state\okww-shot.ps1"
     script_args = ("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1)
     cmd = captured_command(PureWindowsPath(str(C._PWSH7)), work, script_args)
     got = action_params(cmd)
-    _, want_args, _ = C.hidden_plan(PureWindowsPath(str(C._PWSH7)), work, script_args,
-                                    PureWindowsPath(r"C:\Program Files\ArkRelay\runtime\python\pythonw.exe"))
     check("no loose word left beside -Execute / -Argument / -WorkingDirectory", got["loose"], [])
-    check("-Execute is pythonw.exe, whole", got.get("-Execute"),
-          r"C:\Program Files\ArkRelay\runtime\python\pythonw.exe")
-    check("-Argument is the whole list2cmdline string", got.get("-Argument"), subprocess.list2cmdline(list(want_args)))
-    check("the task's program gets back every argument, pwsh.exe's path in one piece",
-          win_argv(got.get("-Argument", "")), list(want_args))
+    check("-Execute is pwsh.exe, whole", got.get("-Execute"), str(C._PWSH7))
+    check("-Argument is the whole list2cmdline string", got.get("-Argument"), subprocess.list2cmdline(list(script_args)))
+    check("the task's program gets back every argument", win_argv(got.get("-Argument", "")), list(script_args))
     check("-WorkingDirectory is the folder", got.get("-WorkingDirectory"), str(work))
 
     print("\n[a program path with no space: the route that worked before still does]")
@@ -701,17 +696,16 @@ def _part_hidden_launch_quoting():  # noqa: C901
                            tmpdir() / "desktop", ("-File", "agent.ps1"))
     got = action_params(cmd)
     check("no loose word", got["loose"], [])
-    check("arguments round-trip", win_argv(got.get("-Argument", ""))[-3:],
-          [r"C:\Tools\pwsh\pwsh.exe", "-File", "agent.ps1"])
+    check("arguments round-trip", win_argv(got.get("-Argument", "")), ["-File", "agent.ps1"])
 
     print("\n[a folder with a space and a quote in its name: the quote is written twice inside '...']")
     odd = tmpdir() / "it's here"
-    cmd = captured_command(PureWindowsPath(str(C._PWSH7)), odd, ("-File", "a.ps1"))
+    cmd = captured_command(PureWindowsPath(str(C._PWSH7)), odd, ("-File", str(odd / "a.ps1")))
     got = action_params(cmd)
     check("no loose word", got["loose"], [])
     check("-WorkingDirectory keeps the quote and the space", got.get("-WorkingDirectory"), str(odd))
-    check("the launcher path in the folder comes back whole", (win_argv(got.get("-Argument", "")) + ["", ""])[1],
-          str(odd / C.HIDDEN_LAUNCHER_NAME))
+    check("the path in the folder comes back whole", (win_argv(got.get("-Argument", "")) + ["", ""])[1],
+          str(odd / "a.ps1"))
 
     print("\n[the tokenizer itself reads the 10-11 command the way PowerShell does]")
     old = ('$a=New-ScheduledTaskAction -Execute "C:\\py\\pythonw.exe" -Argument "-I C:\\w\\l.py '
