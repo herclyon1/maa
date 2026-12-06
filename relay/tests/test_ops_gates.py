@@ -484,19 +484,22 @@ def _part_release_notes():
 
 
     def render(notes_dir: Path, files: list[str]) -> str:
-        """service.py 里组装播报正文的那几行，原样复刻。"""
-        lines = ["刚刚生效", "版本 v1 → v2"]
-        notes = ""
-        nf = notes_dir / "RELEASE-NOTES.md"
-        if nf.exists():
-            notes = nf.read_text(encoding="utf-8").strip()
-        if notes:
-            lines += ["", notes]
-        else:
-            lines.append("改动文件：" + "、".join(files) if files
-                         else "（改动清单由上一版代码写入，本次没有）")
-        lines += ["", "更新在开机后、队列开跑前落地，本轮直接使用新代码。"]
-        return "\n".join(lines)
+        """boot_stages._stage_announce_update 真跑一遍（代码目录换成 notes_dir），返回推出去的播报正文。"""
+        import logging
+
+        sys.path.insert(0, str(HERE))                    # boot_stages.py 在 relay/ 顶层
+        import boot_stages
+        from _fakes import Notes2
+        from ark_relay.features import report, selfupdate
+        selfupdate.take_failure = lambda root: None
+        selfupdate.pending_announcement = lambda root: {"files": files, "version": "2", "previous": "1", "at": ""}
+        selfupdate._remember_announced = lambda root, version: None
+        report.remember_change = lambda *a, **k: None
+        boot_stages.HERE = notes_dir
+        (notes_dir / "state").mkdir(exist_ok=True)
+        pushes = Notes2()
+        boot_stages._stage_announce_update(pushes, logging.getLogger("ark.test_ops_gates"), notes_dir / "state")
+        return pushes.sent[-1][1] if pushes.sent else ""
 
 
     def test_switch(tmp: Path) -> None:
@@ -1389,6 +1392,15 @@ def _part_healthcheck_fails_loud():
     bad, _ = run_sec5(errs, 60, hour=23, minute=0)
     hit = dict(bad).get("今天 relay.log 没有 ERROR / CRITICAL / Traceback 行", "")
     check("CRITICAL and a bare Traceback both counted", ("CRITICAL" in hit, "Traceback" in hit), (True, True))
+
+    print("[已武装明早的闹钟：认中继真写的「下一个闹钟 HH:MM 原因」（automas_keeper + engine.next_deadline）]")
+    rest = f"{today:%Y-%m-%d} 01:00:01 INFO AUTO-MAS 无需更新\n"
+    for line, want in (("下一个闹钟 09:25 核对队列「早班」09:00 是否漏跑", []),
+                       ("下一个闹钟 21:30 日报截止", []),
+                       ("下一个闹钟 10:05 硬锁到点关机", ["已武装明早的闹钟"]),
+                       ("核对队列「早班」09:00 是否漏跑", ["已武装明早的闹钟"])):
+        bad, _ = run_sec5(f"{today:%Y-%m-%d} 01:00:00 INFO {line}\n" + rest, 60, hour=23, minute=0)
+        check(f"「{line}」→ {'没武装' if want else '已武装'}", [k for k, _ in bad], want)
 
 
 def _part_relay_python_lock():

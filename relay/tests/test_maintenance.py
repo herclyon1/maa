@@ -436,8 +436,9 @@ def _part_maintenance_cache():  # noqa: C901
         check("第一次：终末地今天维护，方舟取不到", (list(M.today(NOW, failed=failed)), failed), (["终末地"], ["明日方舟"]))
         check("……方舟那次是一条 WARNING，说清是哪家官网",
               [("明日方舟" in m and "ak.hypergryph.com" in m) for m in warnings()], [True])
-        check("... not marked recovered, so it reached the group",
-              ([False for _ in warnings()][-1:], len(pushed())), ([False], 1))
+        got = pushed()
+        check("... and that WARNING reached the group: one push, saying it broke in 「停服维护公告」",
+              (len(got), ["「停服维护公告」" in b for b in got]), (1, [True]))
         logs.recs.clear()
         for _ in range(5):        # five more state pushes in the next minutes
             failed = []

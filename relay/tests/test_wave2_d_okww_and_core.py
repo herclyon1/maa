@@ -47,22 +47,35 @@ def _part_okww_overlay_and_parts():
     check("retry_pending 遇临时 OverlayTrouble 保留 _pending['dir'] 供下次重试",
           ov._pending.get("dir"), fake_root)
 
-    print("\n[3. 执行组装后补丁单元行为：common 签名错 fail-closed、echo_nest 坏 JSON 拒刷、TaskDisabledException 透传]")
-    # 构造极简 stub 环境加载组装源码并直接验证补丁函数语义
+    print("\n[3. 执行组装后补丁：上游签名解析不了 fail-closed、残象聚落坏配置拒刷不退回全图乱刷]")
     ns: dict = {"__name__": "ark_overrides_test", "__file__": "ark_overrides.py"}
     exec(compile(src, "ark_overrides.py", "exec"), ns)
 
-    # 3a. common._check_signature fail-closed（对象缺签名时返回 False 而非 True）
-    if "_check_signature" in ns:
-        check("common 不可校验签名对象 fail-closed 返回 False",
-              ns["_check_signature"](12345, ("self",)), False)
+    # 3a. common._sig_mismatch：上游对象签名解析不了时给出拦截原因（非空即不装），不当作兼容放行
+    check("common 上游签名解析不了时 fail-closed 拦下（_sig_mismatch 返回原因）",
+          ns["_sig_mismatch"](12345, lambda self: None), "上游参数签名无法解析")
 
-    # 3b. echo_nest 读配置失败返回明确失败信号（绝不退回空集导致全图乱刷）
-    bad_cfg = tmpdir() / "bad.json"
-    bad_cfg.write_text("{broken json", encoding="utf-8")
-    if "_load_wanted_nests" in ns:
-        got_nests = ns["_load_wanted_nests"](str(bad_cfg))
-        check("echo_nest 坏配置不返回可放行列表（None 拒刷）", got_nests is None, True)
+    # 3b. echo_nest：运行中设置没写点位、母本 NightmareNestTask.json 坏掉 → 本轮拒刷，上游 run 一次都不调
+    from test_okww import _nest_class, _upstream
+    cls = _nest_class(_upstream("v3.7.14-beta.2", "NightmareNestTask"))
+    upstream_calls: list = []
+    cls.run = lambda self: upstream_calls.append("upstream run")
+    ns["_install_nest"]()
+    master = tmpdir()
+    (master / "NightmareNestTask.json").write_text("{broken json", encoding="utf-8")
+    ptr = tmpdir() / "ark-okww-master.txt"
+    ptr.write_text(str(master), encoding="utf-8")
+    ns["MASTER_POINTER"] = str(ptr)
+    t = object.__new__(cls)
+    t.config, t._unreachable_nests, t.infos, t.errors = {}, set(), [], []
+    t.log_info = lambda msg, notify=False: t.infos.append(msg)
+    t.log_error = lambda msg, notify=False: t.errors.append((msg, notify))
+    with contextlib.chdir(tmpdir()):                       # 没有 configs/NightmareNestTask.json 兜底
+        got = cls.run(t)
+    check("echo_nest 母本坏配置：本轮拒刷，上游 run 没被调用",
+          (got, upstream_calls, "解析" in t._ark_only_read_err), (None, [], True))
+    check("echo_nest 坏配置拒刷时进群报错（notify=True）",
+          [n for m, n in t.errors if "拒绝刷残象聚落" in m], [True])
 
 
 def _part_core_modules():
