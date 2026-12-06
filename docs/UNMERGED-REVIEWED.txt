@@ -98,3 +98,7 @@ e7b00b94 declined #217 read-only observation hook (branch obs-217-readonly), und
 # 12-06 02:42, verified against main (9845f747, Claude A blind audit PASS):
 3887b4d4 b superseded by 9845f747 (all 6 Slice-1 fixes verified present in full Wave-1/2 build on main)
 c0fd47e1 declined docs/cn-comments worktree archive (AST-identical comments-only + fsdocs.config.json, no runtime fix)
+# 12-06 16:28, cherry-picked from cmd-claude-a onto main (manifest regenerated separately; collect_watch.Watcher ported into folded maaend_watchdog.py):
+45f8e54a a same fix in main as f278cbf9 (handle.py & texts.py; manifest regenerated on main)
+96a00e6e a same fix in main as f58f8f94 (collect_retry/collector_maa/collector_maaend; collect_watch.Watcher ported into folded maaend_watchdog.py)
+ab788436 a same fix in main as 84284cb2 (phone_parts 9->4 fold + callers; manifest regenerated on main)
