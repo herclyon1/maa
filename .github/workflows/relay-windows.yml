@@ -127,9 +127,7 @@ jobs:
         #                              (two files of their own until 11-08: ..._smoke_gate, ..._pkg_bash32);
         #   test_techlog_tool        - scripts/mac/techlog.py (shlex-splits its winrun
         #                              command) and scripts/mac/winrun.sh;
-        #   test_ff_toplevel         - scripts/mac/lib/ff-toplevel.sh, run as a program (bash);
-        #   test_disk_tidy           - scripts/mac/disk-tidy.py (fcntl, lsof, launchd; run
-        #                              38415311583: ModuleNotFoundError: No module named 'fcntl').
+        #   test_ff_toplevel         - scripts/mac/lib/ff-toplevel.sh, run as a program (bash).
         run: >-
           scripts/ci/relay-tests.sh
           --exclude test_ops_mac.py

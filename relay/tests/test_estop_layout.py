@@ -13,7 +13,7 @@ PRIO_DARWIN_PROCESS = getattr(os, "PRIO_DARWIN_PROCESS", 4)
 
 def _wait_not_background() -> None:
     """Hold each pooled start while macOS runs this process at background priority (Game Mode):
-    starting programs from there has frozen this Mac's kernel (same rule as scripts/mac/disk-tidy.py)."""
+    starting programs from there has frozen this Mac's kernel (disk-guard ProcessType=Standard rule)."""
     while sys.platform == "darwin" and os.getpriority(PRIO_DARWIN_PROCESS, 0):
         time.sleep(30)
 

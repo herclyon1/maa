@@ -43,7 +43,7 @@
 | 收工前体检 / 关机前核对 | `winrun.sh --py scripts/mac/lib/healthcheck.py`；`scripts/mac/lib/poweroff_ok.py` |
 | 取证据包 / 诊断日志 / 技术日志 | `scripts/mac/evidence.sh`；`scripts/mac/diag-pull.py`；`scripts/mac/techlog.py red` |
 | 调 AUTO-MAS 接口 / 契约核对 | `scripts/mac/mas-api.py`；`scripts/mac/lib/automas_contract_watch.py` |
-| 串流到 ins / 发通知 / 磁盘清理 | `scripts/mac/stream-ins.sh`；`scripts/mac/push.py`；`scripts/mac/disk-tidy.py` |
+| 串流到 ins / 发通知 | `scripts/mac/stream-ins.sh`；`scripts/mac/push.py`（磁盘守卫已迁至 `~/Money/tools/disk_guard/`） |
 
 ## 中英文与提交流程
 * 中文：中继源码写齐白话中文注释（模块头职责与关键分支/状态机/异常说明，供直接审批；2026-11-28 12:08 原话）、根 `README.md`、推送通知（`ark_relay/core/texts.py`）、`relay/RELEASE-NOTES.md`；引用户原话保留中文原文。
