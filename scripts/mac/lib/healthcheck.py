@@ -199,8 +199,12 @@ try:
 except (OSError, ValueError) as _exc:
     check("读得出今天的 relay.log", False, f"{type(_exc).__name__}: {_exc}")
     recent = []
-check("已武装明早的闹钟", any("检查点 09:00" in l for l in recent),
-      "（下一个闹钟 09:02 检查点 09:00）")
+# 中继每算出一个新的下一时刻就记「下一个闹钟 HH:MM <原因>」（automas_keeper，原因取自 engine.next_deadline：
+# 核对队列「早班」09:00 是否漏跑 / 有没有缺项、日报截止）。「检查点 09:00」是 10-10 删掉的旧文案，只为认旧日志留着。
+alarms = [l for l in recent
+          if ("下一个闹钟 " in l and ("核对队列「" in l or "日报截止" in l)) or "检查点 09:00" in l]
+check("已武装明早的闹钟", bool(alarms),
+      alarms[-1].rstrip()[-60:] if alarms else "今天的日志里没有「下一个闹钟 … 核对队列 / 日报截止」")
 # AUTO-MAS 更新包下不完是**设计内**的：600 秒放弃、留到下次开机装，
 # 不留半截状态。除它之外的未确认项才算问题。
 unconfirmed = [l for l in recent if "预更新：" in l and "没" in l
