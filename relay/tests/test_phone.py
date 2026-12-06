@@ -1207,9 +1207,12 @@ def _part_resources_and_snapshot():  # noqa: C901
         c_p, w_p = list(scalls), grab.warnings(); scalls.clear(); snapshot.read(); c_fl = list(scalls)
         check("snapshot关机/停服/发布",
               ((c_n, w_n), (c_rs, w_rs, all(k not in o_rs for k in ("_mas", "_queues")), "_okww" in o_rs and "_runtime" in o_rs),
-               (c_os, w_os), (c_st, w_st), (w_m, "_MAS错误" in o_m), w_u, (c_p, w_p, st_p.get("run"), c_fl)),
+               (c_os, w_os), (c_st, w_st), (w_m, "_MAS错误" in o_m), w_u,
+               (c_p, w_p, (st_p.get("run") or {}).get("服务"), (st_p.get("run") or {}).get("在跑的"),
+                ((st_p.get("run") or {}).get("当前") or {}).get("script"), c_fl)),
               ((["_mas", "_queues", "_okww", "_runtime"], []), (["_okww", "_runtime"], [], True, True), (["_okww", "_runtime"], []),
-               (["_mas", "_queues", "_okww", "_runtime"], 1), ([], True), 1, (["_runtime"], [], {"服务": "RUNNING", "在跑的": ["MAA"]}, ["_queues", "_okww", "_runtime"])))
+               (["_mas", "_queues", "_okww", "_runtime"], 1), ([], True), 1,
+               (["_runtime"], [], "RUNNING", ["MAA"], "MAA", ["_queues", "_okww", "_runtime"])))
     finally:
         (snapshot._mas, snapshot._queues, snapshot._okww, snapshot._runtime, errwatch.relay_shutdown_issued, errwatch.os_shutdown) = saved
         snapshot.log.removeHandler(grab)
@@ -1526,8 +1529,99 @@ def _part_concurrency():
            ([], sorted(GAMES), D.isoformat()), (True, True), (False, 1, 1, ["first", "second"]), ((False, "第一路超时（试了 2 次）"), True), 5))
 
 
+def _part_skland_reuse_and_live_progress():
+    """森空岛重启/续签复用持久化 cred 防 401、极速在跑脚本进度计算、COS 心跳携带 run、refresh 清缓存即写心跳。"""
+    from ark_relay.core import skland
+    from ark_relay.core.config import SERVER_TZ
+    from ark_relay.core.ledger import State
+    from ark_relay.core.statestore import StateStore
+    from ark_relay.features import phone, resources, snapshot
+    from datetime import datetime, timedelta
+
+    sd = tmpdir()
+    cfg = types.SimpleNamespace(skland_token="sk-persist-tok", state_dir=sd)
+    calls = {"login": 0, "refresh": 0}
+    _REAL = (skland.get_did, skland.login, skland.refresh, skland.arknights_uid, skland.endfield_role, skland.endfield_card)
+    skland.get_did = lambda: "dId-stable"
+    def fake_login(tok, did=""):
+        calls["login"] += 1
+        return skland.Cred(cred=f"cred-{calls['login']}", token=f"tok-L{calls['login']}", dId=did)
+    def fake_refresh(c):
+        calls["refresh"] += 1
+        return skland.Cred(cred=c.cred, token=f"tok-R{calls['refresh']}", dId=c.dId)
+    skland.login, skland.refresh = fake_login, fake_refresh
+    skland.arknights_uid = lambda c: "19237299"
+    skland.endfield_role = lambda c: ("12345", "1")
+    skland.endfield_card = lambda c, r, s: {"detail": {"dungeon": {"curStamina": 120, "maxStamina": 360}}}
+    try:
+        resources._session["sk"] = None
+        first = resources.skland_session(cfg)
+        # 模拟中继进程重启：内存清空，但 state.db 已持久化 skland_session
+        resources._session["sk"] = None
+        second = resources.skland_session(cfg)
+        saved_row = StateStore(sd).get("queues", "skland_session")
+        # 模拟旧 cred 续签报 401 -> 自动回退重新 login
+        resources._session["sk"] = None
+        def fail_once_refresh(c):
+            calls["refresh"] += 1
+            if c.cred == "cred-1":
+                raise skland.SklandError("HTTP 401")
+            return skland.Cred(cred=c.cred, token="tok-new", dId=c.dId)
+        skland.refresh = fail_once_refresh
+        third = resources.skland_session(cfg)
+    finally:
+        (skland.get_did, skland.login, skland.refresh, skland.arknights_uid,
+         skland.endfield_role, skland.endfield_card) = _REAL
+        resources._session["sk"] = None
+
+    # 极速在跑脚本进度 & COS 心跳携带 run
+    sd2 = tmpdir()
+    t0 = datetime(2026, 12, 6, 9, 0, 0, tzinfo=SERVER_TZ)
+    for idx, dur in enumerate((300, 360, 420), start=1):
+        s_dt = t0 - timedelta(days=idx)
+        row = {"run_id": f"r{idx}", "script": "MAA", "ok": True,
+               "started": s_dt.isoformat(), "finished": (s_dt + timedelta(seconds=dur)).isoformat()}
+        (sd2 / f"ledger-{s_dt:%Y-%m-%d}.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+    snapshot._ACTIVE_RUN.update(script="", started=0)
+    snapshot._EST_CACHE.clear()
+    snap_maa = {"tasks": [{"task": {"scripts": {"order": [{"uid": "u1"}], "data": {"u1": {"info": {"name": "MAA", "status": "运行"}}}}}}]}
+    p0 = snapshot.live_run_progress(None, sd2, runtime_procs=["MAA", "dnplayer"], automas_snap=snap_maa, now=t0)
+    p1 = snapshot.live_run_progress(None, sd2, runtime_procs=["MAA", "dnplayer"], automas_snap=snap_maa, now=t0 + timedelta(seconds=180))
+    p_idle = snapshot.live_run_progress(None, sd2, runtime_procs=[], automas_snap={"tasks": []}, now=t0 + timedelta(seconds=400))
+
+    cos_bodies = []
+    hb = phone.Heartbeat(TOPIC, sd2, post=lambda p, t: None, cos=types.SimpleNamespace(), live_fn=lambda: p1)
+    sv_put = phone._wire.cos_put
+    phone._wire.cos_put = lambda cos, key, data, timeout, retry=False: (cos_bodies.append(json.loads(data.decode("utf-8"))), "")[1]
+    try:
+        hb.cos_beat()
+        hb.cos_beat(bye=True)
+        snapshot._okww_alive["at"] = 999.0
+        beat_calls = []
+        fake_hb = types.SimpleNamespace(cos_beat=lambda: beat_calls.append(1), watch=lambda: None)
+        fake_push = types.SimpleNamespace(answered=lambda t: True)
+        cmd_fn = phone._make_phone_cmd(types.SimpleNamespace(scripts_running=lambda: False), _Notifier(),
+                                       logging.getLogger("ark.test_live"), fake_hb, fake_push, sd2)
+        cmd_fn({"action": "refresh", "_meta": {"ntfy_time": int(time.time())}})
+        cleared_okww = snapshot._okww_alive["at"] is None
+    finally:
+        phone._wire.cos_put = sv_put
+        snapshot._ACTIVE_RUN.update(script="", started=0)
+
+    check("森空岛持久复用防401与极速进度心跳",
+          ((first["cred"], second["cred"], second["token"], calls["login"], third["cred"],
+            bool(saved_row and saved_row.get("tok_sha")), "tok_sha" in first),
+           (p0["script"], p0["name"], p0["est_sec"], p0["pct"], p1["pct"], p1["left_sec"], p1["eta"] - p1["started"], p_idle),
+           (cos_bodies[0].get("run", {}).get("script"), cos_bodies[0].get("run", {}).get("pct"),
+            "run" in cos_bodies[1], cos_bodies[1].get("bye"), len(beat_calls), cleared_okww)),
+          (("cred-1", "cred-1", "tok-R2", 2, "cred-2", True, False),
+           ("MAA", "明日方舟", 360, 0, 50, 180, 360, None),
+           ("MAA", 50, False, True, 1, True)))
+
+
 if __name__ == "__main__":
     sys.exit(run_parts([
         _part_pack_and_payload, _part_mailbox_cos_and_quota, _part_phone_quiet,
         _part_phone_channel_and_queue, _part_heartbeat_suite, _part_commands_gates,
-        _part_resources_and_snapshot, _part_inbox_and_cli, _part_concurrency]))
+        _part_resources_and_snapshot, _part_inbox_and_cli, _part_concurrency,
+        _part_skland_reuse_and_live_progress]))

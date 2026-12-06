@@ -139,6 +139,23 @@ def _current_shift(shift: list[dict]) -> list[dict]:
     return out
 
 
+def _manual_shutdown_shift(eng, now: datetime, booted: "datetime | None") -> "dict | None":
+    """若手机下过「补跑一趟，跑完自动关机」且仍在当次开机有效期内，返回等效班次描述供关机闸门核验。"""
+    if booted is None:
+        return None
+    try:
+        ms = modes.manual_shutdown_active(eng.state.dir, now, booted=booted)
+    except Exception:  # noqa: BLE001 - 状态库读不出保守当无约定，绝不误关机
+        return None
+    if not ms:
+        return None
+    try:
+        due = modes._parse_bj(ms["at"])
+    except ValueError:
+        return None
+    return {"name": str(ms["queue"]), "due": due, "kinds": list(ms.get("kinds") or []), "_manual_shutdown": True}
+
+
 def _not_shift(eng, now: datetime, entries: list[dict], booted, shift: list[dict]) -> "tuple[str, str] | None":
     """Why this decision is not the one right after a morning / evening shift finished:
     (code, why), or None when it is (or the shift is still running). Code 「shift-held」:
@@ -149,11 +166,27 @@ def _not_shift(eng, now: datetime, entries: list[dict], booted, shift: list[dict
     only a shift from the AUTO-MAS schedule, run on this boot, whose records this
     relay saw land, may end in a power-off. Everything else - a boot by hand, a run started
     by hand, a relay restarted without seeing the shift land - leaves the machine on.
+    例外：手机明确发过「补跑一趟，跑完自动关机」（modes.manual_shutdown_after）时，
+    按约定等该队列全部脚本干净落账后走完其余全部安全闸门再软关机。
     中继自己派的补跑（makeup）和游戏客户端更新后的追跑（updating）属于这一班的收尾：进行/等待期间
     只暂缓关机，结束后照常 D-1010 关机（不记成「这一班关机机会已过」，2026-12-05 修）。
     """
     if booted is None:
         return "not-shift", BOOT_UNKNOWN
+    if ms := _manual_shutdown_shift(eng, now, booted):
+        since = ms["due"] - timedelta(minutes=2)
+        if ms["kinds"]:
+            ran = {e["script"] for e in entries if _entry_time(e) >= since}
+            missing = [k for k in ms["kinds"] if k not in ran]
+        else:
+            missing = [] if any(_entry_time(e) >= since for e in entries) else [ms["name"]]
+        if missing:
+            return "shift-running", f"等手动补跑「{ms['name']}」跑完再关机（还差 {'、'.join(missing)}）"
+        if held := _forfeited(eng, [ms]):
+            return "shift-held", held
+        if not _seen_landing(eng, booted, [ms]):
+            return "not-shift", LANDING_UNSEEN
+        return None
     shift = _current_shift(shift)
     if not shift:
         ahead = plan.recent_due_queues(eng.cfg.automas_dir, now + timedelta(minutes=SHIFT_AHEAD_MIN),
@@ -298,6 +331,13 @@ def _poweroff_why(eng, now: datetime) -> dict:
     """Why the relay powers off now, for state.json and the last heartbeat: which shift,
     when it finished. {"why", "shift", "due", "finished"}."""
     booted = eng._boot_time(now)
+    if ms := _manual_shutdown_shift(eng, now, booted):
+        due = ms["due"].astimezone(SERVER_TZ)
+        done = _shift_finished(eng, now, ms)
+        return {"why": f"手动补跑「{ms['name']}」"
+                       + (f"（{done:%H:%M} 跑完）" if done else "跑完，") + f"中继 {now:%H:%M} 按约定发出关机",
+                "shift": ms["name"], "due": due.isoformat(),
+                "finished": done.isoformat() if done else None}
     sq = _shift_queues(eng, now, booted) if booted is not None else []
     q = max(sq, key=lambda x: x["due"]) if sq else None
     if q is None:
@@ -926,8 +966,9 @@ class ShutdownFSM(StateMachine):
             return Verdict(False, "makeup", why)
         if why := essence.holding(eng, now):
             return Verdict(False, "essence-filler", why)
-        # 11. 本班有未修好失败项
-        if unfixed := _shift_unfixed(shift, entries, _off_shift(eng, entries)):
+        # 11. 本班有未修好失败项（手动补跑完关机时一并校验该补跑队列的结果）
+        ms_shift = _manual_shutdown_shift(eng, now, booted)
+        if unfixed := _shift_unfixed([ms_shift] if ms_shift is not None else shift, entries, _off_shift(eng, entries)):
             return Verdict(False, "shift-failed", "这一班有游戏任务没跑完、还没修好：" + "；".join(unfixed))
         # 12. 日报到点未发
         day = now.strftime("%Y-%m-%d")
@@ -1382,8 +1423,11 @@ class ShutdownExecutionFSM(StateMachine):
         # 本班失去关机机会：写 marks.shutdown_forfeit 并清进程内 issued 状态
         try:
             booted = self.eng._boot_time(self.now)
-            shifts = _shift_queues(self.eng, self.now, booted) if booted is not None else []
+            ms = _manual_shutdown_shift(self.eng, self.now, booted)
+            shifts = [ms] if ms is not None else (_shift_queues(self.eng, self.now, booted) if booted is not None else [])
             q = max(shifts, key=lambda x: x["due"]) if shifts else None
+            if ms is not None:
+                modes.clear_manual_shutdown(self.eng.state.dir)
             if q is not None:
                 tag = f"{q.get('name')}|{q['due'].astimezone(SERVER_TZ).isoformat()}"
                 got = self.eng.state.store.get("marks", "shutdown_forfeit")
@@ -1465,6 +1509,7 @@ class ShutdownExecutionFSM(StateMachine):
             self._blocked = True
             return
         if took_skip:
+            modes.clear_manual_shutdown(sd)
             key, _ = self._persist_skip("human")
             log.info("⏸ 「下次跑完不关机」用掉了：这一次关机跳过（%s），"
                      "机器开着，等下一趟早班/晚班跑完照常关机", key)
@@ -1497,6 +1542,11 @@ class ShutdownExecutionFSM(StateMachine):
             self.eng, self.now, self.live_clock, self._gen0, self._why,
             is_go_cut=self._go_cut,
         )
+        if self.powered_off:
+            try:
+                modes.clear_manual_shutdown(self.eng.state.dir)
+            except Exception:  # noqa: BLE001
+                log.debug("发出关机后清理补跑关机标记失败", exc_info=True)
 
     @classmethod
     def run_tick(cls, eng, now: datetime | None = None) -> ShutdownExecutionFSM:

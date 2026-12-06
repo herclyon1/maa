@@ -160,6 +160,57 @@ def take_skip(state_dir: Path) -> bool:
     return True
 
 
+MANUAL_SHUTDOWN_MAX_H = 6
+
+
+def arm_manual_shutdown(state_dir: Path, queue: str, kinds: "list[str] | None" = None,
+                        now: "datetime | None" = None, boot: "datetime | None" = None) -> dict:
+    """记录手机发来的「补跑一趟，跑完自动关机」约定（有效 6 小时、仅限当次开机）。"""
+    cur = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
+    rec = {
+        "queue": names.canonical(queue),
+        "kinds": [str(k) for k in (kinds or []) if k],
+        "at": cur.isoformat(timespec="seconds"),
+        "boot": boot.astimezone(SERVER_TZ).isoformat(timespec="seconds") if boot is not None else "",
+    }
+    _store(state_dir).set("modes", "manual_shutdown_after", rec)
+    return dict(rec)
+
+
+def manual_shutdown_active(state_dir: Path, now: "datetime | None" = None,
+                           booted: "datetime | None" = None) -> "dict | None":
+    """读取当前有效的「补跑完自动关机」约定；过期或跨次开机则返 None。"""
+    raw = _store(state_dir).get("modes", "manual_shutdown_after")
+    if not isinstance(raw, dict) or not raw.get("queue") or not raw.get("at"):
+        return None
+    cur = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
+    try:
+        at_dt = _parse_bj(raw["at"])
+    except ValueError:
+        return None
+    if cur < at_dt - timedelta(minutes=5) or cur - at_dt > timedelta(hours=MANUAL_SHUTDOWN_MAX_H):
+        return None
+    if booted is not None and raw.get("boot"):
+        try:
+            rec_boot = _parse_bj(raw["boot"])
+            if abs((booted.astimezone(SERVER_TZ) - rec_boot).total_seconds()) > 120:
+                return None
+        except ValueError:
+            pass
+    elif booted is not None and booted.astimezone(SERVER_TZ) > at_dt + timedelta(minutes=2):
+        return None
+    return dict(raw)
+
+
+def clear_manual_shutdown(state_dir: Path) -> bool:
+    """清除「补跑完自动关机」约定；原有约定被清掉返 True。"""
+    store = _store(state_dir)
+    if not store.get("modes", "manual_shutdown_after"):
+        return False
+    store.pop("modes", "manual_shutdown_after")
+    return True
+
+
 def shutdown_skipped_raw(state_dir: Path) -> str:
     """Raw stored `modes.shutdown_skipped` string (including any `|debug` / `|alarm` suffix)."""
     return str(_store(state_dir).get("modes", "shutdown_skipped") or "")

@@ -360,6 +360,10 @@ class Engine:
         # boot_stages._start_phone_channel. Called after a skip step says
         # something, so its receipt shows without waiting for the next refresh.
         self._push_state = None
+        # Hook to COS heartbeat for instant running-script progress sync, wired up by phone._start_phone_channel.
+        self._hb = None
+        self._last_live_script = ""
+        self._last_live_hb_at = 0.0
         # Hook that applies the phone orders queued while a script ran
         # (boot_stages._make_phone_cmd drain). None in standalone tests.
         self._phone_drain = None
@@ -1125,8 +1129,25 @@ class Engine:
             self._applog = runwatch.AppLog(runwatch.applog_path(self.cfg.automas_dir))
         self._unsent_timeouts = runwatch.check_timeouts(self, self._unsent_timeouts + self._applog.poll(), now)
         self._unsent_skips = runwatch.check_config_skips(self, self._unsent_skips + self._applog.take_skips(), now)
+        snap = _automas_snapshot() if config.IS_WINDOWS else None
         if config.IS_WINDOWS:
-            runwatch.check_overrun(self, now, _automas_snapshot())
+            runwatch.check_overrun(self, now, snap)
+        self._sync_live_hb(snap)
+
+    def _sync_live_hb(self, snap=None) -> None:
+        """脚本启停切换或持续运行时把最新进度同步写进 COS 心跳（零 ntfy 额度，App 冷启动即见实时进度）。"""
+        hb = getattr(self, "_hb", None)
+        if hb is None or not hasattr(hb, "cos_beat"):
+            return
+        from ark_relay.features import snapshot  # noqa: PLC0415
+        live = snapshot.live_run_progress(self.cfg, self.cfg.state_dir, automas_snap=snap)
+        sc = str((live or {}).get("script") or "")
+        now_m = time.monotonic()
+        changed = sc != getattr(self, "_last_live_script", "")
+        if changed or (sc and now_m - getattr(self, "_last_live_hb_at", 0.0) >= 45.0):
+            self._last_live_script = sc
+            self._last_live_hb_at = now_m
+            hb.cos_beat()
 
     # ---------- missed runs and missing items (missed.py) ----------
     def _check_missed_runs(self, now: datetime | None = None,

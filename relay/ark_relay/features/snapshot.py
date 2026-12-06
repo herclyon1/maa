@@ -14,11 +14,13 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import statistics
 import threading
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 from ark_relay.core import mastercfg, winproc
-from ark_relay.core.config import _env_path, master_config_dir
+from ark_relay.core.config import GAME_ZH, SERVER_TZ, _env_path, master_config_dir
 
 log = logging.getLogger("ark.snapshot")
 
@@ -46,6 +48,12 @@ def no_process_query():
         yield
     finally:
         _no_query.on = prev
+
+
+def clear_okww_cache() -> None:
+    """手机点刷新或脚本启停时立刻清空 OK-WW 进程存活缓存，避免 30s 滞后。"""
+    with _okww_alive_lock:
+        _okww_alive["at"] = None
 
 
 def _okww_python_cached() -> "bool | None":
@@ -305,6 +313,187 @@ def read_runtime() -> dict:
     failures reached the group as 「快照的 _MAS错误 这一段读不到」 (audit 11 #2;
     relay.log 10-06 and 10-10)."""
     return read(only=("_运行时错误",))
+
+
+# ---------- 极速在跑脚本识别与预计耗时/进度（同步随 COS 心跳 hb.json 下发） ----------
+
+_LIVE_LOCK = threading.Lock()
+_ACTIVE_RUN: dict = {"script": "", "started": 0}
+_EST_CACHE: dict[tuple[str, str, bool], tuple[float, int]] = {}
+_EST_TTL_S = 300.0
+_LIVE_DONE = frozenset({"完成", "已结束", "成功", "失败", "错误", "中止", "跳过",
+                        "done", "finished", "success", "failed", "error", "aborted", "cancelled", "skipped"})
+_LIVE_WAIT = frozenset({"", "等待", "排队", "未开始", "waiting", "pending", "queued", "idle"})
+_PROC_TO_SCRIPT: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("MAA", "dnplayer"), "MAA"),
+    (("MaaEnd", "Endfield"), "MaaEnd"),
+    (("ok-ww", "Client-Win64-Shipping", "Wuthering Waves"), "OK-WW"),
+)
+
+
+def _norm_script_name(raw: str) -> str:
+    s = str(raw or "").strip()
+    lo = s.lower()
+    if s in ("MAA", "明日方舟") or lo == "maa":
+        return "MAA"
+    if s in ("MaaEnd", "终末地") or lo == "maaend":
+        return "MaaEnd"
+    if "ok-ww" in lo or "okww" in lo or s == "鸣潮":
+        return "OK-WW"
+    return ""
+
+
+def _script_from_snapshot(snap) -> "tuple[str, int]":
+    """从 AUTO-MAS runtime-snapshot 里提取当前正在执行的脚本名与可选起始时间戳（秒）。"""
+    if not isinstance(snap, dict):
+        return "", 0
+    from ark_relay.core import engine as _eng  # noqa: PLC0415
+    first_unfinished = ""
+    first_ts = 0
+    for task in snap.get("tasks") or []:
+        if not _eng._task_unfinished(task):
+            continue
+        for item in _eng._task_items(task):
+            sc = _norm_script_name(item.get("name") or "")
+            if not sc:
+                continue
+            st = str(item.get("status") or "").strip().lower()
+            if st in _LIVE_DONE:
+                continue
+            ts = _parse_live_ts(item.get("startTime") or item.get("startedAt") or task.get("createdAt"))
+            if st not in _LIVE_WAIT:
+                return sc, ts
+            if not first_unfinished:
+                first_unfinished, first_ts = sc, ts
+    return first_unfinished, first_ts
+
+
+def _parse_live_ts(raw) -> int:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 1_000_000_000:
+        return int(raw / 1000) if raw > 10_000_000_000 else int(raw)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=SERVER_TZ)
+            return int(dt.timestamp())
+        except ValueError:
+            return 0
+    return 0
+
+
+def _quick_automas_snapshot(timeout: float = 1.5):
+    """低超时探测 AUTO-MAS runtime-snapshot，避免拖慢心跳与刷新。"""
+    import urllib.request  # noqa: PLC0415
+    from ark_relay.core import config as _cfg  # noqa: PLC0415
+    if not _cfg.IS_WINDOWS or getattr(_no_query, "on", False):
+        return None
+    try:
+        with urllib.request.urlopen(_cfg.mas_base() + "/api/dispatch/runtime-snapshot", timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except Exception:  # noqa: BLE001 - 探测不到直接回退到进程表
+        return None
+
+
+def _active_procs_fast() -> list[str]:
+    """极速枚举当前活跃的游戏/脚本进程（毫秒级 Win32 遍历 + OK-WW 缓存）。"""
+    from ark_relay.core.config import BUSY_PROCS  # noqa: PLC0415
+    state, matched = winproc.any_running(BUSY_PROCS)
+    procs: list[str] = []
+    if state is not winproc.ProcState.UNKNOWN:
+        procs = [n[:-4] if n.endswith(".exe") else n for n in BUSY_PROCS if n in matched]
+    if _okww_python_cached() and "ok-ww" not in procs:
+        procs.append("ok-ww")
+    return procs
+
+
+def _script_from_procs(procs: list[str]) -> str:
+    pset = set(procs)
+    for group, sc in _PROC_TO_SCRIPT:
+        if any(p in pset for p in group):
+            return sc
+    return ""
+
+
+def _estimate_script_sec(state_dir, script: str, now_dt: datetime) -> int:
+    """按近 14 天账本成功记录中位数估算脚本耗时（秒）；终末地自动区分周一/四采集日。"""
+    gather_day = now_dt.weekday() in (0, 3) if script == "MaaEnd" else False
+    defaults = {"MAA": 480, "MaaEnd": 2400 if gather_day else 1200, "OK-WW": 900}
+    if not state_dir:
+        return defaults.get(script, 600)
+    key = (str(state_dir), script, gather_day)
+    now_m = time.monotonic()
+    with _LIVE_LOCK:
+        hit = _EST_CACHE.get(key)
+        if hit and now_m - hit[0] < _EST_TTL_S:
+            return hit[1]
+    same_day: list[float] = []
+    all_durs: list[float] = []
+    try:
+        from ark_relay.core.ledger import State, manual_stop  # noqa: PLC0415
+        st = State(Path(state_dir))
+        for back in range(14):
+            day = (now_dt - timedelta(days=back)).strftime("%Y-%m-%d")
+            for e in st.read_ledger(day):
+                if e.get("script") != script or not e.get("ok") or manual_stop(e):
+                    continue
+                try:
+                    s_dt = datetime.fromisoformat(str(e["started"]))
+                    f_dt = datetime.fromisoformat(str(e["finished"]))
+                except (KeyError, ValueError, TypeError):
+                    continue
+                dur = (f_dt - s_dt).total_seconds()
+                if 60 <= dur <= 7200:
+                    all_durs.append(dur)
+                    if script == "MaaEnd" and (s_dt.astimezone(SERVER_TZ).weekday() in (0, 3)) == gather_day:
+                        same_day.append(dur)
+    except Exception:  # noqa: BLE001 - 账本不可读时退回合理默认值
+        pass
+    samples = same_day if len(same_day) >= 2 else all_durs
+    est = int(round(statistics.median(samples))) if samples else defaults.get(script, 600)
+    est = max(120, est)
+    with _LIVE_LOCK:
+        _EST_CACHE[key] = (now_m, est)
+    return est
+
+
+def live_run_progress(cfg=None, state_dir=None, *, runtime_procs: "list[str] | None" = None,
+                      automas_snap=None, now: "datetime | None" = None) -> "dict | None":
+    """采集当前正在跑的脚本、开始时间、预计耗时与进度百分比，供 COS 心跳与手机快照共用。"""
+    now_dt = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
+    now_i = int(now_dt.timestamp())
+    sd = state_dir if state_dir is not None else getattr(cfg, "state_dir", None)
+    procs = list(runtime_procs) if runtime_procs is not None else _active_procs_fast()
+    snap = automas_snap if automas_snap is not None else _quick_automas_snapshot()
+    script, snap_started = _script_from_snapshot(snap)
+    if not script:
+        script = _script_from_procs(procs)
+    with _LIVE_LOCK:
+        if not script:
+            _ACTIVE_RUN["script"] = ""
+            _ACTIVE_RUN["started"] = 0
+            return None
+        if _ACTIVE_RUN["script"] != script or _ACTIVE_RUN["started"] <= 0:
+            use_start = snap_started if (snap_started and now_i - 10800 <= snap_started <= now_i + 60) else now_i
+            _ACTIVE_RUN["script"] = script
+            _ACTIVE_RUN["started"] = use_start
+        started = int(_ACTIVE_RUN["started"])
+    est_sec = _estimate_script_sec(sd, script, now_dt)
+    elapsed = max(0, now_i - started)
+    pct = min(99, max(0, int(round(elapsed * 100.0 / est_sec))))
+    left_sec = max(0, est_sec - elapsed)
+    return {
+        "script": script,
+        "name": GAME_ZH.get(script, script),
+        "started": started,
+        "est_sec": est_sec,
+        "elapsed": elapsed,
+        "pct": pct,
+        "left_sec": left_sec,
+        "eta": started + est_sec,
+        "at": now_i,
+        "procs": procs,
+    }
 
 
 def read(only: "tuple[str, ...] | None" = None) -> dict:

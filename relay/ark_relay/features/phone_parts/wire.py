@@ -903,12 +903,13 @@ HB_COS_SEC = HEARTBEAT_SEC
 class Heartbeat:
     """按需心跳器：有人盯着手机页才发心跳，同时把每跳同步写到 COS 供 App 直读；关机/停服务时发 bye。"""
 
-    def __init__(self, topic: str, state_dir: Path, post=None, cos=None, account=None):
+    def __init__(self, topic: str, state_dir: Path, post=None, cos=None, account=None, live_fn=None):
         self.topic = (topic or "").strip()
         self.url = f"{NTFY}/{self.topic}-hb"
         self.state_dir = Path(state_dir)
         self.quota = Quota(self.state_dir)
         self.cos = cos
+        self._live_fn = live_fn
         self._lock = threading.Lock()
         self._lease = 0.0
         self._last = 0.0          # 上次发 ntfy 心跳的时刻
@@ -996,6 +997,13 @@ class Heartbeat:
         with self._lock:
             self._cos_last = now
         body = {"at": int(now), "every": self.pace(), "cos_every": HB_COS_SEC}
+        if not bye and self._live_fn is not None:
+            try:
+                live = self._live_fn()
+                if isinstance(live, dict) and live.get("script"):
+                    body["run"] = live
+            except Exception:  # noqa: BLE001 - 进度读取绝不能打断心跳
+                log.debug("心跳附带当前运行进度失败", exc_info=True)
         if bye:
             body["bye"] = True
             try:

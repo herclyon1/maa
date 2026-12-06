@@ -12,9 +12,11 @@ Nothing here runs on a timer.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import threading
 import time
+from pathlib import Path
 
 from ark_relay.core.ledger import _launch_miss, episode_kinds, manual_stop, retried_notes, split_test
 
@@ -70,52 +72,122 @@ def _probe_stamina(skland, cred, sk: dict) -> bool:
 from ark_relay.features.phone import WATCH_LEASE_SEC as EF_ROLE_RETRY_S  # noqa: E402
 
 
-def skland_session(cfg) -> dict:
-    """{cred, token, dId, uid, efRole, efServer} for the page, or {"错误": ...}."""
+def _tok_sha(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:12]
+
+
+def _load_saved_session(state_dir, tok_sha: str) -> dict | None:
+    """从 state.db 读取与当前 SKLAND_TOKEN 匹配的持久化森空岛会话（无 state_dir 或读失败时返 None）。"""
+    if not state_dir:
+        return None
+    try:
+        from ark_relay.core.statestore import StateStore  # noqa: PLC0415
+        got = StateStore(Path(state_dir)).get("queues", "skland_session")
+        if (isinstance(got, dict) and got.get("tok_sha") == tok_sha
+                and got.get("cred") and got.get("dId")):
+            return dict(got)
+    except Exception:  # noqa: BLE001 - 读盘失败退回重登，绝不阻断
+        log.debug("读取持久化森空岛会话失败，退回常规登录", exc_info=True)
+    return None
+
+
+def _save_session(state_dir, sk: dict, tok_sha: str) -> None:
+    """将可用森空岛会话写入 state.db，供重启或 TTL 到期时优先 refresh 复用同一 cred。"""
+    if not state_dir or not sk.get("cred"):
+        return
+    try:
+        from ark_relay.core.statestore import StateStore  # noqa: PLC0415
+        StateStore(Path(state_dir)).set("queues", "skland_session", {**sk, "tok_sha": tok_sha})
+    except Exception:  # noqa: BLE001
+        log.debug("保存持久化森空岛会话失败", exc_info=True)
+
+
+def _fill_skland_roles(skland, cred, sk: dict, now_m: float) -> None:
+    """按需补齐明日方舟 uid 与终末地 efRole/efServer（已有有效值则跳过重复请求）。"""
+    if not sk.get("uid"):
+        # 统一复用 skland.arknights_uid（遵循 isDefault 与多角色保护），不再盲选第一条绑定
+        try:
+            ak_uid = skland.arknights_uid(cred)
+            if ak_uid:
+                sk["uid"] = str(ak_uid)
+        except Exception as exc:  # noqa: BLE001
+            log.info("明日方舟绑定角色没读到：%s", exc)
+    if not sk.get("efRole"):
+        # Endfield wants roles[].roleId / serverId - uid + channelMasterId only earn a 403
+        try:
+            sk["efRole"], sk["efServer"] = skland.endfield_role(cred)
+        except skland.SklandMultiRole as exc:
+            from ark_relay.features import errwatch  # noqa: PLC0415
+            from ark_relay.core import texts  # noqa: PLC0415
+            log.warning("终末地角色不止一个，没有读：%s", exc,
+                        extra={**errwatch.alarm(texts.SKLAND_MULTI_ROLE,
+                                                (f"森空岛这次给了 {len(exc.roles)} 个终末地角色（角色编号 {'、'.join(str(r) for r, _ in exc.roles) or '（没给编号）'}），中继不知道该读哪一个，一个都没读。\n手机页上终末地的数字这次读不出来。已交给我们这边去查该读哪一个角色。")),
+                               **errwatch.no_hold()})
+        except Exception as exc:  # noqa: BLE001 - the tile says so, and the group hears it
+            from ark_relay.features import errwatch  # noqa: PLC0415
+            log.warning("终末地角色没找到：%s", exc, extra=errwatch.no_hold())
+            _session["ef_retry_at"] = now_m + EF_ROLE_RETRY_S
+
+
+def skland_session(cfg, state_dir=None) -> dict:
+    """{cred, token, dId, uid, efRole, efServer} for the page, or {"错误": ...}.
+
+    重启或 TTL 到期时优先拿已缓存的 cred 做 refresh 续签（不重新 login），避免反复签发新 cred
+    把手机端正在用的森空岛会话踢成 HTTP 401；仅在无缓存或 refresh/探活失败时才回退到 login。
+    """
     from ark_relay.core import skland  # noqa: PLC0415
-    if not getattr(cfg, "skland_token", ""):
+    tok = getattr(cfg, "skland_token", "")
+    if not tok:
         return {"错误": "没配森空岛 token"}
+    sd = state_dir if state_dir is not None else getattr(cfg, "state_dir", None)
+    tok_sha = _tok_sha(tok)
     with _SESSION_LOCK:
         try:
             now_m = time.monotonic()
+            prev_sk = None
             if _session["sk"] is not None:
                 made_at = float(_session.get("made_at") or 0.0)
                 if made_at and now_m - made_at >= _SESSION_TTL_S:
+                    prev_sk = dict(_session["sk"])
                     _session["sk"] = None
                 elif ("efRole" not in _session["sk"]
                       and now_m >= _session.get("ef_retry_at", float("inf"))):
+                    prev_sk = dict(_session["sk"])
                     _session["sk"] = None
             if _session["sk"] is None:
                 _session.pop("ef_retry_at", None)
+                reused_sk = None
+                cand = prev_sk or _load_saved_session(sd, tok_sha)
+                if cand and cand.get("cred") and cand.get("dId"):
+                    try:
+                        c0 = skland.Cred(cred=str(cand["cred"]), token=str(cand.get("token") or ""),
+                                         dId=str(cand["dId"]))
+                        c1 = skland.refresh(c0)
+                        sk_try = {"cred": c1.cred, "token": c1.token, "dId": str(cand["dId"])}
+                        for k in ("uid", "efRole", "efServer"):
+                            if cand.get(k):
+                                sk_try[k] = str(cand[k])
+                        _fill_skland_roles(skland, c1, sk_try, now_m)
+                        if _probe_stamina(skland, c1, sk_try):
+                            reused_sk = sk_try
+                    except Exception as exc:  # noqa: BLE001 - 旧 cred 失效时回退重新登录
+                        log.info("森空岛旧会话续签失效（%s），改走重新登录", type(exc).__name__)
+                if reused_sk is not None:
+                    _session["sk"] = reused_sk
+                    _session["made_at"] = now_m
+                    _session.pop("failed", None)
+                    _save_session(sd, reused_sk, tok_sha)
+                    return dict(reused_sk)
                 did = skland.get_did()
-                cred = skland.login(cfg.skland_token, did)
+                cred = skland.login(tok, did)
                 cred = skland.refresh(cred)
                 sk = {"cred": cred.cred, "token": cred.token, "dId": did}
-                # 统一复用 skland.arknights_uid（遵循 isDefault 与多角色保护），不再盲选第一条绑定
-                try:
-                    ak_uid = skland.arknights_uid(cred)
-                    if ak_uid:
-                        sk["uid"] = str(ak_uid)
-                except Exception as exc:  # noqa: BLE001
-                    log.info("明日方舟绑定角色没读到：%s", exc)
-                # Endfield wants roles[].roleId / serverId - uid + channelMasterId only earn a 403
-                try:
-                    sk["efRole"], sk["efServer"] = skland.endfield_role(cred)
-                except skland.SklandMultiRole as exc:
-                    from ark_relay.features import errwatch  # noqa: PLC0415
-                    from ark_relay.core import texts  # noqa: PLC0415
-                    log.warning("终末地角色不止一个，没有读：%s", exc,
-                                extra={**errwatch.alarm(texts.SKLAND_MULTI_ROLE,
-                                                        (f"森空岛这次给了 {len(exc.roles)} 个终末地角色（角色编号 {'、'.join(str(r) for r, _ in exc.roles) or '（没给编号）'}），中继不知道该读哪一个，一个都没读。\n手机页上终末地的数字这次读不出来。已交给我们这边去查该读哪一个角色。")),
-                                       **errwatch.no_hold()})
-                except Exception as exc:  # noqa: BLE001 - the tile says so, and the group hears it
-                    from ark_relay.features import errwatch  # noqa: PLC0415
-                    log.warning("终末地角色没找到：%s", exc, extra=errwatch.no_hold())
-                    _session["ef_retry_at"] = now_m + EF_ROLE_RETRY_S
+                _fill_skland_roles(skland, cred, sk, now_m)
                 if _probe_stamina(skland, cred, sk):
                     _session["sk"] = sk
                     _session["made_at"] = now_m
                     _session.pop("failed", None)
+                    _save_session(sd, sk, tok_sha)
                 else:
                     _session["sk"] = None
                     _session["made_at"] = 0.0

@@ -65,7 +65,10 @@ def _start_phone_channel(svc, cfg, engine, notifier, log):
     svc._push_state = push_state
     engine._push_state = push_state
 
-    hb = _wire.Heartbeat(box.topic, cfg.state_dir, cos=box.cos)
+    from ark_relay.features import snapshot as _snapshot  # noqa: PLC0415
+    hb = _wire.Heartbeat(box.topic, cfg.state_dir, cos=box.cos,
+                         live_fn=lambda: _snapshot.live_run_progress(cfg, cfg.state_dir))
+    engine._hb = hb
     run_phone_cmd = _channel._make_phone_cmd(engine, notifier, log, hb, push_state, cfg.state_dir,
                                              wake=getattr(svc, "wake", None))
     engine._phone_drain = run_phone_cmd.drain

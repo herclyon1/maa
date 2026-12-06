@@ -731,8 +731,9 @@ def _start_dispatch(label: str, where: str, what: str, started: str, **ids: str)
     return (True, started) if str(r.get("status")) == "success" else (False, f"{label}没能启动: {r.get('message')}")
 
 
-def _run_now(queue: str) -> tuple[bool, str]:
-    """Run one round of a queue right now, through the AUTO-MAS dispatch API."""
+def _run_now(queue: str, *, shutdown_after: bool = False) -> tuple[bool, str]:
+    """Run one round of a queue right now, through the AUTO-MAS dispatch API.
+    `shutdown_after=True`: 记下「补跑完自动关机」约定，跑完且无未修异常时按约定自动软关机。"""
     if hardlock.active(_state_dir()):
         return False, hardlock.refused(f"开跑队列「{queue}」")
     queue = names.canonical(queue)
@@ -745,8 +746,16 @@ def _run_now(queue: str) -> tuple[bool, str]:
         name = str((q.get("Info") or {}).get("Name") or "")
         have.append(name)
         if name == queue:
-            return _start_dispatch(f"队列「{queue}」", f"开跑队列「{queue}」前", f"队列 {queue}",
-                                   f"队列「{queue}」已开始跑", queue_id=qid)
+            ok, msg = _start_dispatch(f"队列「{queue}」", f"开跑队列「{queue}」前", f"队列 {queue}",
+                                      f"队列「{queue}」已开始跑", queue_id=qid)
+            if ok and shutdown_after:
+                from ark_relay.core import plan  # noqa: PLC0415
+                from ark_relay.features import modes, shutdown  # noqa: PLC0415
+                rows = plan.queue_rows(_automas_dir())
+                kinds = next((list(r.get("脚本") or []) for r in rows if r.get("名") == queue), [])
+                modes.arm_manual_shutdown(_state_dir(), queue, kinds=kinds, boot=shutdown._boot_time(None))
+                return True, f"队列「{queue}」已开始跑，跑完后自动关机"
+            return ok, msg
     return False, f"没有叫「{queue}」的队列（有的是：{'、'.join(have)}）"
 
 
@@ -794,7 +803,7 @@ def apply_command(cmd: dict) -> tuple[bool, str]:
             "set_stage": lambda: _set_stage(cmd.get("value", "")),
             "set_medicine": lambda: _set_medicine(cmd.get("value")),
             "set_wait_time": lambda: _set_wait_time(cmd.get("value")),
-            "run_now": lambda: _run_now(str(cmd.get("queue") or names.MORNING)),
+            "run_now": lambda: _run_now(str(cmd.get("queue") or names.MORNING), shutdown_after=bool(cmd.get("shutdown_after"))),
             "skip_today": lambda: _skip_today(str(cmd.get("queue") or names.MORNING), str(cmd.get("day") or "").strip()),
             "set_config": lambda: _set_config(cmd),
             "set_master": lambda: _set_master(cmd),
@@ -828,7 +837,10 @@ def apply_command(cmd: dict) -> tuple[bool, str]:
                     # That uses the order up on this shutdown, so no mark is stored.
                     outcome, text = shutdown.abort_countdown()
                     if outcome in ("aborted", "failed"):
+                        modes.clear_manual_shutdown(state_dir)
                         return outcome == "aborted", text
+                    if modes.clear_manual_shutdown(state_dir):
+                        return True, "已取消这次补跑完自动关机，跑完不会关机；下一趟早班/晚班照常关机"
                 return modes.set_skip_shutdown(state_dir, not off)
             on_flag, off_flag = bool(cmd.get("on")), bool(cmd.get("off"))
             if on_flag == off_flag:

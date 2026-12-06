@@ -315,6 +315,7 @@ FIELDS: dict[str, dict[str, str]] = {
     },
     "modes": {
         "skip_next_shutdown": "「下次跑完不关机」标记还没用上（一次性，人按的；下一趟早班/晚班跑完时用掉）",
+        "manual_shutdown_after": "手机「补跑完自动关机」标记：{queue, kinds, at, boot}（本趟手动补跑干净跑完后按约定自动软关机，发关机/取消/跳过后清掉）",
         "shutdown_skipped": "哪一次关机机会已经跳过（机会标识；调试模式、倒计时里按的、用掉的「下次跑完不关机」或故障留机锁写的；手动关调试模式只清调试模式自己写的那条，其余的留着）",
         "debug_until": "调试模式到什么时候（YYYY-MM-DD HH:MM）",
         "alarm_hold": "故障留机锁：{until, boot, reason, created_at, at, boot_at}（本班有未修完群报警时挂起，防机器自动/提前关机）",
@@ -360,6 +361,7 @@ FIELDS: dict[str, dict[str, str]] = {
         "skip_done:*": "某天跳过后已恢复的队列（队列名列表），漏跑和超时检查据此不把那天那趟算漏跑",
         "channels_down": "哪些推送渠道正挂着，避免每次重启都重报一遍",
         "given_up": "连续处理失败、先不记账的运行记录：{运行标识: {code, at}}，代码版本变了（部署）再试一轮（engine.tick）",
+        "skland_session": "持久化森空岛会话缓存：{cred, token, dId, uid, efRole, efServer, tok_sha}（中继重启或续期优先复用旧 cred 做 refresh，避免反复 login 踢掉手机端会话导致 HTTP 401）",
     },
 }
 

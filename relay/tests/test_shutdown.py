@@ -1231,8 +1231,70 @@ def _part_atomic_write():
           (True, [], [True] * 4, [([], True)] * 6, []))
 
 
+def _part_manual_shutdown_after():
+    """手机「补跑一趟，跑完自动关机」：跑中等待、失败留机、干净跑完软关机并清标记、点下次不关机精准撤回不误伤下班。"""
+    from ark_relay.core import config, engine, ledger, notify
+    from ark_relay.core.config import SERVER_TZ
+    from ark_relay.features import commands, modes, shutdown
+
+    sd, am = tmpdir(), tmpdir()
+    at = lambda h, m: datetime(2026, 12, 6, h, m, tzinfo=SERVER_TZ)
+    cfg = config.Config(state_dir=sd, automas_dir=am, shutdown_after_run=True,
+                        shutdown_min_uptime=0, report_before_shutdown=False)
+    st = ledger.State(sd)
+    eng = engine.Engine(cfg, SimpleNamespace(fetch=lambda seen: []), st, notify.Notifier(cfg))
+    eng._started_at = at(21, 20)
+    eng._boot_time = lambda now=None: at(21, 20)
+    eng._scripts_running = lambda: False
+    eng._handled_any = True
+    powered = []
+    eng._power_off = lambda: (powered.append(1), True)[1]
+
+    # 默认不设 manual_shutdown_after：晚班跳过后手动跑完仍保持不关机（not-shift）
+    v_default = shutdown.decide(eng, at(22, 40))
+
+    # 手机下发「补跑晚班，跑完自动关机」
+    modes.arm_manual_shutdown(sd, "晚班", kinds=["MAA"], now=at(22, 30), boot=at(21, 20))
+    v_waiting = shutdown.decide(eng, at(22, 35))
+
+    # 补跑失败（ok=False）-> 仍由 shift-failed 拦截，绝不关机
+    lf = sd / "ledger-2026-12-06.jsonl"
+    row_fail = {"run_id": "m-fail", "script": "MAA", "ok": False, "failed_tasks": ["开始唤醒"],
+                "started": at(22, 31).isoformat(), "finished": at(22, 36).isoformat()}
+    lf.write_text(json.dumps(row_fail, ensure_ascii=False) + "\n", encoding="utf-8")
+    v_failed = shutdown.decide(eng, at(22, 37))
+
+    # 补跑成功：日报未发先等日报，日报发完后 decide 放行 go，execute_tick 发出关机并清掉标记
+    row_ok = {"run_id": "m-ok", "script": "MAA", "ok": True,
+              "started": at(22, 38).isoformat(), "finished": at(22, 45).isoformat()}
+    lf.write_text(json.dumps(row_fail, ensure_ascii=False) + "\n" + json.dumps(row_ok, ensure_ascii=False) + "\n", encoding="utf-8")
+    st.mark_report_sent("2026-12-06")
+    v_go = shutdown.decide(eng, at(22, 46))
+    why_go = shutdown._poweroff_why(eng, at(22, 46))["why"]
+    ok_po = shutdown.execute_tick(eng, at(22, 46))
+    cleared_after_po = modes.manual_shutdown_active(sd, at(22, 47), booted=at(21, 20)) is None
+
+    # 再次约定补跑完关机（不在倒计时中），随后点「下次跑完不关机」-> 只撤回本次补跑关机，不误埋 skip_next_shutdown
+    with shutdown._SHUTDOWN_COND:
+        shutdown._clear_issued(eng)
+    modes.arm_manual_shutdown(sd, "晚班", kinds=["MAA"], now=at(22, 50), boot=at(21, 20))
+    ok_cancel, msg_cancel = commands.apply_for_cfg(cfg, {"action": "skip_shutdown", "confirmed": True})
+    cleared_after_cancel = modes.manual_shutdown_active(sd, at(22, 51), booted=at(21, 20)) is None
+    skip_armed_after_cancel = modes.skip_armed(sd)
+
+    check("manual_shutdown_after 完整闭环",
+          (v_default.go, v_default.code, v_waiting.go, v_waiting.code, "手动补跑" in v_waiting.reason,
+           v_failed.go, v_failed.code, v_go.go, v_go.code, "手动补跑" in why_go,
+           ok_po, len(powered), cleared_after_po, ok_cancel, "补跑完自动关机" in msg_cancel,
+           cleared_after_cancel, skip_armed_after_cancel),
+          (False, "not-shift", False, "shift-running", True,
+           False, "shift-failed", True, "go", True,
+           True, 1, True, True, True,
+           True, False))
+
+
 if __name__ == "__main__":
     sys.exit(run_parts([_part_shutdown_gates_and_modes, _part_shift_rounds_and_unfixed, _part_test_windows_and_fixtures,
                         _part_held_updates_makeup_and_farm, _part_shutdown_whitelist_and_overdue, _part_notice_1075_poweroff_and_guards,
                         _part_skip_queues_receipts_and_wording, _part_statestore_core_and_concurrency, _part_statestore_locks_and_unread,
-                        _part_alarm_hold_root_cure, _part_atomic_write]))
+                        _part_alarm_hold_root_cure, _part_atomic_write, _part_manual_shutdown_after]))

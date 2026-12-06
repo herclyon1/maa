@@ -1409,6 +1409,11 @@ def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, w
 
         action = str((body or {}).get("action") or "")
         if action == "refresh":
+            from ark_relay.features import snapshot as _snap  # noqa: PLC0415
+            _snap.clear_okww_cache()
+            # 立刻把最新在跑脚本与进度写入 COS 心跳（约 100ms、零 ntfy 额度），让 App 秒级拿到实时进度
+            if hasattr(hb, "cos_beat"):
+                hb.cos_beat()
             answered = getattr(push_state, "answered", None)
             if answered is not None and answered(meta.get("ntfy_time")):
                 return
@@ -1434,6 +1439,10 @@ def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, w
                 log.debug("红按钮结果推送失败：%s", "；".join(str(e) for e in errs))
                 log.error("红按钮结果推送失败", extra=errwatch.no_hold())
             push_state("红按钮")
+            if hasattr(hb, "cos_beat"):
+                from ark_relay.features import snapshot as _snap  # noqa: PLC0415
+                _snap.clear_okww_cache()
+                hb.cos_beat()
             return
         if action not in ("skip_shutdown", "debug_mode", "alarm_hold", "echo_farm_stop", "echo_farm_until",
                           "monthcard", "tacet_shots"):
@@ -1465,6 +1474,10 @@ def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, w
                     drain()
                 return
         _execute(body, action, sent, notify=True, meta=meta)
+        if action == "run_now" and hasattr(hb, "cos_beat"):
+            from ark_relay.features import snapshot as _snap  # noqa: PLC0415
+            _snap.clear_okww_cache()
+            hb.cos_beat()
 
     run_phone_cmd.drain = drain
     return run_phone_cmd
@@ -1555,8 +1568,11 @@ def state_payload(cfg, state_dir: Path) -> dict:
         full = snapshot.read_runtime()
         from ark_relay.core.config import ORCHESTRATOR_PROC  # noqa: PLC0415
         orch = ORCHESTRATOR_PROC[:-4]
-        out["run"] = {"服务": full.get("ark-relay"),
-                      "在跑的": [n for n, on in (full.get("程序") or {}).items() if on and n != orch]}
+        procs_on = [n for n, on in (full.get("程序") or {}).items() if on and n != orch]
+        run_block: dict = {"服务": full.get("ark-relay"), "在跑的": procs_on}
+        if live := snapshot.live_run_progress(cfg, state_dir, runtime_procs=procs_on):
+            run_block["当前"] = live
+        out["run"] = run_block
     except Exception:
         log.warning("快照读不到，服务和在跑的程序这次不报", exc_info=True)
     try:
@@ -1597,6 +1613,7 @@ def state_payload(cfg, state_dir: Path) -> dict:
             "调试模式": modes.debug_until(state_dir) if modes.debug_active(state_dir) else "",
             "刷声骸": farm_out,
             "下次别关机": modes.skip_armed(state_dir),
+            "补跑完关机": modes.manual_shutdown_active(state_dir) or {},
             "今天跳过": modes.skipped_today(state_dir) or "",
             "今天跳过队列": modes.skipped_today_all(state_dir),
             "无音区截图": modes.tacet_shots_on(state_dir),
@@ -1644,7 +1661,7 @@ def state_payload(cfg, state_dir: Path) -> dict:
     try:
         from ark_relay.core.ledger import State  # noqa: PLC0415
         from ark_relay.features import resources  # noqa: PLC0415
-        out["密钥"] = {"sk": resources.skland_session(cfg)}
+        out["密钥"] = {"sk": resources.skland_session(cfg, state_dir=state_dir)}
         out["今天"] = resources.today(State(Path(state_dir)), datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d"))
     except Exception:
         log.warning("森空岛会话和今天的统计读不到", exc_info=True)
