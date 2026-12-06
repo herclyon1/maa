@@ -258,14 +258,6 @@ def activity_topup_body(points, due) -> str:
 ACTIVITY_TOPUP_NEVER_RAN = "晚班没补上（那晚没开机，或者开了没轮到它）"
 
 
-def activity_topup_not_dispatched(tries: int, why: str) -> str:
-    return f"晚班派了 {tries} 次都没派下去（{why}）"
-
-
-def activity_topup_no_record(sent) -> str:
-    return f"晚班 {sent:%H:%M} 派下去了，过了两个小时还没有这一趟的记录"
-
-
 def activity_topup_failed(points, why: str) -> str:
     """The alarm when the evening top-up did not get to run (activity._alarm)."""
     got = f"{points} 分" if points is not None else "没满 100"
@@ -383,11 +375,6 @@ def maaend_stall_reason(minutes: int, last: str) -> str:
     return f"判定原因：MaaEnd 的运行日志 debug\\maafw.log 已 {minutes} 分钟没有新行{tail}；正常运行时两行最多隔 65 秒。"
 
 
-def maaend_watch_blind_body(minutes: int) -> str:
-    return (f"MaaEnd 已经跑了 {minutes} 分钟，看门狗一行运行日志（debug\\maafw.log）都没读到。\n"
-            "读不到日志说明不了 MaaEnd 卡没卡，所以这次不结束它；已交给我们这边去查这个日志还在不在原处。")
-
-
 def maa_start_stuck_body(started: str, minutes: int, presses: int, killed: bool, why: str,
                          quiet_minutes: int) -> str:
     """maa_start_watchdog: `started` 「09:03」 is when MAA began starting the game (the machine's
@@ -416,12 +403,6 @@ def maaend_stuck_body(reason: str, killed: bool, why: str, left: "list[str] | tu
                 "已经干完的直接收尾——不用再等它的时限（MaaEnd 日志 40 分钟不动才结束）。")
     return (reason + f"\n结束 MaaEnd 没成功（{why}），它还卡着，"
             "要等到 AUTO-MAS 给 MaaEnd 的时限才会被结束；已交给我们这边去查为什么结束不了。")
-
-
-def collect_recurrent_body(names: list[str]) -> str:
-    return ("连续两天补跑都失败的：" + "、".join(names)
-            + "。这不像偶发，中继不再自动重试这几条；已交给我们这边带上证据包整理成上游问题报告。"
-            "对外发帖要你点头，发出去之前会先问你。")
 
 
 def evidence_saved_body(script: str, started: str, files: int, page: str) -> str:
@@ -516,11 +497,6 @@ ESSENCE_FOLLOWUP_FAILED = "⚠️ 基质切刷垫子后没能补刷"
 ESSENCE_FOLLOWUP_RESTORE_FAILED = "⚠️ 基质刷垫子补刷后没能把母本改回原样"
 
 
-def essence_followup_failed(left: int, why: str) -> str:
-    return (f"基质刷取已切成随机地区刷垫子，还剩 {left} 点理智，原本要单跑一次刷掉，但没安排下去：{why}。"
-            "剩余理智等下一班再刷")
-
-
 def essence_filler_failed(why: str) -> str:
     return (f"勾选的武器基质都齐了，要把基质刷取切成随机地区刷垫子、关掉刻写券，但没改成：{why}。"
             "下次照旧按目标选择跑（会直接结束、不花理智）；已交给我们这边去改")
@@ -567,12 +543,6 @@ def unresolved_undone_head(game: str, shift: str, items: str, page: str, retry: 
                       + (retry or "这一类不补跑"), page)
 
 
-def unresolved_settings_head(game: str, shift: str, items: str, page: str) -> str:
-    """The first line of a 「没按你的设置跑」 alarm; nothing is re-run for these."""
-    return _with_page(f"{game}{shift}跑完了，但新版本把设置重置成了默认值" + (f"：{items}" if items else "")
-                      + "，这一类不补跑", page)
-
-
 def unverified_alarm(game: str, shift: str, n: int) -> str:
     """Items the program called done with no game evidence, once the round is over
     (handle._push_unverified)."""
@@ -612,18 +582,6 @@ def retry_outcome(tasks: list, when: str, done: list, bare: list) -> str:
     return head + "：" + "；".join(f"{'、'.join(xs)} {w}" for xs, w in kinds)
 
 
-def unverified_trail_lines(pairs: list) -> str:
-    """For the 「没证据」 alarm (pushes._push_unverified): what MaaEnd's own record shows
-    for each of the four tasks on it, [(task, what it shows)], one line each; '' for none."""
-    return "".join(f"· {t}：{why}\n" for t, why in pairs if why)
-
-
-def unverified_alarm_head(game: str, shift: str, items: str, why: str, page: str) -> str:
-    """The first line of that alarm: which items, and why they do not count."""
-    return _with_page(f"{game}{shift}：{items} 程序说做完了，但游戏里拿不出证据"
-                      f"（{why}），不算完成，已交给我们这边去查", page)
-
-
 def self_healed(script: str) -> str:
     """运行中途失败后经重试成功时的群告警标题（报错一律推群，绝不进日报）。"""
     return f"⚠️ {script} 中途失败过，重试后成功"
@@ -631,15 +589,6 @@ def self_healed(script: str) -> str:
 
 def cant_enter(script: str) -> str:
     return f"⏸ {script} 进不了游戏，稍后补跑"
-
-
-def is_cant_enter(title: str) -> bool:
-    return title.startswith("⏸ ") and " 进不了游戏" in title
-
-
-def healed_after_update(script: str) -> str:
-    """更新重启后重跑成功时的日志标题（不推群、不进日报）。"""
-    return f"⚠️ {script} 更新时失败过，重跑后成功"
 
 
 def makeup_passed(game: str, shift: str) -> str:
@@ -724,11 +673,6 @@ def stage_gate_warn(queue: str) -> str:
     return f"⚠️ 明日方舟{queue}开跑前核到关卡走不到"
 
 
-def stage_gate_warn_body(queue: str, stage: str, why: str) -> str:
-    return (f"明日方舟{queue}开跑前核到关卡 {stage} MAA 走不到（{why}）。MAA 照跑，会被它拒掉；"
-            "换一关，或等 MAA 更新关卡资料。")
-
-
 def stage_refused(stage: str, why: str) -> str:
     """An order setting a stage MAA cannot navigate to, refused before anything is saved.
     The phone shows exactly 「MAA 走不到，修改失败」 first."""
@@ -797,21 +741,6 @@ def maa_config_rejected(task: str, why: str, stage: str) -> str:
     return (f"{task} " if task else "") + why + (f"，关卡 {stage}" if stage else "")
 
 
-def maa_rejected_line(what: str) -> str:
-    """The failure alarm's line for a run whose config MAA refused (core.format_failure)."""
-    return f"MAA 不接受这份配置：{what}"
-
-
-def makeup_config_rejected(what: str) -> str:
-    """Why a whole-MAA make-up is not run when MAA refused the config (makeup.maa_work_done)."""
-    return f"MAA 不接受这份配置（{what}），原样补跑还是一样"
-
-
-def makeup_no_fight(failed: str) -> str:
-    """Why no make-up when the failure is not a start-up one but the log shows no fight."""
-    return f"失败的不只是开始唤醒或连模拟器（{failed}），日志里这一轮一仗都没打"
-
-
 RUN_LIMIT_STUCK = "⚠️ 终末地失败重试上限改不回 1"
 
 
@@ -833,18 +762,6 @@ def makeup_only_gathering(at: str) -> str:
             "没走通的采集路线关机前单独补")
 
 
-def makeup_unsure(failed: str) -> str:
-    """Why no make-up when the failure is not a start-up one and the log was not read."""
-    return f"失败的不只是开始唤醒或连模拟器（{failed}），拿不准有没有打过仗"
-
-
-def update_rerun_refused(script: str, why: str) -> str:
-    """gameupdate._rerun_script: the client is updated, but the round rule refused
-    the whole-round re-run. A GAME_UPDATE note (info route only, not the group). `why`
-    is makeup.maa_round_work_done's reason."""
-    return f"{script}：客户端更新好了，这一轮不再整轮补跑：{why}"
-
-
 # What to do about a failure whose cause is known (collector_maaend
 # _maaend_fail_causes). Said plainly instead of asking the model to guess.
 _CAUSE_ADVICE = {
@@ -859,16 +776,8 @@ CLAIM_LINES_RUN = "终末地日志原文，从点确认领取到任务失败："
 CLAIM_LINES_FW = "同一段时间的终末地框架日志："
 
 
-def claim_lines_fw_none(why: str) -> str:
-    return f"同一段时间的终末地框架日志：没读到（{why}）"
-
-
 def claim_lines_skipped(n: int) -> str:
     return f"……（中间 {n} 行没贴）……"
-
-
-def claim_lines_head(task: str) -> str:
-    return f"{task}：点了确认领取之后任务失败，没看到仓储已满的提示。"
 
 
 _SPMED_WHY = {
@@ -877,13 +786,6 @@ _SPMED_WHY = {
     "missing": "用加强剂时点确认的那段改了名字或被拿掉了，中继找不到它",
     "unreadable": "中继读不到终末地 MaaEnd 里记着各段做法的那个文件",
 }
-
-
-def spmed_unrecognised_body(shape: str) -> str:
-    """gameupdate.spmed_check's alarm, sent at every boot that sees it."""
-    return (f"终末地 MaaEnd 里，{_SPMED_WHY.get(shape, _SPMED_WHY['unknown'])}，"
-            "中继没法确认加强剂还能不能用上。应急理智加强剂一直开着，中继不会关它。"
-            "已交给我们这边去认这种写法，并核对终末地下一次跑完有没有用掉加强剂；中继每次开机都会再查，认不出就再报。")
 
 
 def known_cause(causes: dict) -> str:
@@ -936,10 +838,6 @@ def action_not_allowed(action: str) -> str:
     return f"「{action_name(action)}」不在允许的清单里，已拒绝"
 
 
-def action_needs_confirm(action: str) -> str:
-    return f"「{action_name(action)}」需要人工确认，未确认前不执行"
-
-
 # D207: the receipt written the moment an order is queued behind a running script.
 PHONE_QUEUED = "排队中，这一趟跑完执行"
 
@@ -949,17 +847,6 @@ def phone_busy_reason(action: str) -> str:
     if action == "run_now":
         return "这时正在跑，这一趟就是"
     return "这时正在跑，跑完不会接着开；要的话等跑完再发一次"
-
-
-def makeup_restore_failed_body(master: str, record: str) -> str:
-    return ("终末地设置被临时改过，自动改回失败，已交给我们这边去改回。\n"
-            f"终末地设置文件：{master}\n"
-            f"临时改动前的开关记录（读不出来）：{record}\n"
-            "我们这边改好后会删掉这份记录，补跑才会再用；在那之前补跑不再改终末地的设置。")
-
-
-def rerun_body(reran: list[str]) -> str:
-    return "、".join(reran) + " 已单独开跑"
 
 
 # Logger name -> what that part of the relay is called in a notification.
@@ -989,11 +876,6 @@ _RELAY_PARTS = {
     "ark.procwatch": "关机防护", "ark.winproc": "程序管理", "ark.ak_activity": "明日方舟活动提醒", "ark.friend_events": "好友微信提醒",
     "ark.app": "中继主程序", "ark.app.stop": "中继停止命令", "ark.app.stop_push": "关机前状态推送",
 }
-
-
-def relay_part(where: str) -> str:
-    """The plain name of the part of the relay a logger name stands for."""
-    return _RELAY_PARTS.get(where, "一个不常见的部分")
 
 
 # The AUTO-MAS settings the relay reads (ark_relay/core/mascontract.py CONTRACT), by feature:
@@ -1103,10 +985,6 @@ def shiftcheck_debug_on(until: str) -> str:
     return f"开着，到 {until}，这期间跑完不关机"
 
 
-def shiftcheck_test_window_on(since: str) -> str:
-    return f"{since or '时刻没记'} 起开着，这期间跑的记录不进日报正文"
-
-
 def shiftcheck_summary(shift: str, total: int, bad: list, unread: list, notes: list = ()) -> str:
     """The one line for a shift. `bad` / `unread` are [(item, what was found)] of the
     items that did not hold / could not be judged; `notes` the owner's own switches
@@ -1162,14 +1040,14 @@ RELAY_ERROR_TAIL = "已交给我们这边去修。"
 
 def relay_error_body(where: str, what: str, at: str = "", fault: dict | None = None) -> str:
     """单条中继报错推群正文：`fault` 为源头活异常提取的结构化字典，缺省时兼容旧文本分类。"""
-    return f"中继自己报错了{'（' + at + '）' if at else ''}，出在「{relay_part(where)}」。{_said(what, fault=fault)}\n" + RELAY_ERROR_TAIL
+    return f"中继自己报错了{'（' + at + '）' if at else ''}，出在「{_RELAY_PARTS.get(where, "一个不常见的部分")}」。{_said(what, fault=fault)}\n" + RELAY_ERROR_TAIL
 
 
 def relay_error_line(where: str, what: str, at: str, fixed_in: str = "", fixed_what: str = "",
                      fault: dict | None = None) -> str:
     """合包推送里的单条报错行：发生时间、模块名、复发标记与白话原因。"""
     again = (f"，v{fixed_in} 修过的又出现了" + (f"（当时修的是：{fixed_what}）" if fixed_what else "")) if fixed_in else ""
-    return f"· {at}，出在「{relay_part(where)}」{again}。{_said(what, fault=fault)}"
+    return f"· {at}，出在「{_RELAY_PARTS.get(where, "一个不常见的部分")}」{again}。{_said(what, fault=fault)}"
 
 
 def relay_errors_merged(title: str, n: int) -> str:
@@ -1458,7 +1336,7 @@ def relay_error_recurred_body(where: str, what: str, at: str = "", fixed_what: s
                               fault: dict | None = None) -> str:
     when = f"（{at}）" if at else ""
     fixed = f"当时修的是：{fixed_what}。" if fixed_what else ""
-    return (f"一种已经修过的错又出现了{when}，出在「{relay_part(where)}」。{fixed}{_said(what, fault=fault)}\n"
+    return (f"一种已经修过的错又出现了{when}，出在「{_RELAY_PARTS.get(where, "一个不常见的部分")}」。{fixed}{_said(what, fault=fault)}\n"
             "修过的毛病又犯了，已交给我们这边去查为什么没修住。")
 
 
@@ -1474,19 +1352,10 @@ def relay_faults_section(rows: list) -> str:
         ]
         fault = r.get("fault") if isinstance(r.get("fault"), dict) else None
         said = format_fault_reason(str(r.get("line") or ""), fault=fault)
-        lines.append(f"· {relay_part(str(r.get('where') or ''))}：{said}" + (f"（{n} 次）" if n > 1 else "") + f"｜{'；'.join(tags)}")
+        lines.append(f"· {_RELAY_PARTS.get(str(r.get('where') or ''), "一个不常见的部分")}：{said}" + (f"（{n} 次）" if n > 1 else "") + f"｜{'；'.join(tags)}")
     if len(rows) > 10:
         lines.append(f"· 另外还有 {len(rows) - 10} 种，见中继日志")
     return "中继自己记下的报错\n" + "\n".join(lines)
-
-
-def watch_lost_body() -> str:
-    return ("脚本跑完的结果暂时要等到下一次定时检查才处理（最长一小时），不再是一跑完就处理。"
-            "中继会自己反复尝试恢复；这条已交给我们这边，一直没恢复就由我们这边去修。")
-
-
-def automas_down_body(tries: int) -> str:
-    return f"已连续 {tries} 次启动 AUTO-MAS，都没起来，已交给我们这边去查。中继会继续试，间隔每次翻倍。"
 
 
 def automas_boot_down_body() -> str:
@@ -1506,17 +1375,6 @@ def cant_enter_body(script: str, attempts: int, maint: bool, hint: str, quick_se
     return (f"{script} 连试 {attempts} 次都没进游戏（{why}）。\n"
             + (f"官方依据：{hint}\n" if hint else "官方依据：这次没读到官方公告\n")
             + "队列跑完后中继会等开服、更新客户端、再单独补跑它。")
-
-
-def missed_queue_body(late_min: int) -> str:
-    return (f"已经晚了 {late_min} 分钟，今天没有任何该时段的运行记录。\n"
-            "已交给我们这边去查三处：AUTO-MAS 有没有在跑、定时有没有触发、模拟器或游戏起没起来。")
-
-
-def missed_item_body(ran: list[str], kind: str, late_min: int) -> str:
-    return (f"这一轮跑了 {'、'.join(sorted(ran))}，但 {kind} 一次记录都没有，"
-            f"已经晚了 {late_min} 分钟。\n"
-            "队列本身是跑了的，所以不是没开机——是这一项自己没起来。")
 
 
 # AUTO-MAS's own config-check refusals (repo app/task/<type>/manager.py check(), v5.7.0-beta.4),
@@ -1635,30 +1493,6 @@ def shift_no_result_body(queue: str, due, now, missing: str, limit_min: int, sla
             f"{_overrun_basis(limit_min, days)}，{_restart_note(restarted)}按 {limit_min} + {slack_min} 分钟算早该跑完了。")
 
 
-def estop_farm_left_body(farm: str, stopped: str) -> str:
-    """The red button could not end the echo farm (redbutton.emergency_stop)."""
-    return (f"刷声骸没结束{farm}。中继几分钟后会把鸣潮的脚本重新开起来，"
-            f"已交给我们这边去结束刷声骸。其余已停：{stopped}")
-
-
-def estop_not_clean_body(left: str, stopped: str, farm: str) -> str:
-    """The red button's stop rounds left something running (redbutton.emergency_stop)."""
-    return (f"没停干净：{left}。AUTO-MAS 那边停掉的：{stopped}。"
-            "AUTO-MAS 会把被停掉的队列整队重跑，中继拦不住它；"
-            f"已交给我们这边跑紧急停止的脚本，它会先把中继停掉再停其余的{farm}")
-
-
-def echo_farm_game_left(names: list[str]) -> str:
-    """echofarm.stop_okww: the game was still up after the desktop kill."""
-    return "；**游戏没关掉（" + "、".join(names) + "），已交给我们这边去关**"
-
-
-def echo_farm_stop_unconfirmed(names: list[str]) -> str:
-    """echofarm.stop_okww: its time ran out before a look found the desktop clean."""
-    return ("；**到时间还没确认关干净，最后一次看还开着的是：" + "、".join(names)
-            + "，已交给我们这边去关**")
-
-
 def echo_farm_level(read: "tuple[str, str] | None", name: str) -> str:
     """echofarm._finish: the level the game showed on the boss (echofarm.level_since),
     never the configured one - the game keeps its own where no level page appears."""
@@ -1695,11 +1529,6 @@ def echo_farm_drops(drops: "dict | None", stat: str, sonata: str = "") -> str:
     return f"；这一趟捡到声骸 {drops['总捡']} 个，其中「{stat}」{drops.get(stat, 0)} 个{unread}"
 
 
-def echo_farm_no_claim_left(path: str) -> str:
-    """echofarm.finish: the no-claim marker of the farm could not be deleted."""
-    return f"；**不领奖标记没删掉，周本会不领奖，已交给我们这边去删 {path}**"
-
-
 def echo_farm_boss_not_back(wrote: bool) -> str:
     """echofarm.finish: the boss the farm set is still in OK-WW's config. `wrote` is
     False when the file could not be written at all."""
@@ -1707,26 +1536,11 @@ def echo_farm_boss_not_back(wrote: bool) -> str:
     return f"；**刷声骸用的 Boss 设置{did}，明早的周本会去打今晚刷声骸的那个 Boss，已交给我们这边去改回**"
 
 
-def okww_autostart_not_restored(was_on: bool) -> str:
-    """preupdate_okww: OK-WW's start-the-game-on-launch switch was not put back (a WARNING)."""
-    return (f"预更新：OK-WW 的「启动时自动开游戏」没能改回原来的（{'开' if was_on else '关'}），"
-            "已交给我们这边去改回 OK-WW 的基本设置")
-
-
 SKIP_MARK_BROKEN = "跳过模式的恢复标记损坏，已清除；已交给我们这边去查队列要不要恢复"
-
-
-def skip_restore_failed(queue: str, detail: str) -> str:
-    """modes: putting a skipped queue back on did not take."""
-    return f"跳过「{queue}」后恢复失败：{detail}；已交给我们这边去查"
 
 
 # Why the make-up leaves the Endfield settings alone (makeup.stash_first / _prepare_maaend).
 MAKEUP_WAIT_FOR_US = "等我们这边改回"
 MAKEUP_RESTORE_PENDING = "上次临时改过的终末地设置还没改回，" + MAKEUP_WAIT_FOR_US
-
-
-def makeup_restore_skipped(err: str) -> str:
-    return f"上次临时改过的终末地设置没能自动改回（{err or MAKEUP_WAIT_FOR_US}），这次不补"
 
 

@@ -622,12 +622,12 @@ def stop_okww(sleep=time.sleep, clock=time.monotonic) -> str:
     _kill_on_desktop(pids=okww_python_pids(left()) or ())
     for _ in range(10):
         if clock() >= end:
-            return texts.echo_farm_stop_unconfirmed(still)
+            return "；**到时间还没确认关干净，最后一次看还开着的是：" + "、".join(still) + "，已交给我们这边去关**"
         still = game_alive(left())
         if not still:
             return ""
         sleep(1)
-    return texts.echo_farm_game_left(still)
+    return "；**游戏没关掉（" + "、".join(still) + "），已交给我们这边去关**"
 
 
 # Every field start() changes; all of them have to read back after the farm.
@@ -837,7 +837,7 @@ def _stop_and_restore(cfg, saved, *, fresh_master: bool) -> "tuple[str, object]"
     note = stop_okww() or ""
     _set_no_claim(False)
     if no_claim_on():
-        note += texts.echo_farm_no_claim_left(NO_CLAIM)
+        note += f"；**不领奖标记没删掉，周本会不领奖，已交给我们这边去删 {NO_CLAIM}**"
     path = _cfg_path(getattr(cfg, "okww_dir", None) or os.environ.get("ARK_OKWW_DIR"))
     if fresh_master and path and path.is_file():
         fresh = _truth(cfg, path)

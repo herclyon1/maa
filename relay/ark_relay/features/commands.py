@@ -915,7 +915,7 @@ def apply_command(cmd: dict) -> tuple[bool, str]:
 
     # Gate ②: mutating actions must carry the operator's confirmation.
     if action in MUTATING and not cmd.get("confirmed"):
-        return False, texts.action_needs_confirm(action)
+        return False, f"「{texts.action_name(action)}」需要人工确认，未确认前不执行"
 
     try:
         if action == "set_stage":

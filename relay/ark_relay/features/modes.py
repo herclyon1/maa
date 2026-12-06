@@ -951,7 +951,7 @@ def _maybe_restore(state_dir: Path, automas_dir: Path | None,
         from ark_relay.features import queues  # noqa: PLC0415
         ok, detail = queues.apply(Path(automas_dir), queue, enabled=True)
         if not ok:
-            msg = texts.skip_restore_failed(queue, detail)
+            msg = f"跳过「{queue}」后恢复失败：{detail}；已交给我们这边去查"
             _skip_receipt(state_dir, "unskip_today", False, msg)
             out.append(msg)
             continue

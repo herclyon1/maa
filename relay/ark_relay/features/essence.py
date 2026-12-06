@@ -603,7 +603,7 @@ def _alarm_followup(state_dir, d: str, fup: dict, why: str, at: datetime) -> Non
     _write_followup(state_dir, d, fup)
     left = fup.get("sanity_left")
     left_i = int(left) if isinstance(left, int) and not isinstance(left, bool) else 0
-    body = texts.essence_followup_failed(left_i, why)
+    body = f"基质刷取已切成随机地区刷垫子，还剩 {left_i} 点理智，原本要单跑一次刷掉，但没安排下去：{why}。剩余理智等下一班再刷"
     log.warning("%s", body, extra=errwatch.alarm(texts.ESSENCE_FOLLOWUP_FAILED, body))
 
 

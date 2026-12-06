@@ -1102,7 +1102,7 @@ def _stage_reenable_maaend(cfg, notifier, log) -> None:
     try:
         from ark_relay.features import gameupdate as _gu3  # noqa: PLC0415
         if shape := _gu3.spmed_check(cfg):
-            notifier.send(texts.SPMED_UNRECOGNISED, texts.spmed_unrecognised_body(shape), alert=True)
+            notifier.send(texts.SPMED_UNRECOGNISED, f"终末地 MaaEnd 里，{texts._SPMED_WHY.get(shape, texts._SPMED_WHY['unknown'])}，中继没法确认加强剂还能不能用上。应急理智加强剂一直开着，中继不会关它。已交给我们这边去认这种写法，并核对终末地下一次跑完有没有用掉加强剂；中继每次开机都会再查，认不出就再报。", alert=True)
     except Exception:
         log.exception("检查应急理智加强剂那段出错")
     try:

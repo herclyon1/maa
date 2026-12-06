@@ -343,7 +343,7 @@ The loop's timeout stays, because some of what tick() does is genuinely
         elif down >= procwatch.OUTAGE_ALARM_SECONDS:
             self.lost_told = True
             self.log.info("目录变更通知断了 %s 还没重建（%s），报到群里", wmi_diag._span(down), self.lost_why)
-            self.notifier.send(texts.WATCH_LOST, texts.watch_lost_body(), alert=True)
+            self.notifier.send(texts.WATCH_LOST, "脚本跑完的结果暂时要等到下一次定时检查才处理（最长一小时），不再是一跑完就处理。中继会自己反复尝试恢复；这条已交给我们这边，一直没恢复就由我们这边去修。", alert=True)
         elif not self._loss_warned:
             from ark_relay.features import errwatch  # noqa: PLC0415
             self._loss_warned = True
@@ -932,7 +932,7 @@ Two of the four things that can wake the loop live here: the backend dying,
             # The give-up: REVIVE_ALERT_AFTER revivals and no backend. Not
             # recovered, so the group, with the exit that started it when there was one.
             self.revive_alerted = True
-            body = texts.automas_down_body(self.revive_failures)
+            body = f"已连续 {self.revive_failures} 次启动 AUTO-MAS，都没起来，已交给我们这边去查。中继会继续试，间隔每次翻倍。"
             if self.gone is not None:
                 body += "\n起因：" + self._gone_line()
                 self.gone["decided"] = True

@@ -398,7 +398,7 @@ def maybe_run(eng, now: "datetime | None" = None) -> bool:
         _write(state_dir, day, rec)
         log.info("鸣潮活跃晚班补：没派下去（第 %d 次，%s）", tries, msg)
         if rec["result"] == "gave_up":
-            _alarm(eng, day, rec, texts.activity_topup_not_dispatched(tries, msg))
+            _alarm(eng, day, rec, f"晚班派了 {tries} 次都没派下去（{msg}）")
         return False
     from ark_relay.core import engine  # noqa: PLC0415
     engine.forget_scripts_cache()
@@ -429,7 +429,7 @@ def _missed(eng, now: datetime) -> None:
     rec = read(eng.cfg.state_dir, today)
     sent = _at(rec.get("dispatched_at"))
     if rec.get("result") == "dispatched" and sent is not None and now - sent > STALE:
-        _alarm(eng, today, rec, texts.activity_topup_no_record(sent))
+        _alarm(eng, today, rec, f"晚班 {sent:%H:%M} 派下去了，过了两个小时还没有这一趟的记录")
     yday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
     old = read(eng.cfg.state_dir, yday)
     if old.get("result") in ("booked", "couldnt_run", "dispatched"):

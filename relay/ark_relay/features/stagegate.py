@@ -941,7 +941,7 @@ def _alarm(cfg, notifier, queue: str, due: datetime) -> None:
     stage, why = row.get("stage", ""), row.get("why", "")
     if row.get("alarm_only"):
         title = texts.stage_gate_warn(queue)
-        errs = notifier.send(title, texts.stage_gate_warn_body(queue, stage, why), alert=True)
+        errs = notifier.send(title, f"明日方舟{queue}开跑前核到关卡 {stage} MAA 走不到（{why}）。MAA 照跑，会被它拒掉；换一关，或等 MAA 更新关卡资料。", alert=True)
         what = "MAA 照跑"
     else:
         pulled = None if row.get("absent") else row.get("pulled") is True

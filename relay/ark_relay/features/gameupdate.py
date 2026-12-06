@@ -705,7 +705,7 @@ def _rerun_script(cfg, now: datetime, dispatch, script: str,
         return
     rerun, why = rerun_verdict(cfg.state_dir, now, script)
     if why and notes is not None:
-        notes.append(texts.update_rerun_refused(script, why))
+        notes.append(f"{script}：客户端更新好了，这一轮不再整轮补跑：{why}")
     if rerun and dispatch is not None:
         ok, msg = dispatch(script)
         log.info("游戏更新：补跑 %s → %s", script, msg)

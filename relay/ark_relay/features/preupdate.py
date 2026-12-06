@@ -1694,7 +1694,7 @@ def run_okww(okww_dir: Path | None,
             back = _okww_autostart(root, was)   # put it back as we found it
             if back is None:
                 from ark_relay.core import texts  # noqa: PLC0415
-                log.warning("%s", texts.okww_autostart_not_restored(bool(was)))
+                log.warning("%s", f"预更新：OK-WW 的「启动时自动开游戏」没能改回原来的（{'开' if was else '关'}），已交给我们这边去改回 OK-WW 的基本设置")
             elif clean:
                 _memo_drop(memo)
 

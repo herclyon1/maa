@@ -362,7 +362,7 @@ def _push_undone(eng, rec: RunRecord, msg: str, page: str) -> tuple[str, list]:
     # Settings reset to defaults is said as such, not as 「没干完」 (outcome.summarize).
     if texts.outcome_settings_only(msg):
         title = texts.unresolved_settings(game, shift)
-        first = texts.unresolved_settings_head(game, shift, undone_label(msg), page)
+        first = texts._with_page(f"{game}{shift}跑完了，但新版本把设置重置成了默认值" + (f"：{u}" if (u := undone_label(msg)) else "") + "，这一类不补跑", page)
     else:
         title = texts.unresolved_undone(game, shift)
         first = texts.unresolved_undone_head(game, shift, undone_label(msg), page,
@@ -442,9 +442,8 @@ def _push_unverified(eng, rec: RunRecord) -> None:
         _, shift = where(eng, rec)
         game = core._game(rec.script)
         page = _ship_evidence(eng, rec)
-        head = texts.unverified_alarm_head(game, shift, "、".join(items),
-                                           _unverified_why(rec.script, items, entries), page)
-        body = (head + texts.unverified_trail_lines(_trail_whys(rec, items, entries))
+        head = texts._with_page(f"{game}{shift}：{'、'.join(items)} 程序说做完了，但游戏里拿不出证据（{_unverified_why(rec.script, items, entries)}），不算完成，已交给我们这边去查", page)
+        body = (head + "".join(f"· {t}：{why}\n" for t, why in _trail_whys(rec, items, entries) if why)
                 + ("" if page else texts.EVIDENCE_NOT_SHIPPED + "\n"))
         key = f"{rec.script}:{rec.run_id}:{'、'.join(items)}"
         # Which record's booking sent it: a record replayed after its handling broke
@@ -937,7 +936,7 @@ def _healed_title(eng, rec: RunRecord, day: str) -> str:
         if after_makeup(eng, rec)[0] == PASSED:
             return texts.makeup_passed(GAME[rec.script], where(eng, rec)[1])
     if core.episode_kinds(eng.state.read_ledger(day)).get(rec.run_id) == "update":
-        return texts.healed_after_update(rec.script)
+        return f"⚠️ {rec.script} 更新时失败过，重跑后成功"
     return texts.self_healed(rec.script)
 
 
@@ -1190,7 +1189,7 @@ def _check_missed_runs(eng, now: datetime | None = None,
                 continue
             late = int((now - due).total_seconds() // 60)
             title, body = core.format_missing(texts.not_run(q['name']), due,
-                                              texts.missed_queue_body(late))
+                                              f"已经晚了 {late} 分钟，今天没有任何该时段的运行记录。\n已交给我们这边去查三处：AUTO-MAS 有没有在跑、定时有没有触发、模拟器或游戏起没起来。")
             if not (errs := eng.notifier.send(title, body, alert=True)):
                 _settle(eng, day, key)
                 _log_missed.warning("🔌 %s 该跑没跑，已告警", q["name"],
@@ -1256,7 +1255,7 @@ def _check_partial_queues(eng, now: datetime, day: str,
                 continue
             late = int((now - due).total_seconds() // 60)
             title, body = core.format_missing(texts.not_run_in(kind, q['name']), due,
-                                              texts.missed_item_body(list(ran), kind, late))
+                                              f"这一轮跑了 {'、'.join(sorted(ran))}，但 {kind} 一次记录都没有，已经晚了 {late} 分钟。\n队列本身是跑了的，所以不是没开机——是这一项自己没起来。")
             if not (errs := eng.notifier.send(title, body, alert=True)):
                 _settle(eng, due_day, key)
                 _log_missed.warning("🔌 %s 缺项：%s 没跑，已告警", q["name"], kind,

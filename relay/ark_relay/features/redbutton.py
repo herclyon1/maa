@@ -358,7 +358,7 @@ def estop(sleep=None, state_dir=None, cfg=None) -> tuple[bool, str]:
     head = "、".join(stopped) if stopped else "AUTO-MAS 那边一个都没停到"
     farm = f"。{farm}" if farm else ""
     if not farm_ok:
-        return False, texts.estop_farm_left_body(farm, head)
+        return False, f"刷声骸没结束{farm}。中继几分钟后会把鸣潮的脚本重新开起来，已交给我们这边去结束刷声骸。其余已停：{head}"
     if alive or live is None or live:
         left = []
         if alive:
@@ -367,7 +367,7 @@ def estop(sleep=None, state_dir=None, cfg=None) -> tuple[bool, str]:
             left.append("问不到 AUTO-MAS 还有没有任务在跑")
         elif live:
             left.append("AUTO-MAS 还记着有任务在跑：" + "、".join(label for _, label in live))
-        return False, texts.estop_not_clean_body("；".join(left), head, farm)
+        return False, f"没停干净：{'；'.join(left)}。AUTO-MAS 那边停掉的：{head}。AUTO-MAS 会把被停掉的队列整队重跑，中继拦不住它；已交给我们这边跑紧急停止的脚本，它会先把中继停掉再停其余的{farm}"
     return True, f"已停一切：{head}；脚本和游戏都确认没了，AUTO-MAS 也没有在跑的任务了{farm}"
 
 

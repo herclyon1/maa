@@ -37,7 +37,7 @@ _NOTE_TLS = threading.local()
 
 
 def is_hold_exempt(title: str) -> bool:
-    return title.startswith(_HOLD_EXEMPT_PREFIXES) or texts.is_cant_enter(title)
+    return title.startswith(_HOLD_EXEMPT_PREFIXES) or (title.startswith("⏸ ") and " 进不了游戏" in title)
 
 _TIMEOUT = 20
 _RETRIES = 3

@@ -366,7 +366,7 @@ def format_failure(rec: RunRecord, diagnosis: str = "") -> tuple[str, str]:
     lines.append("· " + _fmt_failed(rec.failed_tasks, causes=raw.get("maaend_fail_causes")))
     # collector_maa: MAA refused a task of its queue; the same config will be refused again.
     if rejected := raw.get("maa_config_rejected"):
-        lines.append("· " + texts.maa_rejected_line(rejected))
+        lines.append("· " + f"MAA 不接受这份配置：{rejected}")
     # 0 only when the log was read and covers the queue (collector_maa._maa_fights);
     # a missing count is unknown and says nothing.
     if raw.get("fight_count") == 0 and not raw.get("sanity_spent") and not rec.drops:
@@ -394,11 +394,11 @@ def _claim_block(claim: dict) -> list[str]:
     for task, part in (claim or {}).items():
         if not isinstance(part, dict):
             continue
-        out += ["", texts.claim_lines_head(task), texts.CLAIM_LINES_RUN, *(part.get("run") or [])]
+        out += ["", f"{task}：点了确认领取之后任务失败，没看到仓储已满的提示。", texts.CLAIM_LINES_RUN, *(part.get("run") or [])]
         if part.get("fw"):
             out += [texts.CLAIM_LINES_FW, *part["fw"]]
         else:
-            out.append(texts.claim_lines_fw_none(part.get("fw_why") or "没有"))
+            out.append(f"同一段时间的终末地框架日志：没读到（{part.get('fw_why') or '没有'}）")
     return out
 
 

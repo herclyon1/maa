@@ -321,7 +321,7 @@ class Watchdog:
         # when that alarm really reached it (errwatch.group_pushed), as in _end.
         pushed = {}
         try:
-            errs = self.notifier.send(texts.MAAEND_WATCH_BLIND, texts.maaend_watch_blind_body(minutes), alert=True)
+            errs = self.notifier.send(texts.MAAEND_WATCH_BLIND, f"MaaEnd 已经跑了 {minutes} 分钟，看门狗一行运行日志（debug\\maafw.log）都没读到。\n读不到日志说明不了 MaaEnd 卡没卡，所以这次不结束它；已交给我们这边去查这个日志还在不在原处。", alert=True)
             from ark_relay.features import errwatch  # noqa: PLC0415
             pushed = errwatch.group_pushed(texts.MAAEND_WATCH_BLIND, errs, self.notifier)
         except Exception:

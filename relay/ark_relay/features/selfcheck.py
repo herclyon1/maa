@@ -68,7 +68,7 @@ def judge(annihilation_line: "str | None", skip_armed: "bool | None", debug_on: 
         out.append(Check(texts.SHIFTCHECK_DEBUG, True, texts.shiftcheck_debug_on(debug_until) if debug_on else ""))
     still = [w for w in windows if isinstance(w, dict) and w.get("until") is None]
     out.append(Check(texts.SHIFTCHECK_TEST_WINDOW, not still,
-                     texts.shiftcheck_test_window_on(str(still[0].get("since") or "")) if still else ""))
+                     f"{str(still[0].get('since') or '') or '时刻没记'} 起开着，这期间跑的记录不进日报正文" if still else ""))
     return out
 
 
@@ -936,7 +936,7 @@ def daily_lines(day: str, log_text: str) -> list[str]:
     out = []
     if errors:
         hhmm, name, msg = errors[0]
-        part = texts.relay_part(name)
+        part = texts._RELAY_PARTS.get(name, "一个不常见的部分")
         # 统一走结构化人话错误原因格式化，禁止回退到旧盲盒文案
         said = texts.format_fault_reason(msg[:240])
         out.append(f"· 中继今天报错 {len(errors)} 条，第一条 {hhmm} 出在「{part}」：{said}")

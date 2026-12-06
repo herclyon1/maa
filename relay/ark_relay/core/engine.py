@@ -850,7 +850,7 @@ class Engine:
                 for n in notes:
                     self.notifier.send(texts.GAME_UPDATE, n)
                 if reran:
-                    self.notifier.send(texts.RERUN_AFTER_UPDATE, texts.rerun_body(reran))
+                    self.notifier.send(texts.RERUN_AFTER_UPDATE, "、".join(reran) + " 已单独开跑")
                 if problems:
                     # A group alarm, each time.
                     from ark_relay.features import errwatch  # noqa: PLC0415

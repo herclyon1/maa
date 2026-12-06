@@ -557,7 +557,7 @@ def _stamp_restore_failed(
                  "master": str(f), "narrow": str(nf)}
         logger.warning("%s：终末地母本临时改过，记录和备份都读不出来，没法自动改回（%s）", label, nf)
     if not stamp.get("alerted") and notifier is not None:
-        errs = notifier.send(alert_title, texts.makeup_restore_failed_body(str(f), str(nf)), alert=True)
+        errs = notifier.send(alert_title, f"终末地设置被临时改过，自动改回失败，已交给我们这边去改回。\n终末地设置文件：{f}\n临时改动前的开关记录（读不出来）：{nf}\n我们这边改好后会删掉这份记录，补跑才会再用；在那之前补跑不再改终末地的设置。", alert=True)
         stamp["alerted"] = not errs
     try:
         bfile.parent.mkdir(parents=True, exist_ok=True)
@@ -731,7 +731,7 @@ def maa_round_work_done(read_ledger, last: dict, *, downtime: bool = False) -> s
         # Why not, in the rule's own order. MAA refused the config (collector_maa):
         # the same config run again is refused again, whatever else is on record.
         if rejected := raw.get("maa_config_rejected"):
-            return texts.makeup_config_rejected(rejected)
+            return f"MAA 不接受这份配置（{rejected}），原样补跑还是一样"
         worked = _collector_maa.work_evidence(raw)
         # A fight count of 0 means the log was read and shows no fight; a missing
         # one (log unreadable) does not clear the attempt.
@@ -743,9 +743,9 @@ def maa_round_work_done(read_ledger, last: dict, *, downtime: bool = False) -> s
             # missing count means nothing). Still no make-up: only a round that
             # never got going is run again.
             if raw.get("fight_count") == 0 and not worked:
-                return texts.makeup_no_fight(what)
+                return f"失败的不只是开始唤醒或连模拟器（{what}），日志里这一轮一仗都没打"
             if not worked:
-                return texts.makeup_unsure(what)
+                return f"失败的不只是开始唤醒或连模拟器（{what}），拿不准有没有打过仗"
             # The record shows work: say that, not "unsure".
         return "这一轮已经开始干活（" + "、".join(worked) + "），再跑一遍会再吃一份理智药"
     return ""
@@ -991,7 +991,7 @@ def _prepare_maaend(eng, rec, ent: dict, now: datetime) -> tuple[bool, dict]:
         if err or broken(cfg.state_dir) or narrow_file(cfg.state_dir).exists():
             from ark_relay.core import texts  # noqa: PLC0415
             ent.update(result=GAVE_UP, tasks=[WHOLE_MAAEND],
-                       note=texts.makeup_restore_skipped(err))
+                       note=f"上次临时改过的终末地设置没能自动改回（{err or texts.MAKEUP_WAIT_FOR_US}），这次不补")
             return False, ent
     tasks, note = [WHOLE_MAAEND], ""
     if bag_full((rec.raw or {}).get("maaend_fail_causes")):

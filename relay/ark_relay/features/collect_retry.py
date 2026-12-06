@@ -1169,7 +1169,7 @@ def maybe_run(eng, now: datetime | None = None, day: str | None = None) -> bool:
                           + "、".join(route_label(r, zh) for r in routes), state_dir=state_dir)
     elif rec:
         errs = eng.notifier.send(texts.COLLECT_RECURRENT,
-                                 body + "\n" + texts.collect_recurrent_body([route_label(r, zh) for r in rec]),
+                                 body + "\n" + ("连续两天补跑都失败的：" + "、".join(route_label(r, zh) for r in rec) + "。这不像偶发，中继不再自动重试这几条；已交给我们这边带上证据包整理成上游问题报告。对外发帖要你点头，发出去之前会先问你。"),
                                  alert=True)
         log.warning("自动采集补跑：%s 连续两天补跑失败（复发性）", "、".join(route_label(r, zh) for r in rec),
                     extra=errwatch.group_pushed(texts.COLLECT_RECURRENT, errs, eng.notifier))
