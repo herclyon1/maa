@@ -671,8 +671,8 @@ def _part_daily_and_techlog():
            "raw": {"tasks_done": ["赠送干员礼物", "日常奖励领取"], "tasks_trail_miss": 1,
                    "tasks_trail": {"赠送干员礼物": {"found": False, "unread": True}}, "tasks_evidence": {"日常奖励领取": "获得 x"}}}
     t_unv, _ = core.format_daily("2026-11-08", [unv])
-    check("未核实项不报全绿", (core.day_unjudged_items([unv]), core.day_unverified_items([unv]), "今日日报" in t_unv and "全绿" not in t_unv),
-          ([], [("MaaEnd", ["赠送干员礼物"])], True))
+    check("未核实项不报全绿", (core.day_unverified_items([unv]), "今日日报" in t_unv and "全绿" not in t_unv),
+          ([("MaaEnd", ["赠送干员礼物"])], True))
 
     es09 = json.loads((fx / "daily-2026-09-09.json").read_text(encoding="utf-8"))
     for e in es09:

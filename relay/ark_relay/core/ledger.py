@@ -786,14 +786,6 @@ def day_unverified_items(entries: list[dict]) -> list[tuple[str, list[str]]]:
     return out
 
 
-def day_unjudged_items(entries: list[dict]) -> list[str]:
-    """Always empty since Wave-2: a MaaEnd task MaaFW's log did not cover is unbacked
-    from its first run (day_unverified_items), no longer left unjudged for a run.
-    Kept only for report.py's call (package B drops it in the Stage 2 merge)."""
-    _ = entries
-    return []
-
-
 def day_unverified(entries: list[dict]) -> list[tuple[str, int]]:
     """[(script, n)]: how many day_unverified_items each game has."""
     return [(s, len(items)) for s, items in day_unverified_items(entries)]

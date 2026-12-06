@@ -773,11 +773,9 @@ class ShutdownFSM(StateMachine):
     - 正常支路：严格按 1..16 顺序评估全部门禁，全部通过才转入 go。
     """
 
-    # ---- 状态定义 ----
     start = State(initial=True)
     hardlock_branch = State()
     normal_branch = State()
-
     off = State(final=True)
     issued = State(final=True)
     cancelled = State(final=True)
@@ -789,84 +787,39 @@ class ShutdownFSM(StateMachine):
 
     # ---- 1. 顶层分流（严格优先级：off -> _shutdown_issued -> hardlock -> normal） ----
     route = (
-        start.to(off, cond="g_off", on="a_off")
-        | start.to(cancelled, cond="g_issued_cancelled", on="a_issued_cancelled")
-        | start.to(not_down, cond="g_issued_not_down", on="a_issued_not_down")
-        | start.to(issued, cond="g_issued_waiting", on="a_issued_waiting")
+        start.to(off, cond="g_off")
+        | start.to(cancelled, cond="g_issued_cancelled")
+        | start.to(not_down, cond="g_issued_not_down")
+        | start.to(issued, cond="g_issued_waiting")
         | start.to(hardlock_branch, cond="g_hardlock_active")
         | start.to(normal_branch)
     )
 
-    # ---- 2. 硬锁支路（GO_CUT 08:25-08:40 必须排在 debug_active 与 alarm_hold_info 之前！） ----
+    # ---- 2. 硬锁支路 / 3. 正常支路（进入分支时严格按优先级顺序求值并写入 self.verdict） ----
     eval_hardlock = (
-        hardlock_branch.to(hardlock_hold, cond="hl_boot_unknown", on="a_hl_boot_unknown")
-        | hardlock_branch.to(hardlock_hold, cond="hl_manual_boot", on="a_hl_manual_boot")
-        | hardlock_branch.to(hold, cond="g_uptime_short", on="a_uptime")
-        | hardlock_branch.to(hold, cond="g_scripts_running", on="a_running")
-        | hardlock_branch.to(go_cut, cond="hl_before_power_cut", on="a_hl_go_cut")
-        | hardlock_branch.to(hardlock_hold, cond="hl_debug_active", on="a_hl_debug")
-        | hardlock_branch.to(hardlock_hold, cond="hl_alarm_hold", on="a_hl_alarm_hold")
-        | hardlock_branch.to(go, on="a_hl_go")
+        hardlock_branch.to(hardlock_hold, cond="is_hl_hold")
+        | hardlock_branch.to(hold, cond="is_hold")
+        | hardlock_branch.to(go_cut, cond="is_go_cut")
+        | hardlock_branch.to(go)
     )
-
-    # ---- 3. 正常支路（严格锁定 BLOCKER-05 的 1..16 门禁先后顺序，绝不可排反） ----
-    eval_normal = (
-        normal_branch.to(hold, cond="n01_not_shift", on="a_n01_not_shift")
-        | normal_branch.to(hold, cond="n02_boot_imminent", on="a_n02_boot_imminent")
-        | normal_branch.to(hold, cond="g_uptime_short", on="a_uptime")
-        | normal_branch.to(hold, cond="n04_makeup_in_flight", on="a_n04_makeup_in_flight")
-        | normal_branch.to(hold, cond="g_scripts_running", on="a_running")
-        | normal_branch.to(hold, cond="n06_echofarm_current", on="a_n06_echofarm_current")
-        | normal_branch.to(hold, cond="n07_pending_or_skips", on="a_n07_pending_or_skips")
-        | normal_branch.to(hold, cond="n08_updating", on="a_n08_updating")
-        | normal_branch.to(hold, cond="n09_makeup_waiting", on="a_n09_makeup_waiting")
-        | normal_branch.to(hold, cond="n10_activity_holding", on="a_n10_activity_holding")
-        | normal_branch.to(hold, cond="n11_shift_unfixed", on="a_n11_shift_unfixed")
-        | normal_branch.to(hold, cond="n12_report_pending", on="a_n12_report_pending")
-        | normal_branch.to(hold, cond="n13_debug_active", on="a_n13_debug_active")
-        | normal_branch.to(hold, cond="n14_human_skipped", on="a_n14_human_skipped")
-        | normal_branch.to(hold, cond="n15_alarm_hold", on="a_n15_alarm_hold")
-        | normal_branch.to(hold, cond="n16_alarm_skipped", on="a_n16_alarm_skipped")
-        | normal_branch.to(go, on="a_normal_go")
-    )
+    eval_normal = normal_branch.to(hold, cond="is_hold") | normal_branch.to(go)
 
     def __init__(self, eng, now: datetime, *, force_hardlock: bool = False) -> None:
         self.eng = eng
         self.now = now
         self._force_hardlock = bool(force_hardlock)
         self.verdict: Verdict | None = None
-        # 本次单轮判定内的惰性缓存，保证昂贵探针（事件日志/账本/开机时刻）只读一次且纯判定零写盘
         self._stuck_probed = False
         self._stuck_verdict: Verdict | None = None
-        self._hl_booted_loaded = False
-        self._hl_booted: datetime | None = None
-        self._hl_hold: dict | None = None
-        self._normal_ctx_loaded = False
-        self._entries: list[dict] = []
-        self._booted: datetime | None = None
-        self._shift: list[dict] = []
-        self._not_shift_res: tuple[str, str] | None = None
-        self._imminent_why = ""
-        self._makeup_going: list[str] = []
-        self._farm_rec: dict | None = None
-        self._makeup_waiting: list[str] = []
-        self._activity_why = ""
-        self._essence_why = ""
-        self._unfixed: list[str] = []
-        self._skip_loaded = False
-        self._skip_corrupt = False
-        self._skip_key = ""
-        self._raw_skip = ""
-        self._alarm_hold: dict | None = None
         super().__init__()
 
-    # ---- 顶层条件与动作 ----
+    # ---- 顶层守卫 ----
 
     def g_off(self) -> bool:
-        return not self.eng.cfg.shutdown_after_run
-
-    def a_off(self) -> None:
-        self.verdict = Verdict(False, "off", "关机功能没开")
+        if not self.eng.cfg.shutdown_after_run:
+            self.verdict = Verdict(False, "off", "关机功能没开")
+            return True
+        return False
 
     def _probe_issued_stuck(self) -> Verdict | None:
         """已发关机超过 ISSUED_STUCK_MIN（10 分钟）后查系统日志 1075 区分人工取消与关机失败。"""
@@ -902,23 +855,23 @@ class ShutdownFSM(StateMachine):
 
     def g_issued_cancelled(self) -> bool:
         v = self._probe_issued_stuck()
-        return v is not None and v.code == "cancelled"
-
-    def a_issued_cancelled(self) -> None:
-        self.verdict = self._probe_issued_stuck()
+        if v is not None and v.code == "cancelled":
+            self.verdict = v
+            return True
+        return False
 
     def g_issued_not_down(self) -> bool:
         v = self._probe_issued_stuck()
-        return v is not None and v.code == "not-down"
-
-    def a_issued_not_down(self) -> None:
-        self.verdict = self._probe_issued_stuck()
+        if v is not None and v.code == "not-down":
+            self.verdict = v
+            return True
+        return False
 
     def g_issued_waiting(self) -> bool:
-        return bool(self.eng._shutdown_issued)
-
-    def a_issued_waiting(self) -> None:
-        self.verdict = Verdict(False, "issued", "关机命令已经发出去了，机器正在关")
+        if self.eng._shutdown_issued:
+            self.verdict = Verdict(False, "issued", "关机命令已经发出去了，机器正在关")
+            return True
+        return False
 
     def g_hardlock_active(self) -> bool:
         if self._force_hardlock:
@@ -926,236 +879,139 @@ class ShutdownFSM(StateMachine):
         from ark_relay.features import hardlock  # noqa: PLC0415
         return bool(hardlock.active(self.eng.state.dir))
 
-    # ---- 共享基础条件 ----
+    # ---- 分支终态守卫 ----
 
-    def g_uptime_short(self) -> bool:
-        return (self.now - self.eng._started_at).total_seconds() < self.eng.cfg.shutdown_min_uptime
+    def is_hl_hold(self) -> bool:
+        return self.verdict is not None and self.verdict.code == "hardlock-hold"
 
-    def a_uptime(self) -> None:
-        self.verdict = Verdict(False, "uptime", "开机不够久")
+    def is_hold(self) -> bool:
+        return self.verdict is not None and not self.verdict.go
 
-    def g_scripts_running(self) -> bool:
-        return bool(self.eng._scripts_running())
+    def is_go_cut(self) -> bool:
+        return self.verdict is not None and self.verdict.code == _CUT
 
-    def a_running(self) -> None:
-        self.verdict = Verdict(False, "running", "还有脚本或游戏在跑")
+    # ---- 硬锁支路求值（GO_CUT 08:25-08:40 必须排在 debug_active 与 alarm_hold_info 之前） ----
 
-    # ---- 硬锁支路条件与动作 ----
-
-    def _get_hl_booted(self) -> datetime | None:
-        if not self._hl_booted_loaded:
-            self._hl_booted = self.eng._boot_time(self.now)
-            self._hl_booted_loaded = True
-        return self._hl_booted
-
-    def hl_boot_unknown(self) -> bool:
-        return self._get_hl_booted() is None
-
-    def a_hl_boot_unknown(self) -> None:
-        self.verdict = Verdict(False, "hardlock-hold", "硬锁中；" + BOOT_UNKNOWN)
-
-    def hl_manual_boot(self) -> bool:
+    def on_enter_hardlock_branch(self) -> None:
         from ark_relay.features import hardlock  # noqa: PLC0415
-        booted = self._get_hl_booted()
-        return booted is not None and not hardlock.scheduled_boot(booted)
-
-    def a_hl_manual_boot(self) -> None:
-        booted = self._get_hl_booted()
-        self.verdict = Verdict(False, "hardlock-hold",
-                               f"硬锁中；这次是 {booted.astimezone(SERVER_TZ):%m-%d %H:%M} 手动开的机，不关")
-
-    def hl_before_power_cut(self) -> bool:
-        from ark_relay.features import hardlock  # noqa: PLC0415
-        return bool(hardlock.before_power_cut(self.now))
-
-    def a_hl_go_cut(self) -> None:
-        from ark_relay.features import hardlock  # noqa: PLC0415
-        self.verdict = Verdict(True, hardlock.GO_CUT,
-                               f"硬锁中：离 {hardlock.POWER_CUT} 插座断电不到 {hardlock.CUT_LEAD_MIN} 分钟，"
-                               "调试模式和故障留机锁都不再留机，按设计关机")
-
-    def hl_debug_active(self) -> bool:
-        return bool(modes.debug_active(self.eng.state.dir, self.now))
-
-    def a_hl_debug(self) -> None:
-        self.verdict = Verdict(False, "hardlock-hold",
-                               f"硬锁中；调试模式开着（到 {_safe_debug_until(self.eng.state.dir)}），到点就按设计关机")
-
-    def hl_alarm_hold(self) -> bool:
-        self._hl_hold = modes.alarm_hold_info(self.eng.state.dir, self.now)
-        return bool(self._hl_hold)
-
-    def a_hl_alarm_hold(self) -> None:
-        hold = self._hl_hold or {}
-        self.verdict = Verdict(False, "hardlock-hold",
-                               f"硬锁中；故障留机锁开着（留机至 {hold.get('until') or '?'}），到点就按设计关机")
-
-    def a_hl_go(self) -> None:
-        self.verdict = Verdict(True, "go", "硬锁中：定时开机这一轮不跑班，没东西在跑，按设计关机")
-
-    # ---- 正常支路 1..16 条件与动作 ----
-
-    def _ensure_normal_ctx(self) -> None:
-        if not self._normal_ctx_loaded:
-            self._entries = self.eng._recent_entries(self.now)
-            self._booted = self.eng._boot_time(self.now)
-            self._shift = _shift_queues(self.eng, self.now, self._booted) if self._booted is not None else []
-            self._normal_ctx_loaded = True
-
-    def n01_not_shift(self) -> bool:
-        # 门禁 1：_not_shift 必须排在最前——不是排期班次刚跑完（含手动开机/手动触发/测试窗/未落账/已 forfeit）绝不关机
-        self._ensure_normal_ctx()
-        self._not_shift_res = _not_shift(self.eng, self.now, self._entries, self._booted, self._shift)
-        return self._not_shift_res is not None
-
-    def a_n01_not_shift(self) -> None:
-        code, why = self._not_shift_res
-        if code in ("shift-ahead", "shift-running"):
-            self.verdict = Verdict(False, code, f"等排期的那趟跑完再判关机（{why}）")
+        eng, now, sd = self.eng, self.now, self.eng.state.dir
+        booted = eng._boot_time(now)
+        if booted is None:
+            self.verdict = Verdict(False, "hardlock-hold", "硬锁中；" + BOOT_UNKNOWN)
+        elif not hardlock.scheduled_boot(booted):
+            self.verdict = Verdict(False, "hardlock-hold",
+                                   f"硬锁中；这次是 {booted.astimezone(SERVER_TZ):%m-%d %H:%M} 手动开的机，不关")
+        elif (now - eng._started_at).total_seconds() < eng.cfg.shutdown_min_uptime:
+            self.verdict = Verdict(False, "uptime", "开机不够久")
+        elif eng._scripts_running():
+            self.verdict = Verdict(False, "running", "还有脚本或游戏在跑")
+        elif hardlock.before_power_cut(now):
+            self.verdict = Verdict(True, hardlock.GO_CUT,
+                                   f"硬锁中：离 {hardlock.POWER_CUT} 插座断电不到 {hardlock.CUT_LEAD_MIN} 分钟，"
+                                   "调试模式和故障留机锁都不再留机，按设计关机")
+        elif modes.debug_active(sd, now):
+            self.verdict = Verdict(False, "hardlock-hold",
+                                   f"硬锁中；调试模式开着（到 {_safe_debug_until(sd)}），到点就按设计关机")
+        elif hold := modes.alarm_hold_info(sd, now):
+            self.verdict = Verdict(False, "hardlock-hold",
+                                   f"硬锁中；故障留机锁开着（留机至 {hold.get('until') or '?'}），到点就按设计关机")
         else:
-            # 「shift-held」（_forfeited：本班关机被 1075 取消或没关下去）对下游一律按 not-shift 处理
-            self.verdict = Verdict(False, "not-shift", f"不是早班/晚班跑完，不关机（{why}）")
+            self.verdict = Verdict(True, "go", "硬锁中：定时开机这一轮不跑班，没东西在跑，按设计关机")
 
-    def n02_boot_imminent(self) -> bool:
-        self._imminent_why = _boot_imminent(self.eng, self.now)
-        return bool(self._imminent_why)
+    # ---- 正常支路 1..16 门禁求值（严格锁定 BLOCKER-05 顺序） ----
 
-    def a_n02_boot_imminent(self) -> None:
-        self.verdict = Verdict(False, "boot-imminent", self._imminent_why)
-
-    def n04_makeup_in_flight(self) -> bool:
-        from ark_relay.features import makeup  # noqa: PLC0415
-        self._makeup_going = makeup.in_flight(self.eng.cfg.state_dir, self.now)
-        return bool(self._makeup_going)
-
-    def a_n04_makeup_in_flight(self) -> None:
-        self.verdict = Verdict(False, "makeup", f"{'、'.join(self._makeup_going)} 正在补跑")
-
-    def n06_echofarm_current(self) -> bool:
-        from ark_relay.features import echofarm  # noqa: PLC0415
-        try:
-            self._farm_rec = echofarm.current(self.eng.cfg.state_dir)
-        except StateCorruptError as exc:
-            # 状态库损坏时保守拦截普通关机，对外文案走纯白话中文
-            log.error("关机判定读取刷声骸状态失败（%s），保守不关机", exc)
-            self._farm_rec = {"corrupt": True}
-            return True
-        return bool(self._farm_rec)
-
-    def a_n06_echofarm_current(self) -> None:
-        rec = self._farm_rec or {}
-        if rec.get("corrupt"):
-            self.verdict = Verdict(False, "farming", "状态记录暂时读不出，保守不关机")
-            return
-        self.verdict = Verdict(False, "farming",
-                               f"正在刷{rec.get('name') or '声骸'}，刷到 {rec.get('until')} 才收工")
-
-    def n07_pending_or_skips(self) -> bool:
-        from ark_relay.features import makeup  # noqa: PLC0415
-        held = [r for r in self.eng._pending.values() if not makeup.holding(self.eng, r, self.now)]
-        return bool(held or getattr(self.eng, "_unsent_skips", None))
-
-    def a_n07_pending_or_skips(self) -> None:
-        self.verdict = Verdict(False, "pending", "还有告警没推出去")
-
-    def n08_updating(self) -> bool:
-        return bool(self.eng._deferred_update_busy())
-
-    def a_n08_updating(self) -> None:
-        self.verdict = Verdict(False, "updating", "游戏客户端正在更新或重跑")
-
-    def n09_makeup_waiting(self) -> bool:
-        from ark_relay.features import makeup  # noqa: PLC0415
-        self._makeup_waiting = makeup.waiting(self.eng, self.now)
-        return bool(self._makeup_waiting)
-
-    def a_n09_makeup_waiting(self) -> None:
-        self.verdict = Verdict(False, "makeup", f"{'、'.join(self._makeup_waiting)} 补跑还没完")
-
-    def n10_activity_holding(self) -> bool:
+    def _gate10_activity_or_essence(self) -> Verdict | None:
         from ark_relay.features import activity, essence  # noqa: PLC0415
-        self._activity_why = activity.holding(self.eng, self.now)
-        self._essence_why = "" if self._activity_why else essence.holding(self.eng, self.now)
-        return bool(self._activity_why or self._essence_why)
-
-    def a_n10_activity_holding(self) -> None:
-        if self._activity_why:
-            self.verdict = Verdict(False, "makeup", self._activity_why)
-        else:
+        if why := activity.holding(self.eng, self.now):
+            return Verdict(False, "makeup", why)
+        if why := essence.holding(self.eng, self.now):
             # 基质切刷垫子后的单跑补刷紧接在早/晚班之后立即运行，只暂缓关机，跑完照常 D-1010 关机。
-            self.verdict = Verdict(False, "essence-filler", self._essence_why)
+            return Verdict(False, "essence-filler", why)
+        return None
 
-    def n11_shift_unfixed(self) -> bool:
-        self._ensure_normal_ctx()
-        self._unfixed = _shift_unfixed(self._shift, self._entries, _off_shift(self.eng, self._entries))
-        return bool(self._unfixed)
-
-    def a_n11_shift_unfixed(self) -> None:
-        self.verdict = Verdict(False, "shift-failed", "这一班有游戏任务没跑完、还没修好：" + "；".join(self._unfixed))
-
-    def n12_report_pending(self) -> bool:
-        day = self.now.strftime("%Y-%m-%d")
-        cutoff = self.eng._report_cutoff(self.now)
-        if self.now < cutoff:
-            return False
+    def _eval_normal(self) -> Verdict:  # noqa: C901
+        from ark_relay.features import echofarm, makeup  # noqa: PLC0415
+        eng, now, sd = self.eng, self.now, self.eng.state.dir
+        entries = eng._recent_entries(now)
+        booted = eng._boot_time(now)
+        shift = _shift_queues(eng, now, booted) if booted is not None else []
+        # 1. 不是排期班次刚跑完（含手动开机/手动触发/测试窗/未落账/已 forfeit）绝不关机
+        if ns := _not_shift(eng, now, entries, booted, shift):
+            code, why = ns
+            if code in ("shift-ahead", "shift-running"):
+                return Verdict(False, code, f"等排期的那趟跑完再判关机（{why}）")
+            return Verdict(False, "not-shift", f"不是早班/晚班跑完，不关机（{why}）")
+        # 2. 临近下次开机
+        if imminent := _boot_imminent(eng, now):
+            return Verdict(False, "boot-imminent", imminent)
+        # 3. 开机未满最小时长
+        if (now - eng._started_at).total_seconds() < eng.cfg.shutdown_min_uptime:
+            return Verdict(False, "uptime", "开机不够久")
+        # 4. 补跑进行中
+        if going := makeup.in_flight(eng.cfg.state_dir, now):
+            return Verdict(False, "makeup", f"{'、'.join(going)} 正在补跑")
+        # 5. 脚本或游戏在跑
+        if eng._scripts_running():
+            return Verdict(False, "running", "还有脚本或游戏在跑")
+        # 6. 刷声骸进行中（读库异常保守不关机）
         try:
-            sent = self.eng.state.report_sent(day)
+            farm_rec = echofarm.current(eng.cfg.state_dir)
         except StateCorruptError as exc:
-            log.error("关机判定读取日报发送标记失败（%s），保守按未发日报处理不关机", exc)
-            return True
-        return bool(not sent and self.eng.state.read_ledger(day))
-
-    def a_n12_report_pending(self) -> None:
-        self.verdict = Verdict(False, "report", "到点该关机了，但日报还没发出去，继续等")
-
-    def n13_debug_active(self) -> bool:
-        return bool(modes.debug_active(self.eng.state.dir, self.now))
-
-    def a_n13_debug_active(self) -> None:
-        self.verdict = Verdict(False, "debug", "调试模式开着，这一次关机跳过")
-
-    def _ensure_skip_info(self) -> None:
-        if not self._skip_loaded:
-            self._skip_key = self.eng._shutdown_key(self.now)
+            log.error("关机判定读取刷声骸状态失败（%s），保守不关机", exc)
+            return Verdict(False, "farming", "状态记录暂时读不出，保守不关机")
+        if farm_rec:
+            return Verdict(False, "farming",
+                           f"正在刷{farm_rec.get('name') or '声骸'}，刷到 {farm_rec.get('until')} 才收工")
+        # 7. 待推告警或跳过通知未发
+        held = [r for r in eng._pending.values() if not makeup.holding(eng, r, now)]
+        if held or getattr(eng, "_unsent_skips", None):
+            return Verdict(False, "pending", "还有告警没推出去")
+        # 8. 游戏客户端更新/重跑中
+        if eng._deferred_update_busy():
+            return Verdict(False, "updating", "游戏客户端正在更新或重跑")
+        # 9. 等待补跑
+        if waiting := makeup.waiting(eng, now):
+            return Verdict(False, "makeup", f"{'、'.join(waiting)} 补跑还没完")
+        # 10. 活动/基质垫子补刷暂缓
+        if v10 := self._gate10_activity_or_essence():
+            return v10
+        # 11. 本班有未修好失败项
+        if unfixed := _shift_unfixed(shift, entries, _off_shift(eng, entries)):
+            return Verdict(False, "shift-failed", "这一班有游戏任务没跑完、还没修好：" + "；".join(unfixed))
+        # 12. 日报到点未发
+        day = now.strftime("%Y-%m-%d")
+        if now >= eng._report_cutoff(now):
             try:
-                self._raw_skip = modes.shutdown_skipped_raw(self.eng.state.dir)
+                sent = eng.state.report_sent(day)
             except StateCorruptError as exc:
-                log.error("关机判定读取跳过关机标记失败（%s），保守不关机", exc)
-                self._raw_skip = ""
-                self._skip_corrupt = True
-            self._skip_loaded = True
+                log.error("关机判定读取日报发送标记失败（%s），保守按未发日报处理不关机", exc)
+                return Verdict(False, "report", "到点该关机了，但日报还没发出去，继续等")
+            if not sent and eng.state.read_ledger(day):
+                return Verdict(False, "report", "到点该关机了，但日报还没发出去，继续等")
+        # 13. 调试模式
+        if modes.debug_active(sd, now):
+            return Verdict(False, "debug", "调试模式开着，这一次关机跳过")
+        # 14. 一次性跳过（含读库损坏保守留机）
+        skip_key = eng._shutdown_key(now)
+        try:
+            raw_skip = modes.shutdown_skipped_raw(sd)
+        except StateCorruptError as exc:
+            log.error("关机判定读取跳过关机标记失败（%s），保守不关机", exc)
+            return Verdict(False, "skipped", "状态记录暂时读不出，保守不关机")
+        if raw_skip == skip_key:
+            return Verdict(False, "skipped", "这一次关机已经跳过了（手机上点了「下次跑完不关机」）")
+        # 15. 故障留机锁
+        if hold := modes.alarm_hold_info(sd, now):
+            why = str(hold.get("reason") or "有未修完的故障报警")
+            until = str(hold.get("until") or "")
+            return Verdict(False, "alarm-hold", f"故障留机锁开着，先不关机：{why}" + (f"（留机至 {until}）" if until else ""))
+        # 16. 故障留机锁到期紧邻下次开机跳过
+        if raw_skip == skip_key + modes.ALARM_SKIP_TAG:
+            return Verdict(False, "skipped", "这一次关机已经跳过了（故障留机锁到期时临近下次开机，等下一趟再判）")
+        return Verdict(True, "go", "本轮已处理完毕")
 
-    def n14_human_skipped(self) -> bool:
-        self._ensure_skip_info()
-        return self._skip_corrupt or self._raw_skip == self._skip_key
-
-    def a_n14_human_skipped(self) -> None:
-        if self._skip_corrupt:
-            self.verdict = Verdict(False, "skipped", "状态记录暂时读不出，保守不关机")
-            return
-        self.verdict = Verdict(False, "skipped", "这一次关机已经跳过了（手机上点了「下次跑完不关机」）")
-
-    def n15_alarm_hold(self) -> bool:
-        self._alarm_hold = modes.alarm_hold_info(self.eng.state.dir, self.now)
-        return bool(self._alarm_hold)
-
-    def a_n15_alarm_hold(self) -> None:
-        hold = self._alarm_hold or {}
-        why = str(hold.get("reason") or "有未修完的故障报警")
-        until = str(hold.get("until") or "")
-        tail = f"（留机至 {until}）" if until else ""
-        self.verdict = Verdict(False, "alarm-hold", f"故障留机锁开着，先不关机：{why}{tail}")
-
-    def n16_alarm_skipped(self) -> bool:
-        self._ensure_skip_info()
-        return self._raw_skip == self._skip_key + modes.ALARM_SKIP_TAG
-
-    def a_n16_alarm_skipped(self) -> None:
-        self.verdict = Verdict(False, "skipped",
-                               "这一次关机已经跳过了（故障留机锁到期时临近下次开机，等下一趟再判）")
-
-    def a_normal_go(self) -> None:
-        self.verdict = Verdict(True, "go", "本轮已处理完毕")
+    def on_enter_normal_branch(self) -> None:
+        self.verdict = self._eval_normal()
 
     # ---- 统一运行入口 ----
 

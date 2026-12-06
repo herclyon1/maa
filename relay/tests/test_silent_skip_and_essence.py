@@ -476,12 +476,10 @@ def _part_essence_followup_lifecycle():
     rep_wait = report._report_wait(eng2, t_base + timedelta(minutes=3), [])
     check("report holds while followup dispatched", bool(rep_wait), True)
     fsm = shutdown.ShutdownFSM(eng2, t_base + timedelta(minutes=3))
-    held = fsm.n10_activity_holding()
-    if held:
-        fsm.a_n10_activity_holding()
-    check("ShutdownFSM Gate 10 catches essence followup", held, True)
+    v10 = fsm._gate10_activity_or_essence()
+    check("ShutdownFSM Gate 10 catches essence followup", v10 is not None, True)
     check("Gate 10 verdict code is essence-filler, no shutdown_forfeit written",
-          (fsm.verdict.code, fsm.eng.state.store.get("marks", "shutdown_forfeit")),
+          (v10.code, fsm.eng.state.store.get("marks", "shutdown_forfeit")),
           ("essence-filler", None))
 
     # Landing record even with manual_stop closes followup and restores master!
