@@ -607,140 +607,12 @@ def runtime_gaps(got: "tuple[str, dict[str, str]]", want_py: str, pins: "list[st
     return gaps
 
 
-def _bind_win32_proc_apis(k32, ntdll=None) -> None:
-    """显式声明 64 位安全 Win32 ctypes 原型（防止默认 32 位 c_int 截断 HANDLE 或漏判 INVALID_HANDLE_VALUE）。"""
-    import ctypes  # noqa: PLC0415
-    from ctypes import wintypes  # noqa: PLC0415
-
-    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-    k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
-    k32.Process32FirstW.restype = wintypes.BOOL
-    k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
-    k32.Process32NextW.restype = wintypes.BOOL
-    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    k32.OpenProcess.restype = wintypes.HANDLE
-    k32.QueryFullProcessImageNameW.argtypes = [
-        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
-    ]
-    k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
-    k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
-    k32.TerminateProcess.restype = wintypes.BOOL
-    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-    k32.WaitForSingleObject.restype = wintypes.DWORD
-    k32.CloseHandle.argtypes = [wintypes.HANDLE]
-    k32.CloseHandle.restype = wintypes.BOOL
-    if ntdll is not None:
-        ntdll.NtQueryInformationProcess.argtypes = [
-            wintypes.HANDLE, wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG),
-        ]
-        ntdll.NtQueryInformationProcess.restype = ctypes.c_long
-
-
-def _ctypes_list_procs() -> "list[tuple[int, str, str, str]] | None":
-    """标准库 Win32 ctypes 兜底：无 psutil 时枚举全部进程的 (pid, name, exe, cmdline)；枚举失败返回 None（fail-closed）。"""
-    if os.name != "nt":
-        return []
-    import ctypes  # noqa: PLC0415
-    from ctypes import wintypes  # noqa: PLC0415
-
-    class _PROCESSENTRY32W(ctypes.Structure):
-        _fields_ = [
-            ("dwSize", wintypes.DWORD),
-            ("cntUsage", wintypes.DWORD),
-            ("th32ProcessID", wintypes.DWORD),
-            ("th32DefaultHeapID", ctypes.c_void_p),
-            ("th32ModuleID", wintypes.DWORD),
-            ("cntThreads", wintypes.DWORD),
-            ("th32ParentProcessID", wintypes.DWORD),
-            ("pcPriClassBase", ctypes.c_long),
-            ("dwFlags", wintypes.DWORD),
-            ("szExeFile", wintypes.WCHAR * 260),
-        ]
-
-    class _UNICODE_STRING(ctypes.Structure):
-        _fields_ = [
-            ("Length", wintypes.USHORT),
-            ("MaximumLength", wintypes.USHORT),
-            ("Buffer", ctypes.c_void_p),
-        ]
-
-    try:
-        k32 = ctypes.windll.kernel32
-        ntdll = ctypes.windll.ntdll
-        _bind_win32_proc_apis(k32, ntdll)
-        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
-        if not snap or snap == wintypes.HANDLE(-1).value:
-            return None
-        rows: list[tuple[int, str, str, str]] = []
-        try:
-            pe = _PROCESSENTRY32W()
-            pe.dwSize = ctypes.sizeof(pe)
-            if not k32.Process32FirstW(snap, ctypes.byref(pe)):
-                return None
-            while True:
-                pid = int(pe.th32ProcessID)
-                name = str(pe.szExeFile or "")
-                exe, cmdline = "", ""
-                h = k32.OpenProcess(0x1000, False, pid)
-                if h:
-                    try:
-                        sz = wintypes.DWORD(1024)
-                        ebuf = ctypes.create_unicode_buffer(1024)
-                        if k32.QueryFullProcessImageNameW(h, 0, ebuf, ctypes.byref(sz)):
-                            exe = ebuf.value
-                        ret_len = wintypes.ULONG(0)
-                        ntdll.NtQueryInformationProcess(h, 60, None, 0, ctypes.byref(ret_len))
-                        if ret_len.value > 0:
-                            cbuf = ctypes.create_string_buffer(ret_len.value)
-                            if ntdll.NtQueryInformationProcess(h, 60, cbuf, ret_len.value, ctypes.byref(ret_len)) == 0:
-                                us = _UNICODE_STRING.from_buffer(cbuf)
-                                if us.Buffer and us.Length:
-                                    cmdline = ctypes.wstring_at(us.Buffer, us.Length // 2)
-                    finally:
-                        k32.CloseHandle(h)
-                rows.append((pid, name, exe, cmdline))
-                if not k32.Process32NextW(snap, ctypes.byref(pe)):
-                    break
-        finally:
-            k32.CloseHandle(snap)
-        return rows
-    except Exception:  # noqa: BLE001 - Win32 枚举异常时返回 None（fail-closed）
-        return None
-
-
-def _ctypes_terminate_pid(pid: int) -> None:
-    """标准库 Win32 ctypes 兜底：无 psutil 时按 PID 直接终止进程。"""
-    if os.name != "nt":
-        return
-    import ctypes  # noqa: PLC0415
-    k32 = ctypes.windll.kernel32
-    _bind_win32_proc_apis(k32)
-    h = k32.OpenProcess(0x0001 | 0x00100000, False, int(pid))
-    if not h:
-        return
-    try:
-        if k32.TerminateProcess(h, 1):
-            k32.WaitForSingleObject(h, 5000)
-    finally:
-        k32.CloseHandle(h)
-
-
 def _stop_relaunch_helpers() -> str:
-    """结束所有残留的 pythonw.exe launch.py relaunch 助手（优先 psutil，无 psutil 回退标准库 ctypes）。
+    """结束所有残留的 pythonw.exe launch.py relaunch 助手（直接走打包内置 psutil）。
     返回 "" 或没能查/没能停的原因（进程列表读不出不再当成「没有助手」）。"""
-    pattern = HELPER_LIKE.lower()
-    try:
-        import psutil  # noqa: PLC0415
-    except ImportError:
-        raw = _ctypes_list_procs()
-        if raw is None:
-            return "relaunch helpers: process list unreadable"
-        for pid, name, _exe, cmdline in raw:
-            if name.lower() == "pythonw.exe" and fnmatch.fnmatchcase(cmdline.lower(), pattern):
-                _ctypes_terminate_pid(pid)
-        return ""
+    import psutil  # noqa: PLC0415
 
+    pattern = HELPER_LIKE.lower()
     targets = []
     try:
         for proc in psutil.process_iter(attrs=("pid", "name", "cmdline")):
@@ -803,21 +675,11 @@ class WinRuntime:
         return "; ".join(why)
 
     def holders(self) -> "list[str]":
-        """查询仍从 {app}\\runtime\\python 启动的残留进程（优先 psutil，无 psutil 回退标准库 ctypes，零 PowerShell）。"""
+        """查询仍从 {app}\\runtime\\python 启动的残留进程（直接走打包内置 psutil，枚举异常 fail-closed）。"""
+        import psutil  # noqa: PLC0415
+
         prefix = str(self.app / "runtime" / "python").replace("/", "\\").rstrip("\\").lower() + "\\"
         found: list[str] = []
-        try:
-            import psutil  # noqa: PLC0415
-        except ImportError:
-            raw = _ctypes_list_procs()
-            if raw is None:
-                # 兜底枚举失败严格 fail-closed，与 psutil 分支保持一致，防止强行重命名占用目录
-                return ["? process-list-unreadable"]
-            for pid, name, exe, _cmd in raw:
-                if exe.replace("/", "\\").lower().startswith(prefix):
-                    found.append(f"{pid} {name}")
-            return found
-
         try:
             for proc in psutil.process_iter(attrs=("pid", "name", "exe")):
                 try:

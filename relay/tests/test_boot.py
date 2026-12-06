@@ -1367,86 +1367,8 @@ def _part_keeper_wmi_down_backoff():
     check("backoff state reset after confirm", (k.revive_failures, k.revive_deadline), (0, None))
 
 
-def _part_watch_kqueue_rebuild():
-    """watch._kqueue survives failed rebuilds (os.open / control OSError) without
-    calling control() on a closed kqueue (ValueError) or double-closing an fd."""
-    from ark_relay.core import watch
-
-    delays: list[float] = []
-    closed_fds: list[int] = []
-    closed_kqs: list[int] = []
-    thread_errors: list[BaseException] = []
-    rebuilt = threading.Event()
-    stop_thread = threading.Event()
-    wake = threading.Event()
-
-    class _FakeKqueue:
-        def __init__(self, idx: int) -> None:
-            self.idx = idx
-            self.closed = False
-            self.calls = 0
-
-        def close(self) -> None:
-            if not self.closed:
-                self.closed = True
-                closed_kqs.append(self.idx)
-
-        def control(self, changelist, max_events, timeout):
-            if self.closed:
-                raise ValueError("I/O operation on closed kqueue object")
-            if changelist is not None:
-                if self.idx == 2:
-                    raise OSError("kevent register failed")
-                return []
-            self.calls += 1
-            if self.idx == 1:
-                raise OSError("vnode dropped")
-            if self.idx == 3:
-                if self.calls == 1:
-                    rebuilt.set()
-                    return [object()]
-                stop_thread.wait(5.0)
-                raise SystemExit
-            return []
-
-    # os.open answers: an fd, the folder briefly gone, then fds again.
-    opens = iter([1001, FileNotFoundError("directory temporarily gone"), 1002])
-    kq_seq = [0]
-
-    def fake_open(_path, _flags):
-        got = next(opens, 1003)
-        if isinstance(got, BaseException):
-            raise got
-        return got
-
-    def fake_kqueue():
-        kq_seq[0] += 1
-        return _FakeKqueue(kq_seq[0])
-
-    orig_hook = threading.excepthook
-    threading.excepthook = lambda args: thread_errors.append(args.exc_value)
-    saved = (watch.os.open, watch.os.close, watch.select, watch.time)
-    watch.os.open = fake_open
-    watch.os.close = closed_fds.append
-    watch.select = types.SimpleNamespace(kqueue=fake_kqueue, kevent=lambda *a, **k: ("ev", a, k), KQ_FILTER_VNODE=1,
-                                         KQ_EV_ADD=2, KQ_EV_CLEAR=4, KQ_NOTE_WRITE=8, KQ_NOTE_EXTEND=16)
-    watch.time = types.SimpleNamespace(sleep=delays.append)
-    try:
-        check("kqueue watcher started", watch._kqueue("/tmp/fake-history", wake), True)
-        check("rebuilt after os.open and control failures", rebuilt.wait(5.0), True)
-        check("wake signaled on rebuilt watcher", wake.is_set(), True)
-        check("no thread crash (no ValueError on closed kqueue)", thread_errors, [])
-        check("exponential rebuild delays before success", delays, [5.0, 10.0, 20.0])
-        check("fds closed once each including failed partial open", closed_fds, [1001, 1002])
-        check("failed and dropped kqueues closed once each", closed_kqs, [1, 2])
-    finally:
-        stop_thread.set()
-        watch.os.open, watch.os.close, watch.select, watch.time = saved
-        threading.excepthook = orig_hook
-
-
 if __name__ == "__main__":
     sys.exit(run_parts([_part_boot_backend_wait, _part_boot_config_alarm, _part_boot_restore_recovered,
                         _part_keeper_blind_backoff, _part_keeper_exit, _part_keeper_hold_once, _part_stop_during_boot,
                         _part_smoke_boot_lines, _part_update_announce_main, _part_announce_update_log,
-                        _part_keeper_wmi_down_backoff, _part_watch_kqueue_rebuild]))
+                        _part_keeper_wmi_down_backoff]))

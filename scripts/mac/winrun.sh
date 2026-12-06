@@ -432,63 +432,16 @@ GUARD
     import datetime as _dt, json as _json
     _busy_want = {"maa.exe", "maaend.exe", "endfield.exe", "ok-ww.exe", "client-win64-shipping.exe", "dnplayer.exe"}
     def _guard_list_names():
-        try:
-            import psutil as _psutil
-        except ImportError:
-            _psutil = None
-        if _psutil is not None:
-            _out = []
-            for _p in _psutil.process_iter(attrs=("name",)):
-                try:
-                    _nm = str((_p.info or {}).get("name") or "")
-                    if _nm:
-                        _out.append(_nm)
-                except (_psutil.NoSuchProcess, _psutil.ZombieProcess):
-                    continue
-            return _out
-        if os.name != "nt":
-            return None
-        import ctypes as _ct
-        from ctypes import wintypes as _wt
-        class _PE32W(_ct.Structure):
-            _fields_ = [
-                ("dwSize", _wt.DWORD),
-                ("cntUsage", _wt.DWORD),
-                ("th32ProcessID", _wt.DWORD),
-                ("th32DefaultHeapID", _ct.c_void_p),
-                ("th32ModuleID", _wt.DWORD),
-                ("cntThreads", _wt.DWORD),
-                ("th32ParentProcessID", _wt.DWORD),
-                ("pcPriClassBase", _ct.c_long),
-                ("dwFlags", _wt.DWORD),
-                ("szExeFile", _wt.WCHAR * 260),
-            ]
-        _k32 = _ct.windll.kernel32
-        _k32.CreateToolhelp32Snapshot.argtypes = [_wt.DWORD, _wt.DWORD]
-        _k32.CreateToolhelp32Snapshot.restype = _wt.HANDLE
-        _k32.Process32FirstW.argtypes = [_wt.HANDLE, _ct.c_void_p]
-        _k32.Process32FirstW.restype = _wt.BOOL
-        _k32.Process32NextW.argtypes = [_wt.HANDLE, _ct.c_void_p]
-        _k32.Process32NextW.restype = _wt.BOOL
-        _k32.CloseHandle.argtypes = [_wt.HANDLE]
-        _k32.CloseHandle.restype = _wt.BOOL
-        _snap = _k32.CreateToolhelp32Snapshot(0x00000002, 0)
-        if not _snap or _snap == _wt.HANDLE(-1).value:
-            return None
-        _names = []
-        try:
-            _pe = _PE32W()
-            _pe.dwSize = _ct.sizeof(_pe)
-            if not _k32.Process32FirstW(_snap, _ct.byref(_pe)):
-                return None
-            while True:
-                if _pe.szExeFile:
-                    _names.append(str(_pe.szExeFile))
-                if not _k32.Process32NextW(_snap, _ct.byref(_pe)):
-                    break
-        finally:
-            _k32.CloseHandle(_snap)
-        return _names
+        import psutil as _psutil
+        _out = []
+        for _p in _psutil.process_iter(attrs=("name",)):
+            try:
+                _nm = str((_p.info or {}).get("name") or "")
+                if _nm:
+                    _out.append(_nm)
+            except (_psutil.NoSuchProcess, _psutil.ZombieProcess):
+                continue
+        return _out
     _refuse = ""
     try:
         _all_names = _guard_list_names()

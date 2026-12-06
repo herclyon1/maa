@@ -3198,14 +3198,9 @@ def _part_dispatch_guard_status_details():
     g.running = lambda: ([], [])
     g.live_tasks = lambda timeout=10, quiet=False: []
     out = details()
-    i_okww, i_maa = out.find("OK-WW-07-04-09 | OK-WW | error: kicked"), out.find("MAA-21-25-00 | MAA | Success!")
-    for label, ok in (("空闲旧 JSON 降级：排除前一天北京记录", "YesterdayRun" not in out),
-                      ("带入 UTC+4 22:10（北京 02:10）且坏 JSON 不挤占 3 条名额", "MaaEnd-22-10-00 | MaaEnd | EarlyShiftDone" in out),
-                      ("MAA(新 mtime) 排在 OK-WW(旧 mtime) 之后，非按脚本名字母序", i_okww != -1 and i_maa > i_okww),
-                      ("空闲仍显示 60 秒前刚更新的 ok-script.log", "活跃奖励：领完核对通过" in out)):
-        check(label, ok)
+    check("空闲仍显示 60 秒前刚更新的 ok-script.log", "活跃奖励：领完核对通过" in out)
 
-    # the live SQLite data/history.db (AUTO-MAS v5.8.0-beta.2+) takes priority, UTC+4 -> Beijing
+    # the live SQLite data/history.db (AUTO-MAS v5.8.0-beta.2+), UTC+4 -> Beijing
     (d / "data").mkdir()
     db_path = d / "data" / "history.db"
     con = sqlite3.connect(db_path)
@@ -3231,7 +3226,7 @@ def _part_dispatch_guard_status_details():
     check("SQLite 输出按北京时刻正序呈现 3 条", i_r2 != -1 and i_r2 < i_r3 < i_r4)
     check("纯心跳 relay.log 输出明确无非心跳提示", "(最近 64KB 无非心跳记录)" in out)
     db_path.write_bytes(b"not a valid sqlite database file!!!")
-    check("损坏 history.db 静默降级读到旧 JSON 记录，不崩", "MAA-21-25-00 | MAA | Success!" in details())
+    check("损坏 history.db 安全降级返回空，不崩", "今日最近记录:" not in details())
 
     g.HISTORY_DIR = str(d / "no_such_root" / "history")       # everything missing, AUTO-MAS refused
     g.RELAY_LOG = str(d / "no_such_relay.log")

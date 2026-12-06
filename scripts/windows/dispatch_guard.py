@@ -87,122 +87,9 @@ def _is_okww_cmdline(cmdline: str) -> bool:
     return OKWW_CMD_SUB in str(cmdline or "").replace("/", "\\").lower()
 
 
-def _bind_win32_proc_apis(k32, ntdll=None) -> None:
-    """显式声明 64 位安全 Win32 ctypes 原型（防止默认 32 位 c_int 截断 HANDLE 或漏判 INVALID_HANDLE_VALUE）。"""
-    import ctypes  # noqa: PLC0415
-    from ctypes import wintypes  # noqa: PLC0415
-
-    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-    k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
-    k32.Process32FirstW.restype = wintypes.BOOL
-    k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
-    k32.Process32NextW.restype = wintypes.BOOL
-    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    k32.OpenProcess.restype = wintypes.HANDLE
-    k32.GetProcessTimes.argtypes = [
-        wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-    ]
-    k32.GetProcessTimes.restype = wintypes.BOOL
-    k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
-    k32.TerminateProcess.restype = wintypes.BOOL
-    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-    k32.WaitForSingleObject.restype = wintypes.DWORD
-    k32.CloseHandle.argtypes = [wintypes.HANDLE]
-    k32.CloseHandle.restype = wintypes.BOOL
-    if ntdll is not None:
-        ntdll.NtQueryInformationProcess.argtypes = [
-            wintypes.HANDLE, wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG),
-        ]
-        ntdll.NtQueryInformationProcess.restype = ctypes.c_long
-
-
-def _ctypes_list_procs() -> "list[tuple[int, str, str, float, int]] | None":
-    """标准库 Win32 ctypes 兜底：裸系统 Python 无 psutil 时枚举 (pid, name, cmdline, create_time, ppid)。"""
-    if os.name != "nt":
-        return []
-    import ctypes  # noqa: PLC0415
-    from ctypes import wintypes  # noqa: PLC0415
-
-    class _PROCESSENTRY32W(ctypes.Structure):
-        _fields_ = [
-            ("dwSize", wintypes.DWORD),
-            ("cntUsage", wintypes.DWORD),
-            ("th32ProcessID", wintypes.DWORD),
-            ("th32DefaultHeapID", ctypes.c_void_p),
-            ("th32ModuleID", wintypes.DWORD),
-            ("cntThreads", wintypes.DWORD),
-            ("th32ParentProcessID", wintypes.DWORD),
-            ("pcPriClassBase", ctypes.c_long),
-            ("dwFlags", wintypes.DWORD),
-            ("szExeFile", wintypes.WCHAR * 260),
-        ]
-
-    class _UNICODE_STRING(ctypes.Structure):
-        _fields_ = [
-            ("Length", wintypes.USHORT),
-            ("MaximumLength", wintypes.USHORT),
-            ("Buffer", ctypes.c_void_p),
-        ]
-
-    class _FILETIME(ctypes.Structure):
-        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
-
-    try:
-        k32 = ctypes.windll.kernel32
-        ntdll = ctypes.windll.ntdll
-        _bind_win32_proc_apis(k32, ntdll)
-        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
-        if not snap or snap == wintypes.HANDLE(-1).value:
-            return None
-        rows: list[tuple[int, str, str, float, int]] = []
-        try:
-            pe = _PROCESSENTRY32W()
-            pe.dwSize = ctypes.sizeof(pe)
-            if not k32.Process32FirstW(snap, ctypes.byref(pe)):
-                return None
-            while True:
-                pid = int(pe.th32ProcessID)
-                ppid = int(pe.th32ParentProcessID)
-                name = str(pe.szExeFile or "")
-                cmdline = ""
-                ctime = 0.0
-                h = k32.OpenProcess(0x1000, False, pid)
-                if h:
-                    try:
-                        ct, et, kt, ut = _FILETIME(), _FILETIME(), _FILETIME(), _FILETIME()
-                        if k32.GetProcessTimes(h, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
-                            ft100 = (ct.dwHighDateTime << 32) | ct.dwLowDateTime
-                            # FILETIME (1601-01-01 起百纳秒) 转 Unix 秒
-                            ctime = max(0.0, (ft100 - 116444736000000000) / 10_000_000.0)
-                        if name.lower() in OKWW_PY_HOSTS:
-                            ret_len = wintypes.ULONG(0)
-                            ntdll.NtQueryInformationProcess(h, 60, None, 0, ctypes.byref(ret_len))
-                            if ret_len.value > 0:
-                                buf = ctypes.create_string_buffer(ret_len.value)
-                                if ntdll.NtQueryInformationProcess(h, 60, buf, ret_len.value, ctypes.byref(ret_len)) == 0:
-                                    us = _UNICODE_STRING.from_buffer(buf)
-                                    if us.Buffer and us.Length:
-                                        cmdline = ctypes.wstring_at(us.Buffer, us.Length // 2)
-                    finally:
-                        k32.CloseHandle(h)
-                rows.append((pid, name, cmdline, ctime, ppid))
-                if not k32.Process32NextW(snap, ctypes.byref(pe)):
-                    break
-        finally:
-            k32.CloseHandle(snap)
-        return rows
-    except Exception:  # noqa: BLE001 - Win32 枚举异常时返回 None（fail-closed）
-        return None
-
-
 def _list_procs() -> "list[tuple[int, str, str, float]] | None":
-    """枚举当前全部进程 (pid, name, cmdline, create_time)；优先 psutil，无 psutil 回退标准库 ctypes。"""
-    try:
-        import psutil  # noqa: PLC0415
-    except ImportError:
-        raw = _ctypes_list_procs()
-        return None if raw is None else [(pid, name, cmd, ct) for pid, name, cmd, ct, _ in raw]
+    """枚举当前全部进程 (pid, name, cmdline, create_time)（直接走打包内置 psutil，枚举异常 fail-closed）。"""
+    import psutil  # noqa: PLC0415
 
     rows: list[tuple[int, str, str, float]] = []
     try:
@@ -221,49 +108,12 @@ def _list_procs() -> "list[tuple[int, str, str, float]] | None":
     return rows
 
 
-def _ctypes_kill_tree(root_pids: "list[int]") -> None:
-    """标准库 Win32 ctypes 兜底：按父子关系收集进程树并逐个 TerminateProcess。"""
-    if os.name != "nt" or not root_pids:
-        return
-    import ctypes  # noqa: PLC0415
-    raw = _ctypes_list_procs() or []
-    children: dict[int, list[int]] = {}
-    for pid, _name, _cmd, _ct, ppid in raw:
-        children.setdefault(ppid, []).append(pid)
-    order: list[int] = []
-    seen: set[int] = set()
-    stack = list(root_pids)
-    while stack:
-        cur = stack.pop()
-        if cur in seen:
-            continue
-        seen.add(cur)
-        stack.extend(children.get(cur, ()))
-        order.append(cur)
-    k32 = ctypes.windll.kernel32
-    _bind_win32_proc_apis(k32)
-    # 先子后父结束
-    for pid in reversed(order):
-        h = k32.OpenProcess(0x0001 | 0x00100000, False, int(pid))
-        if not h:
-            continue
-        try:
-            if k32.TerminateProcess(h, 1):
-                k32.WaitForSingleObject(h, 3000)
-        finally:
-            k32.CloseHandle(h)
-
-
 def _kill_pids(pids: "list[int]") -> None:
-    """按 PID 列表连带子进程树强制终止（优先 psutil，无 psutil 回退标准库 ctypes）。"""
+    """按 PID 列表连带子进程树强制终止（直接走打包内置 psutil）。"""
     clean = [int(p) for p in pids if int(p) > 0]
     if not clean:
         return
-    try:
-        import psutil  # noqa: PLC0415
-    except ImportError:
-        _ctypes_kill_tree(clean)
-        return
+    import psutil  # noqa: PLC0415
 
     by_pid: dict[int, object] = {}            # children first, then the process; each pid once
     for pid in clean:
@@ -414,80 +264,10 @@ def _recent_history_db(history_root: Path, day: str, limit: int) -> list[str]:
     return picked
 
 
-def _parse_json_stem_bj(date_str: str, stem: str) -> datetime | None:
-    """Parse legacy AUTO-MAS '<script>-HH-MM-SS' or 'HH-MM-SS' stem on UTC+4 into Beijing time."""
-    parts = stem.rsplit("-", 3)[-3:]
-    stem_time = "-".join(parts) if len(parts) == 3 else stem
-    try:
-        dt = datetime.strptime(f"{date_str} {stem_time}", "%Y-%m-%d %H-%M-%S")
-    except ValueError:
-        return None
-    return dt.replace(tzinfo=TZ_AUTOMAS).astimezone(TZ_BJ)
-
-
-# Which script a legacy history JSON is about: its first result key, in this order.
-_RESULT_KINDS = (("maa_result", "MAA"), ("maaend_result", "MaaEnd"), ("general_result", "OK-WW"))
-
-
 def _recent_history_today(limit: int = 3, *, today_str: str | None = None) -> list[str]:
-    """Latest AUTO-MAS history records for today (Beijing date), zero rglob/os.walk.
-
-    Tries live SQLite data/history.db first (AUTO-MAS v5.8.0-beta.2+); falls back to
-    legacy JSON files sorted by mtime (scanning yesterday's UTC+4 folder for Beijing
-    00:00-03:59 runs) and skips corrupt JSON without consuming limit slots."""
-    history_root = Path(HISTORY_DIR)
+    """Latest AUTO-MAS history records for today (Beijing date) from SQLite data/history.db (v5.8+)."""
     day = today_str or datetime.now(TZ_BJ).strftime("%Y-%m-%d")
-    db_rows = _recent_history_db(history_root, day, limit)
-    if db_rows:
-        return db_rows
-
-    try:
-        prev_day = (datetime.strptime(day, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
-    except ValueError:
-        prev_day = ""
-
-    candidates: list[tuple[float, float, Path]] = []
-    for d_str in (prev_day, day):
-        if not d_str:
-            continue
-        day_dir = history_root / d_str
-        if not day_dir.is_dir():
-            continue
-        for sub in day_dir.iterdir():
-            if not sub.is_dir():
-                continue
-            for jf in sub.iterdir():
-                if not (jf.is_file() and jf.suffix.lower() == ".json"):
-                    continue
-                try:
-                    mtime = jf.stat().st_mtime
-                except OSError:
-                    continue
-                at_bj = _parse_json_stem_bj(d_str, jf.stem)
-                if d_str == prev_day:
-                    bj_day = (at_bj or datetime.fromtimestamp(mtime, TZ_BJ)).strftime("%Y-%m-%d")
-                    if bj_day != day:
-                        continue
-                parsed_ts = at_bj.timestamp() if at_bj is not None else 0.0
-                candidates.append((mtime, parsed_ts, jf))
-
-    candidates.sort(key=lambda item: (item[0], item[1], item[2].name))
-    out: list[str] = []
-    for _, _, jf in reversed(candidates):
-        try:
-            with jf.open(encoding="utf-8") as fh:
-                data = json.load(fh)
-        except (OSError, ValueError):
-            continue
-        if not isinstance(data, dict):
-            continue
-        kind, res = next(((k, str(data.get(key) or "?")) for key, k in _RESULT_KINDS if key in data), ("?", "?"))
-        res = res.replace("\n", " ").strip() or "?"
-        out.append(f"{jf.stem} | {kind} | {res[:80]}")
-        if len(out) >= limit:
-            break
-    out.reverse()
-    return out
+    return _recent_history_db(Path(HISTORY_DIR), day, limit)
 
 
 def _status_details(busy, games, *, now_epoch: float | None = None, today_str: str | None = None):
@@ -617,49 +397,12 @@ def _target_pids(*, scripts_only: bool) -> "list[int] | None":
             if name.lower() in exes or (name.lower() in OKWW_PY_HOSTS and _is_okww_cmdline(cmd))]
 
 
-def _ctypes_wait_gone(pids: "list[int]", timeout: float) -> bool:
-    """标准库 Win32 ctypes 兜底：对进程句柄 WaitForMultipleObjects（进程一退内核即刻通知），带硬超时。"""
-    if os.name != "nt":
-        return False
-    import ctypes  # noqa: PLC0415
-    from ctypes import wintypes  # noqa: PLC0415
-    k32 = ctypes.windll.kernel32
-    _bind_win32_proc_apis(k32)
-    k32.WaitForMultipleObjects.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE), wintypes.BOOL,
-                                           wintypes.DWORD]
-    k32.WaitForMultipleObjects.restype = wintypes.DWORD
-    handles = []
-    try:
-        for pid in pids:
-            h = k32.OpenProcess(0x00100000, False, int(pid))  # SYNCHRONIZE: 只为等它退出
-            if h:
-                handles.append(h)
-        deadline = time.monotonic() + timeout
-        for i in range(0, len(handles), 64):  # 一次最多等 64 个句柄
-            chunk = handles[i:i + 64]
-            left_ms = max(0, int((deadline - time.monotonic()) * 1000))
-            if k32.WaitForMultipleObjects(len(chunk), (wintypes.HANDLE * len(chunk))(*chunk), True,
-                                          left_ms) == 0x102:  # WAIT_TIMEOUT
-                return False
-        return True
-    finally:
-        for h in handles:
-            k32.CloseHandle(h)
-
-
 def _wait_gone(pids, timeout: float) -> bool:
-    """Wait until every one of `pids` has exited, at most `timeout` seconds; True when all are gone.
-
-    Ends the moment the last one exits (psutil waits on each process handle; the ctypes fallback is
-    WaitForMultipleObjects) - stop_all used to sleep a fixed 12 + 8 + 8 + 8 s whether or not anything
-    was still running."""
+    """等待目标进程全部退出（最多等 `timeout` 秒，走打包内置 psutil.wait_procs 事件唤醒）。"""
     pids = [int(p) for p in (pids or ()) if int(p) > 0]
     if not pids:
         return True
-    try:
-        import psutil  # noqa: PLC0415
-    except ImportError:
-        return _ctypes_wait_gone(pids, timeout)
+    import psutil  # noqa: PLC0415
     procs = []
     for pid in pids:
         try:

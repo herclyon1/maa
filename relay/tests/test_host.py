@@ -1442,57 +1442,6 @@ abandoned before the doors were ever reachable.
         socket.getaddrinfo = real
 
 
-def _part_watch_handle_close():
-    """watch._windows must close a dropped change handle before opening a new one."""
-    import ctypes
-    import threading
-
-    sys.path.insert(0, str(RELAY))
-    from ark_relay.core import watch
-
-    class Fn:
-        """A kernel32 function: restype / argtypes are set on it, calls go to `body`."""
-
-        def __init__(self, body):
-            self.body = body
-        def __call__(self, *a):
-            return self.body(*a)
-
-    opened: list = []
-    closed: list = []
-    second_open = threading.Event()
-    park = threading.Event()        # the rebuilt handle waits on it until the watcher is told to stop
-
-    def first(path, sub, flags):
-        h = len(opened) + 100
-        opened.append(h)
-        if len(opened) == 2:
-            second_open.set()
-        return h
-
-    def wait(h, ms):
-        if h == 100:
-            return 0xFFFFFFFF       # WAIT_FAILED: the first handle drops
-        park.wait()
-        return 0
-
-    k = types.SimpleNamespace(
-        FindFirstChangeNotificationW=Fn(first),
-        WaitForSingleObject=Fn(wait),
-        FindNextChangeNotification=Fn(lambda h: 1),
-        FindCloseChangeNotification=Fn(lambda h: closed.append(h) or 1),
-    )
-    ctypes.windll = types.SimpleNamespace(kernel32=k)
-    watch.time = types.SimpleNamespace(sleep=lambda s: None)
-
-    print("[the first handle drops; it is closed before the rebuild opens another]")
-    check("watcher started", watch._windows("C:/x", threading.Event()), True)
-    check("a second handle was opened", second_open.wait(5), True)
-    check("the dropped handle was closed", closed, [100])
-    watch.stop_all(timeout=0)
-    park.set()
-
-
 def _part_procwatch_cancel():
     """纯 Win32/psutil 进程启动监听器（零 WMI / 零 COM）：正常唤醒、优雅取消、掉线重连、退避期停止与超时兜底。"""
     import threading
@@ -2930,66 +2879,6 @@ def _part_polling_spam_cure():
     st.read_ledger("2026-11-26")
     check("new broken line immediately fires 1 new WARNING", len(warns), 4)
 
-    print("\n[5. Directory watcher drop retries: 1 WARNING per outage, re-warns after rebuild]")
-    wake = threading.Event()
-    done_w = threading.Event()
-    # Outage 1: open ok -> wait drops -> 2 failed rebuilds -> rebuild ok -> Outage 2: wait drops -> stop
-    opens = iter([101, None, None, 102, None])
-    waits = iter([1, 1])
-    sleeps = [0]
-
-    class _FakeK:
-        class FindFirstChangeNotificationW:
-            argtypes = restype = None
-
-            def __new__(cls, *a):
-                try:
-                    return next(opens)
-                except StopIteration:
-                    return None
-
-        class FindNextChangeNotification:
-            argtypes = restype = None
-
-            def __new__(cls, *a):
-                return False
-
-        class FindCloseChangeNotification:
-            argtypes = None
-
-            def __new__(cls, *a):
-                return True
-
-        class WaitForSingleObject:
-            argtypes = restype = None
-
-            def __new__(cls, *a):
-                return next(waits, 1)
-
-    def fake_watch_sleep(_s):
-        sleeps[0] += 1
-        if sleeps[0] >= 4:
-            done_w.set()
-            raise SystemExit
-
-    saved_w = (watch_mod.ctypes, watch_mod.time)
-    fake_ctypes = types.SimpleNamespace(
-        windll=types.SimpleNamespace(kernel32=_FakeK()),
-        c_wchar_p=object, c_int=object, c_uint32=object,
-        c_void_p=lambda x: types.SimpleNamespace(value=x),
-    )
-    watch_mod.ctypes = fake_ctypes
-    watch_mod.time = types.SimpleNamespace(sleep=fake_watch_sleep)
-    warns.clear()
-    try:
-        ok_w = watch_mod._windows("D:\\fake", wake)
-        check("watcher started", ok_w, True)
-        done_w.wait(5)
-    finally:
-        watch_mod.ctypes, watch_mod.time = saved_w
-    # Outage 1 had 3 attempts (initial drop + 2 failed rebuilds) -> 1 WARNING; Outage 2 after rebuild -> 2nd WARNING
-    check("2 outages across 4 sleep retries -> exactly 2 WARNINGs", len(warns), 2)
-
     print("\n[6. StageGate _put_back retries: 1 WARNING per (due, error); new error pushes]")
     sg_state = tmpdir() / "sg"
     sg_cfg = types.SimpleNamespace(state_dir=sg_state, automas_dir=tmpdir(), maa_dir=tmpdir())
@@ -3012,4 +2901,4 @@ def _part_polling_spam_cure():
 
 
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_apphost_covers_service, _part_estop_verifies, _part_farm_launcher, _part_hidden_launch_quoting, _part_launcher_states, _part_endfield_launcher_quiet, _part_procs_wmi, _part_relaunch, _part_rollback_stop_failed, _part_unknown_process_list, _part_wait_network, _part_watch_handle_close, _part_procwatch_cancel, _part_procwatch_drop, _part_wmi_listener, _part_procnames, _part_watchdog_copy, _part_watchdog_crashloop, _part_watchdog_guard, _part_watchdog_push_delivery, _part_gh_watchdog, _part_polling_spam_cure]))
+    sys.exit(run_parts([_part_apphost_covers_service, _part_estop_verifies, _part_farm_launcher, _part_hidden_launch_quoting, _part_launcher_states, _part_endfield_launcher_quiet, _part_procs_wmi, _part_relaunch, _part_rollback_stop_failed, _part_unknown_process_list, _part_wait_network, _part_procwatch_cancel, _part_procwatch_drop, _part_wmi_listener, _part_procnames, _part_watchdog_copy, _part_watchdog_crashloop, _part_watchdog_guard, _part_watchdog_push_delivery, _part_gh_watchdog, _part_polling_spam_cure]))

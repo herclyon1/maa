@@ -323,10 +323,10 @@ def _part_alarm_hold_cas_and_redteam_gates():
               (not t.is_alive(), res, 1 <= len(scans) <= 2),
               (True, ["stop"], True))
 
-        # 6d. watch._windows protects stop_h with lock + closed guard
+        # 6d. watch.py 已彻底统一为 watchdog 单路径，不再保留 pre-watchdog _windows/_kqueue 兜底
         watch_src = (RELAY / "ark_relay" / "core" / "watch.py").read_text(encoding="utf-8")
-        check("watch._windows 对 stop_h 具备 stop_h_lock + stop_h_closed 防释放后误用护栏",
-              ("stop_h_lock" in watch_src, "stop_h_closed" in watch_src), (True, True))
+        check("watch.py 统一走 watchdog 事件监听，零 pre-watchdog _windows/_kqueue 兜底",
+              ("def _windows(" in watch_src, "def _kqueue(" in watch_src), (False, False))
     finally:
         __import__("shutil").rmtree(tmp, ignore_errors=True)
 
