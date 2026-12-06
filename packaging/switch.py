@@ -60,6 +60,7 @@ that failed is named in switch.log and the code is non-zero.
 from __future__ import annotations
 
 import fnmatch
+import glob
 import os
 import re
 import shutil
@@ -68,20 +69,14 @@ import sys
 import time
 from pathlib import Path
 
-# The embedded runtime has a ._pth file, which turns on isolated mode
-# (docs.python.org/3/library/sys_path_init.html); -I implies -P, "don't prepend the
-# script's directory" (docs.python.org/3/using/cmdline.html). legacy.py sits next to
-# this file. Cloud run 38090475340 exited 1 here before writing a log.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import legacy
-
 APP = Path(__file__).resolve().parent
+DATA = Path(r"C:\ProgramData\ark-relay")
 PY = APP / "runtime" / "python" / "python.exe"
 PYW = APP / "runtime" / "python" / "pythonw.exe"
 TASK_PATH, TASK_NAME = "\\ArkRelay\\", "main"
 WATCHDOG = "ArkRelayWatchdog"
 HANDOVER = APP / "handover" / "automas_handover.py"
-STATE = legacy.DATA / "state"
+STATE = DATA / "state"
 MUTEX = "Global\\ArkRelayMain"     # held by relay/app_main.py while it runs
 START_WAIT_S = 60
 STEADY_S = 15        # still running this long after its mutex showed = it stayed up
@@ -92,15 +87,28 @@ WATCHDOG_TRIES = 3
 # "Stopped on purpose": the relay starts a stopped watchdog again (relay/watchdog_guard.py
 # MARKER) unless this file was written since the last boot. Written before every stop
 # here, deleted by every start.
-WATCHDOG_MARKER = legacy.DATA / "watchdog-stopped.txt"
+WATCHDOG_MARKER = DATA / "watchdog-stopped.txt"
 # An update's restart helper (pkg_layout.restart_soon: pythonw.exe launch.py relaunch);
 # the same match as scripts/mac/estop.sh, in PowerShell -like wildcards.
 HELPER_LIKE = "*launch.py*relaunch*"
 # The removal steps of an uninstall that failed, one per line (UTF-8), for the
 # uninstaller's message box (ark-relay.iss reads it after exit 7).
-UNINSTALL_LEFT = legacy.DATA / "uninstall-left.txt"
+UNINSTALL_LEFT = DATA / "uninstall-left.txt"
 UNINSTALL_PARTIAL = 7
 UNINSTALL_NOT_STOPPED = 4
+
+# 中继在安装目录 {app} 之外运行期生成的受管残留项（卸载时逐项清理，绝不碰用户数据与游戏设置）
+RUNTIME_ARTIFACTS: tuple[tuple[str, str], ...] = (
+    ("task", "ark-okww-farm"),
+    ("task", "ark-okww-stop"),
+    ("task-prefix", "ark-preupdate-launch-"),
+    ("file", r"C:\ProgramData\ark-okww-overlay.json"),
+    ("file", r"C:\ProgramData\ark-okww-master.txt"),
+    ("glob", r"C:\ProgramData\ark-okww-farm.*"),
+    ("file", r"C:\ProgramData\ark-okww-stop.bat"),
+    ("file", r"D:\ark\okww\data\apps\ok-ww\working\ok_tasks\ark_overrides.py"),
+    ("glob", r"%TEMP%\ark-shot-*.ps1"),
+)
 
 
 def run(*cmd: "str | Path", timeout: float = 60.0) -> int:
@@ -449,15 +457,6 @@ def _switch_on_new() -> int:
     return 0
 
 
-def revert() -> int:
-    """By hand. Once it switched back to the old relay; that relay is retired, so nothing
-    changes: 6, and the way back named is the previous version folder."""
-    print("没有退回：老中继已经撤掉了，没有老中继可以退。新中继照常在跑，什么都没改。"
-          "要退回请用新版的上一个版本："
-          f'"{PY}" "{APP / "launch.py"}" rollback')
-    return 6
-
-
 def _switch_back_on_after_failed_install() -> int:
     """The switch-over failed part way: there is no old relay to switch on, so the new
     one is switched on again as it is (the watchdog retries it and alerts), AUTO-MAS's
@@ -528,6 +527,51 @@ def install(user: str, skip_handover: bool) -> int:
     return 1
 
 
+def _task_names() -> list[str]:
+    """查询全部计划任务名称；超时或非零退出直接抛 RuntimeError，绝不当成无残留跳过。"""
+    try:
+        r = subprocess.run(["schtasks", "/query", "/fo", "csv", "/nh"], capture_output=True,
+                           timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"schtasks /query did not run: {type(exc).__name__}: {exc}") from exc
+    if r.returncode != 0:
+        err = r.stderr.decode("mbcs", "replace").strip() if r.stderr else ""
+        raise RuntimeError(f"schtasks /query exit {r.returncode}" + (f": {err}" if err else ""))
+    out = (r.stdout or b"").decode("mbcs", "replace")
+    return sorted({line.split('","')[0].strip('"').lstrip("\\") for line in out.splitlines() if line})
+
+
+def _delete_path(p: Path) -> "list[str]":
+    if p.is_dir():
+        shutil.rmtree(p, ignore_errors=True)
+    elif p.exists():
+        p.unlink(missing_ok=True)
+    else:
+        return []
+    return [f"{p}: still there"] if p.exists() else []
+
+
+def remove_runtime_artifacts(artifacts=None) -> "list[str]":
+    """卸载时逐项清理中继在安装目录外创建的计划任务与临时/覆盖层文件，单项失败不阻断其余清理。"""
+    failed: list[str] = []
+    tasks: "list[str] | None" = None
+    for kind, target in (RUNTIME_ARTIFACTS if artifacts is None else artifacts):
+        try:
+            if kind in ("task", "task-prefix"):
+                tasks = tasks if tasks is not None else _task_names()
+                for t in tasks:
+                    if t == target or (kind == "task-prefix" and t.startswith(target)):
+                        if run("schtasks.exe", "/delete", "/tn", t, "/f") != 0:
+                            failed.append(f"task {t}: schtasks /delete failed")
+            else:
+                path = os.path.expandvars(target)
+                for p in (glob.glob(path) if kind == "glob" else [path]):
+                    failed += _delete_path(Path(p))
+        except Exception as exc:  # noqa: BLE001 - 单项异常不阻断其余清理
+            failed.append(f"{target}: {type(exc).__name__}: {exc}")
+    return failed
+
+
 def _remove_state_links() -> "list[str]":
     """The version folders' state junctions; the link only, never the data it points to."""
     failed = []
@@ -582,7 +626,7 @@ def uninstall() -> int:
     step(f"task {TASK_PATH}{TASK_NAME}",
          lambda: run("schtasks.exe", "/delete", "/tn", TASK_PATH + TASK_NAME, "/f"))
     step("task folder", delete_task_folder)          # False = still there: listed
-    step("old relay leftovers", legacy.remove)
+    step("runtime artifacts", remove_runtime_artifacts)
     if not left:
         return 0
     print(f"uninstall: {len(left)} step(s) not done, everything else removed:")
@@ -641,8 +685,8 @@ class _Tee:
 if __name__ == "__main__":
     args = sys.argv[1:]
     try:
-        legacy.DATA.mkdir(parents=True, exist_ok=True)
-        _log = open(legacy.DATA / "switch.log", "a", encoding="utf-8")
+        DATA.mkdir(parents=True, exist_ok=True)
+        _log = open(DATA / "switch.log", "a", encoding="utf-8")
         _log.write(f"\n== {time.strftime('%Y-%m-%d %H:%M:%S')} switch.py {' '.join(args)}\n")
         sys.stdout = _Tee(sys.stdout, _log)
         sys.stderr = _Tee(sys.stderr, _log)
@@ -657,8 +701,6 @@ if __name__ == "__main__":
         raise SystemExit(start())
     if args[:1] == ["uninstall"]:
         raise SystemExit(uninstall())
-    if args[:1] == ["revert"]:
-        raise SystemExit(revert())
     if args[:1] == ["resume"]:
         raise SystemExit(resume(next((a.split("=", 1)[1] for a in args
                                       if a.startswith("--current=")), "")))

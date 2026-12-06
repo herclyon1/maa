@@ -56,10 +56,7 @@ Name: "{commonappdata}\ark-relay"; Flags: uninsneveruninstall
 Name: "{commonappdata}\ark-relay\state"; Flags: uninsneveruninstall
 
 [Files]
-; Copied in this order. switch.py (and legacy.py, which it imports) first: when Setup
-; ends part way, DeinitializeSetup runs {app}\switch.py resume, and a file already
-; replaced is not put back by the rollback, so this way it is the new one in most cases.
-Source: "legacy.py"; DestDir: "{app}"; Flags: ignoreversion
+; switch.py copied first: when Setup ends part way, DeinitializeSetup runs {app}\switch.py resume.
 Source: "switch.py"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Stage}\runtime\*"; DestDir: "{app}\runtime"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#Stage}\versions\*"; DestDir: "{app}\versions"; Flags: ignoreversion recursesubdirs createallsubdirs

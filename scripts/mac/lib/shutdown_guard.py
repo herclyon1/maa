@@ -28,7 +28,6 @@ RUNTIME_PATHS = (
     "packaging/build.py",
     "packaging/launch.py",
     "packaging/switch.py",
-    "packaging/legacy.py",
     "packaging/watchdog/ark_watchdog.py",
     ":(glob)relay/handover/**",
 )

@@ -130,21 +130,20 @@ def _part_pkg_appfiles_update():
     print("[every file the installer writes has an owner in the deploy]")
     dests = sorted(set(re.findall(r'^Source: "([^"]+)"', _iss(), re.M)))
     owner = {
-        "legacy.py": "appfiles", "switch.py": "appfiles", "{#Stage}\\launch.py": "appfiles",
+        "switch.py": "appfiles", "{#Stage}\\launch.py": "appfiles",
         "{#Stage}\\handover\\*": "appfiles", "{#Stage}\\watchdog\\*": "watchdog step (5.3)",
         "{#Stage}\\versions\\*": "version folder (3p/4p)", "{#Stage}\\current.txt": "commit (4p)",
         "{#Stage}\\runtime\\*": "runtime swap (3.0p/4.6p)",
     }
     check("no [Files] entry without an owner", [d for d in dests if d not in owner], [])
     check("the plain files are the ones appfiles carries",
-          sorted(FILES), ["handover/automas_handover.py", "handover/leftovers.py", "handover/legacy-items.json",
-                          "handover/package-items.json", "launch.py", "legacy.py", "switch.py"])
+          sorted(FILES), ["handover/automas_handover.py", "launch.py", "switch.py"])
     build = (ROOT / "packaging/build.py").read_text(encoding="utf-8")
     check("build.py stages launch.py from packaging/ and handover from relay/handover",
           ('HERE / "launch.py"' in build, 'RELAY / "handover"' in build), (True, True))
-    check("sources: launch.py, switch.py, legacy.py from packaging/",
-          [FILES[k].relative_to(ROOT).as_posix() for k in ("launch.py", "switch.py", "legacy.py")],
-          ["packaging/launch.py", "packaging/switch.py", "packaging/legacy.py"])
+    check("sources: launch.py, switch.py from packaging/",
+          [FILES[k].relative_to(ROOT).as_posix() for k in ("launch.py", "switch.py")],
+          ["packaging/launch.py", "packaging/switch.py"])
 
     def make_app(old: "dict[str, str]") -> Path:
         """A temp {app} holding the repo's files, except `old` (rel -> other content)."""
@@ -200,14 +199,14 @@ def _part_pkg_appfiles_update():
 
     print("[several at once, one of them new on the machine; appfiles-back undoes all]")
     app = make_app({"launch.py": "OLD = 1\n", "switch.py": "OLD = 2\n"})
-    (app / "handover" / "leftovers.py").unlink()
+    (app / "handover" / "automas_handover.py").unlink()
     want = pa.changed(info_of(app), FILES)
-    check("the three in the list", sorted(want), ["handover/leftovers.py", "launch.py", "switch.py"])
+    check("the three in the list", sorted(want), ["handover/automas_handover.py", "launch.py", "switch.py"])
     rc, out = _quiet(pd.appfiles, app, stage_send(app, want))
     check("all swapped", (rc, out[-1]), (0, "APPFILES_OK 3"))
     _quiet(pd.appfiles_back, app)
     check("back: old contents, the new one gone",
-          (text(app, "launch.py"), text(app, "switch.py"), (app / "handover" / "leftovers.py").exists()),
+          (text(app, "launch.py"), text(app, "switch.py"), (app / "handover" / "automas_handover.py").exists()),
           ("OLD = 1\n", "OLD = 2\n", False))
     rc, out = _quiet(pd.appfiles_back, app)
     check("back again: nothing left to put back", out, ["APPFILES_BACK 0"])
@@ -244,13 +243,13 @@ if [ -n "$APP_CHANGED" ]; then pkg_appfiles_step && echo STEP_OK || echo "STEP_F
     if ON_MAC_LIKE:
         check("all the same: nothing in the list, no command to the machine", bash_appfiles(make_app({})),
               ("", ["NOTHING"], []))
-        app = make_app({"launch.py": "OLD = 1\n", "handover/legacy-items.json": "[]\n"})
+        app = make_app({"launch.py": "OLD = 1\n", "switch.py": "OLD = 2\n"})
         changed, out, calls = bash_appfiles(app)
-        check("two changed: the list", changed.split(), ["launch.py", "handover/legacy-items.json"])
+        check("two changed: the list", sorted(changed.split()), ["launch.py", "switch.py"])
         check("stage, one tar stream, then appfiles", [c.split()[1] for c in calls], ["appfiles-stage", "tar", "appfiles"])
         check("step OK, each file named", (out[-1], sum("APPFILE " in x for x in out)), ("STEP_OK", 2))
-        check("both now the repo's", (sha(app / "launch.py"), sha(app / "handover/legacy-items.json")),
-              (sha(FILES["launch.py"]), sha(FILES["handover/legacy-items.json"])))
+        check("both now the repo's", (sha(app / "launch.py"), sha(app / "switch.py")),
+              (sha(FILES["launch.py"]), sha(FILES["switch.py"])))
         check("nothing else touched", pa.changed(info_of(app), FILES), [])
     else:
         print('  (skipped on Windows: see ON_MAC_LIKE)')
@@ -399,7 +398,7 @@ def _part_pkg_runtime_update():  # noqa: C901
     check("the embeddable zip of that version", build.EMBED_URL.endswith(f"/{build.PY_VERSION}/python-{build.PY_VERSION}-embed-amd64.zip"), True)
     check("pins from requirements.txt's Windows lines (all 28 runtime pins included)",
           PINS, [f"{k}=={v}" for k, v in sorted(_RUNTIME_PINS.items())])
-    for wf in ("relay-windows.yml", "package-windows.yml", "package-switch.yml"):
+    for wf in ("relay-windows.yml", "package-windows.yml"):
         got = re.findall(r"python-version: '([^']+)'", (ROOT / ".github/workflows" / wf).read_text(encoding="utf-8"))
         # relay-windows.yml sets it up once per job (tests, day-replay); each must be the same.
         check(f"{wf} sets up the same Python", sorted(set(got)) if got else got, [build.PY_VERSION])
@@ -1595,7 +1594,6 @@ def _part_switch():
     import fnmatch
     sys.path.insert(0, str(RELAY))
     sys.path.insert(0, str(ROOT / "packaging"))
-    import legacy
     import pkg_layout
     import switch
 
@@ -1657,8 +1655,8 @@ def _part_switch():
     check("DeinitializeSetup runs switch.py resume with the old current.txt",
           "RunSwitch('resume \"--current=' + OldCurrent + '\"')" in deinit, True)
     files = iss.split("[Files]", 1)[1].split("\n[", 1)[0]
-    check("switch.py and legacy.py are copied before everything else",
-          re.findall(r'^Source: "([^"]+)"', files, re.M)[:2], ["legacy.py", "switch.py"])
+    check("switch.py is copied before everything else",
+          re.findall(r'^Source: "([^"]+)"', files, re.M)[:1], ["switch.py"])
 
     print("[switch.run]")
     seen = {}
@@ -1754,8 +1752,8 @@ def _part_switch():
     with mock.patch.multiple(switch, stop=lambda: steps.append("stop") or 0, _handover_rollback=lambda: 0,
                              run=lambda *cmd: steps.append(" ".join(map(str, cmd[:2]))) or 0,
                              _mark_watchdog_stopped=lambda on: None,
-                             delete_task_folder=lambda: steps.append("folder") or real_delete(connect=lambda: sched)), \
-            mock.patch.object(switch.legacy, "remove", lambda: steps.append("legacy")):
+                             delete_task_folder=lambda: steps.append("folder") or real_delete(connect=lambda: sched),
+                             remove_runtime_artifacts=lambda: steps.append("artifacts") or []):
         rc = switch.uninstall()
     check("uninstall exit", rc, 0)
     check("folder deleted after the task", steps.index("folder") > steps.index("schtasks.exe /delete"), True)
@@ -1793,94 +1791,41 @@ def _part_switch():
                                  start=lambda: steps.append("start") or 0,
                                  _handover_rollback=lambda: steps.append("rollback") or rollback_rc, run=fake_run,
                                  delete_task_folder=lambda: maybe_raise("task folder") or True,
-                                 _mark_watchdog_stopped=lambda on: maybe_raise("marker"), UNINSTALL_LEFT=left_file), \
-                mock.patch.object(legacy, "remove", lambda: maybe_raise("legacy remove") or []):
+                                 _mark_watchdog_stopped=lambda on: maybe_raise("marker"), UNINSTALL_LEFT=left_file,
+                                 remove_runtime_artifacts=lambda: maybe_raise("runtime artifacts") or []):
             rc = quiet(switch.uninstall)
         return steps, rc, left_file.read_text(encoding="utf-8") if left_file.exists() else ""
 
-    ALL = ["stop", "rollback", "watchdog remove", "marker", "task delete", "task folder", "legacy remove"]
+    ALL = ["stop", "rollback", "watchdog remove", "marker", "task delete", "task folder", "runtime artifacts"]
     t = tmpdir()
     print("[everything works: exit 0, nothing listed]")
     check("every step, exit 0, no uninstall-left.txt", uninstall_in(t / "a"), (ALL, 0, ""))
     print("[AUTO-MAS not put back: nothing removed, relay started, exit 3]")
     steps, rc, left = uninstall_in(t / "b", rollback_rc=1)
     check("steps, exit 3", (steps, rc), (["stop", "rollback", "start"], 3))
-    for broken in ("watchdog remove", "marker", "task delete", "task folder", "legacy remove"):
+    for broken in ("watchdog remove", "marker", "task delete", "task folder", "runtime artifacts"):
         print(f"[{broken} raises: every other step still runs, exit 7, listed]")
         steps, rc, left = uninstall_in(t / broken.replace(" ", "-"), raise_in=broken)
         check(f"{broken}: every step tried", steps, ALL)
         check(f"{broken}: exit 7 (not 0, not 3)", rc, 7)
         check(f"{broken}: listed in uninstall-left.txt", f"{broken} is locked" in left, True)
 
-    def legacy_with(items, delete_path, run, task_names=lambda: [], service_exists=lambda name: False):
-        """legacy.remove() with its Windows calls stood in."""
-        with mock.patch.multiple(legacy, items=items, _delete_path=delete_path, _run=run, _task_names=task_names,
-                                 service_exists=service_exists, TAKEOVER_RECORD=tmpdir() / "legacy-takeover.json"):
-            return quiet(legacy.remove)
-
-    print("[legacy.remove: one item that fails does not stop the rest]")
-    deleted, runs = [], []
-
-    def fake_delete(p):
-        if "locked" in str(p):
-            raise PermissionError(f"{p} in use")
-        deleted.append(str(p))
-        return []
-
-    out = legacy_with(lambda: [
-        {"kind": "file", "path": "C:\\locked.bat", "action": "remove"},
-        {"kind": "file", "path": "C:\\free.bat", "action": "remove"},
-        {"kind": "task", "name": "ark-old", "action": "remove"},
-        {"kind": "service", "name": "ark-svc", "action": "takeover"},
-        {"kind": "file", "path": "C:\\kept.txt", "action": "keep"},
-    ], fake_delete, lambda *cmd: runs.append(" ".join(cmd)) or (5 if cmd[:2] == ("sc", "delete") else 0),
-        lambda: ["ark-old"], lambda name: True)
-    check("the items after the locked one still removed",
-          (deleted, "schtasks /delete /tn ark-old /f" in runs), (["C:\\free.bat"], True))
-    check("returns what was not removed (the locked file, the failed sc delete)",
-          isinstance(out, list) and len(out) == 2 and "locked.bat" in out[0] and "ark-svc" in out[1], True)
-    with mock.patch.object(legacy, "items", side_effect=ValueError("bad json")):
-        out = quiet(legacy.remove)
-    check("an unreadable list is one failure, not an exception",
-          isinstance(out, list) and len(out) == 1 and "bad json" in out[0], True)
-
-    print("[uninstall removes the OK-WW overlay file, and nothing else in OK-WW]")
-    # gamesim U9 reported that no code removes ok_tasks/ark_overrides.py (its install cycle
-    # deleted the file itself). It is removed: legacy-items.json lists it as a `file` item with
-    # action `takeover`, and legacy.remove() deletes every remove/takeover item. Pinned here with
-    # the real list, the real remove() and the real _delete_path.
+    print("[remove_runtime_artifacts: one failure does not stop rest; OK-WW overlay removed cleanly]")
     from pathlib import PureWindowsPath
     from ark_relay.features import okww_overlay
-    OKWW_ROOT = PureWindowsPath(r"D:\ark\okww")     # the machine's OK-WW folder (legacy-items.json)
+    OKWW_ROOT = PureWindowsPath(r"D:\ark\okww")
     want = PureWindowsPath(*okww_overlay._WORKING, okww_overlay.TASKS_DIR, okww_overlay.FILE_NAME)
-    # handover\ next to legacy.py when packaged
-    with mock.patch.object(legacy, "ITEMS", RELAY / "handover" / "legacy-items.json"):
-        real_items = legacy.items()
-        ours = [it for it in real_items if it.get("kind") == "file"
-                and PureWindowsPath(it["path"]).name == okww_overlay.FILE_NAME]
-        check("legacy-items.json lists the overlay file once, as removed at uninstall",
-              [(it["action"] in ("remove", "takeover"), PureWindowsPath(it["path"]) == OKWW_ROOT / want) for it in ours],
-              [(True, True)])
-        asked = []
-        legacy_with(legacy.items, lambda p: asked.append(PureWindowsPath(str(p))) or [], lambda *cmd: 0)
-    check("remove() with the real list deletes the overlay file", OKWW_ROOT / want in asked, True)
-    check("and nothing else under OK-WW's folder",
-          [str(p) for p in asked if str(p).lower().startswith(str(OKWW_ROOT).lower() + "\\")
-           and not (p.match("*.py.bak-*") and p.parent.name == "task")], [str(OKWW_ROOT / want)])
+    ours = [target for kind, target in switch.RUNTIME_ARTIFACTS
+            if kind == "file" and PureWindowsPath(target).name == okww_overlay.FILE_NAME]
+    check("RUNTIME_ARTIFACTS lists the overlay file once", [PureWindowsPath(p) for p in ours], [OKWW_ROOT / want])
     root = tmpdir() / "okww"
     dest = okww_overlay.target(root)
     dest.parent.mkdir(parents=True)
     dest.write_text("# ours\n", encoding="utf-8")
-    theirs = dest.parent / "user_task.py"           # a task the owner put there himself
+    theirs = dest.parent / "user_task.py"
     theirs.write_text("# his\n", encoding="utf-8")
-    upstream = root.joinpath(*okww_overlay._WORKING, "src", "task", "DailyTask.py")
-    upstream.parent.mkdir(parents=True)
-    upstream.write_text("# upstream\n", encoding="utf-8")
-    local = {**ours[0], "path": str(root.joinpath(*PureWindowsPath(ours[0]["path"]).relative_to(OKWW_ROOT).parts))} \
-        if ours else {}
-    failed, _ = quiet(legacy._remove_one, local, None) if ours else ([], None)
-    check("the real removal of that item: our file gone, his task and upstream's file kept",
-          (failed, dest.exists(), theirs.exists(), upstream.exists()), ([], False, True, True))
+    failed = quiet(switch.remove_runtime_artifacts, [("file", str(dest))])
+    check("real overlay removal: our file gone, user task kept", (failed, dest.exists(), theirs.exists()), ([], False, True))
 
     print("[the uninstaller: 「中继已经重新开起来，什么都没删」 only for exit 3]")
     iss = _iss()
@@ -2028,7 +1973,6 @@ def _part_wave2_pkg_return_codes():
     import json
     import types
     sys.path.insert(0, str(ROOT / "packaging"))
-    import legacy
     import switch
 
     print("[switch.stop(): each part tried, any failure is non-zero]")
@@ -2078,8 +2022,7 @@ def _part_wave2_pkg_return_codes():
     td = tmpdir()
     with mock.patch.multiple(switch, APP=td / "ArkRelay", stop=lambda: 0, _handover_rollback=lambda: 0,
                              run=lambda *cmd: 0, delete_task_folder=lambda: False, _mark_watchdog_stopped=lambda on: 0,
-                             UNINSTALL_LEFT=td / "uninstall-left.txt"), \
-            mock.patch.object(legacy, "remove", lambda: []):
+                             UNINSTALL_LEFT=td / "uninstall-left.txt", remove_runtime_artifacts=lambda: []):
         rc, _ = _quiet(switch.uninstall)
     left = (td / "uninstall-left.txt").read_text(encoding="utf-8") if (td / "uninstall-left.txt").exists() else ""
     check("exit 7, the folder named in uninstall-left.txt", (rc, "task folder: not done" in left),
@@ -2111,18 +2054,14 @@ def _part_wave2_pkg_return_codes():
     check("a non-zero stop code checked and turned into Result (Setup ends, nothing copied)",
           "else if Code <> 0 then" in prep and prep.count("Result := '") >= 2, True)
 
-    print("[legacy.py: a task query that fails is a failure, the CLI exit says so]")
-    with mock.patch.multiple(legacy, items=lambda: [{"kind": "task", "name": "ark-old", "action": "remove"}],
-                             _task_names=mock.Mock(side_effect=RuntimeError("schtasks /query exit 1")),
-                             TAKEOVER_RECORD=tmpdir() / "takeover.json"):
-        failed, _ = _quiet(legacy.remove)
-    check("remove() lists it", any("schtasks /query exit 1" in x for x in failed), True)
-    with mock.patch.object(legacy.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1, b"", b"")):
-        check("_task_names(): non-zero exit raises, not []", "exit 1" in _raised(legacy._task_names, exc=RuntimeError), True)
-    with mock.patch.object(legacy.subprocess, "run", side_effect=subprocess.TimeoutExpired(["schtasks"], 30)):
-        check("_task_names(): a time-out raises, not []", "did not run" in _raised(legacy._task_names, exc=RuntimeError), True)
-    lsrc = (ROOT / "packaging" / "legacy.py").read_text(encoding="utf-8")
-    check("CLI: exit 1 when anything was not removed", "raise SystemExit(1 if remove() else 0)" in lsrc, True)
+    print("[switch.remove_runtime_artifacts: a task query that fails is a failure]")
+    with mock.patch.object(switch, "_task_names", side_effect=RuntimeError("schtasks /query exit 1")):
+        failed, _ = _quiet(switch.remove_runtime_artifacts, [("task", "ark-okww-farm")])
+    check("remove_runtime_artifacts lists it", any("schtasks /query exit 1" in x for x in failed), True)
+    with mock.patch.object(switch.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1, b"", b"")):
+        check("_task_names(): non-zero exit raises, not []", "exit 1" in _raised(switch._task_names, exc=RuntimeError), True)
+    with mock.patch.object(switch.subprocess, "run", side_effect=subprocess.TimeoutExpired(["schtasks"], 30)):
+        check("_task_names(): a time-out raises, not []", "did not run" in _raised(switch._task_names, exc=RuntimeError), True)
 
     print("[watchdog: session unknown, alarm retries, its own errors, log rotation]")
     td = tmpdir()
@@ -2342,42 +2281,11 @@ def _part_wave2_pkg_return_codes():
            and getattr(n.func, "attr", getattr(n.func, "id", "")) == "rmtree"
            and any(k.arg == "ignore_errors" for k in n.keywords)], [])
 
-    print("[CI smokes: state.db fixtures, scripts.yaml, every process and file closed]")
-    sw = (ROOT / "scripts" / "ci" / "package_switch_smoke.py").read_text(encoding="utf-8")
+    print("[CI smoke: package_smoke releases owned processes and checks switch.py stop]")
     sm = (ROOT / "scripts" / "ci" / "package_smoke.py").read_text(encoding="utf-8")
-    check("both release what they started on every way out (__main__ finally)",
-          ("release_owned()" in sw.split('if __name__ == "__main__":', 1)[1],
-           "_release()" in sm.split('if __name__ == "__main__":', 1)[1]), (True, True))
+    check("package_smoke releases what it started on every way out (__main__ finally)",
+          "_release()" in sm.split('if __name__ == "__main__":', 1)[1], True)
     check("package_smoke checks switch.py stop's exit", "3b stopped before the task's start" in sm, True)
-
-    sys.path.insert(0, str(ROOT / "scripts" / "ci"))
-    smoke = _load("package_switch_smoke_wave2", ROOT / "scripts" / "ci" / "package_switch_smoke.py")
-    td = tmpdir()
-    sd = td / "state"
-    smoke.seed_state(sd, {"done_week": "2026-W49", "restore_to": "Chernobog"})
-    import sqlite3 as _sq
-    with contextlib.closing(_sq.connect(sd / "state.db")) as con:
-        row = con.execute("SELECT value FROM kv WHERE section='weekly' AND key='annihilation'").fetchone()
-    check("seed_state: weekly.annihilation in state.db as the relay keeps it",
-          json.loads(row[0]), {"done_week": "2026-W49", "restore_to": "Chernobog"})
-    sys.path.insert(0, str(RELAY))
-    from ark_relay.core import statestore as _ss
-    check("... and the relay's own StateStore reads it", _ss.StateStore(sd, read_only=True).get("weekly", "annihilation"),
-          {"done_week": "2026-W49", "restore_to": "Chernobog"})
-    mas = td / "mas"
-    (mas / "config").mkdir(parents=True)
-    import fake_automas as F
-    (mas / "config" / "scripts.yaml").write_text(json.dumps({
-        "order": [{"uid": F.MAA, "type": "MaaConfig"}],
-        "data": {F.MAA: {"Info": {"Name": "MAA"}, "Run": {"IfCheckGameUpdate": True, "IfAutoInstallGameApk": False},
-                         "users": {"order": [{"uid": F.UID, "type": "MaaUserConfig"}],
-                                   "data": {F.UID: {"Info": {"Name": "u"}, "Task": {"Annihilation": "Close"},
-                                                    "Data": {"AnnihilationCompletedWeek": "2026-W40"}}}}}}}),
-        encoding="utf-8")
-    (mas / "config" / "Config.json").write_text(json.dumps({"Start": {"IfSelfStart": False}}), encoding="utf-8")
-    check("fake_values reads the v5.10 layout (Annihilation in Task)", smoke.fake_values(mas),
-          {"Annihilation": "Close", "AnnihilationCompletedWeek": "2026-W40", "IfCheckGameUpdate": True,
-           "IfAutoInstallGameApk": False, "IfSelfStart": False})
 
 
 if __name__ == "__main__":

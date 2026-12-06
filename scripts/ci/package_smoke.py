@@ -44,9 +44,22 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-HANDOVER = ROOT / "relay" / "handover"
 ISCC = Path(r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe")
 OUT = ROOT / "package-smoke"
+PKG = {
+    "install_dir": r"C:\Program Files\ArkRelay",
+    "data_dir": r"C:\ProgramData\ark-relay",
+    "env_file": r"C:\ProgramData\ark-relay\.env",
+    "main_command": [r"<install_dir>\runtime\python\pythonw.exe", r"<install_dir>\launch.py"],
+    "main_process_match": r"ArkRelay\launch.py",
+    "startup_log_line": "服务模式启动，监视",
+    "log_file": r"C:\ProgramData\ark-relay\relay.log",
+    "services": [{"name": "ArkRelayWatchdog", "failure_restart": True}],
+    "tasks": [r"\ArkRelay\main"],
+    "build": ["python", "packaging/build.py"],
+    "setup_exe_glob": "packaging/dist/ArkRelay-Setup-*.exe",
+    "install_args": ["/SKIPHANDOVER=1"],
+}
 # The test .env (relay/ark_relay/config.py: ARK_SHUTDOWN_AFTER_RUN is on only
 # when "1", ARK_REPORT_BEFORE_SHUTDOWN defaults to "1"): no power-off, no group
 # or phone pushes (no keys at all), and
@@ -96,9 +109,14 @@ def run(cmd: list[str], timeout: int = 600) -> subprocess.CompletedProcess:
 
 
 def leftovers(mode: str) -> bool:
-    r = run([sys.executable, str(HANDOVER / "leftovers.py"), mode], timeout=300)
-    print(r.stdout + r.stderr)
-    return r.returncode == 0
+    """核验安装项在 installed 时全部存在、uninstalled 时全部清理干净（不含保留的数据目录）。"""
+    want = mode == "installed"
+    inst = Path(PKG["install_dir"]).exists()
+    svc_rc = run(["sc.exe", "query", PKG["services"][0]["name"]], timeout=30).returncode
+    task_rc = run(["schtasks.exe", "/query", "/tn", PKG["tasks"][0]], timeout=30).returncode
+    ok = (inst is want) and ((svc_rc == 0) is want) and ((task_rc == 0) is want)
+    print(f"leftovers({mode}): dir={inst} svc_rc={svc_rc} task_rc={task_rc} -> {ok}", flush=True)
+    return ok
 
 
 def main_pids(match: str, exclude: tuple[str, ...] = ()) -> list[int]:
@@ -145,12 +163,7 @@ def build(pkg: dict, setup: Path, out_tail: int = 4000) -> str:
 
 
 def main() -> int:
-    pkg = json.loads((HANDOVER / "package-items.json").read_text(encoding="utf-8"))
-    sys.path.insert(0, str(HANDOVER))
-    import leftovers as L  # noqa: PLC0415
-    if todo := L.unconfirmed(pkg):
-        say("0 names", False, "package-items.json still has placeholders: " + ", ".join(todo))
-        return 1
+    pkg = PKG
     OUT.mkdir(exist_ok=True)
     for d in ("fake-automas/history", "fake-maa", "fake-maaend", "fake-okww"):
         (OUT / d).mkdir(parents=True, exist_ok=True)
@@ -410,9 +423,8 @@ def run_main_once(pkg: dict) -> None:
 
 def keep_logs(out: Path = OUT) -> None:
     """The relay's, the watchdog's and switch.py's logs next to ours (in `out`), for the artifact."""
-    pkg = json.loads((HANDOVER / "package-items.json").read_text(encoding="utf-8"))
     for name in ("relay.log", "watchdog.log", "switch.log"):
-        src = Path(pkg["data_dir"]) / name
+        src = Path(PKG["data_dir"]) / name
         if src.exists():
             shutil.copy2(src, out / f"data-{name}")
 

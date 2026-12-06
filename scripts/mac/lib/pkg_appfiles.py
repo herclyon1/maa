@@ -51,8 +51,7 @@ def app_files(repo: Path = REPO) -> "dict[str, Path]":
     watchdog and the runtime have their own steps). handover is the tracked files, as
     build.py stages them from a checkout."""
     files = {"launch.py": repo / "packaging" / "launch.py",
-             "switch.py": repo / "packaging" / "switch.py",
-             "legacy.py": repo / "packaging" / "legacy.py"}
+             "switch.py": repo / "packaging" / "switch.py"}
     try:
         tracked = subprocess.run(["git", "-C", str(repo), "ls-files", "relay/handover"],
                                  capture_output=True, text=True, check=True).stdout.split()
