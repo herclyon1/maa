@@ -1999,10 +1999,6 @@ def _part_self_attrs_main():  # noqa: C901
     ROOT = RELAY
     # Names that genuinely come from somewhere this file cannot see.
     INHERITED = {
-        "ArkRelayService": {
-            # win32serviceutil.ServiceFramework
-            "ReportServiceStatus", "SvcStop", "SvcDoRun", "stop_event",
-        },
         "RelayLogHandler": {
             # logging.handlers.RotatingFileHandler (logfile.py doRollover)
             "stream", "_open", "backupCount", "baseFilename", "delay", "rotate",
@@ -2087,7 +2083,7 @@ def _part_self_attrs_main():  # noqa: C901
 
     if __name__ != "__main__":
         return
-    files = sorted(_relay_sources("service.py", "boot_stages.py"))
+    files = sorted(_relay_sources("app_main.py", "boot_stages.py"))
     if not require(f"至少扫到 20 个文件（扫到 {len(files)} 个；少了就是路径不对或目录改名了）", len(files) >= 20):
         return
     trees = {module_name(f): (*_tree(f), f.name == "__init__.py") for f in files}
@@ -2307,7 +2303,7 @@ def _part_undefined_names():  # noqa: C901
 
     if __name__ != "__main__":
         return
-    files = _relay_sources("service.py", "boot_stages.py", "run.py")
+    files = _relay_sources("app_main.py", "boot_stages.py", "run.py")
     if not require(f"至少扫到 20 个文件（扫到 {len(files)} 个；少了就是路径不对或目录改名了）", len(files) >= 20):
         return
     files = [f for f in files if f.exists()]
@@ -2322,7 +2318,7 @@ def _part_module_table():
     doc = (RELAY / "README.md").read_text(encoding="utf-8")
     mods = {p.stem for p in [p for p in (RELAY / "ark_relay").rglob("*.py")
                             if not {"okww_files", "phone_parts"} & set(p.parts)]
-            if not p.stem.startswith("_")} | {"service"}
+            if not p.stem.startswith("_")} | {"app_main"}
 
     listed = set(re.findall(r"`(\w+)\.py`", doc))
     missing = sorted(mods - listed)

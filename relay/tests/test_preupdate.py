@@ -586,6 +586,7 @@ def _part_preupdate_automas_v510():
 
     # carry across _once_more + boot_stages._stage_preupdate & _stage_gameupdate
     _stub_win32(*WIN32_COM)
+    import app_main
     import boot_stages
     lg_rows = Rows()
     lg = logging.getLogger("ark.test_preupdate")
@@ -971,6 +972,7 @@ def _part_preupdate_okww_and_deps():
 
 def _part_gameupdate_endfield_and_boot():
     """Endfield launcher + C2 precheck/UIA, evidence cleanup, reruns, maintenance, stop, spmed & retry budget."""
+    import app_main
     import boot_stages
     from ark_relay.core import plan as _plan, texts
     from ark_relay.core.desktop import Line, Screen
@@ -1379,6 +1381,7 @@ def _part_gameupdate_wait_and_restore():
 
 def _part_efstart_and_windowed_launch():
     """Endfield launcher helper, watchdog grace, maaend_launch, efstart.install, start_via_maaend & collect_retry."""
+    import app_main
     import boot_stages
     from ark_relay.core import texts
     from ark_relay.features import collect_retry as cr, commands, efstart as ef, maaend_launch as ml, maaend_watchdog, selfcheck
@@ -1703,8 +1706,8 @@ def _part_efstart_and_windowed_launch():
 def _part_automas_keeper_and_boot():
     """AUTO-MAS backend match (vs OK-WW & no-wmic), ensure_automas grace/kill/stop, single boot alarm & wrap-up."""
     _stub_win32(*WIN32_COM)
+    import app_main
     import boot_stages
-    import service
     from ark_relay.core import texts, winproc as _wp
     from ark_relay.core.config import RunRecord, SERVER_TZ
     from ark_relay.core.notify import route_of
@@ -1736,7 +1739,7 @@ def _part_automas_keeper_and_boot():
     check("backend match vs OK-WW, OpenProcess fallback & no-wmic", (c1, c2, c3, c4, no_wmic),
           ((True, False, None, []), (True, "handle:5088"), True, "handle:5088", [False, True, False, True]))
 
-    clk, revived, levels = [0.0], [], _capture(service.log, Rows())
+    clk, revived, levels = [0.0], [], _capture(app_main.log, Rows())
     loud = lambda: [m.splitlines()[0] for lv, m in levels.rows if lv in ("WARNING", "ERROR")]  # noqa: E731
     with patched(boot_stages.time, sleep=lambda s: clk.__setitem__(0, clk[0] + s), monotonic=lambda: clk[0]), \
          patched(boot_stages, _revive_automas=lambda: revived.append(clk[0])):
@@ -1845,6 +1848,7 @@ def _part_automas_keeper_and_boot():
 
 def _part_automas_venv_hooks():
     """automas_keeper.heal (3 .pth payloads), zz_automas_ld_adb ADB port rewrite & zz_automas_training_first hook."""
+    import app_main
     import boot_stages
     from ark_relay.features import automas_keeper as jf, selfcheck
 

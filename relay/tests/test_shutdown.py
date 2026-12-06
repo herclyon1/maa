@@ -2645,7 +2645,7 @@ def _part_atomic_write():
           ("def atomic_write_bytes" in cfg, "os.fsync" in body, "os.replace" in body), (True, True, True))
     offenders = []          # nowhere else a hand-written 「.tmp then replace」 pair
     for p in sorted(p for p in (ROOT / "ark_relay").rglob("*.py") if "okww_files" not in p.parts) + \
-            [ROOT / "service.py", ROOT / "boot_stages.py"]:
+            [ROOT / "app_main.py", ROOT / "boot_stages.py"]:
         if p.name == "config.py":
             continue
         src = p.read_text(encoding="utf-8")

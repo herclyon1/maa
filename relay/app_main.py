@@ -131,38 +131,235 @@ def _packaged_selfupdate(log) -> bool:
     return True
 
 
-def _host_class():
-    """ArkRelayService's stop code on a host without the SCM. Built on first use: importing
-    service pulls in pywin32 and changes the working directory to the code folder."""
-    import service  # noqa: PLC0415
+# The relay's own host logger (machine checks and tests read ark.service).
+log = logging.getLogger("ark.service")
+# How long the main thread waits for SvcStop's last state push before os._exit.
+_HOST_STOP_PUSH_WAIT_S = 10.0
+# The first words of the line SvcStop logs.
+STOP_NOTICE = "收到停止通知"
 
-    class AppHost:
-        """The attributes and methods service.main, boot_stages and service._loop use."""
 
-        _svc_name_ = service.ArkRelayService._svc_name_
-        SvcStop = service.ArkRelayService.SvcStop
-        SvcShutdown = service.ArkRelayService.SvcShutdown
-        _wait_stop_push = service.ArkRelayService._wait_stop_push
-        main = service.ArkRelayService.main
-        _main_after_selfupdate = service.ArkRelayService._main_after_selfupdate
-        _stop_in_boot = service.ArkRelayService._stop_in_boot
-        wake = service.ArkRelayService.wake
+def _wait_for_network(log, timeout: float = 90.0) -> bool:
+    """开机后阻塞等待国内 DNS 就绪（最多等 timeout 秒），收到停止请求则立刻退出。
 
-        def __init__(self) -> None:
-            import win32event  # noqa: PLC0415
-            # Manual reset, as in the service: three threads wait on it.
-            self.stop_event = win32event.CreateEvent(None, 1, 0, None)
-            self.wake_event = win32event.CreateEvent(None, 0, 0, None)
-            self._shutdown_watch = None
-            self._stop_how = "停止中继"
-            self._stop_asked = threading.Event()
-            self._stop_pushed = threading.Event()
-            self._stop_once = threading.Lock()      # SvcStop runs once per process
+    游戏机在中国国内连不上海外代码托管，因此探针只查询国内稳定可达的腾讯云 COS 与国产游戏官服域名，
+    绝不再探测海外托管域名。任一域名解析成功即视作网络已通。
+    """
+    import socket  # noqa: PLC0415 - 仅开机探网路径需要
+    import boot_stages  # noqa: PLC0415
 
-        def ReportServiceStatus(self, *_args) -> None:  # noqa: N802 - SvcStop calls it
-            """No SCM to report to."""
+    probe_hosts = ("cos.ap-shanghai.myqcloud.com", "ak.hypergryph.com")
+    deadline = time.monotonic() + timeout
+    delay, waited, attempt = 2.0, False, 0
+    while True:
+        host = probe_hosts[attempt % len(probe_hosts)]
+        attempt += 1
+        try:
+            socket.getaddrinfo(host, 443)
+            if waited:
+                log.info("网络已就绪（等了 %.0f 秒，探针 %s）",
+                         timeout - (deadline - time.monotonic()), host)
+            return True
+        except OSError as exc:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                log.warning("等了 %.0f 秒 DNS 仍不通（%s），照样试一次取件，取不到就下次开机再取",
+                            timeout, exc)
+                return False
+            if not waited:
+                log.info("刚开机，DNS 还没起来，最多等 %.0f 秒", timeout)
+                waited = True
+            until = time.monotonic() + min(delay, left)
+            while (rest := until - time.monotonic()) > 0:
+                if boot_stages._stop_requested():
+                    log.info("服务正在停止，不再等网络")
+                    return False
+                time.sleep(min(1.0, rest))
+            delay = min(delay * 2, 15.0)
 
-    return AppHost
+
+def _force_exit() -> None:
+    """SvcStop's hard exit: dump stuck threads after 15 seconds and terminate immediately."""
+    import traceback  # noqa: PLC0415
+    names = {t.ident: t.name for t in threading.enumerate()}
+    dump = [
+        f"[{names.get(ident, ident)}]\n" + "".join(traceback.format_stack(frame)[-4:])
+        for ident, frame in sys._current_frames().items()
+        if ident != threading.get_ident()
+    ]
+    logging.getLogger("ark.service").warning(
+        "停止 15 秒后进程仍未退出，硬保险强制退出。各线程卡在：\n%s", "\n".join(dump))
+    try:
+        from ark_relay.features import errwatch  # noqa: PLC0415
+        errwatch.drain(3.0)
+    except Exception:  # noqa: BLE001 - hard exit must never hang on drain
+        pass
+    logging.shutdown()
+    os._exit(2)
+
+
+class AppHost:
+    """The packaged relay's host in the user's Session 1: owns boot order, stop push, and main loop."""
+
+    _svc_name_ = "ark-relay"
+
+    def __init__(self) -> None:
+        import win32event  # noqa: PLC0415
+        # Manual reset (second arg = 1): three threads wait on stop_event.
+        self.stop_event = win32event.CreateEvent(None, 1, 0, None)
+        self.wake_event = win32event.CreateEvent(None, 0, 0, None)
+        self._shutdown_watch = None
+        self._stop_how = "停止中继"
+        self._stop_asked = threading.Event()
+        self._stop_pushed = threading.Event()
+        self._stop_once = threading.Lock()      # SvcStop runs once per process
+
+    def SvcStop(self) -> None:  # noqa: N802 - shared stop entry for WM_ENDSESSION and stop event
+        import win32event  # noqa: PLC0415
+        from ark_relay.features import errwatch  # noqa: PLC0415
+        if not self._stop_once.acquire(blocking=False):
+            logging.getLogger("ark.service").info("又收到一次停止（%s），第一次的停止还在做", self._stop_how)
+            return
+        errwatch.mark_stopping()
+        self._stop_asked.set()
+        killer = threading.Timer(15, _force_exit)
+        killer.daemon = True
+        killer.start()
+        logging.getLogger("ark.service").info("%s（%s）", STOP_NOTICE, self._stop_how)
+        win32event.SetEvent(self.stop_event)
+        push = getattr(self, "_push_state", None)
+        try:
+            if push is not None:
+                push("停止前")
+        except Exception:  # stopping must never hang on this
+            logging.getLogger("ark.service").warning("停止前上报状态失败", exc_info=True)
+        finally:
+            self._stop_pushed.set()
+        box = getattr(self, "_mailbox", None)
+        if box is not None:
+            box.close()
+
+    def SvcShutdown(self) -> None:  # noqa: N802
+        """Windows is shutting down: mark OS shutdown and run SvcStop."""
+        self._stop_how = "Windows 关机"
+        from ark_relay.features import errwatch  # noqa: PLC0415
+        errwatch.mark_os_shutdown()
+        self.SvcStop()
+
+    def _wait_stop_push(self) -> None:
+        """Let SvcStop's last state push finish (_HOST_STOP_PUSH_WAIT_S max) before os._exit."""
+        if not self._stop_asked.is_set() or self._stop_pushed.wait(_HOST_STOP_PUSH_WAIT_S):
+            return
+        logging.getLogger("ark.service").info(
+            "停止前那份状态 %.0f 秒还没发完，中继不再等，手机上可能还是上一份状态", _HOST_STOP_PUSH_WAIT_S)
+
+    def wake(self) -> None:
+        """Wake the main loop immediately (e.g. after clearing alarm_hold)."""
+        evt = getattr(self, "wake_event", None)
+        if evt is not None:
+            try:
+                import win32event  # noqa: PLC0415
+                win32event.SetEvent(evt)
+            except Exception:  # noqa: BLE001 - wake must never raise into phone thread
+                logging.getLogger("ark.service").info("唤醒主循环事件失败", exc_info=True)
+
+    def _stop_in_boot(self, log) -> bool:
+        """A stop has arrived while the boot sequence is still running: skip the rest."""
+        asked = getattr(self, "_stop_asked", None)
+        if asked is None or not asked.is_set():
+            return False
+        log.info("开机还没走完就收到停止，后面几步不做了，直接退出")
+        return True
+
+    def main(self) -> None:
+        """The boot sequence. One function per step, in exactly the order written here."""
+        import boot_stages  # noqa: PLC0415
+        booted = boot_stages._stage_bootstrap()
+        if booted is None:
+            return
+        log, cfg, notifier, engine = booted
+        _wait_for_network(log)
+        from ark_relay.features import hardlock, procwatch  # noqa: PLC0415
+        self._locked = hardlock.active(cfg.state_dir)
+        if self._locked:
+            log.info("🔒 硬锁中：这次开机不自更新、不预更新、不开游戏、不改调度程序；没东西在跑就按设计关机")
+        if self._stop_in_boot(log) or (not self._locked and boot_stages._stage_selfupdate(log)):
+            return
+        if self._stop_in_boot(log):
+            return
+        boot_stages.audit_boot_alarm_hold(cfg, notifier, log)
+        self._shutdown_watch = procwatch.start_shutdown_guard(cfg, engine, notifier, log)
+        try:
+            self._main_after_selfupdate(cfg, engine, notifier, log)
+        finally:
+            w = getattr(self, "_shutdown_watch", None)
+            if w is not None:
+                w.stop()
+
+    def _main_after_selfupdate(self, cfg, engine, notifier, log) -> None:
+        import boot_stages  # noqa: PLC0415
+        from ark_relay.features.automas_keeper import _loop  # noqa: PLC0415
+        locked = getattr(self, "_locked", False)
+        boot_stages._stage_flush_copies(notifier, log)
+        if not locked:
+            boot_stages._stage_patch_okww(cfg, notifier, log)
+        if self._stop_in_boot(log):
+            return
+        if not locked:
+            boot_stages._stage_automas_jobfix(cfg, log)
+        if self._stop_in_boot(log):
+            return
+        boot_stages._stage_backfill_manual_stops(engine, log)
+        if self._stop_in_boot(log):
+            return
+        boot_stages._stage_announce_update(notifier, log, cfg.state_dir)
+        if self._stop_in_boot(log):
+            return
+        boot_stages._stage_evidence_sources(cfg, notifier, log)
+        if self._stop_in_boot(log):
+            return
+        inbox, collect, deferred = boot_stages._stage_inbox_and_phone(self, cfg, engine, notifier, log)
+        if self._stop_in_boot(log):
+            return
+        # AUTO-MAS answers from here on; before the pre-update, which can take the
+        # boot window up to the queue time (stagegate.py, "Where it runs").
+        if not locked:
+            boot_stages._stage_stagegate(engine, log)
+        if self._stop_in_boot(log):
+            return
+        if not locked:
+            boot_stages._stage_endfield_start(cfg, notifier, log)
+        if self._stop_in_boot(log):
+            return
+        boot_stages._stage_selfcheck(cfg, notifier, log)
+        if self._stop_in_boot(log):
+            return
+        if not locked:
+            boot_stages._stage_preupdate(cfg, notifier, log)
+        if self._stop_in_boot(log):
+            return
+        if not locked:
+            boot_stages._stage_reenable_maaend(cfg, notifier, log)
+        if self._stop_in_boot(log):
+            return
+        boot_stages._stage_collect_watch(cfg, notifier, log)
+        if self._stop_in_boot(log):
+            return
+        boot_stages._stage_display_wake(cfg, notifier, log)
+        if self._stop_in_boot(log):
+            return
+        boot_stages._stage_maa_start_watch(cfg, notifier, log)
+        if self._stop_in_boot(log):
+            return
+        if not locked:
+            boot_stages._stage_gameupdate(cfg, notifier, log)
+        if self._stop_in_boot(log):
+            return
+        if not locked:
+            boot_stages._stage_annihilation(engine, notifier, log)
+        if self._stop_in_boot(log):
+            return
+        _loop(self, cfg, engine, notifier, inbox, collect, deferred, log)
 
 
 def _end_session_window(host) -> None:
@@ -233,8 +430,8 @@ def run() -> int:
         pass
     _no_console_windows()
     _prepare_env()
-    host = _host_class()()
-    os.chdir(DATA)                   # importing service chdir'd to the code folder
+    host = AppHost()
+    os.chdir(DATA)
     if pkg_layout.app_root(HERE) is not None:
         import boot_stages  # noqa: PLC0415
         import watchdog_guard  # noqa: PLC0415
@@ -360,7 +557,7 @@ def _caller() -> str:
         user = getpass.getuser()
     except Exception:  # noqa: BLE001
         user = "?"
-    return f"账号 {user}、进程 {os.getpid()}（{' '.join(sys.argv)}）"
+    return f"账号 {user}、程序号 {os.getpid()}（{' '.join(sys.argv)}）"
 
 
 def _log_line(msg: str) -> None:

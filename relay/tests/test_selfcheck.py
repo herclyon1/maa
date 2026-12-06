@@ -27,18 +27,14 @@ def _part_mc_system_fixes():
         def ReportServiceStatus(self, status):  # noqa: N802
             pass
 
-    w32su = _Stub("win32serviceutil")
-    w32su.ServiceFramework = ServiceFramework
-    sys.modules["win32serviceutil"] = w32su
-    for name in ("win32service", "win32event", "win32api", "win32con", "win32file", "servicemanager",
-                 "win32process", "pythoncom"):
+    for name in ("win32event", "win32api", "win32con", "win32file", "win32process", "pythoncom"):
         sys.modules.setdefault(name, _Stub(name))
 
-    import service  # it changes the working directory to relay/ (run_parts puts it back)
+    import app_main
     from ark_relay.features import procwatch
 
     print("[1. Windows 关机：SvcShutdown → SvcStop 说是关机；主线程等停止前那份状态推完再结束进程]")
-    svc = service.ArkRelayService(["ark-relay"])
+    svc = app_main.AppHost()
     events = []
 
     def slow_push(why):
@@ -47,41 +43,39 @@ def _part_mc_system_fixes():
         return True
 
     svc._push_state = slow_push
-    svc.main = lambda: None
-    os._exit = lambda code: events.append(("exit", code))
     h = Lines()
-    service.log.addHandler(h)
-    service.log.setLevel(logging.INFO)
+    app_main.log.addHandler(h)
+    app_main.log.setLevel(logging.INFO)
     t = threading.Thread(target=svc.SvcShutdown)
     t.start()
     time.sleep(0.1)          # SvcStop is inside its push, as on the machine
-    svc.SvcDoRun()
+    svc._wait_stop_push()
+    events.append(("exit", 0))
     t.join(2)
-    # Disarm the real 15 s hard exit SvcStop armed: run_parts would wait for it, and once os._exit is
-    # put back it would end the whole test file if the file ran on that long.
+    # Disarm the real 15 s hard exit SvcStop armed.
     for timer in threading.enumerate():
-        if isinstance(timer, threading.Timer) and timer.function is service._force_exit:
+        if isinstance(timer, threading.Timer) and timer.function is app_main._force_exit:
             timer.cancel()
     check("停止前那份推完了才结束进程", [e[0] for e in events], ["pushed", "exit"])
     check("SvcStop 说了是 Windows 关机", [m for _, m in h.recs if m.startswith("收到停止通知")], ["收到停止通知（Windows 关机）"])
 
     print("[1b. 清单-1108 A-07：第二次停止（关机消息和停止请求两个线程都来了）不再推一遍、不再挂第二个强退]")
     h2 = Lines()
-    service.log.addHandler(h2)
+    app_main.log.addHandler(h2)
     timers = []
-    with mock.patch.object(service.threading, "Timer",
+    with mock.patch.object(app_main.threading, "Timer",
                            lambda *a, **k: timers.append(a) or types.SimpleNamespace(daemon=True, start=lambda: None)):
         svc.SvcStop()
         check("第二次：没再推、没再挂强退，只记一行",
               ([e for e in events if e[0] == "pushed"], timers, [m for _, m in h2.recs if m.startswith("又收到一次停止")]),
               ([("pushed", "停止前")], [], ["又收到一次停止（Windows 关机），第一次的停止还在做"]))
-        fresh = service.ArkRelayService(["ark-relay"])
+        fresh = app_main.AppHost()
         fresh._push_state = lambda why: (_ for _ in ()).throw(AssertionError("the hard exit must be armed before this"))
         fresh.SvcStop()
     check("强退在停止前那份推送之前就挂上了", [t[0] for t in timers], [15])
 
     print("\n[2. 纯 Win32 进程监听异常：diag 行标明 winproc-snapshot 后端且零 WMI/tasklist/wevtutil]")
-    watch = procwatch._ProcessWatch(object(), {"ok": True}, service.log, lambda: None)
+    watch = procwatch._ProcessWatch(object(), {"ok": True}, app_main.log, lambda: None)
     diag = watch._diag(None, "winproc.snapshot returned ProcState.UNKNOWN", time.monotonic())
     check("diag 包含错误细节与 winproc-snapshot 后端标记",
           ("winproc.snapshot returned ProcState.UNKNOWN" in diag and "backend: winproc-snapshot" in diag), True)

@@ -1,9 +1,9 @@
 {
- "version": 20261206051014,
- "ref": "relay-20261206051014",
+ "version": 20261206051701,
+ "ref": "relay-20261206051701",
  "files": {
-  "RELEASE-NOTES.md": "5ad9b684bb5ec68969200df7853f1bba8544b243",
-  "app_main.py": "3ec826b02455eb0da668047a539bf1d57d82b2f6",
+  "RELEASE-NOTES.md": "da39a3ee5e6b4b0d3255bfef95601890afd80709",
+  "app_main.py": "72c409d6e4aebbf5cec6b2648d9ca926bc42e6b9",
   "ark_relay/__init__.py": "220422105081b19504b583592cac9d5a06d03304",
   "ark_relay/__main__.py": "696c12964abc30a9358aea2964d53398fe028d37",
   "ark_relay/core/__init__.py": "3776bd2ceb6733e8345d7919fb36fc4b4d54690b",
@@ -18,7 +18,7 @@
   "ark_relay/core/plan.py": "82f2f96bad90fe22dc38032229712c970902f3d3",
   "ark_relay/core/skland.py": "5d509e9993ca38029fdc76ca74641de422e9568e",
   "ark_relay/core/statestore.py": "9bd1841674fb8b0a956d90053df367887b31dfbc",
-  "ark_relay/core/texts.py": "a6e5104bacf12d08faecfdf58fc4ef2ca224e6f0",
+  "ark_relay/core/texts.py": "1ea3961f21e62035ce637b1b8a208feb04d0b7ec",
   "ark_relay/core/watch.py": "249242f0c0802d125f8dedc932bdc560a17e553b",
   "ark_relay/core/winproc.py": "9251c8407b578129da5d5452621139f113a45858",
   "ark_relay/core/wuwa_tables.py": "5ffa8afa837576d7e47053136c6f400b3f1f380d",
@@ -98,12 +98,11 @@
   "boot_stages.py": "d75474a050b65b54682ac9d67ac002fe1e10023b",
   "pkg_layout.py": "a1f2a9e9370295bf8cfeba1de71d2730458bbdf4",
   "run.py": "758b96cfb085a33ffc15152b86761357bde2aab2",
-  "service.py": "15b4868e58d2cf1d3a6fbc77adbf357532135f58",
   "watchdog_guard.py": "c2009160bf55ae34f3b7f8d9b4b5cc6cad48ef4a"
  },
  "sha256": {
-  "RELEASE-NOTES.md": "c90d0aeee01d72743c76d174bb793038f60995b49ed00f270a5f8e10f5cfd241",
-  "app_main.py": "422a45cb7468e7456307d6323903c3ff10e9241c3a526fe38bfa262b31c93088",
+  "RELEASE-NOTES.md": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "app_main.py": "3721e80bea3b2c7dbb7d1227eda3b6fbc4ade876e855a4861ad7e758ca05ba2c",
   "ark_relay/__init__.py": "ece15ad2c77e3fa50c2de8be81aa2a6c8fb79fb987785c4382b4d52878a86904",
   "ark_relay/__main__.py": "1d2d6b03911b1d5b4b16e46271c9c6e940df1378fe418e4e640da49bacb87fdb",
   "ark_relay/core/__init__.py": "b7a9280d27ab0b2a6182b3071ce3044c52b071fc08d6db175705d722dc1a9778",
@@ -118,7 +117,7 @@
   "ark_relay/core/plan.py": "ba096965188357cc6c28136aeaa6eadaef296b0bc4b5ecc009610e7ab619b44c",
   "ark_relay/core/skland.py": "5034b2198929d335989c7382a2901dc1d5a96e6e716d84f7067c99a698b43042",
   "ark_relay/core/statestore.py": "28dcde35bd0634e9c69f0d9acec09f3a8606cea2d65f8e559fee471e43bcd3f9",
-  "ark_relay/core/texts.py": "52552adfb8627878eaafc082f2e1ac1fc678d3f4f94be499b2c604ad73883133",
+  "ark_relay/core/texts.py": "fe1a4def1675c34d68b086e3594ba4b8a500029a6536a14ed86746aa5a8b1438",
   "ark_relay/core/watch.py": "467a6266797075c3ec47701ea5df891d684e3c5fc28d13448bdcf2f84cca255f",
   "ark_relay/core/winproc.py": "a1571e39adf03cff7cb1bd036873f6dc9bc51598a5a2b381f231947604cf2197",
   "ark_relay/core/wuwa_tables.py": "93690c9f69f80df715161de3c606b1cb5c781ce08bbb23e3faea08cbc41f73e7",
@@ -198,7 +197,6 @@
   "boot_stages.py": "c0ed293a295dbb992f659f34bc09ced78fb8b4797958b53ab3ffd6704ddcb751",
   "pkg_layout.py": "1e2ed26bc397df35e10787c58f503a6f36200be56139be290eb61d0ca53f34e2",
   "run.py": "bf247ffd725365af6c76b061da886fdf06b1856d627a030b8672a2b722f685b6",
-  "service.py": "f4c23153fc7d57167fb104b5f61b7453f7ce1912ad39a1a731e7c2bc2785c472",
   "watchdog_guard.py": "ecc0dafc985acaeba183cbf69175438d044fe618c5ef036b9c9e3d480bbe2446"
  }
 }

@@ -251,7 +251,7 @@ def _part_texts_gate():
     from ark_relay.features import annihilation, evidence as _ev, outcome as collector_okww, weeklyboss
 
     relay_py = sorted(p for p in (RELAY_ROOT / "ark_relay").rglob("*.py") if "okww_files" not in p.parts) \
-        + [RELAY_ROOT / "service.py", RELAY_ROOT / "boot_stages.py"]
+        + [RELAY_ROOT / "app_main.py", RELAY_ROOT / "boot_stages.py"]
 
     check("text_samples() 全过 plain()", [s[:40] for s in text_samples() if texts.plain(s)], [])
 
@@ -1659,14 +1659,14 @@ def _part_engine_and_unsent():
 def _part_loop_and_netretry():
     """目录监听退避与 10 分钟告警、保活宽限、主循环推迟补做，以及 netretry/COS/官网/建表重试。"""
     _stub_win32()
+    import app_main
     import boot_stages
-    import service
     from _fakes import Clock, Log, Rows, _Stub
     from ark_relay.core import notify as netretry
     from ark_relay.features import automas_keeper as ak, maintenance as efstatus, needtable as build, phone, procwatch
 
     def set_time(t):
-        for m in (service, procwatch, ak):
+        for m in (app_main, procwatch, ak):
             m.time = t
 
     ak.win32con.FILE_NOTIFY_CHANGE_FILE_NAME, ak.win32con.FILE_NOTIFY_CHANGE_LAST_WRITE = 0x1, 0x10

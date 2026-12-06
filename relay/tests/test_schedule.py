@@ -731,7 +731,7 @@ def _part_stagegate_hooks():
     sg.step = real_step
     check("Engine._stage_gate passes the scripts-running probe, and the boot lead when asked",
           seen, [E._scripts_running, sg.BOOT_LEAD_MIN])
-    svc = (RELAY / "service.py").read_text(encoding="utf-8")
+    svc = (RELAY / "app_main.py").read_text(encoding="utf-8")
     check("boot sequence calls the gate stage right after AUTO-MAS answers, before the pre-update",
           0 < svc.find("_stage_inbox_and_phone(") < svc.find("boot_stages._stage_stagegate(engine, log)")
           < svc.find("boot_stages._stage_preupdate("), True)

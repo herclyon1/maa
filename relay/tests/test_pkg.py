@@ -1486,14 +1486,11 @@ def _part_stop_denied():
     check("one line added", len(lines), 2)
     check("relay's format, WARNING", " WARNING ark.app.stop  停止请求被拒：测试" in lines[1], True)
 
-    print("[service.py: the stop event is manual-reset (CreateEvent's second argument 1)]")
-    text = (RELAY / "service.py").read_text(encoding="utf-8")
+    print("[app_main.py: the stop event is manual-reset (CreateEvent's second argument 1)]")
+    text = (RELAY / "app_main.py").read_text(encoding="utf-8")
     # 只盯 stop_event；proc_evt（进程退出）只有主循环一个消费者，自动复位是对的。
     check("stop_event 的 CreateEvent 第二个参数",
           re.findall(r"self\.stop_event\s*=\s*win32event\.CreateEvent\(None,\s*(\d)\s*,", text), ["1"])
-    run = text[text.index("def SvcDoRun"):text.index("\n    def ", text.index("def SvcDoRun") + 10)]
-    check("SvcDoRun 以 ReportServiceStatus(STOPPED) + os._exit 收尾",
-          ("ReportServiceStatus(win32service.SERVICE_STOPPED)" in run, run.rstrip().endswith("os._exit(0)")), (True, True))
 
 
 def _part_stop_push_errwatch_budget():
@@ -1854,7 +1851,7 @@ def _part_manifest_covers_tree():
     print("[顶层每个 .py 都在清单里]")
     top = {p.name for p in RELAY.glob("*.py")} - {"make-manifest.py"}
     check("顶层 .py 全覆盖", sorted(top - listed), [])
-    check("service.py 在", "service.py" in listed, True)
+    check("app_main.py 在", "app_main.py" in listed, True)
     check("boot_stages.py 在（就是它没进清单，服务起不来）", "boot_stages.py" in listed, True)
 
     print("\n[ark_relay 包里每个 .py 都在清单里]")

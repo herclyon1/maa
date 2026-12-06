@@ -443,9 +443,9 @@ def _part_keeper_exit():  # noqa: C901
                  "win32ts", "win32profile", "wmi", "pythoncom", "win32com", "win32com.client"):
         FAKES[name] = _Stub(name)
     sys.modules.update(FAKES)          # run_parts puts sys.modules back after the part
-    sys.modules.pop("service", None)
+    sys.modules.pop("app_main", None)
+    import app_main
     import boot_stages
-    import service  # a fresh copy built on the fakes above
     from ark_relay.core import texts, winproc
     from ark_relay.core.config import SERVER_TZ
     from ark_relay.core.notify import route_of
@@ -460,8 +460,8 @@ def _part_keeper_exit():  # noqa: C901
     real_time, real_revive, real_handle = procwatch.time, boot_stages._revive_automas, automas_keeper._automas_handle
 
     def set_time(t):
-        """service.py's code now lives in several modules, each reading its own `time`; swap it in all."""
-        for m in (service, procwatch, automas_keeper):
+        """Swap `time` in app_main, procwatch and automas_keeper."""
+        for m in (app_main, procwatch, automas_keeper):
             m.time = t
 
     class VClock:
@@ -985,20 +985,20 @@ def _part_keeper_hold_once():
 
 def _part_stop_during_boot():
     _stub_win32(*_WIN32)
+    import app_main
     import boot_stages
-    import service
-    from ark_relay.features import commands, errwatch, okww_overlay, preupdate
+    from ark_relay.features import automas_keeper, commands, errwatch, okww_overlay, preupdate
 
     STAGES = ("selfupdate", "flush_copies", "patch_okww", "automas_jobfix", "backfill_manual_stops", "announce_update",
               "evidence_sources", "inbox_and_phone", "stagegate", "selfcheck", "preupdate",
               "reenable_maaend", "collect_watch", "gameupdate", "annihilation")
 
     def boot(stop_during: str | None, updated: bool = False) -> list[str]:
-        """Run service.main with every boot step recorded; `stop_during` asks for a
+        """Run AppHost.main with every boot step recorded; `stop_during` asks for a
     stop while that step runs (as SvcStop does from another thread); `updated`
     makes the self-update find new code (the outgoing process returns)."""
         ran: list[str] = []
-        svc = service.ArkRelayService.__new__(service.ArkRelayService)
+        svc = app_main.AppHost.__new__(app_main.AppHost)
         svc._stop_asked = threading.Event()
 
         def step(name):
@@ -1014,16 +1014,18 @@ def _part_stop_during_boot():
             return run
 
         saved = {name: getattr(boot_stages, f"_stage_{name}") for name in STAGES}
+        saved_loop = automas_keeper._loop
         for name in STAGES:
             setattr(boot_stages, f"_stage_{name}", step(name))
         # cfg: only state_dir is read outside the recorded steps (_stage_announce_update's argument).
         boot_stages._stage_bootstrap = lambda: (logging.getLogger("ark.test"), types.SimpleNamespace(state_dir=None),
                                                 None, None)
-        service._wait_for_network = lambda log: None
-        service._loop = lambda *a, **k: ran.append("loop")
+        app_main._wait_for_network = lambda log: None
+        automas_keeper._loop = lambda *a, **k: ran.append("loop")
         try:
             svc.main()
         finally:       # the steps below run the real _stage_preupdate / _stage_patch_okww
+            automas_keeper._loop = saved_loop
             for name, fn in saved.items():
                 setattr(boot_stages, f"_stage_{name}", fn)
         return ran

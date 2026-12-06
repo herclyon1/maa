@@ -172,7 +172,7 @@ echo "▶ 4/4 最新版 Python 严格编译 + 核心单测（一个接一个跑�
 if out=$("$RELAY_HOST_PY" -W error::SyntaxWarning -c "
 import compileall, sys
 ok = compileall.compile_dir('relay/ark_relay', quiet=1, force=True, legacy=False)
-for f in ('relay/service.py', 'relay/boot_stages.py', 'relay/app_main.py', 'relay/run.py'):
+for f in ('relay/boot_stages.py', 'relay/app_main.py', 'relay/run.py'):
     ok = compileall.compile_file(f, quiet=1, force=True) and ok
 ok = compileall.compile_dir('packaging', quiet=1, force=True) and ok
 ok = compileall.compile_dir('scripts', quiet=1, force=True) and ok

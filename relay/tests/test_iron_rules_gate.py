@@ -712,17 +712,17 @@ def _part_g3_boot_no_github():
     """G3-Boot：核验开机路径零 raw.githubusercontent.com 且仅探测国内域名。"""
     root = _gate_root()
     raw_hits: list[str] = []
-    for fp in (root / "relay" / "service.py", root / "relay" / "boot_stages.py"):
+    for fp in (root / "relay" / "app_main.py", root / "relay" / "boot_stages.py"):
         require(f"G3-Boot: {fp.name} 存在", fp.is_file(), str(fp))
         txt = fp.read_text(encoding="utf-8", errors="replace")
         for idx, ln in enumerate(txt.splitlines(), 1):
             if "raw.githubusercontent.com" in ln.lower():
                 raw_hits.append(f"{fp.relative_to(root).as_posix()}:{idx}: {ln.strip()[:80]}")
-    check("G3-Boot: service.py 与 boot_stages.py 零 raw.githubusercontent.com", raw_hits, [])
+    check("G3-Boot: app_main.py 与 boot_stages.py 零 raw.githubusercontent.com", raw_hits, [])
 
-    # 行为实测：按函数切片执行 _wait_for_network，核验实际探测到的域名全为国内域名
-    svc_src = (root / "relay" / "service.py").read_text(encoding="utf-8")
-    fn_src = svc_src[svc_src.index("def _wait_for_network"):svc_src.index("class ArkRelayService")]
+    # 行为实测：直接调用 app_main._wait_for_network，核验实际探测到的域名全为国内域名
+    sys.path.insert(0, str(root / "relay"))
+    import app_main  # noqa: PLC0415
     probed: list[str] = []
 
     def getaddrinfo(host, port):
@@ -742,16 +742,23 @@ def _part_g3_boot_no_github():
         def sleep(sec):
             now[0] += float(sec)
 
-    ns = {"time": _FakeTime, "boot_stages": types.SimpleNamespace(_stop_requested=lambda: False)}
-    exec(fn_src, ns)
     quiet_log = types.SimpleNamespace(info=lambda *_a, **_kw: None, warning=lambda *_a, **_kw: None)
     orig_sock = sys.modules.get("socket")
+    orig_boot = sys.modules.get("boot_stages")
+    orig_time = app_main.time
     sys.modules["socket"] = types.SimpleNamespace(getaddrinfo=getaddrinfo)  # type: ignore[assignment]
+    sys.modules["boot_stages"] = types.SimpleNamespace(_stop_requested=lambda: False)  # type: ignore[assignment]
+    app_main.time = _FakeTime  # type: ignore[assignment]
     try:
-        ok = ns["_wait_for_network"](quiet_log, timeout=30.0)
+        ok = app_main._wait_for_network(quiet_log, timeout=30.0)
     finally:
+        app_main.time = orig_time
         if orig_sock is not None:
             sys.modules["socket"] = orig_sock
+        if orig_boot is not None:
+            sys.modules["boot_stages"] = orig_boot
+        else:
+            sys.modules.pop("boot_stages", None)
     check("G3-Boot 行为: 国内探针二次重试就绪", ok, True)
     check("G3-Boot 行为: 实际探测了 >= 2 个国内域名", len(probed) >= 2, True)
     check("G3-Boot 行为: 所有探针域名不含 github",

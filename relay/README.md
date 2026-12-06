@@ -23,7 +23,7 @@ Shared parts live in `ark_relay/core/`, feature modules live flat in `ark_relay/
 
 | File | Responsibility |
 |---|---|
-| `service.py` | 开机阶段编排（`ArkRelayService.main`）与停止收尾（`SvcStop` / `SvcShutdown`），供应用宿主复用 |
+| `app_main.py` | 交互会话应用宿主（`AppHost`）：开机阶段编排（`main`）、网络就绪等待与停止收尾（`SvcStop` / `SvcShutdown` / `stop-push`） |
 | `automas_keeper.py` | 主循环唤醒、历史目录监听、跨零点恢复与历史日志补传、AUTO-MAS 后端保活与补丁维护（`automas_files/`） |
 | `procwatch.py` | Win32 原生程序启动监听（`winproc` 快照差量）、掉线诊断与系统关机事件（1074 / 1075 `EvtSubscribe`）拦截 |
 | `config.py` | 环境变量与路径配置读取、原子落盘工具、队列名归一 |
