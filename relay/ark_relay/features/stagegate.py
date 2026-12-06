@@ -410,9 +410,18 @@ _live_said: set = set()
 
 
 def _live_fallback(why: str) -> None:
-    """Say once per reason that the live backend was not used (cleared on a good read)."""
-    if why not in _live_said:
-        _live_said.add(why)
+    """Say once per reason that the live backend was not used (cleared on a good read).
+    Suppressed to DEBUG while AUTO-MAS v5.10 is in a workspace-stage hot-update restart window."""
+    try:
+        from ark_relay.features import automas_keeper  # noqa: PLC0415
+        if automas_keeper.hot_update_in_progress():
+            log.debug("关卡门：AUTO-MAS 热更新切换中，在线设置暂不可达（%s），改按磁盘设置判", why)
+            return
+    except Exception:  # noqa: BLE001 - never block fallback on hot-update probe failure
+        pass
+    key = "api_unreachable" if ":" in why else why
+    if key not in _live_said:
+        _live_said.add(key)
         log.debug("关卡门：调度程序的在线设置读不到：%s", why)
         log.info("关卡门：调度程序的在线设置读不到，改按磁盘上的设置判，刚在手机上改的关卡还没写进去时会有延迟")
 

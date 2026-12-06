@@ -1339,8 +1339,101 @@ def _part_keeper_wmi_down_backoff():
     check("backoff state reset after confirm", (k.revive_failures, k.revive_deadline), (0, None))
 
 
+def _part_keeper_v510_hot_update():
+    """Replay 2026-12-06 01:59:34 AUTO-MAS v5.10 workspace-stage hot-update self-restart:
+    0 false WARNINGs/revives on real hot-update switch, while real crash during staged state STILL alerts."""
+    clock, revives, _ = _keeper_rig(watch=True)
+    from ark_relay.features import automas_keeper, commands, errwatch, stagegate
+    am = tmpdir("automas-v510-")
+    rt = am / "debug" / "runtime"
+    rt.mkdir(parents=True)
+    op_id = "01M93NDB13JBCJJQT246TS9P0Q"
+    stage_log = rt / "workspace stage-20261206.log"
+    sync_log = rt / "workspace-sync-20261206.log"
+    # Verbatim 12-06 01:53:30 Win11 staged event
+    stage_log.write_text(
+        '{"timestamp":"2026-12-06T01:53:30.4892295+08:00","level":"info","kind":"operation","command":"workspace stage",'
+        f'"operationId":"{op_id}","message":"运行时操作诊断","details":{{"code":"OK","durationMs":18261,"operation":"operation.end",'
+        '"stage":"workspace.clone","status":"succeeded","success":true,"summary":{"branch":"release/v5.10.0-beta.1",'
+        '"commit":"f2152b5a0f84a2de400538e4abb242919506f284","staged":true,"version":"v5.10.0-beta.1"},"terminalWritten":true}}\n',
+        encoding="utf-8",
+    )
+    old_env = os.environ.get("ARK_AUTOMAS_DIR")
+    os.environ["ARK_AUTOMAS_DIR"] = str(am)
+    try:
+        # 1. Exact 12-06 01:59:34 hot-update switch: exit 0xF -> 6s later repository_retired -> 26s later backend back
+        automas_keeper._exit_code = lambda h: 0xF
+        automas_keeper._tasklist = lambda: b"explorer.exe"
+        automas_keeper._installer_running = lambda: False
+        automas_keeper._automas_shell_running = lambda: False
+        automas_keeper._automas_running = lambda: False
+        automas_keeper._automas_handle = lambda: "handle:old"
+        commands.mas_up = lambda: True
+        notes = Notes2()
+        k = automas_keeper._AutomasKeeper(automas_keeper.log, notes)
+        rec = _LogGrab()
+        automas_keeper.log.addHandler(rec)
+        sg_rec = _LogGrab()
+        stagegate.log.addHandler(sg_rec)
+        stagegate._live_said.clear()
+        try:
+            automas_keeper._automas_handle = lambda: None
+            k.check(True, clock[0])
+            # stagegate fallback during hot-update window: 0 WARNING & 0 INFO spam
+            stagegate._live_fallback("URLError: connection refused")
+            stagegate._live_fallback("TimeoutError: timed out")
+            check("12-06 01:59 hot-update exit: 0 WARNINGs & 0 premature revives",
+                  ([r.levelno for r in rec.records if r.levelno >= logging.WARNING], len(revives), k.gone["hot_op"]),
+                  ([], 0, op_id))
+            check("stagegate during hot-update: 0 WARNING & 0 INFO spam",
+                  [r.levelno for r in sg_rec.records if r.levelno >= logging.INFO], [])
+            # 6s later: Win11 workspace-sync retires the staged opId
+            sync_log.write_text(
+                '{"timestamp":"2026-12-06T01:59:40.3871175+08:00","level":"info","kind":"operation","command":"workspace-sync",'
+                f'"operationId":"01M93NS2WCHF6RHT8YCRCF6R27","message":"受管目录删除审计","details":{{"kind":"repository_retired",'
+                f'"operationId":"{op_id}","removed":true,"result":"succeeded"}}}}\n',
+                encoding="utf-8",
+            )
+            clock[0] += 26.0
+            automas_keeper._automas_handle = lambda: "handle:new"
+            automas_keeper._automas_running = lambda: True
+            k.on_process_started()
+            check("12-06 02:00 hot-update recovered: 0 WARNINGs, 0 group alarms, gone cleared",
+                  ([r.levelno for r in rec.records if r.levelno >= logging.WARNING], notes.sent, k.gone),
+                  ([], [], None))
+
+            # 2. Real crash while an old staged update sits unretired -> STILL warns on recovery!
+            rec.records.clear()
+            op2 = "01M99FAKEUNRETIRED00000000"
+            stage_log.write_text(stage_log.read_text(encoding="utf-8") +
+                '{"timestamp":"2026-12-06T08:46:48+08:00","level":"info","command":"workspace stage",'
+                f'"operationId":"{op2}","details":{{"operation":"operation.end","status":"succeeded","summary":{{"staged":true}}}}}}\n',
+                encoding="utf-8",
+            )
+            automas_keeper._automas_handle = lambda: None
+            automas_keeper._automas_running = lambda: False
+            k.handle = "handle:live2"
+            k.check(True, clock[0])
+            clock[0] += automas_keeper.HOT_UPDATE_GRACE_S + 1.0
+            k.check(False, clock[0])  # past grace -> must revive!
+            check("real crash past hot-update grace triggers revival", len(revives), 1)
+            automas_keeper._automas_handle = lambda: "handle:revived2"
+            automas_keeper._automas_running = lambda: True
+            k.on_process_started()
+            check("real crash with unretired staged op STILL logs WARNING on recovery",
+                  any(r.levelno == logging.WARNING for r in rec.records), True)
+        finally:
+            automas_keeper.log.removeHandler(rec)
+            stagegate.log.removeHandler(sg_rec)
+    finally:
+        if old_env is None:
+            os.environ.pop("ARK_AUTOMAS_DIR", None)
+        else:
+            os.environ["ARK_AUTOMAS_DIR"] = old_env
+
+
 if __name__ == "__main__":
     sys.exit(run_parts([_part_boot_backend_wait, _part_boot_config_alarm, _part_boot_restore_recovered,
                         _part_keeper_blind_backoff, _part_keeper_exit, _part_keeper_hold_once, _part_stop_during_boot,
                         _part_smoke_boot_lines, _part_update_announce_main, _part_announce_update_log,
-                        _part_keeper_wmi_down_backoff]))
+                        _part_keeper_wmi_down_backoff, _part_keeper_v510_hot_update]))

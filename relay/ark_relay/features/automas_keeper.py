@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import sys as _sys
 import boot_stages
+import json
 import logging
+import os
 import time
 try:
     import win32api
@@ -538,6 +540,97 @@ SHUTDOWN_NO_SHOW_SECONDS = 180.0
 # appeared is a WARNING (pushed) once. No new numbers: both are the keeper's own.
 API_RECHECK_SECONDS = float(procwatch.AUTOMAS_CHECK_SECONDS)
 API_GRACE_SECONDS = float(REVIVE_FIRST_WAIT)
+# AUTO-MAS v5.10 后台热更新（workspace stage -> 重启切换 -> workspace-sync 回收旧目录）宽限窗口
+HOT_UPDATE_GRACE_S = 60.0
+HOT_UPDATE_RECENT_S = 30.0
+
+
+def hot_update_op(automas_dir=None, *, check_retired: str = "", now: datetime | None = None) -> str:
+    """检测 AUTO-MAS v5.10 是否处于 workspace stage 热更新暂存/切换态（返回 operationId，否则 ''）。
+
+    两阶段核验防误判也防漏报：
+    - 退出瞬间：查最近 workspace stage-*.log 是否存在尚未在 workspace-sync-*.log 回收的 staged:true；
+      或 workspace-sync-*.log 在近 HOT_UPDATE_RECENT_S 秒内刚回收了旧仓（repository_retired）。
+    - 恢复瞬间（check_retired=<opId>）：仅当该 opId 确实已被 workspace-sync 回收才确认是热更新重启，
+      避免「旧 staged 留盘期间发生真崩溃」被误当正常更新静默掉。
+    """
+    raw_dir = automas_dir or os.environ.get("ARK_AUTOMAS_DIR", "")
+    if not raw_dir:
+        return ""
+    am = Path(raw_dir)
+    rt = am / "debug" / "runtime"
+    if not rt.is_dir():
+        return ""
+    cur = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
+    retired: dict[str, datetime | None] = {}
+    for sync_f in sorted(rt.glob("workspace-sync-*.log"), reverse=True)[:2]:
+        try:
+            lines = sync_f.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for ln in lines:
+            if "repository_retired" not in ln:
+                continue
+            try:
+                doc = json.loads(ln)
+            except ValueError:
+                continue
+            det = doc.get("details") or {}
+            if det.get("kind") == "repository_retired" and (op := str(det.get("operationId") or "")):
+                ts = None
+                try:
+                    ts = datetime.fromisoformat(str(doc.get("timestamp") or "").replace("Z", "+00:00"))
+                except ValueError:
+                    pass
+                retired[op] = ts
+    if check_retired:
+        return check_retired if (check_retired in retired or check_retired.startswith("repo.")) else ""
+    for op, ts in retired.items():
+        if ts is not None and 0 <= (cur - ts.astimezone(SERVER_TZ)).total_seconds() <= HOT_UPDATE_RECENT_S:
+            return op
+    for stage_f in sorted(rt.glob("workspace stage-*.log"), reverse=True)[:2]:
+        try:
+            lines = stage_f.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for ln in reversed(lines):
+            if '"staged":true' not in ln and '"staged": true' not in ln:
+                continue
+            try:
+                doc = json.loads(ln)
+            except ValueError:
+                continue
+            det = doc.get("details") or {}
+            if (det.get("operation") == "operation.end" and det.get("status") == "succeeded"
+                    and (det.get("summary") or {}).get("staged") is True
+                    and (op := str(doc.get("operationId") or ""))):
+                if op not in retired:
+                    return op
+    for p in (*am.glob("repo.staged*"), *am.glob("repo.previous*")):
+        if p.exists():
+            return p.name
+    return ""
+
+
+def hot_update_in_progress(automas_dir=None, now: datetime | None = None) -> bool:
+    """True while AUTO-MAS v5.10 is actively switching workspaces (staged or synced within HOT_UPDATE_GRACE_S)."""
+    if hot_update_op(automas_dir, now=now):
+        return True
+    raw_dir = automas_dir or os.environ.get("ARK_AUTOMAS_DIR", "")
+    if not raw_dir:
+        return False
+    rt = Path(raw_dir) / "debug" / "runtime"
+    if not rt.is_dir():
+        return False
+    cur_ts = (now or datetime.now(tz=SERVER_TZ)).timestamp()
+    for pat in ("bootstrap-*.log", "workspace-sync-*.log"):
+        for f in sorted(rt.glob(pat), reverse=True)[:1]:
+            try:
+                if 0 <= cur_ts - f.stat().st_mtime <= HOT_UPDATE_GRACE_S:
+                    return True
+            except OSError:
+                pass
+    return False
 
 
 def _api_up() -> bool:
@@ -621,19 +714,29 @@ Two of the four things that can wake the loop live here: the backend dying,
             self.api_since, self.api_warned = None, False
             gone, self.gone = self.gone, None
             if gone is not None:
-                # 区分事后闭环（已报过群或更新安装程序引起的正常重启）与未报过群的意外退出：
+                # 区分事后闭环（已报过群、安装程序更新、或 v5.10 热更新确实已完成切换）与未报过群的意外退出：
                 # 事后闭环改记 info（不重复刷群、不进日报），未报过群的意外退出直推企微群。
                 from ark_relay.features import errwatch  # noqa: PLC0415
                 down = wmi_diag._span(time.monotonic() - gone["at"])
                 revived = bool(self.revive_failures)
-                tail = (f"中继已重新打开（断了 {down}，第 {self.revive_failures} 次打开后起来的{'，期间已报群' if gone['decided'] else ''}）"
-                        if revived else f"现在又在运行了（断了 {down}，不是中继打开的）")
-                tag = "" if (not revived and gone["installer"]) else "意外"
-                msg = "AUTO-MAS 后台%s退出过（%s 退出，退出码 %s），%s\n%s"
-                if gone["decided"] or (not revived and gone["installer"]):
-                    self.log.info(msg, tag, gone["clock"], gone["said"], tail, gone["how"])
+                hot_op = str(gone.get("hot_op") or "")
+                hot_done = bool(hot_op) and bool(hot_update_op(check_retired=hot_op))
+                if hot_done and not revived:
+                    seen = getattr(self, "_seen_hot_ops", None)
+                    if seen is None:
+                        seen = self._seen_hot_ops = set()
+                    seen.add(hot_op)
+                    self.log.info("AUTO-MAS 后台热更新切换完成（%s 退出，退出码 %s，断了 %s），已恢复运行",
+                                  gone["clock"], gone["said"], down)
                 else:
-                    self.log.warning(msg, tag, gone["clock"], gone["said"], tail, gone["how"], extra=errwatch.no_hold())
+                    tail = (f"中继已重新打开（断了 {down}，第 {self.revive_failures} 次打开后起来的{'，期间已报群' if gone['decided'] else ''}）"
+                            if revived else f"现在又在运行了（断了 {down}，不是中继打开的）")
+                    tag = "" if (not revived and gone["installer"]) else "意外"
+                    msg = "AUTO-MAS 后台%s退出过（%s 退出，退出码 %s），%s\n%s"
+                    if gone["decided"] or (not revived and gone["installer"]):
+                        self.log.info(msg, tag, gone["clock"], gone["said"], tail, gone["how"])
+                    else:
+                        self.log.warning(msg, tag, gone["clock"], gone["said"], tail, gone["how"], extra=errwatch.no_hold())
             self.shell_only_since = self.revive_deadline = self.hold_said = None
             self.shell_grace_noted = self.revive_alerted = self.unattached_noted = False
             self.revive_wait, self.revive_failures = float(REVIVE_FIRST_WAIT), 0
@@ -735,10 +838,12 @@ Two of the four things that can wake the loop live here: the backend dying,
                               "改为每 %d 秒查一次它在不在", procwatch.AUTOMAS_CHECK_SECONDS)
             self.revive_deadline = now + procwatch.AUTOMAS_CHECK_SECONDS
         else:
-            # Held off (an installer on screen, the window's grace, an unreadable
-            # process list): no revival ran, so the wait is not doubled. The hold
-            # is said at WARNING once (_revive, hold_said), not at every check.
-            self.revive_deadline = now + self.revive_wait
+            # Held off (an installer / hot-update switch grace / window grace / unreadable list):
+            # no revival ran, so the wait is not doubled.
+            if self.gone and self.gone.get("hot_op") and (now - self.gone["at"]) < HOT_UPDATE_GRACE_S:
+                self.revive_deadline = self.gone["at"] + HOT_UPDATE_GRACE_S
+            else:
+                self.revive_deadline = now + self.revive_wait
 
     def _exited(self) -> None:
         """The backend's handle signalled: say why it went, as far as the relay can know, and let go of the handle.
@@ -771,21 +876,28 @@ Two of the four things that can wake the loop live here: the backend dying,
             self.log.info("AUTO-MAS 后台退出：系统日志读不到，判断不了是不是系统在关机，按没在关机处理")
         out = _tasklist()
         installer = out is not None and any(h in out for h in INSTALLER_HINTS)
+        hot_op = "" if installer else hot_update_op()
+        if hot_op and hot_op in getattr(self, "_seen_hot_ops", ()):
+            hot_op = ""
         if installer:
             # AUTO-MAS installs an update by starting AUTO-MAS-Setup.exe and
             # exiting (preupdate_automas.py); _revive leaves it alone meanwhile.
             how = "当时有安装或卸载程序开着，装完之前中继不去重新打开它"
+        elif hot_op:
+            # AUTO-MAS v5.10 热更新切换：先暂存 workspace stage，再自启切换并回收旧仓（期间静默观察宽限）。
+            how = "AUTO-MAS 正在应用已暂存的热更新并重启后台（workspace stage）"
         elif out is None:
             how = "窗口在不在读不到，当时机器没在关机"
         else:
             how = f"窗口{'还在' if b'auto-mas.exe' in out else '也没了'}，当时机器没在关机，也没在装更新"
         self.gone = {"at": time.monotonic(), "clock": datetime.now(tz=SERVER_TZ).strftime("%H:%M:%S"),
-                     "said": said, "how": how, "installer": installer, "checks": 0, "decided": False}
+                     "said": said, "how": how, "installer": installer, "hot_op": hot_op, "checks": 0, "decided": False}
         from ark_relay.features import errwatch  # noqa: PLC0415
-        exit_log = self.log.info if installer else (lambda *a, **kw: self.log.warning(*a, extra=errwatch.no_hold(), **kw))
+        planned_update = installer or bool(hot_op)
+        exit_log = self.log.info if planned_update else (lambda *a, **kw: self.log.warning(*a, extra=errwatch.no_hold(), **kw))
         exit_log("AUTO-MAS 后台%s退出了（退出码 %s，%s）；%s，查 %d 次还没起来报到群里",
-                 "" if installer else "意外", said, how,
-                 "装完更新重新起来了记入日志" if installer else "正在重新打开",
+                 "" if planned_update else "意外", said, how,
+                 "热更新切换完成后自动恢复记入日志" if hot_op else ("装完更新重新起来了记入日志" if installer else "正在重新打开"),
                  REVIVE_ALERT_AFTER)
 
     def _gone_line(self) -> str:
@@ -833,6 +945,12 @@ Two of the four things that can wake the loop live here: the backend dying,
         # 同毫秒的首次自动重开动作记 INFO 避免单次崩溃连推两条；后续重试或无退出信号的后台失踪均记 WARNING。
         from ark_relay.features import errwatch  # noqa: PLC0415
         pending = self.gone is not None and not self.gone["decided"]
+        hot_grace = pending and bool(self.gone.get("hot_op")) and not self.revive_failures and (now - self.gone["at"]) < HOT_UPDATE_GRACE_S
+        if hot_grace:
+            if self.hold_said != "hot_update":
+                self.hold_said = "hot_update"
+                self.log.info("AUTO-MAS 正在热更新切换重启，先等待 %.0f 秒由其自行拉起", HOT_UPDATE_GRACE_S)
+            return
         installer_exit = pending and bool(self.gone.get("installer"))
         use_info = installer_exit or (after_exit and pending)
         warn = lambda *a, **kw: self.log.warning(*a, extra=errwatch.no_hold(), **kw)  # noqa: E731
