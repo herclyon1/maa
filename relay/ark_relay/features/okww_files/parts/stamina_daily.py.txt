@@ -1,10 +1,5 @@
 # -- 体力读数、日常活跃度 5 档核对、战令重试与核心钩子安装 ---------------------------
 NO_STAMINA_FLAG = r"C:\ProgramData\ark-relay\state\no-stamina-farm.flag"
-# 「刷全部梦魇聚落」：v3.7 上游在读日常后、刷体力前跑；v3.8.20 起挪到刷体力（和领日常）之后。
-# 我们在读日常前先跑一次，记在这里；这一趟日常里上游再调 NightmareNestTask.run 由 echo_nest 的钩子跳过。
-_ADDITIONAL_TASKS = "Additional Tasks to Run After Daily Task"
-_NEST_ALL = "Auto Farm all Nightmare Nest"
-_DAILY_NEST = {"round": False, "ran": False}
 _MAX_FARM_RETRIES = 3
 
 # 体力顶栏识别区（与上游 BaseWWTask.get_stamina 同框），把拆碎的「数/数」拼回且读不到时返 -1 而非 0。
@@ -717,67 +712,23 @@ def _install_hooks():
                 return _wrapped
             override(_stamina_cls, "use_stamina")(_wrap_use_stamina(_orig_use))
 
-    # -- 日常：把附加任务（含周本）和刷全部聚落提前到刷体力之前，且一趟只跑一次 ---------
+    # -- 日常：每趟重置顶下线/已刷体力标记，并记下读到的日常进度供 #14 补刷体力使用 ---
     farm_called = {"ran": False}
     daily_run = DailyTask.run
 
     @override(DailyTask, "run")
     def daily(self):
-        self._ark_additional_ran = False
         self._ark_kicked = False
         farm_called["ran"] = False
-        _DAILY_NEST.update(round=True, ran=False)
-        try:
-            return daily_run(self)
-        finally:
-            # 日常之外单独跑的聚落任务照常跑
-            _DAILY_NEST.update(round=False, ran=False)
-
-    def nest_before_stamina(self):
-        if _NEST_ALL not in (self.config.get(_ADDITIONAL_TASKS) or []) or _DAILY_NEST["ran"]:
-            return
-        from src.task.NightmareNestTask import NightmareNestTask  # noqa: PLC0415
-        try:
-            self.run_task_by_class(NightmareNestTask)
-        except TaskDisabledException:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            self.log_error(f"聚落出错，不拖垮当趟日常: {exc}", exception=exc)
-            _shot(self, "nightmare_nest_error")
-            try:
-                self.ensure_main(time_out=180)
-            except TaskDisabledException:
-                raise
-            except Exception as em:  # noqa: BLE001
-                self.log_info(f"聚落出错后回主界面失败（{em!r}）")
+        return daily_run(self)
 
     open_daily = DailyTask.open_daily
 
     @override(DailyTask, "open_daily")
-    def open_daily_first(self):
-        if not getattr(self, "_ark_additional_ran", False):
-            try:
-                self.run_additional_tasks()
-            except TaskDisabledException:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                self.log_error(f"附加任务出错，不拖垮当趟日常: {exc}", exception=exc)
-                _shot(self, "additional_tasks_error")
-            nest_before_stamina(self)
+    def open_daily_record(self):
         got = open_daily(self)
         self._ark_daily_read = got
         return got
-
-    run_additional = DailyTask.run_additional_tasks
-
-    @override(DailyTask, "run_additional_tasks")
-    def run_additional_tasks(self):
-        # Upstream calls this as the last statement of run(). We call it early, from
-        # open_daily; this makes their trailing call a no-op instead of a second run.
-        if getattr(self, "_ark_additional_ran", False):
-            return None
-        self._ark_additional_ran = True
-        return run_additional(self)
 
     # -- 刷体力钩子：禁用标记生效时不花波片；培养目标标记在时专刷强敌；默认刷到空 --
     def _farm_hook(cls, name):

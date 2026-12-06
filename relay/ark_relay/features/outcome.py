@@ -813,8 +813,6 @@ _PATCH_EFFECTS = (
      r"nightmare nest: 点进点位", "巢穴任务进了点位"),
     ("巢穴传送不过去留图在跑（传送前后截图）",
      r"NightmareNestTask:nightmare nest unreachable", r"nightmare nest: 传送不过去", "巢穴传送不过去"),
-    ("日常改动在跑（附加任务提到刷体力之前）",
-     r"NightmareNestTask:opened gray_book_boss", r"TacetTask:info_set current_stamina|ForgeryTask:info_set current_stamina|SimulationTask:info_set current_stamina", "巢穴任务先跑、刷体力后跑"),
     ("刷到空改动在跑（上游不刷时补刷体力）",
      r"DailyTask:info_set current daily progress 180\b", r"上游这趟不刷体力", "日常读到已用 180/180"),
     ("体力读数改动在跑（读字原文进日志）",
@@ -839,9 +837,6 @@ PATCH_COVERAGE = {
     "NightmareNestTask.get_nest_to_go": "巢穴改动在跑（只刷指定点位）",
     "NightmareNestTask.combat_nest": "巢穴进点位留图在跑（点进点位前截图）",
     "NightmareNestTask._travel_to_nest_or_skip": "巢穴传送不过去留图在跑（传送前后截图）",
-    "DailyTask.run": "日常改动在跑（附加任务提到刷体力之前）",
-    "DailyTask.open_daily": "日常改动在跑（附加任务提到刷体力之前）",
-    "DailyTask.run_additional_tasks": "日常改动在跑（附加任务提到刷体力之前）",
     "DailyTask.claim_daily": "刷到空改动在跑（上游不刷时补刷体力）",
     "TacetTask.use_stamina": "无音区改动在跑（结算页留图）",
     "BaseWWTask.get_stamina": "体力读数改动在跑（读字原文进日志）",
@@ -866,6 +861,8 @@ BEHAVIOUR_TESTS = {
     "BaseWWTask.find_f_with_text": "test_okww.py",
     "BaseWWTask.pick_f": "test_okww.py",
     "BaseWWTask.tr": "test_okww.py",
+    "DailyTask.run": "test_okww.py",
+    "DailyTask.open_daily": "test_okww.py",
     "DailyTask.get_total_daily_points": "test_okww.py",
 }
 
@@ -875,15 +872,10 @@ def patch_effect_checks(text: str, tacet_shot_today: bool | None = None) -> list
     text = normalize_okww_log(text)
     out: list[Check] = []
     for label, trig, effect, what in _PATCH_EFFECTS:
-        if not (t := re.search(trig, text)):
+        if not re.search(trig, text):
             continue
-        e = re.search(effect, text)
-        if label.startswith("日常改动"):
-            ok = bool(e and t.start() < e.start())
-            fail_msg = f"{what}——日志里刷体力出现在巢穴之前，或根本没有一方"
-        else:
-            ok = bool(e)
-            fail_msg = f"{what}，但日志里没有我们那句做成了的话：改动没跑到或没做成"
+        ok = bool(re.search(effect, text))
+        fail_msg = f"{what}，但日志里没有我们那句做成了的话：改动没跑到或没做成"
         out.append(Check(label, ok, "" if ok else fail_msg))
     if tacet_shot_today is not None and re.search(r"TacetTask:info_set current_stamina", text):
         out.append(Check("无音区改动在跑（结算页留图）", tacet_shot_today,

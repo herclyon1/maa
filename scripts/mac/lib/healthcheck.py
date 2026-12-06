@@ -6,8 +6,7 @@
 一堆临时配置、两个队列），全靠脑子记「哪些改回来了」必然漏。这份脚本把
 「应该是什么样」写死成断言，跑一遍就知道有没有欠账。
 
-写它的时候自己踩了两个坑，都留在注释里：
-* 找 `run_additional_tasks` 不带 `self.` 前缀会匹配到定义处，位置比错；
+写它的时候自己踩过的坑留在注释里：
 * AUTO-MAS 更新包下不完是**设计内**的（600 秒放弃、留到下次开机），
   不能算失败——把它和真正的未确认项分开。
 """
@@ -80,7 +79,7 @@ check("覆盖文件在位且和仓库一致",
       _ov is not None and _ov.is_file()
       and _ov.read_text(encoding="utf-8") == okww_overlay.source_text(), str(_ov))
 _rep = okww_overlay.last_report()
-_need = {"DailyTask.run", "DailyTask.run_additional_tasks", "NightmareNestTask.find_nest",
+_need = {"DailyTask.run", "NightmareNestTask.find_nest",
          "NightmareNestTask.get_nest_to_go", "NightmareNestTask.run",
          "BaseWWTask.click_on_book_target"}
 _applied = set(_rep.get("applied") or [])

@@ -765,10 +765,9 @@ def _part_okww_outcome_nest_and_m6():
     check("patch_effect & maa_sanity_short",
           ((pe(wk), "周本改动在跑（进本前读剩余次数）" in pe(wk.splitlines()[0] + "\n"), patch_effect_checks(DONE), "周本改动在跑（进本前读剩余次数）" in pe(wk.replace("[本周剩余可收取次数：2/3_1.00, x60_0.79]", "[]")),
             pe(dl, tacet_shot_today=True), pe(df, tacet_shot_today=True), "无音区改动在跑（结算页留图）" in pe(df, tacet_shot_today=False),
-            "巢穴改动在跑（只刷指定点位）" in pe(df.replace("nightmare nest: 只刷 ['落渊南丘']（设置来自母本）", "left_click 已击败残象：0/48")),
-            "日常改动在跑（附加任务提到刷体力之前）" in pe("\n".join(df.splitlines()[2:3] + df.splitlines()[0:2]) + "\n")),
+            "巢穴改动在跑（只刷指定点位）" in pe(df.replace("nightmare nest: 只刷 ['落渊南丘']（设置来自母本）", "left_click 已击败残象：0/48"))),
            [maa_sanity_short(t) for t in (sh, sh.replace('"times_finished":0', '"times_finished":1'), sh.replace("Current Sanity: 17", "Current Sanity: 90"), "TaskChainStart Fight\n", nc + nx, nx)]),
-          (([], True, [], True, ["体力读数改动在跑（读字原文进日志）"], [], True, True, True), [{"have": 17, "cost": 25}, None, None, None, None, {"have": 20, "cost": 25}]))
+          (([], True, [], True, ["体力读数改动在跑（读字原文进日志）"], [], True, True), [{"have": 17, "cost": 25}, None, None, None, None, {"have": 20, "cost": 25}]))
 
     WB, CR, SL = "周本领到了奖励", "周本领奖改动在跑（打完按 F 领奖）", "周本（结晶波片不足，奖励没领）"
     wb = _fe("info_set Teleport to Boss Weekly Challenge 0") + _fe("周本本周剩余次数原文: [本周剩余可收取次数：3/3_1.00, x60_0.79]") + _fe("teleport_to_boss prepared as realm") + _fe("enter combat None") + _fe("left_click claim_cancel_button_hcenter_vcenter (538, 675) after_sleep 0") + DONE + "ForgeryTask:used all stamina\n"

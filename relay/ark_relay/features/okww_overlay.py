@@ -34,7 +34,6 @@ _TARGET_CN: dict[str, str] = {
     "DailyTask.get_total_daily_points": "每日活跃度读取",
     "DailyTask.open_daily": "每日活跃面板打开",
     "DailyTask.run": "每日任务主流程",
-    "DailyTask.run_additional_tasks": "每日附加任务",
     "BaseWWTask.get_stamina": "体力数值读取",
     "BaseWWTask.click_on_book_target": "图鉴目标点击",
     "FarmEchoTask.click_team_challenge": "声骸刷图进挑战",

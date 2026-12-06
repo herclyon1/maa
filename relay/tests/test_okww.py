@@ -1056,7 +1056,7 @@ def _part_overlay_lifecycle_and_gates():
              "ensure_main", "send_key_down", "send_key_up", "width_of_screen", "log_info", "log_error",
              "handle_claim_button", "incr_drop", "click_on_book_target", "teleport_to_configured_boss",
              "teleport_to_configured_boss_and_prepare", "run", "combat_once", "click_configured_boss_level",
-             "click_solo_challenge", "use_stamina", "open_daily", "run_additional_tasks", "farm_tacet",
+             "click_solo_challenge", "use_stamina", "open_daily", "farm_tacet",
              "farm_forgery", "farm_simulation", "get_nest_to_go", "combat_nest", "_travel_to_nest_or_skip",
              "run_capture_mode", "_make_nest_cache_key", "walk_to_treasure", "find_f_with_text", "pick_f", "wait_login")
     def _rt_world(*, drop_on=None, sig_ov=None):
@@ -1069,7 +1069,7 @@ def _part_overlay_lifecycle_and_gates():
         sc = {}; exec(compile(nsrc, str(fn), "exec"), sc)
         bd = {m: (lambda self, *a, **k: None) for m in hooks}
         for m in ("handle_claim_button", "teleport_to_configured_boss", "teleport_to_configured_boss_and_prepare",
-                  "click_configured_boss_level", "click_solo_challenge", "open_daily", "run_additional_tasks",
+                  "click_configured_boss_level", "click_solo_challenge", "open_daily",
                   "get_nest_to_go", "run_capture_mode", "run", "wait_login"):
             bd[m] = lambda self: None
         bd.update(incr_drop=lambda self, dropped: None, click_on_book_target=lambda self, serial_number, total_number, structure=None: None,
@@ -1257,13 +1257,13 @@ def _part_overlay_lifecycle_and_gates():
             rl = ov.report_line()
             check("report_line plain", (bool(rl), texts.plain(rl)), (True, []))
 
-    # --- 31 _TARGET_CN + PATCH_COVERAGE/BEHAVIOUR_TESTS parity + _parse_stamina/_confirm_solo/_read_stamina ---
+    # --- 30 _TARGET_CN + PATCH_COVERAGE/BEHAVIOUR_TESTS parity + _parse_stamina/_confirm_solo/_read_stamina ---
     src_ov = ov.source_text()
     sites = [f"{c}.{m}" for c, m in ov._SITE.findall(src_ov)]
-    check("31 mount sites all plain CN", (
+    check("30 mount sites all plain CN", (
         len(sites), [s for s in sites if s not in ov._TARGET_CN],
         {k: texts.plain(v) for k, v in ov._TARGET_CN.items() if texts.plain(v)},
-    ), (31, [], {}))
+    ), (30, [], {}))
     bound = {f"{c}.{m}" for c, m in re.findall(r'@override\((\w+), "(\w+)"', src_ov)}
     bound |= {f"{c}.{m}" for c, m in re.findall(r'_farm_hook\((\w+), "(\w+)"\)', src_ov)}
     labels = {lbl for lbl, *_ in outcome._PATCH_EFFECTS} | {"无音区改动在跑（结算页留图）"}
@@ -2232,7 +2232,6 @@ def _part_farm_hook_and_boss_material():
         def open_daily(self): EV.append("open_daily"); return self.used, self.points >= 100
         def run_additional_tasks(self):
             EV.append("additional")
-            if self.additional_error: raise self.additional_error
         def claim_daily(self): EV.append("claim_daily")
         def claim_mail(self): EV.append("claim_mail")
         def claim_battle_pass(self): EV.append("claim_battle_pass")
@@ -2252,7 +2251,7 @@ def _part_farm_hook_and_boss_material():
     real_claim = ns["_claim_daily_checked"]
     ns["_claim_daily_checked"] = lambda self: EV.append("claim_daily")
     check("daily & farm hooks bound", all(b in ns["_applied"] for b in (
-        "DailyTask.run", "DailyTask.open_daily", "DailyTask.run_additional_tasks", "DailyTask.claim_daily",
+        "DailyTask.run", "DailyTask.open_daily", "DailyTask.claim_daily",
         "TacetTask.farm_tacet", "ForgeryTask.farm_forgery", "SimulationTask.farm_simulation",
         "TacetTask.use_stamina", "BaseWWTask.get_stamina", "DailyTask.get_total_daily_points")), True)
 
@@ -2270,27 +2269,27 @@ def _part_farm_hook_and_boss_material():
         t.screenshot = lambda n: t.shots.append(n); t.sleep = lambda s: t.sleeps.append(s)
         t.info_set = lambda k, v: t.info.__setitem__(k, v); t.ensure_main = lambda **k: EV.append("ensure_main")
         return t
-    def _daily(used, points=60, target=SUPPORT[0], add_err=None, farm_err=None):
+    def _daily(used, points=60, target=SUPPORT[0], farm_err=None):
         EV.clear()
         farms = {c: _wire(object.__new__(c)) for c in (TacetTask, ForgeryTask, SimulationTask)}
         farms[TacetTask].farm_error = farm_err
         d = _wire(object.__new__(DailyTask))
-        d.used, d.points, d.additional_error, d.config, d.support_tasks = used, points, add_err, {"Which to Farm": target}, SUPPORT
+        d.used, d.points, d.config, d.support_tasks = used, points, {"Which to Farm": target}, SUPPORT
         d.get_task_by_class = lambda cls: farms[cls]; d.farms = farms
         return d
 
     no_farm = str(tmpdir("fh-") / "no-stamina.flag"); ns["NO_STAMINA_FLAG"] = no_farm
-    d = _daily(120); d.run()
-    check("additional before daily & must_use=0", (EV, any("上游这趟不刷体力" in m for m in d.logs)),
-          (["additional", "open_daily", ("farm_tacet", 0, d.config), "claim_daily", "claim_mail", "claim_battle_pass"], False))
-    d_ae = _daily(120, add_err=RuntimeError("boom")); d_ae.run()
-    d_ad = _daily(120, add_err=_DIS())
+    d = _daily(120); d._ark_kicked = True; d.run()
+    check("upstream daily order, must_use=0, state reset & open_daily record", (
+        EV, d._ark_kicked, d._ark_daily_read, any("上游这趟不刷体力" in m for m in d.logs),
+    ), (["open_daily", ("farm_tacet", 0, d.config), "claim_daily", "claim_mail", "claim_battle_pass", "additional"], False, (120, False), False))
     d_180 = _daily(180); d_180.run()
     d_100 = _daily(0, points=100); d_100.run()
-    check("add_err isolated, Disabled propagates, 180/100 leftover farm", (
-        ("claim_daily" in EV, d_ae.shots), _raises(_DIS, d_ad.run),
-        [e for e in EV if isinstance(e, tuple)], any("上游这趟不刷体力" in m for m in d_180.logs),
-    ), ((True, ["additional_tasks_error"]), True, [("farm_tacet", 0, d_100.config)], True))
+    check("180/100 leftover farm & open_daily read logged", (
+        [e for e in EV if isinstance(e, tuple)],
+        any("上游这趟不刷体力（已用 180/180，活跃度满 False）" in m for m in d_180.logs),
+        any("上游这趟不刷体力（已用 0/180，活跃度满 True）" in m for m in d_100.logs),
+    ), ([("farm_tacet", 0, d_100.config)], True, True))
     for tgt, nm in ((SUPPORT[1], "farm_forgery"), (SUPPORT[2], "farm_simulation")):
         d2 = _daily(180, target=tgt); d2.run()
         check(f"leftover {nm}", [e for e in EV if isinstance(e, tuple)], [(nm, 0, d2.config)])
