@@ -238,8 +238,7 @@ def _ctypes_kill_tree(root_pids: "list[int]") -> None:
         if cur in seen:
             continue
         seen.add(cur)
-        for ch in children.get(cur, ()):
-            stack.append(ch)
+        stack.extend(children.get(cur, ()))
         order.append(cur)
     k32 = ctypes.windll.kernel32
     _bind_win32_proc_apis(k32)
@@ -266,20 +265,15 @@ def _kill_pids(pids: "list[int]") -> None:
         _ctypes_kill_tree(clean)
         return
 
-    targets = []
-    seen: set[int] = set()
+    by_pid: dict[int, object] = {}            # children first, then the process; each pid once
     for pid in clean:
         try:
             proc = psutil.Process(pid)
-            for ch in proc.children(recursive=True):
-                if ch.pid not in seen:
-                    seen.add(ch.pid)
-                    targets.append(ch)
-            if proc.pid not in seen:
-                seen.add(proc.pid)
-                targets.append(proc)
+            for p in [*proc.children(recursive=True), proc]:
+                by_pid.setdefault(p.pid, p)
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             continue
+    targets = list(by_pid.values())
     for proc in targets:
         try:
             proc.terminate()
@@ -380,16 +374,8 @@ def _tail_ts_lines(path: str | Path, *, limit: int = 5, skip_re=None) -> tuple[s
         sz = fh.tell()
         fh.seek(max(0, sz - _TAIL_BYTES))
         raw = fh.read().decode("utf-8", errors="replace")
-    kept: list[str] = []
-    for line in raw.splitlines():
-        s = line.strip()
-        if not s:
-            continue
-        if skip_re is not None and skip_re.search(s):
-            continue
-        if arklog.parse_ts(s) is None:
-            continue
-        kept.append(s[:140])
+    kept = [s[:140] for s in (line.strip() for line in raw.splitlines())
+            if s and not (skip_re is not None and skip_re.search(s)) and arklog.parse_ts(s) is not None]
     return mt, kept[-limit:]
 
 
@@ -437,6 +423,10 @@ def _parse_json_stem_bj(date_str: str, stem: str) -> datetime | None:
     except ValueError:
         return None
     return dt.replace(tzinfo=TZ_AUTOMAS).astimezone(TZ_BJ)
+
+
+# Which script a legacy history JSON is about: its first result key, in this order.
+_RESULT_KINDS = (("maa_result", "MAA"), ("maaend_result", "MaaEnd"), ("general_result", "OK-WW"))
 
 
 def _recent_history_today(limit: int = 3, *, today_str: str | None = None) -> list[str]:
@@ -491,14 +481,7 @@ def _recent_history_today(limit: int = 3, *, today_str: str | None = None) -> li
             continue
         if not isinstance(data, dict):
             continue
-        if "maa_result" in data:
-            kind, res = "MAA", str(data.get("maa_result") or "?")
-        elif "maaend_result" in data:
-            kind, res = "MaaEnd", str(data.get("maaend_result") or "?")
-        elif "general_result" in data:
-            kind, res = "OK-WW", str(data.get("general_result") or "?")
-        else:
-            kind, res = "?", "?"
+        kind, res = next(((k, str(data.get(key) or "?")) for key, k in _RESULT_KINDS if key in data), ("?", "?"))
         res = res.replace("\n", " ").strip() or "?"
         out.append(f"{jf.stem} | {kind} | {res[:80]}")
         if len(out) >= limit:
@@ -761,7 +744,7 @@ def _save_windows(w):
 
 
 def _now_iso():
-    return datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
+    return datetime.now(TZ_BJ).isoformat(timespec="seconds")
 
 
 # The relay's state folder: debug mode lives in its state.db (modes.debug_until), read and written

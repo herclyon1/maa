@@ -34,6 +34,8 @@ STAGE_PREFIX = re.compile(r"^\[([^\]]*)\]\s*")
 STAGE_LABELS = ("送货", "日常", "自动采集")
 UPDATE_LABEL = "更新"
 UPDATE_FINE = ("Success!", "跳过更新")
+# Which script a legacy history JSON is about: its first result key, in this order.
+RESULT_KINDS = (("maa_result", "MAA"), ("maaend_result", "MaaEnd"), ("general_result", "OK-WW"))
 
 
 def judge(kind: str, result: str) -> "tuple[str, str]":
@@ -121,14 +123,7 @@ def read_json_records(history_dir: "str | Path", day: str) -> "list[tuple[str, s
                 data = json.load(handle)
         except (OSError, ValueError):
             continue
-        if "maa_result" in data:
-            kind, result = "MAA", data.get("maa_result") or "?"
-        elif "maaend_result" in data:
-            kind, result = "MaaEnd", data.get("maaend_result") or "?"
-        elif "general_result" in data:
-            kind, result = "OK-WW", data.get("general_result") or "?"
-        else:
-            kind, result = "?", "?"
+        kind, result = next(((k, data.get(key) or "?") for key, k in RESULT_KINDS if key in data), ("?", "?"))
         tag, ok = judge(kind, str(result))
         out.append((tag, os.path.basename(path)[:-5], kind, ok, str(result)))
     return out

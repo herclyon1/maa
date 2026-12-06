@@ -263,13 +263,10 @@ def appfiles(app: Path, pairs: "list[str]") -> int:
     bad = [f"{rel}: {_sha1(inc / rel)[:8]} != {sha[:8]}" for rel, sha in want.items() if _sha1(inc / rel) != sha]
     if not bad:
         bad = [why for why in (_loads(inc / rel) for rel in want) if why]
+    if not bad:
+        bad = [why for why in (_rmtree(prev),) if why]
     if bad:
         print("APPFILES_FAIL nothing changed: " + "; ".join(bad))
-        _note_left(_rmtree(inc))
-        return 1
-    why = _rmtree(prev)
-    if why:
-        print(f"APPFILES_FAIL nothing changed: {why}")
         _note_left(_rmtree(inc))
         return 1
     prev.mkdir()
@@ -882,11 +879,8 @@ def runtime_check(app: Path, want_py: str, pins: "list[str]", ops) -> int:
     inc = app / "runtime" / RUNTIME_IN
     py = inc / "python"
     try:
-        listed = {}
-        for line in (inc / RUNTIME_LIST).read_text(encoding="utf-8").splitlines():
-            sha, _, rel = line.partition(" ")
-            if rel:
-                listed[rel] = sha
+        listed = {rel: sha for sha, _, rel in (line.partition(" ") for line in
+                  (inc / RUNTIME_LIST).read_text(encoding="utf-8").splitlines()) if rel}
     except OSError as exc:
         print(f"RUNTIME_FAIL nothing changed: no {RUNTIME_LIST}: {exc}")
         return 1
@@ -1067,35 +1061,25 @@ def runtime_done(app: Path) -> int:
 
 def main(argv: list[str]) -> int:
     cmd, app = argv[1], Path(argv[2])
-    if cmd == "info":
-        return info(app, argv[3:])
-    if cmd == "appfiles-stage":
-        return appfiles_stage(app)
-    if cmd == "appfiles":
-        return appfiles(app, argv[3:])
-    if cmd == "appfiles-back":
-        return appfiles_back(app)
-    if cmd == "stage":
-        return stage(app)
-    if cmd == "commit":
-        return commit(app)
-    if cmd == "back":
-        return back(app, argv[3])
-    if cmd == "watchdog":
-        return update_watchdog(app, argv[3], Path(argv[4]), WinService(app))
-    if cmd == "runtime-stage":
-        return runtime_stage(app)
-    if cmd == "runtime-check":
-        return runtime_check(app, argv[3], argv[4:], WinRuntime(app))
-    if cmd == "runtime":
-        return runtime_swap(app, argv[3], argv[4:], WinRuntime(app))
-    if cmd == "runtime-back":
-        return runtime_back(app, WinRuntime(app))
-    if cmd == "runtime-done":
-        return runtime_done(app)
+    commands = {
+        "info": lambda: info(app, argv[3:]),
+        "appfiles-stage": lambda: appfiles_stage(app),
+        "appfiles": lambda: appfiles(app, argv[3:]),
+        "appfiles-back": lambda: appfiles_back(app),
+        "stage": lambda: stage(app),
+        "commit": lambda: commit(app),
+        "back": lambda: back(app, argv[3]),
+        "watchdog": lambda: update_watchdog(app, argv[3], Path(argv[4]), WinService(app)),
+        "runtime-stage": lambda: runtime_stage(app),
+        "runtime-check": lambda: runtime_check(app, argv[3], argv[4:], WinRuntime(app)),
+        "runtime": lambda: runtime_swap(app, argv[3], argv[4:], WinRuntime(app)),
+        "runtime-back": lambda: runtime_back(app, WinRuntime(app)),
+        "runtime-done": lambda: runtime_done(app),
+    }
+    if cmd in commands:
+        return commands[cmd]()
     print(__doc__)
     return 2
-
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv))

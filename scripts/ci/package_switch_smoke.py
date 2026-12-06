@@ -59,7 +59,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import package_smoke as P
-from package_smoke import run, say, wait_for_line
+from package_smoke import run, say, size, wait_for_line
 
 ROOT, HANDOVER = P.ROOT, P.HANDOVER
 OUT = ROOT / "package-switch"
@@ -115,6 +115,12 @@ def sc_field(verb: str, name: str, field: str) -> str:
         if line.strip().startswith(field):
             return line.split(":", 1)[1].split()[-1]
     return ""
+
+
+def check_wd(stage: str, state: str, seconds: float) -> bool:
+    """check() that the watchdog service is in `state` within `seconds` (0: right now)."""
+    return check(stage, wait_until(lambda: sc_field("query", WD, "STATE") == state, seconds),
+                 sc_field("query", WD, "STATE"))
 
 
 def task_state(name: str, path: str = "\\") -> str:
@@ -190,21 +196,10 @@ def must(cmd: list[str], **kw) -> subprocess.CompletedProcess:
 
 
 # The stand-in backends this run started and their log files: ended and closed on every
-# way out (release_owned, from __main__), an early return included.
-_OWNED: "list[tuple[subprocess.Popen, object]]" = []
-
-
-def release_owned() -> None:
-    for proc, fh in _OWNED:
-        try:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(30)
-        except (OSError, subprocess.SubprocessError) as exc:
-            print(f"could not end pid {proc.pid}: {exc}")
-        finally:
-            fh.close()
-    _OWNED.clear()
+# way out (release_owned, from __main__), an early return included. package_smoke.py's own
+# list and its release, which does exactly that.
+_OWNED = P._OWNED
+release_owned = P._release
 
 
 def update_calls(d: Path) -> int:
@@ -241,10 +236,6 @@ def switch_log(pkg: dict) -> Path:
     return Path(pkg["data_dir"]) / "switch.log"
 
 
-def size(p: Path) -> int:
-    return p.stat().st_size if p.exists() else 0
-
-
 def tail_from(p: Path, at: int) -> str:
     try:
         return p.read_bytes()[at:].decode("utf-8", errors="replace")
@@ -261,16 +252,8 @@ def setup(pkg: dict, name: str) -> int:
 # ---------- stages ----------
 
 def build(pkg: dict) -> bool:
-    if not P.ISCC.exists():
-        return check("1 build", False, f"{P.ISCC} not on this runner")
-    r = run([sys.executable if a == "python" else str(ROOT / a) if a.endswith(".py") else a
-             for a in pkg["build"]] + ["--iscc", str(P.ISCC)], timeout=1800)
-    print(r.stdout[-3000:] + r.stderr[-2000:])
-    built = sorted(ROOT.glob(pkg["setup_exe_glob"]))
-    if r.returncode != 0 or not built:
-        return check("1 build", False, f"build exit {r.returncode}")
-    shutil.copy2(built[-1], OUT / "setup.exe")
-    return check("1 build", True)
+    why = P.build(pkg, OUT / "setup.exe", out_tail=3000)
+    return check("1 build", not why, why)
 
 
 def plant_leftovers(pkg: dict) -> None:
@@ -298,9 +281,7 @@ def expect_new_on(pkg: dict, stage: str, at: int) -> None:
     retried = [ln for ln in text.splitlines() if "watchdog not running after start attempt" in ln]
     if retried:   # switch.start_watchdog had to start it again: worth knowing, not a failure
         print(f"note {stage}: " + " | ".join(retried))
-    check(f"{stage}: watchdog running",
-          wait_until(lambda: sc_field("query", "ArkRelayWatchdog", "STATE") == "RUNNING", 30),
-          sc_field("query", "ArkRelayWatchdog", "STATE"))
+    check_wd(f"{stage}: watchdog running", "RUNNING", 30)
     folder, _, name = pkg["tasks"][0].rpartition("\\")
     check(f"{stage}: logon task enabled", task_state(name, folder + "\\") in ("Ready", "Running"),
           task_state(name, folder + "\\"))
@@ -320,25 +301,19 @@ def guard(pkg: dict) -> None:
     back = GUARD_FIRST_S + 2 * GUARD_EVERY_S + 30
     rc = run(["sc.exe", "stop", WD]).returncode
     check("3g guard: sc stop accepted", rc == 0, f"exit {rc}")
-    check("3g guard: watchdog stopped by a plain sc stop",
-          wait_until(lambda: sc_field("query", WD, "STATE") == "STOPPED", 30), sc_field("query", WD, "STATE"))
-    check(f"3g guard: the relay started it again within {back} s",
-          wait_until(lambda: sc_field("query", WD, "STATE") == "RUNNING", back), sc_field("query", WD, "STATE"))
+    check_wd("3g guard: watchdog stopped by a plain sc stop", "STOPPED", 30)
+    check_wd(f"3g guard: the relay started it again within {back} s", "RUNNING", back)
     # Logged once the watchdog has stayed RUNNING for watchdog_guard.STEADY_S (5 s).
     check("3g guard: relay.log says so", wait_for_line(log, "已重新打开，确认在跑", at, 20))
 
     marker(pkg).write_text("ci\n", encoding="utf-8")
     rc = run(["sc.exe", "stop", WD]).returncode
     check("3g guard: sc stop with the marker accepted", rc == 0, f"exit {rc}")
-    check("3g guard: watchdog stopped with the marker",
-          wait_until(lambda: sc_field("query", WD, "STATE") == "STOPPED", 30), sc_field("query", WD, "STATE"))
+    check_wd("3g guard: watchdog stopped with the marker", "STOPPED", 30)
     time.sleep(2 * GUARD_EVERY_S + 5)
-    check("3g guard: stopped on purpose stays stopped", sc_field("query", WD, "STATE") == "STOPPED",
-          sc_field("query", WD, "STATE"))
+    check_wd("3g guard: stopped on purpose stays stopped", "STOPPED", 0)
     marker(pkg).unlink()
-    check("3g guard: marker gone, the relay starts it again",
-          wait_until(lambda: sc_field("query", WD, "STATE") == "RUNNING", GUARD_EVERY_S + 30),
-          sc_field("query", WD, "STATE"))
+    check_wd("3g guard: marker gone, the relay starts it again", "RUNNING", GUARD_EVERY_S + 30)
     check("3g guard: new relay still running", new_running(pkg))
 
 
@@ -357,8 +332,7 @@ def cancelled_upgrade(pkg: dict) -> None:
     check("3c cancelled: no switch-over ran", "switch.py install" not in text)
     now = (inst / "current.txt").read_text(encoding="ascii").strip()
     check("3c cancelled: current.txt as before", now == cur, f"{now} (was {cur})")
-    check("3c cancelled: watchdog running",
-          wait_until(lambda: sc_field("query", WD, "STATE") == "RUNNING", 30), sc_field("query", WD, "STATE"))
+    check_wd("3c cancelled: watchdog running", "RUNNING", 30)
     check("3c cancelled: relay running again", wait_until(lambda: new_running(pkg), 60))
     check("3c cancelled: no watchdog stop marker left", not marker(pkg).exists())
 
@@ -429,8 +403,7 @@ def main() -> int:
     check("5 revert: no AUTO-MAS setting written", update_calls(FAKE) == calls,
           f"{update_calls(FAKE) - calls} updates")
     check("5 revert: backup kept", backup.exists())
-    check("5 revert: watchdog still running", sc_field("query", WD, "STATE") == "RUNNING",
-          sc_field("query", WD, "STATE"))
+    check_wd("5 revert: watchdog still running", "RUNNING", 0)
     check("5 revert: new relay still running", new_running(pkg))
 
     deploy(pkg)
@@ -553,11 +526,7 @@ def handover_cases(inst: Path) -> None:
 
 
 def keep_logs() -> None:
-    pkg = json.loads((HANDOVER / "package-items.json").read_text(encoding="utf-8"))
-    for name in ("relay.log", "watchdog.log", "switch.log"):
-        src = Path(pkg["data_dir"]) / name
-        if src.exists():
-            shutil.copy2(src, OUT / f"data-{name}")
+    P.keep_logs(OUT)
     for d in (FAKE, CASES):
         for f in ("config/scripts.yaml", "config/Config.json", "calls.log"):
             if (d / f).exists():

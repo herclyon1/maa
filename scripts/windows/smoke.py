@@ -176,9 +176,7 @@ def select_modules(root: pathlib.Path, mods: list[str], changed: set[str]) -> li
                 visited.add(parent)
                 queue.append(parent)
 
-    mod_set = set(mods)
-    pick = (visited & mod_set) | forced
-    return sorted(pick)
+    return sorted((visited & set(mods)) | forced)
 
 
 def _load_missing_cos_env(env_text: str) -> None:

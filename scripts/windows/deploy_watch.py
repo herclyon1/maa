@@ -70,7 +70,6 @@ VERSION = re.compile(r"中继代码版本 (\S+)")
 # 优先解析带年份完整 ISO-8601 时间戳，同时向后兼容历史无年份 MM-DD HH:MM:SS 日志行
 _TS_FULL = re.compile(r"^(\d{4})-(\d\d)-(\d\d)[ T](\d\d):(\d\d):(\d\d)")
 _TS_SHORT = re.compile(r"^(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d) ")
-_TS = re.compile(r"^(?:(\d{4})-)?(\d\d)-(\d\d)[ T](\d\d):(\d\d):(\d\d)")
 
 
 # ---------- judging (pure, tested on the Mac) ----------
@@ -180,9 +179,9 @@ def judge(lines: list[str], *, pids: list[int], states: list[str], events: list[
         if got and version and got[-1].lstrip("v") != version.lstrip("v"):
             return "fail", f"起来的是 {got[-1]}，不是要退回的 {version}"
         need = [] if got else ["「中继代码版本」那一行"]
+    passed = "，开机自检全过，已挂上调度程序句柄" if mode == "deploy" else f"，起来的是 {version}"
     if not need and elapsed >= QUIET_S:
-        return "ok", f"{int(elapsed)} 秒内没有重启（实测崩溃后最迟 {CRASH_GAP_S} 秒就重启）" + (
-            "，开机自检全过，已挂上调度程序句柄" if mode == "deploy" else f"，起来的是 {version}")
+        return "ok", f"{int(elapsed)} 秒内没有重启（实测崩溃后最迟 {CRASH_GAP_S} 秒就重启）" + passed
     if elapsed < total:
         return "wait", "、".join(need)
     if (mode == "deploy" and need == [f"「{HANDLE}」"] and preupdate_cap > 0
@@ -193,8 +192,7 @@ def judge(lines: list[str], *, pids: list[int], states: list[str], events: list[
                         f"（开机预更新最长 {int(preupdate_cap)} 秒，已超过）")
     if need:
         return "fail", f"{int(total)} 秒内没等到 " + "、".join(need)
-    return "ok", f"{int(total)} 秒内没有重启" + ("，开机自检全过，已挂上调度程序句柄" if mode == "deploy"
-                                               else f"，起来的是 {version}")
+    return "ok", f"{int(total)} 秒内没有重启" + passed
 
 
 # ---------- reading the machine ----------
