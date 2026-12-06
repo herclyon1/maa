@@ -1,9 +1,9 @@
 {
- "version": 20261206072917,
- "ref": "relay-20261206072917",
+ "version": 20261206073343,
+ "ref": "relay-20261206073343",
  "files": {
   "RELEASE-NOTES.md": "0d58c5bb6a17b9e5e3a1381beb116cacc90a9ed2",
-  "app_main.py": "9ca7f0f253b5af729d079262f08902b1e01293a4",
+  "app_main.py": "1b98a61005902248a1b0d29585f8117fee747ecc",
   "ark_relay/__init__.py": "220422105081b19504b583592cac9d5a06d03304",
   "ark_relay/__main__.py": "e75427070d6eb95ad9f2819eb950d793911e0436",
   "ark_relay/core/__init__.py": "3776bd2ceb6733e8345d7919fb36fc4b4d54690b",
@@ -92,7 +92,7 @@
  },
  "sha256": {
   "RELEASE-NOTES.md": "e10164313d8b779e5c77f1466169b6ccbec76e346f9c110adce7dea0d0282be0",
-  "app_main.py": "647cba989af1ef3c8123f33428d1b604b3740caf5a855cb26ef259ef4e0869f1",
+  "app_main.py": "585383ff4d56110a5f4f771d9e7e81856df10e21c851d8cd2abdb95b1708decf",
   "ark_relay/__init__.py": "ece15ad2c77e3fa50c2de8be81aa2a6c8fb79fb987785c4382b4d52878a86904",
   "ark_relay/__main__.py": "149a014654561184b9b2055805c9fe6dc95b01072a55dbcb2f22abdcf7c1a6e8",
   "ark_relay/core/__init__.py": "b7a9280d27ab0b2a6182b3071ce3044c52b071fc08d6db175705d722dc1a9778",

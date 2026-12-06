@@ -741,12 +741,6 @@ def rollback() -> int:
     return 0
 
 
-if __name__ == "__main__":
-    cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
-    raise SystemExit({"run": run, "stop": stop, "rollback": rollback,
-                      "stop-push": _stop_push_exit}[cmd]())
-
-
 # --- 看门服务双向守护（合并自原 watchdog_guard.py） ---
 NAME = "ArkRelayWatchdog"
 MARKER = "watchdog-stopped.txt"      # packaging/switch.py WATCHDOG_MARKER, scripts/mac/estop.sh
@@ -955,3 +949,9 @@ def watchdog_guard_run(stop_event, data: Path) -> None:
             guard.tick()
         except Exception as exc:  # noqa: BLE001 - one bad look must not end the guard
             guard.failed(repr(exc), looked=False)
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
+    raise SystemExit({"run": run, "stop": stop, "rollback": rollback,
+                      "stop-push": _stop_push_exit}[cmd]())
