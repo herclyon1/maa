@@ -1162,10 +1162,8 @@ _G7_TK_CMD_RE = re.compile(
 )
 # 仅显式白名单豁免：(文件相对路径, 所在函数名) -> 允许的 taskkill 文本用途
 # - echofarm._kill_on_desktop：写 Session 1 交互桌面 .bat 绕开鸣潮反作弊
-# - texts.samples：离线文案自检样例字符串，不执行命令
 _G7_TK_STRING_WHITELIST = frozenset({
     ("relay/ark_relay/features/echofarm.py", "_kill_on_desktop"),
-    ("relay/ark_relay/core/texts.py", "samples"),
 })
 
 

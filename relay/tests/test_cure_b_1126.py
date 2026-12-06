@@ -2,7 +2,7 @@
 
 Covers:
   - R-02: MaaEnd pre-update chain break detection (mastercfg.CONTRACT + check_maaend_preupdate,
-          selfcheck.run/report, fix_maaend_preupdate.py).
+          selfcheck.run/report).
   - R-07: WuWa Tacet Suppression echo-set names & Forgery labels wired into wuwa_tables,
           mastercfg.read_okww/write_okww, phone.state_payload, and snapshot._okww/_mas.
   - R-10: Bilibili version-news risk control (code=0, items=[]) fallback to opus/feed/space +
@@ -19,15 +19,12 @@ CLI:
 from __future__ import annotations
 
 # ruff: noqa: PLC0415
-import importlib.util
-import io
 import json
 import logging
 import os
 import sys
 import time
 import urllib.request
-from contextlib import redirect_stdout
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -91,14 +88,6 @@ data:
       HardTimeLimit: 120
       RunTimeLimit: 120
 """
-
-
-def _load_fix_script():
-    path = REPO / "scripts" / "windows" / "fix_maaend_preupdate.py"
-    spec = importlib.util.spec_from_file_location("fix_maaend_preupdate", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
 
 def _part_r02_maaend_preupdate():
@@ -209,104 +198,6 @@ def _part_r02_maaend_preupdate():
     )
     yaml_path.write_text(yaml_fixed, encoding="utf-8")
     check("selfcheck.run marks UPDATES_NAME as PASS once fixed", updates_check().ok, True)
-
-    print("\n[4. fix_maaend_preupdate.py: read-only check, HARDLOCK refusal, safe apply + diff verify]")
-    fx = _load_fix_script()
-    yaml_path.write_text(_V58_SCRIPTS_BROKEN, encoding="utf-8")
-    orig_bytes = yaml_path.read_bytes()
-
-    def fix(*argv):
-        """fix_maaend_preupdate.main(argv) -> (exit code, what it printed)."""
-        buf = io.StringIO()
-        with redirect_stdout(buf):
-            rc = fx.main(list(argv))
-        return rc, buf.getvalue()
-
-    rc, out = fix("--file", str(yaml_path), "--json")
-    info = json.loads(out)
-    check("read-only check returns exit 2", rc, 2)
-    check("read-only JSON reports broken state", (info["ok"], info["takeover"], info["channel"]),
-          (False, False, "stable"))
-    check("read-only check leaves file byte-identical", yaml_path.read_bytes(), orig_bytes)
-
-    from ark_relay.features import hardlock as hl_mod
-    valid_rel = {
-        "release": {
-            "problems": [
-                {"ledger_id": x, "problem": "p", "fix": "f", "test": "t", "evidence": "/e", "rc": 0}
-                for x in hl_mod.LEDGERS["relay"]
-            ],
-            "unresolved": 0,
-            "confirmed_root_cured": True,
-            "fixed_by": ["fixer-1"],
-            "main_sessions": ["main-1"],
-            "verifier": {
-                "agent_id": "verifier-9",
-                "question": hl_mod.QUESTION,
-                "verdict": hl_mod.VERDICT,
-                "transcript": "/t",
-            },
-        }
-    }
-    hl_state = root / "hl_state"
-    hl_state.mkdir()
-    hardlock = hl_state / "HARDLOCK.json"
-    hardlock.write_text('{"locked": true}', encoding="utf-8")
-    apply_argv = ("--apply", "--file", str(yaml_path), "--hardlock-file", str(hardlock), "--json")
-    check("--apply refused with exit 4 while HARDLOCK.json exists", fix(*apply_argv)[0], 4)
-    check("file still byte-identical after hardlock refusal", yaml_path.read_bytes(), orig_bytes)
-
-    # Adversarial 1: deleting HARDLOCK.json while state.json holds sticky lock MUST still refuse RC=4.
-    hardlock.unlink()
-    check("--apply refused with exit 4 after deleting HARDLOCK.json (sticky state.json lock)", fix(*apply_argv)[0], 4)
-    check("file still byte-identical after sticky lock refusal", yaml_path.read_bytes(), orig_bytes)
-
-    # Adversarial 2: forged {"locked": false} and {"unlocked": true} MUST still refuse RC=4.
-    for fake_lbl, fake_obj in (("locked=false", {"locked": False}), ("unlocked=true", {"unlocked": True})):
-        hardlock.write_text(json.dumps(fake_obj), encoding="utf-8")
-        check(f"--apply refused with exit 4 on forged {fake_lbl}", fix(*apply_argv)[0], 4)
-        check(f"file byte-identical after forged {fake_lbl}", yaml_path.read_bytes(), orig_bytes)
-
-    # Valid release unlocks sticky lock and allows --apply.
-    hardlock.write_text(json.dumps(valid_rel, ensure_ascii=False), encoding="utf-8")
-    rc_apply, out = fix(*apply_argv)
-    res_apply = json.loads(out)
-    check("--apply succeeds after unlock (exit 0)", (rc_apply, res_apply["ok"]), (0, True))
-    bak_p = Path(res_apply["backup"])
-    check("created backup under state backups/scripts.yaml (not next to scripts.yaml)",
-          (bak_p.is_file(), bak_p.parent == hl_state / "backups" / "scripts.yaml",
-           list(cfg_dir.glob("scripts.yaml.bak-*"))),
-          (True, True, []))
-    parsed = mastercfg.loads(yaml_path.read_text(encoding="utf-8"))["data"]
-    check("patched MaaEnd Update.TakeoverEnabled=True & Channel=beta",
-          (parsed["s-end"]["Update"]["TakeoverEnabled"], parsed["s-end"]["Update"]["Channel"]),
-          (True, "beta"))
-    check("unrelated MaaEnd & MAA settings preserved untouched",
-          (parsed["s-end"]["Run"]["RunTimesLimit"], parsed["s-maa"]["Run"]["HardTimeLimit"],
-           parsed["s-end"]["Update"]["PackageMode"]),
-          (1, 120, "full"))
-    check("re-check after apply exits 0", fix("--file", str(yaml_path), "--json")[0], 0)
-
-    # Live API mode check + apply with mocked HTTP
-    api_state = {
-        "s-end": {"Info": {"Name": "MaaEnd"}, "Update": {"TakeoverEnabled": False, "Channel": "stable"}},
-    }
-
-    def fake_api(path, body=None, timeout=15):
-        if path == "/api/scripts/get":
-            return {"code": 200, "data": json.loads(json.dumps(api_state))}
-        if path == "/api/scripts/update":
-            upd = body["data"]["Update"]
-            api_state[body["scriptId"]]["Update"].update(upd)
-            return {"code": 200, "status": "success"}
-        raise AssertionError(path)
-
-    fx._mas_post = fake_api
-    check("API read-only check returns exit 2", fix("--api", "--json")[0], 2)
-    check("API --apply updates + reads back exit 0",
-          fix("--apply", "--api", "--hardlock-file", str(hardlock), "--json")[0], 0)
-    check("API state updated cleanly", api_state["s-end"]["Update"],
-          {"TakeoverEnabled": True, "Channel": "beta"})
 
 
 # ==============================================================================

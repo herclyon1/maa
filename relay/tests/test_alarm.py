@@ -1173,7 +1173,8 @@ def _part_unresolved():
         if not mk_raw:
             check(label + "：一条进群，头一行说补跑被红按钮停掉", heads, [f"明日方舟早班没跑成，{texts.MAKEUP_STOPPED_PHRASE}（证据包 {PAGE}）"])
     check("没被停掉、自己失败的补跑照旧说「补跑也没成」", makeup.STOPPED_NOTE != "开始唤醒", True)
-    check("文案里没有「一整天一趟都没跑成」（整天报警没了）", any("一整天" in s for s in texts.samples()), False)
+    from test_texts import text_samples
+    check("文案里没有「一整天一趟都没跑成」（整天报警没了）", any("一整天" in s for s in text_samples()), False)
 
 
 def _part_silent_green_guards():

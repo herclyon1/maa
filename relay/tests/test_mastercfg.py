@@ -3393,22 +3393,11 @@ data:
     check("回读 Stage=1-7、MedicineNumb=5 且 StaminaPipelineBackup 原样未动",
           (u["Stage"]["Stage"], u["Stage"]["MedicineNumb"], '"Stage": "YW-4"' in u["Data"]["StaminaPipelineBackup"],
            '"MedicineNumb": 999' in u["Data"]["StaminaPipelineBackup"]), ("1-7", 5, True, True))
-    # scripts/windows/fix_maaend_preupdate.py runs on the same file on the game machine.
-    spec = importlib.util.spec_from_file_location(
-        "fix_maaend_preupdate_v510", Path(__file__).resolve().parents[2] / "scripts" / "windows" / "fix_maaend_preupdate.py")
-    fmp = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(fmp)
-    OFF = ("      TakeoverEnabled: true\n      Channel: beta\n    UserData:",
-           "      TakeoverEnabled: false\n      Channel: stable\n    UserData:")
-    patched = fmp.patch_yaml_text(raw_after.replace(*OFF))
-    check("fix_maaend_preupdate.patch_yaml_text 修 MaaEnd 后仍保留 MAA 原键 users:",
-          ("\n    users:\n" in maa_block(patched), "\n    UserData:\n" in maa_block(patched), fmp.inspect_yaml_text(patched)["ok"]),
-          (True, False, True))
-    print("[4. CRLF 实文件落盘保真（_set_stage/_set_medicine/_set_wait_time/apply_yaml_file）]")
+    print("[4. CRLF 实文件落盘保真（_set_stage/_set_medicine/_set_wait_time）]")
     crlf_root = tmpdir()
     (crlf_root / "config").mkdir(parents=True)
-    # A trailing-space Stage: group head, the nested backup JSON and MaaEnd's update not taken over, all CRLF.
-    crlf_src = SCRIPTS_V510.replace("          Stage:\n", "          Stage:   \n", 1).replace(*OFF, 1).replace("\n", "\r\n")
+    # A trailing-space Stage: group head and the nested backup JSON, all CRLF.
+    crlf_src = SCRIPTS_V510.replace("          Stage:\n", "          Stage:   \n", 1).replace("\n", "\r\n")
     crlf_yaml = crlf_root / "config" / "scripts.yaml"
     crlf_yaml.write_bytes(crlf_src.encode("utf-8"))
     n_crlf = crlf_src.count("\r\n")
@@ -3426,13 +3415,6 @@ data:
           (cu["Stage"]["Stage"], cu["Stage"]["MedicineNumb"], mastercfg.read(crlf_yaml)["data"][MAAEND]["Game"]["WaitTime"],
            '"Stage": "YW-4"' in cu["Data"]["StaminaPipelineBackup"], b"\r\n    users:\r\n" in b.split(f"{MAAEND}:".encode())[0]),
           ("CE-6", 12, 120, True, True))
-    hl_file = crlf_root / "state" / "HARDLOCK.json"
-    hl_file.parent.mkdir(parents=True)
-    applied = fmp.apply_yaml_file(crlf_yaml, hardlock_file=hl_file)
-    b = crlf_yaml.read_bytes()
-    check("fix_maaend_preupdate.apply_yaml_file 落盘保留全部 CRLF 且修通 Update",
-          (applied["changed"], applied["ok"], b.count(b"\r\n"), _bare_lf(b), b"\r\n    users:\r\n" in b.split(f"{MAAEND}:".encode())[0]),
-          (True, True, n_crlf, 0, True))
     print("[5. 账号集合按脚本类型取（MaaConfig → users，MaaEnd / OK-WW → UserData），不猜]")
 
     def coll(uid, kind, name):

@@ -594,41 +594,53 @@ def _bili_opus_detail(opus_id: str, get, cookie: str) -> dict:
     return item
 
 
-def _bili_opus_poster(ver: "str | None", now: datetime, get, sleep, cookie: str = "", cookie_get=None):
-    """B 站版本资讯主路径：走免 WBI 签名的 opus/feed/space + dynamic detail。
-
-    实测 opus/feed/space 连续 5/5 稳定 1.5s，显著避开匿名 feed/space 的风控空列表；
-    重试（attempt > 0）时主动调用 SPI 重新刷新 buvid3/buvid4 访客 Cookie，避免拿着过期
-    或被风控的旧 Cookie 原地空转重试。空列表/非 0 响应仍抛出 BiliFeedProblem，绝不误判为无帖。
-    """
+def _walk_bili_feed(kind: str, log_prefix: str, ver: "str | None", sleep, cookie: str,
+                    cookie_src, tries: int, page_pause: int, retry_mult: int,
+                    fetch_page, inspect_page):
+    """共享 B 站动态翻页骨架（总预算超时、重试自动刷新访客 Cookie、空列表风控判错与翻页终止）。"""
     import time as _time  # noqa: PLC0415
     deadline = _time.monotonic() + _BILI_BUDGET_S
     offset = ""
     for page in range(_BILI_PAGES):
         if page:
             if _time.monotonic() >= deadline:
-                raise BiliFeedProblem(f"opus feed timed out after {_BILI_BUDGET_S:.0f}s at page {page + 1}")
-            sleep(1)
+                raise BiliFeedProblem(f"{kind} timed out after {_BILI_BUDGET_S:.0f}s at page {page + 1}")
+            sleep(page_pause)
         shapes = []
-        for attempt in range(_BILI_OPUS_TRIES):
+        for attempt in range(tries):
             if attempt:
                 if _time.monotonic() >= deadline:
-                    raise BiliFeedProblem(f"opus feed timed out after {_BILI_BUDGET_S:.0f}s at page {page + 1}")
-                sleep(2 * attempt)
+                    raise BiliFeedProblem(f"{kind} timed out after {_BILI_BUDGET_S:.0f}s at page {page + 1}")
+                sleep(retry_mult * attempt)
                 # 关键修复：每次重试都刷新一次 buvid3/buvid4 访客 Cookie，避免风控 Cookie 复用
-                cookie = _bili_visitor_cookie(cookie_get or get)
-            q = urllib.parse.urlencode({
-                "host_mid": _BILI_UID, "page": page + 1, "type": "all", "offset": offset,
-            })
-            d = get(f"{_BILI_OPUS_FEED}?{q}", cookie)
+                cookie = _bili_visitor_cookie(cookie_src)
+            d = fetch_page(page, offset, cookie)
             data = d.get("data") if isinstance(d, dict) and isinstance(d.get("data"), dict) else {}
             items = data.get("items") or []
             if isinstance(d, dict) and d.get("code") == 0 and items:
                 break
             shapes.append(bili_shape(d))
         else:
-            raise BiliFeedProblem(f"opus feed page {page + 1} listed nothing in {_BILI_OPUS_TRIES} tries "
+            raise BiliFeedProblem(f"{kind} page {page + 1} listed nothing in {tries} tries "
                                   f"(risk control, not \"no post\"): {shapes[-1]}")
+        done, res = inspect_page(page, items, cookie)
+        if done:
+            return res
+        offset = str(data.get("offset") or "")
+        if not data.get("has_more") or not offset:
+            log.info("%s: no %s version-news post, the feed ends at page %d", log_prefix, ver or "current", page + 1)
+            return None
+    log.info("%s: no %s version-news post in %d pages", log_prefix, ver or "current", _BILI_PAGES)
+    return None
+
+
+def _bili_opus_poster(ver: "str | None", now: datetime, get, sleep, cookie: str = "", cookie_get=None):
+    """B 站版本资讯主路径：走免 WBI 签名的 opus/feed/space + dynamic detail。"""
+    def fetch_page(page: int, offset: str, ck: str):
+        q = urllib.parse.urlencode({"host_mid": _BILI_UID, "page": page + 1, "type": "all", "offset": offset})
+        return get(f"{_BILI_OPUS_FEED}?{q}", ck)
+
+    def inspect_page(page: int, items: list, ck: str):
         opus_ids = [str(it.get("opus_id") or "") for it in items if isinstance(it, dict) and it.get("opus_id")]
         if not opus_ids:
             raise BiliFeedProblem(f"opus feed page {page + 1}: none of {len(items)} items has opus_id "
@@ -637,71 +649,45 @@ def _bili_opus_poster(ver: "str | None", now: datetime, get, sleep, cookie: str 
         for it in items:
             if not isinstance(it, dict):
                 continue
-            oid = str(it.get("opus_id") or "")
-            text = str(it.get("content") or "")
+            oid, text = str(it.get("opus_id") or ""), str(it.get("content") or "")
             if ver and f"{ver}版本前瞻" in text:
                 saw_preview = True
             head = next((x for x in text.splitlines() if "版本资讯" in x), "")
-            if not oid or not head or (ver and f"{ver}版本" not in head):
-                continue
-            item = _bili_opus_detail(oid, get, cookie)
-            hit = wuwa_bili_post([item], ver, now)
-            if hit:
-                return _BILI_POST_URL.format(id=hit[0]), hit[1], hit[2]
+            if oid and head and (not ver or f"{ver}版本" in head):
+                hit = wuwa_bili_post([_bili_opus_detail(oid, get, ck)], ver, now)
+                if hit:
+                    return True, (_BILI_POST_URL.format(id=hit[0]), hit[1], hit[2])
         if saw_preview:
-            log.info("Bilibili opus feed: no %s version-news post; page %d reached %s版本前瞻",
-                     ver, page + 1, ver)
-            return None
+            log.info("Bilibili opus feed: no %s version-news post; page %d reached %s版本前瞻", ver, page + 1, ver)
+            return True, None
         if page >= 2:
-            newest_at = _bili_at(_bili_opus_detail(opus_ids[0], get, cookie))
+            newest_at = _bili_at(_bili_opus_detail(opus_ids[0], get, ck))
             if newest_at is not None and newest_at < now - _BILI_OLDEST:
                 log.info("Bilibili opus feed: no %s version-news post; page %d's newest item is %s, past the cutoff",
                          ver or "current", page + 1, f"{newest_at:%Y-%m-%d}")
-                return None
-        offset = str(data.get("offset") or "")
-        if not data.get("has_more") or not offset:
-            log.info("Bilibili opus feed: no %s version-news post, the feed ends at page %d",
-                     ver or "current", page + 1)
-            return None
-    log.info("Bilibili opus feed: no %s version-news post in %d pages", ver or "current", _BILI_PAGES)
-    return None
+                return True, None
+        return False, None
+
+    return _walk_bili_feed("opus feed", "Bilibili opus feed", ver, sleep, cookie,
+                           cookie_get or get, _BILI_OPUS_TRIES, 1, 2, fetch_page, inspect_page)
 
 
 def _bili_space_feed(ver: "str | None", now: datetime, get, sleep, clock, cookie: str):
     """B 站版本资讯次兜底：旧 WBI 签名 feed/space 接口（仅在 opus/feed/space 主路径异常时启用）。"""
-    import time as _time  # noqa: PLC0415
-    deadline = _time.monotonic() + _BILI_BUDGET_S
     img_key, sub_key = bili_wbi_keys(get(_BILI_NAV, cookie))   # once per run
-    preview_at: datetime | None = None
-    offset = ""
-    for page in range(_BILI_PAGES):
-        if page:
-            if _time.monotonic() >= deadline:
-                raise BiliFeedProblem(f"space feed timed out after {_BILI_BUDGET_S:.0f}s at page {page + 1}")
-            sleep(2)   # a second page fetched within a second came back empty
-        shapes = []
-        for attempt in range(_BILI_TRIES):
-            if attempt:
-                if _time.monotonic() >= deadline:
-                    raise BiliFeedProblem(f"space feed timed out after {_BILI_BUDGET_S:.0f}s at page {page + 1}")
-                sleep(3 * attempt)
-                cookie = _bili_visitor_cookie(get)
-            q = bili_sign({"host_mid": _BILI_UID, "offset": offset, "timezone_offset": -480, "platform": "web",
-                           "features": "itemOpusStyle,listOnlyfans,opusBigCover,onlyfansVote",
-                           "web_location": "333.1387", "dm_img_list": "[]",
-                           "dm_img_str": "V2ViR0wgMS4wIChPcGVuR0wgRVMgMi4wIENocm9taXVtKQ",
-                           "dm_cover_img_str": "QU5HTEUgKEdvb2dsZSwgVnVsa2FuIDEuMy4wIChTd2lmdFNoYWRlciBEZXZpY2UpKQ",
-                           "dm_img_inter": '{"ds":[],"wh":[0,0,0],"of":[0,0,0]}'},
-                          img_key, sub_key, int(clock()))
-            d = get(f"{_BILI_FEED}?{q}", cookie)
-            data = d.get("data") if isinstance(d, dict) and isinstance(d.get("data"), dict) else {}
-            items = data.get("items") or []
-            if isinstance(d, dict) and d.get("code") == 0 and items:
-                break
-            shapes.append(bili_shape(d))
-        else:
-            raise BiliFeedProblem(f"space feed page {page + 1} listed nothing in {_BILI_TRIES} tries "
-                                  f"(risk control, not \"no post\"): {shapes[-1]}")
+    preview_at: list[datetime | None] = [None]
+
+    def fetch_page(_page: int, offset: str, ck: str):
+        q = bili_sign({"host_mid": _BILI_UID, "offset": offset, "timezone_offset": -480, "platform": "web",
+                       "features": "itemOpusStyle,listOnlyfans,opusBigCover,onlyfansVote",
+                       "web_location": "333.1387", "dm_img_list": "[]",
+                       "dm_img_str": "V2ViR0wgMS4wIChPcGVuR0wgRVMgMi4wIENocm9taXVtKQ",
+                       "dm_cover_img_str": "QU5HTEUgKEdvb2dsZSwgVnVsa2FuIDEuMy4wIChTd2lmdFNoYWRlciBEZXZpY2UpKQ",
+                       "dm_img_inter": '{"ds":[],"wh":[0,0,0],"of":[0,0,0]}'},
+                      img_key, sub_key, int(clock()))
+        return get(f"{_BILI_FEED}?{q}", ck)
+
+    def inspect_page(page: int, items: list, _ck: str):
         dated = [t for t in map(_bili_at, items) if t]
         if not dated:
             raise BiliFeedProblem(f"space feed page {page + 1}: none of {len(items)} items has "
@@ -709,30 +695,25 @@ def _bili_space_feed(ver: "str | None", now: datetime, get, sleep, clock, cookie
                                   f"{json.dumps(items[0], ensure_ascii=False)[:400]}")
         hit = wuwa_bili_post(items, ver, now)
         if hit:
-            return _BILI_POST_URL.format(id=hit[0]), hit[1], hit[2]
+            return True, (_BILI_POST_URL.format(id=hit[0]), hit[1], hit[2])
         if ver:
             for it in items:
                 at = _bili_at(it)
-                txt = _bili_text(it)
-                if at and at <= now and f"{ver}版本前瞻" in txt and (preview_at is None or at > preview_at):
-                    preview_at = at
+                if at and at <= now and f"{ver}版本前瞻" in _bili_text(it) and (preview_at[0] is None or at > preview_at[0]):
+                    preview_at[0] = at
             unpinned = dated[1:] if len(dated) > 1 and dated[0] < dated[1] else dated
-            if preview_at is not None and min(unpinned) <= preview_at:
+            if preview_at[0] is not None and min(unpinned) <= preview_at[0]:
                 log.info("Bilibili feed: no %s version-news post; page %d reached %s, past %s版本前瞻 (%s)",
-                         ver, page + 1, f"{min(unpinned):%Y-%m-%d}", ver, f"{preview_at:%Y-%m-%d}")
-                return None
-        offset = str(data.get("offset") or "")
+                         ver, page + 1, f"{min(unpinned):%Y-%m-%d}", ver, f"{preview_at[0]:%Y-%m-%d}")
+                return True, None
         if max(dated) < now - _BILI_OLDEST:
-            # a door's miss, INFO: _wuwa_poster_span warns once when no door has it
             log.info("Bilibili feed: no %s version-news post; page %d's newest item is %s, past the cutoff",
                      ver or "current", page + 1, f"{max(dated):%Y-%m-%d}")
-            return None
-        if not data.get("has_more") or not offset:
-            log.info("Bilibili feed: no %s version-news post, the feed ends at page %d",
-                        ver or "current", page + 1)
-            return None
-    log.info("Bilibili feed: no %s version-news post in %d pages", ver or "current", _BILI_PAGES)
-    return None
+            return True, None
+        return False, None
+
+    return _walk_bili_feed("space feed", "Bilibili feed", ver, sleep, cookie,
+                           get, _BILI_TRIES, 2, 3, fetch_page, inspect_page)
 
 
 def _bili_poster(ver: "str | None", now: datetime, get=None, sleep=None, clock=None, opus_get=None):
@@ -962,17 +943,9 @@ def _poster_doors(ver: "str | None", now: datetime, get, bili, site=_SITE_UNSET)
     return doors
 
 
-def _wuwa_poster_span(ver: "str | None", pool: str, char: str, now: datetime,
-                      read_image, tr: "Trace", get=None, bili=None, site=_SITE_UNSET
-                      ) -> "tuple[datetime, datetime] | None":
-    """鸣潮三门瀑布取第二期卡池精确起止时刻：
-    一门库街区（原版）→ 二门鸣潮官网 ArticleMenu.json（国内静态 JSON 零风控）→ 三门 B 站（opus 主路径 + WBI 兜底）。
-    任一门成功即停，省掉多余 OCR；全门无结果时打纯中文 WARNING 进群。
-    """
-    if not read_image:
-        return None
-    misses: list[str] = []
-    failed: list[str] = []
+def _iter_poster_doors(ver: "str | None", now: datetime, tr: "Trace", get, bili, site,
+                       on_err, on_miss=None):
+    """遍历鸣潮三门瀑布（库街区 → 鸣潮官网 → B 站），统一异常日志/trace 记录并产出命中帖。"""
     for what, find in _poster_doors(ver, now, get, bili, site):
         zh = _door_zh(what)
         try:
@@ -982,14 +955,32 @@ def _wuwa_poster_span(ver: "str | None", pool: str, char: str, now: datetime,
             log.debug("%s版本资讯帖取不到详情：%s: %s", what, type(e).__name__, e)
             log.info("%s版本资讯帖取不到", what, exc_info=True)
             tr.problems.append(f"鸣潮｜版本资讯｜{what}｜{type(e).__name__}: {e}")
-            misses.append(f"{zh}取不到（{_door_err_zh(e)}）")
-            failed.append(misses[-1])
+            on_err(zh, _door_err_zh(e))
             _door(tr, what, f"取不到：{type(e).__name__}: {e}")
             continue
         if not found:
-            misses.append(f"{zh}没有这一帖")
+            if on_miss:
+                on_miss(zh)
             _door(tr, what, "没有这一帖")
             continue
+        yield what, zh, found
+
+
+def _wuwa_poster_span(ver: "str | None", pool: str, char: str, now: datetime,
+                      read_image, tr: "Trace", get=None, bili=None, site=_SITE_UNSET
+                      ) -> "tuple[datetime, datetime] | None":
+    """鸣潮三门瀑布取第二期卡池精确起止时刻：任一门成功即停，全门无结果时打纯中文 WARNING 进群。"""
+    if not read_image:
+        return None
+    misses: list[str] = []
+    failed: list[str] = []
+
+    def _on_err(zh: str, err: str) -> None:
+        misses.append(f"{zh}取不到（{err}）")
+        failed.append(misses[-1])
+
+    for what, zh, found in _iter_poster_doors(ver, now, tr, get, bili, site, _on_err,
+                                              lambda zh: misses.append(f"{zh}没有这一帖")):
         had = len(failed)
         span = _poster_read(what, *found, pool, char, now, read_image, tr, failed)
         mine = "；".join(failed[had:])
@@ -1002,8 +993,7 @@ def _wuwa_poster_span(ver: "str | None", pool: str, char: str, now: datetime,
             if failed:
                 # 部分版本资讯数据源出错靠另一源补到：属于真实异常，直推企微群，绝不压出群或进日报。
                 log.warning("鸣潮 %s 版本资讯帖有 %d 处没取到，%s那一帖给出了「%s」的唤取时间\n%s",
-                            ver or "当期", len(failed), zh, pool,
-                            "；".join(failed))
+                            ver or "当期", len(failed), zh, pool, "；".join(failed))
             return span
         misses.append(f"{zh}那一帖的长图里没读到「{pool}」")
         _door(tr, what, f"长图里没读到「{pool}」" + (f"（{mine}）" if mine else ""))
@@ -1533,22 +1523,10 @@ def _wuwa_first_half_end(ver: str, now: datetime, read_image, tr: "Trace", kuro_
 def _wuwa_first_end_poster(ver: str, now: datetime, read_image, tr: "Trace", get, bili_get,
                            failed: "list[str]", site=_SITE_UNSET) -> "datetime | None":
     """_wuwa_first_half_end 的三门版本资讯长图瀑布（库街区 → 鸣潮官网 → B 站）。"""
-    for what, find in _poster_doors(ver, now, get, bili_get, site):
-        who = _door_zh(what)
-        try:
-            found = find()
-        except Exception as e:
-            log.debug("%s版本资讯帖取不到详情：%s: %s", what, type(e).__name__, e)
-            log.info("%s版本资讯帖取不到", what, exc_info=True)
-            tr.problems.append(f"鸣潮｜版本资讯｜{what}｜{type(e).__name__}: {e}")
-            failed.append(f"{who}版本资讯帖取不到（{_door_err_zh(e)}）")
-            _door(tr, what, f"取不到：{type(e).__name__}: {e}")
-            continue
-        if not found:
-            _door(tr, what, "没有这一帖")
-            continue
+    for what, who, (page, title, imgs) in _iter_poster_doors(
+        ver, now, tr, get, bili_get, site, lambda zh, err: failed.append(f"{zh}版本资讯帖取不到（{err}）")
+    ):
         had = len(failed)
-        page, title, imgs = found
         for n, (url, w, h) in enumerate(imgs, 1):
             if h <= 2.5 * max(w, 1):
                 continue

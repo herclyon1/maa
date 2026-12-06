@@ -604,31 +604,14 @@ def _retry(fn, tries=4, wait=2):
     """Tokyo -> Shanghai wobbles; a first TLS handshake timing out is routine. A 4xx or
     ForbiddenOverseasError is raised at once without retry (dispatch relay-opt-round3-1108 O-03)."""
     attempts = max(1, int(tries))
-    try:
-        from tenacity import Retrying, retry_if_exception, stop_after_attempt, wait_fixed  # noqa: PLC0415
-    except ImportError:
-        Retrying = None  # type: ignore[assignment]
-        retry_if_exception = stop_after_attempt = wait_fixed = None  # type: ignore[assignment]
-    if Retrying is None:
-        last = None
-        for i in range(attempts):
-            try:
-                return fn()
-            except Exception as e:
-                if not _is_retryable_needtable_error(e):
-                    raise
-                last = e
-                if i < attempts - 1:
-                    time.sleep(wait)
-        raise last  # type: ignore[misc]
-    retrying = Retrying(
+    from tenacity import Retrying, retry_if_exception, stop_after_attempt, wait_fixed  # noqa: PLC0415
+    return Retrying(
         stop=stop_after_attempt(attempts),
         wait=wait_fixed(wait),
         retry=retry_if_exception(_is_retryable_needtable_error),
         sleep=lambda s: time.sleep(s),
         reraise=True,
-    )
-    return retrying(fn)
+    )(fn)
 
 
 class RulesSource:

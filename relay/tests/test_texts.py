@@ -138,6 +138,111 @@ class _ReportEng:
         return report.send_daily_now(self, mark, label)
 
 
+def text_samples() -> list[str]:
+    """测试专用样例集（从生产 texts.py 移出，覆盖所有文案常量与格式化函数过 plain() 闸门）。"""
+    from ark_relay.core import texts as t
+    t0, t1, t2 = datetime(2026, 10, 1, 9, 0), datetime(2026, 10, 1, 9, 18), datetime(2026, 10, 1, 11, 20)
+    drops = {"总捡": 61, "未读出": 2, "套装未读出": 3, "套装": {("治疗效果加成", "茜染怀想之花"): 4}, "治疗效果加成": 9}
+    return [
+        t.echo_farm_drops(drops, "治疗效果加成", "茜染怀想之花"), t.echo_farm_drops(drops, "治疗效果加成"), t.echo_farm_drops(None, "治疗效果加成"),
+        t.attempt_timeout_body(1, 3, t1, t2), t.attempt_timeout_body(3, 3, t1, t2), t.attempt_timeout_body(0, 0, None, t2),
+        t.shift_overrun_body("早班", t0, datetime(2026, 10, 1, 13, 10), 220, 30, "MAA 完成、OK-WW 运行、MaaEnd 等待", "正在启动游戏..."),
+        t.own_turn_note("MaaEnd", datetime(2026, 11, 16, 10, 12), datetime(2026, 11, 16, 11, 47), 64, 30),
+        t.shift_no_result_body("早班", t0, datetime(2026, 10, 1, 12, 31), "MaaEnd", 180, 30),
+        t.shift_overrun_body("早班", t0, datetime(2026, 10, 1, 12, 31), 180, 30, "", "", 0),
+        t.shift_overrun_body("晚班", datetime(2026, 11, 8, 21, 30), datetime(2026, 11, 9, 1, 44), 21, 30, "MAA 运行", "", 7, started=datetime(2026, 11, 9, 0, 52, 21)),
+        t.shift_no_result_body("早班", t0, datetime(2026, 10, 1, 12, 31), "MaaEnd", 180, 30, 0),
+        t.annihilation_off_body("明日方舟 · 剿灭"),
+        t.alarm_hold_expired_body("这一轮没干完", "2026-11-24 21:20", True), t.alarm_hold_expired_body("这一轮没干完", "2026-11-24 21:20", False),
+        t.alarm_shutdown_aborted_body(True, 0, "本机账号", "关机命令", "手动关机"), t.alarm_shutdown_aborted_body(False, 5, "", "", ""),
+        t.alarm_early_shutdown_body("这一轮没干完", "2026-11-24 21:10", t.ALARM_EARLY_NO_1074),
+        t.essence_filler_failed("写进去之后读出来和写的不一样"), t.essence_filler_on(["玉中身", "唤月"]), t.essence_filler_on([]),
+        t.essence_filler_friend_body(["玉中身", "唤月"]), t.essence_filler_friend_body([]),
+        t.ak_activity_open_body("雪山降临1101", "支线活动", "11-22 04:00（北京时间）", "12-02 03:59（北京时间）", rerun=True),
+        t.ak_activity_open_body("昨日海", "支线活动", "10-09 12:00（北京时间）", opening_today=True),
+        *(t.spmed_unrecognised_body(k) for k in ("broken", "unknown", "missing", "unreadable")),
+        t.claim_lines_fw_none("框架日志的文件夹不在"), t.claim_lines_head("基质刷取"), t.claim_lines_skipped(12),
+        t.phone_busy_reason("run_now"), t.phone_busy_reason("echo_farm"),
+        t.unresolved("明日方舟", "早班"), t.unresolved_undone("终末地", "早班"), t.unresolved_settings("终末地", "早班"),
+        t.unresolved_head("明日方舟", "早班", "补跑也没成", "开始唤醒", "https://gofile.io/d/xxxx"),
+        t.unresolved_head("终末地", "早班", t.MAKEUP_STOPPED_PHRASE, "自动采集", ""),
+        t.run_limit_stuck_body("终末地", 3, 1, "调度程序没有接受这次修改：正在运行，无法更新配置项"),
+        t.unresolved_head("明日方舟", "晚班", "没补跑：这一轮已经开始干活（打过关），再跑一遍会再吃一份理智药", "开始唤醒", ""),
+        t.unresolved_head("终末地", "早班", "补跑没能开跑（找不到终末地的母本）", "基质刷取（背包满了）", ""),
+        t.unresolved_head("明日方舟", "晚班", "没补跑：补跑一天只有一次，今天的已经用过了", "", ""),
+        t.unresolved_head("终末地", "早班", "没补跑：没等到补跑就过了零点，补跑只补当天的", "送礼", ""),
+        t.unresolved_undone_head("明日方舟", "早班", "基建换班", "https://gofile.io/d/xxxx"),
+        t.unresolved_settings_head("终末地", "早班", "自动囤货的设置", "https://gofile.io/d/xxxx"),
+        t.unverified_alarm("终末地", "早班", 1),
+        t.unverified_alarm_head("终末地", "早班", "赠送干员礼物、基建任务", t.maaend_unverified_why(["赠送干员礼物"], ["基建任务"]), "https://gofile.io/d/xxxx"),
+        t.maaend_unverified_why(["装备制造"], []), t.maaend_unverified_why([], ["基建任务"]),
+        t.retry_outcome(["基建任务", "选剑演武"], "10:35（东京 11:35）开始的", ["基建任务"], ["选剑演武"]),
+        t.retry_outcome(["装备制造", "转交委托"], "10:35（东京 11:35）开始的", [], ["装备制造", "转交委托"]),
+        t.unverified_trail_lines([("装备制造", "终末地自己检查画面没过，把后面的任务全停了，这一项没做成")]),
+        t.makeup_restore_failed_body(r"D:\ark\automas\data\x\Default\ConfigFile\mxu-MaaEnd.json", r"C:\ProgramData\ark-relay\state\makeup\narrow.json"),
+        t.relay_error_body("ark.service", "ConnectionRefusedError: [WinError 10061]", "21:21"), t.relay_error_body("ark.report", "日报没发出去", "10:47"),
+        t.relay_error_recurred("20261005151027"), t.relay_error_recurred(""),
+        t.relay_error_recurred_body("ark.banners", "库街区官方资讯里没找到 3.7 版本资讯帖", "21:47", "库街区官方资讯翻得不够多页，找不到当期版本资讯帖"),
+        t.relay_faults_section([{"where": "ark.banners", "line": "官方图转 PNG 失败，原样交给系统 OCR", "count": 3, "level": "WARNING", "fixed_in": "20261005151027", "pushed": 3},
+                                {"where": "ark.report", "line": "日报没发出去", "count": 1, "level": "ERROR", "pushed": 1},
+                                {"where": "ark.engine", "line": "处理运行记录失败", "count": 2, "level": "ERROR", "pushed": 1},
+                                {"where": "ark.notify", "line": "x", "count": 1, "level": "ERROR"}]),
+        t.relay_errors_merged(t.RELAY_ERROR, 3), t.hand_fixed_note("12:05"), t.skland_multi_role_body(["1234567", "7654321"]),
+        t.relay_error_line("ark.report", "日报没发出去", "21:21:05 起共 3 次，最后一次 21:25:10"),
+        t.relay_error_body("ark.maintenance", "维护公告：终末地 官方公告取不到（官网：<urlopen error [Errno 11001] getaddrinfo failed>），这次不知道它有没有停服维护", "05:20:16"),
+        t.relay_error_line("ark.service", "Traceback: KeyError 'x'", "09:00:01"),
+        t.format_fault_reason("关游戏失败 ｜ taskkill /F /IM Endfield.exe returned non-zero exit status 128"),
+        t.format_fault_reason("官方数据返回异常 ｜ HTTP/1.1 502 Bad Gateway"),
+        t.relay_error_body("ark.service", "中继更新出错", "09:20:01"),
+        t.relay_error_line("ark.banners", "官方图转 PNG 失败，原样交给系统 OCR", "21:47:01", "20261005151027", "游戏机缺读图组件，官方长图读不了"),
+        t.automas_contract_body("v5.7.0-beta.3", ["中继读不到方舟的关卡设置（关卡一栏里找不到），开跑前查关卡、明日安排、手机上显示和修改关卡都不对了"]),
+        t.selfcheck_failed_body(11, [("读得到每个程序是怎么启动的（系统自带的那条路）", "读不到"), ("调度程序的开机任务计划还在", "退出码 1")]),
+        t.shiftcheck_summary("晚班", 4, [], []),
+        t.shiftcheck_summary("早班", 4, [(t.SHIFTCHECK_ANNIHILATION, t.annihilation_off_body("明日方舟 · 剿灭")), (t.SHIFTCHECK_TEST_WINDOW, t.shiftcheck_test_window_on("2026-10-11 09:12:00"))],
+                             [(t.SHIFTCHECK_ANNIHILATION, t.SHIFTCHECK_ANNIHILATION_UNREAD)], [(t.SHIFTCHECK_SKIP, t.SHIFTCHECK_SKIP_ON), (t.SHIFTCHECK_DEBUG, t.shiftcheck_debug_on("2026-10-11 20:50"))]),
+        t.shiftcheck_summary("晚班", 4, [], [], [(t.SHIFTCHECK_SKIP, t.SHIFTCHECK_SKIP_ON)]),
+        t.shiftcheck_summary("早班", 4, [(t.SHIFTCHECK_SKIP, t.SHIFTCHECK_STATE_UNREAD)], []),
+        t.shiftcheck_test_window_on(""), t.shiftcheck_broken("晚班"),
+        t.okww_untranslated_alarm_body("凝素领域"), t.okww_untranslated_alarm_body("世界 Boss", "连接或读写超时"),
+        t.okww_untranslated_reason("凝素领域"), t.okww_untranslated_reason("无音区", "完全没见过的错"), t.okww_untranslated_reason("模拟领域", "", "连接或读写超时"),
+        t.collect_second_round(["采集协议纹石（路线2）"]),
+        *(t.collect_retry_ahead(["采集血菌", "采集协议纹石（路线2）"], st) for st in ("ahead", "debug", "spent")),
+        t.gamelog_unknown_errors("鸣潮"), t.gamelog_unknown_errors_body("鸣潮", "09:12", 2), t.gamelog_unknown_errors_body("终末地", "", 1),
+        t.collect_retry_body(["路线16"], ["路线15"], [], ""),
+        t.collect_blocked_check("路线10：重红柱状菌"), t.collect_blocked_row(["路线10：重红柱状菌"]),
+        t.collect_blocked_row(["路线10：重红柱状菌"], again=True), t.collect_blocked_row(["路线10：重红柱状菌"], first=True),
+        t.collect_recurrent_body(["路线15：红矛叶"]), t.evidence_saved_body("MaaEnd", "09-11 10:18", 3, "https://example.cos.ap-shanghai.myqcloud.com/x/index.html"),
+        t.patches(3), t.unconfirmed("预更新", 2), t.failed("MaaEnd"), t.self_healed("OK-WW"),
+        t.cant_enter("MaaEnd"), t.missing(t.not_run("早班")), t.missing(t.not_run_in("OK-WW", "早班")), t.healed_after_update("OK-WW"),
+        t.restart_was_last("游戏更新成功，即将重启任务", "09:18"), t.restart_was_last("", "09:18"), t.makeup_passed("明日方舟", "早班"),
+        t.stage_gate("早班"), t.stage_gate_warn("早班"),
+        t.stage_gate_warn_body("早班", "12-17", t.stage_why("no_task", "12-17")), t.stage_refused("12-17", t.stage_why("no_task", "12-17")),
+        *(t.stage_why(c, "12-17-1", "12", h) for c in ("no_chapter", "bad_difficulty", "no_reopen", "no_difficulty") for h in (True, False)),
+        *(t.stage_gate_body("12-17", t.stage_why("no_task", "12-17"), v) for v in (True, False, None)),
+        t.stage_gate_report([("早班", "12-17", t.stage_why("no_task", "12-17"))]),
+        t.maa_sanity_short_body(17, 25, "09:02"),
+        t.maa_rejected_line(t.maa_config_rejected("理智作战", "序列化失败", "1-7")),
+        t.makeup_config_rejected(t.maa_config_rejected("理智作战", "序列化失败", "1-7")), t.makeup_config_rejected(t.maa_config_rejected("", "添加任务失败", "")),
+        t.makeup_no_fight("基建换班"), t.makeup_unsure("MAA 在完成任务前中止"), t.makeup_only_gathering("10:24"), t.makeup_only_gathering(""),
+        t.cant_enter_body("MaaEnd", 3, False, "官方公告：今天 10:00「雪凇幽梦」版本更新", 30), t.cant_enter_body("MaaEnd", 3, True, "", 30),
+        t.failed_body_head(3), t.rerun_body(["OK-WW"]), t.watch_lost_body(), t.automas_down_body(4), t.automas_boot_down_body(),
+        t.preupdate_unconfirmed_tail(), t.missed_queue_body(30), t.missed_item_body(["MAA"], "OK-WW", 75),
+        t.config_skip_body("终末地", t.config_skip_why("未找到终末地官方启动器, 请选择鹰角官方启动器 Launcher.exe 或 Games.exe！"), "10-16 09:34（东京 10:34）", "早班"),
+        t.config_skip_body("终末地", t.config_skip_why("未完成URL配置, 请检查"), "09:34", ""),
+        t.attempt_timeout("鸣潮", "OK-WW"), t.shift_overrun("早班"), t.shift_no_result("早班"), t.maaend_watch_blind_body(10),
+        t.maa_start_stuck_body("09:03", 5, 69, True, "", 5), t.maa_start_stuck_body("09:03", 25, 0, True, "", 5), t.maa_start_stuck_body("09:03", 5, 69, False, "退出码 128", 5),
+        t.maaend_stuck_body(t.maaend_crash_reason("0xc0000005"), True, ""), t.maaend_stuck_body(t.maaend_crash_reason(""), False, "退出码 128"),
+        t.maaend_stuck_body(t.maaend_plugin_gone_reason(60), True, ""), t.maaend_stuck_body(t.maaend_plugin_gone_reason(60), True, "", ["agent\\go-service.exe"]),
+        t.maaend_stuck_body(t.maaend_stall_reason(10, "15:30:03"), False, "结束命令 30 秒没返回"),
+        t.maaend_stuck_body(t.maaend_agreement_reason(), True, ""), t.maaend_stuck_body(t.maaend_logged_out_reason(), True, ""),
+        t.estop_farm_left_body("", "MAA、OK-WW"), t.estop_not_clean_body("鸣潮；AUTO-MAS 还记着有任务在跑：早班", "MAA", ""),
+        t.echo_farm_game_left(["鸣潮（读不到正在运行的程序列表，查不到它还开没开着）"]), t.echo_farm_no_claim_left(r"C:\ProgramData\ark-okww-farm.no-claim"),
+        t.echo_farm_boss_not_back(True), t.echo_farm_boss_not_back(False), t.okww_autostart_not_restored(True), t.okww_autostart_not_restored(False),
+        t.skip_restore_failed("早班", "写不进队列设置"), t.makeup_restore_skipped(""), t.makeup_restore_skipped("读不出母本"),
+        t.essence_followup_failed(169, "读写母本失败"),
+    ]
+
+
 # ------------------------------------------------------------ 1. texts gate & wording
 
 def _part_texts_gate():
@@ -148,7 +253,7 @@ def _part_texts_gate():
     relay_py = sorted(p for p in (RELAY_ROOT / "ark_relay").rglob("*.py") if "okww_files" not in p.parts) \
         + [RELAY_ROOT / "service.py", RELAY_ROOT / "boot_stages.py"]
 
-    check("samples() 全过 plain()", [s[:40] for s in texts.samples() if texts.plain(s)], [])
+    check("text_samples() 全过 plain()", [s[:40] for s in text_samples() if texts.plain(s)], [])
 
     word_lists = {"VAGUE", "JARGON", "ALLOWED_WORDS", "_THEIR_TERMS"}
     const_bad, const_n = [], 0

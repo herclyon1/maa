@@ -123,24 +123,8 @@ def _loads_strict(raw: str):
     """按 RFC 8259 严格解析 JSON（基于 msgspec.json.decode + 全深度有限数守卫），杜绝 NaN / ±Infinity 及 1e400 溢出数值。"""
     if not isinstance(raw, (str, bytes, bytearray)):
         raise TypeError(f"文本类型不对：{type(raw).__name__}")
-    try:
-        import msgspec  # noqa: PLC0415
-    except ImportError:
-        import math  # noqa: PLC0415
-
-        def _bad_const(tok: str):
-            raise ValueError(f"非法非有限数字：{tok}")
-
-        def _finite_float(tok: str) -> float:
-            val = float(tok)
-            if not math.isfinite(val):
-                raise ValueError(f"非法非有限数字：{tok}")
-            return val
-
-        text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
-        obj = json.loads(text, parse_constant=_bad_const, parse_float=_finite_float)
-    else:
-        obj = msgspec.json.decode(raw)
+    import msgspec  # noqa: PLC0415
+    obj = msgspec.json.decode(raw)
     _assert_all_finite(obj)
     return obj
 

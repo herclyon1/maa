@@ -402,22 +402,7 @@ def _http_text(url: str, timeout: float = 12.0, *, attempts: int = NEWS_HTTP_ATT
         with open_domestic_url(req, timeout=timeout, opener=urllib.request.urlopen) as resp:
             return resp.read().decode("utf-8", errors="replace")
 
-    try:
-        from tenacity import Retrying, retry_if_exception, stop_after_attempt  # noqa: PLC0415
-    except ImportError:
-        Retrying = None  # type: ignore[assignment]
-        retry_if_exception = stop_after_attempt = None  # type: ignore[assignment]
-    if Retrying is None:
-        for n in range(1, tries + 1):
-            try:
-                return _once()
-            except Exception as exc:  # 是否重试由 _transient 判断，其余原样抛出
-                if n >= tries or not _transient(exc):
-                    raise
-                wait = NEWS_HTTP_BACKOFF_S[min(n - 1, len(NEWS_HTTP_BACKOFF_S) - 1)]
-                log.info("方舟官网 %s 第 %d 次没拉到（%s），%.0f 秒后再试", url, n, type(exc).__name__, wait)
-                sleep(wait)
-        raise AssertionError("unreachable")
+    from tenacity import Retrying, retry_if_exception, stop_after_attempt  # noqa: PLC0415
 
     def _backoff(retry_state) -> float:
         idx = max(0, min(retry_state.attempt_number - 1, len(NEWS_HTTP_BACKOFF_S) - 1))
@@ -429,15 +414,14 @@ def _http_text(url: str, timeout: float = 12.0, *, attempts: int = NEWS_HTTP_ATT
         log.info("方舟官网 %s 第 %d 次没拉到（%s），%.0f 秒后再试",
                  url, retry_state.attempt_number, type(exc).__name__ if exc else "Error", wait)
 
-    retrying = Retrying(
+    return Retrying(
         stop=stop_after_attempt(tries),
         wait=_backoff,
         retry=retry_if_exception(_transient),
         before_sleep=_before_sleep,
         sleep=sleep,
         reraise=True,
-    )
-    return retrying(_once)
+    )(_once)
 
 
 def _fetch_post_body(get, cid: str, post_text=None) -> str:

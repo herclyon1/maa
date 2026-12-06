@@ -257,22 +257,6 @@ def build_event(*, event_id: str, category: str, game: str, title: str, text: st
     })
 
 
-def _lock_file_active(path: Path) -> str:
-    """Fallback fail-closed inspection of one HARDLOCK*.json file when hardlock.py is absent."""
-    if not path.exists():
-        return ""
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return f"{path.name} 存在且无法读取，按锁定处理"
-    if not isinstance(data, dict):
-        return f"{path.name} 内容格式不对，按锁定处理"
-    if data.get("locked") is False or data.get("unlocked") is True:
-        return ""
-    reason = str(data.get("reason") or "").strip()
-    return f"{path.name} 锁定中（{reason}）" if reason else f"{path.name} 锁定中"
-
-
 def hardlock_reason(state_dir: Path | str) -> str:
     """Return non-empty lock reason if HARDLOCK or HARDLOCK_WECHAT is active; '' when unlocked."""
     sd = Path(state_dir)
@@ -281,14 +265,6 @@ def hardlock_reason(state_dir: Path | str) -> str:
         return f"{LOCKED_FLAG_FILE} 存在，按锁定处理"
     try:
         from ark_relay.features import hardlock as hl  # noqa: PLC0415
-    except ImportError:
-        for name in (HARDLOCK_FILE, HARDLOCK_WECHAT_FILE):
-            if why := _lock_file_active(sd / name):
-                return why
-        return ""
-    except Exception as exc:  # noqa: BLE001 - fail-closed if hardlock module is broken
-        return f"硬锁模块加载失败（{type(exc).__name__}），按锁定处理"
-    try:
         for which, name in (("relay", HARDLOCK_FILE), ("wechat", HARDLOCK_WECHAT_FILE)):
             if hl.active(sd, which):
                 return f"{name} 锁定中"

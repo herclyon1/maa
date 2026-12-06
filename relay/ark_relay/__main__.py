@@ -270,10 +270,7 @@ def _render_stdlib_kwargs(_logger, _method_name: str, event_dict: dict):
 
 def _configure_structlog() -> bool:
     """配置 structlog 包装标准库 logging：100% 保留既有 errwatch 管道与 relay.log 行格式。"""
-    try:
-        import structlog  # noqa: PLC0415
-    except ImportError:
-        return False
+    import structlog  # noqa: PLC0415
 
     class _RedactingLoggerFactory(structlog.stdlib.LoggerFactory):
         def __call__(self, *args):
@@ -297,11 +294,9 @@ def _configure_structlog() -> bool:
 
 
 def get_struct_logger(name: str = "ark"):
-    """返回绑定至标准库 logging 的 structlog 记录器（缺依赖时优雅退回标准 logging.Logger）。"""
-    try:
-        import structlog  # noqa: PLC0415
-    except ImportError:
-        return logging.getLogger(name)
+    """返回绑定至标准库 logging 的 structlog 记录器。"""
+    import structlog  # noqa: PLC0415
+
     return structlog.stdlib.get_logger(name)
 
 

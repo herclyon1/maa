@@ -1068,25 +1068,16 @@ MAAEND_TREE_GROUP = "sanity_sink"
 _HAN = re.compile(r"[一-鿿]")
 
 
-_MSGSPEC_DECODE_BOX: list = []  # 首次按需探测 msgspec.json.decode，保持裸 Mac 零启动硬依赖
 _JSONC_CACHE: dict[tuple[str, int, int], bytes] = {}
 _JSONC_CACHE_MAX = 256
 _JSONC_CACHE_LOCK = threading.Lock()
 
 
 def _fast_json_decode(raw: bytes | str):
-    """优先用 C 速 msgspec.json.decode 解析严格 JSON；裸 Mac 无 msgspec 时自动退回标准库 json.loads。"""
-    if not _MSGSPEC_DECODE_BOX:
-        try:
-            import msgspec  # noqa: PLC0415
+    """用 C 速 msgspec.json.decode 解析严格 JSON。"""
+    import msgspec  # noqa: PLC0415
 
-            _MSGSPEC_DECODE_BOX.append(msgspec.json.decode)
-        except ImportError:
-            _MSGSPEC_DECODE_BOX.append(None)
-    dec = _MSGSPEC_DECODE_BOX[0]
-    if dec is not None:
-        return dec(raw)
-    return json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
+    return msgspec.json.decode(raw)
 
 
 def _strip_jsonc(text: str) -> str:
