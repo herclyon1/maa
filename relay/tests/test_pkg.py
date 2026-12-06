@@ -116,6 +116,13 @@ def _running(pkg_layout, app: Path, name: str, data: Path) -> Path:
     return here
 
 
+class _PyWinError(Exception):
+    """pywintypes.error: winerror and strerror."""
+    def __init__(self, winerror, strerror=""):
+        super().__init__(winerror, strerror)
+        self.winerror, self.strerror = winerror, strerror
+
+
 def _part_pkg_appfiles_update():
     """A relay deploy keeps every installer-written file current, or refuses loudly."""
     import hashlib
@@ -1289,11 +1296,6 @@ def _part_pkg_watchdog_update():
 
     print("[WinService.stop / start: the stop marker, and the relay's guard meanwhile]")
 
-    class PyWinError(Exception):
-        def __init__(self, winerror, strerror=""):
-            super().__init__(winerror, strerror)
-            self.winerror, self.strerror = winerror, strerror
-
     RUNNING, STOPPED = 4, 1
     service = {"state": RUNNING}
     events = []
@@ -1307,7 +1309,7 @@ def _part_pkg_watchdog_update():
         service["state"] = RUNNING
 
     fake = {
-        "pywintypes": types.SimpleNamespace(error=PyWinError),
+        "pywintypes": types.SimpleNamespace(error=_PyWinError),
         "win32service": types.SimpleNamespace(SERVICE_RUNNING=RUNNING, SERVICE_STOPPED=STOPPED),
         "win32serviceutil": types.SimpleNamespace(QueryServiceStatus=lambda name: (0x10, service["state"], 0, 0, 0, 0, 0),
                                                   StopService=_stop, StartService=_start),
@@ -1622,8 +1624,8 @@ def _part_switch():
              "1310", ["1300"], False, "1300", 0, ("1300", BOTH, ANY)),
             ("cancelled after current.txt was copied, new folder still there: back on the version that ran",
              "1310", ["1300", "1310"], False, "1300", 0, ("1300", ANY, ANY)),
-            ("the previous folder is not complete: current.txt left alone, still started",
-             "1310", ["1310"], True, "1300", 0, ("1310", BOTH, ANY)),
+            ("the previous folder is not complete: current.txt left alone, still started, exit 1",
+             "1310", ["1310"], True, "1300", 0, ("1310", BOTH, 1)),
             ("no name from the installer (no current.txt before): left alone", "1310", ["1310"], False, "", 0,
              ("1310", ANY, ANY)),
             ("watchdog did not come up: the task still runs, exit says so", "1300", ["1300"], False, "1300", 1,
@@ -1850,9 +1852,7 @@ def _part_manifest_covers_tree():
 
     print("[顶层每个 .py 都在清单里]")
     top = {p.name for p in RELAY.glob("*.py")} - {"make-manifest.py"}
-    check("顶层 .py 全覆盖", sorted(top - listed), [])
-    check("app_main.py 在", "app_main.py" in listed, True)
-    check("boot_stages.py 在（就是它没进清单，服务起不来）", "boot_stages.py" in listed, True)
+    check("顶层 .py 全覆盖（boot_stages.py 没进清单时服务起不来）", sorted(top - listed), [])
 
     print("\n[ark_relay 包里每个 .py 都在清单里]")
     pkg = {p.relative_to(RELAY).as_posix() for p in (RELAY / "ark_relay").rglob("*.py")}
@@ -1987,17 +1987,6 @@ def _part_wave2_pkg_return_codes():
         with mock.patch.multiple(switch, start_watchdog=lambda: 0, run=lambda *cmd, rc=run_rc: rc):
             check(label, _quiet(switch.start)[0], run_rc)
 
-    print("[switch.resume(): current.txt not put back still starts, and says so]")
-    app = tmpdir() / "ArkRelay"
-    (app / "versions" / "1310").mkdir(parents=True)
-    (app / "versions" / "1310" / "app_main.py").write_text("", encoding="ascii")
-    (app / "versions" / "1300").mkdir()                  # not complete
-    (app / "current.txt").write_text("1310\n", encoding="ascii")
-    started = []
-    with mock.patch.multiple(switch, APP=app, start=lambda: started.append(1) or 0):
-        rc, _ = _quiet(switch.resume, "1300")
-    check("previous folder incomplete: started anyway, exit 1", (started, rc), ([1], 1))
-
     print("[switch._switch_on_new(): a failed step is a failed switch back on]")
     with mock.patch.multiple(switch, run=lambda *cmd: 1 if "/enable" in cmd else 0, start_watchdog=lambda: 0):
         rc, out = _quiet(switch._switch_on_new)
@@ -2027,15 +2016,10 @@ def _part_wave2_pkg_return_codes():
 
     print("[switch.stop_watchdog(): an unreadable state is not 'stopped'; not installed is]")
 
-    class PyErr(Exception):
-        def __init__(self, winerror):
-            super().__init__(winerror)
-            self.winerror = winerror
-
     def stop_wd(err):
         def query(name):
-            raise PyErr(err)
-        fakes = {"pywintypes": types.SimpleNamespace(error=PyErr),
+            raise _PyWinError(err)
+        fakes = {"pywintypes": types.SimpleNamespace(error=_PyWinError),
                  "win32service": types.SimpleNamespace(SERVICE_STOPPED=1, SERVICE_RUNNING=4),
                  "win32serviceutil": types.SimpleNamespace(QueryServiceStatus=query)}
         with mock.patch.dict(sys.modules, fakes), \

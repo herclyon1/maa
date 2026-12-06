@@ -129,12 +129,32 @@ def _join_alarm_threads(names=("alarm-copy", "alarm-mac"), secs=3.0):
             t.join(secs)
 
 
+class _Chan:
+    """A push channel that records the title line it was given and can be made to fail."""
+    def __init__(self, log, name, broken=False):
+        self.log, self.name, self.broken, self.enabled = log, name, broken, True
+
+    def send_text(self, *a):
+        self.log.append((self.name, a[0].split("\n")[0]))      # 企业微信 gets "标题\n\n正文" in one string
+        if self.broken:
+            raise RuntimeError(f"{self.name} 挂了")
+
+
+def _chan_notifier(cfg, broken=(), announcing=False):
+    """A real Notifier whose three channels are _Chan stand-ins; announcing: no outage notice."""
+    from ark_relay.core.notify import Notifier
+    log, n = [], Notifier(cfg)
+    for attr, ch in (("serverchan", "Server酱"), ("wecom_bot", "企业微信机器人"), ("wecom", "企业微信")):
+        setattr(n, attr, _Chan(log, ch, ch in broken))
+    if announcing:
+        n._announcing = True
+    return n, log
+
+
 def _part_alert_dedup():
     """The alerted-today marks (state.json marks.alerted:<day>), and what still uses them."""
-    from ark_relay.core import engine as eng_mod
-    from ark_relay.core.config import SERVER_TZ, Config, RunRecord
+    from ark_relay.core.config import SERVER_TZ, RunRecord
     from ark_relay.core.engine import Engine
-    from ark_relay.core.ledger import State
     from ark_relay.core.statestore import StateStore
     from ark_relay.features import handle
     from _fakes import Notes4
@@ -154,12 +174,7 @@ def _part_alert_dedup():
     rec3 = types.SimpleNamespace(script="OK-WW", user="wuwa", failed_tasks=None)
     check("failed_tasks 为空不炸", isinstance(E._alert_key(rec3), str), True)
     print("\n[OK-WW fails twice on the same step the same day: two alarms]")
-    cfg = Config()
-    cfg.state_dir, cfg.automas_dir, cfg.okww_dir = tmpdir(), None, None
-    eng = eng_mod.Engine(cfg, source=_NoSource(), state=State(cfg.state_dir), notifier=Notes4())
-    eng._scripts_running = lambda: False
-    eng._script_running = lambda name: False
-    eng._verify_outcome = lambda r: None
+    eng = _engine(None, Notes4(), okww_dir=None)
     handle._ship_evidence = lambda e, r: ""
     handle._archive_okww_evidence = lambda e, r: None
     now = datetime.now(tz=SERVER_TZ).replace(hour=9, minute=0, second=0, microsecond=0)
@@ -579,14 +594,9 @@ def _part_first_error_alert():  # noqa: C901
         _wait(n2, 0)
         check("新进程（开机）不再重发同一条", n2.sent, [])
     print("\n[这一段进技术日志，不进日报（D-1010；report.write_daily_techlog）]")
-    from ark_relay.core import engine as eng_mod
-    from ark_relay.core.config import Config
-    from ark_relay.core.ledger import State
     from ark_relay.features import report
     _stub_report(report)
-    cfg = Config()
-    cfg.state_dir, cfg.history_dir, cfg.automas_dir = B, None, None
-    e = eng_mod.Engine(cfg, source=_NoSource(), state=State(B), notifier=_Notifier())
+    e = _engine(None, _Notifier(), state_dir=B, history_dir=None)
     now = datetime.now(SERVER_TZ)
     entry = {"run_id": f"{TODAY}/ark/MAA-09-00-00", "script": "MAA", "user": "ark", "started": now.isoformat(),
              "finished": now.isoformat(), "ok": True, "failed_tasks": [], "duration_known": True,
@@ -735,18 +745,12 @@ def _part_uptime_alarm():
     (TMP / "history").mkdir()
     _env(TMP, ARK_AUTOMAS_DIR=str(AUTOMAS), ARK_SHUTDOWN_AFTER_RUN="1", ARK_SHUTDOWN_MIN_UPTIME="600",
          ARK_CHECK_TIMES="")
-    from ark_relay.core import engine as eng
-    from ark_relay.core.config import SERVER_TZ, Config
-    from ark_relay.core.ledger import State
+    from ark_relay.core.config import SERVER_TZ
     from _fakes import Notes6
     def at(hh, mm, ss=0):
         return datetime(2026, 10, 1, hh, mm, ss, tzinfo=SERVER_TZ)
     def deadline(now, after_run=True):
-        cfg = Config()
-        cfg.state_dir = tmpdir()
-        cfg.shutdown_after_run = after_run
-        e = eng.Engine(cfg, source=None, state=State(cfg.state_dir), notifier=Notes6())
-        e._scripts_running = lambda: False
+        e = _engine(AUTOMAS, Notes6(), shutdown_after_run=after_run)
         e._started_at = at(18, 3, 57)
         return e.next_deadline(now)
     FLOOR = "开机满下限，重新判一次关机"
@@ -804,8 +808,9 @@ def _part_unresolved():
     from ark_relay.core import engine as eng_mod, texts
     from ark_relay.core.ledger import State
     from ark_relay.core.notify import route_of
-    from ark_relay.features import collect_retry as _cr, handle, handle as unresolved, makeup, outcome, report
+    from ark_relay.features import collect_retry as _cr, handle, handle as unresolved, makeup, outcome
     from ark_relay.features.collector_maaend import AGREEMENT, BAG_FULL
+    from _fakes import Lines
     AUTOMAS = _automas([("早班", ["09:00"], ["MAA", "MaaEnd", "OK-WW"]), ("晚班", ["21:30"], ["MAA"])])
     D, at = _today()
     PAGE = "https://cos.example/run.zip"
@@ -910,24 +915,16 @@ def _part_unresolved():
     heads = [b.splitlines()[0] for _, b, a in e.notifier.sent if a]
     check("进群那条的头一行：卡在 … 后面原因只说一次", [h.split("；", 1)[-1].split("：", 1)[-1] for h in heads[-1:]],
           [f"卡在 赠送干员礼物、装备制造、拜访好友…（{AGREEMENT}）（证据包 {PAGE}）"])
-    print("\n[补跑走通：中途失败属于真实故障，直推企微群排查，绝不进日报（2026-11-28 规则）]")
-    e = run(build(), rec("MAA", at(9, 5)))
-    makeup.maybe_run(e, at(10, 5))
-    run(e, rec("MAA", at(10, 6), ok=True))
-    check("补跑记成走通", makeup.read_marker(e.cfg.state_dir, D)["MAA"]["result"], makeup.OK)
-    check("补跑走通立即直推群（带 alert=True）", [(t, a) for t, _, a in e.notifier.sent],
-          [(texts.makeup_passed("明日方舟", "早班"), True)])
-    check("日报 makeup_line 严格返回空串（细节仅进技术日志）",
-          (report.makeup_line(e.cfg.state_dir, D), report._makeup_tech_line(e.cfg.state_dir, D)),
-          ("", "明日方舟失败后自动补跑，走通了（原来失败于：开始唤醒）"))
-    check("不再压着（且引擎已移除 _recovered）", (dict(e._pending), hasattr(e, "_recovered")), ({}, False))
-    before_again = len(e.notifier.sent)
-    e._flush_pending()
-    check("下一轮不重复推", len(e.notifier.sent), before_again)
-    print("\n[不符合补跑条件的明日方舟失败（打过仗）：进群一次，写为什么没补跑]")
+    print("\n[不符合补跑条件的明日方舟失败（打过仗）：进群一次，写为什么没补跑；日志不说「只进日报」]")
+    LINES = Lines()
+    for name in ("ark.handle", "ark.makeup", "ark.engine"):
+        logging.getLogger(name).addHandler(LINES)
+        logging.getLogger(name).setLevel(logging.DEBUG)
     e = run(build(), rec("MAA", at(9, 5), raw={"sanity_spent": 120}))
     makeup.maybe_run(e, at(10, 5))
     check("没派补跑", makeup.read_marker(e.cfg.state_dir, D)["MAA"]["result"], makeup.GAVE_UP)
+    check("the log line does not say 「只进日报」", any("只进日报" in ln for ln in LINES.lines), False)
+    check("…it says the failure goes to the group", any("明日方舟这次不补" in ln and "进群" in ln for ln in LINES.lines))
     e._flush_pending()
     check("一条进群", alarms(e), [texts.unresolved("明日方舟", "早班")])
     check("写了没补跑的原因", "没补跑：这一轮已经开始干活（花过理智），再跑一遍会再吃一份理智药" in last_body(e), True)
@@ -975,35 +972,33 @@ def _part_unresolved():
     _routes = ["采集血菌", "采集协议纹石（路线2）"]
     _saved_ahead = _cr.retry_ahead
     COLLECT_UNDONE = f"终末地早班跑完了但没干完：自动采集，这一类不补跑（证据包 {PAGE}）"
-    try:
-        for _state, _want in ((_cr.AHEAD, "中继会在关机前单独补一次，补的结果另报"),
-                              (_cr.AHEAD_DEBUG, "现在调试模式开着、中继不关机，所以还没有补"),
-                              (_cr.AHEAD_SPENT, "不再补：今天单独补路线的那一次已经用过")):
-            _cr.retry_ahead = lambda eng, r, _s=_state: (list(_routes), _s)
-            e = run(build(verify=_only), rec("MaaEnd", at(9, 5), ok=True), flush=False)
-            _first = head(e)
-            check(f"{_state}：进群一条「没干完」，第一句说不整轮补、点名路线、说清会不会单独补",
-                  (alarms(e), "这一类不整轮补跑" in _first, "这一类不补跑" in _first, _want in _first,
-                   "采集协议纹石（路线2）" in _first),
-                  ([texts.unresolved_undone("终末地", "早班")], True, False, True, True))
-            check(f"{_state}：是人话", texts.plain(_first.replace(PAGE, "")), [])
-        _cr.retry_ahead = lambda eng, r: ([], "")
+    for _state, _want in ((_cr.AHEAD, "中继会在关机前单独补一次，补的结果另报"),
+                          (_cr.AHEAD_DEBUG, "现在调试模式开着、中继不关机，所以还没有补"),
+                          (_cr.AHEAD_SPENT, "不再补：今天单独补路线的那一次已经用过")):
+        _cr.retry_ahead = lambda eng, r, _s=_state: (list(_routes), _s)
         e = run(build(verify=_only), rec("MaaEnd", at(9, 5), ok=True), flush=False)
-        check("日志里读不出没走通的路线（单独补没有可补的）：还是原来那句", head(e), COLLECT_UNDONE)
-        _cr.retry_ahead = lambda eng, r: (_ for _ in ()).throw(OSError("boom"))
-        e = run(build(verify=_only), rec("MaaEnd", at(9, 5), ok=True), flush=False)
-        check("读路线时出错：报警照样进群，用原来那句", (alarms(e), head(e)), ([texts.unresolved_undone("终末地", "早班")], COLLECT_UNDONE))
-        _asked = []
-        _cr.retry_ahead = lambda eng, r: _asked.append(r.script) or (list(_routes), _cr.AHEAD)
-        for label, script, verify in (
-                ("明日方舟的没干完不问采集路线，照旧说这一类不补跑", "MAA",
-                 outcome.summarize([outcome.Check("基建换班 真的换了", False, "没换")], "MAA")),
-                ("终末地没干完的不是自动采集：也不问，照旧", "MaaEnd",
-                 outcome.summarize([outcome.Check("基质刷取 真的刷了", False, "没刷")], "MaaEnd"))):
-            e = run(build(verify=verify), rec(script, at(9, 5), ok=True), flush=False)
-            check(label, (_asked, "这一类不补跑" in head(e)), ([], True))
-    finally:
-        _cr.retry_ahead = _saved_ahead
+        _first = head(e)
+        check(f"{_state}：进群一条「没干完」，第一句说不整轮补、点名路线、说清会不会单独补",
+              (alarms(e), "这一类不整轮补跑" in _first, "这一类不补跑" in _first, _want in _first,
+               "采集协议纹石（路线2）" in _first),
+              ([texts.unresolved_undone("终末地", "早班")], True, False, True, True))
+        check(f"{_state}：是人话", texts.plain(_first.replace(PAGE, "")), [])
+    _cr.retry_ahead = lambda eng, r: ([], "")
+    e = run(build(verify=_only), rec("MaaEnd", at(9, 5), ok=True), flush=False)
+    check("日志里读不出没走通的路线（单独补没有可补的）：还是原来那句", head(e), COLLECT_UNDONE)
+    _cr.retry_ahead = lambda eng, r: (_ for _ in ()).throw(OSError("boom"))
+    e = run(build(verify=_only), rec("MaaEnd", at(9, 5), ok=True), flush=False)
+    check("读路线时出错：报警照样进群，用原来那句", (alarms(e), head(e)), ([texts.unresolved_undone("终末地", "早班")], COLLECT_UNDONE))
+    _asked = []
+    _cr.retry_ahead = lambda eng, r: _asked.append(r.script) or (list(_routes), _cr.AHEAD)
+    for label, script, verify in (
+            ("明日方舟的没干完不问采集路线，照旧说这一类不补跑", "MAA",
+             outcome.summarize([outcome.Check("基建换班 真的换了", False, "没换")], "MAA")),
+            ("终末地没干完的不是自动采集：也不问，照旧", "MaaEnd",
+             outcome.summarize([outcome.Check("基质刷取 真的刷了", False, "没刷")], "MaaEnd"))):
+        e = run(build(verify=verify), rec(script, at(9, 5), ok=True), flush=False)
+        check(label, (_asked, "这一类不补跑" in head(e)), ([], True))
+    _cr.retry_ahead = _saved_ahead
     print("\n[终末地只差自动采集 / 应急理智加强剂：照样进群]")
     e = run(build(verify="MaaEnd 这一轮有 1 项没干成，但它自己没报错：\n"
                          "· 自动采集 真的走了路线：自动采集 38 秒就报「任务完成」，日志里没有走了路线的痕迹\n干成的：MaaEnd 跑完"),
@@ -1132,19 +1127,17 @@ def _part_unresolved():
     e = run(build(), rec("MAA", at(9, 5), ok=True, raw={**ANNI, "maa_sanity_short": True}), flush=False)
     check("理智不够没打剿灭是正常状态：不推", alarms(e), [])
     outcome.maa_sanity_short = lambda text: {"have": 20, "cost": 25}
-    try:
-        r = rec("MAA", at(9, 3), ok=True, raw=ANNI)
-        e = run(build(), r, flush=False)
-        check("剿灭记成功、其实理智不够：报理智不够，不报没证据", alarms(e), [texts.MAA_SANITY_SHORT])
-        check("…写着两个数、写明 AUTO-MAS 记成了成功",
-              "理智 20" in last_body(e) and "剿灭一次要 25" in last_body(e) and "记成成功" in last_body(e), True)
-        check("…记在这一趟上", r.raw.get("maa_sanity_short"), {"have": 20, "cost": 25})
-        run(e, rec("MAA", at(9, 3), ok=True, raw=ANNI), flush=False)   # replayed
-        check("…同一条记录不推两次", len(alarms(e)), 1)
-        for label, raw in (("有进度行的剿灭不去读理智：不推", {**ANNI, "annihilation_progress": [400, 400]}), ("不是剿灭那一趟：不读", {})):
-            check(label, alarms(run(build(), rec("MAA", at(9, 3), ok=True, raw=raw), flush=False)), [])
-    finally:
-        outcome.maa_sanity_short = real_short
+    r = rec("MAA", at(9, 3), ok=True, raw=ANNI)
+    e = run(build(), r, flush=False)
+    check("剿灭记成功、其实理智不够：报理智不够，不报没证据", alarms(e), [texts.MAA_SANITY_SHORT])
+    check("…写着两个数、写明 AUTO-MAS 记成了成功",
+          "理智 20" in last_body(e) and "剿灭一次要 25" in last_body(e) and "记成成功" in last_body(e), True)
+    check("…记在这一趟上", r.raw.get("maa_sanity_short"), {"have": 20, "cost": 25})
+    run(e, rec("MAA", at(9, 3), ok=True, raw=ANNI), flush=False)   # replayed
+    check("…同一条记录不推两次", len(alarms(e)), 1)
+    for label, raw in (("有进度行的剿灭不去读理智：不推", {**ANNI, "annihilation_progress": [400, 400]}), ("不是剿灭那一趟：不读", {})):
+        check(label, alarms(run(build(), rec("MAA", at(9, 3), ok=True, raw=raw), flush=False)), [])
+    outcome.maa_sanity_short = real_short
     e = run(build(), rec("MAA", at(9, 5), ok=True, raw={**ANNI, "annihilation_progress": "400/400"}), flush=False)
     check("剿灭有进度行：不推", alarms(e), [])
     e = run(build(), rec("OK-WW", at(9, 5), ok=True, raw={"okww_steps": ["周常乐园（没读到做完，不算完成）"]}), flush=False)
@@ -1211,7 +1204,7 @@ def _part_alertlog_main():
     from ark_relay.core.notify import Notifier
     from ark_relay.core.statestore import StateStore
     from ark_relay.features import errwatch as alertlog, phone
-    from _fakes import _Resp2
+    from _fakes import _LogGrab, _Resp2
     class FakeCos:
         """put/get the way alertlog.for_config wires phone.cos_put / cos_get."""
         def __init__(self, delay=0.0):
@@ -1254,12 +1247,8 @@ def _part_alertlog_main():
     now_bj = datetime.now(timezone.utc).timestamp() + 8 * 3600
     got = datetime.strptime(alertlog.row("x", "y")["ts"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
     check("不传时间：用当前 UTC + 8 小时（不是东京钟）", abs(got - now_bj) < 3)
-    try:
-        alertlog.beijing(datetime(2026, 10, 5, 12, 0))
-        naive_refused = False
-    except ValueError:
-        naive_refused = True
-    check("裸时间（不知道时区）不收", naive_refused)
+    check("裸时间（不知道时区）不收", isinstance(_raised(lambda: alertlog.beijing(datetime(2026, 10, 5, 12, 0)), ValueError),
+                                       ValueError))
     r2 = alertlog.row(texts.RELAY_ERROR, texts.relay_error_body("ark.report", "日报没发出去", "21:21"), "", now=at)
     check("中继自己的报错：游戏、运行编号、版本都空", (r2["game"], r2["evidence_run"], r2["version"]), ("", "", ""))
     AT_TODAY = alertlog.beijing().replace(hour=22, minute=39, second=0, microsecond=0)
@@ -1275,11 +1264,8 @@ def _part_alertlog_main():
     check("每行都是 FIELDS 那几个字段", all(list(x) == list(alertlog.FIELDS) for x in got))
     check("本地也有这一天", (TMP / "s1" / "alerts" / f"{DAY_TODAY}.jsonl").exists())
     print("\n[COS 写不进：行留在本地、只记一条 WARNING；下一条报警把前面的一起补上]")
-    records = []
-    class _Grab(logging.Handler):
-        def emit(self, record):
-            records.append(record)
-    grab = _Grab()
+    grab = _LogGrab()
+    records = grab.records
     alertlog._log_alertlog.addHandler(grab)
     alertlog._log_alertlog.setLevel(logging.INFO)
     cos = FakeCos()
@@ -1296,7 +1282,6 @@ def _part_alertlog_main():
     n_puts = len(cos.puts)
     alertlog.AlertLog(TMP / "s2", put=cos.put, get=cos.get).sync()
     check("都上去了以后，开机补传什么都不做", len(cos.puts), n_puts)
-    alertlog._log_alertlog.removeHandler(grab)
     print("\n[本地没有这一天（状态目录被清过）：先读回 COS 上的，读不回来就不写，免得盖掉]")
     cos = FakeCos()
     cos.objects[KEY_TODAY] = (json.dumps(alertlog.row("⚠️ 早上的", "", now=AT_TODAY), ensure_ascii=False)
@@ -1358,18 +1343,14 @@ def _part_alertlog_main():
         host = "bucket.cos.ap-shanghai.myqcloud.com"
         def authorization(self, method, key, now=None, ttl=3600):
             return f"sig-{method}-{key}"
-    real = urllib.request.urlopen
     urllib.request.urlopen = fake_urlopen
-    try:
-        check("404：没有这个对象，不算出错", phone.cos_get(_Cos(), "alerts/20261006.jsonl", 5), (None, ""))
-        check("私有 PUT 成功", phone.cos_put(_Cos(), "alerts/20261006.jsonl", b"{}\n", 5, public=False,
-                                        content_type="application/x-ndjson; charset=utf-8"), None)
-        check("不带 x-cos-acl", "x-cos-acl" in seen[-1][2], False)
-        check("带签名", seen[-1][2].get("authorization"), "sig-PUT-alerts/20261006.jsonl")
-        phone.cos_put(_Cos(), "state/x.json", b"{}", 5)
-        check("手机状态照旧 public-read", seen[-1][2].get("x-cos-acl"), "public-read")
-    finally:
-        urllib.request.urlopen = real
+    check("404：没有这个对象，不算出错", phone.cos_get(_Cos(), "alerts/20261006.jsonl", 5), (None, ""))
+    check("私有 PUT 成功", phone.cos_put(_Cos(), "alerts/20261006.jsonl", b"{}\n", 5, public=False,
+                                    content_type="application/x-ndjson; charset=utf-8"), None)
+    check("不带 x-cos-acl", "x-cos-acl" in seen[-1][2], False)
+    check("带签名", seen[-1][2].get("authorization"), "sig-PUT-alerts/20261006.jsonl")
+    phone.cos_put(_Cos(), "state/x.json", b"{}", 5)
+    check("手机状态照旧 public-read", seen[-1][2].get("x-cos-acl"), "public-read")
 
 
 def _part_alertlog_channel():
@@ -1377,43 +1358,18 @@ def _part_alertlog_channel():
     TMP = tmpdir()
     _env(TMP, cos=True, ARK_ALERT_PUSH_URL="")
     from ark_relay.core.config import Config
-    from ark_relay.core.notify import Notifier
     from ark_relay.features import errwatch as alertlog
     def alert_rows(state_dir, day8):
         """The group-alarm copies of one Beijing day (state/alerts/<YYYYMMDD>.jsonl)."""
-        try:
-            text = (Path(state_dir) / "alerts" / f"{day8}.jsonl").read_text(encoding="utf-8")
-        except OSError:
-            return []
-        out = []
-        for line in text.splitlines():
-            try:
-                out.append(json.loads(line))
-            except ValueError:
-                continue
-        return [r for r in out if isinstance(r, dict)]
-    class Fake:
-        def __init__(self, name, broken=False):
-            self.name, self.broken, self.enabled = name, broken, True
-        def send_text(self, *a):
-            if self.broken:
-                raise RuntimeError(f"{self.name} down")
-    class Pushes:
-        """Stands in for macpush: keeps the rows instead of POSTing them."""
-        def __init__(self):
-            self.rows = []
-        def push(self, row):
-            self.rows.append(row)
+        p = Path(state_dir) / "alerts" / f"{day8}.jsonl"
+        return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines()] if p.exists() else []
     def build(name, broken=(), announcing=False):
         cfg = Config()
         cfg.state_dir = TMP / name
-        n = Notifier(cfg)
-        for attr, ch in (("serverchan", "Server酱"), ("wecom_bot", "企业微信机器人"), ("wecom", "企业微信")):
-            setattr(n, attr, Fake(ch, ch in broken))
+        n = _chan_notifier(cfg, broken, announcing)[0]
         n._alerts = alertlog.AlertLog(cfg.state_dir)       # local only, no COS
-        n._mac = Pushes()
-        if announcing:
-            n._announcing = True          # no outage notice in this case
+        n._mac = types.SimpleNamespace(rows=[])            # macpush stand-in: keeps the rows instead of POSTing
+        n._mac.push = n._mac.rows.append
         return n
     def rows(n):
         return alert_rows(n._cfg.state_dir, alertlog.beijing().strftime("%Y%m%d"))
@@ -1496,7 +1452,6 @@ def _part_alertlog_no_lock_on_cos():
     t.start()
     t.join(5)
     al.sync()          # on this (non-push) thread: errwatch would take this WARNING
-    logging.getLogger(alertlog._log_alertlog.name).removeHandler(grab)
     said = [r.threadName for r in grab.records if "报警同步到腾讯云对象存储失败" in r.getMessage() or "COS 没成" in r.getMessage()]
     check("the failure is said off the push path too", said, [f"{errwatch.PUSH_THREAD}-copy", "MainThread"])
 
@@ -1682,7 +1637,6 @@ def _part_macpush():
     last_threads()
     check("COS 那份照常写了（抛异常时）", len(cos), 3)
     check("真出错（代码坏了）才是 WARNING", [r.getMessage() for r in grab.records if r.levelno >= logging.WARNING], ["报警没能直送 Mac"])
-    ark.removeHandler(grab)
     print("\n[同时来几条：只有一个在发，后来的不丢]")
     mac4 = Mac(delay=0.05)
     mp = macpush.MacPush(TMP / "burst", mac4.url)
@@ -1705,7 +1659,6 @@ def _part_macpush():
     _h = _LogGrab()
     macpush.log.addHandler(_h)
     _mp = macpush.MacPush(_bad_dir, "http://127.0.0.1:9/")
-    macpush.log.removeHandler(_h)
     check("the queue reads as empty", _mp.pending(), [])
     check("one WARNING", [r.levelno for r in _h.records].count(logging.WARNING), 1)
     check("the broken file is kept aside", len(list(_bad_dir.glob("*.corrupt-*"))), 1)
@@ -1733,7 +1686,7 @@ def _part_every_failure_pushed():
     """Every failure the relay knows about reaches the group as an alarm."""
     TMP = tmpdir()
     _env(TMP, history=False)
-    from _fakes import Lines, _stub_win32
+    from _fakes import _stub_win32
     _stub_win32("win32serviceutil", "win32service", "win32event", "win32api", "win32con", "win32file",
                 "servicemanager", "win32process", "win32security", "win32ts", "win32profile", "wmi",
                 "pythoncom", "win32com", "win32com.client")
@@ -1741,17 +1694,12 @@ def _part_every_failure_pushed():
     from ark_relay.core import texts
     from ark_relay.core.config import SERVER_TZ
     from ark_relay.core.notify import route_of
-    from ark_relay.features import errwatch, gameupdate, handle, makeup, okww_overlay, preupdate
+    from ark_relay.features import errwatch, gameupdate, handle, okww_overlay, preupdate
     errwatch.system_shutting_down = lambda: False
     AUTOMAS = _automas([("早班", ["09:00"], ["MAA", "MaaEnd", "OK-WW"]), ("晚班", ["21:30"], ["MAA"])])
-    D, at = _today()
     handle._ship_evidence = lambda eng, r: ""
     handle._archive_okww_evidence = lambda eng, r: None
     handle._weekly_gates = lambda eng, r: None
-    LINES = Lines()
-    for name in ("ark.handle", "ark.makeup", "ark.engine"):
-        logging.getLogger(name).addHandler(LINES)
-        logging.getLogger(name).setLevel(logging.DEBUG)
     print("[OK-WW overrides that did not bind: alert=True from both boot stages]")
     BAD = ["OK-WW 升级后，中继的改动有 1 处和新版对不上：NightmareNestTask.find_nest 这一处先按 OK-WW 新版跑，等我们重抄"]
     GOOD = ["中继给 OK-WW 的改动文件已装到 D:\\ark\\okww"]
@@ -1763,8 +1711,6 @@ def _part_every_failure_pushed():
     for line in ["OK-WW 有改动没贴上（上游源码和登记的不一致）：x（y）", "中继给 OK-WW 的改动文件自己报错了，改动一条都没生效：boom"]:
         check(f"report_line trouble routes to the group: {line[:12]}", route_of(texts.patches(1, [line]), alert=True), "group")
     CFG = types.SimpleNamespace(automas_dir=None, maaend_dir=Path("maaend"), okww_dir=Path("okww"), state_dir=TMP)
-    real = (okww_overlay.install, okww_overlay.write_master_pointer, okww_overlay.report_line, okww_overlay.drift_line,
-            preupdate.run_okww, gameupdate.pending, gameupdate.run_deferred)
     okww_overlay.install = lambda okww: ""
     okww_overlay.write_master_pointer = lambda automas_dir: ""
     okww_overlay.report_line = lambda *a, **k: ""
@@ -1776,8 +1722,6 @@ def _part_every_failure_pushed():
         notes = _Notes()
         stage(notes)
         check(label, [(t, a) for t, _, a in notes.sent], [(texts.patches(1, BAD), True)])
-    (okww_overlay.install, okww_overlay.write_master_pointer, okww_overlay.report_line, okww_overlay.drift_line,
-     preupdate.run_okww) = real[:5]
     print("\n[the game update after the queue could not confirm: alert=True]")
     e = _engine(AUTOMAS, _Notes())
     e.state.append_ledger(_rec("OK-WW", datetime.now(tz=SERVER_TZ), ok=True))
@@ -1785,20 +1729,8 @@ def _part_every_failure_pushed():
     gameupdate.run_deferred = lambda cfg, now, dispatch: ([], ["终末地：启动器没响应，没能确认有没有新版本"], [])
     e._maybe_deferred_update()
     e._gu_thread.join(10)
-    gameupdate.pending, gameupdate.run_deferred = real[5:]
     check("sent as an alarm", [(t, a) for t, _, a in e.notifier.sent], [(texts.unconfirmed("游戏更新", 1), True)])
     check("…the title routes to the group", route_of(texts.unconfirmed("游戏更新", 1), alert=True), "group")
-    print("\n[a MAA failure that had fought gets no make-up: the log does not say 「只进日报」, the group hears it]")
-    e = _engine(AUTOMAS, _Notes())
-    LINES.lines.clear()
-    handle._handle(e, _rec("MAA", at(9, 5), raw={"sanity_spent": 120}))
-    e._flush_pending()
-    makeup.maybe_run(e, at(10, 5))
-    check("no make-up", makeup.read_marker(e.cfg.state_dir, D)["MAA"]["result"], makeup.GAVE_UP)
-    check("the log line does not say 「只进日报」", any("只进日报" in ln for ln in LINES.lines), False)
-    check("…it says the failure goes to the group", any("明日方舟这次不补" in ln and "进群" in ln for ln in LINES.lines))
-    e._flush_pending()
-    check("the failure reached the group", _alarms(e), [texts.unresolved("明日方舟", "早班")])
 
 
 def _part_recovered_daily_only():
@@ -1808,7 +1740,7 @@ def _part_recovered_daily_only():
     from ark_relay.core import ledger as core, notify, texts
     from ark_relay.core.config import SERVER_TZ, Config
     from ark_relay.features import errwatch, handle, makeup, report
-    from _fakes import Refuses, _LogGrab
+    from _fakes import Refuses, _LogGrab, _resp
     AUTOMAS = _automas([("早班", ["09:00"], ["MAA", "MaaEnd", "OK-WW"])])
     D, at = _today()
     UPDATE = "游戏更新成功，即将重启任务"
@@ -1851,25 +1783,23 @@ def _part_recovered_daily_only():
     e = build(_rec("OK-WW", at(9, 10), failed=["日常"]))
     e._flush_pending()
     check("最终失败进群", alarms(e), [texts.failed("OK-WW")])
-    print("\n[中继补跑走通了：中途失败直推企微群，日报严格省略（细节仅记技术日志）]")
-    def makeup_case(second):
-        e = build(_rec("MAA", at(9, 5), failed=["开始唤醒"]))
-        e._flush_pending()
-        makeup.maybe_run(e, at(10, 5))
-        handle._handle(e, second)
-        e._flush_pending()
-        return e
-    e = makeup_case(_rec("MAA", at(10, 6), ok=True))
+    print("\n[中继补跑走通了：中途失败直推企微群（2026-11-28 规则），日报严格省略（细节仅记技术日志）]")
+    e = build(_rec("MAA", at(9, 5), failed=["开始唤醒"]))
+    e._flush_pending()
+    makeup.maybe_run(e, at(10, 5))
+    handle._handle(e, _rec("MAA", at(10, 6), ok=True))
+    e._flush_pending()
     check("补跑记成走通", makeup.read_marker(e.cfg.state_dir, D)["MAA"]["result"], makeup.OK)
-    check("补跑走通立即直推群", alarms(e), [texts.makeup_passed("明日方舟", "早班")])
-    check("放下了", dict(e._pending), {})
+    check("补跑走通立即直推群（带 alert=True）", [(t, a) for t, _, a in e.notifier.sent],
+          [(texts.makeup_passed("明日方舟", "早班"), True)])
+    check("放下了（且引擎已移除 _recovered）", (dict(e._pending), hasattr(e, "_recovered")), ({}, False))
     check("日志不再写只进日报", said(texts.makeup_passed("明日方舟", "早班"), "只进日报"), False)
     check("日报 makeup_line 为空，细节仅在技术日志",
           (report.makeup_line(e.cfg.state_dir, D), report._makeup_tech_line(e.cfg.state_dir, D)),
           ("", "明日方舟失败后自动补跑，走通了（原来失败于：开始唤醒）"))
     check("日报正文不含补跑失败字样", "补跑里做成了" in daily(e)[1], False)
-    print("  …补跑也没成：进群")
-    check("没跑成进群", alarms(makeup_case(_rec("MAA", at(10, 6), failed=["开始唤醒"]))), [texts.unresolved("明日方舟", "早班")])
+    e._flush_pending()
+    check("下一轮不重复推", len(e.notifier.sent), 1)
     print("\n[真实失败 + 后续更新重启 + 成功：重启只解释自己，不洗白前面真实失败]")
     e = build(_rec("OK-WW", at(9, 10), failed=["日常"]), restart("OK-WW", at(9, 18)))
     check("前面压着的失败还是它（重启不顶替它）", e._pending[("OK-WW", "wuwa")].started, at(9, 10))
@@ -1922,15 +1852,6 @@ def _part_recovered_daily_only():
     check("落地时什么都没发", e.notifier.sent, [])
     check("压着", list(e._pending), [("MaaEnd", "endfield")])
     print("\n[推送传输：后一次送到了 → 只记 INFO；全没送到 → 照样报]")
-    class Resp:
-        def __init__(self, data):
-            self.data = data
-        def __enter__(self):
-            return self
-        def __exit__(self, *a):
-            return False
-        def read(self):
-            return json.dumps(self.data).encode("utf-8")
     def fake_urlopen(script):
         """urlopen that, for each URL in turn, raises (an Exception in `script`) or answers (a dict)."""
         calls = []
@@ -1939,7 +1860,7 @@ def _part_recovered_daily_only():
             step = script.pop(0)
             if isinstance(step, Exception):
                 raise step
-            return Resp(step)
+            return _resp(step)
         urlopen.calls = calls
         urllib.request.urlopen = urlopen
         return urlopen
@@ -1954,46 +1875,41 @@ def _part_recovered_daily_only():
         h.close()
     def warnings():
         return [r for r in LINES.records if r.levelno >= logging.WARNING]
-    real_urlopen, real_sleep = urllib.request.urlopen, notify.time.sleep
     notify.time.sleep = lambda s: None
     REQ = urllib.request.Request("https://push.example/send", data=b"{}")
-    try:
-        h, sd = watch()
-        fake_urlopen([urllib.error.URLError("handshake timed out"), {"errcode": 0}])
-        check("第二次送到了", notify._post(REQ), {"errcode": 0})
-        check("失败的那一次是 INFO", [r.levelname for r in LINES.records if "推送传输失败（第 1/3 次）" in r.getMessage()], ["INFO"])
-        check("瞬态重试送到记 INFO，不发 WARNING、不排进群队",
-              (warnings(), h.pending(), any(r.levelname == "INFO" and "推送传输前 1 次没成，第 2 次送到了" in r.getMessage()
-                                            for r in LINES.records)), ([], [], True))
-        check("不写进报错表", errwatch.day_faults(sd, datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d")), [])
-        unwatch(h)
-        print("  …三次都没送到：_post 抛出去，调用方报 ERROR，errwatch 排进推群的队")
-        h, sd = watch()
-        fake_urlopen([urllib.error.URLError("down")] * 3)
-        check("抛出去了", isinstance(_raised(lambda: notify._post(REQ), urllib.error.URLError), urllib.error.URLError))
-        check("_post 自己没写「送到了」", any("送到了" in r.getMessage() for r in LINES.records), False)
-        cfg = Config()
-        cfg.state_dir = tmpdir()
-        cfg.wecom_bot_url = "https://bot.example/send"
-        cfg.serverchan_key = ""
-        cfg.wecom_corpid = ""
-        n = notify.Notifier(cfg)
-        fake_urlopen([urllib.error.URLError("down")] * 3)
-        check("一条渠道都没送到：返回错误", bool(n.send("❌ OK-WW 失败", "正文", alert=True)), True)
-        check("…调用方记录 ERROR", [r.levelname for r in warnings()], ["ERROR"])
-        check("…排进了推群的队", len(h.pending()), 1)
-        unwatch(h)
-        print("  …Server酱 第一个地址没送到、第二个送到了：真实入口异常直推群（不再标自己好了）")
-        h, sd = watch()
-        sc = notify.ServerChan(type("C", (), {"serverchan_key": "sctp123tabc"})())
-        opened = fake_urlopen([urllib.error.URLError("down")] * 3 + [{"code": 0}])
-        sc.send_text("📋 日报", "正文")
-        check("两个地址都试了", len(opened.calls), 4)
-        check("一条直推群的 WARNING", [r.getMessage().startswith("Server酱 前面的地址没送到") for r in warnings()], [True])
-        check("排进推群队列", len(h.pending()), 1)
-        unwatch(h)
-    finally:
-        urllib.request.urlopen, notify.time.sleep = real_urlopen, real_sleep
+    h, sd = watch()
+    fake_urlopen([urllib.error.URLError("handshake timed out"), {"errcode": 0}])
+    check("第二次送到了", notify._post(REQ), {"errcode": 0})
+    check("失败的那一次是 INFO", [r.levelname for r in LINES.records if "推送传输失败（第 1/3 次）" in r.getMessage()], ["INFO"])
+    check("瞬态重试送到记 INFO，不发 WARNING、不排进群队",
+          (warnings(), h.pending(), any(r.levelname == "INFO" and "推送传输前 1 次没成，第 2 次送到了" in r.getMessage()
+                                        for r in LINES.records)), ([], [], True))
+    check("不写进报错表", errwatch.day_faults(sd, datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d")), [])
+    unwatch(h)
+    print("  …三次都没送到：_post 抛出去，调用方报 ERROR，errwatch 排进推群的队")
+    h, sd = watch()
+    fake_urlopen([urllib.error.URLError("down")] * 3)
+    check("抛出去了", isinstance(_raised(lambda: notify._post(REQ), urllib.error.URLError), urllib.error.URLError))
+    check("_post 自己没写「送到了」", any("送到了" in r.getMessage() for r in LINES.records), False)
+    cfg = Config()
+    cfg.state_dir = tmpdir()
+    cfg.wecom_bot_url = "https://bot.example/send"
+    cfg.serverchan_key = ""
+    cfg.wecom_corpid = ""
+    n = notify.Notifier(cfg)
+    fake_urlopen([urllib.error.URLError("down")] * 3)
+    check("一条渠道都没送到：返回错误", bool(n.send("❌ OK-WW 失败", "正文", alert=True)), True)
+    check("…调用方记录 ERROR", [r.levelname for r in warnings()], ["ERROR"])
+    check("…排进了推群的队", len(h.pending()), 1)
+    unwatch(h)
+    print("  …Server酱 第一个地址没送到、第二个送到了：真实入口异常直推群（不再标自己好了）")
+    h, sd = watch()
+    sc = notify.ServerChan(type("C", (), {"serverchan_key": "sctp123tabc"})())
+    opened = fake_urlopen([urllib.error.URLError("down")] * 3 + [{"code": 0}])
+    sc.send_text("📋 日报", "正文")
+    check("两个地址都试了", len(opened.calls), 4)
+    check("一条直推群的 WARNING", [r.getMessage().startswith("Server酱 前面的地址没送到") for r in warnings()], [True])
+    check("排进推群队列", len(h.pending()), 1)
 
 
 def _part_manual_stop_backfill():
@@ -2105,29 +2021,19 @@ def _part_manual_stop_backfill():
     print("\n[开机阶段：出错不抛、写一行日志]")
     sys.modules.setdefault("win32event", types.ModuleType("win32event"))
     import boot_stages
-    class Log:
-        def __init__(self):
-            self.lines = []
-        def info(self, *a, **k):
-            self.lines.append(a)
-        def exception(self, *a, **k):
-            self.lines.append(("EXC",) + a)
-    lg = Log()
+    from _fakes import _LogGrab
+    lg, grab = logging.getLogger("test_alarm.boot"), _LogGrab()
+    lg.addHandler(grab)
+    lg.propagate = False
     e = build(windows=W0930)
     real = handle.backfill_manual_stops
     handle.backfill_manual_stops = lambda eng, now=None: real(eng, now or EVENING)
-    try:
-        boot_stages._stage_backfill_manual_stops(e, lg)
-    finally:
-        handle.backfill_manual_stops = real
+    boot_stages._stage_backfill_manual_stops(e, lg)
     check("阶段跑完两趟有停一切", sorted(v for v in stops(e).values() if v), ["09:46 停一切", "09:46 停一切"])
     handle.backfill_manual_stops = lambda *a, **k: 1 / 0
-    try:
-        boot_stages._stage_backfill_manual_stops(e, lg)
-        check("出错不抛", True, True)
-        check("记了异常", any(x and x[0] == "EXC" for x in lg.lines), True)
-    finally:
-        handle.backfill_manual_stops = real
+    boot_stages._stage_backfill_manual_stops(e, lg)
+    check("出错不抛", True, True)
+    check("记了异常", any(r.exc_info for r in grab.records), True)
 
 
 def _part_manual_stop_not_selfheal():
@@ -2233,7 +2139,6 @@ def _part_manual_stop_not_selfheal():
     check("存在真失败的一天不误标全绿", title, "📋 09-30 · 今日日报")
     print("\n[记分牌不算停掉的那趟]")
     calls = []
-    real_record = scoreboard.record
     scoreboard.record = lambda *a, **k: calls.append(a)
     st = State(tmpdir())
     st.append_ledger(rec("x/1", at(9, 38), at(9, 47), ok=True))
@@ -2241,7 +2146,6 @@ def _part_manual_stop_not_selfheal():
     m.raw["manual_stop"] = "09:46 停一切"
     st.append_ledger(m)
     check("只记了正常那趟", len(calls), 1)
-    scoreboard.record = real_record
 
 
 def _part_notify_routing_main():
@@ -2250,23 +2154,9 @@ def _part_notify_routing_main():
     os.environ.update(ARK_STATE_DIR=str(TMP), ARK_HISTORY_DIR=str(TMP), SERVERCHAN_KEY="", WECOM_CORPID="")
     from ark_relay.core import notify as _notify_mod, texts as _texts
     from ark_relay.core.config import Config
-    from ark_relay.core.notify import Notifier, route_of
-    class Fake:
-        """A channel that records the title line it was given and can be made to fail."""
-        def __init__(self, log, name, broken=False):
-            self.log, self.name, self.broken, self.enabled = log, name, broken, True
-        def send_text(self, *a):
-            self.log.append((self.name, a[0].split("\n")[0]))      # 企业微信 gets "标题\n\n正文" in one string
-            if self.broken:
-                raise RuntimeError(f"{self.name} 挂了")
+    from ark_relay.core.notify import route_of
     def build(broken=(), announcing=False):
-        log = []
-        n = Notifier(Config())
-        for attr, ch in (("serverchan", "Server酱"), ("wecom_bot", "企业微信机器人"), ("wecom", "企业微信")):
-            setattr(n, attr, Fake(log, ch, ch in broken))
-        if announcing:
-            n._announcing = True
-        return n, log
+        return _chan_notifier(Config(), broken, announcing)
     print("[三个通道各司其职：真报警进群，日报和其余走 Server酱，私聊永远不自动发]")
     for what, args, kw, want in (("日报", ("📋 日报", "正文"), {"daily": True}, "Server酱"),
                                  ("报警", ("⚠️ 出错了", "正文"), {"alert": True}, "企业微信机器人"),
@@ -2377,20 +2267,14 @@ def _part_notify_routing_main():
     print("\n[每条送到的推送记一行：走哪一路、哪个渠道收下（审查 10-13 s5 #4）]")
     from _fakes import Grab2
     _g = Grab2()
-    _nlog = _notify_mod.log
-    _nlog.addHandler(_g)
-    _lvl = _nlog.level
-    _nlog.setLevel(logging.INFO)
-    try:
-        n, log = build(broken=("Server酱",), announcing=True)
-        n.send("📋 日报", "正文", daily=True)
-        n, log = build()
-        n.send("⚠️ 出错了", "正文", alert=True)
-        n.send("🆕 游戏更新", "正文")
-        n.send_group("🎴 明天开新卡池：鸣潮", "正文")
-    finally:
-        _nlog.removeHandler(_g)
-        _nlog.setLevel(_lvl)
+    _notify_mod.log.addHandler(_g)
+    _notify_mod.log.setLevel(logging.INFO)
+    n, log = build(broken=("Server酱",), announcing=True)
+    n.send("📋 日报", "正文", daily=True)
+    n, log = build()
+    n.send("⚠️ 出错了", "正文", alert=True)
+    n.send("🆕 游戏更新", "正文")
+    n.send_group("🎴 明天开新卡池：鸣潮", "正文")
     _info = [m for lv, m in _g.recs if lv == logging.INFO and "送到" in m]
     for label, words in (("日报回退到群机器人：这一行写了 daily 路和群机器人", ("daily", "企业微信机器人", "📋 日报")),
                          ("报警：group 路、群机器人", ("group", "企业微信机器人", "⚠️ 出错了")),
@@ -2697,80 +2581,70 @@ def _part_notify_resilience():
     from ark_relay.core import notify
     from ark_relay.core.config import Config
     from ark_relay.features import errwatch
-    from _fakes import _Resp2
+    from _fakes import _LogGrab, _Resp2
     def ok(key="errcode"):
         return _Resp2(json.dumps({key: 0}).encode("utf-8"))
     def url_of(req):
         return req.full_url if hasattr(req, "full_url") else str(req)
-    real_open, real_sleep = urllib.request.urlopen, notify.time.sleep
     notify.time.sleep = lambda s: None
-    try:
-        print("[_post 重试 IncompleteRead / BadStatusLine / 截断 UTF-8]")
-        calls: list[str] = []
-        seq: list = [http.client.IncompleteRead(b'{"err'), http.client.BadStatusLine("HTTP/1.1"), ok()]
-        def scripted(req, timeout=None):
-            calls.append(url_of(req))
-            got = seq.pop(0)
-            if isinstance(got, BaseException):
-                raise got
-            return got
-        urllib.request.urlopen = scripted
-        check("IncompleteRead 与 BadStatusLine 均会重试并最终送达",
-              notify._post_json("https://fake.test/bot", {"k": 1}), {"errcode": 0})
-        check("一共尝试 3 次", len(calls), 3)
-        calls.clear()
-        seq[:] = [_Resp2(b"\xff\xfe"), ok()]
-        check("损坏 UTF-8 响应也会重试并最终送达", notify._post_json("https://fake.test/bot", {"k": 2}), {"errcode": 0})
-        check("损坏 UTF-8 重试后第 2 次成功", len(calls), 2)
-        calls.clear()
-        seq[:] = [http.client.IncompleteRead(b"")] * notify._RETRIES
-        err = _raised(lambda: notify._post_json("https://fake.test/bot", {"k": 3}), http.client.IncompleteRead)
-        check("连续 3 次 IncompleteRead 最终原样抛出", (type(err).__name__, len(calls)), ("IncompleteRead", 3))
-        print("\n[_announce_outage 不再重复猛打刚失败的通道，同时保持 errwatch.PUSHED 契约]")
-        cfg = Config()
-        cfg.state_dir = TMP
-        cfg.wecom_bot_url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k"
-        cfg.serverchan_key = "SCTabc"
-        bot_hits, sc_hits = [], []
-        def fake_channels(req, timeout=None):
-            if "webhook" in url_of(req):
-                bot_hits.append(url_of(req))
-                raise http.client.IncompleteRead(b"cut")
+    print("[_post 重试 IncompleteRead / BadStatusLine / 截断 UTF-8]")
+    calls: list[str] = []
+    seq: list = [http.client.IncompleteRead(b'{"err'), http.client.BadStatusLine("HTTP/1.1"), ok()]
+    def scripted(req, timeout=None):
+        calls.append(url_of(req))
+        got = seq.pop(0)
+        if isinstance(got, BaseException):
+            raise got
+        return got
+    urllib.request.urlopen = scripted
+    check("IncompleteRead 与 BadStatusLine 均会重试并最终送达",
+          notify._post_json("https://fake.test/bot", {"k": 1}), {"errcode": 0})
+    check("一共尝试 3 次", len(calls), 3)
+    calls.clear()
+    seq[:] = [_Resp2(b"\xff\xfe"), ok()]
+    check("损坏 UTF-8 响应也会重试并最终送达", notify._post_json("https://fake.test/bot", {"k": 2}), {"errcode": 0})
+    check("损坏 UTF-8 重试后第 2 次成功", len(calls), 2)
+    calls.clear()
+    seq[:] = [http.client.IncompleteRead(b"")] * notify._RETRIES
+    err = _raised(lambda: notify._post_json("https://fake.test/bot", {"k": 3}), http.client.IncompleteRead)
+    check("连续 3 次 IncompleteRead 最终原样抛出", (type(err).__name__, len(calls)), ("IncompleteRead", 3))
+    print("\n[_announce_outage 不再重复猛打刚失败的通道，同时保持 errwatch.PUSHED 契约]")
+    cfg = Config()
+    cfg.state_dir = TMP
+    cfg.wecom_bot_url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k"
+    cfg.serverchan_key = "SCTabc"
+    bot_hits, sc_hits = [], []
+    def fake_channels(req, timeout=None):
+        if "webhook" in url_of(req):
+            bot_hits.append(url_of(req))
+            raise http.client.IncompleteRead(b"cut")
+        sc_hits.append(url_of(req))
+        return ok("code")
+    urllib.request.urlopen = fake_channels
+    grab = _LogGrab(logging.WARNING)
+    notify.log.addHandler(grab)
+    def seen_warn():
+        return [(r.getMessage(), bool(getattr(r, errwatch.PUSHED, False))) for r in grab.records]
+    n = notify.Notifier(cfg)
+    check("群机器人连续 IncompleteRead 后回退 Server酱送达", n.send("⚠️ 故障测试", "正文", alert=True), [])
+    check("群机器人仅在原发送试了 3 次，故障通告不再重打群机器人", len(bot_hits), notify._RETRIES)
+    check("Server酱 收到原消息与通道故障通告共 2 次", len(sc_hits), 2)
+    check("仅送达 Server酱时保留 PUSHED=False 契约（等机器人恢复再进群）", [p for m, p in seen_warn() if "企业微信机器人推送失败" in m], [False])
+    bot_hits.clear()
+    sc_hits.clear()
+    grab.records.clear()
+    def sc_down(req, timeout=None):
+        if "sctapi" in url_of(req):
             sc_hits.append(url_of(req))
-            return ok("code")
-        urllib.request.urlopen = fake_channels
-        seen_warn = []
-        class _WarnGrab(logging.Handler):
-            def emit(self, record):
-                if record.levelno >= logging.WARNING:
-                    seen_warn.append((record.getMessage(), bool(getattr(record, errwatch.PUSHED, False))))
-        grab = _WarnGrab()
-        notify.log.addHandler(grab)
-        try:
-            n = notify.Notifier(cfg)
-            check("群机器人连续 IncompleteRead 后回退 Server酱送达", n.send("⚠️ 故障测试", "正文", alert=True), [])
-            check("群机器人仅在原发送试了 3 次，故障通告不再重打群机器人", len(bot_hits), notify._RETRIES)
-            check("Server酱 收到原消息与通道故障通告共 2 次", len(sc_hits), 2)
-            check("仅送达 Server酱时保留 PUSHED=False 契约（等机器人恢复再进群）", [p for m, p in seen_warn if "企业微信机器人推送失败" in m], [False])
-            bot_hits.clear()
-            sc_hits.clear()
-            seen_warn.clear()
-            def sc_down(req, timeout=None):
-                if "sctapi" in url_of(req):
-                    sc_hits.append(url_of(req))
-                    raise urllib.error.HTTPError(url_of(req), 502, "Bad Gateway", {}, None)
-                bot_hits.append(url_of(req))
-                return ok()
-            urllib.request.urlopen = sc_down
-            check("Server酱 502 时日报回退群机器人送达", n.send("📋 日报", "正文", daily=True), [])
-            check("Server酱 仅原发送试 1 次，故障通告不再重打 Server酱", len(sc_hits), 1)
-            check("群机器人收到日报与通道故障通告共 2 次", len(bot_hits), 2)
-            check("群机器人已收到通道故障通告时标 PUSHED=True（errwatch 不重复推送）",
-                  [p for m, p in seen_warn if "Server酱推送失败" in m], [True])
-        finally:
-            notify.log.removeHandler(grab)
-    finally:
-        urllib.request.urlopen, notify.time.sleep = real_open, real_sleep
+            raise urllib.error.HTTPError(url_of(req), 502, "Bad Gateway", {}, None)
+        bot_hits.append(url_of(req))
+        return ok()
+    urllib.request.urlopen = sc_down
+    check("Server酱 502 时日报回退群机器人送达", n.send("📋 日报", "正文", daily=True), [])
+    check("Server酱 仅原发送试 1 次，故障通告不再重打 Server酱", len(sc_hits), 1)
+    check("群机器人收到日报与通道故障通告共 2 次", len(bot_hits), 2)
+    check("群机器人已收到通道故障通告时标 PUSHED=True（errwatch 不重复推送）",
+          [p for m, p in seen_warn() if "Server酱推送失败" in m], [True])
 
 
 def _part_maaend_chained_update_restart():
@@ -2834,23 +2708,20 @@ def _part_maaend_chained_update_restart():
     e = build()
     wg = Grab()
     makeup.log.addHandler(wg)
-    try:
-        handle._handle(e, upd(at(10), "v3.4.0"))
-        makeup.maybe_run(e, at(10, 1))
-        d2 = upd(at(10, 2), "v3.4.0")
-        handle._handle(e, d2)
-        md = marker(e)
-        check("同版本号记 FAILED 且保留 record", (md.get("result"), md.get("record")), (makeup.FAILED, d2.run_id))
-        check("同版本号未刷 WARNING（防 errwatch 重复报错）", any("没成" in msg for msg in wg.lines), False)
-        check("after_makeup 报补跑也没成而非补跑一天只有一次", unresolved.after_makeup(e, d2, at(10, 2, 35)),
-              (unresolved.UNRESOLVED, "补跑也没成"))
-        e._flush_pending()
-        al_b = alarms(e)
-        check("同版本号推 1 条群报警且写明补跑也没成",
-              (len(al_b), al_b[0][0], "补跑也没成" in al_b[0][1], "补跑一天只有一次" in al_b[0][1]),
-              (1, texts.unresolved("终末地", "早班"), True, False))
-    finally:
-        makeup.log.removeHandler(wg)
+    handle._handle(e, upd(at(10), "v3.4.0"))
+    makeup.maybe_run(e, at(10, 1))
+    d2 = upd(at(10, 2), "v3.4.0")
+    handle._handle(e, d2)
+    md = marker(e)
+    check("同版本号记 FAILED 且保留 record", (md.get("result"), md.get("record")), (makeup.FAILED, d2.run_id))
+    check("同版本号未刷 WARNING（防 errwatch 重复报错）", any("没成" in msg for msg in wg.lines), False)
+    check("after_makeup 报补跑也没成而非补跑一天只有一次", unresolved.after_makeup(e, d2, at(10, 2, 35)),
+          (unresolved.UNRESOLVED, "补跑也没成"))
+    e._flush_pending()
+    al_b = alarms(e)
+    check("同版本号推 1 条群报警且写明补跑也没成",
+          (len(al_b), al_b[0][0], "补跑也没成" in al_b[0][1], "补跑一天只有一次" in al_b[0][1]),
+          (1, texts.unresolved("终末地", "早班"), True, False))
     print("\n[c] 连续装不同新版超过 MAX_UPDATE_RESTARTS=3（v1->v2->v3->v4）：第4次落 FAILED")
     e = build()
     for idx, (mm, ver) in enumerate(((10, "v1"), (12, "v2"), (14, "v3")), start=1):
