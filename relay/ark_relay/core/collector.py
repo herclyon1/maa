@@ -113,11 +113,6 @@ def _split_stage(result: str, json_path: Path) -> tuple[str, str]:
     return "", result
 
 
-def _is_transitional(result: str) -> bool:
-    r = result.strip()
-    return any(t in r for t in _TRANSITIONAL)
-
-
 def _log_span(log_path: Path) -> tuple[datetime, datetime] | None:
     """First and last timestamp inside a run log: the run's real span.
 
@@ -201,27 +196,6 @@ def resolve_history_log(history_root, entry: dict) -> Path | None:
     return None
 
 
-def _refresh_maaend_sanity(raw: dict, parsed: dict, out: dict) -> None:
-    """用最新 parse_maaend_log 结果修正 MaaEnd 账本旧条目的剩余理智与满理智时间。"""
-    if parsed.get("maaend_sanity_spent") and not parsed.get("maaend_sanity_runs_only"):
-        raw.pop("maaend_sanity_runs_only", None)
-    if not parsed.get("maaend_sanity_unfit"):
-        raw.pop("maaend_sanity_unfit", None)
-    if parsed.get("sanity") is None:
-        return
-    out["sanity"] = parsed["sanity"]
-    finished = None
-    if out.get("finished"):
-        try:
-            finished = datetime.fromisoformat(str(out["finished"])).astimezone(SERVER_TZ)
-        except (TypeError, ValueError):
-            finished = None
-    full_s = _maaend_full_at(raw, parsed["sanity"], finished, floored_as="")
-    if full_s is not None:
-        raw["sanity_full_at"] = full_s
-        out["sanity_full_at"] = full_s
-
-
 def _maaend_full_at(raw: dict, sanity, finished, floored_as: "str | None" = None) -> "str | None":
     """MaaEnd's full-again sentence for `sanity` (_full_at_sentence), counted from the log
     time of its last 「当前理智」 reading (raw's sanity_read_at), else `finished`. A 0 the
@@ -290,10 +264,20 @@ def refresh_raw(entry: dict, history_root: Path | None, maaend_dir: Path | None 
             log.warning("重算运行记录（%s）没成功，暂沿用旧账本里的数值", rid_key or "没有编号", extra=errwatch.no_hold())
         return entry
     raw.update(parsed)
-    out = dict(entry)
-    out["raw"] = raw
+    out = dict(entry, raw=raw)
     if script == "MaaEnd":
-        _refresh_maaend_sanity(raw, parsed, out)
+        if parsed.get("maaend_sanity_spent") and not parsed.get("maaend_sanity_runs_only"):
+            raw.pop("maaend_sanity_runs_only", None)
+        if not parsed.get("maaend_sanity_unfit"):
+            raw.pop("maaend_sanity_unfit", None)
+        if parsed.get("sanity") is not None:
+            out["sanity"] = parsed["sanity"]
+            try:
+                finished = datetime.fromisoformat(str(out["finished"])).astimezone(SERVER_TZ) if out.get("finished") else None
+            except (TypeError, ValueError):
+                finished = None
+            if (full_s := _maaend_full_at(raw, parsed["sanity"], finished, floored_as="")) is not None:
+                raw["sanity_full_at"] = out["sanity_full_at"] = full_s
     elif parsed.get("sanity") is not None and out.get("sanity") is None:
         out["sanity"] = parsed["sanity"]
     # The same never-read rule bookkeeping applies (_enrich_record), so an entry
@@ -324,7 +308,7 @@ def _rejudge(out: dict, raw: dict, log_path: Path, run_id: str) -> None:
             log.debug("运行记录 %s 重判失败（%s: %s）", run_id or "没有编号", type(exc).__name__, exc)
             log.info("运行记录按现在的规则重判失败，沿用记账时的结论", exc_info=True)
         return
-    if judged is None or _is_transitional(judged[1]) or bool(judged[2]) == bool(out.get("ok")):
+    if judged is None or any(t in judged[1].strip() for t in _TRANSITIONAL) or bool(judged[2]) == bool(out.get("ok")):
         return
     _script, _result, ok, failed = judged
     if run_id not in _rejudge_said:
@@ -367,7 +351,7 @@ def _build_record(raw: dict, json_path: Path, history_root: Path, maaend_dir: Pa
     # Superseded by the next attempt when one follows (ledger / shutdown / handle decide that
     # from the records after it); the reason stays, so a transitional record that turns out
     # to be the last one is not a failure without words.
-    transitional = _is_transitional(result)
+    transitional = any(t in result.strip() for t in _TRANSITIONAL)
 
     log_path = json_path.with_suffix(".log")
     # Prefer the log's own timestamps; fall back to filename/mtime only when
@@ -412,28 +396,23 @@ def _automas_result_time(history_root: Path, script: str, started) -> "datetime 
     file is unreadable or holds no such line - AUTO-MAS rotates app.log at each
     start, so older days are simply not there and keep their log-based end.
     """
-    for m, at in _app_log_lines(history_root, _RESULT_LINE):
-        if m.group(2) == script and at >= started:
-            return at
-    return None
+    return next((at for m, at in _app_log_lines(history_root, _RESULT_LINE) if m.group(2) == script and at >= started), None)
 
 
 def _app_log_lines(history_root: Path, pattern: re.Pattern):
     """(match, its stamp) of each line of <automas>/debug/app.log (history_root's sibling)
     that `pattern` matches with a stamp that reads; nothing when the file is unreadable."""
-    app_log = Path(history_root).parent / "debug" / "app.log"
     try:
-        text = app_log.read_text(encoding="utf-8", errors="replace")
+        text = (Path(history_root).parent / "debug" / "app.log").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return
     for line in text.splitlines():
         if not (m := pattern.match(line)):
             continue
         try:
-            at = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=SERVER_TZ)
+            yield m, datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=SERVER_TZ)
         except ValueError:
             continue
-        yield m, at
 
 
 # AUTO-MAS v5.7.0-beta.2 ending a MaaEnd that finished its queue but did not exit
@@ -453,10 +432,8 @@ def _automas_ended_maaend(history_root: Path, result_at) -> "datetime | None":
 
     Read from the same <automas>/debug/app.log as _automas_result_time.
     """
-    for _m, at in _app_log_lines(history_root, _MAAEND_ENDED_LINE):
-        if result_at <= at <= result_at + MAAEND_ENDED_WITHIN:
-            return at
-    return None
+    return next((at for _m, at in _app_log_lines(history_root, _MAAEND_ENDED_LINE)
+                 if result_at <= at <= result_at + MAAEND_ENDED_WITHIN), None)
 
 # AUTO-MAS v5.8.0-beta.2 history.db: script_name -> the result key _judge_result reads.
 # OK-WW is a 通用脚本 there, under general_result with the script named by the stem prefix.
@@ -783,7 +760,12 @@ def scan(history_root: Path, seen: set[str], maaend_dir: Path | None = None) -> 
         rec = parse_db_record(row, history_root, maaend_dir, suffix=suffix)
         if rec and rec.run_id not in seen:
             out.append(rec)
-    _say_unparsed()
+    if _unparsed_new:
+        names = sorted(_unparsed_new)
+        _unparsed_new.clear()
+        shown = "、".join(names[:3]) + (f" 等 {len(names)} 个" if len(names) > 3 else "")
+        log.warning("%d 个运行记录的文件名认不出开始时间（AUTO-MAS 又改了命名？），没记进账本：%s",
+                    len(names), shown)
     out.sort(key=lambda r: r.started)
     return out
 
@@ -802,18 +784,6 @@ def next_moment(now: datetime) -> "tuple[datetime, str] | None":
     if _db_fail_streak[0]:
         cands.append((now + timedelta(seconds=UNREAD_RETRY_S), "重读 AUTO-MAS 的 history.db"))
     return min(cands) if cands else None
-
-
-def _say_unparsed() -> None:
-    """One WARNING for the run records found since the last one whose file name no
-    longer parses: the count and the first few names."""
-    if not _unparsed_new:
-        return
-    names = sorted(_unparsed_new)
-    _unparsed_new.clear()
-    shown = "、".join(names[:3]) + (f" 等 {len(names)} 个" if len(names) > 3 else "")
-    log.warning("%d 个运行记录的文件名认不出开始时间（AUTO-MAS 又改了命名？），没记进账本：%s",
-                len(names), shown)
 
 
 def log_tail(rec: RunRecord, lines: int = 60) -> str:

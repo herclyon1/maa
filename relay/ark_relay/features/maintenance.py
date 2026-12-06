@@ -203,25 +203,10 @@ def _try(req, limit: float, *, pin_ip: str = "", peer_box: "list[str] | None" = 
     return box["page"]
 
 
-def _retry_edge(url: str, transient: bool, i: int, tried_ips: set[str],
-                peer_ip: str, pin_ip: str) -> tuple[bool, str]:
-    if not transient:
-        return False, ""
-    alt = netretry.next_cdn_ip(url, tried_ips, peer_ip, pin_ip, opener=urllib.request.urlopen)
-    cap = max(GET_ATTEMPTS, 3) if (GET_ATTEMPTS >= 2 and alt) else GET_ATTEMPTS
-    until = _UNTIL.get()
-    if i + 1 >= cap or (until is not None and until - time.monotonic() <= GET_PAUSE):
-        return False, ""
-    return True, alt
-
-
 def _get(url: str, timeout: "float | None" = None) -> str:
     timeout = timeout or GET_TIMEOUT
     req = urllib.request.Request(url, headers={"User-Agent": _UA})
-    first = ""
-    tried_ips: set[str] = set()
-    pin_ip = ""
-    i = 0
+    first, tried_ips, pin_ip, i = "", set(), "", 0
     while True:
         peer_box = [""]
         try:
@@ -229,30 +214,24 @@ def _get(url: str, timeout: "float | None" = None) -> str:
         except ForbiddenOverseasError as exc:
             tape.answer("web", url, error=exc)
             raise
-        except urllib.error.HTTPError as exc:
+        except Exception as exc:  # timeout, reset, DNS, or transient gateway 502/503/504
+            is_http = isinstance(exc, urllib.error.HTTPError)
             # The site's answer is not tried again; a gateway's 502 / 503 / 504 is the
-            # network in front of it and is (netretry.transient; dispatch
-            # relay-opt-round3-1108 O-03).
-            ok, alt = _retry_edge(url, netretry.transient(exc), i, tried_ips, peer_box[0], pin_ip)
-            if not ok:
+            # network in front of it and is (netretry.transient; dispatch relay-opt-round3-1108 O-03).
+            transient = netretry.transient(exc) if is_http else True
+            alt = netretry.next_cdn_ip(url, tried_ips, peer_box[0], pin_ip, opener=urllib.request.urlopen) if transient else ""
+            cap = max(GET_ATTEMPTS, 3) if (GET_ATTEMPTS >= 2 and alt) else GET_ATTEMPTS
+            until = _UNTIL.get()
+            if not transient or i + 1 >= cap or (until is not None and until - time.monotonic() <= GET_PAUSE):
                 tape.answer("web", url, error=exc)        # the day's tape (selfcheck/tape.py)
                 raise
-            first = first or f"回了 {exc.code}"
+            first = first or (f"回了 {exc.code}" if is_http else f"{type(exc).__name__}: {exc}")
             pin_ip = alt
             note = f"（换地址 {alt}）" if alt else ""
-            log.info("维护公告：%s 回了 %d，%.0f 秒后再试一次%s", url, exc.code, GET_PAUSE, note)
-            _sleep(GET_PAUSE)
-            i += 1
-            continue
-        except Exception as exc:  # timeout, reset, DNS (the last try re-raises)
-            ok, alt = _retry_edge(url, True, i, tried_ips, peer_box[0], pin_ip)
-            if not ok:
-                tape.answer("web", url, error=exc)
-                raise
-            first = first or f"{type(exc).__name__}: {exc}"
-            pin_ip = alt
-            note = f"（换地址 {alt}）" if alt else ""
-            log.info("维护公告：%s 没响应（%s），%.0f 秒后再试一次%s", url, exc, GET_PAUSE, note)
+            if is_http:
+                log.info("维护公告：%s 回了 %d，%.0f 秒后再试一次%s", url, exc.code, GET_PAUSE, note)
+            else:
+                log.info("维护公告：%s 没响应（%s），%.0f 秒后再试一次%s", url, exc, GET_PAUSE, note)
             _sleep(GET_PAUSE)
             i += 1
             continue
@@ -271,10 +250,6 @@ def _text(page: str) -> str:
     return re.sub(r"\s+", " ", LexborHTMLParser(page or "").text(separator=" "))
 
 
-def _dt(y: int, mo: int, d: int, hh: int, mm: int) -> datetime:
-    return datetime(y, mo, d, hh, mm, tzinfo=SERVER_TZ)
-
-
 # ── Arknights ──
 # Pages of the ANNOUNCEMENT tab to search (6 posts a page).
 _AK_PAGES = 2
@@ -286,14 +261,11 @@ def arknights_window(now: datetime | None = None, get=_get) -> Window | None:
     from ark_relay.features.banners import ak_news_pages, ak_post_text  # noqa: PLC0415
     for items in ak_news_pages(get, "ANNOUNCEMENT", _AK_PAGES):
         for cid, title, _posted in items:
-            if not _AK_TITLE.search(title):
-                continue
-            m = _AK_BODY.search(ak_post_text(get, cid))
-            if not m:
+            if not _AK_TITLE.search(title) or not (m := _AK_BODY.search(ak_post_text(get, cid))):
                 continue
             y, mo, d, h1, m1, y2, mo2, d2, h2, m2 = m.groups()
-            start = _dt(int(y), int(mo), int(d), int(h1), int(m1))
-            end = _dt(int(y2 or y), int(mo2 or mo), int(d2 or d), int(h2), int(m2))
+            start = datetime(int(y), int(mo), int(d), int(h1), int(m1), tzinfo=SERVER_TZ)
+            end = datetime(int(y2 or y), int(mo2 or mo), int(d2 or d), int(h2), int(m2), tzinfo=SERVER_TZ)
             return start, end, f"官方公告：{title}（{start:%m-%d %H:%M}–{end:%H:%M}）"
     return None
 
@@ -309,18 +281,15 @@ def endfield_window(now: datetime | None = None, get=_get) -> Window | None:
     if d.get("code") != 0:
         raise ValueError(f"终末地官网列表返回 code={d.get('code')!r}")
     # Sorted newest first by displayTime; the backend's own order is not by date.
-    items = (d.get("data") or {}).get("list") or []
-    for it in sorted(items, key=lambda it: -int(it.get("displayTime") or 0)):
+    for it in sorted((d.get("data") or {}).get("list") or [], key=lambda it: -int(it.get("displayTime") or 0)):
         cid, title = str(it.get("cid") or ""), str(it.get("title") or "")
         if "预告" not in title and "维护" not in title:
             continue
         post = json.loads(get(_EF_CMS_POST.format(cid=cid)))
-        body = _ef_cms_text(str((post.get("data") or {}).get("data") or ""))
-        m = _EF_BODY.search(body)
-        if not m:
+        if not (m := _EF_BODY.search(_ef_cms_text(str((post.get("data") or {}).get("data") or "")))):
             continue
-        y, mo, d, h1, m1, y2, mo2, d2, h2, m2 = (int(x) for x in m.groups())
-        start, end = _dt(y, mo, d, h1, m1), _dt(y2, mo2, d2, h2, m2)
+        g = [int(x) for x in m.groups()]
+        start, end = datetime(*g[:5], tzinfo=SERVER_TZ), datetime(*g[5:], tzinfo=SERVER_TZ)
         return start, end, f"官方公告：{title}（{start:%m-%d %H:%M}–{end:%H:%M}）"
     return None
 
@@ -337,8 +306,7 @@ def wuwa_window(now: datetime | None = None, get=_get) -> Window | None:
     the path for a version the site posted no 预告 for, and after the window.
     """
     from ark_relay.features.banners import _WW_SITE_ARTICLES, newest_version, wuwa_maint_notice  # noqa: PLC0415
-    now = now or datetime.now(tz=SERVER_TZ)
-    local = now.astimezone(SERVER_TZ).replace(tzinfo=None)
+    local = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ).replace(tzinfo=None)
     site = wuwa_maint_notice(json.loads(get(_WW_SITE_ARTICLES)), local, get=get)
     if site and site[2].date() >= local.date():
         ver, a, b = site
@@ -348,12 +316,11 @@ def wuwa_window(now: datetime | None = None, get=_get) -> Window | None:
     items = [(str(n.get("tabTitle") or ""), str(n.get("content") or ""))
              for n in (data.get("game") or []) if "版本内容说明" in str(n.get("tabTitle") or "")]
     body = _text(newest_version(items))
-    m = _WW_BODY.search(body)
-    if not m:
+    if not (m := _WW_BODY.search(body)):
         return None
-    y, mo, d, h1, m1, y2, mo2, d2, h2, m2 = (int(x) for x in m.groups())
-    start, end = _dt(y, mo, d, h1, m1), _dt(y2, mo2, d2, h2, m2)
-    title = next((t for t, _ in items if _text(dict(items)[t]) == body), "版本更新")
+    g = [int(x) for x in m.groups()]
+    start, end = datetime(*g[:5], tzinfo=SERVER_TZ), datetime(*g[5:], tzinfo=SERVER_TZ)
+    title = next((t for t, c in items if _text(c) == body), "版本更新")
     return start, end, f"官方公告：{title.strip().splitlines()[-1]}（{start:%m-%d %H:%M}–{end:%H:%M}）"
 
 
@@ -385,17 +352,6 @@ def stats() -> "dict[str, dict]":
         return {g: dict(v) for g, v in _STATS.items()}
 
 
-def _count(game: str, t: float, why: "str | None") -> None:
-    with _CACHE_LOCK:
-        row = _STATS.setdefault(game, {"fetch": 0, "fail": 0, "last": 0.0, "last_ok": True, "why": ""})
-        row["fetch"] += 1
-        row["last"] = t
-        row["last_ok"] = why is None
-        if why is not None:
-            row["fail"] += 1
-            row["why"] = why
-
-
 class _Cached(Exception):
     """A failure served from the cache: the real read failed less than
     FAIL_TTL ago and was reported then."""
@@ -406,8 +362,7 @@ def _read(game: str, fn, now: datetime):
     failure is younger than FAIL_TTL. Keyed by the server day `now` falls on: the
     plan asks about tomorrow and the boot check about today, and 鸣潮's answer
     depends on the day (s16 #3)."""
-    t = time.time()
-    key = (game, now.astimezone(SERVER_TZ).date())
+    t, key = time.time(), (game, now.astimezone(SERVER_TZ).date())
     with _CACHE_LOCK:
         hit = _CACHE.get(key)
     if hit is not None:
@@ -417,16 +372,19 @@ def _read(game: str, fn, now: datetime):
                 raise _Cached(str(got)) from got
         elif t - at < OK_TTL:
             return got
+    err_why: str | None = None
     try:
         got = fn(now)
     except Exception as exc:
-        with _CACHE_LOCK:
-            _CACHE[key] = (t, exc)
-        _count(game, t, f"{type(exc).__name__}: {exc}"[:200])
+        got, err_why = exc, f"{type(exc).__name__}: {exc}"[:200]
         raise
-    with _CACHE_LOCK:
-        _CACHE[key] = (t, got)
-    _count(game, t, None)
+    finally:
+        with _CACHE_LOCK:
+            _CACHE[key] = (t, got)
+            row = _STATS.setdefault(game, {"fetch": 0, "fail": 0, "last": 0.0, "last_ok": True, "why": ""})
+            row["fetch"], row["last"], row["last_ok"] = row["fetch"] + 1, t, err_why is None
+            if err_why is not None:
+                row["fail"], row["why"] = row["fail"] + 1, err_why
     return got
 
 
@@ -448,28 +406,23 @@ def today(now: datetime | None = None, sources=None,
     out: dict[str, Window] = {}
     budget = _UNTIL.set(time.monotonic() + TODAY_BUDGET)
     try:
-        _today(now, sources, failed, out)
+        for game, fn in (sources if sources is not None else SOURCES).items():
+            try:
+                w = fn(now) if sources is not None else _read(game, fn, now)
+            except _Cached:
+                log.info("维护公告：%s 官方公告刚才取不到，%d 分钟内不再去取", game, FAIL_TTL // 60)
+                if failed is not None:
+                    failed.append(game)
+                continue
+            except Exception as exc:
+                log.warning("维护公告：%s 官方公告取不到（%s%s），这次不知道它有没有停服维护",
+                            game, _SITE.get(game, "官网"), f"：{exc}" if str(exc) else "",
+                            exc_info=True)
+                if failed is not None:
+                    failed.append(game)
+                continue
+            if w and w[0].date() <= now.date() <= w[1].date():
+                out[game] = w
     finally:
         _UNTIL.reset(budget)
     return out
-
-
-def _today(now: datetime, sources, failed: "list[str] | None", out: "dict[str, Window]") -> None:
-    """today()'s loop, inside its TODAY_BUDGET."""
-    for game, fn in (sources if sources is not None else SOURCES).items():
-        try:
-            w = fn(now) if sources is not None else _read(game, fn, now)
-        except _Cached:
-            log.info("维护公告：%s 官方公告刚才取不到，%d 分钟内不再去取", game, FAIL_TTL // 60)
-            if failed is not None:
-                failed.append(game)
-            continue
-        except Exception as exc:
-            log.warning("维护公告：%s 官方公告取不到（%s%s），这次不知道它有没有停服维护",
-                        game, _SITE.get(game, "官网"), f"：{exc}" if str(exc) else "",
-                        exc_info=True)
-            if failed is not None:
-                failed.append(game)
-            continue
-        if w and w[0].date() <= now.date() <= w[1].date():
-            out[game] = w

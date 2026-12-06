@@ -85,7 +85,8 @@ def _mas(out: dict) -> None:
         except Exception as exc:  # noqa: BLE001 - said in the section, as _queues does
             # Without a mark the script's section just vanished, as if it had no
             # user (audit 11 #5); _queues marks the same case 「脚本读不到」.
-            out[_section_of(name)] = {"用户读不到": f"{type(exc).__name__}: {exc}"}
+            sec = str(name) if name in ("MAA", "MaaEnd") else ("OK-WW(MAS侧)" if "ok-ww" in str(name).lower() else str(name))
+            out[sec] = {"用户读不到": f"{type(exc).__name__}: {exc}"}
             continue
         for _, u in [got] if (got := mastercfg.pick(users)) else []:
             if name == "MAA":
@@ -126,13 +127,6 @@ def _mas(out: dict) -> None:
                         task.get("WhichForgeryChallengeToFarm"),
                     ),
                 }
-
-
-def _section_of(name) -> str:
-    """The snapshot key _mas writes a script's user under."""
-    if name in ("MAA", "MaaEnd"):
-        return str(name)
-    return "OK-WW(MAS侧)" if "ok-ww" in str(name).lower() else str(name)
 
 
 def maa_fields(i: dict, t: dict) -> dict:
@@ -263,19 +257,12 @@ _SYNCHRONIZE = 0x00100000
 def _relay_state() -> str:
     """RUNNING / STOPPED / ?. The packaged relay (scheduled task \\ArkRelay\\main) is
     running exactly while its mutex exists."""
-    import pywintypes  # noqa: PLC0415 - Windows only
-    import win32api  # noqa: PLC0415
-    import win32event  # noqa: PLC0415
-
+    import pywintypes, win32api, win32event  # noqa: PLC0415 - Windows only
     try:
         win32api.CloseHandle(win32event.OpenMutex(_SYNCHRONIZE, False, _MAIN_LOCK_NAME))
         return "RUNNING"
     except pywintypes.error as exc:
-        if exc.winerror == 5:        # access denied: it exists, held by an elevated process
-            return "RUNNING"
-        if exc.winerror != 2:        # anything but "no such mutex" says nothing
-            return "?"
-    return "STOPPED"
+        return "RUNNING" if exc.winerror == 5 else ("STOPPED" if exc.winerror == 2 else "?")
 
 
 def _runtime(out: dict) -> None:

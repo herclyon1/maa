@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 
 from ark_relay.features import banners as hub
@@ -27,8 +27,7 @@ def parse_endfield(pools: list, name_of) -> list[Banner]:
     field would otherwise empty the list, and the report would say no banner is
     running (see _endfield). Some pools unreadable is one WARNING.
     """
-    out: list[Banner] = []
-    bad: list[str] = []
+    out, bad = [], []
     for p in pools:
         try:
             # Server clock, not the host's: run from Tokyo the same timestamp read
@@ -36,27 +35,19 @@ def parse_endfield(pools: list, name_of) -> list[Banner]:
             a = datetime.fromtimestamp(int(p["poolStartAtTs"]), tz=SERVER_TZ).replace(tzinfo=None)
             b = datetime.fromtimestamp(int(p["poolEndAtTs"]), tz=SERVER_TZ).replace(tzinfo=None)
         except (KeyError, TypeError, ValueError, OverflowError, OSError) as e:
-            bad.append(f"「{p.get('name') if isinstance(p, dict) else p}」"
-                       f"（{type(e).__name__}: {e}）")
+            bad.append(f"「{p.get('name') if isinstance(p, dict) else p}」（{type(e).__name__}: {e}）")
             continue
-        names = []
-        for c in p.get("chars") or []:
-            if c.get("dotType") != _SK_UP:          # only the UP characters, not the filler
-                continue
-            gid = str(c.get("pcLink", "")).split("gameEntryId=")[-1]
-            if gid.isdigit() and (nm := name_of(gid)):
-                names.append(nm)
+        names = [nm for c in (p.get("chars") or ())
+                 if c.get("dotType") == _SK_UP  # only the UP characters, not the filler
+                 and (gid := str(c.get("pcLink", "")).split("gameEntryId=")[-1]).isdigit()
+                 and (nm := name_of(gid))]
         if names:
-            out.append(Banner("终末地", str(p.get("name") or ""),
-                              tuple(names), a, b))
+            out.append(Banner("终末地", str(p.get("name") or ""), tuple(names), a, b))
     if bad and len(bad) == len(pools):
-        raise ValueError(f"森空岛 {len(pools)} 个卡池都读不出开放时间（poolStartAtTs / poolEndAtTs）："
-                         + "；".join(bad))
+        raise ValueError(f"森空岛 {len(pools)} 个卡池都读不出开放时间（poolStartAtTs / poolEndAtTs）：" + "；".join(bad))
     if bad:
-        log.warning("终末地：森空岛 %d 个卡池里有 %d 个读不出开放时间，这几个池子这次没报\n%s",
-                    len(pools), len(bad), "；".join(bad))
-    out.sort(key=lambda x: x.start)
-    return out
+        log.warning("终末地：森空岛 %d 个卡池里有 %d 个读不出开放时间，这几个池子这次没报\n%s", len(pools), len(bad), "；".join(bad))
+    return sorted(out, key=lambda x: x.start)
 
 
 # The official 「版本更新说明」 bulletin gives the new operators and banner names for
@@ -73,12 +64,8 @@ _EF_DEBUT_SEG = re.compile(r"全新干员(.{0,300}?)■", re.S)
 _EF_SIX = re.compile(r"6星干员((?:【[^】]+】)+)")
 _EF_BRACKET = re.compile(r"【([^】]+)】")
 _EF_UP = re.compile(r"6星干员【([^】]+)】获取概率提升")
-
-
 _EF_ANY_POOL = re.compile(r"「([^」]+)」(特许寻访|重构寻访#?\d*)")
 _EF_OPEN = re.compile(r"开放时间[：:]\s*(\d{4})/(\d{1,2})/(\d{1,2})\s*(\d{1,2}):(\d{2})")
-
-
 _EF_CLOSE = re.compile(r"[-~～]\s*(\d{4})/(\d{1,2})/(\d{1,2})\s*(\d{1,2}):(\d{2})")
 
 
@@ -87,8 +74,7 @@ def _ef_segments(html: str) -> "list[tuple[str, str]]":
     own paragraph (the heading names it, and the 寻访说明 line names it again), so
     consecutive mentions of the same name are one segment.
     """
-    txt = re.sub(r"<[^>]+>", " ", html or "").replace("&nbsp;", " ")
-    txt = re.sub(r"\s+", " ", txt)
+    txt = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html or "").replace("&nbsp;", " "))
     hits = list(_EF_ANY_POOL.finditer(txt))
     out: list[tuple[str, str]] = []
     for k, m in enumerate(hits):
@@ -108,13 +94,9 @@ def endfield_pool_ends(html: str) -> "dict[tuple[str, str], datetime]":
     """
     out: dict[tuple[str, str], datetime] = {}
     for pool, seg in _ef_segments(html):
-        up = _EF_UP.search(seg)
-        i = seg.find("开放时间")
-        if not up or i < 0 or (up.group(1), pool) in out:
-            continue
-        cl = _EF_CLOSE.search(seg[i:i + 70])
-        if cl:
-            out[(up.group(1), pool)] = _ef_dt(cl.groups())
+        up, i = _EF_UP.search(seg), seg.find("开放时间")
+        if up and i >= 0 and (up.group(1), pool) not in out and (cl := _EF_CLOSE.search(seg[i:i + 70])):
+            out[(up.group(1), pool)] = datetime(*map(int, cl.groups()))
     return out
 
 
@@ -129,31 +111,26 @@ def endfield_pools_from_notice(html: str) -> "list[tuple[str, str, datetime | No
     """Every 6-star UP banner in the bulletin: (operator, banner name, opening time
     or None, is it a debut).
     """
-    txt = re.sub(r"<[^>]+>", " ", html or "").replace("&nbsp;", " ")
-    txt = re.sub(r"\s+", " ", txt)
+    txt = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html or "").replace("&nbsp;", " "))
     seg = _EF_DEBUT_SEG.search(txt)
-    debut = set(n for grp in _EF_SIX.findall(seg.group(1)) for n in _EF_BRACKET.findall(grp)) if seg else set()
+    debut = {n for grp in _EF_SIX.findall(seg.group(1)) for n in _EF_BRACKET.findall(grp)} if seg else set()
     out: list[tuple[str, str, "datetime | None", bool]] = []
     seen: set[tuple[str, str]] = set()
     for pool, body in _ef_segments(html):
-        up = _EF_UP.search(body)
-        if not up:
+        if not (up := _EF_UP.search(body)) or (up.group(1), pool) in seen:
             continue
         name = up.group(1)
-        if (name, pool) in seen:
-            continue
         seen.add((name, pool))
-        when = None
         # Only the banner's own 开放时间 (the first in its paragraph): a later one
         # belongs to the 申领 or event that follows.
         i = body.find("开放时间")
-        if i >= 0 and (t := _EF_OPEN.match(body, i)):
-            when = _ef_dt(t.groups())
+        when = datetime(*map(int, t.groups())) if i >= 0 and (t := _EF_OPEN.match(body, i)) else None
         out.append((name, pool, when, name in debut))
     return out
+
+
 _EF_BULLETIN = ("https://game-hub.hypergryph.com/bulletin/v2/aggregate"
-                "?lang=zh-cn&platform=Windows&channel=1&type=0"
-                "&code=endfield_5SD9TN&hideDetail=0")
+                "?lang=zh-cn&platform=Windows&channel=1&type=0&code=endfield_5SD9TN&hideDetail=0")
 
 
 def _endfield(cred, sk_get, now: datetime, trace: "Trace | None" = None,
@@ -169,7 +146,28 @@ def _endfield(cred, sk_get, now: datetime, trace: "Trace | None" = None,
     # Unreadable must raise: `collect` then reports the game as not read, where
     # an empty return would print "no new banner running", which is false.
     pools = (sk_get("/web/v1/wiki/char-pool")["data"] or {}).get("list") or []
-    live = _ef_skland(pools, sk_get, failed)
+    unnamed, why = [], []
+
+    def name_of(gid: str) -> str:
+        try:
+            return str((((sk_get(f"/web/v1/wiki/item/info?id={gid}")["data"] or {}).get("item") or {}).get("name")) or "").strip()
+        except Exception as e:  # said once below, not per operator
+            log.info("森空岛条目 %s 查不到名字", gid, exc_info=True)
+            unnamed.append(gid)
+            why.append(f"{type(e).__name__}: {e}")
+            return ""
+
+    live = parse_endfield(pools, name_of)
+    if unnamed:
+        # A banner without its operator's name is dropped (never shown nameless),
+        # and dropped in silence the report would read 「当期无新角色卡池」. With
+        # `failed` (collect) the game is listed as not read and the next banner is
+        # still worked out for the group's 「明天开」 notice; without it, raised.
+        msg = f"森空岛条目 {'、'.join(unnamed)} 查不到名字（{why[-1][:200]}）"
+        if failed is None:
+            raise RuntimeError(msg)
+        log.warning("终末地：%s，当期这次按没读到报", msg)
+        failed.append("终末地")
     html, debut, notice_ok = _ef_bulletin()
     names = {w for w, _ in debut}
     got = [b for b in live if set(b.chars) & names] if notice_ok else live
@@ -189,14 +187,101 @@ def _endfield(cred, sk_get, now: datetime, trace: "Trace | None" = None,
         if failed is not None:
             failed.append("终末地（森空岛的当期卡池表是空的，官方公告也没读到）")
     offi = ef_official_pools(pools_n, ends_n, off.cms_rows, off.brief[1] if off.brief else [])
-    opened = [r for r in offi
-              if r["start"] is not None and r["start"] <= now and (r["end"] is None or now <= r["end"])]
-    _ef_crosscheck(got, now, pools_n, ends_n, notice_ok, opened, tr)
+    opened = [r for r in offi if r["start"] is not None and r["start"] <= now and (r["end"] is None or now <= r["end"])]
+    for i, b in enumerate(got):
+        if not b.start <= now <= b.end:
+            continue
+        tr.ends |= _stamps(b.end)
+        tr.src("终末地", "当期", "森空岛 /web/v1/wiki/char-pool", f"{b.name} {'、'.join(b.chars)} {b.start:%Y-%m-%d %H:%M}~{b.end:%Y-%m-%d %H:%M}")
+        other = None
+        for n, pname, w, _dbt in pools_n:
+            if pname == b.name or n in b.chars:
+                # What the bulletin prints and nothing else: filling a missing
+                # clock with Skland's own value compared Skland with itself.
+                en = ends_n.get((n, pname))
+                other = Banner("终末地", pname, (n,), w, en, "" if w else "版本更新后")
+                tr.src("终末地", "公告", _EF_BULLETIN,
+                       f"{pname} {n} 开 {f'{w:%Y-%m-%d %H:%M}' if w else '版本更新后'} 止 {f'{en:%Y-%m-%d %H:%M}' if en else '没写'}")
+                break
+        if notice_ok:
+            got[i], line = crosscheck_fix("终末地", "森空岛", b, "公告", other, now, tr)
+            tr.checks.append(line)
+        else:
+            tr.checks.append("终末地：公告取不到，只有森空岛一个来源 ✗")
+        if other is None or other.end is None:
+            got[i] = _ef_end_check(got[i], opened, now, tr)
     _ef_fill(got, live, opened, now, tr)
     on = {c for b in live if b.start <= now <= b.end for c in b.chars} | {r["op"] for r in opened}
-    nxt = _ef_next(now, on, debut, pools_n, off, notes, tr)
+    nxt: tuple[datetime | None, str] | None = None
+    if future := [(n, p, w, d) for n, p, w, d in pools_n if w and w > now and n not in on and d]:
+        n, p, w, _d = min(future, key=lambda x: x[2])
+        tr.starts |= _stamps(w)
+        tr.src("终末地", "预告", _EF_BULLETIN, f"{p} {n} 开 {w:%Y-%m-%d %H:%M} 首发")
+        nxt = (w, f"{n}「{p}」")
+    elif rest := upcoming(debut, on):
+        # The bulletin names the second half but gives it no time: say only that.
+        tr.src("终末地", "预告", _EF_BULLETIN, "本版下半：" + "、".join(f"{w}「{p}」" for w, p in rest) + "，开放时间公告未写")
+        nxt = (None, "、".join(f"{w}「{p}」" if p else w for w, p in rest))
+    else:
+        # Both halves of this version have finished. The official site posts the next
+        # version's banner notice about a day before the update; until then nobody has
+        # announced the operator, and the line must say exactly that.
+        try:
+            official = ef_next_from_rows(off.cms_rows, now) if off.cms_posts is not None else hub.endfield_next_from_news(now)
+            if official:
+                if official[0] is not None:
+                    tr.starts |= _stamps(official[0])
+                # The notice names the banner; its version's maintenance window is not out yet.
+                tr.src("终末地", "预告", _EF_NEWS,
+                       f"{official[1]} 开 {official[0]:%Y-%m-%d %H:%M}" if official[0] is not None
+                       else f"{official[1]} 版本开启后开，维护时间公告未写")
+                nxt = official
+        except Exception:
+            log.warning("终末地官网寻访公告取不到", exc_info=True)
+        # No banner notice yet: the version briefing names the next version's operators
+        # from its preview broadcast on (see _EF_BRIEFING).
+        if nxt is None:
+            try:
+                if off.brief is None:
+                    raise off.brief_err or ValueError("新版本导览没有读")
+                if nb := ef_briefing_next(now, on, *off.brief):
+                    when, who, ver, day = nb
+                    if when is not None:
+                        tr.starts |= _stamps(when)
+                        tr.src("终末地", "预告", _EF_BRIEFING, f"{who} 开 {when:%Y-%m-%d %H:%M}")
+                        nxt = (when, who)
+                    else:
+                        note = (f"「{ver}」版本更新后开" if ver else "版本更新后开") + (f"（版本 {day:%m-%d} 开启）" if day is not None else "")
+                        if day is not None:
+                            tr.starts |= {f"{day:%m-%d}"}
+                        if notes is not None:
+                            notes["终末地"] = note
+                        tr.src("终末地", "预告", _EF_BRIEFING, f"{who} {note}")
+                        nxt = (None, who)
+            except Exception:
+                log.warning("终末地新版本导览取不到", exc_info=True)
+        if nxt is None:
+            # Yituliu's table has no announced/predicted mark, so it is recorded only.
+            _yituliu_future("终末地", now, tr)
     _ef_until(nxt, offi, tr)
-    _ef_also(nxt, offi, on, now, tr)
+    if nxt and nxt[0] is not None:
+        first_op, first_pool = hub.split_who(nxt[1])
+        seen, more = {first_op}, []
+        for r in sorted(offi, key=lambda r: (r["start"] or datetime.max, r["op"])):
+            st = r["start"]
+            if (not r["debut"] or st is None or st <= now or st.date() != nxt[0].date()
+                    or r["op"] in on or r["op"] in seen or (r["op"], r["pool"]) == (first_op, first_pool)):
+                continue
+            seen.add(r["op"])
+            who_r = f"{r['op']}「{r['pool']}」" if r["pool"] else r["op"]
+            more.append((st, who_r, r["end"]))
+            tr.starts |= _stamps(st)
+            if r["end"] is not None:
+                tr.ends |= _stamps(r["end"])
+            tr.src("终末地", "预告", "、".join(r["by"]), f"同日另一池：{who_r} 开 {st:%Y-%m-%d %H:%M}"
+                   + (f" 止 {r['end']:%Y-%m-%d %H:%M}" if r["end"] else " 结束时刻未公布"))
+        if more:
+            tr.also["终末地"] = more
     return got, nxt
 
 
@@ -210,72 +295,9 @@ def _ef_until(nxt: "tuple[datetime | None, str] | None", offi: "list[dict]", tr:
     if not nxt or nxt[0] is None:
         return
     op, pool = hub.split_who(nxt[1])
-    end = next((r["end"] for r in offi if (r["op"], r["pool"]) == (op, pool) and r["end"]), None)
-    if end is not None:
+    if (end := next((r["end"] for r in offi if (r["op"], r["pool"]) == (op, pool) and r["end"]), None)) is not None:
         tr.until["终末地"] = end
         tr.ends |= _stamps(end)
-
-
-def _ef_also(nxt: "tuple[datetime | None, str] | None", offi: "list[dict]", on: "set[str]",
-             now: datetime, tr: "Trace") -> None:
-    """Other new-operator banners opening the same day as the next one, into
-    tr.also["终末地"] as [(start, operator「banner」, end)]: the group's 「明天开新卡池」,
-    the daily report and the friend event name them all, as for Arknights
-    (arknights._arknights). Taken from every official source at once
-    (ef_official_pools: the bulletin, the notices, the briefing), so it does not
-    matter which of them gave the next banner; an operator already running or the
-    next banner's own operator is not another banner. 2026-12-01 the user, on
-    notices that named one banner of several: 「信息严重缺失」."""
-    if not nxt or nxt[0] is None:
-        return
-    first_op, first_pool = hub.split_who(nxt[1])
-    seen = {first_op}
-    more = []
-    for r in sorted(offi, key=lambda r: (r["start"] or datetime.max, r["op"])):
-        st = r["start"]
-        if (not r["debut"] or st is None or st <= now or st.date() != nxt[0].date()
-                or r["op"] in on or r["op"] in seen or (r["op"], r["pool"]) == (first_op, first_pool)):
-            continue
-        seen.add(r["op"])
-        more.append((st, f"{r['op']}「{r['pool']}」" if r["pool"] else r["op"], r["end"]))
-        tr.starts |= _stamps(st)
-        if r["end"] is not None:
-            tr.ends |= _stamps(r["end"])
-        tr.src("终末地", "预告", "、".join(r["by"]),
-               f"同日另一池：{more[-1][1]} 开 {st:%Y-%m-%d %H:%M}"
-               + (f" 止 {r['end']:%Y-%m-%d %H:%M}" if r["end"] else " 结束时刻未公布"))
-    if more:
-        tr.also["终末地"] = more
-
-
-def _ef_skland(pools: list, sk_get, failed: "list[str] | None") -> "list[Banner]":
-    """Skland's char-pool rows as banners, each UP operator named through item/info."""
-    unnamed: list[str] = []
-    why: list[str] = []
-
-    def name_of(gid: str) -> str:
-        try:
-            item = ((sk_get(f"/web/v1/wiki/item/info?id={gid}")["data"] or {})
-                    .get("item") or {})
-            return str(item.get("name") or "").strip()
-        except Exception as e:  # said once below, not per operator
-            log.info("森空岛条目 %s 查不到名字", gid, exc_info=True)
-            unnamed.append(gid)
-            why.append(f"{type(e).__name__}: {e}")
-            return ""
-
-    live = parse_endfield(pools, name_of)
-    if unnamed:
-        # A banner without its operator's name is dropped (never shown nameless),
-        # and dropped in silence the report would read 「当期无新角色卡池」. With
-        # `failed` (collect) the game is listed as not read and the next banner is
-        # still worked out for the group's 「明天开」 notice; without it, raised.
-        msg = f"森空岛条目 {'、'.join(unnamed)} 查不到名字（{why[-1][:200]}）"
-        if failed is None:
-            raise RuntimeError(msg)
-        log.warning("终末地：%s，当期这次按没读到报", msg)
-        failed.append("终末地")
-    return live
 
 
 def _ef_bulletin() -> "tuple[str, list[tuple[str, str]], bool]":
@@ -284,10 +306,8 @@ def _ef_bulletin() -> "tuple[str, list[tuple[str, str]], bool]":
     try:
         d = hub._json(_EF_BULLETIN, _UA_BROWSER, timeout=25)
         html = newest_version([
-            (str(n.get("title") or ""),
-             str(((n.get("data") or {}).get("html")) or ""))
-            for n in ((d.get("data") or {}).get("list") or [])
-            if "版本更新说明" in str(n.get("title") or "")])
+            (str(n.get("title") or ""), str(((n.get("data") or {}).get("html")) or ""))
+            for n in ((d.get("data") or {}).get("list") or ()) if "版本更新说明" in str(n.get("title") or "")])
         if not html:
             raise ValueError("公告列表里没有「版本更新说明」")
         return html, parse_endfield_notice(html), True
@@ -296,6 +316,7 @@ def _ef_bulletin() -> "tuple[str, list[tuple[str, str]], bool]":
         return "", [], False
 
 
+@dataclass
 class _EfOfficial:
     """The banner notices and the version briefing, read once per report.
 
@@ -306,11 +327,10 @@ class _EfOfficial:
     (_ef_next); the running banner is cross-checked without it.
     """
 
-    def __init__(self) -> None:
-        self.cms_posts: "list | None" = None
-        self.cms_rows: "list[dict]" = []
-        self.brief: "tuple[str, list[dict]] | None" = None
-        self.brief_err: "Exception | None" = None
+    cms_posts: "list | None" = None
+    cms_rows: "list[dict]" = field(default_factory=list)
+    brief: "tuple[str, list[dict]] | None" = None
+    brief_err: "Exception | None" = None
 
     @classmethod
     def read(cls, tr: "Trace") -> "_EfOfficial":
@@ -329,37 +349,6 @@ class _EfOfficial:
         return off
 
 
-def _ef_crosscheck(got: "list[Banner]", now: datetime, pools_n: list, ends_n: dict,
-                   notice_ok: bool, opened: "list[dict]", tr: "Trace") -> None:
-    """Each banner Skland has running, against what the version bulletin prints
-    (crosscheck_fix: a Skland opening that is only Skland's bookkeeping takes the
-    bulletin's, in `got`); its end also against the other official sources when the
-    bulletin prints none (_ef_end_check)."""
-    for i, b in enumerate(got):
-        if not b.start <= now <= b.end:
-            continue
-        tr.ends |= _stamps(b.end)
-        tr.src("终末地", "当期", "森空岛 /web/v1/wiki/char-pool", f"{b.name} {'、'.join(b.chars)} {b.start:%Y-%m-%d %H:%M}~{b.end:%Y-%m-%d %H:%M}")
-        other = None
-        for n, pname, w, _dbt in pools_n:
-            if pname == b.name or n in b.chars:
-                # What the bulletin prints and nothing else: filling a missing
-                # clock with Skland's own value compared Skland with itself.
-                en = ends_n.get((n, pname))
-                other = Banner("终末地", pname, (n,), w, en, "" if w else "版本更新后")
-                tr.src("终末地", "公告", _EF_BULLETIN,
-                       f"{pname} {n} 开 {f'{w:%Y-%m-%d %H:%M}' if w else '版本更新后'}"
-                       f" 止 {f'{en:%Y-%m-%d %H:%M}' if en else '没写'}")
-                break
-        if notice_ok:
-            got[i], line = crosscheck_fix("终末地", "森空岛", b, "公告", other, now, tr)
-            tr.checks.append(line)
-        else:
-            tr.checks.append("终末地：公告取不到，只有森空岛一个来源 ✗")
-        if other is None or other.end is None:
-            got[i] = _ef_end_check(got[i], opened, now, tr)
-
-
 def _ef_end_check(b: Banner, opened: "list[dict]", now: datetime, tr: "Trace") -> Banner:
     """Skland's end for the running `b` against the end the official sources print
     (ef_official_pools: the bulletin, the banner notice, the version briefing's row),
@@ -374,8 +363,7 @@ def _ef_end_check(b: Banner, opened: "list[dict]", now: datetime, tr: "Trace") -
     briefing closes it 11-26 06:00, and the report's countdown moved a day overnight
     (11-08's printed the briefing's 11-26, taken from the official fill) with no
     line anywhere, since the bulletin is the only source this was compared with."""
-    r = next((r for r in opened
-              if r.get("end") is not None and (r["op"] in b.chars or r["pool"] == b.name)), None)
+    r = next((r for r in opened if r.get("end") is not None and (r["op"] in b.chars or r["pool"] == b.name)), None)
     if r is None:
         return b
     clocks = {s: t.replace(second=0, microsecond=0) for s, t in (r.get("ends") or {}).items()}
@@ -386,12 +374,10 @@ def _ef_end_check(b: Banner, opened: "list[dict]", now: datetime, tr: "Trace") -
         tr.checks.append(f"终末地：森空岛和{by}的结束时刻对得上 ✓（{b.end:%m-%d %H:%M}）")
         return b
     if r["end"] < now:
-        tr.checks.append(f"终末地：森空岛 和 {by} 结束对不上 ✗（森空岛 {b.end:%m-%d %H:%M} / "
-                         f"{by} {r['end']:%m-%d %H:%M}，官方已经结束；日报当期按森空岛写 {b.end:%m-%d %H:%M} 结束）")
+        tr.checks.append(f"终末地：森空岛 和 {by} 结束对不上 ✗（森空岛 {b.end:%m-%d %H:%M} / {by} {r['end']:%m-%d %H:%M}，官方已经结束；日报当期按森空岛写 {b.end:%m-%d %H:%M} 结束）")
         return b
     tr.ends |= _stamps(r["end"])
-    tr.checks.append(f"终末地：森空岛 和 {by} 结束不同（森空岛 {b.end:%m-%d %H:%M} / "
-                     f"{by} {r['end']:%m-%d %H:%M}），已按{by}补正 ✓")
+    tr.checks.append(f"终末地：森空岛 和 {by} 结束不同（森空岛 {b.end:%m-%d %H:%M} / {by} {r['end']:%m-%d %H:%M}），已按{by}补正 ✓")
     return replace(b, end=r["end"])
 
 
@@ -415,70 +401,9 @@ def _ef_fill(got: "list[Banner]", live: "list[Banner]", opened: "list[dict]", no
             continue
         b = Banner("终末地", r["pool"], (r["op"],), r["start"], r["end"])
         got.append(b)
-        tr.src("终末地", "当期", by, f"{b.name} {r['op']} {b.start:%Y-%m-%d %H:%M}~"
-               + (f"{b.end:%Y-%m-%d %H:%M}" if b.end else "结束时刻未公布"))
+        tr.src("终末地", "当期", by, f"{b.name} {r['op']} {b.start:%Y-%m-%d %H:%M}~" + (f"{b.end:%Y-%m-%d %H:%M}" if b.end else "结束时刻未公布"))
         hub.official_fill("终末地", "森空岛", b, by, tr)
 
-
-def _ef_next(now: datetime, on: "set[str]", debut: "list[tuple[str, str]]", pools_n: list,
-             off: "_EfOfficial", notes: "dict[str, str] | None", tr: "Trace"
-             ) -> "tuple[datetime | None, str] | None":
-    """The next debut banner: the version bulletin first (the one whose opening time
-    is in the future, then the version's second half by name), then the newest
-    banner notice, then the version briefing. A rerun is never "the next banner"
-    (new characters only, see banners.py). None when nothing is announced."""
-    future = [(n, p, w, d) for n, p, w, d in pools_n if w and w > now and n not in on and d]
-    if future:
-        n, p, w, d = min(future, key=lambda x: x[2])
-        tr.starts |= _stamps(w)
-        tr.src("终末地", "预告", _EF_BULLETIN, f"{p} {n} 开 {w:%Y-%m-%d %H:%M} 首发")
-        return (w, f"{n}「{p}」")
-    rest = upcoming(debut, on)
-    if rest:
-        # The bulletin names the second half but gives it no time: say only that.
-        tr.src("终末地", "预告", _EF_BULLETIN, "本版下半：" + "、".join(f"{w}「{p}」" for w, p in rest) + "，开放时间公告未写")
-        return (None, "、".join(f"{w}「{p}」" if p else w for w, p in rest))
-
-    # Both halves of this version have finished. The official site posts the next
-    # version's banner notice about a day before the update; until then nobody has
-    # announced the operator, and the line must say exactly that.
-    try:
-        official = (ef_next_from_rows(off.cms_rows, now) if off.cms_posts is not None
-                    else hub.endfield_next_from_news(now))
-        if official:
-            if official[0] is None:
-                # The notice names the banner; its version's maintenance window is not out yet.
-                tr.src("终末地", "预告", _EF_NEWS, f"{official[1]} 版本开启后开，维护时间公告未写")
-                return official
-            tr.starts |= _stamps(official[0])
-            tr.src("终末地", "预告", _EF_NEWS, f"{official[1]} 开 {official[0]:%Y-%m-%d %H:%M}")
-            return official
-    except Exception:
-        log.warning("终末地官网寻访公告取不到", exc_info=True)
-    # No banner notice yet: the version briefing names the next version's operators
-    # from its preview broadcast on (see _EF_BRIEFING).
-    try:
-        if off.brief is None:
-            raise off.brief_err or ValueError("新版本导览没有读")
-        if nb := ef_briefing_next(now, on, *off.brief):
-            when, who, ver, day = nb
-            if when is not None:
-                tr.starts |= _stamps(when)
-                tr.src("终末地", "预告", _EF_BRIEFING, f"{who} 开 {when:%Y-%m-%d %H:%M}")
-                return (when, who)
-            note = f"「{ver}」版本更新后开" if ver else "版本更新后开"
-            if day is not None:
-                tr.starts |= {f"{day:%m-%d}"}
-                note += f"（版本 {day:%m-%d} 开启）"
-            if notes is not None:
-                notes["终末地"] = note
-            tr.src("终末地", "预告", _EF_BRIEFING, f"{who} {note}")
-            return (None, who)
-    except Exception:
-        log.warning("终末地新版本导览取不到", exc_info=True)
-    # Yituliu's table has no announced/predicted mark, so it is recorded only.
-    _yituliu_future("终末地", now, tr)
-    return None
 
 _EF_NEWS = "https://endfield.hypergryph.com/news"
 _EF_CMS = "https://web-news.hypergryph.com/api/bulletin"
@@ -493,19 +418,7 @@ _EF_WINDOW = re.compile(r"维护时间\s*" + _EF_CLOCK + r"\s*[-~～]\s*" + _EF_
 # 2026-01-22 11:00 (UTC+8) in the form matched below.
 _EF_LAUNCH = re.compile(r"公测将于\s*(\d{4})年(\d{1,2})月(\d{1,2})日\s*(\d{1,2}):(\d{2})")
 _EF_LAUNCH_NAME = "公测"
-
-
-def _ef_dt(parts) -> datetime:
-    y, mo, d, hh, mm = (int(x) for x in parts)
-    return datetime(y, mo, d, hh, mm)
-
-
-def _ef_wanted(title: str) -> bool:
-    """The posts whose bodies the banner times come from: banner notices, and the
-    posts that carry a maintenance window or the launch time.
-    """
-    return (any(k in title for k in ("特许寻访说明", "预下载", "版本更新说明"))
-            or ("版本" in title and "预告" in title))
+_EF_WANTED = re.compile(r"特许寻访说明|预下载|版本更新说明|版本.*预告|预告.*版本", re.S)
 
 
 def _ef_ts(ts, *, cid: str = "", title: str = "") -> "int | None":
@@ -518,9 +431,7 @@ def _ef_ts(ts, *, cid: str = "", title: str = "") -> "int | None":
         log.debug("终末地公告 %s「%s」发布时间非法（displayTime=%r）", cid, title, ts)
         log.info("终末地公告「%s」发布时间格式不对，已跳过", title, exc_info=True)
         return None
-    if val <= 0:
-        return None
-    return val
+    return val if val > 0 else None
 
 
 def ef_banner_posts(posts: "list[tuple[str, str, int | None, str]]") -> "list[dict]":
@@ -534,11 +445,10 @@ def ef_banner_posts(posts: "list[tuple[str, str, int | None, str]]") -> "list[di
     windows: "dict[str, tuple[datetime, datetime]]" = {}
     launch = None
     for _cid, title, _ts, text in posts:
-        v = re.search(r"「([^」]+)」", title)
-        if v and ("预告" in title or "版本更新说明" in title) and (w := _EF_WINDOW.search(text)):
-            windows.setdefault(v.group(1), (_ef_dt(w.groups()[:5]), _ef_dt(w.groups()[5:])))
+        if (v := re.search(r"「([^」]+)」", title)) and ("预告" in title or "版本更新说明" in title) and (w := _EF_WINDOW.search(text)):
+            windows.setdefault(v.group(1), (datetime(*map(int, w.groups()[:5])), datetime(*map(int, w.groups()[5:]))))
         if launch is None and (m := _EF_LAUNCH.search(text)):
-            launch = _ef_dt(m.groups())
+            launch = datetime(*map(int, m.groups()))
     out: list[dict] = []
     for cid, title, ts, text in sorted(posts, key=lambda p: -(_ef_ts(p[2], cid=p[0], title=p[1]) or 0)):
         if "特许寻访说明" not in title:
@@ -547,29 +457,22 @@ def ef_banner_posts(posts: "list[tuple[str, str, int | None, str]]") -> "list[di
         if not six or not span:
             log.warning("终末地寻访公告 %s「%s」读不出概率提升干员或开放时间", cid, title)
             continue
-        g = span.groups()
-        start, end, how = None, None, []
+        g, how = span.groups(), []
         if g[0]:
-            start = _ef_dt(g[:5])
-            how.append("开放时间写明")
+            start, how_s = datetime(*map(int, g[:5])), "开放时间写明"
         elif g[5]:
             win = windows.get(g[5])
-            start = win[1] if win else None
-            how.append(f"「{g[5]}」版本开启后 = 维护结束" if win else f"「{g[5]}」版本开启后，维护时间未公布")
+            start, how_s = (win[1], f"「{g[5]}」版本开启后 = 维护结束") if win else (None, f"「{g[5]}」版本开启后，维护时间未公布")
         else:
-            start = launch
-            how.append("公测开启后 = 公测开启时刻" if launch else "公测开启后，开启时刻未读到")
+            start, how_s = launch, ("公测开启后 = 公测开启时刻" if launch else "公测开启后，开启时刻未读到")
+        how.append(how_s)
         if g[7]:
-            end = _ef_dt(g[7:12])
+            end = datetime(*map(int, g[7:12]))
         else:
             later = sorted(w[0] for w in windows.values() if start and w[0] > start)
             end = later[0] if later else None
             how.append("版本更新维护前 = 下一次维护开始" if later else "版本更新维护前，下一次维护未公布")
-        if g[5]:
-            version = g[5]
-        else:
-            before = [(w[1], n) for n, w in windows.items() if start and w[1] <= start]
-            version = max(before)[1] if before else _EF_LAUNCH_NAME
+        version = g[5] or max(((w[1], n) for n, w in windows.items() if start and w[1] <= start), default=(None, _EF_LAUNCH_NAME))[1]
         pool = re.search(r"「([^」]+)」特许寻访说明", title)
         out.append({"who": six.group(1).strip() + (f"「{pool.group(1)}」" if pool else ""),
                     "start": start, "end": end, "version": version, "how": "；".join(how),
@@ -598,19 +501,15 @@ def ef_next_from_rows(rows: "list[dict]", now: datetime) -> "tuple[datetime | No
     """
     if not rows:
         return None
-    timed = [r for r in rows if r["start"] is not None and r["start"] > now]
-    if timed:
+    if timed := [r for r in rows if r["start"] is not None and r["start"] > now]:
         r = min(timed, key=lambda r: r["start"])
         return (r["start"], r["who"])
     latest_opened = max((r["start"] for r in rows if r["start"] is not None and r["start"] <= now), default=None)
     for r in rows:
-        if r["start"] is not None:
-            continue
-        if r["end"] and r["end"] <= now:
+        if r["start"] is not None or (r["end"] and r["end"] <= now):
             continue
         if r["end"] is None and latest_opened is not None and r.get("posted"):
-            posted_at = datetime.fromtimestamp(int(r["posted"]), tz=SERVER_TZ).replace(tzinfo=None)
-            if posted_at < latest_opened:
+            if datetime.fromtimestamp(int(r["posted"]), tz=SERVER_TZ).replace(tzinfo=None) < latest_opened:
                 continue
         return (None, r["who"])
     return None
@@ -632,10 +531,13 @@ def ef_official_pools(pools_n: list, ends_n: dict, cms_rows: "list[dict]",
     lists the version's new operators); the bulletin says it for its own rows.
     """
     rows: "dict[tuple[str, str], dict]" = {}
-
-    def put(op: str, pool: str, src: str, start, end, debut: bool) -> None:
-        r = rows.setdefault((op, pool), {"op": op, "pool": pool, "debut": False,
-                                         "starts": {}, "ends": {}, "by": []})
+    entries = (
+        *((op, pool, _EF_OFFICIAL[0], w, ends_n.get((op, pool)), d) for op, pool, w, d in pools_n),
+        *((*hub.split_who(r["who"]), _EF_OFFICIAL[1], r["start"], r["end"], True) for r in cms_rows),
+        *((*hub.split_who(r["who"]), _EF_OFFICIAL[2], r["open"], r["close"], True) for r in brief_rows),
+    )
+    for op, pool, src, start, end, debut in entries:
+        r = rows.setdefault((op, pool), {"op": op, "pool": pool, "debut": False, "starts": {}, "ends": {}, "by": []})
         r["debut"] = r["debut"] or debut
         if src not in r["by"]:
             r["by"].append(src)
@@ -643,12 +545,6 @@ def ef_official_pools(pools_n: list, ends_n: dict, cms_rows: "list[dict]",
             r["starts"][src] = start
         if end is not None:
             r["ends"][src] = end
-    for op, pool, w, d in pools_n:
-        put(op, pool, _EF_OFFICIAL[0], w, ends_n.get((op, pool)), d)
-    for r in cms_rows:
-        put(*hub.split_who(r["who"]), _EF_OFFICIAL[1], r["start"], r["end"], True)
-    for r in brief_rows:
-        put(*hub.split_who(r["who"]), _EF_OFFICIAL[2], r["open"], r["close"], True)
     for r in rows.values():
         r["start"] = next((r["starts"][s] for s in _EF_OFFICIAL if s in r["starts"]), None)
         r["end"] = next((r["ends"][s] for s in _EF_OFFICIAL if s in r["ends"]), None)
@@ -668,13 +564,11 @@ The posts come from the same CMS API endfield_history pages through (its first
         return ef_next_banner(ef_cms_posts(get, max_pages=1), now)
     except Exception:  # any API failure falls back to the page
         log.info("终末地官网接口取不到，改读新闻页", exc_info=True)
-    page = get(_EF_NEWS)
     posts, seen = [], set()
-    for cid, title, ts in _AK_NEWS_ITEM.findall(page):
-        if cid in seen or not _ef_wanted(title):
-            continue
-        seen.add(cid)
-        posts.append((cid, title, int(ts), _ak_article_text(get(f"{_EF_NEWS}/{cid}"))))
+    for cid, title, ts in _AK_NEWS_ITEM.findall(get(_EF_NEWS)):
+        if cid not in seen and _EF_WANTED.search(title):
+            seen.add(cid)
+            posts.append((cid, title, int(ts), _ak_article_text(get(f"{_EF_NEWS}/{cid}"))))
     return ef_next_banner(posts, now)
 
 
@@ -682,31 +576,17 @@ _EF_BRIEFING = "https://endfield.hypergryph.com/version_briefing/latest"
 _EF_BRIEFING_JS = re.compile(r'src="(https://[^"]+/_version_briefing/[^"]+\.js)"')
 _JS_PARSE = re.compile(r"JSON\.parse\('((?:[^'\\]|\\.)*)'\)")
 _JS_ESC = re.compile(r"\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|.)", re.S)
-
-
-def _js_unescape(lit: str) -> str:
-    """The body of a single-quoted JS string literal, unescaped."""
-    def one(m: "re.Match[str]") -> str:
-        e = m.group(1)
-        if len(e) > 1:  # \xNN or \uNNNN
-            return chr(int(e[1:], 16))
-        return {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}.get(e, e)
-    return _JS_ESC.sub(one, lit)
+_JS_ESC_MAP = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}
 
 
 def _ef_brief_time(s: str) -> "datetime | None":
-    if not s.strip():
+    s = s.strip()
+    if not s:
         return None
-    for fmt in (
-        "%Y/%m/%d %H:%M:%S",
-        "%Y/%m/%d %H:%M",
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%dT%H:%M",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%d %H:%M",
-    ):
+    for fmt in ("%Y/%m/%d %H:%M:%S", "%Y/%m/%d %H:%M", "%Y-%m-%dT%H:%M:%S",
+                "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
         try:
-            return datetime.strptime(s.strip(), fmt)
+            return datetime.strptime(s, fmt)
         except ValueError:
             pass
     raise ValueError(f"新版本导览的时间写法认不出：{s!r}")
@@ -728,11 +608,12 @@ def ef_briefing_banners(bundle: str) -> "tuple[str, list[dict]]":
         lit = m.group(1)
         if "page.title" not in lit and "characters" not in lit:
             continue
-        d = json.loads(_js_unescape(lit))
-        title = ((d.get("page.title") or {}).get("zh-cn") or "") if isinstance(d, dict) else ""
-        if v := re.search(r"「([^」]+)」新版本导览", title):
+        d = json.loads(_JS_ESC.sub(lambda e: chr(int(e.group(1)[1:], 16)) if len(e.group(1)) > 1 else _JS_ESC_MAP.get(e.group(1), e.group(1)), lit))
+        if not isinstance(d, dict):
+            continue
+        if v := re.search(r"「([^」]+)」新版本导览", ((d.get("page.title") or {}).get("zh-cn") or "")):
             version = v.group(1)
-        if isinstance(d, dict) and isinstance(d.get("characters"), list):
+        if isinstance(d.get("characters"), list):
             chars = d["characters"]
     if chars is None:
         raise ValueError("新版本导览里没有 characters 列表")
@@ -746,12 +627,9 @@ def ef_briefing_banners(bundle: str) -> "tuple[str, list[dict]]":
         if not name:
             log.warning("新版本导览卡池「%s」的干员没有名字：%s", pool, c.get("id"))
             continue
-        after = bool(t.get("startsAfterUpdate"))
-        out.append({"who": name + (f"「{pool}」" if pool else ""),
-                    "open": None if after else _ef_brief_time(t["openTime"]),
-                    "listed": _ef_brief_time(t["openTime"]),
-                    "close": _ef_brief_time(t.get("closeTime") or ""),
-                    "after_update": after})
+        after, listed = bool(t.get("startsAfterUpdate")), _ef_brief_time(t["openTime"])
+        out.append({"who": f"{name}「{pool}」", "open": None if after else listed,
+                    "listed": listed, "close": _ef_brief_time(t.get("closeTime") or ""), "after_update": after})
     return version, out
 
 
@@ -767,9 +645,7 @@ def endfield_next_from_briefing(now: datetime, on: "set[str]", get=None
 def ef_briefing_fetch(get=None) -> "tuple[str, list[dict]]":
     """(version, banners) off the live briefing page (ef_briefing_banners)."""
     get = get or (lambda u: hub._text(u, _UA_BROWSER))
-    page = get(_EF_BRIEFING)
-    js = _EF_BRIEFING_JS.search(page)
-    if not js:
+    if not (js := _EF_BRIEFING_JS.search(get(_EF_BRIEFING))):
         raise ValueError("新版本导览页里找不到内容脚本")
     return ef_briefing_banners(get(js.group(1)))
 
@@ -777,8 +653,7 @@ def ef_briefing_fetch(get=None) -> "tuple[str, list[dict]]":
 def ef_briefing_next(now: datetime, on: "set[str]", version: str, rows: "list[dict]"
                      ) -> "tuple[datetime | None, str, str, datetime | None] | None":
     """endfield_next_from_briefing on a briefing already read."""
-    ahead = [r for r in rows if r["listed"] and r["listed"] > now
-             and re.sub(r"「.*", "", r["who"]) not in on]
+    ahead = [r for r in rows if r["listed"] and r["listed"] > now and re.sub(r"「.*", "", r["who"]) not in on]
     if not ahead:
         return None
     r = min(ahead, key=lambda r: r["listed"])
@@ -788,10 +663,8 @@ def ef_briefing_next(now: datetime, on: "set[str]", version: str, rows: "list[di
 def _ef_cms_data(raw: object, what: str) -> dict:
     """Validate one Hypergryph CMS JSON reply (must be code == 0) and return its data dict."""
     if not isinstance(raw, dict) or raw.get("code") != 0:
-        code = raw.get("code") if isinstance(raw, dict) else type(raw).__name__
-        raise ValueError(f"终末地官网{what}返回 code={code!r}")
-    data = raw.get("data")
-    return data if isinstance(data, dict) else {}
+        raise ValueError(f"终末地官网{what}返回 code={raw.get('code') if isinstance(raw, dict) else type(raw).__name__!r}")
+    return raw["data"] if isinstance(raw.get("data"), dict) else {}
 
 
 def ef_cms_posts(get=None, max_pages: int = 20) -> "list[tuple[str, str, int, str]]":
@@ -808,25 +681,16 @@ def ef_cms_posts(get=None, max_pages: int = 20) -> "list[tuple[str, str, int, st
         items += got
         if not got or len(items) >= int(data.get("total") or 0):
             break
-
-    def body(cid: str) -> str:
-        d = _ef_cms_data(json.loads(get(_EF_CMS_POST.format(cid=cid))), f"帖子 {cid}")
-        return _ef_cms_text(str(d.get("data") or ""))
-
-    posts: list[tuple[str, str, int, str]] = []
-    seen: set[str] = set()
-    covered: set[str] = set()
-    first = [i for i in items if "版本更新说明" not in str(i.get("title") or "")]
-    notes = [i for i in items if "版本更新说明" in str(i.get("title") or "")]
-    for it in first + notes:
+    posts, seen, covered = [], set(), set()
+    for it in sorted(items, key=lambda i: "版本更新说明" in str(i.get("title") or "")):
         cid, title = str(it.get("cid") or ""), str(it.get("title") or "")
-        if not cid or cid in seen or not _ef_wanted(title):
+        if not cid or cid in seen or not _EF_WANTED.search(title):
             continue
         v = re.search(r"「([^」]+)」", title)
         if "版本更新说明" in title and v and v.group(1) in covered:
             continue
         seen.add(cid)
-        text = body(cid)
+        text = _ef_cms_text(str(_ef_cms_data(json.loads(get(_EF_CMS_POST.format(cid=cid))), f"帖子 {cid}").get("data") or ""))
         if v and ("预告" in title or "版本更新说明" in title) and _EF_WINDOW.search(text):
             covered.add(v.group(1))
         posts.append((cid, title, _ef_ts(it.get("displayTime"), cid=cid, title=title), text))
@@ -837,16 +701,12 @@ def endfield_history(get=None) -> "list[tuple[str, str, datetime | None, datetim
     """Every new-operator banner the official site still has a notice for:
     [(period, operator「banner」, start, end, source)], oldest first.
     """
-    rows = ef_banner_posts(ef_cms_posts(get))
-    far = datetime.max
-    rows.sort(key=lambda r: (r["start"] or r["end"] or far, r["cid"]))
-    return [(r["version"], r["who"], r["start"], r["end"],
-             f"{_EF_NEWS}/{r['cid']}（{r['how']}）") for r in rows]
+    rows = sorted(ef_banner_posts(ef_cms_posts(get)), key=lambda r: (r["start"] or r["end"] or datetime.max, r["cid"]))
+    return [(r["version"], r["who"], r["start"], r["end"], f"{_EF_NEWS}/{r['cid']}（{r['how']}）") for r in rows]
 
 
 def update_endfield_history(state_dir, get=None) -> "tuple[list, list[str]]":
     """Record the Endfield banners the official site still has a notice for (a period is
     recorded once both its start and its end are published)."""
     rows = endfield_history(get)
-    periods = [{"ver": v, "part": who, "start": a, "end": b} for v, who, a, b, _src in rows if a and b]
-    return rows, record_history(state_dir, "终末地", periods)
+    return rows, record_history(state_dir, "终末地", [{"ver": v, "part": who, "start": a, "end": b} for v, who, a, b, _src in rows if a and b])

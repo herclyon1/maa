@@ -116,17 +116,6 @@ def _read(resp) -> dict:
     return json.loads(raw.decode("utf-8"))
 
 
-def _http_error(e: urllib.error.HTTPError) -> Exception:
-    try:
-        body = _read(e)
-    except Exception:  # noqa: BLE001 - no readable body: the bare HTTP error is all there is
-        return e
-    if not isinstance(body, dict):
-        return e
-    return SklandError(f"森空岛拒绝了请求（HTTP {e.code}）：code={body.get('code')} "
-                       f"{body.get('message') or body.get('msg') or ''}".rstrip())
-
-
 def _open(req: urllib.request.Request) -> dict:
     """Send one request (retrying transient failures and rotating away from broken
     CDN edge IPs). A 4xx/5xx keeps Skland's own {"code", "message"} body: it is
@@ -135,11 +124,8 @@ def _open(req: urllib.request.Request) -> dict:
     「HTTP Error 403」 (audit s6 #5)."""
     from ark_relay.features.needtable import open_domestic_url  # noqa: PLC0415
 
-    url = req.full_url
-    safe_url = url.split("?", 1)[0]
-    tried_ips: set[str] = set()
-    pin_ip = ""
-    attempt = 0
+    url, safe_url = req.full_url, req.full_url.split("?", 1)[0]
+    tried_ips, pin_ip, attempt = set(), "", 0
     while True:
         peer_box = [""]
         try:
@@ -150,41 +136,36 @@ def _open(req: urllib.request.Request) -> dict:
                 if not peer_box[0]:
                     peer_box[0] = netretry.response_peer_ip(r)
                 return _read(r)
-        except urllib.error.HTTPError as e:
+        except Exception as exc:
+            is_http = isinstance(exc, urllib.error.HTTPError)
             if not peer_box[0]:
-                peer_box[0] = netretry.response_peer_ip(e) or pin_ip
-            if e.code in (401, 403):
+                peer_box[0] = (netretry.response_peer_ip(exc) if is_http else "") or pin_ip
+            if is_http and exc.code in (401, 403):
                 _invalidate_sync()
-            trans = netretry.transient(e)
-            alt = (netretry.next_cdn_ip(url, tried_ips, peer_box[0], pin_ip,
-                                        opener=urllib.request.urlopen)
+            trans = netretry.transient(exc)
+            alt = (netretry.next_cdn_ip(url, tried_ips, peer_box[0], pin_ip, opener=urllib.request.urlopen)
                    if (trans and _ATTEMPTS > 1) else "")
             cap = 1 if _ATTEMPTS <= 1 else (max(_ATTEMPTS, 3) if alt else _ATTEMPTS)
             if not trans or attempt + 1 >= cap:
-                err = _http_error(e)
-                if err is e:
-                    raise e from None
-                raise err from e
-            if getattr(e, "fp", None) is not None:
-                e.close()
+                if is_http:
+                    try:
+                        body = _read(exc)
+                    except Exception:  # noqa: BLE001 - no readable body: the bare HTTP error is all there is
+                        body = None
+                    if isinstance(body, dict):
+                        raise SklandError(f"森空岛拒绝了请求（HTTP {exc.code}）：code={body.get('code')} "
+                                          f"{body.get('message') or body.get('msg') or ''}".rstrip()) from exc
+                    raise exc from None
+                raise
+            if is_http and getattr(exc, "fp", None) is not None:
+                exc.close()
             pin_ip = alt
             note = f"（换地址 {alt}）" if alt else ""
-            log.info("森空岛 %s 回了 %d，%.0f 秒后再试一次%s", safe_url, e.code, _RETRY_PAUSE, note)
-        except Exception as exc:
-            if not peer_box[0] and pin_ip:
-                peer_box[0] = pin_ip
-            if not netretry.transient(exc):
-                raise
-            alt = (netretry.next_cdn_ip(url, tried_ips, peer_box[0], pin_ip,
-                                        opener=urllib.request.urlopen)
-                   if _ATTEMPTS > 1 else "")
-            cap = 1 if _ATTEMPTS <= 1 else (max(_ATTEMPTS, 3) if alt else _ATTEMPTS)
-            if attempt + 1 >= cap:
-                raise
-            pin_ip = alt
-            note = f"（换地址 {alt}）" if alt else ""
-            log.info("森空岛 %s 没读完（%s: %s），%.0f 秒后再试一次%s",
-                     safe_url, type(exc).__name__, exc, _RETRY_PAUSE, note)
+            if is_http:
+                log.info("森空岛 %s 回了 %d，%.0f 秒后再试一次%s", safe_url, exc.code, _RETRY_PAUSE, note)
+            else:
+                log.info("森空岛 %s 没读完（%s: %s），%.0f 秒后再试一次%s",
+                         safe_url, type(exc).__name__, exc, _RETRY_PAUSE, note)
         _sleep(_RETRY_PAUSE)
         attempt += 1
 

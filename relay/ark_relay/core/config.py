@@ -174,17 +174,11 @@ def reset_read_json_errs() -> None:
 
 def _cn_io_err(exc: BaseException) -> str:
     """将常见读盘或解析异常转为纯白话中文短语，原始异常详情记入 debug 日志。"""
-    if isinstance(exc, json.JSONDecodeError):
-        return "内容格式坏了"
-    if isinstance(exc, UnicodeDecodeError):
-        return "编码不对读不出"
-    if isinstance(exc, ValueError):
-        return "格式不对"
-    if isinstance(exc, PermissionError):
-        return "被占用或没权限"
-    if isinstance(exc, IsADirectoryError):
-        return "目标位置被文件夹占着"
-    return "读写不通"
+    return next((msg for kind, msg in (
+        (json.JSONDecodeError, "内容格式坏了"), (UnicodeDecodeError, "编码不对读不出"),
+        (ValueError, "格式不对"), (PermissionError, "被占用或没权限"),
+        (IsADirectoryError, "目标位置被文件夹占着"),
+    ) if isinstance(exc, kind)), "读写不通")
 
 
 def read_json_loud(
@@ -197,14 +191,11 @@ def read_json_loud(
     """读取 JSON 文件；文件不存在返回 (None, False)，文件存在但损坏或格式不对时
     去重打 WARNING 并返回 (None, True)。读取恢复后自动清除去重键。
     """
-    dst = logger or _CONFIG_LOG
-    p_str = str(path)
+    dst, p_str = logger or _CONFIG_LOG, str(path)
     try:
-        raw_text = path.read_text(encoding="utf-8")
-        data = json.loads(raw_text)
+        data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        for k in [k for k in _READ_JSON_ERRS if k[0] == p_str]:
-            _READ_JSON_ERRS.discard(k)
+        _READ_JSON_ERRS.difference_update(k for k in tuple(_READ_JSON_ERRS) if k[0] == p_str)
         return None, False
     except (OSError, ValueError) as exc:
         key = (p_str, type(exc).__name__)
@@ -220,8 +211,7 @@ def read_json_loud(
             _READ_JSON_ERRS.add(key)
             dst.warning("%s内容结构不对，已按安全降级跳过并交由这边核查", what)
         return None, True
-    for k in [k for k in _READ_JSON_ERRS if k[0] == p_str]:
-        _READ_JSON_ERRS.discard(k)
+    _READ_JSON_ERRS.difference_update(k for k in tuple(_READ_JSON_ERRS) if k[0] == p_str)
     return data, False
 
 

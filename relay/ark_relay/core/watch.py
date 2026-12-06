@@ -82,6 +82,12 @@ class _WatchHandle:
             old, self.observer = self.observer, new_obs
         _close_observer(old, timeout=timeout)
 
+    def _cleanup(self, timeout: float = 2.0) -> None:
+        self.swap_observer(None, timeout=timeout)
+        with self._lock:
+            p_obs, self.parent_observer = self.parent_observer, None
+        _close_observer(p_obs, timeout=timeout)
+
     def stop(self, timeout: float = 2.0) -> None:
         self.stop_event.set()
         if self.recheck is not None:
@@ -91,26 +97,13 @@ class _WatchHandle:
                 self._on_stop()
             except Exception:  # noqa: BLE001
                 pass
-        self.swap_observer(None, timeout=timeout)
-        with self._lock:
-            p_obs, self.parent_observer = self.parent_observer, None
-        _close_observer(p_obs, timeout=timeout)
+        self._cleanup(timeout)
         mon = self.monitor
         if mon is not None and mon.is_alive() and threading.current_thread() is not mon:
             mon.join(timeout=timeout)
         with _ACTIVE_LOCK:
             if self in _ACTIVE_WATCHERS:
                 _ACTIVE_WATCHERS.remove(self)
-
-
-def _launch(handle: _WatchHandle, run, name: str) -> None:
-    """Start `run` as the daemon thread that keeps `handle`'s watcher alive, registered in
-    _ACTIVE_WATCHERS (stop / stop_all / atexit find it there)."""
-    t = threading.Thread(target=run, name=name, daemon=True)
-    handle.monitor = t
-    with _ACTIVE_LOCK:
-        _ACTIVE_WATCHERS.append(handle)
-    t.start()
 
 
 def active_count() -> int:
@@ -181,13 +174,10 @@ def _watchdog(path: str, wake: threading.Event, *, stop_event: "threading.Event 
     class _ParentHandler(FileSystemEventHandler):
         """监听父目录（非递归）：仅在目标目录自身被删除、移走或新建时唤醒重建，零定时轮询。"""
 
-        def _hit(self, event) -> bool:
+        def on_deleted(self, event) -> None:
             src = _norm(getattr(event, "src_path", ""))
             dst = _norm(getattr(event, "dest_path", "")) if getattr(event, "dest_path", None) else ""
-            return src == norm_target or dst == norm_target
-
-        def on_deleted(self, event) -> None:
-            if self._hit(event):
+            if src == norm_target or dst == norm_target:
                 recheck.set()
 
         on_moved = on_created = on_deleted
@@ -205,23 +195,19 @@ def _watchdog(path: str, wake: threading.Event, *, stop_event: "threading.Event 
             raise
         return obs
 
-    def _open_parent_observer():
-        if not parent_dir or parent_dir == abs_target or not os.path.isdir(parent_dir):
-            return None
+    obs = _open_observer()
+    parent_obs = None
+    if parent_dir and parent_dir != abs_target and os.path.isdir(parent_dir):
         p_obs = Observer()
         p_obs.daemon = True
         try:
             p_obs.schedule(_ParentHandler(), parent_dir, recursive=False)
             p_obs.start()
-            return p_obs
+            parent_obs = p_obs
         except Exception:
             log.debug("父目录监听启动失败：%s", parent_dir)
             log.info("上级目录变动通知没挂上，仅保留当前目录通知", exc_info=True)
             _close_observer(p_obs, timeout=1.0)
-            return None
-
-    obs = _open_observer()
-    parent_obs = _open_parent_observer()
     ident = _dir_identity(abs_target)
     handle = _WatchHandle(path, wake, ev_stop, obs, parent_observer=parent_obs, recheck=recheck)
 
@@ -306,15 +292,16 @@ def _watchdog(path: str, wake: threading.Event, *, stop_event: "threading.Event 
                 if not _rebuild(retry=True):
                     delay = min(delay * 2, 60.0)
         finally:
-            handle.swap_observer(None, timeout=2.0)
-            with handle._lock:
-                p_obs, handle.parent_observer = handle.parent_observer, None
-            _close_observer(p_obs, timeout=2.0)
+            handle._cleanup(2.0)
             with _ACTIVE_LOCK:
                 if handle in _ACTIVE_WATCHERS:
                     _ACTIVE_WATCHERS.remove(handle)
 
-    _launch(handle, _monitor, "dir-watch-wd")
+    t = threading.Thread(target=_monitor, name="dir-watch-wd", daemon=True)
+    handle.monitor = t
+    with _ACTIVE_LOCK:
+        _ACTIVE_WATCHERS.append(handle)
+    t.start()
     return True
 
 

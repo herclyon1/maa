@@ -92,33 +92,9 @@ MARKER = "mxu-MaaEnd.json"
 SANITY_TASKS = ("ProtocolSpace", "AutoEssence")
 
 
-def _maaend_dir(automas_dir) -> "Path | None":
-    """MaaEnd's install, where AUTO-MAS says it is (as config.py finds it)."""
-    from ark_relay.core import plan  # noqa: PLC0415 - plan imports this module
-    return plan.script_dir(automas_dir, "MaaEnd")
-
-
-def _reward_cases(maaend_dir, line: str) -> "tuple[str, ...] | None":
-    """The cases MaaEnd defines for f"{line}RewardsSetOption"; () when the line has
-    no reward set, None when MaaEnd's definitions cannot be read."""
-    from ark_relay.core import mastercfg  # noqa: PLC0415 - imported where used, as plan.py does
-    opts = mastercfg._maaend_defs(maaend_dir)[0] if maaend_dir else {}
-    if not opts:
-        return None
-    opt = opts.get(f"{line}RewardsSetOption") or {}
-    return tuple(str(c.get("name")) for c in opt.get("cases") or [] if c.get("name"))
-
-
-def _master(automas_dir) -> "Path | None":
-    d = master_config_dir(automas_dir, MARKER)
-    return (d / MARKER) if d else None
-
-
 def _automas_instance(data: dict) -> dict | None:
-    for ins in data.get("instances") or []:
-        if ins.get("id") == "automas" or ins.get("name") == "AUTO-MAS":
-            return ins
-    return None
+    return next((ins for ins in data.get("instances") or []
+                 if ins.get("id") == "automas" or ins.get("name") == "AUTO-MAS"), None)
 
 
 def _case(ov: dict, key: str) -> str:
@@ -201,14 +177,11 @@ def read(automas_dir: "Path | None", when: "datetime | None" = None,
     maaend_dir: MaaEnd's install, for a schedule's default_case; by default where
     AUTO-MAS says it is.
     """
-    f = _master(automas_dir)
-    if f is None:
+    d = master_config_dir(automas_dir, MARKER)
+    if d is None:
         return {}
-    data, _corrupt = read_json_loud(f, what="终末地理智计划配置", logger=log, expect_type=dict)
-    if not isinstance(data, dict):
-        return {}
-    ins = _automas_instance(data)
-    if not ins:
+    data, _corrupt = read_json_loud(d / MARKER, what="终末地理智计划配置", logger=log, expect_type=dict)
+    if not isinstance(data, dict) or not (ins := _automas_instance(data)):
         return {}
     on = [t for t in ins.get("tasks") or []
           if t.get("taskName") in SANITY_TASKS and t.get("enabled")]
@@ -221,7 +194,8 @@ def read(automas_dir: "Path | None", when: "datetime | None" = None,
         for t in on:
             days = _ticked_days(t, maaend_dir)
             if days is None and not resolved and maaend_dir is None:
-                maaend_dir, resolved = _maaend_dir(automas_dir), True
+                from ark_relay.core import plan  # noqa: PLC0415 - plan imports this module
+                maaend_dir, resolved = plan.script_dir(automas_dir, "MaaEnd"), True
                 days = _ticked_days(t, maaend_dir)
             (kept if days is None or when.weekday() in days else off).append((t, days))
         on = [t for t, _ in kept]
@@ -243,17 +217,15 @@ def read(automas_dir: "Path | None", when: "datetime | None" = None,
     return out
 
 
-def _validate_plan(tab: str, line: str, rewards_set: str,
-                   maaend_dir=None) -> str | None:
+# AutoEssenceMenu's cases in MaaEnd's own words (locales/interface/zh_cn.json,
+# option.AutoEssenceMenu.cases.*.label, v2.33.0-beta.2).
+ESSENCE_MENU_LABELS = {"Random": "随机模式", "Location": "地区模式", "Target": "目标选择"}
+
+
+def _validate_plan(tab: str, line: str, rewards_set: str, maaend_dir=None) -> str | None:
     """Check the three arguments first; return an error text, or None if all legal.
 
-    This is a separate step because it does not touch the master copy at all -- it is
-    purely "are these three values legal in themselves", and it must run to completion
-    before anything reads or writes the master copy: these three values decide where
-    tomorrow's sanity goes, and letting an illegal value reach the write is already
-    too late.
-    A reward set is legal only as a case MaaEnd defines for f"{line}RewardsSetOption"
-    (read from MaaEnd's install, as plan._maaend_extra_bits reads its defaults); when
+    A reward set is legal only as a case MaaEnd defines for f"{line}RewardsSetOption"; when
     those definitions cannot be read it is refused, not guessed.
     """
     if tab not in TAB_LABELS:
@@ -265,117 +237,17 @@ def _validate_plan(tab: str, line: str, rewards_set: str,
     if rewards_set:
         if tab == "Essence" or not line:
             return f"奖励组 {rewards_set!r} 要和协议空间的线路一起给"
-        cases = _reward_cases(maaend_dir, line)
-        if cases is None:
+        from ark_relay.core import mastercfg  # noqa: PLC0415
+        opts = mastercfg._maaend_defs(maaend_dir)[0] if maaend_dir else {}
+        if not opts:
             return f"读不到 MaaEnd 的选项定义，确认不了奖励组 {rewards_set!r} 合不合法，没写"
+        cases = tuple(str(c.get("name")) for c in (opts.get(f"{line}RewardsSetOption") or {}).get("cases") or [] if c.get("name"))
         if not cases:
             return f"{LINE_LABELS.get(line, line)} 没有奖励组可选，不接受 {rewards_set!r}"
         if rewards_set not in cases:
             return (f"{LINE_LABELS.get(line, line)} 的奖励组不接受 {rewards_set!r}"
                     f"（可选 {'、'.join(f'{c}（{REWARD.get((line, c), c)}）' for c in cases)}）")
     return None
-
-
-def _toggle_sanity_tasks(have: dict, want_task: str, changes: list[str],
-                         controller_name=None) -> None:
-    """Enable want_task, disable the other sanity task; record edits in changes.
-
-    This is a separate step because "whichever one is enabled is the current plan" is
-    this module's fundamental criterion. It touches only the switch (`enabled` and
-    MXU's per-controller copy of it, written by mastercfg.set_maaend_enabled with the
-    instance's `controllerName`) and shares no intermediate state with the code
-    below that writes the dropdowns. Only a flip of `enabled` counts as a change: a
-    stale per-controller copy alone does not make a write.
-    A task that does not exist in the master copy is skipped here -- **only toggle
-    tasks that already exist, never create them**.
-    """
-    from ark_relay.core import mastercfg  # noqa: PLC0415 - imported where used, as plan.py does
-    for name in SANITY_TASKS:
-        t = have.get(name)
-        if t is None:
-            continue
-        want_on = name == want_task
-        enabled_changed = bool(t.get("enabled")) != want_on
-        ctl = t.get("enabledByController")
-        # Sync an enabled task whose per-controller cache contradicts it (False -> MXU would untick on open),
-        # while keeping a no-op set_plan silent when only a disabled task carries a stale cache.
-        ctrl_mismatch = bool(want_on and controller_name and isinstance(ctl, dict)
-                             and str(controller_name) in ctl and not bool(ctl[str(controller_name)]))
-        mastercfg.set_maaend_enabled(t, want_on, controller_name)
-        if enabled_changed:
-            changes.append(f"{name}: {'开' if want_on else '关'}")
-        elif ctrl_mismatch:
-            changes.append(f"{name}: 同步控制器开关")
-
-
-# AutoEssenceMenu's cases in MaaEnd's own words (locales/interface/zh_cn.json,
-# option.AutoEssenceMenu.cases.*.label, v2.33.0-beta.2).
-ESSENCE_MENU_LABELS = {"Random": "随机模式", "Location": "地区模式", "Target": "目标选择"}
-
-
-def _write_options(ov: dict, want_task: str, tab: str, line: str,
-                   rewards_set: str, location: str,
-                   changes: list[str]) -> str | None:
-    """Write the locations/dropdowns into the chosen task's optionValues.
-
-    Edits are recorded in changes.
-
-    This is a separate step because essence farming and protocol space part ways
-    completely here: one writes location checkboxes, the other writes three linked
-    dropdowns, and every one of the latter must first confirm the key already exists
-    in the master copy.
-    Returns an error text, or None when there is no error.
-    """
-    if tab == "Essence":
-        if location:
-            if (menu := _case(ov, "AutoEssenceMenu")) and menu != "Random":
-                return (f"母本的基质刷取现在是「{ESSENCE_MENU_LABELS.get(menu, menu)}」，刷取地点只在「随机模式」下生效，"
-                        "中继不会替你切回随机模式（那样会停掉现在的刷法）；要按地点刷，先把「刷取设置」改成随机模式")
-            cur = (ov.get("AutoEssenceChooseLocation") or {}).get("caseNames") or []
-            if cur != [location]:
-                changes.append(f"地点: {cur} → [{location}]")
-                ov["AutoEssenceChooseLocation"] = {"type": "checkbox",
-                                                   "caseNames": [location]}
-    else:
-        for key, want in (("ProtocolSpaceTab", tab), (tab, line),
-                          (f"{line}RewardsSetOption" if line else "", rewards_set)):
-            if not key or not want:
-                continue
-            if key not in ov:
-                # A key invented out of thin air is not recognised by MaaEnd, so
-                # writing it would achieve nothing.
-                return f"母本的 {want_task} 里没有 {key!r} 这一项，中继不会自己新建，拒绝"
-            if _case(ov, key) != want:
-                changes.append(f"{key}: {_case(ov, key)} → {want}")
-                ov[key] = {"type": "select", "caseName": want}
-    return None
-
-
-def _commit_master(f: Path, original: str, data: dict) -> "tuple[Path | None, str]":
-    """Back up `f` (config.backup_file) and atomically write `data`.
-    Returns `(backup, "")` or `(None, error)`."""
-    try:
-        backup = backup_file(f, "sanity")
-    except OSError as exc:
-        return None, f"备份母本失败，原文件未改动: {exc}"
-    try:
-        atomic_write_text(f, json.dumps(data, ensure_ascii=False, indent=2))
-    except OSError as exc:
-        # atomic_write_text replaces the file only at its last step, so a failure
-        # (e.g. PermissionError on a locked file) normally leaves it as it was;
-        # the backup is written back only when it does not.
-        try:
-            intact = f.read_text(encoding="utf-8") == original
-        except OSError:
-            intact = False
-        if intact:
-            return None, f"写入失败，原文件未改动: {exc}"
-        try:
-            atomic_write_bytes(f, backup.read_bytes())
-        except OSError as rb_exc:
-            return None, f"写入失败，未能回滚（备份在 {backup}）: {exc}；回滚失败: {rb_exc}"
-        return None, f"写入失败，已回滚: {exc}"
-    return backup, ""
 
 
 def set_plan(automas_dir: "Path | None", tab: str, line: str = "",
@@ -394,18 +266,17 @@ def set_plan(automas_dir: "Path | None", tab: str, line: str = "",
     maaend_dir: MaaEnd's install, for its reward-set cases; by default where
     AUTO-MAS says it is.
     """
+    from ark_relay.core import engine as engine_mod, mastercfg, plan  # noqa: PLC0415
     if rewards_set and maaend_dir is None:
-        maaend_dir = _maaend_dir(automas_dir)
+        maaend_dir = plan.script_dir(automas_dir, "MaaEnd")
     if err := _validate_plan(tab, line, rewards_set, maaend_dir):
         return False, err
-
-    from ark_relay.core import engine as engine_mod  # noqa: PLC0415
     if engine_mod.script_config_open(automas_dir):
         return False, "AUTO-MAS 正在「设置脚本」，现在改理智方案会在关窗时被覆盖，请先关掉设置脚本再改"
-
-    f = _master(automas_dir)
-    if f is None:
+    d = master_config_dir(automas_dir, MARKER)
+    if d is None:
         return False, f"找不到 MaaEnd 母本 {MARKER}"
+    f = d / MARKER
     before_label = read(automas_dir).get("label", "")
     try:
         original = f.read_text(encoding="utf-8")
@@ -415,27 +286,71 @@ def set_plan(automas_dir: "Path | None", tab: str, line: str = "",
     ins = _automas_instance(data)
     if not ins:
         return False, "母本里找不到 AUTO-MAS 登记的那个终末地配置"
-
     want_task = "AutoEssence" if tab == "Essence" else "ProtocolSpace"
     have = {t.get("taskName"): t for t in ins.get("tasks") or []}
     if want_task not in have:
-        return False, (f"母本里没有 {want_task} 任务，拒绝新建——"
-                       f"先在 MaaEnd 界面加上并同步进母本")
+        return False, f"母本里没有 {want_task} 任务，拒绝新建——先在 MaaEnd 界面加上并同步进母本"
 
     changes: list[str] = []
-    _toggle_sanity_tasks(have, want_task, changes, ins.get("controllerName"))
+    controller_name = ins.get("controllerName")
+    for name in SANITY_TASKS:
+        if (t := have.get(name)) is None:
+            continue
+        want_on = name == want_task
+        enabled_changed = bool(t.get("enabled")) != want_on
+        ctl = t.get("enabledByController")
+        # Sync an enabled task whose per-controller cache contradicts it (False -> MXU would untick on open),
+        # while keeping a no-op set_plan silent when only a disabled task carries a stale cache.
+        ctrl_mismatch = bool(want_on and controller_name and isinstance(ctl, dict)
+                             and str(controller_name) in ctl and not bool(ctl[str(controller_name)]))
+        mastercfg.set_maaend_enabled(t, want_on, controller_name)
+        if enabled_changed:
+            changes.append(f"{name}: {'开' if want_on else '关'}")
+        elif ctrl_mismatch:
+            changes.append(f"{name}: 同步控制器开关")
 
     ov = have[want_task].setdefault("optionValues", {})
-    if err := _write_options(ov, want_task, tab, line, rewards_set, location,
-                             changes):
-        return False, err
-
+    if tab == "Essence":
+        if location:
+            if (menu := _case(ov, "AutoEssenceMenu")) and menu != "Random":
+                return False, (f"母本的基质刷取现在是「{ESSENCE_MENU_LABELS.get(menu, menu)}」，刷取地点只在「随机模式」下生效，"
+                               "中继不会替你切回随机模式（那样会停掉现在的刷法）；要按地点刷，先把「刷取设置」改成随机模式")
+            cur = (ov.get("AutoEssenceChooseLocation") or {}).get("caseNames") or []
+            if cur != [location]:
+                changes.append(f"地点: {cur} → [{location}]")
+                ov["AutoEssenceChooseLocation"] = {"type": "checkbox", "caseNames": [location]}
+    else:
+        for key, want in (("ProtocolSpaceTab", tab), (tab, line),
+                          (f"{line}RewardsSetOption" if line else "", rewards_set)):
+            if not key or not want:
+                continue
+            if key not in ov:
+                # A key invented out of thin air is not recognised by MaaEnd, so writing it would achieve nothing.
+                return False, f"母本的 {want_task} 里没有 {key!r} 这一项，中继不会自己新建，拒绝"
+            if _case(ov, key) != want:
+                changes.append(f"{key}: {_case(ov, key)} → {want}")
+                ov[key] = {"type": "select", "caseName": want}
     if not changes:
         return True, "已经是这个方案，无需改动"
-
-    backup, err = _commit_master(f, original, data)
-    if backup is None:
-        return False, err
+    try:
+        backup = backup_file(f, "sanity")
+    except OSError as exc:
+        return False, f"备份母本失败，原文件未改动: {exc}"
+    try:
+        atomic_write_text(f, json.dumps(data, ensure_ascii=False, indent=2))
+    except OSError as exc:
+        # atomic_write_text replaces the file only at its last step, so a failure normally leaves it as it was;
+        # the backup is written back only when it does not.
+        try:
+            intact = f.read_text(encoding="utf-8") == original
+        except OSError:
+            intact = False
+        if intact:
+            return False, f"写入失败，原文件未改动: {exc}"
+        try:
+            atomic_write_bytes(f, backup.read_bytes())
+        except OSError as rb_exc:
+            return False, f"写入失败，未能回滚（备份在 {backup}）: {exc}；回滚失败: {rb_exc}"
+        return False, f"写入失败，已回滚: {exc}"
     log.info("理智方案改动: %s", "；".join(changes))
-    return True, (f"{before_label or '(未知)'}\n改成 {read(automas_dir).get('label', '?')}"
-                  f"\n（备份 {backup.name}）")
+    return True, f"{before_label or '(未知)'}\n改成 {read(automas_dir).get('label', '?')}\n（备份 {backup.name}）"

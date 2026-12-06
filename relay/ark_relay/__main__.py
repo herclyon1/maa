@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 import traceback
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from filelock import FileLock, Timeout as FileLockTimeout
@@ -119,37 +120,12 @@ def _redact_text(text: str) -> str:
     """对任意文本执行全通道脱敏：JSON 字段、Authorization/Bearer/Basic、URL/键值敏感参数，且绝不吞无空格中文。"""
     if not text:
         return text
-
-    def _sub_json(m: re.Match) -> str:
-        val = m.group(2)
-        if val.startswith("'"):
-            return f"{m.group(1)}'***'"
-        return f'{m.group(1)}"***"'
-
-    def _sub_auth(m: re.Match) -> str:
-        scheme = m.group(2)
-        val = m.group(3)
-        if scheme:
-            return f"{m.group(1)}{scheme} ***"
-        if val.startswith('"'):
-            return f'{m.group(1)}"***"'
-        if val.startswith("'"):
-            return f"{m.group(1)}'***'"
-        return f"{m.group(1)}***"
-
-    def _sub_kv(m: re.Match) -> str:
-        val = m.group(2)
-        if val.startswith('"'):
-            return f'{m.group(1)}"***"'
-        if val.startswith("'"):
-            return f"{m.group(1)}'***'"
-        return f"{m.group(1)}***"
-
-    out = _SENSITIVE_JSON_RE.sub(_sub_json, text)
-    out = _SENSITIVE_AUTH_HDR_RE.sub(_sub_auth, out)
+    _q = lambda val, default="": (val[0], val[0]) if val[:1] in ('"', "'") else (default, default)
+    out = _SENSITIVE_JSON_RE.sub(lambda m: f"{m.group(1)}{_q(m.group(2), '\"')[0]}***{_q(m.group(2), '\"')[1]}", text)
+    out = _SENSITIVE_AUTH_HDR_RE.sub(
+        lambda m: f"{m.group(1)}{m.group(2)} ***" if m.group(2) else f"{m.group(1)}{_q(m.group(3))[0]}***{_q(m.group(3))[1]}", out)
     out = _SENSITIVE_BEARER_RE.sub(r"\1\2***", out)
-    out = _SENSITIVE_KV_RE.sub(_sub_kv, out)
-    return out
+    return _SENSITIVE_KV_RE.sub(lambda m: f"{m.group(1)}{_q(m.group(2))[0]}***{_q(m.group(2))[1]}", out)
 
 
 def _redact_value(val, _depth: int = 0):
@@ -159,21 +135,9 @@ def _redact_value(val, _depth: int = 0):
     if _depth >= 8:
         return val
     if isinstance(val, dict):
-        out = {}
-        for k, v in val.items():
-            if _SENSITIVE_KEY_RE.search(str(k)):
-                out[k] = "***"
-            else:
-                out[k] = _redact_value(v, _depth + 1)
-        return out
-    if isinstance(val, list):
-        return [_redact_value(item, _depth + 1) for item in val]
-    if isinstance(val, tuple):
-        return tuple(_redact_value(item, _depth + 1) for item in val)
-    if isinstance(val, set):
-        return {_redact_value(item, _depth + 1) for item in val}
-    if isinstance(val, frozenset):
-        return frozenset(_redact_value(item, _depth + 1) for item in val)
+        return {k: "***" if _SENSITIVE_KEY_RE.search(str(k)) else _redact_value(v, _depth + 1) for k, v in val.items()}
+    if isinstance(val, (list, tuple, set, frozenset)):
+        return type(val)(_redact_value(item, _depth + 1) for item in val)
     return val
 
 
@@ -207,62 +171,33 @@ def _redact_structlog(_logger, _method_name: str, event_dict: dict) -> dict:
     """统一脱敏处理器：覆盖 event、嵌套容器、extra 及 exc_info 异常消息与堆栈全通道。"""
     for k in list(event_dict.keys()):
         if k == "event":
-            if isinstance(event_dict[k], str):
-                event_dict[k] = _redact_text(event_dict[k])
-            else:
-                event_dict[k] = _redact_value(event_dict[k])
-            continue
-        if k == "exc_info":
-            sanitized, tb_text = _sanitize_exc_info(event_dict[k])
-            if sanitized is not None:
-                event_dict["exc_info"] = sanitized
-                if tb_text:
-                    cur_extra = event_dict.get("extra")
-                    merged = dict(cur_extra) if isinstance(cur_extra, dict) else {}
-                    merged["_ark_redacted_exc_text"] = tb_text
-                    event_dict["extra"] = merged
-            else:
-                event_dict[k] = None
-            continue
-        if k == "extra":
-            if isinstance(event_dict[k], dict):
-                red_extra = {}
-                for ek, ev in event_dict[k].items():
-                    if ek == "_ark_redacted_exc_text":
-                        red_extra[ek] = ev
-                    elif _SENSITIVE_KEY_RE.search(str(ek)):
-                        red_extra[ek] = "***"
-                    else:
-                        red_extra[ek] = _redact_value(ev)
-                event_dict[k] = red_extra
-            continue
-        if k in ("logger", "level", "stack_info"):
-            continue
-        if _SENSITIVE_KEY_RE.search(str(k)):
-            event_dict[k] = "***"
-        else:
             event_dict[k] = _redact_value(event_dict[k])
+        elif k == "exc_info":
+            sanitized, tb_text = _sanitize_exc_info(event_dict[k])
+            event_dict["exc_info"] = sanitized
+            if sanitized is not None and tb_text:
+                cur_extra = event_dict.get("extra")
+                event_dict["extra"] = {**(cur_extra if isinstance(cur_extra, dict) else {}), "_ark_redacted_exc_text": tb_text}
+        elif k == "extra":
+            if isinstance(event_dict[k], dict):
+                event_dict[k] = {
+                    ek: ev if ek == "_ark_redacted_exc_text" else ("***" if _SENSITIVE_KEY_RE.search(str(ek)) else _redact_value(ev))
+                    for ek, ev in event_dict[k].items()
+                }
+        elif k not in ("logger", "level", "stack_info"):
+            event_dict[k] = "***" if _SENSITIVE_KEY_RE.search(str(k)) else _redact_value(event_dict[k])
     return event_dict
 
 
 def _render_stdlib_kwargs(_logger, _method_name: str, event_dict: dict):
     """将结构化上下文渲染为标准库 logging 参数，完整保留 exc_info/extra 供 errwatch 与 relay.log 使用。"""
-    exc_info = event_dict.pop("exc_info", None)
-    extra = event_dict.pop("extra", None)
-    stack_info = event_dict.pop("stack_info", False)
+    exc_info, extra, stack_info = event_dict.pop("exc_info", None), event_dict.pop("extra", None), event_dict.pop("stack_info", False)
     event = str(event_dict.pop("event", ""))
     event_dict.pop("logger", None)
     event_dict.pop("level", None)
-    if event_dict:
-        extras = " ".join(f"{k}={v}" for k, v in event_dict.items())
-        msg = f"{event} | {extras}" if event else extras
-    else:
-        msg = event
-    kw: dict = {}
-    if exc_info is not None:
-        kw["exc_info"] = exc_info
-    if extra is not None:
-        kw["extra"] = extra
+    extras = " ".join(f"{k}={v}" for k, v in event_dict.items())
+    msg = f"{event} | {extras}" if (event and extras) else (event or extras)
+    kw: dict = {k: v for k, v in (("exc_info", exc_info), ("extra", extra)) if v is not None}
     if stack_info:
         kw["stack_info"] = stack_info
     return (msg,), kw
@@ -329,18 +264,6 @@ def _setup_logging(verbose: bool) -> None:
     _configure_structlog()
 
 
-def _parse_dotenv_value(raw: str) -> str:
-    """解析单条 .env 值：原样保留 Windows 路径反斜杠、引号内 # 与 ${...}，不做 C 转义解码或变量展开。"""
-    v = raw.strip()
-    if v[:1] in ('"', "'"):
-        if (end := v.find(v[0], 1)) > 0:
-            return v[1:end]
-        return v.strip('"').strip("'")
-    if v.startswith("#"):
-        return ""
-    return re.split(r"\s#", v, maxsplit=1)[0].strip()
-
-
 def _parse_dotenv_text(text: str) -> dict[str, str]:
     """按 Windows 语义解析 .env：去 UTF-8 BOM、支持 CRLF、原样反斜杠、同名首条生效、拒绝 export 前缀。
 
@@ -358,7 +281,13 @@ def _parse_dotenv_text(text: str) -> dict[str, str]:
         key = key.strip()
         if not key or any(ch.isspace() for ch in key):
             continue
-        val = _parse_dotenv_value(raw_val)
+        v = raw_val.strip()
+        if v[:1] in ('"', "'"):
+            val = v[1:end] if (end := v.find(v[0], 1)) > 0 else v.strip('"').strip("'")
+        elif v.startswith("#"):
+            val = ""
+        else:
+            val = re.split(r"\s#", v, maxsplit=1)[0].strip()
         if val and key not in parsed:
             parsed[key] = val
     return parsed
@@ -396,14 +325,12 @@ def cmd_check(cfg: Config) -> int:
     # The switches that decide behaviour, printed together. "Why did no interim
     # report arrive" and "why did it not power off" are both one line each, and
     # answering them by reading .env over SSH is how a wrong guess gets made.
-    def _sw(on: bool) -> str:
-        return "开" if on else "关"
-    print(f"跑完关机      {_sw(cfg.shutdown_after_run)}"
-          f"（ARK_SHUTDOWN_AFTER_RUN）")
-    print(f"临时查看      {_sw(cfg.interim_report)}"
-          f"（ARK_INTERIM_REPORT，白天每轮收尾各一条，不占日报名额）")
-    print(f"关机前补发    {_sw(cfg.report_before_shutdown)}"
-          f"（ARK_REPORT_BEFORE_SHUTDOWN，临时查看没送出去时的补发）")
+    for label, on, desc in (
+        ("跑完关机", cfg.shutdown_after_run, "ARK_SHUTDOWN_AFTER_RUN"),
+        ("临时查看", cfg.interim_report, "ARK_INTERIM_REPORT，白天每轮收尾各一条，不占日报名额"),
+        ("关机前补发", cfg.report_before_shutdown, "ARK_REPORT_BEFORE_SHUTDOWN，临时查看没送出去时的补发"),
+    ):
+        print(f"{label:<6}  {'开' if on else '关'}（{desc}）")
     n = Notifier(cfg)
     print(f"推送渠道      {'、'.join(n.channels) or '(无)'}")
     for w in cfg.warnings():
@@ -419,13 +346,11 @@ def cmd_check(cfg: Config) -> int:
 
 
 def cmd_test(cfg: Config) -> int:
-    from datetime import datetime  # noqa: PLC0415
     n = Notifier(cfg)
     if not n.channels:
         print("✗ 没有配置任何推送渠道")
         return 1
-    now = datetime.now(tz=SERVER_TZ)
-    delivered, failed = n._fan_out("🔧 中继自检", f"这是一条测试消息。\n当前 {both_clocks(now)}",
+    delivered, failed = n._fan_out("🔧 中继自检", f"这是一条测试消息。\n当前 {both_clocks(datetime.now(tz=SERVER_TZ))}",
                                    order=tuple(n.channels), stop_on_first=False)
     for name, err in failed.items():
         print(f"  ✗ {name}: {err}")
@@ -445,23 +370,17 @@ def cmd_report(cfg: Config, mark: bool = True) -> int:
 def cmd_collect_retry(cfg: Config, day: str = "") -> int:
     """Run the per-route gathering retry now (the same code the shutdown path calls); `day` picks the ledger."""
     from ark_relay.features import collect_retry  # noqa: PLC0415
-    eng = _build_local_engine(cfg)
-    ran = collect_retry.maybe_run(eng, day=day or None)
+    ran = collect_retry.maybe_run(_build_local_engine(cfg), day=day or None)
     print("补跑已执行" if ran else "今天没有要补跑的路线（或已经补跑过）")
     return 0
 
 
 def _ledger_runs(cfg: Config, script: str, days: int = 3) -> list[dict]:
     """The last `days` days of ledger entries for `script`, newest first."""
-    from datetime import datetime, timedelta  # noqa: PLC0415
-
-    from ark_relay.core.config import SERVER_TZ  # noqa: PLC0415
-    st = State(cfg.state_dir)
-    now = datetime.now(tz=SERVER_TZ)
-    out: list[dict] = []
-    for d in range(days):
-        day = (now - timedelta(days=d)).strftime("%Y-%m-%d")
-        out += [e for e in st.read_ledger(day) if e.get("script") == script]
+    st, now = State(cfg.state_dir), datetime.now(tz=SERVER_TZ)
+    out = [e for d in range(days)
+           for e in st.read_ledger((now - timedelta(days=d)).strftime("%Y-%m-%d"))
+           if e.get("script") == script]
     out.sort(key=lambda e: e.get("started", ""), reverse=True)
     return out
 
@@ -476,18 +395,13 @@ def evidence_window(cfg: Config, script: str, run_id: str = "", hours: float = 0
     `--hours N` = the last N hours, `--since` = from that moment until now,
     `--run-id` = that run's own window, nothing = the latest run of the script.
     """
-    from datetime import datetime, timedelta  # noqa: PLC0415
-
     from ark_relay.features import evidence  # noqa: PLC0415
-    from ark_relay.core.config import SERVER_TZ  # noqa: PLC0415
     now = datetime.now(tz=SERVER_TZ)
     if hours and hours > 0:
         return run_id or f"manual/{script}-{now:%Y%m%d-%H%M%S}", (now.timestamp() - hours * 3600, now.timestamp())
     if since:
         t0 = datetime.fromisoformat(since)
-        if t0.tzinfo is None:
-            t0 = t0.replace(tzinfo=SERVER_TZ)
-        return run_id or f"manual/{script}-{now:%Y%m%d-%H%M%S}", (t0.timestamp(), now.timestamp())
+        return run_id or f"manual/{script}-{now:%Y%m%d-%H%M%S}", ((t0 if t0.tzinfo else t0.replace(tzinfo=SERVER_TZ)).timestamp(), now.timestamp())
     runs = _ledger_runs(cfg, script)
     if run_id:
         runs = [e for e in runs if e.get("run_id") == run_id]
@@ -527,42 +441,25 @@ def cmd_evidence(cfg: Config, script: str, run_id: str, hours: float = 0.0, sinc
 
 
 def datetime_str(ts: float) -> str:
-    from datetime import datetime  # noqa: PLC0415
-
-    from ark_relay.core.config import SERVER_TZ  # noqa: PLC0415
     return datetime.fromtimestamp(ts, tz=SERVER_TZ).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def cmd_banners(cfg: Config) -> int:
     """Print the banner section as the report would, plus every source it came from
     and the cross-check results - the audit view of that section."""
-    from datetime import datetime  # noqa: PLC0415
-
     from ark_relay.features import banners  # noqa: PLC0415
-    from ark_relay.core.config import SERVER_TZ  # noqa: PLC0415
     now = datetime.now(tz=SERVER_TZ).replace(tzinfo=None)
-    failed: list[str] = []
-    notes: dict[str, str] = {}
-    tr = banners.Trace.new()
-    leads: dict[str, str] = {}
+    failed, notes, tr, leads = [], {}, banners.Trace.new(), {}
     rows, nxt = banners.collect(now, skland_token=cfg.skland_token, failed=failed, notes=notes, trace=tr, leads=leads,
                                 read_image=banners.image_reader(cfg.state_dir), state_dir=cfg.state_dir)
-    text = banners.render(rows, now, nxt, notes, tr, failed, leads)
-    print(text)
+    print(banners.render(rows, now, nxt, notes, tr, failed, leads))
     if failed:
         print("没取到：" + "、".join(failed))
-    print("--- 来源")
-    for line in tr.sources:
-        print("  " + line)
-    if tr.withheld:
-        print("--- 扣下的行")
-        for line in tr.withheld:
-            print("  " + line)
-    if tr.problems:
-        # a source that answered but could not be read, with its raw shape
-        print("--- source problems")
-        for line in tr.problems:
-            print("  " + line)
+    for heading, items in (("--- 来源", tr.sources), ("--- 扣下的行", tr.withheld), ("--- source problems", tr.problems)):
+        if heading == "--- 来源" or items:
+            print(heading)
+            for line in items:
+                print("  " + line)
     return 0 if not failed and not tr.withheld else 1
 
 
@@ -689,21 +586,16 @@ def cmd_local(cfg: Config) -> int:
     # pickup fall back to the scan interval.
     wake = threading.Event()
     watching = watch.start(cfg.history_dir, wake)
-    try:
-        from ark_relay.features import maaend_watchdog  # noqa: PLC0415
-        maaend_watchdog.start(cfg, engine.notifier)
-    except Exception:
-        log.exception("挂 MaaEnd 日志监听出错，MaaEnd 卡死看门狗和任务截图不工作")
-    try:
-        from ark_relay.core import desktop  # noqa: PLC0415
-        desktop.start(cfg)
-    except Exception:
-        log.exception("挂调度程序日志监听出错，终末地开游戏时不会叫醒屏幕")
-    try:
-        from ark_relay.features import maa_start_watchdog  # noqa: PLC0415
-        maa_start_watchdog.start(cfg, engine.notifier)
-    except Exception:
-        log.exception("挂明日方舟开游戏看门狗出错，开游戏卡住时要等 AUTO-MAS 自己的时限")
+    for mod_name, pass_notifier, err_msg in (
+        ("ark_relay.features.maaend_watchdog", True, "挂 MaaEnd 日志监测出错，MaaEnd 卡死看门狗和任务截图不工作"),
+        ("ark_relay.core.desktop", False, "挂调度程序日志监测出错，终末地开游戏时不会叫醒屏幕"),
+        ("ark_relay.features.maa_start_watchdog", True, "挂明日方舟开游戏看门狗出错，开游戏卡住时要等 AUTO-MAS 自己的时限"),
+    ):
+        try:
+            mod = __import__(mod_name, fromlist=["start"])
+            mod.start(cfg, engine.notifier) if pass_notifier else mod.start(cfg)
+        except Exception:
+            log.exception(err_msg)
     log.info("已挂上目录变更通知，记录一落盘立即处理" if watching
              else f"本平台没有目录变化通知，退回 {cfg.poll_seconds} 秒定时扫描")
     backstop = 3600.0 if watching else float(cfg.poll_seconds)
@@ -726,12 +618,9 @@ def cmd_local(cfg: Config) -> int:
 
 def _sleep_until_alarm(engine, cap: float) -> float:
     """Seconds until the engine's next clock moment, bounded by the backstop."""
-    from ark_relay.core.config import SERVER_TZ  # noqa: PLC0415
-    from datetime import datetime  # noqa: PLC0415
     try:
         if alarm := engine.next_deadline():
-            due, _why = alarm
-            return max(1.0, min((due - datetime.now(tz=SERVER_TZ)).total_seconds() + 1, cap))
+            return max(1.0, min((alarm[0] - datetime.now(tz=SERVER_TZ)).total_seconds() + 1, cap))
     except Exception:
         logging.getLogger("ark").exception("计算下一个时刻出错，退回备用间隔")
     return cap
@@ -755,22 +644,15 @@ def main(argv: list[str] | None = None) -> int:
     if not _load_dotenv(args.env, strict=True):
         return 1
     _setup_logging(args.verbose)
-
     cfg = Config()
-
-    if args.command == "check":
-        return cmd_check(cfg)
-    if args.command == "test":
-        return cmd_test(cfg)
-    if args.command == "report":
-        return cmd_report(cfg, mark=not args.again)
-    if args.command == "collect-retry":
-        return cmd_collect_retry(cfg, args.day)
-    if args.command == "evidence":
-        return cmd_evidence(cfg, args.script, args.run_id, args.hours, args.since)
-    if args.command == "banners":
-        return cmd_banners(cfg)
-    return cmd_local(cfg)
+    return {
+        "check": lambda: cmd_check(cfg),
+        "test": lambda: cmd_test(cfg),
+        "report": lambda: cmd_report(cfg, mark=not args.again),
+        "collect-retry": lambda: cmd_collect_retry(cfg, args.day),
+        "evidence": lambda: cmd_evidence(cfg, args.script, args.run_id, args.hours, args.since),
+        "banners": lambda: cmd_banners(cfg),
+    }.get(args.command, lambda: cmd_local(cfg))()
 
 
 if __name__ == "__main__":

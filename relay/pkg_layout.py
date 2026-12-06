@@ -155,24 +155,20 @@ The record lives in the shared state folder, the code in per-version folders, an
     if running and selfupdate._applied_version(here) != running:
         log.info("记录的代码版本改成 %s（正在用的文件夹 %s）", running, here.name)
         selfupdate._remember_version(here, running)
-    note = _read_note(selfupdate._announce_path(here))
+    note_path = selfupdate._announce_path(here)
+    note = None
+    try:
+        parsed = json.loads(note_path.read_text(encoding="utf-8"))
+        note = parsed if isinstance(parsed, dict) else None
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as exc:
+        log.debug("读取更新通知文件 %s 失败（%s: %s）", note_path, type(exc).__name__, exc)
+        log.info("读取更新通知文件失败", exc_info=True)
     if running and note is not None and int(note.get("version") or 0) > running:
         log.info("丢掉 v%s 的更新通知：正在用的文件夹是 %s，那一版没换上",
                  note.get("version"), here.name)
         selfupdate.take_announcement(here)
-
-
-def _read_note(path: Path) -> "dict | None":
-    """A JSON note's object without consuming it; None when missing or unreadable."""
-    try:
-        note = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError) as exc:
-        log.debug("读取更新通知文件 %s 失败（%s: %s）", path, type(exc).__name__, exc)
-        log.info("读取更新通知文件失败", exc_info=True)
-        return None
-    return note if isinstance(note, dict) else None
 
 
 # A file of its own, not a state.json field: StateStore only writes registered fields
@@ -186,20 +182,13 @@ def _pinned(code: Path) -> int:
     p = code / "state" / PIN_FILE
     try:
         raw = p.read_text(encoding="ascii").strip()
+        return int(raw) if raw else 0
     except FileNotFoundError:
         return 0
-    except OSError as exc:
-        log.debug("回滚锁定文件 %s 不可读（%s: %s），保守锁停自更新防重装坏版", p, type(exc).__name__, exc)
-        log.error("回滚锁定文件不可读，保守锁停自更新防重装坏版", exc_info=True)
-        return _CORRUPT_PIN_SENTINEL
-    if not raw:
-        return 0
-    try:
-        return int(raw)
-    except ValueError as exc:
-        log.debug("回滚锁定文件 %s 内容损坏（%r：%s: %s），保守锁停自更新防重装坏版",
-                  p, raw[:40], type(exc).__name__, exc)
-        log.error("回滚锁定文件内容损坏，保守锁停自更新防重装坏版", exc_info=True)
+    except (OSError, ValueError) as exc:
+        what = "内容损坏" if isinstance(exc, ValueError) else "不可读"
+        log.debug("回滚锁定文件 %s %s（%s: %s），保守锁停自更新防重装坏版", p, what, type(exc).__name__, exc)
+        log.error("回滚锁定文件%s，保守锁停自更新防重装坏版", what, exc_info=True)
         return _CORRUPT_PIN_SENTINEL
 
 
@@ -259,10 +248,6 @@ def state_dir(data: Path) -> Path:
     return p if p.is_absolute() else data / p
 
 
-def _same_dir(a: Path, b: Path) -> bool:
-    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
-
-
 def link_state(code: Path, target: Path) -> None:
     """Make `code/state` a directory junction to `target` (state_dir(), created when
     missing). A junction to another folder - .env's ARK_STATE_DIR changed since it was
@@ -270,13 +255,10 @@ def link_state(code: Path, target: Path) -> None:
     link = code / "state"
     target.mkdir(parents=True, exist_ok=True)
     if _is_link(link):
-        if _same_dir(link, target):
+        if os.path.normcase(os.path.realpath(link)) == os.path.normcase(os.path.realpath(target)):
             return
         log.info("版本文件夹的 state 连接改指 %s（ARK_STATE_DIR 变了）", target)
-        if os.name == "nt":
-            os.rmdir(link)          # a junction: removes the link only
-        else:
-            link.unlink()
+        os.rmdir(link) if os.name == "nt" else link.unlink()          # junction/symlink: removes the link only
     if link.exists():
         # A real folder here holds selfupdate bookkeeping written before the link
         # existed; move what the data folder does not have yet, then replace it.
@@ -296,10 +278,7 @@ def _drop(folder: Path) -> None:
     """Delete a version folder without following its state junction into the data folder."""
     link = folder / "state"
     if _is_link(link):
-        if os.name == "nt":
-            os.rmdir(link)      # removes the junction only
-        else:
-            link.unlink()       # the tests' symlink, off Windows
+        os.rmdir(link) if os.name == "nt" else link.unlink()      # removes the junction/symlink only
     try:
         shutil.rmtree(folder)
     except FileNotFoundError:
@@ -353,11 +332,7 @@ def update(here: Path, check) -> list[str]:
     staging = app / "versions" / STAGING
     if staging.exists():
         _drop(staging)
-    def skip(folder: str, names: list[str]) -> set[str]:
-        top = Path(folder) == here
-        return {n for n in names if n == "__pycache__" or (top and n == "state")}
-
-    shutil.copytree(here, staging, ignore=skip)
+    shutil.copytree(here, staging, ignore=lambda folder, names: {n for n in names if n == "__pycache__" or (Path(folder) == here and n == "state")})
     link_state(staging, state_dir(data_root()))
     try:
         changed = check(staging)
@@ -401,8 +376,7 @@ def update(here: Path, check) -> list[str]:
 
 
 def _prune(app: Path, keep: set[str]) -> None:
-    names = versions(app)
-    for old in names[:-KEEP_VERSIONS]:
+    for old in versions(app)[:-KEEP_VERSIONS]:
         if old not in keep:
             _drop(app / "versions" / old)
 

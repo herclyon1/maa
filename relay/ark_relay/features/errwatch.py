@@ -22,6 +22,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from ark_relay.core import texts
+from ark_relay.core.config import SERVER_TZ, atomic_write_bytes, atomic_write_text
 
 KNOWN: dict[str, dict] = {
     "ark.banners|官方图转 PNG 失败，原样交给系统 OCR|ModuleNotFoundError": {
@@ -64,35 +65,18 @@ def key_for(day: str) -> str:
     return f"{PREFIX}/{day}.jsonl"
 
 
-def _games_in(text: str) -> list[str]:
-    return [g for g, rx in _GAMES if rx.search(text or "")]
-
-
-def game_of(title: str, text: str) -> str:
-    """The one game the title names, else the one game the body names, else ''."""
-    for part in (title, text):
-        found = _games_in(part)
-        if len(found) == 1:
-            return found[0]
-        if found:
-            return ""        # more than one: not one game's alarm
-    return ""
-
-
-def run_of(title: str, text: str) -> str:
-    """The first run id the alarm names, as date/user/stem; '' when none."""
-    m = _RUN.search(f"{title}\n{text}")
-    return "/".join(m.groups()) if m else ""
-
-
 def row(title: str, text: str, version: str = "", now: "datetime | None" = None,
         channel: str = "") -> dict:
+    game = ""
+    for part in (title, text):
+        found = [g for g, rx in _GAMES if rx.search(part or "")]
+        if found:
+            game = found[0] if len(found) == 1 else ""        # more than one: not one game's alarm
+            break
+    m = _RUN.search(f"{title}\n{text}")
     return {"ts": beijing(now).strftime("%Y-%m-%d %H:%M:%S"),
-            "game": game_of(title, text),
-            "title": str(title or ""),
-            "text": str(text or ""),
-            "version": str(version or ""),
-            "evidence_run": run_of(title, text),
+            "game": game, "title": str(title or ""), "text": str(text or ""),
+            "version": str(version or ""), "evidence_run": "/".join(m.groups()) if m else "",
             "channel": str(channel or "")}
 
 
@@ -107,8 +91,7 @@ class AlertLog:
     def __init__(self, state_dir, put=None, get=None):
         self.dir = Path(state_dir) / "alerts"
         self._put, self._get = put, get
-        self._lock = threading.Lock()
-        self._sync_lock = threading.Lock()
+        self._lock, self._sync_lock = threading.Lock(), threading.Lock()
         # Whether the last sync worked, kept apart for the push path: errwatch drops
         # a WARNING logged on its own push threads, so a failure first met there
         # was never said, yet it silenced every later one (keyed by in_push_path()).
@@ -144,10 +127,6 @@ class AlertLog:
             has_local = False
         return {"seeded": has_local, "synced": -1}
 
-    def _set_mark(self, day: str, mark: dict) -> None:
-        from ark_relay.core.config import atomic_write_text  # noqa: PLC0415
-        atomic_write_text(self._mark_path(day), json.dumps(mark))
-
     def record(self, title: str, text: str, version: str = "", now: "datetime | None" = None,
                channel: str = "") -> str:
         """Append one line to the day file; returns the Beijing day 'YYYYMMDD'."""
@@ -159,22 +138,12 @@ class AlertLog:
             f = self._file(day)
             if not f.exists():
                 # A day file the COS object has not been read into yet.
-                self._set_mark(day, {"seeded": False, "synced": -1})
+                atomic_write_text(self._mark_path(day), json.dumps({"seeded": False, "synced": -1}))
             with f.open("ab") as fh:
                 fh.write(line)
         return day
 
     # ---------- COS ----------
-
-    def _days(self) -> list[str]:
-        try:
-            names = sorted(p.stem for p in self.dir.glob("*.jsonl"))
-        except FileNotFoundError:
-            return []
-        except OSError:
-            _log_alertlog.warning("列举报警日志目录 %s 失败", self.dir, exc_info=True)
-            return []
-        return [d for d in names if _DAY.match(d)]
 
     def sync(self) -> list[str]:
         """PUT every day file COS does not have in full yet. -> problems ([] = all there)."""
@@ -182,71 +151,69 @@ class AlertLog:
             return []
         problems: list[str] = []
         with self._sync_lock:
-            for day in self._days()[-KEEP_DAYS:]:
-                if why := self._sync_day(day):
-                    problems.append(why)
+            try:
+                days = [d for d in sorted(p.stem for p in self.dir.glob("*.jsonl")) if _DAY.match(d)]
+            except FileNotFoundError:
+                days = []
+            except OSError:
+                _log_alertlog.warning("列举报警日志目录 %s 失败", self.dir, exc_info=True)
+                days = []
+            # The GET and the PUT run without _lock; lines record() appends meanwhile
+            # are kept (the merge re-reads the file) and go up on the next sync.
+            for day in days[-KEEP_DAYS:]:
+                f, key = self._file(day), key_for(day)
+                with self._lock:
+                    mark = self._mark(day)
+                    try:
+                        data = f.read_bytes()
+                    except OSError as exc:
+                        problems.append(f"{day}: {exc}")
+                        continue
+                if mark.get("seeded") and mark.get("synced") == len(data):
+                    continue
+                if not mark.get("seeded"):
+                    old, why = self._get(key) if self._get else (None, "")
+                    if why:
+                        problems.append(f"{key} 读不回来（{why}），先不写，免得盖掉")
+                        continue
+                    with self._lock:
+                        try:
+                            data = f.read_bytes()      # with whatever was recorded during the GET
+                        except OSError as exc:
+                            problems.append(f"{day}: {exc}")
+                            continue
+                        if old:
+                            data = old + (b"" if old.endswith(b"\n") else b"\n") + data
+                            atomic_write_bytes(f, data)
+                        atomic_write_text(self._mark_path(day), json.dumps({"seeded": True, "synced": -1}))
+                if why := self._put(key, data):
+                    problems.append(f"{key}：{why}")
+                else:
+                    with self._lock:
+                        atomic_write_text(self._mark_path(day), json.dumps({"seeded": True, "synced": len(data)}))
             with self._lock:
-                self._prune()
-        push = in_push_path()
-        summary = "；".join(problems)
+                cutoff = (beijing() - timedelta(days=KEEP_DAYS)).strftime("%Y%m%d")
+                for day in days:
+                    if day >= cutoff:
+                        continue
+                    f = self._file(day)
+                    try:
+                        if self._mark(day).get("synced") == f.stat().st_size:
+                            f.unlink()
+                            self._mark_path(day).unlink(missing_ok=True)
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        _log_alertlog.debug("清理旧报警日志 %s 失败", f, exc_info=True)
+                        _log_alertlog.info("清理旧报警日志失败", exc_info=True)
+        push, summary = in_push_path(), "；".join(problems)
         if problems and (self._ok[push] or summary != self._last_err[push]):
             _log_alertlog.debug("报警抄到腾讯云 COS 没成（%s）", summary)
             _log_alertlog.warning("报警同步到腾讯云对象存储失败，下一条报警或下次开机再补", extra=no_hold())
         elif not problems and not self._ok[push]:
             _log_alertlog.info("报警抄到腾讯云 COS 又成了")
-        self._ok[push] = not problems
-        self._last_err[push] = summary
+        self._ok[push], self._last_err[push] = not problems, summary
         return problems
-
-    def _sync_day(self, day: str) -> str:
-        """Bring one day's COS object up to the local file. -> the problem, '' when done.
-        The GET and the PUT run without _lock; lines record() appends meanwhile
-        are kept (the merge re-reads the file) and go up on the next sync."""
-        f = self._file(day)
-        with self._lock:
-            mark = self._mark(day)
-            try:
-                data = f.read_bytes()
-            except OSError as exc:
-                return f"{day}: {exc}"
-        if mark.get("seeded") and mark.get("synced") == len(data):
-            return ""
-        if not mark.get("seeded"):
-            old, why = self._get(key_for(day)) if self._get else (None, "")
-            if why:
-                return f"{key_for(day)} 读不回来（{why}），先不写，免得盖掉"
-            with self._lock:
-                try:
-                    data = f.read_bytes()      # with whatever was recorded during the GET
-                except OSError as exc:
-                    return f"{day}: {exc}"
-                if old:
-                    data = old + (b"" if old.endswith(b"\n") else b"\n") + data
-                    from ark_relay.core.config import atomic_write_bytes  # noqa: PLC0415
-                    atomic_write_bytes(f, data)
-                self._set_mark(day, {"seeded": True, "synced": -1})
-        why = self._put(key_for(day), data)
-        if why:
-            return f"{key_for(day)}：{why}"
-        with self._lock:
-            self._set_mark(day, {"seeded": True, "synced": len(data)})
-        return ""
-
-    def _prune(self) -> None:
-        cutoff = (beijing() - timedelta(days=KEEP_DAYS)).strftime("%Y%m%d")
-        for day in self._days():
-            if day >= cutoff:
-                continue
-            f = self._file(day)
-            try:
-                if self._mark(day).get("synced") == f.stat().st_size:
-                    f.unlink()
-                    self._mark_path(day).unlink(missing_ok=True)
-            except FileNotFoundError:
-                pass
-            except OSError:
-                _log_alertlog.debug("清理旧报警日志 %s 失败", f, exc_info=True)
-                _log_alertlog.info("清理旧报警日志失败", exc_info=True)
 
     def flush_async(self) -> "threading.Thread | None":
         """Sync on a thread of its own (never raises into the caller)."""
@@ -259,8 +226,7 @@ class AlertLog:
             except Exception:  # noqa: BLE001 - the copy never breaks anything else
                 _log_alertlog.warning("报警抄到腾讯云 COS 出错", exc_info=True)
 
-        name = f"{PUSH_THREAD}-copy" if in_push_path() else "alarm-copy"
-        t = threading.Thread(target=run, name=name, daemon=True)
+        t = threading.Thread(target=run, name=f"{PUSH_THREAD}-copy" if in_push_path() else "alarm-copy", daemon=True)
         t.start()
         return t
 
@@ -319,19 +285,18 @@ _WINPATH = re.compile(r"[A-Za-z]:\\[^\s，。；：「」]*")
 _POSIX = re.compile(r"(?<![\w.])/(?:[\w.-]+/)+[\w.-]*")
 _HEX = re.compile(r"\b(?=[0-9a-fA-F]*[a-fA-F])(?=[0-9a-fA-F]*\d)[0-9a-fA-F]{8,}\b")
 _NUM = re.compile(r"\d+(?:[.:,]\d+)*")
+_VAR_SUBS = ((_URL, "<url>"), (_WINPATH, "<path>"), (_POSIX, "<path>"), (_HEX, "<id>"), (_NUM, "#"))
 
 
 # GetSystemMetrics index: nonzero while the current session is shutting down.
 SM_SHUTTINGDOWN = 0x2000
 _stopping = threading.Event()
+_os_shutdown = threading.Event()
 
 
 def mark_stopping() -> None:
     """The service has been told to stop (a stop, or Windows shutting down)."""
     _stopping.set()
-
-
-_os_shutdown = threading.Event()
 
 
 def mark_os_shutdown() -> None:
@@ -422,9 +387,7 @@ def group_pushed(title: str, errs, notifier=None) -> dict:
     if errs or route_of(title, alert=True) != "group":
         return {}
     asked = getattr(notifier, "went_to_group", None)
-    if callable(asked) and not asked():
-        return {}
-    return {PUSHED: True}
+    return {} if (callable(asked) and not asked()) else {PUSHED: True}
 
 
 def in_push_path() -> bool:
@@ -457,18 +420,11 @@ def _kept(line: str, n: int) -> str:
     return line[:n - CAUSE_TAIL - 1] + "…" + line[-CAUSE_TAIL:]
 
 
-def strip_variable(text: str) -> str:
-    """The message with what differs every time (times, numbers, paths, URLs, hex ids) blanked."""
-    s = _URL.sub("<url>", text)
-    s = _WINPATH.sub("<path>", s)
-    s = _POSIX.sub("<path>", s)
-    s = _HEX.sub("<id>", s)
-    s = _NUM.sub("#", s)
-    return " ".join(s.split())[:200]
-
-
 def signature(name: str, message: str, exc_type: str = "") -> str:
-    sig = f"{name}|{strip_variable(message)}"
+    s = message
+    for rx, rep in _VAR_SUBS:
+        s = rx.sub(rep, s)
+    sig = f"{name}|{' '.join(s.split())[:200]}"
     return f"{sig}|{exc_type}" if exc_type else sig
 
 
@@ -477,43 +433,19 @@ def record_signature(record: logging.LogRecord) -> str:
     return signature(record.name, first_line(record), exc)
 
 
-def _version_int(v) -> int:
-    try:
-        return int(str(v or "").strip().lstrip("v") or 0)
-    except ValueError:
-        return 0
-
-
-def fixed_entry(sig: str, known: dict, running: str = "") -> dict:
-    """The known-fixed record for `sig` when it applies to the running code, else {}.
-
-    It applies unless the running version is known and older than the fix (the
-    registry ships with the code, so an unknown running version has the fix)."""
-    ent = known.get(sig)
-    if not isinstance(ent, dict):
-        return {}
-    run, fixed = _version_int(running), _version_int(ent.get("fixed_in"))
-    if run and fixed and run < fixed:
-        return {}
-    return ent
-
-
 # ---------- what a queued item says ----------
-
-def _clock_part(stamp: str) -> str:
-    """「21:21:05」 for today (server clock), 「10-05 21:21:05」 for an earlier day."""
-    from ark_relay.core.config import SERVER_TZ  # noqa: PLC0415
-    stamp = str(stamp or "")
-    if stamp[:10] == datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d"):
-        return stamp[11:19]
-    return f"{stamp[5:10]} {stamp[11:19]}".strip()
-
 
 def span(item: dict) -> str:
     """When: 「21:21:05」, or 「21:21:05 起共 3 次，最后一次 21:25:10」 for merged ones."""
+    today = datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d")
     n = int(item.get("n") or 1)
-    first = _clock_part(item.get("first", ""))
-    return f"{first} 起共 {n} 次，最后一次 {_clock_part(item.get('last', ''))}" if n > 1 else first
+    s0 = str(item.get("first", "") or "")
+    first = s0[11:19] if s0[:10] == today else f"{s0[5:10]} {s0[11:19]}".strip()
+    if n <= 1:
+        return first
+    s1 = str(item.get("last", "") or "")
+    last = s1[11:19] if s1[:10] == today else f"{s1[5:10]} {s1[11:19]}".strip()
+    return f"{first} 起共 {n} 次，最后一次 {last}"
 
 
 def render(item: dict) -> tuple[str, str]:
@@ -545,8 +477,7 @@ def merge(items: list[dict]) -> tuple[str, str]:
             fault = x.get("fault") if isinstance(x.get("fault"), dict) else None
             parts.append(texts.relay_error_line(x.get("where", ""), x.get("line", ""), span(x),
                                                 x.get("fixed_in") or "", x.get("fixed_what") or "", fault=fault))
-    body = "\n".join(parts)
-    return title, body + ("\n" + texts.RELAY_ERROR_TAIL if generic else "")
+    return title, "\n".join(parts) + ("\n" + texts.RELAY_ERROR_TAIL if generic else "")
 
 
 # ---------- the handler ----------
@@ -561,30 +492,47 @@ class ErrorKindAlert(logging.Handler):
                  version=None, clock=time.time, pace=PACE_S, retry=RETRY_S, fallback_after=FALLBACK_AFTER_S):
         super().__init__(level=logging.WARNING)
         self._notifier = notifier
-        if state_dir is None:
-            state_dir = getattr(notifier, "_state_dir", None)
-        self._dir = Path(state_dir) if state_dir else None
-        if known is None:
-            known = KNOWN
-        self._known = known
+        sdir = getattr(notifier, "_state_dir", None) if state_dir is None else state_dir
+        self._dir = Path(sdir) if sdir else None
+        self._known = KNOWN if known is None else known
         self._version = version        # callable -> running code version, or None
-        self._clock = clock
-        self._pace = float(pace)
+        self._clock, self._pace, self._fallback_after = clock, float(pace), float(fallback_after)
         self._retry = tuple(retry) or RETRY_S
-        self._fallback_after = float(fallback_after)
         self._cv = threading.Condition()
         # The push thread's pause between pushes. Its own event, not the condition:
         # every new record notifies the condition and would cut a retry backoff short.
         # close() sets it so a stop does not wait out a RETRY_S backoff.
-        self._wake = threading.Event()
-        self._tls = threading.local()
+        self._wake, self._tls = threading.Event(), threading.local()
         self._days: dict[str, dict] = {}   # before _read_queue: a lost queue is counted
         self._saved_at = 0.0
-        self._queue: list[dict] = self._read_queue()
+        self._queue: list[dict] = []
+        if self._dir:
+            try:
+                data = json.loads((self._dir / QUEUE_FILE).read_text(encoding="utf-8"))
+                self._queue = [x for x in data if isinstance(x, dict) and x.get("title")] if isinstance(data, list) else []
+            except FileNotFoundError:
+                pass                   # nothing was waiting: the normal case
+            except (OSError, ValueError) as exc:
+                # The alarms the robot refused before the restart are lost. Logging it would not
+                # reach the group (this handler's own records never come back in), so the
+                # lost queue becomes the first item of the new one: it goes to the group.
+                t = self._clock()
+                stamp = datetime.fromtimestamp(t, tz=SERVER_TZ).strftime("%Y-%m-%d %H:%M:%S")
+                line = f"{QUEUE_FILE} 读不出来（{type(exc).__name__}），重启前没送出去的群报警丢了"
+                item = {"title": texts.RELAY_ERROR, "body": texts.LOST_ALARM_QUEUE, "where": log.name, "line": line[:160]}
+                item["key"] = json.dumps([item.get(k) for k in ("title", "body", "where", "line")], ensure_ascii=False)
+                item.update(sig=signature(log.name, line), first=stamp, last=stamp, n=1, t=t)
+                day_row = self._day(stamp[:10]).setdefault(item["sig"], {"first": stamp, "count": 0, "pushed": 0})
+                day_row["count"] = int(day_row.get("count") or 0) + 1
+                day_row.update(last=stamp, level="WARNING", where=log.name, line=line[:200])
+                self._save_day(stamp[:10])
+                note = getattr(self._notifier, "note_alarm", None)
+                if callable(note):
+                    note(item["title"])
+                self._queue = [item]
         self._inflight = 0             # items at the head of the queue being sent now
         self._refused = bool(self._queue)   # left over from before a restart: merge them
-        self._closed = False
-        self._sender: threading.Thread | None = None
+        self._closed, self._sender = False, None
         if self._queue:
             with self._cv:
                 self._start()
@@ -600,7 +548,6 @@ class ErrorKindAlert(logging.Handler):
     @staticmethod
     def _write(path: Path, data) -> None:
         try:
-            from ark_relay.core.config import atomic_write_text  # noqa: PLC0415
             path.parent.mkdir(parents=True, exist_ok=True)
             atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=1))
         except OSError as exc:
@@ -610,39 +557,6 @@ class ErrorKindAlert(logging.Handler):
                 sys.stderr.flush()
             except OSError:
                 pass
-
-    def _read_queue(self) -> list[dict]:
-        if not self._dir:
-            return []
-        try:
-            data = json.loads((self._dir / QUEUE_FILE).read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return []                  # nothing was waiting: the normal case
-        except (OSError, ValueError) as exc:
-            # The alarms the robot refused before the restart are lost. Logging it would not
-            # reach the group (this handler's own records never come back in), so the
-            # lost queue becomes the first item of the new one: it goes to the group.
-            item = self._lost_queue_item(f"{QUEUE_FILE} 读不出来（{type(exc).__name__}），"
-                                         "重启前没送出去的群报警丢了")
-            note = getattr(self._notifier, "note_alarm", None)
-            if callable(note):
-                note(item["title"])
-            return [item]
-        return [x for x in data if isinstance(x, dict) and x.get("title")] if isinstance(data, list) else []
-
-    def _lost_queue_item(self, line: str) -> dict:
-        """A queue item of this handler's own (no LogRecord): pushed like any other record."""
-        from ark_relay.core.config import SERVER_TZ  # noqa: PLC0415
-        t = self._clock()
-        stamp = datetime.fromtimestamp(t, tz=SERVER_TZ).strftime("%Y-%m-%d %H:%M:%S")
-        item = {"title": texts.RELAY_ERROR, "body": texts.LOST_ALARM_QUEUE, "where": log.name, "line": line[:160]}
-        item["key"] = json.dumps([item.get(k) for k in ("title", "body", "where", "line")], ensure_ascii=False)
-        item.update(sig=signature(log.name, line), first=stamp, last=stamp, n=1, t=t)
-        row = self._day(stamp[:10]).setdefault(item["sig"], {"first": stamp, "count": 0, "pushed": 0})
-        row["count"] = int(row.get("count") or 0) + 1
-        row.update(last=stamp, level="WARNING", where=log.name, line=line[:200])
-        self._save_day(stamp[:10])
-        return item
 
     def _save_queue(self) -> None:
         if self._dir:
@@ -674,10 +588,8 @@ class ErrorKindAlert(logging.Handler):
         rv = super().handle(record)
         title = getattr(self._tls, "pending_title", None)
         self._tls.pending_title = None
-        if title:
-            note = getattr(self._notifier, "note_alarm", None)
-            if callable(note):
-                note(title)
+        if title and callable(note := getattr(self._notifier, "note_alarm", None)):
+            note(title)
         return rv
 
     def emit(self, record: logging.LogRecord) -> None:
@@ -687,24 +599,35 @@ class ErrorKindAlert(logging.Handler):
             # 推送线程自身产生的警告仅记入当日错误统计，避免发送报错时形成推送死循环；
             # 其余任何模块的 WARNING / ERROR 全部入队直推企微群（保留退避重发、20条/分合包与10分钟 Server酱兜底）。
             if record.threadName.startswith(PUSH_THREAD):
-                self._count_only(record)
-                return
-            self._take(record)
+                self._take_inner(record, count_only=True)
+            else:
+                self._take(record)
         except Exception:  # noqa: BLE001 - 日志捕手绝不能把异常抛回业务调用方
             super().handleError(record)
 
     def _item(self, record: logging.LogRecord, sig: str, stamp: str) -> dict:
-        line = first_line(record)
-        fault = None
+        line, fault = first_line(record), None
         if record.exc_info and record.exc_info[0]:
             # 直接在源头读活异常对象的类型/状态码/退出码/系统码，落盘随队列透传，彻底摆脱全靠文本反猜
-            exc_obj = record.exc_info[1] if record.exc_info[1] is not None else record.exc_info[0]
-            fault = texts.fault_from_exc(exc_obj)
+            fault = texts.fault_from_exc(record.exc_info[1] if record.exc_info[1] is not None else record.exc_info[0])
             line += f" ｜ {record.exc_info[0].__name__}: {record.exc_info[1]}"
         given = getattr(record, ALARM, None)
+        ent = self._known.get(sig)
+        if isinstance(ent, dict):
+            try:
+                rv = int(str(self._running() or "").strip().lstrip("v") or 0)
+            except ValueError:
+                rv = 0
+            try:
+                fv = int(str(ent.get("fixed_in") or "").strip().lstrip("v") or 0)
+            except ValueError:
+                fv = 0
+            fixed = {} if (rv and fv and rv < fv) else ent
+        else:
+            fixed = {}
         if isinstance(given, (tuple, list)) and len(given) == 2:
             item = {"title": str(given[0]), "body": str(given[1])}
-        elif fixed := fixed_entry(sig, self._known, self._running()):
+        elif fixed:
             item = {"title": texts.relay_error_recurred(str(fixed.get("fixed_in", ""))),
                     "where": record.name, "line": _kept(line, 300),
                     "fixed_in": str(fixed.get("fixed_in", "")), "fixed_what": str(fixed.get("what", ""))}
@@ -718,54 +641,41 @@ class ErrorKindAlert(logging.Handler):
         item.update(sig=sig, first=stamp, last=stamp, n=1, t=record.created)
         return item
 
-    def _backlog(self) -> bool:
-        return self._refused or len(self._queue) - self._inflight >= BACKLOG
-
     def _take(self, record: logging.LogRecord) -> None:
-        from ark_relay.core.config import SERVER_TZ  # noqa: PLC0415
+        self._take_inner(record, count_only=False)
+
+    def _take_inner(self, record: logging.LogRecord, *, count_only: bool) -> None:
         when = datetime.fromtimestamp(record.created, tz=SERVER_TZ)
-        stamp = when.strftime("%Y-%m-%d %H:%M:%S")
+        day, stamp = when.strftime("%Y-%m-%d"), when.strftime("%Y-%m-%d %H:%M:%S")
         sig = record_signature(record)
         item = self._item(record, sig, stamp)
-        self._tls.pending_title = None if getattr(record, NO_HOLD, False) else item["title"]
+        if not count_only:
+            self._tls.pending_title = None if getattr(record, NO_HOLD, False) else item["title"]
         with self._cv:
-            same = None
-            if self._backlog():
-                same = next((x for x in self._queue[self._inflight:] if x.get("key") == item["key"]), None)
-            if same is not None:
-                same["n"] = int(same.get("n") or 1) + 1
-                same["last"] = stamp
-            else:
-                self._queue.append(item)
-            self._save_queue()
-            self._count(when.strftime("%Y-%m-%d"), sig, record, item, stamp)
-            self._cv.notify_all()
-            self._start()
-
-    def _count_only(self, record: logging.LogRecord) -> None:
-        """统计推送线程上记录的警告，不二次入队推送，防止循环刷群。"""
-        from ark_relay.core.config import SERVER_TZ  # noqa: PLC0415
-        when = datetime.fromtimestamp(record.created, tz=SERVER_TZ)
-        stamp = when.strftime("%Y-%m-%d %H:%M:%S")
-        sig = record_signature(record)
-        item = self._item(record, sig, stamp)
-        with self._cv:
-            self._count(when.strftime("%Y-%m-%d"), sig, record, item, stamp)
-
-    def _count(self, day: str, sig: str, record: logging.LogRecord, item: dict, stamp: str) -> None:
-        rows = self._day(day)
-        row = rows.get(sig)
-        fresh = not isinstance(row, dict)
-        if fresh:
-            row = rows[sig] = {"first": stamp, "count": 0, "pushed": 0}
-        row["count"] = int(row.get("count") or 0) + 1
-        row.update(last=stamp, level=record.levelname, where=record.name, line=first_line(record)[:200])
-        if item.get("fixed_in") is not None:
-            row["fixed_in"] = item["fixed_in"]
-        if isinstance(item.get("fault"), dict):
-            row["fault"] = item["fault"]
-        if fresh or self._clock() - self._saved_at >= SAVE_EVERY:
-            self._save_day(day)
+            if not count_only:
+                backed = self._refused or len(self._queue) - self._inflight >= BACKLOG
+                same = next((x for x in self._queue[self._inflight:] if x.get("key") == item["key"]), None) if backed else None
+                if same is not None:
+                    same["n"], same["last"] = int(same.get("n") or 1) + 1, stamp
+                else:
+                    self._queue.append(item)
+                self._save_queue()
+            rows = self._day(day)
+            day_row = rows.get(sig)
+            fresh = not isinstance(day_row, dict)
+            if fresh:
+                day_row = rows[sig] = {"first": stamp, "count": 0, "pushed": 0}
+            day_row["count"] = int(day_row.get("count") or 0) + 1
+            day_row.update(last=stamp, level=record.levelname, where=record.name, line=first_line(record)[:200])
+            if item.get("fixed_in") is not None:
+                day_row["fixed_in"] = item["fixed_in"]
+            if isinstance(item.get("fault"), dict):
+                day_row["fault"] = item["fault"]
+            if fresh or self._clock() - self._saved_at >= SAVE_EVERY:
+                self._save_day(day)
+            if not count_only:
+                self._cv.notify_all()
+                self._start()
 
     # -- sending --
     def _start(self) -> None:
@@ -775,20 +685,6 @@ class ErrorKindAlert(logging.Handler):
         self._sender = threading.Thread(target=self._run, name=PUSH_THREAD, daemon=True)
         self._sender.start()
 
-    def _batch(self) -> list[dict]:
-        """The next push: the head item alone, or once backed up, as many as fit in one message."""
-        if not self._backlog():
-            return self._queue[:1]
-        out, size = [], 0
-        for item in self._queue:
-            t, b = render(item)
-            n = len(f"【{t}】\n{b}\n".encode("utf-8"))
-            if out and size + n > BATCH_BYTES:
-                break
-            out.append(item)
-            size += n
-        return out
-
     def _run(self) -> None:
         tries = 0
         while True:
@@ -797,13 +693,40 @@ class ErrorKindAlert(logging.Handler):
                     self._cv.wait()
                 if self._closed:
                     return
-                batch = self._batch()
+                if not (self._refused or len(self._queue) - self._inflight >= BACKLOG):
+                    batch = self._queue[:1]
+                else:
+                    batch, size = [], 0
+                    for item in self._queue:
+                        t, b = render(item)
+                        n = len(f"【{t}】\n{b}\n".encode("utf-8"))
+                        if batch and size + n > BATCH_BYTES:
+                            break
+                        batch.append(item)
+                        size += n
                 self._inflight = len(batch)
             title, body = merge(batch)
-            waited = self._clock() - min(float(x.get("t") or 0) for x in batch)
-            body = self._attach_evidence(body, batch)
+            first_t = min(float(x.get("t") or 0) for x in batch)
+            waited = self._clock() - first_t
+            if (up := _evidence_uploader[0]) is not None:
+                try:
+                    got = up()
+                except Exception as exc:  # noqa: BLE001 - an upload must never hold the push
+                    got = {"errors": [f"{type(exc).__name__}: {exc}"], "url": ""}
+                got = got if isinstance(got, dict) else {}
+                if got.get("url"):
+                    when = datetime.fromtimestamp(first_t, tz=SERVER_TZ).strftime("%H:%M")
+                    body += "\n" + texts.evidence_link(got["url"], when, bool(got.get("truncated")))
+                elif errors := got.get("errors") or []:
+                    # On the push thread: this line is never pushed itself; the push carries the fact.
+                    log.info("证据上传失败：%s", "；".join(str(e) for e in errors))
+                    body += "\n" + texts.EVIDENCE_UPLOAD_FAILED
             try:
-                errs = self._deliver(title, body, waited)
+                group = getattr(self._notifier, "send_group", None)
+                if group is not None and ROBOT in (getattr(self._notifier, "channels", None) or ()) and waited < self._fallback_after:
+                    errs = group(title, body)
+                else:
+                    errs = self._notifier.send(title, body, alert=True)
             except Exception as exc:  # noqa: BLE001 - kept queued, tried again
                 errs = [f"{type(exc).__name__}: {exc}"]
             with self._cv:
@@ -814,59 +737,19 @@ class ErrorKindAlert(logging.Handler):
                     tries += 1
                 else:
                     del self._queue[:len(batch)]
-                    self._delivered(batch)
-                    self._refused = False
-                    tries, wait = 0, self._pace
+                    days: set[str] = set()
+                    for item in batch:
+                        day = str(item.get("first", ""))[:10]
+                        if isinstance(day_row := self._day(day).get(item.get("sig")), dict):
+                            day_row["pushed"] = int(day_row.get("pushed") or 0) + int(item.get("n") or 1)
+                            days.add(day)
+                    for day in days:
+                        self._save_day(day)
+                    self._refused, tries, wait = False, 0, self._pace
                 self._save_queue()
             if errs:
                 log.warning("报错没推到群里，%d 条留着，%.0f 秒后再推：%s", len(batch), wait, "；".join(errs))
             self._wake.wait(wait)
-
-    def _deliver(self, title: str, body: str, waited: float) -> list:
-        """The group robot alone while it is configured and the batch has not waited
-        FALLBACK_AFTER_S; otherwise the usual alarm route. -> errors ([] = delivered)."""
-        group = getattr(self._notifier, "send_group", None)
-        if group is not None and ROBOT in (getattr(self._notifier, "channels", None) or ()) \
-                and waited < self._fallback_after:
-            return group(title, body)
-        return self._notifier.send(title, body, alert=True)
-
-    def _delivered(self, batch: list[dict]) -> None:
-        days: set[str] = set()
-        for item in batch:
-            day = str(item.get("first", ""))[:10]
-            row = self._day(day).get(item.get("sig"))
-            if isinstance(row, dict):
-                row["pushed"] = int(row.get("pushed") or 0) + int(item.get("n") or 1)
-                days.add(day)
-        for day in days:
-            self._save_day(day)
-
-    def _attach_evidence(self, body: str, batch: list[dict]) -> str:
-        """Append 「日志：<链接>，出事时刻 HH:MM」 when today's relay.log upload landed
-        before the push; when it failed, the push says so in the same message
-        (texts.EVIDENCE_UPLOAD_FAILED) and the reasons go to relay.log. A failed upload
-        never holds a push back. Until 2026-10-11 the failure went to the daily report
-        only; the user forbade that at 17:43 (his words are in relay/USER-SWITCHES.txt's header)."""
-        up = _evidence_uploader[0]
-        if up is None:
-            return body
-        try:
-            got = up()
-        except Exception as exc:  # noqa: BLE001 - an upload must never hold the push
-            got = {"errors": [f"{type(exc).__name__}: {exc}"], "url": ""}
-        if not isinstance(got, dict):
-            got = {}
-        if got.get("url"):
-            from ark_relay.core.config import SERVER_TZ  # noqa: PLC0415
-            when = datetime.fromtimestamp(min(float(x.get("t") or 0) for x in batch),
-                                          tz=SERVER_TZ).strftime("%H:%M")
-            return body + "\n" + texts.evidence_link(got["url"], when, bool(got.get("truncated")))
-        if errors := got.get("errors") or []:
-            # On the push thread: this line is never pushed itself; the push carries the fact.
-            log.info("证据上传失败：%s", "；".join(str(e) for e in errors))
-            return body + "\n" + texts.EVIDENCE_UPLOAD_FAILED
-        return body
 
     def pending(self) -> list[dict]:
         """What is waiting to go out (copies)."""
@@ -883,8 +766,7 @@ class ErrorKindAlert(logging.Handler):
         exit."""
         deadline = self._clock() + timeout
         with self._cv:
-            while (self._queue or self._inflight) and not self._closed \
-                    and self._clock() < deadline:
+            while (self._queue or self._inflight) and not self._closed and self._clock() < deadline:
                 self._cv.wait(timeout=max(0.0, min(0.1, deadline - self._clock())))
             self._save_queue()
 
@@ -899,8 +781,7 @@ class ErrorKindAlert(logging.Handler):
 def install(notifier, shutting_down=lambda: False, state_dir=None, known=None, version=None) -> ErrorKindAlert:
     """Hook the handler onto the "ark" logger (every module logs as ark.<name>)."""
     h = ErrorKindAlert(notifier, shutting_down, state_dir, known, version)
-    _relay_poweroff[0] = shutting_down
-    _handler[0] = h
+    _relay_poweroff[0], _handler[0] = shutting_down, h
     logging.getLogger(ARK).addHandler(h)
     return h
 
@@ -908,16 +789,13 @@ def install(notifier, shutting_down=lambda: False, state_dir=None, known=None, v
 def drain(timeout: float = 3.0) -> None:
     """service.py calls this right before the hard exit: let the push thread deliver
     and persist, so nothing the group already got is re-sent at boot."""
-    h = _handler[0]
-    if h is not None:
+    if (h := _handler[0]) is not None:
         h.drain(timeout)
 
 
 def day_faults(state_dir, day: str) -> list[dict]:
     """The day's record kinds, oldest first: [{where, line, count, pushed, level, fixed_in, ...}]."""
-    if not state_dir:
-        return []
-    data = ErrorKindAlert._read(Path(state_dir) / DAY_DIR / f"{day}.json")
+    data = ErrorKindAlert._read(Path(state_dir) / DAY_DIR / f"{day}.json") if state_dir else None
     if not isinstance(data, dict):
         return []
     return sorted((r for r in data.values() if isinstance(r, dict)), key=lambda r: str(r.get("first", "")))

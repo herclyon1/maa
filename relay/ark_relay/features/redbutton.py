@@ -14,20 +14,15 @@ from pathlib import Path
 from ark_relay.core import config, texts, winproc
 from ark_relay.core.config import SERVER_TZ, atomic_write_text, quarantine_corrupt_file
 
-# The address has exactly one source; see config.mas_base()
-def _mas_api() -> str:
-    from ark_relay.core.config import mas_base  # noqa: PLC0415 - avoids an import cycle
-    return mas_base()
-
-
 def mas_post(path: str, body: "dict | None" = None, timeout: int = 20) -> dict:
     """POST `body` as JSON to the AUTO-MAS backend and return the decoded JSON reply.
 
     Every AUTO-MAS endpoint is POST, the read-only ones included (GET answers
     Method Not Allowed). snapshot.py reads through this too.
     """
+    from ark_relay.core.config import mas_base  # noqa: PLC0415 - avoids an import cycle
     req = urllib.request.Request(
-        _mas_api() + path, data=json.dumps(body or {}).encode(),
+        mas_base() + path, data=json.dumps(body or {}).encode(),
         headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:

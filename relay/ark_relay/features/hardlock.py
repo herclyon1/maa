@@ -98,10 +98,6 @@ _BAD_TEXT = _re.compile(
     r"|(?<![不别勿免毋无需须止])(?:你|他|用户)本人(?:点头|放行|同意|批|确认|验收)|逐项点头|从现在起|以后一定|保证不再")
 
 
-def _zero(x) -> bool:
-    return type(x) is int and x == 0
-
-
 def released_ok(rel, kind: str = "relay") -> bool:
     """Both steps of the user's unlock rule, checked field by field."""
     if not isinstance(rel, dict):
@@ -110,13 +106,13 @@ def released_ok(rel, kind: str = "relay") -> bool:
     if not isinstance(probs, list) or not probs:
         return False
     for p in probs:
-        if not isinstance(p, dict) or not _zero(p.get("rc")):
+        if not isinstance(p, dict) or type(p.get("rc")) is not int or p.get("rc") != 0:
             return False
         if not all(str(p.get(k) or "").strip() for k in ("problem", "fix", "test", "evidence")):
             return False
     if [x for x in LEDGERS.get(kind, LEDGER) if x not in {str(p.get("ledger_id") or "") for p in probs}]:
         return False
-    if not _zero(rel.get("unresolved")) or rel.get("confirmed_root_cured") is not True:
+    if type(rel.get("unresolved")) is not int or rel.get("unresolved") != 0 or rel.get("confirmed_root_cured") is not True:
         return False
     fixed = [str(x) for x in (rel.get("fixed_by") or []) if str(x).strip()]
     mains = [str(x) for x in (rel.get("main_sessions") or []) if str(x).strip()]
@@ -141,18 +137,18 @@ def active(state_dir, kind: str = "relay") -> bool:
         state_dir = os.environ.get("ARK_STATE_DIR") or (MACHINE_STATE if os.path.isdir(MACHINE_STATE) else "")
         if not state_dir:
             return False
-    path = Path(state_dir) / lock_file
-    sd_key = str(Path(state_dir))
+    path, sd_key = Path(state_dir) / lock_file, str(Path(state_dir))
+    def _err_once(tag: str, dbg: str, msg: str, exc: Exception) -> None:
+        ek = (sd_key, tag)
+        if ek not in _LOCK_ERR_SAID:
+            _LOCK_ERR_SAID.add(ek)
+            log.debug("%s（%s: %s），fail-closed 保守按硬锁生效处理", dbg, type(exc).__name__, exc)
+            log.error("%s，保守按硬锁生效处理", msg, exc_info=True)
     try:
         sticky = _store(state_dir).get("modes", mark)
         _LOCK_ERR_SAID.discard((sd_key, f"sticky:{mark}"))
     except Exception as exc:  # noqa: BLE001 - cannot tell whether it was ever locked: locked (fail-closed)
-        ek = (sd_key, f"sticky:{mark}")
-        if ek not in _LOCK_ERR_SAID:
-            _LOCK_ERR_SAID.add(ek)
-            log.debug("硬锁状态库读取失败（%s/%s：%s: %s），fail-closed 保守按硬锁生效处理",
-                      state_dir, mark, type(exc).__name__, exc)
-            log.error("硬锁状态库读取失败，保守按硬锁生效处理", exc_info=True)
+        _err_once(f"sticky:{mark}", f"硬锁状态库读取失败 {state_dir}/{mark}", "硬锁状态库读取失败", exc)
         sticky = {"unreadable": True}
     try:
         raw = path.read_text(encoding="utf-8-sig")
@@ -162,23 +158,13 @@ def active(state_dir, kind: str = "relay") -> bool:
         _LOCK_ERR_SAID.discard((sd_key, f"json:{lock_file}"))
         return bool(sticky)
     except OSError as exc:
-        ek = (sd_key, f"file:{lock_file}")
-        if ek not in _LOCK_ERR_SAID:
-            _LOCK_ERR_SAID.add(ek)
-            log.debug("硬锁文件 %s 读取失败（%s: %s），fail-closed 保守按硬锁生效处理",
-                      path, type(exc).__name__, exc)
-            log.error("硬锁文件读取失败，保守按硬锁生效处理", exc_info=True)
+        _err_once(f"file:{lock_file}", f"硬锁文件 {path} 读取失败", "硬锁文件读取失败", exc)
         return True
     try:
         data = json.loads(raw)
         _LOCK_ERR_SAID.discard((sd_key, f"json:{lock_file}"))
     except ValueError as exc:
-        ek = (sd_key, f"json:{lock_file}")
-        if ek not in _LOCK_ERR_SAID:
-            _LOCK_ERR_SAID.add(ek)
-            log.debug("硬锁文件 %s JSON 损坏（%s: %s），fail-closed 保守按硬锁生效处理",
-                      path, type(exc).__name__, exc)
-            log.error("硬锁文件内容损坏，保守按硬锁生效处理", exc_info=True)
+        _err_once(f"json:{lock_file}", f"硬锁文件 {path} JSON 损坏", "硬锁文件内容损坏", exc)
         data = None
     if isinstance(data, dict) and released_ok(data.get("release"), kind):
         if sticky:

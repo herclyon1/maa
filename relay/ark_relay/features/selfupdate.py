@@ -18,16 +18,16 @@ import logging
 import os
 import re
 import shutil
-import zipfile
-from io import BytesIO
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 
 from ark_relay.core.config import SERVER_TZ, atomic_write_bytes, quarantine_corrupt_file
-from ark_relay.core.statestore import StateCorruptError
+from ark_relay.core.statestore import StateCorruptError, StateStore
 
 log = logging.getLogger("ark.selfupdate")
 
@@ -47,9 +47,7 @@ def _cos():
     """The evidence bucket's client, or None when COS is not configured on this machine."""
     from ark_relay.features import evidence  # noqa: PLC0415
     keys = [os.environ.get(k, "") for k in ("COS_SECRET_ID", "COS_SECRET_KEY", "COS_BUCKET", "COS_REGION")]
-    if not all(keys):
-        return None
-    return evidence.Cos(*keys, prefix=COS_PREFIX)
+    return evidence.Cos(*keys, prefix=COS_PREFIX) if all(keys) else None
 
 
 def _cos_get(cos, key: str, timeout: int = COS_TIMEOUT) -> bytes | None:
@@ -76,46 +74,9 @@ def _cos_get(cos, key: str, timeout: int = COS_TIMEOUT) -> bytes | None:
     return None
 
 
-def _cos_manifest(cos, local_ver: int) -> tuple[dict | None, int] | None:
-    """What COS says about the latest deploy:
-    * None: COS could not be used (missing, refused, dead link, malformed);
-    * (None, N): COS answered and N is not newer than `local_ver`;
-    * (manifest, N): N is newer and its manifest checked out.
-    """
-    data = _cos_get(cos, COS_LATEST)
-    if data is None:
-        return None
-    try:
-        parsed_latest = json.loads(data)
-        ver = int(parsed_latest.get("version") or 0) if isinstance(parsed_latest, dict) else 0
-        if ver <= 0:
-            raise ValueError("missing version")
-    except (ValueError, TypeError, AttributeError):
-        log.warning("腾讯云上的最新版本号记录 latest.json 格式不对")
-        return None
-    if ver <= local_ver:
-        return None, ver
-    data = _cos_get(cos, f"{ver}/{MANIFEST}")
-    if data is None:
-        return None
-    try:
-        m = json.loads(data)
-    except json.JSONDecodeError:
-        log.warning("腾讯云上的更新清单 manifest.json 内容损坏，解析不出来")
-        return None
-    if not isinstance(m, dict) or not isinstance(m.get("files"), dict):
-        log.warning("腾讯云上的更新清单 manifest.json 缺少文件表，本次不更新")
-        return None
-    if _manifest_version(m) != ver:
-        log.warning("腾讯云上的 latest.json 说 v%s，清单里却是 v%s，不信它", ver, _manifest_version(m))
-        return None
-    return m, ver
-
-
 def _cos_bundle(cos, ver: int, files: dict, wanted: list[str]) -> dict[str, bytes] | None:
     """Every wanted file out of one bundle.zip on COS, each verified against the manifest."""
-    data = _cos_get(cos, f"{ver}/{COS_BUNDLE}", timeout=60)
-    if data is None:
+    if (data := _cos_get(cos, f"{ver}/{COS_BUNDLE}", timeout=60)) is None:
         return None
     out: dict[str, bytes] = {}
     try:
@@ -145,28 +106,11 @@ def _matches(data: bytes, want) -> bool:
     """Does `data` hash to `want`? 64 hex = SHA-256, 40 hex = SHA-1."""
     if not isinstance(want, str):
         return False
-    if len(want) == 64:
-        return hashlib.sha256(data).hexdigest() == want
-    if len(want) == 40:
-        return _sha1(data) == want
-    return False
+    return (hashlib.sha256(data).hexdigest() == want if len(want) == 64
+            else _sha1(data) == want if len(want) == 40 else False)
 
 
 _HEX = re.compile(r"[0-9a-f]+")
-
-
-def _expected_hashes(manifest: dict) -> "dict | None":
-    """The hash each file is checked against: `sha256` when present, else `files` (SHA-1)."""
-    files = manifest["files"]
-    s256 = manifest.get("sha256")
-    if s256 is None:
-        log.info("清单没有 SHA-256 表（旧格式），这一轮按 SHA-1 校验")
-        return files
-    if (not isinstance(s256, dict) or set(s256) != set(files)
-            or not all(isinstance(h, str) and len(h) == 64 and _HEX.fullmatch(h) for h in s256.values())):
-        log.warning("清单的 SHA-256 表和文件表对不上，这份清单不可信，本次不更新")
-        return None
-    return s256
 
 
 def _swap_in(src: Path, dst: Path) -> None:
@@ -186,16 +130,15 @@ def _safe_target(root: Path, rel: str) -> Path | None:
     target = (root / rel).resolve()
     try:
         target.relative_to(root.resolve())
+        return target
     except ValueError:
         return None
-    return target
 
 
 # ------------------------------------------------------------------ on-disk notes
 
 def _stored_version(root: Path, key: str, *, strict: bool = False) -> int:
     """state versions.<key> as int; strict=True propagates StateCorruptError/OSError."""
-    from ark_relay.core.statestore import StateStore  # noqa: PLC0415
     try:
         raw = StateStore(root / "state").get("versions", key)
     except (StateCorruptError, OSError):
@@ -238,8 +181,7 @@ def _rollback_floor(root: Path) -> int:
     if not raw:
         return 0
     try:
-        val = int(raw)
-        if val < 0:
+        if (val := int(raw)) < 0:
             raise ValueError("negative version")
         return val
     except ValueError:
@@ -282,13 +224,11 @@ def take_failure(root: Path) -> dict | None:
     return _take_note(_failure_path(root))
 
 
-def _record_failure(root: Path, reason: str, remote: int, local: int,
-                    pending: list[str]) -> None:
+def _record_failure(root: Path, reason: str, remote: int, local: int, pending: list[str]) -> None:
     try:
         _atomic_write(_failure_path(root), json.dumps({
             "reason": reason, "remote": remote, "local": local,
-            "files": pending[:12], "count": len(pending),
-            "at": datetime.now(tz=SERVER_TZ).isoformat(),
+            "files": pending[:12], "count": len(pending), "at": datetime.now(tz=SERVER_TZ).isoformat(),
         }, ensure_ascii=False).encode("utf-8"))
     except OSError:
         log.warning("记不下更新失败的原因", exc_info=True)
@@ -312,9 +252,7 @@ def take_announcement(root: Path) -> dict | None:
 
 def pending_announcement(root: Path) -> dict | None:
     """What to tell the user about a code update, or None if nothing new."""
-    note = take_announcement(root)
-    current = _applied_version(root)
-    announced = _stored_version(root, "announced")
+    note, current, announced = take_announcement(root), _applied_version(root), _stored_version(root, "announced")
     if note is None:
         if not current or current == announced:
             return None
@@ -326,7 +264,6 @@ def pending_announcement(root: Path) -> dict | None:
 def _remember_announced(root: Path, version: int) -> None:
     if not version:
         return
-    from ark_relay.core.statestore import StateStore  # noqa: PLC0415
     try:
         StateStore(root / "state").set("versions", "announced", str(version))
     except (StateCorruptError, OSError):
@@ -335,14 +272,12 @@ def _remember_announced(root: Path, version: int) -> None:
 
 def _record_announcement(root: Path, note: dict) -> None:
     try:
-        _atomic_write(_announce_path(root),
-                      json.dumps(note, ensure_ascii=False).encode("utf-8"))
+        _atomic_write(_announce_path(root), json.dumps(note, ensure_ascii=False).encode("utf-8"))
     except OSError:
         log.warning("记不下更新通知，本次更新不会有推送", exc_info=True)
 
 
 def _remember_version(root: Path, version: int) -> None:
-    from ark_relay.core.statestore import StateStore  # noqa: PLC0415
     try:
         StateStore(root / "state").set("versions", "code", str(version))
     except (StateCorruptError, OSError):
@@ -366,22 +301,14 @@ _NEW_FILE_SUFFIXES = (".py", ".md", ".txt", ".json")
 STAGING_DIR = ".selfupdate-staging"
 
 
-def _may_create(rel: str) -> bool:
-    return rel.endswith(_NEW_FILE_SUFFIXES)
-
-
 def _wanted_files(root: Path, files: dict) -> list[str]:
     """The files this round intends to change, worked out before any download."""
     wanted: list[str] = []
     for rel, want in sorted(files.items()):
-        target = _safe_target(root, rel)
-        if target is None:
+        if (target := _safe_target(root, rel)) is None:
             continue
-        if not target.exists():
-            if _may_create(rel):
-                wanted.append(rel)
-            continue
-        if not _matches(target.read_bytes(), want):
+        if (not target.exists() and rel.endswith(_NEW_FILE_SUFFIXES)) or (
+                target.exists() and not _matches(target.read_bytes(), want)):
             wanted.append(rel)
     return wanted
 
@@ -395,39 +322,30 @@ def _stage_files(root: Path, files: dict, remote_ver: int, local_ver: int,
     plan: list[tuple[str, Path]] = []
     wanted: list[str] = []
     for rel, want in sorted(files.items()):
-        target = _safe_target(root, rel)
-        if target is None:
+        if (target := _safe_target(root, rel)) is None:
             log.warning("更新清单里的路径越界，已忽略: %s", rel)
             continue
-        if not target.exists() and not _may_create(rel):
-            log.warning("清单里有本机没有的新文件 %s，不是源码文件，整轮更新放弃"
-                        "（这种文件只能由部署脚本送上来）", rel)
-            _record_failure(root, f"{rel}：清单里的新文件不是源码文件，自更新不创建它。"
-                            "请跑一次部署脚本补上",
-                            remote_ver, local_ver, wanted + [rel])
-            return None, wanted + [rel]
-        if target.exists() and _matches(target.read_bytes(), want):
-            continue
         if not target.exists():
+            if not rel.endswith(_NEW_FILE_SUFFIXES):
+                log.warning("清单里有本机没有的新文件 %s，不是源码文件，整轮更新放弃"
+                            "（这种文件只能由部署脚本送上来）", rel)
+                _record_failure(root, f"{rel}：清单里的新文件不是源码文件，自更新不创建它。请跑一次部署脚本补上",
+                                remote_ver, local_ver, wanted + [rel])
+                return None, wanted + [rel]
             log.info("清单里的新文件 %s 本机没有，这轮一起创建", rel)
+        elif _matches(target.read_bytes(), want):
+            continue
         plan.append((rel, target))
         wanted.append(rel)
     if not plan:
         return [], []
-
-    bodies: dict[str, bytes] = {}
-    if cos is not None and remote_ver:
-        got = _cos_bundle(cos, remote_ver, files, wanted)
-        if got is not None:
-            log.info("从腾讯云更新包里取到 %d 个文件", len(got))
-            bodies = got
-
-    missing = [rel for rel, _ in plan if rel not in bodies]
-    if missing:
-        log.warning("腾讯云更新包里拿不到 %d 个文件（例如 %s），本次不更新",
-                    len(missing), missing[0])
-        _record_failure(root, "腾讯云桶上的更新包拿不到或校验不对（原因见日志），"
-                        "本次不更新；下次开机会再试", remote_ver, local_ver, wanted)
+    bodies = (_cos_bundle(cos, remote_ver, files, wanted) or {}) if (cos is not None and remote_ver) else {}
+    if bodies:
+        log.info("从腾讯云更新包里取到 %d 个文件", len(bodies))
+    if missing := [rel for rel, _ in plan if rel not in bodies]:
+        log.warning("腾讯云更新包里拿不到 %d 个文件（例如 %s），本次不更新", len(missing), missing[0])
+        _record_failure(root, "腾讯云桶上的更新包拿不到或校验不对（原因见日志），本次不更新；下次开机会再试",
+                        remote_ver, local_ver, wanted)
         return None, wanted
     return [(rel, target, bodies[rel]) for rel, target in plan], wanted
 
@@ -442,17 +360,13 @@ def _unlisted(root: Path, listed) -> list[str]:
     top = root / PRUNE_ROOT
     if not keep or not top.is_dir():
         return []
-    keep_dirs = {PRUNE_ROOT}
-    for rel in keep:
-        parts = rel.split("/")[:-1]
-        keep_dirs.update("/".join(parts[:n]) for n in range(1, len(parts) + 1))
+    keep_dirs = {PRUNE_ROOT} | {"/".join(rel.split("/")[:n]) for rel in keep for n in range(1, rel.count("/") + 1)}
     out: list[str] = []
     for folder, dirs, names in os.walk(top):
         here = Path(folder).relative_to(root).as_posix()
         for name in sorted(dirs):
             full = Path(folder) / name
-            link = full.is_symlink() or getattr(full, "is_junction", lambda: False)()
-            if name == "__pycache__" or link:
+            if name == "__pycache__" or full.is_symlink() or getattr(full, "is_junction", lambda: False)():
                 dirs.remove(name)
             elif f"{here}/{name}" not in keep_dirs:
                 dirs.remove(name)
@@ -465,16 +379,6 @@ def _unlisted(root: Path, listed) -> list[str]:
 def _park(src: Path, dst: Path) -> None:
     """One unlisted file or directory out of the tree. Its own name so a test can make it fail."""
     os.replace(src, dst)
-
-
-def _has_preserved_pruned(stage: Path) -> bool:
-    pruned = stage / PRUNED_DIR
-    if not pruned.is_dir():
-        return False
-    try:
-        return any(pruned.iterdir())
-    except OSError:
-        return True
 
 
 def _clean_stage(stage: Path) -> None:
@@ -496,9 +400,15 @@ def _write_staged(root: Path, staged: list[tuple[str, Path, bytes]],
     from an earlier incomplete rollback.
     """
     stage = root / STAGING_DIR
-    if _has_preserved_pruned(stage):
-        log.error("暂存区 %s/%s 里还留着上次未恢复的旧文件备份，拒绝清空覆盖，暂停自动更新",
-                  STAGING_DIR, PRUNED_DIR)
+    pruned = stage / PRUNED_DIR
+    has_pruned = False
+    if pruned.is_dir():
+        try:
+            has_pruned = any(pruned.iterdir())
+        except OSError:
+            has_pruned = True
+    if has_pruned:
+        log.error("暂存区 %s/%s 里还留着上次未恢复的旧文件备份，拒绝清空覆盖，暂停自动更新", STAGING_DIR, PRUNED_DIR)
         _record_failure(root, "上次更新回滚时有旧文件备份留在暂存区未恢复，已暂停本次自动更新以防丢备份",
                         remote_ver, local_ver, wanted)
         return None
@@ -519,50 +429,43 @@ def _write_staged(root: Path, staged: list[tuple[str, Path, bytes]],
                         remote_ver, local_ver, wanted)
         return None
 
-    done = 0
-    doomed = _unlisted(root, listed) if listed else []
+    done, doomed = 0, (_unlisted(root, listed) if listed else [])
     parked: list[str] = []
     created_dirs: list[Path] = []
     try:
         for rel, target, _data in staged:
             # 记录本轮新建的父目录，回滚时可一并清净空目录
             cur = target.parent
-            missing_chain: list[Path] = []
             while cur != root and not cur.exists():
-                missing_chain.append(cur)
+                created_dirs.append(cur)
                 cur = cur.parent
             target.parent.mkdir(parents=True, exist_ok=True)
-            created_dirs.extend(missing_chain)
             _swap_in(stage / rel, target)
             done += 1
         for rel in doomed:
-            hold = stage / PRUNED_DIR / rel.rstrip("/")
+            hold = pruned / rel.rstrip("/")
             hold.parent.mkdir(parents=True, exist_ok=True)
             _park(root / rel.rstrip("/"), hold)
             parked.append(rel)
     except OSError:
         if done < len(staged):
-            rel = staged[done][0]
-            what = f"换上新代码时 {rel} 失败"
+            rel, what = staged[done][0], f"换上新代码时 {staged[done][0]} 失败"
             log.exception("把新文件 %s 换上去失败，已换上的 %d 个改回原样", rel, done)
         else:
             rel = doomed[len(parked)]
             what = f"新代码都换上了，清掉清单里已经没有的旧文件 {rel} 时失败"
-            log.exception("清掉清单里已经没有的 %s 失败，已换上的 %d 个改回原样，"
-                          "已挪走的 %d 处挪回去", rel, done, len(parked))
+            log.exception("清掉清单里已经没有的 %s 失败，已换上的 %d 个改回原样，已挪走的 %d 处挪回去",
+                          rel, done, len(parked))
         put_back = []
         for back_rel in reversed(parked):
             try:
-                os.replace(stage / PRUNED_DIR / back_rel.rstrip("/"), root / back_rel.rstrip("/"))
+                os.replace(pruned / back_rel.rstrip("/"), root / back_rel.rstrip("/"))
             except OSError:
                 log.exception("把 %s 挪回原处也失败了", back_rel)
                 put_back.append(back_rel)
         for (back_rel, target, _data), orig in zip(staged[:done], originals[:done], strict=True):
             try:
-                if orig is None:
-                    target.unlink(missing_ok=True)
-                else:
-                    _atomic_write(target, orig)
+                target.unlink(missing_ok=True) if orig is None else _atomic_write(target, orig)
             except OSError:
                 log.exception("把 %s 改回原样也失败了", back_rel)
                 put_back.append(back_rel)
@@ -576,8 +479,7 @@ def _write_staged(root: Path, staged: list[tuple[str, Path, bytes]],
         _record_failure(root, (f"{what}（磁盘或权限，或文件被占用），"
                                + (f"{'、'.join(put_back)} 没能改回原样，机器上新旧代码混着"
                                   if put_back else "已换上的都改回了原样")
-                               + "，本次不更新；下次开机会再试"),
-                        remote_ver, local_ver, wanted)
+                               + "，本次不更新；下次开机会再试"), remote_ver, local_ver, wanted)
         return None
     _clean_stage(stage)
     if parked:
@@ -585,31 +487,7 @@ def _write_staged(root: Path, staged: list[tuple[str, Path, bytes]],
     return [rel for rel, _target, _data in staged] + parked
 
 
-def _clear_pycache(root: Path) -> None:
-    """Remove compiled bytecode under `root` so the restart cannot run stale .pyc files."""
-    skipped: list[str] = []
-    try:
-        caches = list(root.rglob("__pycache__"))
-    except OSError:
-        log.info("扫描旧编译残留目录失败，跳过清理", exc_info=True)
-        return
-    for cache in caches:
-        try:
-            pycs = list(cache.glob("*.pyc"))
-        except OSError:
-            continue
-        for pyc in pycs:
-            try:
-                pyc.unlink(missing_ok=True)
-            except OSError:
-                skipped.append(pyc.name)
-    if skipped:
-        log.info("有 %d 个旧编译缓存文件删不掉，跳过：%s",
-                 len(skipped), "、".join(skipped[:5]))
-
-
-def check(root: Path, base_url: str = "",
-          budget_s: float = BUDGET_SECONDS) -> list[str]:
+def check(root: Path, base_url: str = "", budget_s: float = BUDGET_SECONDS) -> list[str]:
     """Fetch and apply any changed files from Tencent COS only.
 
     `base_url` and `budget_s` are kept for signature compatibility; overseas
@@ -618,8 +496,7 @@ def check(root: Path, base_url: str = "",
     del base_url, budget_s
     floor = _rollback_floor(root)
     if floor == _ROLLBACK_FLOOR_CORRUPT:
-        _record_failure(root, "回滚版本防线文件损坏或读不出来，已暂停自动更新以免装回坏版本",
-                        0, 0, [])
+        _record_failure(root, "回滚版本防线文件损坏或读不出来，已暂停自动更新以免装回坏版本", 0, 0, [])
         return []
     try:
         applied = _stored_version(root, "code", strict=True)
@@ -627,9 +504,7 @@ def check(root: Path, base_url: str = "",
         log.error("状态库读不出当前代码版本号，暂停本次自动更新以免误判版本", exc_info=True)
         _record_failure(root, "状态库读不出当前代码版本号，已暂停本次自动更新", 0, floor, [])
         return []
-    local_ver = max(applied, floor)
-
-    cos = None
+    local_ver, cos = max(applied, floor), None
     try:
         cos = _cos()
     except Exception:
@@ -639,41 +514,75 @@ def check(root: Path, base_url: str = "",
         _record_failure(root, "腾讯云桶没配置好，这次没法更新", 0, local_ver, [])
         return []
 
-    found = _cos_manifest(cos, local_ver)
-    if found is None:
-        log.warning("腾讯云上拿不到最新一次部署清单，本次不更新，下次开机再试")
-        _record_failure(root, "腾讯云桶上拿不到这次部署的清单（原因见日志），"
-                        "本次不更新；下次开机会再试", 0, local_ver, [])
-        return []
-    manifest, cos_ver = found
+    manifest, cos_ver = None, 0
+    if (latest_raw := _cos_get(cos, COS_LATEST)) is not None:
+        try:
+            parsed = json.loads(latest_raw)
+            cos_ver = int(parsed.get("version") or 0) if isinstance(parsed, dict) else 0
+            if cos_ver <= 0:
+                raise ValueError("missing version")
+        except (ValueError, TypeError, AttributeError):
+            log.warning("腾讯云上的最新版本号记录 latest.json 格式不对")
+            cos_ver = 0
+        if cos_ver and cos_ver <= local_ver:
+            log.info("腾讯云上最新一次部署是 v%s，本机 v%s，已是最新", cos_ver, local_ver)
+            _clear_failure(root)    # up to date means nothing is outstanding
+            return []
+        if cos_ver and (m_raw := _cos_get(cos, f"{cos_ver}/{MANIFEST}")) is not None:
+            try:
+                m = json.loads(m_raw)
+            except json.JSONDecodeError:
+                log.warning("腾讯云上的更新清单 manifest.json 内容损坏，解析不出来")
+            else:
+                if not isinstance(m, dict) or not isinstance(m.get("files"), dict):
+                    log.warning("腾讯云上的更新清单 manifest.json 缺少文件表，本次不更新")
+                elif _manifest_version(m) != cos_ver:
+                    log.warning("腾讯云上的 latest.json 说 v%s，清单里却是 v%s，不信它", cos_ver, _manifest_version(m))
+                else:
+                    manifest = m
     if manifest is None:
-        log.info("腾讯云上最新一次部署是 v%s，本机 v%s，已是最新", cos_ver, local_ver)
-        _clear_failure(root)    # up to date means nothing is outstanding
+        log.warning("腾讯云上拿不到最新一次部署清单，本次不更新，下次开机再试")
+        _record_failure(root, "腾讯云桶上拿不到这次部署的清单（原因见日志），本次不更新；下次开机会再试", 0, local_ver, [])
         return []
     log.info("腾讯云上有新版 v%s（本机 v%s）", cos_ver, local_ver)
 
-    remote_ver = _manifest_version(manifest)
-    files = _expected_hashes(manifest)
-    if files is None:
-        _record_failure(root, "这次部署的清单自相矛盾（SHA-256 表和文件表对不上），本次不更新",
-                        remote_ver, local_ver, [])
+    remote_ver, files, s256 = _manifest_version(manifest), manifest["files"], manifest.get("sha256")
+    if s256 is None:
+        log.info("清单没有 SHA-256 表（旧格式），这一轮按 SHA-1 校验")
+    elif (not isinstance(s256, dict) or set(s256) != set(files)
+          or not all(isinstance(h, str) and len(h) == 64 and _HEX.fullmatch(h) for h in s256.values())):
+        log.warning("清单的 SHA-256 表和文件表对不上，这份清单不可信，本次不更新")
+        _record_failure(root, "这次部署的清单自相矛盾（SHA-256 表和文件表对不上），本次不更新", remote_ver, local_ver, [])
         return []
+    else:
+        files = s256
 
     if _is_downgrade(remote_ver, local_ver):
-        log.warning("拿到的清单更旧（v%s < 本机 v%s，0 表示没有版本号），本次不更新",
-                    remote_ver, local_ver)
+        log.warning("拿到的清单更旧（v%s < 本机 v%s，0 表示没有版本号），本次不更新", remote_ver, local_ver)
         return []
-
     staged, wanted = _stage_files(root, files, remote_ver, local_ver, cos)
     if staged is None:
         return []
-
     updated = _write_staged(root, staged, remote_ver, local_ver, wanted, listed=set(files))
     if updated is None:
         return []
 
     if updated:
-        _clear_pycache(root)
+        skipped: list[str] = []
+        try:
+            for cache in root.rglob("__pycache__"):
+                try:
+                    for pyc in cache.glob("*.pyc"):
+                        try:
+                            pyc.unlink(missing_ok=True)
+                        except OSError:
+                            skipped.append(pyc.name)
+                except OSError:
+                    continue
+        except OSError:
+            log.info("扫描旧编译残留目录失败，跳过清理", exc_info=True)
+        if skipped:
+            log.info("有 %d 个旧编译缓存文件删不掉，跳过：%s", len(skipped), "、".join(skipped[:5]))
         log.info("代码已更新 %d 个文件: %s", len(updated), "、".join(updated))
     if remote_ver:
         _remember_version(root, remote_ver)

@@ -90,14 +90,6 @@ _VERSION_MARKER = "Games.exe"
 WAIT_MIN_S = 60
 
 
-def _is_game(prog: str) -> bool:
-    return PureWindowsPath(str(prog or "")).name.lower() == GAME_EXE.lower()
-
-
-def _ours(action: dict) -> bool:
-    return TRAMPOLINE in str(action.get("args") or "")
-
-
 def remove_preactions(doc: dict) -> "tuple[bool, list[dict]]":
     """Drop the relay's helper preAction (the trampoline in its args, whatever its id) from
     every instance, in place; AUTO-MAS's and anything else stay. (changed, removed)."""
@@ -105,13 +97,9 @@ def remove_preactions(doc: dict) -> "tuple[bool, list[dict]]":
     for inst in doc.get("instances") or []:
         if not isinstance(inst, dict) or not isinstance(inst.get("preActions"), list):
             continue
-        removed += [a for a in inst["preActions"] if isinstance(a, dict) and _ours(a)]
-        inst["preActions"] = [a for a in inst["preActions"] if not (isinstance(a, dict) and _ours(a))]
+        removed += [a for a in inst["preActions"] if isinstance(a, dict) and TRAMPOLINE in str(a.get("args") or "")]
+        inst["preActions"] = [a for a in inst["preActions"] if not (isinstance(a, dict) and TRAMPOLINE in str(a.get("args") or ""))]
     return bool(removed), removed
-
-
-def _has_version_dir(root: PureWindowsPath) -> bool:
-    return any(_is_file(str(PureWindowsPath(d) / _VERSION_MARKER)) for d in _subdirs(str(root)))
 
 
 def launcher_for(game_path: str, launcher_path: str = "") -> "PureWindowsPath | None":
@@ -127,14 +115,11 @@ def launcher_for(game_path: str, launcher_path: str = "") -> "PureWindowsPath | 
             p = p.parent.parent / _LAUNCHER_EXE
             return p if _is_file(str(p)) else None
         return p
-    if not str(game_path or "").strip():
-        return None
-    game = PureWindowsPath(str(game_path).strip())
-    if not _is_file(str(game)):
+    if not (raw := str(game_path or "").strip()) or not _is_file(str(game := PureWindowsPath(raw))):
         return None
     for ancestor in game.parents:
         cand = ancestor / _LAUNCHER_EXE
-        if _is_file(str(cand)) and _has_version_dir(ancestor):
+        if _is_file(str(cand)) and any(_is_file(str(PureWindowsPath(d) / _VERSION_MARKER)) for d in _subdirs(str(ancestor))):
             return cand
     return None
 
@@ -149,42 +134,20 @@ def trampoline_text(code_root: Path) -> str:
             "sys.exit(efstart.main(['--home', str(Path(__file__).resolve().parent)] + sys.argv[1:]))\n")
 
 
-def _write_if_changed(f: Path, text: str) -> bool:
-    """Write `text` (ASCII or UTF-8) byte for byte; False when the file already holds it."""
-    data = text.encode("utf-8")
-    try:
-        if f.is_file() and f.read_bytes() == data:
-            return False
-    except OSError:
-        pass
-    atomic_write_bytes(f, data)
-    return True
-
-
-def _mas_script(reply) -> "dict | None":
-    data = reply.get("data") if isinstance(reply, dict) else None
-    for sc in (data or {}).values() if isinstance(data, dict) else ():
-        if isinstance(sc, dict) and str((sc.get("Info") or {}).get("Name") or "").lower() == "maaend":
-            return sc
-    return None
-
-
 def _game_path(cfg, target: dict, mas_game: str, master: "dict | None") -> "Path | None":
     """Endfield.exe's path, never guessed: what was recorded, else AUTO-MAS's Game.Path,
     else the master's preAction, else what MXU saved as its connected program."""
     original = target.get("original") or {}
-    cands = [str(target.get("game") or ""), str(original.get("game_path") or ""), mas_game]
-    for inst in (master or {}).get("instances") or []:
-        for a in (inst.get("preActions") or []) if isinstance(inst, dict) else []:
-            if isinstance(a, dict):
-                cands.append(str(a.get("program") or ""))
+    cands = [str(target.get("game") or ""), str(original.get("game_path") or ""), mas_game,
+             *(str(a.get("program") or "") for inst in (master or {}).get("instances") or [] if isinstance(inst, dict)
+               for a in inst.get("preActions") or [] if isinstance(a, dict))]
     for c in cands:
-        if _is_game(c):
+        if PureWindowsPath(c).name.lower() == GAME_EXE.lower():
             return Path(c)
     if cfg.maaend_dir:
         from ark_relay.features.collect_retry import _game_exe  # noqa: PLC0415
         g = _game_exe(Path(cfg.maaend_dir))
-        if g and _is_game(str(g)):
+        if g and PureWindowsPath(str(g)).name.lower() == GAME_EXE.lower():
             return g
     return None
 
@@ -193,21 +156,13 @@ def _clean_master(mfile: "Path | None", master: "dict | None") -> "tuple[bool, l
     """Remove the relay's helper preAction from the MaaEnd master, backed up and read back."""
     if master is None:
         return False, ["MaaEnd 母本找不到，没能确认里面不再有中继的开游戏助手"]
-    changed, _removed = remove_preactions(master)
-    if not changed:
+    if not remove_preactions(master)[0]:
         return True, []
     bak = backup_file(mfile, "efstart")
     atomic_write_text(mfile, json.dumps(master, ensure_ascii=False, indent=2))
     if remove_preactions(json.loads(mfile.read_text(encoding="utf-8")))[0]:
         return False, [f"MaaEnd 母本里中继的开游戏助手删了读出来还在，{bak.name} 是原样"]
     return True, [f"MaaEnd 母本里中继的开游戏助手已删掉，开游戏交给调度程序（原文件备份 {bak.name}）"]
-
-
-def _read_master(mfile: "Path | None") -> "tuple[dict | None, str]":
-    try:
-        return (json.loads(mfile.read_text(encoding="utf-8")) if mfile and mfile.is_file() else None), ""
-    except (OSError, ValueError) as exc:
-        return None, f"MaaEnd 母本读不了（{mfile}：{exc}）"
 
 
 def install(cfg, *, pythonw: "Path | None" = None, code_root: "Path | None" = None) -> "tuple[bool, list[str]]":
@@ -227,11 +182,21 @@ def install(cfg, *, pythonw: "Path | None" = None, code_root: "Path | None" = No
     import ark_relay  # noqa: PLC0415
     root = code_root or Path(ark_relay.__file__).resolve().parents[1]
     trampoline = home / TRAMPOLINE
-    if _write_if_changed(trampoline, trampoline_text(root)):
+    tdata = trampoline_text(root).encode("utf-8")
+    try:
+        same_tramp = trampoline.is_file() and trampoline.read_bytes() == tdata
+    except OSError:
+        same_tramp = False
+    if not same_tramp:
+        atomic_write_bytes(trampoline, tdata)
         notes.append(f"开游戏助手的入口已指向 {root}")
 
     mfile = mastercfg.maaend_master(cfg.automas_dir)
-    master, unreadable = _read_master(mfile)
+    master, unreadable = None, ""
+    try:
+        master = json.loads(mfile.read_text(encoding="utf-8")) if mfile and mfile.is_file() else None
+    except (OSError, ValueError) as exc:
+        unreadable = f"MaaEnd 母本读不了（{mfile}：{exc}）"
     if unreadable:
         ok = False
         notes.append(unreadable)
@@ -240,7 +205,9 @@ def install(cfg, *, pythonw: "Path | None" = None, code_root: "Path | None" = No
         notes += master_notes
 
     reply, why = commands._backend_scripts()
-    script = _mas_script(reply) if reply is not None else None
+    rdata = reply.get("data") if isinstance(reply, dict) else None
+    script = next((sc for sc in (rdata or {}).values() if isinstance(sc, dict)
+                   and str((sc.get("Info") or {}).get("Name") or "").lower() == "maaend"), None) if isinstance(rdata, dict) else None
     game_cfg = dict((script or {}).get("Game") or {})
     mas_game = str(game_cfg.get("Path") or "")
     if reply is None:
@@ -503,7 +470,6 @@ def _read_json(f: Path) -> dict:
 
 
 def _write_json(f: Path, data: dict) -> None:
-    from ark_relay.core.config import atomic_write_text  # noqa: PLC0415
     try:
         atomic_write_text(Path(f), json.dumps(data, ensure_ascii=False, indent=1))
     except OSError:

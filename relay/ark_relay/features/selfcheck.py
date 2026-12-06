@@ -27,18 +27,18 @@ instead, so the daily report says the shift went unchecked.
 """
 from __future__ import annotations
 
-import logging
 import hashlib
 import json
+import logging
 import os
 import re
-import threading
 import subprocess
 import sys
-from datetime import datetime, timedelta, timezone
-from ark_relay.core import config as names, texts
-from pathlib import Path, PureWindowsPath
+import threading
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path, PureWindowsPath
+from ark_relay.core import config as names, texts
 
 _log_shiftcheck = logging.getLogger("ark.shiftcheck")
 
@@ -53,36 +53,34 @@ def judge(annihilation_line: "str | None", skip_armed: "bool | None", debug_on: 
     """The four items from what was read. `annihilation_line` is switch_off_line's text
     ('' when the switch is fine, None when it could not be read); `skip_armed` /
     `debug_until` None: the state store could not be read - not known, so not 「对」."""
-    out: list[Check] = []
-    out.append(Check(texts.SHIFTCHECK_ANNIHILATION, None if annihilation_line is None else not annihilation_line,
-                     texts.SHIFTCHECK_ANNIHILATION_UNREAD if annihilation_line is None else annihilation_line))
+    still = [w for w in windows if isinstance(w, dict) and w.get("until") is None]
     # Items 2 and 3 are switches the owner sets himself (USER-SWITCHES.txt): on, they
     # hold (ok) and carry a detail, which summary prints as a note, never as 「不对」.
-    if skip_armed is None:
-        out.append(Check(texts.SHIFTCHECK_SKIP, False, texts.SHIFTCHECK_STATE_UNREAD))
-    else:
-        out.append(Check(texts.SHIFTCHECK_SKIP, True, texts.SHIFTCHECK_SKIP_ON if skip_armed else ""))
-    if debug_until is None:
-        out.append(Check(texts.SHIFTCHECK_DEBUG, False, texts.SHIFTCHECK_STATE_UNREAD))
-    else:
-        out.append(Check(texts.SHIFTCHECK_DEBUG, True, texts.shiftcheck_debug_on(debug_until) if debug_on else ""))
-    still = [w for w in windows if isinstance(w, dict) and w.get("until") is None]
-    out.append(Check(texts.SHIFTCHECK_TEST_WINDOW, not still,
-                     f"{str(still[0].get('since') or '') or '时刻没记'} 起开着，这期间跑的记录不进日报正文" if still else ""))
-    return out
+    return [
+        Check(texts.SHIFTCHECK_ANNIHILATION, None if annihilation_line is None else not annihilation_line,
+              texts.SHIFTCHECK_ANNIHILATION_UNREAD if annihilation_line is None else annihilation_line),
+        Check(texts.SHIFTCHECK_SKIP, skip_armed is not None,
+              texts.SHIFTCHECK_STATE_UNREAD if skip_armed is None else (texts.SHIFTCHECK_SKIP_ON if skip_armed else "")),
+        Check(texts.SHIFTCHECK_DEBUG, debug_until is not None,
+              texts.SHIFTCHECK_STATE_UNREAD if debug_until is None else (texts.shiftcheck_debug_on(debug_until) if debug_on else "")),
+        Check(texts.SHIFTCHECK_TEST_WINDOW, not still,
+              f"{str(still[0].get('since') or '') or '时刻没记'} 起开着，这期间跑的记录不进日报正文" if still else ""),
+    ]
 
 
 def summary(shift: str, checks: list[Check]) -> str:
-    bad = [(c.name, c.detail) for c in checks if c.ok is False]
-    unread = [(c.name, c.detail) for c in checks if c.ok is None]
-    notes = [(c.name, c.detail) for c in checks if c.ok is True and c.detail]
-    return texts.shiftcheck_summary(shift, len(checks), bad, unread, notes)
+    return texts.shiftcheck_summary(
+        shift, len(checks),
+        [(c.name, c.detail) for c in checks if c.ok is False],
+        [(c.name, c.detail) for c in checks if c.ok is None],
+        [(c.name, c.detail) for c in checks if c.ok is True and c.detail],
+    )
 
 
 def read(eng, now: datetime) -> list[Check]:
     """Read the four items on the machine and judge them."""
-    from ark_relay.features import modes  # noqa: PLC0415
-    from ark_relay.features import report  # noqa: PLC0415
+    from ark_relay.core.statestore import StateCorruptError  # noqa: PLC0415
+    from ark_relay.features import modes, report  # noqa: PLC0415
     state_dir = eng.cfg.state_dir
     gate = getattr(eng, "_annihilation", None)
     try:
@@ -90,7 +88,6 @@ def read(eng, now: datetime) -> list[Check]:
     except Exception as exc:  # noqa: BLE001 - an unreadable switch is a 「判不了」, not a crash
         _log_shiftcheck.warning("收工体检：剿灭开关读不到（%s: %s）", type(exc).__name__, exc)
         ann = None
-    from ark_relay.core.statestore import StateCorruptError  # noqa: PLC0415
     try:
         armed = modes.skip_armed(state_dir)
     except StateCorruptError as exc:
@@ -112,9 +109,7 @@ def finished_shift(eng, now: datetime) -> "dict | None":
     it), or None when none has (the same test the shutdown decision uses)."""
     from ark_relay.features import shutdown  # noqa: PLC0415
     booted = eng._boot_time(now)
-    if booted is None:
-        return None
-    shift = shutdown._shift_queues(eng, now, booted)
+    shift = shutdown._shift_queues(eng, now, booted) if booted is not None else None
     if not shift:
         return None
     last = max(shift, key=lambda q: q["due"])
@@ -130,13 +125,10 @@ def finished_shift(eng, now: datetime) -> "dict | None":
         said = f"{last['due'].isoformat()} {why}"
         if _last_unjudged[0] != said:
             _last_unjudged[0] = said
-            _log_shiftcheck.info("%s%s）这班没查：%s", texts.SHIFTCHECK_HEAD, _shift_name(last), why)
+            shift_name = names.canonical(str(last.get("name") or "")).strip("?") or (
+                names.MORNING if last["due"].hour < 12 else names.EVENING)   # plan gives "?" for no name
+            _log_shiftcheck.info("%s%s）这班没查：%s", texts.SHIFTCHECK_HEAD, shift_name, why)
     return None
-
-
-def _shift_name(last: dict) -> str:
-    return names.canonical(str(last.get("name") or "")).strip("?") or (
-        names.MORNING if last["due"].hour < 12 else names.EVENING)   # plan gives "?" for no name
 
 
 def maybe_run(eng, now: datetime) -> "list[Check] | None":
@@ -146,11 +138,11 @@ def maybe_run(eng, now: datetime) -> "list[Check] | None":
         last = finished_shift(eng, now)
         if last is None:
             return None
-        key = last["due"].isoformat()
-        store = eng.state.store
+        key, store = last["due"].isoformat(), eng.state.store
         if store.get("marks", MARK) == key:
             return None
-        shift = _shift_name(last)
+        shift = names.canonical(str(last.get("name") or "")).strip("?") or (
+            names.MORNING if last["due"].hour < 12 else names.EVENING)
     except Exception as exc:  # noqa: BLE001
         # Asked again on every tick: logged once per distinct failure, not once a tick.
         why = f"{type(exc).__name__}: {exc}"
@@ -173,10 +165,7 @@ def maybe_run(eng, now: datetime) -> "list[Check] | None":
         store.set("marks", MARK, key)       # marked once the shift is judged
     except Exception:  # noqa: BLE001 - the verdict below still goes out
         _log_shiftcheck.warning("收工体检：这班查过的记号没写进状态记录，下一轮会再查一次", exc_info=True)
-    if all(c.ok is True for c in checks):
-        _log_shiftcheck.info(summary(shift, checks))
-    else:
-        _log_shiftcheck.warning(summary(shift, checks))
+    (_log_shiftcheck.info if all(c.ok is True for c in checks) else _log_shiftcheck.warning)(summary(shift, checks))
     return checks
 
 
@@ -231,22 +220,16 @@ def mask_text(s: str) -> str:
     return UID_RE.sub(lambda m: m.group(1) + ("UIDREDACT" * 4)[:len(m.group(2))], s)
 
 
-def secret_key(key: str) -> bool:
-    k = key.lower()
-    return not any(a in k for a in KEY_ALLOW) and any(h in k for h in KEY_HINTS)
-
-
 def mask_json(obj):
     """A JSON value with every secret-named non-empty string replaced by MASK
     (scripts/mac/redact.py walk) and every other string through mask_text."""
     if isinstance(obj, dict):
-        return {k: (MASK if secret_key(str(k)) and isinstance(v, str) and v else mask_json(v))
-                for k, v in obj.items()}
+        return {k: (MASK if isinstance(v, str) and v and (kl := str(k).lower())
+                    and not any(a in kl for a in KEY_ALLOW) and any(h in kl for h in KEY_HINTS)
+                    else mask_json(v)) for k, v in obj.items()}
     if isinstance(obj, list):
         return [mask_json(v) for v in obj]
-    if isinstance(obj, str):
-        return mask_text(obj)
-    return obj
+    return mask_text(obj) if isinstance(obj, str) else obj
 
 
 # ---------------------------------------------------------------- the file
@@ -257,6 +240,10 @@ _st: dict = {"dir": None, "automas_dir": None, "day": None, "size": 0, "full": F
 
 def _now(now: "datetime | None") -> datetime:
     return (now or datetime.now(timezone.utc)).astimezone(BEIJING)
+
+
+def _err(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {exc}"[:_ERROR_CAP]
 
 
 def install(state_dir, automas_dir=None, now: "datetime | None" = None) -> None:
@@ -281,139 +268,86 @@ def _write(rec: dict, now: "datetime | None") -> None:
     """Append one line to the day's file; opening a new day prunes old files and adds
     the config snapshot when the day has none."""
     t = _now(now)
-    day = t.strftime("%Y%m%d")
-    stamp = t.isoformat(timespec="milliseconds")
+    day, stamp = t.strftime("%Y%m%d"), t.isoformat(timespec="milliseconds")
     with _lock:
-        if _st["dir"] is None:
+        d = _st["dir"]
+        if d is None:
             return
         if _st["day"] != day:
-            _open_day(day, t)
-        lines = [_line({"t": stamp, **rec})]
+            d.mkdir(parents=True, exist_ok=True)
+            p = d / f"{day}.jsonl"
+            size, full, has_config, last, events = 0, False, False, {}, set()
+            if p.exists():
+                data = p.read_bytes()
+                if data and not data.endswith(b"\n"):
+                    # A line cut by a power-off: end it, so the next line starts a line of its own.
+                    with open(p, "ab") as f:
+                        f.write(b"\n")
+                    data += b"\n"
+                size, full, has_config = len(data), b'"kind":"truncated"' in data[-200:], b'"kind":"config"' in data
+                for ln in data.splitlines():
+                    try:
+                        r = json.loads(ln)
+                        if r.get("kind") in ("mas", "web"):
+                            k = (r["kind"], r.get("path") or r.get("url"),
+                                 json.dumps(r.get("req"), sort_keys=True, ensure_ascii=False))
+                            fp = (f"error|{r.get('status')}|{str(r['error']).split(':', 1)[0]}"
+                                  if "error" in r else f"{r.get('status')}|{r['sha256']}")
+                            last[k] = {"fp": fp, "seen": datetime.fromisoformat(r["t"]), "n": 0}
+                        elif r.get("kind") == "syslog":
+                            events.update(hashlib.sha256(mask_text(x).encode("utf-8")).hexdigest()
+                                          for x in r.get("events") or [])
+                    except (ValueError, TypeError, KeyError, AttributeError):
+                        continue
+            _st.update(day=day, size=size, full=full, last=last, events=events, config=has_config)
+            oldest = (t - timedelta(days=KEEP_DAYS - 1)).strftime("%Y%m%d")
+            for old_p in d.iterdir():
+                if (m := _DAY_FILE.match(old_p.name)) and m.group(1) < oldest:
+                    try:
+                        old_p.unlink()
+                    except OSError as exc:
+                        _log_tape.debug("tape: cannot delete %s: %s", old_p, exc)
+        recs = [{"t": stamp, **rec}]
         if not _st["config"]:
             _st["config"] = True
-            lines += [_line({"t": stamp, **c}) for c in _config_records()]
-        for ln in lines:
-            _append(ln, stamp)
+            if (base := _st["automas_dir"]) is not None:
+                for name in CONFIG_FILES:
+                    cp = base / "config" / name
+                    try:
+                        raw = cp.read_bytes()
+                        mt = datetime.fromtimestamp(cp.stat().st_mtime, BEIJING).isoformat(timespec="seconds")
+                        recs.append({"t": stamp, "kind": "config", "file": name, "mtime": mt,
+                                     "len": len(raw), "sha256": hashlib.sha256(raw).hexdigest(), **_content(raw)})
+                    except OSError as exc:
+                        recs.append({"t": stamp, "kind": "config", "file": name, "error": _err(exc)})
+        for item in recs:
+            _append(d, day, item, stamp)
 
 
-def _line(rec: dict) -> str:
-    return mask_text(json.dumps(rec, ensure_ascii=False, separators=(",", ":"))) + "\n"
-
-
-def _open_day(day: str, t: datetime) -> None:
-    d = _st["dir"]
-    d.mkdir(parents=True, exist_ok=True)
-    p = d / f"{day}.jsonl"
-    size, full, has_config, last, events = 0, False, False, {}, set()
-    if p.exists():
-        data = p.read_bytes()
-        if data and not data.endswith(b"\n"):
-            # A line cut by a power-off: end it, so the next line starts a line of its own.
-            with open(p, "ab") as f:
-                f.write(b"\n")
-            data += b"\n"
-        size = len(data)
-        full = b'"kind":"truncated"' in data[-200:]
-        has_config = b'"kind":"config"' in data
-        last, events = _known(data)
-    _st.update(day=day, size=size, full=full, last=last, events=events, config=has_config)
-    _prune(d, t)
-
-
-def _known(data: bytes) -> "tuple[dict, set]":
-    """What an earlier boot already put on today's tape: the last answer per request
-    and the System log events, so a restart does not write them all again."""
-    last: dict = {}
-    events: set = set()
-    for ln in data.splitlines():
-        try:
-            rec = json.loads(ln)
-            if rec.get("kind") in ("mas", "web"):
-                last[_key(rec)] = {"fp": _fingerprint(rec), "seen": datetime.fromisoformat(rec["t"]), "n": 0}
-            elif rec.get("kind") == "syslog":
-                events.update(_sha(x) for x in rec.get("events") or [])
-        except (ValueError, TypeError, KeyError, AttributeError):
-            continue
-    return last, events
-
-
-def _prune(d: Path, t: datetime) -> None:
-    oldest = (t - timedelta(days=KEEP_DAYS - 1)).strftime("%Y%m%d")
-    for p in d.iterdir():
-        m = _DAY_FILE.match(p.name)
-        if m and m.group(1) < oldest:
-            try:
-                p.unlink()
-            except OSError as exc:
-                _log_tape.debug("tape: cannot delete %s: %s", p, exc)
-
-
-def _append(line: str, stamp: str) -> None:
+def _append(d: Path, day: str, item: dict, stamp: str) -> None:
     if _st["full"]:
         return
+    line = mask_text(json.dumps(item, ensure_ascii=False, separators=(",", ":"))) + "\n"
     n = len(line.encode("utf-8"))
     if _st["size"] + n > DAY_CAP_BYTES:
-        line = _line({"t": stamp, "kind": "truncated", "cap": DAY_CAP_BYTES})
-        _st["full"] = True
-        n = len(line.encode("utf-8"))
-    with open(_st["dir"] / f"{_st['day']}.jsonl", "a", encoding="utf-8", newline="\n") as f:
+        line = mask_text(json.dumps({"t": stamp, "kind": "truncated", "cap": DAY_CAP_BYTES},
+                                    ensure_ascii=False, separators=(",", ":"))) + "\n"
+        _st["full"], n = True, len(line.encode("utf-8"))
+    with open(d / f"{day}.jsonl", "a", encoding="utf-8", newline="\n") as f:
         f.write(line)
     _st["size"] += n
 
 
-def _config_records() -> list[dict]:
-    base = _st["automas_dir"]
-    if base is None:
-        return []
-    out = []
-    for name in CONFIG_FILES:
-        p = base / "config" / name
-        try:
-            raw = p.read_bytes()
-            mt = datetime.fromtimestamp(p.stat().st_mtime, BEIJING).isoformat(timespec="seconds")
-        except OSError as exc:
-            out.append({"kind": "config", "file": name, "error": _err(exc)})
-            continue
-        out.append({"kind": "config", "file": name, "mtime": mt, **_body(raw)})
-    return out
-
-
 # ---------------------------------------------------------------- what gets recorded
-def _err(exc: BaseException) -> str:
-    return f"{type(exc).__name__}: {exc}"[:_ERROR_CAP]
-
-
-def _bytes(raw) -> bytes:
-    return raw.encode("utf-8") if isinstance(raw, str) else bytes(raw or b"")
-
-
-def _body(raw) -> dict:
-    """A received body: len, sha256 of the whole, and the content (_content)."""
-    raw = _bytes(raw)
-    return {"len": len(raw), "sha256": hashlib.sha256(raw).hexdigest(), **_content(raw)}
-
-
 def _content(raw: bytes) -> dict:
     """The content as `json` / `text`, or an `excerpt` with `cut` past BODY_CAP."""
-    out: dict = {}
     text = raw.decode("utf-8-sig", "replace")
     if len(raw) > BODY_CAP:
-        out["excerpt"] = mask_text(text[:BODY_CAP])
-        out["cut"] = True
-        return out
+        return {"excerpt": mask_text(text[:BODY_CAP]), "cut": True}
     try:
-        out["json"] = mask_json(json.loads(text))
+        return {"json": mask_json(json.loads(text))}
     except ValueError:
-        out["text"] = mask_text(text)
-    return out
-
-
-def _status(resp) -> "int | None":
-    for name in ("status", "code"):
-        v = getattr(resp, name, None)
-        if isinstance(v, int):
-            return v
-    return None
+        return {"text": mask_text(text)}
 
 
 def answer(kind: str, where: str, *, req=None, body=None, resp=None, error: "BaseException | None" = None,
@@ -427,48 +361,33 @@ def answer(kind: str, where: str, *, req=None, body=None, resp=None, error: "Bas
             return
         rec: dict = {"kind": kind, ("path" if kind == "mas" else "url"): mask_text(str(where))}
         if req:
-            rec["req"] = _req(req)
-        st = _status(error if error is not None else resp)
+            if isinstance(req, (bytes, bytearray)):
+                rs = bytes(req).decode("utf-8", "replace")
+                try:
+                    rec["req"] = mask_json(json.loads(rs))
+                except ValueError:
+                    rec["req"] = mask_text(rs)
+            else:
+                rec["req"] = mask_json(req)
+        src = error if error is not None else resp
+        st = next((v for attr in ("status", "code") if isinstance(v := getattr(src, attr, None), int)), None)
         if st is not None:
             rec["status"] = st
         raw = b""
         if error is not None:
             rec["error"] = _err(error)
+            fp = f"error|{rec.get('status')}|{str(rec['error']).split(':', 1)[0]}"
         else:
-            raw = _bytes(body)
-            rec.update(len=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+            raw = body.encode("utf-8") if isinstance(body, str) else bytes(body or b"")
+            sha = hashlib.sha256(raw).hexdigest()
+            rec.update(len=len(raw), sha256=sha)
+            fp = f"{rec.get('status')}|{sha}"
+        key = (rec["kind"], rec.get("path") or rec.get("url"),
+               json.dumps(rec.get("req"), sort_keys=True, ensure_ascii=False))
         # The content is masked and parsed only when the line is written.
-        _changed(rec, _key(rec), _fingerprint(rec), now, more=None if error is not None else lambda: _content(raw))
+        _changed(rec, key, fp, now, more=None if error is not None else lambda: _content(raw))
     except Exception as exc:  # noqa: BLE001 - recording never stops the relay
         _log_tape.debug("tape %s %s: %s", kind, where, exc)
-
-
-def _key(rec: dict) -> tuple:
-    """The request an answer belongs to, from the line as written (masked)."""
-    return (rec["kind"], rec.get("path") or rec.get("url"),
-            json.dumps(rec.get("req"), sort_keys=True, ensure_ascii=False))
-
-
-def _fingerprint(rec: dict) -> str:
-    """Equal for two answers that need not both be written: same status and bytes, or
-    the same failure (status and exception type)."""
-    if "error" in rec:
-        return f"error|{rec.get('status')}|{str(rec['error']).split(':', 1)[0]}"
-    return f"{rec.get('status')}|{rec['sha256']}"
-
-
-def _sha(xml: str) -> str:
-    return hashlib.sha256(mask_text(xml).encode("utf-8")).hexdigest()
-
-
-def _req(req):
-    if isinstance(req, (bytes, bytearray)):
-        req = bytes(req).decode("utf-8", "replace")
-        try:
-            return mask_json(json.loads(req))
-        except ValueError:
-            return mask_text(req)
-    return mask_json(req)
 
 
 def _changed(rec: dict, key, fp: str, now, more=None) -> None:
@@ -484,8 +403,7 @@ def _changed(rec: dict, key, fp: str, now, more=None) -> None:
     if more is not None:
         rec.update(more())
     if last is not None:
-        rec["prev_seen"] = last["seen"].isoformat(timespec="milliseconds")
-        rec["repeats"] = last["n"]
+        rec.update(prev_seen=last["seen"].isoformat(timespec="milliseconds"), repeats=last["n"])
     _write(rec, now)
     with _lock:
         if _st["day"] == day:
@@ -505,7 +423,7 @@ def syslog(ids, window_s, xmls: "list[str] | None", error: "BaseException | None
             _changed({**base, "error": why}, ("syslog-error",), why.split(":", 1)[0], now)
             return
         day = _now(now).strftime("%Y%m%d")
-        shas = [_sha(x) for x in xmls]
+        shas = [hashlib.sha256(mask_text(x).encode("utf-8")).hexdigest() for x in xmls]
         with _lock:
             seen = _st["events"] if _st["day"] == day else set()
             new = [x for x, h in zip(xmls, shas, strict=True) if h not in seen]
@@ -526,13 +444,6 @@ AUTOMAS_TASK = "AUTO-MAS_AutoStart"
 _is_file = os.path.isfile      # tests replace it: the launcher path is a Windows path
 
 
-def _launcher_ok(value) -> bool:
-    """Game.Path as automas_handover.py step 10b sets it: the Kuro launcher.exe that
-    wuwa_launcher found, a file that exists (AUTO-MAS updates WuWa through it)."""
-    return (isinstance(value, str) and PureWindowsPath(value).name.lower() == "launcher.exe"
-            and _is_file(value))
-
-
 # The update settings the switch-over handed AUTO-MAS (relay/handover/automas_handover.py
 # steps 10a and 10b; the relay's own client updates were removed, da65e68d and a0a7b7f2):
 # (script name, setting path, what it does in plain words, holds when).
@@ -540,7 +451,8 @@ HANDED_UPDATES = (
     ("MAA", "Run.IfCheckGameUpdate", "明日方舟开跑前查客户端有没有新版", lambda v: v is True),
     ("MAA", "Run.IfAutoInstallGameApk", "明日方舟有新版就自己装上", lambda v: v is True),
     ("OK-WW", "Game.Enabled", "鸣潮由调度程序开关游戏", lambda v: v is True),
-    ("OK-WW", "Game.Path", "鸣潮官方启动器的位置", _launcher_ok),
+    ("OK-WW", "Game.Path", "鸣潮官方启动器的位置",
+     lambda v: isinstance(v, str) and PureWindowsPath(v).name.lower() == "launcher.exe" and _is_file(v)),
     ("OK-WW", "Game.IfAutoUpdate", "鸣潮开跑前更新客户端", lambda v: v is True),
 )
 UPDATES_NAME = "调度程序还管着两个游戏客户端的更新（明日方舟、鸣潮）"
@@ -562,24 +474,13 @@ def _handed_updates_gaps(scripts: dict) -> list[str]:
             value = value.get(part) if isinstance(value, dict) else None
         if holds(value):
             continue
-        if value is None:
-            now = "读不到这一项"
-        elif isinstance(value, bool):
-            now = "开着" if value else "关着"
-        elif path.endswith(".Path"):
-            # The path itself is left out: a folder name like 「Wuthering Waves」 is English.
-            now = "指的不是官方启动器，或者那个文件已经不在了" if value else "空着"
-        else:
-            now = f"现在是「{value}」"
+        # The path itself is left out: a folder name like 「Wuthering Waves」 is English.
+        now = ("读不到这一项" if value is None
+               else ("开着" if value else "关着") if isinstance(value, bool)
+               else ("指的不是官方启动器，或者那个文件已经不在了" if value else "空着") if path.endswith(".Path")
+               else f"现在是「{value}」")
         gaps.append(f"{words}：{now}")
     return gaps
-
-
-def _is_backend(cmd: str) -> bool:
-    """AUTO-MAS's backend per the host keeper's rule (083ebcef): "main.py" alone also matched
-    OK-WW (`D:\\ark\\okww\\data\\apps\\ok-ww\\working\\main.py`), so a dead backend passed while OK-WW ran."""
-    from ark_relay.features.automas_keeper import is_backend  # noqa: PLC0415
-    return is_backend(cmd)
 
 
 @dataclass
@@ -587,14 +488,6 @@ class Check:
     name: str      # plain language, shown in the alarm
     ok: "bool | None"   # None: cannot be judged because a check it depends on failed
     detail: str = ""
-
-
-def _run_ok(cmd: list[str]) -> tuple[bool, str]:
-    try:
-        r = subprocess.run(cmd, capture_output=True, timeout=25)
-        return r.returncode == 0, f"退出码 {r.returncode}"
-    except (OSError, subprocess.SubprocessError) as exc:
-        return False, f"{type(exc).__name__}"
 
 
 def _writable(d: "Path | None") -> tuple[bool, str]:
@@ -607,7 +500,7 @@ def _writable(d: "Path | None") -> tuple[bool, str]:
         probe.unlink()
         return True, ""
     except OSError as exc:
-        return False, f"{type(exc).__name__}"
+        return False, type(exc).__name__
 
 
 def _has_module(name: str) -> bool:
@@ -629,44 +522,6 @@ _VIRT_PS = ("$d = Get-CimInstance -Namespace root\\Microsoft\\Windows\\DeviceGua
             "'VBS=' + $d.VirtualizationBasedSecurityStatus + ' HV=' + $c.HypervisorPresent")
 
 
-def _virt_layer() -> str:
-    """'VBS=<0|1|2> HV=<True|False>' as the machine answers (VirtualizationBasedSecurityStatus
-    2 = running; HypervisorPresent True = some hypervisor holds VT-x). Read-only. PowerShell 7
-    with the pre-update's hang guard (pwsh + Get-CimInstance answers in about half a second).
-    Raises SubprocessError when pwsh exits non-zero: its output then says nothing."""
-    from ark_relay.core.desktop import resolve_pwsh  # noqa: PLC0415
-    from ark_relay.features.preupdate import PWSH_GUARD_S  # noqa: PLC0415
-    r = subprocess.run([str(resolve_pwsh()), "-NoProfile", "-Command", _VIRT_PS],
-                       capture_output=True, text=True, timeout=PWSH_GUARD_S,
-                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    if r.returncode != 0:
-        raise subprocess.SubprocessError(f"pwsh 退出码 {r.returncode}：{(r.stderr or '').strip()[:200]}")
-    return (r.stdout or "").strip()
-
-
-def _virt_check(read) -> Check:
-    """The VIRT_NAME line from `read()`'s answer; not judged (None) when the machine cannot
-    be asked, so a failed query is never an alarm."""
-    try:
-        out = read()
-    except (OSError, subprocess.SubprocessError) as exc:
-        return Check(VIRT_NAME, None, f"判不了：问系统没问出来（{type(exc).__name__}）")
-    m = re.search(r"VBS=(\d)\s+HV=(\w+)", out or "")
-    if not m:
-        return Check(VIRT_NAME, None, "判不了：系统没答出来")
-    if m.group(1) == "2":
-        return Check(VIRT_NAME, False, "系统打开了「基于虚拟化的安全」：雷电只能走慢路，早上头一次冷开机从 20 多秒"
-                     "拖到 70 多秒，还会弹「系统界面没有响应」挡住游戏。11-04 晚系统自己开过一次，关它要改系统的安全设置")
-    if m.group(2).lower() == "true":
-        return Check(VIRT_NAME, False, "有别的虚拟化软件占着硬件加速：雷电只能走慢路，冷开机会慢好几倍")
-    return Check(VIRT_NAME, True)
-
-
-def _why(procs_mod) -> str:
-    why = procs_mod.last_failure()
-    return f"（{why}）" if why else ""
-
-
 def _live_automas_version() -> str:
     """The running AUTO-MAS's own version ('' when it cannot be asked)."""
     try:
@@ -686,16 +541,13 @@ def _contract(cfg, contract=None, version: "str | None" = None) -> "tuple[Check,
     from ark_relay.core import mastercfg as mascontract  # noqa: PLC0415
     name = texts.MAS_CONTRACT_CHECK
     try:
-        if contract is not None:
-            res = contract(getattr(cfg, "automas_dir", None))
-        else:
-            res = mascontract.check(getattr(cfg, "automas_dir", None),
-                                    _live_automas_version() if version is None else version)
+        adir = getattr(cfg, "automas_dir", None)
+        res = contract(adir) if contract is not None else mascontract.check(
+            adir, _live_automas_version() if version is None else version)
     except Exception as exc:  # noqa: BLE001 - reported, not raised
         return Check(name, False, f"核对时出了 {type(exc).__name__}"), []
-    lines = texts.mas_contract_lines(res.missing)
     if res.missing:
-        return Check(name, False, texts.mas_contract_detail(res)), lines
+        return Check(name, False, texts.mas_contract_detail(res)), texts.mas_contract_lines(res.missing)
     if res.unreadable or not res.judged:
         return Check(name, None, "判不了：" + (
             texts.mas_contract_detail(res) if res.unreadable else "设置里一个脚本、队列都没有")), []
@@ -707,96 +559,105 @@ def contract_check(cfg, contract=None) -> Check:
     return _contract(cfg, contract)[0]
 
 
-def _proc_table_ok() -> tuple[bool, str]:
-    """通过 Win32 原生 winproc.snapshot() 核验本机程序列表可读（零 tasklist 子进程）。"""
-    from ark_relay.core import winproc  # noqa: PLC0415
-    state, rows = winproc.snapshot()
-    if state is winproc.ProcState.UNKNOWN:
-        return False, "程序列表读不到（系统读取失败）"
-    if not rows:
-        return False, "程序列表读回来是空的"
-    return True, ""
-
-
 def run(cfg, *, procs=None, mas_up=None, schedule=None, channels=None,
-        run_ok=_run_ok, proc_probe=None, has_module=_has_module, contract=None, mas_waited: float = 0.0,
-        virt=_virt_layer) -> list[Check]:
+        run_ok=None, proc_probe=None, has_module=_has_module, contract=None, mas_waited: float = 0.0,
+        virt=None) -> list[Check]:
     """All checks, in the order they are reported. Dependencies are injectable for tests.
 
     `mas_waited`: seconds the boot step waited for AUTO-MAS to answer before this ran
     (boot_stages.await_backend); said in the not-answering line."""
+    from ark_relay.core import desktop as _procs, mastercfg, plan, winproc  # noqa: PLC0415
     from ark_relay.features import commands  # noqa: PLC0415
-    from ark_relay.core import plan, desktop as _procs  # noqa: PLC0415
-    procs = procs or (lambda: _procs.python_processes(warn=False))
-    mas_up = mas_up or commands.mas_up
-    schedule = schedule or (lambda: plan.schedule(getattr(cfg, "automas_dir", None)))
-    out: list[Check] = []
-
-    ok, why = (proc_probe or _proc_table_ok)()
-    out.append(Check("看得到机器上在跑哪些程序", ok, why))
-    rows = procs()
-    out.append(Check("读得到每个程序是怎么启动的（系统自带的那条路）", rows is not None,
-                     "" if rows is not None else f"读不到{_why(_procs)}——看门狗只能靠调度程序有没有应答来判断，它退出时不会立刻察觉；"
-                     "调度程序的后台程序在不在跑也就判不了"))
-    up = bool(mas_up())
-    out.append(Check("调度程序有应答", up, "开机后中继叫过它一次" + (
-        f"，又等了 {mas_waited:.0f} 秒" if mas_waited else "") + "，仍然没有应答"))
-    # Without the process table this cannot be judged (None), so an unreadable
-    # table is one failure, not two.
-    out.append(Check("调度程序的后台程序在跑", None if rows is None else any(_is_backend(c) for _, c in rows),
-                     "判不了：程序列表读不到" if rows is None else "在跑的程序里没有它的后台"))
-    ok, why = run_ok(["schtasks", "/query", "/tn", AUTOMAS_TASK])
-    out.append(Check("调度程序的开机任务计划还在", ok, why))
+    from ark_relay.features.automas_keeper import is_backend  # noqa: PLC0415
+    if proc_probe is not None:
+        ok_proc, why_proc = proc_probe()
+    else:
+        # 通过 Win32 原生 winproc.snapshot() 核验本机程序列表可读（零 tasklist 子进程）。
+        state, snap_rows = winproc.snapshot()
+        ok_proc, why_proc = (
+            (False, "程序列表读不到（系统读取失败）") if state is winproc.ProcState.UNKNOWN
+            else (False, "程序列表读回来是空的") if not snap_rows else (True, "")
+        )
+    rows = (procs or (lambda: _procs.python_processes(warn=False)))()
+    why_procs = f"（{w}）" if (w := _procs.last_failure()) else ""
+    up = bool((mas_up or commands.mas_up)())
+    if run_ok is not None:
+        ok_task, why_task = run_ok(["schtasks", "/query", "/tn", AUTOMAS_TASK])
+    else:
+        try:
+            r = subprocess.run(["schtasks", "/query", "/tn", AUTOMAS_TASK], capture_output=True, timeout=25)
+            ok_task, why_task = r.returncode == 0, f"退出码 {r.returncode}"
+        except (OSError, subprocess.SubprocessError) as exc:
+            ok_task, why_task = False, type(exc).__name__
     # Not answering is the line above's failure: this one cannot be judged then (None).
     if not up:
-        out.append(Check(UPDATES_NAME, None, "判不了：调度程序没应答"))
+        upd_chk = Check(UPDATES_NAME, None, "判不了：调度程序没应答")
     else:
         try:
             scripts_data = commands._mas("/api/scripts/get")["data"]
-            gaps = list(_handed_updates_gaps(scripts_data))
-            from ark_relay.core import mastercfg  # noqa: PLC0415
-            for g in mastercfg.check_maaend_preupdate(getattr(cfg, "automas_dir", None), scripts=scripts_data):
-                if g not in gaps:
-                    gaps.append(g)
+            gaps = list(dict.fromkeys([
+                *_handed_updates_gaps(scripts_data),
+                *mastercfg.check_maaend_preupdate(getattr(cfg, "automas_dir", None), scripts=scripts_data),
+            ]))
+            upd_chk = Check(UPDATES_NAME, not gaps,
+                            "；".join(gaps) + ("——这个游戏出新版时没人更新客户端" if gaps else ""))
         except Exception as exc:  # noqa: BLE001 - reported, not raised
-            out.append(Check(UPDATES_NAME, False, f"读不到调度程序的脚本设置（{type(exc).__name__}）"))
-        else:
-            out.append(Check(UPDATES_NAME, not gaps, "；".join(gaps) + (
-                "——这个游戏出新版时没人更新客户端" if gaps else "")))
+            upd_chk = Check(UPDATES_NAME, False, f"读不到调度程序的脚本设置（{type(exc).__name__}）")
     try:
-        sched = schedule()
+        sched = (schedule or (lambda: plan.schedule(getattr(cfg, "automas_dir", None))))()
+        why_sched = "" if sched else NO_TIMED_QUEUE
     except Exception as exc:  # noqa: BLE001 - reported, not raised
-        sched = None
-        why = f"{type(exc).__name__}"
-    else:
-        why = "" if sched else NO_TIMED_QUEUE
-    out.append(Check("队列的排期读得到、至少一条开着定时", bool(sched), why))
-    out.append(contract_check(cfg, contract))
+        sched, why_sched = None, type(exc).__name__
     log_file = os.environ.get("ARK_LOG_FILE", "")
-    ok, why = (False, "没配置") if not log_file else _writable(Path(log_file).parent)
-    out.append(Check("日志文件所在目录能写", ok, why))
-    ok, why = _writable(getattr(cfg, "state_dir", None))
-    out.append(Check("状态目录能写", ok, why))
+    ok_log, why_log = (False, "没配置") if not log_file else _writable(Path(log_file).parent)
+    ok_state, why_state = _writable(getattr(cfg, "state_dir", None))
     hist = getattr(cfg, "history_dir", None)
-    out.append(Check("调度程序的历史目录在", bool(hist) and Path(hist).is_dir(),
-                     "" if hist else "没配置"))
-    chans = channels() if channels else []
-    out.append(Check("至少一条通知通道配好了", bool(chans), "一条都没配，报警发不出去"))
-    out.append(Check("手机通道配好了", bool(getattr(cfg, "phone_topic", "") and getattr(cfg, "phone_pin", "")),
-                     "手机页会一直显示关机"))
-    for mod, pkg, used in NEEDED_MODULES:
-        out.append(Check(f"中继装了读图组件（{used}）", bool(has_module(mod)),
-                         f"没装：用中继那份 python.exe 跑 pip install {pkg}"))
-    out.append(_virt_check(virt))
-    return out
-
-
-def _push(notifier, title: str, body: str) -> dict:
-    """Send a failure to the group; the `extra` that marks the WARNING lines logged after it
-    as delivered (errwatch.group_pushed), so errwatch does not push them a second time."""
-    errs = notifier.send(title, body, alert=True)
-    from ark_relay.features import errwatch  # noqa: PLC0415
-    return errwatch.group_pushed(title, errs, notifier)
+    try:
+        if virt is not None:
+            virt_out = virt()
+        else:
+            from ark_relay.core.desktop import resolve_pwsh  # noqa: PLC0415
+            from ark_relay.features.preupdate import PWSH_GUARD_S  # noqa: PLC0415
+            r = subprocess.run([str(resolve_pwsh()), "-NoProfile", "-Command", _VIRT_PS],
+                               capture_output=True, text=True, timeout=PWSH_GUARD_S,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if r.returncode != 0:
+                raise subprocess.SubprocessError(f"pwsh 退出码 {r.returncode}：{(r.stderr or '').strip()[:200]}")
+            virt_out = (r.stdout or "").strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        virt_chk = Check(VIRT_NAME, None, f"判不了：问系统没问出来（{type(exc).__name__}）")
+    else:
+        m = re.search(r"VBS=(\d)\s+HV=(\w+)", virt_out or "")
+        virt_chk = (
+            Check(VIRT_NAME, None, "判不了：系统没答出来") if not m
+            else Check(VIRT_NAME, False, "系统打开了「基于虚拟化的安全」：雷电只能走慢路，早上头一次冷开机从 20 多秒"
+                       "拖到 70 多秒，还会弹「系统界面没有响应」挡住游戏。11-04 晚系统自己开过一次，关它要改系统的安全设置") if m.group(1) == "2"
+            else Check(VIRT_NAME, False, "有别的虚拟化软件占着硬件加速：雷电只能走慢路，冷开机会慢好几倍") if m.group(2).lower() == "true"
+            else Check(VIRT_NAME, True)
+        )
+    # Without the process table this cannot be judged (None), so an unreadable
+    # table is one failure, not two.
+    return [
+        Check("看得到机器上在跑哪些程序", ok_proc, why_proc),
+        Check("读得到每个程序是怎么启动的（系统自带的那条路）", rows is not None,
+              "" if rows is not None else f"读不到{why_procs}——看门狗只能靠调度程序有没有应答来判断，它退出时不会立刻察觉；"
+              "调度程序的后台程序在不在跑也就判不了"),
+        Check("调度程序有应答", up, "开机后中继叫过它一次" + (f"，又等了 {mas_waited:.0f} 秒" if mas_waited else "") + "，仍然没有应答"),
+        Check("调度程序的后台程序在跑", None if rows is None else any(is_backend(c) for _, c in rows),
+              "判不了：程序列表读不到" if rows is None else "在跑的程序里没有它的后台"),
+        Check("调度程序的开机任务计划还在", ok_task, why_task),
+        upd_chk,
+        Check("队列的排期读得到、至少一条开着定时", bool(sched), why_sched),
+        contract_check(cfg, contract),
+        Check("日志文件所在目录能写", ok_log, why_log),
+        Check("状态目录能写", ok_state, why_state),
+        Check("调度程序的历史目录在", bool(hist) and Path(hist).is_dir(), "" if hist else "没配置"),
+        Check("至少一条通知通道配好了", bool(channels() if channels else []), "一条都没配，报警发不出去"),
+        Check("手机通道配好了", bool(getattr(cfg, "phone_topic", "") and getattr(cfg, "phone_pin", "")), "手机页会一直显示关机"),
+        *[Check(f"中继装了读图组件（{used}）", bool(has_module(mod)), f"没装：用中继那份 python.exe 跑 pip install {pkg}")
+          for mod, pkg, used in NEEDED_MODULES],
+        virt_chk,
+    ]
 
 
 def report_contract(cfg, notifier, version: str, log_=None, contract=None) -> Check:
@@ -806,11 +667,14 @@ def report_contract(cfg, notifier, version: str, log_=None, contract=None) -> Ch
     The boot self-check runs before the pre-update (boot_stages: _stage_selfcheck, then
     _stage_preupdate), so on 10-14 the 08:45 boot check passed on the old AUTO-MAS and the
     08:46 install went unchecked until the next boot."""
+    from ark_relay.features import errwatch  # noqa: PLC0415
     lg = log_ or log
     c, lines = _contract(cfg, contract, version)
     if c.ok is False:
-        lines = lines or [c.detail]
-        extra = _push(notifier, texts.AUTOMAS_CONTRACT, (f"中继刚把调度程序（AUTO-MAS）升级到 {version}，升级后：\n" + "\n".join(f"· {x}" for x in lines) + "\n调度程序照常跑，读不到的这几处中继会当成没设。已交给我们这边去修。"))
+        body = (f"中继刚把调度程序（AUTO-MAS）升级到 {version}，升级后：\n"
+                + "\n".join(f"· {x}" for x in (lines or [c.detail]))
+                + "\n调度程序照常跑，读不到的这几处中继会当成没设。已交给我们这边去修。")
+        extra = errwatch.group_pushed(texts.AUTOMAS_CONTRACT, notifier.send(texts.AUTOMAS_CONTRACT, body, alert=True), notifier)
         lg.warning("调度程序升级到 %s 后，%s：%s", version, c.name, c.detail, extra=extra)
     elif c.ok is None:
         # At boot the queue line covers unreadable files; after an update nothing else looks
@@ -831,16 +695,15 @@ NO_TIMED_QUEUE = "没有一条开着定时的队列"
 
 def report(cfg, notifier, log_=None, mas_waited: float = 0.0) -> list[Check]:
     """Run, log every line, push the failures to the group. Returns the checks."""
+    from ark_relay.features import errwatch, hardlock  # noqa: PLC0415
     lg = log_ or log
     try:
-        checks = run(cfg, channels=lambda: list(getattr(notifier, "channels", []) or []),
-                     mas_waited=mas_waited)
+        checks = run(cfg, channels=lambda: list(getattr(notifier, "channels", []) or []), mas_waited=mas_waited)
     except Exception:  # noqa: BLE001 - the self-check itself must not take the boot down
         lg.exception("开机自检自己出错")
         return []
     # Hard-locked (hardlock.py): the queue timers are off on purpose, so that line is not judged
     # (the line keeps what it found); read-only contract checks still fail normally.
-    from ark_relay.features import hardlock  # noqa: PLC0415
     held: set[str] = set()
     if hardlock.active(getattr(cfg, "state_dir", None)):
         for i, c in enumerate(checks):
@@ -848,11 +711,10 @@ def report(cfg, notifier, log_=None, mas_waited: float = 0.0) -> list[Check]:
                 checks[i] = Check(f"{c.name}（硬锁中不判）", None, c.detail)
                 held.add(checks[i].name)
     bad = [c for c in checks if c.ok is False]
-    pushed = {}
-    if bad:
-        # The ✗ lines logged below repeat this alarm (see _push).
-        pushed = _push(notifier, texts.SELFCHECK_FAILED, texts.selfcheck_failed_body(
-            len(checks), [(c.name, c.detail) for c in bad]))
+    # The ✗ lines logged below repeat this alarm (see _push).
+    pushed = (errwatch.group_pushed(texts.SELFCHECK_FAILED, notifier.send(
+        texts.SELFCHECK_FAILED, texts.selfcheck_failed_body(len(checks), [(c.name, c.detail) for c in bad]),
+        alert=True), notifier) if bad else {})
     for c in checks:
         mark = "✓" if c.ok else "✗" if c.ok is False else "？"
         # 「？」 (not judged) is said at WARNING too, except the one the hard lock holds.
@@ -890,8 +752,7 @@ def daily_lines(day: str, log_text: str) -> list[str]:
     errors: list[tuple[str, str, str]] = []
     boots: list[str] = []
     shifts: list[str] = []      # the after-shift check's one line per shift (shiftcheck.py)
-    pending = ""
-    reached = False
+    pending, reached = "", False
     for line in log_text.splitlines():
         m = _TS.match(line)
         if not m or m.group(2) != md or (m.group(1) and m.group(1) != yr):
@@ -905,46 +766,38 @@ def daily_lines(day: str, log_text: str) -> list[str]:
         if msg.startswith("服务模式启动"):
             if pending:
                 boots.append(f"{pending} " + ("开机时已经在" if reached else "中继刚启动就停了，还没看调度程序在不在"))
-            pending = hhmm
-            reached = False
+            pending, reached = hhmm, False
             continue
         if msg.startswith("开机自检"):
             reached = True
-        if pending and not reached and msg.startswith(_SELF_UPDATE):
-            boots.append(f"{pending} 装新版后自己重启了")
-            pending = ""
-            continue
-        if pending and not reached and msg.startswith(_BOOT_STOP):
-            boots.append(f"{pending} 开机还没走完就被叫停了")
-            pending = ""
-            continue
-        n_before = len(boots)
+        if pending and not reached:
+            if msg.startswith(_SELF_UPDATE):
+                boots.append(f"{pending} 装新版后自己重启了")
+                pending = ""
+                continue
+            if msg.startswith(_BOOT_STOP):
+                boots.append(f"{pending} 开机还没走完就被叫停了")
+                pending = ""
+                continue
         # The four outcomes ensure_automas logs (boot_stages.py), matched on
         # the parts of each line that are not engineering words.
-        if "自己起来了（等了" in msg:
-            boots.append(f"{hhmm} 自己起来了{msg[msg.index('（'):]}")
-        elif "杀掉重" in msg:
-            boots.append(f"{hhmm} 等不到，杀掉重开")
-        elif "秒内" in msg and "仍不通" in msg:
-            boots.append(f"{hhmm} 重开后还是没应答")
-        elif msg.startswith("AUTO-MAS 已") and msg.endswith("秒）"):
-            boots.append(f"{hhmm} 重开后起来了{msg[msg.index('（'):]}")
-        if len(boots) > n_before:
+        note = (f"自己起来了{msg[msg.index('（'):]}" if "自己起来了（等了" in msg
+                else "等不到，杀掉重开" if "杀掉重" in msg
+                else "重开后还是没应答" if ("秒内" in msg and "仍不通" in msg)
+                else f"重开后起来了{msg[msg.index('（'):]}" if (msg.startswith("AUTO-MAS 已") and msg.endswith("秒）"))
+                else "")
+        if note:
+            boots.append(f"{hhmm} {note}")
             pending = ""
     if pending:
         boots.append(f"{pending} 开机时已经在")
-    out = []
     if errors:
         hhmm, name, msg = errors[0]
-        part = texts._RELAY_PARTS.get(name, "一个不常见的部分")
         # 统一走结构化人话错误原因格式化，禁止回退到旧盲盒文案
-        said = texts.format_fault_reason(msg[:240])
-        out.append(f"· 中继今天报错 {len(errors)} 条，第一条 {hhmm} 出在「{part}」：{said}")
+        first = f"· 中继今天报错 {len(errors)} 条，第一条 {hhmm} 出在「{texts._RELAY_PARTS.get(name, '一个不常见的部分')}」：{texts.format_fault_reason(msg[:240])}"
     else:
-        out.append("· 中继今天没有报错")
-    out.append("· 调度程序开机：" + ("；".join(boots) if boots else "开机时已经在"))
-    out += [f"· {x}" for x in shifts]
-    return out
+        first = "· 中继今天没有报错"
+    return [first, "· 调度程序开机：" + ("；".join(boots) if boots else "开机时已经在"), *(f"· {x}" for x in shifts)]
 
 
 def daily_section(day: str, log_file: "str | None" = None) -> str:

@@ -77,18 +77,11 @@ _FILE_ERR_SAID: set[str] = set()
 SWITCH_OFF = "Close"
 
 
-def _script_config(automas_dir: Path) -> Path:
-    return Path(automas_dir) / "config" / mastercfg.SCRIPTS
-
-
 def _maa_users(data: dict):
     """Every MAA user-config node, found by the script's type rather than by name."""
     for entry, node in mastercfg.iter_nodes(data):
-        if entry.get("type") != "MaaConfig":
-            continue
-        for user in mastercfg.script_users(entry, node).values():
-            if isinstance(user, dict):
-                yield user
+        if entry.get("type") == "MaaConfig":
+            yield from (u for u in mastercfg.script_users(entry, node).values() if isinstance(u, dict))
 
 
 def week_key(now: datetime) -> str:
@@ -150,7 +143,7 @@ def _maa_user(automas_dir: Path | None) -> dict:
     _READ_SAID.clear()
     if not automas_dir:
         return {}
-    cfg_path = _script_config(automas_dir)
+    cfg_path = Path(automas_dir) / "config" / mastercfg.SCRIPTS
     try:
         data = mastercfg.read(cfg_path)
     except FileNotFoundError:
@@ -165,9 +158,7 @@ def _maa_user(automas_dir: Path | None) -> dict:
                         extra=errwatch.no_hold())
         return {}
     _FILE_ERR_SAID.discard("file-error")
-    for user in _maa_users(data):
-        return user
-    return {}
+    return next(_maa_users(data), {})
 
 
 def _going_down() -> bool:
@@ -179,10 +170,6 @@ def _going_down() -> bool:
     any service stop, kept it from the group)."""
     from ark_relay.features import errwatch  # noqa: PLC0415 - imported where used, as snapshot.read does
     return errwatch.relay_shutdown_issued() or errwatch.os_shutdown() or errwatch.system_shutting_down()
-
-
-def _field(user: dict, section: str, key: str) -> str:
-    return str((user.get(section) or {}).get(key) or "")
 
 
 def _backend_unreachable(exc: BaseException) -> bool:
@@ -221,7 +208,7 @@ class WeeklyGate:
         user = _maa_user(self.automas_dir) if self.automas_dir else {}
         if not user:
             return None, ""
-        return (_field(user, "Data", "AnnihilationCompletedWeek") == week,
+        return (str((user.get("Data") or {}).get("AnnihilationCompletedWeek") or "") == week,
                 str(mastercfg.get(user, "Annihilation") or ""))
 
     def settings(self, now: datetime | None = None) -> dict:
@@ -306,6 +293,12 @@ class GardenGate(WeekGate):
 
     # ---------- push the switch to where it should be ----------
 
+    def _say_once(self, key: str, level, msg: str, *args) -> bool:
+        if key != self._last_write_error:
+            level(msg, *args)
+            self._last_write_error = key
+        return False
+
     def enforce(self, now: datetime | None = None) -> bool:
         """Push the switch to where it should be. Returns whether anything changed.
 
@@ -313,50 +306,31 @@ class GardenGate(WeekGate):
         off, and it has to come back on when Monday arrives.
         """
         now = now or datetime.now(tz=SERVER_TZ)
-        week = week_key(now)
-        state = self._load()
-        want_on = state.get("done_week") != week      # like annihilation: no master switch, stop once done
+        want_on = self._load().get("done_week") != week_key(now)      # like annihilation: no master switch, stop once done
 
         f = master_file(self.automas_dir, MARKER)
         if f is None:
-            if self._last_write_error != "no-master":
-                _log_garden.warning("找不到 OK-WW 母本 %s，周常乐园开关没法改", MARKER)
-                self._last_write_error = "no-master"
-            return False
+            return self._say_once("no-master", _log_garden.warning, "找不到 OK-WW 母本 %s，周常乐园开关没法改", MARKER)
         try:
             cfg = json.loads(f.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
-            if str(exc) != self._last_write_error:
-                _log_garden.warning("读不了 %s：%s", f.name, exc)
-                self._last_write_error = str(exc)
-            return False
+            return self._say_once(str(exc), _log_garden.warning, "读不了 %s：%s", f.name, exc)
         tasks = list(cfg.get(KEY) or [])
-        has = TASK_NAME in tasks
-        if want_on == has:
+        if want_on == (TASK_NAME in tasks):
             return False
-        if want_on:
-            tasks.append(TASK_NAME)
-        else:
-            tasks.remove(TASK_NAME)
-
+        tasks.append(TASK_NAME) if want_on else tasks.remove(TASK_NAME)
         cfg[KEY] = tasks
         from ark_relay.core import engine  # noqa: PLC0415 - engine imports the features
         if engine.script_config_open(self.automas_dir, now):
             # AUTO-MAS copies its open 「设置脚本」 session back over the master when it
             # closes: a write now would be undone. The next enforce() tries again.
-            if self._last_write_error != "script-config-open":
-                _log_garden.info("调度程序正开着「设置脚本」，周常乐园开关等它关了再改")
-                self._last_write_error = "script-config-open"
-            return False
+            return self._say_once("script-config-open", _log_garden.info, "调度程序正开着「设置脚本」，周常乐园开关等它关了再改")
         # Atomic replace: AUTO-MAS may be copying this folder now; a torn JSON file stops OK-WW.
         try:
             backup_file(f, "garden", self.state_dir)
             atomic_write_text(f, json.dumps(cfg, ensure_ascii=False, indent=2))
         except OSError as exc:
-            if str(exc) != self._last_write_error:
-                _log_garden.warning("周常乐园开关写不进去：%s", exc)
-                self._last_write_error = str(exc)
-            return False
+            return self._say_once(str(exc), _log_garden.warning, "周常乐园开关写不进去：%s", exc)
         try:
             back = TASK_NAME in (json.loads(f.read_text(encoding="utf-8")).get(KEY) or [])
         except (OSError, ValueError, AttributeError) as exc:
@@ -364,13 +338,7 @@ class GardenGate(WeekGate):
         else:
             why = "读回来还是" + ("关着" if want_on else "开着")
         if back is not want_on:
-            if why != self._last_write_error:
-                _log_garden.warning("周常乐园开关写了但没对上：要%s，%s", "开" if want_on else "关", why)
-                self._last_write_error = why
-            return False
+            return self._say_once(why, _log_garden.warning, "周常乐园开关写了但没对上：要%s，%s", "开" if want_on else "关", why)
         self._last_write_error = ""
-        if want_on:
-            _log_garden.info("周常乐园检查已恢复")
-        else:
-            _log_garden.info("已关闭周常乐园检查（周一 04:00 后自动恢复）")
+        _log_garden.info("周常乐园检查已恢复" if want_on else "已关闭周常乐园检查（周一 04:00 后自动恢复）")
         return True

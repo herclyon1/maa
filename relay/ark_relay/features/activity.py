@@ -118,21 +118,16 @@ def _safe_int(raw) -> "int | None":
         return None
     if isinstance(raw, int):
         return raw
-    if isinstance(raw, str):
-        s = raw.strip()
-        if not s:
-            return None
-        try:
-            return int(s)
-        except ValueError:
-            pass
     try:
+        if isinstance(raw, str) and (s := raw.strip()):
+            try:
+                return int(s)
+            except ValueError:
+                pass
         val = float(raw)
+        return int(val) if math.isfinite(val) else None
     except (TypeError, ValueError):
         return None
-    if not math.isfinite(val):
-        return None
-    return int(val)
 
 
 def _wuwa_reset_boundary(ref: datetime) -> datetime:
@@ -281,25 +276,13 @@ def fetch_wuwa_widget(
                 snap_dt.strftime("%Y-%m-%d %H:%M") if snap_dt else "缺少 serverTime",
             )
             return None
-        energy = widget.get("energyData") if isinstance(widget.get("energyData"), dict) else {}
-        reserve = widget.get("storeEnergyData") if isinstance(widget.get("storeEnergyData"), dict) else {}
-        liveness = widget.get("livenessData") if isinstance(widget.get("livenessData"), dict) else {}
-        weekly = widget.get("weeklyData") if isinstance(widget.get("weeklyData"), dict) else {}
-        return {
-            "role_id": rid,
-            "server_id": sid,
-            "server_time": srv_sec,
-            "snapshot_at": snap_dt.isoformat(),
-            "refreshed": refreshed,
-            "waveplates": _safe_int(energy.get("cur")),
-            "waveplates_max": _safe_int(energy.get("total")),
-            "reserve": _safe_int(reserve.get("cur")),
-            "reserve_max": _safe_int(reserve.get("total")),
-            "activity": _safe_int(liveness.get("cur")),
-            "activity_max": _safe_int(liveness.get("total")),
-            "weekly": _safe_int(weekly.get("cur")),
-            "weekly_max": _safe_int(weekly.get("total")),
-        }
+        out = {"role_id": rid, "server_id": sid, "server_time": srv_sec,
+               "snapshot_at": snap_dt.isoformat(), "refreshed": refreshed}
+        for dst, src in (("waveplates", "energyData"), ("reserve", "storeEnergyData"),
+                         ("activity", "livenessData"), ("weekly", "weeklyData")):
+            blk = widget.get(src) if isinstance(widget.get(src), dict) else {}
+            out[dst], out[f"{dst}_max"] = _safe_int(blk.get("cur")), _safe_int(blk.get("total"))
+        return out
     except Exception as exc:  # noqa: BLE001 - 官方小组件仅作可选交叉核验，不可达时平滑回落
         log.info("库街区鸣潮小组件交叉核验未取到（%s），继续按 OK-WW 日志判定", type(exc).__name__)
         return None

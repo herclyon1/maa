@@ -66,14 +66,8 @@ _TARGET_CN: dict[str, str] = {
 def _target_cn(raw: str) -> str:
     """把内部目标标识（如 FarmEchoTask.click_team_challenge 或 src/...）映射为封闭纯中文名。"""
     key = str(raw or "").strip()
-    if key in _TARGET_CN:
-        return _TARGET_CN[key]
-    base = key.split("（", 1)[0].strip()
-    if base in _TARGET_CN:
-        return _TARGET_CN[base]
-    if key.startswith("src/"):
-        return "某份上游脚本文件"
-    return "某处鸣潮衔接点"
+    return (_TARGET_CN.get(key) or _TARGET_CN.get(key.split("（", 1)[0].strip())
+            or ("某份上游脚本文件" if key.startswith("src/") else "某处鸣潮衔接点"))
 
 
 def _reason_cn(why: str) -> str:
@@ -146,19 +140,15 @@ def assemble_source() -> str:
     """将仓库 `okww_files/parts/` 下业务子模块按固定顺序确定性组装为单份 `ark_overrides.py` 文本。
 
     缺任何一片就抛 OSError（不退回别的副本），install() 照常把它报成装不上。"""
-    chunks: list[str] = []
-    for idx, name in enumerate(PART_FILES):
-        raw = (_PARTS_DIR / name).read_text(encoding="utf-8").replace("\r\n", "\n").rstrip("\n")
-        if idx == 0:
-            chunks.append(raw)
-        else:
-            chunks.append(f"# === [okww_files/parts/{name}] ===\n{raw}")
+    chunks = [
+        raw if idx == 0 else f"# === [okww_files/parts/{name}] ===\n{raw}"
+        for idx, name in enumerate(PART_FILES)
+        for raw in ((_PARTS_DIR / name).read_text(encoding="utf-8").replace("\r\n", "\n").rstrip("\n"),)
+    ]
     return "\n\n\n".join(chunks) + "\n"
 
 
-def source_text() -> str:
-    """返回本次要安装到目标 `ok_tasks/ark_overrides.py` 的完整源码文本。"""
-    return assemble_source()
+source_text = assemble_source
 
 
 def file_sha(path: Path) -> str:
@@ -399,11 +389,6 @@ def nest_patch_present(okww_dir) -> bool | None:
     return None
 
 
-def _norm_sha(data: bytes) -> str:
-    """统一折算 CRLF 为 LF 后的 SHA-256，消除 Windows 与 Mac 换行差异。"""
-    return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
-
-
 def nest_source_pristine(okww_dir) -> "tuple[bool, str]":
     """核对运行目录的 NightmareNestTask.py 是否与 OK-WW 自己的 git 副本完全一致。"""
     root = Path(okww_dir)
@@ -418,7 +403,7 @@ def nest_source_pristine(okww_dir) -> "tuple[bool, str]":
         ref = repo.read_bytes()
     except OSError as exc:
         return False, f"OK-WW 自己的 git 副本读不了（{exc}），没法核对；运行的那份 sha1 {sha}"
-    if _norm_sha(cur) != _norm_sha(ref):
+    if hashlib.sha256(cur.replace(b"\r\n", b"\n")).hexdigest() != hashlib.sha256(ref.replace(b"\r\n", b"\n")).hexdigest():
         return False, (f"运行的那份（{len(cur)} 字节，sha1 {sha}）和 OK-WW 自己的 git 副本"
                        f"（{len(ref)} 字节，sha1 {hashlib.sha1(ref).hexdigest()[:10]}）不一样，有人改过")
     return True, f"{len(cur)} 字节，sha1 {sha}"
@@ -461,43 +446,26 @@ def _classes(src_dir: Path, *, errors: "list[dict] | None" = None) -> dict:
     out = {}
     for f in sorted(src_dir.rglob("*.py")):
         rel = f.relative_to(src_dir).as_posix()
-
-        def bad(got: str, why: str) -> None:
-            if errors is not None:
-                errors.append({
-                    "file": rel,
-                    "stem": f.stem,
-                    "got": got,
-                    "why": why,
-                    "detail": f"src/{rel}",
-                })
         try:
             text = f.read_text(encoding="utf-8")
-        except UnicodeDecodeError as exc:
-            log.debug("上游文件 src/%s 编码读不出：%s", rel, exc)
-            bad("decode-error", "上游脚本文件编码读不出")
-            continue
-        except OSError as exc:
-            log.debug("上游文件 src/%s 读不了：%s", rel, exc)
-            bad("read-error", "上游脚本文件读不了")
-            continue
-        try:
             tree = ast.parse(text)
-        except (SyntaxError, ValueError) as exc:
-            log.debug("上游文件 src/%s 语法有错：%s", rel, exc)
-            bad("syntax-error", "上游脚本文件语法有错读不出")
+        except (UnicodeDecodeError, OSError, SyntaxError, ValueError) as exc:
+            got, why = (("decode-error", "上游脚本文件编码读不出") if isinstance(exc, UnicodeDecodeError)
+                        else ("read-error", "上游脚本文件读不了") if isinstance(exc, OSError)
+                        else ("syntax-error", "上游脚本文件语法有错读不出"))
+            log.debug("上游文件 src/%s %s：%s", rel, got, exc)
+            if errors is not None:
+                errors.append({"file": rel, "stem": f.stem, "got": got, "why": why, "detail": f"src/{rel}"})
             continue
         lines = text.splitlines(keepends=True)
         for node in tree.body:
             if not isinstance(node, ast.ClassDef):
                 continue
-            methods = {}
-            for fn in node.body:
-                if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    start = min([d.lineno for d in fn.decorator_list] + [fn.lineno]) - 1
-                    methods[fn.name] = (start, fn)
-            bases = [b.id for b in node.bases if isinstance(b, ast.Name)]
-            out.setdefault(node.name, (lines, methods, bases))
+            methods = {
+                fn.name: (min([d.lineno for d in fn.decorator_list] + [fn.lineno]) - 1, fn)
+                for fn in node.body if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+            out.setdefault(node.name, (lines, methods, [b.id for b in node.bases if isinstance(b, ast.Name)]))
     return out
 
 
@@ -560,14 +528,6 @@ def _load_sig_compat_from_common():
 _params_to_signature, check_sig_compat = _load_sig_compat_from_common()
 
 
-def _contract_params_mismatch(up_sig: inspect.Signature, expected_params) -> str:
-    """通过统一签名引擎按契约 `params` 双向核验上游签名。"""
-    contract_sig = _params_to_signature(tuple(expected_params))
-    if why := check_sig_compat(up_sig, contract_sig):
-        return why
-    return check_sig_compat(contract_sig, up_sig, reverse=True)
-
-
 def _ast_sig_mismatch(fn_node, ours_or_params) -> str:
     """静态校验上游方法 AST 参数签名：经 `_ast_func_to_signature` 统一走 `check_sig_compat`。"""
     up_sig = _ast_func_to_signature(fn_node)
@@ -575,18 +535,8 @@ def _ast_sig_mismatch(fn_node, ours_or_params) -> str:
         return check_sig_compat(up_sig, ours_or_params)
     if isinstance(ours_or_params, (ast.FunctionDef, ast.AsyncFunctionDef)):
         return check_sig_compat(up_sig, _ast_func_to_signature(ours_or_params))
-    return _contract_params_mismatch(up_sig, ours_or_params)
-
-
-def _extract_nest_top(method_src: str) -> "float | None":
-    m = _NEST_TOP_RE.search(method_src or "")
-    if not m:
-        return None
-    try:
-        top = float(m.group(1))
-    except ValueError:
-        return None
-    return top if 0.0 < top < 0.6 else None
+    contract_sig = _params_to_signature(tuple(ours_or_params))
+    return check_sig_compat(up_sig, contract_sig) or check_sig_compat(contract_sig, up_sig, reverse=True)
 
 
 def _hit(what: str, why: str, got: str, adapt: bool = False, **more) -> dict:
@@ -617,17 +567,17 @@ def _check_one_contract(
     if why := _ast_sig_mismatch(fn_node, expected_params):
         return _hit(label, why, "sig", detail=f"up={_ast_func_to_signature(fn_node)} expect={expected_params}")
     # 校验位于 OK-WW 自有 src/ 内的必调支撑方法。
-    missing_hooks = []
-    for req in spec.get("src_methods", ()):
-        _, req_node = _find_method(classes, cls, req)
-        if req_node is None:
-            missing_hooks.append(req)
+    missing_hooks = [req for req in spec.get("src_methods", ()) if _find_method(classes, cls, req)[1] is None]
     if missing_hooks:
         return _hit(label, f"上游缺少必调支撑方法（共 {len(missing_hooks)} 个）",
                     "missing-hook:" + ",".join(missing_hooks), detail=",".join(missing_hooks))
     if label == "NightmareNestTask.find_nest":
-        top = _extract_nest_top(method_src)
-        if top is None:
+        m = _NEST_TOP_RE.search(method_src or "")
+        try:
+            top = float(m.group(1)) if m else None
+        except ValueError:
+            top = None
+        if top is None or not (0.0 < top < 0.6):
             return _hit(label, "上游梦魇巢穴定位里读不到点位列表识字区的上沿", "top=unread")
         if abs(top - _NEST_TOP_BASELINE) > 1e-6:
             return _hit(label, f"上游识字区上沿调整为 {top}", f"top={top}", adapt=True)

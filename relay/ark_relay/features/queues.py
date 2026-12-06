@@ -107,20 +107,14 @@ def _why_zh(exc: BaseException, *, file_op: bool = False) -> str:
     if isinstance(exc, urllib.error.HTTPError):
         return f"返回错误码 {exc.code}"
     if isinstance(exc, ConnectionRefusedError) or (
-        isinstance(exc, urllib.error.URLError)
-        and isinstance(getattr(exc, "reason", None), ConnectionRefusedError)
+        isinstance(exc, urllib.error.URLError) and isinstance(getattr(exc, "reason", None), ConnectionRefusedError)
     ):
         return "连接被拒"
-    if isinstance(exc, urllib.error.URLError):
-        return "连接异常"
-    if isinstance(exc, FileNotFoundError):
-        return "找不到文件"
-    if isinstance(exc, PermissionError):
-        return "没有文件权限"
-    if isinstance(exc, OSError):
-        return "文件读写异常" if file_op else "连接异常"
-    if isinstance(exc, (TypeError, ValueError, KeyError)):
-        return "文件格式异常" if file_op else "返回内容异常"
+    for kind, msg in ((urllib.error.URLError, "连接异常"), (FileNotFoundError, "找不到文件"),
+                      (PermissionError, "没有文件权限"), (OSError, "文件读写异常" if file_op else "连接异常"),
+                      ((TypeError, ValueError, KeyError), "文件格式异常" if file_op else "返回内容异常")):
+        if isinstance(exc, kind):
+            return msg
     return "文件读写异常" if file_op else "响应异常"
 
 
@@ -128,36 +122,8 @@ def _no_answer(exc: BaseException, seconds: "int | None" = None) -> str:
     """调度程序没应答时回执里的那半句：只给纯中文短因，详细异常类型和原文只记日志。"""
     if _timed_out(exc):
         # 「没应答」三个字紧跟在「调度程序」后面不拆开：回执和测试都按「调度程序没应答」认这类失败。
-        within = f"等了 {seconds} 秒，" if seconds else ""
-        return f"没应答（{within}慢响应超时）"
+        return f"没应答（{f'等了 {seconds} 秒，' if seconds else ''}慢响应超时）"
     return f"没应答（{_why_zh(exc)}）"
-
-
-def _path(automas_dir: Path) -> Path:
-    from ark_relay.core.mastercfg import QUEUES  # noqa: PLC0415
-    return Path(automas_dir) / "config" / QUEUES
-
-
-def _apply_enabled(target: dict, enabled: bool, changes: list[str]) -> str | None:
-    """Flip the queue's own schedule switch, recording edits into changes.
-
-    Returns an error string, or None when there was no error. It is a separate
-    step because it has to reject non-boolean values before touching the config:
-    this step decides whether the queue runs at all tomorrow, and getting it
-    wrong leaves the whole queue in the wrong state overnight - the write that
-    follows has no structural diff that could catch it.
-    """
-    # The value arrives from a JSON file a person hand-edits. A string
-    # "false" is truthy, so it would switch the queue ON while the push
-    # reported it OFF; this writer has no structural diff to catch that.
-    if not isinstance(enabled, bool):
-        log.warning("队列定时开关值不是布尔值：%r", enabled)
-        return "定时开关只能是开启或关闭"
-    info = target.setdefault("Info", {})
-    if bool(info.get("TimeEnabled")) != enabled:
-        info["TimeEnabled"] = enabled
-        changes.append(f"定时{'开启' if enabled else '关闭'}")
-    return None
 
 
 def _scripts_via_backend(state_dir: Path | None, name: str, scripts: list[str]) -> tuple[bool, str]:
@@ -404,13 +370,13 @@ def apply(automas_dir: Path, name: str, enabled: bool | None = None,
         if (via := _enabled_via_backend(name, enabled)) is not None:
             return via
     from ark_relay.core import mastercfg  # noqa: PLC0415
-    path = _path(automas_dir)
+    from ark_relay.features import errwatch  # noqa: PLC0415
+    path = Path(automas_dir) / "config" / mastercfg.QUEUES
     try:
         with path.open("r", encoding="utf-8", newline="") as _fh:
             original = _fh.read()
         data = mastercfg.loads(original)
     except (OSError, ValueError) as exc:
-        from ark_relay.features import errwatch  # noqa: PLC0415
         log.debug("读取 %s 失败（%s: %s）", path.name, type(exc).__name__, exc)
         log.warning("队列设置文件读不出来，这次不改", exc_info=True, extra=errwatch.no_hold())
         return False, f"读不了 {path.name}（{_why_zh(exc, file_op=True)}）"
@@ -423,9 +389,10 @@ def apply(automas_dir: Path, name: str, enabled: bool | None = None,
 
     changes: list[str] = []
     if enabled is not None:
-        if err := _apply_enabled(target, enabled, changes):
-            return False, err
-
+        info = target.setdefault("Info", {})
+        if bool(info.get("TimeEnabled")) != enabled:
+            info["TimeEnabled"] = enabled
+            changes.append(f"定时{'开启' if enabled else '关闭'}")
     if not changes:
         return True, "已经是这个状态，无需改动"
 
@@ -434,7 +401,6 @@ def apply(automas_dir: Path, name: str, enabled: bool | None = None,
         # the text reads back as exactly that one change.
         updated = mastercfg.set_scalar(original, ("data", target_uid, "Info", "TimeEnabled"), enabled)
     except (KeyError, ValueError) as exc:
-        from ark_relay.features import errwatch  # noqa: PLC0415
         log.debug("改动 %s 失败：%s: %s", path.name, type(exc).__name__, exc)
         log.warning("改动排班设置失败", exc_info=True, extra=errwatch.no_hold())
         return False, f"改动 {path.name} 后核对不符，已放弃"
@@ -442,14 +408,12 @@ def apply(automas_dir: Path, name: str, enabled: bool | None = None,
     try:
         backup = backup_file(path, "queue", state_dir)
     except OSError as exc:
-        from ark_relay.features import errwatch  # noqa: PLC0415
         log.debug("备份 %s 失败：%s: %s", path.name, type(exc).__name__, exc)
         log.warning("备份排班设置失败，已放弃改动", exc_info=True, extra=errwatch.no_hold())
         return False, f"备份 {path.name} 失败，已放弃改动（{_why_zh(exc, file_op=True)}）"
     try:
         atomic_write_text(path, updated)
     except OSError as exc:
-        from ark_relay.features import errwatch  # noqa: PLC0415
         # atomic_write_text replaces the file only at its last step: the original is as it was.
         log.debug("写入 %s 失败，原文件没动：%s: %s", path.name, type(exc).__name__, exc)
         log.warning("排班设置写不进去，原文件没动", exc_info=True, extra=errwatch.no_hold())

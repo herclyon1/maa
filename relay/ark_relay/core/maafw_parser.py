@@ -31,24 +31,13 @@ from ark_relay.core.config import SERVER_TZ
 log = logging.getLogger("ark.maafw_parser")
 
 # MaaFramework 日志行头：[YYYY-MM-DD HH:MM:SS(.mmm)][LVL][Px...][Tx...]
-_LINE_HEAD = re.compile(
-    r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)(?:\.(\d{1,6}))?\]"
-    r"(?:\[([A-Z]{3})\])?"
-    r"(?:\[Px(\d+)\])?"
-)
+_LINE_HEAD = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)(?:\.(\d{1,6}))?\](?:\[([A-Z]{3})\])?(?:\[Px(\d+)\])?")
 
 # 剥离时间戳+日志级别之后的进程/线程/源文件名/行号/函数名方括号元数据，用于双进程回显去重
-_FW_META = re.compile(
-    r"^(\[[^\]]+\]\[[A-Z]{3}\])"
-    r"(?:\[Px\d+\]\[Tx\d+\](?:\[[^\]]*\])?(?:\[L\d+\])?(?:\[[^\]]*\])?)?\s*"
-)
+_FW_META = re.compile(r"^(\[[^\]]+\]\[[A-Z]{3}\])(?:\[Px\d+\]\[Tx\d+\](?:\[[^\]]*\])?(?:\[L\d+\])?(?:\[[^\]]*\])?)?\s*")
 
 # MaaFramework 原生机读事件行（兼容带或不带 !!!OnEventNotify!!! / [handle=...] 前缀的样本）
-_EVENT_RE = re.compile(
-    r"(?:!!!OnEventNotify!!!\s*(?:\[handle=([^\]]*)\]\s*)?)?"
-    r"\[msg=([^\]]+)\]\s*"
-    r"\[details=(\{.*\})\]\s*$"
-)
+_EVENT_RE = re.compile(r"(?:!!!OnEventNotify!!!\s*(?:\[handle=([^\]]*)\]\s*)?)?\[msg=([^\]]+)\]\s*\[details=(\{.*\})\]\s*$")
 
 # 真实 OCR 识别结果字段："text":"..."（仅在剥离 [param_. ... ] 规则配置块之后匹配）
 _OCR_TEXT_VAL = re.compile(r'"text"\s*:\s*"((?:[^"\\]|\\.)*)"')
@@ -56,20 +45,10 @@ _OCR_TEXT_VAL = re.compile(r'"text"\s*:\s*"((?:[^"\\]|\\.)*)"')
 _HEX_ESC = re.compile(r"\\u([0-9a-fA-F]{4})")
 
 # 轮转文件名时间戳：maafw.bak.YYYY.MM.DD-HH.MM.SS(.mmm).log[.gz]
-_BAK_END = re.compile(
-    r"maafw\.bak\.(\d{4})\.(\d{2})\.(\d{2})-(\d{2})\.(\d{2})\.(\d{2})(?:\.(\d{1,6}))?"
-)
+_BAK_END = re.compile(r"maafw\.bak\.(\d{4})\.(\d{2})\.(\d{2})-(\d{2})\.(\d{2})\.(\d{2})(?:\.(\d{1,6}))?")
 
 # 事件 JSON 中属于规则定义而非识别结果的键名，递归抽取 OCR 文本时一律跳过
-_CONFIG_KEYS = frozenset({
-    "param",
-    "node_param",
-    "recognition_param",
-    "expected",
-    "replace",
-    "roi",
-    "roi_offset",
-})
+_CONFIG_KEYS = frozenset({"param", "node_param", "recognition_param", "expected", "replace", "roi", "roi_offset"})
 
 # 双进程（MaaEnd 主进程与插件代理进程）对同一事件回显的最大时间差（秒）
 _ECHO_WINDOW_S = 2.0
@@ -108,142 +87,47 @@ def _naive(t: datetime) -> datetime:
     return t.astimezone(SERVER_TZ).replace(tzinfo=None) if t.tzinfo else t
 
 
-def _decode_json_str(raw_inner: str) -> str:
-    """解码 JSON 字符串字面量内容（把 \\uXXXX 与转义引号还原成真实文本）。"""
-    if "\\" not in raw_inner:
-        return raw_inner
-    try:
-        val = json.loads(f'"{raw_inner}"')
-        return val if isinstance(val, str) else raw_inner
-    except ValueError:
-        return raw_inner
-
-
 def _normalize_needles(needles: Sequence[str] | str) -> list[str]:
     """把目标检索词统一成去重后的纯文本列表（兼容调用方传入 \\uXXXX 转义形式）。"""
-    items = [needles] if isinstance(needles, str) else list(needles)
     out: list[str] = []
-    seen: set[str] = set()
-    for item in items:
+    for item in ([needles] if isinstance(needles, str) else needles):
         if not item:
             continue
-        decoded = _decode_json_str(item) if "\\u" in item else item
-        for candidate in (decoded, item):
-            if candidate and candidate not in seen:
-                seen.add(candidate)
-                out.append(candidate)
+        decoded = item
+        if "\\u" in item:
+            try:
+                val = json.loads(f'"{item}"')
+                if isinstance(val, str):
+                    decoded = val
+            except ValueError:
+                pass
+        for cand in (decoded, item):
+            if cand and cand not in out:
+                out.append(cand)
     return out
 
 
 def _needle_wire_forms(needles: Sequence[str]) -> tuple[str, ...]:
     """生成快速预筛用的原始形式与大小写 JSON \\uXXXX 转义形式（如 \\u4ed3 与 \\u4ED3），避免在 90 MB 日志上对无关行跑正则。"""
     forms: list[str] = []
-    seen: set[str] = set()
     for n in needles:
         esc_low = json.dumps(n).strip('"')
         esc_up = _HEX_ESC.sub(lambda m: "\\u" + m.group(1).upper(), esc_low)
         for f in (n, esc_low, esc_up):
-            if f and f not in seen:
-                seen.add(f)
+            if f and f not in forms:
                 forms.append(f)
     return tuple(forms)
 
 
-def _char_wire_pairs(wanted: Sequence[str]) -> tuple[tuple[tuple[str, str], ...], ...]:
-    """预计算每个目标词的逐字符 `(小写原字符, 小写 \\uXXXX 形式)`，供混合大小写或半转义 \\uXXXX 预筛兜底。"""
-    out: list[tuple[tuple[str, str], ...]] = []
-    for n in wanted:
-        pairs: list[tuple[str, str]] = []
-        for ch in n:
-            esc = f"\\u{ord(ch):04x}" if ord(ch) <= 0xFFFF else json.dumps(ch).strip('"').lower()
-            pairs.append((ch.lower(), esc))
-        out.append(tuple(pairs))
-    return tuple(out)
-
-
-def _scope_may_contain(
-    scope: str,
-    wire: tuple[str, ...],
-    char_pairs: tuple[tuple[tuple[str, str], ...], ...],
-) -> bool:
-    """快速预筛 `scope` 是否可能包含任一目标词（兼容原样 UTF-8、大小写/混合大小写与半转义 \\uXXXX）。"""
-    if any(w in scope for w in wire):
-        return True
-    if "\\u" not in scope:
-        return False
-    low = scope.lower()
-    if any(w.lower() in low for w in wire):
-        return True
-    # 兜底混合转义（例如同词里一半原字、一半大小写 \uXXXX）
-    return any(all(c in low or esc in low for c, esc in pairs) for pairs in char_pairs)
-
-
-def _strip_param_blocks(raw: str) -> str:
-    """仅剥离非事件调试行中的 `[param_. ... ]` 规则配置块，完整保留其前后的真实识别区（如 `[all_results_=`）。
-
-    带方括号深度与 JSON 引号感知，能准确跨越嵌套数组（如 `[param_.replace=[["[a]","b"]]]`）
-    与字符串内的 `]`；若配置块未闭合则剥离至行尾，确保规则投毒绝不泄漏。
-    """
-    if "[param_." not in raw:
-        return raw
-    out: list[str] = []
-    pos = 0
-    n = len(raw)
-    while pos < n:
-        idx = raw.find("[param_.", pos)
-        if idx < 0:
-            out.append(raw[pos:])
-            break
-        out.append(raw[pos:idx])
-        depth = 0
-        in_str = False
-        esc = False
-        i = idx
-        while i < n:
-            ch = raw[i]
-            if in_str:
-                if esc:
-                    esc = False
-                elif ch == "\\":
-                    esc = True
-                elif ch == '"':
-                    in_str = False
-            else:
-                if ch == '"':
-                    in_str = True
-                elif ch == "[":
-                    depth += 1
-                elif ch == "]":
-                    depth -= 1
-                    if depth == 0:
-                        i += 1
-                        break
-            i += 1
-        pos = i
-    return "".join(out)
-
-
 def parse_line_time(line: str) -> datetime | None:
     """解析日志行开头 `[YYYY-MM-DD HH:MM:SS(.mmm)]` 时间戳（精确到微秒）；无时间返 None。"""
-    m = _LINE_HEAD.match(line)
-    if not m:
+    if not (m := _LINE_HEAD.match(line)):
         return None
     try:
         base = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")
     except ValueError:
         return None
-    frac = m.group(2)
-    if not frac:
-        return base
-    return base.replace(microsecond=int(frac.ljust(6, "0")))
-
-
-def _line_stamp_str(line: str) -> str:
-    """提取日志行开头括号内的原始时间戳文本（如 2026-11-20 09:34:28.920）。"""
-    m = _LINE_HEAD.match(line)
-    if not m:
-        return ""
-    return f"{m.group(1)}.{m.group(2)}" if m.group(2) else m.group(1)
+    return base.replace(microsecond=int(m.group(2).ljust(6, "0"))) if m.group(2) else base
 
 
 def strip_fw_meta(line: str) -> tuple[str, str]:
@@ -255,10 +139,7 @@ def strip_fw_meta(line: str) -> tuple[str, str]:
 def parse_event_line(line: str) -> FWEvent | None:
     """解析单条 MaaFramework `!!!OnEventNotify!!!` 机读事件行；非事件行或 JSON 损坏返回 None。"""
     raw = line.rstrip("\r\n")
-    if "[msg=" not in raw or "[details=" not in raw:
-        return None
-    m = _EVENT_RE.search(raw)
-    if not m:
+    if "[msg=" not in raw or "[details=" not in raw or not (m := _EVENT_RE.search(raw)):
         return None
     try:
         details = json.loads(m.group(3))
@@ -267,50 +148,12 @@ def parse_event_line(line: str) -> FWEvent | None:
     if not isinstance(details, dict):
         return None
     hm = _LINE_HEAD.match(raw)
-    ts = parse_line_time(raw)
-    stamp_str = _line_stamp_str(raw)
-    level = (hm.group(3) or "") if hm else ""
-    pid = int(hm.group(4)) if (hm and hm.group(4)) else None
+    stamp = (f"{hm.group(1)}.{hm.group(2)}" if hm.group(2) else hm.group(1)) if hm else ""
     return FWEvent(
-        timestamp=ts,
-        stamp_str=stamp_str,
-        level=level,
-        pid=pid,
-        msg=m.group(2).strip(),
-        details=details,
-        handle=(m.group(1) or "").strip(),
-        is_notify="EventDispatcher::notify" in raw,
-        raw=raw,
-    )
-
-
-def _collect_event_ocr_texts(obj, out: list[str], seen: set[str]) -> None:
-    """递归抽取事件 JSON 中真实 OCR 识别到的 `text` 字段，物理跳过规则配置键。"""
-    if isinstance(obj, dict):
-        for key, val in obj.items():
-            if key in _CONFIG_KEYS:
-                continue
-            if key == "text" and isinstance(val, str):
-                if val and val not in seen:
-                    seen.add(val)
-                    out.append(val)
-            else:
-                _collect_event_ocr_texts(val, out, seen)
-    elif isinstance(obj, list):
-        for item in obj:
-            _collect_event_ocr_texts(item, out, seen)
-
-
-def _debug_line_texts(cleaned: str) -> list[str]:
-    """非事件调试行（已剥离 `[param_. ... ]` 配置块）里真实 `"text":"..."` 字段解码 `\\uXXXX` 后的文本，按出现顺序去重。"""
-    out: list[str] = []
-    seen: set[str] = set()
-    for m in _OCR_TEXT_VAL.finditer(cleaned):
-        decoded = _decode_json_str(m.group(1))
-        if decoded and decoded not in seen:
-            seen.add(decoded)
-            out.append(decoded)
-    return out
+        timestamp=parse_line_time(raw) if hm else None, stamp_str=stamp,
+        level=(hm.group(3) or "") if hm else "", pid=int(hm.group(4)) if (hm and hm.group(4)) else None,
+        msg=m.group(2).strip(), details=details, handle=(m.group(1) or "").strip(),
+        is_notify="EventDispatcher::notify" in raw, raw=raw)
 
 
 def ocr_hit_texts(line: str) -> list[str]:
@@ -326,127 +169,94 @@ def ocr_hit_texts(line: str) -> list[str]:
     raw = line.rstrip("\r\n")
     if '"text"' not in raw:
         return []
-    ev = parse_event_line(raw)
-    if ev is not None:
-        out: list[str] = []
-        _collect_event_ocr_texts(ev.details, out, set())
+    # 1. 优先识别结构化事件行：绝不在 JSON 解析前按 [param_. 截断（避免节点名含 [param_. 被截断）
+    if (ev := parse_event_line(raw)) is not None:
+        out, seen, stack = [], set(), [ev.details]
+        while stack:
+            obj = stack.pop()
+            if isinstance(obj, str):
+                if obj not in seen:
+                    seen.add(obj)
+                    out.append(obj)
+            elif isinstance(obj, dict):
+                for key, val in reversed(obj.items()):
+                    if key in _CONFIG_KEYS:
+                        continue
+                    if key == "text" and isinstance(val, str):
+                        if val:
+                            stack.append(val)
+                    elif isinstance(val, (dict, list)):
+                        stack.append(val)
+            elif isinstance(obj, list):
+                stack.extend(item for item in reversed(obj) if isinstance(item, (dict, list)))
         return out
+    # 2. 非事件调试行：仅剥离 [param_. ... ] 配置块，完整保留其前后的 [all_results_= 等真实识别区
     # 仅剥离 [param_. ... ] 规则配置块，保留其前后的 [all_results_= 等真实识别区
-    cleaned = _strip_param_blocks(raw)
+    if "[param_." in raw:
+        parts, pos, n = [], 0, len(raw)
+        while (idx := raw.find("[param_.", pos)) >= 0:
+            parts.append(raw[pos:idx])
+            depth, in_str, esc, i = 0, False, False, idx
+            while i < n:
+                ch = raw[i]
+                if in_str:
+                    esc, in_str = (False, True) if esc else (ch == "\\", ch != '"')
+                elif ch == '"':
+                    in_str = True
+                elif ch in "[]":
+                    depth += 1 if ch == "[" else -1
+                    if depth == 0:
+                        i += 1
+                        break
+                i += 1
+            pos = i
+        parts.append(raw[pos:])
+        cleaned = "".join(parts)
+    else:
+        cleaned = raw
     if '"text"' not in cleaned:
         return []
-    return _debug_line_texts(cleaned)
-
-
-def _match_ocr_line(
-    line: str,
-    wanted: Sequence[str],
-    wire: tuple[str, ...],
-    char_pairs: tuple[tuple[tuple[str, str], ...], ...],
-) -> tuple[str, ...]:
-    """单行真实 OCR 命中统一入口（供 `ocr_hit_contains` 与 `find_ocr_hits` 共用，保证与 `ocr_hit_texts` 100% 同口径）。
-
-    - 优先识别结构化事件行（含 `[msg=` 与 `[details=`）：不做 `[param_.` 截断，直接预筛并走
-      `parse_event_line` 解析 JSON，由 `_collect_event_ocr_texts` 按键名物理跳过规则配置区；
-    - 非事件调试行：仅剥离 `[param_. ... ]` 规则配置块（保留前后 `[all_results_=`），再做大小写
-      `\\uXXXX` 兼容预筛与真实 `"text"` 抽取。
-    """
-    raw = line.rstrip("\r\n")
-    if '"text"' not in raw:
-        return ()
-    # 1. 优先识别结构化事件行：绝不在 JSON 解析前按 [param_. 截断（避免节点名含 [param_. 被截断）
-    if "[msg=" in raw and "[details=" in raw:
-        if not _scope_may_contain(raw, wire, char_pairs):
-            return ()
-        ev = parse_event_line(raw)
-        if ev is not None:
-            texts: list[str] = []
-            _collect_event_ocr_texts(ev.details, texts, set())
-            return tuple(t for t in texts if any(n in t for n in wanted))
-    # 2. 非事件调试行：仅剥离 [param_. ... ] 配置块，完整保留其前后的 [all_results_= 等真实识别区
-    cleaned = _strip_param_blocks(raw)
-    if '"text"' not in cleaned or not _scope_may_contain(cleaned, wire, char_pairs):
-        return ()
-    return tuple(t for t in _debug_line_texts(cleaned) if any(n in t for n in wanted))
+    out, seen = [], set()
+    for m in _OCR_TEXT_VAL.finditer(cleaned):
+        raw_inner = m.group(1)
+        decoded = raw_inner
+        if "\\" in raw_inner:
+            try:
+                val = json.loads(f'"{raw_inner}"')
+                if isinstance(val, str):
+                    decoded = val
+            except ValueError:
+                pass
+        if decoded and decoded not in seen:
+            seen.add(decoded)
+            out.append(decoded)
+    return out
 
 
 def ocr_hit_contains(line: str, needles: Sequence[str] | str) -> bool:
     """判断单条日志的真实 OCR 识别结果中是否包含任一目标词（物理免疫 `param_.expected` 投毒）。"""
     wanted = _normalize_needles(needles)
-    if not wanted:
-        return False
-    wire = _needle_wire_forms(wanted)
-    char_pairs = _char_wire_pairs(wanted)
-    return bool(_match_ocr_line(line, wanted, wire, char_pairs))
+    return bool(wanted) and any(n in t for t in ocr_hit_texts(line) for n in wanted)
 
 
 def bak_time(name: str) -> datetime | None:
     """解析轮转文件名 `maafw.bak.<stamp>.log[.gz]` 中的轮转时刻（兼容 `.93` 不补零毫秒）。"""
-    if name.endswith(".tmp"):
-        return None
-    m = _BAK_END.search(name)
-    if not m:
+    if name.endswith(".tmp") or not (m := _BAK_END.search(name)):
         return None
     try:
         base = datetime(*(int(x) for x in m.groups()[:6]))
     except ValueError:
         return None
-    frac = m.group(7) or ""
-    if not frac:
+    if not (frac := m.group(7) or ""):
         return base
     # MaaFramework 写毫秒时不补零（如 .93 表示 93 ms，而非 930 ms）；超过 3 位按微秒小数处理
-    if len(frac) <= 3:
-        return base + timedelta(milliseconds=int(frac))
-    return base + timedelta(microseconds=int(frac[:6].ljust(6, "0")))
-
-
-def _bak_stem(path: Path) -> str:
-    """去掉 .gz 后缀，用于识别同一次轮转同时遗留的 .log 与 .log.gz。"""
-    return path.name[:-3] if path.suffix == ".gz" else path.name
+    return base + (timedelta(milliseconds=int(frac)) if len(frac) <= 3 else timedelta(microseconds=int(frac[:6].ljust(6, "0"))))
 
 
 def fw_dirs(maaend_dir: Path | str) -> tuple[Path, Path]:
     """返回 MaaEnd 双框架日志目录：主 `debug/` 与子代理 `debug/cpp-algo/debug/`。"""
     debug = Path(maaend_dir) / "debug"
     return (debug, debug / "cpp-algo" / "debug")
-
-
-def _list_dir_fw_files(
-    directory: Path,
-    lo: datetime | None,
-    hi: datetime | None,
-    *,
-    include_gz: bool,
-) -> list[Path]:
-    """收集单个日志目录中符合时间窗的活跃与轮转文件（同次轮转纯文本优先于 .gz，跳过 .tmp）。"""
-    if not directory.is_dir():
-        return []
-    plain = [f for f in directory.glob("maafw*.log") if not f.name.endswith(".tmp")]
-    picked: list[Path] = [f for f in plain if not _BAK_END.search(f.name)]
-
-    candidates: list[Path] = list(plain)
-    if include_gz:
-        candidates.extend(f for f in directory.glob("maafw.bak.*.log.gz") if not f.name.endswith(".tmp"))
-
-    rotated: list[tuple[datetime, bool, str, Path]] = []
-    for f in candidates:
-        end = bak_time(f.name)
-        if end is not None:
-            rotated.append((end, f.suffix == ".gz", _bak_stem(f), f))
-    # 按轮转时刻升序排列；同一次轮转同时有 .log (False) 和 .log.gz (True) 时，纯文本排前面被优先保留
-    rotated.sort()
-
-    seen_stems: set[str] = set()
-    for end, _is_gz, stem, f in rotated:
-        if stem in seen_stems:
-            continue
-        if lo is not None and end < lo:
-            continue
-        seen_stems.add(stem)
-        picked.append(f)
-        if hi is not None and end.replace(microsecond=0) > hi:
-            break
-    return picked
 
 
 def fw_files(
@@ -469,38 +279,42 @@ def fw_files(
     hi = _naive(t1) if t1 is not None else None
     files: list[Path] = []
     for d in fw_dirs(maaend_dir):
-        files.extend(_list_dir_fw_files(d, lo, hi, include_gz=include_gz))
+        if not d.is_dir():
+            continue
+        plain = [f for f in d.glob("maafw*.log") if not f.name.endswith(".tmp")]
+        files.extend(f for f in plain if not _BAK_END.search(f.name))
+        cands = plain + ([f for f in d.glob("maafw.bak.*.log.gz") if not f.name.endswith(".tmp")] if include_gz else [])
+        # 按轮转时刻升序排列；同一次轮转同时有 .log (False) 和 .log.gz (True) 时，纯文本排前面被优先保留
+        rotated = sorted(
+            (end, f.suffix == ".gz", f.name[:-3] if f.suffix == ".gz" else f.name, f)
+            for f in cands if (end := bak_time(f.name)) is not None
+        )
+        seen_stems: set[str] = set()
+        for end, _is_gz, stem, f in rotated:
+            if stem in seen_stems or (lo is not None and end < lo):
+                continue
+            seen_stems.add(stem)
+            files.append(f)
+            if hi is not None and end.replace(microsecond=0) > hi:
+                break
     return sorted(files)
-
-
-def _open_fw_text(path: Path):
-    """按后缀打开纯文本或 gzip 压缩日志文件（统一 UTF-8 宽容解码）。"""
-    if path.suffix == ".gz":
-        return gzip.open(path, "rt", encoding="utf-8", errors="replace")
-    return path.open("rt", encoding="utf-8", errors="replace")
 
 
 def _read_file_lines(path: Path, lo: str | None, hi: str | None) -> list[str]:
     """安全读取单个日志文件中落入时间前缀 `[lo, hi]` 内的行；文件缺失忽略，读错或压缩包损坏记 WARNING。"""
     out: list[str] = []
     try:
-        with _open_fw_text(path) as fh:
+        with (gzip.open if path.suffix == ".gz" else Path.open)(path, "rt", encoding="utf-8", errors="replace") as fh:
             for raw in fh:
                 line = raw.rstrip("\r\n")
-                if lo is not None or hi is not None:
-                    prefix = line[:24]
-                    if lo is not None and prefix < lo:
-                        continue
-                    if hi is not None and prefix > hi:
-                        continue
+                if (lo is not None or hi is not None) and ((lo is not None and line[:24] < lo) or (hi is not None and line[:24] > hi)):
+                    continue
                 out.append(line)
     except FileNotFoundError:
         log.debug("MaaFW 日志 %s 读取时已不存在（轮转竞态）", path.name)
-        return out
     except (OSError, EOFError, zlib.error) as exc:
         log.debug("读取 MaaFW 日志 %s 失败（%s: %s）", path.name, type(exc).__name__, exc)
         log.info("读取终末地运行日志失败，已跳过该文件", exc_info=True)
-        return out
     return out
 
 
@@ -526,21 +340,13 @@ def iter_fw_lines(
         for path in files:
             yield from _read_file_lines(path, lo, hi)
         return
-
-    all_lines: list[str] = []
-    for path in files:
-        all_lines.extend(_read_file_lines(path, lo, hi))
-    all_lines.sort()
-
     # 记录最近一次看到某条正文的时间戳，用于过滤 2 秒内的双进程回显重复行
     last_seen: dict[str, datetime | None] = {}
-    for line in all_lines:
+    for line in sorted(ln for path in files for ln in _read_file_lines(path, lo, hi)):
         _, body = strip_fw_meta(line)
         ts = parse_line_time(line)
-        if body in last_seen:
-            prev = last_seen[body]
-            if prev is None or ts is None or abs((ts - prev).total_seconds()) <= _ECHO_WINDOW_S:
-                continue
+        if body in last_seen and ((prev := last_seen[body]) is None or ts is None or abs((ts - prev).total_seconds()) <= _ECHO_WINDOW_S):
+            continue
         last_seen[body] = ts
         yield line
 
@@ -563,23 +369,27 @@ def find_ocr_hits(
     if not maaend_dir or not wanted:
         return []
     wire = _needle_wire_forms(wanted)
-    char_pairs = _char_wire_pairs(wanted)
+    wire_low = tuple(w.lower() for w in wire)
+    char_pairs = tuple(tuple((ch.lower(), f"\\u{ord(ch):04x}" if ord(ch) <= 0xFFFF else json.dumps(ch).strip('"').lower())
+                             for ch in n) for n in wanted)
     hits: list[OCRHit] = []
     for line in iter_fw_lines(maaend_dir, t0, t1, include_gz=include_gz, dedup=False):
-        matched = _match_ocr_line(line, wanted, wire, char_pairs)
-        if not matched:
+        if '"text"' not in line:
             continue
-        hits.append(OCRHit(
-            timestamp=parse_line_time(line),
-            stamp_str=_line_stamp_str(line),
-            texts=matched,
-            line=line,
-        ))
-
+        if not any(w in line for w in wire):
+            if "\\u" not in line:
+                continue
+            low = line.lower()
+            # 兜底混合转义（例如同词里一半原字、一半大小写 \uXXXX）
+            if not any(w in low for w in wire_low) and not any(all(c in low or esc in low for c, esc in pairs) for pairs in char_pairs):
+                continue
+        if matched := tuple(t for t in ocr_hit_texts(line) if any(n in t for n in wanted)):
+            hm = _LINE_HEAD.match(line)
+            stamp = (f"{hm.group(1)}.{hm.group(2)}" if hm.group(2) else hm.group(1)) if hm else ""
+            hits.append(OCRHit(parse_line_time(line) if hm else None, stamp, matched, line))
     hits.sort(key=lambda h: (h.timestamp or datetime.min, h.stamp_str))
     if not dedup:
         return hits
-
     out: list[OCRHit] = []
     # 记录每种命中文本最近一次出现时的 (时间戳, 进程号)，过滤同毫秒重行及 2 秒内不同进程回显
     seen_at: dict[tuple[str, ...], tuple[datetime | None, int | None]] = {}
@@ -590,65 +400,14 @@ def find_ocr_hits(
             continue
         hm = _LINE_HEAD.match(h.line)
         cur_pid = int(hm.group(4)) if (hm and hm.group(4)) else None
-        prev = seen_at.get(h.texts)
-        if prev is not None:
-            prev_ts, prev_pid = prev
-            if h.timestamp is not None and prev_ts is not None:
-                if h.timestamp == prev_ts:
-                    continue
-                if (
-                    prev_pid is not None
-                    and cur_pid is not None
-                    and prev_pid != cur_pid
-                    and abs((h.timestamp - prev_ts).total_seconds()) <= _ECHO_WINDOW_S
-                ):
-                    continue
+        if (prev := seen_at.get(h.texts)) is not None and h.timestamp is not None and prev[0] is not None:
+            if h.timestamp == prev[0] or (prev[1] is not None and cur_pid is not None and prev[1] != cur_pid
+                                          and abs((h.timestamp - prev[0]).total_seconds()) <= _ECHO_WINDOW_S):
+                continue
         seen_exact.add(exact_key)
         seen_at[h.texts] = (h.timestamp, cur_pid)
         out.append(h)
     return out
-
-
-def _tail_lines(path: Path, max_bytes: int = _TAIL_READ_BYTES) -> list[str]:
-    """高效读取单个日志文件尾部的完整行（避免把几十 MB 的日志整本读进内存）。"""
-    try:
-        if path.suffix == ".gz":
-            with gzip.open(path, "rt", encoding="utf-8", errors="replace") as fh:
-                return [ln.rstrip("\r\n") for ln in fh][-4000:]
-        with path.open("rb") as fh:
-            size = fh.seek(0, os.SEEK_END)
-            fh.seek(max(0, size - max_bytes))
-            raw = fh.read()
-        text = raw.decode("utf-8", errors="replace")
-        lines = text.splitlines()
-        if size > max_bytes and lines:
-            # 从文件中间截断读起时丢掉第一条不完整残行
-            lines = lines[1:]
-        return lines
-    except FileNotFoundError:
-        log.debug("MaaFW 尾部日志 %s 读取时已不存在", path.name)
-        return []
-    except (OSError, EOFError, zlib.error) as exc:
-        log.debug("读取 MaaFW 尾部日志 %s 失败（%s: %s）", path.name, type(exc).__name__, exc)
-        log.info("读取终末地运行日志尾部失败，已跳过该文件", exc_info=True)
-        return []
-
-
-def _later(best_ts: datetime | None, best: str, ts: datetime | None, stamp: str) -> tuple[datetime | None, str]:
-    """把 `(ts, stamp)` 与当前最新 `(best_ts, best)` 比较取较新者：能解析出时间按时间比，否则按时间戳文本比（不动 best_ts）。"""
-    if ts is not None:
-        return (ts, stamp) if best_ts is None or ts > best_ts else (best_ts, best)
-    return (best_ts, stamp) if not best or stamp > best else (best_ts, best)
-
-
-def _rotated_sort_key(path: Path) -> tuple[datetime, float, str]:
-    """跨双目录按真实轮转时刻（及 mtime）排序，避免按路径名排序漏掉更新的轮转日志。"""
-    bt = bak_time(path.name) or datetime.min
-    try:
-        mt = path.stat().st_mtime
-    except OSError:
-        mt = 0.0
-    return (bt, mt, str(path))
 
 
 def latest_progress_stamp(maaend_dir: Path | str | None, *, include_gz: bool = False) -> str:
@@ -658,40 +417,58 @@ def latest_progress_stamp(maaend_dir: Path | str | None, *, include_gz: bool = F
     """
     if not maaend_dir:
         return ""
-    best_event_ts: datetime | None = None
-    best_event = ""
-    best_any_ts: datetime | None = None
-    best_any = ""
-
+    best_event_ts = best_any_ts = None
+    best_event = best_any = ""
     # 优先看双目录活跃 maafw.log（开销极低）；仅在活跃日志无记录且允许读压缩包时补查最新轮转
-    active_files: list[Path] = []
-    for d in fw_dirs(maaend_dir):
-        if not d.is_dir():
-            continue
-        for f in sorted(d.glob("maafw*.log")):
-            if not f.name.endswith(".tmp") and not _BAK_END.search(f.name):
-                active_files.append(f)
-
-    def _scan(paths: Sequence[Path]) -> None:
-        nonlocal best_event_ts, best_event, best_any_ts, best_any
-        for p in paths:
-            for line in reversed(_tail_lines(p)):
-                stamp = _line_stamp_str(line)
-                if not stamp:
+    active_files = [f for d in fw_dirs(maaend_dir) if d.is_dir() for f in sorted(d.glob("maafw*.log"))
+                    if not f.name.endswith(".tmp") and not _BAK_END.search(f.name)]
+    for stage in (0, 1):
+        if stage == 0:
+            paths = active_files
+        else:
+            if best_event or not include_gz or best_any:
+                break
+            rot_rows = []
+            for f in fw_files(maaend_dir, include_gz=True):
+                if f in active_files:
                     continue
+                try:
+                    mt = f.stat().st_mtime
+                except OSError:
+                    mt = 0.0
+                rot_rows.append((bak_time(f.name) or datetime.min, mt, str(f), f))
+            paths = [x[3] for x in sorted(rot_rows)[-4:]]
+        for p in paths:
+            try:
+                if p.suffix == ".gz":
+                    with gzip.open(p, "rt", encoding="utf-8", errors="replace") as fh:
+                        lines = [ln.rstrip("\r\n") for ln in fh][-4000:]
+                else:
+                    with p.open("rb") as fh:
+                        size = fh.seek(0, os.SEEK_END)
+                        fh.seek(max(0, size - _TAIL_READ_BYTES))
+                        lines = fh.read().decode("utf-8", errors="replace").splitlines()
+                    if size > _TAIL_READ_BYTES and lines:
+                        # 从文件中间截断读起时丢掉第一条不完整残行
+                        lines = lines[1:]
+            except FileNotFoundError:
+                log.debug("MaaFW 尾部日志 %s 读取时已不存在", p.name)
+                continue
+            except (OSError, EOFError, zlib.error) as exc:
+                log.debug("读取 MaaFW 尾部日志 %s 失败（%s: %s）", p.name, type(exc).__name__, exc)
+                log.info("读取终末地运行日志尾部失败，已跳过该文件", exc_info=True)
+                continue
+            for line in reversed(lines):
+                if not (hm := _LINE_HEAD.match(line)):
+                    continue
+                stamp = f"{hm.group(1)}.{hm.group(2)}" if hm.group(2) else hm.group(1)
                 ts = parse_line_time(line)
-                best_any_ts, best_any = _later(best_any_ts, best_any, ts, stamp)
+                if (best_any_ts is None or ts > best_any_ts) if ts is not None else (not best_any or stamp > best_any):
+                    best_any_ts, best_any = (ts, stamp) if ts is not None else (best_any_ts, stamp)
                 if parse_event_line(line) is not None:
-                    best_event_ts, best_event = _later(best_event_ts, best_event, ts, stamp)
+                    if (best_event_ts is None or ts > best_event_ts) if ts is not None else (not best_event or stamp > best_event):
+                        best_event_ts, best_event = (ts, stamp) if ts is not None else (best_event_ts, stamp)
                     break
-
-    _scan(active_files)
-    if best_event:
-        return best_event
-    if include_gz and not best_any:
-        rotated = [f for f in fw_files(maaend_dir, include_gz=True) if f not in active_files]
-        rotated.sort(key=_rotated_sort_key)
-        _scan(rotated[-4:])
     return best_event or best_any
 
 

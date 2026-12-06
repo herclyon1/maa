@@ -16,8 +16,7 @@ from ark_relay.core.config import SERVER_TZ
 from ark_relay.features.banners import Banner, crosscheck_fix, debut_only, _ef_cms_text, log, _NOT_DEBUT, record_history, _RERUN, _stamps, Trace, _UA_BROWSER, _UA_PLAIN, _yituliu_future
 
 
-_AK_TIME = re.compile(r"(\d{4}-\d{1,2}-\d{1,2} \d{1,2}:\d\d)\s*~\s*<br\s*/?>\s*"
-                      r"(\d{4}-\d{1,2}-\d{1,2} \d{1,2}:\d\d)")
+_AK_TIME = re.compile(r"(\d{4}-\d{1,2}-\d{1,2} \d{1,2}:\d\d)\s*~\s*<br\s*/?>\s*(\d{4}-\d{1,2}-\d{1,2} \d{1,2}:\d\d)")
 # Both spellings must be recognised: [[page|shown]] and [[page]]; image links are
 # skipped.
 _AK_LINK = re.compile(r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]")
@@ -32,31 +31,21 @@ def parse_arknights(wt: str) -> list[Banner]:
     """
     out: list[Banner] = []
     for row in wt.split("\n|-"):
-        m = _AK_TIME.search(row)
-        if not m:
+        if not (m := _AK_TIME.search(row)):
             continue
-        name = ""
-        for target, shown in _AK_LINK.findall(row):
-            if _AK_FILE.match(target.strip()):
-                continue
-            name = (shown or target).strip()
-        if not name:
+        names = [(shown or target).strip() for target, shown in _AK_LINK.findall(row) if not _AK_FILE.match(target.strip())]
+        if not names:
             continue
-        chars = tuple(dict.fromkeys(c.strip() for c in _AK_CHAR.findall(row)))
         try:
-            a = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M")
-            b = datetime.strptime(m.group(2), "%Y-%m-%d %H:%M")
+            a, b = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M"), datetime.strptime(m.group(2), "%Y-%m-%d %H:%M")
         except ValueError:
             continue
-        out.append(Banner("明日方舟", name, chars, a, b))
-    out.sort(key=lambda x: x.start)
-    return out
+        out.append(Banner("明日方舟", names[-1], tuple(dict.fromkeys(c.strip() for c in _AK_CHAR.findall(row))), a, b))
+    return sorted(out, key=lambda x: x.start)
 
 
 _PRTS_PAGE = "https://prts.wiki/w/"
-_AK_HTML_TIME_TEXT = re.compile(
-    r"(\d{4}-\d{1,2}-\d{1,2} \d{1,2}:\d\d)\s*~\s*(\d{4}-\d{1,2}-\d{1,2} \d{1,2}:\d\d)"
-)
+_AK_HTML_TIME_TEXT = re.compile(r"(\d{4}-\d{1,2}-\d{1,2} \d{1,2}:\d\d)\s*~\s*(\d{4}-\d{1,2}-\d{1,2} \d{1,2}:\d\d)")
 _AK_HTML_RARITY_SRC = re.compile(r"(?:稀有度|%E7%A8%80%E6%9C%89%E5%BA%A6)_(?:黄|%E9%BB%84)_(\d)\.png")
 
 
@@ -64,52 +53,34 @@ def parse_arknights_html(page: str) -> "tuple[list[Banner], dict[str, int]]":
     """用 selectolax (Lexbor HTML5) 解析 PRTS 渲染卡池表：提取卡池行及头像角标星级，淘汰字符串切分。"""
     from selectolax.lexbor import LexborHTMLParser  # noqa: PLC0415
 
-    out: list[Banner] = []
-    rarity: dict[str, int] = {}
-    tree = LexborHTMLParser(page or "")
-    for row in tree.css("tr"):
+    out, rarity = [], {}
+    for row in LexborHTMLParser(page or "").css("tr"):
         tds = row.css("td")
-        if len(tds) < 3:
+        if len(tds) < 3 or not (m := _AK_HTML_TIME_TEXT.search(row.text(separator=" "))):
             continue
-        m = _AK_HTML_TIME_TEXT.search(row.text(separator=" "))
-        if not m:
-            continue
-        names = [
-            t for a in tds[0].css('a[href^="/w/"]')
-            if (t := a.text(strip=True))
-        ]
-        if not names:
+        if not (names := [t for a in tds[0].css('a[href^="/w/"]') if (t := a.text(strip=True))]):
             continue
         chars: list[str] = []
         for a in row.css('a[href^="/w/"]'):
             who = (a.attributes.get("title") or "").strip()
-            if not who or not a.css_first("img#charicon"):
-                continue
-            li = a.css_first("img#levlicon")
-            src = (li.attributes.get("src") or "") if li is not None else ""
-            rm = _AK_HTML_RARITY_SRC.search(src)
-            if not rm:
+            li = a.css_first("img#levlicon") if who and a.css_first("img#charicon") else None
+            if li is None or not (rm := _AK_HTML_RARITY_SRC.search(li.attributes.get("src") or "")):
                 continue
             rarity.setdefault(who, int(rm.group(1)))
             if who not in chars:
                 chars.append(who)
         try:
-            a_dt = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M")
-            b_dt = datetime.strptime(m.group(2), "%Y-%m-%d %H:%M")
+            a_dt, b_dt = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M"), datetime.strptime(m.group(2), "%Y-%m-%d %H:%M")
         except ValueError:
             continue
         out.append(Banner("明日方舟", names[-1], tuple(chars), a_dt, b_dt))
-    out.sort(key=lambda x: x.start)
-    return out, rarity
+    return sorted(out, key=lambda x: x.start), rarity
 
 
 # ── Arknights: PRTS API ────────────────────────────────────────
 # urlencode leaves the string ending in "&page=", so the page title is appended as is.
-_PRTS = "https://prts.wiki/api.php?" + urllib.parse.urlencode(
-    {"action": "parse", "prop": "wikitext", "format": "json", "page": ""})
+_PRTS = "https://prts.wiki/api.php?" + urllib.parse.urlencode({"action": "parse", "prop": "wikitext", "format": "json", "page": ""})
 _AK_PAGES = ("卡池一览/限时寻访",)
-
-
 _AK_RARITY = re.compile(r"稀有度\s*=\s*(\d)")
 _rarity_cache: dict[str, int] = {}
 
@@ -145,8 +116,7 @@ def six_star_only(b: Banner, fetch=None, failed: "list[str] | None" = None) -> B
     """
     keep = []
     for c in b.chars:
-        r = ak_rarity(c, fetch)
-        if r == 5:
+        if (r := ak_rarity(c, fetch)) == 5:
             keep.append(c)
         elif r < 0 and failed is not None:
             failed.append(c)
@@ -187,14 +157,12 @@ def ak_news_pages(get, category: str, max_pages: int):
         if d.get("code") != 0:
             raise ValueError(f"方舟官网列表 {category} 第 {page} 页返回 code={d.get('code')!r}")
         data = d.get("data") or {}
-        items = data.get("list") or []
-        page_rows = []
+        items, page_rows = data.get("list") or [], []
         for it in items:
             try:
                 posted = _ak_posted(it.get("displayTime"))
             except ValueError as exc:
-                log.debug("方舟官网列表 %s 第 %d 页跳过时间异常帖子（cid=%s, title=%r）：%s",
-                          category, page, it.get("cid"), it.get("title"), exc)
+                log.debug("方舟官网列表 %s 第 %d 页跳过时间异常帖子（cid=%s, title=%r）：%s", category, page, it.get("cid"), it.get("title"), exc)
                 log.info("明日方舟官网公告列表第 %d 页有帖子时间格式不对，已跳过该条", page, exc_info=True)
                 continue
             page_rows.append((str(it.get("cid") or ""), str(it.get("title") or ""), posted))
@@ -211,8 +179,7 @@ def ak_post_text(get, cid: str) -> str:
     return _ef_cms_text(str((d.get("data") or {}).get("data") or ""))
 
 
-_AK_BANNER_HEAD = re.compile(r"【([^】]+)】(?:[^【】\s]{0,10}?寻访(?:即将|限时)*(?:复刻)?|限时复刻)开启"
-                             r"|限时卡池【([^】]+)】开启")
+_AK_BANNER_HEAD = re.compile(r"【([^】]+)】(?:[^【】\s]{0,10}?寻访(?:即将|限时)*(?:复刻)?|限时复刻)开启|限时卡池【([^】]+)】开启")
 _AK_RERUN_HEAD = ("复刻", "返场")
 # Sections are numbered 「一、」「二、」; posts of 2019 put 「活动」 before the number.
 _AK_SECTION = re.compile(r"(?:^|\s|活动)[一二三四五六七八九十]{1,3}、")
@@ -250,29 +217,19 @@ def parse_ak_post(title: str, text: str, posted: datetime) -> "list[AkSection]":
         parts = [(title, text)]
     else:
         cuts = [m.end() for m in _AK_SECTION.finditer(text)]
-        parts = []
-        for a, b in zip(cuts, cuts[1:] + [len(text)], strict=False):
-            sec = text[a:b]
-            stop = min((i for i in (sec.find("活动时间"), sec.find("开放时间"), sec.find("返场时间")) if i >= 0),
-                       default=80)
-            parts.append((sec[:min(stop, 80)], sec))
-    out: list[AkSection] = []
-    seen = set()
+        parts = [((sec := text[a:b])[:min((i for i in (sec.find("活动时间"), sec.find("开放时间"), sec.find("返场时间"), 80) if i >= 0))], sec)
+                 for a, b in zip(cuts, cuts[1:] + [len(text)], strict=False)]
+    out, seen = [], set()
     for head, sec in parts:
-        heads = list(_AK_BANNER_HEAD.finditer(head))
-        m6 = _AK_SIX_LINE.search(sec)
-        sp = _AK_SPAN.search(sec)
-        if not heads or not m6 or not sp:
+        heads, m6, sp = list(_AK_BANNER_HEAD.finditer(head)), _AK_SIX_LINE.search(sec), _AK_SPAN.search(sec)
+        if not (heads and m6 and sp):
             continue
         name = (heads[-1].group(1) or heads[-1].group(2)).strip()
-        chars = tuple(dict.fromkeys(
-            x for x in (_AK_TAG.sub("", y).strip() for y in _AK_NAME_SPLIT.split(m6.group(1))) if x))
+        chars = tuple(dict.fromkeys(x for y in _AK_NAME_SPLIT.split(m6.group(1)) if (x := _AK_TAG.sub("", y).strip())))
         start, end, note = _ak_span(sp, posted)
-        if (name, start) in seen or not chars:
-            continue
-        seen.add((name, start))
-        out.append(AkSection(name, chars, start, end,
-                             any(k in heads[-1].group(0) for k in _AK_RERUN_HEAD), note))
+        if (name, start) not in seen and chars:
+            seen.add((name, start))
+            out.append(AkSection(name, chars, start, end, any(k in heads[-1].group(0) for k in _AK_RERUN_HEAD), note))
     return out
 
 
@@ -289,18 +246,16 @@ def arknights_banner_posts(now: datetime, get=None, limit: int = 3, max_pages: i
     banners are found.
     """
     get = get or (lambda u: hub._text(u, _UA_BROWSER))
-    out: list[tuple[datetime, str, datetime, datetime, str]] = []
-    seen, done = set(), set()
+    out, seen, done = [], set(), set()
     for items in ak_news_pages(get, "ACTIVITY", max_pages):
         for cid, title, posted in sorted(items, key=lambda it: it[2], reverse=True):
             if cid in done or "开启" not in title or ("复刻" in title and "寻访" in title):
                 continue
             done.add(cid)
             for sec in parse_ak_post(title, ak_post_text(get, cid), posted):
-                if sec.rerun or any(k in sec.name for k in _RERUN + _NOT_DEBUT) or (sec.name, sec.start) in seen:
-                    continue
-                seen.add((sec.name, sec.start))
-                out.append((sec.start, f"{'、'.join(sec.chars)}「{sec.name}」", posted, sec.end, cid))
+                if not sec.rerun and not any(k in sec.name for k in _RERUN + _NOT_DEBUT) and (sec.name, sec.start) not in seen:
+                    seen.add((sec.name, sec.start))
+                    out.append((sec.start, f"{'、'.join(sec.chars)}「{sec.name}」", posted, sec.end, cid))
             if len(out) >= limit:
                 return out[:limit]
     return out[:limit]
@@ -314,19 +269,17 @@ def arknights_game_bulletins(now: datetime, get=None, limit: int = 3
     返回格式与 `arknights_banner_posts` 对齐，即
     `[(开始时间, 干员「卡池名」, 公告日期, 结束时间, cid)]`。
     """
-    _ = now
     get = get or (lambda u: hub._text(u, _UA_BROWSER))
     raw = json.loads(get(_AK_GAME_LIST))
     if raw.get("code") != 0:
         raise ValueError(f"方舟游戏内公告列表返回 code={raw.get('code')!r}")
-    out: list[tuple[datetime, str, datetime, datetime, str]] = []
-    seen, done = set(), set()
-    for it in (raw.get("data") or {}).get("list") or []:
+    out, seen, done = [], set(), set()
+    for it in (raw.get("data") or {}).get("list") or ():
         cid = str(it.get("cid") or "").strip()
         title = str(it.get("title") or "").replace("\\n", " ").replace("\n", " ").strip()
-        if not cid or cid in done or "开启" not in title:
-            continue
-        if ("复刻" in title and ("寻访" in title or "即将开启" in title)) or "常驻标准寻访" in title or "中坚寻访" in title:
+        if (not cid or cid in done or "开启" not in title
+                or ("复刻" in title and ("寻访" in title or "即将开启" in title))
+                or "常驻标准寻访" in title or "中坚寻访" in title):
             continue
         done.add(cid)
         detail = json.loads(get(_AK_GAME_POST.format(cid=cid)))
@@ -349,10 +302,9 @@ def arknights_game_bulletins(now: datetime, get=None, limit: int = 3
                 log.info("明日方舟游戏内公告「%s」缺少有效时间，已跳过", header, exc_info=True)
                 continue
         for sec in parse_ak_post(header, _ef_cms_text(body_html), posted):
-            if sec.rerun or any(k in sec.name for k in _RERUN + _NOT_DEBUT) or (sec.name, sec.start) in seen:
-                continue
-            seen.add((sec.name, sec.start))
-            out.append((sec.start, f"{'、'.join(sec.chars)}「{sec.name}」", posted, sec.end, cid))
+            if not sec.rerun and not any(k in sec.name for k in _RERUN + _NOT_DEBUT) and (sec.name, sec.start) not in seen:
+                seen.add((sec.name, sec.start))
+                out.append((sec.start, f"{'、'.join(sec.chars)}「{sec.name}」", posted, sec.end, cid))
         if len(out) >= limit:
             return out[:limit]
     return out[:limit]
@@ -368,22 +320,6 @@ class AkPast(NamedTuple):
     source: str                 # the post URLs, 「+ PRTS」 when PRTS has it too
     rerun: bool
     check: str                  # where the post and PRTS differ; empty when they agree
-
-
-def _ak_key(name: str) -> str:
-    return re.sub(r"[\W_]", "", name)
-
-
-def _ak_same_banner(sec: AkSection, row: Banner) -> bool:
-    """The same banner on a post and in PRTS: the same opening day, and one name
-    within the other once punctuation is gone (PRTS adds a 【限定寻访·夏季】 prefix
-    or a 复刻 suffix, writes a space or a full-width 「！」 where a post has a colon
-    or 「 !」). The clock is compared afterwards, not here: since 2025-12 PRTS
-    writes 07:00 for banners the posts open at 12:00 (cid 9605), and that is a
-    difference between the two sources, not two banners.
-    """
-    a, b = _ak_key(sec.name), _ak_key(row.name)
-    return row.start.date() == sec.start.date() and bool(a) and (a in b or b in a)
 
 
 def arknights_history(get=None, prts_rows: "list[Banner] | None" = None,
@@ -403,10 +339,9 @@ The same sources and the same readers as the next-banner line
     found: dict = {}
     for items in ak_news_pages(get, "ACTIVITY", max_pages):
         for cid, title, posted in items:
-            if "开启" not in title and "寻访" not in title:
-                continue
-            for sec in parse_ak_post(title, post_text(cid), posted):
-                found.setdefault((sec.name, sec.start), [sec, []])[1].append(cid)
+            if "开启" in title or "寻访" in title:
+                for sec in parse_ak_post(title, post_text(cid), posted):
+                    found.setdefault((sec.name, sec.start), [sec, []])[1].append(cid)
     if prts_rows is None:
         try:
             prts_rows = hub._ak_prts_rows(tr)
@@ -414,12 +349,13 @@ The same sources and the same readers as the next-banner line
             log.warning("方舟往期卡池：PRTS 取不到，只有官网一个来源", exc_info=True)
             tr.src("明日方舟", "往期卡池", _PRTS_PAGE + _AK_PAGES[0], f"取不到：{type(e).__name__}: {e}"[:300])
             prts_rows = []
-    used: set[int] = set()
-    out: list[AkPast] = []
+    used, out = set(), []
+    prts_keys = [re.sub(r"[\W_]", "", r.name) for r in prts_rows]
     for sec, cids in found.values():
-        hit = next((i for i, r in enumerate(prts_rows) if i not in used and _ak_same_banner(sec, r)), None)
-        src = "官网 " + "、".join(f"{_AK_NEWS}/{c}" for c in dict.fromkeys(cids))
-        diffs = []
+        sk = re.sub(r"[\W_]", "", sec.name)
+        hit = next((i for i, r in enumerate(prts_rows)
+                    if i not in used and r.start.date() == sec.start.date() and sk and (sk in prts_keys[i] or prts_keys[i] in sk)), None)
+        src, diffs = "官网 " + "、".join(f"{_AK_NEWS}/{c}" for c in dict.fromkeys(cids)), []
         if hit is not None:
             used.add(hit)
             row = prts_rows[hit]
@@ -431,16 +367,12 @@ The same sources and the same readers as the next-banner line
             if miss := [c for c in sec.chars if c not in row.chars]:
                 diffs.append("PRTS 没有六星 " + "、".join(miss))
         out.append(AkPast(sec.name, sec.chars, sec.start, sec.end, src, sec.rerun, "；".join(diffs)))
-    for i, r in enumerate(prts_rows):
-        if i not in used:
-            out.append(AkPast(r.name, r.chars, r.start, r.end, "PRTS",
-                              any(k in r.name for k in _RERUN), ""))
-    out.sort(key=lambda x: (x.start, x.name))
-    return out
+    out.extend(AkPast(r.name, r.chars, r.start, r.end, "PRTS", any(k in r.name for k in _RERUN), "")
+               for i, r in enumerate(prts_rows) if i not in used)
+    return sorted(out, key=lambda x: (x.start, x.name))
 
 
-_AK_COMM_EVENT = re.compile(
-    r"「([^」]+)」限时活动将于(\d{1,2})月(上|中|下)旬开启[^。●]*新干员")
+_AK_COMM_EVENT = re.compile(r"「([^」]+)」限时活动将于(\d{1,2})月(上|中|下)旬开启[^。●]*新干员")
 _XUN_END = {"上": 11, "中": 21}
 
 
@@ -469,34 +401,26 @@ def arknights_comm_lead(now: datetime, posts: "list | None" = None,
     why = why if why is not None else []
     get = get or (lambda u: hub._text(u, _UA_BROWSER))
     # The NEWS tab, newest first; two pages are the dozen the /news page showed.
-    comm = next((it for items in ak_news_pages(get, "NEWS", 2) for it in items
-                 if "制作组通讯" in it[1]), None)
-    if comm is None:
+    if (comm := next((it for items in ak_news_pages(get, "NEWS", 2) for it in items if "制作组通讯" in it[1]), None)) is None:
         why.append("无：官网新闻里没有制作组通讯")
         return None
     cid, title, posted = comm
-    later = [p for p in posts or () if p[2] > posted]
-    if later:
+    if later := [p for p in posts or () if p[2] > posted]:
         why.append(f"过期：通讯（{posted:%m-%d} 发）之后官网出了寻访公告「{later[0][1]}」（{later[0][2]:%m-%d} 发）")
         return None
     if ran := [t for t in opened or () if t > posted]:
         why.append(f"过期：通讯（{posted:%m-%d} 发）之后开的首发卡池在跑（{min(ran):%m-%d %H:%M} 开）")
         return None
-    body = ak_post_text(get, cid)
-    over_said = ""
+    body, over_said = ak_post_text(get, cid), ""
     for m in _AK_COMM_EVENT.finditer(body):
         name, mo, part = m.group(1), int(m.group(2)), m.group(3)
         year = _ak_year(mo, posted)
-        if part in _XUN_END:
-            over = datetime(year, mo, _XUN_END[part])
-        else:
-            over = datetime(year + mo // 12, mo % 12 + 1, 1)
+        over = datetime(year, mo, _XUN_END[part]) if part in _XUN_END else datetime(year + mo // 12, mo % 12 + 1, 1)
         if now >= over:
             over_said = over_said or f"过期：通讯里的「{name}」{mo} 月{part}旬已过"
             continue
-        start = body.rfind("●", 0, m.start()) + 1
         stop = body.find("。", m.end())
-        said = body[start:stop + 1 if stop >= 0 else None].strip()
+        said = body[body.rfind("●", 0, m.start()) + 1:stop + 1 if stop >= 0 else None].strip()
         return name, f"{mo} 月{part}旬", cid, f"{title}（{posted:%m-%d} 发）：{said}"
     why.append(over_said or f"无：通讯（{title}，{posted:%m-%d} 发）里没有带新干员的限时活动")
     return None
@@ -507,16 +431,15 @@ def _ak_prts_rows(tr: "Trace") -> "list[Banner]":
     fails. Raises when neither gives a row."""
     rows: list[Banner] = []
     for page in _AK_PAGES:
-        url = _PRTS + urllib.parse.quote(page)
+        qp = urllib.parse.quote(page)
         try:
-            rows += parse_arknights(
-                hub._json(url, _UA_PLAIN)["parse"]["wikitext"]["*"])
+            rows += parse_arknights(hub._json(_PRTS + qp, _UA_PLAIN)["parse"]["wikitext"]["*"])
             continue
         except Exception as e:  # the page is the second source
             api_why = f"{type(e).__name__}: {e}"
             log.info("PRTS 接口取不到 %s，改读页面", page, exc_info=True)
         try:
-            got, rarity = parse_arknights_html(hub._text(_PRTS_PAGE + urllib.parse.quote(page), _UA_PLAIN, timeout=40))
+            got, rarity = parse_arknights_html(hub._text(_PRTS_PAGE + qp, _UA_PLAIN, timeout=40))
         except Exception:
             log.warning("PRTS 接口和页面都取不到 %s（接口：%s）", page, api_why, exc_info=True)
             continue
@@ -525,103 +448,14 @@ def _ak_prts_rows(tr: "Trace") -> "list[Banner]":
             continue
         rows += got
         # PRTS 数据入口失败改读网页：属于真实接口异常，保持 warning 直推企微群，绝不压出群或塞进日报。
-        log.warning("方舟卡池表：资料站的数据入口没取到「%s」，改读它的页面读到了 %d 行\n数据入口：%s",
-                    page, len(got), api_why)
+        log.warning("方舟卡池表：资料站的数据入口没取到「%s」，改读它的页面读到了 %d 行\n数据入口：%s", page, len(got), api_why)
         for who, r in rarity.items():
             if _rarity_cache.get(who, -1) < 0:   # the API is down, so ak_rarity would drop them all
                 _rarity_cache[who] = r
         tr.src("明日方舟", "卡池表", _PRTS_PAGE + page, f"资料站数据入口出错，改读页面：{len(got)} 行")
     if not rows:
         raise RuntimeError("PRTS 两条路都没读到卡池表")
-    rows.sort(key=lambda b: b.start)
-    return rows
-
-
-def _ak_post_matches(st: datetime, pool: str, names: "tuple[str, ...]",
-                     running_rows: "list[Banner]") -> bool:
-    """Whether `running_rows` already has the banner announced as `(st, pool, names)`."""
-    name_set = set(names)
-    return any(re.sub(r"^【[^】]*】", "", r.name) == pool
-               or (r.start is not None and r.start.date() == st.date() and name_set & set(r.chars))
-               for r in running_rows)
-
-
-def _ak_post_upcoming(st: datetime, who: str, en: datetime, now: datetime,
-                      prts_running: "list[Banner]") -> bool:
-    """Whether an official post is still upcoming at `now`: strictly in the future,
-    or a date-only (「版本更新后」, 00:00) post on its opening day while PRTS has not
-    listed it as running yet (matching `banners.render`, which keeps a 00:00 start
-    through its day while `_arknights` only fills it into 当期 from the next day)."""
-    if st > now:
-        return True
-    if (st.hour, st.minute) != (0, 0) or st.date() != now.date() or now > en:
-        return False
-    chars, pool = hub.split_who(who)
-    names = tuple(x for x in chars.split("、") if x)
-    return not _ak_post_matches(st, pool, names, prts_running)
-
-
-def _ak_load_game_posts(now: datetime, seen_before, tr: "Trace") -> list:
-    """按需拉取并过滤鹰角游戏内公告；失败只记 INFO 并退回单源报群。"""
-    try:
-        got_gp = hub.arknights_game_bulletins(now)
-    except Exception:  # 游戏内公告仅作第二官方源，不可达时退回单官方源报群
-        log.info("方舟游戏内公告取不到，退回单官方源补全", exc_info=True)
-        return []
-    kept_gp = [p for p in got_gp if not seen_before(p[0], p[1])]
-    for gst, gwho, gposted, gen, gcid in kept_gp:
-        tr.src("明日方舟", "游戏公告", _AK_GAME_POST.format(cid=gcid),
-               f"{gwho} {gst:%Y-%m-%d %H:%M}~{gen:%Y-%m-%d %H:%M}（{gposted:%m-%d} 发）")
-    return kept_gp
-
-
-def _ak_match_game_banner(game_posts: list, pool: str, st: datetime, names: "tuple[str, ...]") -> "Banner | None":
-    """在游戏内公告列表里匹配与官网公告对应的在开卡池。"""
-    name_set = set(names)
-    for gst, gwho, _gp, gen, _gcid in game_posts:
-        gchars, gpool = hub.split_who(gwho)
-        gnames = tuple(x for x in gchars.split("、") if x)
-        if gpool == pool or (gst.date() == st.date() and bool(set(gnames) & name_set)):
-            return Banner("明日方舟", gpool, gnames, gst, gen)
-    return None
-
-
-def _ak_fill_from_official(b: Banner, cid: str, now: datetime, g_other: "Banner | None",
-                           tr: "Trace", debut: list, live: list) -> None:
-    """PRTS 缺失在开卡池时，有游戏内公告则双官方源交叉核对，否则按单官方源告警补全。"""
-    if g_other is not None:
-        b, line = crosscheck_fix("明日方舟", "官网公告", b, "游戏公告", g_other, now, tr)
-        tr.checks.append(line)
-    debut.append(b)
-    live.append(b)
-    if g_other is not None and b.end is not None:
-        tr.ends |= _stamps(b.end)
-    end_s = f"{b.end:%Y-%m-%d %H:%M}" if b.end else "未知"
-    st_s = f"{b.start:%Y-%m-%d %H:%M}" if b.start else (b.start_note or "未知")
-    tr.src("明日方舟", "当期", f"{_AK_NEWS}/{cid}", f"{b.name} {'、'.join(b.chars)} {st_s}~{end_s}")
-    if g_other is None:
-        hub.official_fill("明日方舟", "资料站", b, "官网寻访公告", tr)
-    elif "✗" not in line:
-        log.info("明日方舟：资料站尚未收录「%s」，官网公告与游戏公告核对一致，按双官方源入当期", b.name)
-
-
-def _ak_fill_missing_open_banners(posts: list, prts_running: list, seen_before,
-                                  now: datetime, tr: "Trace", debut: list, live: list) -> None:
-    """补全已开启但 PRTS 尚未收录的官方卡池，优先与游戏内公告双源核对。"""
-    game_posts: list | None = None
-    for st, who, _p, en, cid in posts:
-        # 仅写「版本更新后」未写具体时刻的公告从次日起计入在开
-        if not (now.date() > st.date() if (st.hour, st.minute) == (0, 0) else st <= now) or now > en:
-            continue
-        chars, pool = hub.split_who(who)
-        names = tuple(x for x in chars.split("、") if x)
-        tr.opened("明日方舟", pool, chars, st, en, f"{_AK_NEWS}/{cid}")
-        if _ak_post_matches(st, pool, names, prts_running):
-            continue
-        if game_posts is None:
-            game_posts = _ak_load_game_posts(now, seen_before, tr)
-        b = Banner("明日方舟", pool, names, st, en)
-        _ak_fill_from_official(b, cid, now, _ak_match_game_banner(game_posts, pool, st, names), tr, debut, live)
+    return sorted(rows, key=lambda b: b.start)
 
 
 def _arknights(now: datetime, trace: "Trace | None" = None,
@@ -634,11 +468,10 @@ def _arknights(now: datetime, trace: "Trace | None" = None,
     """
     tr = trace if trace is not None else Trace.new()
     rows = hub._ak_prts_rows(tr)
-    debut = debut_only(rows)
     # Look up rarity only for the ones currently running (not the dozens of historical
     # entries); report six-stars only
     lost: list[str] = []
-    debut = [six_star_only(b, failed=lost) if b.start <= now <= b.end else b for b in debut]
+    debut = [six_star_only(b, failed=lost) if b.start <= now <= b.end else b for b in debut_only(rows)]
     if lost:
         # Never dropped in silence: a running banner left out reads as
         # 「当期无新角色卡池」, which is false. With `failed` (collect) the game is
@@ -650,10 +483,10 @@ def _arknights(now: datetime, trace: "Trace | None" = None,
         log.warning("方舟：%s，当期这次按没读到报", why)
         failed.append("明日方舟")
     debut = [b for b in debut if b.chars]
-    for b in debut:
-        if b.start <= now <= b.end:
-            tr.ends |= _stamps(b.end)
-            tr.src("明日方舟", "当期", f"PRTS {_AK_PAGES[0]}", f"{b.name} {'、'.join(b.chars)} {b.start:%Y-%m-%d %H:%M}~{b.end:%Y-%m-%d %H:%M}")
+    live = [b for b in debut if b.start <= now <= b.end]
+    for b in live:
+        tr.ends |= _stamps(b.end)
+        tr.src("明日方舟", "当期", f"PRTS {_AK_PAGES[0]}", f"{b.name} {'、'.join(b.chars)} {b.start:%Y-%m-%d %H:%M}~{b.end:%Y-%m-%d %H:%M}")
     # The official site's 「寻访即将开启」 posts: the next banner when one is announced,
     # and the second source for the running one.
     posts: list = []
@@ -665,24 +498,19 @@ def _arknights(now: datetime, trace: "Trace | None" = None,
     # six-stars all ran on an earlier PRTS row is a rerun. Only a row that had
     # ended by the post's opening counts: PRTS lists the same banner from 07:00
     # where the post says 12:00 (cid 9605), and that row is not an earlier run.
-    def _seen_before(st: datetime, who: str) -> bool:
-        names = [x for x in who.split("「", 1)[0].split("、") if x]
-        old = {c for r in rows if r.end <= st for c in r.chars}
-        return bool(names) and all(n in old for n in names)
-    posts = [p for p in posts if not _seen_before(p[0], p[1])]
+    posts = [p for p in posts if not ((ns := [x for x in p[1].split("「", 1)[0].split("、") if x])
+                                      and all(any(r.end <= p[0] and n in r.chars for r in rows) for n in ns))]
     for st, who, posted, en, cid in posts:
         tr.src("明日方舟", "官网寻访公告", f"{_AK_NEWS}/{cid}", f"{who} {st:%Y-%m-%d %H:%M}~{en:%Y-%m-%d %H:%M}（{posted:%m-%d} 发）")
-    live = [b for b in debut if b.start <= now <= b.end]
     for i, b in enumerate(live):
         other = None
+        # PRTS may prefix the name (【限定寻访·夏季】海渊巡游) and open at 07:00
+        # where the post says 12:00 the same day (cid 9605)
+        bare = re.sub(r"^【[^】]*】", "", b.name)
         for st, who, _p, en, _c in posts:
-            m = re.match(r"(.*)「([^」]+)」$", who)
-            # PRTS may prefix the name (【限定寻访·夏季】海渊巡游) and open at 07:00
-            # where the post says 12:00 the same day (cid 9605)
-            bare = re.sub(r"^【[^】]*】", "", b.name)
-            if m and (m.group(2) == bare or st == b.start
-                      or (b.start and st.date() == b.start.date()
-                          and set(x for x in m.group(1).split("、") if x) & set(b.chars))):
+            if (m := re.match(r"(.*)「([^」]+)」$", who)) and (
+                    m.group(2) == bare or st == b.start
+                    or (b.start and st.date() == b.start.date() and set(x for x in m.group(1).split("、") if x) & set(b.chars))):
                 other = Banner("明日方舟", m.group(2), tuple(x for x in m.group(1).split("、") if x), st, en)
                 break
         # PRTS listing a banner from 07:00 where the post opens it 12:00 (or closing it
@@ -693,9 +521,54 @@ def _arknights(now: datetime, trace: "Trace | None" = None,
         if fixed is not b:
             live[i] = debut[debut.index(b)] = fixed
     prts_running = [r for r in rows if r.start <= now <= r.end]
-    _ak_fill_missing_open_banners(posts, prts_running, _seen_before, now, tr, debut, live)
-    if fut := [(st, who, en) for st, who, _p, en, _c in posts
-               if _ak_post_upcoming(st, who, en, now, prts_running)]:
+    game_posts: list | None = None
+    fut: list[tuple[datetime, str, datetime]] = []
+    for st, who, _p, en, cid in posts:
+        chars, pool = hub.split_who(who)
+        names = tuple(x for x in chars.split("、") if x)
+        date_only = (st.hour, st.minute) == (0, 0)
+        # 仅写「版本更新后」未写具体时刻的公告从次日起计入在开
+        is_open = (now.date() > st.date() if date_only else st <= now) and now <= en
+        in_prts = any(re.sub(r"^【[^】]*】", "", r.name) == pool
+                      or (r.start is not None and r.start.date() == st.date() and set(names) & set(r.chars))
+                      for r in prts_running) if (is_open or (date_only and st.date() == now.date() and now <= en)) else False
+        if is_open:
+            tr.opened("明日方舟", pool, chars, st, en, f"{_AK_NEWS}/{cid}")
+            if not in_prts:
+                if game_posts is None:
+                    try:
+                        got_gp = hub.arknights_game_bulletins(now)
+                    except Exception:  # 游戏内公告仅作第二官方源，不可达时退回单官方源报群
+                        log.info("方舟游戏内公告取不到，退回单官方源补全", exc_info=True)
+                        got_gp = []
+                    game_posts = [p for p in got_gp if not ((ns := [x for x in p[1].split("「", 1)[0].split("、") if x])
+                                                            and all(any(r.end <= p[0] and n in r.chars for r in rows) for n in ns))]
+                    for gst, gwho, gposted, gen, gcid in game_posts:
+                        tr.src("明日方舟", "游戏公告", _AK_GAME_POST.format(cid=gcid), f"{gwho} {gst:%Y-%m-%d %H:%M}~{gen:%Y-%m-%d %H:%M}（{gposted:%m-%d} 发）")
+                g_other = None
+                for gst, gwho, _gp, gen, _gcid in game_posts:
+                    gchars, gpool = hub.split_who(gwho)
+                    gnames = tuple(x for x in gchars.split("、") if x)
+                    if gpool == pool or (gst.date() == st.date() and bool(set(gnames) & set(names))):
+                        g_other = Banner("明日方舟", gpool, gnames, gst, gen)
+                        break
+                b = Banner("明日方舟", pool, names, st, en)
+                if g_other is not None:
+                    b, line = crosscheck_fix("明日方舟", "官网公告", b, "游戏公告", g_other, now, tr)
+                    tr.checks.append(line)
+                    if b.end is not None:
+                        tr.ends |= _stamps(b.end)
+                debut.append(b)
+                live.append(b)
+                st_s = f"{b.start:%Y-%m-%d %H:%M}" if b.start else (b.start_note or "未知")
+                tr.src("明日方舟", "当期", f"{_AK_NEWS}/{cid}", f"{b.name} {'、'.join(b.chars)} {st_s}~{f'{b.end:%Y-%m-%d %H:%M}' if b.end else '未知'}")
+                if g_other is None:
+                    hub.official_fill("明日方舟", "资料站", b, "官网寻访公告", tr)
+                elif "✗" not in line:
+                    log.info("明日方舟：资料站尚未收录「%s」，官网公告与游戏公告核对一致，按双官方源入当期", b.name)
+        elif st > now or (date_only and st.date() == now.date() and now <= en and not in_prts):
+            fut.append((st, who, en))
+    if fut:
         st, who, en = min(fut)
         tr.starts |= _stamps(st)
         tr.ends |= _stamps(en)
@@ -713,18 +586,15 @@ def _arknights(now: datetime, trace: "Trace | None" = None,
     # A name whose rarity could not be looked up drops that banner: said once, or
     # the line falls to 「官方未公告」 for an announced banner in silence.
     unknown: list[str] = []
-    nxt = next((b for b in (six_star_only(x, failed=unknown) for x in debut if x.start > now)
-                if b.chars), None)
+    nxt = next((b for b in (six_star_only(x, failed=unknown) for x in debut if x.start > now) if b.chars), None)
     if unknown:
-        log.warning("方舟：已公布的下一期卡池里 %s 在 PRTS 查不到稀有度，分不出是不是六星，这次没当下一期报",
-                    "、".join(unknown))
+        log.warning("方舟：已公布的下一期卡池里 %s 在 PRTS 查不到稀有度，分不出是不是六星，这次没当下一期报", "、".join(unknown))
     if nxt:
         tr.starts |= _stamps(nxt.start)
         tr.ends |= _stamps(nxt.end)
         tr.until["明日方舟"] = nxt.end
         return debut, (nxt.start, f"{'、'.join(nxt.chars)}「{nxt.name}」")
-    fut = _yituliu_future("明日方舟", now, tr)
-    if ok := next(((n, st) for n, st, flag in fut if flag), None):
+    if ok := next(((n, st) for n, st, flag in _yituliu_future("明日方舟", now, tr) if flag), None):
         tr.starts |= _stamps(ok[1])
         return debut, (ok[1], f"「{ok[0]}」")
     # No banner yet, but the newsletter may say an event with new operators is
@@ -754,18 +624,16 @@ def update_arknights_history(state_dir, get=None, prts_rows=None, budget: int = 
     from ark_relay.core.config import atomic_write_text  # noqa: PLC0415
     import time  # noqa: PLC0415
     raw = get or (lambda u: hub._text(u, _UA_BROWSER))
-    cache_f = Path(state_dir) / "banners" / "ak-posts.json"
-    can_write_cache = True
+    cache_f, cache, can_write_cache = Path(state_dir) / "banners" / "ak-posts.json", {}, True
     try:
         raw_cache = cache_f.read_text(encoding="utf-8")
     except FileNotFoundError:
-        cache = {}
+        raw_cache = None
     except OSError:
         log.debug("方舟往期公告本地备份 %s 读不出来，本次不覆写", cache_f, exc_info=True)
         log.warning("方舟往期公告本地备份读不出来，本次不覆写", exc_info=True)
-        cache = {}
-        can_write_cache = False
-    else:
+        raw_cache, can_write_cache = None, False
+    if raw_cache is not None:
         try:
             loaded = json.loads(raw_cache)
         except ValueError:
@@ -780,7 +648,6 @@ def update_arknights_history(state_dir, get=None, prts_rows=None, budget: int = 
                 aside = cache_f
             log.debug("方舟往期公告本地备份 %s 已损坏，已挪到 %s 并重建", cache_f, aside.name)
             log.warning("方舟往期公告本地备份已损坏，已移走原文件并重建")
-            cache = {}
     left = [budget]
 
     def post_text(cid: str) -> str:
@@ -797,5 +664,4 @@ def update_arknights_history(state_dir, get=None, prts_rows=None, budget: int = 
         if can_write_cache:
             cache_f.parent.mkdir(parents=True, exist_ok=True)
             atomic_write_text(cache_f, json.dumps(cache, ensure_ascii=False))
-    periods = [{"ver": r.name, "part": "复刻" if r.rerun else "首发", "start": r.start, "end": r.end} for r in rows]
-    return rows, record_history(state_dir, "明日方舟", periods)
+    return rows, record_history(state_dir, "明日方舟", [{"ver": r.name, "part": "复刻" if r.rerun else "首发", "start": r.start, "end": r.end} for r in rows])

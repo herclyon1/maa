@@ -149,17 +149,14 @@ def _read_tail(path: Path, limit: int) -> str | None:
         with path.open("rb") as fh:
             size = fh.seek(0, 2)
             fh.seek(max(0, size - limit))
-            raw = fh.read()
+            text = fh.read().decode("utf-8", errors="replace")
     except FileNotFoundError:
         return None
     except OSError as exc:
         log.debug("读取轮转调度日志 %s 失败：%s", path.name, exc)
         log.info("读取历史调度日志失败，已跳过该文件", exc_info=True)
         return None
-    text = raw.decode("utf-8", errors="replace")
-    if size > limit:
-        text = text.split("\n", 1)[-1]
-    return text
+    return text.split("\n", 1)[-1] if size > limit else text
 
 
 def read(automas_dir) -> list[Task]:
@@ -184,8 +181,7 @@ def read(automas_dir) -> list[Task]:
     _APP_LOG_ERR_SAID.clear()
     lines: list[str] = []
     for old in files[:-1]:
-        got = _read_tail(old, ROTATED_MAX_BYTES)
-        if got:          # 某个旧文件读不了就跳过它，不连累 app.log
+        if got := _read_tail(old, ROTATED_MAX_BYTES):          # 某个旧文件读不了就跳过它，不连累 app.log
             lines.extend(got.splitlines())
     lines.extend(text.splitlines())
     return parse(lines)
@@ -219,10 +215,6 @@ def tasks_at(tasks: list[Task], when: datetime) -> list[Task]:
 
 # ── the relay's own starts ─────────────────────────────────────────
 
-def _dispatch_path(state_dir) -> Path | None:
-    return Path(state_dir) / DISPATCH_FILE if state_dir else None
-
-
 # The unreadable-file condition last logged. The file is read every tick (shutdown
 # decision, runwatch), so each condition is logged once and forgotten once the file
 # reads again. Holds at most one key; mutated in place.
@@ -230,7 +222,7 @@ _DISPATCH_SAID: set[str] = set()
 
 
 def _read_dispatches(state_dir) -> list[dict]:
-    p = _dispatch_path(state_dir)
+    p = Path(state_dir) / DISPATCH_FILE if state_dir else None
     with _DISPATCH_LOCK:
         try:
             got = json.loads(p.read_text(encoding="utf-8")) if p else []
@@ -260,9 +252,9 @@ def note_dispatch(state_dir, what: str, now: datetime | None = None, task_id: st
     """Remember that the relay itself just asked AUTO-MAS to start `what`. Never raises.
 
     task_id：AUTO-MAS 给这次运行的 taskId（知道就带上）。带了它的记录只认这一个任务（D-50）。"""
-    p = _dispatch_path(state_dir)
-    if p is None:
+    if not state_dir:
         return
+    p = Path(state_dir) / DISPATCH_FILE
     now = now or datetime.now(tz=SERVER_TZ)
     if now.tzinfo is None:
         now = now.replace(tzinfo=SERVER_TZ)
