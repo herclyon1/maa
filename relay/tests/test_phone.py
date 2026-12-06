@@ -3185,7 +3185,7 @@ def _part_heartbeat_main():
     sent = []
     STATE = tmpdir()
     hb = phone.Heartbeat("t", STATE, post=lambda payload, title: sent.append(title))
-    hb._slice_s = 0.02
+    hb._slice_s = 0.005
     stop = {"v": False}
     th = threading.Thread(target=hb.loop, args=(lambda: stop["v"],), daemon=True)
     th.start()
@@ -3195,7 +3195,7 @@ def _part_heartbeat_main():
     sent.clear()
     check("之后没人看就不跳了", sent, [])
     hb.watch()
-    time.sleep(0.2)
+    time.sleep(0.06)
     check("刚跳过（不到 HB_KICK_GAP）：说「我在看」不再多跳", sent, [])
     hb._last = time.time() - phone.HB_KICK_GAP - 1
     hb.watch()
@@ -3331,26 +3331,30 @@ rest on the mailbox's heartbeat alone).
     net.sent.clear()
     posted.clear()
     lp = beater(posted)
-    lp._slice_s = 0.01
+    lp._slice_s = 0.005
     stop = {"v": False}
     th = threading.Thread(target=lp.loop, args=(lambda: stop["v"],), daemon=True)
     th.start()
-    time.sleep(0.15)
+
+    def _wait_until(pred, limit=5.0):
+        end = time.monotonic() + limit
+        while not pred() and time.monotonic() < end:
+            time.sleep(0.005)
+
+    _wait_until(lambda: posted and len(net.sent) >= 1)
     check("起来先跳一次：ntfy 一条、COS 一次", (posted, len(net.sent)), (["hb"], 1))
     lp.watch()
-    time.sleep(0.15)
+    _wait_until(lambda: len(net.sent) >= 2)
     check("刚跳过：ntfy 不重跳", posted, ["hb"])
     check("但 COS 立刻再写一次（App 几秒后来读）", len(net.sent), 2)
-    # The loop sleeps up to HB_COS_SEC slices (0.3 s here) before it looks again.
+    # The loop sleeps up to HB_COS_SEC slices (0.15 s here) before it looks again.
     lp._cos_last = time.time() - phone.HB_COS_SEC - 1
-    until = time.time() + 5
-    while len(net.sent) < 3 and time.time() < until:
-        time.sleep(0.05)
+    _wait_until(lambda: len(net.sent) >= 3)
     check("COS 到 30 秒就再写，ntfy 不到点不发", (posted, len(net.sent) >= 3), (["hb"], True))
     lp.quota.mark_full()
     n = len(net.sent)
     lp.watch()
-    time.sleep(0.15)
+    _wait_until(lambda: len(net.sent) > n)
     check("额度停了：说「我在看」COS 照写，ntfy 不发", (posted, len(net.sent) > n), (["hb"], True))
     stop["v"] = True
     th.join(5)
@@ -3507,27 +3511,31 @@ def _part_resources():
 
     def slow_card(cred, role, server):
         reads["n"] += 1
-        time.sleep(0.3)
+        time.sleep(0.08)
         return {"detail": {"dungeon": {"curStamina": 1, "maxStamina": 360, "maxTs": 2}}}
 
     skland.endfield_card = slow_card
     resources._session["sk"] = None
     seen = []
+    done = threading.Event()
 
     def watch():
-        t_end = time.monotonic() + 1.5
-        while time.monotonic() < t_end:
+        t_end = time.monotonic() + 2.0
+        while not done.is_set() and time.monotonic() < t_end:
             p = resources.probe()
             if p.get("at") and "dungeon" not in p and "错误" not in p:
                 seen.append(p)
-            time.sleep(0.005)
+            time.sleep(0.002)
 
-    threads = [threading.Thread(target=watch)] + [threading.Thread(target=resources.skland_session, args=(Tok,))
-                                                  for _ in range(2)]
-    for t in threads:
+    watcher = threading.Thread(target=watch)
+    workers = [threading.Thread(target=resources.skland_session, args=(Tok,)) for _ in range(2)]
+    watcher.start()
+    for t in workers:
         t.start()
-    for t in threads:
+    for t in workers:
         t.join()
+    done.set()
+    watcher.join()
     check("没有哪一刻是「有时间、没体力也没原因」", seen[:1], [])
     check("读完 probe 里有体力", "dungeon" in resources.probe(), True)
     if _REAL_CARD is not None:

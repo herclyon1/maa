@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from _parts import check, fx_dir, require, run_parts, stage_mac_script, tmpdir
+from _parts import check, fx_dir, require, run_parts, run_pooled, stage_mac_script, tmpdir
 
 
 def _part_techlog_tool():
@@ -1036,18 +1036,17 @@ case "$cmd" in
     rest="${{cmd#*-EncodedCommand }}"
     b64="${{rest%% *}}"
     ps=$(printf '%s' "$b64" | (base64 -d 2>/dev/null || base64 -D) | iconv -f UTF-16LE -t UTF-8)
-    printf '%s' "$ps" > "$here/sent.ps1"
-    busy=$(cat "$here/busy.txt")
-    if [ -n "$busy" ]; then
+    sent_file="${{FAKE_SENT:-$here/sent.ps1}}"
+    printf '%s' "$ps" > "$sent_file"
+    if [ -n "${{FAKE_BUSY:-}}" ]; then
       case "$ps" in
-        *WINPS_REFUSED*) out="WINPS_REFUSED: $busy" ;;
+        *WINPS_REFUSED*) out="WINPS_REFUSED: $FAKE_BUSY" ;;
         *) out="ran" ;;
       esac
     else
-      out="ran"
-      [ -f "$here/out.txt" ] && out=$(cat "$here/out.txt")
+      out="${{FAKE_OUT:-ran}}"
     fi
-    rc=$(cat "$here/rc.txt" 2>/dev/null || echo 0)
+    rc="${{FAKE_RC:-0}}"
     [ "$rc" = none ] || printf 'WINPS_RC=%s\\n' "$rc"
     printf 'WINPS_B64=%s\\n' "$(printf '%s' "$out" | base64 | tr -d '\\n')"
     ;;
@@ -1060,28 +1059,68 @@ esac
     base_env.update(ARK_HOST="127.0.0.1", ARK_ACTION_LOG="/dev/null")
     fake_path = f"{tmp}:{py_dir}:{os.environ['PATH']}"
 
-    def run(script, busy="", override="", ledger=None, pending=None, rc="0", out=None, full=False):
-        sent.unlink(missing_ok=True)
-        (tmp / "busy.txt").write_text(busy, encoding="utf-8")
-        (tmp / "rc.txt").write_text(rc, encoding="utf-8")
-        (tmp / "out.txt").unlink(missing_ok=True)
-        if out is not None:
-            (tmp / "out.txt").write_text(out, encoding="utf-8")
+    def run(script, busy="", override="", ledger=None, pending=None, rc="0", out=None, full=False, tag="s"):
+        sf = tmp / f"sent-{tag}.ps1"
+        sf.unlink(missing_ok=True)
         env = dict(base_env, PATH=fake_path, ARK_LEDGER=str(ledger or empty_ledger),
-                   ARK_PENDING_DEPLOY=str(pending or empty_pending), ARK_SHUTDOWN_GUARD_REPO=str(fake_repo))
+                   ARK_PENDING_DEPLOY=str(pending or empty_pending), ARK_SHUTDOWN_GUARD_REPO=str(fake_repo),
+                   FAKE_SENT=str(sf), FAKE_BUSY=busy, FAKE_RC=rc)
+        if out is not None:
+            env["FAKE_OUT"] = out
         if override:
             env["ARK_SHUTDOWN_OVERRIDE"] = override
         p = subprocess.run(["bash", str(winps), script], capture_output=True, text=True, env=env, timeout=30)
-        if full:
-            return p
-        return p.returncode, sent.read_text(encoding="utf-8") if sent.exists() else ""
+        ps_txt = sf.read_text(encoding="utf-8") if sf.exists() else ""
+        return (p, ps_txt) if full else (p.returncode, ps_txt)
+
+    blk_ledger = tmp / "blk.jsonl"
+    blk_ledger.write_text(_json.dumps({"id": 1, "status": "open", "kind": "pending_deploy", "what": "未上机"}) + "\n",
+                          encoding="utf-8")
+    pend_newer = tmp / "pend_newer.json"
+    pend_newer.write_text(_json.dumps([{"version": "20261124999999"}]) + "\n", encoding="utf-8")
+    py_bad = tmp / "bad_shut.py"
+    py_bad.write_text('import subprocess\ncmd = ["shut" + "down", "/s", "/t", "0"]\nsubprocess.run(cmd)\n',
+                      encoding="utf-8")
+    wr_env = dict(base_env, ARK_LEDGER=str(blk_ledger), ARK_PENDING_DEPLOY=str(empty_pending),
+                  ARK_SHUTDOWN_GUARD_REPO=str(fake_repo), WINRUN_DRY_RUN="1")
+    lone = tmpdir() / "mac"
+    (lone / "lib").mkdir(parents=True)
+    import shutil as _sh
+    _sh.copy2(winps, lone / "winps.sh")
+    for lib_name in ("host_env.sh", "host_env.py", "mac-action-log.sh", "powercut-guard.sh", "powercut_guard.py"):
+        if (root / "scripts" / "mac" / "lib" / lib_name).exists():
+            _sh.copy2(root / "scripts" / "mac" / "lib" / lib_name, lone / "lib" / lib_name)
+    lone_sent = tmp / "sent-lone.ps1"
+
+    jobs = [
+        lambda: run("shutdown /s /t 60", busy="Client-Win64-Shipping", tag="b1"),
+        lambda: run("Stop-Computer -Force", busy="MAA", tag="b2"),
+        lambda: run("shutdown /s /t 60", tag="go"),
+        lambda: run("shutdown /s /t 60", ledger=blk_ledger, tag="led"),
+        lambda: run("shutdown /s /t 60", pending=pend_newer, tag="pend"),
+        lambda: subprocess.run(["bash", str(wingui), "launch", r"C:\Windows\System32\shutdown.exe -- /s /t 0"],
+                               capture_output=True, text=True, env=base_env, timeout=20),
+        lambda: subprocess.run(["bash", str(winrun), "--py", str(py_bad)], capture_output=True, text=True,
+                               env=wr_env, timeout=20),
+        lambda: run("shutdown /a", tag="abort"),
+        lambda: run("Get-Date", tag="ord"),
+        lambda: run("shutdown /s /t 60", busy="MAA", override="他 11-16 说现在关", tag="ovr"),
+        lambda: run("Get-Item C:\\nope", rc="3", full=True, tag="rc3"),
+        lambda: run("x", rc="1116", tag="rc1116"),
+        lambda: run("x", rc="-1073741819", tag="rcneg"),
+        lambda: run("x", rc="none", tag="rcnone"),
+        lambda: run("Get-Content C:\\x.log", out="old line: WINPS_REFUSED: MAA", full=True, tag="log"),
+        lambda: subprocess.run(["bash", str(lone / "winps.sh"), "Get-Date"], capture_output=True, text=True,
+                               env=dict(base_env, PATH=fake_path, FAKE_SENT=str(lone_sent)), timeout=30),
+    ]
+    (res_b1, res_b2, res_go, res_led, res_pend, r_wg, r_wr, res_abort, res_ord, res_ovr,
+     (p_rc3, ps_rc3), res_1116, res_neg, res_none, (p_log, _), p_lone) = run_pooled(lambda fn: fn(), jobs, max_workers=6)
 
     print("[a shutdown while OK-WW runs: refused, exit 5]")
-    code, ps = run("shutdown /s /t 60", busy="Client-Win64-Shipping")
-    check("exit 5", code, 5)
-    check("the check went first", ps.index("WINPS_REFUSED") < ps.index("shutdown /s /t 60"), True)
-    check("PS7 layered DateTime check present", "$__u -is [DateTime]" in ps and "Test-Path -LiteralPath" in ps, True)
-    check("Stop-Computer -Force: checked end-to-end", "WINPS_REFUSED" in run("Stop-Computer -Force", busy="MAA")[1], True)
+    check("exit 5", res_b1[0], 5)
+    check("the check went first", res_b1[1].index("WINPS_REFUSED") < res_b1[1].index("shutdown /s /t 60"), True)
+    check("PS7 layered DateTime check present", "$__u -is [DateTime]" in res_b1[1] and "Test-Path -LiteralPath" in res_b1[1], True)
+    check("Stop-Computer -Force: checked end-to-end", "WINPS_REFUSED" in res_b2[1], True)
     # Cover additional bypass syntaxes in-process (same detector winps/winrun call) to stay fast.
     sys.path.insert(0, str(root / "scripts" / "mac" / "lib"))
     import shutdown_guard as _sg
@@ -1092,71 +1131,41 @@ esac
     # 12-01: the Money/tools pending-verification gate was retired; shutdown no longer depends on it.
     check("no pending-verification gate left in shutdown_guard", hasattr(_sg, "_check_pending_verifications"), False)
     print("\n[nothing running & clean repo: the shutdown goes through]")
-    check("exit 0", run("shutdown /s /t 60")[0], 0)
+    check("exit 0", res_go[0], 0)
     print("\n[local ledger blocker / pending_deploy / dirty runtime / ahead commit -> exit 5 before SSH #2]")
-    blk_ledger = tmp / "blk.jsonl"
-    blk_ledger.write_text(_json.dumps({"id": 1, "status": "open", "kind": "pending_deploy", "what": "未上机"}) + "\n",
-                          encoding="utf-8")
-    code, ps = run("shutdown /s /t 60", ledger=blk_ledger)
-    check("blocking ledger -> exit 5", (code, ps == ""), (5, True))
-    pend_newer = tmp / "pend_newer.json"
-    pend_newer.write_text(_json.dumps([{"version": "20261124999999"}]) + "\n", encoding="utf-8")
-    code, ps = run("shutdown /s /t 60", pending=pend_newer)
-    check("pending_deploy newer -> exit 5", (code, ps == ""), (5, True))
+    check("blocking ledger -> exit 5", (res_led[0], res_led[1] == ""), (5, True))
+    check("pending_deploy newer -> exit 5", (res_pend[0], res_pend[1] == ""), (5, True))
     (fake_repo / "relay" / "ark_relay" / "dummy.py").write_text("x = 2\n", encoding="utf-8")
-    code, ps = run("shutdown /s /t 60")
+    code, ps = run("shutdown /s /t 60", tag="dirty")
     check("dirty runtime file -> exit 5", (code, ps == ""), (5, True))
     git("add", ".")
     git("commit", "-q", "-m", "ahead")
-    code, ps = run("shutdown /s /t 60")
+    code, ps = run("shutdown /s /t 60", tag="ahead")
     check("ahead runtime commit -> exit 5", (code, ps == ""), (5, True))
     git("reset", "--hard", "-q", "relay-20261124000000")
     print("\n[wingui launch blocked executable & winrun --py AST detector]")
-    r_wg = subprocess.run(["bash", str(wingui), "launch", r"C:\Windows\System32\shutdown.exe -- /s /t 0"],
-                          capture_output=True, text=True, env=base_env, timeout=20)
     check("wingui launch shutdown.exe -> exit 5", r_wg.returncode, 5)
-    py_bad = tmp / "bad_shut.py"
-    py_bad.write_text('import subprocess\ncmd = ["shut" + "down", "/s", "/t", "0"]\nsubprocess.run(cmd)\n',
-                      encoding="utf-8")
-    wr_env = dict(base_env, ARK_LEDGER=str(blk_ledger), ARK_PENDING_DEPLOY=str(empty_pending),
-                  ARK_SHUTDOWN_GUARD_REPO=str(fake_repo), WINRUN_DRY_RUN="1")
-    r_wr = subprocess.run(["bash", str(winrun), "--py", str(py_bad)], capture_output=True, text=True,
-                          env=wr_env, timeout=20)
     check("winrun --py AST shutdown + blocker -> exit 5", r_wr.returncode, 5)
     print("\n[never in the way]")
-    code, ps = run("shutdown /a")
-    check("abort not checked", (code, "WINPS_REFUSED" in ps), (0, False))
-    check("an ordinary script not checked", "WINPS_REFUSED" in run("Get-Date")[1], False)
-    code, ps = run("shutdown /s /t 60", busy="MAA", override="他 11-16 说现在关")
-    check("his own words override", (code, "WINPS_REFUSED" in ps), (0, False))
+    check("abort not checked", (res_abort[0], "WINPS_REFUSED" in res_abort[1]), (0, False))
+    check("an ordinary script not checked", "WINPS_REFUSED" in res_ord[1], False)
+    check("his own words override", (res_ovr[0], "WINPS_REFUSED" in res_ovr[1]), (0, False))
     check("the names checked are the relay's game processes",
           sorted(re.search(r"BUSY_NAMES='([^']+)'", winps.read_text(encoding="utf-8")).group(1).split(",")),
           sorted(["MAA", "MaaEnd", "Endfield", "ok-ww", "Client-Win64-Shipping", "dnplayer"]))
     print("\n[the script's own exit code comes back: nonzero is no longer swallowed]")
-    p = run("Get-Item C:\\nope", rc="3", full=True)
     check("remote rc 3 -> winps exits 3, output still printed",
-          (p.returncode, "ran" in p.stdout, "以 3 结束" in p.stderr), (3, True, True))
+          (p_rc3.returncode, "ran" in p_rc3.stdout, "以 3 结束" in p_rc3.stderr), (3, True, True))
     check("the wrapper reads $? right after the script's last line, and a throw counts as 1",
-          ("Get-Item C:\\nope\n$global:__wok = $?" in sent.read_text(encoding="utf-8"),
-           "$__rc = if ($__wthrew) { 1 }" in sent.read_text(encoding="utf-8")), (True, True))
-    check("an exit code outside 1-255 (1116) still fails, as 1", run("x", rc="1116")[0], 1)
-    check("a negative exit code still fails, as 1", run("x", rc="-1073741819")[0], 1)
-    check("no WINPS_RC line (the wrapper never finished) -> 1", run("x", rc="none")[0], 1)
+          ("Get-Item C:\\nope\n$global:__wok = $?" in ps_rc3,
+           "$__rc = if ($__wthrew) { 1 }" in ps_rc3), (True, True))
+    check("an exit code outside 1-255 (1116) still fails, as 1", res_1116[0], 1)
+    check("a negative exit code still fails, as 1", res_neg[0], 1)
+    check("no WINPS_RC line (the wrapper never finished) -> 1", res_none[0], 1)
     print("\n[a script that merely prints WINPS_REFUSED (reading a log) is not a refusal]")
-    p = run("Get-Content C:\\x.log", out="old line: WINPS_REFUSED: MAA", full=True)
-    check("unguarded script: exit 0 and the line is printed", (p.returncode, "WINPS_REFUSED: MAA" in p.stdout), (0, True))
+    check("unguarded script: exit 0 and the line is printed", (p_log.returncode, "WINPS_REFUSED: MAA" in p_log.stdout), (0, True))
     print("\n[the shutdown guard is required: without lib/shutdown-guard.sh nothing runs]")
-    lone = tmpdir() / "mac"
-    (lone / "lib").mkdir(parents=True)
-    import shutil as _sh
-    _sh.copy2(winps, lone / "winps.sh")
-    for lib_name in ("host_env.sh", "host_env.py", "mac-action-log.sh", "powercut-guard.sh", "powercut_guard.py"):
-        if (root / "scripts" / "mac" / "lib" / lib_name).exists():
-            _sh.copy2(root / "scripts" / "mac" / "lib" / lib_name, lone / "lib" / lib_name)
-    sent.unlink(missing_ok=True)
-    p = subprocess.run(["bash", str(lone / "winps.sh"), "Get-Date"], capture_output=True, text=True,
-                       env=dict(base_env, PATH=fake_path), timeout=30)
-    check("no guard lib -> exit 5, nothing sent", (p.returncode, sent.exists(), "关机守卫" in p.stderr), (5, False, True))
+    check("no guard lib -> exit 5, nothing sent", (p_lone.returncode, lone_sent.exists(), "关机守卫" in p_lone.stderr), (5, False, True))
 
 
 def _part_mac_one_at_a_time_main():
@@ -1195,6 +1204,9 @@ def _part_mac_one_at_a_time_main():
     # 3. python: pools in files that start programs wait before each start
     POOL = re.compile(r"(ThreadPoolExecutor|ProcessPoolExecutor)\(")
     STARTS = re.compile(r"subprocess\.|os\.system\(|Popen\(")
+    parts_txt = (ROOT / "relay/tests/_parts.py").read_text(errors="replace")
+    check("_parts.run_pooled waits while at background priority",
+          "os.getpriority(PRIO_DARWIN_PROCESS, 0)" in parts_txt and "wait_not_background()" in parts_txt, True)
     bad_py = []
     files = [*sorted((ROOT / "scripts/mac").rglob("*.py")), *sorted((ROOT / "relay/tests").glob("test_*.py"))]
     files = [p for p in files if p.name != Path(__file__).name]
@@ -1448,7 +1460,7 @@ def _part_relay_python_lock():
     h = holder(tmp / "v2.flock")
     try:
         h.stdout.readline()
-        rc, _out, err, secs = run(tmp / "v2", wait_s="1")
+        rc, _out, err, secs = run(tmp / "v2", wait_s="0.2")
         check("exit 5 after about the cap", (rc, secs < 5), (5, True))
         check("says it gave up waiting", "不再等" in err, True)
         print("\n[the holder killed with -9: the lock goes with it, the next run goes straight through]")
@@ -1484,40 +1496,43 @@ def _part_winrun_remote_rc():
 here='{tmp}'
 src=""; dst=""; for a in "$@"; do src="$dst"; dst="$a"; done
 case "$dst" in
-  *:*) cp "$src" "$here/up.ps1" ;;
-  *) [ -f "$here/out.txt" ] || exit 1; cp "$here/out.txt" "$dst" ;;
+  *:*) cp "$src" "${{FAKE_UP:-$here/up.ps1}}" ;;
+  *) of="${{FAKE_OUT_FILE:-$here/out.txt}}"; [ -f "$of" ] || exit 1; cp "$of" "$dst" ;;
 esac
 """, encoding="utf-8")
     for f in (fake_ssh, fake_scp):
         f.chmod(f.stat().st_mode | stat.S_IEXEC)
     py_dir = str(Path(sys.executable).parent)
 
-    def run(mode_args, out):
-        (tmp / "out.txt").write_bytes(out.encode("utf-8"))
+    def run(spec):
+        mode_args, out, tag = spec
+        out_f, up_f = tmp / f"out-{tag}.txt", tmp / f"up-{tag}.ps1"
+        out_f.write_bytes(out.encode("utf-8"))
         env = dict(os.environ, PATH=f"{tmp}:{py_dir}:{os.environ['PATH']}", ARK_HOST="127.0.0.1",
-                   ARK_ACTION_LOG="/dev/null")
+                   ARK_ACTION_LOG="/dev/null", FAKE_OUT_FILE=str(out_f), FAKE_UP=str(up_f))
         env.pop("ARK_SHUTDOWN_OVERRIDE", None)
         p = subprocess.run(["bash", str(winrun), *mode_args], capture_output=True, text=True, env=env, timeout=30)
-        return p.returncode, p.stdout, p.stderr
+        return p.returncode, p.stdout, p.stderr, (up_f.read_text(encoding="utf-8-sig") if up_f.exists() else "")
 
-    rc, out, err = run(["--ps", "Get-Item C:\\nope"], "\ufeffGet-Item: not found\r\n[winrun-rc] 1\r\n")
+    r1, r2, r3, r4, r5, r6 = run_pooled(run, [
+        (["--ps", "Get-Item C:\\nope"], "\ufeffGet-Item: not found\r\n[winrun-rc] 1\r\n", "ps1"),
+        (["--ps", "Get-Date"], "Saturday\n[winrun-rc] 0\n", "ps0"),
+        (["echo $HOME `x & exit 3"], "x\n[winrun-rc] 3\n", "cmd3"),
+        (["dir"], "listing without an rc line\n", "norc"),
+        (["dir"], "x\n[winrun-rc] 1116\n", "rc1116"),
+        (["dir"], "x\n[winrun-rc] -1073741819\n", "rcneg"),
+    ], max_workers=6)
     check("--ps: remote rc 1 -> exit 1, output kept, rc line stripped",
-          (rc, "not found" in out, "[winrun-rc]" in out, "以 1 结束" in err), (1, True, False, True))
-    ps1 = (tmp / "up.ps1").read_text(encoding="utf-8-sig")
+          (r1[0], "not found" in r1[1], "[winrun-rc]" in r1[1], "以 1 结束" in r1[2]), (1, True, False, True))
     check("--ps: $? is read right after the command's last line, a throw counts as 1",
-          ("Get-Item C:\\nope\n$global:__wok = $? }" in ps1, "if ($__wthrew) { 1 }" in ps1), (True, True))
-    rc, out, _err = run(["--ps", "Get-Date"], "Saturday\n[winrun-rc] 0\n")
-    check("--ps: rc 0 -> exit 0, only the command's output", (rc, out), (0, "Saturday\n"))
-    rc, out, _err = run(["echo $HOME `x & exit 3"], "x\n[winrun-rc] 3\n")
-    ps1 = (tmp / "up.ps1").read_text(encoding="utf-8-sig")
-    check("cmd: remote rc 3 -> exit 3", rc, 3)
+          ("Get-Item C:\\nope\n$global:__wok = $? }" in r1[3], "if ($__wthrew) { 1 }" in r1[3]), (True, True))
+    check("--ps: rc 0 -> exit 0, only the command's output", (r2[0], r2[1]), (0, "Saturday\n"))
+    check("cmd: remote rc 3 -> exit 3", r3[0], 3)
     check("cmd: the command sits verbatim in a single-quoted here-string",
-          "$__cmd = @'\necho $HOME `x & exit 3\n'@\n" in ps1, True)
-    rc, _out, err = run(["dir"], "listing without an rc line\n")
-    check("no rc line (the wrapper never finished) -> 1", (rc, "按失败算" in err), (1, True))
-    for label, code in (("an rc outside 1-255 still fails, as 1", "1116"),
-                        ("a negative rc still fails, as 1", "-1073741819")):
-        check(label, run(["dir"], f"x\n[winrun-rc] {code}\n")[0], 1)
+          "$__cmd = @'\necho $HOME `x & exit 3\n'@\n" in r3[3], True)
+    check("no rc line (the wrapper never finished) -> 1", (r4[0], "按失败算" in r4[2]), (1, True))
+    check("an rc outside 1-255 still fails, as 1", r5[0], 1)
+    check("a negative rc still fails, as 1", r6[0], 1)
 
 
 if __name__ == "__main__":

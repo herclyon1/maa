@@ -531,3 +531,25 @@ def run_parts(parts) -> int:
     fails[:] = saved_outer
     print("\n" + (f"FAILED parts: {', '.join(failed)}" if failed else f"all {len(parts)} parts passed"))
     return 1 if failed else 0
+
+
+PRIO_DARWIN_PROCESS = getattr(os, "PRIO_DARWIN_PROCESS", 4)
+
+
+def wait_not_background() -> None:
+    """Hold each pooled start while macOS runs this process at background priority (Game Mode):
+    starting programs from there has frozen this Mac's kernel (disk-guard ProcessType=Standard rule)."""
+    while sys.platform == "darwin" and os.getpriority(PRIO_DARWIN_PROCESS, 0):
+        time.sleep(30)
+
+
+def run_pooled(fn, items, *, max_workers: int = 6) -> list:
+    """Run `fn(item)` across a thread pool, waiting out macOS background priority before every start."""
+    from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+
+    def _guarded(item):
+        wait_not_background()
+        return fn(item)
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        return list(pool.map(_guarded, items))

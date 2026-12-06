@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from _parts import check, run_parts, stage_mac_script, tmpdir
+from _parts import check, run_parts, run_pooled, stage_mac_script, tmpdir
 
 
 def _part_order_now_confirmed():
@@ -369,17 +369,17 @@ def _part_wingui_guards():
     # from gui.txt (none = not written yet), anything else is the scheduled task.
     (FAKE / "bin" / "ssh").write_text(
         "#!/bin/sh\n"
-        f"F='{FAKE}'\n"
+        f"F=\"${{FAKE_CASE_DIR:-{FAKE}}}\"\n"
         'case "$*" in\n'
         '  *"type C:"*ark-gui.txt*) [ -f "$F/gui.txt" ] && cat "$F/gui.txt"; exit 0 ;;\n'
         '  *python.exe*) printf "%s\\n" "ssh STATE-READ $*" >>"$F/calls"; '
-        f'FAKE_DIR="$F" "{sys.executable}" "$F/bin/remote_py.py" ;;\n'
+        f'FAKE_DIR="$F" "{sys.executable}" "{FAKE}/bin/remote_py.py" ;;\n'
         '  *) printf "%s\\n" "ssh $*" >>"$F/calls"; if [ -f "$F/start.txt" ]; then cat "$F/start.txt"; else echo STARTED; fi ;;\n'
         'esac\n', encoding="utf-8")
     # scp: an upload is kept as pushed-<name>, a download writes a stand-in picture.
     (FAKE / "bin" / "scp").write_text(
         "#!/bin/sh\n"
-        f"F='{FAKE}'\n"
+        f"F=\"${{FAKE_CASE_DIR:-{FAKE}}}\"\n"
         'printf "%s\\n" "scp $*" >>"$F/calls"\n'
         'src=""; dst=""; for a in "$@"; do src="$dst"; dst="$a"; done\n'
         'case "$dst" in *:*) cp "$src" "$F/pushed-${dst##*/}" ;; *) printf PNG >"$dst" ;; esac\n',
@@ -392,30 +392,44 @@ def _part_wingui_guards():
                                      "until": "2099-11-19 21:15", "started": "2099-11-19 16:13"}}}
     PY_DIR = str(Path(sys.executable).parent)
 
-    def seed_db(state: "dict | bytes | None") -> None:
-        """FAKE/state.db holding `state` ({section: {key: value}}); bytes: exactly those bytes;
+    def seed_db(state: "dict | bytes | None", target: Path = FAKE) -> None:
+        """target/state.db holding `state` ({section: {key: value}}); bytes: exactly those bytes;
         None: no state.db at all."""
         for name in ("state.db", "state.db-wal", "state.db-shm"):
-            (FAKE / name).unlink(missing_ok=True)
-        statestore._LAST_GOOD.pop(str(FAKE / "state.db"), None)
+            (target / name).unlink(missing_ok=True)
+        statestore._LAST_GOOD.pop(str(target / "state.db"), None)
         if isinstance(state, bytes):
-            (FAKE / "state.db").write_bytes(state)
+            (target / "state.db").write_bytes(state)
         if not isinstance(state, dict):
             return
-        statestore._open_conn(FAKE / "state.db", init=True).close()
-        store = statestore.StateStore(FAKE)
+        statestore._open_conn(target / "state.db", init=True).close()
+        store = statestore.StateStore(target)
         for sec, kv in state.items():
             for k, v in kv.items():
                 store.set(sec, k, v)
 
-    def env_for(log: str = os.devnull, **extra: str) -> dict:
+    def env_for(log: str = os.devnull, case_dir: Path = FAKE, **extra: str) -> dict:
         """The fake machine first on PATH; an ARK_GUI_* switch from outside never leaks into a case."""
         env = {**os.environ, "PATH": f"{FAKE / 'bin'}:{PY_DIR}:{os.environ['PATH']}", "ARK_HOST": "test-host",
-               "ARK_ACTION_LOG": log, "TMPDIR": str(FAKE / "tmp"), **extra}
+               "ARK_ACTION_LOG": log, "TMPDIR": str(case_dir / "tmp"), "FAKE_CASE_DIR": str(case_dir), **extra}
         for k in ("ARK_GUI_WAIT", "ARK_GUI_POLL", "ARK_GUI_DURING_FARM"):
             if k not in extra:
                 env.pop(k, None)
         return env
+
+    def run_iso(tag: str, *args: str, state: "dict | bytes | None", gui: "str | None",
+                start_txt: "str | None" = None, **extra: str):
+        cdir = FAKE / f"case-{tag}"
+        (cdir / "tmp").mkdir(parents=True, exist_ok=True)
+        seed_db(state, cdir)
+        if gui is not None:
+            (cdir / "gui.txt").write_text(gui, encoding="utf-8")
+        if start_txt is not None:
+            (cdir / "start.txt").write_text(start_txt, encoding="utf-8")
+        env = env_for(str(LOG) if extra.pop("log", None) else os.devnull, case_dir=cdir, **extra)
+        r = subprocess.run(["bash", str(WINGUI), *args], capture_output=True, env=env, timeout=60)
+        calls = (cdir / "calls").read_text(encoding="utf-8") if (cdir / "calls").exists() else ""
+        return r.returncode, (r.stderr + r.stdout).decode("utf-8", "replace"), calls, cdir
 
     def run(*args: str, state: "dict | bytes | None", gui: "str | None", **extra: str):
         for name in ("calls", "gui.txt"):
@@ -448,8 +462,11 @@ def _part_wingui_guards():
     check("the state is read by the relay's own Python, the command line holding exactly 2 double quotes",
           (read_line.endswith('"C:\\Program Files\\ArkRelay\\runtime\\python\\python.exe" -X utf8 -'),
            read_line.count('"')), (True, 2))
-    for action in (("click", "960", "540"), ("launch",), ("focus",), ("scroll", "-3"), ("seq", "focus; wait 100")):
-        check(f"{action[0]} refused too", run(*action, state=FARM, gui="x")[0], 7)
+    farm_actions = (("click", "960", "540"), ("launch",), ("focus",), ("scroll", "-3"), ("seq", "focus; wait 100"))
+    farm_res = run_pooled(lambda idx_a: run_iso(f"farm{idx_a[0]}", *idx_a[1], state=FARM, gui="x")[0],
+                          list(enumerate(farm_actions)), max_workers=5)
+    for action, rc in zip(farm_actions, farm_res, strict=True):
+        check(f"{action[0]} refused too", rc, 7)
 
     print("\n[shot is read-only: never stopped, never reads the state]")
     code, out, calls = run("shot", state=FARM, gui="cmd=shot\nshot 1920x1080 22:00:00")
@@ -514,12 +531,16 @@ def _part_wingui_guards():
     check("bare wingui.sh: no state read", "STATE-READ" in calls, False)
 
     print("\n[state shapes: no farm record, an empty one, no state.db, a broken state.db]")
-    for label, st in (("echo_farm null", {"queues": {"echo_farm": None}}), ("echo_farm {}", {"queues": {"echo_farm": {}}}),
-                      ("no queues", {})):
-        check(f"{label}: input goes through", run("key", "esc", state=st, gui="cmd=esc\nsent esc")[0], 0)
-    code, out, calls = run("key", "esc", state=None, gui="cmd=esc\nsent esc")
-    check("no state.db: refused", code, 7)
-    check("broken state.db: refused", run("key", "esc", state=b"{not a database", gui=None)[0], 7)
+    shape_specs = [
+        ("sh0", "echo_farm null", {"queues": {"echo_farm": None}}, "cmd=esc\nsent esc", 0),
+        ("sh1", "echo_farm {}", {"queues": {"echo_farm": {}}}, "cmd=esc\nsent esc", 0),
+        ("sh2", "no queues", {}, "cmd=esc\nsent esc", 0),
+        ("sh3", "no state.db", None, "cmd=esc\nsent esc", 7),
+        ("sh4", "broken state.db", b"{not a database", None, 7),
+    ]
+    shape_rcs = run_pooled(lambda s: run_iso(s[0], "key", "esc", state=s[2], gui=s[3])[0], shape_specs, max_workers=5)
+    for (_t, label, _st, _g, want), got_rc in zip(shape_specs, shape_rcs, strict=True):
+        check(f"{label}: {'input goes through' if want == 0 else 'refused'}", got_rc, want)
 
     print("\n[launch keeps every argument after the action, quoted or not]")
     run("launch", "wuwa", "--", "-krqlv=sd", state={"queues": {}}, gui="cmd=launch\nERR x")

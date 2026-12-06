@@ -64,19 +64,20 @@ if [ ! -x "$venv/bin/python" ] || [ "$(cat "$venv/.want" 2>/dev/null || true)" !
       printf "%s" "$want" > "$venv/.want"
     fi' _ "$venv" "$RELAY_BASE_PY" "$here" "$want" <<'PY'
 import fcntl, os, signal, subprocess, sys
-path, wait_s, cmd = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
+path, wait_raw, cmd = sys.argv[1], sys.argv[2], sys.argv[3:]
+wait_s = float(wait_raw)
 fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
 
 
 def _late(*_):
-    sys.stderr.write(f"relay-python: 等了 {wait_s} 秒还拿不到 {path}（别的进程正在重建虚拟环境、迟迟不完），不再等\n")
+    sys.stderr.write(f"relay-python: 等了 {wait_raw} 秒还拿不到 {path}（别的进程正在重建虚拟环境、迟迟不完），不再等\n")
     os._exit(5)
 
 
 signal.signal(signal.SIGALRM, _late)
-signal.alarm(wait_s)
+signal.setitimer(signal.ITIMER_REAL, wait_s)
 fcntl.flock(fd, fcntl.LOCK_EX)
-signal.alarm(0)
+signal.setitimer(signal.ITIMER_REAL, 0)
 # 锁的描述符传给重建进程：只杀掉这个 Python 时，正在跑的 uv 仍攥着锁，别人不会同时重建同一个目录
 sys.exit(subprocess.run(cmd, stdin=subprocess.DEVNULL, pass_fds=(fd,)).returncode)
 PY

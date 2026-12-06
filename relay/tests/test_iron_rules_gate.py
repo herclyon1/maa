@@ -996,87 +996,94 @@ def _part_g5_tiered_powercut_guard():
 
     # 2. 公共 Python 库 7 边界时刻实测（API + CLI 子进程，全平台运行）；POSIX 平台同时实测 powercut-guard.sh
     pcg = _load_module_from("iron_powercut_guard", pc_py)
+    sub_jobs: list[tuple[str, list[str], dict[str, str], object, str]] = []
     for ts, want_t1, want_t2 in _G5_BOUNDARY_CASES:
         dt_bj = pcg.parse_beijing_clock(ts)
         env = {**os.environ, "ARK_CLOCK_OVERRIDE": ts}
         for tier, want in ((1, want_t1), (2, want_t2)):
             allowed, _ = pcg.check_powercut(tier=tier, caller="gate", now=dt_bj)
             check(f"G5 API Tier{tier} {ts[11:19]}", not allowed, want)
-            rc = _rc([sys.executable, str(pc_py), "check", "--tier", str(tier), "--caller", "gate"], env, timeout=10)
-            check(f"G5 CLI Tier{tier} {ts[11:19]}", rc, 78 if want else 0)
+            sub_jobs.append((f"G5 CLI Tier{tier} {ts[11:19]}",
+                             [sys.executable, str(pc_py), "check", "--tier", str(tier), "--caller", "gate"],
+                             env, 78 if want else 0, "eq"))
             if os.name == "posix":
-                rc = _rc(["bash", "-c", f'. "{pc_sh}" && ark_powercut_guard {tier} gate'], env, timeout=10)
-                check(f"G5 SH Tier{tier} {ts[11:19]}", rc, 78 if want else 0)
+                sub_jobs.append((f"G5 SH Tier{tier} {ts[11:19]}",
+                                 ["bash", "-c", f'. "{pc_sh}" && ark_powercut_guard {tier} gate'],
+                                 env, 78 if want else 0, "eq"))
 
     # 3. POSIX 平台：实测真实入口脚本（全程用桩命令隔离网络）
-    if os.name != "posix":
-        return
-    # 构造桩命令目录：ssh / scp / open / git / moonlight 一律立刻返回非 78 退出码，确保零真实发包或误启桌面程序
-    stub = tmpdir("iron-g5-stub-")
-    for tool, body in (
-        ("ssh", "#!/bin/sh\nexit 99\n"),
-        ("scp", "#!/bin/sh\nexit 99\n"),
-        ("open", "#!/bin/sh\nexit 99\n"),
-        ("moonlight", "#!/bin/sh\nexit 99\n"),
-        ("git", "#!/bin/sh\necho not-main\nexit 0\n"),
-    ):
-        fp = stub / tool
-        fp.write_text(body, encoding="utf-8")
-        fp.chmod(fp.stat().st_mode | stat.S_IXUSR)
+    if os.name == "posix":
+        # 构造桩命令目录：ssh / scp / open / git / moonlight 一律立刻返回非 78 退出码，确保零真实发包或误启桌面程序
+        stub = tmpdir("iron-g5-stub-")
+        for tool, body in (
+            ("ssh", "#!/bin/sh\nexit 99\n"),
+            ("scp", "#!/bin/sh\nexit 99\n"),
+            ("open", "#!/bin/sh\nexit 99\n"),
+            ("moonlight", "#!/bin/sh\nexit 99\n"),
+            ("git", "#!/bin/sh\necho not-main\nexit 0\n"),
+        ):
+            fp = stub / tool
+            fp.write_text(body, encoding="utf-8")
+            fp.chmod(fp.stat().st_mode | stat.S_IXUSR)
 
-    base_env = {
-        **os.environ,
-        "PATH": f"{stub}:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-        "ARK_HOST": "127.0.0.1",
-        "ARK_MAS_PORT": "1",
-        "ARK_MOONLIGHT_BIN": str(stub / "moonlight"),
-        "TECHLOG_PROBE": "127.0.0.1:1",
-        "TECHLOG_PROBE_TIMEOUT": "0.2",
-        "ARK_ACTION_LOG": "/dev/null",
-    }
+        base_env = {
+            **os.environ,
+            "PATH": f"{stub}:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "ARK_HOST": "127.0.0.1",
+            "ARK_MAS_PORT": "1",
+            "ARK_MOONLIGHT_BIN": str(stub / "moonlight"),
+            "TECHLOG_PROBE": "127.0.0.1:1",
+            "TECHLOG_PROBE_TIMEOUT": "0.2",
+            "ARK_ACTION_LOG": "/dev/null",
+        }
 
-    def rc_at(cmd: list[str], ts: str) -> int:
-        return _rc(cmd, {**base_env, "ARK_CLOCK_OVERRIDE": ts})
+        def env_at(ts: str) -> dict[str, str]:
+            return {**base_env, "ARK_CLOCK_OVERRIDE": ts}
 
-    # 代表性第 1 层入口：08:40 & 08:45 必返 78；08:25 绝不返 78（不误杀只读探活）
-    tier1_cmds = (
-        ("winps.sh", ["bash", str(root / "scripts/mac/winps.sh"), "Write-Output ok"]),
-        ("winrun.sh", ["bash", str(root / "scripts/mac/winrun.sh"), "--cmd", "echo ok"]),
-        ("wingui.sh", ["bash", str(root / "scripts/mac/wingui.sh"), "shot"]),
-        ("stream-ins.sh", ["bash", str(root / "scripts/mac/stream-ins.sh")]),
-        ("mas-api.py", [sys.executable, str(root / "scripts/mac/mas-api.py"), "paths"]),
-        ("techlog.py", [sys.executable, str(root / "scripts/mac/techlog.py"), "red"]),
-    )
-    for name, cmd in tier1_cmds:
-        for ts in ("2026-11-28T08:40:00+08:00", "2026-11-28T08:45:59+08:00"):
-            check(f"G5 真实入口 Tier1 {name} @ {ts[11:19]} -> RC=78", rc_at(cmd, ts), 78)
-        check(f"G5 真实入口 Tier1 {name} @ 08:25:00 不误杀 (RC!=78)",
-              rc_at(cmd, "2026-11-28T08:25:00+08:00") != 78, True)
+        # 代表性第 1 层入口：08:40 & 08:45 必返 78；08:25 绝不返 78（不误杀只读探活）
+        tier1_cmds = (
+            ("winps.sh", ["bash", str(root / "scripts/mac/winps.sh"), "Write-Output ok"]),
+            ("winrun.sh", ["bash", str(root / "scripts/mac/winrun.sh"), "--cmd", "echo ok"]),
+            ("wingui.sh", ["bash", str(root / "scripts/mac/wingui.sh"), "shot"]),
+            ("stream-ins.sh", ["bash", str(root / "scripts/mac/stream-ins.sh")]),
+            ("mas-api.py", [sys.executable, str(root / "scripts/mac/mas-api.py"), "paths"]),
+            ("techlog.py", [sys.executable, str(root / "scripts/mac/techlog.py"), "red"]),
+        )
+        for name, cmd in tier1_cmds:
+            for ts in ("2026-11-28T08:40:00+08:00", "2026-11-28T08:45:59+08:00"):
+                sub_jobs.append((f"G5 真实入口 Tier1 {name} @ {ts[11:19]} -> RC=78", cmd, env_at(ts), 78, "eq"))
+            sub_jobs.append((f"G5 真实入口 Tier1 {name} @ 08:25:00 不误杀 (RC!=78)",
+                             cmd, env_at("2026-11-28T08:25:00+08:00"), 78, "ne"))
 
-    # 代表性第 2 层入口：将 deploy-relay.sh 挂入无 git 仓库的隔离镜像目录（保真测试其断电硬锁），
-    # 在 08:25 / 08:40 / 08:46 必返 78；在 08:21 / 08:47 放行过关后即因非 main 分支秒退 2（绝不触发测试或网络）。
-    stage_repo = tmpdir("iron-g5-deploy-")
-    (stage_repo / "relay").mkdir()
-    stage_mac = stage_repo / "scripts" / "mac"
-    stage_mac.mkdir(parents=True)
-    os.symlink(root / "scripts" / "mac" / "lib", stage_mac / "lib")
-    staged_deploy = stage_mac / "deploy-relay.sh"
-    staged_deploy.write_text((root / "scripts" / "mac" / "deploy-relay.sh").read_text(encoding="utf-8"), encoding="utf-8")
-    staged_deploy.chmod(0o755)
-    deploy_cmd = ["bash", str(staged_deploy)]
-    for ts in ("2026-11-28T08:25:00+08:00", "2026-11-28T08:40:00+08:00", "2026-11-28T08:46:00+08:00"):
-        check(f"G5 真实入口 Tier2 deploy-relay.sh @ {ts[11:19]} -> RC=78", rc_at(deploy_cmd, ts), 78)
-    for ts in ("2026-11-28T08:21:59+08:00", "2026-11-28T08:47:00+08:00"):
-        check(f"G5 真实入口 Tier2 deploy-relay.sh @ {ts[11:19]} 放行 (RC!=78)", rc_at(deploy_cmd, ts) != 78, True)
+        # 代表性第 2 层入口：将 deploy-relay.sh 挂入无 git 仓库的隔离镜像目录（保真测试其断电硬锁），
+        # 在 08:25 / 08:40 / 08:46 必返 78；在 08:21 / 08:47 放行过关后即因非 main 分支秒退 2（绝不触发测试或网络）。
+        stage_repo = tmpdir("iron-g5-deploy-")
+        (stage_repo / "relay").mkdir()
+        stage_mac = stage_repo / "scripts" / "mac"
+        stage_mac.mkdir(parents=True)
+        os.symlink(root / "scripts" / "mac" / "lib", stage_mac / "lib")
+        staged_deploy = stage_mac / "deploy-relay.sh"
+        staged_deploy.write_text((root / "scripts" / "mac" / "deploy-relay.sh").read_text(encoding="utf-8"), encoding="utf-8")
+        staged_deploy.chmod(0o755)
+        deploy_cmd = ["bash", str(staged_deploy)]
+        for ts in ("2026-11-28T08:25:00+08:00", "2026-11-28T08:40:00+08:00", "2026-11-28T08:46:00+08:00"):
+            sub_jobs.append((f"G5 真实入口 Tier2 deploy-relay.sh @ {ts[11:19]} -> RC=78", deploy_cmd, env_at(ts), 78, "eq"))
+        for ts in ("2026-11-28T08:21:59+08:00", "2026-11-28T08:47:00+08:00"):
+            sub_jobs.append((f"G5 真实入口 Tier2 deploy-relay.sh @ {ts[11:19]} 放行 (RC!=78)", deploy_cmd, env_at(ts), 78, "ne"))
 
-    # B2 第 2 层入口实测（relay_shift_rehearsal.py，显式指向 127.0.0.1 与桩 ssh 确保零真连；同时覆盖 HH:MM:SS）
-    if b2_on:
-        reh_cmd = [sys.executable, str(_B2_REH), "--mode", "preflight", "--host", "127.0.0.1", "--ssh-timeout", "2"]
-        for ts in ("08:22:00", "2026-11-28T08:25:00+08:00", "2026-11-28T08:40:00+08:00", "08:46:59"):
-            check(f"G5 B2 Tier2 relay_shift_rehearsal.py @ {ts} -> RC=78", rc_at(reh_cmd, ts), 78)
-        for ts in ("08:21:59", "08:47:00"):
-            check(f"G5 B2 Tier2 relay_shift_rehearsal.py @ {ts} 放行进桩探活 (RC=20，非崩溃/非78)",
-                  rc_at(reh_cmd, ts), 20)
+        # B2 第 2 层入口实测（relay_shift_rehearsal.py，显式指向 127.0.0.1 与桩 ssh 确保零真连；同时覆盖 HH:MM:SS）
+        if b2_on:
+            reh_cmd = [sys.executable, str(_B2_REH), "--mode", "preflight", "--host", "127.0.0.1", "--ssh-timeout", "2"]
+            for ts in ("08:22:00", "2026-11-28T08:25:00+08:00", "2026-11-28T08:40:00+08:00", "08:46:59"):
+                sub_jobs.append((f"G5 B2 Tier2 relay_shift_rehearsal.py @ {ts} -> RC=78", reh_cmd, env_at(ts), 78, "eq"))
+            for ts in ("08:21:59", "08:47:00"):
+                sub_jobs.append((f"G5 B2 Tier2 relay_shift_rehearsal.py @ {ts} 放行进桩探活 (RC=20，非崩溃/非78)",
+                                 reh_cmd, env_at(ts), 20, "eq"))
+
+    from _parts import run_pooled
+    rcs = run_pooled(lambda job: _rc(job[1], job[2], timeout=15), sub_jobs, max_workers=8)
+    for (label, _cmd, _env, want, op), rc in zip(sub_jobs, rcs, strict=True):
+        check(label, rc if op == "eq" else (rc != want), want if op == "eq" else True)
 
 
 # ---------------------------------------------------------------------------
