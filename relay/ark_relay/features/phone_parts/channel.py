@@ -1310,7 +1310,11 @@ def _phone_execute(apply_command, notifier, log, push_state, receipt,
         if when is not None:
             body["sent"] = when
     ok, msg = apply_command(body)
-    if ok and action == "alarm_hold" and body.get("off") and wake is not None:
+    if ok and wake is not None and (
+        action in ("skip_today", "unskip_today", "debug_mode", "skip_shutdown", "run_now",
+                   "echo_farm", "echo_farm_until", "echo_farm_stop")
+        or (action == "alarm_hold" and body.get("off"))
+    ):
         wake()
     if action == "alarm_hold" and body.get("internal"):
         log.info("内部留机锁指令已执行：%s" if ok else "内部留机锁指令未生效：%s", msg)
