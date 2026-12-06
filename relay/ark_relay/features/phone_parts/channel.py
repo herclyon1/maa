@@ -375,6 +375,7 @@ class Mailbox:
     RETRY_AFTER_MAX = 30.0
     ATTEMPTS = 2
     POST_TIMEOUT = 20
+    BACKLOG_TIMEOUT = 15
 
     def _post(self, data: bytes, kind: str) -> bool:
         """往 ntfy 发一条消息（瞬态 42901/5xx/超时重试一次，42908 立刻标当日满额不重试）。"""
@@ -713,13 +714,49 @@ class Mailbox:
         should_claim = (not self._defer_claim) if claim is None else bool(claim)
         ntfy_cmds: list[dict] = []
         cos_cmds: list[dict] = []
-        try:
-            ntfy_cmds = self._read_backlog(since, record=should_claim)
-            self.backlog_missed = False
-        except Exception as exc:  # noqa: BLE001 - ntfy 开机失败留待 listen() 补读，且不影响下方 COS 补收
+        why, waited = "", 0.0
+        for i in range(self.ATTEMPTS):
+            hint = 0.0
+            try:
+                ntfy_cmds = self._read_backlog(since, record=should_claim)
+                self.backlog_missed = False
+                if i:
+                    log.info("开机读手机信箱第一次没成，%.0f 秒后再读一次，读到了（%d 条指令）\n第一次：%s",
+                             waited, len(ntfy_cmds), why)
+                break
+            except SeenUnread as exc:
+                self.backlog_missed = True
+                self.backlog_why = _why(exc)
+                log.info("开机读手机信箱没成（%s），手机通道连上后再补读，补读完成后经群告警通道上报", self.backlog_why)
+                break
+            except urllib.error.HTTPError as exc:
+                why = _why(exc)
+                if _ntfy_code(exc)[0] == 42908:
+                    self.quota.mark_full(why)
+                    retryable = False
+                elif exc.code != 429 and exc.code < 500:
+                    retryable = False
+                else:
+                    retryable = True
+                    hint = _retry_after(exc)
+            except Exception as exc:  # noqa: BLE001 - 网络超时、重置、DNS 失败
+                why = _why(exc)
+                retryable = True
+            if retryable and i + 1 < self.ATTEMPTS and not self._stop_ev.is_set():
+                wait = max(self.RETRY_AFTER, min(hint, self.RETRY_AFTER_MAX))
+                log.info("开机读手机信箱没成（%s），%.0f 秒后再试一次", why, wait)
+                if self._sleep is not _REAL_SLEEP:
+                    self._sleep(wait)
+                elif self._stop_ev.wait(timeout=wait):
+                    self.backlog_missed = True
+                    self.backlog_why = why
+                    break
+                waited += wait
+                continue
             self.backlog_missed = True
-            self.backlog_why = _why(exc)
+            self.backlog_why = f"{why}（试了 {i + 1} 次）" if i else why
             log.info("开机读手机信箱没成（%s），手机通道连上后再补读，补读完成后经群告警通道上报", self.backlog_why)
+            break
         if self.cmd_cos is not None:
             delete_now = (not self._defer_cos_delete) if auto_delete is None else auto_delete
             try:
@@ -780,7 +817,7 @@ class Mailbox:
         started = int(time.time())
         if self.backlog_missed:
             self._note_blind(started)
-        with urllib.request.urlopen(req, timeout=25) as r:
+        with urllib.request.urlopen(req, timeout=self.BACKLOG_TIMEOUT) as r:
             raw = r.read().decode("utf-8", "replace")
         out: list[dict] = []
         fresh: list[str] = []
@@ -896,8 +933,9 @@ class Mailbox:
                         cmds.append(body)
         self.backlog_missed = False
         self.backlog_late = {"at": time.time(), "n": len(cmds), "why": self.backlog_why}
+        from ark_relay.features import errwatch  # noqa: PLC0415
         log.warning("开机时没读到手机信箱，手机通道连上后补读到了 %d 条指令\n开机那次：%s",
-                    len(cmds), self.backlog_why or "原因没记下")
+                    len(cmds), self.backlog_why or "原因没记下", extra=errwatch.no_hold())
         try:
             if on_backlog is not None:
                 on_backlog(cmds)

@@ -389,7 +389,8 @@ def _part_mailbox_cos_and_quota():  # noqa: C901
     fetched(mb_m, _ntfy_lines({"event": "message", "id": "x1", "time": now - 10800, "message": phone.pack(PIN, {"at": 1}, "state")}))
     sv = mark_disk(b4); mb_m._mark = sv + 60; mb_m._save_mark(); m_sk = mark_disk(b4)
     mb_m._mark = sv + phone.MARK_SAVE_SEC; mb_m._save_mark(); m_ht = mark_disk(b4); mb_m._mark = sv + phone.MARK_SAVE_SEC + 30; mb_m.close()
-    b5 = tmpdir(); _with_net(_Net(urllib.error.URLError("err")), phone.Mailbox(TOPIC, PIN, b5).fetch)
+    b5 = tmpdir(); mb5 = phone.Mailbox(TOPIC, PIN, b5); mb5._sleep = lambda _s: None
+    _with_net(_Net(urllib.error.URLError("err"), urllib.error.URLError("err")), mb5.fetch)
     check("空窗与mark落盘",
           ((phone.NTFY_CACHE_SEC, phone.Mailbox(TOPIC, PIN, b0).blind, phone.mailbox_status(b0), mb_gap.blind["from"], abs(mb_gap.blind["to"] - (now - 11 * 3600)) <= 5,
             [(g["从"], abs(g["到"] - (now - 12 * 3600)) <= 5, abs(g["开机"] - now) <= 5) for g in st_g], mb_gap.report()["blind"] == mb_gap.blind,
@@ -500,16 +501,37 @@ def _part_phone_quiet():  # noqa: C901
     check("c/d/e超时重试切片", (c1, c2, d1, d2, d3, e1, e2),
           ((False, [], True, [1]), (False, True), (True, 2, [7], [], True), (True, 2, [1]), [(False, 1), (False, 1)], (True, [], True, 1, [0, 1, 2, 3]), (False, 3, [], True)))
 
-    # f: backlog read again + g: stream drops
-    mb, _ = box(*timeouts(1)); f0 = (mb.fetch(), logs.warnings(), mb.backlog_missed); now = int(time.time())
+    # f: boot backlog transient retry (1st timeout -> 2nd ok, 0 warnings) + non-retryable 400/42908 + late catchup
+    now = int(time.time())
+    b_line = _ntfy_lines({"id": "br1", "time": now - 60, "event": "message", "message": phone.pack(PIN, {"action": "skip_today", "queue": "早班"})})
+    mb_r, net_r = box(*timeouts(1), _Resp(b_line))
+    got_r = mb_r.fetch()
+    f_retry = ([c.get("action") for c in got_r], mb_r.backlog_missed, len(net_r.sent), mb_r.slept,
+               logs.warnings(), bool(logs.infos("开机读手机信箱第一次没成")))
+    mb_q, net_q = box(quota_full())
+    got_q = mb_q.fetch()
+    f_quota = (got_q, mb_q.backlog_missed, len(net_q.sent), mb_q.quota.full())
+    mb_4, net_4 = box(_ntfy_err(400, 40001, "bad"))
+    got_4 = mb_4.fetch()
+    f_400 = (got_4, mb_4.backlog_missed, len(net_4.sent))
+    check("f0:开机补读瞬态超时重试1次即恢复，42908/400不重试",
+          (f_retry, f_quota, f_400),
+          ((["skip_today"], False, 2, [1], [], True), ([], True, 1, True), ([], True, 1)))
+
+    mb, _ = box(*timeouts()); f0 = (mb.fetch(), logs.warnings(), mb.backlog_missed, "试了 2 次" in mb.backlog_why, mb.slept)
     net = _Net(_Resp(_ntfy_lines({"id": "b1", "time": now - 3600, "event": "message", "message": phone.pack(PIN, {"action": "skip_today", "queue": "早班"})})),
                _Resp(_ntfy_lines({"id": "o", "time": now, "event": "open"}, {"id": "s1", "time": now, "event": "message", "message": phone.pack(PIN, {"action": "debug_mode", "days": 1})})))
-    _use_net(net); backlog, live = [], []; mb.listen(live.append, lambda: not net.queue and len(live) >= 1, on_backlog=backlog.extend)
-    check("f:补读走backlog直推群",
+    _use_net(net); backlog, live, noted = [], [], []
+    PUSHES.note_alarm = noted.append
+    try:
+        mb.listen(live.append, lambda: not net.queue and len(live) >= 1, on_backlog=backlog.extend)
+    finally:
+        del PUSHES.note_alarm
+    check("f:补读走backlog直推群且不锁留机",
           (f0, [(b.get("action"), b["_meta"]["via"]) for b in backlog], [b.get("action") for b in live],
            "poll=1" in net.sent[0][0], "poll=1" in net.sent[1][0], mb.backlog_missed,
-           warned_ok("开机时没读到手机信箱"), any("timed out" in m for m in logs.warnings() if "开机时没读到" in m)),
-          (([], [], True), [("skip_today", "backlog")], ["debug_mode"], True, False, False, (1, [], True, False), True))
+           warned_ok("开机时没读到手机信箱"), any("timed out" in m for m in logs.warnings() if "开机时没读到" in m), noted),
+          (([], [], True, True, [1]), [("skip_today", "backlog")], ["debug_mode"], True, False, False, (1, [], True, False), True, []))
 
     class Idle(_Resp):
         def __iter__(self): yield from io.BytesIO(self._body); raise TimeoutError("The read operation timed out")
