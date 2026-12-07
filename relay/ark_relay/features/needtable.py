@@ -5,7 +5,7 @@
 
 1. `role: "current"` - the newest entry whose 上线时间 is today or earlier (server date):
    the one he raises now. It is `games[].standard` (the default every App falls back
-   to), and the game-level `caliber`, `footnote`, `groups`, `useSource`, `originMissing`,
+   to), and the game-level `caliber`, `footnote`, `caveat`, `groups`, `useSource`, `originMissing`,
    `rows` and `coverage` mirror it, so an App that knows nothing of the second standard
    shows this one.
 2. `role: "next"` - the announced entry with the nearest future 上线时间, kept visible as
@@ -1149,7 +1149,7 @@ def build(src: RulesSource, pulled_at: str, today: str, char_name: str = "", wea
     return {
         "built": pulled_at,
         "games": [{
-            "game": GAME, "gameId": GAME_ID, "caliber": first["caliber"], "footnote": first["footnote"], "source": SOURCE,
+            "game": GAME, "gameId": GAME_ID, "caliber": first["caliber"], "footnote": first["footnote"], "caveat": first["caveat"], "source": SOURCE,
             "sections": list(SECTIONS), "groups": first["groups"], "useSource": first["useSource"],
             "originSource": ORIGIN_SOURCE, "originMissing": first["originMissing"],
             "lagMinutes": LAG_MINUTES, "lagNote": LAG_NOTE, "box": box,
@@ -1330,9 +1330,11 @@ def build_standard(src: RulesSource, ctx: dict, ops: list[dict], who: str, role:
     online = f"（{op['onlineDate']} 上线）" if op.get("onlineDate") else ""
     wlabel = f"专武 {weapon['name']}" if weapon else "专武待定"
     caliber = f"{label} {who}{online}：1→90 全突破、四技能 12、{wlabel} 1→90；不含天赋"
+    # 用量取自客户端预览表时的口径说明单独给一个字段，App 不用再从脚注末尾剥括号
+    caveat = "上线前按客户端预览表，棱柱和折金票含天赋树" if sources["need"] == SRC_FORESIGHT else ""
     footnote = (f"人份 = 库存 ÷ {who}满练所需（1→90 全突破、四技能 12、{wlabel} 1→90，不含天赋"
                 + (f"；{op['onlineDate']} 上线的{label}" if op.get("onlineDate") and role != "named" else "") + "）"
-                + ("（上线前按客户端预览表，棱柱和折金票含天赋树）" if sources["need"] == SRC_FORESIGHT else ""))
+                + (f"（{caveat}）" if caveat else ""))
     weapon_out = ({"id": wid_of.get(weapon["name"], ""), "name": weapon["name"], "releasedAt": weapon.get("onlineDate", ""),
                    "kind": weapon.get("kind", ""), "obtain": weapon.get("obtain", ""), "wikiItemId": weapon.get("wikiItemId", ""),
                    "status": weapon_status, "reason": weapon_reason, "essence": essence_advice(src, weapon["name"])} if weapon else
@@ -1341,7 +1343,7 @@ def build_standard(src: RulesSource, ctx: dict, ops: list[dict], who: str, role:
         "charId": calc_ids.get(who, ""), "name": who, "rarity": int(rarity), "releasedAt": op.get("onlineDate", ""),
         "status": status, "wikiItemId": op.get("wikiItemId", ""), "obtain": op.get("obtain", ""), "dotType": op.get("dotType", ""),
         "role": role, "label": label, "chosenBy": chosen_by, "weapon": weapon_out,
-        "sources": sources, "caliber": caliber, "footnote": footnote,
+        "sources": sources, "caliber": caliber, "footnote": footnote, "caveat": caveat,
         "groups": groups, "useSource": USE_SOURCE if cuses is not None else "", "originMissing": origin_missing,
         "rows": rows,
     }

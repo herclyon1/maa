@@ -1720,6 +1720,12 @@ def _part_needtable_build_and_trims():
             if name == "client-foresight": raise RuntimeError("preview table unreachable")
             return super().get_url(name, url, trim, loads)
     t15b = bnt.make(NoFS(fix15, None))
+    # caveat：预览表来的标准单给口径字段（App 不再剥脚注括号），计算器来的为空，脚注原文不变
+    CAV = "上线前按客户端预览表，棱柱和折金票含天赋树"
+    check("needtable caveat field: preview standard has it, calculator standard empty, footnote unchanged",
+          (s5["caveat"], g5["caveat"], g5["footnote"].endswith(f"（{CAV}）"), nxt15["caveat"], cur15["caveat"], g15["caveat"],
+           cur15["footnote"].endswith("）（"), "caveat" in g15),
+          (CAV, CAV, True, CAV if nxt15["sources"]["need"] == bnt.SRC_FORESIGHT else "", "", "", False, True))
     check("preview 噗切娜 + 10-14 foresight + 10-15 dual standards & essence",
           ([(w, r) for w, r, _, _ in bnt.pick_standards(ranked5, today, "5")],
            (s5["name"], s5["status"], s5["role"], s5["sources"]["foresightCharId"], s5["weapon"]["status"]),
