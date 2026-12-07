@@ -25,9 +25,6 @@ from ark_relay.features.preupdate import _note
 log = logging.getLogger("ark.gameupdate")
 
 
-_OFF_RECORDS = ("maaend_disabled_1_5_3", "maaend_reenable_next_boot", "maaend_disabled_spmed")
-
-
 # The sanity-booster (应急理智加强剂) step in MaaEnd's resource/pipeline/nodes.json
 # is only inspected here; no task is switched off because of it.
 # SPMED_NODE is the confirm node's name before v2.32. Its recognition.param.all_of
@@ -1246,4 +1243,4 @@ def _store(state_dir):
     return StateStore(state_dir)
 
 
-__all__ = ['READY_WORDS', '_OFF_RECORDS', 'SPMED_NODE', 'SPMED_NODES', 'SPMED_NODE_V232', 'boot_check', 'clear_pending', 'endfield_paths', 'in_maintenance', 'last_run_ok', 'log', 'mark_pending', 'mark_run', 'needs_rerun', 'off', 'pending', 'rerun_verdict', 'restore_queue_skips_new_day', 'restore_skips', 'run_deferred', 'save_windows', 'should_run', 'skips', 'spmed_check', 'spmed_shape', 'stopped_today', 'update_endfield', 'windows']
+__all__ = ['READY_WORDS', 'SPMED_NODE', 'SPMED_NODES', 'SPMED_NODE_V232', 'boot_check', 'clear_pending', 'endfield_paths', 'in_maintenance', 'last_run_ok', 'log', 'mark_pending', 'mark_run', 'needs_rerun', 'off', 'pending', 'rerun_verdict', 'restore_queue_skips_new_day', 'restore_skips', 'run_deferred', 'save_windows', 'should_run', 'skips', 'spmed_check', 'spmed_shape', 'stopped_today', 'update_endfield', 'windows']
