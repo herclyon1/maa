@@ -1719,14 +1719,12 @@ def _weekly_gates(eng, rec: RunRecord) -> None:
     """
     # Only a run that genuinely fills the weekly quota counts.
     # 来龙去脉见 docs/CODE-HISTORY.md「handle.py:_handle」
-    steps = rec.raw.get("okww_steps") or []
-    # Weekly boss: the task name is translated as 「传送并刷取4C声骸」 while the task
-    # itself displays 「刷4C(大世界/副本)」; both are accepted. The criterion matches
-    # the weekly garden - only actually finishing that step counts.
-    if any(s.startswith("周本") and "已完成" in s for s in steps):
+    # Only actually finishing the step counts (outcome._okww_steps_split files it in okww_done).
+    done = rec.raw.get("okww_done") or ()
+    if outcome.WEEKLY_BOSS_KEY in done:
         if msg := eng._weeklyboss.on_success(rec.finished, since=rec.started):
             eng.notifier.send(texts.WEEKLY, msg)
-    if any("周常乐园" in s and "已完成" in s for s in steps) and eng._garden:
+    if outcome.WEEKLY_GARDEN_KEY in done and eng._garden:
         if msg := eng._garden.on_success(rec.finished):
             # The weekly gates have the same shape.
             # 来龙去脉见 docs/CODE-HISTORY.md「handle.py:_handle」

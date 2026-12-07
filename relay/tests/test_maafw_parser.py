@@ -354,7 +354,7 @@ def _part_outcome_echofarm_activity_zh():
             started=datetime(2026, 11, 28, 9, 20, tzinfo=SERVER_TZ),
             finished=datetime(2026, 11, 28, 9, 30, tzinfo=SERVER_TZ),
         )
-        checks = [outcome.Check(activity.LABEL, False, "今天活跃 80 分，未满 100")]
+        checks = [outcome.Check("每日活跃满 100", False, "今天活跃 80 分，未满 100", key=outcome.DAILY_ACTIVITY_KEY, data={"points": 80})]
         activity.morning(eng, rec, log_text, checks)
         return checks[0].ok, bool(activity.read(sd, "2026-11-28")), len(group)
 

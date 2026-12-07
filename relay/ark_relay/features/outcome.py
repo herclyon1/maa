@@ -358,9 +358,13 @@ class Check:
     # RETRY = a gathering route that gathered nothing and is handed to the per-route
     # retry before power-off, whose outcome decides the group alarm (not 「干成的」).
     kind: str = ""
+    # 机器读的：这一项是哪件事（下面的 *_KEY），和判它用的数（data）。下游按 key 找、按 data 取，不认 label / detail 的中文
+    key: str = ""
+    data: dict = field(default_factory=dict)
 
 
 SETTINGS = "settings"
+FIGHT_KEY, DAILY_ACTIVITY_KEY, WEEKLY_BOSS_KEY, WEEKLY_GARDEN_KEY = "fight", "daily_activity", "weekly_boss", "weekly_garden"
 SKIPPED = "skipped"
 SATISFIED = "satisfied"
 RETRY = "retry"
@@ -971,8 +975,8 @@ def daily_reward_checks(text: str) -> list[Check]:
         out.append(Check("每日活跃奖励领到了", True, ""))
     if points := _DAILY_REWARD_POINTS.findall(text):
         n = int(points[-1])
-        out.append(Check("每日活跃满 100", n >= _DAILY_POINTS_TARGET,
-                         "" if n >= _DAILY_POINTS_TARGET else f"今天活跃 {n} 分，没满 100"))
+        out.append(Check("每日活跃满 100", n >= _DAILY_POINTS_TARGET, "" if n >= _DAILY_POINTS_TARGET else f"今天活跃 {n} 分，没满 100",
+                         key=DAILY_ACTIVITY_KEY, data={"points": n}))
     return out
 
 
@@ -1373,7 +1377,7 @@ def maa_checks(text: str, *, raw: dict | None = None, expect_fight: bool | None 
     ]
     fs = fight_state(text, raw, expect_fight) if raw is not None else ""
     if fs == FOUGHT:
-        out.append(Check("理智作战实际刷了关", True, ""))
+        out.append(Check("理智作战实际刷了关", True, "", key=FIGHT_KEY, data={"state": fs}))
     elif fs in (NO_OPEN_STAGE, REJECTED, NOT_FOUGHT):
         stage_note = f"（当前设的关卡是 {stage}）" if stage else ""
         detail = (f"理智作战未刷任何关卡（关卡计划内没有当日开放的关卡：{raw['fight_unopen'] or stage or '当前关'}）"
@@ -1381,7 +1385,7 @@ def maa_checks(text: str, *, raw: dict | None = None, expect_fight: bool | None 
                   else f"理智作战未刷任何关卡（{raw['maa_config_rejected']}）" if fs == REJECTED
                   else f"理智作战开关开着{stage_note}，但这一轮没有执行理智作战任务、消耗 0 理智" if "Fight" not in started
                   else f"理智作战开关开着{stage_note}，但消耗 0 理智、未进任何关卡（活动关已过期或没能进入关卡）")
-        out.append(Check("理智作战实际刷了关", False, detail))
+        out.append(Check("理智作战实际刷了关", False, detail, key=FIGHT_KEY, data={"state": fs}))
     return out
 
 
@@ -1884,9 +1888,11 @@ def parse_okww_log(log_path: Path) -> dict:
         out["okww_stopped"] = "体力不够再开一局"
     elif "not enough stamina" in text:
         out["okww_stopped"] = "体力不够，一局都没开成"
-    steps, step_errors = _okww_steps_split(text, entries)
+    steps, step_errors = _okww_steps_split(text, entries, done := set())
     if steps:
         out["okww_steps"] = steps
+    if done:
+        out["okww_done"] = sorted(done)
     if step_errors:
         out["okww_step_errors"] = step_errors
     if "游戏更新成功, 游戏即将重启" in text:
@@ -2007,13 +2013,14 @@ def _nest_step(text: str) -> str:
 _CLEAN_NEST_STATES = frozenset({"fought", "full"})
 
 
-def _okww_steps_split(text: str, entries: int) -> "tuple[list[str], list[str]]":
+def _okww_steps_split(text: str, entries: int, done: "set | None" = None) -> "tuple[list[str], list[str]]":
     """把 OK-WW 步骤拆分为纯白名单完成项 (`okww_steps`) 与异常/报错明细 (`okww_step_errors`)。
 
     - `okww_steps` 严格只放正常完成的业务产出（供用户日报与 handle._weekly_gates 使用），绝不含任何报错文案；
     - `okww_step_errors` 存放未进本、传送失败、补丁缺失、周本异常、周常乐园未读到完成等异常项（仅推群与技术日志）。
+    - 给了 `done` 就把做完的周常记进去（WEEKLY_BOSS_KEY / WEEKLY_GARDEN_KEY），handle._weekly_gates 按它记账。
     """
-    steps, step_errors, t = [], [], _task_lines(text)
+    steps, step_errors, t, done = [], [], _task_lines(text), set() if done is None else done
     for needle, name in (("ForgeryTask:", _forgery_label(text)), ("TacetTask:", "无音区"), ("SimulationTask:", "模拟领域")):
         if needle in text:
             (steps if entries else step_errors).append(f"{name} ×{entries}" if entries else f"{name}（未进本）")
@@ -2025,14 +2032,14 @@ def _okww_steps_split(text: str, entries: int) -> "tuple[list[str], list[str]]":
                 step_errors.append(f"{nest}（只刷指定点位的过滤按 OK-WW 新版适配，请核对）")
         else:
             step_errors.append(_nest_step(text))
-    # The weekly boss; handle.py books the week from 「周本…已完成」 in okww_steps.
+    # The weekly boss; handle.py books the week from WEEKLY_BOSS_KEY in `done`.
     if "Teleport to Boss Weekly Challenge" in t:
         c = weekly_claims(t)
         claims, tried, unverified = c["verified"], c["attempted"], weekly_unverified(c)
         left = [int(m) for m in re.findall(r"本周剩余可收取次数[：:]\s*(\d+)\s*/", t)]
         short, stopped, incomplete = bool(WEEKLY_SHORT.search(t)), _WEEKLY_FAILED.search(t), weekly_incomplete_reason(t, c)
         if "本周周本次数已领满" in t and not tried:
-            steps.append("周本（已完成：进本前读到本周 0/3，早已领满，这一趟没领）")
+            steps.append("周本（已完成：进本前读到本周 0/3，早已领满，这一趟没领）"); done.add(WEEKLY_BOSS_KEY)
         elif "Teleport to boss failed" in t and not tried:
             step_errors.append("周本（没进本，一次没打，原因见失败于）")
         elif short and not tried:
@@ -2041,7 +2048,7 @@ def _okww_steps_split(text: str, entries: int) -> "tuple[list[str], list[str]]":
             step_errors.append(f"周本（领了 {claims} 次，之后出错，原因见失败于）" if claims
                                else f"周本（{unverified}，之后出错，原因见失败于）" if tried else "周本（没做完，原因见失败于）")
         elif not claims and ("收取物资次数已达到上限" in t or (left and left[-1] == 0 and not tried)):
-            steps.append("周本（已完成，本周已领满）")
+            steps.append("周本（已完成，本周已领满）"); done.add(WEEKLY_BOSS_KEY)
         elif claims:
             remain = weeklyboss.left_after_claims(t)
             where = "本周剩余次数没读到" if remain is None else "本周已领满" if remain == 0 else f"本周还剩 {remain} 次"
@@ -2049,13 +2056,13 @@ def _okww_steps_split(text: str, entries: int) -> "tuple[list[str], list[str]]":
             if (stopped and not short) or incomplete or unverified or remain is None or short:
                 step_errors.append(f"周本（{'未领满：只领了' if remain is not None and remain > 0 else '领奖有异常：领了'} {claims} 次，{where}{extra}）")
             else:
-                steps.append(f"周本（已完成，领了 {claims} 次，{where}）")
+                steps.append(f"周本（已完成，领了 {claims} 次，{where}）"); done.add(WEEKLY_BOSS_KEY)
         else:
             step_errors.append(f"周本（{unverified}）" if tried else "周本（打了，没领到奖励）" if _WEEKLY_FOUGHT.search(t)
                                else "周本（进了本，没打起来，没领到奖励）" if "teleport_to_boss prepared as" in t else "周本（没进本，一次没打）")
     # 仅匹配结构化任务行（_task_lines），绝不拿原始整份日志裸搜「乐园任务完成」防堆栈/OCR 误判
     if any(k in t for k in ("weekly garden already completed", "Garden task completed; limit reached", "乐园任务完成")):
-        steps.append("周常乐园（本周已完成）")
+        steps.append("周常乐园（本周已完成）"); done.add(WEEKLY_GARDEN_KEY)
     elif "GardenTask:" in t:
         step_errors.append("周常乐园（没读到做完，不算完成）")
     return steps, step_errors

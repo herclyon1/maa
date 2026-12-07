@@ -24,6 +24,7 @@ second DailyTask run once the waveplates have come back finishes it.
 from __future__ import annotations
 
 import json
+import dataclasses
 import logging
 import math
 import re
@@ -38,13 +39,11 @@ from ark_relay.core.config import SERVER_TZ, atomic_write_text, quarantine_corru
 log = logging.getLogger("ark.activity")
 
 SCRIPT = "OK-WW"
-LABEL = "每日活跃满 100"          # outcome.daily_reward_checks
 # 库街区官方国内接口（api.kurobbs.com 已列入国内严格白名单，与 ark-remote/Stamina.swift 协议一致）
 KUROBBS_BASE = "https://api.kurobbs.com"
 _KURO_CACHE_STALE_S = 600.0
 # 兼容英文原句及 zh_CN 归一化后的体力耗尽信号（体力已用尽 -> used all stamina，体力不足 -> not enough stamina）
 _STAMINA_OUT = re.compile(r"not enough to continue|used all stamina|not enough stamina")
-_POINTS = re.compile(r"今天活跃 (\d+) 分")
 MAX_TRIES = 3
 RETRY_GAP_S = 300
 STALE = timedelta(hours=2)
@@ -290,7 +289,8 @@ def fetch_wuwa_widget(
 
 def morning(eng, rec, text: str, checks: list) -> None:
     """Turn a waveplate-short 「每日活跃满 100」 into 「晚班补」 and book the top-up (see above)."""
-    i = next((k for k, c in enumerate(checks) if c.label == LABEL and not c.ok), None)
+    from ark_relay.features import outcome  # noqa: PLC0415
+    i = next((k for k, c in enumerate(checks) if c.key == outcome.DAILY_ACTIVITY_KEY and not c.ok), None)
     if i is None:
         return
     # 若已配置库街区小组件凭证，先只读交叉核验官服真实活跃度：仅当快照可证实属今日有效数据且已满 100 时核销，否则回落日志。
@@ -305,13 +305,12 @@ def morning(eng, rec, text: str, checks: list) -> None:
     if widget is not None and (widget.get("activity") or 0) >= (widget.get("activity_max") or 100):
         act_v = widget.get("activity")
         act_m = widget.get("activity_max") or 100
-        checks[i] = type(checks[i])(LABEL, True, f"库街区核验今日活跃已满 {act_v}/{act_m}")
+        checks[i] = dataclasses.replace(checks[i], ok=True, detail=f"库街区核验今日活跃已满 {act_v}/{act_m}")
         log.info("库街区小组件核验鸣潮活跃已满（%s/%s，波片 %s/%s），无需晚班补",
                  act_v, act_m, widget.get("waveplates"), widget.get("waveplates_max"))
         return
     # 先走有状态行级中→英归一化，并只在 INFO/DEBUG 记录有效行里匹配体力用尽信号；
     # 严禁对包含 ERROR/WARNING/CRITICAL/堆栈/异常行的整段原文裸扫 _STAMINA_OUT，杜绝报错文案误触发晚班补
-    from ark_relay.features import outcome  # noqa: PLC0415
     norm_text = outcome.normalize_okww_log(text)
     if not any(_STAMINA_OUT.search(ln) for ln in outcome.iter_okww_info_lines(norm_text)):
         return
@@ -324,11 +323,10 @@ def morning(eng, rec, text: str, checks: list) -> None:
     if due is None:
         log.info("鸣潮活跃没满（%s），今天后面没有排期，补不了，照常报", checks[i].detail)
         return
-    m = _POINTS.search(checks[i].detail)
-    points = int(m.group(1)) if m else (widget.get("activity") if widget else None)
+    points = checks[i].data.get("points", widget.get("activity") if widget else None)
     _write(state_dir, day, {"booked": datetime.now(tz=SERVER_TZ).isoformat(), "run_id": rec.run_id,
                             "points": points, "due": due.isoformat(), "tries": 0, "result": "booked"})
-    checks[i] = type(checks[i])(LABEL, True, (f"{'早班 {0} 分'.format(points) if points is not None else '早班没满'}，波片不够，晚班（北京 {due:%H:%M}）补"))
+    checks[i] = dataclasses.replace(checks[i], ok=True, detail=(f"{'早班 {0} 分'.format(points) if points is not None else '早班没满'}，波片不够，晚班（北京 {due:%H:%M}）补"))
     send = getattr(eng.notifier, "send_group", None)
     errs = send(texts.ACTIVITY_TOPUP, (f"今天早班鸣潮每日活跃 {'{0} 分'.format(points) if points is not None else '没满 100'}：波片（连备用）不够，「累计消耗 180 点结晶波片」那一项没做完。晚班（北京 {due:%H:%M}）跑完后中继再让鸣潮跑一次每日任务，把波片刷完补满；晚班还没满会再报。")) if send else ["没有群机器人通道"]
     if errs:

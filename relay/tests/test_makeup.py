@@ -859,7 +859,7 @@ def _part_oss_and_preaudit_p0_p1():
     secs = ("sec999", "abc123", "PIN_U4", "BEARER_S5", "JSON_TOK_6", "JSON_SEC_7", "JSON_PIN_8", "JSON_B9", "ABC123", "998877", "NEST_SEC_1", "NEST_B2", "TUP_PIN_3", "EXC_TOK_99", "EXC_SEC_99", "EXC_BEARER_99", "EXC_PIN_99", "EXTRA_TOK_7")
     urls, sw = [], {"storeEnergyData": {"cur": 10, "total": 480}, "weeklyData": {"cur": 160, "total": 160}}
     w = activity.fetch_wuwa_widget("did-1", "tok-1", opener=_kuro(dict(sw, serverTime=1, energyData={"cur": 120, "total": 240}, livenessData={"cur": 80, "total": 100}), dict(sw, serverTime=int(time.time()), energyData={"cur": 40, "total": 240}, livenessData={"cur": 100, "total": 100}), seen=urls))
-    chk = [outcome.Check(activity.LABEL, False, "今天活跃 80 分")]
+    chk = [outcome.Check("每日活跃满 100", False, "今天活跃 80 分", key=outcome.DAILY_ACTIVITY_KEY, data={"points": 80})]
     with _swap(activity, fetch_wuwa_widget=lambda d, t: {"activity": 100, "activity_max": 100, "waveplates": 40, "waveplates_max": 240, "server_time": int(time.time())}):
         activity.morning(_act_eng(tmpdir("kuro-act-")), types.SimpleNamespace(run_id="r1"), "2026-11-28 09:05:00,000 INFO x y: used all stamina", chk)
 
@@ -914,7 +914,7 @@ def _part_preaudit_p2_p3():
     wok = activity.fetch_wuwa_widget("d", "t", opener=mkk(tss[2]), now=ref_m)
     mr_r = []
     for bw in ({"activity": 100, "activity_max": 100}, {"activity": 100, "activity_max": 100, "server_time": int((datetime.now(tz=SERVER_TZ) - timedelta(days=1)).timestamp())}):
-        sda = tmpdir("p2-2-") / "state"; sda.mkdir(); chm = [outcome.Check(activity.LABEL, False, "今天活跃 80 分")]
+        sda = tmpdir("p2-2-") / "state"; sda.mkdir(); chm = [outcome.Check("每日活跃满 100", False, "今天活跃 80 分", key=outcome.DAILY_ACTIVITY_KEY, data={"points": 80})]
         rm = types.SimpleNamespace(run_id="r-stale", started=datetime.now(tz=SERVER_TZ), finished=datetime.now(tz=SERVER_TZ))
         with _swap(activity, fetch_wuwa_widget=lambda d, t, _w=bw: dict(_w), next_queue_time=lambda d, a: datetime.now(tz=SERVER_TZ) + timedelta(hours=2)):
             activity.morning(_act_eng(sda), rm, "2026-11-29 09:05:00,000 INFO x y: used all stamina", chm)

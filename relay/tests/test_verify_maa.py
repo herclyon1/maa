@@ -595,9 +595,9 @@ def _part_activity_and_okww_weekly():
         r, grp = tmpdir(), []
         write_mas_yaml(r, queues=[mas_queue(q, {"Name": nm, "TimeEnabled": True}, times=[("t" + q, {"Enabled": True, "Time": t})], items=[("i" + q, {"ScriptId": sid})]) for q, nm, t, sid in (("q1", "早班", "2000-01-01T01:00:00Z", "okww"), ("q2", "晚班", "2000-01-01T13:30:00Z", "maa"))])
         return types.SimpleNamespace(cfg=types.SimpleNamespace(state_dir=tmpdir(), automas_dir=r), notifier=types.SimpleNamespace(send_group=lambda t, b: (grp.append((t, b)), [])[1], send=lambda t, b, alert=False: (grp.append(("ALARM " + t if alert else t, b)), [])[1])), grp
-    rec, oks = (lambda rid, s=(9, 18), e=(9, 30): types.SimpleNamespace(script="OK-WW", run_id=rid, started=at(*s), finished=at(*e))), (lambda cs: [c.ok for c in cs if c.label == activity.LABEL])
+    rec, oks = (lambda rid, s=(9, 18), e=(9, 30): types.SimpleNamespace(script="OK-WW", run_id=rid, started=at(*s), finished=at(*e))), (lambda cs: [c.ok for c in cs if c.key == outcome.DAILY_ACTIVITY_KEY])
     morn, alrm = (lambda e, r, t=MORNING, l=MORNING: ((cs := outcome.daily_reward_checks(l)), activity.morning(e, r, t, cs), cs)[2]), (lambda g: [b for t, b in g if t.startswith("ALARM")])
-    eng, grp = setup(); cs = outcome.daily_reward_checks(MORNING); pre_ok = oks(cs); activity.morning(eng, rec("OK-WW-05-16-50"), MORNING, cs); it = next(c for c in cs if c.label == activity.LABEL); cs2 = morn(eng, rec("OK-WW-05-16-50"))
+    eng, grp = setup(); cs = outcome.daily_reward_checks(MORNING); pre_ok = oks(cs); activity.morning(eng, rec("OK-WW-05-16-50"), MORNING, cs); it = next(c for c in cs if c.key == outcome.DAILY_ACTIVITY_KEY); cs2 = morn(eng, rec("OK-WW-05-16-50"))
     e_ns, g_ns = setup(); r_ns = (oks(morn(e_ns, rec("r2"), "活跃奖励：活跃度 80", _fe("活跃奖励：活跃度 80", "2026-10-23 09:29:13,332", cls="DailyTask"))), g_ns)
     e_ev, g_ev = setup(); r_ev = (oks(morn(e_ev, rec("r3", (21, 30), (21, 45)))), g_ev)
     check("activity morning book/replay/guards", (pre_ok, it.ok, "早班 80 分" in it.detail and "21:30" in it.detail, outcome.summarize(cs, "OK-WW"), [t for t, _ in grp], all(w in grp[0][1] for w in ("80 分", "21:30", "晚班还没满会再报")), activity.read(eng.cfg.state_dir, "2026-10-23").get("due", "")[11:16], len(grp), oks(cs2), r_ns, r_ev),
@@ -713,6 +713,13 @@ def _part_activity_and_okww_weekly():
     dl, sa = HD + OCR.format(k=3) + GO + cl(3) + OCR.format(k=2) + GO + cl(2) + OCR.format(k=1) + GO + TC, HD + OCR.format(k=3) + cl(3) + OCR.format(k=2) + cl(2) + TC
     em, ck3, ONE = HD + OCR.format(k=3) + cl(3) + _fe("farm 4c error", lv="ERROR"), HD + OCR.format(k=3) + CLM + OCR.format(k=2) + CLM + OCR.format(k=1) + CLM, HD + OCR.format(k=3) + cl(3)
     mix = ONE + OCR.format(k=2) + CLM + SH; rsn = outcome.weekly_incomplete_reason(mix); ds = lambda t: any("已完成" in s for s in outcome._okww_steps(t, 0))
+    from ark_relay.features import handle
+    booked = []
+    gate_eng = types.SimpleNamespace(_weeklyboss=types.SimpleNamespace(on_success=lambda fin, since=None: booked.append(fin) or ""), _garden=None)
+    for t in (three, ck3, ONE + CLM + NW):
+        handle._weekly_gates(gate_eng, types.SimpleNamespace(raw=wp(t), finished=t[:5], started=None))
+    check("weekly boss booked from okww_done (the step's key), not from 「已完成」 in its wording",
+          ([wp(t).get("okww_done") for t in (three, ck3, ONE + CLM + NW)], booked), ([["weekly_boss"], None, None], [three[:5]]))
     check("weekly steps / 11-23 / slice-L mixed",
           ([(wp(t).get("okww_steps") or [], weeklyboss.left_after_claims(t) if wl is not None else None) for t, wl in (
               (three, 0), (three + OCR.format(k=0) + _fe("本周周本次数已领满（0/3），不进本，跳过"), 0), (HD + OCR.format(k=3) + cl(3) + OCR.format(k=2) + cl(2), None),
