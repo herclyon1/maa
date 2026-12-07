@@ -267,18 +267,21 @@ def _part_farm_and_quoting():
     main = root.joinpath(*echofarm._WORKING, "main.py")
     py.parent.mkdir(parents=True); main.parent.mkdir(parents=True); py.write_text("", encoding="utf-8"); main.write_text("", encoding="utf-8")
     bat = tmpdir() / "farm.bat"; echofarm.BAT, os.environ["ARK_OKWW_DIR"] = str(bat), str(root)
-    ran, real_run = [], subprocess.run
+    ran, real_run, real_u = [], subprocess.run, os.environ.get("ARK_DESKTOP_USER")
     subprocess.run = lambda *a, **k: (ran.append(list(a[0]) if a else []), types.SimpleNamespace(returncode=0, stderr=b""))[1]
+    os.environ["ARK_DESKTOP_USER"] = "player1"
     try:
         ok, why = echofarm._launch()
     finally:
         subprocess.run = real_run
+        os.environ.pop("ARK_DESKTOP_USER") if real_u is None else os.environ.__setitem__("ARK_DESKTOP_USER", real_u)
     text = bat.read_text(encoding="utf-8"); py.unlink(); ok2, why2 = echofarm._launch()
     check("farm启动/schtasks/缺exe",
           (ok, why, all(p in text for p in ('start ""', "pythonw.exe", "cd /d", f"-t {echofarm.OKWW_TASK_INDEX}")),
            any("schtasks" in c and "/create" in c for c in ran), any("schtasks" in c and "/run" in c for c in ran),
-           any("/it" in c for c in ran), ok2, "找不到" in why2),
-          (True, "", True, True, True, True, False, True))
+           any("/it" in c for c in ran), ok2, "找不到" in why2,
+           [c[c.index("/ru") + 1] for c in ran if "/ru" in c]),
+          (True, "", True, True, True, True, False, True, ["player1"]))
 
     def ps_statements(script):
         out, cur = [], []

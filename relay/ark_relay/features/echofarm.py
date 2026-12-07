@@ -148,11 +148,13 @@ def _run_once_task(task: str, bat: str, delete_failed: str) -> "tuple[str, str, 
     """Recreate the one-time task `task` running `bat` on the interactive desktop and run it.
     ("", "", False) once started, else (failed step "create" / "run", why, from_cli): from_cli
     when `why` is the command's own stderr/stdout (non-zero exit), not _run_schtasks' reason."""
+    from ark_relay.features.preupdate import _interactive_user  # noqa: PLC0415
     _, del_err = _run_schtasks(["/delete", "/tn", task, "/f"])
     if del_err:
         log.warning(delete_failed, del_err)
+    # 跑在当前登录桌面的那个用户名下（和预更新同一个认法），不写死 Administrator。
     for step, args in (("create", ["/create", "/tn", task, "/tr", bat, "/sc", "once",
-                                   "/st", "00:00", "/ru", "Administrator", "/it", "/f"]),
+                                   "/st", "00:00", "/ru", _interactive_user(), "/it", "/f"]),
                        ("run", ["/run", "/tn", task])):
         res, err = _run_schtasks(args)
         if res is None:
