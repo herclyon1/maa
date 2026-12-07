@@ -798,15 +798,21 @@ if pkg_runtime_swap; then echo "SWAPPED $RUNTIME_TOUCHED"; else echo "FAILED $RU
     anchors = ['info "$APP_WIN" $(cut -f1 <<<"$APPFILES_LIST")', '\n  if ! pkg_runtime_prepare; then', 'pkg_py "$PKG_DEPLOY" stage "$APP_WIN"',
                'pkg_py "$PKG_DEPLOY" commit "$APP_WIN"', "\n  if ! pkg_appfiles_step; then", '\n  pkg_runtime_swap || FAILED_WHY=',
                '\nif [ -z "$FAILED_WHY" ]; then\n  echo "▶ 5/5', "\n  pkg_restart\n", "$WATCH_S\" deploy --pkg",
-               '"$PKG_DEPLOY" runtime-back "$APP_WIN"', 'BACK=$(pkg_py "$PKG_DEPLOY" back "$APP_WIN" "$PREV"', "\n  exit 13\n",
-               'pkg_py "$PKG_DEPLOY" runtime-done "$APP_WIN"', '\npkg_watchdog_step "$WD_SHA"\n']
+               '"$PKG_DEPLOY" runtime-back "$APP_WIN"', 'BACK=$(pkg_py "$PKG_DEPLOY" back "$APP_WIN" "$PREV"',
+               'if [ -n "$FAILED_WHY" ]; then', "\n  exit 13\n", '\npkg_watchdog_step "$WD_SHA"\n']
     pos = [pkg_sh.find(a) for a in anchors]
     check("every anchor there", [a for a, p in zip(anchors, pos, strict=True) if p < 0], [])
-    check("info -> prepare -> stage -> commit -> 4.5p -> 4.6p -> restart -> watch -> runtime-back before current.txt back -> runtime-done -> 5.3",
+    check("info -> prepare -> stage -> commit -> 4.5p -> 4.6p -> restart -> watch -> runtime-back before current.txt back -> 5.3",
           pos == sorted(pos), True)
+    # runtime-done 只在 deploy-relay.sh 冒烟和补丁检查都过之后跑，回退时新运行环境还在
+    relay_sh = (Path(__file__).resolve().parents[2] / "scripts" / "mac" / "deploy-relay.sh").read_text(encoding="utf-8")
+    check("runtime-done only after the smoke gate and the patch check, not in deploy-pkg.sh",
+          ('"$PKG_DEPLOY" runtime-done' in pkg_sh,
+           0 < relay_sh.find("# <<< smoke gate") < relay_sh.find('if [ -n "$PATCH_TROUBLE" ]; then') < relay_sh.find('"$PKG_DEPLOY" runtime-done "$APP_WIN"')),
+          (False, True))
     gate_fail = pkg_sh[pkg_sh.find("\n  if ! pkg_runtime_prepare; then"):pkg_sh.find("RUNTIME_SWAP=1")]
     check("not ready: exit 5", "\n    exit 5\n" in gate_fail, True)
-    way_back = pkg_sh[pkg_sh.find('if [ -n "$FAILED_WHY" ]; then\n  echo "❌❌'):pkg_sh.find("\n  exit 13\n")]
+    way_back = pkg_sh[pkg_sh.find("pkg_way_back() {"):pkg_sh.find("\n  exit 13\n")]
     check("the way back runs runtime-back only when this deploy touched the runtime, on the new runtime's python.exe",
           'if [ "$RUNTIME_TOUCHED" = 1 ]; then\n    echo "▶ 运行环境换回原来的' in way_back and 'pkg_py_at "$RUNTIME_PY_EXE" "$PKG_DEPLOY" runtime-back' in way_back, True)
 

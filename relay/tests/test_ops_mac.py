@@ -203,7 +203,7 @@ pkg_restart() { STATE=Running; CURRENT=$PREV; }
 """
 
     print("[the way back runs to its end]")
-    start = SH.find('if [ -n "$FAILED_WHY" ]; then\n  echo "❌❌ $FAILED_WHY"')
+    start = SH.find("pkg_way_back() {")
     end = SH.find("  exit 13\nfi\n", start)
     check("way-back block found", start >= 0 and end > start, True)
     block = SH[start:end + len("  exit 13\nfi\n")]
@@ -244,9 +244,13 @@ def _part_deploy_smoke_gate():
 
     start, end = SH.find("# >>> smoke gate"), SH.find("# <<< smoke gate")
     block = SH[start:end] if 0 <= start < end else "exit 99\n"
+    # 冒烟失败走的是 deploy-pkg.sh 里唯一那份回退 pkg_way_back
+    PKG = (ROOT / "scripts" / "mac" / "lib" / "deploy-pkg.sh").read_text(encoding="utf-8")
+    wb0 = PKG.find("pkg_way_back() {")
+    way_back = PKG[wb0:PKG.find("\n}\n", wb0) + 3] if wb0 >= 0 else "exit 98\n"
 
 
-    def run(smoke_out: str, *, back_holds: bool = True, appfiles: int = 0, smoke_rc: int = 0):
+    def run(smoke_out: str, *, back_holds: bool = True, appfiles: int = 0, smoke_rc: int = 0, runtime: int = 0):
         """(exit code, stdout, calls) of the smoke gate block for one case."""
         calls = tmpdir() / "calls"
         script = f"""
@@ -261,7 +265,7 @@ WATCH_PY='C:\\Users\\Administrator\\ark-deploy-watch.py'
 PKG_DEPLOY='C:\\Users\\Administrator\\ark-pkg-deploy.py'
 APP_WIN='C:\\Program Files\\ArkRelay'
 PREV=41; PREV_VER=20261012000000; T0='2026-10-13 11:00:00'
-APPFILES_SWAPPED={appfiles}; RUNTIME_TOUCHED=0
+APPFILES_SWAPPED={appfiles}; RUNTIME_TOUCHED={runtime}; RUNTIME_PY_EXE='C:\\x\\.incoming\\python.exe'
 STATE=Running; CURRENT=42
 WATCH_OUT=$(mktemp)
 ssh() {{
@@ -275,7 +279,9 @@ pkg_py() {{
   echo "pkg_py $*" >>"$LOG"
   case "$*" in *" watch "*) echo "WATCH_OK" ;; *" back "*) echo "BACK to 41" ;; esac
 }}
+pkg_py_at() {{ echo "pkg_py_at $2 $3" >>"$LOG"; }}
 pkg_restart() {{ echo "pkg_restart" >>"$LOG"; STATE=$BACK_STATE; CURRENT=$PREV; }}
+{way_back}
 {block}
 echo "GATE_PASSED"
 """
@@ -292,8 +298,8 @@ echo "GATE_PASSED"
         out = []
         for c in calls:
             w = c.split()
-            if w[0] == "pkg_py":
-                out.append("pkg_py " + w[2] if len(w) > 2 else c)
+            if w[0] in ("pkg_py", "pkg_py_at"):
+                out.append(w[0] + " " + w[2] if len(w) > 2 else c)
             elif w[0] == "ssh":
                 out.append("ssh " + next((k for k in ("ark-smoke.py", "del", "restore", "watch") if k in c), "?"))
             else:
@@ -319,6 +325,11 @@ echo "GATE_PASSED"
     check("the rollback watch expects the previous folder",
           any(" watch " in c and "60 rollback 41 --pkg" in c for c in calls), True)
     check("the reason and the way back are printed", ("SyntaxError" in out, "已自动退回上一版" in out), (True, True))
+
+    print("\n[smoke fails on a deploy that swapped the runtime: the runtime goes back first]")
+    rc, out, calls = run(BAD, runtime=1)
+    check("exit 7, runtime-back on the new runtime's python before current.txt back",
+          (rc, [k for k in kinds(calls) if k.startswith("pkg_py")][:2]), (7, ["pkg_py_at runtime-back", "pkg_py back"]))
 
     print("\n[installed relay, smoke fails and the previous version does not come back up]")
     rc, out, calls = run(BAD, back_holds=False)
