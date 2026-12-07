@@ -1,3 +1,0 @@
-- 修复 MAA 启动热更 `StageActivityV2.json` 覆盖自定义活动关（如 DS-2）导致晚班跳过刷体力：开跑前先按 ETag 预同步上游活动表并刷新 `etag.json` / `last_modified.json` 再补齐目标关，使 MAA 启动命中 304 不再覆写。
-- 修复 `ark-remote` 进度清单显示「刷体力 · null」：不再把 MAA 日志里 `selected null` 当关卡名，跳过时改为显示具体跳过原因（如「已跳过（DS-2 未开放）」）。
-- 顺带修补 `snapshot.py` 鸣潮 `battle pass` 识别与未来日志时间戳边界。
