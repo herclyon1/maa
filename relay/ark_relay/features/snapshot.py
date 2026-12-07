@@ -346,7 +346,8 @@ def _norm_script_name(raw: str) -> str:
 
 
 _RE_MAA_PLAN = re.compile(r'Index\s+\d+,\s+Type\s+"[^"]+",\s+Name\s+([^,\r\n]+),\s+IsEnable\s+true')
-_RE_MAA_STAGE = re.compile(r'GetFightStage:[^\r\n]*selected\s+([A-Za-z0-9_-]+)')
+_RE_MAA_STAGE = re.compile(r'GetFightStage:(?:\s*from\s*\[([^\]]*)\],)?[^\r\n]*selected\s+([A-Za-z0-9_-]+)')
+_RE_MAA_SKIP = re.compile(r'<\d+>\s*[^:\r\n]+[:：]\s*([^\r\n]+?)\s+任务跳过')
 _RE_MAA_START = re.compile(r'开始任务:\s*([^\r\n]+)')
 _RE_MAA_DONE = re.compile(r'完成任务:\s*([^\r\n]+)')
 _RE_MAA_ACTION = re.compile(r'开始行动\s*([^\r\n,，]+)')
@@ -393,7 +394,7 @@ def _plain_maa_task(raw: str) -> "tuple[str, str]":
 def _maa_stage_with_type(stage: str) -> str:
     """为方舟关卡保留刷取类型标签（活动关/龙门币/经验/芯片/材料/主线），绝不砍信息。"""
     s = stage.strip()
-    if not s:
+    if not s or s.lower() in ("null", "none", "nil"):
         return ""
     up = s.upper()
     if up.startswith("CE-"):
@@ -586,7 +587,16 @@ def _parse_live_step(script: str, log_text: str) -> dict:
     if script == "MAA":
         planned = [m.group(1).strip() for m in _RE_MAA_PLAN.finditer(text)]
         stage_m = list(_RE_MAA_STAGE.finditer(text))
-        stage = _maa_stage_with_type(stage_m[-1].group(1)) if stage_m else ""
+        stage, null_cands = "", ""
+        if stage_m:
+            last_sm = stage_m[-1]
+            sel = last_sm.group(2).strip()
+            if sel.lower() in ("null", "none", "nil"):
+                cands = [c.strip().strip('"\' ') for c in (last_sm.group(1) or "").split(",")]
+                null_cands = "/".join(c for c in cands if c)
+            else:
+                stage = _maa_stage_with_type(sel)
+        skipped_names = {km.group(1).strip() for km in _RE_MAA_SKIP.finditer(text)}
         starts = list(_RE_MAA_START.finditer(text))
         dones = list(_RE_MAA_DONE.finditer(text))
         step_total = len(planned)
@@ -595,7 +605,11 @@ def _parse_live_step(script: str, log_text: str) -> dict:
             steps = []
             for raw_t in planned:
                 t_zh, d_zh = _plain_maa_task(raw_t)
-                steps.append({"title": t_zh, "status": "pending", "detail": d_zh, "at": 0})
+                if raw_t in skipped_names:
+                    det = (f"已跳过（{null_cands} 未开放）" if null_cands else "已跳过（无关卡开放）") if t_zh == "刷体力" else (f"{d_zh}（已跳过）" if d_zh else "已跳过")
+                else:
+                    det = stage if (t_zh == "刷体力" and stage) else d_zh
+                steps.append({"title": t_zh, "status": "pending", "detail": det, "at": 0})
             return {"step": step, "step_idx": 0, "step_total": step_total, "step_at": last_ts, "steps": steps}
         cur_m = starts[-1]
         cur_raw = cur_m.group(1).strip()
@@ -633,6 +647,9 @@ def _parse_live_step(script: str, log_text: str) -> dict:
             elif raw_t in done_by_name:
                 det = stage if (t_zh == "刷体力" and stage) else d_zh
                 steps.append({"title": t_zh, "status": "done", "detail": det, "at": done_by_name[raw_t]})
+            elif raw_t in skipped_names:
+                det = (f"已跳过（{null_cands} 未开放）" if null_cands else "已跳过（无关卡开放）") if t_zh == "刷体力" else (f"{d_zh}（已跳过）" if d_zh else "已跳过")
+                steps.append({"title": t_zh, "status": "pending", "detail": det, "at": 0})
             else:
                 det = stage if (t_zh == "刷体力" and stage) else d_zh
                 steps.append({"title": t_zh, "status": "pending", "detail": det, "at": 0})
@@ -720,7 +737,7 @@ def _parse_live_step(script: str, log_text: str) -> dict:
                     title, detail = "启动登录", ""
                 elif any(k in low for k in ("open_daily", "daily progress", "daily points", "活跃度")):
                     title, detail = "领奖励", "核对活跃"
-                elif any(k in low for k in ("claim", "mail", "podcast", "battle_pass", "领奖", "战令")):
+                elif any(k in low for k in ("claim", "mail", "podcast", "battle_pass", "battle pass", "领奖", "战令")):
                     title, detail = "领奖励", "日常/邮件/战令"
                 else:
                     continue
@@ -990,7 +1007,7 @@ def _earliest_log_ts(log_text: str, now_i: int) -> int:
             ts = _parse_log_ts(m.group(1))
         elif m := _RE_OKWW_LINE.match(line):
             ts = _parse_log_ts(m.group(1))
-        if ts and now_i - 10800 <= ts <= now_i + 60:
+        if ts and now_i - 10800 <= ts <= now_i:
             if not best or ts < best:
                 best = ts
     return best

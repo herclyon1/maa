@@ -98,11 +98,14 @@ lists the stopped shifts with the reason (`report_line`).
 """
 from __future__ import annotations
 
+import email.utils
 import hashlib
 import json
 import logging
 import os
 import re
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -139,6 +142,96 @@ _FMT = "%Y-%m-%d %H:%M"
 
 _cache: dict = {"sig": None, "keys": None}
 _stages_cache: dict = {"sig": None, "codes": None}
+_STAGE_ACT_ENDPOINTS = (
+    ("https://api.maa.plus/MaaAssistantArknights/api/gui/StageActivityV2.json", "StageActivityV2.json"),
+    ("https://api2.maa.plus/MaaAssistantArknights/api/gui/StageActivityV2.json", "StageActivityV2.json.api2"),
+)
+
+
+def _fetch_stage_activity(url: str, headers: dict[str, str], timeout: float = 6.0) -> tuple[int, bytes, dict[str, str]]:
+    """Conditional HTTP GET for MAA StageActivityV2.json; returns (status, body, lower-cased headers)."""
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            return int(resp.status), resp.read(), hdrs
+    except urllib.error.HTTPError as exc:
+        if exc.code == 304:
+            return 304, b"", {}
+        raise
+
+
+def _sync_stage_activity_cache(maa_dir) -> bool:
+    """Pull newer upstream StageActivityV2.json + refresh MAA's etag/last_modified before patching.
+
+    Why (2026-12-07 21:30 evening shift): MAA launches with If-None-Match from cache/etag.json;
+    when upstream updates StageActivityV2.json mid-day, MAA receives HTTP 200 at startup and
+    overwrites cache/gui/StageActivityV2.json right before GetFightStage, wiping our DS-2 entry.
+    Pre-syncing and updating etag/last_modified makes MAA get 304 Not Modified and keep DS-2 intact.
+    """
+    cache_dir = Path(maa_dir) / "cache"
+    etag_path = cache_dir / "etag.json"
+    lm_path = cache_dir / "last_modified.json"
+    if not etag_path.is_file():
+        return False
+    try:
+        etags = json.loads(etag_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(etags, dict):
+            return False
+    except (OSError, ValueError):
+        return False
+    try:
+        lms = json.loads(lm_path.read_text(encoding="utf-8-sig")) if lm_path.is_file() else {}
+        if not isinstance(lms, dict):
+            lms = {}
+    except (OSError, ValueError):
+        lms = {}
+
+    gui_dir = cache_dir / "gui"
+    updated = False
+    for url, fname in _STAGE_ACT_ENDPOINTS:
+        if fname != "StageActivityV2.json" and url not in etags and not (gui_dir / fname).is_file():
+            continue
+        hdrs = {"User-Agent": "MaaAssistantArknights/relay-sync"}
+        if isinstance(etags.get(url), str) and etags[url].strip():
+            hdrs["If-None-Match"] = etags[url].strip()
+        if isinstance(lms.get(url), str) and lms[url].strip():
+            try:
+                dt = datetime.fromisoformat(lms[url].strip())
+                hdrs["If-Modified-Since"] = email.utils.format_datetime(dt.astimezone(timezone.utc), usegmt=True)
+            except ValueError:
+                pass
+        try:
+            status, body, rh = _fetch_stage_activity(url, hdrs)
+        except Exception as exc:  # noqa: BLE001 - best-effort pre-sync, never block offline shift
+            log.debug("关卡门：预同步 %s 跳过（%s: %s）", fname, type(exc).__name__, exc)
+            continue
+        if status != 200 or not body:
+            continue
+        try:
+            parsed = json.loads(body.decode("utf-8-sig"))
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        try:
+            gui_dir.mkdir(parents=True, exist_ok=True)
+            config.atomic_write_text(gui_dir / fname, body.decode("utf-8-sig"))
+            if rh.get("etag"):
+                etags[url] = rh["etag"].strip()
+            if rh.get("last-modified"):
+                try:
+                    dt_lm = email.utils.parsedate_to_datetime(rh["last-modified"]).astimezone(timezone.utc)
+                    lms[url] = dt_lm.isoformat()
+                except (TypeError, ValueError):
+                    pass
+            config.atomic_write_text(etag_path, json.dumps(etags, ensure_ascii=False, indent=2) + "\n")
+            config.atomic_write_text(lm_path, json.dumps(lms, ensure_ascii=False, indent=2) + "\n")
+            updated = True
+            log.info("关卡门：已预同步上游活动表并刷新 ETag → %s", gui_dir / fname)
+        except OSError as exc:
+            log.debug("关卡门：写入预同步活动表失败（%s）：%s", fname, exc)
+    return updated
 
 
 # ---------- MAA's task names ----------
@@ -176,7 +269,7 @@ def load_keys(maa_dir) -> tuple[frozenset | None, str]:
     return _cache["keys"], ""
 
 
-def ensure_sidestory_stage_task(stage: str, maa_dir, *, now: datetime | None = None) -> tuple[bool, str]:
+def ensure_sidestory_stage_task(stage: str, maa_dir, *, now: datetime | None = None, sync_remote: bool = False) -> tuple[bool, str]:
     """Ensure missing `<PREFIX>-N` SideStory navigation tasks and active StageActivityV2 entry exist.
 
     MAA's hot-update `DS.json` / `StageActivityV2.json` often only ships the last 3 farming
@@ -260,6 +353,9 @@ def ensure_sidestory_stage_task(stage: str, maa_dir, *, now: datetime | None = N
             except OSError as exc:
                 log.debug("关卡门：写入活动导航补全文件失败（%s -> %s）：%s", code, target, exc)
                 log.warning("关卡门：写入活动关 %s 导航补全文件失败", code, exc_info=True)
+
+    if sync_remote:
+        _sync_stage_activity_cache(maa_dir)
 
     cur, act_written, gui_dir = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ), "", Path(maa_dir) / "cache" / "gui"
     for name in ("StageActivityV2.json", "StageActivityV2.json.api2"):
@@ -784,7 +880,7 @@ def step(cfg, notifier, now: datetime | None = None, *, busy=lambda: False,
                             for s in stages:
                                 if s:
                                     try:
-                                        ensure_sidestory_stage_task(s, cfg.maa_dir)
+                                        ensure_sidestory_stage_task(s, cfg.maa_dir, sync_remote=True)
                                     except Exception as exc:  # noqa: BLE001 - self-heal failure falls through to verdict
                                         log.warning("关卡门：自愈活动关导航失败（%s）：%s", s, exc)
                 problems, every = [], []

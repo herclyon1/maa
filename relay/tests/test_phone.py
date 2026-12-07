@@ -1695,16 +1695,36 @@ def _part_skland_reuse_and_live_progress():
         planned_titles = [t for t, _ in snapshot._okww_planned_steps()]
         # 模拟中继热重启后 _ACTIVE_RUN 清空且 snap 无 startTime：应从日志最早时间 09:21 恢复已跑时长(~51分)，绝不归零重算
         snapshot._ACTIVE_RUN.update(script="", started=0, queue="")
-        mon_snap = {"tasks": [{"task": {"info": {"name": "早班"}, "current": {"log": mon_log}},
-                               "items": [{"name": "OK-WW", "status": "running"}]}]}
+        mon_snap = {"tasks": [{"task": {"info": {"name": "早班", "status": "running"}, "current": {"log": mon_log},
+                               "scripts": {"order": [{"uid": "u1"}], "data": {"u1": {"info": {"name": "OK-WW", "status": "运行"}}}}}}]}
         mon_live = snapshot.live_run_progress(runtime_procs=["ok-ww"], automas_snap=mon_snap, now=mon_dt)
         snapshot._ACTIVE_RUN.update(script="", started=0, queue="")
         check("周一鸣潮周本优先顺序、领奖励不抢跑启动登录且热重启不归零计时",
               ([(s["title"], s["status"]) for s in mon_steps["steps"]], mon_est >= 2100,
-               planned_titles[:3], (mon_live or {}).get("elapsed_sec", 0) >= 3000),
+               planned_titles[:3], (mon_live or {}).get("elapsed", 0) >= 3000),
               ([("启动登录", "done"), ("刷体力", "done"), ("刷聚落", "done"),
                 ("领奖励", "done"), ("周常乐园", "running"), ("周本", "pending")], True,
                ["启动登录", "周本", "刷体力"], True))
+
+        # 回归 2026-12-07 晚班：MAA 日志 GetFightStage selected null + 任务跳过时，绝不显示「刷体力 · null」，而是明写跳过原因
+        null_log = (
+            '[2026-12-07 21:30:58.005][INF][TaskQueueViewModel] <2> Index 0, Type "StartUp", Name 开始唤醒, IsEnable true\n'
+            '[2026-12-07 21:30:58.016][INF][TaskQueueViewModel] <2> Index 1, Type "Fight", Name 理智任务, IsEnable true\n'
+            '[2026-12-07 21:30:58.017][INF][FightTaskUserControlModel] <2> GetFightStage: from ["DS-2"], selected null\n'
+            '[2026-12-07 21:30:58.017][INF][TaskQueueViewModel] <2> 关卡计划内没有当日开放的关卡\n'
+            '[2026-12-07 21:30:58.018][INF][TaskQueueViewModel] <2> 理智作战: 理智任务 任务跳过\n'
+            '[2026-12-07 21:30:58.019][INF][TaskQueueViewModel] <2> Index 2, Type "Infrast", Name 基建换班, IsEnable true\n'
+            '[2026-12-07 21:30:58.061][INF][TaskQueueViewModel] <2> 开始任务: 开始唤醒\n'
+            '[2026-12-07 21:31:41.835][INF][TaskQueueViewModel] <2> 完成任务: 开始唤醒\n'
+            '[2026-12-07 21:32:17.333][INF][TaskQueueViewModel] <2> 开始任务: 基建换班\n'
+            '[2026-12-07 21:32:51.719][INF][TaskQueueViewModel] <2> 当前设施: 发电站 02\n'
+        )
+        null_steps = snapshot._parse_live_step("MAA", null_log)
+        check("MAA selected null 跳过刷体力不显示字面 null",
+              ([(s["title"], s["status"], s["detail"]) for s in null_steps["steps"]],
+               snapshot._maa_stage_with_type("null")),
+              ([("启动登录", "done", ""), ("刷体力", "pending", "已跳过（DS-2 未开放）"),
+                ("基建", "running", "换班 · 发电站 02")], ""))
     finally:
         if old_am is None:
             os.environ.pop("ARK_AUTOMAS_DIR", None)

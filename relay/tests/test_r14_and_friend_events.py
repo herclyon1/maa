@@ -1246,6 +1246,40 @@ def _part_sidestory_early_stage_autonav_and_expiry_1203():
           (healed_sa, sa_healed_vals),
           (True, ["DS-8", "DS-7", "DS-6", "DS-2"]))
 
+    # 回归 2026-12-07 晚班：上游中午热更 StageActivityV2.json 后，ensure(..., sync_remote=True) 先按旧 ETag 同步新表、
+    # 刷新 cache/etag.json 与 cache/last_modified.json 并当场补回 DS-2，避免 MAA 启动时拿到 200 覆写掉 DS-2
+    etag_path = maa_dir / "cache" / "etag.json"
+    lm_path = maa_dir / "cache" / "last_modified.json"
+    sa_url = "https://api.maa.plus/MaaAssistantArknights/api/gui/StageActivityV2.json"
+    etag_path.write_text(json.dumps({sa_url: '"old-etag"'}), encoding="utf-8")
+    lm_path.write_text(json.dumps({sa_url: "2026-12-02T09:24:27+00:00"}), encoding="utf-8")
+    fetch_calls = []
+    orig_fetch = stagegate._fetch_stage_activity
+    def _fake_fetch(url, headers, timeout=6.0):
+        fetch_calls.append((url, headers.get("If-None-Match")))
+        if url == sa_url and headers.get("If-None-Match") == '"old-etag"':
+            return 200, json.dumps(stage_act, ensure_ascii=False).encode("utf-8"), {
+                "etag": '"6b1656aa-2860"',
+                "last-modified": "Mon, 07 Dec 2026 06:48:10 GMT",
+            }
+        return 304, b"", {}
+    stagegate._fetch_stage_activity = _fake_fetch
+    try:
+        synced_ok, _ = stagegate.ensure_sidestory_stage_task("DS-2", maa_dir, now=t_mid, sync_remote=True)
+        etags_after = json.loads(etag_path.read_text(encoding="utf-8"))
+        lms_after = json.loads(lm_path.read_text(encoding="utf-8"))
+        sa_sync_vals = [s.get("Value") for s in json.loads(sa_path.read_text(encoding="utf-8"))["Official"]["sideStoryStage"]["DS"]["Stages"]]
+        # 第二次（模拟 MAA 启动前再检）：带上新 ETag 收到 304，DS-2 保持完好
+        synced_304, _ = stagegate.ensure_sidestory_stage_task("DS-2", maa_dir, now=t_mid, sync_remote=True)
+        sa_after_304 = [s.get("Value") for s in json.loads(sa_path.read_text(encoding="utf-8"))["Official"]["sideStoryStage"]["DS"]["Stages"]]
+    finally:
+        stagegate._fetch_stage_activity = orig_fetch
+        etag_path.unlink(missing_ok=True)
+        lm_path.unlink(missing_ok=True)
+    check("sync_remote pre-fetches new StageActivityV2, updates etag/last_modified and injects DS-2 before MAA boots",
+          (synced_ok, etags_after.get(sa_url), lms_after.get(sa_url), sa_sync_vals, synced_304, sa_after_304, fetch_calls[0][1], fetch_calls[1][1]),
+          (True, '"6b1656aa-2860"', "2026-12-07T06:48:10+00:00", ["DS-8", "DS-7", "DS-6", "DS-2"], False, ["DS-8", "DS-7", "DS-6", "DS-2"], '"old-etag"', '"6b1656aa-2860"'))
+
     # Expired DS group is never appended to StageActivityV2
     t_after_check = datetime(2026, 12, 16, 4, 5, tzinfo=SERVER_TZ)
     sa_path.write_text(json.dumps(stage_act, ensure_ascii=False), encoding="utf-8")
