@@ -308,6 +308,7 @@ FIELDS: dict[str, dict[str, str]] = {
         "ak_activity:*": "某个明日方舟活动开启提醒已发（键=活动唯一标识）",
         "alerted:*": "某天已经告警过的事（键=日期，值=告警标识列表）",
         "handled_boot": "这次开机里中继看到运行记录落账：{boot, at}（重启后同一次开机接着判关机；shutdown.note_handled）",
+        "relay_boot": "中继最近一次起来时这台机器的开机时刻（ISO）；同一次开机再起来、赶上在忙，动 AUTO-MAS 的开机步骤挪到闲下来做（selfupdate_idle.started_before）",
         "relay_poweroff": "中继自己发出关机命令的时刻（看门服务代发停止前状态时据此认出是中继自己关的机；取消倒计时清掉；shutdown.relay_poweroff_recorded）",
         "relay_poweroff_why": "中继自己关机的原因：{why, shift, due, finished, at}（哪一班、几点跑完；最后一跳心跳带给 App；取消倒计时清掉；shutdown.poweroff_note）",
         "shutdown_forfeit": "哪一班不再自动关机：{shift, why, at}（只在本班关机倒计时被 1075 人工取消、或发出 10 分钟没关下去时写入：shutdown._give_up_poweroff；补跑、游戏更新只暂缓关机不写；下一班照常关机）",

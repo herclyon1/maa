@@ -1873,6 +1873,8 @@ def _part_manifest_covers_tree():
         copy = Path(tmp) / "relay"
         shutil.copytree(RELAY, copy,
                         ignore=shutil.ignore_patterns("tests", "state", "__pycache__"))
+        for d in ("scripts", "packaging"):   # requires 读部署脚本记的运行环境（make-manifest.py）
+            (Path(tmp) / d).symlink_to(RELAY.parent / d, target_is_directory=True)
         (copy / "zz_manifest_probe.py").write_text("# 临时探针，测完就删\n", encoding="utf-8")
         out = subprocess.run([sys.executable, "make-manifest.py"], cwd=copy,
                              capture_output=True, text=True)

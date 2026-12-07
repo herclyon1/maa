@@ -18,12 +18,19 @@ switches current.txt first, then `launch.py stop` and its own task run, so
 a helper start there only races that run (the task ignores the second, the mutex lets
 one relay through) and either one starts the folder just deployed (review round 9 #26).
 
+A start after a self-update counts itself in the state folder's REASON file (written by the
+relay before it switched, relay/ark_relay/features/selfupdate_idle.py): a new version that
+has not reached the main loop after MAX_STARTS starts is rolled back here, before it runs
+a third time - current.txt back to the version it came from, and the rollback floor
+(relay/pkg_layout.py PIN_FILE) on the broken one so the self-update does not install it again.
+
 A start (`launch.py` or `launch.py run`) that dies with a Python error (an import error, a
 broken .env, anything before the relay's log is open) leaves its traceback in START_ERROR in the data folder: the task runs
 pythonw.exe, which has no console, so the error was printed nowhere and the watchdog's
 alarm after 3 failed starts (ALERT_DOWN) said nothing about why. It puts the file's last lines into
 that alarm (packaging/watchdog/ark_watchdog.py START_ERROR).
 """
+import json
 import os
 import runpy
 import subprocess
@@ -43,6 +50,9 @@ TASK_TRIES = 3
 DATA = Path(os.environ.get("ARK_HOME") or r"C:\ProgramData\ark-relay")
 START_ERROR = "start-error.txt"         # packaging/watchdog/ark_watchdog.py reads its tail
 START_ERROR_MAX = 32_000                 # characters kept: the newest failures
+REASON = "restart-reason.json"          # relay/ark_relay/features/selfupdate_idle.py
+PIN_FILE = "rolled-back-from.txt"       # relay/pkg_layout.py
+MAX_STARTS = 2                          # a self-updated version gets this many starts to reach the main loop
 
 
 def _key(name):
@@ -94,6 +104,41 @@ def _code_folder(start: "bool | None" = None):
         newest = max(ok, key=lambda p: _key(p.name))
         print(f"launch.py: {exc}；这次（不是启动）用最新的完整版本目录 {newest.name}", file=sys.stderr)
         return newest
+
+
+def _write(path: Path, text: str) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def after_selfupdate(cur: Path, running=None) -> Path:
+    """The folder to start. A self-updated `cur` that has not reached the main loop (the
+    relay marks REASON ready there) is counted; past MAX_STARTS, and with the folder it
+    came from still complete, current.txt goes back to that folder and `cur` gets the
+    rollback floor. A start while the relay already runs (the mutex) is not counted: it
+    exits at once."""
+    reason = cur / "state" / REASON
+    try:
+        r = json.loads(reason.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return cur
+    if r.get("why") != "selfupdate" or r.get("ready") or r.get("to") != cur.name or (running or _main_running)():
+        return cur
+    r["starts"] = int(r.get("starts") or 0) + 1
+    back = APP / "versions" / str(r.get("from") or "")
+    if r["starts"] > MAX_STARTS and r.get("from") and (back / "app_main.py").is_file():
+        pin = cur / "state" / PIN_FILE
+        try:
+            floor = int(pin.read_text(encoding="ascii").strip() or 0)
+        except (OSError, ValueError):
+            floor = 0
+        _write(pin, f"{max(_key(cur.name)[0], floor)}\n")
+        _write(APP / "current.txt", back.name + "\n")
+        r["why"] = "rolled_back"
+        cur = back
+    _write(reason, json.dumps(r, ensure_ascii=False))
+    return cur
 
 
 def _main_running() -> bool:
@@ -189,6 +234,11 @@ def main() -> None:
     args, code = sys.argv[1:], None
     try:
         code = _code_folder()
+        if args in ([], ["run"]):
+            try:
+                code = after_selfupdate(code)
+            except Exception:  # the way back must never be what stops a start
+                record_start_error(args, code, traceback.format_exc())
         sys.path.insert(0, str(code))
         sys.argv[0] = str(code / "app_main.py")
         runpy.run_path(str(code / "app_main.py"), run_name="__main__")

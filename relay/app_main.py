@@ -121,13 +121,20 @@ def _packaged_selfupdate(log) -> bool:
         return False
     if not changed:
         return False
-    from ark_relay.features import errwatch  # noqa: PLC0415
+    from ark_relay.features import errwatch, selfupdate_idle  # noqa: PLC0415
+    # 新版起不来时 launch.py 从新版目录的 state 读到它、退回这一版
+    app = pkg_layout.app_root(HERE)
+    try:
+        new = pkg_layout.current(app)
+        selfupdate_idle.note_restart(app / "versions" / new / "state", HERE.name, new)
+    except (OSError, ValueError):
+        log.warning("读不出刚换上的版本，新版起不来时不会自动退回", exc_info=True)
     if errwatch.going_down():
         log.info("代码已更新，已切到新版本文件夹；中继正在停止，不重启，下次启动就是新版本：%s", "、".join(changed))
         return True
     log.info("%s: %s", SELF_UPDATE_LINE, "、".join(changed))
     try:
-        pkg_layout.restart_soon(pkg_layout.app_root(HERE))
+        pkg_layout.restart_soon(app)
     except Exception:
         log.exception("自更新后没能排上重启，退出后由看门服务拉起新版本")
     return True
@@ -300,11 +307,23 @@ class AppHost:
 
     def _main_after_selfupdate(self, cfg, engine, notifier, log) -> None:
         import boot_stages  # noqa: PLC0415
+        from ark_relay.features import selfupdate_idle  # noqa: PLC0415
         from ark_relay.features.automas_keeper import _loop  # noqa: PLC0415
         locked = getattr(self, "_locked", False)
+        again = selfupdate_idle.started_before(engine)
+
+        def touches_automas(name, fn):
+            """动 AUTO-MAS 的开机步骤：同一次开机再起来、赶上机器在忙，挪到闲下来那一下做。"""
+            if locked:
+                return
+            if again and (why := selfupdate_idle.why_not_now(engine)):
+                log.info("这次开机里中继是再起来的，%s：「%s」挪到闲下来再做", why, name)
+                selfupdate_idle.defer(name, fn)
+                return
+            fn()
+
         boot_stages._stage_flush_copies(notifier, log)
-        if not locked:
-            boot_stages._stage_patch_okww(cfg, notifier, log)
+        touches_automas("OK-WW 补丁", lambda: boot_stages._stage_patch_okww(cfg, notifier, log))
         if self._stop_in_boot(log):
             return
         if not locked:
@@ -325,19 +344,16 @@ class AppHost:
             return
         # AUTO-MAS answers from here on; before the pre-update, which can take the
         # boot window up to the queue time (stagegate.py, "Where it runs").
-        if not locked:
-            boot_stages._stage_stagegate(engine, log)
+        touches_automas("开机关卡门", lambda: boot_stages._stage_stagegate(engine, log))
         if self._stop_in_boot(log):
             return
-        if not locked:
-            boot_stages._stage_endfield_start(cfg, notifier, log)
+        touches_automas("终末地开游戏方式", lambda: boot_stages._stage_endfield_start(cfg, notifier, log))
         if self._stop_in_boot(log):
             return
         boot_stages._stage_selfcheck(cfg, notifier, log)
         if self._stop_in_boot(log):
             return
-        if not locked:
-            boot_stages._stage_preupdate(cfg, notifier, log)
+        touches_automas("预更新", lambda: boot_stages._stage_preupdate(cfg, notifier, log))
         if self._stop_in_boot(log):
             return
         if not locked:
@@ -361,6 +377,9 @@ class AppHost:
             boot_stages._stage_annihilation(engine, notifier, log)
         if self._stop_in_boot(log):
             return
+        if pkg_layout.app_root(HERE) is not None:
+            engine._apply_update = lambda: _packaged_selfupdate(log)
+        selfupdate_idle.mark_ready(cfg.state_dir, HERE.name)
         _loop(self, cfg, engine, notifier, inbox, collect, deferred, log)
 
 

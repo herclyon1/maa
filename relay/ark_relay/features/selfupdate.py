@@ -224,6 +224,32 @@ def take_failure(root: Path) -> dict | None:
     return _take_note(_failure_path(root))
 
 
+def _requires_gap(root: Path, manifest: dict) -> list[str]:
+    """清单 requires 记的运行环境和本机对不上的地方（make-manifest.py 写）：Python 版本、依赖包版本、
+    版本目录外面那几个文件（launch.py 等，安装版才查）。自更新只送版本目录里的代码，这些得从 Mac 整套部署。"""
+    import importlib.metadata  # noqa: PLC0415
+    import platform  # noqa: PLC0415
+    req = manifest.get("requires")
+    if not isinstance(req, dict):
+        return []
+    gaps = []
+    if (py := req.get("python")) and py != platform.python_version():
+        gaps.append(f"Python {platform.python_version()} → {py}")
+    for name, ver in (req.get("packages") or {}).items():
+        try:
+            have = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            have = "没装"
+        if have != ver:
+            gaps.append(f"{name} {have} → {ver}")
+    if root.parent.name == "versions":
+        for rel, sha in (req.get("appfiles") or {}).items():
+            f = root.parent.parent / rel
+            if not f.is_file() or hashlib.sha1(f.read_bytes()).hexdigest() != sha:
+                gaps.append(f"{rel} 不是这一版要的")
+    return gaps
+
+
 def _record_failure(root: Path, reason: str, remote: int, local: int, pending: list[str]) -> None:
     try:
         _atomic_write(_failure_path(root), json.dumps({
@@ -541,10 +567,15 @@ def check(root: Path, base_url: str = "", budget_s: float = BUDGET_SECONDS) -> l
                 else:
                     manifest = m
     if manifest is None:
-        log.warning("腾讯云上拿不到最新一次部署清单，本次不更新，下次开机再试")
-        _record_failure(root, "腾讯云桶上拿不到这次部署的清单（原因见日志），本次不更新；下次开机会再试", 0, local_ver, [])
+        log.warning("腾讯云上拿不到最新一次部署清单，本次不更新，闲下来或下次开机再试")
+        _record_failure(root, "腾讯云桶上拿不到这次部署的清单（原因见日志），本次不更新；闲下来或下次开机会再试", 0, local_ver, [])
         return []
     log.info("腾讯云上有新版 v%s（本机 v%s）", cos_ver, local_ver)
+    if gaps := _requires_gap(root, manifest):
+        log.warning("v%s 要的运行环境本机没有（%s），自更新送不到，要从 Mac 整套部署", cos_ver, "；".join(gaps))
+        _record_failure(root, "这一版要的运行环境本机没有（" + "；".join(gaps) + "），自更新送不到，要从 Mac 整套部署",
+                        cos_ver, local_ver, [])
+        return []
 
     remote_ver, files, s256 = _manifest_version(manifest), manifest["files"], manifest.get("sha256")
     if s256 is None:

@@ -727,6 +727,8 @@ def _part_selfupdate_atomic_sha256():
     with tempfile.TemporaryDirectory() as tmp:
         copy = Path(tmp) / "relay"
         shutil.copytree(RELAY, copy, ignore=shutil.ignore_patterns("tests", "state", "__pycache__"))
+        for d in ("scripts", "packaging"):   # requires 读部署脚本记的运行环境（make-manifest.py）
+            (Path(tmp) / d).symlink_to(RELAY.parent / d, target_is_directory=True)
         out = subprocess.run([sys.executable, "make-manifest.py"], cwd=copy, capture_output=True, text=True)
         check("生成器跑得起来", out.returncode, 0)
         man = json.loads((copy / "manifest.json").read_text(encoding="utf-8"))

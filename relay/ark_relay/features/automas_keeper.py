@@ -18,7 +18,7 @@ from pathlib import Path
 from ark_relay.core import winproc
 from ark_relay.core.config import atomic_write_bytes, SERVER_TZ
 from datetime import datetime, timedelta
-from ark_relay.features import procwatch, procwatch as wmi_diag, procwatch as shutdown_signs
+from ark_relay.features import procwatch, procwatch as wmi_diag, procwatch as shutdown_signs, selfupdate_idle
 from ark_relay.core import texts
 # Tests reach the loop's parts as <module>.automas_keeper / .day_roll / .dirwatch.
 automas_keeper = _sys.modules[__name__]
@@ -471,6 +471,12 @@ def _loop(svc, cfg, engine, notifier, inbox, collect, deferred_inbox, log) -> No
         except Exception:
             log.exception("本轮处理出错，继续")
         dayroll.check()
+        if selfupdate_idle.maybe(engine):
+            log.info("闲着换上了新版，主循环退出等重启")
+            keeper.stopping()
+            watch.stopping()
+            watch.close()
+            return
 
         # A 「暂停」 command that never got downloaded is the same as no command
         # at all - so a failed fetch has to be retried, every 5 minutes. One

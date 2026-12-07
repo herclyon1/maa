@@ -81,7 +81,8 @@ Shared parts live in `ark_relay/core/`, feature modules live flat in `ark_relay/
 | `queues.py` | 队列开关改写与终末地失败重试次数固定守护 |
 | `stagegate.py` | 明日方舟关卡导航可达性预检门 |
 | `selfcheck.py` | 开机 12 项自检、早晚班收工体检、运行输入留档与发版前误报回放闸 |
-| `selfupdate.py` | 按 `relay/manifest.json` 比对哈希自更新代码 |
+| `selfupdate.py` | 按 `relay/manifest.json` 比对哈希自更新代码；清单 `requires` 记的运行环境本机没有就不更新，等 Mac 整套部署 |
+| `selfupdate_idle.py` | 在线空闲自更新：机器从忙变闲那一下问 COS 有没有新版、有就换上重启；换版前记原因，新版起不来 `packaging/launch.py` 自动退回；同一次开机再起来赶上在忙，动 AUTO-MAS 的开机步骤挪到闲下来做 |
 | `shutdown.py` | 早晚班收工自动关机显式有限状态机（`ShutdownFSM` / `ShutdownExecutionFSM`）与系统事件 1075 取消关机群报 |
 | `collector_maa.py` | 明日方舟 MAA 运行日志与掉落解析 |
 | `collector_maaend.py` | 终末地 MaaEnd 历史日志与框架日志任务轨迹解析 |
