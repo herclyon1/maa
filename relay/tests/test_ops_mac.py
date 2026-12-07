@@ -419,7 +419,7 @@ def _part_wingui_guards():
             (target / "state.db").write_bytes(state)
         if not isinstance(state, dict):
             return
-        statestore._open_conn(target / "state.db", init=True).close()
+        statestore._create_db(target / "state.db")
         store = statestore.StateStore(target)
         for sec, kv in state.items():
             for k, v in kv.items():

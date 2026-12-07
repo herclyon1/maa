@@ -537,17 +537,13 @@ def _connect(target: str, **kw) -> sqlite3.Connection:
     return conn
 
 
-def _open_conn(db_path: Path, *, init: bool = False) -> sqlite3.Connection:
-    """打开单文件 SQLite WAL 连接，强制配置 WAL 模式、5 秒忙等和 FULL 落盘同步。"""
+def _open_conn(db_path: Path) -> sqlite3.Connection:
+    """打开单文件 SQLite WAL 连接，强制配置 WAL 模式、5 秒忙等和 FULL 落盘同步（库要已经在：_create_db）。"""
     conn = _connect(str(db_path))
     try:
         conn.execute("PRAGMA synchronous=FULL")
         key = str(db_path)
-        if init:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("CREATE TABLE IF NOT EXISTS kv (section TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (section, key))")
-            _DB_INITIALIZED.add(key)
-        elif key not in _DB_INITIALIZED:
+        if key not in _DB_INITIALIZED:
             row = conn.execute("PRAGMA journal_mode").fetchone()
             if not (row and str(row[0]).lower() == "wal"):
                 conn.execute("PRAGMA journal_mode=WAL")
@@ -556,6 +552,23 @@ def _open_conn(db_path: Path, *, init: bool = False) -> sqlite3.Connection:
         conn.close()
         raise
     return conn
+
+
+def _create_db(db_path: Path) -> None:
+    """全新状态目录第一次写：库先在旁边建好 kv 表，再一步挂上 state.db 的名字（os.link 目标已在就失败）。
+    别的进程（两个实例同时起、外部脚本来读）永远看不到 0 字节或还没有 kv 表的半截库；两边同时建，后到的那份丢掉。"""
+    tmp = db_path.with_name(f"{db_path.name}.new-{os.getpid()}-{threading.get_ident()}")
+    conn = _connect(str(tmp))
+    try:
+        conn.execute("CREATE TABLE IF NOT EXISTS kv (section TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (section, key))")
+    finally:
+        conn.close()
+    try:
+        os.link(tmp, db_path)
+    except FileExistsError:
+        pass
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _open_conn_readonly(db_path: Path, *, immutable: bool = False) -> sqlite3.Connection:
@@ -716,7 +729,7 @@ class StateStore:
                         if data is None:
                             data = _read_kv_via_temp_snapshot(self.db_path)
                 else:
-                    conn = _open_conn(self.db_path, init=False)
+                    conn = _open_conn(self.db_path)
                     data = _read_kv(conn)
             except (sqlite3.DatabaseError, ValueError) as exc:
                 # A lock or a read-only folder is only ever an OperationalError; the rest is corruption.
@@ -805,14 +818,17 @@ class StateStore:
                 if st is not None and st.st_size == 0:
                     self._handle_corrupt(self.db_path, st.st_mtime, sqlite3.DatabaseError("state.db 长度为 0 字节（截断损坏）"))
                 self.dir.mkdir(parents=True, exist_ok=True)
-                existed, conn, data = st is not None, None, None
+                if st is None:
+                    _create_db(self.db_path)
+                conn, data = None, None
                 for wait in (*LOCK_WAITS, None):
                     c = None
                     try:
-                        c = _open_conn(self.db_path, init=not existed)
+                        c = _open_conn(self.db_path)
                         c.execute("BEGIN IMMEDIATE")
-                        # 确认现有库结构与数据完好（若库损坏这里立即抛 DatabaseError 并回滚，绝不覆写）
-                        data = _read_kv(c) if existed else {sec: {} for sec in SECTIONS}
+                        # 确认现有库结构与数据完好（若库损坏这里立即抛 DatabaseError 并回滚，绝不覆写）；
+                        # 刚建的库也照读：同时起的另一个实例可能已经先写进去了
+                        data = _read_kv(c)
                         conn = c
                         break
                     except (sqlite3.DatabaseError, ValueError) as exc:
