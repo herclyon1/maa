@@ -135,6 +135,26 @@ def _part_core_modules():
     check("401 响应抛出且立即清空 _synced/_synced_at 缓存",
           (threw_401, skland._synced is False and skland._synced_at == 0.0), (True, True))
 
+    # 3a'. 公开可注入 opener：调用方 set_opener 换掉，不再改模块里的函数；换回 None 走国内 opener
+    import gzip as _gz
+    class _Resp(io.BytesIO):
+        headers = {"Content-Encoding": "gzip"}
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    got_opener = []
+    skland.set_opener(lambda req, *, timeout, pin_ip="", peer_out=None: (got_opener.append(timeout), _Resp(_gz.compress(b'{"code": 0}')))[1])
+    try:
+        via_set = skland._open(urllib.request.Request("https://zonai.skland.com/api/v1/x"))
+    finally:
+        skland.set_opener(None)
+    seen_peer_out.clear()
+    try:
+        skland._open(urllib.request.Request("https://zonai.skland.com/api/v1/test"))
+    except skland.SklandError:
+        pass
+    check("set_opener 注入的 opener 被用上（gzip 照解）、换回 None 又走国内 opener",
+          (via_set, got_opener, any(seen_peer_out), callable(skland.direct_opener)), ({"code": 0}, [skland._TIMEOUT], True, True))
+
     # 3b. bindings 缺 data 抛 SklandError（不裸炸 KeyError）
     skland._synced_cred = lambda c: c
     skland.sign_headers = lambda *_a, **_k: {}

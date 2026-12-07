@@ -116,23 +116,42 @@ def _read(resp) -> dict:
     return json.loads(raw.decode("utf-8"))
 
 
+def direct_opener(req, *, timeout: float, pin_ip: str = "", peer_out: "list[str] | None" = None):
+    """直连的 opener：urllib 原样发，不走国内名单和换边缘节点（pin_ip 不用）。
+    给不在游戏机上跑、也不想装中继依赖的调用方（Mac 上的 ark-mastery）用：skland.set_opener(skland.direct_opener)。"""
+    _ = pin_ip, peer_out
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+# 发请求用的 opener：(req, *, timeout, pin_ip, peer_out) -> 响应（with 用）。None＝中继自己的
+# needtable.open_domestic_url（国内名单＋换边缘节点）；别的调用方用 set_opener 换，不再改模块里的函数。
+_OPENER: list = [None]
+
+
+def set_opener(opener) -> None:
+    """换掉发请求用的 opener（None 换回默认的国内 opener）。"""
+    _OPENER[0] = opener
+
+
 def _open(req: urllib.request.Request) -> dict:
     """Send one request (retrying transient failures and rotating away from broken
     CDN edge IPs). A 4xx/5xx keeps Skland's own {"code", "message"} body: it is
     the only clue to what went wrong (10001 / 10003 come back as 403 / 401), and
     urllib's bare HTTPError dropped it, so the log and the phone tile said only
     「HTTP Error 403」 (audit s6 #5)."""
-    from ark_relay.features.needtable import open_domestic_url  # noqa: PLC0415
+    if (open_url := _OPENER[0]) is None:
+        from ark_relay.features.needtable import open_domestic_url  # noqa: PLC0415
+
+        def open_url(r, *, timeout, pin_ip, peer_out):
+            return open_domestic_url(r, timeout=timeout, pin_ip=pin_ip, opener=urllib.request.urlopen,
+                                     peer_out=peer_out)
 
     url, safe_url = req.full_url, req.full_url.split("?", 1)[0]
     tried_ips, pin_ip, attempt = set(), "", 0
     while True:
         peer_box = [""]
         try:
-            with open_domestic_url(
-                req, timeout=_TIMEOUT, pin_ip=pin_ip, opener=urllib.request.urlopen,
-                peer_out=peer_box,
-            ) as r:
+            with open_url(req, timeout=_TIMEOUT, pin_ip=pin_ip, peer_out=peer_box) as r:
                 if not peer_box[0]:
                     peer_box[0] = netretry.response_peer_ip(r)
                 return _read(r)
