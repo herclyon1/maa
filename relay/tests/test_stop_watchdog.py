@@ -668,8 +668,8 @@ def _part_maaend_watchdog_startup_lines():
             self.t = 1000.0
             self.snap = snap
             self.procs = procs_for(pid)
-            self.lines = 0
-            self.stamp = "2026-11-26 09:00:05"
+            self.lines = self.steps = 0
+            self.last_step = "2026-11-26 09:00:05"
             self.killed = []
             self.notes = _Notes()
             self.debug = tmpdir() / "debug"
@@ -684,10 +684,12 @@ def _part_maaend_watchdog_startup_lines():
                 kill=lambda p, img: self.killed.append(p) or (True, ""),
                 plugin_paths=lambda: paths, active=True)
 
-        def step(self, dt, *, new_lines=0):
+        def step(self, dt, *, new_lines=0, new_steps=None):
+            # 不指定时读到的行都算做成了步骤；new_steps=0 是日志在写、步骤没做成（原地重试）
             self.t += dt
             self.lines += new_lines
-            return self.dog.tick(self.lines, self.stamp)
+            self.steps += new_lines if new_steps is None else new_steps
+            return self.dog.tick(self.lines, self.steps, self.last_step)
 
         def stall(self, minutes=11):
             for _ in range(minutes):
@@ -763,6 +765,22 @@ def _part_maaend_watchdog_startup_lines():
     r.stall(minutes=12)
     check("真读不到日志：不杀", r.killed, [])
     check("真读不到日志：报盲报警", [t for t, _, _ in r.notes.sent], [texts.MAAEND_WATCH_BLIND])
+
+    print("\n[日志一直在写、步骤 10 分钟没做成一个（原地重试）→ 照样算卡住真杀；步骤还在做成就不杀]")
+    r = _Rig(snap=RUNNING, pid=PID1)
+    r.step(60, new_lines=40)
+    r.step(60, new_lines=10)                    # PID1 之后有步骤做成
+    for _ in range(9):
+        r.step(60, new_lines=30, new_steps=0)   # 每分钟写 30 行，没有一步做成
+    early = list(r.killed)
+    r.step(60, new_lines=30, new_steps=0)
+    check("日志在刷但 10 分钟没做成一步：真杀，原因写步骤",
+          (early, r.killed[:1], "分钟没有一个步骤做成（上一次做成是 09:00:05）" in r.notes.sent[0][1]), ([], [PID1], True))
+    r = _Rig(snap=RUNNING, pid=PID1)
+    r.step(60, new_lines=40)
+    for i in range(20):
+        r.step(60, new_lines=30, new_steps=1 if i % 4 == 0 else 0)   # 每 4 分钟做成一步（真日志最长隔 4 分 12 秒）
+    check("步骤隔几分钟做成一个：不杀", (r.killed, r.notes.sent), ([], []))
 
 
 if __name__ == "__main__":

@@ -981,7 +981,7 @@ def _part_maaend_recovered():  # noqa: C901
             self.dog = maaend_watchdog.Watchdog(
                 self.notes, self.debug, clock=lambda: self.t, snapshot=lambda: RUNNING,
                 processes=lambda: list(PROCS), kill=self._kill, plugin_paths=lambda: {}, active=True)
-            self.dog.tick(1, "")                          # first sight of this MaaEnd
+            self.dog.tick(1, 1, "")                          # first sight of this MaaEnd
 
         def _kill(self, pid, image):
             self.killed.append((pid, image))
@@ -991,7 +991,7 @@ def _part_maaend_recovered():  # noqa: C901
             new = datetime(2026, 10, 1, hh, mm, ss)
             self.t += (new - self.wall).total_seconds()
             self.wall = new
-            return self.dog.tick(1, "")
+            return self.dog.tick(1, 1, "")
 
     print("[finished, did not exit -> left to AUTO-MAS (v5.7.0-beta.2): no kill, no send, no WARNING]")
     h, sd = watch()

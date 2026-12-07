@@ -26,7 +26,7 @@ from ark_relay.features import handle, handle as missed
 from ark_relay.features import modes
 from ark_relay.features import selfcheck as tape
 from ark_relay.core import plan
-from ark_relay.features import report
+from ark_relay.features import report, runwatch
 from ark_relay.features import shutdown
 from ark_relay.core.config import SERVER_TZ, Config, RunRecord
 from ark_relay.core.ledger import State
@@ -47,8 +47,8 @@ _SCRIPTS_CACHE: dict = {"at": -1e9, "val": False, "gen": 0}
 _SCRIPTS_CACHE_LOCK = threading.Lock()
 _SCRIPTS_TTL = 3.0
 # An OK-WW process whose log is older than this is hung and no longer counts as running
-# (_okww_up): eight times its longest quiet stretch at work, the 120 s wait_until.
-OKWW_QUIET_MIN = 15
+# (_okww_up); the number is in runwatch's one table of stall limits.
+OKWW_QUIET_MIN = runwatch.stall_min("OK-WW", "开着、日志不动")
 
 
 def forget_scripts_cache() -> None:
@@ -73,7 +73,7 @@ _TASK_DONE = {"success", "error", "cancelled"}
 _SNAP_TIMEOUT_CAP_S = 180.0
 _SNAP_TIMEOUT: dict = {"since": None, "capped_logged": False, "garbled_said": False}
 _SNAP_TIMEOUT_LOCK = threading.Lock()
-# Engine._gu_rerun_at / _gu_reran: written by the game-update thread, read by the tick.
+# Engine._gu_rerun_at: written by the game-update thread, read by the tick.
 _GU_LOCK = threading.Lock()
 _SNAP_STATE = threading.local()
 
@@ -834,10 +834,8 @@ class Engine:
             from ark_relay.features import commands, errwatch  # noqa: PLC0415
             try:
                 def _dispatch(name: str):
-                    with _GU_LOCK:      # read by the tick thread (shutdown._shift_overdue)
+                    with _GU_LOCK:      # read by the tick thread (shutdown._last_round_manual)
                         self._gu_rerun_at = datetime.now(tz=SERVER_TZ)
-                        # Which scripts the catch-up re-ran: shutdown._shift_overdue times them from here
-                        self._gu_reran = {*getattr(self, "_gu_reran", ()), name}
                     try:
                         return commands.run_script(name)
                     finally:
@@ -994,7 +992,7 @@ class Engine:
             if at is not None and (check := at + timedelta(minutes=ISSUED_STUCK_MIN)) > now:
                 return (check, "核对关机有没有关下去")
             return None
-        from ark_relay.features import activity, echofarm, essence, hardlock, makeup, runwatch  # noqa: PLC0415
+        from ark_relay.features import activity, echofarm, essence, hardlock, makeup  # noqa: PLC0415
         cands: list[tuple[datetime, str]] = []
         # Hard-locked (features/hardlock.py): wake every minute to put AUTO-MAS's timers back to
         # off and to judge the power-off again (debug mode's end and the 08:25 pre-cut window
@@ -1029,14 +1027,14 @@ class Engine:
             log.exception("算缺项核对的时刻出错，跳过")
         # A running queue is only visible through AUTO-MAS's own log and snapshot,
         # neither of which wakes the loop (runwatch.next_moments).
-        # A shift still lacking a record becomes overdue (shutdown._alarm_shift_overdue):
+        # A shift still lacking a record passes the shift cap (runwatch.check_overrun):
         # with no script running and AUTO-MAS silent, nothing else wakes the loop then.
         # A make-up dispatch that did not take is tried again after a gap, and one
         # that never produced a record is closed out after a while; both are
         # moments nothing else wakes the loop for.
         for label, probe in (
             ("算在跑巡查的时刻出错，跳过", lambda: runwatch.next_moments(self, now, self._scripts_running())),
-            ("算班次超时的时刻出错，跳过", lambda: shutdown.overdue_moments(self, now)),
+            ("算班次超时的时刻出错，跳过", lambda: runwatch.overdue_moments(self, now)),
             ("算补跑的时刻出错，跳过", lambda: [m for f in (makeup, activity, essence) if (m := f.next_moment(self.cfg.state_dir, now))]),
         ):
             try:
@@ -1122,16 +1120,15 @@ class Engine:
 
     def _run_watch(self, now: datetime | None = None) -> None:
         """Every timeout of each script, a script AUTO-MAS refused at its config check, and a
-        shift running past its planned end (runwatch)."""
-        from ark_relay.features import runwatch  # noqa: PLC0415
+        shift stuck, past a hard cap or without a result (runwatch)."""
         now = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
         if self._applog is None:
             self._applog = runwatch.AppLog(runwatch.applog_path(self.cfg.automas_dir))
         self._unsent_timeouts = runwatch.check_timeouts(self, self._unsent_timeouts + self._applog.poll(), now)
         self._unsent_skips = runwatch.check_config_skips(self, self._unsent_skips + self._applog.take_skips(), now)
         snap = _automas_snapshot() if config.IS_WINDOWS else None
-        if config.IS_WINDOWS:
-            runwatch.check_overrun(self, now, snap)
+        # 问不到 AUTO-MAS（snap 为 None）也要查：一班过了整班硬上限还没结果照样报
+        runwatch.check_overrun(self, now, snap)
         self._sync_live_hb(snap)
 
     def _sync_live_hb(self, snap=None) -> None:

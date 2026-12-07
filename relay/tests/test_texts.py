@@ -150,12 +150,12 @@ def text_samples() -> list[str]:
         t.attempt_timeout_body(1, 3, t1, t2),
         t.attempt_timeout_body(3, 3, t1, t2),
         t.attempt_timeout_body(0, 0, None, t2),
-        t.shift_overrun_body("早班", t0, datetime(2026, 10, 1, 13, 10), 220, 30, "MAA 完成、OK-WW 运行、MaaEnd 等待", "正在启动游戏..."),
-        t.own_turn_note("MaaEnd", datetime(2026, 11, 16, 10, 12), datetime(2026, 11, 16, 11, 47), 64, 30),
-        t.shift_no_result_body("早班", t0, datetime(2026, 10, 1, 12, 31), "MaaEnd", 180, 30),
-        t.shift_overrun_body("早班", t0, datetime(2026, 10, 1, 12, 31), 180, 30, "", "", 0),
-        t.shift_overrun_body("晚班", datetime(2026, 11, 8, 21, 30), datetime(2026, 11, 9, 1, 44), 21, 30, "MAA 运行", "", 7, started=datetime(2026, 11, 9, 0, 52, 21)),
-        t.shift_no_result_body("早班", t0, datetime(2026, 10, 1, 12, 31), "MaaEnd", 180, 30, 0),
+        t.shift_overrun_body("早班", t0, datetime(2026, 10, 1, 11, 49), "MAA 完成、OK-WW 运行、MaaEnd 等待", "正在启动游戏...",
+                             "OK-WW 这一次已跑 151 分钟，过了它一次最多给的 150 分钟（日志还在刷也算）"),
+        t.shift_no_result_body("早班", t0, datetime(2026, 10, 1, 14, 1), "MaaEnd", 300),
+        t.shift_overrun_body("早班", t0, datetime(2026, 10, 1, 14, 0), "", "", "整班已跑 300 分钟，过了一班最多给的 300 分钟"),
+        t.shift_overrun_body("晚班", datetime(2026, 11, 8, 21, 30), datetime(2026, 11, 9, 1, 44), "MAA 运行", "",
+                             "MAA 日志和任务状态已经 20 分钟没推进（20 分钟不动就算卡住）", started=datetime(2026, 11, 9, 0, 52, 21)),
         t.annihilation_off_body("明日方舟 · 剿灭"),
         t.alarm_hold_expired_body("这一轮没干完", "2026-11-24 21:20", True),
         t.alarm_hold_expired_body("这一轮没干完", "2026-11-24 21:20", False),
@@ -1406,10 +1406,9 @@ def _part_config_skip():
     e._run_watch(at(9, 34, 7))
     got = alarms(e)
     rows = [r for r in e.state.read_ledger("2026-10-16") if r["script"] == "MaaEnd"]
-    limit, _ = runwatch.planned_minutes(e, 9, 0, at(9, 0))
-    od_at = at(9, 0) + timedelta(minutes=limit + runwatch.OVERRUN_SLACK_MIN + 1)
+    od_at = at(9, 0) + timedelta(minutes=runwatch.SHIFT_HARD_CAP_MIN + 1)
     e._check_missed_runs(at(10, 34, 12))
-    shutdown._alarm_shift_overdue(e, od_at)
+    runwatch.check_overrun(e, od_at, None)
     v = shutdown.decide(e, at(9, 35))
     t2, b2 = core.format_daily("2026-10-16", e.state.read_ledger("2026-10-16"))
     e_re = build(sd=e.cfg.state_dir)

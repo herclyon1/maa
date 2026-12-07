@@ -24,14 +24,13 @@ import re
 import threading
 import time
 import zlib
-from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
 from ark_relay.core import config, maafw_parser, texts, winproc
-from ark_relay.core.config import SERVER_TZ
 # 阻塞终末地的弹窗文案常量（仅通过 maafw_parser 真实 OCR 命中计数，绝不从 param_.expected 误触发）
 from ark_relay.features.collector_maaend import AGREEMENT_TEXT, LOGGED_OUT_TEXT
+from ark_relay.features import runwatch
 
 log = logging.getLogger("ark.maaend_watchdog")
 cw_log = logging.getLogger("ark.collect_watch")
@@ -48,6 +47,8 @@ _STAMP = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)")
 _NOTIFY = "EventDispatcher::notify"
 _PREFILTER = "AutoCollect"
 _TASK_EVENT = "Tasker.Task."
+# 一个步骤做成：MaaFW 的这两种事件才算往下走了（日志在写不算，重试同一步时也一直在写）
+_STEP_DONE = ("[msg=Node.PipelineNode.Succeeded]", "[msg=Tasker.Task.Succeeded]")
 COALESCE_SECONDS = 2.0
 TICK_SECONDS = 60.0     # 无日志写入时的最长休眠周期，也是看门狗的心跳周期
 
@@ -56,7 +57,8 @@ RUNNING = "运行"
 MAAEND_EXE = "maaend.exe"
 GO_SERVICE = "go-service.exe"
 PLUGINS = (GO_SERVICE, "cpp-algo.exe")   # both live in <maaend>\agent\, started ~16 s after MaaEnd
-STALL_SECONDS = 10 * 60
+# 多久没有一个步骤做成就算卡住：从 runwatch 那一张卡住阈值表取（终末地 × 运行）
+STALL_SECONDS = runwatch.stall_min(SCRIPT, "运行") * 60
 PLUGIN_GRACE_SECONDS = 3 * 60      # 启动前 3 分钟插件可能尚未拉起，不判失踪
 GONE_CONFIRM_SECONDS = 60          # 插件缺席且日志停滞持续确认时长（秒）
 PLUGIN_GONE_STALL_SECONDS = 60     # 插件缺席时要求框架日志同步停滞至少 60 秒才判异常（绝不盲杀健康推进中的进程）
@@ -145,11 +147,8 @@ class Watchdog:
 
     def __init__(self, notifier, debug_dir, *, clock=time.monotonic, snapshot=_snapshot,
                  processes=_tasklist, kill=_taskkill, plugin_paths=_plugin_paths,
-                 active: "bool | None" = None, state_dir=None, wall=None):
+                 active: "bool | None" = None, state_dir=None):
         self.notifier, self.state_dir = notifier, state_dir
-        # Wall clock for the 「超时|MaaEnd|…」 mark (`clock` is monotonic): the machine's time,
-        # which runwatch.retry_clock reads on SERVER_TZ.
-        self.wall = wall or (lambda: datetime.now(tz=SERVER_TZ))
         self._killed: "dict | None" = None   # the last kill, until it is known whether MaaEnd went
         self.stderr = Path(debug_dir) / "go-service.stderr.log"
         # Plugins are only ended when they run from MaaEnd's own agent folder: trailing sep prevents agent2 match.
@@ -159,8 +158,11 @@ class Watchdog:
         self.active = config.IS_WINDOWS if active is None else active
         now = clock()
         self._lines: "int | None" = None
-        self._last_stamp = self._pid_stamp = self._crash = ""
-        self._progress_at = self._pid_seen_at = self._dialog_since = now
+        self._steps: "int | None" = None
+        self._last_step = self._crash = ""
+        # _progress_at：maafw.log 还在写（只给「插件不见了」用）；_step_at：上一次有步骤做成（判卡住用）。
+        # MaaFW 重试同一步时日志一直在写，日志在写不等于在往下走。
+        self._progress_at = self._step_at = self._pid_seen_at = self._dialog_since = now
         self._last_check = float("-inf")
         self._pid: "int | None" = None
         self._gone_since: "float | None" = None
@@ -191,8 +193,9 @@ class Watchdog:
         for kind in self._dialog_sightings:
             self._dialog_sightings[kind] = [] if drop_all else [t for t in self._dialog_sightings[kind] if t >= since]
 
-    def tick(self, lines_seen: int, last_stamp: str, agreement_seen: int = 0, logout_seen: int = 0) -> "str | None":
-        """单次巡检：`lines_seen` / `last_stamp` / `agreement_seen` / `logout_seen` 来自 Watcher。"""
+    def tick(self, lines_seen: int, steps_seen: int, last_step: str,
+             agreement_seen: int = 0, logout_seen: int = 0) -> "str | None":
+        """单次巡检：读到的行数、做成的步骤数和最后一次做成的时刻、两种弹窗的读到次数，都来自 Watcher。"""
         if not self.active:
             return None
         now = self.clock()
@@ -200,11 +203,11 @@ class Watchdog:
             if count > self._dialog_counts[kind]:
                 self._dialog_sightings[kind].append(now)
             self._dialog_counts[kind] = count
-        if lines_seen != self._lines or (last_stamp and last_stamp > self._last_stamp):
-            self._lines = lines_seen
-            if last_stamp and last_stamp > self._last_stamp:
-                self._last_stamp = last_stamp
-            self._progress_at = now
+        if lines_seen != self._lines:
+            self._lines, self._progress_at = lines_seen, now
+        if steps_seen != self._steps:
+            self._steps, self._step_at = steps_seen, now
+            self._last_step = max(self._last_step, last_step)
         if now - self._last_check < CHECK_EVERY_SECONDS:
             return None
         # What was read since the previous look belongs to whichever MaaEnd runs now when none
@@ -223,8 +226,8 @@ class Watchdog:
             self._checked_lines = None
             return None                 # 读不到 AUTO-MAS 快照：绝不盲杀
         if not _maaend_running(snap):
-            # Waiting or done: the 10 minutes start over once it is 「运行」 again.
-            self._progress_at, self._gone_since, self._checked_lines = now, None, lines_seen
+            # Waiting or done: the stall clock starts over once it is 「运行」 again.
+            self._progress_at, self._step_at, self._gone_since, self._checked_lines = now, now, None, lines_seen
             self._dialog_reset(now, drop_all=True)
             return None
         if (procs := self.processes()) is None:
@@ -242,7 +245,6 @@ class Watchdog:
             self._pid, self._pid_seen_at, self._gone_since, self._crash = pid, now, None, ""
             clean_idle = prev_pid is None and self._checked_lines is not None
             self._pid_lines = self._checked_lines if clean_idle else self._lines
-            self._pid_stamp = last_stamp or self._last_stamp
             self._dialog_reset(max(since_last, now - CHECK_EVERY_SECONDS)
                                if (clean_idle and since_last != float("-inf")) else now)
             self._err_offset, self._err_head = self._stderr_now()
@@ -254,7 +256,7 @@ class Watchdog:
             log.debug("看门狗：读不了开游戏助手的状态", exc_info=True)
             starting = False
         if starting:
-            self._pid_seen_at, self._progress_at, self._gone_since = now, now, None
+            self._pid_seen_at, self._progress_at, self._step_at, self._gone_since = now, now, now, None
             return None
         # one fault, one push: one hung MaaEnd, by its PID (forgotten once MaaEnd is gone)
         if pid in self._handled:
@@ -278,12 +280,12 @@ class Watchdog:
                         break
         except OSError:
             pass
-        # 综合崩溃日志、插件缺席+日志停滞、阻塞弹窗与 10 分钟静默判定是否真卡死：
+        # 综合崩溃日志、插件缺席+日志停滞、阻塞弹窗与步骤长时间没做成判定是否真卡死：
         # 彻底废除「满 3 分钟不见 go-service.exe 即盲杀」，仅当 go-service 缺席且日志同步停滞才处置；
         # 100% 保留 #187 协议更新与登录认证已失效弹窗提前结束逻辑。
         quiet_s = now - max(self._progress_at, self._pid_seen_at)
-        has_progress = (self._lines != self._pid_lines
-                        or (bool(self._last_stamp) and self._last_stamp > self._pid_stamp))
+        stuck_s = now - max(self._step_at, self._pid_seen_at)
+        has_progress = self._lines != self._pid_lines
         reason = None
         if self._crash:
             m = _CODE.search(self._crash)
@@ -307,13 +309,13 @@ class Watchdog:
                     if seen and seen[-1] - seen[0] >= AGREEMENT_AGAIN_SECONDS:
                         reason = fn()
                         break
-            if reason is None and quiet_s >= STALL_SECONDS:
+            if reason is None and stuck_s >= STALL_SECONDS:
                 if not has_progress:
                     # 这一趟一行日志都没读到：可能是目录变了或权限问题，只报读不到，绝不盲杀
                     if pid in self._blind:
                         return None
                     self._blind.add(pid)
-                    mins, pushed = int(quiet_s // 60), {}
+                    mins, pushed = int(stuck_s // 60), {}
                     try:
                         errs = self.notifier.send(
                             texts.MAAEND_WATCH_BLIND,
@@ -327,15 +329,12 @@ class Watchdog:
                     log.warning("看门狗读不到 maafw.log：MaaEnd（PID %s）运行 %d 分钟，一行都没读到，不判卡死",
                                 pid, mins, extra=pushed)
                     return texts.MAAEND_WATCH_BLIND
-                reason = texts.maaend_stall_reason(int(quiet_s // 60), last_stamp[11:19] if last_stamp else "")
+                reason = texts.maaend_stall_reason(int(stuck_s // 60), self._last_step[11:19])
         return None if reason is None else self._end(pid, procs, reason, now)
 
     def _end(self, pid: int, procs, reason: str, now: float) -> str:
         self._handled.add(pid)
         ok, why = self.kill(pid, "MaaEnd.exe")
-        if ok:
-            from ark_relay.features.maa_start_watchdog import mark_restart  # noqa: PLC0415
-            mark_restart(self.state_dir, "MaaEnd", self.wall())
         # Plugins left running (skipped or kill failed), in path form: the texts gate
         # refuses a bare English name or a PID.
         left = []
@@ -360,7 +359,7 @@ class Watchdog:
                 if not done:
                     log.warning("MaaEnd 的插件 %s（%s）没结束掉：%s", name, p, w)
                     left.append("agent\\" + name)
-        self._crash, self._gone_since, self._progress_at = "", None, now
+        self._crash, self._gone_since, self._progress_at, self._step_at = "", None, now, now
         self._dialog_reset(now, drop_all=True)
         title = texts.MAAEND_STUCK_KILLED if ok else texts.MAAEND_STUCK_KILL_FAILED
         body = texts.maaend_stuck_body(reason, ok, why, left=left)
@@ -391,8 +390,9 @@ class Watcher:
         # 两个日志流各自的游标状态（主目录 <maaend>/debug/maafw.log 与子代理目录），互不干扰
         self._main = SimpleNamespace(offset=0, tail="", last_mtime=0.0, read_baks=set())
         self._cpp = SimpleNamespace(offset=0, tail="", last_mtime=0.0, read_baks=set())
-        # 供看门狗读取：累计完整行数、最新时间戳与 #187 阻塞弹窗真实 OCR 命中次数（物理免疫 param_.expected）
-        self.lines_seen, self.last_stamp, self.agreement_seen, self.logout_seen = 0, "", 0, 0
+        # 供看门狗读取：累计完整行数、做成的步骤数和最后一次做成的时刻、#187 阻塞弹窗真实 OCR 命中次数（物理免疫 param_.expected）
+        self.lines_seen, self.agreement_seen, self.logout_seen = 0, 0, 0
+        self.steps_seen, self.last_step = 0, ""
         self._shots_broken = False       # 本趟任务截图排队异常仅告警一次
         self._read_err_warned: set[str] = set()  # 读日志异常按路径去重告警，恢复后清除
 
@@ -413,6 +413,10 @@ class Watcher:
         for line in lines:
             if _NOTIFY not in line:
                 continue
+            if any(m in line for m in _STEP_DONE):
+                self.steps_seen += 1
+                if (st := _STAMP.match(line)) and st.group(1) > self.last_step:
+                    self.last_step = st.group(1)
             if self.shots is not None and _TASK_EVENT in line:
                 try:
                     self.shots.on_line(line)    # 只入队，不阻塞等截图完成
@@ -523,12 +527,6 @@ class Watcher:
         text, rest = (raw.rstrip("\r\n"), "") if final else raw.rpartition("\n")[::2]
         if text:
             self.lines_seen += text.count("\n") + 1
-            for line in reversed(text.splitlines()):
-                if m := _STAMP.match(line):
-                    # 双目录并行写入时只往前推进最新时间戳，不让旧目录时间戳倒退
-                    if m.group(1) > self.last_stamp:
-                        self.last_stamp = m.group(1)
-                    break
         if track:
             st.offset, st.tail = offset + len(data), rest
         self.feed(text)
@@ -598,7 +596,7 @@ def start(cfg, notifier) -> bool:
                     cw_log.exception("盯采集日志出错，继续")
                 # 独立异常保护：看门狗异常绝不能停掉日志读取
                 try:
-                    dog.tick(w.lines_seen, w.last_stamp, w.agreement_seen, w.logout_seen)
+                    dog.tick(w.lines_seen, w.steps_seen, w.last_step, w.agreement_seen, w.logout_seen)
                 except Exception:
                     cw_log.exception("MaaEnd 卡死看门狗出错，继续")
         finally:

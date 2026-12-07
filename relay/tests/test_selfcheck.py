@@ -97,12 +97,12 @@ def _part_mc_system_fixes():
                       plugin_paths=lambda: {}, active=True)
     h = Lines()
     wd.log.addHandler(h)
-    dog.tick(1, "")
+    dog.tick(1, 1, "")
     (debug / "go-service.stderr.log").write_text("Exception 0xc0000005 0x0 0x0 0x0\n", encoding="utf-8")
     clock[0] += 31
-    dog.tick(2, "")
+    dog.tick(2, 2, "")
     clock[0] += 31
-    dog.tick(3, "")
+    dog.tick(3, 3, "")
     check("结束过一次", len(sent) >= 1, True)
     check("说了它还在", [lvl for lvl, m in h.recs if "命令说成功了" in m and "还在" in m], [logging.WARNING])
 

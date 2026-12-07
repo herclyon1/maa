@@ -172,7 +172,7 @@ def _part_wal_single_source():
         jmode = conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
         tables = sorted(r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'"))
     check("state.db 持久化 journal_mode 为 wal，新库只有 kv 一张表", (jmode, tables), ("wal", ["kv"]))
-    with contextlib.closing(statestore._open_conn(d_new / statestore.DB_FILE, init=False)) as c2:
+    with contextlib.closing(statestore._open_conn(d_new / statestore.DB_FILE)) as c2:
         jm = c2.execute("PRAGMA journal_mode").fetchone()[0].lower()
         bt = c2.execute("PRAGMA busy_timeout").fetchone()[0]
         sy = c2.execute("PRAGMA synchronous").fetchone()[0]
@@ -664,7 +664,7 @@ def _part_shutdown_fsm_16_priority_truth_table():
 
 
 def _part_runwatch_liveness_and_hardcap():
-    """runwatch 活跃度停滞检测 ＋ 单任务客观硬上限（不误报健康慢跑、不被污染基线掩盖真卡死、封顶死循环刷日志）。"""
+    """runwatch 卡住检测 ＋ 单脚本硬上限（不误报健康慢跑、卡住立刻报、死循环刷日志到硬上限也报）。"""
     from ark_relay.core import engine as eng_mod, texts
     from ark_relay.core.config import SERVER_TZ, Config
     from ark_relay.core.ledger import State
@@ -703,42 +703,38 @@ def _part_runwatch_liveness_and_hardcap():
                                  "data": {u: {"info": {"name": n, "status": s}} for u, (n, s) in zip(uids, scripts)}}},
         }]}
 
-    def overrun(planned: int, when: datetime, snapshot: dict) -> list:
-        """What a fresh engine pushes for `snapshot` at `when`, the plan being `planned` minutes."""
+    def overrun(when: datetime, snapshot: dict) -> list:
+        """What a fresh engine pushes for `snapshot` at `when`."""
         e, sent = mk_eng()
-        with mock.patch.object(runwatch, "planned_minutes", lambda *a: (planned, 7)):
-            runwatch.check_overrun(e, when, snapshot)
+        runwatch.check_overrun(e, when, snapshot)
         return sent
 
-    print("[1. 健康慢跑超过旧 7 天基线（60+30=90m），日志仍在推进且未达硬上限 -> 0 误报]")
-    sent1 = overrun(60, at(10, 45), snap("live-1", "2026-11-28 10:43:10 正在打周本第 2 轮...",
-                                         ("MAA", "完成"), ("OK-WW", "运行")))
-    check("健康慢跑（105m > 旧基线 90m，但日志 2 分钟前仍在推进且 < 150m 硬上限）：不误报", sent1, [])
+    print("[1. 健康慢跑：日志 2 分钟前还在推进、没到 OK-WW 150 分钟硬上限 -> 0 误报]")
+    sent1 = overrun(at(10, 45), snap("live-1", "2026-11-28 10:43:10 正在打周本第 2 轮...",
+                                     ("MAA", "完成"), ("OK-WW", "运行")))
+    check("健康慢跑（105 分钟，日志 2 分钟前仍在推进且 < 150 分钟硬上限）：不误报", sent1, [])
 
-    print("\n[2. 上周一异常长跑把旧基线拉高到 220m，今天脚本 09:20 卡死 25 分钟 -> 立刻报停滞不干等 13:10]")
-    sent2 = overrun(220, at(9, 45), snap("stall-1", "2026-11-28 09:20:00 卡在加载界面...",
-                                         ("MAA", "完成"), ("OK-WW", "运行")))
-    check("被上周一 220m 污染基线时，09:45 停滞 25 分钟仍立刻告警", len(sent2), 1)
-    check("告警正文说明停滞且过人话闸门（无术语「进程」）",
-          ("活跃度停滞检测" in sent2[0][1], texts.plain(sent2[0][1])), (True, []))
+    print("\n[2. 09:20 起日志不动，09:45 已 25 分钟 -> 立刻报卡住，不等任何历史基线]")
+    sent2 = overrun(at(9, 45), snap("stall-1", "2026-11-28 09:20:00 卡在加载界面...",
+                                    ("MAA", "完成"), ("OK-WW", "运行")))
+    check("09:45 日志停了 25 分钟：告警 1 次", len(sent2), 1)
+    check("告警正文说明卡住且过人话闸门",
+          ("OK-WW 日志和任务状态已经 25 分钟没推进（20 分钟不动就算卡住）" in sent2[0][1], texts.plain(sent2[0][1])), (True, []))
 
-    print("\n[3. 死循环刷屏日志超过单任务客观硬上限（OK-WW 150m）-> 即使日志每秒在更新仍强制告警]")
-    sent3 = overrun(220, at(11, 35), snap("loop-1", "2026-11-28 11:34:55 重试点击按钮中...", ("OK-WW", "运行")))
-    check("日志刷屏但超过 OK-WW 150m 客观硬上限 -> 强制告警", len(sent3), 1)
-    check("告警正文写明客观硬上限且过人话闸门",
-          ("客观硬上限触发" in sent3[0][1], texts.plain(sent3[0][1])), (True, []))
+    print("\n[3. 死循环刷屏日志超过单脚本硬上限（OK-WW 150 分钟）-> 日志每秒在更新也照报]")
+    sent3 = overrun(at(11, 35), snap("loop-1", "2026-11-28 11:34:55 重试点击按钮中...", ("OK-WW", "运行")))
+    check("日志刷屏但超过 OK-WW 150 分钟硬上限 -> 告警", len(sent3), 1)
+    check("告警正文写明硬上限且过人话闸门",
+          ("OK-WW 这一次已跑 155 分钟，过了它一次最多给的 150 分钟（日志还在刷也算）" in sent3[0][1], texts.plain(sent3[0][1])), (True, []))
 
-    print("\n[4. D-07 死循环刷屏短任务（计划 20m，deadline=50m）：超过活跃延展上限（+30m=80m）即告警，不干等到 90m 硬上限]")
+    print("\n[4. MAA 刷屏短任务：日志一直在推进就只按 MAA 自己 90 分钟硬上限报（不再有按历史耗时算的「活跃延展」）]")
     e4, sent4 = mk_eng()
-    with mock.patch.object(runwatch, "planned_minutes", lambda *a: (20, 7)):
-        # 10:10 = 70m（deadline 50m + 20m < +30m 延展上限）：健康慢跑仍不误报
-        runwatch.check_overrun(e4, at(10, 10), snap("spam-1", "2026-11-28 10:09:50 仍在正常打关...", ("MAA", "运行")))
-        check("D-07 延展宽限内（70m < 80m）健康慢跑不误报", sent4, [])
-        # 10:25 = 85m（超过 deadline 50m + 30m = 80m，仍低于 MAA 90m 硬上限）：立即告警
-        runwatch.check_overrun(e4, at(10, 25), snap("spam-1", "2026-11-28 10:24:55 正在重试点击...", ("MAA", "运行")))
-    check("D-07 超过活跃延展上限（85m >= 80m）即使日志刷屏也立即告警", len(sent4), 1)
-    check("D-07 告警正文说明活跃延展封顶且过人话闸门",
-          ("活跃延展封顶" in sent4[0][1], texts.plain(sent4[0][1])), (True, []))
+    runwatch.check_overrun(e4, at(10, 10), snap("spam-1", "2026-11-28 10:09:50 仍在正常打关...", ("MAA", "运行")))
+    runwatch.check_overrun(e4, at(10, 29), snap("spam-1", "2026-11-28 10:28:55 正在重试点击...", ("MAA", "运行")))
+    check("89 分钟、日志还在推进：不报", sent4, [])
+    runwatch.check_overrun(e4, at(10, 30), snap("spam-1", "2026-11-28 10:29:55 正在重试点击...", ("MAA", "运行")))
+    check("到 MAA 90 分钟硬上限：告警 1 次，正文过人话闸门",
+          (len(sent4), "MAA 这一次已跑 90 分钟" in sent4[0][1], texts.plain(sent4[0][1])), (1, True, []))
 
 
 def _part_cross_year_iso_timestamps():
@@ -1115,7 +1111,7 @@ def _part_corrupt_db_engine_shutdown_lifecycle():
     """⑦ 损坏 state.db 全链路主循环＋关机门禁：0 崩溃、08:30 GO_CUT 必软关机、常规班次 fail-closed、1075/超时照推、全中文人话。"""
     from ark_relay.core import engine as engine_mod, statestore, texts
     from ark_relay.core.config import SERVER_TZ
-    from ark_relay.features import hardlock, modes, preupdate, shutdown
+    from ark_relay.features import hardlock, modes, preupdate, runwatch, shutdown
 
     cap = _Cap("ark.statestore", "ark.modes", "ark.shutdown", "ark.engine",
                "ark.handle", "ark.stagegate", "ark.preupdate")
@@ -1215,9 +1211,11 @@ def _part_corrupt_db_engine_shutdown_lifecycle():
     print("\n[5. 损坏 state.db：班次无结果超时告警照常推 1 次（内存去重不刷屏、0 崩溃、过人话）]")
     eng4, _sd4, sent4, _poweroffs4 = _mk_corrupt_env(
         boot_at=t_boot_am, shutdown_on=False, report_before=False, morning_done=False)
-    t_overdue = datetime(2026, 11, 29, 13, 30, tzinfo=SERVER_TZ)
+    # 「一直没出结果」只由 runwatch 报（整班过了 SHIFT_HARD_CAP_MIN）；shutdown 自己不再报
+    t_overdue = datetime(2026, 11, 29, 9, 0, tzinfo=SERVER_TZ) + timedelta(minutes=runwatch.SHIFT_HARD_CAP_MIN + 1)
     shutdown.execute_tick(eng4, t_overdue)
-    shutdown.execute_tick(eng4, t_overdue + timedelta(minutes=1))
+    runwatch.check_overrun(eng4, t_overdue, None)
+    runwatch.check_overrun(eng4, t_overdue + timedelta(minutes=1), None)
     check("损坏 state.db 下班次超时告警准确推送 1 次且二轮内存去重不刷屏", len(sent4), 1)
     check("班次超时告警标题与正文全部过 texts.plain()",
           (texts.plain(sent4[0][0]), texts.plain(sent4[0][1])), ([], []))
@@ -1628,6 +1626,40 @@ def _part_evidence_import_error_shutdown():
           ("go", True, 1, True))
 
 
+def _part_two_instances_create_db():
+    """两个以上实例同时往空状态目录写（12-08 Claude B 并发探测撞到「no such table: kv」）：
+    谁都看不到半截库、不误当损坏、谁写的都在、旁边不留建库临时文件。"""
+    from ark_relay.core import statestore
+    print("\n[几个进程同时在空目录第一次写 state.db]")
+    child_py = (
+        f"import sys; sys.path.insert(0, {str(_RELAY)!r}); "
+        "from pathlib import Path; from ark_relay.core import statestore; "
+        "d, i = Path(sys.argv[1]), sys.argv[2]; print('READY', flush=True); sys.stdin.readline(); "
+        "st = statestore.StateStore(d); st.set('marks', f'report:{i}', i); print(statestore.StateStore(d).get('marks', f'report:{i}'))"
+    )
+    bad, missing, rounds, n = [], [], 6, 6
+    for r in range(rounds):
+        d = tmpdir(f"race-{r}-")
+        kids = [subprocess.Popen([sys.executable, "-B", "-c", child_py, str(d), str(i)], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for i in range(n)]
+        for k in kids:
+            k.stdout.readline()
+        for k in kids:        # 一起放：尽量同一时刻去建库
+            k.stdin.write("go\n")
+            k.stdin.flush()
+        for i, k in enumerate(kids):
+            out, err = k.communicate(timeout=60)
+            if k.returncode != 0 or out.strip() != str(i):
+                bad.append((r, i, k.returncode, (err.strip().splitlines() or [""])[-1][:160]))
+        got = statestore.StateStore(d).section("marks")
+        missing += [(r, i) for i in range(n) if got.get(f"report:{i}") != str(i)]
+        leftovers = sorted(p.name for p in d.iterdir() if ".new-" in p.name or ".corrupt" in p.name)
+        if leftovers:
+            bad.append((r, "leftovers", leftovers))
+    check(f"{rounds} 轮 × {n} 个进程：没有一个报错（含 no such table: kv）", bad, [])
+    check("谁写的都在库里", missing, [])
+
+
 def _part_wave2_no_stale_no_silence():
     """D-HIGH #25 / D-MED #36（12-05 wave2）：state.db 读不出不当空表、不退回 immutable=1 无视 -wal、
     首次即 ERROR（一下下的锁先等过去不报）；坏库备份带 -wal/-shm；不认识的分区记 WARNING；
@@ -1686,11 +1718,11 @@ def _part_wave2_no_stale_no_silence():
     real_open = statestore._open_conn
     tries = {"n": 0}
 
-    def flaky_open(path, *, init=False):
+    def flaky_open(path):
         tries["n"] += 1
         if tries["n"] == 1:
             raise sqlite3.OperationalError("database is locked")
-        return real_open(path, init=init)
+        return real_open(path)
 
     cap.rows.clear()
     with mock.patch.object(statestore, "_open_conn", flaky_open), \
@@ -1756,6 +1788,7 @@ def _part_wave2_no_stale_no_silence():
 if __name__ == "__main__":
     sys.exit(run_parts([
         _part_wal_single_source,
+        _part_two_instances_create_db,
         _part_fail_closed_corruption,
         _part_shutdown_fsm_16_priority_truth_table,
         _part_runwatch_liveness_and_hardcap,

@@ -152,11 +152,6 @@ def _write_ledger(state, day, rows):
                   for i, (s, a, b) in enumerate(rows)) + "\n", encoding="utf-8")
 
 
-def _edit_ledger(state, day, fn):
-    p = state.ledger_path(day); rows = [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines()]
-    fn(rows); p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"); return rows
-
-
 def _out(fn, *a, **k):
     buf = io.StringIO()
     try:
@@ -668,15 +663,15 @@ def _part_due_weekdays_and_deadlines():
     tue_me = lambda d: d["data"][MORNING_UID]["QueueItem"]["data"][MAAEND_ITEM]["Schedule"].update(Days=_without("Tuesday"))
     tue_off = lambda d: _timeset(d, MORNING_UID).update(Days=_without("Tuesday"))
     dues_t = lambda nw: {q["name"]: [x.strftime("%H:%M") for x in q["dues"]] for q in gameupdate._queues_today(am, nw)}
-    wtd = lambda nw: [(q["name"], hhmm) for q, hhmm, *_ in runwatch.overrun_moments(e, nw)]
-    pts = {"": contextlib.nullcontext, "rw": lambda: mock.patch.object(runwatch, "planned_minutes", lambda *a: (60, 0)),
+    wtd = lambda nw: [(q["name"], hhmm) for q, hhmm, _ in runwatch._latest_runs(e, nw)]
+    pts = {"": contextlib.nullcontext, "rw": contextlib.nullcontext,
            "tm": lambda: mock.patch.object(plan, "_tomorrow", lambda: at10(13, 12, 0))}
     wk_got = []
     for pt, fn, get in (
             ("", as_is, lambda: "早班" in (e.next_deadline(at10(12, 8, 59)) or (None, ""))[1]),
             ("", mon_off, lambda: "早班" in (e.next_deadline(at10(12, 8, 59)) or (None, ""))[1]),
-            ("rw", as_is, lambda: ("早班", "09:00") in wtd(at10(12, 12, 0))),
-            ("rw", mon_off, lambda: (("早班", "09:00") in wtd(at10(12, 12, 0)), ("晚班", "21:30") in wtd(at10(12, 12, 0)))),
+            ("rw", as_is, lambda: ("早班", "09:00") in wtd(at10(12, 22, 0))),
+            ("rw", mon_off, lambda: (("早班", "09:00") in wtd(at10(12, 22, 0)), ("晚班", "21:30") in wtd(at10(12, 22, 0)))),
             ("", as_is, lambda: preupdate.wanted_today(am, at10(12, 8, 0))), ("", mon_off, lambda: preupdate.wanted_today(am, at10(12, 8, 0))),
             ("", as_is, lambda: dues_t(at10(12, 8, 0)).get("早班")), ("", mon_off, lambda: (dues_t(at10(12, 8, 0)).get("早班"), dues_t(at10(12, 8, 0)).get("晚班"))),
             ("tm", as_is, lambda: "▸ 终末地" in plan.next_plan(am)),
@@ -734,7 +729,7 @@ def _part_due_weekdays_and_deadlines():
 
 
 def _part_runwatch_and_limits():
-    """Timeout alerts, planned_minutes/same-weekday/turn_deadline, retry clock, overrun/late/terminal tasks, run_limit, run-probe."""
+    """Timeout alerts, the one timeout table, attempt start, overrun replay (stall / per-script cap / shift cap / late / terminal), run_limit, run-probe."""
     tmp = _relay_env(); am = tmp / "AUTO-MAS"; (am / "debug").mkdir(parents=True)
     write_mas_yaml(am, scripts=[], queues=[mas_queue(u, {"Name": n, "TimeEnabled": True}, times=[("0", {"Enabled": True, "Time": t})], items=[("0", {"ScriptId": "s0"})])
                                            for u, n, t in ((MORNING_UID, "早班", "09:00"), (EVENING_UID, "晚班", "21:30"))])
@@ -742,9 +737,8 @@ def _part_runwatch_and_limits():
     from ark_relay.core import engine as eng
     from ark_relay.core import plan as _plan
     from ark_relay.core.config import SERVER_TZ
-    from ark_relay.core.ledger import State
     from ark_relay.core.notify import route_of
-    from ark_relay.features import commands, errwatch, handle, runwatch, shutdown, trigger
+    from ark_relay.features import commands, errwatch, runwatch, trigger
     from ark_relay.features import queues as qmod
     _fast_yaml()
 
@@ -784,119 +778,77 @@ def _part_runwatch_and_limits():
         als(e2), af, len(als(e3)), len(gu) == 1 and "OK-WW 11:20" in gu[0], str_, gu2, len(als(e4))),
         (1, True, 3, True, True, False, 4, True, [], [], 1, True, [], [], 1))
 
-    # 2. planned_minutes, _timed_out, chain fixtures, same-weekday & turn_deadline
-    t9 = lambda d, h, m, s=0: datetime(2026, 9, d, h, m, s, tzinfo=SERVER_TZ)
-    def seed(st):
-        for d, (h, m) in {24: (10, 50), 25: (10, 0), 26: (9, 49), 27: (9, 53), 29: (9, 49), 30: (9, 47)}.items():
-            rs = [("MAA", t9(d, 9, 0, 50), t9(d, 9, 18)), ("OK-WW", t9(d, 9, 18, 30), t9(d, 9, 30)), ("MaaEnd", t9(d, 9, 31), t9(d, h, m))]
-            if d == 30: rs.append(("MaaEnd", t9(d, 15, 33), t9(d, 15, 48)))
-            rs.append(("MAA", t9(d, 21, 30, 50), t9(d, 21, 45 + d % 5))); _write_ledger(st, t9(d, 0, 0), rs)
-        _write_ledger(st, t9(28, 0, 0), [("MAA", t9(28, 9, 0, 52), t9(28, 9, 4, 4)), ("MAA", t9(28, 9, 4, 8), t9(28, 9, 27, 32)),
-                      ("OK-WW", t9(28, 9, 27, 53), t9(28, 10, 28, 37)), ("MaaEnd", t9(28, 10, 29, 47), t9(28, 11, 22, 10)),
-                      ("MaaEnd", t9(28, 12, 3, 14), t9(28, 12, 40, 2)), ("MAA", t9(28, 21, 30, 54), t9(28, 21, 46, 29))])
-    e5 = bld(); seed(e5.state)
-    pb = (runwatch.planned_minutes(e5, 9, 0, at(9, 0)), runwatch.planned_minutes(e5, 21, 30, at(21, 30))[0],
-          runwatch.run_minutes(e5.state.read_ledger("2026-09-30"), t9(30, 9, 0)), runwatch.planned_minutes(bld(), 9, 0, at(9, 0)))
-    _write_ledger(e5.state, at(0, 0), [("MAA", at(9, 0), at(9, 18)), ("OK-WW", at(9, 18), at(11, 20)), ("OK-WW", at(11, 20), at(13, 21)), ("OK-WW", at(13, 21), at(15, 23))])
-    _edit_ledger(e5.state, "2026-10-01", lambda rs: ([r.update(ok=False, failed_tasks=["OK-WW 运行超时"]) for r in rs[1:]], rs.append({"run_id": "me", "script": "MaaEnd", "started": at(15, 23).isoformat(), "finished": at(17, 40).isoformat(), "ok": True})))
-    pf1 = runwatch.planned_minutes(e5, 9, 0, at(9, 0, 2))[0]
-    _write_ledger(e5.state, at(0, 0), [("MAA", at(9, 0), at(9, 18)), ("OK-WW", at(9, 18), at(10, 20)), ("MaaEnd", at(10, 20), at(15, 40))])
-    rdh = _edit_ledger(e5.state, "2026-10-01", lambda rs: rs[-1].update(raw={"maaend_result": "MaaEnd 进程超时", "maaend_done_then_hung": True}))
-    pdh = runwatch.planned_minutes(e5, 9, 0, at(9, 0, 2))[0]; e5.state.ledger_path("2026-10-01").unlink()
-    e9 = bld(); seed(e9.state); fd_ = lambda st, d, to=False: _edit_ledger(st, f"2026-09-{d}", lambda rs: [r.update(ok=False, failed_tasks=["OK-WW 运行超时" if to else "MAA 未能正确登录 PRTS"]) for r in rs])
-    for d in (24, 25, 29, 30): fd_(e9.state, d)
-    p3c = runwatch.planned_minutes(e9, 9, 0, at(9, 0)); fd_(e9.state, 26); p2c = runwatch.planned_minutes(e9, 9, 0, at(9, 0))
-    fd_(e9.state, 28, True); p6n = runwatch.planned_minutes(e9, 9, 0, at(9, 0))
-    for d in (24, 25, 26, 27, 29, 30): fd_(e9.state, d, True)
-    fch = fx_dir(RELAY, "fixtures") / "runwatch-chain-1005-1012"
-    chs = [runwatch._chain([json.loads(x) for x in (fch / f"ledger-2026-10-{d:02d}-morning.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()], datetime(2026, 10, d, 9, 0, tzinfo=SERVER_TZ)) for d in (12, 8, 5)]
-    check("planned_minutes & chain", (pb, pf1, runwatch._timed_out(rdh[-1]), pdh, runwatch._timed_out({"ok": True, "raw": {"maa_result": "MAA 进程超时"}}),
-                                      runwatch._timed_out({"ok": True, "raw": {"maaend_result": "Success!"}}), p3c, p2c, p6n, runwatch.planned_minutes(e9, 9, 0, at(9, 0)), chs),
-          (((220, 7), 19, 47, (180, 0)), 220, True, 220, True, False, (220, 3), (220, 7), (110, 6), (180, 0), [(158, True, False), (132, True, False), (150, False, False)]))
-
-    d9 = lambda mo, d, h=9, m=0: datetime(2026, mo, d, h, m, tzinfo=SERVER_TZ)
-    def ssw(st, ds_):
-        for (mo, d), (m, ok) in ds_.items():
-            s0 = datetime(2026, mo, d, 9, 0, 50, tzinfo=SERVER_TZ); _write_ledger(st, s0, [("MAA", s0, s0 + timedelta(minutes=10)), ("OK-WW", s0 + timedelta(minutes=11), s0 + timedelta(minutes=m))])
-            if not ok: _edit_ledger(st, s0.strftime("%Y-%m-%d"), lambda rs: rs[-1].update(ok=False, failed_tasks=["OK-WW 没打完周本"]))
-    em_, es2, es3 = (types.SimpleNamespace(cfg=types.SimpleNamespace(automas_dir=None), state=State(tmpdir())) for _ in range(3))
-    ssw(em_.state, {(10, 26): (142, True), (10, 27): (56, True), (10, 28): (63, True), (10, 29): (87, True), (10, 30): (65, True), (10, 31): (62, True), (11, 1): (62, True), (11, 2): (151, False), (11, 3): (80, False), (11, 4): (81, True), (11, 6): (68, True), (11, 7): (80, True), (11, 8): (60, True)})
-    ssw(es2.state, {(11, 2): (151, False), (11, 9): (123, True), (11, 10): (60, True), (11, 11): (62, True), (11, 12): (65, True), (11, 13): (58, True), (11, 14): (58, True), (11, 15): (59, True)})
-    m16 = d9(11, 16)
-    with mock.patch.object(runwatch.plan, "schedule", lambda _d: [{"name": "早班"}]):
-        p_b = runwatch.planned_minutes(es2, 9, 0, m16); handle._mark_alerted(es2, "2026-11-09", "队列超时|早班|09:00"); p_a = runwatch.planned_minutes(es2, 9, 0, m16)
-        p_tu, p_su = runwatch.planned_minutes(es2, 9, 0, d9(11, 10)), runwatch.planned_minutes(es2, 9, 0, d9(11, 15))[0]
-        handle._mark_alerted(es2, "2026-11-02", "队列超时|早班|09:00"); p_nc = runwatch._past_run(es2, m16, 14, 9, 0, ["早班"], alarmed_counts=True)
-        _edit_ledger(es2.state, "2026-11-09", lambda rs: rs[-1].update(raw={"general_result": "OK-WW 运行超时"})); p_to = runwatch.planned_minutes(es2, 9, 0, m16)
-    def sday(d, ow, me, ok=True):
-        t0 = datetime(2026, 11, d, 9, 0, 30, tzinfo=SERVER_TZ); a, b = t0 + timedelta(minutes=17), t0 + timedelta(minutes=19 + ow)
-        _write_ledger(es3.state, t0, [("MAA", t0, a), ("OK-WW", a + timedelta(minutes=2), b), ("MaaEnd", b + timedelta(minutes=3), b + timedelta(minutes=3 + me))])
-        if not ok: _edit_ledger(es3.state, t0.strftime("%Y-%m-%d"), lambda rs: rs[1].update(ok=False, failed_tasks=["没进游戏"]))
-    for d, ow, me, ok in ((10, 11, 25, True), (11, 11, 23, True), (12, 11, 64, False), (13, 11, 24, True), (14, 11, 23, True), (15, 11, 26, True)): sday(d, ow, me, ok)
-    lim16 = runwatch.planned_minutes(es3, 9, 0, m16)[0]; qend = m16 + timedelta(minutes=lim16 + runwatch.OVERRUN_SLACK_MIN)
-    hm16 = lambda h, m, s=0: datetime(2026, 11, 16, h, m, s, tzinfo=SERVER_TZ); ks3 = ["MAA", "OK-WW", "MaaEnd"]
+    # 2. 一张阈值表、_timed_out、这一次尝试从哪算（AUTO-MAS 重试时重新算，#138）、轮到谁（_since_others，#176 真时刻）
+    t11 = lambda h, m, s=0, d=5: datetime(2026, 11, d, h, m, s, tzinfo=SERVER_TZ)
+    tbl = (runwatch.stall_min("MAA", "开游戏"), runwatch.stall_min("MaaEnd", "运行"), runwatch.stall_min("OK-WW", "开着、日志不动"),
+           runwatch.stall_min("MAA"), runwatch.stall_min("新脚本"), runwatch.task_hard_cap("MaaEnd"), runwatch.task_hard_cap("新脚本"), runwatch.SHIFT_HARD_CAP_MIN)
+    to_ = (runwatch._timed_out({"ok": True, "raw": {"maaend_result": "MaaEnd 进程超时", "maaend_done_then_hung": True}}),
+           runwatch._timed_out({"ok": True, "raw": {"maa_result": "MAA 进程超时"}}), runwatch._timed_out({"ok": True, "raw": {"maaend_result": "Success!"}}),
+           runwatch._timed_out({"ok": False, "failed_tasks": ["OK-WW 运行超时"]}), runwatch._timed_out({"ok": False, "failed_tasks": ["没进游戏"]}))
+    ap = runwatch.AppLog(None); ea = types.SimpleNamespace(_applog=ap)
+    ap.feed(["2026-11-05 09:00:50.100 | INFO | MAA 自动代理 | 用户 arknights - 尝试次数: 1/3",
+             "2026-11-05 09:48:12.200 | INFO | MAA 自动代理 | 用户 arknights - 尝试次数: 2/3"])
+    att = (runwatch._attempt_start(ea, "MAA", t11(9, 0)), runwatch._attempt_start(ea, "MAA", t11(21, 30)),
+           runwatch._attempt_start(ea, "MaaEnd", t11(9, 0)), runwatch._attempt_start(types.SimpleNamespace(), "MAA", t11(9, 0)))
+    hm16 = lambda h, m, s=0: datetime(2026, 11, 16, h, m, s, tzinfo=SERVER_TZ); m16 = hm16(9, 0)
     r16 = lambda *rs: [{"script": s, "started": a.isoformat(), "finished": b.isoformat(), "ok": True} for s, a, b in rs]
     a1035 = r16(("MAA", hm16(9, 0, 30), hm16(9, 17)), ("OK-WW", hm16(9, 19), hm16(10, 12, 48)))
-    h1, t1 = runwatch.turn_deadline(es3, m16, m16, qend, ks3, a1035); es3.state.ledger_path("2026-11-12").unlink()
-    h2, t2 = runwatch.turn_deadline(es3, m16, m16, qend, ks3, a1035); sday(12, 11, 64, False)
     bh = r16(("MAA", hm16(9, 0, 30), hm16(9, 17))) + [{"script": "OK-WW", "started": hm16(9, 20).isoformat(), "finished": hm16(9, 40).isoformat(), "ok": True, "raw": {"hand_started": True}}]
-    with mock.patch.object(runwatch, "script_minutes", lambda *a: 900): hcap = runwatch.turn_deadline(es3, m16, m16, qend, ks3, a1035)[0]
-    check("same-weekday & turn_deadline #155/#176", (
-        runwatch.planned_minutes(em_, 9, 0, d9(11, 9)), runwatch.planned_minutes(em_, 9, 0, d9(11, 10))[0], p_b, p_a, p_tu, p_su, p_nc, p_to,
-        runwatch.script_minutes(es3, "MaaEnd", 9, 0, m16), runwatch.script_minutes(es3, "OK-WW", 9, 0, m16), runwatch.script_minutes(es3, "X", 9, 0, m16),
-        lim16 < 70, t1, h1, h1 > hm16(11, 19, 14), h2, t2[2],
-        runwatch.turn_deadline(es3, m16, m16, qend, ks3, r16(("MAA", hm16(9, 0, 30), hm16(9, 17)))),
-        runwatch.turn_deadline(es3, m16, m16, qend, ks3, a1035 + r16(("MaaEnd", hm16(10, 15), hm16(11, 19)))),
-        runwatch.own_turn(es3, m16, m16, ks3, []), runwatch.own_turn(es3, m16, m16, ks3, bh)[:2],
-        hcap, runwatch._chain(es3.state.read_ledger("2026-11-10"), d9(11, 10))),
-        ((142, 4), 81, (123, 7), (123, 6), (180, 0), 65, (151, False), (65, 6), 64, 11, None, True, ("MaaEnd", hm16(10, 12, 48), 64),
-         hm16(11, 46, 48), True, hm16(11, 8, 48), 26, (qend, None), (qend, None), ("MAA", m16, 17), ("OK-WW", hm16(9, 17)),
-         m16 + timedelta(minutes=runwatch.SHIFT_CAP_MIN + runwatch.OVERRUN_SLACK_MIN), (58, True, False)))
+    so = (runwatch._since_others(a1035, m16, m16, "MaaEnd"), runwatch._since_others(a1035, m16, m16, "OK-WW"), runwatch._since_others([], m16, m16, "MAA"),
+          runwatch._since_others(bh, m16, m16, "MaaEnd"), runwatch._since_others(r16(("MAA", hm16(8, 0), hm16(8, 30))), m16, m16, "MaaEnd"))
+    # 真账本（10-05/10-08/10-12 三个早班）：每一次尝试都没到它的硬上限，整班也没到整班上限，新规则下都不会报
+    fch = fx_dir(RELAY, "fixtures") / "runwatch-chain-1005-1012"; real = []
+    for d in (5, 8, 12):
+        rs = [json.loads(x) for x in (fch / f"ledger-2026-10-{d:02d}-morning.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+        mins = lambda a, b: (runwatch._parse(b) - runwatch._parse(a)).total_seconds() / 60
+        real.append((all(mins(r["started"], r["finished"]) < runwatch.task_hard_cap(r["script"]) for r in rs),
+                     round(mins(datetime(2026, 10, d, 9, 0, tzinfo=SERVER_TZ).isoformat(), max(r["finished"] for r in rs)))))
+    check("one timeout table, _timed_out, attempt start (#138), whose turn (#176), real mornings under the caps", (tbl, to_, att, so, real),
+          ((5, 10, 15, 20, 20, 120, 180, 300), (True, True, False, True, False), (t11(9, 48, 12), t11(21, 30), t11(9, 0), t11(9, 0)),
+           (hm16(10, 12, 48), hm16(9, 17), m16, hm16(9, 17), m16), [(True, 151), (True, 133), (True, 169)]))
 
-    # 3. Retry clock (#138), overrun, late run_now (#151), terminal tasks ahead, odd queue times
-    mk_st = lambda m: types.SimpleNamespace(state=types.SimpleNamespace(store=type("S", (), {"get": lambda s, ns, k: m.get(k) if ns == "marks" else None})()))
-    t11 = lambda h, m, s=0, d=5: datetime(2026, 11, d, h, m, s, tzinfo=SERVER_TZ)
-    d5, dy5, lm5 = t11(9, 0), "alerted:2026-11-05", 87
-    rc_got = [runwatch.retry_clock(types.SimpleNamespace(), d5, lm5)] + [runwatch.retry_clock(mk_st(m), st, lm) for m, st, lm in (
-        ({}, d5, lm5), ({dy5: ["超时|MAA|09:48:12", "队列超时|早班|09:00"]}, d5, lm5), ({dy5: ["超时|MAA|09:48:12", "超时|MAA|10:30:00"]}, d5, lm5),
-        ({dy5: ["超时|MAA|08:59:59"]}, d5, lm5), ({dy5: ["超时|MaaEnd|10:57:01"]}, d5, lm5), ({dy5: ["超时|MAA|bad", "x"]}, d5, lm5),
-        ({dy5: [], "alerted:2026-11-06": ["超时|OK-WW|00:10:00"]}, t11(21, 20), 180))]
-    er = mk_st({dy5: ["超时|MAA|09:48:12"]}); ov1, ov2 = shutdown._overdue_from(er, d5, ["MaaEnd"]), shutdown._overdue_from(er, d5, ["MaaEnd"], lm5)
-    er._gu_rerun_at, er._gu_reran = t11(12, 2, 15), {"MaaEnd"}; ov3 = shutdown._overdue_from(er, d5, ["MaaEnd"], lm5)
-    er._gu_rerun_at = t11(9, 30); ov4 = shutdown._overdue_from(er, d5, ["MaaEnd"], lm5); d1n, rr1 = t11(9, 0, d=1), t11(12, 2, 15, d=1)
-    rrr = [shutdown._overdue_from(types.SimpleNamespace(**({} if r is None else {"_gu_rerun_at": a, "_gu_reran": r})), d1n, ks)
-           for r, a, ks in ((None, None, ["MAA"]), ({"MAA"}, rr1, ["MAA"]), ({"MAA"}, rr1, ["MAA", "OK-WW"]), ({"OK-WW"}, rr1, ["MAA"]), ({"MAA"}, datetime(2026, 10, 31, 22, 0, tzinfo=SERVER_TZ), ["MAA"]))]
-    ar = tmpdir() / "am"; write_mas_yaml(ar, queues=[mas_queue("q1", {"Name": "早班", "TimeEnabled": True}, times=[("0", {"Enabled": True, "Time": "09:00"})], items=[("0", {"ScriptId": "s0"})])])
-    with mock.patch.object(runwatch, "planned_minutes", lambda *a: (lm5, 7)):
-        omr = [[dl for _, hh, _, _, _, dl, _ in runwatch.overrun_moments(types.SimpleNamespace(cfg=types.SimpleNamespace(automas_dir=ar), state=mk_st(m).state), t11(10, 57)) if hh == "09:00"] for m in ({}, {dy5: ["超时|MAA|09:48:12"]})]
-    check("retry_clock / _overdue_from / texts", (
-        rc_got, (ov1, ov2, ov3, ov4), rrr, omr,
-        "重新算" in texts.shift_no_result_body("早班", d5, t11(11, 50), "MaaEnd", lm5, 30, 7),
-        "AUTO-MAS 09:48 重试，从那时重新算" in texts.shift_no_result_body("早班", d5, t11(11, 50), "MaaEnd", lm5, 30, 7, restarted=t11(9, 48, 12)),
-        "该在 11:45 前结束" in texts.shift_overrun_body("早班", d5, t11(11, 50), lm5, 30, "", "", 7, restarted=t11(9, 48, 12)),
-        "该在 10:57 前结束" in (o0 := texts.shift_overrun_body("早班", d5, t11(11, 50), lm5, 30, "", "", 7)) and "重新算" not in o0),
-        ([None, None, t11(9, 48, 12), t11(10, 30), None, None, None, t11(0, 10, 0, d=6)], (d5, t11(9, 48, 12), t11(12, 2, 15), t11(9, 48, 12)),
-         [d1n, rr1, d1n, d1n, d1n], [[t11(10, 57)], [t11(11, 45, 12)]], False, True, True, True))
-
+    # 3. 卡住/硬上限按真事件时刻重放：#176、#155 慢周一不报，#138 重试重新算，10-01 OK-WW 三次超时撞整班上限，
+    #    日志不动 20 分钟算卡住，#151 晚开跑从它自己建起算，人手动开的不算这一班，终末任务排在前面也找对
     mk_t = lambda tid, sr, q=MORNING_UID, inf=None, lg=None: {"taskId": tid, "mode": "AutoProxy", **({"queueId": q} if q else {}), **({"log": lg} if lg else {}),
                                                               "task": {**({"info": inf} if inf else {}), "scripts": {"order": [{"uid": f"s{i}"} for i in range(len(sr))], "data": {f"s{i}": {"info": {"name": k, "status": v}} for i, (k, v) in enumerate(sr)}}}}
     snp = lambda ow, me, q=MORNING_UID: {"tasks": [mk_t("8f47a684", [("MAA", "完成"), ("OK-WW", ow), ("MaaEnd", me)], q, lg="正在启动游戏...")]}
+    step = [0]
+    def prog(sr, q=MORNING_UID):        # 日志每问一次就多一行：一直在推进
+        def f(): step[0] += 1; return {"tasks": [mk_t("8f47a684", sr, q, lg=f"第 {step[0]} 步")]}
+        return f
+    ov_t = lambda e: [b for t, b, a in e.notifier.sent if a and t.startswith("⏰")]
     rwin, rsnp = eng.config.IS_WINDOWS, eng._automas_snapshot; eng.config.IS_WINDOWS = True; wlog(0)
     try:
-        eng._automas_snapshot = lambda: snp("运行", "等待"); e5._run_watch(at(13, 9)); a09 = als(e5); e5._run_watch(at(13, 10)); e5._run_watch(at(14, 0)); a10 = als(e5)
-        e6 = bld(); seed(e6.state)
-        for fn in (lambda: snp("异常", "完成"), lambda: snp("运行", "等待", "other"), lambda: None): eng._automas_snapshot = fn; e6._run_watch(at(13, 30))
-        e7 = bld(); seed(e7.state); eng._automas_snapshot = lambda: snp("等待", "等待", EVENING_UID); e7._run_watch(at(22, 18)); a18 = als(e7); e7._run_watch(at(22, 19)); a19 = als(e7)
+        replay = {}
+        for name, day0, rows, sr, moments, app in (
+                ("#176", hm16(0, 0), [("MAA", hm16(9, 0, 30), hm16(9, 17)), ("OK-WW", hm16(9, 19), hm16(10, 12, 48))],
+                 [("MAA", "完成"), ("OK-WW", "完成"), ("MaaEnd", "运行")], [hm16(10, 35), hm16(11, 19), hm16(12, 12), hm16(12, 13), hm16(12, 14)], []),
+                ("#155", t11(0, 0, d=9), [("MAA", t11(9, 0, 30, d=9), t11(9, 9, d=9)), ("OK-WW", t11(9, 10, d=9), t11(10, 1, d=9))],
+                 [("MAA", "完成"), ("OK-WW", "完成"), ("MaaEnd", "运行")], [t11(10, 51, d=9), t11(11, 2, d=9)], []),
+                ("#138", t11(0, 0), [], [("MAA", "运行"), ("OK-WW", "等待"), ("MaaEnd", "等待")], [t11(9, 50), t11(10, 31), t11(10, 57), t11(11, 18), t11(11, 19)],
+                 ["2026-11-05 09:00:50.100 | INFO | MAA 自动代理 | 用户 arknights - 尝试次数: 1/3",
+                  "2026-11-05 09:48:12.200 | INFO | MAA 自动代理 | 用户 arknights - 尝试次数: 2/3"]),
+                ("10-01", at(0, 0), [("MAA", at(9, 0), at(9, 18))], [("MAA", "完成"), ("OK-WW", "运行"), ("MaaEnd", "等待")], [at(13, 30), at(13, 59), at(14, 0)], lns[:7])):
+            applog.write_text("".join(x + "\n" for x in app), encoding="utf-8")
+            er = bld(); _write_ledger(er.state, day0, rows) if rows else None; eng._automas_snapshot = prog(sr); got = []
+            for n in moments: er._run_watch(n); got.append(len(ov_t(er)))
+            replay[name] = (got, ov_t(er)[-1] if ov_t(er) else "")
+        wlog(0); es = bld(); eng._automas_snapshot = lambda: snp("等待", "等待", EVENING_UID)
+        stall = [(es._run_watch(n), len(ov_t(es)))[1] for n in (at(22, 18), at(22, 37), at(22, 38))]
+        e6 = bld()
+        for fn in (lambda: snp("异常", "完成"), lambda: snp("运行", "等待", "other"), lambda: None): eng._automas_snapshot = fn; e6._run_watch(at(13, 30)); e6._run_watch(at(15, 0))
         lat = datetime(2026, 10, 2, 0, 52, 21, tzinfo=SERVER_TZ); lt = lambda h, m, s=0: datetime(2026, 10, 2, h, m, s, tzinfo=SERVER_TZ)
-        def mkl(nd=lat, cr="2026-10-02 00:52:21.335", sr="manual_task"):
-            el = bld(); seed(el.state); applog.write_text(f"{cr} | INFO | 业务调度 | 创建任务: 8f47a684-1111-4222-8333-944455556666, 模式: AutoProxy, 触发来源: {sr}\n", encoding="utf-8")
+        def mkl(nd=lat, cr="2026-10-02 00:52:21.335", sr="manual_task", extra=""):
+            el = bld(); _write_ledger(el.state, at(0, 0), [("MAA", at(21, 30), at(21, 31))])
+            applog.write_text(f"{cr} | INFO | 业务调度 | 创建任务: 8f47a684-1111-4222-8333-944455556666, 模式: AutoProxy, 触发来源: {sr}\n" + extra, encoding="utf-8")
             trigger.note_dispatch(el.cfg.state_dir, "run_now 晚班", now=nd); return el
-        el0 = mkl(); el0._run_watch(lt(0, 52, 28)); el1 = mkl(); el1._run_watch(lt(1, 41)); al0 = (als(el0), als(el1))
-        el1b = mkl(); el1b._run_watch(lt(1, 42)); al1 = als(el1b)
-        el2 = mkl(); handle._mark_alerted(el2, "2026-10-02", "超时|MAA|01:10:00"); el2._run_watch(lt(1, 42)); al2a = als(el2); el2._run_watch(lt(1, 59)); al2b = als(el2)
-        el3 = mkl(cr="2026-10-01 21:30:00.780", sr="scheduled_task"); el3._run_watch(at(22, 18)); el3._run_watch(at(22, 19))
-        el4 = mkl(nd=lat - timedelta(hours=2)); el4._run_watch(lt(1, 42)); wlog(0)
-        e10 = bld(); eng._automas_snapshot = lambda: snp("运行", "等待"); e10._run_watch(at(12, 30)); a_nh = als(e10)
+        eng._automas_snapshot = prog([("MAA", "完成"), ("OK-WW", "运行"), ("MaaEnd", "等待")], EVENING_UID)
+        el0 = mkl(); late = []
+        for n in (lt(0, 52, 28), lt(1, 42), lt(3, 22), lt(3, 23)): el0._run_watch(n); late.append(len(ov_t(el0)))
+        el2 = mkl(extra="2026-10-02 01:10:00.000 | INFO | OK-WW 自动代理 | 用户 wuwa - 尝试次数: 2/3\n"); retry = []
+        for n in (lt(1, 11), lt(3, 23), lt(3, 39), lt(3, 40)): el2._run_watch(n); retry.append(len(ov_t(el2)))
+        el3 = mkl(cr="2026-10-01 21:30:00.780", sr="scheduled_task"); el3._run_watch(lt(0, 0)); el3._run_watch(lt(0, 1))
+        el4 = mkl(nd=lat - timedelta(hours=2)); el4._run_watch(lt(3, 23)); el4._run_watch(lt(5, 0)); wlog(0)
         o58, l58 = mk_t("o58", [("MAA", "完成"), ("OK-WW", "异常"), ("MaaEnd", "完成")]), mk_t("l58", [("MAA", "完成"), ("OK-WW", "运行"), ("MaaEnd", "等待")])
         o59, c59, l59 = mk_t("o59", [("MAA", "完成"), ("MaaEnd", "完成")], None, {"name": "早班", "mode": "AutoProxy", "status": "success"}), mk_t("c59", [], None, {"name": "早班", "mode": "AutoProxy", "status": "cancelled"}), mk_t("l59", [("MAA", "完成"), ("MaaEnd", "运行")], None, {"name": "早班", "mode": "AutoProxy", "status": "running"})
         qt = (runwatch._queue_task({"tasks": [o58, l58]}, MORNING_UID, "早班") is l58, runwatch._queue_task({"tasks": [o59, c59, l59]}, MORNING_UID, "早班") is l59,
@@ -910,20 +862,21 @@ def _part_runwatch_and_limits():
     e8 = bld(); e8._scripts_running = lambda: True; dr = e8.next_deadline(at(10, 0)); e8._scripts_running = lambda: False; di = e8.next_deadline(at(10, 0))
     odd = tmp / "odd"; write_mas_yaml(odd, queues=[mas_queue("q1", {"Name": "早班", "TimeEnabled": True}, times=[("0", {"Enabled": True, "Time": "09:00:00"}), ("1", {"Enabled": True, "Time": "nine"})], items=[("0", {"ScriptId": "s0"})])])
     wg = Grab(); _plan.log.addHandler(wg); getattr(_plan, "_last_error", {}).clear()
-    with mock.patch.object(runwatch, "planned_minutes", lambda *a: (60, 0)):
-        omo = [(h, du.strftime("%H:%M")) for _, h, _, du, _, _, _ in runwatch.overrun_moments(types.SimpleNamespace(cfg=types.SimpleNamespace(automas_dir=odd)), at(12, 0, 10))]
-        list(runwatch.overrun_moments(types.SimpleNamespace(cfg=types.SimpleNamespace(automas_dir=odd)), at(12, 0, 10)))
+    omo = [(h, du.strftime("%H:%M")) for _, h, du in runwatch._latest_runs(types.SimpleNamespace(cfg=types.SimpleNamespace(automas_dir=odd)), at(12, 0, 10))]
+    list(runwatch._latest_runs(types.SimpleNamespace(cfg=types.SimpleNamespace(automas_dir=odd)), at(12, 0, 10)))
     _plan.log.removeHandler(wg)
-    check("overrun / late #151 / terminal / 1m wake / odd time", (
-        a09, len(a10), a10[0][0], all(s in a10[0][1] for s in ("已跑 250 分钟", "220 + 30", "OK-WW 运行", "近 7 天和前两周同一天里最长 220 分钟跑完")),
-        als(e6), a18, [x[0] for x in a19], al0, [x[0] for x in al1],
-        "晚班排的是 21:30，这趟 00:52 才开跑，到现在 01:42 还没跑完，已跑 49 分钟" in al1[0][1] and "该在 01:41 前结束" in al1[0][1] and "22:19" not in al1[0][1],
-        al2a, "这趟 00:52 才开跑" in al2b[0][1] and "AUTO-MAS 01:10 重试" in al2b[0][1] and "该在 01:59 前结束" in al2b[0][1],
-        "晚班 21:30 开跑" in als(el3)[0][1] and "才开跑" not in als(el3)[0][1], als(el4),
-        len(a_nh) == 1 and "没有可参考的记录，按 180 分钟算" in a_nh[0][1] and "近 7 天" not in a_nh[0][1], qt, ovt,
+    b176, b138, b01 = replay["#176"][1], replay["#138"][1], replay["10-01"][1]
+    check("overrun replay: #176/#155 quiet, #138 retry, 10-01 shift cap, stall, late #151, hand-started, terminal, 1m wake, odd time", (
+        [replay[k][0] for k in ("#176", "#155", "#138", "10-01")],
+        "MaaEnd 这一次已跑 120 分钟，过了它一次最多给的 120 分钟" in b176 and "早班 09:00 开跑" in b176 and "MaaEnd 运行" in b176,
+        "MAA 这一次已跑 91 分钟，过了它一次最多给的 90 分钟" in b138, "整班已跑 300 分钟，过了一班最多给的 300 分钟" in b01 and "OK-WW 运行" in b01,
+        stall, "OK-WW 日志和任务状态已经 20 分钟没推进" in ov_t(es)[0] and "AUTO-MAS 最后一句：正在启动游戏..." in ov_t(es)[0],
+        als(e6), late, "晚班排的是 21:30，这趟 00:52 才开跑，到现在 03:23 还没跑完，已跑 150 分钟" in ov_t(el0)[0] and "OK-WW 这一次已跑" in ov_t(el0)[0],
+        retry, len(ov_t(el3)), "晚班 21:30 开跑" in ov_t(el3)[0] and "才开跑" not in ov_t(el3)[0], ov_t(el4), qt, ovt,
         dr and dr[0] == at(10, 0) + timedelta(seconds=60), bool(di) and di[0] == at(10, 0) + timedelta(seconds=60), omo, sum("nine" in w for w in wg.lines)),
-        ([], 1, "⏰ 早班超时还没跑完", True, [], [], ["⏰ 晚班超时还没跑完"], ([], []), ["⏰ 晚班超时还没跑完"], True, [], True, True, [], True,
-         (True, True, True, None), [(["⏰ 早班超时还没跑完"], True), (["⏰ 早班超时还没跑完"], True), ([], True)], True, False, [("09:00", "09:00")], 1))
+        ([[0, 0, 0, 1, 1], [0, 0], [0, 0, 0, 0, 1], [0, 0, 1]], True, True, True, [0, 0, 1], True, [], [0, 0, 0, 1], True,
+         [0, 0, 0, 1], 1, True, [], (True, True, True, None), [(["⏰ 早班超时还没跑完"], True), (["⏰ 早班超时还没跑完"], True), ([], True)],
+         True, False, [("09:00", "09:00")], 1))
 
     # 4. run_limit guard + run-probe.py
     st = {"limit": 1, "up": True, "ref": "", "w": 0, "r": 0, "dupe": False, "nokey": False}

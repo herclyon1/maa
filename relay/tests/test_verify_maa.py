@@ -348,12 +348,11 @@ def _part_maa_config_unreachable_and_master():
 
 
 def _part_maa_start_watchdog():
-    """Hung Arknights start watchdog (#137): timer, download progress, blind guards, rotations, and marks."""
+    """Hung Arknights start watchdog (#137): timer, download progress, blind guards, rotations, and no forged marks."""
     from ark_relay.core import texts
-    from ark_relay.core.config import SERVER_TZ
     from ark_relay.core.notify import route_of
     from ark_relay.core.statestore import StateStore
-    from ark_relay.features import maa_start_watchdog as W, runwatch
+    from ark_relay.features import maa_start_watchdog as W
     TMP, T0, PID, KILLED = tmpdir(), datetime(2026, 11, 5, 9, 3, 23), 16328, texts.MAA_START_STUCK_KILLED
     plus = lambda m=0, s=0: T0 + timedelta(minutes=m, seconds=s)
     ln = lambda at, rest, pid=PID: f"[{at:%Y-%m-%d %H:%M:%S}.760][INF][Px{pid}][Tx43461] {rest}\n"
@@ -432,15 +431,16 @@ def _part_maa_start_watchdog():
     wb1.write(ln(plus(0, 60), ch("TaskChainCompleted"))); wb1.log.rename(wb1.log.with_name("asst.bak.log")); wb1.log.write_bytes(ln(plus(0, 70), sub("FightBegin", name="Fight")).encode())
     wb2 = World("rot-lost"); wb2.write(ln(T0, ch("TaskChainStart")) + ln(plus(0, 30), sub("StartUpBegin"))); wb2.at(plus(0, 31)); wb2.log.write_bytes(ln(plus(0, 70), ch("TaskChainStart", "Fight")).encode())
     wb3 = World("other-pid"); wb3.write(ln(T0, ch("TaskChainStart")) + ln(plus(0, 5), ch("TaskChainStart", "Fight"), pid=999)); wb3.at(plus(0, 6))
-    check("kill-fail / marks / B-05 rotations",
+    # 结束卡住的 MAA 后不再写伪造的「超时|MAA|…」告警键：AUTO-MAS 重试自己会写「尝试次数」那一行，runwatch 从那一行重新算
+    check("kill-fail / no forged marks / B-05 rotations",
           ((wkf.at(plus(6)), "结束 MAA 没成功（退出码 128）" in wkf.sent[0][1], wkf.at(plus(7)), len(wkf.sent)),
            [route_of(t, alert=True) for t in (KILLED, texts.MAA_START_STUCK_KILL_FAILED)],
            [texts.plain(texts.maa_start_stuck_body(*a)) for a in (("09:03", 5, 69, True, "", 5), ("09:03", 25, 0, True, "", 5), ("09:03", 5, 69, False, "结束命令 30 秒没返回", 5))],
-           st_m.get("marks", "alerted:2026-11-05"), runwatch.retry_clock(types.SimpleNamespace(state=types.SimpleNamespace(store=st_m)), datetime(2026, 11, 5, 9, 0, tzinfo=SERVER_TZ), 87),
+           st_m.get("marks", "alerted:2026-11-05"),
            StateStore(wmf.dog.state_dir).get("marks", "alerted:2026-11-05"),
            wb1.closed_at(plus(0, 75))[1], (wb2.closed_at(plus(0, 75))[1], wb2.at(plus(10)), wb2.kills), wb3.dog.start and wb3.dog.start.pid),
           ((texts.MAA_START_STUCK_KILL_FAILED, True, None, 1), ["group", "group"], [[], [], []],
-           ["超时|MAA|09:09:23"], datetime(2026, 11, 5, 9, 9, 23, tzinfo=SERVER_TZ), None, None, (None, None, []), PID))
+           None, None, None, (None, None, []), PID))
 
 
 def _part_collector_and_episodes():

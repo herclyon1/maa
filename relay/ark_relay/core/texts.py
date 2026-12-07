@@ -349,8 +349,10 @@ def maaend_logged_out_reason() -> str:
 
 
 def maaend_stall_reason(minutes: int, last: str) -> str:
-    tail = f"（最后一行 {last}）" if last else ""
-    return f"判定原因：MaaEnd 的运行日志 debug\\maafw.log 已 {minutes} 分钟没有新行{tail}；正常运行时两行最多隔 65 秒。"
+    """`last`: 「09:44:20」, when a step last got done (maaend_watchdog), "" when none was seen."""
+    tail = f"（上一次做成是 {last}）" if last else ""
+    return (f"判定原因：MaaEnd 已 {minutes} 分钟没有一个步骤做成{tail}，运行日志 debug\\maafw.log 写着也只是在原地重试；"
+            "正常跑时步骤做成最多隔 4 分钟多。")
 
 
 def maa_start_stuck_body(started: str, minutes: int, presses: int, killed: bool, why: str,
@@ -1319,33 +1321,13 @@ def shift_overrun(queue: str) -> str:
     return f"⏰ {queue}超时还没跑完"
 
 
-def _overrun_basis(limit_min: int, days: int) -> str:
-    """Where the planned minutes came from: runwatch.planned_minutes' day count, 0 when
-    no day was usable and the fixed fallback stands in for a history there is not."""
-    if not days:
-        return f"没有可参考的记录，按 {limit_min} 分钟算"
-    return f"近 7 天和前两周同一天里最长 {limit_min} 分钟跑完"
-
-
-def _restart_note(restarted) -> str:
-    """The clause for a shift whose clock a retried timeout restarted (runwatch.retry_clock)."""
-    return f"中间有脚本跑超时、AUTO-MAS {restarted:%H:%M} 重试，从那时重新算，" if restarted else ""
-
-
-def shift_overrun_body(queue: str, due, now, limit_min: int, slack_min: int,
-                       states: str, last_log: str, days: int = 1, restarted=None, started=None) -> str:
-    """A queue still unfinished past its planned end (runwatch). `days`: how many past
-    days the limit was taken from (runwatch.planned_minutes); `restarted`: when a retried
-    timeout restarted the clock (runwatch.retry_clock), else None; `started`: when the
-    running task was created after its due minute (runwatch._late_start: the phone's run_now
-    of the queue), else None - the minutes run and the planned end are then counted from it,
-    not from `due`."""
-    from datetime import timedelta as _td  # noqa: PLC0415
+def shift_overrun_body(queue: str, due, now, states: str, last_log: str, why: str, started=None) -> str:
+    """A shift still running in AUTO-MAS and stuck or past a hard cap (runwatch._running_overrun).
+    `why` says which of the three; `started`: when the running task was created after its due
+    minute (a run_now of the queue, a make-up), else None - the minutes run count from it."""
     ran = int((now - (started or due)).total_seconds() // 60)
     opening = f"{queue}排的是 {due:%H:%M}，这趟 {started:%H:%M} 才开跑" if started else f"{queue} {due:%H:%M} 开跑"
-    body = (f"{opening}，到现在 {now:%H:%M} 还没跑完，已跑 {ran} 分钟。\n"
-            f"{_overrun_basis(limit_min, days)}，{_restart_note(restarted)}按 {limit_min} + {slack_min} 分钟算，"
-            f"该在 {(restarted or started or due) + _td(minutes=limit_min + slack_min):%H:%M} 前结束。")
+    body = f"{opening}，到现在 {now:%H:%M} 还没跑完，已跑 {ran} 分钟。\n{why}。"
     if states:
         body += f"\n现在各脚本：{states}"
     if last_log:
@@ -1353,26 +1335,16 @@ def shift_overrun_body(queue: str, due, now, limit_min: int, slack_min: int,
     return body
 
 
-def own_turn_note(script: str, since, now, own_min: int, slack_min: int) -> str:
-    """One more line of the two shift alarms when they waited for the script whose turn it
-    was (runwatch.turn_deadline): since when it has had its turn and by which of its own
-    days the alarm still went out."""
-    ran = int((now - since).total_seconds() // 60)
-    return (f"轮到 {script} 是 {since:%H:%M}，到现在 {ran} 分钟；它自己单跑最长的一天是 {own_min} 分钟，"
-            f"按 {own_min} + {slack_min} 分钟算也过了。")
-
-
 def shift_no_result(queue: str) -> str:
     return f"⏰ {queue}有脚本一直没出结果"
 
 
-def shift_no_result_body(queue: str, due, now, missing: str, limit_min: int, slack_min: int,
-                         days: int = 1, restarted=None) -> str:
-    """A shift script with no record past the shift's planned end, where AUTO-MAS did not show
-    the shift still running (shutdown._alarm_shift_overdue). `restarted`: as shift_overrun_body."""
+def shift_no_result_body(queue: str, due, now, missing: str, cap_min: int) -> str:
+    """A shift script with no record past the shift cap, while AUTO-MAS did not show it running
+    (runwatch.check_overrun)."""
     ran = int((now - due).total_seconds() // 60)
-    return (f"{queue} {due:%H:%M} 开跑，到现在 {now:%H:%M}（{ran} 分钟）{missing} 还没有结果。\n"
-            f"{_overrun_basis(limit_min, days)}，{_restart_note(restarted)}按 {limit_min} + {slack_min} 分钟算早该跑完了。")
+    return (f"{queue} {due:%H:%M} 开跑，到现在 {now:%H:%M}（{ran} 分钟）{missing} 还没有结果，AUTO-MAS 也没显示它还在跑。\n"
+            f"一班最多给 {cap_min} 分钟，已经过了。")
 
 
 def echo_farm_level(read: "tuple[str, str] | None", name: str) -> str:

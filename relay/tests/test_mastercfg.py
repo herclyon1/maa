@@ -140,7 +140,7 @@ _restart = lambda d, r, st, raw=None: _run_rec(d, r, st, False, secs=30, failed=
 class _Rig:
     def __init__(self, notes=None, *, snap=_DEFAULT, procs=_ALL_UP, kill_ok=True, active=True, paths=None, state_dir=None, drop_killed=False):
         from ark_relay.features import maaend_watchdog
-        self.t, self.lines, self.stamp = 1000.0, 0, "2026-10-01 15:20:00"
+        self.t, self.lines, self.done, self.stamp = 1000.0, 0, 0, "2026-10-01 15:20:00"
         self.snap, self.procs, self.kill_ok, self.drop_killed = _WD_RUNNING if snap is _DEFAULT else snap, list(procs), kill_ok, drop_killed
         self.killed, self.images, self.notes = [], [], notes or Notes2()
         self.debug = tmpdir() / "debug"; self.debug.mkdir(); self.stderr = self.debug / "go-service.stderr.log"; self.stderr.write_text("", encoding="utf-8")
@@ -155,9 +155,11 @@ class _Rig:
         if self.drop_killed: self.procs = [p for p in self.procs if p[1] != pid]
         return True, ""
 
-    def step(self, sec, *, new_lines=0, stamp=None):
+    def step(self, sec, *, new_lines=0, stamp=None, new_steps=None):
+        # 不指定时读到的行都算做成了步骤，stamp 是最后一次做成的时刻；new_steps=0 是日志在写、步骤没做成
         self.t, self.lines, self.stamp = self.t + sec, self.lines + new_lines, stamp or self.stamp
-        return self.dog.tick(self.lines, self.stamp)
+        self.done += new_lines if new_steps is None else new_steps
+        return self.dog.tick(self.lines, self.done, self.stamp if self.done else "")
 
     def run_for(self, sec, every=60, **kw): return [r for _ in range(int(sec // every)) if (r := self.step(every, **kw))]
     def crash(self, lines=40, then=60, dump=_CRASH + "\n"):
@@ -610,7 +612,7 @@ def _part_maaend_watchdog():
         def __init__(self, **kw): super().__init__(**kw); self.seen = self.lo = 0
         def step(self, sec, *, new_lines=40, stamp=None, seen=0, lo=0):
             self.t, self.lines, self.seen, self.lo = self.t + sec, self.lines + new_lines, self.seen + seen, self.lo + lo
-            return self.dog.tick(self.lines, self.stamp, self.seen, self.lo)
+            return self.dog.tick(self.lines, self.lines, self.stamp, self.seen, self.lo)
         def steps(self, *pl):
             g = None
             for s, sn in pl: g = self.step(s, seen=sn)
@@ -625,15 +627,15 @@ def _part_maaend_watchdog():
     ro = Agree(); ro.step(60, lo=1); ro.step(70, lo=1); or_, ar_ = texts.maaend_logged_out_reason(), texts.maaend_agreement_reason()
     real20 = _fix("maaend-2026-11-20/maafw-0932-1013-events-and-dialog.log").read_text(encoding="utf-8").splitlines()
     tsof = lambda s: datetime.strptime(s, "%Y-%m-%d %H:%M:%S.%f").replace(tzinfo=SERVER_TZ).timestamp()
-    rr = _Rig(); rr.t = tsof(real20[0][1:24]) - collect_watch.TICK_SECONDS; rr.dog._progress_at = rr.dog._pid_seen_at = rr.dog._dialog_since = rr.t
+    rr = _Rig(); rr.t = tsof(real20[0][1:24]) - collect_watch.TICK_SECONDS; rr.dog._progress_at = rr.dog._step_at = rr.dog._pid_seen_at = rr.dog._dialog_since = rr.t
     wr = collect_watch.Watcher(types.SimpleNamespace(maaend_dir="", state_dir=str(tmpdir())), rr.notes); kat, tks = None, 0
     for ln in real20:
         st, lt = ln[1:24], tsof(ln[1:24])
         while rr.t + collect_watch.TICK_SECONDS < lt:
             rr.t += collect_watch.TICK_SECONDS; rr.lines += 100; tks += 1
-            if rr.dog.tick(rr.lines, st[:19], wr.agreement_seen, wr.logout_seen) and kat is None: kat = datetime.fromtimestamp(rr.t, tz=SERVER_TZ).strftime("%H:%M:%S")
+            if rr.dog.tick(rr.lines, wr.steps_seen, wr.last_step, wr.agreement_seen, wr.logout_seen) and kat is None: kat = datetime.fromtimestamp(rr.t, tz=SERVER_TZ).strftime("%H:%M:%S")
         rr.t = lt; wr.feed(ln); rr.lines += 1; tks += 1
-        if rr.dog.tick(rr.lines, st[:19], wr.agreement_seen, wr.logout_seen) and kat is None: kat = st[11:19]
+        if rr.dog.tick(rr.lines, wr.steps_seen, wr.last_step, wr.agreement_seen, wr.logout_seen) and kat is None: kat = st[11:19]
     check("crash / dialogs / 11-20 replay", (
         k0, n0, rc.killed, len(rc.notes.sent), t0, a0, route_of(t0, alert=True), "0xc0000005" in b0 and "已结束 MaaEnd" in b0, texts.plain(b0),
         ka1, ka2, gag, ra.killed[:1], len(ra.notes.sent), aag, "协议更新" in bag and "点「同意」" in bag, texts.plain(bag),
@@ -697,7 +699,7 @@ def _part_maaend_watchdog():
          (True, ""), False, [], False, 1, (True, ""), [], (3224, "cpp-algo.exe", False), None, [True, True],
          [], [texts.MAAEND_WATCH_BLIND], "group", [True], [texts.MAAEND_WATCH_BLIND] * 2, all_k))
 
-    # 3. One-push + retry_clock mark + rotation + collect_watch thread
+    # 3. One-push + no forged alert mark on kill + rotation (lines and steps) + collect_watch thread
     ark_lg, pnp = logging.getLogger(errwatch.ARK), [p for p in _ALL_UP if p[0] != "python.exe"]
     class OneN:
         def __init__(self, ref=False, fb=False): self.sent, self.ref, self.fb = [], ref, fb
@@ -722,24 +724,25 @@ def _part_maaend_watchdog():
     for kok in (True, False):
         sd = tmpdir() / "rsm"
         with onep(kill_ok=kok, state_dir=sd) as x:
-            x.dog.wall = lambda: datetime(2026, 11, 8, 10, 31, 5, tzinfo=SERVER_TZ); x.crash(); x.run_for(600)
-            ms = StateStore(sd).get("marks", "alerted:2026-11-08"); op6.append("超时|MaaEnd|10:31:05" in (ms or []) if kok else ms)
+            x.crash(); x.run_for(600)
+            op6.append(StateStore(sd).get("marks", f"alerted:{datetime.now(tz=SERVER_TZ):%Y-%m-%d}"))
     cfgw = types.SimpleNamespace(maaend_dir=str(tmpdir()), state_dir=tmpdir()); (Path(cfgw.maaend_dir) / "debug").mkdir()
-    lp = Path(cfgw.maaend_dir) / "debug" / "maafw.log"; lp.write_text("[2026-10-01 15:29:00.000][INF] a\n" * 50, encoding="utf-8")
-    w = collect_watch.Watcher(cfgw, Notes2()); w.poll(); p1 = (w.lines_seen, w.last_stamp)
-    with lp.open("a", encoding="utf-8") as fh: fh.write("[2026-10-01 15:30:03.511][INF] b\n")
+    done_ln = lambda ts: f"[{ts}][INF][Px15896][Tx28665][Utils/EventDispatcher.hpp][L65][MaaNS::EventDispatcher::notify] !!!OnEventNotify!!! [handle=true] [msg=Node.PipelineNode.Succeeded] [details={{}}]\n"
+    lp = Path(cfgw.maaend_dir) / "debug" / "maafw.log"; lp.write_text("[2026-10-01 15:29:00.000][INF] a\n" * 49 + done_ln("2026-10-01 15:29:00.000"), encoding="utf-8")
+    w = collect_watch.Watcher(cfgw, Notes2()); w.poll(); p1 = (w.lines_seen, w.steps_seen, w.last_step)
+    with lp.open("a", encoding="utf-8") as fh: fh.write(done_ln("2026-10-01 15:30:03.511"))
     lp.rename(lp.parent / "maafw.bak.2026.10.01-15.30.04.000.log"); lp.write_text("", encoding="utf-8"); w.poll(); w.poll()
-    tbg, fd = [], type("_FD", (), {"__init__": lambda s, *a, **k: None, "tick": lambda s, l, st, ag=0, lo=0: tbg.append(l)})
+    tbg, fd = [], type("_FD", (), {"__init__": lambda s, *a, **k: None, "tick": lambda s, l, n, st, ag=0, lo=0: tbg.append(l)})
     rdog, rtk = maaend_watchdog.Watchdog, collect_watch.TICK_SECONDS; maaend_watchdog.Watchdog, collect_watch.TICK_SECONDS = fd, 0.1
     try:
         stok = collect_watch.start(cfgw, Notes2()); dl = time.monotonic() + 5
         while time.monotonic() < dl and len(tbg) < 3: time.sleep(0.05)
         alv = any(t.name == "collect-watch" for t in threading.enumerate())
     finally: maaend_watchdog.Watchdog, collect_watch.TICK_SECONDS = rdog, rtk
-    check("one-push / rotation / thread", (op1, op2, op3, op4, op5, op6, p1, (w.lines_seen, w.last_stamp), stok, len(tbg) >= 3, alv, drops.msgs()),
+    check("one-push / rotation / thread", (op1, op2, op3, op4, op5, op6, p1, (w.lines_seen, w.steps_seen, w.last_step), stok, len(tbg) >= 3, alv, drops.msgs()),
           ((all_k, [texts.MAAEND_STUCK_KILLED]), ([_PID], [texts.MAAEND_STUCK_KILLED]), ([_PID, 21940], [texts.MAAEND_STUCK_KILLED]),
-           [texts.MAAEND_STUCK_KILL_FAILED[:12]], [["MaaEnd 卡死"], ["MaaEnd 卡死"]], [True, None],
-           (50, "2026-10-01 15:29:00"), (51, "2026-10-01 15:30:03"), True, True, True, []))
+           [texts.MAAEND_STUCK_KILL_FAILED[:12]], [["MaaEnd 卡死"], ["MaaEnd 卡死"]], [None, None],
+           (50, 1, "2026-10-01 15:29:00"), (51, 2, "2026-10-01 15:30:03"), True, True, True, []))
 
 
 def _part_maaend_update_and_no_d3d11():

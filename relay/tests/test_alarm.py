@@ -721,7 +721,8 @@ def _part_group_long_alarm():
     check("a long last line is cut to 200", len(runwatch.last_log_line("a\n" + "x" * 500)), 200)
     print("[the overrun alarm text]")
     due, now = datetime(2026, 11, 5, 9, 0, tzinfo=SERVER_TZ), datetime(2026, 11, 5, 10, 57, tzinfo=SERVER_TZ)
-    body = texts.shift_overrun_body("早班", due, now, 87, 30, "MAA 完成、MaaEnd 运行", runwatch.last_log_line(LOG), 7)
+    body = texts.shift_overrun_body("早班", due, now, "MAA 完成、MaaEnd 运行", runwatch.last_log_line(LOG),
+                                    "MaaEnd 日志和任务状态已经 20 分钟没推进（20 分钟不动就算卡住）")
     check("built from the whole log it is still one robot message", len(split(body, LIMIT)), 1)
     check("it quotes the last line", "AUTO-MAS 最后一句：[2026-11-05 11:26:30.212] 正在连接窗口... Endfield" in body, True)
     print("[WeComBot: at most MAX_PARTS messages]")

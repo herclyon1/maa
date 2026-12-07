@@ -19,15 +19,16 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from ark_relay.core import config, texts, winproc
-from ark_relay.features import maaend_watchdog
+from ark_relay.features import maaend_watchdog, runwatch
 
 log = logging.getLogger("ark.maa_start_watchdog")
 
 SCRIPT = "MAA"                     # AUTO-MAS 运行快照（task.scripts）里的脚本名
 RUNNING = "运行"
 MAA_EXE = "maa.exe"
-STARTUP_LIMIT_SECONDS = 5 * 60     # 普通开游戏无进展容忍上限（5 分钟）
-HOT_UPDATE_LIMIT_SECONDS = 15 * 60  # AUTO-MAS 报热更新时的容忍上限（15 分钟）
+# 三个卡住阈值都从 runwatch 那一张表取（脚本 × 阶段），这里只换算成秒
+STARTUP_LIMIT_SECONDS = runwatch.stall_min(SCRIPT, "开游戏") * 60              # 普通开游戏没进展
+HOT_UPDATE_LIMIT_SECONDS = runwatch.stall_min(SCRIPT, "开游戏·在下热更新") * 60  # AUTO-MAS 报了热更新
 HOT_UPDATE_LOOKBACK_SECONDS = 30 * 60
 CHECK_EVERY_SECONDS = maaend_watchdog.CHECK_EVERY_SECONDS
 BACKLOG_BYTES = 4 * 1024 * 1024
@@ -48,8 +49,8 @@ EMULATOR_PREFIXES = ("mumu",)
 # 判定模拟器正在持续下载热更新的最低单拍 I/O 增量（2 MiB/拍 ≈ 68 KiB/s；
 # 真热更新通常在 MB/s 级，而冻屏模拟器的系统/SQLite 背景写盘噪音一般低于 500 KiB/30s）
 IO_ACTIVE_DELTA_BYTES = 2 * 1024 * 1024
-# 纯靠模拟器 I/O（无任何 asst.log 节点推进）单次开游戏最多可延长的宽限上限（20 分钟），防止异常写盘死循环永久挡杀
-MAX_IO_ONLY_GRACE_SECONDS = 20 * 60
+# 纯靠模拟器 I/O（无任何 asst.log 节点推进）单次开游戏最多可延长的宽限上限，防止异常写盘死循环永久挡杀
+MAX_IO_ONLY_GRACE_SECONDS = runwatch.stall_min(SCRIPT, "开游戏·只有模拟器在读写") * 60
 _HEAD_BYTES = 64
 
 _LINE = re.compile(rb"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\.\d+\]\[[A-Z]+\]\[Px(\d+)\]\[Tx\d+\] (.*)$")
@@ -168,10 +169,9 @@ class Watchdog:
 
     def __init__(self, notifier, maa_dir, *, now=datetime.now, snapshot=maaend_watchdog._snapshot,
                  processes=maaend_watchdog._tasklist, kill=maaend_watchdog._taskkill,
-                 active: "bool | None" = None, state_dir=None, automas_dir=None,
+                 active: "bool | None" = None, automas_dir=None,
                  emu_io=_emulator_io_bytes):
         self.notifier = notifier
-        self.state_dir = state_dir      # 写入「超时|MAA|HH:MM:SS」重启标记，供 runwatch.retry_clock 重置班次时钟
         self.automas_dir = Path(automas_dir) if automas_dir else None
         self.path = Path(maa_dir) / "debug" / "asst.log"
         self.now, self.snapshot, self.processes, self.kill = now, snapshot, processes, kill
@@ -389,8 +389,6 @@ class Watchdog:
     def _end(self, s: Start, now: datetime, quiet: float) -> str:
         self._handled.add((s.pid, s.at))
         ok, why = self.kill(s.pid, "MAA.exe")
-        if ok:
-            self._mark_restart(now)
         title = texts.MAA_START_STUCK_KILLED if ok else texts.MAA_START_STUCK_KILL_FAILED
         body = texts.maa_start_stuck_body(s.at.strftime("%H:%M"), int((now - s.at).total_seconds() // 60),
                                           s.presses, ok, why, int(quiet // 60))
@@ -406,25 +404,6 @@ class Watchdog:
                     "已结束 MAA" if ok else f"没结束成：{why}", extra=pushed)
         return title
 
-    def _mark_restart(self, now: datetime) -> None:
-        mark_restart(self.state_dir, SCRIPT, now)
-
-
-def mark_restart(state_dir, script: str, now: datetime) -> None:
-    """写下「超时|<script>|<HH:MM:SS>」当日标记，供 runwatch.retry_clock 从重启时刻重新算超时。"""
-    if not state_dir:
-        return
-    key = f"超时|{script}|{now:%H:%M:%S}"
-
-    def add(got):
-        cur = list(got) if isinstance(got, list) else []
-        return cur if key in cur else [*cur, key]
-    try:
-        from ark_relay.core.statestore import StateStore  # noqa: PLC0415
-        StateStore(state_dir).update("marks", f"alerted:{now:%Y-%m-%d}", add)
-    except Exception:
-        log.warning("记不下这次重开的时刻：这一班的超时计时还从排定的开跑时间算", exc_info=True)
-
 
 def start(cfg, notifier) -> bool:
     """启动明日方舟开游戏三信号看门狗线程（仅 Windows 且已配 MAA 目录时启动；事件驱动目录监听）。"""
@@ -437,7 +416,6 @@ def start(cfg, notifier) -> bool:
     dog = Watchdog(
         notifier,
         cfg.maa_dir,
-        state_dir=cfg.state_dir,
         automas_dir=getattr(cfg, "automas_dir", None),
     )
     debug = Path(cfg.maa_dir) / "debug"

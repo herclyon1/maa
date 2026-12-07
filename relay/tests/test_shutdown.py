@@ -283,7 +283,7 @@ def _part_shift_rounds_and_unfixed():
     check("_round_of_newest timeout chaining",
           [len(shutdown._round_of_newest(rows)) for rows in (
               [rec1("OK-WW", at(9, 18), at(9, 30), False, ["任务执行：开跑时游戏不在大世界"]), rec1("MaaEnd", at(13, 0), at(13, 30))],
-              [okww_to, inside], [okww_to, rec1("MaaEnd", at(15, 40), at(16, 10))],
+              [okww_to, inside], [okww_to, rec1("MaaEnd", at(15, 55), at(16, 25))],   # 过了 OK-WW 硬上限 150 分钟（runwatch 那张表）
               [me_to, dict(inside, started=at(12, 3, 14).isoformat())], [me_to, rec1("OK-WW", at(13, 30), at(13, 45))])],
           [1, 2, 1, 2, 1])
 
@@ -517,7 +517,7 @@ def _part_held_updates_makeup_and_farm():
 
 @_restore_unfixed_after
 def _part_shutdown_whitelist_and_overdue():
-    """D-1010 shift whitelist, handled_boot across deploy, overdue alarms, and #176 script-own deadline."""
+    """D-1010 shift whitelist, handled_boot across deploy, and the shift no-result alarm (runwatch only)."""
     _, _, STATE = _relay_env(_shifts(_S123), **_NO_PUSH)
     from ark_relay.core import texts; from ark_relay.core.config import SERVER_TZ; from ark_relay.core.notify import route_of; from ark_relay.features import handle, runwatch, shutdown
     REAL_UNFIXED = _without_unfixed_gate(shutdown)
@@ -550,47 +550,37 @@ def _part_shutdown_whitelist_and_overdue():
           ("go", ("go", "go", "go"), ["not-shift"] * 4, True, "shift-ahead", ("not-shift", True), "go",
            ["go", "uptime", "go", "not-shift"], "not-shift", "not-shift", ("shift-ahead", "shift-running"), ("shift-running", True)))
 
-    # Overdue alarms & #176 per-script deadline
+    # 「一直没出结果」只由 runwatch.check_overrun 报（整班过了 SHIFT_HARD_CAP_MIN、缺的脚本 AUTO-MAS 也没在跑）；
+    # shutdown 只看这一班有没有结果，自己不再报。AUTO-MAS 还显示在跑的，过了整班硬上限报「超时还没跑完」。
     powered = []; e._power_off = lambda: powered.append(1) or False
     e.notifier = _RecNotes(); sent = e.notifier.sent; e._scripts_running = lambda: True
     ledger(MORNING[:4]); BOOT[0], e._started_at, e._handled_any = B845, S845, True
-    due = at(9, 0); limit, _ = runwatch.planned_minutes(e, 9, 0, due)
-    deadline = due + timedelta(minutes=limit + runwatch.OVERRUN_SLACK_MIN); e._last_wait_note = ""; MARK = f"alerted:{due:%Y-%m-%d}"
+    due = at(9, 0); cap_at = due + timedelta(minutes=runwatch.SHIFT_HARD_CAP_MIN); MARK = f"alerted:{due:%Y-%m-%d}"
     UNFIN = {"tasks": [{"queueId": "m", "taskId": "t1", "task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "MaaEnd", "status": "运行"}}}}}}]}
-    wk1 = [m for m, _ in shutdown.overdue_moments(e, at(9, 50))]
-    for n in (at(9, 50), deadline - timedelta(minutes=1)): shutdown.execute_tick(e, n)
-    s_bef = list(sent); past = deadline + timedelta(minutes=1); shutdown.execute_tick(e, past)
-    title, body, alert = sent[0]
-    runwatch.check_overrun(e, past + timedelta(minutes=1), UNFIN)
-    for n in (deadline + timedelta(minutes=2), deadline + timedelta(hours=3)): shutdown.execute_tick(e, n)
-    s_dedup, wk2 = len(sent), shutdown.overdue_moments(e, deadline + timedelta(minutes=3))
+    wk1 = [m for m, _ in runwatch.overdue_moments(e, at(9, 50))]
+    for n in (at(9, 50), cap_at - timedelta(minutes=1), cap_at + timedelta(minutes=1)): shutdown.execute_tick(e, n)
+    s_tick = list(sent)
+    runwatch.check_overrun(e, cap_at - timedelta(minutes=1), None); s_bef = list(sent)
+    runwatch.check_overrun(e, cap_at + timedelta(minutes=1), None); title, body, alert = sent[0]
+    runwatch.check_overrun(e, cap_at + timedelta(minutes=2), None); runwatch.check_overrun(e, cap_at + timedelta(minutes=3), UNFIN)
+    s_dedup, wk2 = len(sent), runwatch.overdue_moments(e, cap_at + timedelta(minutes=3))
+    e.state.store.pop("marks", MARK); sent.clear(); runwatch.check_overrun(e, cap_at + timedelta(minutes=1), UNFIN)
+    s_run = [(t_, "MaaEnd 运行" in b_, "整班已跑 301 分钟" in b_) for t_, b_, _ in sent]
     e.state.store.pop("marks", MARK); handle._mark_alerted(e, f"{due:%Y-%m-%d}", "队列超时|早班|09:00"); sent.clear()
-    shutdown.execute_tick(e, deadline + timedelta(minutes=5)); s_alr = list(sent)
-    e.state.store.pop("marks", MARK); cfg.shutdown_after_run = False; shutdown.execute_tick(e, deadline + timedelta(minutes=5)); s_off = len(sent)
+    runwatch.check_overrun(e, cap_at + timedelta(minutes=5), None); s_alr = list(sent)
+    e.state.store.pop("marks", MARK); handle._settle(e, f"{due:%Y-%m-%d}", f"{due:%Y-%m-%d}/早班/09:00/MaaEnd")
+    runwatch.check_overrun(e, cap_at + timedelta(minutes=5), None); s_settled, wk_settled = list(sent), runwatch.overdue_moments(e, at(9, 50))
+    e._missed_alerted.clear(); e.state.store.pop("marks", MARK); cfg.shutdown_after_run = False
+    runwatch.check_overrun(e, cap_at + timedelta(minutes=5), None); s_off = len(sent)
     cfg.shutdown_after_run = True; e.state.store.pop("marks", MARK); ledger(MORNING); sent.clear(); e._scripts_running = lambda: False
-    shutdown._alarm_shift_overdue(e, deadline + timedelta(minutes=5)); s_all = list(sent)
-    check("overdue shift alarm & dedup",
-          (wk1, s_bef, alert, route_of(title, alert=alert), "早班" in title and "MaaEnd" in body and f"{int((past - due).total_seconds() // 60)} 分钟" in body,
-           texts.plain(title + "\n" + body), s_dedup, wk2, s_alr, s_off, s_all),
-          ([deadline], [], True, "group", True, [], 1, [], [], 1, []))
-
-    ledger(MORNING[:4]); e.state.store.pop("marks", MARK); sent.clear(); e._scripts_running = lambda: True
-    own_end = at(9, 13, 15) + timedelta(minutes=64 + runwatch.OVERRUN_SLACK_MIN)
-    with mock.patch.object(runwatch, "planned_minutes", lambda *a: (20, 3)), \
-         mock.patch.object(runwatch, "script_minutes", lambda eng, script, hh, mm, today: {"MaaEnd": 64}.get(script)):
-        w176 = [m for m, _ in shutdown.overdue_moments(e, at(9, 40))]
-        for n in (at(9, 51), own_end - timedelta(minutes=1)):
-            shutdown._alarm_shift_overdue(e, n); runwatch.check_overrun(e, n, UNFIN)
-        q176 = list(sent); shutdown._alarm_shift_overdue(e, own_end + timedelta(minutes=1)); b176 = sent[0][1]
-        runwatch.check_overrun(e, own_end + timedelta(minutes=2), UNFIN); c176 = len(sent)
-        e.state.store.pop("marks", MARK); sent.clear(); runwatch.check_overrun(e, own_end + timedelta(minutes=1), UNFIN)
-        two = (texts.shift_overrun("早班"), texts.shift_no_result("早班")); shutdown._alarm_shift_overdue(e, own_end + timedelta(minutes=2))
-        rev176 = [(t_, "轮到 MaaEnd 是 09:13" in b) for t_, b, _ in sent if t_ in two]
-    with mock.patch.object(runwatch, "planned_minutes", lambda *a: (20, 3)), mock.patch.object(runwatch, "script_minutes", lambda *a: 900):
-        e.state.store.pop("marks", MARK); cap176 = [m for m, _ in shutdown.overdue_moments(e, at(9, 40))]
-    check("#176 script-own deadline & cap",
-          (w176, q176, c176, "轮到 MaaEnd 是 09:13" in b176 and "64 + 30" in b176, texts.plain(b176), rev176, cap176, powered),
-          ([own_end], [], 1, True, [], [(two[0], True)], [due + timedelta(minutes=runwatch.SHIFT_CAP_MIN + runwatch.OVERRUN_SLACK_MIN)], []))
+    runwatch.check_overrun(e, cap_at + timedelta(minutes=5), None); s_all = (list(sent), runwatch.overdue_moments(e, at(9, 50)))
+    ledger(MORNING[:4]); e.state.store.pop("marks", MARK); sent.clear(); BOOT[0] = None
+    runwatch.check_overrun(e, cap_at + timedelta(minutes=5), None); s_noboot = list(sent)
+    check("no-result alarm only from runwatch: shift cap, dedup, settled, running",
+          (wk1, s_tick, s_bef, alert, route_of(title, alert=alert), title == texts.shift_no_result("早班") and "MaaEnd" in body
+           and f"{runwatch.SHIFT_HARD_CAP_MIN} 分钟" in body, texts.plain(title + "\n" + body), s_dedup, wk2,
+           s_run, s_alr, s_settled, wk_settled, s_off, s_all, s_noboot, powered),
+          ([cap_at], [], [], True, "group", True, [], 1, [], [(texts.shift_overrun("早班"), True, True)], [], [], [], 1, ([], []), [], []))
     shutdown._shift_unfixed = REAL_UNFIXED
 
 
@@ -1025,7 +1015,7 @@ def _part_statestore_locks_and_unread():
     def folder(data=None):
         d = tmpdir()
         if data is not None:
-            REAL_OPEN(d / statestore.DB_FILE, init=True).close(); sd_ = StateStore(d)
+            statestore._create_db(d / statestore.DB_FILE); sd_ = StateStore(d)
             for sec, kv in data.items():
                 for k, v in kv.items(): sd_.set(sec, k, v)
             forget(d)

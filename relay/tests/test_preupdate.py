@@ -1430,12 +1430,12 @@ def _part_efstart_and_windowed_launch():
     )
     for _ in range(20):
         clk[0] += 60
-        dog.tick(0, "")
+        dog.tick(0, 0, "")
     k_alive = list(killed)
     (sd / "efstart" / ef.RUNNING).unlink()
     for _ in range(20):
         clk[0] += 60
-        dog.tick(0, "")
+        dog.tick(0, 0, "")
     (sd / "efstart" / ef.RUNNING).write_text(json.dumps({"pid": 4242}), encoding="utf-8")
     sp_c, polls = [], []
     def fake_sp(exe, cwd, args):

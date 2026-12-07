@@ -17,7 +17,7 @@ from statemachine import State, StateMachine
 
 from ark_relay.features import modes
 from ark_relay.core import texts, plan
-from ark_relay.features import stagegate
+from ark_relay.features import runwatch, stagegate
 from ark_relay.features import selfcheck as tape
 from ark_relay.core.config import SERVER_TZ
 from ark_relay.core.statestore import StateCorruptError
@@ -130,7 +130,7 @@ def _current_shift(shift: list[dict]) -> list[dict]:
     「下次跑完不关机」) can hold the morning shift and the evening one; a script only the
     morning missed must not keep the evening at 「还差」 for good (audit 11-08 A-16). The
     morning's own alarms are not this function's: it is used
-    for the power-off and the after-shift check only (_shift_overdue still sees every queue).
+    for the power-off and the after-shift check only (runwatch.check_overrun still sees every queue).
     """
     out = sorted(shift, key=lambda q: q["due"], reverse=True)
     for i in range(1, len(out)):
@@ -419,8 +419,6 @@ ROUND_GAP_H = 2
 # Such a retry belongs to the round of the attempt it repeats; the bound only
 # keeps a hand-run repeat the next afternoon from being chained back.
 RETRY_LINK_H = 4
-TIMEOUT_LIMIT_MIN = {"OK-WW": 120, "MaaEnd": 40, "MAA": 45}
-TIMEOUT_SLACK_MIN = 10
 # A single script the relay itself dispatched (commands.run_script: the make-up,
 # the re-run after a client update) notes 「脚本 <name>」 in relay-dispatches.json.
 # 认领它之后最早开跑的那条同名记录（_relay_dispatched）；记录开跑时刻可以比派发早
@@ -521,7 +519,7 @@ def _round_of_newest(entries: list[dict]) -> list[dict]:
     round when this one starts within ROUND_GAP_H of its end, or when this one
     is a retry of it (same script and user, the previous one failed, within
     RETRY_LINK_H), or when the previous one timed out and this one starts
-    before AUTO-MAS's limit for it could have run out.
+    within that script's hard cap (runwatch.task_hard_cap) from its start.
     """
     ordered = sorted(entries, key=_entry_time)
     group = [ordered[-1]]
@@ -543,18 +541,11 @@ def _linked(prev: dict, cur: dict) -> bool:
     retry = same_script and not prev.get("ok") and gap <= timedelta(hours=RETRY_LINK_H)
     # A timed-out record's "finished" can be its log's last line, not the
     # moment AUTO-MAS killed it, so the gap after it can look longer than
-    # ROUND_GAP_H. What starts before AUTO-MAS's own limit for that script
-    # could have run out (+ TIMEOUT_SLACK_MIN) is the same round; anything
-    # later (a hand-started re-run) is not.
-    timed_out = not prev.get("ok") and any(
-        "超时" in str(w) for w in list(prev.get("failed_tasks") or [])
-        + [str((prev.get("raw") or {}).get("general_result") or "")])
-    moved_on = False
-    if timed_out and (limit := TIMEOUT_LIMIT_MIN.get(str(prev.get("script")))):
-        # OK-WW's and MAA's limits run from the start; MaaEnd's from its last
-        # log line.
-        anchor = prev_end if prev.get("script") == "MaaEnd" else _entry_time(prev)
-        moved_on = cur_start <= anchor + timedelta(minutes=limit + TIMEOUT_SLACK_MIN)
+    # ROUND_GAP_H. What starts within that script's hard cap from its start
+    # (the one timeout table, runwatch) is the same round; anything later
+    # (a hand-started re-run) is not.
+    moved_on = runwatch._timed_out(prev) and cur_start <= _entry_time(prev) + timedelta(
+        minutes=runwatch.task_hard_cap(str(prev.get("script") or "")))
     return gap <= timedelta(hours=ROUND_GAP_H) or retry or moved_on
 
 
@@ -1055,94 +1046,6 @@ def _say_if_moment_passed(eng, now: datetime, v) -> None:
     eng._cancel_noted = at
 
 
-def _shift_overdue(eng, now: datetime):
-    """(queue, due, missing scripts, limit, deadline, days, turn) for each shift queue of this boot
-    that still lacks a record, and whose run check_overrun has not alarmed on. The limit is
-    check_overrun's: runwatch.planned_minutes + OVERRUN_SLACK_MIN from the queue's time; the
-    deadline waits, as check_overrun does, until the script whose turn it is has spent its
-    own planned minutes (runwatch.turn_deadline; `turn` is its answer when it waited, else None)."""
-    from ark_relay.features import handle, handle as missed  # noqa: PLC0415
-    from ark_relay.features import runwatch  # noqa: PLC0415
-    booted = eng._boot_time(now)
-    if booted is None:
-        return
-    entries = eng._recent_entries(now)
-    for q in _shift_queues(eng, now, booted):
-        due = q["due"].astimezone(SERVER_TZ)
-        day, hhmm = due.strftime("%Y-%m-%d"), due.strftime("%H:%M")
-        # A script already in the group as missing from this run (missed's key, also settled by
-        # runwatch.check_config_skips) is that fault's one push; only the others are overdue.
-        # Per script, not per shift: a second script hanging in the same run is still said.
-        if not (missing := [k for k in _missing_kinds(eng, q, entries)
-                            if not missed._settled(eng, day, f"{day}/{q['name']}/{hhmm}/{k}")]):
-            continue
-        # one fault, one push: one shift run (queue + its due time) without a record past its end, re-checked every tick
-        if (handle._already_alerted(eng, day, f"{OVERDUE_KEY}|{q['name']}|{hhmm}")
-                or handle._already_alerted(eng, day, f"队列超时|{q['name']}|{hhmm}")):
-            continue
-        limit, days = runwatch.planned_minutes(eng, due.hour, due.minute, due)
-        start = _overdue_from(eng, due, missing, limit)
-        deadline, turn = runwatch.turn_deadline(eng, due, start, start + timedelta(minutes=limit + runwatch.OVERRUN_SLACK_MIN),
-                                                list(q.get("kinds") or []), entries)
-        yield q, due, missing, limit, deadline, days, turn
-
-
-def _overdue_from(eng, due: datetime, missing: list[str], limit: int | None = None) -> datetime:
-    """When the shift's clock starts for the scripts still missing: the queue's time, or - when the
-    client update held all of them out of the queue and the relay re-ran them itself afterwards
-    (engine._gu_reran) - the re-run's start, so a late re-run is not "overdue" from the queue's
-    time (2026-11-01) yet still alarms if it hangs itself.
-    With `limit` (the shift's planned minutes) a script of the run that timed out and was
-    retried by AUTO-MAS restarts the clock too (runwatch.retry_clock, 2026-11-05 ledger #138);
-    the later of the two starts wins."""
-    from ark_relay.features import runwatch  # noqa: PLC0415
-    start = due
-    since = getattr(eng, "_gu_rerun_at", None)
-    if since is not None and since >= due and set(missing) <= set(getattr(eng, "_gu_reran", ())):
-        start = since.astimezone(SERVER_TZ)
-    if limit is not None and (retried := runwatch.retry_clock(eng, due, limit)) is not None:
-        start = max(start, retried.astimezone(SERVER_TZ))
-    return start
-
-
-OVERDUE_KEY = "班次无结果"
-
-
-def overdue_moments(eng, now: datetime) -> list[tuple[datetime, str]]:
-    """Engine.next_deadline: wake when a shift still lacking a record becomes overdue. Nothing
-    else may wake the loop then (no script running, AUTO-MAS not answering), and the backstop
-    is an hour."""
-    if eng._shutdown_issued:
-        return []
-    return [(deadline, f"核对「{q['name']}」{due:%H:%M} 那趟有没有跑完")
-            for q, due, _, _, deadline, _, _ in _shift_overdue(eng, now) if deadline > now]
-
-
-def _alarm_shift_overdue(eng, now: datetime) -> None:
-    """A shift script still without a record past the shift's planned end: one group alarm
-    per shift run (key: the queue and its due time; re-checked every tick).
-    """
-    from ark_relay.features import errwatch, handle  # noqa: PLC0415
-    from ark_relay.features import runwatch  # noqa: PLC0415
-    for q, due, missing, limit, deadline, days, turn in list(_shift_overdue(eng, now)):
-        if now < deadline:
-            continue
-        title = texts.shift_no_result(q["name"])
-        start = _overdue_from(eng, due, missing, limit)
-        body = texts.shift_no_result_body(q["name"], due, now, "、".join(missing),
-                                          limit, runwatch.OVERRUN_SLACK_MIN, days,
-                                          restarted=start if start != due else None)
-        if turn is not None:
-            body += "\n" + texts.own_turn_note(turn[0], turn[1], now, turn[2], runwatch.OVERRUN_SLACK_MIN)
-        if errs := eng.notifier.send(title, body, alert=True):
-            log.error("班次没出结果的告警没推出去，下一轮再试：%s", q["name"])
-            continue
-        handle._mark_alerted(eng, due.strftime("%Y-%m-%d"), f"{OVERDUE_KEY}|{q['name']}|{due:%H:%M}")
-        log.warning("⏰ %s %s 开跑，%s 还没有 %s 的记录（计划 %d 分钟 + %d），已告警",
-                    q["name"], f"{due:%H:%M}", now.strftime("%H:%M"), "、".join(missing), limit,
-                    runwatch.OVERRUN_SLACK_MIN, extra=errwatch.group_pushed(title, errs, eng.notifier))
-
-
 def _handle_alarm_hold_side_effects(eng, now: datetime) -> bool:
     """故障留机期间的副作用（记 |alarm 跳过、尝试一次采集补跑、补发当前进度）；状态库损坏时安全降级不崩主循环。"""
     key = eng._shutdown_key(now)
@@ -1452,8 +1355,6 @@ class ShutdownExecutionFSM(StateMachine):
                 log.info("🔧 调试模式：这一次关机暂缓（%s）；到期或关闭后会释放机会重新判关机", key)
         elif v.code == "alarm-hold" and _handle_alarm_hold_side_effects(self.eng, self.now):
             return
-        if v.code in ("shift-running", "off"):
-            _alarm_shift_overdue(self.eng, self.now)
         self._log_wait_change(v)
 
     def on_enter_retrying(self) -> None:

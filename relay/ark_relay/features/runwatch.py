@@ -13,11 +13,10 @@ The 任务开始 line names the script by its uid (the queue item), so the skip 
   matched to its scheduled run by uid. It is pushed at once with AUTO-MAS's reason,
   and booked as that script's failed run of the shift (check_config_skips).
 
-* **Shift overrun.** A queue still unfinished in runtime-snapshot after its
-  planned end + OVERRUN_SLACK_MIN. AUTO-MAS's QueueConfig.json has no planned end
-  or duration, so the planned end is the longest finish of the last HISTORY_DAYS
-  days and of the same weekday SAME_WEEKDAY_BACK days back, recomputed from the ledger
-  each time (planned_minutes).
+* **Stuck or overlong shift (check_overrun).** Only three things count, all from the
+  one table below (STALL_MIN, TASK_HARD_CAP_MIN, SHIFT_HARD_CAP_MIN): the script that runs
+  has not moved for its stall limit, its current attempt is past its hard cap, or the shift
+  is past the shift cap without a result. Nothing is guessed from how long past days took.
 """
 from __future__ import annotations
 
@@ -32,38 +31,47 @@ from ark_relay.core.config import SERVER_TZ
 
 log = logging.getLogger("ark.runwatch")
 
-OVERRUN_SLACK_MIN = 30
-HISTORY_DAYS = 7
-SAME_WEEKDAY_BACK = (7, 14)
-# Records of one queue run follow each other closely; a record more than this
-# after the previous one starts a different run. A hung attempt can leave a gap of
-# tens of minutes inside one run.
-CHAIN_GAP_MIN = 60
-# How long after its time a queue's first record may start and still be its own.
-CHAIN_START_MIN = 60
-# No history at all (new queue, wiped ledger): the overrun check still has to work.
-FALLBACK_LIMIT_MIN = 180
-# Fewer clean days than this and the limit comes from every day that did not time out.
-MIN_CLEAN_DAYS = 3
 FRESH_MINUTES = 30
 # While anything runs, the loop comes back this often to read app.log.
 RUNNING_RECHECK_S = 60
 STOPPED_RECHECK_S = 10
 
-# ---------- 进程/日志活跃度停滞检测 ＋ 单任务客观硬上限（废除单靠 7 天/周一最大耗时猜超时） ----------
-# 每个脚本单次执行的客观硬上限（分钟）：超过此硬上限即使日志仍在刷屏（如死循环卡动画）也必须告警。
+# ---------- 超时/卡住：只看三样，阈值全在下面这一张表 ----------
+# 1. 卡住：正在跑的脚本这么多分钟日志和状态都没推进（STALL_MIN，按脚本 × 阶段）；
+# 2. 单个脚本这一次尝试跑过它的硬上限（TASK_HARD_CAP_MIN，从这一次尝试开跑算）；
+# 3. 整班跑过 SHIFT_HARD_CAP_MIN 还没有结论（从这一趟真正开跑算）。
+# 不按过去几天、同星期几跑了多久去猜「这一班该跑多久」。
+#
+# 卡住阈值（分钟），键是（脚本, 阶段），谁盯哪一行：
+#   「开游戏」三行：maa_start_watchdog 读明日方舟脚本自己的 asst.log，卡住就结束 MAA 让 AUTO-MAS 重开；
+#   「运行」：maaend_watchdog 读终末地脚本的 maafw.log，只有步骤做成才算推进，卡住就结束 MaaEnd；
+#   「开着、日志不动」：engine._okww_up，鸣潮脚本日志这么久没写就不再算它在跑；
+#   「AUTO-MAS 在跑」：runwatch 自己读 AUTO-MAS 的 app.log 和运行快照，哪个脚本都适用，卡住就进群报。
+AUTOMAS_RUNNING = "AUTO-MAS 在跑"
+STALL_MIN: dict[tuple[str, str], int] = {
+    ("MAA", "开游戏"): 5,                  # 平时开游戏 1 分钟多（#137、#145 卡在「开始唤醒」）
+    ("MAA", "开游戏·在下热更新"): 15,       # AUTO-MAS 日志说在下游戏资源热更新
+    ("MAA", "开游戏·只有模拟器在读写"): 20,  # 日志不动、只靠模拟器读写量撑着，最多再等这么久
+    ("MaaEnd", "运行"): 10,                # 真日志里步骤做成最多隔 4 分 12 秒（10-08、10-13 的 maafw.log）
+    ("OK-WW", "开着、日志不动"): 15,       # 干活时最长安静 120 秒（10-27 巢穴赶路那一段）
+    ("*", AUTOMAS_RUNNING): 20,
+}
+# 单个脚本一次尝试的硬上限（分钟），从这一次尝试开跑算（AUTO-MAS 每次重试都写一行「尝试次数: n/m」）：
+# 日志一直在刷也算超时。
 TASK_HARD_CAP_MIN: dict[str, int] = {
     "MAA": 90,
     "MaaEnd": 120,
     "OK-WW": 150,
 }
 DEFAULT_TASK_HARD_CAP_MIN = 180
-# 整班次三游戏串行的客观硬上限（分钟）：封顶单班死循环刷日志，不让其无限拖死整晚。
+# 整班硬上限（分钟），从这一趟真正开跑算：最慢的周一早班 151 分钟（11-02），留了一倍。
 SHIFT_HARD_CAP_MIN = 300
-# 正在运行的脚本连续多少分钟既无日志推进也无状态变化即判定为「进程/日志停滞」。
-STALL_QUIET_MIN = 20
-# 超过既有计划耗时 + 宽限后，即使日志仍在刷新，健康慢跑保护最多再延展的分钟数（D-07：防止死循环刷日志拖到硬上限才报警）。
-ACTIVE_EXTEND_CAP_MIN = 30
+
+
+def stall_min(script: str, phase: str = AUTOMAS_RUNNING) -> int:
+    """卡住阈值（分钟）：表里有这个脚本这个阶段就用它的，没有就用这个阶段的通用值。"""
+    return STALL_MIN.get((str(script or ""), phase)) or STALL_MIN[("*", phase)]
+
 
 _ANY_ISO_TS = re.compile(r"^\[?(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)")
 _STAMP = r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\.\d+ \|[^|]*\| (\S+) 自动代理 \| "
@@ -75,7 +83,7 @@ _CONFIG_SKIP = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\.\d+ \|[^|]*\| (\S
 
 
 def task_hard_cap(script: str) -> int:
-    """返回指定脚本的单任务客观硬上限（分钟），未知脚本取 DEFAULT_TASK_HARD_CAP_MIN。"""
+    """这个脚本一次尝试的硬上限（分钟），表里没有的脚本取 DEFAULT_TASK_HARD_CAP_MIN。"""
     return TASK_HARD_CAP_MIN.get(str(script or ""), DEFAULT_TASK_HARD_CAP_MIN)
 
 
@@ -83,8 +91,8 @@ def task_hard_cap(script: str) -> int:
 class LivenessStatus:
     """单个运行中任务的进程/日志活跃度快照。"""
 
-    active: bool               # True：最近 STALL_QUIET_MIN 内观察到真实日志/状态推进（健康慢跑不误判）
-    stalled: bool              # True：连续无日志与状态推进达到 STALL_QUIET_MIN（真正停滞）
+    active: bool               # True：卡住阈值内看到过真实日志/状态推进（健康慢跑不误判）
+    stalled: bool              # True：日志和状态连续没推进到了卡住阈值（真正停滞）
     quiet_min: float           # 距上次观察到进展已静默的分钟数
     last_active_at: datetime   # 最近一次观察到进展的时刻
     reason: str = ""           # 白话中文说明
@@ -99,7 +107,7 @@ class LivenessTracker:
 
     def observe(self, task_key: str, *, states_sig: str, log_text: str,
                 app_log_ts: datetime | None, now: datetime,
-                stall_min: float = STALL_QUIET_MIN) -> LivenessStatus:
+                limit_min: float) -> LivenessStatus:
         """结合任务快照日志、脚本状态变化与 app.log 最新时间戳评估任务活跃度。"""
         now, tail = now.astimezone(SERVER_TZ), last_log_line(log_text)
         sig = (str(states_sig or ""), tail)
@@ -121,8 +129,8 @@ class LivenessTracker:
             self._seen[task_key] = (sig, fresh_ts)
             quiet = max(0.0, (now - fresh_ts).total_seconds() / 60.0)
             return (LivenessStatus(True, False, quiet, fresh_ts, f"日志仍在持续推进（距上次输出 {quiet:.0f} 分钟）")
-                    if quiet < stall_min else
-                    LivenessStatus(False, True, quiet, fresh_ts, f"日志已停滞 {quiet:.0f} 分钟没有新动静（停滞阈值 {stall_min:.0f} 分钟）"))
+                    if quiet < limit_min else
+                    LivenessStatus(False, True, quiet, fresh_ts, f"日志已停滞 {quiet:.0f} 分钟没有新动静（停滞阈值 {limit_min:.0f} 分钟）"))
         prev_sig, last_active = prev
         progressed = sig != prev_sig or (fresh_ts is not None and fresh_ts > last_active)
         if sig != prev_sig:
@@ -131,42 +139,14 @@ class LivenessTracker:
             last_active = fresh_ts
         self._seen[task_key] = (sig, last_active)
         quiet = max(0.0, (now - last_active).total_seconds() / 60.0)
-        if progressed or (fresh_ts is not None and quiet < stall_min):
+        if progressed or (fresh_ts is not None and quiet < limit_min):
             return LivenessStatus(True, False, quiet, last_active, f"日志与任务状态仍在活跃推进（距上次进展 {quiet:.0f} 分钟）")
-        if has_log_source and quiet >= stall_min:
-            return LivenessStatus(False, True, quiet, last_active, f"日志与任务状态已连续停滞 {quiet:.0f} 分钟（停滞阈值 {stall_min:.0f} 分钟）")
+        if has_log_source and quiet >= limit_min:
+            return LivenessStatus(False, True, quiet, last_active, f"日志与任务状态已连续停滞 {quiet:.0f} 分钟（停滞阈值 {limit_min:.0f} 分钟）")
         return LivenessStatus(False, False, quiet, last_active, f"暂未见新输出（已静默 {quiet:.0f} 分钟，未达停滞阈值或无在线日志流）")
 
     def drop(self, task_key: str) -> None:
         self._seen.pop(task_key, None)
-
-
-def judge_task_timeout(
-    *,
-    script: str,
-    started_at: datetime,
-    now: datetime,
-    liveness: LivenessStatus,
-    hard_cap_min: int | None = None,
-    stall_min: float = STALL_QUIET_MIN,
-) -> tuple[bool, str]:
-    """基于「进程/日志活跃度停滞检测 ＋ 单任务客观硬上限」的核心超时判定。
-
-    彻底摆脱对过去 7 天 / 上周一最长耗时的脆弱猜测：
-    1. 达到单任务客观硬上限（MAA 90m / MaaEnd 120m / OK-WW 150m）→ 无论日志是否刷屏一律判超时；
-    2. 进程/日志停滞超过 stall_min（默认 20 分钟）→ 立即判停滞超时，不被上周一异常长跑污染；
-    3. 进程/日志仍在活跃推进且未超硬上限 → 判定为健康慢跑，绝不误报超时。
-    """
-    cap = task_hard_cap(script) if hard_cap_min is None else int(hard_cap_min)
-    elapsed_min = max(0.0, (now.astimezone(SERVER_TZ) - started_at.astimezone(SERVER_TZ)).total_seconds() / 60.0)
-    who = script or "当前任务"
-    if elapsed_min >= cap:
-        return True, f"{who} 已运行 {elapsed_min:.0f} 分钟，超过单任务客观硬上限 {cap} 分钟"
-    if liveness.stalled and liveness.quiet_min >= stall_min:
-        return True, f"{who} 日志和任务状态已停滞 {liveness.quiet_min:.0f} 分钟（超过停滞阈值 {stall_min:.0f} 分钟）"
-    if liveness.active:
-        return False, f"{who} 日志和任务状态仍在活跃推进（距上次进展 {liveness.quiet_min:.0f} 分钟，未达硬上限 {cap} 分钟）"
-    return False, ""
 
 
 @dataclass
@@ -434,241 +414,66 @@ def _timed_out(e: dict) -> bool:
     """A record AUTO-MAS ended on its time limit. MAA's and MaaEnd's own result keys count
     too: a MaaEnd that did every task and then hung is booked ok with no failed task
     (collector._judge_result, maaend_done_then_hung) and kept its 「超时」 only in
-    raw["maaend_result"], so until 11-08 its hung minutes went into planned_minutes'
-    clean days (audit 11-08 B-D17)."""
+    raw["maaend_result"] (audit 11-08 B-D17)."""
     raw = e.get("raw") or {}
     words = list(e.get("failed_tasks") or []) + [str(raw.get(k) or "")
                                                   for k in ("general_result", "maa_result", "maaend_result")]
     return any("超时" in str(w) for w in words)
 
 
-def _chain_rows(entries: list[dict], due: datetime) -> list[tuple]:
-    """The records of the queue run that started at `due`, oldest first:
-    (started, finished, ok, timed out, script)."""
-    runs = sorted(((s, _parse(e.get("finished")) or s, e.get("ok") is not False, _timed_out(e), str(e.get("script") or ""))
-                   for e in entries if not (e.get("raw") or {}).get("hand_started") and (s := _parse(e.get("started")))),
-                  key=lambda x: x[0])
-    rows, end = [], None
-    for row in runs:
-        if end is None:
-            if due - timedelta(minutes=5) <= row[0] <= due + timedelta(minutes=CHAIN_START_MIN):
-                rows.append(row)
-                end = row[1]
-            continue
-        if row[0] > end + timedelta(minutes=CHAIN_GAP_MIN):
-            break
-        rows.append(row)
-        end = max(end, row[1])
-    return rows
-
-
-def _chain(entries: list[dict], due: datetime) -> tuple[int | None, bool, bool]:
-    """For the run that started at `due`: (minutes from `due` to its end,
-    every script's last record ok, any record a timeout).
-
-    Clean is judged per script by its last record in the chain: AUTO-MAS retries a
-    failed script, and a retry that succeeds is a clean run (10-01..10-13 the 09:00
-    run was clean on 2 of 13 days when any failed attempt counted - one MaaEnd attempt
-    failing and its retry succeeding - so the limit fell back to the longest day)."""
-    if not (rows := _chain_rows(entries, due)):
-        return None, True, False
-    end = max(r[1] for r in rows)
-    return max(0, int((end - due).total_seconds() // 60)), all({r[4]: r[2] for r in rows}.values()), any(r[3] for r in rows)
-
-
-def run_minutes(entries: list[dict], due: datetime) -> int | None:
-    """Minutes from `due` to the last record of the queue run that started at `due`."""
-    return _chain(entries, due)[0]
-
-
-def _past_run(eng, today: datetime, back: int, hh: int, mm: int, names: list[str], *,
-              alarmed_counts: bool = False, script: "str | None" = None) -> "tuple[int, bool] | None":
-    """(minutes, clean) of the queue run at hh:mm `back` days before `today` (_chain); None when
-    there was none, it timed out, or it raised an overrun alarm. With `alarmed_counts` a run
-    that raised the alarm is given all the same (planned_minutes: the same weekday).
-
-    With `script`: what `script` took by itself in that run, from its first record's start to its
-    last record's end in that run (_chain_rows), clean when its last record is ok. None when it has
-    no record there, one of its records was a timeout, or - unless `alarmed_counts` - the run
-    raised the overrun alarm."""
-    from ark_relay.features import handle  # noqa: PLC0415
-    hhmm = f"{hh:02d}:{mm:02d}"
-    day = today - timedelta(days=back)
-    due = day.replace(hour=hh, minute=mm, second=0, microsecond=0)
-    # An evening run can finish after midnight, in the next day's ledger.
-    entries = (eng.state.read_ledger(day.strftime("%Y-%m-%d"))
-               + eng.state.read_ledger((day + timedelta(days=1)).strftime("%Y-%m-%d")))
-    rows = [r for r in _chain_rows(entries, due) if script is None or r[4] == script]
-    if not rows or any(r[3] for r in rows):
-        return None
-    if not alarmed_counts and any(handle._already_alerted(eng, day.strftime("%Y-%m-%d"), f"队列超时|{n}|{hhmm}")
-                                  for n in names):
-        return None
-    if script is None:
-        m, ok, _to = _chain(entries, due)
-        return m, ok
-    took = max(r[1] for r in rows) - min(r[0] for r in rows)
-    return max(0, int(took.total_seconds() // 60)), rows[-1][2]
-
-
-def planned_minutes(eng, hh: int, mm: int, today: datetime) -> tuple[int, int]:
-    """(planned minutes for the queue at hh:mm, days it was taken from).
-
-    The longest finish among the last HISTORY_DAYS days that were clean (each
-    script's last record ok, _chain), and among the same weekday SAME_WEEKDAY_BACK days
-    back when that day was clean (the Monday shift after the weekly reset). A day that
-    timed out or raised an overrun alarm never counts among the HISTORY_DAYS, so one
-    overlong day does not raise the limit for a week. With fewer than MIN_CLEAN_DAYS clean
-    days, the longest of every day that did not time out is used instead.
-    FALLBACK_LIMIT_MIN only when there is no usable day at all. The day count is the
-    HISTORY_DAYS window's.
-
-    The same weekday counts although it raised the alarm, as long as it was clean (every
-    script's last record ok, none a timeout): the alarm on such a day was this limit being
-    too short for that weekday, and leaving the day out kept it too short the week after
-    (ledger #176: Monday 11-09 alarmed, so Monday 11-16 was timed by a weekday's 65
-    minutes and alarmed at 95 with a shift that takes 138).
-    """
-    names = [q["name"] for q in plan.schedule(eng.cfg.automas_dir)]
-    runs = [r for back in range(1, HISTORY_DAYS + 1) if (r := _past_run(eng, today, back, hh, mm, names))]
-    weekday = [r[0] for back in SAME_WEEKDAY_BACK
-               if (r := _past_run(eng, today, back, hh, mm, names, alarmed_counts=True)) and r[1]]
-    clean = [m for m, ok in runs if ok]
-    if len(clean) >= MIN_CLEAN_DAYS:
-        return max(clean + weekday), len(clean)
-    if runs:
-        return max([m for m, _ in runs] + weekday), len(runs)
-    if weekday:
-        return max(weekday), len(weekday)
-    return FALLBACK_LIMIT_MIN, 0
-
-
-# However long the script whose turn it is may still take by its own history, the two
-# shift alarms wait no longer than this from the shift's start (plus OVERRUN_SLACK_MIN).
-SHIFT_CAP_MIN = FALLBACK_LIMIT_MIN
-
-
-def script_minutes(eng, script: str, hh: int, mm: int, today: datetime) -> "int | None":
-    """The longest `script` took by itself in the queue run at hh:mm on a clean day: among the
-    last HISTORY_DAYS days, and the same weekday SAME_WEEKDAY_BACK days back (MaaEnd gathers on
-    Mondays and Thursdays only: 23-26 minutes on the other days, 64 on 11-12 and 11-16). The
-    days are planned_minutes'. None when no such day has a clean record of it."""
-    names = [q["name"] for q in plan.schedule(eng.cfg.automas_dir)]
-    took = [r[0] for back in range(1, HISTORY_DAYS + 1)
-            if (r := _past_run(eng, today, back, hh, mm, names, script=script)) and r[1]]
-    took += [r[0] for back in SAME_WEEKDAY_BACK
-             if (r := _past_run(eng, today, back, hh, mm, names, alarmed_counts=True, script=script)) and r[1]]
-    return max(took) if took else None
-
-
-def _shift_progress(entries: list[dict], due: datetime, start: datetime,
-                    skip: "str | None" = None) -> "tuple[datetime, set[str]]":
-    """(the moment the shift's last record ended, the scripts with a record) of the queue run that
-    started at `due`: its records since `due` (5 minutes early allowed) that nobody started by hand,
-    leaving out `skip`'s. The moment is the shift's `start` when no record ended later. With `skip`
-    the script running now, it estimates when that script began: the end of the latest record of
-    another script in this shift, else the shift's start (估算当前正在跑的单脚本起点)."""
-    since, ran = start, set()
+def _since_others(entries: list[dict], due: datetime, start: datetime, script: str) -> datetime:
+    """这一班里轮到 `script` 的时刻（估算它开跑）：这一班别的脚本最晚一条记录的结束，没有就是这一趟的开跑时刻。
+    只算排定时刻（早 5 分钟内也算）以后、不是人手动开的记录。"""
+    since = start
     for e in entries:
         s = _parse(e.get("started"))
-        if s is None or s < due - timedelta(minutes=5) or (e.get("raw") or {}).get("hand_started"):
+        if (s is None or s < due - timedelta(minutes=5) or (e.get("raw") or {}).get("hand_started")
+                or str(e.get("script") or "") == script):
             continue
-        script = str(e.get("script") or "")
-        if script == skip:
-            continue
-        ran.add(script)
         since = max(since, _parse(e.get("finished")) or s)
-    return since, ran
+    return since
 
 
-def own_turn(eng, due: datetime, start: datetime, kinds: list[str], entries: list[dict]) -> "tuple | None":
-    """(script, since, minutes) of the script whose turn it is in the queue run that started
-    at `due`: the first of the queue's `kinds` without a record since `due`, the moment the
-    run's last record ended (the shift's `start` when there is none yet, or when that is
-    later), and script_minutes of it. None when every script has its record or the script
-    has no clean day to go by."""
-    since, ran = _shift_progress(entries, due, start)
-    script = next((k for k in kinds if k not in ran), None)
-    if script is None:
-        return None
-    own = script_minutes(eng, script, due.hour, due.minute, due)
-    return (script, since, own) if own is not None else None
+def _attempt_start(eng, script: str, since: datetime) -> datetime:
+    """`script` 这一次尝试的开跑时刻：AUTO-MAS app.log 里它最新一行「尝试次数: n/m」；比 `since` 早的
+    （上一趟的）不算。看门狗结束了卡住的脚本、AUTO-MAS 重试时会再写这一行，硬上限就从重试那一刻重新算。"""
+    got = (getattr(getattr(eng, "_applog", None), "_attempt", None) or {}).get(script)
+    return max(since, got[2]) if got else since
 
 
-def turn_deadline(eng, due: datetime, start: datetime, deadline: datetime, kinds: list[str],
-                  entries: list[dict]) -> "tuple[datetime, tuple | None]":
-    """(the moment the two shift alarms go by, own_turn's answer when it moved that moment).
-
-    `deadline` is the queue's: its start plus planned_minutes plus OVERRUN_SLACK_MIN. A queue
-    past it is not yet a script hanging when the scripts before took longer than on any
-    clean day: 11-16 (Monday) 鸣潮 took 54 minutes with the weekly boss, MaaEnd began at
-    10:15, and at 10:35 the alarm said the shift had run 95 minutes without a result from
-    MaaEnd, twenty minutes into its own hour (ledger #176). So once the queue's planned end
-    is past, the script whose turn it is still gets its own longest clean run plus the same
-    slack, counted from the end of the record before it - and no later than SHIFT_CAP_MIN
-    plus the slack from the shift's start. Never earlier than `deadline`: this only waits.
-    """
-    turn = own_turn(eng, due, start, kinds, entries)
-    if turn is None:
-        return deadline, None
-    own_end = turn[1] + timedelta(minutes=turn[2] + OVERRUN_SLACK_MIN)
-    cap = max(deadline, start + timedelta(minutes=SHIFT_CAP_MIN + OVERRUN_SLACK_MIN))
-    return (min(own_end, cap), turn) if own_end > deadline else (deadline, None)
-
-
-_kinds_said: set = set()   # queue_kinds failures said (check_overrun asks every minute)
-
-
-_RETRY_CLOCK_SAID: dict = {}     # the corrupt-store reason retry_clock already said
-
-
-def retry_clock(eng, due: datetime, limit: int) -> datetime | None:
-    """The latest moment a script of the shift that started at `due` timed out and AUTO-MAS
-    retried it: the 「超时|<script>|<HH:MM:SS>」 marks check_timeouts leaves once the timeout
-    alarm is out, between `due` and the shift's planned end (due + limit + OVERRUN_SLACK_MIN).
-    None when there is none (or no state to read).
-    """
-    end = due + timedelta(minutes=limit + OVERRUN_SLACK_MIN)
-    if (store := getattr(getattr(eng, "state", None), "store", None)) is None:
-        return None
-    from ark_relay.core.statestore import StateCorruptError  # noqa: PLC0415
-    latest = None
-    for day in sorted({due.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")}):
-        try:
-            got = store.get("marks", f"alerted:{day}")
-        except StateCorruptError as exc:
-            # No retry moment can be read: the shift's deadline is placed from its start
-            # alone, so the overrun alarm still goes out (said once per reason, ERROR).
-            if _RETRY_CLOCK_SAID.get("why") != str(exc):
-                _RETRY_CLOCK_SAID["why"] = str(exc)
-                log.debug("状态库坏了，读不出班次超时后重试时刻：%s", exc)
-                log.error("状态库坏了，读不出班次超时后重试的时刻，班次截止按开跑时刻算", exc_info=True)
-            return None
-        for key in got if isinstance(got, list) else []:
-            parts = str(key).split("|")
-            if len(parts) == 3 and parts[0] == "超时":
-                try:
-                    at = datetime.strptime(f"{day} {parts[2]}", "%Y-%m-%d %H:%M:%S").replace(tzinfo=due.tzinfo)
-                except ValueError:
-                    continue
-                if due <= at <= end and (latest is None or at > latest):
-                    latest = at
-    return latest
-
-
-def overrun_moments(eng, now: datetime):
-    """(queue, hhmm, uid, due, limit, deadline, days) for the latest due of every timed
-    queue; `days` is planned_minutes' day count (0: the fallback, no history). The
-    deadline runs from retry_clock when a script of that run timed out and was retried."""
+def _latest_runs(eng, now: datetime):
+    """(queue, "HH:MM", due) for the latest due of every time of every timed queue, when that time
+    runs something on that day."""
     for q, hhmm, hh, mm in _queue_times(eng.cfg.automas_dir):
         due = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
         if due > now:
             due -= timedelta(days=1)
-        if not plan.runs_at(q, hhmm, due):
-            continue        # off that weekday, or every item skipped: no run to overrun
-        limit, days = planned_minutes(eng, hh, mm, due)
-        yield (q, hhmm, q.get("uid"), due, limit,
-               (retry_clock(eng, due, limit) or due) + timedelta(minutes=limit + OVERRUN_SLACK_MIN), days)
+        if plan.runs_at(q, hhmm, due):
+            yield q, hhmm, due
+
+
+def _open_shifts(eng, now: datetime):
+    """(queue, due, missing scripts) for each shift that came due on this boot and still has scripts
+    without a record. A script the missing-item check already reported (handle's key, also set by
+    check_config_skips) is that fault's one push and is left out."""
+    from ark_relay.features import handle, shutdown  # noqa: PLC0415
+    booted = eng._boot_time(now)
+    if booted is None or eng._shutdown_issued:
+        return
+    entries = eng._recent_entries(now)
+    for q in shutdown._shift_queues(eng, now, booted):
+        due = q["due"].astimezone(SERVER_TZ)
+        day, hhmm = due.strftime("%Y-%m-%d"), due.strftime("%H:%M")
+        if missing := [k for k in shutdown._missing_kinds(eng, q, entries)
+                       if not handle._settled(eng, day, f"{day}/{q['name']}/{hhmm}/{k}")]:
+            yield q, due, missing
+
+
+def overdue_moments(eng, now: datetime) -> list[tuple[datetime, str]]:
+    """Engine.next_deadline: wake when a shift still lacking a record passes the shift cap. Nothing
+    else may wake the loop then (no script running, AUTO-MAS not answering)."""
+    return [(end, f"核对「{q['name']}」{due:%H:%M} 那趟有没有出结果")
+            for q, due, _ in _open_shifts(eng, now) if (end := due + timedelta(minutes=SHIFT_HARD_CAP_MIN)) > now]
 
 
 def last_log_line(log_text, limit: int = 200) -> str:
@@ -720,122 +525,92 @@ def _app_task(eng, task):
     return next((t for t in trigger.read(eng.cfg.automas_dir) if t.id == tid or (len(tid) >= 8 and t.id.startswith(tid))), None)
 
 
-def _late_start(app, due: datetime) -> datetime | None:
-    """When the running task was created after its due minute: its creation time, else None."""
-    return None if app is None or app.created.replace(second=0, microsecond=0) <= due else app.created
+def _running_overrun(eng, now: datetime, tracker: LivenessTracker, task, name: str, hhmm: str,
+                     due: datetime, entries: list[dict]) -> "tuple[str, str, str] | None":
+    """这一班的任务 AUTO-MAS 还显示在跑：在跑的脚本卡住、它这一次尝试过了硬上限、或整班过了硬上限时，
+    返回（标题, 正文, 判定原因）；都没有返回 None。人手动开的那一趟不算这一班（_not_the_shift）。"""
+    from ark_relay.core import engine as _engine  # noqa: PLC0415
+    app = _app_task(eng, task)
+    if _not_the_shift(eng, task, app):
+        return None
+    # 这一趟真正开跑的时刻：手机「现在跑」、补跑这类晚于排定时刻建的任务，从它自己建起算（#151：
+    # 00:52 重跑 21:30 那一班，7 秒后就按 21:30 报了已跑 202 分钟）。AUTO-MAS 到点自己建的还按排定时刻。
+    start = app.created if app is not None and app.created.replace(second=0, microsecond=0) > due else due
+    items = _engine._task_items(task)
+    states = "、".join(f"{i.get('name')} {i.get('status')}" for i in items)
+    # 没跑完的里排第一个（运行，或卡在等待/启动中）就是这一班正在跑的那个
+    script = next((str(i.get("name") or "") for i in items if str(i.get("status") or "") not in _engine._SNAPSHOT_DONE), "")
+    # 只认这个脚本自己的「<脚本> 自动代理」行，而且是这一趟开跑以后的
+    seen = (getattr(getattr(eng, "_applog", None), "activity_at", None) or {}).get(script)
+    limit = stall_min(script)
+    live = tracker.observe(f"{due:%Y-%m-%d}|{name}|{hhmm}|{task.get('taskId') or ''}", states_sig=states,
+                           log_text=str(task.get("log") or ""), now=now, limit_min=limit,
+                           app_log_ts=seen if seen is not None and seen >= start - timedelta(minutes=2) else None)
+    ran = (now - start).total_seconds() / 60
+    took = (now - _attempt_start(eng, script, _since_others(entries, due, start, script))).total_seconds() / 60
+    if ran >= SHIFT_HARD_CAP_MIN:
+        why = f"整班已跑 {ran:.0f} 分钟，过了一班最多给的 {SHIFT_HARD_CAP_MIN} 分钟"
+    elif script and took >= (cap := task_hard_cap(script)):
+        why = f"{script} 这一次已跑 {took:.0f} 分钟，过了它一次最多给的 {cap} 分钟（日志还在刷也算）"
+    elif script and live.stalled:
+        why = f"{script} 日志和任务状态已经 {live.quiet_min:.0f} 分钟没推进（{limit} 分钟不动就算卡住）"
+    else:
+        return None
+    body = texts.shift_overrun_body(name, due, now, states, last_log_line(task.get("log")), why,
+                                    started=start if start != due else None)
+    return texts.shift_overrun(name), body, why
 
 
 def check_overrun(eng, now: datetime, snap) -> None:
-    """运行中队列超时与停滞检查：以「进程/日志活跃度停滞检测 ＋ 单任务客观硬上限」为核心判定。
+    """一班一条「超时/卡住」群告警，只看三样（见文件头那张表）：
 
-    - 进程/日志持续有真实推进且未达到单任务/整班客观硬上限 → 判定为健康慢跑，不误报超时；
-    - 正在运行的脚本连续静默达到 STALL_QUIET_MIN（20 分钟）→ 立刻报停滞超时，不被上周一异常长跑拖延；
-    - 达到单任务或整班客观硬上限 → 即使日志仍在死循环刷屏也强制报警；
-    - 缺少日志时间戳的静态快照仍保留既有 deadline / turn_deadline 兜底契约。
+    - AUTO-MAS 运行快照里这一班还在跑：在跑的脚本卡住、它这一次尝试过了硬上限、整班过了硬上限
+      （_running_overrun）；日志在推进、也没过硬上限的慢跑不报；
+    - 快照里没在跑（AUTO-MAS 问不到、任务没了），这次开机后到点的一班却还有脚本没记录：整班过了
+      SHIFT_HARD_CAP_MIN 就报「一直没出结果」。AUTO-MAS 说还在跑或排队等着的脚本归上一条管。
+    `snap` 为 None（AUTO-MAS 问不到）时只看第二样。两样同一个键：一班只报一次。
     """
     from ark_relay.core import engine as _engine  # noqa: PLC0415
-    from ark_relay.features import errwatch, handle, shutdown  # noqa: PLC0415
-    if snap is None:
-        return       # AUTO-MAS 暂时问不到；app.log 的单次超时告警仍独立照常工作
     tracker = getattr(eng, "_liveness_tracker", None) or LivenessTracker()
     eng._liveness_tracker = tracker
-    alive_logged: set[str] = getattr(eng, "_overrun_alive_logged", None)
-    if alive_logged is None:
-        alive_logged = eng._overrun_alive_logged = set()
-
-    for q, hhmm, uid, due, limit, deadline, days in overrun_moments(eng, now):
-        day, q_name = due.strftime("%Y-%m-%d"), q["name"]
-        key = f"队列超时|{q_name}|{hhmm}"
-        # shutdown._alarm_shift_overdue may have pushed this same run while AUTO-MAS could not be asked.
-        # one fault, one push: one shift run (queue + its due time) running long, re-checked every minute
-        if handle._already_alerted(eng, day, key) or handle._already_alerted(eng, day, f"{shutdown.OVERDUE_KEY}|{q_name}|{hhmm}"):
+    entries = None
+    for q, hhmm, due in _latest_runs(eng, now):
+        if snap is None or (task := _queue_task(snap, q.get("uid"), q["name"])) is None or not _engine._task_unfinished(task):
             continue
-        if (task := _queue_task(snap, uid, q_name)) is None or not _engine._task_unfinished(task):
+        if _alerted(eng, q["name"], due):
             continue
-        items = _engine._task_items(task)
-        states = "、".join(f"{i.get('name')} {i.get('status')}" for i in items)
-        # Every script not finished counts (运行, and 等待 / 启动中 stuck before it runs);
-        # the first in the queue's order is the one the shift is on.
-        running_scripts = [str(i.get("name") or "") for i in items if str(i.get("status") or "") not in _engine._SNAPSHOT_DONE]
-        active_script = running_scripts[0] if running_scripts else ""
-        app = _app_task(eng, task)
-        started = _late_start(app, due)
-        base_start = deadline - timedelta(minutes=limit + OVERRUN_SLACK_MIN)
-        restarted = retry_clock(eng, started, limit) if started is not None else (base_start if base_start != due else None)
-        eff_start = (restarted or started) if started is not None else base_start
-        raw_app_ts = (getattr(getattr(eng, "_applog", None), "activity_at", None) or {}).get(active_script)
-        app_ts = raw_app_ts if (raw_app_ts is not None and raw_app_ts >= eff_start - timedelta(minutes=2)) else None
-        task_key = f"{day}|{q_name}|{hhmm}|{task.get('taskId') or ''}"
-        liveness = tracker.observe(task_key, states_sig=states, log_text=str(task.get("log") or ""), app_log_ts=app_ts, now=now)
-
-        # 计算客观硬上限：优先检查正在运行单脚本自身的硬上限，同时受整班次硬上限封顶
-        entries = shutdown._recent_entries(eng, now)
-        shift_elapsed_min = max(0.0, (now - eff_start).total_seconds() / 60.0)
-        hard_cap_reason = ""
-        if shift_elapsed_min >= SHIFT_HARD_CAP_MIN:
-            hard_cap_reason = f"整班次已运行 {shift_elapsed_min:.0f} 分钟，超过客观硬上限 {SHIFT_HARD_CAP_MIN} 分钟"
-        elif active_script and (liveness.active or liveness.stalled):
-            cap_hit, cap_msg = judge_task_timeout(script=active_script, started_at=_shift_progress(entries, due, eff_start, active_script)[0], now=now, liveness=liveness)
-            if cap_hit and "客观硬上限" in cap_msg:
-                hard_cap_reason = cap_msg
-
-        # 1) 健康慢跑保护：日志/状态仍在活跃推进、未超客观硬上限，且未超出计划时长 + 额外活跃延展上限（D-07）-> 不误判超时
-        eff_deadline = max(deadline, eff_start + timedelta(minutes=limit + OVERRUN_SLACK_MIN))
-        active_extend_until = eff_deadline + timedelta(minutes=ACTIVE_EXTEND_CAP_MIN)
-        if liveness.active and not hard_cap_reason and now < active_extend_until:
-            if now >= deadline and not _not_the_shift(eng, task, app) and task_key not in alive_logged:
-                alive_logged.add(task_key)
-                log.info("⏳ %s %s 超过历史参考时长，但进程/日志仍在活跃推进（%s），未达硬上限，不误报超时", q_name, hhmm, liveness.reason)
+        if entries is None:
+            entries = eng._recent_entries(now)
+        if got := _running_overrun(eng, now, tracker, task, q["name"], hhmm, due, entries):
+            _push(eng, q["name"], due, *got)
+    for q, due, missing in _open_shifts(eng, now):
+        if now < due + timedelta(minutes=SHIFT_HARD_CAP_MIN) or _alerted(eng, q["name"], due):
             continue
-
-        # 2) 判断是否触发告警：客观硬上限 / 活跃脚本真实停滞 / 静态快照或活跃延展封顶 deadline
-        stall_reason = active_cap_note = ""
-        turn = None
-        if hard_cap_reason:
-            alert_kind = "hard-cap"
-        elif running_scripts and liveness.stalled:
-            alert_kind = "stall"
-            stall_reason = f"{active_script} 日志和任务状态已停滞 {liveness.quiet_min:.0f} 分钟（超过停滞阈值 {STALL_QUIET_MIN} 分钟）"
-        else:
-            if now < deadline:
-                continue
-            try:
-                scripts = plan._scripts(Path(eng.cfg.automas_dir) / "config")
-                q_kinds = list(dict.fromkeys(k for u in (plan.runs_at(q, hhmm, due) or []) if (k := (scripts.get(u) or {}).get("kind"))))
-            except Exception as exc:  # noqa: BLE001 - without the list the queue's own deadline stands
-                if (said := f"{q_name}|{type(exc).__name__}: {exc}") not in _kinds_said:
-                    _kinds_said.add(said)
-                    log.debug("队列「%s」%s 这一班跑哪些脚本读不出来（%s: %s）", q_name, hhmm, type(exc).__name__, exc)
-                    log.info("队列「%s」%s 这一班跑哪些脚本读不出来，超时只按整个队列的时限判", q_name, hhmm, exc_info=True)
-                q_kinds = []
-            hold, turn = turn_deadline(eng, due, base_start, deadline, q_kinds, entries)
-            if now < hold:
-                continue
-            alert_kind = "deadline"
-            if liveness.active and now >= active_extend_until:
-                active_cap_note = f"虽然还有输出，但已超过计划耗时与额外宽限（{ACTIVE_EXTEND_CAP_MIN} 分钟），不再继续静默等待"
-
-        # 先排除手动任务，再判迟开延后窗口
-        if _not_the_shift(eng, task, app) or (not hard_cap_reason and not stall_reason and started is not None and now < eff_start + timedelta(minutes=limit + OVERRUN_SLACK_MIN)):
+        if snap is not None and not (missing := [k for k in missing if not _engine._script_unfinished(snap, k)]):
             continue
-        body = texts.shift_overrun_body(q_name, due, now, limit, OVERRUN_SLACK_MIN, states, last_log_line(task.get("log")), days, restarted=restarted, started=started)
-        if turn is not None:
-            body += "\n" + texts.own_turn_note(turn[0], turn[1], now, turn[2], OVERRUN_SLACK_MIN)
-        for prefix, note in (("客观硬上限触发", hard_cap_reason), ("活跃度停滞检测", stall_reason), ("活跃延展封顶", active_cap_note)):
-            if note:
-                body += f"\n{prefix}：{note}"
-                break
-        if errs := eng.notifier.send(texts.shift_overrun(q_name), body, alert=True):
-            log.error("队列超时告警没推出去，下一轮再试：%s", q_name)
-            continue
-        handle._mark_alerted(eng, day, key)
-        extra, when = errwatch.group_pushed(texts.shift_overrun(q_name), errs, eng.notifier), (f"{hhmm}（这趟 {started:%H:%M}）" if started else hhmm)
-        if alert_kind == "stall":
-            log.warning("⏰ %s %s 检测到进程/日志停滞（%s），已告警", q_name, when, stall_reason, extra=extra)
-        elif alert_kind == "hard-cap":
-            log.warning("⏰ %s %s 超过客观硬上限（%s），已告警", q_name, when, hard_cap_reason, extra=extra)
-        else:
-            log.warning("⏰ %s %s 开跑，%s 还没跑完（计划 %d 分钟 + %d），已告警", q_name, when, now.strftime("%H:%M"), limit, OVERRUN_SLACK_MIN, extra=extra)
+        why = f"{'、'.join(missing)} 还没有记录，AUTO-MAS 也没显示它在跑"
+        _push(eng, q["name"], due, texts.shift_no_result(q["name"]),
+              texts.shift_no_result_body(q["name"], due, now, "、".join(missing), SHIFT_HARD_CAP_MIN), why)
+
+
+def _alarm_key(name: str, due: datetime) -> tuple[str, str]:
+    """(day, key) of the one overrun alarm of shift run `name` due at `due`."""
+    return due.strftime("%Y-%m-%d"), f"队列超时|{name}|{due:%H:%M}"
+
+
+def _alerted(eng, name: str, due: datetime) -> bool:
+    from ark_relay.features import handle  # noqa: PLC0415
+    # one fault, one push: one shift run (queue + its due time) stuck, overlong or without a result, re-checked every minute
+    return handle._already_alerted(eng, *_alarm_key(name, due))
+
+
+def _push(eng, name: str, due: datetime, title: str, body: str, why: str) -> None:
+    from ark_relay.features import errwatch, handle  # noqa: PLC0415
+    if errs := eng.notifier.send(title, body, alert=True):
+        log.error("队列超时告警没推出去，下一轮再试：%s", name)
+        return
+    handle._mark_alerted(eng, *_alarm_key(name, due))
+    log.warning("⏰ %s %s 那一班：%s，已告警", name, f"{due:%H:%M}", why, extra=errwatch.group_pushed(title, errs, eng.notifier))
 
 
 def next_moments(eng, now: datetime, running: bool) -> list[tuple[datetime, str]]:

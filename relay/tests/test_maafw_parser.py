@@ -566,12 +566,14 @@ def _part_maaend_watchdog_antilivelock():
     # 真实协议更新仅写在 debug/cpp-algo/debug/maafw.log 中：双目录监听必须准确抓到！
     (cpp_dbg / "maafw.log").write_text(
         '[2026-11-28 09:34:28.100][DBG][Px2][Tx2][OCRer.cpp] '
-        '[all_results_=[{"text":"请您仔细阅读并同意以下协议。"}]] [param_.expected=[]]\n',
+        '[all_results_=[{"text":"请您仔细阅读并同意以下协议。"}]] [param_.expected=[]]\n'
+        '[2026-11-28 09:34:29.300][INF][Px2][Tx2][Utils/EventDispatcher.hpp][L65][MaaNS::EventDispatcher::notify] '
+        '!!!OnEventNotify!!! [handle=true] [msg=Node.PipelineNode.Succeeded] [details={}]\n',
         encoding="utf-8",
     )
     w.poll()
-    check("cpp-algo/debug 里的真实协议更新弹窗被准确捕获且更新最新时间戳",
-          (w.agreement_seen, w.last_stamp), (1, "2026-11-28 09:34:28"))
+    check("cpp-algo/debug 里的真实协议更新弹窗被准确捕获，那边做成的步骤也算上",
+          (w.agreement_seen, w.lines_seen, w.steps_seen, w.last_step), (1, 3, 1, "2026-11-28 09:34:29"))
 
     print("[4.2 maaend_watchdog: go-service.exe 缺席但日志推进 -> 0 误杀；停滞 -> 准确介入]")
     RUNNING = {"tasks": [{"task": {"scripts": {"order": [{"uid": "s0"}], "data": {"s0": {"info": {"name": "MaaEnd", "status": "运行"}}}}}}]}
@@ -597,15 +599,15 @@ def _part_maaend_watchdog_antilivelock():
     for i in range(20):
         t[0] += 60
         lines += 15
-        dog.tick(lines, f"2026-11-28 09:{10 + i:02d}:00")
+        dog.tick(lines, lines, f"2026-11-28 09:{10 + i:02d}:00")
     check("go-service.exe 缺席 20 分钟但日志持续推进 -> 0 误杀、0 报警", (killed, sent), ([], []))
 
     # 此时日志完全停滞：60 秒首次确认停滞 + 60 秒二次确认 -> 精准介入（绝不杀 Endfield.exe）
     t[0] += 60
-    dog.tick(lines, "2026-11-28 09:29:00")
+    dog.tick(lines, lines, "2026-11-28 09:29:00")
     check("刚停滞 60 秒首次确认不急杀", killed, [])
     t[0] += 60
-    dog.tick(lines, "2026-11-28 09:29:00")
+    dog.tick(lines, lines, "2026-11-28 09:29:00")
     check("go-service.exe 缺席且日志持续停滞 -> 准确杀 MaaEnd.exe 与 cpp-algo.exe，不碰 Endfield.exe",
           (killed, sent),
           ([(21260, "MaaEnd.exe"), (21940, "cpp-algo.exe")], [texts.MAAEND_STUCK_KILLED]))
