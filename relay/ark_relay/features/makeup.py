@@ -552,7 +552,7 @@ def _round_before(ledger: list, last: dict, started_at: datetime) -> tuple[list[
     return sorted(earlier, key=lambda x: x[0], reverse=True), undated
 
 
-GATHERING = "自动采集"     # MaaEnd's AutoCollect task as its failure sentence names it, emoji stripped
+GATHERING = causes.GATHERING     # MaaEnd's AutoCollect task as its failure sentence names it, emoji stripped
 
 
 def maaend_only_gathering_left(eng, rec) -> str:

@@ -387,19 +387,31 @@ def manual_stop(e: dict) -> bool:
 
 
 # 账本每行的 outcome（State 写这一行、改这一行时都重算一遍；旧账本没有的读的时候补上）：
-# 做完了 / 没做完或失败了、还算没修好 / 被挡住、这里谁都修不了（附原因，core.causes）
+# 做完了 / 没做完或失败了、还算没修好 / 被挡住、关机不等它（附原因，core.causes）。关机只看它（shutdown._shift_unfixed）
 DONE, UNFIXED, BLOCKED = "done", "unfixed", "blocked"
+_LEADING_EMOJI = re.compile(r"^[^\u4e00-\u9fffA-Za-z0-9]+")
 
 
 def outcome(e: dict) -> dict:
-    """{"state": DONE | UNFIXED | BLOCKED, "why": 说给人听的, "cause": core.causes 的键（被挡时）}。"""
+    """{"state": DONE | UNFIXED | BLOCKED, "why": 说给人听的, "cause": core.causes 的键（被挡时）}，
+    没修好的再可能带 "any_user": True：调度程序开跑前就拒了整个脚本（配置检查没过），那时还不知道是哪个账号，
+    同脚本同模式后来哪个账号跑干净了都算修好。
+
+    跑成了、没干完的只剩自动采集（按 incomplete 里检查项的 key 认）：关机前 collect_retry 单独补，算做完了；
+    12-08 前旧账本的 incomplete 是一段中文、拆不了项，拿不准剩的是不是只有采集，算没修好。"""
+    from ark_relay.features import outcome as verdicts  # noqa: PLC0415 - features import core
+    raw = e.get("raw") if isinstance(e.get("raw"), dict) else {}
     if e.get("ok"):
-        from ark_relay.features import outcome as verdicts  # noqa: PLC0415 - features import core
-        why = verdicts.text(e.get("incomplete")).strip()
-        return {"state": UNFIXED, "why": why} if why else {"state": DONE, "why": ""}
-    if (c := causes.of(e.get("raw"))) and not causes.CAUSES[c].shutdown_waits:
-        return {"state": BLOCKED, "why": causes.CAUSES[c].why, "cause": c}
-    return {"state": UNFIXED, "why": "、".join(str(t) for t in e.get("failed_tasks") or [])}
+        if left := verdicts.without(e.get("incomplete"), causes.GATHERING):
+            return {"state": UNFIXED, "why": _incomplete_note(left)}
+        return {"state": DONE, "why": causes.CAUSES["gathering_left"].why if e.get("incomplete") else ""}
+    failed = [str(t) for t in e.get("failed_tasks") or []]
+    gathering = bool(failed) and all(_LEADING_EMOJI.sub("", t).strip() == causes.GATHERING for t in failed)
+    for c in (causes.of(raw), "gathering_left" if gathering else ""):
+        if c and not causes.CAUSES[c].shutdown_waits:
+            return {"state": BLOCKED, "why": causes.CAUSES[c].why, "cause": c}
+    out = {"state": UNFIXED, "why": "、".join(failed[:3]) + ("…" if len(failed) > 3 else "")}
+    return {**out, "any_user": True} if raw.get("automas_config_skip") else out
 
 
 def episode_kinds(entries: list[dict]) -> dict[str, str]:

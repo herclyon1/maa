@@ -2,7 +2,7 @@
 日报（episode_kinds）各列一份名单、互相不一样，现在都只查这一张表；新原因在这里加一行。
 
 shutdown_waits：关机前还要不要等它修好。False 是这里谁都修不了（停服、进不了游戏、理智不够、有人按了停），
-True 是要人来管（有人手动开的、协议更新等人点同意），照旧留着。
+或关机前另有人补（只差自动采集：collect_retry 单独补那几条路线）；True 是要人来管（有人手动开的、协议更新等人点同意），照旧留着。
 kind：日报里这一趟算哪类（ledger.episode_kinds）；空串是照普通失败报。
 有原因的一律不补跑：补跑跑的是同一份配置、同一个游戏，原因还在。
 """
@@ -28,7 +28,12 @@ CAUSES: dict[str, Remedy] = {
     "maaend_update_after_done": Remedy("这一班做完后装新版自重启", False, "update"),
     "hand_started": Remedy("有人在 AUTO-MAS 上手动开的", True),
     "maaend_agreement_at": Remedy("协议更新要人点同意", True),
+    # 不是 raw 里的旗标：失败的任务只剩自动采集时由 ledger.outcome 认（of 永远认不到它）
+    "gathering_left": Remedy("只差自动采集，关机前单独补跑", False),
 }
+
+# MaaEnd 自动采集：账本 incomplete 里那一项检查的 key，也是它失败时任务名去掉表情后的样子
+GATHERING = "自动采集"
 
 
 def of(raw: "dict | None") -> str:

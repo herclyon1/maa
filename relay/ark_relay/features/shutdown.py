@@ -7,7 +7,6 @@ countdown when a phone order asks for it.
 from __future__ import annotations
 
 import logging
-import re
 import threading
 import time
 from dataclasses import dataclass
@@ -211,31 +210,20 @@ def _not_shift(eng, now: datetime, entries: list[dict], booted, shift: list[dict
 BOOT_SLACK_S = 120   # the boot time is now - uptime, so two reads of one boot differ by seconds
 
 
-def _incomplete_unfixed(e: dict):
-    """What an ok=True record left undone (outcome.verdict) less gathering, which collect_retry
-    re-runs at the power-off moment; falsy when nothing else is undone."""
-    from ark_relay.features import outcome  # noqa: PLC0415
-    from ark_relay.features.makeup import GATHERING  # noqa: PLC0415
-    v = e.get("incomplete") or None
-    return outcome.without(v, GATHERING) if e.get("script") == "MaaEnd" else v
-
-
-_LEADING_EMOJI = re.compile(r"^[^\u4e00-\u9fffA-Za-z0-9]+")
-
-
 def _shift_unfixed(shift: list[dict], entries: list[dict], off: "set[int] | frozenset" = frozenset()) -> list[str]:
     """「明日方舟（开始唤醒）」 for each (script, user, mode) of the current shift (_current_shift)
-    whose latest record since the shift's time failed or ended incomplete, unless that failure is
-    one nobody here can fix (its ledger outcome is BLOCKED, core.causes) or gathering only. A later clean record (an AUTO-MAS retry, the make-up, a run by
-    hand) fixes it. manual_stop records neither fix nor fail (ledger.manual_stop) and are skipped
-    so they never mask an earlier real failure. Off-shift (`off`: test or hand-started) runs that
-    failed or ended incomplete do not count against the shift; a clean off-shift run fixes it.
-    Transitional records are superseded by any non-transitional record of the same key, while a
+    whose latest record since the shift's time is still unfixed by its ledger outcome (core.outcome:
+    DONE and BLOCKED do not hold the power-off, core.causes says why). A later DONE record (an
+    AUTO-MAS retry, the make-up, a run by hand) fixes it; one whose outcome is any_user (AUTO-MAS
+    refused the whole script before any account ran) is fixed by a later DONE record of the same
+    script and mode under any user. manual_stop records neither fix nor fail (ledger.manual_stop)
+    and are skipped so they never mask an earlier real failure. Off-shift (`off`: test or
+    hand-started) runs that are not DONE do not count against the shift; a DONE off-shift run fixes
+    it. Transitional records are superseded by any non-transitional record of the same key, while a
     shift whose only record for a key is a failed transitional one (e.g. a MaaEnd update restart
     with RunTimesLimit=1) still holds."""
     from ark_relay.core import ledger as core  # noqa: PLC0415
     from ark_relay.features.handle import GAME  # noqa: PLC0415 - handle imports this module
-    from ark_relay.features.makeup import GATHERING  # noqa: PLC0415
     cur = _current_shift(shift)
     if not cur:
         return []
@@ -243,13 +231,14 @@ def _shift_unfixed(shift: list[dict], entries: list[dict], off: "set[int] | froz
     kinds = {k for q in cur for k in q.get("kinds", [])}
     latest_final: dict = {}
     latest_trans: dict = {}
+    got: dict = {}          # id(record) -> its outcome
     corrupt_count = 0
     for e in entries:
         try:
             if e.get("script") not in kinds or _entry_time(e) < since or core.manual_stop(e):
                 continue
-            clean_ok = bool(e.get("ok")) and not _incomplete_unfixed(e)
-            if id(e) in off and not clean_ok:
+            o = got[id(e)] = core.outcome(e)
+            if id(e) in off and o["state"] != core.DONE:
                 continue
             key = (e["script"], str(e.get("user") or ""), core.maa_mode(e))
             bucket = latest_trans if e.get("transitional") else latest_final
@@ -264,24 +253,15 @@ def _shift_unfixed(shift: list[dict], entries: list[dict], off: "set[int] | froz
     if corrupt_count:
         out.append(f"账本有 {corrupt_count} 条记录时间或内容损坏，保守留机")
     for (script, _user, mode), e in sorted(latest.items()):
-        raw = e.get("raw") or {}
-        label = ({"OK-WW": "鸣潮", **GAME}).get(script, script) + ("剿灭" if mode == "剿灭" else "")
-        if e.get("ok"):
-            if undone := _incomplete_unfixed(e):
-                out.append(f"{label}（{core._incomplete_note(undone)}）")
+        o = got[id(e)]
+        if o["state"] != core.UNFIXED:
             continue
-        if core.outcome(e)["state"] == core.BLOCKED:
-            continue
-        if raw.get("automas_config_skip") and any(
-                s2 == script and m2 == mode and _entry_time(e2) >= _entry_time(e)
-                and bool(e2.get("ok")) and not _incomplete_unfixed(e2)
+        if o.get("any_user") and any(
+                s2 == script and m2 == mode and _entry_time(e2) >= _entry_time(e) and got[id(e2)]["state"] == core.DONE
                 for (s2, _u2, m2), e2 in latest_final.items()):
             continue
-        failed = [str(t) for t in e.get("failed_tasks") or []]
-        if failed and all(_LEADING_EMOJI.sub("", str(t or "")).strip() == GATHERING for t in failed):
-            continue
-        what = "、".join(failed[:3]) + ("…" if len(failed) > 3 else "")
-        out.append(f"{label}（{what or '没说是哪一项'}）")
+        label = ({"OK-WW": "鸣潮", **GAME}).get(script, script) + ("剿灭" if mode == "剿灭" else "")
+        out.append(f"{label}（{o['why'] or '没说是哪一项'}）")
     return out
 
 

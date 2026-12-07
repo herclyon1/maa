@@ -228,6 +228,8 @@ def _part_shift_rounds_and_unfixed():
     from ark_relay.core.config import SERVER_TZ; from ark_relay.core.ledger import State
     from ark_relay.features import collect_retry, evidence as error_evidence, outcome, selfcheck as shiftcheck, shutdown, trigger
     gathering = outcome.verdict([outcome.Check("自动采集 真的走了路线", False, "没走通", key="自动采集")], "MaaEnd")
+    gathering_and = outcome.verdict([outcome.Check("自动采集 真的走了路线", False, "没走通", key="自动采集"),
+                                     outcome.Check("基质刷取 真的刷了", False, "没刷", key="基质刷取")], "MaaEnd")
     REAL_UNFIXED = _without_unfixed_gate(shutdown); at = lambda h, m, s=0: datetime(2026, 10, 1, h, m, s, tzinfo=SERVER_TZ)
     _ledger(STATE, "2026-10-01", [
         _rec(r, s, "u", a, b, ok is True, [] if ok is True else (["OK-WW 运行超时"] if ok == "超时" else ["赠送干员礼物", "装备制造"]))
@@ -306,6 +308,11 @@ def _part_shift_rounds_and_unfixed():
         (M, [urec("MAA", 9, 30, False, ["剿灭"], annihilation=True), urec("MAA", 9, 45, True, annihilation=False)], (), ["明日方舟剿灭（剿灭）"]),
         (M, [urec("OK-WW", 11, 0, True, incomplete="· 每日活跃：60/100")], (), ["鸣潮（没干完：· 每日活跃：60/100）"]),
         (M, [urec("MaaEnd", 9, 34, True, incomplete=gathering)], (), []),
+        # 采集之外还有没干成的：按 key 去掉采集那一项，剩的照样留机
+        (M, [urec("MaaEnd", 9, 34, True, incomplete=gathering_and)], (), ["终末地（没干完：MaaEnd 这一轮有 1 项没干成，但它自己没报错：基质刷取 真的刷了：没刷）"]),
+        # 配置检查拒跑、后面没有干净的一趟：留机；有人手动开的那趟只差采集失败：关机照样不等
+        (M, [urec("MaaEnd", 9, 30, False, [], user="", automas_config_skip=True)], (), ["终末地（没说是哪一项）"]),
+        (M, [urec("MaaEnd", 9, 34, False, ["🧺自动采集"], hand_started=True)], (), []),
         # 12-08 前旧账本的中文段落不拆项：拿不准剩的是不是只有采集，按没修好留机
         (M, [urec("MaaEnd", 9, 34, True, incomplete="· 自动采集 真的没走通")], (), ["终末地（没干完：· 自动采集 真的没走通）"]),
         (M, [urec("OK-WW", 11, 0, False, ["x"], transitional=True), urec("OK-WW", 11, 5, True)], (), []),
@@ -318,7 +325,7 @@ def _part_shift_rounds_and_unfixed():
         *[(M, [urec("MaaEnd", 9, 34, False, TASKS, **{fl: True})], (), []) for fl in ("maintenance", "maaend_unreachable", "okww_unreachable", "manual_stop", "maaend_update_after_done")],
         *[(M, [END_BAD, urec("MaaEnd", 9, 50, ok, manual_stop=True)], (), END_TASKS) for ok in (False, True)],
     ]
-    check("_shift_unfixed 25-case matrix", [shutdown._shift_unfixed(qs, ents, *([off] if off else [])) for qs, ents, off, _ in cases], [w for _, _, _, w in cases])
+    check("_shift_unfixed 28-case matrix", [shutdown._shift_unfixed(qs, ents, *([off] if off else [])) for qs, ents, off, _ in cases], [w for _, _, _, w in cases])
 
     # 09-19 round replay + makeup dispatch + stale morning shift
     at19 = lambda hms: (datetime(2026, 9, 19, tzinfo=SERVER_TZ) + timedelta(**dict(zip(("hours", "minutes", "seconds"), (int(x) for x in hms.split(":")))) )).isoformat()
@@ -1326,7 +1333,7 @@ def _part_causes_and_ledger_outcome():
                                  for k, f in (("m", "okww_unreachable"), ("n", "maa_sanity_short"), ("h", "hand_started"))]),
            [k for k, r in causes.CAUSES.items() if r.shutdown_waits]),
           ({"a": {"state": "done", "why": ""}, "b": {"state": "blocked", "why": "终末地进不了游戏（客户端待更新）", "cause": "maaend_unreachable"},
-            "c": {"state": "unfixed", "why": "· 基质刷取：没刷"}, "d": {"state": "blocked", "why": "有人按了停", "cause": "manual_stop"}},
+            "c": {"state": "unfixed", "why": "没干完：· 基质刷取：没刷"}, "d": {"state": "blocked", "why": "有人按了停", "cause": "manual_stop"}},
            ["done", "blocked", "unfixed", None], [True, False, False, True], {"m": "maintenance", "n": "nosanity"},
            ["hand_started", "maaend_agreement_at"]))
 
