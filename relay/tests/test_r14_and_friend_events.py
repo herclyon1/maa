@@ -13,6 +13,8 @@ import sys
 import textwrap
 import threading
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
@@ -1279,6 +1281,59 @@ def _part_sidestory_early_stage_autonav_and_expiry_1203():
     check("sync_remote pre-fetches new StageActivityV2, updates etag/last_modified and injects DS-2 before MAA boots",
           (synced_ok, etags_after.get(sa_url), lms_after.get(sa_url), sa_sync_vals, synced_304, sa_after_304, fetch_calls[0][1], fetch_calls[1][1]),
           (True, '"6b1656aa-2860"', "2026-12-07T06:48:10+00:00", ["DS-8", "DS-7", "DS-6", "DS-2"], False, ["DS-8", "DS-7", "DS-6", "DS-2"], '"old-etag"', '"6b1656aa-2860"'))
+
+    # 回放 12-07 21:30 的竞态，评估「文件一变就补回 DS-2 的监听」能不能顶掉预同步：本地起一个真上游（ETag 语义），
+    # maa_start 照 MAA 源码 MaaApiService.TryRequest + StageManager.LoadWebStages（dev-v2 b97fb8a2c4）取表：
+    # 200 时写缓存文件、记 ETag，但这一次运行用的关卡表是响应体本身；304 时才读缓存文件。
+    from ark_relay.features import collector_maa, outcome
+    up = {"etag": '"v1"', "body": json.dumps(stage_act, ensure_ascii=False).encode("utf-8")}
+
+    class _Up(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            if self.headers.get("If-None-Match") == up["etag"]:
+                self.send_response(304); self.end_headers(); return
+            self.send_response(200); self.send_header("ETag", up["etag"]); self.end_headers(); self.wfile.write(up["body"])
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Up)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}/gui/StageActivityV2.json"
+
+    def maa_start(on_write=lambda: None):
+        etags = json.loads(etag_path.read_text(encoding="utf-8")) if etag_path.is_file() else {}
+        req = urllib.request.Request(url, headers={"If-None-Match": etags[url]} if url in etags else {})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                body, tag = r.read().decode("utf-8"), r.headers["ETag"]
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 304
+            body = sa_path.read_text(encoding="utf-8")
+        else:
+            sa_path.write_text(body, encoding="utf-8")
+            etag_path.write_text(json.dumps({**etags, url: tag}), encoding="utf-8")
+            on_write()     # 监听方案：文件刚被 MAA 写掉，当场补回
+        return [x["Value"] for x in json.loads(body)["Official"]["sideStoryStage"]["DS"]["Stages"]]
+
+    heal = lambda: stagegate.ensure_sidestory_stage_task("DS-2", maa_dir, now=t_mid, sync_remote=True)
+    file_ds = lambda: [x["Value"] for x in json.loads(sa_path.read_text(encoding="utf-8"))["Official"]["sideStoryStage"]["DS"]["Stages"]]
+    try:
+        with mock.patch.object(stagegate, "_STAGE_ACT_ENDPOINTS", ((url, "StageActivityV2.json"),)):
+            etag_path.write_text(json.dumps({url: '"v1"'}), encoding="utf-8")
+            up["etag"] = '"v2"'                                   # 上游中午热更
+            watch_run, watch_file = maa_start(on_write=lambda: stagegate.ensure_sidestory_stage_task("DS-2", maa_dir, now=t_mid)), file_ds()
+            up["etag"] = '"v3"'; heal(); pre_run = maa_start()   # 开跑前预同步：MAA 拿 304，读的是补好的文件
+            heal(); up["etag"] = '"v4"'; late_run = maa_start()  # 预同步之后、MAA 开跑之前上游又更新
+    finally:
+        srv.shutdown(); srv.server_close(); etag_path.unlink(missing_ok=True); lm_path.unlink(missing_ok=True)
+    # 最后那种漏网的：MAA 挑关挑出 null，结构化结论是 no_open_stage，补跑候选接住（test_makeup）
+    gui = tmp / "gui-late.log"
+    gui.write_text('[2026-12-07 21:30:57][INF][TaskQueueViewModel] <2> Index 1, Type "Fight", Name 理智作战, IsEnable true\n'
+                   '[2026-12-07 21:30:57][INF][FightSettingsUserControlModel] <2> GetFightStage: from ["DS-2"], selected null\n', encoding="utf-8")
+    late_raw = {**collector_maa.parse_maa_log(gui), "fight_count": 0}
+    check("race replay: a file watcher cannot win (MAA uses the 200 body in memory); the pre-sync does; a later upstream change ends as no_open_stage",
+          (watch_run, watch_file, pre_run, late_run, outcome.fight_state("", late_raw, True)),
+          (["DS-8", "DS-7", "DS-6"], ["DS-8", "DS-7", "DS-6", "DS-2"], ["DS-8", "DS-7", "DS-6", "DS-2"], ["DS-8", "DS-7", "DS-6"], outcome.NO_OPEN_STAGE))
 
     # Expired DS group is never appended to StageActivityV2
     t_after_check = datetime(2026, 12, 16, 4, 5, tzinfo=SERVER_TZ)

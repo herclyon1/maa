@@ -162,12 +162,15 @@ def _fetch_stage_activity(url: str, headers: dict[str, str], timeout: float = 6.
 
 
 def _sync_stage_activity_cache(maa_dir) -> bool:
-    """Pull newer upstream StageActivityV2.json + refresh MAA's etag/last_modified before patching.
+    """Do MAA's own conditional fetch of StageActivityV2.json first: newer upstream table into
+    MAA's cache, with the ETag / Last-Modified upstream sent for it (nothing made up).
 
-    Why (2026-12-07 21:30 evening shift): MAA launches with If-None-Match from cache/etag.json;
-    when upstream updates StageActivityV2.json mid-day, MAA receives HTTP 200 at startup and
-    overwrites cache/gui/StageActivityV2.json right before GetFightStage, wiping our DS-2 entry.
-    Pre-syncing and updating etag/last_modified makes MAA get 304 Not Modified and keep DS-2 intact.
+    MAA asks with If-None-Match from cache/etag.json when it starts. On a 200 it writes the cache
+    but runs on the response body in memory (MaaApiService.TryRequest -> StageManager.LoadWebStages,
+    MAA dev-v2 b97fb8a2c4), so the event stage patched into the file afterwards is not in that run's
+    list, and a watcher re-patching the file on change cannot help (replayed in test_r14_and_friend_events).
+    Done here, MAA gets a 304 and reads the patched file. Upstream changing between this and MAA's
+    start still loses it: that run fights nothing (outcome.NO_OPEN_STAGE) and the make-up takes it.
     """
     cache_dir = Path(maa_dir) / "cache"
     etag_path = cache_dir / "etag.json"
