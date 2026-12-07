@@ -325,10 +325,16 @@ def _part_collect_blocked():
     v1, n1, s1, o1 = two_r(w2, lambda rs: {"only": rs}, [h1]); v2, _, s2, _ = two_r(w2, lambda rs: {"only": rs}, [h1, h2])
     v3, _, s3, o3 = two_r(w2, lambda rs: {"only": rs}, [h1], True); v4, _, s4, o4 = two_r(w2, None, [h1]); v5, _, s5, o5 = two_r(w2, lambda rs: {"only": rs}, [])
     sda, ha, mda = tmpdir(), tmpdir(), mdir(P1008A, P1008); _write(ha / "2026-10-08" / "endfield" / "MaaEnd-06-34-21.log", log("MaaEnd-06-34-21.log"))
-    ea = types.SimpleNamespace(cfg=types.SimpleNamespace(state_dir=sda, maaend_dir=str(mda), history_dir=str(ha), automas_dir=None))
     ra = types.SimpleNamespace(run_id="2026-10-08/endfield/MaaEnd-06-34-21", script="MaaEnd", raw={}, started=datetime(2026, 10, 8, 10, 34, 21, tzinfo=SERVER_TZ))
+    day_rows = [{"run_id": ra.run_id, "script": "MaaEnd"}]
+    ea = types.SimpleNamespace(cfg=types.SimpleNamespace(state_dir=sda, maaend_dir=str(mda), history_dir=str(ha), automas_dir=None),
+                               state=types.SimpleNamespace(read_ledger=lambda d: list(day_rows)))
     with _swap(cr, _locale=lambda d: ZH), _swap(_modes, debug_active=lambda s, now=None: False):
-        ra1 = cr.retry_ahead(ea, ra); _modes.debug_active = lambda s, now=None: True; ra2 = cr.retry_ahead(ea, ra)[1]
+        ra1 = cr.retry_ahead(ea, ra)
+        # 今天早一遍已经走通 A（walked_today 读当天账本）：预告和真补一样，不再说要补它。
+        with _swap(cr, walked_today=lambda ents, *a, **k: {A} if len(ents) > 1 else set()):
+            day_rows.insert(0, {"run_id": "2026-10-08/endfield/MaaEnd-05-00-00", "script": "MaaEnd"}); ra_walked = cr.retry_ahead(ea, ra); day_rows.pop(0)
+        _modes.debug_active = lambda s, now=None: True; ra2 = cr.retry_ahead(ea, ra)[1]
         _modes.debug_active = lambda s, now=None: False; _write(sda / "collect-retry" / "2026-10-08.json", '{"started":"x"}'); ra3 = cr.retry_ahead(ea, ra)[1]
         _write(sda / "collect-retry" / "2026-10-08.json", '{"started":"x","finished":"y"}'); ra4 = cr.retry_ahead(ea, ra)[1]
         ra5 = (cr.retry_ahead(ea, types.SimpleNamespace(run_id="x", script="MAA", raw={}, started=ra.started)), cr.retry_ahead(ea, types.SimpleNamespace(run_id="2026-10-08/endfield/MaaEnd-09-09-09", script="MaaEnd", raw={}, started=ra.started)))
@@ -342,11 +348,11 @@ def _part_collect_blocked():
            (cr.final_verdict(r1, [B, A], S1, [], "", [h1]), cr.final_verdict(w2, [B, A], S1, [A], S2, [h1]), cr.final_verdict(w2, [B, A], S1, [A], S2, [h1, h2]),
             cr.final_verdict(f2, [B, A], S1, [A], S2, [h1])[0], cr.final_verdict(r1, [B, A], S1, [A], S2, [h1]), cr.STAMP_STALE.total_seconds() >= (cr.ROUNDS * 20 + 12) * 60),
            ((o1, v1, "超时" in n1, s1.get("second_round"), "blocked" in s1), (v2, s2.get("blocked"), s2.get("second_round")), (v3, s3.get("blocked"), s3.get("second_round"), len(o3)), (v4, len(o4), s4.get("second_round")), (v5, len(o5), s5.get("second_round"))),
-           (ra1, ra2, ra3, ra4, ra5, [(t, a) for t, _, a in sf2], texts.collect_second_round([R10]) in sf2[0][1] and "补跑时又" in sf2[0][1], texts.plain(sf2[0][1]), stf2.get("second_round"), [(t, route_of(t, alert=a)) for t, _, a in so2], texts.collect_second_round([R10]) in so2[0][1])),
+           (ra1, ra_walked, ra2, ra3, ra4, ra5, [(t, a) for t, _, a in sf2], texts.collect_second_round([R10]) in sf2[0][1] and "补跑时又" in sf2[0][1], texts.plain(sf2[0][1]), stf2.get("second_round"), [(t, route_of(t, alert=a)) for t, _, a in so2], texts.collect_second_round([R10]) in so2[0][1])),
           (([True, True, True, False, False, False], [{}, {R10: [P1012]}, {R10: [P1012]}], [({A: True}, {}), ({A: False}, {A: [P1012A]})], [], [("出错截图 1 张（已重试恢复）", True)], (None, 17, 17)),
            (({B: True, A: False}, {A: [h1]}), ({B: True, A: True}, {}), ({B: True, A: False}, {A: [h2]}), {B: True, A: False}, ({B: True, A: False}, {}), True),
            (([{"first": True}, {"only": [A]}], {B: True, A: True}, False, [A], False), ({B: True, A: False}, {A: [h2]}, [A]), ({B: True, A: False}, {A: [h1]}, None, 1), ({B: True, A: False}, 1, None), ({B: True, A: True}, 1, None)),
-           (([cr.route_label(A, ZH)], cr.AHEAD), cr.AHEAD_DEBUG, cr.AHEAD, cr.AHEAD_SPENT, (([], ""), ([], "")), [(texts.COLLECT_RETRY_FAILED, True)], True, [], [A], [(texts.COLLECT_RETRY_OK, "group")], True)))
+           (([cr.route_label(A, ZH)], cr.AHEAD), ([], ""), cr.AHEAD_DEBUG, cr.AHEAD, cr.AHEAD_SPENT, (([], ""), ([], "")), [(texts.COLLECT_RETRY_FAILED, True)], True, [], [A], [(texts.COLLECT_RETRY_OK, "group")], True)))
 
 
 def _part_collect_retry_cutoff_and_robustness():

@@ -882,6 +882,20 @@ def _blocked_in(history_log: Path, maaend_dir, zh: dict) -> dict[str, list[str]]
 AHEAD, AHEAD_DEBUG, AHEAD_SPENT = "ahead", "debug", "spent"
 
 
+def _undone_routes(cfg, entries: list[dict], run: dict, failed: list[str], zh: dict) -> "tuple[list[str], list[str], list[str]]":
+    """要补的路线：这一遍没走通的（「采集失败」＋设备图认出走到了却采不了的），减去今天别的
+    几遍已经走通的。预告（retry_ahead）和真补（maybe_run）都只走这一处，两边说的一样。
+    返回 (要补的, 设备图认出采不了的, 今天别的那几遍已走通而不补的)。"""
+    log_path = _history_log(cfg.history_dir, run) or Path(cfg.history_dir) / (str(run["run_id"]) + ".log")
+    blocked = _blocked_in(log_path, cfg.maaend_dir, zh)
+    routes = list(failed) + [r for r in blocked if r not in failed]
+    done_before: list[str] = []
+    if routes and (earlier := walked_today(entries, Path(cfg.history_dir), route_ids_by_label(zh), cfg.maaend_dir, zh)):
+        done_before = [r for r in routes if r in earlier]
+        routes = [r for r in routes if r not in earlier]
+    return routes, blocked, done_before
+
+
 def retry_ahead(eng, rec) -> "tuple[list[str], str]":
     """What maybe_run will do about `rec`, a MaaEnd round booked with gathering undone:
     (the labels of the routes it would walk again, AHEAD / AHEAD_DEBUG / AHEAD_SPENT).
@@ -909,12 +923,11 @@ def retry_ahead(eng, rec) -> "tuple[list[str], str]":
         text = log_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return [], ""
-    routes = failed_routes(text, labels)
-    routes += [r for r in _blocked_in(log_path, maaend_dir, zh) if r not in routes]
+    day = rec.started.astimezone(SERVER_TZ).strftime("%Y-%m-%d")
+    routes, _, _ = _undone_routes(cfg, eng.state.read_ledger(day), entry, failed_routes(text, labels), zh)
     if not routes:
         return [], ""
     names = [route_label(r, zh) for r in routes]
-    day = rec.started.astimezone(SERVER_TZ).strftime("%Y-%m-%d")
     stamp = Path(cfg.state_dir) / "collect-retry" / f"{day}.json"
     try:
         prev = json.loads(stamp.read_text(encoding="utf-8"))
@@ -1066,17 +1079,13 @@ def maybe_run(eng, now: datetime | None = None, day: str | None = None) -> bool:
     if not last:
         log.info("自动采集补跑：%s 没有带采集结论的终末地记录", day)
         return False
-    blocked = _blocked_in(_history_log(cfg.history_dir, last) or Path(cfg.history_dir) / (str(last["run_id"]) + ".log"),
-                          cfg.maaend_dir, zh)
-    if extra := [r for r in blocked if r not in routes]:
-        routes = list(routes) + extra
+    failed = list(routes)
+    routes, blocked, done_before = _undone_routes(cfg, entries, last, failed, zh)
+    if extra := [r for r in blocked if r not in failed]:
         log.info("自动采集补跑：%s 里 %s %s，算没走通一起补", last["run_id"],
                  "、".join(route_label(r, zh) for r in extra), texts.COLLECT_BLOCKED)
-    if routes and (earlier := walked_today(entries, Path(cfg.history_dir), route_ids_by_label(zh),
-                                           cfg.maaend_dir, zh)):
-        if done_before := [r for r in routes if r in earlier]:
-            routes = [r for r in routes if r not in earlier]
-            log.info("自动采集补跑：%s 今天别的那几遍已经走通，不再补", "、".join(route_label(r, zh) for r in done_before))
+    if done_before:
+        log.info("自动采集补跑：%s 今天别的那几遍已经走通，不再补", "、".join(route_label(r, zh) for r in done_before))
     if not routes:
         log.info("自动采集补跑：%s 全部路线走通，没有要补的", last["run_id"])
         return False
