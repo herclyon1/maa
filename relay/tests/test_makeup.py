@@ -953,7 +953,80 @@ def _part_preaudit_p2_p3():
            ({"debug_until": "2026-11-29T12:00:00+08:00"}, "StateCorruptError", False, [("2026-11-29", 1)], [(False, [])] * 4, (True, False), 2, [True, True])))
 
 
+def _part_maa_zero_fight_makeup_1207():
+    """2026-12-07 根治：MAA 正常退出但理智作战 0 刷（3 种说法）且关卡当前可达时，
+    makeup.candidates() 直接从今日账本产出补跑候选，关机前自动补刷 1 次；
+    理智不足、活动过期/不可达、已补过、调试模式、已有后续正常刷关均绝不误补。"""
+    from ark_relay.core.config import SERVER_TZ
+    from ark_relay.features import makeup, modes, stagegate
+    now = datetime(2026, 12, 7, 21, 50, tzinfo=SERVER_TZ)
+    day = "2026-12-07"
+
+    def _mk_eng(rows, *, verdict=stagegate.YES, debug=False, already_attempted=False):
+        root = tmpdir("mzf-")
+        sd = root / "state"; sd.mkdir()
+        am = root / "automas"; (am / "config").mkdir(parents=True)
+        maa = root / "maa"; maa.mkdir()
+        if debug:
+            modes.set_debug(sd, cycles=1, now=now)
+        if already_attempted:
+            makeup._put(sd, day, {}, "MAA", {"result": makeup.OK, "dispatched_at": now.isoformat()})
+        dispatched = []
+        eng = types.SimpleNamespace(
+            _pending={},
+            cfg=types.SimpleNamespace(state_dir=sd, automas_dir=am, maa_dir=maa),
+            state=types.SimpleNamespace(read_ledger=lambda d: list(rows) if d == day else []),
+            notifier=None,
+            scripts_running=lambda: False,
+            _active_tasks=lambda: [],
+        )
+        return eng, dispatched, verdict
+
+    def _row(rid, inc, *, started="2026-12-07T21:30:32+08:00", raw=None):
+        return {"run_id": rid, "script": "MAA", "user": "u1", "ok": True,
+                "started": started, "incomplete": inc, "raw": dict(raw or {})}
+
+    # 3 种 outcome.py:1352-1355 未刷任何关卡文案均命中候选且 bypass maa_work_done
+    three_msgs = [
+        "· 理智作战实际刷了关：理智作战未刷任何关卡（理智任务 关卡计划内没有当日开放的关卡，关卡 DS-2）",
+        "· 理智作战实际刷了关：理智作战未刷任何关卡（Fight 任务未执行）",
+        "· 理智作战实际刷了关：理智作战未刷任何关卡（花费 0 理智，未进入战斗）",
+    ]
+    three_hits = []
+    for i, msg in enumerate(three_msgs):
+        eng, _, _ = _mk_eng([_row(f"r{i}", msg, raw={"fight_count": 0, "sanity_spent": 0, "stages": []})])
+        with _swap(stagegate, run_verdict=lambda *a, **k: (stagegate.YES, "DS-2", "")):
+            cands = makeup.candidates(eng, now)
+            w = makeup.waiting(eng, now)
+            dispatched = []
+            with _swap(makeup, _dispatch=lambda sc: (dispatched.append(sc) or True, "ok"), _blocked=lambda e, n: ""):
+                ran = makeup.maybe_run(eng, now)
+            three_hits.append((len(cands), w, ran, dispatched, makeup.read_marker(eng.cfg.state_dir, day).get("MAA", {}).get("tasks")))
+
+    # 4 种不应触发补跑的负例：理智不足、活动过期/verdict NO、已补过、调试模式、后续已有正常刷关
+    eng_short, _, _ = _mk_eng([_row("rs", three_msgs[0], raw={"maa_sanity_short": {"have": 5, "cost": 18}})])
+    eng_exp, _, _ = _mk_eng([_row("re", three_msgs[0], raw={"fight_count": 0})])
+    eng_att, _, _ = _mk_eng([_row("ra", three_msgs[0], raw={"fight_count": 0})], already_attempted=True)
+    eng_dbg, _, _ = _mk_eng([_row("rd", three_msgs[0], raw={"fight_count": 0})], debug=True)
+    eng_healed, _, _ = _mk_eng([
+        _row("r0", three_msgs[0], started="2026-12-07T21:30:32+08:00", raw={"fight_count": 0}),
+        _row("r1", "", started="2026-12-07T22:05:00+08:00", raw={"fight_count": 10, "sanity_spent": 90, "stages": ["DS-2"]}),
+    ])
+    with _swap(stagegate, run_verdict=lambda *a, **k: (stagegate.YES, "DS-2", "")):
+        neg_short = len(makeup.candidates(eng_short, now))
+        neg_att = len(makeup.candidates(eng_att, now))
+        neg_dbg = len(makeup.candidates(eng_dbg, now))
+        neg_healed = len(makeup.candidates(eng_healed, now))
+    with _swap(stagegate, run_verdict=lambda *a, **k: (stagegate.NO, "DS-2", "已结束")):
+        neg_exp = len(makeup.candidates(eng_exp, now))
+
+    check("MAA 0 刷账本候选：3 种文案均自动补跑且 5 种负例零误补",
+          (three_hits, (neg_short, neg_exp, neg_att, neg_dbg, neg_healed)),
+          ([(1, ["MAA"], True, ["MAA"], ["补刷漏掉的理智作战"])] * 3, (0, 0, 0, 0, 0)))
+
+
 if __name__ == "__main__":
     sys.exit(run_parts([
         _part_collect_history_db_and_main, _part_collect_blocked, _part_collect_retry_cutoff_and_robustness, _part_collect_watch,
-        _part_makeup_core, _part_hand_started_and_outcome_revert, _part_oss_and_preaudit_p0_p1, _part_preaudit_p2_p3]))
+        _part_makeup_core, _part_hand_started_and_outcome_revert, _part_oss_and_preaudit_p0_p1, _part_preaudit_p2_p3,
+        _part_maa_zero_fight_makeup_1207]))
