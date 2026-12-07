@@ -1217,6 +1217,13 @@ def _part_dispatch_guard():
          (True, 0, False), (False, "2026-10-13:3"), "", (False, True), True, (6, [], True, False), (5, False, [], "{bad"),
          (4, True, True, False), (4, None, True), (4, True), (4, True), (2, True), (2, True), True, (0, False), (True, False, True, False)))
 
+    # 3b. 进程都没了，中继还在忙（这里拿「补跑临时改过的母本还没改回」真跑 busy）：照样拒绝派发
+    g5 = _guard(fresh=True); g5.running, g5._status_details, g5.ids = lambda: ([], []), lambda *a, **k: None, lambda: None
+    sn = tmpdir(); (sn / "essence").mkdir(); (sn / "essence" / "narrow.json").write_text("{}", encoding="utf-8"); g5.STATE_DIR = str(sn)
+    rn5, on5 = _out(g5.start, "OK-WW"); g5.STATE_DIR = str(tmpdir()); rn6 = _out(g5.start, "OK-WW")
+    check("no process but the relay busy: dispatch refused with its reason; relay idle: goes on to AUTO-MAS's script table",
+          (rn5, "中继在忙" in on5 and "母本还没改回" in on5, rn6[0], "拒绝派发" in rn6[1]), (2, True, 4, False))
+
     # 4. status_details
     g4 = _guard(fresh=True); d, day, now_ts = tmpdir(), "2026-11-20", time.time()
     def put(p, tx, age): p.parent.mkdir(parents=True, exist_ok=True); p.write_text(tx, encoding="utf-8"); os.utime(p, (now_ts - age,) * 2)

@@ -30,11 +30,12 @@
 # 这正是当天 `target_enemy failed` 的真因。
 #
 # 2026-11-19 夜里一次进游戏看界面踩了四个坑（时间都是游戏机的北京时间），这里都堵上了：
-#  · **刷声骸在跑时不许动画面。** 那晚有人在刷的同时进游戏看界面，OK-WW 停了下来；
+#  · **游戏机在忙时不许动画面。** 那晚有人在刷声骸的同时进游戏看界面，OK-WW 停了下来；
 #    22:32:59 中继照规矩判「OK-WW 停了 6 分钟」，把它重开、拉回副本，还报了警。
-#    除了只读的 shot，所有动作先读游戏机中继状态里的 queues.echo_farm：在刷就拒绝
-#    （退出码 7），并打出先停、查完再续刷的两条 order-now.sh 原样命令。
-#    确实要边刷边动，显式加 ARK_GUI_DURING_FARM=1。
+#    除了只读的 shot，所有动作先问中继的忙闲判定（launch.py busy，和关机守卫同一份；
+#    MAA / 终末地 / 鸣潮的排班和补跑一样会被键鼠打断，不只刷声骸）：忙就拒绝（退出码 7），
+#    刷声骸时连同先停、查完再续刷的两条 order-now.sh 原样命令一起打出来。
+#    确实要边忙边动，显式加 ARK_GUI_WHILE_BUSY=1。
 #  · **launch wuwa 要带画质包参数。** 不带 `-krqlv=` 时 Wuthering Waves.exe 起不来游戏，
 #    22:39、22:43 两次都这样，工具却照样回「已启动」。现在照 OK-WW 的读法
 #    （它的 src/game_launcher.py）读启动器选的包，读不到用 hd，和 OK-WW 一样。
@@ -79,7 +80,7 @@ fi
 HOST="$ARK_GAME_HOST"
 USER_AT="Administrator@${HOST}"
 PWSH='C:\Program Files\PowerShell\7\pwsh.exe'
-# 中继自己的 Python：只读查它的状态库 state.db（刷声骸在不在跑），见下面 FARM_READ_PY
+# 中继自己的 Python：问它的忙闲判定，见下面 BUSY_PY
 RELAY_PY_WIN='C:\Program Files\ArkRelay\runtime\python\python.exe'
 REMOTE_PS='C:/ProgramData/ark-gui.ps1'
 TMP="$(mktemp -d)"
@@ -459,51 +460,11 @@ if grep -q '__[A-Z_]*__' "$TMP/ark-gui.ps1"; then
   echo "✋ wingui.sh 自己的毛病：远端脚本里还有没替换的占位符" >&2; exit 2
 fi
 
-# 在游戏机上由中继自己的 Python 跑（经 stdin 送过去）：只读打开状态库 state.db（中继唯一的
-# 状态真源），把 queues.echo_farm 按 {"queues": {"echo_farm": ...}} 打出来给下面的 FARM_PY。
-# 库不在、读不出都非零退出、不打东西，FARM_PY 拿到空串就按「状态读不出」拒绝。
-FARM_READ_PY='
-import json, pathlib, sqlite3, sys
-db = pathlib.Path(r"C:\ProgramData\ark-relay\state\state.db")
-if not db.is_file():
-    sys.exit(3)
-con = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=5)
-row = con.execute("SELECT value FROM kv WHERE section=? AND key=?", ("queues", "echo_farm")).fetchone()
-print(json.dumps({"queues": {"echo_farm": json.loads(row[0])} if row else {}}))
-'
-
-# 刷声骸在跑时读出来的样子：一段说明，含停和续刷的原样命令；没在刷就什么也不打；
-# 状态读不出就退出 1。
-FARM_PY='
-import json, sys
-from datetime import datetime, timedelta, timezone
-t = sys.stdin.read().lstrip("\ufeff").strip()
-try:
-    rec = (json.loads(t).get("queues") or {}).get("echo_farm")
-except (ValueError, AttributeError):
-    sys.exit(1)
-if not isinstance(rec, dict) or not rec:
-    sys.exit(0)
-until = str(rec.get("until") or "")
-print("✋ 刷声骸正在跑：%s，%s 开始，刷到 %s（游戏机时钟）。没有动画面。"
-      % (rec.get("name") or "第 %s 个" % rec.get("boss"), rec.get("started"), until))
-print("   边刷边点界面会跟 OK-WW 抢键鼠；OK-WW 一停，中继过 5 分钟就把它重开、拉回副本，还会报警。也别单杀 OK-WW。")
-q = chr(39)   # a single quote; this program sits inside a single-quoted bash string
-print("   要进游戏看，先停：scripts/mac/order-now.sh " + q + json.dumps({"action": "echo_farm_stop"}) + q)
-try:
-    end = datetime.strptime(until, "%Y-%m-%d %H:%M").replace(tzinfo=timezone(timedelta(hours=8)))
-except ValueError:
-    end = None
-if end is not None and end > datetime.now(timezone.utc):
-    go = {"action": "echo_farm", "boss": rec.get("boss"), "until": until[-5:], "confirmed": True}
-    if rec.get("weekly"):
-        go["weekly"] = True
-    if rec.get("name"):
-        go["name"] = rec["name"]
-    print("   看完续刷：scripts/mac/order-now.sh " + q + json.dumps(go, ensure_ascii=False) + q)
-else:
-    print("   原定收工时刻已过或读不懂，看完不用续刷（续刷会被当成明天这个点）。")
-print("   确实要边刷边动，加 ARK_GUI_DURING_FARM=1。")
+# 在游戏机上由中继自己的 Python 跑（经 stdin 送过去，远端命令行只留包住 Python 路径的 2 个双引号）：
+# launch.py busy —— 空闲退出 0，忙退出 1 并逐条打「忙：…」（刷声骸时带先停、续刷命令），其余退出码是没问成。
+BUSY_PY='import runpy, sys
+sys.argv = [r"C:\Program Files\ArkRelay\launch.py", "busy"]
+runpy.run_path(sys.argv[0], run_name="__main__")
 '
 
 case "$ACTION" in
@@ -545,24 +506,24 @@ case "$ACTION" in
   wingui.sh seq '<动作1; 动作2; ...>'    一次往返跑一串
       动作还支持 rdown/rup/ldown/lup（按住鼠标键）、wait <毫秒>
 目标窗口: ARK_GUI_PROC=<进程名> 或 ARK_GUI_PROC=title:<窗口标题片段>
-刷声骸在跑时除 shot 外一律拒绝（退出码 7），先 order-now.sh echo_farm_stop；硬要动加 ARK_GUI_DURING_FARM=1
-退出码：3 没等到结果  6 远端报了 ERR  7 刷声骸在跑/状态读不出
+游戏机在忙（排班、补跑、刷声骸…）时除 shot 外一律拒绝（退出码 7）；硬要动加 ARK_GUI_WHILE_BUSY=1
+退出码：3 没等到结果  6 远端报了 ERR  7 游戏机在忙/问不到忙不忙
 USAGE
         exit 2 ;;
 esac
 
-# 刷声骸在跑时，除了只读的 shot 一律不动画面（见文件头）。状态读不出也不动：宁可让人
-# 看一眼再加开关，也不能在不知道的时候跟 OK-WW 抢键鼠。
-if [ "$ACTION" != shot ] && [ "${ARK_GUI_DURING_FARM:-}" != 1 ]; then
-  # 远端命令行只有包住 Python 路径的那 2 个双引号（cmd.exe /c 多于 2 个会剥引号拆路径）
-  STATE=$(printf '%s' "$FARM_READ_PY" | ssh -o ConnectTimeout=20 "$USER_AT" "\"$RELAY_PY_WIN\" -X utf8 -" 2>/dev/null | tr -d '\r') || STATE=""
-  if ! FARM=$(printf '%s' "$STATE" | "$MAC_PY" -c "$FARM_PY"); then
-    echo "✋ 读不到游戏机上中继的状态库（C:\\ProgramData\\ark-relay\\state\\state.db），不知道刷声骸在不在跑，没有动画面。" >&2
-    echo "   确认没在刷（或者就是要边刷边动）再加 ARK_GUI_DURING_FARM=1 重跑。" >&2
+# 游戏机在忙时，除了只读的 shot 一律不动画面（见文件头）。问不到也不动：宁可让人
+# 看一眼再加开关，也不能在不知道的时候跟脚本抢键鼠。
+if [ "$ACTION" != shot ] && [ "${ARK_GUI_WHILE_BUSY:-}" != 1 ]; then
+  BUSY_RC=0
+  BUSY=$(printf '%s' "$BUSY_PY" | ssh -o ConnectTimeout=20 "$USER_AT" "\"$RELAY_PY_WIN\" -X utf8 -" 2>&1) || BUSY_RC=$?
+  BUSY=$(printf '%s' "$BUSY" | tr -d '\r')
+  if [ "$BUSY_RC" = 1 ] && printf '%s\n' "$BUSY" | grep -q '^忙：'; then
+    printf '✋ 游戏机在忙，没有动画面：\n%s\n   确实要边忙边动，加 ARK_GUI_WHILE_BUSY=1。\n' "$BUSY" >&2
     exit 7
-  fi
-  if [ -n "$FARM" ]; then
-    printf '%s\n' "$FARM" >&2
+  elif [ "$BUSY_RC" != 0 ]; then
+    printf '✋ 问不到游戏机忙不忙（退出码 %s），没有动画面：%s\n' "$BUSY_RC" "$(printf '%s' "$BUSY" | tail -3)" >&2
+    echo "   确认它闲着（或者就是要边忙边动）再加 ARK_GUI_WHILE_BUSY=1 重跑。" >&2
     exit 7
   fi
 fi

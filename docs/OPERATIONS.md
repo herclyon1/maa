@@ -294,12 +294,13 @@ driving a game. The lessons that hold:
   fights it for the keyboard and mouse; once OK-WW stops, the relay relaunches it after
   five quiet minutes, drags the game back into the boss, and alarms (22:32:59 that
   night: 「OK-WW 停了 6 分钟，已经重开第 1 次」). Killing OK-WW by hand ends the same way.
-  So every action but `shot` first reads `queues.echo_farm` in the machine's
-  `C:\ProgramData\ark-relay\state\state.json`; while a farm is on (or the state cannot
-  be read) it does nothing and exits 7, printing the stop order and, while the farm's end
-  is still ahead, the resume order with its boss and end time:
+  So every action but `shot` first asks the relay's busy check on the machine
+  (`launch.py busy`, relay/ark_relay/features/busy.py, the same one the shutdown guards ask;
+  a shift or a make-up is broken by input just the same); while it is busy (or cannot be
+  asked) it does nothing and exits 7, printing why, and during a farm the stop order and,
+  while the farm's end is still ahead, the resume order with its boss and end time:
   `scripts/mac/order-now.sh '{"action":"echo_farm_stop"}'`, look, then the printed
-  `echo_farm` order. `ARK_GUI_DURING_FARM=1` is the explicit way through.
+  `echo_farm` order. `ARK_GUI_WHILE_BUSY=1` is the explicit way through.
 * **`launch wuwa` is the only way to start the game.** It starts
   `Wuthering Waves.exe -krqlv=<pack>`, the pack read the way OK-WW reads it
   (`src/game_launcher.py`: the launcher's `platform_ui_state.bin`, else the one bundle in

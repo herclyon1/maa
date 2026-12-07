@@ -68,7 +68,15 @@ def reasons(state_dir, now: datetime, *, scripts_running, games: bool = False, h
 def main(state_dir, argv: list[str]) -> int:
     """命令行：见模块说明。"""
     from ark_relay.core.engine import Engine  # noqa: PLC0415
-    why = reasons(state_dir, datetime.now(tz=SERVER_TZ), scripts_running=Engine._scripts_running,
+    from ark_relay.features import echofarm  # noqa: PLC0415
+    now = datetime.now(tz=SERVER_TZ)
+    why = reasons(state_dir, now, scripts_running=Engine._scripts_running,
                   games="--games" in argv, holds="--holds" in argv)
-    print(json.dumps({"busy": why}) if "--json" in argv else "\n".join(f"忙：{w}" for w in why) or "空闲", flush=True)
+    if "--json" in argv:
+        print(json.dumps({"busy": why}), flush=True)
+        return 1 if why else 0
+    lines = [f"忙：{w}" for w in why] or ["空闲"]
+    if why and (farm := echofarm.current(state_dir)):
+        lines += [f"  {h}" for h in echofarm.order_hints(farm, now)]
+    print("\n".join(lines), flush=True)
     return 1 if why else 0

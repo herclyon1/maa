@@ -239,9 +239,9 @@ def _part_estop_and_procnames():  # noqa: C901
           ({"MAA.exe", "Client-Win64-Shipping.exe"}, [], [1, 1, 0], ["鸣潮的脚本"], [True, True, False], ["读不到正在运行的程序列表"]))
 
     check("BUSY_PROCS与OKWW命令行", (all(n in C.BUSY_PROCS for n in ("Endfield.exe", "Client-Win64-Shipping.exe", "dnplayer.exe", "MAA.exe", "MaaEnd.exe", "ok-ww.exe")), C.OKWW_CMDLINE, "pythonw.exe" in C.PYTHON_HOSTS), (True, "ok-ww", True))
-    for rel, no_mumu, words in (("relay/ark_relay/core/config.py", True, ()), ("scripts/mac/watch-run.sh", True, ("Client-Win64-Shipping", "dnplayer")),
+    for rel, no_mumu, words in (("relay/ark_relay/core/config.py", True, ()), ("scripts/mac/watch-run.sh", True, ("launch.py", "busy", "--games")),
                                 ("scripts/mac/estop.sh", True, ("dnplayer", "ok-ww", "CommandLine")), ("relay/ark_relay/features/snapshot.py", False, ("BUSY_PROCS",)),
-                                ("scripts/windows/dispatch_guard.py", False, ("Client-Win64-Shipping.exe", "dnplayer.exe", "pythonw.exe"))):
+                                ("scripts/windows/dispatch_guard.py", False, ("GAME_PROCS", "SCRIPT_PROCS", "relay_busy.reasons"))):
         body = (ROOT / rel).read_text(encoding="utf-8")
         check(f"pin:{rel}", (False if not no_mumu else ('"MuMuPlayer' in body or "'MuMuPlayer" in body), all(w in body for w in words)), (False, True))
 

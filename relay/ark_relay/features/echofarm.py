@@ -91,6 +91,23 @@ def current(state_dir) -> dict:
     return dict(rec) if isinstance(rec, dict) else {}
 
 
+def order_hints(rec: dict, now: datetime) -> list[str]:
+    """刷声骸在跑时人要插手：为什么别边刷边动，先停和看完续刷的 order-now.sh 原样命令
+    （续刷带原来的 boss 和收工时刻；收工时刻已过就不给，免得被当成明天这个点）。"""
+    out = ["边刷边点界面会跟 OK-WW 抢键鼠；OK-WW 一停，中继过 5 分钟就把它重开、拉回副本，还会报警。也别单杀 OK-WW。",
+           "要进游戏看，先停：scripts/mac/order-now.sh '" + json.dumps({"action": "echo_farm_stop"}) + "'"]
+    until = str(rec.get("until") or "")
+    try:
+        end = datetime.strptime(until, "%Y-%m-%d %H:%M").replace(tzinfo=SERVER_TZ)
+    except ValueError:
+        end = None
+    if end is None or end <= now:
+        return out + ["原定收工时刻已过或读不懂，看完不用续刷（续刷会被当成明天这个点）。"]
+    go = {"action": "echo_farm", "boss": rec.get("boss"), "until": until[-5:], "confirmed": True,
+          **({"weekly": True} if rec.get("weekly") else {}), **({"name": rec["name"]} if rec.get("name") else {})}
+    return out + ["看完续刷：scripts/mac/order-now.sh '" + json.dumps(go, ensure_ascii=False) + "'"]
+
+
 def closing_pending(state_dir) -> dict:
     """收工未彻底清理完时的独立重试记录（queues.echo_farm_closing），或 {}。"""
     rec = _store(state_dir).get("queues", "echo_farm_closing")

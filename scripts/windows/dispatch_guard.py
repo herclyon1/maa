@@ -34,12 +34,13 @@ import urllib.request
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mac", "lib"))
 import arklog
 import relay_code
+relay_code.use_relay_code()
+# 认哪些进程只看中继 config 一处（脚本 / 游戏和模拟器 / OK-WW 的 python 宿主），不再自抄一份
+from ark_relay.core.config import GAME_PROCS as GAME_EXES  # noqa: E402
+from ark_relay.core.config import PYTHON_HOSTS as OKWW_PY_HOSTS  # noqa: E402
+from ark_relay.core.config import SCRIPT_PROCS as SCRIPT_EXES  # noqa: E402
 
 API = "http://127.0.0.1:36163"
-# 游戏进程留给 AUTO-MAS/脚本自己关；这里只认「脚本在不在跑」
-SCRIPT_EXES = ("MAA.exe", "MaaEnd.exe")
-GAME_EXES = ("dnplayer.exe", "Client-Win64-Shipping.exe", "Endfield.exe", "Wuthering Waves.exe")
-OKWW_PY_HOSTS = ("pythonw.exe", "python.exe")
 OKWW_CMD_SUB = "\\ok-ww\\"
 TZ_BJ = timezone(timedelta(hours=8))
 TZ_AUTOMAS = timezone(timedelta(hours=4))
@@ -167,7 +168,7 @@ def running():
         return ["进程表不可读"], []
     live = {name.lower() for _pid, name, _cmd, _ct in procs if name}
     busy = [e[:-4] for e in SCRIPT_EXES if e.lower() in live]
-    if okww_pids():
+    if okww_pids() and "ok-ww" not in busy:
         busy.append("ok-ww")
     games = [e[:-4] for e in GAME_EXES if e.lower() in live]
     return busy, games
@@ -330,14 +331,25 @@ def _status_details(busy, games, *, now_epoch: float | None = None, today_str: s
             print(f"{script_name}/{label}: 读不了日志 {log_path}（{type(e).__name__}: {e}）")
 
 
+def _relay_busy() -> list:
+    """What no process shows: AUTO-MAS between two scripts of a queue, a make-up, a farm, a master
+    not put back - the relay's own busy check (ark_relay/features/busy.py, the one every shutdown
+    guard asks), without games (running() has them) and holds (a dispatch is not a power-off)."""
+    from ark_relay.core.engine import Engine  # noqa: PLC0415 - the machine's relay code
+    from ark_relay.features import busy as relay_busy  # noqa: PLC0415 - here `busy` is a list of names
+    return relay_busy.reasons(STATE_DIR, datetime.now(TZ_BJ), scripts_running=Engine._scripts_running)
+
+
 def status(detail: bool = False):
     """What runs: the scripts, and the games too - a game left open is not idle (a dispatch on top
-    of it is two games online). Returns busy + games."""
+    of it is two games online) - and, when no process shows, what the relay says it is doing.
+    Returns busy + games + the relay's reasons."""
     busy, games = running()
-    print("脚本在跑:", busy or "无", "｜游戏在跑:", games or "无")
+    why = [] if busy else _relay_busy()
+    print("脚本在跑:", busy or "无", "｜游戏在跑:", games or "无", *(("｜中继在忙:", "；".join(why)) if why else ()))
     if detail:
         _status_details(busy, games)
-    return busy + games
+    return busy + games + why
 
 
 def live_tasks(timeout: int = 10, quiet: bool = False):
@@ -496,14 +508,13 @@ STATE_DIR = os.path.dirname(TEST_WINDOWS)
 
 
 def _modes():
-    """The installed relay's modes module (relay_code picks the code the relay runs).
+    """The installed relay's modes module (relay_code, at import, put the code the relay runs first).
 
     A test run is maintenance: the house rule is 「临时跑不改排班；维护先开调试模式」.
     2026-10-13 11:05 a `run-one.sh OK-WW --test` ran after the morning shift had spent
     the one-shot 「下次跑完不关机」 mark, and at 11:13:55 the relay powered the machine
     off (「本轮已处理完毕，60 秒后关机」) - a powered-off machine cannot be started
     remotely. So the test dispatch turns debug mode on itself, before dispatching."""
-    relay_code.use_relay_code()
     from ark_relay.features import modes  # noqa: PLC0415 - the machine's relay code
     return modes
 
@@ -658,7 +669,7 @@ if __name__ == "__main__":
         # Exit 0 only when no script and no game runs: run-one.sh wait-idle loops on the
         # exit code, not on the wording of the status line (2026-10-24 a hand-written wait
         # grepped 「脚本在跑: []」 while the line says 「脚本在跑: 无」 and waited past the end).
-        sys.exit(0 if not any(running()) else 3)
+        sys.exit(0 if not (any(running()) or _relay_busy()) else 3)
     elif a[0] == "start" and len(a) > 1:
         sys.exit(start(a[1], test="--test" in a[2:]))
     elif a[0] == "test-off":

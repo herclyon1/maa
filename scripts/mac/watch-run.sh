@@ -53,24 +53,23 @@ remote_stdin() {
   ssh -o ConnectTimeout=10 -o BatchMode=yes "$USER_AT" "$1" 2>/dev/null | tr -d '\r'
 }
 
-# Same list as BUSY_PROCS in relay/ark_relay/core/config.py; test_host.py pins
-# them together. Feed the probe script over stdin so the Windows OpenSSH
-# cmd.exe /c command line holds strictly 2 double quotes (cmd /? strips outer
-# quotes once >2 appear, splitting C:\Program Files; see scripts/mac/lib/deploy-pkg.sh).
-# Walk ArkRelay\runtime\python (psutil) for exact full process names without
-# 25-column truncation (Client-Win64-Shipping.exe); empty process list or read
-# failure exits non-zero with empty stdout (fail-closed, never IDLE).
+# RUN / IDLE from the relay's own busy check, games included (launch.py busy --games,
+# relay/ark_relay/features/busy.py: the one every shutdown guard asks, so a make-up or a
+# farm keeps the watch going too). Fed over stdin so the Windows OpenSSH cmd.exe /c command
+# line holds strictly 2 double quotes (cmd /? strips outer quotes once >2 appear, splitting
+# C:\Program Files; see scripts/mac/lib/deploy-pkg.sh). A check that cannot answer prints
+# nothing (fail-closed, never IDLE).
 probe_busy() {
-  remote_stdin "\"$PY_EXE\" -X utf8 - MAA.exe MaaEnd.exe Endfield.exe Client-Win64-Shipping.exe ok-ww.exe dnplayer.exe" <<'PY'
-import sys
-import psutil
-
-want = {n.lower() for n in sys.argv[1:]}
-names = [(p.info.get("name") or "").lower() for p in psutil.process_iter(["name"])]
-names = [n for n in names if n]
-if not names:
-    sys.exit(1)
-print("RUN" if any(n in want for n in names) else "IDLE")
+  remote_stdin "\"$PY_EXE\" -X utf8 -" <<'PY'
+import contextlib, io, runpy, sys
+sys.argv = [r"C:\Program Files\ArkRelay\launch.py", "busy", "--games", "--json"]
+try:
+    with contextlib.redirect_stdout(io.StringIO()):
+        runpy.run_path(sys.argv[0], run_name="__main__")
+    rc = 0
+except SystemExit as exc:
+    rc = exc.code
+print({0: "IDLE", 1: "RUN"}.get(rc, ""))
 PY
 }
 

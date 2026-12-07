@@ -368,12 +368,16 @@ def _part_wingui_guards():
     FAKE = tmpdir("wingui-")
     (FAKE / "bin").mkdir()
     (FAKE / "tmp").mkdir()
-    # The machine's relay Python running what wingui.sh feeds it on stdin, for real, against
-    # a real state.db in FAKE (the script's Windows path pointed there).
+    # The machine's relay Python running what wingui.sh feeds it on stdin, for real: launch.py ->
+    # current version (this checkout) -> busy, against a real state.db under FAKE_DIR/state.
+    import shutil
+    (FAKE / "app" / "versions").mkdir(parents=True); (FAKE / "app" / "current.txt").write_text("v1", encoding="ascii")
+    shutil.copy(ROOT / "packaging" / "launch.py", FAKE / "app" / "launch.py"); (FAKE / "app" / "versions" / "v1").symlink_to(ROOT / "relay")
     (FAKE / "bin" / "remote_py.py").write_text(
         "import os, sys\n"
-        "src = sys.stdin.read().replace(r'C:\\ProgramData\\ark-relay\\state\\state.db',"
-        " os.path.join(os.environ['FAKE_DIR'], 'state.db'))\n"
+        "src = sys.stdin.read().replace(r'C:\\Program Files\\ArkRelay\\launch.py',"
+        f" {str(FAKE / 'app' / 'launch.py')!r})\n"
+        "os.environ['ARK_HOME'] = os.environ['FAKE_DIR']\n"
         "sys.argv = ['-']\n"
         "exec(compile(src, '<remote>', 'exec'), {'__name__': '__main__'})\n", encoding="utf-8")
     # ssh: the state read (the relay's Python on stdin) runs remote_py.py, the result read
@@ -404,8 +408,10 @@ def _part_wingui_guards():
     PY_DIR = str(Path(sys.executable).parent)
 
     def seed_db(state: "dict | bytes | None", target: Path = FAKE) -> None:
-        """target/state.db holding `state` ({section: {key: value}}); bytes: exactly those bytes;
+        """target/state/state.db holding `state` ({section: {key: value}}); bytes: exactly those bytes;
         None: no state.db at all."""
+        target = target / "state"
+        target.mkdir(exist_ok=True)
         for name in ("state.db", "state.db-wal", "state.db-shm"):
             (target / name).unlink(missing_ok=True)
         statestore._LAST_GOOD.pop(str(target / "state.db"), None)
@@ -423,7 +429,7 @@ def _part_wingui_guards():
         """The fake machine first on PATH; an ARK_GUI_* switch from outside never leaks into a case."""
         env = {**os.environ, "PATH": f"{FAKE / 'bin'}:{PY_DIR}:{os.environ['PATH']}", "ARK_HOST": "test-host",
                "ARK_ACTION_LOG": log, "TMPDIR": str(case_dir / "tmp"), "FAKE_CASE_DIR": str(case_dir), **extra}
-        for k in ("ARK_GUI_WAIT", "ARK_GUI_POLL", "ARK_GUI_DURING_FARM"):
+        for k in ("ARK_GUI_WAIT", "ARK_GUI_POLL", "ARK_GUI_WHILE_BUSY"):
             if k not in extra:
                 env.pop(k, None)
         return env
@@ -463,7 +469,7 @@ def _part_wingui_guards():
         p = FAKE / "pushed-ark-gui.ps1"
         return p.read_text(encoding="utf-8") if p.exists() else ""
 
-    print("[echo farm running: input refused before anything reaches the machine]")
+    print("[echo farm running: the relay's busy check refuses input before anything reaches the machine]")
     code, out, calls = run("key", "esc", state=FARM, gui="cmd=esc\nsent esc")
     check("key refused, exit 7", code, 7)
     check("says how to stop first", "echo_farm_stop" in out, True)
@@ -484,15 +490,20 @@ def _part_wingui_guards():
     check("shot goes through", code, 0)
     check("shot does not read the relay state", "STATE-READ" in calls, False)
 
-    print("\n[ARK_GUI_DURING_FARM=1 is the one way through while it farms]")
-    code, out, calls = run("key", "esc", state=FARM, gui="cmd=esc\nsent esc", ARK_GUI_DURING_FARM="1")
+    print("\n[ARK_GUI_WHILE_BUSY=1 is the one way through while it is busy]")
+    code, out, calls = run("key", "esc", state=FARM, gui="cmd=esc\nsent esc", ARK_GUI_WHILE_BUSY="1")
     check("with the switch: sent", code, 0)
     check("with the switch: the state is not read", "STATE-READ" in calls, False)
 
-    print("\n[state unreadable: refused, not guessed]")
-    code, out, calls = run("click", "1", "2", state=None, gui="cmd=click 1 2\nclicked 1,2")
-    check("unreadable state: exit 7", code, 7)
-    check("says it could not read it", "读不到" in out, True)
+    print("\n[busy check fails (state.db broken): refused, not guessed]")
+    code, out, calls = run("click", "1", "2", state=b"not a database", gui="cmd=click 1 2\nclicked 1,2")
+    check("unanswered busy check: exit 7", code, 7)
+    check("says it could not ask", "问不到游戏机忙不忙" in out, True)
+
+    print("\n[busy for something the old farm-only check never saw: a make-up's narrowed master]")
+    nd = FAKE / "case-narrow2" / "state" / "essence"; nd.mkdir(parents=True); (nd / "narrow.json").write_text("{}", encoding="utf-8")
+    code, out, calls, _ = run_iso("narrow2", "key", "esc", state={"queues": {}}, gui="x")
+    check("master narrowed by a make-up: refused, the reason said", (code, "母本还没改回" in out), (7, True))
 
     print("\n[no farm: input goes through as before]")
     # Logged: this call is also the first of the three action-log lines read further down.
@@ -546,7 +557,8 @@ def _part_wingui_guards():
         ("sh0", "echo_farm null", {"queues": {"echo_farm": None}}, "cmd=esc\nsent esc", 0),
         ("sh1", "echo_farm {}", {"queues": {"echo_farm": {}}}, "cmd=esc\nsent esc", 0),
         ("sh2", "no queues", {}, "cmd=esc\nsent esc", 0),
-        ("sh3", "no state.db", None, "cmd=esc\nsent esc", 7),
+        # 没有状态库＝中继没记着任何活；在不在跑由 AUTO-MAS / 进程判，和关机守卫一样
+        ("sh3", "no state.db", None, "cmd=esc\nsent esc", 0),
         ("sh4", "broken state.db", b"{not a database", None, 7),
     ]
     shape_rcs = run_pooled(lambda s: run_iso(s[0], "key", "esc", state=s[2], gui=s[3])[0], shape_specs, max_workers=5)
