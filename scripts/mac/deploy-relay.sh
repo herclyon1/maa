@@ -497,26 +497,9 @@ source "$HERE/../scripts/mac/lib/deploy-pkg.sh"
 # not import stayed live and was already the newest on COS, with no way back (only a
 # watch failure had one). A failed smoke now takes the watch's way back: the previous
 # version again, restarted, watched 60 s (exit 7; 13 when that does not hold either).
-# What the way back does not undo: for the installed relay, a runtime swap (runtime-done
-# has dropped the staged runtime whose python.exe runtime-back runs on; python.prev stays
-# for a hand restore) and the watchdog service's file (5.3, outside the version folders).
-smoke_way_back() {
-  local bad=""
-  [ "$RUNTIME_TOUCHED" = 1 ] && echo "    运行环境这次换过，不跟着退（旧的留在 runtime\\python.prev，要退得手动）"
-  echo "▶ 自动退回上一版 ${PREV}（current.txt 改回去，新文件夹留着查）"
-  BACK=$(pkg_py "$PKG_DEPLOY" back "$APP_WIN" "$PREV") || bad+="back 命令失败；"
-  printf '%s\n' "$BACK" | tail -2 | sed 's/^/    /'
-  if [ "$APPFILES_SWAPPED" = 1 ]; then
-    pkg_py "$PKG_DEPLOY" appfiles-back "$APP_WIN" | tail -1 | sed 's/^/    /' \
-      || { bad+="安装目录文件没放回去；"; echo "    ❌ 安装目录文件没放回去（appfiles-back 失败）" >&2; }
-  fi
-  pkg_restart
-  echo "    退回后：中继 ${STATE:-未知}，current.txt $CURRENT"
-  pkg_py "$WATCH_PY" watch 'C:\ProgramData\ark-relay\relay.log' "$T0" 60 rollback "$PREV" --pkg \
-    | tee "$WATCH_OUT" | sed 's/^/    /' || true
-  [ -z "$bad" ] || echo "    ❌ 回退有几步没做成：${bad}" >&2
-  [ -z "$bad" ] && [ "$CURRENT" = "$PREV" ] && [ "$STATE" = "Running" ] && grep -q '^WATCH_OK' "$WATCH_OUT"
-}
+# The way back is deploy-pkg.sh's pkg_way_back, the same one a failed watch takes: the
+# runtime too when this deploy swapped it (runtime-done only runs after these gates), and
+# the watchdog service's file (5.3) stays as it is (outside the version folders).
 # 「部署完成」这四个字只能在冒烟过了之后打印（用户 2026-09-06 的死命令）。
 # 哈希对得上只证明**字节到了**，不证明**代码跑得起来**：一个坏 import、
 # 一个模块级常量写错、一处只有机器那版 Python 3.14 才报的语法警告——
@@ -535,7 +518,7 @@ sed 's/^/    /' <<<"$SMOKE"
 if [ "$SMOKE_RC" != 0 ] || ! grep -q '^SMOKE_OK$' <<<"$SMOKE"; then
   echo
   echo "❌❌ 冒烟没过（退出码 ${SMOKE_RC}）——文件到了、服务也 RUNNING，但代码跑不起来（原因见上面几行）。"
-  if smoke_way_back; then
+  if pkg_way_back; then
     echo "↩️  已自动退回上一版，退回后 60 秒没有重启。这次部署失败，没有发到 COS。"
     exit 7
   fi
@@ -558,12 +541,17 @@ if [ -n "$PATCH_TROUBLE" ]; then
   echo
   echo "❌❌ 补丁没贴上——服务是起来了，但它跑的不是你以为的那份代码："
   printf '%s\n' "$PATCH_TROUBLE" | sed 's/^/      /'
-  if smoke_way_back; then
+  if pkg_way_back; then
     echo "↩️  已自动退回上一版，退回后 60 秒没有重启。这次部署失败，没有发到 COS，更新说明原样留着。"
     exit 3
   fi
   echo "❌❌❌ 退回上一版后也没稳住——中继现在可能是坏的，必须立刻有人处理。"
   exit 13
+fi
+# 冒烟和补丁检查都过了，新运行环境才算落地：丢掉留着回退用的 .incoming（python.prev 留到下次换）。
+if [ "$RUNTIME_TOUCHED" = 1 ]; then
+  pkg_py "$PKG_DEPLOY" runtime-done "$APP_WIN" >/dev/null || true
+  echo "    运行环境已换成 Python ${RUNTIME_WANT[0]}（${RUNTIME_WANT[*]:1}），原来的留在 runtime\\python.prev"
 fi
 printf '%s' "$NOTES_SHA" > "$NOTES_STAMP"
 if [ -n "${VER:-}" ] && [ -f "$HERE/../scripts/mac/lib/shutdown_guard.py" ]; then

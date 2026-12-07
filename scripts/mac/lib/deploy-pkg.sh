@@ -30,7 +30,8 @@
 #   5.2 watch (deploy_watch.py --pkg)
 #   5p not running, 5.2 not steady or 4.6p failed = the previous runtime back (4.6p
 #   only), current.txt back to the previous folder, the files of 4.5p back, and restart
-#   (exit 12; 13 when that does not hold either). Passed: runtime-done drops .incoming
+#   (exit 12; 13 when that does not hold either). The smoke gate in deploy-relay.sh takes
+#   the same pkg_way_back; only after it passed does runtime-done drop .incoming
 #   (python.prev stays until the next runtime change).
 #   5.3 the watchdog service's file {app}\watchdog\ark_watchdog.py, outside the version
 #       folders: only when its sha1 (info's WATCHDOG_SHA) differs from
@@ -361,36 +362,39 @@ if [ -z "$FAILED_WHY" ]; then
       || FAILED_WHY="上线后没稳住：$(sed -n 's/^WATCH_FAIL //p' "$WATCH_OUT" | tail -1)"
   fi
 fi
-if [ -n "$FAILED_WHY" ]; then
-  echo "❌❌ $FAILED_WHY"
-  ROLLBACK_BAD=""
+# 唯一一份回退：运行环境（这次换过才换回）、current.txt 退回上一版、安装目录文件放回、
+# 重启、盯 60 秒。上线没稳住（下面）和冒烟/补丁没贴上（deploy-relay.sh）都走这一份；
+# 运行环境的 runtime-done 放到冒烟之后，回退时 runtime-back 依靠的新运行环境还在。
+# 返回 0＝退回后稳住。
+pkg_way_back() {
+  local bad=""
   if [ "$RUNTIME_TOUCHED" = 1 ]; then
     echo "▶ 运行环境换回原来的（runtime\\python.prev）"
     pkg_py_at "$RUNTIME_PY_EXE" "$PKG_DEPLOY" runtime-back "$APP_WIN" | tail -1 | sed 's/^/    /' \
-      || { ROLLBACK_BAD+="运行环境没换回 runtime\\python.prev；"; echo "    ❌ 运行环境没换回去（runtime-back 失败）" >&2; }
+      || { bad+="运行环境没换回 runtime\\python.prev；"; echo "    ❌ 运行环境没换回去（runtime-back 失败）" >&2; }
   fi
   echo "▶ 自动退回上一版 ${PREV}（current.txt 改回去，新文件夹留着查）"
-  BACK=$(pkg_py "$PKG_DEPLOY" back "$APP_WIN" "$PREV") || ROLLBACK_BAD+="back 命令失败；"
+  BACK=$(pkg_py "$PKG_DEPLOY" back "$APP_WIN" "$PREV") || bad+="back 命令失败；"
   printf '%s\n' "$BACK" | tail -2 | sed 's/^/    /'
   if [ "$APPFILES_SWAPPED" = 1 ]; then
     pkg_py "$PKG_DEPLOY" appfiles-back "$APP_WIN" | tail -1 | sed 's/^/    /' \
-      || { ROLLBACK_BAD+="安装目录文件没放回去；"; echo "    ❌ 安装目录文件没放回去（appfiles-back 失败）" >&2; }
+      || { bad+="安装目录文件没放回去；"; echo "    ❌ 安装目录文件没放回去（appfiles-back 失败）" >&2; }
   fi
   pkg_restart
   echo "    退回后：中继 ${STATE:-未知}，current.txt $CURRENT"
   pkg_py "$WATCH_PY" watch 'C:\ProgramData\ark-relay\relay.log' "$T0" 60 rollback "$PREV" --pkg \
     | tee "$WATCH_OUT" | sed 's/^/    /' || true
-  if [ -z "$ROLLBACK_BAD" ] && [ "$CURRENT" = "$PREV" ] && [ "$STATE" = "Running" ] && grep -q '^WATCH_OK' "$WATCH_OUT"; then
+  [ -z "$bad" ] || echo "❌❌❌ 回退有几步没做成：${bad}" >&2
+  [ -z "$bad" ] && [ "$CURRENT" = "$PREV" ] && [ "$STATE" = "Running" ] && grep -q '^WATCH_OK' "$WATCH_OUT"
+}
+if [ -n "$FAILED_WHY" ]; then
+  echo "❌❌ $FAILED_WHY"
+  if pkg_way_back; then
     echo "↩️  已自动退回上一版 ${PREV}，退回后 60 秒没有重启。这次部署失败，没有发到 COS。"
     exit 12
   fi
-  [ -z "$ROLLBACK_BAD" ] || echo "❌❌❌ 回退有几步没做成：${ROLLBACK_BAD}"
   echo "❌❌❌ 退回上一版后也没稳住——中继现在可能是坏的，必须立刻有人处理。"
   exit 13
-fi
-if [ "$RUNTIME_TOUCHED" = 1 ]; then
-  pkg_py "$PKG_DEPLOY" runtime-done "$APP_WIN" >/dev/null || true
-  echo "    运行环境已换成 Python ${RUNTIME_WANT[0]}（${RUNTIME_WANT[*]:1}），原来的留在 runtime\\python.prev"
 fi
 
 # >>> watchdog step
