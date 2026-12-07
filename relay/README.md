@@ -28,7 +28,8 @@ Shared parts live in `ark_relay/core/`, feature modules live flat in `ark_relay/
 | `procwatch.py` | Win32 原生程序启动监听（`winproc` 快照差量）、掉线诊断与系统关机事件（1074 / 1075 `EvtSubscribe`）拦截 |
 | `config.py` | 环境变量与路径配置读取、原子落盘工具、队列名归一 |
 | `statestore.py` | 唯一状态档案（SQLite WAL 主库 + `state/state.json` 三方镜像防回滚，支持只读校验）、`relay.log` 大小轮转与跨卷读取、每日技术日志 `tech/<day>.md` |
-| `ledger.py` | 运行账本（`State`）、各游戏记录行转换、失败消息与日报正文拼装 |
+| `ledger.py` | 运行账本（`State`，每行带 `outcome`：做完 / 没修好 / 被挡）、各游戏记录行转换、失败消息与日报正文拼装 |
+| `causes.py` | 「一趟没成、为什么不算普通失败」的唯一原因表（维护、进不了游戏、理智不够、有人按停…）：关机、补跑、日报都查它 |
 | `collector.py` | 扫描 AUTO-MAS 的 `history` 目录、汇总各游戏日志解析器与 HTTP 读取辅助 |
 | `engine.py` | 核心轮次推进：记账、阶段播报、日报时点、自动关机与延迟更新衔接 |
 | `mastercfg.py` | AUTO-MAS 配置契约核对（含 v5.8 YAML 读取）与 MaaEnd / MAA / OK-WW 母本安全读写 |

@@ -1309,8 +1309,37 @@ def _part_manual_shutdown_after():
            True, False))
 
 
+def _part_causes_and_ledger_outcome():
+    """One cause table (core.causes) for shutdown, make-up and the daily report; every ledger line
+    carries `outcome`, written with the line and on every mark, filled in on read for old lines."""
+    from ark_relay.core import causes, ledger
+    from ark_relay.core.ledger import State
+    from ark_relay.core.config import RunRecord, SERVER_TZ
+    from ark_relay.features import makeup
+    sd = tmpdir("causes-"); st = State(sd); t0 = datetime(2026, 12, 8, 9, 0, tzinfo=SERVER_TZ)
+    rec = lambda rid, ok, raw=None, failed=(): RunRecord(rid, "MaaEnd", "u", t0, t0 + timedelta(minutes=5), ok, list(failed), raw=dict(raw or {}))
+    st.append_ledger(rec("a", True)); st.append_ledger(rec("b", False, failed=["自动采集"])); st.append_ledger(rec("c", True))
+    st.mark_raw("2026-12-08", "b", "maaend_unreachable", True); st.mark_incomplete("2026-12-08", "c", "· 基质刷取：没刷")
+    old = {"run_id": "d", "script": "MAA", "user": "u", "started": t0.isoformat(), "finished": t0.isoformat(), "ok": False,
+           "failed_tasks": ["开始唤醒"], "raw": {"manual_stop": "停一切", "maintenance": "维护"}}
+    with st.ledger_path("2026-12-08").open("a", encoding="utf-8") as f:
+        f.write(json.dumps(old, ensure_ascii=False) + "\n")
+    got = {e["run_id"]: e["outcome"] for e in st.read_ledger("2026-12-08")}
+    on_disk = [json.loads(ln).get("outcome", {}).get("state") for ln in st.ledger_path("2026-12-08").read_text(encoding="utf-8").splitlines()]
+    held = lambda raw: makeup.eligible(SimpleNamespace(script="MAA", started=t0, raw=raw), t0)
+    check("cause table & ledger outcome (written, re-marked, old lines filled on read); make-up and report read the same table",
+          (got, on_disk, [held(r) for r in ({}, {"maa_sanity_short": {"have": 5, "cost": 18}}, {"maaend_agreement_at": "x"}, {"relogin": 1})],
+           ledger.episode_kinds([{"run_id": k, "script": "MAA", "user": "u", "started": t0.isoformat(), "ok": False, "raw": {f: 1}}
+                                 for k, f in (("m", "okww_unreachable"), ("n", "maa_sanity_short"), ("h", "hand_started"))]),
+           [k for k, r in causes.CAUSES.items() if r.shutdown_waits]),
+          ({"a": {"state": "done", "why": ""}, "b": {"state": "blocked", "why": "终末地进不了游戏（客户端待更新）", "cause": "maaend_unreachable"},
+            "c": {"state": "unfixed", "why": "· 基质刷取：没刷"}, "d": {"state": "blocked", "why": "有人按了停", "cause": "manual_stop"}},
+           ["done", "blocked", "unfixed", None], [True, False, False, True], {"m": "maintenance", "n": "nosanity"},
+           ["hand_started", "maaend_agreement_at"]))
+
+
 if __name__ == "__main__":
     sys.exit(run_parts([_part_shutdown_gates_and_modes, _part_shift_rounds_and_unfixed, _part_test_windows_and_fixtures,
                         _part_held_updates_makeup_and_farm, _part_shutdown_whitelist_and_overdue, _part_notice_1075_poweroff_and_guards,
                         _part_skip_queues_receipts_and_wording, _part_statestore_core_and_concurrency, _part_statestore_locks_and_unread,
-                        _part_alarm_hold_root_cure, _part_atomic_write, _part_manual_shutdown_after]))
+                        _part_alarm_hold_root_cure, _part_atomic_write, _part_manual_shutdown_after, _part_causes_and_ledger_outcome]))

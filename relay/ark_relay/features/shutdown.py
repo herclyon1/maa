@@ -211,13 +211,6 @@ def _not_shift(eng, now: datetime, entries: list[dict], booted, shift: list[dict
 BOOT_SLACK_S = 120   # the boot time is now - uptime, so two reads of one boot differ by seconds
 
 
-# A failed run nobody here can fix: the game's servers down (maintenance / maaend_unreachable /
-# okww_unreachable), MAA short on sanity (maa_sanity_short, ledger.episode_kinds "nosanity"),
-# a MaaEnd update restart after the round was already done, or the user's own stop (manual_stop).
-UNFIXABLE = ("maintenance", "maaend_unreachable", "okww_unreachable", "maa_sanity_short",
-             "maaend_update_after_done", "manual_stop")
-
-
 def _incomplete_unfixed(e: dict) -> str:
     """Remaining undone summary of an ok=True record after dropping gathering-only items
     (which collect_retry re-runs at the power-off moment); '' when nothing else is undone."""
@@ -237,7 +230,7 @@ _LEADING_EMOJI = re.compile(r"^[^\u4e00-\u9fffA-Za-z0-9]+")
 def _shift_unfixed(shift: list[dict], entries: list[dict], off: "set[int] | frozenset" = frozenset()) -> list[str]:
     """「明日方舟（开始唤醒）」 for each (script, user, mode) of the current shift (_current_shift)
     whose latest record since the shift's time failed or ended incomplete, unless that failure is
-    UNFIXABLE or gathering only. A later clean record (an AUTO-MAS retry, the make-up, a run by
+    one nobody here can fix (its ledger outcome is BLOCKED, core.causes) or gathering only. A later clean record (an AUTO-MAS retry, the make-up, a run by
     hand) fixes it. manual_stop records neither fix nor fail (ledger.manual_stop) and are skipped
     so they never mask an earlier real failure. Off-shift (`off`: test or hand-started) runs that
     failed or ended incomplete do not count against the shift; a clean off-shift run fixes it.
@@ -281,7 +274,7 @@ def _shift_unfixed(shift: list[dict], entries: list[dict], off: "set[int] | froz
             if undone := _incomplete_unfixed(e):
                 out.append(f"{label}（{core._incomplete_note(undone)}）")
             continue
-        if any(raw.get(k) for k in UNFIXABLE):
+        if core.outcome(e)["state"] == core.BLOCKED:
             continue
         if raw.get("automas_config_skip") and any(
                 s2 == script and m2 == mode and _entry_time(e2) >= _entry_time(e)

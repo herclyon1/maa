@@ -12,7 +12,7 @@ import os
 import logging
 import threading
 from datetime import datetime, timedelta
-from ark_relay.core import texts
+from ark_relay.core import causes, texts
 from ark_relay.core.config import SERVER_TZ, USER_TZ, RunRecord, both_clocks, GAME_ZH, atomic_write_text, read_json_loud
 from ark_relay.features.collector_maaend import _END_CLOSING_TASKS, _END_STOP_MARK, trail_unread
 from pathlib import Path
@@ -386,6 +386,21 @@ def manual_stop(e: dict) -> bool:
     return isinstance(raw, dict) and bool(raw.get("manual_stop"))
 
 
+# 账本每行的 outcome（State 写这一行、改这一行时都重算一遍；旧账本没有的读的时候补上）：
+# 做完了 / 没做完或失败了、还算没修好 / 被挡住、这里谁都修不了（附原因，core.causes）
+DONE, UNFIXED, BLOCKED = "done", "unfixed", "blocked"
+
+
+def outcome(e: dict) -> dict:
+    """{"state": DONE | UNFIXED | BLOCKED, "why": 说给人听的, "cause": core.causes 的键（被挡时）}。"""
+    if e.get("ok"):
+        why = str(e.get("incomplete") or "").strip()
+        return {"state": UNFIXED, "why": why} if why else {"state": DONE, "why": ""}
+    if (c := causes.of(e.get("raw"))) and not causes.CAUSES[c].shutdown_waits:
+        return {"state": BLOCKED, "why": causes.CAUSES[c].why, "cause": c}
+    return {"state": UNFIXED, "why": "、".join(str(t) for t in e.get("failed_tasks") or [])}
+
+
 def episode_kinds(entries: list[dict]) -> dict[str, str]:
     """Pick out records that look like failures but are not faults. run_id -> kind.
 
@@ -414,17 +429,10 @@ def episode_kinds(entries: list[dict]) -> dict[str, str]:
             if manual_stop(e):
                 kinds[e["run_id"]] = "manual"
                 continue
-            # A MaaEnd run failing on 自动采集 / 应急理智加强剂 alone, and a MAA
-            # run failing on its update day, are failures like any other.
-            if not e.get("ok") and (raw.get("maaend_unreachable") or raw.get("okww_unreachable") or raw.get("maintenance")):
-                kinds[e["run_id"]] = "maintenance"
-            elif not e.get("ok") and raw.get("maa_sanity_short"):
-                kinds[e["run_id"]] = "nosanity"
-            elif not e.get("ok") and raw.get("maaend_update_restart") and raw.get("maaend_update_after_done"):
-                # MaaEnd installing its new build after its shift's round was
-                # already done (handle._drop_update_after_done): no success follows
-                # it, and none is needed.
-                kinds[e["run_id"]] = "update"
+            # The kind its cause has (core.causes); a MaaEnd run failing on 自动采集 / 应急理智加强剂
+            # alone, and a MAA run failing on its update day, are failures like any other.
+            if not e.get("ok") and (kind := causes.CAUSES[c].kind if (c := causes.of(raw)) else ""):
+                kinds[e["run_id"]] = kind
             if e.get("ok"):
                 by_restart = any((x.get("raw") or {}).get("maaend_update_restart") for x in streak)
                 # A MaaEnd update restart explains only its own attempt, not the other failures in the streak;
@@ -1050,6 +1058,7 @@ class State:
             "raw": rec.raw, "sanity": rec.sanity, "sanity_full_at": rec.sanity_full_at,
             "drops": rec.drops, "recruits": rec.recruits,
         }
+        entry["outcome"] = outcome(entry)
         day = rec.started.astimezone(SERVER_TZ).strftime("%Y-%m-%d")
         with _LEDGER_LOCK:
             # One line per (day, run_id): a record handled again (a retry after
@@ -1134,6 +1143,7 @@ class State:
                         raw = entry.get("raw") if isinstance(entry.get("raw"), dict) else {}
                         raw[raw_kv[0]] = raw_kv[1]
                         entry["raw"] = raw
+                    entry["outcome"] = outcome(entry)
                     lines[i] = json.dumps(entry, ensure_ascii=False)
                     hit = True
             if bad_lines:
@@ -1174,6 +1184,7 @@ class State:
             if bad:
                 bad_lines.append((ln, f"账目里有一条时间不合法的记录（{'、'.join(bad)}），已跳过: %.120s"))
                 continue
+            entry.setdefault("outcome", outcome(entry))     # 旧账本这一行写的时候还没有 outcome
             out.append(entry)
         _warn_bad_ledger_lines(p, bad_lines)
         return out
@@ -1246,4 +1257,4 @@ class State:
 
 from ark_relay.features import report as scoreboard  # noqa: E402
 
-__all__ = ['State', 'UNVERIFIED', 'UNVERIFIED_STEP', '_END_FARM_NOTE_SKIP', '_FULL_AT', '_KIND_ICON', '_KIND_NOTE', '_LABELS', '_block', '_block_maaend', '_block_okww', '_fmt_failed', '_fmt_items', '_game', '_hm', '_launch_miss', '_maaend_listed', '_row', '_rows_for', '_sanity_full', '_skipped_gathering_only', '_span', '_with_causes', 'daily_footnote', 'day_unverified', 'day_unverified_items', 'episode_kinds', 'format_daily', 'format_failure', 'format_missing', 'log', 'maaend_unverified', 'maa_mode', 'manual_stop', 'retried_notes', 'split_test']
+__all__ = ['BLOCKED', 'DONE', 'State', 'UNFIXED', 'UNVERIFIED', 'UNVERIFIED_STEP', '_END_FARM_NOTE_SKIP', '_FULL_AT', '_KIND_ICON', '_KIND_NOTE', '_LABELS', '_block', '_block_maaend', '_block_okww', '_fmt_failed', '_fmt_items', '_game', '_hm', '_launch_miss', '_maaend_listed', '_row', '_rows_for', '_sanity_full', '_skipped_gathering_only', '_span', '_with_causes', 'daily_footnote', 'day_unverified', 'day_unverified_items', 'episode_kinds', 'format_daily', 'format_failure', 'format_missing', 'log', 'maaend_unverified', 'maa_mode', 'manual_stop', 'outcome', 'retried_notes', 'split_test']

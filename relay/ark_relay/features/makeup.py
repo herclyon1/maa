@@ -11,6 +11,7 @@ import logging
 import types
 from datetime import datetime, timedelta
 from pathlib import Path
+from ark_relay.core import causes
 from ark_relay.core.config import SERVER_TZ, atomic_write_text
 from ark_relay.features import collector_maa as _collector_maa
 from ark_relay.features.outcome import ZERO_FIGHT as _ZERO_FIGHT
@@ -130,12 +131,10 @@ def eligible(rec, now: datetime | None = None) -> bool:
         return False
     if _day(rec.started) != _day(_now(now)):
         return False
-    raw = rec.raw or {}
-    # The 「协议更新」 dialog waits for a person's 同意: a make-up would stop at it again. A logout
-    # (the account logged in elsewhere) is NOT a reason to skip one: the user, 2026-11-20 (B 10426,
-    # 10451), on 「怕顶下线，暂未重新派跑」 and on stopping AUTO-MAS's retries for it.
-    return not (raw.get("maintenance") or raw.get("maaend_unreachable") or raw.get("manual_stop")
-                or raw.get("hand_started") or raw.get("maaend_agreement_at"))
+    # Any cause (core.causes: maintenance, can't enter, a person's stop or start, the 「协议更新」
+    # dialog waiting for 同意 …) is still there on a make-up. A logout (the account logged in
+    # elsewhere) is not one: 2026-11-20 (B 10426, 10451), on 「怕顶下线，暂未重新派跑」.
+    return not causes.of(rec.raw)
 
 
 def _zero_fight(eng, now: datetime):
