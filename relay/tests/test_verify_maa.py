@@ -290,7 +290,7 @@ def _part_maa_config_unreachable_and_master():
     for keep_fc in (True, False):
         sd0, b0 = tmpdir(), booked(*B); b0.run_id = f"{day}/arknights/MAA-05-00-01"
         b0.started = b0.finished = datetime.now(tz=SERVER_TZ).replace(hour=5, minute=0, second=1, microsecond=0)
-        b0.failed_tasks = ["MAA 在完成任务前中止"]; b0.raw.pop("maa_unreachable", None); b0.raw["maintenance"] = "05:00-10:00"
+        b0.failed_tasks = ["MAA 在完成任务前中止"]; b0.raw.pop("maa_unreachable", None); b0.raw.pop("in_game", None); b0.raw["maintenance"] = "05:00-10:00"
         if not keep_fc: b0.raw.pop("fight_count", None)
         State(sd0).append_ledger(b0); m_res.append(gameupdate.needs_rerun(sd0, b0.started, "MAA"))
     check("multi-attempt rounds & maintenance",

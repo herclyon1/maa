@@ -78,7 +78,8 @@ def _rec(script, started, ok=False, failed=None, raw=None, transitional=False, t
     return RunRecord(run_id=f"{started:%Y-%m-%d}/{user}/{script}-{started:%H-%M-%S}{tag}", script=script,
                      user=user, started=started, finished=started + dur, ok=ok,
                      failed_tasks=list(failed if failed is not None else ([] if ok or transitional else [fail])),
-                     raw=dict(raw or {}), transitional=transitional)
+                     raw=({"in_game": False} if script == "MAA" and "开始唤醒" in (failed or [fail]) and not ok
+                          else {}) | dict(raw or {}), transitional=transitional)
 
 
 def _today():

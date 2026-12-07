@@ -519,7 +519,8 @@ def _part_makeup_core():
     enab = lambda d: [t["taskName"] for t in d["instances"][0]["tasks"] if t.get("enabled") and not t["taskName"].startswith("__")]
     bld = lambda am=None: _engine(_Notes2(), automas_dir=am, maaend_dir=FX)
     rec = lambda sc, st, ok=False, fl=None, rw=None, rid=None: ((u := {"MAA": "arknights", "MaaEnd": "endfield", "OK-WW": "wuwa"}[sc]),
-        RunRecord(rid or f"{st:%Y-%m-%d}/{u}/{sc}-{st:%H-%M-%S}", sc, u, st, st + timedelta(minutes=5), ok, list(fl or ([] if ok else ["x"])), dict(rw or {})))[1]
+        RunRecord(rid or f"{st:%Y-%m-%d}/{u}/{sc}-{st:%H-%M-%S}", sc, u, st, st + timedelta(minutes=5), ok, list(fl or ([] if ok else ["x"])),
+                  {**({"in_game": False} if fl == LOGIN else {}), **(rw or {})}))[1]   # 登录失败那一轮 MAA 日志里开始唤醒没走完
     hold = lambda e, r: (e.state.append_ledger(r), e._pending.__setitem__((r.script, r.user), r))
     alrm = lambda e: [t for t, _, a in e.notifier.sent if a]
     mkof = lambda e, sc, d=None: makeup.read_marker(e.cfg.state_dir, d or day).get(sc) or {}
@@ -608,7 +609,7 @@ def _part_makeup_core():
         with _swap(_modes, debug_active=lambda *a, **k: True):
             ed = bld(); hd = rec("MAA", earlier, fl=LOGIN); hold(ed, hd); dispatched.clear(); makeup.maybe_run(ed, NOW)
             dbg_r = (list(dispatched), mkof(ed, "MAA").get("result"), "调试模式" in str(mkof(ed, "MAA").get("note")), handle.after_makeup(ed, hd)[0])
-        wd_r = [bool(makeup.maa_work_done((em_ := bld()), (rm_ := rec("MAA", earlier, fl=fl, rw=rw)))) for fl, rw in ((LOGIN, None), (["模拟器启动失败"], None), (["MAA 部分任务执行失败"], None), (LOGIN, {"sanity_spent": 72}), (LOGIN, {"drop_statistics": {"龙门币": 864}}), (LOGIN, {"medicine_used": 1}), ([""], None))]
+        wd_r = [bool(makeup.maa_work_done((em_ := bld()), (rm_ := rec("MAA", earlier, fl=fl, rw=rw)))) for fl, rw in ((LOGIN, None), (["模拟器启动失败"], {"in_game": False}), (["MAA 部分任务执行失败"], None), (LOGIN, {"sanity_spent": 72}), (LOGIN, {"drop_statistics": {"龙门币": 864}}), (LOGIN, {"medicine_used": 1}), ([""], None))]
         em1 = bld(); em1.state.append_ledger(rec("MAA", earlier - timedelta(minutes=30), fl=LOGIN, rw={"sanity_spent": 120, "medicine_used": 2}, rid=f"{day}/arknights/MAA-a1"))
         lm1 = rec("MAA", earlier, fl=LOGIN); hold(em1, lm1); mw1, mrm1 = makeup.maa_work_done(em1, lm1), makeup.maybe_run(em1, NOW); em1._flush_pending(); tlm1 = report._makeup_tech_line(em1.cfg.state_dir, day)
         em2 = bld(); em2.state.append_ledger(rec("MAA", earlier - timedelta(hours=3), ok=True, rw={"sanity_spent": 200}, rid=f"{day}/arknights/MAA-m")); lm2 = rec("MAA", earlier, fl=LOGIN); hold(em2, lm2); dispatched.clear(); makeup.maybe_run(em2, NOW)
@@ -693,7 +694,7 @@ def _part_makeup_core():
         d = tmpdir()
         for dy in days: shutil.copy(_fx(f"ledger-midnight-{dy}.jsonl"), d / f"ledger-{dy}.jsonl")
         return types.SimpleNamespace(state=State(d), cfg=types.SimpleNamespace(state_dir=d))
-    mmr = lambda rid, st, fn, ok, fl: RunRecord(rid, "MAA", "arknights", datetime.fromisoformat(st), datetime.fromisoformat(fn), ok, fl, {})
+    mmr = lambda rid, st, fn, ok, fl: RunRecord(rid, "MAA", "arknights", datetime.fromisoformat(st), datetime.fromisoformat(fn), ok, fl, {"in_game": False} if fl == LOGIN else {})
     emm = meng(); hm = mmr("2026-10-02/arknights/MAA-20-18-59", "2026-10-03T00:19:45+08:00", "2026-10-03T00:19:46+08:00", False, LOGIN)
     mm = mmr("2026-10-03/arknights/MAA-05-00-02", "2026-10-03T09:00:50+08:00", "2026-10-03T09:01:20+08:00", False, LOGIN)
     makeup._write_marker(emm.cfg.state_dir, "2026-10-03", {"MAA": {"dispatched_at": "2026-10-03T01:40:00+08:00", "result": makeup.DISPATCHED, "tries": 1}})

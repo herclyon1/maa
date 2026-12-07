@@ -255,7 +255,6 @@ RETRY_CHAIN = timedelta(minutes=10)
 # MAA's whole script is re-run only after a run that never got going. The rule
 # is collector_maa's (never_started): the collector writes raw['maa_unreachable']
 # by the same one, so the flag and the make-up cannot disagree about a record.
-MAA_NOT_STARTED, MAA_WORK_KEYS = _collector_maa.MAA_NOT_STARTED, _collector_maa.MAA_WORK_KEYS
 
 
 # ------------------------------------- MaaEnd master: 存放背包 in front
@@ -747,7 +746,7 @@ def maa_round_work_done(read_ledger, last: dict, *, downtime: bool = False) -> s
     for row in rows:
         failed = [str(x) for x in row.get("failed_tasks") or []]
         raw = row.get("raw") or {}
-        if _collector_maa.never_started(failed, raw):
+        if _collector_maa.never_started(raw):
             continue
         # Booked OK but fought nothing (outcome.fight_state): running it again spends no sanity twice.
         if raw.get("fight_state") in _ZERO_FIGHT:
@@ -761,16 +760,14 @@ def maa_round_work_done(read_ledger, last: dict, *, downtime: bool = False) -> s
         # one (log unreadable) does not clear the attempt.
         if downtime and raw.get("maintenance") and not worked and raw.get("fight_count") == 0:
             continue
-        if not _collector_maa.failures_not_started(failed):
+        if not worked:
             what = "、".join(failed) or "没写失败项"
             # A fight count of 0 means the log was read and shows no fight (a
             # missing count means nothing). Still no make-up: only a round that
             # never got going is run again.
-            if raw.get("fight_count") == 0 and not worked:
-                return f"失败的不只是开始唤醒或连模拟器（{what}），日志里这一轮一仗都没打"
-            if not worked:
-                return f"失败的不只是开始唤醒或连模拟器（{what}），拿不准有没有打过仗"
-            # The record shows work: say that, not "unsure".
+            if raw.get("fight_count") == 0:
+                return f"日志不说它没进游戏（{what}），这一轮一仗都没打"
+            return f"日志不说它没进游戏（{what}），拿不准有没有打过仗"
         return "这一轮已经开始干活（" + "、".join(worked) + "），再跑一遍会再吃一份理智药"
     return ""
 

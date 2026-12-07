@@ -702,7 +702,7 @@ def _enrich_record(raw: dict, script: str, log_path: Path, ok: bool, failed: lis
     # gameupdate.needs_rerun looks at it before it checks the whole round by the
     # make-up's rule, and the machine check #65 reads it. Not an alarm or make-up
     # exemption for MAA.
-    if script == "MAA" and not ok and _maa_never_started(failed, raw):
+    if script == "MAA" and not ok and _maa_never_started(raw):
         raw["maa_unreachable"] = True
     # Full-again time: MAA writes it itself; for the other two it is computed.
     # MaaEnd's counts from the log time of its last 「当前理智」 reading

@@ -34,7 +34,7 @@ REPO = RELAY.parent
 sys.path.insert(0, str(RELAY))
 
 from _fakes import Notes3, _R  # noqa: E402
-from _parts import check, run_parts, stagegate_fx, tmpdir  # noqa: E402
+from _parts import check, fx_dir, run_parts, stagegate_fx, tmpdir  # noqa: E402
 
 
 # ==============================================================================
@@ -691,11 +691,30 @@ def _part_r11_ledger_15_and_boot_lock():
     check("#30 detects 背包满了 cause when 仓储空间已满 near claim failure",
           causes30.get("基质刷取"), collector_maaend.BAG_FULL)
 
-    # #65: MAA_NOT_STARTED
-    check("#65 detects StartUp/login failure as never_started",
-          collector_maa.never_started(["开始唤醒失败：MAA 未能正确登录 PRTS"], {}), True)
-    check("#65 does NOT mark round with drops as never_started",
-          collector_maa.never_started(["开始唤醒失败"], {"drop_statistics": {"固源岩": 5}}), False)
+    # #65: 没进游戏按 MAA 自己的任务链判（不再拿失败文案对词表），回放真历史日志
+    import gzip
+    corpus = fx_dir(None, "gamesim") / "corpus" / "maa" / "history"
+
+    def got_in(rel):
+        b = (corpus / rel).read_bytes()
+        return collector_maa.in_game(gzip.decompress(b).decode("utf-8", "replace"))
+    check("#65 回放：未能正确登录 PRTS 的 6 趟（开始唤醒开了没完成）都是没进游戏",
+          [got_in(f"2026-08-20/{t}.log.gz") for t in ("05-00-00", "05-02-47", "05-05-07", "05-07-24", "05-09-46", "05-12-07")],
+          [False] * 6)
+    check("#65 回放：开始唤醒走完、后面打了仗 → 进了；10-10 配置序列化失败（任务表排了、开始唤醒没开）→ 判不出；"
+          "10-02 只排肉鸽 → 判不出",
+          [got_in("2026-08-26/MAA-11-03-30.log.gz"), got_in("2026-10-10/MAA-05-00-01.log.gz"),
+           got_in("2026-10-02/MAA-19-44-16.log.gz")], [True, None, None])
+    check("#65 连任务表都没排出来（连不上模拟器）→ 没进；空日志 → 判不出",
+          (collector_maa.in_game("[2026-12-08 05:00:01][INF][TaskQueueViewModel] <2> 正在连接模拟器……\n"),
+           collector_maa.in_game("")), (False, None))
+    check("#65 never_started：没进且没干活且配置没被拒；有掉落 / 配置被拒 / 判不出都不算",
+          [collector_maa.never_started(r) for r in ({"in_game": False}, {"in_game": False, "drop_statistics": {"固源岩": 5}},
+                                                     {"in_game": False, "maa_config_rejected": "理智作战 序列化失败"}, {})],
+          [True, False, False, False])
+    check("#65 旧账本行（没有 in_game）认当时记下的 maa_unreachable",
+          [collector_maa.never_started({"maa_unreachable": True}), collector_maa.never_started({"maa_unreachable": False})],
+          [True, False])
 
     # #94: WuWa weekly boss waveplate-short skip wording recognized cleanly
     okww_short_log = (

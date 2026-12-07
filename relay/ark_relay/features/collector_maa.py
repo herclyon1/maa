@@ -297,29 +297,37 @@ def parse_maa_log(log_path: Path) -> dict:
         out["maa_config_rejected"] = rejected
     if (unopen := _fight_unopen(text)) is not None:
         out["fight_unopen"] = unopen
+    if (got_in := in_game(text)) is not None:
+        out["in_game"] = got_in
     _maa_annihilation(text, out)
     return out
 
 
 # ---------------------------------------------------------------- never got going
 
-# A MAA round that never got into the game. Every failure has to read as one of
-# these (AUTO-MAS's 「MAA 未能正确登录 PRTS」 is the StartUp task, 开始唤醒,
-# failing), and the record must carry none of parse_maa_log's evidence of work.
-# One rule for every reader: core.collector writes raw['maa_unreachable'] by it
-# when it books the record, and makeup.maa_round_work_done (the make-up, and
-# gameupdate.needs_rerun after a client update) re-runs a round only when every
-# attempt of the round passes it.
-MAA_NOT_STARTED = ("开始唤醒", "StartUp", "未能正确登录", "模拟器", "连接", "ADB", "adb")
+# A MAA round that never got into the game, read from MAA's own task chains in the
+# log (in_game), not from AUTO-MAS's failure wording. One rule for every reader:
+# core.collector writes raw['maa_unreachable'] by it when it books the record, and
+# makeup.maa_round_work_done (the make-up, and gameupdate.needs_rerun after a client
+# update) re-runs a round only when every attempt of the round passes it.
 MAA_WORK_KEYS = {"drop_statistics": "有掉落", "sanity_spent": "花过理智", "medicine_used": "吃过理智药",
                  "run_times": "打过关", "stages": "进过关卡", "annihilation_progress": "打过剿灭",
                  "fight_count": "打过仗"}
+_STARTUP = re.compile(r"(Start|Completed) Task Chain: StartUp\b")
 
 
-def failures_not_started(failed) -> bool:
-    """Every failure on the record reads as MAA not getting into the game (and there is one)."""
-    failed = [str(x) for x in failed or []]
-    return bool(failed) and all(any(s in x for s in MAA_NOT_STARTED) for x in failed)
+def in_game(text: str) -> "bool | None":
+    """这一轮 MAA 进没进到游戏，按 MAA 自己记的任务链：开始唤醒（StartUp）链完成了＝进了；开始唤醒链开了
+    没完成、或者连任务表都没排出来（连不上模拟器，日志里没有 `Type "…"` 那几行）＝没进；
+    日志是空的、或者任务表里没排开始唤醒（只排了肉鸽等）判不出，None。"""
+    if not text.strip():
+        return None
+    marks = {m.group(1) for m in _STARTUP.finditer(text)}
+    if "Completed" in marks:
+        return True
+    if "Start" in marks or not _TASK_ROW.search(text):
+        return False
+    return None
 
 
 def work_evidence(raw: dict) -> list[str]:
@@ -327,11 +335,14 @@ def work_evidence(raw: dict) -> list[str]:
     return [v for k, v in MAA_WORK_KEYS.items() if (raw or {}).get(k)]
 
 
-def never_started(failed, raw: dict) -> bool:
-    """One MAA record's failure is 「never got into the game」: every failure reads as
-    not started, nothing on it shows work, and MAA did not refuse its config (a
-    refused config is refused again, so it is not a run to repeat)."""
+def never_started(raw: dict) -> bool:
+    """One MAA record is 「never got into the game」: its log says so (in_game), nothing on
+    it shows work, and MAA did not refuse its config (a refused config is refused again,
+    so it is not a run to repeat). A row booked before in_game existed carries the
+    collector's own verdict of that time (maa_unreachable)."""
     raw = raw or {}
-    return failures_not_started(failed) and not work_evidence(raw) and not raw.get("maa_config_rejected")
+    if "in_game" not in raw:
+        return bool(raw.get("maa_unreachable"))
+    return raw["in_game"] is False and not work_evidence(raw) and not raw.get("maa_config_rejected")
 
 
