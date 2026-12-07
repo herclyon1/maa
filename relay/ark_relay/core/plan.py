@@ -518,7 +518,8 @@ def _maaend_extra_bits(automas_dir, maaend_dir: Path | None, when) -> list[str]:
         if not picked:
             return []
         label = "周" + "、".join(zh[i] for i in picked)
-        routes = _collect_route_count(t.get("optionValues") or {})
+        routes = _collect_route_count(t.get("optionValues") or {},
+                                      mastercfg._maaend_defs(maaend_dir)[0] if maaend_dir else {})
         if when.weekday() in picked:
             return [f"⏳ 先跑自动采集（{routes} 条路线，上次实测 33 分钟）"]
         return [f"自动采集仅 {label} 跑"]
@@ -544,22 +545,33 @@ def _annihilation_done_tomorrow(automas_dir) -> "bool | None":
     return bool(done)
 
 
-def _collect_route_count(ov: dict) -> int:
+def _collect_route_count(ov: dict, defs: "dict | None" = None) -> int:
     """Routes the gathering task will walk, from the master's option values.
 
-    Counts the per-region lists (AutoCollect<Region><Rare|Common>Routes), each region
-    only when its own AutoCollect<Region> switch is not off.
+    每个区域的勾选清单（AutoCollect<区域><Rare|Common><Routes|Items>，10-29 起 MaaEnd
+    改成按采集物勾选）只在该区域开关没关时算。路线数按 MaaEnd 自己的选项定义数：
+    勾中的每一项打开哪些「…Start」路线起点节点，去重后就是要走的路线（两样采集物
+    同走一条线只算一条）。装好的定义里没有这个键（旧键残留）不算；定义读不到时每个勾选项算一条。
     """
-    total = 0
+    defs = defs or {}
+    starts: set = set()
+    plain = 0
     for key, val in ov.items():
-        m = re.fullmatch(r"AutoCollect(\w+?)(?:Rare|Common)Routes", key)
-        if not m:
+        m = re.fullmatch(r"AutoCollect(\w+?)(?:Rare|Common)(?:Routes|Items)", key)
+        if not m or (defs and key not in defs):
             continue
         switch = ov.get(f"AutoCollect{m.group(1)}")
         if isinstance(switch, dict) and switch.get("value") is False:
             continue
-        total += len((val or {}).get("caseNames") or [])
-    return total
+        cases = {c.get("name"): c for c in (defs.get(key) or {}).get("cases") or [] if isinstance(c, dict)}
+        for name in (val or {}).get("caseNames") or []:
+            override = (cases.get(name) or {}).get("pipeline_override") or {}
+            nodes = {n for n, o in override.items() if n.endswith("Start") and isinstance(o, dict) and o.get("enabled")}
+            if nodes:
+                starts |= nodes
+            else:
+                plain += 1
+    return len(starts) + plain
 
 
 def _tomorrow():

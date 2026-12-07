@@ -124,6 +124,13 @@ def _part_maa_verify_and_drops():
           "AutoCollectValleyIVCommonRoutes": {"caseNames": []}, "AutoCollectWuling": {"type": "switch", "value": True},
           "AutoCollectWulingRareRoutes": {"caseNames": [f"Route{i}" for i in (1, 2, 3, 7, 8, 9, 10, 11, 12, 15, 16, 17)]}}
     n_both = plan._collect_route_count(ov); ov["AutoCollectWuling"]["value"] = False
+    # 10-29 起按采集物勾选：路线数按 MaaEnd 定义里打开的「…Start」起点去重（血菇和武陵石同走一条线）；
+    # 旧 *Routes 键残留但已不在装好的定义里，不再计数。
+    _ac = json.loads(_fx("maaend-2026-10-29/tasks/AutoCollect.json").read_text(encoding="utf-8"))["option"]
+    _wr = [c["name"] for c in _ac["AutoCollectWulingRareItems"]["cases"]]
+    ov_it = {"AutoCollectWuling": {"type": "switch", "value": True}, "AutoCollectWulingRareItems": {"caseNames": _wr},
+             "AutoCollectWulingRareRoutes": {"caseNames": [f"Route{i}" for i in range(1, 13)]}}
+    n_items = (plan._collect_route_count(ov_it, _ac), len(_wr))
     sun = datetime(2026, 9, 20, 21, 0, tzinfo=SERVER_TZ)
     with mock.patch.object(annihilation, "_maa_user", lambda d: {"Info": {"Annihilation": "Annihilation"}, "Data": {"AnnihilationCompletedWeek": annihilation.week_key(sun)}}):
         ann_res = [mock.patch.object(plan, "_tomorrow", lambda t=t: t).__enter__() and plan._annihilation_done_tomorrow(Path("am")) for t in (sun + timedelta(days=1), sun - timedelta(days=2))]
@@ -131,8 +138,8 @@ def _part_maa_verify_and_drops():
     check("M6 counts/routes/annihilation",
           ((r.get("run_times"), r.get("sanity_spent"), r.get("drop_statistics", {}).get("酯原料"), r.get("drop_statistics", {}).get("龙门币")),
            collector_maa.parse_maa_log(mf).get("run_times"), collector_maaend._maaend_farm(end_log).get("maaend_sanity_spent"),
-           (n_both, plan._collect_route_count(ov), plan._collect_route_count({"AutoCollectRoutes": {"caseNames": ["a", "b"]}})), ann_res),
-          ((19, 114, 2, 1368), 21, 400, (17, 5, 0), [False, True]))
+           (n_both, plan._collect_route_count(ov), plan._collect_route_count({"AutoCollectRoutes": {"caseNames": ["a", "b"]}})), ann_res, n_items),
+          ((19, 114, 2, 1368), 21, 400, (17, 5, 0), [False, True], (12, 13)))
 
     # TaskChain checks, _maa_app_log, CloseDown, overlap
     def mk_asst(chains=("StartUp", "Fight", "Infrast", "Recruit", "Mall", "Award", "CloseDown"), *, drop_end=(), error=(), stopped=(), extra=""):
