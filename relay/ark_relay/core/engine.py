@@ -924,9 +924,9 @@ class Engine:
         else:
             # 走 Win32 原生 fail-closed 进程查询（零 tasklist 子进程与 25 字符截断）：
             # - 进程表读不到（UNKNOWN）一律保守按在跑算（禁误关机、禁双开）；
-            # - Endfield.exe 必须计入：MaaEnd 由 AUTO-MAS 进程内驱动、没有独立进程，
-            #   只盯 MaaEnd.exe 会整段失明（来龙去脉见 docs/CODE-HISTORY.md「engine.py:_scripts_running」）。
-            state, _matched = winproc.any_running(("MAA.exe", "MaaEnd.exe", "Endfield.exe"))
+            # - 认哪些进程只看 config.SCRIPT_EVIDENCE 一处（含替 MaaEnd 作证的 Endfield.exe，
+            #   来龙去脉见 docs/CODE-HISTORY.md「engine.py:_scripts_running」）。
+            state, _matched = winproc.any_running(config.SCRIPT_EVIDENCE)
             val = True if state is winproc.ProcState.UNKNOWN else ((state is winproc.ProcState.ALIVE) or _okww_up())
         with _SCRIPTS_CACHE_LOCK:
             if _SCRIPTS_CACHE.get("gen", 0) == gen:

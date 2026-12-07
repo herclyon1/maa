@@ -15,6 +15,8 @@ stopped it on purpose (watchdog_guard.py).
     python.exe  app_main.py stop     ask the running relay to stop, wait until it has
     python.exe  app_main.py rollback switch to the previous version folder and stop
     python.exe  app_main.py stop-push the last state at a Windows shutdown (the watchdog runs it)
+    python.exe  app_main.py busy [--games] [--holds]   is the machine busy (ark_relay/features/busy.py);
+                                     every shutdown guard and remote tool on the Mac asks this
 
 How a stop reaches it, in place of the SCM's stop / shutdown controls:
 - Windows shutting down or the user logging off: WM_ENDSESSION to a hidden top-level
@@ -951,7 +953,12 @@ def watchdog_guard_run(stop_event, data: Path) -> None:
             guard.failed(repr(exc), looked=False)
 
 
+def _busy_exit() -> int:
+    from ark_relay.features import busy  # noqa: PLC0415
+    return busy.main(DATA / "state", sys.argv[2:])
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
     raise SystemExit({"run": run, "stop": stop, "rollback": rollback,
-                      "stop-push": _stop_push_exit}[cmd]())
+                      "stop-push": _stop_push_exit, "busy": _busy_exit}[cmd]())

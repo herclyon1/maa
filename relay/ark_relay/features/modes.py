@@ -475,6 +475,7 @@ def clear_alarm_hold(state_dir: Path, expected_at: str = "", expected_created_at
             except ValueError:
                 pass
         sec["alarm_hold_cleared_at"] = hw.isoformat(timespec="seconds")
+        sec["alarm_hold_off_at"] = cur.isoformat(timespec="seconds")
         outcome["log"] = "closed"
         return True, "故障留机锁已关闭"
 
@@ -535,6 +536,17 @@ def expire_alarm_hold_if_due(state_dir: Path, now: datetime | None = None) -> tu
     except StateCorruptError as exc:
         log.error("释放到期故障留机锁时状态库损坏（%s），保守保留留机状态", exc)
         return None, False
+
+
+def just_switched_off(state_dir: Path) -> dict[str, datetime]:
+    """{「调试模式」/「故障留机锁」: 人手关掉它的时刻}，给 busy 判「刚关」用；没记过或记坏的不列。"""
+    out = {}
+    for what, key in (("调试模式", "debug_off_at"), ("故障留机锁", "alarm_hold_off_at")):
+        try:
+            out[what] = _parse_bj(_store(state_dir).get("modes", key))
+        except ValueError:
+            continue
+    return out
 
 
 def debug_until(state_dir: Path) -> str:
@@ -632,6 +644,7 @@ def set_debug(state_dir: Path, cycles: int = 1, off: bool = False,
     store = _store(state_dir)
     if off:
         store.pop("modes", "debug_until")
+        store.set("modes", "debug_off_at", (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ).isoformat(timespec="seconds"))
         skipped = str(store.get("modes", "shutdown_skipped") or "")
         if skipped and not skipped.endswith(ALARM_SKIP_TAG) and (release_skip or skipped.endswith(DEBUG_SKIP_TAG)):
             store.pop("modes", "shutdown_skipped")

@@ -76,7 +76,8 @@ fi
 # any game or automation process is up; if one is, it refuses before anything runs and winps exits 5.
 # The relay shuts the machine down itself once the shift is done (debug mode only skips that one shutdown).
 # shutdown /a (abort) is never stopped. ARK_SHUTDOWN_OVERRIDE='<his own words>' lets a shutdown through anyway.
-BUSY_NAMES='MAA,MaaEnd,Endfield,ok-ww,Client-Win64-Shipping,dnplayer'
+# 关机命令放行后在机器上紧挨着它再问一次中继的忙闲判定（lib/shutdown_guard.py ps_atomic_guard_snippet）
+MACHINE_CHECK=1
 # 守卫是必需的：找不到就不跑（原来找不到时退回一段没经审计、也不记 override 的简易判断）。
 ARK_SG_LIB="$(dirname "${BASH_SOURCE[0]}")/lib/shutdown-guard.sh"
 if [ ! -f "$ARK_SG_LIB" ]; then
@@ -86,7 +87,7 @@ fi
 # shellcheck source=lib/shutdown-guard.sh
 . "$ARK_SG_LIB"
 _sg_rc=0
-ark_sg_preflight ps "winps" "$USER_AT" "$BUSY_NAMES" "" "$SCRIPT" || _sg_rc=$?
+ark_sg_preflight ps "winps" "$USER_AT" "$MACHINE_CHECK" "" "$SCRIPT" || _sg_rc=$?
 if [ "$_sg_rc" != 0 ] && [ "$_sg_rc" != 10 ]; then
   exit 5   # fail-closed：5 拒绝，其余异常返回码也一律拒绝
 fi

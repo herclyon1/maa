@@ -544,6 +544,10 @@ SCRIPT_PROCS: tuple[str, ...] = (
 
 ORCHESTRATOR_PROC = "AUTO-MAS.exe"
 
+# What shows a script run by process: the scripts, and Endfield.exe for MaaEnd (no
+# process of its own). OK-WW's automated run is its python (OKWW_CMDLINE below).
+SCRIPT_EVIDENCE: tuple[str, ...] = SCRIPT_PROCS + ("Endfield.exe",)
+
 # What a "is anything running" check must be able to see.
 BUSY_PROCS: tuple[str, ...] = SCRIPT_PROCS + GAME_PROCS
 

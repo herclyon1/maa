@@ -76,7 +76,8 @@ fi
 . "$ARK_HOST_ENV_LIB"
 HOST="$ARK_GAME_HOST"
 USER_AT="Administrator@${HOST}"
-BUSY_NAMES='MAA,MaaEnd,Endfield,ok-ww,Client-Win64-Shipping,dnplayer'
+# 关机命令放行后在机器上紧挨着它再问一次中继的忙闲判定（lib/shutdown_guard.py ps_atomic_guard_snippet）
+MACHINE_CHECK=1
 # 关机守卫是必需的：找不到就什么都不跑（原来找不到时整段守卫静默跳过，关机命令畅通无阻）。
 ARK_SG_LIB="$(dirname "${BASH_SOURCE[0]}")/lib/shutdown-guard.sh"
 if [ ! -f "$ARK_SG_LIB" ]; then
@@ -247,7 +248,7 @@ if [ "${1:-}" = "--py1" ]; then
   PY1_PS1_WIN="C:\\ProgramData\\winrun-${RUN_ID}.ps1"
   PY1_OUT_WIN="C:\\ProgramData\\winrun-${RUN_ID}.out"
   PY1_GUARD_PS=""
-  sg_gate py1 "winrun --py1" "$USER_AT" "$BUSY_NAMES" "$PY1_OUT_WIN" "$LOCAL_PY" "$*"
+  sg_gate py1 "winrun --py1" "$USER_AT" "$MACHINE_CHECK" "$PY1_OUT_WIN" "$LOCAL_PY" "$*"
   [ "$_sg_rc" = 10 ] && PY1_GUARD_PS="$ARK_SG_SNIPPET"
   if [ -n "${WINRUN_DRY_RUN:-}" ]; then
     echo "winrun: 闸门放行（dry-run，未发送）"
@@ -429,52 +430,20 @@ try:
 GUARD
   if [ "$PY_IS_SHUTDOWN" = 1 ] && [ -z "${ARK_SHUTDOWN_OVERRIDE:-}" ]; then
     cat >> "$TMP.guard" <<'PYGUARD'
-    import datetime as _dt, json as _json
-    _busy_want = {"maa.exe", "maaend.exe", "endfield.exe", "ok-ww.exe", "client-win64-shipping.exe", "dnplayer.exe"}
-    def _guard_list_names():
-        import psutil as _psutil
-        _out = []
-        for _p in _psutil.process_iter(attrs=("name",)):
-            try:
-                _nm = str((_p.info or {}).get("name") or "")
-                if _nm:
-                    _out.append(_nm)
-            except (_psutil.NoSuchProcess, _psutil.ZombieProcess):
-                continue
-        return _out
+    # 关机前问中继自己的忙闲判定（relay/ark_relay/features/busy.py，和所有关机守卫同一份）；
+    # 跑不起来、读不懂、退出码非 0 一律按忙，禁止关机（fail-closed）
+    import json as _json, subprocess as _sp
     _refuse = ""
     try:
-        _all_names = _guard_list_names()
-        if not _all_names:
-            _refuse = "进程表不可读（fail-closed 按有游戏在跑禁止关机）"
-        else:
-            _hits = sorted({_nm for _nm in _all_names if _nm.lower() in _busy_want})
-            if _hits:
-                _refuse = "任务在跑: " + ", ".join(_hits)
-            else:
-                # 故障留机锁只在中继的状态库 state.db 里（唯一真源），只读打开查 modes.alarm_hold
-                _db = r"C:\ProgramData\ark-relay\state\state.db"
-                if os.path.exists(_db):
-                    import pathlib as _pl, sqlite3 as _sq
-                    _con = _sq.connect(_pl.Path(_db).as_uri() + "?mode=ro", uri=True, timeout=5)
-                    try:
-                        _row = _con.execute("SELECT value FROM kv WHERE section=? AND key=?",
-                                            ("modes", "alarm_hold")).fetchone()
-                    finally:
-                        _con.close()
-                    _ah = _json.loads(_row[0]) if _row else None
-                    if _ah is not None:
-                        if not isinstance(_ah, dict) or not str(_ah.get("until") or "").strip():
-                            _refuse = "故障留机锁状态损坏(缺少 until)"
-                        else:
-                            _u = _dt.datetime.fromisoformat(str(_ah["until"]).strip())
-                            _bj = _dt.timezone(_dt.timedelta(hours=8))
-                            _u = _u.replace(tzinfo=_bj) if _u.tzinfo is None else _u.astimezone(_bj)
-                            if _dt.datetime.now(_bj) < _u:
-                                _why = str(_ah.get("reason") or "有未修完的故障报警")
-                                _refuse = f"故障留机锁生效至 {_u.strftime('%Y-%m-%d %H:%M')} ({_why})"
+        _r = _sp.run([sys.executable, "-X", "utf8", r"C:\Program Files\ArkRelay\launch.py", "busy", "--games", "--holds", "--json"],
+                     capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
+        if _r.returncode:
+            try:
+                _refuse = "；".join(_json.loads(_r.stdout)["busy"]) or f"忙闲检查没给出原因(rc={_r.returncode})"
+            except (ValueError, KeyError, TypeError):
+                _refuse = f"忙闲检查出错(rc={_r.returncode}): " + (_r.stderr or _r.stdout).strip()[-300:]
     except Exception as _gexc:
-        _refuse = f"关机前检查失败（按有游戏在跑或状态异常禁止关机）: {type(_gexc).__name__}: {_gexc}"
+        _refuse = f"忙闲检查跑不起来（按忙处理，禁止关机）: {type(_gexc).__name__}: {_gexc}"
     if _refuse:
         print("WINPS_REFUSED: " + _refuse, flush=True)
         _rc = 5
@@ -615,7 +584,7 @@ REMOTE_PS="C:/ProgramData/winrun-${RUN_ID}.ps1"
 REMOTE_OUT="C:/ProgramData/winrun-${RUN_ID}.out"
 REMOTE_OUT_WIN="C:\ProgramData\winrun-${RUN_ID}.out"
 CMD_GUARD_PS=""
-sg_gate "$MODE" "winrun" "$USER_AT" "$BUSY_NAMES" "$REMOTE_OUT_WIN" "$CMD"
+sg_gate "$MODE" "winrun" "$USER_AT" "$MACHINE_CHECK" "$REMOTE_OUT_WIN" "$CMD"
 [ "$_sg_rc" = 10 ] && CMD_GUARD_PS="$ARK_SG_SNIPPET"
 
 LOCAL_PS="$(mktemp)"

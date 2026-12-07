@@ -583,7 +583,7 @@ def _part_shutdown_whitelist_and_overdue():
 def _part_notice_1075_poweroff_and_guards():
     """1075 manual cancel, not-down notice, AUTO-MAS exit 1074 window, _power_off rc, poweroff_ok, farm poweroff, override guard."""
     from _fakes import Grab2, Lines, _stub_win32; from ark_relay.core import engine, texts; from ark_relay.core.config import SERVER_TZ
-    from ark_relay.features import echofarm, errwatch, procwatch, shutdown
+    from ark_relay.features import busy, echofarm, errwatch, modes, procwatch, shutdown
     src = Path(shutdown.__file__).read_text(encoding="utf-8")
     class _S(dict):
         get, set, pop = (lambda self, ns, k: dict.get(self, (ns, k))), (lambda self, ns, k, v: self.__setitem__((ns, k), v)), (lambda self, ns, k: dict.pop(self, (ns, k), None))
@@ -675,19 +675,23 @@ def _part_notice_1075_poweroff_and_guards():
     engine.log.removeHandler(grab)
     check("_power_off 1190/exit0/oserr", po_res, [(False, False, (1, True)), (True, True, (["shutdown", "/s", "/t", "60", "/d", "p:4:1"], [])), (False, False, True)])
 
-    lib = REPO / "scripts" / "mac" / "lib"; sys.path.insert(0, str(lib)); import poweroff_ok
+    lib = REPO / "scripts" / "mac" / "lib"
     NP = datetime(2026, 10, 22, 16, 44, 50, tzinfo=SERVER_TZ)
-    def pwhy(sd=None, running=lambda: False, lines=(), **rt):
+    def pwhy(sd=None, running=lambda: False, holds=True, **rt):
         sd = sd or tmpdir()
         if rt: f = sd / "collect-retry" / f"{NP:%Y-%m-%d}.json"; f.parent.mkdir(parents=True, exist_ok=True); f.write_text(json.dumps(dict(run_id="r1", **rt)), encoding="utf-8")
-        return poweroff_ok.reasons(NP, sd, running, list(lines))
+        return busy.reasons(sd, NP, scripts_running=running, holds=holds)
     sdf = tmpdir(); echofarm._store(sdf).set("queues", "echo_farm", {"name": "周本第 1 个", "until": "2026-10-22 16:41"})
-    check("poweroff_ok reasons",
+    # 刚关：调试模式 32 秒前人手关掉（台账 #110 的真实间隔），三分钟前关的不算；只有要 holds 的调用方看它
+    sdd, sdo = tmpdir(), tmpdir()
+    modes.set_debug(sdd, off=True, now=NP - timedelta(seconds=32)); modes.set_debug(sdo, off=True, now=NP - timedelta(minutes=3))
+    sdn = tmpdir(); (sdn / "essence").mkdir(); (sdn / "essence" / "narrow.json").write_text("{}", encoding="utf-8")
+    check("busy reasons: collect retry, just-off grace, scripts, farm, narrowed master, idle",
           (any("采集补跑在跑" in w and "16:44" in w for w in pwhy(routes=["R2"], started=(NP - timedelta(seconds=30)).isoformat())),
-           any("调试模式" in w for w in pwhy(lines=["10-22 16:44:18 INFO ark.service 📱 手机指令 debug_mode：调试模式已关闭"])),
-           bool(pwhy(running=lambda: True)), any("刷声骸在跑" in w for w in pwhy(sdf)),
+           any("调试模式刚关" in w for w in pwhy(sdd)), pwhy(sdo), pwhy(sdd, holds=False),
+           bool(pwhy(running=lambda: True)), any("刷声骸在跑" in w for w in pwhy(sdf)), any("母本还没改回" in w for w in pwhy(sdn)),
            pwhy(), pwhy(started=(NP - timedelta(minutes=30)).isoformat(), finished=NP.isoformat()), pwhy(started=(NP - timedelta(days=1)).isoformat())),
-          (True, True, True, True, [], [], []))
+          (True, True, [], [], True, True, True, [], [], []))
 
     FT, RQ = tmpdir(), datetime(2026, 11, 13, 0, 20, 6, tzinfo=timezone.utc)
     ASK = {"clock": "08:20:06", "at": RQ, "process": r"C:\WINDOWS\system32\shutdown.exe (INS)", "user": r"INS\Administrator"}

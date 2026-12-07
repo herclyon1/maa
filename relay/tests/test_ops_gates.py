@@ -908,37 +908,16 @@ def _part_alarm_hold_read_from_state_db():
     past = (datetime.now(bj) - timedelta(hours=3)).strftime("%Y-%m-%d %H:%M")
     hold = {"until": future, "reason": "本班有未修完的群报警（测试）"}
 
-    def reader(db: Path):
-        r = subprocess.run([sys.executable, "-X", "utf8", "-", str(db)], input=sg.HOLD_READER_PY,
-                           capture_output=True, text=True, timeout=30)
-        return r.returncode, r.stdout.strip(), r.stderr
+    import shutil
+    print("[the PowerShell guard asks the relay's busy check, nothing of its own]")
+    snippet = sg.ps_atomic_guard_snippet()
+    check("run by the installed relay's own Python through launch.py, games and holds, ASCII JSON",
+          f"& {sg._ps_quote(sg.RELAY_PY_WIN)} -X utf8 {sg._ps_quote(sg.LAUNCH_WIN)} busy --games --holds --json" in snippet, True)
+    check("only exit 0 lets it through; anything else refuses with the reason",
+          ("if ($LASTEXITCODE -eq 0) { return $null }" in snippet, "ConvertFrom-Json).busy" in snippet,
+           "忙闲检查出错" in snippet, "Get-Process" in snippet, "state.db" in snippet), (True, True, True, False, False))
 
-    print("[the PowerShell guard's reader, run for real against a state.db]")
-    d = tmpdir("hold-db-")
-    StateStore(d).set("modes", "alarm_hold", hold)
-    rc, out, err = reader(d / "state.db")
-    got = json.loads(out.split("=", 1)[1]) if out.startswith("ARKHOLD=") else None
-    check("hold set: one ARKHOLD=<the hold> line in ASCII, exit 0, nothing on stderr",
-          (rc, got, out.isascii(), len(out.splitlines()), err), (0, hold, True, 1, ""))
-    StateStore(d).pop("modes", "alarm_hold")
-    check("no hold: ARKHOLD=null", reader(d / "state.db")[:2], (0, "ARKHOLD=null"))
-    bad = tmpdir("hold-db-bad-") / "state.db"
-    bad.write_bytes(b"not a database")
-    rc, out, err = reader(bad)
-    check("broken state.db: one ARKERR= line, no traceback (the guard then refuses)",
-          (rc, out.startswith("ARKERR="), "Traceback" in err), (0, True, False))
-    snippet = sg.ps_atomic_guard_snippet("MAA,MaaEnd")
-    check("the PowerShell guard reads state.db, never state.json", ("state.db" in snippet, "state.json" in snippet),
-          (True, False))
-    check("it carries the reader verbatim as a PowerShell single-quoted literal",
-          sg._ps_quote(sg.HOLD_READER_PY) in snippet, True)
-    check("run by the installed relay's own Python on stdin",
-          f"| & {sg._ps_quote(sg.RELAY_PY_WIN)} -X utf8 - $__db)" in snippet, True)
-    check("anything but an ARKHOLD= line refuses the shutdown",
-          "if ($LASTEXITCODE -ne 0 -or $__rd -notmatch '^ARKHOLD=(.*)$') { return ('状态库读不出: ' + $__rd) }" in snippet,
-          True)
-
-    print("\n[the winrun.sh Python guard, run against a state.db]")
+    print("\n[the winrun.sh Python guard, run for real: launch.py -> current version -> busy]")
     txt = (root / "scripts" / "mac" / "winrun.sh").read_text(encoding="utf-8")
     start = "cat >> \"$TMP.guard\" <<'PYGUARD'\n"
     i0 = txt.index(start) + len(start)
@@ -946,29 +925,41 @@ def _part_alarm_hold_read_from_state_db():
     lines = [ln[4:] if ln.startswith("    ") else ln for ln in txt[i0:i1].splitlines()]
     cut = next(i for i, ln in enumerate(lines) if "runpy.run_path(" in ln)
     code = "\n".join(lines[:cut] + ["    _ran = True"])
-    win_db = r"C:\ProgramData\ark-relay\state\state.db"
-    check("the winrun guard reads state.db, never state.json", (win_db in code, "state.json" in code), (True, False))
-    idle = types.SimpleNamespace(process_iter=lambda attrs=None: [types.SimpleNamespace(info={"name": "explorer.exe"})],
-                                 NoSuchProcess=LookupError, ZombieProcess=LookupError)
+    win_launch = r"C:\Program Files\ArkRelay\launch.py"
+    check("the winrun guard runs launch.py busy and lists no process names",
+          (win_launch in code, "busy\", \"--games\", \"--holds\", \"--json\"" in code, '.exe"' in code, "state.db" in code),
+          (True, True, False, False))
+    app = tmpdir("winrun-app-"); (app / "versions").mkdir(); (app / "current.txt").write_text("v1", encoding="ascii")
+    shutil.copy(root / "packaging" / "launch.py", app / "launch.py"); (app / "versions" / "v1").symlink_to(root / "relay")
 
-    def guard(db: "Path | str"):
-        ns = {"os": os, "_rc": 0, "_ran": False}
-        with mock.patch.dict(sys.modules, {"psutil": idle}):
-            exec(code.replace(win_db, str(db)), ns)
+    def guard(home: Path, launch: Path = app / "launch.py"):
+        ns = {"os": os, "sys": sys, "_rc": 0, "_ran": False}
+        with mock.patch.dict(os.environ, {"ARK_HOME": str(home)}):
+            exec(code.replace(win_launch, str(launch)), ns)
         return ns["_rc"], ns["_ran"], ns.get("_refuse", "")
 
-    d2 = tmpdir("winrun-hold-")
-    StateStore(d2).set("modes", "alarm_hold", hold)
-    rc, ran, why = guard(d2 / "state.db")
-    check("a live hold refuses: exit 5, the script not run, the reason said",
-          (rc, ran, "故障留机锁生效至" in why and "未修完" in why), (5, False, True))
-    StateStore(d2).set("modes", "alarm_hold", {**hold, "until": past})
-    check("an expired hold lets it through", guard(d2 / "state.db")[:2], (0, True))
-    StateStore(d2).pop("modes", "alarm_hold")
-    check("no hold lets it through", guard(d2 / "state.db")[:2], (0, True))
-    check("no state.db lets it through (nothing held)", guard(tmpdir("winrun-none-") / "state.db")[:2], (0, True))
-    rc, ran, why = guard(bad)
-    check("a broken state.db refuses (fail-closed)", (rc, ran, "关机前检查失败" in why), (5, False, True))
+    h = tmpdir("winrun-hold-"); (h / "state").mkdir()
+    # 中继自己写的留机锁四个时刻都有（modes.set_alarm_hold）；缺字段的按损坏留机，同样拒绝
+    ago = (datetime.now(bj) - timedelta(hours=1)).isoformat(timespec="seconds")
+    full = {**hold, "boot": (datetime.now(bj) + timedelta(hours=4)).isoformat(timespec="seconds"), "created_at": ago, "at": ago}
+    StateStore(h / "state").set("modes", "alarm_hold", hold)
+    check("a hold missing its times counts as a broken hold and refuses", guard(h)[::2], (5, "故障留机锁开着（留机至 未知，留机锁状态损坏）"))
+    StateStore(h / "state").set("modes", "alarm_hold", full)
+    rc, ran, why = guard(h)
+    check("a live hold refuses: exit 5, the script not run, the reason said in Chinese",
+          (rc, ran, "故障留机锁开着" in why and "未修完" in why), (5, False, True))
+    StateStore(h / "state").set("modes", "alarm_hold", {**full, "until": past})
+    check("an expired hold lets it through", guard(h)[:2], (0, True))
+    StateStore(h / "state").pop("modes", "alarm_hold")
+    check("nothing held, nothing running lets it through", guard(h)[:2], (0, True))
+    (h / "state" / "essence").mkdir(); (h / "state" / "essence" / "narrow.json").write_text("{}", encoding="utf-8")
+    rc, ran, why = guard(h)
+    check("relay work the old process list could not see (master narrowed) refuses", (rc, ran, "母本还没改回" in why), (5, False, True))
+    old = tmpdir("winrun-old-"); (old / "versions").mkdir(); (old / "current.txt").write_text("v0", encoding="ascii")
+    shutil.copy(root / "packaging" / "launch.py", old / "launch.py"); (old / "versions" / "v0").mkdir()
+    (old / "versions" / "v0" / "app_main.py").write_text('import sys\nraise SystemExit({"run": 0}[sys.argv[1]])\n', encoding="utf-8")
+    rc, ran, why = guard(tmpdir("winrun-none-"), old / "launch.py")
+    check("a relay without the busy command refuses (fail-closed), it does not pass", (rc, ran, "忙闲检查出错" in why), (5, False, True))
 
     print("\n[the version probe reads current.txt only]")
     fake = tmpdir("probe-ssh-")
@@ -1119,7 +1110,7 @@ esac
     print("[a shutdown while OK-WW runs: refused, exit 5]")
     check("exit 5", res_b1[0], 5)
     check("the check went first", res_b1[1].index("WINPS_REFUSED") < res_b1[1].index("shutdown /s /t 60"), True)
-    check("PS7 layered DateTime check present", "$__u -is [DateTime]" in res_b1[1] and "Test-Path -LiteralPath" in res_b1[1], True)
+    check("the machine check is the relay's busy command", "launch.py' busy --games --holds --json" in res_b1[1], True)
     check("Stop-Computer -Force: checked end-to-end", "WINPS_REFUSED" in res_b2[1], True)
     # Cover additional bypass syntaxes in-process (same detector winps/winrun call) to stay fast.
     sys.path.insert(0, str(root / "scripts" / "mac" / "lib"))
@@ -1150,9 +1141,7 @@ esac
     check("abort not checked", (res_abort[0], "WINPS_REFUSED" in res_abort[1]), (0, False))
     check("an ordinary script not checked", "WINPS_REFUSED" in res_ord[1], False)
     check("his own words override", (res_ovr[0], "WINPS_REFUSED" in res_ovr[1]), (0, False))
-    check("the names checked are the relay's game processes",
-          sorted(re.search(r"BUSY_NAMES='([^']+)'", winps.read_text(encoding="utf-8")).group(1).split(",")),
-          sorted(["MAA", "MaaEnd", "Endfield", "ok-ww", "Client-Win64-Shipping", "dnplayer"]))
+    check("winps keeps no process list of its own", ("BUSY_NAMES" in winps.read_text(encoding="utf-8"), "MACHINE_CHECK=1" in winps.read_text(encoding="utf-8")), (False, True))
     print("\n[the script's own exit code comes back: nonzero is no longer swallowed]")
     check("remote rc 3 -> winps exits 3, output still printed",
           (p_rc3.returncode, "ran" in p_rc3.stdout, "以 3 结束" in p_rc3.stderr), (3, True, True))

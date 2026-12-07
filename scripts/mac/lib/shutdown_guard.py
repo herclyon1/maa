@@ -373,20 +373,12 @@ def check_ssh1(repo: Path, user_at: str) -> str | None:
     return None
 
 
-# modes.alarm_hold, read straight from the relay's state.db (its only state source) by the
-# installed relay's own Python, since PowerShell has no SQLite. Fed on stdin; it prints one
-# line, ARKHOLD=<the value as JSON, null when unset> or ARKERR=<why>, never a traceback.
+# The machine-side check right before a shutdown runs: the relay's own busy check
+# (relay/ark_relay/features/busy.py, games and holds included) run by the installed relay,
+# so every guard judges by the same list as the relay. --json keeps its output ASCII, since
+# PowerShell decodes a native program's output by the code page. Anything but exit 0 refuses.
 RELAY_PY_WIN = r"C:\Program Files\ArkRelay\runtime\python\python.exe"
-STATE_DB_WIN = r"C:\ProgramData\ark-relay\state\state.db"
-HOLD_READER_PY = (
-    "import json, pathlib, sqlite3, sys\n"
-    "try:\n"
-    "    con = sqlite3.connect(pathlib.Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True, timeout=5)\n"
-    "    row = con.execute('SELECT value FROM kv WHERE section=? AND key=?', ('modes', 'alarm_hold')).fetchone()\n"
-    "    print('ARKHOLD=' + (json.dumps(json.loads(row[0])) if row else 'null'))\n"
-    "except Exception as exc:\n"
-    "    print('ARKERR=' + ascii(type(exc).__name__ + ': ' + str(exc)))\n"
-)
+LAUNCH_WIN = r"C:\Program Files\ArkRelay\launch.py"
 
 
 def _ps_quote(text: str) -> str:
@@ -394,7 +386,7 @@ def _ps_quote(text: str) -> str:
     return "'" + text.replace("'", "''") + "'"
 
 
-def ps_atomic_guard_snippet(busy_names: str, out_file: str = "") -> str:
+def ps_atomic_guard_snippet(out_file: str = "") -> str:
     tail = (
         f"if ($__refused) {{ [IO.File]::WriteAllText('{out_file}', 'WINPS_REFUSED: ' + $__refused, "
         "(New-Object Text.UTF8Encoding($false))); exit 0 }"
@@ -403,27 +395,13 @@ def ps_atomic_guard_snippet(busy_names: str, out_file: str = "") -> str:
     )
     return (
         "$__refused = & { $ErrorActionPreference = 'Stop'; try { "
-        f"$__busy = @(Get-Process -Name {busy_names} -ErrorAction SilentlyContinue "
-        "| ForEach-Object { $_.ProcessName } | Sort-Object -Unique); "
-        "if ($__busy.Count) { return ('任务在跑: ' + ($__busy -join ', ')) }; "
-        f"$__db = {_ps_quote(STATE_DB_WIN)}; "
-        "if (Test-Path -LiteralPath $__db) { "
-        f"$__rd = (@({_ps_quote(HOLD_READER_PY)} | & {_ps_quote(RELAY_PY_WIN)} -X utf8 - $__db) -join ' ').Trim(); "
-        "if ($LASTEXITCODE -ne 0 -or $__rd -notmatch '^ARKHOLD=(.*)$') { return ('状态库读不出: ' + $__rd) }; "
-        "$__ah = $Matches[1] | ConvertFrom-Json; "
-        "if ($null -ne $__ah) { "
-        "$__u = $__ah.until; "
-        "if ($null -eq $__u -or ([string]$__u).Trim() -eq '') { return '故障留机锁状态损坏(缺少 until)' }; "
-        "if ($__u -is [DateTime]) { "
-        "$__end = if ($__u.Kind -ne 'Unspecified') { $__u.ToUniversalTime().AddHours(8) } else { $__u } "
-        "} else { "
-        "$__end = [DateTime]::ParseExact(([string]$__u).Trim(), 'yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) "
-        "}; "
-        "if ([DateTime]::UtcNow.AddHours(8) -lt $__end) { "
-        "$__why = if ($__ah.reason) { [string]$__ah.reason } else { '有未修完的故障报警' }; "
-        "return ('故障留机锁生效至 ' + $__end.ToString('yyyy-MM-dd HH:mm') + ' (' + $__why + ')') "
-        "} } }; return $null "
-        "} catch { return ('状态文件读不出或损坏: ' + $_.Exception.Message) } }; "
+        f"$__o = (@(& {_ps_quote(RELAY_PY_WIN)} -X utf8 {_ps_quote(LAUNCH_WIN)} busy --games --holds --json) -join ' ').Trim(); "
+        "if ($LASTEXITCODE -eq 0) { return $null }; "
+        r"if ($__o -notmatch '^\{.*\}$') {"
+        " return ('忙闲检查出错(rc=' + $LASTEXITCODE + '): ' + $__o) }; "
+        "$__w = @(($__o | ConvertFrom-Json).busy); "
+        "if ($__w.Count) { return ($__w -join '；') }; return ('忙闲检查没给出原因(rc=' + $LASTEXITCODE + ')') "
+        "} catch { return ('忙闲检查跑不起来: ' + $_.Exception.Message) } }; "
         + tail
     )
 
@@ -504,7 +482,7 @@ def _run_preflight(argv: list[str]) -> int:
         print(f"{caller}: 拒绝关机——{why}。禁止先关机再等下次开机自更新。", file=sys.stderr)
         return 5
     if busy:
-        sys.stdout.write(ps_atomic_guard_snippet(busy, out_file))
+        sys.stdout.write(ps_atomic_guard_snippet(out_file))
     return 10
 
 
@@ -529,7 +507,7 @@ def main(argv: list[str]) -> int:
     if cmd == "check-ssh1":
         return _refuse_rc(check_ssh1(Path(argv[1]), argv[2]))
     if cmd == "ps-snippet":
-        sys.stdout.write(ps_atomic_guard_snippet(argv[1], _arg(argv, 2)))
+        sys.stdout.write(ps_atomic_guard_snippet(_arg(argv, 1)))
         return 0
     if cmd == "log-override":
         return 0 if log_override(argv[1], _arg(argv, 2)) else 5
